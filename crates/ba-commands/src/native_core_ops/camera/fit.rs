@@ -14,7 +14,7 @@ use crate::native_core_ops::geom::math::{
 use crate::native_core_ops::geom::select::{Hierarchy, expand_members, frames_param};
 use crate::native_core_ops::support::{bool_param, invalid_state, shim, str_list, validation};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
 
 pub fn register(reg: &mut NativeRegistry) {
@@ -575,7 +575,7 @@ mod tests {
     use crate::native_core_ops::geom::{CameraView, author, capture};
     use crate::native_core_ops::testkit::Harness;
     use ba_core::dom::Kind;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     fn floats(value: &Value) -> Vec<f64> {
         value

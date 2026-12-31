@@ -9,7 +9,7 @@ use crate::native_core_ops::geom::math::{
 };
 use crate::native_core_ops::geom::{CameraView, SensorFit};
 use crate::native_core_ops::support::{invalid_state, round};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
@@ -531,7 +531,7 @@ pub(crate) fn measure(cam: &Camera, obj: &Obj, exact: bool) -> (Projection, &'st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     fn camera() -> Camera {
         Camera {

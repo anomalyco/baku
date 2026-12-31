@@ -13,8 +13,8 @@ impl Local {
         &self,
         _engine: &mut NativeEngine,
         _frame: i32,
-        _draw: &mut impl FnMut(&mut NativeEngine) -> Result<T, ba_protocol::CommandError>,
-    ) -> Result<Option<T>, ba_protocol::CommandError> {
+        _draw: &mut impl FnMut(&mut NativeEngine) -> Result<T, ba_core::engine_abi::CommandError>,
+    ) -> Result<Option<T>, ba_core::engine_abi::CommandError> {
         Ok(None)
     }
 }

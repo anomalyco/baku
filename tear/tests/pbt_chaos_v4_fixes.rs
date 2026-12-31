@@ -1,5 +1,5 @@
 //! P-CM: a real, isolated out-of-process quick run.
-//! Build ba-chaos, ba-cli and ba-daemon first; set BA_CHAOS_BIN and PATH
+//! Build ba-chaos and ba-daemon first; set BA_CHAOS_BIN and PATH
 //! for a non-default target directory. No cloud credentials or GPU required.
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;

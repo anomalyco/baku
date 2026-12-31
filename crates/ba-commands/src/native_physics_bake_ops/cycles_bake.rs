@@ -11,7 +11,7 @@ use ba_blend::mesh::Mesh as BlendMesh;
 use ba_core::dom::NativeEngine;
 use ba_core::dom::eval::EvaluatedMesh;
 use ba_core::dom::media::ImagePixels;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use ba_scene_graph::shader::{Link, MaterialGraph, Node, Value as ShaderValue};
 use ba_scene_graph::{Affine, Id, NULL, Scene, Snapshot, wire};
 use serde_json::{Value, json};
@@ -252,7 +252,7 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
     if !has_path && !has_image_name {
         return Err(invalid("missing bake path", params_hint()));
     }
-    let problems = ba_spec::validate_params(params, &params_schema());
+    let problems = crate::spec_abi::validate_params(params, &params_schema());
     if !problems.is_empty() {
         return Err(invalid(
             format!("Invalid bake parameters: {}", problems.join("; ")),
@@ -3354,8 +3354,8 @@ mod tests {
                 "samples": 2, "margin": 1,
             });
             let result = run(&mut engine, &mut host, &params).unwrap();
-            assert!(ba_spec::validate_params(&params, &params_schema()).is_empty());
-            let problems = ba_spec::validate_params(&result, &result_schema());
+            assert!(crate::spec_abi::validate_params(&params, &params_schema()).is_empty());
+            let problems = crate::spec_abi::validate_params(&result, &result_schema());
             assert!(problems.is_empty(), "{problems:?}\n{result:#}");
             let image = std::fs::read(tools.join("answer.png")).unwrap();
             assert_eq!(
@@ -3450,7 +3450,7 @@ mod tests {
                 "image_name": "Lightmap", "resolution": 16, "device": "CPU",
             });
             let result = run(&mut engine, &mut host, &params).unwrap();
-            let problems = ba_spec::validate_params(&result, &result_schema());
+            let problems = crate::spec_abi::validate_params(&result, &result_schema());
             assert!(problems.is_empty(), "{problems:?}\n{result:#}");
             let path = out.join("map.png");
             assert_eq!(result["path"], json!(path.to_string_lossy()));
@@ -3572,7 +3572,7 @@ mod tests {
             assert_eq!(listing(&base), ["tools"]);
             host.gpu = true;
             let result = run(&mut engine, &mut host, &params).unwrap();
-            let problems = ba_spec::validate_params(&result, &result_schema());
+            let problems = crate::spec_abi::validate_params(&result, &result_schema());
             assert!(problems.is_empty(), "{problems:?}\n{result:#}");
             assert_eq!(result["uv"], "generated");
             assert_eq!(result["type"], "COMBINED");
@@ -3869,7 +3869,7 @@ mod tests {
                 "margin": 1,
             });
             let result = run(&mut engine, &mut host, &params).unwrap();
-            let problems = ba_spec::validate_params(&result, &result_schema());
+            let problems = crate::spec_abi::validate_params(&result, &result_schema());
             assert!(problems.is_empty(), "{problems:?}\n{result:#}");
             assert!(result["texels"].as_u64().unwrap() > 0);
             let image = image::open(base.join(path)).unwrap();

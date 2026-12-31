@@ -1,0 +1,1233 @@
+namespace ba_remote_edit
+
+// Source-time lookups. Only relative hints survive indexing; the frame
+// reader must scope them again when it opens the actual pictures.
+
+pub const FRAME_LIMIT: u64 = 67108864u64
+pub const INDEX_MAX_ENTRIES: u64 = 1000000u64
+pub const LISTING_INITIAL_BYTES: u64 = 8388608u64
+pub const SCAN_PAGES: u64 = 536870912u64
+pub const SCAN_STRINGS: u64 = 134217728u64
+pub const SCAN_METADATA: u64 = 3145728u64
+pub const INDEX_MAX_SHOTS: u64 = 65536u64
+pub const INDEX_MAX_NOTES: u64 = 65536u64
+pub const INDEX_MAX_TAKES: u64 = 65536u64
+pub const INDEX_MAX_FILES: u64 = 1000000u64
+pub const INDEX_MAX_RANGES: u64 = 65536u64
+pub const INDEX_MAX_HINT: u64 = 1024u64
+pub const INDEX_MAX_OBJECTS: u64 = 256u64
+
+pub struct EditRange {
+    pub start: i32,
+    pub end: i32,
+}
+
+pub struct EditTake {
+    pub id: str,
+    pub start: i32,
+    pub end: i32,
+    pub registered: bool,
+    pub camera: str,
+    pub lens: f32,
+    pub objects: Vec<str>,
+    pub ranges: Vec<EditRange>,
+}
+
+pub struct EditShot {
+    pub id: str,
+    pub pick: str,
+    pub retake: bool,
+    pub takes: Vec<EditTake>,
+}
+
+pub struct DirSig {
+    pub path: str,
+    pub mtime_ns: i64,
+    pub len: u64,
+}
+
+pub struct DiscoveryList {
+    pub dirs: bool,
+    pub hash: [u8; 32],
+}
+
+pub struct Discovery {
+    pub has_blobs: bool,
+    pub blobs_mtime_ns: i64,
+    pub blobs_len: u64,
+    pub lists: Map<str, DiscoveryList>,
+}
+
+pub struct Index {
+    pub shots: Vec<EditShot>,
+    pub files: Map<str, str>,
+    pub discovery: Discovery,
+}
+
+// ---- small pure helpers ----
+
+pub fn budget_take(left: u64, n: u64) -> u64  fails { RemoteEditError } {
+    if left < n {
+        fail edit_error("edit index limit exceeded")
+    }
+    (left - n)
+}
+
+pub fn name_ok(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 256u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        if b == 194u8 && i + 1u64 < n {
+            let c = std.text.byte(s, i + 1u64)
+            if c >= 128u8 && c <= 159u8 {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn component_ok(s: str) -> bool {
+    if !name_ok(s) {
+        return false
+    }
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 47u8 || b == 92u8 || b == 58u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    let last = std.text.byte(s, n - 1u64)
+    !(last == 46u8 || last == 32u8)
+}
+
+pub fn is_hex64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let b = std.text.byte(s, i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn lower_hex(s: str) -> str {
+    let out = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b >= 65u8 && b <= 70u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        i = i + 1u64
+    }
+    std.Vec.into_str_lossy(move out)
+}
+
+pub fn blake3_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(bytes))
+}
+
+pub fn project_id(host: str, directory: str) -> str {
+    let material = Vec.new<u8>()
+    material.push_str(host)
+    material.push_byte(0u8)
+    material.push_str(directory)
+    let hash = std.hash.blake3_derive_key("baku.project-handle/1", material.view_of())
+    let hex = std.enc.hex_32(hash)
+    hex[0u64..32u64].clone()
+}
+
+pub fn loose_path(path: str) -> bool {
+    let prefix = "media/blobs/"
+    if !std.text.starts_with(path, prefix) {
+        return true
+    }
+    let rest = path[12u64..].clone()
+    !is_hex64(rest)
+}
+
+pub fn frame_key(shot: str, take: str, n: i32) -> str {
+    "${shot.len()}:${shot}${take.len()}:${take}:${n}"
+}
+
+pub fn parse_i32_strict(s: str) -> Option<i32> {
+    if s.len() == 0u64 {
+        return Option<i32>.None
+    }
+    let i: u64 = 0u64
+    let neg = std.text.byte(s, 0u64) == 45u8
+    if neg {
+        i = 1u64
+        if s.len() == 1u64 {
+            return Option<i32>.None
+        }
+    }
+    let acc: u64 = 0u64
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b < 48u8 || b > 57u8 {
+            return Option<i32>.None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 2147483648u64 {
+            return Option<i32>.None
+        }
+        i = i + 1u64
+    }
+    if neg {
+        if acc > 2147483648u64 {
+            return Option<i32>.None
+        }
+        if acc == 2147483648u64 {
+            return Option<i32>.Some(-2147483648i32)
+        }
+        return Option<i32>.Some(-(acc.to_i64()).to_i32())
+    }
+    if acc > 2147483647u64 {
+        return Option<i32>.None
+    }
+    Option<i32>.Some(acc.to_i32())
+}
+
+pub fn format_frame_code(n: i32) -> str {
+    let raw = "${n}"
+    if raw.len() >= 4u64 {
+        return raw
+    }
+    let need = 4u64 - raw.len()
+    let out = ""
+    if std.text.byte(raw, 0u64) == 45u8 {
+        out.push("-")
+    }
+    let k: u64 = 0u64
+    while k < need {
+        out.push("0")
+        k = k + 1u64
+    }
+    if std.text.byte(raw, 0u64) == 45u8 {
+        out.push(raw[1u64..].clone())
+    } else {
+        out.push(raw)
+    }
+    out
+}
+
+priv fn hex_digit_u8(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+pub fn path_under(path: str, dir: str) -> bool {
+    if path == dir {
+        return true
+    }
+    if dir.len() == 0u64 || path.len() <= dir.len() {
+        return false
+    }
+    if !std.text.starts_with(path, dir) {
+        return false
+    }
+    let last = std.text.byte(dir, dir.len() - 1u64)
+    if last == 47u8 || last == 92u8 {
+        return true
+    }
+    let sep = std.text.byte(path, dir.len())
+    sep == 47u8 || sep == 92u8
+}
+
+pub fn directory(project_dir: str, hint: str) -> Option<DirSig> needs { std.sys.Fs } {
+    if hint.len() > INDEX_MAX_HINT {
+        return Option<DirSig>.None
+    }
+    let parts = std.text.split(hint, "/")
+    let path = project_dir.clone()
+    for part in parts {
+        if !component_ok(part) {
+            return Option<DirSig>.None
+        }
+        path = std.path.join(path, part)
+        let meta = try { std.sys.Fs.lstat(path.clone())? } catch { _ => return Option<DirSig>.None }
+        if !(meta.kind is .Dir) {
+            return Option<DirSig>.None
+        }
+    }
+    let canonical = try { std.sys.Fs.resolve(path)? } catch { _ => return Option<DirSig>.None }
+    if !path_under(canonical, project_dir) {
+        return Option<DirSig>.None
+    }
+    let meta = try { std.sys.Fs.lstat(canonical.clone())? } catch { _ => return Option<DirSig>.None }
+    Option<DirSig>.Some(DirSig { path: canonical, mtime_ns: meta.modified.ns, len: meta.len })
+}
+
+pub struct Listing {
+    pub names: Vec<str>,
+    pub hash: [u8; 32],
+    pub entries: u64,
+}
+
+// max_entries is the running raw-entry budget; consumed entries are returned.
+pub fn listing(project_dir: str, hint: str, dirs: bool, max_entries: u64) -> Listing needs { std.sys.Fs } fails { RemoteEditError } {
+    let names = Vec.new<str>()
+    let bytes: u64 = LISTING_INITIAL_BYTES
+    let entries_left = max_entries
+    let dir_opt = directory(project_dir, hint)
+    if dir_opt is .Some(d) {
+        let listed = try { std.sys.Fs.list(d.path)? } catch { _ => fail edit_error("cannot list edit directory") }
+        for ent0 in listed {
+            let ent = ent0.clone()
+            entries_left = budget_take(entries_left, 1u64)?
+            let name = ent.name.clone()
+            if dirs {
+                if !component_ok(name) || std.text.starts_with(name, ".") || !(ent.kind is .Dir) {
+                    continue
+                }
+            } else {
+                if !std.text.starts_with(name, "frame_") {
+                    continue
+                }
+                let full = std.path.join(d.path.clone(), name)
+                let meta_opt: Option<std.sys.Stat> = try {
+                    Option<std.sys.Stat>.Some(std.sys.Fs.stat(full)?)
+                } catch {
+                    _ => Option<std.sys.Stat>.None
+                }
+                let ok = match meta_opt {
+                    .Some(m) => (m.kind is .File) && m.len >= 1u64 && m.len <= FRAME_LIMIT,
+                    .None => false,
+                }
+                if !ok {
+                    continue
+                }
+            }
+            let charge = name.len() + 24u64
+            bytes = budget_take_bytes(bytes, charge)?
+            names.push(name)
+        }
+    }
+    names.sort_unstable()
+    let hasher = std.hash.Blake3.new()
+    for n in names {
+        hasher.update(std.bytes.of_str(n))
+        let z: [u8; 1] = [0u8]
+        hasher.update(z)
+    }
+    let hash = hasher.finish()
+    (Listing { names: names, hash: hash, entries: entries_left })
+}
+
+priv fn budget_take_bytes(left: u64, n: u64) -> u64  fails { RemoteEditError } {
+    if left < n {
+        fail edit_error("edit index limit exceeded")
+    }
+    (left - n)
+}
+
+pub fn discovery_equal(a: Discovery, b: Discovery) -> bool {
+    if a.has_blobs != b.has_blobs {
+        return false
+    }
+    if a.has_blobs && (a.blobs_mtime_ns != b.blobs_mtime_ns || a.blobs_len != b.blobs_len) {
+        return false
+    }
+    if a.lists.len() != b.lists.len() {
+        return false
+    }
+    let keys = a.lists.keys()
+    for k in keys {
+        let va = match a.lists.get_cloned(k.clone()) { .Some(v) => v, .None => return false }
+        let vb_opt = b.lists.get_cloned(k)
+        match vb_opt {
+            .None => return false,
+            .Some(vb) => {
+                if va.dirs != vb.dirs {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < 32u64 {
+                    if va.hash[i] != vb.hash[i] {
+                        return false
+                    }
+                    i = i + 1u64
+                }
+            },
+        }
+    }
+    true
+}
+
+pub fn discovery_changed(disc: Discovery, project_dir: str) -> bool needs { std.sys.Fs } {
+    let dir_opt = directory(project_dir, "media/blobs")
+    match dir_opt {
+        .Some(d) => {
+            if !disc.has_blobs || disc.blobs_mtime_ns != d.mtime_ns || disc.blobs_len != d.len {
+                return true
+            }
+        },
+        .None => {
+            if disc.has_blobs {
+                return true
+            }
+        },
+    }
+    let mut_left = INDEX_MAX_ENTRIES
+    let keys = disc.lists.keys()
+    for hint in keys {
+        let dl = match disc.lists.get_cloned(hint.clone()) { .Some(v) => v, .None => continue }
+        let listed = try { listing(project_dir, hint, dl.dirs, mut_left)? } catch { _ => return true }
+        let mut_left = listed.entries
+        let i: u64 = 0u64
+        let same: bool = true
+        while i < 32u64 {
+            if listed.hash[i] != dl.hash[i] {
+                same = false
+                break
+            }
+            i = i + 1u64
+        }
+        if !same {
+            return true
+        }
+    }
+    false
+}
+
+// ---- timeline model parsed from inspect JSON ----
+
+pub struct TimeTake {
+    pub id: str,
+    pub avail_start: i32,
+    pub avail_end: i32,
+    pub source_kind: str,
+    pub source_index: str,
+    pub asset_hash: str,
+    pub directory: str,
+    pub scene_hash: Option<str>,
+    pub source_json: std.json.Value,
+}
+
+pub struct TimeShot {
+    pub pick: str,
+    pub takes: std.BTreeMap<str, TimeTake>,
+}
+
+pub struct TimeClip {
+    pub id: str,
+    pub shot: str,
+    pub at: [u32; 2],
+    pub source_in: i32,
+    pub ramp: Vec<[i32; 2]>,
+}
+
+pub struct TimeStem {
+    pub id: str,
+    pub source: str,
+    pub at: i64,
+    pub source_in: u64,
+    pub samples: u64,
+    pub gain_db: f64,
+    pub gain_ratio: [u32; 2],
+}
+
+pub struct Timeline {
+    pub name: str,
+    pub revision: u64,
+    pub rate_num: u32,
+    pub rate_den: u32,
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub shots: std.BTreeMap<str, TimeShot>,
+    pub clips: Vec<TimeClip>,
+    pub stems: Vec<TimeStem>,
+    pub notes: Vec<str>,
+}
+
+pub fn timeline_end(t: Timeline) -> u32 {
+    if t.clips.len() == 0u64 {
+        return 0u32
+    }
+    t.clips[t.clips.len() - 1u64].at[1]
+}
+
+pub fn timeline_samples(t: Timeline) -> i64  fails { RemoteEditError } {
+    if t.rate_num == 0u32 {
+        fail edit_error("invalid duration")
+    }
+    let end = timeline_end(t).to_u64()
+    let a = try { std.u64.checked_mul(end, 48000u64)? } catch { _ => fail edit_error("invalid duration") }
+    let b = try { std.u64.checked_mul(a, t.rate_den.to_u64())? } catch { _ => fail edit_error("invalid duration") }
+    let num = t.rate_num.to_u64()
+    let rounded = (b + num / 2u64) / num
+    if rounded > 9223372036854775807u64 {
+        fail edit_error("invalid duration")
+    }
+    (rounded.to_i64())
+}
+
+priv fn object_pairs(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out = Vec.new<(str, std.json.Value)>()
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n = keys.len()
+            let i: u64 = 0u64
+            while i < n {
+                out.push((keys[i].clone(), values[i].clone()))
+                i = i + 1u64
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn parse_i32_value(v: std.json.Value) -> Option<i32> {
+    match v.as_i64() {
+        .Some(n) => {
+            if n < -2147483648i64 || n > 2147483647i64 {
+                Option<i32>.None
+            } else {
+                Option<i32>.Some(n.to_i32())
+            }
+        },
+        .None => Option<i32>.None,
+    }
+}
+
+priv fn parse_pair_i32(v: std.json.Value) -> Option<[i32; 2]> {
+    let a = json_at(v.clone(), 0u64)
+    let b = json_at(v, 1u64)
+    let av = parse_i32_value(a)
+    let bv = parse_i32_value(b)
+    match av {
+        .Some(x) => match bv {
+            .Some(y) => Option<[i32; 2]>.Some([x, y]),
+            .None => Option<[i32; 2]>.None,
+        },
+        .None => Option<[i32; 2]>.None,
+    }
+}
+
+pub fn parse_timeline(inspect: std.json.Value, name: str, revision: u64) -> Timeline {
+    let rate_num: u32 = 24u32
+    let rate_den: u32 = 1u32
+    match json_get(inspect.clone(), "rate") {
+        .Some(r) => {
+            match json_at_u64(r.clone(), 0u64) { .Some(n) => if n > 0u64 && n <= 4294967295u64 { rate_num = n.to_u32() }, .None => {} }
+            match json_at_u64(r, 1u64) { .Some(n) => if n > 0u64 && n <= 4294967295u64 { rate_den = n.to_u32() }, .None => {} }
+        },
+        .None => {},
+    }
+    let canvas_w: u32 = 1920u32
+    let canvas_h: u32 = 1080u32
+    match json_get(inspect.clone(), "canvas") {
+        .Some(c) => {
+            match json_at_u64(c.clone(), 0u64) { .Some(n) => if n <= 4294967295u64 { canvas_w = n.to_u32() }, .None => {} }
+            match json_at_u64(c, 1u64) { .Some(n) => if n <= 4294967295u64 { canvas_h = n.to_u32() }, .None => {} }
+        },
+        .None => {},
+    }
+    let shots = std.BTreeMap.new<str, TimeShot>()
+    match json_get(inspect.clone(), "shots") {
+        .Some(shots_val) => {
+            for pair0 in object_pairs(shots_val) {
+                let pair = pair0.clone()
+                let sid = pair.0
+                let srec = pair.1
+                let pick = match json_get_str(srec.clone(), "pick") { .Some(p) => p, .None => "".clone() }
+                let takes = std.BTreeMap.new<str, TimeTake>()
+                match json_get(srec, "takes") {
+                    .Some(tv) => {
+                        for tpair0 in object_pairs(tv) {
+                            let tpair = tpair0.clone()
+                            let tid = tpair.0.clone()
+                            let trec = tpair.1.clone()
+                            let avail = match json_get(trec.clone(), "available") {
+                                .Some(av) => match parse_pair_i32(av) { .Some(p) => p, .None => [0i32, 0i32] },
+                                .None => [0i32, 0i32],
+                            }
+                            let kind = "".clone()
+                            let index = "".clone()
+                            let asset_hash = "".clone()
+                            let directory = "".clone()
+                            let source_json: std.json.Value = match json_get(trec.clone(), "source") {
+                                .Some(sv) => sv,
+                                .None => std.json.Value.Null,
+                            }
+                            match json_get(trec.clone(), "source") {
+                                .Some(sv) => {
+                                    kind = match json_get_str(sv.clone(), "kind") { .Some(k) => k, .None => "".clone() }
+                                    if kind == "reel" || kind == "raster_reel" {
+                                        index = match json_get_str(sv, "index") { .Some(x) => x, .None => "".clone() }
+                                    } else if kind == "image" {
+                                        asset_hash = match json_get_str(sv.clone(), "asset_hash") { .Some(x) => x, .None => "".clone() }
+                                    } else if kind == "frames" || kind == "sequence" {
+                                        directory = match json_get_str(sv, "directory") { .Some(x) => x, .None => "".clone() }
+                                    }
+                                },
+                                .None => {},
+                            }
+                            let scene_hash = json_get_str(trec, "scene_hash")
+                            takes.insert(tid.clone(), TimeTake {
+                                id: tid,
+                                avail_start: avail[0],
+                                avail_end: avail[1],
+                                source_kind: kind,
+                                source_index: index,
+                                asset_hash: asset_hash,
+                                directory: directory,
+                                scene_hash: scene_hash,
+                                source_json: source_json,
+                            })
+                        }
+                    },
+                    .None => {},
+                }
+                shots.insert(sid.clone(), TimeShot { pick: pick, takes: takes })
+            }
+        },
+        .None => {},
+    }
+    let clips = Vec.new<TimeClip>()
+    match json_get(inspect.clone(), "clips") {
+        .Some(cv) => {
+            let n = cv.len()
+            let i: u64 = 0u64
+            while i < n {
+                let c = json_at(cv.clone(), i)
+                let id = match json_get_str(c.clone(), "id") { .Some(x) => x, .None => "".clone() }
+                let shot = match json_get_str(c.clone(), "shot") { .Some(x) => x, .None => "".clone() }
+                let at = match json_get(c.clone(), "at") {
+                    .Some(av) => {
+                        let x = match json_at_u64(av.clone(), 0u64) { .Some(v) => v.to_u32(), .None => 0u32 }
+                        let y = match json_at_u64(av, 1u64) { .Some(v) => v.to_u32(), .None => 0u32 }
+                        [x, y]
+                    },
+                    .None => [0u32, 0u32],
+                }
+                let source_in = match json_get(c.clone(), "source_in") {
+                    .Some(sv) => match parse_i32_value(sv) { .Some(x) => x, .None => 0i32 },
+                    .None => 0i32,
+                }
+                let ramp = Vec.new<[i32; 2]>()
+                match json_get(c, "ramp") {
+                    .Some(rv) => {
+                        let rn = rv.len()
+                        let r: u64 = 0u64
+                        while r < rn {
+                            match parse_pair_i32(json_at(rv.clone(), r)) {
+                                .Some(p) => ramp.push(p),
+                                .None => {},
+                            }
+                            r = r + 1u64
+                        }
+                    },
+                    .None => {},
+                }
+                clips.push(TimeClip { id: id, shot: shot, at: at, source_in: source_in, ramp: ramp })
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+    let stems = Vec.new<TimeStem>()
+    match json_get(inspect.clone(), "stems") {
+        .Some(sv) => {
+            let n = sv.len()
+            let i: u64 = 0u64
+            while i < n {
+                let s = json_at(sv.clone(), i)
+                let id = match json_get_str(s.clone(), "id") { .Some(x) => x, .None => "".clone() }
+                let source = match json_get_str(s.clone(), "source") { .Some(x) => x, .None => "".clone() }
+                let at = match json_get_i64(s.clone(), "at") { .Some(x) => x, .None => 0i64 }
+                let source_in = match json_get_u64(s.clone(), "source_in") { .Some(x) => x, .None => 0u64 }
+                let samples = match json_get_u64(s.clone(), "samples") { .Some(x) => x, .None => 0u64 }
+                let gain_db = match json_get_f64(s.clone(), "gain_db") { .Some(x) => x, .None => 0.0 }
+                let ratio: [u32; 2] = [1u32, 1u32]
+                match json_get(s, "gain_ratio") {
+                    .Some(rv) => {
+                        match json_at_u64(rv.clone(), 0u64) { .Some(x) => ratio[0] = x.to_u32(), .None => {} }
+                        match json_at_u64(rv, 1u64) { .Some(x) => ratio[1] = x.to_u32(), .None => {} }
+                    },
+                    .None => {},
+                }
+                stems.push(TimeStem {
+                    id: id,
+                    source: source,
+                    at: at,
+                    source_in: source_in,
+                    samples: samples,
+                    gain_db: gain_db,
+                    gain_ratio: ratio,
+                })
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+    let notes = Vec.new<str>()
+    match json_get(inspect, "notes") {
+        .Some(nv) => {
+            let n = nv.len()
+            let i: u64 = 0u64
+            while i < n {
+                let item = json_at(nv.clone(), i)
+                match json_get_str(item, "id") { .Some(id) => notes.push(id), .None => {} }
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+    Timeline {
+        name: name.clone(),
+        revision: revision,
+        rate_num: rate_num,
+        rate_den: rate_den,
+        canvas_w: canvas_w,
+        canvas_h: canvas_h,
+        shots: shots,
+        clips: clips,
+        stems: stems,
+        notes: notes,
+    }
+}
+
+// ---- index scan ----
+
+pub struct BlobRec {
+    pub path: str,
+    pub blake3: str,
+    pub sha256: str,
+    pub bytes: u64,
+}
+
+priv fn parse_blob(v: std.json.Value) -> Option<BlobRec> {
+    let path = match json_get_str(v.clone(), "path") { .Some(x) => x, .None => return Option<BlobRec>.None }
+    let b3 = match json_get_str(v.clone(), "blake3") { .Some(x) => x, .None => return Option<BlobRec>.None }
+    let sha = match json_get_str(v.clone(), "sha256") { .Some(x) => x, .None => "".clone() }
+    let bytes = match json_get_u64(v, "bytes") { .Some(x) => x, .None => 0u64 }
+    Option<BlobRec>.Some(BlobRec { path: path, blake3: b3, sha256: sha, bytes: bytes })
+}
+
+pub struct Scan {
+    pub dir: str,
+    pub blobs_present: bool,
+    pub blobs_path: str,
+    pub index: Index,
+    pub entries: u64,
+    pub pages: u64,
+    pub strings: u64,
+    pub metadata: u64,
+}
+
+priv fn scan_watch(mut s: Scan, hint: str, dirs: bool) -> Vec<str> needs { std.sys.Fs } fails { RemoteEditError } {
+    if hint.len() > INDEX_MAX_HINT {
+        return (Vec.new<str>())
+    }
+    s.strings = budget_take(s.strings, hint.len() + 64u64)?
+    let listed = listing(s.dir.clone(), hint.clone(), dirs, s.entries)?
+    s.entries = listed.entries
+    s.index.discovery.lists.insert(hint.clone(), DiscoveryList { dirs: dirs, hash: listed.hash })
+    (listed.names)
+}
+
+priv fn scan_page(mut s: Scan, path: str, pin: Option<str>, limit: u64) -> Option<std.json.Value> needs { ba_bridge.Bridge } fails { RemoteEditError } {
+    let has_pin = false
+    let pin_text = "".clone()
+    match pin {
+        .Some(p) => {
+            if !is_hex64(p) {
+                return (Option<std.json.Value>.None)
+            }
+            has_pin = true
+            pin_text = p.clone()
+        },
+        .None => {},
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        Option<Vec<u8>>.Some(read_scoped(s.dir.clone(), path, limit)?)
+    } catch {
+        _ => Option<Vec<u8>>.None
+    }
+    let bytes = match bytes_opt {
+        .Some(b) => b,
+        .None => return (Option<std.json.Value>.None),
+    }
+    s.pages = budget_take(s.pages, bytes.len())?
+    if has_pin && blake3_hex(bytes.clone()) != pin_text {
+        return (Option<std.json.Value>.None)
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.Value.parse_bytes(bytes)?)
+    } catch {
+        _ => Option<std.json.Value>.None
+    }
+    (parsed)
+}
+
+priv fn scan_blob_present(s: Scan, blob: BlobRec) -> bool needs { std.sys.Fs } {
+    if !is_hex64(blob.blake3) {
+        return false
+    }
+    if blob.path != "media/blobs/${blob.blake3}" {
+        return false
+    }
+    if blob.bytes < 1u64 || blob.bytes > FRAME_LIMIT {
+        return false
+    }
+    if !s.blobs_present {
+        return false
+    }
+    let full = std.path.join(s.blobs_path.clone(), blob.blake3)
+    let meta_opt: Option<std.sys.Stat> = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.lstat(full)?)
+    } catch {
+        _ => Option<std.sys.Stat>.None
+    }
+    match meta_opt {
+        .Some(m) => (m.kind is .File) && m.len == blob.bytes,
+        .None => false,
+    }
+}
+
+priv fn scan_frame(mut s: Scan, shot: str, mut take: EditTake, n: i32, hint: str) -> ()  fails { RemoteEditError } {
+    s.strings = budget_take(s.strings, shot.len() + take.id.len() + hint.len())?
+    if s.index.files.len() >= INDEX_MAX_FILES {
+        fail edit_error("too many edit frames")
+    }
+    s.index.files.insert(frame_key(shot, take.id.clone(), n), hint.clone())
+    if take.ranges.len() > 0u64 {
+        let li = take.ranges.len() - 1u64
+        if take.ranges[li].end == n {
+            take.ranges[li].end = n + 1i32
+            return (())
+        }
+    }
+    if take.ranges.len() >= INDEX_MAX_RANGES {
+        fail edit_error("too many edit ranges")
+    }
+    s.metadata = budget_take(s.metadata, 16u64)?
+    take.ranges.push(EditRange { start: n, end: n + 1i32 })
+    (())
+}
+
+priv fn scan_reel(mut s: Scan, shot: str, mut take: EditTake, hash: str) needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+    let path = "history/reels/${hash}.json"
+    let page_opt = scan_page(mut s, path, Option<str>.Some(hash.clone()), 33554432u64)?
+    let page = match page_opt {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let frames_val = match json_get(page, "frames") {
+        .Some(v) => v,
+        .None => return (),
+    }
+    // BTreeMap<i32, PinnedFrame> is serialized in numeric key order, but sort
+    // explicitly so source gaps always split ranges deterministically.
+    let entries = object_pairs(frames_val)
+    let sorted = Vec.new<(i32, std.json.Value)>()
+    for pair0 in entries {
+        let pair = pair0.clone()
+        match parse_i32_strict(pair.0) {
+            .Some(n) => sorted.push((n, pair.1.clone())),
+            .None => {},
+        }
+    }
+    sorted.sort_by({ a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } })
+    for pair in sorted {
+        let n = pair.0
+        if n < take.start || n >= take.end {
+            continue
+        }
+        let pinned = pair.1
+        let receipt = match json_get(pinned.clone(), "receipt") { .Some(v) => v, .None => continue }
+        let blob_val = match json_get(pinned, "blob") { .Some(v) => v, .None => continue }
+        let rframe = match json_get_i64(receipt.clone(), "frame") { .Some(x) => x.to_i32(), .None => continue }
+        let rblob = match json_get_str(receipt.clone(), "blob") { .Some(x) => x, .None => continue }
+        let rbytes = match json_get_u64(receipt, "bytes") { .Some(x) => x, .None => continue }
+        let blob = match parse_blob(blob_val) { .Some(b) => b, .None => continue }
+        if rframe == n && rblob == blob.sha256 && rbytes == blob.bytes && scan_blob_present(s, blob.clone()) {
+            let hint = blob.path.clone()
+            scan_frame(mut s, shot.clone(), mut take, n, hint)?
+        }
+    }
+    ()
+}
+
+priv fn scan_still(mut s: Scan, shot: str, mut take: EditTake, hash: str) needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+    // Charge the maximum asset page size before resolving this pin.
+    s.pages = budget_take(s.pages, 1048576u64)?
+    if !is_hex64(hash) {
+        return ()
+    }
+    let path = "history/media/${hash}.json"
+    let bytes_opt: Option<Vec<u8>> = try {
+        Option<Vec<u8>>.Some(read_scoped(s.dir.clone(), path, 1048576u64)?)
+    } catch {
+        _ => Option<Vec<u8>>.None
+    }
+    let bytes = match bytes_opt {
+        .Some(b) => b,
+        .None => return (),
+    }
+    if blake3_hex(bytes.clone()) != hash {
+        return ()
+    }
+    let page: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.Value.parse_bytes(bytes)?)
+    } catch {
+        _ => Option<std.json.Value>.None
+    }
+    let page_val = match page {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let blob_val = match json_get(page_val, "blob") {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let blob = match parse_blob(blob_val) {
+        .Some(b) => b,
+        .None => return (),
+    }
+    if !scan_blob_present(s, blob.clone()) {
+        return ()
+    }
+    let n = take.start
+    while n < take.end {
+        let hint = blob.path.clone()
+        scan_frame(mut s, shot.clone(), mut take, n, hint)?
+        n = n + 1i32
+    }
+    ()
+}
+
+priv fn rank_better(new_non_png: bool, new_file: str, old_non_png: bool, old_file: str) -> bool {
+    if new_non_png != old_non_png {
+        return !new_non_png
+    }
+    std.text.cmp(new_file, old_file) == std.Ordering.Less
+}
+
+priv fn scan_loose(mut s: Scan, shot: str, mut take: EditTake, hint: str) needs { std.sys.Fs } fails { RemoteEditError } {
+    let frames = std.BTreeMap.new<i32, (bool, str)>()
+    let files = scan_watch(mut s, hint.clone(), false)?
+    for file0 in files {
+        let file = file0.clone()
+        if !std.text.starts_with(file, "frame_") {
+            continue
+        }
+        let rest = file[6u64..].clone()
+        // rsplit_once('.')
+        let dot: i64 = -1i64
+        let k: u64 = rest.len()
+        while k > 0u64 {
+            let idx = k - 1u64
+            if std.text.byte(rest, idx) == 46u8 {
+                dot = idx.to_i64()
+                break
+            }
+            k = idx
+        }
+        if dot < 0i64 {
+            continue
+        }
+        let di = dot.to_u64()
+        let code = rest[0u64..di].clone()
+        let ext = rest[di + 1u64..].clone()
+        let n_opt = parse_i32_strict(code.clone())
+        let n = match n_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if n < take.start || n >= take.end {
+            continue
+        }
+        let ok_ext = ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "exr" || ext == "webp"
+        if !ok_ext || code != format_frame_code(n) {
+            continue
+        }
+        let non_png = ext != "png"
+        let replace = true
+        let old_opt = frames.get_cloned(n)
+        match old_opt {
+            .Some(old) => {
+                if !rank_better(non_png, file.clone(), old.0, old.1.clone()) {
+                    replace = false
+                }
+            },
+            .None => {},
+        }
+        if replace {
+            frames.insert(n, (non_png, file.clone()))
+        }
+    }
+    let keys = frames.keys_cloned()
+    for n in keys {
+        let pair_opt = frames.get_cloned(n)
+        match pair_opt {
+            .Some(pair) => {
+                let hint_full = "${hint}/${pair.1}"
+                scan_frame(mut s, shot.clone(), mut take, n, hint_full)?
+            },
+            .None => {},
+        }
+    }
+    ()
+}
+
+pub fn json_label(v: std.json.Value) -> Option<str> {
+    match v.clone().as_str() {
+        .Some(s) => {
+            if name_ok(s) { Option<str>.Some(s) } else { Option<str>.None }
+        },
+        .None => {
+            match json_get_str(v, "name") {
+                .Some(s) => if name_ok(s) { Option<str>.Some(s) } else { Option<str>.None },
+                .None => Option<str>.None,
+            }
+        },
+    }
+}
+
+priv fn scan_describe(mut s: Scan, mut take: EditTake, scene: std.json.Value) -> () fails { RemoteEditError } {
+    let camera_val = match json_get(scene.clone(), "camera") { .Some(v) => v, .None => std.json.Value.Null }
+    let camera = match json_label(camera_val.clone()) { .Some(x) => x, .None => "".clone() }
+    let lens_f: f64 = 0.0
+    let lens_opt: Option<f64> = json_get_f64(camera_val.clone(), "lens_mm")
+    match lens_opt {
+        .Some(v) => lens_f = v,
+        .None => {
+            match json_get_f64(scene.clone(), "lens_mm") {
+                .Some(v) => lens_f = v,
+                .None => {},
+            }
+        },
+    }
+    let lens32 = lens_f.to_f32()
+    let lens: f32 = 0.0
+    if lens32.is_finite() && lens32 > 0.0f32 {
+        lens = lens32
+    }
+    take.camera = camera.clone()
+    take.lens = lens
+    s.metadata = budget_take(s.metadata, 32u64 + take.id.len() + camera.len())?
+    match json_get(scene, "objects") {
+        .Some(ov) => {
+            let limit = if ov.len() < INDEX_MAX_OBJECTS { ov.len() } else { INDEX_MAX_OBJECTS }
+            let i: u64 = 0u64
+            while i < limit {
+                let item = json_at(ov.clone(), i)
+                match json_label(item) {
+                    .Some(label) => {
+                        let cost = 16u64 + label.len()
+                        s.metadata = budget_take(s.metadata, cost)?
+                        take.objects.push(label)
+                    },
+                    .None => {},
+                }
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+    (())
+}
+
+priv fn empty_take(id: str, start: i32, end: i32, registered: bool) -> EditTake {
+    EditTake {
+        id: id.clone(),
+        start: start,
+        end: end,
+        registered: registered,
+        camera: "".clone(),
+        lens: 0.0f32,
+        objects: Vec.new<str>(),
+        ranges: Vec.new<EditRange>(),
+    }
+}
+
+priv fn scan_alternates(mut s: Scan, shot: str, registered: TimeShot, scene: std.json.Value, mut takes: Vec<EditTake>) needs { std.sys.Fs } fails { RemoteEditError } {
+    let root = "shots/${shot}/frames"
+    let ids = scan_watch(mut s, root.clone(), true)?
+    let added = Vec.new<EditTake>()
+    for id in ids {
+        if registered.takes.contains(id.clone()) {
+            continue
+        }
+        let hint = "${root}/${id}"
+        let take = empty_take(id.clone(), -2147483648i32, 2147483647i32, false)
+        scan_loose(mut s, shot.clone(), mut take, hint)?
+        if take.ranges.len() > 0u64 {
+            let first = take.ranges[0].start
+            let last = take.ranges[take.ranges.len() - 1u64].end
+            take.start = first
+            take.end = last
+            scan_describe(mut s, mut take, scene.clone())?
+            added.push(take)
+        }
+    }
+    added.sort_by({ a, b => std.text.cmp(a.id, b.id) })
+    for t in added {
+        takes.push(t.clone())
+    }
+    ()
+}
+
+pub fn build_index(project_dir: str, t: Timeline) -> Index needs { std.sys.Fs, ba_bridge.Bridge }  fails { RemoteEditError } {
+    if t.shots.len() > INDEX_MAX_SHOTS {
+        fail edit_error("too many edit shots")
+    }
+    let disc = Discovery {
+        has_blobs: false,
+        blobs_mtime_ns: 0i64,
+        blobs_len: 0u64,
+        lists: Map.new<str, DiscoveryList>(),
+    }
+    let scan = Scan {
+        dir: project_dir.clone(),
+        blobs_present: false,
+        blobs_path: "".clone(),
+        index: Index {
+            shots: Vec.new<EditShot>(),
+            files: Map.new<str, str>(),
+            discovery: disc,
+        },
+        entries: INDEX_MAX_ENTRIES,
+        pages: SCAN_PAGES,
+        strings: SCAN_STRINGS,
+        metadata: SCAN_METADATA,
+    }
+    match directory(scan.dir.clone(), "media/blobs") {
+        .Some(d) => {
+            scan.blobs_present = true
+            scan.blobs_path = d.path
+            scan.index.discovery.has_blobs = true
+            scan.index.discovery.blobs_mtime_ns = d.mtime_ns
+            scan.index.discovery.blobs_len = d.len
+        },
+        .None => {},
+    }
+    if t.notes.len() > INDEX_MAX_NOTES {
+        fail edit_error("too many edit notes")
+    }
+    let retakes = Set.new<str>()
+    let note_ids = t.notes.clone()
+    for note_id in note_ids {
+        if std.text.starts_with(note_id, "retake:") {
+            retakes.insert(note_id[7u64..].clone())
+        }
+    }
+    let shot_keys = t.shots.keys_cloned()
+    for shot in shot_keys {
+        let record = match t.shots.get_cloned(shot.clone()) { .Some(v) => v, .None => continue }
+        if !name_ok(shot.clone()) || !name_ok(record.pick.clone()) {
+            fail edit_error("invalid edit shot")
+        }
+        let cost = 16u64 + shot.len() + record.pick.len()
+        scan.metadata = budget_take(scan.metadata, cost)?
+        let local: std.json.Value = std.json.Value.Null
+        if component_ok(shot.clone()) {
+            let scene_path = "shots/${shot}/scene.json"
+            match scan_page(mut scan, scene_path, Option<str>.None, 1048576u64)? {
+                .Some(v) => local = v,
+                .None => {},
+            }
+        }
+        let takes = Vec.new<EditTake>()
+        let take_keys = record.takes.keys_cloned()
+        for tid in take_keys {
+            let src = match record.takes.get_cloned(tid.clone()) { .Some(v) => v, .None => continue }
+            if !name_ok(tid.clone()) {
+                fail edit_error("invalid edit take")
+            }
+            let take = empty_take(tid.clone(), src.avail_start, src.avail_end, true)
+            match src.scene_hash {
+                .Some(pin) => {
+                    let scene_path = "history/scenes/${pin}.json"
+                    let page_opt = scan_page(mut scan, scene_path, Option<str>.Some(pin), 1048576u64)?
+                    let scene_val = match page_opt { .Some(v) => v, .None => std.json.Value.Null }
+                    scan_describe(mut scan, mut take, scene_val)?
+                },
+                .None => scan_describe(mut scan, mut take, local.clone())?,
+            }
+            let kind = src.source_kind.clone()
+            if kind == "reel" {
+                scan_reel(mut scan, shot.clone(), mut take, src.source_index.clone())?
+            } else if kind == "raster_reel" {
+                let page_path = "history/rasters/${src.source_index}.json"
+                let page_opt = scan_page(mut scan, page_path, Option<str>.Some(src.source_index.clone()), 33554432u64)?
+                match page_opt {
+                    .Some(page) => {
+                        let blobs = Vec.new<BlobRec>()
+                        let bn = page.len()
+                        let bi: u64 = 0u64
+                        while bi < bn {
+                            match parse_blob(json_at(page.clone(), bi)) {
+                                .Some(b) => blobs.push(b),
+                                .None => {},
+                            }
+                            bi = bi + 1u64
+                        }
+                        let diff = (take.end.to_i64() - take.start.to_i64()).abs().to_u64()
+                        let count = blobs.len()
+                        if count == 1u64 || count == diff {
+                            let sequence = count > 1u64
+                            let idx: u64 = 0u64
+                            let n = take.start
+                            while n < take.end {
+                                let pick = if sequence { idx } else { 0u64 }
+                                if pick < count {
+                                    let blob = blobs[pick].clone()
+                                    if scan_blob_present(scan, blob.clone()) {
+                                        let hint = blob.path.clone()
+                                        scan_frame(mut scan, shot.clone(), mut take, n, hint)?
+                                    }
+                                }
+                                idx = idx + 1u64
+                                n = n + 1i32
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            } else if kind == "image" {
+                scan_still(mut scan, shot.clone(), mut take, src.asset_hash.clone())?
+            } else if kind == "frames" || kind == "sequence" {
+                scan_loose(mut scan, shot.clone(), mut take, src.directory.clone())?
+            } else if component_ok(shot.clone()) && component_ok(tid.clone()) {
+                let hint = "shots/${shot}/frames/${tid}"
+                scan_loose(mut scan, shot.clone(), mut take, hint)?
+            }
+            takes.push(take)
+        }
+        let takes2 = takes
+        if component_ok(shot.clone()) {
+            scan_alternates(mut scan, shot.clone(), record.clone(), local, mut takes2)?
+        }
+        if takes2.len() > INDEX_MAX_TAKES {
+            fail edit_error("too many edit takes")
+        }
+        let is_retake = retakes.contains(shot.clone())
+        scan.index.shots.push(EditShot {
+            id: shot.clone(),
+            pick: record.pick.clone(),
+            retake: is_retake,
+            takes: takes2,
+        })
+    }
+    (scan.index)
+}

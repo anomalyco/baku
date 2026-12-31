@@ -383,9 +383,9 @@ pub fn is_protected_baku_cache_path(path: &Path) -> bool {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let canon = std::fs::canonicalize(&abs).ok();
     for protected in [
-        ba_protocol::platform::config_dir(),
-        ba_protocol::platform::state_dir(),
-        ba_protocol::platform::runtime_dir(),
+        ba_core::engine_abi::platform::config_dir(),
+        ba_core::engine_abi::platform::state_dir(),
+        ba_core::engine_abi::platform::runtime_dir(),
     ] {
         let p_abs = std::path::absolute(&protected).unwrap_or(protected);
         if abs.starts_with(&p_abs) {
@@ -407,7 +407,7 @@ pub fn is_protected_baku_cache_path(path: &Path) -> bool {
 /// so farm export can package `.bsnow` caches cleanly.
 pub fn default_snow_cache_root() -> std::path::PathBuf {
     #[cfg(unix)]
-    if let Some(home) = ba_protocol::platform::home_dir() {
+    if let Some(home) = ba_core::engine_abi::platform::home_dir() {
         let candidate = home.join(".cache").join("baku-sim").join("snow");
         if !is_protected_baku_cache_path(&candidate) {
             return candidate;

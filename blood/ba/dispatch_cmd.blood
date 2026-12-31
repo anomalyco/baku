@@ -1,308 +1,335 @@
 namespace ba_cli
 
-/// Bake token normalization mode for registry commands.
-@derive(Copy, Eq)
-pub enum BakeNorm {
-    None,
-    KebabOnly,
-    Cycles,
-}
+// Pure-Blood command routing and bake token normalization (port of
+// crates/ba-cli/src/args.rs normalize_bake_tokens and host_bridge dispatch).
 
-/// Static dispatch classification before dynamic `Bridge` predicates
-/// (`cli_cloud_selected`, `cli_is_diff_cmd`, `cli_is_tasks_word`).
-@derive(Eq)
-pub enum CommandRoute {
-    Subcmd { verb: str },
-    Edit,
-    RenderSequence,
-    StatusEmpty,
-    Registry { cmd: str, bake: BakeNorm },
-}
-
-/// Canonicalize command aliases handled on the `run_command` path.
-pub fn canonical_command(cmd: str) -> str {
-    if cmd == "lint" {
-        "scene.lint"
-    } else {
-        cmd.clone()
-    }
-}
-
-/// Select the bake flag normalization mode for a canonical command name.
-pub fn bake_norm_mode(cmd: str) -> BakeNorm {
-    if cmd == "bake" || cmd == "bake.cycles" {
-        BakeNorm.Cycles
-    } else if cmd == "bake.snow" {
-        BakeNorm.KebabOnly
-    } else {
-        BakeNorm.None
-    }
-}
-
-/// Classify a command statically before consulting dynamic `Bridge` predicates.
-pub fn classify_command(cmd: str, args_empty: bool) -> CommandRoute {
-    if cmd == "farm"
-        || cmd == "diag"
-        || cmd == "gpu"
-        || cmd == "image"
-        || cmd == "texture"
-        || cmd == "worker"
-        || cmd == "mcp"
-        || cmd == "update"
-        || cmd == "changelog"
-        || cmd == "daemon"
-        || cmd == "observe"
-        || cmd == "fluid"
-        || cmd == "extension"
-    {
-        return CommandRoute.Subcmd { verb: cmd.clone() }
-    }
-    if cmd == "ext" {
-        return CommandRoute.Subcmd { verb: "extension" }
-    }
-    if cmd == "edit" {
-        return CommandRoute.Edit
-    }
-    if cmd == "render.sequence" {
-        return CommandRoute.RenderSequence
-    }
-    if cmd == "status" && args_empty {
-        return CommandRoute.StatusEmpty
-    }
-    let canonical = canonical_command(cmd)
-    let bake = bake_norm_mode(canonical)
-    CommandRoute.Registry { cmd: move canonical, bake }
-}
-
-/// True when any token requests command help (`--help` or `-h`).
-pub fn has_help_flag(args: Vec<str>) -> bool {
-    let i: u64 = 0
-    while i < args.len() {
-        let tok = args[i]
-        if tok == "--help" || tok == "-h" {
-            return true
-        }
-        i = i + 1
-    }
-    false
-}
-
-/// Return a new `Vec<str>` containing `head` followed by all items in `tail`.
-pub fn prepend_arg(head: str, tail: Vec<str>) -> Vec<str> {
-    let out = Vec.with_capacity<str>(tail.len() + 1)
-    out.push(head.clone())
-    let i: u64 = 0
-    while i < tail.len() {
-        out.push(tail[i].clone())
-        i = i + 1
-    }
-    out
-}
-
-/// Dispatch a standalone CLI subcommand through `libba_ffi`.
-pub fn exec_subcmd(g: Globals, verb: str, args: Vec<str>) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
-    cli_subcmd(
-        verb,
-        globals_to_bsl(g),
-        ba_bridge.encode_bsl(args),
-    )
-}
-
-/// Dispatch an `Invocation::Run` command (plus direct subcommand verbs) with
-/// exact routing parity with `crates/ba-cli/src/main.rs`.
-pub fn exec_command(g: Globals, farm_env: ba_farm.FarmEnv, cmd: str, args: Vec<str>) -> i32
-    needs { ba_bridge.Bridge, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_farm.FarmOs, tls.Tls }
-{
-    let route = classify_command(cmd, args.is_empty())
-    match route {
-        .Subcmd { verb } => {
-            if verb == "farm" {
-                return ba_farm.cfarm_run(farm_env, globals_to_bsl(g), args)
-            }
-            if verb == "worker" {
-                return ba_farm.cworker_run(farm_env, globals_to_bsl(g), args)
-            }
-            return exec_subcmd(g, verb, args)
-        }
-        .Edit => {
-            return cli_edit_exec(
-                globals_to_bsl(g),
-                ba_bridge.encode_bsl(args),
-            )
-        }
-        .RenderSequence => {
-            if !g.native_strict && ba_farm.cfarm_selected(args) {
-                return ba_farm.cfarm_run_render(farm_env, globals_to_bsl(g), cmd, args)
-            }
-        }
-        .StatusEmpty => {
-            let empty = Vec.new<str>()
-            return cli_run_command(
-                "status",
-                globals_to_bsl(g),
-                ba_bridge.encode_bsl(empty),
-            )
-        }
-        .Registry => {
-            if cmd == "render.frame"
-                && !g.native_strict
-                && ba_farm.cfarm_selected(args)
-            {
-                return ba_farm.cfarm_run_render(farm_env, globals_to_bsl(g), cmd, args)
-            }
-        }
-    }
-
-    let cmd_bytes = std.bytes.of_str(cmd)
-    if cli_is_diff_cmd(cmd_bytes) != 0 {
-        let prefixed = prepend_arg(cmd, args)
-        return exec_subcmd(g, "diff", prefixed)
-    }
-    if cli_is_tasks_word(cmd_bytes) != 0 {
-        let prefixed = prepend_arg(cmd, args)
-        return exec_subcmd(g, "tasks", prefixed)
-    }
-
-    let canonical = canonical_command(cmd)
-    let g_bsl = globals_to_bsl(g)
-    if has_help_flag(args) {
-        if canonical == "scene.lint" {
-            let empty = Vec.new<str>()
-            return cli_registry(
-                ba_bridge.REG_LINT_HELP,
-                g_bsl,
-                ba_bridge.encode_bsl(empty),
-            )
-        }
-        if canonical == "bake" {
-            let empty = Vec.new<str>()
-            return cli_registry(
-                ba_bridge.REG_BAKE_HELP,
-                g_bsl,
-                ba_bridge.encode_bsl(empty),
-            )
-        }
-        let one = Vec.with_capacity<str>(1)
-        one.push(canonical.clone())
-        return cli_registry(
-            ba_bridge.REG_DESCRIBE,
-            g_bsl,
-            ba_bridge.encode_bsl(one),
-        )
-    }
-
-    let mode = bake_norm_mode(canonical)
-    match mode {
-        .Cycles => {
-            let normalized = normalize_bake_tokens(args, true)
-            cli_run_command(
-                canonical,
-                g_bsl,
-                ba_bridge.encode_bsl(normalized),
-            )
-        }
-        .KebabOnly => {
-            let normalized = normalize_bake_tokens(args, false)
-            cli_run_command(
-                canonical,
-                g_bsl,
-                ba_bridge.encode_bsl(normalized),
-            )
-        }
-        .None => {
-            cli_run_command(
-                canonical,
-                g_bsl,
-                ba_bridge.encode_bsl(args),
-            )
-        }
-    }
-}
-
-/// Normalize flag spellings for `ba bake`, `ba bake.cycles` and `ba bake.snow`
-/// before forwarding tokens via packed BSL1 to `Bridge.cli_run_command`.
-///
-/// Kebab-case flags become canonical snake_case parameter names. When
-/// `cycles_aliases` is true, `--no-pass-direct`, `--no-pass-indirect` and
-/// `--no-pass-color` (without inline `=`) become `--pass_*=false`,
-/// `--selected-to-active` becomes `--use_selected_to_active`, and `--sources`
-/// or `--high` becomes `--source_objects`. Flag values (including raw
-/// comma-separated `source_objects`, `material_slots` and `pass_filter`
-/// values) and everything from `--` onward are passed through unchanged;
-/// `crates/ba-cli/src/host_bridge.rs::run_command` performs final coercion via
-/// `args::normalize_bake_tokens`.
-pub fn normalize_bake_tokens(tokens: Vec<str>, cycles_aliases: bool) -> Vec<str> {
+pub fn normalize_bake_tokens(tokens: Vec<str>, cycles_bake: bool) -> Vec<str> {
     let normalized = Vec.with_capacity<str>(tokens.len())
     let index: u64 = 0
     while index < tokens.len() {
-        let token = tokens[index]
+        let token = tokens[index].clone()
         if token == "--" {
             while index < tokens.len() {
                 normalized.push(tokens[index].clone())
-                index = index + 1
+                index = index + 1u64
             }
             break
         }
-        if !token.starts_with("--") {
+        if !std.text.starts_with(token.clone(), "--") {
             normalized.push(token.clone())
-            index = index + 1
+            index = index + 1u64
             continue
         }
-
         let rest = token[2..token.len()].clone()
-        let eq_pos = find_eq(rest)
-        let raw_name = ""
-        let has_inline = false
-        let inline_val = ""
-        if eq_pos is .Some(pos) {
-            raw_name = rest[0..pos].clone()
-            inline_val = rest[pos + 1..rest.len()].clone()
-            has_inline = true
-        } else {
-            raw_name = rest
+        let raw_name = rest.clone()
+        let inline: Option<str> = .None
+        if dc_split_once(rest.clone(), "=") is .Some(pair) {
+            raw_name = pair.0
+            inline = .Some(pair.1)
         }
-
-        let name = raw_name.replace("-", "_")
-        if cycles_aliases {
-            if !has_inline && name == "no_pass_direct" {
-                normalized.push("--pass_direct=false")
-                index = index + 1
+        let name = std.text.replace(raw_name.clone(), "-", "_")
+        if cycles_bake {
+            if inline is .None && name == "no_pass_direct" {
+                normalized.push("--pass_direct=false".clone())
+                index = index + 1u64
                 continue
             }
-            if !has_inline && name == "no_pass_indirect" {
-                normalized.push("--pass_indirect=false")
-                index = index + 1
+            if inline is .None && name == "no_pass_indirect" {
+                normalized.push("--pass_indirect=false".clone())
+                index = index + 1u64
                 continue
             }
-            if !has_inline && name == "no_pass_color" {
-                normalized.push("--pass_color=false")
-                index = index + 1
+            if inline is .None && name == "no_pass_color" {
+                normalized.push("--pass_color=false".clone())
+                index = index + 1u64
                 continue
             }
             if name == "selected_to_active" {
-                name = "use_selected_to_active"
+                name = "use_selected_to_active".clone()
             } else if name == "sources" || name == "high" {
-                name = "source_objects"
+                name = "source_objects".clone()
             }
         }
-
-        if has_inline {
-            normalized.push("--$name=$inline_val")
-        } else {
-            normalized.push("--$name")
+        if name == "source_objects" || name == "material_slots" || name == "pass_filter" {
+            let next_val: Option<str> = .None
+            if inline is .None && index + 1u64 < tokens.len() {
+                let next = tokens[index + 1u64].clone()
+                if !std.text.starts_with(next.clone(), "--") {
+                    next_val = .Some(next)
+                }
+            }
+            if inline is .Some(iv) {
+                if !std.text.starts_with(std.text.trim_start(iv.clone()), "[") {
+                    let csv = dc_csv_array_value(name.clone(), iv.clone())
+                    normalized.push("--${name}=${csv}")
+                    index = index + 1u64
+                    continue
+                }
+            } else if next_val is .Some(nv) {
+                if !std.text.starts_with(std.text.trim_start(nv.clone()), "[") {
+                    let csv = dc_csv_array_value(name.clone(), nv.clone())
+                    normalized.push("--${name}=${csv}")
+                    index = index + 2u64
+                    continue
+                }
+            }
         }
-        index = index + 1
+        if inline is .Some(v) {
+            normalized.push("--${name}=${v}")
+        } else {
+            normalized.push("--${name}")
+        }
+        index = index + 1u64
     }
     normalized
 }
 
-priv fn find_eq(s: str) -> Option<u64> {
+priv fn dc_split_once(s: str, needle: str) -> Option<(str, str)> {
+    if needle.is_empty() {
+        return .Some(("".clone(), s.clone()))
+    }
     let i: u64 = 0
-    while i < s.len() {
-        if s.byte(i) == 61 {
-            return .Some(i)
+    while i + needle.len() <= s.len() {
+        if std.text.matches_at(s, i, needle) {
+            return .Some((s[0..i].clone(), s[i + needle.len()..s.len()].clone()))
         }
-        i = i + 1
+        i = i + 1u64
     }
     .None
+}
+
+priv fn dc_split_commas(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == 44u8 {
+            out.push(raw[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dc_parse_i64(raw: str) -> Option<i64> {
+    let t = std.text.trim(raw)
+    if t.len() == 0u64 {
+        return .None
+    }
+    let r: Option<i64> = try {
+        let n = std.text.parse_i64(t)?
+        .Some(n)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    r
+}
+
+priv fn dc_csv_array_value(name: str, raw: str) -> str {
+    let pieces = dc_split_commas(raw)
+    let parts = Vec.with_capacity<str>(pieces.len())
+    let i: u64 = 0
+    while i < pieces.len() {
+        let p = std.text.trim(pieces[i].clone())
+        if p.len() > 0u64 {
+            parts.push(p)
+        }
+        i = i + 1u64
+    }
+    if name == "material_slots" {
+        let nums = Vec.with_capacity<std.json.Value>(parts.len())
+        let all_ok = true
+        let j: u64 = 0
+        while j < parts.len() {
+            match dc_parse_i64(parts[j].clone()) {
+                .Some(n) => nums.push(std.json.Value.from_i64(n))
+                .None => all_ok = false
+            }
+            j = j + 1u64
+        }
+        if all_ok {
+            let b = std.buf.new<std.json.Value>()
+            let k: u64 = 0
+            while k < nums.len() {
+                std.buf.push(mut b, nums[k].clone())
+                k = k + 1u64
+            }
+            return std.json.Value.encode(.List { items: b })
+        }
+    }
+    let b = std.buf.new<std.json.Value>()
+    let k: u64 = 0
+    while k < parts.len() {
+        std.buf.push(mut b, .Str { value: parts[k].clone() })
+        k = k + 1u64
+    }
+    std.json.Value.encode(.List { items: b })
+}
+
+pub fn has_help_flag(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--help" || args[i] == "-h" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn prepend_arg(head: str, tail: Vec<str>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(tail.len() + 1u64)
+    out.push(head.clone())
+    let i: u64 = 0
+    while i < tail.len() {
+        out.push(tail[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn exec_subcmd(g: Globals, verb: str, args: Vec<str>) -> i32
+    needs { std.sys.Host, std.sys.Threads, std.os.Libc, ba_bridge.Bridge, ba_supervisor.SupOs, tls.Tls } {
+    if verb == "daemon" {
+        return exec_daemon(g, args)
+    }
+    if verb == "session_list" || verb == "session.list" {
+        return exec_session_list(g, args)
+    }
+    if verb == "observe" {
+        return exec_observe(g, args)
+    }
+    if verb == "extension" {
+        return exec_extension(g, args)
+    }
+    if verb == "fluid" {
+        return exec_fluid(g, args)
+    }
+    if verb == "mcp" {
+        return exec_mcp(g, args)
+    }
+    if verb == "diag" {
+        return exec_diag(g, args)
+    }
+    if verb == "gpu" {
+        return exec_gpu(g, args)
+    }
+    if verb == "edit" {
+        return exec_edit(g, args)
+    }
+    if verb == "diff" {
+        if args.len() > 0u64 && is_diff_cmd(args[0].clone()) {
+            let first = args[0].clone()
+            let rest = dc_slice_from(args, 1u64)
+            return exec_diff(g, first, rest)
+        }
+        return exec_diff(g, "diff".clone(), args)
+    }
+    if verb == "image" {
+        return exec_image(g, args)
+    }
+    if verb == "texture" {
+        return exec_texture(g, args)
+    }
+    if verb == "update" {
+        return exec_update(g, args)
+    }
+    if verb == "changelog" {
+        return exec_changelog(g, args)
+    }
+    if verb == "cycles_serve" || verb == "__cycles_serve" {
+        if args.len() == 0u64 {
+            let err = cli_err_parse("cycles_serve requires a binary path", "")
+            return cli_print_err(err, g.pretty)
+        }
+        return exec_cycles_serve(args[0].clone())
+    }
+    if verb == "tasks" {
+        if args.len() == 0u64 {
+            let err = cli_err_parse("tasks subcommand requires a command word", "")
+            return cli_print_err(err, g.pretty)
+        }
+        let first = args[0].clone()
+        let rest = dc_slice_from(args, 1u64)
+        return exec_tasks(g, first, rest)
+    }
+    if is_diff_cmd(verb.clone()) {
+        return exec_diff(g, verb, args)
+    }
+    if is_tasks_word(verb.clone()) {
+        return exec_tasks(g, verb, args)
+    }
+    let err = cli_err_parse("unknown CLI subcommand '${verb}'", "")
+    cli_print_err(err, g.pretty)
+}
+
+pub fn dc_slice_from(items: Vec<str>, start: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = start
+    while i < items.len() {
+        out.push(items[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn exec_command(g: Globals, farm_env: ba_farm.FarmEnv, cmd: str, args: Vec<str>) -> i32
+    needs { std.sys.Host, std.sys.Threads, std.os.Libc, ba_bridge.Bridge, ba_supervisor.SupOs, ba_farm.FarmOs, tls.Tls } {
+    if cmd == "farm" {
+        return ba_farm.cfarm_run(farm_env, globals_to_bsl(g), args)
+    }
+    if (cmd == "render.sequence" || cmd == "render.frame") && !g.native_strict &&
+        ba_farm.cfarm_selected(args.clone()) {
+        return ba_farm.cfarm_run_render(farm_env, globals_to_bsl(g), cmd, args)
+    }
+    if cmd == "worker" {
+        return ba_farm.cworker_run(farm_env, globals_to_bsl(g), args)
+    }
+    if cmd == "diag" {
+        return exec_diag(g, args)
+    }
+    if cmd == "gpu" {
+        return exec_gpu(g, args)
+    }
+    if cmd == "edit" {
+        return exec_edit(g, args)
+    }
+    if is_diff_cmd(cmd.clone()) {
+        return exec_diff(g, cmd, args)
+    }
+    if cmd == "image" {
+        return exec_image(g, args)
+    }
+    if cmd == "texture" {
+        return exec_texture(g, args)
+    }
+    if cmd == "status" && args.len() == 0u64 {
+        return cli_run_command(g, "status".clone(), Vec.new<str>())
+    }
+    if is_tasks_word(cmd.clone()) {
+        return exec_tasks(g, cmd, args)
+    }
+    if cmd == "fluid" {
+        return exec_fluid(g, args)
+    }
+    if cmd == "extension" || cmd == "ext" {
+        return exec_extension(g, args)
+    }
+    if cmd == "mcp" {
+        return exec_mcp(g, args)
+    }
+    if cmd == "update" {
+        return exec_update(g, args)
+    }
+    if cmd == "changelog" {
+        return exec_changelog(g, args)
+    }
+    if cmd == "daemon" {
+        return exec_daemon(g, args)
+    }
+    if cmd == "observe" {
+        return exec_observe(g, args)
+    }
+    cli_run_command(g, cmd, args)
 }

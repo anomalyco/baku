@@ -403,7 +403,7 @@ fn run_suite(args: &EvalArgs) -> Result<bool, String> {
         .or_else(|| matrix_cfg.as_ref().and_then(|m| m.n_concurrent))
         .unwrap_or(1);
     // GPU admission control: serialize GPU trials so we never oversubscribe VRAM
-    // or deadlock against ba-daemon's own ba_supervisor::gpu_slot lock.
+    // or deadlock against ba-daemon's own GPU slot lock.
     let n_concurrent = if device != "CPU" && requested_conc > 1 {
         eprintln!("[eval] note: clamping --n-concurrent {requested_conc} -> 1 for device {device}");
         1

@@ -8,7 +8,7 @@
 //! dispatch every explicit kind and ID into a BTreeMap named `describes`,
 //! then pack the compact serde_json object `{describes,index}` with the
 //! encoder below. Sorting keys makes the snapshot independent of registry order.
-use ba_protocol::{CommandError, ErrorCode};
+use crate::engine_abi::{CommandError, ErrorCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};

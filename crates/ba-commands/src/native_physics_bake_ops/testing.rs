@@ -1,7 +1,7 @@
 //! Fixtures for this module's unit tests.
 
 use super::{DirectHost, GpuHooks, NativeContext, NativeEngine, ResetSpec};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::Value;
 
 /// The factory document: a cube, a light and a camera.
@@ -74,22 +74,20 @@ pub fn fixture(name: &str) -> NativeEngine {
     NativeEngine::from_bytes(bytes).unwrap()
 }
 
-/// Check `params` and `result` of `command` against the schemas `ba-spec` publishes for it.
+/// Check params and result of command against the specification hook (no-op without a hook).
 pub fn assert_contract(command: &str, params: &Value, result: &Value) {
-    static SPECS: std::sync::OnceLock<ba_spec::SpecRegistry> = std::sync::OnceLock::new();
-    let specs = SPECS.get_or_init(ba_spec::SpecRegistry::load_all);
-    let spec = specs
-        .describable(command)
-        .unwrap_or_else(|| panic!("{command} has no spec"));
-    let problems = ba_spec::validate_params(params, &spec.params_schema);
-    assert!(problems.is_empty(), "{command} params: {problems:?}");
-    let problems = ba_spec::validate_params(
-        &serde_json::json!({"result":result}),
-        &serde_json::json!({"type":"object","properties":{"result":spec.result_schema},"required":["result"]}),
-    );
+    match crate::spec_abi::admit_via_hook(command, params) {
+        Some(crate::spec_abi::AdmitResult::Admitted { .. }) | None => {}
+        Some(crate::spec_abi::AdmitResult::Unknown) => panic!("{command} has no spec"),
+        Some(crate::spec_abi::AdmitResult::Invalid { message, .. }) => {
+            panic!("{command} params: {message}")
+        }
+    }
+    let problems = crate::spec_abi::check_result(command, result);
     assert!(
         problems.is_empty(),
-        "{command} result: {problems:?}\n{result:#}"
+        "{command} result: {problems:?}
+{result:#}"
     );
 }
 

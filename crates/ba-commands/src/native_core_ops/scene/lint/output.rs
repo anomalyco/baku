@@ -2,7 +2,7 @@
 use crate::native_core_ops::NativeCommandContext;
 use crate::native_core_ops::support::{shim, validation};
 use ba_core::dom::{Kind, NativeEngine, ShimError};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
 use std::{

@@ -4,6 +4,9 @@
 pub mod blend_digest;
 pub mod blood_compile;
 pub mod compact;
+pub mod engine_os;
+#[cfg(feature = "farm")]
+pub mod farm_abi;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod external;
 pub mod file_rollback;
@@ -23,6 +26,7 @@ pub mod render_inputs;
 #[cfg(feature = "farm")]
 pub mod render_plan;
 pub mod shots;
+pub mod spec_abi;
 pub mod state;
 #[cfg(test)]
 mod tests;
@@ -34,9 +38,9 @@ pub fn ba_imaging_decode_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Stri
 }
 pub use native_core_ops::checkpoint;
 
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
-use ba_spec::{SpecRegistry, check, coerce_params};
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
 use serde_json::Value;
+use spec_abi::SpecRegistry;
 use std::collections::BTreeMap;
 
 pub use state::SessionState;
@@ -124,6 +128,65 @@ fn not_registered(cmd: &str) -> CommandError {
         ErrorCode::UnknownCommand,
         format!("Handler not registered for '{}'", cmd),
     )
+}
+
+/// Admit a command request through the specification hook (or the clean no-hook fallback).
+pub(crate) fn admit_params(
+    cmd: &str,
+    params: &Value,
+    registered: bool,
+    known_elsewhere: bool,
+) -> Result<Value, CommandError> {
+    let mut clean_params = if params.is_null() {
+        serde_json::json!({})
+    } else {
+        params.clone()
+    };
+    if matches!(cmd, "render.frame" | "render.sequence")
+        && let Some(serde_json::Value::String(engine)) = clean_params.get_mut("engine")
+        && engine == "EEVEE"
+    {
+        *engine = "BLENDER_EEVEE".to_owned();
+    }
+    match spec_abi::admit_via_hook(cmd, &clean_params) {
+        Some(spec_abi::AdmitResult::Unknown) => Err(unknown_command(cmd)
+            .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")),
+        Some(spec_abi::AdmitResult::Admitted { params, .. }) => {
+            if !registered {
+                return Err(not_registered(cmd));
+            }
+            Ok(params)
+        }
+        Some(spec_abi::AdmitResult::Invalid {
+            message,
+            hint,
+            details,
+        }) => {
+            if !registered {
+                return Err(not_registered(cmd));
+            }
+            let mut error = CommandError::new(ErrorCode::ValidationError, message);
+            if !hint.is_empty() {
+                error = error.with_hint(hint);
+            }
+            if !details.is_null() {
+                error = error.with_details(details);
+            }
+            Err(error)
+        }
+        None => {
+            if !registered {
+                return Err(if known_elsewhere {
+                    not_registered(cmd)
+                } else {
+                    unknown_command(cmd).with_hint(
+                        "Run `ba commands` or `ba search <term>` to list available commands.",
+                    )
+                });
+            }
+            Ok(clean_params)
+        }
+    }
 }
 
 /// `error` with why the rollback failed added to its details; what the handler put there
@@ -227,33 +290,8 @@ impl HandlerRegistry {
                 queued_at: None,
             });
         }
-        let spec = specs.get(cmd).ok_or_else(|| {
-            unknown_command(cmd)
-                .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")
-        })?;
-        if !self.handlers.contains_key(cmd) {
-            return Err(not_registered(cmd));
-        }
-
-        let mut clean_params = if params.is_null() {
-            serde_json::json!({})
-        } else {
-            params.clone()
-        };
-        if matches!(cmd, "render.frame" | "render.sequence")
-            && let Some(serde_json::Value::String(engine)) = clean_params.get_mut("engine")
-            && engine == "EEVEE"
-        {
-            *engine = "BLENDER_EEVEE".to_owned();
-        }
-        coerce_params(&mut clean_params, &spec.params_schema);
-        if let Err(invalid) = check(cmd, &clean_params, &spec.params_schema) {
-            return Err(
-                CommandError::new(ErrorCode::ValidationError, invalid.message)
-                    .with_hint(invalid.hint)
-                    .with_details(invalid.details),
-            );
-        }
+        let _ = specs;
+        let clean_params = admit_params(cmd, params, self.handlers.contains_key(cmd), false)?;
         // Job-submission keys are the daemon's; the handler sees only its own params.
         let (_, params) = handlers::jobs::extract_job_options(&clean_params);
         Ok(Admitted {
@@ -266,7 +304,7 @@ impl HandlerRegistry {
     /// Runs an admitted request on the engine: path expansion, then the handler under the
     /// command's GPU admission. A handler that fails leaves the scene, the document, its path
     /// and the dirty flag as it found them, unless it reports the flag it left
-    /// ([`set_dirty_override`]). The commands of `ba_spec::specs::PHASE_COMMANDS` say in their
+    /// ([`set_dirty_override`]). The commands of [`spec_abi::PHASE_COMMANDS`] say in their
     /// result where the time went (`crate::phases`).
     pub fn run(
         &self,
@@ -332,7 +370,7 @@ impl HandlerRegistry {
             ctx.state.command_count += 1;
             return Ok(val);
         }
-        let spec = specs.get(cmd).ok_or_else(|| unknown_command(cmd))?;
+        let _ = specs;
         let handler = *self.handlers.get(cmd).ok_or_else(|| not_registered(cmd))?;
         let mut clean_params = admitted.params.clone();
         // A leading `~` or `//` is resolved here, once, for every command that takes a path.
@@ -366,7 +404,7 @@ impl HandlerRegistry {
         expand_path_params(cmd, &mut clean_params, &path)?;
 
         let gpu = handlers::gpu::settings(config, engine.gpu_enabled());
-        let writes = spec.writes_scene(&clean_params);
+        let writes = spec_abi::writes_scene(cmd, &clean_params);
         let prev_dirty = state.dirty;
         // session.save, session.open and session.reset manage their own dirty flags.
         let manages_dirty = matches!(
@@ -386,7 +424,7 @@ impl HandlerRegistry {
             registered_commands: &self.names,
         };
         set_dirty_override(None);
-        let timing = ba_spec::specs::PHASE_COMMANDS
+        let timing = spec_abi::PHASE_COMMANDS
             .contains(&cmd)
             .then(phases::Scope::begin);
         let result = handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params));
@@ -435,7 +473,7 @@ impl HandlerRegistry {
                     val["render_input_error"] = Value::String(err.message);
                 }
                 ctx.state.command_count += 1;
-                if ba_spec::accepts_detail(spec) && !compact::wants_detail(&clean_params) {
+                if spec_abi::accepts_detail(cmd) && !compact::wants_detail(&clean_params) {
                     compact::compact(cmd, &clean_params, &mut val);
                 }
                 Ok(val)
@@ -558,7 +596,7 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
 pub fn expand_path(raw: &str, blend_file: &str) -> Result<String, CommandError> {
     let mut path = raw.to_string();
     if (path == "~" || path.starts_with("~/") || (cfg!(windows) && path.starts_with("~\\")))
-        && let Some(text) = ba_protocol::platform::expand_home(&path).to_str()
+        && let Some(text) = ba_core::engine_abi::platform::expand_home(&path).to_str()
     {
         path = text.to_string();
     }

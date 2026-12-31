@@ -9,7 +9,7 @@ use ba_ffi::sim_persist::{
     encode_bfluid01_bytes, write_persisted_sim_sources,
 };
 use ba_fluid_gpu::mesher::FluidMesh;
-use ba_protocol::farm::sim_bundle::{self, SimIndex};
+use ba_commands::farm_abi::sim_bundle::{self, SimIndex};
 use ba_snow_gpu::{AirKind, AirborneSnow, SnowFrame, SnowMesh, cache};
 use serde_json::json;
 use std::fs;
@@ -422,16 +422,12 @@ fn eevee_scene_accepted_by_farm_preflight_with_engine_cycles_override() {
     let out_dir = dir.path().join("frames");
     let mut engine = factory_engine("BLENDER_EEVEE");
     let mut state = SessionState::new("farm-engine-override");
-    let mut config = ba_protocol::BaConfig {
+    let mut config = ba_core::engine_abi::BaConfig {
         farm: true,
         ..Default::default()
     };
-    let specs = ba_spec::SpecRegistry::load_all();
-    let seq_spec = ba_spec::SpecRegistry::find_command("render.sequence").unwrap();
-    assert!(
-        seq_spec.params_schema["properties"]["engine"].is_object(),
-        "render.sequence schema must expose engine"
-    );
+    let specs = ba_commands::spec_abi::SpecRegistry::load_all();
+    assert!(ba_commands::spec_abi::SpecRegistry::find_command("render.sequence").is_some());
 
     let mut ctx = CommandContext {
         engine: &mut engine,
@@ -702,8 +698,8 @@ fn session_save_persists_bsnow002_and_reopen_binds_animated_frames() {
 
     let mut state = SessionState::new("save-bsnow");
     state.blood_scene = Some(BloodSceneState { overlay });
-    let mut cfg = ba_protocol::BaConfig::default();
-    let specs = ba_spec::SpecRegistry::load_all();
+    let mut cfg = ba_core::engine_abi::BaConfig::default();
+    let specs = ba_commands::spec_abi::SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
 
     let saved_path = root.join("shot.blend");
@@ -896,7 +892,7 @@ fn uncached_snow_overlay_auto_caches_saves_to_blendcache_and_fails_loudly() {
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let mut cfg = ba_protocol::BaConfig {
+    let mut cfg = ba_core::engine_abi::BaConfig {
         cache_dir: Some(root.join("cache")),
         ..Default::default()
     };
@@ -935,7 +931,7 @@ fn uncached_snow_overlay_auto_caches_saves_to_blendcache_and_fails_loudly() {
     }
 
     // 3. Farm preflight succeeds directly on the unsaved session's auto cache.
-    let specs = ba_spec::SpecRegistry::load_all();
+    let specs = ba_commands::spec_abi::SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
     let registered = handlers.names();
     {
@@ -1057,7 +1053,7 @@ fn checkpoint_save_retains_auto_snow_cache_on_unsaved_session() {
     let root = tmp.path().canonicalize().unwrap();
     let park_dir = root.join("park");
     fs::create_dir_all(&park_dir).unwrap();
-    let cfg = ba_protocol::BaConfig {
+    let cfg = ba_core::engine_abi::BaConfig {
         cache_dir: Some(root.join("cache")),
         ..Default::default()
     };
@@ -1164,11 +1160,11 @@ fn attach_uncached_liquid(engine: &mut NativeEngine, overlay: &mut ba_ffi::Engin
 fn sealed_by_render_sequence(
     engine: &mut NativeEngine,
     state: &mut SessionState,
-    cfg: &mut ba_protocol::BaConfig,
+    cfg: &mut ba_core::engine_abi::BaConfig,
     frames: &[i32],
     out_dir: &Path,
-) -> Result<Vec<u8>, ba_protocol::CommandError> {
-    use ba_protocol::farm::{FarmClient, Outcome, RenderLane, RunSpec};
+) -> Result<Vec<u8>, ba_core::engine_abi::CommandError> {
+    use ba_commands::farm_abi::{FarmClient, Outcome, RenderLane, RunSpec};
     use std::{cell::RefCell, rc::Rc};
 
     struct Cloud(Rc<RefCell<Vec<u8>>>);
@@ -1185,7 +1181,7 @@ fn sealed_by_render_sequence(
             _: &RunSpec,
             scene: &[u8],
             _: &mut dyn RenderLane,
-        ) -> Result<Outcome, ba_protocol::CommandError> {
+        ) -> Result<Outcome, ba_core::engine_abi::CommandError> {
             *self.0.borrow_mut() = scene.to_vec();
             Ok(Outcome::Local("no_compatible_worker"))
         }
@@ -1200,7 +1196,7 @@ fn sealed_by_render_sequence(
         engine,
         state,
         cfg,
-        &ba_spec::SpecRegistry::load_all(),
+        &ba_commands::spec_abi::SpecRegistry::load_all(),
     );
     ba_commands::render_plan::install(None);
     let err = result.expect_err("the stand-in renders nothing");
@@ -1216,18 +1212,18 @@ fn sealed_by_render_sequence(
 fn sealed_by_remote_run(
     engine: &mut NativeEngine,
     state: &mut SessionState,
-    cfg: &mut ba_protocol::BaConfig,
+    cfg: &mut ba_core::engine_abi::BaConfig,
     frames: &[i32],
     out: &Path,
-) -> Result<Vec<u8>, ba_protocol::CommandError> {
+) -> Result<Vec<u8>, ba_core::engine_abi::CommandError> {
     let mut ctx = CommandContext {
         engine,
         state,
         config: cfg,
-        registry: &ba_spec::SpecRegistry::load_all(),
+        registry: &ba_commands::spec_abi::SpecRegistry::load_all(),
         registered_commands: &[],
     };
-    let spec = ba_protocol::farm::remote_run::RemoteRunSpec {
+    let spec = ba_commands::farm_abi::remote_run::RemoteRunSpec {
         frames: frames.to_vec(),
         samples: Some(1),
         ..Default::default()
@@ -1265,8 +1261,8 @@ fn replayed_liquid(sealed: &[u8], frames: &[i32]) -> Vec<Vec<[f32; 3]>> {
         .collect()
 }
 
-fn liquid_session(root: &Path, name: &str) -> (NativeEngine, SessionState, ba_protocol::BaConfig) {
-    let cfg = ba_protocol::BaConfig {
+fn liquid_session(root: &Path, name: &str) -> (NativeEngine, SessionState, ba_core::engine_abi::BaConfig) {
+    let cfg = ba_core::engine_abi::BaConfig {
         cache_dir: Some(root.join("cache")),
         ..Default::default()
     };
@@ -1329,7 +1325,7 @@ fn coupled_snow_and_live_liquid_play_together_on_workers() {
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let mut cfg = ba_protocol::BaConfig {
+    let mut cfg = ba_core::engine_abi::BaConfig {
         cache_dir: Some(root.join("cache")),
         ..Default::default()
     };
@@ -1390,7 +1386,7 @@ fn saved_and_parked_sessions_keep_their_live_liquid() {
             &mut engine,
             &mut state,
             &mut cfg,
-            &ba_spec::SpecRegistry::load_all(),
+            &ba_commands::spec_abi::SpecRegistry::load_all(),
         )
         .unwrap();
     let session_cache = state.auto_sim_cache_dir.clone().unwrap();

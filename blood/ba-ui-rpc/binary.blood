@@ -1,0 +1,2232 @@
+namespace ba_ui_rpc
+
+// --- Shared error helpers ---
+
+priv fn b1_bad<T>() -> T fails { B1Error } {
+    fail B1Error { message: "invalid baku.bin-rpc/1 frame" }
+}
+
+pub fn b1_err_invalid() -> B1Error {
+    B1Error { message: "invalid baku.bin-rpc/1 frame" }
+}
+
+// --- Encoder (BKU1 metadata, 4 MiB limit, 262144 item budget) ---
+
+pub struct B1Enc {
+    pub buf: Vec<u8>,
+    pub items: u64,
+    pub ok: bool,
+}
+
+pub fn B1Enc.new() -> B1Enc {
+    B1Enc { buf: Vec.new<u8>(), items: 0u64, ok: true }
+}
+
+pub fn B1Enc.check(mut e: B1Enc) {
+    if e.buf.len() > HEADER {
+        e.ok = false
+    }
+}
+
+pub fn B1Enc.put_u8(mut e: B1Enc, v: u8) {
+    if !e.ok { return }
+    e.buf.push_byte(v)
+    e.check()
+}
+
+pub fn B1Enc.put_u32(mut e: B1Enc, v: u32) {
+    if !e.ok { return }
+    e.buf.push_u32_le(v)
+    e.check()
+}
+
+pub fn B1Enc.put_i32(mut e: B1Enc, v: i32) {
+    if !e.ok { return }
+    e.buf.push_u32_le(v.to_u32())
+    e.check()
+}
+
+pub fn B1Enc.put_u64(mut e: B1Enc, v: u64) {
+    if !e.ok { return }
+    e.buf.push_u64_le(v)
+    e.check()
+}
+
+pub fn B1Enc.put_i64(mut e: B1Enc, v: i64) {
+    if !e.ok { return }
+    e.buf.push_u64_le(v.to_u64())
+    e.check()
+}
+
+pub fn B1Enc.put_f32(mut e: B1Enc, v: f32) {
+    if !e.ok { return }
+    if !std.f32.is_finite(v) {
+        e.ok = false
+        return
+    }
+    e.buf.push_u32_le(std.f32.to_bits(v))
+    e.check()
+}
+
+pub fn B1Enc.put_f64(mut e: B1Enc, v: f64) {
+    if !e.ok { return }
+    if !std.f64.is_finite(v) {
+        e.ok = false
+        return
+    }
+    e.buf.push_u64_le(std.f64.to_bits(v))
+    e.check()
+}
+
+pub fn B1Enc.put_bool(mut e: B1Enc, v: bool) {
+    e.put_u8(if v { 1u8 } else { 0u8 })
+}
+
+pub fn B1Enc.blob(mut e: B1Enc, data: [u8]) {
+    if !e.ok { return }
+    if data.len() > HEADER {
+        e.ok = false
+        return
+    }
+    e.put_u32(data.len().to_u32())
+    if !e.ok { return }
+    e.buf.push_bytes(data)
+    e.check()
+}
+
+pub fn B1Enc.put_str(mut e: B1Enc, s: str) {
+    if !e.ok { return }
+    if s.len() > HEADER {
+        e.ok = false
+        return
+    }
+    e.put_u32(s.len().to_u32())
+    if !e.ok { return }
+    e.buf.push_str(s)
+    e.check()
+}
+
+pub fn B1Enc.raw_bytes(mut e: B1Enc, data: [u8]) {
+    if !e.ok { return }
+    e.buf.push_bytes(data)
+    e.check()
+}
+
+pub fn B1Enc.count(mut e: B1Enc, n: u64) {
+    if !e.ok { return }
+    if n > MAX_COUNT {
+        e.ok = false
+        return
+    }
+    if n > MAX_TOTAL_COUNT - e.items {
+        e.ok = false
+        return
+    }
+    e.items += n
+    e.put_u32(n.to_u32())
+}
+
+pub fn B1Enc.put_f32s(mut e: B1Enc, vals: [f32]) {
+    if !e.ok { return }
+    let i: u64 = 0
+    while i < vals.len() {
+        if !std.f32.is_finite(vals[i]) {
+            e.ok = false
+            return
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < vals.len() {
+        e.buf.push_u32_le(std.f32.to_bits(vals[i]))
+        i += 1u64
+    }
+    e.check()
+}
+
+pub fn B1Enc.opt_str(mut e: B1Enc, v: Option<str>) {
+    match v {
+        .Some(s) => {
+            e.put_bool(true)
+            e.put_str(s)
+        },
+        .None => e.put_bool(false),
+    }
+}
+
+pub fn B1Enc.opt_u64(mut e: B1Enc, v: Option<u64>) {
+    match v {
+        .Some(x) => {
+            e.put_bool(true)
+            e.put_u64(x)
+        },
+        .None => e.put_bool(false),
+    }
+}
+
+pub fn B1Enc.opt_i32(mut e: B1Enc, v: Option<i32>) {
+    match v {
+        .Some(x) => {
+            e.put_bool(true)
+            e.put_i32(x)
+        },
+        .None => e.put_bool(false),
+    }
+}
+
+pub fn B1Enc.opt_bool(mut e: B1Enc, v: Option<bool>) {
+    match v {
+        .Some(x) => {
+            e.put_bool(true)
+            e.put_bool(x)
+        },
+        .None => e.put_bool(false),
+    }
+}
+
+pub fn B1Enc.finish(move e: B1Enc) -> Result<Vec<u8>, B1Error> {
+    if !e.ok {
+        return .Err(b1_err_invalid())
+    }
+    .Ok(e.buf)
+}
+
+// --- Decoder (bounds checked against [u8]) ---
+
+pub struct B1Dec {
+    pub data: [u8],
+    pub pos: u64,
+    pub left: u64,
+    pub items: u64,
+}
+
+pub fn B1Dec.new(data: [u8], limit: u64) -> B1Dec {
+    B1Dec { data: data, pos: 0u64, left: limit, items: MAX_TOTAL_COUNT }
+}
+
+pub fn B1Dec.u8(mut d: B1Dec) -> u8 fails { B1Error } {
+    if d.left < 1u64 {
+        return b1_bad()?
+    }
+    let v = d.data[d.pos]
+    d.pos += 1u64
+    d.left -= 1u64
+    v
+}
+
+pub fn B1Dec.u32(mut d: B1Dec) -> u32 fails { B1Error } {
+    if d.left < 4u64 {
+        return b1_bad()?
+    }
+    let v = std.bytes.load_u32_le(d.data, d.pos)
+    d.pos += 4u64
+    d.left -= 4u64
+    v
+}
+
+pub fn B1Dec.i32(mut d: B1Dec) -> i32 fails { B1Error } {
+    d.u32()?.to_i32()
+}
+
+pub fn B1Dec.u64(mut d: B1Dec) -> u64 fails { B1Error } {
+    if d.left < 8u64 {
+        return b1_bad()?
+    }
+    let v = std.bytes.load_u64_le(d.data, d.pos)
+    d.pos += 8u64
+    d.left -= 8u64
+    v
+}
+
+pub fn B1Dec.i64(mut d: B1Dec) -> i64 fails { B1Error } {
+    d.u64()?.to_i64()
+}
+
+pub fn B1Dec.f32(mut d: B1Dec) -> f32 fails { B1Error } {
+    let bits = d.u32()?
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) {
+        return b1_bad()?
+    }
+    v
+}
+
+pub fn B1Dec.f64(mut d: B1Dec) -> f64 fails { B1Error } {
+    let bits = d.u64()?
+    let v = std.f64.from_bits(bits)
+    if !std.f64.is_finite(v) {
+        return b1_bad()?
+    }
+    v
+}
+
+pub fn B1Dec.boolv(mut d: B1Dec) -> bool fails { B1Error } {
+    let b = d.u8()?
+    if b == 0u8 {
+        return false
+    }
+    if b == 1u8 {
+        return true
+    }
+    b1_bad()?
+}
+
+pub fn B1Dec.raw(mut d: B1Dec, n: u64) -> Vec<u8> fails { B1Error } {
+    if d.left < n {
+        return b1_bad()?
+    }
+    let out = d.data[d.pos..d.pos + n].to_vec()
+    d.pos += n
+    d.left -= n
+    out
+}
+
+pub fn B1Dec.bytes_lp(mut d: B1Dec) -> Vec<u8> fails { B1Error } {
+    let n = d.u32()?.to_u64()
+    d.raw(n)?
+}
+
+pub fn B1Dec.str(mut d: B1Dec) -> str fails { B1Error } {
+    let bytes = d.bytes_lp()?
+    let s = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => return b1_bad()?,
+    }
+    s
+}
+
+pub fn B1Dec.count(mut d: B1Dec) -> u64 fails { B1Error } {
+    let n = d.u32()?.to_u64()
+    if n > MAX_COUNT || n > d.left {
+        return b1_bad()?
+    }
+    if n > d.items {
+        return b1_bad()?
+    }
+    d.items -= n
+    n
+}
+
+pub fn B1Dec.opt_str(mut d: B1Dec) -> Option<str> fails { B1Error } {
+    if d.boolv()? {
+        .Some(d.str()?)
+    } else {
+        .None
+    }
+}
+
+pub fn B1Dec.opt_u64(mut d: B1Dec) -> Option<u64> fails { B1Error } {
+    if d.boolv()? {
+        .Some(d.u64()?)
+    } else {
+        .None
+    }
+}
+
+pub fn B1Dec.opt_i32(mut d: B1Dec) -> Option<i32> fails { B1Error } {
+    if d.boolv()? {
+        .Some(d.i32()?)
+    } else {
+        .None
+    }
+}
+
+pub fn B1Dec.opt_bool(mut d: B1Dec) -> Option<bool> fails { B1Error } {
+    if d.boolv()? {
+        .Some(d.boolv()?)
+    } else {
+        .None
+    }
+}
+
+pub fn B1Dec.f32x2(mut d: B1Dec) -> [f32; 2] fails { B1Error } {
+    let a: [f32; 2] = [0.0f32, 0.0f32]
+    let i: u64 = 0
+    while i < 2u64 {
+        a[i] = d.f32()?
+        i += 1u64
+    }
+    a
+}
+
+pub fn B1Dec.f32x3(mut d: B1Dec) -> [f32; 3] fails { B1Error } {
+    let a: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0
+    while i < 3u64 {
+        a[i] = d.f32()?
+        i += 1u64
+    }
+    a
+}
+
+pub fn B1Dec.f32x4(mut d: B1Dec) -> [f32; 4] fails { B1Error } {
+    let a: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0
+    while i < 4u64 {
+        a[i] = d.f32()?
+        i += 1u64
+    }
+    a
+}
+
+pub fn B1Dec.f32x16(mut d: B1Dec) -> [f32; 16] fails { B1Error } {
+    let a: [f32; 16] = [0.0f32; 16]
+    let i: u64 = 0
+    while i < 16u64 {
+        a[i] = d.f32()?
+        i += 1u64
+    }
+    a
+}
+
+pub fn B1Dec.u8x32(mut d: B1Dec) -> [u8; 32] fails { B1Error } {
+    let b = d.raw(32u64)?
+    let a: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32u64 {
+        a[i] = b[i]
+        i += 1u64
+    }
+    a
+}
+
+pub fn B1Dec.strings(mut d: B1Dec) -> Vec<str> fails { B1Error } {
+    let n = d.count()?
+    let out = Vec.with_capacity<str>(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(d.str()?)
+        i += 1u64
+    }
+    out
+}
+
+pub fn B1Dec.u32s(mut d: B1Dec) -> Vec<u32> fails { B1Error } {
+    let n = d.count()?
+    let out = Vec.with_capacity<u32>(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(d.u32()?)
+        i += 1u64
+    }
+    out
+}
+
+pub fn B1Enc.strings(mut e: B1Enc, v: Vec<str>) {
+    e.count(v.len())
+    let i: u64 = 0
+    while i < v.len() && e.ok {
+        e.put_str(v[i])
+        i += 1u64
+    }
+}
+
+pub fn B1Enc.u32s(mut e: B1Enc, v: Vec<u32>) {
+    e.count(v.len())
+    let i: u64 = 0
+    while i < v.len() && e.ok {
+        e.put_u32(v[i])
+        i += 1u64
+    }
+}
+
+// --- Envelope ---
+
+pub fn b1_env_write(op: u8, flags: u8, id: u32, len: u64) -> Result<Vec<u8>, B1Error> {
+    if len > MAX_FRAME {
+        return .Err(b1_err_invalid())
+    }
+    let out = Vec.with_capacity<u8>(12u64)
+    out.push_byte(op)
+    out.push_byte(flags)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(id)
+    out.push_u32_le(len.to_u32())
+    .Ok(out)
+}
+
+pub fn b1_env_read(input: [u8], limit: u64) -> Result<(u8, u8, u32, u64), B1Error> {
+    if input.len() < 12u64 {
+        return .Err(b1_err_invalid())
+    }
+    if input[2] != 0u8 || input[3] != 0u8 {
+        return .Err(b1_err_invalid())
+    }
+    let op = input[0]
+    let flags = input[1]
+    let id = std.bytes.load_u32_le(input, 4u64)
+    let len = std.bytes.load_u32_le(input, 8u64).to_u64()
+    let max = if limit < MAX_FRAME { limit } else { MAX_FRAME }
+    if len > max {
+        return .Err(b1_err_invalid())
+    }
+    .Ok((op, flags, id, len))
+}
+
+// --- Call codec ---
+
+pub fn b1_enc_call(mut e: B1Enc, c: Call) {
+    match c {
+        .FarmWatch { .. } => {},
+        .EditPeers { .. } => {},
+        .EditListProjects { .. } => {},
+        .EditSnapshot { project_id, since_rev } => {
+            e.put_str(project_id)
+            e.opt_u64(since_rev)
+        },
+        .EditFrame {
+            project_id, shot, take, source_frame, max_width, max_height,
+            format, slot, generation, prefetch, client_id,
+        } => {
+            e.put_str(project_id)
+            e.put_str(shot)
+            e.put_str(take)
+            e.put_i32(source_frame)
+            e.put_u32(max_width)
+            e.put_u32(max_height)
+            e.put_u8(format)
+            e.put_u8(slot)
+            e.put_u64(generation)
+            e.put_bool(prefetch)
+            e.put_u64(client_id)
+        },
+        .EditApply { project_id, expected_rev, client_op_id, op } => {
+            e.put_str(project_id)
+            e.put_u64(expected_rev)
+            e.put_str(client_op_id)
+            be_enc_edit_op(mut e, op)
+        },
+        .EditBuild { project_id, expected_rev } => {
+            e.put_str(project_id)
+            e.put_u64(expected_rev)
+        },
+        .EditBuildStatus { project_id } => e.put_str(project_id),
+        .EditPeerNames { .. } => {},
+        .List { .. } => {},
+        .Watch { session, interval_ms } => {
+            e.put_str(session)
+            e.put_u32(interval_ms)
+        },
+        .Snapshot { session } => e.put_str(session),
+        .Preview { session, width, height, camera } => {
+            e.put_str(session)
+            e.put_u32(width)
+            e.put_u32(height)
+            e.opt_str(camera)
+        },
+        .SetFrame { session, frame } => {
+            e.put_str(session)
+            e.put_i32(frame)
+        },
+        .PlaybackPack { session, frame_start, frame_end, include_skin } => {
+            e.put_str(session)
+            e.opt_i32(frame_start)
+            e.opt_i32(frame_end)
+            e.opt_bool(include_skin)
+        },
+        .ExtList { session } => e.put_str(session),
+        .ExtPanel { session, id, selection } => {
+            e.put_str(session)
+            e.put_str(id)
+            e.strings(selection)
+        },
+        .ExtInvoke { session, id, operation, input } => {
+            e.put_str(session)
+            e.put_str(id)
+            e.put_str(operation)
+            bv_enc_binval(mut e, input, 1u64)
+        },
+        .Lint { session, include_static, top, rig } => {
+            e.put_str(session)
+            e.put_bool(include_static)
+            e.put_u32(top)
+            e.put_bool(rig)
+        },
+        .ExtOverlay { session, id, selection } => {
+            e.put_str(session)
+            e.put_str(id)
+            e.strings(selection)
+        },
+        .AnimKeysList { session } => e.put_str(session),
+        .AnimKeysEdit { session, operation, input } => {
+            e.put_str(session)
+            e.put_str(operation)
+            bv_enc_binval(mut e, input, 1u64)
+        },
+        .SessionInfo { session, want_digest, camera } => {
+            e.put_str(session)
+            e.put_bool(want_digest)
+            e.opt_str(camera)
+        },
+        .RenderFrame {
+            session, frame, width, height, percentage, samples, engine,
+            device, file_format, film_transparent, camera, scene, passes,
+            path, use_cache,
+        } => {
+            e.put_str(session)
+            e.put_i32(frame)
+            e.put_u32(width)
+            e.put_u32(height)
+            e.put_u32(percentage)
+            e.put_u32(samples)
+            e.put_u8(engine)
+            e.put_u8(device)
+            e.put_u8(file_format)
+            e.put_bool(film_transparent)
+            e.opt_str(camera)
+            e.opt_str(scene)
+            e.strings(passes)
+            e.opt_str(path)
+            e.put_bool(use_cache)
+        },
+        .RenderSequence {
+            session, start, end, step, frames, width, height, percentage,
+            samples, engine, device, file_format, film_transparent, camera,
+            scene, passes, output_dir, use_cache,
+        } => {
+            e.put_str(session)
+            e.opt_i32(start)
+            e.opt_i32(end)
+            e.opt_i32(step)
+            e.count(frames.len())
+            let i: u64 = 0
+            while i < frames.len() && e.ok {
+                e.put_i32(frames[i])
+                i += 1u64
+            }
+            e.put_u32(width)
+            e.put_u32(height)
+            e.put_u32(percentage)
+            e.put_u32(samples)
+            e.put_u8(engine)
+            e.put_u8(device)
+            e.put_u8(file_format)
+            e.put_bool(film_transparent)
+            e.opt_str(camera)
+            e.opt_str(scene)
+            e.strings(passes)
+            e.opt_str(output_dir)
+            e.put_bool(use_cache)
+        },
+        .ProgramRun { session, mode, program, cwd, inputs, args, denoise, include_qa } => {
+            e.put_str(session)
+            e.put_u8(mode)
+            e.put_str(program)
+            e.put_str(cwd)
+            e.strings(inputs)
+            e.count(args.len())
+            let i: u64 = 0
+            while i < args.len() && e.ok {
+                e.put_str(args[i].key)
+                e.put_str(args[i].value)
+                i += 1u64
+            }
+            e.put_bool(denoise)
+            e.put_bool(include_qa)
+        },
+        .RemoteRun { session, permit, worker, bundle_path, result_path } => {
+            e.put_str(session)
+            e.put_str(permit)
+            e.put_str(worker)
+            e.put_str(bundle_path)
+            e.put_str(result_path)
+        },
+        .PullScene { session, permit, dest_path } => {
+            e.put_str(session)
+            e.put_str(permit)
+            e.put_str(dest_path)
+        },
+        .RemoteSceneInfo { session } => e.put_str(session),
+    }
+}
+
+pub fn b1_dec_call(op: u8, mut d: B1Dec) -> Call fails { B1Error } {
+    match op {
+        OP_FARM_WATCH => .FarmWatch {},
+        OP_EDIT_PEERS => .EditPeers {},
+        OP_EDIT_LIST_PROJECTS => .EditListProjects {},
+        OP_EDIT_SNAPSHOT => .EditSnapshot {
+            project_id: d.str()?,
+            since_rev: d.opt_u64()?,
+        },
+        OP_EDIT_FRAME => .EditFrame {
+            project_id: d.str()?,
+            shot: d.str()?,
+            take: d.str()?,
+            source_frame: d.i32()?,
+            max_width: d.u32()?,
+            max_height: d.u32()?,
+            format: d.u8()?,
+            slot: d.u8()?,
+            generation: d.u64()?,
+            prefetch: d.boolv()?,
+            client_id: d.u64()?,
+        },
+        OP_EDIT_APPLY => .EditApply {
+            project_id: d.str()?,
+            expected_rev: d.u64()?,
+            client_op_id: d.str()?,
+            op: be_dec_edit_op(mut d)?,
+        },
+        OP_EDIT_BUILD => .EditBuild {
+            project_id: d.str()?,
+            expected_rev: d.u64()?,
+        },
+        OP_EDIT_BUILD_STATUS => .EditBuildStatus { project_id: d.str()? },
+        OP_EDIT_PEER_NAMES => .EditPeerNames {},
+        OP_LIST => .List {},
+        OP_WATCH => .Watch { session: d.str()?, interval_ms: d.u32()? },
+        OP_SNAPSHOT => .Snapshot { session: d.str()? },
+        OP_PREVIEW => .Preview {
+            session: d.str()?,
+            width: d.u32()?,
+            height: d.u32()?,
+            camera: d.opt_str()?,
+        },
+        OP_SET_FRAME => .SetFrame { session: d.str()?, frame: d.i32()? },
+        OP_PLAYBACK_PACK => .PlaybackPack {
+            session: d.str()?,
+            frame_start: d.opt_i32()?,
+            frame_end: d.opt_i32()?,
+            include_skin: d.opt_bool()?,
+        },
+        OP_EXT_LIST => .ExtList { session: d.str()? },
+        OP_EXT_PANEL => .ExtPanel {
+            session: d.str()?,
+            id: d.str()?,
+            selection: d.strings()?,
+        },
+        OP_EXT_INVOKE => .ExtInvoke {
+            session: d.str()?,
+            id: d.str()?,
+            operation: d.str()?,
+            input: bv_dec_binval(mut d, 1u64)?,
+        },
+        OP_LINT => .Lint {
+            session: d.str()?,
+            include_static: d.boolv()?,
+            top: d.u32()?,
+            rig: d.boolv()?,
+        },
+        OP_EXT_OVERLAY => .ExtOverlay {
+            session: d.str()?,
+            id: d.str()?,
+            selection: d.strings()?,
+        },
+        OP_ANIM_KEYS_LIST => .AnimKeysList { session: d.str()? },
+        OP_ANIM_KEYS_EDIT => .AnimKeysEdit {
+            session: d.str()?,
+            operation: d.str()?,
+            input: bv_dec_binval(mut d, 1u64)?,
+        },
+        OP_SESSION_INFO => .SessionInfo {
+            session: d.str()?,
+            want_digest: d.boolv()?,
+            camera: d.opt_str()?,
+        },
+        OP_RENDER_FRAME => .RenderFrame {
+            session: d.str()?,
+            frame: d.i32()?,
+            width: d.u32()?,
+            height: d.u32()?,
+            percentage: d.u32()?,
+            samples: d.u32()?,
+            engine: d.u8()?,
+            device: d.u8()?,
+            file_format: d.u8()?,
+            film_transparent: d.boolv()?,
+            camera: d.opt_str()?,
+            scene: d.opt_str()?,
+            passes: d.strings()?,
+            path: d.opt_str()?,
+            use_cache: d.boolv()?,
+        },
+        OP_RENDER_SEQUENCE => {
+            let session = d.str()?
+            let start = d.opt_i32()?
+            let end = d.opt_i32()?
+            let step = d.opt_i32()?
+            let fcnt = d.count()?
+            let frames = Vec.with_capacity<i32>(fcnt)
+            let i: u64 = 0
+            while i < fcnt {
+                frames.push(d.i32()?)
+                i += 1u64
+            }
+            .RenderSequence {
+                session: session,
+                start: start,
+                end: end,
+                step: step,
+                frames: frames,
+                width: d.u32()?,
+                height: d.u32()?,
+                percentage: d.u32()?,
+                samples: d.u32()?,
+                engine: d.u8()?,
+                device: d.u8()?,
+                file_format: d.u8()?,
+                film_transparent: d.boolv()?,
+                camera: d.opt_str()?,
+                scene: d.opt_str()?,
+                passes: d.strings()?,
+                output_dir: d.opt_str()?,
+                use_cache: d.boolv()?,
+            }
+        },
+        OP_PROGRAM_RUN => {
+            let session = d.str()?
+            let mode = d.u8()?
+            let program = d.str()?
+            let cwd = d.str()?
+            let inputs = d.strings()?
+            let an = d.count()?
+            let args = Vec.with_capacity<ProgramArg>(an)
+            let i: u64 = 0
+            while i < an {
+                let k = d.str()?
+                let v = d.str()?
+                args.push(ProgramArg { key: k, value: v })
+                i += 1u64
+            }
+            .ProgramRun {
+                session: session,
+                mode: mode,
+                program: program,
+                cwd: cwd,
+                inputs: inputs,
+                args: args,
+                denoise: d.boolv()?,
+                include_qa: d.boolv()?,
+            }
+        },
+        OP_REMOTE_RUN => .RemoteRun {
+            session: d.str()?,
+            permit: d.str()?,
+            worker: d.str()?,
+            bundle_path: d.str()?,
+            result_path: d.str()?,
+        },
+        OP_PULL_SCENE => .PullScene {
+            session: d.str()?,
+            permit: d.str()?,
+            dest_path: d.str()?,
+        },
+        OP_REMOTE_SCENE_INFO => .RemoteSceneInfo { session: d.str()? },
+        _ => return b1_bad()?,
+    }
+}
+
+pub fn Call.encode_request(c: Call, id: u32, token: Option<str>, peer: Option<str>) -> Result<Vec<u8>, B1Error> {
+    if !Call.valid(c) {
+        return .Err(b1_err_invalid())
+    }
+    if token.is_some() && peer.is_some() {
+        return .Err(b1_err_invalid())
+    }
+    let e = B1Enc.new()
+    match token {
+        .Some(s) => e.blob(std.bytes.of_str(s)),
+        .None => {},
+    }
+    match peer {
+        .Some(s) => {
+            if token.is_none() {
+                e.blob(std.bytes.of_str(s))
+            }
+        },
+        .None => {},
+    }
+    b1_enc_call(mut e, c)
+    let body = e.finish()?
+    let flags = if token.is_some() { FLAG_TOKEN } else if peer.is_some() { FLAG_PEER } else { FLAG_NONE }
+    let out = b1_env_write(Call.op_code(c), flags, id, body.len())?
+    let full = Vec.with_capacity<u8>(4u64 + out.len() + body.len())
+    full.push_bytes(MAGIC)
+    full.push_bytes(out.view_of())
+    full.push_bytes(body.view_of())
+    .Ok(full)
+}
+
+pub fn Request.encode(r: Request) -> Result<Vec<u8>, B1Error> {
+    Call.encode_request(r.call, r.id, r.token, r.peer)
+}
+
+pub fn Request.decode(input: [u8], limit: u64) -> Result<Request, B1Error> {
+    let lim = if limit < HEADER { limit } else { HEADER }
+    try {
+        .Ok(b1_req_decode_inner(input, lim)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn b1_req_decode_inner(input: [u8], lim: u64) -> Request fails { B1Error } {
+    let (op, flags, id, len) = b1_env_read(input, lim)?
+    if input.len() < 12u64 + len {
+        return b1_bad()?
+    }
+    if flags > 2u8 {
+        return b1_bad()?
+    }
+    let body = input[12u64..12u64 + len]
+    let d = B1Dec.new(body, len)
+    let token: Option<str> = if flags == 1u8 { .Some(d.str()?) } else { .None }
+    let peer: Option<str> = if flags == 2u8 { .Some(d.str()?) } else { .None }
+    let call = b1_dec_call(op, mut d)?
+    if d.left != 0u64 || !Call.valid(call) {
+        return b1_bad()?
+    }
+    Request { id: id, token: token, peer: peer, call: call }
+}
+
+// --- Response records codec ---
+
+pub fn b1_enc_session(mut e: B1Enc, s: Session) {
+    e.put_str(s.name)
+    e.put_str(s.peer)
+    e.put_str(s.blend_path)
+    e.put_bool(s.dirty)
+    e.put_i32(s.frame)
+    e.put_bool(s.readonly)
+}
+
+pub fn b1_dec_session(mut d: B1Dec) -> Session fails { B1Error } {
+    Session {
+        name: d.str()?,
+        peer: d.str()?,
+        blend_path: d.str()?,
+        dirty: d.boolv()?,
+        frame: d.i32()?,
+        readonly: d.boolv()?,
+    }
+}
+
+pub fn b1_enc_choice(mut e: B1Enc, c: Choice) {
+    e.put_str(c.value)
+    e.put_str(c.label)
+}
+
+pub fn b1_dec_choice(mut d: B1Dec) -> Choice fails { B1Error } {
+    Choice { value: d.str()?, label: d.str()? }
+}
+
+pub fn b1_dec_seg_choice(mut d: B1Dec) -> SegmentedChoice fails { B1Error } {
+    SegmentedChoice { value: d.str()?, label: d.str()?, shortcut: d.opt_str()? }
+}
+
+pub fn b1_enc_control(mut e: B1Enc, c: Control) {
+    match c {
+        .Slider { id, label, op, param, value, min, max, step, unit } => {
+            e.put_u8(0u8)
+            e.put_str(id)
+            e.put_str(label)
+            e.put_str(op)
+            e.put_str(param)
+            e.put_f32(value)
+            e.put_f32(min)
+            e.put_f32(max)
+            e.put_f32(step)
+            e.opt_str(unit)
+        },
+        .Toggle { id, label, op, param, value } => {
+            e.put_u8(1u8)
+            e.put_str(id)
+            e.put_str(label)
+            e.put_str(op)
+            e.put_str(param)
+            e.put_bool(value)
+        },
+        .Select { id, label, op, param, value, options } => {
+            e.put_u8(2u8)
+            e.put_str(id)
+            e.put_str(label)
+            e.put_str(op)
+            e.put_str(param)
+            e.put_str(value)
+            e.count(options.len())
+            let i: u64 = 0
+            while i < options.len() && e.ok {
+                b1_enc_choice(mut e, options[i])
+                i += 1u64
+            }
+        },
+        .Color { id, label, op, param, value } => {
+            e.put_u8(3u8)
+            e.put_str(id)
+            e.put_str(label)
+            e.put_str(op)
+            e.put_str(param)
+            e.put_f32s(value)
+        },
+        .Button { id, label, op, input } => {
+            e.put_u8(4u8)
+            e.put_str(id)
+            e.put_str(label)
+            e.put_str(op)
+            bv_enc_binval(mut e, input, 1u64)
+        },
+        .Readonly { id, label, value } => {
+            e.put_u8(5u8)
+            e.put_str(id)
+            e.put_str(label)
+            bv_enc_binval(mut e, value, 1u64)
+        },
+        .Segmented { id, label, op, param, value, input, options } => {
+            e.put_u8(6u8)
+            e.put_str(id)
+            e.put_str(label)
+            e.put_str(op)
+            e.put_str(param)
+            e.put_str(value)
+            bv_enc_binval(mut e, input, 1u64)
+            e.count(options.len())
+            let i: u64 = 0
+            while i < options.len() && e.ok {
+                e.put_str(options[i].value)
+                e.put_str(options[i].label)
+                e.opt_str(options[i].shortcut)
+                i += 1u64
+            }
+        },
+        .Number { id, label, op, param, value, min, max, step, unit } => {
+            e.put_u8(7u8)
+            e.put_str(id)
+            e.put_str(label)
+            e.put_str(op)
+            e.put_str(param)
+            e.put_f32(value)
+            e.put_f32(min)
+            e.put_f32(max)
+            e.put_f32(step)
+            e.opt_str(unit)
+        },
+        .Vec2 {
+            id, label, op, param_x, param_y, axis_x, axis_y,
+            value, min, max, step,
+        } => {
+            e.put_u8(8u8)
+            e.put_str(id)
+            e.put_str(label)
+            e.put_str(op)
+            e.put_str(param_x)
+            e.put_str(param_y)
+            e.put_str(axis_x)
+            e.put_str(axis_y)
+            e.put_f32s(value)
+            e.put_f32(min)
+            e.put_f32(max)
+            e.put_f32(step)
+        },
+        .Badge { id, label, text, tone } => {
+            e.put_u8(9u8)
+            e.put_str(id)
+            e.put_str(label)
+            e.put_str(text)
+            e.put_str(tone)
+        },
+        .ClipRow {
+            id, label, selected, looping, tag, select_op, input,
+            rename_op, duplicate_op, delete_op,
+        } => {
+            e.put_u8(10u8)
+            e.put_str(id)
+            e.put_str(label)
+            e.put_bool(selected)
+            e.put_bool(looping)
+            e.opt_str(tag)
+            e.put_str(select_op)
+            bv_enc_binval(mut e, input, 1u64)
+            e.opt_str(rename_op)
+            e.opt_str(duplicate_op)
+            e.opt_str(delete_op)
+        },
+    }
+}
+
+pub fn b1_dec_control(mut d: B1Dec) -> Control fails { B1Error } {
+    let tag = d.u8()?
+    match tag {
+        0u8 => .Slider {
+            id: d.str()?, label: d.str()?, op: d.str()?, param: d.str()?,
+            value: d.f32()?, min: d.f32()?, max: d.f32()?, step: d.f32()?,
+            unit: d.opt_str()?,
+        },
+        1u8 => .Toggle {
+            id: d.str()?, label: d.str()?, op: d.str()?, param: d.str()?,
+            value: d.boolv()?,
+        },
+        2u8 => {
+            let id = d.str()?
+            let label = d.str()?
+            let op = d.str()?
+            let param = d.str()?
+            let value = d.str()?
+            let n = d.count()?
+            let options = Vec.with_capacity<Choice>(n)
+            let i: u64 = 0
+            while i < n {
+                options.push(b1_dec_choice(mut d)?)
+                i += 1u64
+            }
+            .Select { id: id, label: label, op: op, param: param, value: value, options: options }
+        },
+        3u8 => .Color {
+            id: d.str()?, label: d.str()?, op: d.str()?, param: d.str()?,
+            value: d.f32x3()?,
+        },
+        4u8 => .Button {
+            id: d.str()?, label: d.str()?, op: d.str()?,
+            input: bv_dec_binval(mut d, 1u64)?,
+        },
+        5u8 => .Readonly {
+            id: d.str()?, label: d.str()?,
+            value: bv_dec_binval(mut d, 1u64)?,
+        },
+        6u8 => {
+            let id = d.str()?
+            let label = d.str()?
+            let op = d.str()?
+            let param = d.str()?
+            let value = d.str()?
+            let input = bv_dec_binval(mut d, 1u64)?
+            let n = d.count()?
+            let options = Vec.with_capacity<SegmentedChoice>(n)
+            let i: u64 = 0
+            while i < n {
+                options.push(b1_dec_seg_choice(mut d)?)
+                i += 1u64
+            }
+            .Segmented { id: id, label: label, op: op, param: param, value: value, input: input, options: options }
+        },
+        7u8 => .Number {
+            id: d.str()?, label: d.str()?, op: d.str()?, param: d.str()?,
+            value: d.f32()?, min: d.f32()?, max: d.f32()?, step: d.f32()?,
+            unit: d.opt_str()?,
+        },
+        8u8 => .Vec2 {
+            id: d.str()?, label: d.str()?, op: d.str()?,
+            param_x: d.str()?, param_y: d.str()?, axis_x: d.str()?, axis_y: d.str()?,
+            value: d.f32x2()?, min: d.f32()?, max: d.f32()?, step: d.f32()?,
+        },
+        9u8 => .Badge { id: d.str()?, label: d.str()?, text: d.str()?, tone: d.str()? },
+        10u8 => .ClipRow {
+            id: d.str()?, label: d.str()?, selected: d.boolv()?, looping: d.boolv()?,
+            tag: d.opt_str()?, select_op: d.str()?,
+            input: bv_dec_binval(mut d, 1u64)?,
+            rename_op: d.opt_str()?, duplicate_op: d.opt_str()?, delete_op: d.opt_str()?,
+        },
+        _ => return b1_bad()?,
+    }
+}
+
+pub fn b1_enc_section(mut e: B1Enc, s: Section) {
+    e.put_str(s.id)
+    e.put_str(s.title)
+    e.put_bool(s.collapsible)
+    e.count(s.controls.len())
+    let i: u64 = 0
+    while i < s.controls.len() && e.ok {
+        b1_enc_control(mut e, s.controls[i])
+        i += 1u64
+    }
+}
+
+pub fn b1_dec_section(mut d: B1Dec) -> Section fails { B1Error } {
+    let id = d.str()?
+    let title = d.str()?
+    let collapsible = d.boolv()?
+    let n = d.count()?
+    let controls = Vec.with_capacity<Control>(n)
+    let i: u64 = 0
+    while i < n {
+        controls.push(b1_dec_control(mut d)?)
+        i += 1u64
+    }
+    Section { id: id, title: title, collapsible: collapsible, controls: controls }
+}
+
+pub fn b1_enc_panel_spec(mut e: B1Enc, p: PanelSpec) {
+    e.put_str(p.title)
+    e.opt_str(p.icon)
+    e.put_str(p.state_op)
+    e.opt_str(p.overlay_op)
+    e.opt_str(p.drag_op)
+    e.opt_str(p.select_op)
+    e.strings(p.actions)
+}
+
+pub fn b1_dec_panel_spec(mut d: B1Dec) -> PanelSpec fails { B1Error } {
+    PanelSpec {
+        title: d.str()?,
+        icon: d.opt_str()?,
+        state_op: d.str()?,
+        overlay_op: d.opt_str()?,
+        drag_op: d.opt_str()?,
+        select_op: d.opt_str()?,
+        actions: d.strings()?,
+    }
+}
+
+pub fn b1_enc_extension(mut e: B1Enc, x: Extension) {
+    e.put_str(x.id)
+    e.put_str(x.version)
+    e.put_str(x.summary)
+    e.strings(x.operations)
+    match x.panel {
+        .Some(p) => {
+            e.put_bool(true)
+            b1_enc_panel_spec(mut e, p)
+        },
+        .None => e.put_bool(false),
+    }
+}
+
+pub fn b1_dec_extension(mut d: B1Dec) -> Extension fails { B1Error } {
+    let id = d.str()?
+    let version = d.str()?
+    let summary = d.str()?
+    let operations = d.strings()?
+    let panel: Option<PanelSpec> = if d.boolv()? { .Some(b1_dec_panel_spec(mut d)?) } else { .None }
+    Extension { id: id, version: version, summary: summary, operations: operations, panel: panel }
+}
+
+pub fn b1_enc_toolbar_item(mut e: B1Enc, t: ToolbarItem) {
+    e.put_str(t.id)
+    e.put_str(t.label)
+    e.opt_str(t.shortcut)
+    e.opt_str(t.icon)
+    e.put_bool(t.active)
+    e.put_str(t.tone)
+    e.put_u8(t.group)
+    e.put_str(t.op)
+    bv_enc_binval(mut e, t.input, 1u64)
+}
+
+pub fn b1_dec_toolbar_item(mut d: B1Dec) -> ToolbarItem fails { B1Error } {
+    ToolbarItem {
+        id: d.str()?,
+        label: d.str()?,
+        shortcut: d.opt_str()?,
+        icon: d.opt_str()?,
+        active: d.boolv()?,
+        tone: d.str()?,
+        group: d.u8()?,
+        op: d.str()?,
+        input: bv_dec_binval(mut d, 1u64)?,
+    }
+}
+
+pub fn b1_enc_drawer_group(mut e: B1Enc, g: DrawerGroup) {
+    e.put_str(g.id)
+    e.put_str(g.title)
+    e.opt_str(g.action_label)
+    e.opt_str(g.action_op)
+    bv_enc_binval(mut e, g.action_input, 1u64)
+    e.count(g.controls.len())
+    let i: u64 = 0
+    while i < g.controls.len() && e.ok {
+        b1_enc_control(mut e, g.controls[i])
+        i += 1u64
+    }
+}
+
+pub fn b1_dec_drawer_group(mut d: B1Dec) -> DrawerGroup fails { B1Error } {
+    let id = d.str()?
+    let title = d.str()?
+    let action_label = d.opt_str()?
+    let action_op = d.opt_str()?
+    let action_input = bv_dec_binval(mut d, 1u64)?
+    let n = d.count()?
+    let controls = Vec.with_capacity<Control>(n)
+    let i: u64 = 0
+    while i < n {
+        controls.push(b1_dec_control(mut d)?)
+        i += 1u64
+    }
+    DrawerGroup {
+        id: id, title: title, action_label: action_label,
+        action_op: action_op, action_input: action_input, controls: controls,
+    }
+}
+
+
+pub fn b1_enc_drawer(mut e: B1Enc, x: Drawer) {
+    e.put_str(x.tab)
+    e.put_str(x.tab_op)
+    e.count(x.tabs.len())
+    let i: u64 = 0
+    while i < x.tabs.len() && e.ok {
+        b1_enc_choice(mut e, x.tabs[i])
+        i += 1u64
+    }
+    e.count(x.groups.len())
+    i = 0u64
+    while i < x.groups.len() && e.ok {
+        b1_enc_drawer_group(mut e, x.groups[i])
+        i += 1u64
+    }
+}
+
+pub fn b1_dec_drawer(mut d: B1Dec) -> Drawer fails { B1Error } {
+    let tab = d.str()?
+    let tab_op = d.str()?
+    let tn = d.count()?
+    let tabs = Vec.with_capacity<Choice>(tn)
+    let i: u64 = 0
+    while i < tn {
+        tabs.push(b1_dec_choice(mut d)?)
+        i += 1u64
+    }
+    let gn = d.count()?
+    let groups = Vec.with_capacity<DrawerGroup>(gn)
+    i = 0u64
+    while i < gn {
+        groups.push(b1_dec_drawer_group(mut d)?)
+        i += 1u64
+    }
+    Drawer { tab: tab, tab_op: tab_op, tabs: tabs, groups: groups }
+}
+
+pub fn b1_enc_inspector(mut e: B1Enc, x: InspectorCard) {
+    e.put_str(x.title)
+    e.opt_str(x.subtitle)
+    e.opt_str(x.badge)
+    e.opt_str(x.badge_tone)
+    e.count(x.sections.len())
+    let i: u64 = 0
+    while i < x.sections.len() && e.ok {
+        b1_enc_section(mut e, x.sections[i])
+        i += 1u64
+    }
+}
+
+pub fn b1_dec_inspector(mut d: B1Dec) -> InspectorCard fails { B1Error } {
+    let title = d.str()?
+    let subtitle = d.opt_str()?
+    let badge = d.opt_str()?
+    let badge_tone = d.opt_str()?
+    let n = d.count()?
+    let sections = Vec.with_capacity<Section>(n)
+    let i: u64 = 0
+    while i < n {
+        sections.push(b1_dec_section(mut d)?)
+        i += 1u64
+    }
+    InspectorCard {
+        title: title, subtitle: subtitle, badge: badge,
+        badge_tone: badge_tone, sections: sections,
+    }
+}
+
+pub fn b1_enc_overlay_bone(mut e: B1Enc, b: OverlayBone) {
+    e.put_f32s(b.a)
+    e.put_f32s(b.b)
+    e.put_u32(b.color)
+    e.put_f32(b.width)
+}
+
+pub fn b1_dec_overlay_bone(mut d: B1Dec) -> OverlayBone fails { B1Error } {
+    OverlayBone {
+        a: d.f32x3()?, b: d.f32x3()?, color: d.u32()?, width: d.f32()?,
+    }
+}
+
+pub fn b1_enc_overlay_handle(mut e: B1Enc, h: OverlayHandle) {
+    e.put_str(h.id)
+    e.put_str(h.label)
+    e.put_f32s(h.pos)
+    e.put_f32s(h.rot)
+    e.put_u32(h.color)
+    e.put_f32(h.radius)
+    e.put_bool(h.pinned)
+    e.put_bool(h.selected)
+    e.put_u8(h.gizmo)
+}
+
+pub fn b1_dec_overlay_handle(mut d: B1Dec) -> OverlayHandle fails { B1Error } {
+    OverlayHandle {
+        id: d.str()?, label: d.str()?, pos: d.f32x3()?, rot: d.f32x4()?,
+        color: d.u32()?, radius: d.f32()?, pinned: d.boolv()?,
+        selected: d.boolv()?, gizmo: d.u8()?,
+    }
+}
+
+pub fn b1_enc_anim_key(mut e: B1Enc, k: AnimKey) {
+    e.put_i32(k.frame)
+    e.put_u8(k.author)
+    e.put_u8(k.ease_in)
+    e.put_u8(k.ease_out)
+}
+
+pub fn b1_dec_anim_key(mut d: B1Dec) -> AnimKey fails { B1Error } {
+    AnimKey { frame: d.i32()?, author: d.u8()?, ease_in: d.u8()?, ease_out: d.u8()? }
+}
+
+pub fn b1_enc_anim_track(mut e: B1Enc, t: AnimTrack) {
+    e.put_str(t.actor)
+    e.put_str(t.clip)
+    e.put_i32(t.length)
+    e.put_f32(t.fps)
+    e.put_bool(t.looping)
+    e.count(t.keys.len())
+    let i: u64 = 0
+    while i < t.keys.len() && e.ok {
+        b1_enc_anim_key(mut e, t.keys[i])
+        i += 1u64
+    }
+    e.count(t.sparkline.len())
+    i = 0u64
+    while i < t.sparkline.len() && e.ok {
+        e.put_f32(t.sparkline[i])
+        i += 1u64
+    }
+}
+
+pub fn b1_dec_anim_track(mut d: B1Dec) -> AnimTrack fails { B1Error } {
+    let actor = d.str()?
+    let clip = d.str()?
+    let length = d.i32()?
+    let fps = d.f32()?
+    let looping = d.boolv()?
+    let kn = d.count()?
+    let keys = Vec.with_capacity<AnimKey>(kn)
+    let i: u64 = 0
+    while i < kn {
+        keys.push(b1_dec_anim_key(mut d)?)
+        i += 1u64
+    }
+    let sn = d.count()?
+    let sparkline = Vec.with_capacity<f32>(sn)
+    i = 0u64
+    while i < sn {
+        sparkline.push(d.f32()?)
+        i += 1u64
+    }
+    AnimTrack {
+        actor: actor, clip: clip, length: length, fps: fps,
+        looping: looping, keys: keys, sparkline: sparkline,
+    }
+}
+
+pub fn b1_enc_finding(mut e: B1Enc, f: Finding) {
+    e.put_u8(f.severity)
+    e.put_u32(f.code)
+    e.put_u32(f.message)
+    e.put_i32(f.triangle)
+    e.count(f.objects.len())
+    let i: u64 = 0
+    while i < f.objects.len() && e.ok {
+        e.put_u32(f.objects[i])
+        i += 1u64
+    }
+}
+
+pub fn b1_dec_finding(mut d: B1Dec) -> Finding fails { B1Error } {
+    Finding {
+        severity: d.u8()?, code: d.u32()?, message: d.u32()?,
+        triangle: d.i32()?, objects: d.u32s()?,
+    }
+}
+
+pub fn b1_enc_rendered_frame(mut e: B1Enc, f: RenderedFrame) {
+    e.put_i32(f.frame)
+    e.put_str(f.path)
+    e.put_bool(f.cached)
+}
+
+pub fn b1_dec_rendered_frame(mut d: B1Dec) -> RenderedFrame fails { B1Error } {
+    RenderedFrame { frame: d.i32()?, path: d.str()?, cached: d.boolv()? }
+}
+
+pub fn b1_enc_edit_peer_list(mut e: B1Enc, xs: Vec<EditPeer>) {
+    e.count(xs.len())
+    let i: u64 = 0
+    while i < xs.len() && e.ok {
+        be_enc_peer(mut e, xs[i])
+        i += 1u64
+    }
+}
+
+pub fn b1_enc_response(mut e: B1Enc, r: Response) {
+    match r {
+        .FarmWatch { .. } => {},
+        .EditPeers { peers } => e.strings(peers),
+        .EditListProjects { projects } => {
+            e.count(projects.len())
+            let i: u64 = 0
+            while i < projects.len() && e.ok {
+                be_enc_card(mut e, projects[i])
+                i += 1u64
+            }
+        },
+        .EditSnapshot { snapshot } => match snapshot {
+            .Some(v) => {
+                e.put_bool(true)
+                be_enc_view(mut e, v)
+            },
+            .None => e.put_bool(false),
+        },
+        .EditFrame { width, height, format, source_frame, slot, generation, byte_len } => {
+            e.put_u32(width)
+            e.put_u32(height)
+            e.put_u8(format)
+            e.put_i32(source_frame)
+            e.put_u8(slot)
+            e.put_u64(generation)
+            e.put_u32(byte_len)
+        },
+        .EditApply { new_rev, op } => {
+            e.put_u64(new_rev)
+            be_enc_edit_op(mut e, op)
+        },
+        .EditBuild { job } => be_enc_job(mut e, job),
+        .EditBuildStatus { job } => be_enc_job(mut e, job),
+        .EditPeerNames { names } => {
+            e.count(names.len())
+            let i: u64 = 0
+            while i < names.len() && e.ok {
+                be_enc_peer(mut e, names[i])
+                i += 1u64
+            }
+        },
+        .Error { code, message, fix_hint } => {
+            e.put_str(code)
+            e.put_str(message)
+            e.put_str(fix_hint)
+        },
+        .Heartbeat { .. } => {},
+        .List { sessions } => {
+            e.count(sessions.len())
+            let i: u64 = 0
+            while i < sessions.len() && e.ok {
+                b1_enc_session(mut e, sessions[i])
+                i += 1u64
+            }
+        },
+        .Scene { delta } => bs_enc_delta(mut e, delta),
+        .Preview { mime } => e.put_u8(mime),
+        .SetFrame { frame, revision } => {
+            e.put_i32(frame)
+            e.put_u64(revision)
+        },
+        .PlaybackPack { pack } => bs_enc_pack(mut e, pack),
+        .ExtList { extensions } => {
+            e.count(extensions.len())
+            let i: u64 = 0
+            while i < extensions.len() && e.ok {
+                b1_enc_extension(mut e, extensions[i])
+                i += 1u64
+            }
+        },
+        .ExtPanel { sections, toolbar, drawer, inspector } => {
+            e.count(sections.len())
+            let i: u64 = 0
+            while i < sections.len() && e.ok {
+                b1_enc_section(mut e, sections[i])
+                i += 1u64
+            }
+            e.count(toolbar.len())
+            i = 0u64
+            while i < toolbar.len() && e.ok {
+                b1_enc_toolbar_item(mut e, toolbar[i])
+                i += 1u64
+            }
+            match drawer {
+                .Some(d) => {
+                    e.put_bool(true)
+                    b1_enc_drawer(mut e, d)
+                },
+                .None => e.put_bool(false),
+            }
+            match inspector {
+                .Some(ic) => {
+                    e.put_bool(true)
+                    b1_enc_inspector(mut e, ic)
+                },
+                .None => e.put_bool(false),
+            }
+        },
+        .ExtInvoke { ok, revision, output } => {
+            e.put_bool(ok)
+            e.put_u64(revision)
+            bv_enc_binval(mut e, output, 1u64)
+        },
+        .Lint { errors, warnings, strings, findings } => {
+            e.put_u32(errors)
+            e.put_u32(warnings)
+            e.strings(strings)
+            e.count(findings.len())
+            let i: u64 = 0
+            while i < findings.len() && e.ok {
+                b1_enc_finding(mut e, findings[i])
+                i += 1u64
+            }
+        },
+        .ExtOverlay { show_joints, studio_floor, bones, handles } => {
+            e.put_bool(show_joints)
+            e.put_bool(studio_floor)
+            e.count(bones.len())
+            let i: u64 = 0
+            while i < bones.len() && e.ok {
+                b1_enc_overlay_bone(mut e, bones[i])
+                i += 1u64
+            }
+            e.count(handles.len())
+            i = 0u64
+            while i < handles.len() && e.ok {
+                b1_enc_overlay_handle(mut e, handles[i])
+                i += 1u64
+            }
+        },
+        .AnimKeysList { active_clip, tracks } => {
+            e.put_str(active_clip)
+            e.count(tracks.len())
+            let i: u64 = 0
+            while i < tracks.len() && e.ok {
+                b1_enc_anim_track(mut e, tracks[i])
+                i += 1u64
+            }
+        },
+        .AnimKeysEdit { ok, revision, output } => {
+            e.put_bool(ok)
+            e.put_u64(revision)
+            bv_enc_binval(mut e, output, 1u64)
+        },
+        .SessionInfo {
+            session_id, pid, producer_generation, scene, filepath, dirty,
+            sequence_digest,
+        } => {
+            e.put_str(session_id)
+            e.put_u32(pid)
+            e.put_u64(producer_generation)
+            e.put_str(scene)
+            e.put_str(filepath)
+            e.put_bool(dirty)
+            e.opt_str(sequence_digest)
+        },
+        .RenderFrame {
+            path, frame, width, height, file_format, bytes,
+            producer_generation, cached,
+        } => {
+            e.put_str(path)
+            e.put_i32(frame)
+            e.put_u32(width)
+            e.put_u32(height)
+            e.put_u8(file_format)
+            e.put_u64(bytes)
+            e.put_u64(producer_generation)
+            e.put_bool(cached)
+        },
+        .RenderSequence {
+            sequence_digest, producer_generation, cached_count,
+            rendered_count, frames,
+        } => {
+            e.put_str(sequence_digest)
+            e.put_u64(producer_generation)
+            e.put_u32(cached_count)
+            e.put_u32(rendered_count)
+            e.count(frames.len())
+            let i: u64 = 0
+            while i < frames.len() && e.ok {
+                b1_enc_rendered_frame(mut e, frames[i])
+                i += 1u64
+            }
+        },
+        .ProgramRun {
+            cache_hit, compile_ms, dlopen_exec_ms, sync_ms, flush_ms,
+            worker_render_ms, worker_pid, artifact_hash,
+        } => {
+            e.put_bool(cache_hit)
+            e.put_f64(compile_ms)
+            e.put_f64(dlopen_exec_ms)
+            e.put_f64(sync_ms)
+            e.put_f64(flush_ms)
+            e.put_f64(worker_render_ms)
+            e.put_u32(worker_pid)
+            e.put_str(artifact_hash)
+        },
+        .RemoteRun { ok, result_bytes } => {
+            e.put_bool(ok)
+            e.put_u64(result_bytes)
+        },
+        .PullScene { bytes, sha256_hex } => {
+            e.put_u64(bytes)
+            e.put_str(sha256_hex)
+        },
+        .RemoteSceneInfo {
+            pinned, provider, preset, volume_id, seeder_hex,
+            manifest_hex, logical_bytes,
+        } => {
+            e.put_bool(pinned)
+            e.put_str(provider)
+            e.put_str(preset)
+            e.put_str(volume_id)
+            e.put_str(seeder_hex)
+            e.put_str(manifest_hex)
+            e.put_u64(logical_bytes)
+        },
+    }
+}
+
+pub fn b1_dec_response(op: u8, mut d: B1Dec) -> Response fails { B1Error } {
+    match op {
+        OP_FARM_WATCH_REPLY => .FarmWatch {},
+        OP_EDIT_PEERS_REPLY => .EditPeers { peers: d.strings()? },
+        OP_EDIT_LIST_PROJECTS_REPLY => {
+            let n = d.count()?
+            let projects = Vec.with_capacity<EditCard>(n)
+            let i: u64 = 0
+            while i < n {
+                projects.push(be_dec_card(mut d)?)
+                i += 1u64
+            }
+            .EditListProjects { projects: projects }
+        },
+        OP_EDIT_SNAPSHOT_REPLY => {
+            let snap: Option<EditView> = if d.boolv()? { .Some(be_dec_view(mut d)?) } else { .None }
+            .EditSnapshot { snapshot: snap }
+        },
+        OP_EDIT_FRAME_REPLY => .EditFrame {
+            width: d.u32()?,
+            height: d.u32()?,
+            format: d.u8()?,
+            source_frame: d.i32()?,
+            slot: d.u8()?,
+            generation: d.u64()?,
+            byte_len: d.u32()?,
+        },
+        OP_EDIT_APPLY_REPLY => .EditApply { new_rev: d.u64()?, op: be_dec_edit_op(mut d)? },
+        OP_EDIT_BUILD_REPLY => .EditBuild { job: be_dec_job(mut d)? },
+        OP_EDIT_BUILD_STATUS_REPLY => .EditBuildStatus { job: be_dec_job(mut d)? },
+        OP_EDIT_PEER_NAMES_REPLY => {
+            let n = d.count()?
+            let names = Vec.with_capacity<EditPeer>(n)
+            let i: u64 = 0
+            while i < n {
+                names.push(be_dec_peer(mut d)?)
+                i += 1u64
+            }
+            .EditPeerNames { names: names }
+        },
+        OP_ERROR => .Error { code: d.str()?, message: d.str()?, fix_hint: d.str()? },
+        OP_HEARTBEAT => .Heartbeat {},
+        OP_LIST_REPLY => {
+            let n = d.count()?
+            let sessions = Vec.with_capacity<Session>(n)
+            let i: u64 = 0
+            while i < n {
+                sessions.push(b1_dec_session(mut d)?)
+                i += 1u64
+            }
+            .List { sessions: sessions }
+        },
+        OP_SCENE => .Scene { delta: bs_dec_delta(mut d)? },
+        OP_PREVIEW_REPLY => .Preview { mime: d.u8()? },
+        OP_SET_FRAME_REPLY => .SetFrame { frame: d.i32()?, revision: d.u64()? },
+        OP_PLAYBACK_PACK_REPLY => .PlaybackPack { pack: bs_dec_pack(mut d)? },
+        OP_EXT_LIST_REPLY => {
+            let n = d.count()?
+            let extensions = Vec.with_capacity<Extension>(n)
+            let i: u64 = 0
+            while i < n {
+                extensions.push(b1_dec_extension(mut d)?)
+                i += 1u64
+            }
+            .ExtList { extensions: extensions }
+        },
+        OP_EXT_PANEL_REPLY => {
+            let sn = d.count()?
+            let sections = Vec.with_capacity<Section>(sn)
+            let i: u64 = 0
+            while i < sn {
+                sections.push(b1_dec_section(mut d)?)
+                i += 1u64
+            }
+            let tn = d.count()?
+            let toolbar = Vec.with_capacity<ToolbarItem>(tn)
+            i = 0u64
+            while i < tn {
+                toolbar.push(b1_dec_toolbar_item(mut d)?)
+                i += 1u64
+            }
+            let drawer: Option<Drawer> = if d.boolv()? { .Some(b1_dec_drawer(mut d)?) } else { .None }
+            let inspector: Option<InspectorCard> = if d.boolv()? { .Some(b1_dec_inspector(mut d)?) } else { .None }
+            .ExtPanel { sections: sections, toolbar: toolbar, drawer: drawer, inspector: inspector }
+        },
+        OP_EXT_INVOKE_REPLY => .ExtInvoke {
+            ok: d.boolv()?, revision: d.u64()?, output: bv_dec_binval(mut d, 1u64)?,
+        },
+        OP_LINT_REPLY => {
+            let errors = d.u32()?
+            let warnings = d.u32()?
+            let strings = d.strings()?
+            let n = d.count()?
+            let findings = Vec.with_capacity<Finding>(n)
+            let i: u64 = 0
+            while i < n {
+                findings.push(b1_dec_finding(mut d)?)
+                i += 1u64
+            }
+            .Lint { errors: errors, warnings: warnings, strings: strings, findings: findings }
+        },
+        OP_EXT_OVERLAY_REPLY => {
+            let show_joints = d.boolv()?
+            let studio_floor = d.boolv()?
+            let bn = d.count()?
+            let bones = Vec.with_capacity<OverlayBone>(bn)
+            let i: u64 = 0
+            while i < bn {
+                bones.push(b1_dec_overlay_bone(mut d)?)
+                i += 1u64
+            }
+            let hn = d.count()?
+            let handles = Vec.with_capacity<OverlayHandle>(hn)
+            i = 0u64
+            while i < hn {
+                handles.push(b1_dec_overlay_handle(mut d)?)
+                i += 1u64
+            }
+            .ExtOverlay { show_joints: show_joints, studio_floor: studio_floor, bones: bones, handles: handles }
+        },
+        OP_ANIM_KEYS_LIST_REPLY => {
+            let active_clip = d.str()?
+            let n = d.count()?
+            let tracks = Vec.with_capacity<AnimTrack>(n)
+            let i: u64 = 0
+            while i < n {
+                tracks.push(b1_dec_anim_track(mut d)?)
+                i += 1u64
+            }
+            .AnimKeysList { active_clip: active_clip, tracks: tracks }
+        },
+        OP_ANIM_KEYS_EDIT_REPLY => .AnimKeysEdit {
+            ok: d.boolv()?, revision: d.u64()?, output: bv_dec_binval(mut d, 1u64)?,
+        },
+        OP_SESSION_INFO_REPLY => .SessionInfo {
+            session_id: d.str()?,
+            pid: d.u32()?,
+            producer_generation: d.u64()?,
+            scene: d.str()?,
+            filepath: d.str()?,
+            dirty: d.boolv()?,
+            sequence_digest: d.opt_str()?,
+        },
+        OP_RENDER_FRAME_REPLY => .RenderFrame {
+            path: d.str()?,
+            frame: d.i32()?,
+            width: d.u32()?,
+            height: d.u32()?,
+            file_format: d.u8()?,
+            bytes: d.u64()?,
+            producer_generation: d.u64()?,
+            cached: d.boolv()?,
+        },
+        OP_RENDER_SEQUENCE_REPLY => {
+            let sequence_digest = d.str()?
+            let producer_generation = d.u64()?
+            let cached_count = d.u32()?
+            let rendered_count = d.u32()?
+            let n = d.count()?
+            let frames = Vec.with_capacity<RenderedFrame>(n)
+            let i: u64 = 0
+            while i < n {
+                frames.push(b1_dec_rendered_frame(mut d)?)
+                i += 1u64
+            }
+            .RenderSequence {
+                sequence_digest: sequence_digest,
+                producer_generation: producer_generation,
+                cached_count: cached_count,
+                rendered_count: rendered_count,
+                frames: frames,
+            }
+        },
+        OP_PROGRAM_RUN_REPLY => .ProgramRun {
+            cache_hit: d.boolv()?,
+            compile_ms: d.f64()?,
+            dlopen_exec_ms: d.f64()?,
+            sync_ms: d.f64()?,
+            flush_ms: d.f64()?,
+            worker_render_ms: d.f64()?,
+            worker_pid: d.u32()?,
+            artifact_hash: d.str()?,
+        },
+        OP_REMOTE_RUN_REPLY => .RemoteRun { ok: d.boolv()?, result_bytes: d.u64()? },
+        OP_PULL_SCENE_REPLY => .PullScene { bytes: d.u64()?, sha256_hex: d.str()? },
+        OP_REMOTE_SCENE_INFO_REPLY => .RemoteSceneInfo {
+            pinned: d.boolv()?,
+            provider: d.str()?,
+            preset: d.str()?,
+            volume_id: d.str()?,
+            seeder_hex: d.str()?,
+            manifest_hex: d.str()?,
+            logical_bytes: d.u64()?,
+        },
+        _ => return b1_bad()?,
+    }
+}
+
+priv fn b1_payloads_inner(r: Response, n: u64, metadata: u64) -> u64 fails { B1Error } {
+    let meshes: u64 = match r {
+        .Scene { delta } => delta.meshes.to_u64(),
+        .EditFrame { width, height, format, slot, byte_len, .. } => {
+            if !(slot < 2u8 && n == byte_len.to_u64() && be_frame_size(width, height, format, n)) {
+                return b1_bad()?
+            }
+            0u64
+        },
+        .EditPeers { peers } => {
+            if n != 0u64 { return b1_bad()? }
+            let i: u64 = 0
+            while i < peers.len() {
+                if peers[i].is_empty() { return b1_bad()? }
+                i += 1u64
+            }
+            0u64
+        },
+        .FarmWatch { .. } => {
+            if !(n >= 44u64 && n <= HEADER) { return b1_bad()? }
+            0u64
+        },
+        .EditPeerNames { names } => {
+            if n != 0u64 { return b1_bad()? }
+            let i: u64 = 0
+            while i < names.len() {
+                if names[i].peer.is_empty() { return b1_bad()? }
+                i += 1u64
+            }
+            0u64
+        },
+        .EditListProjects { projects } => {
+            if n != 0u64 || projects.len() > 64u64 { return b1_bad()? }
+            let i: u64 = 0
+            while i < projects.len() {
+                let p = projects[i]
+                if p.project_id.len() != 32u64 || !be_is_hex(p.project_id)
+                    || p.fps_num == 0u32 || p.fps_den == 0u32
+                    || p.upgraded_count > p.shot_count || p.poster.len() > 16384u64 {
+                    return b1_bad()?
+                }
+                i += 1u64
+            }
+            0u64
+        },
+        .EditSnapshot { snapshot } => {
+            if n != 0u64 { return b1_bad()? }
+            match snapshot {
+                .Some(view) => {
+                    if !(view.fps_num > 0u32 && view.fps_den > 0u32 && be_edit_job_valid(view.job)) {
+                        return b1_bad()?
+                    }
+                },
+                .None => {},
+            }
+            0u64
+        },
+        .EditBuild { job } | .EditBuildStatus { job } => {
+            if !(n == 0u64 && be_edit_job_valid(job)) { return b1_bad()? }
+            0u64
+        },
+        .Preview { mime } => {
+            if !(mime < 2u8 && n >= 1u64 && n <= PNG) { return b1_bad()? }
+            0u64
+        },
+        .RenderFrame { file_format, .. } => {
+            if !(n == 0u64 && file_format <= 2u8) { return b1_bad()? }
+            0u64
+        },
+        .PlaybackPack { pack } => {
+            let layout = Pack.layout(pack)?
+            if layout.bytes != n { return b1_bad()? }
+            0u64
+        },
+        .Lint { strings, findings, .. } => {
+            if n != 0u64 { return b1_bad()? }
+            let slen = strings.len()
+            let i: u64 = 0
+            while i < findings.len() {
+                let f = findings[i]
+                if f.severity > 2u8 || f.code.to_u64() >= slen || f.message.to_u64() >= slen || f.triangle < -1i32 {
+                    return b1_bad()?
+                }
+                let j: u64 = 0
+                while j < f.objects.len() {
+                    if f.objects[j].to_u64() >= slen { return b1_bad()? }
+                    j += 1u64
+                }
+                i += 1u64
+            }
+            0u64
+        },
+        _ => {
+            if n != 0u64 { return b1_bad()? }
+            0u64
+        },
+    }
+    let descriptors = meshes * 36u64
+    if metadata > HEADER || descriptors > HEADER - metadata {
+        return b1_bad()?
+    }
+    if n < descriptors + meshes {
+        return b1_bad()?
+    }
+    if n - descriptors > TOTAL {
+        return b1_bad()?
+    }
+    if r is .Scene { .. } && meshes == 0u64 && n != 0u64 {
+        return b1_bad()?
+    }
+    meshes
+}
+
+pub fn Response.payloads(r: Response, n: u64, metadata: u64) -> Result<u64, B1Error> {
+    try {
+        .Ok(b1_payloads_inner(r, n, metadata)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+pub fn Response.encode_body(r: Response) -> Result<Vec<u8>, B1Error> {
+    let e = B1Enc.new()
+    b1_enc_response(mut e, r)
+    e.finish()
+}
+
+pub fn Response.decode_body_prefix(op: u8, bytes: [u8]) -> Result<(Response, u64), B1Error> {
+    try {
+        let limit = if bytes.len() < HEADER { bytes.len() } else { HEADER }
+        let d = B1Dec.new(bytes[0u64..limit], limit)
+        let r = b1_dec_response(op, mut d)?
+        let used = limit - d.left
+        let _ = b1_payloads_inner(r, 0u64, used)?
+        .Ok((r, used))
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn b1_enc_prefix_inner(r: Response, id: u32, remaining: u64) -> Vec<u8> fails { B1Error } {
+    if remaining > MAX_FRAME {
+        return b1_bad()?
+    }
+    let e = B1Enc.new()
+    b1_enc_response(mut e, r)
+    if !e.ok {
+        return b1_bad()?
+    }
+    if r is .PlaybackPack { .. } {
+        while e.buf.len() % 4u64 != 0u64 {
+            e.buf.push_byte(0u8)
+        }
+    }
+    let meta = e.buf.len()
+    let _ = b1_payloads_inner(r, remaining, meta)?
+    if meta > MAX_FRAME || remaining > MAX_FRAME - meta {
+        return b1_bad()?
+    }
+    let env = b1_env_write(Response.op_code(r), 0u8, id, meta + remaining)?
+    let out = Vec.with_capacity<u8>(env.len() + meta)
+    out.push_bytes(env.view_of())
+    out.push_bytes(e.buf.view_of())
+    out
+}
+
+pub fn Response.encode_prefix(r: Response, id: u32, remaining: u64) -> Result<Vec<u8>, B1Error> {
+    try {
+        .Ok(b1_enc_prefix_inner(r, id, remaining)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+pub fn Response.encode_frame(r: Response, id: u32, raw: [u8]) -> Result<Vec<u8>, B1Error> {
+    try {
+        let out = b1_enc_prefix_inner(r, id, raw.len())?
+        out.push_bytes(raw)
+        .Ok(out)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+pub fn Frame.decode(input: [u8], id: u32) -> Result<Frame, B1Error> {
+    try {
+        .Ok(b1_frame_decode_inner(input, id)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn b1_frame_decode_inner(input: [u8], id: u32) -> Frame fails { B1Error } {
+    let (op, flags, env_id, len) = b1_env_read(input, MAX_FRAME)?
+    if flags != 0u8 || env_id != id {
+        return b1_bad()?
+    }
+    if input.len() < 12u64 + len {
+        return b1_bad()?
+    }
+    let limit = if len < HEADER { len } else { HEADER }
+    let body = input[12u64..12u64 + len]
+    let d = B1Dec.new(body[0u64..limit], limit)
+    let response = b1_dec_response(op, mut d)?
+    if response is .PlaybackPack { .. } {
+        while (limit - d.left) % 4u64 != 0u64 {
+            let b = d.u8()?
+            if b != 0u8 {
+                return b1_bad()?
+            }
+        }
+    }
+    let used = limit - d.left
+    let remaining = len - used
+    let meshes_n = b1_payloads_inner(response, remaining, used)?
+    let meshes = Vec.with_capacity<Mesh>(meshes_n)
+    let buffers = Vec.with_capacity<Vec<u8>>(meshes_n)
+    let mut_off = used
+    if meshes_n > 0u64 {
+        let mut_rem = remaining
+        let i: u64 = 0
+        while i < meshes_n {
+            if mut_off + 36u64 > len {
+                return b1_bad()?
+            }
+            let hash = body[mut_off..mut_off + 32u64]
+            let h32 = b1_copy32(hash)
+            let mlen = std.bytes.load_u32_le(body, mut_off + 32u64).to_u64()
+            mut_off += 36u64
+            if mlen < 1u64 || mlen > CHUNK {
+                return b1_bad()?
+            }
+            if mut_rem < 36u64 + mlen {
+                return b1_bad()?
+            }
+            mut_rem -= 36u64 + mlen
+            let left_meshes = meshes_n - i - 1u64
+            if mut_rem < left_meshes * 37u64 {
+                return b1_bad()?
+            }
+            if mut_off + mlen > len {
+                return b1_bad()?
+            }
+            let payload = body[mut_off..mut_off + mlen].to_vec()
+            mut_off += mlen
+            meshes.push(Mesh { hash: h32, len: mlen.to_u32() })
+            buffers.push(payload)
+            i += 1u64
+        }
+        if mut_rem != 0u64 {
+            return b1_bad()?
+        }
+    } else if response is .Preview { .. } || response is .PlaybackPack { .. } || response is .EditFrame { .. } || response is .FarmWatch { .. } {
+        if mut_off + remaining > len {
+            return b1_bad()?
+        }
+        buffers.push(body[mut_off..mut_off + remaining].to_vec())
+    }
+    Frame { response: response, meshes: meshes, buffers: buffers }
+}
+
+priv fn b1_copy32(xs: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32u64 {
+        out[i] = xs[i]
+        i += 1u64
+    }
+    out
+}
+
+pub fn Frame.encode(f: Frame, id: u32) -> Result<Vec<u8>, B1Error> {
+    try {
+        .Ok(b1_frame_encode_inner(f, id)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn b1_frame_encode_inner(f: Frame, id: u32) -> Vec<u8> fails { B1Error } {
+    let n = 0u64
+    let bi: u64 = 0u64
+    while bi < f.buffers.len() {
+        let bl = f.buffers[bi].len()
+        if bl > std.u64.MAX - n {
+            return b1_bad()?
+        }
+        n += bl
+        bi += 1u64
+    }
+    let count: u64 = match f.response {
+        .Scene { delta } => {
+            if f.meshes.len() != delta.meshes.to_u64() {
+                return b1_bad()?
+            }
+            f.meshes.len()
+        },
+        .PlaybackPack { .. } | .Preview { .. } | .FarmWatch { .. } | .EditFrame { .. } => 1u64,
+        _ => 0u64,
+    }
+    if f.buffers.len() != count {
+        return b1_bad()?
+    }
+    if !f.meshes.is_empty() && !(f.response is .Scene { .. }) {
+        return b1_bad()?
+    }
+    let mi: u64 = 0
+    while mi < f.meshes.len() {
+        let m = f.meshes[mi]
+        let bl = f.buffers[mi].len()
+        if m.len.to_u64() != bl || bl < 1u64 || bl > CHUNK {
+            return b1_bad()?
+        }
+        mi += 1u64
+    }
+    let desc = f.meshes.len() * 36u64
+    if n > std.u64.MAX - desc {
+        return b1_bad()?
+    }
+    let out = b1_enc_prefix_inner(f.response, id, n + desc)?
+    let i: u64 = 0
+    while i < f.buffers.len() {
+        if i < f.meshes.len() {
+            let m = f.meshes[i]
+            out.push_bytes(m.hash)
+            out.push_u32_le(m.len)
+        }
+        out.push_bytes(f.buffers[i].view_of())
+        i += 1u64
+    }
+    out
+}
+
+pub fn encode_error_frame(id: u32, code: str, message: str, fix_hint: str) -> Vec<u8> {
+    let body_len = 4u64 + code.len() + 4u64 + message.len() + 4u64 + fix_hint.len()
+    let out = Vec.with_capacity<u8>(12u64 + body_len)
+    out.push_byte(OP_ERROR)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(id)
+    out.push_u32_le(body_len.to_u32())
+    out.push_u32_le(code.len().to_u32())
+    out.push_str(code)
+    out.push_u32_le(message.len().to_u32())
+    out.push_str(message)
+    out.push_u32_le(fix_hint.len().to_u32())
+    out.push_str(fix_hint)
+    out
+}
+
+pub fn encode_heartbeat_frame(id: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(12u64)
+    out.push_byte(OP_HEARTBEAT)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(id)
+    out.push_u32_le(0u32)
+    out
+}

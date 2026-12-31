@@ -1,0 +1,1677 @@
+namespace ba_cli
+
+// Typed flag coercion driven by each command's registry JSON Schema.
+// Exact pure-Blood port of crates/ba-cli/src/params.rs.
+
+const QUOTING_HINT: str = "If the shell mangled the quoting, put the params in a file and pass --json @params.json, or pipe them in with --json -."
+
+pub struct CliSlot {
+    pub known: bool
+    pub schema: std.json.Value
+}
+
+pub struct PendingFlag {
+    pub path: Vec<str>
+    pub slot: CliSlot
+    pub raw: Option<str>
+    pub key: str
+    pub is_array: bool
+}
+
+priv fn pj_get(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    ba_protocol.json_obj_get(v, k)
+}
+
+priv fn pj_has(v: std.json.Value, k: str) -> bool {
+    pj_get(v, k) is .Some(_)
+}
+
+priv fn pj_empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn pj_list_from_strings(items: Vec<str>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut b, .Str { value: items[i].clone() })
+        i = i + 1u64
+    }
+    .List { items: b }
+}
+
+priv fn pj_list_from_values(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut b, items[i].clone())
+        i = i + 1u64
+    }
+    .List { items: b }
+}
+
+priv fn pj_array_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    match v {
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let i: u64 = 0
+            while i < xs.len() {
+                out.push(xs[i].clone())
+                i = i + 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn pj_array_strings(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let xs = pj_array_items(v)
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i].as_str() is .Some(s) {
+            out.push(s)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn pj_parse_json(raw: str) -> Result<std.json.Value, std.json.Bad> {
+    let r: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    r
+}
+
+priv fn pj_json_kind(value: std.json.Value) -> str {
+    match value {
+        .Null => "null"
+        .Bool { .. } => "a boolean"
+        .Number { .. } => "a number"
+        .Str { .. } => "a string"
+        .List { .. } => "an array"
+        .Object { .. } => "an object"
+    }
+}
+
+priv fn pj_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    if ba_protocol.json_encode_sorted(a.clone()) == ba_protocol.json_encode_sorted(b.clone()) {
+        return true
+    }
+    if a.is_number() && b.is_number() {
+        let fa = a.as_f64() ?? 0.0
+        let fb = b.as_f64() ?? 0.0
+        return fa == fb
+    }
+    false
+}
+
+priv fn pj_value_list_eq(items: Vec<std.json.Value>, v: std.json.Value) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if pj_eq(items[i].clone(), v.clone()) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn pj_error(message: str, hint: str, details: Option<std.json.Value>) -> CliError {
+    CliError {
+        code: "VALIDATION_ERROR".clone(),
+        message: message.clone(),
+        fix_hint: hint.clone(),
+        details: details.clone(),
+        exit_code: EXIT_USAGE,
+    }
+}
+
+priv fn pj_flag_types(schema: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !schema.is_object() {
+        return out
+    }
+    match pj_get(schema, "type") {
+        .Some(t) => {
+            if t.is_str() {
+                let name = t.as_str() ?? ""
+                if name != "null" {
+                    out.push(name)
+                }
+            } else if t.is_array() {
+                let names = pj_array_items(t.clone())
+                let i: u64 = 0
+                while i < names.len() {
+                    if names[i].as_str() is .Some(name) {
+                        if name != "null" {
+                            out.push(name)
+                        }
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn pj_types_contains(types: Vec<str>, name: str) -> bool {
+    let i: u64 = 0
+    while i < types.len() {
+        if types[i] == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn pj_types_is_only_array(types: Vec<str>) -> bool {
+    types.len() == 1u64 && types[0] == "array"
+}
+
+priv fn pj_branches(schema: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if !schema.is_object() {
+        return out
+    }
+    let keys: Vec<str> = ["anyOf", "oneOf"]
+    let i: u64 = 0
+    while i < keys.len() {
+        if pj_get(schema.clone(), keys[i].clone()) is .Some(v) {
+            if v.is_array() {
+                let xs = pj_array_items(v)
+                let j: u64 = 0
+                while j < xs.len() {
+                    out.push(xs[j].clone())
+                    j = j + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn pj_allows_null(schema: std.json.Value) -> bool {
+    if !schema.is_object() {
+        return false
+    }
+    match pj_get(schema.clone(), "type") {
+        .Some(t) => {
+            if t.is_str() {
+                return (t.as_str() ?? "") == "null"
+            }
+            if t.is_array() {
+                let names = pj_array_items(t)
+                let i: u64 = 0
+                while i < names.len() {
+                    if names[i].as_str() is .Some(name) {
+                        if name == "null" {
+                            return true
+                        }
+                    }
+                    i = i + 1u64
+                }
+                return false
+            }
+            false
+        }
+        .None => {
+            let bs = pj_branches(schema)
+            let i: u64 = 0
+            while i < bs.len() {
+                if pj_allows_null(bs[i].clone()) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+    }
+}
+
+priv fn pj_properties(schema: std.json.Value) -> Option<std.json.Value> {
+    match pj_get(schema, "properties") {
+        .Some(p) => if p.is_object() { .Some(p) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn pj_slot_known(schema: std.json.Value) -> CliSlot {
+    CliSlot { known: true, schema: schema.clone() }
+}
+
+priv fn pj_slot_open() -> CliSlot {
+    CliSlot { known: false, schema: .Null }
+}
+
+priv fn pj_all_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn pj_descend(schema: std.json.Value, segment: str) -> Option<CliSlot> {
+    if pj_properties(schema.clone()) is .Some(props) {
+        if pj_get(props, segment) is .Some(property) {
+            return .Some(pj_slot_known(property))
+        }
+    }
+    let bs = pj_branches(schema.clone())
+    let bi: u64 = 0
+    while bi < bs.len() {
+        if pj_descend(bs[bi].clone(), segment) is .Some(found) {
+            if found.known {
+                return .Some(pj_slot_known(found.schema))
+            }
+        }
+        bi = bi + 1u64
+    }
+    if pj_all_digits(segment.clone()) {
+        match pj_get(schema.clone(), "items") {
+            .Some(items) => {
+                if items.is_array() {
+                    match pj_parse_u64_opt(segment) {
+                        .Some(idx) => {
+                            let tuple = pj_array_items(items)
+                            if idx < tuple.len() {
+                                return .Some(pj_slot_known(tuple[idx].clone()))
+                            }
+                        }
+                        .None => {}
+                    }
+                    return .None
+                }
+                return .Some(pj_slot_known(items))
+            }
+            .None => {}
+        }
+    }
+    let types = pj_flag_types(schema.clone())
+    let objectish = pj_properties(schema.clone()) is .Some(_) || types.len() == 0u64 || pj_types_contains(types, "object")
+    let closed = match pj_get(schema, "additionalProperties") {
+        .Some(v) => v.is_bool() && v.as_bool() == .Some(false)
+        .None => false
+    }
+    if objectish && !closed {
+        return .Some(pj_slot_open())
+    }
+    .None
+}
+
+priv fn pj_resolve_slot(root: std.json.Value, path: Vec<str>) -> Option<CliSlot> {
+    let current = root.clone()
+    let i: u64 = 0
+    while i < path.len() {
+        match pj_descend(current, path[i].clone()) {
+            .Some(slot) => {
+                if !slot.known {
+                    return .Some(pj_slot_open())
+                }
+                current = slot.schema
+            }
+            .None => return .None
+        }
+        i = i + 1u64
+    }
+    .Some(pj_slot_known(current))
+}
+
+priv fn pj_parse_bool(raw: str) -> Option<bool> {
+    let v = std.text.ascii_lower_str(std.text.trim(raw))
+    if v == "1" || v == "true" || v == "yes" || v == "on" {
+        return .Some(true)
+    }
+    if v == "0" || v == "false" || v == "no" || v == "off" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn pj_parse_open(raw: str) -> std.json.Value {
+    let r = pj_parse_json(raw.clone())
+    match r {
+        .Ok(v) => v
+        .Err(_) => .Str { value: raw.clone() }
+    }
+}
+
+priv fn pj_parse_u64_opt(raw: str) -> Option<u64> {
+    let r: Option<u64> = try {
+        let n = std.text.parse_u64(raw)?
+        .Some(n)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    r
+}
+
+priv fn pj_parse_int_trim(raw: str) -> Option<i64> {
+    let t = std.text.trim(raw)
+    if t.len() == 0u64 {
+        return .None
+    }
+    let r: Option<i64> = try {
+        let n = std.text.parse_i64(t)?
+        .Some(n)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    r
+}
+
+priv fn pj_parse_f64_trim(raw: str) -> Option<f64> {
+    let t = std.text.trim(raw)
+    if t.len() == 0u64 {
+        return .None
+    }
+    let r: Option<f64> = try {
+        let f = std.num.parse_f64(t)?
+        .Some(f)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match r {
+        .Some(f) => if std.f64.is_finite(f) { .Some(f) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn pj_coerce_as(raw: str, name: str) -> Option<std.json.Value> {
+    let trimmed = std.text.trim(raw)
+    if name == "boolean" {
+        match pj_parse_bool(trimmed) {
+            .Some(b) => return .Some(.Bool { value: b })
+            .None => return .None
+        }
+    }
+    if name == "integer" {
+        match pj_parse_int_trim(trimmed) {
+            .Some(n) => return .Some(.from_i64(n))
+            .None => return .None
+        }
+    }
+    if name == "number" {
+        match pj_parse_f64_trim(trimmed) {
+            .Some(f) => return .Some(.from_f64(f))
+            .None => return .None
+        }
+    }
+    if name == "string" {
+        return .Some(.Str { value: raw.clone() })
+    }
+    if name == "array" {
+        match pj_parse_json(raw.clone()) {
+            .Ok(v) => if v.is_array() { return .Some(v) } else { return .None }
+            .Err(_) => return .None
+        }
+    }
+    if name == "object" {
+        match pj_parse_json(raw.clone()) {
+            .Ok(v) => if v.is_object() { return .Some(v) } else { return .None }
+            .Err(_) => return .None
+        }
+    }
+    .None
+}
+
+priv fn pj_type_example(name: str, key: str) -> str {
+    if name == "boolean" {
+        return "--${key} takes true/false (or 1/0, yes/no, on/off).".clone()
+    }
+    if name == "integer" {
+        return "--${key} takes a whole number, e.g. --${key} 4.".clone()
+    }
+    if name == "number" {
+        return "--${key} takes a number, e.g. --${key} 0.5.".clone()
+    }
+    if name == "array" {
+        return "--${key} takes a JSON array, e.g. --${key} '[0, 0, 0]'.".clone()
+    }
+    if name == "object" {
+        return "--${key} takes a JSON object, e.g. --${key} '{\"x\": 1}'.".clone()
+    }
+    "--${key} takes a ${name}.".clone()
+}
+
+priv fn pj_array_example(item_type: Option<str>, key: str) -> str {
+    match item_type {
+        .Some(t) => {
+            if t == "string" {
+                return "--${key} takes a single value (--${key} A), comma-separated list (--${key} A,B), repeated flag (--${key} A --${key} B), or JSON array (--${key} '[\"A\", \"B\"]').".clone()
+            }
+            if t == "integer" {
+                return "--${key} takes an integer, comma-separated list (--${key} 1,2), repeated flag (--${key} 1 --${key} 2), or JSON array (--${key} '[1, 2]').".clone()
+            }
+            if t == "number" {
+                return "--${key} takes a number, comma-separated list (--${key} 0,0,0), repeated flag, or JSON array (--${key} '[0, 0, 0]').".clone()
+            }
+            if t == "boolean" {
+                return "--${key} takes a boolean, comma-separated list (--${key} true,false), repeated flag, or JSON array (--${key} '[true, false]').".clone()
+            }
+        }
+        .None => {}
+    }
+    pj_type_example("array", key)
+}
+
+priv fn pj_scalar_array_item_type(schema: std.json.Value) -> Option<str> {
+    let items_opt = pj_get(schema, "items")
+    let .Some(items) = items_opt else { return .None }
+    if !items.is_object() {
+        return .None
+    }
+    let .Some(tyv) = pj_get(items, "type") else { return .None }
+    let .Some(ty) = tyv.as_str() else { return .None }
+    if ty == "string" || ty == "integer" || ty == "number" || ty == "boolean" {
+        return .Some(ty)
+    }
+    .None
+}
+
+priv fn pj_split_commas(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == 44u8 {
+            out.push(raw[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn pj_coerce_scalar_array(raw: str, item_type: str, key: str, repeated: bool) -> Result<std.json.Value, CliError> {
+    let trimmed = std.text.trim(raw.clone())
+    if trimmed.is_empty() {
+        return .Err(pj_error(
+            "params.${key}: expected a non-empty ${item_type} array value, got '${raw}'",
+            pj_array_example(.Some(item_type.clone()), key),
+            .None,
+        ))
+    }
+    if item_type == "string" && trimmed.len() >= 2u64 && trimmed.byte(0) == 34u8 && trimmed.byte(trimmed.len() - 1u64) == 34u8 {
+        match pj_parse_json(trimmed.clone()) {
+            .Ok(v) => {
+                if v.as_str() is .Some(unquoted) {
+                    let one = Vec.with_capacity<str>(1u64)
+                    one.push(unquoted)
+                    return .Ok(pj_list_from_strings(one))
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if repeated || !std.text.contains(raw.clone(), ",") {
+        match pj_coerce_as(raw.clone(), item_type.clone()) {
+            .Some(item) => {
+                let one = Vec.with_capacity<std.json.Value>(1u64)
+                one.push(item)
+                return .Ok(pj_list_from_values(one))
+            }
+            .None => {
+                let ex = pj_array_example(.Some(item_type.clone()), key.clone())
+                let hint = "${ex} ${QUOTING_HINT}"
+                return .Err(pj_error(
+                    "params.${key}: expected array of ${item_type}, got '${raw}'",
+                    hint,
+                    .None,
+                ))
+            }
+        }
+    }
+    let parts = pj_split_commas(raw.clone())
+    let out = Vec.with_capacity<std.json.Value>(parts.len())
+    let i: u64 = 0
+    while i < parts.len() {
+        let piece = std.text.trim(parts[i].clone())
+        if piece.is_empty() {
+            return .Err(pj_error(
+                "params.${key}: empty item in comma-separated list '${raw}'",
+                "Remove trailing/duplicate commas in --${key}, or repeat --${key} VALUE for each item (use --${key} '[\"a,b\"]' if a value contains a comma).",
+                .None,
+            ))
+        }
+        match pj_coerce_as(piece.clone(), item_type.clone()) {
+            .Some(item) => out.push(item)
+            .None => {
+                let ex = pj_array_example(.Some(item_type.clone()), key.clone())
+                let hint = "${ex} ${QUOTING_HINT}"
+                return .Err(pj_error(
+                    "params.${key}: invalid ${item_type} item '${piece}' in '${raw}'",
+                    hint,
+                    .None,
+                ))
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(pj_list_from_values(out))
+}
+
+priv fn pj_coerce_known(raw: str, schema: std.json.Value, key: str, repeated_array: bool) -> Result<std.json.Value, CliError> {
+    if std.text.trim(raw.clone()) == "null" && pj_allows_null(schema.clone()) {
+        return .Ok(.Null)
+    }
+    let types = pj_flag_types(schema.clone())
+    if types.len() == 0u64 {
+        return .Ok(pj_parse_open(raw))
+    }
+    let ti: u64 = 0
+    while ti < types.len() {
+        if pj_coerce_as(raw.clone(), types[ti].clone()) is .Some(v) {
+            return .Ok(v)
+        }
+        ti = ti + 1u64
+    }
+    if pj_types_is_only_array(types.clone()) && !std.text.starts_with(std.text.trim_start(raw.clone()), "[") {
+        if pj_scalar_array_item_type(schema.clone()) is .Some(item_type) {
+            return pj_coerce_scalar_array(raw, item_type, key, repeated_array)
+        }
+    }
+    let expected = std.text.join(types.clone(), " or ")
+    let hints = Vec.with_capacity<str>(types.len())
+    let hi: u64 = 0
+    while hi < types.len() {
+        let name = types[hi].clone()
+        if name == "array" {
+            hints.push(pj_array_example(pj_scalar_array_item_type(schema.clone()), key))
+        } else {
+            hints.push(pj_type_example(name, key))
+        }
+        hi = hi + 1u64
+    }
+    let base_hint = std.text.join(hints, " Or: ")
+    let hint = if pj_types_contains(types, "array") || pj_types_contains(types, "object") {
+        "${base_hint} ${QUOTING_HINT}"
+    } else {
+        base_hint
+    }
+    .Err(pj_error(
+        "params.${key}: expected ${expected}, got '${raw}'",
+        hint,
+        .None,
+    ))
+}
+
+priv fn pj_coerce_value_with_repeat(raw: str, slot: CliSlot, key: str, repeated_array: bool) -> Result<std.json.Value, CliError> {
+    if !slot.known {
+        return .Ok(pj_parse_open(raw))
+    }
+    let schema = slot.schema
+    let value = pj_coerce_known(raw.clone(), schema.clone(), key.clone(), repeated_array)?
+    if pj_get(schema.clone(), "enum") is .Some(allowed) {
+        if allowed.is_array() {
+            let options = pj_array_items(allowed)
+            if !pj_value_list_eq(options.clone(), value.clone()) {
+                let texts = Vec.with_capacity<str>(options.len())
+                let i: u64 = 0
+                while i < options.len() {
+                    texts.push(std.json.Value.encode(options[i].clone()))
+                    i = i + 1u64
+                }
+                let joined = std.text.join(texts, ", ")
+                return .Err(pj_error(
+                    "params.${key}: '${raw}' is not an allowed value",
+                    "Allowed values for --${key}: ${joined}",
+                    .None,
+                ))
+            }
+        }
+    }
+    .Ok(value)
+}
+
+priv fn pj_coerce_value(raw: str, slot: CliSlot, key: str) -> Result<std.json.Value, CliError> {
+    pj_coerce_value_with_repeat(raw, slot, key, false)
+}
+
+priv fn pj_path_key(path: Vec<str>) -> str {
+    std.text.join(path, ".")
+}
+
+priv fn pj_set_path_val(cur: std.json.Value, path: Vec<str>, idx: u64, value: std.json.Value, key: str) -> Result<std.json.Value, CliError> {
+    if idx >= path.len() {
+        return .Ok(value.clone())
+    }
+    let segment = path[idx].clone()
+    if pj_all_digits(segment.clone()) {
+        let .Some(index) = pj_parse_u64_opt(segment.clone()) else {
+            return .Err(pj_error("--${key}: expected an array before index ${segment}", "", .None))
+        }
+        if !cur.is_array() {
+            return .Err(pj_error(
+                "--${key}: expected an array before index ${segment}",
+                "Index ${segment} needs an array there: set the whole array with --json, or drop the index from --${key}.",
+                .None,
+            ))
+        }
+        let items = pj_array_items(cur.clone())
+        while items.len() <= index {
+            items.push(.Null)
+        }
+        if idx + 1u64 < path.len() && !items[index].is_object() {
+            items[index] = pj_empty_obj()
+        }
+        let updated = pj_set_path_val(items[index].clone(), path.clone(), idx + 1u64, value.clone(), key)?
+        items[index] = updated
+        return .Ok(pj_list_from_values(items))
+    }
+    if !cur.is_object() {
+        return .Err(pj_error(
+            "--${key}: '${segment}' is not an object",
+            "Set '${segment}' through an object: give the parent as a JSON object (--json) or drop '.${segment}' from --${key}.",
+            .None,
+        ))
+    }
+    let existing = pj_get(cur.clone(), segment.clone())
+    let entry = pj_empty_obj()
+    if existing is .Some(e) {
+        entry = e
+    }
+    let updated = pj_set_path_val(entry, path.clone(), idx + 1u64, value.clone(), key)?
+    let out = cur.clone()
+    ba_protocol.json_obj_set(mut out, segment, updated)
+    .Ok(out)
+}
+
+priv fn pj_set_path(root: std.json.Value, path: Vec<str>, value: std.json.Value, key: str) -> Result<std.json.Value, CliError> {
+    pj_set_path_val(root, path, 0u64, value, key)
+}
+
+priv fn pj_append_at(cur: std.json.Value, path: Vec<str>, idx: u64, value: std.json.Value, key: str) -> Result<std.json.Value, CliError> {
+    if idx >= path.len() {
+        if cur.is_array() && value.is_array() {
+            let merged = pj_array_items(cur.clone())
+            let extra = pj_array_items(value)
+            let i: u64 = 0
+            while i < extra.len() {
+                merged.push(extra[i].clone())
+                i = i + 1u64
+            }
+            return .Ok(pj_list_from_values(merged))
+        }
+        return .Ok(value.clone())
+    }
+    let segment = path[idx].clone()
+    if pj_all_digits(segment.clone()) {
+        let index_opt = pj_parse_u64_opt(segment.clone())
+        if index_opt is .None || !cur.is_array() {
+            return .Err(pj_error("--${key}: expected an array before index ${segment}", "", .None))
+        }
+        let .Some(index) = index_opt else {
+            return .Err(pj_error("--${key}: expected an array before index ${segment}", "", .None))
+        }
+        let items = pj_array_items(cur.clone())
+        if index >= items.len() {
+            return .Err(pj_error("--${key}: expected an array before index ${segment}", "", .None))
+        }
+        let updated = pj_append_at(items[index].clone(), path.clone(), idx + 1u64, value.clone(), key)?
+        items[index] = updated
+        return .Ok(pj_list_from_values(items))
+    }
+    if !cur.is_object() {
+        return .Err(pj_error("--${key}: expected an object before '${segment}'", "", .None))
+    }
+    if pj_get(cur.clone(), segment.clone()) is .None {
+        return .Err(pj_error("--${key}: expected an object before '${segment}'", "", .None))
+    }
+    let existing = pj_get(cur.clone(), segment.clone()) ?? .Null
+    let updated = pj_append_at(existing, path.clone(), idx + 1u64, value.clone(), key)?
+    let out = cur.clone()
+    ba_protocol.json_obj_set(mut out, segment, updated)
+    .Ok(out)
+}
+
+priv fn pj_append_array_path(root: std.json.Value, path: Vec<str>, value: std.json.Value, key: str) -> Result<std.json.Value, CliError> {
+    pj_append_at(root, path, 0u64, value, key)
+}
+
+priv fn pj_before_char(s: str, ch: u8) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return s[0..i].clone()
+        }
+        i = i + 1u64
+    }
+    s.clone()
+}
+
+priv fn pj_first_dot_seg(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 46u8 {
+            return s[0..i].clone()
+        }
+        i = i + 1u64
+    }
+    s.clone()
+}
+
+priv fn pj_supplied(root: std.json.Value, tokens: Vec<str>) -> Vec<str> {
+    let supplied = Vec.new<str>()
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i].clone()
+        if std.text.starts_with(token.clone(), "--") {
+            let body = token[2..token.len()].clone()
+            let name_full = pj_before_char(body, 61u8)
+            let name = pj_first_dot_seg(name_full)
+            if name.len() > 0u64 && !supplied.contains(name.clone()) {
+                supplied.push(name)
+            }
+        }
+        i = i + 1u64
+    }
+    let keys = ba_protocol.json_obj_keys(root)
+    let ki: u64 = 0
+    while ki < keys.len() {
+        if !supplied.contains(keys[ki].clone()) {
+            supplied.push(keys[ki].clone())
+        }
+        ki = ki + 1u64
+    }
+    supplied
+}
+
+priv fn pj_unknown_parameter(spec: ba_spec.CommandSpec, key: str, supplied: Vec<str>) -> CliError {
+    let props_opt = pj_properties(spec.params_schema.clone())
+    let mutable_props = pj_properties(spec.params_schema.clone())
+    let props_val: std.json.Value = match props_opt {
+        .Some(p) => p
+        .None => .Null
+    }
+    let available = ba_spec.accepted_params(spec.params_schema.clone())
+    let short_name = pj_first_dot_seg(key.clone())
+    let owner = "".clone()
+    let has_owner = false
+    if pj_properties(spec.params_schema.clone()) is .Some(props) {
+        let keys = ba_protocol.json_obj_keys(props.clone())
+        let i: u64 = 0
+        while i < keys.len() {
+            let owner_name = keys[i].clone()
+            if pj_get(props.clone(), owner_name.clone()) is .Some(owner_schema) {
+                if pj_get(owner_schema, "properties") is .Some(inner_props) {
+                    if inner_props.is_object() && pj_has(inner_props, short_name.clone()) {
+                        owner = owner_name
+                        has_owner = true
+                        break
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    if has_owner {
+        let details_obj = std.json.object()
+        details_obj.push("command", .Str { value: spec.name.clone() })
+        details_obj.push("parameter", .Str { value: key.clone() })
+        details_obj.push("inside", .Str { value: owner.clone() })
+        return pj_error(
+            "params.${key}: unknown parameter (${short_name} is not a top-level parameter; pass it inside ${owner}: {\"${short_name}\": ...})",
+            "--${key} is not a parameter here; pass --${owner}.${key} VALUE instead.",
+            .Some(details_obj.finish()),
+        )
+    }
+    let snake = std.text.replace(key.clone(), "-", "_")
+    if std.text.contains(key.clone(), "-") && !supplied.contains(snake.clone()) {
+        if pj_properties(spec.params_schema.clone()) is .Some(props) {
+            if pj_has(props, snake.clone()) {
+                let details_obj = std.json.object()
+                details_obj.push("command", .Str { value: spec.name.clone() })
+                details_obj.push("parameter", .Str { value: key.clone() })
+                details_obj.push("available", pj_list_from_strings(available.clone()))
+                let fix_obj = std.json.object()
+                fix_obj.push("param", .Str { value: "params.${key}" })
+                let accepted = Vec.with_capacity<str>(1u64)
+                accepted.push(snake.clone())
+                fix_obj.push("accepted", pj_list_from_strings(accepted))
+                details_obj.push("fix", fix_obj.finish())
+                return pj_error(
+                    "params.${key}: unknown parameter (command flags use snake_case: did you mean ${snake}?)",
+                    "--${key} is not a parameter of '${spec.name}'; command flags use snake_case: did you mean --${snake}?",
+                    .Some(details_obj.finish()),
+                )
+            }
+        }
+    }
+    let so = std.json.object()
+    let si: u64 = 0
+    while si < supplied.len() {
+        so.push(supplied[si].clone(), .Null)
+        si = si + 1u64
+    }
+    let supplied_val = so.finish()
+    let similar = ba_spec.similar_params(key.clone(), props_val, .Some(supplied_val))
+    let hint = "".clone()
+    if available.len() == 0u64 {
+        hint = "Remove --${key}: '${spec.name}' takes no parameters.".clone()
+    } else if similar.len() > 0u64 {
+        let flags = Vec.with_capacity<str>(similar.len())
+        let i: u64 = 0
+        while i < similar.len() {
+            flags.push("--${similar[i]}")
+            i = i + 1u64
+        }
+        let flag_text = std.text.join(flags, " or ")
+        let avail_text = std.text.join(available.clone(), ", ")
+        hint = "--${key} is not a parameter of '${spec.name}'; did you mean ${flag_text}? Its parameters: ${avail_text}".clone()
+    } else {
+        let avail_text = std.text.join(available.clone(), ", ")
+        hint = "--${key} is not a parameter of '${spec.name}'. Its parameters: ${avail_text}".clone()
+    }
+    let message = "".clone()
+    if similar.len() == 0u64 {
+        message = "params.${key}: unknown parameter".clone()
+    } else {
+        let sim_text = std.text.join(similar, " or ")
+        message = "params.${key}: unknown parameter (did you mean ${sim_text}?)".clone()
+    }
+    let details_obj = std.json.object()
+    details_obj.push("command", .Str { value: spec.name.clone() })
+    details_obj.push("parameter", .Str { value: key.clone() })
+    details_obj.push("available", pj_list_from_strings(available.clone()))
+    let fix_obj = std.json.object()
+    fix_obj.push("param", .Str { value: "params.${key}" })
+    fix_obj.push("accepted", pj_list_from_strings(available.clone()))
+    details_obj.push("fix", fix_obj.finish())
+    let _ = mutable_props
+    pj_error(message, hint, .Some(details_obj.finish()))
+}
+
+priv fn pj_flag_for_path(path: str) -> Option<str> {
+    if !std.text.starts_with(path, "params.") {
+        return .None
+    }
+    let rest = path[7u64..path.len()].clone()
+    let dotted = std.text.replace(std.text.replace(rest, "[", "."), "]", "")
+    .Some("--${dotted}")
+}
+
+priv fn pj_split_dots(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == 46u8 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn pj_required_alternatives(schema: std.json.Value) -> Option<str> {
+    let branches = pj_branches(schema)
+    if branches.len() == 0u64 {
+        return .None
+    }
+    let options = Vec.with_capacity<str>(branches.len())
+    let bi: u64 = 0
+    while bi < branches.len() {
+        let req_opt = pj_get(branches[bi].clone(), "required")
+        let .Some(req) = req_opt else { return .None }
+        if !req.is_array() {
+            return .None
+        }
+        let names = pj_array_strings(req)
+        if names.len() == 0u64 {
+            return .None
+        }
+        let flags = Vec.with_capacity<str>(names.len())
+        let i: u64 = 0
+        while i < names.len() {
+            flags.push("--${names[i]}")
+            i = i + 1u64
+        }
+        options.push(std.text.join(flags, " and "))
+        bi = bi + 1u64
+    }
+    .Some(std.text.join(options, " or "))
+}
+
+priv fn pj_variant_count(schema: std.json.Value, key: str) -> Option<u64> {
+    match pj_get(schema, key) {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+}
+
+priv fn pj_describe_variant(schema: std.json.Value) -> str {
+    let types = pj_flag_types(schema.clone())
+    let text = if types.len() == 0u64 { "any value".clone() } else { std.text.join(types, " or ") }
+    let min_items = pj_variant_count(schema.clone(), "minItems")
+    let max_items = pj_variant_count(schema.clone(), "maxItems")
+    match min_items {
+        .Some(min) => match max_items {
+            .Some(max) => {
+                if min == max {
+                    text = "${text} of ${min}"
+                } else {
+                    text = "${text} of ${min}-${max}"
+                }
+            }
+            .None => text = "${text} of at least ${min}"
+        }
+        .None => match max_items {
+            .Some(max) => text = "${text} of at most ${max}"
+            .None => {}
+        }
+    }
+    if pj_get(schema.clone(), "items") is .Some(items) {
+        if items.is_object() {
+            let item_types = pj_flag_types(items)
+            if item_types.len() > 0u64 {
+                let joined = std.text.join(item_types, "/")
+                text = "${text} ${joined}"
+            }
+        }
+    }
+    if pj_get(schema.clone(), "pattern") is .Some(p) {
+        if p.as_str() is .Some(pat) {
+            text = "${text} matching ${pat}"
+        }
+    }
+    if pj_get(schema.clone(), "enum") is .Some(e) {
+        if e.is_array() {
+            let opts = pj_array_items(e)
+            let texts = Vec.with_capacity<str>(opts.len())
+            let i: u64 = 0
+            while i < opts.len() {
+                texts.push(std.json.Value.encode(opts[i].clone()))
+                i = i + 1u64
+            }
+            let joined = std.text.join(texts, ", ")
+            text = "${text} in [${joined}]"
+        }
+    }
+    let tags = Vec.new<str>()
+    if pj_get(schema.clone(), "properties") is .Some(props) {
+        let keys = ba_protocol.json_obj_keys(props.clone())
+        let i: u64 = 0
+        while i < keys.len() {
+            let name = keys[i].clone()
+            let prop = pj_get(props.clone(), name.clone()) ?? .Null
+            let tag_opt: Option<std.json.Value> = .None
+            if pj_get(prop.clone(), "const") is .Some(c) {
+                tag_opt = .Some(c)
+            } else {
+                if pj_get(prop, "enum") is .Some(ev) {
+                    if ev.is_array() {
+                        let eitems = pj_array_items(ev)
+                        if eitems.len() == 1u64 {
+                            tag_opt = .Some(eitems[0].clone())
+                        }
+                    }
+                }
+            }
+            if tag_opt is .Some(tag) {
+                tags.push("${name}=${std.json.Value.encode(tag)}")
+            }
+            i = i + 1u64
+        }
+    }
+    if tags.len() > 0u64 {
+        let joined = std.text.join(tags, ", ")
+        text = "${text} with ${joined}"
+    }
+    if pj_get(schema, "required") is .Some(req) {
+        if req.is_array() {
+            let names = pj_array_strings(req)
+            let joined = std.text.join(names, ", ")
+            text = "${text} with ${joined}"
+        }
+    }
+    text
+}
+
+priv fn pj_before_str(s: str, needle: str) -> str {
+    match pj_split_once(s, needle) {
+        .Some(pair) => pair.0
+        .None => s
+    }
+}
+
+priv fn pj_after_str(s: str, needle: str) -> str {
+    match pj_split_once(s, needle) {
+        .Some(pair) => pair.1
+        .None => "".clone()
+    }
+}
+
+priv fn pj_split_once(s: str, needle: str) -> Option<(str, str)> {
+    if needle.is_empty() {
+        return .Some(("".clone(), s.clone()))
+    }
+    let i: u64 = 0
+    while i + needle.len() <= s.len() {
+        if std.text.matches_at(s, i, needle) {
+            return .Some((s[0..i].clone(), s[i + needle.len()..s.len()].clone()))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn pj_variants_at(root: std.json.Value, path: str) -> Option<str> {
+    if !std.text.starts_with(path, "params.") {
+        return .None
+    }
+    let rest = path[7u64..path.len()].clone()
+    let dotted = std.text.replace(std.text.replace(rest, "[", "."), "]", "")
+    let segments = pj_split_dots(dotted)
+    let slot_opt = pj_resolve_slot(root.clone(), segments)
+    let .Some(slot) = slot_opt else { return .None }
+    if !slot.known {
+        return .None
+    }
+    let schema = slot.schema
+    let bs = pj_branches(schema.clone())
+    let options = Vec.new<str>()
+    let i: u64 = 0
+    while i < bs.len() {
+        let item = pj_describe_variant(bs[i].clone())
+        if !options.contains(item.clone()) {
+            options.push(item)
+        }
+        i = i + 1u64
+    }
+    if options.len() == 0u64 {
+        return .None
+    }
+    let text = std.text.join(options, ", or ")
+    if pj_get(schema, "description") is .Some(dv) {
+        if dv.as_str() is .Some(desc) {
+            let trimmed = std.text.trim_end(desc.clone())
+            let trimmed2 = if std.text.ends_with(trimmed.clone(), ".") {
+                trimmed[0..trimmed.len() - 1u64].clone()
+            } else {
+                trimmed
+            }
+            text = "${text} (${trimmed2})"
+        }
+    }
+    .Some(text)
+}
+
+priv fn pj_all_missing(items: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if !std.text.ends_with(items[i].clone(), ": missing required parameter") {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn pj_strip_prefix_unexpected_similar(problem: str) -> str {
+    let prefix = "unexpected parameter (did you mean "
+    let rest = problem[prefix.len()..problem.len()].clone()
+    if std.text.ends_with(rest.clone(), "?)") {
+        return rest[0..rest.len() - 2u64].clone()
+    }
+    rest
+}
+
+priv fn pj_split_on(s: str, sep: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if sep.is_empty() {
+        out.push(s.clone())
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + sep.len() <= s.len() {
+        if std.text.matches_at(s, i, sep) {
+            out.push(s[start..i].clone())
+            i = i + sep.len()
+            start = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+priv fn pj_owner_after_inside(problem: str) -> Option<str> {
+    let needle = " inside "
+    let found: Option<str> = .None
+    let i: u64 = 0
+    while i + needle.len() <= problem.len() {
+        if found is .None && std.text.matches_at(problem, i, needle) {
+            let rest = problem[i + needle.len()..problem.len()].clone()
+            found = .Some(pj_before_char(rest, 58u8))
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+priv fn pj_last_segment(path: str) -> str {
+    let i: u64 = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 46u8 {
+            return path[i..path.len()].clone()
+        }
+        i = i - 1u64
+    }
+    path.clone()
+}
+
+priv fn pj_validation_hint(spec: ba_spec.CommandSpec, errors: Vec<str>, closest: Vec<str>) -> str {
+    let describe = "Run \"ba describe ${spec.name}\" for every parameter with its type and default.".clone()
+    let only_missing = closest.len() > 0u64 && pj_all_missing(closest.clone())
+    let alternatives = pj_required_alternatives(spec.params_schema.clone())
+    let first = "".clone()
+    if closest.len() > 0u64 && alternatives is .Some(_) && only_missing {
+        let .Some(alts_text) = alternatives else { return describe }
+        return "Pass ${alts_text}. ${describe}".clone()
+    }
+    if closest.len() > 0u64 {
+        first = closest[0].clone()
+    } else if errors.len() > 0u64 {
+        first = errors[0].clone()
+    } else {
+        return describe
+    }
+    let path = pj_before_str(first.clone(), ": ")
+    let problem = pj_after_str(first.clone(), ": ")
+    let fix = "".clone()
+    match pj_flag_for_path(path.clone()) {
+        .Some(flag) => {
+            if problem == "missing required parameter" {
+                fix = "Pass ${flag} VALUE.".clone()
+            } else if problem == "unexpected parameter" {
+                fix = "Remove ${flag}: it is not a parameter here.".clone()
+            } else if std.text.starts_with(problem.clone(), "unexpected parameter (did you mean ") {
+                let names_src = pj_strip_prefix_unexpected_similar(problem.clone())
+                let names = pj_split_on(names_src, " or ")
+                let flags = Vec.with_capacity<str>(names.len())
+                let i: u64 = 0
+                while i < names.len() {
+                    flags.push("--${names[i]}")
+                    i = i + 1u64
+                }
+                let joined = std.text.join(flags, " or ")
+                fix = "${flag} is not a parameter here; did you mean ${joined}?".clone()
+            } else if std.text.starts_with(problem.clone(), "unexpected parameter (") {
+                let owner_opt = pj_owner_after_inside(problem.clone())
+                let key = pj_last_segment(path.clone())
+                let nested_opt: Option<str> = .None
+                if owner_opt is .Some(owner) {
+                    nested_opt = pj_flag_for_path("params.${owner}.${key}")
+                }
+                if nested_opt is .Some(nested) {
+                    fix = "${flag} is not a parameter here; pass ${nested} VALUE instead.".clone()
+                } else {
+                    fix = "Fix ${flag}: ${problem}.".clone()
+                }
+            } else {
+                let variants = pj_variants_at(spec.params_schema.clone(), path.clone())
+                if variants is .Some(_) && std.text.contains(problem.clone(), "schema variant") {
+                    let .Some(exp) = variants else { fix = "Fix ${flag}: ${problem}.".clone(); return "${fix} ${describe}" }
+                    fix = "Fix ${flag}: ${problem}; expected ${exp}.".clone()
+                } else {
+                    fix = "Fix ${flag}: ${problem}.".clone()
+                }
+            }
+        }
+        .None => {
+            fix = "Fix the params object: ${problem}.".clone()
+        }
+    }
+    "${fix} ${describe}"
+}
+
+priv fn pj_merge_branch_props(base: std.json.Value, branch: std.json.Value) -> std.json.Value {
+    let merged = base.clone()
+    if !branch.is_object() {
+        return merged
+    }
+    let keys = ba_protocol.json_obj_keys(branch.clone())
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let value = pj_get(branch.clone(), key.clone()) ?? .Null
+        let handled = false
+        if key == "properties" {
+            let own_opt = pj_get(merged.clone(), key.clone())
+            if own_opt is .Some(own) && own.is_object() && value.is_object() {
+                let extra_keys = ba_protocol.json_obj_keys(value.clone())
+                let j: u64 = 0
+                while j < extra_keys.len() {
+                    let ek = extra_keys[j].clone()
+                    let ev = pj_get(value.clone(), ek.clone()) ?? .Null
+                    ba_protocol.json_obj_set(mut own, ek, ev)
+                    j = j + 1u64
+                }
+                ba_protocol.json_obj_set(mut merged, key.clone(), own)
+                handled = true
+            }
+        }
+        if !handled && key == "required" {
+            let own_opt = pj_get(merged.clone(), key.clone())
+            if own_opt is .Some(own) && own.is_array() && value.is_array() {
+                let own_items = pj_array_items(own)
+                let extra = pj_array_items(value)
+                let j: u64 = 0
+                while j < extra.len() {
+                    own_items.push(extra[j].clone())
+                    j = j + 1u64
+                }
+                ba_protocol.json_obj_set(mut merged, key.clone(), pj_list_from_values(own_items))
+                handled = true
+            }
+        }
+        if !handled {
+            ba_protocol.json_obj_set(mut merged, key, value)
+        }
+        i = i + 1u64
+    }
+    merged
+}
+
+priv fn pj_closest_alternative(params: std.json.Value, schema: std.json.Value) -> Vec<str> {
+    if !schema.is_object() {
+        return Vec.new<str>()
+    }
+    let base = schema.clone()
+    ba_protocol.json_obj_remove(mut base, "anyOf")
+    ba_protocol.json_obj_remove(mut base, "oneOf")
+    let bs = pj_branches(schema)
+    let best: Vec<str> = Vec.new<str>()
+    let have_best = false
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i].is_object() {
+            let merged = pj_merge_branch_props(base.clone(), bs[i].clone())
+            let errors = ba_spec.validate_params(params.clone(), merged)
+            if !have_best || errors.len() < best.len() {
+                best = errors
+                have_best = true
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+priv fn pj_read_json_source(key: str, raw: str, stdin_text: Option<str>) -> Result<str, CliError> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    if raw == "-" {
+        if stdin_text is .Some(t) {
+            return .Ok(t.clone())
+        }
+        let b = std.bytes.Bytes.new()
+        let read_err: Option<std.sys.IoKind> = .None
+        let done = false
+        while !done {
+            let rr: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut b)
+            match rr {
+                .Ok(n) => if n == 0u64 { done = true }
+                .Err(e) => {
+                    read_err = .Some(e.kind)
+                    done = true
+                }
+            }
+        }
+        if read_err is .Some(kind) {
+            return .Err(pj_error(
+                "failed to read --${key} from stdin: ${std.sys.IoKind.message(kind)}",
+                "Pipe a UTF-8 JSON object into --${key} -, or pass it inline: --${key} '{...}'.",
+                .None,
+            ))
+        }
+        let text_res: Result<str, std.Malformed> = try std.bytes.Bytes.into_str(move b)
+        match text_res {
+            .Ok(t) => return .Ok(t)
+            .Err(_) => {
+                return .Err(pj_error(
+                    "failed to read --${key} from stdin: stream did not contain valid UTF-8",
+                    "Pipe a UTF-8 JSON object into --${key} -, or pass it inline: --${key} '{...}'.",
+                    .None,
+                ))
+            }
+        }
+    }
+    if std.text.starts_with(raw.clone(), "@") {
+        let p = raw[1..raw.len()].clone()
+        let file = ba_protocol.expand_home(p)
+        let rr: Result<str, std.sys.IoKind> = try {
+            let t = std.sys.Fs.read_text(file.clone())?
+            Result.Ok(t)
+        } catch {
+            std.sys.IoError { kind, .. } => Result.Err(kind)
+            std.Malformed { .. } => Result.Err(.Invalid)
+        }
+        match rr {
+            .Ok(t) => return .Ok(t)
+            .Err(kind) => {
+                return .Err(pj_error(
+                    "failed to read --${key} file '${file}': ${std.sys.IoKind.message(kind)}",
+                    "Check that '${file}' exists and is readable, or pass the object inline: --${key} '{...}'.",
+                    .None,
+                ))
+            }
+        }
+    }
+    .Ok(raw.clone())
+}
+
+priv fn pj_assign_positionals(spec: ba_spec.CommandSpec, root: std.json.Value, positionals: Vec<str>) -> Result<std.json.Value, CliError> {
+    let out = root.clone()
+    if positionals.len() == 0u64 {
+        return .Ok(out)
+    }
+    let required: Vec<str> = match pj_get(spec.params_schema.clone(), "required") {
+        .Some(r) => if r.is_array() { pj_array_strings(r) } else { Vec.new<str>() }
+        .None => Vec.new<str>()
+    }
+    let pi: u64 = 0
+    while pi < positionals.len() {
+        let positional = positionals[pi].clone()
+        let target_opt: Option<str> = .None
+        let ri: u64 = 0
+        while ri < required.len() {
+            let name = required[ri].clone()
+            if pj_get(out.clone(), name.clone()) is .None {
+                target_opt = .Some(name)
+                break
+            }
+            ri = ri + 1u64
+        }
+        if target_opt is .None {
+            if pj_properties(spec.params_schema.clone()) is .Some(props) {
+                let keys = ba_protocol.json_obj_keys(props)
+                if keys.len() == 1u64 && pj_get(out.clone(), keys[0].clone()) is .None {
+                    target_opt = .Some(keys[0].clone())
+                }
+            }
+        }
+        let .Some(name) = target_opt else {
+            return .Err(pj_error(
+                "unexpected positional argument '${positional}'",
+                "Pass values as --name value; run \"ba describe ${spec.name}\" for the parameter names.",
+                .None,
+            ))
+        }
+        let path = Vec.with_capacity<str>(1u64)
+        path.push(name.clone())
+        let slot = pj_resolve_slot(spec.params_schema.clone(), path.clone()) ?? pj_slot_open()
+        let value = pj_coerce_value(positional, slot, name.clone())?
+        out = pj_set_path(out.clone(), path, value, name)?
+        pi = pi + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn coerce_cli_params(spec: ba_spec.CommandSpec, tokens: Vec<str>) -> Result<std.json.Value, CliError>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    coerce_cli_params_with_stdin(spec, tokens, .None)
+}
+
+pub fn coerce_cli_params_with_stdin(
+    spec: ba_spec.CommandSpec,
+    tokens: Vec<str>,
+    stdin_text: Option<str>,
+) -> Result<std.json.Value, CliError> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let root = pj_empty_obj()
+    let flags = Vec.new<PendingFlag>()
+    let positionals = Vec.new<str>()
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i].clone()
+        if token == "--" {
+            let j = i + 1u64
+            while j < tokens.len() {
+                positionals.push(tokens[j].clone())
+                j = j + 1u64
+            }
+            break
+        }
+        if !std.text.starts_with(token.clone(), "--") {
+            positionals.push(token.clone())
+            i = i + 1u64
+            continue
+        }
+        let body = token[2..token.len()].clone()
+        let key = body.clone()
+        let inline: Option<str> = .None
+        if pj_split_once(body.clone(), "=") is .Some(pair) {
+            key = pair.0
+            inline = .Some(pair.1)
+        }
+        let mut_key = key.clone()
+        if spec.name == "scene.lint" || spec.category == "spatial" {
+            mut_key = std.text.replace(mut_key, "-", "_")
+        } else if (spec.name == "render.frame" || spec.name == "render.sequence") &&
+            (mut_key == "farm-calibration" || mut_key == "ext-source" || mut_key == "ext-sources" ||
+             mut_key == "require-extensions" || mut_key == "bake-actors" || mut_key == "no-wait") {
+            if mut_key == "ext-source" || mut_key == "ext-sources" {
+                mut_key = "ext_sources".clone()
+            } else {
+                mut_key = std.text.replace(mut_key, "-", "_")
+            }
+        } else if spec.name == "render.contact_sheet" && mut_key == "no-wait" {
+            mut_key = "no_wait".clone()
+        }
+        if mut_key.len() == 0u64 {
+            return .Err(pj_error(
+                "empty flag name '--'",
+                "Use --name value or --name=value.",
+                .None,
+            ))
+        }
+        if mut_key == "json" {
+            let raw = match inline {
+                .Some(v) => v
+                .None => {
+                    i = i + 1u64
+                    if i >= tokens.len() {
+                        return .Err(pj_error(
+                            "--${mut_key} expects a JSON object, '-' for stdin, or '@file'",
+                            "Example: --${mut_key} '{\"width\": 320}', --${mut_key} @params.json or --${mut_key} - (stdin).",
+                            .None,
+                        ))
+                    }
+                    tokens[i].clone()
+                }
+            }
+            let text = pj_read_json_source(mut_key.clone(), raw.clone(), stdin_text.clone())?
+            let parsed_res = pj_parse_json(text.clone())
+            let parsed = match parsed_res {
+                .Ok(v) => v
+                .Err(e) => {
+                    let hint = if raw == "-" || std.text.starts_with(raw.clone(), "@") {
+                        "Pass a JSON object, e.g. {\"width\": 320}.".clone()
+                    } else {
+                        "Pass a JSON object, e.g. --json '{\"width\": 320}'. ${QUOTING_HINT}".clone()
+                    }
+                    return .Err(pj_error(
+                        "--${mut_key}: invalid JSON: ${std.json.Bad.format(e)}",
+                        hint,
+                        .None,
+                    ))
+                }
+            }
+            if !parsed.is_object() {
+                return .Err(pj_error(
+                    "--${mut_key} must be a JSON object, got ${pj_json_kind(parsed.clone())}",
+                    "Wrap the parameters in an object, e.g. --${mut_key} '{\"width\": 320}'; set one parameter with --name value.",
+                    .None,
+                ))
+            }
+            ba_protocol.json_deep_merge(mut root, parsed)
+            i = i + 1u64
+            continue
+        }
+        let segments = pj_split_dots(mut_key.clone())
+        let slot_opt = pj_resolve_slot(spec.params_schema.clone(), segments.clone())
+        let .Some(slot) = slot_opt else {
+            let supplied = pj_supplied(root.clone(), tokens.clone())
+            return .Err(pj_unknown_parameter(spec, mut_key, supplied))
+        }
+        let types = if slot.known { pj_flag_types(slot.schema.clone()) } else { Vec.new<str>() }
+        let is_bool = types.len() > 0u64 && types[0] == "boolean"
+        let is_array = pj_types_is_only_array(types.clone())
+        let raw_opt: Option<str> = .None
+        if inline is .Some(v) {
+            raw_opt = .Some(v)
+        } else if is_bool {
+            if i + 1u64 < tokens.len() {
+                let next = tokens[i + 1u64].clone()
+                if std.text.starts_with(std.text.trim_start(next.clone()), "{") &&
+                    slot.known && pj_types_contains(pj_flag_types(slot.schema.clone()), "object") {
+                    i = i + 1u64
+                    raw_opt = .Some(next)
+                } else if !std.text.starts_with(next.clone(), "--") && pj_parse_bool(next.clone()) is .Some(_) {
+                    i = i + 1u64
+                    raw_opt = .Some(next)
+                }
+            }
+        } else {
+            if i + 1u64 >= tokens.len() || std.text.starts_with(tokens[i + 1u64].clone(), "--") {
+                return .Err(pj_error(
+                    "--${mut_key} expects a value",
+                    "Pass --${mut_key} VALUE or --${mut_key}=VALUE; run \"ba describe ${spec.name}\" to see parameter types.",
+                    .None,
+                ))
+            }
+            i = i + 1u64
+            raw_opt = .Some(tokens[i].clone())
+        }
+        flags.push(PendingFlag {
+            path: segments,
+            slot: slot,
+            raw: raw_opt,
+            key: mut_key,
+            is_array: is_array,
+        })
+        i = i + 1u64
+    }
+    let path_counts = Map.new<str, u64>()
+    let fi: u64 = 0
+    while fi < flags.len() {
+        if flags[fi].is_array {
+            let pk = pj_path_key(flags[fi].path)
+            let prev = path_counts.lookup(pk.clone()) ?? 0u64
+            path_counts.insert(pk, prev + 1u64)
+        }
+        fi = fi + 1u64
+    }
+    let seen_arrays = Map.new<str, bool>()
+    let f2: u64 = 0
+    while f2 < flags.len() {
+        let flag = flags[f2].clone()
+        let repeated = if flag.is_array {
+            (path_counts.lookup(pj_path_key(flag.path)) ?? 0u64) > 1u64
+        } else {
+            false
+        }
+        let value: std.json.Value = .Bool { value: true }
+        if flag.raw is .Some(raw) {
+            if (spec.name == "render.frame" || spec.name == "render.sequence") &&
+                flag.key == "ext_sources" && !std.text.starts_with(std.text.trim_start(raw.clone()), "[") {
+                let one = Vec.with_capacity<str>(1u64)
+                one.push(raw)
+                value = pj_list_from_strings(one)
+            } else if spec.name == "scene.lint" && flag.key == "suppress" &&
+                !std.text.starts_with(std.text.trim_start(raw.clone()), "[") {
+                let parts = pj_split_commas(raw)
+                let trimmed = Vec.with_capacity<str>(parts.len())
+                let pi: u64 = 0
+                while pi < parts.len() {
+                    trimmed.push(std.text.trim(parts[pi].clone()))
+                    pi = pi + 1u64
+                }
+                value = pj_list_from_strings(trimmed)
+            } else {
+                let canon = raw.clone()
+                if (spec.name == "render.frame" || spec.name == "render.sequence") &&
+                    flag.key == "engine" && raw == "EEVEE" {
+                    canon = "BLENDER_EEVEE".clone()
+                }
+                value = pj_coerce_value_with_repeat(canon, flag.slot, flag.key.clone(), repeated)?
+            }
+        }
+        let appended = false
+        if flag.is_array {
+            let pk = pj_path_key(flag.path)
+            if seen_arrays.contains(pk.clone()) {
+                root = pj_append_array_path(root, flag.path, value, flag.key)?
+                appended = true
+            } else {
+                seen_arrays.insert(pk, true)
+            }
+        }
+        if !appended {
+            root = pj_set_path(root, flag.path, value, flag.key)?
+        }
+        f2 = f2 + 1u64
+    }
+    root = pj_assign_positionals(spec, root, positionals)?
+    if spec.name == "render.frame" || spec.name == "render.sequence" {
+        if pj_get(root.clone(), "engine") is .Some(eng) {
+            if eng.as_str() is .Some(s) && s == "EEVEE" {
+                ba_protocol.json_obj_set(mut root, "engine", .Str { value: "BLENDER_EEVEE".clone() })
+            }
+        }
+    }
+    let checked = root.clone()
+    ba_spec.coerce_params(mut checked, spec.params_schema.clone())
+    let errors = ba_spec.validate_params(checked.clone(), spec.params_schema.clone())
+    if errors.len() == 0u64 {
+        return .Ok(root)
+    }
+    let fix = ba_spec.fix_for(spec.name.clone(), checked.clone(), spec.params_schema.clone())
+    let closest = Vec.new<str>()
+    let ei: u64 = 0
+    while ei < errors.len() {
+        if std.text.starts_with(errors[ei].clone(), "params: ") {
+            closest = pj_closest_alternative(checked.clone(), spec.params_schema.clone())
+            break
+        }
+        ei = ei + 1u64
+    }
+    let hint = pj_validation_hint(spec.clone(), errors.clone(), closest.clone())
+    let all_errors = Vec.with_capacity<str>(errors.len() + 1u64)
+    let ej: u64 = 0
+    while ej < errors.len() {
+        all_errors.push(errors[ej].clone())
+        ej = ej + 1u64
+    }
+    if closest.len() > 0u64 {
+        let joined = std.text.join(closest, "; ")
+        all_errors.push("closest alternative: ${joined}")
+    }
+    let details_obj = std.json.object()
+    details_obj.push("command", .Str { value: spec.name.clone() })
+    details_obj.push("errors", pj_list_from_strings(all_errors.clone()))
+    if fix is .Some(f) {
+        details_obj.push("fix", f)
+    }
+    let joined_err = std.text.join(all_errors, "; ")
+    .Err(pj_error(
+        "Invalid parameters for '${spec.name}': ${joined_err}",
+        hint,
+        .Some(details_obj.finish()),
+    ))
+}

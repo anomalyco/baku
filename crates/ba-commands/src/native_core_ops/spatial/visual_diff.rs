@@ -9,7 +9,7 @@ use crate::native_core_ops::support::{not_found, shim, validation};
 use ba_core::SceneStore;
 use ba_core::cycles_live::{LiveConfig, LiveRenderer, discover_worker};
 use ba_core::dom::{NativeEngine, ResetSpec};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use ba_scene_graph::{
     Affine, Camera as BsgCamera, Entity, Id, Light as BsgLight, MaterialGraph, Mesh as BsgMesh,
     NULL, Scene as BsgScene,
@@ -2784,8 +2784,8 @@ mod tests {
     use crate::native_core_ops::geom::author::{
         MeshGeometry, create_mesh_object, cube, from_polygons, uv_sphere,
     };
-    use ba_protocol::BaConfig;
-    use ba_spec::SpecRegistry;
+    use ba_core::engine_abi::BaConfig;
+    use crate::spec_abi::SpecRegistry;
 
     fn cylinder_mesh(radius: f32, height: f32, segs: u32) -> MeshGeometry {
         let mut positions = Vec::new();

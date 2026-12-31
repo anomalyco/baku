@@ -23,6 +23,7 @@ pub struct CfarmGlobals {
     pub no_start: bool
     pub native_strict: bool
     pub request_key: str
+    pub idle_shutdown_secs: str
 }
 
 pub struct CfarmEnv {
@@ -231,21 +232,42 @@ priv fn cfarm_print_error(
     hint: str,
     exit_code: i32,
     pretty: bool,
-) -> i32 needs { ba_bridge.Bridge } {
-    let exit_s = if exit_code > 0i32 { cfarm_i32_to_str(exit_code) } else { "0" }
-    let pretty_s = if pretty { "1" } else { "0" }
-    let items = Vec.with_capacity<str>(5u64)
-    items.push(code.clone())
-    items.push(message.clone())
-    items.push(hint.clone())
-    items.push(exit_s)
-    items.push(pretty_s)
-    let empty = Vec.new<u8>()
-    let rc = ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_PRINT_ERROR, empty, ba_bridge.encode_bsl(items))
-    if rc > 0i32 { rc } else { 2i32 }
+) -> i32 needs { std.sys.Stdio } {
+    let msg = message.clone()
+    let details_opt: Option<std.json.Value> = .None
+    let det_pos = try { std.text.find(msg.clone(), " | details: ")? } catch { std.NotFound { .. } => 0u64 }
+    if det_pos > 0u64 || std.text.starts_with(msg.clone(), " | details: ") {
+        let tail = std.text.trim(msg.clone()[det_pos + 12u64..msg.len()])
+        let parsed: Option<std.json.Value> = try {
+            let v = std.json.Value.parse(tail)?
+            Option.Some(v)
+        } catch {
+            _ => Option.None
+        }
+        if parsed is .Some(d) {
+            details_opt = Option.Some(d)
+            msg = msg[0u64..det_pos].clone()
+        }
+    }
+    let fix = ""
+    let fix_pos = try { std.text.find(msg.clone(), " | fix: ")? } catch { std.NotFound { .. } => 0u64 }
+    if fix_pos > 0u64 || std.text.starts_with(msg.clone(), " | fix: ") {
+        fix = msg[fix_pos + 8u64..msg.len()].clone()
+        msg = msg[0u64..fix_pos].clone()
+    }
+    let final_hint = if hint.len() > 0u64 { hint.clone() } else { fix }
+    let text = ba_protocol.format_cli_error_json(code, msg, final_hint, details_opt, pretty)
+    let line = "${text}\n"
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if exit_code > 0i32 { exit_code } else { ba_protocol.exit_code_for_str(code) }
 }
 
-priv fn cfarm_farm_fail(e: FarmError, pretty: bool) -> i32 needs { ba_bridge.Bridge } {
+priv fn cfarm_farm_fail(e: FarmError, pretty: bool) -> i32 needs { std.sys.Stdio } {
     cfarm_print_error("VALIDATION_ERROR", e.message, "", 0i32, pretty)
 }
 
@@ -728,7 +750,8 @@ pub fn cfarm_globals_from_bsl(globals_bsl: [u8], env: FarmEnv) -> CfarmGlobals
         pretty: false,
         no_start: false,
         native_strict: false,
-        request_key: ""
+        request_key: "",
+        idle_shutdown_secs: ""
     }
     let i: u64 = 0u64
     while i + 1u64 < items.len() {
@@ -748,6 +771,8 @@ pub fn cfarm_globals_from_bsl(globals_bsl: [u8], env: FarmEnv) -> CfarmGlobals
             g.timeout_secs = v.clone()
         } else if k == "request_key" {
             g.request_key = v.clone()
+        } else if k == "idle_shutdown_secs" {
+            g.idle_shutdown_secs = v.clone()
         } else if k == "pretty" {
             g.pretty = v == "1" || v == "true"
         } else if k == "no_start" {
@@ -759,7 +784,11 @@ pub fn cfarm_globals_from_bsl(globals_bsl: [u8], env: FarmEnv) -> CfarmGlobals
     }
     if !g.has_session {
         if env.get("BAKU_SESSION") is .Some(s) {
-            g.session = s
+            if s.len() > 0u64 {
+                g.session = s
+            } else {
+                g.session = "default"
+            }
         } else {
             g.session = "default"
         }
@@ -790,38 +819,39 @@ priv fn cfarm_lp_read(data: [u8], pos: u64) -> Option<str> {
     .Some(s)
 }
 
-priv fn cfarm_env_from_farm(env: FarmEnv, g: CfarmGlobals) -> CfarmEnv needs { ba_bridge.Bridge } {
-    let payload = Vec.with_capacity<u8>(64u64)
-    payload.push_byte(1u8)
-    cfarm_lp_push(mut payload, g.runtime_root)
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FARM_PATHS, payload)
-    let out = if rc == 0i32 {
-        ba_bridge.take_out_bytes()
-    } else {
-        Vec.new<u8>()
+pub fn cfarm_env_from_farm(env: FarmEnv, g: CfarmGlobals) -> CfarmEnv
+    needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    let resolved: Result<(Vec<str>, Vec<u8>), str> = ba_supervisor.farm_resolve_paths(g.runtime_root)
+    let rr = ""
+    let state_parent = ""
+    let config_dir = ""
+    let config_path = ""
+    match resolved {
+        .Ok(pair) => {
+            let paths = pair.0
+            if paths.len() >= 5u64 {
+                rr = paths[0].clone()
+                state_parent = paths[1].clone()
+                config_dir = paths[3].clone()
+                config_path = paths[4].clone()
+            }
+        },
+        .Err(_) => {},
     }
-    let p0: u64 = 0u64
-    let rr = cfarm_lp_read(out, p0) ?? ""
-    let p1: u64 = p0 + 4u64 + rr.len()
-    let state_parent = cfarm_lp_read(out, p1) ?? ""
-    let p2: u64 = p1 + 4u64 + state_parent.len()
-    let farm_state = cfarm_lp_read(out, p2) ?? ""
-    let p3: u64 = p2 + 4u64 + farm_state.len()
-    let config_dir = cfarm_lp_read(out, p3) ?? ""
-    let p4: u64 = p3 + 4u64 + config_dir.len()
-    let config_path = cfarm_lp_read(out, p4) ?? ""
     CfarmEnv {
-        runtime_root: rr.clone(),
-        state_dir: state_parent.clone(),
-        config_dir: config_dir.clone(),
-        config_path: config_path.clone(),
+        runtime_root: rr,
+        state_dir: state_parent,
+        config_dir: config_dir,
+        config_path: config_path,
         cwd: env.cwd.clone(),
         exe: env.self_exe.clone(),
         farm_env: env.clone()
     }
 }
 
-pub fn cfarm_env_load() -> CfarmEnv needs { std.sys.Env, ba_bridge.Bridge } fails { FarmError } {
+pub fn cfarm_env_load() -> CfarmEnv
+    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge }
+    fails { FarmError } {
     let empty = Vec.new<u8>()
     let rc_exe = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CURRENT_EXE, empty)
     let exe = if rc_exe == 0i32 { ba_bridge.take_out_str() } else { "" }
@@ -831,30 +861,19 @@ pub fn cfarm_env_load() -> CfarmEnv needs { std.sys.Env, ba_bridge.Bridge } fail
     let empty3 = Vec.new<u8>()
     let rc_ver = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_VERSION, empty3)
     let version = if rc_ver == 0i32 { ba_bridge.take_out_str() } else { "" }
-    let payload = Vec.with_capacity<u8>(8u64)
-    payload.push_byte(1u8)
-    cfarm_lp_push(mut payload, "")
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FARM_PATHS, payload)
-    if rc != 0i32 {
+    let paths = match ba_supervisor.farm_resolve_paths("") {
+        .Ok(pair) => pair.0,
+        .Err(_) => fail farm_err(.Permanent, "cannot resolve farm paths"),
+    }
+    if paths.len() < 5u64 {
         fail farm_err(.Permanent, "cannot resolve farm paths")
     }
-    let out = ba_bridge.take_out_bytes()
-    let p0: u64 = 0u64
-    let rr = cfarm_lp_read(out, p0) ?? ""
-    let p1: u64 = p0 + 4u64 + rr.len()
-    let state_parent = cfarm_lp_read(out, p1) ?? ""
-    let p2: u64 = p1 + 4u64 + state_parent.len()
-    let farm_state = cfarm_lp_read(out, p2) ?? ""
-    let p3: u64 = p2 + 4u64 + farm_state.len()
-    let config_dir = cfarm_lp_read(out, p3) ?? ""
-    let p4: u64 = p3 + 4u64 + config_dir.len()
-    let config_path = cfarm_lp_read(out, p4) ?? ""
     let fe = FarmEnv.new(Vec.new<EnvKv>(), Vec.new<EnvKv>(), exe.clone(), cwd.clone(), version.clone())
     CfarmEnv {
-        runtime_root: rr.clone(),
-        state_dir: state_parent.clone(),
-        config_dir: config_dir.clone(),
-        config_path: config_path.clone(),
+        runtime_root: paths[0].clone(),
+        state_dir: paths[1].clone(),
+        config_dir: paths[3].clone(),
+        config_path: paths[4].clone(),
         cwd: cwd.clone(),
         exe: exe.clone(),
         farm_env: fe
@@ -896,7 +915,7 @@ priv fn cfarm_local_check(g: CfarmGlobals, env: FarmEnv) -> () fails { FarmError
     }
 }
 
-priv fn cfarm_ctx(cenv: CfarmEnv, g: CfarmGlobals) -> CloudCtx {
+pub fn cfarm_ctx(cenv: CfarmEnv, g: CfarmGlobals) -> CloudCtx {
     CloudCtx {
         runtime_root: cenv.runtime_root.clone(),
         state_dir: cenv.state_dir.clone(),
@@ -1060,7 +1079,7 @@ pub fn cfarm_parse_ext_source_flag(spec: str) -> ExtSource fails { FarmError } {
 }
 
 priv fn cfarm_ext_manage(cenv: CfarmEnv, args: Vec<str>) -> JsonWriter
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
     if args.len() == 0u64 {
         fail farm_err(.Invalid, "expected `ba farm ext add|list|rm`; see `ba farm --help`")
     }
@@ -1253,7 +1272,7 @@ priv fn cfarm_ext_manage(cenv: CfarmEnv, args: Vec<str>) -> JsonWriter
 }
 
 pub fn cfarm_ext_run(globals: CfarmGlobals, cenv: CfarmEnv, args: Vec<str>) -> i32
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, FarmOs, ba_bridge.Bridge } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, FarmOs, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs } {
     let pretty = globals.pretty
     let w = try {
         cfarm_ext_manage(cenv, args)?
@@ -1331,7 +1350,7 @@ priv fn cfarm_remote_summary_w(mut w: JsonWriter, home_hex: str, p: CBProviderSu
     w.end_obj()
 }
 
-priv fn cfarm_provider_installed(cenv: CfarmEnv, name: str) -> bool needs { FarmOs, std.sys.Fs } {
+pub fn cfarm_provider_installed(cenv: CfarmEnv, name: str) -> bool needs { FarmOs, std.sys.Fs } {
     let cfg = try {
         reg_load()?
     } catch {
@@ -2712,7 +2731,7 @@ priv fn cfarm_preflight_is_gpu(cenv: CfarmEnv, sel: CloudSelection) -> bool need
     false
 }
 
-priv fn cfarm_resolve_remote(cenv: CfarmEnv, g: CfarmGlobals, sel: CloudSelection) -> (bool, str, CBProviderSummary, RegPreset)
+pub fn cfarm_resolve_remote(cenv: CfarmEnv, g: CfarmGlobals, sel: CloudSelection) -> (bool, str, CBProviderSummary, RegPreset)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, FarmOs, ba_bridge.Bridge } fails { FarmError } {
     let none_summary = CBProviderSummary { name: "", ready: false, image: "", presets: Vec.new<RegPreset>(), limits: RegLimits { max_instances: 0u32, max_usd_per_hour_micro: 0u64, max_total_usd_micro: 0u64, idle_shutdown_s: 0u64, max_lifetime_s: 0u64 } }
     let none_preset = RegPreset { name: "", vram_gb: 0u32, hourly_micro: 0u64 }
@@ -2995,7 +3014,7 @@ priv fn cfarm_render_inner(
 ) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
-        FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
     let pretty = g.pretty
     let cenv = cfarm_env_from_farm(env.clone(), g)
     let has_help = false
@@ -3028,6 +3047,25 @@ priv fn cfarm_render_inner(
     } else {
         if !cfarm_flags_contains(f, "--provider") && cloud_only {
             fail farm_err(.Invalid, "--cloud-only requires --provider NAME (or --invite ID); refusing to render locally on Home")
+        }
+        let pin_opt = rpc_query_remote_scene_info(g.clone())
+        if pin_opt is .Some(pin) {
+            let prov_val = ""
+            let have_prov = false
+            for pair in f.map {
+                if pair.0 == "--provider" && !cfarm_vec_contains(f.taken, pair.0) {
+                    prov_val = pair.1.clone()
+                    have_prov = true
+                }
+            }
+            if have_prov && prov_val == pin.provider {
+                if !cfarm_flags_contains(f, "--preset") && pin.preset.len() > 0u64 {
+                    f.map.push(("--preset".clone(), pin.preset.clone()))
+                }
+                if !cfarm_flags_contains(f, "--cloud-volume") && !cfarm_flags_contains(f, "--volume-id") && pin.volume_id.len() > 0u64 {
+                    f.map.push(("--cloud-volume".clone(), pin.volume_id.clone()))
+                }
+            }
         }
         if cmd == "render.frame" && !cfarm_flags_contains(f, "--count") {
             f.map.push(("--count".clone(), "1".clone()))
@@ -3103,18 +3141,7 @@ priv fn cfarm_render_inner(
         pre_pairs.push("_cloud_require_gpu".clone())
         pre_pairs.push("true".clone())
     }
-    let pre_items = ba_bridge.encode_bsl(pre_pairs)
-    let pre_payload = Vec.with_capacity<u8>(64u64)
-    pre_payload.push_byte(3u8)
-    cfarm_lp_bytes_push(mut pre_payload, globals_bsl)
-    cfarm_lp_bytes_push(mut pre_payload, pre_items)
-    let pre_rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CLI_CLOUD_RPC, pre_payload)
-    if pre_rc < 0i32 {
-        let err_msg = ba_bridge.take_err_str()
-        let m = if err_msg.len() > 0u64 { err_msg } else { "cloud preflight failed".clone() }
-        return cfarm_print_error("INTERNAL_ERROR", m, "", 1i32, pretty)
-    }
-    let pre_out = ba_bridge.take_out_bytes()
+    let pre_out = cfarm_rpc_preflight_fields(g.clone(), pre_pairs)
     let scene_bytes = if pre_out.len() >= 20u64 { std.bytes.load_u64_le(pre_out, 0u64) } else { 0u64 }
     let local_s_bits = if pre_out.len() >= 12u64 { std.bytes.load_u32_le(pre_out, 8u64) } else { 0u32 }
     let local_s = std.f32.from_bits(local_s_bits).to_f64()
@@ -3197,15 +3224,8 @@ priv fn cfarm_render_inner(
                 req_id = "cloud:${permit}"
             }
         }
-        let args_items = ba_bridge.encode_bsl(tokens)
-        let payload = Vec.with_capacity<u8>(64u64)
-        payload.push_byte(1u8)
-        cfarm_lp_bytes_push(mut payload, globals_bsl)
-        cfarm_lp_push(mut payload, cmd.clone())
-        cfarm_lp_bytes_push(mut payload, args_items)
-        cfarm_lp_push(mut payload, req_id.clone())
-        let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CLI_CLOUD_RPC, payload)
-        Result.Ok(if rc < 0i32 { 1i32 } else { rc })
+        let rc = cfarm_rpc_render_with_id(g.clone(), cmd.clone(), tokens.clone(), req_id.clone(), eta_warning.clone())
+        Result.Ok(rc)
     } catch {
         e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })
     }
@@ -3221,7 +3241,6 @@ priv fn cfarm_render_inner(
     } catch {
         e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })
     }
-    let _ = eta_warning
     match action_res {
         .Ok(rc) => match finish_res {
             .Ok(()) => rc,
@@ -3240,7 +3259,7 @@ priv fn cfarm_render_inner(
 pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
-        FarmOs, ba_bridge.Bridge, tls.Tls } {
+        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } {
     let g = cfarm_globals_from_bsl(globals_bsl, env.clone())
     let pretty = g.pretty
     let res: Result<i32, FarmError> = try {
@@ -3477,7 +3496,7 @@ priv fn cfarm_run_rewrite_args(args: Vec<str>, invite_ids: str) -> Vec<str> {
 priv fn cfarm_script_inner(env: FarmEnv, globals_bsl: [u8], g: CfarmGlobals, args: Vec<str>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
-        FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
     let pretty = g.pretty
     let help = false
     let hi: u64 = 0u64
@@ -3491,18 +3510,18 @@ priv fn cfarm_script_inner(env: FarmEnv, globals_bsl: [u8], g: CfarmGlobals, arg
         hi = hi + 1u64
     }
     if help {
-        let inner = Vec.with_capacity<str>(1u64)
-        inner.push("run")
-        let payload = Vec.with_capacity<u8>(16u64)
-        payload.push_u32_le(ba_bridge.REG_GUIDE)
-        payload.push_bytes(ba_bridge.encode_bsl(inner))
-        let hrc = ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_REGISTRY, globals_bsl, payload)
-        if hrc < 0i32 { return 1i32 }
-        return hrc
+        cfarm_print_text(cfarm_RUN_GUIDE)
+        return 0
     }
     let cenv = cfarm_env_from_farm(env.clone(), g)
     cfarm_local_check(g, env)?
-    let pair = cfarm_split_run_flags(args.clone(), true)?
+    let explicit_early = g.has_session || match std.sys.Env.var("BAKU_SESSION") {
+        .Some(s) => s.len() > 0u64,
+        .None => false,
+    }
+    let reset_early = rpc_arg_has_flag(args.clone(), "--reset")
+    let prepared_args = rpc_preprocess_pinned_args(g.clone(), args.clone(), explicit_early, reset_early)
+    let pair = cfarm_split_run_flags(prepared_args, true)?
     let selection_opt = pair.0
     let rest_args = pair.1
     let has_cloud = selection_opt.is_some()
@@ -3525,7 +3544,7 @@ priv fn cfarm_script_inner(env: FarmEnv, globals_bsl: [u8], g: CfarmGlobals, arg
     }
     if !has_cloud {
         if remote_flag || remote_worker {
-            return cfarm_remote_run_cmd(globals_bsl, args)
+            return cfarm_remote_run_cmd(env.clone(), globals_bsl, args, Option.None)
         }
         return cfarm_print_error("VALIDATION_ERROR", "local `ba run` is handled by the pure-Blood CLI", "", 0i32, pretty)
     }
@@ -3545,10 +3564,10 @@ priv fn cfarm_script_inner(env: FarmEnv, globals_bsl: [u8], g: CfarmGlobals, arg
     if wants_remote {
         let manual_invite = cfarm_run_flag_value(args.clone(), "--invite").is_some()
         if manual_invite {
-            return cfarm_remote_run_cmd(globals_bsl, args)
+            return cfarm_remote_run_cmd(env.clone(), globals_bsl, args, Option.None)
         }
         if !cfarm_provider_installed(cenv, sel.sel.provider.clone()) {
-            return cfarm_remote_run_cmd(globals_bsl, args)
+            return cfarm_remote_run_cmd(env.clone(), globals_bsl, args, Option.None)
         }
         let explicit_session = g.has_session
         let wants_render = cfarm_run_flag_value(args.clone(), "--out_dir").is_some()
@@ -3607,7 +3626,7 @@ priv fn cfarm_script_inner(env: FarmEnv, globals_bsl: [u8], g: CfarmGlobals, arg
                 }
             }
             let rewritten = cfarm_run_rewrite_args(args.clone(), mut_ids)
-            let rc = cfarm_remote_run_cmd(globals_bsl, rewritten)
+            let rc = cfarm_remote_run_cmd(env.clone(), globals_bsl, rewritten, Option.Some(sel.sel.clone()))
             Result.Ok(rc)
         } catch {
             e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })
@@ -3651,7 +3670,7 @@ priv fn cfarm_script_inner(env: FarmEnv, globals_bsl: [u8], g: CfarmGlobals, arg
 pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
-        FarmOs, ba_bridge.Bridge, tls.Tls } {
+        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } {
     let g = cfarm_globals_from_bsl(globals_bsl, env.clone())
     let pretty = g.pretty
     let res: Result<i32, FarmError> = try {
@@ -3666,14 +3685,11 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
     }
 }
 
-priv fn cfarm_remote_run_cmd(globals_bsl: [u8], args: Vec<str>) -> i32 needs { ba_bridge.Bridge } {
-    let args_items = ba_bridge.encode_bsl(args)
-    let payload = Vec.with_capacity<u8>(64u64)
-    payload.push_byte(4u8)
-    cfarm_lp_bytes_push(mut payload, globals_bsl)
-    cfarm_lp_bytes_push(mut payload, args_items)
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CLI_CLOUD_RPC, payload)
-    if rc < 0i32 { 1i32 } else { rc }
+priv fn cfarm_remote_run_cmd(env: FarmEnv, globals_bsl: [u8], args: Vec<str>, meta_opt: Option<CloudSelection>) -> i32
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
+        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } {
+    cfarm_rpc_remote_run_cmd(env, globals_bsl, args, meta_opt)
 }
 
 // ---------------- ba farm ... entry ----------------
@@ -3681,7 +3697,7 @@ priv fn cfarm_remote_run_cmd(globals_bsl: [u8], args: Vec<str>) -> i32 needs { b
 pub fn cfarm_run(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process,
         std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots,
-        std.sys.Tty, FarmOs, ba_bridge.Bridge, tls.Tls } {
+        std.sys.Tty, FarmOs, ba_bridge.Bridge, tls.Tls , ba_supervisor.SupOs } {
     let g = cfarm_globals_from_bsl(globals_bsl, env.clone())
     let pretty = g.pretty
     let cenv = cfarm_env_from_farm(env.clone(), g)

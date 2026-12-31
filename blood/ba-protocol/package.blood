@@ -1,0 +1,6 @@
+Package {
+    name: "ba_protocol"
+    version: "0.7.5"
+    caps: [.Env, .Fs, .Clock]
+    test_caps: [.Env, .Fs, .Clock]
+}

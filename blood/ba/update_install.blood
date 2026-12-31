@@ -1,0 +1,1146 @@
+namespace ba_cli
+
+// Verified release extraction, staged validation, atomic activation and
+// command/skill links for "ba update".
+
+pub const updi_UPDATE_LOCK: str = ".update.lock"
+
+priv fn updi_binary(name: str) -> str {
+    if std.os.windows() {
+        "${name}.exe"
+    } else {
+        name.clone()
+    }
+}
+
+priv fn updi_err_io(e: std.sys.IoError) -> str {
+    "${e}"
+}
+
+pub fn updi_plain_dir(path: str) -> Result<(), str> needs { ba_supervisor.SupOs } {
+    let st = ba_supervisor.sos_lstat(path.clone())
+    if st.exists && st.is_dir && !st.is_symlink {
+        return .Ok(())
+    }
+    if st.exists && st.is_symlink && std.os.windows() {
+        match ba_supervisor.sos_junction_get(path.clone()) {
+            .Ok(_) => { return .Err("Unexpected junction: ${path}") }
+            .Err(_) => {}
+        }
+    }
+    .Err("Expected directory: ${path}")
+}
+
+priv fn updi_lstat_exists(path: str) -> bool needs { ba_supervisor.SupOs } {
+    ba_supervisor.sos_lstat(path).exists
+}
+
+pub fn updi_path_within(path: str, base: str) -> bool {
+    if path == base {
+        return true
+    }
+    if base.len() == 0u64 {
+        return false
+    }
+    let sep = if std.os.windows() { 92u8 } else { 47u8 }
+    if base.byte(base.len() - 1u64) == sep {
+        return std.text.starts_with(path.clone(), base.clone())
+    }
+    let prefix = std.text.with_capacity(base.len() + 1u64)
+    prefix.push(base.clone())
+    prefix.push_byte(sep)
+    std.text.starts_with(path.clone(), prefix)
+}
+
+pub fn updi_path_ends_with(path: str, tail: str) -> bool {
+    let sep = if std.os.windows() { 92u8 } else { 47u8 }
+    if path == tail {
+        return true
+    }
+    let need = tail.len() + 1u64
+    if path.len() < need {
+        return false
+    }
+    if path.byte(path.len() - need) != sep {
+        return false
+    }
+    let start = path.len() - tail.len()
+    path[start..path.len()].clone() == tail
+}
+
+priv fn updi_parent(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+}
+
+priv fn updi_base_name(path: str) -> str {
+    match std.path.file_name_view(path) {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+}
+
+pub fn updi_tempdir_in(parent: str, prefix: str) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Random } {
+    let attempt: u64 = 0u64
+    while attempt < 64u64 {
+        let rnd_res: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(8u64)
+        let rnd = match rnd_res {
+            .Ok(v) => v
+            .Err(_) => { return .Err("OS random source failed") }
+        }
+        let hex = std.enc.hex_str(rnd.view_of())
+        let name = "${prefix}${hex}"
+        let path = std.path.join(parent.clone(), name)
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(path.clone(), 0o700u32)
+        match made {
+            .Ok(_) => { return .Ok(path) }
+            .Err(e) => {
+                if e.kind is .Exists {
+                    attempt = attempt + 1u64
+                } else {
+                    return .Err(updi_err_io(e))
+                }
+            }
+        }
+    }
+    .Err("could not allocate a unique temporary directory")
+}
+
+priv fn updi_read_file(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let got: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match got {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(updi_err_io(e))
+    }
+}
+
+priv fn updi_read_text_lossy(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let got = updi_read_file(path)?
+    .Ok(std.text.from_utf8_lossy(got.view_of()))
+}
+
+priv fn updi_write_file(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let got: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, data.to_vec())
+    match got {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(updi_err_io(e))
+    }
+}
+
+priv fn updi_mkdir_all(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let got: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(path)
+    match got {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(updi_err_io(e))
+    }
+}
+
+priv fn updi_mkdir_one(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let got: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir(path)
+    match got {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(updi_err_io(e))
+    }
+}
+
+priv fn updi_open_new_file(path: str) -> Result<i64, str> needs { ba_supervisor.SupOs } {
+    match ba_supervisor.sos_open_file_nofollow(path, ba_supervisor.SOS_OPEN_CREATE_NEW, 0o600u32) {
+        .Ok(fd) => .Ok(fd)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn updi_close_file(fd: i64) needs { ba_supervisor.SupOs } {
+    ba_supervisor.sos_close(fd)
+}
+
+priv fn updi_chmod(path: str, mode: u32) -> Result<(), str> needs { ba_supervisor.SupOs } {
+    ba_supervisor.sos_chmod(path, mode)
+}
+
+priv fn updi_write_new_simple(path: str, data: [u8], mode: u32) -> Result<(), str>
+    needs { ba_supervisor.SupOs } {
+    let fd = updi_open_new_file(path.clone())?
+    let wr = ba_supervisor.sos_fd_append(fd, data)
+    updi_close_file(fd)
+    match wr {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    if !std.os.windows() {
+        match updi_chmod(path, mode) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    .Ok(())
+}
+
+// ---------------- archive extraction ----------------
+
+pub fn updi_safe_rel(raw: str) -> Result<str, str> {
+    let n = raw.len()
+    if n == 0u64 {
+        return .Err("invalid archive path: empty")
+    }
+    let end = n
+    while end > 0u64 && raw.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    let trimmed = raw[0u64..end].clone()
+    if trimmed.len() == 0u64 {
+        return .Err("invalid archive path: ${raw}")
+    }
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 0u8 || b == 92u8 {
+            return .Err("invalid archive path: ${raw}")
+        }
+        i = i + 1u64
+    }
+    if trimmed.byte(0u64) == 47u8 {
+        return .Err("invalid archive path: ${raw}")
+    }
+    if trimmed.len() >= 2u64 && trimmed.byte(1u64) == 58u8 {
+        let c = trimmed.byte(0u64)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+            return .Err("invalid archive path: ${raw}")
+        }
+    }
+    let out = ""
+    let seg_start: u64 = 0u64
+    let k: u64 = 0u64
+    while k <= trimmed.len() {
+        if k == trimmed.len() || trimmed.byte(k) == 47u8 {
+            let seg = trimmed[seg_start..k].clone()
+            if seg == ".." {
+                return .Err("invalid archive path: ${raw}")
+            }
+            if seg.len() == 0u64 {
+                return .Err("invalid archive path: ${raw}")
+            }
+            if seg != "." {
+                if out.len() > 0u64 {
+                    out.push_byte(47u8)
+                }
+                out.push(seg.clone())
+            }
+            seg_start = k + 1u64
+        }
+        k = k + 1u64
+    }
+    if out.len() == 0u64 {
+        return .Err("invalid archive path: ${raw}")
+    }
+    .Ok(out)
+}
+
+pub fn updi_secure_target(dest: str, rel: str, is_dir: bool) -> Result<str, str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    let segs = std.text.split(rel.clone(), "/")
+    let current = dest.clone()
+    let idx: u64 = 0u64
+    while idx < segs.len() {
+        let seg = segs[idx]
+        let last = idx + 1u64 == segs.len()
+        let candidate = std.path.join(current.clone(), seg.clone())
+        let st = ba_supervisor.sos_lstat(candidate.clone())
+        if last {
+            if is_dir {
+                if st.exists {
+                    if !(st.is_dir && !st.is_symlink) {
+                        return .Err("archive entry conflicts with existing path: ${rel}")
+                    }
+                } else {
+                    updi_mkdir_one(candidate.clone())?
+                }
+                return .Ok(candidate)
+            }
+            if st.exists {
+                return .Err("archive entry already exists: ${rel}")
+            }
+            return .Ok(candidate)
+        }
+        if st.exists {
+            if !(st.is_dir && !st.is_symlink) {
+                return .Err("archive path escapes destination: ${rel}")
+            }
+        } else {
+            updi_mkdir_one(candidate.clone())?
+        }
+        current = candidate.clone()
+        idx = idx + 1u64
+    }
+    .Err("invalid archive path: ${rel}")
+}
+
+priv struct UpdiTarState {
+    pub cur_fd: i64,
+    pub cur_path: str,
+    pub cur_mode: u32,
+    pub done: bool,
+}
+
+priv fn updi_tar_error(e: tar.Error) -> str {
+    "${e}"
+}
+
+priv fn updi_tar_steps(mut st: UpdiTarState, mut tr: tar.Reader, dest: str) -> Result<(), str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    let guard: u64 = 0u64
+    loop {
+        guard = guard + 1u64
+        if guard > 10000000u64 {
+            return .Err("archive has too many entries")
+        }
+        let step_res: Result<tar.Step, tar.Error> = try tar.Reader.next(mut tr)
+        let step = match step_res {
+            .Ok(s) => s
+            .Err(e) => { return .Err(updi_tar_error(e)) }
+        }
+        match step {
+            .Entry { header } => {
+                if st.cur_fd >= 0i64 {
+                    updi_close_file(st.cur_fd)
+                    st.cur_fd = -1i64
+                }
+                let rel = updi_safe_rel(header.path.clone())?
+                match header.kind {
+                    .Regular => {
+                        let target = updi_secure_target(dest.clone(), rel.clone(), false)?
+                        let fd = updi_open_new_file(target.clone())?
+                        st.cur_fd = fd
+                        st.cur_path = target
+                        st.cur_mode = header.mode & 0o777u32
+                    }
+                    .Directory => {
+                        let target = updi_secure_target(dest.clone(), rel.clone(), true)?
+                    }
+                    .Symlink => {
+                        return .Err("unsupported link entry: ${header.path}")
+                    }
+                    .Hardlink => {
+                        return .Err("unsupported link entry: ${header.path}")
+                    }
+                }
+            }
+            .Data { at, len } => {
+                if st.cur_fd >= 0i64 {
+                    let buf = tar.Reader.buffer(tr)
+                    if at + len > buf.len() {
+                        return .Err("truncated archive entry")
+                    }
+                    let wr = ba_supervisor.sos_fd_append(st.cur_fd, buf[at..at + len])
+                    match wr {
+                        .Ok(_) => {}
+                        .Err(e) => { return .Err(e) }
+                    }
+                } else if len > 0u64 {
+                    return .Err("unexpected archive data")
+                }
+            }
+            .EntryEnd => {
+                if st.cur_fd >= 0i64 {
+                    updi_close_file(st.cur_fd)
+                    st.cur_fd = -1i64
+                    if !std.os.windows() {
+                        updi_chmod(st.cur_path.clone(), st.cur_mode)?
+                    }
+                }
+            }
+            .End => {
+                if st.cur_fd >= 0i64 {
+                    updi_close_file(st.cur_fd)
+                    st.cur_fd = -1i64
+                }
+                st.done = true
+                return .Ok(())
+            }
+            .NeedMore => {
+                return .Ok(())
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn updi_extract_tar_in_memory(plain: [u8], dest: str) -> Result<(), str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    let st = UpdiTarState { cur_fd: -1i64, cur_path: "", cur_mode: 0u32, done: false }
+    defer {
+        if st.cur_fd >= 0i64 {
+            ba_supervisor.sos_close(st.cur_fd)
+        }
+    }
+    let tr = tar.Reader.with_options(tar.Options.extract())
+    tar.Reader.push(mut tr, plain)
+    updi_tar_steps(mut st, mut tr, dest)?
+    if !st.done {
+        return .Err("truncated archive")
+    }
+    .Ok(())
+}
+
+pub fn updi_extract_tar_zst_file(path: str, dest: str) -> Result<(), str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)
+    let fd = match fd_res {
+        .Ok(f) => f
+        .Err(e) => { return .Err(updi_err_io(e)) }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = UpdiTarState { cur_fd: -1i64, cur_path: "", cur_mode: 0u32, done: false }
+    defer {
+        if st.cur_fd >= 0i64 {
+            ba_supervisor.sos_close(st.cur_fd)
+        }
+    }
+    let dec_opts = std.compress.zstd.DecodeOptions { max_out: 8589934592u64, max_window: 1073741824u64 }
+    let dec = std.compress.zstd.Decoder.with_options(dec_opts)
+    let tr = tar.Reader.with_options(tar.Options.extract())
+    let finished = false
+    while !st.done {
+        let plain = Vec.new<u8>()
+        if !finished {
+            let buf = std.bytes.Bytes.new()
+            let n_res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut buf)
+            let n = match n_res {
+                .Ok(v) => v
+                .Err(e) => { return .Err(updi_err_io(e)) }
+            }
+            if n == 0u64 {
+                let fin: Result<u64, std.compress.zstd.Error> = try std.compress.zstd.Decoder.finish_reuse(mut dec, mut plain)
+                match fin {
+                    .Ok(_) => {}
+                    .Err(_) => { return .Err("Invalid Zstandard archive") }
+                }
+                finished = true
+                tar.Reader.finish(mut tr)
+            } else {
+                let pushed: Result<(), std.compress.zstd.Error> = try std.compress.zstd.Decoder.push(mut dec, buf.view_of(), mut plain)
+                match pushed {
+                    .Ok(_) => {}
+                    .Err(_) => { return .Err("Invalid Zstandard archive") }
+                }
+            }
+        }
+        if plain.len() > 0u64 {
+            tar.Reader.push(mut tr, plain.view_of())
+        }
+        updi_tar_steps(mut st, mut tr, dest.clone())?
+        if st.done {
+            break
+        }
+        if finished {
+            return .Err("truncated archive")
+        }
+    }
+    .Ok(())
+}
+
+pub fn updi_extract_tar_xz_file(path: str, dest: str) -> Result<(), str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    let bytes = updi_read_file(path)?
+    let opts = xz.Options { max_out: 8589934592u64, max_dict: 1073741824u64, max_blocks: 65536u64 }
+    let dec_res: Result<Vec<u8>, xz.Error> = try xz.decompress_with(bytes.view_of(), opts)
+    let plain = match dec_res {
+        .Ok(v) => v
+        .Err(e) => { return .Err("${e}") }
+    }
+    updi_extract_tar_in_memory(plain.view_of(), dest)
+}
+
+pub fn updi_extract_zip_bytes(bytes: [u8], dest: str) -> Result<(), str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    let opts = zip.Options {
+        max_entries: 65536u64,
+        max_archive_bytes: 8589934592u64,
+        max_entry_bytes: 4294967296u64,
+        max_inflated_bytes: 8589934592u64,
+        max_inflate_bytes: 4294967296u64,
+    }
+    let arc_res: Result<zip.Archive, zip.Error> = try zip.Archive.from_bytes_with(bytes, opts)
+    let arc = match arc_res {
+        .Ok(a) => a
+        .Err(e) => { return .Err("${e}") }
+    }
+    let entries = zip.Archive.entries(arc)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let raw_path = e.path.clone()
+        let unix_mode = (e.external_attrs >> 16u32) & 65535u32
+        let ftype = unix_mode & 61440u32
+        if ftype == 40960u32 {
+            return .Err("unsupported link entry: ${raw_path}")
+        }
+        let is_dir = std.text.ends_with(raw_path.clone(), "/") || ftype == 16384u32
+        let rel = updi_safe_rel(raw_path.clone())?
+        if is_dir {
+            let target = updi_secure_target(dest.clone(), rel.clone(), true)?
+        } else {
+            let target = updi_secure_target(dest.clone(), rel.clone(), false)?
+            let data_res: Result<Vec<u8>, zip.Error> = try zip.Archive.bytes_at(arc, i, opts)
+            let data = match data_res {
+                .Ok(v) => v
+                .Err(err) => { return .Err("${err}") }
+            }
+            let mode_bits = unix_mode & 511u32
+            let mode = if mode_bits == 0u32 { 420u32 } else { mode_bits }
+            updi_write_new_simple(target, data.view_of(), mode)?
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+pub fn updi_extract_zip_file(path: str, dest: str) -> Result<(), str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    let bytes = updi_read_file(path)?
+    updi_extract_zip_bytes(bytes.view_of(), dest)
+}
+
+pub fn updi_extract(archive_path: str, dest: str, version: str, platform: str, ext: str) -> Result<str, str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    if ext == "zip" {
+        updi_extract_zip_file(archive_path, dest.clone())?
+        let flat_ba = std.path.join(std.path.join(dest.clone(), "bin"), "ba.exe")
+        if ba_supervisor.sos_stat(flat_ba).is_file {
+            return .Ok(dest.clone())
+        }
+        return .Ok(std.path.join(dest.clone(), "baku-${version}-${platform}"))
+    }
+    if ext == "tar.zst" {
+        updi_extract_tar_zst_file(archive_path, dest.clone())?
+        return .Ok(std.path.join(dest.clone(), "baku-${version}-${platform}"))
+    }
+    if ext == "tar.xz" {
+        updi_extract_tar_xz_file(archive_path, dest.clone())?
+        return .Ok(std.path.join(dest.clone(), "baku-${version}-${platform}"))
+    }
+    .Err("Unsupported archive format: ${ext}")
+}
+
+// ---------------- staged validation ----------------
+
+priv fn updi_exit_ok(e: std.sys.Exit) -> bool {
+    match e {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+pub fn updi_validate(root: str, version: str) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Process, ba_supervisor.SupOs } {
+    updi_plain_dir(root.clone())?
+    let dirs = ["bin", "lib", "lib/cycles", "skills/baku"]
+    for d in dirs {
+        let full = std.path.join(root.clone(), d.clone())
+        match updi_plain_dir(full) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err("Missing ${d}: ${e}") }
+        }
+    }
+    let suffix = updi_binary("")
+    let cli = std.path.join(std.path.join(root.clone(), "bin"), "ba${suffix}")
+    let daemon = std.path.join(std.path.join(root.clone(), "bin"), "ba-daemon${suffix}")
+    let worker = std.path.join(std.path.join(std.path.join(root.clone(), "lib"), "cycles"), "ba-cycles-worker${suffix}")
+    let lic = std.path.join(root.clone(), "LICENSE")
+    let skill = std.path.join(std.path.join(std.path.join(root.clone(), "skills"), "baku"), "SKILL.md")
+    let files = [cli.clone(), daemon, worker.clone(), lic, skill]
+    let cli_parent = updi_parent(cli.clone())
+    for path in files {
+        let st = ba_supervisor.sos_lstat(path.clone())
+        if !st.exists {
+            return .Err("Missing ${path}")
+        }
+        if st.is_symlink || !st.is_file || st.size == 0u64 {
+            return .Err("Invalid ${path}")
+        }
+        if !std.os.windows() {
+            if updi_parent(path.clone()) == cli_parent || path == worker {
+                if (st.mode & 0o111u32) == 0u32 {
+                    return .Err("Not executable: ${path}")
+                }
+            }
+        }
+    }
+    let cmd = std.sys.command(cli.clone())
+    std.sys.arg(mut cmd, "--version")
+    let out_res: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, 1048576u64)
+    let out = match out_res {
+        .Ok(v) => v
+        .Err(e) => { return .Err("Checking staged ba: ${updi_err_io(e)}") }
+    }
+    let ok_status = updi_exit_ok(out.status)
+    let text = std.Vec.into_str_lossy(out.stdout)
+    let tokens = std.text.split_whitespace(text.clone())
+    let ok_report = tokens.len() >= 2u64 && tokens[0u64] == "ba" && tokens[1u64] == version
+    if !(ok_status && ok_report) {
+        return .Err("Staged ba did not report ${version}")
+    }
+    .Ok(())
+}
+
+// ---------------- current switch and links ----------------
+
+pub fn updi_current(prefix: str) -> Result<Option<str>, str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    let current = std.path.join(prefix.clone(), "current")
+    if !updi_lstat_exists(current.clone()) {
+        return .Ok(.None)
+    }
+    let link_res = if std.os.windows() {
+        ba_supervisor.sos_junction_get(current.clone())
+    } else {
+        ba_supervisor.sos_readlink(current.clone())
+    }
+    let link = match link_res {
+        .Ok(v) => v
+        .Err(_) => {
+            if std.os.windows() {
+                return .Err("current is not a junction")
+            }
+            return .Err("current is not a symlink")
+        }
+    }
+    let target = std.path.join(prefix.clone(), link)
+    let ba = std.path.join(std.path.join(target.clone(), "bin"), updi_binary("ba"))
+    if !ba_supervisor.sos_stat(ba).is_file {
+        return .Ok(.None)
+    }
+    let base = updi_base_name(target.clone())
+    if base.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let tilde: i64 = -1i64
+    let i: u64 = 0u64
+    while i < base.len() {
+        if base.byte(i) == 126u8 {
+            tilde = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    let version = if tilde >= 0i64 { base[0u64..tilde.to_u64()].clone() } else { base.clone() }
+    .Ok(.Some(version))
+}
+
+pub fn updi_cleanup(prefix: str) -> Result<(), str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    if std.os.windows() {
+        let old = std.path.join(std.path.join(prefix, "versions"), "ba.exe.old")
+        if ba_supervisor.sos_stat(old.clone()).is_file {
+            match ba_supervisor.sos_unlink(old.clone()) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err("Previous updater is still in use: ${e}") }
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn updi_windows_shim(root: str, name: str) -> str {
+    "@echo off\r\n\"${root}\\current\\bin\\${name}.exe\" %*\r\nexit /b %ERRORLEVEL%\r\n"
+}
+
+pub fn updi_lines_vec(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if text.len() == 0u64 {
+        return out
+    }
+    let start: u64 = 0u64
+    while start < text.len() {
+        let end = text.len()
+        let i = start
+        while i < text.len() {
+            if text.byte(i) == 10u8 {
+                end = i
+                break
+            }
+            i = i + 1u64
+        }
+        let raw = text[start..end].clone()
+        let had_nl = end < text.len()
+        let line = if had_nl && raw.len() > 0u64 && raw.byte(raw.len() - 1u64) == 13u8 {
+            raw[0u64..raw.len() - 1u64].clone()
+        } else {
+            raw
+        }
+        out.push(line)
+        if end >= text.len() {
+            break
+        }
+        start = end + 1u64
+    }
+    out
+}
+
+pub fn updi_shim_lines_match(text: str, path: str, name: str) -> bool {
+    let expected = updi_lines_vec(updi_windows_shim(path, name.clone()))
+    let actual = updi_lines_vec(text.clone())
+    if expected.len() != actual.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < expected.len() {
+        if expected[i] != actual[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn updi_matches_shim(text: str, root: str, name: str, default_bin: bool) -> bool {
+    if default_bin && updi_shim_lines_match(text.clone(), "%~dp0..", name.clone()) {
+        return true
+    }
+    let verbatim = if std.text.starts_with(root.clone(), "\\\\") {
+        "\\\\?\\UNC\\${root[2u64..root.len()]}"
+    } else {
+        "\\\\?\\${root}"
+    }
+    updi_shim_lines_match(text.clone(), root.clone(), name.clone()) || updi_shim_lines_match(text, verbatim, name)
+}
+
+priv fn updi_str_ascii(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) > 127u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn updi_str_bad_shim_chars(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn updi_double_percent(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push_byte(b)
+        if b == 37u8 {
+            out.push_byte(37u8)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn updi_command_link(bin: str, prefix: str, name: str, stage: str) -> Result<Option<(str, str)>, str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    if std.os.windows() {
+        let path = std.path.join(bin.clone(), "${name}.cmd")
+        let prefix_disp = ba_supervisor.display_path(prefix.clone())
+        let bin_disp = ba_supervisor.display_path(bin.clone())
+        let default_bin = bin_disp == std.path.join(prefix_disp.clone(), "bin")
+        if !default_bin {
+            if !updi_str_ascii(prefix_disp.clone()) || updi_str_bad_shim_chars(prefix_disp.clone()) {
+                return .Err("Use the default command directory with a non-ASCII prefix")
+            }
+        }
+        let root = updi_double_percent(prefix_disp.clone())
+        if updi_lstat_exists(path.clone()) {
+            let text = updi_read_text_lossy(path.clone())?
+            if !updi_matches_shim(text, root.clone(), name.clone(), default_bin) {
+                return .Err("Unrelated command: ${path}")
+            }
+            return .Ok(.None)
+        }
+        let tmp = std.path.join(stage.clone(), "${name}.cmd")
+        let content = updi_windows_shim(if default_bin { "%~dp0.." } else { root.clone() }, name.clone())
+        updi_write_file(tmp.clone(), std.bytes.of_str(content).view_of())?
+        return .Ok(.Some((tmp, path)))
+    }
+    let path = std.path.join(bin.clone(), name.clone())
+    let dest = std.path.join(std.path.join(std.path.join(prefix.clone(), "current"), "bin"), name.clone())
+    if updi_lstat_exists(path.clone()) {
+        let existing_res = ba_supervisor.sos_readlink(path.clone())
+        let existing_raw = match existing_res {
+            .Ok(v) => v
+            .Err(e) => { return .Err("Refusing to replace ${path}: ${e}") }
+        }
+        let existing = std.path.join(bin.clone(), existing_raw)
+        if existing == dest {
+            return .Ok(.None)
+        }
+        let tail = std.path.join("bin", name.clone())
+        if !updi_path_within(existing.clone(), prefix.clone()) || !updi_path_ends_with(existing.clone(), tail) {
+            return .Err("Unrelated command link: ${path}")
+        }
+    }
+    let tmp = std.path.join(stage.clone(), name.clone())
+    match ba_supervisor.sos_symlink(dest, tmp.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(.Some((tmp, path)))
+}
+
+pub fn updi_point(prefix: str, generation: str, stage: str) -> Result<(), str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    let link = std.path.join(stage.clone(), "current")
+    if std.os.windows() {
+        let target = std.path.join(std.path.join(prefix.clone(), "versions"), generation)
+        match ba_supervisor.sos_junction_create(target.clone(), link.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+        let current = std.path.join(prefix.clone(), "current")
+        if !updi_lstat_exists(current.clone()) {
+            match ba_supervisor.sos_rename(link, current) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err(e) }
+            }
+            return .Ok(())
+        }
+        match ba_supervisor.sos_junction_get(current.clone()) {
+            .Ok(_) => {}
+            .Err(_) => { return .Err("Refusing to replace a non-junction current") }
+        }
+        match ba_supervisor.sos_junction_retarget(current, target) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+        return .Ok(())
+    }
+    let target = "versions/${generation}"
+    match ba_supervisor.sos_symlink(target, link.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    match ba_supervisor.sos_rename(link, std.path.join(prefix, "current")) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(())
+}
+
+pub fn updi_activate(prefix: str, version: str, managed: bool, new_path: str, stage: str) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, ba_supervisor.SupOs } {
+    let versions = std.path.join(prefix.clone(), "versions")
+    let target = std.path.join(versions.clone(), version.clone())
+    let generation = if updi_lstat_exists(target.clone()) {
+        updi_plain_dir(target.clone())?
+        let ba = std.path.join(std.path.join(target.clone(), "bin"), updi_binary("ba"))
+        if !(managed && ba_supervisor.sos_stat(ba).is_file) {
+            return .Err("Refusing to replace an unrelated version directory")
+        }
+        let nonce = updi_base_name(stage.clone())
+        if nonce.len() == 0u64 {
+            return .Err("invalid update generation")
+        }
+        "${version}~${nonce}"
+    } else {
+        version.clone()
+    }
+    let destination = std.path.join(versions.clone(), generation.clone())
+    if updi_lstat_exists(destination.clone()) {
+        return .Err("installation generation already exists")
+    }
+    updi_skills_link(prefix.clone())?
+    match ba_supervisor.sos_rename(new_path, destination) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    updi_point(prefix, generation, stage)
+}
+
+// ---------------- skill links ----------------
+
+pub fn updi_env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    let got = std.sys.Env.var_non_empty(name)
+    match got {
+        .Some(v) => {
+            if v.len() == 0u64 { return .None }
+            .Some(v)
+        }
+        .None => .None
+    }
+}
+
+priv fn updi_canonical(path: str) -> Option<str> needs { std.sys.Fs } {
+    let got: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(path)
+    match got {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn updi_default_user_skill_roots(prefix: str) -> Option<(str, str)>
+    needs { std.sys.Env, std.sys.Fs } {
+    if std.os.windows() {
+        return .None
+    }
+    let home = match ba_protocol.home_dir() {
+        .Some(h) => h
+        .None => { return .None }
+    }
+    let data = match updi_env_nonempty("XDG_DATA_HOME") {
+        .Some(d) => d
+        .None => std.path.join(home.clone(), ".local/share")
+    }
+    let expected = std.path.join(data, "baku")
+    let paired = prefix == expected
+    let paired2 = if paired {
+        true
+    } else {
+        match updi_canonical(prefix.clone()) {
+            .Some(p) => match updi_canonical(expected.clone()) {
+                .Some(e) => p == e
+                .None => false
+            }
+            .None => false
+        }
+    }
+    if !paired2 {
+        return .None
+    }
+    let config = match updi_env_nonempty("XDG_CONFIG_HOME") {
+        .Some(d) => d
+        .None => std.path.join(home.clone(), ".config")
+    }
+    .Some((config, home))
+}
+
+priv fn updi_ensure_skill_symlink(link: str, target: str) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Random, ba_supervisor.SupOs } {
+    let st = ba_supervisor.sos_lstat(link.clone())
+    if st.exists {
+        if st.is_symlink {
+            let cur_res = ba_supervisor.sos_readlink(link.clone())
+            let same = match cur_res {
+                .Ok(cur) => cur == target
+                .Err(_) => false
+            }
+            if same {
+                return .Ok(())
+            }
+            let parent = updi_parent(link.clone())
+            if parent.len() == 0u64 {
+                return .Err("skill link has no parent")
+            }
+            let stage = updi_tempdir_in(parent, ".tmp-")?
+            defer { let _ = ba_supervisor.sos_remove_tree(stage.clone()) }
+            let staged = std.path.join(stage.clone(), "baku")
+            match ba_supervisor.sos_symlink(target.clone(), staged.clone()) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err(e) }
+            }
+            match ba_supervisor.sos_rename(staged, link.clone()) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err(e) }
+            }
+            return .Ok(())
+        }
+        // Keep a real user-owned file or directory untouched.
+        return .Ok(())
+    }
+    let parent = updi_parent(link.clone())
+    if parent.len() > 0u64 {
+        updi_mkdir_all(parent)?
+    }
+    match ba_supervisor.sos_symlink(target, link) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(())
+}
+
+pub fn updi_link_user_skills(prefix: str, config_dir: str, home_dir: str) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Random, ba_supervisor.SupOs } {
+    let base = if ba_protocol.is_absolute_path(prefix.clone()) {
+        prefix.clone()
+    } else {
+        match updi_canonical(prefix.clone()) {
+            .Some(p) => p
+            .None => { return .Err("installation prefix is unavailable") }
+        }
+    }
+    let target = std.path.join(base, "current/skills/baku")
+    let oc_link = std.path.join(config_dir.clone(), "opencode/skills/baku")
+    updi_ensure_skill_symlink(oc_link, target.clone())?
+    // Optional link for the pre-existing dot-directory used by another installed tool.
+    let dot_dir = std.path.join(home_dir.clone(), ".claude")
+    if ba_supervisor.sos_stat(dot_dir.clone()).is_dir {
+        let dot_link = std.path.join(dot_dir, "skills/baku")
+        updi_ensure_skill_symlink(dot_link, target)?
+    }
+    .Ok(())
+}
+
+pub fn updi_skills_link(prefix: str) -> Result<(), str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, ba_supervisor.SupOs } {
+    let path = std.path.join(prefix.clone(), "skills")
+    let target = if std.os.windows() {
+        let canon = match updi_canonical(prefix.clone()) {
+            .Some(p) => p
+            .None => { return .Err("installation prefix is unavailable") }
+        }
+        std.path.join(ba_supervisor.display_path(canon), "current/skills")
+    } else {
+        "current/skills"
+    }
+    if updi_lstat_exists(path.clone()) {
+        let existing = if std.os.windows() {
+            ba_supervisor.sos_junction_get(path.clone())
+        } else {
+            ba_supervisor.sos_readlink(path.clone())
+        }
+        let ok = match existing {
+            .Ok(link) => link == target
+            .Err(_) => false
+        }
+        if !ok {
+            return .Err("Refusing to replace unrelated ${path}")
+        }
+    } else if std.os.windows() {
+        let stage = updi_tempdir_in(prefix.clone(), ".tmp-")?
+        defer { let _ = ba_supervisor.sos_remove_tree(stage.clone()) }
+        let link = std.path.join(stage.clone(), "skills")
+        match ba_supervisor.sos_junction_create(target.clone(), link.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+        match ba_supervisor.sos_rename(link, path.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    } else {
+        match ba_supervisor.sos_symlink(target, path.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    if !std.os.windows() {
+        match updi_default_user_skill_roots(prefix.clone()) {
+            .Some(pair) => updi_link_user_skills(prefix, pair.0, pair.1)?
+            .None => {}
+        }
+    }
+    .Ok(())
+}
+
+// ---------------- full apply ----------------
+
+pub fn updi_apply(opts: UpdOptions, release: UpdRelease, http: UpdHttp, previous: Option<str>)
+    -> Result<Vec<(str, str)>, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net,
+        std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, ba_bridge.Bridge,
+        ba_supervisor.SupOs, tls.Tls } {
+    let prefix = opts.prefix.clone()
+    let versions = std.path.join(prefix.clone(), "versions")
+    let receipt_res = upd_receipt(prefix.clone())
+    let managed = match receipt_res {
+        .Ok(.Some(_)) => true
+        .Ok(.None) => false
+        .Err(e) => { return .Err(e.clone()) }
+    }
+    if updi_lstat_exists(versions.clone()) {
+        updi_plain_dir(versions.clone())?
+    }
+    if !managed {
+        let current_exists = updi_lstat_exists(std.path.join(prefix.clone(), "current"))
+        let versions_empty = if updi_lstat_exists(versions.clone()) {
+            let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(versions.clone())
+            match listed {
+                .Ok(v) => v.len() == 0u64
+                .Err(e) => { return .Err(updi_err_io(e)) }
+            }
+        } else {
+            true
+        }
+        if current_exists || !versions_empty {
+            return .Err("Refusing unmanaged Baku installation at ${prefix}")
+        }
+    }
+    updi_mkdir_all(versions.clone())?
+    let stage = updi_tempdir_in(versions.clone(), ".update-")?
+    defer { let _ = ba_supervisor.sos_remove_tree(stage.clone()) }
+    let archive = std.path.join(stage.clone(), "archive")
+    let dl = UpdRelease {
+        version: release.version.clone(),
+        platform: release.platform.clone(),
+        ext: release.ext.clone(),
+        archive: UpdTarget {
+            url: release.archive.url.clone(),
+            sha256: release.archive.sha256.clone(),
+            size: release.archive.size,
+        },
+    }
+    updr_download(http, dl, archive.clone())?
+    let unpacked = std.path.join(stage.clone(), "unpacked")
+    updi_mkdir_one(unpacked.clone())?
+    let extract_res = updi_extract(archive, unpacked.clone(), release.version.clone(), release.platform.clone(), release.ext.clone())
+    let new_path = match extract_res {
+        .Ok(p) => p
+        .Err(e) => { return .Err("Extracting verified release: ${e}") }
+    }
+    updi_validate(new_path.clone(), release.version.clone())?
+    let staged_cli = std.path.join(std.path.join(new_path.clone(), "bin"), updi_binary("ba"))
+    let notes = upd_release_notes(staged_cli, previous, release.version.clone())
+    let lock_path = std.path.join(prefix.clone(), updi_UPDATE_LOCK)
+    let lock_res = ba_supervisor.file_lock_try(lock_path)
+    let lock = match lock_res {
+        .Ok(.Some(l)) => l
+        .Ok(.None) => { return .Err("Another update is installing") }
+        .Err(e) => { return .Err(e) }
+    }
+    defer ba_supervisor.file_lock_release(move lock)
+    updi_cleanup(prefix.clone())?
+    updi_mkdir_all(opts.bin.clone())?
+    let commands = updi_tempdir_in(opts.bin.clone(), ".upd-")?
+    defer { let _ = ba_supervisor.sos_remove_tree(commands.clone()) }
+    let links = Vec.new<(str, str)>()
+    for name in ["ba", "ba-daemon"] {
+        match updi_command_link(opts.bin.clone(), prefix.clone(), name, commands.clone()) {
+            .Ok(.Some(pair)) => links.push(pair)
+            .Ok(.None) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    let receipt = std.path.join(stage.clone(), "install.json")
+    let obj = std.json.object()
+    obj.push("app", .Str { value: "baku" })
+    obj.push("artifact", .Str { value: "cli" })
+    obj.push("channel", .Str { value: opts.channel.clone() })
+    obj.push("method", .Str { value: "direct" })
+    obj.push("root", .Str { value: ba_supervisor.display_path(prefix.clone()) })
+    obj.push("install_dir", .Str { value: ba_supervisor.display_path(opts.bin.clone()) })
+    let receipt_text = "${ba_protocol.json_encode_sorted(obj.finish())}\n"
+    let wrote: Result<(), std.sys.IoError> = try std.sys.write_text(receipt.clone(), receipt_text)
+    match wrote {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(updi_err_io(e)) }
+    }
+    updi_activate(prefix.clone(), release.version.clone(), managed, new_path.clone(), stage.clone())?
+    match ba_supervisor.sos_rename(receipt, std.path.join(prefix.clone(), "install.json")) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    for pair in links {
+        match ba_supervisor.sos_rename(pair.0.clone(), pair.1.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    .Ok(notes)
+}

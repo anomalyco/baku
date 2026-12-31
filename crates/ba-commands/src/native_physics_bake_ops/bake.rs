@@ -9,7 +9,7 @@
 use super::{NativeContext, cloth, fluid, registry, rigid, scene, snow, softbody};
 use ba_blend::Value as Sdna;
 use ba_core::dom::{Kind, NativeEngine};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Instant;

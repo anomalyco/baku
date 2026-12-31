@@ -1,0 +1,761 @@
+namespace ba_cli
+
+// `ba task` (alias `tasks`), `ba put`, `ba wait` and `ba status` (config `tasks`):
+// flags to the params of `ba_supervisor::tasks`, which the MCP tools share.
+
+pub const TASKS_USAGE: str = r#"Usage:
+  ba task add "<title>" --as ROLE [--origin TEXT | --origin-file FILE] [--deliver NAME.blend|NAME.glb] [--parent tN] [--to ROLE] [--needs tN...]
+  ba task add-batch --as ROLE [--origin TEXT | --origin-file FILE] [--deliver NAME.blend|NAME.glb] [--parent tN] [--to ROLE] [--needs tN...] < tasks.json
+      stdin is a JSON array of task objects: [{"title":"...","to":"...","needs":["tN"]}]
+      flags are defaults for objects that omit that field; all items are validated and appended atomically.
+      Use @0, @1, ... in needs or parent for items relative to this batch; tN stays absolute.
+  ba task show tN
+  ba task ready
+  ba task claim tN --as WORKER [--seconds 900]
+  ba task heartbeat tN --as WORKER --lease N [--seconds 900]
+  ba task submit tN PATH --as WORKER --lease N
+  ba task review tN --as CREATOR --receipt N
+  ba task reopen tN --as CREATOR --receipt N --reason TEXT
+  ba --session NAME task assemble tN... [--link]
+  ba task set tN --as ROLE [--to ROLE] [--state open|doing|blocked|review|done|cancelled] [--needs tN...]
+  ba task note tN --as ROLE "<text>"
+  ba put NAME PATH --as ROLE [--from NAME...] [--task tN]
+  ba --session NAME put NAME PATH --as ROLE --from NAME... --recipe SPEC [--record KEY] [--task tN]
+  ba wait --as ROLE [--job SESSION:JOB_ID] [--timeout_ms N]
+  ba status"#
+
+pub const TASKS_BATCH_HINT: str = r#"Pipe a JSON array on stdin, e.g. printf '[{"title":"cut shot 1","to":"ink"}]' | ba task add-batch --as director."#
+
+/// The words this module answers, when config `tasks` is on.
+pub fn is_tasks_word(cmd: str) -> bool {
+    cmd == "task" || cmd == "tasks" || cmd == "put" || cmd == "wait" || cmd == "status"
+}
+
+priv fn tskc_io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)".clone()
+        .Denied => "Permission denied (os error 13)".clone()
+        .Exists => "File exists (os error 17)".clone()
+        .NotDir => "Not a directory (os error 20)".clone()
+        .IsDir => "Is a directory (os error 21)".clone()
+        .Invalid => "Invalid argument (os error 22)".clone()
+        .NotEmpty => "Directory not empty (os error 39)".clone()
+        .TimedOut => "Connection timed out (os error 110)".clone()
+        .BrokenPipe => "Broken pipe (os error 32)".clone()
+        .UnexpectedEof => "unexpected end of file".clone()
+        .WouldBlock => "Resource temporarily unavailable (os error 11)".clone()
+        .NotPermitted => "Operation not permitted (os error 1)".clone()
+        .Other { code } => "I/O error (os error ${code})".clone()
+    }
+}
+
+priv fn tskc_validation_hint(message: str, hint: str) -> CliError {
+    cli_err_hint("VALIDATION_ERROR", message, hint)
+}
+
+priv fn tskc_command_error(err: ba_protocol.CommandError) -> CliError {
+    let code: str = ba_protocol.ErrorCode.as_str(err.code.clone())
+    let cli = cli_err(code, err.message.clone())
+    match err.fix_hint {
+        .Some(h) => { cli.fix_hint = h.clone() }
+        .None => {}
+    }
+    match err.details {
+        .Some(d) => { cli.details = .Some(d.clone()) }
+        .None => {}
+    }
+    cli
+}
+
+priv fn tskc_split_once_byte(s: str, needle: u8) -> Option<(str, str)> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some((s[0..i].clone(), s[i + 1u64..s.len()].clone()))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn tskc_parse_u64_strict(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let r: Result<u64, str> = try {
+        let v = std.text.parse_u64(raw.clone())?
+        Result.Ok(v)
+    } catch {
+        std.Malformed { .. } => Result.Err("malformed"),
+        std.Overflow { .. } => Result.Err("overflow"),
+    }
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn tskc_param_present(params: std.json.Value, key: str) -> bool {
+    ba_protocol.json_obj_get(params.clone(), key.clone()) is .Some(_)
+}
+
+priv fn tskc_json_str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn tskc_array_append_values(existing: Option<std.json.Value>, values: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    match existing {
+        .Some(v) => {
+            match v {
+                .List { items } => {
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        std.buf.push(mut out, items[i].clone())
+                        i = i + 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    for item in values {
+        std.buf.push(mut out, item.clone())
+    }
+    .List { items: out }
+}
+
+/// `tokens` as positionals plus flags; `--needs`/`--from` take every value up to the next flag.
+priv fn tskc_split(tokens: Vec<str>, flags: Vec<str>) -> Result<(Vec<str>, std.json.Value), CliError>
+    needs { std.sys.Env, std.sys.Fs } {
+    let positionals = Vec.new<str>()
+    let params = ba_protocol.json_empty_obj()
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let token = tokens[i].clone()
+        if token == "--" {
+            let j: u64 = i + 1u64
+            while j < tokens.len() {
+                positionals.push(tokens[j].clone())
+                j = j + 1u64
+            }
+            break
+        }
+        if !std.text.starts_with(token.clone(), "--") {
+            positionals.push(token.clone())
+            i = i + 1u64
+            continue
+        }
+        let flag = token[2u64..token.len()].clone()
+        let name: str = flag.clone()
+        let inline: Option<str> = .None
+        if tskc_split_once_byte(flag.clone(), 61u8) is .Some(pair) {
+            name = pair.0
+            inline = .Some(pair.1)
+        }
+        if !flags.contains(name.clone()) {
+            return .Err(cli_err_parse("unknown flag '--${name}'", TASKS_USAGE.clone()))
+        }
+        if name == "needs" || name == "from" {
+            let values = Vec.new<std.json.Value>()
+            match inline {
+                .Some(v) => values.push(tskc_json_str_value(v))
+                .None => {}
+            }
+            i = i + 1u64
+            while i < tokens.len() && !std.text.starts_with(tokens[i].clone(), "--") {
+                values.push(tskc_json_str_value(tokens[i].clone()))
+                i = i + 1u64
+            }
+            if values.is_empty() {
+                return .Err(cli_err_parse("--${name} needs at least one value", TASKS_USAGE.clone()))
+            }
+            let existing = ba_protocol.json_obj_get(params.clone(), name.clone())
+            let merged = tskc_array_append_values(existing, values)
+            ba_protocol.json_obj_set(mut params, name, merged)
+            continue
+        }
+        let raw_val = ""
+        if inline is .Some(v) {
+            raw_val = v
+        } else {
+            i = i + 1u64
+            if i >= tokens.len() {
+                return .Err(cli_err_parse("--${name} needs a value", TASKS_USAGE.clone()))
+            }
+            raw_val = tokens[i].clone()
+        }
+        if name == "seconds" || name == "lease" || name == "receipt" || name == "timeout_ms" {
+            let parsed = tskc_parse_u64_strict(raw_val.clone())
+            match parsed {
+                .Some(n) => {
+                    ba_protocol.json_obj_set(mut params, name, std.json.Value.from_u64(n))
+                }
+                .None => {
+                    return .Err(cli_err_validation("--${name} takes a whole number, not '${raw_val}'"))
+                }
+            }
+        } else if name == "origin-file" {
+            let file = ba_protocol.expand_home(raw_val.clone())
+            let text_res: Result<str, str> = try {
+                let t = std.sys.Fs.read_text(file.clone())?
+                Result.Ok(t)
+            } catch {
+                std.sys.IoError { kind, .. } => Result.Err(tskc_io_text(kind)),
+                std.Malformed { .. } => Result.Err("stream did not contain valid UTF-8".clone()),
+            }
+            match text_res {
+                .Ok(text) => {
+                    ba_protocol.json_obj_set(mut params, "origin", tskc_json_str_value(text))
+                }
+                .Err(msg) => {
+                    return .Err(cli_err_hint(
+                        "VALIDATION_ERROR",
+                        "--origin-file ${file}: ${msg}",
+                        "Pass a readable file path, or put a short origin inline with --origin TEXT.",
+                    ))
+                }
+            }
+            i = i + 1u64
+            continue
+        } else {
+            ba_protocol.json_obj_set(mut params, name, tskc_json_str_value(raw_val.clone()))
+        }
+        i = i + 1u64
+    }
+    .Ok((positionals, params))
+}
+
+priv fn tskc_positional(positionals: Vec<str>, index: u64, what: str) -> Result<std.json.Value, CliError> {
+    if index < positionals.len() {
+        return .Ok(tskc_json_str_value(positionals[index].clone()))
+    }
+    .Err(cli_err_parse("missing ${what}", TASKS_USAGE.clone()))
+}
+
+priv fn tskc_too_many(positionals: Vec<str>, expected: u64) -> Result<(), CliError> {
+    if expected < positionals.len() {
+        return .Err(cli_err_parse(
+            "unexpected argument '${positionals[expected]}'",
+            TASKS_USAGE.clone(),
+        ))
+    }
+    .Ok(())
+}
+
+priv fn tskc_read_stdin_all() -> Result<str, str> needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut b)? > 0u64 {}
+        let s = b.to_str()?
+        Result.Ok(move s)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(tskc_io_text(kind)),
+        std.Malformed { .. } => Result.Err("stream did not contain valid UTF-8".clone()),
+    }
+}
+
+/// Parse stdin for `add-batch`, merging CLI flags as defaults into each task object.
+priv fn tskc_parse_batch(input: str, params: std.json.Value) -> Result<std.json.Value, CliError> {
+    if std.text.trim(input.clone()).is_empty() {
+        return .Err(tskc_validation_hint(
+            "add-batch stdin was empty: expected a JSON array of task objects",
+            TASKS_BATCH_HINT.clone(),
+        ))
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(input.clone())
+    let value: std.json.Value = match parsed {
+        .Ok(v) => v
+        .Err(e) => {
+            return .Err(tskc_validation_hint(
+                "add-batch stdin: expected a JSON array of task objects: ${std.json.Bad.format(e)}",
+                TASKS_BATCH_HINT.clone(),
+            ))
+        }
+    }
+    let items = match value {
+        .List { items } => items
+        _ => {
+            return .Err(tskc_validation_hint(
+                "add-batch stdin: expected a JSON array of task objects",
+                TASKS_BATCH_HINT.clone(),
+            ))
+        }
+    }
+    let defaults = Vec.new<str>()
+    let default_keys = Vec.new<str>()
+    default_keys.push("origin")
+    default_keys.push("parent")
+    default_keys.push("to")
+    default_keys.push("needs")
+    default_keys.push("deliver")
+    for key in default_keys {
+        if tskc_param_present(params.clone(), key.clone()) {
+            defaults.push(key.clone())
+        }
+    }
+    let tasks = std.buf.new<std.json.Value>()
+    let xs = std.buf.view_of(items)
+    let index: u64 = 0u64
+    while index < xs.len() {
+        let item = xs[index].clone()
+        if !item.is_object() {
+            return .Err(tskc_validation_hint(
+                "params.tasks[${index}]: expected a JSON task object",
+                TASKS_BATCH_HINT.clone(),
+            ))
+        }
+        let objv = item.clone()
+        for key in defaults.clone() {
+            let existing = ba_protocol.json_obj_get(objv.clone(), key.clone())
+            let missing = match existing {
+                .Some(v) => v.is_null()
+                .None => true
+            }
+            if missing {
+                let dv = ba_protocol.json_obj_get(params.clone(), key.clone()) ?? .Null
+                ba_protocol.json_obj_set(mut objv, key.clone(), dv)
+            }
+        }
+        std.buf.push(mut tasks, objv)
+        index = index + 1u64
+    }
+    .Ok(.List { items: tasks })
+}
+
+priv fn tskc_status_board(root: str, cfg: ba_protocol.BaConfig) -> Result<std.json.Value, CliError>
+    needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let store = ba_supervisor.TaskStore.new(root.clone())
+    let board_res = ba_supervisor.TaskStore.status(store)
+    let board = match board_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(tskc_command_error(e))
+    }
+    let out = board.clone()
+    let sessions = ba_supervisor.session_list(root.clone(), cfg.clone())
+    let jobs = std.buf.new<std.json.Value>()
+    for s in sessions {
+        match s.work {
+            .Some(work) => {
+                let command = ba_protocol.json_str(work.clone(), "command") ?? "?"
+                let text = ""
+                match ba_protocol.json_str(work.clone(), "job_id") {
+                    .Some(job) => {
+                        let stage = ba_protocol.json_str(work.clone(), "stage") ?? "running"
+                        text = "${s.session_id}:${job} ${command} (${stage})"
+                    }
+                    .None => {
+                        let ms = ba_protocol.json_u64(work.clone(), "ms") ?? 0u64
+                        text = "${s.session_id} ${command} (${ms / 1000u64} s)"
+                    }
+                }
+                std.buf.push(mut jobs, tskc_json_str_value(text))
+            }
+            .None => {}
+        }
+    }
+    let prefix = ba_supervisor.gpu_slot_prefix(cfg.clone(), root.clone())
+    let states = ba_supervisor.gs_slot_states(prefix.clone(), cfg.gpu_slots.to_u32())
+    let slots = std.buf.new<std.json.Value>()
+    match states {
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let i: u64 = 0u64
+            while i < xs.len() {
+                let st = xs[i].clone()
+                let index = ba_protocol.json_u64(st.clone(), "index") ?? 0u64
+                let held = ba_protocol.json_bool(st.clone(), "held") ?? false
+                let text = ""
+                if !held {
+                    text = "slot ${index}: free"
+                } else {
+                    let holder = ba_protocol.json_obj_get(st.clone(), "holder")
+                    let holder_obj: Option<std.json.Value> = match holder {
+                        .Some(v) => {
+                            if v.is_object() { .Some(v) } else { .None }
+                        }
+                        .None => .None
+                    }
+                    match holder_obj {
+                        .Some(h) => {
+                            let hsession = ba_protocol.json_str(h.clone(), "session")
+                            let hpid = ba_protocol.json_u64(h.clone(), "pid") ?? 0u64
+                            let held_s = ba_protocol.json_u64(h.clone(), "held_s") ?? 0u64
+                            let who = match hsession {
+                                .Some(name) => name
+                                .None => "pid ${hpid}"
+                            }
+                            text = "slot ${index}: ${who} (held ${held_s} s)"
+                        }
+                        .None => {
+                            text = "slot ${index}: taken"
+                        }
+                    }
+                }
+                std.buf.push(mut slots, tskc_json_str_value(text))
+                i = i + 1u64
+            }
+        }
+        _ => {}
+    }
+    let qdir = "${prefix}-queue"
+    let queued: u64 = 0u64
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(qdir.clone())
+    match listed {
+        .Ok(entries) => {
+            for entry in entries {
+                if entry.name.ends_with(".ticket") {
+                    queued = queued + 1u64
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let gpu = std.json.object()
+    gpu.push("slots", .List { items: slots })
+    gpu.push("queued", std.json.Value.from_u64(queued))
+    ba_protocol.json_obj_set(mut out, "jobs", .List { items: jobs })
+    ba_protocol.json_obj_set(mut out, "gpu", gpu.finish())
+    if cfg.farm {
+        let snap = ba_supervisor.farm_snapshot_read(root.clone(), true)
+        match snap {
+            .Some(s) => ba_protocol.json_obj_set(mut out, "farm", s)
+            .None => {}
+        }
+    }
+    .Ok(out)
+}
+
+priv fn tskc_run_inner(
+    g: Globals,
+    word: str,
+    tokens: Vec<str>,
+    config: ba_protocol.BaConfig,
+) -> Result<std.json.Value, CliError>
+    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let want_help = false
+    for t in tokens.clone() {
+        if t == "--help" || t == "-h" {
+            want_help = true
+        }
+    }
+    if want_help {
+        let obj = std.json.object()
+        obj.push("usage", tskc_json_str_value(TASKS_USAGE.clone()))
+        return .Ok(obj.finish())
+    }
+    let root = cli_runtime_root(g.clone())
+    let store = ba_supervisor.TaskStore.new(root.clone())
+    if word == "task" || word == "tasks" {
+        if tokens.is_empty() {
+            return .Err(cli_err_parse("ba task needs a verb", TASKS_USAGE.clone()))
+        }
+        let op = tokens[0].clone()
+        let rest = Vec.with_capacity<str>(tokens.len() - 1u64)
+        let ri: u64 = 1u64
+        while ri < tokens.len() {
+            rest.push(tokens[ri].clone())
+            ri = ri + 1u64
+        }
+        if op == "show" {
+            tskc_too_many(rest.clone(), 1u64)?
+            if rest.is_empty() {
+                return .Err(cli_err_parse("missing task id", TASKS_USAGE.clone()))
+            }
+            match ba_supervisor.TaskStore.card(store, rest[0].clone()) {
+                .Ok(v) => return .Ok(v)
+                .Err(e) => return .Err(tskc_command_error(e))
+            }
+        }
+        if op == "ready" {
+            tskc_too_many(rest.clone(), 0u64)?
+            match ba_supervisor.TaskStore.ready(store) {
+                .Ok(v) => return .Ok(v)
+                .Err(e) => return .Err(tskc_command_error(e))
+            }
+        }
+        if op == "assemble" {
+            if !g.has_session {
+                return .Err(tskc_validation_hint(
+                    "assemble requires --session NAME",
+                    TASKS_USAGE.clone(),
+                ))
+            }
+            let session = g.session.clone()
+            let link = false
+            let ids = Vec.new<str>()
+            for item in rest.clone() {
+                if item == "--link" {
+                    link = true
+                } else {
+                    ids.push(item.clone())
+                }
+            }
+            if ids.is_empty() {
+                return .Err(cli_err_parse("assemble needs task ids", TASKS_USAGE.clone()))
+            }
+            let assets_res = ba_supervisor.TaskStore.manifest(store, ids)
+            let assets = match assets_res {
+                .Ok(v) => v
+                .Err(e) => return .Err(tskc_command_error(e))
+            }
+            let any_glb = false
+            for asset in assets.clone() {
+                if ba_protocol.json_bool(asset.clone(), "glb") == .Some(true) {
+                    any_glb = true
+                }
+            }
+            if link && any_glb {
+                return .Err(cli_err_validation("link requires .blend collections"))
+            }
+            for asset in assets.clone() {
+                let sub_path = ""
+                match ba_protocol.json_obj_get(asset.clone(), "submission") {
+                    .Some(sub) => {
+                        sub_path = ba_protocol.json_str(sub.clone(), "path") ?? ""
+                    }
+                    .None => {}
+                }
+                let name = ba_protocol.json_str(asset.clone(), "name") ?? ""
+                let is_glb = ba_protocol.json_bool(asset.clone(), "glb") == .Some(true)
+                if is_glb {
+                    let params = std.json.object()
+                    params.push("path", tskc_json_str_value(sub_path))
+                    match sess_call_logical(g.clone(), session.clone(), "asset.import".clone(), params.finish(), .None) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                } else {
+                    let params = std.json.object()
+                    params.push("path", tskc_json_str_value(sub_path))
+                    let coll_names = Vec.with_capacity<str>(1u64)
+                    coll_names.push(name.clone())
+                    let coll = std.json.object()
+                    coll.push("collections", tskc_list_of_strings(coll_names))
+                    params.push("datablocks", coll.finish())
+                    params.push("link", .Bool { value: link })
+                    match sess_call_logical(g.clone(), session.clone(), "asset.load".clone(), params.finish(), .None) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+            let asset_items = std.buf.new<std.json.Value>()
+            for asset in assets {
+                std.buf.push(mut asset_items, asset.clone())
+            }
+            let obj = std.json.object()
+            obj.push("result", .List { items: asset_items })
+            return .Ok(obj.finish())
+        }
+        let allowed = Vec.new<str>()
+        if op == "claim" {
+            allowed.push("as"); allowed.push("seconds")
+        } else if op == "heartbeat" {
+            allowed.push("as"); allowed.push("seconds"); allowed.push("lease")
+        } else if op == "submit" {
+            allowed.push("as"); allowed.push("lease")
+        } else if op == "review" {
+            allowed.push("as"); allowed.push("receipt")
+        } else if op == "reopen" {
+            allowed.push("as"); allowed.push("receipt"); allowed.push("reason")
+        } else if op == "add" || op == "add-batch" {
+            allowed.push("as"); allowed.push("origin"); allowed.push("origin-file")
+            allowed.push("deliver"); allowed.push("parent"); allowed.push("to"); allowed.push("needs")
+        } else if op == "set" {
+            allowed.push("as"); allowed.push("to"); allowed.push("state"); allowed.push("needs")
+        } else if op == "note" {
+            allowed.push("as")
+        } else {
+            return .Err(cli_err_parse("unknown task verb '${op}'", TASKS_USAGE.clone()))
+        }
+        let split_res = tskc_split(rest, allowed)
+        let .Ok(pair) = split_res else {
+            match split_res {
+                .Err(e) => return .Err(e)
+                .Ok(_) => return .Err(cli_err_internal("invalid split"))
+            }
+        }
+        let positionals = pair.0.clone()
+        let params = pair.1.clone()
+        ba_protocol.json_obj_set(mut params, "op", tskc_json_str_value(op.clone()))
+        if op == "add" {
+            let title = tskc_positional(positionals.clone(), 0u64, "the title")?
+            tskc_too_many(positionals.clone(), 1u64)?
+            ba_protocol.json_obj_set(mut params, "title", title)
+        } else if op == "add-batch" {
+            tskc_too_many(positionals.clone(), 0u64)?
+            let input_res = tskc_read_stdin_all()
+            let input = match input_res {
+                .Ok(s) => s
+                .Err(e) => {
+                    return .Err(tskc_validation_hint(
+                        "cannot read add-batch JSON from stdin: ${e}",
+                        TASKS_BATCH_HINT.clone(),
+                    ))
+                }
+            }
+            let tasks_val = tskc_parse_batch(input, params.clone())?
+            let request = std.json.object()
+            request.push("op", tskc_json_str_value("add-batch"))
+            let as_val = ba_protocol.json_obj_get(params.clone(), "as") ?? .Null
+            request.push("as", as_val)
+            request.push("tasks", tasks_val)
+            match ba_supervisor.TaskStore.task(store, request.finish()) {
+                .Ok(v) => return .Ok(v)
+                .Err(e) => return .Err(tskc_command_error(e))
+            }
+        } else if op == "submit" {
+            let id = tskc_positional(positionals.clone(), 0u64, "the task id")?
+            let path = tskc_positional(positionals.clone(), 1u64, "the deliverable path")?
+            tskc_too_many(positionals.clone(), 2u64)?
+            ba_protocol.json_obj_set(mut params, "id", id)
+            ba_protocol.json_obj_set(mut params, "path", path)
+        } else if op == "claim" || op == "heartbeat" || op == "review" || op == "reopen" || op == "set" {
+            let id = tskc_positional(positionals.clone(), 0u64, "the task id")?
+            tskc_too_many(positionals.clone(), 1u64)?
+            ba_protocol.json_obj_set(mut params, "id", id)
+        } else {
+            let id = tskc_positional(positionals.clone(), 0u64, "the task id")?
+            let text = tskc_positional(positionals.clone(), 1u64, "the note's text")?
+            tskc_too_many(positionals.clone(), 2u64)?
+            ba_protocol.json_obj_set(mut params, "id", id)
+            ba_protocol.json_obj_set(mut params, "text", text)
+        }
+        match ba_supervisor.TaskStore.task(store, params) {
+            .Ok(v) => return .Ok(v)
+            .Err(e) => return .Err(tskc_command_error(e))
+        }
+    }
+    if word == "put" {
+        let allowed = Vec.new<str>()
+        allowed.push("as"); allowed.push("from"); allowed.push("task"); allowed.push("recipe"); allowed.push("record")
+        let split_res = tskc_split(tokens.clone(), allowed)
+        let .Ok(pair) = split_res else {
+            match split_res {
+                .Err(e) => return .Err(e)
+                .Ok(_) => return .Err(cli_err_internal("invalid split"))
+            }
+        }
+        let positionals = pair.0.clone()
+        let params = pair.1.clone()
+        let name = tskc_positional(positionals.clone(), 0u64, "the artifact name")?
+        let path_val = tskc_positional(positionals.clone(), 1u64, "the path")?
+        let path_raw = match path_val { .Str { value } => value, _ => "".clone() }
+        let expanded = ba_protocol.expand_home(path_raw.clone())
+        ba_protocol.json_obj_set(mut params, "name", name)
+        ba_protocol.json_obj_set(mut params, "path", tskc_json_str_value(expanded))
+        tskc_too_many(positionals.clone(), 2u64)?
+        let producer: Option<ba_supervisor.Producer> = .None
+        if tskc_param_present(params.clone(), "recipe") {
+            if !g.has_session {
+                return .Err(cli_err_validation(
+                    "put --recipe requires --session NAME for the running producer",
+                ))
+            }
+            let session = g.session.clone()
+            let attach = g.clone()
+            attach.no_start = true
+            let info_params = std.json.object()
+            info_params.push("producer", .Bool { value: true })
+            let info_res = sess_call_logical(attach, session.clone(), "session.info".clone(), info_params.finish(), .None)
+            let info = match info_res {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let got_session = ba_protocol.json_str(info.clone(), "session_id")
+            let matches = match got_session {
+                .Some(s) => s == session
+                .None => false
+            }
+            if !matches {
+                return .Err(cli_err_validation(
+                    "The connected producer does not match --session",
+                ))
+            }
+            match ba_supervisor.Producer.from_info(info.clone()) {
+                .Ok(p) => { producer = .Some(p) }
+                .Err(e) => return .Err(tskc_command_error(e))
+            }
+        }
+        match ba_supervisor.TaskStore.put(store, params, producer) {
+            .Ok(v) => return .Ok(v)
+            .Err(e) => return .Err(tskc_command_error(e))
+        }
+    }
+    if word == "wait" {
+        let allowed = Vec.new<str>()
+        allowed.push("as"); allowed.push("job"); allowed.push("timeout_ms")
+        let split_res = tskc_split(tokens.clone(), allowed)
+        let .Ok(pair) = split_res else {
+            match split_res {
+                .Err(e) => return .Err(e)
+                .Ok(_) => return .Err(cli_err_internal("invalid split"))
+            }
+        }
+        let positionals = pair.0.clone()
+        let params = pair.1.clone()
+        tskc_too_many(positionals.clone(), 0u64)?
+        match ba_supervisor.TaskStore.wait(store, params) {
+            .Ok(v) => return .Ok(v)
+            .Err(e) => return .Err(tskc_command_error(e))
+        }
+    }
+    let allowed = Vec.new<str>()
+    let split_res = tskc_split(tokens.clone(), allowed)
+    let .Ok(pair) = split_res else {
+        match split_res {
+            .Err(e) => return .Err(e)
+            .Ok(_) => return .Err(cli_err_internal("invalid split"))
+        }
+    }
+    let positionals = pair.0.clone()
+    tskc_too_many(positionals.clone(), 0u64)?
+    if !config.tasks && config.farm {
+        let obj = std.json.object()
+        let snap_val: std.json.Value = match ba_supervisor.farm_snapshot_read(root.clone(), true) {
+            .Some(s) => s
+            .None => std.json.Value.Null
+        }
+        obj.push("farm", snap_val)
+        return .Ok(obj.finish())
+    }
+    tskc_status_board(root, config)
+}
+
+priv fn tskc_list_of_strings(items: Vec<str>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items {
+        std.buf.push(mut out, tskc_json_str_value(item.clone()))
+    }
+    .List { items: out }
+}
+
+pub fn exec_tasks(g: Globals, cmd: str, args: Vec<str>) -> i32
+    needs { std.sys.Host, std.sys.Threads, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let cfg_res = cli_load_config()
+    let cfg = match cfg_res {
+        .Ok(c) => c
+        .Err(e) => return cli_print_err(e, g.pretty)
+    }
+    let enabled = ba_supervisor.tasks_enabled(cfg.clone())
+    if !enabled && !(cfg.farm && cmd == "status" && args.is_empty()) {
+        return cli_run_command_with_id(g.clone(), cmd.clone(), args.clone(), .None, "".clone())
+    }
+    match tskc_run_inner(g.clone(), cmd.clone(), args.clone(), cfg) {
+        .Ok(value) => {
+            cli_print_json(value, g.pretty)
+            EXIT_OK
+        }
+        .Err(e) => cli_print_err(e, g.pretty),
+    }
+}

@@ -1,0 +1,190 @@
+namespace ba_supervisor
+
+pub enum RpcOutcome {
+    Ok { resp: ba_protocol.Response },
+    Unsent { msg: str },
+    NoReply { msg: str },
+    Silent { msg: str },
+    Err { msg: str },
+}
+
+pub fn rpc_write_frame(fd: i64, payload: [u8], timeout_ms: u64) -> Result<(), str> needs { SupOs } {
+    let frame = match ba_protocol.encode_frame(payload) {
+        .Ok(f) => f
+        .Err(e) => { return .Err(e) }
+    }
+    sos_sock_write_all(fd, frame, timeout_ms)
+}
+
+pub fn rpc_read_frame(fd: i64, timeout_ms: u64) -> Result<Option<Vec<u8>>, str> needs { SupOs } {
+    let hdr = sos_sock_read_exact(fd, 4u64, timeout_ms)?
+    let header = match hdr {
+        .Some(h) => h
+        .None => { return .Ok(.None) }
+    }
+    let len = match ba_protocol.decode_frame_len(header, ba_protocol.MAX_FRAME_BYTES) {
+        .Ok(n) => n
+        .Err(e) => { return .Err(e) }
+    }
+    let body = sos_sock_read_exact(fd, len, timeout_ms)?
+    match body {
+        .Some(b) => .Ok(.Some(b))
+        .None => .Err("unexpected end of stream")
+    }
+}
+
+priv fn rpc_silent_msg(silence_ms: u64, heard: bool) -> str {
+    let secs = silence_ms / 1000u64
+    if heard {
+        "the daemon stopped responding: nothing for ${secs} s after sending keepalives"
+    } else {
+        "the daemon stopped responding: nothing for ${secs} s without a keepalive"
+    }
+}
+
+priv fn rpc_is_closed_error(msg: str) -> bool {
+    std.text.contains(msg.clone(), "Connection reset") ||
+        std.text.contains(msg.clone(), "Connection aborted") ||
+        std.text.contains(msg.clone(), "Broken pipe") ||
+        std.text.contains(msg.clone(), "Unexpected EOF") ||
+        std.text.contains(msg.clone(), "unexpected end")
+}
+
+priv fn rpc_noop_progress(ev: std.json.Value) {
+    let _ = ev
+}
+
+pub fn rpc_call_with_progress(socket: str, req: ba_protocol.Request, silence_ms: u64, on_event: std.json.Value -> ()) -> RpcOutcome needs { SupOs, std.sys.Fs } {
+    let fd = match sos_unix_connect(socket.clone(), silence_ms) {
+        .Ok(f) => f
+        .Err(e) => {
+            return .Unsent { msg: "cannot connect to daemon socket ${socket}: ${e}" }
+        }
+    }
+    let text = ba_protocol.Request.encode(req.clone())
+    let frame = match ba_protocol.encode_frame(std.bytes.of_str(text)) {
+        .Ok(f) => f
+        .Err(e) => {
+            sos_close(fd)
+            return .Err { msg: "socket I/O error: ${e}" }
+        }
+    }
+    match sos_sock_write_all(fd, frame, silence_ms) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sos_close(fd)
+            if e == "timeout" {
+                return .Silent { msg: rpc_silent_msg(silence_ms, false) }
+            }
+            return .Unsent { msg: "socket I/O error: ${e}" }
+        }
+    }
+    let heard = false
+    loop {
+        let read = rpc_read_frame(fd, silence_ms)
+        match read {
+            .Err(e) => {
+                sos_close(fd)
+                if e == "timeout" {
+                    return .Silent { msg: rpc_silent_msg(silence_ms, heard) }
+                }
+                if rpc_is_closed_error(e.clone()) {
+                    return .NoReply { msg: "daemon closed the socket before responding (${e})" }
+                }
+                return .Err { msg: "socket I/O error: ${e}" }
+            }
+            .Ok(.None) => {
+                sos_close(fd)
+                return .NoReply { msg: "daemon closed the socket before responding" }
+            }
+            .Ok(.Some(frame)) => {
+                let value = try { std.json.Value.parse_bytes(frame)? } catch { _ => {
+                    sos_close(fd)
+                    return .Err { msg: "socket I/O error: invalid json" }
+                } }
+                let has_ok = ba_protocol.json_obj_get(value.clone(), "ok")
+                if has_ok is .None {
+                    if ba_protocol.json_obj_get(value.clone(), "keepalive") is .Some(_) {
+                        heard = true
+                    } else {
+                        on_event(value.clone())
+                    }
+                    continue
+                }
+                match ba_protocol.Response.decode(frame) {
+                    .Ok(resp) => {
+                        sos_close(fd)
+                        return .Ok { resp: resp }
+                    }
+                    .Err(e) => {
+                        sos_close(fd)
+                        return .Err { msg: "socket I/O error: ${e}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn rpc_call(socket: str, req: ba_protocol.Request, silence_ms: u64) -> RpcOutcome needs { SupOs, std.sys.Fs } {
+    rpc_call_with_progress(socket, req, silence_ms, { ev => rpc_noop_progress(ev) })
+}
+
+pub fn rpc_ping(socket: str, token: Option<str>, timeout_ms: u64) -> Result<ba_protocol.Response, str> needs { SupOs, std.sys.Fs } {
+    let fd = sos_unix_connect(socket.clone(), timeout_ms)?
+    let req = ba_protocol.Request {
+        id: .Some("probe"),
+        cmd: "session.ping",
+        params: ba_protocol.json_empty_obj(),
+        token: token.clone(),
+        protocol: ba_protocol.PROTOCOL_VERSION,
+        extensions: .None,
+    }
+    let text = ba_protocol.Request.encode(req)
+    let frame = match ba_protocol.encode_frame(std.bytes.of_str(text)) {
+        .Ok(f) => f
+        .Err(e) => {
+            sos_close(fd)
+            return .Err(e)
+        }
+    }
+    match sos_sock_write_all(fd, frame, timeout_ms) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sos_close(fd)
+            return .Err(e)
+        }
+    }
+    loop {
+        let read = rpc_read_frame(fd, timeout_ms)
+        match read {
+            .Err(e) => {
+                sos_close(fd)
+                return .Err(e)
+            }
+            .Ok(.None) => {
+                sos_close(fd)
+                return .Err("daemon closed the socket before responding")
+            }
+            .Ok(.Some(frame)) => {
+                let value = try { std.json.Value.parse_bytes(frame)? } catch { _ => {
+                    sos_close(fd)
+                    return .Err("invalid reply")
+                } }
+                if ba_protocol.json_obj_get(value.clone(), "ok") is .None {
+                    continue
+                }
+                match ba_protocol.Response.decode(frame) {
+                    .Ok(resp) => {
+                        sos_close(fd)
+                        return .Ok(resp)
+                    }
+                    .Err(e) => {
+                        sos_close(fd)
+                        return .Err(e)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -160,23 +160,41 @@ priv fn cworker_print_parts(
     message: str,
     fix: str,
     pretty: bool,
-) -> i32 needs { ba_bridge.Bridge } {
+) -> i32 needs { std.sys.Stdio } {
     let code = cworker_error_code(kind)
-    let exit_s = "0"
-    let pretty_s = if pretty { "1" } else { "0" }
-    let items = Vec.with_capacity<str>(5u64)
-    items.push(code)
-    items.push(message.clone())
-    items.push(fix.clone())
-    items.push(exit_s)
-    items.push(pretty_s)
-    let empty = Vec.new<u8>()
-    let rc = ba_bridge.Bridge.cli_dispatch(ba_bridge.CLI_PRINT_ERROR, empty, ba_bridge.encode_bsl(items))
-    if rc != 0 {
-        rc
-    } else {
-        1
+    let msg = message.clone()
+    let details_opt: Option<std.json.Value> = .None
+    let det_pos = try { std.text.find(msg.clone(), " | details: ")? } catch { std.NotFound { .. } => 0u64 }
+    if det_pos > 0u64 || std.text.starts_with(msg.clone(), " | details: ") {
+        let tail = std.text.trim(msg.clone()[det_pos + 12u64..msg.len()])
+        let parsed: Option<std.json.Value> = try {
+            let v = std.json.Value.parse(tail)?
+            Option.Some(v)
+        } catch {
+            _ => Option.None
+        }
+        if parsed is .Some(d) {
+            details_opt = Option.Some(d)
+            msg = msg[0u64..det_pos].clone()
+        }
     }
+    let fix_tail = ""
+    let fix_pos = try { std.text.find(msg.clone(), " | fix: ")? } catch { std.NotFound { .. } => 0u64 }
+    if fix_pos > 0u64 || std.text.starts_with(msg.clone(), " | fix: ") {
+        fix_tail = msg[fix_pos + 8u64..msg.len()].clone()
+        msg = msg[0u64..fix_pos].clone()
+    }
+    let final_hint = if fix.len() > 0u64 { fix.clone() } else { fix_tail }
+    let text = ba_protocol.format_cli_error_json(code, msg, final_hint, details_opt, pretty)
+    let line = "${text}\n"
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let rc = ba_protocol.exit_code_for_str(code)
+    if rc != 0i32 { rc } else { 1i32 }
 }
 
 // ---------------- environment and globals ----------------
@@ -244,65 +262,53 @@ priv fn cworker_lp_read(data: [u8], pos: u64) -> Option<str> {
 }
 
 pub fn cworker_env_from_farm(env: FarmEnv, g: CworkerGlobals) -> CworkerEnv
-    needs { ba_bridge.Bridge } {
-    let payload = Vec.with_capacity<u8>(64u64)
-    payload.push_byte(1u8)
-    cworker_lp_push(mut payload, g.runtime_root)
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FARM_PATHS, payload)
-    let out = if rc == 0 {
-        ba_bridge.take_out_bytes()
-    } else {
-        Vec.new<u8>()
+    needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    let resolved: Result<(Vec<str>, Vec<u8>), str> = ba_supervisor.farm_resolve_paths(g.runtime_root)
+    let rr = ""
+    let state_dir_val = ""
+    let config_dir_val = ""
+    let config_path_val = ""
+    match resolved {
+        .Ok(pair) => {
+            let paths = pair.0
+            if paths.len() >= 5u64 {
+                rr = paths[0].clone()
+                state_dir_val = paths[1].clone()
+                config_dir_val = paths[3].clone()
+                config_path_val = paths[4].clone()
+            }
+        },
+        .Err(_) => {},
     }
-    let p0: u64 = 0u64
-    let rr = cworker_lp_read(out, p0) ?? ""
-    let p1: u64 = p0 + 4u64 + rr.len()
-    let state_dir_val = cworker_lp_read(out, p1) ?? ""
-    let p2: u64 = p1 + 4u64 + state_dir_val.len()
-    let farm_state_val = cworker_lp_read(out, p2) ?? ""
-    let p3: u64 = p2 + 4u64 + farm_state_val.len()
-    let config_dir_val = cworker_lp_read(out, p3) ?? ""
-    let p4: u64 = p3 + 4u64 + config_dir_val.len()
-    let config_path_val = cworker_lp_read(out, p4) ?? ""
     CworkerEnv {
-        runtime_root: rr.clone(),
-        state_dir: state_dir_val.clone(),
-        config_dir: config_dir_val.clone(),
-        config_path: config_path_val.clone(),
+        runtime_root: rr,
+        state_dir: state_dir_val,
+        config_dir: config_dir_val,
+        config_path: config_path_val,
         exe: env.self_exe.clone(),
         farm_env: env.clone()
     }
 }
 
-pub fn cworker_env_load() -> CworkerEnv needs { std.sys.Env, ba_bridge.Bridge }
+pub fn cworker_env_load() -> CworkerEnv
+    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge }
     fails { FarmError } {
     let empty_env = FarmEnv.new(Vec.new<EnvKv>(), Vec.new<EnvKv>(), "", "", "")
     let empty = Vec.new<u8>()
     let rc_exe = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CURRENT_EXE, empty)
     let exe = if rc_exe == 0 { ba_bridge.take_out_str() } else { "" }
-    let payload = Vec.with_capacity<u8>(8u64)
-    payload.push_byte(1u8)
-    cworker_lp_push(mut payload, "")
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FARM_PATHS, payload)
-    if rc != 0 {
+    let paths = match ba_supervisor.farm_resolve_paths("") {
+        .Ok(pair) => pair.0,
+        .Err(_) => fail cworker_internal_err("cannot resolve farm paths"),
+    }
+    if paths.len() < 5u64 {
         fail cworker_internal_err("cannot resolve farm paths")
     }
-    let out = ba_bridge.take_out_bytes()
-    let p0: u64 = 0u64
-    let runtime_root_val = cworker_lp_read(out, p0) ?? ""
-    let p1: u64 = p0 + 4u64 + runtime_root_val.len()
-    let state_dir_val = cworker_lp_read(out, p1) ?? ""
-    let p2: u64 = p1 + 4u64 + state_dir_val.len()
-    let farm_state_val = cworker_lp_read(out, p2) ?? ""
-    let p3: u64 = p2 + 4u64 + farm_state_val.len()
-    let config_dir_val = cworker_lp_read(out, p3) ?? ""
-    let p4: u64 = p3 + 4u64 + config_dir_val.len()
-    let config_path_val = cworker_lp_read(out, p4) ?? ""
     CworkerEnv {
-        runtime_root: runtime_root_val.clone(),
-        state_dir: state_dir_val.clone(),
-        config_dir: config_dir_val.clone(),
-        config_path: config_path_val.clone(),
+        runtime_root: paths[0].clone(),
+        state_dir: paths[1].clone(),
+        config_dir: paths[3].clone(),
+        config_path: paths[4].clone(),
         exe: exe.clone(),
         farm_env: empty_env
     }
@@ -1358,7 +1364,7 @@ priv fn cworker_write_stderr(bytes: [u8]) needs { std.sys.Stdio } {
 pub fn cworker_run(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
     needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock,
         std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Poll, FarmOs,
-        ba_bridge.Bridge } {
+        ba_bridge.Bridge , ba_supervisor.SupOs } {
     let g = cworker_globals_from_bsl(globals_bsl, env.clone())
     let cenv = cworker_env_from_farm(env, g)
     let pretty = g.pretty

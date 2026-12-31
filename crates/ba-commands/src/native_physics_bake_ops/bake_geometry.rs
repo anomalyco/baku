@@ -16,7 +16,7 @@ use super::{scene, xform};
 use ba_bake_gpu::{Corner, Triangle};
 use ba_blend::mesh::{Mesh, MeshDomain};
 use ba_core::dom::{Handle, Kind, NativeEngine, eval::EvaluatedMesh};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use ba_scene_graph::Entity;
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;

@@ -9,7 +9,7 @@ use super::{Host, NativeContext, bake_geometry, invalid, scene, state};
 use crate::file_rollback;
 use ba_bake_gpu::{Bake, Settings};
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

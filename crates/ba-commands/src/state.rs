@@ -1,6 +1,6 @@
 use crate::blend_digest::IdDigest;
-use ba_protocol::platform::scratch_dir;
-use ba_supervisor::liveness::{OwnedDir, remove_unowned_dir};
+use crate::engine_os::{OwnedDir, remove_unowned_dir};
+use ba_core::engine_abi::platform::scratch_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -57,7 +57,7 @@ pub(crate) struct SceneAccess {
 #[cfg(feature = "farm")]
 #[derive(Clone, Debug)]
 pub struct PinnedRemoteScene {
-    pub pin: ba_protocol::farm::remote_run::RemoteScenePin,
+    pub pin: crate::farm_abi::remote_run::RemoteScenePin,
     pub(crate) stamp: DigestStamp,
 }
 
@@ -197,7 +197,7 @@ impl SessionState {
     }
 
     /// A session whose snapshot dir is [`session_dir`] in this process's scratch folder
-    /// (`ba_protocol::platform::scratch_dir`).
+    /// (`ba_core::engine_abi::platform::scratch_dir`).
     pub fn new(session_id: impl Into<String>) -> Self {
         let session_id = session_id.into();
         let dir = session_dir(&scratch_dir(), &session_id);
@@ -257,7 +257,7 @@ impl SessionState {
     pub fn set_remote_scene(
         &mut self,
         engine: &ba_core::dom::NativeEngine,
-        pin: ba_protocol::farm::remote_run::RemoteScenePin,
+        pin: crate::farm_abi::remote_run::RemoteScenePin,
     ) {
         let stamp = DigestStamp::of(self, engine);
         self.remote_scene = Some(PinnedRemoteScene { pin, stamp });
@@ -273,7 +273,7 @@ impl SessionState {
     pub fn active_remote_scene(
         &self,
         engine: &ba_core::dom::NativeEngine,
-    ) -> Option<&ba_protocol::farm::remote_run::RemoteScenePin> {
+    ) -> Option<&crate::farm_abi::remote_run::RemoteScenePin> {
         let pinned = self.remote_scene.as_ref()?;
         (pinned.stamp == DigestStamp::of(self, engine)).then_some(&pinned.pin)
     }
@@ -292,7 +292,7 @@ impl SessionState {
     /// Return (and record for cleanup on drop) this session's automatic
     /// `.bsnow` cache root directory, placed outside Baku's protected
     /// config/state/runtime directories so farm export can package it.
-    pub fn ensure_auto_snow_cache_dir(&mut self, config: &ba_protocol::BaConfig) -> PathBuf {
+    pub fn ensure_auto_snow_cache_dir(&mut self, config: &ba_core::engine_abi::BaConfig) -> PathBuf {
         let base = self.auto_sim_cache_dir.get_or_insert_with(|| {
             let root = match config.cache_dir.as_deref() {
                 Some(dir)
@@ -336,7 +336,7 @@ impl SessionState {
         &mut self,
         path: &Path,
         cap: u64,
-    ) -> Result<Option<PathBuf>, ba_protocol::CommandError> {
+    ) -> Result<Option<PathBuf>, ba_core::engine_abi::CommandError> {
         let Some(point) = self.latest_file_point() else {
             return Ok(None);
         };
@@ -344,8 +344,8 @@ impl SessionState {
         let key = match crate::file_rollback::file_key(path) {
             Ok(key) => key,
             Err(reason) if refuse => {
-                return Err(ba_protocol::CommandError::new(
-                    ba_protocol::ErrorCode::InvalidState,
+                return Err(ba_core::engine_abi::CommandError::new(
+                    ba_core::engine_abi::ErrorCode::InvalidState,
                     format!("Did not write '{}': {reason}", path.display()),
                 )
                 .with_hint("Write to a path that resolves, or pass script.run atomic: false."));
@@ -371,7 +371,7 @@ impl SessionState {
         cap: u64,
         remove_new: bool,
         refuse: bool,
-    ) -> Result<crate::file_rollback::Plan, ba_protocol::CommandError> {
+    ) -> Result<crate::file_rollback::Plan, ba_core::engine_abi::CommandError> {
         if !self.files.touched_since(point) && !self.files.has_stuck() {
             return Ok(Default::default());
         }
@@ -423,7 +423,7 @@ impl SessionState {
             let manifest = self.store_snapshots(&blobs, &mut written)?;
             if !self.snapshots.is_empty() {
                 // The checkpoint's own flush covers the subdirectory entry, not the blobs in it.
-                ba_supervisor::durable::sync_dir(&blobs)
+                crate::engine_os::durable::sync_dir(&blobs)
                     .map_err(|e| format!("flush snapshot dir {}: {e}", blobs.display()))?;
             }
             Ok(manifest)
@@ -634,7 +634,7 @@ impl SessionState {
                     )
                 })?;
                 let (destination, _) = unique_path(&self.scratch_dir, &stored_file_name(source))?;
-                ba_protocol::platform::replace_file(&staged_path, &destination).map_err(|e| {
+                ba_core::engine_abi::platform::replace_file(&staged_path, &destination).map_err(|e| {
                     format!(
                         "move snapshot '{}' to {}: {e}",
                         snapshot.name,
@@ -653,7 +653,7 @@ impl SessionState {
                             src_rc.display()
                         )
                     })?;
-                    ba_protocol::platform::replace_file(&staged_rc, &dst_rc).map_err(|e| {
+                    ba_core::engine_abi::platform::replace_file(&staged_rc, &dst_rc).map_err(|e| {
                         format!(
                             "move snapshot '{}' library receipts to {}: {e}",
                             snapshot.name,
@@ -960,9 +960,9 @@ fn remove_other_session_dirs(session_id: &str, own: &std::path::Path) {
         return;
     };
     if let Some(runtime) = scratch.parent() {
-        let life = ba_supervisor::liveness::probe(&ba_supervisor::liveness::life_lock_path(
-            runtime, session_id,
-        ));
+        let life = crate::engine_os::probe_life_lock_alive(
+            &crate::engine_os::life_lock_path(runtime, session_id),
+        );
         if life.is_alive() && life.pid() != Some(std::process::id()) {
             return;
         }

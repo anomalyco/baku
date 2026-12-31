@@ -1,0 +1,221 @@
+namespace ba_cli
+
+// CLI error envelope, output helpers and runtime root/config helpers shared by
+// every pure-Blood `ba` frontdoor command (port of crates/ba-cli/src/error.rs
+// and output.rs plus the frontdoor helpers of session.rs).
+
+pub struct CliError {
+    pub code: str
+    pub message: str
+    pub fix_hint: str
+    pub details: Option<std.json.Value>
+    pub exit_code: i32
+}
+
+priv fn eo_split_once(s: str, needle: str) -> Option<(str, str)> {
+    if needle.is_empty() {
+        return .Some(("".clone(), s.clone()))
+    }
+    let i: u64 = 0
+    while i + needle.len() <= s.len() {
+        if std.text.matches_at(s, i, needle) {
+            return .Some((s[0..i].clone(), s[i + needle.len()..s.len()].clone()))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn cli_err(code: str, message: str) -> CliError {
+    let msg = message.clone()
+    let fix = "".clone()
+    match eo_split_once(message, " | fix: ") {
+        .Some(pair) => {
+            msg = pair.0
+            fix = pair.1
+        }
+        .None => {}
+    }
+    CliError {
+        code: code.clone(),
+        message: msg,
+        fix_hint: fix,
+        details: .None,
+        exit_code: ba_protocol.exit_code_for_str(code),
+    }
+}
+
+pub fn cli_err_hint(code: str, message: str, hint: str) -> CliError {
+    let e = cli_err(code, message)
+    e.fix_hint = hint.clone()
+    e
+}
+
+pub fn cli_err_parse(message: str, hint: str) -> CliError {
+    let e = cli_err("PARSE_ERROR", message)
+    if hint.len() > 0u64 {
+        e.fix_hint = hint.clone()
+    }
+    e
+}
+
+pub fn cli_err_validation(message: str) -> CliError {
+    cli_err("VALIDATION_ERROR", message)
+}
+
+pub fn cli_err_not_found(message: str) -> CliError {
+    cli_err("NOT_FOUND", message)
+}
+
+pub fn cli_err_state(message: str) -> CliError {
+    cli_err("INVALID_STATE", message)
+}
+
+pub fn cli_err_internal(message: str) -> CliError {
+    cli_err("INTERNAL_ERROR", message)
+}
+
+pub fn cli_err_connection(message: str) -> CliError {
+    cli_err("CONNECTION_ERROR", message)
+}
+
+pub fn cli_err_from_json(raw: str) -> CliError {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw.clone())
+    match parsed {
+        .Ok(v) => {
+            let obj = v.clone()
+            if !obj.is_object() {
+                return cli_err_internal(raw)
+            }
+            let inner = obj.clone()
+            if ba_protocol.json_bool(obj.clone(), "ok") is .Some(false) {
+                if ba_protocol.json_obj_get(obj.clone(), "error") is .Some(e) {
+                    if e.is_object() {
+                        inner = e
+                    }
+                }
+            }
+            let code = ba_protocol.json_str(inner.clone(), "code") ?? "INTERNAL_ERROR"
+            let message = ba_protocol.json_str(inner.clone(), "message") ?? "".clone()
+            let hint = ba_protocol.json_str(inner.clone(), "fix_hint") ?? "".clone()
+            let details: Option<std.json.Value> = match ba_protocol.json_obj_get(inner.clone(), "details") {
+                .Some(d) => if d.is_null() { .None } else { .Some(d) }
+                .None => .None
+            }
+            CliError {
+                code: code.clone(),
+                message: message,
+                fix_hint: hint,
+                details: details,
+                exit_code: ba_protocol.exit_code_for_str(code),
+            }
+        }
+        .Err(_) => cli_err_internal(raw),
+    }
+}
+
+pub fn cli_print_text(text: str) needs { std.sys.Stdio } {
+    if !text.is_empty() {
+        std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+    }
+}
+
+pub fn cli_print_json(v: std.json.Value, pretty: bool) needs { std.sys.Stdio } {
+    let text = if pretty {
+        ba_protocol.json_encode_pretty_sorted(v)
+    } else {
+        ba_protocol.json_encode_sorted(v)
+    }
+    let out = text.clone()
+    out.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(out)) ?? ()
+}
+
+pub fn cli_print_json_raw(raw: str, pretty: bool) needs { std.sys.Stdio } {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw.clone())
+    match parsed {
+        .Ok(v) => cli_print_json(v, pretty)
+        .Err(_) => {
+            let out = raw.clone()
+            if !out.ends_with("\n") {
+                out.push("\n")
+            }
+            cli_print_text(out)
+        }
+    }
+}
+
+pub fn cli_print_err(err: CliError, pretty: bool) -> i32 needs { std.sys.Stdio } {
+    let text = ba_protocol.format_cli_error_json(
+        err.code.clone(),
+        err.message.clone(),
+        err.fix_hint.clone(),
+        err.details,
+        pretty,
+    )
+    let out = text.clone()
+    out.push("\n")
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(out)) ?? ()
+    err.exit_code
+}
+
+pub fn cli_print_error(
+    code: str,
+    message: str,
+    hint: str,
+    exit_code: i32,
+    pretty: bool,
+) -> i32 needs { std.sys.Stdio } {
+    let msg = message.clone()
+    let details: Option<std.json.Value> = .None
+    match eo_split_once(message, " | details: ") {
+        .Some(pair) => {
+            let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(std.text.trim(pair.1.clone()))
+            match parsed {
+                .Ok(v) => {
+                    details = .Some(v)
+                    msg = pair.0
+                }
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+    let fix = "".clone()
+    match eo_split_once(msg.clone(), " | fix: ") {
+        .Some(pair) => {
+            msg = pair.0
+            fix = pair.1
+        }
+        .None => {}
+    }
+    let used_hint = if hint.is_empty() { fix } else { hint.clone() }
+    let text = ba_protocol.format_cli_error_json(code, msg, used_hint, details, pretty)
+    let out = text.clone()
+    out.push("\n")
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(out)) ?? ()
+    if exit_code > 0 {
+        exit_code
+    } else {
+        ba_protocol.exit_code_for_str(code)
+    }
+}
+
+pub fn cli_runtime_root(g: Globals) -> str needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs } {
+    if g.runtime_dir.is_empty() {
+        ba_supervisor.resolve_runtime_root(.None)
+    } else {
+        ba_supervisor.resolve_runtime_root(.Some(g.runtime_dir.clone()))
+    }
+}
+
+pub fn cli_load_config() -> Result<ba_protocol.BaConfig, CliError> needs { std.sys.Env, std.sys.Fs } {
+    let path = ba_protocol.BaConfig.config_path()
+    let loaded = ba_protocol.BaConfig.load_file(path)
+    let cfg = match loaded {
+        .Ok(c) => c
+        .Err(_) => ba_protocol.BaConfig.default()
+    }
+    let _ = ba_protocol.BaConfig.apply_env_overrides(mut cfg)
+    .Ok(cfg)
+}

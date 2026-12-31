@@ -1039,11 +1039,11 @@ fn workbench_handler_default_960x540_and_true_gpu_device() {
     .expect("encode factory blend");
     let mut eng = NativeEngine::from_bytes(&bytes).expect("load factory blend");
     let mut state = SessionState::new("workbench-parity");
-    let mut cfg = ba_protocol::BaConfig {
-        gpu: ba_protocol::GpuMode::On,
+    let mut cfg = ba_core::engine_abi::BaConfig {
+        gpu: ba_core::engine_abi::GpuMode::On,
         ..Default::default()
     };
-    let specs = ba_spec::SpecRegistry::load_all();
+    let specs = ba_commands::spec_abi::SpecRegistry::load_all();
     let reg = HandlerRegistry::new();
 
     populate_handler_scene(&mut eng);
@@ -1053,7 +1053,7 @@ fn workbench_handler_default_960x540_and_true_gpu_device() {
 
     let render = |eng: &mut NativeEngine,
                   state: &mut SessionState,
-                  cfg: &mut ba_protocol::BaConfig,
+                  cfg: &mut ba_core::engine_abi::BaConfig,
                   params: serde_json::Value| {
         reg.dispatch("render.frame", &params, eng, state, cfg, &specs)
             .unwrap_or_else(|e| panic!("render.frame failed: {e:?}"))

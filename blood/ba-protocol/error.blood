@@ -1,0 +1,432 @@
+namespace ba_protocol
+
+// Stable error codes, agent-friendly error bodies and CLI error JSON.
+
+pub const EXIT_OK: i32 = 0
+pub const EXIT_FAILURE: i32 = 1
+pub const EXIT_USAGE: i32 = 2
+pub const EXIT_NOT_FOUND: i32 = 3
+pub const EXIT_STATE: i32 = 5
+pub const EXIT_CHECK_FAILED: i32 = 6
+
+@derive(Copy, Eq)
+pub enum ErrorCode {
+    AuthError
+    ParseError
+    UnknownCommand
+    ValidationError
+    NotFound
+    InvalidState
+    DriverUnsafe
+    BlenderError
+    JobCancelled
+    SessionStopping
+    SessionCapacity
+    Timeout
+    ScriptError
+    InternalError
+}
+
+pub fn error_code_all() -> Vec<ErrorCode> {
+    let out = Vec.new<ErrorCode>()
+    out.push(.AuthError)
+    out.push(.ParseError)
+    out.push(.UnknownCommand)
+    out.push(.ValidationError)
+    out.push(.NotFound)
+    out.push(.InvalidState)
+    out.push(.DriverUnsafe)
+    out.push(.BlenderError)
+    out.push(.JobCancelled)
+    out.push(.SessionStopping)
+    out.push(.SessionCapacity)
+    out.push(.Timeout)
+    out.push(.ScriptError)
+    out.push(.InternalError)
+    out
+}
+
+pub fn ErrorCode.as_str(c: ErrorCode) -> str {
+    match c {
+        .AuthError => "AUTH_ERROR",
+        .ParseError => "PARSE_ERROR",
+        .UnknownCommand => "UNKNOWN_COMMAND",
+        .ValidationError => "VALIDATION_ERROR",
+        .NotFound => "NOT_FOUND",
+        .InvalidState => "INVALID_STATE",
+        .DriverUnsafe => "DRIVER_UNSAFE",
+        .BlenderError => "BLENDER_ERROR",
+        .JobCancelled => "JOB_CANCELLED",
+        .SessionStopping => "SESSION_STOPPING",
+        .SessionCapacity => "SESSION_CAPACITY",
+        .Timeout => "TIMEOUT",
+        .ScriptError => "SCRIPT_ERROR",
+        .InternalError => "INTERNAL_ERROR"
+    }
+}
+
+pub fn ErrorCode.parse(s: str) -> Option<ErrorCode> {
+    if s == "AUTH_ERROR" { return .Some(.AuthError) }
+    if s == "PARSE_ERROR" { return .Some(.ParseError) }
+    if s == "UNKNOWN_COMMAND" { return .Some(.UnknownCommand) }
+    if s == "VALIDATION_ERROR" { return .Some(.ValidationError) }
+    if s == "NOT_FOUND" { return .Some(.NotFound) }
+    if s == "INVALID_STATE" { return .Some(.InvalidState) }
+    if s == "DRIVER_UNSAFE" { return .Some(.DriverUnsafe) }
+    if s == "BLENDER_ERROR" { return .Some(.BlenderError) }
+    if s == "JOB_CANCELLED" { return .Some(.JobCancelled) }
+    if s == "SESSION_STOPPING" { return .Some(.SessionStopping) }
+    if s == "SESSION_CAPACITY" { return .Some(.SessionCapacity) }
+    if s == "TIMEOUT" { return .Some(.Timeout) }
+    if s == "SCRIPT_ERROR" { return .Some(.ScriptError) }
+    if s == "INTERNAL_ERROR" { return .Some(.InternalError) }
+    .None
+}
+
+pub fn ErrorCode.fix_hint(c: ErrorCode) -> str {
+    match c {
+        .AuthError => "Set BAKU_TOKEN to the daemon token, or start a daemon without a token.",
+        .ParseError => "Send exactly one 4-byte big-endian length-prefixed UTF-8 JSON frame (at most 32 MiB).",
+        .UnknownCommand => "Run 'ba commands' to list commands or 'ba search <term>' to find one by description.",
+        .ValidationError => "Run 'ba describe <command>' to inspect required fields, types and examples.",
+        .NotFound => "Check the name or path with 'ba scene.inspect' or 'ba session.info', then retry.",
+        .InvalidState => "Reset the session with 'ba session.reset' or satisfy the command's stated preconditions.",
+        .DriverUnsafe => "Rewrite the expression as a simple expression Blender's native evaluator accepts (numbers, driver variables, + - * /, and its functions such as sin, min, max); this build has no Python interpreter, so no option enables Python driver expressions.",
+        .BlenderError => "Inspect the daemon log and retry; simplify the scene if Blender reports a crash or OOM.",
+        .JobCancelled => "Start a new job; a cancelled job cannot be resumed.",
+        .SessionStopping => "Send it again: ba and MCP do so themselves on a fresh daemon once the old one has exited.",
+        .SessionCapacity => "Finish a job or save and close a session you own before trying again.",
+        .Timeout => "Increase timeout_ms, or split the work into smaller frame ranges or batches.",
+        .ScriptError => "Correct the call named in the message and run again; a failed run leaves the scene as it was.",
+        .InternalError => "Retry once; if it persists, report the command name and daemon log excerpt."
+    }
+}
+
+pub fn ErrorCode.exit_code(c: ErrorCode) -> i32 {
+    match c {
+        .ParseError | .ValidationError | .UnknownCommand | .AuthError => EXIT_USAGE,
+        .NotFound => EXIT_NOT_FOUND,
+        .InvalidState | .DriverUnsafe | .JobCancelled | .SessionStopping => EXIT_STATE,
+        .SessionCapacity | .BlenderError | .Timeout | .ScriptError | .InternalError => EXIT_FAILURE
+    }
+}
+
+pub fn ErrorCode.is_retryable(c: ErrorCode) -> bool {
+    match c {
+        .Timeout | .InternalError | .BlenderError | .SessionStopping | .SessionCapacity => true,
+        _ => false
+    }
+}
+
+pub fn ErrorCode.debug_name(c: ErrorCode) -> str {
+    match c {
+        .AuthError => "AuthError",
+        .ParseError => "ParseError",
+        .UnknownCommand => "UnknownCommand",
+        .ValidationError => "ValidationError",
+        .NotFound => "NotFound",
+        .InvalidState => "InvalidState",
+        .DriverUnsafe => "DriverUnsafe",
+        .BlenderError => "BlenderError",
+        .JobCancelled => "JobCancelled",
+        .SessionStopping => "SessionStopping",
+        .SessionCapacity => "SessionCapacity",
+        .Timeout => "Timeout",
+        .ScriptError => "ScriptError",
+        .InternalError => "InternalError"
+    }
+}
+
+pub fn exit_code_for_str(code: str) -> i32 {
+    if ErrorCode.parse(code) is .Some(known) {
+        return ErrorCode.exit_code(known)
+    }
+    if code == "SESSION_LIMIT" || code == "EXT_DISABLED" {
+        return EXIT_STATE
+    }
+    EXIT_FAILURE
+}
+
+pub fn is_retryable_str(code: str) -> bool {
+    if ErrorCode.parse(code) is .Some(known) {
+        return ErrorCode.is_retryable(known)
+    }
+    code == "TIMEOUT" || code == "CONNECTION_ERROR" || code == "SERVER_BUSY"
+}
+
+pub struct ErrorBody {
+    pub code: str
+    pub message: str
+    pub fix_hint: Option<str>
+    pub details: Option<std.json.Value>
+}
+
+pub fn ErrorBody.new(code: str, message: str) -> ErrorBody {
+    ErrorBody { code: code.clone(), message: message.clone(), fix_hint: .None, details: .None }
+}
+
+pub fn ErrorBody.with_hint(move b: ErrorBody, hint: str) -> ErrorBody {
+    b.fix_hint = .Some(hint.clone())
+    b
+}
+
+pub fn ErrorBody.with_details(move b: ErrorBody, details: std.json.Value) -> ErrorBody {
+    b.details = .Some(details.clone())
+    b
+}
+
+pub fn ErrorBody.effective_fix_hint(b: ErrorBody) -> str {
+    if b.fix_hint is .Some(hint) {
+        return hint.clone()
+    }
+    if ErrorCode.parse(b.code) is .Some(c) {
+        return ErrorCode.fix_hint(c)
+    }
+    ""
+}
+
+pub fn ErrorBody.to_json_value(b: ErrorBody) -> std.json.Value {
+    let o = std.json.object()
+    o.push("code", std.json.Value.Str { value: b.code.clone() })
+    o.push("message", std.json.Value.Str { value: b.message.clone() })
+    if b.fix_hint is .Some(hint) {
+        o.push("fix_hint", std.json.Value.Str { value: hint.clone() })
+    }
+    if b.details is .Some(details) {
+        o.push("details", details.clone())
+    }
+    o.finish()
+}
+
+pub struct CommandError {
+    pub code: ErrorCode
+    pub message: str
+    pub fix_hint: Option<str>
+    pub details: Option<std.json.Value>
+}
+
+pub fn CommandError.new(code: ErrorCode, message: str) -> CommandError {
+    CommandError { code: code, message: message.clone(), fix_hint: .None, details: .None }
+}
+
+pub fn CommandError.with_hint(move e: CommandError, hint: str) -> CommandError {
+    e.fix_hint = .Some(hint.clone())
+    e
+}
+
+pub fn CommandError.with_fix_hint(move e: CommandError, hint: str) -> CommandError {
+    e.with_hint(hint)
+}
+
+pub fn CommandError.with_details(move e: CommandError, details: std.json.Value) -> CommandError {
+    e.details = .Some(details.clone())
+    e
+}
+
+pub fn CommandError.to_body(move e: CommandError) -> ErrorBody {
+    let hint: str = match e.fix_hint {
+        .Some(h) => h,
+        .None => ErrorCode.fix_hint(e.code)
+    }
+    ErrorBody {
+        code: ErrorCode.as_str(e.code)
+        message: e.message
+        fix_hint: .Some(hint)
+        details: e.details
+    }
+}
+
+pub fn CommandError.effective_fix_hint(e: CommandError) -> str {
+    match e.fix_hint {
+        .Some(h) => h.clone(),
+        .None => ErrorCode.fix_hint(e.code)
+    }
+}
+
+pub fn CommandError.format(e: CommandError) -> str {
+    "[${ErrorCode.debug_name(e.code)}] ${e.message}"
+}
+
+pub fn error_body_from_value(v: std.json.Value) -> Result<ErrorBody, str> {
+    if !v.is_object() {
+        return .Err("invalid type: expected a JSON object (error body)")
+    }
+    let code = match json_obj_get(v.clone(), "code") {
+        .Some(c) => match c.as_str() {
+            .Some(s) => s,
+            .None => { return .Err("invalid type: expected a string for `code`") }
+        },
+        .None => { return .Err("missing field `code`") }
+    }
+    if ErrorCode.parse(code) is .None {
+        return .Err("unknown variant `$code`, expected an ErrorCode")
+    }
+    let message = match json_obj_get(v.clone(), "message") {
+        .Some(m) => match m.as_str() {
+            .Some(s) => s,
+            .None => { return .Err("invalid type: expected a string for `message`") }
+        },
+        .None => { return .Err("missing field `message`") }
+    }
+    let fix_hint: Option<str> = match json_obj_get(v.clone(), "fix_hint") {
+        .None => .None,
+        .Some(h) => {
+            if h.is_null() { .None }
+            else if h.as_str() is .Some(s) { .Some(s) }
+            else { return .Err("invalid type: expected a string for `fix_hint`") }
+        }
+    }
+    let details: Option<std.json.Value> = match json_obj_get(v, "details") {
+        .None => .None,
+        .Some(d) => {
+            if d.is_null() { .None } else { .Some(d) }
+        }
+    }
+    .Ok(ErrorBody { code: code, message: message, fix_hint: fix_hint, details: details })
+}
+
+pub fn param_paths_from_details(details: std.json.Value) -> Vec<str> {
+    let paths = Vec.new<str>()
+    if !details.is_object() {
+        return paths
+    }
+    if json_obj_get(details.clone(), "errors") is .Some(errors) {
+        if errors is .List { items } {
+            let i: u64 = 0
+            while i < items.len() {
+                if items[i].as_str() is .Some(msg) {
+                    let pair = try { std.text.split_once(msg, ": ")? } catch { _ => { i = i + 1; continue } }
+                    let path: str = pair.before
+                    if path == "params" || std.text.starts_with(path, "params.") || std.text.starts_with(path, "params[") {
+                        if !param_paths_contains(paths, path) {
+                            paths.push(path.clone())
+                        }
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+    let keys: [str; 4] = ["param", "params", "field", "parameter"]
+    let k: u64 = 0
+    while k < 4 {
+        let key = keys[k]
+        if json_obj_get(details.clone(), key) is .Some(found) {
+            if found.as_str() is .Some(name) {
+                let norm = param_path_normalize(name)
+                if !param_paths_contains(paths, norm) {
+                    paths.push(norm)
+                }
+            } else if found is .List { items } {
+                let j: u64 = 0
+                while j < items.len() {
+                    if items[j].as_str() is .Some(name) {
+                        let norm = param_path_normalize(name)
+                        if !param_paths_contains(paths, norm) {
+                            paths.push(norm)
+                        }
+                    }
+                    j = j + 1
+                }
+            }
+        }
+        k = k + 1
+    }
+    paths
+}
+
+priv fn param_paths_contains(paths: Vec<str>, name: str) -> bool {
+    let i: u64 = 0
+    while i < paths.len() {
+        if paths[i] == name { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn param_path_normalize(name: str) -> str {
+    if name == "params" || std.text.starts_with(name, "params.") || std.text.starts_with(name, "params[") {
+        name.clone()
+    } else {
+        "params.$name"
+    }
+}
+
+pub fn complete_error_body(mut body: std.json.Value) {
+    if !body.is_object() {
+        return
+    }
+    if json_obj_get(body.clone(), "details") is .Some(details) {
+        if json_obj_get(details.clone(), "ext_code") is .Some(v) {
+            if v.as_str() is .Some(code) && code == "EXT_DISABLED" {
+                json_obj_set(mut body, "code", std.json.Value.Str { value: "EXT_DISABLED" })
+            }
+        } else if json_obj_get(details.clone(), "blood_code") is .Some(v) {
+            if v.as_str() is .Some(code) && code == "BLOOD_COMPILE_ERROR" {
+                json_obj_set(mut body, "code", std.json.Value.Str { value: "BLOOD_COMPILE_ERROR" })
+            }
+        }
+    }
+    let code: str = ""
+    if json_obj_get(body.clone(), "code") is .Some(c) {
+        if c.as_str() is .Some(s) {
+            code = s
+        }
+    }
+    if code == "BLOOD_COMPILE_ERROR" {
+        let details_ok: bool = match json_obj_get(body.clone(), "details") {
+            .Some(d) => d.is_object(),
+            .None => false
+        }
+        if !details_ok {
+            json_obj_set(mut body, "details", json_empty_obj())
+        }
+        let details = json_obj_get(body.clone(), "details") ?? .Null
+        if json_obj_get(details.clone(), "blood_code") is .None {
+            json_obj_set(mut details, "blood_code", std.json.Value.Str { value: "BLOOD_COMPILE_ERROR" })
+            json_obj_set(mut body, "details", details)
+        }
+    }
+    if json_obj_get(body.clone(), "retryable") is .None {
+        json_obj_set(mut body, "retryable", std.json.Value.Bool { value: is_retryable_str(code) })
+    }
+    if json_obj_get(body.clone(), "params") is .None {
+        let details: std.json.Value = match json_obj_get(body.clone(), "details") {
+            .Some(d) => d,
+            .None => .Null
+        }
+        let paths = param_paths_from_details(details)
+        if paths.len() > 0 {
+            let items = std.buf.new<std.json.Value>()
+            let i: u64 = 0
+            while i < paths.len() {
+                std.buf.push(mut items, std.json.Value.Str { value: paths[i].clone() })
+                i = i + 1
+            }
+            json_obj_set(mut body, "params", .List { items: items })
+        }
+    }
+}
+
+pub fn format_cli_error_json(code: str, message: str, fix_hint: str, details: Option<std.json.Value>, pretty: bool) -> str {
+    let o = std.json.object()
+    o.push("code", std.json.Value.Str { value: code.clone() })
+    o.push("message", std.json.Value.Str { value: message.clone() })
+    if fix_hint.len() > 0 {
+        o.push("fix_hint", std.json.Value.Str { value: fix_hint.clone() })
+    }
+    if details is .Some(d) {
+        o.push("details", d)
+    }
+    let body = o.finish()
+    complete_error_body(mut body)
+    let outer = std.json.object()
+    outer.push("ok", std.json.Value.Bool { value: false })
+    outer.push("error", body)
+    let v = outer.finish()
+    if pretty {
+        json_encode_pretty_sorted(v)
+    } else {
+        json_encode_sorted(v)
+    }
+}

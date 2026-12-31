@@ -3,14 +3,16 @@
 use crate::{
     ActorRole, SceneStore, Subscription,
     cycles_live::{LiveConfig, LiveRenderer},
-    projection::Projection,
-    tandem::{ExternalEdit, Tandem},
 };
 use ba_scene_graph::{self as graph, Affine, Entity, H, Id, Snapshot, lease::Epoch};
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -122,13 +124,11 @@ pub struct Receipt {
 
 pub struct Session {
     store: SceneStore,
-    pub(crate) tandem: Tandem,
+    tandem: Tandem,
     viewport: crate::viewport::Viewport,
     pub(crate) epoch: Epoch,
-    pub(crate) projection: Projection,
     stopped: AtomicBool,
     cycles: Mutex<Option<Arc<LiveRenderer>>>,
-    timeline: Mutex<Vec<(u64, i32)>>,
 }
 
 impl Session {
@@ -162,10 +162,7 @@ impl Session {
     }
 
     pub fn from_store(store: SceneStore) -> Self {
-        let snapshot = store.head();
         Self {
-            timeline: Mutex::default(),
-            projection: Projection::new(&snapshot),
             store,
             tandem: Tandem::default(),
             viewport: crate::viewport::Viewport::default(),
@@ -189,6 +186,7 @@ impl Session {
 
     // BCO1 promised atomic rejection of multiple legacy operations per
     // entity. BKU1's explicit field batches have a finer write set.
+    #[allow(dead_code)]
     pub(crate) fn commit_legacy(
         &self,
         request: CommitRequest,
@@ -358,9 +356,11 @@ impl Session {
         self.viewport.attach()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn subscribe(&self) -> Subscription {
         self.store.subscribe("ui")
     }
+    #[allow(dead_code)]
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.store.notify();
@@ -368,49 +368,161 @@ impl Session {
             live.stop();
         }
     }
+    #[allow(dead_code)]
     pub(crate) fn wait(&self, cursor: u64) -> bool {
         self.store.wait(cursor, &self.stopped)
     }
 }
 
-impl Session {
-    // For a static graph the UI playhead is presentation state. It gets a
-    // revision for ordering but does not change evaluated geometry or time.
-    pub(crate) fn set_frame(&self, frame: i32) -> std::io::Result<u64> {
-        let mut timeline = self.timeline.lock().unwrap();
-        let receipt = self.store.touch("ui.frame").map_err(crate::ipc::invalid)?;
-        timeline.push((receipt.revision, frame));
-        let floor = self.store.oldest_retained_revision();
-        let keep_from = timeline.partition_point(|(revision, _)| *revision < floor);
-        if keep_from > 1 {
-            timeline.drain(..keep_from - 1);
-        }
-        drop(timeline);
-        Ok(receipt.revision)
+
+type Field = (Id, String);
+type Cursor = Arc<Mutex<Option<u64>>>;
+type Actor = (String, ActorRole);
+type Actors = BTreeMap<Actor, (Option<Instant>, Cursor)>;
+const ACTIVE: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct Tandem {
+    actors: Mutex<Actors>,
+    pub reserved: RwLock<BTreeMap<Field, usize>>,
+}
+impl Tandem {
+    pub fn cursor(&self, actor: &str, role: ActorRole) -> Cursor {
+        let mut actors = self.actors.lock().unwrap();
+        actors.retain(|_, (at, cursor)| {
+            Arc::strong_count(cursor) > 1 || at.is_some_and(|t| t.elapsed() < ACTIVE)
+        });
+        actors.entry((actor.into(), role)).or_default().1.clone()
     }
 
-    pub(crate) fn snapshot(
+    pub fn mark_active(&self, actor: &str, role: ActorRole) {
+        self.actors
+            .lock()
+            .unwrap()
+            .get_mut(&(actor.into(), role))
+            .unwrap()
+            .0 = Some(Instant::now());
+    }
+}
+
+/// A trusted producer may declare its write set while preparing a batch.
+/// Reservations only affect overlapping interactive writes, and are scoped
+/// to this guard (including cancellation or an early error).
+#[must_use]
+pub struct AgentBatch<'a> {
+    session: &'a Session,
+    fields: Vec<Field>,
+}
+impl Drop for AgentBatch<'_> {
+    fn drop(&mut self) {
+        let mut active = self.session.tandem.reserved.write().unwrap();
+        for field in &self.fields {
+            let count = active.get_mut(field).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                active.remove(field);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ExternalEdit {
+    pub rev: u64,
+    pub actor: String,
+    pub changed: BTreeSet<String>,
+}
+
+fn name(scene: &Snapshot, id: Id) -> Option<&str> {
+    let bytes = scene.bytes(scene.entity(id)?.name)?;
+    std::str::from_utf8(bytes.get(8..)?)
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+impl Session {
+    pub fn agent_batch(&self, fields: impl IntoIterator<Item = Field>) -> AgentBatch<'_> {
+        let fields: Vec<_> = fields.into_iter().collect();
+        let mut active = self.tandem.reserved.write().unwrap();
+        for field in &fields {
+            *active.entry(field.clone()).or_default() += 1;
+        }
+        AgentBatch {
+            session: self,
+            fields,
+        }
+    }
+
+    pub(crate) fn external_edits(
         &self,
-        out: &mut impl std::io::Write,
-        id: u32,
-        scene: &Snapshot,
-        delta: Option<&graph::RevisionDelta>,
-        previous: Option<&Snapshot>,
-        prelude: Option<Vec<u8>>,
-    ) -> std::io::Result<()> {
-        let frame = {
-            let timeline = self.timeline.lock().unwrap();
-            let idx = timeline.partition_point(|(revision, _)| *revision <= scene.revision());
-            let start = self.store.timing(scene.revision());
-            let (revision, frame) = timeline[..idx]
-                .last()
-                .copied()
-                .filter(|(r, _)| *r > start.0)
-                .unwrap_or(start);
-            (delta.is_none() || revision == scene.revision()).then_some(frame)
-        };
-        self.projection
-            .snapshot_at(out, id, scene, delta, previous, (frame, prelude))
+        actor: &str,
+        role: ActorRole,
+        since: u64,
+        through: u64,
+    ) -> Vec<ExternalEdit> {
+        if since.saturating_add(1) >= through {
+            return vec![];
+        }
+        let mut changes = BTreeMap::new();
+        let snapshot = self.pin(through - 1).unwrap();
+        let mut deleted = BTreeMap::new();
+        let mut sub = self.store().since(since);
+        while sub.cursor() < through - 1 {
+            let Some(d) = sub.try_recv() else { break };
+            for id in &d.removed_entities {
+                deleted.insert(*id, d.parent_revision);
+            }
+            if d.actor_id == actor && role == d.actor_role {
+                continue;
+            }
+            let fields = d
+                .changed_fields
+                .iter()
+                .map(|(id, field)| (*id, field.as_str()));
+            let fallback = d
+                .added_entities
+                .iter()
+                .map(|id| (*id, "added"))
+                .chain(d.removed_entities.iter().map(|id| (*id, "removed")))
+                .chain(d.modified_entities.iter().map(|id| (*id, "updated")))
+                .filter(|_| d.changed_fields.is_empty());
+            for (id, field) in fields.chain(fallback) {
+                let entry = changes
+                    .entry((d.actor_id.clone(), d.actor_role))
+                    .or_insert_with(|| (0, BTreeSet::new()));
+                entry.0 = d.revision;
+                entry.1.insert((id, field.to_owned()));
+            }
+        }
+        // Collapse by stable ID first. Resolve only the final spelling of
+        // each label, falling back to the last live name for tombstones.
+        changes
+            .into_iter()
+            .map(|((actor, _), (rev, fields))| {
+                let changed = fields
+                    .into_iter()
+                    .map(|(id, field)| {
+                        let label = if field == "material_add" {
+                            None
+                        } else {
+                            name(&snapshot, id).map(str::to_owned).or_else(|| {
+                                deleted
+                                    .get(&id)
+                                    .and_then(|r| self.pin(*r))
+                                    .and_then(|s| name(&s, id).map(str::to_owned))
+                            })
+                        }
+                        .unwrap_or_else(|| format!("{:032x}", u128::from_be_bytes(id)));
+                        format!("{label}.{field}")
+                    })
+                    .collect();
+                ExternalEdit {
+                    actor,
+                    rev,
+                    changed,
+                }
+            })
+            .collect()
     }
 }
 

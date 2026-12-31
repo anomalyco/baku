@@ -1,0 +1,177 @@
+namespace ba_remote_edit
+
+// Bound key and index overhead even for tiny frames.
+pub const CACHE_MAX_ENTRIES: u64 = 1024u64
+pub const CACHE_DEFAULT_BUDGET: u64 = 268435456u64
+
+pub struct Key {
+    pub project_id: str,
+    pub revision: u64,
+    pub path: str,
+    pub width: u32,
+    pub height: u32,
+    pub format: u8,
+}
+
+pub struct CacheEntry {
+    pub source_present: bool,
+    pub source_hash: [u8; 32],
+    pub stamp: u64,
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+pub struct Cache {
+    pub budget: u64,
+    pub bytes: u64,
+    pub clock: u64,
+    pub entries: Map<str, CacheEntry>,
+    pub recency: std.BTreeMap<u64, str>,
+}
+
+pub fn Key.id(k: Key) -> str {
+    "${k.project_id.len()}:${k.project_id}${k.path.len()}:${k.path}:${k.revision}:${k.width}:${k.height}:${k.format}"
+}
+
+pub fn Cache.new(budget: u64) -> Cache {
+    Cache {
+        budget: budget,
+        bytes: 0u64,
+        clock: 0u64,
+        entries: Map.new<str, CacheEntry>(),
+        recency: std.BTreeMap.new<u64, str>(),
+    }
+}
+
+pub fn Cache.bytes(c: Cache) -> u64 {
+    c.bytes
+}
+
+pub fn Cache.len(c: Cache) -> u64 {
+    c.entries.len()
+}
+
+pub fn Cache.contains(c: Cache, key: Key) -> bool {
+    c.entries.contains(key.id())
+}
+
+priv fn option_hash_eq(a_present: bool, a_hash: [u8; 32], b: Option<[u8; 32]>) -> bool {
+    match b {
+        .Some(h) => {
+            if !a_present {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < 32u64 {
+                if a_hash[i] != h[i] {
+                    return false
+                }
+                i = i + 1u64
+            }
+            true
+        },
+        .None => !a_present,
+    }
+}
+
+pub fn Cache.get(mut c: Cache, key: Key) -> Option<(u32, u32, Vec<u8>)> {
+    c.get_verified(key, Option<[u8; 32]>.None)
+}
+
+pub fn Cache.get_verified(mut c: Cache, key: Key, source: Option<[u8; 32]>) -> Option<(u32, u32, Vec<u8>)> {
+    let id = key.id()
+    if !c.entries.contains(id.clone()) {
+        return Option<(u32, u32, Vec<u8>)>.None
+    }
+    let entry = match c.entries.remove(id.clone()) {
+        .Some(e) => e,
+        .None => return Option<(u32, u32, Vec<u8>)>.None,
+    }
+    if !option_hash_eq(entry.source_present, entry.source_hash, source) {
+        c.entries.insert(id, entry)
+        return Option<(u32, u32, Vec<u8>)>.None
+    }
+    let removed = c.recency.remove(entry.stamp)
+    let _ = removed
+    c.clock = c.clock + 1u64
+    let stamp = c.clock
+    let width = entry.width
+    let height = entry.height
+    let data = entry.data.clone()
+    let updated = CacheEntry {
+        source_present: entry.source_present,
+        source_hash: entry.source_hash,
+        stamp: stamp,
+        width: width,
+        height: height,
+        data: entry.data,
+    }
+    c.recency.insert(stamp, id.clone())
+    c.entries.insert(id, updated)
+    Option<(u32, u32, Vec<u8>)>.Some((width, height, data))
+}
+
+pub fn Cache.insert(mut c: Cache, key: Key, value: (u32, u32, Vec<u8>)) {
+    c.insert_verified(key, value, Option<[u8; 32]>.None)
+}
+
+pub fn Cache.insert_verified(mut c: Cache, key: Key, value: (u32, u32, Vec<u8>), source: Option<[u8; 32]>) {
+    let size = value.2.len()
+    if c.budget == 0u64 || size > c.budget {
+        return
+    }
+    let id = key.id()
+    if c.entries.contains(id.clone()) {
+        let old_opt = c.entries.remove(id.clone())
+        match old_opt {
+            .Some(old) => {
+                let _ = c.recency.remove(old.stamp)
+                c.bytes = c.bytes - old.data.len()
+            },
+            .None => {},
+        }
+    }
+    let limit = c.budget - size
+    let guard: u64 = 0u64
+    while c.bytes > limit || c.entries.len() >= CACHE_MAX_ENTRIES {
+        let first = c.recency.pop_first()
+        match first {
+            .Some(pair) => {
+                let old_id = pair.1
+                let old_opt = c.entries.remove(old_id)
+                match old_opt {
+                    .Some(old) => {
+                        c.bytes = c.bytes - old.data.len()
+                    },
+                    .None => {},
+                }
+            },
+            .None => break,
+        }
+        guard = guard + 1u64
+        if guard > CACHE_MAX_ENTRIES + 8u64 {
+            break
+        }
+    }
+    c.clock = c.clock + 1u64
+    let stamp = c.clock
+    let w = value.0
+    let h = value.1
+    let data = value.2.clone()
+    let (present, hash) = match source {
+        .Some(v) => (true, v),
+        .None => (false, [0u8; 32]),
+    }
+    let entry = CacheEntry {
+        source_present: present,
+        source_hash: hash,
+        stamp: stamp,
+        width: w,
+        height: h,
+        data: data,
+    }
+    c.recency.insert(stamp, id.clone())
+    c.entries.insert(id, entry)
+    c.bytes = c.bytes + size
+}

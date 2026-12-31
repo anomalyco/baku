@@ -16,7 +16,7 @@ use ba_imaging::{
     stats::{DiffFrame, StatsOptions, stats_bytes},
     view::DisplayView,
 };
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;

@@ -9,7 +9,7 @@ use crate::{
     scenarios::watch,
 };
 use anyhow::{Context, Result, ensure};
-use ba_ui_rpc::binary::farm::Snapshot;
+use crate::wire::farm::Snapshot;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},

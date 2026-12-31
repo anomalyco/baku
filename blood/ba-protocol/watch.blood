@@ -1,0 +1,390 @@
+namespace ba_protocol
+
+// Typed session watch protocol: length-prefixed JSON header followed by raw buffers.
+
+pub const ALPN: str = "baku/session-watch/1"
+pub const ALPN_BYTES: [u8; 20] = b"baku/session-watch/1"
+pub const SCHEMA: str = "baku.scene-delta/1"
+pub const HEADER: u64 = 4194304
+pub const CHUNK: u64 = 67108864
+pub const TOTAL: u64 = 134217728
+pub const PNG: u64 = 4194304
+
+pub const WATCH_DEFAULT_INTERVAL_MS: u64 = 100
+pub const WATCH_DEFAULT_SAMPLES: u8 = 4
+
+pub enum Query {
+    List
+    Watch { session: str, interval_ms: u64, once: bool }
+    PlaybackPack { session: str, frame_start: Option<i32>, frame_end: Option<i32>, include_skin: Option<bool> }
+    Preview { session: str, samples: u8 }
+}
+
+pub fn method(cmd: str) -> bool {
+    cmd == "session.list" || cmd == "session.watch" || cmd == "scene.snapshot"
+        || cmd == "scene.preview" || cmd == "scene.playback_pack"
+}
+
+pub fn Query.session(q: Query) -> Option<str> {
+    match q {
+        .List => .None,
+        .Watch { session, .. } => .Some(session.clone()),
+        .PlaybackPack { session, .. } => .Some(session.clone()),
+        .Preview { session, .. } => .Some(session.clone())
+    }
+}
+
+pub fn Query.continuous(q: Query) -> bool {
+    match q {
+        .Watch { once, .. } => !once,
+        _ => false
+    }
+}
+
+pub fn Query.valid(q: Query) -> bool {
+    match q {
+        .List => true,
+        .Watch { interval_ms, .. } => interval_ms == 0u64 || (interval_ms >= 8u64 && interval_ms <= 60000u64),
+        .PlaybackPack { frame_start, frame_end, include_skin, .. } => Range.valid(Range {
+            frame_start: frame_start
+            frame_end: frame_end
+            include_skin: include_skin
+        }),
+        .Preview { samples, .. } => samples >= 1u8 && samples <= 16u8
+    }
+}
+
+pub fn Query.request(q: Query, peer: Option<str>) -> Request {
+    let cmd: str = match q {
+        .List => "session.list",
+        .Watch { .. } => "session.watch",
+        .PlaybackPack { .. } => "scene.playback_pack",
+        .Preview { .. } => "scene.preview"
+    }
+    let o = std.json.object()
+    match q {
+        .List => {}
+        .Watch { session, interval_ms, once } => {
+            o.push("session", std.json.Value.Str { value: session.clone() })
+            o.push("interval_ms", std.json.Value.from_u64(interval_ms))
+            o.push("once", std.json.Value.Bool { value: once })
+        }
+        .PlaybackPack { session, frame_start, frame_end, include_skin } => {
+            o.push("session", std.json.Value.Str { value: session.clone() })
+            if frame_start is .Some(v) { o.push("frame_start", std.json.Value.from_i64(v.to_i64())) }
+            if frame_end is .Some(v) { o.push("frame_end", std.json.Value.from_i64(v.to_i64())) }
+            if include_skin is .Some(v) { o.push("include_skin", std.json.Value.Bool { value: v }) }
+        }
+        .Preview { session, samples } => {
+            o.push("session", std.json.Value.Str { value: session.clone() })
+            o.push("samples", std.json.Value.from_u64(samples.to_u64()))
+        }
+    }
+    if peer is .Some(name) {
+        o.push("peer", std.json.Value.Str { value: name.clone() })
+    }
+    Request.new(cmd, o.finish())
+}
+
+pub fn Query.parse(req: Request, local: Option<str>) -> Result<(Option<str>, Query), str> {
+    if req.protocol != PROTOCOL_VERSION || !method(req.cmd) {
+        return .Err("invalid session frame")
+    }
+    let params: std.json.Value = req.params.clone()
+    if params.is_null() {
+        params = json_empty_obj()
+    }
+    if !params.is_object() {
+        return .Err("invalid session frame")
+    }
+    let peer: Option<str> = match json_obj_get(params.clone(), "peer") {
+        .None => .None,
+        .Some(v) => {
+            json_obj_remove(mut params, "peer")
+            if v.as_str() is .Some(s) {
+                .Some(s)
+            } else {
+                return .Err("invalid session frame")
+            }
+        }
+    }
+    let cmd: str = req.cmd.clone()
+    if local is .Some(name) {
+        if peer is .Some(_) {
+            return .Err("invalid session frame")
+        }
+        if cmd != "session.list" {
+            if json_obj_get(params.clone(), "session") is .None {
+                json_obj_set(mut params, "session", std.json.Value.Str { value: name.clone() })
+            }
+        }
+    }
+    if cmd == "scene.snapshot" {
+        cmd = "session.watch"
+        json_obj_set(mut params, "once", std.json.Value.Bool { value: true })
+    }
+    if cmd == "session.list" {
+        if json_obj_keys(params).len() != 0u64 {
+            return .Err("invalid session frame")
+        }
+        return .Ok((peer, .List))
+    }
+    if cmd == "session.watch" {
+        if !watch_params_allowed(params.clone(), ["session", "interval_ms", "once", ""]) {
+            return .Err("invalid session frame")
+        }
+        let session = match json_obj_get(params.clone(), "session") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => { return .Err("invalid session frame") } }
+            .None => { return .Err("invalid session frame") }
+        }
+        let interval_ms: u64 = match json_obj_get(params.clone(), "interval_ms") {
+            .None => WATCH_DEFAULT_INTERVAL_MS,
+            .Some(v) => match v.as_u64() { .Some(n) => n, .None => { return .Err("invalid session frame") } }
+        }
+        let once: bool = match json_obj_get(params.clone(), "once") {
+            .None => false,
+            .Some(v) => match v.as_bool() { .Some(b) => b, .None => { return .Err("invalid session frame") } }
+        }
+        let q = Query.Watch { session: session.clone(), interval_ms: interval_ms, once: once }
+        if !Query.valid(q.clone()) {
+            return .Err("invalid session frame")
+        }
+        return .Ok((peer, q))
+    }
+    if cmd == "scene.playback_pack" {
+        if !watch_params_allowed(params.clone(), ["session", "frame_start", "frame_end", "include_skin"]) {
+            return .Err("invalid session frame")
+        }
+        let session = match json_obj_get(params.clone(), "session") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => { return .Err("invalid session frame") } }
+            .None => { return .Err("invalid session frame") }
+        }
+        let frame_start = match watch_opt_i32(params.clone(), "frame_start") {
+            .Ok(v) => v,
+            .Err(_) => { return .Err("invalid session frame") }
+        }
+        let frame_end = match watch_opt_i32(params.clone(), "frame_end") {
+            .Ok(v) => v,
+            .Err(_) => { return .Err("invalid session frame") }
+        }
+        let include_skin: Option<bool> = match json_obj_get(params.clone(), "include_skin") {
+            .None => .None,
+            .Some(v) => {
+                if v.is_null() { .None }
+                else if v.as_bool() is .Some(b) { .Some(b) }
+                else { return .Err("invalid session frame") }
+            }
+        }
+        let q = Query.PlaybackPack {
+            session: session
+            frame_start: frame_start
+            frame_end: frame_end
+            include_skin: include_skin
+        }
+        if !Query.valid(q.clone()) {
+            return .Err("invalid session frame")
+        }
+        return .Ok((peer, q))
+    }
+    if cmd == "scene.preview" {
+        if !watch_params_allowed(params.clone(), ["session", "samples", "", ""]) {
+            return .Err("invalid session frame")
+        }
+        let session = match json_obj_get(params.clone(), "session") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => { return .Err("invalid session frame") } }
+            .None => { return .Err("invalid session frame") }
+        }
+        let samples_u: u64 = match json_obj_get(params.clone(), "samples") {
+            .None => WATCH_DEFAULT_SAMPLES.to_u64(),
+            .Some(v) => match v.as_u64() { .Some(n) => n, .None => { return .Err("invalid session frame") } }
+        }
+        if samples_u > 255u64 {
+            return .Err("invalid session frame")
+        }
+        let q = Query.Preview { session: session.clone(), samples: samples_u.to_u8() }
+        if !Query.valid(q.clone()) {
+            return .Err("invalid session frame")
+        }
+        return .Ok((peer, q))
+    }
+    .Err("invalid session frame")
+}
+
+priv fn watch_params_allowed(params: std.json.Value, allowed: [str; 4]) -> bool {
+    let keys = json_obj_keys(params)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let ok: bool = false
+        let j: u64 = 0u64
+        while j < 4u64 {
+            if allowed[j].len() > 0 && keys[i] == allowed[j] {
+                ok = true
+            }
+            j = j + 1u64
+        }
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn watch_opt_i32(params: std.json.Value, key: str) -> Result<Option<i32>, str> {
+    match json_obj_get(params, key) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            match v.as_i64() {
+                .Some(n) => {
+                    if n < -2147483648i64 || n > 2147483647i64 {
+                        return .Err("invalid session frame")
+                    }
+                    .Ok(.Some(n.to_i32()))
+                }
+                .None => .Err("invalid session frame")
+            }
+        }
+    }
+}
+
+pub struct Frame {
+    pub header: std.json.Value
+    pub buffers: Vec<Vec<u8>>
+}
+
+pub fn Frame.lengths(header: std.json.Value) -> Result<Vec<u64>, str> {
+    let invalid = "invalid session frame"
+    if !header.is_object() {
+        return .Err(invalid)
+    }
+    let has_meshes = json_obj_get(header.clone(), "meshes") is .Some(_)
+    let has_png = json_obj_get(header.clone(), "png_bytes") is .Some(_)
+    if has_meshes && has_png {
+        return .Err(invalid)
+    }
+    let schema_playback: bool = match json_str(header.clone(), "schema") {
+        .Some(s) => s == PLAYBACK_SCHEMA,
+        .None => false
+    }
+    if json_obj_get(header.clone(), "binary_bytes") is .Some(_) || schema_playback {
+        if json_obj_get(header.clone(), "meshes") is .Some(_)
+            || json_obj_get(header.clone(), "png_bytes") is .Some(_)
+            || json_obj_get(header.clone(), "idle") is .Some(_)
+            || json_obj_get(header.clone(), "error") is .Some(_) {
+            return .Err(invalid)
+        }
+        let layout = match Layout.from_header(header) {
+            .Some(l) => l,
+            .None => { return .Err(invalid) }
+        }
+        let out = Vec.new<u64>()
+        out.push(layout.bytes)
+        return .Ok(out)
+    }
+    let out = Vec.new<u64>()
+    let total: u64 = 0u64
+    if has_meshes {
+        let items = match json_obj_get(header.clone(), "meshes") {
+            .Some(v) => match v {
+                .List { items } => items.clone(),
+                _ => { return .Err(invalid) }
+            }
+            .None => { return .Err(invalid) }
+        }
+        let i: u64 = 0u64
+        while i < items.len() {
+            let n = match watch_mesh_bytes(items[i].clone()) {
+                .Some(n) => n,
+                .None => { return .Err(invalid) }
+            }
+            total = total + n
+            if total > TOTAL {
+                return .Err(invalid)
+            }
+            out.push(n)
+            i = i + 1u64
+        }
+    } else if json_obj_get(header, "png_bytes") is .Some(size_val) {
+        let n = match size_val.as_u64() {
+            .Some(n) => n,
+            .None => { return .Err(invalid) }
+        }
+        if n == 0u64 || n > PNG {
+            return .Err(invalid)
+        }
+        total = total + n
+        if total > TOTAL {
+            return .Err(invalid)
+        }
+        out.push(n)
+    }
+    .Ok(out)
+}
+
+pub fn Frame.encode(f: Frame) -> Result<Vec<u8>, str> {
+    let header_json = json_encode_sorted(f.header.clone())
+    let hb = Vec.new<u8>()
+    hb.push_str(header_json)
+    let out = match encode_frame_with_limit(hb.view_of(), HEADER) {
+        .Ok(v) => v,
+        .Err(msg) => { return .Err(msg) }
+    }
+    for bytes in f.buffers.clone() {
+        out.push_bytes(bytes.view_of())
+    }
+    .Ok(out)
+}
+
+pub fn Frame.decode(raw: [u8]) -> Result<Frame, str> {
+    if raw.len() == 0u64 {
+        return .Err("session unavailable or peer denied")
+    }
+    if raw.len() < 4u64 {
+        return .Err("truncated frame length prefix: got ${raw.len()} of 4 bytes")
+    }
+    let len = match decode_frame_len(raw[0..4], HEADER) {
+        .Ok(n) => n,
+        .Err(msg) => { return .Err(msg) }
+    }
+    if raw.len() < 4u64 + len {
+        return .Err("truncated JSON payload: expected $len bytes")
+    }
+    let header = try { std.json.Value.parse_bytes(raw[4u64..4u64 + len])? } catch { std.json.Bad { .. } => {
+        return .Err("invalid JSON frame")
+    } }
+    let lengths = match Frame.lengths(header.clone()) {
+        .Ok(ls) => ls,
+        .Err(msg) => { return .Err(msg) }
+    }
+    let buffers = Vec.new<Vec<u8>>()
+    let cursor: u64 = 4u64 + len
+    let i: u64 = 0u64
+    while i < lengths.len() {
+        let n = lengths[i]
+        if raw.len() < cursor + n {
+            return .Err("truncated frame buffer: expected $n bytes")
+        }
+        let piece = raw[cursor..cursor + n].to_vec()
+        buffers.push(piece)
+        cursor = cursor + n
+        i = i + 1u64
+    }
+    .Ok(Frame { header: header, buffers: buffers })
+}
+
+priv fn watch_mesh_bytes(mesh: std.json.Value) -> Option<u64> {
+    if !mesh.is_object() {
+        return .None
+    }
+    let bytes = match json_obj_get(mesh, "bytes") {
+        .Some(v) => v.as_u64() ?? return .None,
+        .None => return .None
+    }
+    if bytes == 0u64 || bytes > CHUNK {
+        return .None
+    }
+    .Some(bytes)
+}

@@ -1,0 +1,730 @@
+namespace ba_ui_rpc
+
+// Pure-Blood port of crates/ba-ui-rpc: BKU1 (baku.bin-rpc/1) framing,
+// records, JSON header conversion, edit/farm/bridge/live protocols and QOI.
+
+pub const MAGIC: [u8; 4] = [66u8, 75u8, 85u8, 49u8]
+pub const ALT: [u8; 5] = [66u8, 65u8, 75u8, 85u8, 1u8]
+pub const HEADER: u64 = 4u64 << 20u64
+pub const CHUNK: u64 = 64u64 << 20u64
+pub const TOTAL: u64 = 128u64 << 20u64
+pub const PNG: u64 = 4u64 << 20u64
+pub const MAX_FRAME: u64 = HEADER + TOTAL
+pub const MAX_FRAME_BYTES: u64 = MAX_FRAME
+pub const MAX_COUNT: u64 = 65536u64
+pub const MAX_TOTAL_COUNT: u64 = 262144u64
+pub const MAX_ITEMS: u64 = MAX_TOTAL_COUNT
+pub const MAX_DEPTH: u64 = 32u64
+
+pub const FLAG_NONE: u8 = 0u8
+pub const FLAG_TOKEN: u8 = 1u8
+pub const FLAG_PEER: u8 = 2u8
+
+// BKU1 request opcodes (0x01..=0x33)
+pub const OP_LIST: u8 = 0x01u8
+pub const OP_WATCH: u8 = 0x02u8
+pub const OP_SNAPSHOT: u8 = 0x03u8
+pub const OP_PREVIEW: u8 = 0x04u8
+pub const OP_SET_FRAME: u8 = 0x05u8
+pub const OP_PLAYBACK_PACK: u8 = 0x06u8
+pub const OP_EXT_LIST: u8 = 0x07u8
+pub const OP_EXT_PANEL: u8 = 0x08u8
+pub const OP_EXT_INVOKE: u8 = 0x09u8
+pub const OP_LINT: u8 = 0x0au8
+pub const OP_EXT_OVERLAY: u8 = 0x0cu8
+pub const OP_ANIM_KEYS_LIST: u8 = 0x0du8
+pub const OP_ANIM_KEYS_EDIT: u8 = 0x0eu8
+pub const OP_SESSION_INFO: u8 = 0x0fu8
+pub const OP_RENDER_FRAME: u8 = 0x10u8
+// 0x11..=0x16 are reserved for binary::bridge
+pub const OP_BRIDGE_LIST: u8 = 0x11u8
+pub const OP_BRIDGE_WATCH: u8 = 0x12u8
+pub const OP_BRIDGE_WATCH_ONCE: u8 = 0x13u8
+pub const OP_BRIDGE_PREVIEW: u8 = 0x14u8
+pub const OP_BRIDGE_PLAYBACK_PACK: u8 = 0x16u8
+pub const OP_RENDER_SEQUENCE: u8 = 0x1au8
+pub const OP_PROGRAM_RUN: u8 = 0x1bu8
+pub const OP_HOST_CAPS: u8 = 0x1fu8
+pub const OP_EDIT_PEERS: u8 = 0x20u8
+pub const OP_EDIT_LIST_PROJECTS: u8 = 0x21u8
+pub const OP_EDIT_SNAPSHOT: u8 = 0x22u8
+pub const OP_EDIT_FRAME: u8 = 0x23u8
+pub const OP_EDIT_APPLY: u8 = 0x24u8
+pub const OP_EDIT_BUILD: u8 = 0x25u8
+pub const OP_EDIT_BUILD_STATUS: u8 = 0x26u8
+pub const OP_EDIT_PEER_NAMES: u8 = 0x27u8
+pub const OP_FARM_WATCH: u8 = 0x30u8
+pub const OP_REMOTE_RUN: u8 = 0x31u8
+pub const OP_PULL_SCENE: u8 = 0x32u8
+pub const OP_REMOTE_SCENE_INFO: u8 = 0x33u8
+
+// BKU1 reply opcodes (0x80..=0xb3)
+pub const OP_ERROR: u8 = 0x80u8
+pub const OP_HEARTBEAT: u8 = 0x81u8
+pub const OP_LIST_REPLY: u8 = 0x82u8
+pub const OP_SCENE: u8 = 0x83u8
+pub const OP_PREVIEW_REPLY: u8 = 0x84u8
+pub const OP_SET_FRAME_REPLY: u8 = 0x85u8
+pub const OP_PLAYBACK_PACK_REPLY: u8 = 0x86u8
+pub const OP_EXT_LIST_REPLY: u8 = 0x87u8
+pub const OP_EXT_PANEL_REPLY: u8 = 0x88u8
+pub const OP_EXT_INVOKE_REPLY: u8 = 0x89u8
+pub const OP_LINT_REPLY: u8 = 0x8au8
+pub const OP_BRIDGE_REPLY: u8 = 0x8bu8
+pub const OP_EXT_OVERLAY_REPLY: u8 = 0x8cu8
+pub const OP_ANIM_KEYS_LIST_REPLY: u8 = 0x8du8
+pub const OP_ANIM_KEYS_EDIT_REPLY: u8 = 0x8eu8
+pub const OP_SESSION_INFO_REPLY: u8 = 0x8fu8
+pub const OP_RENDER_FRAME_REPLY: u8 = 0x90u8
+pub const OP_RENDER_SEQUENCE_REPLY: u8 = 0x9au8
+pub const OP_PROGRAM_RUN_REPLY: u8 = 0x9bu8
+pub const OP_EDIT_PEERS_REPLY: u8 = 0xa0u8
+pub const OP_EDIT_LIST_PROJECTS_REPLY: u8 = 0xa1u8
+pub const OP_EDIT_SNAPSHOT_REPLY: u8 = 0xa2u8
+pub const OP_EDIT_FRAME_REPLY: u8 = 0xa3u8
+pub const OP_EDIT_APPLY_REPLY: u8 = 0xa4u8
+pub const OP_EDIT_BUILD_REPLY: u8 = 0xa5u8
+pub const OP_EDIT_BUILD_STATUS_REPLY: u8 = 0xa6u8
+pub const OP_EDIT_PEER_NAMES_REPLY: u8 = 0xa7u8
+pub const OP_FARM_WATCH_REPLY: u8 = 0xb0u8
+pub const OP_REMOTE_RUN_REPLY: u8 = 0xb1u8
+pub const OP_PULL_SCENE_REPLY: u8 = 0xb2u8
+pub const OP_REMOTE_SCENE_INFO_REPLY: u8 = 0xb3u8
+
+// Live-session protocol opcodes (0x40..=0x45 / 0xc0..=0xca)
+pub const LIVE_OP_LIST_SESSIONS: u8 = 0x40u8
+pub const LIVE_OP_SUBSCRIBE: u8 = 0x41u8
+pub const LIVE_OP_COMMIT: u8 = 0x42u8
+pub const LIVE_OP_VIEWPORT: u8 = 0x43u8
+pub const LIVE_OP_SLABS: u8 = 0x44u8
+pub const LIVE_OP_FETCH: u8 = 0x45u8
+pub const LIVE_OP_SESSIONS: u8 = 0xc0u8
+pub const LIVE_OP_READY: u8 = 0xc1u8
+pub const LIVE_OP_REVISION_DELTA: u8 = 0xc2u8
+pub const LIVE_OP_UI_FIELD_SUPERSEDED: u8 = 0xc3u8
+pub const LIVE_OP_COMMITTED: u8 = 0xc4u8
+pub const LIVE_OP_CONFLICT: u8 = 0xc5u8
+pub const LIVE_OP_VIEWPORT_FRAME: u8 = 0xc6u8
+pub const LIVE_OP_DESCRIPTOR: u8 = 0xc7u8
+pub const LIVE_OP_SLAB: u8 = 0xc8u8
+pub const LIVE_OP_ERROR: u8 = 0xc9u8
+pub const LIVE_OP_HEARTBEAT: u8 = 0xcau8
+
+pub const SCHEMA_SCENE: str = "baku.scene-delta/1"
+pub const SCHEMA_PLAYBACK: str = "baku.playback-pack/1"
+
+pub struct B1Error {
+    pub message: str,
+}
+
+pub enum BinVal {
+    Null,
+    Bool { value: bool },
+    I64 { value: i64 },
+    F64 { value: f64 },
+    Str { value: str },
+    Bytes { value: Vec<u8> },
+    Array { items: Vec<BinVal> },
+    Map { entries: Vec<(str, BinVal)> },
+}
+
+pub struct Request {
+    pub id: u32,
+    pub token: Option<str>,
+    pub peer: Option<str>,
+    pub call: Call,
+}
+
+pub struct Mesh {
+    pub hash: [u8; 32],
+    pub len: u32,
+}
+
+pub struct Frame {
+    pub response: Response,
+    pub meshes: Vec<Mesh>,
+    pub buffers: Vec<Vec<u8>>,
+}
+
+pub struct Session {
+    pub name: str,
+    pub peer: str,
+    pub blend_path: str,
+    pub dirty: bool,
+    pub frame: i32,
+    pub readonly: bool,
+}
+
+pub struct PanelSpec {
+    pub title: str,
+    pub icon: Option<str>,
+    pub state_op: str,
+    pub overlay_op: Option<str>,
+    pub drag_op: Option<str>,
+    pub select_op: Option<str>,
+    pub actions: Vec<str>,
+}
+
+pub struct Extension {
+    pub id: str,
+    pub version: str,
+    pub summary: str,
+    pub operations: Vec<str>,
+    pub panel: Option<PanelSpec>,
+}
+
+pub struct Section {
+    pub id: str,
+    pub title: str,
+    pub collapsible: bool,
+    pub controls: Vec<Control>,
+}
+
+pub struct Choice {
+    pub value: str,
+    pub label: str,
+}
+
+pub struct SegmentedChoice {
+    pub value: str,
+    pub label: str,
+    pub shortcut: Option<str>,
+}
+
+pub struct ToolbarItem {
+    pub id: str,
+    pub label: str,
+    pub shortcut: Option<str>,
+    pub icon: Option<str>,
+    pub active: bool,
+    pub tone: str,
+    pub group: u8,
+    pub op: str,
+    pub input: BinVal,
+}
+
+pub struct Drawer {
+    pub tab: str,
+    pub tab_op: str,
+    pub tabs: Vec<Choice>,
+    pub groups: Vec<DrawerGroup>,
+}
+
+pub struct DrawerGroup {
+    pub id: str,
+    pub title: str,
+    pub action_label: Option<str>,
+    pub action_op: Option<str>,
+    pub action_input: BinVal,
+    pub controls: Vec<Control>,
+}
+
+pub struct InspectorCard {
+    pub title: str,
+    pub subtitle: Option<str>,
+    pub badge: Option<str>,
+    pub badge_tone: Option<str>,
+    pub sections: Vec<Section>,
+}
+
+pub struct OverlayBone {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub color: u32,
+    pub width: f32,
+}
+
+pub struct OverlayHandle {
+    pub id: str,
+    pub label: str,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub color: u32,
+    pub radius: f32,
+    pub pinned: bool,
+    pub selected: bool,
+    pub gizmo: u8,
+}
+
+pub struct AnimKey {
+    pub frame: i32,
+    pub author: u8,
+    pub ease_in: u8,
+    pub ease_out: u8,
+}
+
+pub struct AnimTrack {
+    pub actor: str,
+    pub clip: str,
+    pub length: i32,
+    pub fps: f32,
+    pub looping: bool,
+    pub keys: Vec<AnimKey>,
+    pub sparkline: Vec<f32>,
+}
+
+pub struct Finding {
+    pub severity: u8,
+    pub code: u32,
+    pub message: u32,
+    pub triangle: i32,
+    pub objects: Vec<u32>,
+}
+
+pub struct RenderedFrame {
+    pub frame: i32,
+    pub path: str,
+    pub cached: bool,
+}
+
+pub struct ProgramArg {
+    pub key: str,
+    pub value: str,
+}
+
+pub enum Call {
+    FarmWatch {},
+    EditPeers {},
+    EditListProjects {},
+    EditSnapshot { project_id: str, since_rev: Option<u64> },
+    EditFrame {
+        project_id: str, shot: str, take: str, source_frame: i32,
+        max_width: u32, max_height: u32, format: u8, slot: u8,
+        generation: u64, prefetch: bool, client_id: u64,
+    },
+    EditApply { project_id: str, expected_rev: u64, client_op_id: str, op: EditOp },
+    EditBuild { project_id: str, expected_rev: u64 },
+    EditBuildStatus { project_id: str },
+    EditPeerNames {},
+    List {},
+    Watch { session: str, interval_ms: u32 },
+    Snapshot { session: str },
+    Preview { session: str, width: u32, height: u32, camera: Option<str> },
+    SetFrame { session: str, frame: i32 },
+    PlaybackPack {
+        session: str, frame_start: Option<i32>, frame_end: Option<i32>,
+        include_skin: Option<bool>,
+    },
+    ExtList { session: str },
+    ExtPanel { session: str, id: str, selection: Vec<str> },
+    ExtInvoke { session: str, id: str, operation: str, input: BinVal },
+    Lint { session: str, include_static: bool, top: u32, rig: bool },
+    ExtOverlay { session: str, id: str, selection: Vec<str> },
+    AnimKeysList { session: str },
+    AnimKeysEdit { session: str, operation: str, input: BinVal },
+    SessionInfo { session: str, want_digest: bool, camera: Option<str> },
+    RenderFrame {
+        session: str, frame: i32, width: u32, height: u32,
+        percentage: u32, samples: u32, engine: u8, device: u8,
+        file_format: u8, film_transparent: bool, camera: Option<str>,
+        scene: Option<str>, passes: Vec<str>, path: Option<str>,
+        use_cache: bool,
+    },
+    RenderSequence {
+        session: str, start: Option<i32>, end: Option<i32>, step: Option<i32>,
+        frames: Vec<i32>, width: u32, height: u32, percentage: u32,
+        samples: u32, engine: u8, device: u8, file_format: u8,
+        film_transparent: bool, camera: Option<str>, scene: Option<str>,
+        passes: Vec<str>, output_dir: Option<str>, use_cache: bool,
+    },
+    ProgramRun {
+        session: str, mode: u8, program: str, cwd: str, inputs: Vec<str>,
+        args: Vec<ProgramArg>, denoise: bool, include_qa: bool,
+    },
+    RemoteRun {
+        session: str, permit: str, worker: str, bundle_path: str,
+        result_path: str,
+    },
+    PullScene { session: str, permit: str, dest_path: str },
+    RemoteSceneInfo { session: str },
+}
+
+pub enum Control {
+    Slider {
+        id: str, label: str, op: str, param: str, value: f32,
+        min: f32, max: f32, step: f32, unit: Option<str>,
+    },
+    Toggle { id: str, label: str, op: str, param: str, value: bool },
+    Select { id: str, label: str, op: str, param: str, value: str, options: Vec<Choice> },
+    Color { id: str, label: str, op: str, param: str, value: [f32; 3] },
+    Button { id: str, label: str, op: str, input: BinVal },
+    Readonly { id: str, label: str, value: BinVal },
+    Segmented {
+        id: str, label: str, op: str, param: str, value: str,
+        input: BinVal, options: Vec<SegmentedChoice>,
+    },
+    Number {
+        id: str, label: str, op: str, param: str, value: f32,
+        min: f32, max: f32, step: f32, unit: Option<str>,
+    },
+    Vec2 {
+        id: str, label: str, op: str, param_x: str, param_y: str,
+        axis_x: str, axis_y: str, value: [f32; 2], min: f32, max: f32, step: f32,
+    },
+    Badge { id: str, label: str, text: str, tone: str },
+    ClipRow {
+        id: str, label: str, selected: bool, looping: bool, tag: Option<str>,
+        select_op: str, input: BinVal, rename_op: Option<str>,
+        duplicate_op: Option<str>, delete_op: Option<str>,
+    },
+}
+
+pub enum Response {
+    FarmWatch {},
+    EditPeers { peers: Vec<str> },
+    EditListProjects { projects: Vec<EditCard> },
+    EditSnapshot { snapshot: Option<EditView> },
+    EditFrame {
+        width: u32, height: u32, format: u8, source_frame: i32,
+        slot: u8, generation: u64, byte_len: u32,
+    },
+    EditApply { new_rev: u64, op: EditOp },
+    EditBuild { job: EditJob },
+    EditBuildStatus { job: EditJob },
+    EditPeerNames { names: Vec<EditPeer> },
+    Error { code: str, message: str, fix_hint: str },
+    Heartbeat {},
+    List { sessions: Vec<Session> },
+    Scene { delta: Delta },
+    Preview { mime: u8 },
+    SetFrame { frame: i32, revision: u64 },
+    PlaybackPack { pack: Pack },
+    ExtList { extensions: Vec<Extension> },
+    ExtPanel {
+        sections: Vec<Section>, toolbar: Vec<ToolbarItem>,
+        drawer: Option<Drawer>, inspector: Option<InspectorCard>,
+    },
+    ExtInvoke { ok: bool, revision: u64, output: BinVal },
+    Lint { errors: u32, warnings: u32, strings: Vec<str>, findings: Vec<Finding> },
+    ExtOverlay {
+        show_joints: bool, studio_floor: bool,
+        bones: Vec<OverlayBone>, handles: Vec<OverlayHandle>,
+    },
+    AnimKeysList { active_clip: str, tracks: Vec<AnimTrack> },
+    AnimKeysEdit { ok: bool, revision: u64, output: BinVal },
+    SessionInfo {
+        session_id: str, pid: u32, producer_generation: u64, scene: str,
+        filepath: str, dirty: bool, sequence_digest: Option<str>,
+    },
+    RenderFrame {
+        path: str, frame: i32, width: u32, height: u32, file_format: u8,
+        bytes: u64, producer_generation: u64, cached: bool,
+    },
+    RenderSequence {
+        sequence_digest: str, producer_generation: u64, cached_count: u32,
+        rendered_count: u32, frames: Vec<RenderedFrame>,
+    },
+    ProgramRun {
+        cache_hit: bool, compile_ms: f64, dlopen_exec_ms: f64,
+        sync_ms: f64, flush_ms: f64, worker_render_ms: f64,
+        worker_pid: u32, artifact_hash: str,
+    },
+    RemoteRun { ok: bool, result_bytes: u64 },
+    PullScene { bytes: u64, sha256_hex: str },
+    RemoteSceneInfo {
+        pinned: bool, provider: str, preset: str, volume_id: str,
+        seeder_hex: str, manifest_hex: str, logical_bytes: u64,
+    },
+}
+
+pub fn Call.op_code(c: Call) -> u8 {
+    match c {
+        .FarmWatch { .. } => OP_FARM_WATCH,
+        .EditPeers { .. } => OP_EDIT_PEERS,
+        .EditListProjects { .. } => OP_EDIT_LIST_PROJECTS,
+        .EditSnapshot { .. } => OP_EDIT_SNAPSHOT,
+        .EditFrame { .. } => OP_EDIT_FRAME,
+        .EditApply { .. } => OP_EDIT_APPLY,
+        .EditBuild { .. } => OP_EDIT_BUILD,
+        .EditBuildStatus { .. } => OP_EDIT_BUILD_STATUS,
+        .EditPeerNames { .. } => OP_EDIT_PEER_NAMES,
+        .List { .. } => OP_LIST,
+        .Watch { .. } => OP_WATCH,
+        .Snapshot { .. } => OP_SNAPSHOT,
+        .Preview { .. } => OP_PREVIEW,
+        .SetFrame { .. } => OP_SET_FRAME,
+        .PlaybackPack { .. } => OP_PLAYBACK_PACK,
+        .ExtList { .. } => OP_EXT_LIST,
+        .ExtPanel { .. } => OP_EXT_PANEL,
+        .ExtInvoke { .. } => OP_EXT_INVOKE,
+        .Lint { .. } => OP_LINT,
+        .ExtOverlay { .. } => OP_EXT_OVERLAY,
+        .AnimKeysList { .. } => OP_ANIM_KEYS_LIST,
+        .AnimKeysEdit { .. } => OP_ANIM_KEYS_EDIT,
+        .SessionInfo { .. } => OP_SESSION_INFO,
+        .RenderFrame { .. } => OP_RENDER_FRAME,
+        .RenderSequence { .. } => OP_RENDER_SEQUENCE,
+        .ProgramRun { .. } => OP_PROGRAM_RUN,
+        .RemoteRun { .. } => OP_REMOTE_RUN,
+        .PullScene { .. } => OP_PULL_SCENE,
+        .RemoteSceneInfo { .. } => OP_REMOTE_SCENE_INFO,
+    }
+}
+
+pub fn Call.session(c: Call) -> Option<str> {
+    match c {
+        .FarmWatch { .. } | .List { .. } | .EditPeers { .. } | .EditPeerNames { .. }
+        | .EditListProjects { .. } | .EditSnapshot { .. } | .EditFrame { .. }
+        | .EditApply { .. } | .EditBuild { .. } | .EditBuildStatus { .. } => .None,
+        .Watch { session, .. } | .Snapshot { session }
+        | .Preview { session, .. } | .SetFrame { session, .. }
+        | .PlaybackPack { session, .. } | .ExtList { session }
+        | .ExtPanel { session, .. } | .ExtInvoke { session, .. }
+        | .Lint { session, .. } | .ExtOverlay { session, .. }
+        | .AnimKeysList { session } | .AnimKeysEdit { session, .. }
+        | .SessionInfo { session, .. } | .RenderFrame { session, .. }
+        | .RenderSequence { session, .. } | .ProgramRun { session, .. }
+        | .RemoteRun { session, .. } | .PullScene { session, .. }
+        | .RemoteSceneInfo { session } => .Some(session.clone()),
+    }
+}
+
+pub fn Call.requires_control(c: Call) -> bool {
+    match c {
+        .SetFrame { .. } | .ExtInvoke { .. } | .AnimKeysEdit { .. }
+        | .EditApply { .. } | .EditBuild { .. } | .RenderFrame { .. }
+        | .RenderSequence { .. } | .ProgramRun { .. } | .RemoteRun { .. }
+        | .PullScene { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn Call.edit_project(c: Call) -> Option<str> {
+    match c {
+        .EditSnapshot { project_id, .. } | .EditFrame { project_id, .. }
+        | .EditApply { project_id, .. } | .EditBuild { project_id, .. }
+        | .EditBuildStatus { project_id } => .Some(project_id.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Call.is_edit(c: Call) -> bool {
+    match c {
+        .EditPeers { .. } | .EditPeerNames { .. } | .EditListProjects { .. } => true,
+        _ => Call.edit_project(c).is_some(),
+    }
+}
+
+pub fn Call.valid(c: Call) -> bool {
+    if Call.is_edit(c) {
+        return Call.valid_edit(c)
+    }
+    let s = Call.session(c)
+    if s is .Some(sess) {
+        if sess.is_empty() || sess.contains("\0") {
+            return false
+        }
+    }
+    match c {
+        .Watch { interval_ms, .. } => interval_ms == 0u32 || (interval_ms >= 8u32 && interval_ms <= 60000u32),
+        .Preview { width, height, camera, .. } => {
+            if !(width >= 4u32 && width <= 2048u32 && height >= 4u32 && height <= 2048u32) {
+                return false
+            }
+            if width.to_u64() * height.to_u64() > 1000000u64 {
+                return false
+            }
+            match camera {
+                .None => true,
+                .Some(cam) => !cam.is_empty() && !cam.contains("\0"),
+            }
+        },
+        .SetFrame { frame, .. } => frame >= -1048574i32 && frame <= 1048574i32,
+        .PlaybackPack { frame_start, frame_end, include_skin, .. } => {
+            b1_playback_range_valid(frame_start, frame_end, include_skin)
+        },
+        .ExtPanel { id, selection, .. } => {
+            !id.is_empty() && b1_all_names_nonempty(selection)
+        },
+        .ExtInvoke { id, operation, .. } => !id.is_empty() && !operation.is_empty(),
+        .ExtOverlay { id, selection, .. } => {
+            !id.is_empty() && b1_all_names_nonempty(selection)
+        },
+        .AnimKeysList { .. } => true,
+        .AnimKeysEdit { operation, .. } => !operation.is_empty(),
+        .SessionInfo { camera, .. } => b1_opt_clean_str(camera),
+        .RenderFrame {
+            frame, width, height, percentage, samples, engine, device,
+            file_format, camera, scene, passes, path, ..
+        } => {
+            frame >= -1048574i32 && frame <= 1048574i32
+                && (width == 0u32 || (width >= 4u32 && width <= 65536u32))
+                && (height == 0u32 || (height >= 4u32 && height <= 65536u32))
+                && (percentage == 0u32 || (percentage >= 1u32 && percentage <= 32767u32))
+                && (samples == 0u32 || (samples >= 1u32 && samples <= 16777216u32))
+                && engine <= 3u8 && device <= 4u8 && file_format <= 2u8
+                && b1_opt_clean_str(camera)
+                && b1_opt_clean_str(scene)
+                && b1_opt_clean_str(path)
+                && b1_all_names_nonempty(passes)
+        },
+        .RenderSequence {
+            start, end, step, frames, width, height, percentage, samples,
+            engine, device, file_format, camera, scene, passes, output_dir, ..
+        } => {
+            b1_opt_frame_ok(start) && b1_opt_frame_ok(end)
+                && b1_opt_step_ok(step)
+                && b1_all_frames_ok(frames)
+                && (width == 0u32 || (width >= 4u32 && width <= 65536u32))
+                && (height == 0u32 || (height >= 4u32 && height <= 65536u32))
+                && (percentage == 0u32 || (percentage >= 1u32 && percentage <= 32767u32))
+                && (samples == 0u32 || (samples >= 1u32 && samples <= 16777216u32))
+                && engine <= 3u8 && device <= 4u8 && file_format <= 2u8
+                && b1_opt_clean_str(camera)
+                && b1_opt_clean_str(scene)
+                && b1_opt_clean_str(output_dir)
+                && b1_all_names_nonempty(passes)
+        },
+        .ProgramRun { mode, program, cwd, inputs, args, .. } => {
+            if mode > 2u8 {
+                return false
+            }
+            let ok_program = if mode == 1u8 {
+                !program.is_empty() && !program.contains("\0")
+            } else {
+                !program.trim().is_empty() && !program.contains("\0")
+            }
+            ok_program && !cwd.contains("\0")
+                && b1_all_names_nonempty(inputs)
+                && b1_all_args_ok(args)
+        },
+        .RemoteRun { permit, worker, bundle_path, result_path, .. } => {
+            !permit.contains("\0")
+                && !worker.contains("\0")
+                && !bundle_path.trim().is_empty()
+                && !bundle_path.contains("\0")
+                && !result_path.trim().is_empty()
+                && !result_path.contains("\0")
+        },
+        .PullScene { permit, dest_path, .. } => {
+            !permit.contains("\0")
+                && !dest_path.trim().is_empty()
+                && !dest_path.contains("\0")
+        },
+        .Lint { top, .. } => top <= 1000u32,
+        _ => true,
+    }
+}
+
+pub fn Call.accepts(c: Call, op: u8) -> bool {
+    if op == OP_ERROR || op == OP_HEARTBEAT {
+        return true
+    }
+    let expected = match c {
+        .FarmWatch { .. } => OP_FARM_WATCH_REPLY,
+        .List { .. } => OP_LIST_REPLY,
+        .Watch { .. } => OP_SCENE,
+        _ => Call.op_code(c) | 0x80u8,
+    }
+    op == expected
+}
+
+pub fn Response.op_code(r: Response) -> u8 {
+    match r {
+        .FarmWatch { .. } => OP_FARM_WATCH_REPLY,
+        .EditPeers { .. } => OP_EDIT_PEERS_REPLY,
+        .EditListProjects { .. } => OP_EDIT_LIST_PROJECTS_REPLY,
+        .EditSnapshot { .. } => OP_EDIT_SNAPSHOT_REPLY,
+        .EditFrame { .. } => OP_EDIT_FRAME_REPLY,
+        .EditApply { .. } => OP_EDIT_APPLY_REPLY,
+        .EditBuild { .. } => OP_EDIT_BUILD_REPLY,
+        .EditBuildStatus { .. } => OP_EDIT_BUILD_STATUS_REPLY,
+        .EditPeerNames { .. } => OP_EDIT_PEER_NAMES_REPLY,
+        .Error { .. } => OP_ERROR,
+        .Heartbeat { .. } => OP_HEARTBEAT,
+        .List { .. } => OP_LIST_REPLY,
+        .Scene { .. } => OP_SCENE,
+        .Preview { .. } => OP_PREVIEW_REPLY,
+        .SetFrame { .. } => OP_SET_FRAME_REPLY,
+        .PlaybackPack { .. } => OP_PLAYBACK_PACK_REPLY,
+        .ExtList { .. } => OP_EXT_LIST_REPLY,
+        .ExtPanel { .. } => OP_EXT_PANEL_REPLY,
+        .ExtInvoke { .. } => OP_EXT_INVOKE_REPLY,
+        .Lint { .. } => OP_LINT_REPLY,
+        .ExtOverlay { .. } => OP_EXT_OVERLAY_REPLY,
+        .AnimKeysList { .. } => OP_ANIM_KEYS_LIST_REPLY,
+        .AnimKeysEdit { .. } => OP_ANIM_KEYS_EDIT_REPLY,
+        .SessionInfo { .. } => OP_SESSION_INFO_REPLY,
+        .RenderFrame { .. } => OP_RENDER_FRAME_REPLY,
+        .RenderSequence { .. } => OP_RENDER_SEQUENCE_REPLY,
+        .ProgramRun { .. } => OP_PROGRAM_RUN_REPLY,
+        .RemoteRun { .. } => OP_REMOTE_RUN_REPLY,
+        .PullScene { .. } => OP_PULL_SCENE_REPLY,
+        .RemoteSceneInfo { .. } => OP_REMOTE_SCENE_INFO_REPLY,
+    }
+}
+
+priv fn b1_opt_clean_str(v: Option<str>) -> bool {
+    match v {
+        .None => true,
+        .Some(s) => !s.is_empty() && !s.contains("\0"),
+    }
+}
+
+priv fn b1_all_names_nonempty(v: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i].is_empty() || v[i].contains("\0") {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn b1_all_args_ok(args: Vec<ProgramArg>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i].key.is_empty() || args[i].key.contains("\0") || args[i].value.contains("\0") {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn b1_opt_frame_ok(v: Option<i32>) -> bool {
+    match v {
+        .None => true,
+        .Some(f) => f >= -1048574i32 && f <= 1048574i32,
+    }
+}
+
+priv fn b1_opt_step_ok(v: Option<i32>) -> bool {
+    match v {
+        .None => true,
+        .Some(s) => s >= 1i32 && s <= 1048574i32,
+    }
+}
+
+priv fn b1_all_frames_ok(v: Vec<i32>) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] < -1048574i32 || v[i] > 1048574i32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn b1_playback_range_valid(frame_start: Option<i32>, frame_end: Option<i32>, _include_skin: Option<bool>) -> bool {
+    match frame_start {
+        .Some(a) => if a < -1048574i32 || a > 1048574i32 { return false },
+        .None => {},
+    }
+    match frame_end {
+        .Some(b) => if b < -1048574i32 || b > 1048574i32 { return false },
+        .None => {},
+    }
+    match (frame_start, frame_end) {
+        (.Some(a), .Some(b)) => {
+            let diff = b.to_i64() - a.to_i64() + 1i64
+            if diff < 1i64 || diff > 4096i64 {
+                return false
+            }
+        },
+        _ => {},
+    }
+    true
+}

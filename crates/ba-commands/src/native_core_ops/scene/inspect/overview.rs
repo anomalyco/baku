@@ -9,7 +9,7 @@ use crate::native_core_ops::support::shim;
 use crate::shots::{Marker, Shot, resolve_shots};
 use ba_blend::Value as Record;
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 

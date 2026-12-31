@@ -1,0 +1,274 @@
+namespace ba_protocol
+
+// baku.playback-pack/1 contiguous little-endian playback buffer layout.
+
+pub const PLAYBACK_SCHEMA: str = "baku.playback-pack/1"
+pub const MAX_PLAYBACK_FRAMES: u64 = 4096
+
+@derive(Copy, Eq)
+pub struct Range {
+    pub frame_start: Option<i32>
+    pub frame_end: Option<i32>
+    pub include_skin: Option<bool>
+}
+
+pub fn Range.default() -> Range {
+    Range { frame_start: .None, frame_end: .None, include_skin: .None }
+}
+
+pub fn Range.valid(r: Range) -> bool {
+    if r.frame_start is .Some(a) {
+        if a < -1048574i32 || a > 1048574i32 { return false }
+    }
+    if r.frame_end is .Some(b) {
+        if b < -1048574i32 || b > 1048574i32 { return false }
+    }
+    if r.frame_start is .Some(a) && r.frame_end is .Some(b) {
+        if playback_count(a, b) is .None { return false }
+    }
+    true
+}
+
+pub fn Range.resolve(r: Range, first: i32, last: i32) -> Option<(i32, i32, bool)> {
+    let a: i32 = match r.frame_start { .Some(v) => v, .None => first }
+    let b: i32 = match r.frame_end { .Some(v) => v, .None => last }
+    if !Range.valid(r) || a < first || b > last {
+        return .None
+    }
+    if playback_count(a, b) is .None {
+        return .None
+    }
+    let skin: bool = match r.include_skin {
+        .Some(v) => v,
+        .None => a == first
+    }
+    .Some((a, b, skin))
+}
+
+pub fn playback_count(a: i32, b: i32) -> Option<u64> {
+    let diff: i64 = b.to_i64() - a.to_i64() + 1i64
+    if diff <= 0i64 {
+        return .None
+    }
+    let n: u64 = diff.to_u64()
+    if n < 1u64 || n > MAX_PLAYBACK_FRAMES {
+        return .None
+    }
+    .Some(n)
+}
+
+@derive(Copy, Eq)
+pub struct Layout {
+    pub transforms: u64
+    pub visibility: u64
+    pub camera_lenses: u64
+    pub bone_palettes: u64
+    pub skin_joints: u64
+    pub skin_weights: u64
+    pub rest_positions: u64
+    pub rest_normals: u64
+    pub bytes: u64
+}
+
+pub fn Layout.new(frames: u64, objects: u64, cameras: u64, bones: u64, vertices: u64) -> Option<Layout> {
+    if frames < 1u64 || frames > MAX_PLAYBACK_FRAMES || cameras > objects {
+        return .None
+    }
+    let rows = pl_mul(frames, objects) ?? return .None
+    let visibility = pl_mul(rows, 64u64) ?? return .None
+    let vis_plus_rows = pl_add(visibility, rows) ?? return .None
+    let aligned = pl_add(vis_plus_rows, 3u64) ?? return .None
+    let camera_lenses = aligned & 18446744073709551612u64
+    let frame_cam = pl_mul(frames, cameras) ?? return .None
+    let cam_bytes = pl_mul(frame_cam, 8u64) ?? return .None
+    let bone_palettes = pl_add(camera_lenses, cam_bytes) ?? return .None
+    let frame_bones = pl_mul(frames, bones) ?? return .None
+    let bone_bytes = pl_mul(frame_bones, 64u64) ?? return .None
+    let skin_joints = pl_add(bone_palettes, bone_bytes) ?? return .None
+    let joints_bytes = pl_mul(vertices, 8u64) ?? return .None
+    let skin_weights = pl_add(skin_joints, joints_bytes) ?? return .None
+    let weights_bytes = pl_mul(vertices, 16u64) ?? return .None
+    let rest_positions = pl_add(skin_weights, weights_bytes) ?? return .None
+    let pos_bytes = pl_mul(vertices, 12u64) ?? return .None
+    let rest_normals = pl_add(rest_positions, pos_bytes) ?? return .None
+    let norm_bytes = pl_mul(vertices, 12u64) ?? return .None
+    let bytes = pl_add(rest_normals, norm_bytes) ?? return .None
+    if bytes > TOTAL {
+        return .None
+    }
+    .Some(Layout {
+        transforms: 0u64
+        visibility: visibility
+        camera_lenses: camera_lenses
+        bone_palettes: bone_palettes
+        skin_joints: skin_joints
+        skin_weights: skin_weights
+        rest_positions: rest_positions
+        rest_normals: rest_normals
+        bytes: bytes
+    })
+}
+
+pub fn Layout.equals(a: Layout, b: Layout) -> bool {
+    a.transforms == b.transforms && a.visibility == b.visibility && a.camera_lenses == b.camera_lenses
+        && a.bone_palettes == b.bone_palettes && a.skin_joints == b.skin_joints
+        && a.skin_weights == b.skin_weights && a.rest_positions == b.rest_positions
+        && a.rest_normals == b.rest_normals && a.bytes == b.bytes
+}
+
+pub fn Layout.from_header(h: std.json.Value) -> Option<Layout> {
+    if !h.is_object() {
+        return .None
+    }
+    let fs = match json_obj_get(h.clone(), "frame_start") { .Some(v) => v.as_i64() ?? return .None, .None => return .None }
+    let fe = match json_obj_get(h.clone(), "frame_end") { .Some(v) => v.as_i64() ?? return .None, .None => return .None }
+    if fs < -2147483648i64 || fs > 2147483647i64 || fe < -2147483648i64 || fe > 2147483647i64 {
+        return .None
+    }
+    let frames = playback_count(fs.to_i32(), fe.to_i32()) ?? return .None
+    let objects_len = match pl_array_len(h.clone(), "animated_objects") { .Some(n) => n, .None => return .None }
+    let cameras_len = match pl_array_len(h.clone(), "animated_cameras") { .Some(n) => n, .None => return .None }
+    let armatures = match json_obj_get(h.clone(), "armatures") {
+        .Some(v) => match v {
+            .List { items } => items.clone(),
+            _ => return .None
+        }
+        .None => return .None
+    }
+    let armature_len = armatures.len()
+    let bones: u64 = 0u64
+    let ai: u64 = 0u64
+    while ai < armatures.len() {
+        let a = armatures[ai].clone()
+        if !a.is_object() { return .None }
+        let names_len = match pl_array_len(a.clone(), "bone_names") { .Some(n) => n, .None => return .None }
+        let bone_count = match json_obj_get(a, "bone_count") {
+            .Some(v) => v.as_u64() ?? return .None,
+            .None => return .None
+        }
+        if bone_count != names_len { return .None }
+        bones = pl_add(bones, names_len) ?? return .None
+        ai = ai + 1u64
+    }
+    let meshes = match json_obj_get(h.clone(), "skinned_meshes") {
+        .Some(v) => match v {
+            .List { items } => items.clone(),
+            _ => return .None
+        }
+        .None => return .None
+    }
+    let vertices: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < meshes.len() {
+        let m = meshes[mi].clone()
+        if !m.is_object() { return .None }
+        let vc = match json_obj_get(m, "vertex_count") {
+            .Some(v) => v.as_u64() ?? return .None,
+            .None => return .None
+        }
+        vertices = pl_add(vertices, vc) ?? return .None
+        mi = mi + 1u64
+    }
+    let layout = Layout.new(frames, objects_len, cameras_len, bones, vertices) ?? return .None
+    let schema_ok = match json_str(h.clone(), "schema") {
+        .Some(s) => s == PLAYBACK_SCHEMA,
+        .None => false
+    }
+    if !schema_ok { return .None }
+    let frame_count = match json_obj_get(h.clone(), "frame_count") {
+        .Some(v) => v.as_u64() ?? return .None,
+        .None => return .None
+    }
+    if frame_count != frames { return .None }
+    let binary_bytes = match json_obj_get(h.clone(), "binary_bytes") {
+        .Some(v) => v.as_u64() ?? return .None,
+        .None => return .None
+    }
+    if binary_bytes != layout.bytes { return .None }
+    let offsets = match json_obj_get(h.clone(), "offsets") {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let parsed = match pl_parse_layout(offsets) {
+        .Some(l) => l,
+        .None => return .None
+    }
+    if !Layout.equals(parsed, layout) { return .None }
+    let v: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < meshes.len() {
+        let m = meshes[idx].clone()
+        if !m.is_object() { return .None }
+        let arm_idx = match json_obj_get(m.clone(), "armature_index") {
+            .Some(v) => v.as_u64() ?? return .None,
+            .None => return .None
+        }
+        if arm_idx >= armature_len { return .None }
+        let joints = match json_obj_get(m.clone(), "joints_offset") { .Some(v) => v.as_u64() ?? return .None, .None => return .None }
+        let weights = match json_obj_get(m.clone(), "weights_offset") { .Some(v) => v.as_u64() ?? return .None, .None => return .None }
+        let positions = match json_obj_get(m.clone(), "positions_offset") { .Some(v) => v.as_u64() ?? return .None, .None => return .None }
+        let normals = match json_obj_get(m.clone(), "normals_offset") { .Some(v) => v.as_u64() ?? return .None, .None => return .None }
+        let vc = match json_obj_get(m, "vertex_count") { .Some(v) => v.as_u64() ?? return .None, .None => return .None }
+        let want_joints = pl_add(layout.skin_joints, (pl_mul(v, 8u64) ?? return .None)) ?? return .None
+        let want_weights = pl_add(layout.skin_weights, (pl_mul(v, 16u64) ?? return .None)) ?? return .None
+        let want_positions = pl_add(layout.rest_positions, (pl_mul(v, 12u64) ?? return .None)) ?? return .None
+        let want_normals = pl_add(layout.rest_normals, (pl_mul(v, 12u64) ?? return .None)) ?? return .None
+        if joints != want_joints || weights != want_weights || positions != want_positions || normals != want_normals {
+            return .None
+        }
+        v = pl_add(v, vc) ?? return .None
+        idx = idx + 1u64
+    }
+    .Some(layout)
+}
+
+pub fn pl_add(a: u64, b: u64) -> Option<u64> {
+    let r = try { a.checked_add(b)? } catch { std.Overflow { .. } => { return .None } }
+    .Some(r)
+}
+
+pub fn pl_mul(a: u64, b: u64) -> Option<u64> {
+    let r = try { a.checked_mul(b)? } catch { std.Overflow { .. } => { return .None } }
+    .Some(r)
+}
+
+priv fn pl_array_len(h: std.json.Value, key: str) -> Option<u64> {
+    match json_obj_get(h, key) {
+        .Some(v) => match v {
+            .List { items } => .Some(items.len()),
+            _ => .None
+        },
+        .None => .None
+    }
+}
+
+priv fn pl_layout_u64(o: std.json.Value, key: str) -> Option<u64> {
+    match json_obj_get(o, key) {
+        .Some(v) => v.as_u64(),
+        .None => .None
+    }
+}
+
+priv fn pl_parse_layout(o: std.json.Value) -> Option<Layout> {
+    if !o.is_object() { return .None }
+    let transforms = pl_layout_u64(o.clone(), "transforms") ?? return .None
+    let visibility = pl_layout_u64(o.clone(), "visibility") ?? return .None
+    let camera_lenses = pl_layout_u64(o.clone(), "camera_lenses") ?? return .None
+    let bone_palettes = pl_layout_u64(o.clone(), "bone_palettes") ?? return .None
+    let skin_joints = pl_layout_u64(o.clone(), "skin_joints") ?? return .None
+    let skin_weights = pl_layout_u64(o.clone(), "skin_weights") ?? return .None
+    let rest_positions = pl_layout_u64(o.clone(), "rest_positions") ?? return .None
+    let rest_normals = pl_layout_u64(o.clone(), "rest_normals") ?? return .None
+    let bytes = pl_layout_u64(o, "bytes") ?? return .None
+    .Some(Layout {
+        transforms: transforms
+        visibility: visibility
+        camera_lenses: camera_lenses
+        bone_palettes: bone_palettes
+        skin_joints: skin_joints
+        skin_weights: skin_weights
+        rest_positions: rest_positions
+        rest_normals: rest_normals
+        bytes: bytes
+    })
+}

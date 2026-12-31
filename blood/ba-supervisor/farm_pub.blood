@@ -1,0 +1,646 @@
+namespace ba_supervisor
+
+// Home-only file publication with a checksummed intent journal. Staging runs
+// under <root>/farm/finish.lock; recovery rolls back uncommitted renames and
+// removes private staging areas. Port of crates/ba-supervisor/src/farm/publication.rs.
+
+priv const fpub_JOURNAL: str = "finish.journal"
+priv const fpub_LOCK: str = "finish.lock"
+priv const fpub_TEMP_PREFIX: str = ".baku-publish-"
+
+priv struct FpubFile {
+    target: str
+    staged: str
+    backup: Option<str>
+    digest: Vec<u8>
+}
+
+priv struct FpubIntent {
+    committed: bool
+    areas: Vec<str>
+    retired: Vec<(str, str)>
+    files: Vec<FpubFile>
+}
+
+priv fn fpub_jget(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    if v.get_view(k) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn fpub_jstr(v: std.json.Value, k: str) -> Option<str> {
+    if fpub_jget(v, k) is .Some(found) {
+        return found.as_str()
+    }
+    .None
+}
+
+priv fn fpub_jstr_list(v: std.json.Value, k: str) -> Result<Option<Vec<str>>, str> {
+    if fpub_jget(v, k) is .Some(found) {
+        if !found.is_array() {
+            return .Err("invalid farm publication journal")
+        }
+        let out = Vec.new<str>()
+        let i: u64 = 0u64
+        while i < found.len() {
+            if found.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    out.push(s)
+                } else {
+                    return .Err("invalid farm publication journal")
+                }
+            }
+            i = i + 1u64
+        }
+        return .Ok(.Some(out))
+    }
+    .Ok(.None)
+}
+
+priv fn fpub_encode_intent(intent: FpubIntent) -> Vec<u8> {
+    let o = std.json.object()
+    o.push("committed", .Bool { value: intent.committed })
+    let areas_arr = ba_protocol.json_empty_arr()
+    for a in intent.areas {
+        ba_protocol.json_arr_push(mut areas_arr, .Str { value: a.clone() })
+    }
+    o.push("areas", areas_arr)
+    let retired_arr = ba_protocol.json_empty_arr()
+    for pair in intent.retired {
+        let pair_arr = ba_protocol.json_empty_arr()
+        ba_protocol.json_arr_push(mut pair_arr, .Str { value: pair.0.clone() })
+        ba_protocol.json_arr_push(mut pair_arr, .Str { value: pair.1.clone() })
+        ba_protocol.json_arr_push(mut retired_arr, pair_arr)
+    }
+    o.push("retired", retired_arr)
+    let files_arr = ba_protocol.json_empty_arr()
+    for f in intent.files {
+        let fo = std.json.object()
+        fo.push("target", .Str { value: f.target.clone() })
+        fo.push("staged", .Str { value: f.staged.clone() })
+        if f.backup is .Some(b) {
+            fo.push("backup", .Str { value: b.clone() })
+        } else {
+            fo.push("backup", .Null)
+        }
+        let dig = ba_protocol.json_empty_arr()
+        for byte in f.digest {
+            ba_protocol.json_arr_push(mut dig, .Number { value: std.json.Number { text: "${byte.to_u64()}" } })
+        }
+        fo.push("digest", dig)
+        ba_protocol.json_arr_push(mut files_arr, fo.finish())
+    }
+    o.push("files", files_arr)
+    std.bytes.of_str(std.json.Value.encode(o.finish()))
+}
+
+priv fn fpub_parse_intent(payload: [u8]) -> Result<FpubIntent, str> {
+    let v = try { std.json.Value.parse_bytes(payload.to_vec())? } catch { std.json.Bad { .. } => { return .Err("invalid farm publication journal") } }
+    if !v.is_object() {
+        return .Err("invalid farm publication journal")
+    }
+    let committed = match fpub_jget(v.clone(), "committed") {
+        .Some(c) => match c.as_bool() {
+            .Some(b) => b,
+            .None => { return .Err("invalid farm publication journal") }
+        },
+        .None => { return .Err("invalid farm publication journal") }
+    }
+    let areas = match fpub_jstr_list(v.clone(), "areas")? {
+        .Some(list) => list,
+        .None => Vec.new<str>()
+    }
+    let retired = Vec.new<(str, str)>()
+    if fpub_jget(v.clone(), "retired") is .Some(rv) {
+        if !rv.is_array() {
+            return .Err("invalid farm publication journal")
+        }
+        let i: u64 = 0u64
+        while i < rv.len() {
+            if rv.at_view(i) is .Some(pair) {
+                if !pair.is_array() || pair.len() != 2u64 {
+                    return .Err("invalid farm publication journal")
+                }
+                let a = match pair.at_view(0u64) {
+                    .Some(x) => match x.as_str() { .Some(s) => s, .None => { return .Err("invalid farm publication journal") } },
+                    .None => { return .Err("invalid farm publication journal") }
+                }
+                let b = match pair.at_view(1u64) {
+                    .Some(x) => match x.as_str() { .Some(s) => s, .None => { return .Err("invalid farm publication journal") } },
+                    .None => { return .Err("invalid farm publication journal") }
+                }
+                retired.push((a, b))
+            }
+            i = i + 1u64
+        }
+    }
+    let files = Vec.new<FpubFile>()
+    let fv = match fpub_jget(v.clone(), "files") {
+        .Some(f) => f,
+        .None => { return .Err("invalid farm publication journal") }
+    }
+    if !fv.is_array() {
+        return .Err("invalid farm publication journal")
+    }
+    let fi: u64 = 0u64
+    while fi < fv.len() {
+        let item = match fv.at_view(fi) {
+            .Some(x) => x.to_owned(),
+            .None => { return .Err("invalid farm publication journal") }
+        }
+        if !item.is_object() {
+            return .Err("invalid farm publication journal")
+        }
+        let target = match fpub_jstr(item.clone(), "target") {
+            .Some(s) => s,
+            .None => { return .Err("invalid farm publication journal") }
+        }
+        let staged = match fpub_jstr(item.clone(), "staged") {
+            .Some(s) => s,
+            .None => { return .Err("invalid farm publication journal") }
+        }
+        let backup: Option<str> = match fpub_jget(item.clone(), "backup") {
+            .Some(b) => {
+                if b.is_null() {
+                    .None
+                } else {
+                    match b.as_str() {
+                        .Some(s) => .Some(s),
+                        .None => { return .Err("invalid farm publication journal") }
+                    }
+                }
+            }
+            .None => .None
+        }
+        let digv = match fpub_jget(item.clone(), "digest") {
+            .Some(d) => d,
+            .None => { return .Err("invalid farm publication journal") }
+        }
+        if !digv.is_array() || digv.len() != 32u64 {
+            return .Err("invalid farm publication journal")
+        }
+        let digest = Vec.with_capacity<u8>(32u64)
+        let di: u64 = 0u64
+        while di < 32u64 {
+            let n = match digv.at_view(di) {
+                .Some(x) => match x.as_u64() {
+                    .Some(u) => u,
+                    .None => { return .Err("invalid farm publication journal") }
+                },
+                .None => { return .Err("invalid farm publication journal") }
+            }
+            if n > 255u64 {
+                return .Err("invalid farm publication journal")
+            }
+            digest.push(n.to_u8())
+            di = di + 1u64
+        }
+        files.push(FpubFile { target: target, staged: staged, backup: backup, digest: digest })
+        fi = fi + 1u64
+    }
+    .Ok(FpubIntent { committed: committed, areas: areas, retired: retired, files: files })
+}
+
+priv fn fpub_digest(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let got: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+    match got {
+        .Ok(bytes) => .Ok(std.hash.blake3(bytes.view_of()).to_vec()),
+        .Err(e) => .Err("${e}")
+    }
+}
+
+priv fn fpub_try_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let got: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path.clone())
+    match got {
+        .Ok(v) => .Ok(v),
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(false)
+            }
+            .Err("${e}")
+        }
+    }
+}
+
+priv fn fpub_parent(path: str) -> Result<str, str> {
+    match std.path.parent_view(path.clone()) {
+        .Some(v) => .Ok(v.to_owned()),
+        .None => .Err("invalid input")
+    }
+}
+
+priv fn fpub_file_name(path: str) -> Result<str, str> {
+    match std.path.file_name_view(path.clone()) {
+        .Some(v) => .Ok(v.to_owned()),
+        .None => .Err("invalid input")
+    }
+}
+
+priv fn fpub_sync_parent(path: str) -> Result<(), str> needs { SupOs } {
+    let parent = fpub_parent(path)?
+    sos_sync_dir(parent)
+}
+
+priv fn fpub_remove_file_sync(path: str) -> Result<(), str> needs { std.sys.Fs, SupOs } {
+    let got: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path.clone())
+    match got {
+        .Ok(_) => {
+            let parent = match fpub_parent(path) {
+                .Ok(p) => p,
+                .Err(e) => { return .Err(e) }
+            }
+            sos_sync_dir(parent)
+        }
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(())
+            }
+            .Err("${e}")
+        }
+    }
+}
+
+priv fn fpub_is_symlink(path: str) -> bool needs { SupOs } {
+    sos_lstat(path).is_symlink
+}
+
+priv fn fpub_remove_if_exists(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let got: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path.clone())
+    match got {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(())
+            }
+            .Err("${e}")
+        }
+    }
+}
+
+priv fn fpub_intent_persist(intent: FpubIntent, path: str) -> Result<(), str> needs { std.sys.Fs, SupOs } {
+    let payload = fpub_encode_intent(intent)
+    let checksum = std.hash.blake3(payload.view_of())
+    let data = Vec.with_capacity<u8>(payload.len() + 32u64)
+    data.push_bytes(payload)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        data.push(checksum[i])
+        i = i + 1u64
+    }
+    write_atomic(path, data)
+}
+
+priv fn fpub_intent_recover(path: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let got: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+    let data = match got {
+        .Ok(d) => d,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(())
+            }
+            return .Err("${e}")
+        }
+    }
+    if data.len() < 32u64 {
+        return .Err("invalid data")
+    }
+    let split = data.len() - 32u64
+    let payload = data[0u64..split].to_vec()
+    let checksum = data[split..data.len()].to_vec()
+    let digest = std.hash.blake3(payload.view_of())
+    let same = true
+    let ci: u64 = 0u64
+    while ci < 32u64 {
+        if digest[ci] != checksum[ci] {
+            same = false
+            break
+        }
+        ci = ci + 1u64
+    }
+    if !same {
+        return .Err("invalid farm publication journal")
+    }
+    let intent = fpub_parse_intent(payload)?
+    let nf = intent.files.len()
+    let idx = nf
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let file = intent.files[idx].clone()
+        let target = file.target.clone()
+        let staged = file.staged.clone()
+        let backup: Option<str> = file.backup.clone()
+        let parent = fpub_parent(target.clone())?
+        if !fpub_try_exists(parent.clone())? {
+            continue
+        }
+        let staged_exists = fpub_try_exists(staged.clone())?
+        let target_exists = fpub_try_exists(target.clone())?
+        if !intent.committed && !staged_exists && target_exists && !fpub_is_symlink(target.clone()) {
+            let d = fpub_digest(target.clone())?
+            let eq = d.len() == file.digest.len()
+            if eq {
+                let k: u64 = 0u64
+                while k < d.len() {
+                    if d[k] != file.digest[k] {
+                        eq = false
+                        break
+                    }
+                    k = k + 1u64
+                }
+            }
+            if eq {
+                if backup is .Some(b) {
+                    if fpub_try_exists(b.clone())? {
+                        sos_rename(b, target.clone())?
+                    }
+                } else {
+                    let got_rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(target.clone())
+                    if got_rm is .Err(e2) {
+                        if !(e2.kind is .NotFound) {
+                            return .Err("${e2}")
+                        }
+                    }
+                }
+            }
+        }
+        fpub_remove_if_exists(staged)?
+        if backup is .Some(b) {
+            fpub_remove_if_exists(b)?
+        }
+        sos_sync_dir(parent)?
+    }
+    if !intent.committed {
+        for pair in intent.retired {
+            let target = pair.0.clone()
+            let backup = pair.1.clone()
+            if fpub_try_exists(backup.clone())? && !fpub_try_exists(target.clone())? && !fpub_is_symlink(target.clone()) {
+                sos_rename(backup, target.clone())?
+                fpub_sync_parent(target)?
+            }
+        }
+    }
+    for area in intent.areas {
+        let got_rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(area.clone())
+        match got_rm {
+            .Ok(_) => {
+                let parent = fpub_parent(area)?
+                sos_sync_dir(parent)?
+            }
+            .Err(e) => {
+                if !(e.kind is .NotFound) {
+                    return .Err("${e}")
+                }
+            }
+        }
+    }
+    fpub_remove_file_sync(path)
+}
+
+pub fn farm_publish_recover(root: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let dir = fp_private_dir_result(root)?
+    let lock = file_lock_acquire(fp_join(dir.clone(), fpub_LOCK))?
+    defer file_lock_release(move lock)
+    fpub_intent_recover(fp_join(dir, fpub_JOURNAL))
+}
+
+priv fn fpub_rand_temp(parent: str) -> Result<str, str> needs { SupOs } {
+    let attempt: u64 = 0u64
+    while attempt < 16u64 {
+        let path = fp_join(parent.clone(), "${fpub_TEMP_PREFIX}${sos_random_hex(8u64)}")
+        if !sos_lstat(path.clone()).exists {
+            return .Ok(path)
+        }
+        attempt = attempt + 1u64
+    }
+    .Err("cannot allocate a private staging path")
+}
+
+priv fn fpub_ensure_area(parent: str) -> Result<str, str> needs { SupOs } {
+    let attempt: u64 = 0u64
+    while attempt < 16u64 {
+        let path = fp_join(parent.clone(), "${fpub_TEMP_PREFIX}${sos_random_hex(8u64)}")
+        if sos_lstat(path.clone()).exists {
+            attempt = attempt + 1u64
+            continue
+        }
+        match sos_mkdir_0700(path.clone()) {
+            .Ok(_) => return .Ok(path),
+            .Err(_) => { attempt = attempt + 1u64 }
+        }
+    }
+    .Err("cannot create a private staging folder")
+}
+
+priv fn fpub_write_new(path: str, data: [u8]) -> Result<(), str> needs { SupOs } {
+    let fd = sos_open_file_nofollow(path.clone(), SOS_OPEN_CREATE_NEW, 0o600u32)?
+    match sos_fd_write_replace(fd, data) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sos_close(fd)
+            return .Err(e)
+        }
+    }
+    match sos_fd_fsync(fd) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sos_close(fd)
+            return .Err(e)
+        }
+    }
+    sos_close(fd)
+    .Ok(())
+}
+
+priv fn fpub_temporary(parent: str, source: str) -> Result<str, str> needs { SupOs, std.sys.Fs } {
+    let data: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(source.clone())
+    let bytes = match data {
+        .Ok(b) => b,
+        .Err(e) => { return .Err("${e}") }
+    }
+    let path = fpub_rand_temp(parent)?
+    fpub_write_new(path.clone(), bytes)?
+    .Ok(path)
+}
+
+priv fn fpub_area_for(areas: Vec<(str, str)>, parent: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < areas.len() {
+        if areas[i].0 == parent {
+            return .Some(areas[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn fpub_cleanup_areas(areas: Vec<str>) needs { std.sys.Fs } {
+    for a in areas {
+        let _ = try { std.sys.Fs.remove_tree(a)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+priv fn fpub_areas_vals(areas: Vec<(str, str)>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(areas.len())
+    for pair in areas {
+        out.push(pair.1.clone())
+    }
+    out
+}
+
+priv fn fpub_commit(intent: FpubIntent, journal: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    for pair in intent.retired.clone() {
+        let target = pair.0.clone()
+        let backup = pair.1.clone()
+        sos_rename(target.clone(), backup.clone())?
+        let bp = fpub_parent(backup)?
+        sos_sync_dir(bp)?
+        let tp = fpub_parent(target)?
+        sos_sync_dir(tp)?
+    }
+    for file in intent.files.clone() {
+        sos_rename(file.staged.clone(), file.target.clone())?
+        let tp = fpub_parent(file.target)?
+        sos_sync_dir(tp)?
+    }
+    let done = FpubIntent {
+        committed: true,
+        areas: intent.areas.clone(),
+        retired: intent.retired.clone(),
+        files: intent.files.clone(),
+    }
+    fpub_intent_persist(done, journal)
+}
+
+pub fn farm_publish_with_retirement(root: str, pairs: Vec<(str, str)>, retire: Vec<str>) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let dir = fp_private_dir_result(root)?
+    let lock = file_lock_acquire(fp_join(dir.clone(), fpub_LOCK))?
+    defer file_lock_release(move lock)
+    let journal = fp_join(dir, fpub_JOURNAL)
+    fpub_intent_recover(journal.clone())?
+    let areas = Vec.new<(str, str)>()
+    for pair in pairs.clone() {
+        let raw_parent = fpub_parent(pair.1.clone())?
+        let parent = try { std.sys.Fs.resolve(raw_parent)? } catch { std.sys.IoError { .. } => { return .Err("invalid input") } }
+        let found = false
+        let i: u64 = 0u64
+        while i < areas.len() {
+            if areas[i].0 == parent {
+                found = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !found {
+            let area = match fpub_ensure_area(parent.clone()) {
+                .Ok(a) => a,
+                .Err(e) => {
+                    fpub_cleanup_areas(fpub_areas_vals(areas))
+                    return .Err(e)
+                }
+            }
+            areas.push((parent, area))
+        }
+    }
+    let area_paths = fpub_areas_vals(areas.clone())
+    let empty_intent = FpubIntent {
+        committed: false,
+        areas: area_paths.clone(),
+        retired: Vec.new<(str, str)>(),
+        files: Vec.new<FpubFile>(),
+    }
+    match fpub_intent_persist(empty_intent, journal.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            fpub_cleanup_areas(area_paths)
+            return .Err(e)
+        }
+    }
+    let staged = fpub_stage_files(areas.clone(), pairs, retire, journal.clone())
+    let intent = match staged {
+        .Ok(v) => v,
+        .Err(e) => {
+            fpub_cleanup_areas(area_paths)
+            return .Err(e)
+        }
+    }
+    let commit_res = fpub_commit(intent, journal.clone())
+    let recover_res = fpub_intent_recover(journal)
+    match recover_res {
+        .Ok(_) => commit_res,
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn fpub_stage_files(areas: Vec<(str, str)>, pairs: Vec<(str, str)>, retire: Vec<str>, journal: str) -> Result<FpubIntent, str> needs { SupOs, std.sys.Fs } {
+    let files = Vec.new<FpubFile>()
+    let destinations = Vec.new<str>()
+    for pair in pairs {
+        let source = pair.0.clone()
+        let target_raw = pair.1.clone()
+        let raw_parent = fpub_parent(target_raw.clone())?
+        let parent = try { std.sys.Fs.resolve(raw_parent)? } catch { std.sys.IoError { .. } => { return .Err("invalid input") } }
+        let name = fpub_file_name(target_raw)?
+        let target = fp_join(parent.clone(), name)
+        let dup = false
+        let di: u64 = 0u64
+        while di < destinations.len() {
+            if destinations[di] == target { dup = true; break }
+            di = di + 1u64
+        }
+        if dup || fpub_is_symlink(target.clone()) {
+            return .Err("unsafe or conflicting render target")
+        }
+        destinations.push(target.clone())
+        let area = match fpub_area_for(areas.clone(), parent) {
+            .Some(a) => a,
+            .None => { return .Err("invalid input") }
+        }
+        let backup: Option<str> = if fpub_try_exists(target.clone())? {
+            if !sos_stat(target.clone()).is_file {
+                return .Err("invalid input")
+            }
+            let saved = fpub_temporary(area.clone(), target.clone())?
+            .Some(saved)
+        } else {
+            .None
+        }
+        let staged = fpub_temporary(area.clone(), source)?
+        let dig = fpub_digest(staged.clone())?
+        sos_sync_dir(area.clone())?
+        fpub_sync_parent(target.clone())?
+        files.push(FpubFile { target: target, staged: staged, backup: backup, digest: dig })
+    }
+    let retired = Vec.new<(str, str)>()
+    for retire_target_raw in retire {
+        let raw_parent = fpub_parent(retire_target_raw.clone())?
+        let parent = try { std.sys.Fs.resolve(raw_parent)? } catch { std.sys.IoError { .. } => { return .Err("invalid input") } }
+        let name = fpub_file_name(retire_target_raw)?
+        let target = fp_join(parent.clone(), name)
+        let dup = false
+        let di: u64 = 0u64
+        while di < destinations.len() {
+            if destinations[di] == target { dup = true; break }
+            di = di + 1u64
+        }
+        let st = sos_lstat(target.clone())
+        if dup || !st.is_file {
+            return .Err("invalid input")
+        }
+        destinations.push(target.clone())
+        let area = match fpub_area_for(areas.clone(), parent) {
+            .Some(a) => a,
+            .None => { return .Err("invalid input") }
+        }
+        let backup = fp_join(area, "retired-${retired.len()}")
+        retired.push((target, backup))
+    }
+    let full = FpubIntent {
+        committed: false,
+        areas: fpub_areas_vals(areas),
+        retired: retired,
+        files: files,
+    }
+    fpub_intent_persist(full.clone(), journal)?
+    .Ok(full)
+}

@@ -1,0 +1,161 @@
+namespace ba_remote_edit
+
+// Project- and client-local high water marks. Zero denotes an unused slot.
+pub const SLOTS_MAX_CLIENTS: u64 = 64u64
+
+pub struct SlotRec {
+    pub generation: u64,
+    pub retryable: bool,
+}
+
+pub struct Slots {
+    pub s0: SlotRec,
+    pub s1: SlotRec,
+}
+
+pub fn Slots.new() -> Slots {
+    Slots {
+        s0: SlotRec { generation: 0u64, retryable: false },
+        s1: SlotRec { generation: 0u64, retryable: false },
+    }
+}
+
+priv fn slots_get(s: Slots, slot: u8) -> Option<SlotRec> {
+    if slot == 0u8 {
+        Option<SlotRec>.Some(s.s0.clone())
+    } else if slot == 1u8 {
+        Option<SlotRec>.Some(s.s1.clone())
+    } else {
+        Option<SlotRec>.None
+    }
+}
+
+priv fn slots_set(mut s: Slots, slot: u8, rec: SlotRec) {
+    if slot == 0u8 {
+        s.s0 = rec.clone()
+    } else if slot == 1u8 {
+        s.s1 = rec.clone()
+    }
+}
+
+// Only a strictly newer request can preempt work in the same slot.
+pub fn Slots.accept(mut s: Slots, slot: u8, generation: u64) -> bool {
+    let rec_opt = slots_get(s, slot)
+    match rec_opt {
+        .Some(rec) => {
+            if generation < rec.generation || (generation == rec.generation && !rec.retryable) {
+                return false
+            }
+            slots_set(mut s, slot, SlotRec { generation: generation, retryable: false })
+            true
+        },
+        .None => false,
+    }
+}
+
+// Allow one retry after Busy without lowering the high water mark.
+pub fn Slots.retry(mut s: Slots, slot: u8, generation: u64) {
+    let rec_opt = slots_get(s, slot)
+    match rec_opt {
+        .Some(rec) => {
+            if generation != 0u64 && rec.generation == generation {
+                slots_set(mut s, slot, SlotRec { generation: rec.generation, retryable: true })
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn Slots.current(s: Slots, slot: u8, generation: u64) -> bool {
+    if generation == 0u64 {
+        return false
+    }
+    let rec_opt = slots_get(s, slot)
+    match rec_opt {
+        .Some(rec) => rec.generation == generation && !rec.retryable,
+        .None => false,
+    }
+}
+
+pub struct ClientEntry {
+    pub project: str,
+    pub id: u64,
+    pub slots: Slots,
+}
+
+// One table per session, shared by pooled connections.
+pub struct ClientSlots {
+    pub clients: Vec<ClientEntry>,
+}
+
+pub fn ClientSlots.new() -> ClientSlots {
+    ClientSlots { clients: Vec.new<ClientEntry>() }
+}
+
+pub fn ClientSlots.len(cs: ClientSlots) -> u64 {
+    cs.clients.len()
+}
+
+// Touch or insert a client entry. Returns its index, or None when the table is
+// full and no idle entry can be reclaimed.
+pub fn ClientSlots.touch(mut cs: ClientSlots, project: str, client_id: u64) -> Option<u64> {
+    let found: i64 = -1i64
+    let i: u64 = 0u64
+    while i < cs.clients.len() {
+        if cs.clients[i].id == client_id && cs.clients[i].project == project {
+            found = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if found >= 0i64 {
+        let idx = found.to_u64()
+        let removed = cs.clients.try_remove(idx)
+        match removed {
+            .Some(entry) => {
+                cs.clients.push(entry)
+                return Option<u64>.Some(cs.clients.len() - 1u64)
+            },
+            .None => return Option<u64>.None,
+        }
+    }
+    if cs.clients.len() >= SLOTS_MAX_CLIENTS {
+        let removed = cs.clients.try_remove(0u64)
+        match removed {
+            .Some(_) => {},
+            .None => return Option<u64>.None,
+        }
+    }
+    cs.clients.push(ClientEntry {
+        project: project.clone(),
+        id: client_id,
+        slots: Slots.new(),
+    })
+    Option<u64>.Some(cs.clients.len() - 1u64)
+}
+
+pub fn ClientSlots.accept(mut cs: ClientSlots, idx: u64, slot: u8, generation: u64) -> bool {
+    if idx >= cs.clients.len() {
+        return false
+    }
+    let slots = cs.clients[idx].slots.clone()
+    let ok = Slots.accept(mut slots, slot, generation)
+    cs.clients[idx].slots = slots
+    ok
+}
+
+pub fn ClientSlots.retry(mut cs: ClientSlots, idx: u64, slot: u8, generation: u64) {
+    if idx >= cs.clients.len() {
+        return
+    }
+    let slots = cs.clients[idx].slots.clone()
+    Slots.retry(mut slots, slot, generation)
+    cs.clients[idx].slots = slots
+}
+
+pub fn ClientSlots.current(cs: ClientSlots, idx: u64, slot: u8, generation: u64) -> bool {
+    if idx >= cs.clients.len() {
+        return false
+    }
+    Slots.current(cs.clients[idx].slots, slot, generation)
+}

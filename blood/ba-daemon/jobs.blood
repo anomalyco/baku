@@ -672,8 +672,7 @@ priv fn jq_encode_event_bin(job_id: str, ev: JqEvent) -> Vec<u8> {
     BinWriter.into_vec(move w)
 }
 
-/// Ask stateless `eng_proto(PROTO_LEGACY_ENCODE_CTRL, CTRL_JOB_WAIT_EVENT)` to
-/// materialize an opaque `ProgressEvent` blob for durable `BJHB` v1 checkpoints.
+/// Materialize an opaque `ProgressEvent` blob for durable `BJHB` v1 checkpoints.
 priv fn jq_materialize_raw_event(
     job_id: str,
     frame: i32,
@@ -681,9 +680,8 @@ priv fn jq_materialize_raw_event(
     total_frames: i32,
     progress_bits: u64,
     stage: str,
-) -> Vec<u8> needs { ba_bridge.Bridge } {
-    let w = BinWriter.with_capacity(44u64 + job_id.len() + stage.len())
-    w.write_u32(ba_bridge.CTRL_JOB_WAIT_EVENT)
+) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+    let w = BinWriter.with_capacity(40u64 + job_id.len() + stage.len())
     let empty = Vec.new<u8>()
     w.write_lp(empty)
     w.write_lp_str(job_id)
@@ -692,11 +690,10 @@ priv fn jq_materialize_raw_event(
     w.write_i32(total_frames)
     w.write_u64(progress_bits)
     w.write_lp_str(stage)
-    let req = BinWriter.into_vec(move w)
-    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_CTRL, req) == 0 {
-        ba_bridge.take_out_bytes()
-    } else {
-        Vec.new<u8>()
+    let fields = BinWriter.into_vec(move w)
+    match proto_encode_ctrl(ba_bridge.CTRL_JOB_WAIT_EVENT, fields) {
+        .Ok(out) => out,
+        .Err(_) => Vec.new<u8>(),
     }
 }
 
@@ -890,7 +887,7 @@ priv fn jq_trim_locked(h: JqHandles, mut m: JqMeta) needs { Os } {
     m.order = move kept
 }
 
-priv fn jq_notify_tasks_ended(ctx: DaemonCtx, job_id: str, state_str: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+priv fn jq_notify_tasks_ended(ctx: DaemonCtx, job_id: str, state_str: str) needs { Os, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if ctx.tasks_enabled == 0u64 {
         return
     }
@@ -898,21 +895,17 @@ priv fn jq_notify_tasks_ended(ctx: DaemonCtx, job_id: str, state_str: str) needs
         return
     }
     let meta = ctx_get_meta(ctx)
-    let items = Vec.new<str>()
-    items.push(meta.runtime_root)
-    items.push(meta.session_id)
-    items.push(job_id.clone())
-    items.push(state_str.clone())
-    let payload = codec_encode_bsl_strs(items)
-    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_TASKS_JOB_ENDED, payload) != 0 {
-        let err = ba_bridge.take_err_str()
-        if !err.is_empty() {
-            os_log("tasks job_ended(${job_id}, ${state_str}): ${err}")
-        }
+    match ba_supervisor.tasks_job_ended(meta.runtime_root, meta.session_id, job_id.clone(), state_str.clone()) {
+        .Ok(_) => {},
+        .Err(err) => {
+            if !err.is_empty() {
+                os_log("tasks job_ended(${job_id}, ${state_str}): ${err}")
+            }
+        },
     }
 }
 
-priv fn jq_notify_tasks_ended_global(job_id: str, state_str: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+priv fn jq_notify_tasks_ended_global(job_id: str, state_str: str) needs { Os, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if Os.global_get(GSLOT_CTX_BOX) == 0u64 {
         return
     }
@@ -1020,7 +1013,7 @@ priv fn jq_list_filtered(
     BinWriter.into_vec(move out)
 }
 
-priv fn jq_cancel_inner(job_id: str, reason: str) -> JqCancelInner needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+priv fn jq_cancel_inner(job_id: str, reason: str) -> JqCancelInner needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     let .Some(h) = jq_load_handles() else {
         return JqCancelInner {
             ok: false,
@@ -1502,7 +1495,7 @@ pub fn jobs_take_next() -> Option<JobToRun> needs { Os, std.sys.Clock } {
     }
 }
 
-pub fn jobs_finish(ctx: DaemonCtx, job_id: str, outcome: u8, payload: [u8]) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+pub fn jobs_finish(ctx: DaemonCtx, job_id: str, outcome: u8, payload: [u8]) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     let .Some(h) = jq_load_handles() else {
         return
     }
@@ -1587,7 +1580,7 @@ pub fn jobs_finish(ctx: DaemonCtx, job_id: str, outcome: u8, payload: [u8]) need
     jq_notify_tasks_ended(ctx, job_id, stage)
 }
 
-pub fn jobs_cancel(job_id: str, reason: str) -> JobCancelResult needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+pub fn jobs_cancel(job_id: str, reason: str) -> JobCancelResult needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     let r = jq_cancel_inner(job_id, reason)
     JobCancelResult {
         ok: r.ok,
@@ -1600,13 +1593,13 @@ pub fn jobs_cancel(job_id: str, reason: str) -> JobCancelResult needs { Os, ba_b
 }
 
 /// Request cancellation of the currently running job, if any.
-pub fn jobs_cancel_running(reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+pub fn jobs_cancel_running(reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     if jobs_running_summary() is .Some((id, _)) {
         let _ = jq_cancel_inner(id, reason)
     }
 }
 
-pub fn jobs_cancel_all_queued(ctx: DaemonCtx, reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+pub fn jobs_cancel_all_queued(ctx: DaemonCtx, reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     let .Some(h) = jq_load_handles() else {
         return
     }
@@ -1843,7 +1836,7 @@ pub fn jobs_unsubscribe(job_id: str, sub_id: u64) needs { Os } {
 /// Serialize terminal job history as packed LE `BJHB` v2 (matching `engine_ops.rs`).
 /// Materializes any un-encoded `queued`/`running` events via `CTRL_JOB_WAIT_EVENT`.
 /// Returns `.None` if any job is queued or running.
-pub fn jobs_checkpoint_bin() -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge } {
+pub fn jobs_checkpoint_bin() -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let .Some(h) = jq_load_handles() else {
         return .None
     }
@@ -2188,7 +2181,7 @@ pub fn jobs_on_progress_cb(ctx_id: u64) needs { Os } {
 }
 
 /// Called from `@c_fn("ba_daemon_job_cb")` for in-engine `JobBackend` calls.
-pub fn jobs_on_backend_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+pub fn jobs_on_backend_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     let _ = ctx_id
     if op == JQ_CB_NOOP {
         return 0

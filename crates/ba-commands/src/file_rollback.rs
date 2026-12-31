@@ -60,7 +60,7 @@
 //! hash, checked again just before each replace or remove): anything else was changed outside this
 //! session (by hand, another program, another session) and is left as it is and reported.
 
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -755,7 +755,7 @@ impl FileJournal {
         if blob.is_file() {
             let _ = std::fs::remove_file(&tmp);
         } else {
-            ba_protocol::platform::replace_file(&tmp, &blob).map_err(|e| {
+            ba_core::engine_abi::platform::replace_file(&tmp, &blob).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
                 io("store", &blob, e)
             })?;
@@ -961,7 +961,7 @@ impl FileJournal {
                         .parent()
                         .map_or(Ok(()), std::fs::create_dir_all)
                         .and_then(|()| std::fs::copy(store.join(hash), &tmp).map(drop))
-                        .and_then(|()| ba_protocol::platform::replace_file(&tmp, &path));
+                        .and_then(|()| ba_core::engine_abi::platform::replace_file(&tmp, &path));
                     if put.is_err() {
                         let _ = std::fs::remove_file(&tmp);
                     }

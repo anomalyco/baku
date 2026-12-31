@@ -2,7 +2,7 @@
 //! callbacks: neither one expensive sample nor an unchanged queue position
 //! has to produce progress to keep the connection alive.
 use super::{Message, Stream};
-use ba_protocol::write_frame;
+use crate::wire_min::write_frame;
 use std::{
     net::Shutdown,
     sync::{

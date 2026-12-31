@@ -1,0 +1,302 @@
+namespace ba_cli
+
+// Pure-Blood port of `crates/ba-cli/src/changelog.rs`.
+
+priv fn chg_load_entries() -> Vec<(str, str)> needs { ba_bridge.Bridge } {
+    let raw = ba_bridge.rt_static_data(2u8)
+    let items = ba_bridge.decode_bsl(raw)
+    let out = Vec.with_capacity<(str, str)>(items.len() / 2u64)
+    let i: u64 = 0
+    while i + 1u64 < items.len() {
+        out.push((items[i].clone(), items[i + 1u64].clone()))
+        i = i + 2u64
+    }
+    out
+}
+
+priv fn chg_current() -> str needs { ba_bridge.Bridge } {
+    let raw = ba_bridge.rt_static_data(6u8)
+    let items = ba_bridge.decode_bsl(raw)
+    if items.is_empty() {
+        return "0.0.0".clone()
+    }
+    items[0].clone()
+}
+
+priv fn chg_versions(entries: Vec<(str, str)>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(entries.len())
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(entries[i].0.clone())
+        i = i + 1
+    }
+    out
+}
+
+priv fn chg_strip_v(raw: str) -> str {
+    if raw.len() > 0u64 && raw.byte(0) == 118u8 {
+        return raw[1..raw.len()].clone()
+    }
+    raw.clone()
+}
+
+priv fn chg_version_parse(raw: str, versions: Vec<str>) -> Result<semver.Version, CliError> {
+    let trimmed = chg_strip_v(raw)
+    let parsed: Result<semver.Version, CliError> = try {
+        let v = semver.Version.parse(trimmed)?
+        Result.Ok(move v)
+    } catch {
+        semver.Error { .. } => Result.Err(cli_err_validation(
+            "Invalid version '${raw}'. Available versions: ${std.text.join(versions, ", ")}",
+        ))
+    }
+    parsed
+}
+
+priv fn chg_entry_parse(version: str) -> Option<semver.Version> {
+    let res: Result<semver.Version, u8> = try {
+        let v = semver.Version.parse(version)?
+        Result.Ok(move v)
+    } catch {
+        semver.Error { .. } => Result.Err(0u8)
+    }
+    match res {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn chg_gt(a: semver.Version, b: semver.Version) -> bool {
+    semver.Version.cmp_precedence(a, b) is .Greater
+}
+
+priv fn chg_slice(entries: Vec<(str, str)>, end: u64) -> Vec<(str, str)> {
+    let out = Vec.with_capacity<(str, str)>(end)
+    let i: u64 = 0
+    while i < end && i < entries.len() {
+        out.push((entries[i].0.clone(), entries[i].1.clone()))
+        i = i + 1
+    }
+    out
+}
+
+priv fn chg_single(entry: (str, str)) -> Vec<(str, str)> {
+    let out = Vec.with_capacity<(str, str)>(1u64)
+    out.push((entry.0.clone(), entry.1.clone()))
+    out
+}
+
+priv fn chg_since(entries: Vec<(str, str)>, previous: semver.Version) -> Vec<(str, str)> {
+    let n = entries.len()
+    let i: u64 = 0
+    while i < n {
+        let parsed = chg_entry_parse(entries[i].0)
+        match parsed {
+            .Some(v) => {
+                if !chg_gt(v, previous) {
+                    break
+                }
+            }
+            .None => break
+        }
+        i = i + 1
+    }
+    chg_slice(entries, i)
+}
+
+priv fn chg_select(
+    entries: Vec<(str, str)>,
+    versions: Vec<str>,
+    args: Vec<str>,
+) -> Result<Vec<(str, str)>, CliError> needs { ba_bridge.Bridge } {
+    let flags = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] != "--json" {
+            flags.push(args[i].clone())
+        }
+        i = i + 1
+    }
+    if flags.is_empty() {
+        let current = chg_current()
+        let selected: Option<(str, str)> = .None
+        if !current.starts_with("0.0.0-dev-") {
+            let j: u64 = 0
+            while j < entries.len() {
+                if entries[j].0 == current {
+                    selected = .Some((entries[j].0.clone(), entries[j].1.clone()))
+                    break
+                }
+                j = j + 1
+            }
+        }
+        if selected is .Some(entry) {
+            return .Ok(chg_single(entry))
+        }
+        if entries.is_empty() {
+            return .Ok(Vec.new<(str, str)>())
+        }
+        return .Ok(chg_single((entries[0].0.clone(), entries[0].1.clone())))
+    }
+    let first = flags[0].clone()
+    if first == "--list" {
+        let out = Vec.new<(str, str)>()
+        if flags.len() > 1u64 {
+            return .Err(cli_err_validation(
+                "Choose one of --since, --version, --check, --all or --list",
+            ))
+        }
+        return .Ok(out)
+    }
+    if first == "--all" {
+        if flags.len() > 1u64 {
+            return .Err(cli_err_validation(
+                "Choose one of --since, --version, --check, --all or --list",
+            ))
+        }
+        return .Ok(chg_slice(entries, entries.len()))
+    }
+    if first == "--version" || first == "--since" || first == "--check" {
+        if flags.len() < 2u64 {
+            return .Err(cli_err_validation("${first} needs a version"))
+        }
+        if flags.len() > 2u64 {
+            return .Err(cli_err_validation(
+                "Choose one of --since, --version, --check, --all or --list",
+            ))
+        }
+        let raw = flags[1].clone()
+        let version = match chg_version_parse(raw.clone(), versions.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err)
+        }
+        if first == "--since" {
+            return .Ok(chg_since(entries, version))
+        }
+        let version_str = version.to_str()
+        let j: u64 = 0
+        while j < entries.len() {
+            if entries[j].0 == version_str {
+                return .Ok(chg_single((entries[j].0.clone(), entries[j].1.clone())))
+            }
+            j = j + 1
+        }
+        let reason = if first == "--check" {
+            "Missing changelog/${version_str}.md in this build"
+        } else {
+            "Unknown version '${raw}'"
+        }
+        return .Err(cli_err_validation(
+            "${reason}. Available versions: ${std.text.join(versions, ", ")}",
+        ))
+    }
+    .Err(cli_err_validation("Unknown changelog option: ${first}"))
+}
+
+pub fn exec_changelog(g: Globals, args: Vec<str>) -> i32
+    needs { ba_bridge.Bridge, std.sys.Stdio }
+{
+    let entries = chg_load_entries()
+    let versions = chg_versions(entries)
+    let selected = chg_select(entries, versions, args)
+    let chosen = match selected {
+        .Ok(v) => v,
+        .Err(err) => {
+            let with_hint = CliError {
+                code: err.code.clone(),
+                message: err.message.clone(),
+                fix_hint: "Run ba changelog --help.".clone(),
+                details: err.details,
+                exit_code: err.exit_code,
+            }
+            return cli_print_err(with_hint, g.pretty)
+        }
+    }
+    let as_json = false
+    let as_check = false
+    let as_list = false
+    let k: u64 = 0
+    while k < args.len() {
+        if args[k] == "--json" {
+            as_json = true
+        } else if args[k] == "--check" {
+            as_check = true
+        } else if args[k] == "--list" {
+            as_list = true
+        }
+        k = k + 1
+    }
+    if as_json {
+        let list = ba_protocol.json_empty_arr()
+        let iver: u64 = 0
+        while iver < versions.len() {
+            ba_protocol.json_arr_push(mut list, .Str { value: versions[iver].clone() })
+            iver = iver + 1
+        }
+        let arr = ba_protocol.json_empty_arr()
+        let ie: u64 = 0
+        while ie < chosen.len() {
+            let o = std.json.object()
+            o.push("version", .Str { value: chosen[ie].0.clone() })
+            o.push("markdown", .Str { value: chosen[ie].1.clone() })
+            ba_protocol.json_arr_push(mut arr, o.finish())
+            ie = ie + 1
+        }
+        let root = std.json.object()
+        root.push("current", .Str { value: chg_current() })
+        root.push("versions", list)
+        root.push("entries", arr)
+        cli_print_json(root.finish(), g.pretty)
+    } else if as_check {
+        if chosen.is_empty() {
+            cli_print_text("")
+        } else {
+            cli_print_text("changelog/${chosen[0].0}.md: OK\n")
+        }
+    } else if as_list {
+        cli_print_text("${std.text.join(versions, "\n")}\n")
+    } else {
+        let ie: u64 = 0
+        while ie < chosen.len() {
+            if ie > 0u64 {
+                cli_print_text("\n")
+            }
+            cli_print_text(chosen[ie].1.clone())
+            if !chosen[ie].1.ends_with("\n") {
+                cli_print_text("\n")
+            }
+            ie = ie + 1
+        }
+    }
+    0
+}
+
+pub fn changelog_between(from_ver: str, to_ver: str) -> Vec<(str, str)>
+    needs { ba_bridge.Bridge }
+{
+    let entries = chg_load_entries()
+    let previous = match chg_entry_parse(chg_strip_v(from_ver)) {
+        .Some(v) => v,
+        .None => return Vec.new<(str, str)>()
+    }
+    let upper = match chg_entry_parse(chg_strip_v(to_ver)) {
+        .Some(v) => v,
+        .None => return Vec.new<(str, str)>()
+    }
+    if previous == upper {
+        return Vec.new<(str, str)>()
+    }
+    let candidates = chg_since(entries, previous)
+    let out = Vec.new<(str, str)>()
+    let dev = to_ver.starts_with("0.0.0-dev-")
+    let i: u64 = 0
+    while i < candidates.len() {
+        if chg_entry_parse(candidates[i].0) is .Some(v) {
+            if chg_gt(v, previous) && (dev || !chg_gt(v, upper)) {
+                out.push((candidates[i].0.clone(), candidates[i].1.clone()))
+            }
+        }
+        i = i + 1
+    }
+    out
+}

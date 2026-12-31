@@ -3,8 +3,8 @@
 
 use ba_commands::SessionState;
 use ba_commands::native_core_ops::{NativeEngine, NativeRegistry, ResetSpec, check_result};
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};

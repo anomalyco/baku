@@ -11,7 +11,7 @@
 use super::{find_anim_file, frame_png_path, local_metal, map_err, render_console};
 use crate::handlers::jobs;
 use ba_core::dom::{Checkpoint, NativeEngine};
-use ba_protocol::{CommandError, ErrorBody, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorBody, ErrorCode};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::BTreeSet;

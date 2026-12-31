@@ -13,7 +13,7 @@ use super::bku1;
 use super::opencode::{EfficiencyMetrics, JVal, parse_json};
 use super::oracle;
 use super::scorecard::{OracleCheck, VisualRubricItem};
-use ba_ui_rpc::binary::Response;
+use super::bku1::Response;
 use image::{Rgb, RgbImage};
 use std::f64::consts::TAU;
 use std::fmt::Write as _;

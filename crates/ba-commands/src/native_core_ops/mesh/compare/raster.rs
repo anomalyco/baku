@@ -5,7 +5,7 @@
 
 use super::{Mesh, stats};
 use crate::native_core_ops::support::validation;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use glam::{DMat3, DMat4, DQuat, DVec2, DVec3, DVec4};
 use serde_json::{Value, json};
 

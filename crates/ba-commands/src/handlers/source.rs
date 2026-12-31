@@ -2,7 +2,7 @@
 use crate::CommandContext;
 use ba_core::dom::NativeEngine;
 use ba_edit::lineage::{Fluid, Inputs, Scene};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

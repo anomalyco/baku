@@ -197,13 +197,13 @@ test "parse_args: subcommands edit, guide, help, describe, search, commands, dae
 
     let .Ok(pg1) = ct_parse(["guide", "physics"]) else { assert false; return }
     match pg1.invocation {
-        .Guide(args) => assert args.len() == 1 && args[0] == "physics"
+        .Describe(args) => assert args.len() == 1 && args[0] == "physics"
         _ => assert false
     }
 
     let .Ok(ph) = ct_parse(["help", "render.frame"]) else { assert false; return }
     match ph.invocation {
-        .Guide(args) => assert args.len() == 1 && args[0] == "render.frame"
+        .Describe(args) => assert args.len() == 1 && args[0] == "render.frame"
         _ => assert false
     }
 
@@ -451,4 +451,133 @@ test "parse_args: misplaced flag before command records flag and trailing argv" 
 
     let .Err(e3) = ct_parse(["--daemon", "--native", "--version"]) else { assert false; return }
     assert e3.misplaced.is_empty()
+}
+
+
+priv fn ct_json(v: std.json.Value) -> str {
+    ba_protocol.json_encode_sorted(v)
+}
+
+test "coerce_cli_params: typed flags, json merge, arrays and validation errors" {
+    provide { std.sys.Host } {
+        let lint_spec = match ba_spec.SpecRegistry.find_command("scene.lint") {
+            .Some(s) => s
+            .None => { assert false; return }
+        }
+        let p = match coerce_cli_params_with_stdin(
+            lint_spec.clone(),
+            ["--profile", "geometry_only", "--suppress", "no_material,uv_density"],
+            .None,
+        ) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert ba_protocol.json_str(p.clone(), "profile") == .Some("geometry_only")
+        let sup = match ba_protocol.json_obj_get(p, "suppress") {
+            .Some(v) => v
+            .None => { assert false; return }
+        }
+        assert ct_json(sup) == "[\"no_material\",\"uv_density\"]"
+
+        let frame_spec = match ba_spec.SpecRegistry.find_command("render.frame") {
+            .Some(s) => s
+            .None => { assert false; return }
+        }
+        let fp = match coerce_cli_params_with_stdin(
+            frame_spec.clone(),
+            ["--json", "{\"samples\":4,\"width\":100}", "--samples", "8", "--engine", "EEVEE"],
+            .None,
+        ) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert ba_protocol.json_u64(fp.clone(), "samples") == .Some(8u64)
+        assert ba_protocol.json_u64(fp.clone(), "width") == .Some(100u64)
+        assert ba_protocol.json_str(fp, "engine") == .Some("BLENDER_EEVEE")
+
+        let from_stdin = match coerce_cli_params_with_stdin(
+            frame_spec.clone(),
+            ["--json", "-", "--samples", "3"],
+            .Some("{\"width\":64,\"samples\":1}"),
+        ) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert ba_protocol.json_u64(from_stdin.clone(), "width") == .Some(64u64)
+        assert ba_protocol.json_u64(from_stdin, "samples") == .Some(3u64)
+
+        let repeated = match coerce_cli_params_with_stdin(
+            lint_spec.clone(),
+            ["--suppress", "no_material", "--suppress", "uv_density", "--fail-on", "error"],
+            .None,
+        ) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let rep_sup = match ba_protocol.json_obj_get(repeated.clone(), "suppress") {
+            .Some(v) => v
+            .None => { assert false; return }
+        }
+        assert ct_json(rep_sup) == "[\"no_material\",\"uv_density\"]"
+        assert ba_protocol.json_str(repeated, "fail_on") == .Some("error")
+
+        let bad = coerce_cli_params_with_stdin(frame_spec.clone(), ["--width", "wat"], .None)
+        match bad {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == "VALIDATION_ERROR"
+                assert err.exit_code == EXIT_USAGE
+                assert err.message.len() > 0u64
+                assert err.fix_hint.len() > 0u64
+            }
+        }
+        let unknown = coerce_cli_params_with_stdin(frame_spec, ["--nme", "Hero"], .None)
+        match unknown {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == "VALIDATION_ERROR"
+                assert ba_protocol.json_str(err.details ?? .Null, "parameter") == .Some("nme")
+            }
+        }
+    }
+}
+
+test "cli error constructors split hints and map exit codes" {
+    let e = cli_err("VALIDATION_ERROR", "bad value | fix: pass a number")
+    assert e.message == "bad value"
+    assert e.fix_hint == "pass a number"
+    assert e.exit_code == 2
+    assert cli_err("NOT_FOUND", "x").exit_code == 3
+    assert cli_err("INVALID_STATE", "x").exit_code == 5
+    assert cli_err("EXT_DISABLED", "x").exit_code == 5
+    assert cli_err("SESSION_LIMIT", "x").exit_code == 5
+    assert cli_err("FallbackRequired", "x").exit_code == 1
+
+    let parsed = cli_err_from_json("{\"code\":\"NOT_FOUND\",\"message\":\"missing\",\"fix_hint\":\"h\",\"details\":{\"k\":1}}")
+    assert parsed.code == "NOT_FOUND"
+    assert parsed.message == "missing"
+    assert parsed.fix_hint == "h"
+    assert parsed.exit_code == 3
+    assert ba_protocol.json_u64(parsed.details ?? .Null, "k") == .Some(1u64)
+
+    let wrapped = cli_err_from_json("{\"ok\":false,\"error\":{\"code\":\"VALIDATION_ERROR\",\"message\":\"inner\"}}")
+    assert wrapped.code == "VALIDATION_ERROR"
+    assert wrapped.message == "inner"
+    assert wrapped.exit_code == 2
+}
+
+test "session start policy attaches jobs and shutdown and recovers info only" {
+    assert sess_can_start(sess_start_for_command("scene.inspect", false))
+    assert !sess_can_start(sess_start_for_command("scene.inspect", true))
+    let jobs = sess_start_for_command("job.list", false)
+    assert !sess_can_start(jobs) && !sess_can_recover(jobs)
+    assert sess_attach_reason(jobs) is .Some(.Jobs)
+    let shutdown = sess_start_for_command("session.shutdown", false)
+    assert sess_attach_reason(shutdown) is .Some(.Shutdown)
+    let info = sess_start_for_command("session.info", false)
+    assert !sess_can_start(info) && sess_can_recover(info)
+    assert sess_attach_reason(info) is .Some(.Info)
+    let info_no_start = sess_start_for_command("session.info", true)
+    assert !sess_can_recover(info_no_start)
+    assert sess_attach_reason(sess_start_for_command("session.list", false)) is .Some(.Info)
 }

@@ -1,0 +1,6 @@
+Package {
+    name: "ba_ui_rpc"
+    version: "0.7.5"
+    caps: []
+    test_caps: []
+}

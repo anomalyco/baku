@@ -1,11 +1,10 @@
 //! Stateless runtime metadata, path, hashing, file-lock, SDK pack, extension
 //! discovery, subprocess, monotonic clock, and ABI-tag helpers (`RT_*`).
 
-use crate::{
-    decode_bsl, decode_bsl_kv, decode_bsl_prefix, encode_bsl, read_lp, set_err, set_err_vec,
-    set_out, set_out_vec,
-};
 use crate::engine_ops;
+use crate::{
+    decode_bsl, decode_bsl_kv, encode_bsl, read_lp, set_err, set_err_vec, set_out, set_out_vec,
+};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::Path;
@@ -19,16 +18,7 @@ const RT_DAEMON_VERSION: u32 = 2;
 const RT_BUILD_ID: u32 = 3;
 const RT_DIRECT_ABI_TAG: u32 = 4;
 const RT_DIRECT_ABI_INFO: u32 = 5;
-const RT_RESOLVE_RUNTIME_ROOT: u32 = 6;
-const RT_SOCKET_PATH_FOR: u32 = 7;
-const RT_LIFE_LOCK_PATH: u32 = 8;
-const RT_PRUNE_STALE_SCRATCH: u32 = 9;
 const RT_SEED_CYCLES_ENV: u32 = 10;
-const RT_BOOT_STAGE: u32 = 12;
-const RT_RUNTIME_FS_NETWORK: u32 = 13;
-const RT_SESSION_REMOVE_OWN: u32 = 14;
-const RT_TASKS_JOB_ENDED: u32 = 15;
-const RT_WRITE_DIAG: u32 = 16;
 const RT_PERF_RING_CONFIG: u32 = 17;
 const RT_PERF_RING_FLUSH: u32 = 18;
 const RT_BLAKE3_HEX: u32 = 19;
@@ -44,13 +34,13 @@ const RT_MONOTONIC_NS: u32 = 28;
 const RT_RUN_PROCESS: u32 = 29;
 const RT_FILE_LOCK_ACQUIRE: u32 = 30;
 const RT_FILE_LOCK_RELEASE: u32 = 31;
-const RT_SESSION_REGISTER: u32 = 32;
 const RT_SET_ENGINE_READY: u32 = 33;
-const RT_CURRENT_RSS: u32 = 34;
-const RT_VALIDATE_SESSION_ID: u32 = 35;
-const RT_LIFE_LOCK_RECORD: u32 = 36;
 const RT_MARK_WORK: u32 = 37;
 const RT_WORK_IDLE_MS: u32 = 38;
+
+const RT_CLOUD_MOCK_ENV: u32 = 49;
+const RT_ENGINE_TOOLS_MIN: u32 = 50;
+const RT_ENGINE_TOOLS_MAX: u32 = 62;
 
 static FILE_LOCKS: LazyLock<Mutex<HashMap<i64, File>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -96,17 +86,18 @@ fn root_session(payload: &[u8]) -> Result<(String, String), String> {
     Ok((items[0].clone(), items[1].clone()))
 }
 
-fn read_u32(payload: &[u8]) -> Result<u32, String> {
-    if payload.len() < 4 {
-        return Err("expected u32 LE payload".into());
-    }
-    Ok(u32::from_le_bytes(payload[0..4].try_into().unwrap()))
-}
-
 pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
     match op {
         RT_VERSION => {
-            set_out(ba_cli::host_bridge::version_string());
+            set_out(concat!(
+                "ba ",
+                env!("BA_BUILD_VERSION"),
+                " (",
+                env!("BA_BUILD_COMMIT"),
+                " ",
+                env!("BA_BUILD_DATE"),
+                ")\n"
+            ));
             0
         }
         RT_DAEMON_VERSION => {
@@ -122,7 +113,7 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
             0
         }
         RT_DIRECT_ABI_INFO => {
-            // Exact 20-byte HostCaps body (matches PR #554 & ba-cli::host_bridge::cli_probe_direct_host):
+            // Exact 20-byte HostCaps body (matches direct-host probe):
             // flags: u32 LE, abi_version: u32 LE, struct_size: u32 LE, abi_tag: u64 LE.
             let mut buf = [0u8; 20];
             buf[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -132,53 +123,6 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
             set_out(buf);
             0
         }
-        RT_RESOLVE_RUNTIME_ROOT => match as_utf8(payload) {
-            Ok(raw) => {
-                let root = ba_supervisor::resolve_runtime_root(if raw.is_empty() {
-                    None
-                } else {
-                    Some(Path::new(raw))
-                });
-                set_out(root.to_string_lossy().as_bytes());
-                0
-            }
-            Err(e) => {
-                set_err(e);
-                1
-            }
-        },
-        RT_SOCKET_PATH_FOR => match root_session(payload) {
-            Ok((root, session)) => {
-                let path = ba_supervisor::socket_path_for(Path::new(&root), &session);
-                set_out(path.to_string_lossy().as_bytes());
-                0
-            }
-            Err(e) => {
-                set_err(e);
-                1
-            }
-        },
-        RT_LIFE_LOCK_PATH => match root_session(payload) {
-            Ok((root, session)) => {
-                let path = ba_supervisor::life_lock_path(Path::new(&root), &session);
-                set_out(path.to_string_lossy().as_bytes());
-                0
-            }
-            Err(e) => {
-                set_err(e);
-                1
-            }
-        },
-        RT_PRUNE_STALE_SCRATCH => match as_utf8(payload) {
-            Ok(root) => {
-                ba_supervisor::liveness::prune_stale_scratch_dirs(Path::new(root));
-                0
-            }
-            Err(e) => {
-                set_err(e);
-                1
-            }
-        },
         RT_SEED_CYCLES_ENV => match engine_ops::seed_cycles_env() {
             Ok(()) => 0,
             Err(e) => {
@@ -186,91 +130,6 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
                 1
             }
         },
-        RT_BOOT_STAGE => match read_u32(payload) {
-            Ok(stage) => {
-                engine_ops::boot_stage(stage);
-                0
-            }
-            Err(e) => {
-                set_err(e);
-                -1
-            }
-        },
-        RT_RUNTIME_FS_NETWORK => match as_utf8(payload) {
-            Ok(root) => {
-                if let Some(fs_name) = ba_supervisor::runtime_fs_network(Path::new(root)) {
-                    set_out(fs_name);
-                }
-                0
-            }
-            Err(e) => {
-                set_err(e);
-                1
-            }
-        },
-        RT_SESSION_REMOVE_OWN => match root_session(payload) {
-            Ok((root, session)) => {
-                ba_supervisor::session::remove_own_record(Path::new(&root), &session);
-                0
-            }
-            Err(e) => {
-                set_err(e);
-                1
-            }
-        },
-        RT_TASKS_JOB_ENDED => match decode_bsl(payload) {
-            Ok(items) if items.len() >= 4 => {
-                match engine_ops::tasks_job_ended(
-                    Path::new(&items[0]),
-                    &items[1],
-                    &items[2],
-                    &items[3],
-                ) {
-                    Ok(()) => 0,
-                    Err(e) => {
-                        set_err(e);
-                        1
-                    }
-                }
-            }
-            Ok(items) => {
-                set_err(format!(
-                    "expected BSL1 [root, session, job_id, state], got {}",
-                    items.len()
-                ));
-                -1
-            }
-            Err(e) => {
-                set_err(e);
-                -1
-            }
-        },
-        RT_WRITE_DIAG => {
-            let (items, rest) = match decode_bsl_prefix(payload) {
-                Ok(v) => v,
-                Err(e) => {
-                    set_err(e);
-                    return -1;
-                }
-            };
-            if items.len() < 2 || rest.len() < 4 + 8 + 8 + 1 {
-                set_err("truncated RT_WRITE_DIAG payload");
-                return -1;
-            }
-            let pid = u32::from_le_bytes(rest[0..4].try_into().unwrap());
-            let last_rss = u64::from_le_bytes(rest[4..12].try_into().unwrap());
-            let peak_rss = u64::from_le_bytes(rest[12..20].try_into().unwrap());
-            let clean_exit = rest[20] != 0;
-            engine_ops::write_diag(
-                Path::new(&items[0]),
-                &items[1],
-                pid,
-                last_rss,
-                peak_rss,
-                clean_exit,
-            );
-            0
-        }
         RT_PERF_RING_CONFIG => match root_session(payload) {
             Ok((root, session)) => {
                 engine_ops::perf_ring_config(Path::new(&root), &session);
@@ -308,7 +167,7 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
             0
         }
         RT_SDK_FILES_PACK => {
-            let files = ba_cli::host_bridge::sdk_blood_files();
+            let files = ba_commands::blood_compile::SDK_BLOOD_FILES;
             let iter = files.iter().flat_map(|(name, content)| [*name, *content]);
             match encode_bsl(iter) {
                 Ok(buf) => {
@@ -376,18 +235,18 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
                 1
             }
         },
-        RT_CANONICALIZE => match as_utf8(payload).and_then(|p| {
-            fs::canonicalize(p).map_err(|e| e.to_string())
-        }) {
-            Ok(p) => {
-                set_out(p.to_string_lossy().as_bytes());
-                0
+        RT_CANONICALIZE => {
+            match as_utf8(payload).and_then(|p| fs::canonicalize(p).map_err(|e| e.to_string())) {
+                Ok(p) => {
+                    set_out(p.to_string_lossy().as_bytes());
+                    0
+                }
+                Err(e) => {
+                    set_err(e);
+                    1
+                }
             }
-            Err(e) => {
-                set_err(e);
-                1
-            }
-        },
+        }
         RT_FILE_STAMP => {
             let path = match as_utf8(payload) {
                 Ok(s) => s,
@@ -432,7 +291,7 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
             }
         }
         RT_OS_ARCH => {
-            // Exact PR #554 format: BSL1 [OS, ARCH, DLL_EXTENSION, EXE_SUFFIX].
+            // Exact BSL1 [OS, ARCH, DLL_EXTENSION, EXE_SUFFIX] format.
             let items = [
                 std::env::consts::OS,
                 std::env::consts::ARCH,
@@ -471,66 +330,11 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
             }
             0
         }
-        RT_SESSION_REGISTER => {
-            // The supervisor writes the session record; the daemon only validates
-            // the session id and socket path (matching `ba-daemon/src/lib.rs`).
-            match decode_bsl(payload) {
-                Ok(items) if items.len() >= 3 => {
-                    if let Err(e) = ba_supervisor::validate_session_id(&items[1]) {
-                        set_err(e.to_string());
-                        return -1;
-                    }
-                    if !items[2].is_empty()
-                        && let Err(e) = ba_supervisor::check_socket_path(
-                            Path::new(&items[2]),
-                            Path::new(&items[0]),
-                        )
-                    {
-                        set_err(format!("{e}. {}", e.hint()));
-                        return -1;
-                    }
-                    0
-                }
-                Ok(_) => 0,
-                Err(e) => {
-                    set_err(e);
-                    -1
-                }
-            }
-        }
         RT_SET_ENGINE_READY => {
             let ready = payload.first().copied().unwrap_or(0) != 0;
             engine_ops::set_engine_ready(ready);
             0
         }
-        RT_CURRENT_RSS => {
-            let rss = ba_supervisor::residency::memory::rss().unwrap_or(0);
-            set_out(rss.to_le_bytes());
-            0
-        }
-        RT_VALIDATE_SESSION_ID => match as_utf8(payload) {
-            Ok(session) => match ba_supervisor::validate_session_id(session) {
-                Ok(()) => 0,
-                Err(e) => {
-                    set_err(e.to_string());
-                    -1
-                }
-            },
-            Err(e) => {
-                set_err(e);
-                -1
-            }
-        },
-        RT_LIFE_LOCK_RECORD => match read_u32(payload) {
-            Ok(pid) => {
-                set_out_vec(engine_ops::life_lock_record(pid));
-                0
-            }
-            Err(e) => {
-                set_err(e);
-                -1
-            }
-        },
         RT_MARK_WORK => {
             engine_ops::mark_work();
             0
@@ -544,31 +348,22 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
         #[cfg(feature = "farm")]
         41 => crate::farm_engine::remote_run_op(payload),
         #[cfg(feature = "farm")]
-        42 => crate::farm_engine::remote_edit_op(payload),
-        #[cfg(feature = "farm")]
         43 => crate::gpu_probe::gpu_probe_op(payload),
         #[cfg(feature = "farm")]
         44 => crate::farm_engine::verify_exr_op(payload),
         #[cfg(feature = "farm")]
-        45 => crate::service_ops::farm_paths_op(payload),
-        #[cfg(feature = "farm")]
-        46 => crate::service_ops::service_op(payload),
-        #[cfg(feature = "farm")]
-        47 => crate::service_ops::gpu_slot_op(payload),
-        #[cfg(feature = "farm")]
-        48 => crate::service_ops::cli_cloud_rpc_op(payload),
-        #[cfg(feature = "farm")]
-        49 => crate::service_ops::cloud_mock_env_op(payload),
+        RT_CLOUD_MOCK_ENV => crate::service_ops::cloud_mock_env_op(payload),
         #[cfg(not(feature = "farm"))]
-        40..=48 => {
+        40 | 41 | 43 | 44 => {
             set_err("farm feature is not enabled in this build");
             -1
         }
         #[cfg(not(feature = "farm"))]
-        49 => {
+        RT_CLOUD_MOCK_ENV => {
             let _ = payload;
             0
         }
+        RT_ENGINE_TOOLS_MIN..=RT_ENGINE_TOOLS_MAX => crate::engine_tools::dispatch(op, payload),
         other => {
             set_err(format!("unknown runtime op {other}"));
             -1
@@ -578,7 +373,7 @@ pub(crate) fn runtime_dispatch(op: u32, payload: &[u8]) -> i32 {
 
 fn run_process(payload: &[u8]) -> i32 {
     // Input: lp(argv_bsl) + lp(cwd) + lp(env_bsl).
-    // Output (exact PR #554): rc = exit code, TLS out = stdout, TLS err = stderr.
+    // Output: rc = exit code, TLS out = stdout, TLS err = stderr.
     let parsed = (|| -> Result<_, String> {
         let (argv_raw, rest) = read_lp(payload)?;
         let (cwd_raw, rest) = read_lp(rest)?;
@@ -603,8 +398,7 @@ fn run_process(payload: &[u8]) -> i32 {
     if !cwd.is_empty() {
         cmd.current_dir(cwd);
     }
-    let user_set_blood_cache =
-        std::env::var_os("BLOOD_CACHE_DIR").is_some_and(|v| !v.is_empty());
+    let user_set_blood_cache = std::env::var_os("BLOOD_CACHE_DIR").is_some_and(|v| !v.is_empty());
     for (k, v) in env_kv {
         if k == "BLOOD_DB" && v.is_empty() {
             cmd.env_remove(&k);

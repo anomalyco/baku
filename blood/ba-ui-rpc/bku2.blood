@@ -1,0 +1,3762 @@
+namespace ba_ui_rpc
+
+// Pure-Blood BKU2 priority-chunked multiplexed binary session protocol.
+// Port of crates/ba-ui-rpc/src/bku2.rs (zero JSON on the wire; all integers
+// and IEEE-754 floats are packed little-endian; non-finite floats rejected).
+
+pub const BKU2_MAGIC: [u8; 4] = [66u8, 75u8, 85u8, 50u8]
+pub const PROTO_VERSION: u32 = 2u32
+pub const SCHEMA_HASH_STR: str = "BKU2_BSG1_BMOT1_V2_SCHEMA_000001"
+pub const DEFAULT_INLINE_LIMIT: u32 = 32768u32
+pub const DEFAULT_CREDIT_BYTES: u64 = 16777216u64
+pub const INITIAL_CREDIT: u64 = 16777216u64
+pub const REFILL_CREDIT: u64 = 4194304u64
+pub const CHUNK_HEADER_LEN: u64 = 12u64
+pub const BULK_MAX_CHUNK_LEN: u64 = 65536u64
+pub const MAX_NON_BULK_CHUNK_LEN: u64 = 16777216u64
+pub const BKU2_MAX_FRAME_BYTES: u64 = 138412032u64
+pub const BKU2_MAX_COUNT: u64 = 65536u64
+pub const BKU2_MAX_ITEMS: u64 = 262144u64
+pub const MAX_INFLIGHT_STREAMS: u64 = 64u64
+pub const BKU2_MAX_DEPTH: u64 = 32u64
+pub const HEADER_LIMIT: u64 = 4194304u64
+
+pub const CAP_REGION_FD: u32 = 1u32
+pub const CAP_POOL_SLOT: u32 = 2u32
+pub const CAP_BMOT_CHUNKS: u32 = 4u32
+pub const CAP_BSG1_SLABS: u32 = 8u32
+pub const ALL_REMOTE_CAPS: u32 = 12u32
+pub const ALL_LOCAL_CAPS: u32 = 15u32
+
+pub const PRIO_CONTROL: u8 = 100u8
+pub const PRIO_INTERACTIVE: u8 = 80u8
+pub const PRIO_OUTPUT: u8 = 40u8
+pub const PRIO_BULK: u8 = 10u8
+
+pub const CHUNK_FLAG_FIRST: u8 = 1u8
+pub const CHUNK_FLAG_LAST: u8 = 2u8
+pub const CHUNK_FLAG_HAS_SCM_FD: u8 = 4u8
+pub const KNOWN_CHUNK_FLAGS: u8 = 7u8
+
+pub const ENCODING_RAW: u8 = 0u8
+pub const ENCODING_QOI: u8 = 1u8
+pub const RASTER_FMT_RAW_RGBA8: u8 = 0u8
+pub const RASTER_FMT_QOI: u8 = 1u8
+
+pub const POOL_RING_SLOTS: u64 = 3u64
+pub const ACTION_TAG_EXT_INVOKE_SYNTH: u16 = 254u16
+pub const ACTION_TAG_ERROR: u16 = 255u16
+
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    let mut_diff: u64 = a.len() ^ b.len()
+    let max_len = if a.len() > b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < max_len {
+        let x = if i < a.len() { a[i] } else { 0u8 }
+        let y = if i < b.len() { b[i] } else { 0u8 }
+        mut_diff = mut_diff | (x ^ y).to_u64()
+        i = i + 1u64
+    }
+    mut_diff == 0u64
+}
+
+priv struct B2Err {
+    pub msg: str = ""
+}
+
+priv struct B2Enc {
+    pub bytes: Vec<u8> = []
+    pub items: u64 = 0u64
+}
+
+priv struct B2Dec {
+    pub data: [u8] = []
+    pub pos: u64 = 0u64
+    pub items: u64 = 262144u64
+}
+
+priv struct B2BinEnc {
+    pub bytes: Vec<u8> = []
+    pub items: u64 = 0u64
+}
+
+priv struct B2BinDec {
+    pub data: [u8] = []
+    pub pos: u64 = 0u64
+    pub items: u64 = 262144u64
+}
+
+priv fn b2_slice_copy(data: [u8]) -> Vec<u8> {
+    if data.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    let v = Vec.with_capacity<u8>(data.len())
+    v.push_bytes(data)
+    v
+}
+
+priv fn b2_copy_array32(data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = data[i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn b2_new_enc() -> B2Enc {
+    B2Enc { bytes: Vec.new<u8>(), items: 0u64 }
+}
+
+priv fn b2_new_enc_bytes(bytes: Vec<u8>) -> B2Enc {
+    B2Enc { bytes: bytes.clone(), items: 0u64 }
+}
+
+priv fn B2Enc.u8(mut e: B2Enc, v: u8) {
+    e.bytes.push_byte(v)
+}
+
+priv fn B2Enc.bool(mut e: B2Enc, v: bool) {
+    e.u8(if v { 1u8 } else { 0u8 })
+}
+
+priv fn B2Enc.u16(mut e: B2Enc, v: u16) {
+    e.bytes.push_u16_le(v)
+}
+
+priv fn B2Enc.u32(mut e: B2Enc, v: u32) {
+    e.bytes.push_u32_le(v)
+}
+
+priv fn B2Enc.i32(mut e: B2Enc, v: i32) {
+    e.bytes.push_u32_le(v.to_u32())
+}
+
+priv fn B2Enc.u64(mut e: B2Enc, v: u64) {
+    e.bytes.push_u64_le(v)
+}
+
+priv fn B2Enc.f32(mut e: B2Enc, v: f32) fails { B2Err } {
+    if !std.f32.is_finite(v) {
+        fail B2Err { msg: "non-finite f32 in BKU2" }
+    }
+    e.bytes.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn B2Enc.hash(mut e: B2Enc, h: [u8; 32]) {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        e.bytes.push_byte(h[i])
+        i = i + 1u64
+    }
+}
+
+priv fn B2Enc.raw_bytes(mut e: B2Enc, b: [u8]) fails { B2Err } {
+    if b.len() > 4294967295u64 {
+        fail B2Err { msg: "BKU2 bytes overflow" }
+    }
+    e.bytes.push_u32_le(b.len().to_u32())
+    e.bytes.push_bytes(b)
+}
+
+priv fn B2Enc.string(mut e: B2Enc, s: str) fails { B2Err } {
+    e.raw_bytes(std.bytes.of_str(s))?
+}
+
+priv fn B2Enc.count(mut e: B2Enc, n: u64) fails { B2Err } {
+    if n > BKU2_MAX_COUNT {
+        fail B2Err { msg: "BKU2 array count exceeds 65536" }
+    }
+    if n > BKU2_MAX_ITEMS || e.items > BKU2_MAX_ITEMS - n {
+        fail B2Err { msg: "BKU2 aggregate item budget exceeded" }
+    }
+    e.items = e.items + n
+    e.u32(n.to_u32())
+}
+
+priv fn B2Enc.f32_array3(mut e: B2Enc, a: [f32; 3]) fails { B2Err } {
+    let i: u64 = 0u64
+    while i < 3u64 {
+        e.f32(a[i])?
+        i = i + 1u64
+    }
+}
+
+priv fn B2Enc.f32_array4(mut e: B2Enc, a: [f32; 4]) fails { B2Err } {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        e.f32(a[i])?
+        i = i + 1u64
+    }
+}
+
+priv fn B2Enc.f32_array16(mut e: B2Enc, a: [f32; 16]) fails { B2Err } {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        e.f32(a[i])?
+        i = i + 1u64
+    }
+}
+
+priv fn b2_new_dec(data: [u8]) -> B2Dec {
+    B2Dec { data: data, pos: 0u64, items: 262144u64 }
+}
+
+priv fn B2Dec.remaining(d: B2Dec) -> u64 {
+    if d.pos >= d.data.len() { 0u64 } else { d.data.len() - d.pos }
+}
+
+priv fn B2Dec.finish(d: B2Dec) fails { B2Err } {
+    if d.pos != d.data.len() {
+        fail B2Err { msg: "trailing bytes in BKU2 frame" }
+    }
+}
+
+priv fn B2Dec.u8(mut d: B2Dec) -> u8 fails { B2Err } {
+    if d.remaining() < 1u64 {
+        fail B2Err { msg: "truncated BKU2 payload" }
+    }
+    let v = d.data[d.pos]
+    d.pos = d.pos + 1u64
+    v
+}
+
+priv fn B2Dec.bool(mut d: B2Dec) -> bool fails { B2Err } {
+    let b = d.u8()?
+    if b == 0u8 { return false }
+    if b == 1u8 { return true }
+    fail B2Err { msg: "invalid bool byte in BKU2" }
+}
+
+priv fn B2Dec.u16(mut d: B2Dec) -> u16 fails { B2Err } {
+    if d.remaining() < 2u64 {
+        fail B2Err { msg: "truncated BKU2 payload" }
+    }
+    let v = std.bytes.load_u16_le(d.data, d.pos)
+    d.pos = d.pos + 2u64
+    v
+}
+
+priv fn B2Dec.u32(mut d: B2Dec) -> u32 fails { B2Err } {
+    if d.remaining() < 4u64 {
+        fail B2Err { msg: "truncated BKU2 payload" }
+    }
+    let v = std.bytes.load_u32_le(d.data, d.pos)
+    d.pos = d.pos + 4u64
+    v
+}
+
+priv fn B2Dec.i32(mut d: B2Dec) -> i32 fails { B2Err } {
+    if d.remaining() < 4u64 {
+        fail B2Err { msg: "truncated BKU2 payload" }
+    }
+    let v = std.bytes.load_i32_le(d.data, d.pos)
+    d.pos = d.pos + 4u64
+    v
+}
+
+priv fn B2Dec.u64(mut d: B2Dec) -> u64 fails { B2Err } {
+    if d.remaining() < 8u64 {
+        fail B2Err { msg: "truncated BKU2 payload" }
+    }
+    let v = std.bytes.load_u64_le(d.data, d.pos)
+    d.pos = d.pos + 8u64
+    v
+}
+
+priv fn B2Dec.f32(mut d: B2Dec) -> f32 fails { B2Err } {
+    let bits = d.u32()?
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) {
+        fail B2Err { msg: "non-finite f32 in BKU2" }
+    }
+    v
+}
+
+priv fn B2Dec.f32_array3(mut d: B2Dec) -> [f32; 3] fails { B2Err } {
+    let a: [f32; 3] = [0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        a[i] = d.f32()?
+        i = i + 1u64
+    }
+    a
+}
+
+priv fn B2Dec.f32_array4(mut d: B2Dec) -> [f32; 4] fails { B2Err } {
+    let a: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        a[i] = d.f32()?
+        i = i + 1u64
+    }
+    a
+}
+
+priv fn B2Dec.f32_array16(mut d: B2Dec) -> [f32; 16] fails { B2Err } {
+    let a: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        a[i] = d.f32()?
+        i = i + 1u64
+    }
+    a
+}
+
+priv fn B2Dec.take_vec(mut d: B2Dec, n: u64) -> Vec<u8> fails { B2Err } {
+    if n > d.remaining() {
+        fail B2Err { msg: "truncated BKU2 payload" }
+    }
+    let start = d.pos
+    let end = start + n
+    d.pos = end
+    b2_slice_copy(d.data[start..end])
+}
+
+priv fn B2Dec.bytes(mut d: B2Dec) -> Vec<u8> fails { B2Err } {
+    let n = d.u32()?.to_u64()
+    d.take_vec(n)?
+}
+
+priv fn B2Dec.string(mut d: B2Dec) -> str fails { B2Err } {
+    let n = d.u32()?.to_u64()
+    if n > d.remaining() {
+        fail B2Err { msg: "truncated BKU2 payload" }
+    }
+    let start = d.pos
+    let end = start + n
+    d.pos = end
+    let s = try {
+        std.text.from_utf8_slice(d.data[start..end])?
+    } catch {
+        std.Malformed { .. } => fail B2Err { msg: "invalid UTF-8 in BKU2 str" },
+    }
+    s
+}
+
+priv fn B2Dec.hash(mut d: B2Dec) -> [u8; 32] fails { B2Err } {
+    let raw = d.take_vec(32u64)?
+    b2_copy_array32(raw.view_of())
+}
+
+priv fn B2Dec.count(mut d: B2Dec) -> u64 fails { B2Err } {
+    let n = d.u32()?.to_u64()
+    if n > BKU2_MAX_COUNT || n > d.remaining() {
+        fail B2Err { msg: "BKU2 count out of bounds" }
+    }
+    if n > d.items {
+        fail B2Err { msg: "BKU2 aggregate item budget exceeded" }
+    }
+    d.items = d.items - n
+    n
+}
+
+priv fn B2Dec.option_tag(mut d: B2Dec) -> u8 fails { B2Err } {
+    let t = d.u8()?
+    if t == 0u8 || t == 1u8 { return t }
+    fail B2Err { msg: "invalid Option tag in BKU2" }
+}
+
+// --- Binary body helpers (BKU1 0x83/0x8d bodies embedded in BKU2) ---
+
+priv fn b2_bin_bad() -> B2Err {
+    B2Err { msg: "invalid baku.bin-rpc/1 frame" }
+}
+
+priv fn b2_new_bin_enc() -> B2BinEnc {
+    B2BinEnc { bytes: Vec.new<u8>(), items: 0u64 }
+}
+
+priv fn b2_bin_put_check(e: B2BinEnc) fails { B2Err } {
+    if e.bytes.len() > HEADER_LIMIT {
+        fail b2_bin_bad()
+    }
+}
+
+priv fn B2BinEnc.u8(mut e: B2BinEnc, v: u8) fails { B2Err } {
+    e.bytes.push_byte(v)
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.bool(mut e: B2BinEnc, v: bool) fails { B2Err } {
+    e.u8(if v { 1u8 } else { 0u8 })?
+}
+
+priv fn B2BinEnc.u16(mut e: B2BinEnc, v: u16) fails { B2Err } {
+    e.bytes.push_u16_le(v)
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.u32(mut e: B2BinEnc, v: u32) fails { B2Err } {
+    e.bytes.push_u32_le(v)
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.i32(mut e: B2BinEnc, v: i32) fails { B2Err } {
+    e.bytes.push_u32_le(v.to_u32())
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.u64(mut e: B2BinEnc, v: u64) fails { B2Err } {
+    e.bytes.push_u64_le(v)
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.i64(mut e: B2BinEnc, v: i64) fails { B2Err } {
+    e.bytes.push_u64_le(v.to_u64())
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.f32(mut e: B2BinEnc, v: f32) fails { B2Err } {
+    if !std.f32.is_finite(v) {
+        fail b2_bin_bad()
+    }
+    e.bytes.push_u32_le(std.f32.to_bits(v))
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.f64(mut e: B2BinEnc, v: f64) fails { B2Err } {
+    if !std.f64.is_finite(v) {
+        fail b2_bin_bad()
+    }
+    e.bytes.push_u64_le(std.f64.to_bits(v))
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.hash(mut e: B2BinEnc, h: [u8; 32]) fails { B2Err } {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        e.bytes.push_byte(h[i])
+        i = i + 1u64
+    }
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.pelled(mut e: B2BinEnc, b: [u8]) fails { B2Err } {
+    if b.len() > HEADER_LIMIT {
+        fail b2_bin_bad()
+    }
+    e.u32(b.len().to_u32())?
+    e.bytes.push_bytes(b)
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.string(mut e: B2BinEnc, s: str) fails { B2Err } {
+    e.pelled(std.bytes.of_str(s))?
+}
+
+priv fn B2BinEnc.count(mut e: B2BinEnc, n: u64) fails { B2Err } {
+    if n > BKU2_MAX_COUNT {
+        fail b2_bin_bad()
+    }
+    if n > BKU2_MAX_ITEMS || e.items > BKU2_MAX_ITEMS - n {
+        fail b2_bin_bad()
+    }
+    e.items = e.items + n
+    e.u32(n.to_u32())?
+}
+
+priv fn B2BinEnc.f32_array(mut e: B2BinEnc, a: [f32; 16]) fails { B2Err } {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if !std.f32.is_finite(a[i]) {
+            fail b2_bin_bad()
+        }
+        e.bytes.push_u32_le(std.f32.to_bits(a[i]))
+        i = i + 1u64
+    }
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.f32_array3(mut e: B2BinEnc, a: [f32; 3]) fails { B2Err } {
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if !std.f32.is_finite(a[i]) {
+            fail b2_bin_bad()
+        }
+        e.bytes.push_u32_le(std.f32.to_bits(a[i]))
+        i = i + 1u64
+    }
+    b2_bin_put_check(e)?
+}
+
+priv fn B2BinEnc.f32_array4(mut e: B2BinEnc, a: [f32; 4]) fails { B2Err } {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if !std.f32.is_finite(a[i]) {
+            fail b2_bin_bad()
+        }
+        e.bytes.push_u32_le(std.f32.to_bits(a[i]))
+        i = i + 1u64
+    }
+    b2_bin_put_check(e)?
+}
+
+priv fn b2_new_bin_dec(data: [u8]) -> B2BinDec {
+    B2BinDec { data: data, pos: 0u64, items: 262144u64 }
+}
+
+priv fn B2BinDec.remaining(d: B2BinDec) -> u64 {
+    if d.pos >= d.data.len() { 0u64 } else { d.data.len() - d.pos }
+}
+
+priv fn B2BinDec.take_raw(mut d: B2BinDec, n: u64) -> [u8] fails { B2Err } {
+    if n > d.remaining() {
+        fail b2_bin_bad()
+    }
+    let start = d.pos
+    d.pos = start + n
+    d.data[start..start + n]
+}
+
+priv fn B2BinDec.u8(mut d: B2BinDec) -> u8 fails { B2Err } {
+    let raw = d.take_raw(1u64)?
+    raw[0]
+}
+
+priv fn B2BinDec.bool(mut d: B2BinDec) -> bool fails { B2Err } {
+    let b = d.u8()?
+    if b == 0u8 { return false }
+    if b == 1u8 { return true }
+    fail b2_bin_bad()
+}
+
+priv fn B2BinDec.u32(mut d: B2BinDec) -> u32 fails { B2Err } {
+    let raw = d.take_raw(4u64)?
+    std.bytes.load_u32_le(raw, 0u64)
+}
+
+priv fn B2BinDec.i32(mut d: B2BinDec) -> i32 fails { B2Err } {
+    let raw = d.take_raw(4u64)?
+    std.bytes.load_i32_le(raw, 0u64)
+}
+
+priv fn B2BinDec.u64(mut d: B2BinDec) -> u64 fails { B2Err } {
+    let raw = d.take_raw(8u64)?
+    std.bytes.load_u64_le(raw, 0u64)
+}
+
+priv fn B2BinDec.i64(mut d: B2BinDec) -> i64 fails { B2Err } {
+    let raw = d.take_raw(8u64)?
+    std.bytes.load_i64_le(raw, 0u64)
+}
+
+priv fn B2BinDec.f32(mut d: B2BinDec) -> f32 fails { B2Err } {
+    let bits = d.u32()?
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) {
+        fail b2_bin_bad()
+    }
+    v
+}
+
+priv fn B2BinDec.f64(mut d: B2BinDec) -> f64 fails { B2Err } {
+    let bits = d.u64()?
+    let v = std.f64.from_bits(bits)
+    if !std.f64.is_finite(v) {
+        fail b2_bin_bad()
+    }
+    v
+}
+
+priv fn B2BinDec.hash(mut d: B2BinDec) -> [u8; 32] fails { B2Err } {
+    let raw = d.take_raw(32u64)?
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = raw[i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn B2BinDec.pelled(mut d: B2BinDec) -> Vec<u8> fails { B2Err } {
+    let n = d.u32()?.to_u64()
+    if n > d.remaining() {
+        fail b2_bin_bad()
+    }
+    let start = d.pos
+    d.pos = start + n
+    b2_slice_copy(d.data[start..start + n])
+}
+
+priv fn B2BinDec.string(mut d: B2BinDec) -> str fails { B2Err } {
+    let raw = d.pelled()?
+    let s = try {
+        std.Vec.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => fail b2_bin_bad(),
+    }
+    s
+}
+
+priv fn B2BinDec.count(mut d: B2BinDec) -> u64 fails { B2Err } {
+    let n = d.u32()?.to_u64()
+    if n > BKU2_MAX_COUNT || n > d.remaining() {
+        fail b2_bin_bad()
+    }
+    if n > d.items {
+        fail b2_bin_bad()
+    }
+    d.items = d.items - n
+    n
+}
+
+priv fn B2BinDec.f32_array(mut d: B2BinDec) -> [f32; 16] fails { B2Err } {
+    let a: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        a[i] = d.f32()?
+        i = i + 1u64
+    }
+    a
+}
+
+priv fn B2BinDec.f32_array3(mut d: B2BinDec) -> [f32; 3] fails { B2Err } {
+    let a: [f32; 3] = [0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        a[i] = d.f32()?
+        i = i + 1u64
+    }
+    a
+}
+
+priv fn B2BinDec.f32_array4(mut d: B2BinDec) -> [f32; 4] fails { B2Err } {
+    let a: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        a[i] = d.f32()?
+        i = i + 1u64
+    }
+    a
+}
+
+// --- Enums ---
+
+@derive(Copy, std.Eq)
+pub enum FrameKind {
+    Hello
+    Control
+    State
+    GetBlobs
+    BlobData
+    Ephemeral
+    Action
+    Reply
+}
+
+pub fn FrameKind.as_u8(k: FrameKind) -> u8 {
+    match k {
+        .Hello => 1u8
+        .Control => 2u8
+        .State => 3u8
+        .GetBlobs => 4u8
+        .BlobData => 5u8
+        .Ephemeral => 6u8
+        .Action => 7u8
+        .Reply => 8u8
+    }
+}
+
+pub fn FrameKind.from_u8(raw: u8) -> Option<FrameKind> {
+    if raw == 1u8 { return .Some(.Hello) }
+    if raw == 2u8 { return .Some(.Control) }
+    if raw == 3u8 { return .Some(.State) }
+    if raw == 4u8 { return .Some(.GetBlobs) }
+    if raw == 5u8 { return .Some(.BlobData) }
+    if raw == 6u8 { return .Some(.Ephemeral) }
+    if raw == 7u8 { return .Some(.Action) }
+    if raw == 8u8 { return .Some(.Reply) }
+    .None
+}
+
+@derive(Copy, std.Eq)
+pub enum Lane {
+    Control
+    Interactive
+    Output
+    Bulk
+}
+
+pub fn Lane.as_u8(l: Lane) -> u8 {
+    match l {
+        .Control => 0u8
+        .Interactive => 1u8
+        .Output => 2u8
+        .Bulk => 3u8
+    }
+}
+
+pub fn Lane.from_u8(raw: u8) -> Option<Lane> {
+    if raw == 0u8 { return .Some(.Control) }
+    if raw == 1u8 { return .Some(.Interactive) }
+    if raw == 2u8 { return .Some(.Output) }
+    if raw == 3u8 { return .Some(.Bulk) }
+    .None
+}
+
+pub fn lane_for_prio(prio: u8) -> Lane {
+    if prio >= PRIO_CONTROL { return .Control }
+    if prio >= PRIO_INTERACTIVE { return .Interactive }
+    if prio >= PRIO_OUTPUT { return .Output }
+    .Bulk
+}
+
+pub fn prio_for_lane(lane: Lane) -> u8 {
+    match lane {
+        .Control => PRIO_CONTROL
+        .Interactive => PRIO_INTERACTIVE
+        .Output => PRIO_OUTPUT
+        .Bulk => PRIO_BULK
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum Topic {
+    Scene
+    StudioPanel
+    StudioOverlay
+    AnimTimeline
+    CyclesLive
+    FarmWatch
+    EditSession
+    Logs
+    ExtState
+}
+
+pub fn Topic.as_u8(t: Topic) -> u8 {
+    match t {
+        .Scene => 1u8
+        .StudioPanel => 2u8
+        .StudioOverlay => 3u8
+        .AnimTimeline => 4u8
+        .CyclesLive => 5u8
+        .FarmWatch => 6u8
+        .EditSession => 7u8
+        .Logs => 8u8
+        .ExtState => 9u8
+    }
+}
+
+pub fn Topic.from_u8(raw: u8) -> Option<Topic> {
+    if raw == 1u8 { return .Some(.Scene) }
+    if raw == 2u8 { return .Some(.StudioPanel) }
+    if raw == 3u8 { return .Some(.StudioOverlay) }
+    if raw == 4u8 { return .Some(.AnimTimeline) }
+    if raw == 5u8 { return .Some(.CyclesLive) }
+    if raw == 6u8 { return .Some(.FarmWatch) }
+    if raw == 7u8 { return .Some(.EditSession) }
+    if raw == 8u8 { return .Some(.Logs) }
+    if raw == 9u8 { return .Some(.ExtState) }
+    .None
+}
+
+@derive(Copy, std.Eq)
+pub enum ActorRole {
+    Animator
+    Agent
+    System
+}
+
+pub fn ActorRole.as_u8(r: ActorRole) -> u8 {
+    match r {
+        .Animator => 0u8
+        .Agent => 1u8
+        .System => 2u8
+    }
+}
+
+pub fn ActorRole.from_u8(raw: u8) -> Option<ActorRole> {
+    if raw == 0u8 { return .Some(.Animator) }
+    if raw == 1u8 { return .Some(.Agent) }
+    if raw == 2u8 { return .Some(.System) }
+    .None
+}
+
+@derive(Copy, std.Eq)
+pub enum BlobKind {
+    BsgPositions
+    BsgNormals
+    BsgIndices
+    BsgUv
+    BsgSkin
+    BsgEdgeMask
+    BmotChunk96
+    MeshPack
+    Texture
+    MediaRange
+}
+
+pub fn BlobKind.as_u8(k: BlobKind) -> u8 {
+    match k {
+        .BsgPositions => 1u8
+        .BsgNormals => 2u8
+        .BsgIndices => 3u8
+        .BsgUv => 4u8
+        .BsgSkin => 5u8
+        .BsgEdgeMask => 6u8
+        .BmotChunk96 => 7u8
+        .MeshPack => 8u8
+        .Texture => 9u8
+        .MediaRange => 10u8
+    }
+}
+
+pub fn BlobKind.from_u8(raw: u8) -> Option<BlobKind> {
+    if raw == 1u8 { return .Some(.BsgPositions) }
+    if raw == 2u8 { return .Some(.BsgNormals) }
+    if raw == 3u8 { return .Some(.BsgIndices) }
+    if raw == 4u8 { return .Some(.BsgUv) }
+    if raw == 5u8 { return .Some(.BsgSkin) }
+    if raw == 6u8 { return .Some(.BsgEdgeMask) }
+    if raw == 7u8 { return .Some(.BmotChunk96) }
+    if raw == 8u8 { return .Some(.MeshPack) }
+    if raw == 9u8 { return .Some(.Texture) }
+    if raw == 10u8 { return .Some(.MediaRange) }
+    .None
+}
+
+@derive(Copy, std.Eq)
+pub enum EphemeralKind {
+    LiveBonePose
+    CyclesProgressive
+    FarmWatchDelta
+    LogTail
+    ExtState
+    ExtOverlay
+}
+
+pub fn EphemeralKind.as_u8(k: EphemeralKind) -> u8 {
+    match k {
+        .LiveBonePose => 1u8
+        .CyclesProgressive => 2u8
+        .FarmWatchDelta => 3u8
+        .LogTail => 4u8
+        .ExtState => 5u8
+        .ExtOverlay => 6u8
+    }
+}
+
+pub fn EphemeralKind.from_u8(raw: u8) -> Option<EphemeralKind> {
+    if raw == 1u8 { return .Some(.LiveBonePose) }
+    if raw == 2u8 { return .Some(.CyclesProgressive) }
+    if raw == 3u8 { return .Some(.FarmWatchDelta) }
+    if raw == 4u8 { return .Some(.LogTail) }
+    if raw == 5u8 { return .Some(.ExtState) }
+    if raw == 6u8 { return .Some(.ExtOverlay) }
+    .None
+}
+
+@derive(Copy, std.Eq)
+pub enum ActionOp {
+    SetFrame
+    ExtList
+    ExtPanel
+    ExtOverlay
+    ExtInvoke
+    DragHandle
+    ClipSelect
+    AnimKeysList
+    AnimKeysEdit
+    SceneLint
+    CyclesPreview
+    PerfDump
+    SessionList
+    ExtStateGet
+    ExtStateSet
+    ExtOpCall
+    ExtPanelV2
+    ExtOverlayV2
+    ExtV2List
+}
+
+pub fn ActionOp.as_u16(op: ActionOp) -> u16 {
+    match op {
+        .SetFrame => 1u16
+        .ExtList => 2u16
+        .ExtPanel => 3u16
+        .ExtOverlay => 4u16
+        .ExtInvoke => 5u16
+        .DragHandle => 6u16
+        .ClipSelect => 7u16
+        .AnimKeysList => 8u16
+        .AnimKeysEdit => 9u16
+        .SceneLint => 10u16
+        .CyclesPreview => 11u16
+        .PerfDump => 12u16
+        .SessionList => 13u16
+        .ExtStateGet => 14u16
+        .ExtStateSet => 15u16
+        .ExtOpCall => 16u16
+        .ExtPanelV2 => 17u16
+        .ExtOverlayV2 => 18u16
+        .ExtV2List => 19u16
+    }
+}
+
+pub fn ActionOp.from_u16(raw: u16) -> Option<ActionOp> {
+    if raw == 1u16 { return .Some(.SetFrame) }
+    if raw == 2u16 { return .Some(.ExtList) }
+    if raw == 3u16 { return .Some(.ExtPanel) }
+    if raw == 4u16 { return .Some(.ExtOverlay) }
+    if raw == 5u16 { return .Some(.ExtInvoke) }
+    if raw == 6u16 { return .Some(.DragHandle) }
+    if raw == 7u16 { return .Some(.ClipSelect) }
+    if raw == 8u16 { return .Some(.AnimKeysList) }
+    if raw == 9u16 { return .Some(.AnimKeysEdit) }
+    if raw == 10u16 { return .Some(.SceneLint) }
+    if raw == 11u16 { return .Some(.CyclesPreview) }
+    if raw == 12u16 { return .Some(.PerfDump) }
+    if raw == 13u16 { return .Some(.SessionList) }
+    if raw == 14u16 { return .Some(.ExtStateGet) }
+    if raw == 15u16 { return .Some(.ExtStateSet) }
+    if raw == 16u16 { return .Some(.ExtOpCall) }
+    if raw == 17u16 { return .Some(.ExtPanelV2) }
+    if raw == 18u16 { return .Some(.ExtOverlayV2) }
+    if raw == 19u16 { return .Some(.ExtV2List) }
+    .None
+}
+
+pub fn ActionOp.requires_control(op: ActionOp) -> bool {
+    match op {
+        .SetFrame | .ExtInvoke | .DragHandle | .ClipSelect | .AnimKeysEdit | .ExtStateSet | .ExtOpCall => true
+        _ => false
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum ReplyStatus {
+    Ok
+    Err
+    Cancelled
+    Superseded
+}
+
+pub fn ReplyStatus.as_u8(s: ReplyStatus) -> u8 {
+    match s {
+        .Ok => 0u8
+        .Err => 1u8
+        .Cancelled => 2u8
+        .Superseded => 3u8
+    }
+}
+
+pub fn ReplyStatus.from_u8(raw: u8) -> Option<ReplyStatus> {
+    if raw == 0u8 { return .Some(.Ok) }
+    if raw == 1u8 { return .Some(.Err) }
+    if raw == 2u8 { return .Some(.Cancelled) }
+    if raw == 3u8 { return .Some(.Superseded) }
+    .None
+}
+
+// --- Wire structs ---
+
+@derive(Copy, std.Eq)
+pub struct ChunkHeader {
+    pub frame_kind: FrameKind = .Hello
+    pub prio: u8 = 0u8
+    pub chunk_flags: u8 = 0u8
+    pub lane: Lane = .Control
+    pub stream_id: u32 = 0u32
+    pub chunk_len: u32 = 0u32
+}
+
+pub fn ChunkHeader.is_first(h: ChunkHeader) -> bool {
+    (h.chunk_flags & CHUNK_FLAG_FIRST) != 0u8
+}
+
+pub fn ChunkHeader.is_last(h: ChunkHeader) -> bool {
+    (h.chunk_flags & CHUNK_FLAG_LAST) != 0u8
+}
+
+pub fn ChunkHeader.has_scm_fd(h: ChunkHeader) -> bool {
+    (h.chunk_flags & CHUNK_FLAG_HAS_SCM_FD) != 0u8
+}
+
+priv fn b2_chunk_header_to_bytes(h: ChunkHeader) -> Vec<u8> fails { B2Err } {
+    if (h.chunk_flags & (255u8 ^ KNOWN_CHUNK_FLAGS)) != 0u8 {
+        fail B2Err { msg: "unknown BKU2 chunk_flags" }
+    }
+    if h.lane == .Bulk {
+        if h.chunk_len.to_u64() > BULK_MAX_CHUNK_LEN {
+            fail B2Err { msg: "Bulk chunk exceeds 65536 bytes" }
+        }
+    } else {
+        if h.chunk_len.to_u64() > MAX_NON_BULK_CHUNK_LEN {
+            fail B2Err { msg: "chunk_len exceeds non-bulk limit" }
+        }
+    }
+    let e = b2_new_enc()
+    e.u8(h.frame_kind.as_u8())
+    e.u8(h.prio)
+    e.u8(h.chunk_flags)
+    e.u8(h.lane.as_u8())
+    e.u32(h.stream_id)
+    e.u32(h.chunk_len)
+    e.bytes
+}
+
+pub fn ChunkHeader.to_bytes(h: ChunkHeader) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(b2_chunk_header_to_bytes(h)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+priv fn b2_chunk_header_from_bytes(raw: [u8]) -> ChunkHeader fails { B2Err } {
+    if raw.len() < CHUNK_HEADER_LEN {
+        fail B2Err { msg: "truncated BKU2 payload" }
+    }
+    let fk = match FrameKind.from_u8(raw[0]) {
+        .Some(k) => k,
+        .None => fail B2Err { msg: "unknown BKU2 frame_kind" },
+    }
+    let flags = raw[2]
+    if (flags & (255u8 ^ KNOWN_CHUNK_FLAGS)) != 0u8 {
+        fail B2Err { msg: "unknown BKU2 chunk_flags" }
+    }
+    let lane = match Lane.from_u8(raw[3]) {
+        .Some(l) => l,
+        .None => fail B2Err { msg: "unknown BKU2 lane" },
+    }
+    let stream_id = std.bytes.load_u32_le(raw, 4u64)
+    let chunk_len = std.bytes.load_u32_le(raw, 8u64)
+    if lane == .Bulk {
+        if chunk_len.to_u64() > BULK_MAX_CHUNK_LEN {
+            fail B2Err { msg: "Bulk chunk exceeds 65536 bytes" }
+        }
+    } else {
+        if chunk_len.to_u64() > MAX_NON_BULK_CHUNK_LEN {
+            fail B2Err { msg: "chunk_len exceeds non-bulk limit" }
+        }
+    }
+    ChunkHeader {
+        frame_kind: fk,
+        prio: raw[1],
+        chunk_flags: flags,
+        lane: lane,
+        stream_id: stream_id,
+        chunk_len: chunk_len,
+    }
+}
+
+pub fn ChunkHeader.from_bytes(raw: [u8]) -> Result<ChunkHeader, str> {
+    try {
+        .Ok(b2_chunk_header_from_bytes(raw)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+@derive(std.Eq)
+pub struct Hello {
+    pub proto: u32 = 0u32
+    pub schema_hash: [u8; 32] = [0u8; 32]
+    pub caps: u32 = 0u32
+    pub inline_limit: u32 = 0u32
+    pub credit_bytes: u64 = 0u64
+    pub auth_cap: Vec<u8> = []
+}
+
+pub fn Hello.new(caps: u32, auth_cap: Vec<u8>) -> Hello {
+    Hello {
+        proto: PROTO_VERSION,
+        schema_hash: b2_schema_hash(),
+        caps: caps,
+        inline_limit: DEFAULT_INLINE_LIMIT,
+        credit_bytes: DEFAULT_CREDIT_BYTES,
+        auth_cap: auth_cap.clone(),
+    }
+}
+
+priv fn b2_schema_hash() -> [u8; 32] {
+    let raw = std.bytes.of_str(SCHEMA_HASH_STR)
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = raw[i]
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn Hello.validate_version_and_schema(h: Hello) -> Result<(), str> {
+    if h.proto != PROTO_VERSION {
+        return .Err("unsupported BKU2 proto version")
+    }
+    let want = b2_schema_hash()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if h.schema_hash[i] != want[i] {
+            return .Err("BKU2 schema_hash mismatch")
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+@derive(std.Eq)
+pub enum Bku2Control {
+    Subscribe { topic: Topic, subject: str, max_hz: u16, base_rev: u64 }
+    Unsubscribe { topic: Topic, subject: str }
+    Cancel { req_id: u64 }
+    Release { pool: u32, slot: u16, generation: u32 }
+    Credit { bytes: u64 }
+}
+
+@derive(std.Eq)
+pub struct BlobRef {
+    pub hash: [u8; 32] = [0u8; 32]
+    pub kind: BlobKind = .BsgPositions
+    pub len: u64 = 0u64
+    pub prio: u8 = 0u8
+}
+
+@derive(std.Eq)
+pub struct InlineBlob {
+    pub hash: [u8; 32] = [0u8; 32]
+    pub kind: BlobKind = .BsgPositions
+    pub data: Vec<u8> = []
+}
+
+@derive(std.Eq)
+pub struct StateFrame {
+    pub topic: Topic = .Scene
+    pub rev: u64 = 0u64
+    pub base_rev: u64 = 0u64
+    pub acked_seq: u64 = 0u64
+    pub trace_id: u64 = 0u64
+    pub actor_role: ActorRole = .Animator
+    pub superseded: u8 = 0u8
+    pub body: Vec<u8> = []
+    pub refs: Vec<BlobRef> = []
+    pub inline: Vec<InlineBlob> = []
+}
+
+@derive(std.Eq)
+pub struct BlobSliceReq {
+    pub hash: [u8; 32] = [0u8; 32]
+    pub offset: u64 = 0u64
+    pub len: u64 = 0u64
+}
+
+@derive(std.Eq)
+pub struct GetBlobs {
+    pub req_id: u64 = 0u64
+    pub prio: u8 = 0u8
+    pub items: Vec<BlobSliceReq> = []
+}
+
+@derive(std.Eq)
+pub enum BlobPayload {
+    Inline { data: Vec<u8> }
+    RegionFd { map_len: u64, slice_offset: u64, slice_len: u64 }
+    Missing
+}
+
+@derive(std.Eq)
+pub struct BlobData {
+    pub req_id: u64 = 0u64
+    pub hash: [u8; 32] = [0u8; 32]
+    pub offset: u64 = 0u64
+    pub total_len: u64 = 0u64
+    pub encoding: u8 = 0u8
+    pub payload: BlobPayload = .Missing
+}
+
+@derive(std.Eq)
+pub enum EphemeralPayload {
+    Inline { data: Vec<u8> }
+    PoolSlot { pool: u32, slot: u16, generation: u32, byte_len: u32 }
+}
+
+@derive(std.Eq)
+pub struct Ephemeral {
+    pub topic: Topic = .Scene
+    pub key: u32 = 0u32
+    pub seq: u64 = 0u64
+    pub acked_seq: u64 = 0u64
+    pub trace_id: u64 = 0u64
+    pub kind: EphemeralKind = .LiveBonePose
+    pub meta: Vec<u8> = []
+    pub payload: EphemeralPayload = .Inline { data: [] }
+}
+
+@derive(std.Eq)
+pub struct CyclesProgressiveMeta {
+    pub spp: u16 = 0u16
+    pub max_spp: u16 = 0u16
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub format: u8 = 0u8
+}
+
+pub fn CyclesProgressiveMeta.to_bytes(m: CyclesProgressiveMeta) -> Vec<u8> {
+    let e = b2_new_enc()
+    e.u16(m.spp)
+    e.u16(m.max_spp)
+    e.u32(m.width)
+    e.u32(m.height)
+    e.u8(m.format)
+    e.bytes
+}
+
+pub fn CyclesProgressiveMeta.from_bytes(bytes: [u8]) -> Result<CyclesProgressiveMeta, str> {
+    if bytes.len() != 13u64 {
+        return .Err("CyclesProgressiveMeta must be 13 bytes")
+    }
+    let format = bytes[12]
+    if format > RASTER_FMT_QOI {
+        return .Err("unsupported CyclesProgressive format")
+    }
+    .Ok(CyclesProgressiveMeta {
+        spp: std.bytes.load_u16_le(bytes, 0u64),
+        max_spp: std.bytes.load_u16_le(bytes, 2u64),
+        width: std.bytes.load_u32_le(bytes, 4u64),
+        height: std.bytes.load_u32_le(bytes, 8u64),
+        format: format,
+    })
+}
+
+@derive(std.Eq)
+pub struct LiveBonePoseMeta {
+    pub frame: i32 = 0i32
+    pub bone_count: u16 = 0u16
+    pub solve_us: u32 = 0u32
+}
+
+pub fn LiveBonePoseMeta.to_bytes(m: LiveBonePoseMeta) -> Vec<u8> {
+    let e = b2_new_enc()
+    e.i32(m.frame)
+    e.u16(m.bone_count)
+    e.u32(m.solve_us)
+    e.bytes
+}
+
+pub fn LiveBonePoseMeta.from_bytes(bytes: [u8]) -> Result<LiveBonePoseMeta, str> {
+    if bytes.len() != 10u64 {
+        return .Err("LiveBonePoseMeta must be 10 bytes")
+    }
+    .Ok(LiveBonePoseMeta {
+        frame: std.bytes.load_i32_le(bytes, 0u64),
+        bone_count: std.bytes.load_u16_le(bytes, 4u64),
+        solve_us: std.bytes.load_u32_le(bytes, 6u64),
+    })
+}
+
+@derive(std.Eq)
+pub struct LiveBonePoseData {
+    pub rig_world: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub bone_palette: Vec<[f32; 16]> = []
+    pub overlay_bytes: Vec<u8> = []
+}
+
+priv fn b2_live_pose_encode(d: LiveBonePoseData, bone_count: u16) -> Vec<u8> fails { B2Err } {
+    let expected_len = bone_count.to_u64() + 1u64
+    if d.bone_palette.len() != expected_len {
+        fail B2Err { msg: "LiveBonePoseData bone_palette length must equal bone_count + 1" }
+    }
+    let e = B2Enc { bytes: Vec.with_capacity<u8>(64u64 + expected_len * 64u64 + 4u64 + d.overlay_bytes.len()), items: 0u64 }
+    e.f32_array16(d.rig_world)?
+    let i: u64 = 0u64
+    while i < d.bone_palette.len() {
+        e.f32_array16(d.bone_palette[i])?
+        i = i + 1u64
+    }
+    e.raw_bytes(d.overlay_bytes)?
+    e.bytes
+}
+
+pub fn LiveBonePoseData.encode(d: LiveBonePoseData, bone_count: u16) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(b2_live_pose_encode(d, bone_count)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+priv fn b2_live_pose_decode(bytes: [u8], bone_count: u16) -> LiveBonePoseData fails { B2Err } {
+    let expected_len = bone_count.to_u64() + 1u64
+    let d = b2_new_dec(bytes)
+    let rig_world = d.f32_array16()?
+    let bone_palette: Vec<[f32; 16]> = Vec.with_capacity<[f32; 16]>(expected_len)
+    let i: u64 = 0u64
+    while i < expected_len {
+        bone_palette.push(d.f32_array16()?)
+        i = i + 1u64
+    }
+    let overlay_bytes = d.bytes()?
+    d.finish()?
+    LiveBonePoseData { rig_world: rig_world, bone_palette: bone_palette, overlay_bytes: overlay_bytes }
+}
+
+pub fn LiveBonePoseData.decode(bytes: [u8], bone_count: u16) -> Result<LiveBonePoseData, str> {
+    try {
+        .Ok(b2_live_pose_decode(bytes, bone_count)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+@derive(std.Eq)
+pub struct Action {
+    pub seq: u64 = 0u64
+    pub trace_id: u64 = 0u64
+    pub topic: Topic = .Scene
+    pub coalesce_key: u32 = 0u32
+    pub idempotency_key: Option<[u8; 16]> = .None
+    pub op: u16 = 0u16
+    pub args: Vec<u8> = []
+}
+
+@derive(std.Eq)
+pub struct Reply {
+    pub seq: u64 = 0u64
+    pub trace_id: u64 = 0u64
+    pub rev: u64 = 0u64
+    pub status: ReplyStatus = .Ok
+    pub error: Option<(str, str)> = .None
+    pub value: Option<Vec<u8>> = .None
+}
+
+pub fn Reply.ok(seq: u64, trace_id: u64, rev: u64, value: Option<Vec<u8>>) -> Reply {
+    Reply {
+        seq: seq,
+        trace_id: trace_id,
+        rev: rev,
+        status: .Ok,
+        error: .None,
+        value: value.clone(),
+    }
+}
+
+pub fn Reply.err(seq: u64, trace_id: u64, rev: u64, code: str, message: str) -> Reply {
+    Reply {
+        seq: seq,
+        trace_id: trace_id,
+        rev: rev,
+        status: .Err,
+        error: .Some((code.clone(), message.clone())),
+        value: .None,
+    }
+}
+
+pub fn Reply.cancelled(seq: u64, trace_id: u64, rev: u64) -> Reply {
+    Reply { seq: seq, trace_id: trace_id, rev: rev, status: .Cancelled, error: .None, value: .None }
+}
+
+pub fn Reply.superseded(seq: u64, trace_id: u64, rev: u64) -> Reply {
+    Reply { seq: seq, trace_id: trace_id, rev: rev, status: .Superseded, error: .None, value: .None }
+}
+
+@derive(Copy, std.Eq)
+pub enum Encoding {
+    Raw
+    Qoi
+}
+
+pub fn Encoding.as_u8(e: Encoding) -> u8 {
+    match e {
+        .Raw => 0u8
+        .Qoi => 1u8
+    }
+}
+
+pub fn Encoding.from_u8(raw: u8) -> Option<Encoding> {
+    if raw == 0u8 { return .Some(.Raw) }
+    if raw == 1u8 { return .Some(.Qoi) }
+    .None
+}
+
+// --- Binary body records for Scene / AnimTimeline ---
+
+@derive(std.Eq)
+pub struct Bku2Camera {
+    pub name: u32 = 0u32
+    pub matrix_world: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub lens_mm: f32 = 0.0
+    pub sensor_width_mm: f32 = 0.0
+    pub ortho_scale: f32 = 0.0
+    pub clip_start: f32 = 0.0
+    pub clip_end: f32 = 0.0
+    pub flags: u8 = 0u8
+}
+
+@derive(std.Eq)
+pub struct Bku2Entity {
+    pub name: u32 = 0u32
+    pub kind: u8 = 0u8
+    pub parent: u32 = 0u32
+    pub collections: Vec<u32> = []
+}
+
+@derive(std.Eq)
+pub struct Bku2Object {
+    pub name: u32 = 0u32
+    pub matrix: Option<[f32; 16]> = .None
+    pub hash: Option<[u8; 32]> = .None
+    pub color: Option<[f32; 4]> = .None
+    pub visible: bool = false
+    pub polygons: Option<u32> = .None
+}
+
+@derive(std.Eq)
+pub struct Bku2Delta {
+    pub revision: u64 = 0u64
+    pub frame: i32 = 0i32
+    pub start: i32 = 0i32
+    pub end: i32 = 0i32
+    pub fps: f32 = 0.0
+    pub sections: u32 = 0u32
+    pub strings: Vec<str> = []
+    pub camera: Option<Bku2Camera> = .None
+    pub cameras: Vec<Bku2Camera> = []
+    pub objects: Vec<Bku2Object> = []
+    pub removed: Vec<u32> = []
+    pub entities: Vec<Bku2Entity> = []
+    pub blend_path: Option<u32> = .None
+    pub subscription: Option<u64> = .None
+    pub meshes: u32 = 0u32
+}
+
+@derive(std.Eq)
+pub struct Bku2AnimKey {
+    pub frame: i32 = 0i32
+    pub author: u8 = 0u8
+    pub ease_in: u8 = 0u8
+    pub ease_out: u8 = 0u8
+}
+
+@derive(std.Eq)
+pub struct Bku2AnimTrack {
+    pub actor: str = ""
+    pub clip: str = ""
+    pub length: i32 = 0i32
+    pub fps: f32 = 0.0
+    pub looping: bool = false
+    pub keys: Vec<Bku2AnimKey> = []
+    pub sparkline: Vec<f32> = []
+}
+
+@derive(std.Eq)
+pub enum Bku2BinVal {
+    Null
+    Bool { value: bool }
+    I64 { value: i64 }
+    F64 { value: f64 }
+    Str { value: str }
+    Bytes { value: Vec<u8> }
+    Array { items: Vec<Bku2BinVal> }
+    Map { keys: Vec<str>, values: Vec<Bku2BinVal> }
+}
+
+pub fn Bku2BinVal.map_empty() -> Bku2BinVal {
+    Bku2BinVal.Map { keys: Vec.new<str>(), values: Vec.new<Bku2BinVal>() }
+}
+
+pub fn Bku2BinVal.map_get(v: Bku2BinVal, key: str) -> Option<Bku2BinVal> {
+    match v {
+        .Map { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i = i + 1u64
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Bku2BinVal.map_put(v: Bku2BinVal, key: str, value: Bku2BinVal) -> Bku2BinVal {
+    match v {
+        .Map { keys, values } => {
+            let ks: Vec<str> = keys.clone()
+            let vs: Vec<Bku2BinVal> = values.clone()
+            let i: u64 = 0u64
+            while i < ks.len() {
+                if ks[i] == key {
+                    vs[i] = value.clone()
+                    return .Map { keys: ks, values: vs }
+                }
+                i = i + 1u64
+            }
+            ks.push(key.clone())
+            vs.push(value.clone())
+            .Map { keys: ks, values: vs }
+        }
+        _ => {
+            let ks: Vec<str> = Vec.new<str>()
+            let vs: Vec<Bku2BinVal> = Vec.new<Bku2BinVal>()
+            ks.push(key.clone())
+            vs.push(value.clone())
+            .Map { keys: ks, values: vs }
+        }
+    }
+}
+
+pub fn Bku2BinVal.to_input_json(v: Bku2BinVal) -> std.json.Value {
+    match v {
+        .Null => std.json.Value.Null
+        .Bool { value } => std.json.Value.Bool { value: value }
+        .I64 { value } => std.json.Value.from_i64(value)
+        .F64 { value } => std.json.Value.from_f64(value)
+        .Str { value } => std.json.Value.Str { value: value.clone() }
+        .Bytes { value } => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < value.len() {
+                std.buf.push(mut items, std.json.Value.from_i64(value[i].to_i64()))
+                i = i + 1u64
+            }
+            std.json.Value.List { items: items }
+        }
+        .Array { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                std.buf.push(mut out, items[i].clone().to_input_json())
+                i = i + 1u64
+            }
+            std.json.Value.List { items: out }
+        }
+        .Map { keys, values } => {
+            let order: Vec<u64> = Vec.with_capacity<u64>(keys.len())
+            let i: u64 = 0u64
+            while i < keys.len() {
+                order.push(i)
+                i = i + 1u64
+            }
+            let a: u64 = 1u64
+            while a < order.len() {
+                let cur = order[a]
+                let b: u64 = a
+                while b > 0u64 && keys[order[b - 1u64]] > keys[cur] {
+                    order[b] = order[b - 1u64]
+                    b = b - 1u64
+                }
+                order[b] = cur
+                a = a + 1u64
+            }
+            let o = std.json.object()
+            let j: u64 = 0u64
+            while j < order.len() {
+                let idx = order[j]
+                o.push(keys[idx].clone(), values[idx].clone().to_input_json())
+                j = j + 1u64
+            }
+            o.finish()
+        }
+    }
+}
+
+priv fn b2_binval_put(mut e: B2BinEnc, v: Bku2BinVal, depth: u64) fails { B2Err } {
+    if depth > BKU2_MAX_DEPTH {
+        fail b2_bin_bad()
+    }
+    match v {
+        .Null => e.u8(0u8)?,
+        .Bool { value } => { e.u8(1u8)?; e.bool(value)? },
+        .I64 { value } => { e.u8(2u8)?; e.i64(value)? },
+        .F64 { value } => { e.u8(3u8)?; e.f64(value)? },
+        .Str { value } => { e.u8(4u8)?; e.string(value)? },
+        .Bytes { value } => { e.u8(5u8)?; e.pelled(value)? },
+        .Array { items } => {
+            e.u8(6u8)?
+            e.count(items.len())?
+            let i: u64 = 0u64
+            while i < items.len() {
+                b2_binval_put(mut e, items[i].clone(), depth + 1u64)?
+                i = i + 1u64
+            }
+        }
+        .Map { keys, values } => {
+            e.u8(7u8)?
+            e.count(keys.len())?
+            let order: Vec<u64> = Vec.with_capacity<u64>(keys.len())
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let dup = false
+                let k: u64 = 0u64
+                while k < i {
+                    if keys[k] == keys[i] { dup = true }
+                    k = k + 1u64
+                }
+                if dup { fail b2_bin_bad() }
+                order.push(i)
+                i = i + 1u64
+            }
+            let a: u64 = 1u64
+            while a < order.len() {
+                let cur = order[a]
+                let b: u64 = a
+                while b > 0u64 && keys[order[b - 1u64]] > keys[cur] {
+                    order[b] = order[b - 1u64]
+                    b = b - 1u64
+                }
+                order[b] = cur
+                a = a + 1u64
+            }
+            let j: u64 = 0u64
+            while j < order.len() {
+                let idx = order[j]
+                e.string(keys[idx])?
+                b2_binval_put(mut e, values[idx].clone(), depth + 1u64)?
+                j = j + 1u64
+            }
+        }
+    }
+}
+
+priv fn b2_binval_get(mut d: B2BinDec, depth: u64) -> Bku2BinVal fails { B2Err } {
+    if depth > BKU2_MAX_DEPTH {
+        fail b2_bin_bad()
+    }
+    let tag = d.u8()?
+    if tag == 0u8 { return .Null }
+    if tag == 1u8 { return .Bool { value: d.bool()? } }
+    if tag == 2u8 { return .I64 { value: d.i64()? } }
+    if tag == 3u8 { return .F64 { value: d.f64()? } }
+    if tag == 4u8 { return .Str { value: d.string()? } }
+    if tag == 5u8 { return .Bytes { value: d.pelled()? } }
+    if tag == 6u8 {
+        let n = d.count()?
+        let items: Vec<Bku2BinVal> = Vec.with_capacity<Bku2BinVal>(n)
+        let i: u64 = 0u64
+        while i < n {
+            items.push(b2_binval_get(mut d, depth + 1u64)?)
+            i = i + 1u64
+        }
+        return .Array { items: items }
+    }
+    if tag == 7u8 {
+        let n = d.count()?
+        let keys: Vec<str> = Vec.with_capacity<str>(n)
+        let values: Vec<Bku2BinVal> = Vec.with_capacity<Bku2BinVal>(n)
+        let i: u64 = 0u64
+        while i < n {
+            let k = d.string()?
+            let kk: u64 = 0u64
+            while kk < keys.len() {
+                if keys[kk] == k { fail b2_bin_bad() }
+                kk = kk + 1u64
+            }
+            keys.push(k)
+            values.push(b2_binval_get(mut d, depth + 1u64)?)
+            i = i + 1u64
+        }
+        return .Map { keys: keys, values: values }
+    }
+    fail b2_bin_bad()
+}
+
+priv fn b2_binval_encode_inner(v: Bku2BinVal) -> Vec<u8> fails { B2Err } {
+    let e = b2_new_bin_enc()
+    b2_binval_put(mut e, v, 1u64)?
+    e.bytes
+}
+
+priv fn b2_binval_decode_prefix_inner(data: [u8]) -> (Bku2BinVal, u64) fails { B2Err } {
+    let limit = if data.len() < HEADER_LIMIT { data.len() } else { HEADER_LIMIT }
+    let d = b2_new_bin_dec(data[0..limit])
+    let v = b2_binval_get(mut d, 1u64)?
+    (v, d.pos)
+}
+
+pub fn b2_encode_binval(v: Bku2BinVal) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(b2_binval_encode_inner(v)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn b2_decode_binval_prefix(data: [u8]) -> Result<(Bku2BinVal, u64), str> {
+    try {
+        .Ok(b2_binval_decode_prefix_inner(data)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+priv fn b2_delta_validate(d: Bku2Delta) fails { B2Err } {
+    let f = d.sections
+    if f >= 512u32 {
+        fail b2_bin_bad()
+    }
+    if (f & 1u32) == 0u32 && d.entities.len() > 0u64 { fail b2_bin_bad() }
+    if (f & 2u32) == 0u32 && d.frame != 0i32 { fail b2_bin_bad() }
+    if (f & 4u32) == 0u32 && d.start != 0i32 { fail b2_bin_bad() }
+    if (f & 8u32) == 0u32 && d.end != 0i32 { fail b2_bin_bad() }
+    if (f & 16u32) == 0u32 && d.fps != 0.0 { fail b2_bin_bad() }
+    if (f & 32u32) == 0u32 && d.camera is .Some { fail b2_bin_bad() }
+    if (f & 64u32) == 0u32 && d.cameras.len() > 0u64 { fail b2_bin_bad() }
+    let has_bp = d.blend_path is .Some
+    if ((f & 128u32) != 0u32) != has_bp { fail b2_bin_bad() }
+    let has_sub = d.subscription is .Some
+    if ((f & 256u32) != 0u32) != has_sub { fail b2_bin_bad() }
+    let nstrings = d.strings.len()
+    // Check every string index via a helper below.
+    if f & 128u32 != 0u32 {
+        match d.blend_path {
+            .Some(id) => if id.to_u64() >= nstrings { fail b2_bin_bad() },
+            .None => (),
+        }
+    }
+    match d.camera {
+        .Some(c) => {
+            if c.name.to_u64() >= nstrings || c.flags >= 4u8 { fail b2_bin_bad() }
+        }
+        .None => (),
+    }
+    let ci: u64 = 0u64
+    while ci < d.cameras.len() {
+        let c = d.cameras[ci]
+        if c.name.to_u64() >= nstrings || c.flags >= 4u8 { fail b2_bin_bad() }
+        ci = ci + 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < d.objects.len() {
+        if d.objects[oi].name.to_u64() >= nstrings { fail b2_bin_bad() }
+        oi = oi + 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < d.removed.len() {
+        if d.removed[ri].to_u64() >= nstrings { fail b2_bin_bad() }
+        ri = ri + 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < d.entities.len() {
+        let en = d.entities[ei]
+        if en.name.to_u64() >= nstrings || en.kind > 9u8 { fail b2_bin_bad() }
+        if en.parent != 4294967295u32 && en.parent.to_u64() >= nstrings { fail b2_bin_bad() }
+        let cc: u64 = 0u64
+        while cc < en.collections.len() {
+            if en.collections[cc].to_u64() >= nstrings { fail b2_bin_bad() }
+            cc = cc + 1u64
+        }
+        ei = ei + 1u64
+    }
+    if d.meshes.to_u64() > BKU2_MAX_COUNT {
+        fail b2_bin_bad()
+    }
+}
+
+priv fn b2_put_camera(mut e: B2BinEnc, c: Bku2Camera) fails { B2Err } {
+    e.u32(c.name)?
+    e.f32_array(c.matrix_world)?
+    e.f32(c.lens_mm)?
+    e.f32(c.sensor_width_mm)?
+    e.f32(c.ortho_scale)?
+    e.f32(c.clip_start)?
+    e.f32(c.clip_end)?
+    e.u8(c.flags)?
+}
+
+priv fn b2_get_camera(mut d: B2BinDec) -> Bku2Camera fails { B2Err } {
+    let name = d.u32()?
+    let matrix_world = d.f32_array()?
+    let lens_mm = d.f32()?
+    let sensor_width_mm = d.f32()?
+    let ortho_scale = d.f32()?
+    let clip_start = d.f32()?
+    let clip_end = d.f32()?
+    let flags = d.u8()?
+    Bku2Camera {
+        name: name,
+        matrix_world: matrix_world,
+        lens_mm: lens_mm,
+        sensor_width_mm: sensor_width_mm,
+        ortho_scale: ortho_scale,
+        clip_start: clip_start,
+        clip_end: clip_end,
+        flags: flags,
+    }
+}
+
+priv fn b2_put_object(mut e: B2BinEnc, o: Bku2Object) fails { B2Err } {
+    e.u32(o.name)?
+    let mutflags: u8 = 0u8
+    if o.matrix is .Some { mutflags = mutflags | 1u8 }
+    if o.hash is .Some { mutflags = mutflags | 2u8 }
+    if o.color is .Some { mutflags = mutflags | 4u8 }
+    if o.visible { mutflags = mutflags | 8u8 }
+    if o.polygons is .Some { mutflags = mutflags | 16u8 }
+    e.u8(mutflags)?
+    match o.matrix {
+        .Some(m) => e.f32_array(m)?,
+        .None => (),
+    }
+    match o.hash {
+        .Some(h) => e.hash(h)?,
+        .None => (),
+    }
+    match o.color {
+        .Some(c) => e.f32_array4(c)?,
+        .None => (),
+    }
+    match o.polygons {
+        .Some(p) => e.u32(p)?,
+        .None => (),
+    }
+}
+
+priv fn b2_get_object(mut d: B2BinDec) -> Bku2Object fails { B2Err } {
+    let name = d.u32()?
+    let flags = d.u8()?
+    if flags >= 32u8 { fail b2_bin_bad() }
+    let matrix: Option<[f32; 16]> = if (flags & 1u8) != 0u8 { .Some(d.f32_array()?) } else { .None }
+    let hash: Option<[u8; 32]> = if (flags & 2u8) != 0u8 { .Some(d.hash()?) } else { .None }
+    let color: Option<[f32; 4]> = if (flags & 4u8) != 0u8 { .Some(d.f32_array4()?) } else { .None }
+    let visible = (flags & 8u8) != 0u8
+    let polygons: Option<u32> = if (flags & 16u8) != 0u8 { .Some(d.u32()?) } else { .None }
+    Bku2Object { name: name, matrix: matrix, hash: hash, color: color, visible: visible, polygons: polygons }
+}
+
+priv fn b2_put_u32_vec(mut e: B2BinEnc, xs: Vec<u32>) fails { B2Err } {
+    e.count(xs.len())?
+    let i: u64 = 0u64
+    while i < xs.len() {
+        e.u32(xs[i])?
+        i = i + 1u64
+    }
+}
+
+priv fn b2_get_u32_vec(mut d: B2BinDec) -> Vec<u32> fails { B2Err } {
+    let n = d.count()?
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(d.u32()?)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn b2_put_delta(mut e: B2BinEnc, d: Bku2Delta) fails { B2Err } {
+    b2_delta_validate(d)?
+    e.u64(d.revision)?
+    e.i32(d.frame)?
+    e.i32(d.start)?
+    e.i32(d.end)?
+    e.f32(d.fps)?
+    e.bool(d.camera is .Some)?
+    e.u32(d.sections)?
+    e.count(d.strings.len())?
+    let si: u64 = 0u64
+    while si < d.strings.len() {
+        e.string(d.strings[si])?
+        si = si + 1u64
+    }
+    match d.camera {
+        .Some(c) => b2_put_camera(mut e, c)?,
+        .None => (),
+    }
+    e.count(d.cameras.len())?
+    let ci: u64 = 0u64
+    while ci < d.cameras.len() {
+        b2_put_camera(mut e, d.cameras[ci])?
+        ci = ci + 1u64
+    }
+    e.count(d.objects.len())?
+    let oi: u64 = 0u64
+    while oi < d.objects.len() {
+        b2_put_object(mut e, d.objects[oi])?
+        oi = oi + 1u64
+    }
+    b2_put_u32_vec(mut e, d.removed)?
+    if (d.sections & 1u32) != 0u32 {
+        e.count(d.entities.len())?
+        let ei: u64 = 0u64
+        while ei < d.entities.len() {
+            let en = d.entities[ei]
+            e.u32(en.name)?
+            e.u8(en.kind)?
+            e.u32(en.parent)?
+            b2_put_u32_vec(mut e, en.collections)?
+            ei = ei + 1u64
+        }
+    }
+    match d.blend_path {
+        .Some(v) => e.u32(v)?,
+        .None => (),
+    }
+    match d.subscription {
+        .Some(v) => e.u64(v)?,
+        .None => (),
+    }
+    e.u32(d.meshes)?
+}
+
+priv fn b2_get_delta(mut d: B2BinDec) -> Bku2Delta fails { B2Err } {
+    let revision = d.u64()?
+    let frame = d.i32()?
+    let start = d.i32()?
+    let end = d.i32()?
+    let fps = d.f32()?
+    let has_camera = d.bool()?
+    let sections = d.u32()?
+    let ns = d.count()?
+    let strings: Vec<str> = Vec.with_capacity<str>(ns)
+    let si: u64 = 0u64
+    while si < ns {
+        strings.push(d.string()?)
+        si = si + 1u64
+    }
+    let camera: Option<Bku2Camera> = if has_camera { .Some(b2_get_camera(mut d)?) } else { .None }
+    let nc = d.count()?
+    let cameras: Vec<Bku2Camera> = Vec.with_capacity<Bku2Camera>(nc)
+    let ci: u64 = 0u64
+    while ci < nc {
+        cameras.push(b2_get_camera(mut d)?)
+        ci = ci + 1u64
+    }
+    let no = d.count()?
+    let objects: Vec<Bku2Object> = Vec.with_capacity<Bku2Object>(no)
+    let oi: u64 = 0u64
+    while oi < no {
+        objects.push(b2_get_object(mut d)?)
+        oi = oi + 1u64
+    }
+    let removed = b2_get_u32_vec(mut d)?
+    let entities: Vec<Bku2Entity> = if (sections & 1u32) != 0u32 {
+        let ne = d.count()?
+        let es: Vec<Bku2Entity> = Vec.with_capacity<Bku2Entity>(ne)
+        let ei: u64 = 0u64
+        while ei < ne {
+            let name = d.u32()?
+            let kind = d.u8()?
+            let parent = d.u32()?
+            let collections = b2_get_u32_vec(mut d)?
+            es.push(Bku2Entity { name: name, kind: kind, parent: parent, collections: collections })
+            ei = ei + 1u64
+        }
+        es
+    } else {
+        Vec.new<Bku2Entity>()
+    }
+    let blend_path: Option<u32> = if (sections & 128u32) != 0u32 { .Some(d.u32()?) } else { .None }
+    let subscription: Option<u64> = if (sections & 256u32) != 0u32 { .Some(d.u64()?) } else { .None }
+    let meshes = d.u32()?
+    let out = Bku2Delta {
+        revision: revision,
+        frame: frame,
+        start: start,
+        end: end,
+        fps: fps,
+        sections: sections,
+        strings: strings,
+        camera: camera,
+        cameras: cameras,
+        objects: objects,
+        removed: removed,
+        entities: entities,
+        blend_path: blend_path,
+        subscription: subscription,
+        meshes: meshes,
+    }
+    b2_delta_validate(out)?
+    out
+}
+
+@derive(std.Eq)
+pub struct ClipChunkRef {
+    pub clip: str = ""
+    pub first_frame: i32 = 0i32
+    pub frame_count: u16 = 0u16
+    pub bmot_hash: [u8; 32] = [0u8; 32]
+    pub byte_len: u32 = 0u32
+}
+
+priv fn b2_enc_clip_ref(mut e: B2Enc, c: ClipChunkRef) fails { B2Err } {
+    e.string(c.clip)?
+    e.i32(c.first_frame)
+    e.u16(c.frame_count)
+    e.hash(c.bmot_hash)
+    e.u32(c.byte_len)
+}
+
+priv fn b2_dec_clip_ref(mut d: B2Dec) -> ClipChunkRef fails { B2Err } {
+    ClipChunkRef {
+        clip: d.string()?,
+        first_frame: d.i32()?,
+        frame_count: d.u16()?,
+        bmot_hash: d.hash()?,
+        byte_len: d.u32()?,
+    }
+}
+
+@derive(std.Eq)
+pub struct BsgMeshRef {
+    pub mesh_hash: [u8; 32] = [0u8; 32]
+    pub vertices: u32 = 0u32
+    pub triangles: u32 = 0u32
+    pub pos_hash: [u8; 32] = [0u8; 32]
+    pub pos_len: u32 = 0u32
+    pub norm_hash: [u8; 32] = [0u8; 32]
+    pub norm_len: u32 = 0u32
+    pub idx_hash: [u8; 32] = [0u8; 32]
+    pub idx_len: u32 = 0u32
+    pub uv_hash: [u8; 32] = [0u8; 32]
+    pub uv_len: u32 = 0u32
+    pub edge_hash: [u8; 32] = [0u8; 32]
+    pub edge_len: u32 = 0u32
+}
+
+@derive(std.Eq)
+pub struct BsgSkinRef {
+    pub object_name: str = ""
+    pub rig_name: str = ""
+    pub mesh_hash: [u8; 32] = [0u8; 32]
+    pub bone_names: Vec<str> = []
+    pub vertices: u32 = 0u32
+    pub bind: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub mesh_to_rig: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub preserve_volume: bool = false
+    pub skin_hash: [u8; 32] = [0u8; 32]
+    pub skin_len: u32 = 0u32
+}
+
+@derive(std.Eq)
+pub struct SceneStateBody {
+    pub delta: Bku2Delta = Bku2Delta {}
+    pub mesh_records: Vec<BsgMeshRef> = []
+    pub skin_records: Vec<BsgSkinRef> = []
+    pub active_clip: str = ""
+    pub clip_chunks: Vec<ClipChunkRef> = []
+}
+
+priv fn b2_scene_encode(b: SceneStateBody) -> Vec<u8> fails { B2Err } {
+    if b.delta.meshes != 0u32 {
+        fail B2Err { msg: "BKU2 Scene delta must have 0 embedded raw meshes" }
+    }
+    let be = b2_new_bin_enc()
+    b2_put_delta(mut be, b.delta)?
+    let e = b2_new_enc_bytes(be.bytes)
+    e.count(b.mesh_records.len())?
+    let mi: u64 = 0u64
+    while mi < b.mesh_records.len() {
+        let m = b.mesh_records[mi]
+        e.hash(m.mesh_hash)
+        e.u32(m.vertices)
+        e.u32(m.triangles)
+        e.hash(m.pos_hash)
+        e.u32(m.pos_len)
+        e.hash(m.norm_hash)
+        e.u32(m.norm_len)
+        e.hash(m.idx_hash)
+        e.u32(m.idx_len)
+        e.hash(m.uv_hash)
+        e.u32(m.uv_len)
+        e.hash(m.edge_hash)
+        e.u32(m.edge_len)
+        mi = mi + 1u64
+    }
+    e.count(b.skin_records.len())?
+    let si: u64 = 0u64
+    while si < b.skin_records.len() {
+        let s = b.skin_records[si]
+        e.string(s.object_name)?
+        e.string(s.rig_name)?
+        e.hash(s.mesh_hash)
+        e.count(s.bone_names.len())?
+        let bi: u64 = 0u64
+        while bi < s.bone_names.len() {
+            e.string(s.bone_names[bi])?
+            bi = bi + 1u64
+        }
+        e.u32(s.vertices)
+        e.f32_array16(s.bind)?
+        e.f32_array16(s.mesh_to_rig)?
+        e.bool(s.preserve_volume)
+        e.hash(s.skin_hash)
+        e.u32(s.skin_len)
+        si = si + 1u64
+    }
+    e.string(b.active_clip)?
+    e.count(b.clip_chunks.len())?
+    let ci: u64 = 0u64
+    while ci < b.clip_chunks.len() {
+        b2_enc_clip_ref(mut e, b.clip_chunks[ci])?
+        ci = ci + 1u64
+    }
+    e.bytes
+}
+
+pub fn SceneStateBody.encode(b: SceneStateBody) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(b2_scene_encode(b)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+priv fn b2_scene_decode(bytes: [u8]) -> SceneStateBody fails { B2Err } {
+    let limit = if bytes.len() < HEADER_LIMIT { bytes.len() } else { HEADER_LIMIT }
+    let bd = b2_new_bin_dec(bytes[0..limit])
+    let delta = b2_get_delta(mut bd)?
+    if delta.meshes != 0u32 {
+        fail B2Err { msg: "BKU2 Scene delta must have 0 embedded raw meshes" }
+    }
+    let used = bd.pos
+    let d = b2_new_dec(bytes[used..])
+    let nm = d.count()?
+    let mesh_records: Vec<BsgMeshRef> = Vec.with_capacity<BsgMeshRef>(nm)
+    let mi: u64 = 0u64
+    while mi < nm {
+        mesh_records.push(BsgMeshRef {
+            mesh_hash: d.hash()?,
+            vertices: d.u32()?,
+            triangles: d.u32()?,
+            pos_hash: d.hash()?,
+            pos_len: d.u32()?,
+            norm_hash: d.hash()?,
+            norm_len: d.u32()?,
+            idx_hash: d.hash()?,
+            idx_len: d.u32()?,
+            uv_hash: d.hash()?,
+            uv_len: d.u32()?,
+            edge_hash: d.hash()?,
+            edge_len: d.u32()?,
+        })
+        mi = mi + 1u64
+    }
+    let ns = d.count()?
+    let skin_records: Vec<BsgSkinRef> = Vec.with_capacity<BsgSkinRef>(ns)
+    let si: u64 = 0u64
+    while si < ns {
+        let object_name = d.string()?
+        let rig_name = d.string()?
+        let mesh_hash = d.hash()?
+        let nb = d.count()?
+        let bone_names: Vec<str> = Vec.with_capacity<str>(nb)
+        let bi: u64 = 0u64
+        while bi < nb {
+            bone_names.push(d.string()?)
+            bi = bi + 1u64
+        }
+        let vertices = d.u32()?
+        let bind = d.f32_array16()?
+        let mesh_to_rig = d.f32_array16()?
+        let preserve_volume = d.bool()?
+        let skin_hash = d.hash()?
+        let skin_len = d.u32()?
+        skin_records.push(BsgSkinRef {
+            object_name: object_name,
+            rig_name: rig_name,
+            mesh_hash: mesh_hash,
+            bone_names: bone_names,
+            vertices: vertices,
+            bind: bind,
+            mesh_to_rig: mesh_to_rig,
+            preserve_volume: preserve_volume,
+            skin_hash: skin_hash,
+            skin_len: skin_len,
+        })
+        si = si + 1u64
+    }
+    let active_clip = d.string()?
+    let nc = d.count()?
+    let clip_chunks: Vec<ClipChunkRef> = Vec.with_capacity<ClipChunkRef>(nc)
+    let ci: u64 = 0u64
+    while ci < nc {
+        clip_chunks.push(b2_dec_clip_ref(mut d)?)
+        ci = ci + 1u64
+    }
+    d.finish()?
+    SceneStateBody {
+        delta: delta,
+        mesh_records: mesh_records,
+        skin_records: skin_records,
+        active_clip: active_clip,
+        clip_chunks: clip_chunks,
+    }
+}
+
+pub fn SceneStateBody.decode(bytes: [u8]) -> Result<SceneStateBody, str> {
+    try {
+        .Ok(b2_scene_decode(bytes)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+@derive(std.Eq)
+pub struct AnimTimelineBody {
+    pub active_clip: str = ""
+    pub tracks: Vec<Bku2AnimTrack> = []
+    pub clip_chunks: Vec<ClipChunkRef> = []
+}
+
+priv fn b2_put_track(mut e: B2BinEnc, t: Bku2AnimTrack) fails { B2Err } {
+    e.string(t.actor)?
+    e.string(t.clip)?
+    e.i32(t.length)?
+    e.f32(t.fps)?
+    e.bool(t.looping)?
+    e.count(t.keys.len())?
+    let ki: u64 = 0u64
+    while ki < t.keys.len() {
+        let k = t.keys[ki]
+        e.i32(k.frame)?
+        e.u8(k.author)?
+        e.u8(k.ease_in)?
+        e.u8(k.ease_out)?
+        ki = ki + 1u64
+    }
+    e.count(t.sparkline.len())?
+    let fi: u64 = 0u64
+    while fi < t.sparkline.len() {
+        e.f32(t.sparkline[fi])?
+        fi = fi + 1u64
+    }
+}
+
+priv fn b2_get_track(mut d: B2BinDec) -> Bku2AnimTrack fails { B2Err } {
+    let actor = d.string()?
+    let clip = d.string()?
+    let length = d.i32()?
+    let fps = d.f32()?
+    let looping = d.bool()?
+    let nk = d.count()?
+    let keys: Vec<Bku2AnimKey> = Vec.with_capacity<Bku2AnimKey>(nk)
+    let ki: u64 = 0u64
+    while ki < nk {
+        let frame = d.i32()?
+        let author = d.u8()?
+        let ease_in = d.u8()?
+        let ease_out = d.u8()?
+        keys.push(Bku2AnimKey { frame: frame, author: author, ease_in: ease_in, ease_out: ease_out })
+        ki = ki + 1u64
+    }
+    let nf = d.count()?
+    let sparkline: Vec<f32> = Vec.with_capacity<f32>(nf)
+    let fi: u64 = 0u64
+    while fi < nf {
+        sparkline.push(d.f32()?)
+        fi = fi + 1u64
+    }
+    Bku2AnimTrack { actor: actor, clip: clip, length: length, fps: fps, looping: looping, keys: keys, sparkline: sparkline }
+}
+
+priv fn b2_timeline_encode(b: AnimTimelineBody) -> Vec<u8> fails { B2Err } {
+    let be = b2_new_bin_enc()
+    be.string(b.active_clip)?
+    be.count(b.tracks.len())?
+    let ti: u64 = 0u64
+    while ti < b.tracks.len() {
+        b2_put_track(mut be, b.tracks[ti])?
+        ti = ti + 1u64
+    }
+    let e = b2_new_enc_bytes(be.bytes)
+    e.count(b.clip_chunks.len())?
+    let ci: u64 = 0u64
+    while ci < b.clip_chunks.len() {
+        b2_enc_clip_ref(mut e, b.clip_chunks[ci])?
+        ci = ci + 1u64
+    }
+    e.bytes
+}
+
+pub fn AnimTimelineBody.encode(b: AnimTimelineBody) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(b2_timeline_encode(b)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+priv fn b2_timeline_decode(bytes: [u8]) -> AnimTimelineBody fails { B2Err } {
+    let limit = if bytes.len() < HEADER_LIMIT { bytes.len() } else { HEADER_LIMIT }
+    let bd = b2_new_bin_dec(bytes[0..limit])
+    let active_clip = bd.string()?
+    let nt = bd.count()?
+    let tracks: Vec<Bku2AnimTrack> = Vec.with_capacity<Bku2AnimTrack>(nt)
+    let ti: u64 = 0u64
+    while ti < nt {
+        tracks.push(b2_get_track(mut bd)?)
+        ti = ti + 1u64
+    }
+    let used = bd.pos
+    let d = b2_new_dec(bytes[used..])
+    let nc = d.count()?
+    let clip_chunks: Vec<ClipChunkRef> = Vec.with_capacity<ClipChunkRef>(nc)
+    let ci: u64 = 0u64
+    while ci < nc {
+        clip_chunks.push(b2_dec_clip_ref(mut d)?)
+        ci = ci + 1u64
+    }
+    d.finish()?
+    AnimTimelineBody { active_clip: active_clip, tracks: tracks, clip_chunks: clip_chunks }
+}
+
+pub fn AnimTimelineBody.decode(bytes: [u8]) -> Result<AnimTimelineBody, str> {
+    try {
+        .Ok(b2_timeline_decode(bytes)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+// --- ActionCall ---
+
+@derive(std.Eq)
+pub enum ActionCall {
+    SetFrame { frame: i32 }
+    ExtList
+    ExtPanel { ext_id: str, selection: Vec<str> }
+    ExtOverlay { ext_id: str, selection: Vec<str> }
+    ExtInvoke { ext_id: str, operation: str, input: Bku2BinVal }
+    DragHandle { ext_id: str, handle_id: str, phase: u8, mode: u8, pos: [f32; 3], rot: [f32; 4] }
+    ClipSelect { ext_id: str, actor: str, clip: str }
+    AnimKeysList { ext_id: str }
+    AnimKeysEdit { operation: str, input: Bku2BinVal }
+    SceneLint { include_static: bool, top: u32, rig: bool }
+    CyclesPreview { width: u32, height: u32, max_spp: u16, camera: Option<str> }
+    PerfDump
+    SessionList
+    ExtStateGet { entity: str, slot_id: str }
+    ExtStateSet { entity: str, slot_id: str, bytes: Vec<u8> }
+    ExtOpCall { op_name: str, req: Vec<u8> }
+    ExtPanelV2 { panel_id: str, entity: str }
+    ExtOverlayV2 { overlay_id: str, entity: str, frame: f32, event: Vec<u8> }
+    ExtV2List
+}
+
+pub fn ActionCall.op(call: ActionCall) -> ActionOp {
+    match call {
+        .SetFrame { .. } => .SetFrame
+        .ExtList => .ExtList
+        .ExtPanel { .. } => .ExtPanel
+        .ExtOverlay { .. } => .ExtOverlay
+        .ExtInvoke { .. } => .ExtInvoke
+        .DragHandle { .. } => .DragHandle
+        .ClipSelect { .. } => .ClipSelect
+        .AnimKeysList { .. } => .AnimKeysList
+        .AnimKeysEdit { .. } => .AnimKeysEdit
+        .SceneLint { .. } => .SceneLint
+        .CyclesPreview { .. } => .CyclesPreview
+        .PerfDump => .PerfDump
+        .SessionList => .SessionList
+        .ExtStateGet { .. } => .ExtStateGet
+        .ExtStateSet { .. } => .ExtStateSet
+        .ExtOpCall { .. } => .ExtOpCall
+        .ExtPanelV2 { .. } => .ExtPanelV2
+        .ExtOverlayV2 { .. } => .ExtOverlayV2
+        .ExtV2List => .ExtV2List
+    }
+}
+
+priv fn b2_encode_action_args(call: ActionCall) -> Vec<u8> fails { B2Err } {
+    let e = b2_new_enc()
+    match call {
+        .SetFrame { frame } => e.i32(frame),
+        .ExtList | .PerfDump | .SessionList | .ExtV2List => (),
+        .ExtPanel { ext_id, selection } | .ExtOverlay { ext_id, selection } => {
+            e.string(ext_id)?
+            e.count(selection.len())?
+            let i: u64 = 0u64
+            while i < selection.len() {
+                e.string(selection[i])?
+                i = i + 1u64
+            }
+        }
+        .ExtInvoke { ext_id, operation, input } => {
+            e.string(ext_id)?
+            e.string(operation)?
+            let bv = b2_binval_encode_inner(input)?
+            e.bytes.push_bytes(bv)
+        }
+        .DragHandle { ext_id, handle_id, phase, mode, pos, rot } => {
+            if phase > 3u8 { fail B2Err { msg: "invalid DragHandle phase" } }
+            if mode > 2u8 { fail B2Err { msg: "invalid DragHandle mode" } }
+            e.string(ext_id)?
+            e.string(handle_id)?
+            e.u8(phase)
+            e.u8(mode)
+            e.f32_array3(pos)?
+            e.f32_array4(rot)?
+        }
+        .ClipSelect { ext_id, actor, clip } => {
+            e.string(ext_id)?
+            e.string(actor)?
+            e.string(clip)?
+        }
+        .AnimKeysList { ext_id } => e.string(ext_id)?,
+        .AnimKeysEdit { operation, input } => {
+            e.string(operation)?
+            let bv = b2_binval_encode_inner(input)?
+            e.bytes.push_bytes(bv)
+        }
+        .SceneLint { include_static, top, rig } => {
+            e.bool(include_static)
+            e.u32(top)
+            e.bool(rig)
+        }
+        .CyclesPreview { width, height, max_spp, camera } => {
+            e.u32(width)
+            e.u32(height)
+            e.u16(max_spp)
+            match camera {
+                .Some(c) => { e.u8(1u8); e.string(c)? },
+                .None => e.u8(0u8),
+            }
+        }
+        .ExtStateGet { entity, slot_id } => { e.string(entity)?; e.string(slot_id)? },
+        .ExtStateSet { entity, slot_id, bytes } => {
+            e.string(entity)?
+            e.string(slot_id)?
+            e.raw_bytes(bytes)?
+        }
+        .ExtOpCall { op_name, req } => {
+            e.string(op_name)?
+            e.raw_bytes(req)?
+        }
+        .ExtPanelV2 { panel_id, entity } => { e.string(panel_id)?; e.string(entity)? },
+        .ExtOverlayV2 { overlay_id, entity, frame, event } => {
+            e.string(overlay_id)?
+            e.string(entity)?
+            e.f32(frame)?
+            e.raw_bytes(event)?
+        }
+    }
+    e.bytes
+}
+
+pub fn ActionCall.encode_args(call: ActionCall) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(b2_encode_action_args(call)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn ActionCall.into_action(
+    call: ActionCall,
+    seq: u64,
+    trace_id: u64,
+    topic: Topic,
+    coalesce_key: u32,
+    idempotency_key: Option<[u8; 16]>,
+) -> Result<Action, str> {
+    let op = call.op().as_u16()
+    match call.encode_args() {
+        .Ok(args) => .Ok(Action {
+            seq: seq,
+            trace_id: trace_id,
+            topic: topic,
+            coalesce_key: coalesce_key,
+            idempotency_key: idempotency_key,
+            op: op,
+            args: args,
+        }),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+priv fn b2_decode_action_call(op: u16, args: [u8]) -> ActionCall fails { B2Err } {
+    let action_op = match ActionOp.from_u16(op) {
+        .Some(o) => o,
+        .None => fail B2Err { msg: "unknown BKU2 ActionOp" },
+    }
+    let d = b2_new_dec(args)
+    let out: ActionCall = match action_op {
+        .SetFrame => .SetFrame { frame: d.i32()? },
+        .ExtList => .ExtList,
+        .ExtPanel => {
+            let ext_id = d.string()?
+            let n = d.count()?
+            let selection: Vec<str> = Vec.with_capacity<str>(n)
+            let i: u64 = 0u64
+            while i < n { selection.push(d.string()?); i = i + 1u64 }
+            .ExtPanel { ext_id: ext_id, selection: selection }
+        }
+        .ExtOverlay => {
+            let ext_id = d.string()?
+            let n = d.count()?
+            let selection: Vec<str> = Vec.with_capacity<str>(n)
+            let i: u64 = 0u64
+            while i < n { selection.push(d.string()?); i = i + 1u64 }
+            .ExtOverlay { ext_id: ext_id, selection: selection }
+        }
+        .ExtInvoke => {
+            let ext_id = d.string()?
+            let operation = d.string()?
+            let rest = args[d.pos..]
+            let pair = b2_binval_decode_prefix_inner(rest)?
+            d.pos = d.pos + pair.1
+            .ExtInvoke { ext_id: ext_id, operation: operation, input: pair.0 }
+        }
+        .DragHandle => {
+            let ext_id = d.string()?
+            let handle_id = d.string()?
+            let phase = d.u8()?
+            let mode = d.u8()?
+            if phase > 3u8 { fail B2Err { msg: "invalid DragHandle phase" } }
+            if mode > 2u8 { fail B2Err { msg: "invalid DragHandle mode" } }
+            let pos = d.f32_array3()?
+            let rot = d.f32_array4()?
+            .DragHandle { ext_id: ext_id, handle_id: handle_id, phase: phase, mode: mode, pos: pos, rot: rot }
+        }
+        .ClipSelect => {
+            let ext_id = d.string()?
+            let actor = d.string()?
+            let clip = d.string()?
+            .ClipSelect { ext_id: ext_id, actor: actor, clip: clip }
+        }
+        .AnimKeysList => .AnimKeysList { ext_id: d.string()? },
+        .AnimKeysEdit => {
+            let operation = d.string()?
+            let rest = args[d.pos..]
+            let pair = b2_binval_decode_prefix_inner(rest)?
+            d.pos = d.pos + pair.1
+            .AnimKeysEdit { operation: operation, input: pair.0 }
+        }
+        .SceneLint => .SceneLint { include_static: d.bool()?, top: d.u32()?, rig: d.bool()? },
+        .CyclesPreview => {
+            let width = d.u32()?
+            let height = d.u32()?
+            let max_spp = d.u16()?
+            let camera: Option<str> = match d.option_tag()? {
+                1u8 => .Some(d.string()?),
+                _ => .None,
+            }
+            .CyclesPreview { width: width, height: height, max_spp: max_spp, camera: camera }
+        }
+        .PerfDump => .PerfDump,
+        .SessionList => .SessionList,
+        .ExtStateGet => .ExtStateGet { entity: d.string()?, slot_id: d.string()? },
+        .ExtStateSet => .ExtStateSet { entity: d.string()?, slot_id: d.string()?, bytes: d.bytes()? },
+        .ExtOpCall => .ExtOpCall { op_name: d.string()?, req: d.bytes()? },
+        .ExtPanelV2 => .ExtPanelV2 { panel_id: d.string()?, entity: d.string()? },
+        .ExtOverlayV2 => {
+            let overlay_id = d.string()?
+            let entity = d.string()?
+            let frame = d.f32()?
+            let event = d.bytes()?
+            .ExtOverlayV2 { overlay_id: overlay_id, entity: entity, frame: frame, event: event }
+        }
+        .ExtV2List => .ExtV2List,
+    }
+    d.finish()?
+    out
+}
+
+pub fn ActionCall.decode(op: u16, args: [u8]) -> Result<ActionCall, str> {
+    try {
+        .Ok(b2_decode_action_call(op, args)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+// --- Frame enum ---
+
+@derive(std.Eq)
+pub enum Bku2Frame {
+    Hello { hello: Hello }
+    Control { ctrl: Bku2Control }
+    State { state: StateFrame }
+    GetBlobs { get: GetBlobs }
+    BlobData { data: BlobData }
+    Ephemeral { eph: Ephemeral }
+    Action { action: Action }
+    Reply { reply: Reply }
+}
+
+pub fn Bku2Frame.kind(f: Bku2Frame) -> FrameKind {
+    match f {
+        .Hello { .. } => .Hello
+        .Control { .. } => .Control
+        .State { .. } => .State
+        .GetBlobs { .. } => .GetBlobs
+        .BlobData { .. } => .BlobData
+        .Ephemeral { .. } => .Ephemeral
+        .Action { .. } => .Action
+        .Reply { .. } => .Reply
+    }
+}
+
+pub fn Bku2Frame.default_prio(f: Bku2Frame) -> u8 {
+    match f {
+        .Hello { .. } | .Control { .. } => PRIO_CONTROL
+        .Action { .. } | .Reply { .. } | .GetBlobs { .. } => PRIO_INTERACTIVE
+        .State { state } => match state.topic {
+            .Scene | .StudioPanel | .StudioOverlay | .AnimTimeline | .ExtState => PRIO_INTERACTIVE
+            _ => PRIO_OUTPUT
+        }
+        .Ephemeral { eph } => match eph.kind {
+            .LiveBonePose | .ExtState | .ExtOverlay => PRIO_INTERACTIVE
+            _ => PRIO_OUTPUT
+        }
+        .BlobData { data } => match data.payload {
+            .Inline { .. } => PRIO_BULK
+            _ => PRIO_INTERACTIVE
+        }
+    }
+}
+
+priv fn b2_encode_frame_payload(f: Bku2Frame) -> Vec<u8> fails { B2Err } {
+    let e = b2_new_enc()
+    match f {
+        .Hello { hello } => {
+            let h = hello
+            e.u32(h.proto)
+            e.hash(h.schema_hash)
+            e.u32(h.caps)
+            e.u32(h.inline_limit)
+            e.u64(h.credit_bytes)
+            e.raw_bytes(h.auth_cap)?
+        }
+        .Control { ctrl } => {
+            match ctrl {
+                .Subscribe { topic, subject, max_hz, base_rev } => {
+                    e.u8(0u8)
+                    e.u8(topic.as_u8())
+                    e.string(subject)?
+                    e.u16(max_hz)
+                    e.u64(base_rev)
+                }
+                .Unsubscribe { topic, subject } => {
+                    e.u8(1u8)
+                    e.u8(topic.as_u8())
+                    e.string(subject)?
+                }
+                .Cancel { req_id } => { e.u8(2u8); e.u64(req_id) }
+                .Release { pool, slot, generation } => {
+                    e.u8(3u8)
+                    e.u32(pool)
+                    e.u16(slot)
+                    e.u32(generation)
+                }
+                .Credit { bytes } => { e.u8(4u8); e.u64(bytes) }
+            }
+        }
+        .State { state } => {
+            let s = state
+            e.u8(s.topic.as_u8())
+            e.u64(s.rev)
+            e.u64(s.base_rev)
+            e.u64(s.acked_seq)
+            e.u64(s.trace_id)
+            e.u8(s.actor_role.as_u8())
+            e.u8(s.superseded)
+            e.raw_bytes(s.body)?
+            e.count(s.refs.len())?
+            let ri: u64 = 0u64
+            while ri < s.refs.len() {
+                let r = s.refs[ri]
+                e.hash(r.hash)
+                e.u8(r.kind.as_u8())
+                e.u64(r.len)
+                e.u8(r.prio)
+                ri = ri + 1u64
+            }
+            e.count(s.inline.len())?
+            let ii: u64 = 0u64
+            while ii < s.inline.len() {
+                let inl = s.inline[ii]
+                e.hash(inl.hash)
+                e.u8(inl.kind.as_u8())
+                e.raw_bytes(inl.data)?
+                ii = ii + 1u64
+            }
+        }
+        .GetBlobs { get } => {
+            let g = get
+            e.u64(g.req_id)
+            e.u8(g.prio)
+            e.count(g.items.len())?
+            let i: u64 = 0u64
+            while i < g.items.len() {
+                let it = g.items[i]
+                e.hash(it.hash)
+                e.u64(it.offset)
+                e.u64(it.len)
+                i = i + 1u64
+            }
+        }
+        .BlobData { data } => {
+            let b = data
+            e.u64(b.req_id)
+            e.hash(b.hash)
+            e.u64(b.offset)
+            e.u64(b.total_len)
+            e.u8(b.encoding)
+            match b.payload {
+                .Inline { data } => { e.u8(0u8); e.raw_bytes(data)? }
+                .RegionFd { map_len, slice_offset, slice_len } => {
+                    e.u8(1u8)
+                    e.u64(map_len)
+                    e.u64(slice_offset)
+                    e.u64(slice_len)
+                }
+                .Missing => e.u8(2u8),
+            }
+        }
+        .Ephemeral { eph } => {
+            let x = eph
+            e.u8(x.topic.as_u8())
+            e.u32(x.key)
+            e.u64(x.seq)
+            e.u64(x.acked_seq)
+            e.u64(x.trace_id)
+            e.u8(x.kind.as_u8())
+            e.raw_bytes(x.meta)?
+            match x.payload {
+                .Inline { data } => { e.u8(0u8); e.raw_bytes(data)? }
+                .PoolSlot { pool, slot, generation, byte_len } => {
+                    e.u8(1u8)
+                    e.u32(pool)
+                    e.u16(slot)
+                    e.u32(generation)
+                    e.u32(byte_len)
+                }
+            }
+        }
+        .Action { action } => {
+            let a = action
+            e.u64(a.seq)
+            e.u64(a.trace_id)
+            e.u8(a.topic.as_u8())
+            e.u32(a.coalesce_key)
+            match a.idempotency_key {
+                .Some(k) => {
+                    e.u8(1u8)
+                    let i: u64 = 0u64
+                    while i < 16u64 { e.u8(k[i]); i = i + 1u64 }
+                }
+                .None => e.u8(0u8),
+            }
+            e.u16(a.op)
+            e.raw_bytes(a.args)?
+        }
+        .Reply { reply } => {
+            let r = reply
+            e.u64(r.seq)
+            e.u64(r.trace_id)
+            e.u64(r.rev)
+            e.u8(r.status.as_u8())
+            match r.error {
+                .Some(pair) => {
+                    e.u8(1u8)
+                    e.string(pair.0)?
+                    e.string(pair.1)?
+                }
+                .None => e.u8(0u8),
+            }
+            match r.value {
+                .Some(v) => { e.u8(1u8); e.raw_bytes(v)? }
+                .None => e.u8(0u8),
+            }
+        }
+    }
+    if e.bytes.len() > BKU2_MAX_FRAME_BYTES {
+        fail B2Err { msg: "BKU2 frame exceeds max bytes" }
+    }
+    e.bytes
+}
+
+pub fn Bku2Frame.encode_payload(f: Bku2Frame) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(b2_encode_frame_payload(f)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+priv fn b2_decode_frame_payload(kind: FrameKind, payload: [u8]) -> Bku2Frame fails { B2Err } {
+    if payload.len() > BKU2_MAX_FRAME_BYTES {
+        fail B2Err { msg: "BKU2 frame exceeds max bytes" }
+    }
+    let d = b2_new_dec(payload)
+    let frame: Bku2Frame = match kind {
+        .Hello => {
+            let proto = d.u32()?
+            let schema_hash = d.hash()?
+            let caps = d.u32()?
+            let inline_limit = d.u32()?
+            let credit_bytes = d.u64()?
+            let auth_cap = d.bytes()?
+            .Hello { hello: Hello { proto: proto, schema_hash: schema_hash, caps: caps, inline_limit: inline_limit, credit_bytes: credit_bytes, auth_cap: auth_cap } }
+        }
+        .Control => {
+            let op = d.u8()?
+            if op == 0u8 {
+                let topic = match Topic.from_u8(d.u8()?) { .Some(t) => t, .None => fail B2Err { msg: "unknown BKU2 Topic" } }
+                let subject = d.string()?
+                let max_hz = d.u16()?
+                let base_rev = d.u64()?
+                .Control { ctrl: .Subscribe { topic: topic, subject: subject, max_hz: max_hz, base_rev: base_rev } }
+            } else if op == 1u8 {
+                let topic = match Topic.from_u8(d.u8()?) { .Some(t) => t, .None => fail B2Err { msg: "unknown BKU2 Topic" } }
+                let subject = d.string()?
+                .Control { ctrl: .Unsubscribe { topic: topic, subject: subject } }
+            } else if op == 2u8 {
+                .Control { ctrl: .Cancel { req_id: d.u64()? } }
+            } else if op == 3u8 {
+                let pool = d.u32()?
+                let slot = d.u16()?
+                let generation = d.u32()?
+                .Control { ctrl: .Release { pool: pool, slot: slot, generation: generation } }
+            } else if op == 4u8 {
+                .Control { ctrl: .Credit { bytes: d.u64()? } }
+            } else {
+                fail B2Err { msg: "unknown BKU2 Control op" }
+            }
+        }
+        .State => {
+            let topic = match Topic.from_u8(d.u8()?) { .Some(t) => t, .None => fail B2Err { msg: "unknown BKU2 Topic" } }
+            let rev = d.u64()?
+            let base_rev = d.u64()?
+            let acked_seq = d.u64()?
+            let trace_id = d.u64()?
+            let actor_role = match ActorRole.from_u8(d.u8()?) { .Some(r) => r, .None => fail B2Err { msg: "unknown BKU2 ActorRole" } }
+            let superseded = d.u8()?
+            let body = d.bytes()?
+            let nr = d.count()?
+            let refs: Vec<BlobRef> = Vec.with_capacity<BlobRef>(nr)
+            let ri: u64 = 0u64
+            while ri < nr {
+                let hash = d.hash()?
+                let kind = match BlobKind.from_u8(d.u8()?) { .Some(k) => k, .None => fail B2Err { msg: "unknown BKU2 BlobKind" } }
+                let len = d.u64()?
+                let prio = d.u8()?
+                refs.push(BlobRef { hash: hash, kind: kind, len: len, prio: prio })
+                ri = ri + 1u64
+            }
+            let ni = d.count()?
+            let inline: Vec<InlineBlob> = Vec.with_capacity<InlineBlob>(ni)
+            let ii: u64 = 0u64
+            while ii < ni {
+                let hash = d.hash()?
+                let kind = match BlobKind.from_u8(d.u8()?) { .Some(k) => k, .None => fail B2Err { msg: "unknown BKU2 BlobKind" } }
+                let data = d.bytes()?
+                inline.push(InlineBlob { hash: hash, kind: kind, data: data })
+                ii = ii + 1u64
+            }
+            .State { state: StateFrame { topic: topic, rev: rev, base_rev: base_rev, acked_seq: acked_seq, trace_id: trace_id, actor_role: actor_role, superseded: superseded, body: body, refs: refs, inline: inline } }
+        }
+        .GetBlobs => {
+            let req_id = d.u64()?
+            let prio = d.u8()?
+            let n = d.count()?
+            let items: Vec<BlobSliceReq> = Vec.with_capacity<BlobSliceReq>(n)
+            let i: u64 = 0u64
+            while i < n {
+                let hash = d.hash()?
+                let offset = d.u64()?
+                let len = d.u64()?
+                items.push(BlobSliceReq { hash: hash, offset: offset, len: len })
+                i = i + 1u64
+            }
+            .GetBlobs { get: GetBlobs { req_id: req_id, prio: prio, items: items } }
+        }
+        .BlobData => {
+            let req_id = d.u64()?
+            let hash = d.hash()?
+            let offset = d.u64()?
+            let total_len = d.u64()?
+            let encoding = d.u8()?
+            match Encoding.from_u8(encoding) {
+                .None => fail B2Err { msg: "unsupported BKU2 BlobData encoding" },
+                .Some(_) => (),
+            }
+            let tag = d.u8()?
+            let payload: BlobPayload = if tag == 0u8 {
+                .Inline { data: d.bytes()? }
+            } else if tag == 1u8 {
+                let map_len = d.u64()?
+                let slice_offset = d.u64()?
+                let slice_len = d.u64()?
+                .RegionFd { map_len: map_len, slice_offset: slice_offset, slice_len: slice_len }
+            } else if tag == 2u8 {
+                .Missing
+            } else {
+                fail B2Err { msg: "unknown BKU2 BlobPayload tag" }
+            }
+            .BlobData { data: BlobData { req_id: req_id, hash: hash, offset: offset, total_len: total_len, encoding: encoding, payload: payload } }
+        }
+        .Ephemeral => {
+            let topic = match Topic.from_u8(d.u8()?) { .Some(t) => t, .None => fail B2Err { msg: "unknown BKU2 Topic" } }
+            let key = d.u32()?
+            let seq = d.u64()?
+            let acked_seq = d.u64()?
+            let trace_id = d.u64()?
+            let k = match EphemeralKind.from_u8(d.u8()?) { .Some(x) => x, .None => fail B2Err { msg: "unknown BKU2 EphemeralKind" } }
+            let meta = d.bytes()?
+            let tag = d.u8()?
+            let payload: EphemeralPayload = if tag == 0u8 {
+                .Inline { data: d.bytes()? }
+            } else if tag == 1u8 {
+                let pool = d.u32()?
+                let slot = d.u16()?
+                let generation = d.u32()?
+                let byte_len = d.u32()?
+                .PoolSlot { pool: pool, slot: slot, generation: generation, byte_len: byte_len }
+            } else {
+                fail B2Err { msg: "unknown BKU2 EphemeralPayload tag" }
+            }
+            .Ephemeral { eph: Ephemeral { topic: topic, key: key, seq: seq, acked_seq: acked_seq, trace_id: trace_id, kind: k, meta: meta, payload: payload } }
+        }
+        .Action => {
+            let seq = d.u64()?
+            let trace_id = d.u64()?
+            let topic = match Topic.from_u8(d.u8()?) { .Some(t) => t, .None => fail B2Err { msg: "unknown BKU2 Topic" } }
+            let coalesce_key = d.u32()?
+            let idem: Option<[u8; 16]> = match d.option_tag()? {
+                1u8 => {
+                    let k: [u8; 16] = [0u8; 16]
+                    let i: u64 = 0u64
+                    while i < 16u64 { k[i] = d.u8()?; i = i + 1u64 }
+                    .Some(k)
+                }
+                _ => .None,
+            }
+            let op = d.u16()?
+            match ActionOp.from_u16(op) {
+                .None => fail B2Err { msg: "unknown BKU2 ActionOp" },
+                .Some(_) => (),
+            }
+            let args = d.bytes()?
+            .Action { action: Action { seq: seq, trace_id: trace_id, topic: topic, coalesce_key: coalesce_key, idempotency_key: idem, op: op, args: args } }
+        }
+        .Reply => {
+            let seq = d.u64()?
+            let trace_id = d.u64()?
+            let rev = d.u64()?
+            let status = match ReplyStatus.from_u8(d.u8()?) { .Some(s) => s, .None => fail B2Err { msg: "unknown BKU2 ReplyStatus" } }
+            let error: Option<(str, str)> = match d.option_tag()? {
+                1u8 => .Some((d.string()?, d.string()?)),
+                _ => .None,
+            }
+            let value: Option<Vec<u8>> = match d.option_tag()? {
+                1u8 => .Some(d.bytes()?),
+                _ => .None,
+            }
+            .Reply { reply: Reply { seq: seq, trace_id: trace_id, rev: rev, status: status, error: error, value: value } }
+        }
+    }
+    d.finish()?
+    frame
+}
+
+pub fn Bku2Frame.decode_payload(kind: FrameKind, payload: [u8]) -> Result<Bku2Frame, str> {
+    try {
+        .Ok(b2_decode_frame_payload(kind, payload)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+// --- Priority scheduler ---
+
+@derive(std.Eq)
+pub struct OutboundChunk {
+    pub header: ChunkHeader = ChunkHeader {}
+    pub payload: Vec<u8> = []
+    pub scm_fd: Option<i32> = .None
+}
+
+pub fn OutboundChunk.to_wire(c: OutboundChunk) -> Result<Vec<u8>, str> {
+    match c.scm_fd {
+        .Some(_) => return .Err("SCM_RIGHTS chunk requires write_chunk_unix on a Unix domain socket"),
+        .None => (),
+    }
+    if c.header.has_scm_fd() {
+        return .Err("HAS_SCM_FD set without Unix SCM_RIGHTS transport")
+    }
+    match c.header.to_bytes() {
+        .Ok(hdr) => {
+            let out = Vec.with_capacity<u8>(hdr.len() + c.payload.len())
+            out.push_bytes(hdr.view_of())
+            out.push_bytes(c.payload.view_of())
+            .Ok(out)
+        }
+        .Err(msg) => .Err(msg),
+    }
+}
+
+priv struct B2QueuedTransfer {
+    pub req_id: Option<u64> = .None
+    pub frame_kind: FrameKind = .Hello
+    pub prio: u8 = 0u8
+    pub lane: Lane = .Control
+    pub stream_id: u32 = 0u32
+    pub payload: Vec<u8> = []
+    pub offset: u64 = 0u64
+    pub scm_fd: Option<i32> = .None
+}
+
+pub struct PriorityScheduler {
+    pub next_stream_id: u32 = 1u32
+    pub lanes: Vec<std.VecDeque<B2QueuedTransfer>> = []
+}
+
+pub fn PriorityScheduler.new() -> PriorityScheduler {
+    let lanes: Vec<std.VecDeque<B2QueuedTransfer>> = Vec.with_capacity<std.VecDeque<B2QueuedTransfer>>(4u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        lanes.push(std.VecDeque.new<B2QueuedTransfer>())
+        i = i + 1u64
+    }
+    PriorityScheduler { next_stream_id: 1u32, lanes: lanes }
+}
+
+pub fn PriorityScheduler.is_empty(s: PriorityScheduler) -> bool {
+    let i: u64 = 0u64
+    while i < s.lanes.len() {
+        if s.lanes[i].len() > 0u64 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn b2_sched_alloc(mut s: PriorityScheduler) -> u32 {
+    let id = s.next_stream_id
+    let next = std.u32.wrapping_add(s.next_stream_id, 1u32)
+    s.next_stream_id = if next == 0u32 { 1u32 } else { next }
+    id
+}
+
+priv fn b2_sched_enqueue(
+    mut s: PriorityScheduler,
+    f: Bku2Frame,
+    prio: u8,
+    req_id: Option<u64>,
+    fd: Option<i32>,
+) -> u32 fails { B2Err } {
+    let payload = b2_encode_frame_payload(f)?
+    let lane = lane_for_prio(prio)
+    match fd {
+        .Some(_) => {
+            if lane == .Bulk && payload.len() > BULK_MAX_CHUNK_LEN {
+                fail B2Err { msg: "SCM_RIGHTS FD frame must fit in a single chunk" }
+            }
+        }
+        .None => (),
+    }
+    let stream_id = b2_sched_alloc(mut s)
+    s.lanes[lane.as_u8().to_u64()].push_back(B2QueuedTransfer {
+        req_id: req_id,
+        frame_kind: f.kind(),
+        prio: prio,
+        lane: lane,
+        stream_id: stream_id,
+        payload: payload,
+        offset: 0u64,
+        scm_fd: fd,
+    })
+    stream_id
+}
+
+pub fn PriorityScheduler.enqueue(mut s: PriorityScheduler, f: Bku2Frame) -> Result<u32, str> {
+    let p = f.default_prio()
+    try {
+        .Ok(b2_sched_enqueue(mut s, f, p, .None, .None)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn PriorityScheduler.enqueue_with_prio(mut s: PriorityScheduler, f: Bku2Frame, prio: u8, req_id: Option<u64>) -> Result<u32, str> {
+    try {
+        .Ok(b2_sched_enqueue(mut s, f, prio, req_id, .None)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn PriorityScheduler.enqueue_with_fd(mut s: PriorityScheduler, f: Bku2Frame, prio: u8, req_id: Option<u64>, fd: i32) -> Result<u32, str> {
+    try {
+        .Ok(b2_sched_enqueue(mut s, f, prio, req_id, .Some(fd))?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn PriorityScheduler.cancel_request(mut s: PriorityScheduler, target_req_id: u64) -> u64 {
+    let removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.lanes.len() {
+        let kept = std.VecDeque.new<B2QueuedTransfer>()
+        while s.lanes[i].len() > 0u64 {
+            match s.lanes[i].pop_front() {
+                .Some(t) => {
+                    let drop_it = match t.req_id {
+                        .Some(id) => id == target_req_id && t.offset == 0u64,
+                        .None => false,
+                    }
+                    if drop_it {
+                        removed = removed + 1u64
+                    } else {
+                        kept.push_back(t)
+                    }
+                }
+                .None => (),
+            }
+        }
+        s.lanes[i] = kept
+        i = i + 1u64
+    }
+    removed
+}
+
+priv fn b2_sched_pop_next(mut s: PriorityScheduler) -> Option<OutboundChunk> {
+    let li: u64 = 0u64
+    while li < s.lanes.len() {
+        if s.lanes[li].len() > 0u64 {
+            let item = s.lanes[li].pop_front()
+            match item {
+                .Some(front) => {
+                    let max_slice = if front.lane == .Bulk { BULK_MAX_CHUNK_LEN } else { MAX_NON_BULK_CHUNK_LEN }
+                    let total = front.payload.len()
+                    let end = if front.offset + max_slice < total { front.offset + max_slice } else { total }
+                    let mutflags: u8 = 0u8
+                    if front.offset == 0u64 { mutflags = mutflags | CHUNK_FLAG_FIRST }
+                    if end == total { mutflags = mutflags | CHUNK_FLAG_LAST }
+                    let fd: Option<i32> = if front.offset == 0u64 { front.scm_fd } else { .None }
+                    if fd is .Some { mutflags = mutflags | CHUNK_FLAG_HAS_SCM_FD }
+                    let slice = b2_slice_copy(front.payload.view_of()[front.offset..end])
+                    let header = ChunkHeader {
+                        frame_kind: front.frame_kind,
+                        prio: front.prio,
+                        chunk_flags: mutflags,
+                        lane: front.lane,
+                        stream_id: front.stream_id,
+                        chunk_len: slice.len().to_u32(),
+                    }
+                    if end < total {
+                        let next = B2QueuedTransfer {
+                            req_id: front.req_id,
+                            frame_kind: front.frame_kind,
+                            prio: front.prio,
+                            lane: front.lane,
+                            stream_id: front.stream_id,
+                            payload: front.payload,
+                            offset: end,
+                            scm_fd: .None,
+                        }
+                        s.lanes[li].push_front(next)
+                    }
+                    return .Some(OutboundChunk { header: header, payload: slice, scm_fd: fd })
+                }
+                .None => (),
+            }
+        }
+        li = li + 1u64
+    }
+    .None
+}
+
+pub fn PriorityScheduler.pop_next_chunk(mut s: PriorityScheduler) -> Result<Option<OutboundChunk>, str> {
+    .Ok(b2_sched_pop_next(mut s))
+}
+
+// --- ChunkAssembler ---
+
+priv struct B2PartialStream {
+    pub stream_id: u32 = 0u32
+    pub frame_kind: FrameKind = .Hello
+    pub prio: u8 = 0u8
+    pub lane: Lane = .Control
+    pub buf: Vec<u8> = []
+    pub scm_fd: Option<i32> = .None
+}
+
+@derive(std.Eq)
+pub struct InboundFrame {
+    pub frame: Bku2Frame = Bku2Frame.Hello { hello: Hello {} }
+    pub prio: u8 = 0u8
+    pub lane: Lane = .Control
+    pub stream_id: u32 = 0u32
+    pub scm_fd: Option<i32> = .None
+}
+
+pub struct ChunkAssembler {
+    pub partials: Vec<B2PartialStream> = []
+    pub buffered_bytes: u64 = 0u64
+}
+
+pub fn ChunkAssembler.new() -> ChunkAssembler {
+    ChunkAssembler { partials: Vec.new<B2PartialStream>(), buffered_bytes: 0u64 }
+}
+
+priv fn b2_asm_find(a: ChunkAssembler, stream_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < a.partials.len() {
+        if a.partials[i].stream_id == stream_id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn b2_asm_push(
+    mut a: ChunkAssembler,
+    h: ChunkHeader,
+    payload: [u8],
+    scm_fd: Option<i32>,
+) -> Option<InboundFrame> fails { B2Err } {
+    if payload.len() != h.chunk_len.to_u64() {
+        fail B2Err { msg: "chunk payload length mismatch" }
+    }
+    let has_fd = scm_fd is .Some
+    if h.has_scm_fd() != has_fd {
+        fail B2Err { msg: "HAS_SCM_FD flag does not match received SCM_RIGHTS FD" }
+    }
+    let existing = b2_asm_find(a, h.stream_id)
+    if h.is_first() && h.is_last() {
+        match existing {
+            .Some(_) => fail B2Err { msg: "duplicate active BKU2 stream_id" },
+            .None => (),
+        }
+        let frame = b2_decode_frame_payload(h.frame_kind, payload)?
+        return .Some(InboundFrame { frame: frame, prio: h.prio, lane: h.lane, stream_id: h.stream_id, scm_fd: scm_fd })
+    }
+    if h.is_first() {
+        match existing {
+            .Some(_) => fail B2Err { msg: "duplicate FIRST chunk on active BKU2 stream_id" },
+            .None => (),
+        }
+        if a.partials.len() >= MAX_INFLIGHT_STREAMS {
+            fail B2Err { msg: "too many concurrent BKU2 chunked streams" }
+        }
+        let plen = payload.len()
+        if plen > BKU2_MAX_FRAME_BYTES || a.buffered_bytes > BKU2_MAX_FRAME_BYTES - plen {
+            fail B2Err { msg: "BKU2 chunk reassembly budget exceeded" }
+        }
+        a.buffered_bytes = a.buffered_bytes + plen
+        a.partials.push(B2PartialStream {
+            stream_id: h.stream_id,
+            frame_kind: h.frame_kind,
+            prio: h.prio,
+            lane: h.lane,
+            buf: b2_slice_copy(payload),
+            scm_fd: scm_fd,
+        })
+        return .None
+    }
+    if scm_fd is .Some {
+        fail B2Err { msg: "SCM_RIGHTS FD only permitted on FIRST chunk" }
+    }
+    let idx = match existing {
+        .Some(i) => i,
+        .None => fail B2Err { msg: "continuation chunk for unknown BKU2 stream_id" },
+    }
+    if a.partials[idx].frame_kind != h.frame_kind || a.partials[idx].lane != h.lane {
+        fail B2Err { msg: "mismatched frame_kind or lane on continuation chunk" }
+    }
+    let plen = payload.len()
+    if a.partials[idx].buf.len() > BKU2_MAX_FRAME_BYTES - plen {
+        fail B2Err { msg: "reassembled BKU2 frame exceeds max bytes" }
+    }
+    if a.buffered_bytes > BKU2_MAX_FRAME_BYTES - plen {
+        fail B2Err { msg: "BKU2 chunk reassembly budget exceeded" }
+    }
+    a.partials[idx].buf.push_bytes(payload)
+    a.buffered_bytes = a.buffered_bytes + plen
+    if !h.is_last() {
+        return .None
+    }
+    let done = match try a.partials.remove(idx) {
+        .Ok(v) => v,
+        .Err(_) => fail B2Err { msg: "continuation chunk for unknown BKU2 stream_id" },
+    }
+    let done_len = done.buf.len()
+    if a.buffered_bytes >= done_len {
+        a.buffered_bytes = a.buffered_bytes - done_len
+    } else {
+        a.buffered_bytes = 0u64
+    }
+    let frame = b2_decode_frame_payload(done.frame_kind, done.buf)?
+    .Some(InboundFrame { frame: frame, prio: done.prio, lane: done.lane, stream_id: h.stream_id, scm_fd: done.scm_fd })
+}
+
+pub fn ChunkAssembler.push_chunk(
+    mut a: ChunkAssembler,
+    h: ChunkHeader,
+    payload: [u8],
+    scm_fd: Option<i32>,
+) -> Result<Option<InboundFrame>, str> {
+    try {
+        .Ok(b2_asm_push(mut a, h, payload, scm_fd)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub struct PlainChunkReader {
+    pub data: [u8] = []
+    pub pos: u64 = 0u64
+}
+
+pub fn PlainChunkReader.new(data: [u8]) -> PlainChunkReader {
+    PlainChunkReader { data: data, pos: 0u64 }
+}
+
+pub fn PlainChunkReader.read_chunk(mut r: PlainChunkReader) -> Result<Option<(ChunkHeader, Vec<u8>)>, str> {
+    if r.pos >= r.data.len() {
+        return .Ok(.None)
+    }
+    if r.data.len() - r.pos < 12u64 {
+        return .Err("failed to fill whole buffer")
+    }
+    let hraw = b2_slice_copy(r.data[r.pos..r.pos + 12u64])
+    let hdr = try {
+        b2_chunk_header_from_bytes(hraw)?
+    } catch {
+        B2Err { msg } => return .Err(msg),
+    }
+    if hdr.has_scm_fd() {
+        return .Err("HAS_SCM_FD chunk requires Unix recv_chunk_unix")
+    }
+    r.pos = r.pos + 12u64
+    let n = hdr.chunk_len.to_u64()
+    if r.data.len() - r.pos < n {
+        return .Err("failed to fill whole buffer")
+    }
+    let payload = b2_slice_copy(r.data[r.pos..r.pos + n])
+    r.pos = r.pos + n
+    .Ok(.Some((hdr, payload)))
+}
+
+// --- Credit tracker (16 MiB advertised, 4 MiB refill threshold) ---
+
+pub struct CreditTracker {
+    pub credit_bytes: u64 = 16777216u64
+    pub consumed: u64 = 0u64
+    pub total_consumed: u64 = 0u64
+}
+
+pub fn CreditTracker.new() -> CreditTracker {
+    CreditTracker { credit_bytes: INITIAL_CREDIT, consumed: 0u64, total_consumed: 0u64 }
+}
+
+pub fn CreditTracker.initial_bytes(c: CreditTracker) -> u64 {
+    c.credit_bytes
+}
+
+pub fn CreditTracker.refill_due(c: CreditTracker) -> bool {
+    c.consumed >= REFILL_CREDIT
+}
+
+pub fn CreditTracker.consume_wire(mut c: CreditTracker, wire_len: u64) -> Option<u64> {
+    c.consumed = c.consumed + wire_len
+    c.total_consumed = c.total_consumed + wire_len
+    if c.consumed >= REFILL_CREDIT {
+        let refill = c.consumed
+        c.consumed = 0u64
+        return .Some(refill)
+    }
+    .None
+}
+
+pub fn CreditTracker.consume_chunk(mut c: CreditTracker, chunk_len: u32) -> Option<u64> {
+    c.consume_wire(CHUNK_HEADER_LEN + chunk_len.to_u64())
+}
+
+pub fn CreditTracker.take_refill(mut c: CreditTracker) -> Option<u64> {
+    if c.consumed >= REFILL_CREDIT {
+        let refill = c.consumed
+        c.consumed = 0u64
+        return .Some(refill)
+    }
+    .None
+}
+
+// --- 3-slot PoolSlot ring ---
+
+priv struct B2PoolSlotEntry {
+    pub generation: u32 = 0u32
+    pub in_flight: bool = false
+    pub bound_to_peer: bool = false
+    pub byte_len: u32 = 0u32
+}
+
+@derive(Copy, std.Eq)
+pub struct AcquiredPoolSlot {
+    pub pool: u32 = 0u32
+    pub slot: u16 = 0u16
+    pub generation: u32 = 0u32
+    pub byte_len: u32 = 0u32
+    pub first_bind: bool = false
+}
+
+@derive(Copy, std.Eq)
+pub enum PoolReleaseError {
+    WrongPool
+    InvalidSlot
+    NotInFlight
+    StaleGeneration { expected: u32, got: u32 }
+}
+
+pub struct PoolSlotRing {
+    pub pool: u32 = 0u32
+    pub cursor: u64 = 0u64
+    pub slots: Vec<B2PoolSlotEntry> = []
+}
+
+pub fn PoolSlotRing.new(pool: u32) -> PoolSlotRing {
+    let slots: Vec<B2PoolSlotEntry> = Vec.with_capacity<B2PoolSlotEntry>(POOL_RING_SLOTS)
+    let i: u64 = 0u64
+    while i < POOL_RING_SLOTS {
+        slots.push(B2PoolSlotEntry { generation: 0u32, in_flight: false, bound_to_peer: false, byte_len: 0u32 })
+        i = i + 1u64
+    }
+    PoolSlotRing { pool: pool, cursor: 0u64, slots: slots }
+}
+
+pub fn PoolSlotRing.pool_id(r: PoolSlotRing) -> u32 {
+    r.pool
+}
+
+pub fn PoolSlotRing.in_flight_count(r: PoolSlotRing) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < r.slots.len() {
+        if r.slots[i].in_flight { n = n + 1u64 }
+        i = i + 1u64
+    }
+    n
+}
+
+pub fn PoolSlotRing.try_acquire(mut r: PoolSlotRing, byte_len: u32) -> Option<AcquiredPoolSlot> {
+    let offset: u64 = 0u64
+    while offset < POOL_RING_SLOTS {
+        let idx = (r.cursor + offset) % POOL_RING_SLOTS
+        if !r.slots[idx].in_flight {
+            r.cursor = (idx + 1u64) % POOL_RING_SLOTS
+            let gen = std.u32.wrapping_add(r.slots[idx].generation, 1u32)
+            r.slots[idx].generation = if gen == 0u32 { 1u32 } else { gen }
+            r.slots[idx].in_flight = true
+            r.slots[idx].byte_len = byte_len
+            let first_bind = !r.slots[idx].bound_to_peer
+            r.slots[idx].bound_to_peer = true
+            return .Some(AcquiredPoolSlot {
+                pool: r.pool,
+                slot: idx.to_u16(),
+                generation: r.slots[idx].generation,
+                byte_len: byte_len,
+                first_bind: first_bind,
+            })
+        }
+        offset = offset + 1u64
+    }
+    .None
+}
+
+pub fn PoolSlotRing.release(mut r: PoolSlotRing, pool: u32, slot: u16, generation: u32) -> Result<(), PoolReleaseError> {
+    if pool != r.pool {
+        return .Err(.WrongPool)
+    }
+    let idx = slot.to_u64()
+    if idx >= POOL_RING_SLOTS {
+        return .Err(.InvalidSlot)
+    }
+    if !r.slots[idx].in_flight {
+        return .Err(.NotInFlight)
+    }
+    if r.slots[idx].generation != generation {
+        return .Err(.StaleGeneration { expected: r.slots[idx].generation, got: generation })
+    }
+    r.slots[idx].in_flight = false
+    .Ok(())
+}
+
+// --- Generic ba-ext v2 binary body codecs ---
+
+@derive(std.Eq)
+pub struct ExtStateSyncEntry {
+    pub entity: str = ""
+    pub slot_id: str = ""
+    pub blake3: [u8; 32] = [0u8; 32]
+    pub bytes: Vec<u8> = []
+}
+
+priv fn b2_ext_push_bytes(mut out: Vec<u8>, b: [u8]) {
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+priv fn b2_ext_push_str(mut out: Vec<u8>, s: str) {
+    b2_ext_push_bytes(mut out, std.bytes.of_str(s))
+}
+
+pub fn encode_ext_state_sync(entries: Vec<ExtStateSyncEntry>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u32_le(entries.len().to_u32())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        b2_ext_push_str(mut out, entries[i].entity)
+        b2_ext_push_str(mut out, entries[i].slot_id)
+        out.push_bytes(entries[i].blake3.to_vec())
+        b2_ext_push_bytes(mut out, entries[i].bytes)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn b2_ext_decode_sync(body: [u8]) -> Vec<ExtStateSyncEntry> fails { B2Err } {
+    let d = b2_new_dec(body)
+    let n = d.count()?
+    let out: Vec<ExtStateSyncEntry> = Vec.with_capacity<ExtStateSyncEntry>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let entity = d.string()?
+        let slot_id = d.string()?
+        let blake3 = d.hash()?
+        let bytes = d.bytes()?
+        out.push(ExtStateSyncEntry { entity: entity, slot_id: slot_id, blake3: blake3, bytes: bytes })
+        i = i + 1u64
+    }
+    d.finish()?
+    out
+}
+
+pub fn decode_ext_state_sync(body: [u8]) -> Result<Vec<ExtStateSyncEntry>, str> {
+    try {
+        .Ok(b2_ext_decode_sync(body)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn encode_ext_state_get_args(entity: str, slot_id: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    b2_ext_push_str(mut out, entity)
+    b2_ext_push_str(mut out, slot_id)
+    out
+}
+
+priv fn b2_ext_decode_get_args(args: [u8]) -> (str, str) fails { B2Err } {
+    let d = b2_new_dec(args)
+    let entity = d.string()?
+    let slot_id = d.string()?
+    d.finish()?
+    (entity, slot_id)
+}
+
+pub fn decode_ext_state_get_args(args: [u8]) -> Result<(str, str), str> {
+    try {
+        .Ok(b2_ext_decode_get_args(args)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn encode_ext_state_get_reply(found: bool, blake3: [u8; 32], bytes: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(37u64 + bytes.len())
+    out.push_byte(if found { 1u8 } else { 0u8 })
+    out.push_bytes(blake3.to_vec())
+    b2_ext_push_bytes(mut out, bytes)
+    out
+}
+
+priv fn b2_ext_decode_get_reply(val: [u8]) -> (bool, [u8; 32], Vec<u8>) fails { B2Err } {
+    let d = b2_new_dec(val)
+    let found = d.u8()? != 0u8
+    let h = d.hash()?
+    let bytes = d.bytes()?
+    d.finish()?
+    (found, h, bytes)
+}
+
+pub fn decode_ext_state_get_reply(val: [u8]) -> Result<(bool, [u8; 32], Vec<u8>), str> {
+    try {
+        .Ok(b2_ext_decode_get_reply(val)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn encode_ext_state_set_args(entity: str, slot_id: str, bytes: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    b2_ext_push_str(mut out, entity)
+    b2_ext_push_str(mut out, slot_id)
+    b2_ext_push_bytes(mut out, bytes)
+    out
+}
+
+priv fn b2_ext_decode_set_args(args: [u8]) -> (str, str, Vec<u8>) fails { B2Err } {
+    let d = b2_new_dec(args)
+    let entity = d.string()?
+    let slot_id = d.string()?
+    let bytes = d.bytes()?
+    d.finish()?
+    (entity, slot_id, bytes)
+}
+
+pub fn decode_ext_state_set_args(args: [u8]) -> Result<(str, str, Vec<u8>), str> {
+    try {
+        .Ok(b2_ext_decode_set_args(args)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn encode_ext_state_set_reply(blake3: [u8; 32], len: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(36u64)
+    out.push_bytes(blake3.to_vec())
+    out.push_u32_le(len)
+    out
+}
+
+priv fn b2_ext_decode_set_reply(val: [u8]) -> ([u8; 32], u32) fails { B2Err } {
+    let d = b2_new_dec(val)
+    let h = d.hash()?
+    let len = d.u32()?
+    d.finish()?
+    (h, len)
+}
+
+pub fn decode_ext_state_set_reply(val: [u8]) -> Result<([u8; 32], u32), str> {
+    try {
+        .Ok(b2_ext_decode_set_reply(val)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn encode_ext_op_call_args(op_name: str, req: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    b2_ext_push_str(mut out, op_name)
+    b2_ext_push_bytes(mut out, req)
+    out
+}
+
+priv fn b2_ext_decode_op_call_args(args: [u8]) -> (str, Vec<u8>) fails { B2Err } {
+    let d = b2_new_dec(args)
+    let op_name = d.string()?
+    let req = d.bytes()?
+    d.finish()?
+    (op_name, req)
+}
+
+pub fn decode_ext_op_call_args(args: [u8]) -> Result<(str, Vec<u8>), str> {
+    try {
+        .Ok(b2_ext_decode_op_call_args(args)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn encode_ext_op_call_reply(resp: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4u64 + resp.len())
+    b2_ext_push_bytes(mut out, resp)
+    out
+}
+
+priv fn b2_ext_decode_op_call_reply(val: [u8]) -> Vec<u8> fails { B2Err } {
+    let d = b2_new_dec(val)
+    let resp = d.bytes()?
+    d.finish()?
+    resp
+}
+
+pub fn decode_ext_op_call_reply(val: [u8]) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(b2_ext_decode_op_call_reply(val)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn encode_ext_panel_v2_args(panel_id: str, entity: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    b2_ext_push_str(mut out, panel_id)
+    b2_ext_push_str(mut out, entity)
+    out
+}
+
+priv fn b2_ext_decode_panel_v2_args(args: [u8]) -> (str, str) fails { B2Err } {
+    let d = b2_new_dec(args)
+    let panel_id = d.string()?
+    let entity = d.string()?
+    d.finish()?
+    (panel_id, entity)
+}
+
+pub fn decode_ext_panel_v2_args(args: [u8]) -> Result<(str, str), str> {
+    try {
+        .Ok(b2_ext_decode_panel_v2_args(args)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn encode_ext_overlay_v2_args(overlay_id: str, entity: str, frame: f32, event: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    b2_ext_push_str(mut out, overlay_id)
+    b2_ext_push_str(mut out, entity)
+    out.push_u32_le(std.f32.to_bits(frame))
+    b2_ext_push_bytes(mut out, event)
+    out
+}
+
+priv fn b2_ext_decode_overlay_v2_args(args: [u8]) -> (str, str, f32, Vec<u8>) fails { B2Err } {
+    let d = b2_new_dec(args)
+    let overlay_id = d.string()?
+    let entity = d.string()?
+    let frame = d.f32()?
+    let event = d.bytes()?
+    d.finish()?
+    (overlay_id, entity, frame, event)
+}
+
+pub fn decode_ext_overlay_v2_args(args: [u8]) -> Result<(str, str, f32, Vec<u8>), str> {
+    try {
+        .Ok(b2_ext_decode_overlay_v2_args(args)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn encode_ext_overlay_v2_reply(bov1: [u8], updated_state: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + bov1.len() + updated_state.len())
+    b2_ext_push_bytes(mut out, bov1)
+    b2_ext_push_bytes(mut out, updated_state)
+    out
+}
+
+priv fn b2_ext_decode_overlay_v2_reply(val: [u8]) -> (Vec<u8>, Vec<u8>) fails { B2Err } {
+    let d = b2_new_dec(val)
+    let bov1 = d.bytes()?
+    let updated = d.bytes()?
+    d.finish()?
+    (bov1, updated)
+}
+
+pub fn decode_ext_overlay_v2_reply(val: [u8]) -> Result<(Vec<u8>, Vec<u8>), str> {
+    try {
+        .Ok(b2_ext_decode_overlay_v2_reply(val)?)
+    } catch {
+        B2Err { msg } => .Err(msg),
+    }
+}
+
+pub fn encode_ephem_ext_state_meta(entity: str, slot_id: str) -> Vec<u8> {
+    encode_ext_state_get_args(entity, slot_id)
+}
+
+pub fn decode_ephem_ext_state_meta(meta: [u8]) -> Result<(str, str), str> {
+    decode_ext_state_get_args(meta)
+}
+
+pub fn encode_ephem_ext_overlay_meta(overlay_id: str, entity: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    b2_ext_push_str(mut out, overlay_id)
+    b2_ext_push_str(mut out, entity)
+    out
+}
+
+pub fn decode_ephem_ext_overlay_meta(meta: [u8]) -> Result<(str, str), str> {
+    decode_ext_panel_v2_args(meta)
+}
+

@@ -15,7 +15,7 @@ use ba_cloth_gpu::{
     softbody::{Cage, Material, PRESETS, SoftSolver},
 };
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 
 #[derive(serde::Deserialize)]

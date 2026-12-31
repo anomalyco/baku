@@ -6,13 +6,38 @@ use ba_commands::handlers::{gpu, render};
 use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
 use ba_core::dom::ShimError;
 use ba_fluid_gpu::{gpu_context::GpuContext, interop::Export};
-use ba_protocol::BaConfig;
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::BaConfig;
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 use tear_pbt::prelude::*;
 
 #[path = "support/scene.rs"]
 mod scene;
+
+struct HeldPermit(std::fs::File);
+
+impl Drop for HeldPermit {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_permit(limit: usize, prefix: &std::path::Path) -> HeldPermit {
+    for index in 1..=limit.max(1) {
+        let path = std::path::PathBuf::from(format!("{}-{index}.lock", prefix.display()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .expect("open gpu permit lock");
+        if file.try_lock().is_ok() {
+            return HeldPermit(file);
+        }
+    }
+    panic!("no free GPU permit");
+}
 
 fn descriptors() -> usize {
     let folder = if cfg!(target_os = "linux") {
@@ -37,11 +62,10 @@ fn topology_and_handoff() {
         ),
         ..Default::default()
     };
-    let _permit = ba_supervisor::Permit::acquire_with_prefix(
+    let _permit = acquire_permit(
         cfg.max_gpu_sessions,
-        &ba_supervisor::gpu_slot_prefix(&cfg),
-    )
-    .unwrap();
+        &ba_commands::engine_os::gpu_slot_prefix(&cfg),
+    );
     gpu::run_command(gpu::settings(&cfg, true), || {
         gpu::acquire()?;
         let mut engine = NativeEngine::init_default(true).unwrap();

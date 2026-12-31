@@ -1,0 +1,209 @@
+namespace ba_mcp
+
+// The MCP image blocks of a result (crates/ba-mcp/src/image.rs).
+// A command's pictures travel as ImageContent blocks, never as base64 in the
+// text: preview.path and each entry of previews (compact posted review skips
+// trials_omitted), in order, each once. PNG/JPEG only; no decode or resize.
+
+pub struct Attached {
+    pub images: Vec<(str, std.json.Value)>
+    pub warnings: Vec<str>
+    pub omitted: Vec<str>
+}
+
+pub fn preview_paths(result: std.json.Value) -> Vec<str> {
+    let paths = Vec.new<str>()
+    let skip: u64 = 0u64
+    let post = ba_protocol.json_obj_get(result.clone(), "post") ?? std.json.Value.Null
+    let post_preview = ba_protocol.json_obj_get(post, "preview") ?? std.json.Value.Null
+    if ba_protocol.json_obj_get(post_preview, "trials_omitted") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            skip = n
+        }
+    }
+    let preview = ba_protocol.json_obj_get(result.clone(), "preview") ?? std.json.Value.Null
+    if ba_protocol.json_obj_get(preview, "path") is .Some(p) {
+        if p.as_str() is .Some(s) {
+            if !str_vec_contains(paths.clone(), s.clone()) {
+                paths.push(s)
+            }
+        }
+    }
+    if ba_protocol.json_obj_get(result.clone(), "previews") is .Some(list) {
+        if list is .List { items } {
+            let start = if skip < items.len() { skip } else { items.len() }
+            let i: u64 = start
+            while i < items.len() {
+                if items[i].as_str() is .Some(s) {
+                    if !str_vec_contains(paths.clone(), s.clone()) {
+                        paths.push(s)
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+    paths
+}
+
+priv fn str_vec_contains(xs: Vec<str>, s: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == s {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn attach(paths: Vec<str>, budget: u64, base: u64) -> Attached needs { std.sys.Fs, std.sys.Env } {
+    let warnings = Vec.new<str>()
+    let sized = Vec.new<(str, u64)>()
+    for path in paths {
+        match encoded_len(path.clone()) {
+            .Ok(len) => sized.push((path.clone(), len)),
+            .Err(warning) => warnings.push(warning),
+        }
+    }
+    let used = base
+    for w in warnings.clone() {
+        used = used + warning_cost(w)
+    }
+    let images = Vec.new<(str, std.json.Value)>()
+    let next: u64 = 0u64
+    while next < sized.len() {
+        let path = sized[next].0.clone()
+        let len = sized[next].1
+        let rest = Vec.new<str>()
+        let j: u64 = next + 1u64
+        while j < sized.len() {
+            rest.push(sized[j].0.clone())
+            j = j + 1u64
+        }
+        let reserve = if rest.len() == 0u64 {
+            0u64
+        } else {
+            warning_cost(omitted_or_warning(rest, paths.len()))
+        }
+        if used + len + 1u64 + reserve > budget {
+            break
+        }
+        match from_path(path.clone()) {
+            .Ok(image) => {
+                used = used + serialized_len(image.clone()) + 1u64
+                images.push((path.clone(), image))
+            }
+            .Err(warning) => {
+                used = used + warning_cost(warning.clone())
+                warnings.push(warning)
+            }
+        }
+        next = next + 1u64
+    }
+    let omitted = Vec.new<str>()
+    let k: u64 = next
+    while k < sized.len() {
+        omitted.push(sized[k].0.clone())
+        k = k + 1u64
+    }
+    Attached { images: images, warnings: warnings, omitted: omitted }
+}
+
+priv fn omitted_or_warning(rest: Vec<str>, total: u64) -> str {
+    omitted_warning(rest, total)
+}
+
+pub fn omitted_warning(omitted: Vec<str>, total: u64) -> str {
+    let paths = std.text.with_capacity(128u64)
+    let i: u64 = 0
+    while i < omitted.len() {
+        if i > 0u64 {
+            paths.push(", ")
+        }
+        paths.push(omitted[i].clone())
+        i = i + 1
+    }
+    let limit_mib = MAX_REPLY_BYTES >> 20
+    "${omitted.len()} of ${total} preview images not attached: they would take the reply past the ${limit_mib} MiB MCP reply limit. Their paths, in order: ${paths}. Each is also in previews. To view them, read the files, tile them into one image with render_contact_sheet {\"images\": [...]}, or render fewer previews per call."
+}
+
+priv fn warning_cost(warning: str) -> u64 {
+    let encoded = serialized_len(.Str { value: warning.clone() })
+    let marker = "\"warnings\":[],".len()
+    3u64 * (encoded + 1u64) + 3u64 * marker
+}
+
+pub fn serialized_len(value: std.json.Value) -> u64 {
+    ba_protocol.json_encode_sorted(value).len()
+}
+
+priv fn block(data: str, mime: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("data", .Str { value: data.clone() })
+    o.push("mimeType", .Str { value: mime.clone() })
+    o.push("type", .Str { value: "image" })
+    o.finish()
+}
+
+priv fn sniff_mime(bytes: [u8]) -> Option<str> {
+    if bytes.len() >= 8u64 && bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4eu8 && bytes[3] == 0x47u8 && bytes[4] == 0x0du8 && bytes[5] == 0x0au8 && bytes[6] == 0x1au8 && bytes[7] == 0x0au8 {
+        return .Some("image/png")
+    }
+    if bytes.len() >= 3u64 && bytes[0] == 0xffu8 && bytes[1] == 0xd8u8 && bytes[2] == 0xffu8 {
+        return .Some("image/jpeg")
+    }
+    .None
+}
+
+priv fn mi_io_text(e: std.sys.IoError) -> str {
+    let kind = e.kind
+    let message = kind.message()
+    let mac = ba_protocol.is_macos()
+    let win = ba_protocol.is_windows()
+    if win {
+        return message
+    }
+    let code: i64 = match kind {
+        .NotFound => 2i64,
+        .Denied => 13i64,
+        .Exists => 17i64,
+        .NotDir => 20i64,
+        .IsDir => 21i64,
+        .Invalid => 22i64,
+        .NotEmpty => if mac { 66i64 } else { 39i64 },
+        .TimedOut => if mac { 60i64 } else { 110i64 },
+        .BrokenPipe => 32i64,
+        .UnexpectedEof => { return message }
+        .WouldBlock => if mac { 35i64 } else { 11i64 },
+        .NotPermitted => 1i64,
+        .Other { code } => code.to_i64(),
+    }
+    "${message} (os error ${code})"
+}
+
+priv fn encoded_len(path: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Env } {
+    let file = ba_protocol.expand_home(path.clone())
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(file)
+    let bytes = match st_res {
+        .Ok(st) => st.len,
+        .Err(e) => return .Err("No image attached: cannot read ${path}: ${mi_io_text(e)}."),
+    }
+    let base64 = ((bytes + 2u64) / 3u64) * 4u64
+    .Ok(serialized_len(block("", "image/jpeg")) + base64)
+}
+
+priv fn from_path(path: str) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env } {
+    let file = ba_protocol.expand_home(path.clone())
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(file)
+    let bytes = match read_res {
+        .Ok(b) => b,
+        .Err(e) => return .Err("No image attached: cannot read ${path}: ${mi_io_text(e)}."),
+    }
+    let mime = match sniff_mime(bytes) {
+        .Some(m) => m,
+        .None => return .Err("No image attached: ${path} is not a PNG or JPEG image."),
+    }
+    let data = std.enc.base64_str(bytes, .Standard)
+    .Ok(block(data, mime))
+}

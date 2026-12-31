@@ -41,7 +41,7 @@ count = 16
 name = "routed-streams"
 kind = "iroh"
 host = "render-worker"
-binary = "ba-ui-bridge"
+binary = "ba"
 count = 16
 
 [[watchers]]

@@ -12,7 +12,7 @@ use ba_core::dom::{
     media::ImagePixels,
 };
 use ba_blend::mesh::Mesh as BlendMesh;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

@@ -15,7 +15,7 @@ use ba_ffi::sim_persist::{
     bfluid01_frame_name,
 };
 use ba_fluid_gpu::sequence::{Layer, MANIFEST, Sequence, Surface, droplet_axes};
-use ba_protocol::farm::sim_bundle::{
+use crate::farm_abi::sim_bundle::{
     self, ActorTrack, FluidLayer, FluidSample, FluidTrack, Liquid01Sample, Liquid01Track, SimIndex,
     SnowChunk, SnowSample, SnowTrack,
 };
@@ -551,7 +551,7 @@ struct Scratch {
 
 impl Scratch {
     fn include(&mut self, layer: Layer, index: Option<&Span>, sample: &Sample) -> Result<()> {
-        use ba_protocol::farm::{WORKER_FILE_BYTES, WORKER_SCRATCH_BYTES};
+        use crate::farm_abi::{WORKER_FILE_BYTES, WORKER_SCRATCH_BYTES};
         if index.is_none() && layer != Layer::Vdb {
             return Ok(());
         }
@@ -1271,7 +1271,7 @@ impl Bundle {
 
     /// Only called after the worker has verified the entire farm manifest.
     pub fn parse(bytes: Mmap) -> Result<Self> {
-        let linked = ba_protocol::farm::linked::Index::parse(&bytes).map_err(anyhow::Error::msg)?;
+        let linked = crate::farm_abi::linked::Index::parse(&bytes).map_err(anyhow::Error::msg)?;
         let scene = &bytes[..linked.map_or(bytes.len(), |i| i.scene_len)];
         if scene.ends_with(sim_bundle::MAGIC) {
             let (sim, _payload_end) = SimIndex::parse_from_scene(scene)
@@ -1398,7 +1398,7 @@ impl Bundle {
             .collect();
         let required = super::eligible_rooted(engine, root, &names)?;
         if let Some(root) = root {
-            let index = ba_protocol::farm::linked::Index::parse(&self.bytes)
+            let index = crate::farm_abi::linked::Index::parse(&self.bytes)
                 .map_err(|_| MISSING_DATA)?
                 .ok_or(MISSING_DATA)?;
             let provided = index
@@ -1684,9 +1684,9 @@ pub struct Local {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod stream;
 
-fn playback_error(e: impl std::fmt::Display) -> ba_protocol::CommandError {
-    ba_protocol::CommandError::new(
-        ba_protocol::ErrorCode::InvalidState,
+fn playback_error(e: impl std::fmt::Display) -> ba_core::engine_abi::CommandError {
+    ba_core::engine_abi::CommandError::new(
+        ba_core::engine_abi::ErrorCode::InvalidState,
         format!("Baku Fluid playback: {e:#}"),
     )
 }
@@ -1798,8 +1798,8 @@ impl Local {
         &self,
         engine: &mut NativeEngine,
         frame: i32,
-        mut draw: impl FnMut(&mut NativeEngine) -> Result<T, ba_protocol::CommandError>,
-    ) -> Result<T, ba_protocol::CommandError> {
+        mut draw: impl FnMut(&mut NativeEngine) -> Result<T, ba_core::engine_abi::CommandError>,
+    ) -> Result<T, ba_core::engine_abi::CommandError> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.snow.is_empty()
             && self.liquid01.is_empty()
@@ -2086,11 +2086,11 @@ impl BoundFrame {
     }
 
     /// Restore the scene checkpoint captured before binding this frame.
-    pub fn finish(mut self, engine: &mut NativeEngine) -> Result<(), ba_protocol::CommandError> {
+    pub fn finish(mut self, engine: &mut NativeEngine) -> Result<(), ba_core::engine_abi::CommandError> {
         if let Some(cp) = self.checkpoint.take() {
             engine.restore(&cp).map_err(|e| {
-                ba_protocol::CommandError::new(
-                    ba_protocol::ErrorCode::InvalidState,
+                ba_core::engine_abi::CommandError::new(
+                    ba_core::engine_abi::ErrorCode::InvalidState,
                     format!("Restoring fluid playback: {e}"),
                 )
             })?;
@@ -2370,7 +2370,7 @@ fn staging_limits_count_retained_volumes_and_only_one_proxy() {
         data: Some(0..bytes),
         scalars: None,
     };
-    let file = ba_protocol::farm::WORKER_FILE_BYTES as usize;
+    let file = crate::farm_abi::WORKER_FILE_BYTES as usize;
     let mut peak = Scratch::default();
     assert!(peak.include(Layer::Vdb, None, &sample(file + 1)).is_err());
     let index = 0..200;
@@ -2402,7 +2402,7 @@ fn oversized_vdb_is_refused_before_payload_copy() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let file = File::create(root.join("smoke.vdb")).unwrap();
-    file.set_len(ba_protocol::farm::WORKER_FILE_BYTES + 1)
+    file.set_len(crate::farm_abi::WORKER_FILE_BYTES + 1)
         .unwrap();
     let source = Source {
         managed: false,

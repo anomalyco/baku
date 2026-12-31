@@ -509,7 +509,7 @@ test "lifecycle_unclaimed_lease_ns parses BAKU_UNCLAIMED" {
 }
 
 test "jobs submit, take_next, finish, cancel, checkpoint, and restore" {
-    provide { std.sys.Host, ba_bridge.Bridge, Os } {
+    provide { std.sys.Host, ba_bridge.Bridge, Os, ba_supervisor.SupOs } {
         let ctx = ctx_new(DaemonMeta.empty(), 0u8, 0u64)
         jobs_init(16u64)
         assert jobs_is_idle()

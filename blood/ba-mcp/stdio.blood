@@ -1,0 +1,430 @@
+namespace ba_mcp
+
+// Process-level stdio entry point used by 'ba mcp' (crates/ba-mcp/src/stdio.rs).
+
+pub fn msp_env_flag(name: str) -> Option<bool> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let trimmed = std.text.trim(std.text.replace(raw.clone(), "\t", " "))
+            let lower = std.text.replace(trimmed, " ", "")
+            if lower == "1" || lower == "true" || lower == "yes" || lower == "on" {
+                return .Some(true)
+            }
+            if lower == "0" || lower == "false" || lower == "no" || lower == "off" {
+                return .Some(false)
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+pub fn msp_session_name(raw: Option<str>) -> str needs { std.sys.Env } {
+    if raw is .Some(v) {
+        if std.text.trim(v.clone()).len() > 0u64 {
+            return v.clone()
+        }
+    }
+    match std.sys.Env.var("BAKU_SESSION") {
+        .Some(s) => s.clone(),
+        .None => "default".clone()
+    }
+}
+
+priv fn msp_all_ws(bytes: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if !(b == 0x20u8 || b == 0x09u8 || b == 0x0au8 || b == 0x0du8) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn msp_canonical_project(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let resolved = try { std.sys.Fs.resolve(path.clone())? } catch { _ => {
+        return .Err("--edit ${path} is not an existing project directory: No such file or directory")
+    } }
+    let st = try { std.sys.Fs.stat(resolved.clone())? } catch { _ => {
+        return .Err("--edit ${path} is not an existing project directory: No such file or directory")
+    } }
+    if st.kind is .File {
+        let name = match std.path.file_name_view(resolved.clone()) {
+            .Some(n) => n.to_owned(),
+            .None => "".clone()
+        }
+        if name == "project.json" {
+            if std.path.parent_view(resolved.clone()) is .Some(p) {
+                return .Ok(p.to_owned())
+            }
+        }
+        return .Err("--edit ${path} is not a directory")
+    }
+    if st.kind is .Dir {
+        return .Ok(resolved.clone())
+    }
+    .Err("--edit ${path} is not a directory")
+}
+
+priv fn msp_extract_opt(tokens: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let t = tokens[i].clone()
+        if t == flag {
+            if i + 1u64 < tokens.len() {
+                return .Some(tokens[i + 1u64].clone())
+            }
+        }
+        let prefix = "${flag}="
+        if std.text.starts_with(t.clone(), prefix.clone()) {
+            return .Some(t[prefix.len()..].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn msp_has_flag(tokens: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        if tokens[i] == flag {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Run the MCP server over stdin/stdout until EOF and return the process exit code.
+pub fn mcp_serve_stdio(opts: McpOptions) -> i32 needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+    let session = msp_session_name(opts.session.clone())
+    let debug = msp_env_flag("BAKU_MCP_DEBUG") ?? false
+    let runtime_env = std.sys.Env.var("BAKU_RUNTIME_DIR")
+    let runtime_dir_opt: Option<str> = runtime_env
+    if opts.runtime_dir is .Some(rd) {
+        runtime_dir_opt = .Some(rd.clone())
+    }
+    let root = ba_supervisor.resolve_runtime_root(runtime_dir_opt.clone())
+    let socket_env = std.sys.Env.var("BAKU_SOCKET")
+    let socket_opt: Option<str> = socket_env
+    if opts.socket is .Some(s) {
+        socket_opt = .Some(s.clone())
+    }
+    let fixed = socket_opt is .Some(_)
+    let token_opt: Option<str> = .None
+    if fixed {
+        token_opt = std.sys.Env.var("BAKU_TOKEN")
+    }
+    if opts.token is .Some(t) {
+        token_opt = .Some(t.clone())
+    }
+    let env_auto = msp_env_flag("BAKU_MCP_AUTOSTART")
+    let autostart = if opts.no_start || opts.strict {
+        false
+    } else {
+        env_auto ?? !fixed
+    }
+    let routing = SessionClientOptions {
+        session_id: session.clone(),
+        runtime_dir: .Some(root.clone()),
+        socket_path: socket_opt.clone(),
+        token: token_opt.clone(),
+        autostart: autostart,
+        respect_env: false,
+        daemon_bin: .None,
+        cli_bin: .None,
+        extensions: .None,
+        idle_shutdown_secs: opts.idle_shutdown_secs,
+    }
+    let legacy_opts = routing.clone()
+    let legacy_client = SessionClient.new(legacy_opts)
+    // Tasks config is read once at startup (config tasks).
+    let cfg = ba_protocol.BaConfig.default()
+    match ba_protocol.BaConfig.load() {
+        .Ok(c) => { cfg = c.clone() }
+        .Err(_) => {}
+    }
+    let tasks_on = cfg.tasks
+    if opts.tasks_override is .Some(b) {
+        tasks_on = b
+    }
+    let tasks_root = root.clone()
+    let opts2 = opts.clone()
+    if opts.edit_enabled {
+        let .Some(raw_edit) = opts.edit_project else {
+            std.sys.Stdio.eprintln("--edit needs a project directory")
+            return 2
+        }
+        match msp_canonical_project(raw_edit.clone()) {
+            .Ok(project) => { opts2.edit_project = .Some(project.clone()) }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg.clone())
+                return 2
+            }
+        }
+    } else {
+        opts2.edit_project = .None
+    }
+    let guide_md = ba_bridge.rt_static_str(1u8)
+    let server_res = mss_new_server(move legacy_client, opts2.clone(), routing.clone(), tasks_on, cfg.clone(), guide_md.clone(), session.clone(), tasks_root.clone())
+    let server = match server_res {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Stdio.eprintln("mcp server: ${e}")
+            return 1
+        }
+    }
+    // Build the modern worker config snapshot.
+    let strict_modern = !routing.autostart || is_fixed_socket(routing.clone())
+    let tools_addressed = ToolIndex.addressed(server.registry_full.clone(), strict_modern)
+    let guide_prefix = if strict_modern { ATTACH_GUIDE.clone() } else { GUIDE.clone() }
+    let instructions_full = "${guide_prefix}\n\n${server.instructions}"
+    let config = McpConfig {
+        compact: server.compact,
+        output_schema: server.output_schema,
+        edit_project: server.edit_project.clone(),
+        tasks_on: tasks_on,
+        tasks_root: tasks_root.clone(),
+        tasks_cfg: cfg.clone(),
+        routing: routing.clone(),
+        tools_addressed: tools_addressed,
+        guide_md: guide_md.clone(),
+        instructions_full: instructions_full,
+    }
+    let pool = match msp_pool_new(move config) {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Stdio.eprintln("mcp pool: ${e}")
+            return 1
+        }
+    }
+    let serve_res = msp_serve_loop(mut server, move pool, session.clone(), debug)
+    match serve_res {
+        .Ok(code) => code,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("[baku-mcp] stdio transport error: ${error}")
+            1
+        }
+    }
+}
+
+priv fn msp_serve_loop(mut server: McpServer, move pool: Pool, session: str, debug: bool) -> Result<i32, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+    let handled: u64 = 0u64
+    let line = Vec.new<u8>()
+    let overlong = false
+    let eof = false
+    let fail_msg: Option<str> = .None
+    while !eof && fail_msg is .None {
+        match pool.check() {
+            .Ok(_) => {}
+            .Err(e) => { fail_msg = .Some(e.clone()); break }
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n_res: Option<u64> = try { .Some(std.sys.Stdio.read_in(mut chunk)?) } catch { _ => .None }
+        let n = match n_res {
+            .Some(n) => n,
+            .None => { fail_msg = .Some("stdin read failed".clone()); break }
+        }
+        if n == 0u64 {
+            eof = true
+            if overlong {
+                let resp = error_response(.Null, ProtocolError.new(PARSE_ERROR, "JSON-RPC message exceeds ${MAX_FRAME_BYTES} bytes"))
+                match pool.write(resp) { .Ok(_) => {}, .Err(e) => { fail_msg = .Some(e.clone()) } }
+            } else if line.len() > 0u64 && !msp_all_ws(line.clone()) {
+                let h = handled + 1u64
+                handled = h
+                let r = msp_process_line(mut server, mut pool, line.clone(), h)
+                match r { .Ok(_) => {}, .Err(e) => { fail_msg = .Some(e.clone()) } }
+            }
+            break
+        }
+        let data = chunk.view_of()
+        let start = 0u64
+        let i: u64 = 0u64
+        while i < data.len() && fail_msg is .None {
+            if data[i] == 0x0au8 {
+                let seg = data[start..i]
+                if !overlong {
+                    if line.len() + seg.len() > MAX_FRAME_BYTES {
+                        overlong = true
+                        line.clear()
+                    } else {
+                        line.push_bytes(seg)
+                    }
+                }
+                if overlong {
+                    let resp = error_response(.Null, ProtocolError.new(PARSE_ERROR, "JSON-RPC message exceeds ${MAX_FRAME_BYTES} bytes"))
+                    match pool.write(resp) { .Ok(_) => {}, .Err(e) => { fail_msg = .Some(e.clone()) } }
+                } else if line.len() > 0u64 && !msp_all_ws(line.clone()) {
+                    let h = handled + 1u64
+                    handled = h
+                    match msp_process_line(mut server, mut pool, line.clone(), h) {
+                        .Ok(_) => {}
+                        .Err(e) => { fail_msg = .Some(e.clone()) }
+                    }
+                }
+                line.clear()
+                overlong = false
+                start = i + 1u64
+            }
+            i = i + 1u64
+        }
+        if start < data.len() && !overlong && fail_msg is .None {
+            let seg = data[start..data.len()]
+            if line.len() + seg.len() > MAX_FRAME_BYTES {
+                overlong = true
+                line.clear()
+            } else {
+                line.push_bytes(seg)
+            }
+        }
+    }
+    server.close()
+    pool.drain(EOF_GRACE_MS)
+    msp_pool_shutdown(move pool)
+    if fail_msg is .Some(e) {
+        return .Err(e.clone())
+    }
+    if debug {
+        std.sys.Stdio.eprintln("[${SERVER_NAME}/${server_version()}] MCP session '${session}' closed after ${handled} message(s)")
+    }
+    .Ok(0)
+}
+
+priv fn msp_process_line(mut server: McpServer, mut pool: Pool, line: Vec<u8>, handled: u64) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+    let _ = handled
+    let text_opt: Option<str> = try { .Some(std.text.from_utf8_slice(line.clone())?) } catch { _ => .None }
+    if text_opt is .None {
+        let resp = error_response(.Null, ProtocolError.new(PARSE_ERROR, "Invalid UTF-8: invalid sequence"))
+        return pool.write(resp)
+    }
+    let .Some(text) = text_opt else { return .Ok(()) }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text.clone())?) } catch { _ => .None }
+    if parsed is .None {
+        let resp = error_response(.Null, ProtocolError.new(PARSE_ERROR, "Parse error: invalid JSON"))
+        return pool.write(resp)
+    }
+    let .Some(message) = parsed else { return .Ok(()) }
+    // notifications/cancelled is handled on the reader, never queued.
+    let is_cancel = ba_protocol.json_str(message.clone(), "jsonrpc") == .Some("2.0")
+        && ba_protocol.json_obj_get(message.clone(), "id") is .None
+        && ba_protocol.json_str(message.clone(), "method") == .Some("notifications/cancelled")
+    if is_cancel {
+        if ba_protocol.json_obj_get(message.clone(), "params") is .Some(params) {
+            if ba_protocol.json_obj_get(params, "requestId") is .Some(req_id) {
+                if valid_request_id(req_id.clone()) {
+                    let _ = pool.cancel(req_id.clone())
+                    return .Ok(())
+                }
+            }
+        }
+        return .Ok(())
+    }
+    let no_id = ba_protocol.json_obj_get(message.clone(), "id") is .None
+    let method_str = ba_protocol.json_str(message.clone(), "method") ?? "".clone()
+    let notification = no_id && std.text.starts_with(method_str.clone(), "notifications/")
+    let identified = !no_id
+    match server.prepare(message.clone()) {
+        .Err(response) => {
+            pool.write(response)
+        }
+        .Ok(false) => {
+            let out = server.handle_message(message.clone(), { notif => { let _ = msp_enqueue_frame(pool.writer, notif) } })
+            match out {
+                .Some(response) => pool.write(response),
+                .None => .Ok(())
+            }
+        }
+        .Ok(true) => {
+            if notification {
+                let out = server.handle_message(message.clone(), { notif => { let _ = msp_enqueue_frame(pool.writer, notif) } })
+                match out {
+                    .Some(response) => pool.write(response),
+                    .None => .Ok(())
+                }
+            } else if !identified {
+                let resp = error_response(.Null, ProtocolError.new(INVALID_REQUEST, "Missing JSON-RPC 'id'"))
+                pool.write(resp)
+            } else {
+                match pool.admit(server, message.clone(), line.len()) {
+                    .Ok(_) => .Ok(()),
+                    .Err(response) => pool.write(response)
+                }
+            }
+        }
+    }
+}
+
+/// CLI entry for 'ba mcp' matching crates/ba-cli/src/host_bridge.rs::run_mcp.
+pub fn mcp_run_cli(args: Vec<str>, runtime_dir: str, session: Option<str>, socket: Option<str>, token: Option<str>, no_start: bool, idle_shutdown_secs: Option<u64>, pretty: bool) -> i32 needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+    let _ = pretty
+    let opts = McpOptions.default()
+    opts.session = session.clone()
+    if runtime_dir.len() > 0u64 {
+        opts.runtime_dir = .Some(runtime_dir.clone())
+    }
+    opts.socket = socket.clone()
+    opts.token = token.clone()
+    opts.no_start = no_start
+    opts.idle_shutdown_secs = idle_shutdown_secs
+    opts.compact = true
+    if msp_has_flag(args.clone(), "--full") || msp_has_flag(args.clone(), "--legacy-registry-catalog") {
+        opts.compact = false
+    }
+    if msp_has_flag(args.clone(), "--compact") {
+        opts.compact = true
+    }
+    if msp_has_flag(args.clone(), "--no-start") {
+        opts.no_start = true
+    }
+    match msp_extract_opt(args.clone(), "--session") {
+        .Some(v) => { opts.session = .Some(v.clone()) }
+        .None => {}
+    }
+    match msp_extract_opt(args.clone(), "--runtime-dir") {
+        .Some(v) => { opts.runtime_dir = .Some(v.clone()) }
+        .None => {}
+    }
+    match msp_extract_opt(args.clone(), "--socket") {
+        .Some(v) => { opts.socket = .Some(v.clone()) }
+        .None => {}
+    }
+    match msp_extract_opt(args.clone(), "--token") {
+        .Some(v) => { opts.token = .Some(v.clone()) }
+        .None => {}
+    }
+    match msp_extract_opt(args.clone(), "--idle-shutdown") {
+        .Some(v) => {
+            let n = try { std.text.parse_u64(v.clone())? } catch { _ => 0u64 }
+            opts.idle_shutdown_secs = .Some(n)
+        }
+        .None => {}
+    }
+    match msp_extract_opt(args.clone(), "--edit") {
+        .Some(v) => {
+            opts.edit_enabled = true
+            opts.edit_project = .Some(v.clone())
+        }
+        .None => {}
+    }
+    if msp_has_flag(args.clone(), "--edit") {
+        opts.edit_enabled = true
+    }
+    match msp_extract_opt(args.clone(), "--tasks") {
+        .Some(v) => {
+            let lower = std.text.replace(v.clone(), " ", "")
+            if lower == "1" || lower == "true" || lower == "yes" || lower == "on" {
+                opts.tasks_override = .Some(true)
+            } else if lower == "0" || lower == "false" || lower == "no" || lower == "off" {
+                opts.tasks_override = .Some(false)
+            }
+        }
+        .None => {}
+    }
+    if msp_has_flag(args.clone(), "--strict") {
+        opts.strict = true
+    }
+    mcp_serve_stdio(opts)
+}

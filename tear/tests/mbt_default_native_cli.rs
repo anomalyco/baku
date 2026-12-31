@@ -1075,17 +1075,18 @@ cloth("Drape", {preset: "linen", frames: 2});
     assert!(!stderr.contains("gpu_wait"), "{stderr}");
 }
 /// One request to the session's daemon on its own socket, and the reply.
+#[cfg(unix)]
 fn daemon_request(dir: &Path, cmd: &str, params: Value) -> Value {
     use std::io::{Read, Write};
     let record: Value =
         serde_json::from_slice(&std::fs::read(dir.join("sessions/proof.json")).unwrap()).unwrap();
     let body = json!({
         "id": "test", "cmd": cmd, "params": params, "token": record["token"],
-        "protocol": ba_protocol::PROTOCOL_VERSION,
+        "protocol": ba_core::engine_abi::PROTOCOL_VERSION,
     })
     .to_string();
     let mut stream =
-        ba_protocol::transport::connect(Path::new(record["socket_path"].as_str().unwrap()))
+        std::os::unix::net::UnixStream::connect(Path::new(record["socket_path"].as_str().unwrap()))
             .unwrap();
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(60)))
@@ -1104,6 +1105,11 @@ fn daemon_request(dir: &Path, cmd: &str, params: Value) -> Value {
             return frame;
         }
     }
+}
+
+#[cfg(not(unix))]
+fn daemon_request(_dir: &Path, _cmd: &str, _params: Value) -> Value {
+    panic!("Unix socket requests are unsupported on this platform");
 }
 
 #[test]

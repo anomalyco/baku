@@ -984,43 +984,33 @@ priv fn admin_disable_if_idle(env: AdminEnv, self_role: Role) -> ()
 }
 
 pub fn admin_service_install(exe: str, role: Role) -> ()
-    needs { ba_bridge.Bridge } fails { FarmError } {
-    let w = BinWriter.new()
-    w.put_u8(1u8)
-    w.put_le_str(exe)
-    w.put_le_str(role.as_str())
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SERVICE_OP, w.into_vec().view_of())
-    if rc != 0i32 {
-        let msg = ba_bridge.take_err_str()
-        let detail = if msg.len() > 0u64 { msg } else { "login service install failed" }
-        fail admin_err(.Io, detail, "login service", "check the login service manager permissions")
+    needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process } fails { FarmError } {
+    match ba_supervisor.farm_service_install(exe, role.as_str()) {
+        .Ok(_) => {}
+        .Err(msg) => {
+            let detail = if msg.len() > 0u64 { msg } else { "login service install failed" }
+            fail admin_err(.Io, detail, "login service", "check the login service manager permissions")
+        }
     }
 }
 
 pub fn admin_service_uninstall(role: Role) -> ()
-    needs { ba_bridge.Bridge } fails { FarmError } {
-    let w = BinWriter.new()
-    w.put_u8(2u8)
-    w.put_le_str(role.as_str())
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SERVICE_OP, w.into_vec().view_of())
-    if rc != 0i32 {
-        let msg = ba_bridge.take_err_str()
-        let detail = if msg.len() > 0u64 { msg } else { "login service uninstall failed" }
-        fail admin_err(.Io, detail, "login service", "check the login service manager permissions")
+    needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process } fails { FarmError } {
+    match ba_supervisor.farm_service_uninstall(role.as_str()) {
+        .Ok(_) => {}
+        .Err(msg) => {
+            let detail = if msg.len() > 0u64 { msg } else { "login service uninstall failed" }
+            fail admin_err(.Io, detail, "login service", "check the login service manager permissions")
+        }
     }
 }
 
 pub fn admin_service_status(role: Role) -> bool
-    needs { ba_bridge.Bridge } fails { FarmError } {
-    let w = BinWriter.new()
-    w.put_u8(3u8)
-    w.put_le_str(role.as_str())
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SERVICE_OP, w.into_vec().view_of())
-    if rc != 0i32 {
-        return false
+    needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } fails { FarmError } {
+    match ba_supervisor.farm_service_status(role.as_str()) {
+        .Ok(v) => v,
+        .Err(_) => false,
     }
-    let out = ba_bridge.take_out_bytes()
-    out.len() >= 1u64 && out[0] == 1u8
 }
 
 pub fn admin_service_provision_allowed(env: AdminEnv, role: Role) -> bool
@@ -1033,7 +1023,7 @@ pub fn admin_service_provision_allowed(env: AdminEnv, role: Role) -> bool
 }
 
 pub fn admin_service_maybe_provision(env: AdminEnv, role: Role) -> ()
-    needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+    needs { FarmOs, std.sys.Fs, ba_bridge.Bridge , std.sys.Process , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
     let allowed = try { admin_service_provision_allowed(env, role)? } catch { FarmError { .. } => false }
     if !allowed {
         return
@@ -1090,7 +1080,7 @@ priv fn admin_revoke_after_stdout(env: AdminEnv, id: str) -> () needs { FarmOs, 
 }
 
 pub fn admin_revoke(env: AdminEnv, id: Hash32) -> ()
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs }
     fails { FarmError } {
     let roles = admin_existing_roles(env)?
     if roles.len() == 0u64 {
@@ -1434,7 +1424,7 @@ priv fn admin_has_worker_role(env: AdminEnv) -> bool needs { FarmOs } {
     has
 }
 
-priv fn admin_do_join(env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge } fails { FarmError } {
+priv fn admin_do_join(env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
     let ticket = admin_read_ticket()?
     let (worker_id, _paired) = admin_worker_identity(env)?
     let pairing = try { invite_parse(ticket, worker_id)? } catch { FarmError { kind, message, where_at, fix } => { fail admin_decode_worker_ticket_error(FarmError { kind, message, where_at, fix }, ticket) } }
@@ -1460,7 +1450,7 @@ priv fn admin_do_resume(env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.
     }
 }
 
-priv fn admin_dispatch(args: Vec<str>, env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge } fails { FarmError } {
+priv fn admin_dispatch(args: Vec<str>, env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
     if args.len() == 1u64 && args[0] == "id" {
         let id = admin_id(env)?
         admin_stdout_line(id)?
@@ -1587,7 +1577,7 @@ priv fn admin_parse_u64_arg(raw: str, msg: str) -> u64 fails { FarmError } {
 }
 
 pub fn admin_run(args: Vec<str>, env: AdminEnv) -> i32
-    needs { FarmOs, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs }
     fails { FarmError } {
     admin_dispatch(args, env)?
     0i32

@@ -17,8 +17,8 @@
 //! in-flight render check read, and asks Blender's render loop to stop at its next
 //! frame; it never ends the process. `Watch::stop` is therefore an intentional
 //! shutdown, and the module's tests can exercise loss in-process.
+use crate::wire_min::transport::Stream;
 use ba_commands::handlers::jobs as cmd_jobs;
-use ba_protocol::transport::Stream;
 use std::{
     io,
     sync::{
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn sees_the_author_close_its_end() {
-        let (worker, author) = ba_protocol::transport::pair().expect("socket pair");
+        let (worker, author) = crate::wire_min::transport::pair().expect("socket pair");
         let mut watcher = watch(&worker).expect("watch");
         let cancel = watcher.cancel_flag();
         assert!(!watcher.lost());
@@ -255,7 +255,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sees_a_write_half_close() {
-        let (worker, author) = ba_protocol::transport::pair().expect("socket pair");
+        let (worker, author) = crate::wire_min::transport::pair().expect("socket pair");
         let mut watcher = watch(&worker).expect("watch");
         author
             .shutdown(std::net::Shutdown::Write)
@@ -268,7 +268,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sees_a_close_behind_queued_commands() {
-        let (mut worker, mut author) = ba_protocol::transport::pair().expect("socket pair");
+        let (mut worker, mut author) = crate::wire_min::transport::pair().expect("socket pair");
         author.write_all(b"Reserve").expect("queued command");
         let mut watcher = watch(&worker).expect("watch");
         // The command is in the queue, its writer is not gone yet.
@@ -289,7 +289,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sees_a_half_close_behind_queued_commands() {
-        let (mut worker, mut author) = ba_protocol::transport::pair().expect("socket pair");
+        let (mut worker, mut author) = crate::wire_min::transport::pair().expect("socket pair");
         author.write_all(b"Reserve").expect("queued command");
         let mut watcher = watch(&worker).expect("watch");
         author
@@ -311,7 +311,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn queued_commands_are_not_a_loss() {
-        let (mut worker, mut author) = ba_protocol::transport::pair().expect("socket pair");
+        let (mut worker, mut author) = crate::wire_min::transport::pair().expect("socket pair");
         let mut watcher = watch(&worker).expect("watch");
         author.write_all(b"Reserve").expect("queued command");
         assert!(
@@ -333,7 +333,7 @@ mod tests {
     /// property of the code, not of a clock.
     #[test]
     fn a_stopped_watch_stays_quiet() {
-        let (worker, author) = ba_protocol::transport::pair().expect("socket pair");
+        let (worker, author) = crate::wire_min::transport::pair().expect("socket pair");
         let mut watcher = watch(&worker).expect("watch");
         watcher.stop();
         assert!(!watcher.lost());

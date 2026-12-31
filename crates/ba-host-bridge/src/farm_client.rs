@@ -1,28 +1,27 @@
 //! Thin local farm broker client for the pure-Blood host bridge.
 //!
-//! Implements `ba_protocol::farm::FarmClient` over the packed BFC1 protocol
+//! Implements `ba_commands::farm_abi::FarmClient` over the packed BFC1 protocol
 //! and the legacy-compatible BFI1 remote-run helpers. It contains no farm
 //! scheduler, lease, CAS, cloud-pool or trust logic; the broker and Blood host
 //! own every decision. Zero JSON is written to any new wire.
 
 use crate::actor_support::CloudPermit;
-use ba_commands::handlers::{jobs, session};
-use ba_protocol::farm::remote_run::{
-    IPC_TAG_COMPLETE, IPC_TAG_HEARTBEAT, IPC_TAG_PUBLISHED,
-    IPC_TAG_PULL_DONE, IPC_TAG_PULL_SCENE, IPC_TAG_REFUSED, IPC_TAG_REMOTE_RUN,
-    IPC_TAG_REMOTE_RUN_DONE, IPC_TAG_RENDERED, IPC_TAG_SCENE_CHUNK, IPC_TAG_START_REMOTE,
-    IPC_TAG_UPLOAD_READY, IPC_TAG_VERIFIED_FRAME, Reader, RemoteRunResult, RemoteRunSpec,
-    RemoteScenePin, Writer, decode_device as decode_wire_device, encode_device,
-    read_ipc_frame, write_ipc_frame,
+use crate::wire_min::transport::{self, Stream};
+use ba_commands::engine_os;
+use ba_commands::farm_abi::remote_run::{
+    IPC_TAG_COMPLETE, IPC_TAG_HEARTBEAT, IPC_TAG_PUBLISHED, IPC_TAG_PULL_DONE, IPC_TAG_PULL_SCENE,
+    IPC_TAG_REFUSED, IPC_TAG_REMOTE_RUN, IPC_TAG_REMOTE_RUN_DONE, IPC_TAG_RENDERED,
+    IPC_TAG_SCENE_CHUNK, IPC_TAG_START_REMOTE, IPC_TAG_UPLOAD_READY, IPC_TAG_VERIFIED_FRAME,
+    Reader, RemoteRunResult, RemoteRunSpec, RemoteScenePin, Writer,
+    decode_device as decode_wire_device, encode_device, read_ipc_frame, write_ipc_frame,
 };
-use ba_protocol::farm::{
-    Device, FarmClient, OfflineWorker, Outcome, Product, RenderLane, Roster, RunSpec, Unit,
-    Worker,
-    cloud_broker::encode_run_spec_le,
+use ba_commands::farm_abi::{
+    Device, FarmClient, OfflineWorker, Outcome, Product, RenderLane, Roster, RunSpec, Unit, Worker,
+    encode_run_spec_le,
     ext::{ExtCaps, ExtRequirement, ExtSource, InstalledExt},
 };
-use ba_protocol::transport::{self, Stream};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_commands::handlers::{jobs, session};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -76,7 +75,7 @@ pub(crate) struct BloodFarmClient {
 }
 
 pub(crate) fn install(root: &Path, session: &str) -> Result<(), String> {
-    ba_supervisor::validate_session_id(session).map_err(|e| e.to_string())?;
+    engine_os::validate_session_id(session).map_err(|e| e.to_string())?;
     let scope = scope_for(root)?;
     ba_commands::render_plan::install(Some(Box::new(BloodFarmClient {
         root: root.to_path_buf(),
@@ -98,7 +97,7 @@ pub(crate) fn scope_for(root: &Path) -> Result<[u8; 32], String> {
             root.display()
         ));
     }
-    let state_parent = ba_protocol::platform::state_dir();
+    let state_parent = ba_core::engine_abi::platform::state_dir();
     let state = state_parent.join("farm");
     if !state_parent.is_absolute() {
         return Err(format!(
@@ -112,11 +111,8 @@ pub(crate) fn scope_for(root: &Path) -> Result<[u8; 32], String> {
             state.display()
         ));
     }
-    let config = ba_protocol::platform::config_dir();
-    if !config.is_absolute()
-        || config == std::env::temp_dir().join("baku")
-        || config.is_symlink()
-    {
+    let config = ba_core::engine_abi::platform::config_dir();
+    if !config.is_absolute() || config == std::env::temp_dir().join("baku") || config.is_symlink() {
         return Err(format!(
             "farm configuration base {} must be a private, non-symlink local directory",
             config.display()
@@ -136,10 +132,6 @@ pub(crate) fn scope_for(root: &Path) -> Result<[u8; 32], String> {
     }
     let digest = Sha256::digest(&domain);
     Ok(digest.into())
-}
-
-pub(crate) fn rotate_generation(root: &Path, session: &str) -> Result<(), String> {
-    ba_supervisor::farm::rotate(root, session).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -249,8 +241,7 @@ fn cloud_only_refusal(reason: &str, detail: &str, hint: Option<&str>) -> Value {
 }
 
 fn refused(detail: Value) -> CommandError {
-    let is_missing_ext =
-        detail.get("reason").and_then(Value::as_str) == Some("missing_extension");
+    let is_missing_ext = detail.get("reason").and_then(Value::as_str) == Some("missing_extension");
     let is_cloud_only = detail
         .get("detail")
         .and_then(Value::as_str)
@@ -396,7 +387,7 @@ fn check_owner(stream: &Stream) -> Result<(), String> {
             return Err("missing peer identity".into());
         }
         // SAFETY: SO_PEERCRED returned a complete ucred.
-        if unsafe { cred.assume_init() }.uid != ba_supervisor::paths::effective_uid() {
+        if unsafe { cred.assume_init() }.uid != engine_os::effective_uid() {
             return Err("wrong peer".into());
         }
     }
@@ -406,7 +397,7 @@ fn check_owner(stream: &Stream) -> Result<(), String> {
         let (mut uid, mut gid) = (0, 0);
         // SAFETY: both output pointers are valid for the call.
         if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0
-            || uid != ba_supervisor::paths::effective_uid()
+            || uid != engine_os::effective_uid()
         {
             return Err("wrong peer".into());
         }
@@ -614,11 +605,8 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn offline_lookup_generation(
-    scope: &[u8; 32],
-    session_name: &str,
-) -> Option<[u8; 16]> {
-    let state_parent = ba_protocol::platform::state_dir();
+fn offline_lookup_generation(scope: &[u8; 32], session_name: &str) -> Option<[u8; 16]> {
+    let state_parent = ba_core::engine_abi::platform::state_dir();
     let names_dir = state_parent
         .join("farm")
         .join(format!("names-{}", hex_lower(scope)));
@@ -733,7 +721,7 @@ fn write_ext_requirement(w: &mut Writer, req: &ExtRequirement) -> Result<(), Str
         Some(provenance) => {
             w.bool(true);
             let encoded =
-                ba_protocol::farm::ext::encode_provenance(std::slice::from_ref(provenance));
+                ba_commands::farm_abi::ext::encode_provenance(std::slice::from_ref(provenance));
             w.bytes(&encoded)?;
         }
         None => w.bool(false),
@@ -818,9 +806,9 @@ fn start_body(
         None => w.bool(false),
     }
     w.u8(match spec.calibration {
-        ba_protocol::farm::Calibration::Default => 0,
-        ba_protocol::farm::Calibration::Strict => 1,
-        ba_protocol::farm::Calibration::Off => 2,
+        ba_commands::farm_abi::Calibration::Default => 0,
+        ba_commands::farm_abi::Calibration::Strict => 1,
+        ba_commands::farm_abi::Calibration::Off => 2,
     });
     w.u8(match spec.recipe.product {
         Product::Sequence => 0,
@@ -850,9 +838,7 @@ fn start_body(
     for req in &spec.extensions.required {
         write_ext_requirement(&mut w, req)?;
     }
-    w.u32(
-        u32::try_from(spec.extensions.sources.len()).map_err(|_| "too many ext sources")?,
-    );
+    w.u32(u32::try_from(spec.extensions.sources.len()).map_err(|_| "too many ext sources")?);
     for source in &spec.extensions.sources {
         write_ext_source(&mut w, source)?;
     }
@@ -947,13 +933,38 @@ fn local_static_reason(reason: &str) -> &'static str {
 // FarmClient implementation
 // ---------------------------------------------------------------------------
 
+const MAX_SOCKET_PATH_BYTES: usize = if cfg!(windows) { 107 } else { 100 };
+
+fn private_socket_path(root: &Path, kind: &str) -> PathBuf {
+    let plain = root.join("farm").join(format!("{kind}.sock"));
+    if plain.as_os_str().as_encoded_bytes().len() <= MAX_SOCKET_PATH_BYTES {
+        return plain;
+    }
+    let mut key = Vec::new();
+    key.extend_from_slice(root.as_os_str().as_encoded_bytes());
+    key.push(0);
+    key.extend_from_slice(kind.as_bytes());
+    let hash = key.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    root.join("s").join(format!("f{hash:016x}.sock"))
+}
+
+fn session_path(root: &Path) -> PathBuf {
+    private_socket_path(root, "s")
+}
+
+fn cloud_forward_path(root: &Path) -> PathBuf {
+    private_socket_path(root, "cf")
+}
+
 impl BloodFarmClient {
     fn session_socket(&self) -> PathBuf {
-        ba_supervisor::farm::session_path(&self.root)
+        session_path(&self.root)
     }
 
     fn forward_socket(&self) -> PathBuf {
-        ba_supervisor::farm::cloud_forward_path(&self.root)
+        cloud_forward_path(&self.root)
     }
 
     fn ineligible_inner(&self, session_name: &str, product: Product) -> Option<&'static str> {
@@ -1070,12 +1081,13 @@ impl BloodFarmClient {
             Ok(w.0)
         })()
         .map_err(|_| "broker_unavailable")?;
-        let (tag, reply) =
-            call_bfc1(&mut stream, TAG_ROSTER, &body).map_err(|e| if e.disconnected {
+        let (tag, reply) = call_bfc1(&mut stream, TAG_ROSTER, &body).map_err(|e| {
+            if e.disconnected {
                 "broker_offline"
             } else {
                 "broker_unavailable"
-            })?;
+            }
+        })?;
         if tag != TAG_ROSTER {
             return Err("broker_unavailable");
         }
@@ -1158,7 +1170,10 @@ impl BloodFarmClient {
         }
         let mut r = Reader::new(&reply);
         let ok = r.u8().map_err(|e| {
-            CommandError::new(ErrorCode::InvalidState, format!("bad extension preflight reply: {e}"))
+            CommandError::new(
+                ErrorCode::InvalidState,
+                format!("bad extension preflight reply: {e}"),
+            )
         })?;
         if ok == 1 {
             r.finish().map_err(|e| {
@@ -1224,9 +1239,7 @@ impl BloodFarmClient {
             spec.job = None;
         }
         let current_permit = CloudPermit::current();
-        let requested_skip_home = current_permit
-            .as_ref()
-            .is_some_and(CloudPermit::skip_home);
+        let requested_skip_home = current_permit.as_ref().is_some_and(CloudPermit::skip_home);
         let permit = if cloud_sequence(&spec) {
             current_permit
         } else {
@@ -1283,8 +1296,7 @@ impl BloodFarmClient {
                 }
             }
         };
-        let skip_home = requested_skip_home
-            || permit.as_ref().is_some_and(CloudPermit::skip_home);
+        let skip_home = requested_skip_home || permit.as_ref().is_some_and(CloudPermit::skip_home);
         let is_forward = permit.as_ref().is_some_and(CloudPermit::is_forward);
         let socket_path = if is_forward {
             self.forward_socket()
@@ -1330,8 +1342,7 @@ impl BloodFarmClient {
             scene.len() as u64,
         )
         .map_err(failed)?;
-        let (tag, reply) =
-            call_bfc1(&mut stream, TAG_START, &body).map_err(broker_failed_owned)?;
+        let (tag, reply) = call_bfc1(&mut stream, TAG_START, &body).map_err(broker_failed_owned)?;
         if tag != TAG_START_REPLY {
             return Err(failed(format!("unexpected farm broker reply tag {tag}")));
         }
@@ -1476,11 +1487,9 @@ impl BloodFarmClient {
                         }
                         let start_time = Instant::now();
                         let started_us = timestamp_us();
-                        let mut beat_sock = stream
-                            .try_clone()
-                            .map_err(|e| {
-                                broker_failed(&IoFail::from_io("cloning farm broker socket", e))
-                            })?;
+                        let mut beat_sock = stream.try_clone().map_err(|e| {
+                            broker_failed(&IoFail::from_io("cloning farm broker socket", e))
+                        })?;
                         let (stop_tx, stop_rx) = mpsc::channel::<()>();
                         let beat_thread = thread::spawn(move || {
                             while let Err(mpsc::RecvTimeoutError::Timeout) =
@@ -1529,9 +1538,9 @@ impl BloodFarmClient {
                             w.0
                         };
                         write_bfc1(&mut stream, TAG_PIXELS, &frame).map_err(broker_failed_owned)?;
-                        stream
-                            .write_all(&data)
-                            .map_err(|e| broker_failed(&IoFail::from_io("writing local pixels", e)))?;
+                        stream.write_all(&data).map_err(|e| {
+                            broker_failed(&IoFail::from_io("writing local pixels", e))
+                        })?;
                     }
                     TAG_VERIFIED => {
                         let mut r = Reader::new(&body);
@@ -1714,9 +1723,8 @@ impl BloodFarmClient {
             Ok(w.0)
         })()
         .map_err(|e| CommandError::new(ErrorCode::InternalError, e))?;
-        write_ipc_frame(&mut stream, IPC_TAG_REMOTE_RUN, &body).map_err(|e| {
-            broker_failed(&IoFail::from_io("writing BFI1 remote-run frame", e))
-        })?;
+        write_ipc_frame(&mut stream, IPC_TAG_REMOTE_RUN, &body)
+            .map_err(|e| broker_failed(&IoFail::from_io("writing BFI1 remote-run frame", e)))?;
         let (tag, reply) = bfi_read_frame_with_liveness(&mut stream).map_err(bfi_failed)?;
         match tag {
             IPC_TAG_UPLOAD_READY => {}
@@ -1745,7 +1753,10 @@ impl BloodFarmClient {
             IPC_TAG_REMOTE_RUN_DONE => {
                 let mut r = Reader::new(&reply);
                 let len = usize::try_from(r.u64().map_err(failed)?).map_err(|_| {
-                    CommandError::new(ErrorCode::InternalError, "remote-run result length overflow")
+                    CommandError::new(
+                        ErrorCode::InternalError,
+                        "remote-run result length overflow",
+                    )
                 })?;
                 let mut raw = vec![0u8; len];
                 if len > 0 {
@@ -1806,16 +1817,18 @@ impl BloodFarmClient {
             Ok(w.0)
         })()
         .map_err(|e| CommandError::new(ErrorCode::InternalError, e))?;
-        write_ipc_frame(&mut stream, IPC_TAG_START_REMOTE, &body).map_err(|e| {
-            broker_failed(&IoFail::from_io("writing BFI1 pinned frame", e))
-        })?;
+        write_ipc_frame(&mut stream, IPC_TAG_START_REMOTE, &body)
+            .map_err(|e| broker_failed(&IoFail::from_io("writing BFI1 pinned frame", e)))?;
         let total = u32::try_from(spec.frames.len()).unwrap_or(0);
         let publication = spec.recipe.product == Product::Sequence;
         let mut delivered = 0u32;
         let mut rendered = false;
         let outcome = loop {
             if jobs::is_cancelled() {
-                return Err(CommandError::new(ErrorCode::JobCancelled, "Render cancelled"));
+                return Err(CommandError::new(
+                    ErrorCode::JobCancelled,
+                    "Render cancelled",
+                ));
             }
             let (tag, reply) = bfi_read_frame_with_liveness(&mut stream).map_err(bfi_failed)?;
             match tag {
@@ -1833,9 +1846,9 @@ impl BloodFarmClient {
                     let len = usize::try_from(bytes).map_err(failed)?;
                     let mut png = vec![0u8; len];
                     if len > 0 {
-                        stream
-                            .read_exact(&mut png)
-                            .map_err(|e| broker_failed(&IoFail::from_io("reading BFI1 frame", e)))?;
+                        stream.read_exact(&mut png).map_err(|e| {
+                            broker_failed(&IoFail::from_io("reading BFI1 frame", e))
+                        })?;
                     }
                     lane.verified(unit, &png, elapsed_ms)?;
                     delivered = done;
@@ -1859,8 +1872,7 @@ impl BloodFarmClient {
         if rendered {
             let callback: ba_commands::render_plan::PublicationCallback = Box::new(move |ok| {
                 let accepted = ok && !jobs::is_cancelled();
-                let sent =
-                    write_ipc_frame(&mut stream, IPC_TAG_PUBLISHED, &[u8::from(accepted)]);
+                let sent = write_ipc_frame(&mut stream, IPC_TAG_PUBLISHED, &[u8::from(accepted)]);
                 if !accepted {
                     let _ = sent;
                     return Err(publication_failed("publication aborted"));
@@ -1868,8 +1880,7 @@ impl BloodFarmClient {
                 sent.map_err(|e| {
                     broker_failed(&IoFail::from_io("writing BFI1 publication receipt", e))
                 })?;
-                let (tag, body) =
-                    bfi_read_frame_with_liveness(&mut stream).map_err(bfi_failed)?;
+                let (tag, body) = bfi_read_frame_with_liveness(&mut stream).map_err(bfi_failed)?;
                 match tag {
                     IPC_TAG_COMPLETE => Ok(None),
                     IPC_TAG_REFUSED => Err(decode_bfi_refused(&body)),
@@ -1907,9 +1918,8 @@ impl BloodFarmClient {
             Ok(w.0)
         })()
         .map_err(|e| CommandError::new(ErrorCode::InternalError, e))?;
-        write_ipc_frame(&mut stream, IPC_TAG_PULL_SCENE, &body).map_err(|e| {
-            broker_failed(&IoFail::from_io("writing BFI1 pull frame", e))
-        })?;
+        write_ipc_frame(&mut stream, IPC_TAG_PULL_SCENE, &body)
+            .map_err(|e| broker_failed(&IoFail::from_io("writing BFI1 pull frame", e)))?;
         if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| {
                 CommandError::new(
@@ -1923,7 +1933,10 @@ impl BloodFarmClient {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let tmp = tempfile::NamedTempFile::new_in(tmp_dir).map_err(|e| {
-            CommandError::new(ErrorCode::InternalError, format!("creating temp scene file: {e}"))
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("creating temp scene file: {e}"),
+            )
         })?;
         let mut out = BufWriter::with_capacity(STREAM_CHUNK, tmp);
         let mut hasher = Sha256::new();
@@ -1962,7 +1975,10 @@ impl BloodFarmClient {
             }
         };
         out.flush().map_err(|e| {
-            CommandError::new(ErrorCode::InternalError, format!("flushing pulled scene: {e}"))
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("flushing pulled scene: {e}"),
+            )
         })?;
         let tmp = out.into_inner().map_err(|e| {
             CommandError::new(
@@ -1978,12 +1994,19 @@ impl BloodFarmClient {
             ));
         }
         tmp.as_file().sync_data().map_err(|e| {
-            CommandError::new(ErrorCode::InternalError, format!("syncing pulled scene: {e}"))
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("syncing pulled scene: {e}"),
+            )
         })?;
         tmp.persist(dest_path).map_err(|e| {
             CommandError::new(
                 ErrorCode::InternalError,
-                format!("saving pulled scene to {}: {}", dest_path.display(), e.error),
+                format!(
+                    "saving pulled scene to {}: {}",
+                    dest_path.display(),
+                    e.error
+                ),
             )
         })?;
         Ok((written, actual_sha))
@@ -2012,8 +2035,7 @@ fn decode_bfi_refused(body: &[u8]) -> CommandError {
     if !hint.is_empty() {
         detail.insert("hint".into(), Value::String(hint.clone()));
     }
-    let err = CommandError::new(ErrorCode::InvalidState, msg)
-        .with_details(Value::Object(detail));
+    let err = CommandError::new(ErrorCode::InvalidState, msg).with_details(Value::Object(detail));
     if hint.is_empty() {
         err
     } else {
@@ -2104,12 +2126,13 @@ impl FarmClient for BloodFarmClient {
             Ok(w.0)
         })()
         .map_err(|_| "broker_unavailable")?;
-        let (tag, reply) =
-            call_bfc1(&mut stream, TAG_QUEUE_WORKER, &body).map_err(|e| if e.disconnected {
+        let (tag, reply) = call_bfc1(&mut stream, TAG_QUEUE_WORKER, &body).map_err(|e| {
+            if e.disconnected {
                 "broker_offline"
             } else {
                 "broker_unavailable"
-            })?;
+            }
+        })?;
         if tag != TAG_QUEUE_WORKER {
             return Err("broker_unavailable");
         }

@@ -1,0 +1,1408 @@
+namespace ba_protocol
+
+// Runtime roundtrip, edge-case and invariant tests for ba_protocol.
+
+priv fn pt_temp_root(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let base = scratch_dir()
+    let pid: u32 = std.os.current_pid()
+    let t: u64 = std.sys.Clock.now()
+    let path = std.path.join(base, "pt-${tag}-${pid}-${t}")
+    std.sys.Fs.make_dir_all(path.clone())?
+    path
+}
+
+priv fn pt_cleanup(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn pt_obj_get_str(v: std.json.Value, k: str) -> str {
+    json_str(v, k) ?? ""
+}
+
+priv fn pt_bytes(s: str) -> Vec<u8> {
+    let v = Vec.new<u8>()
+    v.push_str(s)
+    v
+}
+
+priv fn pt_vec(r: Result<Vec<u8>, str>) -> Vec<u8> {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+}
+
+priv fn pt_u64(r: Result<u64, str>) -> u64 {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; 0u64 }
+    }
+}
+
+priv fn pt_eb(r: Result<ErrorBody, str>) -> ErrorBody {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; ErrorBody.new("INTERNAL_ERROR", "") }
+    }
+}
+
+priv fn pt_req(r: Result<Request, str>) -> Request {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; Request.new("", .Null) }
+    }
+}
+
+priv fn pt_resp(r: Result<Response, str>) -> Response {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; Response.ok_val(.None, .Null, 0.0f64) }
+    }
+}
+
+priv fn pt_prog(r: Result<ProgressEvent, str>) -> ProgressEvent {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; ProgressEvent.new("", 0i32, 0i32, 0i32, "") }
+    }
+}
+
+priv fn pt_watch_pack_header(frames: u64) -> (std.json.Value, Layout) {
+    let layout = match Layout.new(frames, 1u64, 1u64, 2u64, 3u64) {
+        .Some(l) => l,
+        .None => Layout { transforms: 0u64, visibility: 0u64, camera_lenses: 0u64, bone_palettes: 0u64, skin_joints: 0u64, skin_weights: 0u64, rest_positions: 0u64, rest_normals: 0u64, bytes: 0u64 }
+    }
+    let objs = std.buf.new<std.json.Value>()
+    std.buf.push(mut objs, json_empty_obj())
+    let cams = std.buf.new<std.json.Value>()
+    std.buf.push(mut cams, json_empty_obj())
+    let names = std.buf.new<std.json.Value>()
+    std.buf.push(mut names, std.json.Value.Str { value: "root" })
+    std.buf.push(mut names, std.json.Value.Str { value: "spine" })
+    let arm = std.json.object()
+    arm.push("bone_count", std.json.Value.from_u64(2u64))
+    arm.push("bone_names", .List { items: names })
+    let arms = std.buf.new<std.json.Value>()
+    std.buf.push(mut arms, arm.finish())
+    let mesh = std.json.object()
+    mesh.push("armature_index", std.json.Value.from_u64(0u64))
+    mesh.push("vertex_count", std.json.Value.from_u64(3u64))
+    mesh.push("joints_offset", std.json.Value.from_u64(layout.skin_joints))
+    mesh.push("weights_offset", std.json.Value.from_u64(layout.skin_weights))
+    mesh.push("positions_offset", std.json.Value.from_u64(layout.rest_positions))
+    mesh.push("normals_offset", std.json.Value.from_u64(layout.rest_normals))
+    let meshes = std.buf.new<std.json.Value>()
+    std.buf.push(mut meshes, mesh.finish())
+    let offsets = std.json.object()
+    offsets.push("transforms", std.json.Value.from_u64(layout.transforms))
+    offsets.push("visibility", std.json.Value.from_u64(layout.visibility))
+    offsets.push("camera_lenses", std.json.Value.from_u64(layout.camera_lenses))
+    offsets.push("bone_palettes", std.json.Value.from_u64(layout.bone_palettes))
+    offsets.push("skin_joints", std.json.Value.from_u64(layout.skin_joints))
+    offsets.push("skin_weights", std.json.Value.from_u64(layout.skin_weights))
+    offsets.push("rest_positions", std.json.Value.from_u64(layout.rest_positions))
+    offsets.push("rest_normals", std.json.Value.from_u64(layout.rest_normals))
+    offsets.push("bytes", std.json.Value.from_u64(layout.bytes))
+    let h = std.json.object()
+    h.push("schema", std.json.Value.Str { value: PLAYBACK_SCHEMA })
+    h.push("frame_start", std.json.Value.from_i64(1i64))
+    h.push("frame_end", std.json.Value.from_i64(frames.to_i64()))
+    h.push("frame_count", std.json.Value.from_u64(frames))
+    h.push("animated_objects", .List { items: objs })
+    h.push("animated_cameras", .List { items: cams })
+    h.push("armatures", .List { items: arms })
+    h.push("skinned_meshes", .List { items: meshes })
+    h.push("offsets", offsets.finish())
+    h.push("binary_bytes", std.json.Value.from_u64(layout.bytes))
+    (h.finish(), layout)
+}
+
+test "json_util canonical sort pretty merge and accessors" {
+    let inner = std.json.object()
+    inner.push("y", std.json.Value.from_u64(2u64))
+    inner.push("x", std.json.Value.from_u64(1u64))
+    let list = std.json.object()
+    let items = std.buf.new<std.json.Value>()
+    std.buf.push(mut items, std.json.Value.Bool { value: true })
+    std.buf.push(mut items, .Null)
+    std.buf.push(mut items, std.json.Value.Str { value: "hi" })
+    let o = std.json.object()
+    o.push("b", .List { items: items })
+    o.push("a", inner.finish())
+    o.push("c", std.json.Value.from_f64(1.5f64))
+    let v = o.finish()
+    assert json_encode_sorted(v.clone()) == r#"{"a":{"x":1,"y":2},"b":[true,null,"hi"],"c":1.5}"#
+    assert json_encode_pretty_sorted(v.clone()) == "{\n  \"a\": {\n    \"x\": 1,\n    \"y\": 2\n  },\n  \"b\": [\n    true,\n    null,\n    \"hi\"\n  ],\n  \"c\": 1.5\n}"
+    assert json_encode_sorted(json_empty_obj()) == "{}"
+    assert json_encode_pretty_sorted(json_empty_obj()) == "{}"
+    assert json_encode_sorted(json_empty_arr()) == "[]"
+    assert json_encode_pretty_sorted(json_empty_arr()) == "[]"
+    let esc = std.json.Value.Str { value: "a\"b\n\u{1}é/" }
+    assert json_encode_sorted(esc) == r#""a\"b\n\u0001é/""#
+
+    let base = json_empty_obj()
+    json_obj_set(mut base, "b", std.json.Value.from_u64(2u64))
+    json_obj_set(mut base, "a", std.json.Value.from_u64(1u64))
+    assert json_obj_keys(base.clone()).len() == 2u64
+    if json_obj_get(base.clone(), "a") is .Some(one) {
+        assert one.as_u64() is .Some(1u64)
+    } else { assert false }
+    assert json_str(base.clone(), "a") is .None
+    assert json_u64(base.clone(), "b") is .Some(2u64)
+    json_obj_set(mut base, "a", std.json.Value.from_u64(9u64))
+    assert json_u64(base.clone(), "a") is .Some(9u64)
+    json_obj_remove(mut base, "b")
+    assert json_obj_get(base.clone(), "b") is .None
+    assert json_obj_keys(base.clone()).len() == 1u64
+    if json_obj_get(base.clone(), "a") is .Some(nine) {
+        assert nine.as_u64() is .Some(9u64)
+    } else { assert false }
+
+    let arr = json_empty_arr()
+    json_arr_push(mut arr, std.json.Value.from_i64(-3i64))
+    json_arr_push(mut arr, std.json.Value.Str { value: "z" })
+    assert json_encode_sorted(arr) == r#"[-3,"z"]"#
+
+    let dst0 = std.json.Value.parse(r#"{"keep":1,"nested":{"a":1,"b":2}}"#)?
+    let src = std.json.Value.parse(r#"{"nested":{"b":9,"c":3},"add":true}"#)?
+    json_deep_merge(mut dst0, src)
+    assert json_encode_sorted(dst0) == r#"{"add":true,"keep":1,"nested":{"a":1,"b":9,"c":3}}"#
+
+    assert json_bool(std.json.Value.parse(r#"{"f":false}"#)?, "f") is .Some(false)
+    assert json_i64(std.json.Value.parse(r#"{"n":-7}"#)?, "n") is .Some(-7i64)
+    let fv = json_f64(std.json.Value.parse(r#"{"n":2.5}"#)?, "n") ?? 0.0f64
+    assert fv == 2.5f64
+    assert json_obj_get(.Null, "x") is .None
+}
+
+test "error codes hints exit retry and cli error json" {
+    let expected = ["AUTH_ERROR", "PARSE_ERROR", "UNKNOWN_COMMAND", "VALIDATION_ERROR", "NOT_FOUND", "INVALID_STATE", "DRIVER_UNSAFE", "BLENDER_ERROR", "JOB_CANCELLED", "SESSION_STOPPING", "SESSION_CAPACITY", "TIMEOUT", "SCRIPT_ERROR", "INTERNAL_ERROR"]
+    let all = error_code_all()
+    assert all.len() == 14u64
+    let i: u64 = 0u64
+    while i < 14u64 {
+        let c = all[i]
+        assert ErrorCode.as_str(c) == expected[i]
+        if ErrorCode.parse(expected[i]) is .Some(parsed_code) {
+            assert parsed_code == c
+        } else { assert false }
+        assert ErrorCode.fix_hint(c).len() > 0u64
+        i = i + 1u64
+    }
+    assert ErrorCode.parse("timeout") is .None
+    assert ErrorCode.parse("BOGUS") is .None
+    assert ErrorCode.exit_code(.ParseError) == EXIT_USAGE
+    assert ErrorCode.exit_code(.ValidationError) == EXIT_USAGE
+    assert ErrorCode.exit_code(.UnknownCommand) == EXIT_USAGE
+    assert ErrorCode.exit_code(.AuthError) == EXIT_USAGE
+    assert ErrorCode.exit_code(.NotFound) == EXIT_NOT_FOUND
+    assert ErrorCode.exit_code(.InvalidState) == EXIT_STATE
+    assert ErrorCode.exit_code(.DriverUnsafe) == EXIT_STATE
+    assert ErrorCode.exit_code(.JobCancelled) == EXIT_STATE
+    assert ErrorCode.exit_code(.SessionStopping) == EXIT_STATE
+    assert ErrorCode.exit_code(.SessionCapacity) == EXIT_FAILURE
+    assert ErrorCode.exit_code(.BlenderError) == EXIT_FAILURE
+    assert ErrorCode.exit_code(.Timeout) == EXIT_FAILURE
+    assert ErrorCode.exit_code(.ScriptError) == EXIT_FAILURE
+    assert ErrorCode.exit_code(.InternalError) == EXIT_FAILURE
+    assert ErrorCode.is_retryable(.Timeout)
+    assert ErrorCode.is_retryable(.InternalError)
+    assert ErrorCode.is_retryable(.BlenderError)
+    assert ErrorCode.is_retryable(.SessionStopping)
+    assert ErrorCode.is_retryable(.SessionCapacity)
+    assert !ErrorCode.is_retryable(.ValidationError)
+    assert !ErrorCode.is_retryable(.NotFound)
+    assert exit_code_for_str("SESSION_LIMIT") == EXIT_STATE
+    assert exit_code_for_str("EXT_DISABLED") == EXIT_STATE
+    assert exit_code_for_str("TIMEOUT") == EXIT_FAILURE
+    assert exit_code_for_str("CONNECTION_ERROR") == EXIT_FAILURE
+    assert exit_code_for_str("WHATEVER") == EXIT_FAILURE
+    assert is_retryable_str("TIMEOUT")
+    assert is_retryable_str("CONNECTION_ERROR")
+    assert is_retryable_str("SERVER_BUSY")
+    assert is_retryable_str("SESSION_CAPACITY")
+    assert !is_retryable_str("NOT_FOUND")
+    assert !is_retryable_str("SESSION_LIMIT")
+
+    let ce = CommandError.new(.NotFound, "no such object").with_hint("Call scene.inspect first.").with_details(std.json.Value.parse(r#"{"name":"Ghost"}"#)?)
+    assert CommandError.format(ce.clone()) == "[NotFound] no such object"
+    assert CommandError.effective_fix_hint(ce.clone()) == "Call scene.inspect first."
+    let body = CommandError.to_body(ce)
+    assert body.code == "NOT_FOUND"
+    assert body.fix_hint is .Some("Call scene.inspect first.")
+    if body.details is .Some(d) {
+        assert json_str(d, "name") is .Some("Ghost")
+    } else { assert false }
+    assert ErrorBody.effective_fix_hint(body.clone()) == "Call scene.inspect first."
+    let default_body = CommandError.to_body(CommandError.new(.ValidationError, "bad"))
+    let vhint = ErrorCode.fix_hint(.ValidationError)
+    assert (default_body.fix_hint ?? "") == vhint
+    assert ErrorBody.effective_fix_hint(ErrorBody.new("VALIDATION_ERROR", "bad")) == ErrorCode.fix_hint(.ValidationError)
+    let eb = ErrorBody.new("NOT_FOUND", "gone").with_details(.Null)
+    assert ErrorBody.to_json_value(eb.clone()) is .Object { .. }
+    let eb_json = ErrorBody.to_json_value(ErrorBody.new("NOT_FOUND", "gone").with_hint("hint"))
+    assert json_encode_sorted(eb_json) == r#"{"code":"NOT_FOUND","fix_hint":"hint","message":"gone"}"#
+    assert error_body_from_value(std.json.Value.parse(r#"["NOT_FOUND","gone"]"#)?) is .Err(_)
+    let parsed_eb = pt_eb(error_body_from_value(std.json.Value.parse(r#"{"code":"PARSE_ERROR","message":"boom","extra":1}"#)?))
+    assert parsed_eb.code == "PARSE_ERROR"
+    assert parsed_eb.fix_hint is .None
+    assert parsed_eb.details is .None
+    assert error_body_from_value(std.json.Value.parse(r#"{"code":"NOPE","message":"x"}"#)?) is .Err(_)
+
+    let details = std.json.Value.parse(r#"{"command":"object.transform","errors":["params.name: missing","params.size: bad","params.name: dup","other: x"],"parameter":"nme","field":["params.a","b"],"params":["params"]}"#)?
+    let paths = param_paths_from_details(details)
+    assert paths.len() == 6u64
+    assert paths[0] == "params.name"
+    assert paths[1] == "params.size"
+    assert paths[2] == "params"
+    assert paths[3] == "params.a"
+    assert paths[4] == "params.b"
+    assert paths[5] == "params.nme"
+    assert param_paths_from_details(.Null).len() == 0u64
+
+    let mut_b0 = std.json.Value.parse(r#"{"code":"VALIDATION_ERROR","message":"m","details":{"errors":["params.frame: expected integer"]}}"#)?
+    let b0 = mut_b0
+    complete_error_body(mut b0)
+    assert json_bool(b0.clone(), "retryable") is .Some(false)
+    assert json_encode_sorted(json_obj_get(b0.clone(), "params") ?? .Null) == r#"["params.frame"]"#
+    let b1 = std.json.Value.parse(r#"{"code":"INTERNAL_ERROR","message":"m"}"#)?
+    complete_error_body(mut b1)
+    assert json_bool(b1.clone(), "retryable") is .Some(true)
+    assert json_obj_get(b1, "params") is .None
+    let b2 = std.json.Value.parse(r#"{"code":"VALIDATION_ERROR","message":"m","details":{"ext_code":"EXT_DISABLED"}}"#)?
+    complete_error_body(mut b2)
+    assert json_str(b2.clone(), "code") is .Some("EXT_DISABLED")
+    let b3 = std.json.Value.parse(r#"{"code":"VALIDATION_ERROR","message":"m","details":{"blood_code":"BLOOD_COMPILE_ERROR"}}"#)?
+    complete_error_body(mut b3)
+    assert json_str(b3.clone(), "code") is .Some("BLOOD_COMPILE_ERROR")
+    assert json_str(json_obj_get(b3.clone(), "details") ?? .Null, "blood_code") is .Some("BLOOD_COMPILE_ERROR")
+    let b4 = std.json.Value.parse(r#"{"code":"BLOOD_COMPILE_ERROR","message":"m"}"#)?
+    complete_error_body(mut b4)
+    if json_obj_get(b4.clone(), "details") is .Some(dd) {
+        assert json_str(dd, "blood_code") is .Some("BLOOD_COMPILE_ERROR")
+    } else { assert false }
+    let b5 = std.json.Value.parse(r#"{"code":"TIMEOUT","message":"m","retryable":false}"#)?
+    complete_error_body(mut b5)
+    assert json_bool(b5, "retryable") is .Some(false)
+
+    let det = std.json.Value.parse(r#"{"command":"object.transform","parameter":"nme"}"#)?
+    let compact = format_cli_error_json("VALIDATION_ERROR", "params.nme: unknown parameter", "Run describe", .Some(det), false)
+    assert compact == r#"{"error":{"code":"VALIDATION_ERROR","details":{"command":"object.transform","parameter":"nme"},"fix_hint":"Run describe","message":"params.nme: unknown parameter","params":["params.nme"],"retryable":false},"ok":false}"#
+    let pretty = format_cli_error_json("CONNECTION_ERROR", "lost", "", .None, true)
+    assert std.text.starts_with(pretty, "{\n  \"error\": {")
+    let pv = std.json.Value.parse(pretty)?
+    assert json_bool(pv.clone(), "ok") is .Some(false)
+    let perr = json_obj_get(pv, "error") ?? .Null
+    assert json_str(perr.clone(), "code") is .Some("CONNECTION_ERROR")
+    assert json_bool(perr.clone(), "retryable") is .Some(true)
+    assert json_obj_get(perr, "params") is .None
+}
+
+test "framing big endian roundtrip limits and error strings" {
+    assert MAX_FRAME_BYTES == 33554432u64
+    let enc = pt_vec(encode_frame(b"abc"))
+    assert enc.len() == 7u64
+    assert enc[0] == 0u8 && enc[1] == 0u8 && enc[2] == 0u8 && enc[3] == 3u8
+    assert enc[4] == 'a' && enc[5] == 'b' && enc[6] == 'c'
+    let n = pt_u64(decode_frame_len(enc[0..4], MAX_FRAME_BYTES))
+    assert n == 3u64
+    let enc_lim = pt_vec(encode_frame_with_limit(b"hello", 5u64))
+    assert pt_u64(decode_frame_len(enc_lim[0..4], 5u64)) == 5u64
+    let e0 = match encode_frame(b"") { .Ok(_) => "", .Err(m) => m }
+    assert e0 == "frame is 0 bytes, outside the allowed 1..=33554432 byte range"
+    let e1 = match encode_frame_with_limit(b"", 8u64) { .Ok(_) => "", .Err(m) => m }
+    assert e1 == "refusing to write an empty frame"
+    let e2 = match encode_frame_with_limit(b"123456", 4u64) { .Ok(_) => "", .Err(m) => m }
+    assert e2 == "frame is 6 bytes, exceeding the 4 byte limit"
+    let e3 = match decode_frame_len(b"\x00\x00\x00\x00", MAX_FRAME_BYTES) { .Ok(_) => 0u64, .Err(m) => 1u64 + m.len() }
+    assert e3 == 1u64 + "invalid frame length 0".len()
+    let z = match decode_frame_len(b"\x00\x00\x00\x00", MAX_FRAME_BYTES) { .Ok(_) => "ok", .Err(m) => m }
+    assert z == "invalid frame length 0"
+    let big = match decode_frame_len(b"\x00\x00\x00\x05", 4u64) { .Ok(_) => "ok", .Err(m) => m }
+    assert big == "invalid frame length 5: exceeds the 4 byte limit"
+    let short = match decode_frame_len(b"\x00\x00", MAX_FRAME_BYTES) { .Ok(_) => "ok", .Err(m) => m }
+    assert short == "truncated frame length prefix: got 2 of 4 bytes"
+}
+
+test "request response keepalive progress and job status envelopes" {
+    assert PROTOCOL_VERSION == 6u32
+    assert KEEPALIVE_INTERVAL_MS == 200u64
+    assert SILENCE_LIMIT_MS == 30000u64
+    let req = Request.new("c", json_empty_obj())
+    assert req.protocol == 6u32
+    assert Request.encode(req.clone()) == r#"{"cmd":"c","id":null,"params":{},"protocol":6,"token":null}"#
+    let req2 = Request.new("script.run", std.json.Value.parse(r#"{"code":"return 1"}"#)?).with_id("r-1").with_token("secret").with_extensions("ext")
+    let enc2 = Request.encode(req2.clone())
+    assert enc2 == r#"{"cmd":"script.run","extensions":"ext","id":"r-1","params":{"code":"return 1"},"protocol":6,"token":"secret"}"#
+    let dec2 = pt_req(Request.decode(pt_bytes(r#"{"cmd":"script.run","extensions":"ext","id":"r-1","params":{"code":"return 1"},"protocol":6,"token":"secret","unknown":1}"#).view_of()))
+    assert dec2.id is .Some("r-1")
+    assert dec2.cmd == "script.run"
+    assert dec2.params.get("code")? == std.json.Value.Str { value: "return 1" }
+    assert dec2.token is .Some("secret")
+    assert dec2.protocol == 6u32
+    assert dec2.extensions is .Some("ext")
+    let minimal = pt_req(Request.decode(pt_bytes(r#"{"cmd":"session.ping"}"#).view_of()))
+    assert minimal.id is .None
+    assert minimal.params.is_null()
+    assert minimal.token is .None
+    assert minimal.protocol == 0u32
+    assert minimal.extensions is .None
+    assert Request.decode(b"[null,\"\"]") is .Err(_)
+    assert Request.decode(b"[\"r1\",\"session.ping\",{},null]") is .Err(_)
+    assert Request.decode(b"\"session.ping\"") is .Err(_)
+    assert Request.decode(b"42") is .Err(_)
+    assert Request.decode(b"true") is .Err(_)
+    assert Request.decode(b"null") is .Err(_)
+    assert Request.decode(b"{}") is .Err(_)
+    assert Request.decode(pt_bytes(r#"{"cmd":"a","cmd":"b"}"#).view_of()) is .Err(_)
+    assert Request.decode(pt_bytes(r#"{"cmd":"a","protocol":-1}"#).view_of()) is .Err(_)
+    assert Request.decode(pt_bytes(r#"{"cmd":1}"#).view_of()) is .Err(_)
+    assert Request.decode(b"{bad") is .Err(_)
+
+    assert round_ms(1.23456f64) == 1.235f64
+    assert round_ms(1.23449f64) == 1.234f64
+    assert round_ms(f64.NAN) == 0.0f64
+    assert round_ms(std.f64.INFINITY) == 0.0f64
+    let ninf: f64 = std.f64.NEG_INFINITY
+    assert round_ms(ninf) == 0.0f64
+    assert round_ms(-0.0004f64) == 0.0f64
+    let resp = Response.ok_val(.Some("i"), std.json.Value.parse(r#"{"ok":true}"#)?, 1.23456f64)
+    assert resp.ok
+    assert Response.is_ok(resp.clone())
+    assert Response.error_code(resp.clone()) is .None
+    assert Response.encode(resp.clone()) == r#"{"id":"i","ms":1.235,"ok":true,"result":{"ok":true}}"#
+    let err_body = ErrorBody.new("JOB_CANCELLED", "cancelled by user").with_hint("Start a new job.")
+    let eresp = Response.err_body(.None, err_body, f64.NAN)
+    assert !eresp.ok
+    assert Response.is_ok(eresp.clone()) == false
+    assert Response.error_code(eresp.clone()) is .Some(.JobCancelled)
+    assert eresp.ms == 0.0f64
+    assert Response.encode(eresp.clone()) == r#"{"error":{"code":"JOB_CANCELLED","fix_hint":"Start a new job.","message":"cancelled by user"},"ms":0.0,"ok":false}"#
+    let with_build = Response.with_build(resp, "abc123")
+    assert Response.encode(with_build.clone()) == r#"{"build":"abc123","id":"i","ms":1.235,"ok":true,"result":{"ok":true}}"#
+    let dec_resp = pt_resp(Response.decode(pt_bytes(r#"{"ok":true,"ms":1.5,"result":{},"build":"b","extra":1}"#).view_of()))
+    assert dec_resp.ok && dec_resp.ms == 1.5f64 && dec_resp.build is .Some("b")
+    assert dec_resp.id is .None
+    let null_resp = pt_resp(Response.decode(pt_bytes(r#"{"ok":false,"ms":2,"result":null,"error":null,"build":null}"#).view_of()))
+    assert null_resp.result is .None && null_resp.error is .None && null_resp.build is .None
+    assert Response.decode(b"[null,true,1.0]") is .Err(_)
+    assert Response.decode(b"[]") is .Err(_)
+    assert Response.decode(b"{}") is .Err(_)
+    assert Response.decode(b"{\"ok\":true,\"ms\":1,\"ok\":false}") is .Err(_)
+    let err_resp = pt_resp(Response.decode(pt_bytes(r#"{"ok":false,"ms":3.5,"error":{"code":"NOT_FOUND","message":"m","fix_hint":null,"details":{"x":1}}}"#).view_of()))
+    if err_resp.error is .Some(e) {
+        assert e.code == "NOT_FOUND"
+        assert e.fix_hint is .None
+        if e.details is .Some(dd) {
+            assert json_u64(dd, "x") is .Some(1u64)
+        } else { assert false }
+    } else { assert false }
+    assert Response.decode(pt_bytes(r#"{"ok":false,"ms":1,"error":["NOT_FOUND","m"]}"#).view_of()) is .Err(_)
+
+    assert keepalive_json() == r#"{"keepalive":true}"#
+    let ka = std.json.Value.parse(keepalive_json())?
+    assert is_keepalive_or_progress(ka)
+    let progv = std.json.Value.parse(r#"{"job_id":"j","frame":1,"frames_done":1,"total_frames":2,"progress":0.5,"stage":"render"}"#)?
+    assert is_keepalive_or_progress(progv)
+    assert !is_keepalive_or_progress(std.json.Value.parse(r#"{"ok":true,"ms":1}"#)?)
+
+    assert JobStatus.as_str(JobStatus.default()) == "queued"
+    let statuses = [(JobStatus.Queued, "queued"), (.Running, "running"), (.Succeeded, "succeeded"), (.Failed, "failed"), (.Cancelled, "cancelled"), (.TimedOut, "timed_out")]
+    let si: u64 = 0u64
+    while si < 6u64 {
+        let st = statuses[si].0
+        let wire = statuses[si].1
+        assert JobStatus.as_str(st) == wire
+        if JobStatus.parse(wire) is .Some(parsed_st) {
+            assert parsed_st == st
+        } else { assert false }
+        si = si + 1u64
+    }
+    assert JobStatus.parse("completed") is .Some(.Succeeded)
+    assert JobStatus.parse("done") is .Some(.Succeeded)
+    assert JobStatus.parse("bogus") is .None
+    assert JobStatus.is_active(.Queued) && JobStatus.is_active(.Running) && !JobStatus.is_active(.Failed)
+    assert JobStatus.is_terminal(.Succeeded) && JobStatus.is_terminal(.Failed) && JobStatus.is_terminal(.Cancelled) && JobStatus.is_terminal(.TimedOut) && !JobStatus.is_terminal(.Running)
+
+    let event = ProgressEvent.new("job-1", 4, 3, 10, "render")
+    assert std.f64.abs(event.progress - 0.3f64) < 0.000001f64
+    assert std.f64.abs(ProgressEvent.percent(event.clone()) - 30.0f64) < 0.0001f64
+    assert !ProgressEvent.is_complete(event.clone())
+    assert ProgressEvent.encode(event.clone()) == r#"{"frame":4,"frames_done":3,"job_id":"job-1","progress":0.3,"stage":"render","total_frames":10}"#
+    let idec = pt_prog(ProgressEvent.decode(pt_bytes(ProgressEvent.encode(event.clone())).view_of()))
+    assert idec.job_id == "job-1" && idec.frame == 4i32 && idec.total_frames == 10i32 && idec.stage == "render"
+    let done = ProgressEvent.new("job-1", 10, 10, 10, "done")
+    assert done.progress == 1.0f64 && ProgressEvent.is_complete(done.clone()) && ProgressEvent.percent(done.clone()) == 100.0f64
+    let over = ProgressEvent.new("job-1", 99, 20, 10, "done")
+    assert over.progress == 1.0f64 && ProgressEvent.percent(over) == 100.0f64
+    let under = ProgressEvent.new("job-1", 1, -5, 10, "starting")
+    assert under.progress == 0.0f64
+    let zero = ProgressEvent.new("job-1", 0, 0, 0, "idle")
+    assert zero.progress == 0.0f64 && !ProgressEvent.is_complete(zero)
+    assert ProgressEvent.decode(b"[\"job\",1,1,2,0.5,\"render\"]") is .Err(_)
+    assert ProgressEvent.decode(pt_bytes(r#"{"job_id":"j","frame":1}"#).view_of()) is .Err(_)
+}
+priv fn pt_cfg(r: Result<BaConfig, str>) -> BaConfig {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; BaConfig.default() }
+    }
+}
+
+priv fn pt_mesh(r: Result<MeshBuffers, ShmError>) -> MeshBuffers {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; MeshBuffers.new(Vec.new<f32>(), Vec.new<i32>(), Vec.new<i32>()) }
+    }
+}
+
+priv fn pt_put_u64_le(mut out: [u8], at: u64, value: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[at + i] = ((value >> (i * 8u64)) & 255u64).to_u8()
+        i = i + 1u64
+    }
+}
+
+priv fn pt_put_u32_le(mut out: [u8], at: u64, value: u32) {
+    out[at] = (value & 255u32).to_u8()
+    out[at + 1u64] = ((value >> 8) & 255u32).to_u8()
+    out[at + 2u64] = ((value >> 16) & 255u32).to_u8()
+    out[at + 3u64] = ((value >> 24) & 255u32).to_u8()
+}
+
+priv fn pt_u64le(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v = v + bytes[at + i].to_u64() * (1u64 << (i * 8u64))
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn pt_fnv1a_concat(a: [u8], b: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0u64
+    while i < a.len() {
+        hash = hash ^ a[i].to_u64()
+        hash = hash.wrapping_mul(0x00000100000001b3u64)
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < b.len() {
+        hash = hash ^ b[j].to_u64()
+        hash = hash.wrapping_mul(0x00000100000001b3u64)
+        j = j + 1u64
+    }
+    hash
+}
+
+priv fn pt_small_mesh_bad() -> MeshBuffers {
+    MeshBuffers.new([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0i32, 1], [2i32])
+}
+
+priv fn pt_same_mesh(a: MeshBuffers, b: MeshBuffers) -> bool {
+    if a.verts.len() != b.verts.len() { return false }
+    if a.face_verts.len() != b.face_verts.len() { return false }
+    if a.face_sizes.len() != b.face_sizes.len() { return false }
+    let i: u64 = 0u64
+    while i < a.verts.len() {
+        if a.verts[i] != b.verts[i] { return false }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < a.face_verts.len() {
+        if a.face_verts[j] != b.face_verts[j] { return false }
+        j = j + 1u64
+    }
+    let k: u64 = 0u64
+    while k < a.face_sizes.len() {
+        if a.face_sizes[k] != b.face_sizes[k] { return false }
+        k = k + 1u64
+    }
+    true
+}
+
+test "config defaults json roundtrip save permissions and host policy" {
+    provide { std.sys.Host } {
+        let d = BaConfig.default()
+        assert d.gpu == GpuMode.Auto
+        assert d.gpu_env is .None
+        assert d.default_engine == "BLENDER_EEVEE"
+        assert d.cycles_device == "AUTO"
+        assert d.cache_dir is .None
+        assert d.default_timeout_ms == 600000u64
+        assert d.idle_shutdown_secs == 600u64
+        assert d.render_stall_secs == 300u64
+        assert d.log_level == "info"
+        assert d.shader_cache_size == 4294967296u64
+        assert d.gpu_slots == 2u64
+        assert d.gpu_min_free_mib == 0u64
+        assert d.gpu_slot_prefix is .None
+        assert !d.gpu_slots_for_cpu_renders
+        assert d.gpu_priority.len() == 0u64
+        assert d.file_rollback_max_bytes == 4294967296u64
+        assert d.tasks
+        assert !d.farm
+        assert d.max_gpu_sessions == 3u64
+        assert d.max_parked_bytes == 4294967296u64
+        assert d.parked_ttl_secs == 86400u64
+        assert ENV_OVERRIDES.len() == 14u64
+        assert CYCLES_DEVICES.len() == 7u64
+        assert CYCLES_DEVICES[0] == "AUTO"
+        assert CYCLES_AUTO_ORDER.len() == 6u64
+        assert CYCLES_AUTO_ORDER[0] == "OPTIX"
+        assert CYCLES_AUTO_ORDER[5] == "CPU"
+        assert HOST_POLICY_KEYS.len() == 3u64
+        assert MAX_GPU_SESSIONS_CEILING == 64u64
+        assert MAX_PARKED_BYTES_CEILING == 1099511627776u64
+        assert PARKED_TTL_SECS_CEILING == 604800u64
+        assert SHADER_CACHE_SIZE_CEILING == 68719476736u64
+        assert FILE_ROLLBACK_MAX_BYTES_CEILING == 1099511627776u64
+        assert ENV_CONFIG_PATH == "BAKU_CONFIG"
+        assert std.text.ends_with(BaConfig.config_path(), "config.json")
+
+        let root = pt_temp_root("cfg")?
+        let path = std.path.join(std.path.join(root, "nested"), "config.json")
+        let custom = BaConfig.default()
+        custom.gpu = GpuMode.Off
+        custom.default_engine = "CYCLES"
+        custom.cycles_device = "CUDA"
+        custom.cache_dir = .Some(std.path.join(root, "cache"))
+        custom.default_timeout_ms = 1234u64
+        custom.idle_shutdown_secs = 42u64
+        custom.log_level = "debug"
+        custom.shader_cache_size = 0u64
+        custom.gpu_slots = 1u64
+        custom.gpu_min_free_mib = 4000u64
+        custom.gpu_slot_prefix = .Some(std.path.join(root, "gpu-slot"))
+        custom.gpu_slots_for_cpu_renders = true
+        custom.gpu_priority.insert("film-*", 10i32)
+        custom.gpu_priority.insert("film-hero", 55i32)
+        custom.tasks = false
+        custom.farm = true
+        match BaConfig.save_to(custom.clone(), path.clone()) {
+            .Ok(()) => {}
+            .Err(m) => { assert false }
+        }
+        let text = std.sys.Fs.read_text(path.clone())?
+        assert std.text.ends_with(text, "\n")
+        assert std.text.contains(text, "\"gpu_slots\": 1")
+        let st = std.sys.Fs.stat(path.clone())?
+        assert (st.mode & 511u16) == 384u16
+        let loaded = pt_cfg(BaConfig.load_file(path.clone()))
+        assert BaConfig.equals(loaded.clone(), custom)
+
+        let partial_path = std.path.join(root, "partial.json")
+        std.sys.Fs.write(partial_path.clone(), pt_bytes("{\"gpu_slots\": 7, \"unknown_field\": true}").clone())?
+        let partial = pt_cfg(BaConfig.load_file(partial_path))
+        assert partial.gpu_slots == 7u64
+        assert partial.default_engine == "BLENDER_EEVEE"
+
+        let missing = pt_cfg(BaConfig.load_file(std.path.join(root, "does-not-exist.json")))
+        assert BaConfig.equals(missing, BaConfig.default())
+        let blank_path = std.path.join(root, "blank.json")
+        std.sys.Fs.write(blank_path.clone(), pt_bytes("  \n\t ").clone())?
+        assert BaConfig.equals(pt_cfg(BaConfig.load_file(blank_path)), BaConfig.default())
+
+        let bad_path = std.path.join(root, "bad.json")
+        std.sys.Fs.write(bad_path.clone(), pt_bytes("{not json").clone())?
+        let bad_msg = match BaConfig.load_file(bad_path) {
+            .Ok(_) => "",
+            .Err(m) => m
+        }
+        assert std.text.contains(bad_msg, "invalid JSON in config file")
+
+        let jv = BaConfig.to_json_value(custom.clone())
+        assert json_bool(jv.clone(), "gpu") is .Some(false)
+        assert json_bool(jv.clone(), "farm") is .Some(true)
+        for key in ["max_gpu_sessions", "max_parked_bytes", "parked_ttl_secs"] {
+            assert json_obj_get(jv.clone(), key) is .Some(_)
+        }
+        assert json_obj_get(jv.clone(), "gpu_env") is .None
+        let compact = BaConfig.to_json(custom.clone())
+        let reparsed = pt_cfg(BaConfig.from_json(compact))
+        assert BaConfig.equals(reparsed, custom)
+        assert BaConfig.from_json("{\"gpu_slots\":1}") is .Ok(_)
+        let mut_g = pt_cfg(BaConfig.from_json("{}"))
+        assert mut_g.gpu == GpuMode.Auto
+        let on_cfg = pt_cfg(BaConfig.from_json("{\"gpu\":true}"))
+        assert on_cfg.gpu == GpuMode.On
+        let off_cfg = pt_cfg(BaConfig.from_json("{\"gpu\":false}"))
+        assert off_cfg.gpu == GpuMode.Off
+        let auto_cfg = pt_cfg(BaConfig.from_json("{\"gpu\":\"auto\"}"))
+        assert auto_cfg.gpu == GpuMode.Auto
+        let yes_cfg = pt_cfg(BaConfig.from_json("{\"gpu\":\"YES\"}"))
+        assert yes_cfg.gpu == GpuMode.On
+        let bad_gpu_msg = match BaConfig.from_json("{\"gpu\":\"sometimes\"}") {
+            .Ok(_) => "",
+            .Err(m) => m
+        }
+        assert bad_gpu_msg == "gpu must be \"auto\", true or false (got \"sometimes\")"
+        assert BaConfig.from_json("{bad") is .Err(_)
+        assert BaConfig.from_json("{\"gpu_slots\": -1}") is .Err(_)
+        assert BaConfig.from_json("{\"gpu_slots\": 1.5}") is .Err(_)
+        assert BaConfig.from_json("{\"tasks\": 1}") is .Err(_)
+        assert BaConfig.from_json("{\"gpu_priority\": {\"a\": 200000000000}}") is .Err(_)
+        assert BaConfig.from_json("[]") is .Err(_)
+
+        assert BaConfig.validate_host_policy(d.clone()) is .Ok(())
+        let bad1 = BaConfig.default()
+        bad1.max_gpu_sessions = 0u64
+        let e1 = match BaConfig.validate_host_policy(bad1) { .Ok(()) => "", .Err(m) => m }
+        assert e1 == "max_gpu_sessions must be 1..=64 (got 0)"
+        let bad2 = BaConfig.default()
+        bad2.max_gpu_sessions = 65u64
+        let e2 = match BaConfig.validate_host_policy(bad2) { .Ok(()) => "", .Err(m) => m }
+        assert e2 == "max_gpu_sessions must be 1..=64 (got 65)"
+        let bad3 = BaConfig.default()
+        bad3.max_parked_bytes = 1099511627777u64
+        let e3 = match BaConfig.validate_host_policy(bad3) { .Ok(()) => "", .Err(m) => m }
+        assert e3 == "max_parked_bytes must be 0..=1099511627776 (got 1099511627777)"
+        let bad4 = BaConfig.default()
+        bad4.parked_ttl_secs = 604801u64
+        let e4 = match BaConfig.validate_host_policy(bad4) { .Ok(()) => "", .Err(m) => m }
+        assert e4 == "parked_ttl_secs must be 0..=604800 (got 604801)"
+        let zero_ok = BaConfig.default()
+        zero_ok.max_parked_bytes = 0u64
+        zero_ok.parked_ttl_secs = 0u64
+        assert BaConfig.validate_host_policy(zero_ok) is .Ok(())
+        let reset_cfg = BaConfig.default()
+        reset_cfg.max_gpu_sessions = 9u64
+        reset_cfg.max_parked_bytes = 1u64
+        reset_cfg.parked_ttl_secs = 1u64
+        BaConfig.reset_host_policy(mut reset_cfg)
+        assert reset_cfg.max_gpu_sessions == 3u64
+        assert reset_cfg.max_parked_bytes == 4294967296u64
+        assert reset_cfg.parked_ttl_secs == 86400u64
+        pt_cleanup(root)
+    }
+}
+
+test "config env overrides validation priority and gpu decision" {
+    let m = Map.new<str, str>()
+    m.insert("BAKU_DEFAULT_ENGINE", "BLENDER_EEVEE")
+    m.insert("BAKU_CYCLES_DEVICE", "OPTIX")
+    m.insert("BAKU_CACHE_DIR", "/tmp/ba-cache")
+    m.insert("BAKU_DEFAULT_TIMEOUT_MS", "9000")
+    m.insert("BAKU_IDLE_SHUTDOWN_SECS", "0")
+    m.insert("BAKU_LOG_LEVEL", "trace")
+    m.insert("BAKU_RENDER_STALL_SECS", "0")
+    m.insert("BAKU_SHADER_CACHE_SIZE", "0")
+    m.insert("BAKU_GPU_SLOTS", "1")
+    m.insert("BAKU_GPU_MIN_FREE_MIB", "4000")
+    m.insert("BAKU_GPU_SLOT_PREFIX", "/tmp/x-gpu-slot")
+    m.insert("BAKU_GPU_SLOTS_FOR_CPU_RENDERS", "yes")
+    m.insert("BAKU_TASKS", "off")
+    let c = BaConfig.default()
+    match BaConfig.apply_env_overrides_map(mut c, m) { .Ok(()) => {}, .Err(_) => assert false }
+    assert c.default_engine == "BLENDER_EEVEE"
+    assert c.cycles_device == "OPTIX"
+    assert c.cache_dir is .Some("/tmp/ba-cache")
+    assert c.default_timeout_ms == 9000u64
+    assert c.idle_shutdown_secs == 0u64
+    assert c.render_stall_secs == 0u64
+    assert c.log_level == "trace"
+    assert c.shader_cache_size == 0u64
+    assert c.gpu_slots == 1u64
+    assert c.gpu_min_free_mib == 4000u64
+    assert c.gpu_slot_prefix is .Some("/tmp/x-gpu-slot")
+    assert c.gpu_slots_for_cpu_renders
+    assert !c.tasks
+    assert c.gpu_env is .None
+
+    let m2 = Map.new<str, str>()
+    m2.insert("BAKU_CACHE_DIR", "   ")
+    m2.insert("BAKU_GPU_SLOT_PREFIX", "  ")
+    m2.insert("BAKU_GPU", "  0  ")
+    let c2 = BaConfig.default()
+    match BaConfig.apply_env_overrides_map(mut c2, m2) { .Ok(()) => {}, .Err(_) => assert false }
+    assert c2.cache_dir is .None
+    assert c2.gpu_slot_prefix is .None
+    assert c2.gpu == GpuMode.Off
+    assert c2.gpu_env is .Some("BAKU_GPU=0")
+
+    let bad_gpu = Map.new<str, str>()
+    bad_gpu.insert("BAKU_GPU", "sometimes")
+    let c3 = BaConfig.default()
+    let bm = match BaConfig.apply_env_overrides_map(mut c3, bad_gpu) { .Ok(()) => "", .Err(m) => m }
+    assert bm == "invalid environment override BAKU_GPU=\"sometimes\": expected auto or one of true/false, 1/0, yes/no, on/off"
+
+    let bad_slots = Map.new<str, str>()
+    bad_slots.insert("BAKU_GPU_SLOTS", "many")
+    let c4 = BaConfig.default()
+    let sm = match BaConfig.apply_env_overrides_map(mut c4, bad_slots) { .Ok(()) => "", .Err(m) => m }
+    assert sm == "invalid environment override BAKU_GPU_SLOTS=\"many\": expected a usize"
+
+    let bad_timeout = Map.new<str, str>()
+    bad_timeout.insert("BAKU_DEFAULT_TIMEOUT_MS", "-5")
+    let c5 = BaConfig.default()
+    let tm = match BaConfig.apply_env_overrides_map(mut c5, bad_timeout) { .Ok(()) => "", .Err(m) => m }
+    assert tm == "invalid environment override BAKU_DEFAULT_TIMEOUT_MS=\"-5\": expected a u64"
+
+    let bad_bool = Map.new<str, str>()
+    bad_bool.insert("BAKU_GPU_SLOTS_FOR_CPU_RENDERS", "sometimes")
+    let c6 = BaConfig.default()
+    let b2m = match BaConfig.apply_env_overrides_map(mut c6, bad_bool) { .Ok(()) => "", .Err(m) => m }
+    assert b2m == "invalid environment override BAKU_GPU_SLOTS_FOR_CPU_RENDERS=\"sometimes\": expected one of true/false, 1/0, yes/no, on/off"
+
+    let bad_empty = Map.new<str, str>()
+    bad_empty.insert("BAKU_DEFAULT_ENGINE", "   ")
+    let c7 = BaConfig.default()
+    let em = match BaConfig.apply_env_overrides_map(mut c7, bad_empty) { .Ok(()) => "", .Err(m) => m }
+    assert em == "invalid environment override BAKU_DEFAULT_ENGINE=\"\": must not be empty"
+
+    let first_bad = Map.new<str, str>()
+    first_bad.insert("BAKU_GPU", "bad")
+    first_bad.insert("BAKU_LOG_LEVEL", "")
+    let c8 = BaConfig.default()
+    let fm = match BaConfig.apply_env_overrides_map(mut c8, first_bad) { .Ok(()) => "", .Err(m) => m }
+    assert std.text.contains(fm, "BAKU_GPU=")
+
+    let pr = BaConfig.default()
+    pr.gpu_priority.insert("film-*", 10i32)
+    pr.gpu_priority.insert("film-hero-*", 20i32)
+    pr.gpu_priority.insert("film-hero-close", 250i32)
+    pr.gpu_priority.insert("neg-*", -150i32)
+    assert BaConfig.gpu_priority_of(pr.clone(), "film-hero-close") == 100i32
+    assert BaConfig.gpu_priority_of(pr.clone(), "film-hero-extra") == 20i32
+    assert BaConfig.gpu_priority_of(pr.clone(), "film-other") == 10i32
+    assert BaConfig.gpu_priority_of(pr.clone(), "other") == 0i32
+    assert BaConfig.gpu_priority_of(pr.clone(), "neg-a") == -100i32
+
+    let on = BaConfig.default()
+    on.gpu = GpuMode.On
+    let (en_on, r_on) = BaConfig.gpu_decision_from(on, .None)
+    assert en_on && r_on == "config gpu=true"
+    let off = BaConfig.default()
+    off.gpu = GpuMode.Off
+    let (en_off, r_off) = BaConfig.gpu_decision_from(off, .Some("ignored"))
+    assert !en_off && r_off == "config gpu=false"
+    let auto = BaConfig.default()
+    let (en_a, r_a) = BaConfig.gpu_decision_from(auto.clone(), .Some("GPU render node /dev/dri/renderD128"))
+    assert en_a && r_a == "config gpu=auto: GPU render node /dev/dri/renderD128"
+    let (en_n, r_n) = BaConfig.gpu_decision_from(auto, .None)
+    assert !en_n && r_n == "config gpu=auto: no usable GPU device"
+    let env_off = BaConfig.default()
+    env_off.gpu = GpuMode.On
+    let emap = Map.new<str, str>()
+    emap.insert("BAKU_GPU", "0")
+    match BaConfig.apply_env_overrides_map(mut env_off, emap) { .Ok(()) => {}, .Err(_) => assert false }
+    let (en_eo, r_eo) = BaConfig.gpu_decision_from(env_off.clone(), .Some("dev"))
+    assert !en_eo && r_eo == "env BAKU_GPU=0"
+    let env_auto = BaConfig.default()
+    env_auto.gpu = GpuMode.Off
+    let amap = Map.new<str, str>()
+    amap.insert("BAKU_GPU", "auto")
+    match BaConfig.apply_env_overrides_map(mut env_auto, amap) { .Ok(()) => {}, .Err(_) => assert false }
+    let (en_ea, r_ea) = BaConfig.gpu_decision_from(env_auto, .None)
+    assert !en_ea && r_ea == "env BAKU_GPU=auto: no usable GPU device"
+    provide { std.sys.Host } {
+        let (mon, mreason) = BaConfig.gpu_decision(on)
+        assert mon && mreason == "config gpu=true"
+        let (moff, mreason2) = BaConfig.gpu_decision(off)
+        assert !moff && mreason2 == "config gpu=false"
+        let (m_auto, m_auto_reason) = BaConfig.gpu_decision(auto)
+        assert std.text.starts_with(m_auto_reason, "config gpu=auto: ")
+        assert (m_auto && m_auto_reason != "config gpu=auto: no usable GPU device") || (!m_auto && m_auto_reason == "config gpu=auto: no usable GPU device")
+    }
+}
+
+test "platform paths hints fnv1a and gpu helpers" {
+    assert runtime_dir_hint(false) == "Set BAKU_RUNTIME_DIR to a short folder you can write, e.g. BAKU_RUNTIME_DIR=/tmp/baku."
+    assert runtime_dir_hint(true) == "Set BAKU_RUNTIME_DIR to a short folder you can write, e.g. BAKU_RUNTIME_DIR=C:\\baku."
+    assert socket_path_too_long("/x", 100u64, "/r") == "the socket path /x is 2 bytes, over the 100-byte local socket path limit: the runtime folder /r is too long"
+    assert absolutize("/a/b", "/c") == "/a/b"
+    assert absolutize("x", "/c") == "/c/x"
+    assert absolutize("", "/c") == "/c"
+    assert absolutize("x", "") == "x"
+    assert fnv1a64(b"") == 0xcbf29ce484222325u64
+    assert fnv1a64(b"a") == 0xaf63dc4c8601ec8cu64
+    assert fnv1a64(b"foobar") == 0x85944171f73967e8u64
+    assert fnv1a64_hex(b"") == "cbf29ce484222325"
+    assert fnv1a64_hex(b"a") == "af63dc4c8601ec8c"
+    assert fnv1a64_hex(b"foobar") == "85944171f73967e8"
+    assert vendor_of_env("__GL_SHADER_DISK_CACHE_SIZE") is .Some(.Nvidia)
+    assert vendor_of_env("XDG_CACHE_HOME") is .None
+    assert vendor_of_env("__gl_other") is .None
+    assert ENV_RUNTIME_DIR == "BAKU_RUNTIME_DIR"
+    assert ENV_STATE_DIR == "BAKU_STATE_DIR"
+    assert ENV_GPU_REASON == "BAKU_GPU_REASON"
+    assert ENV_GPU_DEVICE_PROBE == "BAKU_GPU_DEVICE_PROBE"
+    assert is_windows() == std.os.windows()
+    assert is_macos() == std.os.macos()
+    assert is_linux() == std.os.linux()
+    provide { std.sys.Host } {
+        assert expand_home("/a/b") == "/a/b"
+        assert expand_home("rel/x") == "rel/x"
+        if home_dir() is .Some(home) {
+            assert expand_home("~") == home
+            assert expand_home("~/x") == std.path.join(home, "x")
+        }
+        let rt = runtime_dir()
+        assert rt.len() > 0u64
+        assert scratch_dir_in(rt.clone()) == std.path.join(rt.clone(), "scratch")
+        assert scratch_dir() == scratch_dir_in(rt)
+        assert config_dir().len() > 0u64
+        assert state_dir().len() > 0u64
+        assert temp_dir().len() > 0u64
+        let root = pt_temp_root("plat")?
+        let file = std.path.join(root, "f.txt")
+        std.sys.Fs.write(file.clone(), pt_bytes("x").clone())?
+        assert path_exists(file)
+        assert !path_exists(std.path.join(root, "missing"))
+        assert nvidia_driver_present() == gpu_vendor_present(.Nvidia)
+        let dev = usable_gpu_device()
+        assert (dev is .None) || (dev is .Some(_))
+        assert !usable_device_node(file, 195u32, 0u32)
+        pt_cleanup(root)
+    }
+}
+
+test "shm codec roundtrip permissions validation and corruption" {
+    let mesh = MeshBuffers.new(
+        [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0],
+        [0i32, 1, 2, 3, 0, 3, 4],
+        [4i32, 3]
+    )
+    assert MeshBuffers.validate(mesh.clone()) is .Ok(())
+    assert MeshBuffers.vertex_count(mesh.clone()) == 5u64
+    assert MeshBuffers.face_count(mesh.clone()) == 2u64
+    let expected_len = match MeshBuffers.encoded_len(mesh.clone()) { .Ok(n) => n, .Err(_) => 0u64 }
+    assert expected_len == 140u64
+    let tris = MeshBuffers.from_triangles([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0i32, 1, 2])
+    assert MeshBuffers.validate(tris.clone()) is .Ok(())
+    assert tris.face_sizes.len() == 1u64 && tris.face_sizes[0] == 3i32
+    assert match MeshBuffers.encoded_len(tris.clone()) { .Ok(n) => n, .Err(_) => 0u64 } == 44u64 + 36u64 + 12u64 + 4u64
+
+    let v4 = MeshBuffers.new([0.0f32, 0.0, 0.0, 0.0], Vec.new<i32>(), Vec.new<i32>())
+    let e1 = match MeshBuffers.validate(v4) { .Ok(()) => "", .Err(e) => ShmError.message(e) }
+    assert e1 == "invalid mesh buffer: vertex array has 4 floats, which is not a multiple of 3"
+    let nos = MeshBuffers.new([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0i32, 1, 2], Vec.new<i32>())
+    let e2 = match MeshBuffers.validate(nos) { .Ok(()) => "", .Err(e) => ShmError.message(e) }
+    assert e2 == "invalid mesh buffer: face indices were supplied without any face sizes"
+    let small = MeshBuffers.new([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0i32, 1], [2i32])
+    let e3 = match MeshBuffers.validate(small) { .Ok(()) => "", .Err(e) => ShmError.message(e) }
+    assert e3 == "invalid mesh buffer: face 0 has 2 vertices; a face needs at least 3"
+    let mismatch = MeshBuffers.new([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0i32, 1], [3i32])
+    let e4 = match MeshBuffers.validate(mismatch) { .Ok(()) => "", .Err(e) => ShmError.message(e) }
+    assert e4 == "invalid mesh buffer: face sizes describe 3 indices but 2 were supplied"
+    let oor = MeshBuffers.new([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0i32, 1, 9], [3i32])
+    let e5 = match MeshBuffers.validate(oor) { .Ok(()) => "", .Err(e) => ShmError.message(e) }
+    assert e5 == "invalid mesh buffer: face index 2 is 9, outside 0..3"
+    let neg = MeshBuffers.new([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [-1i32, 1, 2], [3i32])
+    let e6 = match MeshBuffers.validate(neg) { .Ok(()) => "", .Err(e) => ShmError.message(e) }
+    assert e6 == "invalid mesh buffer: face index 0 is -1, outside 0..3"
+    assert ShmError.message(.Checksum { expected: 18u64, actual: 171u64 }) == "mesh buffer checksum mismatch: header says 0x12, payload is 0xab"
+    assert ShmError.message(.BadMagic) == "not a Baku mesh buffer (bad magic)"
+    assert ShmError.message(.UnsupportedVersion { version: 2u32 }) == "unsupported mesh buffer version 2"
+    assert ShmError.message(.Truncated { expected: 44u64, actual: 3u64 }) == "truncated mesh buffer: expected 44 bytes, found 3"
+    assert ShmError.message(.Trailing { expected: 44u64, actual: 45u64 }) == "mesh buffer has trailing data: expected 44 bytes, found 45"
+
+    provide { std.sys.Host } {
+        let root = pt_temp_root("shm")?
+        let path = std.path.join(root, "mesh-cube.bin")
+        match write_mesh_shm_to(path.clone(), mesh.clone()) { .Ok(()) => {}, .Err(_) => assert false }
+        let st = std.sys.Fs.stat(path.clone())?
+        assert st.len == 140u64
+        assert (st.mode & 511u16) == 384u16
+        let bytes = std.sys.Fs.read(path.clone())?
+        assert bytes.len() == 140u64
+        let magic = b"BAMESH01"
+        let mi: u64 = 0u64
+        while mi < 8u64 {
+            assert bytes[mi] == magic[mi]
+            mi = mi + 1u64
+        }
+        assert bytes[8u64] == 1u8 && bytes[9u64] == 0u8 && bytes[10u64] == 0u8 && bytes[11u64] == 0u8
+        assert pt_u64le(bytes.view_of(), 12u64) == 5u64
+        assert pt_u64le(bytes.view_of(), 20u64) == 2u64
+        assert pt_u64le(bytes.view_of(), 28u64) == 7u64
+        let hdr_ref: [u8] = bytes.view_of()[0..36]
+        let payload_ref: [u8] = bytes.view_of()[44..]
+        let checksum = shm_checksum(hdr_ref, payload_ref)
+        assert pt_u64le(bytes.view_of(), 36u64) == checksum
+        assert checksum == pt_fnv1a_concat(bytes.view_of()[0..36], bytes.view_of()[44..])
+        let loaded = pt_mesh(read_mesh_shm(path.clone()))
+        assert pt_same_mesh(loaded, mesh.clone())
+
+        let named = match write_mesh_shm("rs01/test mesh", tris.clone()) { .Ok(p) => p, .Err(_) => "" }
+        assert std.text.starts_with(named, scratch_dir())
+        let fname = std.path.file_name(named.clone())?
+        assert std.text.starts_with(fname, "mesh-rs01_test_mesh-")
+        assert std.text.ends_with(fname, ".bin")
+        assert pt_same_mesh(pt_mesh(read_mesh_shm(named.clone())), tris.clone())
+        match remove_mesh_shm(named.clone()) { .Ok(()) => {}, .Err(_) => assert false }
+        assert read_mesh_shm(named) is .Err(_)
+        let long_name: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let long_path = mesh_shm_path(long_name)
+        let long_fname = std.path.file_name(long_path)?
+        assert std.text.starts_with(long_fname, "mesh-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-")
+
+        let corrupt_path = std.path.join(root, "corrupt.bin")
+        let corrupted = Vec.new<u8>()
+        corrupted.push_bytes(bytes.view_of())
+        let last = corrupted.len() - 1u64
+        corrupted[last] = corrupted[last] ^ 255u8
+        let actual_corrupt = shm_checksum(bytes.view_of()[0..36], corrupted.view_of()[44..])
+        std.sys.Fs.write(corrupt_path.clone(), corrupted)?
+        let ce = match read_mesh_shm(corrupt_path) { .Ok(_) => ShmError.Invalid { message: "" }, .Err(e) => e }
+        assert ShmError.message(ce) == ShmError.message(.Checksum { expected: checksum, actual: actual_corrupt })
+
+        let magic_path = std.path.join(root, "magic.bin")
+        let bad_magic = Vec.new<u8>()
+        bad_magic.push_bytes(bytes.view_of())
+        bad_magic[0] = 'X'
+        std.sys.Fs.write(magic_path.clone(), bad_magic)?
+        let me = match read_mesh_shm(magic_path) { .Ok(_) => ShmError.Invalid { message: "" }, .Err(e) => e }
+        assert ShmError.message(me) == "not a Baku mesh buffer (bad magic)"
+
+        let ver_path = std.path.join(root, "version.bin")
+        let bad_ver = Vec.new<u8>()
+        bad_ver.push_bytes(bytes.view_of())
+        bad_ver[8] = 2u8
+        std.sys.Fs.write(ver_path.clone(), bad_ver)?
+        let ve = match read_mesh_shm(ver_path) { .Ok(_) => ShmError.Invalid { message: "" }, .Err(e) => e }
+        assert ShmError.message(ve) == "unsupported mesh buffer version 2"
+
+        let trunc_path = std.path.join(root, "truncated.bin")
+        let truncated = Vec.new<u8>()
+        truncated.push_bytes(bytes.view_of()[0..139])
+        std.sys.Fs.write(trunc_path.clone(), truncated)?
+        let te = match read_mesh_shm(trunc_path) { .Ok(_) => ShmError.Invalid { message: "" }, .Err(e) => e }
+        assert ShmError.message(te) == "truncated mesh buffer: expected 140 bytes, found 139"
+
+        let trail_path = std.path.join(root, "trailing.bin")
+        let trailing = Vec.new<u8>()
+        trailing.push_bytes(bytes.view_of())
+        trailing.push_byte(0u8)
+        std.sys.Fs.write(trail_path.clone(), trailing)?
+        let tre = match read_mesh_shm(trail_path) { .Ok(_) => ShmError.Invalid { message: "" }, .Err(e) => e }
+        assert ShmError.message(tre) == "mesh buffer has trailing data: expected 140 bytes, found 141"
+
+        let short_path = std.path.join(root, "short.bin")
+        let short = Vec.new<u8>()
+        short.push_bytes(bytes.view_of()[0..20])
+        std.sys.Fs.write(short_path.clone(), short)?
+        let se = match read_mesh_shm(short_path) { .Ok(_) => ShmError.Invalid { message: "" }, .Err(e) => e }
+        assert ShmError.message(se) == "truncated mesh buffer: expected 44 bytes, found 20"
+
+        let bad_mesh_path = std.path.join(root, "short-face.bin")
+        match write_mesh_shm_to(bad_mesh_path.clone(), pt_small_mesh_bad()) { .Ok(()) => assert false, .Err(_) => {} }
+        assert !path_exists(bad_mesh_path.clone())
+
+        let encoded_path = std.path.join(root, "encoded-short-face.bin")
+        let payload = Vec.new<u8>()
+        let ci: u64 = 0u64
+        while ci < 9u64 {
+            payload.push_u32_le(0u32)
+            ci = ci + 1u64
+        }
+        payload.push_u32_le(0u32)
+        payload.push_u32_le(1u32)
+        payload.push_u32_le(2u32)
+        let hdr: [u8; 44] = [0u8; 44]
+        let mj: u64 = 0u64
+        while mj < 8u64 {
+            hdr[mj] = magic[mj]
+            mj = mj + 1u64
+        }
+        pt_put_u32_le(mut hdr, 8u64, 1u32)
+        pt_put_u64_le(mut hdr, 12u64, 3u64)
+        pt_put_u64_le(mut hdr, 20u64, 1u64)
+        pt_put_u64_le(mut hdr, 28u64, 2u64)
+        let hsum = shm_checksum(hdr[0..36], payload.view_of())
+        pt_put_u64_le(mut hdr, 36u64, hsum)
+        let file_bytes = Vec.new<u8>()
+        file_bytes.push_bytes(hdr)
+        file_bytes.push_bytes(payload.view_of())
+        std.sys.Fs.write(encoded_path.clone(), file_bytes)?
+        let enc_err = match read_mesh_shm(encoded_path.clone()) { .Ok(_) => ShmError.Invalid { message: "" }, .Err(e) => e }
+        let enc_msg = ShmError.message(enc_err)
+        assert std.text.starts_with(enc_msg, "invalid mesh buffer: ")
+        assert std.text.contains(enc_msg, "at least 3")
+        assert std.text.contains(enc_msg, "(from $encoded_path)")
+        pt_cleanup(root)
+    }
+}
+
+test "watch query strict parse alias and frame roundtrip" {
+    assert method("session.list") && method("session.watch") && method("scene.snapshot") && method("scene.preview") && method("scene.playback_pack")
+    assert !method("script.run") && !method("ext.invoke") && !method("anim.keys.list") && !method("scene.set_frame")
+    assert ALPN == "baku/session-watch/1"
+    assert ALPN_BYTES[0] == 'b' && ALPN_BYTES[4] == '/'
+    assert SCHEMA == "baku.scene-delta/1"
+    assert HEADER == 4194304u64 && CHUNK == 67108864u64 && TOTAL == 134217728u64 && PNG == 4194304u64
+    assert PLAYBACK_SCHEMA == "baku.playback-pack/1"
+    assert MAX_PLAYBACK_FRAMES == 4096u64
+
+    let (p0, q0) = pt_query(Request.new("session.list", .Null), .None)
+    assert p0 is .None
+    assert pt_is_list(q0)
+    assert Query.parse(Request.new("session.list", std.json.Value.parse(r#"{"path":"/"}"#)?), .None) is .Err(_)
+    let (pl, ql) = pt_query(Request.new("session.list", std.json.Value.parse(r#"{"peer":"p"}"#)?), .None)
+    assert (pl ?? "") == "p"
+    assert pt_is_list(ql)
+    assert Query.parse(Request.new("session.list", std.json.Value.parse(r#"{"peer":"p"}"#)?), .Some("local")) is .Err(_)
+    assert Query.parse(Request.new("session.list", std.json.Value.parse(r#"{"peer":5}"#)?), .None) is .Err(_)
+    assert Query.parse(Request.new("session.list", std.json.Value.parse(r#"{"peer":null}"#)?), .None) is .Err(_)
+    assert Query.parse(Request.new("session.list", std.json.Value.parse(r#"[]"#)?), .None) is .Err(_)
+
+    let (ps, qs) = pt_query(Request.new("scene.snapshot", .Null), .Some("local"))
+    assert ps is .None
+    assert pt_is_watch(qs, "local", 100u64, true)
+    let (p2, q2) = pt_query(Request.new("session.watch", std.json.Value.parse(r#"{"session":"shot","interval_ms":8,"once":true}"#)?), .Some("local"))
+    assert p2 is .None
+    assert pt_is_watch(q2, "shot", 8u64, true)
+    let zero_res = pt_query(Request.new("session.watch", std.json.Value.parse(r#"{"session":"s","interval_ms":0}"#)?), .None)
+    assert pt_is_watch(zero_res.1, "s", 0u64, false)
+    let max_res = pt_query(Request.new("session.watch", std.json.Value.parse(r#"{"session":"s","interval_ms":60000}"#)?), .None)
+    assert pt_is_watch(max_res.1, "s", 60000u64, false)
+    assert Query.parse(Request.new("session.watch", .Null), .None) is .Err(_)
+    for bad_watch in [r#"{"session":"s","interval_ms":7}"#, r#"{"session":"s","interval_ms":60001}"#, r#"{"session":"s","interval_ms":"fast"}"#, r#"{"session":"s","once":1}"#, r#"{"session":"s","unknown":1}"#] {
+        assert Query.parse(Request.new("session.watch", std.json.Value.parse(bad_watch)?), .None) is .Err(_)
+    }
+
+    let prev_res = pt_query(Request.new("scene.preview", .Null), .Some("local"))
+    assert pt_is_preview(prev_res.1, "local", 4u8)
+    let prev16 = pt_query(Request.new("scene.preview", std.json.Value.parse(r#"{"session":"a","samples":16}"#)?), .Some("local"))
+    assert pt_is_preview(prev16.1, "a", 16u8)
+    for bad_prev in [r#"{"session":"a","samples":0}"#, r#"{"session":"a","samples":17}"#, r#"{"session":"a","samples":300}"#, r#"{"session":"a","samples":"x"}"#, r#"{"session":"a","samples":4,"out":"x"}"#] {
+        assert Query.parse(Request.new("scene.preview", std.json.Value.parse(bad_prev)?), .Some("local")) is .Err(_)
+    }
+
+    let play_res = pt_query(Request.new("scene.playback_pack", .Null), .Some("local"))
+    assert pt_is_playback(play_res.1, "local", .None, .None, .None)
+    let play2 = pt_query(Request.new("scene.playback_pack", std.json.Value.parse(r#"{"frame_start":5,"include_skin":true}"#)?), .Some("local"))
+    assert pt_is_playback(play2.1, "local", .Some(5i32), .None, .Some(true))
+    let play3 = pt_query(Request.new("scene.playback_pack", std.json.Value.parse(r#"{"session":"other","frame_start":-10,"frame_end":1}"#)?), .Some("local"))
+    assert pt_is_playback(play3.1, "other", .Some(-10i32), .Some(1i32), .None)
+    for bad_play in [r#"{"frame_start":10,"frame_end":4}"#, r#"{"frame_start":0,"frame_end":4096}"#, r#"{"frame_start":-1048575}"#, r#"{"frame_end":1048575}"#, r#"{"path":"x"}"#, r#"{"include_skin":1}"#] {
+        assert Query.parse(Request.new("scene.playback_pack", std.json.Value.parse(bad_play)?), .Some("local")) is .Err(_)
+    }
+    assert Query.parse(Request.new("scene.playback_pack", std.json.Value.parse(r#"{"frame_start":null,"frame_end":null,"include_skin":null}"#)?), .Some("local")) is .Ok(_)
+
+    let qw = Query.Watch { session: "s", interval_ms: 100u64, once: false }
+    assert Query.session(Query.List) is .None
+    assert (Query.session(qw.clone()) ?? "") == "s"
+    assert Query.continuous(qw.clone())
+    assert !Query.continuous(Query.Watch { session: "s", interval_ms: 100u64, once: true })
+    assert !Query.continuous(Query.List)
+    assert Query.valid(Query.List)
+    assert Query.valid(qw.clone())
+    assert Query.valid(Query.Watch { session: "s", interval_ms: 8u64, once: true })
+    assert !Query.valid(Query.Watch { session: "s", interval_ms: 7u64, once: true })
+    assert !Query.valid(Query.Preview { session: "s", samples: 0u8 })
+    assert Query.valid(Query.Preview { session: "s", samples: 1u8 })
+    let req_w = Query.request(qw, .Some("peer-x"))
+    assert req_w.cmd == "session.watch"
+    assert req_w.protocol == PROTOCOL_VERSION
+    assert json_str(req_w.params.clone(), "peer") is .Some("peer-x")
+    assert json_str(req_w.params.clone(), "session") is .Some("s")
+    assert json_u64(req_w.params.clone(), "interval_ms") is .Some(100u64)
+    assert json_bool(req_w.params.clone(), "once") is .Some(false)
+    let req_l = Query.request(Query.List, .Some("peer-y"))
+    assert req_l.cmd == "session.list"
+    assert json_str(req_l.params.clone(), "peer") is .Some("peer-y")
+    assert json_obj_keys(req_l.params).len() == 1u64
+    let req_p = Query.request(Query.PlaybackPack { session: "s", frame_start: .None, frame_end: .Some(4i32), include_skin: .None }, .None)
+    assert req_p.cmd == "scene.playback_pack"
+    assert json_obj_get(req_p.params.clone(), "frame_start") is .None
+    assert json_u64(req_p.params.clone(), "frame_end") is .Some(4u64)
+    assert json_obj_get(req_p.params, "include_skin") is .None
+    let req_prev = Query.request(Query.Preview { session: "s", samples: 12u8 }, .None)
+    assert req_prev.cmd == "scene.preview"
+    assert json_u64(req_prev.params, "samples") is .Some(12u64)
+
+    let h = std.json.object()
+    let mesh = std.json.object()
+    mesh.push("bytes", std.json.Value.from_u64(3u64))
+    let marr = std.buf.new<std.json.Value>()
+    std.buf.push(mut marr, mesh.finish())
+    h.push("meshes", .List { items: marr })
+    let header = h.finish()
+    let lens = match Frame.lengths(header.clone()) { .Ok(v) => v, .Err(_) => Vec.new<u64>() }
+    assert lens.len() == 1u64 && lens[0] == 3u64
+    let bufs = Vec.new<Vec<u8>>()
+    bufs.push(pt_bytes("abc"))
+    let frame = Frame { header: header.clone(), buffers: bufs }
+    let encoded = pt_frame_bytes(Frame.encode(frame.clone()))
+    assert encoded.len() == 4u64 + json_encode_sorted(header.clone()).len() + 3u64
+    assert encoded[0] == 0u8 && encoded[1] == 0u8 && encoded[2] == 0u8
+    let dec = pt_frame(Frame.decode(encoded.view_of()))
+    assert dec.buffers.len() == 1u64
+    assert dec.buffers[0].len() == 3u64
+    assert dec.buffers[0][0] == 'a' && dec.buffers[0][1] == 'b' && dec.buffers[0][2] == 'c'
+    assert dec.header is .Object { .. }
+
+    let e_empty = match Frame.decode(b"") { .Ok(_) => "", .Err(m) => m }
+    assert e_empty == "session unavailable or peer denied"
+    let e_short = match Frame.decode(b"\x00\x00") { .Ok(_) => "", .Err(m) => m }
+    assert e_short == "truncated frame length prefix: got 2 of 4 bytes"
+    let z4: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let e_zero = match Frame.decode(z4) { .Ok(_) => "", .Err(m) => m }
+    assert e_zero == "invalid frame length 0"
+    let big4: [u8; 4] = [0u8, 64u8, 0u8, 1u8]
+    let e_big = match Frame.decode(big4) { .Ok(_) => "", .Err(m) => m }
+    assert e_big == "invalid frame length 4194305: exceeds the 4194304 byte limit"
+    let s10 = Vec.new<u8>()
+    s10.push_bytes([0u8, 0u8, 0u8, 10u8])
+    s10.push_bytes(b"abc")
+    let e_trunc_json = match Frame.decode(s10.view_of()) { .Ok(_) => "", .Err(m) => m }
+    assert e_trunc_json == "truncated JSON payload: expected 10 bytes"
+    let bad_j = Vec.new<u8>()
+    bad_j.push_bytes([0u8, 0u8, 0u8, 3u8])
+    bad_j.push_bytes(b"{x}")
+    let e_json = match Frame.decode(bad_j.view_of()) { .Ok(_) => "", .Err(m) => m }
+    assert e_json == "invalid JSON frame"
+    let hjson = json_encode_sorted(header.clone())
+    let hp = Vec.new<u8>()
+    hp.push_str(hjson)
+    let prefix = pt_frame_bytes(encode_frame_with_limit(hp.view_of(), HEADER))
+    let partial = Vec.new<u8>()
+    partial.push_bytes(prefix.view_of())
+    partial.push_bytes(b"ab")
+    let e_buf = match Frame.decode(partial.view_of()) { .Ok(_) => "", .Err(m) => m }
+    assert e_buf == "truncated frame buffer: expected 3 bytes"
+
+    assert Frame.lengths(.Null) is .Err(_)
+    assert Frame.lengths(std.json.Value.parse(r#"{"meshes":[{"bytes":3}],"png_bytes":4}"#)?) is .Err(_)
+    assert Frame.lengths(std.json.Value.parse(r#"{"meshes":[{"bytes":0}]}"#)?) is .Err(_)
+    assert Frame.lengths(std.json.Value.parse(r#"{"meshes":[{"bytes":67108865}]}"#)?) is .Err(_)
+    assert Frame.lengths(std.json.Value.parse(r#"{"meshes":{}}"#)?) is .Err(_)
+    assert Frame.lengths(std.json.Value.parse(r#"{"meshes":[5]}"#)?) is .Err(_)
+    assert Frame.lengths(std.json.Value.parse(r#"{"meshes":[{}]}"#)?) is .Err(_)
+    assert Frame.lengths(std.json.Value.parse(r#"{"png_bytes":0}"#)?) is .Err(_)
+    assert Frame.lengths(std.json.Value.parse(r#"{"png_bytes":4194305}"#)?) is .Err(_)
+    let png_ok = match Frame.lengths(std.json.Value.parse(r#"{"png_bytes":100}"#)?) { .Ok(v) => v, .Err(_) => Vec.new<u64>() }
+    assert png_ok.len() == 1u64 && png_ok[0] == 100u64
+    let two_ok = match Frame.lengths(std.json.Value.parse(r#"{"meshes":[{"bytes":67108864},{"bytes":67108864}]}"#)?) { .Ok(v) => v, .Err(_) => Vec.new<u64>() }
+    assert two_ok.len() == 2u64 && two_ok[0] == 67108864u64
+    assert Frame.lengths(std.json.Value.parse(r#"{"meshes":[{"bytes":67108864},{"bytes":67108864},{"bytes":1}]}"#)?) is .Err(_)
+    assert Frame.lengths(std.json.Value.parse(r#"{"idle":true}"#)?) is .Ok(_)
+
+    let empty_pack = pt_empty_playback_header()
+    let plens = match Frame.lengths(empty_pack.clone()) { .Ok(v) => v, .Err(_) => Vec.new<u64>() }
+    assert plens.len() == 1u64 && plens[0] == 0u64
+    for key in ["meshes", "png_bytes", "idle", "error"] {
+        let bad = empty_pack.clone()
+        json_obj_set(mut bad, key.clone(), std.json.Value.Bool { value: true })
+        assert Frame.lengths(bad) is .Err(_)
+    }
+    let over_bytes = empty_pack.clone()
+    json_obj_set(mut over_bytes, "binary_bytes", std.json.Value.from_u64(134217729u64))
+    assert Frame.lengths(over_bytes) is .Err(_)
+    assert Frame.lengths(std.json.Value.parse(r#"{"binary_bytes":0}"#)?) is .Err(_)
+}
+
+test "playback layout ranges and header verification" {
+    let r0 = Range.default()
+    assert Range.valid(r0)
+    match Range.resolve(r0, 4i32, 24i32) {
+        .Some(t) => { assert t.0 == 4i32 && t.1 == 24i32 && t.2 }
+        .None => assert false
+    }
+    let r1 = Range { frame_start: .Some(5i32), frame_end: .None, include_skin: .None }
+    match Range.resolve(r1, 4i32, 24i32) {
+        .Some(t) => { assert t.0 == 5i32 && t.1 == 24i32 && !t.2 }
+        .None => assert false
+    }
+    let r2 = Range { frame_start: .Some(5i32), frame_end: .None, include_skin: .Some(true) }
+    match Range.resolve(r2, 4i32, 24i32) {
+        .Some(t) => { assert t.0 == 5i32 && t.1 == 24i32 && t.2 }
+        .None => assert false
+    }
+    assert Range.resolve(Range { frame_start: .Some(2i32), frame_end: .None, include_skin: .None }, 4i32, 24i32) is .None
+    assert Range.resolve(Range { frame_start: .None, frame_end: .Some(25i32), include_skin: .None }, 4i32, 24i32) is .None
+    assert !Range.valid(Range { frame_start: .Some(-1048574i32), frame_end: .Some(1048574i32), include_skin: .None })
+    assert Range.valid(Range { frame_start: .Some(-1048574i32), frame_end: .Some(-1048574i32), include_skin: .None })
+    assert !Range.valid(Range { frame_start: .Some(-1048575i32), frame_end: .None, include_skin: .None })
+    assert !Range.valid(Range { frame_start: .Some(10i32), frame_end: .Some(4i32), include_skin: .None })
+    assert Range.valid(Range { frame_start: .Some(4i32), frame_end: .Some(4i32), include_skin: .None })
+    assert playback_count(1i32, 1i32) is .Some(1u64)
+    assert playback_count(0i32, 4095i32) is .Some(4096u64)
+    assert playback_count(0i32, 4096i32) is .None
+    assert playback_count(4i32, 3i32) is .None
+    assert playback_count(-2i32, 1i32) is .Some(4u64)
+
+    let l = Layout.new(1u64, 2u64, 1u64, 3u64, 4u64)
+    match l {
+        .Some(v) => {
+            assert v.transforms == 0u64
+            assert v.visibility == 128u64
+            assert v.camera_lenses == 132u64
+            assert v.bone_palettes == 140u64
+            assert v.skin_joints == 332u64
+            assert v.skin_weights == 364u64
+            assert v.rest_positions == 428u64
+            assert v.rest_normals == 476u64
+            assert v.bytes == 524u64
+        }
+        .None => assert false
+    }
+    assert Layout.new(0u64, 0u64, 0u64, 0u64, 0u64) is .None
+    assert Layout.new(4097u64, 0u64, 0u64, 0u64, 0u64) is .None
+    assert Layout.new(1u64, 1u64, 2u64, 0u64, 0u64) is .None
+    assert Layout.new(1u64, 18446744073709551615u64, 0u64, 0u64, 0u64) is .None
+    assert Layout.new(1u64, 0u64, 0u64, 0u64, 2796203u64) is .None
+    match Layout.new(1u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => assert v.bytes == 0u64 && v.camera_lenses == 0u64
+        .None => assert false
+    }
+
+    let (h, layout) = pt_watch_pack_header(2u64)
+    assert layout.bytes == 548u64
+    match Layout.from_header(h.clone()) {
+        .Some(parsed) => assert Layout.equals(parsed, layout)
+        .None => assert false
+    }
+    match Layout.from_header(pt_empty_playback_header()) {
+        .Some(pe) => assert pe.bytes == 0u64
+        .None => assert false
+    }
+    let bad_schema = h.clone()
+    json_obj_set(mut bad_schema, "schema", std.json.Value.Str { value: "baku.scene-delta/1" })
+    assert Layout.from_header(bad_schema) is .None
+    let bad_count = h.clone()
+    json_obj_set(mut bad_count, "frame_count", std.json.Value.from_u64(3u64))
+    assert Layout.from_header(bad_count) is .None
+    let bad_bytes = h.clone()
+    json_obj_set(mut bad_bytes, "binary_bytes", std.json.Value.from_u64(549u64))
+    assert Layout.from_header(bad_bytes) is .None
+    let bad_offsets = h.clone()
+    let offv = json_obj_get(bad_offsets.clone(), "offsets") ?? .Null
+    json_obj_set(mut offv, "visibility", std.json.Value.from_u64(129u64))
+    json_obj_set(mut bad_offsets, "offsets", offv)
+    assert Layout.from_header(bad_offsets) is .None
+    let bad_mesh = h.clone()
+    let sm = json_obj_get(bad_mesh.clone(), "skinned_meshes") ?? .Null
+    let sm_items = match sm {
+        .List { items } => items,
+        _ => std.buf.new<std.json.Value>()
+    }
+    let m0 = std.buf.get(sm_items, 0u64).clone()
+    json_obj_set(mut m0, "armature_index", std.json.Value.from_u64(1u64))
+    json_obj_set(mut bad_mesh, "skinned_meshes", .List { items: std.buf.one(move m0) })
+    assert Layout.from_header(bad_mesh) is .None
+    let bad_m2 = h.clone()
+    let sma = json_obj_get(bad_m2.clone(), "skinned_meshes") ?? .Null
+    let items2 = match sma {
+        .List { items } => items,
+        _ => std.buf.new<std.json.Value>()
+    }
+    let m1 = std.buf.get(items2, 0u64).clone()
+    let jo = json_u64(m1.clone(), "joints_offset") ?? 0u64
+    json_obj_set(mut m1, "joints_offset", std.json.Value.from_u64(jo + 1u64))
+    json_obj_set(mut bad_m2, "skinned_meshes", .List { items: std.buf.one(move m1) })
+    assert Layout.from_header(bad_m2) is .None
+    let bad_arm = h.clone()
+    let arms = json_obj_get(bad_arm.clone(), "armatures") ?? .Null
+    let aitems = match arms {
+        .List { items } => items,
+        _ => std.buf.new<std.json.Value>()
+    }
+    let a0 = std.buf.get(aitems, 0u64).clone()
+    json_obj_set(mut a0, "bone_count", std.json.Value.from_u64(1u64))
+    json_obj_set(mut bad_arm, "armatures", .List { items: std.buf.one(move a0) })
+    assert Layout.from_header(bad_arm) is .None
+    assert Layout.from_header(h.clone()) is .Some(_)
+}
+
+priv fn pt_query(req: Request, local: Option<str>) -> (Option<str>, Query) {
+    match Query.parse(req, local) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; (.None, Query.List) }
+    }
+}
+
+priv fn pt_frame(r: Result<Frame, str>) -> Frame {
+    match r {
+        .Ok(v) => Frame { header: v.header.clone(), buffers: v.buffers.clone() },
+        .Err(_) => { assert false; Frame { header: .Null, buffers: Vec.new<Vec<u8>>() } }
+    }
+}
+
+priv fn pt_frame_bytes(r: Result<Vec<u8>, str>) -> Vec<u8> {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+}
+
+priv fn pt_is_list(q: Query) -> bool {
+    match q {
+        .List => true,
+        _ => false
+    }
+}
+
+priv fn pt_is_watch(q: Query, want_session: str, want_interval: u64, want_once: bool) -> bool {
+    match q {
+        .Watch { session, interval_ms, once } => session == want_session && interval_ms == want_interval && once == want_once,
+        _ => false
+    }
+}
+
+priv fn pt_is_preview(q: Query, want_session: str, want_samples: u8) -> bool {
+    match q {
+        .Preview { session, samples } => session == want_session && samples == want_samples,
+        _ => false
+    }
+}
+
+priv fn pt_is_playback(q: Query, want_session: str, fs: Option<i32>, fe: Option<i32>, skin: Option<bool>) -> bool {
+    match q {
+        .PlaybackPack { session, frame_start, frame_end, include_skin } => {
+            session == want_session && pt_eq_opt_i32(frame_start, fs) && pt_eq_opt_i32(frame_end, fe) && pt_eq_opt_bool(include_skin, skin)
+        }
+        _ => false
+    }
+}
+
+priv fn pt_eq_opt_i32(a: Option<i32>, b: Option<i32>) -> bool {
+    match a {
+        .Some(x) => match b { .Some(y) => x == y, .None => false },
+        .None => b is .None
+    }
+}
+
+priv fn pt_eq_opt_bool(a: Option<bool>, b: Option<bool>) -> bool {
+    match a {
+        .Some(x) => match b { .Some(y) => x == y, .None => false },
+        .None => b is .None
+    }
+}
+
+priv fn pt_offsets_value(l: Layout) -> std.json.Value {
+    let offsets = std.json.object()
+    offsets.push("transforms", std.json.Value.from_u64(l.transforms))
+    offsets.push("visibility", std.json.Value.from_u64(l.visibility))
+    offsets.push("camera_lenses", std.json.Value.from_u64(l.camera_lenses))
+    offsets.push("bone_palettes", std.json.Value.from_u64(l.bone_palettes))
+    offsets.push("skin_joints", std.json.Value.from_u64(l.skin_joints))
+    offsets.push("skin_weights", std.json.Value.from_u64(l.skin_weights))
+    offsets.push("rest_positions", std.json.Value.from_u64(l.rest_positions))
+    offsets.push("rest_normals", std.json.Value.from_u64(l.rest_normals))
+    offsets.push("bytes", std.json.Value.from_u64(l.bytes))
+    offsets.finish()
+}
+
+priv fn pt_empty_playback_header() -> std.json.Value {
+    let layout = match Layout.new(1u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(l) => l,
+        .None => Layout { transforms: 0u64, visibility: 0u64, camera_lenses: 0u64, bone_palettes: 0u64, skin_joints: 0u64, skin_weights: 0u64, rest_positions: 0u64, rest_normals: 0u64, bytes: 0u64 }
+    }
+    let h = std.json.object()
+    h.push("schema", std.json.Value.Str { value: PLAYBACK_SCHEMA })
+    h.push("frame_start", std.json.Value.from_i64(1i64))
+    h.push("frame_end", std.json.Value.from_i64(1i64))
+    h.push("frame_count", std.json.Value.from_u64(1u64))
+    h.push("animated_objects", json_empty_arr())
+    h.push("animated_cameras", json_empty_arr())
+    h.push("armatures", json_empty_arr())
+    h.push("skinned_meshes", json_empty_arr())
+    h.push("offsets", pt_offsets_value(layout))
+    h.push("binary_bytes", std.json.Value.from_u64(layout.bytes))
+    h.finish()
+}

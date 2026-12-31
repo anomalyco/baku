@@ -15,7 +15,7 @@
 
 use crate::harness::daemon::{TrialDir, bin_tool, trial_dir};
 use crate::harness::{AppTest, Choice, Ctx};
-use ba_supervisor::{Liveness, life_lock_path, probe, socket_path_for};
+use crate::harness::sup_shim::{Liveness, life_lock_path, probe, socket_path_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

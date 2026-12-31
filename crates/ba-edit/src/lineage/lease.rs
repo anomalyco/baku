@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{
     fs::{File, TryLockError},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,13 +21,11 @@ impl Drop for EditLease {
     fn drop(&mut self) {
         // Still exclusive. A crash here just leaves metadata for the next
         // owner to replace. Never delete a successor's record after unlock.
-        if ba_supervisor::liveness::locked_at(&self.file, &self.receipt.with_extension("lock")) {
+        if locked_at(&self.file, &self.receipt.with_extension("lock")) {
             let _ = std::fs::remove_file(&self.receipt);
         }
         #[cfg(unix)]
-        ba_supervisor::liveness::forget_in_forked_children(std::os::fd::AsRawFd::as_raw_fd(
-            &self.file,
-        ));
+        forget_in_forked_children(std::os::fd::AsRawFd::as_raw_fd(&self.file));
         let _ = self.file.unlock();
     }
 }
@@ -137,7 +135,7 @@ impl Scene {
         let receipt = checked(&self.project, &format!("{stem}.json"))?;
         let path = checked(&self.project, &format!("{stem}.lock"))?;
         if let Some(owner) = current.filter(|owner| {
-            owner.receipt == receipt && ba_supervisor::liveness::locked_at(&owner.file, &path)
+            owner.receipt == receipt && locked_at(&owner.file, &path)
         }) {
             return Ok(Arc::clone(owner));
         }
@@ -173,7 +171,7 @@ impl Scene {
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
         #[cfg(unix)]
-        ba_supervisor::liveness::close_in_forked_children(std::os::fd::AsRawFd::as_raw_fd(&file));
+        close_in_forked_children(std::os::fd::AsRawFd::as_raw_fd(&file));
         let lease = Arc::new(EditLease { file, receipt });
         ba_frames::json(
             &lease.receipt,
@@ -184,5 +182,97 @@ impl Scene {
             }),
         )?;
         Ok(lease)
+    }
+}
+
+/// True when `file` is the file at `path` now (same device and inode).
+#[cfg(unix)]
+fn locked_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(held), Ok(at_path)) => held.dev() == at_path.dev() && held.ino() == at_path.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn file_id(file: &File) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: a plain old data struct, zeroed before the call fills it.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open and info is a valid out pointer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return None;
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((info.dwVolumeSerialNumber, index))
+}
+
+/// True when `file` is the file at `path` now (same volume and file index).
+#[cfg(windows)]
+fn locked_at(file: &File, path: &Path) -> bool {
+    let Ok(at_path) = File::open(path) else {
+        return false;
+    };
+    match (file_id(file), file_id(&at_path)) {
+        (Some(held), Some(at_path)) => held == at_path,
+        _ => false,
+    }
+}
+
+// -- descriptors a forked child must not keep ------------------------------------------------
+//
+// A child forked without exec shares the parent's open file descriptions, and with them its
+// flocks, for as long as it lives (O_CLOEXEC only acts at exec). The descriptors registered here
+// are closed in every forked child by a pthread_atfork handler: close drops only the child's
+// reference, so the parent keeps its lock. A fixed table of atomics, so the handler (which runs
+// in the child of a possibly multi-threaded parent) takes no lock and allocates nothing.
+#[cfg(unix)]
+const NO_FD: i32 = -1;
+#[cfg(unix)]
+static FORK_CLOSE: [std::sync::atomic::AtomicI32; 16] =
+    [const { std::sync::atomic::AtomicI32::new(NO_FD) }; 16];
+#[cfg(unix)]
+static ATFORK: std::sync::Once = std::sync::Once::new();
+
+#[cfg(unix)]
+extern "C" fn close_registered_in_child() {
+    use std::sync::atomic::Ordering;
+    for slot in &FORK_CLOSE {
+        let fd = slot.load(Ordering::SeqCst);
+        if fd != NO_FD {
+            // SAFETY: async-signal-safe close of a descriptor inherited from the parent.
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
+/// Close `fd` in every child this process forks from now on (until `forget_in_forked_children`).
+#[cfg(unix)]
+fn close_in_forked_children(fd: std::os::fd::RawFd) {
+    use std::sync::atomic::Ordering;
+    ATFORK.call_once(|| {
+        // SAFETY: registers a handler that only reads atomics and calls close(2).
+        unsafe { libc::pthread_atfork(None, None, Some(close_registered_in_child)) };
+    });
+    for slot in &FORK_CLOSE {
+        if slot
+            .compare_exchange(NO_FD, fd, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Stop closing `fd` in forked children; call before closing it.
+#[cfg(unix)]
+fn forget_in_forked_children(fd: std::os::fd::RawFd) {
+    use std::sync::atomic::Ordering;
+    for slot in &FORK_CLOSE {
+        let _ = slot.compare_exchange(fd, NO_FD, Ordering::SeqCst, Ordering::SeqCst);
     }
 }

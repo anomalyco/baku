@@ -11,7 +11,7 @@ use crate::native_core_ops::geom::math::{V3, aabb_of, add, length, scale, sub};
 use crate::native_core_ops::geom::select::{Hierarchy, expand_members, frames_param};
 use crate::native_core_ops::support::{bool_param, i64_param, str_list, validation};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use gather::{Frame, Hold, Plan, current_frame, marker_cameras};
 use occlusion::{OCCLUSION_RESOLUTION, OccRow, OccSummary};
 use serde_json::{Value, json};
@@ -419,7 +419,7 @@ mod tests {
     use crate::native_core_ops::geom::{author, capture};
     use crate::native_core_ops::testkit::Harness;
     use ba_core::dom::Kind;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     /// The scene camera at (0, 0, 10) looking down -Z at the 2 m factory cube.
     fn overhead() -> Harness {

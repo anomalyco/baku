@@ -1,0 +1,498 @@
+namespace ba_ui_rpc
+
+pub struct EditPeer {
+    pub peer: str,
+    pub name: str,
+}
+
+pub struct EditCard {
+    pub project_id: str,
+    pub display_name: str,
+    pub host_label: str,
+    pub revision: u64,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub total_frames: u32,
+    pub shot_count: u32,
+    pub upgraded_count: u32,
+    pub editable: bool,
+    pub last_modified_unix: u64,
+    pub poster: Vec<u8>,
+}
+
+pub struct EditRange {
+    pub start: i32,
+    pub end: i32,
+}
+
+pub struct EditTake {
+    pub id: str,
+    pub start: i32,
+    pub end: i32,
+    pub registered: bool,
+    pub camera: str,
+    pub lens: f32,
+    pub objects: Vec<str>,
+    pub ranges: Vec<EditRange>,
+}
+
+pub struct EditShot {
+    pub id: str,
+    pub pick: str,
+    pub retake: bool,
+    pub takes: Vec<EditTake>,
+}
+
+pub struct EditKnot {
+    pub record: i32,
+    pub source: i32,
+}
+
+pub struct EditClip {
+    pub id: str,
+    pub shot: str,
+    pub start: u32,
+    pub end: u32,
+    pub source_in: i32,
+    pub ramp: Vec<EditKnot>,
+}
+
+pub struct EditStem {
+    pub id: str,
+    pub start: i64,
+    pub duration: i64,
+    pub gain: f32,
+    pub peaks: Vec<u8>,
+}
+
+pub struct EditJob {
+    pub id: u64,
+    pub revision: u64,
+    pub state: u8,
+    pub progress: u32,
+    pub error: str,
+    pub hash: str,
+}
+
+pub struct EditView {
+    pub revision: u64,
+    pub label: str,
+    pub timeline: str,
+    pub editable: bool,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub total_frames: u32,
+    pub width: u32,
+    pub height: u32,
+    pub clips: Vec<EditClip>,
+    pub shots: Vec<EditShot>,
+    pub stems: Vec<EditStem>,
+    pub job: EditJob,
+}
+
+pub enum EditOp {
+    TakePick { shot: str, take: str },
+    FlagRetake { shot: str },
+    ClearRetake { shot: str },
+    TakeAdd { shot: str, take: str, from_take: str },
+}
+
+pub fn be_edit_op_code(op: EditOp) -> u8 {
+    match op {
+        .TakePick { .. } => 0u8,
+        .FlagRetake { .. } => 1u8,
+        .ClearRetake { .. } => 2u8,
+        .TakeAdd { .. } => 3u8,
+    }
+}
+
+pub fn be_enc_edit_op(mut e: B1Enc, op: EditOp) {
+    match op {
+        .TakePick { shot, take } => {
+            e.put_u8(0u8)
+            e.put_str(shot)
+            e.put_str(take)
+        },
+        .FlagRetake { shot } => {
+            e.put_u8(1u8)
+            e.put_str(shot)
+        },
+        .ClearRetake { shot } => {
+            e.put_u8(2u8)
+            e.put_str(shot)
+        },
+        .TakeAdd { shot, take, from_take } => {
+            e.put_u8(3u8)
+            e.put_str(shot)
+            e.put_str(take)
+            e.put_str(from_take)
+        },
+    }
+}
+
+pub fn be_dec_edit_op(mut d: B1Dec) -> EditOp fails { B1Error } {
+    match d.u8()? {
+        0u8 => .TakePick { shot: d.str()?, take: d.str()? },
+        1u8 => .FlagRetake { shot: d.str()? },
+        2u8 => .ClearRetake { shot: d.str()? },
+        3u8 => .TakeAdd { shot: d.str()?, take: d.str()?, from_take: d.str()? },
+        _ => return b1_bad()?,
+    }
+}
+
+pub fn be_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 256u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+        if b == 0xc2u8 && i + 1u64 < s.len() {
+            let b2 = s.byte(i + 1u64)
+            if b2 >= 0x80u8 && b2 <= 0x9fu8 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn be_is_hex(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn Call.valid_edit(c: Call) -> bool {
+    match Call.edit_project(c) {
+        .Some(id) => {
+            if id.len() != 32u64 || !be_is_hex(id) {
+                return false
+            }
+        },
+        .None => {},
+    }
+    match c {
+        .EditFrame { shot, take, max_width, max_height, format, slot, .. } => {
+            be_name(shot) && be_name(take)
+                && max_width <= 8192u32 && max_height <= 8192u32
+                && format <= 3u8 && slot < 2u8
+        },
+        .EditApply { client_op_id, op, .. } => {
+            if !be_name(client_op_id) {
+                return false
+            }
+            match op {
+                .TakePick { shot, take } => be_name(shot) && be_name(take),
+                .FlagRetake { shot } | .ClearRetake { shot } => be_name(shot),
+                .TakeAdd { shot, take, from_take } => be_name(shot) && be_name(take) && be_name(from_take),
+            }
+        },
+        _ => true,
+    }
+}
+
+pub fn be_frame_size(w: u32, h: u32, format: u8, n: u64) -> bool {
+    let pixels = w.to_u64() * h.to_u64()
+    if !(w >= 1u32 && w <= 8192u32 && h >= 1u32 && h <= 8192u32) {
+        return false
+    }
+    if pixels > 16777216u64 {
+        return false
+    }
+    if n < 1u64 || n > 67108864u64 {
+        return false
+    }
+    if format == 0u8 || format == 1u8 {
+        return pixels * (3u64 + format.to_u64()) == n
+    }
+    if format == 2u8 || format == 3u8 {
+        return true
+    }
+    false
+}
+
+pub fn be_edit_job_valid(j: EditJob) -> bool {
+    j.state <= 3u8 && j.progress <= 1000u32
+}
+
+// --- codecs ---
+
+pub fn be_enc_peer(mut e: B1Enc, p: EditPeer) {
+    e.put_str(p.peer)
+    e.put_str(p.name)
+}
+
+pub fn be_dec_peer(mut d: B1Dec) -> EditPeer fails { B1Error } {
+    EditPeer { peer: d.str()?, name: d.str()? }
+}
+
+pub fn be_enc_card(mut e: B1Enc, c: EditCard) {
+    e.put_str(c.project_id)
+    e.put_str(c.display_name)
+    e.put_str(c.host_label)
+    e.put_u64(c.revision)
+    e.put_u32(c.fps_num)
+    e.put_u32(c.fps_den)
+    e.put_u32(c.total_frames)
+    e.put_u32(c.shot_count)
+    e.put_u32(c.upgraded_count)
+    e.put_bool(c.editable)
+    e.put_u64(c.last_modified_unix)
+    if c.poster.len() > 16384u64 {
+        e.ok = false
+        return
+    }
+    e.blob(c.poster)
+}
+
+pub fn be_dec_card(mut d: B1Dec) -> EditCard fails { B1Error } {
+    let project_id = d.str()?
+    let display_name = d.str()?
+    let host_label = d.str()?
+    let revision = d.u64()?
+    let fps_num = d.u32()?
+    let fps_den = d.u32()?
+    let total_frames = d.u32()?
+    let shot_count = d.u32()?
+    let upgraded_count = d.u32()?
+    let editable = d.boolv()?
+    let last_modified_unix = d.u64()?
+    let len = d.u32()?.to_u64()
+    if len > 16384u64 || len > d.left {
+        return b1_bad()?
+    }
+    let poster = d.raw(len)?
+    EditCard {
+        project_id: project_id, display_name: display_name, host_label: host_label,
+        revision: revision, fps_num: fps_num, fps_den: fps_den,
+        total_frames: total_frames, shot_count: shot_count,
+        upgraded_count: upgraded_count, editable: editable,
+        last_modified_unix: last_modified_unix, poster: poster,
+    }
+}
+
+pub fn be_dec_range(mut d: B1Dec) -> EditRange fails { B1Error } {
+    EditRange { start: d.i32()?, end: d.i32()? }
+}
+
+pub fn be_dec_take(mut d: B1Dec) -> EditTake fails { B1Error } {
+    let id = d.str()?
+    let start = d.i32()?
+    let end = d.i32()?
+    let registered = d.boolv()?
+    let camera = d.str()?
+    let lens = d.f32()?
+    let objects = d.strings()?
+    let rn = d.count()?
+    let ranges = Vec.with_capacity<EditRange>(rn)
+    let i: u64 = 0
+    while i < rn {
+        ranges.push(be_dec_range(mut d)?)
+        i += 1u64
+    }
+    EditTake {
+        id: id, start: start, end: end, registered: registered,
+        camera: camera, lens: lens, objects: objects, ranges: ranges,
+    }
+}
+
+pub fn be_enc_take(mut e: B1Enc, t: EditTake) {
+    e.put_str(t.id)
+    e.put_i32(t.start)
+    e.put_i32(t.end)
+    e.put_bool(t.registered)
+    e.put_str(t.camera)
+    e.put_f32(t.lens)
+    e.strings(t.objects)
+    e.count(t.ranges.len())
+    let i: u64 = 0
+    while i < t.ranges.len() && e.ok {
+        e.put_i32(t.ranges[i].start)
+        e.put_i32(t.ranges[i].end)
+        i += 1u64
+    }
+}
+
+pub fn be_dec_shot(mut d: B1Dec) -> EditShot fails { B1Error } {
+    let id = d.str()?
+    let pick = d.str()?
+    let retake = d.boolv()?
+    let n = d.count()?
+    let takes = Vec.with_capacity<EditTake>(n)
+    let i: u64 = 0
+    while i < n {
+        takes.push(be_dec_take(mut d)?)
+        i += 1u64
+    }
+    EditShot { id: id, pick: pick, retake: retake, takes: takes }
+}
+
+pub fn be_enc_shot(mut e: B1Enc, s: EditShot) {
+    e.put_str(s.id)
+    e.put_str(s.pick)
+    e.put_bool(s.retake)
+    e.count(s.takes.len())
+    let i: u64 = 0
+    while i < s.takes.len() && e.ok {
+        be_enc_take(mut e, s.takes[i])
+        i += 1u64
+    }
+}
+
+pub fn be_enc_clip(mut e: B1Enc, c: EditClip) {
+    e.put_str(c.id)
+    e.put_str(c.shot)
+    e.put_u32(c.start)
+    e.put_u32(c.end)
+    e.put_i32(c.source_in)
+    e.count(c.ramp.len())
+    let i: u64 = 0
+    while i < c.ramp.len() && e.ok {
+        e.put_i32(c.ramp[i].record)
+        e.put_i32(c.ramp[i].source)
+        i += 1u64
+    }
+}
+
+pub fn be_dec_clip(mut d: B1Dec) -> EditClip fails { B1Error } {
+    let id = d.str()?
+    let shot = d.str()?
+    let start = d.u32()?
+    let end = d.u32()?
+    let source_in = d.i32()?
+    let n = d.count()?
+    let ramp = Vec.with_capacity<EditKnot>(n)
+    let i: u64 = 0
+    while i < n {
+        ramp.push(EditKnot { record: d.i32()?, source: d.i32()? })
+        i += 1u64
+    }
+    EditClip { id: id, shot: shot, start: start, end: end, source_in: source_in, ramp: ramp }
+}
+
+pub fn be_enc_stem(mut e: B1Enc, s: EditStem) {
+    e.put_str(s.id)
+    e.put_i64(s.start)
+    e.put_i64(s.duration)
+    e.put_f32(s.gain)
+    if s.peaks.len() > 512u64 {
+        e.ok = false
+        return
+    }
+    e.blob(s.peaks)
+}
+
+pub fn be_dec_stem(mut d: B1Dec) -> EditStem fails { B1Error } {
+    let id = d.str()?
+    let start = d.i64()?
+    let duration = d.i64()?
+    let gain = d.f32()?
+    let len = d.u32()?.to_u64()
+    if len > 512u64 || len > d.left {
+        return b1_bad()?
+    }
+    let peaks = d.raw(len)?
+    EditStem { id: id, start: start, duration: duration, gain: gain, peaks: peaks }
+}
+
+pub fn be_enc_job(mut e: B1Enc, j: EditJob) {
+    e.put_u64(j.id)
+    e.put_u64(j.revision)
+    e.put_u8(j.state)
+    e.put_u32(j.progress)
+    e.put_str(j.error)
+    e.put_str(j.hash)
+}
+
+pub fn be_dec_job(mut d: B1Dec) -> EditJob fails { B1Error } {
+    EditJob {
+        id: d.u64()?,
+        revision: d.u64()?,
+        state: d.u8()?,
+        progress: d.u32()?,
+        error: d.str()?,
+        hash: d.str()?,
+    }
+}
+
+pub fn be_enc_view(mut e: B1Enc, v: EditView) {
+    e.put_u64(v.revision)
+    e.put_str(v.label)
+    e.put_str(v.timeline)
+    e.put_bool(v.editable)
+    e.put_u32(v.fps_num)
+    e.put_u32(v.fps_den)
+    e.put_u32(v.total_frames)
+    e.put_u32(v.width)
+    e.put_u32(v.height)
+    e.count(v.clips.len())
+    let i: u64 = 0
+    while i < v.clips.len() && e.ok {
+        be_enc_clip(mut e, v.clips[i])
+        i += 1u64
+    }
+    e.count(v.shots.len())
+    i = 0u64
+    while i < v.shots.len() && e.ok {
+        be_enc_shot(mut e, v.shots[i])
+        i += 1u64
+    }
+    e.count(v.stems.len())
+    i = 0u64
+    while i < v.stems.len() && e.ok {
+        be_enc_stem(mut e, v.stems[i])
+        i += 1u64
+    }
+    be_enc_job(mut e, v.job)
+}
+
+pub fn be_dec_view(mut d: B1Dec) -> EditView fails { B1Error } {
+    let revision = d.u64()?
+    let label = d.str()?
+    let timeline = d.str()?
+    let editable = d.boolv()?
+    let fps_num = d.u32()?
+    let fps_den = d.u32()?
+    let total_frames = d.u32()?
+    let width = d.u32()?
+    let height = d.u32()?
+    let cn = d.count()?
+    let clips = Vec.with_capacity<EditClip>(cn)
+    let i: u64 = 0
+    while i < cn {
+        clips.push(be_dec_clip(mut d)?)
+        i += 1u64
+    }
+    let sn = d.count()?
+    let shots = Vec.with_capacity<EditShot>(sn)
+    i = 0u64
+    while i < sn {
+        shots.push(be_dec_shot(mut d)?)
+        i += 1u64
+    }
+    let tn = d.count()?
+    let stems = Vec.with_capacity<EditStem>(tn)
+    i = 0u64
+    while i < tn {
+        stems.push(be_dec_stem(mut d)?)
+        i += 1u64
+    }
+    let job = be_dec_job(mut d)?
+    EditView {
+        revision: revision, label: label, timeline: timeline, editable: editable,
+        fps_num: fps_num, fps_den: fps_den, total_frames: total_frames,
+        width: width, height: height, clips: clips, shots: shots,
+        stems: stems, job: job,
+    }
+}

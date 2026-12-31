@@ -4,8 +4,8 @@
 use super::{NativeRegistry, check_result};
 use crate::SessionState;
 use ba_core::dom::{NativeEngine, ResetSpec};
-use ba_protocol::{BaConfig, CommandError};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, CommandError};
+use crate::spec_abi::SpecRegistry;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 

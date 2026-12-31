@@ -5,7 +5,7 @@ use super::super::NativeCommandContext;
 use super::super::support::{bool_param, not_found, shim, str_param};
 use super::source;
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -124,7 +124,7 @@ pub(super) fn handle_open(
 mod tests {
     use super::super::super::testkit::Harness;
     use ba_core::dom::Kind;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
     use serde_json::json;
 
     #[test]

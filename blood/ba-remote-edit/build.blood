@@ -1,0 +1,224 @@
+namespace ba_remote_edit
+
+// Remote builds share one process-wide encoder slot in the engine. Each project
+// retains only its latest job, never a request queue.
+
+pub const BUILD_REVOKED: str = "build access revoked"
+pub const BUILD_MAX_CANVAS_PIXELS: u64 = 8847360u64
+pub const BUILD_MAX_FRAMES: u32 = 60000u32
+pub const BUILD_MAX_SAMPLES: u64 = 28800000u64
+
+pub struct Builds {
+    pub job: Option<EditJob>,
+    pub handle: u64,
+}
+
+pub fn Builds.new() -> Builds {
+    Builds { job: Option<EditJob>.None, handle: 0u64 }
+}
+
+pub fn Builds.status(b: Builds) -> EditJob {
+    match b.job.clone() {
+        .Some(j) => j.clone(),
+        .None => EditJob.default(),
+    }
+}
+
+pub fn sanitize_build_error(raw: str) -> str {
+    if raw == BUILD_REVOKED || std.text.contains(raw, "build access revoked") {
+        return BUILD_REVOKED
+    }
+    if std.text.starts_with(raw, "REV_CONFLICT") {
+        return "REV_CONFLICT: superseded build".clone()
+    }
+    "master build failed".clone()
+}
+
+pub fn preflight_timeline(t: Timeline, revision: u64, allowed: bool) -> ()  fails { RemoteEditError } {
+    if !allowed {
+        fail edit_error(BUILD_REVOKED)
+    }
+    if t.revision != revision {
+        fail edit_error("REV_CONFLICT: stale build revision")
+    }
+    if timeline_end(t.clone()) == 0u32 {
+        fail edit_error("empty cut")
+    }
+    let w = t.canvas_w.to_u64()
+    let h = t.canvas_h.to_u64()
+    let area = w * h
+    if area > BUILD_MAX_CANVAS_PIXELS
+        || timeline_end(t.clone()) > BUILD_MAX_FRAMES
+    {
+        fail edit_error("cut exceeds remote build limits")
+    }
+    let samples = timeline_samples(t.clone())?.to_u64()
+    if samples > BUILD_MAX_SAMPLES {
+        fail edit_error("cut exceeds remote build limits")
+    }
+    for clip in t.clips {
+        let shot_opt = t.shots.get_cloned(clip.shot.clone())
+        let shot = match shot_opt {
+            .Some(s) => s,
+            .None => fail edit_error("invalid take"),
+        }
+        let take_opt = shot.takes.get_cloned(shot.pick.clone())
+        let take = match take_opt {
+            .Some(v) => v,
+            .None => fail edit_error("invalid take"),
+        }
+        let kind = take.source_kind
+        let ok = kind == "reel" || kind == "raster_reel" || kind == "image" || kind == "solid" || kind == "card"
+        if !ok {
+            fail edit_error("unsupported remote build source")
+        }
+    }
+    (())
+}
+
+pub fn Builds.start(mut b: Builds, dir: str, t: Timeline, expected_rev: u64, allowed: bool) -> EditJob needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+    if !allowed {
+        fail edit_error("build access denied")
+    }
+    match b.job.clone() {
+        .Some(active) => {
+            if active.state == 1u8 {
+                if active.revision != expected_rev {
+                    fail edit_error("Busy")
+                }
+                return (active)
+            }
+        },
+        .None => {},
+    }
+    let _ = preflight_timeline(t, expected_rev, allowed)?
+    let prev_id = match b.job.clone() {
+        .Some(j) => j.id,
+        .None => 0u64,
+    }
+    let next_id = try { std.u64.checked_add(prev_id, 1u64)? } catch { _ => fail edit_error("job id exhausted") }
+    let params = "{\"preset\":\"sdr\",\"output\":\"\",\"revision\":${expected_rev},\"options\":{}}"
+    let payload = Vec.new<u8>()
+    push_lp_text(mut payload, dir)
+    push_lp_text(mut payload, params)
+    let out = engine_media(7u8, payload)?
+    if out.len() < 8u64 {
+        fail edit_error("cannot start build worker")
+    }
+    let handle = std.bytes.load_u64_le(out, 0u64)
+    let job = EditJob {
+        id: next_id,
+        revision: expected_rev,
+        state: 1u8,
+        progress: 0u32,
+        error: "".clone(),
+        hash: "".clone(),
+    }
+    b.handle = handle
+    b.job = Option<EditJob>.Some(job.clone())
+    (job)
+}
+
+pub fn Builds.poll(mut b: Builds) -> EditJob needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+    let cur = Builds.status(b)
+    if cur.state != 1u8 {
+        return (cur)
+    }
+    if b.handle == 0u64 {
+        return (cur)
+    }
+    let payload = Vec.new<u8>()
+    payload.push_u64_le(b.handle)
+    let out_opt: Option<Vec<u8>> = try {
+        Option<Vec<u8>>.Some(engine_media(8u8, payload)?)
+    } catch {
+        _ => Option<Vec<u8>>.None
+    }
+    let out = match out_opt {
+        .Some(v) => v,
+        .None => {
+            let failed = EditJob {
+                id: cur.id,
+                revision: cur.revision,
+                state: 3u8,
+                progress: cur.progress,
+                error: "master build failed".clone(),
+                hash: "".clone(),
+            }
+            b.job = Option<EditJob>.Some(failed.clone())
+            return (failed)
+        },
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.Value.parse_bytes(out)?)
+    } catch {
+        _ => Option<std.json.Value>.None
+    }
+    let root = match parsed {
+        .Some(v) => v,
+        .None => {
+            let failed = EditJob {
+                id: cur.id,
+                revision: cur.revision,
+                state: 3u8,
+                progress: cur.progress,
+                error: "master build failed".clone(),
+                hash: "".clone(),
+            }
+            b.job = Option<EditJob>.Some(failed.clone())
+            return (failed)
+        },
+    }
+    let st = match json_get_str(root.clone(), "state") { .Some(v) => v, .None => "running".clone() }
+    let new_state: u8 = 1u8
+    if st == "done" {
+        new_state = 2u8
+    } else if st == "failed" || st == "cancelled" {
+        new_state = 3u8
+    }
+    let prog = match json_get_f64(root.clone(), "progress") { .Some(v) => v, .None => cur.progress.to_f64() }
+    let new_progress: u32 = cur.progress
+    if prog.is_finite() {
+        let scaled = if prog > 0.0f64 && prog <= 1.0f64 { prog * 1000.0f64 } else { prog }
+        let r = scaled.round()
+        if r < 0.0f64 {
+            new_progress = 0u32
+        } else if r > 1000.0f64 {
+            new_progress = 1000u32
+        } else {
+            new_progress = r.to_u32()
+        }
+    }
+    let output = match json_get_str(root.clone(), "output") { .Some(v) => v, .None => "".clone() }
+    let err_raw = match json_get_str(root.clone(), "error") { .Some(v) => v, .None => "".clone() }
+    let msg_raw = match json_get_str(root.clone(), "message") { .Some(v) => v, .None => "".clone() }
+    let err_text = cur.error.clone()
+    let hash_text = cur.hash.clone()
+    if new_state == 2u8 {
+        new_progress = 1000u32
+        hash_text = if is_hex64(output.clone()) { lower_hex(output) } else { "".clone() }
+    } else if new_state == 3u8 {
+        let raw = if err_raw.len() > 0u64 { err_raw } else { msg_raw }
+        err_text = sanitize_build_error(raw)
+    }
+    let updated = EditJob {
+        id: cur.id,
+        revision: cur.revision,
+        state: new_state,
+        progress: new_progress,
+        error: err_text,
+        hash: hash_text,
+    }
+    b.job = Option<EditJob>.Some(updated.clone())
+    (updated)
+}
+
+pub fn Builds.cancel(mut b: Builds) -> () needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+    if b.handle == 0u64 {
+        return (())
+    }
+    let payload = Vec.new<u8>()
+    payload.push_u64_le(b.handle)
+    let _ = engine_media(9u8, payload)?
+    (())
+}

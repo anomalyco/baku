@@ -5,7 +5,7 @@ use super::{
     files::{FileHost, Output},
 };
 use ba_imaging::texture::{self, Lighting, Mesh, PeriodHint, Region};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, time::Instant};
 

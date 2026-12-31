@@ -506,8 +506,8 @@ fn make_basim_index(
     blend_len: usize,
     fluid_span: Option<std::ops::Range<usize>>,
     actor_span: Option<std::ops::Range<usize>>,
-) -> ba_protocol::farm::sim_bundle::SimIndex {
-    use ba_protocol::farm::sim_bundle::{
+) -> ba_commands::farm_abi::sim_bundle::SimIndex {
+    use ba_commands::farm_abi::sim_bundle::{
         ActorTrack, FluidLayer, FluidSample, FluidTrack, SimIndex,
     };
     use std::collections::BTreeMap;
@@ -553,7 +553,7 @@ fn make_basim_index(
 fn basim001_v1_v2_trailers_roundtrip_and_strip() {
     use ba_blend::{Blend, Error};
     use ba_core::dom::NativeEngine;
-    use ba_protocol::farm::sim_bundle::SimIndex;
+    use ba_commands::farm_abi::sim_bundle::SimIndex;
 
     let blend = simple_scene_blend();
     let fluid_payload = b"FLUID_SAMPLE_PAYLOAD_NOT_MAGIC";

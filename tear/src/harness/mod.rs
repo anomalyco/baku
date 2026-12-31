@@ -11,11 +11,11 @@
 //! - [`daemon`]: [`Daemon`], a real `ba-daemon` per trial ($BA_TEAR_BIN_DIR/ba-daemon, set by
 //!   tear/run.sh), isolated in the trial's data dir (runtime dir, config file, XDG dirs), started
 //!   either directly ([`DaemonOpts::direct`]) or through the real supervisor
-//!   ([`DaemonOpts::supervised`], `ba_supervisor::SessionManager`). Session ids are
+//!   ([`DaemonOpts::supervised`], the session manager). Session ids are
 //!   `teartest-<name>`. GPU stays off unless the caller asks and BA_TEAR_GPU=1. Daemons die with
 //!   the host (Drop, else the host's watchdog: see [`daemon`]) and are only ever signalled by
 //!   their exact PID.
-//! - [`client`]: [`Client`], a raw socket client over ba-protocol framing with request ids.
+//! - [`client`]: [`Client`], a raw socket client over length-prefixed JSON framing with request ids.
 //!   Every error reply is checked for **M-ALL-2** before the caller sees it.
 //! - [`probe`]: the independent `bpy.data` oracle through `script.run` (see [`crate::model`]
 //!   for the comparison).
@@ -45,6 +45,7 @@ pub mod apptest;
 pub mod client;
 pub mod daemon;
 pub mod probe;
+pub mod sup_shim;
 
 pub use apptest::{AppTest, Choice, Ctx, test};
 pub use client::{Client, Reply, script_value};

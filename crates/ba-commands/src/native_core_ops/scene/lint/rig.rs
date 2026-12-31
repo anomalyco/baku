@@ -12,7 +12,7 @@ use super::{Hit, Key, matrix, selection};
 use crate::native_core_ops::geom::{self, ObjectInfo};
 use ba_blend::Value as Record;
 use ba_core::dom::{Kind, NativeEngine};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use glam::{DMat4, DQuat, DVec3};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

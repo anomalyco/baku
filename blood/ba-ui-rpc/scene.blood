@@ -1,0 +1,561 @@
+namespace ba_ui_rpc
+
+pub struct Camera {
+    pub name: u32,
+    pub matrix_world: [f32; 16],
+    pub lens_mm: f32,
+    pub sensor_width_mm: f32,
+    pub ortho_scale: f32,
+    pub clip_start: f32,
+    pub clip_end: f32,
+    pub flags: u8,
+}
+
+pub struct Entity {
+    pub name: u32,
+    pub kind: u8,
+    pub parent: u32,
+    pub collections: Vec<u32>,
+}
+
+pub struct Object {
+    pub name: u32,
+    pub matrix: Option<[f32; 16]>,
+    pub hash: Option<[u8; 32]>,
+    pub color: Option<[f32; 4]>,
+    pub visible: bool,
+    pub polygons: Option<u32>,
+}
+
+pub struct Delta {
+    pub revision: u64,
+    pub frame: i32,
+    pub start: i32,
+    pub end: i32,
+    pub fps: f32,
+    pub sections: u32,
+    pub strings: Vec<str>,
+    pub camera: Option<Camera>,
+    pub cameras: Vec<Camera>,
+    pub objects: Vec<Object>,
+    pub removed: Vec<u32>,
+    pub entities: Vec<Entity>,
+    pub blend_path: Option<u32>,
+    pub subscription: Option<u64>,
+    pub meshes: u32,
+}
+
+pub struct Rig {
+    pub name: u32,
+    pub bones: Vec<u32>,
+}
+
+pub struct Skin {
+    pub object: u32,
+    pub hash: [u8; 32],
+    pub rig: u32,
+    pub vertices: u32,
+    pub bind: [f32; 16],
+    pub mesh_to_rig: [f32; 16],
+    pub preserve_volume: bool,
+}
+
+pub struct Pack {
+    pub revision: u64,
+    pub start: i32,
+    pub end: i32,
+    pub fps: f32,
+    pub frames: u32,
+    pub strings: Vec<str>,
+    pub objects: Vec<u32>,
+    pub cameras: Vec<u32>,
+    pub rigs: Vec<Rig>,
+    pub skins: Vec<Skin>,
+    pub include_skin: bool,
+}
+
+pub struct PlaybackLayout {
+    pub transforms: u64,
+    pub visibility: u64,
+    pub camera_lenses: u64,
+    pub bone_palettes: u64,
+    pub skin_joints: u64,
+    pub skin_weights: u64,
+    pub rest_positions: u64,
+    pub rest_normals: u64,
+    pub bytes: u64,
+}
+
+priv fn bs_checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+priv fn bs_checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a != 0u64 && b > std.u64.MAX / a {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+pub fn playback_layout_new(frames: u64, objects: u64, cameras: u64, bones: u64, vertices: u64) -> Option<PlaybackLayout> {
+    if frames < 1u64 || frames > 4096u64 || cameras > objects {
+        return .None
+    }
+    let rows = bs_checked_mul(frames, objects) ?? { return .None }
+    let visibility = bs_checked_mul(rows, 64u64) ?? { return .None }
+    let v2 = bs_checked_add(visibility, rows) ?? { return .None }
+    if v2 > std.u64.MAX - 3u64 {
+        return .None
+    }
+    let camera_lenses = (v2 + 3u64) & (~3u64)
+    let fc = bs_checked_mul(frames, cameras) ?? { return .None }
+    let fc8 = bs_checked_mul(fc, 8u64) ?? { return .None }
+    let bone_palettes = bs_checked_add(camera_lenses, fc8) ?? { return .None }
+    let fb = bs_checked_mul(frames, bones) ?? { return .None }
+    let fb64 = bs_checked_mul(fb, 64u64) ?? { return .None }
+    let skin_joints = bs_checked_add(bone_palettes, fb64) ?? { return .None }
+    let v8 = bs_checked_mul(vertices, 8u64) ?? { return .None }
+    let skin_weights = bs_checked_add(skin_joints, v8) ?? { return .None }
+    let v16 = bs_checked_mul(vertices, 16u64) ?? { return .None }
+    let rest_positions = bs_checked_add(skin_weights, v16) ?? { return .None }
+    let v12 = bs_checked_mul(vertices, 12u64) ?? { return .None }
+    let rest_normals = bs_checked_add(rest_positions, v12) ?? { return .None }
+    let bytes = bs_checked_add(rest_normals, v12) ?? { return .None }
+    if bytes > TOTAL {
+        return .None
+    }
+    .Some(PlaybackLayout {
+        transforms: 0u64,
+        visibility: visibility,
+        camera_lenses: camera_lenses,
+        bone_palettes: bone_palettes,
+        skin_joints: skin_joints,
+        skin_weights: skin_weights,
+        rest_positions: rest_positions,
+        rest_normals: rest_normals,
+        bytes: bytes,
+    })
+}
+
+pub fn bs_enc_camera(mut e: B1Enc, c: Camera) {
+    e.put_u32(c.name)
+    e.put_f32s(c.matrix_world)
+    e.put_f32(c.lens_mm)
+    e.put_f32(c.sensor_width_mm)
+    e.put_f32(c.ortho_scale)
+    e.put_f32(c.clip_start)
+    e.put_f32(c.clip_end)
+    e.put_u8(c.flags)
+}
+
+pub fn bs_dec_camera(mut d: B1Dec) -> Camera fails { B1Error } {
+    Camera {
+        name: d.u32()?,
+        matrix_world: d.f32x16()?,
+        lens_mm: d.f32()?,
+        sensor_width_mm: d.f32()?,
+        ortho_scale: d.f32()?,
+        clip_start: d.f32()?,
+        clip_end: d.f32()?,
+        flags: d.u8()?,
+    }
+}
+
+pub fn bs_enc_entity(mut e: B1Enc, x: Entity) {
+    e.put_u32(x.name)
+    e.put_u8(x.kind)
+    e.put_u32(x.parent)
+    e.count(x.collections.len())
+    let i: u64 = 0
+    while i < x.collections.len() && e.ok {
+        e.put_u32(x.collections[i])
+        i += 1u64
+    }
+}
+
+pub fn bs_dec_entity(mut d: B1Dec) -> Entity fails { B1Error } {
+    Entity {
+        name: d.u32()?,
+        kind: d.u8()?,
+        parent: d.u32()?,
+        collections: d.u32s()?,
+    }
+}
+
+pub fn bs_enc_object(mut e: B1Enc, o: Object) {
+    e.put_u32(o.name)
+    let mut_flags = if o.matrix is .Some(_) { 1u8 } else { 0u8 }
+    if o.hash is .Some(_) { mut_flags = mut_flags | 2u8 }
+    if o.color is .Some(_) { mut_flags = mut_flags | 4u8 }
+    if o.visible { mut_flags = mut_flags | 8u8 }
+    if o.polygons is .Some(_) { mut_flags = mut_flags | 16u8 }
+    e.put_u8(mut_flags)
+    match o.matrix {
+        .Some(x) => e.put_f32s(x),
+        .None => {},
+    }
+    match o.hash {
+        .Some(x) => e.raw_bytes(x),
+        .None => {},
+    }
+    match o.color {
+        .Some(x) => e.put_f32s(x),
+        .None => {},
+    }
+    match o.polygons {
+        .Some(x) => e.put_u32(x),
+        .None => {},
+    }
+}
+
+pub fn bs_dec_object(mut d: B1Dec) -> Object fails { B1Error } {
+    let name = d.u32()?
+    let flags = d.u8()?
+    if flags >= 32u8 {
+        return b1_bad()?
+    }
+    let matrix: Option<[f32; 16]> = if (flags & 1u8) != 0u8 { .Some(d.f32x16()?) } else { .None }
+    let hash_opt: Option<[u8; 32]> = if (flags & 2u8) != 0u8 { .Some(d.u8x32()?) } else { .None }
+    let color: Option<[f32; 4]> = if (flags & 4u8) != 0u8 { .Some(d.f32x4()?) } else { .None }
+    let visible = (flags & 8u8) != 0u8
+    let polygons: Option<u32> = if (flags & 16u8) != 0u8 { .Some(d.u32()?) } else { .None }
+    Object {
+        name: name, matrix: matrix, hash: hash_opt, color: color,
+        visible: visible, polygons: polygons,
+    }
+}
+
+pub fn bs_delta_valid(x: Delta) -> bool {
+    let f = x.sections
+    if f >= 512u32 {
+        return false
+    }
+    let nstr = x.strings.len()
+    if (f & 1u32) == 0u32 && x.entities.len() != 0u64 { return false }
+    if (f & 2u32) == 0u32 && x.frame != 0i32 { return false }
+    if (f & 4u32) == 0u32 && x.start != 0i32 { return false }
+    if (f & 8u32) == 0u32 && x.end != 0i32 { return false }
+    if (f & 16u32) == 0u32 && x.fps != 0.0f32 { return false }
+    if (f & 32u32) == 0u32 && x.camera is .Some(_) { return false }
+    if (f & 64u32) == 0u32 && x.cameras.len() != 0u64 { return false }
+    if ((f & 128u32) != 0u32) != (x.blend_path is .Some(_)) { return false }
+    if ((f & 256u32) != 0u32) != (x.subscription is .Some(_)) { return false }
+    match x.blend_path {
+        .Some(id) => if id.to_u64() >= nstr { return false },
+        .None => {},
+    }
+    match x.camera {
+        .Some(c) => if c.name.to_u64() >= nstr || c.flags >= 4u8 { return false },
+        .None => {},
+    }
+    let i: u64 = 0
+    while i < x.cameras.len() {
+        if x.cameras[i].name.to_u64() >= nstr || x.cameras[i].flags >= 4u8 {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < x.objects.len() {
+        if x.objects[i].name.to_u64() >= nstr { return false }
+        i += 1u64
+    }
+    i = 0u64
+    while i < x.removed.len() {
+        if x.removed[i].to_u64() >= nstr { return false }
+        i += 1u64
+    }
+    i = 0u64
+    while i < x.entities.len() {
+        let en = x.entities[i]
+        if en.name.to_u64() >= nstr || en.kind > 9u8 { return false }
+        if en.parent != 4294967295u32 && en.parent.to_u64() >= nstr { return false }
+        let j: u64 = 0
+        while j < en.collections.len() {
+            if en.collections[j].to_u64() >= nstr { return false }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if x.meshes.to_u64() > MAX_COUNT { return false }
+    true
+}
+
+pub fn bs_enc_delta(mut e: B1Enc, x: Delta) {
+    if !bs_delta_valid(x) {
+        e.ok = false
+        return
+    }
+    e.put_u64(x.revision)
+    e.put_i32(x.frame)
+    e.put_i32(x.start)
+    e.put_i32(x.end)
+    e.put_f32(x.fps)
+    let has_camera = x.camera is .Some(_)
+    e.put_bool(has_camera)
+    e.put_u32(x.sections)
+    e.strings(x.strings)
+    match x.camera {
+        .Some(c) => bs_enc_camera(mut e, c),
+        .None => {},
+    }
+    e.count(x.cameras.len())
+    let i: u64 = 0
+    while i < x.cameras.len() && e.ok {
+        bs_enc_camera(mut e, x.cameras[i])
+        i += 1u64
+    }
+    e.count(x.objects.len())
+    i = 0u64
+    while i < x.objects.len() && e.ok {
+        bs_enc_object(mut e, x.objects[i])
+        i += 1u64
+    }
+    e.count(x.removed.len())
+    i = 0u64
+    while i < x.removed.len() && e.ok {
+        e.put_u32(x.removed[i])
+        i += 1u64
+    }
+    if (x.sections & 1u32) != 0u32 {
+        e.count(x.entities.len())
+        i = 0u64
+        while i < x.entities.len() && e.ok {
+            bs_enc_entity(mut e, x.entities[i])
+            i += 1u64
+        }
+    }
+    match x.blend_path {
+        .Some(v) => e.put_u32(v),
+        .None => {},
+    }
+    match x.subscription {
+        .Some(v) => e.put_u64(v),
+        .None => {},
+    }
+    e.put_u32(x.meshes)
+}
+
+pub fn bs_dec_delta(mut d: B1Dec) -> Delta fails { B1Error } {
+    let revision = d.u64()?
+    let frame = d.i32()?
+    let start = d.i32()?
+    let end = d.i32()?
+    let fps = d.f32()?
+    let has_camera = d.boolv()?
+    let sections = d.u32()?
+    let strings = d.strings()?
+    let camera: Option<Camera> = if has_camera { .Some(bs_dec_camera(mut d)?) } else { .None }
+    let cn = d.count()?
+    let cameras = Vec.with_capacity<Camera>(cn)
+    let i: u64 = 0
+    while i < cn {
+        cameras.push(bs_dec_camera(mut d)?)
+        i += 1u64
+    }
+    let on = d.count()?
+    let objects = Vec.with_capacity<Object>(on)
+    i = 0u64
+    while i < on {
+        objects.push(bs_dec_object(mut d)?)
+        i += 1u64
+    }
+    let removed = d.u32s()?
+    let entities = if (sections & 1u32) != 0u32 {
+        let en = d.count()?
+        let out = Vec.with_capacity<Entity>(en)
+        let j: u64 = 0
+        while j < en {
+            out.push(bs_dec_entity(mut d)?)
+            j += 1u64
+        }
+        out
+    } else {
+        Vec.new<Entity>()
+    }
+    let blend_path: Option<u32> = if (sections & 128u32) != 0u32 { .Some(d.u32()?) } else { .None }
+    let subscription: Option<u64> = if (sections & 256u32) != 0u32 { .Some(d.u64()?) } else { .None }
+    let meshes = d.u32()?
+    let v = Delta {
+        revision: revision, frame: frame, start: start, end: end, fps: fps,
+        sections: sections, strings: strings, camera: camera, cameras: cameras,
+        objects: objects, removed: removed, entities: entities,
+        blend_path: blend_path, subscription: subscription, meshes: meshes,
+    }
+    if !bs_delta_valid(v) {
+        return b1_bad()?
+    }
+    v
+}
+
+pub fn bs_enc_rig(mut e: B1Enc, r: Rig) {
+    e.put_u32(r.name)
+    e.count(r.bones.len())
+    let i: u64 = 0
+    while i < r.bones.len() && e.ok {
+        e.put_u32(r.bones[i])
+        i += 1u64
+    }
+}
+
+pub fn bs_dec_rig(mut d: B1Dec) -> Rig fails { B1Error } {
+    Rig { name: d.u32()?, bones: d.u32s()? }
+}
+
+pub fn bs_enc_skin(mut e: B1Enc, s: Skin) {
+    e.put_u32(s.object)
+    e.raw_bytes(s.hash)
+    e.put_u32(s.rig)
+    e.put_u32(s.vertices)
+    e.put_f32s(s.bind)
+    e.put_f32s(s.mesh_to_rig)
+    e.put_bool(s.preserve_volume)
+}
+
+pub fn bs_dec_skin(mut d: B1Dec) -> Skin fails { B1Error } {
+    Skin {
+        object: d.u32()?,
+        hash: d.u8x32()?,
+        rig: d.u32()?,
+        vertices: d.u32()?,
+        bind: d.f32x16()?,
+        mesh_to_rig: d.f32x16()?,
+        preserve_volume: d.boolv()?,
+    }
+}
+
+pub fn Pack.layout(p: Pack) -> Result<PlaybackLayout, B1Error> {
+    try {
+        .Ok(bs_pack_layout_inner(p)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn bs_pack_layout_inner(p: Pack) -> PlaybackLayout fails { B1Error } {
+    let span = p.end.to_i64() - p.start.to_i64() + 1i64
+    if span != p.frames.to_i64() {
+        return b1_bad()?
+    }
+    let nstr = p.strings.len()
+    let i: u64 = 0
+    while i < p.objects.len() {
+        if p.objects[i].to_u64() >= nstr { return b1_bad()? }
+        i += 1u64
+    }
+    i = 0u64
+    while i < p.cameras.len() {
+        if p.cameras[i].to_u64() >= p.objects.len() { return b1_bad()? }
+        i += 1u64
+    }
+    let mut_bones = 0u64
+    i = 0u64
+    while i < p.rigs.len() {
+        let r = p.rigs[i]
+        if r.name.to_u64() >= nstr { return b1_bad()? }
+        let j: u64 = 0
+        while j < r.bones.len() {
+            if r.bones[j].to_u64() >= nstr { return b1_bad()? }
+            j += 1u64
+        }
+        match bs_checked_add(mut_bones, r.bones.len()) {
+            .Some(v) => mut_bones = v,
+            .None => return b1_bad()?,
+        }
+        i += 1u64
+    }
+    let mut_vertices = 0u64
+    i = 0u64
+    while i < p.skins.len() {
+        let s = p.skins[i]
+        if s.object.to_u64() >= nstr || s.rig.to_u64() >= p.rigs.len() {
+            return b1_bad()?
+        }
+        match bs_checked_add(mut_vertices, s.vertices.to_u64()) {
+            .Some(v) => mut_vertices = v,
+            .None => return b1_bad()?,
+        }
+        i += 1u64
+    }
+    match playback_layout_new(p.frames.to_u64(), p.objects.len(), p.cameras.len(), mut_bones, mut_vertices) {
+        .Some(l) => l,
+        .None => return b1_bad()?,
+    }
+}
+
+pub fn bs_enc_pack(mut e: B1Enc, p: Pack) {
+    e.put_u64(p.revision)
+    e.put_i32(p.start)
+    e.put_i32(p.end)
+    e.put_f32(p.fps)
+    e.put_u32(p.frames)
+    e.strings(p.strings)
+    e.count(p.objects.len())
+    let i: u64 = 0
+    while i < p.objects.len() && e.ok {
+        e.put_u32(p.objects[i])
+        i += 1u64
+    }
+    e.count(p.cameras.len())
+    i = 0u64
+    while i < p.cameras.len() && e.ok {
+        e.put_u32(p.cameras[i])
+        i += 1u64
+    }
+    e.count(p.rigs.len())
+    i = 0u64
+    while i < p.rigs.len() && e.ok {
+        bs_enc_rig(mut e, p.rigs[i])
+        i += 1u64
+    }
+    e.count(p.skins.len())
+    i = 0u64
+    while i < p.skins.len() && e.ok {
+        bs_enc_skin(mut e, p.skins[i])
+        i += 1u64
+    }
+    e.put_bool(p.include_skin)
+}
+
+pub fn bs_dec_pack(mut d: B1Dec) -> Pack fails { B1Error } {
+    let revision = d.u64()?
+    let start = d.i32()?
+    let end = d.i32()?
+    let fps = d.f32()?
+    let frames = d.u32()?
+    let strings = d.strings()?
+    let objects = d.u32s()?
+    let cameras = d.u32s()?
+    let rn = d.count()?
+    let rigs = Vec.with_capacity<Rig>(rn)
+    let i: u64 = 0
+    while i < rn {
+        rigs.push(bs_dec_rig(mut d)?)
+        i += 1u64
+    }
+    let sn = d.count()?
+    let skins = Vec.with_capacity<Skin>(sn)
+    i = 0u64
+    while i < sn {
+        skins.push(bs_dec_skin(mut d)?)
+        i += 1u64
+    }
+    let include_skin = d.boolv()?
+    Pack {
+        revision: revision, start: start, end: end, fps: fps, frames: frames,
+        strings: strings, objects: objects, cameras: cameras, rigs: rigs,
+        skins: skins, include_skin: include_skin,
+    }
+}
+
+pub struct Lint {
+    pub errors: u32,
+    pub warnings: u32,
+    pub strings: Vec<str>,
+    pub findings: Vec<Finding>,
+}

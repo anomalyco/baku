@@ -12,8 +12,8 @@
 
 use ba_commands::render_executor::{self, Outcome, RenderExecutor, Task};
 use ba_commands::{HandlerRegistry, SessionState};
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
+use ba_commands::spec_abi::SpecRegistry;
 use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};

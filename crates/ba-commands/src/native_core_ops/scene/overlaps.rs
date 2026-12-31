@@ -11,7 +11,7 @@ use crate::native_core_ops::support::{bool_param, i64_param, not_found, round, s
 use crate::native_core_ops::support::{round3, validation};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -530,7 +530,7 @@ mod tests {
     use crate::native_core_ops::geom::math::identity;
     use crate::native_core_ops::testkit::Harness;
     use ba_core::dom::Kind;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
     use std::f64::consts::FRAC_PI_4;
 
     fn place(h: &mut Harness, name: &str, geometry: &author::MeshGeometry, at: V3) {

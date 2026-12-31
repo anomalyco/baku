@@ -3,7 +3,7 @@
 
 use super::{animation::KdTree3, failed};
 use ba_core::dom::{Handle, Kind, NativeEngine};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use glam::{DMat4, DQuat, DVec3};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};

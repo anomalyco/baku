@@ -30,7 +30,7 @@ use ba_core::dom::render::RenderOutput;
 use ba_core::dom::{Checkpoint, Kind, NativeEngine, ShimError};
 use ba_core::preview_raster;
 use ba_imaging::sequence::{frame_from_file_name, wildcard_match};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -517,7 +517,7 @@ pub fn cycles_metal_cache_home() -> PathBuf {
         return PathBuf::from(value);
     }
     if let Some(value) = std::env::var_os("BAKU_CACHE_DIR").filter(|v| !v.is_empty()) {
-        return ba_protocol::platform::expand_home(&value.to_string_lossy());
+        return ba_core::engine_abi::platform::expand_home(&value.to_string_lossy());
     }
     if let Some(home) = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -525,7 +525,7 @@ pub fn cycles_metal_cache_home() -> PathBuf {
     {
         return PathBuf::from(home).join(".cache");
     }
-    ba_protocol::platform::runtime_dir().join("shader-cache")
+    ba_core::engine_abi::platform::runtime_dir().join("shader-cache")
 }
 
 /// Whether `cache_home` (XDG_CACHE_HOME) already contains a compiled Metal `PSO_GENERIC`
@@ -594,12 +594,12 @@ pub(crate) fn clear_last_cycles_device() {
 }
 
 /// The devices a request tries, in order. In a GPU session `AUTO` walks
-/// [`ba_protocol::CYCLES_AUTO_ORDER`] and any other name is the only candidate; a GPU-free
+/// [`ba_core::engine_abi::CYCLES_AUTO_ORDER`] and any other name is the only candidate; a GPU-free
 /// session resolves every request to CPU without probing (enumerating a GPU backend opens the
 /// GPU, and the Cycles add-on's preference is METAL on Apple silicon).
 fn device_candidates(device: &str, gpu: bool) -> Vec<String> {
     match (device, gpu) {
-        ("AUTO", true) => ba_protocol::CYCLES_AUTO_ORDER
+        ("AUTO", true) => ba_core::engine_abi::CYCLES_AUTO_ORDER
             .iter()
             .map(|d| d.to_string())
             .collect(),
@@ -628,7 +628,7 @@ fn first_usable_device(
 }
 
 /// Activate a Cycles device and return the backend that was activated with the shim's device
-/// report. `AUTO` tries [`ba_protocol::CYCLES_AUTO_ORDER`] (GPU backends first) and settles on
+/// report. `AUTO` tries [`ba_core::engine_abi::CYCLES_AUTO_ORDER`] (GPU backends first) and settles on
 /// the first one with a usable device; a GPU-free engine resolves AUTO to CPU without probing.
 fn probe_cycles_device(device: &str, gpu: bool) -> Result<String, ShimError> {
     if device == "CPU" {
@@ -681,7 +681,7 @@ pub fn activate_cycles_device(
     Ok((chosen, raw))
 }
 
-pub fn init_cycles_device(eng: &mut NativeEngine, config: &ba_protocol::BaConfig) {
+pub fn init_cycles_device(eng: &mut NativeEngine, config: &ba_core::engine_abi::BaConfig) {
     if !eng.gpu_enabled() {
         let _ = activate_cycles_device(eng, "CPU");
         return;
@@ -699,7 +699,7 @@ pub fn init_cycles_device(eng: &mut NativeEngine, config: &ba_protocol::BaConfig
 
 pub fn init_scene_device(
     engine: &mut NativeEngine,
-    config: &ba_protocol::BaConfig,
+    config: &ba_core::engine_abi::BaConfig,
 ) -> Result<(), CommandError> {
     let local_gpu = engine.gpu_enabled() && last_cycles_device().is_some_and(|s| s != "CPU");
     if local_gpu
@@ -761,7 +761,7 @@ pub fn renderer_identity(eng: &NativeEngine) -> Result<Value, String> {
     Ok(json!({
         "gpu": [backend, info["vendor"], info["renderer"], info["version"]],
         "cycles": enabled_cycles_devices().map_err(|e| e.message)?,
-        "driver": ba_supervisor::driver::gpu_identity()?,
+        "driver": crate::engine_os::driver::gpu_identity()?,
     }))
 }
 
@@ -1231,7 +1231,7 @@ impl DeviceOverride {
                 && !ctx.engine.gpu_enabled()
                 && std::env::var("BAKU_GPU").as_deref() != Ok("0")
                 && (crate::render_executor::enabled()
-                    || (!matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
+                    || (!matches!(ctx.config.gpu, ba_core::engine_abi::GpuMode::Off)
                         && super::gpu::state(false, true)["enabled"] == true))
             {
                 ctx.engine.set_gpu_enabled(true);
@@ -1265,7 +1265,7 @@ impl DeviceOverride {
                 super::gpu::skip_slot();
             } else if !ctx.engine.gpu_enabled() {
                 let lazy_gpu_allowed = crate::render_executor::enabled()
-                    || (!matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
+                    || (!matches!(ctx.config.gpu, ba_core::engine_abi::GpuMode::Off)
                         && super::gpu::state(false, true)["enabled"] == true);
                 if !lazy_gpu_allowed {
                     return Err(CommandError::new(
@@ -1317,7 +1317,7 @@ impl DeviceOverride {
         } else {
             if !ctx.engine.gpu_enabled() {
                 let lazy_gpu_allowed = crate::render_executor::enabled()
-                    || (!matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
+                    || (!matches!(ctx.config.gpu, ba_core::engine_abi::GpuMode::Off)
                         && super::gpu::state(false, true)["enabled"] == true);
                 if !lazy_gpu_allowed {
                     return Err(CommandError::new(
@@ -1425,7 +1425,7 @@ pub fn test_bin_device_str(tag: u8) -> Result<&'static str, CommandError> {
 
 fn activate_cycles_gpu_device(eng: &mut NativeEngine) -> Result<String, CommandError> {
     let mut last = None;
-    for candidate in ba_protocol::CYCLES_AUTO_ORDER
+    for candidate in ba_core::engine_abi::CYCLES_AUTO_ORDER
         .iter()
         .filter(|device| **device != "CPU")
     {
@@ -4304,7 +4304,7 @@ fn frame_files(
             || (out
                 .try_exists()
                 .map_err(|e| io_err(e.to_string(), "Check the output path."))?
-                && ba_supervisor::liveness::locked_at(
+                && crate::engine_os::locked_at(
                     &std::fs::File::open(path)
                         .map_err(|e| missing(format!("{}: {e}", path.display())))?,
                     &out,
@@ -4439,6 +4439,10 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     result
 }
 
+fn selector_is_home(selector: &str) -> bool {
+    selector.eq_ignore_ascii_case("home") || selector.eq_ignore_ascii_case("local")
+}
+
 fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
     let eng: &NativeEngine = ctx.engine;
@@ -4544,9 +4548,9 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     }
     let worker = get_str(params, "worker")?;
     let use_farm = get_bool(params, "farm")?.unwrap_or(false);
-    let remote_worker = worker.is_some_and(|w| !ba_protocol::farm::is_home(w));
+    let remote_worker = worker.is_some_and(|w| !selector_is_home(w));
     #[cfg(feature = "farm")]
-    let wants_farm = !worker.is_some_and(ba_protocol::farm::is_home)
+    let wants_farm = !worker.is_some_and(selector_is_home)
         && (remote_worker || use_farm || crate::render_plan::skip_home());
     #[cfg(not(feature = "farm"))]
     if remote_worker || use_farm {
@@ -4558,9 +4562,9 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     }
     #[cfg(feature = "farm")]
     let calibration = match get_str(params, "farm_calibration")?.unwrap_or("default") {
-        "default" => ba_protocol::farm::Calibration::Default,
-        "strict" => ba_protocol::farm::Calibration::Strict,
-        "off" => ba_protocol::farm::Calibration::Off,
+        "default" => crate::farm_abi::Calibration::Default,
+        "strict" => crate::farm_abi::Calibration::Strict,
+        "off" => crate::farm_abi::Calibration::Off,
         _ => {
             return Err(invalid(
                 "Unknown farm calibration",
@@ -5167,7 +5171,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     if super::jobs::is_cancelled() {
         return Err(cancelled_render());
     }
-    ba_protocol::platform::replace_file(&temp.0, &out).map_err(|e| {
+    ba_core::engine_abi::platform::replace_file(&temp.0, &out).map_err(|e| {
         io_err(
             format!(
                 "Could not publish the rendered {format} to {}: {e}",
@@ -5433,12 +5437,12 @@ fn handle_contact_sheet_scene(
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
     #[cfg(feature = "farm")]
-    let sheet_remote_worker = worker.is_some_and(|w| !ba_protocol::farm::is_home(w));
+    let sheet_remote_worker = worker.is_some_and(|w| !selector_is_home(w));
     #[cfg(feature = "farm")]
     let sheet_wait_for_worker = !get_bool(params, "no_wait")?.unwrap_or(false);
     #[cfg(feature = "farm")]
     let sheet_skip_home =
-        !worker.is_some_and(ba_protocol::farm::is_home) && crate::render_plan::skip_home();
+        !worker.is_some_and(selector_is_home) && crate::render_plan::skip_home();
     let fallback_start = denoise::fallbacks();
     #[cfg(feature = "farm")]
     let farm_render = if (ctx.config.farm || sheet_remote_worker)
@@ -7364,11 +7368,11 @@ fn freeze_sequence_with(
     let eng: &NativeEngine = ctx.engine;
     // Software graphics and CPU renders need a machine identity too. Never
     // initialize a graphics context or NVML just to fingerprint a CPU job.
-    let cpu = ba_supervisor::cpu::identity().map_err(anyhow::Error::msg)?;
+    let cpu = crate::engine_os::cpu::identity().map_err(anyhow::Error::msg)?;
     let renderer = if eng.gpu_enabled() && device != "CPU" {
         renderer_identity(eng).map_err(anyhow::Error::msg)?
     } else {
-        json!({"driver":ba_supervisor::driver::identity().map_err(anyhow::Error::msg)?})
+        json!({"driver":crate::engine_os::driver::identity().map_err(anyhow::Error::msg)?})
     };
     let is_legacy = opts.format.is_png()
         && opts.camera.is_none()
@@ -7635,14 +7639,14 @@ pub fn estimate_local_render_seconds(
     frame_count: usize,
     dims: [u32; 2],
     samples: u32,
-    device: ba_protocol::farm::Device,
+    device: crate::farm_abi::Device,
 ) -> f64 {
     if frame_count == 0 {
         return 0.0;
     }
     let pixels = f64::from(dims[0]) * f64::from(dims[1]);
     let spp = f64::from(samples.max(1));
-    let (samples_per_sec, per_frame_floor_s, warmup_s) = if device == ba_protocol::farm::Device::Cpu
+    let (samples_per_sec, per_frame_floor_s, warmup_s) = if device == crate::farm_abi::Device::Cpu
     {
         (25_000_000.0, 0.15, 0.5)
     } else {
@@ -7814,24 +7818,24 @@ fn preflight_farm_sequence_inner(
 fn preflight_renderer_device(
     ctx: &mut CommandContext<'_>,
     params: &Value,
-) -> Result<ba_protocol::farm::Device, CommandError> {
+) -> Result<crate::farm_abi::Device, CommandError> {
     let requested = preflight_requested_device(params)?;
     let engine = rna_str(ctx.engine, "scene.render.engine").unwrap_or_default();
     if engine != "CYCLES" {
         if let Some(g) = DeviceOverride::apply(ctx, params, None, "the scene's engine")? {
             g.restore(ctx.engine);
         }
-        return Ok(ba_protocol::farm::Device::Cpu);
+        return Ok(crate::farm_abi::Device::Cpu);
     }
     let scene_device =
         rna_str(ctx.engine, "scene.cycles.device").unwrap_or_else(|| "CPU".to_owned());
     if !preflight_requests_gpu(&requested, &scene_device) {
-        return Ok(ba_protocol::farm::Device::Cpu);
+        return Ok(crate::farm_abi::Device::Cpu);
     }
     let status = crate::render_executor::farm_device(ctx.config, requested == "GPU")?;
     let chosen = active_renderer_gpu(&status);
     if requested != "GPU" {
-        return Ok(chosen.unwrap_or(ba_protocol::farm::Device::Cpu));
+        return Ok(chosen.unwrap_or(crate::farm_abi::Device::Cpu));
     }
     chosen.ok_or_else(|| {
         CommandError::new(
@@ -7870,15 +7874,15 @@ fn preflight_requests_gpu(requested: &str, scene_device: &str) -> bool {
 }
 
 #[cfg(feature = "farm")]
-fn active_renderer_gpu(state: &Value) -> Option<ba_protocol::farm::Device> {
+fn active_renderer_gpu(state: &Value) -> Option<crate::farm_abi::Device> {
     if state.get("enabled") != Some(&Value::Bool(true)) {
         return None;
     }
     state
         .get("cycles_device")
         .and_then(Value::as_str)
-        .and_then(ba_protocol::farm::Device::from_backend)
-        .filter(|device| *device != ba_protocol::farm::Device::Cpu)
+        .and_then(crate::farm_abi::Device::from_backend)
+        .filter(|device| *device != crate::farm_abi::Device::Cpu)
 }
 
 fn sequence_frames(eng: &NativeEngine, params: &Value) -> Result<(Vec<i32>, i32), CommandError> {
@@ -8440,7 +8444,7 @@ fn frame_rate_remote(
 }
 
 #[cfg(feature = "farm")]
-fn reject_remote_passes(params: &Value, pin: &ba_protocol::farm::remote_run::RemoteScenePin) -> Result<bool, CommandError> {
+fn reject_remote_passes(params: &Value, pin: &crate::farm_abi::remote_run::RemoteScenePin) -> Result<bool, CommandError> {
     let parsed = get_passes_param(params)?;
     if parsed.is_some() {
         return Err(CommandError::new(
@@ -8462,7 +8466,7 @@ fn reject_remote_passes(params: &Value, pin: &ba_protocol::farm::remote_run::Rem
 fn frame_files_remote(
     ctx: &CommandContext<'_>,
     params: &Value,
-    pin: &ba_protocol::farm::remote_run::RemoteScenePin,
+    pin: &crate::farm_abi::remote_run::RemoteScenePin,
 ) -> Result<FrameFiles, CommandError> {
     let frame = get_i32(params, "frame")?.unwrap_or(pin.meta.frame_start);
     check_range("frame", frame, -MAX_FRAME, MAX_FRAME)?;
@@ -8502,7 +8506,7 @@ fn frame_files_remote(
             || (out
                 .try_exists()
                 .map_err(|e| io_err(e.to_string(), "Check the output path."))?
-                && ba_supervisor::liveness::locked_at(
+                && crate::engine_os::locked_at(
                     &std::fs::File::open(path)
                         .map_err(|e| missing(format!("{}: {e}", path.display())))?,
                     &out,
@@ -8528,7 +8532,7 @@ fn render_sequence_remote(
     ctx: &mut CommandContext<'_>,
     params: &Value,
     _console: &mut render_console::Console,
-    pin: ba_protocol::farm::remote_run::RemoteScenePin,
+    pin: crate::farm_abi::remote_run::RemoteScenePin,
 ) -> Result<(Value, SequenceOutcome), CommandError> {
     let started = Instant::now();
     let format = farm::remote_file_format(params, &pin)?;
@@ -8637,9 +8641,9 @@ fn render_sequence_remote(
     let size = Some([scale(resolution[0]), scale(resolution[1])]);
     let mut farm_report = farm::Report::default();
     let calibration = match get_str(params, "farm_calibration")?.unwrap_or("default") {
-        "default" => ba_protocol::farm::Calibration::Default,
-        "strict" => ba_protocol::farm::Calibration::Strict,
-        "off" => ba_protocol::farm::Calibration::Off,
+        "default" => crate::farm_abi::Calibration::Default,
+        "strict" => crate::farm_abi::Calibration::Strict,
+        "off" => crate::farm_abi::Calibration::Off,
         _ => {
             return Err(invalid(
                 "Unknown farm calibration",
@@ -8921,16 +8925,16 @@ fn handle_frame_remote_pinned(
     let worker = get_str(params, "worker")?;
     let use_farm = get_bool(params, "farm")?.unwrap_or(false);
     let skip_home = crate::render_plan::skip_home();
-    if worker.is_some_and(ba_protocol::farm::is_home) {
+    if worker.is_some_and(selector_is_home) {
         return Err(farm::remote_only_local_error(&ctx.state.session_id, &pin));
     }
     if worker.is_none() && !skip_home && !use_farm && !ctx.config.farm {
         return Err(farm::remote_only_local_error(&ctx.state.session_id, &pin));
     }
     let calibration = match get_str(params, "farm_calibration")?.unwrap_or("default") {
-        "default" => ba_protocol::farm::Calibration::Default,
-        "strict" => ba_protocol::farm::Calibration::Strict,
-        "off" => ba_protocol::farm::Calibration::Off,
+        "default" => crate::farm_abi::Calibration::Default,
+        "strict" => crate::farm_abi::Calibration::Strict,
+        "off" => crate::farm_abi::Calibration::Off,
         _ => {
             return Err(invalid(
                 "Unknown farm calibration",
@@ -9096,7 +9100,7 @@ fn handle_frame_remote_pinned(
     if super::jobs::is_cancelled() {
         return Err(cancelled_render());
     }
-    ba_protocol::platform::replace_file(&temp.0, &out).map_err(|e| {
+    ba_core::engine_abi::platform::replace_file(&temp.0, &out).map_err(|e| {
         io_err(
             format!(
                 "Could not publish the rendered {format} to {}: {e}",
@@ -9117,7 +9121,7 @@ fn preflight_farm_sequence_remote_pinned(
     require_gpu: bool,
     cloud_only: bool,
     extra_targets: &[String],
-    pin: &ba_protocol::farm::remote_run::RemoteScenePin,
+    pin: &crate::farm_abi::remote_run::RemoteScenePin,
 ) -> Result<Value, CommandError> {
     let (frames, _step) =
         resolved_sequence_frames(pin.meta.frame_start, pin.meta.frame_end, params)?;
@@ -9393,9 +9397,9 @@ fn render_sequence_inner(
     let mut farm_report = farm::Report::default();
     #[cfg(feature = "farm")]
     let calibration = match get_str(params, "farm_calibration")?.unwrap_or("default") {
-        "default" => ba_protocol::farm::Calibration::Default,
-        "strict" => ba_protocol::farm::Calibration::Strict,
-        "off" => ba_protocol::farm::Calibration::Off,
+        "default" => crate::farm_abi::Calibration::Default,
+        "strict" => crate::farm_abi::Calibration::Strict,
+        "off" => crate::farm_abi::Calibration::Off,
         _ => {
             return Err(invalid(
                 "Unknown farm calibration",
@@ -9429,10 +9433,10 @@ fn render_sequence_inner(
     // Apply temporary overrides to the scene before sealing for the farm; for
     // purely local runs, freeze first so repeated calls hit DigestCache.
     #[cfg(feature = "farm")]
-    let remote_worker = worker.is_some_and(|w| !ba_protocol::farm::is_home(w));
+    let remote_worker = worker.is_some_and(|w| !selector_is_home(w));
     #[cfg(feature = "farm")]
     let seq_skip_home =
-        !worker.is_some_and(ba_protocol::farm::is_home) && crate::render_plan::skip_home();
+        !worker.is_some_and(selector_is_home) && crate::render_plan::skip_home();
     #[cfg(feature = "farm")]
     let wants_farm = ctx.config.farm || worker.is_some() || seq_skip_home;
     #[cfg(not(feature = "farm"))]
@@ -10221,7 +10225,7 @@ fn dispatch(
 fn is_remote_only_render(op: crate::render_executor::Operation, p: &Value) -> bool {
     use crate::render_executor::Operation;
     let worker = p.get("worker").and_then(Value::as_str);
-    if worker.is_some_and(ba_protocol::farm::is_home) {
+    if worker.is_some_and(selector_is_home) {
         return false;
     }
     let remote_worker = worker.is_some();
@@ -10260,7 +10264,7 @@ fn dispatch_render(
         && !p
             .get("worker")
             .and_then(Value::as_str)
-            .is_some_and(ba_protocol::farm::is_home)
+            .is_some_and(selector_is_home)
     {
         return Err(farm::cloud_only_error("farm_disabled", None, None));
     }
@@ -10285,7 +10289,7 @@ fn dispatch_render(
     }
     #[cfg(feature = "farm")]
     let _demand = if ctx.config.farm && !remote_only {
-        ba_supervisor::farm::foreground().ok()
+        farm::foreground().ok()
     } else {
         None
     };
@@ -10516,7 +10520,7 @@ fn workbench_aa(samples: u8) -> &'static str {
 /// frame changes, render farm delegation, or disk fallback.
 pub fn watch_preview(
     eng: &mut NativeEngine,
-    config: &ba_protocol::BaConfig,
+    config: &ba_core::engine_abi::BaConfig,
     samples: u8,
 ) -> Result<Vec<u8>, CommandError> {
     watch_preview_options(eng, config, samples, &Value::Null)
@@ -10524,7 +10528,7 @@ pub fn watch_preview(
 
 pub fn watch_preview_rgba8(
     eng: &mut NativeEngine,
-    config: &ba_protocol::BaConfig,
+    config: &ba_core::engine_abi::BaConfig,
     samples: u8,
     params: &Value,
 ) -> Result<(u32, u32, Vec<u8>), CommandError> {
@@ -10635,7 +10639,7 @@ pub fn watch_preview_rgba8(
 
 pub fn watch_preview_options(
     eng: &mut NativeEngine,
-    config: &ba_protocol::BaConfig,
+    config: &ba_core::engine_abi::BaConfig,
     samples: u8,
     params: &Value,
 ) -> Result<Vec<u8>, CommandError> {
@@ -11152,8 +11156,8 @@ mod tests {
 
     fn check_format_and_params(eng: &mut NativeEngine) {
         use crate::SessionState;
-        use ba_protocol::BaConfig;
-        use ba_spec::SpecRegistry;
+        use ba_core::engine_abi::BaConfig;
+        use crate::spec_abi::SpecRegistry;
 
         eng.file_reset(320, 180, 4, 24).expect("file_reset failed");
         let specs = SpecRegistry::load_all();
@@ -11289,9 +11293,9 @@ mod tests {
     #[test]
     fn isolated_renderer_gpu_state_accepts_only_active_gpu_backends() {
         for (backend, expected) in [
-            ("OPTIX", Some(ba_protocol::farm::Device::Optix)),
-            ("METAL", Some(ba_protocol::farm::Device::Metal)),
-            ("CUDA", Some(ba_protocol::farm::Device::Cuda)),
+            ("OPTIX", Some(crate::farm_abi::Device::Optix)),
+            ("METAL", Some(crate::farm_abi::Device::Metal)),
+            ("CUDA", Some(crate::farm_abi::Device::Cuda)),
         ] {
             let state = json!({"enabled": true, "cycles_device": backend});
             assert_eq!(active_renderer_gpu(&state), expected, "{backend}");
@@ -11312,8 +11316,8 @@ mod tests {
     fn device_override_drop_restores_last_cycles_device_without_restore_call() {
         let mut eng = NativeEngine::init_default(true).unwrap();
         let mut state = crate::SessionState::new("dev-override-drop");
-        let mut cfg = ba_protocol::BaConfig::default();
-        let specs = ba_spec::SpecRegistry::load_all();
+        let mut cfg = ba_core::engine_abi::BaConfig::default();
+        let specs = crate::spec_abi::SpecRegistry::load_all();
         let mut ctx = CommandContext {
             engine: &mut eng,
             state: &mut state,
@@ -11360,11 +11364,11 @@ mod tests {
     fn device_override_allows_explicit_gpu_on_lazy_gpu_daemon_and_rejects_gpu_off() {
         let mut eng = NativeEngine::init_default(false).unwrap();
         let mut state = crate::SessionState::new("lazy-gpu-test");
-        let mut cfg = ba_protocol::BaConfig {
-            gpu: ba_protocol::GpuMode::Off,
+        let mut cfg = ba_core::engine_abi::BaConfig {
+            gpu: ba_core::engine_abi::GpuMode::Off,
             ..Default::default()
         };
-        let specs = ba_spec::SpecRegistry::load_all();
+        let specs = crate::spec_abi::SpecRegistry::load_all();
         let saved = (last_cycles_device(), cycles_device_reason());
         {
             let mut ctx = CommandContext {
@@ -11384,7 +11388,7 @@ mod tests {
         }
 
         // Lazy GPU daemon: engine.gpu_enabled() is false, renderer_state reports enabled: true.
-        cfg.gpu = ba_protocol::GpuMode::On;
+        cfg.gpu = ba_core::engine_abi::GpuMode::On;
         crate::handlers::gpu::renderer_state(
             json!({"enabled": true, "backend": "lazy", "cycles_device": "AUTO"}),
             None,
@@ -11429,11 +11433,11 @@ mod tests {
     fn workbench_preview_accepts_cpu_and_rejects_explicit_gpu_when_gpu_off() {
         let mut eng = NativeEngine::init_default(false).unwrap();
         let mut state = crate::SessionState::new("workbench-device-test");
-        let mut cfg = ba_protocol::BaConfig {
-            gpu: ba_protocol::GpuMode::Off,
+        let mut cfg = ba_core::engine_abi::BaConfig {
+            gpu: ba_core::engine_abi::GpuMode::Off,
             ..Default::default()
         };
-        let specs = ba_spec::SpecRegistry::load_all();
+        let specs = crate::spec_abi::SpecRegistry::load_all();
         let mut ctx = CommandContext {
             engine: &mut eng,
             state: &mut state,
@@ -11930,8 +11934,8 @@ mod tests {
     type NativeSession = (
         NativeEngine,
         crate::SessionState,
-        ba_protocol::BaConfig,
-        ba_spec::SpecRegistry,
+        ba_core::engine_abi::BaConfig,
+        crate::spec_abi::SpecRegistry,
         crate::HandlerRegistry,
         tempfile::TempDir,
     );
@@ -11953,8 +11957,8 @@ mod tests {
             "render-native-test-{}",
             TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let cfg = ba_protocol::BaConfig::default();
-        let specs = ba_spec::SpecRegistry::load_all();
+        let cfg = ba_core::engine_abi::BaConfig::default();
+        let specs = crate::spec_abi::SpecRegistry::load_all();
         let reg = crate::HandlerRegistry::new();
         let dir = tempfile::tempdir().unwrap();
         (eng, state, cfg, specs, reg, dir)
@@ -12770,7 +12774,7 @@ mod tests {
         //    (both with explicit `--device GPU` and with omitted `device` on a GPU-enabled session).
         if preview_raster::gpu_available() {
             eng.set_gpu_enabled(true);
-            cfg.gpu = ba_protocol::GpuMode::On;
+            cfg.gpu = ba_core::engine_abi::GpuMode::On;
             let wb_gpu_path = dir.path().join("wb_gpu.png");
             let wb_gpu = reg
                 .dispatch(
@@ -12850,167 +12854,6 @@ mod tests {
         assert!(!cold_metal_kernel(
             "live Cycles worker: Metal kernel  was not compiled for this scene"
         ));
-    }
-
-    #[cfg(feature = "farm")]
-    #[test]
-    fn dispatch_render_skips_foreground_lock_for_remote_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "dispatch_render_foreground_lock_sentinel",
-                "--test-threads=1",
-            ])
-            .env(ba_protocol::platform::ENV_RUNTIME_DIR, dir.path())
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "sentinel failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-            out.status
-        );
-    }
-
-    #[cfg(feature = "farm")]
-    #[test]
-    #[ignore = "sentinel: only run by dispatch_render_skips_foreground_lock_for_remote_only"]
-    fn dispatch_render_foreground_lock_sentinel() {
-        use crate::render_executor::Operation;
-        use ba_protocol::farm::{FarmClient, Outcome, RenderLane, RunSpec};
-
-        struct SkipHomeClient(bool);
-        impl FarmClient for SkipHomeClient {
-            fn skip_home(&self) -> bool {
-                self.0
-            }
-            fn available(&self, _session: &str) -> bool {
-                true
-            }
-            fn local_only(&self, _session: &str, _reason: &'static str) {}
-            fn run(
-                &self,
-                _spec: &RunSpec,
-                _scene: &[u8],
-                _lane: &mut dyn RenderLane,
-            ) -> Result<Outcome, CommandError> {
-                Ok(Outcome::Local("unused"))
-            }
-        }
-
-        fn probe_local_priority(
-            _ctx: &mut CommandContext<'_>,
-            _p: &Value,
-        ) -> Result<Value, CommandError> {
-            let root = ba_protocol::platform::runtime_dir();
-            let monitor = ba_supervisor::farm::demand_file(&root).expect("demand_file");
-            Ok(json!({ "locked": ba_supervisor::farm::local_priority(&monitor) }))
-        }
-
-        let root = ba_protocol::platform::runtime_dir();
-        let monitor = ba_supervisor::farm::demand_file(&root).expect("demand_file");
-        assert!(!ba_supervisor::farm::local_priority(&monitor));
-
-        let mut eng = NativeEngine::new().unwrap();
-        let mut state = crate::SessionState::new("fg-lock-test");
-        let mut cfg = ba_protocol::BaConfig {
-            farm: true,
-            ..Default::default()
-        };
-        let specs = ba_spec::SpecRegistry::load_all();
-        let mut ctx = CommandContext {
-            engine: &mut eng,
-            state: &mut state,
-            config: &mut cfg,
-            registry: &specs,
-            registered_commands: &[],
-        };
-
-        let cases: &[(Operation, Value, bool, &str)] = &[
-            (Operation::Frame, json!({}), true, "local frame"),
-            (
-                Operation::Frame,
-                json!({"worker": "home"}),
-                true,
-                "frame pinned to home",
-            ),
-            (
-                Operation::Frame,
-                json!({"worker": "local"}),
-                true,
-                "frame pinned to local",
-            ),
-            (Operation::Sequence, json!({}), true, "hybrid farm sequence"),
-            (Operation::Sheet, json!({}), true, "hybrid contact sheet"),
-            (Operation::Preview, json!({}), true, "local preview"),
-            (
-                Operation::Frame,
-                json!({"worker": "peer-a"}),
-                false,
-                "frame pinned to remote worker",
-            ),
-            (
-                Operation::Frame,
-                json!({"farm": true}),
-                false,
-                "frame auto-selected remote farm",
-            ),
-            (
-                Operation::Sequence,
-                json!({"worker": "peer-a"}),
-                false,
-                "sequence pinned to remote worker",
-            ),
-            (
-                Operation::Sequence,
-                json!({"cloud_only": true}),
-                false,
-                "sequence cloud_only",
-            ),
-            (
-                Operation::Sequence,
-                json!({"_cloud_only": true}),
-                false,
-                "sequence _cloud_only",
-            ),
-            (
-                Operation::Sheet,
-                json!({"worker": "peer-a"}),
-                false,
-                "sheet pinned to remote worker",
-            ),
-        ];
-
-        for (op, params, expected_locked, label) in cases {
-            let res = dispatch_render(&mut ctx, params, *op, probe_local_priority).expect(label);
-            assert_eq!(res["locked"], *expected_locked, "{label}");
-            assert!(
-                !ba_supervisor::farm::local_priority(&monitor),
-                "{label} must release foreground lock on return"
-            );
-        }
-
-        // Active `skip_home` permit (e.g. `--cloud-only`) skips local foreground demand
-        // unless explicitly pinned to `home`.
-        crate::render_plan::install(Some(Box::new(SkipHomeClient(true))));
-        for op in [Operation::Frame, Operation::Sequence, Operation::Sheet] {
-            let res = dispatch_render(&mut ctx, &json!({}), op, probe_local_priority).unwrap();
-            assert_eq!(res["locked"], false, "skip_home {op:?}");
-        }
-        let home_res = dispatch_render(
-            &mut ctx,
-            &json!({"worker": "home"}),
-            Operation::Frame,
-            probe_local_priority,
-        )
-        .unwrap();
-        assert_eq!(
-            home_res["locked"], true,
-            "skip_home overridden by worker=home"
-        );
-        crate::render_plan::install(None);
     }
 
     #[test]

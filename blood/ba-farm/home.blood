@@ -4869,6 +4869,7 @@ priv fn home_cb_thread(move a: HomeCbArg) -> () needs { FarmOs, std.sys.Fs, std.
 
 priv fn home_watch_thread(move a: HomeWatchArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
     let HomeWatchArg { h, hub, conn, stop } = move a
+    defer watch_hub_release(move hub)
     defer std.sync.Shared.release_mutex(move h)
     defer stop_release(move stop)
     let Some(info) = home_conn_info(conn) else {
@@ -4880,13 +4881,12 @@ priv fn home_watch_thread(move a: HomeWatchArg) -> () needs { FarmOs, std.sys.Fs
         home_alpn_deny(h, conn, peer)
         return
     }
-    let local_hub = hub.clone()
-    let listed = watch_peer_allowed(local_hub, peer)
+    let listed = watch_peer_allowed(hub, peer)
     if !listed {
-        local_hub.peers.paired.push(peer)
+        hub.peers.paired.push(peer)
     }
     let _ = try {
-        watch_handle_remote(mut local_hub, conn, stop)?
+        watch_handle_remote(mut hub, conn, stop)?
         true
     } catch {
         FarmError { .. } => false
@@ -5060,13 +5060,13 @@ pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut
                 },
             }
         } else {
-            let arg = HomeWatchArg { h: std.sync.Shared.share(h), hub: watch.clone(), conn: conn, stop: stop_share(stop) }
+            let arg = HomeWatchArg { h: std.sync.Shared.share(h), hub: watch_hub_clone(watch), conn: conn, stop: stop_share(stop) }
             let spawned = std.sys.Thread.spawn(arg, std.sys.Thread.Options {}, home_watch_thread)
             match move spawned {
                 .Ok(t) => bag.push(move t),
                 .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
                     let HomeWatchArg { h: failed_h, hub: failed_hub, conn: failed_conn, stop: failed_stop } = failed
-                    let _ = failed_hub
+                    watch_hub_release(move failed_hub)
                     let _ = error
                     home_conn_close(failed_conn, 1u32, "busy")
                     std.sync.Shared.release_mutex(move failed_h)

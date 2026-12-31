@@ -12,7 +12,7 @@ use ba_core::dom::{
     Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
 };
 use ba_fluid_gpu::collider::{ColliderKeyframe, ColliderShape, TriangleMeshData};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use ba_snow_gpu::cache::{self, Writer};
 use ba_snow_gpu::cover::CoverConfig;
 use ba_snow_gpu::{
@@ -1289,7 +1289,7 @@ fn resolve_dir(
 fn expand_path(raw: &str, blend_file: &str) -> Result<String, CommandError> {
     let mut path = raw.to_string();
     if (path == "~" || path.starts_with("~/") || (cfg!(windows) && path.starts_with("~\\")))
-        && let Some(text) = ba_protocol::platform::expand_home(&path).to_str()
+        && let Some(text) = ba_core::engine_abi::platform::expand_home(&path).to_str()
     {
         path = text.to_string();
     }

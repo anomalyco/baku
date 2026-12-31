@@ -93,16 +93,26 @@ priv fn lc_root_session_bsl(root: str, session: str) -> Vec<u8> {
     ba_bridge.encode_bsl(items)
 }
 
-priv fn lc_resolve_life_lock_path(root: str, session: str) -> Option<str> needs { ba_bridge.Bridge } {
-    let bsl = lc_root_session_bsl(root, session)
-    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_LIFE_LOCK_PATH, bsl) != 0 {
-        return .None
-    }
-    let p = ba_bridge.take_out_str()
+priv fn lc_resolve_life_lock_path(root: str, session: str) -> Option<str> {
+    let p = ba_supervisor.life_lock_path(root, session)
     if p.is_empty() {
         return .None
     }
     .Some(move p)
+}
+
+priv fn lc_transition_free(h: u64) needs { ba_supervisor.SupOs } {
+    if h != 0u64 {
+        match ba_supervisor.sos_ht_take(h) {
+            .Some(raw) => {
+                if raw.len() >= 8u64 {
+                    let fd_u = ba_bridge.read_u64_le(raw, 0u64)
+                    ba_supervisor.file_lock_release(ba_supervisor.FileLock { fd: fd_u.to_i64(), path: "" })
+                }
+            },
+            .None => {},
+        }
+    }
 }
 
 priv fn lc_fd_still_at_path(fd: i32, path: str) -> bool needs { Os } {
@@ -199,7 +209,7 @@ priv fn lc_same_stat(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
     ad == bd && ai == bi
 }
 
-priv fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+priv fn lc_request_actor_stop(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     Os.atomic_store(ctx.stop_requested, 1u64)
     Os.atomic_store(ctx.shutdown, 1u64)
     jobs_cancel_running("Daemon interrupted by signal")
@@ -219,7 +229,7 @@ priv fn lc_abort_startup(
     initial_rss: u64,
     lock_fd: i32,
     lock_path: str,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+) needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     renderer_shutdown()
     if eng != 0u64 {
         ba_bridge.Bridge.eng_free(eng)
@@ -238,7 +248,7 @@ priv fn lc_abort_startup(
 }
 
 /// Watch signals, the session `LifeLock`, and the bound socket's `(dev, ino)`.
-pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     let ctx = ctx_load()
     let meta = ctx_get_meta(ctx)
     let socket_path = meta.socket_path
@@ -323,7 +333,7 @@ pub fn lifecycle_watcher_thread() needs { Os, ba_bridge.Bridge, std.sys.Stdio, s
 }
 
 /// Run the full `ba-daemon` lifecycle on the main OS thread.
-pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let root = opts.runtime_root.clone()
     let session = opts.session_id.clone()
     let socket_path = opts.socket_path.clone()
@@ -332,23 +342,33 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     let rs_bsl = lc_root_session_bsl(root, session)
 
     // Validate session id and socket path before touching locks or starting the engine.
-    // (The supervisor writes the session record; RT_SESSION_REGISTER only validates.)
-    let reg_items = Vec.new<str>()
-    reg_items.push(root.clone())
-    reg_items.push(session.clone())
-    reg_items.push(socket_path.clone())
-    let reg_bsl = ba_bridge.encode_bsl(reg_items)
-    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SESSION_REGISTER, reg_bsl) != 0 {
-        let err = lc_err_or("invalid session id or socket path")
-        std.sys.Stdio.eprintln("daemon error: ${err}")
-        return 1
+    // (The supervisor writes the session record; the daemon only validates.)
+    match ba_supervisor.validate_session_id(session) {
+        .Ok(()) => {},
+        .Err(err) => {
+            std.sys.Stdio.eprintln("daemon error: ${err}")
+            return 1
+        },
+    }
+    if !socket_path.is_empty() {
+        match ba_supervisor.check_socket_path(socket_path, root) {
+            .Ok(()) => {},
+            .Err(pair) => {
+                match pair {
+                    (msg, hint) => {
+                        std.sys.Stdio.eprintln("daemon error: ${msg}. ${hint}")
+                    },
+                }
+                return 1
+            },
+        }
     }
 
     let _ = Os.install_signals()
     let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PERF_RING_CONFIG, rs_bsl)
 
     // 1. Acquire the session LifeLock first; it is released last.
-    ba_bridge.rt_boot_stage(ba_bridge.BOOT_LOCK)
+    ba_supervisor.boot_enter(ba_bridge.BOOT_LOCK)
     let .Some(lock_path) = lc_resolve_life_lock_path(root, session) else {
         let err = lc_err_or("failed to resolve session lock path")
         std.sys.Stdio.eprintln("daemon error: ${err}")
@@ -385,14 +405,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     }
 
     let pid = os_getpid()
-    let pid_bytes = ba_bridge.u32_le_bytes(pid)
-    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_LIFE_LOCK_RECORD, pid_bytes) != 0 {
-        let err = lc_err_or("failed to build session lock record")
-        std.sys.Stdio.eprintln("daemon error: ${err}")
-        lc_release_life_lock(lock_fd, lock_path)
-        return 1
-    }
-    let lock_rec = ba_bridge.take_out_bytes()
+    let lock_rec = std.bytes.of_str(ba_supervisor.life_lock_record_json(pid))
     if Os.flock_write(lock_fd, lock_rec) != 0 {
         let err_no = Os.last_errno()
         std.sys.Stdio.eprintln("daemon error: cannot write ${lock_path} (errno ${err_no})")
@@ -401,17 +414,19 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     }
 
     // 2. Prune stale scratch dirs, write initial diagnostics, warn on network fs.
-    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PRUNE_STALE_SCRATCH, root_bytes)
+    ba_supervisor.prune_stale_scratch_dirs(root)
     let initial_rss = os_rss_bytes()
     diag_write(root, session, pid, initial_rss, initial_rss, false)
 
-    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RUNTIME_FS_NETWORK, root_bytes) == 0 {
-        let fs_name = ba_bridge.take_out_str()
-        if !fs_name.is_empty() {
-            std.sys.Stdio.eprintln(
-                "ba-daemon: warning: the runtime folder ${root} is on ${fs_name}, a network filesystem; session liveness is a flock there, which needs a local filesystem (set BAKU_RUNTIME_DIR to a local folder)"
-            )
-        }
+    match ba_supervisor.runtime_fs_network(root) {
+        .Some(fs_name) => {
+            if !fs_name.is_empty() {
+                std.sys.Stdio.eprintln(
+                    "ba-daemon: warning: the runtime folder ${root} is on ${fs_name}, a network filesystem; session liveness is a flock there, which needs a local filesystem (set BAKU_RUNTIME_DIR to a local folder)"
+                )
+            }
+        },
+        .None => {},
     }
 
     // 3. Initialize Blood-owned subsystems and install hooks BEFORE eng_new.
@@ -472,7 +487,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
 
     // 6. Bind the Unix socket. On failure (P-BH-2), do NOT unlink socket_path
     // (it may be an existing directory) and do NOT call CKPT_RESUMED or CKPT_CLOSE.
-    ba_bridge.rt_boot_stage(ba_bridge.BOOT_SOCKET)
+    ba_supervisor.boot_enter(ba_bridge.BOOT_SOCKET)
     if !lc_fd_still_at_path(lock_fd, lock_path) {
         std.sys.Stdio.eprintln(
             "ba-daemon: the session lock file ${lock_path} was removed or replaced; exiting without touching the session's files"
@@ -560,8 +575,11 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
             Os.exit_now(3i32)
             return 3
         }
-        if ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_RESUMED, rs_bsl) != 0 {
-            startup_err = lc_err_or("failed to mark checkpoint resumed")
+        match ba_supervisor.parking_resumed(root, session) {
+            .Ok(_) => {},
+            .Err(err) => {
+                startup_err = err
+            },
         }
     }
 
@@ -582,7 +600,6 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
     } else {
         diag_h = Os.thread_spawn(THREAD_DIAG, 0u64, 0i32)
         Os.global_set(GSLOT_STARTUP_READY, 1u64)
-        ba_bridge.rt_boot_stage(ba_bridge.BOOT_READY)
         let _ = os_write_stdout("READY ${socket_path}\n")
         Os.flush_stdout()
         actor_run(ctx, eng, opts, init_dirty, config_path)
@@ -665,17 +682,25 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
 
         // (7) Close parked checkpoint on clean non-parking exit, and rotate farm if enabled.
         if !ctx_is_parking(ctx) && result.ok {
-            if ba_bridge.Bridge.eng_checkpoint(0u64, ba_bridge.CKPT_CLOSE, rs_bsl) != 0 {
-                teardown_err = lc_err_or("failed to close session checkpoint")
-            } else if Os.atomic_load(ctx.farm_enabled) != 0u64 {
-                if ba_bridge.Bridge.eng_checkpoint(0u64, ba_bridge.CKPT_FARM_ROTATE, rs_bsl) != 0 {
-                    teardown_err = lc_err_or("failed to rotate farm session")
-                }
+            match ba_supervisor.parking_close(root, session) {
+                .Ok(_) => {
+                    if Os.atomic_load(ctx.farm_enabled) != 0u64 {
+                        match ba_supervisor.farm_generation_rotate(root, session) {
+                            .Ok(_) => {},
+                            .Err(err) => {
+                                teardown_err = err
+                            },
+                        }
+                    }
+                },
+                .Err(err) => {
+                    teardown_err = err
+                },
             }
         }
 
         // (8) Remove our own session record.
-        let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SESSION_REMOVE_OWN, rs_bsl)
+        ba_supervisor.session_remove_own_record(root, session)
     }
 
     // (9) Release LifeLock (unlink while still holding flock if still at path, then unlock/close).
@@ -687,8 +712,7 @@ pub fn lifecycle_serve(opts: DaemonOptions) -> i32 needs { Os, ba_bridge.Bridge,
 
     // (11) Drop park handoff lock LAST, after socket, record, and LifeLock are gone.
     if result.handoff_lock != 0u64 {
-        let hb = ba_bridge.u64_le_bytes(result.handoff_lock)
-        let _ = ba_bridge.Bridge.eng_checkpoint(0u64, ba_bridge.CKPT_TRANSITION_FREE, hb)
+        lc_transition_free(result.handoff_lock)
     }
 
     // (12) Free shared state only if every detached thread has exited (no UAF on exit).

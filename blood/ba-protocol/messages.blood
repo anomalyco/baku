@@ -1,0 +1,463 @@
+namespace ba_protocol
+
+// Request, response, progress and keepalive envelopes for the v6 wire protocol.
+
+pub const PROTOCOL_VERSION: u32 = 6
+pub const KEEPALIVE_INTERVAL_MS: u64 = 200
+pub const SILENCE_LIMIT_MS: u64 = 30000
+
+pub struct Request {
+    pub id: Option<str>
+    pub cmd: str
+    pub params: std.json.Value
+    pub token: Option<str>
+    pub protocol: u32
+    pub extensions: Option<str>
+}
+
+pub fn Request.new(cmd: str, move params: std.json.Value) -> Request {
+    Request { id: .None, cmd: cmd.clone(), params: params, token: .None, protocol: PROTOCOL_VERSION, extensions: .None }
+}
+
+pub fn Request.with_id(move r: Request, id: str) -> Request {
+    r.id = .Some(id.clone())
+    r
+}
+
+pub fn Request.with_token(move r: Request, token: str) -> Request {
+    r.token = .Some(token.clone())
+    r
+}
+
+pub fn Request.with_extensions(move r: Request, dir: str) -> Request {
+    r.extensions = .Some(dir.clone())
+    r
+}
+
+pub fn Request.to_json_value(r: Request) -> std.json.Value {
+    let o = std.json.object()
+    match r.id {
+        .Some(id) => o.push("id", std.json.Value.Str { value: id.clone() }),
+        .None => o.push("id", .Null)
+    }
+    o.push("cmd", std.json.Value.Str { value: r.cmd.clone() })
+    o.push("params", r.params.clone())
+    match r.token {
+        .Some(token) => o.push("token", std.json.Value.Str { value: token.clone() }),
+        .None => o.push("token", .Null)
+    }
+    o.push("protocol", std.json.Value.from_u64(r.protocol.to_u64()))
+    if r.extensions is .Some(ext) {
+        o.push("extensions", std.json.Value.Str { value: ext.clone() })
+    }
+    o.finish()
+}
+
+pub fn Request.encode(r: Request) -> str {
+    json_encode_sorted(Request.to_json_value(r))
+}
+
+pub fn Request.decode(raw: [u8]) -> Result<Request, str> {
+    let v = try { std.json.Value.parse_bytes(raw)? } catch { std.json.Bad { .. } => {
+        return .Err("invalid JSON frame")
+    } }
+    Request.from_value(v)
+}
+
+pub fn Request.from_value(v: std.json.Value) -> Result<Request, str> {
+    if !v.is_object() {
+        return .Err("invalid type: expected a JSON object (request)")
+    }
+    let dup = msg_duplicate_key(v.clone())
+    if dup is .Some(k) {
+        return .Err("duplicate field `$k`")
+    }
+    let cmd = match json_obj_get(v.clone(), "cmd") {
+        .Some(c) => match c.as_str() {
+            .Some(s) => s,
+            .None => { return .Err("invalid type: expected a string for `cmd`") }
+        },
+        .None => { return .Err("missing field `cmd`") }
+    }
+    let id: Option<str> = match json_obj_get(v.clone(), "id") {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() { .None }
+            else if x.as_str() is .Some(s) { .Some(s) }
+            else { return .Err("invalid type: expected a string for `id`") }
+        }
+    }
+    let params: std.json.Value = match json_obj_get(v.clone(), "params") {
+        .Some(p) => p,
+        .None => .Null
+    }
+    let token: Option<str> = match json_obj_get(v.clone(), "token") {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() { .None }
+            else if x.as_str() is .Some(s) { .Some(s) }
+            else { return .Err("invalid type: expected a string for `token`") }
+        }
+    }
+    let protocol: u32 = match json_obj_get(v.clone(), "protocol") {
+        .None => 0u32,
+        .Some(x) => match x.as_u64() {
+            .Some(n) => {
+                if n > 4294967295u64 {
+                    return .Err("invalid value: protocol out of range for u32")
+                }
+                n.to_u32()
+            }
+            .None => { return .Err("invalid type: expected an integer for `protocol`") }
+        }
+    }
+    let extensions: Option<str> = match json_obj_get(v, "extensions") {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() { .None }
+            else if x.as_str() is .Some(s) { .Some(s) }
+            else { return .Err("invalid type: expected a string for `extensions`") }
+        }
+    }
+    .Ok(Request { id: id, cmd: cmd, params: params, token: token, protocol: protocol, extensions: extensions })
+}
+
+priv fn msg_duplicate_key(v: std.json.Value) -> Option<str> {
+    let keys = json_obj_keys(v)
+    let i: u64 = 0
+    while i < keys.len() {
+        let j: u64 = i + 1
+        while j < keys.len() {
+            if keys[i] == keys[j] {
+                return .Some(keys[i].clone())
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub struct Response {
+    pub id: Option<str>
+    pub ok: bool
+    pub ms: f64
+    pub result: Option<std.json.Value>
+    pub error: Option<ErrorBody>
+    pub build: Option<str>
+}
+
+pub fn round_ms(ms: f64) -> f64 {
+    if std.f64.is_finite(ms) {
+        std.f64.round(ms * 1000.0) / 1000.0
+    } else {
+        0.0
+    }
+}
+
+pub fn keepalive_json() -> str {
+    let o = std.json.object()
+    o.push("keepalive", std.json.Value.Bool { value: true })
+    json_encode_sorted(o.finish())
+}
+
+pub fn is_keepalive_or_progress(frame: std.json.Value) -> bool {
+    json_obj_get(frame, "ok") is .None
+}
+
+pub fn Response.ok_val(id: Option<str>, move result: std.json.Value, ms: f64) -> Response {
+    Response { id: msg_clone_opt(id), ok: true, ms: round_ms(ms), result: .Some(result), error: .None, build: .None }
+}
+
+pub fn Response.err_body(id: Option<str>, move error: ErrorBody, ms: f64) -> Response {
+    Response { id: msg_clone_opt(id), ok: false, ms: round_ms(ms), result: .None, error: .Some(error), build: .None }
+}
+
+pub fn Response.with_build(move r: Response, build: str) -> Response {
+    r.build = .Some(build.clone())
+    r
+}
+
+pub fn Response.is_ok(r: Response) -> bool {
+    r.ok && r.error is .None
+}
+
+pub fn Response.error_code(r: Response) -> Option<ErrorCode> {
+    if r.error is .Some(e) {
+        return ErrorCode.parse(e.code)
+    }
+    .None
+}
+
+pub fn Response.to_json_value(r: Response) -> std.json.Value {
+    let o = std.json.object()
+    if r.id is .Some(id) {
+        o.push("id", std.json.Value.Str { value: id.clone() })
+    }
+    o.push("ok", std.json.Value.Bool { value: r.ok })
+    o.push("ms", std.json.Value.from_f64(r.ms))
+    if r.result is .Some(result) {
+        o.push("result", result.clone())
+    }
+    if r.error is .Some(error) {
+        o.push("error", ErrorBody.to_json_value(error.clone()))
+    }
+    if r.build is .Some(build) {
+        o.push("build", std.json.Value.Str { value: build.clone() })
+    }
+    o.finish()
+}
+
+pub fn Response.encode(r: Response) -> str {
+    json_encode_sorted(Response.to_json_value(r))
+}
+
+pub fn Response.decode(raw: [u8]) -> Result<Response, str> {
+    let v = try { std.json.Value.parse_bytes(raw)? } catch { std.json.Bad { .. } => {
+        return .Err("invalid JSON frame")
+    } }
+    Response.from_value(v)
+}
+
+pub fn Response.from_value(v: std.json.Value) -> Result<Response, str> {
+    if !v.is_object() {
+        return .Err("invalid type: expected a JSON object (response)")
+    }
+    let dup = msg_duplicate_key(v.clone())
+    if dup is .Some(k) {
+        return .Err("duplicate field `$k`")
+    }
+    let ok = match json_obj_get(v.clone(), "ok") {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => b,
+            .None => { return .Err("invalid type: expected a boolean for `ok`") }
+        },
+        .None => { return .Err("missing field `ok`") }
+    }
+    let ms = match json_obj_get(v.clone(), "ms") {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => n,
+            .None => { return .Err("invalid type: expected a number for `ms`") }
+        },
+        .None => { return .Err("missing field `ms`") }
+    }
+    let id: Option<str> = match json_obj_get(v.clone(), "id") {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() { .None }
+            else if x.as_str() is .Some(s) { .Some(s) }
+            else { return .Err("invalid type: expected a string for `id`") }
+        }
+    }
+    let result: Option<std.json.Value> = match json_obj_get(v.clone(), "result") {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() { .None } else { .Some(x) }
+        }
+    }
+    let error: Option<ErrorBody> = match json_obj_get(v.clone(), "error") {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() { .None }
+            else {
+                match error_body_from_value(x) {
+                    .Ok(e) => .Some(e),
+                    .Err(msg) => { return .Err(msg) }
+                }
+            }
+        }
+    }
+    let build: Option<str> = match json_obj_get(v, "build") {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() { .None }
+            else if x.as_str() is .Some(s) { .Some(s) }
+            else { return .Err("invalid type: expected a string for `build`") }
+        }
+    }
+    .Ok(Response { id: id, ok: ok, ms: ms, result: result, error: error, build: build })
+}
+
+pub const JOB_STATUS_QUEUED: str = "queued"
+pub const JOB_STATUS_RUNNING: str = "running"
+pub const JOB_STATUS_SUCCEEDED: str = "succeeded"
+pub const JOB_STATUS_FAILED: str = "failed"
+pub const JOB_STATUS_CANCELLED: str = "cancelled"
+pub const JOB_STATUS_TIMED_OUT: str = "timed_out"
+
+@derive(Copy, Eq)
+pub enum JobStatus {
+    Queued
+    Running
+    Succeeded
+    Failed
+    Cancelled
+    TimedOut
+}
+
+pub fn JobStatus.default() -> JobStatus {
+    .Queued
+}
+
+pub fn JobStatus.as_str(s: JobStatus) -> str {
+    match s {
+        .Queued => "queued",
+        .Running => "running",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+        .TimedOut => "timed_out"
+    }
+}
+
+pub fn JobStatus.parse(raw: str) -> Option<JobStatus> {
+    if raw == "queued" { return .Some(.Queued) }
+    if raw == "running" { return .Some(.Running) }
+    if raw == "succeeded" || raw == "completed" || raw == "done" { return .Some(.Succeeded) }
+    if raw == "failed" { return .Some(.Failed) }
+    if raw == "cancelled" { return .Some(.Cancelled) }
+    if raw == "timed_out" { return .Some(.TimedOut) }
+    .None
+}
+
+pub fn JobStatus.is_terminal(s: JobStatus) -> bool {
+    match s {
+        .Succeeded | .Failed | .Cancelled | .TimedOut => true,
+        _ => false
+    }
+}
+
+pub fn JobStatus.is_active(s: JobStatus) -> bool {
+    match s {
+        .Queued | .Running => true,
+        _ => false
+    }
+}
+
+pub struct ProgressEvent {
+    pub job_id: str
+    pub frame: i32
+    pub frames_done: i32
+    pub total_frames: i32
+    pub progress: f64
+    pub stage: str
+}
+
+pub fn ProgressEvent.new(job_id: str, frame: i32, frames_done: i32, total_frames: i32, stage: str) -> ProgressEvent {
+    let progress: f64 = if total_frames > 0i32 {
+        let raw: f64 = frames_done.to_f64() / total_frames.to_f64()
+        std.f64.clamp(raw, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    ProgressEvent {
+        job_id: job_id.clone()
+        frame: frame
+        frames_done: frames_done
+        total_frames: total_frames
+        progress: progress
+        stage: stage.clone()
+    }
+}
+
+pub fn ProgressEvent.percent(e: ProgressEvent) -> f64 {
+    std.f64.clamp(e.progress * 100.0, 0.0, 100.0)
+}
+
+pub fn ProgressEvent.is_complete(e: ProgressEvent) -> bool {
+    e.total_frames > 0i32 && e.frames_done >= e.total_frames
+}
+
+pub fn ProgressEvent.to_json_value(e: ProgressEvent) -> std.json.Value {
+    let o = std.json.object()
+    o.push("job_id", std.json.Value.Str { value: e.job_id.clone() })
+    o.push("frame", std.json.Value.from_i64(e.frame.to_i64()))
+    o.push("frames_done", std.json.Value.from_i64(e.frames_done.to_i64()))
+    o.push("total_frames", std.json.Value.from_i64(e.total_frames.to_i64()))
+    o.push("progress", std.json.Value.from_f64(e.progress))
+    o.push("stage", std.json.Value.Str { value: e.stage.clone() })
+    o.finish()
+}
+
+pub fn ProgressEvent.encode(e: ProgressEvent) -> str {
+    json_encode_sorted(ProgressEvent.to_json_value(e))
+}
+
+pub fn ProgressEvent.decode(raw: [u8]) -> Result<ProgressEvent, str> {
+    let v = try { std.json.Value.parse_bytes(raw)? } catch { std.json.Bad { .. } => {
+        return .Err("invalid JSON frame")
+    } }
+    ProgressEvent.from_value(v)
+}
+
+pub fn ProgressEvent.from_value(v: std.json.Value) -> Result<ProgressEvent, str> {
+    if !v.is_object() {
+        return .Err("invalid type: expected a JSON object (progress event)")
+    }
+    let dup = msg_duplicate_key(v.clone())
+    if dup is .Some(k) {
+        return .Err("duplicate field `$k`")
+    }
+    let job_id = match json_obj_get(v.clone(), "job_id") {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => { return .Err("invalid type: expected a string for `job_id`") }
+        },
+        .None => { return .Err("missing field `job_id`") }
+    }
+    let frame = match msg_i32(v.clone(), "frame") {
+        .Ok(n) => n,
+        .Err(m) => { return .Err(m) }
+    }
+    let frames_done = match msg_i32(v.clone(), "frames_done") {
+        .Ok(n) => n,
+        .Err(m) => { return .Err(m) }
+    }
+    let total_frames = match msg_i32(v.clone(), "total_frames") {
+        .Ok(n) => n,
+        .Err(m) => { return .Err(m) }
+    }
+    let progress = match json_obj_get(v.clone(), "progress") {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => n,
+            .None => { return .Err("invalid type: expected a number for `progress`") }
+        },
+        .None => { return .Err("missing field `progress`") }
+    }
+    let stage = match json_obj_get(v, "stage") {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => { return .Err("invalid type: expected a string for `stage`") }
+        },
+        .None => { return .Err("missing field `stage`") }
+    }
+    .Ok(ProgressEvent {
+        job_id: job_id.clone()
+        frame: frame
+        frames_done: frames_done
+        total_frames: total_frames
+        progress: progress
+        stage: stage.clone()
+    })
+}
+
+priv fn msg_i32(v: std.json.Value, key: str) -> Result<i32, str> {
+    match json_obj_get(v, key) {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => {
+                if n < -2147483648i64 || n > 2147483647i64 {
+                    return .Err("invalid value: `$key` out of range for i32")
+                }
+                .Ok(n.to_i32())
+            }
+            .None => { return .Err("invalid type: expected an integer for `$key`") }
+        },
+        .None => .Err("missing field `$key`")
+    }
+}
+priv fn msg_clone_opt(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => .Some(s.clone()),
+        .None => .None
+    }
+}

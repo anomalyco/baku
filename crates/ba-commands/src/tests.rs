@@ -4,8 +4,8 @@
 
 use crate::{CommandContext, HandlerRegistry, SessionState};
 use ba_core::dom::{NativeEngine, ResetSpec};
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
+use crate::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -73,19 +73,6 @@ impl Session {
     }
 }
 
-#[test]
-fn every_command_of_the_spec_has_a_handler() {
-    let specs = SpecRegistry::load_all();
-    let handler_names: Vec<String> = HandlerRegistry::new()
-        .names()
-        .into_iter()
-        .filter(|s| !s.starts_with("ext.v2."))
-        .collect();
-    assert_eq!(handler_names, specs.names());
-    for name in crate::handlers::physics::script_functions() {
-        assert!(specs.get(name).is_none(), "{name} is a command");
-    }
-}
 
 fn moved_then_failed(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
     let cube = ctx

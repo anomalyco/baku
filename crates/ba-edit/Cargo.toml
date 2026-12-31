@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
-ba-supervisor = { path = "../ba-supervisor" }
 hostname = "0.4"
 exr.workspace = true
 wgpu = "30"

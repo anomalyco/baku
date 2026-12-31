@@ -8,7 +8,7 @@ use super::support::i64_param;
 use super::{NativeCommandContext, NativeRegistry};
 use ba_core::dom::NativeEngine;
 use ba_core::schema_oracle;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
 
 fn handle_search(
@@ -550,7 +550,7 @@ mod tests {
     use super::super::testkit::Harness;
     use super::*;
     use ba_core::dom::Kind;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     fn ids(result: &Value) -> Vec<&str> {
         result["items"]

@@ -1,0 +1,270 @@
+namespace ba_spec
+
+// BM25 command search and nearest-name suggestions (crates/ba-spec/src/search.rs).
+
+pub const MAX_HITS: u64 = 8u64
+const NAME_WEIGHT: f64 = 3.0
+const CATEGORY_WEIGHT: f64 = 2.0
+const TEXT_WEIGHT: f64 = 1.0
+const PARAM_WEIGHT: f64 = 0.3
+const PREFIX_FACTOR: f64 = 0.5
+const K1: f64 = 1.2
+const B: f64 = 0.75
+
+pub fn search(registry: SpecRegistry, query: str) -> Vec<CommandSpec> {
+    let trimmed = query.trim()
+    let bare = if trimmed.starts_with("tools.ba.") {
+        trimmed[9..trimmed.len()].clone()
+    } else if trimmed.starts_with("ba.") {
+        trimmed[3..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if registry.get(bare) is .Some(spec) {
+        let out = Vec.with_capacity<CommandSpec>(1u64)
+        out.push(spec)
+        return out
+    }
+    if registry.get_by_mcp_name(bare) is .Some(spec) {
+        let out = Vec.with_capacity<CommandSpec>(1u64)
+        out.push(spec)
+        return out
+    }
+    if registry.script_function(bare) is .Some(spec) {
+        let out = Vec.with_capacity<CommandSpec>(1u64)
+        out.push(spec)
+        return out
+    }
+    let terms = search_words(query)
+    if terms.is_empty() {
+        return Vec.new<CommandSpec>()
+    }
+    let all = registry.all()
+    let aliases = registry.cli_aliases()
+    let specs = Vec.with_capacity<CommandSpec>(all.len() + aliases.len())
+    for i in 0..all.len() {
+        specs.push(all[i].clone())
+    }
+    for i in 0..aliases.len() {
+        specs.push(aliases[i].clone())
+    }
+    let docs = Vec.with_capacity<SearchDoc>(specs.len())
+    for i in 0..specs.len() {
+        docs.push(SearchDoc { spec: specs[i].clone(), fields: search_fields(specs[i]) })
+    }
+    let count = docs.len().to_f64()
+    let average = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    for i in 0..docs.len() {
+        let f = docs[i].fields
+        for slot in 0..4u64 {
+            average[slot] += f[slot].len().to_f64() / count
+        }
+    }
+    let weights = [NAME_WEIGHT, CATEGORY_WEIGHT, TEXT_WEIGHT, PARAM_WEIGHT]
+    let scored = Vec.new<SearchHit>()
+    for di in 0..docs.len() {
+        let fields = docs[di].fields
+        let score = 0.0f64
+        for ti in 0..terms.len() {
+            let term = terms[ti]
+            let containing = 0.0f64
+            for dj in 0..docs.len() {
+                let df = docs[dj].fields
+                let any = false
+                for slot in 0..4u64 {
+                    let field = df[slot]
+                    for wi in 0..field.len() {
+                        if search_matches(term, field[wi]) > 0.0 {
+                            any = true
+                        }
+                    }
+                }
+                if any {
+                    containing += 1.0
+                }
+            }
+            if containing == 0.0 {
+                continue
+            }
+            let idf = std.f64.ln((count - containing + 0.5) / (containing + 0.5) + 1.0)
+            let frequency = 0.0f64
+            for slot in 0..4u64 {
+                let field = fields[slot]
+                let tf = 0.0f64
+                for wi in 0..field.len() {
+                    tf += search_matches(term, field[wi])
+                }
+                if tf > 0.0 {
+                    let avg = if average[slot] > 1.0 { average[slot] } else { 1.0 }
+                    let norm = 1.0 - B + B * field.len().to_f64() / avg
+                    frequency += weights[slot] * tf / norm
+                }
+            }
+            score += idf * frequency / (K1 + frequency)
+        }
+        if score > 0.0 {
+            scored.push(SearchHit { score, spec: docs[di].spec.clone() })
+        }
+    }
+    scored.sort_by { a, b => search_hit_cmp(a, b) }
+    let out = Vec.new<CommandSpec>()
+    for i in 0..scored.len() {
+        if out.len() >= MAX_HITS {
+            break
+        }
+        out.push(scored[i].spec.clone())
+    }
+    out
+}
+
+priv struct SearchDoc {
+    spec: CommandSpec,
+    fields: [Vec<str>; 4],
+}
+
+priv struct SearchHit {
+    score: f64,
+    spec: CommandSpec,
+}
+
+priv fn search_hit_cmp(a: SearchHit, b: SearchHit) -> std.Ordering {
+    if a.score > b.score {
+        return .Less
+    }
+    if a.score < b.score {
+        return .Greater
+    }
+    spec_str_cmp(a.spec.name, b.spec.name)
+}
+
+pub fn nearest(registry: SpecRegistry, query: str) -> Vec<str> {
+    let qwords = search_words(query)
+    let joined = std.text.with_capacity(64u64)
+    for i in 0..qwords.len() {
+        if i > 0u64 {
+            joined.push(" ")
+        }
+        joined.push(qwords[i])
+    }
+    let query_grams = search_trigrams(joined)
+    let all = registry.all()
+    let scored = Vec.with_capacity<NearestHit>(all.len())
+    for i in 0..all.len() {
+        let spec = all[i].clone()
+        let norm = std.text.replace(std.text.replace(spec.name, ".", " "), "_", " ")
+        let text = "${norm} ${spec.category}"
+        let grams = search_trigrams(text)
+        let score = 0u64
+        for qi in 0..query_grams.len() {
+            let gram = query_grams[qi]
+            let found = false
+            for gi in 0..grams.len() {
+                if grams[gi] == gram {
+                    found = true
+                    break
+                }
+            }
+            if found {
+                score += 1u64
+            }
+        }
+        scored.push(NearestHit { score, name: spec.name.clone() })
+    }
+    scored.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            spec_str_cmp(a.name, b.name)
+        }
+    }
+    let out = Vec.new<str>()
+    for i in 0..scored.len() {
+        if out.len() >= 5u64 {
+            break
+        }
+        out.push(scored[i].name.clone())
+    }
+    out
+}
+
+priv struct NearestHit {
+    score: u64,
+    name: str,
+}
+
+priv fn search_matches(term: str, word: str) -> f64 {
+    if term == word {
+        return 1.0
+    }
+    let short: str = if term.len() <= word.len() { term.clone() } else { word.clone() }
+    let long: str = if term.len() <= word.len() { word.clone() } else { term.clone() }
+    if short.len() >= 4u64 && long.starts_with(short) {
+        return PREFIX_FACTOR
+    }
+    0.0
+}
+
+priv fn search_fields(spec: CommandSpec) -> [Vec<str>; 4] {
+    let params = Vec.new<str>()
+    match spec_j_get(spec.params_schema, "properties") {
+        .Some(props) => {
+            if props.is_object() {
+                let keys = spec_j_keys_sorted(props)
+                for i in 0..keys.len() {
+                    let ws = search_words(keys[i])
+                    for j in 0..ws.len() {
+                        params.push(ws[j].clone())
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let text = "${spec.summary} ${spec.description}"
+    [search_words(spec.name), search_words(spec.category), search_words(text), params]
+}
+
+pub fn search_words(text: str) -> Vec<str> {
+    let lower = std.text.lower(text)
+    let out = Vec.new<str>()
+    let cur = std.text.with_capacity(32u64)
+    for c: std.text.Char in lower.chars() {
+        if std.text.is_alphanumeric(c) {
+            cur.push_scalar(c)
+        } else {
+            if cur.len() > 0u64 {
+                out.push(cur.clone())
+                cur = std.text.with_capacity(32u64)
+            }
+        }
+    }
+    if cur.len() > 0u64 {
+        out.push(cur)
+    }
+    out
+}
+
+priv fn search_trigrams(text: str) -> Vec<str> {
+    let grams = Vec.new<str>()
+    let words = std.text.split_whitespace(text)
+    for wi in 0..words.len() {
+        let padded = " ${words[wi]} "
+        let chars = Vec.new<std.text.Char>()
+        for c: std.text.Char in padded.chars() {
+            chars.push(c)
+        }
+        if chars.len() >= 3u64 {
+            for i in 0..(chars.len() - 2u64) {
+                let g = std.text.with_capacity(8u64)
+                g.push_scalar(chars[i])
+                g.push_scalar(chars[i + 1u64])
+                g.push_scalar(chars[i + 2u64])
+                grams.push(g)
+            }
+        }
+    }
+    grams
+}
+

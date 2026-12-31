@@ -8,7 +8,7 @@ namespace ba_cli
 // installed extension guides), `--list`/`-l` (which appends discovered installed
 // extension guides), `--search` (including installed extension guides), `--json`, CLI subcommand help,
 // `ba-spec` command descriptions, `guide.md` core topics, and installed extension
-// guides delegate to `cli_registry(REG_GUIDE, ...)`.
+// guides execute through `exec_guide_registry` in `registry_cmds.blood`.
 
 pub const GUIDE_USAGE_HINT: str = "Run \"ba --help\" for usage, \"ba guide\" for what to use when, or \"ba commands\" for the command list."
 
@@ -86,7 +86,7 @@ priv fn guide_write_text(text: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn guide_print_usage_error(message: str) -> i32 needs { ba_bridge.Bridge } {
+pub fn guide_print_usage_error(message: str) -> i32 needs { std.sys.Stdio } {
     // Matches `registry_cmds::usage`: always passes `pretty = false`.
     cli_print_error("PARSE_ERROR", message, GUIDE_USAGE_HINT, EXIT_USAGE, false)
 }
@@ -148,7 +148,11 @@ pub fn guide_section_text(section: GuideSection) -> str {
     match section {
         .Blood => GUIDE_BLOOD.clone()
         .Run => GUIDE_RUN.clone()
-        .Edit => GUIDE_EDIT.clone()
+        .Edit => {
+            let edit = GUIDE_EDIT.clone()
+            edit.push("\n")
+            edit
+        }
         .Shape => GUIDE_CORE.clone()
         .Materials => GUIDE_MATERIALS.clone()
         .Shaders => GUIDE_SHADERS.clone()
@@ -167,6 +171,7 @@ pub fn guide_section_text(section: GuideSection) -> str {
             out.push(GUIDE_RUN)
             out.push("\n")
             out.push(GUIDE_EDIT)
+            out.push("\n")
             out.push("\n")
             out.push(GUIDE_CORE)
             out.push("\n")
@@ -267,19 +272,8 @@ pub fn parse_guide_args(args: Vec<str>) -> Result<GuideRoute, str> {
 }
 
 /// Execute `ba guide [args...]` and return the process exit status.
-pub fn exec_guide(g: Globals, args: Vec<str>) -> i32 needs { ba_bridge.Bridge, std.sys.Stdio } {
-    match parse_guide_args(args) {
-        .Ok(.Section(sec)) => {
-            guide_write_text(guide_section_text(sec))
-            EXIT_OK
-        }
-        .Ok(.Full) | .Ok(.List) | .Ok(.Search) | .Ok(.Registry) => {
-            cli_registry(
-                ba_bridge.REG_GUIDE,
-                globals_to_bsl(g),
-                ba_bridge.encode_bsl(args),
-            )
-        }
-        .Err(msg) => guide_print_usage_error(msg)
-    }
+pub fn exec_guide(g: Globals, args: Vec<str>) -> i32
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads }
+{
+    exec_guide_registry(g, args)
 }

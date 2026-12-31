@@ -1,0 +1,59 @@
+namespace ba_spec
+
+// session.reset parameters and reply (crates/ba-spec/src/reset.rs).
+
+pub const RESET_ENGINE: str = "BLENDER_EEVEE"
+const RESET_PERCENTAGE: i32 = 100
+
+pub struct ResetSpec {
+    pub width: i32,
+    pub height: i32,
+    pub samples: i32,
+    pub fps: i32,
+    pub clear_snapshots: bool,
+}
+
+pub fn ResetSpec.default() -> ResetSpec {
+    ResetSpec { width: 1920i32, height: 1080i32, samples: 16i32, fps: 24i32, clear_snapshots: false }
+}
+
+priv fn reset_int(params: std.json.Value, key: str, fallback: i32) -> i32 {
+    match spec_j_get(params, key) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n.to_i32(),
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+pub fn ResetSpec.from_params(params: std.json.Value) -> ResetSpec {
+    let defaults = ResetSpec.default()
+    let clear = match spec_j_get(params, "clear_snapshots") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => defaults.clear_snapshots,
+        },
+        .None => defaults.clear_snapshots,
+    }
+    ResetSpec {
+        width: reset_int(params, "width", defaults.width),
+        height: reset_int(params, "height", defaults.height),
+        samples: reset_int(params, "samples", defaults.samples),
+        fps: reset_int(params, "fps", defaults.fps),
+        clear_snapshots: clear,
+    }
+}
+
+pub fn ResetSpec.result(s: ResetSpec) -> std.json.Value {
+    let res = Vec.with_capacity<std.json.Value>(3u64)
+    res.push(std.json.Value.from_i64(s.width.to_i64()))
+    res.push(std.json.Value.from_i64(s.height.to_i64()))
+    res.push(std.json.Value.from_i64(RESET_PERCENTAGE.to_i64()))
+    let o = std.json.object()
+    o.push("engine", .Str { value: RESET_ENGINE })
+    o.push("fps", std.json.Value.from_i64(s.fps.to_i64()))
+    o.push("object_count", std.json.Value.from_i64(0i64))
+    o.push("resolution", spec_j_list(move res))
+    o.finish()
+}

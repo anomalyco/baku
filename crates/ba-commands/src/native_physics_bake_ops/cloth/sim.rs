@@ -9,7 +9,7 @@ use super::{colliders::Colliders, point_cache};
 use ba_blend::mesh::cache::PointCacheKind;
 use ba_cloth_gpu::{Face, Point};
 use ba_core::dom::{Handle, NativeEngine};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use glam::{Mat4, Vec3};
 use serde_json::{Map, Value, json};
 use std::time::Instant;

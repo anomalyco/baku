@@ -7,9 +7,7 @@ description = "Out-of-process fault and recovery checks for Baku render farms"
 
 [dependencies]
 anyhow.workspace = true
-ba-protocol = { path = "../ba-protocol", features = ["farm"] }
-ba-supervisor = { path = "../ba-supervisor", features = ["farm"] }
-ba-ui-rpc = { path = "../ba-ui-rpc" }
+blake3.workspace = true
 ctrlc = { version = "3", features = ["termination"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde.workspace = true
@@ -21,3 +19,6 @@ ureq = { version = "3", features = ["json"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1.2.1"

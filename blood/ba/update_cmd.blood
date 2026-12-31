@@ -1,0 +1,782 @@
+namespace ba_cli
+
+// Pure-Blood port of "ba update": option parsing, receipt detection, signed
+// release resolution, staged install, farm upgrade receipt and changelog notes.
+
+pub struct UpdOptions {
+    pub prefix: str,
+    pub bin: str,
+    pub channel: str,
+    pub check: bool,
+    pub force: bool,
+    pub notes: bool,
+}
+
+priv fn upd_parent(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+}
+
+priv fn upd_base_name(path: str) -> str {
+    match std.path.file_name_view(path) {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+}
+
+priv fn upd_env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    let got = std.sys.Env.var_non_empty(name)
+    match got {
+        .Some(v) => {
+            if v.len() == 0u64 { return .None }
+            .Some(v)
+        }
+        .None => .None
+    }
+}
+
+priv fn upd_canonical(path: str) -> Option<str> needs { std.sys.Fs } {
+    let got: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(path)
+    match got {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn upd_file_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let got: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match got {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn upd_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let got: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match got {
+        .Ok(v) => v
+        .Err(e) => {
+            if e.kind is .NotFound {
+                false
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub fn upd_receipt(prefix: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    let file = std.path.join(prefix.clone(), "install.json")
+    if !upd_file_exists(file.clone()) {
+        return .Ok(.None)
+    }
+    let data_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(file.clone())
+    let data = match data_res {
+        .Ok(d) => d
+        .Err(e) => { return .Err("${e}") }
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(data.view_of())
+    let value = match parsed {
+        .Ok(v) => v
+        .Err(_) => { return .Err("Invalid ${file}") }
+    }
+    let app = upd_json_str(value.clone(), "app")
+    let artifact = upd_json_str(value.clone(), "artifact")
+    let method = upd_json_str(value.clone(), "method")
+    let ok = match app { .Some(s) => s == "baku", .None => false }
+        && match artifact { .Some(s) => s == "cli", .None => false }
+        && match method { .Some(s) => s == "direct", .None => false }
+    if !ok {
+        return .Err("Not a direct Baku CLI installation: ${prefix}")
+    }
+    .Ok(.Some(value))
+}
+
+priv fn upd_json_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(view) => match view.as_str() {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn upd_installed_prefix() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let raw_res: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    let raw = match raw_res {
+        .Ok(p) => p
+        .Err(_) => { return .None }
+    }
+    let exe = match upd_canonical(raw) {
+        .Some(p) => p
+        .None => { return .None }
+    }
+    let bin = upd_parent(exe)
+    if bin.len() == 0u64 { return .None }
+    let ver = upd_parent(bin.clone())
+    if ver.len() == 0u64 { return .None }
+    let versions = upd_parent(ver.clone())
+    if versions.len() == 0u64 { return .None }
+    let prefix = upd_parent(versions.clone())
+    if prefix.len() == 0u64 { return .None }
+    if upd_base_name(versions.clone()) != "versions" {
+        return .None
+    }
+    let receipt = std.path.join(prefix.clone(), "install.json")
+    if !upd_file_is_file(receipt) {
+        return .None
+    }
+    .Some(prefix)
+}
+
+priv fn upd_default_prefix() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match upd_installed_prefix() {
+        .Some(dir) => { return .Ok(dir) }
+        .None => {}
+    }
+    if std.os.windows() {
+        let data = match upd_env_nonempty("LOCALAPPDATA") {
+            .Some(d) => d
+            .None => { return .Err("Set BAKU_PREFIX or LOCALAPPDATA") }
+        }
+        return .Ok(std.path.join(data, "baku"))
+    }
+    let data = match upd_env_nonempty("XDG_DATA_HOME") {
+        .Some(d) => d
+        .None => match ba_protocol.home_dir() {
+            .Some(h) => std.path.join(h, ".local/share")
+            .None => { return .Err("Set BAKU_PREFIX or HOME") }
+        }
+    }
+    .Ok(std.path.join(data, "baku"))
+}
+
+priv fn upd_abs_path(p: str) -> Result<str, str> needs { std.sys.Fs } {
+    if ba_protocol.is_absolute_path(p.clone()) {
+        return .Ok(std.path.normalize(p))
+    }
+    let cwd_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(".")
+    let cwd = match cwd_res {
+        .Ok(c) => c
+        .Err(e) => { return .Err("${e}") }
+    }
+    .Ok(std.path.normalize(std.path.join(cwd, p)))
+}
+
+pub fn upd_options_parse(args: Vec<str>) -> Result<UpdOptions, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let check = false
+    let force = false
+    let notes = false
+    let channel_opt: Option<str> = .None
+    let prefix_opt: Option<str> = .None
+    let bin_opt: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        let eq_pos: i64 = -1i64
+        let j: u64 = 0u64
+        while j < arg.len() {
+            if arg.byte(j) == 61u8 {
+                eq_pos = j.to_i64()
+                break
+            }
+            j = j + 1u64
+        }
+        let flag = if eq_pos >= 0i64 { arg[0u64..eq_pos.to_u64()].clone() } else { arg.clone() }
+        let inline: Option<str> = if eq_pos >= 0i64 { .Some(arg[eq_pos.to_u64() + 1u64..arg.len()].clone()) } else { .None }
+        if flag == "--json" && inline is .None {
+            i = i + 1u64
+            continue
+        }
+        if flag == "--notes" && inline is .None {
+            notes = true
+            i = i + 1u64
+            continue
+        }
+        if flag == "--check" && inline is .None {
+            check = true
+            i = i + 1u64
+            continue
+        }
+        if flag == "--force" && inline is .None {
+            force = true
+            i = i + 1u64
+            continue
+        }
+        if flag != "--channel" && flag != "--prefix" && flag != "--install-dir" {
+            return .Err("Unknown update option: ${arg}")
+        }
+        let raw_val: Option<str> = match inline {
+            .Some(v) => .Some(v)
+            .None => {
+                if i + 1u64 < args.len() {
+                    i = i + 1u64
+                    .Some(args[i].clone())
+                } else {
+                    .None
+                }
+            }
+        }
+        let value = match raw_val {
+            .Some(v) => {
+                if v.len() == 0u64 || std.text.starts_with(v.clone(), "--") {
+                    return .Err("${flag} needs a value")
+                }
+                v
+            }
+            .None => { return .Err("${flag} needs a value") }
+        }
+        if flag == "--channel" {
+            if channel_opt is .Some(_) {
+                return .Err("Repeated --channel")
+            }
+            channel_opt = .Some(value)
+        } else if flag == "--prefix" {
+            if prefix_opt is .Some(_) {
+                return .Err("Repeated --prefix")
+            }
+            prefix_opt = .Some(value)
+        } else {
+            if bin_opt is .Some(_) {
+                return .Err("Repeated --install-dir")
+            }
+            bin_opt = .Some(value)
+        }
+        i = i + 1u64
+    }
+    if check && force {
+        return .Err("Use either --check or --force")
+    }
+    let prefix_raw = match prefix_opt {
+        .Some(p) => ba_protocol.expand_home(p)
+        .None => match upd_env_nonempty("BAKU_PREFIX") {
+            .Some(p) => ba_protocol.expand_home(p)
+            .None => upd_default_prefix()?
+        }
+    }
+    let prefix = upd_abs_path(prefix_raw)?
+    match std.path.parent_view(prefix.clone()) {
+        .Some(_) => {}
+        .None => { return .Err("Cannot install at a filesystem root") }
+    }
+    if upd_parent(prefix.clone()).len() == 0u64 {
+        return .Err("Cannot install at a filesystem root")
+    }
+    let receipt = upd_receipt(prefix.clone())?
+    let bin_raw = match bin_opt {
+        .Some(b) => ba_protocol.expand_home(b)
+        .None => match upd_env_nonempty("BAKU_INSTALL") {
+            .Some(b) => ba_protocol.expand_home(b)
+            .None => match receipt {
+                .Some(rv) => match upd_json_str(rv.clone(), "install_dir") {
+                    .Some(b) => b
+                    .None => {
+                        if std.os.windows() {
+                            std.path.join(prefix.clone(), "bin")
+                        } else {
+                            match ba_protocol.home_dir() {
+                                .Some(h) => std.path.join(h, ".local/bin")
+                                .None => { return .Err("Set BAKU_INSTALL or HOME") }
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    if std.os.windows() {
+                        std.path.join(prefix.clone(), "bin")
+                    } else {
+                        match ba_protocol.home_dir() {
+                            .Some(h) => std.path.join(h, ".local/bin")
+                            .None => { return .Err("Set BAKU_INSTALL or HOME") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let bin = upd_abs_path(bin_raw)?
+    let forbidden = ["versions", "current", "skills"]
+    for dir in forbidden {
+        if updi_path_within(bin.clone(), std.path.join(prefix.clone(), dir.clone())) {
+            return .Err("The command directory must be outside current, versions and skills")
+        }
+    }
+    let channel_rcv: Option<str> = match receipt {
+        .Some(rv) => upd_json_str(rv, "channel")
+        .None => .None
+    }
+    let channel = match channel_opt {
+        .Some(c) => c
+        .None => match upd_env_nonempty("BAKU_CHANNEL") {
+            .Some(c) => c
+            .None => match channel_rcv {
+                .Some(c) => c
+                .None => "stable".clone()
+            }
+        }
+    }
+    if channel != "stable" && channel != "dev" {
+        return .Err("Channel must be stable or dev")
+    }
+    .Ok(UpdOptions {
+        prefix: prefix,
+        bin: bin,
+        channel: channel,
+        check: check,
+        force: force,
+        notes: notes,
+    })
+}
+
+// ---------------- changelog notes ----------------
+
+priv fn upd_strip_v(raw: str) -> str {
+    if raw.len() > 0u64 && raw.byte(0u64) == 118u8 {
+        return raw[1u64..raw.len()].clone()
+    }
+    raw.clone()
+}
+
+priv fn upd_parse_semver(raw: str) -> Option<semver.Version> {
+    let parsed: Result<semver.Version, u8> = try {
+        let v = semver.Version.parse(upd_strip_v(raw))?
+        Result.Ok(move v)
+    } catch {
+        semver.Error { .. } => Result.Err(0u8)
+    }
+    match parsed {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn upd_semver_gt(a: semver.Version, b: semver.Version) -> bool {
+    semver.Version.cmp_precedence(a, b) is .Greater
+}
+
+priv fn upd_parse_notes_json(bytes: [u8]) -> Option<Vec<(str, str)>> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
+    let v = match parsed {
+        .Ok(val) => val
+        .Err(_) => { return .None }
+    }
+    if !v.is_object() {
+        return .None
+    }
+    let entries_opt = v.get_view("entries")
+    let items = match entries_opt {
+        .Some(ev) => match ev {
+            .List { items } => items
+            _ => { return .None }
+        }
+        .None => { return .None }
+    }
+    let out = Vec.new<(str, str)>()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i]
+        if !item.is_object() {
+            return .None
+        }
+        let ver = match upd_json_str(item.clone(), "version") {
+            .Some(s) => s
+            .None => { return .None }
+        }
+        let md = match upd_json_str(item.clone(), "markdown") {
+            .Some(s) => s
+            .None => { return .None }
+        }
+        out.push((move ver, move md))
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn upd_proc_ok(e: std.sys.Exit) -> bool {
+    match e {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+pub fn upd_release_notes(cli: str, previous: Option<str>, installed: str) -> Vec<(str, str)>
+    needs { std.sys.Process, ba_bridge.Bridge } {
+    let previous_var = match previous {
+        .Some(p) => match upd_parse_semver(p) {
+            .Some(v) => v
+            .None => { return Vec.new<(str, str)>() }
+        }
+        .None => { return Vec.new<(str, str)>() }
+    }
+    let upper = match upd_parse_semver(installed.clone()) {
+        .Some(v) => v
+        .None => { return Vec.new<(str, str)>() }
+    }
+    if semver.Version.to_str(upper.clone()) == semver.Version.to_str(previous_var.clone()) {
+        return Vec.new<(str, str)>()
+    }
+    let from_cli: Option<Vec<(str, str)>> = .None
+    let cmd = std.sys.command(cli.clone())
+    std.sys.arg(mut cmd, "changelog")
+    std.sys.arg(mut cmd, "--since")
+    std.sys.arg(mut cmd, semver.Version.to_str(previous_var.clone()))
+    std.sys.arg(mut cmd, "--json")
+    let out_res: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, 67108864u64)
+    match out_res {
+        .Ok(out) => {
+            if upd_proc_ok(out.status) {
+                from_cli = upd_parse_notes_json(out.stdout.view_of())
+            }
+        }
+        .Err(_) => {}
+    }
+    let candidates = match from_cli {
+        .Some(v) => v
+        .None => changelog_between(semver.Version.to_str(previous_var.clone()), installed.clone())
+    }
+    let out = Vec.new<(str, str)>()
+    let dev = std.text.starts_with(installed.clone(), "0.0.0-dev-")
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let ver_opt = upd_parse_semver(candidates[i].0.clone())
+        if ver_opt is .Some(v) {
+            let vv = ver_opt ?? return out
+            if upd_semver_gt(vv.clone(), previous_var.clone()) && (dev || !upd_semver_gt(vv.clone(), upper.clone())) {
+                out.push((candidates[i].0.clone(), candidates[i].1.clone()))
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn upd_add_notes(mut receipt: std.json.Value, entries: Vec<(str, str)>, notes: bool) {
+    let versions = ba_protocol.json_empty_arr()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        ba_protocol.json_arr_push(mut versions, .Str { value: entries[i].0.clone() })
+        i = i + 1u64
+    }
+    ba_protocol.json_obj_set(mut receipt, "new_versions", versions)
+    let prev_opt: Option<str> = match receipt.get_view("previous") {
+        .Some(pv) => match pv.as_str() {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    match prev_opt {
+        .Some(prev) => {
+            if entries.len() > 0u64 {
+                ba_protocol.json_obj_set(mut receipt, "changelog_cmd", .Str { value: "ba changelog --since ${prev}" })
+            }
+        }
+        .None => {}
+    }
+    if notes {
+        let arr = ba_protocol.json_empty_arr()
+        let k: u64 = 0u64
+        while k < entries.len() {
+            let o = std.json.object()
+            o.push("version", .Str { value: entries[k].0.clone() })
+            o.push("markdown", .Str { value: entries[k].1.clone() })
+            ba_protocol.json_arr_push(mut arr, o.finish())
+            k = k + 1u64
+        }
+        ba_protocol.json_obj_set(mut receipt, "changelog", arr)
+    }
+}
+
+// ---------------- farm upgrade acknowledgement ----------------
+
+priv fn upd_farm_prefix(exe: str) -> Option<str> {
+    let daemon_name = if std.os.windows() { "ba-daemon.exe" } else { "ba-daemon" }
+    if upd_base_name(exe.clone()) != daemon_name {
+        return .None
+    }
+    let bin = upd_parent(exe)
+    if bin.len() == 0u64 || upd_base_name(bin.clone()) != "bin" {
+        return .None
+    }
+    let ver = upd_parent(bin)
+    if ver.len() == 0u64 {
+        return .None
+    }
+    let versions = upd_parent(ver)
+    if versions.len() == 0u64 || upd_base_name(versions.clone()) != "versions" {
+        return .None
+    }
+    let root = upd_parent(versions)
+    if root.len() == 0u64 {
+        return .None
+    }
+    .Some(root)
+}
+
+priv fn upd_read_broker_ready(runtime: str) -> Option<(str, bool)>
+    needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(runtime, "farm"), "broker-ready.json")
+    let data_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let data = match data_res {
+        .Ok(d) => d
+        .Err(_) => { return .None }
+    }
+    let slice_len = if data.len() > 65536u64 { 65536u64 } else { data.len() }
+    let slice = data[0u64..slice_len].to_vec()
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(slice)
+    let v = match parsed {
+        .Ok(val) => val
+        .Err(_) => { return .None }
+    }
+    if !v.is_object() {
+        return .None
+    }
+    let exe = match upd_json_str(v.clone(), "exe") {
+        .Some(s) => s
+        .None => { return .None }
+    }
+    let draining = match v.get_view("draining") {
+        .Some(dv) => match dv.as_bool() {
+            .Some(b) => b
+            .None => { return .None }
+        }
+        .None => { return .None }
+    }
+    .Some((exe, draining))
+}
+
+priv fn upd_broker_live(runtime: str) -> bool needs { std.sys.Fs, ba_supervisor.SupOs } {
+    let lock = std.path.join(std.path.join(runtime, "farm"), "broker.lock")
+    if !ba_supervisor.sos_lstat(lock.clone()).exists {
+        return false
+    }
+    let res = ba_supervisor.file_lock_try(lock)
+    match res {
+        .Ok(.Some(held)) => {
+            ba_supervisor.file_lock_release(move held)
+            false
+        }
+        .Ok(.None) => true
+        .Err(_) => false
+    }
+}
+
+priv fn upd_farm_wait(runtime: str, install_root: str, old_exe: str) -> Result<bool, str>
+    needs { std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
+    let root = match upd_canonical(install_root) {
+        .Some(p) => p
+        .None => { return .Err("installation unavailable") }
+    }
+    let old_root = match upd_farm_prefix(old_exe.clone()) {
+        .Some(p) => p
+        .None => { return .Ok(false) }
+    }
+    if old_root != root {
+        return .Ok(false)
+    }
+    let daemon_name = if std.os.windows() { "ba-daemon.exe" } else { "ba-daemon" }
+    let current = std.path.join(std.path.join(std.path.join(root.clone(), "current"), "bin"), daemon_name)
+    let target = match upd_canonical(current) {
+        .Some(p) => p
+        .None => { return .Err("daemon unavailable") }
+    }
+    if target == old_exe {
+        return .Ok(false)
+    }
+    let start = std.sys.Clock.now() / 1000000u64
+    loop {
+        let now = std.sys.Clock.now() / 1000000u64
+        let elapsed = if now >= start { now - start } else { 0u64 }
+        if elapsed >= 12000u64 {
+            break
+        }
+        match upd_read_broker_ready(runtime.clone()) {
+            .Some(status) => {
+                let status_exe = status.0
+                let draining = status.1
+                if status_exe == target && upd_broker_live(runtime.clone()) {
+                    return .Ok(true)
+                }
+                if status_exe == old_exe && draining {
+                    return .Err("draining active render")
+                }
+            }
+            .None => {}
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    .Err("waiting for farm restart")
+}
+
+priv fn upd_build_version() -> str needs { ba_bridge.Bridge } {
+    let raw = ba_bridge.rt_static_data(6u8)
+    let items = ba_bridge.decode_bsl(raw)
+    if items.is_empty() {
+        return "0.0.0".clone()
+    }
+    items[0].clone()
+}
+
+// ---------------- execution ----------------
+
+priv fn upd_execute(g: Globals, opts: UpdOptions) -> Result<std.json.Value, str>
+    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env, std.sys.Process,
+        std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.sys.TlsRoots, ba_supervisor.SupOs, tls.Tls } {
+    let ip = upd_installed_prefix()
+    let receipt_prefix = match ip {
+        .Some(p) => p
+        .None => opts.prefix.clone()
+    }
+    let installed_val: Option<std.json.Value> = match upd_receipt(receipt_prefix) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+    let running_channel_opt: Option<str> = .None
+    match installed_val {
+        .Some(rv) => {
+            match upd_json_str(rv, "channel") {
+                .Some(c) => {
+                    if c == "stable" || c == "dev" {
+                        running_channel_opt = .Some(c)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let running_channel = match running_channel_opt {
+        .Some(c) => c
+        .None => opts.channel.clone()
+    }
+    let http = updr_http_new(running_channel, upd_build_version())
+    let latest = updr_resolve(opts.channel.clone(), http)?
+    let latest_version = latest.version.clone()
+    let latest_platform = latest.platform.clone()
+    let current = updi_current(opts.prefix.clone())?
+    let current_version: Option<str> = .None
+    match current {
+        .Some(c) => { current_version = .Some(c) }
+        .None => {}
+    }
+    let required = match current_version {
+        .Some(c) => c != latest_version.clone(),
+        .None => true
+    }
+    let install = !opts.check && (required || opts.force)
+    let notes_entries = Vec.new<(str, str)>()
+    let farm_restarted = false
+    let farm_deferred: Option<str> = .None
+    if install {
+        let runtime = ba_supervisor.resolve_runtime_root(if g.runtime_dir.len() > 0u64 { .Some(g.runtime_dir.clone()) } else { .None })
+        let watch_res = ba_supervisor.farm_upgrade_watch(runtime.clone())
+        let watch_failed = false
+        let broker_opt: Option<(str, bool)> = .None
+        match watch_res {
+            .Ok(.Some(b)) => { broker_opt = .Some(b) }
+            .Ok(.None) => {}
+            .Err(_) => { watch_failed = true }
+        }
+        let apply_opts = UpdOptions {
+            prefix: opts.prefix.clone(),
+            bin: opts.bin.clone(),
+            channel: opts.channel.clone(),
+            check: opts.check,
+            force: opts.force,
+            notes: opts.notes,
+        }
+        notes_entries = updi_apply(apply_opts, latest, http, current_version.clone())?
+        if watch_failed {
+            farm_deferred = .Some("unconfirmed broker; restart legacy farm manually when idle")
+        } else {
+            match broker_opt {
+                .Some(broker) => {
+                    let wait_res = upd_farm_wait(runtime.clone(), opts.prefix.clone(), broker.0)
+                    match wait_res {
+                        .Ok(true) => { farm_restarted = true }
+                        .Ok(false) => {}
+                        .Err(reason) => { farm_deferred = .Some(reason.clone()) }
+                    }
+                }
+                .None => {}
+            }
+        }
+    } else if !opts.check {
+        updi_cleanup(opts.prefix.clone())?
+        match upd_receipt(opts.prefix.clone())? {
+            .Some(_) => {
+                let skill = std.path.join(std.path.join(std.path.join(std.path.join(opts.prefix.clone(), "current"), "skills"), "baku"), "SKILL.md")
+                if ba_supervisor.sos_stat(skill).is_file {
+                    updi_skills_link(opts.prefix.clone())?
+                }
+            }
+            .None => {}
+        }
+    }
+    let root = std.json.object()
+    root.push("channel", .Str { value: opts.channel.clone() })
+    root.push("platform", .Str { value: latest_platform.clone() })
+    match current_version {
+        .Some(c) => root.push("previous", .Str { value: c.clone() })
+        .None => root.push("previous", .Null)
+    }
+    if install {
+        root.push("installed", .Str { value: latest_version.clone() })
+    } else {
+        match current_version {
+            .Some(c) => root.push("installed", .Str { value: c.clone() })
+            .None => root.push("installed", .Null)
+        }
+    }
+    root.push("latest", .Str { value: latest_version.clone() })
+    root.push("signature_verified", .Bool { value: true })
+    root.push("update_available", .Bool { value: required && !install })
+    root.push("updated", .Bool { value: install })
+    root.push("prefix", .Str { value: opts.prefix.clone() })
+    root.push("install_dir", .Str { value: opts.bin.clone() })
+    let result = root.finish()
+    if install {
+        if farm_restarted {
+            ba_protocol.json_obj_set(mut result, "farm_restarted", .Bool { value: true })
+        } else {
+            ba_protocol.json_obj_set(mut result, "farm_restarted", .Bool { value: false })
+        }
+        match farm_deferred {
+            .Some(reason) => { ba_protocol.json_obj_set(mut result, "farm_deferred", .Str { value: reason }) }
+            .None => {}
+        }
+        upd_add_notes(mut result, notes_entries, opts.notes)
+        return .Ok(result)
+    }
+    .Ok(result)
+}
+
+pub fn exec_update(g: Globals, args: Vec<str>) -> i32
+    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process,
+        std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.sys.TlsRoots, ba_supervisor.SupOs, tls.Tls } {
+    let opts_res = upd_options_parse(args)
+    let opts = match opts_res {
+        .Ok(o) => o
+        .Err(msg) => {
+            let err = cli_err_hint("VALIDATION_ERROR", msg, "Run ba update --help.")
+            return cli_print_err(err, g.pretty)
+        }
+    }
+    let exec_res = upd_execute(g, opts)
+    match exec_res {
+        .Ok(value) => {
+            cli_print_json(value, g.pretty)
+            0
+        }
+        .Err(msg) => {
+            let err = cli_err_internal("Update failed: ${msg}")
+            cli_print_err(err, g.pretty)
+        }
+    }
+}

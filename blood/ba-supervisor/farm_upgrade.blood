@@ -1,0 +1,305 @@
+namespace ba_supervisor
+
+// Managed-install restart/readiness acknowledgements for the farm broker:
+// broker-ready.json plus broker.lock liveness, 12 s wait with 50 ms poll.
+// Port of crates/ba-supervisor/src/farm/upgrade.rs.
+
+priv const fupg_READY_FILE: str = "broker-ready.json"
+priv const fupg_WAIT_MS: u64 = 12000u64
+priv const fupg_POLL_MS: u64 = 50u64
+priv const fupg_MAX_READY_BYTES: u64 = 65536u64
+
+priv struct FupgBroker {
+    exe: str
+    draining: bool
+}
+
+priv fn fupg_daemon_name() -> str {
+    if std.os.windows() {
+        return "ba-daemon.exe"
+    }
+    "ba-daemon"
+}
+
+priv fn fupg_parent(path: str) -> Option<str> {
+    match std.path.parent_view(path.clone()) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None
+    }
+}
+
+priv fn fupg_file_name(path: str) -> Option<str> {
+    match std.path.file_name_view(path.clone()) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None
+    }
+}
+
+priv fn fupg_prefix(exe: str) -> Option<str> {
+    let bin = match fupg_parent(exe.clone()) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let ver = match fupg_parent(bin.clone()) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let versions = match fupg_parent(ver) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let name = match fupg_file_name(exe) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let bin_name = match fupg_file_name(bin) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let versions_name = match fupg_file_name(versions.clone()) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if name != fupg_daemon_name() || bin_name != "bin" || versions_name != "versions" {
+        return .None
+    }
+    fupg_parent(versions)
+}
+
+priv fn fupg_current(root: str) -> str {
+    std.path.join(std.path.join(std.path.join(root, "current"), "bin"), fupg_daemon_name())
+}
+
+pub fn fupg_service_path(exe: str) -> Option<str> needs { SupOs, std.sys.Fs, std.sys.Env } {
+    let root = match fupg_prefix(exe.clone()) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let path = fupg_current(root.clone())
+    if !sos_stat(std.path.join(root, "install.json")).is_file {
+        return .None
+    }
+    match fsvc_trusted_exe(path.clone()) {
+        .Ok(checked) => {
+            if checked == exe {
+                .Some(path)
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn fupg_running() -> Result<FupgBroker, str> needs { std.sys.Process, std.sys.Fs } {
+    let raw: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    let raw_path = match raw {
+        .Ok(p) => p,
+        .Err(e) => { return .Err("${e}") }
+    }
+    let canonical: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(raw_path)
+    let exe = match canonical {
+        .Ok(p) => p,
+        .Err(e) => { return .Err("${e}") }
+    }
+    .Ok(FupgBroker { exe: exe, draining: false })
+}
+
+priv fn fupg_replacement(broker: FupgBroker) -> Option<str> needs { SupOs, std.sys.Fs, std.sys.Env } {
+    let root = match fupg_prefix(broker.exe.clone()) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let tres: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(fupg_current(root.clone()))
+    let target = match tres {
+        .Ok(p) => p,
+        .Err(_) => { return .None }
+    }
+    if target == broker.exe {
+        return .None
+    }
+    let target_root = match fupg_prefix(target.clone()) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if target_root != root {
+        return .None
+    }
+    if !sos_stat(std.path.join(root, "install.json")).is_file {
+        return .None
+    }
+    let trusted = match fsvc_trusted_exe(target.clone()) {
+        .Ok(p) => p,
+        .Err(_) => { return .None }
+    }
+    let cres: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(trusted)
+    let checked = match cres {
+        .Ok(p) => p,
+        .Err(_) => { return .None }
+    }
+    if checked == target {
+        .Some(target)
+    } else {
+        .None
+    }
+}
+
+priv fn fupg_broker_encode(broker: FupgBroker) -> Vec<u8> {
+    let o = std.json.object()
+    o.push("exe", .Str { value: broker.exe.clone() })
+    o.push("draining", .Bool { value: broker.draining })
+    std.bytes.of_str(std.json.Value.encode(o.finish()))
+}
+
+priv fn fupg_broker_publish(broker: FupgBroker, runtime: str, draining: bool) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let ready = FupgBroker { exe: broker.exe.clone(), draining: draining }
+    let path = std.path.join(std.path.join(runtime, "farm"), fupg_READY_FILE)
+    write_atomic(path, fupg_broker_encode(ready))
+}
+
+priv fn fupg_try_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let got: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path.clone())
+    match got {
+        .Ok(v) => .Ok(v),
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(false)
+            }
+            .Err("${e}")
+        }
+    }
+}
+
+priv fn fupg_live(runtime: str) -> Result<bool, str> needs { SupOs, std.sys.Fs } {
+    let lock = std.path.join(std.path.join(runtime, "farm"), "broker.lock")
+    if !fupg_try_exists(lock.clone())? {
+        return .Ok(false)
+    }
+    match file_lock_try(lock)? {
+        .Some(held) => {
+            file_lock_release(move held)
+            .Ok(false)
+        }
+        .None => .Ok(true)
+    }
+}
+
+priv fn fupg_read(runtime: str) -> Result<FupgBroker, str> needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(runtime, "farm"), fupg_READY_FILE)
+    let got: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+    let bytes = match got {
+        .Ok(b) => b,
+        .Err(e) => { return .Err("${e}") }
+    }
+    let truncated = if bytes.len() > fupg_MAX_READY_BYTES {
+        bytes[0u64..fupg_MAX_READY_BYTES].to_vec()
+    } else {
+        bytes
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(truncated)
+    let v = match parsed {
+        .Ok(val) => val,
+        .Err(_) => { return .Err("invalid broker ready record") }
+    }
+    if !v.is_object() {
+        return .Err("invalid broker ready record")
+    }
+    let exe = match v.get_view("exe") {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => { return .Err("missing field `exe`") }
+        },
+        .None => { return .Err("missing field `exe`") }
+    }
+    let draining = match v.get_view("draining") {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => b,
+            .None => { return .Err("missing field `draining`") }
+        },
+        .None => { return .Err("missing field `draining`") }
+    }
+    .Ok(FupgBroker { exe: exe, draining: draining })
+}
+
+pub fn farm_upgrade_check() -> Result<Option<str>, str> needs { SupOs, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let broker = fupg_running()?
+    .Ok(fupg_replacement(broker))
+}
+
+pub fn farm_upgrade_publish(root: str, draining: bool) -> Result<(), str> needs { SupOs, std.sys.Process, std.sys.Fs } {
+    let broker = fupg_running()?
+    fupg_broker_publish(broker, root, draining)
+}
+
+pub fn farm_upgrade_watch(root: str) -> Result<Option<(str, bool)>, str> needs { SupOs, std.sys.Fs } {
+    if fupg_live(root.clone())? {
+        let broker = fupg_read(root)?
+        return .Ok(.Some((broker.exe, broker.draining)))
+    }
+    .Ok(.None)
+}
+
+priv fn fupg_wait_for_update(broker: FupgBroker, runtime: str, install: str) -> Result<bool, str> needs { SupOs, std.sys.Fs, std.sys.Env } {
+    let root: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(install.clone())
+    let install_root = match root {
+        .Ok(v) => v,
+        .Err(_) => { return .Err("installation unavailable") }
+    }
+    let broker_root = fupg_prefix(broker.exe.clone())
+    if broker_root is .None {
+        return .Ok(false)
+    }
+    let root_text: str = broker_root ?? ""
+    if root_text != install_root {
+        return .Ok(false)
+    }
+    let target: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(fupg_current(install_root))
+    let current_target = match target {
+        .Ok(v) => v,
+        .Err(_) => { return .Err("daemon unavailable") }
+    }
+    if current_target == broker.exe {
+        return .Ok(false)
+    }
+    let start = sos_mono_ms()
+    loop {
+        let now = sos_mono_ms()
+        let elapsed = if now >= start { now - start } else { 0u64 }
+        if elapsed >= fupg_WAIT_MS {
+            break
+        }
+        match fupg_read(runtime.clone()) {
+            .Ok(status) => {
+                if status.exe == current_target {
+                    let live_now = match fupg_live(runtime.clone()) {
+                        .Ok(v) => v,
+                        .Err(_) => false
+                    }
+                    if live_now {
+                        return .Ok(true)
+                    }
+                }
+                if status.exe == broker.exe && status.draining {
+                    return .Err("draining active render")
+                }
+            }
+            .Err(_) => {}
+        }
+        sos_sleep_ms(fupg_POLL_MS)
+    }
+    .Err("waiting for farm restart")
+}
+
+pub fn farm_upgrade_wait(root: str, install_root: str) -> Result<u8, str> needs { SupOs, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let broker = fupg_running()?
+    match fupg_wait_for_update(broker, root, install_root) {
+        .Ok(true) => .Ok(0u8),
+        .Ok(false) => .Ok(1u8),
+        .Err(e) => {
+            if e == "draining active render" {
+                return .Ok(2u8)
+            }
+            .Ok(3u8)
+        }
+    }
+}

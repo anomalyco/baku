@@ -1,7 +1,7 @@
 //! Sample evaluated camera transforms and optics via `NativeEngine`.
 use super::{Pose, View, failed};
 use ba_core::dom::{Kind, NativeEngine};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use glam::{DMat4, Mat4};
 use serde_json::{Value, json};
 

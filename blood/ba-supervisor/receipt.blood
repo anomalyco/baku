@@ -1,0 +1,198 @@
+namespace ba_supervisor
+
+pub const MAX_KEY_BYTES: u64 = 128u64
+pub const RETENTION_SECS: u64 = 86400u64
+
+pub enum Receipt {
+    Replay { value: std.json.Value },
+    Fresh { pending: Pending },
+}
+
+pub struct Pending {
+    pub lock: FileLock,
+    pub path: str,
+    pub record: std.json.Value,
+}
+
+priv fn receipt_hex16(v: u64) -> str {
+    let hex = b"0123456789abcdef"
+    let out = Vec.with_capacity<u8>(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push(hex[((v >> shift) & 15u64)])
+        i = i + 1u64
+    }
+    std.Vec.into_str_lossy(out)
+}
+
+pub fn receipt_epoch(dir: str, id: str) -> Result<u64, str> needs { std.sys.Fs } {
+    match validate_session_id(id.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    match logical_read_json(std.path.join(dir, "closed-${id}")) {
+        .Err(e) => .Err(e)
+        .Ok(.None) => .Ok(0u64)
+        .Ok(.Some(v)) => match v.as_u64() {
+            .Some(n) => .Ok(n)
+            .None => .Err("invalid session generation")
+        }
+    }
+}
+
+pub fn receipt_close(root: str, id: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let guard = logical_lock(root.clone(), id.clone())?
+    defer { file_lock_release(move guard) }
+    receipt_close_locked(root, id)
+}
+
+pub fn receipt_close_locked(root: str, id: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let dir = receipts_dir(root)
+    if !sos_lstat(dir.clone()).exists {
+        return .Ok(())
+    }
+    let ep = receipt_epoch(dir.clone(), id.clone())?
+    if ep == 0xffffffffffffffffu64 {
+        return .Err("session generation overflow")
+    }
+    let next = ep + 1u64
+    let path = std.path.join(dir, "closed-${id}")
+    write_atomic(path, std.bytes.of_str("${next}"))
+}
+
+priv fn receipt_input(key: str, command: str, session: Option<str>, args: std.json.Value) -> std.json.Value {
+    let items = ba_protocol.json_empty_arr()
+    ba_protocol.json_arr_push(mut items, std.json.Value.Str { value: key.clone() })
+    ba_protocol.json_arr_push(mut items, std.json.Value.Str { value: command.clone() })
+    match session {
+        .Some(s) => ba_protocol.json_arr_push(mut items, std.json.Value.Str { value: s.clone() })
+        .None => ba_protocol.json_arr_push(mut items, std.json.Value.Null)
+    }
+    ba_protocol.json_arr_push(mut items, args.clone())
+    items
+}
+
+pub fn receipt_begin(root: str, key: str, command: str, session: Option<str>, args: std.json.Value) -> Result<Receipt, str> needs { SupOs, std.sys.Fs } {
+    let key_bytes = std.bytes.of_str(key.clone())
+    if key_bytes.len() == 0u64 || key_bytes.len() > MAX_KEY_BYTES {
+        return .Err("VALIDATION_ERROR: request_key must be 1–128 printable ASCII characters without spaces")
+    }
+    for b in key_bytes {
+        if b < 33u8 || b > 126u8 {
+            return .Err("VALIDATION_ERROR: request_key must be 1–128 printable ASCII characters without spaces")
+        }
+    }
+    let dir = receipts_dir(root)
+    match ensure_private_dir(dir.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let hash = fnv(std.bytes.of_str(key.clone()))
+    let hash_hex = receipt_hex16(hash)
+    let path = std.path.join(dir.clone(), "${hash_hex}.json")
+    let lock_path = std.path.join(dir.clone(), "key-${hash_hex}.lock")
+    let lock = match file_lock_acquire(lock_path) {
+        .Ok(l) => l
+        .Err(e) => { return .Err(e) }
+    }
+    let input = receipt_input(key.clone(), command.clone(), session, args)
+    let now = now_secs()
+    match logical_read_json(path.clone()) {
+        .Err(e) => {
+            file_lock_release(move lock)
+            return .Err(e)
+        }
+        .Ok(.Some(record)) => {
+            let expires = match ba_protocol.json_u64(record.clone(), "expires") {
+                .Some(n) => n
+                .None => {
+                    file_lock_release(move lock)
+                    return .Err("invalid operation receipt")
+                }
+            }
+            if expires > now {
+                let rec_input = ba_protocol.json_obj_get(record.clone(), "input")
+                let same = match rec_input {
+                    .Some(ri) => ba_protocol.json_encode_sorted(ri) == ba_protocol.json_encode_sorted(input.clone())
+                    .None => false
+                }
+                if !same {
+                    file_lock_release(move lock)
+                    return .Err("INVALID_STATE: request key already used for different arguments")
+                }
+                let id = match ba_protocol.json_str(record.clone(), "session") {
+                    .Some(s) => s
+                    .None => {
+                        file_lock_release(move lock)
+                        return .Err("invalid operation target")
+                    }
+                }
+                let expected_epoch = match receipt_epoch(dir.clone(), id.clone()) {
+                    .Ok(n) => n
+                    .Err(e) => {
+                        file_lock_release(move lock)
+                        return .Err(e)
+                    }
+                }
+                let rec_epoch = ba_protocol.json_u64(record.clone(), "epoch")
+                let epoch_matches = match rec_epoch {
+                    .Some(n) => n == expected_epoch
+                    .None => false
+                }
+                if !epoch_matches {
+                    file_lock_release(move lock)
+                    return .Err("NOT_FOUND: session '${id}' was closed. Use session_list; use a new request_key for a new scene.")
+                }
+                match ba_protocol.json_obj_get(record.clone(), "result") {
+                    .Some(result) => {
+                        file_lock_release(move lock)
+                        return .Ok(.Replay { value: result })
+                    }
+                    .None => {
+                        file_lock_release(move lock)
+                        return .Err("OUTCOME_UNKNOWN: session '${id}' may have changed. Check session_info or job_list; do not repeat open/reset.")
+                    }
+                }
+            }
+        }
+        .Ok(.None) => {}
+    }
+    let rec_obj = std.json.object()
+    rec_obj.push("input", input)
+    rec_obj.push("expires", std.json.Value.from_u64(now + RETENTION_SECS))
+    .Ok(.Fresh { pending: Pending { lock: lock, path: path, record: rec_obj.finish() } })
+}
+
+pub fn Pending.sending(mut p: Pending, session: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    ba_protocol.json_obj_set(mut p.record, "session", std.json.Value.Str { value: session.clone() })
+    let dir = durable_parent_for_receipt(p.path.clone())
+    let ep = receipt_epoch(dir, session)?
+    ba_protocol.json_obj_set(mut p.record, "epoch", std.json.Value.from_u64(ep))
+    let text = ba_protocol.json_encode_sorted(p.record.clone())
+    write_atomic(p.path.clone(), std.bytes.of_str(text))
+}
+
+priv fn durable_parent_for_receipt(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some(p) => p.to_owned()
+        .None => "."
+    }
+}
+
+pub fn Pending.discard(move p: Pending) -> Result<(), str> needs { SupOs } {
+    let res = remove_file(p.path.clone())
+    file_lock_release(move p.lock)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("cannot release unused request key: ${e}")
+    }
+}
+
+pub fn Pending.complete(move p: Pending, result: std.json.Value) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    ba_protocol.json_obj_set(mut p.record, "result", result.clone())
+    let text = ba_protocol.json_encode_sorted(p.record.clone())
+    let res = write_atomic(p.path.clone(), std.bytes.of_str(text))
+    file_lock_release(move p.lock)
+    res
+}

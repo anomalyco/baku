@@ -2,8 +2,8 @@
 //! early EOF, is reported by the reader; no reconnect can mask a refusal.
 use crate::{Harness, Process, Profile, config::Watcher};
 use anyhow::{Context, Result, bail, ensure};
-use ba_ui_rpc::binary::{
-    self, Call, Frame, Response,
+use crate::wire::{
+    self as binary, Call, Frame, Response,
     farm::{Snapshot, Watch},
 };
 use serde_json::{Value, json};

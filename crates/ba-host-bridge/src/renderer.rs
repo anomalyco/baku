@@ -3,6 +3,13 @@
 //! the LRU one when another document needs a lane. No public worker server.
 #[cfg(feature = "farm")]
 use crate::actor_support::CloudPermit;
+use crate::support::{
+    IdleHolderGuard, PermitGuard, VRAM_POLL, memory_retire, memory_rss,
+};
+use crate::wire_min::transport::Stream;
+use crate::wire_min::{read_frame, write_frame};
+use ba_commands::engine_os;
+use ba_commands::spec_abi::SpecRegistry;
 use ba_commands::{
     HandlerRegistry, NativeEngine, SessionState,
     handlers::{config, gpu, jobs, render},
@@ -10,11 +17,12 @@ use ba_commands::{
         Operation, Outcome, ROUTING, RenderExecutor, Scene, Task, routing, staged_digest,
     },
 };
-use ba_protocol::{
-    BaConfig, CommandError, ErrorBody, ErrorCode, ProgressEvent, read_frame, write_frame,
+#[cfg(feature = "farm")]
+use ba_core::engine_abi::platform;
+use ba_core::engine_abi::{
+    BaConfig, CYCLES_AUTO_ORDER, CommandError, ErrorBody, ErrorCode, KEEPALIVE_INTERVAL,
+    ProgressEvent, silence_limit,
 };
-use ba_spec::SpecRegistry;
-use ba_supervisor::residency::memory;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -24,7 +32,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ba_protocol::transport::Stream;
 mod output;
 mod parent;
 mod stall;
@@ -205,7 +212,7 @@ impl Lane {
         }
         #[cfg(unix)]
         let (mut child, socket) = {
-            let (socket, peer) = ba_protocol::transport::pair().map_err(failure)?;
+            let (socket, peer) = crate::wire_min::transport::pair().map_err(failure)?;
             let child = cmd
                 .stdin(Stdio::from(OwnedFd::from(peer)))
                 .spawn()
@@ -228,7 +235,7 @@ impl Lane {
             socket,
             #[cfg(windows)]
             _job: job,
-            timeout: ba_protocol::silence_limit(),
+            timeout: silence_limit(),
             clock: Clock::wall(),
             log,
         })
@@ -378,7 +385,7 @@ struct Logs {
 /// `CYCLES` renders driven straight from the author's `NativeEngine` without
 /// spawning a redundant `ba-daemon --render-worker` `NativeEngine` replica.
 struct DirectCycles {
-    permit: ba_supervisor::Permit,
+    permit: PermitGuard,
     worker: std::path::PathBuf,
     probe: WorkerProbe,
     info: Value,
@@ -426,9 +433,9 @@ impl DirectCycles {
             if slot.is_none() {
                 // No second NativeEngine replica is allocated for direct Cycles,
                 // so pass 0 for duplicate author RSS.
-                let permit = ba_supervisor::Permit::acquire_renderer(
+                let permit = PermitGuard::acquire_renderer(
                     config.max_gpu_sessions,
-                    &ba_supervisor::gpu_slot_prefix(config),
+                    &engine_os::gpu_slot_prefix(config),
                     0,
                 )
                 .map_err(admission_error)?;
@@ -593,7 +600,7 @@ impl DirectCycles {
         let max_sessions = d.max_gpu_sessions;
         if d.permit.requested()
             || (!idle.is_zero() && elapsed >= idle)
-            || memory::retire(|| {
+            || memory_retire(|| {
                 if !d.advertised {
                     d.permit.idle(true);
                     d.advertised = true;
@@ -633,7 +640,7 @@ impl Local {
             runtime: opts.runtime_root.clone(),
             owner: Owner {
                 session: opts.session_id.clone(),
-                lock: ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id),
+                lock: engine_os::life_lock_path(&opts.runtime_root, &opts.session_id),
                 idle: opts.idle_shutdown,
             },
             lane: None,
@@ -645,7 +652,7 @@ impl Local {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             pending: None,
             logs: Logs {
-                dir: ba_supervisor::logs_dir(&opts.runtime_root),
+                dir: engine_os::logs_dir(&opts.runtime_root),
                 session: opts.session_id.clone(),
             },
         }
@@ -779,7 +786,7 @@ impl RenderExecutor for Local {
             Request::Start(
                 self.owner.clone(),
                 config.cycles_device.clone(),
-                memory::rss().unwrap_or(0),
+                memory_rss().unwrap_or(0),
             ),
             None,
         )? {
@@ -861,7 +868,7 @@ impl RenderExecutor for Local {
         // its transaction before the caller observes failure/cancellation.
         #[cfg(feature = "farm")]
         if publishing && result.is_err() && self.lane.is_none() {
-            ba_supervisor::farm::publication::recover(&ba_protocol::platform::runtime_dir())
+            crate::support::farm_publish_recover(&platform::runtime_dir())
                 .map_err(|e| failure(format!("recovering farm publication: {e}")))?;
         }
         match result? {
@@ -969,7 +976,7 @@ impl CallbackExecutor {
             runtime: opts.runtime_root.clone(),
             owner: Owner {
                 session: opts.session_id.clone(),
-                lock: ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id),
+                lock: engine_os::life_lock_path(&opts.runtime_root, &opts.session_id),
                 idle: opts.idle_shutdown,
             },
             direct: None,
@@ -978,7 +985,7 @@ impl CallbackExecutor {
             working: false,
             alive_pid: None,
             identity: None,
-            timeout: ba_protocol::silence_limit(),
+            timeout: silence_limit(),
             clock: Clock::wall(),
         }
     }
@@ -1297,7 +1304,7 @@ impl RenderExecutor for CallbackExecutor {
         let start_frame = encode_be_frame(&Request::Start(
             self.owner.clone(),
             config.cycles_device.clone(),
-            memory::rss().unwrap_or(0),
+            memory_rss().unwrap_or(0),
         ))?;
         let reserve_frame = encode_be_frame(&Request::Reserve)?;
         let (spawned, _pid) = match self.ensure_send(&start_frame, &reserve_frame)? {
@@ -1412,7 +1419,7 @@ impl RenderExecutor for CallbackExecutor {
         let result = self.send(request, watch.as_mut());
         #[cfg(feature = "farm")]
         if publishing && result.is_err() && self.alive_pid.is_none() {
-            ba_supervisor::farm::publication::recover(&ba_protocol::platform::runtime_dir())
+            crate::support::farm_publish_recover(&platform::runtime_dir())
                 .map_err(|e| failure(format!("recovering farm publication: {e}")))?;
         }
         match result? {
@@ -1478,7 +1485,7 @@ struct Replica {
     config: BaConfig,
     revision: Option<u64>,
     changed: Option<usize>,
-    render_data: Option<ba_supervisor::gpu_slot::IdleHolder>,
+    render_data: Option<IdleHolderGuard>,
     pressure_read: Instant,
     /// [`render::renderer_identity`], refreshed when the Cycles device changes; an error is
     /// carried as {"error"} so a recipe refuses to key on it.
@@ -1515,8 +1522,8 @@ impl Replica {
         match &self.render_data {
             Some(holder) => holder.set_last_work(last_work_ms),
             None => {
-                let prefix = ba_supervisor::gpu_slot_prefix(&self.config);
-                match ba_supervisor::gpu_slot::IdleHolder::register(&prefix, last_work_ms) {
+                let prefix = engine_os::gpu_slot_prefix(&self.config);
+                match IdleHolderGuard::register(&prefix, last_work_ms) {
                     Ok(holder) => self.render_data = Some(holder),
                     Err(error) => {
                         crate::actor_support::log(&format!(
@@ -1527,14 +1534,14 @@ impl Replica {
                 }
             }
         }
-        if self.pressure_read.elapsed() < ba_supervisor::gpu_slot::VRAM_POLL {
+        if self.pressure_read.elapsed() < VRAM_POLL {
             return;
         }
         self.pressure_read = Instant::now();
         let vram = gpu::vram_pressure(&self.config);
         let Some(missing) = vram.or_else(|| {
             (idle >= Duration::from_secs(3))
-                .then(ba_supervisor::vram::host_pressure_mib)
+                .then(engine_os::vram::host_pressure_mib)
                 .flatten()
         }) else {
             return;
@@ -1568,7 +1575,9 @@ impl Replica {
                     freed.map_or_else(|| "unmeasured".to_string(), |mib| mib.to_string()),
                 ));
             }
-            Err(error) => crate::actor_support::log(&format!("could not release GPU render data: {error}")),
+            Err(error) => {
+                crate::actor_support::log(&format!("could not release GPU render data: {error}"))
+            }
         }
     }
 
@@ -1592,8 +1601,7 @@ impl Replica {
         #[cfg(feature = "farm")]
         if task.config.farm
             && let Some(session) = gpu::owner_session()
-            && let Err(error) =
-                crate::farm_client::install(&ba_protocol::platform::runtime_dir(), session)
+            && let Err(error) = crate::farm_client::install(&platform::runtime_dir(), session)
         {
             crate::actor_support::log(&format!("renderer farm install failed: {error}"));
         }
@@ -1748,7 +1756,9 @@ impl Replica {
             // A handler failed to put back a render override. The pixels
             // already produced cannot be retried; fence the next revision.
             self.revision = None;
-            crate::actor_support::log("render settings changed during rendering; requiring a fresh base");
+            crate::actor_support::log(
+                "render settings changed during rendering; requiring a fresh base",
+            );
         }
         let reply = match result {
             Ok(value) => Ok(Message::Done(value, self.status())),
@@ -1828,7 +1838,7 @@ fn parse_device_line(output: &str) -> Option<String> {
 /// backend so a GPU-less host cannot boot the GPU replica.
 fn probe_candidates(requested: &str) -> Vec<&'static str> {
     match requested.trim().to_ascii_uppercase().as_str() {
-        "AUTO" | "CPU" | "" => ba_protocol::CYCLES_AUTO_ORDER
+        "AUTO" | "CPU" | "" => CYCLES_AUTO_ORDER
             .iter()
             .copied()
             .filter(|&d| match d {
@@ -1989,18 +1999,14 @@ pub fn serve() -> Result<(), String> {
         return Err("missing renderer reservation".into());
     };
     let watcher = parent::watch(&input).map_err(|e| e.to_string())?;
-    let (output, _writer) = Output::start(
-        &input,
-        watcher.cancel_flag(),
-        ba_protocol::KEEPALIVE_INTERVAL,
-    )?;
+    let (output, _writer) = Output::start(&input, watcher.cancel_flag(), KEEPALIVE_INTERVAL)?;
     let (mut cfg, _) = config::live_start(Default::default());
     cfg.cycles_device = device;
     gpu::remember_session(owner.session, owner.lock);
     let startup = (|| {
-        let permit = ba_supervisor::Permit::acquire_renderer(
+        let permit = PermitGuard::acquire_renderer(
             cfg.max_gpu_sessions,
-            &ba_supervisor::gpu_slot_prefix(&cfg),
+            &engine_os::gpu_slot_prefix(&cfg),
             author_rss,
         )
         .map_err(admission_error)?;
@@ -2083,7 +2089,7 @@ pub fn serve() -> Result<(), String> {
                     .unwrap_or_else(|| Duration::from_secs(replica.config.idle_shutdown_secs));
                 if permit.requested()
                     || (!idle.is_zero() && last.elapsed() >= idle)
-                    || memory::retire(|| permit.oldest_idle(replica.config.max_gpu_sessions))
+                    || memory_retire(|| permit.oldest_idle(replica.config.max_gpu_sessions))
                 {
                     break;
                 }
@@ -2113,7 +2119,7 @@ pub fn serve() -> Result<(), String> {
             // Back-to-back warm frames don't need a probe per frame.
             if ram_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(IDLE_POLL_MS as u64)) {
                 ram_check = Some(last);
-                if memory::retire(|| {
+                if memory_retire(|| {
                     permit.idle(true);
                     advertised = true;
                     permit.oldest_idle(replica.config.max_gpu_sessions)

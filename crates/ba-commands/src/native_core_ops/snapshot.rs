@@ -13,7 +13,7 @@ use crate::blend_digest::{IdDigest, IdDigestCategory, diff_id_digests, digest_bl
 use crate::state::{SceneAccess, SnapshotMeta};
 use ba_blend::{Blend, Endian};
 use ba_core::dom::NativeEngine;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};

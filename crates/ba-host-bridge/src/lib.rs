@@ -1,6 +1,6 @@
 //! Unified shared engine library (`libba_host_ffi` -> staged as `libba_ffi.{so,dylib}`).
 //!
-//! Re-exports the entire `ba-ffi` C ABI alongside the 20 stateless, packed-LE
+//! Re-exports the entire `ba-ffi` C ABI alongside the 19 stateless, packed-LE
 //! binary `extern "C"` entrypoints declared in `blood/ba_bridge/bridge.blood`.
 //! Every entry point wraps its body in `catch_unwind` so no panic can cross FFI.
 
@@ -13,9 +13,9 @@ pub use ba_ffi::*;
 pub(crate) mod actor_support;
 pub(crate) mod bku2_ext;
 pub(crate) mod bku2_session;
-mod cli;
 mod common;
 pub(crate) mod engine_ops;
+mod engine_tools;
 #[cfg(feature = "farm")]
 pub(crate) mod farm_client;
 #[cfg(feature = "farm")]
@@ -25,15 +25,14 @@ pub(crate) mod gpu_probe;
 mod renderer;
 #[cfg(feature = "farm")]
 pub(crate) mod service_ops;
-pub(crate) mod server_support;
 pub(crate) mod support;
+mod wire_min;
 
-pub(crate) use support::{
-    ServerOptions, cycles_runtime, daemon_diag_path, install_build_identity, runtime_dir_error,
-    shader_cache_env, write_daemon_diag,
-};
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+pub(crate) use support::{
+    ServerOptions, cycles_runtime, install_build_identity, runtime_dir_error,
+};
 
 thread_local! {
     static TLS_OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -612,29 +611,6 @@ pub unsafe extern "C" fn ba_eng_cancel_render(stop_all: u32) {
     })
 }
 
-/// Stateless, thread-safe wire protocol codec (`PROTO_*`).
-///
-/// # Safety
-/// Non-empty `(payload_ptr, payload_len)` must be readable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ba_eng_proto(
-    op: u32,
-    payload_ptr: *const u8,
-    payload_len: usize,
-) -> i32 {
-    guard_i32(|| {
-        clear_tls();
-        let payload = match unsafe { bytes_arg(payload_ptr, payload_len) } {
-            Ok(b) => b,
-            Err(e) => {
-                set_err(e);
-                return -1;
-            }
-        };
-        finish_reply(engine_ops::eng_proto(op, payload))
-    })
-}
-
 /// Stateless, thread-safe runtime metadata and utility helper (`RT_*`).
 ///
 /// # Safety
@@ -678,37 +654,28 @@ pub unsafe extern "C" fn ba_eng_render_worker() -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// 20: Stateless CLI dispatch entrypoint for pure-Blood `ba`
+// 19: Control-plane hook installation (Blood supervisor <-> engine cp_hook)
 // ---------------------------------------------------------------------------
 
-/// Dispatch a stateless CLI helper (`CLI_*`, 1..=16) for pure-Blood `ba`.
+/// Install (or clear, when `cp_cb == 0`) the Blood control-plane callback.
 ///
 /// # Safety
-/// Each non-empty `(ptr, len)` pair must be non-null and readable for `len` bytes.
+/// Non-zero `cp_cb` must be a valid, thread-safe C ABI function pointer matching
+/// `ba_core::engine_abi::cp_hook::CpHookFn` that remains live until uninstalled.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ba_cli_dispatch(
-    op: u32,
-    globals_ptr: *const u8,
-    globals_len: usize,
-    args_ptr: *const u8,
-    args_len: usize,
-) -> i32 {
-    guard_i32(|| {
-        clear_tls();
-        let globals = match unsafe { bytes_arg(globals_ptr, globals_len) } {
-            Ok(b) => b,
-            Err(e) => {
-                set_err(e);
-                return 2;
-            }
+pub unsafe extern "C" fn ba_eng_install_cp_hook(cp_cb: u64, ctx: u64) {
+    guard_unit(|| {
+        let hook = if cp_cb == 0 {
+            None
+        } else {
+            // SAFETY: caller guarantees `cp_cb` is a valid `CpHookFn`.
+            let cb: ba_core::engine_abi::cp_hook::CpHookFn = unsafe {
+                std::mem::transmute_copy::<usize, ba_core::engine_abi::cp_hook::CpHookFn>(
+                    &(cp_cb as usize),
+                )
+            };
+            Some((cb, ctx))
         };
-        let args = match unsafe { bytes_arg(args_ptr, args_len) } {
-            Ok(b) => b,
-            Err(e) => {
-                set_err(e);
-                return 2;
-            }
-        };
-        cli::dispatch(op, globals, args)
-    })
+        ba_core::engine_abi::cp_hook::install(hook);
+    });
 }

@@ -1,0 +1,644 @@
+namespace ba_mcp
+
+// MCP tools/call results, shared by every transport (crates/ba-mcp/src/result.rs).
+// A successful call returns the daemon's result as structuredContent and the same
+// sorted JSON as text, plus image blocks for previews. A failed call returns
+// isError: true with the error as structuredContent and as text: a line that
+// leads with the stable code, then the error JSON on a second line.
+
+pub const MAX_ERROR_LINE_MESSAGE: u64 = 600u64
+
+// The largest JSON-RPC frame ba writes to stdout, newline included.
+pub const MAX_REPLY_BYTES: u64 = 12582912u64
+
+// What a tool result's JSON-RPC envelope may add after format_tool_result measured it.
+pub const ENVELOPE_RESERVE: u64 = 65536u64
+
+// The MCP client's code for a reply over MAX_REPLY_BYTES, sent instead of it.
+pub const CODE_REPLY_TOO_LARGE: str = "REPLY_TOO_LARGE"
+
+pub const EXIT_CHECK_FAILED: i32 = 6
+pub const EXIT_FAILURE: i32 = 1
+pub const EXIT_NOT_FOUND: i32 = 3
+pub const EXIT_STATE: i32 = 5
+pub const EXIT_USAGE: i32 = 2
+
+pub fn exit_code(code: str) -> i32 {
+    ba_protocol.exit_code_for_str(code)
+}
+
+pub fn retryable(code: str) -> bool {
+    ba_protocol.is_retryable_str(code)
+}
+
+pub fn is_retryable(code: str) -> bool {
+    ba_protocol.is_retryable_str(code)
+}
+
+pub fn complete_error_body(mut body: std.json.Value) {
+    ba_protocol.complete_error_body(mut body)
+}
+
+pub fn tool_result(spec: ba_spec.CommandSpec, result: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    format_tool_result(spec, result, true)
+}
+
+pub fn modern_result(spec: ba_spec.CommandSpec, result: std.json.Value, session: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    if spec.name == "scene.validate" && !mr_is_background(result.clone()) {
+        let addressed = result.clone()
+        if ba_protocol.json_obj_get(result.clone(), "issues") is .Some(issues) {
+            if issues is .List { items } {
+                let out_items = std.buf.new<std.json.Value>()
+                let i: u64 = 0
+                while i < items.len() {
+                    let item = items[i].clone()
+                    let fix = ba_protocol.json_obj_get(item.clone(), "fix") ?? std.json.Value.Null
+                    if fix.is_object() {
+                        let fix_params = ba_protocol.json_obj_get(fix.clone(), "params") ?? std.json.Value.Null
+                        if fix_params.is_object() {
+                            let updated_params = fix_params.clone()
+                            ba_protocol.json_obj_set(mut updated_params, "session", .Str { value: session.clone() })
+                            let updated_fix = fix.clone()
+                            ba_protocol.json_obj_set(mut updated_fix, "params", updated_params)
+                            let updated_item = item.clone()
+                            ba_protocol.json_obj_set(mut updated_item, "fix", updated_fix)
+                            std.buf.push(mut out_items, updated_item)
+                        } else {
+                            std.buf.push(mut out_items, item)
+                        }
+                    } else {
+                        std.buf.push(mut out_items, item)
+                    }
+                    i = i + 1
+                }
+                let addressed_obj = addressed
+                ba_protocol.json_obj_set(mut addressed_obj, "issues", .List { items: out_items })
+                return format_tool_result(spec, addressed_obj, false)
+            }
+        }
+        return format_tool_result(spec, addressed, false)
+    }
+    if !mr_is_background(result.clone()) {
+        return format_tool_result(spec, result, false)
+    }
+    format_tool_result(spec, modern_acceptance(result, session), false)
+}
+
+priv fn mr_is_background(v: std.json.Value) -> bool {
+    if ba_protocol.json_obj_get(v, "background") is .Some(b) {
+        return b.as_bool() == .Some(true)
+    }
+    false
+}
+
+priv fn modern_acceptance(accepted: std.json.Value, session: str) -> std.json.Value {
+    if !accepted.is_object() {
+        return accepted.clone()
+    }
+    let out = accepted.clone()
+    let target = match ba_protocol.json_obj_get(accepted.clone(), "session") {
+        .Some(s) => match s.as_str() {
+            .Some(name) => if name.len() > 0u64 { name } else { session.clone() },
+            .None => session.clone(),
+        },
+        .None => session.clone(),
+    }
+    let job = match ba_protocol.json_obj_get(accepted.clone(), "job_id") {
+        .Some(j) => j.as_str() ?? "<job_id>",
+        .None => "<job_id>",
+    }
+    let hint = "Call job_wait {\"session\": \"${target}\", \"job_id\": \"${job}\"} (stream_progress: true for per-frame progress); that session's scene calls queue behind the job."
+    ba_protocol.json_obj_set(mut out, "hint", .Str { value: hint })
+    ba_protocol.json_obj_set(mut out, "session", .Str { value: target.clone() })
+    let jw = std.json.object()
+    jw.push("job_id", .Str { value: job.clone() })
+    jw.push("session", .Str { value: target.clone() })
+    ba_protocol.json_obj_set(mut out, "job_wait", jw.finish())
+    out
+}
+
+pub fn format_tool_result(spec: ba_spec.CommandSpec, result: std.json.Value, session_switch: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let structured = if result.is_object() { result.clone() } else {
+        let o = std.json.object()
+        o.push("result", result.clone())
+        o.finish()
+    }
+    let post = structured.clone()
+    if mr_is_background(post.clone()) {
+        mr_job_accepted(mut post, session_switch)
+    }
+    if session_switch || spec.name == "scene.validate" {
+        post = mr_drop_cli_lines(post.clone())
+    }
+    let waited = spec.name == "job.wait" && mr_field_eq_str(post.clone(), "state", "succeeded")
+    let paths: Vec<str> = if spec.returns_image || waited {
+        let source = if waited {
+            ba_protocol.json_obj_get(post.clone(), "result") ?? std.json.Value.Null
+        } else {
+            post.clone()
+        }
+        preview_paths(source)
+    } else {
+        Vec.new<str>()
+    }
+    if paths.len() == 0u64 {
+        return envelope(post, Vec.new<std.json.Value>())
+    }
+    let budget = MAX_REPLY_BYTES - ENVELOPE_RESERVE
+    let attached = attach(paths.clone(), budget, reply_len(post.clone()))
+    let warnings = attached.warnings.clone()
+    for i in 0..warnings.len() {
+        mr_add_warning(mut post, warnings[i].clone())
+    }
+    let images = attached.images.clone()
+    let omitted = attached.omitted.clone()
+    loop {
+        let current = post.clone()
+        if omitted.len() > 0u64 {
+            mr_add_warning(mut current, omitted_warning(omitted.clone(), paths.len()))
+        }
+        let attached_bytes: u64 = 0u64
+        let i: u64 = 0
+        while i < images.len() {
+            attached_bytes = attached_bytes + serialized_len(images[i].1.clone()) + 1u64
+            i = i + 1
+        }
+        if reply_len(current.clone()) + attached_bytes <= budget || images.len() == 0u64 {
+            let blocks = Vec.with_capacity<std.json.Value>(images.len())
+            let j: u64 = 0
+            while j < images.len() {
+                blocks.push(images[j].1.clone())
+                j = j + 1
+            }
+            return envelope(current, blocks)
+        }
+        if images.len() > 0u64 {
+            let last_opt: Option<(str, std.json.Value)> = try { .Some(images.pop()?) } catch { _ => .None }
+            match last_opt {
+                .Some(last) => {
+                    let next_omitted = Vec.new<str>()
+                    next_omitted.push(last.0.clone())
+                    let oi: u64 = 0
+                    while oi < omitted.len() {
+                        next_omitted.push(omitted[oi].clone())
+                        oi = oi + 1
+                    }
+                    omitted = next_omitted
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn mr_field_eq_str(v: std.json.Value, key: str, want: str) -> bool {
+    if ba_protocol.json_obj_get(v, key) is .Some(x) {
+        if x.as_str() is .Some(s) {
+            return s == want
+        }
+    }
+    false
+}
+
+priv fn envelope(structured: std.json.Value, images: Vec<std.json.Value>) -> std.json.Value {
+    let text = ba_protocol.json_encode_sorted(structured.clone())
+    let content_buf = std.buf.new<std.json.Value>()
+    let text_block = std.json.object()
+    text_block.push("text", .Str { value: text })
+    text_block.push("type", .Str { value: "text" })
+    std.buf.push(mut content_buf, text_block.finish())
+    for img in images {
+        std.buf.push(mut content_buf, img.clone())
+    }
+    let o = std.json.object()
+    o.push("content", .List { items: content_buf })
+    o.push("isError", .Bool { value: false })
+    o.push("structuredContent", structured)
+    o.finish()
+}
+
+priv fn reply_len(structured: std.json.Value) -> u64 {
+    serialized_len(envelope(structured, Vec.new<std.json.Value>()))
+}
+
+pub fn oversized_reply(frame: std.json.Value, bytes: u64) -> Option<std.json.Value> {
+    let id = match ba_protocol.json_obj_get(frame.clone(), "id") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let limit = MAX_REPLY_BYTES >> 20
+    let result = ba_protocol.json_obj_get(frame.clone(), "result") ?? std.json.Value.Null
+    let content = ba_protocol.json_obj_get(result.clone(), "content") ?? std.json.Value.Null
+    if content.is_array() {
+        let error = ClientError.new(
+            CODE_REPLY_TOO_LARGE,
+            "The call completed, but its ${bytes}-byte reply exceeds the ${limit} MiB MCP reply limit and was not sent. Its scene edits, saved files and session state stand."
+        ).with_hint("Return less per call: write large data to a file and return its path, or narrow the request (limit, name_prefix, detail). Check the scene before repeating a change.")
+        let replacement = tool_error_result(error, .None)
+        if ba_protocol.json_obj_get(result.clone(), "resultType") is .Some(kind) {
+            ba_protocol.json_obj_set(mut replacement, "resultType", kind)
+        }
+        let out = std.json.object()
+        out.push("id", id)
+        out.push("jsonrpc", .Str { value: "2.0" })
+        out.push("result", replacement)
+        return .Some(out.finish())
+    }
+    let err_obj = std.json.object()
+    err_obj.push("code", std.json.Value.from_i64(-32603i64))
+    err_obj.push("message", .Str { value: "The ${bytes}-byte reply exceeds the ${limit} MiB MCP reply limit and was not sent." })
+    let out = std.json.object()
+    out.push("error", err_obj.finish())
+    out.push("id", id)
+    out.push("jsonrpc", .Str { value: "2.0" })
+    .Some(out.finish())
+}
+
+priv fn mr_add_warning(mut result: std.json.Value, warning: str) {
+    if !result.is_object() {
+        return
+    }
+    let existing = ba_protocol.json_obj_get(result.clone(), "warnings") ?? std.json.Value.Null
+    if existing is .List { items } {
+        let items2 = items.clone()
+        std.buf.push(mut items2, .Str { value: warning.clone() })
+        ba_protocol.json_obj_set(mut result, "warnings", .List { items: items2 })
+    } else {
+        let items = std.buf.new<std.json.Value>()
+        std.buf.push(mut items, .Str { value: warning.clone() })
+        ba_protocol.json_obj_set(mut result, "warnings", .List { items: items })
+    }
+}
+
+pub fn tool_text(value: std.json.Value) -> std.json.Value {
+    let content_buf = std.buf.new<std.json.Value>()
+    let block = std.json.object()
+    block.push("text", .Str { value: ba_protocol.json_encode_sorted(value.clone()) })
+    block.push("type", .Str { value: "text" })
+    std.buf.push(mut content_buf, block.finish())
+    let o = std.json.object()
+    o.push("content", .List { items: content_buf })
+    o.push("isError", .Bool { value: false })
+    o.push("structuredContent", value)
+    o.finish()
+}
+
+pub fn tool_error_result(error: ClientError, command: Option<str>) -> std.json.Value {
+    error_result(error_value(error, command))
+}
+
+priv fn error_result(structured: std.json.Value) -> std.json.Value {
+    let text = "${error_line(structured.clone())}\n${ba_protocol.json_encode_sorted(structured.clone())}"
+    let content_buf = std.buf.new<std.json.Value>()
+    let block = std.json.object()
+    block.push("text", .Str { value: text })
+    block.push("type", .Str { value: "text" })
+    std.buf.push(mut content_buf, block.finish())
+    let o = std.json.object()
+    o.push("content", .List { items: content_buf })
+    o.push("isError", .Bool { value: true })
+    o.push("structuredContent", structured)
+    o.finish()
+}
+
+pub fn modern_error(error: ClientError, command: str, session: str) -> std.json.Value {
+    let structured = error_value(error.clone(), .Some(command.clone()))
+    if structured.is_object() {
+        if ba_protocol.json_obj_get(structured.clone(), "fix_hint") is .Some(fh) {
+            if fh.as_str() is .Some(hint) {
+                let rewritten = modern_hint(hint, command.clone(), session.clone())
+                ba_protocol.json_obj_set(mut structured, "fix_hint", .Str { value: rewritten })
+            }
+        }
+        ba_protocol.json_obj_set(mut structured, "session", .Str { value: session.clone() })
+    }
+    error_result(structured)
+}
+
+priv fn modern_hint(hint: str, command: str, session: str) -> str {
+    if std.text.contains(hint.clone(), "ba_session_use") {
+        let underscored = std.text.replace(command.clone(), ".", "_")
+        return "Job ids belong to one session. Call session_list for live sessions, then call ${underscored} again with the owning \"session\"."
+    }
+    if std.text.contains(hint.clone(), "next call auto-starts") {
+        return "Session '${session}' is not reachable. Call session_list for live sessions; session_open with \"session\": \"${session}\" and a path creates or replaces it."
+    }
+    if std.text.contains(hint.clone(), "ba daemon start") {
+        return "Call session_list for live sessions; session_open with \"session\": \"${session}\" and a path creates or replaces it."
+    }
+    hint.clone()
+}
+
+pub fn error_value(error: ClientError, command: Option<str>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("ok", .Bool { value: false })
+    out.push("code", .Str { value: error.code.clone() })
+    out.push("message", .Str { value: error.message.clone() })
+    out.push("retryable", .Bool { value: retryable(error.code.clone()) })
+    if error.fix_hint is .Some(hint) {
+        out.push("fix_hint", .Str { value: mcp_hint(hint, command.clone()) })
+    }
+    let params = match error.details {
+        .Some(details) => param_paths(.Some(details.clone())),
+        .None => Vec.new<str>(),
+    }
+    if params.len() > 0u64 {
+        let items = std.buf.new<std.json.Value>()
+        let i: u64 = 0
+        while i < params.len() {
+            std.buf.push(mut items, .Str { value: params[i].clone() })
+            i = i + 1
+        }
+        out.push("params", .List { items: items })
+    }
+    match error.details {
+        .Some(details) => {
+            let cleaned = details.clone()
+            if cleaned.is_object() {
+                ba_protocol.json_obj_remove(mut cleaned, "cli")
+            }
+            out.push("details", cleaned)
+        }
+        .None => {}
+    }
+    match command {
+        .Some(cmd) => {
+            if error.code == "VALIDATION_ERROR" {
+                let describe_text = "Call ${DESCRIBE_TOOL} {\"command\": \"${cmd}\"} for every parameter with its type and default (code mode: await tools.baku.${DESCRIBE_TOOL}({command: \"${cmd}\"}))."
+                out.push("describe", .Str { value: describe_text })
+            }
+        }
+        .None => {}
+    }
+    out.finish()
+}
+
+priv fn mr_text_find(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.find(s, needle)?) } catch { _ => .None }
+}
+
+priv fn mcp_hint(hint: str, command: Option<str>) -> str {
+    let cli = "ba describe"
+    let out = std.text.with_capacity(hint.len() + 32u64)
+    let rest = hint.clone()
+    let go = true
+    while go {
+        let at_opt = mr_text_find(rest.clone(), cli)
+        let at = match at_opt {
+            .Some(v) => v,
+            .None => { go = false; 0u64 }
+        }
+        if !go {
+            break
+        }
+        let quote = ""
+        if at > 0u64 {
+            let prev_byte = std.text.byte(rest.clone(), at - 1u64)
+            if prev_byte == 0x60u8 || prev_byte == 0x27u8 || prev_byte == 0x22u8 {
+                quote = std.text.from_scalar(prev_byte.to_u32())
+            }
+        }
+        if quote.len() == 0u64 {
+            out.push(rest[0u64..at + cli.len()].clone())
+            rest = rest[at + cli.len()..rest.len()].clone()
+            continue
+        }
+        let after = rest[at + cli.len()..rest.len()].clone()
+        let close_opt = mr_text_find(after.clone(), quote.clone())
+        let close = match close_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        let raw_target = std.text.trim(after[0u64..close].clone())
+        let target = if raw_target.len() == 0u64 || raw_target == "<command>" {
+            match command.clone() {
+                .Some(c) => c,
+                .None => "<command>"
+            }
+        } else {
+            raw_target
+        }
+        let lead_raw = rest[0u64..at - quote.len()].clone()
+        let lead_final = if std.text.ends_with(lead_raw.clone(), "Run ") {
+            let prefix_len = lead_raw.len() - 4u64
+            "${lead_raw[0u64..prefix_len].clone()}Call "
+        } else {
+            lead_raw.clone()
+        }
+        out.push(lead_final)
+        out.push("${DESCRIBE_TOOL} {\"command\": \"${target}\"}")
+        rest = after[close + quote.len()..after.len()].clone()
+    }
+    out.push(rest.clone())
+    out
+}
+
+pub fn validation_error(command: str, errors: Vec<str>) -> ClientError {
+    let joined = std.text.with_capacity(64u64)
+    let i: u64 = 0
+    while i < errors.len() {
+        if i > 0u64 {
+            joined.push("; ")
+        }
+        joined.push(errors[i].clone())
+        i = i + 1
+    }
+    let details = std.json.object()
+    details.push("command", .Str { value: command.clone() })
+    let err_items = std.buf.new<std.json.Value>()
+    for e in errors {
+        std.buf.push(mut err_items, .Str { value: e.clone() })
+    }
+    details.push("errors", .List { items: err_items })
+    ClientError.new(
+        "VALIDATION_ERROR",
+        "Invalid parameters for '${command}': ${joined}"
+    ).with_hint("Run `ba describe ${command}` to inspect required fields and types.").with_details(details.finish())
+}
+
+priv fn error_line(error: std.json.Value) -> str {
+    let code = match ba_protocol.json_obj_get(error.clone(), "code") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let message = match ba_protocol.json_obj_get(error.clone(), "message") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let line = "${code}: ${truncate(message, MAX_ERROR_LINE_MESSAGE)}"
+    if ba_protocol.json_obj_get(error.clone(), "params") is .Some(params) {
+        if params is .List { items } {
+            let names = std.text.with_capacity(32u64)
+            let i: u64 = 0
+            let first = true
+            while i < items.len() {
+                if items[i].as_str() is .Some(name) {
+                    if !first {
+                        names.push(", ")
+                    }
+                    names.push(name)
+                    first = false
+                }
+                i = i + 1
+            }
+            line.push(" (params: ${names})")
+        }
+    }
+    if ba_protocol.json_obj_get(error.clone(), "fix_hint") is .Some(hint) {
+        if hint.as_str() is .Some(text) {
+            line.push(" Fix: ")
+            line.push(text)
+        }
+    }
+    std.text.replace(line, "\n", " ")
+}
+
+pub fn param_paths(details: Option<std.json.Value>) -> Vec<str> {
+    match details {
+        .Some(d) => ba_protocol.param_paths_from_details(d),
+        .None => Vec.new<str>(),
+    }
+}
+
+pub fn daemon_stale(daemon: Option<str>, cli: str, session: str) -> Option<std.json.Value> {
+    match daemon {
+        .Some(d) => {
+            if d == cli {
+                return .None
+            }
+        }
+        .None => {}
+    }
+    let shown = match daemon {
+        .Some(d) => d,
+        .None => "unknown",
+    }
+    let hint = "Session '${session}' runs daemon build ${shown}, this client is build ${cli}; restart the older one: the daemon (save, then ba daemon restart --session ${session}) or this ba CLI / MCP server."
+    let o = std.json.object()
+    o.push("cli", .Str { value: cli.clone() })
+    o.push("daemon", .Str { value: shown.clone() })
+    o.push("hint", .Str { value: hint })
+    .Some(o.finish())
+}
+
+pub fn daemon_stale_line(daemon: Option<str>, cli: str, session: str) -> Option<str> {
+    match daemon_stale(daemon, cli, session) {
+        .Some(notice) => {
+            let hint = match ba_protocol.json_obj_get(notice, "hint") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            .Some("daemon_stale: ${hint}")
+        }
+        .None => .None,
+    }
+}
+
+pub fn attach_daemon_stale(mut value: std.json.Value, daemon: Option<str>, cli: str, session: str) {
+    match daemon_stale(daemon, cli, session) {
+        .Some(notice) => {
+            if value.is_object() {
+                ba_protocol.json_obj_set(mut value, "daemon_stale", notice)
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn attach_daemon_stale_notice(mut tool: std.json.Value, daemon: Option<str>, cli: str, session: str) {
+    match daemon_stale_line(daemon, cli, session) {
+        .Some(line) => {
+            let content = ba_protocol.json_obj_get(tool.clone(), "content") ?? std.json.Value.Null
+            if content is .List { items } {
+                if items.len() > 0u64 {
+                    let first = items[0]
+                    let text = ba_protocol.json_obj_get(first.clone(), "text") ?? std.json.Value.Null
+                    if text.as_str() is .Some(existing) {
+                        let updated_text = "${existing}\n${line}"
+                        let block2 = first.clone()
+                        ba_protocol.json_obj_set(mut block2, "text", .Str { value: updated_text })
+                        let items2 = items.clone()
+                        std.buf.set(mut items2, 0u64, block2)
+                        ba_protocol.json_obj_set(mut tool, "content", .List { items: items2 })
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn mr_drop_cli_lines(value: std.json.Value) -> std.json.Value {
+    if value.is_object() {
+        let out = value.clone()
+        let has_command = false
+        match ba_protocol.json_obj_get(out.clone(), "command") {
+            .Some(_) => { has_command = true }
+            .None => {}
+        }
+        let has_params = false
+        match ba_protocol.json_obj_get(out.clone(), "params") {
+            .Some(_) => { has_params = true }
+            .None => {}
+        }
+        if has_command && has_params {
+            ba_protocol.json_obj_remove(mut out, "cli")
+        }
+        let keys = ba_protocol.json_obj_keys(out.clone())
+        let i: u64 = 0
+        while i < keys.len() {
+            let key = keys[i].clone()
+            let child_opt = ba_protocol.json_obj_get(out.clone(), key.clone())
+            match child_opt {
+                .Some(child) => {
+                    let updated = mr_drop_cli_lines(child)
+                    ba_protocol.json_obj_set(mut out, key, updated)
+                }
+                .None => {}
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if value is .List { items } {
+        let items2 = items.clone()
+        let i: u64 = 0
+        while i < items2.len() {
+            let child = items2[i].clone()
+            let updated = mr_drop_cli_lines(child)
+            std.buf.set(mut items2, i, updated)
+            i = i + 1
+        }
+        return .List { items: items2 }
+    }
+    value.clone()
+}
+
+priv fn mr_job_accepted(mut accepted: std.json.Value, session_switch: bool) {
+    if !accepted.is_object() {
+        return
+    }
+    ba_protocol.json_obj_remove(mut accepted, "cli")
+    if !session_switch {
+        return
+    }
+    let session = match ba_protocol.json_obj_get(accepted.clone(), "session") {
+        .Some(v) => v.as_str() ?? "<this session>",
+        .None => "<this session>",
+    }
+    let switch = " Use ${SESSION_TOOL} {\"name\": \"<other>\"} to work in another session meanwhile (started on first use), and ${SESSION_TOOL} {\"name\": \"${session}\"} to come back for job_wait."
+    if ba_protocol.json_obj_get(accepted.clone(), "hint") is .Some(hint) {
+        if hint.as_str() is .Some(text) {
+            let updated = "${text}${switch}"
+            ba_protocol.json_obj_set(mut accepted, "hint", .Str { value: updated })
+        }
+    }
+}
+
+priv fn truncate(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let end = std.text.floor_char_boundary(text.clone(), max)
+    "${text[0u64..end].clone()}..."
+}

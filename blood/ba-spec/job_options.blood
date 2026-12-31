@@ -1,0 +1,51 @@
+namespace ba_spec
+
+// Job-submission keys accepted on every non-job.* command
+// (crates/ba-spec/src/job_options.rs).
+
+pub fn job_option_keys() -> Vec<str> {
+    let out = Vec.with_capacity<str>(2u64)
+    out.push("background")
+    out.push("job_name")
+    out
+}
+
+pub fn long_running_commands() -> Vec<str> {
+    let out = Vec.with_capacity<str>(10u64)
+    out.push("render.frame")
+    out.push("render.contact_sheet")
+    out.push("render.sequence")
+    out.push("bake.physics")
+    out.push("rigid.solve")
+    out.push("asset.export")
+    out.push("asset.import")
+    out.push("session.open")
+    out.push("session.save")
+    out.push("program.run")
+    out
+}
+
+pub fn accepts_job_options(cmd: str) -> bool {
+    !cmd.starts_with("job.")
+}
+
+pub fn phase_commands() -> Vec<str> {
+    let out = Vec.with_capacity<str>(4u64)
+    out.push("spatial.clearance")
+    out.push("render.frame")
+    out.push("render.contact_sheet")
+    out.push("render.sequence")
+    out
+}
+
+pub fn gpu_slot_commands() -> Vec<str> {
+    let out = Vec.with_capacity<str>(6u64)
+    out.push("render.frame")
+    out.push("render.contact_sheet")
+    out.push("render.sequence")
+    out.push("bake.physics")
+    out.push("rigid.solve")
+    out.push("program.run")
+    out
+}
+

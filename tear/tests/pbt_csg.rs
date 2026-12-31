@@ -440,7 +440,7 @@ fn empty_boolean_returns_null() {
 // extreme scales, disjoint/identical operands and degenerate faces.
 // ---------------------------------------------------------------------------
 
-use ba_protocol::ErrorCode;
+use ba_core::engine_abi::ErrorCode;
 
 fn create_mesh(s: &mut Scene<'_>, name: &str, verts: &[[f64; 3]], faces: &[[u32; 3]]) {
     let positions: Vec<[f32; 3]> = verts.iter().map(|p| p.map(|x| x as f32)).collect();

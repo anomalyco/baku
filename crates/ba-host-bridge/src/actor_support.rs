@@ -1,14 +1,16 @@
 //! Main-thread actor helpers and the thread-local cloud-permit scope moved out
 //! of the retired daemon crate.
 
+#[cfg(feature = "farm")]
+use crate::engine_ops::Work;
 use crate::support::ServerOptions;
 #[cfg(feature = "farm")]
-use crate::server_support::Work;
+use crate::wire_min::Request;
 use ba_commands::NativeEngine;
 use ba_commands::handlers;
-use ba_protocol::BaConfig;
+use ba_core::engine_abi::BaConfig;
 #[cfg(feature = "farm")]
-use ba_protocol::{CommandError, ErrorCode, Request};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 #[cfg(feature = "farm")]
 use std::cell::RefCell;
 #[cfg(feature = "farm")]
@@ -68,10 +70,7 @@ impl CloudPermit {
         };
         let allowed_cmd = req.cmd == "render.sequence"
             || (req.cmd == "render.frame" && admitted.params()["farm"] == true);
-        if !allowed_cmd
-            || admitted.cmd() != req.cmd
-            || !admitted.params()["worker"].is_null()
-        {
+        if !allowed_cmd || admitted.cmd() != req.cmd || !admitted.params()["worker"].is_null() {
             return None;
         }
         let req_id = req.id.as_deref()?;
@@ -98,10 +97,7 @@ impl CloudPermit {
     #[allow(dead_code)]
     pub(crate) fn id(&self) -> [u8; 16] {
         let mut out = [0u8; 16];
-        for (slot, pair) in out
-            .iter_mut()
-            .zip(self.id.as_bytes().as_chunks::<2>().0)
-        {
+        for (slot, pair) in out.iter_mut().zip(self.id.as_bytes().as_chunks::<2>().0) {
             *slot = (hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]);
         }
         out
@@ -196,16 +192,15 @@ pub(crate) fn parse_bku1_cloud_permit(raw: &str) -> Result<Option<CloudPermit>, 
         })
 }
 
-
 #[cfg(feature = "farm")]
 pub(crate) fn exec_remote_bin_rpc(
     engine: &ba_core::dom::NativeEngine,
     state: &mut ba_commands::SessionState,
-    config: &ba_protocol::BaConfig,
-    call: ba_ui_rpc::binary::Call,
-) -> Result<ba_ui_rpc::binary::Response, CommandError> {
-    use ba_protocol::farm::remote_run::{RemoteRunResult, hex_lower, read_input_bundle_spec};
-    use ba_ui_rpc::binary::{Call, Response as BinResp};
+    config: &BaConfig,
+    call: crate::wire_min::binary::Call,
+) -> Result<crate::wire_min::binary::Response, CommandError> {
+    use crate::wire_min::binary::{Call, Response as BinResp};
+    use ba_commands::farm_abi::remote_run::{RemoteRunResult, hex_lower, read_input_bundle_spec};
     use std::path::Path;
 
     match call {
@@ -278,18 +273,15 @@ pub(crate) fn exec_remote_bin_rpc(
                     "Remote scene pull requires farm support enabled in host config (farm: true).",
                 ));
             }
-            let pin = state
-                .active_remote_scene(engine)
-                .cloned()
-                .ok_or_else(|| {
-                    CommandError::new(
-                        ErrorCode::InvalidState,
-                        format!(
-                            "Session '{}' has no active pinned remote scene to pull.",
-                            state.session_id
-                        ),
-                    )
-                })?;
+            let pin = state.active_remote_scene(engine).cloned().ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::InvalidState,
+                    format!(
+                        "Session '{}' has no active pinned remote scene to pull.",
+                        state.session_id
+                    ),
+                )
+            })?;
             let cloud_permit = parse_bku1_cloud_permit(&permit)?;
             let _cloud = CloudPermit::enter(cloud_permit);
             let (bytes, sha) = ba_commands::render_plan::pull_remote_scene(
@@ -372,7 +364,6 @@ pub(crate) fn log(label: &str) {
     }
 }
 
-
 pub(crate) fn trim_heap() {
     // SAFETY: glibc releases only unused pages from its own arenas.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -380,7 +371,6 @@ pub(crate) fn trim_heap() {
         libc::malloc_trim(0);
     }
 }
-
 
 /// The session's config, read once at start (with the --log-level override), and Cycles'
 /// compute device resolved from it, so scene.cycles.device decides every Cycles render from the
@@ -411,5 +401,3 @@ pub(crate) fn start(
     handlers::render::init_cycles_device(engine, &config);
     (config, status)
 }
-
-

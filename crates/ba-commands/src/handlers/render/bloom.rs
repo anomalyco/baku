@@ -6,7 +6,7 @@
 //! gamma, curves, and white balance are preserved.
 use ba_core::dom::render::RenderOutput;
 use ba_imaging::view::DisplayView;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::Value;
 use std::cell::Cell;
 

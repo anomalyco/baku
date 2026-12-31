@@ -55,21 +55,17 @@ priv fn legacy_encode_err(
     items.push(if retryable { "1" } else { "0" })
     items.push("${elapsed_bits}")
     let bsl = codec_encode_bsl_strs(items)
-    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_ERR, bsl) != 0 {
-        return Vec.new<u8>()
+    match proto_legacy_encode_err(bsl) {
+        .Ok(out) => out,
+        .Err(_) => Vec.new<u8>(),
     }
-    ba_bridge.take_out_bytes()
 }
 
-priv fn legacy_encode_ctrl(ctrl_kind: u32, fields: [u8]) -> Vec<u8> needs { ba_bridge.Bridge } {
-    let w = BinWriter.with_capacity(4u64 + fields.len())
-    w.write_u32(ctrl_kind)
-    w.write_bytes(fields)
-    let buf = BinWriter.into_vec(move w)
-    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_CTRL, buf) != 0 {
-        return Vec.new<u8>()
+priv fn legacy_encode_ctrl(ctrl_kind: u32, fields: [u8]) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+    match proto_encode_ctrl(ctrl_kind, fields) {
+        .Ok(out) => out,
+        .Err(_) => Vec.new<u8>(),
     }
-    ba_bridge.take_out_bytes()
 }
 
 priv fn legacy_write_opt_id(mut w: BinWriter, has_id: bool, id: str) {
@@ -81,7 +77,7 @@ priv fn legacy_write_opt_id(mut w: BinWriter, has_id: bool, id: str) {
     }
 }
 
-priv fn legacy_write_keepalive(fd: i32) -> bool needs { Os, ba_bridge.Bridge } {
+priv fn legacy_write_keepalive(fd: i32) -> bool needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let empty = Vec.new<u8>()
     let ka = legacy_encode_ctrl(ba_bridge.CTRL_KEEPALIVE, empty)
     if ka.is_empty() {
@@ -90,7 +86,7 @@ priv fn legacy_write_keepalive(fd: i32) -> bool needs { Os, ba_bridge.Bridge } {
     proto_write_legacy_frame(fd, ka)
 }
 
-priv fn legacy_encode_stopping(has_id: bool, id: str, elapsed_bits: u64) -> Vec<u8> needs { ba_bridge.Bridge } {
+priv fn legacy_encode_stopping(has_id: bool, id: str, elapsed_bits: u64) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let w = BinWriter.with_capacity(24u64 + id.len())
     legacy_write_opt_id(mut w, has_id, id)
     w.write_u64(elapsed_bits)
@@ -102,7 +98,7 @@ priv fn legacy_encode_parking(
     id: str,
     elapsed_bits: u64,
     session_id: str,
-) -> Vec<u8> needs { ba_bridge.Bridge } {
+) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let w = BinWriter.with_capacity(32u64 + id.len() + session_id.len())
     legacy_write_opt_id(mut w, has_id, id)
     w.write_u64(elapsed_bits)
@@ -110,14 +106,14 @@ priv fn legacy_encode_parking(
     legacy_encode_ctrl(ba_bridge.CTRL_PARKING_ERR, BinWriter.into_vec(move w))
 }
 
-priv fn legacy_encode_auth_err(has_id: bool, id: str, elapsed_bits: u64) -> Vec<u8> needs { ba_bridge.Bridge } {
+priv fn legacy_encode_auth_err(has_id: bool, id: str, elapsed_bits: u64) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let w = BinWriter.with_capacity(24u64 + id.len())
     legacy_write_opt_id(mut w, has_id, id)
     w.write_u64(elapsed_bits)
     legacy_encode_ctrl(ba_bridge.CTRL_AUTH_ERR, BinWriter.into_vec(move w))
 }
 
-priv fn legacy_encode_protocol_err(has_id: bool, id: str, client_proto: u32) -> Vec<u8> needs { ba_bridge.Bridge } {
+priv fn legacy_encode_protocol_err(has_id: bool, id: str, client_proto: u32) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let w = BinWriter.with_capacity(16u64 + id.len())
     legacy_write_opt_id(mut w, has_id, id)
     w.write_u32(client_proto)
@@ -130,7 +126,7 @@ priv fn legacy_encode_scene_replace_busy(
     elapsed_bits: u64,
     session_id: str,
     cmd: str,
-) -> Vec<u8> needs { ba_bridge.Bridge } {
+) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let w = BinWriter.with_capacity(48u64 + id.len() + session_id.len() + cmd.len())
     legacy_write_opt_id(mut w, has_id, id)
     w.write_u64(elapsed_bits)
@@ -223,7 +219,7 @@ priv fn legacy_check_session_busy(
     elapsed_bits: u64,
     session_id: str,
     cmd: str,
-) -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge } {
+) -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let filter_items = Vec.new<str>()
     filter_items.push("state")
     filter_items.push("queued")
@@ -301,14 +297,15 @@ priv fn legacy_wake_reply(
     w.write_lp_str(session_id)
     w.write_bytes(resp)
     let buf = BinWriter.into_vec(move w)
-    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_PATCH_WAKE, buf) != 0 {
-        if !is_ping_probe {
-            Os.atomic_store(ctx.gpu_downgrade, 1u64)
-        }
-        return resp
+    match proto_legacy_patch_wake(buf) {
+        .Ok((0, patched)) => if patched.is_empty() { resp } else { patched },
+        _ => {
+            if !is_ping_probe {
+                Os.atomic_store(ctx.gpu_downgrade, 1u64)
+            }
+            resp
+        },
     }
-    let patched = ba_bridge.take_out_bytes()
-    if patched.is_empty() { resp } else { patched }
 }
 
 priv fn legacy_parse_admit(raw: [u8]) -> Option<LegacyAdmit> {
@@ -360,21 +357,27 @@ priv fn legacy_validate_job(
     let w = BinWriter.with_capacity(cmd_bsl.len() + params_blob.len())
     w.write_bytes(cmd_bsl)
     w.write_bytes(params_blob)
-    let rc = ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_VALIDATE_JOB, BinWriter.into_vec(move w))
-    if rc == 0 {
-        return .None
+    let payload = BinWriter.into_vec(move w)
+    match proto_legacy_validate_job(payload) {
+        .Ok((0, _out)) => {
+            return .None
+        },
+        .Ok((1, out)) => {
+            let parts = ba_bridge.decode_bsl(out)
+            let code = if parts.len() > 0u64 { parts[0].clone() } else { "VALIDATION_ERROR" }
+            let msg = if parts.len() > 1u64 { parts[1].clone() } else { "invalid parameters" }
+            let hint = if parts.len() > 2u64 { parts[2].clone() } else { "" }
+            let resp = legacy_encode_err(has_id, id, code, msg, hint, "", false, elapsed_bits)
+            return .Some(move resp)
+        },
+        .Ok((_rc, _out)) => {
+            return .None
+        },
+        .Err(err) => {
+            let resp = legacy_encode_err(has_id, id, "VALIDATION_ERROR", err, "", "", false, elapsed_bits)
+            return .Some(move resp)
+        },
     }
-    if rc == 1 {
-        let parts = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
-        let code = if parts.len() > 0u64 { parts[0].clone() } else { "VALIDATION_ERROR" }
-        let msg = if parts.len() > 1u64 { parts[1].clone() } else { "invalid parameters" }
-        let hint = if parts.len() > 2u64 { parts[2].clone() } else { "" }
-        let resp = legacy_encode_err(has_id, id, code, msg, hint, "", false, elapsed_bits)
-        return .Some(move resp)
-    }
-    let err = ba_bridge.take_err_str()
-    let resp = legacy_encode_err(has_id, id, "VALIDATION_ERROR", err, "", "", false, elapsed_bits)
-    .Some(move resp)
 }
 
 /// Serve a persistent legacy v6 connection; `first_pre` is the already-read
@@ -384,7 +387,7 @@ pub fn legacy_serve_conn(
     fd: i32,
     first_pre: [u8],
     meta: DaemonMeta,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs } {
     let first = true
     while !ctx_is_shutdown(ctx) {
         let len_buf = if first {
@@ -432,19 +435,23 @@ pub fn legacy_serve_conn(
 
         let started_ns = std.perf.now_ns()
 
-        // Decode envelope via PROTO_LEGACY_DECODE.
-        let drc = ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_DECODE, raw_req)
-        if drc != 0 {
-            if drc == 1 {
-                let err_resp = ba_bridge.take_out_bytes()
-                let _ = proto_write_legacy_frame(fd, err_resp)
-            } else {
-                let err = ba_bridge.take_err_str()
+        // Decode envelope via proto_legacy_decode.
+        let drc = 0i32
+        let dec = Vec.new<u8>()
+        match proto_legacy_decode(raw_req) {
+            .Ok((rc, out)) => {
+                drc = rc
+                dec = out
+            },
+            .Err(err) => {
                 legacy_send_parse_error(fd, "Invalid request: ${err}")
-            }
+                break
+            },
+        }
+        if drc != 0 {
+            let _ = proto_write_legacy_frame(fd, dec)
             break
         }
-        let dec = ba_bridge.take_out_bytes()
         let dr = BinReader.new(dec)
         let .Some(proto_ver) = dr.read_u32() else { break }
         let .Some(has_id) = dr.read_bool() else { break }
@@ -476,25 +483,35 @@ pub fn legacy_serve_conn(
             continue
         }
 
-        // Admit & classify via PROTO_LEGACY_ADMIT.
-        let arc = ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ADMIT, raw_req)
+        // Admit & classify via proto_legacy_admit.
+        let arc = 0i32
+        let admitted = Vec.new<u8>()
+        let admit_err = ""
+        match proto_legacy_admit(raw_req) {
+            .Ok((rc, out)) => {
+                arc = rc
+                admitted = out
+            },
+            .Err(err) => {
+                admit_err = err
+                arc = -1i32
+            },
+        }
         if arc != 0 {
             if arc == 1 {
-                let err_resp = ba_bridge.take_out_bytes()
-                if !proto_write_legacy_frame(fd, err_resp) {
+                if !proto_write_legacy_frame(fd, admitted) {
                     break
                 }
                 continue
             }
             let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
-            let err = ba_bridge.take_err_str()
-            let resp = legacy_encode_err(has_id, req_id, "INTERNAL_ERROR", err, "", "", false, eb)
+            let resp = legacy_encode_err(has_id, req_id, "INTERNAL_ERROR", admit_err, "", "", false, eb)
             if !proto_write_legacy_frame(fd, resp) {
                 break
             }
             continue
         }
-        let .Some(adm) = legacy_parse_admit(ba_bridge.take_out_bytes()) else {
+        let .Some(adm) = legacy_parse_admit(admitted) else {
             break
         }
 
@@ -573,7 +590,7 @@ priv fn legacy_handle_park_clean(
     adm: LegacyAdmit,
     meta: DaemonMeta,
     started_ns: u64,
-) -> bool needs { Os, ba_bridge.Bridge, std.sys.Process } {
+) -> bool needs { Os, ba_bridge.Bridge, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let epoch = ctx_work_sequence(ctx)
     let target = match proto_bsl_kv_get(adm.extra_kv, "target") { .Some(v) => v, .None => "" }
     let req_build = match proto_bsl_kv_get(adm.extra_kv, "build") { .Some(v) => v, .None => "" }
@@ -655,7 +672,7 @@ priv fn legacy_handle_admitted(
     raw_req: [u8],
     meta: DaemonMeta,
     started_ns: u64,
-) -> bool needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+) -> bool needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     if adm.cmd.starts_with("job.") || adm.cmd == "config.get" {
         let _ = ctx_claim(ctx, adm.cmd)
     }
@@ -699,7 +716,7 @@ priv fn legacy_try_control_plane(
     adm: LegacyAdmit,
     meta: DaemonMeta,
     started_ns: u64,
-) -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+) -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     if adm.cmd == "session.status" {
         let status_blob = ctx_get_status(ctx)
         if status_blob.is_empty() {
@@ -805,7 +822,7 @@ priv fn legacy_handle_job_control(
     req_id: str,
     adm: LegacyAdmit,
     started_ns: u64,
-) -> Vec<u8> needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+) -> Vec<u8> needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
     if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb) is .Some(err_resp) {
         return err_resp
@@ -881,7 +898,7 @@ priv fn legacy_handle_job_control(
     )
 }
 
-priv fn legacy_write_job_event(fd: i32, event_bin: [u8]) -> bool needs { Os, ba_bridge.Bridge } {
+priv fn legacy_write_job_event(fd: i32, event_bin: [u8]) -> bool needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     if event_bin.is_empty() {
         return true
     }
@@ -900,7 +917,7 @@ priv fn legacy_handle_job_wait(
     req_id: str,
     adm: LegacyAdmit,
     started_ns: u64,
-) -> bool needs { Os, ba_bridge.Bridge } {
+) -> bool needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let eb0 = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
     if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb0) is .Some(err_resp) {
         return proto_write_legacy_frame(fd, err_resp)
@@ -1065,7 +1082,7 @@ priv fn legacy_submit_job(
     adm: LegacyAdmit,
     meta: DaemonMeta,
     started_ns: u64,
-) -> Vec<u8> needs { Os, ba_bridge.Bridge, std.sys.Clock } {
+) -> Vec<u8> needs { Os, ba_bridge.Bridge, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     let eb0 = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
 
     let scene_replace = adm.scene_replace || ctx_replaces_scene(adm.cmd)
@@ -1151,21 +1168,24 @@ priv fn legacy_dispatch_sync(
     raw_req: [u8],
     meta: DaemonMeta,
     started_ns: u64,
-) -> bool needs { Os, ba_bridge.Bridge } {
+) -> bool needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     let scene_replace = adm.scene_replace || ctx_replaces_scene(adm.cmd)
 
     // Check if this is a direct-interceptable `program.run` so Blood's hotload.blood owns dlopen.
     let is_blood_prog = false
     let plugin_path = ""
     if adm.cmd == "program.run" {
-        if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_EXTRACT_PROG, raw_req) == 0 {
-            let pr = BinReader.new(ba_bridge.take_out_bytes())
-            if pr.read_lp_str() is .Some(pp) {
-                if !pp.is_empty() {
-                    plugin_path = pp
-                    is_blood_prog = true
+        match proto_legacy_extract_prog(raw_req) {
+            .Ok((0, out)) => {
+                let pr = BinReader.new(out)
+                if pr.read_lp_str() is .Some(pp) {
+                    if !pp.is_empty() {
+                        plugin_path = pp
+                        is_blood_prog = true
+                    }
                 }
-            }
+            },
+            _ => {},
         }
     }
 

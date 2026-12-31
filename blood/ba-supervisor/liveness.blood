@@ -1,0 +1,456 @@
+namespace ba_supervisor
+
+@derive(Copy)
+pub struct Holder {
+    pub pid: u32,
+    pub started_at: f64,
+    pub process_created_at: Option<u64>,
+}
+
+pub enum Liveness {
+    Gone,
+    Alive { holder: Option<Holder> },
+}
+
+pub struct FileLock {
+    pub fd: i64,
+    pub path: str,
+}
+
+pub struct OwnedDir {
+    pub fd: i64,
+    pub path: str,
+}
+
+pub fn file_lock_acquire(path: str) -> Result<FileLock, str> needs { SupOs, std.sys.Fs } {
+    match std.path.parent_view(path.clone()) {
+        .Some(p) => {
+            if p.len() > 0u64 {
+                let r = try { std.sys.Fs.make_dir_all(p.to_owned())? } catch { std.sys.IoError { .. } => {
+                    return .Err("create lock directory ${p}: io error")
+                } }
+                let _ = r
+            }
+        }
+        .None => {}
+    }
+    let fd = sos_open_file_nofollow(path.clone(), SOS_OPEN_RW_CREATE, 0o600u32)?
+    match sos_flock_ex(fd) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sos_close(fd)
+            return .Err(e)
+        }
+    }
+    .Ok(FileLock { fd: fd, path: path.clone() })
+}
+
+pub fn file_lock_try(path: str) -> Result<Option<FileLock>, str> needs { SupOs, std.sys.Fs } {
+    match std.path.parent_view(path.clone()) {
+        .Some(p) => {
+            if p.len() > 0u64 {
+                let r = try { std.sys.Fs.make_dir_all(p.to_owned())? } catch { std.sys.IoError { .. } => {
+                    return .Err("create lock directory ${p}: io error")
+                } }
+                let _ = r
+            }
+        }
+        .None => {}
+    }
+    let fd = sos_open_file_nofollow(path.clone(), SOS_OPEN_RW_CREATE, 0o600u32)?
+    match sos_flock_try_ex(fd) {
+        .Ok(locked) => {
+            if locked {
+                .Ok(.Some(FileLock { fd: fd, path: path.clone() }))
+            } else {
+                sos_close(fd)
+                .Ok(.None)
+            }
+        }
+        .Err(e) => {
+            sos_close(fd)
+            .Err(e)
+        }
+    }
+}
+
+pub fn file_lock_release(move l: FileLock) needs { SupOs } {
+    sos_flock_unlock(l.fd)
+    sos_close(l.fd)
+}
+
+pub fn locked_at(fd: i64, path: str) -> bool needs { SupOs } {
+    sos_same_file(fd, path)
+}
+
+pub fn life_lock_record_json(pid: u32) -> str needs { SupOs } {
+    let obj = std.json.object()
+    obj.push("pid", std.json.Value.from_u64(pid.to_u64()))
+    obj.push("started_at", std.json.Value.from_f64(now_secs_f64()))
+    if sos_is_windows() {
+        let created = sos_proc_created_at(pid)
+        if created != 0u64 {
+            obj.push("process_created_at", std.json.Value.from_u64(created))
+        }
+    }
+    ba_protocol.json_encode_sorted(obj.finish())
+}
+
+pub fn life_lock_acquire(path: str) -> Result<FileLock, str> needs { SupOs, std.sys.Fs } {
+    match std.path.parent_view(path.clone()) {
+        .Some(p) => {
+            if p.len() > 0u64 {
+                let _ = try { std.sys.Fs.make_dir_all(p.to_owned())? } catch { std.sys.IoError { .. } => {} }
+            }
+        }
+        .None => {}
+    }
+    loop {
+        let fd = sos_open_lock(path.clone(), true, false)?
+        match sos_flock_ex(fd) {
+            .Ok(_) => {}
+            .Err(e) => {
+                sos_close(fd)
+                return .Err(e)
+            }
+        }
+        if !locked_at(fd, path.clone()) {
+            sos_flock_unlock(fd)
+            sos_close(fd)
+            continue
+        }
+        let rec = life_lock_record_json(sos_getpid())
+        match sos_fd_write_replace(fd, std.bytes.of_str(rec)) {
+            .Ok(_) => {}
+            .Err(e) => {
+                sos_flock_unlock(fd)
+                sos_close(fd)
+                return .Err(e)
+            }
+        }
+        return .Ok(FileLock { fd: fd, path: path.clone() })
+    }
+}
+
+pub fn life_lock_release(move l: FileLock) needs { SupOs } {
+    if sos_same_file(l.fd, l.path.clone()) {
+        let _ = sos_unlink(l.path.clone())
+    }
+    sos_flock_unlock(l.fd)
+    sos_close(l.fd)
+}
+
+priv fn parse_holder(text: str) -> Option<Holder> {
+    let v = try { std.json.Value.parse(std.text.trim(text))? } catch { _ => { return .None } }
+    let pid_u64 = match ba_protocol.json_u64(v.clone(), "pid") {
+        .Some(n) => n
+        .None => { return .None }
+    }
+    if pid_u64 > 0xffffffffu64 { return .None }
+    let started = match ba_protocol.json_f64(v.clone(), "started_at") {
+        .Some(f) => f
+        .None => { return .None }
+    }
+    let created = ba_protocol.json_u64(v, "process_created_at")
+    .Some(Holder { pid: pid_u64.to_u32(), started_at: started, process_created_at: created })
+}
+
+pub fn probe_lock(path: str) -> Liveness needs { SupOs } {
+    loop {
+        let pb = std.bytes.of_str(path.clone())
+        let fd = SupOs.open_lock(pb, 0i32, 1i32)
+        if fd < 0i64 {
+            if SupOs.last_errno() == 2i32 {
+                return .Gone
+            }
+            return .Alive { holder: .None }
+        }
+        let rc = SupOs.flock_try_sh(fd)
+        if rc < 0i32 {
+            sos_close(fd)
+            return .Alive { holder: .None }
+        }
+        if rc == 1i32 {
+            sos_flock_unlock(fd)
+            sos_close(fd)
+            return .Gone
+        }
+        let holder: Option<Holder> = match sos_fd_read_all(fd) {
+            .Ok(bytes) => parse_holder(std.text.from_utf8_lossy(bytes))
+            .Err(_) => Option.None
+        }
+        let st = sos_lstat(path.clone())
+        if !st.exists {
+            sos_close(fd)
+            return .Gone
+        }
+        if !locked_at(fd, path.clone()) {
+            sos_close(fd)
+            continue
+        }
+        sos_close(fd)
+        return .Alive { holder: holder }
+    }
+}
+
+priv fn live_holder(l: Liveness) -> Option<Holder> {
+    match l {
+        .Alive { holder } => holder
+        .Gone => .None
+    }
+}
+
+priv fn opt_u64_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y
+            .None => false
+        }
+        .None => match b {
+            .None => true
+            .Some(_) => false
+        }
+    }
+}
+
+priv fn same_holder(a: Holder, b: Holder) -> bool {
+    a.pid == b.pid && a.started_at == b.started_at &&
+        opt_u64_eq(a.process_created_at, b.process_created_at)
+}
+
+priv fn still_holder(path: str, holder: Holder) -> bool needs { SupOs } {
+    match live_holder(probe_lock(path)) {
+        .Some(h) => same_holder(h, holder)
+        .None => false
+    }
+}
+
+pub fn signal_holder(path: str, kill: bool) -> Result<bool, str> needs { SupOs } {
+    let holder = match live_holder(probe_lock(path.clone())) {
+        .Some(h) => h
+        .None => { return .Ok(false) }
+    }
+    if sos_is_linux() {
+        let pidfd = SupOs.pidfd_open(holder.pid)
+        if pidfd < 0i64 {
+            let e = SupOs.last_errno()
+            if e == 3i32 { return .Ok(false) }
+            return .Err(sos_errno_msg("pidfd_open ${holder.pid}", e))
+        }
+        if !still_holder(path, holder) {
+            sos_close(pidfd)
+            return .Ok(false)
+        }
+        let rc = SupOs.pidfd_send(pidfd, if kill { 1i32 } else { 0i32 })
+        let e = SupOs.last_errno()
+        sos_close(pidfd)
+        if rc == 0i32 {
+            return .Ok(true)
+        }
+        if e == 3i32 {
+            return .Ok(false)
+        }
+        return .Err(sos_errno_msg("pidfd_send_signal", e))
+    }
+    if !still_holder(path, holder) {
+        return .Ok(false)
+    }
+    if sos_is_windows() && holder.process_created_at is .None {
+        return .Ok(false)
+    }
+    sos_proc_signal(holder.pid, holder.process_created_at ?? 0u64, kill)
+}
+
+pub fn wait_gone(path: str, timeout_ms: u64) -> bool needs { SupOs } {
+    let deadline = sos_mono_ms() + timeout_ms
+    loop {
+        match probe_lock(path.clone()) {
+            .Gone => { return true }
+            .Alive { .. } => {}
+        }
+        if sos_mono_ms() >= deadline {
+            return false
+        }
+        sos_sleep_ms(10u64)
+    }
+}
+
+pub fn prune_stale_scratch_dirs(root: str) needs { SupOs, std.sys.Fs } {
+    let scratch = ba_protocol.scratch_dir_in(root.clone())
+    let entries = try { std.sys.Fs.list(scratch.clone())? } catch { std.sys.IoError { .. } => {
+        return
+    } }
+    let me = sos_getpid()
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let name = entry.name.clone()
+        let pair = try { std.text.rsplit_once(name.clone(), "-")? } catch { _ => {
+            continue
+        } }
+        let session = pair.before.clone()
+        let pid_text = pair.after.clone()
+        if session.len() == 0u64 || pid_text.len() == 0u64 {
+            continue
+        }
+        let digits = std.bytes.of_str(pid_text.clone())
+        let all_digits = true
+        for b in digits {
+            if b < '0' || b > '9' { all_digits = false }
+        }
+        if !all_digits {
+            continue
+        }
+        if validate_session_id(session.clone()).is_err() {
+            continue
+        }
+        let pid_u64 = try { std.text.parse_u64(pid_text.clone())? } catch { _ => {
+            continue
+        } }
+        if pid_u64 == 0u64 || pid_u64 > 0xffffffffu64 {
+            continue
+        }
+        let pid = pid_u64.to_u32()
+        if pid == me || sos_proc_alive(pid, 0u64) {
+            continue
+        }
+        match probe_lock(life_lock_path(root.clone(), session.clone())) {
+            .Alive { holder: .Some(h) } => {
+                if h.pid != pid {
+                    continue
+                }
+            }
+            _ => {}
+        }
+        if sos_stat(session_record_path(root.clone(), session.clone())).is_file {
+            continue
+        }
+        let _ = remove_unowned_dir(std.path.join(scratch.clone(), name))
+    }
+}
+
+priv fn owner_lock_path(dir: str) -> str {
+    std.path.join(dir, ".ba-owner.lock")
+}
+
+pub fn owned_dir_create(path: str) -> Result<OwnedDir, str> needs { SupOs } {
+    loop {
+        sos_mkdir_0700(path.clone())?
+        let target = if sos_is_windows() {
+            owner_lock_path(path.clone())
+        } else {
+            path.clone()
+        }
+        let fd = if sos_is_windows() {
+            sos_open_lock(target.clone(), true, false)?
+        } else {
+            sos_open_dir(target.clone())?
+        }
+        match sos_flock_ex(fd) {
+            .Ok(_) => {}
+            .Err(e) => {
+                sos_close(fd)
+                return .Err(e)
+            }
+        }
+        if !locked_at(fd, target.clone()) {
+            sos_flock_unlock(fd)
+            sos_close(fd)
+            continue
+        }
+        return .Ok(OwnedDir { fd: fd, path: path.clone() })
+    }
+}
+
+pub fn owned_dir_release(move d: OwnedDir) needs { SupOs } {
+    let target = if sos_is_windows() { owner_lock_path(d.path.clone()) } else { d.path.clone() }
+    if locked_at(d.fd, target) {
+        let _ = sos_remove_tree(d.path.clone())
+    }
+    sos_flock_unlock(d.fd)
+    sos_close(d.fd)
+}
+
+pub fn dir_owned(path: str) -> bool needs { SupOs } {
+    if sos_is_windows() {
+        let sentinel = owner_lock_path(path.clone())
+        let st = sos_lstat(sentinel.clone())
+        if !st.exists {
+            return false
+        }
+        let fd = SupOs.open_lock(std.bytes.of_str(sentinel.clone()), 0i32, 1i32)
+        if fd < 0i64 {
+            return true
+        }
+        let rc = SupOs.flock_try_sh(fd)
+        let owned = if rc == 1i32 {
+            sos_flock_unlock(fd)
+            false
+        } else {
+            true
+        }
+        sos_close(fd)
+        return owned
+    }
+    match sos_open_dir(path.clone()) {
+        .Ok(fd) => {
+            let rc = SupOs.flock_try_sh(fd)
+            let owned = if rc == 1i32 {
+                sos_flock_unlock(fd)
+                false
+            } else {
+                true
+            }
+            sos_close(fd)
+            owned
+        }
+        .Err(_) => sos_lstat(path).exists
+    }
+}
+
+pub fn remove_unowned_dir(path: str) -> bool needs { SupOs } {
+    if sos_is_windows() {
+        let sentinel = owner_lock_path(path.clone())
+        let fd = match sos_open_lock(sentinel.clone(), true, false) {
+            .Ok(f) => f
+            .Err(_) => -1i64
+        }
+        if fd < 0i64 {
+            if !sos_lstat(path.clone()).exists {
+                return false
+            }
+            return sos_rmdir(path) is .Ok(_)
+        }
+        let locked = sos_flock_try_ex(fd)
+        if locked is .Ok(true) && locked_at(fd, sentinel.clone()) {
+            let ok = sos_remove_tree(path) is .Ok(_)
+            sos_flock_unlock(fd)
+            sos_close(fd)
+            return ok
+        }
+        sos_close(fd)
+        return false
+    }
+    match sos_open_dir(path.clone()) {
+        .Ok(fd) => {
+            match sos_flock_try_ex(fd) {
+                .Ok(true) => {
+                    if !locked_at(fd, path.clone()) {
+                        sos_close(fd)
+                        return false
+                    }
+                    let ok = sos_remove_tree(path) is .Ok(_)
+                    sos_flock_unlock(fd)
+                    sos_close(fd)
+                    ok
+                }
+                _ => {
+                    sos_close(fd)
+                    false
+                }
+            }
+        }
+        .Err(_) => false
+    }
+}

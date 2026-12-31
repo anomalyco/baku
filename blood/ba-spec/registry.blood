@@ -1,0 +1,286 @@
+namespace ba_spec
+
+// Canonical command registry with fast single-command lookup
+// (crates/ba-spec/src/registry.rs).
+
+pub struct SpecRegistry {
+    pub specs: Vec<CommandSpec>,
+    pub functions: Vec<CommandSpec>,
+}
+
+pub fn parse_command_spec_value(v: std.json.Value) -> Option<CommandSpec> {
+    let name = match spec_j_str(v, "name") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let category = spec_j_str(v, "category") ?? ""
+    let summary = spec_j_str(v, "summary") ?? ""
+    let description = spec_j_str(v, "description") ?? ""
+    let side_effects = spec_j_str(v, "side_effects") ?? ""
+    let cost_hint = spec_j_str(v, "cost_hint") ?? ""
+    let params_schema = spec_j_normalize_numbers(spec_j_get(v, "params_schema") ?? spec_j_empty_object())
+    let result_schema = spec_j_normalize_numbers(spec_j_get(v, "result_schema") ?? spec_j_empty_object())
+    let examples = Vec.new<CommandExample>()
+    match spec_j_get(v, "examples") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let ex = items[i].clone()
+                let note = spec_j_str(ex, "note") ?? ""
+                let params = spec_j_normalize_numbers(spec_j_get(ex, "params") ?? std.json.Value.Null)
+                examples.push(CommandExample { params, note })
+            }
+        }
+        _ => {}
+    }
+    let mutating = spec_j_bool(v, "mutating") ?? false
+    let returns_image = spec_j_bool(v, "returns_image") ?? false
+    let plane = if (spec_j_str(v, "plane") ?? "scene") == "control" { CommandPlane.Control } else { CommandPlane.Scene }
+    let scene_write = match spec_j_get(v, "scene_write") {
+        .Some(.Str { value }) => {
+            if value == "always" {
+                SceneWrite.Always
+            } else {
+                SceneWrite.Never
+            }
+        }
+        .Some(sw) => match spec_j_str(sw, "when") {
+            .Some(param) => SceneWrite.When { param },
+            .None => SceneWrite.Never,
+        },
+        .None => SceneWrite.Never,
+    }
+    .Some(CommandSpec {
+        name,
+        category,
+        summary,
+        description,
+        side_effects,
+        cost_hint,
+        params_schema,
+        result_schema,
+        examples,
+        mutating,
+        scene_write,
+        returns_image,
+        plane,
+    })
+}
+
+pub fn parse_command_spec_json(raw: str) -> Option<CommandSpec> {
+    let parsed = std.json.Value.parse(raw) ?? std.json.Value.Null
+    if !parsed.is_object() {
+        return .None
+    }
+    parse_command_spec_value(parsed)
+}
+
+pub fn SpecRegistry.load_all() -> SpecRegistry {
+    let specs = Vec.with_capacity<CommandSpec>(76u64)
+    let names = all_command_names()
+    for i in 0..names.len() {
+        if parse_command_spec_json(raw_command_json(names[i]) ?? "") is .Some(spec) {
+            specs.push(spec)
+        }
+    }
+    specs.sort_by { a, b => spec_str_cmp(a.name, b.name) }
+    let functions = Vec.with_capacity<CommandSpec>(9u64)
+    let fnames = all_script_function_names()
+    for i in 0..fnames.len() {
+        if parse_command_spec_json(raw_script_function_json(fnames[i]) ?? "") is .Some(spec) {
+            functions.push(spec)
+        }
+    }
+    functions.sort_by { a, b => spec_str_cmp(a.name, b.name) }
+    SpecRegistry { specs, functions }
+}
+
+pub fn SpecRegistry.script_function(r: SpecRegistry, name: str) -> Option<CommandSpec> {
+    for i in 0..r.functions.len() {
+        if r.functions[i].name == name {
+            return .Some(r.functions[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn SpecRegistry.describable(r: SpecRegistry, name: str) -> Option<CommandSpec> {
+    if r.get(name) is .Some(s) {
+        return .Some(s)
+    }
+    if r.get_by_mcp_name(name) is .Some(s) {
+        return .Some(s)
+    }
+    r.script_function(name)
+}
+
+pub fn SpecRegistry.find_command(name: str) -> Option<CommandSpec> {
+    let raw = raw_command_json(name) ?? return .None
+    parse_command_spec_json(raw)
+}
+
+pub fn SpecRegistry.find_script_function(name: str) -> Option<CommandSpec> {
+    let raw = raw_script_function_json(name) ?? return .None
+    parse_command_spec_json(raw)
+}
+
+pub fn SpecRegistry.get(r: SpecRegistry, name: str) -> Option<CommandSpec> {
+    for i in 0..r.specs.len() {
+        if r.specs[i].name == name {
+            return .Some(r.specs[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn SpecRegistry.get_by_mcp_name(r: SpecRegistry, mcp_name: str) -> Option<CommandSpec> {
+    for i in 0..r.specs.len() {
+        if r.specs[i].mcp_tool_name() == mcp_name {
+            return .Some(r.specs[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn SpecRegistry.all(r: SpecRegistry) -> Vec<CommandSpec> {
+    let out = Vec.with_capacity<CommandSpec>(r.specs.len())
+    for i in 0..r.specs.len() {
+        out.push(r.specs[i].clone())
+    }
+    out
+}
+
+pub fn SpecRegistry.via_exec(name: str) -> bool {
+    if name.starts_with("anim.") || name.starts_with("rig.") {
+        return true
+    }
+    match name {
+        "texture.extract" => true,
+        "texture.project" => true,
+        "texture.delight" => true,
+        "image.stats" => true,
+        "image.diff" => true,
+        "image.resize" => true,
+        "export.glb" => true,
+        "mesh.sculpt_strokes" => true,
+        "mesh.remesh" => true,
+        "mesh.boolean" => true,
+        "mesh.inspect" => true,
+        "mesh.decimate" => true,
+        "bake.cycles" => true,
+        "bake.maps" => true,
+        "bake.snow" => true,
+        "mesh.from_buffers" => true,
+        "mesh.compare" => true,
+        "mesh.evaluate" => true,
+        "spatial.clearance" => true,
+        "spatial.section" => true,
+        "spatial.lasso" => true,
+        "scene.lint" => true,
+        "rigid.solve" => true,
+        "snow.solve" => true,
+        "rigid.presets" => true,
+        "mocap.import_bvh" => true,
+        "mocap.import_smpl" => true,
+        "mocap.apply_bmot" => true,
+        "mocap.export_bmot" => true,
+        "mocap.info" => true,
+        _ => false,
+    }
+}
+
+pub fn SpecRegistry.mcp_commands(r: SpecRegistry) -> Vec<CommandSpec> {
+    let out = Vec.new<CommandSpec>()
+    for i in 0..r.specs.len() {
+        if !SpecRegistry.via_exec(r.specs[i].name) {
+            out.push(r.specs[i].clone())
+        }
+    }
+    out
+}
+
+pub fn SpecRegistry.names(r: SpecRegistry) -> Vec<str> {
+    let out = Vec.with_capacity<str>(r.specs.len())
+    for i in 0..r.specs.len() {
+        out.push(r.specs[i].name.clone())
+    }
+    out
+}
+
+pub fn SpecRegistry.cli_aliases(r: SpecRegistry) -> Vec<CommandSpec> {
+    let out = Vec.new<CommandSpec>()
+    for i in 0..r.functions.len() {
+        let cat = r.functions[i].category
+        if cat == "cloth" || cat == "softbody" {
+            out.push(r.functions[i].clone())
+        }
+    }
+    out
+}
+
+pub fn SpecRegistry.categories(r: SpecRegistry) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..r.specs.len() {
+        let cat = r.specs[i].category.clone()
+        if !out.contains(cat) {
+            out.push(cat)
+        }
+    }
+    out.sort_by { a, b => spec_str_cmp(a, b) }
+    out
+}
+
+pub fn SpecRegistry.by_category(r: SpecRegistry, cat: str) -> Vec<CommandSpec> {
+    let out = Vec.new<CommandSpec>()
+    for i in 0..r.specs.len() {
+        if r.specs[i].category == cat {
+            out.push(r.specs[i].clone())
+        }
+    }
+    out
+}
+
+pub fn SpecRegistry.by_category_map(r: SpecRegistry) -> Vec<(str, Vec<CommandSpec>)> {
+    let cats = r.categories()
+    let out = Vec.with_capacity<(str, Vec<CommandSpec>)>(cats.len())
+    for i in 0..cats.len() {
+        let c = cats[i].clone()
+        out.push((c.clone(), r.by_category(c)))
+    }
+    out
+}
+
+pub fn SpecRegistry.search(r: SpecRegistry, query: str) -> Vec<CommandSpec> {
+    let q = std.text.lower(query)
+    let out = Vec.new<CommandSpec>()
+    for i in 0..r.specs.len() {
+        let s = r.specs[i].clone()
+        if std.text.contains(std.text.lower(s.name), q)
+            || std.text.contains(std.text.lower(s.summary), q)
+            || std.text.contains(std.text.lower(s.description), q)
+            || std.text.contains(std.text.lower(s.category), q)
+        {
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn fast_writes_scene(name: str, params: std.json.Value) -> bool {
+    let (kind, param) = fast_scene_write(name)
+    if kind == 1u8 {
+        return true
+    }
+    if kind == 2u8 {
+        return match spec_j_get(params, param) {
+            .Some(v) => v.as_bool() == .Some(true),
+            .None => false,
+        }
+    }
+    false
+}
+
+pub fn mesh_op_schema(name: str) -> Option<std.json.Value> {
+    let raw = raw_mesh_op_schema_json(name) ?? return .None
+    let parsed = spec_j_normalize_numbers(std.json.Value.parse(raw) ?? std.json.Value.Null)
+    if parsed.is_object() { .Some(parsed) } else { .None }
+}

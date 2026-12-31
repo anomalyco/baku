@@ -1,0 +1,85 @@
+namespace ba_protocol
+
+// 4-byte big-endian length-prefixed framing, 1..=32 MiB payloads.
+
+pub const MAX_FRAME_BYTES: u64 = 33554432
+pub const LENGTH_PREFIX_BYTES: u64 = 4
+
+priv fn push_u32_be(mut out: Vec<u8>, value: u32) {
+    out.push_byte(((value >> 24) & 255u32).to_u8())
+    out.push_byte(((value >> 16) & 255u32).to_u8())
+    out.push_byte(((value >> 8) & 255u32).to_u8())
+    out.push_byte((value & 255u32).to_u8())
+}
+
+pub fn encode_frame(payload: [u8]) -> Result<Vec<u8>, str> {
+    if payload.len() == 0 || payload.len() > MAX_FRAME_BYTES {
+        return .Err("frame is ${payload.len()} bytes, outside the allowed 1..=${MAX_FRAME_BYTES} byte range")
+    }
+    encode_payload(payload)
+}
+
+pub fn encode_frame_with_limit(payload: [u8], max: u64) -> Result<Vec<u8>, str> {
+    if payload.len() == 0 {
+        return .Err("refusing to write an empty frame")
+    }
+    if payload.len() > max {
+        return .Err("frame is ${payload.len()} bytes, exceeding the $max byte limit")
+    }
+    if payload.len() > 4294967295u64 {
+        return .Err("frame is ${payload.len()} bytes, which does not fit a u32 length prefix")
+    }
+    encode_payload(payload)
+}
+
+priv fn encode_payload(payload: [u8]) -> Result<Vec<u8>, str> {
+    let n: u32 = payload.len().to_u32()
+    let out = Vec.with_capacity<u8>(LENGTH_PREFIX_BYTES + payload.len())
+    out.push_byte(((n >> 24) & 255u32).to_u8())
+    out.push_byte(((n >> 16) & 255u32).to_u8())
+    out.push_byte(((n >> 8) & 255u32).to_u8())
+    out.push_byte((n & 255u32).to_u8())
+    out.push_bytes(payload)
+    .Ok(out)
+}
+
+pub fn decode_frame_len(hdr4: [u8], max: u64) -> Result<u64, str> {
+    if hdr4.len() != 4 {
+        return .Err("truncated frame length prefix: got ${hdr4.len()} of 4 bytes")
+    }
+    let declared: u64 = hdr4[0].to_u64() * 16777216u64
+        + hdr4[1].to_u64() * 65536u64
+        + hdr4[2].to_u64() * 256u64
+        + hdr4[3].to_u64()
+    if declared == 0 {
+        return .Err("invalid frame length 0")
+    }
+    if declared > max {
+        return .Err("invalid frame length $declared: exceeds the $max byte limit")
+    }
+    .Ok(declared)
+}
+
+pub fn decode_frame_len_default(hdr4: [u8]) -> Result<u64, str> {
+    decode_frame_len(hdr4, MAX_FRAME_BYTES)
+}
+
+pub fn encode_u32_be(value: u32) -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    out[0] = ((value >> 24) & 255u32).to_u8()
+    out[1] = ((value >> 16) & 255u32).to_u8()
+    out[2] = ((value >> 8) & 255u32).to_u8()
+    out[3] = (value & 255u32).to_u8()
+    out
+}
+
+pub fn decode_u32_be(bytes: [u8]) -> Option<u32> {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let v: u64 = bytes[0].to_u64() * 16777216u64
+        + bytes[1].to_u64() * 65536u64
+        + bytes[2].to_u64() * 256u64
+        + bytes[3].to_u64()
+    .Some(v.to_u32())
+}

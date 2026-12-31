@@ -1,0 +1,647 @@
+namespace ba_mcp
+
+// Stateless MCP addresses logical documents, never the stdio connection
+// (crates/ba-mcp/src/sessions.rs).
+
+pub const LIST: str = "session_list"
+pub const GUIDE: str = "No current session. session_open({session:\"shot\",path:\"/film/a.blend\"}) or session_reset({session:\"shot\"}) creates or replaces that scene. Omit session for a new id. Unnamed foreground resets start Blender on first use and expire after 10 idle minutes. Pass session to every Blender tool: program_run({session,code}). Parallel edits: one call per session. Reconnect via session_list({}), never open/reset. Use absolute paths or //. Keep {session,job_id} for job_wait. Reuse request_key only to retry the same open/reset within 24 h."
+pub const ATTACH_GUIDE: str = "Attach only. Call session_list({}) and pass a running session to each Blender tool. Schema tools can use any running worker. session_open and session_reset replace the current scene; never use them to reconnect."
+
+pub fn list_definition(modern: bool) -> std.json.Value {
+    let description = if modern {
+        "List session ids in this runtime. Reconnect by id, not open/reset."
+    } else {
+        "List running, pending and parked session ids in this runtime without starting Blender."
+    }
+    let props = std.json.object()
+    let in_schema = std.json.object()
+    in_schema.push("additionalProperties", .Bool { value: false })
+    in_schema.push("properties", props.finish())
+    in_schema.push("type", .Str { value: "object" })
+    let str_items = std.json.object()
+    str_items.push("type", .Str { value: "string".clone() })
+    let sessions_prop = std.json.object()
+    sessions_prop.push("items", str_items.finish())
+    sessions_prop.push("type", .Str { value: "array" })
+    let obj_items = std.json.object()
+    obj_items.push("type", .Str { value: "object" })
+    let entries_prop = std.json.object()
+    entries_prop.push("items", obj_items.finish())
+    entries_prop.push("type", .Str { value: "array" })
+    let out_props = std.json.object()
+    out_props.push("sessions", sessions_prop.finish())
+    out_props.push("entries", entries_prop.finish())
+    let req = std.buf.new<std.json.Value>()
+    std.buf.push(mut req, .Str { value: "sessions".clone() })
+    let out_schema = std.json.object()
+    out_schema.push("properties", out_props.finish())
+    out_schema.push("required", .List { items: req })
+    out_schema.push("type", .Str { value: "object" })
+    let ann = std.json.object()
+    ann.push("openWorldHint", .Bool { value: false })
+    ann.push("readOnlyHint", .Bool { value: true })
+    let o = std.json.object()
+    o.push("annotations", ann.finish())
+    o.push("description", .Str { value: description.clone() })
+    o.push("inputSchema", in_schema.finish())
+    o.push("name", .Str { value: LIST.clone() })
+    o.push("outputSchema", out_schema.finish())
+    o.finish()
+}
+
+pub fn mss_state(message: str) -> ClientError {
+    let split = try { std.text.split_once(message.clone(), ": ")? } catch { _ => {
+        return ClientError.new("INVALID_STATE", message.clone())
+    } }
+    let code = split.before.clone()
+    let text = split.after.clone()
+    let known = code == "SERVER_BUSY"
+        || code == "JOB_CANCELLED"
+        || code == "INVALID_STATE"
+        || code == "OUTCOME_UNKNOWN"
+        || code == "SESSION_RESTORE_FAILED"
+        || code == "SESSION_CAPACITY"
+        || code == "VALIDATION_ERROR"
+        || code == "NOT_FOUND"
+    if known {
+        return ClientError.new(code.clone(), text.clone())
+    }
+    ClientError.new("INVALID_STATE", message.clone())
+}
+
+pub fn list(options: SessionClientOptions) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if is_fixed_socket(options.clone()) {
+        let id = fixed_identity(options.clone())?
+        let arr = std.buf.new<std.json.Value>()
+        std.buf.push(mut arr, .Str { value: id.clone() })
+        let o = std.json.object()
+        o.push("sessions", .List { items: arr })
+        return .Ok(o.finish())
+    }
+    let root = ba_supervisor.resolve_runtime_root(options.runtime_dir.clone())
+    let result = match ba_supervisor.logical_list(root.clone()) {
+        .Ok(v) => v
+        .Err(msg) => { return .Err(mss_state(msg)) }
+    }
+    let out = result.clone()
+    if !options.autostart {
+        let entries_opt = ba_protocol.json_obj_get(result.clone(), "entries")
+        if entries_opt is .Some(entries) {
+            if entries is .List { items } {
+                let kept = std.buf.new<std.json.Value>()
+                let names = std.buf.new<std.json.Value>()
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let row = items[i].clone()
+                    if ba_protocol.json_str(row.clone(), "state") is .Some(st) {
+                        if st == "running" {
+                            std.buf.push(mut kept, row.clone())
+                            if ba_protocol.json_str(row.clone(), "session") is .Some(id) {
+                                std.buf.push(mut names, .Str { value: id.clone() })
+                            }
+                        }
+                    }
+                    i = i + 1u64
+                }
+                ba_protocol.json_obj_set(mut out, "entries", .List { items: kept })
+                ba_protocol.json_obj_set(mut out, "sessions", .List { items: names })
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub struct Reply {
+    pub value: std.json.Value
+    pub session: str
+    pub build: Option<str>
+}
+
+pub fn Reply.local(session: str, value: std.json.Value) -> Reply needs { ba_bridge.Bridge } {
+    Reply { value: value.clone(), session: session.clone(), build: .Some(build_commit()) }
+}
+
+pub fn mss_reply_to_json(r: Reply) -> std.json.Value {
+    let o = std.json.object()
+    o.push("value", r.value.clone())
+    o.push("session", .Str { value: r.session.clone() })
+    match r.build {
+        .Some(b) => o.push("build", .Str { value: b.clone() })
+        .None => o.push("build", .Null)
+    }
+    o.finish()
+}
+
+pub fn mss_reply_from_json(v: std.json.Value) -> Option<Reply> {
+    let value = ba_protocol.json_obj_get(v.clone(), "value")
+    if value is .None {
+        return .None
+    }
+    let session = ba_protocol.json_str(v.clone(), "session")
+    if session is .None {
+        return .None
+    }
+    let .Some(val) = value else { return .None }
+    let .Some(sess) = session else { return .None }
+    let build: Option<str> = .None
+    if ba_protocol.json_obj_get(v.clone(), "build") is .Some(b) {
+        build = b.as_str()
+    }
+    .Some(Reply { value: val, session: sess, build: build })
+}
+
+pub fn mss_error_to_json(e: ClientError) -> std.json.Value {
+    let o = std.json.object()
+    o.push("code", .Str { value: e.code.clone() })
+    o.push("message", .Str { value: e.message.clone() })
+    match e.fix_hint {
+        .Some(h) => o.push("fix_hint", .Str { value: h.clone() })
+        .None => o.push("fix_hint", .Null)
+    }
+    match e.details {
+        .Some(d) => o.push("details", d.clone())
+        .None => o.push("details", .Null)
+    }
+    o.finish()
+}
+
+pub fn mss_error_from_json(v: std.json.Value) -> Option<ClientError> {
+    let code = ba_protocol.json_str(v.clone(), "code")
+    let message = ba_protocol.json_str(v.clone(), "message")
+    if code is .None || message is .None {
+        return .None
+    }
+    let .Some(c) = code else { return .None }
+    let .Some(m) = message else { return .None }
+    let hint = ba_protocol.json_str(v.clone(), "fix_hint")
+    let details = ba_protocol.json_obj_get(v.clone(), "details")
+    let e = ClientError.new(c, m)
+    if hint is .Some(h) {
+        e.fix_hint = .Some(h.clone())
+    }
+    if details is .Some(d) {
+        if !d.is_null() {
+            e.details = .Some(d.clone())
+        }
+    }
+    .Some(e)
+}
+
+/// CLI bridge. A named CLI invocation shares operation keys and pending state with MCP.
+pub fn logical_call(options: SessionClientOptions, command: str, args_in: std.json.Value, key: Option<str>) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+    let registry = ba_spec.SpecRegistry.load_all()
+    let spec_opt = ba_spec.SpecRegistry.get(registry, command.clone())
+    if spec_opt is .None {
+        return .Err(ClientError.new("UNKNOWN_COMMAND", command.clone()))
+    }
+    let .Some(spec) = spec_opt else { return .Err(ClientError.new("UNKNOWN_COMMAND", command.clone())) }
+    let args = args_in.clone()
+    ba_protocol.json_obj_set(mut args, "session", .Str { value: options.session_id.clone() })
+    if key is .Some(k) {
+        ba_protocol.json_obj_set(mut args, "request_key", .Str { value: k.clone() })
+    }
+    let cancel = Cancellation.new()
+    let res = mss_call(options.clone(), spec.clone(), args, .Null, cancel, { ev => mss_noop_progress(ev) })
+    cancel.dispose()
+    match res {
+        .Ok(reply) => .Ok(reply.value),
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn mss_noop_progress(ev: std.json.Value) {
+    let _ = ev
+}
+
+priv fn mss_invalid(msg: str) -> ClientError {
+    ClientError.new("VALIDATION_ERROR", msg)
+}
+
+pub fn mss_call(base: SessionClientOptions, spec: ba_spec.CommandSpec, args_in: std.json.Value, meta: std.json.Value, cancel: Cancellation, progress: std.json.Value -> ()) -> Result<Reply, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+    let command = spec.name.clone()
+    let creator = policy(command.clone()) == .CreateOrReplace
+    let fixed = is_fixed_socket(base.clone())
+    let strict = fixed || !base.autostart
+    if !args_in.is_object() {
+        return .Err(mss_invalid("Expected arguments object"))
+    }
+    let args = args_in.clone()
+    let name: Option<str> = .None
+    let session_val = ba_protocol.json_obj_get(args.clone(), "session")
+    if session_val is .Some(sv) {
+        ba_protocol.json_obj_remove(mut args, "session")
+        if sv is .Str { value } {
+            match check_session_name(value.clone()) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err(e) }
+            }
+            name = .Some(value.clone())
+        } else {
+            return .Err(mss_invalid("session must be a string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}"))
+        }
+    } else if policy(command.clone()) == .AnyLive {
+        let id = if fixed {
+            match fixed_identity(base.clone()) {
+                .Ok(i) => i
+                .Err(e) => { return .Err(e) }
+            }
+        } else {
+            let root = ba_supervisor.resolve_runtime_root(base.runtime_dir.clone())
+            let running = match ba_supervisor.logical_running(root.clone()) {
+                .Ok(r) => r
+                .Err(msg) => { return .Err(mss_state(msg)) }
+            }
+            if running.len() == 0u64 {
+                return .Err(ClientError.new("NOT_FOUND",
+                    "Schema lookup needs a running Blender. Use session_list or start one with session_open or a named session_reset."))
+            }
+            running[0u64].clone()
+        }
+        name = .Some(id)
+    } else if !creator {
+        let tool_name = spec.mcp_tool_name()
+        return .Err(mss_invalid("${tool_name} needs session. Pass the id from session_open/session_reset or call session_list.")
+            .with_hint("Call session_list to reconnect. Use session_open or session_reset only to start over."))
+    } else if strict {
+        return .Err(ClientError.new("INVALID_STATE",
+            "Autostart is off; supply a running session from session_list."))
+    }
+    let key: Option<str> = .None
+    if creator {
+        let key_val = ba_protocol.json_obj_get(args.clone(), "request_key")
+        ba_protocol.json_obj_remove(mut args, "request_key")
+        let op_val = ba_protocol.json_obj_get(meta.clone(), "baku.dev/operationId")
+        if key_val is .Some(kv) && op_val is .Some(ov) {
+            if ba_protocol.json_encode_sorted(kv.clone()) != ba_protocol.json_encode_sorted(ov.clone()) {
+                return .Err(mss_invalid("request_key must match baku.dev/operationId"))
+            }
+        }
+        let chosen: Option<std.json.Value> = if key_val is .Some(_) { key_val } else { op_val }
+        if chosen is .Some(cv) {
+            if cv is .Str { value } {
+                key = .Some(value.clone())
+            } else {
+                return .Err(mss_invalid("request_key must be a string"))
+            }
+        }
+    }
+    let canonical = args.clone()
+    if command == "render.frame" || command == "render.sequence" {
+        if ba_protocol.json_obj_get(canonical.clone(), "engine") is .Some(ev) {
+            if ev is .Str { value } {
+                if value == "EEVEE" {
+                    ba_protocol.json_obj_set(mut canonical, "engine", .Str { value: "BLENDER_EEVEE".clone() })
+                }
+            }
+        }
+    }
+    ba_spec.coerce_params(mut canonical, spec.params_schema.clone())
+    match ba_spec.check(command.clone(), canonical.clone(), spec.params_schema.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            return .Err(mss_invalid(e.message.clone()).with_hint(e.hint.clone()).with_details(e.details.clone()))
+        }
+    }
+    let root = ba_supervisor.resolve_runtime_root(base.runtime_dir.clone())
+    let pending: Option<ba_supervisor.Pending> = .None
+    if key is .Some(k) {
+        match ba_supervisor.receipt_begin(root.clone(), k.clone(), command.clone(), name.clone(), canonical.clone()) {
+            .Err(msg) => { return .Err(mss_state(msg)) }
+            .Ok(.Replay { value }) => {
+                if ba_protocol.json_obj_get(value.clone(), "Ok") is .Some(okv) {
+                    if mss_reply_from_json(okv) is .Some(reply) {
+                        return .Ok(reply)
+                    }
+                    return .Err(mss_state("missing field Ok".clone()))
+                }
+                if ba_protocol.json_obj_get(value.clone(), "Err") is .Some(errv) {
+                    if mss_error_from_json(errv) is .Some(err) {
+                        return .Err(err)
+                    }
+                    return .Err(mss_state("missing field Err".clone()))
+                }
+                return .Err(mss_state("missing field Ok".clone()))
+            }
+            .Ok(.Fresh { pending: p }) => {
+                pending = .Some(p)
+            }
+        }
+    }
+    let anonymous = name is .None
+    let lazy = anonymous && command == "session.reset" && ba_protocol.json_bool(canonical.clone(), "background") != .Some(true)
+    let session = if name is .Some(n) {
+        n.clone()
+    } else {
+        let reset_opt: Option<std.json.Value> = if lazy { .Some(canonical.clone()) } else { .None }
+        match ba_supervisor.logical_reserve(root.clone(), reset_opt) {
+            .Ok(s) => s
+            .Err(msg) => { return .Err(mss_state(msg)) }
+        }
+    }
+    let named_start = false
+    if creator && !strict && !anonymous {
+        match ba_supervisor.logical_reserve_name(root.clone(), session.clone()) {
+            .Ok(v) => { named_start = !v }
+            .Err(msg) => { return .Err(mss_state(msg)) }
+        }
+    }
+    let need_guard = false
+    if !fixed {
+        if creator {
+            need_guard = true
+        } else if !std.text.starts_with(command.clone(), "job.") {
+            let parked = match ba_supervisor.parking_is_parked_result(root.clone(), session.clone()) {
+                .Ok(p) => p
+                .Err(msg) => { return .Err(mss_state(msg)) }
+            }
+            if parked || command == "session.shutdown" {
+                need_guard = true
+            } else {
+                let pending_any = match ba_supervisor.logical_pending(root.clone(), session.clone()) {
+                    .Ok(p) => p is .Some(_)
+                    .Err(msg) => { return .Err(mss_state(msg)) }
+                }
+                need_guard = pending_any
+            }
+        } else {
+            let parked = match ba_supervisor.parking_is_parked_result(root.clone(), session.clone()) {
+                .Ok(p) => p
+                .Err(msg) => { return .Err(mss_state(msg)) }
+            }
+            let pending_any = match ba_supervisor.logical_pending(root.clone(), session.clone()) {
+                .Ok(p) => p is .Some(_)
+                .Err(msg) => { return .Err(mss_state(msg)) }
+            }
+            need_guard = parked || pending_any
+        }
+    }
+    let guard_opt: Option<ba_supervisor.FileLock> = .None
+    if need_guard {
+        match ba_supervisor.logical_lock(root.clone(), session.clone()) {
+            .Ok(g) => { guard_opt = .Some(g) }
+            .Err(msg) => { return .Err(mss_state(msg)) }
+        }
+    }
+    let outcome = mss_call_locked(root.clone(), session.clone(), base, spec, command, args, canonical, lazy, anonymous, named_start, fixed, strict, creator, move pending, cancel, progress)
+    if guard_opt is .Some(g) {
+        ba_supervisor.file_lock_release(move g)
+    }
+    outcome
+}
+
+priv fn mss_pending_send(move p: Option<ba_supervisor.Pending>, session: str) -> Result<Option<ba_supervisor.Pending>, str> needs { ba_supervisor.SupOs, std.sys.Fs } {
+    let .Some(op) = p else { return .Ok(.None) }
+    match op.sending(session) {
+        .Ok(_) => .Ok(.Some(op))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn mss_finalize(move p: Option<ba_supervisor.Pending>, move result: Result<Reply, ClientError>) -> Result<Reply, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(op) = p else { return result }
+    match result {
+        .Err(error) => {
+            if !error.may_have_run() {
+                match op.discard() {
+                    .Ok(_) => {}
+                    .Err(msg) => { return .Err(mss_state(msg)) }
+                }
+                return .Err(error)
+            }
+            let stored = std.json.object()
+            stored.push("Err", mss_error_to_json(error.clone()))
+            match op.complete(stored.finish()) {
+                .Ok(_) => {}
+                .Err(msg) => {
+                    return .Err(ClientError.new("OUTCOME_UNKNOWN", msg.clone())
+                        .with_hint("Check session_list and job_list. Do not repeat the mutation."))
+                }
+            }
+            .Err(error)
+        }
+        .Ok(reply) => {
+            let stored = std.json.object()
+            stored.push("Ok", mss_reply_to_json(reply.clone()))
+            match op.complete(stored.finish()) {
+                .Ok(_) => {}
+                .Err(msg) => {
+                    return .Err(ClientError.new("OUTCOME_UNKNOWN", msg.clone())
+                        .with_hint("Check session_list and job_list. Do not repeat the mutation."))
+                }
+            }
+            .Ok(reply)
+        }
+    }
+}
+
+priv fn mss_call_locked(root: str, session: str, base: SessionClientOptions, spec: ba_spec.CommandSpec, command: str, args: std.json.Value, canonical: std.json.Value, lazy: bool, anonymous: bool, named_start: bool, fixed: bool, strict: bool, creator: bool, move pending: Option<ba_supervisor.Pending>, cancel: Cancellation, progress: std.json.Value -> ()) -> Result<Reply, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+    let _ = spec
+    if cancel.cancelled() {
+        if lazy {
+            match ba_supervisor.logical_clear(root.clone(), session.clone()) {
+                .Ok(_) => {}
+                .Err(msg) => { return .Err(mss_state(msg)) }
+            }
+        }
+        return .Err(ClientError.new("JOB_CANCELLED", "Cancelled before dispatch"))
+    }
+    if lazy {
+        let value = ba_spec.ResetSpec.result(ba_spec.ResetSpec.from_params(canonical.clone()))
+        ba_protocol.json_obj_set(mut value, "state", .Str { value: "pending".clone() })
+        ba_protocol.json_obj_set(mut value, "session", .Str { value: session.clone() })
+        let expiry = match ba_supervisor.logical_expiry(root.clone(), session.clone()) {
+            .Ok(e) => e
+            .Err(msg) => { return .Err(mss_state(msg)) }
+        }
+        ba_protocol.json_obj_set(mut value, "expires_at", std.json.Value.from_u64(expiry))
+        let pending2 = match mss_pending_send(move pending, session.clone()) {
+            .Ok(p) => p
+            .Err(msg) => { return .Err(mss_state(msg)) }
+        }
+        let result: Result<Reply, ClientError> = .Ok(Reply.local(session.clone(), value))
+        return mss_finalize(move pending2, move result)
+    }
+    let options = base.clone()
+    options.session_id = session.clone()
+    options.autostart = !strict
+    let pair = mss_route(root.clone(), options, session.clone(), command.clone(), args.clone(), canonical.clone(), anonymous, named_start, fixed, creator, strict, move pending, cancel, progress)
+    let result = pair.0
+    let pending2 = pair.1
+    mss_finalize(move pending2, move result)
+}
+
+priv fn mss_route(root: str, options: SessionClientOptions, session: str, command: str, args: std.json.Value, canonical: std.json.Value, anonymous: bool, named_start: bool, fixed: bool, creator: bool, strict: bool, move pending: Option<ba_supervisor.Pending>, cancel: Cancellation, progress: std.json.Value -> ()) -> (Result<Reply, ClientError>, Option<ba_supervisor.Pending>) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+    let _ = strict
+    let allow_wake = options.autostart && !fixed
+    let restricted = creator && !options.autostart
+    let parked = false
+    if !fixed {
+        match ba_supervisor.parking_is_parked_result(root.clone(), session.clone()) {
+            .Ok(p) => { parked = p }
+            .Err(msg) => { return (.Err(mss_state(msg)), pending) }
+        }
+    }
+    if !fixed && !parked {
+        let exp = match ba_supervisor.parking_expiry(root.clone(), session.clone()) {
+            .Ok(o) => o
+            .Err(msg) => { return (.Err(mss_state(msg)), pending) }
+        }
+        if exp is .Some(reason) {
+            if !named_start {
+                let .Some(r) = exp else { return (.Err(mss_state("expired".clone())), pending) }
+                return (.Err(ClientError.new("NOT_FOUND", r.clone())), pending)
+            }
+            match ba_supervisor.parking_acknowledge_expiry(root.clone(), session.clone()) {
+                .Ok(_) => {}
+                .Err(msg) => { return (.Err(mss_state(msg)), pending) }
+            }
+        }
+    }
+    if parked && !std.text.starts_with(command.clone(), "job.") {
+        match ba_supervisor.parking_transition(root.clone(), session.clone()) {
+            .Ok(lock) => ba_supervisor.file_lock_release(move lock)
+            .Err(msg) => { return (.Err(mss_state(msg)), pending) }
+        }
+    }
+    if parked && std.text.starts_with(command.clone(), "job.") {
+        let value = match ba_supervisor.parking_job_streaming(root.clone(), session.clone(), command.clone(), args.clone(), progress) {
+            .Ok(v) => v
+            .Err(msg) => { return (.Err(mss_state(msg)), pending) }
+        }
+        return (.Ok(Reply.local(session.clone(), value)), pending)
+    }
+    if parked && command == "session.shutdown" {
+        match ba_supervisor.parking_close(root.clone(), session.clone()) {
+            .Ok(_) => {}
+            .Err(msg) => { return (.Err(mss_state(msg)), pending) }
+        }
+        match ba_supervisor.receipt_close_locked(root.clone(), session.clone()) {
+            .Ok(_) => {}
+            .Err(msg) => { return (.Err(mss_state(msg)), pending) }
+        }
+        let o = std.json.object()
+        o.push("bye", .Bool { value: true })
+        o.push("exited", .Bool { value: true })
+        o.push("session_id", .Str { value: session.clone() })
+        return (.Ok(Reply.local(session.clone(), o.finish())), pending)
+    }
+    let pending_reset: Option<std.json.Value> = .None
+    if !fixed {
+        match ba_supervisor.logical_pending(root.clone(), session.clone()) {
+            .Ok(p) => { pending_reset = p }
+            .Err(msg) => { return (.Err(mss_state(msg)), pending) }
+        }
+    }
+    if pending_reset is .Some(_) && command == "session.shutdown" {
+        match ba_supervisor.logical_clear(root.clone(), session.clone()) {
+            .Ok(_) => {}
+            .Err(msg) => { return (.Err(mss_state(msg)), pending) }
+        }
+        match ba_supervisor.receipt_close_locked(root.clone(), session.clone()) {
+            .Ok(_) => {}
+            .Err(msg) => { return (.Err(mss_state(msg)), pending) }
+        }
+        let o = std.json.object()
+        o.push("bye", .Bool { value: true })
+        o.push("exited", .Bool { value: true })
+        o.push("session_id", .Str { value: session.clone() })
+        return (.Ok(Reply.local(session.clone(), o.finish())), pending)
+    }
+    if pending_reset is .Some(_) && !options.autostart {
+        return (.Err(mss_state("Autostart is off; supply a running session from session_list.".clone())), pending)
+    }
+    let opts2 = options.clone()
+    opts2.autostart = options.autostart && (parked || pending_reset is .Some(_) || anonymous || named_start)
+    let client = SessionClient.new(opts2)
+    client.allow_wake(allow_wake)
+    if parked {
+        client.require_checkpoint()
+    }
+    client.set_cancellation(cancel)
+    client.set_unclaimed(anonymous)
+    let exec_pair = mss_route_exec(mut client, root.clone(), session.clone(), command.clone(), args.clone(), canonical.clone(), restricted, fixed, pending_reset, move pending, cancel, progress)
+    let outcome = exec_pair.0
+    let pending_back = exec_pair.1
+    let build = client.daemon_build()
+    client.close()
+    let reply_res: Result<Reply, ClientError> = match outcome {
+        .Err(e) => .Err(e)
+        .Ok(value) => {
+            let value2 = value.clone()
+            if creator {
+                ba_protocol.json_obj_set(mut value2, "session", .Str { value: session.clone() })
+            }
+            if anonymous {
+                ba_protocol.json_obj_set(mut value2, "unclaimed_idle_secs", std.json.Value.from_u64(90u64))
+            }
+            if command == "session.shutdown" && !fixed {
+                match ba_supervisor.receipt_close_locked(root.clone(), session.clone()) {
+                    .Ok(_) => {}
+                    .Err(msg) => { return (.Err(mss_state(msg)), pending_back) }
+                }
+            }
+            .Ok(Reply { value: value2, session: session.clone(), build: build })
+        }
+    }
+    (reply_res, pending_back)
+}
+
+priv fn mss_route_exec(mut client: SessionClient, root: str, session: str, command: str, args: std.json.Value, canonical: std.json.Value, restricted: bool, fixed: bool, pending_reset: Option<std.json.Value>, move pending: Option<ba_supervisor.Pending>, cancel: Cancellation, progress: std.json.Value -> ()) -> (Result<std.json.Value, ClientError>, Option<ba_supervisor.Pending>) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+    let _ = canonical
+    let _ = fixed
+    let pending2 = pending
+    if pending_reset is .Some(reset_params) {
+        if std.text.starts_with(command.clone(), "job.") {
+            return (.Err(ClientError.new("NOT_FOUND", "Pending session '${session}' has no jobs.")), pending2)
+        }
+        match client.call("session.reset", reset_params.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return (.Err(e), pending2) }
+        }
+        match ba_supervisor.logical_clear(root.clone(), session.clone()) {
+            .Ok(_) => {}
+            .Err(msg) => { return (.Err(mss_state(msg)), pending2) }
+        }
+        client.detach()
+    }
+    if pending2 is .Some(_) {
+        match client.prepare_creator() {
+            .Ok(_) => {}
+            .Err(e) => { return (.Err(e), pending2) }
+        }
+        if cancel.cancelled() {
+            return (.Err(ClientError.new("JOB_CANCELLED", "Cancelled before dispatch")), pending2)
+        }
+        pending2 = match mss_pending_send(move pending2, session.clone()) {
+            .Ok(p) => p
+            .Err(msg) => { return (.Err(mss_state(msg)), .None) }
+        }
+    }
+    let call_res = client.call_streaming(command.clone(), args.clone(), progress)
+    let value = match call_res {
+        .Ok(v) => v
+        .Err(error) => {
+            if error.code == "NOT_FOUND" && mss_has_socket_path(error.clone()) {
+                if restricted {
+                    return (.Err(mss_state("Autostart is off; supply a running session from session_list.".clone())), pending2)
+                }
+                let o = std.json.object()
+                o.push("session", .Str { value: session.clone() })
+                return (.Err(ClientError.new("NOT_FOUND",
+                    "Session '${session}' is not live or parked. Call session_list to reconnect; use session_open or session_reset only to start over.")
+                    .with_hint("Call session_list. To create a new scene, use session_open or session_reset.")
+                    .with_details(o.finish())), pending2)
+            }
+            return (.Err(error), pending2)
+        }
+    }
+    client.detach()
+    (.Ok(value), pending2)
+}
+
+priv fn mss_has_socket_path(error: ClientError) -> bool {
+    if error.details is .Some(d) {
+        return ba_protocol.json_obj_get(d.clone(), "socket_path") is .Some(_)
+    }
+    false
+}

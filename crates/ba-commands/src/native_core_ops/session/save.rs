@@ -6,7 +6,7 @@ use super::super::support::{bool_param, shim, str_param};
 use super::{source, unused};
 use ba_blend::{Blend, Compression};
 use ba_core::dom::{NativeEngine, ShimError};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
@@ -32,7 +32,7 @@ pub(super) fn handle_save(
     };
     if check_existing && dest.exists() {
         return Err(CommandError::new(
-            ba_protocol::ErrorCode::InvalidState,
+            ba_core::engine_abi::ErrorCode::InvalidState,
             format!("file already exists: {}", dest.display()),
         ));
     }
@@ -43,7 +43,7 @@ pub(super) fn handle_save(
     let prev_sim_sources = if copy {
         ba_ffi::sim_persist::read_persisted_sim_sources(ctx.engine).map_err(|err| {
             CommandError::new(
-                ba_protocol::ErrorCode::InternalError,
+                ba_core::engine_abi::ErrorCode::InternalError,
                 format!("failed to read simulation sources before copy save: {err:#}"),
             )
         })?
@@ -55,7 +55,7 @@ pub(super) fn handle_save(
     )
     .map_err(|err| {
         CommandError::new(
-            ba_protocol::ErrorCode::InternalError,
+            ba_core::engine_abi::ErrorCode::InternalError,
             format!("failed to persist simulation sources before save: {err}"),
         )
     })? && copy;
@@ -333,7 +333,7 @@ mod tests {
     use super::super::super::testkit::Harness;
     use super::*;
     use ba_core::dom::Kind;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     #[test]
     fn save_writes_the_scene_and_takes_the_path() {

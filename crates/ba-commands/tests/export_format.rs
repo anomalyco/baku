@@ -3,8 +3,8 @@
 //! .glb. GPU-free; the tests share the process's one engine (crate::support::shared_engine).
 
 use ba_commands::{HandlerRegistry, SessionState};
-use ba_protocol::{BaConfig, CommandError};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, CommandError};
+use ba_commands::spec_abi::SpecRegistry;
 use crate::support::shared_engine;
 use serde_json::{Value, json};
 use std::path::Path;

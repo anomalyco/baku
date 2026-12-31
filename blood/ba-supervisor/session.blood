@@ -1,0 +1,2302 @@
+namespace ba_supervisor
+
+// Persistent named sessions: private registry, session locks, auto-start,
+// crash recovery, idle-timeout configuration and shared shader cache wiring
+// (port of crates/ba-supervisor/src/session.rs).
+
+pub const DEFAULT_SESSION: str = "default"
+pub const SESS_STOP_GRACE_MS: u64 = 5000
+pub const SESS_EXIT_POLL_MS: u64 = 50
+pub const SESS_EXIT_PING_INTERVAL_MS: u64 = 500
+
+pub struct SessionRecord {
+    pub session_id: str
+    pub socket_path: str
+    pub token: str
+    pub started_at: f64
+    pub log_file: str
+    pub last_snapshot_path: Option<str>
+    pub protocol: u32
+}
+
+pub struct DaemonLauncher {
+    pub program: Option<str>
+    pub args: Vec<str>
+    pub env: Vec<(str, str)>
+}
+
+pub fn DaemonLauncher.default() -> DaemonLauncher {
+    DaemonLauncher { program: .None, args: Vec.new<str>(), env: Vec.new<(str, str)>() }
+}
+
+pub fn DaemonLauncher.new(program: str) -> DaemonLauncher {
+    DaemonLauncher { program: .Some(program.clone()), args: Vec.new<str>(), env: Vec.new<(str, str)>() }
+}
+
+pub fn DaemonLauncher.arg(move l: DaemonLauncher, arg: str) -> DaemonLauncher {
+    l.args.push(arg.clone())
+    l
+}
+
+pub fn DaemonLauncher.env(move l: DaemonLauncher, key: str, value: str) -> DaemonLauncher {
+    l.env.push((key.clone(), value.clone()))
+    l
+}
+
+pub struct SessionStatus {
+    pub session_id: str
+    pub pid: Option<u32>
+    pub socket_path: str
+    pub token: Option<str>
+    pub started_at: Option<f64>
+    pub log_file: str
+    pub running: bool
+    pub healthy: bool
+    pub stale: bool
+    pub socket_exists: bool
+    pub status: str
+    pub blender_version: Option<str>
+    pub uptime_s: Option<f64>
+    pub objects_count: Option<i64>
+    pub idle_timeout_secs: Option<u64>
+    pub idle_seconds: Option<f64>
+    pub gpu: Option<std.json.Value>
+    pub runtime_fs: Option<str>
+    pub work: Option<std.json.Value>
+}
+
+pub struct SessionStopOutcome {
+    pub was_running: bool
+    pub stopped: bool
+    pub pid: Option<u32>
+    pub elapsed_ms: u64
+    pub reason: Option<str>
+    pub running: Option<std.json.Value>
+}
+
+pub struct ExitWait {
+    pub exited: bool
+    pub reason: Option<str>
+    pub running: Option<std.json.Value>
+}
+
+pub enum ExitRule {
+    WhileStopping,
+    Within { ms: u64 },
+}
+
+pub struct SessionClient {
+    pub socket_path: str,
+    pub token: str,
+}
+
+pub struct SessionConfig {
+    pub gpu: ba_protocol.GpuMode,
+    pub gpu_env: Option<str>,
+    pub cache_dir: Option<str>,
+    pub gpu_slot_prefix: Option<str>,
+    pub idle_shutdown_secs: u64,
+    pub shader_cache_size: u64,
+    pub farm: bool,
+}
+
+pub fn SessionConfig.from_ba(cfg: ba_protocol.BaConfig) -> SessionConfig {
+    SessionConfig {
+        gpu: cfg.gpu,
+        gpu_env: cfg.gpu_env.clone(),
+        cache_dir: cfg.cache_dir.clone(),
+        gpu_slot_prefix: cfg.gpu_slot_prefix.clone(),
+        idle_shutdown_secs: cfg.idle_shutdown_secs,
+        shader_cache_size: cfg.shader_cache_size,
+        farm: cfg.farm,
+    }
+}
+
+pub struct SessionManager {
+    pub runtime_root: str,
+    pub config: SessionConfig,
+    pub sessions_dir: str,
+    pub sockets_dir: str,
+    pub logs_dir: str,
+    pub locks_dir: str,
+    pub boot_stall_ms: u64,
+    pub daemon: DaemonLauncher,
+    pub init_gpu: Option<bool>,
+    pub init_error: Option<str>,
+    pub snapshots: Map<str, str>,
+}
+
+// --- tiny helpers --------------------------------------------------------------------------
+
+priv fn sess_opt_str(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => std.json.Value.Str { value: s.clone() }
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn sess_opt_u32(v: Option<u32>) -> std.json.Value {
+    match v {
+        .Some(n) => std.json.Value.from_u64(n.to_u64())
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn sess_opt_f64(v: Option<f64>) -> std.json.Value {
+    match v {
+        .Some(n) => std.json.Value.from_f64(n)
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn sess_opt_value(v: Option<std.json.Value>) -> std.json.Value {
+    match v {
+        .Some(x) => x.clone()
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn sess_opt_f64_field(o: std.json.ObjectBuilder, key: str, v: Option<f64>) {
+    let _ = o
+    let _ = key
+    let _ = v
+}
+
+priv fn sess_err_str(e: SupError) -> str {
+    e.message.clone()
+}
+
+priv fn sess_invalid_id(id: str) -> SupError {
+    SupError.invalid_session_id(id)
+}
+
+priv fn sess_validate(id: str) -> Result<(), SupError> {
+    match validate_session_id(id) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err(SupError.invalid_session_id(id))
+    }
+}
+
+priv fn sess_private_dir(path: str) -> Result<(), str> needs { SupOs } {
+    match sos_mkdir_0700(path.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let st = sos_lstat(path.clone())
+    if !st.exists || !st.is_dir {
+        return .Err("${path} exists but is not a directory")
+    }
+    if st.uid != sos_geteuid() {
+        return .Err("${path} belongs to another user")
+    }
+    if !sos_is_windows() && (st.mode & 0o777u32) != 0o700u32 {
+        match sos_chmod(path, 0o700u32) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn sess_liveness_alive(l: Liveness) -> bool {
+    match l {
+        .Gone => false
+        .Alive { .. } => true
+    }
+}
+
+priv fn sess_liveness_pid(l: Liveness) -> Option<u32> {
+    match l {
+        .Gone => .None
+        .Alive { holder } => match holder {
+            .Some(h) => .Some(h.pid)
+            .None => .None
+        }
+    }
+}
+
+priv fn sess_parent(path: str) -> Option<str> {
+    match std.path.parent_view(path.clone()) {
+        .Some(p) => {
+            let s = p.to_owned()
+            if s.len() == 0u64 { .Some("".clone()) } else { .Some(s) }
+        }
+        .None => .None
+    }
+}
+
+priv fn sess_basename(path: str) -> Option<str> {
+    match std.path.file_name_view(path.clone()) {
+        .Some(p) => .Some(p.to_owned())
+        .None => .None
+    }
+}
+
+priv fn sess_path_exists(path: str) -> bool needs { SupOs } {
+    sos_lstat(path).exists
+}
+
+priv fn sess_is_file(path: str) -> bool needs { SupOs } {
+    sos_lstat(path).is_file
+}
+
+priv fn sess_is_executable(path: str) -> bool needs { SupOs } {
+    let st = sos_stat(path)
+    if !st.is_file {
+        return false
+    }
+    if sos_is_windows() {
+        return true
+    }
+    (st.mode & 0o111u32) != 0u32
+}
+
+priv fn sess_daemon_program() -> str needs { SupOs } {
+    if sos_is_windows() { "ba-daemon.exe" } else { "ba-daemon" }
+}
+
+priv fn sess_random_token() -> Result<str, SupError> needs { SupOs } {
+    let bytes = sos_random_bytes(16u64)
+    if bytes.len() != 16u64 {
+        return .Err(SupError.internal("cannot generate session token: random source failed"))
+    }
+    let hex = b"0123456789abcdef"
+    let out = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        out.push(hex[(b >> 4u8).to_u64()])
+        out.push(hex[(b & 15u8).to_u64()])
+        i = i + 1
+    }
+    .Ok(std.Vec.into_str_lossy(out))
+}
+
+priv fn sess_abs_path(path: str) -> str needs { std.sys.Fs } {
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+    if ba_protocol.is_absolute_path(path) {
+        return std.path.normalize(path)
+    }
+    std.path.normalize(ba_protocol.absolutize(path, cwd))
+}
+
+// --- record JSON ----------------------------------------------------------------------------
+
+pub fn SessionRecord.to_json_value(r: SessionRecord) -> std.json.Value {
+    let o = std.json.object()
+    o.push("session_id", std.json.Value.Str { value: r.session_id.clone() })
+    o.push("socket_path", std.json.Value.Str { value: r.socket_path.clone() })
+    o.push("token", std.json.Value.Str { value: r.token.clone() })
+    o.push("started_at", std.json.Value.from_f64(r.started_at))
+    o.push("log_file", std.json.Value.Str { value: r.log_file.clone() })
+    if r.last_snapshot_path is .Some(p) {
+        o.push("last_snapshot_path", std.json.Value.Str { value: p.clone() })
+    }
+    o.push("protocol", std.json.Value.from_u64(r.protocol.to_u64()))
+    o.finish()
+}
+
+pub fn SessionRecord.encode(r: SessionRecord) -> str {
+    ba_protocol.json_encode_sorted(SessionRecord.to_json_value(r))
+}
+
+pub fn SessionRecord.from_value(v: std.json.Value) -> Option<SessionRecord> {
+    if !v.is_object() {
+        return .None
+    }
+    let keys = ba_protocol.json_obj_keys(v.clone())
+    let allowed = ["session_id", "socket_path", "token", "started_at", "log_file", "last_snapshot_path", "protocol"]
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let key = keys[ki].clone()
+        let ok = false
+        let aj: u64 = 0
+        while aj < 7u64 {
+            if key == allowed[aj] {
+                ok = true
+            }
+            aj = aj + 1
+        }
+        if !ok {
+            return .None
+        }
+        ki = ki + 1
+    }
+    let session_id = match ba_protocol.json_str(v.clone(), "session_id") {
+        .Some(s) => s
+        .None => { return .None }
+    }
+    let socket_path = match ba_protocol.json_str(v.clone(), "socket_path") {
+        .Some(s) => s
+        .None => { return .None }
+    }
+    let token = match ba_protocol.json_str(v.clone(), "token") {
+        .Some(s) => s
+        .None => { return .None }
+    }
+    let started_at = match ba_protocol.json_f64(v.clone(), "started_at") {
+        .Some(f) => f
+        .None => { return .None }
+    }
+    let log_file = match ba_protocol.json_str(v.clone(), "log_file") {
+        .Some(s) => s
+        .None => { return .None }
+    }
+    let last_snapshot_path: Option<str> = match ba_protocol.json_obj_get(v.clone(), "last_snapshot_path") {
+        .None => .None
+        .Some(x) => {
+            if x.is_null() {
+                .None
+            } else if x.as_str() is .Some(s) {
+                .Some(s)
+            } else {
+                return .None
+            }
+        }
+    }
+    let protocol_u = ba_protocol.json_u64(v.clone(), "protocol") ?? 0u64
+    if protocol_u > 4294967295u64 {
+        return .None
+    }
+    .Some(SessionRecord {
+        session_id: session_id,
+        socket_path: socket_path,
+        token: token,
+        started_at: started_at,
+        log_file: log_file,
+        last_snapshot_path: last_snapshot_path,
+        protocol: protocol_u.to_u32(),
+    })
+}
+
+pub fn SessionStatus.to_json_value(s: SessionStatus) -> std.json.Value {
+    let o = std.json.object()
+    o.push("session_id", std.json.Value.Str { value: s.session_id.clone() })
+    o.push("pid", sess_opt_u32(s.pid))
+    o.push("socket_path", std.json.Value.Str { value: s.socket_path.clone() })
+    o.push("token", sess_opt_str(s.token))
+    o.push("started_at", sess_opt_f64(s.started_at))
+    o.push("log_file", std.json.Value.Str { value: s.log_file.clone() })
+    o.push("running", std.json.Value.Bool { value: s.running })
+    o.push("healthy", std.json.Value.Bool { value: s.healthy })
+    o.push("stale", std.json.Value.Bool { value: s.stale })
+    o.push("socket_exists", std.json.Value.Bool { value: s.socket_exists })
+    o.push("status", std.json.Value.Str { value: s.status.clone() })
+    if s.blender_version is .Some(v) {
+        o.push("blender_version", std.json.Value.Str { value: v.clone() })
+    }
+    if s.uptime_s is .Some(v) {
+        o.push("uptime_s", std.json.Value.from_f64(v))
+    }
+    if s.objects_count is .Some(v) {
+        o.push("objects_count", std.json.Value.from_i64(v))
+    }
+    if s.idle_timeout_secs is .Some(v) {
+        o.push("idle_timeout_secs", std.json.Value.from_u64(v))
+    }
+    if s.idle_seconds is .Some(v) {
+        o.push("idle_seconds", std.json.Value.from_f64(v))
+    }
+    if s.gpu is .Some(v) {
+        o.push("gpu", v)
+    }
+    if s.runtime_fs is .Some(v) {
+        o.push("runtime_fs", std.json.Value.Str { value: v.clone() })
+    }
+    o.finish()
+}
+
+// --- registry -------------------------------------------------------------------------------
+
+pub fn session_read_record(root: str, session_id: str) -> Option<SessionRecord> needs { std.sys.Fs } {
+    if validate_session_id(session_id).is_err() {
+        return .None
+    }
+    let path = session_record_path(root, session_id)
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    if text_opt is .None {
+        return .None
+    }
+    let .Some(raw) = text_opt else { return .None }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    if parsed is .Err(_) {
+        return .None
+    }
+    let .Ok(v) = parsed else { return .None }
+    let rec_opt = SessionRecord.from_value(v)
+    if rec_opt is .None {
+        return .None
+    }
+    let .Some(rec) = rec_opt else { return .None }
+    if rec.session_id != session_id {
+        return .None
+    }
+    .Some(rec)
+}
+
+pub fn session_write_record(root: str, record: SessionRecord) -> Result<(), SupError> needs { SupOs, std.sys.Fs } {
+    let path = session_record_path(root, record.session_id.clone())
+    match sess_parent(path.clone()) {
+        .Some(parent) => {
+            if parent.len() > 0u64 {
+                match sess_private_dir(parent.clone()) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        return .Err(SupError.io("create sessions directory ${parent}", e))
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let payload = std.bytes.of_str(SessionRecord.encode(record.clone()))
+    let pid = sos_getpid()
+    let tmp = std.path.join(sessions_dir(root.clone()), ".${record.session_id}.${pid}.${sos_next_seq()}.tmp")
+    let open_res = sos_open_file_nofollow(tmp.clone(), SOS_OPEN_CREATE_NEW, 0o600u32)
+    let fd = match open_res {
+        .Ok(f) => f
+        .Err(e) => { return .Err(SupError.io("write ${tmp}", e)) }
+    }
+    match sos_fd_write_replace(fd, payload) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sos_close(fd)
+            return .Err(SupError.io("write ${tmp}", e))
+        }
+    }
+    match sos_fd_fsync(fd) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sos_close(fd)
+            return .Err(SupError.io("write ${tmp}", e))
+        }
+    }
+    sos_close(fd)
+    match sos_rename(tmp.clone(), path.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            return .Err(SupError.io("rename ${tmp} -> ${path}", e))
+        }
+    }
+    if !sos_is_windows() {
+        let _ = sos_chmod(path, 0o600u32)
+    }
+    .Ok(())
+}
+
+priv fn sess_remove_record(root: str, session_id: str) needs { std.sys.Fs } {
+    let rp = session_record_path(root.clone(), session_id.clone())
+    let _ = try { std.sys.Fs.remove(rp)? } catch { std.sys.IoError { .. } => {} }
+    let ap = adopted_path(root, session_id)
+    let _ = try { std.sys.Fs.remove(ap)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn session_remove_own_record(root: str, session_id: str) needs { std.sys.Fs } {
+    if validate_session_id(session_id).is_err() {
+        return
+    }
+    sess_remove_record(root, session_id)
+}
+
+// --- manager --------------------------------------------------------------------------------
+
+priv fn sess_cache_root(root: str, cache_dir: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    match cache_dir {
+        .Some(dir) => {
+            if std.text.trim(dir.clone()).len() > 0u64 {
+                let expanded = ba_protocol.expand_home(dir)
+                if ba_protocol.is_absolute_path(expanded.clone()) {
+                    std.path.normalize(expanded)
+                } else {
+                    sess_abs_path(expanded)
+                }
+            } else {
+                std.path.join(root, "shader-cache")
+            }
+        }
+        .None => std.path.join(root, "shader-cache")
+    }
+}
+
+pub fn SessionManager.from_root(runtime_root: str, config: ba_protocol.BaConfig) -> SessionManager {
+    SessionManager {
+        sessions_dir: sessions_dir(runtime_root.clone()),
+        sockets_dir: sockets_dir(runtime_root.clone()),
+        logs_dir: logs_dir(runtime_root.clone()),
+        locks_dir: locks_dir(runtime_root.clone()),
+        runtime_root: runtime_root.clone(),
+        config: SessionConfig.from_ba(config),
+        boot_stall_ms: ba_protocol.SILENCE_LIMIT_MS,
+        daemon: DaemonLauncher.default(),
+        init_gpu: .None,
+        init_error: .None,
+        snapshots: Map.new<str, str>(),
+    }
+}
+
+pub fn SessionManager.assemble(runtime_dir: Option<str>, config: ba_protocol.BaConfig) -> SessionManager needs { std.sys.Env, std.sys.Fs } {
+    let root = resolve_runtime_root(runtime_dir)
+    SessionManager.from_root(root, config)
+}
+
+pub fn SessionManager.ensure_dirs(m: SessionManager) -> Result<(), SupError> needs { SupOs, std.sys.Env, std.sys.Fs } {
+    match ensure_runtime_dirs(m.runtime_root.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let hint = if sos_is_windows() { HINT_IO_WINDOWS } else { HINT_IO_UNIX }
+            return .Err(SupError { code: "INTERNAL_ERROR", message: e, hint: hint })
+        }
+    }
+    if m.config.shader_cache_size != 0u64 {
+        let cache_root = sess_cache_root(m.runtime_root.clone(), m.config.cache_dir.clone())
+        match sess_private_dir(cache_root.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(SupError.io("create shader cache ${cache_root}", e)) }
+        }
+    }
+    .Ok(())
+}
+
+pub fn SessionManager.new(runtime_dir: Option<str>, config: ba_protocol.BaConfig) -> SessionManager needs { SupOs, std.sys.Env, std.sys.Fs } {
+    let m = SessionManager.assemble(runtime_dir, config)
+    match SessionManager.ensure_dirs(m) {
+        .Err(e) => {
+            m.init_error = .Some(e.message)
+        }
+        .Ok(_) => {}
+    }
+    m
+}
+
+pub fn SessionManager.with_default() -> SessionManager needs { SupOs, std.sys.Env, std.sys.Fs } {
+    SessionManager.new(.None, ba_protocol.BaConfig.default())
+}
+
+pub fn session_gpu_decision(m: SessionManager) -> (bool, str) needs { std.sys.Env, std.sys.Fs } {
+    match m.init_gpu {
+        .Some(true) => (true, "requested by the caller (--gpu)".clone())
+        .Some(false) => (false, "requested GPU-free by the caller (--no-gpu)".clone())
+        .None => {
+            let mode = m.config.gpu
+            if m.config.gpu_env is .None && m.config.gpu is .Auto {
+                let path = ba_protocol.BaConfig.config_path()
+                match ba_protocol.BaConfig.load_file(path) {
+                    .Ok(file) => { mode = file.gpu }
+                    .Err(_) => {}
+                }
+            }
+            let source = match m.config.gpu_env {
+                .Some(env) => "env ${env}"
+                .None => "config gpu=${ba_protocol.GpuMode.as_str(mode)}"
+            }
+            match mode {
+                .On => (true, source)
+                .Off => (false, source)
+                .Auto => {
+                    match ba_protocol.usable_gpu_device() {
+                        .Some(d) => (true, "${source}: ${d}")
+                        .None => (false, "${source}: no usable GPU device")
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn SessionManager.socket_path(m: SessionManager, session_id: str) -> Result<str, SupError> needs { SupOs } {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(_) => { return .Err(SupError.invalid_session_id(session_id)) }
+    }
+    let path = socket_path_for(m.runtime_root.clone(), session_id.clone())
+    match check_socket_path(path.clone(), m.runtime_root) {
+        .Ok(_) => .Ok(path),
+        .Err(pair) => {
+            .Err(SupError {
+                code: "VALIDATION_ERROR",
+                message: pair.0,
+                hint: pair.1,
+                details: .None,
+                is_io: false,
+            })
+        }
+    }
+}
+
+pub fn SessionManager.log_path(m: SessionManager, session_id: str) -> Result<str, SupError> {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(_) => { return .Err(SupError.invalid_session_id(session_id)) }
+    }
+    .Ok(session_log_path(m.runtime_root, session_id))
+}
+
+pub fn SessionManager.lock_path(m: SessionManager, session_id: str) -> Result<str, SupError> {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(_) => { return .Err(SupError.invalid_session_id(session_id)) }
+    }
+    .Ok(session_lock_path(m.runtime_root, session_id))
+}
+
+priv fn sess_lock(m: SessionManager, session_id: str) -> Result<FileLock, SupError> needs { SupOs, std.sys.Fs } {
+    let path = SessionManager.lock_path(m, session_id)?
+    match file_lock_acquire(path.clone()) {
+        .Ok(l) => .Ok(l)
+        .Err(e) => .Err(SupError.io("acquire session lock ${path}", e))
+    }
+}
+
+pub fn SessionManager.read_record(m: SessionManager, session_id: str) -> Option<SessionRecord> needs { std.sys.Fs } {
+    session_read_record(m.runtime_root, session_id)
+}
+
+fn sess_snapshot_set(mut m: SessionManager, session_id: str, path: str) {
+    m.snapshots.insert(session_id.clone(), path.clone())
+}
+
+fn sess_snapshot_remove(mut m: SessionManager, session_id: str) {
+    let _ = m.snapshots.remove(session_id)
+}
+
+priv fn sess_last_snapshot_path(m: SessionManager, session_id: str) -> Option<str> needs { std.sys.Fs } {
+    if m.snapshots.lookup(session_id) is .Some(v) {
+        return .Some(v.clone())
+    }
+    match session_read_record(m.runtime_root, session_id) {
+        .Some(rec) => rec.last_snapshot_path
+        .None => .None
+    }
+}
+
+pub fn SessionManager.remember_snapshot(mut m: SessionManager, session_id: str, path: str) -> Result<(), SupError> needs { SupOs, std.sys.Fs } {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(_) => { return .Err(SupError.invalid_session_id(session_id)) }
+    }
+    let guard = sess_lock(m, session_id)?
+    defer { file_lock_release(move guard) }
+    let resolved = sess_abs_path(path)
+    sess_snapshot_set(mut m, session_id.clone(), resolved.clone())
+    match session_read_record(m.runtime_root, session_id) {
+        .Some(rec) => {
+            rec.last_snapshot_path = .Some(resolved)
+            session_write_record(m.runtime_root, rec)?
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+pub fn SessionManager.last_snapshot_path(m: SessionManager, session_id: str) -> Option<str> needs { std.sys.Fs } {
+    sess_last_snapshot_path(m, session_id)
+}
+
+priv fn sess_track_snapshot(mut m: SessionManager, session_id: str, cmd: str, params: std.json.Value, result: std.json.Value) needs { SupOs, std.sys.Fs } {
+    let cand_opt: Option<str> = .None
+    if cmd == "snapshot.save" {
+        if ba_protocol.json_str(result.clone(), "path") is .Some(p) {
+            cand_opt = .Some(p)
+        }
+    }
+    if cand_opt is .None {
+        if ba_protocol.json_str(result.clone(), "snapshot_path") is .Some(p) {
+            cand_opt = .Some(p)
+        }
+    }
+    if cand_opt is .None {
+        if ba_protocol.json_str(params, "snapshot_path") is .Some(p) {
+            cand_opt = .Some(p)
+        }
+    }
+    if cand_opt is .Some(path) {
+        let _ = SessionManager.remember_snapshot(mut m, session_id, path)
+    }
+}
+
+priv fn sess_socket_dir_allowed(m: SessionManager, path: str) -> bool {
+    match sess_parent(path) {
+        .Some(parent) => {
+            let abs_parent = sess_abs_pure(parent)
+            let a = sess_abs_pure(m.sockets_dir.clone())
+            if abs_parent == a { return true }
+            let s = sess_abs_pure(std.path.join(m.runtime_root.clone(), "s"))
+            abs_parent == s
+        }
+        .None => false
+    }
+}
+
+priv fn sess_abs_pure(path: str) -> str {
+    if ba_protocol.is_absolute_path(path) {
+        return std.path.normalize(path)
+    }
+    path.clone()
+}
+
+priv fn sess_discard_socket(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn sess_session_scratch_dirs(scratch: str, session_id: str) -> Vec<str> needs { SupOs, std.sys.Fs } {
+    let out = Vec.new<str>()
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(scratch.clone())
+    let entries = match r {
+        .Ok(v) => v
+        .Err(_) => { return out }
+    }
+    let prefix = "${session_id}-"
+    for entry in entries {
+        let name = entry.name
+        if !name.starts_with(prefix.clone()) {
+            continue
+        }
+        let suffix: str = name[prefix.len()..].clone()
+        if suffix.len() == 0u64 {
+            continue
+        }
+        let digits = std.bytes.of_str(suffix)
+        let all_digits = true
+        for b in digits {
+            if b < '0' || b > '9' {
+                all_digits = false
+            }
+        }
+        if !all_digits {
+            continue
+        }
+        let path = std.path.join(scratch.clone(), name)
+        if ses_is_dir_pure(path.clone()) && !dir_owned(path.clone()) {
+            out.push(path)
+        }
+    }
+    out
+}
+
+priv fn ses_is_dir_pure(path: str) -> bool needs { SupOs } {
+    sos_lstat(path).is_dir
+}
+
+priv fn sess_cleanup_files(mut m: SessionManager, record: SessionRecord, preserve_snapshots: bool) needs { SupOs, std.sys.Fs } {
+    if sess_path_exists(record.socket_path.clone()) && sess_socket_dir_allowed(m, record.socket_path.clone()) {
+        sess_discard_socket(record.socket_path.clone())
+    }
+    sess_remove_record(m.runtime_root.clone(), record.session_id.clone())
+    let keep = Vec.new<str>()
+    if preserve_snapshots {
+        let vals = m.snapshots.values_view()
+        let i: u64 = 0
+        while i < vals.len() {
+            keep.push(vals[i].clone())
+            i = i + 1
+        }
+        if record.last_snapshot_path is .Some(p) {
+            keep.push(p.clone())
+        }
+    }
+    let keep_dirs = Vec.new<str>()
+    for snapshot in keep {
+        if sess_parent(snapshot) is .Some(p) {
+            keep_dirs.push(sess_abs_pure(p))
+        }
+    }
+    let scratch = ba_protocol.scratch_dir_in(m.runtime_root.clone())
+    for dir in sess_session_scratch_dirs(scratch, record.session_id.clone()) {
+        let absd = sess_abs_pure(dir.clone())
+        let found = false
+        let ki: u64 = 0
+        while ki < keep_dirs.len() {
+            if keep_dirs[ki] == absd {
+                found = true
+            }
+            ki = ki + 1
+        }
+        if !found {
+            let _ = remove_unowned_dir(dir)
+        }
+    }
+}
+
+priv fn sess_newest_blend(dir: str) -> Option<(str, u64)> needs { SupOs, std.sys.Fs } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir.clone())
+    let entries = match r {
+        .Ok(v) => v
+        .Err(_) => { return .None }
+    }
+    let best_path = ""
+    let best_mtime: u64 = 0u64
+    let found = false
+    for entry in entries {
+        let path = std.path.join(dir.clone(), entry.name.clone())
+        let name = entry.name
+        let is_blend = name.ends_with(".blend")
+        if !is_blend {
+            continue
+        }
+        let st = sos_stat(path.clone())
+        if !st.is_file {
+            continue
+        }
+        if !found || st.mtime_ns > best_mtime {
+            best_path = path
+            best_mtime = st.mtime_ns
+            found = true
+        }
+    }
+    if found { .Some((best_path, best_mtime)) } else { .None }
+}
+
+priv fn sess_newest_crash_snapshot(scratch: str, session_id: str) -> Option<(str, u64)> needs { SupOs, std.sys.Fs } {
+    let dirs = sess_session_scratch_dirs(scratch, session_id)
+    let best_path = ""
+    let best_mtime: u64 = 0u64
+    let found = false
+    for dir in dirs {
+        match sess_newest_blend(dir) {
+            .Some(pair) => {
+                if !found || pair.1 > best_mtime {
+                    best_path = pair.0
+                    best_mtime = pair.1
+                    found = true
+                }
+            }
+            .None => {}
+        }
+    }
+    if found { .Some((best_path, best_mtime)) } else { .None }
+}
+
+priv fn sess_adopt_crash_snapshot(mut m: SessionManager, session_id: str) -> bool needs { SupOs, std.sys.Fs } {
+    let scratch = ba_protocol.scratch_dir_in(m.runtime_root.clone())
+    let newest = sess_newest_crash_snapshot(scratch, session_id.clone())
+    if newest is .None {
+        return false
+    }
+    let .Some(pair) = newest else { return false }
+    let tracked_at: Option<u64> = .None
+    match sess_last_snapshot_path(m, session_id.clone()) {
+        .Some(path) => {
+            let st = sos_stat(path)
+            if st.is_file {
+                tracked_at = .Some(st.mtime_ns)
+            }
+        }
+        .None => {}
+    }
+    let adopt = match tracked_at {
+        .Some(t) => pair.1 > t
+        .None => true
+    }
+    if adopt {
+        sess_snapshot_set(mut m, session_id, pair.0)
+        return true
+    }
+    false
+}
+
+priv fn sess_remove_scratch_dirs(m: SessionManager, session_id: str) needs { SupOs, std.sys.Fs } {
+    let scratch = ba_protocol.scratch_dir_in(m.runtime_root.clone())
+    for dir in sess_session_scratch_dirs(scratch, session_id) {
+        let _ = remove_unowned_dir(dir)
+    }
+}
+
+priv fn sess_unreachable(session_id: str, liveness: Liveness, why: str) -> SupError {
+    SupError.unreachable(session_id, sess_liveness_pid(liveness), why)
+}
+
+// --- client / wire --------------------------------------------------------------------------
+
+pub fn SessionClient.new(socket_path: str, token: str) -> SessionClient {
+    SessionClient { socket_path: socket_path.clone(), token: token.clone() }
+}
+
+pub fn SessionClient.socket_path(c: SessionClient) -> str {
+    c.socket_path.clone()
+}
+
+pub fn SessionClient.token(c: SessionClient) -> str {
+    c.token.clone()
+}
+
+priv fn sess_exchange_value(socket_path: str, token: str, cmd: str, params: std.json.Value, timeout_ms: u64) -> Result<std.json.Value, SupError> needs { SupOs, std.sys.Fs } {
+    let req = ba_protocol.Request {
+        id: .Some("supervisor".clone()),
+        cmd: cmd.clone(),
+        params: params.clone(),
+        token: .Some(token.clone()),
+        protocol: ba_protocol.PROTOCOL_VERSION,
+        extensions: .None,
+    }
+    let outcome = rpc_call(socket_path.clone(), req, timeout_ms)
+    match outcome {
+        .Ok { resp } => {
+            if resp.ok {
+                return .Ok(match resp.result {
+                    .Some(r) => r
+                    .None => ba_protocol.json_empty_obj()
+                })
+            }
+            match resp.error {
+                .Some(body) => .Err(SupError.remote(body))
+                .None => {
+                    let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError,
+                        "daemon returned an error without a body")
+                        .with_hint("Check the ba-daemon log for the underlying Blender error.").to_body()
+                    .Err(SupError.remote(err))
+                }
+            }
+        }
+        .Unsent { msg } => .Err(SupError.io("call ${cmd} on ${socket_path}", msg))
+        .NoReply { msg } => .Err(SupError.io("call ${cmd} on ${socket_path}", msg))
+        .Silent { msg } => .Err(SupError.io("call ${cmd} on ${socket_path}", msg))
+        .Err { msg } => .Err(SupError.io("call ${cmd} on ${socket_path}", msg))
+    }
+}
+
+pub fn session_exchange(socket_path: str, req: ba_protocol.Request, timeout_ms: u64) -> Result<ba_protocol.Response, str> needs { SupOs, std.sys.Fs } {
+    match rpc_call(socket_path.clone(), req, timeout_ms) {
+        .Ok { resp } => .Ok(resp)
+        .Unsent { msg } => .Err(msg)
+        .NoReply { msg } => .Err(msg)
+        .Silent { msg } => .Err(msg)
+        .Err { msg } => .Err(msg)
+    }
+}
+
+pub fn SessionClient.call(c: SessionClient, cmd: str, params: std.json.Value) -> Result<std.json.Value, SupError> needs { SupOs, std.sys.Fs } {
+    sess_exchange_value(c.socket_path, c.token, cmd, params, ba_protocol.SILENCE_LIMIT_MS)
+}
+
+pub fn SessionClient.call_simple(c: SessionClient, cmd: str) -> Result<std.json.Value, SupError> needs { SupOs, std.sys.Fs } {
+    sess_exchange_value(c.socket_path, c.token, cmd, ba_protocol.json_empty_obj(), ba_protocol.SILENCE_LIMIT_MS)
+}
+
+pub fn SessionClient.ping(c: SessionClient) -> Result<std.json.Value, SupError> needs { SupOs, std.sys.Fs } {
+    sess_exchange_value(c.socket_path, c.token, "session.ping", ba_protocol.json_empty_obj(), ba_protocol.SILENCE_LIMIT_MS)
+}
+
+priv fn sess_probe(record: SessionRecord, timeout_ms: u64, expect_session: Option<str>) -> Option<std.json.Value> needs { SupOs, std.sys.Fs } {
+    if !sess_path_exists(record.socket_path.clone()) {
+        return .None
+    }
+    let info_res = sess_exchange_value(record.socket_path.clone(), record.token.clone(), "session.ping", ba_protocol.json_empty_obj(), timeout_ms)
+    if info_res is .Err(_) {
+        return .None
+    }
+    let .Ok(info) = info_res else { return .None }
+    if ba_protocol.json_bool(info.clone(), "pong") != .Some(true) {
+        return .None
+    }
+    if expect_session is .Some(expected) {
+        let sid = ba_protocol.json_str(info.clone(), "session_id") ?? ""
+        if sid != expected {
+            return .None
+        }
+    }
+    .Some(info)
+}
+
+priv fn sess_pong_protocol(pong: std.json.Value) -> u32 {
+    match ba_protocol.json_u64(pong, "protocol") {
+        .Some(n) => if n > 4294967295u64 { 0u32 } else { n.to_u32() }
+        .None => 0u32
+    }
+}
+
+// --- adoption -------------------------------------------------------------------------------
+
+priv fn sess_is_adopted(m: SessionManager, session_id: str, token: str) -> Result<bool, SupError> needs { SupOs, std.sys.Fs } {
+    let path = adopted_path(m.runtime_root, session_id)
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { .None } else { return .Err(SupError.io("read ${path}", "io error")) }
+        }
+        std.Malformed { .. } => { return .Err(SupError.io("read ${path}", "invalid UTF-8")) }
+    }
+    match text_opt {
+        .Some(owner) => .Ok(std.text.trim(owner) == token)
+        .None => .Ok(false)
+    }
+}
+
+priv fn sess_adopt(mut m: SessionManager, session_id: str, token: str) -> Result<bool, SupError> needs { SupOs, std.sys.Fs } {
+    if token.len() == 0u64 || sess_is_adopted(m, session_id.clone(), token.clone())? {
+        return .Ok(token.len() > 0u64)
+    }
+    let path = adopted_path(m.runtime_root.clone(), session_id)
+    match write_atomic(path.clone(), std.bytes.of_str(token)) {
+        .Ok(_) => .Ok(true),
+        .Err(e) => .Err(SupError.io("write ${path}", e))
+    }
+}
+
+pub fn SessionManager.mark_adopted(mut m: SessionManager, session_id: str, token: str) -> Result<(), SupError> needs { SupOs, std.sys.Fs } {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(_) => { return .Err(SupError.invalid_session_id(session_id)) }
+    }
+    if token.len() > 0u64 && sess_is_adopted(m, session_id.clone(), token.clone())? {
+        return .Ok(())
+    }
+    let guard = sess_lock(m, session_id)?
+    defer { file_lock_release(move guard) }
+    if token.len() > 0u64 {
+        match session_read_record(m.runtime_root.clone(), session_id.clone()) {
+            .Some(r) => {
+                if r.token == token && sess_liveness_alive(probe_lock(life_lock_path(m.runtime_root.clone(), session_id.clone()))) {
+                    let _ = sess_adopt(mut m, session_id, token)?
+                    return .Ok(())
+                }
+            }
+            .None => {}
+        }
+    }
+    .Err(SupError.not_registered(session_id))
+}
+
+pub fn SessionManager.close_if_own(mut m: SessionManager, session_id: str, token: str) -> Result<bool, SupError> needs { SupOs, std.sys.Fs } {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(_) => { return .Err(SupError.invalid_session_id(session_id)) }
+    }
+    let guard = sess_lock(m, session_id)?
+    defer { file_lock_release(move guard) }
+    let rec_opt = session_read_record(m.runtime_root.clone(), session_id.clone())
+    if rec_opt is .None {
+        return .Ok(false)
+    }
+    let .Some(record) = rec_opt else { return .Ok(false) }
+    if record.token != token || sess_is_adopted(m, session_id.clone(), token.clone())? {
+        return .Ok(false)
+    }
+    let live = probe_lock(life_lock_path(m.runtime_root.clone(), session_id.clone()))
+    if !sess_liveness_alive(live) {
+        return .Ok(false)
+    }
+    let asked = sess_probe(record.clone(), 500u64, .Some(session_id.clone())).is_some() &&
+        sess_exchange_value(record.socket_path.clone(), record.token.clone(), "session.shutdown", ba_protocol.json_empty_obj(), 1000u64).is_ok()
+    if asked {
+        let _ = sess_await_exit(mut m, session_id.clone(), ExitRule.Within { ms: 1000u64 })
+    }
+    .Ok(asked)
+}
+
+// --- daemon spawn / program resolution ------------------------------------------------------
+
+priv fn sess_resolve_daemon_program(m: SessionManager) -> Result<str, SupError> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let searched = Vec.new<str>()
+    let prog = sess_daemon_program()
+    // explicit launcher program
+    if m.daemon.program is .Some(program) {
+        let p0: str = program.clone()
+        searched.push(p0.clone())
+        if sess_is_executable(p0.clone()) {
+            return .Ok(p0.clone())
+        }
+        if sos_is_windows() && std.path.extension_view(p0.clone()) is .None {
+            let cand = "${p0}.exe"
+            searched.push(cand.clone())
+            if sess_is_executable(cand.clone()) {
+                return .Ok(cand.clone())
+            }
+        }
+        return .Err(SupError.daemon_not_found(searched))
+    }
+    // BAKU_DAEMON_BIN
+    if std.sys.Env.var("BAKU_DAEMON_BIN") is .Some(program) {
+        searched.push(program.clone())
+        if sess_is_executable(program.clone()) {
+            return .Ok(program)
+        }
+        if sos_is_windows() && std.path.extension_view(program.clone()) is .None {
+            let cand = "${program}.exe"
+            searched.push(cand.clone())
+            if sess_is_executable(cand.clone()) {
+                return .Ok(cand)
+            }
+        }
+    }
+    // beside current exe
+    let exe_res: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    if exe_res is .Ok(exe0) {
+        let exe: str = try { std.sys.Fs.resolve(exe0.clone())? } catch { std.sys.IoError { .. } => exe0.clone() }
+        let dirs = Vec.new<str>()
+        if sess_parent(exe.clone()) is .Some(dir) {
+            dirs.push(dir.clone())
+            if sess_parent(dir) is .Some(parent) {
+                dirs.push(parent)
+            }
+        }
+        for dir in dirs {
+            let cand = std.path.join(dir, prog.clone())
+            searched.push(cand.clone())
+            if sess_is_executable(cand.clone()) {
+                return .Ok(cand)
+            }
+        }
+    }
+    // ~/.local/share/baku/current/bin
+    if ba_protocol.home_dir() is .Some(home) {
+        let p = std.path.join(std.path.join(std.path.join(home, ".local/share/baku"), "current"), std.path.join("bin", prog.clone()))
+        searched.push(p.clone())
+        if sess_is_executable(p.clone()) {
+            return .Ok(p)
+        }
+    }
+    // PATH
+    if std.sys.Env.var("PATH") is .Some(path_var) {
+        let dirs = std.path.split_paths(path_var)
+        for dir in dirs {
+            let cand = std.path.join(dir, prog.clone())
+            searched.push(cand.clone())
+            if sess_is_executable(cand.clone()) {
+                return .Ok(cand)
+            }
+        }
+    }
+    .Err(SupError.daemon_not_found(searched))
+}
+
+priv fn sess_env_set(mut env: Vec<str>, key: str, value: str) {
+    let prefix = "${key}="
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < env.len() {
+        if !env[i].starts_with(prefix.clone()) {
+            out.push(env[i].clone())
+        }
+        i = i + 1
+    }
+    out.push("${key}=${value}")
+    env.clear()
+    let j: u64 = 0
+    while j < out.len() {
+        env.push(out[j].clone())
+        j = j + 1
+    }
+}
+
+priv fn sess_env_get(env: Vec<str>, key: str) -> Option<str> {
+    let prefix = "${key}="
+    let i: u64 = 0
+    while i < env.len() {
+        if env[i].starts_with(prefix.clone()) {
+            return .Some(env[i][prefix.len()..].clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn sess_spawn_daemon(m: SessionManager, session_id: str, token: str, socket_path: str, log_file: str) -> Result<(), SupError> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let parked_gpu = match parking_worker_gpu(m.runtime_root.clone(), session_id.clone()) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(SupError.internal(e)) }
+    }
+    if m.config.farm && parked_gpu is .None {
+        match logical_farm_starting(m.runtime_root.clone(), session_id.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(SupError.io("reset the farm session generation of '${session_id}'", e)) }
+        }
+    }
+    let program = sess_resolve_daemon_program(m)?
+    if sess_parent(socket_path.clone()) is .Some(parent) {
+        if parent.len() > 0u64 {
+            match sess_private_dir(parent.clone()) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err(SupError.io("create socket directory ${parent}", e)) }
+            }
+        }
+    }
+    if sess_parent(log_file.clone()) is .Some(parent) {
+        if parent.len() > 0u64 {
+            match sess_private_dir(parent.clone()) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err(SupError.io("create log directory ${parent}", e)) }
+            }
+        }
+    }
+    if sess_path_exists(socket_path.clone()) {
+        sess_discard_socket(socket_path.clone())
+    }
+    let diag = session_diag_path(m.runtime_root.clone(), session_id.clone())
+    let exitp = session_exit_path(m.runtime_root.clone(), session_id.clone())
+    for path in [diag, exitp] {
+        let rr: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path.clone())
+        match rr {
+            .Ok(_) => {}
+            .Err(e) => {
+                if !(e.kind is .NotFound) {
+                    std.sys.Stdio.eprintln("[baku] could not clear stale ${path}: ${e}")
+                }
+            }
+        }
+    }
+    // Create the log file owner-only if missing; log_start is its current length.
+    let log_fd_res = sos_open_lock(log_file.clone(), true, false)
+    match log_fd_res {
+        .Ok(fd) => {
+            sos_close(fd)
+        }
+        .Err(e) => { return .Err(SupError.io("open daemon log ${log_file}", e)) }
+    }
+    let log_start = sos_stat(log_file.clone()).size
+    let argv = Vec.new<str>()
+    for a in m.daemon.args {
+        argv.push(a.clone())
+    }
+    argv.push("--socket")
+    argv.push(socket_path.clone())
+    argv.push("--session")
+    argv.push(session_id.clone())
+    argv.push("--idle-shutdown")
+    argv.push("${m.config.idle_shutdown_secs}")
+    let gdec = if parked_gpu is .Some(false) {
+        (false, "restoring a GPU-free document".clone())
+    } else {
+        session_gpu_decision(m)
+    }
+    let env = Vec.new<str>()
+    if parked_gpu is .Some(_) {
+        sess_env_set(mut env, "BAKU_REQUIRE_CHECKPOINT", "1")
+    }
+    if gdec.0 {
+        argv.push("--gpu")
+    }
+    sess_env_set(mut env, "BAKU_TOKEN", token.clone())
+    sess_env_set(mut env, "BAKU_GPU", if gdec.0 { "1" } else { "0" })
+    sess_env_set(mut env, ba_protocol.ENV_GPU_REASON, gdec.1.clone())
+    let cache_root = sess_cache_root(m.runtime_root.clone(), m.config.cache_dir.clone())
+    sess_env_set(mut env, "BAKU_CACHE_DIR", cache_root.clone())
+    sess_env_set(mut env, "BAKU_SHADER_CACHE_SIZE", "${m.config.shader_cache_size}")
+    sess_env_set(mut env, "BAKU_RUNTIME_DIR", m.runtime_root.clone())
+    sess_env_set(mut env, "BAKU_IDLE_SHUTDOWN_SECS", "${m.config.idle_shutdown_secs}")
+    sess_env_set(mut env, "BAKU_SESSION", session_id.clone())
+    for pair in m.daemon.env {
+        sess_env_set(mut env, pair.0.clone(), pair.1.clone())
+    }
+    if m.config.shader_cache_size != 0u64 {
+        let paths = shader_cache_driver_paths(cache_root.clone())
+        let differs = false
+        for pair in paths.clone() {
+            let key = pair.0.clone()
+            let want = pair.1.clone()
+            let cur: Option<str> = match sess_env_get(env.clone(), key.clone()) {
+                .Some(v) => .Some(v)
+                .None => std.sys.Env.var(key.clone())
+            }
+            if cur is .Some(cv) && cv != want {
+                differs = true
+            }
+        }
+        if differs {
+            let msg = "shader cache: overriding launcher cache paths with ${cache_root}\n"
+            // append warning to the daemon log
+            let fd_res = sos_open_lock(log_file.clone(), true, false)
+            match fd_res {
+                .Ok(fd) => {
+                    let _ = sos_fd_append(fd, std.bytes.of_str(msg))
+                    sos_close(fd)
+                }
+                .Err(_) => {}
+            }
+        }
+        for pair in paths {
+            sess_env_set(mut env, pair.0.clone(), pair.1.clone())
+        }
+    }
+    // Bundled ../lib beside the daemon binary (LD_LIBRARY_PATH / DYLD_LIBRARY_PATH).
+    let prog_canon = try { std.sys.Fs.resolve(program.clone())? } catch { std.sys.IoError { .. } => program.clone() }
+    if sess_parent(prog_canon.clone()) is .Some(bin_dir) {
+        if sess_parent(bin_dir) is .Some(prefix) {
+            let lib_dir = std.path.join(prefix, "lib")
+            if ses_is_dir_pure(lib_dir.clone()) {
+                let var = if sos_is_linux() { "LD_LIBRARY_PATH" } else if sos_is_macos() { "DYLD_LIBRARY_PATH" } else { "" }
+                if var.len() > 0u64 {
+                    let cur = sess_env_get(env.clone(), var.clone())
+                    let cur_val: str = match cur {
+                        .Some(v) => v
+                        .None => std.sys.Env.var(var.clone()) ?? ""
+                    }
+                    let parts = std.path.split_paths(cur_val)
+                    let joined = ""
+                    let mut_found = false
+                    for part in parts {
+                        if part == lib_dir {
+                            mut_found = true
+                        }
+                    }
+                    if !mut_found {
+                        let joined = if cur_val.len() == 0u64 { lib_dir.clone() } else { "${cur_val}:${lib_dir}" }
+                        sess_env_set(mut env, var.clone(), joined)
+                    }
+                    let _ = joined
+                }
+            }
+        }
+    }
+    let remove_env = ["BAKU_EXTENSIONS", "BAKU_NO_DEFAULT_EXTENSIONS",
+        "BAKU_DISABLE_EXTENSIONS", "BAKU_EXTENSIONS_PROJECT"]
+    let rem = Vec.new<str>()
+    let ri: u64 = 0
+    while ri < 4u64 {
+        rem.push(remove_env[ri].clone())
+        ri = ri + 1
+    }
+    let spawn_res = sos_spawn_detached(program.clone(), argv, env, rem, log_file.clone(), "")
+    let pair = match spawn_res {
+        .Ok(p) => p
+        .Err(e) => { return .Err(SupError.io("spawn ${program}", e)) }
+    }
+    let ready_sock = socket_path.clone()
+    let ready_token = token.clone()
+    let wait_res = boot_wait_ready(pair.0, log_file.clone(), log_start, m.boot_stall_ms) {
+        sess_path_exists(ready_sock.clone()) && sess_exchange_value(ready_sock.clone(), ready_token.clone(), "session.ping", ba_protocol.json_empty_obj(), 1000u64).is_ok()
+    }
+    match wait_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            let gpu_prefix = match m.config.gpu_slot_prefix {
+                .Some(p) => ba_protocol.expand_home(p)
+                .None => std.path.join(m.runtime_root.clone(), "gpu-slot")
+            }
+            res_reap_waiter(gpu_prefix, pair.0)
+            return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+// --- lifecycle ------------------------------------------------------------------------------
+
+pub fn session_protocol_of(root: str, session_id: str) -> Option<u32> needs { SupOs, std.sys.Fs } {
+    let m = SessionManager.from_root(root, ba_protocol.BaConfig.default())
+    let rec_opt = session_read_record(m.runtime_root.clone(), session_id.clone())
+    if rec_opt is .None {
+        return .None
+    }
+    let .Some(record) = rec_opt else { return .None }
+    if record.protocol != 0u32 {
+        return .Some(record.protocol)
+    }
+    match sess_probe(record, 2000u64, .Some(session_id.clone())) {
+        .Some(pong) => .Some(sess_pong_protocol(pong))
+        .None => .None
+    }
+}
+
+pub fn SessionManager.protocol_of(m: SessionManager, session_id: str) -> Option<u32> needs { SupOs, std.sys.Fs } {
+    session_protocol_of(m.runtime_root, session_id)
+}
+
+priv fn sess_is_parked(m: SessionManager, session_id: str) -> Result<bool, SupError> needs { SupOs, std.sys.Fs } {
+    match parking_is_parked_result(m.runtime_root.clone(), session_id.clone()) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(SupError.internal("parked state of session \"${session_id}\" is unreadable: ${e}"))
+    }
+}
+
+priv fn sess_cleanup_after_write_fail(mut m: SessionManager, session_id: str, record: SessionRecord) needs { SupOs, std.sys.Fs } {
+    let _ = sess_end_daemon(mut m, session_id, .None, ExitRule.Within { ms: 0u64 }, true)
+    sess_cleanup_files(mut m, record, false)
+}
+
+priv fn sess_start_unlocked_report(mut m: SessionManager, session_id: str, force_restart: bool) -> Result<(SessionStatus, bool), SupError> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    SessionManager.ensure_dirs(m)?
+    if force_restart {
+        let _ = sess_stop_unlocked_with(mut m, session_id.clone(), true)?
+    } else {
+        let liveness = probe_lock(life_lock_path(m.runtime_root.clone(), session_id.clone()))
+        let record = session_read_record(m.runtime_root.clone(), session_id.clone())
+        if sess_liveness_alive(liveness) {
+            if record is .Some(rec) {
+                if sess_probe(rec, 2000u64, .Some(session_id.clone())).is_some() {
+                    let status = SessionManager.status_with_timeout(m, session_id.clone(), 2000u64)?
+                    return .Ok((status, false))
+                }
+            }
+            return .Err(sess_unreachable(session_id, liveness, "its daemon holds the session but does not answer on its socket"))
+        }
+        if record is .Some(rec) {
+            sess_cleanup_files(mut m, rec, true)
+        }
+    }
+    let token = sess_random_token()?
+    let socket_path = SessionManager.socket_path(m, session_id.clone())?
+    let log_file = SessionManager.log_path(m, session_id.clone())?
+    sess_spawn_daemon(m, session_id.clone(), token.clone(), socket_path.clone(), log_file.clone())?
+    let snap: Option<str> = match m.snapshots.lookup(session_id.clone()) {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+    let record = SessionRecord {
+        session_id: session_id.clone(),
+        socket_path: socket_path,
+        token: token,
+        started_at: now_secs_f64(),
+        log_file: log_file,
+        last_snapshot_path: snap,
+        protocol: 0u32,
+    }
+    record.protocol = match sess_probe(record.clone(), 2000u64, .Some(session_id.clone())) {
+        .Some(pong) => sess_pong_protocol(pong)
+        .None => 0u32
+    }
+    match session_write_record(m.runtime_root.clone(), record.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sess_cleanup_after_write_fail(mut m, session_id.clone(), record)
+            return .Err(e)
+        }
+    }
+    let ap = adopted_path(m.runtime_root.clone(), session_id.clone())
+    let _ = try { std.sys.Fs.remove(ap)? } catch { std.sys.IoError { .. } => {} }
+    let status = SessionManager.status_with_timeout(m, session_id, 2000u64)?
+    .Ok((status, true))
+}
+
+pub fn session_start(mut m: SessionManager, session_id: str) -> Result<SessionStatus, str> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(_) => { return .Err(SupError.invalid_session_id(session_id).message) }
+    }
+    match sess_lock(m, session_id) {
+        .Ok(g) => {
+            defer { file_lock_release(move g) }
+            match sess_start_unlocked_report(mut m, session_id, false) {
+                .Ok(pair) => .Ok(pair.0)
+                .Err(e) => .Err(sess_err_str(e))
+            }
+        }
+        .Err(e) => .Err(sess_err_str(e))
+    }
+}
+
+pub fn session_start_force(mut m: SessionManager, session_id: str) -> Result<SessionStatus, str> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(_) => { return .Err(SupError.invalid_session_id(session_id).message) }
+    }
+    match sess_lock(m, session_id) {
+        .Ok(g) => {
+            defer { file_lock_release(move g) }
+            match sess_start_unlocked_report(mut m, session_id, true) {
+                .Ok(pair) => .Ok(pair.0)
+                .Err(e) => .Err(sess_err_str(e))
+            }
+        }
+        .Err(e) => .Err(sess_err_str(e))
+    }
+}
+
+// --- exit waits -----------------------------------------------------------------------------
+
+priv fn sess_await_exit(mut m: SessionManager, session_id: str, rule: ExitRule) -> Result<ExitWait, SupError> needs { SupOs, std.sys.Fs } {
+    let lock = life_lock_path(m.runtime_root.clone(), session_id.clone())
+    let silence_ms = ba_protocol.SILENCE_LIMIT_MS
+    let started = sos_mono_ms()
+    let answered = started
+    let pinged: Option<u64> = .None
+    let wait = ExitWait { exited: false, reason: .None, running: .None }
+    loop {
+        if !sess_liveness_alive(probe_lock(lock.clone())) {
+            wait.exited = true
+            return .Ok(wait)
+        }
+        match rule {
+            .Within { ms } => {
+                if sos_mono_ms() - started >= ms {
+                    wait.reason = .Some("it was still running ${ms} ms after it was asked to stop")
+                    return .Ok(wait)
+                }
+            }
+            .WhileStopping => {
+                let now = sos_mono_ms()
+                let pinging = match pinged {
+                    .Some(p) => now - p >= SESS_EXIT_PING_INTERVAL_MS
+                    .None => true
+                }
+                if pinging {
+                    pinged = .Some(now)
+                    match session_read_record(m.runtime_root.clone(), session_id.clone()) {
+                        .Some(record) => {
+                            match sess_probe(record, 2000u64, .Some(session_id.clone())) {
+                                .Some(pong) => {
+                                    match ba_protocol.json_obj_get(pong.clone(), "running") {
+                                        .Some(r) => {
+                                            if !r.is_null() {
+                                                wait.running = .Some(r)
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                    match ba_protocol.json_bool(pong, "stopping") {
+                                        .Some(true) => { answered = sos_mono_ms() }
+                                        .Some(false) => {
+                                            wait.reason = .Some("it answers but is not shutting down (it did not take session.shutdown)".clone())
+                                            return .Ok(wait)
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                if sos_mono_ms() - answered >= silence_ms {
+                    let what = match wait.running {
+                        .Some(r) => match ba_protocol.json_str(r.clone(), "command") {
+                            .Some(c) => " while ending ${c}"
+                            .None => ""
+                        }
+                        .None => ""
+                    }
+                    wait.reason = .Some("it stopped answering for ${silence_ms / 1000u64} s${what}")
+                    return .Ok(wait)
+                }
+            }
+        }
+        sos_sleep_ms(SESS_EXIT_POLL_MS)
+    }
+}
+
+priv fn sess_end_daemon(mut m: SessionManager, session_id: str, record: Option<SessionRecord>, rule: ExitRule, kill: bool) -> Result<ExitWait, SupError> needs { SupOs, std.sys.Fs } {
+    let lock = life_lock_path(m.runtime_root.clone(), session_id.clone())
+    if !sess_liveness_alive(probe_lock(lock.clone())) {
+        return .Ok(ExitWait { exited: true, reason: .None, running: .None })
+    }
+    let asked = match record {
+        .Some(rec) => {
+            sess_probe(rec.clone(), 1000u64, .Some(session_id.clone())).is_some() &&
+                sess_exchange_value(rec.socket_path.clone(), rec.token.clone(), "session.shutdown", ba_protocol.json_empty_obj(), 3000u64).is_ok()
+        }
+        .None => false
+    }
+    let wait = ExitWait { exited: false, reason: .None, running: .None }
+    if asked || !kill {
+        match sess_await_exit(mut m, session_id.clone(), rule) {
+            .Ok(w) => { wait = w }
+            .Err(e) => { return .Err(e) }
+        }
+        if wait.exited || !kill {
+            return .Ok(wait)
+        }
+    }
+    let kills = [false, true]
+    let graces = [3000u64, 2000u64]
+    let ki: u64 = 0
+    while ki < 2u64 {
+        if !sess_liveness_alive(probe_lock(lock.clone())) {
+            wait.exited = true
+            return .Ok(wait)
+        }
+        let sig = signal_holder(lock.clone(), kills[ki])
+        if !sess_liveness_alive(probe_lock(lock.clone())) {
+            if sig is .Ok(_) {
+                wait.exited = true
+                return .Ok(wait)
+            }
+        }
+        if wait_gone(lock.clone(), graces[ki]) {
+            wait.exited = true
+            return .Ok(wait)
+        }
+        ki = ki + 1u64
+    }
+    .Ok(wait)
+}
+
+// --- stop / restart -------------------------------------------------------------------------
+
+priv fn sess_stop_unlocked_with(mut m: SessionManager, session_id: str, kill: bool) -> Result<SessionStopOutcome, SupError> needs { SupOs, std.sys.Fs } {
+    let started = sos_mono_ms()
+    let _ = m.snapshots.remove(session_id.clone())
+    let liveness = probe_lock(life_lock_path(m.runtime_root.clone(), session_id.clone()))
+    let record = session_read_record(m.runtime_root.clone(), session_id.clone())
+    let wait = sess_end_daemon(mut m, session_id.clone(), record.clone(), ExitRule.WhileStopping, kill)?
+    let exited = wait.exited
+    if exited {
+        match record {
+            .Some(rec) => { sess_cleanup_files(mut m, rec, false) }
+            .None => { sess_remove_scratch_dirs(m, session_id.clone()) }
+        }
+        if m.config.farm {
+            let parked = parking_is_parked(m.runtime_root.clone(), session_id.clone())
+            if !parked {
+                let _ = log_farm_rotate(m.runtime_root.clone(), session_id.clone())
+            }
+        }
+    }
+    let alive = sess_liveness_alive(liveness)
+    .Ok(SessionStopOutcome {
+        was_running: alive,
+        stopped: alive && exited,
+        pid: sess_liveness_pid(liveness),
+        elapsed_ms: sos_mono_ms() - started,
+        reason: wait.reason,
+        running: wait.running,
+    })
+}
+
+pub fn session_stop_outcome(mut m: SessionManager, session_id: str, kill: bool) -> Result<SessionStopOutcome, str> needs { SupOs, std.sys.Fs } {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(_) => { return .Err(SupError.invalid_session_id(session_id).message) }
+    }
+    match sess_lock(m, session_id) {
+        .Ok(g) => {
+            defer { file_lock_release(move g) }
+            match sess_stop_unlocked_with(mut m, session_id, kill) {
+                .Ok(o) => .Ok(o)
+                .Err(e) => .Err(sess_err_str(e))
+            }
+        }
+        .Err(e) => .Err(sess_err_str(e))
+    }
+}
+
+pub fn session_stop(mut m: SessionManager, session_id: str, kill: bool) -> Result<bool, str> needs { SupOs, std.sys.Fs } {
+    match session_stop_outcome(mut m, session_id, kill) {
+        .Ok(o) => .Ok(o.was_running)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn session_restart(mut m: SessionManager, session_id: str) -> Result<SessionStatus, str> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    match session_start_force(mut m, session_id) {
+        .Ok(s) => .Ok(s)
+        .Err(e) => .Err(e)
+    }
+}
+
+// --- status ---------------------------------------------------------------------------------
+
+priv fn sess_not_found_status(m: SessionManager, session_id: str) -> SessionStatus needs { SupOs } {
+    let sock = match SessionManager.socket_path(m, session_id.clone()) {
+        .Ok(p) => p
+        .Err(_) => std.path.join(m.sockets_dir.clone(), "${session_id}.sock")
+    }
+    let logf = match SessionManager.log_path(m, session_id.clone()) {
+        .Ok(p) => p
+        .Err(_) => std.path.join(m.logs_dir.clone(), "${session_id}.log")
+    }
+    SessionStatus {
+        session_id: session_id.clone(),
+        pid: .None,
+        socket_path: sock,
+        token: .None,
+        started_at: .None,
+        log_file: logf,
+        running: false,
+        healthy: false,
+        stale: false,
+        socket_exists: false,
+        status: "not_found".clone(),
+        blender_version: .None,
+        uptime_s: .None,
+        objects_count: .None,
+        idle_timeout_secs: .Some(m.config.idle_shutdown_secs),
+        idle_seconds: .None,
+        gpu: .None,
+        runtime_fs: runtime_fs_network(m.runtime_root.clone()),
+        work: .None,
+    }
+}
+
+pub fn SessionManager.status_with_timeout(m: SessionManager, session_id: str, timeout_ms: u64) -> Result<SessionStatus, SupError> needs { SupOs, std.sys.Fs } {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(_) => { return .Err(SupError.invalid_session_id(session_id)) }
+    }
+    let liveness = probe_lock(life_lock_path(m.runtime_root.clone(), session_id.clone()))
+    let alive = sess_liveness_alive(liveness)
+    let rec_opt = session_read_record(m.runtime_root.clone(), session_id.clone())
+    if rec_opt is .None {
+        let status = sess_not_found_status(m, session_id)
+        if alive {
+            status.pid = sess_liveness_pid(liveness)
+            status.status = "unresponsive".clone()
+        }
+        return .Ok(status)
+    }
+    let .Some(record) = rec_opt else { return .Err(SupError.internal("missing record")) }
+    let socket_exists = sess_path_exists(record.socket_path.clone())
+    let status = SessionStatus {
+        session_id: session_id.clone(),
+        pid: sess_liveness_pid(liveness),
+        socket_path: record.socket_path.clone(),
+        token: .Some(record.token.clone()),
+        started_at: .Some(record.started_at),
+        log_file: record.log_file.clone(),
+        running: false,
+        healthy: false,
+        stale: !alive,
+        socket_exists: socket_exists,
+        status: if alive { "unresponsive".clone() } else { "stale".clone() },
+        blender_version: .None,
+        uptime_s: .None,
+        objects_count: .None,
+        idle_timeout_secs: .Some(m.config.idle_shutdown_secs),
+        idle_seconds: .None,
+        gpu: .None,
+        runtime_fs: runtime_fs_network(m.runtime_root.clone()),
+        work: .None,
+    }
+    if alive {
+        match sess_probe(record, timeout_ms, .Some(session_id.clone())) {
+            .Some(info) => {
+                status.running = true
+                status.healthy = true
+                status.stale = false
+                status.status = "running".clone()
+                status.blender_version = ba_protocol.json_str(info.clone(), "blender_version")
+                status.uptime_s = ba_protocol.json_f64(info.clone(), "uptime_s")
+                status.objects_count = ba_protocol.json_i64(info.clone(), "objects_count")
+                status.idle_seconds = ba_protocol.json_f64(info.clone(), "idle_seconds")
+                status.gpu = ba_protocol.json_obj_get(info.clone(), "gpu")
+                match ba_protocol.json_obj_get(info, "running") {
+                    .Some(r) => {
+                        if !r.is_null() {
+                            status.work = .Some(r)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    .Ok(status)
+}
+
+pub fn SessionManager.status_within(m: SessionManager, session_id: str, timeout_ms: u64) -> Result<SessionStatus, str> needs { SupOs, std.sys.Fs } {
+    match SessionManager.status_with_timeout(m, session_id, timeout_ms) {
+        .Ok(s) => .Ok(s)
+        .Err(e) => .Err(e.message)
+    }
+}
+
+pub fn SessionManager.status(m: SessionManager, session_id: str) -> Result<SessionStatus, str> needs { SupOs, std.sys.Fs } {
+    match SessionManager.status_with_timeout(m, session_id, 2000u64) {
+        .Ok(s) => .Ok(s)
+        .Err(e) => .Err(e.message)
+    }
+}
+
+pub fn session_status_within(root: str, session_id: str, timeout_ms: u64) -> Result<SessionStatus, str> needs { SupOs, std.sys.Fs } {
+    let m = SessionManager.from_root(root, ba_protocol.BaConfig.default())
+    SessionManager.status_within(m, session_id, timeout_ms)
+}
+
+pub fn session_status_with_config(root: str, cfg: ba_protocol.BaConfig, session_id: str, timeout_ms: u64) -> Result<SessionStatus, str> needs { SupOs, std.sys.Fs } {
+    let m = SessionManager.from_root(root, cfg)
+    SessionManager.status_within(m, session_id, timeout_ms)
+}
+
+// --- shutdown exit / pruning / listing ------------------------------------------------------
+
+pub fn session_not_exited(session_id: str, pid: Option<u32>, wait: ExitWait) -> std.json.Value {
+    let action = if sos_is_windows_check() {
+        "ba daemon stop --session ${session_id} --kill (TerminateProcess; ends what it runs)"
+    } else {
+        "ba daemon stop --session ${session_id} --kill (SIGTERM, then SIGKILL; ends what it runs)"
+    }
+    let o = std.json.object()
+    o.push("pid", sess_opt_u32(pid))
+    o.push("alive", std.json.Value.Bool { value: pid is .Some(_) })
+    o.push("reason", sess_opt_str(wait.reason))
+    o.push("running", sess_opt_value(wait.running))
+    o.push("action", std.json.Value.Str { value: action })
+    o.finish()
+}
+
+// Pure platform query cannot call SupOs; kept for JSON shape callers via session_not_exited_with_win.
+priv fn sos_is_windows_check() -> bool {
+    std.os.windows()
+}
+
+pub fn SessionManager.await_shutdown_exit(mut m: SessionManager, session_id: str, result: std.json.Value) -> std.json.Value needs { SupOs, std.sys.Fs } {
+    let lock = life_lock_path(m.runtime_root.clone(), session_id.clone())
+    let live = probe_lock(lock.clone())
+    if sess_liveness_pid(live) is .Some(pid) && pid == sos_getpid() {
+        return result.clone()
+    }
+    let wait_res = sess_await_exit(mut m, session_id.clone(), ExitRule.WhileStopping)
+    if wait_res is .Err(_) {
+        return result.clone()
+    }
+    let .Ok(wait) = wait_res else { return result.clone() }
+    if !result.is_object() {
+        return result.clone()
+    }
+    let out = result.clone()
+    ba_protocol.json_obj_set(mut out, "exited", std.json.Value.Bool { value: wait.exited })
+    if wait.exited {
+        sess_prune_stale_record(mut m, session_id)
+    } else {
+        let pid = sess_liveness_pid(probe_lock(lock))
+        let ne = session_not_exited(session_id, pid, wait)
+        ba_protocol.json_obj_set(mut out, "not_exited", ne)
+    }
+    out
+}
+
+priv fn sess_prune_stale_record(mut m: SessionManager, session_id: str) needs { SupOs, std.sys.Fs } {
+    let guard_res = sess_lock(m, session_id.clone())
+    if guard_res is .Err(_) {
+        return
+    }
+    let .Ok(guard) = guard_res else { return }
+    defer { file_lock_release(move guard) }
+    let rec_opt = session_read_record(m.runtime_root.clone(), session_id.clone())
+    if rec_opt is .None {
+        return
+    }
+    let .Some(record) = rec_opt else { return }
+    let live = probe_lock(life_lock_path(m.runtime_root.clone(), session_id.clone()))
+    if sess_liveness_alive(live) {
+        return
+    }
+    if sess_path_exists(record.socket_path.clone()) && sess_socket_dir_allowed(m, record.socket_path.clone()) {
+        sess_discard_socket(record.socket_path.clone())
+    }
+    sess_remove_record(m.runtime_root.clone(), session_id)
+}
+
+pub fn SessionManager.list_records(m: SessionManager) -> Vec<SessionRecord> needs { std.sys.Fs } {
+    let out = Vec.new<SessionRecord>()
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(m.sessions_dir.clone())
+    let entries = match r {
+        .Ok(v) => v
+        .Err(_) => { return out }
+    }
+    for entry in entries {
+        let name = entry.name
+        if !name.ends_with(".json") {
+            continue
+        }
+        let stem: str = name[0..name.len() - 5].clone()
+        if validate_session_id(stem.clone()).is_err() {
+            continue
+        }
+        match session_read_record(m.runtime_root.clone(), stem) {
+            .Some(rec) => out.push(rec)
+            .None => {}
+        }
+    }
+    let n = out.len()
+    let k: u64 = 1
+    while k < n {
+        let key: str = out[k].session_id.clone()
+        let key_rec = out[k].clone_record()
+        let j: u64 = k
+        let go: bool = true
+        while j > 0 && go {
+            if std.text.cmp(out[j - 1].session_id, key) == .Greater {
+                let prev = out[j - 1].clone_record()
+                out[j] = prev
+                j = j - 1
+            } else {
+                go = false
+            }
+        }
+        out[j] = key_rec
+        k = k + 1
+    }
+    out
+}
+
+pub fn SessionRecord.clone_record(r: SessionRecord) -> SessionRecord {
+    SessionRecord {
+        session_id: r.session_id.clone(),
+        socket_path: r.socket_path.clone(),
+        token: r.token.clone(),
+        started_at: r.started_at,
+        log_file: r.log_file.clone(),
+        last_snapshot_path: match r.last_snapshot_path {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        },
+        protocol: r.protocol,
+    }
+}
+
+pub fn SessionManager.list_sessions(mut m: SessionManager) -> Vec<SessionStatus> needs { SupOs, std.sys.Fs } {
+    let out = Vec.new<SessionStatus>()
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(m.sessions_dir.clone())
+    let entries = match r {
+        .Ok(v) => v
+        .Err(_) => { return out }
+    }
+    for entry in entries {
+        let name = entry.name
+        if !name.ends_with(".json") {
+            continue
+        }
+        let stem: str = name[0..name.len() - 5].clone()
+        if validate_session_id(stem.clone()).is_err() {
+            continue
+        }
+        match SessionManager.status_with_timeout(m, stem.clone(), 500u64) {
+            .Ok(status) => {
+                let stale = status.stale
+                out.push(status)
+                if stale {
+                    sess_prune_stale_record(mut m, stem)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let n = out.len()
+    let k: u64 = 1
+    while k < n {
+        let key: str = out[k].session_id.clone()
+        let key_s = out[k].clone_status()
+        let j: u64 = k
+        let go = true
+        while j > 0 && go {
+            if std.text.cmp(out[j - 1].session_id, key.clone()) == .Greater {
+                let prev = out[j - 1].clone_status()
+                out[j] = prev
+                j = j - 1
+            } else {
+                go = false
+            }
+        }
+        out[j] = key_s
+        k = k + 1
+    }
+    out
+}
+
+pub fn SessionStatus.clone_status(s: SessionStatus) -> SessionStatus {
+    SessionStatus {
+        session_id: s.session_id.clone(),
+        pid: s.pid,
+        socket_path: s.socket_path.clone(),
+        token: match s.token {
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        },
+        started_at: s.started_at,
+        log_file: s.log_file.clone(),
+        running: s.running,
+        healthy: s.healthy,
+        stale: s.stale,
+        socket_exists: s.socket_exists,
+        status: s.status.clone(),
+        blender_version: match s.blender_version {
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        },
+        uptime_s: s.uptime_s,
+        objects_count: s.objects_count,
+        idle_timeout_secs: s.idle_timeout_secs,
+        idle_seconds: s.idle_seconds,
+        gpu: match s.gpu {
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        },
+        runtime_fs: match s.runtime_fs {
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        },
+        work: match s.work {
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        },
+    }
+}
+
+pub fn session_list(root: str, cfg: ba_protocol.BaConfig) -> Vec<SessionStatus> needs { SupOs, std.sys.Fs } {
+    let m = SessionManager.from_root(root, cfg)
+    SessionManager.list_sessions(mut m)
+}
+
+// --- calls / recovery -----------------------------------------------------------------------
+
+pub fn session_attach_recovery(result: std.json.Value, recovery: Option<std.json.Value>) -> std.json.Value {
+    if recovery is .None {
+        return result.clone()
+    }
+    let .Some(rec) = recovery else { return result.clone() }
+    let out = result.clone()
+    if !out.is_object() {
+        let o = std.json.object()
+        o.push("result", out)
+        out = o.finish()
+    }
+    ba_protocol.json_obj_set(mut out, "_recovered", std.json.Value.Bool { value: true })
+    ba_protocol.json_obj_set(mut out, "_recovery", rec.clone())
+    out
+}
+
+priv fn sess_restore_snapshot(m: SessionManager, client: SessionClient, session_id: str) -> (Option<str>, Option<str>) needs { SupOs, std.sys.Fs } {
+    let snap_opt: Option<str> = match sess_last_snapshot_path(m, session_id.clone()) {
+        .Some(p) => {
+            if sess_is_file(p.clone()) { .Some(p.clone()) } else { Option.None }
+        }
+        .None => Option.None
+    }
+    if snap_opt is .None {
+        return (.None, .None)
+    }
+    let .Some(path) = snap_opt else { return (.None, .None) }
+    let o = std.json.object()
+    o.push("path", std.json.Value.Str { value: path.clone() })
+    match SessionClient.call(client, "session.open", o.finish()) {
+        .Ok(_) => (.Some(path), .None)
+        .Err(e) => (.None, .Some(e.message))
+    }
+}
+
+priv fn sess_ensure_running_ex(mut m: SessionManager, session_id: str) -> Result<(SessionClient, Option<std.json.Value>), SupError> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    match sess_ensure_running_unlocked(mut m, session_id) {
+        .Ok(out) => .Ok((out.0, out.1))
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn SessionManager.ensure_running(mut m: SessionManager, session_id: str) -> Result<SessionClient, str> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    match sess_ensure_running_ex(mut m, session_id) {
+        .Ok(pair) => .Ok(pair.0)
+        .Err(e) => .Err(e.message)
+    }
+}
+
+pub fn session_ensure_running(mut m: SessionManager, session_id: str) -> Result<SessionClient, str> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    SessionManager.ensure_running(mut m, session_id)
+}
+
+priv fn sess_ensure_running_unlocked(mut m: SessionManager, session_id: str) -> Result<(SessionClient, Option<std.json.Value>, bool), SupError> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let started_ms = sos_mono_ms()
+    let replaced = false
+    let parked = false
+    let original_error: Option<str> = .None
+    let liveness = probe_lock(life_lock_path(m.runtime_root.clone(), session_id.clone()))
+    let old_pid = sess_liveness_pid(liveness)
+    let rec_opt = session_read_record(m.runtime_root.clone(), session_id.clone())
+    if rec_opt is .Some(record) {
+        match record.last_snapshot_path {
+            .Some(snapshot) => { sess_snapshot_set(mut m, session_id.clone(), snapshot) }
+            .None => { sess_snapshot_remove(mut m, session_id.clone()) }
+        }
+        let stopped_as_asked = false
+        let clean_exit = false
+        if sess_liveness_alive(liveness) {
+            let pong = sess_probe(record.clone(), 2000u64, .Some(session_id.clone()))
+            let stopping = match pong {
+                .Some(p) => ba_protocol.json_bool(p, "stopping") == .Some(true)
+                .None => false
+            }
+            if pong is .Some(_) && !stopping {
+                let _ = sess_adopt(mut m, record.session_id.clone(), record.token.clone())?
+                let client = SessionClient { socket_path: record.socket_path.clone(), token: record.token.clone() }
+                return .Ok((client, .None, false))
+            }
+            if !stopping && !sess_path_exists(record.socket_path.clone()) {
+                return .Err(sess_unreachable(session_id, liveness, "its socket file is missing (the daemon re-binds it)"))
+            }
+            let rule = if stopping { ExitRule.WhileStopping } else { ExitRule.Within { ms: SESS_STOP_GRACE_MS } }
+            let ew = sess_end_daemon(mut m, session_id.clone(), .Some(record.clone()), rule, true)?
+            if !ew.exited {
+                return .Err(sess_unreachable(session_id, liveness, "its daemon does not answer and did not exit when signalled"))
+            }
+            stopped_as_asked = stopping && session_read_record(m.runtime_root.clone(), session_id.clone()).is_none()
+            original_error = .Some(if stopping {
+                "previous daemon was shutting down and was ended".clone()
+            } else {
+                "previous daemon was alive but unresponsive".clone()
+            })
+            clean_exit = false
+        } else {
+            original_error = .Some("previous daemon was not running (stale registry/socket)".clone())
+            clean_exit = !sess_path_exists(record.socket_path.clone())
+        }
+        if !stopped_as_asked {
+            parked = sess_is_parked(m, session_id.clone())?
+        }
+        if stopped_as_asked {
+            original_error = .None
+        } else if clean_exit {
+            sess_cleanup_files(mut m, record.clone(), false)
+            replaced = true
+        } else {
+            if !parked {
+                let _ = sess_adopt_crash_snapshot(mut m, session_id.clone())
+            }
+            sess_cleanup_files(mut m, record.clone(), true)
+            replaced = true
+        }
+    } else {
+        if sess_liveness_alive(liveness) {
+            return .Err(sess_unreachable(session_id, liveness, "a daemon holds the session but no supervisor registered it"))
+        }
+        let socket_path = SessionManager.socket_path(m, session_id.clone())?
+        if sess_path_exists(socket_path.clone()) {
+            sess_discard_socket(socket_path)
+        }
+        parked = sess_is_parked(m, session_id.clone())?
+        if !parked && sess_adopt_crash_snapshot(mut m, session_id.clone()) {
+            replaced = true
+            original_error = .Some("previous daemon's record was pruned; its snapshot was adopted".clone())
+        }
+    }
+    let start_pair = sess_start_unlocked_report(mut m, session_id.clone(), false)?
+    let status = start_pair.0
+    let spawned = start_pair.1
+    let rec2_opt = session_read_record(m.runtime_root.clone(), session_id.clone())
+    if rec2_opt is .None {
+        return .Err(SupError.not_registered(session_id))
+    }
+    let .Some(record2) = rec2_opt else { return .Err(SupError.not_registered(session_id)) }
+    let client = SessionClient { socket_path: record2.socket_path.clone(), token: record2.token.clone() }
+    if replaced && !parked {
+        let restored = sess_restore_snapshot(m, client.clone(), session_id.clone())
+        let o = std.json.object()
+        o.push("session_id", std.json.Value.Str { value: session_id.clone() })
+        o.push("old_pid", sess_opt_u32(old_pid))
+        o.push("new_pid", sess_opt_u32(status.pid))
+        o.push("cause", std.json.Value.Str { value: "stale_state" })
+        o.push("recovery_ms", std.json.Value.from_f64(ba_protocol.round_ms((sos_mono_ms() - started_ms).to_f64())))
+        o.push("original_error", sess_opt_str(original_error))
+        o.push("restored_snapshot", sess_opt_str(restored.0))
+        o.push("restore_error", sess_opt_str(restored.1))
+        return .Ok((client, .Some(o.finish()), spawned))
+    }
+    .Ok((client, .None, spawned))
+}
+
+priv fn sess_recover_call(mut m: SessionManager, session_id: str, cmd: str, params: std.json.Value, original: str) -> Result<std.json.Value, SupError> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let started_ms = sos_mono_ms()
+    let rec_opt = session_read_record(m.runtime_root.clone(), session_id.clone())
+    if rec_opt is .Some(record) {
+        let guard = sess_lock(m, session_id.clone())?
+        let ew_res = sess_end_daemon(mut m, session_id.clone(), .Some(record.clone()), ExitRule.Within { ms: 0u64 }, true)
+        let ew = match ew_res {
+            .Ok(w) => w,
+            .Err(e) => {
+                file_lock_release(move guard)
+                return .Err(e)
+            }
+        }
+        if !ew.exited {
+            let lv = probe_lock(life_lock_path(m.runtime_root.clone(), session_id.clone()))
+            file_lock_release(move guard)
+            return .Err(sess_unreachable(session_id, lv, "its daemon dropped the connection and did not exit when signalled"))
+        }
+        let _ = sess_adopt_crash_snapshot(mut m, session_id.clone())
+        sess_cleanup_files(mut m, record, true)
+        file_lock_release(move guard)
+    }
+    let status = match sess_start_locked(mut m, session_id.clone()) {
+        .Ok(s) => s
+        .Err(e) => { return .Err(e) }
+    }
+    let client = match sess_ensure_running_ex(mut m, session_id.clone()) {
+        .Ok(pair) => pair.0
+        .Err(e) => { return .Err(e) }
+    }
+    let restored = sess_restore_snapshot(m, client.clone(), session_id.clone())
+    let result_res = SessionClient.call(client, cmd.clone(), params.clone())
+    let result = match result_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            if e.is_io {
+                return .Err(SupError.recovery_failed(cmd, original.clone()))
+            }
+            return .Err(e)
+        }
+    }
+    sess_track_snapshot(mut m, session_id.clone(), cmd, params, result.clone())
+    let o = std.json.object()
+    o.push("session_id", std.json.Value.Str { value: session_id.clone() })
+    o.push("old_pid", std.json.Value.Null)
+    o.push("new_pid", sess_opt_u32(status.pid))
+    o.push("cause", std.json.Value.Str { value: "crash" })
+    o.push("recovery_ms", std.json.Value.from_f64(ba_protocol.round_ms((sos_mono_ms() - started_ms).to_f64())))
+    o.push("original_error", std.json.Value.Str { value: original.clone() })
+    o.push("restored_snapshot", sess_opt_str(restored.0))
+    o.push("restore_error", sess_opt_str(restored.1))
+    .Ok(session_attach_recovery(result, .Some(o.finish())))
+}
+
+priv fn sess_start_locked(mut m: SessionManager, session_id: str) -> Result<SessionStatus, SupError> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let guard = sess_lock(m, session_id.clone())?
+    defer { file_lock_release(move guard) }
+    let pair = sess_start_unlocked_report(mut m, session_id, false)?
+    .Ok(pair.0)
+}
+
+priv fn sess_call_with_mode(mut m: SessionManager, session_id: str, cmd: str, params: std.json.Value, recover: bool) -> Result<std.json.Value, SupError> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(_) => { return .Err(SupError.invalid_session_id(session_id)) }
+    }
+    let first = sess_ensure_running_ex(mut m, session_id.clone())?
+    let client = first.0
+    let recovery = first.1
+    let outcome = SessionClient.call(client.clone(), cmd.clone(), params.clone())
+    let final_outcome = outcome
+    let final_client = client
+    let final_rec = recovery
+    if final_outcome is .Err(e) {
+        let retry_park = e.code == "REMOTE" && e.message.starts_with("[INVALID_STATE]") &&
+            parking_refused(e.details.clone())
+        let retry_stopping = e.code == "REMOTE" && e.message.starts_with("[SESSION_STOPPING]")
+        if retry_park {
+            match parking_after_park(m.runtime_root.clone(), session_id.clone()) {
+                .Ok(_) => {}
+                .Err(pe) => { return .Err(SupError.internal(pe)) }
+            }
+            let again = sess_ensure_running_ex(mut m, session_id.clone())?
+            final_client = again.0.clone()
+            final_rec = again.1
+            final_outcome = SessionClient.call(final_client.clone(), cmd.clone(), params.clone())
+        } else if retry_stopping {
+            let again = sess_ensure_running_ex(mut m, session_id.clone())?
+            final_client = again.0.clone()
+            final_rec = again.1
+            final_outcome = SessionClient.call(final_client.clone(), cmd.clone(), params.clone())
+        }
+    }
+    if final_outcome is .Ok(result) {
+        let .Ok(res) = final_outcome else { return .Err(SupError.internal("unreachable")) }
+        sess_track_snapshot(mut m, session_id.clone(), cmd, params, res.clone())
+        return .Ok(session_attach_recovery(res, final_rec))
+    }
+    let .Err(err) = final_outcome else { return .Err(SupError.internal("unreachable")) }
+    if recover && err.is_io {
+        return sess_recover_call(mut m, session_id, cmd, params, err.message)
+    }
+    .Err(err)
+}
+
+pub fn session_call(mut m: SessionManager, session_id: str, cmd: str, params: std.json.Value) -> Result<std.json.Value, str> needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    match sess_call_with_mode(mut m, session_id, cmd, params, true) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(e.message)
+    }
+}
+
+// --- observe --------------------------------------------------------------------------------
+
+pub fn session_observe_socket(root: str, session_id: str) -> Result<(str, Option<str>), str> needs { std.sys.Fs } {
+    match validate_session_id(session_id) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let m = SessionManager.from_root(root, ba_protocol.BaConfig.default())
+    let rec_opt = session_read_record(m.runtime_root, session_id)
+    let rec = match rec_opt {
+        .Some(r) => {
+            if r.session_id == session_id { r } else { return .Err("session not running") }
+        }
+        .None => { return .Err("session not running") }
+    }
+    .Ok((rec.socket_path, .Some(rec.token)))
+}

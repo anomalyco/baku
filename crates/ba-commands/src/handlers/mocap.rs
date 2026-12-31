@@ -10,7 +10,7 @@ use ba_anim::retarget::{
     quat_align, retarget_bmot_to_mhr, smpl_bytes_to_bmot, SmplImportOptions,
 };
 use ba_core::dom::{Handle, Kind, NativeEngine};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use glam::{Mat3, Quat, Vec3};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1532,8 +1532,8 @@ mod tests {
     use super::*;
     use crate::SessionState;
     use ba_anim::retarget::{MHR_127_DEFS, MHR_PLUS6_METACARPALS};
-    use ba_protocol::BaConfig;
-    use ba_spec::SpecRegistry;
+    use ba_core::engine_abi::BaConfig;
+    use crate::spec_abi::SpecRegistry;
 
     /// Build a real 127+6 (`133`-bone) MHR armature object (`Human.Rig`) inside `NativeEngine`.
     fn create_mhr_133_rig_in_engine(engine: &mut NativeEngine, actor: &str) -> Handle {
@@ -1756,7 +1756,7 @@ Frame Time: 0.0333333
             )
             .expect("mocap.import_bvh");
         assert!(
-            ba_spec::validate_params(&imp, &specs.get("mocap.import_bvh").unwrap().result_schema).is_empty(),
+            crate::spec_abi::check_result("mocap.import_bvh", &imp).is_empty(),
             "import_bvh result schema mismatch: {imp}"
         );
         assert_eq!(imp["ok"], true);
@@ -1792,7 +1792,7 @@ Frame Time: 0.0333333
             )
             .expect("mocap.info");
         assert!(
-            ba_spec::validate_params(&info, &specs.get("mocap.info").unwrap().result_schema).is_empty(),
+            crate::spec_abi::check_result("mocap.info", &info).is_empty(),
             "info result schema mismatch: {info}"
         );
         assert_eq!(info["version"], 1);
@@ -1856,7 +1856,7 @@ Frame Time: 0.0333333
             )
             .expect("re-apply preserving animator keys");
         assert!(
-            ba_spec::validate_params(&reapplied, &specs.get("mocap.apply_bmot").unwrap().result_schema).is_empty(),
+            crate::spec_abi::check_result("mocap.apply_bmot", &reapplied).is_empty(),
             "apply_bmot result schema mismatch: {reapplied}"
         );
         assert_eq!(reapplied["preserved_animator_frames"], 1);
@@ -1880,7 +1880,7 @@ Frame Time: 0.0333333
             )
             .expect("mocap.export_bmot");
         assert!(
-            ba_spec::validate_params(&exp, &specs.get("mocap.export_bmot").unwrap().result_schema).is_empty(),
+            crate::spec_abi::check_result("mocap.export_bmot", &exp).is_empty(),
             "export_bmot result schema mismatch: {exp}"
         );
         assert_eq!(exp["joint_count"], 133);
@@ -1942,7 +1942,7 @@ Frame Time: 0.0333333
             )
             .expect("mocap.import_smpl");
         assert!(
-            ba_spec::validate_params(&smpl_res, &specs.get("mocap.import_smpl").unwrap().result_schema).is_empty(),
+            crate::spec_abi::check_result("mocap.import_smpl", &smpl_res).is_empty(),
             "import_smpl result schema mismatch: {smpl_res}"
         );
         assert_eq!(smpl_res["ok"], true);

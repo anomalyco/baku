@@ -1,0 +1,376 @@
+namespace ba_supervisor
+
+pub const CACHE_KNOWN_BUCKETS: [str; 7] = [
+    "nvidia",
+    "mesa",
+    "blender/vk-spirv-cache",
+    "blender/vk-pipeline-cache",
+    "optix",
+    "cuda",
+    "cycles/kernels",
+]
+pub const CACHE_SPIRV_DIR: str = "blender/vk-spirv-cache"
+pub const CACHE_TRIM_LOCK: str = ".trim.lock"
+
+pub struct ShaderCache {
+    pub root: str,
+}
+
+pub struct CacheBucket {
+    pub name: str,
+    pub exists: bool,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+pub struct CacheStats {
+    pub root: str,
+    pub files: u64,
+    pub bytes: u64,
+    pub buckets: Vec<CacheBucket>,
+}
+
+pub struct TrimReport {
+    pub bytes_before: u64,
+    pub removed_entries: u64,
+    pub removed_bytes: u64,
+    pub skipped: bool,
+}
+
+pub fn TrimReport.default() -> TrimReport {
+    TrimReport {
+        bytes_before: 0u64,
+        removed_entries: 0u64,
+        removed_bytes: 0u64,
+        skipped: false,
+    }
+}
+
+priv fn cache_absolutize(path: str) -> str needs { std.sys.Fs } {
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+    ba_protocol.absolutize(path, cwd)
+}
+
+pub fn ShaderCache.resolve(cfg: ba_protocol.BaConfig, runtime_root: str) -> ShaderCache needs { std.sys.Env, std.sys.Fs } {
+    let root = match cfg.cache_dir {
+        .Some(dir) => {
+            if std.text.trim(dir.clone()).len() > 0u64 {
+                cache_absolutize(ba_protocol.expand_home(dir.clone()))
+            } else {
+                std.path.join(runtime_root, "shader-cache")
+            }
+        }
+        .None => std.path.join(runtime_root, "shader-cache")
+    }
+    ShaderCache { root: root }
+}
+
+pub fn shader_cache_driver_paths(cache_root: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    out.push(("OPTIX_CACHE_PATH", std.path.join(cache_root.clone(), "optix")))
+    out.push(("CUDA_CACHE_PATH", std.path.join(cache_root.clone(), "cuda")))
+    out.push(("__GL_SHADER_DISK_CACHE_PATH", std.path.join(cache_root.clone(), "nvidia")))
+    out.push(("MESA_SHADER_CACHE_DIR", std.path.join(cache_root, "mesa")))
+    out
+}
+
+pub fn driver_budget(budget: u64) -> u64 {
+    budget / 2u64
+}
+pub fn kernel_budget(budget: u64) -> u64 {
+    budget / 8u64
+}
+pub fn spirv_budget(budget: u64) -> u64 {
+    budget - driver_budget(budget) - 2u64 * kernel_budget(budget)
+}
+
+priv fn cache_ensure_private_dir(path: str) -> Result<(), str> needs { SupOs } {
+    let st = sos_lstat(path.clone())
+    if st.exists {
+        if !st.is_dir || st.is_symlink {
+            return .Err("${path} exists but is not a directory")
+        }
+    } else {
+        sos_mkdir_0700(path.clone())?
+    }
+    let st2 = sos_lstat(path.clone())
+    if !st2.exists || !st2.is_dir || st2.is_symlink {
+        return .Err("${path} exists but is not a directory")
+    }
+    if !sos_is_windows() && st2.uid != sos_geteuid() {
+        return .Err("${path} belongs to another user")
+    }
+    if !sos_is_windows() && (st2.mode & 0o777u32) != 0o700u32 {
+        sos_chmod(path.clone(), 0o700u32)?
+    }
+    .Ok(())
+}
+
+pub fn ShaderCache.ensure_root(c: ShaderCache) -> Result<(), str> needs { SupOs } {
+    match cache_ensure_private_dir(c.root.clone()) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("create shader cache ${c.root}: ${e}")
+    }
+}
+
+pub fn ShaderCache.ensure(c: ShaderCache) -> Result<(), str> needs { SupOs } {
+    c.ensure_root()?
+    let names = ["blender", "cycles", "nvidia", "mesa", "blender/vk-spirv-cache",
+        "blender/vk-pipeline-cache", "optix", "cuda", "cycles/kernels"]
+    for name in names {
+        let dir = std.path.join(c.root.clone(), name)
+        let st = sos_lstat(dir.clone())
+        if st.exists {
+            if !st.is_dir || st.is_symlink {
+                return .Err("shader cache ${dir} is not a directory")
+            }
+        }
+    }
+    for pair in shader_cache_driver_paths(c.root.clone()) {
+        let _ = pair
+    }
+    let paths = [std.path.join(c.root.clone(), "optix"),
+        std.path.join(c.root.clone(), "cuda"),
+        std.path.join(c.root.clone(), "nvidia"),
+        std.path.join(c.root.clone(), "mesa")]
+    for dir in paths {
+        match cache_ensure_private_dir(dir.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err("prepare shader cache ${dir}: ${e}") }
+        }
+    }
+    .Ok(())
+}
+
+priv struct SpirvEntry {
+    pub stem: str,
+    pub files: Vec<str>,
+    pub bytes: u64,
+    pub used: u64,
+}
+
+priv fn cache_spirv_entries(dir: str) -> Vec<SpirvEntry> needs { SupOs, std.sys.Fs } {
+    let entries = Vec.new<SpirvEntry>()
+    let listed = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => {
+        return entries
+    } }
+    for item in listed {
+        let name = item.name.clone()
+        let stem_opt: Option<str> = if std.text.ends_with(name.clone(), ".sidecar.bin") {
+            .Some(name[0u64..name.len() - 12u64].clone())
+        } else if std.text.ends_with(name.clone(), ".spv") {
+            .Some(name[0u64..name.len() - 4u64].clone())
+        } else {
+            .None
+        }
+        let stem = match stem_opt {
+            .Some(s) => s
+            .None => continue
+        }
+        let path = std.path.join(dir.clone(), name.clone())
+        let st = sos_lstat(path.clone())
+        if !st.exists || !st.is_file {
+            continue
+        }
+        let idx = -1i64
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if entries[i].stem == stem {
+                idx = i.to_i64()
+                break
+            }
+            i = i + 1u64
+        }
+        if idx >= 0i64 {
+            let e = entries[idx.to_u64()]
+            e.files.push(path.clone())
+            e.bytes = e.bytes + st.size
+            if st.mtime_ns > e.used {
+                e.used = st.mtime_ns
+            }
+        } else {
+            let files = Vec.new<str>()
+            files.push(path.clone())
+            entries.push(SpirvEntry {
+                stem: stem.clone(),
+                files: files,
+                bytes: st.size,
+                used: st.mtime_ns,
+            })
+        }
+    }
+    let i: u64 = 1u64
+    while i < entries.len() {
+        let j = i
+        while j > 0u64 && entries[j - 1u64].used > entries[j].used {
+            let tmp_stem = entries[j - 1u64].stem.clone()
+            let tmp_files = entries[j - 1u64].files.clone()
+            let tmp_bytes = entries[j - 1u64].bytes
+            let tmp_used = entries[j - 1u64].used
+            entries[j - 1u64].stem = entries[j].stem.clone()
+            entries[j - 1u64].files = entries[j].files.clone()
+            entries[j - 1u64].bytes = entries[j].bytes
+            entries[j - 1u64].used = entries[j].used
+            entries[j].stem = tmp_stem
+            entries[j].files = tmp_files
+            entries[j].bytes = tmp_bytes
+            entries[j].used = tmp_used
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+    entries
+}
+
+pub fn ShaderCache.trim(c: ShaderCache, budget: u64) -> Result<TrimReport, str> needs { SupOs, std.sys.Fs } {
+    c.ensure()?
+    let lock_path = std.path.join(c.root.clone(), CACHE_TRIM_LOCK)
+    match file_lock_try(lock_path.clone()) {
+        .Err(e) => { return .Err("lock ${lock_path}: ${e}") }
+        .Ok(.None) => {
+            let rep = TrimReport.default()
+            rep.skipped = true
+            return .Ok(rep)
+        }
+        .Ok(.Some(lock)) => {
+            let entries = cache_spirv_entries(std.path.join(c.root.clone(), CACHE_SPIRV_DIR))
+            let total_bytes: u64 = 0u64
+            for e in entries {
+                total_bytes = total_bytes + e.bytes
+            }
+            let report = TrimReport.default()
+            report.bytes_before = total_bytes
+            if total_bytes <= budget {
+                file_lock_release(move lock)
+                return .Ok(report)
+            }
+            let total = total_bytes
+            for e in entries {
+                if total <= budget {
+                    break
+                }
+                let freed: u64 = 0u64
+                for path in e.files {
+                    let len = sos_lstat(path.clone()).size
+                    match sos_unlink(path.clone()) {
+                        .Ok(_) => { freed = freed + len }
+                        .Err(_) => {}
+                    }
+                }
+                total = total.saturating_sub(freed)
+                report.removed_entries = report.removed_entries + 1u64
+                report.removed_bytes = report.removed_bytes + freed
+            }
+            file_lock_release(move lock)
+            .Ok(report)
+        }
+    }
+}
+
+pub fn shader_cache_trim(cache_root: str, size: u64) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let c = ShaderCache { root: cache_root.clone() }
+    let rep = c.trim(size)?
+    let _ = rep
+    .Ok(())
+}
+
+priv fn cache_walk(dir: str, depth: u32, files: u64, bytes: u64) -> (u64, u64) needs { SupOs, std.sys.Fs } {
+    if depth > 16u32 {
+        return (files, bytes)
+    }
+    let listed = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => {
+        return (files, bytes)
+    } }
+    let f = files
+    let b = bytes
+    for item in listed {
+        let path = std.path.join(dir.clone(), item.name.clone())
+        let st = sos_lstat(path.clone())
+        if !st.exists {
+            continue
+        }
+        if st.is_dir {
+            let (nf, nb) = cache_walk(path, depth + 1u32, f, b)
+            f = nf
+            b = nb
+        } else if st.is_file {
+            f = f + 1u64
+            b = b + st.size
+        }
+    }
+    (f, b)
+}
+
+pub fn ShaderCache.stats(c: ShaderCache) -> Result<CacheStats, str> needs { SupOs, std.sys.Fs } {
+    let (files, bytes) = cache_walk(c.root.clone(), 0u32, 0u64, 0u64)
+    let buckets = Vec.new<CacheBucket>()
+    for name in CACHE_KNOWN_BUCKETS {
+        let dir = std.path.join(c.root.clone(), name)
+        let (bf, bb) = cache_walk(dir.clone(), 0u32, 0u64, 0u64)
+        let st = sos_lstat(dir.clone())
+        buckets.push(CacheBucket {
+            name: name.clone(),
+            exists: st.exists && st.is_dir && !st.is_symlink,
+            files: bf,
+            bytes: bb,
+        })
+    }
+    .Ok(CacheStats { root: c.root.clone(), files: files, bytes: bytes, buckets: buckets })
+}
+
+pub fn ShaderCache.clear(c: ShaderCache) -> Result<(), str> needs { SupOs } {
+    match sos_remove_tree(c.root.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if SupOs.last_errno() == 2i32 {
+            } else {
+                return .Err("clear shader cache ${c.root}: ${e}")
+            }
+        }
+    }
+    c.ensure()
+}
+
+pub fn shader_cache_resolve_and_trim(root: str, cfg: ba_protocol.BaConfig) -> std.json.Value needs { SupOs, std.sys.Env, std.sys.Fs } {
+    let cache = ShaderCache.resolve(cfg.clone(), root.clone())
+    let size = cfg.shader_cache_size
+    let error: Option<str> = .None
+    if size != 0u64 {
+        match cache.ensure() {
+            .Ok(_) => {
+                match cache.trim(size) {
+                    .Ok(_) => {}
+                    .Err(e) => { error = .Some(e) }
+                }
+            }
+            .Err(e) => { error = .Some(e) }
+        }
+    }
+    let fallback: Option<str> = if cache.root != std.path.join(root.clone(), "shader-cache") {
+        .Some(std.path.join(root, "shader-cache"))
+    } else {
+        .None
+    }
+    let obj = std.json.object()
+    obj.push("root", std.json.Value.Str { value: cache.root.clone() })
+    match fallback {
+        .Some(f) => obj.push("fallback", std.json.Value.Str { value: f })
+        .None => obj.push("fallback", std.json.Value.Null)
+    }
+    match error {
+        .Some(e) => obj.push("error", std.json.Value.Str { value: e })
+        .None => obj.push("error", std.json.Value.Null)
+    }
+    let paths = ba_protocol.json_empty_arr()
+    for (k, v) in shader_cache_driver_paths(cache.root.clone()) {
+        let pair = ba_protocol.json_empty_arr()
+        ba_protocol.json_arr_push(mut pair, std.json.Value.Str { value: k.clone() })
+        ba_protocol.json_arr_push(mut pair, std.json.Value.Str { value: v.clone() })
+        ba_protocol.json_arr_push(mut paths, pair)
+    }
+    obj.push("driver_paths", paths)
+    obj.push("graphics_budget", std.json.Value.from_u64(driver_budget(size)))
+    obj.push("kernel_budget", std.json.Value.from_u64(kernel_budget(size)))
+    obj.push("spirv_budget", std.json.Value.from_u64(spirv_budget(size)))
+    obj.finish()
+}

@@ -1,0 +1,238 @@
+namespace ba_remote_edit
+
+// Bounded, in-memory BKU1 still-frame conversion and thin stateless engine
+// media opcodes. Codec work stays in the engine; cache, slots and framing live
+// in pure Blood.
+
+pub const MEDIA_MAX_BYTES: u64 = 67108864u64
+pub const MEDIA_MAX_SIDE: u32 = 8192u32
+pub const MEDIA_MAX_PIXELS: u32 = 16777216u32
+
+pub fn engine_media(sub: u8, payload: Vec<u8>) -> Vec<u8> needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+    let p = Vec.with_capacity<u8>(payload.len() + 1u64)
+    p.push_byte(sub)
+    p.push_bytes(payload.view_of())
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_EDIT_MEDIA_OP, p)
+    if rc != 0i32 {
+        let err = ba_bridge.take_err_str()
+        if err.len() == 0u64 {
+            fail edit_error("remote edit engine call failed")
+        }
+        fail edit_error(err)
+    }
+    (ba_bridge.take_out_bytes())
+}
+
+pub fn push_lp_bytes(mut out: Vec<u8>, data: [u8]) {
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+pub fn push_lp_text(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+pub fn read_scoped(dir: str, path: str, limit: u64) -> Vec<u8> needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+    let payload = Vec.new<u8>()
+    push_lp_text(mut payload, dir)
+    payload.push_byte(0u8)
+    push_lp_text(mut payload, path)
+    let data = engine_media(3u8, payload)?
+    if data.len() > limit {
+        fail edit_error("edit read limit exceeded")
+    }
+    (data)
+}
+
+pub fn asset_blob(dir: str, hash: str) -> Vec<u8> needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+    let payload = Vec.new<u8>()
+    push_lp_text(mut payload, dir)
+    payload.push_byte(1u8)
+    push_lp_text(mut payload, hash)
+    engine_media(3u8, payload)?
+}
+
+pub struct FileInfo {
+    pub path: str,
+    pub len: u64,
+    pub mtime_ns: i64,
+    pub sealed: bool,
+    pub hash: Option<str>,
+}
+
+pub struct ProjectInfo {
+    pub name: str,
+    pub revision: u64,
+    pub head: str,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub width: u32,
+    pub height: u32,
+    pub duration_frames: u64,
+    pub project_json: std.json.Value,
+    pub inspect: std.json.Value,
+    pub files: Vec<FileInfo>,
+}
+
+pub fn project_open_inspect(dir: str) -> ProjectInfo needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+    let payload = Vec.new<u8>()
+    push_lp_text(mut payload, dir)
+    let raw = engine_media(1u8, payload)?
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.Value.parse_bytes(raw)?)
+    } catch {
+        _ => Option<std.json.Value>.None
+    }
+    let root = match parsed {
+        .Some(v) => v,
+        .None => fail edit_error("invalid project inspect response")
+    }
+    match json_get_bool(root.clone(), "ok") {
+        .Some(ok) => if !ok { fail edit_error("project inspect failed") },
+        .None => {},
+    }
+    let name = match json_get_str(root.clone(), "name") { .Some(v) => v, .None => "".clone() }
+    let revision = match json_get_u64(root.clone(), "revision") { .Some(v) => v, .None => 0u64 }
+    let head = match json_get_str(root.clone(), "head") { .Some(v) => v, .None => "".clone() }
+    let fps_num = match json_get_u64(root.clone(), "fps_num") { .Some(v) => v.to_u32(), .None => 0u32 }
+    let fps_den = match json_get_u64(root.clone(), "fps_den") { .Some(v) => v.to_u32(), .None => 0u32 }
+    let width = match json_get_u64(root.clone(), "width") { .Some(v) => v.to_u32(), .None => 0u32 }
+    let height = match json_get_u64(root.clone(), "height") { .Some(v) => v.to_u32(), .None => 0u32 }
+    let duration_frames = match json_get_u64(root.clone(), "duration_frames") { .Some(v) => v, .None => 0u64 }
+    let project_json = match json_get(root.clone(), "project_json") { .Some(v) => v, .None => std.json.Value.Null }
+    let inspect = match json_get(root.clone(), "inspect") { .Some(v) => v, .None => std.json.Value.Null }
+    let files = Vec.new<FileInfo>()
+    match json_get(root, "files") {
+        .Some(fv) => {
+            let n = fv.len()
+            let i: u64 = 0u64
+            while i < n {
+                let item = json_at(fv.clone(), i)
+                let path = match json_get_str(item.clone(), "path") { .Some(v) => v, .None => "".clone() }
+                let len = match json_get_u64(item.clone(), "len") { .Some(v) => v, .None => 0u64 }
+                let mtime_ns = match json_get_i64(item.clone(), "mtime_ns") { .Some(v) => v, .None => 0i64 }
+                let sealed = match json_get_bool(item.clone(), "sealed") { .Some(v) => v, .None => false }
+                let hash = json_get_str(item, "hash")
+                files.push(FileInfo { path: path, len: len, mtime_ns: mtime_ns, sealed: sealed, hash: hash })
+                i = i + 1u64
+            }
+        },
+        .None => {},
+    }
+    (ProjectInfo {
+        name: name,
+        revision: revision,
+        head: head,
+        fps_num: fps_num,
+        fps_den: fps_den,
+        width: width,
+        height: height,
+        duration_frames: duration_frames,
+        project_json: project_json,
+        inspect: inspect,
+        files: files,
+    })
+}
+
+pub struct FrameData {
+    pub width: u32,
+    pub height: u32,
+    pub format: u8,
+    pub data: Vec<u8>,
+}
+
+pub fn is_exr_bytes(src: [u8]) -> bool {
+    if src.len() < 4u64 {
+        return false
+    }
+    src[0u64] == 118u8 && src[1u64] == 47u8 && src[2u64] == 49u8 && src[3u64] == 1u8
+}
+
+pub fn transcode_still(src: [u8], max_w: u32, max_h: u32, format: u8) -> FrameData needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+    if format > 3u8 {
+        fail edit_error("unknown frame format: ${format}")
+    }
+    if src.len() > MEDIA_MAX_BYTES {
+        fail edit_error("encoded frame exceeds 64 MiB")
+    }
+    let fmt = if format == 0u8 {
+        "rgb".clone()
+    } else if format == 1u8 {
+        "rgba".clone()
+    } else if format == 2u8 {
+        "jpeg".clone()
+    } else {
+        "png".clone()
+    }
+    let exr = is_exr_bytes(src)
+    let exr_s = if exr { "true" } else { "false" }
+    let params = "{\"format\":\"${fmt}\",\"max_w\":${max_w},\"max_h\":${max_h},\"quality\":85,\"is_exr\":${exr_s},\"ext\":\"\"}"
+    let payload = Vec.new<u8>()
+    push_lp_text(mut payload, params)
+    push_lp_bytes(mut payload, src)
+    let out = engine_media(4u8, payload)?
+    if out.len() < 9u64 {
+        fail edit_error("invalid transcoded frame response")
+    }
+    let w = std.bytes.load_u32_le(out.clone(), 0u64)
+    let h = std.bytes.load_u32_le(out.clone(), 4u64)
+    let data = out[9u64..].to_vec()
+    (FrameData { width: w, height: h, format: format, data: data })
+}
+
+pub fn render_frame_still(dir: str, params_json: str) -> FrameData needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+    let payload = Vec.new<u8>()
+    push_lp_text(mut payload, dir)
+    push_lp_text(mut payload, params_json)
+    let out = engine_media(6u8, payload)?
+    if out.len() < 9u64 {
+        fail edit_error("invalid rendered frame response")
+    }
+    let w = std.bytes.load_u32_le(out.clone(), 0u64)
+    let h = std.bytes.load_u32_le(out.clone(), 4u64)
+    let fmt = out[8u64]
+    let data = out[9u64..].to_vec()
+    (FrameData { width: w, height: h, format: fmt, data: data })
+}
+
+pub fn file_name_label(dir: str) -> Option<str> {
+    let n = dir.len()
+    let end = n
+    while end > 0u64 {
+        let b = std.text.byte(dir, end - 1u64)
+        if b != 47u8 && b != 92u8 {
+            break
+        }
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return Option<str>.None
+    }
+    let start = end
+    while start > 0u64 {
+        let b = std.text.byte(dir, start - 1u64)
+        if b == 47u8 || b == 92u8 {
+            break
+        }
+        start = start - 1u64
+    }
+    if start >= end {
+        return Option<str>.None
+    }
+    Option<str>.Some(dir[start..end].clone())
+}
+
+pub fn stamp_of(dir: str) -> i64 needs { std.sys.Fs }  fails { RemoteEditError } {
+    let path = std.path.join(dir, "project.json")
+    let meta = try { std.sys.Fs.lstat(path)? } catch { _ => fail edit_error("invalid head") }
+    if !(meta.kind is .File) {
+        fail edit_error("invalid head")
+    }
+    (meta.modified.ns)
+}
+
+pub fn head_hash(dir: str) -> str needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+    let bytes = read_scoped(dir, "project.json", 16777216u64)?
+    (blake3_hex(bytes))
+}

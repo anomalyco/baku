@@ -375,13 +375,13 @@ pub fn render_position(
         _ => {}
     }
     let handlers = ba_commands::HandlerRegistry::new();
-    let specs = ba_spec::SpecRegistry::load_all();
+    let specs = ba_commands::spec_abi::SpecRegistry::load_all();
     let mut state = ba_commands::SessionState::new("ba-cycles-oracle");
-    let mut config = ba_protocol::BaConfig {
+    let mut config = ba_core::engine_abi::BaConfig {
         gpu: if gpu {
-            ba_protocol::GpuMode::On
+            ba_core::engine_abi::GpuMode::On
         } else {
-            ba_protocol::GpuMode::Off
+            ba_core::engine_abi::GpuMode::Off
         },
         cycles_device: device.to_string(),
         ..Default::default()

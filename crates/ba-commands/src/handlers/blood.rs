@@ -21,7 +21,7 @@ use ba_core::{
     dom::NativeEngine,
 };
 use ba_ffi::{BA_HOST_API, BaBloodEntryFn, BaStatus};
-use ba_protocol::{CommandError, ErrorCode, GpuMode};
+use ba_core::engine_abi::{CommandError, ErrorCode, GpuMode};
 use serde_json::{Map, Value, json};
 use std::{
     ffi::{CStr, CString, c_char},
@@ -291,7 +291,7 @@ impl BloodRenderer {
 }
 
 pub fn trusted_cache_dir(explicit_runtime: Option<&Path>) -> PathBuf {
-    ba_supervisor::resolve_runtime_root(explicit_runtime).join(BLOOD_CACHE_SUBDIR)
+    crate::engine_os::resolve_runtime_root(explicit_runtime).join(BLOOD_CACHE_SUBDIR)
 }
 
 fn is_valid_blake3_plugin_name(file_name: &str) -> bool {
@@ -458,7 +458,7 @@ fn resolve_program_plugin(
             } else {
                 raw.to_owned()
             };
-            let runtime_root = ba_supervisor::resolve_runtime_root(explicit_runtime);
+            let runtime_root = crate::engine_os::resolve_runtime_root(explicit_runtime);
             let compiled = crate::blood_compile::compile_or_cached_with_modules_in(
                 &runtime_root,
                 &text,
@@ -482,7 +482,7 @@ fn resolve_program_plugin(
             })
         }
         ProgramSource::Code(code) => {
-            let runtime_root = ba_supervisor::resolve_runtime_root(explicit_runtime);
+            let runtime_root = crate::engine_os::resolve_runtime_root(explicit_runtime);
             let compiled = crate::blood_compile::compile_or_cached_with_modules_in(
                 &runtime_root,
                 code,
@@ -2025,8 +2025,8 @@ fn run_inner(
 mod tests {
     use super::*;
     use crate::{HandlerRegistry, SessionState};
-    use ba_protocol::BaConfig;
-    use ba_spec::SpecRegistry;
+    use ba_core::engine_abi::BaConfig;
+    use crate::spec_abi::SpecRegistry;
 
     fn run_with(runtime: &Path, params: &Value) -> Result<Value, CommandError> {
         let mut engine = NativeEngine::new().expect("engine");

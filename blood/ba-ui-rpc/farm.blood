@@ -1,0 +1,667 @@
+namespace ba_ui_rpc
+
+pub const FARM_VERSION: u32 = 2u32
+pub const FARM_SECTION_NODES: u8 = 1u8
+pub const FARM_SECTION_LINKS: u8 = 2u8
+pub const FARM_SECTION_JOBS: u8 = 4u8
+pub const FARM_ALL_SECTIONS: u8 = 7u8
+pub const FARM_NO_NODE: u8 = 255u8
+pub const FARM_MAX_NODES: u64 = 255u64
+pub const FARM_UNKNOWN_HEADROOM: u64 = std.u64.MAX
+
+pub struct FarmNode {
+    pub id: str,
+    pub label: str,
+    pub role: str,
+    pub cycles: str,
+    pub state: str,
+    pub path: str,
+    pub congestion: str,
+    pub active_job_session: str,
+    pub provider: str,
+    pub preset: str,
+    pub last_error: str,
+    pub leased_frames: Vec<i32>,
+    pub verified_frames: u32,
+    pub frame_ms_ema: u64,
+    pub rtt_us: u64,
+    pub rtt_baseline_us: u64,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub peer_tx_bps: u64,
+    pub peer_rx_bps: u64,
+    pub cache_used_bytes: u64,
+    pub cache_budget_bytes: u64,
+    pub cache_hit_bytes: u64,
+    pub warm_remaining_s: u64,
+    pub rate_micro_hr: u64,
+    pub relay_peer_id: str,
+    pub health_status: str,
+    pub outbox_frames: u32,
+    pub grace_remaining_s: u64,
+}
+
+pub struct FarmLink {
+    pub from: u8,
+    pub to: u8,
+    pub kind: str,
+    pub path: str,
+    pub bytes_per_sec: u64,
+    pub bytes_transferred: u64,
+    pub bytes_total: u64,
+    pub rtt_us: u64,
+    pub congested: bool,
+    pub active: bool,
+}
+
+pub struct FarmCalibration {
+    pub owner: u8,
+    pub mae_milli: u32,
+    pub max: u8,
+    pub ok: bool,
+}
+
+pub struct FarmFrame {
+    pub number: i32,
+    pub state: u8,
+    pub owner: u8,
+    pub ms: u32,
+}
+
+pub struct FarmJob {
+    pub session: str,
+    pub scene_label: str,
+    pub stage: str,
+    pub verified: u32,
+    pub total: u32,
+    pub in_flight: u32,
+    pub retries: u32,
+    pub eta_s: u64,
+    pub elapsed_s: u64,
+    pub home_bytes_sent: u64,
+    pub peer_bytes_transferred: u64,
+    pub p2p_saved_bytes: u64,
+    pub cache_hit_bytes: u64,
+    pub fluid_sample_bytes: u64,
+    pub output_bytes: u64,
+    pub relay_bytes: u64,
+    pub calibration: Vec<FarmCalibration>,
+    pub frames: Vec<FarmFrame>,
+}
+
+pub struct FarmSnapshot {
+    pub active_pods: u32,
+    pub hourly_micro: u64,
+    pub spent_micro: u64,
+    pub headroom_micro: Option<u64>,
+    pub nodes: Vec<FarmNode>,
+    pub links: Vec<FarmLink>,
+    pub jobs: Vec<FarmJob>,
+}
+
+pub struct FarmUpdate {
+    pub sequence: u64,
+    pub active_pods: u32,
+    pub hourly_micro: u64,
+    pub spent_micro: u64,
+    pub headroom_micro: Option<u64>,
+    pub nodes: Option<Vec<FarmNode>>,
+    pub links: Option<Vec<FarmLink>>,
+    pub jobs: Option<Vec<FarmJob>>,
+}
+
+pub struct FarmWatch {
+    pub snapshot: FarmSnapshot,
+    pub sequence: Option<u64>,
+}
+
+pub fn FarmWatch.new() -> FarmWatch {
+    FarmWatch {
+        snapshot: FarmSnapshot {
+            active_pods: 0u32,
+            hourly_micro: 0u64,
+            spent_micro: 0u64,
+            headroom_micro: .None,
+            nodes: Vec.new<FarmNode>(),
+            links: Vec.new<FarmLink>(),
+            jobs: Vec.new<FarmJob>(),
+        },
+        sequence: .None,
+    }
+}
+
+pub fn bf_hash_hex(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 64u64 {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn bf_validate_node(node: FarmNode) -> bool {
+    if !bf_hash_hex(node.id) {
+        return false
+    }
+    if !node.relay_peer_id.is_empty() && !bf_hash_hex(node.relay_peer_id) {
+        return false
+    }
+    node.health_status == "healthy" || node.health_status == "unhealthy" || node.health_status == "terminated" || node.health_status == "unknown"
+}
+
+pub fn bf_validate_owner(owner: u8, nodes_present: bool, nodes_len: u64) -> bool {
+    if owner != FARM_NO_NODE && nodes_present {
+        return owner.to_u64() < nodes_len
+    }
+    true
+}
+
+pub fn bf_validate_links(nodes_present: bool, nodes_len: u64, links: Vec<FarmLink>) -> bool {
+    let i: u64 = 0
+    while i < links.len() {
+        let e = links[i]
+        if e.from == FARM_NO_NODE || e.to == FARM_NO_NODE {
+            return false
+        }
+        if nodes_present {
+            if e.from.to_u64() >= nodes_len || e.to.to_u64() >= nodes_len {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn bf_validate_jobs(nodes_present: bool, nodes_len: u64, jobs: Vec<FarmJob>) -> bool {
+    let i: u64 = 0
+    while i < jobs.len() {
+        let j = jobs[i]
+        let fi: u64 = 0
+        while fi < j.frames.len() {
+            if j.frames[fi].state > 3u8 {
+                return false
+            }
+            fi += 1u64
+        }
+        let ci: u64 = 0
+        while ci < j.calibration.len() {
+            if !bf_validate_owner(j.calibration[ci].owner, nodes_present, nodes_len) {
+                return false
+            }
+            ci += 1u64
+        }
+        fi = 0u64
+        while fi < j.frames.len() {
+            if !bf_validate_owner(j.frames[fi].owner, nodes_present, nodes_len) {
+                return false
+            }
+            fi += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn bf_validate_nodes(nodes: Vec<FarmNode>) -> bool {
+    if nodes.len() > FARM_MAX_NODES {
+        return false
+    }
+    let i: u64 = 0
+    while i < nodes.len() {
+        if !bf_validate_node(nodes[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn FarmUpdate.mask(u: FarmUpdate) -> u8 {
+    let m = 0u8
+    if u.nodes is .Some(_) { m = m | FARM_SECTION_NODES }
+    if u.links is .Some(_) { m = m | FARM_SECTION_LINKS }
+    if u.jobs is .Some(_) { m = m | FARM_SECTION_JOBS }
+    m
+}
+
+pub fn FarmUpdate.validate(u: FarmUpdate) -> bool {
+    match u.headroom_micro {
+        .Some(v) => if v == FARM_UNKNOWN_HEADROOM { return false },
+        .None => {},
+    }
+    let nodes_present = u.nodes is .Some(_)
+    let nodes_len = match u.nodes.clone() {
+        .Some(ns) => ns.len(),
+        .None => 0u64,
+    }
+    match u.nodes.clone() {
+        .Some(ns) => if !bf_validate_nodes(ns) { return false },
+        .None => {},
+    }
+    let links = match u.links.clone() {
+        .Some(ls) => ls,
+        .None => Vec.new<FarmLink>(),
+    }
+    if !bf_validate_links(nodes_present, nodes_len, links) {
+        return false
+    }
+    let jobs = match u.jobs.clone() {
+        .Some(js) => js,
+        .None => Vec.new<FarmJob>(),
+    }
+    if !bf_validate_jobs(nodes_present, nodes_len, jobs) {
+        return false
+    }
+    true
+}
+
+pub fn bf_enc_node(mut e: B1Enc, n: FarmNode) {
+    e.put_str(n.id)
+    e.put_str(n.label)
+    e.put_str(n.role)
+    e.put_str(n.cycles)
+    e.put_str(n.state)
+    e.put_str(n.path)
+    e.put_str(n.congestion)
+    e.put_str(n.active_job_session)
+    e.put_str(n.provider)
+    e.put_str(n.preset)
+    e.put_str(n.last_error)
+    e.count(n.leased_frames.len())
+    let i: u64 = 0
+    while i < n.leased_frames.len() && e.ok {
+        e.put_i32(n.leased_frames[i])
+        i += 1u64
+    }
+    e.put_u32(n.verified_frames)
+    e.put_u64(n.frame_ms_ema)
+    e.put_u64(n.rtt_us)
+    e.put_u64(n.rtt_baseline_us)
+    e.put_u64(n.tx_bps)
+    e.put_u64(n.rx_bps)
+    e.put_u64(n.peer_tx_bps)
+    e.put_u64(n.peer_rx_bps)
+    e.put_u64(n.cache_used_bytes)
+    e.put_u64(n.cache_budget_bytes)
+    e.put_u64(n.cache_hit_bytes)
+    e.put_u64(n.warm_remaining_s)
+    e.put_u64(n.rate_micro_hr)
+    e.put_str(n.relay_peer_id)
+    e.put_str(n.health_status)
+    e.put_u32(n.outbox_frames)
+    e.put_u64(n.grace_remaining_s)
+}
+
+pub fn bf_dec_node(mut d: B1Dec) -> FarmNode fails { B1Error } {
+    let id = d.str()?
+    let label = d.str()?
+    let role = d.str()?
+    let cycles = d.str()?
+    let state = d.str()?
+    let path = d.str()?
+    let congestion = d.str()?
+    let active_job_session = d.str()?
+    let provider = d.str()?
+    let preset = d.str()?
+    let last_error = d.str()?
+    let ln = d.count()?
+    let leased_frames = Vec.with_capacity<i32>(ln)
+    let i: u64 = 0
+    while i < ln {
+        leased_frames.push(d.i32()?)
+        i += 1u64
+    }
+    FarmNode {
+        id: id, label: label, role: role, cycles: cycles, state: state,
+        path: path, congestion: congestion,
+        active_job_session: active_job_session, provider: provider,
+        preset: preset, last_error: last_error, leased_frames: leased_frames,
+        verified_frames: d.u32()?,
+        frame_ms_ema: d.u64()?,
+        rtt_us: d.u64()?,
+        rtt_baseline_us: d.u64()?,
+        tx_bps: d.u64()?,
+        rx_bps: d.u64()?,
+        peer_tx_bps: d.u64()?,
+        peer_rx_bps: d.u64()?,
+        cache_used_bytes: d.u64()?,
+        cache_budget_bytes: d.u64()?,
+        cache_hit_bytes: d.u64()?,
+        warm_remaining_s: d.u64()?,
+        rate_micro_hr: d.u64()?,
+        relay_peer_id: d.str()?,
+        health_status: d.str()?,
+        outbox_frames: d.u32()?,
+        grace_remaining_s: d.u64()?,
+    }
+}
+
+pub fn bf_enc_link(mut e: B1Enc, x: FarmLink) {
+    e.put_u8(x.from)
+    e.put_u8(x.to)
+    e.put_str(x.kind)
+    e.put_str(x.path)
+    e.put_u64(x.bytes_per_sec)
+    e.put_u64(x.bytes_transferred)
+    e.put_u64(x.bytes_total)
+    e.put_u64(x.rtt_us)
+    e.put_bool(x.congested)
+    e.put_bool(x.active)
+}
+
+pub fn bf_dec_link(mut d: B1Dec) -> FarmLink fails { B1Error } {
+    FarmLink {
+        from: d.u8()?,
+        to: d.u8()?,
+        kind: d.str()?,
+        path: d.str()?,
+        bytes_per_sec: d.u64()?,
+        bytes_transferred: d.u64()?,
+        bytes_total: d.u64()?,
+        rtt_us: d.u64()?,
+        congested: d.boolv()?,
+        active: d.boolv()?,
+    }
+}
+
+pub fn bf_enc_cal(mut e: B1Enc, c: FarmCalibration) {
+    e.put_u8(c.owner)
+    e.put_u32(c.mae_milli)
+    e.put_u8(c.max)
+    e.put_bool(c.ok)
+}
+
+pub fn bf_dec_cal(mut d: B1Dec) -> FarmCalibration fails { B1Error } {
+    FarmCalibration { owner: d.u8()?, mae_milli: d.u32()?, max: d.u8()?, ok: d.boolv()? }
+}
+
+pub fn bf_enc_frame(mut e: B1Enc, f: FarmFrame) {
+    e.put_i32(f.number)
+    e.put_u8(f.state)
+    e.put_u8(f.owner)
+    e.put_u32(f.ms)
+}
+
+pub fn bf_dec_frame(mut d: B1Dec) -> FarmFrame fails { B1Error } {
+    FarmFrame { number: d.i32()?, state: d.u8()?, owner: d.u8()?, ms: d.u32()? }
+}
+
+pub fn bf_enc_job(mut e: B1Enc, j: FarmJob) {
+    e.put_str(j.session)
+    e.put_str(j.scene_label)
+    e.put_str(j.stage)
+    e.put_u32(j.verified)
+    e.put_u32(j.total)
+    e.put_u32(j.in_flight)
+    e.put_u32(j.retries)
+    e.put_u64(j.eta_s)
+    e.put_u64(j.elapsed_s)
+    e.put_u64(j.home_bytes_sent)
+    e.put_u64(j.peer_bytes_transferred)
+    e.put_u64(j.p2p_saved_bytes)
+    e.put_u64(j.cache_hit_bytes)
+    e.put_u64(j.fluid_sample_bytes)
+    e.put_u64(j.output_bytes)
+    e.put_u64(j.relay_bytes)
+    e.count(j.calibration.len())
+    let i: u64 = 0
+    while i < j.calibration.len() && e.ok {
+        bf_enc_cal(mut e, j.calibration[i])
+        i += 1u64
+    }
+    e.count(j.frames.len())
+    i = 0u64
+    while i < j.frames.len() && e.ok {
+        bf_enc_frame(mut e, j.frames[i])
+        i += 1u64
+    }
+}
+
+pub fn bf_dec_job(mut d: B1Dec) -> FarmJob fails { B1Error } {
+    let session = d.str()?
+    let scene_label = d.str()?
+    let stage = d.str()?
+    let verified = d.u32()?
+    let total = d.u32()?
+    let in_flight = d.u32()?
+    let retries = d.u32()?
+    let eta_s = d.u64()?
+    let elapsed_s = d.u64()?
+    let home_bytes_sent = d.u64()?
+    let peer_bytes_transferred = d.u64()?
+    let p2p_saved_bytes = d.u64()?
+    let cache_hit_bytes = d.u64()?
+    let fluid_sample_bytes = d.u64()?
+    let output_bytes = d.u64()?
+    let relay_bytes = d.u64()?
+    let cn = d.count()?
+    let calibration = Vec.with_capacity<FarmCalibration>(cn)
+    let i: u64 = 0
+    while i < cn {
+        calibration.push(bf_dec_cal(mut d)?)
+        i += 1u64
+    }
+    let fn_cnt = d.count()?
+    let frames = Vec.with_capacity<FarmFrame>(fn_cnt)
+    i = 0u64
+    while i < fn_cnt {
+        frames.push(bf_dec_frame(mut d)?)
+        i += 1u64
+    }
+    FarmJob {
+        session: session, scene_label: scene_label, stage: stage,
+        verified: verified, total: total, in_flight: in_flight,
+        retries: retries, eta_s: eta_s, elapsed_s: elapsed_s,
+        home_bytes_sent: home_bytes_sent,
+        peer_bytes_transferred: peer_bytes_transferred,
+        p2p_saved_bytes: p2p_saved_bytes, cache_hit_bytes: cache_hit_bytes,
+        fluid_sample_bytes: fluid_sample_bytes, output_bytes: output_bytes,
+        relay_bytes: relay_bytes, calibration: calibration, frames: frames,
+    }
+}
+
+pub fn FarmUpdate.encode(u: FarmUpdate) -> Result<Vec<u8>, B1Error> {
+    if !FarmUpdate.validate(u) {
+        return .Err(b1_err_invalid())
+    }
+    let e = B1Enc.new()
+    e.put_u32(FARM_VERSION)
+    e.put_u64(u.sequence)
+    e.put_u32(FarmUpdate.mask(u).to_u32())
+    e.put_u32(u.active_pods)
+    e.put_u64(u.hourly_micro)
+    e.put_u64(u.spent_micro)
+    match u.headroom_micro {
+        .Some(v) => e.put_u64(v),
+        .None => e.put_u64(FARM_UNKNOWN_HEADROOM),
+    }
+    match u.nodes {
+        .Some(ns) => {
+            e.count(ns.len())
+            let i: u64 = 0
+            while i < ns.len() && e.ok {
+                bf_enc_node(mut e, ns[i])
+                i += 1u64
+            }
+        },
+        .None => {},
+    }
+    match u.links {
+        .Some(ls) => {
+            e.count(ls.len())
+            let i: u64 = 0
+            while i < ls.len() && e.ok {
+                bf_enc_link(mut e, ls[i])
+                i += 1u64
+            }
+        },
+        .None => {},
+    }
+    match u.jobs {
+        .Some(js) => {
+            e.count(js.len())
+            let i: u64 = 0
+            while i < js.len() && e.ok {
+                bf_enc_job(mut e, js[i])
+                i += 1u64
+            }
+        },
+        .None => {},
+    }
+    e.finish()
+}
+
+pub fn FarmUpdate.decode(bytes: [u8]) -> Result<FarmUpdate, B1Error> {
+    try {
+        .Ok(bf_update_decode_inner(bytes)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn bf_update_decode_inner(bytes: [u8]) -> FarmUpdate fails { B1Error } {
+    if bytes.len() > HEADER {
+        return b1_bad()?
+    }
+    let d = B1Dec.new(bytes, bytes.len())
+    let version = d.u32()?
+    if version != FARM_VERSION {
+        return b1_bad()?
+    }
+    let sequence = d.u64()?
+    let mask = d.u32()?
+    if mask > 7u32 {
+        return b1_bad()?
+    }
+    let active_pods = d.u32()?
+    let hourly_micro = d.u64()?
+    let spent_micro = d.u64()?
+    let hr_raw = d.u64()?
+    let headroom_micro: Option<u64> = if hr_raw == FARM_UNKNOWN_HEADROOM { .None } else { .Some(hr_raw) }
+    let nodes: Option<Vec<FarmNode>> = if (mask & 1u32) != 0u32 {
+        let n = d.count()?
+        let out = Vec.with_capacity<FarmNode>(n)
+        let i: u64 = 0
+        while i < n {
+            out.push(bf_dec_node(mut d)?)
+            i += 1u64
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+    let links: Option<Vec<FarmLink>> = if (mask & 2u32) != 0u32 {
+        let n = d.count()?
+        let out = Vec.with_capacity<FarmLink>(n)
+        let i: u64 = 0
+        while i < n {
+            out.push(bf_dec_link(mut d)?)
+            i += 1u64
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+    let jobs: Option<Vec<FarmJob>> = if (mask & 4u32) != 0u32 {
+        let n = d.count()?
+        let out = Vec.with_capacity<FarmJob>(n)
+        let i: u64 = 0
+        while i < n {
+            out.push(bf_dec_job(mut d)?)
+            i += 1u64
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+    if d.left != 0u64 {
+        return b1_bad()?
+    }
+    let u = FarmUpdate {
+        sequence: sequence, active_pods: active_pods, hourly_micro: hourly_micro,
+        spent_micro: spent_micro, headroom_micro: headroom_micro,
+        nodes: nodes, links: links, jobs: jobs,
+    }
+    if !FarmUpdate.validate(u) {
+        return b1_bad()?
+    }
+    u
+}
+
+pub fn FarmWatch.apply(mut w: FarmWatch, bytes: [u8]) -> Result<(), B1Error> {
+    try {
+        .Ok(bf_watch_apply_inner(mut w, bytes)?)
+    } catch {
+        B1Error { .. } => .Err(b1_err_invalid()),
+    }
+}
+
+priv fn bf_watch_apply_inner(mut w: FarmWatch, bytes: [u8]) -> () fails { B1Error } {
+    let update = bf_update_decode_inner(bytes)?
+    let sequence = update.sequence
+    match w.sequence {
+        .None => {
+            if sequence != 0u64 || FarmUpdate.mask(update) != FARM_ALL_SECTIONS {
+                return b1_bad()?
+            }
+        },
+        .Some(last) => {
+            if last == std.u64.MAX {
+                return b1_bad()?
+            }
+            if last + 1u64 != sequence {
+                return b1_bad()?
+            }
+        },
+    }
+    let nodes_present = update.nodes is .Some(_)
+    let links_present = update.links is .Some(_)
+    let jobs_present = update.jobs is .Some(_)
+    let eff_nodes = match update.nodes.clone() {
+        .Some(ns) => ns,
+        .None => w.snapshot.nodes.clone(),
+    }
+    let eff_len = eff_nodes.len()
+    if nodes_present != links_present {
+        let eff_links = match update.links.clone() {
+            .Some(ls) => ls,
+            .None => w.snapshot.links.clone(),
+        }
+        if !bf_validate_links(true, eff_len, eff_links) {
+            return b1_bad()?
+        }
+    }
+    if nodes_present != jobs_present {
+        let eff_jobs = match update.jobs.clone() {
+            .Some(js) => js,
+            .None => w.snapshot.jobs.clone(),
+        }
+        if !bf_validate_jobs(true, eff_len, eff_jobs) {
+            return b1_bad()?
+        }
+    }
+    w.snapshot.active_pods = update.active_pods
+    w.snapshot.hourly_micro = update.hourly_micro
+    w.snapshot.spent_micro = update.spent_micro
+    w.snapshot.headroom_micro = update.headroom_micro
+    match update.nodes {
+        .Some(ns) => { w.snapshot.nodes = ns },
+        .None => {},
+    }
+    match update.links {
+        .Some(ls) => { w.snapshot.links = ls },
+        .None => {},
+    }
+    match update.jobs {
+        .Some(js) => { w.snapshot.jobs = js },
+        .None => {},
+    }
+    w.sequence = .Some(sequence)
+}

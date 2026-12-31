@@ -2,7 +2,7 @@
 //! handles between requests or switch frames, visibility or modifier settings.
 use ba_blend::scene::ObjectType;
 use ba_core::dom::NativeEngine;
-use ba_protocol::watch::{CHUNK, SCHEMA, TOTAL};
+use ba_core::engine_abi::watch::{CHUNK, SCHEMA, TOTAL};
 use glam::{Mat4, Vec3};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -267,7 +267,7 @@ pub fn set_frame(
     engine: &mut NativeEngine,
     state: &mut crate::SessionState,
     frame: i32,
-) -> Result<(), ba_protocol::CommandError> {
+) -> Result<(), ba_core::engine_abi::CommandError> {
     engine.scene_set_frame(frame).map_err(|e| e.command_error())?;
     mark_scene_write(state);
     Ok(())

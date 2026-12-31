@@ -1,0 +1,388 @@
+namespace ba_cli
+
+// Watch/list/preview streaming client (port of crates/ba-cli/src/observe.rs).
+
+priv fn obs_parse_u64(strict_u8: bool, raw: str) -> Result<u64, str> {
+    let r: Option<u64> = try {
+        let n = std.text.parse_u64(std.text.trim(raw.clone()))?
+        .Some(n)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    match r {
+        .Some(n) => {
+            if strict_u8 && n > 255u64 {
+                return .Err("number too large to fit in target type".clone())
+            }
+            .Ok(n)
+        }
+        .None => .Err("invalid digit found in string".clone())
+    }
+}
+
+priv fn obs_png_magic(bytes: Vec<u8>) -> bool {
+    if bytes.len() < 8u64 {
+        return false
+    }
+    bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8 &&
+        bytes[4] == 13u8 && bytes[5] == 10u8 && bytes[6] == 26u8 && bytes[7] == 10u8
+}
+
+priv fn obs_read_exact(fd: i64, n: u64, timeout_ms: u64) -> Result<Vec<u8>, str> needs { ba_supervisor.SupOs } {
+    match ba_supervisor.sos_sock_read_exact(fd, n, timeout_ms) {
+        .Ok(.Some(b)) => .Ok(b)
+        .Ok(.None) => .Err("unexpected end of stream".clone())
+        .Err(e) => .Err(e)
+    }
+}
+
+pub struct ObsFrame {
+    pub header: std.json.Value
+    pub buffers: Vec<Vec<u8>>
+}
+
+priv fn obs_read_frame(fd: i64, timeout_ms: u64) -> Result<ObsFrame, str> needs { ba_supervisor.SupOs } {
+    let hdr = obs_read_exact(fd, 4u64, timeout_ms)?
+    let len = match ba_protocol.decode_frame_len(hdr, ba_protocol.HEADER) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let hb = obs_read_exact(fd, len, timeout_ms)?
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(hb)
+    let header = match parsed {
+        .Ok(v) => v
+        .Err(_) => return .Err("invalid JSON frame".clone())
+    }
+    let lengths = match ba_protocol.Frame.lengths(header.clone()) {
+        .Ok(ls) => ls
+        .Err(e) => return .Err(e)
+    }
+    let buffers = Vec.with_capacity(lengths.len())
+    let i: u64 = 0
+    while i < lengths.len() {
+        buffers.push(obs_read_exact(fd, lengths[i], timeout_ms)?)
+        i = i + 1u64
+    }
+    .Ok(ObsFrame { header: header, buffers: buffers })
+}
+
+priv fn obs_send_request(fd: i64, req: ba_protocol.Request, timeout_ms: u64) -> Result<(), str> needs { ba_supervisor.SupOs } {
+    let payload = ba_protocol.Request.encode(req)
+    let frame = match ba_protocol.encode_frame(std.bytes.of_str(payload)) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    ba_supervisor.sos_sock_write_all(fd, frame, timeout_ms)
+}
+
+priv fn obs_connect_proxy(root: str, peer: Option<str>, query: ba_protocol.Query) -> Result<i64, str> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Env } {
+    let paths = ba_supervisor.farm_socket_paths(root)
+    let path = paths[5].clone()
+    let fd = ba_supervisor.sos_unix_connect(path.clone(), 5000u64)?
+    let cap_path = "${path}.cap"
+    let key_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(cap_path.clone())
+    let key = match key_res {
+        .Ok(k) => k
+        .Err(e) => {
+            ba_supervisor.sos_close(fd)
+            return .Err("Invalid argument (os error 22)".clone())
+        }
+    }
+    if key.len() != 32u64 {
+        ba_supervisor.sos_close(fd)
+        return .Err("Invalid data (os error 32)".clone())
+    }
+    match ba_supervisor.sos_sock_write_all(fd, key, 5000u64) {
+        .Ok(_) => {}
+        .Err(e) => {
+            ba_supervisor.sos_close(fd)
+            return .Err(e)
+        }
+    }
+    let req = ba_protocol.Query.request(query, peer)
+    match obs_send_request(fd, req, 5000u64) {
+        .Ok(_) => .Ok(fd)
+        .Err(e) => {
+            ba_supervisor.sos_close(fd)
+            .Err(e)
+        }
+    }
+}
+
+priv fn obs_connect_local(root: str, query: ba_protocol.Query) -> Result<i64, str> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Env } {
+    let name = match ba_protocol.Query.session(query.clone()) {
+        .Some(s) => s
+        .None => return .Err("invalid input".clone())
+    }
+    let pair = ba_supervisor.session_observe_socket(root, name)?
+    let fd = ba_supervisor.sos_unix_connect(pair.0.clone(), 5000u64)?
+    let req = ba_protocol.Query.request(query, .None)
+    let tok_req = match pair.1 {
+        .Some(t) => ba_protocol.Request.with_token(req, t)
+        .None => req
+    }
+    match obs_send_request(fd, tok_req, 5000u64) {
+        .Ok(_) => .Ok(fd)
+        .Err(e) => {
+            ba_supervisor.sos_close(fd)
+            .Err(e)
+        }
+    }
+}
+
+priv fn obs_execute(g: Globals, tokens: Vec<str>) -> Result<i32, str>
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    if !g.socket.is_empty() || g.has_session {
+        return .Err("use a session name, not --socket or --session".clone())
+    }
+    let op = tokens[0].clone()
+    let peer: Option<str> = .None
+    let session: Option<str> = .None
+    let out: Option<str> = .None
+    let samples: u64 = 4u64
+    let interval_ms: u64 = 100u64
+    let once = false
+    let json = false
+    let a: u64 = 1u64
+    while a < tokens.len() {
+        let word = tokens[a].clone()
+        let needs_value = word == "--peer" || word == "--interval-ms" || word == "--format" ||
+            word == "--samples" || word == "--out"
+        let value = "".clone()
+        if needs_value {
+            if a + 1u64 >= tokens.len() {
+                return .Err("missing option value".clone())
+            }
+            value = tokens[a + 1u64].clone()
+        }
+        if word == "--peer" && peer is .None {
+            peer = .Some(value.clone())
+            a = a + 2u64
+        } else if word == "--once" && op == "watch" {
+            once = true
+            a = a + 1u64
+        } else if word == "--interval-ms" && op == "watch" {
+            interval_ms = obs_parse_u64(false, value.clone())?
+            a = a + 2u64
+        } else if word == "--format" && op == "watch" {
+            if value == "json" {
+                json = true
+            } else if value == "binary" {
+                json = false
+            } else {
+                return .Err("expected binary or json".clone())
+            }
+            a = a + 2u64
+        } else if word == "--samples" && op == "preview" {
+            samples = obs_parse_u64(true, value.clone())?
+            a = a + 2u64
+        } else if word == "--out" && op == "preview" {
+            out = .Some(value.clone())
+            a = a + 2u64
+        } else if word == "--json" && op == "list" {
+            a = a + 1u64
+        } else if !std.text.starts_with(word.clone(), "-") && session is .None && op != "list" {
+            session = .Some(word.clone())
+            a = a + 1u64
+        } else {
+            return .Err("unexpected argument ${word}".clone())
+        }
+    }
+    let query: ba_protocol.Query = .List
+    if op == "list" {
+        query = .List
+    } else {
+        let .Some(sess_name) = session else {
+            return .Err("missing session".clone())
+        }
+        match ba_supervisor.validate_session_id(sess_name.clone()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+        if op == "preview" {
+            if !(out is .Some(_) && peer is .Some(_)) {
+                return .Err("preview requires --peer and --out".clone())
+            }
+            if samples > 255u64 {
+                return .Err("expected interval 16..60000 ms or samples 1..16".clone())
+            }
+            query = .Preview { session: sess_name, samples: samples.to_u8() }
+        } else {
+            query = .Watch { session: sess_name, interval_ms: interval_ms, once: once }
+        }
+    }
+    if !ba_protocol.Query.valid(query.clone()) {
+        return .Err("expected interval 16..60000 ms or samples 1..16".clone())
+    }
+    let root = cli_runtime_root(g)
+    let fd: i64 = 0i64
+    if peer is .Some(_) || op == "list" {
+        let proxy_res = obs_connect_proxy(root.clone(), peer.clone(), query.clone())
+        match proxy_res {
+            .Ok(f) => {
+                fd = f
+            }
+            .Err(e) => {
+                if peer is .None && op == "list" {
+                    return .Ok(exec_session_list(g, slice_after_first(tokens)))
+                }
+                return .Err("paired farm broker not running: ${e}")
+            }
+        }
+    } else {
+        match obs_connect_local(root.clone(), query.clone()) {
+            .Ok(f) => {
+                fd = f
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    loop {
+        let frame_res = obs_read_frame(fd, 35000u64)
+        let frame = match frame_res {
+            .Ok(f) => f
+            .Err(e) => {
+                ba_supervisor.sos_close(fd)
+                return .Err(e)
+            }
+        }
+        let header = frame.header.clone()
+        if ba_protocol.json_obj_get(header.clone(), "error") is .Some(ev) {
+            let msg = ev.as_str() ?? "read request rejected"
+            ba_supervisor.sos_close(fd)
+            return .Err(msg)
+        }
+        if ba_protocol.json_bool(header.clone(), "idle") == .Some(true) {
+            continue
+        }
+        if op == "list" {
+            let ok = match ba_protocol.json_obj_get(header.clone(), "sessions") {
+                .Some(s) => s.is_array()
+                .None => false
+            }
+            let ok2 = match ba_protocol.json_obj_get(header.clone(), "entries") {
+                .Some(e) => e.is_array()
+                .None => false
+            }
+            if !(ok && ok2) {
+                ba_supervisor.sos_close(fd)
+                return .Err("invalid list".clone())
+            }
+            cli_print_json(header, g.pretty)
+            ba_supervisor.sos_close(fd)
+            return .Ok(0)
+        }
+        if out is .Some(path) {
+            let has_meshes = ba_protocol.json_obj_get(header.clone(), "meshes") is .Some(_)
+            let png_ok = match ba_protocol.json_obj_get(header.clone(), "png_bytes") {
+                .Some(v) => v.is_number()
+                .None => false
+            }
+            if has_meshes || !png_ok {
+                ba_supervisor.sos_close(fd)
+                return .Err("invalid preview".clone())
+            }
+            if frame.buffers.len() == 0u64 {
+                ba_supervisor.sos_close(fd)
+                return .Err("missing PNG".clone())
+            }
+            let png = frame.buffers[0].clone()
+            if !obs_png_magic(png.clone()) {
+                ba_supervisor.sos_close(fd)
+                return .Err("invalid PNG".clone())
+            }
+            let .Some(dest_path) = out else { return .Ok(0) }
+            match ba_supervisor.write_atomic(dest_path, png) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    ba_supervisor.sos_close(fd)
+                    return .Err(e)
+                }
+            }
+            ba_supervisor.sos_close(fd)
+            return .Ok(0)
+        }
+        let schema_ok = match ba_protocol.json_str(header.clone(), "schema") {
+            .Some(s) => s == ba_protocol.SCHEMA
+            .None => false
+        }
+        let meshes_ok = match ba_protocol.json_obj_get(header.clone(), "meshes") {
+            .Some(m) => m.is_array()
+            .None => false
+        }
+        if !(schema_ok && meshes_ok) {
+            ba_supervisor.sos_close(fd)
+            return .Err("invalid scene delta".clone())
+        }
+        if json {
+            let meshes_val = ba_protocol.json_obj_get(header.clone(), "meshes") ?? .Null
+            let meshes = match meshes_val {
+                .List { items } => items,
+                _ => std.buf.new<std.json.Value>()
+            }
+            let xs = std.buf.view_of(meshes)
+            let out_items = std.buf.new<std.json.Value>()
+            let bi: u64 = 0
+            while bi < xs.len() {
+                let item = xs[bi].clone()
+                if item.is_object() && bi < frame.buffers.len() {
+                    let encoded = std.enc.base64_str(frame.buffers[bi], .Standard)
+                    ba_protocol.json_obj_set(mut item, "base64", .Str { value: encoded })
+                }
+                std.buf.push(mut out_items, item)
+                bi = bi + 1u64
+            }
+            let out_header = header.clone()
+            ba_protocol.json_obj_set(mut out_header, "meshes", .List { items: out_items })
+            let line = ba_protocol.json_encode_sorted(out_header)
+            let text = line.clone()
+            text.push("\n")
+            std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+        } else {
+            let f = ba_protocol.Frame { header: header.clone(), buffers: frame.buffers.clone() }
+            match ba_protocol.Frame.encode(f) {
+                .Ok(bytes) => {
+                    std.sys.Stdio.write_out(bytes) ?? ()
+                }
+                .Err(e) => {
+                    ba_supervisor.sos_close(fd)
+                    return .Err(e)
+                }
+            }
+        }
+        if once {
+            ba_supervisor.sos_close(fd)
+            return .Ok(0)
+        }
+    }
+    ba_supervisor.sos_close(fd)
+    .Ok(0)
+}
+
+priv fn slice_after_first(tokens: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 1u64
+    while i < tokens.len() {
+        out.push(tokens[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn exec_observe(g: Globals, args: Vec<str>) -> i32
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    if args.is_empty() {
+        let error = cli_err_validation("missing operation")
+        return cli_print_err(error, g.pretty)
+    }
+    if args[0] == "list" && !args.contains("--peer") && (!g.socket.is_empty() || g.has_session) {
+        return exec_session_list(g, slice_after_first(args))
+    }
+    match obs_execute(g, args) {
+        .Ok(code) => code
+        .Err(e) => {
+            let error = cli_err_validation(e)
+            cli_print_err(error, g.pretty)
+        }
+    }
+}

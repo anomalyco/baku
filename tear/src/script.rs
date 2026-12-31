@@ -19,7 +19,7 @@
 //!   camera, light or Geometry Nodes scene).
 
 use crate::harness::{AppTest, Choice, Client, Ctx, Daemon, DaemonOpts, test};
-use ba_protocol::ErrorCode;
+use ba_core::engine_abi::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;

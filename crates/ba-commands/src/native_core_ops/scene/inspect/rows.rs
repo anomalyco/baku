@@ -8,7 +8,7 @@ use crate::native_core_ops::support::{
 };
 use ba_blend::Value as Record;
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 

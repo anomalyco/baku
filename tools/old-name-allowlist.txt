@@ -1,4 +1,3 @@
 # Where blender-agent's old name stays after the rename to Baku (tools/check-old-name.sh).
 # <path glob> :: <line regex, extended; * = any line> :: <reason>
 tools/check-old-name.sh :: * :: this check, which searches for the old name
-crates/ba-spec/tests/old_name.rs :: * :: tests this check with the old name

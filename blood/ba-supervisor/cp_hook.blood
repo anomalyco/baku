@@ -1,0 +1,1214 @@
+namespace ba_supervisor
+
+// Control-plane callback hook installed into the Rust engine: every engine-side
+// spec/slot/permit/parking/cache/farm/tasks/memory operation dispatches here.
+// The C trampoline and thread-local callback frame live in sup_os.c.
+
+pub extern service SupSyms {
+    @c_symbol("ba_sup_cp_cb")
+    fn cp_cb_sym() -> std.ffi.CFn<fn(u64, u32) -> i32>;
+}
+
+@c_fn("ba_sup_cp_cb")
+pub fn ba_sup_cp_cb(ctx: u64, op: u32) -> i32 {
+    if op == 0u32 {
+        return 0i32
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, SupOs } {
+        cph_dispatch(op)
+    }
+}
+
+pub fn install_cp_hook() needs { SupOs, SupSyms, ba_bridge.Bridge } {
+    SupOs.set_cp_cb(std.ffi.CFn.raw(SupSyms.cp_cb_sym()))
+    ba_bridge.Bridge.eng_install_cp_hook(SupOs.cp_tramp_addr(), 0u64)
+}
+
+// -- small wire helpers ----------------------------------------------------------------------
+
+priv fn cph_le32(v: u32) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(4u64)
+    let u = v.to_u64()
+    b.push((u & 255u64).to_u8())
+    b.push(((u >> 8u64) & 255u64).to_u8())
+    b.push(((u >> 16u64) & 255u64).to_u8())
+    b.push(((u >> 24u64) & 255u64).to_u8())
+    b
+}
+
+priv fn cph_le64(v: u64) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(8u64)
+    let shift: u64 = 0u64
+    while shift < 64u64 {
+        b.push(((v >> shift) & 255u64).to_u8())
+        shift = shift + 8u64
+    }
+    b
+}
+
+priv fn cph_lp(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(4u64 + raw.len())
+    out.push_bytes(cph_le32(raw.len().to_u32()))
+    out.push_bytes(raw)
+    out
+}
+
+priv fn cph_rd_u8(data: [u8], at: u64) -> Result<(u8, u64), str> {
+    if at >= data.len() {
+        return .Err("truncated control-plane payload")
+    }
+    .Ok((data[at], at + 1u64))
+}
+
+priv fn cph_rd_u32(data: [u8], at: u64) -> Result<(u32, u64), str> {
+    if at + 4u64 > data.len() {
+        return .Err("truncated control-plane payload")
+    }
+    .Ok((std.bytes.load_u32_le(data, at), at + 4u64))
+}
+
+priv fn cph_rd_u64(data: [u8], at: u64) -> Result<(u64, u64), str> {
+    if at + 8u64 > data.len() {
+        return .Err("truncated control-plane payload")
+    }
+    .Ok((std.bytes.load_u64_le(data, at), at + 8u64))
+}
+
+priv fn cph_rd_str(data: [u8], at: u64, what: str) -> Result<(str, u64), str> {
+    if at + 4u64 > data.len() {
+        return .Err("truncated ${what} field in control-plane payload")
+    }
+    let len = std.bytes.load_u32_le(data, at).to_u64()
+    let start = at + 4u64
+    if start + len > data.len() {
+        return .Err("truncated ${what} field in control-plane payload")
+    }
+    let raw = data[start..start + len]
+    let text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => { return .Err("${what} is not valid UTF-8") } }
+    .Ok((text.clone(), start + len))
+}
+
+priv fn cph_bsl1_decode(data: [u8]) -> Result<Vec<str>, str> {
+    if data.len() == 0u64 {
+        return .Ok(Vec.new<str>())
+    }
+    if data.len() < 4u64 {
+        return .Err("truncated BSL1 header")
+    }
+    let count = std.bytes.load_u32_le(data, 0u64).to_u64()
+    let out = Vec.with_capacity<str>(if count > 256u64 { 256u64 } else { count })
+    let at: u64 = 4u64
+    let i: u64 = 0u64
+    while i < count {
+        if at + 4u64 > data.len() {
+            return .Err("truncated BSL1 item length")
+        }
+        let len = std.bytes.load_u32_le(data, at).to_u64()
+        let start = at + 4u64
+        if start + len > data.len() {
+            return .Err("truncated BSL1 item payload")
+        }
+        let raw = data[start..start + len]
+        let text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => { return .Err("invalid UTF-8 in BSL1 item") } }
+        out.push(text.clone())
+        at = start + len
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn cph_parse_json(raw: str) -> Result<std.json.Value, str> {
+    let bytes = std.bytes.of_str(raw)
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
+    match parsed {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid JSON value in control-plane payload")
+    }
+}
+
+priv fn cph_parse_json_bytes(raw: [u8]) -> Result<std.json.Value, str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(raw)
+    match parsed {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid JSON value in control-plane payload")
+    }
+}
+
+priv fn cph_out_ok(out: Vec<u8>) -> i32 needs { SupOs } {
+    sos_cb_out(out.view_of())
+    0i32
+}
+
+priv fn cph_domain_err(msg: str) -> i32 needs { SupOs } {
+    sos_cb_out(std.bytes.of_str(msg).view_of())
+    1i32
+}
+
+priv fn cph_malformed(msg: str) -> i32 needs { SupOs } {
+    sos_cb_out(std.bytes.of_str(msg).view_of())
+    -1i32
+}
+
+priv fn cph_bool_byte(v: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(1u64)
+    if v {
+        out.push(1u8)
+    } else {
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn cph_sort_strs(mut xs: Vec<str>) {
+    let n = xs.len()
+    let k: u64 = 1u64
+    while k < n {
+        let key: str = xs[k].clone()
+        let j: u64 = k
+        let go: bool = true
+        while j > 0u64 && go {
+            if std.text.cmp(xs[j - 1u64].clone(), key.clone()) == .Greater {
+                xs[j] = xs[j - 1u64].clone()
+                j = j - 1u64
+            } else {
+                go = false
+            }
+        }
+        xs[j] = key
+        k = k + 1u64
+    }
+}
+
+// -- specification ops (1..=5) ---------------------------------------------------------------
+
+priv fn cph_spec_admit(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (cmd, at) = match cph_rd_str(input, 0u64, "cmd") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (params_raw, at) = match cph_rd_str(input, at, "params_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_SPEC_ADMIT payload")
+    }
+    let params = match cph_parse_json(params_raw) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let spec = match ba_spec.SpecRegistry.find_command(cmd.clone()) {
+        .Some(s) => s,
+        .None => {
+            let out = Vec.with_capacity<u8>(1u64)
+            out.push(0u8)
+            return cph_out_ok(out)
+        }
+    }
+    let clean = if params.is_null() { ba_protocol.json_empty_obj() } else { params.clone() }
+    if cmd == "render.frame" || cmd == "render.sequence" {
+        if ba_protocol.json_str(clean.clone(), "engine") is .Some(engine) {
+            if engine == "EEVEE" {
+                ba_protocol.json_obj_set(mut clean, "engine", .Str { value: "BLENDER_EEVEE" })
+            }
+        }
+    }
+    let schema = spec.params_schema.clone()
+    ba_spec.coerce_params(mut clean, schema.clone())
+    match ba_spec.check(cmd.clone(), clean.clone(), schema) {
+        .Ok(_) => {
+            let writes = spec.writes_scene(clean.clone())
+            let mutating = spec.mutating
+            let plane: u8 = match spec.plane {
+                .Scene => 0u8,
+                .Control => 1u8
+            }
+            let text = ba_protocol.json_encode_sorted(clean)
+            let out = Vec.with_capacity<u8>(16u64 + text.len())
+            out.push(1u8)
+            if writes { out.push(1u8) } else { out.push(0u8) }
+            if mutating { out.push(1u8) } else { out.push(0u8) }
+            out.push(plane)
+            out.push_bytes(cph_lp(text))
+            cph_out_ok(out)
+        }
+        .Err(invalid) => {
+            let details = ba_protocol.json_encode_sorted(invalid.details)
+            let out = Vec.with_capacity<u8>(64u64 + invalid.message.len() + invalid.hint.len() + details.len())
+            out.push(2u8)
+            out.push_bytes(cph_lp(invalid.message))
+            out.push_bytes(cph_lp(invalid.hint))
+            out.push_bytes(cph_lp(details))
+            cph_out_ok(out)
+        }
+    }
+}
+
+priv fn cph_spec_validate_schema(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (val_raw, at) = match cph_rd_str(input, 0u64, "value_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (schema_raw, at) = match cph_rd_str(input, at, "schema_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_SPEC_VALIDATE_SCHEMA payload")
+    }
+    let value = match cph_parse_json(val_raw) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let schema = match cph_parse_json(schema_raw) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let errors = ba_spec.validate_params(value, schema)
+    cph_out_ok(sos_bsl1_strs(errors))
+}
+
+priv fn cph_spec_validate_bmesh_op(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (op_name, at) = match cph_rd_str(input, 0u64, "op_name") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (op_raw, at) = match cph_rd_str(input, at, "op_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_SPEC_VALIDATE_BMESH_OP payload")
+    }
+    let op = match cph_parse_json(op_raw) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    match ba_spec.mesh_op_schema(op_name) {
+        .None => {
+            let names = ba_spec.mesh_op_names()
+            cph_sort_strs(mut names)
+            let bsl = sos_bsl1_strs(names)
+            let out = Vec.with_capacity<u8>(1u64 + bsl.len())
+            out.push(0u8)
+            out.push_bytes(bsl)
+            cph_out_ok(out)
+        }
+        .Some(schema) => {
+            let errors = ba_spec.validate_params(op, schema.clone())
+            let schema_json = ba_protocol.json_encode_sorted(schema)
+            let bsl = sos_bsl1_strs(errors)
+            let lp = cph_lp(schema_json)
+            let out = Vec.with_capacity<u8>(1u64 + lp.len() + bsl.len())
+            out.push(1u8)
+            out.push_bytes(lp)
+            out.push_bytes(bsl)
+            cph_out_ok(out)
+        }
+    }
+}
+
+priv fn cph_spec_writes_scene(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (cmd, at) = match cph_rd_str(input, 0u64, "cmd") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (params_raw, at) = match cph_rd_str(input, at, "params_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_SPEC_WRITES_SCENE payload")
+    }
+    let params = match cph_parse_json(params_raw) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let writes = ba_spec.fast_writes_scene(cmd, params)
+    cph_out_ok(cph_bool_byte(writes))
+}
+
+priv fn cph_spec_check_result(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (cmd, at) = match cph_rd_str(input, 0u64, "cmd") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (result_raw, at) = match cph_rd_str(input, at, "result_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_SPEC_CHECK_RESULT payload")
+    }
+    let result = match cph_parse_json(result_raw) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    match ba_spec.SpecRegistry.find_command(cmd.clone()) {
+        .None => cph_domain_err("no spec for '${cmd}'"),
+        .Some(spec) => {
+            let errors = ba_spec.validate_params(result, spec.result_schema.clone())
+            cph_out_ok(sos_bsl1_strs(errors))
+        }
+    }
+}
+
+// -- GPU slot / gate / permit ops (10..=22) --------------------------------------------------
+
+priv fn cph_gpu_slot_enqueue(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let req = match cph_parse_json_bytes(input) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    match gs_enqueue(req) {
+        .Ok(handle) => cph_out_ok(cph_le64(handle)),
+        .Err(e) => cph_domain_err(e)
+    }
+}
+
+priv fn cph_gpu_slot_poll(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() != 17u64 {
+        return cph_malformed("malformed CP_GPU_SLOT_POLL payload")
+    }
+    let handle = std.bytes.load_u64_le(input, 0u64)
+    let has_free = input[8u64]
+    let free_mib = std.bytes.load_u64_le(input, 9u64)
+    match gs_poll(handle, has_free, free_mib) {
+        .Ok(pair) => {
+            let admitted = pair.0
+            let json = ba_protocol.json_encode_sorted(pair.1)
+            let lp = cph_lp(json)
+            let out = Vec.with_capacity<u8>(1u64 + lp.len())
+            if admitted { out.push(1u8) } else { out.push(0u8) }
+            out.push_bytes(lp)
+            cph_out_ok(out)
+        }
+        .Err(e) => cph_domain_err(e)
+    }
+}
+
+priv fn cph_gpu_slot_cancel(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() != 8u64 {
+        return cph_malformed("malformed CP_GPU_SLOT_CANCEL payload")
+    }
+    gs_cancel(std.bytes.load_u64_le(input, 0u64))
+    cph_out_ok(Vec.new<u8>())
+}
+
+priv fn cph_gpu_slot_release(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() != 8u64 {
+        return cph_malformed("malformed CP_GPU_SLOT_RELEASE payload")
+    }
+    gs_release(std.bytes.load_u64_le(input, 0u64))
+    cph_out_ok(Vec.new<u8>())
+}
+
+priv fn cph_gpu_slot_reserve_update(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() != 16u64 {
+        return cph_malformed("malformed CP_GPU_SLOT_RESERVE_UPDATE payload")
+    }
+    let res_handle = std.bytes.load_u64_le(input, 0u64)
+    let used = std.bytes.load_u64_le(input, 8u64)
+    gs_reserve_update(res_handle, used)
+    cph_out_ok(Vec.new<u8>())
+}
+
+priv fn cph_gpu_slot_states(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (prefix, at) = match cph_rd_str(input, 0u64, "prefix") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (slots, at) = match cph_rd_u32(input, at) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_GPU_SLOT_STATES payload")
+    }
+    let states = gs_slot_states(prefix, slots)
+    cph_out_ok(std.bytes.of_str(ba_protocol.json_encode_sorted(states)))
+}
+
+priv fn cph_gpu_slot_vram_pressure(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (prefix, at) = match cph_rd_str(input, 0u64, "prefix") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (min_free, at) = match cph_rd_u64(input, at) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (has_free, at) = match cph_rd_u8(input, at) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (free_mib, at) = match cph_rd_u64(input, at) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_GPU_SLOT_VRAM_PRESSURE payload")
+    }
+    let pressure = gs_vram_pressure(prefix, min_free, has_free, free_mib)
+    cph_out_ok(cph_bool_byte(pressure))
+}
+
+priv fn cph_gpu_slot_idle_reg(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (prefix, at) = match cph_rd_str(input, 0u64, "prefix") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (last_work_ms, at) = match cph_rd_u64(input, at) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_GPU_SLOT_IDLE_REG payload")
+    }
+    match gs_idle_register(prefix, last_work_ms) {
+        .Ok(handle) => cph_out_ok(cph_le64(handle)),
+        .Err(e) => cph_domain_err(e)
+    }
+}
+
+priv fn cph_gpu_slot_idle_drop(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() != 8u64 {
+        return cph_malformed("malformed CP_GPU_SLOT_IDLE_DROP payload")
+    }
+    gs_idle_drop(std.bytes.load_u64_le(input, 0u64))
+    cph_out_ok(Vec.new<u8>())
+}
+
+priv fn cph_gpu_slot_idle_check(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() < 9u64 {
+        return cph_malformed("malformed CP_GPU_SLOT_IDLE_CHECK payload")
+    }
+    let handle = std.bytes.load_u64_le(input, 0u64)
+    let sub = input[8u64]
+    let val: u64 = if sub == 2u8 {
+        if input.len() != 17u64 {
+            return cph_malformed("malformed CP_GPU_SLOT_IDLE_CHECK payload")
+        }
+        std.bytes.load_u64_le(input, 9u64)
+    } else if sub == 1u8 {
+        if input.len() != 9u64 {
+            return cph_malformed("malformed CP_GPU_SLOT_IDLE_CHECK payload")
+        }
+        0u64
+    } else {
+        return cph_malformed("unknown CP_GPU_SLOT_IDLE_CHECK subopcode")
+    }
+    let result = gs_idle_check(handle, sub, val)
+    cph_out_ok(cph_bool_byte(result))
+}
+
+priv fn cph_gpu_gate_enter(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (workload, at) = match cph_rd_str(input, 0u64, "workload") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_GPU_GATE_ENTER payload")
+    }
+    match gs_gate_enter(workload) {
+        .Ok(handle) => cph_out_ok(cph_le64(handle)),
+        .Err(e) => cph_domain_err(e)
+    }
+}
+
+priv fn cph_permit_acquire(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() < 5u64 {
+        return cph_malformed("malformed CP_PERMIT_ACQUIRE payload")
+    }
+    let kind = input[0u64]
+    let limit = std.bytes.load_u32_le(input, 1u64)
+    let (prefix, at) = match cph_rd_str(input, 5u64, "prefix") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (author_rss, at) = match cph_rd_u64(input, at) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_PERMIT_ACQUIRE payload")
+    }
+    let is_renderer: bool = if kind == 1u8 {
+        true
+    } else if kind == 0u8 {
+        false
+    } else {
+        return cph_malformed("invalid CP_PERMIT_ACQUIRE kind")
+    }
+    match res_acquire(is_renderer, limit, prefix, author_rss) {
+        .Ok(handle) => cph_out_ok(cph_le64(handle)),
+        .Err(e) => cph_domain_err(e)
+    }
+}
+
+priv fn cph_permit_op(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() < 9u64 {
+        return cph_malformed("malformed CP_PERMIT_OP payload")
+    }
+    let handle = std.bytes.load_u64_le(input, 0u64)
+    let sub = input[8u64]
+    let rest_len = input.len() - 9u64
+    if sub == 1u8 {
+        if rest_len != 0u64 {
+            return cph_malformed("malformed CP_PERMIT_OP release payload")
+        }
+        res_release(handle)
+        return cph_out_ok(Vec.new<u8>())
+    }
+    if sub == 2u8 {
+        if rest_len != 9u64 {
+            return cph_malformed("malformed CP_PERMIT_OP set_idle payload")
+        }
+        let idle = input[9u64] != 0u8
+        let idle_ms = std.bytes.load_u64_le(input, 10u64)
+        res_set_idle(handle, idle, idle_ms)
+        return cph_out_ok(Vec.new<u8>())
+    }
+    if sub == 3u8 {
+        if rest_len != 0u64 {
+            return cph_malformed("malformed CP_PERMIT_OP poll_request payload")
+        }
+        let requested = res_poll_request(handle)
+        return cph_out_ok(cph_bool_byte(requested))
+    }
+    if sub == 4u8 {
+        if rest_len != 0u64 {
+            return cph_malformed("malformed CP_PERMIT_OP decline payload")
+        }
+        res_decline(handle)
+        return cph_out_ok(Vec.new<u8>())
+    }
+    if sub == 5u8 {
+        if rest_len != 0u64 {
+            return cph_malformed("malformed CP_PERMIT_OP oldest_idle payload")
+        }
+        let oldest = res_oldest_idle(handle)
+        return cph_out_ok(cph_bool_byte(oldest))
+    }
+    if sub == 6u8 {
+        if rest_len != 0u64 {
+            return cph_malformed("malformed CP_PERMIT_OP retire payload")
+        }
+        let retire = res_should_retire(handle)
+        return cph_out_ok(cph_bool_byte(retire))
+    }
+    if sub == 7u8 {
+        if rest_len != 8u64 {
+            return cph_malformed("malformed CP_PERMIT_OP set_rss payload")
+        }
+        let rss = std.bytes.load_u64_le(input, 9u64)
+        res_set_rss(handle, rss)
+        return cph_out_ok(Vec.new<u8>())
+    }
+    if sub == 8u8 {
+        if rest_len != 0u64 {
+            return cph_malformed("malformed CP_PERMIT_OP slot_index payload")
+        }
+        let index = res_slot_index(handle)
+        return cph_out_ok(cph_le32(index))
+    }
+    if sub == 9u8 {
+        if rest_len != 0u64 {
+            return cph_malformed("malformed CP_PERMIT_OP contended payload")
+        }
+        let contended = res_contended(handle)
+        return cph_out_ok(cph_bool_byte(contended))
+    }
+    cph_malformed("unknown CP_PERMIT_OP subopcode")
+}
+
+// -- session probe (23) ----------------------------------------------------------------------
+
+priv fn cph_opt_str_json(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => .Str { value: s.clone() },
+        .None => .Null
+    }
+}
+
+priv fn cph_opt_f64_json(v: Option<f64>) -> std.json.Value {
+    match v {
+        .Some(x) => std.json.Value.from_f64(x),
+        .None => .Null
+    }
+}
+
+priv fn cph_opt_val_json(v: Option<std.json.Value>) -> std.json.Value {
+    match v {
+        .Some(x) => x.clone(),
+        .None => .Null
+    }
+}
+
+priv fn cph_session_probe(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (root, at) = match cph_rd_str(input, 0u64, "root") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (session, at) = match cph_rd_str(input, at, "session") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (timeout_ms, at) = match cph_rd_u64(input, at) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_SESSION_PROBE payload")
+    }
+    if session_read_record(root.clone(), session.clone()) is .None {
+        return cph_out_ok(cph_bool_byte(false))
+    }
+    match session_status_within(root, session, timeout_ms) {
+        .Err(e) => cph_domain_err(e),
+        .Ok(st) => {
+            let o = std.json.object()
+            o.push("session_id", .Str { value: st.session_id })
+            let pidv: std.json.Value = match st.pid {
+                .Some(p) => std.json.Value.from_u64(p.to_u64()),
+                .None => .Null
+            }
+            o.push("pid", pidv)
+            o.push("alive", .Bool { value: !st.stale })
+            o.push("idle_seconds", cph_opt_f64_json(st.idle_seconds))
+            o.push("gpu", cph_opt_val_json(st.gpu))
+            o.push("running", cph_opt_val_json(st.work))
+            o.push("uptime_s", cph_opt_f64_json(st.uptime_s))
+            let json = ba_protocol.json_encode_sorted(o.finish())
+            let lp = cph_lp(json)
+            let out = Vec.with_capacity<u8>(1u64 + lp.len())
+            out.push(1u8)
+            out.push_bytes(lp)
+            cph_out_ok(out)
+        }
+    }
+}
+
+// -- parking (24..=28) -----------------------------------------------------------------------
+
+priv fn cph_park_query(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() == 0u64 {
+        return cph_malformed("truncated park query subopcode")
+    }
+    let sub = input[0u64]
+    let args_bytes = input[1u64..input.len()]
+    let args = match cph_bsl1_decode(args_bytes) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if sub == 1u8 {
+        if args.len() < 2u64 {
+            return cph_malformed("CP_PARK_QUERY worker_gpu needs root and session")
+        }
+        match parking_worker_gpu(args[0].clone(), args[1].clone()) {
+            .Ok(opt) => {
+                let out = Vec.with_capacity<u8>(1u64)
+                match opt {
+                    .None => out.push(0u8),
+                    .Some(b) => { if b { out.push(2u8) } else { out.push(1u8) } }
+                }
+                cph_out_ok(out)
+            }
+            .Err(e) => cph_domain_err(e)
+        }
+    } else if sub == 2u8 {
+        if args.len() < 2u64 {
+            return cph_malformed("CP_PARK_QUERY document needs root and session")
+        }
+        match parking_document(args[0].clone(), args[1].clone()) {
+            .Ok(opt) => {
+                match opt {
+                    .None => {
+                        let out = Vec.with_capacity<u8>(1u64)
+                        out.push(0u8)
+                        cph_out_ok(out)
+                    }
+                    .Some(pair) => {
+                        let meta = ba_protocol.json_encode_sorted(pair.1)
+                        let lp1 = cph_lp(pair.0)
+                        let lp2 = cph_lp(meta)
+                        let out = Vec.with_capacity<u8>(1u64 + lp1.len() + lp2.len())
+                        out.push(1u8)
+                        out.push_bytes(lp1)
+                        out.push_bytes(lp2)
+                        cph_out_ok(out)
+                    }
+                }
+            }
+            .Err(e) => cph_domain_err(e)
+        }
+    } else if sub == 3u8 {
+        if args.len() < 2u64 {
+            return cph_malformed("CP_PARK_QUERY build_compat needs meta and commit")
+        }
+        let meta = match cph_parse_json(args[0].clone()) {
+            .Ok(v) => v,
+            .Err(e) => { return cph_malformed(e) }
+        }
+        let ok = parking_build_compatible(meta, args[1].clone())
+        cph_out_ok(cph_bool_byte(ok))
+    } else if sub == 4u8 {
+        if args.len() < 1u64 {
+            return cph_malformed("CP_PARK_QUERY preview_cache needs a file name")
+        }
+        let ok = parking_is_preview_cache(args[0].clone())
+        cph_out_ok(cph_bool_byte(ok))
+    } else {
+        cph_malformed("unknown CP_PARK_QUERY subopcode")
+    }
+}
+
+priv fn cph_park_begin(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (root, at) = match cph_rd_str(input, 0u64, "root") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (session, at) = match cph_rd_str(input, at, "session") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (config_json, at) = match cph_rd_str(input, at, "config_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (protected, at) = match cph_rd_u8(input, at) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_PARK_BEGIN payload")
+    }
+    let cfg = match ba_protocol.BaConfig.from_json(config_json) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_domain_err(e) }
+    }
+    match parking_begin(root, session, cfg, protected != 0u8) {
+        .Ok(pair) => {
+            let lp = cph_lp(pair.1)
+            let out = Vec.with_capacity<u8>(8u64 + lp.len())
+            out.push_bytes(cph_le64(pair.0))
+            out.push_bytes(lp)
+            cph_out_ok(out)
+        }
+        .Err(e) => cph_domain_err(e)
+    }
+}
+
+priv fn cph_park_finish(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() < 8u64 {
+        return cph_malformed("malformed CP_PARK_FINISH payload")
+    }
+    let handle = std.bytes.load_u64_le(input, 0u64)
+    let (meta_raw, at) = match cph_rd_str(input, 8u64, "meta_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_PARK_FINISH payload")
+    }
+    let meta = match cph_parse_json(meta_raw) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    match parking_finish(handle, meta) {
+        .Ok(_) => cph_out_ok(Vec.new<u8>()),
+        .Err(e) => cph_domain_err(e)
+    }
+}
+
+priv fn cph_park_abort(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() != 8u64 {
+        return cph_malformed("malformed CP_PARK_ABORT payload")
+    }
+    parking_abort(std.bytes.load_u64_le(input, 0u64))
+    cph_out_ok(Vec.new<u8>())
+}
+
+priv fn cph_park_previews(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() == 0u64 {
+        return cph_malformed("truncated CP_PARK_PREVIEWS payload")
+    }
+    let sub = input[0u64]
+    let (scratch_dir, at) = match cph_rd_str(input, 1u64, "scratch_dir") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (park_dir, at) = match cph_rd_str(input, at, "park_dir") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (job_raw, at) = match cph_rd_str(input, at, "job_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_PARK_PREVIEWS payload")
+    }
+    let job = match cph_parse_json(job_raw) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let result: Result<std.json.Value, str> = if sub == 1u8 {
+        parking_stage_previews(scratch_dir, park_dir, job)
+    } else if sub == 2u8 {
+        parking_resolve_previews(scratch_dir, park_dir, job)
+    } else {
+        return cph_malformed("unknown CP_PARK_PREVIEWS subopcode")
+    }
+    match result {
+        .Ok(v) => cph_out_ok(std.bytes.of_str(ba_protocol.json_encode_sorted(v))),
+        .Err(e) => cph_domain_err(e)
+    }
+}
+
+// -- shader cache (29) -----------------------------------------------------------------------
+
+priv fn cph_shader_cache(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() == 0u64 {
+        return cph_malformed("truncated CP_SHADER_CACHE payload")
+    }
+    let sub = input[0u64]
+    let (root, at) = match cph_rd_str(input, 1u64, "root") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (config_json, at) = match cph_rd_str(input, at, "config_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (size, at) = match cph_rd_u64(input, at) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_SHADER_CACHE payload")
+    }
+    if sub == 1u8 {
+        let cfg = match ba_protocol.BaConfig.from_json(config_json) {
+            .Ok(v) => v,
+            .Err(e) => { return cph_domain_err(e) }
+        }
+        let value = shader_cache_resolve_and_trim(root, cfg)
+        return cph_out_ok(std.bytes.of_str(ba_protocol.json_encode_sorted(value)))
+    }
+    if sub == 2u8 {
+        return match shader_cache_trim(root, size) {
+            .Ok(_) => cph_out_ok(Vec.new<u8>()),
+            .Err(e) => cph_domain_err(e)
+        }
+    }
+    if sub == 3u8 {
+        let pairs = shader_cache_driver_paths(root)
+        let arr = ba_protocol.json_empty_arr()
+        for pair in pairs {
+            let item = ba_protocol.json_empty_arr()
+            ba_protocol.json_arr_push(mut item, .Str { value: pair.0.clone() })
+            ba_protocol.json_arr_push(mut item, .Str { value: pair.1.clone() })
+            ba_protocol.json_arr_push(mut arr, item)
+        }
+        return cph_out_ok(std.bytes.of_str(ba_protocol.json_encode_sorted(arr)))
+    }
+    cph_malformed("unknown CP_SHADER_CACHE subopcode")
+}
+
+// -- farm foreground / publish / tasks / boot / runtime / memory (30..=35) -------------------
+
+priv fn cph_farm_foreground(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() == 0u64 {
+        return cph_malformed("truncated CP_FARM_FOREGROUND payload")
+    }
+    let sub = input[0u64]
+    if sub == 1u8 {
+        let (root, at) = match cph_rd_str(input, 1u64, "root") {
+            .Ok(v) => v,
+            .Err(e) => { return cph_malformed(e) }
+        }
+        if at != input.len() {
+            return cph_malformed("trailing bytes after CP_FARM_FOREGROUND acquire payload")
+        }
+        return match farm_foreground_acquire(root) {
+            .Ok(handle) => cph_out_ok(cph_le64(handle)),
+            .Err(e) => cph_domain_err(e)
+        }
+    }
+    if sub == 2u8 {
+        if input.len() != 9u64 {
+            return cph_malformed("malformed CP_FARM_FOREGROUND release payload")
+        }
+        farm_foreground_release(std.bytes.load_u64_le(input, 1u64))
+        return cph_out_ok(Vec.new<u8>())
+    }
+    cph_malformed("unknown CP_FARM_FOREGROUND subopcode")
+}
+
+priv fn cph_farm_publish(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() == 0u64 {
+        return cph_malformed("truncated CP_FARM_PUBLISH payload")
+    }
+    let sub = input[0u64]
+    if sub == 1u8 {
+        let (root, at) = match cph_rd_str(input, 1u64, "root") {
+            .Ok(v) => v,
+            .Err(e) => { return cph_malformed(e) }
+        }
+        let (pairs_raw, at) = match cph_rd_str(input, at, "files_bsl") {
+            .Ok(v) => v,
+            .Err(e) => { return cph_malformed(e) }
+        }
+        let (retire_raw, at) = match cph_rd_str(input, at, "retire_bsl") {
+            .Ok(v) => v,
+            .Err(e) => { return cph_malformed(e) }
+        }
+        if at != input.len() {
+            return cph_malformed("trailing bytes after CP_FARM_PUBLISH publish payload")
+        }
+        let pair_items = match cph_bsl1_decode(std.bytes.of_str(pairs_raw)) {
+            .Ok(v) => v,
+            .Err(e) => { return cph_malformed(e) }
+        }
+        if pair_items.len() % 2u64 != 0u64 {
+            return cph_malformed("CP_FARM_PUBLISH files list has an odd number of strings")
+        }
+        let pairs = Vec.with_capacity<(str, str)>(pair_items.len() / 2u64)
+        let i: u64 = 0u64
+        while i + 1u64 < pair_items.len() {
+            pairs.push((pair_items[i].clone(), pair_items[i + 1u64].clone()))
+            i = i + 2u64
+        }
+        let retire = match cph_bsl1_decode(std.bytes.of_str(retire_raw)) {
+            .Ok(v) => v,
+            .Err(e) => { return cph_malformed(e) }
+        }
+        return match farm_publish_with_retirement(root, pairs, retire) {
+            .Ok(_) => cph_out_ok(Vec.new<u8>()),
+            .Err(e) => cph_domain_err(e)
+        }
+    }
+    if sub == 2u8 {
+        let (root, at) = match cph_rd_str(input, 1u64, "root") {
+            .Ok(v) => v,
+            .Err(e) => { return cph_malformed(e) }
+        }
+        if at != input.len() {
+            return cph_malformed("trailing bytes after CP_FARM_PUBLISH recover payload")
+        }
+        return match farm_publish_recover(root) {
+            .Ok(_) => cph_out_ok(Vec.new<u8>()),
+            .Err(e) => cph_domain_err(e)
+        }
+    }
+    cph_malformed("unknown CP_FARM_PUBLISH subopcode")
+}
+
+priv fn cph_tasks_producer(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (context_raw, at) = match cph_rd_str(input, 0u64, "context_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (gpu_raw, at) = match cph_rd_str(input, at, "gpu_json") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (generation, at) = match cph_rd_u64(input, at) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let (paths_raw, at) = match cph_rd_str(input, at, "paths_bsl") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_TASKS_PRODUCER payload")
+    }
+    let context = match cph_parse_json(context_raw) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let gpu = match cph_parse_json(gpu_raw) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    let paths = match cph_bsl1_decode(std.bytes.of_str(paths_raw)) {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    match tasks_producer_capture(context, gpu, generation, paths) {
+        .Ok(v) => cph_out_ok(std.bytes.of_str(ba_protocol.json_encode_sorted(v))),
+        .Err(e) => cph_domain_err(e)
+    }
+}
+
+priv fn cph_boot_stage(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() != 4u64 {
+        return cph_malformed("malformed CP_BOOT_STAGE payload")
+    }
+    let stage = std.bytes.load_u32_le(input, 0u64)
+    boot_enter(stage)
+    cph_out_ok(Vec.new<u8>())
+}
+
+priv fn cph_runtime_fs_net(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let (root, at) = match cph_rd_str(input, 0u64, "root") {
+        .Ok(v) => v,
+        .Err(e) => { return cph_malformed(e) }
+    }
+    if at != input.len() {
+        return cph_malformed("trailing bytes after CP_RUNTIME_FS_NET payload")
+    }
+    match runtime_fs_network(root) {
+        .Some(fs) => cph_out_ok(std.bytes.of_str(fs)),
+        .None => cph_out_ok(Vec.new<u8>())
+    }
+}
+
+priv fn cph_memory_info(input: [u8]) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if input.len() == 0u64 {
+        return cph_malformed("truncated CP_MEMORY_INFO payload")
+    }
+    let sub = input[0u64]
+    if sub == 1u8 {
+        if input.len() != 1u64 {
+            return cph_malformed("malformed CP_MEMORY_INFO rss payload")
+        }
+        let out = Vec.with_capacity<u8>(9u64)
+        match sos_mem_rss_bytes() {
+            .Some(v) => {
+                out.push(1u8)
+                out.push_bytes(cph_le64(v))
+            }
+            .None => { out.push(0u8) }
+        }
+        return cph_out_ok(out)
+    }
+    if sub == 2u8 {
+        if input.len() != 1u64 {
+            return cph_malformed("malformed CP_MEMORY_INFO available payload")
+        }
+        let out = Vec.with_capacity<u8>(9u64)
+        match sos_mem_available_bytes() {
+            .Some(v) => {
+                out.push(1u8)
+                out.push_bytes(cph_le64(v))
+            }
+            .None => { out.push(0u8) }
+        }
+        return cph_out_ok(out)
+    }
+    if sub == 3u8 {
+        if input.len() != 18u64 {
+            return cph_malformed("malformed CP_MEMORY_INFO retire_check payload")
+        }
+        let rss = std.bytes.load_u64_le(input, 1u64)
+        let oldest = input[9u64] != 0u8
+        let idle_ms = std.bytes.load_u64_le(input, 10u64)
+        let pressure = res_mem_retire(rss, oldest, idle_ms)
+        return cph_out_ok(cph_bool_byte(pressure))
+    }
+    cph_malformed("unknown CP_MEMORY_INFO subopcode")
+}
+
+// -- dispatch --------------------------------------------------------------------------------
+
+priv fn cph_dispatch(op: u32) -> i32 needs { SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let input = sos_cb_in()
+    if op == ba_bridge.CP_SPEC_ADMIT {
+        return cph_spec_admit(input)
+    }
+    if op == ba_bridge.CP_SPEC_VALIDATE_SCHEMA {
+        return cph_spec_validate_schema(input)
+    }
+    if op == ba_bridge.CP_SPEC_VALIDATE_BMESH_OP {
+        return cph_spec_validate_bmesh_op(input)
+    }
+    if op == ba_bridge.CP_SPEC_WRITES_SCENE {
+        return cph_spec_writes_scene(input)
+    }
+    if op == ba_bridge.CP_SPEC_CHECK_RESULT {
+        return cph_spec_check_result(input)
+    }
+    if op == ba_bridge.CP_GPU_SLOT_ENQUEUE {
+        return cph_gpu_slot_enqueue(input)
+    }
+    if op == ba_bridge.CP_GPU_SLOT_POLL {
+        return cph_gpu_slot_poll(input)
+    }
+    if op == ba_bridge.CP_GPU_SLOT_CANCEL {
+        return cph_gpu_slot_cancel(input)
+    }
+    if op == ba_bridge.CP_GPU_SLOT_RELEASE {
+        return cph_gpu_slot_release(input)
+    }
+    if op == ba_bridge.CP_GPU_SLOT_RESERVE_UPDATE {
+        return cph_gpu_slot_reserve_update(input)
+    }
+    if op == ba_bridge.CP_GPU_SLOT_STATES {
+        return cph_gpu_slot_states(input)
+    }
+    if op == ba_bridge.CP_GPU_SLOT_VRAM_PRESSURE {
+        return cph_gpu_slot_vram_pressure(input)
+    }
+    if op == ba_bridge.CP_GPU_SLOT_IDLE_REG {
+        return cph_gpu_slot_idle_reg(input)
+    }
+    if op == ba_bridge.CP_GPU_SLOT_IDLE_DROP {
+        return cph_gpu_slot_idle_drop(input)
+    }
+    if op == ba_bridge.CP_GPU_SLOT_IDLE_CHECK {
+        return cph_gpu_slot_idle_check(input)
+    }
+    if op == ba_bridge.CP_GPU_GATE_ENTER {
+        return cph_gpu_gate_enter(input)
+    }
+    if op == ba_bridge.CP_PERMIT_ACQUIRE {
+        return cph_permit_acquire(input)
+    }
+    if op == ba_bridge.CP_PERMIT_OP {
+        return cph_permit_op(input)
+    }
+    if op == ba_bridge.CP_SESSION_PROBE {
+        return cph_session_probe(input)
+    }
+    if op == ba_bridge.CP_PARK_QUERY {
+        return cph_park_query(input)
+    }
+    if op == ba_bridge.CP_PARK_BEGIN {
+        return cph_park_begin(input)
+    }
+    if op == ba_bridge.CP_PARK_FINISH {
+        return cph_park_finish(input)
+    }
+    if op == ba_bridge.CP_PARK_ABORT {
+        return cph_park_abort(input)
+    }
+    if op == ba_bridge.CP_PARK_PREVIEWS {
+        return cph_park_previews(input)
+    }
+    if op == ba_bridge.CP_SHADER_CACHE {
+        return cph_shader_cache(input)
+    }
+    if op == ba_bridge.CP_FARM_FOREGROUND {
+        return cph_farm_foreground(input)
+    }
+    if op == ba_bridge.CP_FARM_PUBLISH {
+        return cph_farm_publish(input)
+    }
+    if op == ba_bridge.CP_TASKS_PRODUCER {
+        return cph_tasks_producer(input)
+    }
+    if op == ba_bridge.CP_BOOT_STAGE {
+        return cph_boot_stage(input)
+    }
+    if op == ba_bridge.CP_RUNTIME_FS_NET {
+        return cph_runtime_fs_net(input)
+    }
+    if op == ba_bridge.CP_MEMORY_INFO {
+        return cph_memory_info(input)
+    }
+    cph_malformed("unknown control-plane op ${op}")
+}

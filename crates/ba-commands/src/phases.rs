@@ -1,5 +1,5 @@
 //! Where a command's wall time went, on the receipts of spatial.clearance and render.*
-//! ([`ba_spec::specs::PHASE_COMMANDS`]):
+//! ([`crate::spec_abi::PHASE_COMMANDS`]):
 //!
 //! - `queue_wait_ms`: waiting behind other work, first for the session (the commands and jobs
 //!   ahead of it), then for a GPU slot (`gpu_wait_ms`).

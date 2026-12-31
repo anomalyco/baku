@@ -3,7 +3,7 @@
 //! different revision of every library or scanning unrelated files on disk.
 use super::policy::{self, ExportError};
 use super::{ASSET_OUTSIDE_ROOT, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
-use ba_protocol::farm::linked::{Index, MAX_FILES, portable};
+use crate::farm_abi::linked::{Index, MAX_FILES, portable};
 use ba_core::dom::NativeEngine;
 use memmap2::Mmap;
 use std::{
@@ -137,7 +137,7 @@ fn marker(path: &Path, directory: bool) -> bool {
 fn private_root(canonical: &Path) -> bool {
     let protected = |path: PathBuf| path.canonicalize().is_ok_and(|p| !p.starts_with(canonical));
     super::narrow_root(canonical)
-        && ba_protocol::platform::home_dir().is_some_and(protected)
+        && ba_core::engine_abi::platform::home_dir().is_some_and(protected)
         && protected(std::env::temp_dir())
         && !matches!(
             canonical.to_str(),
@@ -606,7 +606,7 @@ fn studio_siblings_are_scoped_to_the_shot_project() {
     assert!(studio_root(&shot).is_none());
     assert!(!private_root(&std::env::temp_dir().canonicalize().unwrap()));
     assert!(!private_root(
-        &ba_protocol::platform::home_dir()
+        &ba_core::engine_abi::platform::home_dir()
             .unwrap()
             .canonicalize()
             .unwrap()

@@ -1,0 +1,55 @@
+namespace ba_spec
+
+// The `detail` parameter and `more` field of compact results (crates/ba-spec/src/detail.rs).
+
+pub fn detail_param(compact: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("default", .Bool { value: false })
+    o.push("description", .Str { value: "Return the full result. Compact omits ${compact}" })
+    o.push("type", .Str { value: "boolean" })
+    o.finish()
+}
+
+pub fn more_schema() -> std.json.Value {
+    let params = std.json.object()
+    params.push("type", .Str { value: "object" })
+    let props = std.json.object()
+    let p_command = std.json.object()
+    p_command.push("type", .Str { value: "string" })
+    props.push("command", p_command.finish())
+    let p_omitted = std.json.object()
+    p_omitted.push("type", .Str { value: "string" })
+    props.push("omitted", p_omitted.finish())
+    let p_params = std.json.object()
+    p_params.push("type", .Str { value: "object" })
+    props.push("params", p_params.finish())
+    let req = Vec.with_capacity<std.json.Value>(3u64)
+    req.push(.Str { value: "omitted" })
+    req.push(.Str { value: "command" })
+    req.push(.Str { value: "params" })
+    let o = std.json.object()
+    o.push("additionalProperties", .Bool { value: false })
+    o.push("description", .Str { value: "What the compact result omitted, and the call that returns it." })
+    o.push("properties", props.finish())
+    o.push("required", spec_j_list(move req))
+    o.push("type", .Str { value: "object" })
+    o.finish()
+}
+
+pub fn accepts_detail_spec(spec: CommandSpec) -> bool {
+    match spec_j_get(spec.params_schema, "properties") {
+        .Some(props) => match spec_j_get(props, "detail") {
+            .Some(v) => v.is_object(),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn accepts_detail(cmd: str) -> bool {
+    match SpecRegistry.find_command(cmd) {
+        .Some(spec) => accepts_detail_spec(spec),
+        .None => false,
+    }
+}
+

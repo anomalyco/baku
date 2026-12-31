@@ -5,8 +5,8 @@
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 use ba_core::dom::{Handle, Kind, NativeEngine, StorageField};
 use ba_ffi::*;
-use ba_protocol::BaConfig;
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::BaConfig;
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 use std::ffi::CString;
 use std::path::Path;

@@ -11,7 +11,7 @@ use ba_core::dom::{
     eval::{EvaluatedMesh, StackHook},
 };
 use ba_eval_gpu::Modifier;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use std::{collections::BTreeMap, sync::Arc};
 
 type Result<T> = std::result::Result<T, CommandError>;

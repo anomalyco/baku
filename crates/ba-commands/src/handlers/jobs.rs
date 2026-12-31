@@ -19,8 +19,8 @@
 //! succeeded|failed|cancelled transitions.
 
 use crate::{CommandContext, HandlerRegistry};
-use ba_protocol::{CommandError, ErrorCode, KEEPALIVE_INTERVAL, ProgressEvent};
-use ba_spec::job_options;
+use ba_core::engine_abi::{CommandError, ErrorCode, KEEPALIVE_INTERVAL, ProgressEvent};
+use crate::spec_abi::JOB_OPTION_KEYS;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
@@ -143,7 +143,7 @@ pub fn is_terminal_state(state: &str) -> bool {
 ///
 /// Spec-validated callers already reject a missing id with the same
 /// `params.job_id` path; this keeps the message consistent on paths that reach
-/// the handler without going through `ba_spec::validate_params`.
+/// the handler without going through `crate::spec_abi::validate_params`.
 pub fn job_id_param(params: &Value) -> Result<String, CommandError> {
     let id = params
         .get("job_id")
@@ -270,8 +270,8 @@ pub fn extract_job_options(params: &Value) -> (JobOptions, Value) {
 
     let opts = JobOptions { background, name };
     let mut stripped: Map<String, Value> = obj.clone();
-    for key in job_options::JOB_OPTION_KEYS {
-        stripped.remove(key);
+    for key in JOB_OPTION_KEYS {
+        stripped.remove(*key);
     }
     (opts, Value::Object(stripped))
 }

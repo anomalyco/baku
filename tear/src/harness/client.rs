@@ -1,17 +1,205 @@
-//! [`Client`]: a raw socket client over ba-protocol framing with request ids. Every error reply
-//! is checked for **M-ALL-2** (known code, non-empty message and wire fix hint, VALIDATION_ERROR
-//! names the offending path, never INTERNAL_ERROR) before the caller sees it; a broken connection
-//! is **M-ALL-1** (the daemon died or hung up).
+//! [`Client`]: a raw socket client over length-prefixed JSON framing with request ids. Every error
+//! reply is checked for **M-ALL-2** (known code, non-empty message and wire fix hint,
+//! VALIDATION_ERROR names the offending path, never INTERNAL_ERROR) before the caller sees it; a
+//! broken connection is **M-ALL-1** (the daemon died or hung up).
 
-use ba_protocol::transport::{self, Stream};
-use ba_protocol::{ErrorBody, ErrorCode, Request, read_frame, write_frame};
+use ba_core::engine_abi::{ErrorBody, ErrorCode, PROTOCOL_VERSION};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 use tear_host::Failure;
 
 /// Default read timeout for one reply; a hang past it is an M-ALL-1 failure.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Hard upper bound for one JSON payload (32 MiB).
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+/// A Unix socket stream (unsupported on platforms without one).
+pub struct Stream {
+    #[cfg(unix)]
+    inner: std::os::unix::net::UnixStream,
+}
+
+impl Stream {
+    fn connect(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                inner: std::os::unix::net::UnixStream::connect(path)?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix socket connections are unsupported on this platform",
+            ))
+        }
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.inner.set_read_timeout(timeout)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = timeout;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix socket connections are unsupported on this platform",
+            ))
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            self.inner.read(buf)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = buf;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix socket connections are unsupported on this platform",
+            ))
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            self.inner.write(buf)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = buf;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix socket connections are unsupported on this platform",
+            ))
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.inner.flush()
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
+    }
+}
+
+/// One legacy JSON request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub cmd: String,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub protocol: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<String>,
+}
+
+impl Request {
+    pub fn new(cmd: impl Into<String>, params: Value) -> Self {
+        Self {
+            id: None,
+            cmd: cmd.into(),
+            params,
+            token: None,
+            protocol: PROTOCOL_VERSION,
+            extensions: None,
+        }
+    }
+
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+}
+
+/// Write a 4-byte big-endian length-prefixed JSON frame.
+fn write_frame<W: Write, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
+    let payload = serde_json::to_vec(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    if payload.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing to write an empty frame",
+        ));
+    }
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "frame is {} bytes, exceeding the {MAX_FRAME_BYTES} byte limit",
+                payload.len()
+            ),
+        ));
+    }
+    w.write_all(&(payload.len() as u32).to_be_bytes())?;
+    w.write_all(&payload)?;
+    w.flush()
+}
+
+/// Read one 4-byte big-endian length-prefixed JSON frame.
+fn read_frame<R: Read, T: serde::de::DeserializeOwned>(r: &mut R) -> io::Result<Option<T>> {
+    let mut len_buf = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        match r.read(&mut len_buf[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated frame length prefix: got {got} of 4 bytes"),
+                ));
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let declared = u32::from_be_bytes(len_buf) as usize;
+    if declared == 0 || declared > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid frame length {declared}"),
+        ));
+    }
+    let mut payload = vec![0u8; declared];
+    r.read_exact(&mut payload).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("truncated JSON payload: expected {declared} bytes"),
+            )
+        } else {
+            e
+        }
+    })?;
+    serde_json::from_slice(&payload)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid JSON frame: {e}")))
+}
 
 pub struct Client {
     stream: Stream,
@@ -96,7 +284,7 @@ impl Reply {
 impl Client {
     /// Connects to a daemon socket; `token` is sent with every request when set.
     pub fn connect(socket: &Path, token: Option<String>) -> Result<Self, Failure> {
-        let stream = transport::connect(socket).map_err(|e| {
+        let stream = Stream::connect(socket).map_err(|e| {
             Failure::assert(
                 "M-ALL-1@connect",
                 format!("connect {}: {e}", socket.display()),

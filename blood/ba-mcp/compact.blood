@@ -1,0 +1,1447 @@
+namespace ba_mcp
+
+// Compact 4-tool MCP surface (ba_run, ba_call, ba_guide, ba_status)
+// (crates/ba-mcp/src/compact.rs). Cuts tools/list from ~52 KB to ~2.3 KB
+// while keeping every capability directly accessible inside MCP with
+// automatic PNG/JPEG/WebP image attachment.
+
+pub const TOOL_RUN: str = "ba_run"
+pub const TOOL_CALL: str = "ba_call"
+pub const TOOL_GUIDE: str = "ba_guide"
+pub const TOOL_STATUS: str = "ba_status"
+pub const TOOL_NAMES: [str; 4] = [TOOL_RUN, TOOL_CALL, TOOL_GUIDE, TOOL_STATUS]
+
+pub const COMPACT_INSTRUCTIONS: str = "Baku 3D MCP (4 tools, native ba-core). Start with ba_guide({topic:'shape'|'shaders'|'rig'|'scene'|'lookdev'}). Use ba_run({code,in,render,views:'four_angles'|'orbit'|'ortho3',device:'GPU'}) to import (.blend/.glb/.obj/.stl), build, run native GPU cloth/fluid/rigid, QA, and render (attaches PNG). Use ba_call({command,params,args}) for QA/diff/lint (render.contact_sheet, image.diff, image.stats, scene.lint, scene.overlaps, scene.validate, scene.inspect, spatial.clearance, spatial.section, mesh.compare, mesh.inspect, snapshot.save/diff/restore, camera.fit/project) plus asset/fluid/cloth/rigid/softbody/bake/texture/edit/farm/ext/session. Use ba_status for status/sessions/gpu/jobs/wait/cancel/image/ls/read."
+
+pub struct CliOutput {
+    pub exit: i32
+    pub stdout: str
+    pub stderr: str
+}
+
+pub fn tool_names() -> Vec<str> {
+    let out = Vec.with_capacity<str>(4u64)
+    let i: u64 = 0
+    while i < 4u64 {
+        out.push(TOOL_NAMES[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn is_compact_tool(name: str) -> bool {
+    name == TOOL_RUN || name == TOOL_CALL || name == TOOL_GUIDE || name == TOOL_STATUS
+}
+
+priv fn mc_simple_schema(kind: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", .Str { value: kind.clone() })
+    o.finish()
+}
+
+pub fn definitions() -> Vec<std.json.Value> {
+    let tools = Vec.with_capacity<std.json.Value>(4u64)
+
+    // ba_run
+    let r_props = std.json.object()
+    let r_code = mc_simple_schema("string")
+    let r_path = mc_simple_schema("string")
+    let r_blood = mc_simple_schema("boolean")
+    let r_in = std.json.object()
+    let in_types = std.buf.new<std.json.Value>()
+    std.buf.push(mut in_types, .Str { value: "string" })
+    std.buf.push(mut in_types, .Str { value: "array" })
+    r_in.push("type", .List { items: in_types })
+    let r_session = mc_simple_schema("string")
+    let r_root = mc_simple_schema("string")
+    let r_params = mc_simple_schema("object")
+    let r_save_script = mc_simple_schema("string")
+    let r_render = std.json.object()
+    let render_types = std.buf.new<std.json.Value>()
+    std.buf.push(mut render_types, .Str { value: "string" })
+    std.buf.push(mut render_types, .Str { value: "boolean" })
+    r_render.push("type", .List { items: render_types })
+    let r_preview = mc_simple_schema("boolean")
+    let r_views = std.json.object()
+    let view_items = std.buf.new<std.json.Value>()
+    std.buf.push(mut view_items, .Str { value: "four_angles" })
+    std.buf.push(mut view_items, .Str { value: "orbit" })
+    std.buf.push(mut view_items, .Str { value: "ortho3" })
+    r_views.push("enum", .List { items: view_items })
+    r_views.push("type", .Str { value: "string" })
+    let r_size = mc_simple_schema("string")
+    let r_spp = std.json.object()
+    r_spp.push("minimum", std.json.Value.from_u64(1u64))
+    r_spp.push("type", .Str { value: "integer" })
+    let r_device = std.json.object()
+    let dev_items = std.buf.new<std.json.Value>()
+    std.buf.push(mut dev_items, .Str { value: "GPU" })
+    std.buf.push(mut dev_items, .Str { value: "CPU" })
+    std.buf.push(mut dev_items, .Str { value: "AUTO" })
+    r_device.push("enum", .List { items: dev_items })
+    r_device.push("type", .Str { value: "string" })
+    let r_denoise = mc_simple_schema("boolean")
+    let r_out = mc_simple_schema("string")
+    let r_save = mc_simple_schema("string")
+    let r_frames = std.json.object()
+    r_frames.push("minimum", std.json.Value.from_u64(1u64))
+    r_frames.push("type", .Str { value: "integer" })
+    let r_out_dir = mc_simple_schema("string")
+    let r_frame_size = mc_simple_schema("string")
+    let r_frame_spp = std.json.object()
+    r_frame_spp.push("minimum", std.json.Value.from_u64(1u64))
+    r_frame_spp.push("type", .Str { value: "integer" })
+    let r_attach = mc_simple_schema("boolean")
+    let r_qa = mc_simple_schema("boolean")
+    r_props.push("attach", r_attach)
+    r_props.push("blood", r_blood)
+    r_props.push("code", r_code)
+    r_props.push("denoise", r_denoise)
+    r_props.push("device", r_device.finish())
+    r_props.push("frame_size", r_frame_size)
+    r_props.push("frame_spp", r_frame_spp.finish())
+    r_props.push("frames", r_frames.finish())
+    r_props.push("in", r_in.finish())
+    r_props.push("out", r_out)
+    r_props.push("out_dir", r_out_dir)
+    r_props.push("params", r_params)
+    r_props.push("path", r_path)
+    r_props.push("preview", r_preview)
+    r_props.push("qa", r_qa)
+    r_props.push("render", r_render.finish())
+    r_props.push("root", r_root)
+    r_props.push("save", r_save)
+    r_props.push("save_script", r_save_script)
+    r_props.push("session", r_session)
+    r_props.push("size", r_size)
+    r_props.push("spp", r_spp.finish())
+    r_props.push("views", r_views.finish())
+    let r_input = std.json.object()
+    r_input.push("properties", r_props.finish())
+    r_input.push("type", .Str { value: "object" })
+    let r_def = std.json.object()
+    r_def.push("description", .Str { value: "Run a Blood 0.0.28 program (code or path), return inline QA JSON + optional attached PNG." })
+    r_def.push("inputSchema", r_input.finish())
+    r_def.push("name", .Str { value: TOOL_RUN.clone() })
+    tools.push(r_def.finish())
+
+    // ba_call
+    let c_props2 = std.json.object()
+    let c_cmd = mc_simple_schema("string")
+    let c_params = mc_simple_schema("object")
+    let c_args = std.json.object()
+    let c_items = std.json.object()
+    c_items.push("type", .Str { value: "string" })
+    c_args.push("items", c_items.finish())
+    c_args.push("type", .Str { value: "array" })
+    let c_session = mc_simple_schema("string")
+    let c_root = mc_simple_schema("string")
+    let c_attach = mc_simple_schema("boolean")
+    c_props2.push("args", c_args.finish())
+    c_props2.push("attach", c_attach)
+    c_props2.push("command", c_cmd)
+    c_props2.push("params", c_params)
+    c_props2.push("root", c_root)
+    c_props2.push("session", c_session)
+    let c_req = std.buf.new<std.json.Value>()
+    std.buf.push(mut c_req, .Str { value: "command" })
+    let c_input = std.json.object()
+    c_input.push("properties", c_props2.finish())
+    c_input.push("required", .List { items: c_req })
+    c_input.push("type", .Str { value: "object" })
+    let c_def = std.json.object()
+    c_def.push("description", .Str { value: "Run any Baku command (attaches returned PNGs/sheets/diffs): render.contact_sheet, image.diff/stats, scene.lint/overlaps/validate/inspect, spatial.clearance/section, mesh.compare/inspect, snapshot.save/diff/restore, camera.fit/project, asset, fluid/cloth/rigid/softbody, bake, texture, edit, farm, ext, session, config. Discover via ba_guide." })
+    c_def.push("inputSchema", c_input.finish())
+    c_def.push("name", .Str { value: TOOL_CALL.clone() })
+    tools.push(c_def.finish())
+
+    // ba_guide
+    let g_props = std.json.object()
+    g_props.push("describe", mc_simple_schema("string"))
+    g_props.push("full", mc_simple_schema("boolean"))
+    g_props.push("search", mc_simple_schema("string"))
+    g_props.push("topic", mc_simple_schema("string"))
+    let g_input = std.json.object()
+    g_input.push("properties", g_props.finish())
+    g_input.push("type", .Str { value: "object" })
+    let g_def = std.json.object()
+    g_def.push("description", .Str { value: "Tiered docs and command discovery (shape, materials, scene, lookdev, run, commands, search, describe)." })
+    g_def.push("inputSchema", g_input.finish())
+    g_def.push("name", .Str { value: TOOL_GUIDE.clone() })
+    tools.push(g_def.finish())
+
+    // ba_status
+    let s_props = std.json.object()
+    let s_action = std.json.object()
+    let act_items = std.buf.new<std.json.Value>()
+    let actions: [str; 9] = ["status", "sessions", "gpu", "jobs", "wait", "cancel", "image", "ls", "read"]
+    for a in actions {
+        std.buf.push(mut act_items, .Str { value: a.clone() })
+    }
+    s_action.push("enum", .List { items: act_items })
+    s_action.push("type", .Str { value: "string" })
+    let s_timeout = std.json.object()
+    s_timeout.push("minimum", std.json.Value.from_u64(0u64))
+    s_timeout.push("type", .Str { value: "integer" })
+    s_props.push("action", s_action.finish())
+    s_props.push("job_id", mc_simple_schema("string"))
+    s_props.push("path", mc_simple_schema("string"))
+    s_props.push("root", mc_simple_schema("string"))
+    s_props.push("session", mc_simple_schema("string"))
+    s_props.push("timeout_ms", s_timeout.finish())
+    let s_input = std.json.object()
+    s_input.push("properties", s_props.finish())
+    s_input.push("type", .Str { value: "object" })
+    let s_def = std.json.object()
+    s_def.push("description", .Str { value: "Runtime status/jobs or read/view workspace files without leaving MCP." })
+    s_def.push("inputSchema", s_input.finish())
+    s_def.push("name", .Str { value: TOOL_STATUS.clone() })
+    tools.push(s_def.finish())
+
+    tools
+}
+
+priv fn mc_io_text(e: std.sys.IoError) -> str {
+    let kind = e.kind
+    let message = kind.message()
+    let mac = ba_protocol.is_macos()
+    if ba_protocol.is_windows() {
+        return message
+    }
+    let code: i64 = match kind {
+        .NotFound => 2i64,
+        .Denied => 13i64,
+        .Exists => 17i64,
+        .NotDir => 20i64,
+        .IsDir => 21i64,
+        .Invalid => 22i64,
+        .NotEmpty => if mac { 66i64 } else { 39i64 },
+        .TimedOut => if mac { 60i64 } else { 110i64 },
+        .BrokenPipe => 32i64,
+        .UnexpectedEof => { return message }
+        .WouldBlock => if mac { 35i64 } else { 11i64 },
+        .NotPermitted => 1i64,
+        .Other { code } => code.to_i64(),
+    }
+    "${message} (os error ${code})"
+}
+
+priv fn mc_exit_code(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { .. } => 1i32,
+        .Unknown => 1i32,
+    }
+}
+
+priv fn mc_exit_success(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+pub fn default_exec(args: Vec<str>, stdin_text: Option<str>, cwd: Option<str>) -> Result<CliOutput, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let exe_res: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    let exe = match exe_res {
+        .Ok(p) => p,
+        .Err(e) => return .Err("resolve ba binary: ${mc_io_text(e)}"),
+    }
+    let cmd = std.sys.command(exe)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    match cwd {
+        .Some(dir) => { cmd.cwd = dir.clone() }
+        .None => {}
+    }
+    let have_stdin = match stdin_text {
+        .Some(_) => true,
+        .None => false,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: if have_stdin { .Pipe } else { .Null },
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let child = match spawn_res {
+        .Ok(c) => c,
+        .Err(e) => return .Err("spawn ba: ${mc_io_text(e)}"),
+    }
+    let write_err: Option<str> = .None
+    match stdin_text {
+        .Some(text) => {
+            let bytes = std.bytes.of_str(text.clone())
+            let wr: Result<(), std.sys.IoError> = try std.sys.IoChild.write_all(mut child, bytes)
+            match wr {
+                .Err(e) => {
+                    if !(e.kind is .BrokenPipe) {
+                        write_err = .Some("write stdin: ${mc_io_text(e)}")
+                    }
+                }
+                .Ok(_) => {}
+            }
+            std.sys.IoChild.close_stdin(mut child)
+        }
+        .None => {}
+    }
+    let out_bytes = Vec.new<u8>()
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let read_err: Option<str> = .None
+    let stdout_go = true
+    while stdout_go {
+        buf.clear()
+        let r: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_some(mut child, mut buf)
+        match r {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                let view = buf.view_of()
+                let j: u64 = 0
+                while j < view.len() {
+                    out_bytes.push(view[j])
+                    j = j + 1u64
+                }
+            }
+            .Err(e) => { read_err = .Some("wait ba: ${mc_io_text(e)}"); break }
+        }
+    }
+    let err_bytes = Vec.new<u8>()
+    if read_err is .None {
+        let stderr_go = true
+        while stderr_go {
+            buf.clear()
+            let r: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stderr_some(mut child, mut buf)
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        break
+                    }
+                    let view = buf.view_of()
+                    let j: u64 = 0
+                    while j < view.len() {
+                        err_bytes.push(view[j])
+                        j = j + 1u64
+                    }
+                }
+                .Err(e) => { read_err = .Some("wait ba: ${mc_io_text(e)}"); break }
+            }
+        }
+    }
+    if read_err is .Some(msg) {
+        std.sys.IoChild.abort(move child)
+        return .Err(match read_err { .Some(m) => m, .None => "" })
+    }
+    let close_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child)
+    let out = match close_res {
+        .Ok(o) => o,
+        .Err(e) => return .Err("wait ba: ${mc_io_text(e)}"),
+    }
+    if mc_exit_success(out.status) && write_err is .Some(msg) {
+        return .Err(match write_err { .Some(m) => m, .None => "" })
+    }
+    .Ok(CliOutput {
+        exit: mc_exit_code(out.status),
+        stdout: std.text.from_utf8_lossy(out_bytes),
+        stderr: std.text.from_utf8_lossy(err_bytes),
+    })
+}
+
+pub fn call(name: str, arguments: Option<std.json.Value>, runtime_dir: Option<str>, default_session: Option<str>) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let args = match arguments {
+        .None => mc_empty_obj(),
+        .Some(v) => {
+            if v.is_null() {
+                mc_empty_obj()
+            } else if !v.is_object() {
+                return mc_err_text("VALIDATION_ERROR", "arguments must be a JSON object")
+            } else {
+                v.clone()
+            }
+        }
+    }
+    let result = if name == TOOL_RUN {
+        mc_handle_run(args, runtime_dir)
+    } else if name == TOOL_CALL {
+        mc_handle_call(args, runtime_dir, default_session)
+    } else if name == TOOL_GUIDE {
+        mc_handle_guide(args)
+    } else if name == TOOL_STATUS {
+        mc_handle_status(args, runtime_dir, default_session)
+    } else {
+        return mc_err_text("UNKNOWN_TOOL", "unknown tool '${name}'")
+    }
+    let budget = MAX_REPLY_BYTES - 65536u64
+    if ba_protocol.json_encode_sorted(result.clone()).len() > budget {
+        let content_opt = ba_protocol.json_obj_get(result.clone(), "content")
+        match content_opt {
+            .Some(content) => {
+                if content is .List { items } {
+                    let had_img = false
+                    let i: u64 = 0
+                    while i < items.len() {
+                        if ba_protocol.json_obj_get(items[i].clone(), "type") is .Some(t) {
+                            if t.as_str() is .Some(s) && s == "image" {
+                                had_img = true
+                            }
+                        }
+                        i = i + 1u64
+                    }
+                    if had_img {
+                        let kept = std.buf.new<std.json.Value>()
+                        let j: u64 = 0
+                        while j < items.len() {
+                            let is_img = false
+                            if ba_protocol.json_obj_get(items[j].clone(), "type") is .Some(t) {
+                                if t.as_str() is .Some(s) && s == "image" {
+                                    is_img = true
+                                }
+                            }
+                            if !is_img {
+                                std.buf.push(mut kept, items[j].clone())
+                            }
+                            j = j + 1u64
+                        }
+                        let note = std.json.object()
+                        note.push("text", .Str { value: "note: image attachment omitted because serialized reply exceeded the 12 MiB MCP frame budget; the rendered file remains on disk." })
+                        note.push("type", .Str { value: "text" })
+                        std.buf.push(mut kept, note.finish())
+                        ba_protocol.json_obj_set(mut result, "content", .List { items: kept })
+                    }
+                }
+            }
+            .None => {}
+        }
+        if ba_protocol.json_encode_sorted(result.clone()).len() > budget {
+            return mc_err_text("REPLY_TOO_LARGE", "reply exceeds MCP JSON-RPC frame budget (12 MiB)")
+        }
+    }
+    result
+}
+
+priv fn mc_empty_obj() -> std.json.Value {
+    let o = std.json.object()
+    o.finish()
+}
+
+priv fn mc_text_block(text: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("text", .Str { value: text.clone() })
+    b.push("type", .Str { value: "text" })
+    b.finish()
+}
+
+priv fn mc_ok_text(text: str) -> std.json.Value {
+    let content = std.buf.new<std.json.Value>()
+    std.buf.push(mut content, mc_text_block(text))
+    let o = std.json.object()
+    o.push("content", .List { items: content })
+    o.push("isError", .Bool { value: false })
+    o.finish()
+}
+
+priv fn mc_err_text(code: str, msg: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("code", .Str { value: code.clone() })
+    err.push("message", .Str { value: msg.clone() })
+    let payload = std.json.object()
+    payload.push("error", err.finish())
+    payload.push("ok", .Bool { value: false })
+    let text = ba_protocol.json_encode_sorted(payload.finish())
+    let content = std.buf.new<std.json.Value>()
+    std.buf.push(mut content, mc_text_block(text))
+    let o = std.json.object()
+    o.push("content", .List { items: content })
+    o.push("isError", .Bool { value: true })
+    o.finish()
+}
+
+priv fn mc_detect_image_mime(buf: [u8]) -> Option<str> {
+    if buf.len() >= 8u64 && buf[0] == 0x89u8 && buf[1] == 0x50u8 && buf[2] == 0x4eu8 && buf[3] == 0x47u8 && buf[4] == 0x0du8 && buf[5] == 0x0au8 && buf[6] == 0x1au8 && buf[7] == 0x0au8 {
+        return .Some("image/png")
+    }
+    if buf.len() >= 3u64 && buf[0] == 0xffu8 && buf[1] == 0xd8u8 && buf[2] == 0xffu8 {
+        return .Some("image/jpeg")
+    }
+    if buf.len() >= 12u64 && buf[0] == 0x52u8 && buf[1] == 0x49u8 && buf[2] == 0x46u8 && buf[3] == 0x46u8 && buf[8] == 0x57u8 && buf[9] == 0x45u8 && buf[10] == 0x42u8 && buf[11] == 0x50u8 {
+        return .Some("image/webp")
+    }
+    .None
+}
+
+priv fn mc_sniff_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let buf = std.bytes.Bytes.with_capacity(12u64)
+    let r: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut buf)
+    std.sys.Fs.close_quiet(move fd)
+    match r {
+        .Err(_) => .None,
+        .Ok(_) => mc_detect_image_mime(buf.view_of()),
+    }
+}
+
+priv fn mc_read_image_block(path: str) -> Result<(std.json.Value, u64), str> needs { std.sys.Fs, std.sys.Env } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path.clone())
+    let meta = match st_res {
+        .Ok(m) => m,
+        .Err(e) => return .Err("cannot stat '${path}': ${mc_io_text(e)}"),
+    }
+    let is_file = meta.kind is .File
+    if !is_file {
+        return .Err("'${path}' is not a regular file")
+    }
+    let max_raw = ((MAX_REPLY_BYTES - 131072u64) / 4u64) * 3u64
+    if meta.len > max_raw {
+        return .Err("image '${path}' (${meta.len} bytes) exceeds MCP frame reply budget (${max_raw} bytes)")
+    }
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+    let bytes = match read_res {
+        .Ok(b) => b,
+        .Err(e) => return .Err("read image: ${mc_io_text(e)}"),
+    }
+    let mime = match mc_detect_image_mime(bytes) {
+        .Some(m) => m,
+        .None => return .Err("'${path}' is not a PNG, JPEG, or WebP image"),
+    }
+    let data = std.enc.base64_str(bytes, .Standard)
+    let block = std.json.object()
+    block.push("data", .Str { value: data })
+    block.push("mimeType", .Str { value: mime })
+    block.push("type", .Str { value: "image" })
+    .Ok((block.finish(), meta.len))
+}
+
+priv fn mc_path_under(child: str, base: str) -> bool {
+    if child == base {
+        return true
+    }
+    if base == "/" {
+        return std.text.starts_with(child.clone(), "/")
+    }
+    if std.text.starts_with(child.clone(), base.clone()) && child.len() > base.len() {
+        let c = std.text.byte(child.clone(), base.len())
+        if c == 0x2fu8 || c == 0x5cu8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn confine_under(root: str, rel: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let base_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(root.clone())
+    let base = match base_res {
+        .Ok(b) => b,
+        .Err(e) => return .Err("invalid root '${root}': ${mc_io_text(e)}"),
+    }
+    let candidate = if std.path.is_abs(rel.clone()) {
+        rel.clone()
+    } else {
+        std.path.join(base.clone(), rel.clone())
+    }
+    let parent = match std.path.parent_view(candidate.clone()) {
+        .Some(p) => p.to_owned(),
+        .None => return .Err("invalid path '${rel}'"),
+    }
+    let canon_parent_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(parent)
+    let canon_parent = match canon_parent_res {
+        .Ok(p) => p,
+        .Err(e) => return .Err("parent directory missing for '${rel}': ${mc_io_text(e)}"),
+    }
+    if !mc_path_under(canon_parent.clone(), base.clone()) {
+        return .Err("path '${rel}' escapes root '${base}'")
+    }
+    let file_name = match std.path.file_name_view(candidate.clone()) {
+        .Some(f) => f.to_owned(),
+        .None => return .Err("missing filename in '${rel}'"),
+    }
+    let resolved = std.path.join(canon_parent.clone(), file_name)
+    let lstat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(resolved.clone())
+    match lstat_res {
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(resolved)
+            }
+            return .Err("cannot inspect '${rel}': ${mc_io_text(e)}")
+        }
+        .Ok(_) => {
+            let target_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(resolved.clone())
+            let canon_target = match target_res {
+                .Ok(p) => p,
+                .Err(e) => return .Err("cannot resolve '${rel}': ${mc_io_text(e)}"),
+            }
+            if !mc_path_under(canon_target.clone(), base.clone()) {
+                return .Err("symlink '${rel}' escapes root '${base}'")
+            }
+            .Ok(canon_target)
+        }
+    }
+}
+
+priv fn mc_push_runtime(cmd: Vec<str>, runtime_dir: Option<str>, session: Option<str>) -> Vec<str> {
+    let cmd = cmd.clone()
+    match runtime_dir {
+        .Some(rt) => {
+            cmd.push("--runtime-dir")
+            cmd.push(rt.clone())
+        }
+        .None => {}
+    }
+    match session {
+        .Some(s) => {
+            if s.len() > 0u64 {
+                cmd.push("--session")
+                cmd.push(s.clone())
+            }
+        }
+        .None => {}
+    }
+    cmd
+}
+
+priv fn mc_create_private_temp_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let base = ba_protocol.temp_dir()
+    let pid = std.sys.Process.pid()
+    let seed = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < 64u64 {
+        let n = seed + i
+        let dir = std.path.join(base.clone(), "baku-mcp-${pid}-${n}")
+        let r: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir.clone(), 0o700u32)
+        match r {
+            .Ok(_) => return .Ok(dir),
+            .Err(e) => {
+                if e.kind is .Exists {
+                    // try the next sequence value
+                } else {
+                    return .Err("create temp dir: ${mc_io_text(e)}")
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .Err("could not allocate exclusive temp directory")
+}
+
+priv fn mc_drop_temp(path: str) needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return
+    }
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path.clone())
+    match r {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn mc_json_pointer(v: std.json.Value, ptr: str) -> Option<std.json.Value> {
+    let rest = ptr.clone()
+    let cur = v.clone()
+    let go = true
+    while go {
+        if rest.len() == 0u64 {
+            return .Some(cur.clone())
+        }
+        if std.text.starts_with(rest.clone(), "/") {
+            let trimmed = rest[1u64..rest.len()].clone()
+            let slash_opt: Option<u64> = try { .Some(std.text.find(trimmed.clone(), "/")?) } catch { _ => .None }
+            let key = match slash_opt {
+                .Some(pos) => {
+                    let k = trimmed[0u64..pos].clone()
+                    rest = trimmed[pos + 1u64..trimmed.len()].clone()
+                    k
+                }
+                .None => {
+                    let k = trimmed.clone()
+                    rest = ""
+                    k
+                }
+            }
+            if cur.is_object() {
+                match ba_protocol.json_obj_get(cur.clone(), key) {
+                    .Some(next) => { return mc_json_pointer(next, rest.clone()) }
+                    .None => return .None
+                }
+            }
+            if cur is .List { items } {
+                let idx_res: Option<u64> = try { .Some(std.text.parse_u64(key)?) } catch { _ => .None }
+                match idx_res {
+                    .Some(idx) => {
+                        if idx < items.len() {
+                            return mc_json_pointer(items[idx].clone(), rest.clone())
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            return .None
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn mc_value_vec(content: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < content.len() {
+        std.buf.push(mut b, content[i].clone())
+        i = i + 1
+    }
+    .List { items: b }
+}
+
+priv fn mc_attach_result_images(parsed: std.json.Value, extra: Vec<str>, base: str, exempt_dir: Option<str>, content: Vec<std.json.Value>) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
+    let out_content = content.clone()
+    let raw_paths = preview_paths(parsed.clone())
+    let keys: [str; 6] = ["path", "diff_path", "heatmap_path", "out_path", "sheet_path", "image_path"]
+    for key in keys {
+        if ba_protocol.json_obj_get(parsed.clone(), key) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                if !raw_paths.contains(s.clone()) {
+                    raw_paths.push(s)
+                }
+            }
+        }
+    }
+    for p in extra {
+        if !raw_paths.contains(p.clone()) {
+            raw_paths.push(p.clone())
+        }
+    }
+    let confined = Vec.new<str>()
+    for cand in raw_paths {
+        let resolved_opt: Option<str> = .None
+        match confine_under(base.clone(), cand.clone()) {
+            .Ok(c) => { resolved_opt = .Some(c) }
+            .Err(_) => {
+                match exempt_dir {
+                    .Some(ex) => {
+                        if std.path.is_abs(cand.clone()) {
+                            match confine_under(ex.clone(), cand.clone()) {
+                                .Ok(c) => { resolved_opt = .Some(c) }
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        let p = match resolved_opt {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let is_img = mc_sniff_path(p.clone())
+        if is_img is .Some(_) {
+            if !confined.contains(p.clone()) {
+                confined.push(p.clone())
+            }
+        }
+    }
+    if confined.len() == 0u64 {
+        return out_content
+    }
+    let budget = MAX_REPLY_BYTES - 131072u64
+    let base_len = ba_protocol.json_encode_sorted(mc_value_vec(out_content.clone())).len()
+    let attached = attach(confined.clone(), budget, base_len)
+    for pair in attached.images.clone() {
+        out_content.push(pair.1.clone())
+    }
+    if attached.omitted.len() > 0u64 {
+        out_content.push(mc_text_block(omitted_warning(attached.omitted.clone(), confined.len())))
+    }
+    out_content
+}
+
+priv fn mc_handle_run(args: std.json.Value, runtime_dir: Option<str>) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let code = mc_arg_str(args.clone(), "code")
+    let path = mc_arg_str(args.clone(), "path")
+    let inputs = Vec.new<str>()
+    match ba_protocol.json_obj_get(args.clone(), "in") {
+        .Some(vin) => {
+            if vin is .Str { value } {
+                if value.len() > 0u64 {
+                    inputs.push(value.clone())
+                }
+            } else if vin is .List { items } {
+                let i: u64 = 0
+                while i < items.len() {
+                    if items[i].as_str() is .Some(s) {
+                        if s.len() > 0u64 {
+                            inputs.push(s)
+                        }
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    let have_code = false
+    match code {
+        .Some(_) => { have_code = true }
+        .None => {}
+    }
+    let have_path = false
+    match path {
+        .Some(_) => { have_path = true }
+        .None => {}
+    }
+    if have_code && have_path {
+        return mc_err_text("VALIDATION_ERROR", "ba_run accepts either 'code' or 'path', not both")
+    }
+    if !have_code && !have_path && inputs.len() == 0u64 {
+        return mc_err_text("VALIDATION_ERROR", "ba_run requires 'code', 'path', or 'in'")
+    }
+    let root_opt = mc_arg_str(args.clone(), "root")
+    let save_script = mc_arg_str(args.clone(), "save_script")
+    if have_code && save_script is .Some(_) {
+        let text = match code { .Some(c) => c, .None => "" }
+        let save_rel = match save_script { .Some(s) => s, .None => "" }
+        let base = match root_opt { .Some(r) => r, .None => ".".clone() }
+        match confine_under(base, save_rel) {
+            .Ok(dest) => {
+                let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(dest.clone(), std.bytes.of_str(text))
+                match wr {
+                    .Err(e) => return mc_err_text("IO_ERROR", "write '${dest}': ${mc_io_text(e)}"),
+                    .Ok(_) => {}
+                }
+            }
+            .Err(e) => return mc_err_text("IO_ERROR", e),
+        }
+    }
+    let is_blood = false
+    if ba_protocol.json_obj_get(args.clone(), "blood") is .Some(b) {
+        if b.as_bool() == .Some(true) {
+            is_blood = true
+        }
+    }
+    match path {
+        .Some(p) => {
+            if std.text.ends_with(p.clone(), ".blood") {
+                is_blood = true
+            }
+        }
+        .None => {}
+    }
+    match save_script {
+        .Some(p) => {
+            if std.text.ends_with(p.clone(), ".blood") {
+                is_blood = true
+            }
+        }
+        .None => {}
+    }
+    let cli = mc_push_runtime(Vec.new<str>(), runtime_dir, mc_arg_str(args.clone(), "session"))
+    cli.push("run")
+    if is_blood {
+        cli.push("--blood")
+    }
+    match path {
+        .Some(p) => cli.push(p.clone()),
+        .None => {
+            if have_code {
+                cli.push("-")
+            }
+        }
+    }
+    for inp in inputs.clone() {
+        cli.push("--in")
+        cli.push(inp.clone())
+    }
+    match root_opt {
+        .Some(r) => {
+            cli.push("--root")
+            cli.push(r.clone())
+        }
+        .None => {}
+    }
+    if ba_protocol.json_obj_get(args.clone(), "params") is .Some(params) {
+        if params.is_object() {
+            let keys = ba_protocol.json_obj_keys(params.clone())
+            keys.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+            for k in keys {
+                let v = ba_protocol.json_obj_get(params.clone(), k.clone()) ?? std.json.Value.Null
+                cli.push("--set")
+                let encoded = if v.is_str() {
+                    v.as_str() ?? ""
+                } else {
+                    ba_protocol.json_encode_sorted(v.clone())
+                }
+                cli.push("${k}=${encoded}")
+            }
+        }
+    }
+    let temp_path = ""
+    let temp_png: Option<str> = .None
+    let preview = false
+    if ba_protocol.json_obj_get(args.clone(), "preview") is .Some(pv) {
+        if pv.as_bool() == .Some(true) {
+            preview = true
+        }
+    }
+    let views_opt = mc_arg_str(args.clone(), "views")
+    if preview {
+        cli.push("--preview")
+    }
+    match views_opt {
+        .Some(v) => {
+            cli.push("--views")
+            cli.push(v.clone())
+        }
+        .None => {}
+    }
+    let render_present = ba_protocol.json_obj_get(args.clone(), "render")
+    let want_temp = false
+    match render_present {
+        .Some(r) => {
+            if r.as_bool() == .Some(true) {
+                want_temp = true
+            }
+        }
+        .None => {
+            if preview || views_opt is .Some(_) {
+                want_temp = true
+            }
+        }
+    }
+    let handled_render = false
+    match render_present {
+        .Some(r) => {
+            if r.as_str() is .Some(p) {
+                if p.len() > 0u64 {
+                    cli.push("--render")
+                    cli.push(p.clone())
+                    handled_render = true
+                }
+            }
+        }
+        .None => {}
+    }
+    if !handled_render && want_temp {
+        match mc_create_private_temp_dir() {
+            .Ok(dir) => {
+                let tp = std.path.join(dir.clone(), "render.png")
+                cli.push("--render")
+                cli.push(tp.clone())
+                temp_png = .Some(tp.clone())
+                temp_path = dir.clone()
+            }
+            .Err(e) => return mc_err_text("IO_ERROR", e),
+        }
+    }
+    let str_flags: [str; 6] = ["size", "device", "out", "save", "out_dir", "frame_size"]
+    let str_names: [str; 6] = ["--size", "--device", "--out", "--save", "--out-dir", "--frame-size"]
+    let si: u64 = 0
+    while si < 6u64 {
+        if mc_arg_str(args.clone(), str_flags[si].clone()) is .Some(v) {
+            if v.len() > 0u64 {
+                cli.push(str_names[si].clone())
+                cli.push(v.clone())
+            }
+        }
+        si = si + 1u64
+    }
+    let num_flags: [str; 3] = ["spp", "frames", "frame_spp"]
+    let num_names: [str; 3] = ["--spp", "--frames", "--frame-spp"]
+    let ni: u64 = 0
+    while ni < 3u64 {
+        if ba_protocol.json_obj_get(args.clone(), num_flags[ni].clone()) is .Some(v) {
+            if v.as_u64() is .Some(n) {
+                cli.push(num_names[ni].clone())
+                cli.push("${n}")
+            }
+        }
+        ni = ni + 1u64
+    }
+    if ba_protocol.json_obj_get(args.clone(), "denoise") is .Some(v) {
+        if v.as_bool() == .Some(false) {
+            cli.push("--no-denoise")
+        }
+    }
+    if ba_protocol.json_obj_get(args.clone(), "qa") is .Some(v) {
+        if v.as_bool() == .Some(false) {
+            cli.push("--no-qa")
+        }
+    }
+    let out_res = default_exec(cli.clone(), code.clone(), root_opt.clone())
+    let out = match out_res {
+        .Ok(o) => o,
+        .Err(e) => {
+            mc_drop_temp(temp_path.clone())
+            return mc_err_text("EXEC_ERROR", e)
+        }
+    }
+    let stdout_trim = std.text.trim(out.stdout.clone())
+    let stderr_trim = std.text.trim(out.stderr.clone())
+    let text = if stdout_trim.len() > 0u64 { stdout_trim.clone() } else { stderr_trim.clone() }
+    let content = Vec.new<std.json.Value>()
+    content.push(mc_text_block(text))
+    let attach_ok = true
+    if ba_protocol.json_obj_get(args.clone(), "attach") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            attach_ok = b
+        }
+    }
+    let final_content = if out.exit == 0 && attach_ok {
+        let base = match root_opt { .Some(r) => r, .None => ".".clone() }
+        let parsed = try { std.json.Value.parse(text.clone())? } catch { _ => std.json.Value.Null }
+        let extra = Vec.new<str>()
+        match mc_json_pointer(parsed.clone(), "/artifacts/render/path") {
+            .Some(v) => if v.as_str() is .Some(s) { extra.push(s) },
+            .None => {}
+        }
+        match mc_json_pointer(parsed.clone(), "/artifacts/contact_sheet/path") {
+            .Some(v) => if v.as_str() is .Some(s) { extra.push(s) },
+            .None => {}
+        }
+        match mc_json_pointer(parsed.clone(), "/artifacts/sequence/files") {
+            .Some(v) => {
+                if v is .List { items } {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        if items[i].as_str() is .Some(s) {
+                            extra.push(s)
+                        }
+                        i = i + 1u64
+                    }
+                }
+            }
+            .None => {}
+        }
+        if extra.len() == 0u64 {
+            match mc_arg_str(args.clone(), "render") {
+                .Some(r) => if r.len() > 0u64 { extra.push(r) },
+                .None => {}
+            }
+        }
+        if extra.len() == 0u64 {
+            match temp_png {
+                .Some(ts) => extra.push(ts.clone()),
+                .None => {}
+            }
+        }
+        let exempt: Option<str> = if temp_path.len() > 0u64 { .Some(temp_path.clone()) } else { .None }
+        mc_attach_result_images(parsed, extra, base, exempt, content)
+    } else {
+        content
+    }
+    mc_drop_temp(temp_path.clone())
+    let o = std.json.object()
+    o.push("content", mc_value_vec(final_content))
+    o.push("isError", .Bool { value: out.exit != 0 })
+    o.finish()
+}
+
+priv fn mc_arg_str(args: std.json.Value, key: str) -> Option<str> {
+    match ba_protocol.json_obj_get(args, key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn mc_handle_call(args: std.json.Value, runtime_dir: Option<str>, default_session: Option<str>) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let cmd_opt: Option<str> = match mc_arg_str(args.clone(), "command") {
+        .Some(c) => {
+            let trimmed = std.text.trim(c)
+            if trimmed.len() > 0u64 { .Some(trimmed) } else { .None }
+        }
+        .None => .None,
+    }
+    let command = match cmd_opt {
+        .Some(c) => c,
+        .None => return mc_err_text("VALIDATION_ERROR", "ba_call requires a non-empty 'command' string"),
+    }
+    if std.text.starts_with(command.clone(), "-") {
+        return mc_err_text("VALIDATION_ERROR", "command cannot start with '-'")
+    }
+    let root_opt = mc_arg_str(args.clone(), "root")
+    let session: Option<str> = match mc_arg_str(args.clone(), "session") {
+        .Some(s) => .Some(s),
+        .None => default_session,
+    }
+    let cli = mc_push_runtime(Vec.new<str>(), runtime_dir, session)
+    for token in std.text.split_whitespace(command.clone()) {
+        cli.push(token.clone())
+    }
+    match ba_protocol.json_obj_get(args.clone(), "args") {
+        .Some(extra) => {
+            if extra is .List { items } {
+                let i: u64 = 0
+                while i < items.len() {
+                    if items[i].as_str() is .Some(s) {
+                        cli.push(s)
+                    } else {
+                        return mc_err_text("VALIDATION_ERROR", "ba_call 'args' entries must be strings")
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    match ba_protocol.json_obj_get(args.clone(), "params") {
+        .Some(params) => {
+            if params.is_object() && params.len() > 0u64 {
+                cli.push("--json")
+                cli.push(ba_protocol.json_encode_sorted(params.clone()))
+            }
+        }
+        .None => {}
+    }
+    let out_res = default_exec(cli.clone(), .None, root_opt.clone())
+    let out = match out_res {
+        .Ok(o) => o,
+        .Err(e) => return mc_err_text("EXEC_ERROR", e),
+    }
+    let stdout_trim = std.text.trim(out.stdout.clone())
+    let stderr_trim = std.text.trim(out.stderr.clone())
+    let text = if stdout_trim.len() > 0u64 { stdout_trim.clone() } else { stderr_trim.clone() }
+    let content = Vec.new<std.json.Value>()
+    content.push(mc_text_block(text.clone()))
+    let attach_ok = true
+    if ba_protocol.json_obj_get(args.clone(), "attach") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            attach_ok = b
+        }
+    }
+    let final_content = if out.exit == 0 && attach_ok {
+        let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(text.clone())?) } catch { _ => .None }
+        match parsed_opt {
+            .Some(parsed) => {
+                let base = match root_opt { .Some(r) => r, .None => ".".clone() }
+                mc_attach_result_images(parsed, Vec.new<str>(), base, .None, content)
+            }
+            .None => content,
+        }
+    } else {
+        content
+    }
+    let o = std.json.object()
+    o.push("content", mc_value_vec(final_content))
+    o.push("isError", .Bool { value: out.exit != 0 })
+    o.finish()
+}
+
+priv fn mc_handle_guide(args: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match mc_arg_str(args.clone(), "describe") {
+        .Some(cmd) => {
+            if cmd.len() > 0u64 {
+                let full = false
+                if ba_protocol.json_obj_get(args.clone(), "full") is .Some(fv) {
+                    if fv.as_bool() == .Some(true) {
+                        full = true
+                    }
+                }
+                let registry = ba_spec.SpecRegistry.load_all()
+                if full {
+                    match registry.get(cmd.clone()) {
+                        .Some(spec) => return mc_ok_text(ba_protocol.json_encode_sorted(describe_value(spec)))
+                        .None => {}
+                    }
+                }
+                let cli = Vec.new<str>()
+                cli.push("describe")
+                cli.push(cmd.clone())
+                if full {
+                    cli.push("--full")
+                }
+                return match default_exec(cli, .None, .None) {
+                    .Ok(o) => {
+                        if o.exit == 0 {
+                            mc_ok_text(o.stdout.clone())
+                        } else {
+                            let msg = if o.stderr.len() == 0u64 { o.stdout.clone() } else { o.stderr.clone() }
+                            mc_err_text("UNKNOWN_COMMAND", msg)
+                        }
+                    }
+                    .Err(e) => mc_err_text("EXEC_ERROR", e),
+                }
+            }
+        }
+        .None => {}
+    }
+    match mc_arg_str(args.clone(), "search") {
+        .Some(q) => {
+            if q.len() > 0u64 {
+                let cli = Vec.new<str>()
+                cli.push("search")
+                cli.push(q.clone())
+                let out_res = default_exec(cli, .None, .None)
+                let out = match out_res {
+                    .Ok(o) => o,
+                    .Err(e) => return mc_err_text("EXEC_ERROR", e),
+                }
+                let out_text = if std.text.trim(out.stdout.clone()).len() == 0u64 { out.stderr.clone() } else { out.stdout.clone() }
+                let guide_cli = Vec.new<str>()
+                guide_cli.push("guide")
+                guide_cli.push("all")
+                match default_exec(guide_cli, .None, .None) {
+                    .Ok(g) => {
+                        if g.exit == 0 {
+                            let ql = std.text.ascii_lower_str(q.clone())
+                            let hits = Vec.new<str>()
+                            for line in std.text.lines(g.stdout.clone()) {
+                                let low = std.text.ascii_lower_str(line.clone())
+                                if std.text.contains(low, ql.clone()) {
+                                    if hits.len() < 32u64 {
+                                        hits.push(line.clone())
+                                    }
+                                }
+                            }
+                            if hits.len() > 0u64 {
+                                out_text.push("\n--- ba.shape guide matches (call ba_guide with topic: shape|materials|shaders|rig|scene|lookdev|run) ---\n")
+                                let i: u64 = 0
+                                while i < hits.len() {
+                                    if i > 0u64 {
+                                        out_text.push("\n")
+                                    }
+                                    out_text.push(hits[i].clone())
+                                    i = i + 1u64
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+                return mc_ok_text(out_text)
+            }
+        }
+        .None => {}
+    }
+    let topic: str = match mc_arg_str(args.clone(), "topic") {
+        .Some(t) => t,
+        .None => "list".clone(),
+    }
+    let cli = Vec.new<str>()
+    if topic.len() == 0u64 || topic == "list" {
+        cli.push("guide")
+        cli.push("--list")
+    } else if topic == "commands" {
+        cli.push("commands")
+    } else {
+        cli.push("guide")
+        cli.push(topic.clone())
+    }
+    match default_exec(cli, .None, .None) {
+        .Ok(o) => {
+            if o.exit == 0 {
+                mc_ok_text(o.stdout.clone())
+            } else {
+                let msg = if o.stderr.len() == 0u64 { o.stdout.clone() } else { o.stderr.clone() }
+                mc_err_text("UNKNOWN_TOPIC", msg)
+            }
+        }
+        .Err(e) => mc_err_text("EXEC_ERROR", e),
+    }
+}
+
+priv struct McDirEntry {
+    name: str
+    kind: str
+    bytes: u64
+}
+
+priv fn mc_handle_status(args: std.json.Value, runtime_dir: Option<str>, default_session: Option<str>) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let action: str = match mc_arg_str(args.clone(), "action") {
+        .Some(a) => a,
+        .None => "status".clone(),
+    }
+    let root_opt = mc_arg_str(args.clone(), "root")
+    let session: Option<str> = match mc_arg_str(args.clone(), "session") {
+        .Some(s) => .Some(s),
+        .None => default_session,
+    }
+    if action == "image" {
+        let rel = match mc_arg_str(args.clone(), "path") {
+            .Some(p) => p,
+            .None => return mc_err_text("VALIDATION_ERROR", "ba_status action 'image' requires 'path'"),
+        }
+        let base = match root_opt { .Some(r) => r, .None => ".".clone() }
+        let resolved = match confine_under(base, rel) {
+            .Ok(p) => p,
+            .Err(e) => return mc_err_text("PERMISSION_DENIED", e),
+        }
+        return match mc_read_image_block(resolved.clone()) {
+            .Ok(pair) => {
+                let meta = std.json.object()
+                meta.push("bytes", std.json.Value.from_u64(pair.1))
+                meta.push("ok", .Bool { value: true })
+                meta.push("path", .Str { value: resolved.clone() })
+                let content = std.buf.new<std.json.Value>()
+                std.buf.push(mut content, mc_text_block(ba_protocol.json_encode_sorted(meta.finish())))
+                std.buf.push(mut content, pair.0.clone())
+                let o = std.json.object()
+                o.push("content", .List { items: content })
+                o.push("isError", .Bool { value: false })
+                o.finish()
+            }
+            .Err(e) => mc_err_text("IO_ERROR", e),
+        }
+    }
+    if action == "ls" {
+        let base = match root_opt { .Some(r) => r, .None => ".".clone() }
+        let path_arg = mc_arg_str(args.clone(), "path")
+        let target: str = match path_arg {
+            .Some(rel) => {
+                if rel.len() > 0u64 && rel != "." {
+                    match confine_under(base.clone(), rel) {
+                        .Ok(p) => p,
+                        .Err(e) => return mc_err_text("PERMISSION_DENIED", e),
+                    }
+                } else {
+                    let r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(base.clone())
+                    match r {
+                        .Ok(p) => p,
+                        .Err(e) => return mc_err_text("IO_ERROR", "cannot read '${base}': ${mc_io_text(e)}"),
+                    }
+                }
+            }
+            .None => {
+                let r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(base.clone())
+                match r {
+                    .Ok(p) => p,
+                    .Err(e) => return mc_err_text("IO_ERROR", "cannot read '${base}': ${mc_io_text(e)}"),
+                }
+            }
+        }
+        let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(target.clone())
+        let entries_raw = match list_res {
+            .Ok(v) => v,
+            .Err(e) => return mc_err_text("IO_ERROR", "read_dir: ${mc_io_text(e)}"),
+        }
+        let entries = Vec.new<McDirEntry>()
+        for ent in entries_raw {
+            let is_dir = ent.kind is .Dir
+            let kind = if is_dir { "dir" } else { "file" }
+            let bytes: u64 = 0u64
+            let full = std.path.join(target.clone(), ent.name.clone())
+            let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(full)
+            match st_res {
+                .Ok(st) => { bytes = st.len }
+                .Err(_) => {}
+            }
+            entries.push(McDirEntry { name: ent.name.clone(), kind: kind.clone(), bytes: bytes })
+        }
+        entries.sort_by { a, b => std.text.cmp(a.name.clone(), b.name.clone()) }
+        let items = std.buf.new<std.json.Value>()
+        for ent in entries {
+            let obj = std.json.object()
+            obj.push("bytes", std.json.Value.from_u64(ent.bytes))
+            obj.push("kind", .Str { value: ent.kind.clone() })
+            obj.push("name", .Str { value: ent.name.clone() })
+            std.buf.push(mut items, obj.finish())
+        }
+        let obj = std.json.object()
+        obj.push("entries", .List { items: items })
+        obj.push("ok", .Bool { value: true })
+        obj.push("path", .Str { value: target.clone() })
+        return mc_ok_text(ba_protocol.json_encode_sorted(obj.finish()))
+    }
+    if action == "read" {
+        let rel = match mc_arg_str(args.clone(), "path") {
+            .Some(p) => p,
+            .None => return mc_err_text("VALIDATION_ERROR", "ba_status action 'read' requires 'path'"),
+        }
+        let root = match root_opt.clone() {
+            .Some(r) => r,
+            .None => return mc_err_text("VALIDATION_ERROR", "ba_status action 'read' requires 'root' to confine file access"),
+        }
+        let resolved = match confine_under(root, rel) {
+            .Ok(p) => p,
+            .Err(e) => return mc_err_text("PERMISSION_DENIED", e),
+        }
+        let max_bytes = MAX_REPLY_BYTES
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(resolved.clone(), std.sys.OpenHow.Read)
+        let fd = match fd_res {
+            .Ok(f) => f,
+            .Err(e) => return mc_err_text("IO_ERROR", "open: ${mc_io_text(e)}"),
+        }
+        let data = Vec.new<u8>()
+        let buf = std.bytes.Bytes.with_capacity(65536u64)
+        let go = true
+        while go {
+            buf.clear()
+            let r: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut buf)
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        break
+                    }
+                    let view = buf.view_of()
+                    let j: u64 = 0
+                    while j < view.len() {
+                        data.push(view[j])
+                        j = j + 1u64
+                    }
+                    if data.len() > max_bytes {
+                        go = false
+                    }
+                }
+                .Err(e) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    return mc_err_text("IO_ERROR", "read: ${mc_io_text(e)}")
+                }
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if data.len() > max_bytes {
+            return mc_err_text("REPLY_TOO_LARGE", "file exceeds MCP JSON-RPC reply frame budget")
+        }
+        return mc_ok_text(std.text.from_utf8_lossy(data))
+    }
+    let no_session = action == "sessions" || action == "gpu"
+    let cli = mc_push_runtime(Vec.new<str>(), runtime_dir, if no_session { .None } else { session })
+    if action == "status" {
+        cli.push("status")
+    } else if action == "sessions" {
+        cli.push("session.list")
+    } else if action == "gpu" {
+        cli.push("gpu")
+        cli.push("status")
+    } else if action == "jobs" {
+        cli.push("job.list")
+    } else if action == "wait" || action == "cancel" {
+        let jid = match mc_arg_str(args.clone(), "job_id") {
+            .Some(j) => j,
+            .None => return mc_err_text("VALIDATION_ERROR", "ba_status action '${action}' requires 'job_id'"),
+        }
+        cli.push(if action == "wait" { "job.wait" } else { "job.cancel" })
+        cli.push("--json")
+        let payload = mc_empty_obj()
+        ba_protocol.json_obj_set(mut payload, "job_id", .Str { value: jid.clone() })
+        if action == "wait" {
+            if ba_protocol.json_obj_get(args.clone(), "timeout_ms") is .Some(tv) {
+                if !tv.is_null() {
+                    ba_protocol.json_obj_set(mut payload, "timeout_ms", tv)
+                }
+            }
+        }
+        cli.push(ba_protocol.json_encode_sorted(payload))
+    } else {
+        return mc_err_text("VALIDATION_ERROR", "unknown ba_status action '${action}'")
+    }
+    match default_exec(cli, .None, root_opt) {
+        .Ok(o) => {
+            let stdout_trim = std.text.trim(o.stdout.clone())
+            let stderr_trim = std.text.trim(o.stderr.clone())
+            let text = if stdout_trim.len() > 0u64 { stdout_trim.clone() } else { stderr_trim.clone() }
+            let content = std.buf.new<std.json.Value>()
+            std.buf.push(mut content, mc_text_block(text))
+            let obj = std.json.object()
+            obj.push("content", .List { items: content })
+            obj.push("isError", .Bool { value: o.exit != 0 })
+            obj.finish()
+        }
+        .Err(e) => mc_err_text("EXEC_ERROR", e),
+    }
+}

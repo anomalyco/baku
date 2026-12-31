@@ -1,0 +1,1619 @@
+namespace ba_mcp
+
+// MCP tool definitions generated directly from ba-spec (crates/ba-mcp/src/tools.rs).
+// Every listed command becomes one MCP tool: title is the dotted registry name,
+// description is the registry summary verbatim, inputSchema/outputSchema are
+// compact projections of the registry schemas, and the full spec stays one call
+// away in ba_describe. The modern catalog adds per-call session routing.
+
+pub const MAX_TOOL_NAME_LEN: u64 = 128u64
+
+// Tool answered by the MCP server from the registry: a command's full spec.
+pub const DESCRIBE_TOOL: str = "ba_describe"
+// Server-answered tool that shows or switches the Baku session a connection drives.
+pub const SESSION_TOOL: str = "ba_session_use"
+// Envelope tool for unlisted via-exec commands.
+pub const EXEC_TOOL: str = "ba_exec"
+
+// Defaults longer than this (compact JSON) are left to ba_describe.
+priv const MAX_DEFAULT_BYTES: u64 = 24u64
+// A nested subschema at least this long (compact JSON) that repeats one already
+// emitted in the same tool collapses to its type.
+priv const MIN_DEDUP_BYTES: u64 = 100u64
+// Schema keywords copied as they are.
+priv const KEPT_KEYWORDS: [str; 10] = ["type", "enum", "const", "required", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minItems", "maxItems"]
+// The part of KEPT_KEYWORDS an outputSchema keeps.
+priv const SHAPE_KEYWORDS: [str; 4] = ["type", "enum", "const", "required"]
+// outputSchema nodes at this property depth (1 = top-level result key) collapse.
+priv const OUTPUT_MAX_DEPTH: u64 = 1u64
+priv const MAX_DEPTH: u64 = 18446744073709551615u64
+
+priv const SESSION_KEY: str = "session"
+priv const REQUEST_KEY: str = "request_key"
+priv const EXAMPLE_SESSION: str = "film7-shot04"
+
+@derive(Copy, Eq)
+pub enum ToolPolicy {
+    Local
+    CreateOrReplace
+    Existing
+    AnyLive
+}
+
+// Tools the MCP server answers itself, as dotted names.
+priv const LOCAL_TOOLS: [str; 7] = ["ba.describe", "ba.session.use", "session.list", "task", "put", "wait", "status"]
+
+// Commands that may create or replace a document.
+priv const SCHEMA_COMMANDS: [str; 2] = ["schema.search", "schema.describe"]
+priv const CREATING_COMMANDS: [str; 2] = ["session.open", "session.reset"]
+
+// Commands that need an existing session: exhaustive for the registry.
+priv const EXISTING_COMMANDS: [str; 32] = [
+    "session.ping",
+    "session.info",
+    "session.save",
+    "session.shutdown",
+    "scene.inspect",
+    "scene.object_inspect",
+    "scene.overlaps",
+    "scene.validate",
+    "camera.fit",
+    "camera.project",
+    "mesh.bmesh_ops",
+    "snapshot.save",
+    "snapshot.restore",
+    "snapshot.diff",
+    "program.run",
+    "render.frame",
+    "render.sequence",
+    "render.contact_sheet",
+    "bake.clear",
+    "bake.physics",
+    "asset.catalog",
+    "asset.library",
+    "asset.load",
+    "asset.import",
+    "asset.export",
+    "image.save",
+    "config.get",
+    "config.set",
+    "job.list",
+    "job.status",
+    "job.wait",
+    "job.cancel",
+]
+
+priv fn mt_arr_has(xs: [str; 10], s: str) -> bool {
+    let i: u64 = 0
+    while i < 10u64 {
+        if xs[i] == s {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn mt_arr2_has(xs: [str; 2], s: str) -> bool {
+    xs[0u64] == s || xs[1u64] == s
+}
+
+priv fn mt_arr4_has(xs: [str; 4], s: str) -> bool {
+    let i: u64 = 0
+    while i < 4u64 {
+        if xs[i] == s {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn mt_arr7_has(xs: [str; 7], s: str) -> bool {
+    let i: u64 = 0
+    while i < 7u64 {
+        if xs[i] == s {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn mt_arr32_has(xs: [str; 32], s: str) -> bool {
+    let i: u64 = 0
+    while i < 32u64 {
+        if xs[i] == s {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn policy(command: str) -> ToolPolicy {
+    let dotted = std.text.replace(command.clone(), "_", ".")
+    if mt_arr7_has(LOCAL_TOOLS, dotted.clone()) {
+        return .Local
+    }
+    if mt_arr2_has(SCHEMA_COMMANDS, dotted.clone()) {
+        return .AnyLive
+    }
+    if mt_arr2_has(CREATING_COMMANDS, dotted.clone()) {
+        return .CreateOrReplace
+    }
+    .Existing
+}
+
+pub fn classified(command: str) -> bool {
+    let dotted = std.text.replace(command.clone(), "_", ".")
+    if mt_arr7_has(LOCAL_TOOLS, dotted.clone()) || mt_arr2_has(SCHEMA_COMMANDS, dotted.clone()) || mt_arr2_has(CREATING_COMMANDS, dotted.clone()) {
+        return true
+    }
+    let i: u64 = 0
+    while i < 32u64 {
+        let name = EXISTING_COMMANDS[i]
+        if name == command || std.text.replace(name, ".", "_") == command {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub struct ToolEntry {
+    pub spec: ba_spec.CommandSpec
+    pub mcp_name: str
+}
+
+pub struct ToolIndex {
+    pub entries: Vec<ToolEntry>
+}
+
+priv fn mt_jget(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    ba_protocol.json_obj_get(v, k)
+}
+
+priv fn mt_jset(v: std.json.Value, k: str, val: std.json.Value) -> std.json.Value {
+    let out = v.clone()
+    ba_protocol.json_obj_set(mut out, k, val.clone())
+    out
+}
+
+priv fn mt_jremove(v: std.json.Value, k: str) -> std.json.Value {
+    let out = v.clone()
+    ba_protocol.json_obj_remove(mut out, k)
+    out
+}
+
+priv fn mt_empty_obj() -> std.json.Value {
+    let o = std.json.object()
+    o.finish()
+}
+
+priv fn mt_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for x in items {
+        std.buf.push(mut b, x.clone())
+    }
+    .List { items: b }
+}
+
+priv fn mt_str_list(items: Vec<str>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for x in items {
+        std.buf.push(mut b, .Str { value: x.clone() })
+    }
+    .List { items: b }
+}
+
+priv fn mt_obj_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let out = obj.clone()
+    ba_protocol.json_obj_set(mut out, key, val.clone())
+    out
+}
+
+priv fn mt_obj_remove(obj: std.json.Value, key: str) -> std.json.Value {
+    let out = obj.clone()
+    ba_protocol.json_obj_remove(mut out, key)
+    out
+}
+
+priv fn mt_sorted_keys(v: std.json.Value) -> Vec<str> {
+    let keys = ba_protocol.json_obj_keys(v)
+    keys.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    keys
+}
+
+priv fn mt_is_empty_object(v: std.json.Value) -> bool {
+    if v is .Object { keys, .. } {
+        return keys.len() == 0u64
+    }
+    false
+}
+
+priv fn mt_string_set(v: Option<std.json.Value>) -> std.BTreeSet<str> {
+    let set = std.BTreeSet.new<str>()
+    match v {
+        .Some(val) => {
+            if val is .List { items } {
+                let i: u64 = 0
+                while i < items.len() {
+                    if items[i].as_str() is .Some(s) {
+                        std.BTreeSet.insert(mut set, s.clone())
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    set
+}
+
+priv fn mt_set_intersect(a: std.BTreeSet<str>, b: std.BTreeSet<str>) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    let values = std.BTreeSet.to_vec_cloned(a)
+    let i: u64 = 0
+    while i < values.len() {
+        if std.BTreeSet.contains(b.clone(), values[i].clone()) {
+            std.BTreeSet.insert(mut out, values[i].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn validate_tool_name(name: str) -> Result<(), str> {
+    if name.len() == 0u64 || name.len() > MAX_TOOL_NAME_LEN {
+        return .Err("MCP tool name must be 1..=${MAX_TOOL_NAME_LEN} bytes, got ${name.len()}: '${name}'")
+    }
+    let bytes = std.bytes.of_str(name.clone())
+    let ok = true
+    for b in bytes {
+        let good = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+        if !good {
+            ok = false
+        }
+    }
+    if !ok {
+        return .Err("MCP tool name '${name}' contains characters outside [A-Za-z0-9_.-]")
+    }
+    .Ok(())
+}
+
+pub fn ToolIndex.from_specs(specs: Vec<ba_spec.CommandSpec>) -> Result<ToolIndex, str> {
+    let entries = Vec.with_capacity<ToolEntry>(specs.len())
+    for spec in specs {
+        let mcp_name = spec.mcp_tool_name()
+        match validate_tool_name(mcp_name.clone()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        let keys: [str; 2] = [SESSION_KEY, REQUEST_KEY]
+        let props = mt_jget(spec.params_schema.clone(), "properties") ?? std.json.Value.Null
+        for key in keys {
+            let present = false
+            match mt_jget(props.clone(), key) {
+                .Some(_) => { present = true }
+                .None => {}
+            }
+            if present {
+                return .Err("command '${spec.name}' already has a '${key}' parameter, which is reserved for session routing")
+            }
+        }
+        entries.push(ToolEntry { spec: spec.clone(), mcp_name: mcp_name })
+    }
+    entries.sort_by { a, b => std.text.cmp(a.mcp_name.clone(), b.mcp_name.clone()) }
+    let i: u64 = 1u64
+    while i < entries.len() {
+        if entries[i].mcp_name == entries[i - 1u64].mcp_name {
+            return .Err("duplicate MCP tool name '${entries[i].mcp_name}' (command '${entries[i].spec.name}')")
+        }
+        i = i + 1u64
+    }
+    .Ok(ToolIndex { entries: entries })
+}
+
+pub fn ToolIndex.from_registry(registry: ba_spec.SpecRegistry) -> Result<ToolIndex, str> {
+    ToolIndex.from_specs(registry.mcp_commands())
+}
+
+pub fn ToolIndex.addressed(index: ToolIndex, attach_only: bool) -> ToolIndex {
+    let entries = Vec.with_capacity<ToolEntry>(index.entries.len())
+    let i: u64 = 0
+    while i < index.entries.len() {
+        let entry = index.entries[i].clone()
+        let spec = entry.spec.clone()
+        address(mut spec, attach_only)
+        entries.push(ToolEntry { spec: spec, mcp_name: entry.mcp_name.clone() })
+        i = i + 1u64
+    }
+    ToolIndex { entries: entries }
+}
+
+pub fn ToolIndex.entries(index: ToolIndex) -> Vec<ToolEntry> {
+    index.entries.clone()
+}
+
+pub fn ToolIndex.len(index: ToolIndex) -> u64 {
+    index.entries.len()
+}
+
+pub fn ToolIndex.is_empty(index: ToolIndex) -> bool {
+    index.entries.len() == 0u64
+}
+
+pub fn ToolIndex.resolve(index: ToolIndex, name: str) -> Option<ToolEntry> {
+    let i: u64 = 0
+    while i < index.entries.len() {
+        if index.entries[i].mcp_name == name {
+            return .Some(index.entries[i].clone())
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0
+    while j < index.entries.len() {
+        if index.entries[j].spec.name == name {
+            return .Some(index.entries[j].clone())
+        }
+        j = j + 1u64
+    }
+    .None
+}
+
+pub fn ToolIndex.definitions(index: ToolIndex) -> Vec<std.json.Value> needs { ba_bridge.Bridge } {
+    let tools = Vec.with_capacity<std.json.Value>(index.entries.len() + 1u64)
+    let i: u64 = 0
+    while i < index.entries.len() {
+        tools.push(tool_definition(index.entries[i].clone()))
+        i = i + 1u64
+    }
+    tools.push(describe_tool_definition())
+    tools
+}
+
+pub fn ToolIndex.definitions_for(index: ToolIndex, guide_md: str) -> Vec<std.json.Value> {
+    let tools = Vec.with_capacity<std.json.Value>(index.entries.len() + 1u64)
+    let i: u64 = 0
+    while i < index.entries.len() {
+        tools.push(tool_definition(index.entries[i].clone()))
+        i = i + 1u64
+    }
+    tools.push(describe_tool_definition_for(guide_md))
+    tools
+}
+
+priv fn mt_add_property(schema: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if !schema.is_object() {
+        return schema.clone()
+    }
+    let combinators: [str; 2] = ["anyOf", "oneOf"]
+    let ci: u64 = 0
+    while ci < 2u64 {
+        let comb = combinators[ci]
+        let got_branches: Option<std.json.Value> = .None
+        if mt_jget(schema.clone(), comb) is .Some(v) {
+            if v.is_array() {
+                got_branches = .Some(v)
+            }
+        }
+        match got_branches {
+            .Some(branches) => {
+                if branches is .List { items } {
+                    let out_items = std.buf.new<std.json.Value>()
+                    let i: u64 = 0
+                    while i < items.len() {
+                        let updated = mt_add_property(items[i].clone(), key.clone(), value.clone())
+                        std.buf.push(mut out_items, updated)
+                        i = i + 1u64
+                    }
+                    return mt_obj_set(schema, comb, .List { items: out_items })
+                }
+            }
+            .None => {}
+        }
+        ci = ci + 1u64
+    }
+    let props = mt_jget(schema.clone(), "properties") ?? mt_empty_obj()
+    if !props.is_object() {
+        props = mt_empty_obj()
+    }
+    let props2 = mt_obj_set(props, key, value)
+    mt_obj_set(schema, "properties", props2)
+}
+
+priv fn mt_require_session(schema: std.json.Value) -> std.json.Value {
+    let req = mt_jget(schema.clone(), "required")
+    match req {
+        .Some(r) => {
+            if r is .List { items } {
+                let items2 = items.clone()
+                std.buf.push(mut items2, .Str { value: SESSION_KEY })
+                return mt_obj_set(schema, "required", .List { items: items2 })
+            }
+            let items = std.buf.new<std.json.Value>()
+            std.buf.push(mut items, .Str { value: SESSION_KEY })
+            return mt_obj_set(schema, "required", .List { items: items })
+        }
+        .None => {
+            let items = std.buf.new<std.json.Value>()
+            std.buf.push(mut items, .Str { value: SESSION_KEY })
+            mt_obj_set(schema, "required", .List { items: items })
+        }
+    }
+}
+
+priv fn mt_creation_summary(command: str, attach_only: bool) -> str {
+    let reset = command == "session.reset"
+    if !attach_only && !reset {
+        return "Open a .blend in a named or new session; replaces its scene. Returns session. → asset.load: add data-blocks."
+    }
+    if !attach_only && reset {
+        return "Start empty in a named or new session; replaces its scene. Set resolution, EEVEE samples and FPS. Returns session. → snapshot.restore: undo."
+    }
+    if attach_only && !reset {
+        return "Needs session; never creates one. Open that session's .blend, replacing its scene. Returns session."
+    }
+    "Needs session; never creates one. Replace that session's scene with an empty one. Returns session."
+}
+
+priv fn mt_replace_example(command: str) -> ba_spec.CommandExample {
+    if command == "session.reset" {
+        let p = std.json.object()
+        p.push("session", .Str { value: EXAMPLE_SESSION })
+        return ba_spec.CommandExample { params: p.finish(), note: "Replace ${EXAMPLE_SESSION}'s scene with an empty one." }
+    }
+    let p = std.json.object()
+    p.push("path", .Str { value: "/film/04.blend" })
+    p.push("session", .Str { value: EXAMPLE_SESSION })
+    ba_spec.CommandExample { params: p.finish(), note: "Replace ${EXAMPLE_SESSION}'s scene with that file." }
+}
+
+priv fn mt_request_key_schema() -> std.json.Value {
+    let o = std.json.object()
+    o.push("description", .Str { value: "Stable id for this logical call: a retry with the same key and arguments returns the first receipt (pending or done) instead of opening or resetting again." })
+    o.push("maxLength", std.json.Value.from_u64(ba_supervisor.MAX_KEY_BYTES))
+    o.push("minLength", std.json.Value.from_u64(1u64))
+    o.push("title", .Str { value: "Unique retry id (24 h)." })
+    o.push("type", .Str { value: "string" })
+    o.finish()
+}
+
+priv fn mt_pending_state_schema() -> std.json.Value {
+    let enum_items = std.buf.new<std.json.Value>()
+    std.buf.push(mut enum_items, .Str { value: "pending" })
+    std.buf.push(mut enum_items, .Str { value: "ready" })
+    let o = std.json.object()
+    o.push("description", .Str { value: "pending: the reset is recorded and starts on first use before expires_at; ready: applied in a live session." })
+    o.push("enum", .List { items: enum_items })
+    o.push("type", .Str { value: "string" })
+    o.finish()
+}
+
+priv fn mt_expires_schema() -> std.json.Value {
+    let o = std.json.object()
+    o.push("description", .Str { value: "Unix time after which a pending reset is discarded; create it again instead of retrying." })
+    o.push("type", .Str { value: "integer" })
+    o.finish()
+}
+
+pub fn address(mut spec: ba_spec.CommandSpec, attach_only: bool) {
+    let route = policy(spec.name.clone())
+    match route {
+        .Local => { return }
+        _ => {}
+    }
+    let creating = route is .CreateOrReplace
+    let text = match route {
+        .AnyLive => "Optional; defaults to any running worker.",
+        .CreateOrReplace => if attach_only { "Running session to replace." } else { "Name to create or replace." },
+        _ => "Existing id from session_open, session_reset or session_list.",
+    }
+    let session = std.json.object()
+    session.push("description", .Str { value: text.clone() })
+    session.push("maxLength", std.json.Value.from_u64(64u64))
+    session.push("minLength", std.json.Value.from_u64(1u64))
+    session.push("pattern", .Str { value: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" })
+    if route is .Existing {
+        // Existing tools omit title; required session shares one instruction.
+    } else {
+        session.push("title", .Str { value: text.clone() })
+    }
+    session.push("type", .Str { value: "string" })
+    spec.params_schema = mt_add_property(spec.params_schema.clone(), SESSION_KEY, session.finish())
+    if creating {
+        let rs = std.json.object()
+        rs.push("description", .Str { value: "Session this call ran in; pass it to later calls." })
+        rs.push("type", .Str { value: "string" })
+        spec.result_schema = mt_add_property(spec.result_schema.clone(), SESSION_KEY, rs.finish())
+        spec.result_schema = mt_require_session(spec.result_schema.clone())
+        spec.params_schema = mt_add_property(spec.params_schema.clone(), REQUEST_KEY, mt_request_key_schema())
+        spec.summary = mt_creation_summary(spec.name.clone(), attach_only)
+        if attach_only {
+            spec.params_schema = mt_require_session(spec.params_schema.clone())
+        } else {
+            spec.examples.push(mt_replace_example(spec.name.clone()))
+        }
+    } else if route is .Existing {
+        spec.params_schema = mt_require_session(spec.params_schema.clone())
+    }
+    if creating && !attach_only && spec.name == "session.reset" {
+        spec.result_schema = mt_add_property(spec.result_schema.clone(), "state", mt_pending_state_schema())
+        spec.result_schema = mt_add_property(spec.result_schema.clone(), "expires_at", mt_expires_schema())
+    }
+    if route is .Existing || (creating && attach_only) {
+        let exs = Vec.with_capacity<ba_spec.CommandExample>(spec.examples.len())
+        let idx: u64 = 0u64
+        while idx < spec.examples.len() {
+            let ex = spec.examples[idx].clone()
+            let params = ex.params.clone()
+            if !params.is_object() {
+                params = mt_empty_obj()
+            }
+            ba_protocol.json_obj_set(mut params, SESSION_KEY, .Str { value: EXAMPLE_SESSION })
+            exs.push(ba_spec.CommandExample { params: params, note: ex.note.clone() })
+            idx = idx + 1u64
+        }
+        spec.examples = exs
+    }
+}
+
+priv struct Projection {
+    priv checks: bool
+    priv required_depth: u64
+    priv dedup_depth: u64
+    priv max_depth: u64
+}
+
+priv fn mt_input_projection() -> Projection {
+    Projection { checks: true, required_depth: MAX_DEPTH, dedup_depth: 2u64, max_depth: MAX_DEPTH }
+}
+
+priv fn mt_output_projection() -> Projection {
+    Projection { checks: false, required_depth: 0u64, dedup_depth: 1u64, max_depth: OUTPUT_MAX_DEPTH }
+}
+
+priv fn mt_merge_root_alternatives(root: std.json.Value, widen: bool) -> std.json.Value {
+    let out = root.clone()
+    let combinators: [str; 2] = ["anyOf", "oneOf"]
+    for comb in combinators {
+        let branches: Option<std.json.Value> = .None
+        match mt_jget(out.clone(), comb) {
+            .Some(v) => if v.is_array() { branches = .Some(v) },
+            .None => {}
+        }
+        match branches {
+            .Some(branch_val) => {
+                ba_protocol.json_obj_remove(mut out, comb)
+                let existed_props = mt_jget(out.clone(), "properties")
+                ba_protocol.json_obj_remove(mut out, "properties")
+                let props = mt_empty_obj()
+                match existed_props {
+                    .Some(p) => if p.is_object() { props = p },
+                    .None => {}
+                }
+                let shared = std.BTreeSet.new<str>()
+                let have_shared = false
+                if branch_val is .List { items } {
+                    let bi: u64 = 0
+                    while bi < items.len() {
+                        let branch = items[bi].clone()
+                        let bprops_opt = mt_jget(branch.clone(), "properties")
+                        match bprops_opt {
+                            .Some(bprops) => {
+                                if bprops.is_object() {
+                                    let keys = mt_sorted_keys(bprops.clone())
+                                    let ki: u64 = 0
+                                    while ki < keys.len() {
+                                        let key = keys[ki].clone()
+                                        let value = mt_jget(bprops.clone(), key.clone()) ?? std.json.Value.Null
+                                        let prev_opt = mt_jget(props.clone(), key.clone())
+                                        match prev_opt {
+                                            .None => { props = mt_obj_set(props, key.clone(), value.clone()) }
+                                            .Some(prev) => {
+                                                if widen && !ba_spec.spec_j_eq(prev.clone(), value.clone()) {
+                                                    let any = std.json.object()
+                                                    any.push("anyOf", mt_list([prev.clone(), value.clone()]))
+                                                    let coll = collapsed(any.finish())
+                                                    props = mt_obj_set(props, key.clone(), coll)
+                                                }
+                                            }
+                                        }
+                                        ki = ki + 1u64
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        let req = mt_string_set(mt_jget(branch.clone(), "required"))
+                        if !have_shared {
+                            shared = req
+                            have_shared = true
+                        } else {
+                            shared = mt_set_intersect(shared, req)
+                        }
+                        bi = bi + 1u64
+                    }
+                }
+                out = mt_obj_set(out, "properties", props)
+                let required = mt_string_set(mt_jget(out.clone(), "required"))
+                let svals = std.BTreeSet.to_vec_cloned(shared)
+                let si: u64 = 0
+                while si < svals.len() {
+                    std.BTreeSet.insert(mut required, svals[si].clone())
+                    si = si + 1u64
+                }
+                if required.len() == 0u64 {
+                    ba_protocol.json_obj_remove(mut out, "required")
+                } else {
+                    let rvals = std.BTreeSet.to_vec_cloned(required)
+                    let items2 = std.buf.new<std.json.Value>()
+                    for rv in rvals {
+                        std.buf.push(mut items2, .Str { value: rv.clone() })
+                    }
+                    out = mt_obj_set(out, "required", .List { items: items2 })
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn mt_kept(s: str) -> bool {
+    mt_arr_has(KEPT_KEYWORDS, s)
+}
+
+priv fn mt_shape(s: str) -> bool {
+    mt_arr4_has(SHAPE_KEYWORDS, s)
+}
+
+priv fn collapsed(node: std.json.Value) -> std.json.Value {
+    let types = json_types(node)
+    if types.len() == 0u64 {
+        return mt_empty_obj()
+    }
+    if types.len() == 1u64 {
+        let o = std.json.object()
+        o.push("type", .Str { value: types[0].clone() })
+        return o.finish()
+    }
+    let o = std.json.object()
+    o.push("type", mt_str_list(types))
+    o.finish()
+}
+
+pub fn json_types(node: std.json.Value) -> Vec<str> {
+    let types = Vec.new<str>()
+    let type_val_opt = mt_jget(node.clone(), "type")
+    let handled = false
+    match type_val_opt {
+        .Some(tv) => {
+            if tv.is_str() {
+                let name = tv.as_str() ?? ""
+                if !types.contains(name.clone()) {
+                    types.push(name)
+                }
+                handled = true
+            } else if tv.is_array() {
+                if tv is .List { items } {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        if items[i].as_str() is .Some(name) {
+                            if !types.contains(name.clone()) {
+                                types.push(name)
+                            }
+                        }
+                        i = i + 1u64
+                    }
+                }
+                handled = true
+            }
+        }
+        .None => {}
+    }
+    if !handled {
+        let combinators: [str; 2] = ["anyOf", "oneOf"]
+        for comb in combinators {
+            match mt_jget(node.clone(), comb) {
+                .Some(branches) => {
+                    if branches is .List { items } {
+                        let i: u64 = 0
+                        while i < items.len() {
+                            let sub = json_types(items[i].clone())
+                            for name in sub {
+                                if !types.contains(name.clone()) {
+                                    types.push(name.clone())
+                                }
+                            }
+                            i = i + 1u64
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        match mt_jget(node.clone(), "enum") {
+            .Some(enum_val) => {
+                if enum_val is .List { items } {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        let value = items[i].clone()
+                        let name: str = if value.is_null() {
+                            "null"
+                        } else if value.is_bool() {
+                            "boolean"
+                        } else if value.is_number() {
+                            if ba_spec.spec_j_is_int_number(value.clone()) { "integer" } else { "number" }
+                        } else if value.is_str() {
+                            "string"
+                        } else if value.is_array() {
+                            "array"
+                        } else {
+                            "object"
+                        }
+                        if !types.contains(name) {
+                            types.push(name)
+                        }
+                        i = i + 1u64
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    types
+}
+
+priv fn mt_slim(node: std.json.Value, depth: u64, mut seen: std.BTreeSet<str>, proj: Projection) -> std.json.Value {
+    if !node.is_object() {
+        return node.clone()
+    }
+    if depth >= proj.max_depth {
+        return collapsed(node)
+    }
+    if depth >= proj.dedup_depth {
+        let sub_proj = Projection { checks: proj.checks, required_depth: proj.required_depth, dedup_depth: MAX_DEPTH, max_depth: proj.max_depth }
+        let empty_seen = std.BTreeSet.new<str>()
+        let target_depth = if depth > proj.dedup_depth { depth } else { proj.dedup_depth }
+        let projected = mt_slim(node.clone(), target_depth, mut empty_seen, sub_proj)
+        let key = ba_protocol.json_encode_sorted(projected)
+        if key.len() >= MIN_DEDUP_BYTES {
+            let inserted = std.BTreeSet.insert(mut seen, key)
+            if !inserted {
+                return collapsed(node)
+            }
+        }
+    }
+    let keys = mt_sorted_keys(node.clone())
+    let out = mt_empty_obj()
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let key = keys[ki].clone()
+        let value = mt_jget(node.clone(), key.clone()) ?? std.json.Value.Null
+        if key == "title" && depth == 1u64 && proj.checks {
+            out = mt_obj_set(out, "description", value.clone())
+        } else if key == "default" {
+            let is_false = false
+            if value is .Bool { value: b } { is_false = !b }
+            if !is_false {
+                let encoded = ba_protocol.json_encode_sorted(value.clone())
+                if encoded.len() <= MAX_DEFAULT_BYTES {
+                    out = mt_obj_set(out, "default", value.clone())
+                }
+            }
+        } else if key == "properties" {
+            let props = mt_empty_obj()
+            if value.is_object() {
+                let pkeys = mt_sorted_keys(value.clone())
+                let pi: u64 = 0
+                while pi < pkeys.len() {
+                    let pname = pkeys[pi].clone()
+                    let pval = mt_jget(value.clone(), pname.clone()) ?? std.json.Value.Null
+                    let slim_val = mt_slim(pval, depth + 1u64, mut seen, proj)
+                    props = mt_obj_set(props, pname, slim_val)
+                    pi = pi + 1u64
+                }
+            }
+            out = mt_obj_set(out, "properties", props)
+        } else if key == "items" && value.is_array() {
+            let any = std.json.object()
+            any.push("anyOf", value.clone())
+            out = mt_obj_set(out, "items", collapsed(any.finish()))
+        } else if key == "additionalProperties" && mt_is_empty_object(value.clone()) {
+            // An empty schema allows anything, as an absent keyword does.
+        } else if (key == "items" || key == "additionalProperties") && value.is_object() {
+            let slim_val = mt_slim(value.clone(), depth, mut seen, proj)
+            out = mt_obj_set(out, key.clone(), slim_val)
+        } else if key == "anyOf" || key == "oneOf" {
+            let branches = std.buf.new<std.json.Value>()
+            if value is .List { items } {
+                let i: u64 = 0
+                while i < items.len() {
+                    let slim_val = mt_slim(items[i].clone(), depth, mut seen, proj)
+                    std.buf.push(mut branches, slim_val)
+                    i = i + 1u64
+                }
+            }
+            out = mt_obj_set(out, "anyOf", .List { items: branches })
+        } else if key == "required" && depth > proj.required_depth {
+            // dropped
+        } else if mt_kept(key.clone()) && (proj.checks || mt_shape(key.clone())) {
+            out = mt_obj_set(out, key.clone(), value.clone())
+        }
+        ki = ki + 1u64
+    }
+    out
+}
+
+pub fn input_schema(spec: ba_spec.CommandSpec) -> std.json.Value {
+    let root = if spec.params_schema.is_object() {
+        spec.params_schema.clone()
+    } else {
+        mt_empty_obj()
+    }
+    root = mt_merge_root_alternatives(root, false)
+    let props_opt = mt_jget(root.clone(), "properties")
+    match props_opt {
+        .Some(p) => {
+            if p.is_object() {
+                let props = p.clone()
+                let name = spec.name.clone()
+                if name == "bake.physics" || name == "bake.clear" {
+                    match mt_jget(props.clone(), "kind") {
+                        .Some(kind) => {
+                            if kind.is_object() {
+                                match mt_jget(kind.clone(), "enum") {
+                                    .Some(en) => {
+                                        if en is .List { items } {
+                                            let kept = std.buf.new<std.json.Value>()
+                                            let i: u64 = 0
+                                            while i < items.len() {
+                                                let keep = match items[i].as_str() {
+                                                    .Some(s) => s != "RIGID_BODY" && s != "SOFT_BODY",
+                                                    .None => true,
+                                                }
+                                                if keep {
+                                                    std.buf.push(mut kept, items[i].clone())
+                                                }
+                                                i = i + 1u64
+                                            }
+                                            let kind2 = mt_obj_set(kind.clone(), "enum", .List { items: kept })
+                                            props = mt_obj_set(props, "kind", kind2)
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    match mt_jget(props.clone(), "solver") {
+                        .Some(solver) => {
+                            if solver.is_object() {
+                                let e = std.buf.new<std.json.Value>()
+                                std.buf.push(mut e, .Str { value: "MANTAFLOW" })
+                                std.buf.push(mut e, .Str { value: "GPU" })
+                                let solver2 = mt_obj_set(solver, "enum", .List { items: e })
+                                props = mt_obj_set(props, "solver", solver2)
+                            }
+                        }
+                        .None => {}
+                    }
+                    ba_protocol.json_obj_remove(mut props, "rigid_preset")
+                    ba_protocol.json_obj_remove(mut props, "gpu_cloth")
+                    ba_protocol.json_obj_remove(mut props, "gpu_softbody")
+                }
+                let advanced: Vec<str> = Vec.new<str>()
+                if name == "scene.validate" {
+                    advanced.push("profile")
+                    advanced.push("suppress")
+                } else if name == "image.save" {
+                    advanced.push("raw")
+                    advanced.push("bit_depth")
+                } else if name == "render.frame" {
+                    advanced.push("view")
+                    advanced.push("strict_warnings")
+                    advanced.push("bloom")
+                    advanced.push("isolate")
+                    advanced.push("auto_bake")
+                    advanced.push("denoise")
+                } else if name == "render.contact_sheet" {
+                    advanced.push("views")
+                    advanced.push("targets")
+                    advanced.push("stats_overlay")
+                    advanced.push("isolate")
+                    advanced.push("auto_bake")
+                } else if name == "render.sequence" {
+                    advanced.push("strict_warnings")
+                    advanced.push("farm_calibration")
+                    advanced.push("worker")
+                    advanced.push("bloom")
+                    advanced.push("auto_bake")
+                    advanced.push("denoise")
+                } else if name == "session.open" {
+                    advanced.push("read_only")
+                }
+                for key in advanced {
+                    ba_protocol.json_obj_remove(mut props, key.clone())
+                }
+                for key in ba_spec.job_option_keys() {
+                    ba_protocol.json_obj_remove(mut props, key.clone())
+                }
+                root = mt_obj_set(root, "properties", props)
+            }
+        }
+        .None => {}
+    }
+    let in_seen = std.BTreeSet.new<str>()
+    let schema = mt_slim(root, 0u64, mut in_seen, mt_input_projection())
+    schema = mt_obj_set(schema, "type", .Str { value: "object" })
+    let props_ok = false
+    match mt_jget(schema.clone(), "properties") {
+        .Some(p) => if p.is_object() { props_ok = true },
+        .None => {}
+    }
+    if !props_ok {
+        schema = mt_obj_set(schema, "properties", mt_empty_obj())
+    }
+    if ba_spec.accepts_job_options(spec.name.clone()) && ba_spec.long_running_commands().contains(spec.name.clone()) {
+        let props = mt_jget(schema.clone(), "properties") ?? mt_empty_obj()
+        let bg = std.json.object()
+        bg.push("type", .Str { value: "boolean" })
+        props = mt_obj_set(props, "background", bg.finish())
+        let jn = std.json.object()
+        jn.push("type", .Str { value: "string" })
+        props = mt_obj_set(props, "job_name", jn.finish())
+        schema = mt_obj_set(schema, "properties", props)
+    }
+    schema
+}
+
+priv fn mt_job_accepted_schema() -> std.json.Value {
+    let bg = std.json.object()
+    bg.push("const", .Bool { value: true })
+    let jid = std.json.object()
+    jid.push("type", .Str { value: "string" })
+    let props = std.json.object()
+    props.push("background", bg.finish())
+    props.push("job_id", jid.finish())
+    let required = std.buf.new<std.json.Value>()
+    std.buf.push(mut required, .Str { value: "background" })
+    std.buf.push(mut required, .Str { value: "job_id" })
+    let o = std.json.object()
+    o.push("properties", props.finish())
+    o.push("required", .List { items: required })
+    o.push("type", .Str { value: "object" })
+    o.finish()
+}
+
+pub fn output_schema(spec: ba_spec.CommandSpec) -> std.json.Value {
+    let root = if spec.result_schema.is_object() {
+        spec.result_schema.clone()
+    } else {
+        mt_empty_obj()
+    }
+    root = mt_merge_root_alternatives(root, true)
+    match mt_jget(root.clone(), "properties") {
+        .Some(p) => {
+            if p.is_object() {
+                let props = p.clone()
+                let name = spec.name.clone()
+                if name == "scene.validate" {
+                    ba_protocol.json_obj_remove(mut props, "suppressed_count")
+                    ba_protocol.json_obj_remove(mut props, "suppressed_codes")
+                }
+                if name == "bake.physics" {
+                    ba_protocol.json_obj_remove(mut props, "gpu_cloth")
+                    ba_protocol.json_obj_remove(mut props, "gpu_softbody")
+                    ba_protocol.json_obj_remove(mut props, "solver_used")
+                    ba_protocol.json_obj_remove(mut props, "fallback_reason")
+                }
+                let always: [str; 9] = ["kernel_compile_ms", "queue_wait_ms", "eval_ms", "exec_ms", "device_fallback_reason", "degraded_warnings", "farm_ineligibility", "frame_reuse", "edit_take"]
+                let ai: u64 = 0
+                while ai < 9u64 {
+                    ba_protocol.json_obj_remove(mut props, always[ai].clone())
+                    ai = ai + 1u64
+                }
+                if name == "session.open" || name == "session.save" || name == "render.frame" || name == "render.sequence" || name == "render.contact_sheet" {
+                    let drop_keys: [str; 9] = ["canonical_path", "blake3", "shot", "resolved_shot", "stale_scene", "source_warnings", "stale_dependencies", "auto_bake_skipped", "auto_baked"]
+                    for key in drop_keys {
+                        ba_protocol.json_obj_remove(mut props, key.clone())
+                    }
+                }
+                if name == "render.frame" {
+                    let drop_keys: [str; 8] = ["auto_camera", "fallback_engine", "canvas", "border", "render_window", "dataWindow", "displayWindow", "sha256"]
+                    for key in drop_keys {
+                        ba_protocol.json_obj_remove(mut props, key.clone())
+                    }
+                }
+                if name == "bake.physics" {
+                    let drop_keys: [str; 3] = ["rigid_preset", "gpu_wait_ms", "gpu_slot"]
+                    for key in drop_keys {
+                        ba_protocol.json_obj_remove(mut props, key.clone())
+                    }
+                }
+                root = mt_obj_set(root, "properties", props)
+            }
+        }
+        .None => {}
+    }
+    let out_seen = std.BTreeSet.new<str>()
+    let schema = mt_slim(root, 0u64, mut out_seen, mt_output_projection())
+    schema = mt_obj_set(schema, "type", .Str { value: "object" })
+    let names_session = false
+    let ps_props = mt_jget(spec.params_schema.clone(), "properties") ?? std.json.Value.Null
+    if mt_jget(ps_props, SESSION_KEY) is .Some(sess_prop) {
+        if sess_prop.is_object() {
+            if policy(spec.name.clone()) is .CreateOrReplace || ba_spec.long_running_commands().contains(spec.name.clone()) {
+                names_session = true
+            }
+        }
+    }
+    let branches = Vec.new<std.json.Value>()
+    branches.push(schema.clone())
+    if ba_spec.accepts_job_options(spec.name.clone()) {
+        let job = mt_job_accepted_schema()
+        if names_session {
+            let props = mt_jget(job.clone(), "properties") ?? mt_empty_obj()
+            let sess_schema = std.json.object()
+            sess_schema.push("type", .Str { value: "string" })
+            props = mt_obj_set(props, SESSION_KEY, sess_schema.finish())
+            job = mt_obj_set(job, "properties", props)
+            job = mt_require_session(job)
+        }
+        branches.push(job)
+    }
+    if branches.len() == 1u64 {
+        return branches[0].clone()
+    }
+    let o = std.json.object()
+    o.push("anyOf", mt_list(branches))
+    o.push("type", .Str { value: "object" })
+    o.finish()
+}
+
+pub fn tool_definition(entry: ToolEntry) -> std.json.Value {
+    let annotations = std.json.object()
+    annotations.push("openWorldHint", .Bool { value: false })
+    annotations.push("readOnlyHint", .Bool { value: !entry.spec.mutating })
+    let o = std.json.object()
+    o.push("annotations", annotations.finish())
+    o.push("description", .Str { value: entry.spec.summary.clone() })
+    o.push("inputSchema", input_schema(entry.spec.clone()))
+    o.push("name", .Str { value: entry.mcp_name.clone() })
+    o.push("outputSchema", output_schema(entry.spec.clone()))
+    o.push("title", .Str { value: entry.spec.name.clone() })
+    o.finish()
+}
+
+pub struct GuideSection {
+    pub name: str
+    pub guide: str
+}
+
+pub fn guide_md() -> str needs { ba_bridge.Bridge } {
+    ba_bridge.rt_static_str(1u8)
+}
+
+pub fn guide_sections(guide_md: str) -> Vec<GuideSection> {
+    let out = Vec.new<GuideSection>()
+    let core = ba_spec.guide_core(guide_md)
+    let trimmed = std.text.trim(core)
+    let blocks = std.text.split(trimmed, "\n\n")
+    for block in blocks {
+        let nl_opt = mr_text_find_in(block.clone(), "\n")
+        match nl_opt {
+            .Some(pos) => {
+                let heading = block[0u64..pos].clone()
+                let name = match mr_text_find_in(heading.clone(), " (") {
+                    .Some(at) => heading[0u64..at].clone(),
+                    .None => heading,
+                }
+                out.push(GuideSection { name: name, guide: block.clone() })
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn mr_text_find_in(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.find(s, needle)?) } catch { _ => .None }
+}
+
+pub fn guide_topic_names(guide_md: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for sec in guide_sections(guide_md) {
+        out.push(sec.name.clone())
+    }
+    out
+}
+
+pub fn guide_topic(guide_md: str, topic: str) -> Option<str> {
+    for sec in guide_sections(guide_md) {
+        if sec.name == topic {
+            return .Some(sec.guide.clone())
+        }
+    }
+    .None
+}
+
+pub fn describe_tool_definition() -> std.json.Value needs { ba_bridge.Bridge } {
+    describe_tool_definition_for(guide_md())
+}
+
+pub fn describe_tool_definition_for(guide_md: str) -> std.json.Value {
+    let topics = guide_topic_names(guide_md)
+    let topic_enum = mt_str_list(topics)
+    let command_schema = std.json.object()
+    command_schema.push("type", .Str { value: "string" })
+    let full_schema = std.json.object()
+    full_schema.push("type", .Str { value: "boolean" })
+    let topic_schema = std.json.object()
+    topic_schema.push("enum", topic_enum)
+    topic_schema.push("type", .Str { value: "string" })
+    let props = std.json.object()
+    props.push("command", command_schema.finish())
+    props.push("full", full_schema.finish())
+    props.push("topic", topic_schema.finish())
+    let input_schema_val = std.json.object()
+    input_schema_val.push("properties", props.finish())
+    input_schema_val.push("type", .Str { value: "object" })
+    let annotations = std.json.object()
+    annotations.push("openWorldHint", .Bool { value: false })
+    annotations.push("readOnlyHint", .Bool { value: true })
+    let o = std.json.object()
+    o.push("annotations", annotations.finish())
+    o.push("description", .Str { value: "Signatures/examples, schemas (full), guides (topic)." })
+    o.push("inputSchema", input_schema_val.finish())
+    o.push("name", .Str { value: DESCRIBE_TOOL.clone() })
+    o.push("outputSchema", describe_output_schema())
+    o.push("title", .Str { value: "ba describe" })
+    o.finish()
+}
+
+pub fn session_tool_definition() -> std.json.Value {
+    let name_schema = std.json.object()
+    name_schema.push("type", .Str { value: "string" })
+    let props = std.json.object()
+    props.push("name", name_schema.finish())
+    let input_schema_val = std.json.object()
+    input_schema_val.push("properties", props.finish())
+    input_schema_val.push("type", .Str { value: "object" })
+    let str_schema = std.json.object()
+    str_schema.push("type", .Str { value: "string" })
+    let out_props = std.json.object()
+    out_props.push("previous", str_schema.finish())
+    let sess_schema = std.json.object()
+    sess_schema.push("type", .Str { value: "string" })
+    out_props.push("session", sess_schema.finish())
+    let required = std.buf.new<std.json.Value>()
+    std.buf.push(mut required, .Str { value: "session" })
+    let output_schema_val = std.json.object()
+    output_schema_val.push("properties", out_props.finish())
+    output_schema_val.push("required", .List { items: required })
+    output_schema_val.push("type", .Str { value: "object" })
+    let annotations = std.json.object()
+    annotations.push("openWorldHint", .Bool { value: false })
+    annotations.push("readOnlyHint", .Bool { value: false })
+    let o = std.json.object()
+    o.push("annotations", annotations.finish())
+    o.push("description", .Str { value: "Show the current session or switch to name (started on first use). Switch back for job_wait." })
+    o.push("inputSchema", input_schema_val.finish())
+    o.push("name", .Str { value: SESSION_TOOL.clone() })
+    o.push("outputSchema", output_schema_val.finish())
+    o.push("title", .Str { value: "ba session use" })
+    o.finish()
+}
+
+// The task system's tools (config tasks), answered by the MCP server itself.
+pub const TASK_TOOLS: [str; 4] = ["task", "put", "wait", "status"]
+
+pub fn task_tool_names() -> Vec<str> {
+    let out = Vec.with_capacity<str>(4u64)
+    let i: u64 = 0
+    while i < 4u64 {
+        out.push(TASK_TOOLS[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn task_tool_definitions() -> Vec<std.json.Value> {
+    let role = std.json.object()
+    role.push("type", .Str { value: "string" })
+    let role_v = role.finish()
+    let strings_items = std.json.object()
+    strings_items.push("type", .Str { value: "string" })
+    let strings = std.json.object()
+    strings.push("items", strings_items.finish())
+    strings.push("type", .Str { value: "array" })
+    let strings_v = strings.finish()
+    let write = std.json.object()
+    write.push("openWorldHint", .Bool { value: false })
+    write.push("readOnlyHint", .Bool { value: false })
+    let write_v = write.finish()
+    let read = std.json.object()
+    read.push("openWorldHint", .Bool { value: false })
+    read.push("readOnlyHint", .Bool { value: true })
+    let read_v = read.finish()
+    let out = Vec.with_capacity<std.json.Value>(4u64)
+
+    // task
+    let op_items = std.buf.new<std.json.Value>()
+    std.buf.push(mut op_items, .Str { value: "add" })
+    std.buf.push(mut op_items, .Str { value: "set" })
+    std.buf.push(mut op_items, .Str { value: "note" })
+    let op_schema = std.json.object()
+    op_schema.push("enum", .List { items: op_items })
+    let as_schema = std.json.object()
+    as_schema.push("description", .Str { value: "Your role, any name." })
+    as_schema.push("type", .Str { value: "string" })
+    let id_schema = std.json.object()
+    id_schema.push("type", .Str { value: "string" })
+    let title_schema = std.json.object()
+    title_schema.push("type", .Str { value: "string" })
+    let origin_schema = std.json.object()
+    origin_schema.push("type", .Str { value: "string" })
+    let parent_schema = std.json.object()
+    parent_schema.push("type", .Str { value: "string" })
+    let to_schema = std.json.object()
+    to_schema.push("type", .Str { value: "string" })
+    let state_items = std.buf.new<std.json.Value>()
+    let states: [str; 6] = ["open", "doing", "blocked", "review", "done", "cancelled"]
+    for st in states {
+        std.buf.push(mut state_items, .Str { value: st.clone() })
+    }
+    let state_schema = std.json.object()
+    state_schema.push("enum", .List { items: state_items })
+    let text_schema = std.json.object()
+    text_schema.push("type", .Str { value: "string" })
+    let tprops = std.json.object()
+    tprops.push("as", as_schema.finish())
+    tprops.push("id", id_schema.finish())
+    tprops.push("needs", strings_v.clone())
+    tprops.push("op", op_schema.finish())
+    tprops.push("origin", origin_schema.finish())
+    tprops.push("parent", parent_schema.finish())
+    tprops.push("state", state_schema.finish())
+    tprops.push("text", text_schema.finish())
+    tprops.push("title", title_schema.finish())
+    tprops.push("to", to_schema.finish())
+    let treq = std.buf.new<std.json.Value>()
+    std.buf.push(mut treq, .Str { value: "op" })
+    std.buf.push(mut treq, .Str { value: "as" })
+    let tinput = std.json.object()
+    tinput.push("properties", tprops.finish())
+    tinput.push("required", .List { items: treq })
+    tinput.push("type", .Str { value: "object" })
+    let tdef = std.json.object()
+    tdef.push("annotations", write_v.clone())
+    tdef.push("description", .Str { value: "Tasks shared by agents. add: origin is the user's words verbatim, never changed. set: to, state, needs. note: wakes the assignee." })
+    tdef.push("inputSchema", tinput.finish())
+    tdef.push("name", .Str { value: "task" })
+    tdef.push("title", .Str { value: "ba task" })
+    out.push(tdef.finish())
+
+    // put
+    let p_name = std.json.object()
+    p_name.push("type", .Str { value: "string" })
+    let p_path = std.json.object()
+    p_path.push("type", .Str { value: "string" })
+    let p_task = std.json.object()
+    p_task.push("type", .Str { value: "string" })
+    let p_producer = std.json.object()
+    p_producer.push("description", .Str { value: "Live session id, required with recipe in pooled mode; legacy uses the selected session." })
+    p_producer.push("type", .Str { value: "string" })
+    let p_recipe = std.json.object()
+    p_recipe.push("description", .Str { value: "Include producer options. Declare inputs in from; keep the session and files fixed through record." })
+    p_recipe.push("type", .Str { value: "string" })
+    let p_record = std.json.object()
+    p_record.push("description", .Str { value: "Key from the miss; reject changed inputs." })
+    p_record.push("type", .Str { value: "string" })
+    let pprops = std.json.object()
+    pprops.push("as", role_v.clone())
+    pprops.push("from", strings_v.clone())
+    pprops.push("name", p_name.finish())
+    pprops.push("path", p_path.finish())
+    pprops.push("producer", p_producer.finish())
+    pprops.push("recipe", p_recipe.finish())
+    pprops.push("record", p_record.finish())
+    pprops.push("task", p_task.finish())
+    let preq = std.buf.new<std.json.Value>()
+    std.buf.push(mut preq, .Str { value: "name" })
+    std.buf.push(mut preq, .Str { value: "path" })
+    std.buf.push(mut preq, .Str { value: "as" })
+    let pinput = std.json.object()
+    pinput.push("properties", pprops.finish())
+    pinput.push("required", .List { items: preq })
+    pinput.push("type", .Str { value: "object" })
+    let pdef = std.json.object()
+    pdef.push("annotations", write_v.clone())
+    pdef.push("description", .Str { value: "Publish a file or folder from named inputs. For reproducible files, pass recipe with a new path to reuse matching output. On hit:false, build the file and repeat with the returned record key." })
+    pdef.push("inputSchema", pinput.finish())
+    pdef.push("name", .Str { value: "put" })
+    pdef.push("title", .Str { value: "ba put" })
+    out.push(pdef.finish())
+
+    // wait
+    let w_job = std.json.object()
+    w_job.push("description", .Str { value: "session:job_id" })
+    w_job.push("type", .Str { value: "string" })
+    let w_timeout = std.json.object()
+    w_timeout.push("type", .Str { value: "integer" })
+    let wprops = std.json.object()
+    wprops.push("as", role_v.clone())
+    wprops.push("job", w_job.finish())
+    wprops.push("timeout_ms", w_timeout.finish())
+    let wreq = std.buf.new<std.json.Value>()
+    std.buf.push(mut wreq, .Str { value: "as" })
+    let winput = std.json.object()
+    winput.push("properties", wprops.finish())
+    winput.push("required", .List { items: wreq })
+    winput.push("type", .Str { value: "object" })
+    let wdef = std.json.object()
+    wdef.push("annotations", read_v.clone())
+    wdef.push("description", .Str { value: "Blocks until you are needed: work assigned to you, another's note on your task, its needs all done, the job ended, or a task you created done, blocked or review. Returns events and task cards. Never poll; job_wait is one job." })
+    wdef.push("inputSchema", winput.finish())
+    wdef.push("name", .Str { value: "wait" })
+    wdef.push("title", .Str { value: "ba wait" })
+    out.push(wdef.finish())
+
+    // status
+    let sinput = std.json.object()
+    sinput.push("properties", mt_empty_obj())
+    sinput.push("type", .Str { value: "object" })
+    let sdef = std.json.object()
+    sdef.push("annotations", read_v.clone())
+    sdef.push("description", .Str { value: "All agents' open tasks, running jobs, latest artifacts (STALE marked), GPU queue. job_status is one job." })
+    sdef.push("inputSchema", sinput.finish())
+    sdef.push("name", .Str { value: "status" })
+    sdef.push("title", .Str { value: "ba status" })
+    out.push(sdef.finish())
+
+    out
+}
+
+pub fn describe_output_schema() -> std.json.Value {
+    let props = std.json.object()
+    let name_s = std.json.object()
+    name_s.push("type", .Str { value: "string" })
+    let mcp_s = std.json.object()
+    mcp_s.push("type", .Str { value: "string" })
+    let sig_s = std.json.object()
+    sig_s.push("type", .Str { value: "string" })
+    let summary_s = std.json.object()
+    summary_s.push("type", .Str { value: "string" })
+    let example_s = std.json.object()
+    example_s.push("type", .Str { value: "object" })
+    let more_types = std.buf.new<std.json.Value>()
+    std.buf.push(mut more_types, .Str { value: "string" })
+    std.buf.push(mut more_types, .Str { value: "boolean" })
+    let more_s = std.json.object()
+    more_s.push("type", .List { items: more_types })
+    let desc_s = std.json.object()
+    desc_s.push("type", .Str { value: "string" })
+    let params_s = std.json.object()
+    params_s.push("type", .Str { value: "object" })
+    let result_s = std.json.object()
+    result_s.push("type", .Str { value: "object" })
+    let examples_s = std.json.object()
+    examples_s.push("type", .Str { value: "array" })
+    let mutating_s = std.json.object()
+    mutating_s.push("type", .Str { value: "boolean" })
+    let topic_s = std.json.object()
+    topic_s.push("type", .Str { value: "string" })
+    let guide_s = std.json.object()
+    guide_s.push("type", .Str { value: "string" })
+    props.push("name", name_s.finish())
+    props.push("mcp_name", mcp_s.finish())
+    props.push("signature", sig_s.finish())
+    props.push("summary", summary_s.finish())
+    props.push("example", example_s.finish())
+    props.push("more", more_s.finish())
+    props.push("description", desc_s.finish())
+    props.push("params_schema", params_s.finish())
+    props.push("result_schema", result_s.finish())
+    props.push("examples", examples_s.finish())
+    props.push("mutating", mutating_s.finish())
+    props.push("topic", topic_s.finish())
+    props.push("guide", guide_s.finish())
+    let o = std.json.object()
+    o.push("properties", props.finish())
+    o.push("type", .Str { value: "object" })
+    o.finish()
+}
+
+pub fn describe_value(spec: ba_spec.CommandSpec) -> std.json.Value {
+    let value = spec.to_json_value()
+    if value.is_object() {
+        ba_protocol.json_obj_set(mut value, "mcp_name", .Str { value: spec.mcp_tool_name() })
+    }
+    value
+}
+
+pub fn describe_definition(tool: std.json.Value, examples: std.json.Value) -> std.json.Value {
+    let name = mt_jget(tool.clone(), "name") ?? .Str { value: "" }
+    let description = mt_jget(tool.clone(), "description") ?? .Str { value: "" }
+    let input_schema_val = mt_jget(tool.clone(), "inputSchema") ?? mt_empty_obj()
+    let result_schema_val = match mt_jget(tool.clone(), "outputSchema") {
+        .Some(v) => v,
+        .None => {
+            let o = std.json.object()
+            o.push("type", .Str { value: "object" })
+            o.finish()
+        }
+    }
+    let mutating = false
+    let ann = mt_jget(tool.clone(), "annotations") ?? std.json.Value.Null
+    if mt_jget(ann, "readOnlyHint") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            mutating = !b
+        }
+    }
+    let o = std.json.object()
+    o.push("answered_by", .Str { value: "mcp_server" })
+    o.push("description", description.clone())
+    o.push("examples", examples)
+    o.push("mcp_name", name.clone())
+    o.push("mutating", .Bool { value: mutating })
+    o.push("name", name)
+    o.push("params_schema", input_schema_val)
+    o.push("result_schema", result_schema_val)
+    o.push("summary", description)
+    o.finish()
+}
+
+pub fn server_tool_describe(name: str, modern: bool) -> Option<std.json.Value> needs { ba_bridge.Bridge } {
+    if name == DESCRIBE_TOOL {
+        let examples = std.buf.new<std.json.Value>()
+        let e1 = std.json.object()
+        let p1 = std.json.object()
+        p1.push("command", .Str { value: "camera.fit" })
+        e1.push("note", .Str { value: "Signature and an example of camera.fit." })
+        e1.push("params", p1.finish())
+        std.buf.push(mut examples, e1.finish())
+        let e2 = std.json.object()
+        let p2 = std.json.object()
+        p2.push("command", .Str { value: "camera.fit" })
+        p2.push("full", .Bool { value: true })
+        e2.push("note", .Str { value: "Full spec of camera.fit." })
+        e2.push("params", p2.finish())
+        std.buf.push(mut examples, e2.finish())
+        return .Some(describe_definition(describe_tool_definition_for(guide_md()), .List { items: examples }))
+    }
+    if name == SESSION_TOOL {
+        let examples = std.buf.new<std.json.Value>()
+        let e1 = std.json.object()
+        e1.push("note", .Str { value: "Which session this connection drives." })
+        e1.push("params", mt_empty_obj())
+        std.buf.push(mut examples, e1.finish())
+        let e2 = std.json.object()
+        let p2 = std.json.object()
+        p2.push("name", .Str { value: "film7-shot04" })
+        e2.push("note", .Str { value: "Drive session film7-shot04 from now on." })
+        e2.push("params", p2.finish())
+        std.buf.push(mut examples, e2.finish())
+        return .Some(describe_definition(session_tool_definition(), .List { items: examples }))
+    }
+    if name == "session_list" {
+        return .Some(describe_definition(list_definition(modern), mt_list(Vec.new<std.json.Value>())))
+    }
+    .None
+}
+
+pub fn task_tool_describe(name: str) -> Option<std.json.Value> {
+    let defs = task_tool_definitions()
+    let found: Option<std.json.Value> = .None
+    for d in defs {
+        if mt_jget(d.clone(), "name") is .Some(n) {
+            if n.as_str() is .Some(s) {
+                if s == name {
+                    found = .Some(d.clone())
+                }
+            }
+        }
+    }
+    let definition = match found {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let examples = std.buf.new<std.json.Value>()
+    if name == "task" {
+        let e1 = std.json.object()
+        let p1 = std.json.object()
+        p1.push("as", .Str { value: "director" })
+        p1.push("op", .Str { value: "add" })
+        p1.push("origin", .Str { value: "render shot 4 and save it" })
+        p1.push("title", .Str { value: "Render film7-shot04" })
+        e1.push("note", .Str { value: "Record the user's words verbatim." })
+        e1.push("params", p1.finish())
+        std.buf.push(mut examples, e1.finish())
+        let e2 = std.json.object()
+        let p2 = std.json.object()
+        p2.push("as", .Str { value: "director" })
+        p2.push("id", .Str { value: "t-1" })
+        p2.push("op", .Str { value: "set" })
+        p2.push("state", .Str { value: "doing" })
+        p2.push("to", .Str { value: "artist" })
+        e2.push("note", .Str { value: "Assign it." })
+        e2.push("params", p2.finish())
+        std.buf.push(mut examples, e2.finish())
+        let e3 = std.json.object()
+        let p3 = std.json.object()
+        p3.push("as", .Str { value: "artist" })
+        p3.push("id", .Str { value: "t-1" })
+        p3.push("op", .Str { value: "note" })
+        p3.push("text", .Str { value: "saved /film/04.blend" })
+        e3.push("note", .Str { value: "Wake the assignee with a note." })
+        e3.push("params", p3.finish())
+        std.buf.push(mut examples, e3.finish())
+    } else if name == "put" {
+        let e1 = std.json.object()
+        let p1 = std.json.object()
+        p1.push("as", .Str { value: "artist" })
+        p1.push("name", .Str { value: "round-1" })
+        p1.push("path", .Str { value: "/film/out/round-1.blend" })
+        e1.push("note", .Str { value: "Publish the artifact's next version." })
+        e1.push("params", p1.finish())
+        std.buf.push(mut examples, e1.finish())
+    } else if name == "wait" {
+        let e1 = std.json.object()
+        let p1 = std.json.object()
+        p1.push("as", .Str { value: "director" })
+        e1.push("note", .Str { value: "Block until a task needs you; never poll." })
+        e1.push("params", p1.finish())
+        std.buf.push(mut examples, e1.finish())
+    }
+    .Some(describe_definition(definition, .List { items: examples }))
+}
+
+pub fn check_session_name(name: str) -> Result<(), ClientError> {
+    match ba_supervisor.validate_session_id(name.clone()) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => {
+            let err = ClientError.new("VALIDATION_ERROR", "invalid session name '${name}'").with_hint("Session names are 1-64 characters of [A-Za-z0-9._-], starting with a letter or digit.")
+            .Err(err)
+        }
+    }
+}
+
+pub fn instructions(guide_md: str) -> str {
+    let primer = ba_spec.guide_mcp_primer(guide_md)
+    let lines = std.text.lines(primer.clone())
+    let out = std.text.with_capacity(primer.len())
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(std.text.trim_start(lines[i].clone()))
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn instructions_from_bridge() -> str needs { ba_bridge.Bridge } {
+    instructions(guide_md())
+}
+
+pub fn tool_count() -> u64 {
+    ba_spec.SpecRegistry.load_all().mcp_commands().len()
+}
+
+pub fn tool_definitions() -> Vec<std.json.Value> needs { ba_bridge.Bridge } {
+    let registry = ba_spec.SpecRegistry.load_all()
+    match ToolIndex.from_registry(registry) {
+        .Ok(index) => index.definitions(),
+        .Err(_) => Vec.new<std.json.Value>(),
+    }
+}
+
+pub fn unlisted_spec(command: str) -> Option<ba_spec.CommandSpec> {
+    if ba_spec.SpecRegistry.via_exec(command.clone()) {
+        return ba_spec.SpecRegistry.find_command(command)
+    }
+    .None
+}

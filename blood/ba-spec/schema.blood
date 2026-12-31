@@ -1,0 +1,509 @@
+namespace ba_spec
+
+// Core command specification data model for the Baku control plane.
+// Mirrors crates/ba-spec/src/schema.rs with canonical JSON object key ordering.
+
+pub enum CommandPlane {
+    Scene,
+    Control,
+}
+
+pub fn CommandPlane.as_str(p: CommandPlane) -> str {
+    match p {
+        .Scene => "scene",
+        .Control => "control",
+    }
+}
+
+pub enum SceneWrite {
+    Never,
+    Always,
+    When { param: str },
+}
+
+pub fn SceneWrite.is_never(w: SceneWrite) -> bool {
+    w is .Never
+}
+
+pub struct CommandExample {
+    pub params: std.json.Value,
+    pub note: str,
+}
+
+pub struct CommandSpec {
+    pub name: str,
+    pub category: str,
+    pub summary: str,
+    pub description: str,
+    pub side_effects: str,
+    pub cost_hint: str,
+    pub params_schema: std.json.Value,
+    pub result_schema: std.json.Value,
+    pub examples: Vec<CommandExample>,
+    pub mutating: bool,
+    pub scene_write: SceneWrite,
+    pub returns_image: bool,
+    pub plane: CommandPlane,
+}
+
+pub fn CommandSpec.writes_scene(s: CommandSpec, params: std.json.Value) -> bool {
+    match s.scene_write {
+        .Never => false,
+        .Always => true,
+        .When { param } => match spec_j_get(params, param) {
+            .Some(v) => v.as_bool() == .Some(true),
+            .None => false,
+        },
+    }
+}
+
+pub fn CommandSpec.mcp_tool_name(s: CommandSpec) -> str {
+    std.text.replace(s.name, ".", "_")
+}
+
+pub fn CommandSpec.mcp_endpoint(s: CommandSpec) -> str {
+    if SpecRegistry.via_exec(s.name) {
+        "ba_exec"
+    } else {
+        s.mcp_tool_name()
+    }
+}
+
+pub fn CommandSpec.to_json_value(s: CommandSpec) -> std.json.Value {
+    let examples = Vec.with_capacity<CommandExample>(s.examples.len())
+    for i in 0..s.examples.len() {
+        examples.push(s.examples[i].clone())
+    }
+    let ex_items = Vec.with_capacity<std.json.Value>(examples.len())
+    for i in 0..examples.len() {
+        let o = std.json.object()
+        o.push("note", .Str { value: examples[i].note.clone() })
+        o.push("params", examples[i].params.clone())
+        ex_items.push(o.finish())
+    }
+    let scene: std.json.Value = match s.scene_write {
+        .Never => .Str { value: "never" },
+        .Always => .Str { value: "always" },
+        .When { param } => {
+            let o = std.json.object()
+            o.push("when", .Str { value: param.clone() })
+            o.finish()
+        }
+    }
+    let o = std.json.object()
+    o.push("category", .Str { value: s.category.clone() })
+    o.push("cost_hint", .Str { value: s.cost_hint.clone() })
+    o.push("description", .Str { value: s.description.clone() })
+    o.push("examples", spec_j_list(move ex_items))
+    o.push("mutating", .Bool { value: s.mutating })
+    o.push("name", .Str { value: s.name.clone() })
+    o.push("params_schema", s.params_schema.clone())
+    o.push("plane", .Str { value: s.plane.as_str() })
+    o.push("result_schema", s.result_schema.clone())
+    o.push("returns_image", .Bool { value: s.returns_image })
+    o.push("scene_write", scene)
+    o.push("side_effects", .Str { value: s.side_effects.clone() })
+    o.push("summary", .Str { value: s.summary.clone() })
+    o.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Shared private JSON and text helpers (visible to sibling files in ba_spec)
+// ---------------------------------------------------------------------------
+
+pub fn spec_j_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn spec_j_has(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn spec_j_str(v: std.json.Value, key: str) -> Option<str> {
+    match spec_j_get(v, key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn spec_j_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match spec_j_get(v, key) {
+        .Some(x) => x.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn spec_j_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match spec_j_get(v, key) {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn spec_j_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match spec_j_get(v, key) {
+        .Some(x) => x.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn spec_j_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match spec_j_get(v, key) {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+}
+
+pub fn spec_j_string_value(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn spec_j_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for x in move items {
+        std.buf.push(mut b, move x)
+    }
+    .List { items: b }
+}
+
+pub fn spec_j_empty_object() -> std.json.Value {
+    let o = std.json.object()
+    o.finish()
+}
+
+pub fn spec_j_keys(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out.push(keys[i].clone())
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn spec_str_cmp(a: str, b: str) -> std.Ordering {
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    .Equal
+}
+
+pub fn spec_j_keys_sorted(v: std.json.Value) -> Vec<str> {
+    let out = spec_j_keys(v)
+    out.sort_by { a, b => spec_str_cmp(a, b) }
+    out
+}
+
+pub fn spec_j_number_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+pub fn spec_j_is_int_number(v: std.json.Value) -> bool {
+    match v {
+        .Number { .. } => v.as_i64() is .Some(_) || v.as_u64() is .Some(_),
+        _ => false,
+    }
+}
+
+pub fn spec_j_is_float_number(v: std.json.Value) -> bool {
+    match v {
+        .Number { .. } => !(v.as_i64() is .Some(_) || v.as_u64() is .Some(_)) && v.as_f64() is .Some(_),
+        _ => false,
+    }
+}
+
+pub fn spec_j_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_null() {
+        return b.is_null()
+    }
+    if a.is_bool() {
+        return b.is_bool() && a.as_bool() == b.as_bool()
+    }
+    if a.is_number() {
+        if !b.is_number() {
+            return false
+        }
+        let ai = a.as_i64()
+        let bi = b.as_i64()
+        if ai is .Some(_) && bi is .Some(_) {
+            return ai == bi
+        }
+        let au = a.as_u64()
+        let bu = b.as_u64()
+        if au is .Some(_) && bu is .Some(_) {
+            return au == bu
+        }
+        let af = a.as_f64()
+        let bf = b.as_f64()
+        if af is .Some(_) && bf is .Some(_) {
+            return af == bf
+        }
+        return false
+    }
+    if a.is_str() {
+        return b.is_str() && a.as_str() == b.as_str()
+    }
+    if a.is_array() {
+        if !b.is_array() || a.len() != b.len() {
+            return false
+        }
+        for i in 0..a.len() {
+            let av = a.at_view(i) ?? std.json.Value.Null
+            let bv = b.at_view(i) ?? std.json.Value.Null
+            if !spec_j_eq(av, bv) {
+                return false
+            }
+        }
+        return true
+    }
+    if a.is_object() {
+        if !b.is_object() || a.len() != b.len() {
+            return false
+        }
+        let keys = spec_j_keys(a)
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let av = spec_j_get(a, k) ?? std.json.Value.Null
+            match spec_j_get(b, k) {
+                .Some(bv) => {
+                    if !spec_j_eq(av, bv) {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn spec_j_sort_obj_entries(keys: Vec<str>, values: Vec<std.json.Value>) -> (Vec<str>, Vec<std.json.Value>) {
+    let n = keys.len()
+    let ok = Vec.with_capacity<str>(n)
+    let ov = Vec.with_capacity<std.json.Value>(n)
+    let used = Vec.filled<bool>(n, false)
+    for k in 0..n {
+        let best: i64 = -1
+        for i in 0..n {
+            if used[i] {
+                continue
+            }
+            if best < 0 {
+                best = i.to_i64()
+            } else if keys[i] < keys[best.to_u64()] {
+                best = i.to_i64()
+            }
+        }
+        let bi = best.to_u64()
+        used[bi] = true
+        ok.push(keys[bi].clone())
+        ov.push(values[bi].clone())
+    }
+    (ok, ov)
+}
+
+pub fn spec_j_sort_keys(move v: std.json.Value) -> std.json.Value {
+    match move v {
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() {
+                let x = items[i].clone()
+                out.push(spec_j_sort_keys(move x))
+            }
+            spec_j_list(move out)
+        }
+        .Object { keys, values } => {
+            let ks = Vec.with_capacity<str>(keys.len())
+            let vs = Vec.with_capacity<std.json.Value>(values.len())
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                ks.push(k)
+                let x = values[i].clone()
+                vs.push(spec_j_sort_keys(move x))
+            }
+            let (sk, sv) = spec_j_sort_obj_entries(ks, vs)
+            let ok = std.buf.new<str>()
+            let ov = std.buf.new<std.json.Value>()
+            for i in 0..sk.len() {
+                std.buf.push(mut ok, sk[i].clone())
+                std.buf.push(mut ov, sv[i].clone())
+            }
+            .Object { keys: ok, values: ov }
+        }
+        other => other,
+    }
+}
+
+pub fn spec_s_find(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.find(s, needle)?) } catch { _ => .None }
+}
+
+pub fn spec_fmt_f64(x: f64) -> str {
+    // Rust's Display for f64 prints the shortest round-trip digits without an exponent.
+    let s = std.text.with_capacity(64u64)
+    std.text.push_f64_shortest_compact(mut s, x)
+    let epos = spec_s_find(s, "e")
+    let epos2 = if epos is .None { spec_s_find(s, "E") } else { epos }
+    let m = epos2 ?? return s
+    let mant = s[0..m].clone()
+    let exp_part = s[m + 1u64..s.len()].clone()
+    let neg_exp = exp_part.starts_with("-")
+    let digits = if neg_exp || exp_part.starts_with("+") {
+        exp_part[1..exp_part.len()].clone()
+    } else {
+        exp_part.clone()
+    }
+    let exp: i64 = try { std.text.parse_i64(digits)? } catch { _ => 0i64 }
+    let signed_exp = if neg_exp { 0i64 - exp } else { exp }
+    let dot = spec_s_find(mant, ".")
+    let sign = if mant.starts_with("-") { "-" } else { "" }
+    let unsigned: str = if sign.len() > 0u64 {
+        mant[1..mant.len()].clone()
+    } else {
+        mant.clone()
+    }
+    let dot_u = if sign.len() > 0u64 {
+        spec_s_find(unsigned, ".")
+    } else {
+        dot
+    }
+    let int_part: str = match dot_u {
+        .Some(p) => unsigned[0..p].clone(),
+        .None => unsigned.clone(),
+    }
+    let frac_part: str = match dot_u {
+        .Some(p) => unsigned[p + 1u64..unsigned.len()].clone(),
+        .None => "",
+    }
+    let all = std.text.with_capacity(64u64)
+    all.push(int_part)
+    if signed_exp >= 0 {
+        let shift = signed_exp.to_u64()
+        if shift >= frac_part.len() {
+            all.push(frac_part)
+            for _ in 0..(shift - frac_part.len()) {
+                all.push("0")
+            }
+        } else {
+            let split = shift
+            all.push(frac_part[0..split])
+            all.push(".")
+            all.push(frac_part[split..frac_part.len()])
+        }
+        let out = std.text.with_capacity(64u64)
+        out.push(sign)
+        out.push(all)
+        return out
+    }
+    let zeros = (0i64 - signed_exp).to_u64()
+    let out = std.text.with_capacity(64u64)
+    out.push(sign)
+    out.push("0.")
+    for _ in 0..(zeros - 1u64) {
+        out.push("0")
+    }
+    out.push(int_part)
+    out.push(frac_part)
+    out
+}
+
+
+pub fn spec_j_normalize_numbers(move v: std.json.Value) -> std.json.Value {
+    match move v {
+        .Number { value } => {
+            let t = value.text
+            match spec_s_find(t, "e") {
+                .Some(ep) => {
+                    let mant = t[0..ep].clone()
+                    let exp_raw = t[ep + 1u64..t.len()].clone()
+                    let neg = exp_raw.starts_with("-")
+                    let digits0: str = if neg || exp_raw.starts_with("+") {
+                        exp_raw[1..exp_raw.len()].clone()
+                    } else {
+                        exp_raw.clone()
+                    }
+                    let digits = std.text.with_capacity(8u64)
+                    let leading = true
+                    for c: std.text.Char in digits0.chars() {
+                        if c == '0' && leading {
+                            continue
+                        }
+                        digits.push_scalar(c)
+                        leading = false
+                    }
+                    let canon = if digits.len() == 0u64 {
+                        "0"
+                    } else if neg {
+                        "-${digits}"
+                    } else {
+                        "${digits}"
+                    }
+                    let out = std.text.with_capacity(t.len() + 2u64)
+                    out.push(mant)
+                    out.push("e")
+                    out.push(canon)
+                    .Number { value: std.json.Number { text: out } }
+                }
+                .None => .Number { value },
+            }
+        }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() {
+                let x = items[i].clone()
+                out.push(spec_j_normalize_numbers(move x))
+            }
+            spec_j_list(move out)
+        }
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let x = values[i].clone()
+                out.push(k, spec_j_normalize_numbers(move x))
+            }
+            out.finish()
+        }
+        other => other,
+    }
+}
+
+pub fn spec_trim_start_matches(s: str, prefix: str) -> str {
+    let out = s.clone()
+    while out.starts_with(prefix) {
+        out = out[prefix.len()..out.len()].clone()
+    }
+    out
+}

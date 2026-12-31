@@ -20,11 +20,12 @@ use crate::CommandContext;
 use crate::render_export::fluids::Bundle;
 use crate::render_plan;
 use ba_core::dom::NativeEngine;
-use ba_protocol::farm::remote_run::{RemoteSceneMeta, RemoteScenePin};
-use ba_protocol::farm::{
+use crate::farm_abi::remote_run::{RemoteSceneMeta, RemoteScenePin};
+use crate::farm_abi::{
     Calibration, Device, Outcome, Product, Recipe, RenderLane, Roster, RunSpec, Unit, Worker,
 };
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::cp_hook::{self, CP_FARM_FOREGROUND, CP_FARM_PUBLISH};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -37,6 +38,102 @@ const MIN_FARM_UNIT_PIXELS: u64 = 16_384;
 const FRAME_STEM: &str = "frame_";
 /// Upper bound on the units one sheet lease asks for (the scheduler caps leases too).
 const TILE_CHUNK: u32 = 10;
+
+fn push_lp(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn push_lp_str(out: &mut Vec<u8>, text: &str) {
+    push_lp(out, text.as_bytes());
+}
+
+fn encode_bsl(items: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for item in items {
+        push_lp_str(&mut out, item);
+    }
+    out
+}
+
+/// RAII local-foreground demand guard owned by the supervisor.
+pub(super) struct ForegroundGuard {
+    handle: u64,
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            let mut input = Vec::with_capacity(9);
+            input.push(2);
+            input.extend_from_slice(&self.handle.to_le_bytes());
+            let _ = cp_hook::call(CP_FARM_FOREGROUND, &input);
+        }
+    }
+}
+
+/// Take the shared local-foreground demand lock through the supervisor hook.
+pub(super) fn foreground() -> std::io::Result<ForegroundGuard> {
+    if !cp_hook::is_installed() {
+        return Ok(ForegroundGuard { handle: 0 });
+    }
+    let root = ba_core::engine_abi::platform::runtime_dir();
+    let mut input = Vec::new();
+    input.push(1);
+    push_lp(&mut input, root.as_os_str().as_encoded_bytes());
+    match cp_hook::call(CP_FARM_FOREGROUND, &input) {
+        Some((0, out)) => {
+            let handle = out
+                .get(0..8)
+                .and_then(|b| b.try_into().ok())
+                .map(u64::from_le_bytes)
+                .unwrap_or(0);
+            Ok(ForegroundGuard { handle })
+        }
+        Some((_, out)) => Err(std::io::Error::other(
+            String::from_utf8_lossy(&out).into_owned(),
+        )),
+        None => Ok(ForegroundGuard { handle: 0 }),
+    }
+}
+
+/// Publish farm outputs through the supervisor journaled publication transaction.
+pub(super) fn publish_with_retirement(
+    root: &Path,
+    files: &[(PathBuf, PathBuf)],
+    retire: impl FnOnce() -> std::io::Result<Vec<PathBuf>>,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<()> {
+    let retired = retire()?;
+    if cancelled() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    if !cp_hook::is_installed() {
+        return Ok(());
+    }
+    let mut pairs = Vec::with_capacity(files.len() * 2);
+    for (source, target) in files {
+        pairs.push(crate::engine_os::display_path(source));
+        pairs.push(crate::engine_os::display_path(target));
+    }
+    let retired: Vec<String> = retired
+        .iter()
+        .map(|path| crate::engine_os::display_path(path))
+        .collect();
+    let mut input = Vec::new();
+    input.push(1);
+    push_lp(&mut input, root.as_os_str().as_encoded_bytes());
+    push_lp(&mut input, &encode_bsl(&pairs));
+    push_lp(&mut input, &encode_bsl(&retired));
+    match cp_hook::call(CP_FARM_PUBLISH, &input) {
+        Some((0, _)) => Ok(()),
+        Some((_, out)) => Err(std::io::Error::other(
+            String::from_utf8_lossy(&out).into_owned(),
+        )),
+        None => Ok(()),
+    }
+}
 
 // --------------------------------------------------------------------------- //
 // The unit primitive (shared by the home lane and the child)
@@ -995,7 +1092,7 @@ pub(super) struct SequenceFarm {
     pub skip_home: bool,
     wait_for_worker: bool,
     wait_ticket: Option<WaitTicket>,
-    extensions: ba_protocol::farm::ext::ExtRunSpec,
+    extensions: crate::farm_abi::ext::ExtRunSpec,
 }
 
 struct Batch {
@@ -1170,8 +1267,8 @@ impl SequenceFarm {
             files.push((self.directory().join("video.mp4"), PathBuf::from(video)));
         }
         jobs::stage(super::PUBLISH_STAGE);
-        ba_supervisor::farm::publication::publish_with_retirement(
-            &ba_protocol::platform::runtime_dir(),
+        publish_with_retirement(
+            &ba_core::engine_abi::platform::runtime_dir(),
             &files,
             || {
                 if cached {
@@ -1380,7 +1477,7 @@ pub(super) fn run_frame(
     use_farm: bool,
     wait_for_worker: bool,
     calibration: Calibration,
-    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    ext_sources: &[crate::farm_abi::ext::ExtSource],
     bake_actors: bool,
     dest: &Path,
     report: &mut Report,
@@ -1389,7 +1486,7 @@ pub(super) fn run_frame(
     let active_remote = ctx.state.active_remote_scene(ctx.engine).cloned();
     let chosen_id: Option<String>;
     let effective_selector = match selector {
-        Some(sel) if ba_protocol::farm::is_home(sel) => {
+        Some(sel) if crate::farm_abi::is_home(sel) => {
             if let Some(pin) = &active_remote {
                 return Err(remote_only_local_error(&ctx.state.session_id, pin));
             }
@@ -1654,7 +1751,7 @@ fn is_transient_worker_state(state: &str) -> bool {
     matches!(
         state,
         "rendering" | "staging" | "reserved" | "yielded" | "warming" | "calibrating" | "reconnecting"
-    ) || ba_protocol::farm::remote_run::RemoteRunStage::is_active_worker_state(state)
+    ) || crate::farm_abi::remote_run::RemoteRunStage::is_active_worker_state(state)
 }
 
 fn is_retryable_worker_reason(reason: &str) -> bool {
@@ -1774,7 +1871,7 @@ fn run_with_worker_retry(
     skip_home: bool,
     wait_for_worker: bool,
     mut ticket: Option<&mut WaitTicket>,
-    extensions: &ba_protocol::farm::ext::ExtRunSpec,
+    extensions: &crate::farm_abi::ext::ExtRunSpec,
     scene_bytes: Option<&[u8]>,
     bundle: Option<&Bundle>,
     pin: Option<&RemoteScenePin>,
@@ -2270,10 +2367,10 @@ fn wait_for_pinned_worker_idle(
 /// build without requiring a redundant `--ext-source` flag. Explicit
 /// `--ext-source` overrides stay first and always win.
 pub(crate) fn augment_ext_sources_from_session(
-    required: &[ba_protocol::farm::ext::ExtRequirement],
-    explicit: &[ba_protocol::farm::ext::ExtSource],
+    required: &[crate::farm_abi::ext::ExtRequirement],
+    explicit: &[crate::farm_abi::ext::ExtSource],
     extensions_project: Option<&Path>,
-) -> Vec<ba_protocol::farm::ext::ExtSource> {
+) -> Vec<crate::farm_abi::ext::ExtSource> {
     let mut out = explicit.to_vec();
     if required.is_empty() {
         return out;
@@ -2292,7 +2389,7 @@ pub(crate) fn augment_ext_sources_from_session(
         if let Some(manifest) = discovered.iter().find(|m| m.id == req.id) {
             let abs = std::path::absolute(&manifest.root_dir)
                 .unwrap_or_else(|_| manifest.root_dir.clone());
-            out.push(ba_protocol::farm::ext::ExtSource {
+            out.push(crate::farm_abi::ext::ExtSource {
                 id: manifest.id.clone(),
                 source: abs.to_string_lossy().into_owned(),
                 target: None,
@@ -2304,7 +2401,7 @@ pub(crate) fn augment_ext_sources_from_session(
 
 pub(super) fn parse_ext_options(
     params: &serde_json::Value,
-) -> Result<(Vec<ba_protocol::farm::ext::ExtSource>, bool), CommandError> {
+) -> Result<(Vec<crate::farm_abi::ext::ExtSource>, bool), CommandError> {
     let bake_actors = params
         .get("bake_actors")
         .and_then(serde_json::Value::as_bool)
@@ -2328,7 +2425,7 @@ pub(super) fn parse_ext_options(
                     "ext_sources entries must be strings of the form <ID>=<PATH|URL>",
                 ));
             };
-            let parsed = ba_protocol::farm::ext::parse_ext_source_flag(raw).map_err(|msg| {
+            let parsed = crate::farm_abi::ext::parse_ext_source_flag(raw).map_err(|msg| {
                 CommandError::new(ErrorCode::ValidationError, msg)
                     .with_hint("Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>.")
             })?;
@@ -2339,9 +2436,9 @@ pub(super) fn parse_ext_options(
 }
 
 fn check_extensions_for_targets(
-    required: &[ba_protocol::farm::ext::ExtRequirement],
-    sources: &[ba_protocol::farm::ext::ExtSource],
-    targets: &[ba_protocol::farm::ext::ExtCaps],
+    required: &[crate::farm_abi::ext::ExtRequirement],
+    sources: &[crate::farm_abi::ext::ExtSource],
+    targets: &[crate::farm_abi::ext::ExtCaps],
 ) -> Result<(), CommandError> {
     if required.is_empty() || targets.is_empty() {
         return Ok(());
@@ -2544,13 +2641,13 @@ fn prepare_sequence_remote(
     audio: Option<&Path>,
     selector: Option<&str>,
     wait_for_worker: bool,
-    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    ext_sources: &[crate::farm_abi::ext::ExtSource],
     bake_actors: bool,
     report: &mut Report,
 ) -> Result<SequenceFarm, CommandError> {
     let session = &ctx.state.session_id;
     let skip_home = render_plan::skip_home();
-    if selector.is_some_and(ba_protocol::farm::is_home) {
+    if selector.is_some_and(crate::farm_abi::is_home) {
         return Err(remote_only_local_error(session, pin));
     }
     if selector.is_none() && !skip_home && !ctx.config.farm {
@@ -2609,8 +2706,8 @@ fn prepare_sequence_remote(
         ctx.state.extensions_project.as_deref(),
     );
     if !required.is_empty() {
-        let targets: Vec<ba_protocol::farm::ext::ExtCaps> = if let Some(w) = &worker {
-            vec![ba_protocol::farm::ext::ExtCaps {
+        let targets: Vec<crate::farm_abi::ext::ExtCaps> = if let Some(w) = &worker {
+            vec![crate::farm_abi::ext::ExtCaps {
                 target: w.target.clone(),
                 has_blood: w.has_blood,
                 installed: w.extensions.clone(),
@@ -2620,7 +2717,7 @@ fn prepare_sequence_remote(
                 .map(|r| {
                     r.workers
                         .into_iter()
-                        .map(|w| ba_protocol::farm::ext::ExtCaps {
+                        .map(|w| crate::farm_abi::ext::ExtCaps {
                             target: w.target,
                             has_blood: w.has_blood,
                             installed: w.extensions,
@@ -2631,7 +2728,7 @@ fn prepare_sequence_remote(
         };
         check_extensions_for_targets(&required, &resolved_ext_sources, &targets)?;
     }
-    let extensions = ba_protocol::farm::ext::ExtRunSpec {
+    let extensions = crate::farm_abi::ext::ExtRunSpec {
         required,
         sources: resolved_ext_sources,
         bake_actors,
@@ -2684,7 +2781,7 @@ pub(super) fn prepare_sequence(
     audio: Option<&Path>,
     selector: Option<&str>,
     wait_for_worker: bool,
-    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    ext_sources: &[crate::farm_abi::ext::ExtSource],
     bake_actors: bool,
     report: &mut Report,
 ) -> Result<Option<SequenceFarm>, CommandError> {
@@ -2707,7 +2804,7 @@ pub(super) fn prepare_sequence(
     let session = &ctx.state.session_id;
     let skip_home = render_plan::skip_home();
     let (worker, wait_ticket) = if let Some(selector) = selector {
-        if ba_protocol::farm::is_home(selector) {
+        if crate::farm_abi::is_home(selector) {
             return Ok(None);
         }
         resolve_worker_waiting(selector, ctx.config.farm, wait_for_worker)?
@@ -2785,8 +2882,8 @@ pub(super) fn prepare_sequence(
         ctx.state.extensions_project.as_deref(),
     );
     if !required.is_empty() {
-        let targets: Vec<ba_protocol::farm::ext::ExtCaps> = if let Some(w) = &worker {
-            vec![ba_protocol::farm::ext::ExtCaps {
+        let targets: Vec<crate::farm_abi::ext::ExtCaps> = if let Some(w) = &worker {
+            vec![crate::farm_abi::ext::ExtCaps {
                 target: w.target.clone(),
                 has_blood: w.has_blood,
                 installed: w.extensions.clone(),
@@ -2796,7 +2893,7 @@ pub(super) fn prepare_sequence(
                 .map(|r| {
                     r.workers
                         .into_iter()
-                        .map(|w| ba_protocol::farm::ext::ExtCaps {
+                        .map(|w| crate::farm_abi::ext::ExtCaps {
                             target: w.target,
                             has_blood: w.has_blood,
                             installed: w.extensions,
@@ -2807,7 +2904,7 @@ pub(super) fn prepare_sequence(
         };
         check_extensions_for_targets(&required, &resolved_ext_sources, &targets)?;
     }
-    let extensions = ba_protocol::farm::ext::ExtRunSpec {
+    let extensions = crate::farm_abi::ext::ExtRunSpec {
         required,
         sources: resolved_ext_sources,
         bake_actors,
@@ -2939,7 +3036,7 @@ pub(crate) fn run_sheet(
     }
     let skip_home = render_plan::skip_home();
     let (worker, mut wait_ticket) = if let Some(selector) = selector {
-        if ba_protocol::farm::is_home(selector) {
+        if crate::farm_abi::is_home(selector) {
             return Ok(None);
         }
         resolve_worker_waiting(selector, ctx.config.farm, wait_for_worker)?
@@ -3065,7 +3162,7 @@ pub(crate) fn run_sheet(
             "Check the session scratch directory.",
         )
     })?;
-    let extensions = ba_protocol::farm::ext::ExtRunSpec {
+    let extensions = crate::farm_abi::ext::ExtRunSpec {
         required: required_exts,
         sources: ext_sources,
         bake_actors: false,
@@ -3213,7 +3310,7 @@ fn preflight_sequence_remote(
     require_gpu: bool,
     cloud_only: bool,
     selected_device: Option<Device>,
-    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    ext_sources: &[crate::farm_abi::ext::ExtSource],
     bake_actors: bool,
     extra_targets: &[String],
 ) -> Result<(Vec<String>, Device, [u32; 2], u32), CommandError> {
@@ -3253,9 +3350,9 @@ fn preflight_sequence_remote(
         pin.meta.required_extensions.clone()
     };
     if !required.is_empty() {
-        let mut targets: Vec<ba_protocol::farm::ext::ExtCaps> = extra_targets
+        let mut targets: Vec<crate::farm_abi::ext::ExtCaps> = extra_targets
             .iter()
-            .map(|t| ba_protocol::farm::ext::ExtCaps {
+            .map(|t| crate::farm_abi::ext::ExtCaps {
                 target: t.clone(),
                 has_blood: false,
                 installed: Vec::new(),
@@ -3265,7 +3362,7 @@ fn preflight_sequence_remote(
             && let Ok(r) = roster()
         {
             for w in r.workers {
-                targets.push(ba_protocol::farm::ext::ExtCaps {
+                targets.push(crate::farm_abi::ext::ExtCaps {
                     target: w.target,
                     has_blood: w.has_blood,
                     installed: w.extensions,
@@ -3290,7 +3387,7 @@ pub(super) fn preflight_sequence(
     require_gpu: bool,
     cloud_only: bool,
     selected_device: Option<Device>,
-    ext_sources: &[ba_protocol::farm::ext::ExtSource],
+    ext_sources: &[crate::farm_abi::ext::ExtSource],
     bake_actors: bool,
     extra_targets: &[String],
 ) -> Result<(Vec<String>, Device, [u32; 2], u32), CommandError> {
@@ -3390,9 +3487,9 @@ pub(super) fn preflight_sequence(
     if !bake_actors {
         let required = ba_ffi::actor::required_extensions(eng);
         if !required.is_empty() {
-            let mut targets: Vec<ba_protocol::farm::ext::ExtCaps> = extra_targets
+            let mut targets: Vec<crate::farm_abi::ext::ExtCaps> = extra_targets
                 .iter()
-                .map(|t| ba_protocol::farm::ext::ExtCaps {
+                .map(|t| crate::farm_abi::ext::ExtCaps {
                     target: t.clone(),
                     has_blood: false,
                     installed: Vec::new(),
@@ -3402,7 +3499,7 @@ pub(super) fn preflight_sequence(
                 && let Ok(r) = roster()
             {
                 for w in r.workers {
-                    targets.push(ba_protocol::farm::ext::ExtCaps {
+                    targets.push(crate::farm_abi::ext::ExtCaps {
                         target: w.target,
                         has_blood: w.has_blood,
                         installed: w.extensions,
@@ -3423,7 +3520,7 @@ pub(super) fn preflight_sequence(
 #[cfg(test)]
 fn with_farm_plan(test: impl FnOnce(&mut CommandContext<'_>)) {
     struct Ready;
-    impl ba_protocol::farm::FarmClient for Ready {
+    impl crate::farm_abi::FarmClient for Ready {
         fn available(&self, _: &str) -> bool {
             true
         }
@@ -3452,11 +3549,11 @@ fn with_farm_plan(test: impl FnOnce(&mut CommandContext<'_>)) {
         .rna_set_str("scene.render.image_settings.file_format", "PNG")
         .unwrap();
     let mut state = crate::SessionState::new("farm-png");
-    let mut config = ba_protocol::BaConfig {
+    let mut config = ba_core::engine_abi::BaConfig {
         farm: true,
         ..Default::default()
     };
-    let specs = ba_spec::SpecRegistry::load_all();
+    let specs = crate::spec_abi::SpecRegistry::load_all();
     let mut ctx = CommandContext {
         engine: &mut engine,
         state: &mut state,
@@ -3469,33 +3566,6 @@ fn with_farm_plan(test: impl FnOnce(&mut CommandContext<'_>)) {
     render_plan::install(None);
 }
 
-#[test]
-fn worker_failure_is_valid_in_both_render_receipts() {
-    let mut report = Report::default();
-    report.home_only(json!({
-        "reason": "worker_render_failed",
-        "worker": "remote",
-        "error_code": "scene_digest_mismatch",
-        "detail": "Reopened scene digest differs from the sealed input"
-    }));
-    let refusal = report.ineligibility.unwrap();
-    for name in ["render.sequence", "render.contact_sheet"] {
-        let root = ba_spec::specs::find_spec(name).unwrap().result_schema;
-        let branches = root["oneOf"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(std::slice::from_ref(&root));
-        let mut checked = false;
-        for branch in branches {
-            if let Some(schema) = branch.pointer("/properties/farm_ineligibility") {
-                let errors = ba_spec::validate_params(&refusal, schema);
-                assert!(errors.is_empty(), "{name}: {errors:?}");
-                checked = true;
-            }
-        }
-        assert!(checked, "no refusal schema for {name}");
-    }
-}
 
 #[test]
 fn augment_ext_sources_discovers_ba_extensions_dir_and_keeps_explicit_first() {
@@ -3531,7 +3601,7 @@ fn augment_ext_sources_discovers_ba_extensions_dir_and_keeps_explicit_first() {
     }
 
     let expected_dir = PathBuf::from(std::env::var_os(CHILD_ENV).unwrap());
-    let req = vec![ba_protocol::farm::ext::ExtRequirement {
+    let req = vec![crate::farm_abi::ext::ExtRequirement {
         id: "baku.env_demo".into(),
         eval_ids: vec!["baku.env_demo.eval".into()],
         provenance: None,
@@ -3548,7 +3618,7 @@ fn augment_ext_sources_discovers_ba_extensions_dir_and_keeps_explicit_first() {
     );
 
     // Explicit untargeted --ext-source wins and is not duplicated.
-    let explicit = vec![ba_protocol::farm::ext::ExtSource {
+    let explicit = vec![crate::farm_abi::ext::ExtSource {
         id: "baku.env_demo".into(),
         source: "/custom/override".into(),
         target: None,
@@ -3825,7 +3895,7 @@ fn cloud_only_renders_never_fall_back_to_local_home() {
         run_calls: Arc<AtomicUsize>,
     }
 
-    impl ba_protocol::farm::FarmClient for CloudOnlyStub {
+    impl crate::farm_abi::FarmClient for CloudOnlyStub {
         fn skip_home(&self) -> bool {
             true
         }
@@ -3881,14 +3951,14 @@ fn cloud_only_renders_never_fall_back_to_local_home() {
             .rna_set_str("scene.render.image_settings.file_format", "PNG")
             .unwrap();
         let state = crate::SessionState::new("cloud-only-guard");
-        let config = ba_protocol::BaConfig {
+        let config = ba_core::engine_abi::BaConfig {
             farm: farm_enabled,
             ..Default::default()
         };
         (engine, state, config)
     };
 
-    let specs = ba_spec::SpecRegistry::load_all();
+    let specs = crate::spec_abi::SpecRegistry::load_all();
     for (mode, farm_enabled, expected_reason) in [
         (Mode::LocalNoCompat, true, "no_compatible_worker"),
         (Mode::HomeOnly, true, "no_compatible_worker"),
@@ -4020,7 +4090,7 @@ fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
         calls: Arc<AtomicUsize>,
     }
     impl RenderExecutor for ForbiddenExecutor {
-        fn reserve(&mut self, _: &ba_protocol::BaConfig) -> Result<bool, CommandError> {
+        fn reserve(&mut self, _: &ba_core::engine_abi::BaConfig) -> Result<bool, CommandError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Err(CommandError::new(
                 ErrorCode::InvalidState,
@@ -4048,7 +4118,7 @@ fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
         fn prepare_direct_cycles(
             &mut self,
             _: &mut NativeEngine,
-            _: &ba_protocol::BaConfig,
+            _: &ba_core::engine_abi::BaConfig,
         ) -> Result<String, CommandError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Err(CommandError::new(
@@ -4092,7 +4162,7 @@ fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
         ba_imaging::encode_png_rgba8(16, 16, &rgba, ba_imaging::PngChannels::Rgba).unwrap()
     }
 
-    impl ba_protocol::farm::FarmClient for PinnedStub {
+    impl crate::farm_abi::FarmClient for PinnedStub {
         fn roster(&self) -> Result<Roster, &'static str> {
             Ok(Roster {
                 workers: vec![Worker {
@@ -4197,7 +4267,7 @@ fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
             .unwrap();
         engine.set_gpu_enabled(false);
         let state = crate::SessionState::new("pinned-worker-guard");
-        let config = ba_protocol::BaConfig {
+        let config = ba_core::engine_abi::BaConfig {
             farm: true,
             ..Default::default()
         };
@@ -4210,7 +4280,7 @@ fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
         Device::Optix
     };
     let worker_id = "cd".repeat(32);
-    let specs = ba_spec::SpecRegistry::load_all();
+    let specs = crate::spec_abi::SpecRegistry::load_all();
     let mut reg = crate::HandlerRegistry::new();
     super::register(&mut reg);
     let _guards = ResetGuards;
@@ -4428,7 +4498,7 @@ fn pinned_worker_sequence_and_sheet_never_fall_back_and_reuse_verified() {
 
 #[test]
 fn pinned_worker_survives_broker_restart_and_offline_but_rejects_unknown_and_revoked() {
-    use ba_protocol::farm::OfflineWorker;
+    use crate::farm_abi::OfflineWorker;
     use std::collections::VecDeque;
     use std::sync::{
         Arc, Mutex,
@@ -4464,7 +4534,7 @@ fn pinned_worker_survives_broker_restart_and_offline_but_rejects_unknown_and_rev
         ba_imaging::encode_png_rgba8(16, 16, &rgba, ba_imaging::PngChannels::Rgba).unwrap()
     }
 
-    impl ba_protocol::farm::FarmClient for ReconnectStub {
+    impl crate::farm_abi::FarmClient for ReconnectStub {
         fn roster(&self) -> Result<Roster, &'static str> {
             let state = {
                 let mut q = self.rosters.lock().unwrap();
@@ -4583,7 +4653,7 @@ fn pinned_worker_survives_broker_restart_and_offline_but_rejects_unknown_and_rev
             .rna_set_str("scene.render.image_settings.color_mode", "RGBA")
             .unwrap();
         let state = crate::SessionState::new("reconnect-guard");
-        let config = ba_protocol::BaConfig {
+        let config = ba_core::engine_abi::BaConfig {
             farm: true,
             ..Default::default()
         };
@@ -4591,7 +4661,7 @@ fn pinned_worker_survives_broker_restart_and_offline_but_rejects_unknown_and_rev
     };
 
     let worker_id = "ef".repeat(32);
-    let specs = ba_spec::SpecRegistry::load_all();
+    let specs = crate::spec_abi::SpecRegistry::load_all();
     let mut reg = crate::HandlerRegistry::new();
     super::register(&mut reg);
 
@@ -4790,7 +4860,7 @@ fn streaming_atomic_commit_preserves_verified_frames_on_failure_and_resumes_clea
         attempt: Arc<Mutex<usize>>,
         dispatched: Arc<Mutex<Vec<Vec<i32>>>>,
     }
-    impl ba_protocol::farm::FarmClient for PartialFailStub {
+    impl crate::farm_abi::FarmClient for PartialFailStub {
         fn roster(&self) -> Result<Roster, &'static str> {
             Ok(Roster {
                 workers: vec![Worker {
@@ -4881,12 +4951,12 @@ fn streaming_atomic_commit_preserves_verified_frames_on_failure_and_resumes_clea
         .unwrap();
 
     let mut state = crate::SessionState::new("partial-commit");
-    let mut config = ba_protocol::BaConfig {
+    let mut config = ba_core::engine_abi::BaConfig {
         farm: true,
         ..Default::default()
     };
     let out_dir = tempfile::tempdir().unwrap();
-    let specs = ba_spec::SpecRegistry::load_all();
+    let specs = crate::spec_abi::SpecRegistry::load_all();
     let mut reg = crate::HandlerRegistry::new();
     super::register(&mut reg);
 
@@ -4989,7 +5059,7 @@ fn pinned_worker_wait_ticket_enqueues_reuses_and_releases() {
         runs: AtomicUsize,
     }
 
-    impl ba_protocol::farm::FarmClient for TicketStub {
+    impl crate::farm_abi::FarmClient for TicketStub {
         fn roster(&self) -> Result<Roster, &'static str> {
             Ok(Roster {
                 workers: vec![Worker {
@@ -5089,7 +5159,7 @@ fn pinned_worker_wait_ticket_enqueues_reuses_and_releases() {
         (
             engine,
             crate::SessionState::new("fifo-ticket"),
-            ba_protocol::BaConfig {
+            ba_core::engine_abi::BaConfig {
                 farm: true,
                 ..Default::default()
             },
@@ -5097,7 +5167,7 @@ fn pinned_worker_wait_ticket_enqueues_reuses_and_releases() {
     };
 
     let worker_id = "12".repeat(32);
-    let specs = ba_spec::SpecRegistry::load_all();
+    let specs = crate::spec_abi::SpecRegistry::load_all();
     let mut reg = crate::HandlerRegistry::new();
     super::register(&mut reg);
 

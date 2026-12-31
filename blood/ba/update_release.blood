@@ -1,0 +1,1269 @@
+namespace ba_cli
+
+// Signed release resolution for "ba update": Ed25519 trust anchor, channel
+// manifest validation, signed SHA256SUMS lookup and a single-hop HTTPS client.
+
+pub struct UpdTarget {
+    pub url: str,
+    pub sha256: str,
+    pub size: u64,
+}
+
+pub struct UpdRelease {
+    pub version: str,
+    pub platform: str,
+    pub ext: str,
+    pub archive: UpdTarget,
+}
+
+pub struct UpdManifest {
+    pub version: str,
+    pub targets: Vec<(str, UpdTarget)>,
+}
+
+pub struct UpdHttp {
+    pub user_agent: str,
+}
+
+pub struct UpdHttpOut {
+    pub status: u16,
+    pub data: Vec<u8>,
+    pub size: u64,
+    pub sha256: str,
+}
+
+pub const updr_MAX_METADATA: u64 = 1048576u64
+pub const updr_MAX_ARCHIVE: u64 = 4294967296u64
+pub const updr_TIMEOUT_MS: u64 = 900000u64
+pub const updr_HOST: str = "anoma.ly"
+pub const updr_STEP_MS: u64 = 10000u64
+
+priv fn updr_spki_prefix_byte(i: u64) -> u8 {
+    if i == 0u64 { 0x30u8 }
+    else if i == 1u64 { 0x2au8 }
+    else if i == 2u64 { 0x30u8 }
+    else if i == 3u64 { 0x05u8 }
+    else if i == 4u64 { 0x06u8 }
+    else if i == 5u64 { 0x03u8 }
+    else if i == 6u64 { 0x2bu8 }
+    else if i == 7u64 { 0x65u8 }
+    else if i == 8u64 { 0x70u8 }
+    else if i == 9u64 { 0x03u8 }
+    else if i == 10u64 { 0x21u8 }
+    else { 0x00u8 }
+}
+
+priv fn updr_key_err(detail: str) -> str {
+    if detail.len() == 0u64 {
+        "Invalid embedded release key"
+    } else {
+        "Invalid embedded release key: ${detail}"
+    }
+}
+
+pub fn updr_parse_spki_pem(pem: str) -> Result<[u8; 32], str> {
+    let begin_marker = "-----BEGIN PUBLIC KEY-----"
+    let end_marker = "-----END PUBLIC KEY-----"
+    let bpos = try { std.text.find(pem.clone(), begin_marker)? } catch { _ => { return .Err(updr_key_err("invalid PEM")) } }
+    let epos = try { std.text.find(pem.clone(), end_marker)? } catch { _ => { return .Err(updr_key_err("invalid PEM")) } }
+    if epos <= bpos + begin_marker.len() {
+        return .Err(updr_key_err("invalid PEM"))
+    }
+    let body = pem[bpos + begin_marker.len()..epos]
+    let clean = ""
+    let i: u64 = 0u64
+    while i < body.len() {
+        let b = body.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            clean.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    if clean.len() == 0u64 {
+        return .Err(updr_key_err("invalid PEM"))
+    }
+    let decoded: Result<Vec<u8>, std.Malformed> = try {
+        .Ok(std.enc.base64_decode_vec(std.bytes.of_str(clean.clone()), .Standard)?)
+    } catch { e => .Err(e) }
+    let der = match decoded {
+        .Ok(d) => d,
+        .Err(_) => { return .Err(updr_key_err("invalid base64")) }
+    }
+    if der.len() != 44u64 {
+        return .Err(updr_key_err("expected a 44-byte Ed25519 SPKI key"))
+    }
+    let j: u64 = 0u64
+    while j < 12u64 {
+        if der[j] != updr_spki_prefix_byte(j) {
+            return .Err(updr_key_err("unexpected public key algorithm"))
+        }
+        j = j + 1u64
+    }
+    let key: [u8; 32] = [0u8; 32]
+    let k: u64 = 0u64
+    while k < 32u64 {
+        key[k] = der[12u64 + k]
+        k = k + 1u64
+    }
+    .Ok(key)
+}
+
+pub fn updr_verify_sig(key: [u8; 32], sums: [u8], sig: [u8]) -> Result<(), str> {
+    if sig.len() != 64u64 {
+        return .Err("Invalid SHA256SUMS signature length")
+    }
+    let sig64: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        sig64[i] = sig[i]
+        i = i + 1u64
+    }
+    match std.crypto.ed25519_verify_bytes(key, sums, sig64) {
+        .Valid => .Ok(())
+        .Invalid => .Err("Invalid SHA256SUMS signature")
+    }
+}
+
+pub fn updr_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn updr_version_valid(version: str) -> bool {
+    if version.len() == 0u64 || version.len() > 100u64 {
+        return false
+    }
+    let first = version.byte(0u64)
+    if !(first >= '0' && first <= '9') {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < version.len() {
+        let b = version.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-'
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    if std.text.contains(version.clone(), "..") {
+        return false
+    }
+    if version.byte(version.len() - 1u64) == '.' {
+        return false
+    }
+    true
+}
+
+pub fn updr_platform() -> Result<(str, str), str> {
+    let cpu = std.os.host_cpu()
+    let arch = match cpu {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+    }
+    let linux = std.os.linux()
+    let macos = std.os.macos()
+    let windows = std.os.windows()
+    if linux && arch == "x86_64" {
+        return .Ok(("linux-x64", "tar.zst"))
+    }
+    if macos && arch == "aarch64" {
+        return .Ok(("darwin-arm64", "tar.xz"))
+    }
+    if windows && arch == "x86_64" {
+        return .Ok(("windows-x64", "zip"))
+    }
+    let osname = if linux { "linux" } else if macos { "macos" } else if windows { "windows" } else { "unknown" }
+    .Err("No Baku build for ${osname}/${arch}")
+}
+
+pub fn updr_validate_target(t: UpdTarget, filename: str, limit: u64) -> Result<(), str> {
+    if t.size < 1u64 || t.size > limit || t.sha256.len() != 64u64 {
+        return .Err("Invalid target metadata for ${filename}")
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if !std.text.is_ascii_hexdigit(t.sha256.byte(i)) {
+            return .Err("Invalid target metadata for ${filename}")
+        }
+        i = i + 1u64
+    }
+    if t.url != "/release/baku/files/${t.sha256}/${filename}" {
+        return .Err("Unexpected release path for ${filename}")
+    }
+    .Ok(())
+}
+
+priv fn updr_json_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            let text = value.text
+            if text.len() == 0u64 {
+                return .None
+            }
+            let i: u64 = 0u64
+            while i < text.len() {
+                let b = text.byte(i)
+                if b < '0' || b > '9' {
+                    return .None
+                }
+                i = i + 1u64
+            }
+            let out: u64 = 0u64
+            let j: u64 = 0u64
+            while j < text.len() {
+                let d = (text.byte(j) - '0').to_u64()
+                if out > (std.u64.MAX - d) / 10u64 {
+                    return .None
+                }
+                out = out * 10u64 + d
+                j = j + 1u64
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn updr_manifest_err(detail: str) -> str {
+    if detail.len() == 0u64 {
+        "Invalid release manifest"
+    } else {
+        "Invalid release manifest: ${detail}"
+    }
+}
+
+pub fn updr_parse_manifest(bytes: [u8], channel: str) -> Result<UpdManifest, str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
+    let value = match parsed {
+        .Ok(v) => v
+        .Err(_) => { return .Err(updr_manifest_err("invalid JSON")) }
+    }
+    if !value.is_object() {
+        return .Err(updr_manifest_err("expected an object"))
+    }
+    let schema_opt = value.get_view("schema")
+    let schema_val = match schema_opt {
+        .Some(v) => v.clone()
+        .None => { return .Err(updr_manifest_err("missing field schema")) }
+    }
+    let schema_num = match updr_json_u64(schema_val) {
+        .Some(n) => n
+        .None => { return .Err(updr_manifest_err("invalid field schema")) }
+    }
+    if schema_num > 4294967295u64 {
+        return .Err(updr_manifest_err("invalid field schema"))
+    }
+    let app_val: Option<str> = match value.get_view("app") {
+        .Some(v) => v.as_str()
+        .None => Option.None
+    }
+    let app = match app_val {
+        .Some(s) => s
+        .None => { return .Err(updr_manifest_err("missing field app")) }
+    }
+    let artifact_val: Option<str> = match value.get_view("artifact") {
+        .Some(v) => v.as_str()
+        .None => Option.None
+    }
+    let artifact = match artifact_val {
+        .Some(s) => s
+        .None => { return .Err(updr_manifest_err("missing field artifact")) }
+    }
+    let channel_val: Option<str> = match value.get_view("channel") {
+        .Some(v) => v.as_str()
+        .None => Option.None
+    }
+    let manifest_channel = match channel_val {
+        .Some(s) => s
+        .None => { return .Err(updr_manifest_err("missing field channel")) }
+    }
+    let release_val = match value.get_view("release") {
+        .Some(v) => v
+        .None => { return .Err(updr_manifest_err("missing field release")) }
+    }
+    if !release_val.is_object() {
+        return .Err(updr_manifest_err("invalid field release"))
+    }
+    let version_val: Option<str> = match release_val.get_view("version") {
+        .Some(v) => v.as_str()
+        .None => Option.None
+    }
+    let version = match version_val {
+        .Some(s) => s
+        .None => { return .Err(updr_manifest_err("missing field release.version")) }
+    }
+    let targets_val = match release_val.get_view("targets") {
+        .Some(v) => v
+        .None => { return .Err(updr_manifest_err("missing field release.targets")) }
+    }
+    let targets_pairs = match targets_val {
+        .Object { keys, values } => {
+            let out = Vec.with_capacity<(str, UpdTarget)>(keys.len())
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let key: str = keys[i].clone()
+                let tv = values[i]
+                if !tv.is_object() {
+                    return .Err(updr_manifest_err("invalid target ${key}"))
+                }
+                let url_val: Option<str> = match tv.get_view("url") {
+                    .Some(v) => v.as_str()
+                    .None => Option.None
+                }
+                let url = match url_val {
+                    .Some(s) => s
+                    .None => { return .Err(updr_manifest_err("missing field url")) }
+                }
+                let sha_val: Option<str> = match tv.get_view("sha256") {
+                    .Some(v) => v.as_str()
+                    .None => Option.None
+                }
+                let sha = match sha_val {
+                    .Some(s) => s
+                    .None => { return .Err(updr_manifest_err("missing field sha256")) }
+                }
+                let size_val: Option<u64> = match tv.get_view("size") {
+                    .Some(v) => updr_json_u64(v.clone())
+                    .None => Option.None
+                }
+                let size = match size_val {
+                    .Some(n) => n
+                    .None => { return .Err(updr_manifest_err("missing field size")) }
+                }
+                out.push((move key, UpdTarget { url: url.clone(), sha256: sha.clone(), size: size }))
+                i = i + 1u64
+            }
+            out
+        }
+        _ => { return .Err(updr_manifest_err("missing field release.targets")) }
+    }
+    if schema_num != 1u64 || app != "baku" || artifact != "cli" || manifest_channel != channel {
+        return .Err("Unexpected Baku channel manifest")
+    }
+    if !updr_version_valid(version.clone()) {
+        return .Err("Invalid release version")
+    }
+    .Ok(UpdManifest { version: version.clone(), targets: targets_pairs })
+}
+
+pub fn updr_manifest_target(m: UpdManifest, key: str) -> Option<UpdTarget> {
+    for pair in m.targets {
+        if pair.0 == key {
+            return .Some(UpdTarget { url: pair.1.url.clone(), sha256: pair.1.sha256.clone(), size: pair.1.size })
+        }
+    }
+    .None
+}
+
+pub fn updr_sha256sums_check(sums: [u8], name: str, sha256: str) -> Result<(), str> {
+    let text_res: Result<str, std.Malformed> = try std.text.from_utf8(sums.to_vec())
+    let text = match text_res {
+        .Ok(t) => t
+        .Err(_) => { return .Err("invalid utf-8 sequence") }
+    }
+    let count: u64 = 0u64
+    let matched = ""
+    let start: u64 = 0u64
+    while start < text.len() {
+        let end = updr_find_nl(text.clone(), start)
+        let raw_line = text[start..end].clone()
+        let had_nl = end < text.len()
+        let line = if had_nl && raw_line.len() > 0u64 && raw_line.byte(raw_line.len() - 1u64) == 13u8 {
+            raw_line[0u64..raw_line.len() - 1u64].clone()
+        } else {
+            raw_line
+        }
+        let sep = updr_find_two_spaces(line.clone())
+        match sep {
+            .Some(pos) => {
+                let digest = line[0u64..pos].clone()
+                let file = line[pos + 2u64..line.len()].clone()
+                if file == name {
+                    count = count + 1u64
+                    matched = digest
+                }
+            }
+            .None => {}
+        }
+        if end >= text.len() {
+            break
+        }
+        start = end + 1u64
+    }
+    if count == 1u64 && matched == sha256 {
+        return .Ok(())
+    }
+    .Err("Missing, conflicting or duplicate signed checksum for ${name}")
+}
+
+priv fn updr_find_nl(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == 10u8 {
+            return i
+        }
+        i = i + 1u64
+    }
+    s.len()
+}
+
+priv fn updr_find_two_spaces(s: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() {
+        if s.byte(i) == 32u8 && s.byte(i + 1u64) == 32u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// ---------------- HTTPS client ----------------
+
+pub fn updr_http_new(channel: str, build_version: str) -> UpdHttp {
+    UpdHttp { user_agent: "baku/${channel}/${build_version}/cli" }
+}
+
+priv fn updr_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000u64
+}
+
+priv fn updr_poll_wait(fd: i32, want_write: bool, timeout_ms: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock } {
+    if timeout_ms == 0u64 {
+        return false
+    }
+    let p = try { std.sys.Poll.open()? } catch { _ => return false }
+    let token = std.sys.Token { raw: 1u64 }
+    let interest = if want_write {
+        std.sys.Interest.of(std.sys.InterestFlag.Writable)
+    } else {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    }
+    let registered = try {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        true
+    } catch {
+        _ => false
+    }
+    if !registered {
+        let _ = try { std.sys.Poll.close(mut p)?; 0i32 } catch { _ => 0i32 }
+        return false
+    }
+    let start = updr_now_ms()
+    let deadline = if timeout_ms > std.u64.MAX - start { std.u64.MAX } else { start + timeout_ms }
+    let out = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let ready = false
+    loop {
+        let now = updr_now_ms()
+        if now >= deadline {
+            break
+        }
+        let rem = deadline - now
+        let slice = if rem > 100u64 { 100u64 } else { rem }
+        out.clear()
+        let wait_ns = slice * 1000000u64
+        let failed = false
+        let n = try {
+            let got = std.sys.Poll.wait(mut p, mut out, .Some(wait_ns))?
+            got
+        } catch {
+            _ => {
+                failed = true
+                0u64
+            }
+        }
+        if failed {
+            break
+        }
+        if n > 0u64 {
+            ready = true
+            break
+        }
+    }
+    let _ = try { std.sys.Poll.deregister(mut p, fd)?; 0i32 } catch { _ => 0i32 }
+    let _ = try { std.sys.Poll.close(mut p)?; 0i32 } catch { _ => 0i32 }
+    ready
+}
+
+priv fn updr_socket_addr(ip_text: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let r: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(ip_text, port)?)
+    } catch {
+        _ => .None
+    }
+    r
+}
+
+priv fn updr_connect_one(sa: std.sys.SocketAddr, timeout_ms: u64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let ms = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
+    let secs = (ms / 1000u64).to_i64()
+    let nsecs = ((ms % 1000u64) * 1000000u64).to_i64()
+    let ts = std.os.Timespec { sec: secs, nsec: nsecs }
+    let r: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(sa, .Some(ts))?)
+    } catch {
+        _ => .None
+    }
+    r
+}
+
+priv fn updr_finish_connect(move fd: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let nb = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false
+    }
+    if nb {
+        return .Some(fd)
+    }
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+priv fn updr_connect_host(host: str, port: u16, timeout_ms: u64) -> Result<std.os.Fd, str>
+    needs { std.sys.Net, std.sys.Dns } {
+    let res: Result<Vec<str>, std.sys.DnsError> = try std.sys.Dns.resolve(host.clone())
+    let addrs = match res {
+        .Ok(v) => v
+        .Err(_) => { return .Err("DNS resolution failed") }
+    }
+    for a in addrs {
+        let sa_opt = updr_socket_addr(a.clone(), port)
+        match sa_opt {
+            .Some(sa) => {
+                let fd_opt = updr_connect_one(sa, timeout_ms)
+                match fd_opt {
+                    .Some(fd) => {
+                        let ready = updr_finish_connect(move fd)
+                        match ready {
+                            .Some(f) => return .Ok(f)
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    .Err("TCP connection failed")
+}
+
+priv fn updr_wait_remaining(deadline_ms: u64, now_ms: u64) -> u64 {
+    if deadline_ms > now_ms { deadline_ms - now_ms } else { 0u64 }
+}
+
+priv fn updr_tls_flush(move s: tls.io.Stream, deadline_ms: u64) -> Result<tls.io.Stream, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    loop (cur: tls.io.Stream = s) {
+        let now = updr_now_ms()
+        if now >= deadline_ms {
+            tls.io.Stream.close(move cur)
+            return .Err("TLS flush timed out")
+        }
+        let fl = tls.io.Stream.flush(mut cur)
+        match fl {
+            .Done => return .Ok(cur)
+            .Pending => {
+                let b = tls.io.Stream.borrow_fd(cur)
+                let raw = b.raw_fd()
+                let step_deadline = if now + updr_STEP_MS < deadline_ms { now + updr_STEP_MS } else { deadline_ms }
+                let wait_ms = updr_wait_remaining(step_deadline, now)
+                let _ = updr_poll_wait(raw, true, wait_ms)
+                continue(cur)
+            }
+            .Failed { error } => {
+                tls.io.Stream.close(move cur)
+                return .Err("TLS flush failed")
+            }
+        }
+    }
+    .Err("TLS flush failed")
+}
+
+priv fn updr_tls_send(move s: tls.io.Stream, request: [u8], deadline_ms: u64) -> Result<tls.io.Stream, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let req_len = request.len()
+    loop (cur: tls.io.Stream = s, sent: bool = false) {
+        let now = updr_now_ms()
+        if now >= deadline_ms {
+            tls.io.Stream.close(move cur)
+            return .Err("HTTPS request timed out")
+        }
+        if !sent {
+            let (s2, flow) = tls.io.Stream.write(move cur, request)
+            match flow {
+                .Moved { n } => {
+                    if n != req_len {
+                        tls.io.Stream.close(move s2)
+                        return .Err("HTTPS request write failed")
+                    }
+                    let s3 = updr_tls_flush(s2, deadline_ms)?
+                    continue(s3, true)
+                }
+                .Blocked => {
+                    let s3 = updr_tls_flush(s2, deadline_ms)?
+                    continue(s3, false)
+                }
+                .Ended => {
+                    tls.io.Stream.close(move s2)
+                    return .Err("HTTPS connection closed")
+                }
+                .Failed { error } => {
+                    tls.io.Stream.close(move s2)
+                    return .Err("HTTPS request write failed")
+                }
+            }
+        } else {
+            return .Ok(cur)
+        }
+    }
+    .Err("HTTPS request write failed")
+}
+
+priv fn updr_tls_exchange(move fd: std.os.Fd, move config: tls.ClientConfig, seed: [u8; 32],
+    request: [u8], deadline_ms: u64, max_bytes: u64, file_fd: i64) -> Result<UpdHttpOut, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Fs,
+        ba_supervisor.SupOs, tls.Tls } {
+    let now_ms = updr_now_ms()
+    if now_ms >= deadline_ms {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("HTTPS connection timed out")
+    }
+    let now_ts = std.sys.Clock.wall()
+    let remaining = deadline_ms - now_ms
+    let hs_res: Result<tls.io.Handshake, tls.Error> = try {
+        .Ok(tls.io.Handshake.client(move config, move fd, seed, now_ts, now_ms, remaining)?)
+    } catch {
+        e => .Err(e)
+    }
+    let hs = match hs_res {
+        .Ok(h) => h
+        .Err(_) => { return .Err("TLS handshake failed") }
+    }
+    loop (state: tls.io.Handshake = hs) {
+        let t = updr_now_ms()
+        if t >= deadline_ms {
+            tls.io.Handshake.close(move state)
+            return .Err("TLS handshake timed out")
+        }
+        let drive: tls.io.Drive = try {
+            tls.io.Handshake.drive(move state, t)?
+        } catch {
+            _ => { return .Err("TLS handshake failed") }
+        }
+        match drive {
+            .Open { stream } => {
+                return updr_read_response(move stream, request, deadline_ms, max_bytes, file_fd)
+            }
+            .Waiting { hs: next } => {
+                let b = tls.io.Handshake.borrow_fd(next)
+                let raw = b.raw_fd()
+                let write = tls.io.Handshake.wants_write(next)
+                let now2 = updr_now_ms()
+                let wait_ms = updr_wait_remaining(deadline_ms, now2)
+                if wait_ms == 0u64 {
+                    tls.io.Handshake.close(move next)
+                    return .Err("TLS handshake timed out")
+                }
+                let slice = if wait_ms > 1000u64 { 1000u64 } else { wait_ms }
+                let _ = updr_poll_wait(raw, write, slice)
+                continue(next)
+            }
+        }
+    }
+    .Err("TLS handshake failed")
+}
+
+priv fn updr_read_response(move s: tls.io.Stream, request: [u8], deadline_ms: u64,
+    max_bytes: u64, file_fd: i64) -> Result<UpdHttpOut, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    let sent = updr_tls_send(move s, request, deadline_ms)?
+    let pending = std.bytes.Bytes.new()
+    let phase: u32 = 0u32
+    let chunked = false
+    let cl_remaining: u64 = 0u64
+    let emitted: u64 = 0u64
+    let data = Vec.new<u8>()
+    let hasher = std.crypto.Sha256.new()
+    let status: u16 = 0u16
+    let out_file = file_fd >= 0i64
+    loop (cur: tls.io.Stream = sent) {
+        let need_read = false
+        while !need_read && phase != 6u32 {
+            if phase == 0u32 {
+                let view = pending.view_of()
+                let hdr_end = updr_header_end(view)
+                if hdr_end < 0i64 {
+                    if pending.len() > 65536u64 {
+                        tls.io.Stream.close(move cur)
+                        return .Err("HTTPS response headers too large")
+                    }
+                    need_read = true
+                } else {
+                    let end = hdr_end.to_u64()
+                    let head = view[0u64..end].to_vec()
+                    pending.consume(end)
+                    let head_res = updr_parse_head(head)
+                    let head = match head_res {
+                        .Ok(h) => h
+                        .Err(e) => {
+                            tls.io.Stream.close(move cur)
+                            return .Err(e)
+                        }
+                    }
+                    status = head.status
+                    if status != 200u16 {
+                        tls.io.Stream.close(move cur)
+                        return .Err("Unexpected HTTP status ${status}")
+                    }
+                    chunked = head.chunked
+                    if chunked {
+                        phase = 2u32
+                    } else {
+                        match head.content_len {
+                            .Some(n) => {
+                                cl_remaining = n
+                                if n == 0u64 { phase = 6u32 } else { phase = 1u32 }
+                            }
+                            .None => { phase = 5u32 }
+                        }
+                    }
+                }
+            } else if phase == 1u32 {
+                if cl_remaining == 0u64 {
+                    phase = 6u32
+                } else if pending.len() == 0u64 {
+                    need_read = true
+                } else {
+                    let plen = pending.len()
+                    let avail = if plen < cl_remaining { plen } else { cl_remaining }
+                    let lim = if max_bytes > emitted { max_bytes - emitted } else { 0u64 }
+                    let take = if avail < lim { avail } else { lim }
+                    if take == 0u64 {
+                        phase = 6u32
+                    } else {
+                        let chunk = pending.view_of()[0u64..take].to_vec()
+                        pending.consume(take)
+                        cl_remaining = cl_remaining - take
+                        emitted = emitted + take
+                        hasher.update(chunk.view_of())
+                        if out_file {
+                            match ba_supervisor.sos_fd_append(file_fd, chunk.view_of()) {
+                                .Ok(_) => {}
+                                .Err(e) => {
+                                    tls.io.Stream.close(move cur)
+                                    return .Err(e)
+                                }
+                            }
+                        } else {
+                            data.push_bytes(chunk.view_of())
+                        }
+                        if emitted >= max_bytes {
+                            phase = 6u32
+                        }
+                    }
+                }
+            } else if phase == 2u32 {
+                let view = pending.view_of()
+                let crlf = updr_find_crlf(view, 0u64)
+                if crlf < 0i64 {
+                    if pending.len() > 1024u64 {
+                        tls.io.Stream.close(move cur)
+                        return .Err("invalid chunked transfer encoding")
+                    }
+                    need_read = true
+                } else {
+                    let line_end = crlf.to_u64()
+                    let line = std.text.from_utf8_lossy(view[0u64..line_end])
+                    let size_res = updr_parse_chunk_size(line)
+                    pending.consume(line_end + 2u64)
+                    let size = match size_res {
+                        .Ok(n) => n
+                        .Err(e) => {
+                            tls.io.Stream.close(move cur)
+                            return .Err(e)
+                        }
+                    }
+                    if size == 0u64 {
+                        phase = 6u32
+                    } else {
+                        cl_remaining = size
+                        phase = 3u32
+                    }
+                }
+            } else if phase == 3u32 {
+                if cl_remaining == 0u64 {
+                    phase = 4u32
+                } else if pending.len() == 0u64 {
+                    need_read = true
+                } else {
+                    let plen = pending.len()
+                    let avail = if plen < cl_remaining { plen } else { cl_remaining }
+                    let lim = if max_bytes > emitted { max_bytes - emitted } else { 0u64 }
+                    let take = if avail < lim { avail } else { lim }
+                    if take == 0u64 {
+                        phase = 6u32
+                    } else {
+                        let chunk = pending.view_of()[0u64..take].to_vec()
+                        pending.consume(take)
+                        cl_remaining = cl_remaining - take
+                        emitted = emitted + take
+                        hasher.update(chunk.view_of())
+                        if out_file {
+                            match ba_supervisor.sos_fd_append(file_fd, chunk.view_of()) {
+                                .Ok(_) => {}
+                                .Err(e) => {
+                                    tls.io.Stream.close(move cur)
+                                    return .Err(e)
+                                }
+                            }
+                        } else {
+                            data.push_bytes(chunk.view_of())
+                        }
+                        if emitted >= max_bytes {
+                            phase = 6u32
+                        }
+                    }
+                }
+            } else if phase == 4u32 {
+                if pending.len() < 2u64 {
+                    need_read = true
+                } else {
+                    let view = pending.view_of()
+                    if view[0u64] == 13u8 && view[1u64] == 10u8 {
+                        pending.consume(2u64)
+                        phase = 2u32
+                    } else {
+                        tls.io.Stream.close(move cur)
+                        return .Err("invalid chunked transfer encoding")
+                    }
+                }
+            } else if phase == 5u32 {
+                if pending.len() == 0u64 {
+                    need_read = true
+                } else {
+                    let plen = pending.len()
+                    let lim = if max_bytes > emitted { max_bytes - emitted } else { 0u64 }
+                    let take = if plen < lim { plen } else { lim }
+                    if take == 0u64 {
+                        phase = 6u32
+                    } else {
+                        let chunk = pending.view_of()[0u64..take].to_vec()
+                        pending.consume(take)
+                        emitted = emitted + take
+                        hasher.update(chunk.view_of())
+                        if out_file {
+                            match ba_supervisor.sos_fd_append(file_fd, chunk.view_of()) {
+                                .Ok(_) => {}
+                                .Err(e) => {
+                                    tls.io.Stream.close(move cur)
+                                    return .Err(e)
+                                }
+                            }
+                        } else {
+                            data.push_bytes(chunk.view_of())
+                        }
+                        if emitted >= max_bytes {
+                            phase = 6u32
+                        }
+                    }
+                }
+            }
+        }
+        if phase == 6u32 {
+            tls.io.Stream.close(move cur)
+            let digest = hasher.finish()
+            let hex = std.enc.hex_32(digest)
+            return .Ok(UpdHttpOut { status: status, data: data, size: emitted, sha256: hex })
+        }
+        let rx = std.bytes.Bytes.new()
+        let (s2, flow) = tls.io.Stream.read(move cur, mut rx)
+        match flow {
+            .Moved { n } => {
+                pending.push_bytes(rx.view_of())
+                continue(s2)
+            }
+            .Blocked => {
+                let b = tls.io.Stream.borrow_fd(s2)
+                let raw = b.raw_fd()
+                let now = updr_now_ms()
+                if now >= deadline_ms {
+                    tls.io.Stream.close(move s2)
+                    return .Err("HTTPS response timed out")
+                }
+                let wait_ms = updr_wait_remaining(deadline_ms, now)
+                let slice = if wait_ms > 1000u64 { 1000u64 } else { wait_ms }
+                let _ = updr_poll_wait(raw, false, slice)
+                continue(s2)
+            }
+            .Ended => {
+                tls.io.Stream.close(move s2)
+                if phase == 5u32 && pending.len() == 0u64 {
+                    let digest = hasher.finish()
+                    let hex = std.enc.hex_32(digest)
+                    return .Ok(UpdHttpOut { status: status, data: data, size: emitted, sha256: hex })
+                }
+                return .Err("HTTPS response ended before body completed")
+            }
+            .Failed { error } => {
+                tls.io.Stream.close(move s2)
+                return .Err("HTTPS response read failed")
+            }
+        }
+    }
+    .Err("HTTPS response read failed")
+}
+
+priv struct UpdHead {
+    pub status: u16,
+    pub chunked: bool,
+    pub content_len: Option<u64>,
+}
+
+priv fn updr_header_end(bytes: [u8]) -> i64 {
+    let i: u64 = 0u64
+    while i + 4u64 <= bytes.len() {
+        if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 && bytes[i + 2u64] == 13u8 && bytes[i + 3u64] == 10u8 {
+            return (i + 4u64).to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn updr_find_crlf(bytes: [u8], from: u64) -> i64 {
+    let i = from
+    while i + 1u64 < bytes.len() {
+        if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn updr_parse_chunk_size(line: str) -> Result<u64, str> {
+    let trimmed = std.text.trim(line)
+    let hex = ""
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 59u8 || b == 32u8 || b == 9u8 {
+            break
+        }
+        hex.push_byte(b)
+        i = i + 1u64
+    }
+    if hex.len() == 0u64 || hex.len() > 16u64 {
+        return .Err("invalid chunked transfer encoding")
+    }
+    let value: u64 = 0u64
+    let j: u64 = 0u64
+    while j < hex.len() {
+        let b = hex.byte(j)
+        let digit: i32 = if b >= '0' && b <= '9' {
+            (b - '0').to_i32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_i32() + 10i32
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_i32() + 10i32
+        } else {
+            -1i32
+        }
+        if digit < 0i32 {
+            return .Err("invalid chunked transfer encoding")
+        }
+        if value > (std.u64.MAX - digit.to_u64()) / 16u64 {
+            return .Err("invalid chunked transfer encoding")
+        }
+        value = value * 16u64 + digit.to_u64()
+        j = j + 1u64
+    }
+    .Ok(value)
+}
+
+priv fn updr_parse_u64_digits(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        v = v * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(v)
+}
+
+priv fn updr_parse_head(head: [u8]) -> Result<UpdHead, str> {
+    let first_end = updr_find_crlf(head, 0u64)
+    if first_end < 0i64 {
+        return .Err("invalid HTTP response")
+    }
+    let line_end = first_end.to_u64()
+    let line = std.text.from_utf8_lossy(head[0u64..line_end])
+    let parts = std.text.split(line.clone(), " ")
+    if parts.len() < 2u64 {
+        return .Err("invalid HTTP response")
+    }
+    let version = parts[0u64]
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .Err("invalid HTTP response")
+    }
+    let status_s = parts[1u64]
+    let status_opt = updr_parse_u64_digits(status_s)
+    let status_v = match status_opt {
+        .Some(n) => n
+        .None => { return .Err("invalid HTTP response") }
+    }
+    if status_s.len() != 3u64 || status_v > 999u64 {
+        return .Err("invalid HTTP response")
+    }
+    let chunked = false
+    let content_len: Option<u64> = .None
+    let pos = line_end + 2u64
+    let done = false
+    while !done && pos < head.len() {
+        let e = updr_find_crlf(head, pos)
+        if e < 0i64 {
+            break
+        }
+        let end = e.to_u64()
+        if end == pos {
+            break
+        }
+        let hline = std.text.from_utf8_lossy(head[pos..end])
+        pos = end + 2u64
+        let colon = updr_find_colon(hline.clone())
+        match colon {
+            .Some(ci) => {
+                let name = std.text.ascii_lower_str(std.text.trim(hline[0u64..ci].clone()))
+                let value = std.text.trim(hline[ci + 1u64..hline.len()].clone())
+                if name == "transfer-encoding" {
+                    let lower = std.text.ascii_lower_str(value.clone())
+                    if lower == "chunked" || std.text.ends_with(lower.clone(), ", chunked") {
+                        chunked = true
+                    } else if lower.len() > 0u64 {
+                        return .Err("unsupported transfer encoding")
+                    }
+                } else if name == "content-length" {
+                    let parsed = updr_parse_u64_digits(value.clone())
+                    match parsed {
+                        .Some(n) => {
+                            content_len = .Some(n)
+                        }
+                        .None => { return .Err("invalid content-length") }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    .Ok(UpdHead { status: status_v.to_u16(), chunked: chunked, content_len: content_len })
+}
+
+priv fn updr_find_colon(s: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 58u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn updr_http_exchange(http: UpdHttp, path: str, max_bytes: u64, file_fd: i64) -> Result<UpdHttpOut, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    let deadline = updr_now_ms() + updr_TIMEOUT_MS
+    let sn = try { tls.ServerName.parse(updr_HOST)? } catch { _ => { return .Err("TLS server name failed") } }
+    let roots = try { tls.TrustStore.system()? } catch { _ => { return .Err("TLS trust store failed") } }
+    let cfg = tls.ClientConfig { server_name: sn, roots: roots }
+    let rb = try { std.sys.Random.bytes(32u64)? } catch { _ => { return .Err("OS random source failed") } }
+    if rb.len() != 32u64 {
+        return .Err("OS random source failed")
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let si: u64 = 0u64
+    while si < 32u64 {
+        seed[si] = rb[si]
+        si = si + 1u64
+    }
+    let now = updr_now_ms()
+    let remaining = updr_wait_remaining(deadline, now)
+    let ct = remaining
+    if ct == 0u64 {
+        return .Err("HTTPS connection timed out")
+    }
+    let fd = updr_connect_host(updr_HOST.clone(), 443u16, ct)?
+    let req = Vec.with_capacity<u8>(256u64)
+    req.push_str("GET ${path} HTTP/1.1\r\n")
+    req.push_str("Host: ${updr_HOST}\r\n")
+    req.push_str("User-Agent: ${http.user_agent}\r\n")
+    req.push_str("Accept: */*\r\n")
+    req.push_str("Accept-Encoding: identity\r\n")
+    req.push_str("Connection: close\r\n\r\n")
+    updr_tls_exchange(move fd, move cfg, seed, req.view_of(), deadline, max_bytes, file_fd)
+}
+
+pub fn updr_http_get(http: UpdHttp, path: str, max_bytes: u64, file_path: str) -> Result<UpdHttpOut, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    if file_path.len() > 0u64 {
+        let open_res = ba_supervisor.sos_open_file_nofollow(file_path.clone(), ba_supervisor.SOS_OPEN_CREATE_NEW, 0o600u32)
+        let fd = match open_res {
+            .Ok(f) => f
+            .Err(e) => { return .Err(e) }
+        }
+        defer { ba_supervisor.sos_close(fd) }
+        return updr_http_exchange(http, path, max_bytes, fd)
+    }
+    updr_http_exchange(http, path, max_bytes, -1i64)
+}
+
+priv fn updr_wrap_fetch_err(path: str, e: str) -> str {
+    if std.text.starts_with(e.clone(), "Unexpected HTTP status ") {
+        e
+    } else {
+        "Downloading ${path}: ${e}"
+    }
+}
+
+pub fn updr_fetch_bytes(http: UpdHttp, path: str, max_bytes: u64) -> Result<Vec<u8>, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    let res = updr_http_get(http, path.clone(), max_bytes, "")
+    match res {
+        .Ok(out) => .Ok(out.data)
+        .Err(e) => .Err(updr_wrap_fetch_err(path, e))
+    }
+}
+
+pub fn updr_fetch_file(http: UpdHttp, url_path: str, max_bytes: u64, dest: str) -> Result<UpdHttpOut, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    let res = updr_http_get(http, url_path.clone(), max_bytes, dest)
+    match res {
+        .Ok(out) => .Ok(out)
+        .Err(e) => .Err(updr_wrap_fetch_err(url_path, e))
+    }
+}
+
+priv fn updr_copy_target_mem(http: UpdHttp, target: UpdTarget) -> Result<Vec<u8>, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    let lim = if target.size >= std.u64.MAX { std.u64.MAX } else { target.size + 1u64 }
+    let res = updr_fetch_bytes(http, target.url.clone(), lim)
+    let data = match res {
+        .Ok(d) => d
+        .Err(e) => { return .Err(e) }
+    }
+    let len = data.len()
+    if len == target.size && updr_sha256_hex(data.view_of()) == target.sha256 {
+        return .Ok(data)
+    }
+    .Err("SHA-256 or size mismatch for ${target.url}")
+}
+
+pub fn updr_download(http: UpdHttp, release: UpdRelease, dest: str) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    let target = release.archive
+    let lim = if target.size >= std.u64.MAX { std.u64.MAX } else { target.size + 1u64 }
+    let res = updr_fetch_file(http, target.url.clone(), lim, dest)
+    let out = match res {
+        .Ok(o) => o
+        .Err(e) => { return .Err(e) }
+    }
+    if out.size == target.size && out.sha256 == target.sha256 {
+        return .Ok(())
+    }
+    .Err("SHA-256 or size mismatch for ${target.url}")
+}
+
+pub fn updr_resolve(channel: str, http: UpdHttp) -> Result<UpdRelease, str>
+    needs { ba_bridge.Bridge, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.TlsRoots, std.sys.Fs, ba_supervisor.SupOs, tls.Tls } {
+    let plat_res = updr_platform()
+    let plat = match plat_res {
+        .Ok(p) => p
+        .Err(e) => { return .Err(e) }
+    }
+    let platform = plat.0
+    let ext = plat.1
+    let manifest_path = "/release/baku/cli/${channel}.json"
+    let bytes_res = updr_fetch_bytes(http, manifest_path, updr_MAX_METADATA + 1u64)
+    let bytes = match bytes_res {
+        .Ok(b) => b
+        .Err(e) => { return .Err(e) }
+    }
+    if bytes.len() > updr_MAX_METADATA {
+        return .Err("Oversized release manifest")
+    }
+    let manifest_res = updr_parse_manifest(bytes.view_of(), channel)
+    let manifest = match manifest_res {
+        .Ok(m) => m
+        .Err(e) => { return .Err(e) }
+    }
+    let version = manifest.version.clone()
+    let sums_target = match updr_manifest_target(UpdManifest { version: manifest.version.clone(), targets: manifest.targets.clone() }, "sha256sums") {
+        .Some(t) => t
+        .None => { return .Err("Missing SHA256SUMS") }
+    }
+    match updr_validate_target(sums_target.clone(), "SHA256SUMS", updr_MAX_METADATA) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let sums = match updr_copy_target_mem(http, sums_target) {
+        .Ok(d) => d
+        .Err(e) => { return .Err(e) }
+    }
+    let sig_target = match updr_manifest_target(UpdManifest { version: manifest.version.clone(), targets: manifest.targets.clone() }, "sha256sums-sig") {
+        .Some(t) => t
+        .None => { return .Err("Missing SHA256SUMS.sig") }
+    }
+    match updr_validate_target(sig_target.clone(), "SHA256SUMS.sig", updr_MAX_METADATA) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let sig = match updr_copy_target_mem(http, sig_target) {
+        .Ok(d) => d
+        .Err(e) => { return .Err(e) }
+    }
+    let pem = ba_bridge.rt_static_str(3u8)
+    let key_res = updr_parse_spki_pem(pem)
+    let key = match key_res {
+        .Ok(k) => k
+        .Err(e) => { return .Err(e) }
+    }
+    match updr_verify_sig(key, sums.view_of(), sig.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let name = "baku-${version}-${platform}.${ext}"
+    let archive_target = match updr_manifest_target(UpdManifest { version: manifest.version.clone(), targets: manifest.targets.clone() }, platform.clone()) {
+        .Some(t) => t
+        .None => { return .Err("No ${platform} build") }
+    }
+    match updr_validate_target(archive_target.clone(), name.clone(), updr_MAX_ARCHIVE) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    match updr_sha256sums_check(sums.view_of(), name.clone(), archive_target.sha256.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(UpdRelease { version: version, platform: platform, ext: ext, archive: archive_target })
+}

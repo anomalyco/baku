@@ -19,7 +19,7 @@ use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_blend::mesh::CustomNormals;
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, StackDecline};
 use ba_eval_gpu::{DEFAULT_BUDGET, Mesh, Modifier, Output};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -1530,7 +1530,7 @@ fn handle(ctx: &mut NativeCommandContext<'_>, p: &Value) -> Result<Value, Comman
 mod tests {
     use super::*;
     use crate::native_core_ops::testkit::Harness;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     fn positions(row: &Value) -> Vec<[f32; 3]> {
         serde_json::from_value(row["positions"].clone()).unwrap()

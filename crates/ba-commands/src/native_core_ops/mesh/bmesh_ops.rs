@@ -9,7 +9,7 @@ use crate::native_core_ops::support::{i64_param, round3, shim, str_param};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_core::bmesh::Mesh;
 use ba_core::dom::ShimError;
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 
 const MAX_BMESH_OPS: usize = 128;
@@ -40,19 +40,22 @@ fn validate_ops(params: &Value) -> Result<&[Value], CommandError> {
             .as_object()
             .ok_or_else(|| validation(format!("ops[{index}] must be an object")))?;
         let name = map.get("op").and_then(Value::as_str);
-        match name.map(|name| (name, ba_spec::specs::mesh::op_schema(name))) {
-            Some((name, Some(schema))) => check_op(index, name, op, &schema)?,
-            Some((name, None)) => {
-                let mut available = ba_spec::specs::mesh::op_names();
-                available.sort_unstable();
-                return Err(validation(format!("Unknown bmesh op '{name}'"))
-                    .with_hint("Use one of the documented bmesh operations.")
-                    .with_details(json!({
-                        "op": name,
-                        "available": available,
-                        "index": index,
-                    })));
-            }
+        match name {
+            Some(name) => match crate::spec_abi::validate_bmesh_op(name, op) {
+                crate::spec_abi::BmeshOpResult::Known { schema, errors } => {
+                    check_op(index, name, op, &schema, errors)?
+                }
+                crate::spec_abi::BmeshOpResult::Unknown { mut available } => {
+                    available.sort_unstable();
+                    return Err(validation(format!("Unknown bmesh op '{name}'"))
+                        .with_hint("Use one of the documented bmesh operations.")
+                        .with_details(json!({
+                            "op": name,
+                            "available": available,
+                            "index": index,
+                        })));
+                }
+            },
             None => {
                 return Err(
                     validation(format!("ops[{index}] requires an 'op' discriminator"))
@@ -67,8 +70,14 @@ fn validate_ops(params: &Value) -> Result<&[Value], CommandError> {
 /// Checks one `ops` entry against its op's own schema (the command schema lists only op
 /// names) and against what the pipeline can hold, naming the entry and the parameters its
 /// op takes.
-fn check_op(index: usize, name: &str, op: &Value, schema: &Value) -> Result<(), CommandError> {
-    let mut errors: Vec<String> = ba_spec::validate_params(op, schema)
+fn check_op(
+    index: usize,
+    name: &str,
+    op: &Value,
+    schema: &Value,
+    op_errors: Vec<String>,
+) -> Result<(), CommandError> {
+    let mut errors: Vec<String> = op_errors
         .into_iter()
         .map(|error| match error.strip_prefix("params") {
             Some(rest) => format!("params.ops[{index}]{rest}"),
@@ -1732,7 +1741,22 @@ mod tests {
             "merge_by_distance" => json!({"op": name, "distance": 0.001}),
             _ => json!({"op": name}),
         };
-        let names = ba_spec::specs::mesh::op_names();
+        let names = [
+            "subdivide",
+            "extrude",
+            "bevel",
+            "smooth",
+            "triangulate",
+            "recalc_normals",
+            "scale_verts",
+            "transform",
+            "noise_displace",
+            "gaussian_deform",
+            "merge_by_distance",
+            "inset",
+            "set_smooth_shading",
+        ]
+        .map(str::to_string);
         assert_eq!(names.len(), 13);
         for name in &names {
             let mut h = Harness::factory();

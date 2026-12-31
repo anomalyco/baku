@@ -1,0 +1,722 @@
+namespace ba_cli
+
+// Local frame QA and registered `image.stats` / `image.diff` / `image.resize`
+// commands, with exact parity with `crates/ba-cli/src/image.rs`.
+
+pub const IMAGE_HELP: str = r#"ba image stats PATH|GLOB... [--box BOX] [--layer NAME] [--luma-above N] [--luma-below N] [--mask 'r>80,g<25,b<40']
+ba image diff (A B | --sequence 'frame_*.png') [--box BOX] [--layer NAME] [--threshold N]
+ba image resize IN OUT (--model | --max-edge N | --width W --height H) [--layer NAME]
+BOX: x0,y0,x1,y1 inclusive, clamped pixels from top left; decimals or norm: use 0..1.
+JSON lines: RGB8 (EXR linear → clipped sRGB8; default R/G/B, beauty, Combined), alpha ignored; Rec.709 luma, nearest-rank percentiles.
+0..255: strict luma bounds; changed if any RGB delta > N (default 0); identical is exact, infinite PSNR is null.
+resize: reads PNG/JPEG/WebP/TIFF/EXR and writes .png or .jpg/.jpeg; --model fits longest edge <= 1568 px within the 5 MiB base64 budget (never upscales).
+"#;
+
+priv fn img_rt(sub: u8, raw: str) -> i32 needs { ba_bridge.Bridge } {
+    let payload = Vec.new<u8>()
+    payload.push_byte(sub)
+    ba_bridge.push_lp(mut payload, std.bytes.of_str(raw))
+    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_IMAGE_OP, payload)
+}
+
+priv fn img_op(sub: u8, params: std.json.Value) -> Result<std.json.Value, str>
+    needs { ba_bridge.Bridge, std.sys.Stdio } {
+    let raw = std.json.Value.encode(params)
+    let rc = img_rt(sub, raw)
+    if rc == 0 {
+        let out = ba_bridge.take_out_str()
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(out)
+        match parsed {
+            .Ok(v) => return .Ok(v)
+            .Err(_) => return .Err("invalid image response JSON")
+        }
+    }
+    if rc == 1 {
+        let raw_err = ba_bridge.take_out_str()
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw_err)
+        match parsed {
+            .Ok(v) => {
+                if ba_protocol.json_str(v, "message") is .Some(msg) {
+                    return .Err(msg)
+                }
+                return .Err(raw_err)
+            }
+            .Err(_) => return .Err(raw_err)
+        }
+    }
+    .Err(ba_bridge.take_err_str())
+}
+
+priv fn img_u64_parse(raw: str) -> Option<u64> {
+    if raw.len() == 0 {
+        return .None
+    }
+    let text = raw.clone()
+    if raw.byte(0) == 43u8 {
+        if raw.len() < 2 {
+            return .None
+        }
+        text = raw[1..raw.len()].clone()
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) {
+            return .None
+        }
+        i = i + 1
+    }
+    try {
+        .Some(std.text.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn img_i64_parse(raw: str) -> Option<i64> {
+    if raw.len() == 0 {
+        return .None
+    }
+    let text = raw.clone()
+    let first = raw.byte(0)
+    if first == 43u8 {
+        if raw.len() < 2 {
+            return .None
+        }
+        let rest: str = raw[1..raw.len()].clone()
+        let i: u64 = 0
+        while i < rest.len() {
+            if !std.text.is_ascii_digit(rest.byte(i)) {
+                return .None
+            }
+            i = i + 1
+        }
+        text = rest
+    } else {
+        let start: u64 = if first == 45u8 { 1u64 } else { 0u64 }
+        if start >= raw.len() {
+            return .None
+        }
+        let j: u64 = start
+        while j < raw.len() {
+            if !std.text.is_ascii_digit(raw.byte(j)) {
+                return .None
+            }
+            j = j + 1
+        }
+        text = raw.clone()
+    }
+    try {
+        .Some(std.text.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn img_f64_parse(raw: str) -> Option<f64> {
+    if raw.len() == 0 {
+        return .None
+    }
+    let text = raw.clone()
+    if raw.byte(0) == 43u8 {
+        if raw.len() < 2 {
+            return .None
+        }
+        let next = raw.byte(1)
+        if next == 43u8 || next == 45u8 {
+            return .None
+        }
+        text = raw[1..raw.len()].clone()
+    }
+    let parsed: Result<f64, std.Malformed> = try std.num.parse_f64(text)
+    match parsed {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn img_u8_parse(raw: str) -> Option<u8> {
+    match img_u64_parse(raw) {
+        .Some(n) => {
+            if n <= 255u64 {
+                return .Some(n.to_u8())
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn img_u32_parse_pos(raw: str) -> Option<u32> {
+    match img_u64_parse(raw) {
+        .Some(n) => {
+            if n >= 1u64 && n <= 4294967295u64 {
+                return .Some(n.to_u32())
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn img_box_error(raw: str) -> Option<str> {
+    let invalid = "expected --box x0,y0,x1,y1 (integer pixels or norm:0,0,1,1)"
+    let normalized = std.text.contains(raw, ".")
+    let values = raw.clone()
+    let colon: u64 = 0
+    let has_colon = false
+    let k: u64 = 0
+    while k < raw.len() {
+        if raw.byte(k) == 58u8 {
+            colon = k
+            has_colon = true
+            break
+        }
+        k = k + 1
+    }
+    if has_colon {
+        let prefix: str = raw[0..colon].clone()
+        let rest: str = raw[colon + 1..raw.len()].clone()
+        if prefix == "norm" {
+            normalized = true
+            values = rest
+        } else if prefix == "px" {
+            normalized = false
+            values = rest
+        }
+    }
+    let parts = std.text.split(values, ",")
+    if parts.len() < 4 {
+        return .Some(invalid)
+    }
+    let coords = Vec.with_capacity<f64>(4u64)
+    let i: u64 = 0
+    while i < 4 {
+        let part = parts[i].trim()
+        let text = part.clone()
+        if normalized {
+            let parsed = img_f64_parse(text)
+            let .Some(v) = parsed else {
+                return .Some(invalid)
+            }
+            if !(v >= 0.0 && v <= 1.0) {
+                return .Some(invalid)
+            }
+            coords.push(v)
+        } else {
+            let parsed = img_i64_parse(text)
+            let .Some(v) = parsed else {
+                return .Some(invalid)
+            }
+            coords.push(v.to_f64())
+        }
+        i = i + 1
+    }
+    if parts.len() != 4 || coords[0] > coords[2] || coords[1] > coords[3] {
+        return .Some(invalid)
+    }
+    .None
+}
+
+priv fn img_mask_error(raw: str) -> Option<str> {
+    let terms = std.text.split(raw, ",")
+    for term in terms {
+        let bad = "invalid --mask term '${term}'; use e.g. 'r>80,g<25,b<40'"
+        let trimmed = term.trim()
+        if trimmed.len() == 0 {
+            return .Some(bad)
+        }
+        let c = trimmed.byte(0)
+        if c != 114u8 && c != 103u8 && c != 98u8 {
+            return .Some(bad)
+        }
+        let rest = trimmed[1..trimmed.len()].clone().trim()
+        let matched = false
+        let val_text = ""
+        if std.text.starts_with(rest, "<=") {
+            matched = true
+            val_text = rest[2..rest.len()].clone()
+        } else if std.text.starts_with(rest, ">=") {
+            matched = true
+            val_text = rest[2..rest.len()].clone()
+        } else if std.text.starts_with(rest, "<") {
+            matched = true
+            val_text = rest[1..rest.len()].clone()
+        } else if std.text.starts_with(rest, ">") {
+            matched = true
+            val_text = rest[1..rest.len()].clone()
+        } else if std.text.starts_with(rest, "=") {
+            matched = true
+            val_text = rest[1..rest.len()].clone()
+        }
+        if !matched {
+            return .Some(bad)
+        }
+        let vt = val_text.trim()
+        if img_u8_parse(vt) is .None {
+            return .Some(bad)
+        }
+    }
+    .None
+}
+
+priv fn img_split_eq(arg: str) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < arg.len() {
+        if arg.byte(i) == 61u8 {
+            let left: str = arg[0..i].clone()
+            let right: str = arg[i + 1..arg.len()].clone()
+            return .Some((move left, move right))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn img_resolve_local(raw: str) -> Result<str, str> needs { std.sys.Env } {
+    if std.text.starts_with(raw, "//") {
+        return .Err("${raw}: scene-relative paths are not supported here; pass a path relative to the working directory, or an absolute one")
+    }
+    if std.text.starts_with(raw, "~") {
+        return .Ok(ba_protocol.expand_home(raw))
+    }
+    .Ok(raw.clone())
+}
+
+priv fn img_resize_target(model: bool, max_edge: Option<u32>, width: Option<u32>, height: Option<u32>) -> Result<(), str> {
+    let modes: u64 = (if model { 1u64 } else { 0u64 })
+        + (if max_edge is .Some(_) { 1u64 } else { 0u64 })
+        + (if width is .Some(_) || height is .Some(_) { 1u64 } else { 0u64 })
+    if modes != 1u64 {
+        return .Err("resize requires exactly one of --model, --max-edge N, or --width W --height H")
+    }
+    if model {
+        return .Ok(())
+    }
+    if max_edge is .Some(edge) {
+        if edge == 0u32 {
+            return .Err("max_edge must be at least 1")
+        }
+        return .Ok(())
+    }
+    match (width, height) {
+        (.Some(w), .Some(h)) => {
+            if w >= 1u32 && h >= 1u32 {
+                return .Ok(())
+            }
+            .Err("width and height must be at least 1")
+        }
+        _ => .Err("pass both --width and --height together")
+    }
+}
+
+priv fn img_print_row(v: std.json.Value, pretty: bool) needs { std.sys.Stdio } {
+    cli_print_json(v, pretty)
+}
+
+priv fn img_emit_rows(rows: std.json.Value, pretty: bool) needs { std.sys.Stdio } {
+    if rows is .List { items } {
+        let i: u64 = 0
+        while i < items.len() {
+            img_print_row(items[i].clone(), pretty)
+            i = i + 1
+        }
+    }
+}
+
+priv fn img_expand_pattern(pattern: str) -> Result<Vec<str>, str>
+    needs { ba_bridge.Bridge, std.sys.Stdio } {
+    let v = img_op(4u8, std.json.Value.Str { value: pattern.clone() })?
+    let out = Vec.new<str>()
+    if v is .List { items } {
+        let i: u64 = 0
+        while i < items.len() {
+            if items[i].as_str() is .Some(s) {
+                out.push(s)
+            }
+            i = i + 1
+        }
+    }
+    .Ok(out)
+}
+
+priv fn img_build_measure_params(
+    files: Vec<str>,
+    box_opt: Option<str>,
+    layer_opt: Option<str>,
+    luma_above: Option<f64>,
+    luma_below: Option<f64>,
+    mask_opt: Option<str>,
+    threshold_opt: Option<u8>,
+) -> std.json.Value {
+    let p = std.json.object()
+    let arr = ba_protocol.json_empty_arr()
+    for f in files {
+        ba_protocol.json_arr_push(mut arr, std.json.Value.Str { value: f.clone() })
+    }
+    p.push("files", arr)
+    if box_opt is .Some(b) {
+        p.push("box", std.json.Value.Str { value: b.clone() })
+    }
+    if layer_opt is .Some(l) {
+        p.push("layer", std.json.Value.Str { value: l.clone() })
+    }
+    if luma_above is .Some(n) {
+        p.push("luma_above", std.json.Value.from_f64(n))
+    }
+    if luma_below is .Some(n) {
+        p.push("luma_below", std.json.Value.from_f64(n))
+    }
+    if mask_opt is .Some(m) {
+        p.push("mask", std.json.Value.Str { value: m.clone() })
+    }
+    if threshold_opt is .Some(t) {
+        p.push("threshold", std.json.Value.from_u64(t.to_u64()))
+    }
+    p.finish()
+}
+
+priv fn img_exec_resize(g: Globals, args: Vec<str>) -> Result<(), str> needs { std.sys.Env, std.sys.Stdio, ba_bridge.Bridge } {
+    let paths = Vec.new<str>()
+    let flags = Vec.new<str>()
+    let model = false
+    let max_edge: Option<u32> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let layer: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--" {
+            let j: u64 = i + 1
+            while j < args.len() {
+                paths.push(args[j].clone())
+                j = j + 1
+            }
+            break
+        }
+        if !arg.starts_with("-") {
+            paths.push(arg)
+            i = i + 1
+            continue
+        }
+        let flag = arg.clone()
+        let inline: Option<str> = .None
+        if img_split_eq(arg.clone()) is .Some(pair) {
+            flag = pair.0.clone()
+            inline = .Some(pair.1.clone())
+        }
+        if flags.contains(flag) {
+            return .Err("duplicate ${flag}")
+        }
+        flags.push(flag.clone())
+        if flag == "--model" {
+            if inline is .Some(_) {
+                return .Err("--model does not take a value")
+            }
+            model = true
+            i = i + 1
+            continue
+        }
+        let value = ""
+        if inline is .Some(v) {
+            value = v
+        } else {
+            i = i + 1
+            if i >= args.len() {
+                return .Err("expected a value for ${flag}")
+            }
+            value = args[i].clone()
+        }
+        if value.len() == 0 || std.text.starts_with(value, "--") {
+            return .Err("expected a value for ${flag}")
+        }
+        if flag == "--max-edge" {
+            let parsed = img_u32_parse_pos(value)
+            let .Some(n) = parsed else {
+                return .Err("--max-edge expects a positive integer")
+            }
+            max_edge = .Some(n)
+        } else if flag == "--width" {
+            let parsed = img_u32_parse_pos(value)
+            let .Some(n) = parsed else {
+                return .Err("--width expects a positive integer")
+            }
+            width = .Some(n)
+        } else if flag == "--height" {
+            let parsed = img_u32_parse_pos(value)
+            let .Some(n) = parsed else {
+                return .Err("--height expects a positive integer")
+            }
+            height = .Some(n)
+        } else if flag == "--layer" {
+            layer = .Some(value.clone())
+        } else {
+            return .Err("unknown image resize option: ${flag}")
+        }
+        i = i + 1
+    }
+    if paths.len() != 2 {
+        return .Err("resize needs exactly two paths: IN OUT")
+    }
+    let input = img_resolve_local(paths[0].clone())?
+    let output = img_resolve_local(paths[1].clone())?
+    img_resize_target(model, max_edge, width, height)?
+    let p = std.json.object()
+    p.push("path", std.json.Value.Str { value: input.clone() })
+    p.push("out", std.json.Value.Str { value: output.clone() })
+    if layer is .Some(l) {
+        p.push("layer", std.json.Value.Str { value: l.clone() })
+    }
+    if model {
+        p.push("model", std.json.Value.Bool { value: true })
+    }
+    if max_edge is .Some(n) {
+        p.push("max_edge", std.json.Value.from_u64(n.to_u64()))
+    }
+    if width is .Some(n) {
+        p.push("width", std.json.Value.from_u64(n.to_u64()))
+    }
+    if height is .Some(n) {
+        p.push("height", std.json.Value.from_u64(n.to_u64()))
+    }
+    let _ = img_op(3u8, p.finish())?
+    .Ok(())
+}
+
+priv fn img_execute(g: Globals, args: Vec<str>) -> Result<(), str>
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env } {
+    if args.len() > 0 && args[0] == "resize" {
+        let rest = Vec.with_capacity<str>(args.len() - 1)
+        let k: u64 = 1
+        while k < args.len() {
+            rest.push(args[k].clone())
+            k = k + 1
+        }
+        return img_exec_resize(g, rest)
+    }
+    if args.len() == 0 {
+        return .Err("expected image stats, image diff, or image resize")
+    }
+    let action = args[0].clone()
+    if action != "stats" && action != "diff" {
+        return .Err("expected image stats, image diff, or image resize")
+    }
+    let box_opt: Option<str> = .None
+    let layer_opt: Option<str> = .None
+    let luma_above: Option<f64> = .None
+    let luma_below: Option<f64> = .None
+    let mask_opt: Option<str> = .None
+    let threshold: u8 = 0u8
+    let sequence: Option<str> = .None
+    let paths = Vec.new<str>()
+    let flags = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--" {
+            let j: u64 = i + 1
+            while j < args.len() {
+                paths.push(args[j].clone())
+                j = j + 1
+            }
+            break
+        }
+        if !arg.starts_with("-") {
+            paths.push(arg)
+            i = i + 1
+            continue
+        }
+        let flag = arg.clone()
+        let inline: Option<str> = .None
+        if img_split_eq(arg.clone()) is .Some(pair) {
+            flag = pair.0.clone()
+            inline = .Some(pair.1.clone())
+        }
+        if flags.contains(flag) {
+            return .Err("duplicate ${flag}")
+        }
+        flags.push(flag.clone())
+        let value = ""
+        if inline is .Some(v) {
+            value = v
+        } else {
+            i = i + 1
+            if i >= args.len() {
+                return .Err("expected a value for ${flag}")
+            }
+            value = args[i].clone()
+        }
+        if value.len() == 0 || std.text.starts_with(value, "--") {
+            return .Err("expected a value for ${flag}")
+        }
+        if flag == "--box" {
+            if img_box_error(value) is .Some(e) {
+                return .Err(e)
+            }
+            box_opt = .Some(value.clone())
+        } else if flag == "--layer" {
+            layer_opt = .Some(value.clone())
+        } else if action == "stats" && (flag == "--luma-above" || flag == "--luma-below") {
+            let parsed = img_f64_parse(value)
+            let ok = false
+            let n: f64 = 0.0
+            if parsed is .Some(v) {
+                if v >= 0.0 && v <= 255.0 {
+                    ok = true
+                    n = v
+                }
+            }
+            if !ok {
+                return .Err("${flag} expects a number in 0..255")
+            }
+            if flag == "--luma-above" {
+                luma_above = .Some(n)
+            } else {
+                luma_below = .Some(n)
+            }
+        } else if action == "stats" && flag == "--mask" {
+            if img_mask_error(value) is .Some(e) {
+                return .Err(e)
+            }
+            mask_opt = .Some(value.clone())
+        } else if action == "diff" && flag == "--threshold" {
+            let parsed = img_u8_parse(value)
+            let .Some(t) = parsed else {
+                return .Err("--threshold expects an integer in 0..255")
+            }
+            threshold = t
+        } else if action == "diff" && flag == "--sequence" {
+            sequence = .Some(value.clone())
+        } else {
+            return .Err("unknown image ${action} option: ${flag}")
+        }
+        i = i + 1
+    }
+    if action == "stats" {
+        if paths.len() == 0 {
+            return .Err("stats needs at least one path or glob")
+        }
+        let files = Vec.new<str>()
+        for path in paths {
+            let matched = img_expand_pattern(path)?
+            for item in matched {
+                files.push(item.clone())
+            }
+        }
+        let params = img_build_measure_params(files, box_opt, layer_opt, luma_above, luma_below, mask_opt, .None)
+        let rows = img_op(1u8, params)?
+        img_emit_rows(rows, g.pretty)
+        return .Ok(())
+    }
+    let files = Vec.new<str>()
+    if sequence is .None {
+        if paths.len() != 2 {
+            return .Err("diff needs two paths or --sequence 'frame_*.png'")
+        }
+        files.push(paths[0].clone())
+        files.push(paths[1].clone())
+    } else if paths.len() == 0 {
+        let seq = sequence ?? ""
+        let matched = img_expand_pattern(seq)?
+        for item in matched {
+            files.push(item.clone())
+        }
+    } else {
+        return .Err("diff needs two paths or --sequence 'frame_*.png'")
+    }
+    if files.len() < 2 {
+        return .Err("--sequence needs at least two frames")
+    }
+    let params = img_build_measure_params(files, box_opt, layer_opt, .None, .None, .None, .Some(threshold))
+    let rows = img_op(2u8, params)?
+    img_emit_rows(rows, g.pretty)
+    .Ok(())
+}
+
+/// Execute `ba image [args...]` and return the process exit status.
+pub fn exec_image(g: Globals, args: Vec<str>) -> i32
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Env } {
+    let show_help = args.len() == 0
+    if !show_help {
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--" {
+                break
+            }
+            if args[i] == "-h" || args[i] == "--help" {
+                show_help = true
+                break
+            }
+            i = i + 1
+        }
+    }
+    if show_help {
+        cli_print_text(IMAGE_HELP)
+        return EXIT_OK
+    }
+    match img_execute(g, args) {
+        .Ok(_) => EXIT_OK
+        .Err(message) => cli_print_err(
+            cli_err_hint("VALIDATION_ERROR", message, "See ba image --help."),
+            g.pretty,
+        )
+    }
+}
+
+/// Local interception for registered `image.stats`, `image.diff`, `image.resize`.
+pub fn exec_image_command(g: Globals, cmd: str, params: std.json.Value) -> Option<i32>
+    needs { ba_bridge.Bridge, std.sys.Stdio } {
+    let sub: u8 = if cmd == "image.stats" {
+        1u8
+    } else if cmd == "image.diff" {
+        2u8
+    } else if cmd == "image.resize" {
+        3u8
+    } else {
+        return .None
+    }
+    match img_op(sub, params.clone()) {
+        .Err(message) => {
+            let rc = cli_print_err(
+                cli_err_hint(
+                    "VALIDATION_ERROR",
+                    message,
+                    "See ba describe image.stats, image.diff, or image.resize.",
+                ),
+                g.pretty,
+            )
+            return .Some(rc)
+        }
+        .Ok(value) => {
+            if cmd == "image.resize" {
+                cli_print_json(value, g.pretty)
+                return .Some(EXIT_OK)
+            }
+            let batch = ba_protocol.json_obj_get(params, "sequence").is_some()
+                || ba_protocol.json_obj_get(params, "paths").is_some()
+            if batch {
+                let o = std.json.object()
+                o.push("results", value)
+                cli_print_json(o.finish(), g.pretty)
+                return .Some(EXIT_OK)
+            }
+            if value is .List { items } {
+                if items.len() == 0 {
+                    let rc = cli_print_err(
+                        cli_err_hint(
+                            "VALIDATION_ERROR",
+                            "No image",
+                            "See ba describe image.stats, image.diff, or image.resize.",
+                        ),
+                        g.pretty,
+                    )
+                    return .Some(rc)
+                }
+                cli_print_json(items[items.len() - 1].clone(), g.pretty)
+                return .Some(EXIT_OK)
+            }
+            cli_print_json(value, g.pretty)
+            .Some(EXIT_OK)
+        }
+    }
+}

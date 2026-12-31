@@ -4,7 +4,7 @@ use super::super::support::{invalid_state, not_found, shim};
 use super::capture;
 use super::math::V3;
 use ba_core::dom::{Kind, NativeEngine};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::json;
 
 pub use ba_core::dom::Handle;
@@ -250,7 +250,7 @@ mod tests {
     use super::super::capture;
     use super::*;
     use crate::native_core_ops::testkit::Harness;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     #[test]
     fn created_mesh_reads_back() {

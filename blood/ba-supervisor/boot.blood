@@ -1,0 +1,274 @@
+namespace ba_supervisor
+
+pub const LINE_PREFIX: str = "[ba-daemon] boot: "
+pub const LOG_TAIL_BYTES: u64 = 4000u64
+pub const RESIDENCY_PARK_WAIT_MS: u64 = 120000u64
+
+pub fn socket_bind_denied_hint() -> str needs { SupOs } {
+    if sos_is_windows() {
+        "Unix socket bind was denied. Use a writable BAKU_RUNTIME_DIR=C:\\baku and check that the sandbox permits local sockets."
+    } else {
+        "Unix socket bind was denied. Use a short writable directory (BAKU_RUNTIME_DIR=/tmp/baku). If it is already writable, allow Unix socket binding in the sandbox or run outside it."
+    }
+}
+
+pub fn gpu_unavailable_hint() -> str {
+    "No usable GPU device (Metal on macOS). Start with BAKU_GPU=0 for CPU work, or run where the sandbox permits GPU access."
+}
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Exec,
+    Setup,
+    Lock,
+    Residency,
+    Blender,
+    Devices,
+    Socket,
+}
+
+pub fn stage_all() -> [Stage; 7] {
+    [Stage.Exec, Stage.Setup, Stage.Lock, Stage.Residency,
+        Stage.Blender, Stage.Devices, Stage.Socket]
+}
+
+pub fn stage_name(stage: Stage) -> str {
+    match stage {
+        .Exec => "exec"
+        .Setup => "setup"
+        .Lock => "lock"
+        .Residency => "residency"
+        .Blender => "blender"
+        .Devices => "devices"
+        .Socket => "socket"
+    }
+}
+
+pub fn stage_desc(stage: Stage) -> str {
+    match stage {
+        .Exec => "process start and library load"
+        .Setup => "daemon setup"
+        .Lock => "taking the session's lock"
+        .Residency => "waiting for a GPU residency permit"
+        .Blender => "Blender initialisation"
+        .Devices => "config and Cycles device"
+        .Socket => "binding the socket"
+    }
+}
+
+pub fn stage_parse(name: str) -> Option<Stage> {
+    for st in stage_all() {
+        if stage_name(st) == name {
+            return .Some(st)
+        }
+    }
+    .None
+}
+
+pub fn stage_stall_budget_ms(stage: Stage, stall_ms: u64) -> u64 {
+    match stage {
+        .Residency => RESIDENCY_PARK_WAIT_MS + stall_ms
+        _ => stall_ms
+    }
+}
+
+pub fn boot_enter_stage(stage: Stage) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${LINE_PREFIX}${stage_name(stage)}")
+}
+
+pub fn boot_enter(stage: u32) needs { std.sys.Stdio } {
+    let st: Stage = match stage {
+        0u32 => Stage.Setup
+        1u32 => Stage.Lock
+        2u32 => Stage.Blender
+        3u32 => Stage.Devices
+        4u32 => Stage.Socket
+        5u32 => Stage.Residency
+        _ => { return }
+    }
+    boot_enter_stage(st)
+}
+
+pub fn boot_diagnosis(stage_name_text: str, log_tail: str) -> Option<(str, str)> needs { SupOs } {
+    let log = try { std.text.rsplit_once(log_tail.clone(), LINE_PREFIX)?.after.clone() } catch { _ => log_tail.clone() }
+    let lines = std.text.lines(log.clone())
+    let error_line: Option<str> = .None
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let idx = lines.len() - 1u64 - i
+        let line = lines[idx].clone()
+        if std.text.starts_with(line.clone(), "daemon error: ") {
+            error_line = .Some(line[14..].clone())
+            break
+        }
+        i = i + 1u64
+    }
+    if stage_name_text == "socket" {
+        match error_line {
+            .Some(err) => {
+                let hint = socket_bind_denied_hint()
+                if std.text.starts_with(err.clone(), "cannot bind ") &&
+                    (std.text.ends_with(err.clone(), hint.clone()) ||
+                        std.text.contains(err.clone(), ": Operation not permitted") ||
+                        std.text.contains(err.clone(), ": Permission denied")) {
+                    return .Some(("socket_bind_denied", hint))
+                }
+                .None
+            }
+            .None => .None
+        }
+    } else if stage_name_text == "blender" || stage_name_text == "devices" {
+        let source = match error_line {
+            .Some(e) => e
+            .None => log.clone()
+        }
+        let lower = std.text.ascii_lower_str(source)
+        let phrases = [
+            "no gpu backend could be initialised",
+            "no gpu backend could be initialized",
+            "no usable gpu device",
+            "no gpu device",
+            "no metal device",
+            "no usable metal device",
+            "no supported metal device",
+            "failed to create metal device",
+            "mtlcreatesystemdefaultdevice returned nil",
+            "mtlcreatesystemdefaultdevice() returned nil",
+        ]
+        for p in phrases {
+            if std.text.contains(lower.clone(), p) {
+                return .Some(("gpu_unavailable", gpu_unavailable_hint()))
+            }
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+priv struct BootLog {
+    pub path: str,
+    pub start: u64,
+    pub read_to: u64,
+    pub partial: Vec<u8>,
+    pub stage: Stage,
+}
+
+priv fn boot_log_new(path: str, start: u64) -> BootLog {
+    BootLog {
+        path: path.clone(),
+        start: start,
+        read_to: start,
+        partial: Vec.new<u8>(),
+        stage: Stage.Exec,
+    }
+}
+
+priv fn boot_log_advance(mut b: BootLog) -> bool needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(b.path.clone())? } catch { std.sys.IoError { .. } => {
+        return false
+    } }
+    if raw.len() < b.read_to {
+        return false
+    }
+    if raw.len() > b.read_to {
+        let n = raw.len() - b.read_to
+        let chunk = Vec.with_capacity<u8>(n)
+        chunk.push_bytes(raw[b.read_to..raw.len()])
+        b.partial.push_bytes(chunk)
+        b.read_to = raw.len()
+    }
+    let entered = false
+    loop {
+        let found: i64 = -1i64
+        let j: u64 = 0u64
+        while j < b.partial.len() {
+            if b.partial[j] == 10u8 {
+                found = j.to_i64()
+                break
+            }
+            j = j + 1u64
+        }
+        if found < 0i64 {
+            break
+        }
+        let end = found.to_u64()
+        let line = Vec.with_capacity<u8>(end + 1u64)
+        line.push_bytes(b.partial[0u64..end + 1u64])
+        let rest = Vec.with_capacity<u8>(b.partial.len() - end - 1u64)
+        if end + 1u64 < b.partial.len() {
+            rest.push_bytes(b.partial[end + 1u64..b.partial.len()])
+        }
+        b.partial = rest
+        let text = std.text.from_utf8_lossy(line)
+        let trimmed = std.text.trim_end(text)
+        if std.text.starts_with(trimmed.clone(), LINE_PREFIX) {
+            let name = trimmed[LINE_PREFIX.len()..].clone()
+            match stage_parse(name) {
+                .Some(st) => {
+                    b.stage = st
+                    entered = true
+                }
+                .None => {}
+            }
+        }
+    }
+    entered
+}
+
+priv fn boot_log_tail(b: BootLog, limit: u64) -> str needs { std.sys.Fs } {
+    tail_file(b.path.clone(), b.start, limit)
+}
+
+pub fn boot_wait_ready(pid: u32, log_path: str, log_start: u64, stall_ms: u64, ready: () -> bool) -> Result<(), SupError> needs { SupOs, std.sys.Fs } {
+    let blog = boot_log_new(log_path.clone(), log_start)
+    let last_cpu = sos_proc_cpu_ns(pid)
+    let progressed = sos_mono_ms()
+    loop {
+        let (kind, val) = sos_waitpid_nb(pid)
+        if kind == 1i32 || kind == 2i32 {
+            let _ = boot_log_advance(mut blog)
+            let status = if kind == 1i32 {
+                "exit code: ${val}"
+            } else {
+                "signal: ${val}"
+            }
+            let err = SupError.daemon_exited(pid, blog.stage, status, log_path.clone(),
+                boot_log_tail(blog, LOG_TAIL_BYTES))
+            return .Err(err)
+        }
+        if ready() {
+            return .Ok(())
+        }
+        let used = sos_proc_cpu_ns(pid)
+        let changed = boot_log_advance(mut blog)
+        if changed || used != last_cpu {
+            last_cpu = used
+            progressed = sos_mono_ms()
+        } else {
+            let budget = stage_stall_budget_ms(blog.stage, stall_ms)
+            if sos_mono_ms() - progressed >= budget {
+                let _ = sos_proc_signal(pid, 0u64, false)
+                let until = sos_mono_ms() + 250u64
+                let reaped = false
+                while sos_mono_ms() < until {
+                    let (k, _) = sos_waitpid_nb(pid)
+                    if k == 1i32 || k == 2i32 {
+                        reaped = true
+                        break
+                    }
+                    sos_sleep_ms(5u64)
+                }
+                if !reaped {
+                    let _ = sos_proc_signal(pid, 0u64, true)
+                    let (k, _) = sos_waitpid_nb(pid)
+                    let _ = k
+                }
+                let err = SupError.boot_stalled(pid, blog.stage, budget.to_f64() / 1000.0,
+                    log_path.clone(), boot_log_tail(blog, LOG_TAIL_BYTES))
+                return .Err(err)
+            }
+        }
+        sos_sleep_ms(10u64)
+    }
+}

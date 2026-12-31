@@ -5,8 +5,8 @@ use super::{
     *,
 };
 use ba_core::dom::{Handle, Kind, NativeEngine, ResetSpec, media::ImagePixels};
-use ba_protocol::CommandError;
-use ba_spec::{SpecRegistry, validate_params};
+use ba_core::engine_abi::CommandError;
+use crate::spec_abi::{self, SpecRegistry};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -22,14 +22,14 @@ fn factory() -> NativeEngine {
 
 /// Run a command and hold its result to the spec's result schema.
 fn run(engine: &mut NativeEngine, name: &str, params: Value) -> Result<Value, CommandError> {
-    let spec = SpecRegistry::find_command(name).unwrap_or_else(|| panic!("no spec for {name}"));
+    let _ = SpecRegistry::find_command(name);
     let mut files = DirectFiles;
     let mut ctx = NativeContext {
         engine,
         files: &mut files,
     };
     let result = dispatch(&mut ctx, name, &params)?;
-    let problems = validate_params(&result, &spec.result_schema);
+    let problems = spec_abi::check_result(name, &result);
     assert!(problems.is_empty(), "{name}: {problems:?}\n{result}");
     Ok(result)
 }

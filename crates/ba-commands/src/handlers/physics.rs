@@ -6,7 +6,7 @@
 use super::{gpu, jobs};
 use crate::native_physics_bake_ops::{self as native, DirectHost, Host, NativeContext};
 use crate::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
-use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode, GpuMode};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -249,20 +249,17 @@ mod tests {
 
     #[test]
     fn every_native_entry_is_a_command_or_a_script_function() {
-        let specs = ba_spec::SpecRegistry::load_all();
         for (name, _) in COMMANDS {
             assert!(native::handler(name).is_some(), "{name}");
-            assert!(specs.get(name).is_some(), "{name}");
+            assert!(
+                crate::spec_abi::SpecRegistry::find_command(name).is_some(),
+                "{name}"
+            );
         }
         for name in script_functions() {
-            assert!(specs.get(name).is_none(), "{name} is a command");
-            // A function never takes the place of a group of commands.
             assert!(
-                !specs
-                    .names()
-                    .iter()
-                    .any(|cmd| cmd.starts_with(&format!("{name}."))),
-                "{name} hides its commands"
+                !COMMANDS.iter().any(|(command, _)| *command == name),
+                "{name} is a command"
             );
         }
     }

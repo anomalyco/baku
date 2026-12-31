@@ -12,7 +12,7 @@ use ba_imaging::exr_io::{
     encode_exr_single,
 };
 use ba_imaging::view::DisplayView;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;

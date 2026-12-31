@@ -3,7 +3,7 @@
 use super::capture::{self, ObjectInfo};
 use crate::native_core_ops::support::{i64_param, validation};
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -244,7 +244,7 @@ mod tests {
     use super::super::math::identity;
     use super::*;
     use crate::native_core_ops::testkit::Harness;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
     use serde_json::json;
 
     fn frames(engine: &NativeEngine, params: Value) -> Option<Vec<i64>> {

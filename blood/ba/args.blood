@@ -898,9 +898,9 @@ pub fn parse_args_with_env(
 
     let invocation: Invocation = if cmd == "commands" {
         .Commands(rest)
-    } else if cmd == "guide" || cmd == "help" {
+    } else if cmd == "guide" && rest.is_empty() {
         .Guide(rest)
-    } else if cmd == "describe" {
+    } else if cmd == "guide" || cmd == "help" || cmd == "describe" {
         .Describe(rest)
     } else if cmd == "update" {
         .Update(rest)

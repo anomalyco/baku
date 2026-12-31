@@ -9,7 +9,7 @@ use crate::native_core_ops::geom::capture;
 use crate::native_core_ops::support::{invalid_state, shim, str_param, validation};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_core::dom::{Handle, NativeEngine};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use glam::{DMat4, DVec3 as V, Vec3};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -917,7 +917,7 @@ pub fn register(reg: &mut NativeRegistry) {
 mod tests {
     use super::*;
     use crate::native_core_ops::testkit::Harness;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     const CELLS: usize = 20;
 

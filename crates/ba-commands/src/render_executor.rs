@@ -4,7 +4,7 @@
 //! an immutable bundle and materializes its results before returning.
 use crate::CommandContext;
 use ba_core::dom::NativeEngine;
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{cell::RefCell, path::PathBuf, time::Instant};
@@ -733,7 +733,7 @@ mod metal_watchdog_tests {
         eng.file_reset(64, 64, 1, 24).unwrap();
         let mut state = crate::SessionState::new("metal-watchdog-ladder");
         let mut config = BaConfig::default();
-        let specs = ba_spec::SpecRegistry::load_all();
+        let specs = crate::spec_abi::SpecRegistry::load_all();
         let registered: Vec<String> = Vec::new();
         let events = Arc::new(Mutex::new(Vec::new()));
         let _clear = ClearExecutor;
@@ -783,7 +783,7 @@ mod metal_watchdog_tests {
         eng.file_reset(64, 64, 1, 24).unwrap();
         let mut state = crate::SessionState::new("metal-watchdog-bound");
         let mut config = BaConfig::default();
-        let specs = ba_spec::SpecRegistry::load_all();
+        let specs = crate::spec_abi::SpecRegistry::load_all();
         let registered: Vec<String> = Vec::new();
 
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -900,7 +900,7 @@ mod metal_watchdog_tests {
             gpu_slot_prefix: Some(tmp.path().join("slot")),
             ..Default::default()
         };
-        let specs = ba_spec::SpecRegistry::load_all();
+        let specs = crate::spec_abi::SpecRegistry::load_all();
         let registered: Vec<String> = Vec::new();
         let events = Arc::new(Mutex::new(Vec::new()));
         let _clear = ClearExecutor;
@@ -1003,7 +1003,7 @@ mod metal_watchdog_tests {
         eng.file_reset(64, 64, 1, 24).unwrap();
         let mut state = crate::SessionState::new("patch-delta-test");
         let mut config = BaConfig::default();
-        let specs = ba_spec::SpecRegistry::load_all();
+        let specs = crate::spec_abi::SpecRegistry::load_all();
         let registered: Vec<String> = Vec::new();
         let kinds = Arc::new(Mutex::new(Vec::new()));
         let _clear = ClearExecutor;

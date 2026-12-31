@@ -1,0 +1,729 @@
+namespace ba_remote_edit
+
+// baku.bin-rpc/1 (BKU1) edit codec: packed little-endian records, 4096-byte
+// broker request limit, 4 MiB metadata header and 128 MiB raw buffers.
+
+pub const BKU1_MAX_COUNT: u64 = 65536u64
+pub const BKU1_MAX_ITEMS: u64 = 262144u64
+pub const BKU1_HEADER_LIMIT: u64 = 4194304u64
+pub const BKU1_TOTAL_LIMIT: u64 = 134217728u64
+pub const BKU1_MAX_FRAME_BYTES: u64 = 138412032u64
+pub const BKU1_REQUEST_LIMIT: u64 = 4096u64
+
+pub const OP_EDIT_PEERS: u8 = 32u8
+pub const OP_EDIT_LIST_PROJECTS: u8 = 33u8
+pub const OP_EDIT_SNAPSHOT: u8 = 34u8
+pub const OP_EDIT_FRAME: u8 = 35u8
+pub const OP_EDIT_APPLY: u8 = 36u8
+pub const OP_EDIT_BUILD: u8 = 37u8
+pub const OP_EDIT_BUILD_STATUS: u8 = 38u8
+pub const OP_EDIT_PEER_NAMES: u8 = 39u8
+pub const REPLY_ERROR: u8 = 128u8
+pub const REPLY_EDIT_PEERS: u8 = 160u8
+pub const REPLY_EDIT_LIST_PROJECTS: u8 = 161u8
+pub const REPLY_EDIT_SNAPSHOT: u8 = 162u8
+pub const REPLY_EDIT_FRAME: u8 = 163u8
+pub const REPLY_EDIT_APPLY: u8 = 164u8
+pub const REPLY_EDIT_BUILD: u8 = 165u8
+pub const REPLY_EDIT_BUILD_STATUS: u8 = 166u8
+pub const REPLY_EDIT_PEER_NAMES: u8 = 167u8
+
+pub struct EditCall {
+    pub id: u32,
+    pub op: u8,
+    pub project_id: str,
+    pub since_rev: Option<u64>,
+    pub shot: str,
+    pub take: str,
+    pub source_frame: i32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub format: u8,
+    pub slot: u8,
+    pub generation: u64,
+    pub prefetch: bool,
+    pub client_id: u64,
+    pub expected_rev: u64,
+    pub client_op_id: str,
+    pub edit_op_tag: u8,
+    pub op_shot: str,
+    pub op_take: str,
+    pub op_from_take: str,
+}
+
+pub fn EditCall.empty(op: u8, id: u32) -> EditCall {
+    EditCall {
+        id: id,
+        op: op,
+        project_id: "".clone(),
+        since_rev: Option<u64>.None,
+        shot: "".clone(),
+        take: "".clone(),
+        source_frame: 0i32,
+        max_width: 0u32,
+        max_height: 0u32,
+        format: 0u8,
+        slot: 0u8,
+        generation: 0u64,
+        prefetch: false,
+        client_id: 0u64,
+        expected_rev: 0u64,
+        client_op_id: "".clone(),
+        edit_op_tag: 0u8,
+        op_shot: "".clone(),
+        op_take: "".clone(),
+        op_from_take: "".clone(),
+    }
+}
+
+pub fn EditCall.edit_project(c: EditCall) -> Option<str> {
+    if c.op >= OP_EDIT_SNAPSHOT && c.op <= OP_EDIT_BUILD_STATUS {
+        Option<str>.Some(c.project_id.clone())
+    } else {
+        Option<str>.None
+    }
+}
+
+pub fn EditCall.requires_control(c: EditCall) -> bool {
+    c.op == OP_EDIT_APPLY || c.op == OP_EDIT_BUILD
+}
+
+pub fn is_hex32_any(s: str) -> bool {
+    if s.len() != 32u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = std.text.byte(s, i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub struct BkuDec {
+    pub data: Vec<u8>,
+    pub pos: u64,
+    pub left: u64,
+    pub items: u64,
+    pub bad: bool,
+}
+
+pub fn BkuDec.new(data: Vec<u8>) -> BkuDec {
+    let n = data.len()
+    BkuDec { data: data.clone(), pos: 0u64, left: n, items: BKU1_MAX_ITEMS, bad: false }
+}
+
+pub fn BkuDec.take_bytes(mut d: BkuDec, count: u64) -> Option<Vec<u8>> {
+    if d.bad || count > d.left || d.pos + count > d.data.len() {
+        return Option<Vec<u8>>.None
+    }
+    let out = d.data[d.pos..d.pos + count].to_vec()
+    d.pos = d.pos + count
+    d.left = d.left - count
+    Option<Vec<u8>>.Some(out)
+}
+
+pub fn BkuDec.u8(mut d: BkuDec) -> Option<u8> {
+    if d.bad || d.left < 1u64 || d.pos >= d.data.len() {
+        return Option<u8>.None
+    }
+    let v = d.data[d.pos]
+    d.pos = d.pos + 1u64
+    d.left = d.left - 1u64
+    Option<u8>.Some(v)
+}
+
+pub fn BkuDec.u32(mut d: BkuDec) -> Option<u32> {
+    if d.bad || d.left < 4u64 || d.pos + 4u64 > d.data.len() {
+        return Option<u32>.None
+    }
+    let v = std.bytes.load_u32_le(d.data.clone(), d.pos)
+    d.pos = d.pos + 4u64
+    d.left = d.left - 4u64
+    Option<u32>.Some(v)
+}
+
+pub fn BkuDec.u64(mut d: BkuDec) -> Option<u64> {
+    if d.bad || d.left < 8u64 || d.pos + 8u64 > d.data.len() {
+        return Option<u64>.None
+    }
+    let v = std.bytes.load_u64_le(d.data.clone(), d.pos)
+    d.pos = d.pos + 8u64
+    d.left = d.left - 8u64
+    Option<u64>.Some(v)
+}
+
+pub fn BkuDec.boolean(mut d: BkuDec) -> Option<bool> {
+    match d.u8() {
+        .Some(b) => {
+            if b == 0u8 {
+                Option<bool>.Some(false)
+            } else if b == 1u8 {
+                Option<bool>.Some(true)
+            } else {
+                Option<bool>.None
+            }
+        },
+        .None => Option<bool>.None,
+    }
+}
+
+pub fn BkuDec.text(mut d: BkuDec) -> Option<str> {
+    let len = match d.u32() {
+        .Some(v) => v.to_u64(),
+        .None => return Option<str>.None,
+    }
+    if len > d.left || d.pos + len > d.data.len() {
+        return Option<str>.None
+    }
+    let raw = d.data[d.pos..d.pos + len].to_vec()
+    let s = try { std.text.from_utf8_slice(raw)? } catch { _ => return Option<str>.None }
+    d.pos = d.pos + len
+    d.left = d.left - len
+    Option<str>.Some(s)
+}
+
+pub fn BkuDec.count(mut d: BkuDec) -> Option<u64> {
+    let n = match d.u32() {
+        .Some(v) => v.to_u64(),
+        .None => return Option<u64>.None,
+    }
+    if n > BKU1_MAX_COUNT || n > d.left || n > d.items {
+        return Option<u64>.None
+    }
+    d.items = d.items - n
+    Option<u64>.Some(n)
+}
+
+priv fn decode_body(op: u8, body: Vec<u8>) -> EditCall fails { RemoteEditError } {
+    let d = BkuDec.new(body)
+    let c = EditCall.empty(op, 0u32)
+    if op == OP_EDIT_PEERS || op == OP_EDIT_LIST_PROJECTS || op == OP_EDIT_PEER_NAMES {
+        if d.left != 0u64 {
+            fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
+        }
+        return c
+    }
+    if op < OP_EDIT_SNAPSHOT || op > OP_EDIT_BUILD_STATUS {
+        fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
+    }
+    c.project_id = match d.text() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+    if !is_hex32_any(c.project_id.clone()) {
+        fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
+    }
+    if op == OP_EDIT_SNAPSHOT {
+        let has = match d.boolean() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        if has {
+            c.since_rev = Option<u64>.Some(match d.u64() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") })
+        }
+    } else if op == OP_EDIT_FRAME {
+        c.shot = match d.text() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        c.take = match d.text() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        c.source_frame = match d.u32() { .Some(v) => v.to_i32(), .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        c.max_width = match d.u32() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        c.max_height = match d.u32() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        c.format = match d.u8() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        c.slot = match d.u8() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        c.generation = match d.u64() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        c.prefetch = match d.boolean() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        c.client_id = match d.u64() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+    } else if op == OP_EDIT_APPLY {
+        c.expected_rev = match d.u64() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        c.client_op_id = match d.text() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        c.edit_op_tag = match d.u8() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        if c.edit_op_tag == 0u8 {
+            c.op_shot = match d.text() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+            c.op_take = match d.text() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        } else if c.edit_op_tag == 1u8 || c.edit_op_tag == 2u8 {
+            c.op_shot = match d.text() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        } else if c.edit_op_tag == 3u8 {
+            c.op_shot = match d.text() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+            c.op_take = match d.text() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+            c.op_from_take = match d.text() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+        } else {
+            fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
+        }
+    } else if op == OP_EDIT_BUILD {
+        c.expected_rev = match d.u64() { .Some(v) => v, .None => fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame") }
+    }
+    if d.left != 0u64 {
+        fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
+    }
+    // Call::valid_edit
+    if op == OP_EDIT_FRAME {
+        if !name_ok(c.shot.clone()) || !name_ok(c.take.clone()) || c.max_width > 8192u32 || c.max_height > 8192u32 || c.format > 3u8 || c.slot >= 2u8 {
+            fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
+        }
+    } else if op == OP_EDIT_APPLY {
+        if !name_ok(c.client_op_id.clone()) {
+            fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
+        }
+        if c.edit_op_tag == 0u8 {
+            if !name_ok(c.op_shot.clone()) || !name_ok(c.op_take.clone()) {
+                fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
+            }
+        } else if c.edit_op_tag == 1u8 || c.edit_op_tag == 2u8 {
+            if !name_ok(c.op_shot.clone()) {
+                fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
+            }
+        } else if c.edit_op_tag == 3u8 {
+            if !name_ok(c.op_shot.clone()) || !name_ok(c.op_take.clone()) || !name_ok(c.op_from_take.clone()) {
+                fail edit_error("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
+            }
+        }
+    }
+    c
+}
+
+pub fn parse_bku1_request(frame: [u8]) -> Result<EditCall, str> {
+    if frame.len() < 4u64 || frame[0u64] != 66u8 || frame[1u64] != 75u8 || frame[2u64] != 85u8 || frame[3u64] != 49u8 {
+        return Result<EditCall, str>.Err("remote edit frame must begin with the BKU1 magic".clone())
+    }
+    if frame.len() < 16u64 {
+        return Result<EditCall, str>.Err("truncated BKU1 envelope in remote edit frame".clone())
+    }
+    if frame[5u64] != 0u8 {
+        return Result<EditCall, str>.Err("remote edit request flags must be 0".clone())
+    }
+    if frame[6u64] != 0u8 || frame[7u64] != 0u8 {
+        return Result<EditCall, str>.Err("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame".clone())
+    }
+    let body_len = std.bytes.load_u32_le(frame, 12u64).to_u64()
+    if body_len > BKU1_REQUEST_LIMIT || body_len > BKU1_HEADER_LIMIT {
+        return Result<EditCall, str>.Err("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame".clone())
+    }
+    if frame.len() < 16u64 + body_len {
+        return Result<EditCall, str>.Err("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame".clone())
+    }
+    let op = frame[4u64]
+    let id = std.bytes.load_u32_le(frame, 8u64)
+    let body = frame[16u64..16u64 + body_len].to_vec()
+    let call_opt: Option<EditCall> = try {
+        Option<EditCall>.Some(decode_body(op, body)?)
+    } catch {
+        _ => Option<EditCall>.None
+    }
+    let parsed = match call_opt {
+        .Some(c) => c,
+        .None => return Result<EditCall, str>.Err("invalid BKU1 request frame: invalid baku.bin-rpc/1 frame".clone()),
+    }
+    if frame.len() != 16u64 + body_len {
+        return Result<EditCall, str>.Err("trailing bytes after BKU1 request frame".clone())
+    }
+    let out = parsed
+    out.id = id
+    Result<EditCall, str>.Ok(out)
+}
+
+pub fn edit_apply_request_bytes(c: EditCall) -> Vec<u8>  fails { RemoteEditError } {
+    let body = Vec.new<u8>()
+    body.push_u32_le(c.project_id.len().to_u32())
+    body.push_str(c.project_id)
+    body.push_u64_le(c.expected_rev)
+    body.push_u32_le(c.client_op_id.len().to_u32())
+    body.push_str(c.client_op_id)
+    body.push_byte(c.edit_op_tag)
+    if c.edit_op_tag == 0u8 {
+        body.push_u32_le(c.op_shot.len().to_u32())
+        body.push_str(c.op_shot)
+        body.push_u32_le(c.op_take.len().to_u32())
+        body.push_str(c.op_take)
+    } else if c.edit_op_tag == 1u8 || c.edit_op_tag == 2u8 {
+        body.push_u32_le(c.op_shot.len().to_u32())
+        body.push_str(c.op_shot)
+    } else if c.edit_op_tag == 3u8 {
+        body.push_u32_le(c.op_shot.len().to_u32())
+        body.push_str(c.op_shot)
+        body.push_u32_le(c.op_take.len().to_u32())
+        body.push_str(c.op_take)
+        body.push_u32_le(c.op_from_take.len().to_u32())
+        body.push_str(c.op_from_take)
+    } else {
+        fail edit_error("invalid edit op tag")
+    }
+    let out = Vec.with_capacity<u8>(16u64 + body.len())
+    out.push_str("BKU1")
+    out.push_byte(OP_EDIT_APPLY)
+    out.push_byte(0u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    (out)
+}
+
+pub struct BkuEnc {
+    pub bytes: Vec<u8>,
+    pub items: u64,
+    pub failed: bool,
+}
+
+pub fn BkuEnc.new() -> BkuEnc {
+    BkuEnc { bytes: Vec.new<u8>(), items: 0u64, failed: false }
+}
+
+pub fn BkuEnc.check(mut e: BkuEnc) {
+    if e.bytes.len() > BKU1_HEADER_LIMIT {
+        e.failed = true
+    }
+}
+
+pub fn BkuEnc.e_u8(mut e: BkuEnc, v: u8) {
+    e.bytes.push_byte(v)
+    e.check()
+}
+
+pub fn BkuEnc.e_bool(mut e: BkuEnc, v: bool) {
+    if v { e.e_u8(1u8) } else { e.e_u8(0u8) }
+}
+
+pub fn BkuEnc.e_u32(mut e: BkuEnc, v: u32) {
+    e.bytes.push_u32_le(v)
+    e.check()
+}
+
+pub fn BkuEnc.e_i32(mut e: BkuEnc, v: i32) {
+    e.e_u32(v.to_u32())
+}
+
+pub fn BkuEnc.e_u64(mut e: BkuEnc, v: u64) {
+    e.bytes.push_u64_le(v)
+    e.check()
+}
+
+pub fn BkuEnc.e_i64(mut e: BkuEnc, v: i64) {
+    e.e_u64(v.to_u64())
+}
+
+pub fn BkuEnc.e_f32(mut e: BkuEnc, v: f32) {
+    if !v.is_finite() {
+        e.failed = true
+        return
+    }
+    e.e_u32(v.to_bits())
+}
+
+pub fn BkuEnc.e_count(mut e: BkuEnc, n: u64) {
+    if n > BKU1_MAX_COUNT {
+        e.failed = true
+        return
+    }
+    if e.items + n > BKU1_MAX_ITEMS {
+        e.failed = true
+        return
+    }
+    e.items = e.items + n
+    e.e_u32(n.to_u32())
+}
+
+pub fn BkuEnc.e_text(mut e: BkuEnc, s: str) {
+    if s.len() > BKU1_HEADER_LIMIT {
+        e.failed = true
+        return
+    }
+    e.e_u32(s.len().to_u32())
+    e.bytes.push_str(s)
+    e.check()
+}
+
+pub fn BkuEnc.e_blob(mut e: BkuEnc, data: Vec<u8>, cap: u64) {
+    if data.len() > cap || data.len() > BKU1_HEADER_LIMIT {
+        e.failed = true
+        return
+    }
+    e.e_u32(data.len().to_u32())
+    e.bytes.push_bytes(data.view_of())
+    e.check()
+}
+
+fn frame_size_ok(w: u32, h: u32, format: u8, n: u64) -> bool {
+    if w < 1u32 || w > 8192u32 || h < 1u32 || h > 8192u32 {
+        return false
+    }
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels > 16777216u64 {
+        return false
+    }
+    if n < 1u64 || n > 67108864u64 {
+        return false
+    }
+    if format == 0u8 {
+        return pixels * 3u64 == n
+    }
+    if format == 1u8 {
+        return pixels * 4u64 == n
+    }
+    format == 2u8 || format == 3u8
+}
+
+pub enum EditReply {
+    Peers { peers: Vec<str> },
+    ListProjects { projects: Vec<EditCard> },
+    Snapshot { has_view: bool, view: EditView },
+    Frame { width: u32, height: u32, format: u8, source_frame: i32, slot: u8, generation: u64, data: Vec<u8> },
+    Apply { new_rev: u64, op: EditOpRec },
+    Build { job: EditJob },
+    BuildStatus { job: EditJob },
+    PeerNames { names: Vec<EditPeer> },
+    Error { code: str, message: str, fix_hint: str },
+}
+
+pub fn encode_error_reply(id: u32, code: str, message: str, fix_hint: str) -> Result<Vec<u8>, str> {
+    encode_edit_reply(id, EditReply.Error { code: code.clone(), message: message.clone(), fix_hint: fix_hint.clone() })
+}
+
+pub fn error_token(message: str) -> str {
+    if message == "Busy" {
+        return "Busy".clone()
+    }
+    if message == "project access revoked" || message == "build access denied" || message == "PermissionDenied" {
+        return "PermissionDenied".clone()
+    }
+    if std.text.contains(message, "REV_CONFLICT") {
+        return "RevisionConflict".clone()
+    }
+    "EditUnavailable".clone()
+}
+
+pub fn BkuEnc.e_job(mut e: BkuEnc, j: EditJob) {
+    e.e_u64(j.id)
+    e.e_u64(j.revision)
+    e.e_u8(j.state)
+    e.e_u32(j.progress)
+    e.e_text(j.error)
+    e.e_text(j.hash)
+}
+
+pub fn BkuEnc.e_op(mut e: BkuEnc, op: EditOpRec) {
+    e.e_u8(op.tag)
+    if op.tag == 0u8 {
+        e.e_text(op.shot)
+        e.e_text(op.take)
+    } else if op.tag == 1u8 || op.tag == 2u8 {
+        e.e_text(op.shot)
+    } else if op.tag == 3u8 {
+        e.e_text(op.shot)
+        e.e_text(op.take)
+        e.e_text(op.from_take)
+    } else {
+        e.failed = true
+    }
+}
+
+pub fn BkuEnc.e_view(mut e: BkuEnc, v: EditView) {
+    e.e_u64(v.revision)
+    e.e_text(v.label)
+    e.e_text(v.timeline)
+    e.e_bool(v.editable)
+    e.e_u32(v.fps_num)
+    e.e_u32(v.fps_den)
+    e.e_u32(v.total_frames)
+    e.e_u32(v.width)
+    e.e_u32(v.height)
+    e.e_count(v.clips.len())
+    for clip in v.clips {
+        e.e_text(clip.id)
+        e.e_text(clip.shot)
+        e.e_u32(clip.start)
+        e.e_u32(clip.end)
+        e.e_i32(clip.source_in)
+        e.e_count(clip.ramp.len())
+        for k in clip.ramp {
+            e.e_i32(k.record)
+            e.e_i32(k.source)
+        }
+    }
+    e.e_count(v.shots.len())
+    for shot in v.shots {
+        e.e_text(shot.id)
+        e.e_text(shot.pick)
+        e.e_bool(shot.retake)
+        e.e_count(shot.takes.len())
+        for take in shot.takes {
+            e.e_text(take.id)
+            e.e_i32(take.start)
+            e.e_i32(take.end)
+            e.e_bool(take.registered)
+            e.e_text(take.camera)
+            e.e_f32(take.lens)
+            e.e_count(take.objects.len())
+            for obj in take.objects {
+                e.e_text(obj)
+            }
+            e.e_count(take.ranges.len())
+            for r in take.ranges {
+                e.e_i32(r.start)
+                e.e_i32(r.end)
+            }
+        }
+    }
+    e.e_count(v.stems.len())
+    for st in v.stems {
+        e.e_text(st.id)
+        e.e_i64(st.start)
+        e.e_i64(st.duration)
+        e.e_f32(st.gain)
+        e.e_blob(st.peaks, 512u64)
+    }
+    e.e_job(v.job)
+}
+
+pub fn encode_edit_reply(id: u32, reply: EditReply) -> Result<Vec<u8>, str> {
+    let enc = BkuEnc.new()
+    let op: u8 = match reply {
+        .Peers { peers: peers } => {
+            if peers.len() > BKU1_MAX_COUNT {
+                enc.failed = true
+            }
+            for p in peers {
+                if p.len() == 0u64 {
+                    enc.failed = true
+                }
+            }
+            REPLY_EDIT_PEERS
+        },
+        .ListProjects { projects: projects } => {
+            if projects.len() > 64u64 {
+                enc.failed = true
+            }
+            for card in projects.clone() {
+                if !is_hex32_any(card.project_id.clone()) || card.fps_num == 0u32 || card.fps_den == 0u32 || card.upgraded_count > card.shot_count || card.poster.len() > 16384u64 {
+                    enc.failed = true
+                }
+            }
+            REPLY_EDIT_LIST_PROJECTS
+        },
+        .Snapshot { has_view: has, view: view } => {
+            if has {
+                if view.fps_num == 0u32 || view.fps_den == 0u32 || !EditJob.valid(view.job.clone()) {
+                    enc.failed = true
+                }
+            }
+            REPLY_EDIT_SNAPSHOT
+        },
+        .Frame { width: width, height: height, format: format, source_frame: source_frame, slot: slot, generation: generation, data: data } => {
+            if slot >= 2u8 || !frame_size_ok(width, height, format, data.len()) {
+                enc.failed = true
+            }
+            REPLY_EDIT_FRAME
+        },
+        .Apply { new_rev: new_rev, op: op } => {
+            if op.tag > 3u8 {
+                enc.failed = true
+            }
+            REPLY_EDIT_APPLY
+        },
+        .Build { job: job } => {
+            if !EditJob.valid(job.clone()) {
+                enc.failed = true
+            }
+            REPLY_EDIT_BUILD
+        },
+        .BuildStatus { job: job } => {
+            if !EditJob.valid(job.clone()) {
+                enc.failed = true
+            }
+            REPLY_EDIT_BUILD_STATUS
+        },
+        .PeerNames { names: names } => {
+            for n in names.clone() {
+                if n.peer.len() == 0u64 {
+                    enc.failed = true
+                }
+            }
+            REPLY_EDIT_PEER_NAMES
+        },
+        .Error { code: code, message: message, fix_hint: fix_hint } => REPLY_ERROR,
+    }
+    match reply {
+        .Peers { peers: peers } => {
+            enc.e_count(peers.len())
+            for p in peers {
+                enc.e_text(p)
+            }
+        },
+        .ListProjects { projects: projects } => {
+            enc.e_count(projects.len())
+            for card in projects {
+                enc.e_text(card.project_id)
+                enc.e_text(card.display_name)
+                enc.e_text(card.host_label)
+                enc.e_u64(card.revision)
+                enc.e_u32(card.fps_num)
+                enc.e_u32(card.fps_den)
+                enc.e_u32(card.total_frames)
+                enc.e_u32(card.shot_count)
+                enc.e_u32(card.upgraded_count)
+                enc.e_bool(card.editable)
+                enc.e_u64(card.last_modified_unix)
+                enc.e_blob(card.poster, 16384u64)
+            }
+        },
+        .Snapshot { has_view: has, view: view } => {
+            enc.e_bool(has)
+            if has {
+                enc.e_view(view)
+            }
+        },
+        .Frame { width: width, height: height, format: format, source_frame: source_frame, slot: slot, generation: generation, data: data } => {
+            enc.e_u32(width)
+            enc.e_u32(height)
+            enc.e_u8(format)
+            enc.e_i32(source_frame)
+            enc.e_u8(slot)
+            enc.e_u64(generation)
+            enc.e_u32(data.len().to_u32())
+        },
+        .Apply { new_rev: new_rev, op: op } => {
+            enc.e_u64(new_rev)
+            enc.e_op(op)
+        },
+        .Build { job: job } => {
+            enc.e_job(job)
+        },
+        .BuildStatus { job: job } => {
+            enc.e_job(job)
+        },
+        .PeerNames { names: names } => {
+            enc.e_count(names.len())
+            for n in names {
+                enc.e_text(n.peer)
+                enc.e_text(n.name)
+            }
+        },
+        .Error { code: code, message: message, fix_hint: fix_hint } => {
+            enc.e_text(code)
+            enc.e_text(message)
+            enc.e_text(fix_hint)
+        },
+    }
+    if enc.failed {
+        return Result<Vec<u8>, str>.Err("invalid baku.bin-rpc/1 frame".clone())
+    }
+    let meta_len = enc.bytes.len()
+    let body: Vec<u8> = match reply {
+        .Frame { data: data, .. } => data,
+        _ => Vec.new<u8>(),
+    }
+    let remaining: u64 = body.len()
+    if meta_len > BKU1_HEADER_LIMIT || remaining > BKU1_TOTAL_LIMIT {
+        return Result<Vec<u8>, str>.Err("invalid baku.bin-rpc/1 frame".clone())
+    }
+    let total = meta_len + remaining
+    if total > BKU1_MAX_FRAME_BYTES {
+        return Result<Vec<u8>, str>.Err("invalid baku.bin-rpc/1 frame".clone())
+    }
+    let out = Vec.with_capacity<u8>(12u64 + meta_len + remaining)
+    out.push_byte(op)
+    out.push_byte(0u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(id)
+    out.push_u32_le(total.to_u32())
+    out.push_bytes(enc.bytes.view_of())
+    out.push_bytes(body.view_of())
+    Result<Vec<u8>, str>.Ok(out)
+}

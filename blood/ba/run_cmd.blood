@@ -1,57 +1,84 @@
 namespace ba_cli
 
-// Pure-Blood `ba run` and `ba program.run` frontend.
-// Parses flags, compiles `.blood` sources via `compile_or_cached_direct` (zero
-// `BaHostApi`, zero `hotload_shim.c`), and forwards execution via
-// `cli_program_run_rpc` using packed BSL1 key/value pairs.
+// Pure-Blood `ba run` and `ba program.run` frontend (port of
+// crates/ba-cli/src/run_cmd.rs and the plugin run branch of host_bridge.rs).
 
 pub const RUN_EXIT_FAILURE: i32 = 1
 pub const RUN_EXIT_USAGE: i32 = 2
 pub const RUN_EXIT_NOT_FOUND: i32 = 3
 
 pub struct ScriptArg {
-    pub key: str,
-    pub val: str,
+    pub key: str
+    pub val: str
 }
 
 pub struct RunOpts {
-    pub help: bool,
-    pub script: str,
-    pub blood: bool,
-    pub inputs: Vec<str>,
-    pub root: Option<str>,
-    pub script_args: Vec<ScriptArg>,
-    pub render: Option<str>,
-    pub preview: bool,
-    pub preset: Option<str>,
-    pub views: Option<str>,
-    pub rulers: bool,
-    pub at_frame: Option<u32>,
-    pub targets: Vec<str>,
-    pub steps: u32,
-    pub columns: u32,
-    pub size: Option<(u32, u32)>,
-    pub spp: Option<u32>,
-    pub device: str,
-    pub device_explicit: bool,
-    pub denoise: bool,
-    pub out_glb: Option<str>,
-    pub save_blend: Option<str>,
-    pub frames: Option<u32>,
-    pub frame_size: Option<(u32, u32)>,
-    pub frame_spp: Option<u32>,
-    pub out_dir: Option<str>,
-    pub qa: bool,
-    pub reset: bool,
+    pub help: bool
+    pub script: str
+    pub blood: bool
+    pub inputs: Vec<str>
+    pub root: Option<str>
+    pub script_args: Vec<ScriptArg>
+    pub render: Option<str>
+    pub preview: bool
+    pub preset: Option<str>
+    pub views: Option<str>
+    pub rulers: bool
+    pub at_frame: Option<u32>
+    pub targets: Vec<str>
+    pub steps: u32
+    pub columns: u32
+    pub size: Option<(u32, u32)>
+    pub spp: Option<u32>
+    pub device: str
+    pub device_explicit: bool
+    pub denoise: bool
+    pub out_glb: Option<str>
+    pub save_blend: Option<str>
+    pub frames: Option<u32>
+    pub frame_list: Vec<i32>
+    pub frame_start: Option<i32>
+    pub frame_end: Option<i32>
+    pub width: Option<u32>
+    pub height: Option<u32>
+    pub file_format: Option<str>
+    pub film_transparent: Option<bool>
+    pub frame_size: Option<(u32, u32)>
+    pub frame_spp: Option<u32>
+    pub out_dir: Option<str>
+    pub worker: Option<str>
+    pub remote_run: bool
+    pub pull_scene: Option<str>
+    pub ext_sources: Vec<str>
+    pub bake_actors: bool
+    pub qa: bool
+    pub reset: bool
 }
 
 const RUN_FLAGS: str = "--render, --preview, --preset, --views, --size, --spp, --device, --denoise, --no-denoise, --at, --target, --steps, --columns, --rulers, --frames, --frame-size, --frame-spp, --out-dir, --out, --save, --in, --root, --arg, --reset"
 
 pub struct ArgParseError {
-    pub message: str,
+    pub message: str
 }
 
-fn find_byte(s: str, needle: u8) -> Option<u64> {
+pub enum FallbackSource {
+    Path { path: str }
+    Code { code: str }
+}
+
+pub enum DirectHostProbe {
+    Direct { tag: u64 }
+    Legacy
+    Unavailable
+    AuthError { code: str }
+}
+
+priv struct HostCompiled {
+    compiled: CompiledBlood
+    is_direct: bool
+}
+
+priv fn rc_find_byte(s: str, needle: u8) -> Option<u64> {
     let n = s.len()
     let i: u64 = 0
     while i < n {
@@ -63,8 +90,8 @@ fn find_byte(s: str, needle: u8) -> Option<u64> {
     Option.None
 }
 
-fn split_once_byte(s: str, needle: u8) -> Option<(str, str)> {
-    let .Some(pos) = find_byte(s, needle) else {
+priv fn rc_split_once_byte(s: str, needle: u8) -> Option<(str, str)> {
+    let .Some(pos) = rc_find_byte(s, needle) else {
         return Option.None
     }
     let left = s[0..pos].clone()
@@ -72,7 +99,39 @@ fn split_once_byte(s: str, needle: u8) -> Option<(str, str)> {
     Option.Some((move left, move right))
 }
 
-fn parse_u32_strict(s: str, err_msg: str) -> u32 fails { ArgParseError } {
+priv fn rc_split_once_str(s: str, sep: str) -> Option<(str, str)> {
+    if sep.is_empty() {
+        return .Some(("".clone(), s.clone()))
+    }
+    let i: u64 = 0
+    while i + sep.len() <= s.len() {
+        if std.text.matches_at(s, i, sep) {
+            return .Some((s[0..i].clone(), s[i + sep.len()..s.len()].clone()))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn rc_io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)".clone()
+        .Denied => "Permission denied (os error 13)".clone()
+        .Exists => "File exists (os error 17)".clone()
+        .NotDir => "Not a directory (os error 20)".clone()
+        .IsDir => "Is a directory (os error 21)".clone()
+        .Invalid => "Invalid argument (os error 22)".clone()
+        .NotEmpty => "Directory not empty (os error 39)".clone()
+        .TimedOut => "Connection timed out (os error 110)".clone()
+        .BrokenPipe => "Broken pipe (os error 32)".clone()
+        .UnexpectedEof => "unexpected end of file".clone()
+        .WouldBlock => "Resource temporarily unavailable (os error 11)".clone()
+        .NotPermitted => "Operation not permitted (os error 1)".clone()
+        .Other { code } => "I/O error (os error ${code})".clone()
+    }
+}
+
+priv fn rc_parse_u32_strict(s: str, err_msg: str) -> u32 fails { ArgParseError } {
     if s.is_empty() {
         fail ArgParseError { message: err_msg.clone() }
     }
@@ -96,52 +155,77 @@ fn parse_u32_strict(s: str, err_msg: str) -> u32 fails { ArgParseError } {
     v.to_u32()
 }
 
-fn parse_whole(s: str, flag: str) -> u32 fails { ArgParseError } {
-    parse_u32_strict(s, "${flag} is '${s}' | fix: pass a whole number, such as ${flag} 24")?
+priv fn rc_parse_whole(s: str, flag: str) -> u32 fails { ArgParseError } {
+    let t = std.text.trim(s.clone())
+    rc_parse_u32_strict(t, "${flag} is '${t}' | fix: pass a whole number, such as ${flag} 24")?
 }
 
-fn parse_positive(s: str, flag: str) -> u32 fails { ArgParseError } {
-    let rejected = "${flag} is '${s}' | fix: pass a whole number above 0, such as ${flag} 12"
-    let n = parse_u32_strict(s, rejected)?
+priv fn rc_parse_positive(s: str, flag: str) -> u32 fails { ArgParseError } {
+    let t = std.text.trim(s.clone())
+    let rejected = "${flag} is '${t}' | fix: pass a whole number above 0, such as ${flag} 12"
+    let n = rc_parse_u32_strict(t, rejected.clone())?
     if n == 0 {
         fail ArgParseError { message: move rejected }
     }
     n
 }
 
-fn u32_to_str(v: u32) -> str {
+priv fn rc_parse_i32_trim(s: str, flag: str) -> i32 fails { ArgParseError } {
+    let t = std.text.trim(s.clone())
+    let rejected = "${flag} is '${t}' | fix: pass a whole number, such as ${flag} 24"
+    let v: i64 = try {
+        std.num.parse_i64(t)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail ArgParseError { message: rejected.clone() }
+        }
+    }
+    if v < -2147483648i64 || v > 2147483647i64 {
+        fail ArgParseError { message: rejected }
+    }
+    v.to_i32()
+}
+
+priv fn rc_u32_to_str(v: u32) -> str {
     let s = ""
     std.text.push_u64(mut s, v.to_u64())
     s
 }
 
-fn u64_to_str(v: u64) -> str {
+priv fn rc_u64_to_str(v: u64) -> str {
     let s = ""
     std.text.push_u64(mut s, v)
     s
 }
 
-fn bool_flag(v: bool) -> str {
+priv fn rc_i32_to_str(v: i32) -> str {
+    let s = ""
+    std.text.push_i64(mut s, v.to_i64())
+    s
+}
+
+priv fn rc_bool_flag(v: bool) -> str {
     if v { "1" } else { "0" }
 }
 
-fn parse_bool_val(s: str, flag: str) -> bool fails { ArgParseError } {
-    if s == "true" || s == "1" || s == "yes" { return true }
-    if s == "false" || s == "0" || s == "no" { return false }
+priv fn rc_parse_bool_variants(s: str, flag: str) -> bool fails { ArgParseError } {
+    let l = std.text.ascii_lower_str(std.text.trim(s.clone()))
+    if l == "true" || l == "1" || l == "yes" || l == "on" { return true }
+    if l == "false" || l == "0" || l == "no" || l == "off" { return false }
     fail ArgParseError { message: "${flag} is '${s}' | fix: pass true or false" }
 }
 
 pub fn parse_size(s: str) -> (u32, u32) fails { ArgParseError } {
     let rejected = "the render size is '${s}' | fix: pass width x height in pixels, such as 960x540"
-    let pair = match split_once_byte(s, 120) {
-        .Some(p) => Option.Some(move p),
-        .None => split_once_byte(s, 88),
+    let pair = match rc_split_once_byte(s, 120) {
+        .Some(p) => Option.Some(move p)
+        .None => rc_split_once_byte(s, 88),
     }
     let .Some(wh) = pair else {
         fail ArgParseError { message: move rejected }
     }
-    let w = parse_u32_strict(wh.0, rejected)?
-    let h = parse_u32_strict(wh.1, rejected)?
+    let w = rc_parse_u32_strict(wh.0, rejected)?
+    let h = rc_parse_u32_strict(wh.1, rejected)?
     if w == 0 || h == 0 {
         fail ArgParseError { message: move rejected }
     }
@@ -154,14 +238,14 @@ pub fn parse_frame_arg(s: str) -> u32 fails { ArgParseError } {
     } else {
         s.clone()
     }
-    parse_u32_strict(
+    rc_parse_u32_strict(
         digits,
         "--at is '${s}' | fix: pass a frame number of 0 or more, such as --at 6",
     )?
 }
 
 pub fn parse_script_kv(raw: str) -> ScriptArg fails { ArgParseError } {
-    let .Some(kv) = split_once_byte(raw, 61) else {
+    let .Some(kv) = rc_split_once_byte(raw, 61) else {
         fail ArgParseError { message: "the script argument is '${raw}' | fix: write it as name=value" }
     }
     let key = kv.0.trim()
@@ -179,7 +263,7 @@ pub fn parse_trailing_script_args(tokens: Vec<str>, start: u64, mut out: Vec<Scr
         let tok = tokens[i]
         if tok.starts_with("--") {
             let rest = tok[2..tok.len()].clone()
-            if split_once_byte(rest, 61) is .Some(kv) {
+            if rc_split_once_byte(rest, 61) is .Some(kv) {
                 if kv.0.is_empty() {
                     fail ArgParseError { message: "the script argument '${tok}' has no name before the = | fix: write it as name=value" }
                 }
@@ -204,7 +288,7 @@ pub fn parse_trailing_script_args(tokens: Vec<str>, start: u64, mut out: Vec<Scr
     }
 }
 
-fn next_arg(args: Vec<str>, mut i: u64, flag: str) -> str fails { ArgParseError } {
+priv fn next_arg(args: Vec<str>, mut i: u64, flag: str) -> str fails { ArgParseError } {
     i = i + 1
     if i >= args.len() {
         fail ArgParseError { message: "${flag} has no value | fix: write the value after it, or leave ${flag} out" }
@@ -212,8 +296,8 @@ fn next_arg(args: Vec<str>, mut i: u64, flag: str) -> str fails { ArgParseError 
     args[i].clone()
 }
 
-fn validate_device(raw: str) -> str fails { ArgParseError } {
-    let d = std.text.ascii_upper_str(raw)
+priv fn validate_device(raw: str) -> str fails { ArgParseError } {
+    let d = std.text.ascii_upper_str(std.text.trim(raw.clone()))
     if d == "CPU" || d == "GPU" || d == "AUTO" || d == "OPTIX" || d == "METAL" {
         return d
     }
@@ -226,6 +310,65 @@ pub fn validate_preset(raw: str) -> str fails { ArgParseError } {
         return p
     }
     fail ArgParseError { message: "--preset is '${raw}' | fix: pass workbench or wireframe" }
+}
+
+priv fn parse_frames_spec(raw: str, mut opts: RunOpts) fails { ArgParseError } {
+    let as_count: Result<u32, ArgParseError> = try rc_parse_u32_strict(raw.clone(), "".clone())
+    match as_count {
+        .Ok(n) => {
+            opts.frames = Option.Some(n)
+            return
+        }
+        .Err(_) => {}
+    }
+    let mut_list = Vec.new<i32>()
+    let parts = raw.split(",")
+    for part in parts {
+        let p = part.trim()
+        if p.is_empty() {
+            fail ArgParseError { message: "--frames is '${raw}' | fix: pass a count such as 24, a range such as 1..48, or a list such as 1,12,24" }
+        }
+        let range_opt = match rc_split_once_str(p, "..=") {
+            .Some(r) => Option.Some(move r)
+            .None => rc_split_once_str(p, ".."),
+        }
+        match range_opt {
+            .Some(r) => {
+                let a = r.0
+                let b = r.1
+                let start_r: Result<i32, ArgParseError> = try rc_parse_i32_trim(a.clone(), "")
+                let start: i32 = match start_r {
+                    .Ok(v) => v
+                    .Err(_) => fail ArgParseError { message: "--frames has '${a}' where a frame number belongs | fix: write a range as 1..48" }
+                }
+                let end_r: Result<i32, ArgParseError> = try rc_parse_i32_trim(b.clone(), "")
+                let end: i32 = match end_r {
+                    .Ok(v) => v
+                    .Err(_) => fail ArgParseError { message: "--frames has '${b}' where a frame number belongs | fix: write a range as 1..48" }
+                }
+                if start > end {
+                    fail ArgParseError { message: "--frames runs from ${start} back to ${end} | fix: write the first frame first, such as ${end}..${start}" }
+                }
+                let cur = start
+                while cur <= end {
+                    mut_list.push(cur)
+                    cur = cur + 1i32
+                }
+            }
+            .None => {
+                let f_r: Result<i32, ArgParseError> = try rc_parse_i32_trim(p.clone(), "")
+                let f: i32 = match f_r {
+                    .Ok(v) => v
+                    .Err(_) => fail ArgParseError { message: "--frames has '${p}' where a frame number belongs | fix: write a list as 1,12,24" }
+                }
+                mut_list.push(f)
+            }
+        }
+    }
+    if mut_list.is_empty() {
+        fail ArgParseError { message: "--frames is empty | fix: pass a count such as 24 or a range such as 1..48" }
+    }
+    opts.frame_list = mut_list
 }
 
 pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
@@ -253,9 +396,21 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
         out_glb: Option.None,
         save_blend: Option.None,
         frames: Option.None,
+        frame_list: Vec.new<i32>(),
+        frame_start: Option.None,
+        frame_end: Option.None,
+        width: Option.None,
+        height: Option.None,
+        file_format: Option.None,
+        film_transparent: Option.None,
         frame_size: Option.None,
         frame_spp: Option.None,
         out_dir: Option.None,
+        worker: Option.None,
+        remote_run: false,
+        pull_scene: Option.None,
+        ext_sources: Vec.new<str>(),
+        bake_actors: false,
         qa: true,
         reset: false,
     }
@@ -271,52 +426,52 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
         } else if a == "--rulers" {
             opts.rulers = true
         } else if a == "--at" || a == "--frame" {
-            let v = next_arg(args, mut i, a)?
+            let v = next_arg(args, mut i, a.clone())?
             opts.at_frame = Option.Some(parse_frame_arg(v)?)
         } else if a == "--target" {
-            let v = next_arg(args, mut i, "--target")?
+            let v = next_arg(args, mut i, "--target".clone())?
             opts.targets.push(move v)
         } else if a == "--steps" {
-            let v = next_arg(args, mut i, "--steps")?
-            opts.steps = parse_positive(v, "--steps")?
+            let v = next_arg(args, mut i, "--steps".clone())?
+            opts.steps = rc_parse_positive(v, "--steps".clone())?
         } else if a == "--columns" {
-            let v = next_arg(args, mut i, "--columns")?
-            opts.columns = parse_positive(v, "--columns")?
+            let v = next_arg(args, mut i, "--columns".clone())?
+            opts.columns = rc_parse_positive(v, "--columns".clone())?
         } else if a == "--in" || a == "--open" {
-            let v = next_arg(args, mut i, a)?
+            let v = next_arg(args, mut i, a.clone())?
             opts.inputs.push(move v)
         } else if a == "--root" {
-            let v = next_arg(args, mut i, "--root")?
+            let v = next_arg(args, mut i, "--root".clone())?
             opts.root = Option.Some(move v)
         } else if a == "--arg" || a == "--set" {
-            let raw = next_arg(args, mut i, a)?
+            let raw = next_arg(args, mut i, a.clone())?
             let kv = parse_script_kv(raw)?
             opts.script_args.push(move kv)
         } else if a == "--" {
             parse_trailing_script_args(args, i + 1, mut opts.script_args)?
             break
         } else if a == "--render" || a == "--sheet" || a == "--still" {
-            let v = next_arg(args, mut i, a)?
+            let v = next_arg(args, mut i, a.clone())?
             opts.render = Option.Some(move v)
         } else if a == "--preview" {
             opts.preview = true
         } else if a == "--preset" {
-            let v = next_arg(args, mut i, "--preset")?
+            let v = next_arg(args, mut i, "--preset".clone())?
             opts.preset = Option.Some(validate_preset(v)?)
         } else if a.starts_with("--preset=") {
             let v = a[9..a.len()].clone()
             opts.preset = Option.Some(validate_preset(v)?)
         } else if a == "--views" {
-            let v = next_arg(args, mut i, "--views")?
+            let v = next_arg(args, mut i, "--views".clone())?
             opts.views = Option.Some(move v)
         } else if a == "--size" {
-            let v = next_arg(args, mut i, "--size")?
+            let v = next_arg(args, mut i, "--size".clone())?
             opts.size = Option.Some(parse_size(v)?)
         } else if a == "--spp" || a == "--samples" {
-            let v = next_arg(args, mut i, a)?
-            opts.spp = Option.Some(parse_whole(v, "--spp")?)
+            let v = next_arg(args, mut i, a.clone())?
+            opts.spp = Option.Some(rc_parse_whole(v, "--spp".clone())?)
         } else if a == "--device" {
-            let v = next_arg(args, mut i, "--device")?
+            let v = next_arg(args, mut i, "--device".clone())?
             opts.device = validate_device(v)?
             opts.device_explicit = true
         } else if a == "--denoise" {
@@ -328,27 +483,101 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
             }
         } else if a.starts_with("--denoise=") {
             let v = a[10..a.len()].clone()
-            opts.denoise = parse_bool_val(v, "--denoise")?
+            opts.denoise = rc_parse_bool_variants(v, "--denoise".clone())?
         } else if a == "--no-denoise" {
             opts.denoise = false
         } else if a == "--out" {
-            let v = next_arg(args, mut i, "--out")?
+            let v = next_arg(args, mut i, "--out".clone())?
             opts.out_glb = Option.Some(move v)
         } else if a == "--save" {
-            let v = next_arg(args, mut i, "--save")?
+            let v = next_arg(args, mut i, "--save".clone())?
             opts.save_blend = Option.Some(move v)
         } else if a == "--frames" {
-            let v = next_arg(args, mut i, "--frames")?
-            opts.frames = Option.Some(parse_whole(v, "--frames")?)
+            let v = next_arg(args, mut i, "--frames".clone())?
+            parse_frames_spec(v, mut opts)?
+        } else if a.starts_with("--frames=") {
+            let v = a[9..a.len()].clone()
+            parse_frames_spec(v, mut opts)?
+        } else if a == "--frame_start" || a == "--frame-start" {
+            let v = next_arg(args, mut i, a.clone())?
+            opts.frame_start = Option.Some(rc_parse_i32_trim(v, "--frame_start".clone())?)
+        } else if a.starts_with("--frame_start=") || a.starts_with("--frame-start=") {
+            let v = match rc_split_once_byte(a, 61) { .Some(p) => p.1, .None => "".clone() }
+            opts.frame_start = Option.Some(rc_parse_i32_trim(v, "--frame_start".clone())?)
+        } else if a == "--frame_end" || a == "--frame-end" {
+            let v = next_arg(args, mut i, a.clone())?
+            opts.frame_end = Option.Some(rc_parse_i32_trim(v, "--frame_end".clone())?)
+        } else if a.starts_with("--frame_end=") || a.starts_with("--frame-end=") {
+            let v = match rc_split_once_byte(a, 61) { .Some(p) => p.1, .None => "".clone() }
+            opts.frame_end = Option.Some(rc_parse_i32_trim(v, "--frame_end".clone())?)
+        } else if a == "--width" {
+            let v = next_arg(args, mut i, "--width".clone())?
+            opts.width = Option.Some(rc_parse_positive(v, "--width".clone())?)
+        } else if a.starts_with("--width=") {
+            let v = a[8..a.len()].clone()
+            opts.width = Option.Some(rc_parse_positive(v, "--width".clone())?)
+        } else if a == "--height" {
+            let v = next_arg(args, mut i, "--height".clone())?
+            opts.height = Option.Some(rc_parse_positive(v, "--height".clone())?)
+        } else if a.starts_with("--height=") {
+            let v = a[9..a.len()].clone()
+            opts.height = Option.Some(rc_parse_positive(v, "--height".clone())?)
+        } else if a == "--file_format" || a == "--file-format" {
+            let v = next_arg(args, mut i, a.clone())?
+            opts.file_format = Option.Some(std.text.ascii_upper_str(v))
+        } else if a.starts_with("--file_format=") || a.starts_with("--file-format=") {
+            let v = match rc_split_once_byte(a, 61) { .Some(p) => p.1, .None => "".clone() }
+            opts.file_format = Option.Some(std.text.ascii_upper_str(v))
+        } else if a == "--film_transparent" || a == "--film-transparent" {
+            if i + 1 < args.len() {
+                let peek = std.text.ascii_lower_str(args[i + 1].clone())
+                if peek == "true" || peek == "false" || peek == "1" || peek == "0" ||
+                    peek == "yes" || peek == "no" || peek == "on" || peek == "off" {
+                    i = i + 1
+                    opts.film_transparent = Option.Some(peek == "true" || peek == "1" || peek == "yes" || peek == "on")
+                } else {
+                    opts.film_transparent = Option.Some(true)
+                }
+            } else {
+                opts.film_transparent = Option.Some(true)
+            }
+        } else if a.starts_with("--film_transparent=") || a.starts_with("--film-transparent=") {
+            let v = match rc_split_once_byte(a, 61) { .Some(p) => p.1, .None => "".clone() }
+            opts.film_transparent = Option.Some(rc_parse_bool_variants(v, "--film_transparent".clone())?)
         } else if a == "--frame-size" {
-            let v = next_arg(args, mut i, "--frame-size")?
+            let v = next_arg(args, mut i, "--frame-size".clone())?
             opts.frame_size = Option.Some(parse_size(v)?)
         } else if a == "--frame-spp" {
-            let v = next_arg(args, mut i, "--frame-spp")?
-            opts.frame_spp = Option.Some(parse_whole(v, "--frame-spp")?)
-        } else if a == "--out-dir" {
-            let v = next_arg(args, mut i, "--out-dir")?
+            let v = next_arg(args, mut i, "--frame-spp".clone())?
+            opts.frame_spp = Option.Some(rc_parse_whole(v, "--frame-spp".clone())?)
+        } else if a == "--out-dir" || a == "--out_dir" {
+            let v = next_arg(args, mut i, a.clone())?
             opts.out_dir = Option.Some(move v)
+        } else if a.starts_with("--out-dir=") || a.starts_with("--out_dir=") {
+            let v = match rc_split_once_byte(a, 61) { .Some(p) => p.1, .None => "".clone() }
+            opts.out_dir = Option.Some(move v)
+        } else if a == "--worker" {
+            let v = next_arg(args, mut i, "--worker".clone())?
+            opts.worker = Option.Some(move v)
+        } else if a.starts_with("--worker=") {
+            let v = a[9..a.len()].clone()
+            opts.worker = Option.Some(move v)
+        } else if a == "--remote-run" {
+            opts.remote_run = true
+        } else if a == "--pull-scene" {
+            let v = next_arg(args, mut i, "--pull-scene".clone())?
+            opts.pull_scene = Option.Some(move v)
+        } else if a.starts_with("--pull-scene=") {
+            let v = a[13..a.len()].clone()
+            opts.pull_scene = Option.Some(move v)
+        } else if a == "--ext-source" {
+            let v = next_arg(args, mut i, "--ext-source".clone())?
+            opts.ext_sources.push(move v)
+        } else if a.starts_with("--ext-source=") {
+            let v = a[13..a.len()].clone()
+            opts.ext_sources.push(move v)
+        } else if a == "--bake-actors" {
+            opts.bake_actors = true
         } else if a == "--no-qa" {
             opts.qa = false
         } else if a == "--reset" {
@@ -361,12 +590,12 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
                 opts.qa = true
             }
         } else if a.starts_with("--include_qa=") || a.starts_with("--include-qa=") {
-            let v = a[13..a.len()].clone()
-            opts.qa = parse_bool_val(v, "--include-qa")?
+            let v = match rc_split_once_byte(a, 61) { .Some(p) => p.1, .None => "".clone() }
+            opts.qa = rc_parse_bool_variants(v, "--include-qa".clone())?
         } else if a == "--qa" {
             opts.qa = true
         } else if a == "--strict" || a == "--json" {
-            // Accepted compatibility flags (matching crates/ba-cli/src/run_cmd.rs).
+            // Accepted compatibility flags.
         } else if a != "-" && a.starts_with("-") {
             fail ArgParseError {
                 message: "`ba run` has no flag '${a}' | fix: use one of ${RUN_FLAGS}",
@@ -388,15 +617,15 @@ pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { ArgParseError } {
     opts
 }
 
-fn abs_path(cwd: str, p: str) -> str {
-    if p.starts_with("/") {
+priv fn abs_path(cwd: str, p: str) -> str {
+    if ba_protocol.is_absolute_path(p.clone()) {
         p.clone()
     } else {
         std.path.join(cwd, p)
     }
 }
 
-fn source_needs_gpu(device: str, source: str) -> bool {
+priv fn source_needs_gpu(device: str, source: str) -> bool {
     device != "CPU"
         || source.contains(".blood_jet(")
         || source.contains(".jet(")
@@ -406,198 +635,23 @@ fn source_needs_gpu(device: str, source: str) -> bool {
         || source.contains(".cloth(")
         || source.contains(".soft_body(")
         || source.contains(".hair(")
+        || source.contains(".hair_groom(")
+        || source.contains(".hair_groom_ex(")
+        || source.contains(".hair_settle(")
+        || source.contains(".hair_settle_ex(")
+        || source.contains(".fur_children(")
         || source.contains(".rigid(")
 }
 
-fn print_cli_err(code: str, message: str, hint: str, exit_code: i32, pretty: bool) -> i32
-    needs { ba_bridge.Bridge }
-{
-    let rc = cli_print_error(code, message, hint, exit_code, pretty)
-    if rc != 0 { rc } else { exit_code }
-}
-
-fn resolve_runtime_root_for(g: Globals) -> str needs { ba_bridge.Bridge } {
-    if rt_resolve_runtime_root(std.bytes.of_str(g.runtime_dir)) == 0 {
-        let r = ba_bridge.take_out_str()
-        if !r.is_empty() {
-            return r
-        }
-    }
-    g.runtime_dir.clone()
-}
-
-fn current_dir_checked() -> Result<str, str> needs { ba_bridge.Bridge } {
-    if rt_current_dir() == 0 {
-        let d = ba_bridge.take_out_str()
-        if !d.is_empty() {
-            return Result.Ok(move d)
-        }
-    }
-    Result.Err(ba_bridge.take_err_str())
-}
-
-fn read_stdin_all() -> Result<str, str> needs { std.sys.Stdio } {
-    let b = std.bytes.Bytes.new()
-    try {
-        while std.sys.Stdio.read_in(mut b)? > 0 {}
-        let s = b.to_str()?
-        Result.Ok(move s)
-    } catch {
-        std.sys.IoError { .. } => Result.Err("cannot read stdin: I/O error"),
-        std.Malformed { .. } => Result.Err("cannot read stdin: invalid UTF-8"),
+priv fn flag_name(arg: str) -> str {
+    match rc_split_once_byte(arg, 61) {
+        .Some(kv) => kv.0
+        .None => arg.clone()
     }
 }
 
-struct HostCompiled {
-    compiled: CompiledBlood,
-    is_direct: bool,
-}
-
-fn compile_legacy_for_host(
-    runtime_root: str,
-    source: str,
-    display_name: str,
-    modules: Vec<LocalModule>,
-    project_cwd: str,
-    pretty: bool,
-) -> Result<HostCompiled, i32> needs { ba_bridge.Bridge } {
-    let mod_kv = Vec.with_capacity<str>(modules.len() * 2)
-    for m in modules {
-        ba_bridge.push_kv(mut mod_kv, m.rel, m.content)
-    }
-    let rc = cli_compile_legacy_blood(
-        runtime_root,
-        source,
-        display_name,
-        ba_bridge.encode_bsl(mod_kv),
-        project_cwd,
-    )
-    if rc == 0 {
-        let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
-        if items.len() < 4 {
-            return Result.Err(print_cli_err(
-                "INTERNAL_ERROR",
-                "cli_compile_legacy_blood returned malformed output",
-                "",
-                RUN_EXIT_FAILURE,
-                pretty,
-            ))
-        }
-        let hit = items[3] == "1" || items[3] == "true"
-        let c = CompiledBlood {
-            plugin_path: items[0].clone(),
-            artifact_hash: items[1].clone(),
-            compile_ms_str: items[2].clone(),
-            cache_hit: hit,
-        }
-        return Result.Ok(HostCompiled { compiled: move c, is_direct: false })
-    }
-    if rc == 1 {
-        let err = ba_bridge.take_err_str()
-        let hint = blood_compile_fix_hint(err)
-        return Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", err, hint, RUN_EXIT_FAILURE, pretty))
-    }
-    if rc == 2 {
-        let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
-        let msg = if items.len() >= 1 && !items[0].is_empty() {
-            items[0].clone()
-        } else {
-            ba_bridge.take_err_str()
-        }
-        let raw_hint = if items.len() >= 2 { items[1].clone() } else { "" }
-        let hint = if raw_hint.is_empty() { blood_compile_fix_hint(msg) } else { raw_hint }
-        return Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", msg, hint, RUN_EXIT_FAILURE, pretty))
-    }
-    let err = ba_bridge.take_err_str()
-    let hint = blood_compile_fix_hint(err)
-    Result.Err(print_cli_err("BLOOD_COMPILE_ERROR", err, hint, RUN_EXIT_FAILURE, pretty))
-}
-
-/// Probe the target host's direct-plugin capability, then compile either a
-/// direct (shared libba_ffi) plugin or a legacy BaHostApi plugin (for a
-/// statically-linked Rust ba-daemon). `compile_ms` is measured strictly inside
-/// the compile call, excluding the probe round-trip.
-fn run_uses_daemon(g: Globals) -> bool needs { std.sys.Env } {
-    if g.has_session || !g.socket.is_empty() || g.daemon {
-        return true
-    }
-    match std.sys.Env.var("BAKU_SESSION") {
-        .Some(s) => !s.is_empty(),
-        .None => false,
-    }
-}
-
-fn compile_for_host(
-    globals_bsl: [u8],
-    use_daemon: bool,
-    runtime_root: str,
-    source: str,
-    display_name: str,
-    modules: Vec<LocalModule>,
-    project_cwd: str,
-    pretty: bool,
-) -> Result<HostCompiled, i32> needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env } {
-    // Plain `ba run` / `ba program.run` executes on an ephemeral `ba-daemon`
-    // (never dlopening in bin/ba) and must not probe or start the default session.
-    let probe: i32 = if use_daemon {
-        cli_probe_direct_host(globals_bsl)
-    } else {
-        1
-    }
-    if probe < 0 {
-        let err = ba_bridge.take_err_str()
-        if err == "AUTH_ERROR" || err == "PERMISSION_DENIED" {
-            return Result.Err(print_cli_err(err, "authentication failed: ${err}", "", RUN_EXIT_USAGE, pretty))
-        }
-        if err.starts_with("AUTH_ERROR:") {
-            return Result.Err(print_cli_err("AUTH_ERROR", err, "", RUN_EXIT_USAGE, pretty))
-        }
-        let msg = if err.is_empty() { "failed to probe daemon host" } else { err }
-        return Result.Err(print_cli_err("INTERNAL_ERROR", msg, "", RUN_EXIT_FAILURE, pretty))
-    }
-    if probe == 0 {
-        return compile_legacy_for_host(runtime_root, source, display_name, modules, project_cwd, pretty)
-    }
-    // probe == 1 (shared libba_ffi host; any ABI tag mismatch is reported by the
-    // daemon's BA_HOTLOAD_OTHER_BUILD guard) or probe == 2 (daemon unreachable;
-    // compile direct so syntax errors surface cleanly before RPC reports it).
-    let comp_res: Result<CompiledBlood, CompileFailure> = try {
-        let c = compile_or_cached_direct(runtime_root, source, display_name, modules, project_cwd)?
-        Result.Ok(move c)
-    } catch {
-        CompileFailure { message, fix_hint, is_toolchain } => {
-            Result.Err(CompileFailure { message, fix_hint, is_toolchain })
-        }
-    }
-    match comp_res {
-        .Ok(c) => Result.Ok(HostCompiled { compiled: move c, is_direct: true }),
-        .Err(err) => {
-            let hint = if err.fix_hint.is_empty() {
-                blood_compile_fix_hint(err.message)
-            } else {
-                err.fix_hint
-            }
-            Result.Err(print_cli_err(
-                "BLOOD_COMPILE_ERROR",
-                err.message,
-                hint,
-                RUN_EXIT_FAILURE,
-                pretty,
-            ))
-        }
-    }
-}
-
-fn flag_name(arg: str) -> str {
-    match split_once_byte(arg, 61) {
-        .Some(kv) => kv.0,
-        .None => arg.clone(),
-    }
-}
-
-/// True when `ba run` should delegate directly to the shared Rust runner
-/// (cloud/remote execution or extended sequence flags) so remote `--cloud-only`
-/// and `--worker` runs compile and bake on the worker instead of Home.
+/// True when `ba run` needs the cloud/remote runner (exact Rust flag set, with
+/// a `--worker` only when it names something other than home/local).
 pub fn run_uses_host_bridge(args: Vec<str>) -> bool {
     let i: u64 = 0
     while i < args.len() {
@@ -605,10 +659,11 @@ pub fn run_uses_host_bridge(args: Vec<str>) -> bool {
         if a == "--" {
             break
         }
-        let name = flag_name(a)
+        let name = flag_name(a.clone())
         if name == "--provider"
-            || name == "--cloud-only"
+            || name == "--count"
             || name == "--invite"
+            || name == "--cloud-only"
             || name == "--cloud-image"
             || name == "--cloud-region"
             || name == "--region"
@@ -619,429 +674,1427 @@ pub fn run_uses_host_bridge(args: Vec<str>) -> bool {
             || name == "--max-usd"
             || name == "--force-cloud"
             || name == "--dry-run"
-            || name == "--count"
-            || name == "--worker"
             || name == "--remote-run"
             || name == "--pull-scene"
-            || name == "--ext-source"
-            || name == "--bake-actors"
-            || name == "--frame_start"
-            || name == "--frame-start"
-            || name == "--frame_end"
-            || name == "--frame-end"
-            || name == "--out_dir"
-            || name == "--width"
-            || name == "--height"
-            || name == "--file_format"
-            || name == "--file-format"
-            || name == "--film_transparent"
-            || name == "--film-transparent"
         {
             return true
+        }
+        if name == "--worker" {
+            let inline: Option<str> = match rc_split_once_byte(a.clone(), 61) {
+                .Some(p) => Option.Some(p.1.clone())
+                .None => Option.None
+            }
+            let val_opt: Option<str> = match inline {
+                .Some(v) => Option.Some(v)
+                .None => {
+                    if i + 1 < args.len() {
+                        Option.Some(args[i + 1].clone())
+                    } else {
+                        Option.None
+                    }
+                }
+            }
+            match val_opt {
+                .Some(v) => {
+                    let lv = std.text.ascii_lower_str(v)
+                    if lv != "home" && lv != "local" {
+                        return true
+                    }
+                }
+                .None => {}
+            }
         }
         i = i + 1
     }
     false
 }
 
-pub fn exec_run(g: Globals, farm_env: ba_farm.FarmEnv, args: Vec<str>) -> i32
-    needs { ba_bridge.Bridge, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_farm.FarmOs, tls.Tls }
-{
-    if run_uses_host_bridge(args) {
-        return ba_farm.cfarm_run_script(farm_env, globals_to_bsl(g), args)
+priv fn rc_has_explicit_session(g: Globals) -> bool needs { std.sys.Env } {
+    if g.has_session {
+        return true
     }
-    let t_all = rt_monotonic_ns()
-    let globals_bsl = globals_to_bsl(g)
-
-    let parsed: Result<RunOpts, ArgParseError> = try {
-        let o = parse_run_opts(args)?
-        Result.Ok(move o)
-    } catch {
-        ArgParseError { message } => Result.Err(ArgParseError { message })
-    }
-    let .Ok(opts) = parsed else {
-        let msg = match parsed {
-            .Err(e) => e.message,
-            .Ok(_) => "invalid arguments",
-        }
-        return print_cli_err("VALIDATION_ERROR", msg, "", RUN_EXIT_USAGE, g.pretty)
-    }
-
-    if opts.help {
-        let ga = Vec.new<str>()
-        ga.push("run")
-        return cli_registry(ba_bridge.REG_GUIDE, globals_bsl, ba_bridge.encode_bsl(ga))
-    }
-
-    let cwd_res = current_dir_checked()
-    let .Ok(cwd) = cwd_res else {
-        let msg = match cwd_res { .Err(e) => e, .Ok(_) => "cannot determine current directory" }
-        return print_cli_err("INTERNAL_ERROR", msg, "", RUN_EXIT_FAILURE, g.pretty)
-    }
-
-    let source = ""
-    let display_name = ""
-    let modules = Vec.new<LocalModule>()
-
-    if opts.script.is_empty() {
-        source = "use baku\npub fn run(s: baku.Scene) {\n    let _ = s\n}\n"
-        display_name = "<inline>"
-    } else if opts.script == "-" {
-        let stdin_res = read_stdin_all()
-        match stdin_res {
-            .Ok(s) => {
-                if s.is_empty() {
-                    return print_cli_err(
-                        "VALIDATION_ERROR",
-                        "cannot read stdin: empty input",
-                        "Pass a Blood script on stdin, such as `ba run - < scene.blood`.",
-                        RUN_EXIT_USAGE,
-                        g.pretty,
-                    )
-                }
-                source = s
-                display_name = "<inline>"
-            }
-            .Err(msg) => {
-                return print_cli_err("VALIDATION_ERROR", msg, "", RUN_EXIT_USAGE, g.pretty)
-            }
-        }
-    } else {
-        let is_dir = is_dir_path(opts.script)
-        let entry = if is_dir {
-            std.path.join(opts.script, "main.blood")
-        } else {
-            opts.script.clone()
-        }
-        let text_res: Result<str, str> = try {
-            let t = std.sys.Fs.read_text(entry)?
-            Result.Ok(move t)
-        } catch {
-            std.sys.IoError { .. } => Result.Err("Blood script '${entry}' does not exist or cannot be read; paths start at '${cwd}' | fix: pass the path of an existing .blood file"),
-            std.Malformed { .. } => Result.Err("Blood script '${entry}' is not UTF-8 text | fix: save it as UTF-8"),
-        }
-        match text_res {
-            .Ok(t) => { source = t }
-            .Err(msg) => {
-                return print_cli_err("NOT_FOUND", msg, "", RUN_EXIT_NOT_FOUND, g.pretty)
-            }
-        }
-        let mods_res: Result<Vec<LocalModule>, str> = try {
-            let m = collect_local_modules(entry, is_dir)?
-            Result.Ok(move m)
-        } catch {
-            CompileFailure { message, .. } => Result.Err(message)
-        }
-        match mods_res {
-            .Ok(m) => { modules = m }
-            .Err(msg) => {
-                return print_cli_err("VALIDATION_ERROR", msg, "", RUN_EXIT_USAGE, g.pretty)
-            }
-        }
-        display_name = if is_dir { entry } else { opts.script.clone() }
-    }
-
-    let work_cwd = match opts.root {
-        .Some(r) => abs_path(cwd, r),
-        .None => cwd.clone(),
-    }
-
-    let runtime_root = resolve_runtime_root_for(g)
-    let use_daemon = run_uses_daemon(g)
-    let host_comp = compile_for_host(globals_bsl, use_daemon, runtime_root, source, display_name, modules, work_cwd, g.pretty)
-    let .Ok(hc) = host_comp else {
-        return match host_comp { .Err(code) => code, .Ok(_) => RUN_EXIT_FAILURE }
-    }
-    let compiled = hc.compiled
-    let is_direct = hc.is_direct
-
-    let req = Vec.new<str>()
-    ba_bridge.push_kv(mut req, "mode", "run")
-    ba_bridge.push_kv(mut req, "direct", bool_flag(is_direct))
-    if is_direct {
-        ba_bridge.push_kv(mut req, "abi_tag", u64_to_str(ba_bridge.rt_direct_abi_tag()))
-    }
-    ba_bridge.push_kv(mut req, "plugin", compiled.plugin_path)
-    ba_bridge.push_kv(mut req, "artifact_hash", compiled.artifact_hash)
-    ba_bridge.push_kv(mut req, "compile_ms", compiled.compile_ms_str)
-    ba_bridge.push_kv(mut req, "cache_hit", bool_flag(compiled.cache_hit))
-    ba_bridge.push_kv(mut req, "display_name", display_name)
-    ba_bridge.push_kv(mut req, "start_ns", u64_to_str(t_all))
-    ba_bridge.push_kv(mut req, "cwd", work_cwd)
-    if !use_daemon || !g.socket.is_empty() {
-        if opts.script.is_empty() || opts.script == "-" {
-            ba_bridge.push_kv(mut req, "fallback_code", source)
-        } else {
-            ba_bridge.push_kv(mut req, "fallback_path", abs_path(cwd, opts.script))
+    if std.sys.Env.var("BAKU_SESSION") is .Some(s) {
+        if s.len() > 0u64 {
+            return true
         }
     }
-    if opts.root is .Some(r) {
-        ba_bridge.push_kv(mut req, "root", abs_path(cwd, r))
+    false
+}
+
+priv fn rc_uses_daemon(g: Globals) -> bool needs { std.sys.Env } {
+    rc_has_explicit_session(g.clone()) || !g.socket.is_empty() || g.daemon
+}
+
+priv fn rc_gpu_slot_held() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BA_GPU_SLOT_HELD") {
+        .Some(v) => !v.is_empty()
+        .None => false
     }
-    ba_bridge.push_kv(mut req, "denoise", bool_flag(opts.denoise))
-    ba_bridge.push_kv(mut req, "include_qa", bool_flag(opts.qa))
-    if opts.reset {
-        ba_bridge.push_kv(mut req, "reset", "1")
+}
+
+priv fn rc_is_fast_preset(opts: RunOpts) -> bool {
+    match opts.preset {
+        .Some(p) => p == "workbench" || p == "wireframe"
+        .None => false
     }
-    ba_bridge.push_kv(mut req, "preview", bool_flag(opts.preview))
-    let has_fast_preset = match opts.preset {
-        .Some(p) => p == "workbench" || p == "wireframe",
-        .None => false,
-    }
-    let effective_device = if has_fast_preset && !opts.device_explicit {
-        "AUTO"
+}
+
+priv fn rc_effective_device(opts: RunOpts) -> str {
+    if rc_is_fast_preset(opts.clone()) && !opts.device_explicit {
+        "AUTO".clone()
     } else {
         opts.device.clone()
     }
-    let baku_gpu_off = match std.sys.Env.var("BAKU_GPU") {
-        .Some(v) => v == "0",
-        .None => false,
-    }
-    let gpu_slot_device = if has_fast_preset && !opts.device_explicit && baku_gpu_off {
-        "CPU"
-    } else {
-        effective_device.clone()
-    }
-    if opts.preset is .Some(p) {
-        ba_bridge.push_kv(mut req, "preset", p)
-    }
-    ba_bridge.push_kv(mut req, "device", effective_device)
-    ba_bridge.push_kv(mut req, "needs_gpu", bool_flag(source_needs_gpu(gpu_slot_device, source)))
-
-    for inp in opts.inputs {
-        ba_bridge.push_kv(mut req, "input", abs_path(cwd, inp))
-    }
-    for sa in opts.script_args {
-        ba_bridge.push_kv(mut req, "arg_k", sa.key)
-        ba_bridge.push_kv(mut req, "arg_v", sa.val)
-    }
-
-    let spp: u32 = match opts.spp {
-        .Some(v) => v,
-        .None => if opts.preview { 8 } else { 32 },
-    }
-    let base_wh: (u32, u32) = match opts.size {
-        .Some(wh) => wh,
-        .None => if opts.preview { (400, 400) } else { (960, 960) },
-    }
-
-    if opts.views is .Some(preset) {
-        let tile_wh: (u32, u32) = match opts.size {
-            .Some(wh) => wh,
-            .None => if opts.preview { (320, 320) } else { (480, 480) },
-        }
-        let out_sheet = match opts.render {
-            .Some(p) => abs_path(cwd, p),
-            .None => std.path.join(cwd, "contact_sheet.png"),
-        }
-        ba_bridge.push_kv(mut req, "views", preset)
-        ba_bridge.push_kv(mut req, "render", out_sheet)
-        ba_bridge.push_kv(mut req, "width", u32_to_str(tile_wh.0))
-        ba_bridge.push_kv(mut req, "height", u32_to_str(tile_wh.1))
-        ba_bridge.push_kv(mut req, "samples", u32_to_str(spp))
-        ba_bridge.push_kv(mut req, "columns", u32_to_str(opts.columns))
-        ba_bridge.push_kv(mut req, "rulers", bool_flag(opts.rulers))
-        ba_bridge.push_kv(mut req, "steps", u32_to_str(opts.steps))
-        for t in opts.targets {
-            ba_bridge.push_kv(mut req, "target", t)
-        }
-    } else if opts.render is .Some(still_p) {
-        ba_bridge.push_kv(mut req, "render", abs_path(cwd, still_p))
-        ba_bridge.push_kv(mut req, "width", u32_to_str(base_wh.0))
-        ba_bridge.push_kv(mut req, "height", u32_to_str(base_wh.1))
-        ba_bridge.push_kv(mut req, "samples", u32_to_str(spp))
-    }
-
-    if opts.at_frame is .Some(f) {
-        ba_bridge.push_kv(mut req, "frame", u32_to_str(f))
-    }
-
-    if opts.frames is .Some(frames) {
-        let fwh: (u32, u32) = match opts.frame_size {
-            .Some(wh) => wh,
-            .None => base_wh,
-        }
-        let fspp: u32 = match opts.frame_spp {
-            .Some(v) => v,
-            .None => spp,
-        }
-        let out_dir = match opts.out_dir {
-            .Some(d) => abs_path(cwd, d),
-            .None => std.path.join(cwd, "frames"),
-        }
-        ba_bridge.push_kv(mut req, "frames", u32_to_str(frames))
-        ba_bridge.push_kv(mut req, "frame_width", u32_to_str(fwh.0))
-        ba_bridge.push_kv(mut req, "frame_height", u32_to_str(fwh.1))
-        ba_bridge.push_kv(mut req, "frame_samples", u32_to_str(fspp))
-        ba_bridge.push_kv(mut req, "out_dir", out_dir)
-    }
-
-    if opts.out_glb is .Some(glb) {
-        ba_bridge.push_kv(mut req, "out_glb", abs_path(cwd, glb))
-    }
-    if opts.save_blend is .Some(blend) {
-        ba_bridge.push_kv(mut req, "save", abs_path(cwd, blend))
-    }
-
-    cli_program_run_rpc(globals_bsl, ba_bridge.encode_bsl(req))
 }
 
-pub fn exec_program_run(g: Globals, args: Vec<str>) -> i32
-    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env, std.sys.Stdio }
-{
-    let t_all = rt_monotonic_ns()
-    let globals_bsl = globals_to_bsl(g)
+priv fn rc_device_needs_gpu_slot(opts: RunOpts) -> bool needs { std.sys.Env } {
+    let dev = rc_effective_device(opts.clone())
+    if dev == "CPU" {
+        return false
+    }
+    let gpu0 = match std.sys.Env.var("BAKU_GPU") {
+        .Some(v) => v == "0"
+        .None => false
+    }
+    if rc_is_fast_preset(opts.clone()) && (!opts.device_explicit || dev == "AUTO") && gpu0 {
+        return false
+    }
+    true
+}
 
-    let rc = cli_coerce_program_run(globals_bsl, ba_bridge.encode_bsl(args))
-    if rc == -100 {
-        return 0
-    }
-    if rc > 0 {
-        return rc
-    }
-    if rc < 0 {
-        let err = ba_bridge.take_err_str()
-        let msg = if err.is_empty() { "failed to parse program.run parameters" } else { err }
-        return print_cli_err("INTERNAL_ERROR", msg, "", RUN_EXIT_FAILURE, g.pretty)
-    }
-
-    let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
-    let handle = ""
-    let has_code = ""
-    let code = ""
-    let has_path = ""
-    let path = ""
-    let has_plugin = ""
-    let plugin = ""
-    let root_arg = ""
-    let cwd_arg = ""
-    let i: u64 = 0
-    while i + 1 < items.len() {
-        let k = items[i]
-        let v = items[i + 1]
-        if k == "handle" {
-            handle = v.clone()
-        } else if k == "has_code" {
-            has_code = v.clone()
-        } else if k == "code" {
-            code = v.clone()
-        } else if k == "has_path" {
-            has_path = v.clone()
-        } else if k == "path" {
-            path = v.clone()
-        } else if k == "has_plugin" {
-            has_plugin = v.clone()
-        } else if k == "plugin" {
-            plugin = v.clone()
-        } else if k == "root" {
-            root_arg = v.clone()
-        } else if k == "cwd" {
-            cwd_arg = v.clone()
+priv fn rc_current_dir() -> Result<str, CliError> needs { ba_bridge.Bridge } {
+    if rt_current_dir() == 0 {
+        let d = ba_bridge.take_out_str()
+        if !d.is_empty() {
+            return .Ok(d)
         }
-        i = i + 2
     }
+    let e = ba_bridge.take_err_str()
+    .Err(cli_err_internal(e))
+}
 
-    if has_plugin == "1" {
-        let req = Vec.new<str>()
-        ba_bridge.push_kv(mut req, "mode", "program.run")
-        ba_bridge.push_kv(mut req, "coerced_handle", handle)
-        ba_bridge.push_kv(mut req, "has_plugin", "1")
-        ba_bridge.push_kv(mut req, "plugin", plugin)
-        ba_bridge.push_kv(mut req, "start_ns", u64_to_str(t_all))
-        return cli_program_run_rpc(globals_bsl, ba_bridge.encode_bsl(req))
+priv fn rc_read_stdin_all() -> Result<str, str> needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut b)? > 0u64 {}
+        let s = b.to_str()?
+        Result.Ok(move s)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err("cannot read stdin: ${rc_io_text(kind)}"),
+        std.Malformed { .. } => Result.Err("cannot read stdin: stream did not contain valid UTF-8"),
     }
+}
 
-    if has_code != "1" && has_path != "1" {
-        return print_cli_err(
-            "VALIDATION_ERROR",
-            "program.run requires one of code, path or plugin",
-            "",
-            RUN_EXIT_USAGE,
-            g.pretty,
+priv fn rc_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        let t = std.sys.Fs.read_text(path.clone())?
+        Result.Ok(t)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(rc_io_text(kind)),
+        std.Malformed { .. } => Result.Err("stream did not contain valid UTF-8".clone()),
+    }
+}
+
+priv fn rc_parse_f64(raw: str) -> Option<f64> {
+    let r: Result<f64, std.Malformed> = try std.num.parse_f64(std.text.trim(raw.clone()))
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn rc_round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0 + 0.0
+}
+
+priv fn rc_hex_lower(v: u64) -> str {
+    if v == 0u64 {
+        return "0".clone()
+    }
+    let digits = "0123456789abcdef"
+    let tmp = ""
+    let x = v
+    while x > 0u64 {
+        let nib = (x & 15u64).to_u32()
+        let idx = nib
+        tmp.push(digits[idx.to_u64()..idx.to_u64() + 1u64].clone())
+        x = x >> 4u64
+    }
+    let out = ""
+    let j = tmp.len()
+    while j > 0u64 {
+        j = j - 1u64
+        out.push(tmp[j..j + 1u64].clone())
+    }
+    out
+}
+
+priv fn rc_prepare_ephemeral(g: Globals, default_idle: u64) -> Globals
+    needs { std.sys.Clock, ba_supervisor.SupOs } {
+    let pid = ba_supervisor.sos_getpid()
+    let wall = ba_supervisor.sos_now_ns()
+    let nanos: u64 = wall % 1000000000u64
+    let name = "run-${pid}-${rc_hex_lower(nanos)}-0"
+    let scoped = g.clone()
+    scoped.session = name.clone()
+    scoped.has_session = true
+    if extra_kv_get(g.clone(), "idle_shutdown_secs") is .None {
+        extra_kv_set(mut scoped, "idle_shutdown_secs", rc_u64_to_str(default_idle))
+    }
+    scoped.no_start = false
+    scoped
+}
+
+priv fn rc_life_alive(l: ba_supervisor.Liveness) -> bool {
+    match l {
+        .Alive { .. } => true
+        .Gone => false
+    }
+}
+
+priv fn rc_stop_ephemeral(scoped: Globals) -> ()
+    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let root = cli_runtime_root(scoped.clone())
+    let name = session_name(scoped.clone())
+    let life = ba_supervisor.life_lock_path(root.clone(), name.clone())
+    let mgr = sess_manager(scoped.clone())
+    let stop_res = ba_supervisor.session_stop_outcome(mut mgr, name.clone(), true)
+    let exited = match stop_res {
+        .Ok(o) => {
+            if !o.was_running || o.stopped {
+                true
+            } else {
+                !rc_life_alive(ba_supervisor.probe_lock(life.clone()))
+            }
+        }
+        .Err(_) => !rc_life_alive(ba_supervisor.probe_lock(life.clone()))
+    }
+    if !exited {
+        return
+    }
+    let _ = ba_supervisor.receipt_close(root.clone(), name.clone())
+    let _ = ba_supervisor.sos_unlink(life.clone())
+    let lockp = ba_supervisor.session_lock_path(root.clone(), name.clone())
+    let _ = ba_supervisor.sos_unlink(lockp)
+    let sock = ba_supervisor.socket_path_for(root.clone(), name.clone())
+    let _ = ba_supervisor.sos_unlink(sock)
+}
+
+priv fn rc_u32_le(hdr: Vec<u8>, off: u64) -> u32 {
+    let v: u64 = hdr[off].to_u64()
+        + hdr[off + 1u64].to_u64() * 256u64
+        + hdr[off + 2u64].to_u64() * 65536u64
+        + hdr[off + 3u64].to_u64() * 16777216u64
+    v.to_u32()
+}
+
+priv fn rc_u64_le(hdr: Vec<u8>, off: u64) -> u64 {
+    std.bytes.load_u64_le(hdr.view_of(), off)
+}
+
+/// Probe the target daemon via BKU1 op `0x1f` (HostCaps) over AF_UNIX.
+pub fn rc_probe_direct_host(g: Globals) -> DirectHostProbe
+    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let res = cli_ensure_session(g.clone())
+    let .Ok(sess) = res else { return .Unavailable }
+    let socket = sess.0.clone()
+    let token = sess.1.clone()
+    let fd = match ba_supervisor.sos_unix_connect(socket.clone(), 5000u64) {
+        .Ok(f) => f
+        .Err(_) => return .Unavailable
+    }
+    let tok_present = token.len() > 0u64 || extra_kv_get(g.clone(), "has_token") == .Some("1".clone())
+    let body_len: u32 = if tok_present {
+        (token.len() + 4u64).to_u32()
+    } else {
+        0u32
+    }
+    let frame = Vec.with_capacity<u8>(16u64 + body_len.to_u64())
+    frame.push(66u8); frame.push(75u8); frame.push(85u8); frame.push(49u8)
+    frame.push(0x1fu8)
+    frame.push(if tok_present { 1u8 } else { 0u8 })
+    frame.push(0u8); frame.push(0u8)
+    frame.push_u32_le(1u32)
+    frame.push_u32_le(body_len)
+    if tok_present {
+        frame.push_u32_le(token.len().to_u32())
+        frame.push_str(token.clone())
+    }
+    match ba_supervisor.sos_sock_write_all(fd, frame, 5000u64) {
+        .Ok(_) => {}
+        .Err(_) => {
+            ba_supervisor.sos_close(fd)
+            return .Unavailable
+        }
+    }
+    let done = false
+    let outcome: DirectHostProbe = .Unavailable
+    while !done {
+        let hdr_res = ba_supervisor.sos_sock_read_exact(fd, 12u64, 5000u64)
+        let hdr = match hdr_res {
+            .Ok(.Some(h)) => h
+            .Ok(.None) => {
+                outcome = .Unavailable
+                done = true
+                continue
+            }
+            .Err(_) => {
+                outcome = .Unavailable
+                done = true
+                continue
+            }
+        }
+        let op = hdr[0]
+        let len = rc_u32_le(hdr.clone(), 8u64).to_u64()
+        if len > ba_protocol.HEADER {
+            outcome = .Legacy
+            done = true
+            continue
+        }
+        let body_res: Result<Option<Vec<u8>>, str> = if len > 0u64 {
+            ba_supervisor.sos_sock_read_exact(fd, len, 5000u64)
+        } else {
+            Result.Ok(Option.Some(Vec.new<u8>()))
+        }
+        let body = match body_res {
+            .Ok(.Some(b)) => b
+            .Ok(.None) => {
+                outcome = .Unavailable
+                done = true
+                continue
+            }
+            .Err(_) => {
+                outcome = .Unavailable
+                done = true
+                continue
+            }
+        }
+        if op == 0x81u8 {
+            continue
+        }
+        if op == 0x9fu8 && body.len() == 20u64 {
+            let resp_flags = rc_u32_le(body.clone(), 0u64)
+            let abi_tag = rc_u64_le(body.clone(), 12u64)
+            if (resp_flags & 1u32) != 0u32 {
+                outcome = .Direct { tag: abi_tag }
+            } else {
+                outcome = .Legacy
+            }
+            done = true
+            continue
+        }
+        if op == 0x80u8 && body.len() >= 4u64 {
+            let code_len = rc_u32_le(body.clone(), 0u64).to_u64()
+            let end = 4u64 + code_len
+            if end <= body.len() {
+                let slice = body.view_range(4u64, end)
+                let code_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(slice)
+                match code_res {
+                    .Ok(code) => {
+                        if code == "AUTH_ERROR" || code == "PERMISSION_DENIED" {
+                            outcome = .AuthError { code: code }
+                            done = true
+                            continue
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        outcome = .Legacy
+        done = true
+    }
+    ba_supervisor.sos_close(fd)
+    outcome
+}
+
+priv fn rc_compile_legacy(
+    runtime_root: str,
+    source: str,
+    display_name: str,
+    modules: Vec<LocalModule>,
+    project_cwd: str,
+) -> Result<HostCompiled, CliError> needs { ba_bridge.Bridge } {
+    let mod_kv = Vec.with_capacity<str>(modules.len() * 2u64)
+    for m in modules {
+        ba_bridge.push_kv(mut mod_kv, m.rel, m.content)
+    }
+    let rc = rt_compile_legacy_blood(
+        runtime_root,
+        source,
+        display_name,
+        ba_bridge.encode_bsl(mod_kv),
+        project_cwd,
+    )
+    if rc == 0i32 {
+        let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
+        if items.len() < 4u64 {
+            return .Err(cli_err_internal("rt_compile_legacy_blood returned malformed output"))
+        }
+        let hit = items[3] == "1" || items[3] == "true"
+        let c = CompiledBlood {
+            plugin_path: items[0].clone(),
+            artifact_hash: items[1].clone(),
+            compile_ms_str: items[2].clone(),
+            cache_hit: hit,
+        }
+        return .Ok(HostCompiled { compiled: c, is_direct: false })
+    }
+    if rc == 1i32 {
+        let err = ba_bridge.take_err_str()
+        let hint = blood_compile_fix_hint(err.clone())
+        return .Err(cli_err_hint("BLOOD_COMPILE_ERROR", err, hint))
+    }
+    if rc == 2i32 {
+        let items = ba_bridge.decode_bsl(ba_bridge.take_out_bytes())
+        let msg = if items.len() >= 1u64 && !items[0].is_empty() {
+            items[0].clone()
+        } else {
+            ba_bridge.take_err_str()
+        }
+        let raw_hint = if items.len() >= 2u64 { items[1].clone() } else { "".clone() }
+        let hint = if raw_hint.is_empty() { blood_compile_fix_hint(msg.clone()) } else { raw_hint }
+        return .Err(cli_err_hint("BLOOD_COMPILE_ERROR", msg, hint))
+    }
+    let err = ba_bridge.take_err_str()
+    let hint = blood_compile_fix_hint(err.clone())
+    .Err(cli_err_hint("BLOOD_COMPILE_ERROR", err, hint))
+}
+
+priv fn rc_compile_for_host(
+    g: Globals,
+    use_daemon: bool,
+    runtime_root: str,
+    source: str,
+    display_name: str,
+    modules: Vec<LocalModule>,
+    project_cwd: str,
+) -> Result<HostCompiled, CliError>
+    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let probe: DirectHostProbe = if use_daemon {
+        rc_probe_direct_host(g.clone())
+    } else {
+        .Direct { tag: 0u64 }
+    }
+    match probe {
+        .AuthError { code } => {
+            let e = cli_err_hint(code.clone(), "authentication failed: ${code}", "")
+            e.exit_code = RUN_EXIT_USAGE
+            return .Err(e)
+        }
+        .Legacy => {
+            return rc_compile_legacy(runtime_root, source, display_name, modules, project_cwd)
+        }
+        .Direct { .. } | .Unavailable => {}
+    }
+    let comp_res: Result<CompiledBlood, CompileFailure> = try {
+        let c = compile_or_cached_direct(runtime_root, source, display_name, modules, project_cwd)?
+        Result.Ok(move c)
+    } catch {
+        CompileFailure { message, fix_hint, is_toolchain } => {
+            Result.Err(CompileFailure { message, fix_hint, is_toolchain })
+        }
+    }
+    match comp_res {
+        .Ok(c) => .Ok(HostCompiled { compiled: move c, is_direct: true })
+        .Err(err) => {
+            let hint = if err.fix_hint.is_empty() {
+                blood_compile_fix_hint(err.message.clone())
+            } else {
+                err.fix_hint
+            }
+            .Err(cli_err_hint("BLOOD_COMPILE_ERROR", err.message, hint))
+        }
+    }
+}
+
+priv fn rc_is_hotload_other_build(err: CliError) -> bool {
+    match err.details {
+        .Some(d) => {
+            let status_ok = match ba_protocol.json_i64(d.clone(), "status") {
+                .Some(s) => s == 100i64
+                .None => false
+            }
+            let invoked_false = match ba_protocol.json_bool(d.clone(), "entry_invoked") {
+                .Some(b) => !b
+                .None => false
+            }
+            status_ok && invoked_false
+        }
+        .None => false
+    }
+}
+
+priv fn rc_is_untrusted_plugin_root(err: CliError) -> bool {
+    err.code == "VALIDATION_ERROR"
+        && (err.message.contains("PERMISSION_DENIED: program.run refuses plugin")
+            || err.message.contains("trusted cache directory"))
+}
+
+priv fn rc_apply_fallback_source(mut params: std.json.Value, cwd: str, fb: FallbackSource) {
+    ba_protocol.json_obj_remove(mut params, "plugin")
+    match fb {
+        .Path { path } => {
+            let abs = abs_path(cwd, path.clone())
+            ba_protocol.json_obj_set(mut params, "path", std.json.Value.Str { value: abs })
+        }
+        .Code { code } => {
+            let owned = code.clone()
+            ba_protocol.json_obj_set(mut params, "code", std.json.Value.Str { value: owned })
+        }
+    }
+}
+
+priv fn rc_exchange_run_once(script: str, g: Globals, params: std.json.Value) -> Result<std.json.Value, CliError>
+    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    match cli_send_session_rpc(g.clone(), "program.run".clone(), params) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => {
+            let replaced = std.text.replace(e.message.clone(), "<script>:", "${script}:")
+            e.message = replaced
+            .Err(e)
+        }
+    }
+}
+
+priv fn rc_exchange_program_run(
+    script: str,
+    scoped: Globals,
+    cwd: str,
+    req_params: std.json.Value,
+    allow_fallback: bool,
+    fallback: Option<FallbackSource>,
+    expected_abi_tag: Option<u64>,
+) -> Result<(std.json.Value, bool), CliError>
+    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let params = req_params.clone()
+    if allow_fallback && fallback is .Some(fb0) {
+        let probe = rc_probe_direct_host(scoped.clone())
+        let needs_fb = match probe {
+            .Legacy => true
+            .Direct { tag } => match expected_abi_tag {
+                .Some(exp) => exp != 0u64 && tag != exp
+                .None => false
+            }
+            .Unavailable => false
+            .AuthError { .. } => false
+        }
+        if needs_fb {
+            let p2 = params.clone()
+            rc_apply_fallback_source(mut p2, cwd.clone(), fb0)
+            let res = rc_exchange_run_once(script.clone(), scoped.clone(), p2)
+            match res {
+                .Ok(v) => return .Ok((v, true))
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    let allow_socket_fallback = !scoped.socket.is_empty() && fallback is .Some(_)
+    let retry_params: Option<std.json.Value> = if (allow_fallback || allow_socket_fallback) && fallback is .Some(_) {
+        .Some(params.clone())
+    } else {
+        .None
+    }
+    let first = rc_exchange_run_once(script.clone(), scoped.clone(), params.clone())
+    match first {
+        .Ok(v) => .Ok((v, false))
+        .Err(err) => {
+            let should_retry = (allow_fallback && rc_is_hotload_other_build(err.clone()))
+                || (allow_socket_fallback && rc_is_untrusted_plugin_root(err.clone()))
+            if should_retry {
+                match retry_params {
+                    .Some(retry0) => {
+                        match fallback {
+                            .Some(fb) => {
+                                let retry = retry0.clone()
+                                rc_apply_fallback_source(mut retry, cwd.clone(), fb)
+                                let res = rc_exchange_run_once(script.clone(), scoped.clone(), retry)
+                                match res {
+                                    .Ok(v) => return .Ok((v, true))
+                                    .Err(e) => return .Err(e)
+                                }
+                            }
+                            .None => return .Err(err)
+                        }
+                    }
+                    .None => return .Err(err)
+                }
+            }
+            .Err(err)
+        }
+    }
+}
+
+priv fn rc_artifact_set(daemon_res: std.json.Value, key: str, path: str, bytes: u64) -> std.json.Value {
+    let art = match ba_protocol.json_obj_get(daemon_res.clone(), "artifacts") {
+        .Some(v) => {
+            if v.is_object() { v } else { ba_protocol.json_empty_obj() }
+        }
+        .None => ba_protocol.json_empty_obj()
+    }
+    let entry = std.json.object()
+    entry.push("path", std.json.Value.Str { value: path.clone() })
+    entry.push("bytes", std.json.Value.from_u64(bytes))
+    ba_protocol.json_obj_set(mut art, key, entry.finish())
+    let out = daemon_res.clone()
+    ba_protocol.json_obj_set(mut out, "artifacts", art)
+    out
+}
+
+priv fn rc_build_run_output(
+    daemon_res: std.json.Value,
+    precompiled: Option<CompiledBlood>,
+    used_fallback: bool,
+    session: str,
+    opts: RunOpts,
+    export_ms: f64,
+    t_all_ns: u64,
+) -> std.json.Value needs { ba_bridge.Bridge } {
+    let use_pre = false
+    let comp_opt: Option<CompiledBlood> = .None
+    match precompiled {
+        .Some(c) => {
+            if !used_fallback {
+                use_pre = true
+                comp_opt = .Some(CompiledBlood {
+                    plugin_path: c.plugin_path.clone(),
+                    artifact_hash: c.artifact_hash.clone(),
+                    compile_ms_str: c.compile_ms_str.clone(),
+                    cache_hit: c.cache_hit,
+                })
+            }
+        }
+        .None => {}
+    }
+    let cache_hit = if use_pre {
+        match comp_opt { .Some(c) => c.cache_hit, .None => false }
+    } else {
+        ba_protocol.json_bool(daemon_res.clone(), "cache_hit") ?? false
+    }
+    let artifact_hash_val: std.json.Value = if use_pre {
+        match comp_opt { .Some(c) => std.json.Value.Str { value: c.artifact_hash.clone() }, .None => .Str { value: "".clone() } }
+    } else {
+        match ba_protocol.json_obj_get(daemon_res.clone(), "artifact_hash") {
+            .Some(v) => v
+            .None => .Str { value: "".clone() }
+        }
+    }
+    let plugin_val: std.json.Value = if use_pre {
+        match comp_opt { .Some(c) => std.json.Value.Str { value: c.plugin_path.clone() }, .None => .Str { value: "".clone() } }
+    } else {
+        match ba_protocol.json_obj_get(daemon_res.clone(), "plugin") {
+            .Some(v) => v
+            .None => .Str { value: "".clone() }
+        }
+    }
+    let compile_ms: f64 = if use_pre {
+        match comp_opt {
+            .Some(c) => rc_parse_f64(c.compile_ms_str.clone()) ?? 0.0
+            .None => 0.0
+        }
+    } else {
+        ba_protocol.json_f64(daemon_res.clone(), "compile_ms") ?? 0.0
+    }
+    let dlopen_exec_ms = ba_protocol.json_f64(daemon_res.clone(), "dlopen_exec_ms") ?? 0.0
+    let sync_ms = ba_protocol.json_f64(daemon_res.clone(), "sync_ms") ?? 0.0
+    let flush_ms = match ba_protocol.json_f64(daemon_res.clone(), "flush_ms") {
+        .Some(v) => v
+        .None => sync_ms
+    }
+    let render_ms = ba_protocol.json_f64(daemon_res.clone(), "render_ms") ?? 0.0
+    let backend_val: std.json.Value = match ba_protocol.json_obj_get(daemon_res.clone(), "backend") {
+        .Some(v) => v
+        .None => .Str { value: "direct-engine".clone() }
+    }
+    let worker_pid_val: std.json.Value = match ba_protocol.json_obj_get(daemon_res.clone(), "worker_pid") {
+        .Some(v) => v
+        .None => std.json.Value.Null
+    }
+    let now_ns = rt_monotonic_ns()
+    let elapsed_ns = if now_ns >= t_all_ns { now_ns - t_all_ns } else { 0u64 }
+    let total_ms = rc_round2(elapsed_ns.to_f64() / 1000000.0)
+    let blood = std.json.object()
+    blood.push("cache_hit", .Bool { value: cache_hit })
+    blood.push("artifact_hash", artifact_hash_val)
+    blood.push("plugin", plugin_val)
+    blood.push("compile_ms", .from_f64(compile_ms))
+    blood.push("dlopen_exec_ms", .from_f64(dlopen_exec_ms))
+    blood.push("sync_ms", .from_f64(sync_ms))
+    blood.push("worker_pid", worker_pid_val)
+    let elapsed = std.json.object()
+    elapsed.push("compile", .from_f64(compile_ms))
+    elapsed.push("script", .from_f64(dlopen_exec_ms))
+    elapsed.push("sync", .from_f64(sync_ms))
+    elapsed.push("render", .from_f64(render_ms))
+    elapsed.push("export", .from_f64(export_ms))
+    elapsed.push("total", .from_f64(total_ms))
+    let artifacts_val = match ba_protocol.json_obj_get(daemon_res.clone(), "artifacts") {
+        .Some(v) => v
+        .None => std.json.Value.Null
+    }
+    let env = std.json.object()
+    env.push("ok", .Bool { value: true })
+    env.push("schema", .Str { value: "baku.run/1".clone() })
+    env.push("engine", .Str { value: "ba-daemon".clone() })
+    env.push("backend", backend_val)
+    env.push("language", .Str { value: "blood".clone() })
+    env.push("session", .Str { value: session.clone() })
+    env.push("libbaku_loaded", .Bool { value: false })
+    env.push("flush_ms", .from_f64(flush_ms))
+    env.push("blood", blood.finish())
+    env.push("elapsed_ms", elapsed.finish())
+    env.push("artifacts", artifacts_val)
+    let out = env.finish()
+    match ba_protocol.json_obj_get(daemon_res.clone(), "worker_render_ms") {
+        .Some(w) => {
+            if !w.is_null() {
+                ba_protocol.json_obj_set(mut out, "worker_render_ms", w)
+            }
+        }
+        .None => {}
+    }
+    if opts.qa {
+        match ba_protocol.json_obj_get(daemon_res.clone(), "qa") {
+            .Some(q) => {
+                if !q.is_null() {
+                    ba_protocol.json_obj_set(mut out, "qa", q)
+                }
+            }
+            .None => {}
+        }
+    }
+    match ba_protocol.json_obj_get(daemon_res.clone(), "previews") {
+        .Some(pv) => {
+            let nonempty = match pv.clone() {
+                .List { items } => items.len() > 0u64
+                _ => false
+            }
+            if nonempty {
+                ba_protocol.json_obj_set(mut out, "previews", pv)
+            }
+        }
+        .None => {}
+    }
+    match ba_protocol.json_obj_get(daemon_res.clone(), "stdout") {
+        .Some(sv) => {
+            match sv.as_str() {
+                .Some(s) => {
+                    if !s.is_empty() {
+                        ba_protocol.json_obj_set(mut out, "stdout", .Str { value: s.clone() })
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match ba_protocol.json_obj_get(daemon_res.clone(), "warnings") {
+        .Some(w) => ba_protocol.json_obj_set(mut out, "warnings", w)
+        .None => {}
+    }
+    out
+}
+
+priv fn rc_run_compiled_body(
+    scoped: Globals,
+    cwd: str,
+    opts: RunOpts,
+    script_name: str,
+    compiled: CompiledBlood,
+    is_direct: bool,
+    fallback: Option<FallbackSource>,
+    needs_gpu: bool,
+    use_existing: bool,
+    t_all_ns: u64,
+) -> Result<std.json.Value, CliError>
+    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let work_cwd = match opts.root {
+        .Some(r) => abs_path(cwd.clone(), r)
+        .None => cwd.clone()
+    }
+    let abs_inputs = Vec.new<str>()
+    for inp in opts.inputs.clone() {
+        abs_inputs.push(abs_path(cwd.clone(), inp))
+    }
+    let spp: u32 = match opts.spp {
+        .Some(v) => v
+        .None => if opts.preview { 8u32 } else { 32u32 }
+    }
+    let base_wh: (u32, u32) = match opts.size {
+        .Some(wh) => wh
+        .None => if opts.preview { (400u32, 400u32) } else { (960u32, 960u32) }
+    }
+    let abs_render: Option<str> = match opts.render.clone() {
+        .Some(p) => .Some(abs_path(cwd.clone(), p))
+        .None => .None
+    }
+    let abs_out_dir: Option<str> = match opts.out_dir.clone() {
+        .Some(p) => .Some(abs_path(cwd.clone(), p))
+        .None => .None
+    }
+    let abs_glb: Option<str> = match opts.out_glb.clone() {
+        .Some(p) => .Some(abs_path(cwd.clone(), p))
+        .None => .None
+    }
+    let abs_blend: Option<str> = match opts.save_blend.clone() {
+        .Some(p) => .Some(abs_path(cwd.clone(), p))
+        .None => .None
+    }
+    let post_render = std.json.object()
+    let has_post = opts.views is .Some(_) || abs_render is .Some(_) || opts.frames is .Some(_)
+    if has_post {
+        post_render.push("device", .Str { value: rc_effective_device(opts.clone()) })
+        match opts.preset.clone() {
+            .Some(p) => post_render.push("preset", .Str { value: p })
+            .None => {}
+        }
+        match opts.views.clone() {
+            .Some(preset) => {
+                let tile_wh: (u32, u32) = match opts.size {
+                    .Some(wh) => wh
+                    .None => if opts.preview { (320u32, 320u32) } else { (480u32, 480u32) }
+                }
+                let out_sheet = match abs_render.clone() {
+                    .Some(p) => p
+                    .None => std.path.join(cwd.clone(), "contact_sheet.png")
+                }
+                let vmap = std.json.object()
+                vmap.push("preset", .Str { value: preset })
+                vmap.push("path", .Str { value: out_sheet })
+                vmap.push("width", .from_u64(tile_wh.0.to_u64()))
+                vmap.push("height", .from_u64(tile_wh.1.to_u64()))
+                vmap.push("samples", .from_u64(spp.to_u64()))
+                vmap.push("columns", .from_u64(opts.columns.to_u64()))
+                vmap.push("rulers", .Bool { value: opts.rulers })
+                vmap.push("steps", .from_u64(opts.steps.to_u64()))
+                let targets = std.buf.new<std.json.Value>()
+                for t in opts.targets.clone() {
+                    std.buf.push(mut targets, .Str { value: t.clone() })
+                }
+                vmap.push("targets", .List { items: targets })
+                match opts.at_frame {
+                    .Some(f) => vmap.push("frame", .from_u64(f.to_u64()))
+                    .None => {}
+                }
+                post_render.push("views", vmap.finish())
+            }
+            .None => {
+                match abs_render.clone() {
+                    .Some(still_p) => {
+                        let smap = std.json.object()
+                        smap.push("path", .Str { value: still_p })
+                        smap.push("width", .from_u64(base_wh.0.to_u64()))
+                        smap.push("height", .from_u64(base_wh.1.to_u64()))
+                        smap.push("samples", .from_u64(spp.to_u64()))
+                        match opts.at_frame {
+                            .Some(f) => smap.push("frame", .from_u64(f.to_u64()))
+                            .None => {}
+                        }
+                        post_render.push("still", smap.finish())
+                    }
+                    .None => {}
+                }
+            }
+        }
+        match opts.frames {
+            .Some(frames) => {
+                let fwh: (u32, u32) = match opts.frame_size {
+                    .Some(wh) => wh
+                    .None => base_wh
+                }
+                let fspp: u32 = match opts.frame_spp {
+                    .Some(v) => v
+                    .None => spp
+                }
+                let out_dir = match abs_out_dir.clone() {
+                    .Some(d) => d
+                    .None => std.path.join(cwd.clone(), "frames")
+                }
+                let seq = std.json.object()
+                seq.push("out_dir", .Str { value: out_dir })
+                seq.push("frames", .from_u64(frames.to_u64()))
+                seq.push("width", .from_u64(fwh.0.to_u64()))
+                seq.push("height", .from_u64(fwh.1.to_u64()))
+                seq.push("samples", .from_u64(fspp.to_u64()))
+                post_render.push("sequence", seq.finish())
+            }
+            .None => {}
+        }
+    }
+    let req_params = std.json.object()
+    req_params.push("plugin", .Str { value: compiled.plugin_path.clone() })
+    req_params.push("cwd", .Str { value: work_cwd })
+    req_params.push("denoise", .Bool { value: opts.denoise })
+    req_params.push("include_qa", .Bool { value: opts.qa })
+    if abs_inputs.len() > 0u64 {
+        let arr = std.buf.new<std.json.Value>()
+        for inp in abs_inputs {
+            std.buf.push(mut arr, .Str { value: inp.clone() })
+        }
+        req_params.push("inputs", .List { items: arr })
+    }
+    if opts.script_args.len() > 0u64 {
+        let arr = std.buf.new<std.json.Value>()
+        for sa in opts.script_args.clone() {
+            std.buf.push(mut arr, .Str { value: "${sa.key}=${sa.val}" })
+        }
+        req_params.push("args", .List { items: arr })
+    }
+    if has_post {
+        req_params.push("post_render", post_render.finish())
+    }
+    if opts.reset && use_existing {
+        let empty = std.json.object().finish()
+        match cli_send_session_rpc(scoped.clone(), "session.reset".clone(), empty) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    let expected_tag: Option<u64> = if is_direct {
+        .Some(rt_direct_abi_tag())
+    } else {
+        .None
+    }
+    let ex = rc_exchange_program_run(
+        script_name,
+        scoped.clone(),
+        cwd.clone(),
+        req_params.finish(),
+        !use_existing,
+        fallback,
+        expected_tag,
+    )
+    let pair = match ex {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let mut_res = pair.0
+    let used_fallback = pair.1
+    let t_export = rt_monotonic_ns()
+    match abs_glb.clone() {
+        .Some(glb) => {
+            let p = std.json.object()
+            p.push("path", .Str { value: glb.clone() })
+            match cli_send_session_rpc(scoped.clone(), "export.glb".clone(), p.finish()) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+            let bytes = ba_supervisor.sos_stat(glb.clone()).size
+            mut_res = rc_artifact_set(mut_res, "glb", glb, bytes)
+        }
+        .None => {}
+    }
+    match abs_blend.clone() {
+        .Some(blend) => {
+            let p = std.json.object()
+            p.push("path", .Str { value: blend.clone() })
+            match cli_send_session_rpc(scoped.clone(), "session.save".clone(), p.finish()) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+            let bytes = ba_supervisor.sos_stat(blend.clone()).size
+            mut_res = rc_artifact_set(mut_res, "blend", blend, bytes)
+        }
+        .None => {}
+    }
+    let now_export = rt_monotonic_ns()
+    let export_ns = if now_export >= t_export { now_export - t_export } else { 0u64 }
+    let export_ms = rc_round2(export_ns.to_f64() / 1000000.0)
+    let session_name_v = session_name(scoped.clone())
+    .Ok(rc_build_run_output(
+        mut_res,
+        .Some(compiled.clone()),
+        used_fallback,
+        session_name_v,
+        opts,
+        export_ms,
+        t_all_ns,
+    ))
+}
+
+priv fn rc_run_compiled_with_cleanup(
+    g: Globals,
+    cwd: str,
+    opts: RunOpts,
+    script_name: str,
+    compiled: CompiledBlood,
+    is_direct: bool,
+    fallback: Option<FallbackSource>,
+    needs_gpu: bool,
+    t_all_ns: u64,
+) -> Result<std.json.Value, CliError>
+    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let use_existing = rc_uses_daemon(g.clone())
+    if use_existing {
+        return rc_run_compiled_body(
+            g.clone(), cwd, opts, script_name, compiled, is_direct, fallback, needs_gpu, true, t_all_ns,
         )
     }
+    let adm: Option<GpuAdmission> = if needs_gpu && !rc_gpu_slot_held() {
+        match gpc_acquire(g.clone(), "ba-run-blood".clone()) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        .None
+    }
+    let scoped = rc_prepare_ephemeral(g.clone(), 60u64)
+    let res = rc_run_compiled_body(
+        scoped.clone(), cwd, opts, script_name, compiled, is_direct, fallback, needs_gpu, false, t_all_ns,
+    )
+    match adm {
+        .Some(a) => gpc_release(a)
+        .None => {}
+    }
+    rc_stop_ephemeral(scoped.clone())
+    res
+}
 
+priv fn rc_exec_run_local(g: Globals, opts: RunOpts, t_all_ns: u64) -> Result<std.json.Value, CliError>
+    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let cwd_res = rc_current_dir()
+    let cwd = match cwd_res {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
     let source = ""
     let display_name = ""
     let modules = Vec.new<LocalModule>()
-    if has_code == "1" {
+    let fallback = FallbackSource.Code { code: "".clone() }
+    if opts.script.is_empty() {
+        let code = "use baku\npub fn run(s: baku.Scene) {\n    let _ = s\n}\n"
         source = code
-        display_name = "<inline>"
-    } else {
-        let is_dir = is_dir_path(path)
-        let entry = if is_dir { std.path.join(path, "main.blood") } else { path.clone() }
-        let text_res: Result<str, str> = try {
-            let t = std.sys.Fs.read_text(entry)?
-            Result.Ok(move t)
-        } catch {
-            std.sys.IoError { .. } => Result.Err("cannot read Blood program '${entry}'"),
-            std.Malformed { .. } => Result.Err("cannot read Blood program '${entry}': invalid UTF-8"),
-        }
-        match text_res {
-            .Ok(t) => { source = t }
+        display_name = "<inline>".clone()
+        fallback = FallbackSource.Code { code: source.clone() }
+    } else if opts.script == "-" {
+        let stdin_res = rc_read_stdin_all()
+        let s = match stdin_res {
+            .Ok(s) => s
             .Err(msg) => {
-                return print_cli_err("NOT_FOUND", msg, "", RUN_EXIT_NOT_FOUND, g.pretty)
+                return .Err(cli_err_validation(msg))
             }
         }
-        let mods_res: Result<Vec<LocalModule>, str> = try {
-            let m = collect_local_modules(entry, is_dir)?
-            Result.Ok(move m)
-        } catch {
-            CompileFailure { message, .. } => Result.Err(message)
+        if s.is_empty() {
+            let e = cli_err_validation("cannot read stdin: empty input")
+            e.fix_hint = "Pass a Blood script on stdin, such as `ba run - < scene.blood`.".clone()
+            return .Err(e)
         }
+        source = s
+        display_name = "<inline>".clone()
+        fallback = FallbackSource.Code { code: source.clone() }
+    } else {
+        let raw_path = abs_path(cwd.clone(), opts.script.clone())
+        let is_dir = is_dir_path(raw_path.clone())
+        let entry = if is_dir { std.path.join(raw_path.clone(), "main.blood") } else { raw_path.clone() }
+        let text_res = rc_read_text(entry.clone())
+        let text = match text_res {
+            .Ok(t) => t
+            .Err(msg) => {
+                return .Err(cli_err_not_found("cannot read Blood script '${entry}': ${msg}"))
+            }
+        }
+        source = text
+        display_name = entry.clone()
+        fallback = FallbackSource.Path { path: raw_path.clone() }
+        let mods_res: Result<Vec<LocalModule>, CompileFailure> = try collect_local_modules(entry.clone(), is_dir)
         match mods_res {
             .Ok(m) => { modules = m }
-            .Err(msg) => {
-                return print_cli_err("VALIDATION_ERROR", msg, "", RUN_EXIT_USAGE, g.pretty)
+            .Err(_) => { modules = Vec.new<LocalModule>() }
+        }
+    }
+    let work_cwd = match opts.root {
+        .Some(r) => abs_path(cwd.clone(), r)
+        .None => cwd.clone()
+    }
+    let needs_gpu = rc_device_needs_gpu_slot(opts.clone()) || source_needs_gpu("CPU".clone(), source.clone())
+    let runtime_root = cli_runtime_root(g.clone())
+    let use_daemon = rc_uses_daemon(g.clone())
+    let hc_res = rc_compile_for_host(
+        g.clone(), use_daemon, runtime_root, source, display_name, modules, work_cwd,
+    )
+    let hc = match hc_res {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    // Build request params are embedded by body; code/path source is the daemon fallback.
+    let fb_opt: Option<FallbackSource> = .Some(fallback)
+    rc_run_compiled_with_cleanup(
+        g.clone(),
+        cwd,
+        opts.clone(),
+        opts.script.clone(),
+        hc.compiled.clone(),
+        hc.is_direct,
+        fb_opt,
+        needs_gpu,
+        t_all_ns,
+    )
+}
+
+
+pub fn exec_run(g: Globals, farm_env: ba_farm.FarmEnv, args: Vec<str>) -> i32
+    needs { ba_bridge.Bridge, std.os.Libc, std.sys.Host, std.sys.Threads, ba_supervisor.SupOs, ba_farm.FarmOs, tls.Tls }
+{
+    // Help is handled first, before cloud routing or option parsing.
+    let help = false
+    let hi: u64 = 0
+    while hi < args.len() {
+        let a = args[hi]
+        if a == "--" {
+            break
+        }
+        if a == "-h" || a == "--help" {
+            help = true
+            break
+        }
+        hi = hi + 1
+    }
+    if help {
+        let ga = Vec.with_capacity<str>(1u64)
+        ga.push("run".clone())
+        return exec_guide_registry(g.clone(), ga)
+    }
+    if run_uses_host_bridge(args.clone()) {
+        return ba_farm.cfarm_run_script(farm_env, globals_to_bsl(g), args)
+    }
+    let t_all = rt_monotonic_ns()
+    let parsed: Result<RunOpts, ArgParseError> = try parse_run_opts(args.clone())
+    let opts = match parsed {
+        .Ok(o) => o
+        .Err(pe) => {
+            let msg = pe.message.clone()
+            if std.text.starts_with(msg.clone(), "ba run") || std.text.starts_with(msg.clone(), "run — ") {
+                cli_print_text(msg)
+                return EXIT_OK
+            }
+            let e = cli_err_validation(msg)
+            return cli_print_err(e, g.pretty)
+        }
+    }
+    if opts.help {
+        let ga = Vec.with_capacity<str>(1u64)
+        ga.push("run".clone())
+        return exec_guide_registry(g.clone(), ga)
+    }
+    match rc_exec_run_local(g.clone(), opts, t_all) {
+        .Ok(val) => {
+            cli_print_json(val, g.pretty)
+            EXIT_OK
+        }
+        .Err(e) => cli_print_err(e, g.pretty),
+    }
+}
+
+priv fn rc_exec_program_run_inner(
+    g: Globals,
+    cwd: str,
+    map: std.json.Value,
+    req_params_init: std.json.Value,
+    override_meta: Option<(f64, bool)>,
+    fallback: Option<FallbackSource>,
+    expected_tag: Option<u64>,
+    script_name: str,
+) -> i32 needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let work_raw: Option<str> = match ba_protocol.json_str(map.clone(), "cwd") {
+        .Some(s) => {
+            if !s.is_empty() { Option.Some(s) } else { Option.None }
+        }
+        .None => Option.None
+    }
+    let root_raw: Option<str> = match ba_protocol.json_str(map.clone(), "root") {
+        .Some(s) => {
+            if !s.is_empty() { Option.Some(s) } else { Option.None }
+        }
+        .None => Option.None
+    }
+    let work_cwd: str = match work_raw {
+        .Some(s) => abs_path(cwd.clone(), s)
+        .None => match root_raw {
+            .Some(s) => abs_path(cwd.clone(), s)
+            .None => cwd.clone()
+        }
+    }
+    let req_params = req_params_init.clone()
+    ba_protocol.json_obj_set(mut req_params, "cwd", .Str { value: work_cwd })
+    if ba_protocol.json_obj_get(map.clone(), "denoise") is .Some(v) {
+        ba_protocol.json_obj_set(mut req_params, "denoise", v)
+    }
+    if ba_protocol.json_obj_get(map.clone(), "include_qa") is .Some(v) {
+        ba_protocol.json_obj_set(mut req_params, "include_qa", v)
+    }
+    if ba_protocol.json_obj_get(map.clone(), "args") is .Some(v) {
+        ba_protocol.json_obj_set(mut req_params, "args", v)
+    }
+    if ba_protocol.json_obj_get(map.clone(), "inputs") is .Some(iv) {
+        match iv {
+            .List { items } => {
+                let abs_inputs = std.buf.new<std.json.Value>()
+                let xs = std.buf.view_of(items)
+                let ii: u64 = 0u64
+                while ii < xs.len() {
+                    match xs[ii].as_str() {
+                        .Some(s) => {
+                            std.buf.push(mut abs_inputs, .Str { value: abs_path(cwd.clone(), s.clone()) })
+                        }
+                        .None => {}
+                    }
+                    ii = ii + 1u64
+                }
+                if abs_inputs.len() > 0u64 {
+                    ba_protocol.json_obj_set(mut req_params, "inputs", .List { items: abs_inputs })
+                }
+            }
+            _ => {}
+        }
+    }
+    if ba_protocol.json_obj_get(map.clone(), "post_render") is .Some(pr) {
+        ba_protocol.json_obj_set(mut req_params, "post_render", pr)
+    } else if ba_protocol.json_obj_get(map.clone(), "render") is .Some(_)
+        || ba_protocol.json_obj_get(map.clone(), "views") is .Some(_) {
+        let post_render = std.json.object()
+        let device = match ba_protocol.json_str(map.clone(), "device") {
+            .Some(s) => s
+            .None => "CPU".clone()
+        }
+        post_render.push("device", .Str { value: device })
+        let spp: u32 = match ba_protocol.json_u64(map.clone(), "spp") {
+            .Some(n) => n.to_u32()
+            .None => 32u32
+        }
+        let sz_wh: (u32, u32) = match ba_protocol.json_str(map.clone(), "size") {
+            .Some(sz) => {
+                let pr: Result<(u32, u32), ArgParseError> = try parse_size(sz.clone())
+                match pr {
+                    .Ok(wh) => wh
+                    .Err(e) => {
+                        let ce = cli_err_validation(e.message)
+                        return cli_print_err(ce, g.pretty)
+                    }
+                }
+            }
+            .None => (960u32, 960u32)
+        }
+        match ba_protocol.json_str(map.clone(), "views") {
+            .Some(preset) => {
+                let out_sheet = match ba_protocol.json_str(map.clone(), "render") {
+                    .Some(p) => abs_path(cwd.clone(), p)
+                    .None => std.path.join(cwd.clone(), "contact_sheet.png")
+                }
+                let vmap = std.json.object()
+                vmap.push("preset", .Str { value: preset })
+                vmap.push("path", .Str { value: out_sheet })
+                vmap.push("width", .from_u64(sz_wh.0.to_u64()))
+                vmap.push("height", .from_u64(sz_wh.1.to_u64()))
+                vmap.push("samples", .from_u64(spp.to_u64()))
+                post_render.push("views", vmap.finish())
+            }
+            .None => {
+                match ba_protocol.json_str(map.clone(), "render") {
+                    .Some(still) => {
+                        let smap = std.json.object()
+                        smap.push("path", .Str { value: abs_path(cwd.clone(), still) })
+                        smap.push("width", .from_u64(sz_wh.0.to_u64()))
+                        smap.push("height", .from_u64(sz_wh.1.to_u64()))
+                        smap.push("samples", .from_u64(spp.to_u64()))
+                        post_render.push("still", smap.finish())
+                    }
+                    .None => {}
+                }
+            }
+        }
+        ba_protocol.json_obj_set(mut req_params, "post_render", post_render.finish())
+    }
+    let use_existing = rc_uses_daemon(g.clone())
+    let ephem = false
+    let scoped = g.clone()
+    if !use_existing {
+        scoped = rc_prepare_ephemeral(g.clone(), 60u64)
+        ephem = true
+    }
+    let ex = rc_exchange_program_run(
+        script_name,
+        scoped.clone(),
+        cwd.clone(),
+        req_params,
+        !use_existing,
+        fallback,
+        expected_tag,
+    )
+    match ex {
+        .Ok(pair) => {
+            let res = pair.0
+            let used_fallback = pair.1
+            if !used_fallback {
+                match override_meta {
+                    .Some(meta) => {
+                        ba_protocol.json_obj_set(mut res, "compile_ms", .from_f64(meta.0))
+                        ba_protocol.json_obj_set(mut res, "cache_hit", .Bool { value: meta.1 })
+                    }
+                    .None => {}
+                }
+            }
+            cli_print_json(res, g.pretty)
+            if ephem {
+                rc_stop_ephemeral(scoped.clone())
+            }
+            EXIT_OK
+        }
+        .Err(e) => {
+            let code = cli_print_err(e, g.pretty)
+            if ephem {
+                rc_stop_ephemeral(scoped.clone())
+            }
+            code
+        }
+    }
+}
+
+pub fn exec_program_run(g: Globals, args: Vec<str>) -> i32
+    needs { std.sys.Host, std.sys.Threads, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    let want_help = false
+    for t in args.clone() {
+        if t == "--help" || t == "-h" {
+            want_help = true
+        }
+    }
+    if want_help {
+        let da = Vec.with_capacity<str>(1u64)
+        da.push("program.run".clone())
+        let _ = exec_describe(g.clone(), da)
+        return EXIT_OK
+    }
+    let spec_opt = ba_spec.SpecRegistry.find_command("program.run".clone())
+    let .Some(spec) = spec_opt else {
+        let err = unknown_command_err("program.run".clone())
+        let ec = if err.exit_code > 0 { err.exit_code } else { RUN_EXIT_FAILURE }
+        let _ = cli_print_err(err, g.pretty)
+        return ec
+    }
+    let coerce_res = coerce_cli_params(spec.clone(), args.clone())
+    let coerced = match coerce_res {
+        .Ok(v) => v
+        .Err(e) => {
+            let ec = if e.exit_code > 0 { e.exit_code } else { RUN_EXIT_FAILURE }
+            let _ = cli_print_err(e, g.pretty)
+            return ec
+        }
+    }
+    ba_spec.coerce_params(mut coerced, spec.params_schema.clone())
+    if !coerced.is_object() {
+        let e = cli_err_validation("program.run parameters must be a JSON object")
+        return cli_print_err(e, g.pretty)
+    }
+    let plugin = ba_protocol.json_str(coerced.clone(), "plugin") ?? ""
+    let code = ba_protocol.json_str(coerced.clone(), "code") ?? ""
+    let path = ba_protocol.json_str(coerced.clone(), "path") ?? ""
+    let has_plugin = !plugin.is_empty()
+    let has_code = !code.is_empty()
+    let has_path = !path.is_empty()
+    if has_plugin && (has_code || has_path) {
+        let e = cli_err_validation("program.run accepts either plugin or code/path, not both")
+        return cli_print_err(e, g.pretty)
+    }
+    if has_code && has_path {
+        let e = cli_err_validation("program.run accepts either code or path, not both")
+        return cli_print_err(e, g.pretty)
+    }
+    if !has_plugin && !has_code && !has_path {
+        let e = cli_err_validation("program.run requires one of code, path or plugin")
+        return cli_print_err(e, g.pretty)
+    }
+    let cwd_res = rc_current_dir()
+    let cwd = match cwd_res {
+        .Ok(d) => d
+        .Err(e) => return cli_print_err(e, g.pretty)
+    }
+    if has_plugin {
+        let req_params = std.json.object()
+        req_params.push("plugin", .Str { value: plugin })
+        return rc_exec_program_run_inner(
+            g.clone(),
+            cwd,
+            coerced.clone(),
+            req_params.finish(),
+            .None,
+            .None,
+            .None,
+            "<inline>".clone(),
+        )
+    }
+    let source = ""
+    let display_name = ""
+    let modules = Vec.new<LocalModule>()
+    let fallback = FallbackSource.Code { code: "".clone() }
+    let script_name = ""
+    if has_code {
+        source = code.clone()
+        display_name = "<inline>".clone()
+        fallback = FallbackSource.Code { code: source.clone() }
+        script_name = "<inline>".clone()
+    } else {
+        let is_dir = is_dir_path(path.clone())
+        let entry = if is_dir { std.path.join(path.clone(), "main.blood") } else { path.clone() }
+        let text_res = rc_read_text(entry.clone())
+        let text = match text_res {
+            .Ok(t) => t
+            .Err(_) => {
+                let e = cli_err_not_found("cannot read Blood program '${entry}'")
+                return cli_print_err(e, g.pretty)
+            }
+        }
+        source = text
+        let mods_res: Result<Vec<LocalModule>, CompileFailure> = try collect_local_modules(entry.clone(), is_dir)
+        match mods_res {
+            .Ok(m) => { modules = m }
+            .Err(cf) => {
+                let e = cli_err_validation(cf.message)
+                return cli_print_err(e, g.pretty)
             }
         }
         display_name = if is_dir { entry } else { path.clone() }
+        fallback = FallbackSource.Path { path: path.clone() }
+        script_name = path.clone()
     }
-
-    let base_cwd = match current_dir_checked() {
-        .Ok(d) => d,
-        .Err(_) => "",
-    }
+    let root_arg = ba_protocol.json_str(coerced.clone(), "root") ?? ""
+    let cwd_arg = ba_protocol.json_str(coerced.clone(), "cwd") ?? ""
     let raw_cwd = if !cwd_arg.is_empty() {
         cwd_arg
     } else if !root_arg.is_empty() {
         root_arg
     } else {
-        ""
+        "".clone()
     }
     let work_cwd = if !raw_cwd.is_empty() {
-        if !base_cwd.is_empty() { abs_path(base_cwd, raw_cwd) } else { raw_cwd }
+        abs_path(cwd.clone(), raw_cwd)
     } else {
-        base_cwd.clone()
+        cwd.clone()
     }
-
-    let runtime_root = resolve_runtime_root_for(g)
-    let use_daemon = run_uses_daemon(g)
-    let host_comp = compile_for_host(globals_bsl, use_daemon, runtime_root, source, display_name, modules, work_cwd, g.pretty)
-    let .Ok(hc) = host_comp else {
-        return match host_comp { .Err(exit_code) => exit_code, .Ok(_) => RUN_EXIT_FAILURE }
+    let runtime_root = cli_runtime_root(g.clone())
+    let use_daemon = rc_uses_daemon(g.clone())
+    let hc_res = rc_compile_for_host(
+        g.clone(), use_daemon, runtime_root, source, display_name, modules, work_cwd,
+    )
+    let hc = match hc_res {
+        .Ok(h) => h
+        .Err(e) => return cli_print_err(e, g.pretty)
     }
-
-    let req = Vec.new<str>()
-    ba_bridge.push_kv(mut req, "mode", "program.run")
-    ba_bridge.push_kv(mut req, "coerced_handle", handle)
-    ba_bridge.push_kv(mut req, "has_plugin", "0")
-    ba_bridge.push_kv(mut req, "plugin", hc.compiled.plugin_path)
-    ba_bridge.push_kv(mut req, "artifact_hash", hc.compiled.artifact_hash)
-    ba_bridge.push_kv(mut req, "compile_ms", hc.compiled.compile_ms_str)
-    ba_bridge.push_kv(mut req, "cache_hit", bool_flag(hc.compiled.cache_hit))
-    ba_bridge.push_kv(mut req, "direct", bool_flag(hc.is_direct))
-    if hc.is_direct {
-        ba_bridge.push_kv(mut req, "abi_tag", u64_to_str(ba_bridge.rt_direct_abi_tag()))
+    let compile_ms = rc_parse_f64(hc.compiled.compile_ms_str.clone()) ?? 0.0
+    let cache_hit = hc.compiled.cache_hit
+    let req_params = std.json.object()
+    req_params.push("plugin", .Str { value: hc.compiled.plugin_path.clone() })
+    let expected_tag: Option<u64> = if hc.is_direct {
+        .Some(rt_direct_abi_tag())
+    } else {
+        .None
     }
-    ba_bridge.push_kv(mut req, "start_ns", u64_to_str(t_all))
-    if !use_daemon || !g.socket.is_empty() {
-        if has_code == "1" {
-            ba_bridge.push_kv(mut req, "fallback_code", source)
-        } else {
-            let fb_path = if !base_cwd.is_empty() { abs_path(base_cwd, path) } else { path }
-            ba_bridge.push_kv(mut req, "fallback_path", fb_path)
-        }
-    }
-    cli_program_run_rpc(globals_bsl, ba_bridge.encode_bsl(req))
+    rc_exec_program_run_inner(
+        g.clone(),
+        cwd,
+        coerced.clone(),
+        req_params.finish(),
+        .Some((compile_ms, cache_hit)),
+        .Some(fallback),
+        expected_tag,
+        script_name,
+    )
 }

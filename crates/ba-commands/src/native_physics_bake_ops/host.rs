@@ -19,7 +19,7 @@ pub(crate) mod xform;
 pub use ba_core::dom::{Handle, Kind, NativeEngine, ResetSpec};
 pub use gpu_hook::GpuHooks;
 
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 

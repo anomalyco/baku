@@ -11,7 +11,7 @@
 //! GPU admission or waiting for farm commits never counts. Heartbeats and cancel still apply throughout.
 use super::worker_log::Destination;
 use ba_commands::handlers::render::{CACHE_HIT_STAGE, ENCODE_STAGE, PUBLISH_STAGE};
-use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
+use ba_core::engine_abi::{CommandError, ErrorCode, ProgressEvent};
 use serde_json::json;
 use std::time::Duration;
 
@@ -367,7 +367,11 @@ mod tests {
         w.progress(secs(5), &written(1, 1), false);
         w.progress(secs(25), &event(crate::support::WAIT_STAGE, 1, 1), false);
         assert!(!w.expired(secs(86_425)));
-        w.progress(secs(86_425), &event(crate::support::RESUME_STAGE, 1, 1), false);
+        w.progress(
+            secs(86_425),
+            &event(crate::support::RESUME_STAGE, 1, 1),
+            false,
+        );
         assert!(!w.expired(secs(86_705)));
         assert!(w.expired(secs(86_706)));
         w.progress(secs(86_445), &written(2, 2), false);

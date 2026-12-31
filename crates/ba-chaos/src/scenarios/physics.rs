@@ -91,7 +91,7 @@ fn status_has_cloud_lease(status: &Value) -> bool {
         })
 }
 
-fn watch_has_cloud_lease(snap: &ba_ui_rpc::binary::farm::Snapshot) -> bool {
+fn watch_has_cloud_lease(snap: &crate::wire::farm::Snapshot) -> bool {
     snap.nodes
         .iter()
         .any(|n| n.role == "cloud" && !n.leased_frames.is_empty())
@@ -119,7 +119,7 @@ fn stale_status_leases(snap: &Value) -> Vec<(String, usize)> {
         .collect()
 }
 
-fn stale_watch_leases(snap: &ba_ui_rpc::binary::farm::Snapshot) -> Vec<(String, usize)> {
+fn stale_watch_leases(snap: &crate::wire::farm::Snapshot) -> Vec<(String, usize)> {
     snap.nodes
         .iter()
         .filter(|n| !n.leased_frames.is_empty())
@@ -379,7 +379,7 @@ pub fn run(h: &Harness, base: &Workload, tag: &str, cloud_flags: &[&str]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_ui_rpc::binary::farm::{Node, Snapshot};
+    use crate::wire::farm::{Node, Snapshot};
 
     #[test]
     fn stale_lease_extractors_ignore_empty_and_report_active() {

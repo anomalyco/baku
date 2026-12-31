@@ -10,8 +10,6 @@ mod output;
 mod policy;
 mod pose;
 mod rig;
-#[cfg(test)]
-pub(crate) use rig::{MAX_AREA_RATIO, MAX_EDGE_STRAIN, MAX_INFLUENCES};
 mod selection;
 mod shader;
 mod triangulate;
@@ -29,7 +27,7 @@ use crate::native_core_ops::geom::{
 use crate::native_core_ops::spatial::clearance::at_frames_shown;
 use crate::native_core_ops::support::validation;
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use baseline::{Baseline, Key, Triangle, Writer};
 use geometry::Bounds;
 use glam::{DMat4, DVec3};

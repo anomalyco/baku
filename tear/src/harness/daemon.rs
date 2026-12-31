@@ -18,7 +18,7 @@
 //!
 //! Two ways to start ([`Launch`]): `Direct` spawns ba-daemon with explicit flags (`--no-idle` or
 //! `--idle-shutdown N`, `--gpu` only when asked and BA_TEAR_GPU=1); `Supervisor` starts it
-//! through `ba_supervisor::SessionManager` (runtime dir = the trial's, daemon program =
+//! through the session manager (runtime dir = the trial's, daemon program =
 //! $BA_TEAR_BIN_DIR/ba-daemon) for lifecycle and recovery tests; the supervisor setsid()s its
 //! daemons, so every PID it reports is recorded and killed on Drop.
 //!
@@ -30,14 +30,15 @@
 //! daemon of the session runs) and its file gone, its socket, session record and
 //! `rt/scratch/<session>-<pid>` dirs (snapshots) and `mesh-*-<pid>.bin` buffers are
 //! gone, and the supervisors' lock file isn't held. A leak is a failure, never a cleanup. Drop
-//! only cleans (SIGKILL to the life lock's holder through `ba_supervisor::signal`; files removed).
+//! only cleans (SIGKILL to the life lock's holder through the harness signal helper; files removed).
 
 use super::client::Client;
-use ba_protocol::{BaConfig, GpuMode, SILENCE_LIMIT};
-use ba_supervisor::{
-    DaemonLauncher, SessionManager, ShaderCache, Signalled, life_lock_path, probe,
-    resolve_runtime_root, signal, socket_path_for, validate_session_id, wait_gone,
+use super::sup_shim::{
+    DaemonLauncher, Liveness, MAX_SOCKET_PATH_BYTES, SessionManager, ShaderCache, Signalled,
+    boot, gpu_slot_prefix, life_lock_path, locked_at, probe, resolve_runtime_root, signal,
+    socket_path_for, validate_session_id, wait_gone,
 };
+use ba_core::engine_abi::{BaConfig, GpuMode, SILENCE_LIMIT, platform};
 use serde_json::json;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -53,8 +54,8 @@ use tear_host::{Failure, HostCtx};
 pub const SESSION_PREFIX: &str = "teartest-";
 
 /// The signal that ends a daemon without cleanup in crash tests. Windows has no signals:
-/// `ba_supervisor::signal` terminates the lock holder there instead.
-pub const SIGKILL: i32 = ba_supervisor::liveness::KILL;
+/// the harness signal helper terminates the lock holder there instead.
+pub const SIGKILL: i32 = super::sup_shim::KILL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Launch {
@@ -146,7 +147,7 @@ pub fn endpoint_present(endpoint: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        endpoint.exists() || ba_protocol::transport::probe(endpoint)
+        endpoint.exists()
     }
 }
 
@@ -177,7 +178,7 @@ pub fn run_gpu_slot_prefix() -> Result<PathBuf, Failure> {
 /// run. Then it runs the command holding that slot, with BA_TEAR_GPU_SLOT_PREFIX naming the
 /// run's own prefix ([`run_gpu_slot_prefix`]). Returns the command's exit code.
 pub fn hold_gpu_slot(command: &[String]) -> i32 {
-    use ba_supervisor::gpu_slot::{self, SlotRequest};
+    use super::sup_shim::gpu_slot::{self, SlotRequest};
     let Some((program, args)) = command.split_first() else {
         eprintln!("usage: ba-tear --hold-gpu-slot <command> [args...]");
         return 2;
@@ -194,7 +195,7 @@ pub fn hold_gpu_slot(command: &[String]) -> i32 {
         eprintln!("ba-tear: {}: {e}", run_dir.display());
         return 1;
     }
-    let prefix = ba_supervisor::gpu_slot_prefix(&config);
+    let prefix = gpu_slot_prefix(&config);
     let started = Instant::now();
     let admission = if config.gpu_slots == 0 {
         None
@@ -489,7 +490,7 @@ fn lock_free(path: &Path) -> std::io::Result<Option<std::fs::File>> {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
-        if ba_supervisor::liveness::locked_at(&file, path) {
+        if locked_at(&file, path) {
             return Ok(Some(file));
         }
     }
@@ -684,7 +685,7 @@ impl Daemon {
                 std::fs::set_permissions(xdg.join("run"), std::fs::Permissions::from_mode(0o700));
         }
         let cache = if opts.gpu {
-            ShaderCache::resolve(&BaConfig::default(), &ba_protocol::platform::runtime_dir()).root
+            ShaderCache::resolve(&BaConfig::default(), &platform::runtime_dir()).root
         } else {
             xdg.join("cache")
         };
@@ -789,7 +790,7 @@ impl Daemon {
         Ok(d)
     }
 
-    /// Waits for the directly spawned daemon as the supervisor does ([`ba_supervisor::boot::wait_ready`]):
+    /// Waits for the directly spawned daemon as the supervisor does ([`boot::wait_ready`]):
     /// while it runs and makes progress, failing when it exits or stalls for [`SILENCE_LIMIT`].
     fn wait_ready(&mut self) -> Result<(), Failure> {
         let (socket, token) = (self.socket.clone(), self.token.clone());
@@ -798,7 +799,7 @@ impl Daemon {
             .as_mut()
             .ok_or_else(|| fail("no daemon was spawned"))?;
         // The log was created empty for this daemon.
-        ba_supervisor::boot::wait_ready(child, &self.log, 0, SILENCE_LIMIT, || {
+        boot::wait_ready(child, &self.log, 0, SILENCE_LIMIT, || {
             endpoint_present(&socket)
                 && Client::connect(&socket, token.clone())
                     .and_then(|mut c| c.call("session.ping", json!({})))
@@ -874,7 +875,7 @@ impl Daemon {
 
     /// The runtime folder's scratch dir: the daemons' snapshot dirs and mesh buffers.
     pub fn scratch(&self) -> PathBuf {
-        ba_protocol::platform::scratch_dir_in(&self.runtime_root)
+        platform::scratch_dir_in(&self.runtime_root)
     }
 
     /// The daemon's snapshot dir: `<scratch>/<session>-<pid>`.
@@ -917,7 +918,7 @@ impl Daemon {
     }
 
     /// Sends `sig` to the process holding the session's life lock. For crash tests. Windows has
-    /// no signals: `ba_supervisor::signal` terminates the holder instead.
+    /// no signals: the harness signal helper terminates the holder instead.
     pub fn signal(&self, sig: i32) -> bool {
         matches!(signal(&self.lock, sig), Ok(Signalled::Sent(_)))
     }
@@ -966,7 +967,7 @@ impl Daemon {
     /// M-ALL-3 now: what of this daemon survives (empty when nothing).
     pub fn leaks(&self) -> Vec<(&'static str, String)> {
         let mut out = Vec::new();
-        if let ba_supervisor::Liveness::Alive(holder) = probe(&self.lock) {
+        if let Liveness::Alive(holder) = probe(&self.lock) {
             out.push((
                 "process",
                 format!(
@@ -1049,7 +1050,7 @@ impl Drop for Daemon {
         }
         self.reap(Duration::ZERO);
         if endpoint_present(&self.socket) {
-            let _ = ba_protocol::transport::remove_endpoint(&self.socket);
+            let _ = std::fs::remove_file(&self.socket);
             cleaned.push("socket".into());
         }
         let base = self.scratch();
@@ -1346,7 +1347,7 @@ mod tests {
             &format!("{SESSION_PREFIX}{}", "n".repeat(40)),
         );
         assert!(
-            socket.as_os_str().len() <= ba_supervisor::MAX_SOCKET_PATH_BYTES,
+            socket.as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
             "{} is too long",
             socket.display()
         );

@@ -16,7 +16,7 @@ use crate::native_core_ops::support::{
 };
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use solid::Solid;
@@ -548,7 +548,7 @@ fn publish(
         let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(unwritable)?;
         tmp.write_all(data).map_err(unwritable)?;
         let staging = tmp.into_temp_path();
-        ba_protocol::platform::replace_file(&staging, path).map_err(unwritable)
+        ba_core::engine_abi::platform::replace_file(&staging, path).map_err(unwritable)
     })();
     if let Some(key) = tracked {
         ctx.state.after_file_write(&key)
@@ -693,7 +693,7 @@ mod tests {
     use crate::native_core_ops::geom::author;
     use crate::native_core_ops::testkit::Harness;
     use ba_core::dom::Kind;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     fn twin(h: &mut Harness, name: &str, location: V3) {
         author::create_mesh_object(&mut h.engine, name, &author::cube(1.0), Some(location))

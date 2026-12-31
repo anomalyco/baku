@@ -1,0 +1,221 @@
+namespace ba_mcp
+
+// The opt-in edit tool of ba mcp --edit <project> (crates/ba-mcp/src/edit.rs).
+// One compact, session-less, mixed-write tool. The server binds the canonical
+// project directory once at startup and forwards every action to the editor
+// through RT_EDIT_OP sub 6 (mcp_request); nothing here starts a session.
+
+pub const TOOL: str = "edit"
+
+// Actions that may open the project mutably or run a build, so they must not hold
+// a control slot (see the stdio pool's wait lane). help and get are cheap reads.
+pub fn blocks(action: Option<str>) -> bool {
+    match action {
+        .Some(name) => {
+            if name == "help" || name == "get" || name == "edit.get" || name == "summary" || name == "project.open" || name == "project.summary" {
+                return false
+            }
+            true
+        }
+        .None => true,
+    }
+}
+
+// The tools/list description: one line, because the contract comes from ba_describe.
+pub const SUMMARY: str = "Edit a bound film project, review history or build masters. → ba_describe {\"command\":\"edit\"} for operations."
+
+// The full description, kept out of tools/list.
+pub const DESCRIPTION: str = "help lists every action, its arguments and the typed operations; get reads the project; apply commits ops as one unit at rev with an idempotent id; init creates the project record; build verifies the configured renditions; verify checks a build; sheet writes a contact sheet; index lists media; deltas lists changes. The project directory was bound by ba mcp --edit, so there is no path argument and no Blender session is involved."
+
+pub fn actions() -> Vec<str> needs { ba_bridge.Bridge } {
+    ba_bridge.decode_bsl(ba_bridge.rt_static_data(7u8))
+}
+
+pub fn edit_input_schema() -> std.json.Value needs { ba_bridge.Bridge } {
+    let acts = actions()
+    let enum_items = std.buf.new<std.json.Value>()
+    for a in acts {
+        std.buf.push(mut enum_items, .Str { value: a.clone() })
+    }
+    let action_schema = std.json.object()
+    action_schema.push("enum", .List { items: enum_items })
+    action_schema.push("type", .Str { value: "string" })
+    let rev_schema = std.json.object()
+    rev_schema.push("minimum", std.json.Value.from_u64(0u64))
+    rev_schema.push("type", .Str { value: "integer" })
+    let id_schema = std.json.object()
+    id_schema.push("minLength", std.json.Value.from_u64(1u64))
+    id_schema.push("type", .Str { value: "string" })
+    let args_schema = std.json.object()
+    args_schema.push("type", .Str { value: "object" })
+    let props = std.json.object()
+    props.push("action", action_schema.finish())
+    props.push("args", args_schema.finish())
+    props.push("id", id_schema.finish())
+    props.push("rev", rev_schema.finish())
+    let required = std.buf.new<std.json.Value>()
+    std.buf.push(mut required, .Str { value: "action" })
+    let schema = std.json.object()
+    schema.push("additionalProperties", .Bool { value: false })
+    schema.push("properties", props.finish())
+    schema.push("required", .List { items: required })
+    schema.push("type", .Str { value: "object" })
+    schema.finish()
+}
+
+// The tool definition listed only while --edit is set.
+pub fn definition() -> std.json.Value needs { ba_bridge.Bridge } {
+    let annotations = std.json.object()
+    annotations.push("openWorldHint", .Bool { value: false })
+    annotations.push("readOnlyHint", .Bool { value: false })
+    let out_schema = std.json.object()
+    out_schema.push("type", .Str { value: "object" })
+    let o = std.json.object()
+    o.push("annotations", annotations.finish())
+    o.push("description", .Str { value: SUMMARY.clone() })
+    o.push("inputSchema", edit_input_schema())
+    o.push("name", .Str { value: TOOL.clone() })
+    o.push("outputSchema", out_schema.finish())
+    o.push("title", .Str { value: "ba edit" })
+    o.finish()
+}
+
+fn me_examples() -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    let e1 = std.json.object()
+    let p1 = std.json.object()
+    p1.push("action", .Str { value: "help" })
+    e1.push("note", .Str { value: "Every action and its arguments." })
+    e1.push("params", p1.finish())
+    std.buf.push(mut items, e1.finish())
+    let e2 = std.json.object()
+    let p2 = std.json.object()
+    let a2 = std.json.object()
+    a2.push("shot", .Str { value: "impact" })
+    p2.push("action", .Str { value: "get" })
+    p2.push("args", a2.finish())
+    e2.push("note", .Str { value: "Read without changing." })
+    e2.push("params", p2.finish())
+    std.buf.push(mut items, e2.finish())
+    let e3 = std.json.object()
+    let p3 = std.json.object()
+    let a3 = std.json.object()
+    let op = std.json.object()
+    op.push("op", .Str { value: "take.pick" })
+    op.push("shot", .Str { value: "impact" })
+    op.push("take", .Str { value: "hot" })
+    let ops = std.buf.new<std.json.Value>()
+    std.buf.push(mut ops, op.finish())
+    a3.push("ops", .List { items: ops })
+    p3.push("action", .Str { value: "apply" })
+    p3.push("args", a3.finish())
+    p3.push("id", .Str { value: "heat6" })
+    p3.push("rev", std.json.Value.from_u64(42u64))
+    e3.push("note", .Str { value: "One atomic edit; replaying the same id is idempotent." })
+    e3.push("params", p3.finish())
+    std.buf.push(mut items, e3.finish())
+    let e4 = std.json.object()
+    let p4 = std.json.object()
+    p4.push("action", .Str { value: "build" })
+    p4.push("rev", std.json.Value.from_u64(43u64))
+    e4.push("note", .Str { value: "Build and verify all configured renditions." })
+    e4.push("params", p4.finish())
+    std.buf.push(mut items, e4.finish())
+    .List { items: items }
+}
+
+// The tool as a command-shaped describe answer, the same shape as the server's own
+// tools, so argument validation, ba_describe and the catalog agree on one schema.
+pub fn edit_describe_definition() -> std.json.Value needs { ba_bridge.Bridge } {
+    let result_schema = std.json.object()
+    result_schema.push("type", .Str { value: "object" })
+    let o = std.json.object()
+    o.push("answered_by", .Str { value: "mcp_server" })
+    o.push("description", .Str { value: DESCRIPTION.clone() })
+    o.push("examples", me_examples())
+    o.push("mcp_name", .Str { value: TOOL.clone() })
+    o.push("mutating", .Bool { value: true })
+    o.push("name", .Str { value: TOOL.clone() })
+    o.push("params_schema", edit_input_schema())
+    o.push("result_schema", result_schema.finish())
+    o.push("summary", .Str { value: SUMMARY.clone() })
+    o.finish()
+}
+
+pub fn describe(project: str, full: bool) -> Result<std.json.Value, str> needs { ba_bridge.Bridge } {
+    let req = std.json.object()
+    req.push("action", .Str { value: "help" })
+    let help = match me_request(project, req.finish()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if full {
+        let value = edit_describe_definition()
+        ba_protocol.json_obj_set(mut value, "help", help)
+        return .Ok(value)
+    }
+    let example = std.json.object()
+    let params = std.json.object()
+    params.push("action", .Str { value: "help" })
+    example.push("note", .Str { value: "Every action and its arguments." })
+    example.push("params", params.finish())
+    let o = std.json.object()
+    o.push("answered_by", .Str { value: "mcp_server" })
+    o.push("example", example.finish())
+    o.push("help", help)
+    o.push("more", .Str { value: "More: ba_describe {\"command\": \"edit\", \"full\": true}" })
+    o.push("mcp_name", .Str { value: TOOL.clone() })
+    o.push("mutating", .Bool { value: true })
+    o.push("name", .Str { value: TOOL.clone() })
+    o.push("summary", .Str { value: SUMMARY.clone() })
+    .Ok(o.finish())
+}
+
+// One edit call: the four declared fields, in the order the tool documents them,
+// and nothing else, so no client-supplied routing key reaches the editor.
+pub fn edit_call(project: str, arguments: std.json.Value) -> std.json.Value needs { ba_bridge.Bridge } {
+    let input = std.json.object()
+    let built = input.finish()
+    if arguments.is_object() {
+        let keys: [str; 4] = ["action", "rev", "id", "args"]
+        for key in keys {
+            if ba_protocol.json_obj_get(arguments.clone(), key) is .Some(value) {
+                ba_protocol.json_obj_set(mut built, key, value)
+            }
+        }
+    }
+    match me_request(project, built) {
+        .Ok(value) => tool_text(value),
+        .Err(message) => tool_error_result(failure(message), .Some(TOOL.clone())),
+    }
+}
+
+// An editor failure as an MCP error: the project is bound, so the message is the
+// editor's own; ba_describe names every action if the request itself was wrong.
+pub fn failure(message: str) -> ClientError {
+    let msg = if std.text.starts_with(message.clone(), "edit failed: ") {
+        message.clone()
+    } else {
+        "edit failed: ${message}"
+    }
+    ClientError.new("INVALID_STATE", msg).with_hint("Call ba_describe {\"command\": \"edit\"} for the actions and their arguments.")
+}
+
+priv fn me_request(project: str, input: std.json.Value) -> Result<std.json.Value, str> needs { ba_bridge.Bridge } {
+    let envelope = std.json.object()
+    envelope.push("arguments", input)
+    envelope.push("project", .Str { value: project.clone() })
+    let json = ba_protocol.json_encode_sorted(envelope.finish())
+    let payload = Vec.with_capacity<u8>(1u64 + json.len())
+    payload.push(6u8)
+    payload.push_str(json)
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_EDIT_OP, payload)
+    if rc == 0 {
+        let raw = ba_bridge.take_out_str()
+        let parsed = try { std.json.Value.parse(raw)? } catch { _ => {
+            return .Err("edit failed: invalid editor response")
+        } }
+        return .Ok(parsed)
+    }
+    .Err(ba_bridge.take_err_str())
+}

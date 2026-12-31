@@ -1,0 +1,588 @@
+namespace ba_remote_edit
+
+// Real invariant and edge-case tests for the pure remote-edit control plane.
+
+priv fn retest_key(rev: u64) -> Key {
+    Key {
+        project_id: "0123456789abcdef0123456789abcdef".clone(),
+        revision: rev,
+        path: "frame.png".clone(),
+        width: 320u32,
+        height: 180u32,
+        format: 1u8,
+    }
+}
+
+priv fn retest_hash(byte: u8) -> [u8; 32] {
+    let raw: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        raw[i] = byte
+        i = i + 1u64
+    }
+    raw
+}
+
+priv fn retest_slots_len(v: [u8]) -> u64 {
+    v.len()
+}
+
+priv fn retest_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn retest_frame_is(opt: Option<(u32, u32, Vec<u8>)>, text: str) -> bool {
+    match opt {
+        .Some(t) => t.0 == 320u32 && t.1 == 180u32 && retest_bytes_eq(t.2.view_of(), std.bytes.of_str(text).view_of()),
+        .None => false,
+    }
+}
+
+priv fn retest_lp(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn retest_bku1(op: u8, id: u32, body: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16u64 + body.len())
+    out.push_str("BKU1")
+    out.push_byte(op)
+    out.push_byte(0u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(id)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+priv fn retest_minimal_timeline(kind: str, end_frame: u32) -> Timeline {
+    let takes = std.BTreeMap.new<str, TimeTake>()
+    takes.insert("take".clone(), TimeTake {
+        id: "take".clone(),
+        avail_start: 0i32,
+        avail_end: end_frame.to_i32(),
+        source_kind: kind.clone(),
+        source_index: "".clone(),
+        asset_hash: "".clone(),
+        directory: "".clone(),
+        scene_hash: Option<str>.None,
+        source_json: std.json.Value.Null,
+    })
+    let shots = std.BTreeMap.new<str, TimeShot>()
+    shots.insert("opening".clone(), TimeShot { pick: "take".clone(), takes: takes })
+    let clips = Vec.new<TimeClip>()
+    clips.push(TimeClip {
+        id: "clip".clone(),
+        shot: "opening".clone(),
+        at: [0u32, end_frame],
+        source_in: 0i32,
+        ramp: Vec.new<[i32; 2]>(),
+    })
+    Timeline {
+        name: "main".clone(),
+        revision: 0u64,
+        rate_num: 24u32,
+        rate_den: 1u32,
+        canvas_w: 160u32,
+        canvas_h: 90u32,
+        shots: shots,
+        clips: clips,
+        stems: Vec.new<TimeStem>(),
+        notes: Vec.new<str>(),
+    }
+}
+
+test "retest project handle is the first 32 lowercase hex of BLAKE3 derive-key" {
+    let material = Vec.new<u8>()
+    material.push_str("desk")
+    material.push_byte(0u8)
+    material.push_str("/projects/movie")
+    let expected_hash = std.hash.blake3_derive_key("baku.project-handle/1", material.view_of())
+    let expected_full = std.enc.hex_32(expected_hash)
+    let expected = expected_full[0u64..32u64].clone()
+    let got = project_id("desk", "/projects/movie")
+    assert(got == expected)
+    assert(got.len() == 32u64)
+    assert(is_hex32_any(got.clone()))
+    assert(!is_hex64(got.clone()))
+
+    let swapped = project_id("/projects/movie", "desk")
+    assert(got != swapped)
+    let other_host = project_id("laptop", "/projects/movie")
+    assert(got != other_host)
+    let other_dir = project_id("desk", "/projects/other")
+    assert(got != other_dir)
+
+    let empty = Vec.new<u8>()
+    let empty_hex = std.enc.hex_32(std.hash.blake3(empty.view_of()))
+    assert(empty_hex == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+}
+
+test "retest cache LRU eviction, replacement, entry cap and oversize skip" {
+    let c = Cache.new(6u64)
+    Cache.insert(mut c, retest_key(1u64), (320u32, 180u32, std.bytes.of_str("ab")))
+    Cache.insert(mut c, retest_key(2u64), (320u32, 180u32, std.bytes.of_str("cd")))
+    Cache.insert(mut c, retest_key(3u64), (320u32, 180u32, std.bytes.of_str("ef")))
+    let hit = Cache.get(mut c, retest_key(1u64))
+    assert(retest_frame_is(hit, "ab"))
+    Cache.insert(mut c, retest_key(4u64), (320u32, 180u32, std.bytes.of_str("ghij")))
+    assert(Cache.bytes(c.clone()) == 6u64)
+    assert(Cache.get(mut c, retest_key(2u64)) is .None)
+    assert(Cache.get(mut c, retest_key(3u64)) is .None)
+    assert(retest_frame_is(Cache.get(mut c, retest_key(1u64)), "ab"))
+    assert(retest_frame_is(Cache.get(mut c, retest_key(4u64)), "ghij"))
+
+    let r = Cache.new(5u64)
+    Cache.insert(mut r, retest_key(1u64), (320u32, 180u32, std.bytes.of_str("abc")))
+    Cache.insert(mut r, retest_key(2u64), (320u32, 180u32, std.bytes.of_str("de")))
+    Cache.insert(mut r, retest_key(1u64), (320u32, 180u32, std.bytes.of_str("f")))
+    assert(Cache.bytes(r.clone()) == 3u64)
+    Cache.insert(mut r, retest_key(3u64), (320u32, 180u32, std.bytes.of_str("ghij")))
+    assert(Cache.get(mut r, retest_key(2u64)) is .None)
+    assert(retest_frame_is(Cache.get(mut r, retest_key(1u64)), "f"))
+    assert(Cache.bytes(r.clone()) == 5u64)
+
+    let s = Cache.new(2u64)
+    Cache.insert(mut s, retest_key(1u64), (320u32, 180u32, std.bytes.of_str("ab")))
+    Cache.insert(mut s, retest_key(2u64), (320u32, 180u32, std.bytes.of_str("cde")))
+    assert(Cache.bytes(s.clone()) == 2u64)
+    assert(retest_frame_is(Cache.get(mut s, retest_key(1u64)), "ab"))
+    assert(Cache.get(mut s, retest_key(2u64)) is .None)
+    let disabled = Cache.new(0u64)
+    Cache.insert(mut disabled, retest_key(1u64), (320u32, 180u32, Vec.new<u8>()))
+    assert(Cache.get(mut disabled, retest_key(1u64)) is .None)
+
+    let cap = Cache.new(9223372036854775807u64)
+    let i: u64 = 0u64
+    while i < CACHE_MAX_ENTRIES {
+        Cache.insert(mut cap, retest_key(i), (320u32, 180u32, std.bytes.of_str("x")))
+        i = i + 1u64
+    }
+    assert(Cache.get(mut cap, retest_key(0u64)) is .Some(_))
+    Cache.insert(mut cap, retest_key(18446744073709551615u64), (320u32, 180u32, std.bytes.of_str("x")))
+    assert(Cache.bytes(cap.clone()) == CACHE_MAX_ENTRIES)
+    assert(Cache.get(mut cap, retest_key(1u64)) is .None)
+    assert(Cache.get(mut cap, retest_key(0u64)) is .Some(_))
+}
+
+test "retest cache verified source invalidates loose frames and sealed blobs skip source" {
+    assert(loose_path("shots/s/frames/t/frame_0001.png"))
+    assert(loose_path("shots/s/frames/t/frame_0001.png"))
+    assert(!loose_path("media/blobs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+    assert(loose_path("media/blobs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"))
+    assert(loose_path("media/blobs/zz23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+
+    let a = retest_hash(1u8)
+    let b = retest_hash(2u8)
+    let c = Cache.new(1024u64)
+    let k1 = retest_key(7u64)
+    let frame1 = (320u32, 180u32, std.bytes.of_str("loose"))
+    Cache.insert_verified(mut c, k1.clone(), frame1.clone(), Option<[u8; 32]>.Some(a))
+    assert(Cache.get_verified(mut c, k1.clone(), Option<[u8; 32]>.Some(b)) is .None)
+    assert(Cache.get(mut c, k1.clone()) is .None)
+    assert(retest_frame_is(Cache.get_verified(mut c, k1.clone(), Option<[u8; 32]>.Some(a)), "loose"))
+    assert(Cache.contains(c.clone(), k1.clone()))
+
+    let k2 = retest_key(8u64)
+    Cache.insert_verified(mut c, k2.clone(), (320u32, 180u32, std.bytes.of_str("sealed")), Option<[u8; 32]>.None)
+    assert(retest_frame_is(Cache.get(mut c, k2.clone()), "sealed"))
+    assert(Cache.get_verified(mut c, k2.clone(), Option<[u8; 32]>.Some(a)) is .None)
+}
+
+test "retest slots generation high water, one retry and client tables" {
+    let s = Slots.new()
+    assert(Slots.accept(mut s, 0u8, 7u64))
+    assert(Slots.accept(mut s, 1u8, 7u64))
+    let other = Slots.new()
+    assert(Slots.accept(mut other, 0u8, 7u64))
+    assert(Slots.accept(mut s, 0u8, 9u64))
+    assert(!Slots.current(s.clone(), 0u8, 7u64))
+    assert(!Slots.accept(mut s, 0u8, 8u64))
+    assert(!Slots.accept(mut s, 0u8, 9u64))
+    assert(Slots.current(s.clone(), 0u8, 9u64))
+    assert(Slots.current(s.clone(), 1u8, 7u64))
+    assert(Slots.current(other, 0u8, 7u64))
+
+    let t = Slots.new()
+    assert(Slots.accept(mut t, 0u8, 7u64))
+    assert(Slots.accept(mut t, 0u8, 8u64))
+    Slots.retry(mut t, 0u8, 8u64)
+    assert(!Slots.current(t.clone(), 0u8, 7u64))
+    assert(!Slots.current(t.clone(), 0u8, 8u64))
+    assert(!Slots.accept(mut t, 0u8, 7u64))
+    assert(Slots.accept(mut t, 0u8, 8u64))
+    assert(Slots.current(t.clone(), 0u8, 8u64))
+    assert(!Slots.accept(mut t, 0u8, 8u64))
+    assert(Slots.accept(mut t, 0u8, 9u64))
+    Slots.retry(mut t, 0u8, 8u64)
+    assert(Slots.current(t.clone(), 0u8, 9u64))
+    assert(!Slots.accept(mut t, 0u8, 8u64))
+    assert(!Slots.accept(mut t, 0u8, 9u64))
+
+    let u = Slots.new()
+    Slots.retry(mut u, 0u8, 0u64)
+    Slots.retry(mut u, 2u8, 1u64)
+    assert(!Slots.current(u.clone(), 0u8, 0u64))
+    assert(!Slots.accept(mut u, 0u8, 0u64))
+    assert(!Slots.accept(mut u, 2u8, 1u64))
+    assert(!Slots.current(u.clone(), 2u8, 1u64))
+    assert(Slots.accept(mut u, 1u8, 18446744073709551615u64))
+    assert(!Slots.accept(mut u, 1u8, 1u64))
+    assert(Slots.current(u.clone(), 1u8, 18446744073709551615u64))
+
+    let clients = ClientSlots.new()
+    let i1 = match ClientSlots.touch(mut clients, "a", 1u64) { .Some(v) => v, .None => 999u64 }
+    assert(ClientSlots.accept(mut clients, i1, 0u8, 18446744073709551615u64))
+    let i2 = match ClientSlots.touch(mut clients, "a", 1u64) { .Some(v) => v, .None => 999u64 }
+    assert(i2 == i1)
+    assert(!ClientSlots.accept(mut clients, i2, 0u8, 1u64))
+    let i3 = match ClientSlots.touch(mut clients, "a", 2u64) { .Some(v) => v, .None => 999u64 }
+    assert(ClientSlots.accept(mut clients, i3, 0u8, 1u64))
+    let i4 = match ClientSlots.touch(mut clients, "b", 1u64) { .Some(v) => v, .None => 999u64 }
+    assert(ClientSlots.accept(mut clients, i4, 0u8, 1u64))
+    assert(ClientSlots.current(clients.clone(), i1, 0u8, 18446744073709551615u64))
+    let k: u64 = 0u64
+    let last: u64 = 0u64
+    while k < 64u64 {
+        match ClientSlots.touch(mut clients, "c", k) {
+            .Some(v) => last = v,
+            .None => assert(false),
+        }
+        k = k + 1u64
+    }
+    assert(ClientSlots.len(clients.clone()) == 64u64)
+    match ClientSlots.touch(mut clients, "c", 100u64) {
+        .Some(v) => last = v,
+        .None => assert(false),
+    }
+    assert(ClientSlots.len(clients.clone()) == 64u64)
+    assert(last == 63u64)
+}
+
+test "retest error token mapping is exact and substring based" {
+    assert(error_token("Busy") == "Busy")
+    assert(error_token("project access revoked") == "PermissionDenied")
+    assert(error_token("build access denied") == "PermissionDenied")
+    assert(error_token("PermissionDenied") == "PermissionDenied")
+    assert(error_token("REV_CONFLICT") == "RevisionConflict")
+    assert(error_token("REV_CONFLICT: stale build revision") == "RevisionConflict")
+    assert(error_token("prefix REV_CONFLICT suffix") == "RevisionConflict")
+    assert(error_token("Busy ") == "EditUnavailable")
+    assert(error_token("project access revoked extra") == "EditUnavailable")
+    assert(error_token("ReadOnly") == "EditUnavailable")
+    assert(error_token("FrameUnavailable") == "EditUnavailable")
+    assert(error_token("not found") == "EditUnavailable")
+
+    let enc = encode_token_reply(9u32, "RevisionConflict")
+    match enc {
+        .Ok(bytes) => {
+            assert(bytes.len() > 12u64)
+            assert(bytes[0u64] == REPLY_ERROR)
+            assert(bytes[1u64] == 0u8)
+            assert(std.bytes.load_u32_le(bytes.clone(), 4u64) == 9u32)
+            let body = bytes[12u64..].to_vec()
+            let d = BkuDec.new(body)
+            let code = match d.text() { .Some(v) => v, .None => "".clone() }
+            let msg = match d.text() { .Some(v) => v, .None => "".clone() }
+            let hint = match d.text() { .Some(v) => v, .None => "x".clone() }
+            assert(code == "RevisionConflict")
+            assert(msg == "RevisionConflict")
+            assert(hint == "")
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "retest index, audio, frame and metadata budgets" {
+    let v = try { budget_take(5u64, 3u64)? } catch { _ => 999u64 }
+    assert(v == 2u64)
+    let z = try { budget_take(0u64, 0u64)? } catch { _ => 999u64 }
+    assert(z == 0u64)
+    let msg = try {
+        let x = budget_take(2u64, 3u64)?
+        "no error".clone()
+    } catch { e => e.message.clone() }
+    assert(msg == "edit index limit exceeded")
+    assert(SCAN_METADATA == 3145728u64)
+    assert(INDEX_MAX_RANGES == 65536u64)
+    assert(INDEX_MAX_OBJECTS == 256u64)
+    assert(AUDIO_MAX_TOTAL_BINS == 127999u64)
+    assert(audio_bins(0u64) == 512u64)
+    assert(audio_bins(1u64) == 512u64)
+    assert(audio_bins(250u64) == 511u64)
+    assert(audio_bins(251u64) == 509u64)
+    assert(audio_bins(127999u64) == 1u64)
+    assert(audio_bins(65536u64) == 1u64)
+    assert(REGISTRY_POSTER_BUDGET == 196608u64)
+    assert(REGISTRY_POSTER_CAP == 16384u64)
+
+    assert(format_frame_code(0i32) == "0000")
+    assert(format_frame_code(7i32) == "0007")
+    assert(format_frame_code(-1i32) == "-001")
+    assert(format_frame_code(12345i32) == "12345")
+    assert(format_frame_code(-12345i32) == "-12345")
+    assert(name_ok("shot_a"))
+    assert(!name_ok(""))
+    assert(!name_ok("bad\nname"))
+    assert(component_ok("frame_0001.png"))
+    assert(!component_ok(".."))
+    assert(!component_ok("a/b"))
+    assert(!component_ok("C:"))
+    assert(parse_i32_strict("-2147483648") is .Some(-2147483648i32))
+    assert(parse_i32_strict("2147483648") is .None)
+    assert(parse_i32_strict("12x") is .None)
+    assert(frame_key("a", "b", 1i32) != frame_key("a", "b", 2i32))
+
+    let levels = Vec.filled(1025u64, 0u8)
+    levels[1024u64] = 220u8
+    let bins = peaks_from_levels(levels.view_of(), 512u64)
+    assert(bins.len() == 512u64)
+    assert(bins[511u64] == 220u8)
+    assert(peaks_from_levels(Vec.new<u8>().view_of(), 512u64).len() == 0u64)
+
+    let g = try { stem_gain([1u32, 1u32], 0.0f64)? } catch { _ => -1.0f32 }
+    assert(g == 1.0f32)
+    let g2 = try { stem_gain([2u32, 1u32], 0.0f64)? } catch { _ => -1.0f32 }
+    assert(g2 == 2.0f32)
+    let gmsg = try {
+        let _bad = stem_gain([0u32, 0u32], 0.0f64)?
+        "no error".clone()
+    } catch { e => e.message.clone() }
+    assert(gmsg == "invalid stem gain")
+
+    let bounds = stem_window_bounds(24000u32, 2u64, 4u64, 100u64)
+    match bounds {
+        .Some(pair) => {
+            assert(pair.0 == 1u64)
+            assert(pair.1 == 3u64)
+        },
+        .None => assert(false),
+    }
+    assert(stem_window_bounds(24000u32, 0u64, 0u64, 100u64) is .None)
+}
+
+test "retest build preflight and error sanitization" {
+    let t = retest_minimal_timeline("solid", 24u32)
+    let e1 = try {
+        let _ = preflight_timeline(t.clone(), 1u64, true)?
+        "no error".clone()
+    } catch { e => e.message.clone() }
+    assert(e1 == "REV_CONFLICT: stale build revision")
+    let e2 = try {
+        let _ = preflight_timeline(t.clone(), 0u64, false)?
+        "no error".clone()
+    } catch { e => e.message.clone() }
+    assert(e2 == "build access revoked")
+    let e3 = try {
+        let _ = preflight_timeline(retest_minimal_timeline("solid", 0u32), 0u64, true)?
+        "no error".clone()
+    } catch { e => e.message.clone() }
+    assert(e3 == "empty cut")
+    let e4 = try {
+        let _ = preflight_timeline(retest_minimal_timeline("scene", 24u32), 0u64, true)?
+        "no error".clone()
+    } catch { e => e.message.clone() }
+    assert(e4 == "unsupported remote build source")
+    let big = retest_minimal_timeline("solid", 60001u32)
+    let e5 = try {
+        let _ = preflight_timeline(big, 0u64, true)?
+        "no error".clone()
+    } catch { e => e.message.clone() }
+    assert(e5 == "cut exceeds remote build limits")
+    let mut_bad = retest_minimal_timeline("solid", 24u32)
+    mut_bad.canvas_w = 4096u32
+    mut_bad.canvas_h = 4096u32
+    let e6 = try {
+        let _ = preflight_timeline(mut_bad, 0u64, true)?
+        "no error".clone()
+    } catch { e => e.message.clone() }
+    assert(e6 == "cut exceeds remote build limits")
+    let good = try {
+        preflight_timeline(t, 0u64, true)?
+        true
+    } catch { _ => false }
+    assert(good)
+
+    assert(sanitize_build_error("build access revoked") == "build access revoked")
+    assert(sanitize_build_error("something host path /home/x") == "master build failed")
+    assert(sanitize_build_error("REV_CONFLICT: superseded build at publication") == "REV_CONFLICT: superseded build")
+}
+
+test "retest BKU1 request parsing, validation and idempotency bytes" {
+    let pid = "0123456789abcdef0123456789abcdef".clone()
+    let body = Vec.new<u8>()
+    retest_lp(mut body, pid.clone())
+    retest_lp(mut body, "opening".clone())
+    retest_lp(mut body, "take".clone())
+    body.push_u32_le(3u32)
+    body.push_u32_le(10u32)
+    body.push_u32_le(20u32)
+    body.push_byte(2u8)
+    body.push_byte(1u8)
+    body.push_u64_le(7u64)
+    body.push_byte(0u8)
+    body.push_u64_le(9u64)
+    let frame = retest_bku1(OP_EDIT_FRAME, 77u32, body)
+    match parse_bku1_request(frame.view_of()) {
+        .Ok(c) => {
+            assert(c.id == 77u32)
+            assert(c.op == OP_EDIT_FRAME)
+            assert(c.project_id == pid)
+            assert(c.shot == "opening")
+            assert(c.take == "take")
+            assert(c.source_frame == 3i32)
+            assert(c.max_width == 10u32)
+            assert(c.max_height == 20u32)
+            assert(c.format == 2u8)
+            assert(c.slot == 1u8)
+            assert(c.generation == 7u64)
+            assert(!c.prefetch)
+            assert(c.client_id == 9u64)
+        },
+        .Err(_) => assert(false),
+    }
+    let bad = frame.clone()
+    bad.push_byte(0u8)
+    let e_trail = match parse_bku1_request(bad.view_of()) { .Ok(_) => "".clone(), .Err(s) => s }
+    assert(e_trail == "trailing bytes after BKU1 request frame")
+    let bad_flags = frame.clone()
+    bad_flags[5u64] = 1u8
+    let e_flags = match parse_bku1_request(bad_flags.view_of()) { .Ok(_) => "".clone(), .Err(s) => s }
+    assert(e_flags == "remote edit request flags must be 0")
+    let bad_magic = frame.clone()
+    bad_magic[0u64] = 88u8
+    let e_magic = match parse_bku1_request(bad_magic.view_of()) { .Ok(_) => "".clone(), .Err(s) => s }
+    assert(e_magic == "remote edit frame must begin with the BKU1 magic")
+    let e_trunc = match parse_bku1_request("BKU".clone()) { .Ok(_) => "".clone(), .Err(s) => s }
+    assert(e_trunc == "remote edit frame must begin with the BKU1 magic")
+    let e_env = match parse_bku1_request("BKU1".clone()) { .Ok(_) => "".clone(), .Err(s) => s }
+    assert(e_env == "truncated BKU1 envelope in remote edit frame")
+    // replace shot string bytes with a control character
+    let badframe = frame.clone()
+    let shot_off: u64 = 16u64 + 4u64 + 32u64 + 4u64
+    badframe[shot_off] = 1u8
+    let e_name = match parse_bku1_request(badframe.view_of()) { .Ok(_) => "".clone(), .Err(s) => s }
+    assert(e_name == "invalid BKU1 request frame: invalid baku.bin-rpc/1 frame")
+
+    // EditApply idempotency hashing covers the exact flags=0, id=0 request bytes.
+    let call = EditCall.empty(OP_EDIT_APPLY, 55u32)
+    call.project_id = pid.clone()
+    call.expected_rev = 4u64
+    call.client_op_id = "op1".clone()
+    call.edit_op_tag = 0u8
+    call.op_shot = "opening".clone()
+    call.op_take = "take".clone()
+    let bytes = try { edit_apply_request_bytes(call.clone())? } catch { _ => Vec.new<u8>() }
+    let expected_body = Vec.new<u8>()
+    retest_lp(mut expected_body, pid.clone())
+    expected_body.push_u64_le(4u64)
+    retest_lp(mut expected_body, "op1".clone())
+    expected_body.push_byte(0u8)
+    retest_lp(mut expected_body, "opening".clone())
+    retest_lp(mut expected_body, "take".clone())
+    let expected_frame = retest_bku1(OP_EDIT_APPLY, 0u32, expected_body)
+    assert(retest_bytes_eq(bytes.view_of(), expected_frame.view_of()))
+    assert(std.bytes.load_u32_le(bytes.clone(), 8u64) == 0u32)
+    match parse_bku1_request(expected_frame.view_of()) {
+        .Ok(parsed) => {
+            let bytes2 = try { edit_apply_request_bytes(parsed)? } catch { _ => Vec.new<u8>() }
+            assert(retest_bytes_eq(bytes2.view_of(), expected_frame.view_of()))
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "retest response encoding validates views and frames" {
+    let view = EditView {
+        revision: 3u64,
+        label: "movie".clone(),
+        timeline: "main".clone(),
+        editable: true,
+        fps_num: 24u32,
+        fps_den: 1u32,
+        total_frames: 24u32,
+        width: 160u32,
+        height: 90u32,
+        clips: Vec.new<EditClip>(),
+        shots: Vec.new<EditShot>(),
+        stems: Vec.new<EditStem>(),
+        job: EditJob.default(),
+    }
+    let enc = encode_edit_reply(12u32, EditReply.Snapshot { has_view: true, view: view.clone() })
+    match enc {
+        .Ok(bytes) => {
+            assert(bytes[0u64] == REPLY_EDIT_SNAPSHOT)
+            assert(bytes[1u64] == 0u8)
+            assert(std.bytes.load_u32_le(bytes.clone(), 4u64) == 12u32)
+        },
+        .Err(_) => assert(false),
+    }
+    let bad_view = view.clone()
+    bad_view.fps_num = 0u32
+    let bad = encode_edit_reply(0u32, EditReply.Snapshot { has_view: true, view: bad_view })
+    match bad {
+        .Ok(_) => assert(false),
+        .Err(s) => assert(s == "invalid baku.bin-rpc/1 frame"),
+    }
+    let bad_job = view.clone()
+    bad_job.job.state = 4u8
+    match encode_edit_reply(0u32, EditReply.Snapshot { has_view: true, view: bad_job }) {
+        .Ok(_) => assert(false),
+        .Err(_) => {},
+    }
+    let pixels = Vec.filled(3u64, 7u8)
+    let frame_reply = encode_edit_reply(5u32, EditReply.Frame {
+        width: 1u32,
+        height: 1u32,
+        format: 0u8,
+        source_frame: 2i32,
+        slot: 0u8,
+        generation: 1u64,
+        data: pixels.clone(),
+    })
+    match frame_reply {
+        .Ok(bytes) => {
+            assert(bytes[0u64] == REPLY_EDIT_FRAME)
+            assert(bytes.len() >= 12u64 + 3u64)
+            let tail_off = bytes.len() - 3u64
+            assert(retest_bytes_eq(bytes[tail_off..].to_vec().view_of(), pixels.view_of()))
+        },
+        .Err(_) => assert(false),
+    }
+    let wrong_len = encode_edit_reply(5u32, EditReply.Frame {
+        width: 1u32,
+        height: 1u32,
+        format: 0u8,
+        source_frame: 2i32,
+        slot: 0u8,
+        generation: 1u64,
+        data: Vec.filled(2u64, 0u8),
+    })
+    match wrong_len {
+        .Ok(_) => assert(false),
+        .Err(_) => {},
+    }
+    let bad_slot = encode_edit_reply(5u32, EditReply.Frame {
+        width: 1u32,
+        height: 1u32,
+        format: 3u8,
+        source_frame: 2i32,
+        slot: 2u8,
+        generation: 1u64,
+        data: Vec.filled(1u64, 0u8),
+    })
+    match bad_slot {
+        .Ok(_) => assert(false),
+        .Err(_) => {},
+    }
+}

@@ -9,7 +9,7 @@ use crate::native_core_ops::geom::capture::{self, Surface};
 use crate::native_core_ops::geom::math::{V3, add, cross, dot, length, scale, sub};
 use crate::native_core_ops::support::{str_param, validation};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::{Value, json};
 use std::collections::{HashMap, hash_map::Entry};
 
@@ -348,7 +348,7 @@ mod tests {
     use super::*;
     use crate::native_core_ops::geom::author;
     use crate::native_core_ops::testkit::Harness;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
 
     fn cube(offset: V3) -> (Vec<V3>, Vec<[usize; 3]>) {
         let corner = |x: f64, y: f64, z: f64| add(offset, [x, y, z]);

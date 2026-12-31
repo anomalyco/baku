@@ -1,0 +1,838 @@
+namespace ba_supervisor
+
+// Logical session ids and short-lived pending resets (port of
+// crates/ba-supervisor/src/logical.rs).
+//
+// A generated id is `s1`, `s2`, ...: exclusive (never handed out twice),
+// monotonic (the counter only grows) and stable (a closed or cleared id stays
+// in the generated history). Internal state lives under
+// `sessions/logical/.supervisor/`; per-session manifests stay in
+// `sessions/logical/<id>/`.
+
+pub const PENDING_TTL_SECS: u64 = 600
+pub const PENDING_MAX: u64 = 128
+pub const MAX_RESET_PARAMS_BYTES: u64 = 65536
+
+priv fn log_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn log_private_dir(path: str) -> Result<(), str> needs { SupOs } {
+    let r = sos_mkdir_0700(path)
+    if r is .Err(e) {
+        return .Err(e)
+    }
+    let st = sos_lstat(path)
+    if !st.exists || !st.is_dir {
+        return .Err("${path} exists but is not a directory")
+    }
+    if st.uid != sos_geteuid() {
+        return .Err("${path} belongs to another user")
+    }
+    if !sos_is_windows() && (st.mode & 0o777u32) != 0o700u32 {
+        let c = sos_chmod(path, 0o700u32)
+        if c is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+priv fn log_read_text_opt(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { .None } else { return .Err("read ${path}: io error") }
+        }
+        std.Malformed { .. } => { return .Err("read ${path}: invalid UTF-8") }
+    }
+    .Ok(text_opt)
+}
+
+priv fn log_list_dir(dir: str) -> Result<Vec<std.sys.DirEntry>, str> needs { std.sys.Fs } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    match r {
+        .Ok(list) => .Ok(list),
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(Vec.new<std.sys.DirEntry>())
+            }
+            .Err("read ${dir}: ${e}")
+        }
+    }
+}
+
+priv fn log_sort_strs(mut xs: Vec<str>) {
+    let n = xs.len()
+    let k: u64 = 1
+    while k < n {
+        let key: str = xs[k].clone()
+        let j: u64 = k
+        let go: bool = true
+        while j > 0 && go {
+            if std.text.cmp(xs[j - 1], key) == .Greater {
+                xs[j] = xs[j - 1].clone()
+                j = j - 1
+            } else {
+                go = false
+            }
+        }
+        xs[j] = key
+        k = k + 1
+    }
+}
+
+priv fn log_sort_unique_strs(mut xs: Vec<str>) -> Vec<str> {
+    log_sort_strs(mut xs)
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < xs.len() {
+        if i == 0 || xs[i] != xs[i - 1] {
+            out.push(xs[i].clone())
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn log_contains_str(xs: Vec<str>, want: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == want {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn logical_dir(root: str) -> str {
+    std.path.join(std.path.join(root, "sessions"), "logical")
+}
+
+pub fn logical_state_dir(root: str) -> str {
+    std.path.join(logical_dir(root), ".supervisor")
+}
+
+priv fn log_pending_dir(root: str) -> str {
+    std.path.join(logical_state_dir(root), "pending")
+}
+
+priv fn log_counter_path(root: str) -> str {
+    std.path.join(logical_state_dir(root), "counter")
+}
+
+priv fn log_generated_path(root: str) -> str {
+    std.path.join(logical_state_dir(root), "generated")
+}
+
+priv fn log_pending_path(root: str, id: str) -> str {
+    std.path.join(log_pending_dir(root), "${id}.json")
+}
+
+priv fn log_validate_id(id: str) -> Result<(), str> {
+    match validate_session_id(id) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn log_numeric_id(id: str) -> bool {
+    if id.len() < 2 {
+        return false
+    }
+    if id.byte(0) != 's' {
+        return false
+    }
+    let i: u64 = 1
+    while i < id.len() {
+        let b = id.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn log_ensure_state_dirs(root: str) -> Result<(), str> needs { SupOs } {
+    let s = logical_state_dir(root)
+    match log_private_dir(s.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err("create ${s}: ${e}") }
+    }
+    let p = log_pending_dir(root)
+    match log_private_dir(p.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err("create ${p}: ${e}") }
+    }
+    .Ok(())
+}
+
+priv fn log_validate_reset(params: std.json.Value) -> Result<(), str> {
+    if !params.is_object() {
+        return .Err("reset params must be a JSON object")
+    }
+    if ba_protocol.json_obj_get(params.clone(), "session") is .Some(_) {
+        return .Err("reset params must not carry a session name; the supervisor allocates it")
+    }
+    let bytes = ba_protocol.json_encode_sorted(params)
+    if bytes.len() > MAX_RESET_PARAMS_BYTES {
+        return .Err("reset params are larger than ${MAX_RESET_PARAMS_BYTES} bytes")
+    }
+    .Ok(())
+}
+
+pub fn logical_read_json(path: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    let text = log_read_text_opt(path)?
+    if text is .None {
+        return .Ok(.None)
+    }
+    let .Some(raw) = text else { return .Ok(.None) }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    match parsed {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(e) => .Err("parse ${path}: ${e}")
+    }
+}
+
+priv fn log_read_counter(root: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let path = log_counter_path(root)
+    let text = log_read_text_opt(path.clone())?
+    if text is .None {
+        return .Ok(0u64)
+    }
+    let .Some(raw) = text else { return .Ok(0u64) }
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0 {
+        return .Err("parse reservation counter ${path}")
+    }
+    let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
+    match parsed_opt {
+        .Some(n) => .Ok(n),
+        .None => .Err("parse reservation counter ${path}")
+    }
+}
+
+priv fn log_read_generated(root: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let path = log_generated_path(root)
+    let text = log_read_text_opt(path.clone())?
+    if text is .None {
+        return .Ok(Vec.new<str>())
+    }
+    let .Some(raw) = text else { return .Ok(Vec.new<str>()) }
+    let out = Vec.new<str>()
+    for line in raw.lines() {
+        let t = std.text.trim(line)
+        if t.len() > 0 {
+            let owned: str = t
+            out.push(move owned)
+        }
+    }
+    .Ok(log_sort_unique_strs(mut out))
+}
+
+priv fn log_write_generated(root: str, generated: Vec<str>) -> Result<(), str> needs { SupOs } {
+    let text = ""
+    for id in generated {
+        text.push(id)
+        text.push("\n")
+    }
+    match write_atomic(log_generated_path(root), std.bytes.of_str(text)) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e)
+    }
+}
+
+fn log_pending_expires_at(descriptor: std.json.Value) -> u64 {
+    if ba_protocol.json_u64(descriptor.clone(), "expires_at") is .Some(v) {
+        return v
+    }
+    if ba_protocol.json_u64(descriptor, "created_at") is .Some(created) {
+        return created.saturating_add(PENDING_TTL_SECS)
+    }
+    0u64
+}
+
+priv fn log_taken(root: str, id: str, generated: Vec<str>) -> bool needs { std.sys.Fs } {
+    if log_contains_str(generated, id) {
+        return true
+    }
+    if log_exists(log_pending_path(root, id)) {
+        return true
+    }
+    if log_exists(std.path.join(logical_state_dir(root), "named-${id}")) {
+        return true
+    }
+    if log_exists(std.path.join(locks_dir(root), "${id}.lock")) {
+        return true
+    }
+    let sessions = std.path.join(root, "sessions")
+    if log_exists(std.path.join(sessions, "${id}.json")) {
+        return true
+    }
+    if log_exists(std.path.join(sessions, "${id}.lock")) {
+        return true
+    }
+    if log_exists(std.path.join(std.path.join(root, "sockets"), "${id}.sock")) {
+        return true
+    }
+    log_exists(std.path.join(logical_dir(root), id))
+}
+
+priv fn log_insert_generated(mut generated: Vec<str>, id: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let inserted = false
+    let i: u64 = 0
+    while i < generated.len() {
+        if !inserted && std.text.cmp(id, generated[i]) == .Less {
+            out.push(id.clone())
+            inserted = true
+        }
+        out.push(generated[i].clone())
+        i = i + 1
+    }
+    if !inserted {
+        out.push(id.clone())
+    }
+    let _ = generated
+    out
+}
+
+priv fn log_allocate(root: str) -> Result<str, str> needs { SupOs, std.sys.Fs } {
+    let generated0 = log_read_generated(root)?
+    let high0 = log_read_counter(root)?
+    let generated = generated0
+    let high = high0
+    loop {
+        if high == 18446744073709551615u64 {
+            return .Err("generated session ids are exhausted")
+        }
+        let number = high + 1
+        high = number
+        let id = "s${number}"
+        if log_taken(root, id, generated.clone()) {
+            continue
+        }
+        // History first: a returned id is never reusable even if the counter write is lost.
+        generated = log_insert_generated(mut generated, id)
+        log_write_generated(root, generated.clone())?
+        match write_atomic(log_counter_path(root), std.bytes.of_str("${high}")) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+        return .Ok(id)
+    }
+}
+
+priv fn log_count_pending(root: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let dir = log_pending_dir(root)
+    let entries = log_list_dir(dir)?
+    let count: u64 = 0
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            count = count + 1
+        }
+    }
+    .Ok(count)
+}
+
+pub fn logical_pending(root: str, id: str) -> Result<Option<std.json.Value>, str> needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    match log_validate_id(id) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let descriptor = logical_read_json(log_pending_path(root, id))?
+    if descriptor is .None {
+        return .Ok(.None)
+    }
+    let .Some(desc) = descriptor else { return .Ok(.None) }
+    let state = ba_protocol.json_str(desc.clone(), "state") ?? ""
+    if state != "pending" || log_pending_expires_at(desc.clone()) <= now_secs() {
+        return .Ok(.None)
+    }
+    .Ok(ba_protocol.json_obj_get(desc, "params"))
+}
+
+pub fn logical_pending_get(root: str, id: str) -> Result<Option<std.json.Value>, str> needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    logical_pending(root, id)
+}
+
+pub fn logical_pending_take(root: str, id: str) -> Result<Option<std.json.Value>, str> needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    let got = logical_pending(root, id)?
+    if got is .Some(_) {
+        logical_clear(root, id)?
+    }
+    .Ok(got)
+}
+
+pub fn logical_pending_put(root: str, id: str, params: std.json.Value) -> Result<(), str> needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    match log_validate_id(id) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    log_validate_reset(params.clone())?
+    log_ensure_state_dirs(root)?
+    let now = now_secs()
+    let o = std.json.object()
+    o.push("state", std.json.Value.Str { value: "pending" })
+    o.push("created_at", std.json.Value.from_u64(now))
+    o.push("expires_at", std.json.Value.from_u64(now.saturating_add(PENDING_TTL_SECS)))
+    o.push("params", params)
+    let desc = o.finish()
+    match write_atomic(log_pending_path(root, id), std.bytes.of_str(ba_protocol.json_encode_sorted(desc))) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn logical_generated(root: str, id: str) -> Result<bool, str> needs { SupOs, std.sys.Fs } {
+    match log_validate_id(id) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    if !log_numeric_id(id) {
+        return .Ok(false)
+    }
+    let generated = log_read_generated(root)?
+    .Ok(log_contains_str(generated, id))
+}
+
+priv fn log_gc_one(root: str, id: str, path: str, now: u64) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let lpath = logical_lock_path(root, id)?
+    let taken = file_lock_try(lpath)?
+    if taken is .None {
+        return .Ok(())
+    }
+    let .Some(guard) = taken else { return .Ok(()) }
+    defer { file_lock_release(move guard) }
+    // Materialization could have claimed it before we took the lock.
+    let again = logical_read_json(path)?
+    if again is .Some(v) && log_pending_expires_at(v) <= now {
+        receipt_close_locked(root, id)?
+        log_farm_rotate(root, id)?
+        logical_clear(root, id)?
+    }
+    .Ok(())
+}
+
+priv fn log_gc_pending(root: str, now: u64) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let dir = log_pending_dir(root)
+    let entries = log_list_dir(dir)?
+    for entry in entries {
+        let name = entry.name
+        if !name.ends_with(".json") {
+            continue
+        }
+        let suffix_len: u64 = 5
+        let id: str = name[0..name.len() - suffix_len].clone()
+        match log_validate_id(id.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+        let path = std.path.join(log_pending_dir(root), name)
+        let desc = logical_read_json(path.clone())?
+        if desc is .Some(v) && log_pending_expires_at(v) <= now {
+            log_gc_one(root, id, path, now)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn log_with_reservation_lock(root: str) -> Result<FileLock, str> needs { SupOs, std.sys.Fs } {
+    let path = std.path.join(logical_state_dir(root), "reserve.lock")
+    let _ = path
+    let real = std.path.join(logical_state_dir(root), "reserve.lock")
+    match file_lock_acquire(real.clone()) {
+        .Ok(l) => .Ok(l),
+        .Err(e) => .Err("${e} (acquiring reservation lock ${real})")
+    }
+}
+
+pub fn logical_reserve(root: str, reset: Option<std.json.Value>) -> Result<str, str> needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    if reset is .Some(params) {
+        log_validate_reset(params)?
+    }
+    log_ensure_state_dirs(root)?
+    let guard = log_with_reservation_lock(root)?
+    defer { file_lock_release(move guard) }
+    let now = now_secs()
+    log_gc_pending(root, now)?
+    if reset is .Some(_) && log_count_pending(root)? >= PENDING_MAX {
+        return .Err("too many pending resets (${PENDING_MAX}); materialize or clear one first")
+    }
+    let id = log_allocate(root)?
+    if reset is .Some(params) {
+        let o = std.json.object()
+        o.push("state", std.json.Value.Str { value: "pending" })
+        o.push("created_at", std.json.Value.from_u64(now))
+        o.push("expires_at", std.json.Value.from_u64(now.saturating_add(PENDING_TTL_SECS)))
+        o.push("params", params.clone())
+        let descriptor = o.finish()
+        match write_atomic(log_pending_path(root, id.clone()), std.bytes.of_str(ba_protocol.json_encode_sorted(descriptor))) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    .Ok(id)
+}
+
+pub fn logical_reserve_name(root: str, id: str) -> Result<bool, str> needs { SupOs, std.sys.Fs } {
+    match log_validate_id(id) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    if !log_numeric_id(id) {
+        return .Ok(false)
+    }
+    log_ensure_state_dirs(root)?
+    let guard = log_with_reservation_lock(root)?
+    defer { file_lock_release(move guard) }
+    if logical_generated(root, id)? {
+        return .Ok(true)
+    }
+    match write_atomic(std.path.join(logical_state_dir(root), "named-${id}"), Vec.new<u8>()) {
+        .Ok(_) => .Ok(false),
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn logical_clear(root: str, id: str) -> Result<(), str> needs { std.sys.Fs } {
+    match log_validate_id(id) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let path = log_pending_path(root, id)
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path.clone())
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(())
+            }
+            .Err("remove pending ${path}: ${e}")
+        }
+    }
+}
+
+priv fn log_has_identity(root: str, id: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(root, "sessions"), "${id}.json")
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    if text_opt is .None {
+        return false
+    }
+    let .Some(text) = text_opt else { return false }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    if parsed is .Err(_) {
+        return false
+    }
+    let .Ok(record) = parsed else { return false }
+    let sid = ba_protocol.json_str(record, "session_id") ?? ""
+    sid == id
+}
+
+priv fn log_liveness_alive(l: Liveness) -> bool {
+    match l {
+        .Gone => false,
+        .Alive { .. } => true
+    }
+}
+
+priv fn log_liveness_pid(l: Liveness) -> Option<u32> {
+    match l {
+        .Gone => .None,
+        .Alive { holder } => match holder {
+            .Some(h) => .Some(h.pid),
+            .None => .None
+        }
+    }
+}
+
+priv fn log_entries_put(mut ids: Vec<str>, mut vals: Vec<std.json.Value>, id: str, entry: std.json.Value) {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == id {
+            return
+        }
+        i = i + 1
+    }
+    let pos: u64 = ids.len()
+    let at = pos
+    let j: u64 = 0
+    while j < ids.len() {
+        if at == pos && std.text.cmp(ids[j], id) == .Greater {
+            at = j
+        }
+        j = j + 1
+    }
+    let r1 = try { ids.insert(at, id.clone())? } catch { std.NotFound { .. } => {} }
+    let _ = r1
+    let r2 = try { vals.insert(at, entry.clone())? } catch { std.NotFound { .. } => {} }
+    let _ = r2
+}
+
+priv fn log_live_entries(root: str) -> Result<Vec<std.json.Value>, str> needs { SupOs, std.sys.Fs } {
+    let dir = std.path.join(root, "sessions")
+    let entries = log_list_dir(dir)?
+    let ids_raw = Vec.new<str>()
+    for entry in entries {
+        if !(entry.kind is .File) {
+            continue
+        }
+        let name = entry.name
+        if name.ends_with(".json") {
+            let id: str = name[0..name.len() - 5].clone()
+            if validate_session_id(id).is_ok() {
+                ids_raw.push(id)
+            }
+        } else if name.ends_with(".lock") {
+            let id: str = name[0..name.len() - 5].clone()
+            if validate_session_id(id).is_ok() {
+                ids_raw.push(id)
+            }
+        }
+    }
+    let ids = log_sort_unique_strs(mut ids_raw)
+    let out = Vec.new<std.json.Value>()
+    for id in ids {
+        let lock_path = life_lock_path(root, id)
+        let live = probe_lock(lock_path)
+        if !log_liveness_alive(live) {
+            continue
+        }
+        let state = if log_has_identity(root, id) { "running" } else { "starting" }
+        let o = std.json.object()
+        o.push("session", std.json.Value.Str { value: id.clone() })
+        o.push("state", std.json.Value.Str { value: state })
+        if log_liveness_pid(live) is .Some(pid) {
+            o.push("pid", std.json.Value.from_u64(pid.to_u64()))
+            let l2 = probe_lock(life_lock_path(root, id))
+            match l2 {
+                .Alive { holder } => match holder {
+                    .Some(h) => o.push("started_at", std.json.Value.from_f64(h.started_at)),
+                    .None => {}
+                },
+                .Gone => {}
+            }
+        }
+        out.push(o.finish())
+    }
+    .Ok(out)
+}
+
+priv fn log_pending_entries(root: str, now: u64) -> Result<Vec<(str, u64)>, str> needs { std.sys.Fs } {
+    let dir = log_pending_dir(root)
+    let entries = log_list_dir(dir)?
+    let out = Vec.new<(str, u64)>()
+    for entry in entries {
+        let name = entry.name
+        if !name.ends_with(".json") {
+            continue
+        }
+        let id: str = name[0..name.len() - 5].clone()
+        if validate_session_id(id).is_err() {
+            continue
+        }
+        let path = std.path.join(log_pending_dir(root), name)
+        let desc = logical_read_json(path)?
+        let d = if desc is .Some(v) { v } else { std.json.Value.Null }
+        let expires = log_pending_expires_at(d)
+        if expires > now {
+            out.push((id, expires))
+        }
+    }
+    .Ok(out)
+}
+
+pub fn logical_list(root: str) -> Result<std.json.Value, str> needs { SupOs, std.sys.Fs, std.sys.Clock } {
+    let ids = Vec.new<str>()
+    let vals = Vec.new<std.json.Value>()
+    let live = log_live_entries(root)?
+    for entry in live {
+        let sid = ba_protocol.json_str(entry.clone(), "session") ?? ""
+        log_entries_put(mut ids, mut vals, sid, entry)
+    }
+    let pending = log_pending_entries(root, now_secs())?
+    for pair in pending {
+        let id = pair.0.clone()
+        let expires = pair.1
+        let o = std.json.object()
+        o.push("session", std.json.Value.Str { value: id.clone() })
+        o.push("state", std.json.Value.Str { value: "pending" })
+        o.push("expires_at", std.json.Value.from_u64(expires))
+        log_entries_put(mut ids, mut vals, id, o.finish())
+    }
+    let inv = parking_inventory(root)?
+    for id in inv.parked {
+        let o = std.json.object()
+        o.push("session", std.json.Value.Str { value: id.clone() })
+        o.push("state", std.json.Value.Str { value: "parked" })
+        log_entries_put(mut ids, mut vals, id, o.finish())
+    }
+    let sarr = ba_protocol.json_empty_arr()
+    let sarr_mut = sarr
+    for id in ids {
+        ba_protocol.json_arr_push(mut sarr_mut, std.json.Value.Str { value: id.clone() })
+    }
+    let o = std.json.object()
+    o.push("sessions", sarr_mut)
+    let earr = ba_protocol.json_empty_arr()
+    let earr_mut = earr
+    for v in vals {
+        ba_protocol.json_arr_push(mut earr_mut, v.clone())
+    }
+    o.push("entries", earr_mut)
+    if !inv.quarantined.is_empty() {
+        let qarr = ba_protocol.json_empty_arr()
+        let qarr_mut = qarr
+        for pair in inv.quarantined {
+            let qo = std.json.object()
+            qo.push("session", std.json.Value.Str { value: pair.0.clone() })
+            qo.push("reason", std.json.Value.Str { value: pair.1.clone() })
+            ba_protocol.json_arr_push(mut qarr_mut, qo.finish())
+        }
+        o.push("quarantined", qarr_mut)
+    }
+    .Ok(o.finish())
+}
+
+pub fn logical_lock_path(root: str, id: str) -> Result<str, str> needs { SupOs } {
+    match log_validate_id(id) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let dir = std.path.join(logical_state_dir(root), "locks")
+    match log_private_dir(dir.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err("create ${dir}: ${e}") }
+    }
+    .Ok(std.path.join(dir, "${id}.lock"))
+}
+
+pub fn logical_lock(root: str, id: str) -> Result<FileLock, str> needs { SupOs, std.sys.Fs } {
+    let path = logical_lock_path(root, id)?
+    match file_lock_acquire(path.clone()) {
+        .Ok(l) => .Ok(l),
+        .Err(e) => .Err("${e} (acquiring document lock ${path})")
+    }
+}
+
+pub fn logical_running(root: str) -> Result<Vec<str>, str> needs { SupOs, std.sys.Fs } {
+    let live = log_live_entries(root)?
+    let out = Vec.new<str>()
+    for entry in live {
+        let state = ba_protocol.json_str(entry.clone(), "state") ?? ""
+        if state == "running" {
+            out.push(ba_protocol.json_str(entry, "session") ?? "")
+        }
+    }
+    .Ok(out)
+}
+
+pub fn logical_is_running(root: str, id: str) -> bool needs { SupOs, std.sys.Fs } {
+    if validate_session_id(id).is_err() {
+        return false
+    }
+    if !log_has_identity(root, id) {
+        return false
+    }
+    log_liveness_alive(probe_lock(life_lock_path(root, id)))
+}
+
+pub fn logical_expiry(root: str, id: str) -> Result<u64, str> needs { SupOs, std.sys.Fs } {
+    match log_validate_id(id) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let desc = logical_read_json(log_pending_path(root, id))?
+    if desc is .None {
+        return .Err("missing pending reset")
+    }
+    let .Some(v) = desc else { return .Err("missing pending reset") }
+    .Ok(log_pending_expires_at(v))
+}
+
+// Farm session-generation helpers (port of farm::starting / farm::rotate).
+
+priv fn log_farm_generations_dir(root: str) -> str {
+    std.path.join(logical_state_dir(root), "generations")
+}
+
+priv fn log_farm_valid_generation(bytes: [u8]) -> bool {
+    let text = try { std.text.from_utf8(bytes.to_vec())? } catch { std.Malformed { .. } => { return false } }
+    let t = std.text.trim(text)
+    let raw: str = if t.len() > 0 && t.byte(0) == '+' { t[1..].clone() } else { t.clone() }
+    if raw.len() != 32 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 32 {
+        let c = raw.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn log_farm_rotate(root: str, session: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let dir = log_farm_generations_dir(root)
+    let path = std.path.join(dir.clone(), session)
+    let st = sos_lstat(path.clone())
+    if !st.exists {
+        return .Ok(())
+    }
+    let lock_path = std.path.join(dir, "${session}.lock")
+    let guard = match file_lock_acquire(lock_path) {
+        .Ok(l) => l,
+        .Err(e) => { return .Err(e) }
+    }
+    defer { file_lock_release(move guard) }
+    match sos_unlink(path.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let _ = sync_dir(dir)
+    .Ok(())
+}
+
+pub fn logical_farm_starting(root: str, session: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let dir = log_farm_generations_dir(root)
+    if !sos_lstat(dir.clone()).exists {
+        return .Ok(())
+    }
+    let path = std.path.join(dir.clone(), session)
+    let lock_path = std.path.join(dir, "${session}.lock")
+    let guard = match file_lock_acquire(lock_path) {
+        .Ok(l) => l,
+        .Err(e) => { return .Err(e) }
+    }
+    defer { file_lock_release(move guard) }
+    let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path.clone())?) } catch { _ => .None }
+    if raw_opt is .None {
+        return .Ok(())
+    }
+    let .Some(raw) = raw_opt else { return .Ok(()) }
+    if raw.len() > 0 && raw[0] == '+' && log_farm_valid_generation(raw) {
+        let tail = Vec.new<u8>()
+        let i: u64 = 1
+        while i < raw.len() {
+            tail.push(raw[i])
+            i = i + 1
+        }
+        match write_atomic(path, tail) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+        .Ok(())
+    } else {
+        match sos_unlink(path) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+        .Ok(())
+    }
+}

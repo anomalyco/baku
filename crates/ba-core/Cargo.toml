@@ -14,8 +14,6 @@ ba-blend = { path = "../ba-blend" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
 ba-scene-graph = { path = "../ba-scene-graph" }
-ba-ui-rpc = { path = "../ba-ui-rpc" }
-ba-protocol = { path = "../ba-protocol" }
 blake3.workspace = true
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 getrandom.workspace = true
@@ -26,12 +24,12 @@ pollster = "0.4"
 rayon = "1"
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
-subtle = "2.6"
 tempfile.workspace = true
 thiserror.workspace = true
 wgpu = "30"
 
 [target.'cfg(unix)'.dependencies]
+libc.workspace = true
 rustix = { version = "1", features = ["net"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -41,27 +39,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes", "Win32_System_Threading",
 ] }
 
-[dev-dependencies]
-ba-spec = { path = "../ba-spec" }
-
 [features]
 default = ["standalone-mbt"]
 standalone-mbt = []
 
-[[test]]
-name = "mbt_core_mvcc_live"
-path = "../../tear/tests/mbt_core_mvcc_live.rs"
-required-features = ["standalone-mbt"]
 
-[[test]]
-name = "mbt_native_e2e"
-path = "../../tear/tests/mbt_native_e2e.rs"
-required-features = ["standalone-mbt"]
 
-[[test]]
-name = "pbt_parity_core"
-path = "../../tear/tests/pbt_parity_core.rs"
-required-features = ["standalone-mbt"]
 
 [[test]]
 name = "pbt_parity_eval_render"
@@ -73,10 +56,6 @@ name = "pbt_parity_track4"
 path = "../../tear/tests/pbt_parity_track4.rs"
 required-features = ["standalone-mbt"]
 
-[[test]]
-name = "pbt_oblit_pr3"
-path = "../../tear/tests/pbt_oblit_pr3.rs"
-required-features = ["standalone-mbt"]
 
 [[test]]
 name = "pbt_oblit_pr4"

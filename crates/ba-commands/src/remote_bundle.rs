@@ -4,9 +4,9 @@
 //! asset references from the script and its args, transitive `.blend` external
 //! dependencies, and required extension metadata into a streaming bundle.
 
-use ba_protocol::farm::ext::{ExtRequirement, ExtRunSpec};
-use ba_protocol::farm::remote_run::{EntryMode, RemoteRunSpec, write_input_bundle};
-use ba_protocol::{CommandError, ErrorCode};
+use crate::farm_abi::ext::{ExtRequirement, ExtRunSpec};
+use crate::farm_abi::remote_run::{EntryMode, RemoteRunSpec, write_input_bundle};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -41,7 +41,7 @@ impl Collector {
     }
 
     fn add(&mut self, rel: String, source: PathBuf) -> Result<String, CommandError> {
-        if !ba_protocol::farm::linked::portable(&rel) {
+        if !crate::farm_abi::linked::portable(&rel) {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
                 format!("Non-portable remote bundle path '{rel}'"),
@@ -1294,7 +1294,7 @@ pub fn run(s: baku.Scene) {
     #[cfg(unix)]
     #[test]
     fn dereferences_relative_in_root_symlinks_and_rejects_escaping_symlinks() {
-        use ba_protocol::farm::remote_run::unpack_input_bundle;
+        use crate::farm_abi::remote_run::unpack_input_bundle;
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();

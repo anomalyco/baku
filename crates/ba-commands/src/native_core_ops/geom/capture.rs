@@ -16,7 +16,7 @@ use ba_blend::strands::{PointAttrValues, read_pointcloud_data};
 use ba_blend::{Blend, Value};
 use ba_core::dom::eval::{EvaluatedMesh, evaluated_mesh_named, evaluated_meshes};
 use ba_core::dom::{NativeEngine, ShimError};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use ba_scene_graph::{Affine, Entity, Snapshot};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1197,7 +1197,7 @@ mod tests {
     use super::super::math::{distance, mat_mul};
     use super::*;
     use crate::native_core_ops::testkit::Harness;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
     use serde_json::json;
 
     #[test]

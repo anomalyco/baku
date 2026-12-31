@@ -1,0 +1,23 @@
+Package {
+    name: "ba_remote_edit"
+    version: "0.7.5"
+    caps: [.Fs, .Clock, .Env, .Random, .Scheduler]
+    test_caps: [.Fs, .Clock, .Env, .Random, .Scheduler]
+    deps: [
+        Dep { name: "ba_protocol", caps: [.Env, .Fs, .Clock] }
+        Dep { name: "ba_ui_rpc" }
+        Dep { name: "ba_bridge", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["ba_eng_*"]
+        linux: Link { libs: ["ba_ffi"] }
+        macos: Link {
+            libs: ["ba_ffi"]
+            ld_flags: [
+                "-Wl,-rpath,@executable_path/../lib"
+                "-Wl,-rpath,@loader_path/../lib"
+            ]
+        }
+        windows: Link { libs: ["ba_ffi.dll"] }
+    }
+}

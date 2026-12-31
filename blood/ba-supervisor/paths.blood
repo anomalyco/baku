@@ -1,0 +1,206 @@
+namespace ba_supervisor
+
+pub const SESSION_ID_MAX_LEN: u64 = 64u64
+pub const MAX_SOCKET_PATH_BYTES: u64 = 100u64
+
+pub fn max_socket_path_bytes() -> u64 needs { SupOs } {
+    if sos_is_windows() { 107u64 } else { MAX_SOCKET_PATH_BYTES }
+}
+
+pub fn validate_session_id(id: str) -> Result<(), str> {
+    let raw = std.bytes.of_str(id)
+    if raw.len() == 0u64 || raw.len() > SESSION_ID_MAX_LEN {
+        let e = SupError.invalid_session_id(id)
+        return .Err(e.format())
+    }
+    let first = raw[0]
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') ||
+        (first >= '0' && first <= '9')
+    let all_ok = true
+    for b in raw {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { all_ok = false }
+    }
+    if first_ok && all_ok {
+        return .Ok(())
+    }
+    let e = SupError.invalid_session_id(id.clone())
+    .Err(e.format())
+}
+
+priv fn paths_cwd() -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+}
+
+pub fn resolve_runtime_root(override_path: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    match override_path {
+        .Some(p) => ba_protocol.absolutize(p, paths_cwd())
+        .None => ba_protocol.runtime_dir()
+    }
+}
+
+pub fn sessions_dir(root: str) -> str {
+    std.path.join(root, "sessions")
+}
+pub fn sockets_dir(root: str) -> str {
+    std.path.join(root, "sockets")
+}
+pub fn logs_dir(root: str) -> str {
+    std.path.join(root, "logs")
+}
+pub fn locks_dir(root: str) -> str {
+    std.path.join(root, "locks")
+}
+pub fn receipts_dir(root: str) -> str {
+    std.path.join(root, "receipts")
+}
+pub fn session_record_path(root: str, id: str) -> str {
+    std.path.join(sessions_dir(root), "${id}.json")
+}
+pub fn life_lock_path(root: str, id: str) -> str {
+    std.path.join(sessions_dir(root), "${id}.lock")
+}
+pub fn adopted_path(root: str, id: str) -> str {
+    std.path.join(sessions_dir(root), "${id}.adopted")
+}
+pub fn session_log_path(root: str, id: str) -> str {
+    std.path.join(logs_dir(root), "${id}.log")
+}
+pub fn session_diag_path(root: str, id: str) -> str {
+    std.path.join(logs_dir(root), "${id}.diag.json")
+}
+pub fn session_exit_path(root: str, id: str) -> str {
+    std.path.join(logs_dir(root), "${id}.exit.json")
+}
+pub fn session_lock_path(root: str, id: str) -> str {
+    std.path.join(locks_dir(root), "${id}.lock")
+}
+
+pub fn ensure_private_dir(path: str) -> Result<(), str> needs { SupOs } {
+    let st = sos_lstat(path.clone())
+    if st.exists {
+        if !st.is_dir || st.is_symlink {
+            return .Err("${path} exists but is not a directory")
+        }
+    } else {
+        match sos_mkdir_0700(path.clone()) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    let st2 = sos_lstat(path.clone())
+    if !st2.exists || !st2.is_dir || st2.is_symlink {
+        return .Err("${path} exists but is not a directory")
+    }
+    if !sos_is_windows() && st2.uid != sos_geteuid() {
+        return .Err("${path} belongs to another user")
+    }
+    if !sos_is_windows() && (st2.mode & 0o777u32) != 0o700u32 {
+        sos_chmod(path.clone(), 0o700u32)?
+    }
+    .Ok(())
+}
+
+pub fn ensure_runtime_dirs(root: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    match sos_mkdir_0700(root.clone()) {
+        .Err(e) => { return .Err("create runtime directory ${root}: ${e}") }
+        .Ok(_) => {}
+    }
+    let dirs = [sessions_dir(root.clone()), sockets_dir(root.clone()),
+        logs_dir(root.clone()), locks_dir(root.clone())]
+    for d in dirs {
+        match sos_mkdir_0700(d.clone()) {
+            .Err(e) => { return .Err("create runtime directory ${d}: ${e}") }
+            .Ok(_) => {}
+        }
+    }
+    .Ok(())
+}
+
+priv fn paths_hex16(v: u64) -> str {
+    let hex = b"0123456789abcdef"
+    let out = Vec.with_capacity<u8>(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push(hex[((v >> shift) & 15u64)])
+        i = i + 1u64
+    }
+    std.Vec.into_str_lossy(out)
+}
+
+pub fn socket_path_for(root: str, id: str) -> str needs { SupOs } {
+    let candidate = std.path.join(sockets_dir(root.clone()), "${id}.sock")
+    let limit = max_socket_path_bytes()
+    if std.bytes.of_str(candidate.clone()).len() <= limit {
+        return candidate
+    }
+    let key = Vec.with_capacity<u8>(root.len() + id.len() + 1u64)
+    key.push_bytes(std.bytes.of_str(root.clone()))
+    key.push(0u8)
+    key.push_bytes(std.bytes.of_str(id.clone()))
+    let hash = ba_protocol.fnv1a64(key)
+    std.path.join(std.path.join(root, "s"), "${paths_hex16(hash)}.sock")
+}
+
+pub fn check_socket_path(sock: str, root: str) -> Result<(), (str, str)> needs { SupOs } {
+    let limit = max_socket_path_bytes()
+    if std.bytes.of_str(sock.clone()).len() > limit {
+        let msg = ba_protocol.socket_path_too_long(sock, limit, root)
+        let hint = ba_protocol.runtime_dir_hint(sos_is_windows())
+        return .Err((msg, hint))
+    }
+    .Ok(())
+}
+
+pub fn default_gpu_slot_prefix(root: str) -> str {
+    std.path.join(root, "gpu-slot")
+}
+
+pub fn gpu_slot_prefix(cfg: ba_protocol.BaConfig, root: str) -> str needs { std.sys.Env } {
+    match cfg.gpu_slot_prefix {
+        .Some(p) => ba_protocol.expand_home(p)
+        .None => std.path.join(root, "gpu-slot")
+    }
+}
+
+pub fn display_path(p: str) -> str needs { SupOs } {
+    if sos_is_windows() {
+        if std.text.starts_with(p, "\\\\?\\UNC\\") {
+            return "\\\\${p[8..].clone()}"
+        }
+        if std.text.starts_with(p, "\\\\?\\") {
+            return p[4..].clone()
+        }
+    }
+    p.clone()
+}
+
+pub fn runtime_fs_network(root: str) -> Option<str> needs { SupOs } {
+    let name = sos_fs_network_name(root)
+    if name.len() == 0u64 {
+        return .None
+    }
+    .Some(name)
+}
+
+pub fn runtime_dir_error(op: str, path: str, err: str) -> str {
+    "${op} ${path}: ${err}"
+}
+
+pub fn tail_file(path: str, from: u64, limit: u64) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
+        return ""
+    } }
+    let len = raw.len()
+    let clamped_from = if from > len { len } else { from }
+    let start = if len > limit { len - limit } else { 0u64 }
+    if start < clamped_from { start = clamped_from }
+    if start >= len {
+        return ""
+    }
+    let slice = Vec.with_capacity<u8>(len - start)
+    slice.push_bytes(raw[start..len])
+    std.text.trim(std.text.from_utf8_lossy(slice))
+}

@@ -27,7 +27,7 @@ fn diag_encode_payload(
     BinWriter.into_vec(move w)
 }
 
-/// Write the daemon diagnostics record via `RT_WRITE_DIAG`.
+/// Write the daemon diagnostics record via `ba_supervisor.write_diag`.
 pub fn diag_write(
     runtime_root: str,
     session_id: str,
@@ -35,15 +35,14 @@ pub fn diag_write(
     last_rss: u64,
     peak_rss: u64,
     clean_exit: bool,
-) needs { ba_bridge.Bridge } {
-    let payload = diag_encode_payload(runtime_root, session_id, pid, last_rss, peak_rss, clean_exit)
-    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_WRITE_DIAG, payload)
+) needs { ba_supervisor.SupOs, std.sys.Fs } {
+    let _ = ba_supervisor.write_diag(runtime_root, session_id, pid, last_rss, peak_rss, clean_exit)
 }
 
 /// Background RSS heartbeat thread (`THREAD_DIAG`).
 /// Polls `ctx.diag_stop` every 100 ms; every 10th tick (1 s), samples RSS,
 /// updates `ctx.peak_rss`, and writes a non-clean-exit diagnostics record.
-pub fn diag_heartbeat_thread() needs { Os, ba_bridge.Bridge, std.sys.Clock, std.sys.Process } {
+pub fn diag_heartbeat_thread() needs { Os, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let ctx = ctx_load()
     let meta = ctx_get_meta(ctx)
     let pid = os_getpid()

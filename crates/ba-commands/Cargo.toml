@@ -12,14 +12,6 @@ path = "tests/integration.rs"
 [[example]]
 name = "gltf_upstream"
 
-[[test]]
-name = "pbt_oblit_pr5a"
-path = "../../tear/tests/pbt_oblit_pr5a.rs"
-
-[[test]]
-name = "pbt_oblit_pr5b"
-path = "../../tear/tests/pbt_oblit_pr5b.rs"
-
 [dependencies]
 ba-edit = { path = "../ba-edit" }
 exr.workspace = true
@@ -44,10 +36,7 @@ ba-scene-graph = { path = "../ba-scene-graph" }
 sha2.workspace = true
 anyhow.workspace = true
 ba-ext = { path = "../ba-ext" }
-ba-protocol = { path = "../ba-protocol" }
-ba-spec = { path = "../ba-spec" }
 ba-imaging = { path = "../ba-imaging" }
-ba-supervisor = { path = "../ba-supervisor" }
 blake3 = "1"
 base64 = { workspace = true }
 serde = { workspace = true }
@@ -65,13 +54,13 @@ ruzstd = "0.9.1"
 meshopt-pure = "1.3.0"
 draco-gltf = { version = "=0.11.1", default-features = false, features = ["draco-encode"] }
 [features]
-farm = ["ba-protocol/farm", "ba-supervisor/farm"]
+farm = []
 # Failure injection for this crate's own tests (crate::file_rollback); never in a release build.
 test-hooks = []
 
 [target.'cfg(windows)'.dependencies]
 # GetFileInformationByHandle: a file's identity and link count (crate::file_rollback).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_IO", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
 wgpu = "30"
@@ -79,7 +68,6 @@ ba-frames = { path = "../ba-frames", features = ["test-hooks"] }
 tempfile.workspace = true
 ba-commands = { path = ".", features = ["test-hooks"] }
 flate2 = "1"
-ba-mcp = { path = "../ba-mcp" }
 image = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]

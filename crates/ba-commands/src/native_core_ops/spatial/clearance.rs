@@ -11,7 +11,7 @@ use crate::native_core_ops::geom::{Surface, V3, author, capture};
 use crate::native_core_ops::support::{invalid_state, str_param, validation};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_core::dom::{Kind, NativeEngine, ShimError};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use instances::{Instances, Linking, Named};
 use rayon::prelude::*;
 use serde_json::{Value, json};

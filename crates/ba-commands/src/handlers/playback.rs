@@ -5,7 +5,7 @@ use super::{jobs, watch};
 use ba_anim::rig::Rig as AnimRig;
 use ba_blend::{Value as BlendValue, scene::ObjectType};
 use ba_core::dom::{Handle, Kind, NativeEngine};
-use ba_protocol::watch::{
+use ba_core::engine_abi::watch::{
     TOTAL,
     playback::{Layout, Range, SCHEMA},
 };

@@ -32,7 +32,6 @@ ba-ext = { path = "../ba-ext" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-snow-gpu = { path = "../ba-snow-gpu" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
-ba-protocol = { path = "../ba-protocol", features = ["farm"] }
 ba-scene-graph = { path = "../ba-scene-graph" }
 anyhow.workspace = true
 blake3.workspace = true

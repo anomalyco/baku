@@ -1,0 +1,11 @@
+namespace ba_supervisor
+
+pub fn cpu_identity() -> Result<std.json.Value, str> needs { SupOs } {
+    let rc = SupOs.cpu_info()
+    let raw = sos_tls_str()
+    if rc != 0i32 {
+        return .Err(raw)
+    }
+    let v = try { std.json.Value.parse(raw)? } catch { _ => { return .Err("parse CPU identity: invalid json") } }
+    .Ok(v)
+}

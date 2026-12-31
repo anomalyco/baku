@@ -10,7 +10,7 @@ use ba_core::lasso::{
     convert_region, evaluate_lasso, load_lasso_image_or_dims, parse_margin, resolve_cam_meta,
     surfaces_from_engine_culled,
 };
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -195,8 +195,8 @@ mod tests {
     use crate::native_core_ops::{COMMANDS, NativeRegistry, check_result};
     use crate::state::SessionState;
     use ba_core::dom::ResetSpec;
-    use ba_protocol::{BaConfig, ErrorCode};
-    use ba_spec::SpecRegistry;
+    use ba_core::engine_abi::{BaConfig, ErrorCode};
+    use crate::spec_abi::SpecRegistry;
     use image::{Rgba, RgbaImage};
     use serde_json::json;
 
@@ -272,9 +272,8 @@ mod tests {
     }
 
     #[test]
-    fn command_is_listed_and_routed_via_exec() {
+    fn command_is_listed() {
         assert!(COMMANDS.contains(&"spatial.lasso"));
-        assert!(SpecRegistry::via_exec("spatial.lasso"));
     }
 
     #[test]

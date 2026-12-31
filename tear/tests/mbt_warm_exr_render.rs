@@ -1809,10 +1809,10 @@ fn cycles_optix_denoiser_on_cpu_reports_oidn_fallback() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut engine = ba_commands::NativeEngine::new().expect("NativeEngine::new");
     let handlers = ba_commands::HandlerRegistry::new();
-    let specs = ba_spec::SpecRegistry::load_all();
+    let specs = ba_commands::spec_abi::SpecRegistry::load_all();
     let mut state = ba_commands::SessionState::new("oidn-fallback");
-    let mut config = ba_protocol::BaConfig {
-        gpu: ba_protocol::GpuMode::Off,
+    let mut config = ba_core::engine_abi::BaConfig {
+        gpu: ba_core::engine_abi::GpuMode::Off,
         cycles_device: "CPU".into(),
         ..Default::default()
     };
@@ -1820,7 +1820,7 @@ fn cycles_optix_denoiser_on_cpu_reports_oidn_fallback() {
                     params: Value,
                     engine: &mut ba_commands::NativeEngine,
                     state: &mut ba_commands::SessionState,
-                    config: &mut ba_protocol::BaConfig| {
+                    config: &mut ba_core::engine_abi::BaConfig| {
         handlers
             .dispatch(cmd, &params, engine, state, config, &specs)
             .unwrap_or_else(|e| panic!("{cmd}: {e:?}"))

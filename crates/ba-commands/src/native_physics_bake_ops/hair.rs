@@ -4,7 +4,7 @@
 
 use super::{NativeContext, invalid, scene, state};
 use ba_hair_gpu::{Guide, POINTS, PointCache, Pose, SEGMENTS, Settings, Solver};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use glam::Mat4;
 use serde::Deserialize;
 use serde_json::{Value, json};

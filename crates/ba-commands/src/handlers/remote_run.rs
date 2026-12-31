@@ -5,11 +5,11 @@ use crate::CommandContext;
 use crate::handlers::render::{
     self, farm, persist_live_sim_sources, rna_bool, rna_f64, rna_i32, rna_str,
 };
-use ba_protocol::farm::remote_run::{
+use crate::farm_abi::remote_run::{
     EntryMode, RemoteRunSpec, RemoteRunStage, RemoteSceneMeta,
 };
-use ba_protocol::farm::Device;
-use ba_protocol::{CommandError, ErrorCode};
+use crate::farm_abi::Device;
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -31,7 +31,7 @@ pub struct RemoteRunDone {
 }
 
 fn reset_worker_session(ctx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    let defaults = ba_spec::ResetSpec::default();
+    let defaults = crate::spec_abi::ResetSpec::default();
     ctx.engine
         .file_reset(
             defaults.width,
@@ -388,13 +388,13 @@ fn pack_remote_scene_inner(
         .with_details(json!({"reason": "scene_unavailable"})));
     };
 
-    let unlinked_len = match ba_protocol::farm::linked::Index::parse(&bundle.bytes) {
+    let unlinked_len = match crate::farm_abi::linked::Index::parse(&bundle.bytes) {
         Ok(Some(index)) => index.scene_len.min(bundle.bytes.len()),
         Ok(None) | Err(_) => bundle.bytes.len(),
     };
     let blend_bytes = bundle.blend().len() as u64;
     let has_sim_index = matches!(
-        ba_protocol::farm::sim_bundle::SimIndex::parse_from_scene(&bundle.bytes[..unlinked_len]),
+        crate::farm_abi::sim_bundle::SimIndex::parse_from_scene(&bundle.bytes[..unlinked_len]),
         Ok(Some((index, _))) if !index.is_empty()
     );
     let has_sim_bundle = bundle.external() || has_sim_index;

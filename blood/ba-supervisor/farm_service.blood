@@ -1,0 +1,967 @@
+namespace ba_supervisor
+
+// Opt-in per-user supervision for a persistent farm role: systemd user unit
+// on Linux, launchd agent on macOS and Task Scheduler XML on Windows.
+// Port of crates/ba-supervisor/src/farm/service.rs.
+
+pub const FARM_EXIT_STOPPED: i32 = 0i32
+pub const FARM_EXIT_REPLACE: i32 = 75i32
+
+priv const fsvc_UNIT_STEM: str = "baku-farm"
+priv const fsvc_LAUNCHD_LABEL: str = "dev.baku.farm"
+priv const fsvc_WINDOWS_TASK_NAME: str = "Baku Farm"
+
+priv const fsvc_ROOT_OVERRIDES: [str; 8] = [
+    "BAKU_RUNTIME_DIR",
+    "BAKU_STATE_DIR",
+    "BAKU_CONFIG",
+    "BAKU_CACHE_DIR",
+    "BAKU_GPU_SLOT_PREFIX",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+]
+priv const fsvc_ENV_TOKEN: str = "BAKU_TOKEN"
+
+priv enum FsvcRole { Home, Worker }
+priv enum FsvcKind { Systemd, Launchd, WindowsTask }
+
+priv fn fsvc_has_control(s: str) -> bool {
+    for c in std.text.chars(s) {
+        if c < 0x20u32 || (c >= 0x7fu32 && c <= 0x9fu32) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fsvc_debug_str(s: str) -> str {
+    let out = "\""
+    let started: bool = false
+    for c in std.text.chars(s) {
+        if c == 92u32 { out.push("\\\\") }
+        else if c == 34u32 { out.push("\\\"") }
+        else if c == 10u32 { out.push("\\n") }
+        else if c == 13u32 { out.push("\\r") }
+        else if c == 9u32 { out.push("\\t") }
+        else if c == 0u32 { out.push("\\0") }
+        else if c < 0x20u32 || (c >= 0x7fu32 && c <= 0x9fu32) {
+            let digits = "0123456789abcdef"
+            out.push("\\u{")
+            let hi: u32 = (c >> 12u32) & 15u32
+            let d3: u32 = (c >> 8u32) & 15u32
+            let d2: u32 = (c >> 4u32) & 15u32
+            let d1: u32 = c & 15u32
+            let i1: u64 = hi.to_u64()
+            let i2: u64 = d3.to_u64()
+            let i3: u64 = d2.to_u64()
+            let i4: u64 = d1.to_u64()
+            out.push(digits[i1..i1 + 1u64].clone())
+            out.push(digits[i2..i2 + 1u64].clone())
+            out.push(digits[i3..i3 + 1u64].clone())
+            out.push(digits[i4..i4 + 1u64].clone())
+            out.push("}")
+        } else {
+            out.push_char(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn fsvc_role_parse(raw: str) -> Result<FsvcRole, str> {
+    if raw == "home" {
+        return .Ok(.Home)
+    }
+    if raw == "worker" {
+        return .Ok(.Worker)
+    }
+    .Err("unknown farm role ${fsvc_debug_str(raw)}: the role must be exactly \"home\" or \"worker\"")
+}
+
+priv fn fsvc_role_as_str(role: FsvcRole) -> str {
+    match role {
+        .Home => "home",
+        .Worker => "worker"
+    }
+}
+
+priv fn fsvc_role_title(role: FsvcRole) -> str {
+    match role {
+        .Home => "Home",
+        .Worker => "Worker"
+    }
+}
+
+priv fn fsvc_role_flag(role: FsvcRole) -> str {
+    match role {
+        .Home => "--farm-home",
+        .Worker => "--farm-worker"
+    }
+}
+
+priv fn fsvc_current_kind() -> FsvcKind {
+    if std.os.macos() {
+        return .Launchd
+    }
+    if std.os.windows() {
+        return .WindowsTask
+    }
+    .Systemd
+}
+
+priv fn fsvc_is_windows_os() -> bool {
+    std.os.windows()
+}
+
+priv fn fsvc_cleared_env() -> Vec<str> {
+    let out = Vec.with_capacity<str>(9u64)
+    for name in fsvc_ROOT_OVERRIDES {
+        out.push(name.clone())
+    }
+    out.push(fsvc_ENV_TOKEN.clone())
+    out
+}
+
+priv fn fsvc_join3(a: str, b: str, c: str) -> str {
+    std.path.join(std.path.join(a, b), c)
+}
+
+priv fn fsvc_definition_dir(home: str, kind: FsvcKind) -> str needs { std.sys.Env, std.sys.Fs } {
+    match kind {
+        .Systemd => std.path.join(std.path.join(std.path.join(home, ".config"), "systemd"), "user"),
+        .Launchd => std.path.join(std.path.join(home, "Library"), "LaunchAgents"),
+        .WindowsTask => std.path.join(ba_protocol.config_dir(), "service")
+    }
+}
+
+priv fn fsvc_definition_name(kind: FsvcKind, role: FsvcRole) -> str {
+    match kind {
+        .Systemd => "${fsvc_UNIT_STEM}-${fsvc_role_as_str(role)}.service",
+        .Launchd => "${fsvc_LAUNCHD_LABEL}.${fsvc_role_as_str(role)}.plist",
+        .WindowsTask => "${fsvc_UNIT_STEM}-${fsvc_role_as_str(role)}.task.xml"
+    }
+}
+
+priv fn fsvc_windows_task_name(role: FsvcRole) -> str {
+    "${fsvc_WINDOWS_TASK_NAME} ${fsvc_role_title(role)}"
+}
+
+priv fn fsvc_context(action: str, path: str, err: str) -> str {
+    "cannot ${action} ${path}: ${err}"
+}
+
+priv fn fsvc_is_network_path(path: str) -> bool needs { SupOs } {
+    if std.os.windows() {
+        let raw = std.bytes.of_str(path)
+        let pref = std.path.parse_win_prefix(raw)
+        if pref.kind is .Unc || pref.kind is .VerbatimUnc {
+            return true
+        }
+        return false
+    }
+    runtime_fs_network(path).is_some()
+}
+
+priv fn fsvc_nonempty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        if v.len() > 0u64 {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn fsvc_check_service_environment() -> Result<(), str> needs { std.sys.Env } {
+    for name in fsvc_ROOT_OVERRIDES {
+        if std.sys.Env.var(name.clone()) is .Some(value) {
+            if value.len() > 0u64 {
+                return .Err("cannot install a Baku farm service while ${name} is set: the service starts with the account's default folders, not this shell's. Unset ${name} and run the command again from the account that runs local Baku.")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn fsvc_temp_contains(home: str, temp: str) -> bool {
+    let base = temp.clone()
+    while base.len() > 1u64 && (base.byte(base.len() - 1u64) == 47u8 || base.byte(base.len() - 1u64) == 92u8) {
+        base = base[0u64..base.len() - 1u64].clone()
+    }
+    if home == base {
+        return true
+    }
+    if home.len() <= base.len() {
+        return false
+    }
+    if !home.starts_with(base) {
+        return false
+    }
+    let sep = home.byte(base.len())
+    sep == 47u8 || sep == 92u8
+}
+
+priv fn fsvc_user_home() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, SupOs } {
+    let home = match ba_protocol.home_dir() {
+        .Some(v) => v,
+        .None => { return .Err("cannot locate the current account's home folder; a per-user Baku farm service needs one. Run the command from the account that runs local Baku.") }
+    }
+    if !ba_protocol.is_absolute_path(home.clone()) {
+        return .Err("the current account's home folder ${home} is not absolute; a per-user service needs an absolute home folder")
+    }
+    let has_parent = std.path.parent_view(home.clone()) is .Some(_)
+    if !has_parent {
+        return .Err("the current account's home folder ${home} is the filesystem root; a per-user farm service needs a real home folder")
+    }
+    let temp = ba_protocol.temp_dir()
+    if fsvc_temp_contains(home.clone(), temp.clone()) {
+        return .Err("the current account's home folder ${home} is inside the temporary folder ${temp}; a persistent service needs a durable local home folder")
+    }
+    .Ok(home)
+}
+
+priv fn fsvc_check_install_home(home: str) -> Result<(), str> needs { std.sys.Fs, SupOs } {
+    let got: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(home.clone())
+    let meta = match got {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(fsvc_context("inspect the home folder", home, "${e}")) }
+    }
+    if !(meta.kind is .Dir) {
+        return .Err("the home folder ${home} is not a folder")
+    }
+    if fsvc_is_network_path(home.clone()) {
+        return .Err("the home folder ${home} is on a network or remote filesystem; farm state and its service definition must be on local storage")
+    }
+    .Ok(())
+}
+
+priv fn fsvc_require_default(name: str, actual: str, expected: str) -> Result<(), str> {
+    if actual == expected {
+        return .Ok(())
+    }
+    .Err("cannot install a Baku farm service: the ${name} folder resolves to ${actual} instead of the default ${expected}. A background service must use the account's default persistent folders; unset path overrides and run the command from the normal account environment.")
+}
+
+priv fn fsvc_windows_base(name: str) -> Result<str, str> needs { std.sys.Env } {
+    let raw = match fsvc_nonempty_env(name.clone()) {
+        .Some(v) => v,
+        .None => { return .Err("cannot install a Baku farm service: ${name} is not set, so the default per-user folder cannot be resolved. Run the command from a normal Windows login.") }
+    }
+    if !ba_protocol.is_absolute_path(raw.clone()) {
+        return .Err("cannot install a Baku farm service: ${name} is ${raw}, not an absolute folder")
+    }
+    .Ok(raw)
+}
+
+priv fn fsvc_check_default_roots(home: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, SupOs } {
+    fsvc_require_default("runtime", ba_protocol.runtime_dir(), std.path.join(home.clone(), ".baku"))?
+    if !std.os.windows() {
+        let cfg = std.path.join(std.path.join(home.clone(), ".config"), "baku")
+        fsvc_require_default("config", ba_protocol.config_dir(), cfg)?
+        let st = std.path.join(std.path.join(std.path.join(home.clone(), ".local"), "state"), "baku")
+        fsvc_require_default("state", ba_protocol.state_dir(), st)?
+        return .Ok(())
+    }
+    let appdata = fsvc_windows_base("APPDATA")?
+    let local_appdata = fsvc_windows_base("LOCALAPPDATA")?
+    fsvc_require_default("config", ba_protocol.config_dir(), std.path.join(appdata, "baku"))?
+    fsvc_require_default("state", ba_protocol.state_dir(), std.path.join(local_appdata, "baku"))?
+    .Ok(())
+}
+
+priv fn fsvc_windows_account() -> Result<str, str> needs { std.sys.Env, SupOs } {
+    let username = match fsvc_nonempty_env("USERNAME") {
+        .Some(v) => v,
+        .None => { return .Err("cannot install a Baku farm Windows task: USERNAME is not set. Run the command from the Windows account that runs local Baku.") }
+    }
+    let domain: Option<str> = match fsvc_nonempty_env("USERDOMAIN") {
+        .Some(v) => .Some(v),
+        .None => fsvc_nonempty_env("COMPUTERNAME")
+    }
+    let account = match domain {
+        .Some(d) => "${d}\\${username}",
+        .None => username
+    }
+    if fsvc_has_control(account.clone()) {
+        return .Err("the current Windows account name ${fsvc_debug_str(account)} contains a control character; a task definition cannot represent it")
+    }
+    .Ok(account)
+}
+
+priv fn fsvc_path_text(path: str) -> Result<str, str> {
+    if fsvc_has_control(path.clone()) {
+        return .Err("the daemon executable path ${path} contains a control character; move ba-daemon to a plain local folder")
+    }
+    .Ok(path.clone())
+}
+
+priv fn fsvc_bytes_prefix(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn fsvc_check_unix_binary(path: str, canonical: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let st = sos_stat(canonical.clone())
+    let mode = st.mode
+    let euid = sos_geteuid()
+    if st.uid != euid && st.uid != 0u32 {
+        return .Err("the daemon executable ${canonical} belongs to another user; install a ba-daemon owned by you or root")
+    }
+    if (mode & 0o022u32) != 0u32 {
+        return .Err("the daemon executable ${canonical} is writable by group or others; install it in a private folder such as ~/.local/bin")
+    }
+    if (mode & 0o6000u32) != 0u32 {
+        return .Err("the daemon executable ${canonical} is set-user-ID or set-group-ID; a farm service must not elevate privileges")
+    }
+    let parent = match std.path.parent_view(canonical.clone()) {
+        .Some(v) => v.to_owned(),
+        .None => { return .Err("the daemon executable ${canonical} has no parent folder") }
+    }
+    let pgot: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(parent.clone())
+    match pgot {
+        .Ok(pmeta) => {
+            if !(pmeta.kind is .Dir) {
+                return .Err("the daemon executable's parent ${parent} is not a folder")
+            }
+        }
+        .Err(e) => { return .Err(fsvc_context("inspect the daemon folder", parent, "${e}")) }
+    }
+    let pst = sos_stat(parent.clone())
+    if (pst.mode & 0o022u32) != 0u32 {
+        return .Err("the daemon folder ${parent} is writable by group or others; install ba-daemon in a private folder such as ~/.local/bin")
+    }
+    let raw = std.bytes.of_str(canonical.clone())
+    let hi: u64 = 0u64
+    while hi < raw.len() {
+        if raw[hi] == 0u8 {
+            return .Err("the daemon executable path ${canonical} contains a NUL byte")
+        }
+        hi = hi + 1u64
+    }
+    let can_exec: bool = if euid == 0u32 {
+        (mode & 0o111u32) != 0u32
+    } else if st.uid == euid {
+        (mode & 0o100u32) != 0u32
+    } else {
+        (mode & 0o111u32) != 0u32
+    }
+    if !can_exec {
+        return .Err("the daemon executable ${canonical} is not executable by the current account")
+    }
+    .Ok(())
+}
+
+priv fn fsvc_trusted_exe(raw: str) -> Result<str, str> needs { SupOs, std.sys.Fs, std.sys.Env } {
+    if raw.len() == 0u64 {
+        return .Err("the daemon executable path is empty; pass the absolute path to the installed ba-daemon")
+    }
+    if !ba_protocol.is_absolute_path(raw.clone()) {
+        return .Err("the daemon executable ${raw} is not absolute; pass the absolute path to the installed ba-daemon (for example ~/.local/bin/ba-daemon expanded)")
+    }
+    if fsvc_has_control(raw.clone()) {
+        return .Err("the daemon executable path ${raw} contains a control character; move ba-daemon to a plain local folder")
+    }
+    let resolved: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(raw.clone())
+    let canonical = match resolved {
+        .Ok(v) => v,
+        .Err(e) => { return .Err("cannot use the daemon executable ${raw}: ${e}. Pass the absolute path to the installed ba-daemon.") }
+    }
+    let canonical: str = if std.os.windows() { display_path(canonical) } else { canonical }
+    let mgot: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(canonical.clone())
+    match mgot {
+        .Ok(meta) => {
+            if !(meta.kind is .File) {
+                return .Err("the daemon executable ${canonical} is not a regular file")
+            }
+        }
+        .Err(e) => { return .Err(fsvc_context("inspect the daemon executable", canonical, "${e}")) }
+    }
+    let op = std.path.OsPath.from_str(canonical.clone())
+    let stem_bytes = match op.file_stem() {
+        .Some(b) => b.to_vec(),
+        .None => Vec.new<u8>()
+    }
+    let want = std.bytes.of_str("ba-daemon")
+    let same = stem_bytes.len() == want.len()
+    if same {
+        let si: u64 = 0u64
+        while si < stem_bytes.len() {
+            if stem_bytes[si] != want[si] {
+                same = false
+                break
+            }
+            si = si + 1u64
+        }
+    }
+    if !same {
+        return .Err("the daemon executable ${canonical} is not named ba-daemon; install the ba-daemon binary and pass that path")
+    }
+    let parent = match std.path.parent_view(canonical.clone()) {
+        .Some(v) => v.to_owned(),
+        .None => { return .Err("the daemon executable ${canonical} has no parent folder") }
+    }
+    if fsvc_is_network_path(parent) {
+        return .Err("the daemon executable ${canonical} is on a network or remote filesystem; install ba-daemon on local storage")
+    }
+    if !std.os.windows() {
+        fsvc_check_unix_binary("daemon", canonical.clone())?
+    }
+    if fsvc_has_control(canonical.clone()) {
+        return .Err("the daemon executable path ${canonical} contains a control character; move ba-daemon to a plain local folder")
+    }
+    .Ok(canonical)
+}
+
+priv fn fsvc_systemd_quote(value: str) -> Result<str, str> {
+    if value.len() == 0u64 {
+        return .Err("the systemd ExecStart path is empty; pass the absolute ba-daemon path")
+    }
+    if fsvc_has_control(value.clone()) {
+        return .Err("the systemd ExecStart path contains a control character")
+    }
+    let quoted = "\""
+    for c in std.text.chars(value) {
+        if c == 92u32 { quoted.push("\\\\") }
+        else if c == 34u32 { quoted.push("\\\"") }
+        else if c == 37u32 { quoted.push("%%") }
+        else if c == 36u32 { quoted.push("$$$$") }
+        else { quoted.push_char(c) }
+    }
+    quoted.push("\"")
+    .Ok(quoted)
+}
+
+priv fn fsvc_xml_escape(value: str) -> Result<str, str> {
+    if fsvc_has_control(value.clone()) {
+        return .Err("a service definition value contains a control character")
+    }
+    let out = ""
+    for c in std.text.chars(value) {
+        if c == 38u32 { out.push("&amp;") }
+        else if c == 60u32 { out.push("&lt;") }
+        else if c == 62u32 { out.push("&gt;") }
+        else if c == 34u32 { out.push("&quot;") }
+        else if c == 39u32 { out.push("&apos;") }
+        else { out.push_char(c) }
+    }
+    .Ok(out)
+}
+
+priv fn fsvc_render_systemd(exe: str, role: FsvcRole) -> Result<str, str> {
+    let exec = fsvc_systemd_quote(exe)?
+    let unset = std.text.join(fsvc_cleared_env(), " ")
+    let out = ""
+    out.push("[Unit]\n")
+    out.push("Description=Baku render farm ${fsvc_role_title(role)} service (persistent supervisor)\n")
+    out.push("\n")
+    out.push("[Service]\n")
+    out.push("Type=simple\n")
+    out.push("ExecStart=${exec} ${fsvc_role_flag(role)} --resume\n")
+    out.push("Restart=on-failure\n")
+    out.push("RestartSec=5s\n")
+    out.push("TimeoutStopSec=20s\n")
+    out.push("UMask=0077\n")
+    out.push("NoNewPrivileges=yes\n")
+    out.push("UnsetEnvironment=${unset}\n")
+    out.push("# Exit ${FARM_EXIT_STOPPED} means the role is revoked, disabled or its state is invalid:\n")
+    out.push("# Restart=on-failure leaves it stopped. The broker does its own jittered reconnect.\n")
+    out.push("\n")
+    out.push("[Install]\n")
+    out.push("WantedBy=default.target\n")
+    .Ok(out)
+}
+
+priv fn fsvc_render_launchd(exe: str, role: FsvcRole) -> Result<str, str> {
+    let label = "${fsvc_LAUNCHD_LABEL}.${fsvc_role_as_str(role)}"
+    let exe_x = fsvc_xml_escape(exe)?
+    let flag_x = fsvc_xml_escape(fsvc_role_flag(role))?
+    let env = ""
+    for name in fsvc_cleared_env() {
+        env.push("        <key>${name}</key>\n        <string></string>\n")
+    }
+    let out = ""
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n")
+    out.push("<dict>\n")
+    out.push("<key>Label</key>\n")
+    out.push("<string>${label}</string>\n")
+    out.push("<key>ProgramArguments</key>\n")
+    out.push("<array>\n")
+    out.push("<string>${exe_x}</string>\n")
+    out.push("<string>${flag_x}</string>\n")
+    out.push("<string>--resume</string>\n")
+    out.push("</array>\n")
+    out.push("<key>RunAtLoad</key>\n")
+    out.push("<true/>\n")
+    out.push("<key>KeepAlive</key>\n")
+    out.push("<dict>\n")
+    out.push("<key>SuccessfulExit</key>\n")
+    out.push("<false/>\n")
+    out.push("</dict>\n")
+    out.push("<key>ThrottleInterval</key>\n")
+    out.push("<integer>5</integer>\n")
+    out.push("<key>ExitTimeOut</key>\n")
+    out.push("<integer>20</integer>\n")
+    out.push("<key>Umask</key>\n")
+    out.push("<integer>63</integer>\n")
+    out.push("<key>EnvironmentVariables</key>\n")
+    out.push("<dict>\n")
+    out.push(env)
+    out.push("    </dict>\n")
+    out.push("</dict>\n")
+    out.push("</plist>\n")
+    .Ok(out)
+}
+
+priv fn fsvc_render_windows_task(exe: str, role: FsvcRole, user: str) -> Result<str, str> {
+    let role_name = fsvc_role_as_str(role)
+    let title = fsvc_role_title(role)
+    let name = "${fsvc_WINDOWS_TASK_NAME} ${title}"
+    let uri = fsvc_xml_escape("\\${name}")?
+    let command = fsvc_xml_escape(exe)?
+    let user_x = fsvc_xml_escape(user)?
+    let arguments = fsvc_xml_escape("${fsvc_role_flag(role)} --resume")?
+    let out = ""
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n")
+    out.push("<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n")
+    out.push("<RegistrationInfo>\r\n")
+    out.push("<Author>Baku</Author>\r\n")
+    out.push("<Description>Baku render farm ${role_name} service: persistent supervised daemon.</Description>\r\n")
+    out.push("<URI>${uri}</URI>\r\n")
+    out.push("</RegistrationInfo>\r\n")
+    out.push("<Triggers>\r\n")
+    out.push("<LogonTrigger>\r\n")
+    out.push("<Enabled>true</Enabled>\r\n")
+    out.push("<UserId>${user_x}</UserId>\r\n")
+    out.push("<Delay>PT10S</Delay>\r\n")
+    out.push("</LogonTrigger>\r\n")
+    out.push("</Triggers>\r\n")
+    out.push("<Principals>\r\n")
+    out.push("<Principal id=\"Author\">\r\n")
+    out.push("<UserId>${user_x}</UserId>\r\n")
+    out.push("<LogonType>InteractiveToken</LogonType>\r\n")
+    out.push("<RunLevel>LeastPrivilege</RunLevel>\r\n")
+    out.push("</Principal>\r\n")
+    out.push("</Principals>\r\n")
+    out.push("<Settings>\r\n")
+    out.push("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n")
+    out.push("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n")
+    out.push("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n")
+    out.push("<AllowHardTerminate>true</AllowHardTerminate>\r\n")
+    out.push("<StartWhenAvailable>true</StartWhenAvailable>\r\n")
+    out.push("<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n")
+    out.push("<IdleSettings>\r\n")
+    out.push("<StopOnIdleEnd>false</StopOnIdleEnd>\r\n")
+    out.push("<RestartOnIdle>false</RestartOnIdle>\r\n")
+    out.push("</IdleSettings>\r\n")
+    out.push("<AllowStartOnDemand>true</AllowStartOnDemand>\r\n")
+    out.push("<Enabled>true</Enabled>\r\n")
+    out.push("<Hidden>false</Hidden>\r\n")
+    out.push("<RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n")
+    out.push("<WakeToRun>false</WakeToRun>\r\n")
+    out.push("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n")
+    out.push("<RestartOnFailure>\r\n")
+    out.push("<Interval>PT1M</Interval>\r\n")
+    out.push("<Count>255</Count>\r\n")
+    out.push("</RestartOnFailure>\r\n")
+    out.push("<Priority>7</Priority>\r\n")
+    out.push("</Settings>\r\n")
+    out.push("<Actions Context=\"Author\">\r\n")
+    out.push("<Exec>\r\n")
+    out.push("<Command>${command}</Command>\r\n")
+    out.push("<Arguments>${arguments}</Arguments>\r\n")
+    out.push("</Exec>\r\n")
+    out.push("</Actions>\r\n")
+    out.push("</Task>\r\n")
+    .Ok(out)
+}
+
+priv fn fsvc_utf16le(text: str) -> Vec<u8> {
+    let units = std.utf16.utf8_to_utf16(text)
+    let bytes = Vec.with_capacity<u8>(2u64 + units.len() * 2u64)
+    bytes.push(0xffu8)
+    bytes.push(0xfeu8)
+    for u in units {
+        bytes.push_u16_le(u)
+    }
+    bytes
+}
+
+priv fn fsvc_render_service(kind: FsvcKind, exe: str, role: FsvcRole, windows_user: Option<str>) -> Result<Vec<u8>, str> {
+    let exe_text = fsvc_path_text(exe)?
+    match kind {
+        .Systemd => {
+            let text = fsvc_render_systemd(exe_text, role)?
+            .Ok(std.bytes.of_str(text))
+        }
+        .Launchd => {
+            let text = fsvc_render_launchd(exe_text, role)?
+            .Ok(std.bytes.of_str(text))
+        }
+        .WindowsTask => {
+            let user = match windows_user {
+                .Some(u) => u,
+                .None => { return .Err("cannot create the Baku farm Windows task: the current Windows account is unknown. Set USERNAME (and USERDOMAIN or COMPUTERNAME) and retry.") }
+            }
+            let text = fsvc_render_windows_task(exe_text, role, user)?
+            .Ok(fsvc_utf16le(text))
+        }
+    }
+}
+
+priv fn fsvc_ensure_parent(path: str, home: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let parent = match std.path.parent_view(path.clone()) {
+        .Some(v) => {
+            if v.len() == 0u64 {
+                return .Err("the service definition path ${path} has no parent folder")
+            }
+            v.to_owned()
+        }
+        .None => { return .Err("the service definition path ${path} has no parent folder") }
+    }
+    let existed = try { std.sys.Fs.exists(parent.clone())? } catch { std.sys.IoError { .. } => false }
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent.clone())
+    match made {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(fsvc_context("create the service folder", parent, "${e}")) }
+    }
+    let mgot: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(parent.clone())
+    match mgot {
+        .Ok(meta) => {
+            if !(meta.kind is .Dir) {
+                return .Err("the service folder ${parent} is not a folder")
+            }
+        }
+        .Err(e) => { return .Err(fsvc_context("inspect the service folder", parent, "${e}")) }
+    }
+    if !std.os.windows() {
+        if !existed {
+            let st = sos_lstat(parent.clone())
+            if (st.mode & 0o077u32) != 0u32 {
+                match sos_chmod(parent.clone(), 0o700u32) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err(fsvc_context("make the service folder private", parent, e)) }
+                }
+            }
+        }
+        let rpres: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(parent.clone())
+        let real_parent = match rpres {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(fsvc_context("resolve the service folder", parent, "${e}")) }
+        }
+        let rhres: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(home.clone())
+        let real_home = match rhres {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(fsvc_context("resolve the home folder", home, "${e}")) }
+        }
+        let dir = real_parent
+        let done = false
+        while !done {
+            let dgot: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(dir.clone())
+            match dgot {
+                .Ok(_) => {}
+                .Err(e) => { return .Err(fsvc_context("inspect a service folder ancestor", dir, "${e}")) }
+            }
+            let dst = sos_lstat(dir.clone())
+            if (dst.mode & 0o022u32) != 0u32 {
+                return .Err("cannot install a Baku farm service: ${dir} is writable by group or others. Make it owner-only (for example chmod 700) and retry.")
+            }
+            if dir == real_home {
+                done = true
+                continue
+            }
+            match std.path.parent_view(dir.clone()) {
+                .Some(v) => {
+                    let up = v.to_owned()
+                    if up == dir {
+                        done = true
+                    } else {
+                        dir = up
+                    }
+                }
+                .None => { done = true }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn fsvc_schtasks_program() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        if std.sys.Env.var("SystemRoot") is .Some(root) {
+            return std.path.join(std.path.join(root, "System32"), "schtasks.exe")
+        }
+        return "schtasks"
+    }
+    "schtasks"
+}
+
+priv fn fsvc_whitespace_in(s: str) -> bool {
+    for c in std.text.chars(s) {
+        if std.text.is_whitespace(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fsvc_command_display(program: str, args: Vec<str>) -> str {
+    let text = program.clone()
+    for arg in args {
+        text.push(" ")
+        if arg.len() == 0u64 || fsvc_whitespace_in(arg.clone()) {
+            text.push("\"")
+            text.push(arg)
+            text.push("\"")
+        } else {
+            text.push(arg)
+        }
+    }
+    text
+}
+
+priv fn fsvc_exit_success(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        _ => false
+    }
+}
+
+priv fn fsvc_signal_name(num: u8) -> str {
+    if num == 1u8 { return "SIGHUP" }
+    if num == 2u8 { return "SIGINT" }
+    if num == 3u8 { return "SIGQUIT" }
+    if num == 4u8 { return "SIGILL" }
+    if num == 5u8 { return "SIGTRAP" }
+    if num == 6u8 { return "SIGABRT" }
+    if num == 7u8 { return "SIGBUS" }
+    if num == 8u8 { return "SIGFPE" }
+    if num == 9u8 { return "SIGKILL" }
+    if num == 10u8 { return "SIGUSR1" }
+    if num == 11u8 { return "SIGSEGV" }
+    if num == 12u8 { return "SIGUSR2" }
+    if num == 13u8 { return "SIGPIPE" }
+    if num == 14u8 { return "SIGALRM" }
+    if num == 15u8 { return "SIGTERM" }
+    if num == 17u8 { return "SIGCHLD" }
+    if num == 18u8 { return "SIGCONT" }
+    if num == 19u8 { return "SIGSTOP" }
+    if num == 20u8 { return "SIGTSTP" }
+    if num == 21u8 { return "SIGTTIN" }
+    if num == 22u8 { return "SIGTTOU" }
+    "unknown"
+}
+
+priv fn fsvc_status_text(status: std.sys.Exit) -> str {
+    if std.os.windows() {
+        match status {
+            .Code { code } => return "exit code: ${code}",
+            _ => return "exit code: unknown"
+        }
+    }
+    match status {
+        .Code { code } => "exit status: ${code}",
+        .Signal { number } => "signal: ${number} (${fsvc_signal_name(number)})",
+        .Unknown => "unknown exit status"
+    }
+}
+
+priv fn fsvc_output_text(bytes: [u8]) -> str {
+    if bytes.len() >= 2u64 && bytes[0] == 0xffu8 && bytes[1] == 0xfeu8 {
+        let units = Vec.with_capacity<u16>((bytes.len() - 2u64) / 2u64)
+        let i: u64 = 2u64
+        while i + 1u64 < bytes.len() {
+            units.push(std.bytes.load_u16_le(bytes, i))
+            i = i + 2u64
+        }
+        let text = std.utf16.utf16_to_utf8_lossy(units.view_of())
+        return std.text.trim(text)
+    }
+    std.text.trim(std.sys.decode_utf8_lossy(bytes.to_vec()))
+}
+
+priv fn fsvc_run_command(program: str, args: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    let display = fsvc_command_display(program.clone(), args.clone())
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let got: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, 134217728u64)
+    match got {
+        .Err(e) => .Err("could not run `${display}`: ${e}")
+        .Ok(out) => {
+            if fsvc_exit_success(out.status) {
+                return .Ok(())
+            }
+            let detail = if out.stderr.len() == 0u64 {
+                fsvc_output_text(out.stdout)
+            } else {
+                fsvc_output_text(out.stderr)
+            }
+            let status_text = fsvc_status_text(out.status)
+            if detail.len() == 0u64 {
+                return .Err("`${display}` failed with ${status_text}")
+            }
+            .Err("`${display}` failed with ${status_text}: ${detail}")
+        }
+    }
+}
+
+priv fn fsvc_activate(kind: FsvcKind, home: str, role: FsvcRole, def_path: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match kind {
+        .Systemd => {
+            let args = Vec.with_capacity<str>(3u64)
+            args.push("--user")
+            args.push("enable")
+            args.push(fsvc_definition_name(kind, role))
+            match fsvc_run_command("systemctl", args) {
+                .Ok(_) => .Ok(()),
+                .Err(error) => .Err("the Baku farm ${fsvc_role_as_str(role)} service definition was written to ${def_path}, but login startup could not be enabled: ${error}. The definition is still there; fix the account's service manager and install again, or run that command manually.")
+            }
+        }
+        .Launchd => .Ok(()),
+        .WindowsTask => {
+            let args = Vec.with_capacity<str>(6u64)
+            args.push("/Create")
+            args.push("/TN")
+            args.push(fsvc_windows_task_name(role))
+            args.push("/XML")
+            args.push(def_path.clone())
+            args.push("/F")
+            match fsvc_run_command(fsvc_schtasks_program(), args) {
+                .Ok(_) => .Ok(()),
+                .Err(error) => .Err("the Baku farm ${fsvc_role_as_str(role)} service definition was written to ${def_path}, but login startup could not be enabled: ${error}. The definition is still there; fix the account's service manager and install again, or run that command manually.")
+            }
+        }
+    }
+}
+
+priv fn fsvc_deactivate(kind: FsvcKind, home: str, role: FsvcRole, def_path: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, SupOs } {
+    match kind {
+        .WindowsTask => {
+            let name = fsvc_windows_task_name(role)
+            let qargs = Vec.with_capacity<str>(3u64)
+            qargs.push("/Query")
+            qargs.push("/TN")
+            qargs.push(name.clone())
+            let queried = match fsvc_run_command(fsvc_schtasks_program(), qargs) {
+                .Ok(_) => true,
+                .Err(_) => false
+            }
+            if queried {
+                let dargs = Vec.with_capacity<str>(5u64)
+                dargs.push("/Delete")
+                dargs.push("/TN")
+                dargs.push(name)
+                dargs.push("/F")
+                match fsvc_run_command(fsvc_schtasks_program(), dargs) {
+                    .Ok(_) => {}
+                    .Err(error) => { return .Err("cannot remove the Baku farm ${fsvc_role_as_str(role)} Windows task: ${error}. The task is still registered and the XML remains at ${def_path}; delete the task in Task Scheduler and retry uninstall.") }
+                }
+            }
+            .Ok(())
+        }
+        .Systemd => {
+            let args = Vec.with_capacity<str>(3u64)
+            args.push("--user")
+            args.push("disable")
+            args.push(fsvc_definition_name(kind, role))
+            let _ = fsvc_run_command("systemctl", args)
+            .Ok(())
+        }
+        .Launchd => {
+            let args = Vec.with_capacity<str>(3u64)
+            args.push("bootout")
+            args.push("gui/${sos_geteuid()}")
+            args.push(def_path.clone())
+            let _ = fsvc_run_command("launchctl", args)
+            .Ok(())
+        }
+    }
+}
+
+priv fn fsvc_uninstall_at(path: str) -> Result<(), str> needs { SupOs, std.sys.Fs } {
+    let st = sos_lstat(path.clone())
+    if !st.exists {
+        return .Ok(())
+    }
+    if st.is_dir {
+        return .Err("refusing to remove ${path}: it is a folder, not a service definition")
+    }
+    match remove_file(path.clone()) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(fsvc_context("remove the service definition", path, e))
+    }
+}
+
+pub fn farm_service_install(exe: str, role: str) -> Result<(), str> needs { SupOs, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let r = fsvc_role_parse(role)?
+    fsvc_check_service_environment()?
+    let home = fsvc_user_home()?
+    fsvc_check_install_home(home.clone())?
+    fsvc_check_default_roots(home.clone())?
+    let kind = fsvc_current_kind()
+    let windows_user: Option<str> = if std.os.windows() {
+        .Some(fsvc_windows_account()?)
+    } else {
+        .None
+    }
+    let trusted = fsvc_trusted_exe(exe)?
+    let exe_final: str = match fupg_service_path(trusted.clone()) {
+        .Some(p) => p,
+        .None => trusted
+    }
+    let bytes = fsvc_render_service(kind, exe_final, r, windows_user)?
+    let dir = fsvc_definition_dir(home.clone(), kind)
+    let def_path = std.path.join(dir, fsvc_definition_name(kind, r))
+    fsvc_ensure_parent(def_path.clone(), home)?
+    match write_atomic(def_path.clone(), bytes) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(fsvc_context("write the service definition", def_path, e)) }
+    }
+    fsvc_activate(kind, home, r, def_path)
+}
+
+pub fn farm_service_uninstall(role: str) -> Result<(), str> needs { SupOs, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let r = fsvc_role_parse(role)?
+    let home = fsvc_user_home()?
+    let kind = fsvc_current_kind()
+    let dir = fsvc_definition_dir(home.clone(), kind)
+    let def_path = std.path.join(dir, fsvc_definition_name(kind, r))
+    fsvc_deactivate(kind, home, r, def_path.clone())?
+    fsvc_uninstall_at(def_path)
+}
+
+pub fn farm_service_status(role: str) -> Result<bool, str> needs { SupOs, std.sys.Env, std.sys.Fs } {
+    let r = fsvc_role_parse(role)?
+    let home = fsvc_user_home()?
+    let kind = fsvc_current_kind()
+    let dir = fsvc_definition_dir(home, kind)
+    let def_path = std.path.join(dir, fsvc_definition_name(kind, r))
+    .Ok(sos_stat(def_path).is_file)
+}
+
+pub fn farm_service_supervise(wait: (bool) -> Result<Option<i32>, str>) -> Result<i32, str> {
+    let first = true
+    loop {
+        let res = wait(first)?
+        if res is .Some(code) {
+            if code == FARM_EXIT_REPLACE {
+                first = false
+                continue
+            }
+            return .Ok(code)
+        }
+        return .Ok(1i32)
+    }
+}

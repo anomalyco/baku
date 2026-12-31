@@ -4,11 +4,11 @@
 //! platform probes and the Cycles runtime identity. Zero JSON escapes here.
 
 use crate::{set_err, set_out_vec};
-use ba_protocol::platform::nvidia_driver_present;
-#[cfg(target_os = "linux")]
-use ba_protocol::platform::{ENV_GPU_DEVICE_PROBE, nvidia_cards};
+use ba_core::engine_abi::platform::nvidia_driver_present;
 #[cfg(target_os = "macos")]
-use ba_protocol::platform::usable_gpu_device;
+use ba_core::engine_abi::platform::usable_gpu_device;
+#[cfg(target_os = "linux")]
+use ba_core::engine_abi::platform::{ENV_GPU_DEVICE_PROBE, nvidia_cards};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
@@ -80,8 +80,8 @@ fn run_gpu_probe(payload: &[u8]) -> Result<i32, String> {
     }
 }
 
-fn decode_device(code: u8) -> Result<ba_protocol::farm::Device, String> {
-    use ba_protocol::farm::Device;
+fn decode_device(code: u8) -> Result<ba_commands::farm_abi::Device, String> {
+    use ba_commands::farm_abi::Device;
     Ok(match code {
         0 => Device::Cpu,
         1 => Device::Optix,
@@ -93,8 +93,8 @@ fn decode_device(code: u8) -> Result<ba_protocol::farm::Device, String> {
     })
 }
 
-fn encode_device(device: ba_protocol::farm::Device) -> u8 {
-    use ba_protocol::farm::Device;
+fn encode_device(device: ba_commands::farm_abi::Device) -> u8 {
+    use ba_commands::farm_abi::Device;
     match device {
         Device::Cpu => DEV_CPU,
         Device::Optix => DEV_OPTIX,
@@ -195,7 +195,7 @@ fn base_abi_hasher(ocio: &Path) -> Result<Sha256, String> {
 struct Cohort {
     abi: [u8; 32],
     profile: [u8; 32],
-    device: ba_protocol::farm::Device,
+    device: ba_commands::farm_abi::Device,
 }
 
 #[cfg(target_os = "macos")]
@@ -377,10 +377,10 @@ fn windows_adapters() -> Option<Vec<WinAdapter>> {
 #[cfg(windows)]
 fn windows_profile(
     mut hash: Sha256,
-    device: ba_protocol::farm::Device,
+    device: ba_commands::farm_abi::Device,
     adapters: &[WinAdapter],
 ) -> [u8; 32] {
-    use ba_protocol::farm::Device;
+    use ba_commands::farm_abi::Device;
     let vendor = match device {
         Device::Cuda | Device::Optix => "PCI\\VEN_10DE&DEV_",
         Device::Hip => "PCI\\VEN_1002&DEV_",
@@ -403,8 +403,8 @@ fn windows_profile(
     hash.finalize().into()
 }
 
-fn cohort(device: ba_protocol::farm::Device, mixed: bool) -> Result<Cohort, String> {
-    use ba_protocol::farm::Device;
+fn cohort(device: ba_commands::farm_abi::Device, mixed: bool) -> Result<Cohort, String> {
+    use ba_commands::farm_abi::Device;
     let runtime = crate::support::cycles_runtime()?;
     let worker = runtime.worker;
     let ocio = runtime.ocio_config;
@@ -444,8 +444,7 @@ fn cohort(device: ba_protocol::farm::Device, mixed: bool) -> Result<Cohort, Stri
     } else if matches!(device, Device::Optix | Device::Cuda) {
         let proc_gpus = Path::new("/proc/driver/nvidia/gpus");
         let proc_version = Path::new("/proc/driver/nvidia/version");
-        if !proc_gpus.try_exists().unwrap_or(false) || !proc_version.try_exists().unwrap_or(false)
-        {
+        if !proc_gpus.try_exists().unwrap_or(false) || !proc_version.try_exists().unwrap_or(false) {
             if nvidia_cards(Path::new("/dev")).is_empty() {
                 return Err("no accessible NVIDIA GPU".into());
             }
@@ -745,7 +744,7 @@ fn gpu_info() -> Result<i32, String> {
     // Query NVML before reading /proc/self/maps so the mapped runtime list
     // is byte-identical across cold and warm calls.
     let nvidia = if nvidia_driver_present() {
-        ba_supervisor::vram::nvidia_driver()
+        ba_commands::engine_os::vram::nvidia_driver()
     } else {
         None
     };

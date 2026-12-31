@@ -9,12 +9,14 @@
 
 use crate::report::{Comparison, Metric, Report, round3};
 use crate::scene;
+use ba_commands::spec_abi::SpecRegistry;
 use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
 use ba_core::dom::{Kind, ShimError};
+use ba_core::engine_abi::{BaConfig, CommandError, PROTOCOL_VERSION, scratch_dir};
 use ba_imaging::compute_image_stats;
-use ba_protocol::{BaConfig, CommandError, Request, Response, read_frame, transport, write_frame};
-use ba_spec::SpecRegistry;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -35,6 +37,133 @@ const BENCH_CONTROL: &str = "BA_BenchControl";
 const BENCH_PROP: &str = "amount";
 
 static BENCH_SESSION_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    #[serde(default)]
+    id: Option<String>,
+    cmd: String,
+    #[serde(default)]
+    params: Value,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    protocol: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extensions: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Response {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    ok: bool,
+    ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build: Option<String>,
+}
+
+impl Response {
+    fn ok(id: Option<String>, result: Value, ms: f64) -> Self {
+        let ms = if ms.is_finite() {
+            (ms * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        Self {
+            id,
+            ok: true,
+            ms,
+            result: Some(result),
+            error: None,
+            build: None,
+        }
+    }
+}
+
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn write_frame<W: Write, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
+    let payload = serde_json::to_vec(msg)
+        .map_err(|e| invalid_data(format!("could not serialize frame: {e}")))?;
+    if payload.is_empty() {
+        return Err(invalid_data("refusing to write an empty frame"));
+    }
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "frame is {} bytes, exceeding the {MAX_FRAME_BYTES} byte limit",
+                payload.len()
+            ),
+        ));
+    }
+    w.write_all(&(payload.len() as u32).to_be_bytes())?;
+    w.write_all(&payload)?;
+    w.flush()
+}
+
+fn read_frame<R: Read, T: serde::de::DeserializeOwned>(r: &mut R) -> io::Result<Option<T>> {
+    let mut len_buf = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        match r.read(&mut len_buf[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated frame length prefix: got {got} of 4 bytes"),
+                ));
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let declared = u32::from_be_bytes(len_buf) as usize;
+    if declared == 0 {
+        return Err(invalid_data("invalid frame length 0"));
+    }
+    if declared > MAX_FRAME_BYTES {
+        return Err(invalid_data(format!(
+            "invalid frame length {declared}: exceeds the {MAX_FRAME_BYTES} byte limit"
+        )));
+    }
+    let mut payload = vec![0u8; declared];
+    if let Err(e) = r.read_exact(&mut payload) {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("truncated JSON payload: expected {declared} bytes"),
+            ));
+        }
+        return Err(e);
+    }
+    let msg = serde_json::from_slice(&payload)
+        .map_err(|e| invalid_data(format!("invalid JSON frame: {e}")))?;
+    Ok(Some(msg))
+}
+
+#[cfg(unix)]
+type Stream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type Stream = uds_windows::UnixStream;
+
+fn connect(path: &Path) -> io::Result<Stream> {
+    Stream::connect(path)
+}
+
+fn pair() -> io::Result<(Stream, Stream)> {
+    Stream::pair()
+}
 
 struct BenchDispatch {
     state: SessionState,
@@ -431,7 +560,7 @@ pub fn measure_ipc(repeat: usize, report: &mut Report) {
         cmd: "scene.inspect".into(),
         params: json!({"limit": 20, "include_bounds": true}),
         token: None,
-        protocol: ba_protocol::PROTOCOL_VERSION,
+        protocol: PROTOCOL_VERSION,
         extensions: None,
     };
     let small = Response::ok(
@@ -444,7 +573,7 @@ pub fn measure_ipc(repeat: usize, report: &mut Report) {
             Metric::us("ipc", "cli_daemon_round_trip", round3(median(samples)))
                 .at_most(1500.0)
                 .with_note(format!(
-                    "{iterations} length-prefixed request/response frames over a local socket pair (ba_protocol::transport)"
+                    "{iterations} length-prefixed request/response frames over a local socket pair"
                 )),
         ),
         Err(e) => report.add(Metric::skipped("ipc", "cli_daemon_round_trip", e)),
@@ -573,19 +702,19 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
             cmd: "session.ping".into(),
             params: json!({}),
             token: token.clone(),
-            protocol: ba_protocol::PROTOCOL_VERSION,
+            protocol: PROTOCOL_VERSION,
             extensions: None,
         };
         let mut ok_all = true;
         for _ in 0..2 {
-            if let Ok(mut s) = transport::connect(sock) {
+            if let Ok(mut s) = connect(sock) {
                 let _ = write_frame(&mut s, &req);
                 let _ = read_frame::<_, Response>(&mut s);
             }
         }
         for _ in 0..runs {
             let t = Instant::now();
-            match transport::connect(sock) {
+            match connect(sock) {
                 Ok(mut s) => {
                     if write_frame(&mut s, &req).is_err() {
                         ok_all = false;
@@ -670,7 +799,7 @@ fn ipc_samples(
     response: &Response,
     iterations: usize,
 ) -> Result<Vec<f64>, String> {
-    let (cli, mut daemon) = transport::pair().map_err(|e| e.to_string())?;
+    let (cli, mut daemon) = pair().map_err(|e| e.to_string())?;
     std::thread::scope(|s| {
         let peer = s.spawn(move || -> Result<(), String> {
             for _ in 0..iterations {
@@ -1120,7 +1249,7 @@ fn measure_snapshots(
 }
 
 fn snapshot_dir(_out_dir: &Path) -> PathBuf {
-    ba_protocol::scratch_dir().join(format!("ba-bench-{}", std::process::id()))
+    scratch_dir().join(format!("ba-bench-{}", std::process::id()))
 }
 
 fn warm_up(

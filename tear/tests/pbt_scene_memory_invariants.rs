@@ -7,8 +7,8 @@ use ba_commands::render_executor::{self, Operation, Outcome, RenderExecutor, Tas
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 use ba_core::dom::{Kind, NativeEngine, ResetSpec};
 use ba_core::preview_raster;
-use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode, GpuMode};
+use ba_commands::spec_abi::SpecRegistry;
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};

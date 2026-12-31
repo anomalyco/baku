@@ -1,0 +1,975 @@
+namespace ba_cli
+
+// Pure-Blood CLI for `ba fluid presets|solve|bench`, with exact parity with
+// `crates/ba-cli/src/fluid_cmd.rs`.
+
+pub const FLUID_USAGE: str = "Usage: ba fluid <presets|solve|bench> [OPTIONS] (see `ba fluid --help`)."
+
+const FLD_DEFAULT_SOLVE_FRAMES: u32 = 24u32
+const FLD_DEFAULT_BENCH_FRAMES: u32 = 100u32
+const FLD_DEFAULT_PARTICLES: u32 = 4000000u32
+const FLD_MIN_GRID_RES: u32 = 8u32
+const FLD_MAX_GRID_RES: u32 = 512u32
+
+priv struct FldSolveOpts {
+    rain_scene: bool
+    scene_name: str
+    gas: bool
+    preset: Option<str>
+    rain: Option<std.json.Value>
+    has_res: bool
+    res_x: u32
+    res_y: u32
+    res_z: u32
+    frames: u32
+    particles: Option<u32>
+    out_dir: Option<str>
+    format: Option<str>
+    frame_start: u32
+    layers: Option<Vec<str>>
+    stride: u32
+    preroll: u32
+    receivers_auto: bool
+    allow_coarse: bool
+    surface_scale: Option<u32>
+    recipe: Option<std.json.Value>
+    thin_film: bool
+    shallow_water: bool
+    no_mesh: bool
+}
+
+priv struct FldBenchOpts {
+    scene_name: str
+    gas: bool
+    is_adhesion: bool
+    res_x: u32
+    res_y: u32
+    res_z: u32
+    frames: u32
+    particles: u32
+    no_mesh: bool
+}
+
+priv fn fld_aerr(message: str) -> CliError {
+    cli_err_hint("PARSE_ERROR", message, FLUID_USAGE)
+}
+
+priv fn fld_perr(message: str) -> CliError {
+    cli_err("PARSE_ERROR", message)
+}
+
+priv fn fld_split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == sep {
+            let left: str = s[0..i].clone()
+            let right: str = s[i + 1..s.len()].clone()
+            return .Some((move left, move right))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn fld_parse_u32(raw: str) -> Option<u32> {
+    if raw.len() == 0 {
+        return .None
+    }
+    let start: u64 = if raw.byte(0) == 43u8 { 1u64 } else { 0u64 }
+    if start >= raw.len() {
+        return .None
+    }
+    let i: u64 = start
+    while i < raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) {
+            return .None
+        }
+        i = i + 1
+    }
+    let text: str = raw[start..raw.len()].clone()
+    let n: u64 = try { std.text.parse_u64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if n > 4294967295u64 {
+        return .None
+    }
+    .Some(n.to_u32())
+}
+
+priv fn fld_take_value(args: Vec<str>, i: u64, flag: str) -> Result<(str, u64), CliError> {
+    let token = args[i].clone()
+    if fld_split_once_byte(token, 61u8) is .Some(pair) {
+        return .Ok((pair.1.clone(), i + 1))
+    }
+    if i + 1 >= args.len() || std.text.starts_with(args[i + 1], "--") {
+        return .Err(fld_aerr("${flag} expects a value"))
+    }
+    .Ok((args[i + 1].clone(), i + 2))
+}
+
+priv fn fld_parse_count(value: str, flag: str) -> Result<u32, CliError> {
+    let parsed = fld_parse_u32(value)
+    match parsed {
+        .None => .Err(fld_aerr("${flag} expects a positive integer, got '${value}'"))
+        .Some(0u32) => .Err(fld_aerr("${flag} expects a positive integer, got 0"))
+        .Some(n) => .Ok(n)
+    }
+}
+
+priv fn fld_parse_nonneg(value: str, flag: str) -> Result<u32, CliError> {
+    match fld_parse_u32(value) {
+        .Some(n) => .Ok(n)
+        .None => .Err(fld_perr("${flag} expects a nonnegative integer"))
+    }
+}
+
+priv fn fld_parse_dim(value: str, whole: str) -> Result<u32, CliError> {
+    let parsed = fld_parse_u32(value)
+    match parsed {
+        .Some(n) => {
+            if n >= FLD_MIN_GRID_RES && n <= FLD_MAX_GRID_RES {
+                return .Ok(n)
+            }
+            .Err(fld_aerr("--res '${whole}': each axis must be in ${FLD_MIN_GRID_RES}..=${FLD_MAX_GRID_RES}"))
+        }
+        .None => .Err(fld_aerr("--res '${whole}': each axis must be in ${FLD_MIN_GRID_RES}..=${FLD_MAX_GRID_RES}"))
+    }
+}
+
+priv fn fld_parse_resolution(value: str) -> Result<(u32, u32, u32), CliError> {
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= value.len() {
+        let at_end = i == value.len()
+        let sep = !at_end && { let b = value.byte(i); b == 120u8 || b == 44u8 || b == 32u8 }
+        if at_end || sep {
+            if i > start {
+                parts.push(value[start..i].clone())
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if parts.len() == 1 {
+        let edge = fld_parse_dim(parts[0].clone(), value.clone())?
+        return .Ok((edge, edge, edge))
+    }
+    if parts.len() == 3 {
+        let x = fld_parse_dim(parts[0].clone(), value.clone())?
+        let y = fld_parse_dim(parts[1].clone(), value.clone())?
+        let z = fld_parse_dim(parts[2].clone(), value.clone())?
+        return .Ok((x, y, z))
+    }
+    .Err(fld_aerr("--res expects N or NxNxN, got '${value}'"))
+}
+
+priv fn fld_scene_default() -> (str, bool, bool) {
+    ("blood", false, false)
+}
+
+priv fn fld_scene_parse(raw: str) -> Result<(str, bool, bool), CliError> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    let norm = std.text.replace(low, "-", "_")
+    if norm == "wall_splat_rivulets" || norm == "wall_splat" || norm == "blood_wall_rivulets" {
+        return .Ok(("wall_splat_rivulets", false, false))
+    }
+    if norm == "lake_splash" || norm == "lake" || norm == "pool_splash" {
+        return .Ok(("lake_splash", false, false))
+    }
+    if norm == "swamp_plunge" || norm == "swamp" || norm == "mud_plunge" {
+        return .Ok(("swamp_plunge", false, false))
+    }
+    if norm == "blood_spray" || norm == "spray" {
+        return .Ok(("blood_spray", false, false))
+    }
+    if norm == "fireball" || norm == "explosion" || norm == "fire" {
+        return .Ok(("fireball", true, false))
+    }
+    if norm == "smoke_plume" || norm == "smoke" || norm == "plume" {
+        return .Ok(("smoke_plume", true, false))
+    }
+    if raw == "blood" {
+        return .Ok(("blood", false, false))
+    }
+    if raw == "adhesion" {
+        return .Ok(("adhesion", false, true))
+    }
+    .Err(cli_err_hint(
+        "PARSE_ERROR",
+        "unknown fluid scene '${raw}': expected rain, wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray, fireball, smoke_plume (or legacy blood, adhesion)",
+        "Example: ba fluid solve --scene wall_splat_rivulets",
+    ))
+}
+
+priv fn fld_format_parse(value: str) -> Result<str, CliError> {
+    if value == "bfluid" || value == "ply" || value == "obj" || value == "vdb" {
+        return .Ok(value.clone())
+    }
+    .Err(fld_aerr("unknown --format '${value}': expected bfluid, ply, obj or vdb"))
+}
+
+priv fn fld_absolute(raw: str) -> Result<str, CliError> needs { std.sys.Env, std.sys.Fs } {
+    let p = ba_protocol.expand_home(raw.clone())
+    if ba_protocol.is_absolute_path(p) {
+        return .Ok(p)
+    }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => {
+        return .Ok(p)
+    } }
+    .Ok(ba_protocol.absolutize(p, cwd))
+}
+
+priv fn fld_resolve_out_dir(value: str) -> Result<str, CliError> needs { std.sys.Env, std.sys.Fs } {
+    let t = value.trim()
+    if t.len() == 0 {
+        return .Err(fld_aerr("--out-dir expects a directory"))
+    }
+    fld_absolute(t)
+}
+
+priv fn fld_check_liquid_preset(name: str) -> Result<(), CliError> {
+    let norm = std.text.ascii_lower_str(name.trim())
+    let cleaned = std.text.replace(std.text.replace(std.text.replace(norm, " ", ""), "_", ""), "-", "")
+    if cleaned == "water" || cleaned == "blood" || cleaned == "arterialblood"
+        || cleaned == "thickblood" || cleaned == "slime" || cleaned == "goo"
+        || cleaned == "ooze" || cleaned == "honey" || cleaned == "oil"
+        || cleaned == "milk" || cleaned == "mercury" || cleaned == "custom"
+    {
+        return .Ok(())
+    }
+    .Err(cli_err_hint(
+        "PARSE_ERROR",
+        "unknown liquid preset '${name}' for a liquid scene",
+        "Use water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, mercury or custom (ba fluid presets).",
+    ))
+}
+
+priv fn fld_check_gas_preset(name: str) -> Result<(), CliError> {
+    if name == "smoke" || name == "fire" || name == "explosion" || name == "steam" || name == "custom" {
+        return .Ok(())
+    }
+    .Err(cli_err_hint(
+        "PARSE_ERROR",
+        "unknown gas preset '${name}' for the fireball scene",
+        "Gas presets: smoke, fire, explosion, steam, custom (ba fluid presets).",
+    ))
+}
+
+priv fn fld_json_desc(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { .. } => "boolean"
+        .Number { .. } => "number"
+        .Str { .. } => "string"
+        .List { .. } => "sequence"
+        .Object { .. } => "map"
+    }
+}
+
+priv fn fld_parse_json(raw: str, message_prefix: str) -> Result<std.json.Value, CliError> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    match parsed {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(fld_perr("${message_prefix}: ${std.json.Bad.format(e)}"))
+    }
+}
+
+priv fn fld_solve_parse(args: Vec<str>) -> Result<FldSolveOpts, CliError> needs { std.sys.Env, std.sys.Fs } {
+    let scene_info = fld_scene_default()
+    let scene_name = scene_info.0
+    let gas = scene_info.1
+    let is_adhesion = scene_info.2
+    let _ = is_adhesion
+    let rain_scene = false
+    let preset: Option<str> = .None
+    let rain: Option<std.json.Value> = .None
+    let has_res = false
+    let res_x = 128u32
+    let res_y = 128u32
+    let res_z = 128u32
+    let frames = FLD_DEFAULT_SOLVE_FRAMES
+    let particles: Option<u32> = .None
+    let out_dir: Option<str> = .None
+    let format_explicit: Option<str> = .None
+    let frame_start = 1u32
+    let layers: Option<Vec<str>> = .None
+    let stride = 1u32
+    let preroll = 0u32
+    let receivers_auto = true
+    let allow_coarse = false
+    let surface_scale: Option<u32> = .None
+    let recipe: Option<std.json.Value> = .None
+    let thin_film = false
+    let shallow_water = false
+    let no_mesh = false
+    let flags = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let token = args[i].clone()
+        let flag_name = if fld_split_once_byte(token.clone(), 61u8) is .Some(pair) { pair.0.clone() } else { token.clone() }
+        if flag_name == "--scene" && flags.contains("--scene") {
+            return .Err(fld_perr("supply --scene only once"))
+        }
+        flags.push(flag_name.clone())
+        if token == "--scene" || std.text.starts_with(token, "--scene=") {
+            let taken = fld_take_value(args.clone(), i, "--scene")?
+            let value = taken.0
+            i = taken.1
+            if value == "rain" {
+                rain_scene = true
+            } else {
+                let parsed_scene = fld_scene_parse(value)?
+                scene_name = parsed_scene.0
+                gas = parsed_scene.1
+            }
+        } else if token == "--preset" || std.text.starts_with(token, "--preset=") {
+            let taken = fld_take_value(args.clone(), i, "--preset")?
+            preset = .Some(taken.0)
+            i = taken.1
+        } else if token == "--rain" || std.text.starts_with(token, "--rain=") {
+            let taken = fld_take_value(args.clone(), i, "--rain")?
+            let parsed = fld_parse_json(taken.0.clone(), "--rain expects a JSON object")?
+            if !parsed.is_object() {
+                return .Err(fld_perr("--rain expects a JSON object: invalid type: ${fld_json_desc(parsed)}, expected a map"))
+            }
+            rain = .Some(parsed)
+            i = taken.1
+        } else if token == "--res" || std.text.starts_with(token, "--res=") {
+            let taken = fld_take_value(args.clone(), i, "--res")?
+            let r = fld_parse_resolution(taken.0)?
+            has_res = true
+            res_x = r.0
+            res_y = r.1
+            res_z = r.2
+            i = taken.1
+        } else if token == "--frames" || std.text.starts_with(token, "--frames=") {
+            let taken = fld_take_value(args.clone(), i, "--frames")?
+            frames = fld_parse_count(taken.0, "--frames")?
+            i = taken.1
+        } else if token == "--layers" || std.text.starts_with(token, "--layers=") {
+            let taken = fld_take_value(args.clone(), i, "--layers")?
+            let raw = taken.0
+            let parts = std.text.split(raw, ",")
+            let list = Vec.with_capacity<str>(parts.len())
+            for p in parts {
+                let t = p.trim()
+                if t == "liquid" || t == "spray" || t == "wetting" || t == "thin_film" || t == "shallow_water" || t == "vdb" {
+                    list.push(t)
+                } else {
+                    return .Err(fld_perr("--layers: unknown variant `${t}`, expected one of `liquid`, `spray`, `wetting`, `thin_film`, `shallow_water`, `vdb`"))
+                }
+            }
+            layers = .Some(list)
+            i = taken.1
+        } else if token == "--stride" || std.text.starts_with(token, "--stride=") {
+            let taken = fld_take_value(args.clone(), i, "--stride")?
+            stride = fld_parse_count(taken.0, "--stride")?
+            i = taken.1
+        } else if token == "--preroll" || std.text.starts_with(token, "--preroll=") {
+            let taken = fld_take_value(args.clone(), i, "--preroll")?
+            preroll = fld_parse_nonneg(taken.0, "--preroll")?
+            i = taken.1
+        } else if token == "--frame-start" || std.text.starts_with(token, "--frame-start=") {
+            let taken = fld_take_value(args.clone(), i, "--frame-start")?
+            frame_start = fld_parse_nonneg(taken.0, "--frame-start")?
+            i = taken.1
+        } else if token == "--receivers" || std.text.starts_with(token, "--receivers=") {
+            let taken = fld_take_value(args.clone(), i, "--receivers")?
+            if taken.0 == "auto" {
+                receivers_auto = true
+            } else if taken.0 == "none" {
+                receivers_auto = false
+            } else {
+                return .Err(fld_perr("--receivers expects auto or none"))
+            }
+            i = taken.1
+        } else if token == "--allow-coarse" {
+            allow_coarse = true
+            i = i + 1
+        } else if token == "--surface-scale" || std.text.starts_with(token, "--surface-scale=") {
+            let taken = fld_take_value(args.clone(), i, "--surface-scale")?
+            let scale = fld_parse_count(taken.0, "--surface-scale")?
+            if scale > 2u32 {
+                return .Err(fld_perr("--surface-scale expects 1 or 2"))
+            }
+            surface_scale = .Some(scale)
+            i = taken.1
+        } else if token == "--recipe" || std.text.starts_with(token, "--recipe=") {
+            let taken = fld_take_value(args.clone(), i, "--recipe")?
+            recipe = .Some(fld_parse_json(taken.0, "--recipe expects liquid JSON")?)
+            i = taken.1
+        } else if token == "--thin-film" {
+            thin_film = true
+            i = i + 1
+        } else if token == "--shallow-water" {
+            shallow_water = true
+            i = i + 1
+        } else if token == "--particles" || std.text.starts_with(token, "--particles=") {
+            let taken = fld_take_value(args.clone(), i, "--particles")?
+            particles = .Some(fld_parse_count(taken.0, "--particles")?)
+            i = taken.1
+        } else if token == "--out-dir" || std.text.starts_with(token, "--out-dir=") {
+            let taken = fld_take_value(args.clone(), i, "--out-dir")?
+            out_dir = .Some(fld_resolve_out_dir(taken.0)?)
+            i = taken.1
+        } else if token == "--format" || std.text.starts_with(token, "--format=") {
+            let taken = fld_take_value(args.clone(), i, "--format")?
+            format_explicit = .Some(fld_format_parse(taken.0)?)
+            i = taken.1
+        } else if token == "--no-mesh" {
+            no_mesh = true
+            i = i + 1
+        } else if token == "--json" || token == "--pretty" {
+            i = i + 1
+        } else if std.text.starts_with(token, "-") {
+            return .Err(fld_aerr("unknown flag '${token}' for 'ba fluid solve'"))
+        } else {
+            return .Err(fld_aerr("unexpected argument '${token}' for 'ba fluid solve'"))
+        }
+    }
+    if rain_scene {
+        let idx: u64 = 0
+        while idx < flags.len() {
+            let flag = flags[idx].clone()
+            if flag == "--json" || flag == "--pretty" {
+                idx = idx + 1
+                continue
+            }
+            let allowed = flag == "--scene" || flag == "--preset" || flag == "--rain"
+                || flag == "--particles" || flag == "--frames" || flag == "--frame-start"
+                || flag == "--out-dir"
+            if !allowed {
+                return .Err(cli_err_hint(
+                    "PARSE_ERROR",
+                    "${flag} is not supported with --scene rain",
+                    "Use --rain JSON for rain settings, including shallow_water and thin_film.",
+                ))
+            }
+            let prev: u64 = 0
+            while prev < idx {
+                if flags[prev] == flag {
+                    return .Err(fld_perr("supply ${flag} only once"))
+                }
+                prev = prev + 1
+            }
+            idx = idx + 1
+        }
+        return .Ok(FldSolveOpts {
+            rain_scene,
+            scene_name,
+            gas,
+            preset,
+            rain,
+            has_res,
+            res_x,
+            res_y,
+            res_z,
+            frames,
+            particles,
+            out_dir,
+            format: .None,
+            frame_start,
+            layers,
+            stride,
+            preroll,
+            receivers_auto,
+            allow_coarse,
+            surface_scale,
+            recipe,
+            thin_film,
+            shallow_water,
+            no_mesh,
+        })
+    }
+    if rain is .Some(_) {
+        return .Err(fld_perr("--rain requires --scene rain"))
+    }
+    let effective_format: str = if gas {
+        if format_explicit is .None || format_explicit is .Some("vdb") {
+            "vdb"
+        } else {
+            let ext = format_explicit ?? ""
+            return .Err(cli_err_hint(
+                "PARSE_ERROR",
+                "--format ${ext} is not a gas format: the fireball scene exports .vdb only",
+                "Pipe the fireball scene through --format vdb, or pick --scene blood.",
+            ))
+        }
+    } else if format_explicit is .None {
+        "bfluid"
+    } else if format_explicit is .Some("vdb") {
+        return .Err(cli_err_hint(
+            "PARSE_ERROR",
+            "--format vdb needs a gas scene: blood and adhesion are liquid scenes",
+            "Use --format bfluid, ply or obj, or --scene fireball for .vdb.",
+        ))
+    } else {
+        format_explicit ?? "bfluid"
+    }
+    let fmt = effective_format.clone()
+    let sidecar = fmt == "ply" || fmt == "obj"
+    if no_mesh && sidecar {
+        return .Err(cli_err_hint(
+            "PARSE_ERROR",
+            "--no-mesh cannot write .${fmt}: it is the surface mesh itself",
+            "Drop --no-mesh or use --format bfluid.",
+        ))
+    }
+    if (thin_film || shallow_water) && gas {
+        return .Err(fld_perr("--thin-film and --shallow-water require a liquid scene"))
+    }
+    .Ok(FldSolveOpts {
+        rain_scene,
+        scene_name,
+        gas,
+        preset,
+        rain,
+        has_res,
+        res_x,
+        res_y,
+        res_z,
+        frames,
+        particles,
+        out_dir,
+        format: .Some(effective_format),
+        frame_start,
+        layers,
+        stride,
+        preroll,
+        receivers_auto,
+        allow_coarse,
+        surface_scale,
+        recipe,
+        thin_film,
+        shallow_water,
+        no_mesh,
+    })
+}
+
+priv fn fld_bench_parse(args: Vec<str>) -> Result<FldBenchOpts, CliError> {
+    let scene_name = "blood"
+    let gas = false
+    let is_adhesion = false
+    let res_x = 128u32
+    let res_y = 128u32
+    let res_z = 128u32
+    let frames = FLD_DEFAULT_BENCH_FRAMES
+    let particles = FLD_DEFAULT_PARTICLES
+    let no_mesh = false
+    let i: u64 = 0
+    while i < args.len() {
+        let token = args[i].clone()
+        if token == "--scene" || std.text.starts_with(token, "--scene=") {
+            let taken = fld_take_value(args.clone(), i, "--scene")?
+            let name = taken.0
+            i = taken.1
+            if name == "rain" {
+                return .Err(fld_perr("--scene rain requires ba fluid solve"))
+            }
+            let parsed_scene = fld_scene_parse(name)?
+            scene_name = parsed_scene.0
+            gas = parsed_scene.1
+            is_adhesion = parsed_scene.2
+        } else if token == "--res" || std.text.starts_with(token, "--res=") {
+            let taken = fld_take_value(args.clone(), i, "--res")?
+            let r = fld_parse_resolution(taken.0)?
+            res_x = r.0
+            res_y = r.1
+            res_z = r.2
+            i = taken.1
+        } else if token == "--frames" || std.text.starts_with(token, "--frames=") {
+            let taken = fld_take_value(args.clone(), i, "--frames")?
+            frames = fld_parse_count(taken.0, "--frames")?
+            i = taken.1
+        } else if token == "--particles" || std.text.starts_with(token, "--particles=") {
+            let taken = fld_take_value(args.clone(), i, "--particles")?
+            particles = fld_parse_count(taken.0, "--particles")?
+            i = taken.1
+        } else if token == "--no-mesh" {
+            no_mesh = true
+            i = i + 1
+        } else if token == "--json" || token == "--pretty" {
+            i = i + 1
+        } else if std.text.starts_with(token, "-") {
+            return .Err(fld_aerr("unknown flag '${token}' for 'ba fluid bench'"))
+        } else {
+            return .Err(fld_aerr("unexpected argument '${token}' for 'ba fluid bench'"))
+        }
+    }
+    if is_adhesion {
+        return .Err(cli_err_hint(
+            "PARSE_ERROR",
+            "--scene adhesion is a solve scene: ba fluid bench runs blood or fireball",
+            "Use --scene blood or --scene fireball (see ba fluid solve --scene adhesion).",
+        ))
+    }
+    .Ok(FldBenchOpts { scene_name, gas, is_adhesion, res_x, res_y, res_z, frames, particles, no_mesh })
+}
+
+priv fn fld_rt_call(sub: u8, params: std.json.Value) -> Result<std.json.Value, CliError>
+    needs { ba_bridge.Bridge, std.sys.Stdio } {
+    let raw = std.json.Value.encode(params)
+    let payload = Vec.new<u8>()
+    payload.push_byte(sub)
+    ba_bridge.push_lp(mut payload, std.bytes.of_str(raw))
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FLUID_OP, payload)
+    if rc == 0 {
+        let out = ba_bridge.take_out_str()
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(out)
+        match parsed {
+            .Ok(v) => return .Ok(v)
+            .Err(_) => return .Err(cli_err_internal("invalid fluid response JSON"))
+        }
+    }
+    if rc == 1 {
+        let out = ba_bridge.take_out_str()
+        return .Err(cli_err_from_json(out))
+    }
+    .Err(cli_err_internal(ba_bridge.take_err_str()))
+}
+
+priv fn fld_acquire(g: Globals, workload: str) -> Result<(u64, f64), CliError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ba_supervisor.SupOs } {
+    let cfg = match cli_load_config() {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    if cfg.gpu_slots == 0u64 {
+        return .Ok((0u64, 0.0))
+    }
+    if std.sys.Env.var("BA_GPU_SLOT_HELD") is .Some(held) {
+        if held.len() > 0 {
+            return .Err(cli_err_hint(
+                "VALIDATION_ERROR",
+                "Nested GPU reservation: run Baku directly outside gpu run",
+                "",
+            ))
+        }
+    }
+    let explicit_session = g.has_session || (std.sys.Env.var_non_empty("BAKU_SESSION") is .Some(_))
+    let session = if explicit_session {
+        session_name(g)
+    } else {
+        workload.clone()
+    }
+    let root = cli_runtime_root(g)
+    let prefix = ba_supervisor.gpu_slot_prefix(cfg, root)
+    let priority = cfg.gpu_priority_of(session.clone())
+    let req = std.json.object()
+    req.push("slots", std.json.Value.from_u64(cfg.gpu_slots))
+    req.push("min_free_mib", std.json.Value.from_u64(cfg.gpu_min_free_mib))
+    req.push("prefix", std.json.Value.Str { value: prefix.clone() })
+    req.push("holder", std.json.Value.Str { value: session.clone() })
+    req.push("holder_lock", std.json.Value.Null)
+    req.push("priority", std.json.Value.from_i64(priority.to_i64()))
+    req.push("expected_mib", std.json.Value.from_u64(0u64))
+    req.push("refresh_ms", std.json.Value.from_u64(0u64))
+    let start_ns = std.sys.Clock.now()
+    let waiter = match ba_supervisor.gs_enqueue(req.finish()) {
+        .Ok(h) => h
+        .Err(e) => return .Err(cli_err("GPU_BUSY", e))
+    }
+    let last_reason = ""
+    let have_last = false
+    let last_pos = 0u64
+    let last_emit_ns = 0u64
+    loop {
+        let polled = ba_supervisor.gs_poll(waiter, 2u8, 0u64)
+        match polled {
+            .Err(e) => {
+                ba_supervisor.gs_cancel(waiter)
+                return .Err(cli_err("GPU_BUSY", e))
+            }
+            .Ok(res) => {
+                let admitted = res.0
+                let val = res.1
+                if admitted {
+                    let handle = ba_protocol.json_u64(val, "slot_handle") ?? 0u64
+                    let now = std.sys.Clock.now()
+                    let waited_ms = (now - start_ns).to_f64() / 1000000.0
+                    return .Ok((handle, waited_ms))
+                }
+                let reason = ba_protocol.json_str(val, "reason") ?? "slot"
+                let position = ba_protocol.json_u64(val, "position") ?? 0u64
+                let queued = ba_protocol.json_u64(val, "queued") ?? 0u64
+                let now = std.sys.Clock.now()
+                let should_emit = false
+                if !have_last {
+                    should_emit = true
+                } else if reason != last_reason || position != last_pos {
+                    should_emit = true
+                } else if now - last_emit_ns >= 5000000000u64 {
+                    should_emit = true
+                }
+                if should_emit {
+                    have_last = true
+                    last_reason = reason.clone()
+                    last_pos = position
+                    last_emit_ns = now
+                    let event = std.json.object()
+                    event.push("stage", std.json.Value.Str { value: "gpu_wait" })
+                    event.push("session", std.json.Value.Str { value: session.clone() })
+                    event.push("waiting_for", std.json.Value.Str { value: reason.clone() })
+                    event.push("position", std.json.Value.from_u64(position))
+                    event.push("queued", std.json.Value.from_u64(queued))
+                    std.sys.Stdio.eprintln(ba_protocol.json_encode_sorted(event.finish()))
+                }
+                let sleep_ms = ba_protocol.json_u64(val, "sleep_ms") ?? 20u64
+                std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+            }
+        }
+    }
+}
+
+priv fn fld_solve_params(opts: FldSolveOpts, wait_ms: f64) -> std.json.Value {
+    let p = std.json.object()
+    if opts.rain_scene {
+        p.push("scene", std.json.Value.Str { value: "rain" })
+    } else {
+        p.push("scene", std.json.Value.Str { value: opts.scene_name.clone() })
+    }
+    if opts.preset is .Some(name) {
+        p.push("preset", std.json.Value.Str { value: name.clone() })
+    }
+    if opts.rain is .Some(r) {
+        p.push("rain", r.clone())
+    }
+    if opts.has_res {
+        let arr = ba_protocol.json_empty_arr()
+        ba_protocol.json_arr_push(mut arr, std.json.Value.from_u64(opts.res_x.to_u64()))
+        ba_protocol.json_arr_push(mut arr, std.json.Value.from_u64(opts.res_y.to_u64()))
+        ba_protocol.json_arr_push(mut arr, std.json.Value.from_u64(opts.res_z.to_u64()))
+        p.push("res", arr)
+    }
+    p.push("frames", std.json.Value.from_u64(opts.frames.to_u64()))
+    if opts.layers is .Some(list) {
+        let arr = ba_protocol.json_empty_arr()
+        for item in list {
+            ba_protocol.json_arr_push(mut arr, std.json.Value.Str { value: item.clone() })
+        }
+        p.push("layers", arr)
+    }
+    if opts.stride != 1u32 {
+        p.push("stride", std.json.Value.from_u64(opts.stride.to_u64()))
+    }
+    if opts.preroll != 0u32 {
+        p.push("preroll", std.json.Value.from_u64(opts.preroll.to_u64()))
+    }
+    p.push("frame_start", std.json.Value.from_u64(opts.frame_start.to_u64()))
+    if !opts.rain_scene {
+        p.push("receivers", std.json.Value.Str { value: if opts.receivers_auto { "auto" } else { "none" } })
+        if opts.allow_coarse {
+            p.push("allow_coarse", std.json.Value.Bool { value: true })
+        }
+        if opts.surface_scale is .Some(s) {
+            p.push("surface_scale", std.json.Value.from_u64(s.to_u64()))
+        }
+        if opts.recipe is .Some(r) {
+            p.push("recipe", r.clone())
+        }
+        if opts.thin_film {
+            p.push("thin_film", std.json.Value.Bool { value: true })
+        }
+        if opts.shallow_water {
+            p.push("shallow_water", std.json.Value.Bool { value: true })
+        }
+        if opts.no_mesh {
+            p.push("no_mesh", std.json.Value.Bool { value: true })
+        }
+        if opts.format is .Some(f) {
+            p.push("format", std.json.Value.Str { value: f.clone() })
+        }
+    }
+    if opts.particles is .Some(n) {
+        p.push("particles", std.json.Value.from_u64(n.to_u64()))
+    }
+    if opts.out_dir is .Some(d) {
+        p.push("out_dir", std.json.Value.Str { value: d.clone() })
+    }
+    p.push("gpu_wait_ms", std.json.Value.from_f64(wait_ms))
+    p.finish()
+}
+
+priv fn fld_print_coarse_warnings(value: std.json.Value) needs { std.sys.Stdio } {
+    if ba_protocol.json_obj_get(value.clone(), "warnings") is .Some(w) {
+        if w is .List { items } {
+            let i: u64 = 0
+            while i < items.len() {
+                let item = items[i].clone()
+                let code = ba_protocol.json_str(item.clone(), "code") ?? ""
+                if code == "COARSE_LIQUID_VOXEL" {
+                    let message = ba_protocol.json_str(item.clone(), "message") ?? ""
+                    let hint = ba_protocol.json_str(item, "fix_hint") ?? ""
+                    std.sys.Stdio.eprintln("${code}: ${message}. ${hint}")
+                }
+                i = i + 1
+            }
+        }
+    }
+}
+
+priv fn fld_run_presets(g: Globals, rest: Vec<str>) -> Result<i32, CliError>
+    needs { ba_bridge.Bridge, std.sys.Stdio } {
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest[i] != "--json" {
+            return .Err(cli_err_hint(
+                "PARSE_ERROR",
+                "unexpected argument '${rest[i]}' for 'ba fluid presets'",
+                "Usage: ba fluid presets (it always prints JSON)",
+            ))
+        }
+        i = i + 1
+    }
+    let value = fld_rt_call(4u8, std.json.Value.Null)?
+    cli_print_json(value, g.pretty)
+    .Ok(EXIT_OK)
+}
+
+priv fn fld_validate_solve_semantics(opts: FldSolveOpts) -> Result<(), CliError> {
+    let end_u64 = opts.frame_start.to_u64() + opts.frames.to_u64() - 1u64
+    if end_u64 > 4294967295u64 {
+        return .Err(fld_perr("fluid frame range exceeds u32"))
+    }
+    if opts.rain_scene {
+        if opts.frame_start == 0u32 {
+            return .Err(fld_perr("--frame-start must be at least 1 for rain"))
+        }
+        if opts.preset is .Some(_) {
+            if opts.rain is .Some(r) {
+                if ba_protocol.json_obj_get(r.clone(), "preset").is_some() {
+                    return .Err(fld_perr("supply the preset once with --preset or in --rain"))
+                }
+            }
+        }
+        if opts.particles is .Some(_) {
+            if opts.rain is .Some(r) {
+                if ba_protocol.json_obj_get(r.clone(), "drops").is_some() {
+                    return .Err(fld_perr("supply drops once with --particles or in --rain"))
+                }
+            }
+        }
+        if opts.out_dir is .None {
+            return .Err(cli_err_hint(
+                "PARSE_ERROR",
+                "--scene rain requires --out-dir",
+                "Choose a new or empty directory for the rain cache.",
+            ))
+        }
+        return .Ok(())
+    }
+    if opts.preset is .Some(name) {
+        if opts.gas {
+            fld_check_gas_preset(name)?
+        } else {
+            fld_check_liquid_preset(name)?
+        }
+    }
+    if opts.recipe is .Some(r) {
+        if opts.gas {
+            return .Err(fld_perr("--recipe requires a liquid scene"))
+        }
+        if opts.preset is .Some(_) {
+            let has_preset = ba_protocol.json_obj_get(r.clone(), "preset").is_some()
+            let has_phys = if ba_protocol.json_obj_get(r.clone(), "physics") is .Some(ph) {
+                ba_protocol.json_obj_get(ph, "preset").is_some()
+            } else {
+                false
+            }
+            if has_preset || has_phys {
+                return .Err(fld_perr("supply the preset once with --preset or in --recipe"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn fld_run_solve(g: Globals, args: Vec<str>) -> Result<i32, CliError>
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ba_supervisor.SupOs } {
+    let opts = fld_solve_parse(args)?
+    fld_validate_solve_semantics(opts.clone())?
+    let acquired = fld_acquire(g, "fluid.solve")?
+    let handle = acquired.0
+    let wait_ms = acquired.1
+    let params = fld_solve_params(opts, wait_ms)
+    let res = fld_rt_call(1u8, params)
+    if handle != 0u64 {
+        ba_supervisor.gs_release(handle)
+    }
+    match res {
+        .Err(err) => .Err(err)
+        .Ok(value) => {
+            fld_print_coarse_warnings(value.clone())
+            cli_print_json(value, g.pretty)
+            .Ok(EXIT_OK)
+        }
+    }
+}
+
+priv fn fld_run_bench(g: Globals, args: Vec<str>) -> Result<i32, CliError>
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ba_supervisor.SupOs } {
+    let opts = fld_bench_parse(args)?
+    let acquired = fld_acquire(g, "fluid.bench")?
+    let handle = acquired.0
+    let wait_ms = acquired.1
+    let p = std.json.object()
+    p.push("scene", std.json.Value.Str { value: opts.scene_name.clone() })
+    let res_arr = ba_protocol.json_empty_arr()
+    ba_protocol.json_arr_push(mut res_arr, std.json.Value.from_u64(opts.res_x.to_u64()))
+    ba_protocol.json_arr_push(mut res_arr, std.json.Value.from_u64(opts.res_y.to_u64()))
+    ba_protocol.json_arr_push(mut res_arr, std.json.Value.from_u64(opts.res_z.to_u64()))
+    p.push("res", res_arr)
+    p.push("frames", std.json.Value.from_u64(opts.frames.to_u64()))
+    p.push("particles", std.json.Value.from_u64(opts.particles.to_u64()))
+    if opts.no_mesh {
+        p.push("no_mesh", std.json.Value.Bool { value: true })
+    }
+    p.push("gpu_wait_ms", std.json.Value.from_f64(wait_ms))
+    let res = fld_rt_call(3u8, p.finish())
+    if handle != 0u64 {
+        ba_supervisor.gs_release(handle)
+    }
+    match res {
+        .Err(err) => .Err(err)
+        .Ok(value) => {
+            cli_print_json(value, g.pretty)
+            .Ok(EXIT_OK)
+        }
+    }
+}
+
+/// Execute `ba fluid [args...]` and return the process exit status.
+pub fn exec_fluid(g: Globals, args: Vec<str>) -> i32
+    needs { ba_bridge.Bridge, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ba_supervisor.SupOs } {
+    if args.len() == 0 {
+        return cli_print_err(
+            cli_err_hint(
+                "PARSE_ERROR",
+                "ba fluid needs a subcommand: presets, solve, or bench",
+                FLUID_USAGE,
+            ),
+            g.pretty,
+        )
+    }
+    let sub = args[0].clone()
+    let rest = Vec.with_capacity<str>(args.len() - 1)
+    let k: u64 = 1
+    while k < args.len() {
+        rest.push(args[k].clone())
+        k = k + 1
+    }
+    let outcome: Result<i32, CliError> = if sub == "presets" {
+        fld_run_presets(g, rest)
+    } else if sub == "solve" {
+        fld_run_solve(g, rest)
+    } else if sub == "bench" {
+        fld_run_bench(g, rest)
+    } else {
+        .Err(cli_err_hint("PARSE_ERROR", "unknown fluid subcommand '${sub}'", FLUID_USAGE))
+    }
+    match outcome {
+        .Ok(code) => code
+        .Err(err) => cli_print_err(err, g.pretty)
+    }
+}

@@ -150,24 +150,45 @@ priv fn actor_root_session_bsl(root: str, session: str) -> Vec<u8> {
     codec_encode_bsl_strs(items)
 }
 
-priv fn actor_transition_free(eng: u64, h: u64) needs { ba_bridge.Bridge } {
+priv fn actor_transition_free(h: u64) needs { ba_supervisor.SupOs } {
     if h != 0u64 {
-        let b = codec_u64_le(h)
-        let _ = ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_TRANSITION_FREE, b)
+        match ba_supervisor.sos_ht_take(h) {
+            .Some(raw) => {
+                if raw.len() >= 8u64 {
+                    let fd_u = ba_bridge.read_u64_le(raw, 0u64)
+                    ba_supervisor.file_lock_release(ba_supervisor.FileLock { fd: fd_u.to_i64(), path: "" })
+                }
+            },
+            .None => {},
+        }
     }
 }
 
-priv fn actor_encode_stopping_legacy(has_id: bool, req_id: str) -> Option<Vec<u8>> needs { ba_bridge.Bridge } {
-    let w = BinWriter.with_capacity(24u64 + req_id.len())
-    w.write_u32(ba_bridge.CTRL_STOPPING_ERR)
+priv fn actor_transition_lock(root: str, session: str) -> Result<u64, str> needs { ba_supervisor.SupOs, std.sys.Fs } {
+    match ba_supervisor.parking_transition_lock(root, session) {
+        .Ok(l) => {
+            let fd_bytes = codec_u64_le(l.fd.to_u64())
+            let h = ba_supervisor.sos_ht_put(9u32, fd_bytes)
+            if h == 0u64 {
+                ba_supervisor.file_lock_release(l)
+                return .Err("transition lock handle space exhausted")
+            }
+            .Ok(h)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn actor_encode_stopping_legacy(has_id: bool, req_id: str) -> Option<Vec<u8>> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+    let w = BinWriter.with_capacity(20u64 + req_id.len())
     w.write_bool(has_id)
     w.write_lp_str(if has_id { req_id } else { "" })
     w.write_u64(0u64) // elapsed_ms = 0.0 (IEEE-754)
     let payload = BinWriter.into_vec(move w)
-    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_CTRL, payload) != 0 {
-        return .None
+    match proto_encode_ctrl(ba_bridge.CTRL_STOPPING_ERR, payload) {
+        .Ok(out) => .Some(out),
+        .Err(_) => .None,
     }
-    .Some(ba_bridge.take_out_bytes())
 }
 
 priv fn actor_encode_legacy_err(
@@ -188,10 +209,10 @@ priv fn actor_encode_legacy_err(
     items.push("0")
     items.push("0")
     let payload = codec_encode_bsl_strs(items)
-    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_ENCODE_ERR, payload) != 0 {
-        return .None
+    match proto_legacy_encode_err(payload) {
+        .Ok(out) => .Some(out),
+        .Err(_) => .None,
     }
-    .Some(ba_bridge.take_out_bytes())
 }
 
 priv fn actor_encode_bku1_err(req_id: u32, code: str, message: str, hint: str) -> Option<Vec<u8>> needs { ba_bridge.Bridge } {
@@ -204,20 +225,25 @@ priv fn actor_encode_bku1_err(req_id: u32, code: str, message: str, hint: str) -
     w.write_u32(req_id)
     w.write_bytes(bsl)
     let payload = BinWriter.into_vec(move w)
-    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_BKU1_ENCODE_ERR, payload) != 0 {
-        return .None
+    match proto_bku1_encode_err(payload) {
+        .Ok(out) => .Some(out),
+        .Err(_) => .None,
     }
-    .Some(ba_bridge.take_out_bytes())
 }
 
 priv fn actor_extract_legacy_id(raw_req: [u8]) -> (bool, str) needs { ba_bridge.Bridge } {
     if raw_req.is_empty() {
         return (false, "")
     }
-    if ba_bridge.Bridge.eng_proto(ba_bridge.PROTO_LEGACY_DECODE, raw_req) != 0 {
-        return (false, "")
+    let out = Vec.new<u8>()
+    match proto_legacy_decode(raw_req) {
+        .Ok((0, data)) => {
+            out = data
+        },
+        _ => {
+            return (false, "")
+        },
     }
-    let out = ba_bridge.take_out_bytes()
     let r = BinReader.new(out)
     let .Some(_proto) = r.read_u32() else { return (false, "") }
     let .Some(has_id) = r.read_bool() else { return (false, "") }
@@ -225,7 +251,7 @@ priv fn actor_extract_legacy_id(raw_req: [u8]) -> (bool, str) needs { ba_bridge.
     (has_id, move id)
 }
 
-priv fn actor_send_legacy_stopping(reply_chan: u64, has_id: bool, req_id: str) needs { Os, ba_bridge.Bridge } {
+priv fn actor_send_legacy_stopping(reply_chan: u64, has_id: bool, req_id: str) needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     if reply_chan == 0u64 {
         return
     }
@@ -405,7 +431,7 @@ priv fn actor_drain_jobs(
     ctx: DaemonCtx,
     eng: u64,
     mut st: ActorState,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     while !actor_is_stopping(ctx, st) {
         let .Some(job) = jobs_take_next() else {
             break
@@ -510,7 +536,7 @@ priv fn actor_handle_dispatch(
     reply_chan: u64,
     cancel_h: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
     let r = BinReader.new(data)
     let .Some(scene_replace_u8) = r.read_u8() else {
         actor_send_err_str(reply_chan, "malformed MSG_DISPATCH")
@@ -594,7 +620,7 @@ priv fn actor_handle_run_blood(
     reply_chan: u64,
     cancel_h: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, ba_supervisor.SupOs } {
     let r = BinReader.new(data)
     let .Some(plugin_path) = r.read_lp_str() else {
         actor_send_err_str(reply_chan, "malformed MSG_RUN_BLOOD")
@@ -695,7 +721,7 @@ priv fn actor_handle_bin_rpc(
     reply_chan: u64,
     cancel_h: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env } {
     let r = BinReader.new(data)
     let .Some(op) = r.read_u8() else {
         actor_send_err_str(reply_chan, "malformed MSG_BIN_RPC")
@@ -942,7 +968,7 @@ priv fn actor_handle_msg(
     id: u64,
     aux: u64,
     data: [u8],
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env } {
     if tag == MSG_WAKE {
         return
     }
@@ -986,7 +1012,7 @@ priv fn actor_handle_msg(
     }
 }
 
-priv fn actor_refuse_queued_msg(tag: u32, id: u64, aux: u64, data: [u8]) needs { Os, ba_bridge.Bridge } {
+priv fn actor_refuse_queued_msg(tag: u32, id: u64, aux: u64, data: [u8]) needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
     if tag == MSG_DISPATCH {
         let r = BinReader.new(data)
         let req_id = ""
@@ -1115,7 +1141,7 @@ pub fn actor_run(
     opts: DaemonOptions,
     init_dirty: bool,
     config_path: str,
-) -> ActorResult needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+) -> ActorResult needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env } {
     actor_set_engine_ready(true)
 
     let st = ActorState {
@@ -1236,32 +1262,24 @@ pub fn actor_run(
                 continue
             }
 
-            let rs_bsl = actor_root_session_bsl(opts.runtime_root, opts.session_id)
-            let lock_rc = ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_TRANSITION_LOCK, rs_bsl)
-            if lock_rc != 0 {
-                let err = ba_bridge.take_err_str()
-                os_log("parking refused: ${err}")
-                actor_decline_upgrade(upgrade)
-                if !has_upgrade && actor_try_begin_idle_exit(ctx) {
-                    reason = "idle timeout"
-                    break
-                }
-                continue
+            let transition_h = 0u64
+            match actor_transition_lock(opts.runtime_root, opts.session_id) {
+                .Ok(h) => {
+                    transition_h = h
+                },
+                .Err(err) => {
+                    os_log("parking refused: ${err}")
+                    actor_decline_upgrade(upgrade)
+                    if !has_upgrade && actor_try_begin_idle_exit(ctx) {
+                        reason = "idle timeout"
+                        break
+                    }
+                    continue
+                },
             }
-            let lock_bytes = ba_bridge.take_out_bytes()
-            if lock_bytes.len() < 8u64 {
-                os_log("parking refused: invalid transition lock handle")
-                actor_decline_upgrade(upgrade)
-                if !has_upgrade && actor_try_begin_idle_exit(ctx) {
-                    reason = "idle timeout"
-                    break
-                }
-                continue
-            }
-            let transition_h = ba_bridge.read_u64_le(lock_bytes, 0u64)
 
             if !ctx_begin_park(ctx) {
-                actor_transition_free(eng, transition_h)
+                actor_transition_free(transition_h)
                 actor_decline_upgrade(upgrade)
                 continue
             }
@@ -1272,14 +1290,14 @@ pub fn actor_run(
                 || (has_upgrade && (st.dirty || !actor_is_idle(ctx)))
             {
                 ctx_abort_park(ctx)
-                actor_transition_free(eng, transition_h)
+                actor_transition_free(transition_h)
                 actor_decline_upgrade(upgrade)
                 continue
             }
 
             let .Some(job_history_bin) = jobs_checkpoint_bin() else {
                 ctx_abort_park(ctx)
-                actor_transition_free(eng, transition_h)
+                actor_transition_free(transition_h)
                 actor_decline_upgrade(upgrade)
                 continue
             }
@@ -1302,12 +1320,14 @@ pub fn actor_run(
                 Os.mutex_lock(ctx.upgrade_mtx)
                 handoff = transition_h
                 if ctx_is_stopping(ctx) {
-                    let close_rc = ba_bridge.Bridge.eng_checkpoint(eng, ba_bridge.CKPT_CLOSE, rs_bsl)
-                    if close_rc != 0 {
-                        close_err = ba_bridge.take_err_str()
-                        if close_err.is_empty() {
-                            close_err = "failed to close checkpoint during shutdown"
-                        }
+                    match ba_supervisor.parking_close(opts.runtime_root, opts.session_id) {
+                        .Ok(_) => {},
+                        .Err(err) => {
+                            close_err = err
+                            if close_err.is_empty() {
+                                close_err = "failed to close checkpoint during shutdown"
+                            }
+                        },
                     }
                     if upgrade is .Some(up) {
                         actor_reply_upgrade(up.reply_chan, false)
@@ -1329,7 +1349,7 @@ pub fn actor_run(
             } else {
                 let err = ba_bridge.take_err_str()
                 os_log("parking refused: ${err}")
-                actor_transition_free(eng, transition_h)
+                actor_transition_free(transition_h)
                 if has_upgrade {
                     ctx_abort_park(ctx)
                     actor_decline_upgrade(upgrade)

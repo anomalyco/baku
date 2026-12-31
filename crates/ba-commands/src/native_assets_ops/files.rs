@@ -5,7 +5,7 @@
 //! link followed to its target, and a publication that replaces every
 //! destination or none.
 use super::{failed, invalid};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_core::engine_abi::{CommandError, ErrorCode};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -324,7 +324,7 @@ fn publish_all(outputs: Vec<Output>, created: &mut Vec<PathBuf>) -> Result<(), C
                 std::fs::write(&path, bytes)?;
                 let _ = std::fs::remove_file(&file);
             } else {
-                ba_protocol::platform::replace_file(&file, &path)?;
+                ba_core::engine_abi::platform::replace_file(&file, &path)?;
             }
             Ok(previous)
         })();
@@ -349,7 +349,7 @@ fn publish_all(outputs: Vec<Output>, created: &mut Vec<PathBuf>) -> Result<(), C
             None => {
                 let _ = std::fs::remove_file(&path);
             }
-            Some(aside) => match ba_protocol::platform::replace_file(&aside, &path) {
+            Some(aside) => match ba_core::engine_abi::platform::replace_file(&aside, &path) {
                 Ok(()) => {
                     let _ = aside.keep();
                 }

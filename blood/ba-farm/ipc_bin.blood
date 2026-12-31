@@ -216,7 +216,7 @@ priv fn ipcb_permit_id_hex(op: Hash32) -> str needs {} {
 }
 
 priv fn ipcb_scope_gen(root: str, session: str)
-    -> (Hash32, Option<Id16>) needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+    -> (Hash32, Option<Id16>) needs { FarmOs, std.sys.Fs, ba_bridge.Bridge , ba_supervisor.SupOs } fails { FarmError } {
     let tpaths = trust_paths(root)?
     let names = trust_names_new(tpaths.farm_state_dir, root, tpaths.trust_base, tpaths.config_file)
     let scope = trust_names_scope(names)
@@ -259,7 +259,7 @@ priv fn ipcb_read_live(s: view IpcStream, timeout_ms: u64) -> WireMsg
 }
 
 priv fn ipcb_open_client(root: str, session: str, permit: Option<str>)
-    -> (IpcStream, Hash32, Option<Id16>) needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+    -> (IpcStream, Hash32, Option<Id16>) needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge , ba_supervisor.SupOs } fails { FarmError } {
     let (scope, generation) = ipcb_scope_gen(root, session)?
     let has_permit = permit is .Some
     if generation is .None && !has_permit {
@@ -1318,7 +1318,7 @@ priv fn ipcb_refused_parts(body: [u8]) -> (str, str, str) fails { FarmError } {
 
 pub fn ipcb_client_remote_run(root: str, session: str, permit: Option<str>,
     worker: Option<str>, spec_bytes: [u8], bundle_path: str) -> Vec<u8>
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs }
     fails { FarmError } {
     let opened = ipcb_open_client(root, session, permit)?
     let st = opened.0
@@ -1389,7 +1389,7 @@ pub fn ipcb_client_remote_run(root: str, session: str, permit: Option<str>,
 
 pub fn ipcb_client_start_remote(root: str, session: str, permit: Option<str>,
     pin_bytes: [u8], spec: RunSpec) -> BrokerStart
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs }
     fails { FarmError } {
     let opened = ipcb_open_client(root, session, permit)?
     let st = opened.0
@@ -1483,7 +1483,7 @@ priv fn ipcb_pull_receive(s: view IpcStream, fd: i32) -> (u64, [u8; 32], Hash32)
 
 pub fn ipcb_client_pull_scene(root: str, session: str, permit: Option<str>,
     pin_bytes: [u8], dest_path: str) -> (u64, Hash32)
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs }
     fails { FarmError } {
     let opened = ipcb_open_client(root, session, permit)?
     let st = opened.0

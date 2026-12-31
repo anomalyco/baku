@@ -6,8 +6,8 @@
 //! cargo test -p ba-commands --features script --test integration -- render_wireframe_gpu --ignored --test-threads=1
 
 use ba_commands::{HandlerRegistry, SessionState};
-use ba_protocol::{BaConfig, GpuMode};
-use ba_spec::SpecRegistry;
+use ba_core::engine_abi::{BaConfig, GpuMode};
+use ba_commands::spec_abi::SpecRegistry;
 use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -99,7 +99,7 @@ impl Harness {
                 &self.specs,
             )
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"));
-        let errors = ba_spec::validate_params(&res, &self.specs.get(cmd).unwrap().result_schema);
+        let errors = ba_commands::spec_abi::check_result(cmd, &res);
         assert!(
             errors.is_empty(),
             "{cmd} result vs schema: {errors:?}\n{res}"

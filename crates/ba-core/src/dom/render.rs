@@ -938,14 +938,14 @@ impl NativeEngine {
     pub fn schema_describe(
         &self,
         params: &Value,
-    ) -> std::result::Result<Value, ba_protocol::CommandError> {
+    ) -> std::result::Result<Value, crate::engine_abi::CommandError> {
         schema_oracle::describe(params)
     }
     pub fn schema_describe_with_poll<F>(
         &self,
         params: &Value,
         poll: F,
-    ) -> std::result::Result<Value, ba_protocol::CommandError>
+    ) -> std::result::Result<Value, crate::engine_abi::CommandError>
     where
         F: FnOnce(&str) -> Option<String>,
     {
@@ -954,7 +954,7 @@ impl NativeEngine {
     pub fn schema_search(
         &self,
         params: &Value,
-    ) -> std::result::Result<Value, ba_protocol::CommandError> {
+    ) -> std::result::Result<Value, crate::engine_abi::CommandError> {
         schema_oracle::search(params)
     }
     /// Extract the active scene's full Blender 5.3 color-management settings

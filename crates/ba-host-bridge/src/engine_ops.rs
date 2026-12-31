@@ -9,39 +9,44 @@
 //!   or any parking/shutdown/idle state machine.
 //! - ZERO spawned threads: every `EngineBox` call runs synchronously on the
 //!   single main thread owned by Blood's actor.
-//! - This module bridges packed LE binary payloads to the existing `ba-protocol`,
-//!   `ba-commands`, `ba-supervisor`, `ba-ui-rpc`, `renderer`, and farm APIs.
+//! - This module bridges packed LE binary payloads to `ba_core::engine_abi`,
+//!   `ba_commands`, `wire_min`, `renderer`, and the control-plane `cp_hook`.
 
 use crate::ServerOptions;
-use crate::server_support::bku2_ext::{self, ExtV2Rpc};
-use crate::server_support::bku2_session::{
+use crate::bku2_ext::{self, ExtV2Rpc};
+use crate::bku2_session::{
     self, ActorBku2Cache, Bku2ActorReq, Bku2SceneSample, Bku2TimelineSample, BlobCas,
 };
-use crate::server_support as server;
-use crate::server_support::{Work, session_rpc};
+use crate::support::{
+    PermitGuard, ShaderCacheInfo, boot_stage as cp_boot_stage,
+    runtime_fs_network as cp_runtime_fs_network, shader_cache_env_info, shader_cache_resolve,
+    shader_cache_trim,
+};
+use crate::wire_min::binary::{self, Call, RenderedFrame, Response as BinResp};
+use crate::wire_min::bku2::{
+    self, ActorRole, BlobRef, Ephemeral, EphemeralKind, EphemeralPayload, Frame,
+    InlineBlob, StateFrame, Topic,
+};
+use crate::wire_min::{Request, Response};
+use ba_commands::engine_os::{self, OwnedDir};
 use ba_commands::handlers::{self, config, jobs as cmd_jobs};
+use ba_commands::spec_abi::SpecRegistry;
 use ba_commands::{Admitted, CommandContext, HandlerRegistry, NativeEngine, SessionState};
-use ba_protocol::error::ErrorBody;
-use ba_protocol::watch::{HEADER, Query, playback};
-use ba_protocol::{
-    BaConfig, CommandError, ErrorCode, PROTOCOL_VERSION, ProgressEvent, Request, Response,
-    keepalive, write_frame_with_limit,
+use ba_core::engine_abi::config::GpuDecision;
+use ba_core::engine_abi::cp_hook::{
+    self, CP_PARK_ABORT, CP_PARK_BEGIN, CP_PARK_FINISH, CP_PARK_PREVIEWS, CP_PARK_QUERY,
 };
-use ba_spec::{CommandPlane, SpecRegistry};
-use ba_supervisor::boot::{self, Stage};
-use ba_ui_rpc::binary::{self, Call, RenderedFrame, Response as BinResp};
-use ba_ui_rpc::bku2::{
-    self, ActionCall, ActorRole, BlobData, BlobPayload, BlobRef, ChunkHeader, Control,
-    DEFAULT_CREDIT_BYTES, DEFAULT_INLINE_LIMIT, ENCODING_RAW, Ephemeral, EphemeralKind,
-    EphemeralPayload, Frame, FrameKind, Hello, InlineBlob, Reply, ReplyStatus, StateFrame, Topic,
-};
+use ba_core::engine_abi::error::ErrorBody;
+use ba_core::engine_abi::platform;
+use ba_core::engine_abi::watch::{HEADER, playback};
+use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode, ProgressEvent};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock, mpsc};
+use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
@@ -58,51 +63,10 @@ pub const FLAG_HAS_SNAPSHOTS: u32 = 64;
 
 pub const CKPT_RESTORE: u32 = 1;
 pub const CKPT_SAVE_COMMIT: u32 = 2;
-pub const CKPT_RESUMED: u32 = 3;
-pub const CKPT_CLOSE: u32 = 4;
-pub const CKPT_FARM_ROTATE: u32 = 5;
-pub const CKPT_TRANSITION_PATH: u32 = 6;
-pub const CKPT_TRANSITION_LOCK: u32 = 7;
-pub const CKPT_TRANSITION_FREE: u32 = 8;
 
 pub const BKU2_KIND_ACTOR_REQ: u32 = 1;
 pub const BKU2_KIND_EXT_V2: u32 = 2;
 pub const BKU2_KIND_GET_BLOB: u32 = 3;
-
-pub const PROTO_BKU1_VALIDATE: u32 = 1;
-pub const PROTO_BKU1_DECODE_CALL: u32 = 2;
-pub const PROTO_BKU1_ENCODE_ERR: u32 = 3;
-pub const PROTO_BKU1_ENCODE_HB: u32 = 4;
-pub const PROTO_BKU1_ENCODE_SAMPLE: u32 = 5;
-pub const PROTO_LEGACY_DECODE: u32 = 6;
-pub const PROTO_LEGACY_ADMIT: u32 = 7;
-pub const PROTO_LEGACY_ENCODE_ERR: u32 = 8;
-pub const PROTO_LEGACY_ENCODE_CTRL: u32 = 9;
-pub const PROTO_LEGACY_VALIDATE_JOB: u32 = 10;
-pub const PROTO_LEGACY_PATCH_WAKE: u32 = 11;
-pub const PROTO_LEGACY_EXTRACT_PROG: u32 = 12;
-pub const PROTO_BKU2_DECODE_FRAME: u32 = 13;
-pub const PROTO_BKU2_ENCODE_FRAME: u32 = 14;
-pub const PROTO_BKU1_SESSION_RPC: u32 = 15;
-
-pub const CTRL_KEEPALIVE: u32 = 1;
-pub const CTRL_PING: u32 = 2;
-pub const CTRL_SHUTDOWN: u32 = 3;
-pub const CTRL_CONFIG_GET: u32 = 4;
-pub const CTRL_SESSION_STATUS: u32 = 5;
-pub const CTRL_JOB_SUBMITTED: u32 = 6;
-pub const CTRL_JOB_LIST: u32 = 7;
-pub const CTRL_JOB_STATUS: u32 = 8;
-pub const CTRL_JOB_CANCEL: u32 = 9;
-pub const CTRL_JOB_WAIT_EVENT: u32 = 10;
-pub const CTRL_JOB_WAIT_DONE: u32 = 11;
-pub const CTRL_UPGRADE: u32 = 12;
-pub const CTRL_SESSION_BUSY: u32 = 13;
-pub const CTRL_PARKING_ERR: u32 = 14;
-pub const CTRL_PROTOCOL_ERR: u32 = 15;
-pub const CTRL_STOPPING_ERR: u32 = 16;
-pub const CTRL_AUTH_ERR: u32 = 17;
-pub const CTRL_WATCH_FRAME: u32 = 18;
 
 const BJHB_MAGIC: &[u8; 4] = b"BJHB";
 const BJHB_VERSION: u32 = 2;
@@ -124,6 +88,25 @@ impl OpReply {
     }
 }
 
+/// Execution class of a synchronous command request (drives cloud-permit scoping).
+pub(crate) enum Work {
+    Command(Admitted),
+    Panel(Admitted),
+    Invoke(Admitted),
+}
+
+const ANIM_EDIT_OPS: [&str; 5] = [
+    "anim.keys.set",
+    "anim.keys.delete",
+    "anim.track.add",
+    "anim.clip.set_length",
+    "anim.clip.set_loop",
+];
+
+fn build() -> &'static str {
+    env!("BA_BUILD_COMMIT")
+}
+
 // ---------------------------------------------------------------------------
 // Packed LE binary reader / writer helpers
 // ---------------------------------------------------------------------------
@@ -140,10 +123,6 @@ impl<'a> Reader<'a> {
 
     fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
-    }
-
-    fn rest(&self) -> &'a [u8] {
-        &self.buf[self.pos..]
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
@@ -207,11 +186,6 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn opt_id(&mut self) -> Result<Option<String>, String> {
-        let has = self.u8()? != 0;
-        let s = self.lp_str()?;
-        Ok(has.then(|| s.to_owned()))
-    }
 }
 
 fn push_lp(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -514,7 +488,7 @@ struct JobViewBin {
     id: String,
     name: String,
     cmd: String,
-    kind: u8, // 0=command, 1=selftest
+    kind: u8,  // 0=command, 1=selftest
     state: u8, // 0=queued, 1=running, 2=succeeded, 3=failed, 4=cancelled
     has_queue_pos: bool,
     queue_pos: u64,
@@ -566,7 +540,9 @@ fn job_kind_u8(id: &str, s: &str) -> Result<u8, String> {
     match s {
         "command" => Ok(0),
         "selftest" => Ok(1),
-        other => Err(format!("job history: job '{id}' has unknown kind '{other}'")),
+        other => Err(format!(
+            "job history: job '{id}' has unknown kind '{other}'"
+        )),
     }
 }
 
@@ -1007,7 +983,7 @@ fn decode_bjhb(data: &[u8], session_id: &str) -> Result<Value, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Startup helpers (matching `crates/ba-daemon/src/main.rs`)
+// Startup helpers
 // ---------------------------------------------------------------------------
 
 fn point_temp_at(dir: &Path) {
@@ -1020,69 +996,65 @@ fn point_temp_at(dir: &Path) {
     }
 }
 
-fn trim_shader_cache(
-    cache: &ba_supervisor::ShaderCache,
-    size: u64,
-) -> Result<(), ba_supervisor::SupervisorError> {
+fn trim_shader_cache(info: &ShaderCacheInfo, size: u64) -> Result<(), String> {
     if size == 0 {
         return Ok(());
     }
-    let size = ba_supervisor::ShaderCache::spirv_budget(size);
-    let report = cache.trim(size)?;
-    if report.removed_entries > 0 {
-        eprintln!(
-            "shader cache {}: {} bytes over the SPIR-V share of {size}: removed {} entries ({} bytes)",
-            cache.root.display(),
-            report.bytes_before.saturating_sub(size),
-            report.removed_entries,
-            report.removed_bytes
-        );
-    }
-    Ok(())
+    shader_cache_trim(&info.root, size)
 }
 
-fn configure_cache(
-    cache: &ba_supervisor::ShaderCache,
-    mut size: u64,
-    failure: Option<ba_supervisor::SupervisorError>,
-    scratch: &Path,
-) {
-    let mut reason = failure.map(|e| e.to_string());
-    let local = ba_supervisor::ShaderCache {
-        root: scratch.join("shader-cache"),
-    };
-    let root = if size != 0 && reason.is_none() {
-        &cache.root
-    } else if let Err(error) = local.ensure() {
-        let disabled = format!("session shader cache unavailable: {error}; disk caching disabled");
-        reason = Some(match reason {
-            Some(first) => format!("{first}; {disabled}"),
-            None => disabled,
-        });
-        size = 0;
-        scratch
-    } else {
-        &local.root
-    };
+fn configure_cache(info: &ShaderCacheInfo, mut size: u64, failure: Option<String>, scratch: &Path) {
+    let mut reason = failure;
+    let mut root = info.root.clone();
+    let mut effective = info.clone();
+    if size == 0 || reason.is_some() {
+        let local_root = scratch.join("shader-cache");
+        let ensure = shader_cache_trim(&local_root, u64::MAX);
+        if let Err(error) = ensure {
+            let disabled =
+                format!("session shader cache unavailable: {error}; disk caching disabled");
+            reason = Some(match reason {
+                Some(first) => format!("{first}; {disabled}"),
+                None => disabled,
+            });
+            size = 0;
+            root = scratch.to_path_buf();
+            let driver_paths = crate::support::shader_cache_driver_paths(&root).unwrap_or_default();
+            effective = ShaderCacheInfo {
+                root: root.clone(),
+                driver_paths,
+                ..info.clone()
+            };
+        } else {
+            root = local_root;
+            let driver_paths = crate::support::shader_cache_driver_paths(&root)
+                .unwrap_or_else(|_| info.driver_paths.clone());
+            effective = ShaderCacheInfo {
+                root: root.clone(),
+                driver_paths,
+                ..info.clone()
+            };
+        }
+    }
     if let Some(reason) = reason {
         eprintln!(
             "shader cache: {reason}; using session scratch {}",
             root.display()
         );
-        handlers::session::set_cache_fallback(root, reason);
-    } else if ba_supervisor::ShaderCache::driver_paths(root)
-        .iter()
-        .any(|(key, path)| std::env::var_os(key).is_some_and(|v| v != path.as_os_str()))
-    {
+        handlers::session::set_cache_fallback(&root, reason);
+    } else if effective.driver_paths.iter().any(|(key, path)| {
+        std::env::var_os(key).is_some_and(|v| v != std::ffi::OsStr::new(path.as_str()))
+    }) {
         eprintln!(
             "shader cache: overriding launcher cache paths with {}",
             root.display()
         );
     }
-    for (name, value) in crate::shader_cache_env(
-        root,
+    for (name, value) in shader_cache_env_info(
+        &root,
         size,
-        ba_protocol::platform::gpu_vendor_present(ba_protocol::platform::GpuVendor::Nvidia),
+        platform::gpu_vendor_present(platform::GpuVendor::Nvidia),
+        &effective,
     ) {
         // SAFETY: called during single-threaded `ba_eng_new` before any worker thread starts.
         unsafe { std::env::set_var(name, value) };
@@ -1107,9 +1079,9 @@ pub struct EngineBox {
     bku2_cache: ActorBku2Cache,
     bku2_blobs: BlobCas,
     opts: ServerOptions,
-    permit: Option<ba_supervisor::Permit>,
+    permit: Option<PermitGuard>,
     pending_restore: Option<(PathBuf, Value)>,
-    shader_cache: Option<(ba_supervisor::ShaderCache, u64)>,
+    shader_cache: Option<(ShaderCacheInfo, u64)>,
 }
 
 impl EngineBox {
@@ -1320,14 +1292,17 @@ impl EngineBox {
 
     fn with_rt<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let root = self.opts.runtime_root.clone();
-        ba_protocol::platform::with_runtime_dir(&root, || f(self))
+        platform::with_runtime_dir(&root, || f(self))
     }
 }
 
 /// Create a new `EngineBox` on the calling main thread.
 /// Does NOT acquire `LifeLock`, bind a socket, write a session record, spawn
 /// any thread, or create a `JobQueue`.
-pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64, Vec<u8>), String> {
+pub fn eng_new(
+    opts_kv: &[(String, String)],
+    direct_abi_tag: u64,
+) -> Result<(u64, Vec<u8>), String> {
     let mut opts = ServerOptions::default();
     let mut socket: Option<PathBuf> = None;
     let mut gpu_set: Option<bool> = None;
@@ -1397,9 +1372,9 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
         gpu_flag = Some((true, "--in-process-gpu".into()));
     }
 
-    opts.socket_path = socket
-        .unwrap_or_else(|| ba_supervisor::socket_path_for(&opts.runtime_root, &opts.session_id));
-    if let Err(error) = ba_supervisor::check_socket_path(&opts.socket_path, &opts.runtime_root) {
+    opts.socket_path =
+        socket.unwrap_or_else(|| engine_os::socket_path_for(&opts.runtime_root, &opts.session_id));
+    if let Err(error) = engine_os::check_socket_path(&opts.socket_path, &opts.runtime_root) {
         return Err(format!("{error}. {}", error.hint()));
     }
 
@@ -1409,7 +1384,7 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
     cmd_jobs::reset_stopping();
 
     let runtime_root = opts.runtime_root.clone();
-    ba_protocol::platform::with_runtime_dir(&runtime_root, || {
+    platform::with_runtime_dir(&runtime_root, || {
         ba_core::perf_ring::global().configure(
             ba_core::perf_ring::PerfRole::Daemon,
             &opts.runtime_root,
@@ -1428,11 +1403,11 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
                 _ => false,
             };
         let mut gpu = match gpu_flag {
-            Some((enabled, reason)) => ba_protocol::GpuDecision { enabled, reason },
-            None => initial_cfg.gpu_decision(ba_protocol::platform::usable_gpu_device),
+            Some((enabled, reason)) => GpuDecision { enabled, reason },
+            None => initial_cfg.gpu_decision(platform::usable_gpu_device),
         };
         if !cli_override
-            && let Ok(reason) = std::env::var(ba_protocol::platform::ENV_GPU_REASON)
+            && let Ok(reason) = std::env::var(platform::ENV_GPU_REASON)
             && !reason.trim().is_empty()
         {
             gpu.reason = reason;
@@ -1441,38 +1416,38 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
         handlers::gpu::set_reason(gpu.reason);
         handlers::gpu::remember_session(
             &opts.session_id,
-            ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id),
+            engine_os::life_lock_path(&opts.runtime_root, &opts.session_id),
         );
 
-        let runtime_fs = ba_supervisor::runtime_fs_network(&opts.runtime_root);
+        let runtime_fs = cp_runtime_fs_network(&opts.runtime_root);
         let runtime_fs_str = runtime_fs.clone().unwrap_or_default();
         handlers::session::set_runtime_fs(runtime_fs);
 
-        let shader_cache = ba_supervisor::ShaderCache::resolve(&initial_cfg, &opts.runtime_root);
+        let shader_cache = shader_cache_resolve(&opts.runtime_root, &initial_cfg);
         let cache_size = initial_cfg.shader_cache_size;
-        let cache_failure = trim_shader_cache(&shader_cache, cache_size).err();
+        let cache_failure = shader_cache.error.clone();
         let persistent_cache = cache_size > 0 && cache_failure.is_none();
 
         let scratch_path = ba_commands::state::session_dir(
-            &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
+            &platform::scratch_dir_in(&opts.runtime_root),
             &opts.session_id,
         );
-        let scratch = ba_supervisor::OwnedDir::create(&scratch_path)
+        let scratch = OwnedDir::create(&scratch_path)
             .map_err(|e| crate::runtime_dir_error("create", &scratch_path, e))?;
         point_temp_at(scratch.path());
         configure_cache(&shader_cache, cache_size, cache_failure, scratch.path());
 
         let (policy, _) = config::load_config();
         policy.validate_host_policy()?;
-        let parked_gpu = ba_supervisor::parking::worker_gpu(&opts.runtime_root, &opts.session_id)?;
-        let restore = ba_supervisor::parking::document(&opts.runtime_root, &opts.session_id)?;
+        let parked_gpu = parking_worker_gpu(&opts.runtime_root, &opts.session_id)?;
+        let restore = parking_document(&opts.runtime_root, &opts.session_id)?;
         if restore.is_none() && std::env::var_os("BAKU_REQUIRE_CHECKPOINT").is_some() {
             return Err(
                 "SESSION_RESTORE_FAILED: the requested checkpoint is no longer available".into(),
             );
         }
         if let Some((dir, meta)) = &restore {
-            if !ba_supervisor::parking::build_compatible(meta, env!("BA_BUILD_COMMIT")) {
+            if !parking_build_compatible(meta, env!("BA_BUILD_COMMIT"))? {
                 let old = meta["build"]["commit"].as_str().unwrap_or("unknown");
                 return Err(format!(
                     "SESSION_RESTORE_FAILED: checkpoint needs the original daemon build (checkpoint {old}, current {}; retained at {}/scene.blend; discard with 'ba --session {} session.shutdown' after backing up)",
@@ -1487,12 +1462,12 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
         }
 
         let local_gpu = in_process_gpu && opts.gpu;
-        boot::enter(Stage::Blender);
+        cp_boot_stage(2);
         let permit = local_gpu
             .then(|| {
-                ba_supervisor::Permit::acquire_with_prefix(
+                PermitGuard::acquire_with_prefix(
                     policy.max_gpu_sessions,
-                    &ba_supervisor::gpu_slot_prefix(&policy),
+                    &engine_os::gpu_slot_prefix(&policy),
                 )
             })
             .transpose()?;
@@ -1510,15 +1485,15 @@ pub fn eng_new(opts_kv: &[(String, String)], direct_abi_tag: u64) -> Result<(u64
             if opts.gpu {
                 let hook = *RENDER_HOOK.read().unwrap_or_else(|e| e.into_inner());
                 let exec: Box<dyn ba_commands::render_executor::RenderExecutor> = match hook {
-                    Some((cb, ctx)) => Box::new(crate::renderer::CallbackExecutor::new(
-                        &opts, cb, ctx,
-                    )),
+                    Some((cb, ctx)) => {
+                        Box::new(crate::renderer::CallbackExecutor::new(&opts, cb, ctx))
+                    }
                     None => Box::new(crate::renderer::Local::new(&opts)),
                 };
                 ba_commands::render_executor::install(Some(exec));
             }
         }
-        boot::enter(Stage::Devices);
+        cp_boot_stage(3);
         let (cfg, cfg_status) = crate::actor_support::start(&mut engine, &opts);
         if restore.is_none() {
             handlers::session::init_scene_device(&mut engine, &cfg).map_err(|e| e.message)?;
@@ -1621,7 +1596,11 @@ pub unsafe fn eng_free(handle: u64) {
 /// # Safety
 /// `handle` must be a live `EngineBox` on the main thread; non-zero `cancel_ptr`
 /// must point to a live 4-byte-aligned C11 `_Atomic uint32_t` for this call.
-pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Result<Vec<u8>, String> {
+pub unsafe fn eng_exec_cmd(
+    handle: u64,
+    req_bin: &[u8],
+    cancel_ptr: u64,
+) -> Result<Vec<u8>, String> {
     let eng = unsafe { borrow_eng(handle) }?;
     eng.with_rt(|eng| {
         let mut r = Reader::new(req_bin);
@@ -1669,7 +1648,7 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
             Response::err(req.id.clone(), error.to_body(), 0.0)
         } else {
             with_cancel(cancel_ptr, || match work_kind {
-                0..=2 => match server::admit(&req) {
+                0..=2 => match eng.handlers.admit(&req.cmd, &req.params, &eng.specs) {
                     Ok(admitted) => {
                         let admitted = admitted.queued();
                         let work = match work_kind {
@@ -1688,10 +1667,7 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
                         } else {
                             None
                         };
-                        let adm = match &work {
-                            Work::Command(a) | Work::Panel(a) | Work::Invoke(a) => a,
-                            _ => unreachable!(),
-                        };
+                        let (Work::Command(adm) | Work::Panel(adm) | Work::Invoke(adm)) = &work;
                         let response = eng.dispatch(&req, adm);
                         if eng.engine.doc_generation() != b_doc
                             || eng.engine.snapshot().revision() != b_rev
@@ -1744,7 +1720,10 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
                             protocol: req.protocol,
                             extensions: req.extensions.clone(),
                         };
-                        match server::admit(&check_req) {
+                        match eng
+                            .handlers
+                            .admit(&check_req.cmd, &check_req.params, &eng.specs)
+                        {
                             Ok(admitted) => {
                                 let started = Instant::now();
                                 let names = eng.handlers.names();
@@ -1811,7 +1790,7 @@ pub unsafe fn eng_exec_cmd(handle: u64, req_bin: &[u8], cancel_ptr: u64) -> Resu
         if !config_changed && to_json_bytes(&eng.config)? != before_cfg {
             config_changed = true;
         }
-        let resp = resp.with_build(server::build());
+        let resp = resp.with_build(build());
         eng.encode_cmd_reply(resp, scene_changed, config_changed)
     })
 }
@@ -1862,9 +1841,7 @@ pub unsafe fn eng_exec_job(
             None
         } else {
             // SAFETY: caller guarantees `progress_cb` matches `ProgressCb`.
-            Some(unsafe {
-                std::mem::transmute_copy::<usize, ProgressCb>(&(progress_cb as usize))
-            })
+            Some(unsafe { std::mem::transmute_copy::<usize, ProgressCb>(&(progress_cb as usize)) })
         };
         let scope = Arc::new(
             cmd_jobs::JobScope::new(job_id.clone(), Arc::clone(&cancel), move |event| {
@@ -1872,7 +1849,8 @@ pub unsafe fn eng_exec_job(
                 let s = seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let ts = now_ms();
                 let raw_ev = serde_json::to_vec(&event).unwrap_or_default();
-                let mut buf = Vec::with_capacity(8 + 8 + 8 + 1 + 12 + event.stage.len() + raw_ev.len() + 12);
+                let mut buf =
+                    Vec::with_capacity(8 + 8 + 8 + 1 + 12 + event.stage.len() + raw_ev.len() + 12);
                 buf.extend_from_slice(&s.to_le_bytes());
                 buf.extend_from_slice(&ts.to_le_bytes());
                 buf.extend_from_slice(&(event.progress as f64).to_bits().to_le_bytes());
@@ -1917,7 +1895,10 @@ pub unsafe fn eng_exec_job(
                             req.id = Some(req_id.clone());
                         }
                         req.extensions = ext_str.clone();
-                        let admitted = server::admit(&req)?.queued();
+                        let admitted = eng
+                            .handlers
+                            .admit(&req.cmd, &req.params, &eng.specs)?
+                            .queued();
                         #[cfg(feature = "farm")]
                         let _cloud = {
                             let work = Work::Command(admitted.clone());
@@ -2347,7 +2328,7 @@ pub unsafe fn eng_exec_bku1(
             }
             Call::AnimKeysList { .. } => {
                 let lreq = Request::new("anim.keys.list", json!({}));
-                let hdr = match server::admit(&lreq) {
+                let hdr = match eng.handlers.admit(&lreq.cmd, &lreq.params, &eng.specs) {
                     Ok(adm) => {
                         let resp = with_cancel(cancel_ptr, || eng.dispatch(&lreq, &adm));
                         if let Some(err) = resp.error {
@@ -2364,11 +2345,11 @@ pub unsafe fn eng_exec_bku1(
             Call::AnimKeysEdit {
                 operation, input, ..
             } => {
-                let hdr = if !session_rpc::BKU2_ANIM_EDIT_OPS.contains(&operation.as_str()) {
+                let hdr = if !ANIM_EDIT_OPS.contains(&operation.as_str()) {
                     json!({"error": "unknown anim.keys.edit operation"})
                 } else {
                     let lreq = Request::new(&operation, input.into_input());
-                    match server::admit(&lreq) {
+                    match eng.handlers.admit(&lreq.cmd, &lreq.params, &eng.specs) {
                         Ok(adm) => {
                             handlers::session::work_started();
                             let resp = with_cancel(cancel_ptr, || eng.dispatch(&lreq, &adm));
@@ -2430,7 +2411,6 @@ pub unsafe fn eng_exec_bku1(
     })
 }
 
-
 // ---------------------------------------------------------------------------
 // BKU2 engine-side execution (`ba_eng_exec_bku2`)
 // ---------------------------------------------------------------------------
@@ -2481,54 +2461,6 @@ fn encode_bku2_envelope(frame: &Frame) -> Result<Vec<u8>, String> {
     out.push(frame.kind().as_u8());
     out.push(frame.default_prio());
     push_lp(&mut out, &payload);
-    Ok(out)
-}
-
-/// Encode a `bku2::Frame` into wire-ready chunk(s) (12-byte `ChunkHeader` + slice).
-fn encode_bku2_wire_chunks(frame: &Frame, stream_id: u32, prio_override: Option<u8>) -> Result<Vec<u8>, String> {
-    let payload = frame.encode_payload().map_err(|e| e.to_string())?;
-    let prio = prio_override.unwrap_or_else(|| frame.default_prio());
-    let lane = bku2::lane_for_prio(prio);
-    let max_chunk = if lane == bku2::Lane::Bulk {
-        bku2::BULK_MAX_CHUNK_LEN
-    } else {
-        bku2::MAX_NON_BULK_CHUNK_LEN
-    };
-    let mut out = Vec::new();
-    if payload.is_empty() {
-        let hdr = ChunkHeader {
-            frame_kind: frame.kind(),
-            prio,
-            chunk_flags: bku2::CHUNK_FLAG_FIRST | bku2::CHUNK_FLAG_LAST,
-            lane,
-            stream_id,
-            chunk_len: 0,
-        };
-        out.extend_from_slice(&hdr.to_bytes().map_err(|e| e.to_string())?);
-        return Ok(out);
-    }
-    let mut off = 0usize;
-    while off < payload.len() {
-        let end = (off + max_chunk).min(payload.len());
-        let mut flags = 0u8;
-        if off == 0 {
-            flags |= bku2::CHUNK_FLAG_FIRST;
-        }
-        if end == payload.len() {
-            flags |= bku2::CHUNK_FLAG_LAST;
-        }
-        let hdr = ChunkHeader {
-            frame_kind: frame.kind(),
-            prio,
-            chunk_flags: flags,
-            lane,
-            stream_id,
-            chunk_len: (end - off) as u32,
-        };
-        out.extend_from_slice(&hdr.to_bytes().map_err(|e| e.to_string())?);
-        out.extend_from_slice(&payload[off..end]);
-        off = end;
-    }
     Ok(out)
 }
 
@@ -2885,7 +2817,7 @@ pub unsafe fn eng_exec_bku2(handle: u64, kind: u32, payload: &[u8]) -> Result<Op
                     let raw_params = r.lp()?;
                     let trace_id = r.u64()?;
                     let seq = r.u64()?;
-                    if !session_rpc::BKU2_ANIM_EDIT_OPS.contains(&operation.as_str()) {
+                    if !ANIM_EDIT_OPS.contains(&operation.as_str()) {
                         Err((
                             "INVALID_OP".into(),
                             format!("unknown anim.keys.edit operation '{operation}'"),
@@ -3095,8 +3027,8 @@ pub unsafe fn eng_observe(
                                 .unwrap_or(&[]);
                             payload.extend_from_slice(&(meshes.len() as u32).to_le_bytes());
                             for desc in meshes {
-                                let hash = binary::hash(&desc["mesh_hash"])
-                                    .map_err(|e| e.to_string())?;
+                                let hash =
+                                    binary::hash(&desc["mesh_hash"]).map_err(|e| e.to_string())?;
                                 let key = desc["mesh_hash"].as_str().unwrap_or_default();
                                 let bytes = next
                                     .meshes
@@ -3203,8 +3135,7 @@ pub unsafe fn eng_observe(
                 }
                 other => return Err(format!("unknown observe kind {other}")),
             };
-            let mut out =
-                Vec::with_capacity(1 + 8 + 8 + header_bytes.len() + payload_bytes.len());
+            let mut out = Vec::with_capacity(1 + 8 + 8 + header_bytes.len() + payload_bytes.len());
             out.push(kind);
             out.extend_from_slice(&revision.to_le_bytes());
             push_lp(&mut out, &header_bytes);
@@ -3247,7 +3178,10 @@ pub unsafe fn eng_run_blood(handle: u64, plugin_bin: &[u8]) -> Result<Vec<u8>, S
         };
         if !plugin_path.is_empty()
             && let Some(obj) = req.params.as_object_mut()
-            && obj.get("plugin").and_then(Value::as_str).is_none_or(str::is_empty)
+            && obj
+                .get("plugin")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
         {
             obj.insert("plugin".to_owned(), Value::String(plugin_path.clone()));
         }
@@ -3282,7 +3216,7 @@ pub unsafe fn eng_run_blood(handle: u64, plugin_bin: &[u8]) -> Result<Vec<u8>, S
                 0.0,
             )
         } else {
-            match server::admit(&req) {
+            match eng.handlers.admit(&req.cmd, &req.params, &eng.specs) {
                 Ok(admitted) => {
                     let admitted = admitted.queued();
                     with_cancel(cancel_ptr, || {
@@ -3311,7 +3245,7 @@ pub unsafe fn eng_run_blood(handle: u64, plugin_bin: &[u8]) -> Result<Vec<u8>, S
         if !config_changed && to_json_bytes(&eng.config)? != before_cfg {
             config_changed = true;
         }
-        let resp = resp.with_build(server::build());
+        let resp = resp.with_build(build());
         eng.encode_cmd_reply(resp, scene_changed, config_changed)
     })
 }
@@ -3354,23 +3288,129 @@ pub unsafe fn eng_tick(handle: u64) -> Result<Vec<u8>, String> {
 // Checkpointing & parking file ops (`ba_eng_checkpoint`)
 // ---------------------------------------------------------------------------
 
-static TRANSITION_LOCKS: LazyLock<Mutex<HashMap<u64, ba_supervisor::FileLock>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static NEXT_TRANSITION_ID: AtomicU64 = AtomicU64::new(1);
+fn cp_park_query(sub: u8, args: &[&[u8]]) -> Result<Vec<u8>, String> {
+    let mut input = vec![sub];
+    input.extend_from_slice(&cp_hook::encode_bsl(args.iter().copied())?);
+    crate::support::cp_ok(CP_PARK_QUERY, &input)
+}
 
-fn decode_root_session(args: &[u8]) -> Result<(PathBuf, String), String> {
-    let items = decode_bsl(args)?;
-    if items.len() < 2 {
-        return Err(format!("expected BSL1 [root, session], got {} items", items.len()));
+fn parking_worker_gpu(root: &Path, session: &str) -> Result<Option<bool>, String> {
+    let out = cp_park_query(
+        1,
+        &[root.as_os_str().as_encoded_bytes(), session.as_bytes()],
+    )?;
+    match out.first().copied() {
+        Some(0) => Ok(None),
+        Some(1) => Ok(Some(false)),
+        Some(2) => Ok(Some(true)),
+        _ => Err("malformed CP_PARK_QUERY worker_gpu reply".into()),
     }
-    Ok((PathBuf::from(&items[0]), items[1].clone()))
+}
+
+fn parking_document(root: &Path, session: &str) -> Result<Option<(PathBuf, Value)>, String> {
+    let out = cp_park_query(
+        2,
+        &[root.as_os_str().as_encoded_bytes(), session.as_bytes()],
+    )?;
+    match out.first().copied() {
+        Some(0) => Ok(None),
+        Some(1) => {
+            let (dir, rest) = cp_hook::read_lp(&out[1..])?;
+            let (meta, rest) = cp_hook::read_lp(rest)?;
+            if !rest.is_empty() {
+                return Err("trailing bytes in CP_PARK_QUERY document reply".into());
+            }
+            let dir = std::str::from_utf8(dir)
+                .map_err(|e| format!("invalid CP_PARK_QUERY document path: {e}"))?;
+            let meta: Value = serde_json::from_slice(meta)
+                .map_err(|e| format!("invalid CP_PARK_QUERY document metadata: {e}"))?;
+            Ok(Some((PathBuf::from(dir), meta)))
+        }
+        _ => Err("malformed CP_PARK_QUERY document reply".into()),
+    }
+}
+
+fn parking_build_compatible(meta: &Value, current_commit: &str) -> Result<bool, String> {
+    let meta_bytes = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
+    let out = cp_park_query(3, &[&meta_bytes, current_commit.as_bytes()])?;
+    match out.first().copied() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err("malformed CP_PARK_QUERY build_compat reply".into()),
+    }
+}
+
+fn parking_preview_cache(name: &std::ffi::OsStr) -> Result<bool, String> {
+    let Some(name) = name.to_str() else {
+        return Ok(false);
+    };
+    let out = cp_park_query(4, &[name.as_bytes()])?;
+    Ok(out.first().copied().unwrap_or(0) != 0)
+}
+
+fn parking_begin(
+    root: &Path,
+    session: &str,
+    config: &BaConfig,
+    protected: bool,
+) -> Result<(u64, PathBuf), String> {
+    let config_json = serde_json::to_vec(config).map_err(|e| e.to_string())?;
+    let mut input = Vec::new();
+    cp_hook::push_lp(&mut input, root.as_os_str().as_encoded_bytes());
+    cp_hook::push_lp(&mut input, session.as_bytes());
+    cp_hook::push_lp(&mut input, &config_json);
+    input.push(u8::from(protected));
+    let out = crate::support::cp_ok(CP_PARK_BEGIN, &input)?;
+    if out.len() < 8 {
+        return Err("truncated CP_PARK_BEGIN reply".into());
+    }
+    let handle = u64::from_le_bytes(out[..8].try_into().unwrap());
+    let (stage, rest) = cp_hook::read_lp(&out[8..])?;
+    if !rest.is_empty() {
+        return Err("trailing bytes in CP_PARK_BEGIN reply".into());
+    }
+    let stage = std::str::from_utf8(stage)
+        .map_err(|e| format!("invalid CP_PARK_BEGIN staging path: {e}"))?;
+    Ok((handle, PathBuf::from(stage)))
+}
+
+fn parking_finish(handle: u64, metadata: &Value) -> Result<(), String> {
+    let meta_bytes = serde_json::to_vec(metadata).map_err(|e| e.to_string())?;
+    let mut input = Vec::with_capacity(8 + 4 + meta_bytes.len());
+    input.extend_from_slice(&handle.to_le_bytes());
+    cp_hook::push_lp(&mut input, &meta_bytes);
+    crate::support::cp_ok(CP_PARK_FINISH, &input).map(|_| ())
+}
+
+fn parking_abort(handle: u64) -> Result<(), String> {
+    crate::support::cp_ok(CP_PARK_ABORT, &handle.to_le_bytes()).map(|_| ())
+}
+
+fn parking_previews(
+    sub: u8,
+    scratch_dir: &Path,
+    park_dir: &Path,
+    json_value: &Value,
+) -> Result<Value, String> {
+    let json_bytes = serde_json::to_vec(json_value).map_err(|e| e.to_string())?;
+    let mut input = Vec::new();
+    input.push(sub);
+    cp_hook::push_lp(&mut input, scratch_dir.as_os_str().as_encoded_bytes());
+    cp_hook::push_lp(&mut input, park_dir.as_os_str().as_encoded_bytes());
+    cp_hook::push_lp(&mut input, &json_bytes);
+    let out = crate::support::cp_ok(CP_PARK_PREVIEWS, &input)?;
+    let (updated, rest) = cp_hook::read_lp(&out)?;
+    if !rest.is_empty() {
+        return Err("trailing bytes in CP_PARK_PREVIEWS reply".into());
+    }
+    serde_json::from_slice(updated).map_err(|e| format!("invalid CP_PARK_PREVIEWS reply JSON: {e}"))
 }
 
 /// Execute one checkpoint/parking operation.
 ///
 /// # Safety
 /// For `CKPT_RESTORE` and `CKPT_SAVE_COMMIT`, `handle` must be a live `EngineBox`
-/// on the main thread. For other opcodes `handle` may be `0`.
+/// on the main thread.
 pub unsafe fn eng_checkpoint(handle: u64, op: u32, args_bin: &[u8]) -> Result<Vec<u8>, String> {
     match op {
         CKPT_RESTORE => {
@@ -3393,22 +3433,23 @@ pub unsafe fn eng_checkpoint(handle: u64, op: u32, args_bin: &[u8]) -> Result<Ve
                         dir.display()
                     )
                 };
-                for row in meta["job_history"]["jobs"]
+                let scratch_dir = eng.state.scratch_dir.clone();
+                let jobs = meta["job_history"]["jobs"]
                     .as_array_mut()
-                    .ok_or_else(|| retained("missing job records".into()))?
-                {
-                    ba_supervisor::parking::resolve_previews(
-                        row,
-                        &dir,
-                        Some(&eng.state.scratch_dir),
-                    )
-                    .map_err(retained)?;
+                    .ok_or_else(|| retained("missing job records".into()))?;
+                for row in jobs {
+                    *row = parking_previews(2, &scratch_dir, &dir, row).map_err(&retained)?;
                 }
                 ba_commands::checkpoint::restore(&dir, &meta, &mut eng.engine, &mut eng.state)
-                    .and_then(|()| eng.state.inputs.imported(&eng.engine).map_err(|e| e.message))
-                    .map_err(retained)?;
+                    .and_then(|()| {
+                        eng.state
+                            .inputs
+                            .imported(&eng.engine)
+                            .map_err(|e| e.message)
+                    })
+                    .map_err(&retained)?;
                 eng.cached_entities = None;
-                let bjhb = encode_bjhb(&meta["job_history"]).map_err(retained)?;
+                let bjhb = encode_bjhb(&meta["job_history"]).map_err(&retained)?;
                 let status = eng.capture_status_blob()?;
                 let mut out = Vec::new();
                 push_lp(&mut out, &bjhb);
@@ -3429,1611 +3470,54 @@ pub unsafe fn eng_checkpoint(handle: u64, op: u32, args_bin: &[u8]) -> Result<Ve
                 let gpu = r.u8()? != 0;
                 let job_history_bin = r.lp()?;
 
-                ba_supervisor::parking::commit(
-                    &root,
-                    &session,
-                    &eng.config,
-                    eng.state.dirty || !eng.state.snapshots.is_empty(),
-                    |dir| {
-                        let mut history = decode_bjhb(job_history_bin, &session)?;
-                        ba_supervisor::parking::stage_previews(
-                            &mut history,
-                            &eng.state.scratch_dir,
-                            dir,
-                        )?;
-                        for entry in std::fs::read_dir(&eng.state.scratch_dir)
-                            .map_err(|e| e.to_string())?
+                let protected = eng.state.dirty || !eng.state.snapshots.is_empty();
+                let (park_handle, stage_dir) =
+                    parking_begin(&root, &session, &eng.config, protected)?;
+                let prepared = (|| -> Result<Value, String> {
+                    let mut history = decode_bjhb(job_history_bin, &session)?;
+                    let scratch_dir = eng.state.scratch_dir.clone();
+                    history = parking_previews(1, &scratch_dir, &stage_dir, &history)?;
+                    for entry in std::fs::read_dir(&scratch_dir).map_err(|e| e.to_string())? {
+                        let entry = entry.map_err(|e| e.to_string())?;
+                        if entry.path().is_file()
+                            && !entry.file_name().to_string_lossy().starts_with('.')
+                            && !parking_preview_cache(&entry.file_name())?
+                            && !eng.state.snapshots.values().any(|s| s.path == entry.path())
                         {
-                            let entry = entry.map_err(|e| e.to_string())?;
-                            if entry.path().is_file()
-                                && !entry.file_name().to_string_lossy().starts_with('.')
-                                && !ba_supervisor::parking::preview_cache(&entry.file_name())
-                                && !eng
-                                    .state
-                                    .snapshots
-                                    .values()
-                                    .any(|s| s.path == entry.path())
-                            {
-                                return Err(
-                                    "live session scratch output cannot be relocated".into()
-                                );
-                            }
+                            return Err("live session scratch output cannot be relocated".into());
                         }
-                        let _ = eng.engine.flush_deferred_eval();
-                        let mut meta = ba_commands::checkpoint::save(
-                            dir,
-                            &mut eng.engine,
-                            &mut eng.state,
-                        )?;
-                        if has_upgrade && !upgrade_to.is_empty() {
-                            meta["upgrade_to"] = json!(upgrade_to);
-                        }
-                        meta["gpu_capable"] = json!(gpu);
-                        meta["overrides"] = json!(config::session_overrides());
-                        meta["job_history"] = history;
-                        let file = std::fs::File::create(dir.join("state.json"))
-                            .map_err(|e| e.to_string())?;
-                        serde_json::to_writer(file, &meta).map_err(|e| e.to_string())?;
-                        Ok(json!({
-                            "file": meta["file"],
-                            "dirty": meta["dirty"],
-                            "gpu_capable": meta["gpu_capable"],
-                        }))
-                    },
-                )?;
+                    }
+                    let _ = eng.engine.flush_deferred_eval();
+                    let mut meta =
+                        ba_commands::checkpoint::save(&stage_dir, &mut eng.engine, &mut eng.state)?;
+                    if has_upgrade && !upgrade_to.is_empty() {
+                        meta["upgrade_to"] = json!(upgrade_to);
+                    }
+                    meta["gpu_capable"] = json!(gpu);
+                    meta["overrides"] = json!(config::session_overrides());
+                    meta["job_history"] = history;
+                    let file = std::fs::File::create(stage_dir.join("state.json"))
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_writer(file, &meta).map_err(|e| e.to_string())?;
+                    Ok(json!({
+                        "file": meta["file"],
+                        "dirty": meta["dirty"],
+                        "gpu_capable": meta["gpu_capable"],
+                    }))
+                })();
+                let metadata = match prepared {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        let _ = parking_abort(park_handle);
+                        return Err(error);
+                    }
+                };
+                parking_finish(park_handle, &metadata)?;
                 Ok(Vec::new())
             })
         }
-        CKPT_RESUMED => {
-            let (root, session) = decode_root_session(args_bin)?;
-            ba_supervisor::parking::resumed(&root, &session)?;
-            Ok(Vec::new())
-        }
-        CKPT_CLOSE => {
-            let (root, session) = decode_root_session(args_bin)?;
-            ba_supervisor::parking::close(&root, &session)?;
-            Ok(Vec::new())
-        }
-        CKPT_FARM_ROTATE => {
-            let (root, session) = decode_root_session(args_bin)?;
-            #[cfg(feature = "farm")]
-            crate::farm_client::rotate_generation(&root, &session)?;
-            #[cfg(not(feature = "farm"))]
-            let _ = (root, session);
-            Ok(Vec::new())
-        }
-        CKPT_TRANSITION_PATH => {
-            let (root, session) = decode_root_session(args_bin)?;
-            ba_supervisor::validate_session_id(&session).map_err(|e| e.to_string())?;
-            let path = root
-                .join("locks")
-                .join("parking")
-                .join(format!("{session}.handoff"));
-            Ok(path.to_string_lossy().as_bytes().to_vec())
-        }
-        CKPT_TRANSITION_LOCK => {
-            let (root, session) = decode_root_session(args_bin)?;
-            let lock = ba_supervisor::parking::transition(&root, &session)?;
-            let id = NEXT_TRANSITION_ID.fetch_add(1, Ordering::Relaxed);
-            if id == 0 {
-                return Err("transition lock handle space exhausted".into());
-            }
-            TRANSITION_LOCKS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id, lock);
-            Ok(id.to_le_bytes().to_vec())
-        }
-        CKPT_TRANSITION_FREE => {
-            let mut r = Reader::new(args_bin);
-            let id = r.u64()?;
-            if id != 0 {
-                let lock = TRANSITION_LOCKS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
-                drop(lock);
-            }
-            Ok(Vec::new())
-        }
         other => Err(format!("unknown checkpoint op {other}")),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Stateless, thread-safe wire codecs (`ba_eng_proto`)
-// ---------------------------------------------------------------------------
-
-fn encode_sample_wire(sample_bin: &[u8], binary_id: Option<u32>) -> Result<Vec<u8>, String> {
-    let mut r = Reader::new(sample_bin);
-    let kind = r.u8()?;
-    let _rev = r.u64()?;
-    let hdr_bytes = r.lp()?;
-    let payload = r.lp()?;
-    if hdr_bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut header: Value = serde_json::from_slice(hdr_bytes).map_err(|e| e.to_string())?;
-    if let Some(obj) = header.as_object_mut()
-        && let Some(cams) = obj.remove("_bku1_cameras")
-        && binary_id.is_some()
-        && !obj.contains_key("cameras")
-    {
-        obj.insert("cameras".to_owned(), cams);
-    }
-    let mut out = Vec::new();
-    if let Some(id) = binary_id {
-        let bytes = ba_protocol::watch::Frame::lengths(&header)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .sum::<usize>();
-        let descriptors = header["meshes"].as_array().map_or(0, |m| m.len() * 36);
-        let prefix = binary::from_header(&header)
-            .and_then(|resp| resp.prefix(id, bytes + descriptors))
-            .map_err(|e| e.to_string())?;
-        out.extend_from_slice(&prefix);
-    } else {
-        write_frame_with_limit(&mut out, &header, HEADER).map_err(|e| e.to_string())?;
-    }
-    if kind == 0 {
-        let mut pr = Reader::new(payload);
-        let count = pr.u32()? as usize;
-        for _ in 0..count {
-            let hash: [u8; 32] = pr.take(32)?.try_into().unwrap();
-            let mesh_bytes = pr.lp()?;
-            if binary_id.is_some() {
-                binary::Mesh {
-                    hash,
-                    len: mesh_bytes.len() as u32,
-                }
-                .write(&mut out)
-                .map_err(|e| e.to_string())?;
-            }
-            out.extend_from_slice(mesh_bytes);
-        }
-    } else {
-        out.extend_from_slice(payload);
-    }
-    Ok(out)
-}
-
-fn decode_running_view(r: &mut Reader<'_>) -> Result<Value, String> {
-    match r.u8()? {
-        0 => Ok(Value::Null),
-        1 => {
-            let cmd = r.lp_str()?;
-            let ms = r.u64()?;
-            Ok(json!({"command": cmd, "ms": ms}))
-        }
-        2 => {
-            let cmd = r.lp_str()?;
-            let job_id = r.lp_str()?;
-            let stage = r.lp_str()?;
-            Ok(json!({"command": cmd, "job_id": job_id, "stage": stage}))
-        }
-        other => Err(format!("unknown running_kind {other}")),
-    }
-}
-
-fn parking_error_for(session_id: &str) -> CommandError {
-    CommandError::new(
-        ErrorCode::InvalidState,
-        format!("session '{session_id}' is parking (saving its checkpoint); this request did not run"),
-    )
-    .with_hint(
-        "Nothing ran and repeating is safe: send the same request again. A supervisor restores a parked session before the retry runs; if the park failed, this session answers it.",
-    )
-    .with_details(json!({
-        "reason": "PARKING",
-        "retryable": true,
-        "session": session_id,
-    }))
-}
-
-fn encode_legacy_ctrl(payload: &[u8]) -> Result<Vec<u8>, String> {
-    let mut r = Reader::new(payload);
-    let ctrl = r.u32()?;
-    match ctrl {
-        CTRL_KEEPALIVE => to_json_bytes(&keepalive()),
-        CTRL_PING => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let session_id = r.lp_str()?;
-            let blender_version = r.lp_str()?;
-            let uptime_ms = r.u64()?;
-            let gpu = r.u8()? != 0;
-            let stopping = r.u8()? != 0;
-            let parking = r.u8()? != 0;
-            let unclaimed = r.u8()? != 0;
-            let lease_rem_ms = r.u64()?;
-            let running = decode_running_view(&mut r)?;
-            let lease_val = if unclaimed {
-                json!(round3(lease_rem_ms as f64 / 1000.0))
-            } else {
-                Value::Null
-            };
-            let val = json!({
-                "pong": true,
-                "pid": std::process::id(),
-                "session_id": session_id,
-                "blender_version": blender_version,
-                "uptime_s": round3(uptime_ms as f64 / 1000.0),
-                "idle_seconds": handlers::session::idle_seconds(),
-                "gpu": handlers::gpu::state(gpu, true),
-                "gpu_queue": handlers::gpu::waiting(),
-                "stopping": stopping,
-                "parking": parking,
-                "running": running,
-                "protocol": PROTOCOL_VERSION,
-                "clean_park": {
-                    "format": 1,
-                    "version": env!("BA_BUILD_VERSION"),
-                    "commit_time": env!("BA_COMMIT_TIME"),
-                },
-                "unclaimed": unclaimed,
-                "lease_expires_in_s": lease_val,
-            });
-            to_json_bytes(&Response::ok(id, val, elapsed_ms).with_build(server::build()))
-        }
-        CTRL_SHUTDOWN => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let session_id = r.lp_str()?;
-            let val = json!({
-                "bye": true,
-                "session_id": session_id,
-                "pid": std::process::id(),
-            });
-            to_json_bytes(&Response::ok(id, val, elapsed_ms).with_build(server::build()))
-        }
-        CTRL_CONFIG_GET => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let cfg_blob = r.lp()?;
-            let cfg: BaConfig = serde_json::from_slice(cfg_blob).map_err(|e| e.to_string())?;
-            let val = config::get_result(&cfg);
-            to_json_bytes(&Response::ok(id, val, elapsed_ms).with_build(server::build()))
-        }
-        CTRL_SESSION_STATUS => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let uptime_ms = r.u64()?;
-            let gpu = r.u8()? != 0;
-            let status_blob = r.lp()?;
-            let running = decode_running_view(&mut r)?;
-            let mut info: Value =
-                serde_json::from_slice(status_blob).map_err(|e| e.to_string())?;
-            info["uptime_s"] = json!(round3(uptime_ms as f64 / 1000.0));
-            info["idle_seconds"] = json!(handlers::session::idle_seconds());
-            info["gpu"] = handlers::gpu::state(gpu, false);
-            if let Some(cache) = handlers::session::cache_fallback() {
-                info["gpu"]["cache_fallback"] = cache.clone();
-            }
-            if let Some(fs) = handlers::session::runtime_fs() {
-                info["runtime_fs"] = json!(fs);
-            }
-            if let Some(path) = info["filepath"].as_str().map(str::to_owned) {
-                match handlers::session::saved_file_state(&path) {
-                    Some(file) => info["file"] = file,
-                    None => {
-                        if let Some(obj) = info.as_object_mut() {
-                            obj.remove("file");
-                        }
-                    }
-                }
-            }
-            if !running.is_null() {
-                info["running"] = running;
-            }
-            to_json_bytes(&Response::ok(id, info, elapsed_ms).with_build(server::build()))
-        }
-        CTRL_JOB_SUBMITTED => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let job_id = r.lp_str()?;
-            let cmd = r.lp_str()?;
-            let state = r.lp_str()?;
-            let session_id = r.lp_str()?;
-            let val = json!({
-                "accepted": true,
-                "background": true,
-                "job_id": job_id,
-                "cmd": cmd,
-                "state": state,
-                "session": session_id,
-                "hint": format!(
-                    "Call job.wait {{\"job_id\": \"{job_id}\"}} when you need the result (stream_progress: true adds per-frame ProgressEvent frames); job.status only for a one-off peek. Jobs run on this session's actor: its later scene commands wait until the job is done (job.*, session.ping and config.get still answer), so do other scene work in another session meanwhile; job calls for this job go to this session."
-                ),
-                "cli": format!(
-                    "ba --session <other> <command> works in another session meanwhile; ba --session {session_id} job.wait --job_id {job_id} waits for this job."
-                ),
-            });
-            to_json_bytes(&Response::ok(id, val, elapsed_ms).with_build(server::build()))
-        }
-        CTRL_JOB_LIST => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let val = decode_job_list_value(&mut r)?;
-            to_json_bytes(&Response::ok(id, val, elapsed_ms).with_build(server::build()))
-        }
-        CTRL_JOB_STATUS => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let rec = decode_job_view_bin(&mut r)?;
-            to_json_bytes(&Response::ok(id, rec.to_json(true), elapsed_ms).with_build(server::build()))
-        }
-        CTRL_JOB_CANCEL => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let job_id = r.lp_str()?;
-            let cancelled = r.u8()? != 0;
-            let state = r.lp_str()?;
-            let val = json!({
-                "job_id": job_id,
-                "cancelled": cancelled,
-                "state": state,
-            });
-            to_json_bytes(&Response::ok(id, val, elapsed_ms).with_build(server::build()))
-        }
-        CTRL_JOB_WAIT_EVENT => {
-            // Either raw_event_blob (non-empty) or structured ProgressEvent fields.
-            let raw = r.lp()?;
-            if !raw.is_empty() {
-                Ok(raw.to_vec())
-            } else {
-                let job_id = r.lp_str()?.to_owned();
-                let frame = r.i32()?;
-                let frames_done = r.i32()?;
-                let total_frames = r.i32()?;
-                let progress = r.f64()? as f32;
-                let stage = r.lp_str()?.to_owned();
-                to_json_bytes(&ProgressEvent {
-                    job_id,
-                    frame,
-                    frames_done,
-                    total_frames,
-                    progress,
-                    stage,
-                })
-            }
-        }
-        CTRL_JOB_WAIT_DONE => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let timed_out = r.u8()? != 0;
-            let rec = decode_job_view_bin(&mut r)?;
-            to_json_bytes(
-                &Response::ok(id, job_wait_value(rec, timed_out), elapsed_ms)
-                    .with_build(server::build()),
-            )
-        }
-        CTRL_UPGRADE => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let parked = r.u8()? != 0;
-            to_json_bytes(
-                &Response::ok(id, json!({"parked": parked}), elapsed_ms).with_build(server::build()),
-            )
-        }
-        CTRL_SESSION_BUSY => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let replacing_scene = r.u8()? != 0;
-            let session_id = r.lp_str()?;
-            let cmd = r.lp_str()?;
-            let err = if replacing_scene {
-                CommandError::new(
-                    ErrorCode::InvalidState,
-                    format!(
-                        "session '{session_id}' has a scene-replacing session.open/session.reset queued ahead; '{cmd}' was not queued."
-                    ),
-                )
-                .with_hint(
-                    "Retry the submission once that scene replacement has finished: commands without background are ordered after it automatically.",
-                )
-                .with_details(json!({
-                    "reason": "SESSION_BUSY",
-                    "session": session_id,
-                    "command": cmd,
-                    "replacing_scene": true,
-                }))
-            } else {
-                let queued = r.u64()? as usize;
-                let running = r.u64()? as usize;
-                let job_id_s = r.lp_str()?;
-                let job_state = r.lp_str()?;
-                let job_id = (!job_id_s.is_empty()).then_some(job_id_s);
-                let state = if job_state.is_empty() {
-                    "queued"
-                } else {
-                    job_state
-                };
-                let work = match (running, queued) {
-                    (0, q) => format!("{q} job(s) are queued"),
-                    (rn, 0) => format!("{rn} job(s) are running"),
-                    (rn, q) => format!("{rn} job(s) are running and {q} queued"),
-                };
-                let work = match job_id {
-                    Some(jid) => format!("{work}, including {jid}"),
-                    None => work,
-                };
-                CommandError::new(
-                    ErrorCode::InvalidState,
-                    format!(
-                        "session '{session_id}' is busy: {work}; '{cmd}' did not run, so the job's scene is intact."
-                    ),
-                )
-                .with_hint(format!(
-                    "Wait for the job (job.wait), or stop it (job.cancel), then repeat '{cmd}' (without background)."
-                ))
-                .with_details(json!({
-                    "reason": "SESSION_BUSY",
-                    "session": session_id,
-                    "command": cmd,
-                    "job_id": job_id,
-                    "job_state": state,
-                    "queued_jobs": queued,
-                    "running_jobs": running,
-                }))
-            };
-            to_json_bytes(&Response::err(id, err.to_body(), elapsed_ms).with_build(server::build()))
-        }
-        CTRL_PARKING_ERR => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let session_id = r.lp_str()?;
-            to_json_bytes(
-                &Response::err(id, parking_error_for(session_id).to_body(), elapsed_ms)
-                    .with_build(server::build()),
-            )
-        }
-        CTRL_PROTOCOL_ERR => {
-            let id = r.opt_id()?;
-            let client_proto = r.u32()?;
-            to_json_bytes(
-                &Response::err(id, server::protocol_error(client_proto).to_body(), 0.0)
-                    .with_build(server::build()),
-            )
-        }
-        CTRL_STOPPING_ERR => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            to_json_bytes(
-                &Response::err(id, server::stopping_error().to_body(), elapsed_ms)
-                    .with_build(server::build()),
-            )
-        }
-        CTRL_AUTH_ERR => {
-            let id = r.opt_id()?;
-            let elapsed_ms = r.f64()?;
-            let err = CommandError::new(ErrorCode::AuthError, "Invalid or missing session token")
-                .with_hint("Pass the token the daemon was started with (--token or BAKU_TOKEN).");
-            to_json_bytes(&Response::err(id, err.to_body(), elapsed_ms).with_build(server::build()))
-        }
-        CTRL_WATCH_FRAME => {
-            // sub: 0=idle, 1=error(lp(msg)), 2=sample(lp(sample_bin)), 3=list(lp(root))
-            let sub = r.u8()?;
-            let mut out = Vec::new();
-            match sub {
-                0 => {
-                    write_frame_with_limit(&mut out, &json!({"idle": true}), HEADER)
-                        .map_err(|e| e.to_string())?;
-                    Ok(out)
-                }
-                1 => {
-                    let msg = r.lp_str()?;
-                    write_frame_with_limit(&mut out, &json!({"error": msg}), HEADER)
-                        .map_err(|e| e.to_string())?;
-                    Ok(out)
-                }
-                2 => encode_sample_wire(r.lp()?, None),
-                3 => {
-                    let root = Path::new(r.lp_str()?);
-                    let val = ba_supervisor::logical::list(root).map_err(|e| e.to_string())?;
-                    write_frame_with_limit(&mut out, &val, HEADER).map_err(|e| e.to_string())?;
-                    Ok(out)
-                }
-                other => Err(format!("unknown CTRL_WATCH_FRAME sub {other}")),
-            }
-        }
-        other => Err(format!("unknown CTRL kind {other}")),
-    }
-}
-
-pub fn eng_proto(op: u32, payload: &[u8]) -> Result<OpReply, String> {
-    match op {
-        PROTO_BKU1_VALIDATE => {
-            let mut r = Reader::new(payload);
-            let b_op = r.u8()?;
-            let id = r.u32()?;
-            let body = r.rest();
-            match decode_bku1_request(b_op, id, body) {
-                Ok(_) => Ok(OpReply::ok(Vec::new())),
-                Err(msg) => {
-                    let frame = bku1_header_frame(0, &json!({"error": msg}))?;
-                    Ok(OpReply::code(1, frame))
-                }
-            }
-        }
-        PROTO_BKU1_DECODE_CALL => {
-            let mut r = Reader::new(payload);
-            let b_op = r.u8()?;
-            let id = r.u32()?;
-            let body = r.rest();
-            if b_op == 0x1f {
-                let mut out = Vec::new();
-                out.push(3u8); // HostCaps
-                out.push(0u8); // is_render
-                out.push(0u8); // has_session
-                push_lp(&mut out, &[]);
-                out.push(5u8);
-                push_lp(&mut out, &[]);
-                out.push(0u8); // requires_control
-                out.push(0u8); // claims_session
-                return Ok(OpReply::ok(out));
-            }
-            let req = match decode_bku1_request(b_op, id, body) {
-                Ok(req) => req,
-                Err(msg) => {
-                    let frame = bku1_header_frame(0, &json!({"error": msg}))?;
-                    return Ok(OpReply::code(1, frame));
-                }
-            };
-            let sess = req.call.session().map(str::to_owned);
-            let requires_control = u8::from(req.call.requires_control());
-            // Matches server.rs (renders + program.run) and server/session_rpc.rs:350-352
-            // (!kind.read(): SetFrame uses ReplyKind::Raw so it skips claim;
-            // ExtInvoke is rejected before dispatch since v1 JS extensions were removed).
-            let claims_session = u8::from(matches!(
-                req.call,
-                Call::RenderFrame { .. }
-                    | Call::RenderSequence { .. }
-                    | Call::ProgramRun { .. }
-                    | Call::RemoteRun { .. }
-                    | Call::PullScene { .. }
-                    | Call::AnimKeysEdit { .. }
-            ));
-            let (route, is_render, obs_kind, obs_args): (u8, u8, u8, Vec<u8>) = match req.call {
-                Call::SessionInfo { .. } | Call::RemoteSceneInfo { .. } => (0, 0, 5, Vec::new()),
-                Call::RenderFrame { .. }
-                | Call::RenderSequence { .. }
-                | Call::ProgramRun { .. }
-                | Call::RemoteRun { .. }
-                | Call::PullScene { .. } => (0, 1, 5, Vec::new()),
-                Call::SetFrame { .. }
-                | Call::ExtList { .. }
-                | Call::ExtPanel { .. }
-                | Call::ExtInvoke { .. }
-                | Call::ExtOverlay { .. }
-                | Call::AnimKeysList { .. }
-                | Call::AnimKeysEdit { .. } => (1, 0, 5, Vec::new()),
-                Call::Snapshot { .. } => (2, 0, 0, Vec::new()),
-                Call::Watch { interval_ms, .. } => {
-                    (2, 0, 4, u64::from(interval_ms).to_le_bytes().to_vec())
-                }
-                Call::PlaybackPack {
-                    frame_start,
-                    frame_end,
-                    include_skin,
-                    ..
-                } => {
-                    let mut a = Vec::with_capacity(12);
-                    a.push(u8::from(frame_start.is_some()));
-                    a.extend_from_slice(&frame_start.unwrap_or(0).to_le_bytes());
-                    a.push(u8::from(frame_end.is_some()));
-                    a.extend_from_slice(&frame_end.unwrap_or(0).to_le_bytes());
-                    a.push(u8::from(include_skin.is_some()));
-                    a.push(u8::from(include_skin.unwrap_or(false)));
-                    (2, 0, 1, a)
-                }
-                Call::Lint {
-                    include_static,
-                    top,
-                    rig,
-                    ..
-                } => (
-                    2,
-                    0,
-                    2,
-                    to_json_bytes(&json!({
-                        "include_static": include_static,
-                        "top": top,
-                        "rig": rig,
-                    }))?,
-                ),
-                Call::Preview {
-                    width,
-                    height,
-                    camera,
-                    ..
-                } => {
-                    let mut p = json!({"width": width, "height": height, "samples": 4});
-                    if let Some(c) = camera {
-                        p["camera"] = c.into();
-                    }
-                    (2, 0, 3, to_json_bytes(&p)?)
-                }
-                Call::List {} => (2, 0, 5, Vec::new()),
-                _ => (2, 0, 6, Vec::new()),
-            };
-            let mut out = Vec::new();
-            out.push(route);
-            out.push(is_render);
-            match sess {
-                Some(s) => {
-                    out.push(1u8);
-                    push_str(&mut out, &s);
-                }
-                None => {
-                    out.push(0u8);
-                    push_lp(&mut out, &[]);
-                }
-            }
-            out.push(obs_kind);
-            push_lp(&mut out, &obs_args);
-            out.push(requires_control);
-            out.push(claims_session);
-            Ok(OpReply::ok(out))
-        }
-        PROTO_BKU1_ENCODE_ERR => {
-            let mut r = Reader::new(payload);
-            let id = r.u32()?;
-            let items = decode_bsl(r.rest())?;
-            let code = items.first().map(String::as_str).unwrap_or("SESSION_ERROR");
-            let msg = items.get(1).map(String::as_str).unwrap_or("");
-            let hint = items.get(2).map(String::as_str).unwrap_or("");
-            Ok(OpReply::ok(bku1_error_frame(id, code, msg, hint)?))
-        }
-        PROTO_BKU1_ENCODE_HB => {
-            let mut r = Reader::new(payload);
-            let id = r.u32()?;
-            let frame = BinResp::Heartbeat {}
-                .prefix(id, 0)
-                .map_err(|e| e.to_string())?;
-            Ok(OpReply::ok(frame))
-        }
-        PROTO_BKU1_ENCODE_SAMPLE => {
-            let mut r = Reader::new(payload);
-            let id = r.u32()?;
-            Ok(OpReply::ok(encode_sample_wire(r.rest(), Some(id))?))
-        }
-        PROTO_LEGACY_DECODE => match serde_json::from_slice::<Request>(payload) {
-            Ok(req) => {
-                let params_bytes = to_json_bytes(&req.params)?;
-                let mut out = Vec::new();
-                out.extend_from_slice(&req.protocol.to_le_bytes());
-                match &req.id {
-                    Some(id) => {
-                        out.push(1);
-                        push_str(&mut out, id);
-                    }
-                    None => {
-                        out.push(0);
-                        push_lp(&mut out, &[]);
-                    }
-                }
-                match &req.token {
-                    Some(tok) => {
-                        out.push(1);
-                        push_str(&mut out, tok);
-                    }
-                    None => {
-                        out.push(0);
-                        push_lp(&mut out, &[]);
-                    }
-                }
-                push_str(&mut out, &req.cmd);
-                push_lp(&mut out, &params_bytes);
-                Ok(OpReply::ok(out))
-            }
-            Err(e) => {
-                let err = CommandError::new(ErrorCode::ParseError, format!("Invalid request: {e}"));
-                let resp = Response::err(None, err.to_body(), 0.0).with_build(server::build());
-                Ok(OpReply::code(1, to_json_bytes(&resp)?))
-            }
-        },
-        PROTO_LEGACY_ADMIT => {
-            let req: Request = match serde_json::from_slice(payload) {
-                Ok(r) => r,
-                Err(e) => {
-                    let err =
-                        CommandError::new(ErrorCode::ParseError, format!("Invalid request: {e}"));
-                    let resp = Response::err(None, err.to_body(), 0.0).with_build(server::build());
-                    return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                }
-            };
-            let req_id = req.id.clone();
-
-            // Special routing checks matching `server::connection_loop`.
-            if req.cmd == "session.park_clean" {
-                let target = req.params["target"].as_str().unwrap_or_default().to_owned();
-                let build_s = req.params["build"].as_str().unwrap_or_default().to_owned();
-                let pid_s = req.params["pid"]
-                    .as_u64()
-                    .map(|n| n.to_string())
-                    .unwrap_or_default();
-                let sess_s = req.params["session"].as_str().unwrap_or_default().to_owned();
-                let extra = vec![
-                    "route".into(),
-                    "park_clean".into(),
-                    "target".into(),
-                    target,
-                    "build".into(),
-                    build_s,
-                    "pid".into(),
-                    pid_s,
-                    "session".into(),
-                    sess_s,
-                ];
-                return Ok(OpReply::ok(pack_admit(
-                    0, 0, 1, 0, 0, 0, None, None, &req.cmd,
-                    &to_json_bytes(&req.params)?, &[], &extra,
-                )));
-            }
-            if ba_protocol::watch::method(&req.cmd) {
-                let mut extra = vec!["route".to_owned(), "observe".to_owned()];
-                let params_bytes = to_json_bytes(&req.params)?;
-                let had_session = req.params.get("session").is_some();
-                if let Ok((_, q)) = Query::parse(req.clone(), Some("__local__")) {
-                    if had_session {
-                        if let Some(s) = q.session() {
-                            extra.extend(["session".into(), s.to_owned()]);
-                        }
-                    } else if q.session().is_some() {
-                        extra.extend([
-                            "session".into(),
-                            String::new(),
-                            "session_omitted".into(),
-                            "1".into(),
-                        ]);
-                    }
-                    match q {
-                        Query::List {} => extra.extend(["obs_kind".into(), "4".into()]),
-                        Query::Watch {
-                            interval_ms, once, ..
-                        } => {
-                            extra.extend([
-                                "obs_kind".into(),
-                                "0".into(),
-                                "interval_ms".into(),
-                                (if once { 0 } else { interval_ms }).to_string(),
-                            ]);
-                        }
-                        Query::Preview { samples, .. } => {
-                            extra.extend([
-                                "obs_kind".into(),
-                                "3".into(),
-                                "samples".into(),
-                                samples.to_string(),
-                            ]);
-                        }
-                        Query::PlaybackPack {
-                            frame_start,
-                            frame_end,
-                            include_skin,
-                            ..
-                        } => {
-                            extra.extend(["obs_kind".into(), "1".into()]);
-                            if let Some(s) = frame_start {
-                                extra.extend(["frame_start".into(), s.to_string()]);
-                            }
-                            if let Some(e) = frame_end {
-                                extra.extend(["frame_end".into(), e.to_string()]);
-                            }
-                            if let Some(k) = include_skin {
-                                extra.extend(["include_skin".into(), if k { "1" } else { "0" }.into()]);
-                            }
-                        }
-                    }
-                }
-                return Ok(OpReply::ok(pack_admit(
-                    0, 0, 1, 0, 0, 0, None, None, &req.cmd, &params_bytes, &[], &extra,
-                )));
-            }
-
-            let (job_opts, cleaned_params) = cmd_jobs::extract_job_options(&req.params);
-            let coerced = server::request_params(&req);
-            let mut extra = Vec::new();
-            if let Some(name) = &job_opts.name {
-                extra.extend(["job_name".into(), name.clone()]);
-            }
-            if let Some(ext) = req.extensions.as_ref().filter(|s| !s.is_empty()) {
-                extra.extend(["extensions".into(), ext.clone()]);
-            }
-
-            let mut wait_ms: Option<u64> = None;
-            let mut job_id: Option<String> = None;
-
-            if req.cmd.starts_with("job.") {
-                if let Err(err) = server::validate_job_params(&req.cmd, &coerced) {
-                    let resp = Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
-                    return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                }
-                match req.cmd.as_str() {
-                    "job.list" => {
-                        let f = cmd_jobs::JobFilter::from_params(&coerced);
-                        if let Some(states) = f.states {
-                            for st in states {
-                                extra.extend(["state".into(), st]);
-                            }
-                        }
-                        if let Some(c) = f.cmd {
-                            extra.extend(["filter_cmd".into(), c]);
-                        }
-                        if let Some(l) = f.limit {
-                            extra.extend(["limit".into(), l.to_string()]);
-                        }
-                    }
-                    "job.status" | "job.cancel" | "job.wait" => {
-                        match cmd_jobs::job_id_param(&coerced) {
-                            Ok(id) => job_id = Some(id),
-                            Err(err) => {
-                                let resp = Response::err(req_id, err.to_body(), 0.0)
-                                    .with_build(server::build());
-                                return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                            }
-                        }
-                        if req.cmd == "job.wait" {
-                            wait_ms = cmd_jobs::wait_timeout_from_params(&coerced)
-                                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                            let stream = coerced
-                                .get("stream_progress")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            extra.extend(["stream".into(), if stream { "1" } else { "0" }.into()]);
-                        }
-                    }
-                    other => {
-                        let err = CommandError::new(
-                            ErrorCode::UnknownCommand,
-                            format!("Unknown job command '{other}'"),
-                        )
-                        .with_hint(
-                            "Available job commands: job.list, job.status, job.wait, job.cancel.",
-                        );
-                        let resp =
-                            Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
-                        return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                    }
-                }
-                return Ok(OpReply::ok(pack_admit(
-                    0,
-                    0,
-                    u8::from(!job_opts.background),
-                    0,
-                    0,
-                    0,
-                    wait_ms,
-                    job_id.as_deref(),
-                    &req.cmd,
-                    &to_json_bytes(&coerced)?,
-                    &[],
-                    &extra,
-                )));
-            }
-
-            let wants_gpu = coerced.get("init_gpu").and_then(Value::as_bool) == Some(true);
-            let is_ctrl = !job_opts.background
-                && (req.cmd == "session.status"
-                    || (server::specs()
-                        .get(&req.cmd)
-                        .is_some_and(|s| s.plane == CommandPlane::Control)
-                        && !(req.cmd == "session.ping" && wants_gpu)
-                        && matches!(
-                            req.cmd.as_str(),
-                            "session.ping" | "session.shutdown" | "config.get"
-                        )));
-            if is_ctrl {
-                if req.cmd != "session.status"
-                    && let Err(err) = server::validate_job_params(&req.cmd, &coerced)
-                {
-                    let resp = Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
-                    return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                }
-                return Ok(OpReply::ok(pack_admit(
-                    0,
-                    0,
-                    1,
-                    0,
-                    0,
-                    0,
-                    None,
-                    None,
-                    &req.cmd,
-                    &to_json_bytes(&coerced)?,
-                    &[],
-                    &extra,
-                )));
-            }
-
-            let scene_replace = u8::from(server::replaces_scene(&req.cmd));
-            if job_opts.background {
-                let (job_kind, norm_params) = if req.cmd == "daemon.selftest" {
-                    if let Err(err) = server::validate_job_params(&req.cmd, &coerced) {
-                        let resp =
-                            Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
-                        return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                    }
-                    let (_, selftest_params) = cmd_jobs::extract_job_options(&coerced);
-                    let steps = selftest_params
-                        .get("steps")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(20)
-                        .clamp(1, 5000);
-                    extra.extend(["total_frames".into(), steps.to_string()]);
-                    (1u8, to_json_bytes(&selftest_params)?)
-                } else {
-                    match server::admit(&req) {
-                        Ok(admitted) => (0u8, to_json_bytes(admitted.params())?),
-                        Err(err) => {
-                            let resp = Response::err(req_id, err.to_body(), 0.0)
-                                .with_build(server::build());
-                            return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                        }
-                    }
-                };
-                return Ok(OpReply::ok(pack_admit(
-                    1,
-                    1,
-                    0,
-                    scene_replace,
-                    0,
-                    job_kind,
-                    None,
-                    None,
-                    &req.cmd,
-                    &norm_params,
-                    &[],
-                    &extra,
-                )));
-            }
-
-            let work_kind = if req.cmd == "render.farm_preflight" {
-                #[cfg(feature = "farm")]
-                {
-                    let mut pf = cleaned_params.clone();
-                    let rg = pf
-                        .as_object_mut()
-                        .and_then(|o| o.remove("_cloud_require_gpu"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let co = pf
-                        .as_object_mut()
-                        .and_then(|o| o.remove("_cloud_only"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let _ = pf.as_object_mut().and_then(|o| o.remove("_cloud_target"));
-                    let check_req = Request {
-                        id: req.id.clone(),
-                        cmd: "render.sequence".to_owned(),
-                        params: pf,
-                        token: req.token.clone(),
-                        protocol: req.protocol,
-                        extensions: req.extensions.clone(),
-                    };
-                    if let Err(err) = server::admit(&check_req) {
-                        let resp =
-                            Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
-                        return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                    }
-                    let pf_flags = u8::from(rg) | (u8::from(co) << 1);
-                    extra.extend(["pf_flags".into(), pf_flags.to_string()]);
-                    4u8
-                }
-                #[cfg(not(feature = "farm"))]
-                {
-                    let err = CommandError::new(
-                        ErrorCode::UnknownCommand,
-                        "Unknown command 'render.farm_preflight'",
-                    );
-                    let resp = Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
-                    return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                }
-            } else {
-                if let Err(err) = server::admit(&req) {
-                    let resp =
-                        Response::err(req_id, err.to_body(), 0.0).with_build(server::build());
-                    return Ok(OpReply::code(1, to_json_bytes(&resp)?));
-                }
-                0u8
-            };
-
-            Ok(OpReply::ok(pack_admit(
-                1,
-                0,
-                0,
-                scene_replace,
-                work_kind,
-                0,
-                None,
-                None,
-                &req.cmd,
-                &to_json_bytes(&cleaned_params)?,
-                &[],
-                &extra,
-            )))
-        }
-        PROTO_LEGACY_ENCODE_ERR => {
-            let items = decode_bsl(payload)?;
-            let has_id = items.first().is_some_and(|s| parse_bool(s));
-            let id = has_id.then(|| items.get(1).cloned().unwrap_or_default());
-            let code = parse_error_code(items.get(2).map(String::as_str).unwrap_or("INTERNAL_ERROR"));
-            let msg = items.get(3).cloned().unwrap_or_default();
-            let hint = items.get(4).cloned().unwrap_or_default();
-            let reason = items.get(5).cloned().unwrap_or_default();
-            let retryable = items.get(6).is_some_and(|s| parse_bool(s));
-            let elapsed_ms = items
-                .get(7)
-                .and_then(|s| s.parse::<u64>().ok())
-                .map_or(0.0, f64::from_bits);
-            let mut err = CommandError::new(code, msg);
-            if !hint.is_empty() {
-                err = err.with_hint(hint);
-            }
-            if !reason.is_empty() || retryable {
-                let mut d = serde_json::Map::new();
-                if reason == "other_build" {
-                    d.insert(
-                        "status".into(),
-                        json!(handlers::blood::BA_HOTLOAD_OTHER_BUILD),
-                    );
-                    d.insert("entry_invoked".into(), Value::Bool(false));
-                    d.insert("rolled_back".into(), Value::Bool(true));
-                }
-                if !reason.is_empty() {
-                    d.insert("reason".into(), Value::String(reason));
-                }
-                if retryable {
-                    d.insert("retryable".into(), Value::Bool(true));
-                }
-                err = err.with_details(Value::Object(d));
-            }
-            let resp = Response::err(id, err.to_body(), elapsed_ms).with_build(server::build());
-            Ok(OpReply::ok(to_json_bytes(&resp)?))
-        }
-        PROTO_LEGACY_ENCODE_CTRL => Ok(OpReply::ok(encode_legacy_ctrl(payload)?)),
-        PROTO_LEGACY_VALIDATE_JOB => {
-            let mut r = Reader::new(payload);
-            let items = r.bsl()?;
-            let cmd = items.first().map(String::as_str).unwrap_or_default();
-            let raw_params = r.rest();
-            let params: Value = if raw_params.is_empty() {
-                json!({})
-            } else {
-                serde_json::from_slice(raw_params).map_err(|e| e.to_string())?
-            };
-            match server::validate_job_params(cmd, &params) {
-                Ok(()) => Ok(OpReply::ok(Vec::new())),
-                Err(e) => {
-                    let b = e.to_body();
-                    Ok(OpReply::code(
-                        1,
-                        encode_bsl([
-                            b.code.as_str(),
-                            b.message.as_str(),
-                            b.fix_hint.as_deref().unwrap_or(""),
-                        ]),
-                    ))
-                }
-            }
-        }
-        PROTO_LEGACY_PATCH_WAKE => {
-            let mut r = Reader::new(payload);
-            let flags = r.u32()?;
-            let (session_id, raw_resp) = if (flags & 4) != 0 {
-                let sid = r.lp_str()?.to_owned();
-                (sid, r.rest())
-            } else {
-                (String::new(), r.rest())
-            };
-            if (flags & 1) == 0 {
-                return Ok(OpReply::ok(raw_resp.to_vec()));
-            }
-            let mut resp: Response =
-                serde_json::from_slice(raw_resp).map_err(|e| e.to_string())?;
-            if let Some(Value::Object(result)) = resp.result.as_mut() {
-                let sid = if !session_id.is_empty() {
-                    session_id
-                } else {
-                    result
-                        .get("session_id")
-                        .or_else(|| result.get("session"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("default")
-                        .to_owned()
-                };
-                result.insert("_recovered".into(), Value::Bool(true));
-                result.insert(
-                    "_recovery".into(),
-                    json!({
-                        "session_id": sid,
-                        "cause": "gpu_downgrade",
-                        "warning": "This scene was parked on a GPU worker and resumed on CPU. Cycles will use the CPU; GPU-only commands are unavailable.",
-                    }),
-                );
-                Ok(OpReply::ok(to_json_bytes(&resp)?))
-            } else {
-                Ok(OpReply::code(1, raw_resp.to_vec()))
-            }
-        }
-        PROTO_LEGACY_EXTRACT_PROG => {
-            let Ok(req) = serde_json::from_slice::<Request>(payload) else {
-                return Ok(OpReply::code(1, Vec::new()));
-            };
-            if req.cmd != "program.run" {
-                return Ok(OpReply::code(1, Vec::new()));
-            }
-            if req.params.get("code").is_some() || req.params.get("path").is_some() {
-                return Ok(OpReply::code(1, Vec::new()));
-            }
-            let Some(plugin) = req
-                .params
-                .get("plugin")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            else {
-                return Ok(OpReply::code(1, Vec::new()));
-            };
-            let mut out = Vec::new();
-            push_str(&mut out, plugin);
-            push_lp(&mut out, &encode_bsl(std::iter::empty::<&str>()));
-            push_lp(&mut out, &encode_bsl(std::iter::empty::<&str>()));
-            Ok(OpReply::ok(out))
-        }
-        PROTO_BKU2_DECODE_FRAME => {
-            // in: frame_kind: u8 + raw frame payload (already chunk-reassembled)
-            let mut r = Reader::new(payload);
-            let kind_u8 = r.u8()?;
-            let Some(kind) = FrameKind::from_u8(kind_u8) else {
-                return Err(format!("unknown BKU2 frame_kind {kind_u8}"));
-            };
-            let frame = Frame::decode_payload(kind, r.rest()).map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
-            out.push(kind_u8);
-            match frame {
-                Frame::Hello(h) => {
-                    let valid = h.validate_version_and_schema().is_ok();
-                    out.push(u8::from(valid));
-                    out.extend_from_slice(&h.proto.to_le_bytes());
-                    out.extend_from_slice(&h.caps.to_le_bytes());
-                    out.extend_from_slice(&h.inline_limit.to_le_bytes());
-                    out.extend_from_slice(&h.credit_bytes.to_le_bytes());
-                    push_lp(&mut out, &h.auth_cap);
-                }
-                Frame::Control(c) => match c {
-                    Control::Subscribe {
-                        topic,
-                        subject,
-                        max_hz,
-                        base_rev,
-                    } => {
-                        out.push(0);
-                        out.push(topic.as_u8());
-                        out.extend_from_slice(&max_hz.to_le_bytes());
-                        out.extend_from_slice(&base_rev.to_le_bytes());
-                        push_str(&mut out, &subject);
-                    }
-                    Control::Unsubscribe { topic, subject } => {
-                        out.push(1);
-                        out.push(topic.as_u8());
-                        push_str(&mut out, &subject);
-                    }
-                    Control::Cancel { req_id } => {
-                        out.push(2);
-                        out.extend_from_slice(&req_id.to_le_bytes());
-                    }
-                    Control::Release {
-                        pool,
-                        slot,
-                        generation,
-                    } => {
-                        out.push(3);
-                        out.extend_from_slice(&pool.to_le_bytes());
-                        out.extend_from_slice(&slot.to_le_bytes());
-                        out.extend_from_slice(&generation.to_le_bytes());
-                    }
-                    Control::Credit { bytes } => {
-                        out.push(4);
-                        out.extend_from_slice(&bytes.to_le_bytes());
-                    }
-                },
-                Frame::GetBlobs(gb) => {
-                    out.extend_from_slice(&gb.req_id.to_le_bytes());
-                    out.push(gb.prio);
-                    out.extend_from_slice(&(gb.items.len() as u32).to_le_bytes());
-                    for item in gb.items {
-                        out.extend_from_slice(&item.hash);
-                        out.extend_from_slice(&item.offset.to_le_bytes());
-                        out.extend_from_slice(&item.len.to_le_bytes());
-                    }
-                }
-                Frame::Action(a) => {
-                    out.extend_from_slice(&a.seq.to_le_bytes());
-                    out.extend_from_slice(&a.trace_id.to_le_bytes());
-                    out.push(a.topic.as_u8());
-                    out.extend_from_slice(&a.coalesce_key.to_le_bytes());
-                    match a.idempotency_key {
-                        Some(k) => {
-                            out.push(1);
-                            out.extend_from_slice(&k);
-                        }
-                        None => {
-                            out.push(0);
-                            out.extend_from_slice(&[0u8; 16]);
-                        }
-                    }
-                    out.extend_from_slice(&a.op.to_le_bytes());
-                    let packed_call = match pack_bku2_action_call(a.op, &a.args) {
-                        Ok(b) => b,
-                        Err(msg) => {
-                            let mut b = Vec::with_capacity(1 + 4 + msg.len());
-                            b.push(0xffu8);
-                            push_str(&mut b, &msg);
-                            b
-                        }
-                    };
-                    push_lp(&mut out, &packed_call);
-                }
-                Frame::Ephemeral(e) => {
-                    out.push(e.topic.as_u8());
-                    out.extend_from_slice(&e.key.to_le_bytes());
-                    out.extend_from_slice(&e.seq.to_le_bytes());
-                    out.extend_from_slice(&e.acked_seq.to_le_bytes());
-                    out.extend_from_slice(&e.trace_id.to_le_bytes());
-                    out.push(e.kind.as_u8());
-                    push_lp(&mut out, &e.meta);
-                    match e.payload {
-                        EphemeralPayload::Inline(b) => {
-                            out.push(0);
-                            push_lp(&mut out, &b);
-                        }
-                        EphemeralPayload::PoolSlot {
-                            pool,
-                            slot,
-                            generation,
-                            byte_len,
-                        } => {
-                            out.push(1);
-                            out.extend_from_slice(&pool.to_le_bytes());
-                            out.extend_from_slice(&slot.to_le_bytes());
-                            out.extend_from_slice(&generation.to_le_bytes());
-                            out.extend_from_slice(&byte_len.to_le_bytes());
-                        }
-                    }
-                }
-                _ => {
-                    push_lp(&mut out, r.rest());
-                }
-            }
-            Ok(OpReply::ok(out))
-        }
-        PROTO_BKU2_ENCODE_FRAME => {
-            let mut r = Reader::new(payload);
-            let sub = r.u32()?;
-            let stream_id = r.u32()?;
-            let wire = match sub {
-                // 0 = Server Hello(client_caps: u32)
-                0 => {
-                    let client_caps = r.u32()?;
-                    #[cfg(unix)]
-                    let server_caps = bku2::ALL_LOCAL_CAPS;
-                    #[cfg(not(unix))]
-                    let server_caps = bku2::ALL_REMOTE_CAPS;
-                    let frame = Frame::Hello(Hello {
-                        proto: bku2::PROTO_VERSION,
-                        schema_hash: bku2::SCHEMA_HASH,
-                        caps: client_caps & server_caps,
-                        inline_limit: DEFAULT_INLINE_LIMIT,
-                        credit_bytes: DEFAULT_CREDIT_BYTES,
-                        auth_cap: Vec::new(),
-                    });
-                    encode_bku2_wire_chunks(&frame, stream_id, None)?
-                }
-                // 1 = Reply(seq, trace_id, rev, status: u8, lp(code), lp(msg), has_val: u8, lp(val))
-                1 => {
-                    let seq = r.u64()?;
-                    let trace_id = r.u64()?;
-                    let rev = r.u64()?;
-                    let status = r.u8()?;
-                    let code = r.lp_str()?;
-                    let msg = r.lp_str()?;
-                    let has_val = r.u8()? != 0;
-                    let val = r.lp()?;
-                    let reply = match status {
-                        0 => Reply::ok(seq, trace_id, rev, has_val.then(|| val.to_vec())),
-                        1 => Reply::err(seq, trace_id, rev, code, msg),
-                        2 => Reply::cancelled(seq, trace_id, rev),
-                        3 => Reply::superseded(seq, trace_id, rev),
-                        _ => Reply {
-                            seq,
-                            trace_id,
-                            rev,
-                            status: ReplyStatus::Err,
-                            error: Some((code.to_owned(), msg.to_owned())),
-                            value: None,
-                        },
-                    };
-                    encode_bku2_wire_chunks(&Frame::Reply(reply), stream_id, None)?
-                }
-                // 2 = BlobData(req_id, hash[32], offset, total_len, present: u8, lp(bytes))
-                2 => {
-                    let req_id = r.u64()?;
-                    let hash: [u8; 32] = r.take(32)?.try_into().unwrap();
-                    let offset = r.u64()?;
-                    let total_len = r.u64()?;
-                    let present = r.u8()? != 0;
-                    let bytes = r.lp()?;
-                    let frame = Frame::BlobData(BlobData {
-                        req_id,
-                        hash,
-                        offset,
-                        total_len,
-                        encoding: ENCODING_RAW,
-                        payload: if present {
-                            BlobPayload::Inline(bytes.to_vec())
-                        } else {
-                            BlobPayload::Missing
-                        },
-                    });
-                    encode_bku2_wire_chunks(&frame, stream_id, None)?
-                }
-                // 3 = Wrap envelope (frame_kind: u8, prio: u8, lp(payload)) into wire chunks
-                3 => {
-                    let kind_u8 = r.u8()?;
-                    let prio = r.u8()?;
-                    let body = r.lp()?;
-                    let kind = FrameKind::from_u8(kind_u8)
-                        .ok_or_else(|| format!("unknown BKU2 frame_kind {kind_u8}"))?;
-                    let frame = Frame::decode_payload(kind, body).map_err(|e| e.to_string())?;
-                    encode_bku2_wire_chunks(&frame, stream_id, Some(prio))?
-                }
-                // 4 = ExtList bytes (raw value for ActionOp::ExtList reply)
-                4 => bku2_session::build_ext_list_bytes().map_err(|e| e.to_string())?,
-                // 5 = SessionList bytes (lp(root))
-                5 => {
-                    let root = Path::new(r.lp_str()?);
-                    let val = ba_supervisor::logical::list(root).map_err(|e| e.to_string())?;
-                    let resp = binary::from_header(&val).map_err(|e| e.to_string())?;
-                    resp.encode_body().map_err(|e| e.to_string())?
-                }
-                other => return Err(format!("unknown PROTO_BKU2_ENCODE_FRAME sub {other}")),
-            };
-            Ok(OpReply::ok(wire))
-        }
-        PROTO_BKU1_SESSION_RPC => {
-            let mut r = Reader::new(payload);
-            let sub = r.u32()?;
-            match sub {
-                // 0 = BKU1 List(id: u32, lp(root))
-                0 => {
-                    let id = r.u32()?;
-                    let root = Path::new(r.lp_str()?);
-                    let val = ba_supervisor::logical::list(root).map_err(|e| e.to_string())?;
-                    Ok(OpReply::ok(bku1_header_frame(id, &val)?))
-                }
-                // 1 = BKU1 ExtList(id: u32, lp(extensions))
-                1 => {
-                    let id = r.u32()?;
-                    let _ext = r.lp_str()?;
-                    Ok(OpReply::ok(bku1_header_frame(id, &json!({"extensions": []}))?))
-                }
-                other => Err(format!("unknown PROTO_BKU1_SESSION_RPC sub {other}")),
-            }
-        }
-        other => Err(format!("unknown proto op {other}")),
-    }
-}
-
-fn pack_bku2_action_call(op: u16, args: &[u8]) -> Result<Vec<u8>, String> {
-    let call = ActionCall::decode(op, args).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    match call {
-        ActionCall::SetFrame { frame } => {
-            out.push(1);
-            out.extend_from_slice(&frame.to_le_bytes());
-        }
-        ActionCall::ExtList => out.push(2),
-        ActionCall::ExtPanel { ext_id, selection } => {
-            out.push(3);
-            push_str(&mut out, &ext_id);
-            push_lp(&mut out, &encode_bsl(&selection));
-        }
-        ActionCall::ExtOverlay { ext_id, selection } => {
-            out.push(4);
-            push_str(&mut out, &ext_id);
-            push_lp(&mut out, &encode_bsl(&selection));
-        }
-        ActionCall::ExtInvoke {
-            ext_id,
-            operation,
-            input,
-        } => {
-            let is_clip_select =
-                operation == "clip_select" || operation.ends_with(".clip_select");
-            if is_clip_select
-                && let binary::BinVal::Map(ref m) = input
-                && let Some(binary::BinVal::Str(clip_name)) = m.get("clip")
-            {
-                let actor_name = match m.get("actor") {
-                    Some(binary::BinVal::Str(a)) => a.as_str(),
-                    _ => "",
-                };
-                let out_val = binary::BinVal::Map(std::collections::BTreeMap::from([
-                    ("ok".into(), binary::BinVal::Bool(true)),
-                    (
-                        "active_clip".into(),
-                        binary::BinVal::Str(clip_name.clone()),
-                    ),
-                ]));
-                let reply_val_bytes =
-                    binary::encode_binval(&out_val).map_err(|e| e.to_string())?;
-                out.push(254u8);
-                push_str(&mut out, &ext_id);
-                push_str(&mut out, actor_name);
-                push_str(&mut out, clip_name);
-                push_lp(&mut out, &reply_val_bytes);
-            } else {
-                out.push(5);
-                push_str(&mut out, &ext_id);
-                push_str(&mut out, &operation);
-                push_lp(&mut out, &to_json_bytes(&input.into_input())?);
-            }
-        }
-        ActionCall::DragHandle {
-            ext_id,
-            handle_id,
-            phase,
-            mode,
-            pos,
-            rot,
-        } => {
-            out.push(6);
-            push_str(&mut out, &ext_id);
-            push_str(&mut out, &handle_id);
-            out.push(phase);
-            out.push(mode);
-            for v in pos {
-                out.extend_from_slice(&v.to_bits().to_le_bytes());
-            }
-            for v in rot {
-                out.extend_from_slice(&v.to_bits().to_le_bytes());
-            }
-        }
-        ActionCall::ClipSelect {
-            ext_id,
-            actor,
-            clip,
-        } => {
-            out.push(7);
-            push_str(&mut out, &ext_id);
-            push_str(&mut out, &actor);
-            push_str(&mut out, &clip);
-        }
-        ActionCall::AnimKeysList { ext_id } => {
-            out.push(8);
-            push_str(&mut out, &ext_id);
-        }
-        ActionCall::AnimKeysEdit { operation, input } => {
-            out.push(9);
-            push_str(&mut out, &operation);
-            push_lp(&mut out, &to_json_bytes(&input.into_input())?);
-        }
-        ActionCall::SceneLint {
-            include_static,
-            top,
-            rig,
-        } => {
-            out.push(10);
-            out.push(u8::from(include_static));
-            out.extend_from_slice(&top.to_le_bytes());
-            out.push(u8::from(rig));
-        }
-        ActionCall::CyclesPreview {
-            width,
-            height,
-            max_spp,
-            camera,
-        } => {
-            out.push(11);
-            out.extend_from_slice(&width.to_le_bytes());
-            out.extend_from_slice(&height.to_le_bytes());
-            out.extend_from_slice(&max_spp.to_le_bytes());
-            match camera {
-                Some(c) => {
-                    out.push(1);
-                    push_str(&mut out, &c);
-                }
-                None => {
-                    out.push(0);
-                    push_lp(&mut out, &[]);
-                }
-            }
-        }
-        ActionCall::PerfDump => out.push(12),
-        ActionCall::SessionList => out.push(13),
-        ActionCall::ExtStateGet { entity, slot_id } => {
-            out.push(14);
-            push_str(&mut out, &entity);
-            push_str(&mut out, &slot_id);
-        }
-        ActionCall::ExtStateSet {
-            entity,
-            slot_id,
-            bytes,
-        } => {
-            out.push(15);
-            push_str(&mut out, &entity);
-            push_str(&mut out, &slot_id);
-            push_lp(&mut out, &bytes);
-        }
-        ActionCall::ExtOpCall { op_name, req } => {
-            out.push(16);
-            push_str(&mut out, &op_name);
-            push_lp(&mut out, &req);
-        }
-        ActionCall::ExtPanelV2 { panel_id, entity } => {
-            out.push(17);
-            push_str(&mut out, &panel_id);
-            push_str(&mut out, &entity);
-        }
-        ActionCall::ExtOverlayV2 {
-            overlay_id,
-            entity,
-            frame,
-            event,
-        } => {
-            out.push(18);
-            push_str(&mut out, &overlay_id);
-            push_str(&mut out, &entity);
-            out.extend_from_slice(&frame.to_bits().to_le_bytes());
-            push_lp(&mut out, &event);
-        }
-        ActionCall::ExtV2List => out.push(19),
-    }
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pack_admit(
-    plane: u8,
-    is_async: u8,
-    is_probe: u8,
-    scene_replace: u8,
-    work_kind: u8,
-    job_kind: u8,
-    wait_ms: Option<u64>,
-    job_id: Option<&str>,
-    cmd: &str,
-    params_blob: &[u8],
-    warnings: &[String],
-    extra: &[String],
-) -> Vec<u8> {
-    let mut out = vec![plane, is_async, is_probe, scene_replace, work_kind, job_kind];
-    match wait_ms {
-        Some(ms) => {
-            out.push(1);
-            out.extend_from_slice(&ms.to_le_bytes());
-        }
-        None => {
-            out.push(0);
-            out.extend_from_slice(&0u64.to_le_bytes());
-        }
-    }
-    match job_id {
-        Some(id) => {
-            out.push(1);
-            push_str(&mut out, id);
-        }
-        None => {
-            out.push(0);
-            push_lp(&mut out, &[]);
-        }
-    }
-    push_str(&mut out, cmd);
-    push_lp(&mut out, params_blob);
-    push_lp(&mut out, &encode_bsl(warnings));
-    push_lp(&mut out, &encode_bsl(extra));
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -5046,22 +3530,6 @@ pub fn daemon_version() -> &'static str {
 
 pub fn build_id() -> &'static str {
     env!("BA_BUILD_COMMIT")
-}
-
-pub fn set_direct_host_info(supported: bool, abi_tag: u64) {
-    handlers::blood::set_direct_host_info(supported, abi_tag);
-}
-
-pub fn boot_stage(stage: u32) {
-    let s = match stage {
-        0 => Stage::Setup,
-        1 => Stage::Lock,
-        2 => Stage::Blender,
-        3 => Stage::Devices,
-        4 => Stage::Socket,
-        _ => return,
-    };
-    boot::enter(s);
 }
 
 /// Populate `BA_CYCLES_WORKER` and `OCIO` from the discovered `lib/cycles` runtime.
@@ -5095,65 +3563,6 @@ pub fn seed_cycles_env() -> Result<(), String> {
     Ok(())
 }
 
-pub fn write_diag(
-    root: &Path,
-    session: &str,
-    pid: u32,
-    last_rss: u64,
-    peak_rss: u64,
-    clean_exit: bool,
-) {
-    let path = crate::daemon_diag_path(root, session);
-    crate::write_daemon_diag(&path, pid, last_rss, peak_rss, clean_exit);
-}
-
-/// Exact lock-file record bytes expected by `ba_supervisor::liveness::unix::probe`.
-pub fn life_lock_record(pid: u32) -> Vec<u8> {
-    let started_at = now_secs();
-    #[cfg(windows)]
-    let record = {
-        use windows_sys::Win32::Foundation::FILETIME;
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-        let mut creation = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut exit = creation;
-        let mut kernel = creation;
-        let mut user = creation;
-        // SAFETY: the current-process pseudo-handle is always valid and all four FILETIMEs are writable.
-        let ok = unsafe {
-            GetProcessTimes(
-                GetCurrentProcess(),
-                &mut creation,
-                &mut exit,
-                &mut kernel,
-                &mut user,
-            )
-        };
-        if ok != 0 {
-            let created_at =
-                (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
-            json!({
-                "pid": pid,
-                "started_at": started_at,
-                "process_created_at": created_at,
-            })
-        } else {
-            json!({
-                "pid": pid,
-                "started_at": started_at,
-            })
-        }
-    };
-    #[cfg(not(windows))]
-    let record = json!({
-        "pid": pid,
-        "started_at": started_at,
-    });
-    record.to_string().into_bytes()
-}
-
 pub fn perf_ring_config(root: &Path, session: &str) {
     ba_core::perf_ring::global().configure(ba_core::perf_ring::PerfRole::Daemon, root, session);
 }
@@ -5166,15 +3575,6 @@ pub fn perf_ring_flush(trigger: u32) -> Result<Option<PathBuf>, String> {
     ba_core::perf_ring::global()
         .flush(trig)
         .map_err(|e| e.to_string())
-}
-
-pub fn tasks_job_ended(root: &Path, session: &str, job_id: &str, state: &str) -> Result<(), String> {
-    if config::live_config().is_none_or(|(_, cfg)| cfg.tasks)
-        && let Err(error) = ba_supervisor::tasks::Store::new(root).job_ended(session, job_id, state)
-    {
-        return Err(error.message);
-    }
-    Ok(())
 }
 
 pub fn set_engine_ready(ready: bool) {

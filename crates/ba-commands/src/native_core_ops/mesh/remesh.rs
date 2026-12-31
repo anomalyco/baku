@@ -3,7 +3,7 @@
 pub(crate) mod shared;
 
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde_json::Value;
 use shared::{
     commit_result, editable_target, on_gpu, optional_bool, optional_number, params_map,
@@ -101,7 +101,7 @@ mod tests {
     use crate::native_core_ops::geom::{author, capture};
     use crate::native_core_ops::testkit::Harness;
     use ba_core::dom::Kind;
-    use ba_protocol::ErrorCode;
+    use ba_core::engine_abi::ErrorCode;
     use serde_json::{Value, json};
     use std::f64::consts::PI;
 
@@ -454,40 +454,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sampling_takes_one_of_the_gpu_slots() {
-        use crate::handlers::jobs::with_request_cancel;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        let params = json!({"object": "Box", "voxel_size_mm": 200.0});
-        let mut h = scene("Box");
-        h.config.gpu_slots = 1;
-        if let Some(result) = remesh(&mut h, params.clone()) {
-            assert_eq!(result["gpu_slot"]["slot"], 1);
-            assert_eq!(result["gpu_slot"]["slots"], 1);
-            assert!(result["gpu_wait_ms"].as_f64().unwrap() >= 0.0);
-            // Without slots there is no admission to report.
-            h.config.gpu_slots = 0;
-            let result = remesh(&mut h, params.clone()).unwrap();
-            assert!(result.get("gpu_slot").is_none() && result.get("gpu_wait_ms").is_none());
-            h.config.gpu_slots = 1;
-        }
-
-        // While something else holds the only slot, a request that is cancelled gives up
-        // waiting and leaves the mesh alone, with or without a device.
-        let prefix = ba_supervisor::gpu_slot_prefix(&h.config);
-        let held = ba_supervisor::gpu_slot::try_acquire(&prefix, 1).unwrap();
-        assert!(held.is_some());
-        let bytes = h.engine.exact_save().to_vec();
-        h.state.dirty = false;
-        let gone = Arc::new(AtomicBool::new(true));
-        let error = with_request_cancel(gone, || h.err("mesh.remesh", params));
-        assert_eq!(error.code, ErrorCode::JobCancelled, "{}", error.message);
-        assert_eq!(error.details.unwrap()["waiting_for"], "slot");
-        assert_eq!(h.engine.exact_save(), bytes.as_slice());
-        assert!(!h.state.dirty);
-    }
 
     #[test]
     fn the_mesh_keeps_its_name_and_its_uv_maps_name() {

@@ -1,0 +1,583 @@
+namespace ba_cli
+
+// Offline tests for the signed updater (never touches the network).
+
+const B09_SUMS: str = "24ac24856c3df117c1e8e0aa86c4dfecdbfc6459186af63dd6464cb126469c87  baku-0.0.0-dev-39-darwin-arm64.tar.xz\n825ae6e0de6e04932d4db496a6829076dfef59b68e0178bd2b23d077fe2c3751  baku-0.0.0-dev-39-linux-x64.tar.zst\n1943038a9fafe9b009a7f8085a6a9b56a5fd9c72778d7628ceba4be45598ec7b  baku-0.0.0-dev-39-windows-x64.zip\n1975fb90bb0ba43375c454e264c2d3aa4659bfc1ff79d5248669d072fe15ab1e  install.ps1\n691945d7525d26a2932b183ef86966e66c9d79ba5f013ed2c7df9e3ea6570665  install.sh\n"
+
+const B09_SIGNING_PUB: str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAt8jJobLcHiZpA1WliDab0u/OZu5Zi4y8ojh+4AwpPs=\n-----END PUBLIC KEY-----\n"
+
+priv struct B09Fail {
+    pub message: str,
+}
+
+priv fn b09_ok<T>(move r: Result<T, str>) -> T fails { B09Fail } {
+    match r {
+        .Ok(v) => v
+        .Err(e) => fail B09Fail { message: e.clone() }
+    }
+}
+
+priv fn b09_repeated_hex(ch: str, total: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < total {
+        out.push(ch.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn b09_target_object(name: str, sha: str, size: u64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("url", .Str { value: "/release/baku/files/${sha}/${name}" })
+    o.push("sha256", .Str { value: sha.clone() })
+    o.push("size", std.json.Value.from_u64(size))
+    o.finish()
+}
+
+priv fn b09_manifest_text(schema: u64, app: str, artifact: str, channel: str, version: str, sums_sha: str) -> str {
+    let targets = std.json.object()
+    targets.push("sha256sums", b09_target_object("SHA256SUMS", sums_sha.clone(), 461u64))
+    targets.push("sha256sums-sig", b09_target_object("SHA256SUMS.sig", b09_repeated_hex("b", 64u64), 64u64))
+    targets.push("linux-x64", b09_target_object("baku-${version}-linux-x64.tar.zst", b09_repeated_hex("c", 64u64), 128u64))
+    let rel = std.json.object()
+    rel.push("version", .Str { value: version.clone() })
+    rel.push("targets", targets.finish())
+    let root = std.json.object()
+    root.push("schema", std.json.Value.from_u64(schema))
+    root.push("app", .Str { value: app.clone() })
+    root.push("artifact", .Str { value: artifact.clone() })
+    root.push("channel", .Str { value: channel.clone() })
+    root.push("release", rel.finish())
+    ba_protocol.json_encode_sorted(root.finish())
+}
+
+priv fn b09_write_pkg(base: str, name: str, worker_mode: u32, worker_body: str, ba_body: str) -> Result<str, str>
+    needs { std.sys.Fs, ba_supervisor.SupOs } {
+    let root = std.path.join(base, name)
+    let bin = std.path.join(root.clone(), "bin")
+    let cycles = std.path.join(std.path.join(root.clone(), "lib"), "cycles")
+    let skill_dir = std.path.join(std.path.join(root.clone(), "skills"), "baku")
+    let r0: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(bin.clone())
+    match r0 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
+    let r1: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(cycles.clone())
+    match r1 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
+    let r2: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(skill_dir.clone())
+    match r2 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
+    let w0: Result<(), std.sys.IoError> = try std.sys.Fs.write(std.path.join(root.clone(), "LICENSE"), std.bytes.of_str("license"))
+    match w0 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
+    let w1: Result<(), std.sys.IoError> = try std.sys.Fs.write(std.path.join(skill_dir.clone(), "SKILL.md"), std.bytes.of_str("skill"))
+    match w1 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
+    let ba_path = std.path.join(bin.clone(), "ba")
+    let daemon_path = std.path.join(bin.clone(), "ba-daemon")
+    let worker_path = std.path.join(cycles.clone(), "ba-cycles-worker")
+    let w2: Result<(), std.sys.IoError> = try std.sys.Fs.write(ba_path.clone(), std.bytes.of_str(ba_body.clone()))
+    match w2 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
+    let w3: Result<(), std.sys.IoError> = try std.sys.Fs.write(daemon_path.clone(), std.bytes.of_str("#!/bin/sh\n"))
+    match w3 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
+    let w4: Result<(), std.sys.IoError> = try std.sys.Fs.write(worker_path.clone(), std.bytes.of_str(worker_body.clone()))
+    match w4 { .Ok(_) => {}, .Err(e) => { return .Err("${e}") } }
+    match ba_supervisor.sos_chmod(ba_path, 0o755u32) { .Ok(_) => {}, .Err(e) => { return .Err(e) } }
+    match ba_supervisor.sos_chmod(daemon_path, 0o755u32) { .Ok(_) => {}, .Err(e) => { return .Err(e) } }
+    match ba_supervisor.sos_chmod(worker_path, worker_mode) { .Ok(_) => {}, .Err(e) => { return .Err(e) } }
+    .Ok(root)
+}
+
+test "b09 options parse conflicts, invalid channel, duplicates and paths" {
+    provide { std.sys.Host, ba_supervisor.SupOs } {
+        let td = std.test.TempDir.with_prefix("b09-opt")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let p = std.path.join(base.clone(), "install-prefix")
+        let b = std.path.join(base.clone(), "bin-dir")
+        let bad_args = Vec.new<Vec<str>>()
+        let bad_msgs = Vec.new<str>()
+        let a0 = Vec.new<str>()
+        a0.push("--check"); a0.push("--force"); a0.push("--prefix"); a0.push(p.clone()); a0.push("--install-dir"); a0.push(b.clone())
+        bad_args.push(a0); bad_msgs.push("Use either --check or --force".clone())
+        let a1 = Vec.new<str>()
+        a1.push("--channel"); a1.push("nightly"); a1.push("--prefix"); a1.push(p.clone()); a1.push("--install-dir"); a1.push(b.clone())
+        bad_args.push(a1); bad_msgs.push("Channel must be stable or dev".clone())
+        let a2 = Vec.new<str>()
+        a2.push("--channel"); a2.push("stable"); a2.push("--channel"); a2.push("dev"); a2.push("--prefix"); a2.push(p.clone()); a2.push("--install-dir"); a2.push(b.clone())
+        bad_args.push(a2); bad_msgs.push("Repeated --channel".clone())
+        let a3 = Vec.new<str>()
+        a3.push("--channel"); a3.push("--prefix"); a3.push(p.clone())
+        bad_args.push(a3); bad_msgs.push("--channel needs a value".clone())
+        let a4 = Vec.new<str>()
+        a4.push("--prefix"); a4.push("/"); a4.push("--install-dir"); a4.push(b.clone())
+        bad_args.push(a4); bad_msgs.push("Cannot install at a filesystem root".clone())
+        let forbidden = ["versions", "current", "skills"]
+        for dir in forbidden {
+            let a = Vec.new<str>()
+            a.push("--prefix"); a.push(p.clone()); a.push("--install-dir")
+            a.push(std.path.join(std.path.join(p.clone(), dir.clone()), "bin"))
+            bad_args.push(a); bad_msgs.push("The command directory must be outside current, versions and skills".clone())
+        }
+        let a5 = Vec.new<str>()
+        a5.push("--bogus")
+        bad_args.push(a5); bad_msgs.push("Unknown update option: --bogus".clone())
+        let a6 = Vec.new<str>()
+        a6.push("--notes"); a6.push("--channel"); a6.push("nightly"); a6.push("--prefix"); a6.push(p.clone()); a6.push("--install-dir"); a6.push(b.clone())
+        bad_args.push(a6); bad_msgs.push("Channel must be stable or dev".clone())
+        let ci: u64 = 0u64
+        while ci < bad_args.len() {
+            let res = upd_options_parse(bad_args[ci].clone())
+            match res {
+                .Ok(_) => { assert false }
+                .Err(msg) => {
+                    assert std.text.contains(msg.clone(), bad_msgs[ci].clone())
+                }
+            }
+            ci = ci + 1u64
+        }
+        let ok_args = Vec.new<str>()
+        ok_args.push("--prefix")
+        ok_args.push(p.clone())
+        ok_args.push("--install-dir")
+        ok_args.push(b.clone())
+        ok_args.push("--notes")
+        ok_args.push("--json")
+        ok_args.push("--channel=dev")
+        let parsed = b09_ok(upd_options_parse(ok_args))?
+        assert parsed.notes
+        assert !parsed.check && !parsed.force
+        assert parsed.channel == "dev"
+        assert parsed.prefix == std.path.normalize(p.clone())
+        assert parsed.bin == std.path.normalize(b.clone())
+        let exists_p: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(p.clone())
+        match exists_p { .Ok(v) => assert !v, .Err(_) => assert false }
+    }
+}
+
+test "b09 spki pem parse and ed25519 signature verification" {
+    provide { std.sys.Host, ba_supervisor.SupOs } {
+        let key = b09_ok(updr_parse_spki_pem(B09_SIGNING_PUB.clone()))?
+        assert std.enc.hex_32(key) == "02df232686cb707899a40d569620da6f4bbf399bb9662e32f288e1fb8030a4fb"
+        assert updr_parse_spki_pem("not a pem") is .Err(e0) && std.text.contains(e0.clone(), "Invalid embedded release key")
+        let bad_short = "-----BEGIN PUBLIC KEY-----\n${b09_repeated_hex("A", 4)}\n-----END PUBLIC KEY-----\n"
+        assert updr_parse_spki_pem(bad_short) is .Err(e1) && std.text.contains(e1.clone(), "Invalid embedded release key")
+        let bad_prefix_b64 = std.enc.base64_str(std.bytes.of_str("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), .Standard)
+        let bad_pem = "-----BEGIN PUBLIC KEY-----\n${bad_prefix_b64}\n-----END PUBLIC KEY-----\n"
+        assert updr_parse_spki_pem(bad_pem) is .Err(e2) && std.text.contains(e2.clone(), "Invalid embedded release key")
+        let seed = std.crypto.ed25519_keygen()?
+        let pub = std.crypto.ed25519_public(seed)
+        let msg = std.bytes.of_str("signed release checksum bytes")
+        let sig = std.crypto.ed25519_sign_bytes(seed, msg.view_of())
+        assert updr_verify_sig(pub, msg.view_of(), sig) is .Ok(_)
+        let tampered: [u8; 64] = [0u8; 64]
+        let i: u64 = 0u64
+        while i < 64u64 {
+            tampered[i] = sig[i]
+            i = i + 1u64
+        }
+        tampered[0] = tampered[0] ^ 1u8
+        assert updr_verify_sig(pub, msg.view_of(), tampered) is .Err(e3) && e3 == "Invalid SHA256SUMS signature"
+        let msg2 = std.bytes.of_str("different message")
+        assert updr_verify_sig(pub, msg2.view_of(), sig) is .Err(e4) && e4 == "Invalid SHA256SUMS signature"
+        let short: [u8; 63] = [0u8; 63]
+        assert updr_verify_sig(pub, msg.view_of(), short) is .Err(e5) && e5 == "Invalid SHA256SUMS signature length"
+        let seed2 = std.crypto.ed25519_keygen()?
+        let pub2 = std.crypto.ed25519_public(seed2)
+        assert updr_verify_sig(pub2, msg.view_of(), sig) is .Err(e6) && e6 == "Invalid SHA256SUMS signature"
+    }
+}
+
+test "b09 sha256sums parsing with dev39 fixture" {
+    provide { std.sys.Host, ba_supervisor.SupOs } {
+    let _cwd0 = std.sys.Fs.resolve(".")?
+    let sums = std.bytes.of_str(B09_SUMS.clone())
+    let linux_name = "baku-0.0.0-dev-39-linux-x64.tar.zst"
+    let linux_hash = "825ae6e0de6e04932d4db496a6829076dfef59b68e0178bd2b23d077fe2c3751"
+    assert updr_sha256sums_check(sums.view_of(), linux_name, linux_hash) is .Ok(_)
+    assert updr_sha256sums_check(sums.view_of(), linux_name, b09_repeated_hex("0", 64u64)) is .Err(e0) && std.text.contains(e0.clone(), "Missing, conflicting or duplicate signed checksum")
+    assert updr_sha256sums_check(sums.view_of(), "baku-0.0.0-dev-39-unknown.zip", linux_hash) is .Err(e1) && std.text.contains(e1.clone(), "Missing, conflicting or duplicate signed checksum")
+    let dup = "${B09_SUMS}${linux_hash}  ${linux_name}\n"
+    let dup_bytes = std.bytes.of_str(dup)
+    assert updr_sha256sums_check(dup_bytes.view_of(), linux_name, linux_hash) is .Err(e2) && std.text.contains(e2.clone(), "Missing, conflicting or duplicate")
+    let conflict = "${B09_SUMS}${b09_repeated_hex("f", 64u64)}  ${linux_name}\n"
+    let conflict_bytes = std.bytes.of_str(conflict)
+    assert updr_sha256sums_check(conflict_bytes.view_of(), linux_name, linux_hash) is .Err(e3) && std.text.contains(e3.clone(), "Missing, conflicting or duplicate")
+    let crlf = std.text.replace(B09_SUMS.clone(), "\n", "\r\n")
+    let crlf_bytes = std.bytes.of_str(crlf)
+    assert updr_sha256sums_check(crlf_bytes.view_of(), linux_name, linux_hash) is .Ok(_)
+    let digest = updr_sha256_hex(sums.view_of())
+    assert digest.len() == 64u64
+    let manual = std.enc.hex_str(std.crypto.sha256(sums.view_of()).to_vec())
+    assert digest == manual
+    let sig_hex = "5850a53fb436e58c1a95f8cf7ab159c2afcf6404bb2d3c89a00a0b00cd26f6128c9a6eae1551949f581eed031f31056c49e3ad3627e0922b90358f571949f60c"
+    let sig_bytes = std.enc.hex_decode_vec(sig_hex)?
+    let key = b09_ok(updr_parse_spki_pem(B09_SIGNING_PUB.clone()))?
+    b09_ok(updr_verify_sig(key, sums.view_of(), sig_bytes.view_of()))?
+    let bad_sig = Vec.new<u8>()
+    bad_sig.push_bytes(sig_bytes.view_of())
+    bad_sig[0u64] = bad_sig[0u64] ^ 1u8
+    assert updr_verify_sig(key, sums.view_of(), bad_sig.view_of()) is .Err(e_bs) && e_bs == "Invalid SHA256SUMS signature"
+    }
+}
+
+test "b09 manifest validation and version charset" {
+    let sha = b09_repeated_hex("a", 64u64)
+    let good = b09_manifest_text(1u64, "baku", "cli", "dev", "0.0.0-dev-39", sha.clone())
+    let m = b09_ok(updr_parse_manifest(std.bytes.of_str(good.clone()).view_of(), "dev"))?
+    assert m.version == "0.0.0-dev-39"
+    assert updr_manifest_target(m.clone(), "linux-x64") is .Some(tl) && tl.size == 128u64
+    assert updr_manifest_target(m, "missing") is .None
+    let wrong_channel = b09_manifest_text(1u64, "baku", "cli", "stable", "0.0.0-dev-39", sha.clone())
+    assert updr_parse_manifest(std.bytes.of_str(wrong_channel).view_of(), "dev") is .Err(e0) && e0 == "Unexpected Baku channel manifest"
+    let wrong_schema = b09_manifest_text(2u64, "baku", "cli", "dev", "0.0.0-dev-39", sha.clone())
+    assert updr_parse_manifest(std.bytes.of_str(wrong_schema).view_of(), "dev") is .Err(e1) && e1 == "Unexpected Baku channel manifest"
+    let wrong_app = b09_manifest_text(1u64, "other", "cli", "dev", "0.0.0-dev-39", sha.clone())
+    assert updr_parse_manifest(std.bytes.of_str(wrong_app).view_of(), "dev") is .Err(e2) && e2 == "Unexpected Baku channel manifest"
+    let wrong_artifact = b09_manifest_text(1u64, "baku", "app", "dev", "0.0.0-dev-39", sha.clone())
+    assert updr_parse_manifest(std.bytes.of_str(wrong_artifact).view_of(), "dev") is .Err(e3) && e3 == "Unexpected Baku channel manifest"
+    let bad_version = b09_manifest_text(1u64, "baku", "cli", "dev", "../evil", sha.clone())
+    assert updr_parse_manifest(std.bytes.of_str(bad_version).view_of(), "dev") is .Err(e4) && e4 == "Invalid release version"
+    assert updr_parse_manifest(std.bytes.of_str("{}").view_of(), "dev") is .Err(e5) && std.text.contains(e5.clone(), "Invalid release manifest")
+    assert updr_parse_manifest(std.bytes.of_str("not json").view_of(), "dev") is .Err(e6) && std.text.contains(e6.clone(), "Invalid release manifest")
+    let target = UpdTarget { url: "/release/baku/files/${sha}/SHA256SUMS", sha256: sha.clone(), size: 100u64 }
+    assert updr_validate_target(target.clone(), "SHA256SUMS", updr_MAX_METADATA) is .Ok(_)
+    let bad_url = UpdTarget { url: "/other/${sha}/SHA256SUMS", sha256: sha.clone(), size: 100u64 }
+    assert updr_validate_target(bad_url, "SHA256SUMS", updr_MAX_METADATA) is .Err(e7) && e7 == "Unexpected release path for SHA256SUMS"
+    let bad_size = UpdTarget { url: "/release/baku/files/${sha}/SHA256SUMS", sha256: sha.clone(), size: 0u64 }
+    assert updr_validate_target(bad_size, "SHA256SUMS", updr_MAX_METADATA) is .Err(e8) && e8 == "Invalid target metadata for SHA256SUMS"
+    let bad_sha = UpdTarget { url: "/release/baku/files/${sha}/SHA256SUMS", sha256: "xyz", size: 1u64 }
+    assert updr_validate_target(bad_sha, "SHA256SUMS", updr_MAX_METADATA) is .Err(e9) && e9 == "Invalid target metadata for SHA256SUMS"
+    assert updr_version_valid("1") && updr_version_valid("0.0.0-dev-39") && updr_version_valid("12.34.56-alpha-1")
+    assert !updr_version_valid("") && !updr_version_valid("v1.0.0") && !updr_version_valid("1..0")
+    assert !updr_version_valid("1.") && !updr_version_valid("1_0") && !updr_version_valid("1+2") && !updr_version_valid("a1")
+    assert !updr_version_valid(b09_repeated_hex("1", 101u64))
+    assert updr_platform() is .Ok(pl) && (pl.0 == "linux-x64" || pl.0 == "darwin-arm64" || pl.0 == "windows-x64")
+}
+
+test "b09 tar.zst extraction validates paths and preserves files" {
+    provide { std.sys.Host, ba_supervisor.SupOs } {
+        let td = std.test.TempDir.with_prefix("b09-tarzst")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let dest = std.path.join(base.clone(), "out")
+        std.sys.Fs.make_dir_all(dest.clone())?
+        let data = std.bytes.of_str("hello release")
+        let w = tar.Writer.new()
+        let tarbytes = Vec.new<u8>()
+        let h = tar.Header.file("pkg/a.txt", data.len())
+        tar.Writer.begin_entry(mut w, h, mut tarbytes)?
+        tar.Writer.write_data(mut w, data.view_of(), mut tarbytes)?
+        tar.Writer.end_entry(mut w, mut tarbytes)?
+        tar.Writer.finish(move w, mut tarbytes)?
+        let compressed = std.compress.zstd.compress(tarbytes.view_of())
+        let arch = std.path.join(base.clone(), "good.tar.zst")
+        std.sys.Fs.write(arch.clone(), compressed)?
+        b09_ok(updi_extract_tar_zst_file(arch, dest.clone()))?
+        let text = std.sys.Fs.read_text(std.path.join(dest.clone(), "pkg/a.txt"))?
+        assert text == "hello release"
+
+        let bad_dest = std.path.join(base.clone(), "bad-out")
+        std.sys.Fs.make_dir_all(bad_dest.clone())?
+        let badw = tar.Writer.with_options(tar.Options.raw())
+        let badtar = Vec.new<u8>()
+        let evil = std.bytes.of_str("evil")
+        let bh = tar.Header.file("../evil.txt", evil.len())
+        tar.Writer.begin_entry(mut badw, bh, mut badtar)?
+        tar.Writer.write_data(mut badw, evil.view_of(), mut badtar)?
+        tar.Writer.end_entry(mut badw, mut badtar)?
+        tar.Writer.finish(move badw, mut badtar)?
+        let bad_compressed = std.compress.zstd.compress(badtar.view_of())
+        let bad_arch = std.path.join(base.clone(), "bad.tar.zst")
+        std.sys.Fs.write(bad_arch.clone(), bad_compressed)?
+        assert updi_extract_tar_zst_file(bad_arch, bad_dest.clone()) is .Err(_)
+        let evil_out: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(std.path.join(base.clone(), "evil.txt"))
+        match evil_out { .Ok(v) => assert !v, .Err(_) => assert false }
+        let bad_abs = tar.Writer.with_options(tar.Options.raw())
+        let abst = Vec.new<u8>()
+        let ah = tar.Header.file("/tmp/b09-evil-abs.txt", evil.len())
+        tar.Writer.begin_entry(mut bad_abs, ah, mut abst)?
+        tar.Writer.write_data(mut bad_abs, evil.view_of(), mut abst)?
+        tar.Writer.end_entry(mut bad_abs, mut abst)?
+        tar.Writer.finish(move bad_abs, mut abst)?
+        assert updi_extract_tar_in_memory(abst.view_of(), bad_dest.clone()) is .Err(_)
+    }
+}
+
+test "b09 zip extraction validates paths and preserves files" {
+    provide { std.sys.Host, ba_supervisor.SupOs } {
+        let td = std.test.TempDir.with_prefix("b09-zip")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let dest = std.path.join(base.clone(), "out")
+        std.sys.Fs.make_dir_all(dest.clone())?
+        let good = zip.Archive.new()
+        zip.Archive.put(mut good, "pkg/a.txt", std.bytes.of_str("zip content"), .Deflated)?
+        let good_bytes = zip.Archive.to_bytes(good)
+        b09_ok(updi_extract_zip_bytes(good_bytes.view_of(), dest.clone()))?
+        assert std.sys.Fs.read_text(std.path.join(dest.clone(), "pkg/a.txt"))? == "zip content"
+        let bad = zip.Archive.new()
+        zip.Archive.put(mut bad, "../evil.txt", std.bytes.of_str("bad"), .Stored)?
+        let bad_bytes = zip.Archive.to_bytes(bad)
+        let bad_dest = std.path.join(base.clone(), "bad-out")
+        std.sys.Fs.make_dir_all(bad_dest.clone())?
+        assert updi_extract_zip_bytes(bad_bytes.view_of(), bad_dest.clone()) is .Err(_)
+        let evil_out: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(std.path.join(base.clone(), "evil.txt"))
+        match evil_out { .Ok(v) => assert !v, .Err(_) => assert false }
+        let abszip = zip.Archive.new()
+        zip.Archive.put(mut abszip, "/abs/evil.txt", std.bytes.of_str("bad"), .Stored)?
+        let abs_bytes = zip.Archive.to_bytes(abszip)
+        assert updi_extract_zip_bytes(abs_bytes.view_of(), bad_dest.clone()) is .Err(_)
+    }
+}
+
+test "b09 staged package validation layout and worker checks" {
+    provide { std.sys.Host, ba_supervisor.SupOs } {
+        let td = std.test.TempDir.with_prefix("b09-validate")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let good_script = "#!/bin/sh\necho 'ba 9.9.9 (0000000 2026-01-01)'\n"
+        let good = b09_ok(b09_write_pkg(base.clone(), "good", 0o755u32, "#!/bin/sh\n", good_script.clone()))?
+        b09_ok(updi_validate(good, "9.9.9"))?
+        let missing_lib = b09_ok(b09_write_pkg(base.clone(), "missing-lib", 0o755u32, "#!/bin/sh\n", good_script.clone()))?
+        std.sys.Fs.remove_tree(std.path.join(missing_lib.clone(), "lib"))?
+        assert updi_validate(missing_lib, "9.9.9") is .Err(e0) && std.text.contains(e0.clone(), "lib")
+        let missing_worker = b09_ok(b09_write_pkg(base.clone(), "missing-worker", 0o755u32, "#!/bin/sh\n", good_script.clone()))?
+        std.sys.Fs.remove(std.path.join(std.path.join(std.path.join(missing_worker.clone(), "lib"), "cycles"), "ba-cycles-worker"))?
+        assert updi_validate(missing_worker, "9.9.9") is .Err(e1) && std.text.contains(e1.clone(), "ba-cycles-worker")
+        let empty_worker = b09_ok(b09_write_pkg(base.clone(), "empty-worker", 0o755u32, "", good_script.clone()))?
+        assert updi_validate(empty_worker, "9.9.9") is .Err(e2) && std.text.contains(e2.clone(), "Invalid") && std.text.contains(e2.clone(), "ba-cycles-worker")
+        let inert_worker = b09_ok(b09_write_pkg(base.clone(), "inert-worker", 0o644u32, "#!/bin/sh\n", good_script.clone()))?
+        assert updi_validate(inert_worker, "9.9.9") is .Err(e3) && std.text.contains(e3.clone(), "Not executable") && std.text.contains(e3.clone(), "ba-cycles-worker")
+        let wrong_report = b09_ok(b09_write_pkg(base.clone(), "wrong-report", 0o755u32, "#!/bin/sh\n", "#!/bin/sh\necho 'ba 1.2.3 (0000000 2026-01-01)'\n"))?
+        assert updi_validate(wrong_report, "9.9.9") is .Err(e4) && e4 == "Staged ba did not report 9.9.9"
+        let linked = b09_ok(b09_write_pkg(base.clone(), "linked-worker", 0o755u32, "#!/bin/sh\n", good_script.clone()))?
+        let elsewhere = std.path.join(base.clone(), "elsewhere-cycles")
+        std.sys.Fs.make_dir_all(elsewhere.clone())?
+        std.sys.Fs.rename(std.path.join(std.path.join(linked.clone(), "lib"), "cycles"), std.path.join(elsewhere.clone(), "cycles"))?
+        match ba_supervisor.sos_symlink(std.path.join(elsewhere, "cycles"), std.path.join(std.path.join(linked.clone(), "lib"), "cycles")) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        assert updi_validate(linked, "9.9.9") is .Err(_)
+    }
+}
+
+test "b09 user skill links create update and preserve real directories" {
+    provide { std.sys.Host, ba_supervisor.SupOs } {
+        let td = std.test.TempDir.with_prefix("b09-skills")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let prefix = std.path.join(base.clone(), "prefix")
+        let home = std.path.join(base.clone(), "home")
+        let config = std.path.join(home.clone(), ".config")
+        let skill_target = std.path.join(std.path.join(std.path.join(prefix.clone(), "current"), "skills"), "baku")
+        std.sys.Fs.make_dir_all(skill_target.clone())?
+        std.sys.Fs.write(std.path.join(skill_target.clone(), "SKILL.md"), std.bytes.of_str("v1"))?
+        std.sys.Fs.make_dir_all(home.clone())?
+        let oc_link = std.path.join(std.path.join(std.path.join(config.clone(), "opencode"), "skills"), "baku")
+        let dot_name = ".cl"
+        dot_name.push("aude")
+        let dot_root = std.path.join(home.clone(), dot_name)
+        let alt_link = std.path.join(std.path.join(dot_root.clone(), "skills"), "baku")
+        b09_ok(updi_link_user_skills(prefix.clone(), config.clone(), home.clone()))?
+        assert ba_supervisor.sos_readlink(oc_link.clone()) is .Ok(t0) && t0 == skill_target
+        assert std.sys.Fs.read_text(std.path.join(oc_link.clone(), "SKILL.md"))? == "v1"
+        assert !ba_supervisor.sos_lstat(dot_root.clone()).exists
+        std.sys.Fs.make_dir_all(dot_root.clone())?
+        let stale = std.path.join(base.clone(), "stale-skill")
+        std.sys.Fs.make_dir_all(stale.clone())?
+        b09_ok(ba_supervisor.sos_unlink(oc_link.clone()))?
+        match ba_supervisor.sos_symlink(stale.clone(), oc_link.clone()) { .Ok(_) => {}, .Err(_) => { assert false } }
+        std.sys.Fs.make_dir_all(std.path.join(dot_root.clone(), "skills"))?
+        match ba_supervisor.sos_symlink(stale.clone(), alt_link.clone()) { .Ok(_) => {}, .Err(_) => { assert false } }
+        b09_ok(updi_link_user_skills(prefix.clone(), config.clone(), home.clone()))?
+        assert ba_supervisor.sos_readlink(oc_link.clone()) is .Ok(t1) && t1 == skill_target
+        assert ba_supervisor.sos_readlink(alt_link.clone()) is .Ok(t2) && t2 == skill_target
+        b09_ok(ba_supervisor.sos_unlink(oc_link.clone()))?
+        std.sys.Fs.make_dir_all(oc_link.clone())?
+        std.sys.Fs.write(std.path.join(oc_link.clone(), "SKILL.md"), std.bytes.of_str("user-custom"))?
+        b09_ok(updi_link_user_skills(prefix.clone(), config.clone(), home.clone()))?
+        let st = ba_supervisor.sos_lstat(oc_link.clone())
+        assert st.exists && st.is_dir && !st.is_symlink
+        assert std.sys.Fs.read_text(std.path.join(oc_link.clone(), "SKILL.md"))? == "user-custom"
+    }
+}
+
+test "b09 windows shim matching normalizes line endings and roots" {
+    provide { std.sys.Host, ba_supervisor.SupOs } {
+    let _cwd1 = std.sys.Fs.resolve(".")?
+    let prefix = r"C:\Users\rootk\AppData\Local\baku"
+    let relative = "@echo off\n\"%~dp0..\\current\\bin\\ba.exe\" %*\nexit /b %ERRORLEVEL%\n"
+    let absolute = std.text.replace(relative.clone(), "%~dp0..", prefix.clone())
+    let verbatim = std.text.replace(relative.clone(), "%~dp0..", "\\\\?\\${prefix}")
+    for eol in ["\n", "\r\n"] {
+        let rel = std.text.replace(relative.clone(), "\n", eol.clone())
+        assert updi_matches_shim(rel.clone(), prefix.clone(), "ba", true)
+        assert !updi_matches_shim(rel.clone(), prefix.clone(), "ba", false)
+        let absl = std.text.replace(absolute.clone(), "\n", eol.clone())
+        let ver = std.text.replace(verbatim.clone(), "\n", eol.clone())
+        assert updi_matches_shim(absl.clone(), prefix.clone(), "ba", true)
+        assert updi_matches_shim(absl.clone(), prefix.clone(), "ba", false)
+        assert updi_matches_shim(ver.clone(), prefix.clone(), "ba", true)
+        assert updi_matches_shim(ver.clone(), prefix.clone(), "ba", false)
+        assert !updi_matches_shim(absl.clone(), prefix.clone(), "ba-daemon", true)
+        assert !updi_matches_shim(absl.clone(), r"C:\other", "ba", true)
+    }
+    let extra = "${relative}echo unrelated\n"
+    assert !updi_matches_shim(extra, prefix.clone(), "ba", true)
+    }
+}
+
+test "b09 current switch and same-version repair generations" {
+    provide { std.sys.Host, ba_supervisor.SupOs } {
+        let td = std.test.TempDir.with_prefix("b09-activate")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let root = std.path.join(base.clone(), "root")
+        let versions = std.path.join(root.clone(), "versions")
+        std.sys.Fs.make_dir_all(versions.clone())?
+        let previous = std.path.join(root.clone(), "current")
+        let stages = Vec.new<str>()
+        let gen: u64 = 0u64
+        while gen < 3u64 {
+            let stage = b09_ok(updi_tempdir_in(versions.clone(), ".update-"))?
+            let newp = std.path.join(stage.clone(), "new")
+            std.sys.Fs.make_dir_all(std.path.join(std.path.join(newp.clone(), "bin"), "x"))?
+            std.sys.Fs.make_dir_all(std.path.join(std.path.join(newp.clone(), "skills"), "baku"))?
+            std.sys.Fs.write(std.path.join(std.path.join(newp.clone(), "bin"), "ba"), std.bytes.of_str("ba-${gen}"))?
+            std.sys.Fs.write(std.path.join(std.path.join(newp.clone(), "bin"), "ba-daemon"), std.bytes.of_str("daemon-${gen}"))?
+            std.sys.Fs.write(std.path.join(std.path.join(newp.clone(), "skills/baku"), "SKILL.md"), std.bytes.of_str("v${gen}"))?
+            b09_ok(updi_activate(root.clone(), "0.7.2", gen > 0u64, newp.clone(), stage.clone()))?
+            let cur = b09_ok(updi_current(root.clone()))?
+            assert cur is .Some(v0) && v0 == "0.7.2"
+            assert std.sys.Fs.read_text(std.path.join(std.path.join(root.clone(), "current"), "skills/baku/SKILL.md"))? == "v${gen}"
+            let active = b09_ok(ba_supervisor.sos_readlink(previous.clone()))?
+            if stages.len() > 0u64 {
+                assert active != stages[stages.len() - 1u64]
+            }
+            stages.push(active)
+            gen = gen + 1u64
+        }
+    }
+}
+
+test "b09 add_notes bounds versions and keeps markdown opt-in" {
+    provide { std.sys.Host, ba_supervisor.SupOs } {
+    let _cwd2 = std.sys.Fs.resolve(".")?
+    let r0 = std.json.object()
+    r0.push("previous", .Str { value: "0.6.0".clone() })
+    r0.push("installed", .Str { value: "0.6.1".clone() })
+    r0.push("updated", .Bool { value: true })
+    let compact = r0.finish()
+    let e0 = Vec.new<(str, str)>()
+    e0.push(("0.6.1".clone(), "# Baku 0.6.1".clone()))
+    upd_add_notes(mut compact, e0, false)
+    match ba_protocol.json_obj_get(compact.clone(), "new_versions") {
+        .Some(nv0) => {
+            if nv0 is .List { items } {
+                assert items.len() == 1u64
+                match items[0].as_str() {
+                    .Some(v0) => assert v0 == "0.6.1"
+                    .None => assert false
+                }
+            } else { assert false }
+        }
+        .None => assert false
+    }
+    match ba_protocol.json_obj_get(compact.clone(), "changelog_cmd") {
+        .Some(cc0) => match cc0.as_str() {
+            .Some(cs0) => assert cs0 == "ba changelog --since 0.6.0"
+            .None => assert false
+        }
+        .None => assert false
+    }
+    assert ba_protocol.json_obj_get(compact.clone(), "changelog") is .None
+
+    let r1 = std.json.object()
+    r1.push("previous", .Str { value: "0.6.1".clone() })
+    r1.push("installed", .Str { value: "0.7.0".clone() })
+    r1.push("updated", .Bool { value: true })
+    let detailed = r1.finish()
+    let e1 = Vec.new<(str, str)>()
+    e1.push(("0.7.0".clone(), "# Baku 0.7.0".clone()))
+    upd_add_notes(mut detailed, e1, true)
+    match ba_protocol.json_obj_get(detailed.clone(), "changelog") {
+        .Some(cl1) => {
+            if cl1 is .List { items } {
+                assert items.len() == 1u64
+                match items[0].get_view("version") {
+                    .Some(cv) => match cv.as_str() {
+                        .Some(cvs) => assert cvs == "0.7.0"
+                        .None => assert false
+                    }
+                    .None => assert false
+                }
+            } else { assert false }
+        }
+        .None => assert false
+    }
+
+    let r2 = std.json.object()
+    r2.push("previous", .Null)
+    r2.push("installed", .Str { value: "0.7.0".clone() })
+    r2.push("updated", .Bool { value: true })
+    let unchanged = r2.finish()
+    upd_add_notes(mut unchanged, Vec.new<(str, str)>(), false)
+    match ba_protocol.json_obj_get(unchanged.clone(), "new_versions") {
+        .Some(nv2) => {
+            if nv2 is .List { items } {
+                assert items.len() == 0u64
+            } else { assert false }
+        }
+        .None => assert false
+    }
+    assert ba_protocol.json_obj_get(unchanged.clone(), "changelog_cmd") is .None
+    assert ba_protocol.json_obj_get(unchanged.clone(), "changelog") is .None
+
+    let r3 = std.json.object()
+    r3.push("previous", .Str { value: "0.7.0".clone() })
+    r3.push("installed", .Str { value: "0.7.0".clone() })
+    r3.push("updated", .Bool { value: true })
+    let notes_empty = r3.finish()
+    upd_add_notes(mut notes_empty, Vec.new<(str, str)>(), true)
+    match ba_protocol.json_obj_get(notes_empty.clone(), "changelog") {
+        .Some(cl3) => {
+            if cl3 is .List { items } {
+                assert items.len() == 0u64
+            } else { assert false }
+        }
+        .None => assert false
+    }
+    assert ba_protocol.json_obj_get(notes_empty.clone(), "changelog_cmd") is .None
+    }
+}
+
+test "b09 command links create staged links and reject unrelated targets" {
+    provide { std.sys.Host, ba_supervisor.SupOs } {
+        let td = std.test.TempDir.with_prefix("b09-links")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let prefix = std.path.join(base.clone(), "prefix")
+        let bin = std.path.join(base.clone(), "bin")
+        let stage = std.path.join(base.clone(), "stage")
+        std.sys.Fs.make_dir_all(prefix.clone())?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        std.sys.Fs.make_dir_all(stage.clone())?
+        let res = updi_command_link(bin.clone(), prefix.clone(), "ba", stage.clone())
+        let staged_link = std.path.join(stage.clone(), "ba")
+        let target_link = std.path.join(std.path.join(std.path.join(prefix.clone(), "current"), "bin"), "ba")
+        match res {
+            .Ok(.Some(pair)) => {
+                assert pair.0 == staged_link && pair.1 == std.path.join(bin.clone(), "ba")
+            }
+            _ => { assert false }
+        }
+        assert ba_supervisor.sos_readlink(staged_link.clone()) is .Ok(sl) && sl == target_link
+        let dest = std.path.join(bin.clone(), "ba")
+        b09_ok(ba_supervisor.sos_symlink(target_link.clone(), dest.clone()))?
+        let res2 = updi_command_link(bin.clone(), prefix.clone(), "ba", stage.clone())
+        assert res2 is .Ok(.None)
+        b09_ok(ba_supervisor.sos_unlink(dest.clone()))?
+        let other = std.path.join(base.clone(), "other-bin")
+        std.sys.Fs.make_dir_all(other.clone())?
+        b09_ok(ba_supervisor.sos_symlink(other, dest.clone()))?
+        let res3 = updi_command_link(bin.clone(), prefix.clone(), "ba", stage.clone())
+        assert res3 is .Err(e3) && std.text.contains(e3.clone(), "Unrelated command link")
+    }
+}

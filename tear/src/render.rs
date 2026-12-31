@@ -816,7 +816,7 @@ fn stock_bin() -> PathBuf {
     std::env::var_os("BA_TEAR_STOCK_BLENDER")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            ba_protocol::platform::home_dir()
+            ba_core::engine_abi::platform::home_dir()
                 .unwrap_or_default()
                 .join("opt")
                 .join("blender")
@@ -838,17 +838,17 @@ fn stock_render(
 ) -> Result<bool, Failure> {
     let started = std::time::Instant::now();
     let slot = if gpu {
-        let request = ba_supervisor::gpu_slot::SlotRequest {
+        let request = crate::harness::sup_shim::gpu_slot::SlotRequest {
             holder: Some("tear-stock-blender".into()),
-            ..ba_supervisor::gpu_slot::SlotRequest::new(
+            ..crate::harness::sup_shim::gpu_slot::SlotRequest::new(
                 crate::harness::daemon::RUN_GPU_SLOTS,
                 0,
                 crate::harness::daemon::run_gpu_slot_prefix()?,
             )
         };
-        let admission = ba_supervisor::gpu_slot::acquire(
+        let admission = crate::harness::sup_shim::gpu_slot::acquire(
             &request,
-            &mut ba_supervisor::gpu_slot::system_free_mib,
+            &mut crate::harness::sup_shim::gpu_slot::system_free_mib,
             || false,
             |_| {},
         )
@@ -1146,7 +1146,7 @@ fn animated_write(
 /// True for the documented answer to a render that ran out of GPU memory on the shared card:
 /// BLENDER_ERROR with details.gpu_out_of_memory (no verdict on the step).
 fn gpu_oom_error(r: &crate::harness::Reply) -> bool {
-    r.code() == Some(ba_protocol::ErrorCode::BlenderError)
+    r.code() == Some(ba_core::engine_abi::ErrorCode::BlenderError)
         && r.error
             .as_ref()
             .and_then(|e| e.details.as_ref())
@@ -1520,7 +1520,7 @@ impl Render {
         let before = (settings(c)?, crate::harness::probe::probe(c)?);
         let e = c
             .call(cmd, params.clone())?
-            .expect_err("M-REN-6", ba_protocol::ErrorCode::InvalidState)?;
+            .expect_err("M-REN-6", ba_core::engine_abi::ErrorCode::InvalidState)?;
         let hint = e.fix_hint.clone().unwrap_or_default();
         if !hint.contains("BAKU_GPU=1") {
             return Err(mismatch(

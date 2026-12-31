@@ -54,7 +54,7 @@ pub fn stock_blender() -> Option<PathBuf> {
     } else {
         "blender"
     };
-    let path = ba_protocol::platform::home_dir()?
+    let path = ba_core::engine_abi::platform::home_dir()?
         .join("opt")
         .join("blender")
         .join(exe);

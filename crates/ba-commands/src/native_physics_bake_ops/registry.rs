@@ -5,7 +5,7 @@
 
 use super::scene;
 use ba_core::dom::NativeEngine;
-use ba_protocol::CommandError;
+use ba_core::engine_abi::CommandError;
 use serde::{Deserialize, Serialize};
 
 type Result<T> = std::result::Result<T, CommandError>;

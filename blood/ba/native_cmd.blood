@@ -1,0 +1,745 @@
+namespace ba_cli
+
+// Worker discovery, standalone lasso fast path and the warm Cycles renderer
+// server/client (port of crates/ba-cli/src/native.rs and native/warm.rs).
+
+const NAT_ALL_BLACK: str = "all_black: rendered frame is completely black (max_luma == 0); check scene lights, world/sky illumination, camera aim/clipping, and occlusion."
+
+priv fn nat_str_nonempty(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => !std.text.trim(s.clone()).is_empty()
+        .None => false
+    }
+}
+
+priv fn nat_has_explicit_session(g: Globals) -> bool needs { std.sys.Env } {
+    if g.has_session {
+        return true
+    }
+    match std.sys.Env.var("BAKU_SESSION") {
+        .Some(s) => !s.is_empty()
+        .None => false
+    }
+}
+
+priv fn nat_json_get_str(v: std.json.Value, k: str) -> Option<str> {
+    ba_protocol.json_str(v, k)
+}
+
+priv fn nat_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path.clone())
+    match r {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn nat_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r: Result<str, str> = try {
+        let t = std.sys.Fs.read_text(path.clone())?
+        Result.Ok(t)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("io"),
+        std.Malformed { .. } => Result.Err("utf8"),
+    }
+    match r {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+}
+
+priv fn nat_sidecar_has_scene(path: str) -> bool needs { std.sys.Fs } {
+    match nat_read_text_opt(path.clone()) {
+        .Some(text) => {
+            let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+            match parsed {
+                .Ok(v) => nat_str_nonempty(nat_json_get_str(v, "scene_path"))
+                .Err(_) => false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn nat_with_cam_json_extension(path: str) -> str {
+    let sep: u8 = 47u8
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || (std.os.windows() && b == 92u8) {
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let dot: Option<u64> = .None
+    let j: u64 = start + 1u64
+    while j < path.len() {
+        if path.byte(j) == 46u8 {
+            dot = .Some(j)
+        }
+        j = j + 1u64
+    }
+    match dot {
+        .Some(d) => "${path[0..d]}cam.json"
+        .None => "${path}.cam.json"
+    }
+}
+
+priv fn nat_discover_cam_sidecar(image: str) -> Option<str> needs { std.sys.Fs } {
+    let primary = "${image}.cam.json"
+    if nat_file_exists(primary.clone()) {
+        return .Some(primary)
+    }
+    let fallback = nat_with_cam_json_extension(image.clone())
+    if fallback != primary && nat_file_exists(fallback.clone()) {
+        return .Some(fallback)
+    }
+    .None
+}
+
+priv fn nat_query_sidecar_has_scene(params: std.json.Value) -> bool needs { std.sys.Fs } {
+    match ba_protocol.json_obj_get(params.clone(), "cam_meta") {
+        .Some(cm) => {
+            if cm.is_object() {
+                return nat_str_nonempty(nat_json_get_str(cm, "scene_path"))
+            }
+            match cm.as_str() {
+                .Some(s) => {
+                    if !std.text.trim(s.clone()).is_empty() {
+                        return nat_sidecar_has_scene(s)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match nat_json_get_str(params.clone(), "image") {
+        .Some(img) => {
+            match nat_discover_cam_sidecar(img) {
+                .Some(sc) => nat_sidecar_has_scene(sc)
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+/// Native fast paths executed inside the CLI process: standalone spatial.lasso
+/// through the engine-tool opcode, and strict-mode refusal for everything else.
+pub fn native_try_command(g: Globals, cmd: str, params: std.json.Value) -> Option<i32>
+    needs { std.sys.Host, ba_bridge.Bridge, std.sys.Stdio } {
+    let has_scene = nat_str_nonempty(nat_json_get_str(params.clone(), "scene"))
+    let sidecar_ok = !nat_has_explicit_session(g.clone()) && nat_query_sidecar_has_scene(params.clone())
+    let standalone = cmd == "spatial.lasso" && !g.daemon && g.request_key.is_empty() && (has_scene || sidecar_ok)
+    if standalone {
+        let payload = Vec.with_capacity<u8>(1u64)
+        payload.push(5u8)
+        let json = ba_protocol.json_encode_sorted(params.clone())
+        ba_bridge.push_lp_str(mut payload, json)
+        let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_NATIVE_FRAME_OP, payload)
+        if rc == 0i32 {
+            let out = ba_bridge.take_out_bytes()
+            let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(out)
+            match parsed {
+                .Ok(v) => {
+                    cli_print_json(v, g.pretty)
+                    return .Some(EXIT_OK)
+                }
+                .Err(_) => {
+                    let err = cli_err_internal("standalone_lasso returned invalid JSON")
+                    return .Some(cli_print_err(err, g.pretty))
+                }
+            }
+        }
+        if rc == 1i32 {
+            let out = ba_bridge.take_out_bytes()
+            let raw = std.Vec.into_str_lossy(out)
+            let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw.clone())
+            match parsed {
+                .Ok(v) => {
+                    let code = ba_protocol.json_str(v.clone(), "code") ?? "INTERNAL_ERROR"
+                    let message = ba_protocol.json_str(v.clone(), "message") ?? ""
+                    let hint = ba_protocol.json_str(v.clone(), "fix_hint") ?? ""
+                    let details: Option<std.json.Value> = match ba_protocol.json_obj_get(v.clone(), "details") {
+                        .Some(d) => { if d.is_null() { .None } else { .Some(d) } }
+                        .None => .None
+                    }
+                    let err = cli_err_hint(code.clone(), message.clone(), hint)
+                    match details {
+                        .Some(d) => { err.details = .Some(d) }
+                        .None => {}
+                    }
+                    return .Some(cli_print_err(err, g.pretty))
+                }
+                .Err(_) => {
+                    let err = cli_err_hint("VALIDATION_ERROR", raw, "")
+                    return .Some(cli_print_err(err, g.pretty))
+                }
+            }
+        }
+        let msg = ba_bridge.take_err_str()
+        let err = cli_err_internal(if msg.is_empty() { "standalone lasso failed" } else { msg })
+        return .Some(cli_print_err(err, g.pretty))
+    }
+    if g.native_strict {
+        let reason = "${cmd} requires ba-daemon"
+        let err = cli_err("FallbackRequired", "FallbackRequired: ${reason}")
+        let details = std.json.object()
+        details.push("reason", std.json.Value.Str { value: reason.clone() })
+        err.details = .Some(details.finish())
+        return .Some(cli_print_err(err, g.pretty))
+    }
+    .None
+}
+
+// ---------------- warm renderer client (port of native/warm.rs) ----------------
+
+priv struct NatEndpoint {
+    socket: str
+    binary: str
+    build: str
+}
+
+priv enum NatWarmError {
+    Fallback { reason: str }
+    Failed { message: str }
+}
+
+priv fn nat_cli_build() -> str needs { ba_bridge.Bridge } {
+    let items = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+    if items.len() >= 2u64 {
+        return items[1].clone()
+    }
+    "".clone()
+}
+
+priv fn nat_read_endpoint(dir: str) -> Option<NatEndpoint> needs { std.sys.Fs } {
+    let text = match nat_read_text_opt(std.path.join(dir.clone(), "renderer.json")) {
+        .Some(t) => t
+        .None => return .None
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    let v = match parsed {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let socket = match ba_protocol.json_str(v.clone(), "socket") { .Some(s) => s, .None => return .None }
+    let binary = match ba_protocol.json_str(v.clone(), "binary") { .Some(s) => s, .None => return .None }
+    let build = match ba_protocol.json_str(v.clone(), "build") { .Some(s) => s, .None => return .None }
+    .Some(NatEndpoint { socket: socket, binary: binary, build: build })
+}
+
+priv fn nat_write_frame_fd(fd: i64, json: str, timeout_ms: u64) -> Result<(), str> needs { ba_supervisor.SupOs } {
+    let frame = match ba_protocol.encode_frame(std.bytes.of_str(json.clone())) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    ba_supervisor.sos_sock_write_all(fd, frame, timeout_ms)
+}
+
+priv fn nat_read_frame_fd(fd: i64, timeout_ms: u64) -> Result<Option<std.json.Value>, str> needs { ba_supervisor.SupOs } {
+    let hdr = match ba_supervisor.sos_sock_read_exact(fd, 4u64, timeout_ms) {
+        .Ok(.Some(h)) => h
+        .Ok(.None) => return .Ok(.None)
+        .Err(e) => return .Err(e)
+    }
+    let len = match ba_protocol.decode_frame_len_default(hdr) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let body = match ba_supervisor.sos_sock_read_exact(fd, len, timeout_ms) {
+        .Ok(.Some(b)) => b
+        .Ok(.None) => return .Err("unexpected end of stream".clone())
+        .Err(e) => return .Err(e)
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(body)
+    match parsed {
+        .Ok(v) => .Ok(.Some(v))
+        .Err(e) => .Err(std.json.Bad.format(e))
+    }
+}
+
+priv fn nat_warm_connect(dir: str, binary: Option<str>) -> Option<i64>
+    needs { std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    let saved = match nat_read_endpoint(dir.clone()) {
+        .Some(e) => e
+        .None => return .None
+    }
+    let fd = match ba_supervisor.sos_unix_connect(saved.socket.clone(), 5000u64) {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+    let same_binary = match binary.clone() {
+        .Some(b) => b == saved.binary
+        .None => false
+    }
+    if !same_binary || saved.build != nat_cli_build() {
+        if nat_write_frame_fd(fd, "null".clone(), 5000u64) is .Ok(_) {
+            let _ = ba_supervisor.sos_sock_read_exact(fd, 1u64, 5000u64)
+        }
+        ba_supervisor.sos_close(fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+priv fn nat_warm_stop(dir: str) needs { std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    match nat_warm_connect(dir.clone(), .None) {
+        .Some(fd) => ba_supervisor.sos_close(fd)
+        .None => {}
+    }
+    let _ = try { std.sys.Fs.remove(std.path.join(dir, "renderer.json"))? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn nat_read_child_bytes(mut child: std.sys.IoChild, want: u64, mut acc: Vec<u8>) -> Result<u64, std.sys.IoError>
+    needs { std.sys.Process } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    while acc.len() < want {
+        buf.clear()
+        let rr: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut buf, 30000000000u64)
+        let n = match rr {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if n == 0u64 {
+            return .Ok(acc.len())
+        }
+        let view = buf.view_of()
+        let j: u64 = 0u64
+        while j < view.len() {
+            acc.push(view[j])
+            j = j + 1u64
+        }
+    }
+    .Ok(acc.len())
+}
+
+priv fn nat_warm_read_stdout_frame(mut child: std.sys.IoChild) -> Result<Option<std.json.Value>, str>
+    needs { std.sys.Process } {
+    let acc = Vec.new<u8>()
+    let r1: Result<u64, std.sys.IoError> = nat_read_child_bytes(mut child, 4u64, mut acc)
+    match r1 {
+        .Ok(n) => {
+            if n == 0u64 {
+                return .Ok(.None)
+            }
+            if n < 4u64 {
+                return .Err("short renderer readiness frame".clone())
+            }
+        }
+        .Err(e) => return .Err("renderer readiness pipe failed".clone())
+    }
+    let hdr = Vec.with_capacity<u8>(4u64)
+    hdr.push(acc[0]); hdr.push(acc[1]); hdr.push(acc[2]); hdr.push(acc[3])
+    let len = match ba_protocol.decode_frame_len_default(hdr) {
+        .Ok(l) => l
+        .Err(e) => return .Err(e)
+    }
+    let r2: Result<u64, std.sys.IoError> = nat_read_child_bytes(mut child, 4u64 + len, mut acc)
+    match r2 {
+        .Ok(n) => {
+            if n < 4u64 + len {
+                return .Err("short renderer readiness frame".clone())
+            }
+        }
+        .Err(_) => return .Err("renderer readiness pipe failed".clone())
+    }
+    let payload = Vec.with_capacity<u8>(len)
+    let i: u64 = 4u64
+    while i < 4u64 + len {
+        payload.push(acc[i])
+        i = i + 1u64
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(payload)
+    match parsed {
+        .Ok(v) => .Ok(.Some(v))
+        .Err(e) => .Err(std.json.Bad.format(e))
+    }
+}
+
+priv fn nat_warm_start(dir: str, binary: str) -> Result<i64, str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    let exe_res: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    let exe = match exe_res {
+        .Ok(p) => p
+        .Err(e) => return .Err("resolve executable: ${e.kind.message()}")
+    }
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "__cycles_serve".clone())
+    std.sys.arg(mut cmd, binary.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let child = match spawn_res {
+        .Ok(c) => c
+        .Err(e) => return .Err("spawn renderer: ${e.kind.message()}")
+    }
+    let ep_val_res = nat_warm_read_stdout_frame(mut child)
+    let ep_val = match ep_val_res {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => {
+            std.sys.IoChild.abort(move child)
+            return .Err("renderer failed to bind".clone())
+        }
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            return .Err(e)
+        }
+    }
+    let socket = match ba_protocol.json_str(ep_val.clone(), "socket") { .Some(s) => s, .None => { std.sys.IoChild.abort(move child); return .Err("invalid renderer endpoint".clone()) } }
+    let ep_binary = match ba_protocol.json_str(ep_val.clone(), "binary") { .Some(s) => s, .None => { std.sys.IoChild.abort(move child); return .Err("invalid renderer endpoint".clone()) } }
+    let ep_build = match ba_protocol.json_str(ep_val.clone(), "build") { .Some(s) => s, .None => { std.sys.IoChild.abort(move child); return .Err("invalid renderer endpoint".clone()) } }
+    let fd = match ba_supervisor.sos_unix_connect(socket.clone(), 5000u64) {
+        .Ok(f) => f
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            return .Err(e)
+        }
+    }
+    let obj = std.json.object()
+    obj.push("socket", std.json.Value.Str { value: socket })
+    obj.push("binary", std.json.Value.Str { value: ep_binary })
+    obj.push("build", std.json.Value.Str { value: ep_build })
+    let endpoint_json = ba_protocol.json_encode_sorted(obj.finish())
+    match ba_supervisor.write_atomic(std.path.join(dir, "renderer.json"), std.bytes.of_str(endpoint_json)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            ba_supervisor.sos_close(fd)
+            std.sys.IoChild.abort(move child)
+            return .Err(e)
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_pid) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child: c2, error: _ } = move e
+            std.sys.IoChild.abort(move c2)
+        }
+    }
+    .Ok(fd)
+}
+
+priv fn nat_warm_absolutize(cwd: str, p: str) -> str {
+    if ba_protocol.is_absolute_path(p.clone()) {
+        return p.clone()
+    }
+    if cwd.is_empty() {
+        return p.clone()
+    }
+    std.path.join(cwd, p.clone())
+}
+
+priv fn nat_warm_run(
+    dir: str,
+    binary: str,
+    blend: str,
+    cmd: str,
+    params: std.json.Value,
+    camera: Option<std.json.Value>,
+) -> Result<std.json.Value, NatWarmError>
+    needs { std.sys.Host, std.sys.Process, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    let cwd = if rt_current_dir() == 0 {
+        ba_bridge.take_out_str()
+    } else {
+        "".clone()
+    }
+    let params_v = params.clone()
+    if params_v.is_object() {
+        let path_val = ba_protocol.json_str(params_v.clone(), "path")
+        match path_val {
+            .Some(raw) => {
+                let dir_hint = raw.ends_with("/") || raw.ends_with("\\")
+                let abs = nat_warm_absolutize(cwd.clone(), raw)
+                if dir_hint {
+                    abs.push("/")
+                }
+                ba_protocol.json_obj_set(mut params_v, "path", std.json.Value.Str { value: abs })
+            }
+            .None => {}
+        }
+        let out_val = ba_protocol.json_str(params_v.clone(), "out_dir")
+        match out_val {
+            .Some(raw) => {
+                let abs = nat_warm_absolutize(cwd.clone(), raw)
+                ba_protocol.json_obj_set(mut params_v, "out_dir", std.json.Value.Str { value: abs })
+            }
+            .None => {}
+        }
+    }
+    let fd: i64 = match nat_warm_connect(dir.clone(), .Some(binary.clone())) {
+        .Some(f) => f
+        .None => match nat_warm_start(dir.clone(), binary.clone()) {
+            .Ok(f) => f
+            .Err(e) => return .Err(NatWarmError.Failed { message: e })
+        }
+    }
+    let job2 = std.json.object()
+    job2.push("blend", std.json.Value.Str { value: blend.clone() })
+    job2.push("command", std.json.Value.Str { value: cmd.clone() })
+    job2.push("params", params_v)
+    match camera {
+        .Some(c) => job2.push("camera", c)
+        .None => job2.push("camera", .Null)
+    }
+    let job_json = ba_protocol.json_encode_sorted(job2.finish())
+    match nat_write_frame_fd(fd, job_json, 300000u64) {
+        .Ok(_) => {}
+        .Err(e) => {
+            ba_supervisor.sos_close(fd)
+            return .Err(NatWarmError.Failed { message: e })
+        }
+    }
+    let reply_res = nat_read_frame_fd(fd, 300000u64)
+    ba_supervisor.sos_close(fd)
+    match reply_res {
+        .Ok(.Some(reply)) => {
+            if reply.is_object() {
+                if ba_protocol.json_obj_get(reply.clone(), "Completed") is .Some(v) {
+                    return .Ok(v)
+                }
+                if ba_protocol.json_obj_get(reply.clone(), "Unsupported") is .Some(v) {
+                    let reason = v.as_str() ?? ""
+                    return .Err(NatWarmError.Fallback { reason: reason.clone() })
+                }
+                if ba_protocol.json_obj_get(reply.clone(), "Failed") is .Some(v) {
+                    let message = v.as_str() ?? ""
+                    return .Err(NatWarmError.Failed { message: message.clone() })
+                }
+            }
+            .Err(NatWarmError.Failed { message: "renderer disconnected".clone() })
+        }
+        .Ok(.None) => .Err(NatWarmError.Failed { message: "renderer disconnected".clone() })
+        .Err(e) => .Err(NatWarmError.Failed { message: e })
+    }
+}
+
+// ---------------- warm renderer server (__cycles_serve) ----------------
+
+priv fn nat_frame_reply_unsupported(reason: str) -> str {
+    let o = std.json.object()
+    o.push("Unsupported", std.json.Value.Str { value: reason.clone() })
+    ba_protocol.json_encode_sorted(o.finish())
+}
+
+priv fn nat_frame_reply_failed(message: str) -> str {
+    let o = std.json.object()
+    o.push("Failed", std.json.Value.Str { value: message.clone() })
+    ba_protocol.json_encode_sorted(o.finish())
+}
+
+priv fn nat_server_render(handle: u64, binary: str, job: std.json.Value) -> str
+    needs { ba_bridge.Bridge } {
+    let blend = match ba_protocol.json_str(job.clone(), "blend") {
+        .Some(s) => s
+        .None => return nat_frame_reply_failed("missing blend")
+    }
+    let cmd = ba_protocol.json_str(job.clone(), "command") ?? "render.frame"
+    let params = ba_protocol.json_obj_get(job.clone(), "params") ?? ba_protocol.json_empty_obj()
+    let req = std.json.object()
+    req.push("binary", std.json.Value.Str { value: binary.clone() })
+    req.push("blend", std.json.Value.Str { value: blend.clone() })
+    req.push("cmd", std.json.Value.Str { value: cmd.clone() })
+    req.push("params", params)
+    match ba_protocol.json_obj_get(job.clone(), "camera") {
+        .Some(c) => {
+            if c.is_null() {
+                req.push("camera", .Null)
+            } else {
+                req.push("camera", c)
+            }
+        }
+        .None => req.push("camera", .Null)
+    }
+    let payload = Vec.with_capacity<u8>(9u64)
+    payload.push(2u8)
+    payload.push_u64_le(handle)
+    let req_json = ba_protocol.json_encode_sorted(req.finish())
+    ba_bridge.push_lp_str(mut payload, req_json)
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_NATIVE_FRAME_OP, payload)
+    if rc == 0i32 {
+        let out = ba_bridge.take_out_bytes()
+        let raw = std.Vec.into_str_lossy(out)
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw.clone())
+        match parsed {
+            .Ok(v) => {
+                let reply = std.json.object()
+                reply.push("Completed", v)
+                return ba_protocol.json_encode_sorted(reply.finish())
+            }
+            .Err(_) => return nat_frame_reply_failed("renderer returned invalid JSON")
+        }
+    }
+    if rc == 1i32 {
+        let out = ba_bridge.take_out_bytes()
+        let raw = std.Vec.into_str_lossy(out)
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw.clone())
+        match parsed {
+            .Ok(v) => {
+                let fb = ba_protocol.json_bool(v.clone(), "fallback") ?? false
+                let msg = ba_protocol.json_str(v.clone(), "message") ?? ""
+                if fb {
+                    return nat_frame_reply_unsupported(msg)
+                }
+                return nat_frame_reply_failed(msg)
+            }
+            .Err(_) => return nat_frame_reply_failed(raw)
+        }
+    }
+    let err = ba_bridge.take_err_str()
+    nat_frame_reply_failed(if err.is_empty() { "renderer failed".clone() } else { err })
+}
+
+priv fn nat_cleanup_dir(dir: str) needs { ba_supervisor.SupOs } {
+    let _ = ba_supervisor.sos_remove_tree(dir.clone())
+}
+
+/// `__cycles_serve <binary>`: private AF_UNIX renderer server reading 4-byte
+/// big-endian length-prefixed JSON jobs and never resubmitting a sent job.
+pub fn exec_cycles_serve(dir: str) -> i32
+    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    if dir.is_empty() {
+        return EXIT_FAILURE
+    }
+    let base = ba_protocol.temp_dir()
+    let folder = ""
+    let made = false
+    let attempt: u64 = 0u64
+    while attempt < 16u64 && !made {
+        let rnd = ba_supervisor.sos_random_hex(8u64)
+        let candidate = std.path.join(base.clone(), "bac${rnd}")
+        match ba_supervisor.sos_mkdir_0700(candidate.clone()) {
+            .Ok(_) => {
+                folder = candidate
+                made = true
+            }
+            .Err(_) => {}
+        }
+        attempt = attempt + 1u64
+    }
+    if !made {
+        return EXIT_FAILURE
+    }
+    let socket = std.path.join(folder.clone(), "r")
+    let build_items = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+    let build = if build_items.len() >= 2u64 { build_items[1].clone() } else { "".clone() }
+    let ep = std.json.object()
+    ep.push("socket", std.json.Value.Str { value: socket.clone() })
+    ep.push("binary", std.json.Value.Str { value: dir.clone() })
+    ep.push("build", std.json.Value.Str { value: build })
+    let ep_json = ba_protocol.json_encode_sorted(ep.finish())
+    let ep_frame = match ba_protocol.encode_frame(std.bytes.of_str(ep_json.clone())) {
+        .Ok(f) => f
+        .Err(_) => {
+            nat_cleanup_dir(folder.clone())
+            return EXIT_FAILURE
+        }
+    }
+    let listener = match ba_supervisor.sos_unix_listen(socket.clone()) {
+        .Ok(fd) => fd
+        .Err(_) => {
+            nat_cleanup_dir(folder.clone())
+            return EXIT_FAILURE
+        }
+    }
+    let wrote: bool = try {
+        std.sys.Stdio.write_out(ep_frame)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        ba_supervisor.sos_close(listener)
+        nat_cleanup_dir(folder.clone())
+        return EXIT_FAILURE
+    }
+    let newp = Vec.with_capacity<u8>(1u64)
+    newp.push(1u8)
+    let mut_handle: u64 = 0u64
+    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_NATIVE_FRAME_OP, newp) == 0i32 {
+        let out = ba_bridge.take_out_bytes()
+        if out.len() >= 8u64 {
+            mut_handle = ba_bridge.read_u64_le(out, 0u64)
+        }
+    }
+    let handle = mut_handle
+    let last_ms = ba_supervisor.sos_mono_ms()
+    let draining = false
+    let exit_code: i32 = EXIT_OK
+    let running = true
+    while running {
+        let now = ba_supervisor.sos_mono_ms()
+        if !draining && now >= last_ms + 60000u64 {
+            let _ = ba_supervisor.sos_unlink(socket.clone())
+            draining = true
+        }
+        let accept_res = ba_supervisor.sos_unix_accept(listener, 15u64)
+        match accept_res {
+            .Ok(cfd) => {
+                let frame_res = nat_read_frame_fd(cfd, 5000u64)
+                match frame_res {
+                    .Ok(.None) => {
+                        ba_supervisor.sos_close(cfd)
+                    }
+                    .Ok(.Some(val)) => {
+                        if val.is_null() {
+                            if handle != 0u64 {
+                                let fp = Vec.with_capacity<u8>(9u64)
+                                fp.push(3u8)
+                                fp.push_u64_le(handle)
+                                let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_NATIVE_FRAME_OP, fp)
+                                handle = 0u64
+                            }
+                            let one = Vec.with_capacity<u8>(1u64)
+                            one.push(1u8)
+                            let _ = ba_supervisor.sos_sock_write_all(cfd, one, 5000u64)
+                            ba_supervisor.sos_close(cfd)
+                            running = false
+                            exit_code = EXIT_OK
+                        } else if val.is_object() {
+                            let reply = nat_server_render(handle, dir.clone(), val.clone())
+                            let _ = nat_write_frame_fd(cfd, reply, 5000u64)
+                            ba_supervisor.sos_close(cfd)
+                            last_ms = ba_supervisor.sos_mono_ms()
+                        } else {
+                            ba_supervisor.sos_close(cfd)
+                        }
+                    }
+                    .Err(_) => {
+                        ba_supervisor.sos_close(cfd)
+                    }
+                }
+            }
+            .Err(e) => {
+                if e == "timeout" {
+                    if draining {
+                        running = false
+                        exit_code = EXIT_OK
+                    } else {
+                        ba_supervisor.sos_sleep_ms(15u64)
+                    }
+                } else {
+                    running = false
+                    exit_code = EXIT_FAILURE
+                }
+            }
+        }
+    }
+    if handle != 0u64 {
+        let fp = Vec.with_capacity<u8>(9u64)
+        fp.push(3u8)
+        fp.push_u64_le(handle)
+        let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_NATIVE_FRAME_OP, fp)
+    }
+    ba_supervisor.sos_close(listener)
+    let _ = ba_supervisor.sos_unlink(socket.clone())
+    nat_cleanup_dir(folder.clone())
+    exit_code
+}
