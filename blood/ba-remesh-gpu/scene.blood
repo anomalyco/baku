@@ -1084,27 +1084,65 @@ priv fn sc_tri_dist_sq_f64(t: ScTri, p: [f64; 3]) -> f64 {
     sc_f64_dist_sq(p, q)
 }
 
-priv fn sc_nearest_f64(s: Scene, p: [f64; 3], owner: Option<u32>) -> Option<ScTri> {
-    let count = s.triangles.len() / 12u64
-    let best = std.f64.INFINITY
+priv fn sc_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn sc_nearest_f64_pass(
+    s: Scene,
+    p: [f64; 3],
+    owner: Option<u32>,
+    initial: f64,
+) -> Option<ScTri> {
+    let best = initial
+    let i = if sc_owner_is(owner, 1u32) { s.split.to_u64() } else { 0u64 }
+    let end = if sc_owner_is(owner, 0u32) { s.split.to_u64() } else { s.node_count.to_u64() }
+    let tri_limit = s.caps[0].to_u64()
     let result = Option<ScTri>.None
-    let i = 0u64
-    while i < count {
-        let t = sc_tri_from_words(s.triangles, i)
-        let skip = match owner {
-            .Some(id) => (id == 0u32 || id == 1u32) && t.source != id,
-            .None => false,
-        }
-        if !skip {
-            let d = sc_tri_dist_sq_f64(t, p)
-            if std.f64.is_finite(d) && d < best {
-                best = d
-                result = Option<ScTri>.Some(t)
-            }
-        }
+    while i < end {
+        let node = sc_node_at(s.nodes, i)
         i += 1u64
+        let q = [
+            sc_clamp_f64(p[0], node.lo.x.to_f64(), node.hi.x.to_f64()),
+            sc_clamp_f64(p[1], node.lo.y.to_f64(), node.hi.y.to_f64()),
+            sc_clamp_f64(p[2], node.lo.z.to_f64(), node.hi.z.to_f64()),
+        ]
+        let box_d = sc_f64_dist_sq(p, q)
+        if box_d > best {
+            if node.count == 0u32 {
+                i = node.index.to_u64()
+            }
+            continue
+        }
+        let j = node.index.to_u64()
+        let j_end = j + node.count.to_u64()
+        while j < j_end {
+            if j < tri_limit {
+                let t = sc_tri_from_words(s.triangles, j)
+                let d = sc_tri_dist_sq_f64(t, p)
+                if std.f64.is_finite(d) && d < best {
+                    best = d
+                    result = Option<ScTri>.Some(t)
+                }
+            }
+            j += 1u64
+        }
     }
     result
+}
+
+priv fn sc_nearest_f64(s: Scene, p: [f64; 3], owner: Option<u32>) -> Option<ScTri> {
+    let first = sc_nearest_f64_pass(s, p, owner, 1.0f64)
+    if first is .Some(t) {
+        return Option<ScTri>.Some(t)
+    }
+    sc_nearest_f64_pass(s, p, owner, std.f64.INFINITY)
 }
 
 priv fn sc_query_opt(s: Scene, p: ScV3, owner: Option<u32>) -> Option<ScTri> {

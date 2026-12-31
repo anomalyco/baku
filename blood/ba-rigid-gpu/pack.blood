@@ -20,6 +20,25 @@ pub struct Packed {
     pub shape_counts: [u64; 5]
 }
 
+@derive(Copy, Eq, Hash)
+priv struct PackVertKey {
+    priv x: u32
+    priv y: u32
+    priv z: u32
+}
+
+priv fn pack_vert_bits(v: f32) -> u32 {
+    if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+}
+
+priv fn pack_vert_key(v: [f32; 3], com: [f32; 3]) -> PackVertKey {
+    PackVertKey {
+        x: pack_vert_bits(v[0] - com[0])
+        y: pack_vert_bits(v[1] - com[1])
+        z: pack_vert_bits(v[2] - com[2])
+    }
+}
+
 priv fn check_vec3(v: [f32; 3], what: str) fails { Error } {
     if !(std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2])) {
         fail err("${what} contains a non-finite component")
@@ -316,23 +335,27 @@ pub fn pack_bodies(bodies: [Body], s: Settings) -> Packed fails { Error } {
                 bounding = props.bounding
                 dim = [bounding, 0.0f32, 0.0f32, bounding]
                 tri_count = faces.len()
+                let seen = Set.new<PackVertKey>()
                 let fi: u64 = 0u64
                 while fi < faces.len() {
                     let i0: u64 = faces[fi][0].to_u64()
                     let i1: u64 = faces[fi][1].to_u64()
                     let i2: u64 = faces[fi][2].to_u64()
+                    let first0 = if seen.insert(pack_vert_key(vertices[i0], com)) { 1.0f32 } else { 0.0f32 }
+                    let first1 = if seen.insert(pack_vert_key(vertices[i1], com)) { 1.0f32 } else { 0.0f32 }
+                    let first2 = if seen.insert(pack_vert_key(vertices[i2], com)) { 1.0f32 } else { 0.0f32 }
                     packed.triangles.push(std.f32.to_bits(vertices[i0][0] - com[0]))
                     packed.triangles.push(std.f32.to_bits(vertices[i0][1] - com[1]))
                     packed.triangles.push(std.f32.to_bits(vertices[i0][2] - com[2]))
-                    packed.triangles.push(std.f32.to_bits(0.0f32))
+                    packed.triangles.push(std.f32.to_bits(first0))
                     packed.triangles.push(std.f32.to_bits(vertices[i1][0] - com[0]))
                     packed.triangles.push(std.f32.to_bits(vertices[i1][1] - com[1]))
                     packed.triangles.push(std.f32.to_bits(vertices[i1][2] - com[2]))
-                    packed.triangles.push(std.f32.to_bits(0.0f32))
+                    packed.triangles.push(std.f32.to_bits(first1))
                     packed.triangles.push(std.f32.to_bits(vertices[i2][0] - com[0]))
                     packed.triangles.push(std.f32.to_bits(vertices[i2][1] - com[1]))
                     packed.triangles.push(std.f32.to_bits(vertices[i2][2] - com[2]))
-                    packed.triangles.push(std.f32.to_bits(0.0f32))
+                    packed.triangles.push(std.f32.to_bits(first2))
                     fi = fi + 1u64
                 }
             }

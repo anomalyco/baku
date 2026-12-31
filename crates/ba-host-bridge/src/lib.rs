@@ -683,8 +683,11 @@ pub unsafe extern "C" fn ba_eng_install_cp_hook(cp_cb: u64, ctx: u64) {
 /// Install (or clear, when `gpu_cb == 0`) the Blood GPU callback.
 ///
 /// # Safety
-/// Non-zero `gpu_cb` must be a valid, thread-safe C ABI function pointer matching
-/// `ba_core::engine_abi::gpu_hook::GpuHookFn` that remains live until uninstalled.
+/// Non-zero `gpu_cb` must be a valid, thread-safe, non-unwinding C ABI function
+/// pointer matching `ba_core::engine_abi::gpu_hook::GpuHookFn` that remains live
+/// until uninstalled. `ctx` must satisfy the callback's preconditions and remain
+/// valid for concurrent callback invocations until a subsequent installation.
+/// Must not be called from inside an active GPU hook callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_eng_install_gpu_hook(gpu_cb: u64, ctx: u64) {
     guard_unit(|| {
@@ -699,6 +702,10 @@ pub unsafe extern "C" fn ba_eng_install_gpu_hook(gpu_cb: u64, ctx: u64) {
             };
             Some((cb, ctx))
         };
-        ba_core::engine_abi::gpu_hook::install(hook);
+        // SAFETY: forwarded from caller preconditions.
+        match unsafe { ba_core::engine_abi::gpu_hook::install(hook) } {
+            Ok(()) => {}
+            Err(msg) => set_err(msg),
+        }
     });
 }

@@ -383,7 +383,10 @@ fn install_library(path: &Path) -> Result<(), String> {
         return Err("ba_gpu_hook_init returned 0".to_owned());
     }
     // A concurrent ba_eng_install_gpu_hook wins over this load.
-    if !super::install_if_absent((dispatch_with_thread_enter, tramp)) {
+    // SAFETY: `dispatch_with_thread_enter` is a valid non-unwinding C ABI
+    // `GpuHookFn`, and `tramp` is the trampoline returned by `ba_gpu_hook_init`
+    // from a cdylib that stays loaded for the process lifetime.
+    if !unsafe { super::install_if_absent((dispatch_with_thread_enter, tramp)) } {
         return Ok(());
     }
     Ok(())

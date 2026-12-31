@@ -750,3 +750,103 @@ test "contact cap growth picks affordable cap instead of failing at doubled cap"
     assert storage_capped == 98u64
 }
 
+test "estimate_bytes counts history readback staging and host buffers" {
+    let bodies = Vec.with_capacity<Body>(8192u64)
+    let i: u32 = 0u32
+    while i < 8192u32 {
+        bodies.push(rt_sphere(0.1f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+        i = i + 1u32
+    }
+    let s = rt_settings(256u32, 24.0f32, 1u32, 1u32, [0.0f32, 0.0f32, -9.81f32])
+    s.budget_bytes = 256u64 << 20u64
+    assert rt_estimate_rejects(bodies, s)
+    let big = s
+    big.budget_bytes = 1u64 << 30u64
+    let bytes = estimate_bytes(bodies.view_of(), big)?
+    assert bytes > 256u64 << 20u64
+}
+
+test "substep index range follows emitted steps not frames times substeps" {
+    let bodies = rt_one(rt_sphere(0.25f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32))
+    let ok = rt_settings(65536u32, 24.0f32, 65537u32, 1u32, [0.0f32, 0.0f32, 0.0f32])
+    ok.budget_bytes = 64u64 << 20u64
+    let bytes = estimate_bytes(bodies.view_of(), ok)?
+    assert bytes > 0u64
+    let bad = rt_settings(65537u32, 24.0f32, 65537u32, 1u32, [0.0f32, 0.0f32, 0.0f32])
+    bad.budget_bytes = std.u64.MAX
+    assert rt_estimate_rejects(bodies, bad)
+}
+
+test "pack hull marks unique vertex corners and prism rests symmetrically" {
+    let radius = 0.25f32
+    let half_h = 0.25f32
+    let n: u32 = 25u32
+    let tau: f32 = (2.0f64 * std.f64.PI).to_f32()
+    let verts = Vec.new<[f32; 3]>()
+    let faces = Vec.new<[u32; 3]>()
+    let i: u32 = 0u32
+    while i < n {
+        let a = tau * std.u32.to_f32(i) / std.u32.to_f32(n)
+        let x = radius * std.f32.cos(a)
+        let y = radius * std.f32.sin(a)
+        verts.push([x, y, -half_h])
+        verts.push([x, y, half_h])
+        i = i + 1u32
+    }
+    i = 0u32
+    while i < n {
+        let j = (i + 1u32) % n
+        let bi = i * 2u32
+        let bj = j * 2u32
+        let ti = bi + 1u32
+        let tj = bj + 1u32
+        faces.push([bi, bj, tj])
+        faces.push([bi, tj, ti])
+        i = i + 1u32
+    }
+    i = 1u32
+    while i < n - 1u32 {
+        faces.push([1u32, i * 2u32 + 1u32, (i + 1u32) * 2u32 + 1u32])
+        faces.push([0u32, (i + 1u32) * 2u32, i * 2u32])
+        i = i + 1u32
+    }
+    assert verts.len() == 50u64
+    assert faces.len() == 96u64
+    let bodies = rt_one(rt_hull_body(verts, faces, [0.0f32, 0.0f32, half_h], 1.0f32))
+    let p = pack_bodies(bodies.view_of(), Settings.default())?
+    let ones = 0u64
+    let zeros = 0u64
+    let ti: u64 = 0u64
+    while ti < 96u64 {
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let w = rt_bits(p.triangles.view_of(), ti * 12u64 + k * 4u64 + 3u64)
+            if w == 1.0f32 {
+                ones = ones + 1u64
+            } else {
+                assert w == 0.0f32
+                zeros = zeros + 1u64
+            }
+            k = k + 1u64
+        }
+        ti = ti + 1u64
+    }
+    assert ones == 50u64
+    assert zeros == 238u64
+
+    let solve_bodies = Vec.new<Body>()
+    solve_bodies.push(rt_floor())
+    solve_bodies.push(rt_hull_body(verts, faces, [0.0f32, 0.0f32, half_h], 1.0f32))
+    let s = rt_settings(2u32, 24.0f32, 4u32, 4u32, [0.0f32, 0.0f32, -9.81f32])
+    let result = solve_cpu(solve_bodies.view_of(), s)?
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        let pose = result.at(fi, 1u64)
+        assert std.f32.abs(pose.position[0u64]) < 1.0e-3f32
+        assert std.f32.abs(pose.position[1u64]) < 1.0e-3f32
+        assert std.f32.abs(pose.rotation[0u64]) < 1.0e-3f32
+        assert std.f32.abs(pose.rotation[1u64]) < 1.0e-3f32
+        fi = fi + 1u64
+    }
+}
+

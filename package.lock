@@ -24,7 +24,7 @@ Lock {
       name: "graphics.dispatch"
       url: "https://github.com/anomalyco/blood-graphics.git"
       version: "0.1.0"
-      commit: "072ab01f835cbe38104cd8a1295ed53f940933be"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
       hash: "blake3:348fbbb6bef353d17dc5ee0d8bcf13276deb50d5d1f63be2100a4d444bbb51d3"
       path: "pkg/dispatch"
     }
@@ -32,7 +32,7 @@ Lock {
       name: "graphics.dispatch.cpu"
       url: "https://github.com/anomalyco/blood-graphics.git"
       version: "0.1.0"
-      commit: "072ab01f835cbe38104cd8a1295ed53f940933be"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
       hash: "blake3:502cd4a57371d2bf91abcde2ed6846b091895d788fa4853cabcb6c884a99764a"
       path: "pkg/dispatch/cpu"
       deps: ["graphics.dispatch", "graphics.dispatch.manifest", "graphics.shaders"]
@@ -41,8 +41,8 @@ Lock {
       name: "graphics.dispatch.gpu"
       url: "https://github.com/anomalyco/blood-graphics.git"
       version: "0.1.0"
-      commit: "072ab01f835cbe38104cd8a1295ed53f940933be"
-      hash: "blake3:99365b519e14d2df73dc328ffa016d11e8bab53f02e3c282eeee3c0326f2e73e"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
+      hash: "blake3:5e69b2671a8a9d1e15d894dc56f70aa880da8eca069a0ab712993449a668f1bc"
       path: "pkg/dispatch/gpu"
       deps: ["graphics.dispatch", "graphics.dispatch.manifest", "graphics.gpu", "graphics.shader_reflect", "graphics.shaders"]
     }
@@ -50,7 +50,7 @@ Lock {
       name: "graphics.dispatch.manifest"
       url: "https://github.com/anomalyco/blood-graphics.git"
       version: "0.1.0"
-      commit: "072ab01f835cbe38104cd8a1295ed53f940933be"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
       hash: "blake3:2c9f04dc20190c36bce14b531ef95a248c7602630d262cbd8d96342ee9d9b659"
       path: "pkg/dispatch/manifest"
       deps: ["graphics.dispatch", "graphics.shaders"]
@@ -59,7 +59,7 @@ Lock {
       name: "graphics.gpu"
       url: "https://github.com/anomalyco/blood-graphics.git"
       version: "0.1.0"
-      commit: "072ab01f835cbe38104cd8a1295ed53f940933be"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
       hash: "blake3:f44870c38eb586fe1a6196fc1cc16935178e76131db5ef0545df8d972c86b186"
       path: "pkg/gpu"
     }
@@ -67,8 +67,8 @@ Lock {
       name: "graphics.gpu_runtime"
       url: "https://github.com/anomalyco/blood-graphics.git"
       version: "0.1.0"
-      commit: "072ab01f835cbe38104cd8a1295ed53f940933be"
-      hash: "blake3:59a0b34164b2311884f90f2b21f3b1a8295b876f06b3f1483edac1d94fe7f334"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
+      hash: "blake3:0d7bf80b519bd244f8f4e2257615e8a74e34fe9af91065244a1d95a8f50031ec"
       path: "pkg/gpu_runtime"
       deps: ["graphics.gpu", "graphics.shader_reflect"]
       allow_ffi: true
@@ -77,7 +77,7 @@ Lock {
       name: "graphics.shader_reflect"
       url: "https://github.com/anomalyco/blood-graphics.git"
       version: "0.1.0"
-      commit: "072ab01f835cbe38104cd8a1295ed53f940933be"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
       hash: "blake3:56ac581842b9b1d6a4ed33e735299c397f5e667e7459619834455b2d99f39067"
       path: "pkg/shader_reflect"
       deps: ["graphics.gpu"]
@@ -86,7 +86,7 @@ Lock {
       name: "graphics.shaders"
       url: "https://github.com/anomalyco/blood-graphics.git"
       version: "0.1.0"
-      commit: "072ab01f835cbe38104cd8a1295ed53f940933be"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
       hash: "blake3:b34e965fe61262c30afa6a3f445768bdaea3f6f0a48164569488a5433f74f93b"
       path: "pkg/shaders"
     }

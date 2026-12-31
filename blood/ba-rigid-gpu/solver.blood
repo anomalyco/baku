@@ -43,7 +43,6 @@ priv struct RigidPlan {
     priv iterations: u32
     priv gravity: [f32; 3]
     priv dt: f32
-    priv initial_step: u32
     priv large_count: u32
     priv cell: f32
     priv invcell: f32
@@ -128,8 +127,8 @@ priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64, align: u64)
     let frames64 = s.frames.to_u64()
     let substeps64 = s.substeps.to_u64()
     let iterations64 = s.iterations.to_u64()
-    let steps_total = checked_mul_u64(frames64, substeps64)?
-    if steps_total > std.u32.MAX.to_u64() + 1u64 {
+    let sim_steps = checked_mul_u64(frames64 - 1u64, substeps64)?
+    if sim_steps > std.u32.MAX.to_u64() + 1u64 {
         fail err("rigid substep index exceeds u32 range")
     }
     let two_n = checked_mul_u64(2u64, n)?
@@ -200,16 +199,17 @@ priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64, align: u64)
     total = checked_add_u64(total, s5)?
     total = checked_add_u64(total, s6)?
     total = checked_add_u64(total, s7)?
+    // History readback holds the GPU history buffer, its staging buffer, the
+    // host raw byte buffer and the decoded u32 output simultaneously.
     total = checked_add_u64(total, s8)?
     total = checked_add_u64(total, s8)?
-    total = checked_add_u64(total, 4u64)?
+    total = checked_add_u64(total, s8)?
+    total = checked_add_u64(total, s8)?
+    // Status readback: 4B staging + 4B raw bytes + 4B u32 output.
+    total = checked_add_u64(total, 12u64)?
     total = checked_add_u64(total, checked_mul_u64(frame_bytes, frames64)?)?
     if total > s.budget_bytes {
         fail err("rigid bake needs ${total} bytes; budget is ${s.budget_bytes}")
-    }
-    let initial_u64 = steps_total - substeps64
-    if initial_u64 > std.u32.MAX.to_u64() {
-        fail err("rigid substep index exceeds u32 range")
     }
     RigidPlan {
         n: n.to_u32()
@@ -223,7 +223,6 @@ priv fn rigid_plan_capped(bodies: [Body], s: Settings, cap_arg: u64, align: u64)
         iterations: s.iterations
         gravity: s.gravity
         dt: dt
-        initial_step: initial_u64.to_u32()
         large_count: 0u32
         cell: 0.0f32
         invcell: 0.0f32
@@ -702,7 +701,7 @@ priv fn rigid_emit_next(
                 let d = rigid_sim_dispatch(
                     k.record_sig, ext_n.0, ext_n.1, ext_n.2,
                     src_id, dst_id, ids.info, ids.triangles, ids.keys, ids.grid, ids.contacts, ids.history,
-                    p, p.initial_step, 0u32,
+                    p, 0u32, 0u32,
                 )
                 list.compute(move d)
                 c.steps_in_list = c.steps_in_list + 1u64

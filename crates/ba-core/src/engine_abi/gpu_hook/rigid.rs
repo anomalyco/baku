@@ -219,6 +219,10 @@ fn decode_poses(
         bodies == expected_bodies,
         "rigid solve body count mismatch: expected {expected_bodies}, got {bodies}"
     );
+    ensure!(
+        frames > 0 && bodies > 0,
+        "rigid solve response must have non-zero frame and body counts (got {frames}x{bodies})"
+    );
     let count = frames
         .checked_mul(bodies)
         .ok_or_else(|| anyhow!("rigid solve frame * body count overflow"))?;
@@ -300,5 +304,17 @@ mod tests {
     fn decode_poses_rejects_truncated_payload() {
         let out = pose_response(2, 2, 1);
         assert!(decode_poses(&out, 2, 2).is_err());
+    }
+
+    #[test]
+    fn decode_poses_rejects_zero_frame_or_body_counts_without_allocating() {
+        let huge_frames_zero_bodies = pose_response(u64::from(u32::MAX), 0, 0);
+        assert_eq!(huge_frames_zero_bodies.len(), 24);
+        assert!(
+            decode_poses(&huge_frames_zero_bodies, u32::MAX as usize, 0).is_err()
+        );
+        let zero_frames_one_body = pose_response(0, 1, 0);
+        assert_eq!(zero_frames_one_body.len(), 24);
+        assert!(decode_poses(&zero_frames_one_body, 0, 1).is_err());
     }
 }

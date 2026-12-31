@@ -1172,3 +1172,31 @@ test "brick cover counts touched bricks rather than AABB candidates" {
     assert scene.triangle_count() == 8u64
 }
 
+
+test "nearest f64 ignores synthetic boundary cap fan" {
+    let positions = Vec.new<[f32; 3]>()
+    positions.push([-1.0f32, -1.0f32, 0.0f32])
+    positions.push([1.0f32, -1.0f32, 0.0f32])
+    positions.push([1.0f32, 1.0f32, 0.0f32])
+    positions.push([-1.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 0.0f32, 1.0f32])
+    let triangles = Vec.new<[u32; 3]>()
+    triangles.push([0u32, 1u32, 4u32])
+    triangles.push([1u32, 2u32, 4u32])
+    triangles.push([2u32, 3u32, 4u32])
+    triangles.push([3u32, 0u32, 4u32])
+    let pyramid = Mesh {
+        positions: positions,
+        triangles: triangles,
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+    let _ = pyramid.validate()?
+    let budget = 12u64 * 16400u64 + 8u64 * 112u64
+    let settings = rt_make_settings(3.0f32, Mode.DualContour, 0.0f32, false, budget)
+    let scene = Scene.new(pyramid, Option<Mesh>.None, 0u32, settings, [0.0f32, 0.0f32, 0.0f32])?
+    let grid_center = [1.0f64 / 3.0f64, 1.0f64 / 3.0f64, 0.0f64]
+    let d = sc_distance_f64(scene, grid_center, Option<u32>.None)?
+    let expected = 1.0f64 / (3.0f64 * std.f64.sqrt(2.0f64))
+    assert std.f64.abs(d - expected) < 1.0e-6f64
+}

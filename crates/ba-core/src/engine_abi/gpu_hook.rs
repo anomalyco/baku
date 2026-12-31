@@ -80,13 +80,23 @@ impl Drop for CallGuard {
 
 /// Install or clear the GPU solver callback. Waits for in-flight calls on
 /// other threads before returning so the old callback can be retired safely.
-pub fn install(cb: Option<(GpuHookFn, u64)>) {
+///
+/// # Safety
+/// When `Some((cb, ctx))` is supplied, `cb` must be a valid, thread-safe,
+/// non-unwinding C-ABI `GpuHookFn` and `ctx` must satisfy `cb`'s preconditions
+/// and remain valid for concurrent calls until a subsequent `install` returns
+/// `Ok(())`. `cb` may only invoke `write_out` synchronously with valid
+/// readable slices. This function must not be called from inside an active
+/// callback: doing so returns `Err` without modifying the installed hook.
+pub unsafe fn install(cb: Option<(GpuHookFn, u64)>) -> Result<(), &'static str> {
+    if LOCAL_DEPTH.with(Cell::get) > 0 {
+        return Err("cannot install or clear GPU solver hook from inside an active callback");
+    }
     let mut state = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
     state.cb = cb;
-    let local = LOCAL_DEPTH.with(Cell::get);
-    if state.in_flight > local {
+    if state.in_flight > 0 {
         state.draining = state.draining.saturating_add(1);
-        while state.in_flight > local {
+        while state.in_flight > 0 {
             state = HOOK_COND.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         state.draining = state.draining.saturating_sub(1);
@@ -94,10 +104,15 @@ pub fn install(cb: Option<(GpuHookFn, u64)>) {
             HOOK_COND.notify_all();
         }
     }
+    Ok(())
 }
 
 /// Install the callback only when no hook is already present.
-pub(crate) fn install_if_absent(cb: (GpuHookFn, u64)) -> bool {
+///
+/// # Safety
+/// `cb` must carry the same validity, thread-safety, non-unwinding and
+/// lifetime guarantees described on [`install`].
+pub(crate) unsafe fn install_if_absent(cb: (GpuHookFn, u64)) -> bool {
     let mut state = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
     if state.cb.is_none() {
         state.cb = Some(cb);
@@ -304,13 +319,13 @@ mod tests {
             release: Mutex::new(release_rx),
         };
         let state_addr = (&state as *const BlockState) as usize as u64;
-        install(Some((block_cb, state_addr)));
+        unsafe { install(Some((block_cb, state_addr))).unwrap() };
         thread::scope(|scope| {
             let call_thread = scope.spawn(|| call(0, &[]));
             entered_rx.recv().unwrap();
             let (done_tx, done_rx) = mpsc::channel();
             let install_thread = scope.spawn(move || {
-                install(None);
+                unsafe { install(None).unwrap() };
                 let _ = done_tx.send(());
             });
             wait_for_draining(&done_rx);
@@ -377,14 +392,14 @@ mod tests {
         };
         let inner_calls = AtomicUsize::new(0);
         let outer_addr = (&outer as *const OuterState) as usize as u64;
-        install(Some((outer_cb, outer_addr)));
+        unsafe { install(Some((outer_cb, outer_addr))).unwrap() };
         thread::scope(|scope| {
             let call_thread = scope.spawn(|| call(0, &[]));
             entered_rx.recv().unwrap();
             let inner_addr = (&inner_calls as *const AtomicUsize) as usize as u64;
             let (done_tx, done_rx) = mpsc::channel();
             let install_thread = scope.spawn(move || {
-                install(Some((inner_cb, inner_addr)));
+                unsafe { install(Some((inner_cb, inner_addr))).unwrap() };
                 let _ = done_tx.send(());
             });
             wait_for_draining(&done_rx);
@@ -396,6 +411,61 @@ mod tests {
         assert!(outer.inner_ok.load(Ordering::SeqCst));
         assert_eq!(inner_calls.load(Ordering::SeqCst), 1);
         assert!(is_installed());
-        install(None);
+        unsafe { install(None).unwrap() };
+    }
+
+    #[test]
+    fn concurrent_callbacks_calling_install_both_fail_without_deadlock() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        struct InstallAttemptState {
+            both_active: std::sync::Barrier,
+            results: Mutex<Vec<Result<(), &'static str>>>,
+        }
+        unsafe extern "C" fn attempt_cb(
+            ctx: u64,
+            _op: u32,
+            _in_ptr: *const u8,
+            _in_len: usize,
+            _write_out: WriteOutFn,
+            _write_ctx: u64,
+        ) -> i32 {
+            // SAFETY: `ctx` is the address of `InstallAttemptState` in the calling
+            // test frame, which outlives this synchronous callback.
+            let state = unsafe { &*(ctx as usize as *const InstallAttemptState) };
+            state.both_active.wait();
+            // SAFETY: clearing the hook is always a valid request; the callback
+            // itself is what must not be reinstalled here.
+            let result = unsafe { install(None) };
+            state
+                .results
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(result);
+            RC_OK
+        }
+        let state = InstallAttemptState {
+            both_active: std::sync::Barrier::new(2),
+            results: Mutex::new(Vec::new()),
+        };
+        let state_addr = (&state as *const InstallAttemptState) as usize as u64;
+        unsafe { install(Some((attempt_cb, state_addr))).unwrap() };
+        thread::scope(|scope| {
+            let first = scope.spawn(|| call(0, &[]));
+            let second = scope.spawn(|| call(0, &[]));
+            assert_eq!(first.join().unwrap().map(|(rc, _)| rc), Some(RC_OK));
+            assert_eq!(second.join().unwrap().map(|(rc, _)| rc), Some(RC_OK));
+        });
+        let results = state
+            .results
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(results.len(), 2);
+        for result in results.iter() {
+            assert!(result.is_err());
+        }
+        drop(results);
+        assert!(is_installed());
+        unsafe { install(None).unwrap() };
+        assert!(!is_installed());
     }
 }
