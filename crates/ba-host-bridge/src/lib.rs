@@ -693,7 +693,7 @@ pub unsafe extern "C" fn ba_farm_run(argv_ptr: *const u8, argv_len: usize) -> i3
 // 21: Stateless CLI dispatch entrypoint for pure-Blood `ba`
 // ---------------------------------------------------------------------------
 
-/// Dispatch a stateless CLI helper (`CLI_*`, 1..=15) for pure-Blood `ba`.
+/// Dispatch a stateless CLI helper (`CLI_*`, 1..=16) for pure-Blood `ba`.
 ///
 /// # Safety
 /// Each non-empty `(ptr, len)` pair must be non-null and readable for `len` bytes.

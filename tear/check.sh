@@ -29,6 +29,10 @@ if [ "${1:-}" = --lint ]; then
   PBT_MAX_RUNS=${MBT_RUNS:-100} cargo test --manifest-path tear/Cargo.toml --test mbt_lint
   exec tear/run.sh --test lint --weight Finish=0 --runs "${MBT_RUNS:-100}"
 fi
+if [ -z "${BA_TEAR_BIN_DIR:-}" ]; then
+  CARGO_LOCKED=true ./tools/build-blood-host.sh --out "$CARGO_TARGET_DIR/blood-host"
+  export BA_TEAR_BIN_DIR="$CARGO_TARGET_DIR/blood-host/bin"
+fi
 # Cargo discovers pbt_farm_seams and mbt_farm_seams here, including on the ordinary gate.
 cargo test --manifest-path tear/Cargo.toml -- --test-threads=4
-exec tear/run.sh --runs "${MBT_RUNS:-20}" --time "${MBT_TIME:-4m}"
+exec tear/run.sh --bin-dir "$BA_TEAR_BIN_DIR" --runs "${MBT_RUNS:-20}" --time "${MBT_TIME:-4m}"

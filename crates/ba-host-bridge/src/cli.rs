@@ -1,4 +1,4 @@
-//! Stateless CLI dispatch (`ba_cli_dispatch`, opcodes `1..=15`) for pure-Blood `ba`.
+//! Stateless CLI dispatch (`ba_cli_dispatch`, opcodes `1..=16`) for pure-Blood `ba`.
 
 use crate::{decode_bsl, decode_bsl_kv, encode_bsl, read_lp, set_err, set_out, set_out_vec};
 use ba_cli::args::Globals;
@@ -20,6 +20,7 @@ const CLI_CLOUD_SELECTED: u32 = 12;
 const CLI_PROBE_DIRECT_HOST: u32 = 13;
 const CLI_COMPILE_LEGACY_BLOOD: u32 = 14;
 const CLI_COERCE_PROGRAM_RUN: u32 = 15;
+const CLI_MISPLACED_FLAG: u32 = 16;
 
 fn parse_globals(bytes: &[u8]) -> Result<Globals, String> {
     let kv = decode_bsl_kv(bytes)?;
@@ -342,6 +343,18 @@ pub(crate) fn dispatch(op: u32, globals_raw: &[u8], args_raw: &[u8]) -> i32 {
                 ch::CoerceProgramRunOutcome::HelpPrinted => -100,
                 ch::CoerceProgramRunOutcome::ErrorPrinted(code) => code,
             }
+        }
+        CLI_MISPLACED_FLAG => {
+            let items = match decode_bsl(args_raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    set_err(e);
+                    return 2;
+                }
+            };
+            let flag = items.first().map(String::as_str).unwrap_or("");
+            let after = if items.len() > 1 { &items[1..] } else { &[] };
+            ch::cli_misplaced_flag(flag, after)
         }
         other => {
             set_err(format!("unknown CLI dispatch op {other}"));

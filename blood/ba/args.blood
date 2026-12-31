@@ -152,6 +152,7 @@ pub struct ParseError {
     pub message: str
     pub hint: str
     pub exit_code: i32
+    pub misplaced: Vec<str>
 }
 
 fn parse_err(message: str) -> ParseError {
@@ -160,6 +161,7 @@ fn parse_err(message: str) -> ParseError {
         message: message.clone(),
         hint: "",
         exit_code: EXIT_USAGE,
+        misplaced: Vec.new<str>(),
     }
 }
 
@@ -169,6 +171,7 @@ fn parse_err_hint(message: str, hint: str) -> ParseError {
         message: message.clone(),
         hint: hint.clone(),
         exit_code: EXIT_USAGE,
+        misplaced: Vec.new<str>(),
     }
 }
 
@@ -178,6 +181,7 @@ fn validation_err_hint(message: str, hint: str) -> ParseError {
         message: message.clone(),
         hint: hint.clone(),
         exit_code: EXIT_USAGE,
+        misplaced: Vec.new<str>(),
     }
 }
 
@@ -530,11 +534,21 @@ fn apply_global(
     ))
 }
 
-fn misplaced_flag(flag: str) -> ParseError {
-    parse_err_hint(
-        "unknown global flag '$flag'",
-        "See ba --help for the global flags; a command's parameters go after the command name.",
-    )
+fn misplaced_flag(flag: str, after: Vec<str>) -> ParseError {
+    let items = Vec.with_capacity<str>(after.len() + 1)
+    items.push(flag.clone())
+    let j: u64 = 0
+    while j < after.len() {
+        items.push(after[j].clone())
+        j = j + 1
+    }
+    ParseError {
+        code: "PARSE_ERROR",
+        message: "unknown global flag '$flag'",
+        hint: "See ba --help for the global flags; a command's parameters go after the command name.",
+        exit_code: EXIT_USAGE,
+        misplaced: items,
+    }
 }
 
 fn set_mcp_edit(mut edit: Option<str>, raw: str, home: str, cwd: str) -> Option<ParseError> {
@@ -738,7 +752,7 @@ pub fn parse_args_with_env(
                 continue
             }
             if command.is_none() {
-                return .Err(misplaced_flag(arg))
+                return .Err(misplaced_flag(arg, slice_from(argv, i + 1)))
             }
             rest.push(arg.clone())
             i = i + 1
@@ -816,7 +830,7 @@ pub fn parse_args_with_env(
 
         if command.is_none() {
             if arg.starts_with("-") && arg != "-" {
-                return .Err(misplaced_flag(arg))
+                return .Err(misplaced_flag(arg, slice_from(argv, i + 1)))
             }
             command = .Some(arg.clone())
             i = i + 1

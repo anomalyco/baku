@@ -1562,6 +1562,10 @@ fn compile_under_lock(
         .None => lib_dir.clone(),
     }
     let env_kv = Vec.new<str>()
+    // A caller's BLOOD_DB is bound to a single workspace path; clear it so
+    // ws-direct keeps its own store under BLOOD_CACHE_DIR and never collides
+    // with daemon-staged workspaces or the caller's project store.
+    ba_bridge.push_kv(mut env_kv, "BLOOD_DB", "")
     ba_bridge.push_kv(mut env_kv, "LIBRARY_PATH", lib_path_val)
     if env_nonempty("BLOOD_CACHE_DIR") is .None {
         let compile_cache_dir = std.path.join(runtime_root, BLOOD_COMPILE_CACHE_SUBDIR)

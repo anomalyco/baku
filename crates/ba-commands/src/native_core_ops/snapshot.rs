@@ -285,9 +285,9 @@ fn save(
         .with_details(json!({"name": name, "conflict": other, "path": path.to_string_lossy()})));
     }
 
-    let parent = match state.snapshots.get(&name) {
-        Some(existing) => existing.parent.clone(),
-        None => state.current_snapshot.clone(),
+    let (parent, existing_created_at) = match state.snapshots.get(&name) {
+        Some(existing) => (existing.parent.clone(), Some(existing.created_at)),
+        None => (state.current_snapshot.clone(), None),
     };
 
     let started = Instant::now();
@@ -307,7 +307,9 @@ fn save(
     })?;
     let save_ms = elapsed_ms(started);
     let objects = object_count(&id_digest);
-    let created_at = now_epoch();
+    // Re-saving an existing name overwrites in place and keeps its slot in
+    // snapshot_order, so keep its original creation timestamp as well.
+    let created_at = existing_created_at.unwrap_or_else(now_epoch);
 
     state.snapshots.insert(
         name.clone(),
@@ -1189,6 +1191,23 @@ mod tests {
         assert_eq!(rows[1]["note"], Value::Null);
         assert_eq!(rows[1]["current"], true);
         assert_eq!(rows[1]["object_count"], 0);
+    }
+
+    #[test]
+    fn resaving_a_snapshot_keeps_its_creation_timestamp() {
+        let mut h = Harness::empty();
+        h.ok("snapshot.save", json!({"name": "first", "note": "v1"}));
+        h.ok("snapshot.save", json!({"name": "second"}));
+        h.state.snapshots.get_mut("first").unwrap().created_at = 1_000.0;
+        h.state.snapshots.get_mut("second").unwrap().created_at = 2_000.0;
+        let resaved = h.ok("snapshot.save", json!({"name": "first", "note": "v2"}));
+        assert_eq!(resaved["created_at"], iso_utc(1_000.0));
+        let rows = snapshot_rows(&h.state);
+        assert_eq!(rows[0]["name"], "first");
+        assert_eq!(rows[0]["note"], "v2");
+        assert_eq!(rows[0]["created_at"], iso_utc(1_000.0));
+        assert_eq!(rows[1]["name"], "second");
+        assert_eq!(rows[1]["created_at"], iso_utc(2_000.0));
     }
 
     #[test]

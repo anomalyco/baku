@@ -88,6 +88,10 @@ pub fn main() -> u8 {
         let parsed = match parse_args(argv) {
             .Ok(p) => p
             .Err(err) => {
+                if !err.misplaced.is_empty() {
+                    let rc = cli_misplaced_flag(err.misplaced)
+                    return exit_u8(if rc != 0 { rc } else { err.exit_code })
+                }
                 let rc = print_cli_error(err.code, err.message, err.hint, err.exit_code, false)
                 return exit_u8(if rc != 0 { rc } else { err.exit_code })
             }

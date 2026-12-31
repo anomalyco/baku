@@ -171,6 +171,7 @@ pub const CLI_CLOUD_SELECTED: u32 = 12
 pub const CLI_PROBE_DIRECT_HOST: u32 = 13
 pub const CLI_COMPILE_LEGACY_BLOOD: u32 = 14
 pub const CLI_COERCE_PROGRAM_RUN: u32 = 15
+pub const CLI_MISPLACED_FLAG: u32 = 16
 
 // --- Registry verb constants for CLI_REGISTRY ---
 pub const REG_HELP: u32 = 0
