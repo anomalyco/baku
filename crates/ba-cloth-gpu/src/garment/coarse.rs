@@ -24,7 +24,7 @@ use wgpu::{Buffer, BufferUsages as Usage};
 
 /// Distance between the nodes of the finest level in edges, and how much larger
 /// it gets per level.
-const SPACING: f32 = 5.;
+pub(super) const SPACING: f32 = 5.;
 const GROWTH: f32 = 6.;
 /// Smoothing passes that turn the areas of the nodes into weights.
 const SMOOTHING: usize = 5;

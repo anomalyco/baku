@@ -944,6 +944,7 @@ impl Args {
                 substeps: (c.substeps != 0).then_some(c.substeps),
                 damping: c.damping,
                 self_collision: c.self_collision != 0,
+                exterior_contact: false,
                 ties: self
                     .ties
                     .iter()

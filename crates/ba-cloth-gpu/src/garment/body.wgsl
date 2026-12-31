@@ -10,7 +10,7 @@ struct Shell {
     gap: f32,
     hi: vec3f,
     friction: f32,
-    solid: u32, // closed, with an inside
+    solid: u32, // 0: two-sided, 1: closed volume, 2: oriented open surface
     first: u32, // one of its triangles
 }
 @group(1) @binding(0) var<uniform> setup: Setup;
@@ -212,9 +212,12 @@ fn follow(link: Link, p: vec3f, time: f32) -> Followed {
     let h = slide(p, time, link.tri);
     next.tri = h.tri;
     next.w = h.w;
-    if shells[tris[h.tri].ids.w].solid == 0u {
+    let kind = shells[tris[h.tri].ids.w].solid;
+    if kind != 1u {
         if on_border(h.tri, h.w) {
             next.side = 0.;
+        } else if kind == 2u {
+            next.side = 1.;
         } else if link.side == 0. {
             let q = weigh(face(h.tri, time), h.w);
             next.side = select(-1., 1., dot(p - q, outward(h.tri, h.w, time)) >= 0.);
@@ -270,12 +273,12 @@ fn comes_near(node: BvhNode, way: BvhNode, lo: vec3f, hi: vec3f, drift: vec3f, l
     return all(min(a.lo, b.lo - by) <= hi) && all(max(a.hi, b.hi - by) >= lo);
 }
 
-fn closest_in(shell: u32, p: vec3f, time: f32, guess: u32) -> Hit {
+fn closest_in(shell: u32, p: vec3f, time: f32, guess: u32, band: f32) -> Hit {
     var best = near(p, time, select(shells[shell].first, guess, tris[guess].ids.w == shell));
     var n = 0u;
     loop {
         let node = moved_box(boxes[n], ways[n], time);
-        let hit = bvh_distance(node, p) < best.d;
+        let hit = bvh_distance(node, p) < min(best.d, band);
         let inner = node.primitive == BVH_INNER;
         if hit && !inner && tris[node.primitive].ids.w == shell {
             let h = near(p, time, node.primitive);
@@ -460,7 +463,7 @@ fn seek(@builtin(global_invocation_id) id: vec3u) {
                 var side = select(-1., 1., c.d >= 0.);
                 if on_border(t, h.w) { side = 0.; }
                 // From inside a body only the way the cloth came counts.
-                if (shell.solid == 0u || side == 1.) && !known(head, c.q, now) {
+                if (shell.solid == 0u || side == 1. || (shell.solid == 2u && side == 0.)) && !known(head, c.q, now) {
                     head = add(Link(h.w, t, vec3f(0.), t, 0., side, NONE, vec4f(0.)), head);
                 }
             }
@@ -470,14 +473,18 @@ fn seek(@builtin(global_invocation_id) id: vec3u) {
         // Cloth that no link followed in may be inside.
         for (var s = 0u; s < setup.shells; s++) {
             let shell = shells[s];
-            if shell.solid == 0u || any(p < shell.lo) || any(p > shell.hi) { continue; }
+            // An open layer has no inside test. Recover a local overlap from
+            // the nearest feature only, never from the far side of a fold.
+            let band = select(0., rest_edge(i) + half_cloth + shell.gap, shell.solid == 2u);
+            if shell.solid == 0u || any(p < shell.lo - band) || any(p > shell.hi + band) { continue; }
             var tied = false;
             for (var l = head; l != NONE; l = fresh[l].next) {
                 let other = fresh[l];
                 if tris[other.tri].ids.w == s { tied |= contact(p, now, other.tri, other.w, 1.).d < 0.; }
             }
             if tied { continue; }
-            let h = closest_in(s, p, now, closest);
+            let h = closest_in(s, p, now, closest, select(3.402823e38, band, shell.solid == 2u));
+            if shell.solid == 2u && (h.d > band || on_border(h.tri, h.w)) { continue; }
             if contact(p, now, h.tri, h.w, 1.).d < 0. {
                 head = add(Link(h.w, h.tri, vec3f(0.), h.tri, 0., 1., NONE, vec4f(0.)), head);
             }

@@ -219,6 +219,10 @@ pub struct Config {
     /// Loss of velocity to the surroundings, 1/s. Air drag is separate.
     pub damping: f32,
     pub self_collision: bool,
+    /// Treat consistently wound open colliders as outer surfaces when fitting
+    /// a garment. Recover overlap within a local cloth edge of the surface.
+    /// Leave off for free sheets that can be approached from either side.
+    pub exterior_contact: bool,
     /// Generic vertex-to-vertex or vertex-to-edge ties across garments.
     pub ties: Vec<Tie>,
     /// Unordered pairs of `Garment::triangle_part` IDs that skip cloth-cloth
@@ -262,6 +266,7 @@ impl Default for Config {
             substeps: None,
             damping: 0.,
             self_collision: true,
+            exterior_contact: false,
             ties: vec![],
             disabled_collisions: vec![],
             timeout: Some(ba_fluid_gpu::gpu_context::DEFAULT_READBACK_TIMEOUT),

@@ -121,6 +121,7 @@ struct Order {
 }
 
 pub(crate) struct Membrane {
+    wave_rate: f32,
     solve: wgpu::ComputePipeline,
     merge: wgpu::ComputePipeline,
     border: wgpu::ComputePipeline,
@@ -150,6 +151,29 @@ pub(crate) struct Slopes {
     pub buffer: Buffer,
     /// Byte offset by triangle.
     pub at: Vec<u64>,
+}
+
+// A sheet can ring under prescribed shear even when its boundary barely
+// moves. Resolve a shear wave travelling between adjacent nodes of the
+// finest coarse level. Its speed is sqrt(shear modulus / areal density).
+fn wave_rate(cloth: &Assembly) -> f32 {
+    let mut rates = Vec::with_capacity(cloth.corners.len());
+    for (i, &[a, b, c]) in cloth.corners.iter().enumerate() {
+        if cloth.thread_tri[i] {
+            continue;
+        }
+        let m = &cloth.materials[cloth.triangle_material[i] as usize];
+        let speed = (m.shear / m.kg_m2).sqrt();
+        let edge = (b - a).perp_dot(c - a).abs().sqrt();
+        rates.push(speed / (super::coarse::SPACING * edge));
+    }
+    // Use the same tail fraction as the travel criterion, so a few tiny
+    // seam triangles cannot set the rate for the entire garment.
+    if rates.is_empty() {
+        return 0.;
+    }
+    let index = rates.len() - 1 - rates.len() / 10;
+    *rates.select_nth_unstable_by(index, f32::total_cmp).1
 }
 
 impl Membrane {
@@ -471,6 +495,7 @@ impl Membrane {
             ],
         );
         Ok(Self {
+            wave_rate: wave_rate(cloth),
             solve: gpu::kernel(ctx, &module, "solve", &core.layout, Some(&layout)),
             merge: gpu::kernel(ctx, &module, "merge", &core.layout, Some(&merge_layout)),
             border: gpu::kernel(ctx, &module, "border", &core.layout, Some(&border_layout)),
@@ -491,6 +516,10 @@ impl Membrane {
 }
 
 impl Stage for Membrane {
+    fn substeps(&self, seconds: f32) -> u32 {
+        (self.wave_rate * seconds).ceil() as u32
+    }
+
     fn begin_frame(&mut self, _: &Core, _: &Frame, _: f32, _: f32) -> Result<()> {
         Ok(())
     }
@@ -575,6 +604,22 @@ mod tests {
 
     fn gpu() -> bool {
         ba_fluid_gpu::gpu_context::gpu_available()
+    }
+
+    #[test]
+    fn shear_rate_tracks_spacing_and_areal_mass() {
+        let mut g = standing(8, 0.04);
+        g.materials[0] = Material::nylon();
+        let rate = |g: &Garment| wave_rate(&Assembly::new(std::slice::from_ref(g)).unwrap());
+        let fine = rate(&g);
+        assert!(fine > 960.);
+        g.materials[0].stretch = [6000., 5000.];
+        assert_eq!(rate(&g), fine);
+        g.materials[0].kg_m2 *= 4.;
+        assert!((rate(&g) / fine - 0.5).abs() < 1e-5);
+        let mut coarse = standing(4, 0.04);
+        coarse.materials[0] = Material::nylon();
+        assert!((rate(&coarse) / fine - 0.5).abs() < 1e-5);
     }
 
     #[test]

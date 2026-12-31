@@ -17,8 +17,16 @@ fn preflight() {
     let mut m = PRESETS[0];
     m.poisson_ratio = 0.;
     assert_eq!(m.lame().unwrap(), (0., m.youngs_modulus / 2.));
-    m.poisson_ratio = 0.496;
-    assert!(m.lame().is_err());
+    // Near-incompressible solids are supported up to the singularity at 0.5.
+    for ratio in [0.496, 0.5_f32.next_down()] {
+        m.poisson_ratio = ratio;
+        let (lambda, mu) = m.lame().unwrap();
+        assert!(lambda.is_finite() && lambda > mu && mu > 0.);
+    }
+    for ratio in [-0.01, 0.5, 0.51, f32::NAN] {
+        m.poisson_ratio = ratio;
+        assert!(m.lame().is_err());
+    }
     let s = Settings {
         budget_mb: 0,
         ..Default::default()

@@ -273,6 +273,83 @@ impl Hash {
     }
 }
 
+/// Identity of a static settle. Unlike a shot, colliders and pin targets
+/// have only one pose; include those samples directly without staging tracks.
+pub fn settle_key(
+    config: &Config,
+    garments: &[Garment],
+    bodies: &[Body],
+    targets: &[Point],
+    steps: u32,
+    tolerance: f32,
+) -> [u8; 32] {
+    let mut h = inputs(config, garments, bodies, steps);
+    h.0.update(b"static");
+    h.floats(&[tolerance]);
+    h.points(targets);
+    for body in bodies {
+        h.points(&body.positions);
+    }
+    *h.0.finalize().as_bytes()
+}
+
+fn inputs(config: &Config, garments: &[Garment], bodies: &[Body], settle: u32) -> Hash {
+    let mut h = Hash(blake3::Hasher::new());
+    h.0.update(&MAGIC);
+    h.0.update(revision().as_bytes());
+    let Config {
+        fps,
+        gravity,
+        air_density,
+        wind,
+        substeps,
+        damping,
+        self_collision,
+        exterior_contact,
+        ties,
+        disabled_collisions,
+        timeout: _,
+        cancel: _,
+    } = config;
+    h.len(ties.len());
+    for t in ties {
+        h.words([
+            t.garment_a,
+            t.vertex_a,
+            t.garment_b,
+            t.vertex_b[0],
+            t.vertex_b[1],
+        ]);
+        h.floats(&[t.t, t.rest_length, t.stiffness]);
+    }
+    h.indices(disabled_collisions);
+    h.floats(gravity.iter().chain(&wind.velocity));
+    h.floats([
+        fps,
+        air_density,
+        damping,
+        &wind.gust,
+        &wind.turbulence,
+        &wind.eddy,
+    ]);
+    h.words([
+        wind.seed,
+        substeps.is_some() as u32,
+        substeps.unwrap_or(0),
+        *self_collision as u32,
+        *exterior_contact as u32,
+        settle,
+    ]);
+    h.len(garments.len());
+    garments.iter().for_each(|g| h.garment(g));
+    h.len(bodies.len());
+    for b in bodies {
+        h.indices(&b.triangles);
+        h.floats(&[b.friction, b.gap]);
+    }
+    h
+}
+
 impl Shot {
     /// Last film frame that can be asked for.
     pub fn last_frame(&self) -> u32 {
@@ -298,56 +375,7 @@ impl Shot {
     }
 
     fn key(&self) -> [u8; 32] {
-        let mut h = Hash(blake3::Hasher::new());
-        h.0.update(&MAGIC);
-        h.0.update(revision().as_bytes());
-        let Config {
-            fps,
-            gravity,
-            air_density,
-            wind,
-            substeps,
-            damping,
-            self_collision,
-            ties,
-            disabled_collisions,
-            timeout: _,
-            cancel: _,
-        } = &self.config;
-        h.len(ties.len());
-        for t in ties {
-            h.words([
-                t.garment_a,
-                t.vertex_a,
-                t.garment_b,
-                t.vertex_b[0],
-                t.vertex_b[1],
-            ]);
-            h.floats(&[t.t, t.rest_length, t.stiffness]);
-        }
-        h.indices(disabled_collisions);
-        h.floats(gravity.iter().chain(&wind.velocity));
-        h.floats([
-            fps,
-            air_density,
-            damping,
-            &wind.gust,
-            &wind.turbulence,
-            &wind.eddy,
-        ]);
-        h.words([
-            wind.seed,
-            substeps.unwrap_or(0),
-            *self_collision as u32,
-            self.settle,
-        ]);
-        h.len(self.garments.len());
-        self.garments.iter().for_each(|g| h.garment(g));
-        h.len(self.bodies.len());
-        for b in &self.bodies {
-            h.indices(&b.triangles);
-            h.floats(&[b.friction, b.gap]);
-        }
+        let mut h = inputs(&self.config, &self.garments, &self.bodies, self.settle);
         self.cloth.iter().chain(&self.body).for_each(|t| h.track(t));
         *h.0.finalize().as_bytes()
     }
@@ -671,6 +699,25 @@ mod tests {
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "a temporary stayed");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn static_settle_tracks_support_targets_and_precision() {
+        let mut s = shot(2);
+        let original = s.bodies[0].positions[0][0];
+        let key = |s: &Shot, targets: &[Point], tolerance| {
+            settle_key(&s.config, &s.garments, &s.bodies, targets, 10, tolerance)
+        };
+        let targets = s.garments[0].positions.clone();
+        let base = key(&s, &targets, 0.001);
+        assert_ne!(base, key(&s, &targets, 0.0001));
+        assert_ne!(base, key(&s, &[], 0.001));
+        s.bodies[0].positions[0][0] += 0.1;
+        assert_ne!(base, key(&s, &targets, 0.001));
+        s.bodies[0].positions[0][0] = original;
+        assert_eq!(base, key(&s, &targets, 0.001));
+        s.config.exterior_contact = true;
+        assert_ne!(base, key(&s, &targets, 0.001));
     }
 
     #[test]
