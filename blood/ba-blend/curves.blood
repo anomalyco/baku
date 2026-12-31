@@ -2591,6 +2591,7 @@ priv fn crv_disp_to_mesh(disp: [crv_DispList]) -> Option<Mesh> {
     mesh.uvs = uvs.clone()
     if face_count > 0u64 {
         mesh.uv_maps.push(Float2Attribute { name: "UVMap", domain: MeshDomain.Corner, values: uvs.clone() })
+        mesh.active_uv_index = .Some(0u64)
         mesh.float2_attributes.push(Float2Attribute { name: "UVMap", domain: MeshDomain.Corner, values: uvs })
     }
     return .Some(mesh)

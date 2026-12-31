@@ -1431,6 +1431,16 @@ pub fn lkr_is_override_owner(file: Blend, owner: u64) -> bool {
 }
 
 pub fn linker_inspect(file: Blend, assets_only: bool) -> Vec<LinkEntry> {
+    if Blend.has_overlay(file) || Blend.is_structural(file) {
+        let .Ok(raw) = Blend.to_raw_bytes(file) else {
+            return Vec.new<LinkEntry>()
+        }
+        let .Ok(flat_owned) = BlendOwned.parse(raw.view_of()) else {
+            return Vec.new<LinkEntry>()
+        }
+        let flat = BlendOwned.as_view(flat_owned)
+        return linker_inspect(flat, assets_only)
+    }
     let out = Vec.new<LinkEntry>()
     let blocks = Blend.blocks_vec(file)
     let bi: u64 = 0u64
@@ -2675,6 +2685,18 @@ pub fn linker_merge_with(
     mode: LinkMode,
     read: (str) -> Result<Vec<u8>, BlendError>,
 ) -> Result<LinkMerge, BlendError> {
+    if Blend.has_overlay(target) || Blend.is_structural(target) {
+        let raw = Blend.to_raw_bytes(target)?
+        let flat_owned = BlendOwned.parse(raw.view_of())?
+        let flat = BlendOwned.as_view(flat_owned)
+        return linker_merge_with(flat, source, source_path, stored_path, roots, mode, read)
+    }
+    if Blend.has_overlay(source) || Blend.is_structural(source) {
+        let raw = Blend.to_raw_bytes(source)?
+        let flat_owned = BlendOwned.parse(raw.view_of())?
+        let flat = BlendOwned.as_view(flat_owned)
+        return linker_merge_with(target, flat, source_path, stored_path, roots, mode, read)
+    }
     let out = lkr_output_new(target)?
     let ctx = lkr_context {
         visiting: Set.new<str>(),

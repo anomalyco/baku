@@ -1674,6 +1674,7 @@ pub fn bfont_build(text: str, layout: BfLayout) -> Option<Mesh> {
         corner_edges: corner_edges,
         face_offsets: face_offsets,
         uvs: uvs,
+        active_uv_index: if uv_maps.is_empty() { .None } else { .Some(0u64) },
         uv_maps: uv_maps,
         material_indices: face_mats,
         sharp_face: face_sharp,

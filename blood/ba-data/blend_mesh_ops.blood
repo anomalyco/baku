@@ -354,8 +354,16 @@ priv fn bm_w_mesh(mut w: W, m: ba_blend.Mesh) {
     w.i32s(m.corner_verts)
     w.i32s(m.corner_edges)
     w.i32s(m.face_offsets)
-    w.f32_2s(m.uvs)
     bm_w_float2_attrs(mut w, m.uv_maps)
+    match m.active_uv_index {
+        .Some(idx) if idx < m.uv_maps.len() => {
+            w.opt_u64(.Some(idx))
+        }
+        _ => {
+            w.opt_u64(.None)
+            w.f32_2s(m.uvs)
+        }
+    }
     bm_w_float2_attrs(mut w, m.float2_attributes)
     w.i32s(m.material_indices)
     w.bools(m.sharp_face)
@@ -389,8 +397,19 @@ priv fn bm_r_mesh(mut r: R) -> Result<ba_blend.Mesh, str> {
     out.corner_verts = r.i32s()?
     out.corner_edges = r.i32s()?
     out.face_offsets = r.i32s()?
-    out.uvs = r.f32_2s()?
     out.uv_maps = bm_r_float2_attrs(mut r)?
+    let act_uv = r.opt_u64()?
+    match act_uv {
+        .Some(idx) => {
+            if idx >= out.uv_maps.len() { return .Err("active_uv_index out of range") }
+            out.active_uv_index = .Some(idx)
+            out.uvs = out.uv_maps[idx].values.clone()
+        }
+        .None => {
+            out.active_uv_index = .None
+            out.uvs = r.f32_2s()?
+        }
+    }
     out.float2_attributes = bm_r_float2_attrs(mut r)?
     out.material_indices = r.i32s()?
     out.sharp_face = r.bools()?

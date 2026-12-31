@@ -703,7 +703,7 @@ pub mod probe {
     }
 
     impl Probe<'_> {
-        fn encode(&self, qkind: u8, node: u32, name: &str) -> Vec<u8> {
+        fn call_probe(&self, qkind: u8, node: u32, name: &str) -> (i32, Vec<u8>) {
             let attr_ctx = AttrCtx { f: self.attribute };
             let ramp_ctx = RampCtx { f: self.ramp };
             let mut w = W::new();
@@ -729,12 +729,13 @@ pub mod probe {
             w.u8(qkind);
             w.u32(node);
             w.str(name);
-            w.buf
+            let res = hook::call(OP_BSG_PROBE, &w.buf, &[], &[]);
+            std::hint::black_box((&attr_ctx, &ramp_ctx));
+            res
         }
 
         pub fn input(&self, node: u32, inlet: &str) -> Option<[f32; 4]> {
-            let input = self.encode(0, node, inlet);
-            let (rc, out) = hook::call(OP_BSG_PROBE, &input, &[], &[]);
+            let (rc, out) = self.call_probe(0, node, inlet);
             if rc != 0 {
                 panic!("BSG1 probe input: {}", decode_err(rc, &out));
             }
@@ -750,8 +751,7 @@ pub mod probe {
         }
 
         pub fn output(&self, id: u32, out_name: &str) -> [f32; 4] {
-            let input = self.encode(1, id, out_name);
-            let (rc, out) = hook::call(OP_BSG_PROBE, &input, &[], &[]);
+            let (rc, out) = self.call_probe(1, id, out_name);
             if rc != 0 {
                 panic!("BSG1 probe output: {}", decode_err(rc, &out));
             }

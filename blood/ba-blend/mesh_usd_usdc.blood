@@ -1058,13 +1058,16 @@ priv fn usdc_read_value(c: UsdcCrate, rep: u64, type_hint: Option<str>) -> Resul
         return .Ok(.Some(UsdValue.Float(vals)))
     }
     if ty == USDC_TY_DOUBLE {
-        let vals = Vec.with_capacity<f32>(count)
         if is_compressed {
             let ds = usdc_decode_compressed_doubles(c.data, mut p, count)?
+            let vals = Vec.with_capacity<f32>(ds.len())
             for d in ds {
                 vals.push(d.to_f32())
             }
-        } else {
+            return .Ok(.Some(UsdValue.Float(vals)))
+        }
+        let vals = Vec.with_capacity<f32>(count)
+        {
             for i in 0u64..count {
                 let .Some(off) = bl_checked_mul(i, 8u64) else {
                     return .Err("truncated double[]")
@@ -1081,13 +1084,12 @@ priv fn usdc_read_value(c: UsdcCrate, rep: u64, type_hint: Option<str>) -> Resul
         return .Ok(.Some(UsdValue.Float(vals)))
     }
     if ty == USDC_TY_HALF {
-        let vals = Vec.with_capacity<f32>(count)
         if is_compressed {
             let hs = usdc_decode_compressed_halves(c.data, mut p, count)?
-            for h in hs {
-                vals.push(h)
-            }
-        } else {
+            return .Ok(.Some(UsdValue.Float(hs)))
+        }
+        let vals = Vec.with_capacity<f32>(count)
+        {
             for i in 0u64..count {
                 let .Some(off) = bl_checked_mul(i, 2u64) else {
                     return .Err("truncated half[]")
@@ -1104,6 +1106,9 @@ priv fn usdc_read_value(c: UsdcCrate, rep: u64, type_hint: Option<str>) -> Resul
         return .Ok(.Some(UsdValue.Float(vals)))
     }
     if ty == USDC_TY_VEC2F || ty == USDC_TY_VEC2D || ty == USDC_TY_VEC2H {
+        if is_compressed {
+            return .Err("unsupported compressed vec2[]")
+        }
         let vals = Vec.with_capacity<[f32; 2]>(count)
         for i in 0u64..count {
             if ty == USDC_TY_VEC2F {
@@ -1165,6 +1170,9 @@ priv fn usdc_read_value(c: UsdcCrate, rep: u64, type_hint: Option<str>) -> Resul
         return .Ok(.Some(UsdValue.Vec2(vals)))
     }
     if ty == USDC_TY_VEC3F || ty == USDC_TY_VEC3D || ty == USDC_TY_VEC3H {
+        if is_compressed {
+            return .Err("unsupported compressed vec3[]")
+        }
         let vals = Vec.with_capacity<[f32; 3]>(count)
         for i in 0u64..count {
             if ty == USDC_TY_VEC3F {
@@ -1244,6 +1252,9 @@ priv fn usdc_read_value(c: UsdcCrate, rep: u64, type_hint: Option<str>) -> Resul
         return .Ok(.Some(UsdValue.Vec3(vals)))
     }
     if ty == USDC_TY_VEC4F || ty == USDC_TY_VEC4D || ty == USDC_TY_VEC4H {
+        if is_compressed {
+            return .Err("unsupported compressed vec4[]")
+        }
         let vals = Vec.with_capacity<[f32; 4]>(count)
         for i in 0u64..count {
             if ty == USDC_TY_VEC4F {
@@ -1366,6 +1377,9 @@ priv fn usdc_read_doubles_from_rep(c: UsdcCrate, rep: u64) -> Result<Vec<f64>, s
     }
     if is_compressed {
         return usdc_decode_compressed_doubles(c.data, mut p, count)
+    }
+    if p.pos > c.data.len() || count > (c.data.len() - p.pos) / 8u64 {
+        return .Err("truncated times double[]")
     }
     let out = Vec.with_capacity<f64>(count)
     for i in 0u64..count {

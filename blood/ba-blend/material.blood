@@ -994,12 +994,12 @@ pub fn Blend.node_trees(f: Blend) -> Vec<NodeTree> {
     let .Some(tree) = tree_opt else {
         return out
     }
-    let blocks = Blend.blocks_vec(f)
+    let blocks = Blend.raw_blocks_vec(f)
     let i: u64 = 0u64
     while i < blocks.len() {
         let b = blocks[i]
         if b.sdna == tree {
-            if mat_value_new(f, b, 0u64) is .Some(v) {
+            if Value.from_raw(f, b, 0u64) is .Some(v) {
                 out.push(NodeTree.from_value(v))
             }
         }

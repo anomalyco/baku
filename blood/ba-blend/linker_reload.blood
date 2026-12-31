@@ -1726,6 +1726,12 @@ pub fn linker_reload_libraries(target: Blend, doc_path: str) -> Result<Option<Ve
 }
 
 pub fn linker_reload_libraries_with(target: Blend, doc_path: Option<str>, read: (str) -> Result<Option<Vec<u8>>, BlendError>) -> Result<Option<Vec<u8>>, BlendError> {
+    if Blend.has_overlay(target) || Blend.is_structural(target) {
+        let raw = Blend.to_raw_bytes(target)?
+        let flat_owned = BlendOwned.parse(raw.view_of())?
+        let flat = BlendOwned.as_view(flat_owned)
+        return linker_reload_libraries_with(flat, doc_path, read)
+    }
     let libs = Blend.libraries(target)
     if libs.is_empty() {
         return .Ok(.None)

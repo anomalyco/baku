@@ -213,8 +213,13 @@ pub(crate) fn write_mesh(w: &mut W, m: &Mesh) {
     w.i32s(&m.corner_verts);
     w.i32s(&m.corner_edges);
     w.i32s(&m.face_offsets);
-    w.f32_2s(&m.uvs);
     write_float2_attrs(w, &m.uv_maps);
+    if let Some(idx) = m.uv_maps.iter().position(|l| Arc::ptr_eq(&l.values, &m.uvs)) {
+        w.opt_u64(Some(idx as u64));
+    } else {
+        w.opt_u64(None);
+        w.f32_2s(&m.uvs);
+    }
     write_float2_attrs(w, &m.float2_attributes);
     w.i32s(&m.material_indices);
     w.bools(&m.sharp_face);
@@ -302,9 +307,29 @@ pub(crate) fn read_mesh(r: &mut R<'_>) -> std::result::Result<Mesh, String> {
     let corner_verts = r.i32s()?;
     let corner_edges = r.i32s()?;
     let face_offsets = r.i32s()?;
-    let uvs = Arc::from(r.f32_2s()?);
     let uv_maps = read_float2_attrs(r)?;
-    let float2_attributes = read_float2_attrs(r)?;
+    let uvs: Arc<[[f32; 2]]> = match r.opt_u64()? {
+        Some(idx) => {
+            let i = usize::try_from(idx).map_err(|_| "active_uv_index overflow".to_owned())?;
+            Arc::clone(
+                &uv_maps
+                    .get(i)
+                    .ok_or_else(|| "active_uv_index out of range".to_owned())?
+                    .values,
+            )
+        }
+        None => Arc::from(r.f32_2s()?),
+    };
+    let mut float2_attributes = read_float2_attrs(r)?;
+    for attr in &mut float2_attributes {
+        if attr.domain == MeshDomain::Corner
+            && let Some(uv) = uv_maps
+                .iter()
+                .find(|u| u.name == attr.name && u.values == attr.values)
+        {
+            attr.values = Arc::clone(&uv.values);
+        }
+    }
     let material_indices = r.i32s()?;
     let sharp_face = r.bools()?;
     let sharp_edge = r.bools()?;

@@ -2441,3 +2441,63 @@ test "tbl follows a linked mesh into a sibling library" {
         }
     }
 }
+test "tbl override over structural overlay keeps local names distinct" {
+    let target_bytes = tbl_default_bytes()?
+    let target_owned = BlendOwned.parse(target_bytes.view_of())?
+    let target = BlendOwned.as_view(target_owned)
+    let target_blocks = Blend.blocks_vec(target)
+    let early_old: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < target_blocks.len() {
+        let eb = target_blocks[ei]
+        ei += 1u64
+        if bl_code_eq(eb.code, 'D', 'N', 'A', '1') || bl_code_eq(eb.code, 'E', 'N', 'D', 'B') || bl_code_eq(eb.code, 'D', 'A', 'T', 'A') {
+            continue
+        }
+        early_old = eb.old
+        break
+    }
+    assert early_old != 0u64
+    let source_bytes = WriterScene.encode(tbl_mesh_scene("Prop"), Compression.Raw)?
+    let source_owned = BlendOwned.parse(source_bytes.view_of())?
+    let source = BlendOwned.as_view(source_owned)
+    let .Some(object) = tbl_find_id_old(source, "OB", "Prop") else {
+        assert false
+        return
+    }
+    let first = linker_merge(target, source, "/libs/props.blend", [object], LinkMode.Override)?
+    let doc1_owned = BlendOwned.parse(first.bytes.view_of())?
+    let added = Vec.with_capacity<AddedBlockSpec>(1u64)
+    added.push(AddedBlockSpec {
+        owner: .Some(early_old)
+        code: [68u8, 65u8, 84u8, 65u8]
+        old: 0x7777_0000u64
+        sdna: 0u64
+        count: 1u64
+        payload: Vec.filled<u8>(8u64, 0x41u8)
+    })
+    let delta = BlockDelta {
+        added: added
+        deleted_ids: []
+        deleted_data: []
+        changed_ids: []
+        changed_data: []
+    }
+    BlendOwned.apply_delta(mut doc1_owned, move delta)?
+    let edited = BlendOwned.as_view(doc1_owned)
+    assert Blend.is_structural(edited)
+    let second = linker_merge(edited, source, "/libs/props.blend", [object], LinkMode.Override)?
+    let doc2_owned = BlendOwned.parse(second.bytes.view_of())?
+    let doc2 = BlendOwned.as_view(doc2_owned)
+    let .Some(first_ob) = Blend.get(edited, first.roots[0]) else {
+        assert false
+        return
+    }
+    let .Some(second_ob) = Blend.get(doc2, second.roots[0]) else {
+        assert false
+        return
+    }
+    assert first_ob.id_name() == "Prop"
+    assert second_ob.ptr("id.lib") == 0u64
+    assert second_ob.id_name() == "Prop.001"
+}

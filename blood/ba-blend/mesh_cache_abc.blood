@@ -2727,7 +2727,7 @@ pub fn AlembicArchive.read_mesh(a: AlembicArchive, data: [u8], object_path: str,
         }
     }
     let uvs: Vec<[f32; 2]> = []
-    let have_uv = false
+    let active_uv_index: Option<u64> = .None
     for i in 0u64..uv_maps.len() {
         let m_opt = uv_maps.get_view(i)
         let .Some(m) = m_opt else {
@@ -2735,14 +2735,15 @@ pub fn AlembicArchive.read_mesh(a: AlembicArchive, data: [u8], object_path: str,
         }
         if m.name == "UVMap" || m.name == "st" || m.name == "uv" {
             uvs = m.values.clone()
-            have_uv = true
+            active_uv_index = .Some(i)
             break
         }
     }
-    if !have_uv && !uv_maps.is_empty() {
+    if active_uv_index is .None && !uv_maps.is_empty() {
         let m0_opt = uv_maps.get_view(0u64)
         if m0_opt is .Some(m0) {
             uvs = m0.values.clone()
+            active_uv_index = .Some(0u64)
         }
     }
     let name = abc_leaf(h.path)
@@ -2755,6 +2756,7 @@ pub fn AlembicArchive.read_mesh(a: AlembicArchive, data: [u8], object_path: str,
         corner_edges: corner_edges,
         face_offsets: face_offsets,
         uvs: uvs,
+        active_uv_index: active_uv_index,
         uv_maps: uv_maps,
         float2_attributes: float2_attributes,
         material_indices: material_indices,

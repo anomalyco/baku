@@ -522,7 +522,7 @@ pub fn Blend.linked_ids(f: Blend) -> Vec<LinkedId> {
     let out: Vec<LinkedId> = []
     // LI is followed by ID placeholders, not full Object / Collection
     // structs. Their actual kind is in the first two bytes of ID.name.
-    let blocks = Blend.blocks_vec(f)
+    let blocks = Blend.raw_blocks_vec(f)
     let bi: u64 = 0u64
     while bi < blocks.len() {
         let b = blocks[bi]

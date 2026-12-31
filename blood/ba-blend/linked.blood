@@ -815,7 +815,7 @@ priv fn lnk_parse_override(owner: Value, file_id: u64, key: IdKey, pointer: u64,
 priv fn lnk_snapshot_ids(blend: Blend, file_id: u64, mut warnings: Vec<LinkedWarning>) -> Vec<LinkedIdInfo> {
     let ids: Vec<LinkedIdInfo> = []
     let seen_records: Set<lnk_seen_id> = Set.new<lnk_seen_id>()
-    let blocks = Blend.blocks_vec(blend)
+    let blocks = Blend.raw_blocks_vec(blend)
     for block in blocks {
         if bl_code_eq(block.code, 68u8, 65u8, 84u8, 65u8) {
             continue

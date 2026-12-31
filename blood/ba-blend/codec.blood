@@ -1330,6 +1330,32 @@ pub fn Blend.blocks_vec(f: Blend) -> Vec<Block> {
     f.layout.blocks.clone()
 }
 
+/// File-order blocks whose `start` field is the internal raw token (safe to
+/// pass directly to `Value.from_raw` and `Blend.payload_raw` even when a
+/// structural overlay is active).
+pub fn Blend.raw_blocks_vec(f: Blend) -> Vec<Block> {
+    if !Blend.is_structural(f) {
+        return f.layout.blocks.clone()
+    }
+    let ml = Blend.materialize_layout(f)
+    let n = ml.layout.blocks.len()
+    let out = Vec.with_capacity<Block>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = ml.layout.blocks[i]
+        out.push(Block {
+            code: b.code,
+            old: b.old,
+            sdna: b.sdna,
+            count: b.count,
+            len: b.len,
+            start: ml.raw_starts[i],
+        })
+        i += 1u64
+    }
+    out
+}
+
 pub fn Blend.real_start(f: Blend, raw_start: u64) -> u64 {
     if !Blend.is_structural(f) {
         return raw_start
