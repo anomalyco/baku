@@ -28,6 +28,51 @@ static COERCED_PROGRAM_RUNS: LazyLock<Mutex<HashMap<u64, Value>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_COERCED_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(unix)]
+static SIGNAL_ABORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+unsafe extern "C" fn cli_signal_abort_handler(_signal: libc::c_int) {
+    SIGNAL_ABORTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Run one blocking CLI RPC with SIGINT/SIGTERM turning into an interrupted
+/// read so the caller can drop leases and release cloud resources synchronously.
+#[cfg(unix)]
+fn with_signal_abort<T>(f: impl FnOnce() -> T) -> T {
+    SIGNAL_ABORTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = cli_signal_abort_handler as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = 0;
+        let mut old_int: libc::sigaction = std::mem::zeroed();
+        let mut old_term: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGINT, &action, &mut old_int);
+        libc::sigaction(libc::SIGTERM, &action, &mut old_term);
+        let out = f();
+        libc::sigaction(libc::SIGINT, &old_int, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &old_term, std::ptr::null_mut());
+        out
+    }
+}
+
+#[cfg(not(unix))]
+fn with_signal_abort<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
+fn cli_signal_aborted() -> bool {
+    #[cfg(unix)]
+    {
+        SIGNAL_ABORTED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 pub const REG_HELP: u32 = 0;
 pub const REG_COMMANDS: u32 = 1;
 pub const REG_DESCRIBE: u32 = 2;
@@ -653,6 +698,14 @@ pub fn cli_ensure_daemon(globals: &Globals) -> Result<(String, String, String), 
 
 /// Print a protocol-shaped CLI error to stderr without leaking dynamic code strings.
 pub fn cli_print_error(code: &str, message: &str, hint: &str, exit_code: i32, pretty: bool) -> i32 {
+    let mut message = message;
+    let mut details: Option<Value> = None;
+    if let Some((head, tail)) = message.split_once(" | details: ")
+        && let Ok(value) = serde_json::from_str::<Value>(tail.trim())
+    {
+        details = Some(value);
+        message = head;
+    }
     let (message, fix) = message.split_once(" | fix: ").unwrap_or((message, ""));
     let hint = if hint.is_empty() { fix } else { hint };
     let mut body = Map::new();
@@ -660,6 +713,9 @@ pub fn cli_print_error(code: &str, message: &str, hint: &str, exit_code: i32, pr
     body.insert("message".to_string(), Value::String(message.to_string()));
     if !hint.is_empty() {
         body.insert("fix_hint".to_string(), Value::String(hint.to_string()));
+    }
+    if let Some(details) = details {
+        body.insert("details".to_string(), details);
     }
     complete_error_body(&mut body);
     let value = json!({ "ok": false, "error": Value::Object(body) });
@@ -2046,8 +2102,15 @@ pub fn cli_render_with_id(
         protocol: ba_protocol::PROTOCOL_VERSION,
         extensions: None,
     };
-    let response =
-        client::Client::connect(&sess.socket_path).and_then(|mut connection| connection.call(&req));
+    let response = with_signal_abort(|| {
+        client::Client::connect(&sess.socket_path)
+            .and_then(|mut connection| connection.call(&req))
+    });
+    if cli_signal_aborted() {
+        let error = CliError::connection("render interrupted by signal");
+        out::print_error(&error, globals.pretty);
+        return error.exit;
+    }
     match response {
         Ok(r) if r.ok => {
             let mut value = attach_recovery(r.result.unwrap_or(Value::Null), sess.recovery);
@@ -2146,7 +2209,7 @@ pub fn cli_remote_run_with_permit(globals: &Globals, request_id: &str, call_byte
             bundle_path,
             result_path,
         };
-        match crate::cloud::bku1_session_call(globals, &call) {
+        match with_signal_abort(|| crate::cloud::bku1_session_call(globals, &call)) {
             Ok(BinResp::RemoteRun { .. }) => 0,
             Ok(BinResp::Error {
                 code,
@@ -2189,13 +2252,16 @@ fn cli_push_lp(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(value.as_bytes());
 }
 
-fn cli_pack_preflight(
+#[allow(clippy::too_many_arguments)]
+fn cli_pack_preflight_full(
     scene_bytes: u64,
     local_s: f32,
     frame_count: u64,
     local_device: &str,
     error_code: &str,
     error_message: &str,
+    fix_hint: &str,
+    reason: &str,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&scene_bytes.to_le_bytes());
@@ -2204,7 +2270,29 @@ fn cli_pack_preflight(
     cli_push_lp(&mut out, local_device);
     cli_push_lp(&mut out, error_code);
     cli_push_lp(&mut out, error_message);
+    cli_push_lp(&mut out, fix_hint);
+    cli_push_lp(&mut out, reason);
     out
+}
+
+fn cli_pack_preflight(
+    scene_bytes: u64,
+    local_s: f32,
+    frame_count: u64,
+    local_device: &str,
+    error_code: &str,
+    error_message: &str,
+) -> Vec<u8> {
+    cli_pack_preflight_full(
+        scene_bytes,
+        local_s,
+        frame_count,
+        local_device,
+        error_code,
+        error_message,
+        "",
+        "",
+    )
 }
 
 /// Build the packed ETA-guard fields from a render.farm_preflight RPC.
@@ -2300,17 +2388,30 @@ pub fn cli_preflight_fields(globals: &Globals, params_kv: &[(String, String)]) -
             )
         }
         Ok(r) => {
-            let (code, message) = match r.error {
-                Some(error) => (
-                    cli_static_code(error.code.as_str()).to_owned(),
-                    error.message,
-                ),
+            let (code, message, hint, reason) = match r.error {
+                Some(error) => {
+                    let reason = error
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    (
+                        cli_static_code(error.code.as_str()).to_owned(),
+                        error.message,
+                        error.fix_hint.unwrap_or_default(),
+                        reason,
+                    )
+                }
                 None => (
                     "INTERNAL_ERROR".to_owned(),
                     "render.farm_preflight failed".to_owned(),
+                    String::new(),
+                    String::new(),
                 ),
             };
-            cli_pack_preflight(0, 0.0, 0, "", &code, &message)
+            cli_pack_preflight_full(0, 0.0, 0, "", &code, &message, &hint, &reason)
         }
         Err(error) => cli_pack_preflight(0, 0.0, 0, "", error.code, &error.message),
     }
@@ -2318,7 +2419,13 @@ pub fn cli_preflight_fields(globals: &Globals, params_kv: &[(String, String)]) -
 
 /// Run the full cloud-aware ba run command path (same as run_cmd::run).
 pub fn cli_remote_run_cmd(globals: &Globals, tokens: &[String]) -> i32 {
-    run_cmd::run(globals, tokens)
+    let rc = with_signal_abort(|| run_cmd::run(globals, tokens));
+    if cli_signal_aborted() && rc == 0 {
+        let error = CliError::connection("remote run interrupted by signal");
+        out::print_error(&error, globals.pretty);
+        return error.exit;
+    }
+    rc
 }
 
 #[cfg(test)]

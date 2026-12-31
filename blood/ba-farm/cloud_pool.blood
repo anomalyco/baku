@@ -68,7 +68,7 @@ pub struct PoolInstance {
 
 pub struct PoolControl {
     pub provider: str,
-    pub instances: Vec<PoolInstance>,
+    pub instances: Vec<LedInstance>,
     pub spent_micro: u64,
     pub cloud_summary: Vec<u8>,
 }
@@ -176,12 +176,13 @@ priv fn pool_cloud_dir(ctx: CloudCtx) -> str {
 }
 
 priv fn pool_admin_env(ctx: CloudCtx) -> AdminEnv {
+    let daemon_exe = try { pool_daemon_exe(ctx)? } catch { FarmError { .. } => ctx.env.self_exe.clone() }
     AdminEnv {
         runtime_root: ctx.runtime_root.clone(),
         state_dir: ctx.state_dir.clone(),
         trust_base: ctx.config_dir.clone(),
         config_file: ctx.config_path.clone(),
-        exe: ctx.env.self_exe.clone(),
+        exe: daemon_exe,
         home_keys: ctx.env.cloud_keys.clone(),
     }
 }
@@ -643,7 +644,7 @@ priv fn pool_provider_list(ctx: CloudCtx, p: PoolProviderCfg, key: str, tag: str
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     let req = adp_build_list_request(p.adapter, p.r#namespace, tag, key)?
-    let resp = pool_http_send_retry(ctx, req, stop, 3u64)?
+    let resp = pool_http_send_env(ctx, req, stop)?
     adp_parse_list_response(p.adapter, p.r#namespace, tag, resp.status, resp.body.view_of())?
 }
 
@@ -651,7 +652,7 @@ priv fn pool_provider_status(ctx: CloudCtx, p: PoolProviderCfg, key: str, id: st
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     let req = adp_build_status_request(p.adapter, p.r#namespace, id, key)?
-    let resp = pool_http_send_retry(ctx, req, stop, 3u64)?
+    let resp = pool_http_send_env(ctx, req, stop)?
     adp_parse_status_response(p.adapter, p.r#namespace, id, tag, resp.status, resp.body.view_of())?
 }
 
@@ -661,7 +662,7 @@ priv fn pool_provider_health(ctx: CloudCtx, p: PoolProviderCfg, key: str, id: st
     let req_res: Result<AdpRequest, FarmError> = try { Result.Ok(adp_build_status_request(p.adapter, p.r#namespace, id, key)?) } catch { e => Result.Err(e) }
     if req_res is .Err { return .Unknown }
     let req = match req_res { .Ok(v) => v, .Err(_) => return .Unknown }
-    let resp_res: Result<HttpResp, FarmError> = try { Result.Ok(pool_http_send_retry(ctx, req, stop, 3u64)?) } catch { e => Result.Err(e) }
+    let resp_res: Result<HttpResp, FarmError> = try { Result.Ok(pool_http_send_env(ctx, req, stop)?) } catch { e => Result.Err(e) }
     if resp_res is .Err { return .Unknown }
     let resp = match resp_res { .Ok(v) => v, .Err(_) => return .Unknown }
     adp_parse_health_response(p.adapter, p.r#namespace, id, tag, resp.status, resp.body.view_of())
@@ -671,7 +672,7 @@ priv fn pool_provider_terminate(ctx: CloudCtx, p: PoolProviderCfg, key: str, id:
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     let req = adp_build_terminate_request(p.adapter, p.r#namespace, id, key)?
-    let resp = pool_http_send_retry(ctx, req, stop, 3u64)?
+    let resp = pool_http_send_env(ctx, req, stop)?
     adp_parse_terminate_response(resp.status)?
 }
 
@@ -1092,7 +1093,7 @@ priv fn pool_start_watcher(ctx: CloudCtx, p: PoolProviderCfg, key: str) -> () ne
     argv.push(p.name.clone())
     let opts = FosSpawnOpts {
         exact_env: true,
-        isolate_group: true,
+        detached: true,
         null_stdin: true,
         pipe_stdout: true,
         null_stderr: true,
@@ -1124,7 +1125,7 @@ priv fn pool_write_ready_byte() -> () needs { std.sys.Stdio } fails { FarmError 
 priv fn pool_reuse_rank(state: str) -> Option<u8> {
     match state {
         "idle" => .Some(0u8),
-        "pending" | "busy" => .Some(1u8),
+        "pending" | "warming" | "busy" => .Some(1u8),
         "reconnecting" => .Some(2u8),
         _ => .None,
     }
@@ -1133,11 +1134,13 @@ priv fn pool_reuse_rank(state: str) -> Option<u8> {
 priv fn pool_preflight_eval(ctx: CloudCtx, p: PoolProviderCfg, sel: CloudSelection, ordered: Vec<(str, AdpPreset)>, ledger: LedLedger, render: bool, now: u64) -> PoolPreflight needs { FarmOs } fails { FarmError } {
     let cloud_dir = pool_cloud_dir(ctx)
     let preset_names = pool_preset_names(ordered)
+    let desired_image = if sel.image is .Some(img) { img.clone() } else { p.image.clone() }
     let usable: u32 = 0u32
     let limit = sel.count
     for row in ledger.instances {
         if usable >= limit { break }
         if row.session != ctx.session { continue }
+        if row.image.len() > 0u64 && row.image != desired_image { continue }
         let in_presets = false
         for name in preset_names {
             if row.preset == name { in_presets = true; break }
@@ -1180,9 +1183,11 @@ priv fn pool_reuse_acquire(ctx: CloudCtx, p: PoolProviderCfg, key: str, admin_en
     let gone = Vec.new<str>()
     let now = pool_now_unix()
     let rows = store.ledger.instances.clone()
+    let desired_image = if sel.image is .Some(img) { img.clone() } else { p.image.clone() }
     let order: u64 = 0u64
     for row in rows {
         if row.session != ctx.session { continue }
+        if row.image.len() > 0u64 && row.image != desired_image { continue }
         let prank_opt: Option<u64> = .None
         let pi: u64 = 0u64
         while pi < ordered.len() {
@@ -1514,12 +1519,16 @@ priv fn pool_provision(ctx: CloudCtx, p: PoolProviderCfg, key: str, admin_env: A
                 now: now_r,
                 max_usd_micro: req.max_usd_micro,
             }
+            let resolved_image = if sel.image is .Some(img) { img.clone() } else { p.image.clone() }
             let tag = led_store_reserve(mut store, p.limits, reserve_req, ticket.id.clone())?
             lease.ids.push(ticket.id.clone())
             lease.created_tags.push(tag.clone())
             let row_idx_opt = pool_find_tag(store.ledger.instances, tag.clone())
             if row_idx_opt is .None { fail farm_err(.Invalid, "missing reservation") }
             let row_idx = row_idx_opt ?? 0u64
+            let row_img = store.ledger.instances[row_idx].clone()
+            row_img.image = resolved_image.clone()
+            store.ledger.instances[row_idx] = row_img
             let row = store.ledger.instances[row_idx].clone()
             let claim_opt = led_claim_try_lock(cloud_dir, tag.clone())?
             if claim_opt is .None { fail farm_err(.Conflict, "machine already reserved") }
@@ -1529,7 +1538,7 @@ priv fn pool_provision(ctx: CloudCtx, p: PoolProviderCfg, key: str, admin_env: A
             let launch = AdpLaunch {
                 r#namespace: p.r#namespace.clone(),
                 tag: tag.clone(),
-                image: if sel.image is .Some(img) { img.clone() } else { p.image.clone() },
+                image: resolved_image.clone(),
                 token: ticket.token.clone(),
                 preset: preset.clone(),
                 data_centers: plans[0u64].clone(),
@@ -1805,6 +1814,9 @@ priv fn pool_lease_finish(ctx: CloudCtx, p: PoolProviderCfg, key: str, cloud_dir
             if fd >= 0i32 { led_claim_unlock(fd) }
         }
         lease.hold_fds.clear()
+        if lease.keep_s > 0u64 {
+            pool_start_watcher(ctx, p, key)?
+        }
         let failed = false
         for tag in tags {
             let rr: Result<(), FarmError> = try { Result.Ok(pool_retire_with(ctx, p, key, cloud_dir, mut store, tag.clone(), false, now, stop)?) } catch { e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix }) }
@@ -1822,6 +1834,16 @@ priv fn pool_lease_finish(ctx: CloudCtx, p: PoolProviderCfg, key: str, cloud_dir
         },
         .Err(e) => { fail e },
     }
+}
+
+pub fn pool_finish_lease(ctx: CloudCtx, lease: PoolLease, committed: bool) -> ()
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
+    let p = pool_load_provider(ctx, lease.provider.clone())?
+    let key = pool_api_key(ctx, p)?
+    let cloud_dir = pool_cloud_dir(ctx)
+    let l = lease.clone()
+    pool_lease_finish(ctx, p, key, cloud_dir, mut l, committed)?
 }
 
 // ---------------- public operations ----------------
@@ -2158,26 +2180,9 @@ pub fn pool_prepare_remote_forward(ctx: CloudCtx, sel: PoolSelection) -> str
 }
 
 priv fn pool_make_control(provider: str, ledger: LedLedger, cloud_summary: Vec<u8>) -> PoolControl {
-    let instances = Vec.new<PoolInstance>()
-    for row in ledger.instances {
-        let state = if row.retiring { "retiring" } else { "active" }
-        let hourly = if row.actual_rate_micro is .Some(r) { r } else { row.rate_micro }
-        let id_text = if row.id is .Some(v) { v.clone() } else { "" }
-        instances.push(PoolInstance {
-            provider: provider.clone(),
-            id: id_text,
-            invite_id: pool_parse_invite_zero(row.invite.clone()),
-            state: state,
-            hourly_micro: hourly,
-            created_unix: row.started_at,
-            last_seen_unix: row.last_active,
-            preset: row.preset.clone(),
-            r#region: "",
-        })
-    }
     PoolControl {
         provider: provider.clone(),
-        instances: instances,
+        instances: ledger.instances.clone(),
         spent_micro: ledger.spent_micro,
         cloud_summary: cloud_summary.clone(),
     }

@@ -64,7 +64,7 @@ evaluators = ["baku.probe_ext.eval"]
 const PROBE_PACKAGE_BLOOD: &str = r#"Package {
     name: "probe_ext"
     version: "1.0.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     ffi: Ffi { symbols: ["@indirect", "ba_ext_*", "probe_*"] }
 }
 "#;
@@ -896,7 +896,6 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku, baku.BakuExt }} fails {{ baku.BaEr
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "known-bug: crates/ba-farm/src/store.rs:350-367,751-779 trailing bytes appended to a cached local CAS chunk are not evicted/rewritten on restart (metadata size stays equal to chunk.len and purge only drops the tag without removing the backing file), leaving the appended corrupt bytes on disk"]
 fn p_bb_24d_03_local_cas_append_garbage_rewrites_file() {
     if require_cycles(PROP_ID).is_none() {
         return;
@@ -1270,7 +1269,6 @@ fn p_bb_24d_03_p2p_corrupt_worker_never_poisons_sibling() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "known-bug: crates/ba-farm/src/store.rs:461-471 Store::put_inner treats an existing same-length cached entry as a hit without verifying its hash, so re-uploading an authentic extension chunk leaves corrupt same-size cached bytes in place"]
 fn p_bb_24d_03_reupload_repairs_corrupt_cached_extension_chunk() {
     if require_cycles(PROP_ID).is_none() {
         return;

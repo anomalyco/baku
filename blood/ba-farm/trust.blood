@@ -1935,6 +1935,31 @@ pub fn trust_pending(t: TrustStore, peer: Hash32) -> bool needs { std.sys.Clock 
     false
 }
 
+// Check a pending LAN invitation without consuming it or rewriting workers.json.
+pub fn trust_peek_invite(t: TrustStore, worker: Hash32, id: Id16, token: Hash32, now_unix: u64, now_ms: u64) -> bool needs {} {
+    if t.role != .Home {
+        return false
+    }
+    let raw_opt = trust_try_store_raw(t)
+    if raw_opt is .None {
+        return false
+    }
+    let .Some(raw) = raw_opt else { return false }
+    for inv in raw.invites {
+        if inv.id == id {
+            if !(inv.worker == worker) {
+                return false
+            }
+            if !trust_invite_live_now(inv, now_unix, now_ms) {
+                return false
+            }
+            let digest = invite_digest_lan(id, token)
+            return ct_eq_32(inv.token_digest.raw, digest.raw)
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Named session index
 // ---------------------------------------------------------------------------
@@ -2582,7 +2607,7 @@ pub fn trust_redeem(mut t: TrustStore, worker: Hash32, invite_id: Id16, token: H
         fail e
     }
     let digest = invite_digest_lan(invite_id, token)
-    if !ct_eq_bytes(rec.token_digest.raw, digest.raw) {
+    if !ct_eq_32(rec.token_digest.raw, digest.raw) {
         let e = farm_err(.Auth, "the invitation token does not match")
         fail e
     }
@@ -2999,7 +3024,28 @@ pub fn trust_policy_check_edit_project(root: str) -> () fails { FarmError } {
 }
 
 priv fn trust_policy_fail(path: str, reason: str) -> FarmError {
-    farm_err(.Invalid, "invalid farm policy ${path}: ${reason}")
+    farm_err(.Invalid, "invalid farm policy ${path}: invalid farm-policy.json: ${reason}")
+}
+
+priv fn trust_policy_unknown_key(doc: JsonDoc, root: u32) -> Option<str> {
+    let n = doc.obj_len(root)
+    let i: u64 = 0u64
+    while i < n {
+        let key_opt = doc.obj_key_at(root, i)
+        if key_opt is .Some(key) {
+            let known = key == "control_peers" || key == "farm_peers"
+                || key == "edit_projects" || key == "read_only"
+                || key == "peer_names" || key == "relay" || key == "mdns"
+                || key == "mixed" || key == "loopback" || key == "device"
+                || key == "max_scene_bytes" || key == "cache_budget_gb"
+                || key == "cluster_id"
+            if !known {
+                return .Some(key.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    .None
 }
 
 pub fn trust_policy_load(dir: str) -> TrustPolicy needs { FarmOs } fails { FarmError } {
@@ -3066,7 +3112,11 @@ pub fn trust_policy_load(dir: str) -> TrustPolicy needs { FarmOs } fails { FarmE
         fail e
     }
     if !doc.obj_check_only_keys(root, ["control_peers", "farm_peers", "edit_projects", "read_only", "peer_names", "relay", "mdns", "mixed", "loopback", "device", "max_scene_bytes", "cache_budget_gb", "cluster_id"]) {
-        let e = trust_policy_fail(path, "unknown field")
+        let reason = match trust_policy_unknown_key(doc, root) {
+            .Some(key) => "unknown field '${key}'",
+            .None => "unknown field",
+        }
+        let e = trust_policy_fail(path, reason)
         fail e
     }
     let p = trust_policy_default()

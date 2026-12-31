@@ -615,7 +615,10 @@ priv fn cas_shared_put_swallow(shared_fd: i32, c: CasChunk, data: [u8]) -> () ne
     let bucket = cas_bucket_hex(c.hash)
     let bb = std.bytes.of_str(bucket)
     let mk = FarmOs.mkdirat(shared_fd, bb, cas_MODE_DIR)
-    if mk < 0i32 { return }
+    if mk < 0i32 {
+        let me = FarmOs.last_errno()
+        if me != 17i32 && me != 183i32 { return }
+    }
     let bfd = cas_try_open_bucket(shared_fd, bucket)
     if bfd < 0i32 { return }
     let file_name = "${cas_hash_hex(c.hash)}.chunk"

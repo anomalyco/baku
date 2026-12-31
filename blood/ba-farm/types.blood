@@ -1509,12 +1509,12 @@ pub fn FarmPaths.control_path(p: FarmPaths) -> str {
 }
 
 pub fn FarmPaths.broker_lock_path(p: FarmPaths, role: str, primary: bool) -> str {
-    if primary { return "${p.farm_state}/broker.lock" }
-    "${p.farm_state}/${role}-broker.lock"
+    if primary { return "${p.farm_runtime}/broker.lock" }
+    "${p.farm_runtime}/${role}-broker.lock"
 }
 
 pub fn FarmPaths.status_path(p: FarmPaths) -> str {
-    "${p.farm_state}/status.json"
+    "${p.farm_runtime}/status.json"
 }
 
 pub fn FarmPaths.home_port_path(p: FarmPaths) -> str {

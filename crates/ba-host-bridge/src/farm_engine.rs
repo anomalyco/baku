@@ -101,14 +101,14 @@ fn read_u64(payload: &[u8]) -> Result<(u64, &[u8]), String> {
     ))
 }
 
-fn read_u8(payload: &[u8], what: &str) -> Result<(u8, &[u8]), String> {
+fn read_u8<'a>(payload: &'a [u8], what: &str) -> Result<(u8, &'a [u8]), String> {
     let Some((&first, rest)) = payload.split_first() else {
         return Err(format!("truncated {what} field in farm engine payload"));
     };
     Ok((first, rest))
 }
 
-fn read_bool(payload: &[u8], what: &str) -> Result<(bool, &[u8]), String> {
+fn read_bool<'a>(payload: &'a [u8], what: &str) -> Result<(bool, &'a [u8]), String> {
     let (raw, rest) = read_u8(payload, what)?;
     match raw {
         0 => Ok((false, rest)),
@@ -349,6 +349,17 @@ fn child_open_scene(rest: &[u8]) -> Result<i32, String> {
             return Ok(set_failure_err(
                 i32::from(REASON_SCENE_OPEN),
                 format!("Cannot open the sealed scene: {error:#}"),
+            ));
+        }
+        if let Err(error) = ensure_backend(&mut state.engine, state.device) {
+            let code = if state.probe && state.device != Device::Cpu {
+                RC_BACKEND_UNAVAILABLE
+            } else {
+                i32::from(REASON_DEVICE_ACTIVATION)
+            };
+            return Ok(set_failure_err(
+                code,
+                format!("cannot activate the requested render backend: {error:#}"),
             ));
         }
         state.scratch_dir = PathBuf::from(scratch_dir);

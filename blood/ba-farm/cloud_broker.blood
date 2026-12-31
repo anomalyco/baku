@@ -1121,7 +1121,7 @@ priv fn cb_reg_provider(backend: CBBackend, name: str) -> RegProvider needs { Fa
 pub fn cb_service_new(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   backend: CBBackend) -> CBBroker needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     let _ = h
-    let stage = std.path.join(backend.state_dir, "cloud-forward")
+    let stage = std.path.join(std.path.join(backend.state_dir, "farm"), "cloud-forward")
     try { fos_ensure_private_dir(stage)? } catch { e => fail farm_err(.Io, e.msg) }
     CBBroker { backend: backend.clone(), forward_sock: "", stopping: false }
 }
@@ -1150,9 +1150,24 @@ pub fn cb_pool_estimate(b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<Brok
         fail farm_err(.NotFound, "Home cloud provider '${sel.provider}' has no configured presets")
     }
     let cloud_dir = std.path.join(std.path.join(b.backend.state_dir, "farm"), "cloud")
-    let l = led_open(cloud_dir, sel.provider)?
+    let loaded: Result<Option<LedLedger>, FarmError> = try {
+        Result.Ok(led_load_readonly(cloud_dir.clone(), sel.provider.clone())?)
+    } catch { e => {
+        if e.kind is .NotFound {
+            Result.Ok(Option.None)
+        } else {
+            Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })
+        }
+    } }
+    let lopt = match loaded {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
     let now_unix = fos_wall_secs().to_u64()
-    let sp = led_spend(l, sel.provider, now_unix)
+    let sp = match lopt {
+        .Some(l) => led_spend(l, sel.provider.clone(), now_unix),
+        .None => LedSpend { spent_micro: 0u64, reserved_micro: 0u64, active_hourly_micro: 0u64, active: 0u64 },
+    }
     let first = resolved[0u64]
     let reserve_s = if p.limits.max_lifetime_s > 0u64 { p.limits.max_lifetime_s } else { 3600u64 }
     let est = led_estimate(
@@ -1160,6 +1175,8 @@ pub fn cb_pool_estimate(b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<Brok
             max_instances: p.limits.max_instances,
             max_hourly_micro: p.limits.max_usd_per_hour_micro,
             max_total_micro: p.limits.max_total_usd_micro,
+            idle_shutdown_s: p.limits.idle_shutdown_s,
+            max_lifetime_s: p.limits.max_lifetime_s,
         },
         sp.active_hourly_micro, sp.spent_micro, first.hourly_micro, sel.count, reserve_s, sel.max_usd_micro,
     )?
@@ -1201,17 +1218,33 @@ priv fn cb_permit_locked(mut st: BrokerState, invites: Vec<Id16>, skip_home: boo
   needs { std.sys.Clock, std.sys.Random } {
     if invites.len() == 0u64 || invites.len() > MAX_PEERS { return .None }
     let peers = Vec.new<(Hash32, Id16)>()
+    let doc_opt: Option<Id16> = .None
     for g in st.cloud.grants {
+        let matched = false
         for id in invites {
-            if id16_eq(g.id, id) {
-                if g.peer is .Some(peer) && g.binding_kind == 2u8 {
-                    peers.push((peer, id))
+            if id16_eq(g.id, id) { matched = true }
+        }
+        if matched {
+            let Some(peer) = g.peer else { return .None }
+            if g.binding_kind != 2u8 { return .None }
+            let pidle = false
+            let pi: u64 = 0u64
+            while pi < st.peers.len() {
+                if hash32_eq(st.peers[pi].id, peer) && st.peers[pi].state is .Idle {
+                    pidle = true
                 }
+                pi = pi + 1u64
             }
+            if !pidle { return .None }
+            match doc_opt {
+                .Some(d) => if !id16_eq(d, g.document) { return .None },
+                .None => doc_opt = .Some(g.document),
+            }
+            peers.push((peer, g.id))
         }
     }
     if peers.len() != invites.len() { return .None }
-    let doc = invites[0u64]
+    let Some(doc) = doc_opt else { return .None }
     let scope = st.names.scope
     let perm_opt = bcloud_pool_permit(mut st.cloud, doc, BCloudMembers { document: doc, peers: peers.clone() }, skip_home, cb_FORWARD_TTL, scope, now_ms)
     if perm_opt is .Some(p) { return .Some(hex_encode_16(p.id.raw)) }
@@ -1228,6 +1261,12 @@ pub fn cb_invite_new(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<Bro
 
 priv fn cb_invite_locked(mut st: BrokerState, lifetime_s: u64, now_ms: u64) -> Option<(str,str)>
   needs { std.sys.Clock, std.sys.Random } {
+    if st.home_addr_bytes.len() == 0u64 { return .None }
+    let addr_res: Option<EndpointAddr> = try {
+        Option.Some(decode_endpoint_addr(st.home_addr_bytes.view_of())?)
+    } catch { CodecError { .. } => Option.None }
+    let Some(home_addr) = addr_res else { return .None }
+    if !hash32_eq(home_addr.id, st.trust.id) { return .None }
     let id_raw = try { rand_id16()? } catch { _ => return .None }
     let nonce_raw = try { rand_hash32()? } catch { _ => return .None }
     let id = Id16 { raw: id_raw }
@@ -1235,7 +1274,6 @@ priv fn cb_invite_locked(mut st: BrokerState, lifetime_s: u64, now_ms: u64) -> O
     let issued = fos_wall_secs().to_u64()
     let expires = issued + lifetime_s
     let scope = st.names.scope
-    let home_addr = EndpointAddr { id: st.trust.id, addrs: Vec.new<TransportAddr>() }
     let ticket = try { invite_encode_cloud(st.trust.seed, st.trust.id, id, nonce, scope, issued, expires, expires, home_addr)? } catch { _ => return .None }
     let _g = bcloud_pool_register_invite(mut st.cloud, id, "", ZERO_ID16, issued, lifetime_s, now_ms)
     .Some((hex_encode_16(id.raw), ticket))
@@ -1251,17 +1289,57 @@ pub fn cb_expire_invites(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex
 pub fn cb_report_health(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   invite: Id16, status: str, now_ms: u64) -> () needs { std.sys.Clock } fails { FarmError } {
     let _ = b
-    let _ = now_ms
-    let healthy = status == "healthy"
-    h.with_mutex { mut st => {
+    let hs_opt = HealthStatus.parse(status)
+    let Some(hs) = hs_opt else { return }
+    let bound_peer: Option<Hash32> = h.with_mutex { mut st =>
+        let peer_opt: Option<Hash32> = .None
         let i: u64 = 0u64
         while i < st.cloud.grants.len() {
-            if id16_eq(st.cloud.grants[i].id, invite) && healthy {
-                st.cloud.grants[i].registered = true
+            let g = st.cloud.grants[i].clone()
+            if id16_eq(g.id, invite) {
+                peer_opt = g.peer
+                break
             }
             i = i + 1u64
         }
-    } }
+        if hs.is_dead() {
+            let revoked = bcloud_pool_report_health(mut st.cloud, invite, hs, now_ms)
+            if revoked { peer_opt } else { .None }
+        } else {
+            if hs == .Healthy {
+                let j: u64 = 0u64
+                while j < st.cloud.grants.len() {
+                    if id16_eq(st.cloud.grants[j].id, invite) {
+                        st.cloud.grants[j].registered = true
+                    }
+                    j = j + 1u64
+                }
+            }
+            .None
+        }
+    }
+    match bound_peer {
+        .Some(p) => {
+            let _ = broker_revoke_cloud_peer(h, p, now_ms)
+        },
+        .None => {
+            if !hs.is_dead() {
+                let target: Option<Hash32> = h.with_mutex { st =>
+                    let i: u64 = 0u64
+                    while i < st.cloud.grants.len() {
+                        let g = st.cloud.grants[i].clone()
+                        if id16_eq(g.id, invite) { return g.peer }
+                        i = i + 1u64
+                    }
+                    .None
+                }
+                match target {
+                    .Some(tp) => { let _ = broker_peer_set_health(h, tp, hs, now_ms) },
+                    .None => {},
+                }
+            }
+        },
+    }
 }
 
 pub fn cb_tick(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
@@ -1801,7 +1879,7 @@ priv fn cb_handle_submit_job(mut b: CBBroker, h: view std.sync.Shared<std.sync.M
         fail cb_err(cb_ERR_DISK_FULL, "insufficient disk space on Home to stage forwarded render: need ${total_bytes} bytes, ${avail} available")
     }
     cb_preflight(b, h, header.selection)?
-    let stage = std.path.join(b.backend.state_dir, "cloud-forward")
+    let stage = std.path.join(std.path.join(b.backend.state_dir, "farm"), "cloud-forward")
     let rid = try { rand_hex(16u64)? } catch { e => fail cb_err(cb_ERR_UNAVAILABLE, e.message) }
     let scene_path = std.path.join(stage, "scene-${rid}.bin")
     let spb = std.bytes.of_str(scene_path)
@@ -1822,7 +1900,7 @@ priv fn cb_handle_submit_job(mut b: CBBroker, h: view std.sync.Shared<std.sync.M
     }
     let spec = header.spec.clone()
     if header.ext_bundles.len() > 0u64 {
-        let cache_root = std.path.join(b.backend.state_dir, "cache")
+        let cache_root = std.path.join(std.path.join(b.backend.state_dir, "farm"), "cache")
         let ext_dir = std.path.join(stage, "peer-ext-${rid}")
         let _ = try { fos_ensure_private_dir(ext_dir)? } catch { _ => () }
         for meta in header.ext_bundles {
@@ -1978,10 +2056,19 @@ priv fn cb_handle_submit_job(mut b: CBBroker, h: view std.sync.Shared<std.sync.M
                 if refusal is .Some(r) {
                     if r.detail.len() > 0u64 { diags.push(r.detail.clone()) } else { diags.push(r.reason.clone()) }
                 }
-                let info = CBComplete { mixed_device: other, verified_frames: delivered, diagnostics: diags.clone() }
-                cb_send_response(stream, CBResponse.Complete { info: info })?
-                committed = true
-                break
+                let fin_res: Result<bool, CBBrokerError> = try {
+                    Result.Ok(broker_finish_publication(h, run_id, true)?)
+                } catch { e => Result.Err(cb_farm_to_broker(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })) }
+                let _ = other
+                match fin_res {
+                    .Err(e) => { failed = .Some(e); break },
+                    .Ok(fin_ok) => if !fin_ok {
+                        failed = .Some(cb_err(cb_ERR_RENDER_FAILED, "Home rejected forwarded publication"))
+                        break
+                    },
+                }
+                let _ = diags
+                continue
             },
             .Render { attempt, unit } => {
                 let _ = attempt
@@ -2139,7 +2226,7 @@ priv fn cb_validate_remote_run_header(mut b: CBBroker, h: view std.sync.Shared<s
         fail cb_err(cb_ERR_INVALID_REQUEST, "remote-run bundle is empty")
     }
     cb_preflight(b, h, header.selection)?
-    let stage = std.path.join(b.backend.state_dir, "cloud-forward")
+    let stage = std.path.join(std.path.join(b.backend.state_dir, "farm"), "cloud-forward")
     let rid = try { rand_hex(16u64)? } catch { e => fail cb_err(cb_ERR_UNAVAILABLE, e.message) }
     let path = std.path.join(stage, "remote-run-${rid}.brrb")
     let pb = std.bytes.of_str(path)
@@ -2220,7 +2307,7 @@ priv fn cb_client_connect(ep: u64, home_addr: EndpointAddr, timeout_ms: i64) -> 
     if home_addr.addrs.len() > 16u64 {
         fail farm_err(.Invalid, "invalid paired Home endpoint address: too many routes")
     }
-    let ticket = encode_endpoint_addr(home_addr)
+    let ticket = encode_endpoint_ticket(home_addr)
     let alpns = Vec.new<str>()
     alpns.push(cb_ALPN.clone())
     let conn = try { FarmTransport.connect(ep, ticket, alpns, timeout_ms)? } catch { e => fail tp_err_to_farm(e) }

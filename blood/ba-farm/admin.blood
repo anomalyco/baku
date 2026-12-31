@@ -591,23 +591,40 @@ priv fn admin_worker_identity(env: AdminEnv) -> (Hash32, bool)
     let fp = FarmPaths.new(env.runtime_root, env.state_dir, env.trust_base)
     let dir = trust_role_dir(env.trust_base, .Worker)?
     let admin_path = if dir == env.trust_base { fp.admin_path() } else { fp.role_admin_path("worker") }
-    let connected = try { Option.Some(ipc_connect(admin_path)?) } catch { FarmError { .. } => .None }
-    if connected is .Some(stream) {
-        let req = admin_req(.Who, Vec.new<u8>())
-        let r = admin_call_close(env, stream, req)?
-        if r.tag != admin_TAG_WHO {
-            fail admin_err(.Protocol, "unexpected reply from worker broker", "worker broker", "restart the worker broker")
+    let deadline = fos_now_ms() + 15000u64
+    while fos_now_ms() <= deadline {
+        let connected = try { Option.Some(ipc_connect(admin_path.clone())?) } catch { FarmError { .. } => .None }
+        if connected is .Some(stream) {
+            let req = admin_req(.Who, Vec.new<u8>())
+            let r = admin_call_close(env.clone(), stream, req)?
+            if r.tag != admin_TAG_WHO {
+                fail admin_err(.Protocol, "unexpected reply from worker broker", "worker broker", "restart the worker broker")
+            }
+            let (id_hex, paired) = admin_decode_who(r.body.view_of())?
+            let raw = try { hex_decode_32(id_hex)? } catch { CodecError { message } => { fail admin_err(.Protocol, message, "worker identity", "restart the worker broker") } }
+            return (Hash32 { raw }, paired)
         }
-        let (id_hex, paired) = admin_decode_who(r.body.view_of())?
-        let raw = try { hex_decode_32(id_hex)? } catch { CodecError { message } => { fail admin_err(.Protocol, message, "worker identity", "restart the worker broker") } }
-        return (Hash32 { raw }, paired)
+        let tpaths = admin_trust_paths(env.clone(), dir.clone())
+        let opened: Option<TrustStore> = try {
+            Option.Some(trust_open(dir.clone(), .Worker, tpaths)?)
+        } catch {
+            FarmError { kind, .. } => {
+                if kind is .Conflict && fos_now_ms() < deadline {
+                    fos_sleep_ms(50u64)
+                    Option.None
+                } else {
+                    fail admin_err(.Invalid, "cannot open farm trust store", "worker trust", "check the trust directory permissions and files")
+                }
+            }
+        }
+        if opened is .Some(trust) {
+            let id = trust_id(trust)
+            let paired = trust_is_paired(trust)
+            trust_close(trust)
+            return (id, paired)
+        }
     }
-    let tpaths = admin_trust_paths(env, dir)
-    let trust = try { trust_open(dir, .Worker, tpaths)? } catch { FarmError { .. } => { fail admin_err(.Invalid, "cannot open farm trust store", "worker trust", "check the trust directory permissions and files") } }
-    let id = trust_id(trust)
-    let paired = trust_is_paired(trust)
-    trust_close(trust)
-    (id, paired)
+    fail admin_err(.Invalid, "cannot open farm trust store", "worker trust", "check the trust directory permissions and files")
 }
 
 priv fn admin_decode_who(body: [u8]) -> (str, bool) fails { FarmError } {

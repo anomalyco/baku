@@ -143,6 +143,32 @@ priv fn ipc_proto_err(msg: str) -> FarmError {
     farm_err_at(.Protocol, msg, "farm IPC frame", "Use matching broker and client builds on the same runtime socket.")
 }
 
+priv fn ipc_log(msg: str) needs { FarmOs } {
+    let b = std.bytes.of_str("ba-daemon: ${msg}\n")
+    let n: u64 = 0u64
+    let _ = FarmOs.fd_write(2i32, b, 100i32, mut n)
+}
+
+priv fn ipc_refusal_reason(kind: FarmErrKind) -> str {
+    match kind {
+        .Invalid => "invalid_run",
+        .Cancelled => "cancelled",
+        .Timeout => "timeout",
+        .Unavailable => "worker_unavailable",
+        .Auth | .Revoked => "unauthorized",
+        .DiskFull => "disk_full",
+        .MissingExt => "missing_extension",
+        .Closed => "broker_closed",
+        .OverBudget => "over_budget",
+        .NotFound => "not_found",
+        .Conflict => "conflict",
+        .Corrupt | .Protocol => "protocol_error",
+        .Io => "io_error",
+        .RenderFailed => "render_failed",
+        .Permanent | .Other => "failed",
+    }
+}
+
 priv fn ipc_read_exact_to(fd: i32, mut buf: [u8], timeout_ms: i32) -> () needs { FarmOs } fails { FarmError } {
     let off: u64 = 0u64
     while off < buf.len() {
@@ -157,6 +183,49 @@ priv fn ipc_read_exact_to(fd: i32, mut buf: [u8], timeout_ms: i32) -> () needs {
         }
         off = off + n
     }
+}
+
+priv fn ipc_read_exact_stop(fd: i32, mut buf: [u8],
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>, timeout_ms: i32)
+    -> bool needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let off: u64 = 0u64
+    let deadline = fos_now_ms() + timeout_ms.to_u64()
+    while off < buf.len() {
+        if stop_is_set(stop) {
+            return false
+        }
+        if fos_now_ms() >= deadline {
+            fail farm_err_at(.Timeout, "timed out reading farm IPC frame",
+                "read farm IPC frame", "Reconnect and retry the request.")
+        }
+        let pr = ipc_poll_readable(fd, ipc_POLL_SLICE_MS)
+        if pr == 0i32 {
+            continue
+        }
+        if pr < 0i32 {
+            let e = FosError.from_rc("poll farm IPC socket", pr)
+            fail ipc_farm_err_io("poll farm IPC socket", e)
+        }
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(fd, mut buf[off..], 0i32, mut n)
+        if rc != 0i32 {
+            if rc == FOS_TIMEOUT {
+                continue
+            }
+            if rc == FOS_EOF {
+                fail farm_err_at(.Closed, "farm IPC peer closed the connection mid-message",
+                    "split ${off} bytes read of ${buf.len()}", "Reconnect and retry the request.")
+            }
+            let e = FosError.from_rc("read farm IPC socket", rc)
+            fail ipc_farm_err_io("read farm IPC socket", e)
+        }
+        if n == 0u64 {
+            fail farm_err_at(.Closed, "farm IPC peer closed the connection mid-message",
+                "split ${off} bytes read of ${buf.len()}", "Reconnect and retry the request.")
+        }
+        off = off + n
+    }
+    true
 }
 
 priv fn ipc_read_exact_or_eof(fd: i32, mut buf: [u8], timeout_ms: i32) -> bool needs { FarmOs } fails { FarmError } {
@@ -791,8 +860,25 @@ priv fn ipc_permits_parse(raw: str, scope: Hash32) -> Option<BrokerPermit> needs
         if !ok { return .None }
         i = i + 1u64
     }
-    let decoded = try { hex_decode_32(rest)? } catch { _ => return Option.None }
-    .Some(BrokerPermit { operation: Hash32 { raw: decoded }, skip_home: skip_home, forward: forward, scope: scope })
+    let decoded = try { hex_decode_16(rest)? } catch { _ => return Option.None }
+    let op = [0u8; 32]
+    let k: u64 = 0u64
+    while k < 16u64 {
+        op[k] = decoded[k]
+        op[k + 16u64] = decoded[k]
+        k = k + 1u64
+    }
+    .Some(BrokerPermit { operation: Hash32 { raw: op }, skip_home: skip_home, forward: forward, scope: scope })
+}
+
+priv fn ipc_permit_id_hex(op: Hash32) -> str needs {} {
+    let raw = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        raw[i] = op.raw[i]
+        i = i + 1u64
+    }
+    hex_encode_16(raw)
 }
 
 // ---------------------------------------------------------------------------
@@ -944,7 +1030,7 @@ pub fn ipc_admin_read_request(s: view IpcStream, timeout_ms: i32) -> IpcAdminReq
 }
 
 pub fn ipc_admin_write_reply(s: view IpcStream, resp: IpcAdminResp) -> () needs { FarmOs } fails { FarmError } {
-    if resp.tag > ipc_ADMIN_REPLY_CLOUD_PROVIDERS {
+    if resp.tag < ipc_ADMIN_REPLY_WHO || resp.tag > ipc_ADMIN_REPLY_REJECTED {
         fail farm_err_at(.Protocol, "unknown admin reply tag ${resp.tag}", "encode farm admin reply", "Use one of the packed BFA1 reply tags.")
     }
     if resp.body.len() > ipc_ADMIN_MAX_FRAME {
@@ -1409,6 +1495,10 @@ pub fn ipc_client_next_reply(c: IpcClient, timeout_ms: u64) -> Option<IpcReply>
         ipc_cur_finish(mut cur, body, "decode PUBLISHED_ACK")?
         return .Some(IpcReply.Complete(.None, refu))
     }
+    if tag == ipc_TAG_RENDER_FAILED {
+        let parsed = ipc_parse_render_failed_body(body)?
+        return .Some(IpcReply.Refused(parsed.2))
+    }
     fail farm_err_at(.Protocol, "unexpected farm IPC reply tag ${tag}", "read farm IPC reply", "Use matching broker and client builds.")
 }
 
@@ -1586,17 +1676,17 @@ priv fn ipc_cloud_only_refusal(reason: str, detail: str, hint: str) -> BrokerRef
 priv fn ipc_ineligible_reason(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     roster: Roster, product: Product) -> str {
     let st_reason = ipc_broker_reason(h)
+    let reason = "worker_offline"
     for wk in roster.workers {
         if wk.id == "home" { continue }
         if wk.state == "idle" { return "" }
         if wk.state == "warming" && product == .Sequence && st_reason.len() == 0u64 {
             return ""
         }
-        if wk.state == "offline" || wk.state == "unavailable" { continue }
-        if st_reason == "no_sandbox" { return "no_sandbox" }
-        return "worker_busy"
+        if wk.state == "offline" || wk.state == "unavailable" || wk.state == "reconnecting" { continue }
+        if st_reason == "no_sandbox" { reason = "no_sandbox" } else { reason = "worker_busy" }
     }
-    "worker_offline"
+    reason
 }
 
 priv fn ipc_send_session_check_reply(s: view IpcStream, id: u32, granted: Option<Id16>) -> () needs { FarmOs } fails { FarmError } {
@@ -1626,6 +1716,48 @@ priv fn ipc_handle_session_check(s: view IpcStream, id: u32, body: [u8],
     }
     let gen = trust_names_lookup(names, session)?
     ipc_send_session_check_reply(s, id, gen)?
+}
+
+priv fn ipc_preflight_missing_parse(msg: str) -> Vec<(str, str, str)> {
+    let out = Vec.new<(str, str, str)>()
+    let entry_prefix = "  - extension '"
+    let mid = "' missing for target(s): "
+    let tried_prefix = "      tried: "
+    let cur_id = ""
+    let cur_target = ""
+    let cur_tried = ""
+    let active = false
+    for line in std.text.split(msg.clone(), "\n").view_of() {
+        if std.text.starts_with(line, entry_prefix) {
+            if active {
+                out.push((cur_id.clone(), cur_target.clone(), cur_tried.clone()))
+            }
+            let rest = line[entry_prefix.len()..line.len()].clone()
+            let parts = std.text.split(rest, mid)
+            if parts.len() == 2u64 {
+                cur_id = parts[0].clone()
+                cur_target = parts[1].clone()
+                cur_tried = ""
+                active = true
+            } else {
+                cur_id = ""
+                cur_target = ""
+                cur_tried = ""
+                active = false
+            }
+        } else if active && std.text.starts_with(line, tried_prefix) {
+            let piece = line[tried_prefix.len()..line.len()].clone()
+            if cur_tried.len() == 0u64 {
+                cur_tried = piece.clone()
+            } else {
+                cur_tried = "${cur_tried}\n${piece}"
+            }
+        }
+    }
+    if active {
+        out.push((cur_id.clone(), cur_target.clone(), cur_tried.clone()))
+    }
+    out
 }
 
 priv fn ipc_handle_preflight(s: view IpcStream, id: u32, body: [u8],
@@ -1670,12 +1802,22 @@ priv fn ipc_handle_preflight(s: view IpcStream, id: u32, body: [u8],
     let res: Option<FarmError> = try { let _ = extb_preflight_targets(required, sources, targets)?; .None } catch { FarmError { kind, message, where_at, fix } => .Some(farm_err_at(kind, message, where_at, fix)) }
     match res {
         .Some(e) => {
+            let missing = if e.kind == .MissingExt {
+                ipc_preflight_missing_parse(e.message.clone())
+            } else {
+                Vec.new<(str, str, str)>()
+            }
             let hint = if e.fix.len() > 0u64 { e.fix } else { "Install or provide the required extension bundle, then retry." }
-            let w = BinWriter.with_cap(128u64)
+            let w = BinWriter.with_cap(160u64 + e.message.len())
             w.put_u8(0u8)
             w.put_le_str(e.message)
             w.put_le_str(hint)
-            w.put_u32_le(0u32)
+            w.put_u32_le(missing.len().to_u32())
+            for m in missing {
+                w.put_le_str(m.0)
+                w.put_le_str(m.1)
+                w.put_le_str(m.2)
+            }
             ipc_frame_write(s, ipc_TAG_PREFLIGHT_EXT, id, BinWriter.into_vec(move w))?
         },
         .None => {
@@ -2036,7 +2178,10 @@ priv fn ipc_wait_published(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         let fr_opt = ipc_wait_frame_stop_idle(s, stop, deadline)?
         let frame = match fr_opt {
             .Some(f) => f,
-            .None => return false,
+            .None => {
+                let _ = try { broker_cancel(h, run_id)? } catch { FarmError { .. } => () }
+                return false
+            },
         }
         let tag = frame.tag
         if tag == ipc_TAG_CLIENT_HEARTBEAT {
@@ -2082,13 +2227,56 @@ priv fn ipc_wait_published(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     false
 }
 
+priv fn ipc_renew_local_lease(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    run_id: Id16, attempt: Id16, now_ms: u64) -> bool {
+    h.with_mutex { mut st => {
+        let idx: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < st.runs.len() {
+            if id16_eq(st.runs[i].id, run_id) {
+                idx = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        let .Some(ri) = idx else { return false }
+        let rr = match st.runs.try_remove(ri) {
+            .Some(r) => r,
+            .None => return false,
+        }
+        let renewed = sched_renew(mut rr.scheduler, OWNER_HOME, attempt, now_ms)
+        st.runs.push(rr)
+        renewed
+    } }
+}
+
 priv fn ipc_wait_pixels(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     s: view IpcStream, run_id: Id16, attempt: Id16, unit: Unit,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> IpcPixelOutcome
     needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     let deadline = fos_now_ms() + ipc_IDLE_TIMEOUT_MS
+    let next_renew = fos_now_ms()
     loop {
-        let fr_opt = ipc_wait_frame_stop_idle(s, stop, deadline)?
+        if stop_is_set(stop) {
+            return .Stop
+        }
+        let now = fos_now_ms()
+        if now >= deadline {
+            return .Stop
+        }
+        if now >= next_renew {
+            let _ = ipc_renew_local_lease(h, run_id, attempt, now)
+            next_renew = now + 1000u64
+        }
+        let pr = ipc_poll_readable(s.fd, ipc_POLL_SLICE_MS)
+        if pr == 0i32 {
+            continue
+        }
+        if pr < 0i32 {
+            let e = FosError.from_rc("poll farm IPC socket", pr)
+            fail ipc_farm_err_io("poll farm IPC socket", e)
+        }
+        let fr_opt = ipc_frame_read(s, ipc_MAX_FRAME)?
         let frame = match fr_opt {
             .Some(f) => f,
             .None => return .Stop,
@@ -2102,6 +2290,9 @@ priv fn ipc_wait_pixels(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 return .Stop
             }
             deadline = fos_now_ms() + ipc_IDLE_TIMEOUT_MS
+            let now2 = fos_now_ms()
+            let _ = ipc_renew_local_lease(h, run_id, attempt, now2)
+            next_renew = now2 + 1000u64
             continue
         }
         if tag == ipc_TAG_PIXELS {
@@ -2200,6 +2391,7 @@ priv fn ipc_drive_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     let hb_up: u64 = 0u64
     let hb_peer: u64 = 0u64
     let hb_done: u32 = 0u32
+    let rendered_sent = false
     loop {
         if stop_is_set(stop) {
             broker_cancel(h, run_id)?
@@ -2210,17 +2402,54 @@ priv fn ipc_drive_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             let fr = ipc_frame_read(s, ipc_MAX_FRAME)?
             let frame = match fr {
                 .Some(f) => f,
-                .None => return,
+                .None => {
+                    let _ = try { broker_cancel(h, run_id)? } catch { FarmError { .. } => () }
+                    return
+                },
             }
             let keep = ipc_async_client_frame(h, s, id, run_id, frame)?
             if !keep {
+                let _ = try { broker_cancel(h, run_id)? } catch { FarmError { .. } => () }
                 return
             }
         } else if pr < 0i32 {
             let e = FosError.from_rc("poll farm IPC socket", pr)
             fail ipc_farm_err_io("poll farm IPC socket", e)
         }
-        let ev_opt = broker_next_event(h, run_id, 100u64)?
+        let ev_opt: Option<BrokerEvent> = try { broker_next_event(h, run_id, 100u64)? } catch {
+            FarmError { kind, message, where_at, fix } => {
+                ipc_log("farm run event error: ${message} (${where_at})")
+                let run_opt = broker_find_run(h, run_id)
+                let run_info = match run_opt {
+                    .Some(r) => (r.spec.worker.clone() is .Some(_), r.skip_home, r.refusal.clone()),
+                    .None => (false, false, Option<BrokerRefusal>.None),
+                }
+                let direct = run_info.0
+                let skip_home = run_info.1
+                let stored_opt: Option<BrokerRefusal> = run_info.2
+                let stored_info = match stored_opt {
+                    .Some(r) => {
+                        let is_placeholder = r.detail.clone() == "pinned worker is no longer viable"
+                        (true, BrokerRefusal { reason: r.reason, detail: r.detail, hint: r.hint }, is_placeholder)
+                    },
+                    .None => (false, BrokerRefusal { reason: ipc_refusal_reason(kind), detail: message.clone(), hint: fix.clone() }, true),
+                }
+                let stored = stored_info.1
+                let use_stored = stored_info.0 && !stored_info.2 && stored.reason.clone() != "revoked"
+                let refu = if (direct || skip_home) && use_stored {
+                    stored
+                } else {
+                    BrokerRefusal { reason: ipc_refusal_reason(kind), detail: message, hint: fix }
+                }
+                let _ = try { broker_cancel(h, run_id)? } catch { FarmError { .. } => () }
+                if rendered_sent {
+                    let _ = try { ipc_send_outcome_frame(s, ipc_TAG_COMPLETE, id, .None, .Some(refu))? } catch { FarmError { .. } => () }
+                } else {
+                    let _ = try { ipc_send_start_reply(s, id, ipc_make_bs(2u8, .None, refu.reason, refu.detail, refu.hint, 0u64, 0u64))? } catch { FarmError { .. } => () }
+                }
+                return
+            },
+        }
         match ev_opt {
             .None => return,
             .Some(ev) => {
@@ -2261,11 +2490,13 @@ priv fn ipc_drive_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                         hb_done = done
                     },
                     .Rendered { other, refusal } => {
+                        rendered_sent = true
                         ipc_send_outcome_frame(s, ipc_TAG_RENDERED, id, other, refusal)?
                         let ok = ipc_wait_published(h, s, id, run_id, stop)?
                         if !ok {
                             return
                         }
+                        return
                     },
                     .Complete { other, refusal } => {
                         ipc_send_outcome_frame(s, ipc_TAG_COMPLETE, id, other, refusal)?
@@ -2291,7 +2522,15 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll,
         FarmTransport, ba_bridge.Bridge } fails { FarmError } {
-    let req = ipc_decode_start_req(body)?
+    let req_opt: Option<IpcStartReq> = try { Option.Some(ipc_decode_start_req(body)?) } catch {
+        FarmError { kind, message, where_at, fix } => {
+            ipc_log("start request decode failed: ${message} (${where_at})")
+            ipc_send_start_reply(s, id, ipc_make_bs(2u8, .None, ipc_refusal_reason(kind),
+                "invalid farm start request: ${message}", fix, 0u64, 0u64))?
+            return
+        },
+    }
+    let .Some(req) = req_opt else { return }
     if req.scene_len == 0u64 || req.scene_len > MAX_SCENE_BYTES {
         ipc_send_start_reply(s, id, ipc_make_bs(2u8, .None, "invalid_run",
             "scene size ${req.scene_len} is outside the supported range",
@@ -2319,7 +2558,15 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     } else {
         .None
     }
-    let available = broker_available_bytes(h)?
+    let avail_opt: Option<u64> = try { Option.Some(broker_available_bytes(h)?) } catch {
+        FarmError { kind, message, where_at, fix } => {
+            ipc_log("start disk check failed: ${message} (${where_at})")
+            ipc_send_start_reply(s, id, ipc_make_bs(2u8, .None, ipc_refusal_reason(kind),
+                "cannot inspect farm state disk space: ${message}", fix, 0u64, 0u64))?
+            return
+        },
+    }
+    let .Some(available) = avail_opt else { return }
     if req.scene_len > available {
         ipc_send_start_reply(s, id, ipc_make_bs(3u8, .None, "disk_full",
             "insufficient disk space on Home", "Free space in the state directory or choose a smaller scene.",
@@ -2332,11 +2579,21 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             "Retry once the broker upgrade completes.", 0u64, 0u64))?
         return
     }
+    let skip_start = std.text.starts_with(req.permit_raw, "cloud-only:")
+        || std.text.starts_with(req.permit_raw, "cloud-forward:")
+    let start_gen: Option<Id16> = if skip_start { .None } else { req.generation }
     let now_ms = fos_now_ms()
-    let started = try { broker_start_stream(h, req.spec, req.generation, permit, req.waiter,
-        req.scene_label, req.scene_len, false, now_ms)? } catch {
-        FarmError { .. } => { broker_release_upload(h); fail farm_err_at(.Other, "broker admission failed", "start farm run", "Retry the render.") },
+    let started_opt: Option<BrokerStart> = try { Option.Some(broker_start_stream(h, req.spec, start_gen, permit, req.waiter,
+        req.scene_label, req.scene_len, false, now_ms)?) } catch {
+        FarmError { kind, message, where_at, fix } => {
+            ipc_log("broker start admission failed: ${message} (${where_at})")
+            broker_release_upload(h)
+            ipc_send_start_reply(s, id, ipc_make_bs(2u8, .None, ipc_refusal_reason(kind),
+                "broker admission failed: ${message}", fix, 0u64, 0u64))?
+            return
+        },
     }
+    let .Some(started) = started_opt else { return }
     if started.kind != 0u8 {
         broker_release_upload(h)
         ipc_send_start_reply(s, id, started)?
@@ -2349,12 +2606,29 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     }
     let _ = sent
     let stage_dir = std.path.join(root, "remote-run-stage")
-    let made = try { fos_ensure_private_dir(stage_dir)? } catch {
-        FosError { msg, .. } => { broker_release_upload(h); fail ipc_farm_err_io("prepare remote-run stage directory", FosError { code: -1i32, errno: 0i32, msg: msg }) },
+    let made_opt: Option<bool> = try {
+        fos_ensure_private_dir(stage_dir)?
+        Option.Some(true)
+    } catch {
+        FosError { msg, .. } => {
+            ipc_log("prepare stage directory failed: ${msg}")
+            broker_release_upload(h)
+            ipc_send_start_reply(s, id, ipc_make_bs(2u8, .None, "io_error",
+                "cannot prepare remote-run stage directory: ${msg}",
+                "Check farm state directory permissions and free space, then retry.", 0u64, 0u64))?
+            Option.None
+        },
     }
+    let .Some(made) = made_opt else { return }
     let _ = made
-    let path_opt = try { Option.Some(ipc_stage_scene_file(s, stage_dir, req.scene_len, stop)?) } catch {
-        FarmError { .. } => { broker_release_upload(h); .None },
+    let path_opt: Option<str> = try { Option.Some(ipc_stage_scene_file(s, stage_dir, req.scene_len, stop)?) } catch {
+        FarmError { kind, message, where_at, fix } => {
+            ipc_log("scene upload failed: ${message} (${where_at})")
+            broker_release_upload(h)
+            let _ = try { ipc_send_start_reply(s, id, ipc_make_bs(2u8, .None, ipc_refusal_reason(kind),
+                "scene upload failed: ${message}", fix, 0u64, 0u64))? } catch { FarmError { .. } => {} }
+            Option.None
+        },
     }
     let .Some(scene_path) = path_opt else {
         return
@@ -2366,18 +2640,25 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     let .Some(map) = map_opt else {
         ipc_unlink_path(scene_path)
         broker_release_upload(h)
-        fail farm_err_at(.Io, "cannot map staged scene file ${scene_path}", "map staged scene file", "Check free memory and disk space, then retry.")
+        ipc_send_start_reply(s, id, ipc_make_bs(2u8, .None, "io_error",
+            "cannot map staged scene file ${scene_path}",
+            "Check free memory and disk space, then retry.", 0u64, 0u64))?
+        return
     }
-    let start_res = try { broker_start(h, req.spec, req.generation, permit, req.waiter,
-        req.scene_label, map.view_of(), fos_now_ms())? } catch {
-        FarmError { .. } => {
+    let start_res_opt: Option<BrokerStart> = try { Option.Some(broker_start(h, req.spec, start_gen, permit, req.waiter,
+        req.scene_label, map.view_of(), fos_now_ms())?) } catch {
+        FarmError { kind, message, where_at, fix } => {
+            ipc_log("broker run start failed after upload: ${message} (${where_at})")
             ipc_close_map(move map)
             ipc_unlink_path(scene_path)
             broker_release_upload(h)
-            fail farm_err_at(.Other, "broker run start failed after upload", "start farm run", "Retry the render.")
+            ipc_send_start_reply(s, id, ipc_make_bs(2u8, .None, ipc_refusal_reason(kind),
+                "broker run start failed after upload: ${message}", fix, 0u64, 0u64))?
+            return
         },
     }
     ipc_close_map(move map)
+    let .Some(start_res) = start_res_opt else { return }
     ipc_unlink_path(scene_path)
     broker_release_upload(h)
     if start_res.kind != 1u8 || start_res.run_id is .None {
@@ -2389,7 +2670,10 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     if publication {
         let marked = ipc_mark_publication(h, run_id)
         if !marked {
-            fail farm_err_at(.Closed, "run closed before publication tracking started", "start farm run", "Retry the render.")
+            ipc_send_start_reply(s, id, ipc_make_bs(2u8, .None, "run_closed",
+                "run closed before publication tracking started",
+                "Retry the render.", 0u64, 0u64))?
+            return
         }
     }
     ipc_drive_run(h, s, id, run_id, stop)?
@@ -2479,7 +2763,7 @@ priv fn ipc_session_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     }
     if bytes_eq(magic, ipc_BFC1_MAGIC) {
         let rest = Vec.filled<u8>(10u64, 0u8)
-        ipc_read_exact_to(s.fd, mut rest, ipc_INITIAL_MS)?
+        if !ipc_read_exact_stop(s.fd, mut rest, stop, ipc_INITIAL_MS)? { return }
         if rest[0] != ipc_VERSION {
             fail ipc_proto_err("unsupported BFC1 version ${rest[0]}: expected ${ipc_VERSION}")
         }
@@ -2493,7 +2777,7 @@ priv fn ipc_session_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             Vec.new<u8>()
         } else {
             let b = Vec.filled<u8>(len, 0u8)
-            ipc_read_exact_to(s.fd, mut b, ipc_IDLE_MS)?
+            if !ipc_read_exact_stop(s.fd, mut b, stop, ipc_IDLE_MS)? { return }
             b
         }
         let frame = WireFrame { magic: ipc_BFC1_MAGIC, version: ipc_VERSION, tag: tag, id: id, body: body }
@@ -2502,7 +2786,7 @@ priv fn ipc_session_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     }
     if bytes_eq(magic, [0x42u8, 0x46u8, 0x49u8, 0x31u8]) {
         let tail = Vec.filled<u8>(6u64, 0u8)
-        ipc_read_exact_to(s.fd, mut tail, ipc_INITIAL_MS)?
+        if !ipc_read_exact_stop(s.fd, mut tail, stop, ipc_INITIAL_MS)? { return }
         let decoded = ipcb_header_decode(tail.view_of())?
         let tag = decoded.0
         let len = decoded.1
@@ -2513,7 +2797,7 @@ priv fn ipc_session_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             Vec.new<u8>()
         } else {
             let b = Vec.filled<u8>(len.to_u64(), 0u8)
-            ipc_read_exact_to(s.fd, mut b, ipc_IDLE_MS)?
+            if !ipc_read_exact_stop(s.fd, mut b, stop, ipc_IDLE_MS)? { return }
             b
         }
         ipcb_handle_home(h, root, s, tag, body, stop)?
@@ -2532,7 +2816,7 @@ priv fn ipc_session_thread(move arg: IpcSessionArg) -> ()
     defer std.sync.Shared.release_atomic(move st)
     defer { let _ = FarmOs.fd_close(fd) }
     let stream = IpcStream { fd: fd, is_local: true }
-    let _ = try { ipc_session_serve(hh, rt, stream, st)? } catch { _ => () }
+    let _ = try { ipc_session_serve(hh, rt, stream, st)? } catch { FarmError { kind, message, where_at, .. } => { let _ = kind; ipc_log("farm IPC session error: ${message} (${where_at})") } }
 }
 
 pub fn ipc_server_session(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
@@ -2881,7 +3165,7 @@ priv fn ipc_cloud_forward_start(cache: view std.sync.Shared<std.sync.Mutex<CasSt
             "Render a sequence locally or pass a valid cloud-forward permit.")?
         return
     }
-    let sel_opt = ipc_cloud_forward_take(root, hex_encode_32(permit.operation.raw))?
+    let sel_opt = ipc_cloud_forward_take(root, ipc_permit_id_hex(permit.operation))?
     let .Some(selection) = sel_opt else {
         ipc_send_start_refused(s, id, "invalid_permit",
             "cloud-forward permit is missing, expired, or already consumed",
@@ -3137,7 +3421,7 @@ priv fn ipc_cloud_serve(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
     }
     if bytes_eq(magic, ipc_BFC1_MAGIC) {
         let rest = Vec.filled<u8>(10u64, 0u8)
-        ipc_read_exact_to(s.fd, mut rest, ipc_INITIAL_MS)?
+        if !ipc_read_exact_stop(s.fd, mut rest, stop, ipc_INITIAL_MS)? { return }
         if rest[0] != ipc_VERSION {
             fail ipc_proto_err("unsupported BFC1 version ${rest[0]}: expected ${ipc_VERSION}")
         }
@@ -3151,7 +3435,7 @@ priv fn ipc_cloud_serve(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
             Vec.new<u8>()
         } else {
             let b = Vec.filled<u8>(len, 0u8)
-            ipc_read_exact_to(s.fd, mut b, ipc_IDLE_MS)?
+            if !ipc_read_exact_stop(s.fd, mut b, stop, ipc_IDLE_MS)? { return }
             b
         }
         let frame = WireFrame { magic: ipc_BFC1_MAGIC, version: ipc_VERSION, tag: tag, id: id, body: body }
@@ -3160,7 +3444,7 @@ priv fn ipc_cloud_serve(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
     }
     if bytes_eq(magic, [0x42u8, 0x46u8, 0x49u8, 0x31u8]) {
         let tail = Vec.filled<u8>(6u64, 0u8)
-        ipc_read_exact_to(s.fd, mut tail, ipc_INITIAL_MS)?
+        if !ipc_read_exact_stop(s.fd, mut tail, stop, ipc_INITIAL_MS)? { return }
         let decoded = ipcb_header_decode(tail.view_of())?
         let tag = decoded.0
         let len = decoded.1
@@ -3171,7 +3455,7 @@ priv fn ipc_cloud_serve(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
             Vec.new<u8>()
         } else {
             let b = Vec.filled<u8>(len.to_u64(), 0u8)
-            ipc_read_exact_to(s.fd, mut b, ipc_IDLE_MS)?
+            if !ipc_read_exact_stop(s.fd, mut b, stop, ipc_IDLE_MS)? { return }
             b
         }
         ipcb_handle_cloud_forward(cache, mut w, root, s, tag, body, stop)?
@@ -3190,7 +3474,7 @@ priv fn ipc_cloud_thread(move arg: IpcCloudArg) -> ()
     defer std.sync.Shared.release_atomic(move st)
     defer { let _ = FarmOs.fd_close(fd) }
     let stream = IpcStream { fd: fd, is_local: true }
-    let _ = try { ipc_cloud_serve(ca, mut ww, rt, stream, st)? } catch { _ => () }
+    let _ = try { ipc_cloud_serve(ca, mut ww, rt, stream, st)? } catch { FarmError { kind, message, where_at, .. } => { let _ = kind; ipc_log("farm cloud-forward session error: ${message} (${where_at})") } }
 }
 
 pub fn ipc_server_cloud_forward(root: str, listener: IpcListener,

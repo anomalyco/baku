@@ -44,7 +44,7 @@ evaluators = ["baku.probe_ext.eval"]
 const PROBE_PACKAGE_BLOOD: &str = r#"Package {
     name: "probe_ext"
     version: "1.0.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     ffi: Ffi { symbols: ["@indirect", "ba_ext_*", "probe_*"] }
 }
 "#;
@@ -329,7 +329,7 @@ ops = ["baku.probe_ext.op"]
 const OP_PACKAGE_BLOOD: &str = r#"Package {
     name: "probe_ext_op"
     version: "1.0.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     ffi: Ffi { symbols: ["@indirect", "ba_ext_*", "probe_*"] }
 }
 "#;

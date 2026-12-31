@@ -100,7 +100,7 @@ impl CloudPermit {
         let mut out = [0u8; 16];
         for (slot, pair) in out
             .iter_mut()
-            .zip(self.id.as_bytes().chunks_exact(2))
+            .zip(self.id.as_bytes().as_chunks::<2>().0)
         {
             *slot = (hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]);
         }

@@ -25,6 +25,7 @@ const MULTIPLE: u32 = 10;
 pub(super) enum Clock {
     Wall(std::time::Instant),
     #[cfg(test)]
+    #[allow(dead_code)]
     Beats(u32, Duration),
 }
 impl Clock {

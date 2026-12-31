@@ -432,11 +432,52 @@ pub fn http_request_headers(req: HttpRequest) -> Vec<u8> needs {} {
 
 // ---------------- response parsing ----------------
 
+priv fn http_error_body_has_fields(body: [u8]) -> bool {
+    let take = if body.len() > 16384u64 { 16384u64 } else { body.len() }
+    if take == 0u64 { return false }
+    let slice = body[0u64..take]
+    let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(slice, 64u64, true)?) } catch { _ => Option.None }
+    if doc_opt is .None { return false }
+    let doc = doc_opt ?? return false
+    let root = doc.root()
+    if !(doc.kind(root) is .Obj) { return false }
+    let d = doc.obj_get(root, "detail")
+    if d is .Some(dn) { if doc.kind(dn) is .Str { return true } }
+    let m = doc.obj_get(root, "message")
+    if m is .Some(mn) { if doc.kind(mn) is .Str { return true } }
+    let e = doc.obj_get(root, "error")
+    if e is .Some(en) {
+        if doc.kind(en) is .Str { return true }
+        if doc.kind(en) is .Obj {
+            let ed = doc.obj_get(en, "detail")
+            if ed is .Some(x) { if doc.kind(x) is .Str { return true } }
+            let em = doc.obj_get(en, "message")
+            if em is .Some(x) { if doc.kind(x) is .Str { return true } }
+        }
+    }
+    false
+}
+
+priv fn http_response_done(status: u16, headers: Vec<HttpHeader>, body: Vec<u8>) -> HttpResp fails { FarmError } {
+    if status == 429u16 || status == 503u16 {
+        if !http_error_body_has_fields(body.view_of()) {
+            fail http_fail(.Protocol, "provider rejected the request")
+        }
+    }
+    HttpResp { status: status, headers: headers.clone(), body: body.clone() }
+}
+
 pub fn http_response_parse(bytes: [u8]) -> HttpResp fails { FarmError } {
     let head = http_parse_head(bytes)?
     let status = head.0
     let headers = head.1
     let body_start = head.2
+    let allowed_status = (status >= 200u16 && status <= 299u16)
+        || status == 400u16 || status == 403u16 || status == 404u16
+        || status == 409u16 || status == 422u16 || status == 429u16 || status == 503u16
+    if !allowed_status {
+        fail http_fail(.Protocol, "provider rejected the request")
+    }
     let has_te = false
     let te_chunked = false
     let has_cl = false
@@ -487,7 +528,7 @@ pub fn http_response_parse(bytes: [u8]) -> HttpResp fails { FarmError } {
         if has_cl && cl_value != 0u64 {
             fail http_fail(.Protocol, "invalid Content-Length")
         }
-        return HttpResp { status: status, headers: headers, body: body }
+        return http_response_done(status, headers, body)?
     }
     if has_te && te_chunked {
         let raw = bytes[body_start..bytes.len()]
@@ -495,7 +536,7 @@ pub fn http_response_parse(bytes: [u8]) -> HttpResp fails { FarmError } {
         if decoded.len() > http_MAX_RESPONSE {
             fail http_fail(.Protocol, "could not read bounded provider response")
         }
-        return HttpResp { status: status, headers: headers, body: decoded }
+        return http_response_done(status, headers, decoded)?
     }
     if has_cl {
         if cl_value > http_MAX_RESPONSE {
@@ -505,14 +546,14 @@ pub fn http_response_parse(bytes: [u8]) -> HttpResp fails { FarmError } {
             fail http_fail(.Protocol, "incomplete HTTP response body")
         }
         body.push_bytes(bytes[body_start..body_start + cl_value])
-        return HttpResp { status: status, headers: headers, body: body }
+        return http_response_done(status, headers, body)?
     }
     let rest_len = bytes.len() - body_start
     if rest_len > http_MAX_RESPONSE {
         fail http_fail(.Protocol, "could not read bounded provider response")
     }
     body.push_bytes(bytes[body_start..bytes.len()])
-    HttpResp { status: status, headers: headers, body: body }
+    http_response_done(status, headers, body)?
 }
 
 priv fn http_parse_head(bytes: [u8]) -> (u16, Vec<HttpHeader>, u64) fails { FarmError } {
@@ -1048,6 +1089,9 @@ priv fn http_tls_stream_exchange(move s: tls.io.Stream, request: [u8], deadline_
                 }
                 .Ended => {
                     tls.io.Stream.close(move s2)
+                    if rx.len() == 0u64 {
+                        fail http_fail(.Closed, "provider connection failed")
+                    }
                     return std.bytes.Bytes.into_vec(move rx)
                 }
                 .Failed { error } => {
@@ -1176,6 +1220,9 @@ priv fn http_drain_plain(move fd: std.os.Fd, request: [u8], deadline_ms: u64,
                     let _ = http_poll_wait(raw, false, wait_ms, stop)
                 }
                 .Ended => {
+                    if rx.len() == 0u64 {
+                        fail http_fail(.Closed, "provider connection failed")
+                    }
                     break
                 }
                 .Failed { error } => {

@@ -32,6 +32,7 @@ impl Local {
     /// # Safety
     /// All requirements of `ba_commands::external::with_surface` apply to
     /// the worker scene. Output must be private scratch until success.
+    #[allow(dead_code)]
     pub unsafe fn execute_external(
         &mut self,
         task: Task,

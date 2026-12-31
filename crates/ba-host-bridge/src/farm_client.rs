@@ -169,17 +169,18 @@ impl IoFail {
 
     fn from_io(context: &str, error: io::Error) -> Self {
         use io::ErrorKind;
-        let disconnected = matches!(
-            error.kind(),
-            ErrorKind::UnexpectedEof
-                | ErrorKind::ConnectionReset
-                | ErrorKind::BrokenPipe
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::ConnectionRefused
-                | ErrorKind::NotFound
-                | ErrorKind::TimedOut
-                | ErrorKind::ConnectionTimedOut
-        );
+        let disconnected = error.raw_os_error() == Some(22)
+            || matches!(
+                error.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::NotConnected
+                    | ErrorKind::NotFound
+                    | ErrorKind::TimedOut
+            );
         Self {
             message: format!("{context}: {error}"),
             disconnected,
@@ -1207,7 +1208,7 @@ impl BloodFarmClient {
             None
         };
         let generation: Option<[u8; 16]> = if let Some(permit) = permit.as_ref() {
-            if permit.is_forward() {
+            if permit.is_forward() || permit.skip_home() {
                 None
             } else {
                 match session_check_socket(&self.session_socket(), &self.scope, &self.session) {
@@ -1348,10 +1349,7 @@ impl BloodFarmClient {
                 }
                 return Err(refused(Value::Object(obj)));
             }
-            StartReply::DiskFull {
-                required,
-                available,
-            } => {
+            StartReply::DiskFull(required, available) => {
                 return Err(CommandError::new(
                     ErrorCode::InvalidState,
                     format!(
@@ -1369,13 +1367,13 @@ impl BloodFarmClient {
         }
         stream
             .set_read_timeout(Some(IDLE_TIMEOUT))
-            .map_err(|e| failed(format!("setting broker timeout: {e}")))?;
+            .map_err(|e| broker_failed(&IoFail::from_io("setting farm broker read timeout", e)))?;
         stream
             .set_write_timeout(Some(IDLE_TIMEOUT))
-            .map_err(|e| failed(format!("setting broker timeout: {e}")))?;
+            .map_err(|e| broker_failed(&IoFail::from_io("setting farm broker write timeout", e)))?;
         let interrupt = stream
             .try_clone()
-            .map_err(|e| failed(format!("cloning farm broker socket: {e}")))?;
+            .map_err(|e| broker_failed(&IoFail::from_io("cloning farm broker socket", e)))?;
         let cancel = jobs::cancel_check();
         let (guard, signal) = mpsc::channel::<()>();
         let pump = thread::spawn(move || {
@@ -1428,10 +1426,7 @@ impl BloodFarmClient {
                             }
                             return Err(refused(Value::Object(obj)));
                         }
-                        StartReply::DiskFull {
-                            required,
-                            available,
-                        } => {
+                        StartReply::DiskFull(required, available) => {
                             return Err(CommandError::new(
                                 ErrorCode::InvalidState,
                                 format!(
@@ -1470,7 +1465,9 @@ impl BloodFarmClient {
                         let started_us = timestamp_us();
                         let mut beat_sock = stream
                             .try_clone()
-                            .map_err(|e| failed(format!("cloning farm broker socket: {e}")))?;
+                            .map_err(|e| {
+                                broker_failed(&IoFail::from_io("cloning farm broker socket", e))
+                            })?;
                         let (stop_tx, stop_rx) = mpsc::channel::<()>();
                         let beat_thread = thread::spawn(move || {
                             while let Err(mpsc::RecvTimeoutError::Timeout) =
@@ -1508,7 +1505,7 @@ impl BloodFarmClient {
                                 return Err(error);
                             }
                         };
-                        let frame = (|| -> Result<Vec<u8>, String> {
+                        let frame = {
                             let mut w = Writer::new();
                             w.u64(started_us);
                             w.u64(timestamp_us());
@@ -1516,9 +1513,9 @@ impl BloodFarmClient {
                             write_unit(&mut w, unit);
                             w.u64(data.len() as u64);
                             w.u64(start_time.elapsed().as_millis() as u64);
-                            Ok(w.0)
-                        })().map_err(failed)?;
-                        write_bfc1(&mut stream, TAG_PIXELS, &frame).map_err(failed)?;
+                            w.0
+                        };
+                        write_bfc1(&mut stream, TAG_PIXELS, &frame).map_err(broker_failed_owned)?;
                         stream
                             .write_all(&data)
                             .map_err(|e| broker_failed(&IoFail::from_io("writing local pixels", e)))?;
@@ -1567,9 +1564,9 @@ impl BloodFarmClient {
                     let _ = sent;
                     return Err(publication_failed("publication aborted"));
                 }
-                sent.map_err(publication_failed)?;
+                sent.map_err(broker_failed_owned)?;
                 match read_reply_with_liveness(&mut socket, IDLE_TIMEOUT)
-                    .map_err(publication_failed)?
+                    .map_err(broker_failed_owned)?
                 {
                     (TAG_PUBLISHED_ACK, body) => {
                         decode_published_ack(&body).map_err(publication_failed)
@@ -1614,7 +1611,7 @@ impl BloodFarmClient {
         } else {
             self.session_socket()
         };
-        let generation = if is_forward {
+        let generation = if is_forward || permit.is_some_and(CloudPermit::skip_home) {
             None
         } else {
             let result = session_check_conn(&socket, &self.scope, &self.session);
@@ -1658,10 +1655,10 @@ impl BloodFarmClient {
         })?;
         stream
             .set_read_timeout(Some(IDLE_TIMEOUT))
-            .map_err(|e| failed(format!("setting broker timeout: {e}")))?;
+            .map_err(|e| broker_failed(&IoFail::from_io("setting farm broker read timeout", e)))?;
         stream
             .set_write_timeout(Some(IDLE_TIMEOUT))
-            .map_err(|e| failed(format!("setting broker timeout: {e}")))?;
+            .map_err(|e| broker_failed(&IoFail::from_io("setting farm broker write timeout", e)))?;
         Ok((stream, generation))
     }
 
@@ -1704,7 +1701,9 @@ impl BloodFarmClient {
             Ok(w.0)
         })()
         .map_err(|e| CommandError::new(ErrorCode::InternalError, e))?;
-        write_ipc_frame(&mut stream, IPC_TAG_REMOTE_RUN, &body).map_err(bfi_failed)?;
+        write_ipc_frame(&mut stream, IPC_TAG_REMOTE_RUN, &body).map_err(|e| {
+            broker_failed(&IoFail::from_io("writing BFI1 remote-run frame", e))
+        })?;
         let (tag, reply) = bfi_read_frame_with_liveness(&mut stream).map_err(bfi_failed)?;
         match tag {
             IPC_TAG_UPLOAD_READY => {}
@@ -1717,24 +1716,29 @@ impl BloodFarmClient {
             let mut file = fs::File::open(bundle_path).map_err(|e| {
                 CommandError::new(ErrorCode::InternalError, format!("open input bundle: {e}"))
             })?;
-            let copied = io::copy(&mut file, &mut stream).map_err(bfi_failed)?;
+            let copied = io::copy(&mut file, &mut stream)
+                .map_err(|e| broker_failed(&IoFail::from_io("uploading BFI1 bundle", e)))?;
             if copied != bundle_len {
                 return Err(failed(format!(
                     "input bundle changed size during upload: expected {bundle_len}, copied {copied}"
                 )));
             }
-            stream.flush().map_err(bfi_failed)?;
+            stream
+                .flush()
+                .map_err(|e| broker_failed(&IoFail::from_io("flushing BFI1 upload", e)))?;
         }
         let (tag, reply) = bfi_read_frame_with_liveness(&mut stream).map_err(bfi_failed)?;
         match tag {
             IPC_TAG_REMOTE_RUN_DONE => {
                 let mut r = Reader::new(&reply);
-                let len = usize::try_from(r.u64().map_err(bfi_failed)?).map_err(|_| {
+                let len = usize::try_from(r.u64().map_err(failed)?).map_err(|_| {
                     CommandError::new(ErrorCode::InternalError, "remote-run result length overflow")
                 })?;
                 let mut raw = vec![0u8; len];
                 if len > 0 {
-                    stream.read_exact(&mut raw).map_err(bfi_failed)?;
+                    stream
+                        .read_exact(&mut raw)
+                        .map_err(|e| broker_failed(&IoFail::from_io("reading BFI1 result", e)))?;
                 }
                 RemoteRunResult::decode_le(&raw)
                     .map_err(|e| CommandError::new(ErrorCode::InternalError, e))
@@ -1789,7 +1793,9 @@ impl BloodFarmClient {
             Ok(w.0)
         })()
         .map_err(|e| CommandError::new(ErrorCode::InternalError, e))?;
-        write_ipc_frame(&mut stream, IPC_TAG_START_REMOTE, &body).map_err(bfi_failed)?;
+        write_ipc_frame(&mut stream, IPC_TAG_START_REMOTE, &body).map_err(|e| {
+            broker_failed(&IoFail::from_io("writing BFI1 pinned frame", e))
+        })?;
         let total = u32::try_from(spec.frames.len()).unwrap_or(0);
         let publication = spec.recipe.product == Product::Sequence;
         let mut delivered = 0u32;
@@ -1803,32 +1809,34 @@ impl BloodFarmClient {
                 IPC_TAG_REFUSED => return Err(decode_bfi_refused(&reply)),
                 IPC_TAG_VERIFIED_FRAME => {
                     let mut r = Reader::new(&reply);
-                    let unit = parse_unit(&mut r).map_err(bfi_failed)?;
-                    let bytes = r.u64().map_err(bfi_failed)?;
-                    let elapsed_ms = r.u64().map_err(bfi_failed)?;
-                    let done = r.u32().map_err(bfi_failed)?;
-                    r.finish().map_err(bfi_failed)?;
+                    let unit = parse_unit(&mut r).map_err(failed)?;
+                    let bytes = r.u64().map_err(failed)?;
+                    let elapsed_ms = r.u64().map_err(failed)?;
+                    let done = r.u32().map_err(failed)?;
+                    r.finish().map_err(failed)?;
                     if done != delivered + 1 || done > total {
                         return Err(failed("out-of-sequence verified frame count"));
                     }
-                    let len = usize::try_from(bytes).map_err(bfi_failed)?;
+                    let len = usize::try_from(bytes).map_err(failed)?;
                     let mut png = vec![0u8; len];
                     if len > 0 {
-                        stream.read_exact(&mut png).map_err(bfi_failed)?;
+                        stream
+                            .read_exact(&mut png)
+                            .map_err(|e| broker_failed(&IoFail::from_io("reading BFI1 frame", e)))?;
                     }
                     lane.verified(unit, &png, elapsed_ms)?;
                     delivered = done;
                 }
                 IPC_TAG_RENDERED if publication && delivered == total => {
                     let mut r = Reader::new(&reply);
-                    let mixed = read_opt_device(&mut r).map_err(bfi_failed)?;
+                    let mixed = read_opt_device(&mut r).map_err(failed)?;
                     let _ = r.finish();
                     rendered = true;
                     break mixed.map_or(Outcome::Complete, Outcome::Mixed);
                 }
                 IPC_TAG_COMPLETE if !publication && delivered == total => {
                     let mut r = Reader::new(&reply);
-                    let mixed = read_opt_device(&mut r).map_err(bfi_failed)?;
+                    let mixed = read_opt_device(&mut r).map_err(failed)?;
                     let _ = r.finish();
                     break mixed.map_or(Outcome::Complete, Outcome::Mixed);
                 }
@@ -1844,9 +1852,11 @@ impl BloodFarmClient {
                     let _ = sent;
                     return Err(publication_failed("publication aborted"));
                 }
-                sent.map_err(publication_failed)?;
-                let (tag, body) = bfi_read_frame_with_liveness(&mut stream)
-                    .map_err(publication_failed)?;
+                sent.map_err(|e| {
+                    broker_failed(&IoFail::from_io("writing BFI1 publication receipt", e))
+                })?;
+                let (tag, body) =
+                    bfi_read_frame_with_liveness(&mut stream).map_err(bfi_failed)?;
                 match tag {
                     IPC_TAG_COMPLETE => Ok(None),
                     IPC_TAG_REFUSED => Err(decode_bfi_refused(&body)),
@@ -1884,7 +1894,9 @@ impl BloodFarmClient {
             Ok(w.0)
         })()
         .map_err(|e| CommandError::new(ErrorCode::InternalError, e))?;
-        write_ipc_frame(&mut stream, IPC_TAG_PULL_SCENE, &body).map_err(bfi_failed)?;
+        write_ipc_frame(&mut stream, IPC_TAG_PULL_SCENE, &body).map_err(|e| {
+            broker_failed(&IoFail::from_io("writing BFI1 pull frame", e))
+        })?;
         if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| {
                 CommandError::new(
@@ -1910,10 +1922,12 @@ impl BloodFarmClient {
                 IPC_TAG_REFUSED => return Err(decode_bfi_refused(&reply)),
                 IPC_TAG_SCENE_CHUNK => {
                     let mut r = Reader::new(&reply);
-                    let mut rem = r.u32().map_err(bfi_failed)? as usize;
+                    let mut rem = r.u32().map_err(failed)? as usize;
                     while rem > 0 {
                         let want = rem.min(buf.len());
-                        stream.read_exact(&mut buf[..want]).map_err(bfi_failed)?;
+                        stream.read_exact(&mut buf[..want]).map_err(|e| {
+                            broker_failed(&IoFail::from_io("reading BFI1 scene chunk", e))
+                        })?;
                         hasher.update(&buf[..want]);
                         out.write_all(&buf[..want]).map_err(|e| {
                             CommandError::new(
@@ -1927,8 +1941,8 @@ impl BloodFarmClient {
                 }
                 IPC_TAG_PULL_DONE => {
                     let mut r = Reader::new(&reply);
-                    let bytes = r.u64().map_err(bfi_failed)?;
-                    let sha = r.array::<32>().map_err(bfi_failed)?;
+                    let bytes = r.u64().map_err(failed)?;
+                    let sha = r.array::<32>().map_err(failed)?;
                     break (bytes, sha);
                 }
                 other => return Err(failed(format!("unexpected BFI1 pull reply tag {other}"))),
@@ -1963,8 +1977,8 @@ impl BloodFarmClient {
     }
 }
 
-fn bfi_failed(error: impl std::fmt::Display) -> CommandError {
-    failed(error)
+fn bfi_failed(error: IoFail) -> CommandError {
+    broker_failed(&error)
 }
 
 fn decode_bfi_refused(body: &[u8]) -> CommandError {
@@ -1977,9 +1991,16 @@ fn decode_bfi_refused(body: &[u8]) -> CommandError {
     let msg = if message.is_empty() {
         format!("farm broker refused ({reason})")
     } else {
-        message
+        message.clone()
     };
-    let err = CommandError::new(ErrorCode::InvalidState, msg);
+    let mut detail = Map::new();
+    detail.insert("reason".into(), Value::String(reason));
+    detail.insert("detail".into(), Value::String(message));
+    if !hint.is_empty() {
+        detail.insert("hint".into(), Value::String(hint.clone()));
+    }
+    let err = CommandError::new(ErrorCode::InvalidState, msg)
+        .with_details(Value::Object(detail));
     if hint.is_empty() {
         err
     } else {

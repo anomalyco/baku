@@ -1214,8 +1214,8 @@ fn cloud_mock_bb_25d_02_corrupt_ledger_blocks_live_create_and_recovers() -> Resu
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-supervisor/src/farm/cloud.rs:496-515 Store::open creates a fresh Ledger with zero spent_micro and new provider_id when ledger-<name>.bin is deleted, with no provider-config binding check (requires BA_TEAR_CLOUD_BIN_DIR)"]
-fn p_bb_25d_02_known_bug_deleted_ledger_refuses_silent_budget_reset() -> Result<()> {
+#[ignore = "cloud-mock"]
+fn cloud_mock_bb_25d_02_deleted_ledger_refuses_silent_budget_reset() -> Result<()> {
     let prop = "P-BB-25d-02";
     let bins = require_cloud_mock(prop);
     let mock = CloudMock::new(Api::Custom, bins.clone())?;

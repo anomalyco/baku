@@ -286,8 +286,7 @@ priv fn cfarm_print_json_writer(w: JsonWriter, pretty: bool) needs { std.sys.Std
 
 priv fn cfarm_jw_raw_field(mut w: JsonWriter, name: str, raw: str) {
     w.key(name)
-    w.out.push(raw)
-    w.after_key = false
+    w.raw_value(raw)
 }
 
 priv fn cfarm_usage_err(message: str) -> FarmError {
@@ -1300,8 +1299,13 @@ priv fn cfarm_remote_summary_w(mut w: JsonWriter, home_hex: str, p: CBProviderSu
         let pr = presets[pri].clone()
         w.key(pr.name)
         w.begin_obj()
+        w.field_str("gpu", pr.name.clone())
         w.field_u64("vram_gb", pr.vram_gb.to_u64())
-        w.field_str("max_usd_per_hour", cfarm_usd_trimmed(pr.hourly_micro))
+        w.field_u64("disk_gb", 0u64)
+        w.field_str("region", "")
+        w.field_str("cloud", "")
+        w.field_str("max_usd_per_hour", reg_format_usd_micro(pr.hourly_micro))
+        w.field_bool("has_volume", false)
         w.end_obj()
         pri = pri + 1u64
     }
@@ -1309,10 +1313,20 @@ priv fn cfarm_remote_summary_w(mut w: JsonWriter, home_hex: str, p: CBProviderSu
     w.key("limits")
     w.begin_obj()
     w.field_u64("max_instances", p.limits.max_instances.to_u64())
-    w.field_str("max_usd_per_hour", cfarm_usd_trimmed(p.limits.max_usd_per_hour_micro))
-    w.field_str("max_total_usd", cfarm_usd_trimmed(p.limits.max_total_usd_micro))
+    w.field_str("max_usd_per_hour", reg_format_usd_micro(p.limits.max_usd_per_hour_micro))
+    w.field_str("max_total_usd", reg_format_usd_micro(p.limits.max_total_usd_micro))
     w.field_u64("idle_shutdown_s", p.limits.idle_shutdown_s)
     w.field_u64("max_lifetime_s", p.limits.max_lifetime_s)
+    w.end_obj()
+    w.key("budget")
+    w.begin_obj()
+    w.field_u64("active_pods", 0u64)
+    w.field_u64("retiring_pods", 0u64)
+    w.field_str("active_usd_per_hour", "0.000000")
+    w.field_str("spent_usd", "0.000000")
+    w.field_str("reserved_usd", "0.000000")
+    w.field_str("remaining_total_usd", reg_format_usd_micro(p.limits.max_total_usd_micro))
+    w.field_str("remaining_usd_per_hour", reg_format_usd_micro(p.limits.max_usd_per_hour_micro))
     w.end_obj()
     w.end_obj()
 }
@@ -1532,24 +1546,27 @@ priv fn cfarm_provider_manage(cenv: CfarmEnv, g: CfarmGlobals, args: Vec<str>) -
         let mut_f = split.0
         let f = mut_f
         let builtin_opt = cfarm_flags_take(mut f, "--builtin")
-        let origin = if builtin_opt is .Some(bn) {
+        let base_bytes = Vec.new<u8>()
+        if builtin_opt is .Some(bn) {
             if bn == "runpod" {
-                "https://api.runpod.io"
+                base_bytes = std.bytes.of_str(reg_BUILTIN_RUNPOD.clone())
             } else if bn == "shadeform" {
-                "https://api.shadeform.ai"
+                base_bytes = std.bytes.of_str(reg_BUILTIN_SHADEFORM.clone())
             } else if bn == "huggingface" {
-                "https://huggingface.co"
+                base_bytes = std.bytes.of_str(reg_BUILTIN_HUGGINGFACE.clone())
             } else {
                 fail farm_err(.Invalid, "unknown built-in provider")
             }
         } else {
             let file = cfarm_flags_need(mut f, "--file")?
             let origin_flag = cfarm_flags_need(mut f, "--origin")?
-            let file_origin = cfarm_provider_file_origin(file)?
+            base_bytes = try { fos_read_file_nofollow(file.clone(), reg_MAX_CONFIG)? } catch {
+                FosError { .. } => fail farm_err(.Invalid, "cannot read provider file '${file}'")
+            }
+            let file_origin = cfarm_provider_bytes_origin(base_bytes.clone())?
             if file_origin != origin_flag {
                 fail farm_err(.Invalid, "provider origin does not match the approved origin")
             }
-            origin_flag
         }
         let api_key_env = cfarm_flags_need(mut f, "--api-key-env")?
         let image = cfarm_flags_need(mut f, "--image")?
@@ -1585,62 +1602,17 @@ priv fn cfarm_provider_manage(cenv: CfarmEnv, g: CfarmGlobals, args: Vec<str>) -
                 fail farm_err(.Invalid, "invalid --funding-project identifier")
             }
         }
-        let max_inst_parsed: u32 = if max_inst_v is .Some(v) {
-            match cfarm_parse_u32_digits(v) {
-                .Some(n) => n,
-                .None => fail farm_err(.Invalid, "invalid digit found in string")
+        let (region_opt, volume_id_opt, volume_mount_opt) = placement
+        let raw = cfarm_build_provider_raw_config(base_bytes, image.clone(), api_key_env.clone(), namespace_v.clone(), funding_cap_s.clone(), max_inst_v, max_hour_v, max_total_v, idle_v, life_v, region_opt, volume_id_opt, volume_mount_opt)?
+        let prov = cfarm_provider_from_raw(name.clone(), raw.clone(), project.clone())?
+        let own_key_opt = cenv.farm_env.get_key(prov.api_key_env.clone())
+        if own_key_opt is .Some(own_key) {
+            if own_key.len() > 0u64 && (std.text.contains(raw.clone(), own_key.clone()) || std.text.contains(project.clone(), own_key.clone())) {
+                fail farm_err(.Invalid, "credential cannot occur in provider metadata")
             }
-        } else {
-            8u32
-        }
-        let idle_parsed: u64 = if idle_v is .Some(v) {
-            cfarm_parse_u64_digits(v) ?? 600u64
-        } else {
-            600u64
-        }
-        let life_parsed: u64 = if life_v is .Some(v) {
-            cfarm_parse_u64_digits(v) ?? 0u64
-        } else {
-            0u64
-        }
-        let limits = RegLimits {
-            max_instances: max_inst_parsed,
-            max_usd_per_hour_micro: if max_hour_v is .Some(v) {
-                reg_parse_usd_micro(v)?
-            } else {
-                20000000u64
-            },
-            max_total_usd_micro: if max_total_v is .Some(v) {
-                reg_parse_usd_micro(v)?
-            } else {
-                50000000u64
-            },
-            idle_shutdown_s: idle_parsed,
-            max_lifetime_s: life_parsed
-        }
-        let funding_micro = if funding_cap_s.len() == 0u64 {
-            0u64
-        } else {
-            reg_parse_usd_micro(funding_cap_s)?
-        }
-        let presets = cfarm_builtin_presets(builtin_opt)
-        let default_presets = cfarm_builtin_defaults(builtin_opt)
-        let kind = cfarm_builtin_kind(builtin_opt)
-        let prov = RegProvider {
-            name: name.clone(),
-            kind: kind,
-            origin: origin.clone(),
-            image: image.clone(),
-            api_key_env: api_key_env.clone(),
-            r#namespace: namespace_v.clone(),
-            presets: presets,
-            default_presets: default_presets,
-            limits: limits,
-            funding_project: project.clone(),
-            funding_cap_usd_micro: funding_micro
         }
         let cfg = reg_load()?
-        reg_provider_add(cfg, prov)?
+        reg_provider_add(mut cfg, prov)?
         w.begin_obj()
         w.field_str("installed", name)
         w.end_obj()
@@ -1674,16 +1646,14 @@ priv fn cfarm_provider_manage(cenv: CfarmEnv, g: CfarmGlobals, args: Vec<str>) -
                 if presets_node is .Some(pn) {
                     w.key("presets")
                     let rendered = JsonDoc.render_compact(doc, pn)
-                    w.out.push(rendered)
-                    w.after_key = false
+                    w.raw_value(rendered)
                 } else {
                     w.field_null("presets")
                 }
                 let dp = JsonDoc.obj_get(doc, cn, "default_presets")
                 if dp is .Some(dn) {
                     w.key("default_presets")
-                    w.out.push(JsonDoc.render_compact(doc, dn))
-                    w.after_key = false
+                    w.raw_value(JsonDoc.render_compact(doc, dn))
                 } else {
                     w.key("default_presets")
                     w.begin_arr()
@@ -1692,8 +1662,7 @@ priv fn cfarm_provider_manage(cenv: CfarmEnv, g: CfarmGlobals, args: Vec<str>) -
                 let lim = JsonDoc.obj_get(doc, cn, "limits")
                 if lim is .Some(ln) {
                     w.key("limits")
-                    w.out.push(JsonDoc.render_compact(doc, ln))
-                    w.after_key = false
+                    w.raw_value(JsonDoc.render_compact(doc, ln))
                 } else {
                     w.field_null("limits")
                 }
@@ -1736,14 +1705,35 @@ priv fn cfarm_provider_manage(cenv: CfarmEnv, g: CfarmGlobals, args: Vec<str>) -
             fail farm_err(.Invalid, "expected provider list, add, show, set-image, preset or rm; see ba farm --help")
         }
         let image = rest[1u64]
+        let cfg = reg_load()?
+        let prov_opt = cfarm_provider_find_name(cfg, name)
+        if prov_opt is .None {
+            fail farm_err(.Invalid, "provider not installed or invalid; see ba farm provider list")
+        }
+        let prov = prov_opt ?? fail farm_err(.Invalid, "provider not installed or invalid; see ba farm provider list")
+        let cred_bad = false
+        let all_keys = cenv.farm_env.cloud_keys.clone()
+        for kv in all_keys {
+            if kv.value.len() > 0u64 && std.text.contains(image.clone(), kv.value.clone()) {
+                cred_bad = true
+                break
+            }
+        }
+        if !cred_bad {
+            let own_opt = cenv.farm_env.get_key(prov.api_key_env.clone())
+            if own_opt is .Some(own) {
+                if own.len() > 0u64 && std.text.contains(image.clone(), own.clone()) {
+                    cred_bad = true
+                }
+            }
+        }
+        if cred_bad {
+            fail farm_err(.Invalid, "credential cannot occur in provider metadata")
+        }
         if !reg_valid_image(image) {
             fail farm_err(.Invalid, cfarm_BAD_IMAGE)
         }
-        let cfg = reg_load()?
-        if cfarm_provider_find_name(cfg, name).is_none() {
-            fail farm_err(.Invalid, "provider not installed or invalid; see ba farm provider list")
-        }
-        reg_provider_set_image(cfg, name, image)?
+        reg_provider_set_image(mut cfg, name, image)?
         w.begin_obj()
         w.field_str("provider", name)
         w.field_str("image", image)
@@ -1758,7 +1748,7 @@ priv fn cfarm_provider_manage(cenv: CfarmEnv, g: CfarmGlobals, args: Vec<str>) -
         if cfarm_provider_find_name(cfg, name).is_none() {
             fail farm_err(.Invalid, "provider not installed; see ba farm provider list")
         }
-        let removed = reg_provider_remove(cfg, name)?
+        let removed = reg_provider_remove(mut cfg, name)?
         if removed == 0u32 {
             fail farm_err(.Invalid, "provider not installed; see ba farm provider list")
         }
@@ -1795,13 +1785,31 @@ priv fn cfarm_provider_manage(cenv: CfarmEnv, g: CfarmGlobals, args: Vec<str>) -
         let split = cfarm_flags_split(flag_args, false, false)?
         let mut_f = split.0
         let f = mut_f
-        let _placement = cfarm_take_placement(mut f)?
+        let placement = cfarm_take_placement(mut f)?
         cfarm_flags_finish(f)?
         let cfg = reg_load()?
         if cfarm_provider_find_name(cfg, name).is_none() {
             fail farm_err(.Invalid, "provider not installed or invalid; see ba farm provider list")
         }
-        reg_provider_set_preset(cfg, name, preset_name, file)?
+        let (region_opt, volume_id_opt, volume_mount_opt) = placement
+        let meta_text = ""
+        if file.len() > 0u64 {
+            let pbytes_opt: Option<Vec<u8>> = try { Option.Some(fos_read_file_nofollow(file.clone(), reg_MAX_CONFIG)?) } catch { FosError { .. } => Option.None }
+            if pbytes_opt is .Some(pb) {
+                let pbv = pbytes_opt ?? Vec.new<u8>()
+                meta_text = std.text.from_utf8_lossy(pbv.view_of())
+            }
+        }
+        if region_opt is .Some(r) { meta_text = "${meta_text} ${r}" }
+        if volume_id_opt is .Some(v) { meta_text = "${meta_text} ${v}" }
+        if volume_mount_opt is .Some(m) { meta_text = "${meta_text} ${m}" }
+        let all_keys = cenv.farm_env.cloud_keys.clone()
+        for kv in all_keys {
+            if kv.value.len() > 0u64 && std.text.contains(meta_text.clone(), kv.value.clone()) {
+                fail farm_err(.Invalid, "credential cannot occur in provider metadata")
+            }
+        }
+        reg_provider_set_preset_with_placement(mut cfg, name, preset_name, file, region_opt, volume_id_opt, volume_mount_opt)?
         w.begin_obj()
         w.field_str("provider", name)
         w.field_str("preset", preset_name)
@@ -1867,18 +1875,18 @@ priv fn cfarm_builtin_defaults(builtin: Option<str>) -> Vec<str> {
     out
 }
 
-priv fn cfarm_provider_file_origin(file: str) -> str needs { std.sys.Fs } fails { FarmError } {
-    let bytes = try {
-        std.sys.Fs.read(file)?
-    } catch {
-        std.sys.IoError { .. } => fail farm_err(.Invalid, "cannot read provider file '${file}'")
+priv fn cfarm_provider_bytes_origin(bytes: Vec<u8>) -> str fails { FarmError } {
+    let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(bytes.view_of(), 64u64, true)?) } catch {
+        CodecError { .. } => Option.None
     }
-    let doc = try {
-        json_parse_strict(bytes, 64u64, true)?
-    } catch {
-        CodecError { .. } => fail farm_err(.Invalid, "invalid provider JSON in '${file}'")
+    if doc_opt is .None {
+        fail farm_err(.Invalid, "invalid provider JSON")
     }
+    let doc = doc_opt ?? fail farm_err(.Invalid, "invalid provider JSON")
     let root = JsonDoc.root(doc)
+    if !(JsonDoc.kind(doc, root) is .Obj) {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
     let node = JsonDoc.pointer(doc, root, "/adapter/origin")
     if node is .Some(n) {
         if JsonDoc.as_str(doc, n) is .Some(v) {
@@ -1886,6 +1894,319 @@ priv fn cfarm_provider_file_origin(file: str) -> str needs { std.sys.Fs } fails 
         }
     }
     fail farm_err(.Invalid, "provider file has no adapter origin")
+}
+
+priv fn cfarm_doc_req_str(doc: JsonDoc, node: u32, key: str) -> str fails { FarmError } {
+    let n_opt = JsonDoc.obj_get(doc, node, key)
+    if n_opt is .None {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let n = n_opt ?? fail farm_err(.Invalid, "invalid provider JSON")
+    let s = JsonDoc.as_str(doc, n)
+    if s is .None {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    s ?? fail farm_err(.Invalid, "invalid provider JSON")
+}
+
+priv fn cfarm_doc_req_u64(doc: JsonDoc, node: u32, key: str) -> u64 fails { FarmError } {
+    let n_opt = JsonDoc.obj_get(doc, node, key)
+    if n_opt is .None {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let n = n_opt ?? fail farm_err(.Invalid, "invalid provider JSON")
+    let v = JsonDoc.as_u64(doc, n)
+    if v is .None {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    v ?? fail farm_err(.Invalid, "invalid provider JSON")
+}
+
+priv fn cfarm_provider_field_nonempty(doc: JsonDoc, root: u32, key: str) -> bool fails { FarmError } {
+    let n_opt = JsonDoc.obj_get(doc, root, key)
+    if n_opt is .None {
+        return false
+    }
+    let n = n_opt ?? return false
+    if JsonDoc.is_null(doc, n) {
+        return false
+    }
+    let s = JsonDoc.as_str(doc, n)
+    if s is .None {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let v = s ?? return false
+    v.len() > 0u64
+}
+
+priv fn cfarm_provider_write_presets(mut w: JsonWriter, doc: JsonDoc, node: u32,
+    region_opt: Option<str>, volume_id_opt: Option<str>, volume_mount_opt: Option<str>) -> () fails { FarmError } {
+    if !(JsonDoc.kind(doc, node) is .Obj) {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let has_region = region_opt.is_some()
+    let region_v = if region_opt is .Some(r) { r.clone() } else { "" }
+    let has_vol = volume_id_opt.is_some()
+    let vol_v = if volume_id_opt is .Some(v) { v.clone() } else { "" }
+    let has_mount = volume_mount_opt.is_some()
+    let mount_v = if volume_mount_opt is .Some(v) { v.clone() } else { "" }
+    w.key("presets")
+    w.begin_obj()
+    let count = JsonDoc.obj_len(doc, node)
+    let pi: u64 = 0u64
+    while pi < count {
+        let k_opt = JsonDoc.obj_key_at(doc, node, pi)
+        let v_opt = JsonDoc.obj_val_at(doc, node, pi)
+        if k_opt is .None || v_opt is .None {
+            fail farm_err(.Invalid, "invalid provider JSON")
+        }
+        let pname = k_opt ?? fail farm_err(.Invalid, "invalid provider JSON")
+        let pnode = v_opt ?? fail farm_err(.Invalid, "invalid provider JSON")
+        if !(JsonDoc.kind(doc, pnode) is .Obj) {
+            fail farm_err(.Invalid, "invalid provider JSON")
+        }
+        w.key(pname)
+        w.begin_obj()
+        let pcount = JsonDoc.obj_len(doc, pnode)
+        let seen_region = false
+        let seen_vol = false
+        let seen_mount = false
+        let j: u64 = 0u64
+        while j < pcount {
+            let pk_opt = JsonDoc.obj_key_at(doc, pnode, j)
+            let pv_opt = JsonDoc.obj_val_at(doc, pnode, j)
+            if pk_opt is .None || pv_opt is .None {
+                fail farm_err(.Invalid, "invalid provider JSON")
+            }
+            let pk = pk_opt ?? fail farm_err(.Invalid, "invalid provider JSON")
+            let pv = pv_opt ?? fail farm_err(.Invalid, "invalid provider JSON")
+            if pk == "region" {
+                seen_region = true
+                if has_region { w.field_str("region", region_v.clone()) } else { w.key("region"); w.raw_value(JsonDoc.render_compact(doc, pv)) }
+            } else if pk == "volume_id" {
+                seen_vol = true
+                if has_vol { w.field_str("volume_id", vol_v.clone()) } else { w.key("volume_id"); w.raw_value(JsonDoc.render_compact(doc, pv)) }
+            } else if pk == "volume_mount" {
+                seen_mount = true
+                if has_mount { w.field_str("volume_mount", mount_v.clone()) } else { w.key("volume_mount"); w.raw_value(JsonDoc.render_compact(doc, pv)) }
+            } else {
+                w.key(pk)
+                w.raw_value(JsonDoc.render_compact(doc, pv))
+            }
+            j = j + 1u64
+        }
+        if has_region && !seen_region { w.field_str("region", region_v.clone()) }
+        if has_vol && !seen_vol { w.field_str("volume_id", vol_v.clone()) }
+        if has_mount && !seen_mount { w.field_str("volume_mount", mount_v.clone()) }
+        w.end_obj()
+        pi = pi + 1u64
+    }
+    w.end_obj()
+}
+
+priv fn cfarm_provider_write_limits(mut w: JsonWriter, doc: JsonDoc, node: u32,
+    max_inst_v: Option<str>, max_hour_v: Option<str>, max_total_v: Option<str>,
+    idle_v: Option<str>, life_v: Option<str>) -> () fails { FarmError } {
+    if !(JsonDoc.kind(doc, node) is .Obj) {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let allowed = ["max_instances", "max_usd_per_hour", "max_total_usd", "idle_shutdown_s", "max_lifetime_s"]
+    if !JsonDoc.obj_check_only_keys(doc, node, allowed) {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let mi: u64 = if max_inst_v is .Some(v) {
+        let p = cfarm_parse_u32_digits(v)
+        match p {
+            .Some(n) => n.to_u64(),
+            .None => fail farm_err(.Invalid, "invalid digit found in string")
+        }
+    } else {
+        cfarm_doc_req_u64(doc, node, "max_instances")?
+    }
+    let hourly_s = if max_hour_v is .Some(v) {
+        v.clone()
+    } else {
+        cfarm_doc_req_str(doc, node, "max_usd_per_hour")?
+    }
+    let total_s = if max_total_v is .Some(v) {
+        v.clone()
+    } else {
+        cfarm_doc_req_str(doc, node, "max_total_usd")?
+    }
+    let idle_u: u64 = if idle_v is .Some(v) {
+        let p = cfarm_parse_u64_digits(v)
+        match p {
+            .Some(n) => n,
+            .None => fail farm_err(.Invalid, "invalid digit found in string")
+        }
+    } else {
+        cfarm_doc_req_u64(doc, node, "idle_shutdown_s")?
+    }
+    let life_u: u64 = if life_v is .Some(v) {
+        let p = cfarm_parse_u64_digits(v)
+        match p {
+            .Some(n) => n,
+            .None => fail farm_err(.Invalid, "invalid digit found in string")
+        }
+    } else {
+        cfarm_doc_req_u64(doc, node, "max_lifetime_s")?
+    }
+    w.key("limits")
+    w.begin_obj()
+    w.field_u64("max_instances", mi)
+    w.field_str("max_usd_per_hour", hourly_s)
+    w.field_str("max_total_usd", total_s)
+    w.field_u64("idle_shutdown_s", idle_u)
+    w.field_u64("max_lifetime_s", life_u)
+    w.end_obj()
+}
+
+priv fn cfarm_build_provider_raw_config(base_bytes: Vec<u8>, image: str, api_key_env: str,
+    namespace_v: str, funding_cap_s: str, max_inst_v: Option<str>, max_hour_v: Option<str>,
+    max_total_v: Option<str>, idle_v: Option<str>, life_v: Option<str>,
+    region_opt: Option<str>, volume_id_opt: Option<str>, volume_mount_opt: Option<str>) -> str fails { FarmError } {
+    let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(base_bytes.view_of(), 64u64, true)?) } catch {
+        CodecError { .. } => Option.None
+    }
+    if doc_opt is .None {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let doc = doc_opt ?? fail farm_err(.Invalid, "invalid provider JSON")
+    let root = JsonDoc.root(doc)
+    if !(JsonDoc.kind(doc, root) is .Obj) {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let top_allowed = ["version", "adapter", "presets", "default_presets", "limits",
+        "namespace", "api_key_env", "image", "funding_cap_usd"]
+    if !JsonDoc.obj_check_only_keys(doc, root, top_allowed) {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let bad_key = cfarm_provider_field_nonempty(doc, root, "api_key_env")?
+    let bad_image = cfarm_provider_field_nonempty(doc, root, "image")?
+    let bad_ns = cfarm_provider_field_nonempty(doc, root, "namespace")?
+    let bad_cap = cfarm_provider_field_nonempty(doc, root, "funding_cap_usd")?
+    if bad_key || bad_image || bad_ns || bad_cap {
+        fail farm_err(.Invalid, "supply account and image settings separately")
+    }
+    let version = cfarm_doc_req_u64(doc, root, "version")?
+    let adapter_node = JsonDoc.obj_get(doc, root, "adapter") ?? fail farm_err(.Invalid, "invalid provider JSON")
+    if !(JsonDoc.kind(doc, adapter_node) is .Obj) {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let presets_node = JsonDoc.obj_get(doc, root, "presets") ?? fail farm_err(.Invalid, "invalid provider JSON")
+    if !(JsonDoc.kind(doc, presets_node) is .Obj) {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let limits_node = JsonDoc.obj_get(doc, root, "limits") ?? fail farm_err(.Invalid, "invalid provider JSON")
+    let dp_opt = JsonDoc.obj_get(doc, root, "default_presets")
+    let w = JsonWriter.new()
+    w.begin_obj()
+    w.field_u64("version", version)
+    w.key("adapter")
+    w.raw_value(JsonDoc.render_compact(doc, adapter_node))
+    cfarm_provider_write_presets(mut w, doc, presets_node, region_opt, volume_id_opt, volume_mount_opt)?
+    if dp_opt is .Some(dpn) {
+        w.key("default_presets")
+        w.raw_value(JsonDoc.render_compact(doc, dpn))
+    }
+    cfarm_provider_write_limits(mut w, doc, limits_node, max_inst_v, max_hour_v, max_total_v, idle_v, life_v)?
+    w.field_str("namespace", namespace_v)
+    w.field_str("api_key_env", api_key_env)
+    w.field_str("image", image)
+    w.field_str("funding_cap_usd", funding_cap_s)
+    w.end_obj()
+    JsonWriter.finish(move w)
+}
+
+priv fn cfarm_provider_from_raw(name: str, raw: str, project: str) -> RegProvider fails { FarmError } {
+    let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(std.bytes.of_str(raw.clone()), 64u64, true)?) } catch {
+        CodecError { .. } => Option.None
+    }
+    if doc_opt is .None {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let doc = doc_opt ?? fail farm_err(.Invalid, "invalid provider JSON")
+    let root = JsonDoc.root(doc)
+    let origin_node = JsonDoc.pointer(doc, root, "/adapter/origin") ?? fail farm_err(.Invalid, "invalid provider JSON")
+    let origin = JsonDoc.as_str(doc, origin_node) ?? fail farm_err(.Invalid, "invalid provider JSON")
+    let image = cfarm_doc_req_str(doc, root, "image")?
+    let api_key_env = cfarm_doc_req_str(doc, root, "api_key_env")?
+    let namespace_v = cfarm_doc_req_str(doc, root, "namespace")?
+    let funding_cap_s = cfarm_doc_req_str(doc, root, "funding_cap_usd")?
+    let presets_node = JsonDoc.obj_get(doc, root, "presets") ?? fail farm_err(.Invalid, "invalid provider JSON")
+    let presets = Vec.new<RegPreset>()
+    let pc = JsonDoc.obj_len(doc, presets_node)
+    let pi: u64 = 0u64
+    while pi < pc {
+        let pname_opt = JsonDoc.obj_key_at(doc, presets_node, pi)
+        let pnode_opt = JsonDoc.obj_val_at(doc, presets_node, pi)
+        if pname_opt is .None || pnode_opt is .None {
+            fail farm_err(.Invalid, "invalid provider JSON")
+        }
+        let pname = pname_opt ?? fail farm_err(.Invalid, "invalid provider JSON")
+        let pnode = pnode_opt ?? fail farm_err(.Invalid, "invalid provider JSON")
+        let vr = cfarm_doc_req_u64(doc, pnode, "vram_gb")?
+        let ps = cfarm_doc_req_str(doc, pnode, "max_usd_per_hour")?
+        let hourly = reg_parse_usd_micro(ps)?
+        presets.push(RegPreset { name: pname, vram_gb: vr.to_u32(), hourly_micro: hourly })
+        pi = pi + 1u64
+    }
+    let default_presets = Vec.new<str>()
+    let dp_opt = JsonDoc.obj_get(doc, root, "default_presets")
+    if dp_opt is .Some(dn) {
+        if !(JsonDoc.kind(doc, dn) is .Arr) {
+            fail farm_err(.Invalid, "invalid provider JSON")
+        }
+        let dc = JsonDoc.arr_len(doc, dn)
+        let di: u64 = 0u64
+        while di < dc {
+            let at = JsonDoc.arr_at(doc, dn, di) ?? fail farm_err(.Invalid, "invalid provider JSON")
+            let s = JsonDoc.as_str(doc, at) ?? fail farm_err(.Invalid, "invalid provider JSON")
+            default_presets.push(s.clone())
+            di = di + 1u64
+        }
+    }
+    let lim = JsonDoc.obj_get(doc, root, "limits") ?? fail farm_err(.Invalid, "invalid provider JSON")
+    let mi_u = cfarm_doc_req_u64(doc, lim, "max_instances")?
+    if mi_u > 4294967295u64 {
+        fail farm_err(.Invalid, "invalid provider JSON")
+    }
+    let hourly_s = cfarm_doc_req_str(doc, lim, "max_usd_per_hour")?
+    let total_s = cfarm_doc_req_str(doc, lim, "max_total_usd")?
+    let idle_u = cfarm_doc_req_u64(doc, lim, "idle_shutdown_s")?
+    let life_u = cfarm_doc_req_u64(doc, lim, "max_lifetime_s")?
+    let hourly_micro = reg_parse_usd_micro(hourly_s)?
+    let total_micro = reg_parse_usd_micro(total_s)?
+    let cap_micro = if funding_cap_s.len() == 0u64 { 0u64 } else { reg_parse_usd_micro(funding_cap_s)? }
+    let kind = if origin == "https://api.runpod.io" {
+        0u8
+    } else if origin == "https://api.shadeform.ai" {
+        1u8
+    } else if origin == "https://huggingface.co" {
+        2u8
+    } else {
+        3u8
+    }
+    RegProvider {
+        name: name.clone(),
+        kind: kind,
+        origin: origin.clone(),
+        image: image.clone(),
+        api_key_env: api_key_env.clone(),
+        r#namespace: namespace_v.clone(),
+        presets: presets,
+        default_presets: default_presets,
+        limits: RegLimits {
+            max_instances: mi_u.to_u32(),
+            max_usd_per_hour_micro: hourly_micro,
+            max_total_usd_micro: total_micro,
+            idle_shutdown_s: idle_u,
+            max_lifetime_s: life_u,
+        },
+        funding_project: project.clone(),
+        funding_cap_usd_micro: cap_micro,
+        raw_config: raw.clone(),
+    }
 }
 
 pub fn cfarm_provider_run(globals: CfarmGlobals, cenv: CfarmEnv, args: Vec<str>) -> i32
@@ -1992,7 +2313,8 @@ pub fn cfarm_up(globals: CfarmGlobals, cenv: CfarmEnv, args: Vec<str>) -> i32
         } else {
             let lease = pool_acquire(ctx, ps, false)?
             let out = JsonWriter.new()
-            cfarm_lease_summary_w(mut out, lease)
+            cfarm_lease_summary_w(mut out, lease.clone())
+            pool_finish_lease(ctx, lease, true)?
             out
         }
     } catch {
@@ -2025,26 +2347,32 @@ priv fn cfarm_control_json(cenv: CfarmEnv, g: CfarmGlobals, verb: str, provider:
     w.key("instances")
     w.begin_arr()
     for inst in pc.instances {
-        w.begin_obj()
-        w.field_str("provider", inst.provider)
-        w.field_str("id", inst.id)
-        w.field_str("invite_id", hex_encode_16(inst.invite_id.raw))
-        w.field_str("state", inst.state)
-        w.field_u64("hourly_micro", inst.hourly_micro)
-        w.field_u64("created_unix", inst.created_unix)
-        w.field_u64("last_seen_unix", inst.last_seen_unix)
-        w.field_str("preset", inst.preset)
-        w.field_str("region", inst.r#region)
-        w.end_obj()
+        led_render_instance_w(mut w, inst)
     }
     w.end_arr()
     w.field_u64("spent_micro", pc.spent_micro)
-    let cfg = try { reg_load()? } catch { FarmError { kind, message, where_at, fix } => fail farm_err(.Invalid, message) }
-    if cfarm_provider_find_name(cfg, provider) is .Some(p) {
-        w.key("limits")
-        cfarm_provider_limits_w(mut w, p.limits)
-    } else {
-        w.field_null("limits")
+    let wrote_limits = false
+    let raw_doc = cfarm_provider_raw_show(cenv, provider.clone())
+    if raw_doc is .Some(doc) {
+        let root = JsonDoc.root(doc)
+        let cfg_node = JsonDoc.obj_get(doc, root, "config")
+        if cfg_node is .Some(cn) {
+            let lim = JsonDoc.obj_get(doc, cn, "limits")
+            if lim is .Some(ln) {
+                w.key("limits")
+                w.raw_value(JsonDoc.render_compact(doc, ln))
+                wrote_limits = true
+            }
+        }
+    }
+    if !wrote_limits {
+        let cfg = try { reg_load()? } catch { FarmError { kind, message, where_at, fix } => fail farm_err(.Invalid, message) }
+        if cfarm_provider_find_name(cfg, provider) is .Some(p) {
+            w.key("limits")
+            cfarm_provider_limits_w(mut w, p.limits)
+        } else {
+            w.field_null("limits")
+        }
     }
     w.end_obj()
     w
@@ -2797,8 +3125,17 @@ priv fn cfarm_render_inner(
     let error_code = cfarm_lp_read(pre_out, off) ?? ""
     off = off + 4u64 + error_code.len()
     let error_message = cfarm_lp_read(pre_out, off) ?? ""
+    off = off + 4u64 + error_message.len()
+    let error_hint = cfarm_lp_read(pre_out, off) ?? ""
+    off = off + 4u64 + error_hint.len()
+    let error_reason = cfarm_lp_read(pre_out, off) ?? ""
     if error_code.len() > 0u64 {
-        return cfarm_print_error(error_code, error_message, "", 0i32, pretty)
+        let base_msg = error_message.clone()
+        if error_reason.len() > 0u64 {
+            let details_json = "{\"reason\": ${cfarm_json_str(error_reason)}}"
+            base_msg = "${error_message} | details: ${details_json}"
+        }
+        return cfarm_print_error(error_code, base_msg, error_hint, 0i32, pretty)
     }
     let eta_warning = ""
     if !has_manual && !effective_cloud_only {
@@ -2821,55 +3158,83 @@ priv fn cfarm_render_inner(
         }
     }
     let lease_opt: Option<PoolLease> = .None
-    let req_id = ""
-    if remote_has {
-        let s = selection.sel.clone()
-        let wire_sel = CloudSelection {
-            provider: s.provider.clone(),
-            preset: s.preset.clone(),
-            count: s.count,
-            image: s.image.clone(),
-            keep_warm_s: s.keep_warm_s,
-            max_usd_micro: s.max_usd_micro,
-            cloud_only: true,
-            r#region: s.r#region.clone(),
-            volume_id: s.volume_id.clone(),
-            volume_mount: s.volume_mount.clone()
-        }
-        let ctx = cfarm_ctx(cenv, g)
-        let ps = PoolSelection { sel: wire_sel, dry_run: false, ext_sources: selection.ext_sources.clone() }
-        let permit = pool_prepare_remote_forward(ctx, ps)?
-        req_id = "cloud-forward:${permit}"
-    } else {
-        let ids = ""
-        if !has_manual {
+    let action_res: Result<i32, FarmError> = try {
+        let req_id = ""
+        if remote_has {
+            let s = selection.sel.clone()
+            let wire_sel = CloudSelection {
+                provider: s.provider.clone(),
+                preset: s.preset.clone(),
+                count: s.count,
+                image: s.image.clone(),
+                keep_warm_s: s.keep_warm_s,
+                max_usd_micro: s.max_usd_micro,
+                cloud_only: true,
+                r#region: s.r#region.clone(),
+                volume_id: s.volume_id.clone(),
+                volume_mount: s.volume_mount.clone()
+            }
             let ctx = cfarm_ctx(cenv, g)
-            let ps = PoolSelection { sel: selection.sel.clone(), dry_run: false, ext_sources: selection.ext_sources.clone() }
-            let lease = pool_acquire(ctx, ps, true)?
-            lease_opt = .Some(lease.clone())
-            ids = cfarm_join(lease.ids, ",")
+            let ps = PoolSelection { sel: wire_sel, dry_run: false, ext_sources: selection.ext_sources.clone() }
+            let permit = pool_prepare_remote_forward(ctx, ps)?
+            req_id = "cloud-forward:${permit}"
         } else {
-            ids = manual_id.clone()
+            let ids = ""
+            if !has_manual {
+                let ctx = cfarm_ctx(cenv, g)
+                let ps = PoolSelection { sel: selection.sel.clone(), dry_run: false, ext_sources: selection.ext_sources.clone() }
+                let lease = pool_acquire(ctx, ps, true)?
+                lease_opt = .Some(lease.clone())
+                ids = cfarm_join(lease.ids, ",")
+            } else {
+                ids = manual_id.clone()
+            }
+            let ctx = cfarm_ctx(cenv, g)
+            let permit = pool_permit(ctx, ids, cloud_only)?
+            if cloud_only {
+                req_id = "cloud-only:${permit}"
+            } else {
+                req_id = "cloud:${permit}"
+            }
         }
-        let ctx = cfarm_ctx(cenv, g)
-        let permit = pool_permit(ctx, ids, cloud_only)?
-        if cloud_only {
-            req_id = "cloud-only:${permit}"
-        } else {
-            req_id = "cloud:${permit}"
-        }
+        let args_items = ba_bridge.encode_bsl(tokens)
+        let payload = Vec.with_capacity<u8>(64u64)
+        payload.push_byte(1u8)
+        cfarm_lp_bytes_push(mut payload, globals_bsl)
+        cfarm_lp_push(mut payload, cmd.clone())
+        cfarm_lp_bytes_push(mut payload, args_items)
+        cfarm_lp_push(mut payload, req_id.clone())
+        let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CLI_CLOUD_RPC, payload)
+        Result.Ok(if rc < 0i32 { 1i32 } else { rc })
+    } catch {
+        e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })
     }
-    let args_items = ba_bridge.encode_bsl(tokens)
-    let payload = Vec.with_capacity<u8>(64u64)
-    payload.push_byte(1u8)
-    cfarm_lp_bytes_push(mut payload, globals_bsl)
-    cfarm_lp_push(mut payload, cmd.clone())
-    cfarm_lp_bytes_push(mut payload, args_items)
-    cfarm_lp_push(mut payload, req_id.clone())
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CLI_CLOUD_RPC, payload)
+    let finish_res: Result<(), FarmError> = try {
+        match lease_opt {
+            .Some(l) => {
+                let fctx = cfarm_ctx(cenv, g)
+                pool_finish_lease(fctx, l, true)?
+            },
+            .None => {},
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })
+    }
     let _ = eta_warning
-    let _ = lease_opt
-    if rc < 0i32 { 1i32 } else { rc }
+    match action_res {
+        .Ok(rc) => match finish_res {
+            .Ok(()) => rc,
+            .Err(e) => fail e,
+        },
+        .Err(e) => {
+            match finish_res {
+                .Ok(()) => {},
+                .Err(fe) => { std.sys.Stdio.eprintln("warning: cloud cleanup failed: ${fe.message}") },
+            }
+            fail e
+        },
+    }
 }
 
 pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str>) -> i32
@@ -2992,7 +3357,13 @@ pub fn cfarm_split_run_flags(args: Vec<str>, allow_default_count: bool)
     let manual = cfarm_flags_take(mut f, "--invite")
     if manual.is_some() {
         cfarm_flags_finish(f)?
-        return (.None, rest)
+        let manual_sel = CfarmSelection {
+            sel: CloudSelection { provider: "", preset: "", count: 0u32, image: .None, keep_warm_s: .None, max_usd_micro: .None, cloud_only: cloud_only, r#region: .None, volume_id: .None, volume_mount: .None },
+            dry_run: false,
+            ext_sources: Vec.new<ExtSource>(),
+            force_cloud: _force.is_some()
+        }
+        return (.Some(manual_sel), rest)
     }
     if !cfarm_flags_contains(f, "--provider") {
         if cloud_only {
@@ -3047,6 +3418,60 @@ priv fn cfarm_run_flag_value(args: Vec<str>, name: str) -> Option<str> {
         i = i + 1u64
     }
     .None
+}
+
+priv fn cfarm_run_cloud_value_flag(name: str) -> bool {
+    name == "--provider" || name == "--preset" || name == "--count" || name == "--keep-warm"
+        || name == "--max-usd" || name == "--invite" || name == "--cloud-image"
+        || name == "--cloud-region" || name == "--region" || name == "--cloud-volume"
+        || name == "--volume-id" || name == "--volume-mount"
+}
+
+priv fn cfarm_run_cloud_bool_flag(name: str) -> bool {
+    name == "--dry-run" || name == "--force-cloud"
+}
+
+priv fn cfarm_run_rewrite_args(args: Vec<str>, invite_ids: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("--invite".clone())
+    out.push(invite_ids.clone())
+    let i: u64 = 0u64
+    let done = false
+    while i < args.len() && !done {
+        let a = args[i]
+        if a == "--" {
+            out.push(a.clone())
+            let j: u64 = i + 1u64
+            while j < args.len() {
+                out.push(args[j].clone())
+                j = j + 1u64
+            }
+            done = true
+            continue
+        }
+        let split = cfarm_split_once_byte(a, 61u8)
+        let name = if split is .Some(pair) { pair.0.clone() } else { a.clone() }
+        if name == "--cloud-only" {
+            out.push(a.clone())
+            i = i + 1u64
+            continue
+        }
+        if cfarm_run_cloud_bool_flag(name) {
+            i = i + 1u64
+            continue
+        }
+        if cfarm_run_cloud_value_flag(name) {
+            if split is .Some(_) {
+                i = i + 1u64
+            } else {
+                i = i + 2u64
+            }
+            continue
+        }
+        out.push(a.clone())
+        i = i + 1u64
+    }
+    out
 }
 
 priv fn cfarm_script_inner(env: FarmEnv, globals_bsl: [u8], g: CfarmGlobals, args: Vec<str>) -> i32
@@ -3118,7 +3543,107 @@ priv fn cfarm_script_inner(env: FarmEnv, globals_bsl: [u8], g: CfarmGlobals, arg
     }
     let wants_remote = cloud_only || remote_flag || remote_worker
     if wants_remote {
-        return cfarm_remote_run_cmd(globals_bsl, args)
+        let manual_invite = cfarm_run_flag_value(args.clone(), "--invite").is_some()
+        if manual_invite {
+            return cfarm_remote_run_cmd(globals_bsl, args)
+        }
+        if !cfarm_provider_installed(cenv, sel.sel.provider.clone()) {
+            return cfarm_remote_run_cmd(globals_bsl, args)
+        }
+        let explicit_session = g.has_session
+        let wants_render = cfarm_run_flag_value(args.clone(), "--out_dir").is_some()
+            || cfarm_run_flag_value(args.clone(), "--render").is_some()
+            || cfarm_run_flag_value(args.clone(), "--frames").is_some()
+            || cfarm_run_flag_value(args.clone(), "--frame_start").is_some()
+            || cfarm_run_flag_value(args.clone(), "--frame_end").is_some()
+            || cfarm_run_flag_value(args.clone(), "--frame-start").is_some()
+            || cfarm_run_flag_value(args.clone(), "--frame-end").is_some()
+        let total_count = sel.sel.count
+        let initial_count = total_count
+        let extra_count: u32 = 0u32
+        if cloud_only && wants_render && total_count > 1u32 {
+            initial_count = 1u32
+            extra_count = total_count - 1u32
+        }
+        let retire_on_drop = wants_render || !explicit_session
+        let solver_opt: Option<PoolLease> = .None
+        let extra_opt: Option<PoolLease> = .None
+        let action_res: Result<i32, FarmError> = try {
+            let initial_sel = sel.sel.clone()
+            initial_sel.count = initial_count
+            let ps_init = PoolSelection { sel: initial_sel, dry_run: false, ext_sources: sel.ext_sources.clone() }
+            let ctx = cfarm_ctx(cenv, g)
+            let solver = pool_acquire(ctx, ps_init, retire_on_drop)?
+            solver_opt = .Some(solver.clone())
+            let mut_ids = cfarm_join(solver.ids.clone(), ",")
+            let existing = solver.ids.len()
+            if extra_count > 0u32 {
+                let extra_sel = sel.sel.clone()
+                extra_sel.count = extra_count
+                let ps_extra = PoolSelection { sel: extra_sel, dry_run: false, ext_sources: sel.ext_sources.clone() }
+                let extra_res: Result<PoolLease, FarmError> = try {
+                    let ctx2 = cfarm_ctx(cenv, g)
+                    Result.Ok(pool_acquire_partial(ctx2, ps_extra, extra_count, Vec.new<Id16>())?)
+                } catch {
+                    e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })
+                }
+                match extra_res {
+                    .Ok(extra_lease) => {
+                        let gained = extra_lease.ids.len()
+                        extra_opt = .Some(extra_lease.clone())
+                        if gained > 0u64 {
+                            let extra_ids = cfarm_join(extra_lease.ids.clone(), ",")
+                            mut_ids = "${mut_ids},${extra_ids}"
+                            if gained < extra_count.to_u64() {
+                                std.sys.Stdio.eprintln("warning: cloud scale-out added ${gained}/${extra_count.to_u64()} extra worker(s); rendering on ${existing + gained} worker(s)")
+                            }
+                        } else {
+                            std.sys.Stdio.eprintln("warning: cloud scale-out added 0/${extra_count.to_u64()} extra worker(s); continuing render on ${existing} ready worker(s)")
+                        }
+                    },
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("warning: cloud scale-out failed for ${extra_count.to_u64()} extra worker(s) (${err.message}); continuing render on ${existing} ready worker(s)")
+                    },
+                }
+            }
+            let rewritten = cfarm_run_rewrite_args(args.clone(), mut_ids)
+            let rc = cfarm_remote_run_cmd(globals_bsl, rewritten)
+            Result.Ok(rc)
+        } catch {
+            e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })
+        }
+        let finish_res: Result<(), FarmError> = try {
+            match solver_opt {
+                .Some(l) => {
+                    let ctx3 = cfarm_ctx(cenv, g)
+                    pool_finish_lease(ctx3, l, true)?
+                },
+                .None => {},
+            }
+            match extra_opt {
+                .Some(l) => {
+                    let ctx4 = cfarm_ctx(cenv, g)
+                    pool_finish_lease(ctx4, l, true)?
+                },
+                .None => {},
+            }
+            Result.Ok(())
+        } catch {
+            e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix })
+        }
+        match action_res {
+            .Ok(rc) => match finish_res {
+                .Ok(()) => return rc,
+                .Err(e) => fail e,
+            },
+            .Err(e) => {
+                match finish_res {
+                    .Ok(()) => {},
+                    .Err(fe) => { std.sys.Stdio.eprintln("warning: cloud cleanup failed: ${fe.message}") },
+                }
+                fail e
+            },
+        }
     }
     cfarm_print_error("VALIDATION_ERROR", "pass --cloud-only (or --remote-run) to compile and bake on a cloud pod, or run `ba run` locally into --session S and then `ba --session S render.sequence --provider ...` for mixed Home+cloud rendering", "", 0i32, pretty)
 }

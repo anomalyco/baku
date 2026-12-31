@@ -1363,18 +1363,15 @@ priv fn reg_build_new_config(kind: u8, p: RegProvider) -> RegProvider fails { Fa
     w.begin_obj()
     w.field_u64("version", 1u64)
     w.key("adapter")
-    w.out.push(JsonDoc.render_compact(doc, adapter_node))
-    w.after_key = false
+    w.raw_value(JsonDoc.render_compact(doc, adapter_node))
     let presets_node = doc.obj_get(root, "presets") ?? fail reg_fail(.Invalid, "invalid built-in provider")
     w.key("presets")
-    w.out.push(JsonDoc.render_compact(doc, presets_node))
-    w.after_key = false
+    w.raw_value(JsonDoc.render_compact(doc, presets_node))
     let dp_node = doc.obj_get(root, "default_presets")
     match dp_node {
         .Some(dn) => {
             w.key("default_presets")
-            w.out.push(JsonDoc.render_compact(doc, dn))
-            w.after_key = false
+            w.raw_value(JsonDoc.render_compact(doc, dn))
         }
         .None => {
             if p.default_presets.len() > 0u64 {
@@ -1454,8 +1451,18 @@ priv fn reg_ledger_active(name: str, entries: Vec<Vec<u8>>) -> bool needs { Farm
     }
 }
 
+priv fn reg_check_no_credential(raw: str, project: str, api_key_env: str,
+    entries: Vec<Vec<u8>>) -> () fails { FarmError } {
+    let key_val = reg_env_lookup(entries, api_key_env)
+    if key_val is .Some(kv) {
+        if kv.len() > 0u64 && (raw.contains(kv.clone()) || project.contains(kv.clone())) {
+            fail reg_fail(.Invalid, "credential cannot occur in provider metadata")
+        }
+    }
+}
+
 pub fn reg_provider_add(mut cfg: RegConfig, p: RegProvider) -> ()
-    needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
     if !reg_valid_name(p.name.clone()) {
         fail reg_fail(.Invalid, "use a lowercase provider name with letters, numbers and hyphens")
     }
@@ -1487,16 +1494,25 @@ pub fn reg_provider_add(mut cfg: RegConfig, p: RegProvider) -> ()
     }
     let lock_fd = reg_acquire_lock(dir.clone())?
     defer { let _ = fos_unlock_close(lock_fd) }
-    let canonical = reg_build_new_config(p.kind, p.clone())?
+    let canonical = if p.raw_config.len() > 0u64 {
+        let rparsed: Result<JsonDoc, CodecError> = try {
+            .Ok(json_parse_strict(std.bytes.of_str(p.raw_config.clone()), 64u64, true)?)
+        } catch {
+            e => .Err(e)
+        }
+        let rdoc = match rparsed {
+            .Ok(d) => d,
+            .Err(e) => fail reg_fail(.Invalid, e.message),
+        }
+        reg_validate_config_doc(rdoc, rdoc.root(), p.name.clone(), p.funding_project.clone())?
+    } else {
+        reg_build_new_config(p.kind, p.clone())?
+    }
     if canonical.image.len() == 0u64 {
         fail reg_fail(.Invalid, reg_BAD_IMAGE)
     }
-    let key_val = reg_env_lookup(entries.clone(), canonical.api_key_env.clone())
-    if key_val is .Some(kv) {
-        if kv.len() > 0u64 && (canonical.raw_config.contains(kv.clone()) || p.funding_project.contains(kv.clone())) {
-            fail reg_fail(.Invalid, "credential cannot occur in provider metadata")
-        }
-    }
+    reg_check_no_credential(canonical.raw_config.clone(), p.funding_project.clone(),
+        canonical.api_key_env.clone(), entries.clone())?
     // Existing origin check when the provider has active ledger rows.
     let existing_origin: Option<str> = if target_st is .Some(_) {
         let old_res: Result<str, FarmError> = try {
@@ -1518,13 +1534,30 @@ pub fn reg_provider_add(mut cfg: RegConfig, p: RegProvider) -> ()
     } else {
         .None
     }
-    match existing_origin {
-        .Some(old) => {
-            if old != canonical.origin && reg_ledger_active(p.name.clone(), entries.clone()) {
-                fail reg_fail(.Conflict, "provider has active instances; run ba farm down first")
-            }
+    // Match registry.rs ordering: validate config and credentials first, then
+    // open/save the ledger (creating it only for a valid provider), then write
+    // the provider file.
+    let state = reg_state_dir_from_entries(entries.clone())
+    let cloud_dir = std.path.join(std.path.join(state, "farm"), "cloud")
+    let lstore = led_open(cloud_dir, p.name.clone())?
+    if lstore.ledger.instances.len() > 0u64 {
+        let active_origin_ok = false
+        match existing_origin {
+            .Some(old) => {
+                if old == canonical.origin { active_origin_ok = true }
+            },
+            .None => {},
         }
-        .None => {}
+        if !active_origin_ok {
+            led_close(move lstore)
+            fail reg_fail(.Conflict, "provider has active instances; run ba farm down first")
+        }
+    }
+    let save_res: Result<(), FarmError> = try { led_save(mut lstore)?; Result.Ok(()) } catch { e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix }) }
+    led_close(move lstore)
+    match save_res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
     }
     let wrapped = reg_wrap_config_str(canonical.raw_config.clone(), p.funding_project.clone())?
     reg_write_provider_file(dir.clone(), p.name.clone(), wrapped)?
@@ -1640,6 +1673,8 @@ pub fn reg_provider_set_image(mut cfg: RegConfig, name: str, image: str) -> ()
         }
     }
     let canonical = reg_validate_config_doc(doc, cfg_node, name.clone(), project.clone())?
+    reg_check_no_credential(canonical.raw_config.clone(), project.clone(),
+        canonical.api_key_env.clone(), entries.clone())?
     let wrapped = reg_wrap_config_str(canonical.raw_config.clone(), project.clone())?
     reg_write_provider_file(dir.clone(), name.clone(), wrapped)?
     let updated = Vec.new<RegProvider>()
@@ -1654,16 +1689,20 @@ pub fn reg_provider_set_image(mut cfg: RegConfig, name: str, image: str) -> ()
 }
 
 priv fn reg_preset_compact_from_file(doc: JsonDoc, root: u32, preset_name: str,
-    adp: AdpAdapter, ns: str) -> str fails { FarmError } {
+    adp: AdpAdapter, ns: str, region_opt: Option<str>, volume_id_opt: Option<str>,
+    volume_mount_opt: Option<str>) -> str fails { FarmError } {
     let rp = reg_validate_preset_node(doc, root, preset_name.clone(), adp.clone(), ns.clone())?
     let gpu = reg_req_str(doc, root, "gpu")?
     let vram = reg_req_u64(doc, root, "vram_gb")?
     let disk = reg_req_u64(doc, root, "disk_gb")?
-    let region_s = reg_opt_str(doc, root, "region")? ?? ""
+    let region_base = reg_opt_str(doc, root, "region")? ?? ""
+    let region_s = if region_opt is .Some(r) { r.clone() } else { region_base }
     let cloud = reg_opt_str(doc, root, "cloud")? ?? ""
     let price = reg_req_str(doc, root, "max_usd_per_hour")?
-    let vol_id = reg_opt_str(doc, root, "volume_id")? ?? ""
-    let vol_mount = reg_opt_str(doc, root, "volume_mount")? ?? ""
+    let vol_base = reg_opt_str(doc, root, "volume_id")? ?? ""
+    let vol_id = if volume_id_opt is .Some(v) { v.clone() } else { vol_base }
+    let mount_base = reg_opt_str(doc, root, "volume_mount")? ?? ""
+    let vol_mount = if volume_mount_opt is .Some(m) { m.clone() } else { mount_base }
     let w = JsonWriter.new()
     w.begin_obj()
     w.field_str("gpu", gpu)
@@ -1734,14 +1773,12 @@ priv fn reg_config_with_preset(base_doc: JsonDoc, cfg_node: u32, preset_name: st
             for pn in names {
                 w.key(pn.clone())
                 if pn == preset_name {
-                    w.out.push(preset_compact.clone())
-                    w.after_key = false
+                    w.raw_value(preset_compact.clone())
                 } else {
                     let old = base_doc.obj_get(presets_node, pn)
                     match old {
                         .Some(on) => {
-                            w.out.push(JsonDoc.render_compact(base_doc, on))
-                            w.after_key = false
+                            w.raw_value(JsonDoc.render_compact(base_doc, on))
                         }
                         .None => {
                             w.null()
@@ -1752,8 +1789,7 @@ priv fn reg_config_with_preset(base_doc: JsonDoc, cfg_node: u32, preset_name: st
             w.end_obj()
         } else {
             w.key(key.clone())
-            w.out.push(JsonDoc.render_compact(base_doc, val))
-            w.after_key = false
+            w.raw_value(JsonDoc.render_compact(base_doc, val))
         }
         fi = fi + 1u64
     }
@@ -1762,6 +1798,12 @@ priv fn reg_config_with_preset(base_doc: JsonDoc, cfg_node: u32, preset_name: st
 }
 
 pub fn reg_provider_set_preset(mut cfg: RegConfig, name: str, preset: str, file: str) -> ()
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    reg_provider_set_preset_with_placement(mut cfg, name, preset, file, .None, .None, .None)?
+}
+
+pub fn reg_provider_set_preset_with_placement(mut cfg: RegConfig, name: str, preset: str, file: str,
+    region_opt: Option<str>, volume_id_opt: Option<str>, volume_mount_opt: Option<str>) -> ()
     needs { FarmOs, std.sys.Fs } fails { FarmError } {
     if !reg_valid_name(name.clone()) {
         fail reg_fail(.Invalid, "use a lowercase provider name with letters, numbers and hyphens")
@@ -1811,12 +1853,25 @@ pub fn reg_provider_set_preset(mut cfg: RegConfig, name: str, preset: str, file:
             .Err(e) => fail reg_fail(.Invalid, "invalid provider JSON: ${e.message}"),
         }
         let proot = pdoc.root()
-        reg_preset_compact_from_file(pdoc, proot, preset.clone(), adp.clone(), ns.clone())?
+        reg_preset_compact_from_file(pdoc, proot, preset.clone(), adp.clone(), ns.clone(), region_opt.clone(), volume_id_opt.clone(), volume_mount_opt.clone())?
     } else {
         let presets_node = doc.obj_get(cfg_node, "presets") ?? fail reg_fail(.Invalid, "invalid provider JSON")
         let existing = doc.obj_get(presets_node, preset.clone())
         match existing {
-            .Some(pn) => JsonDoc.render_compact(doc, pn),
+            .Some(pn) => {
+                let existing_compact = JsonDoc.render_compact(doc, pn)
+                let ep_parsed: Result<JsonDoc, CodecError> = try {
+                    .Ok(json_parse_strict(std.bytes.of_str(existing_compact.clone()), 64u64, true)?)
+                } catch {
+                    e => .Err(e)
+                }
+                let pdoc = match ep_parsed {
+                    .Ok(d) => d,
+                    .Err(e) => fail reg_fail(.Invalid, "invalid provider JSON: ${e.message}"),
+                }
+                let proot = pdoc.root()
+                reg_preset_compact_from_file(pdoc, proot, preset.clone(), adp.clone(), ns.clone(), region_opt.clone(), volume_id_opt.clone(), volume_mount_opt.clone())?
+            },
             .None => fail reg_fail(.Invalid, "unknown preset; supply a preset JSON file to create one"),
         }
     }
@@ -1831,6 +1886,7 @@ pub fn reg_provider_set_preset(mut cfg: RegConfig, name: str, preset: str, file:
         .Err(e) => fail reg_fail(.Invalid, e.message),
     }
     let canonical = reg_validate_config_doc(new_doc, new_doc.root(), name.clone(), project.clone())?
+    reg_check_no_credential(canonical.raw_config.clone(), project.clone(), canonical.api_key_env.clone(), entries.clone())?
     let wrapped = reg_wrap_config_str(canonical.raw_config.clone(), project.clone())?
     reg_write_provider_file(dir.clone(), name.clone(), wrapped)?
     let updated = Vec.new<RegProvider>()

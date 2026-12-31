@@ -1709,10 +1709,73 @@ priv fn adp_empty_doc() -> JsonDoc {
     JsonDoc { nodes: Vec.new<JsonNode>(), elems: Vec.new<u32>(), keys: Vec.new<str>(), vals: Vec.new<u32>(), root_node: 0u32 }
 }
 
+priv fn adp_safe_json_integers(src: [u8]) -> bool {
+    let n = src.len()
+    let i: u64 = 0u64
+    let in_str = false
+    let escaped = false
+    while i < n {
+        let b = src[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i = i + 1u64
+            continue
+        }
+        if b == '-' || (b >= '0' && b <= '9') {
+            let start = i
+            let j = i
+            let is_float = false
+            while j < n {
+                let c = src[j]
+                if c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' {
+                    if c == '.' || c == 'e' || c == 'E' { is_float = true }
+                    j = j + 1u64
+                } else if c >= '0' && c <= '9' {
+                    j = j + 1u64
+                } else {
+                    break
+                }
+            }
+            if !is_float {
+                let digits_start = if src[start] == '-' { start + 1u64 } else { start }
+                let limit = 9007199254740991u64
+                let mag: u64 = 0u64
+                let overflow = false
+                let k = digits_start
+                while k < j && !overflow {
+                    let d = (src[k] - '0').to_u64()
+                    if mag > (limit - d) / 10u64 {
+                        overflow = true
+                    } else {
+                        mag = mag * 10u64 + d
+                        k = k + 1u64
+                    }
+                }
+                if overflow { return false }
+            }
+            i = j
+            continue
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 priv fn adp_parse_response_doc(body: [u8]) -> JsonDoc fails { FarmError } {
     if body.len() == 0u64 { return adp_empty_doc() }
     let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(body, 64u64, true)?) } catch { _ => Option.None }
-    if doc_opt is .None { fail farm_err_at(.Protocol, "invalid provider JSON", "provider response", "Retry or check the provider endpoint; responses must be strict JSON without duplicate keys or trailing data.") }
+    if doc_opt is .None || !adp_safe_json_integers(body) { fail farm_err_at(.Protocol, "invalid provider JSON", "provider response", "Retry or check the provider endpoint; responses must be strict JSON without duplicate keys or trailing data.") }
     doc_opt ?? fail adp_bad_data_err()
 }
 
@@ -1721,7 +1784,7 @@ priv fn adp_error_doc(body: [u8]) -> JsonDoc {
     if take == 0u64 { return adp_empty_doc() }
     let slice = body[0u64..take]
     let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(slice, 64u64, true)?) } catch { _ => Option.None }
-    if doc_opt is .None { return adp_empty_doc() }
+    if doc_opt is .None || !adp_safe_json_integers(slice) { return adp_empty_doc() }
     let doc = doc_opt ?? return adp_empty_doc()
     let root = doc.root()
     if !(doc.kind(root) is .Obj) { return adp_empty_doc() }
@@ -2250,7 +2313,7 @@ pub fn adp_rank_datacenters(gpu: str, doc: JsonDoc, rows_node: u32) -> Vec<str> 
 
 pub fn adp_parse_datacenters_response(gpu: str, body: [u8]) -> Vec<str> needs {} {
     let doc_opt: Option<JsonDoc> = try { Option.Some(json_parse_strict(body, 64u64, true)?) } catch { _ => Option.None }
-    if doc_opt is .None { return Vec.new<str>() }
+    if doc_opt is .None || !adp_safe_json_integers(body) { return Vec.new<str>() }
     let doc = doc_opt ?? return Vec.new<str>()
     let root = doc.root()
     let rows_opt = doc.obj_get(root, "dataCenters")

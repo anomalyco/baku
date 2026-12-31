@@ -9996,7 +9996,10 @@ fn render_sequence_inner(
                 device
             }
         }
-        None => device,
+        None => {
+            farm::clear_resume_sidecar(&out_dir);
+            device
+        }
     };
 
     #[cfg(feature = "farm")]

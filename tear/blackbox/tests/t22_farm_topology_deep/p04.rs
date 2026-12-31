@@ -741,7 +741,6 @@ fn p_bb_22d_04_ephemeral_preserves_toolchain_env_and_strips_secrets() {
 /// its `BAKU_STATE_DIR` must contain zero leftover files (including compiled
 /// `remote-run-runtime` / `user_script.blood` / `remote-run-out`).
 #[test]
-#[ignore = "known-bug: crates/ba-daemon/src/farm.rs:1291-1296 passes persistent state_dir to worker_launcher and crates/ba-daemon/src/farm/remote_child.rs:274-289,310,464 never removes TMPDIR/ba-remote-run-<pid> (including project/scene.blood), farm/remote-run-runtime (including user_script.blood and compiled .dylib), or farm/remote-run-out on ephemeral worker exit"]
 fn p_bb_22d_04_ephemeral_remote_run_leaves_zero_state() {
     let prop = "P-BB-22d-04-6";
     let Some(_) = require_cycles(prop) else {

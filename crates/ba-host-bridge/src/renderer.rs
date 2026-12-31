@@ -30,8 +30,6 @@ mod parent;
 mod stall;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod stream;
-#[cfg(feature = "test-hooks")]
-pub use stall::Watch as RenderWatch;
 mod worker_log;
 use output::Output;
 use stall::{Clock, Watch};
@@ -1594,12 +1592,10 @@ impl Replica {
         #[cfg(feature = "farm")]
         if task.config.farm
             && let Some(session) = gpu::owner_session()
-        {
-            if let Err(error) =
+            && let Err(error) =
                 crate::farm_client::install(&ba_protocol::platform::runtime_dir(), session)
-            {
-                crate::actor_support::log(&format!("renderer farm install failed: {error}"));
-            }
+        {
+            crate::actor_support::log(&format!("renderer farm install failed: {error}"));
         }
         ba_ffi::load_extension_paths(&task.extensions).map_err(failure)?;
         self.state.scratch_dir = task.scratch;

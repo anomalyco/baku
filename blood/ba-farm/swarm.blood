@@ -59,6 +59,14 @@ pub struct SwarmHub {
     pub token: Vec<u8>,
     pub active: SwarmActive,
     pub failed: Vec<SwarmPeerFailure>,
+    pub ep: u64 = 0u64,
+    pub ep_relay: bool = false,
+    pub ep_loop: bool = false,
+    pub ep_mdns: bool = false,
+    pub conn: u64 = 0u64,
+    pub conn_peer: Hash32 = ZERO_HASH32,
+    pub conn_epoch: u64 = 0u64,
+    pub conn_ep: u64 = 0u64,
     priv extra: SwarmHubExtra,
 }
 
@@ -364,6 +372,14 @@ pub fn swarm_hub_new(home: Hash32, local: Hash32, local_epoch: u64, token: Vec<u
             aux: tok.aux,
         },
         failed: Vec.new<SwarmPeerFailure>(),
+        ep: 0u64,
+        ep_relay: false,
+        ep_loop: false,
+        ep_mdns: false,
+        conn: 0u64,
+        conn_peer: ZERO_HASH32,
+        conn_epoch: 0u64,
+        conn_ep: 0u64,
         extra: swarm_make_extra(),
     }
 }
@@ -1116,9 +1132,9 @@ priv fn swarm_bind_for_peer(addr: EndpointAddr) -> (EndpointAddr, BindConfig) fa
             },
         }
     }
-    let loopback = has_loop && !has_relay
-    let relay = if loopback { false } else { has_relay }
-    let mdns = if loopback { false } else { true }
+    let loopback = has_loop
+    let relay = if has_loop && !has_relay { false } else { has_relay }
+    let mdns = if loopback && !relay { false } else { true }
     let alpns = Vec.new<str>()
     alpns.push(ALPN_SEED.clone())
     let cfg = BindConfig {
@@ -1139,43 +1155,89 @@ priv fn swarm_bind_for_peer(addr: EndpointAddr) -> (EndpointAddr, BindConfig) fa
     (filtered, cfg)
 }
 
-priv fn swarm_pull_once(cache: view std.sync.Shared<std.sync.Mutex<CasState>>, token: Vec<u8>, local_epoch: u64, location: Hash32, peer: SwarmPeer, chunk: CasChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8> needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+priv fn swarm_pull_once(mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, peer: SwarmPeer, chunk: CasChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8> needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
     if stop_is_set(stop) {
         fail farm_err_at(.Cancelled, "swarm fetch was cancelled", "swarm fetch", "Retry after the session is active.")
     }
-    if swarm_hash_eq(peer.id, location) {
+    if swarm_hash_eq(peer.id, s.local) {
         fail farm_err_at(.Revoked, "swarm fetch would dial the local peer", "swarm fetch", "Fetch from Home or a remote peer instead.")
     }
     let bound = swarm_bind_for_peer(peer.addr.clone())?
     let filtered = bound.0
     let cfg = bound.1
-    let ep = swarm_tp_bind(cfg)?
+    let ep: u64 = 0u64
+    if s.ep != 0u64 && s.ep_relay == cfg.relay && s.ep_loop == cfg.loopback && s.ep_mdns == cfg.mdns {
+        ep = s.ep
+    } else {
+        if s.ep != 0u64 {
+            swarm_ep_shutdown_quiet(s.ep)
+        }
+        ep = swarm_tp_bind(cfg)?
+        s.ep = ep
+        s.ep_relay = cfg.relay
+        s.ep_loop = cfg.loopback
+        s.ep_mdns = cfg.mdns
+    }
     let ticket = encode_endpoint_ticket(filtered)
     let alpns = Vec.new<str>()
     alpns.push(ALPN_SEED.clone())
     let dial_ms = if cfg.relay { swarm_DIAL_RELAY_MS } else { swarm_HELLO_MS }
-    let conn = try { swarm_tp_connect(ep, ticket.view_of(), alpns, dial_ms)? } catch {
-        FarmError { kind, message, where_at, fix } => {
-            swarm_ep_shutdown_quiet(ep)
-            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
-        },
+    let reuse_ok = try {
+        if s.conn == 0u64 || !swarm_hash_eq(s.conn_peer, peer.id) || s.conn_epoch != peer.epoch || s.conn_ep != ep {
+            false
+        } else {
+            let ci = swarm_tp_conn_info(s.conn)?
+            !ci.closed && swarm_hash_eq(ci.remote_id, peer.id) && ci.alpn == ALPN_SEED
+        }
+    } catch {
+        FarmError { .. } => false,
+    }
+    let conn: u64 = 0u64
+    if s.conn != 0u64 && !reuse_ok {
+        swarm_conn_close_quiet(s.conn)
+        s.conn = 0u64
+    }
+    if reuse_ok {
+        conn = s.conn
+    } else {
+        let fresh = try { swarm_tp_connect(ep, ticket.view_of(), alpns, dial_ms)? } catch {
+            FarmError { kind, message, where_at, fix } => {
+                fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            },
+        }
+        let checked = try {
+            let info = swarm_tp_conn_info(fresh)?
+            if !swarm_hash_eq(info.remote_id, peer.id) || info.alpn != ALPN_SEED || info.closed {
+                fail farm_err_at(.Auth, "swarm peer dialed the wrong endpoint or ALPN", "swarm dial", "Check the peer id and baku/seed/1 ALPN in the run token.")
+            }
+            true
+        } catch {
+            FarmError { kind, message, where_at, fix } => {
+                swarm_conn_close_quiet(fresh)
+                fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            },
+        }
+        let _ = checked
+        conn = fresh
+        s.conn = fresh
+        s.conn_peer = peer.id
+        s.conn_epoch = peer.epoch
+        s.conn_ep = ep
     }
     let stream = try {
-        let info = swarm_tp_conn_info(conn)?
-        if !swarm_hash_eq(info.remote_id, peer.id) || info.alpn != ALPN_SEED || info.closed {
-            fail farm_err_at(.Auth, "swarm peer dialed the wrong endpoint or ALPN", "swarm dial", "Check the peer id and baku/seed/1 ALPN in the run token.")
-        }
-        let s = swarm_tp_open_stream(conn, 0u32, 0i32, dial_ms)?
-        s
+        let st = swarm_tp_open_stream(conn, 0u32, 0i32, dial_ms)?
+        st
     } catch {
         FarmError { kind, message, where_at, fix } => {
-            swarm_conn_close_quiet(conn)
-            swarm_ep_shutdown_quiet(ep)
+            if s.conn == conn {
+                swarm_conn_close_quiet(conn)
+                s.conn = 0u64
+            }
             fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
         },
     }
     let result = try {
-        let header = csync_seed_header_encode(token.view_of(), local_epoch, chunk.hash)
+        let header = csync_seed_header_encode(s.token.view_of(), s.local_epoch, chunk.hash)
         let _ = swarm_tp_write_all(stream, header.view_of(), swarm_FETCH_I64)?
         swarm_tp_finish(stream)?
         let status_buf = Vec.filled<u8>(1u64, 0u8)
@@ -1198,14 +1260,14 @@ priv fn swarm_pull_once(cache: view std.sync.Shared<std.sync.Mutex<CasState>>, t
     } catch {
         FarmError { kind, message, where_at, fix } => {
             swarm_stream_close_quiet(stream)
-            swarm_conn_close_quiet(conn)
-            swarm_ep_shutdown_quiet(ep)
+            if s.conn == conn {
+                swarm_conn_close_quiet(conn)
+                s.conn = 0u64
+            }
             fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
         },
     }
     swarm_stream_close_quiet(stream)
-    swarm_conn_close_quiet(conn)
-    swarm_ep_shutdown_quiet(ep)
     result
 }
 
@@ -1221,6 +1283,38 @@ priv fn swarm_pick_alternate(tok: SwarmToken, exclude_idx: u32, local: Hash32, f
             i = i + 1u64
         }
         found
+    }
+    if tok.producer is .Some(p) {
+        let pidx: i64 = -1i64
+        let pi: u64 = 0u64
+        while pi < tok.peers.len() {
+            if swarm_hash_eq(tok.peers[pi].id, p) {
+                pidx = pi.to_i64()
+                break
+            }
+            pi = pi + 1u64
+        }
+        if pidx >= 0i64 && !swarm_hash_eq(p, local) && pidx.to_u32() != exclude_idx {
+            let bad = false
+            let fi: u64 = 0u64
+            while fi < failed.len() {
+                if swarm_hash_eq(failed[fi].peer, p) {
+                    if failed[fi].retry_at_ms is .None {
+                        bad = true
+                    }
+                    if failed[fi].retry_at_ms is .Some(until) {
+                        if now_ms < until {
+                            bad = true
+                        }
+                    }
+                    break
+                }
+                fi = fi + 1u64
+            }
+            if !bad {
+                return .Some(pidx.to_u32())
+            }
+        }
     }
     let filter_wan = swarm_is_multi_cluster(tok) && tok.producer is .None
     let best_idx: i64 = -1i64
@@ -1296,7 +1390,7 @@ pub fn swarm_session_fetch(mut s: SwarmHub, cache: view std.sync.Shared<std.sync
     let saved: Option<FarmError> = .None
     if !primary_quarantined {
         let got: Option<Vec<u8>> = try {
-            let bytes = swarm_pull_once(cache, s.token.clone(), s.local_epoch, s.local, primary_peer.clone(), chunk, stop)?
+            let bytes = swarm_pull_once(mut s, cache, primary_peer.clone(), chunk, stop)?
             .Some(bytes)
         } catch {
             FarmError { kind, message, where_at, fix } => {
@@ -1332,7 +1426,7 @@ pub fn swarm_session_fetch(mut s: SwarmHub, cache: view std.sync.Shared<std.sync
         fail original
     }
     let alt_got: Option<Vec<u8>> = try {
-        let bytes = swarm_pull_once(cache, s.token.clone(), s.local_epoch, s.local, alt_peer.clone(), chunk, stop)?
+        let bytes = swarm_pull_once(mut s, cache, alt_peer.clone(), chunk, stop)?
         .Some(bytes)
     } catch {
         FarmError { kind, message, where_at, fix } => {

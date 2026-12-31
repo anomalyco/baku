@@ -869,28 +869,108 @@ pub fn watch_handle_local(mut s: WatchHub, stream: IpcStream, control: bool,
 
 // ---------------- local listener ----------------
 
+struct WatchSlots {
+    pub active: u32,
+}
+
+struct WatchConnArg {
+    pub hub: WatchHub,
+    pub fd: i32,
+    pub control: bool,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub slots: std.sync.Shared<std.sync.Mutex<WatchSlots>>,
+}
+
+priv fn watch_conn_thread(move arg: WatchConnArg) -> ()
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    FarmTransport, ba_bridge.Bridge } {
+    let WatchConnArg { hub: h, fd: fd, control: control, stop: st, slots: sl } = move arg
+    defer std.sync.Shared.release_mutex(move sl)
+    defer sl.with_mutex { mut s => if s.active > 0u32 { s.active = s.active - 1u32 } }
+    defer stop_release(move st)
+    let stream = IpcStream { fd: fd, is_local: true }
+    let _ = try { watch_handle_local(mut h, stream, control, st)? } catch { _ => () }
+}
+
+priv fn watch_spawn_conn(mut threads: ThreadBag, hub: WatchHub, fd: i32, control: bool,
+  stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+  move slots: std.sync.Shared<std.sync.Mutex<WatchSlots>>) -> ()
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.Threads, FarmTransport, ba_bridge.Bridge } {
+    let arg = WatchConnArg { hub: hub.clone(), fd: fd, control: control, stop: stop_share(stop), slots: move slots }
+    let spawned = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, { move a => watch_conn_thread(a) })
+    match spawned {
+        .Ok(t) => ThreadBag.push(mut threads, move t),
+        .Err(sp) => {
+            let a = sp.arg
+            let _ = sp.error
+            let WatchConnArg { hub: h, fd: fd2, control: c, stop: st, slots: sl2 } = a
+            let _ = h
+            let _ = c
+            let _ = FarmOs.fd_close(fd2)
+            sl2.with_mutex { mut s => if s.active > 0u32 { s.active = s.active - 1u32 } }
+            std.sync.Shared.release_mutex(move sl2)
+            stop_release(move st)
+        },
+    }
+}
+
 pub fn watch_listen(mut s: WatchHub, watch_sock: str, control_sock: str,
   stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    std.sys.Threads, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
     let wcap = try { rand_hash32()? } catch { _ => { fail farm_err(.Io, "cannot generate the watch socket capability") } }
     let ccap = try { rand_hash32()? } catch { _ => { fail farm_err(.Io, "cannot generate the control socket capability") } }
     let wl = ipc_listen(watch_sock, Hash32 { raw: wcap })?
     let cl = ipc_listen(control_sock, Hash32 { raw: ccap })?
     s.stopping = false
+    let slots = std.sync.Shared.new_mutex(WatchSlots { active: 0u32 })
+    defer std.sync.Shared.release_mutex(move slots)
+    let threads = ThreadBag.new()
     while !stop_is_set(stop) {
+        let _ = ThreadBag.reap(mut threads)
+        let room = slots.with_mutex { mut sl => sl.active < 64u32 }
+        if !room {
+            fos_sleep_ms(10u64)
+            continue
+        }
         let got_w_opt = watch_ipc_accept_opt(wl, 0i32)
         if got_w_opt is .Some(got_w) {
-            let _ = try { watch_handle_local(mut s, got_w, false, stop)? } catch { _ => () }
+            let take = slots.with_mutex { mut sl => {
+                if sl.active >= 64u32 {
+                    false
+                } else {
+                    sl.active = sl.active + 1u32
+                    true
+                }
+            } }
+            if !take {
+                ipc_close(got_w)
+                continue
+            }
+            watch_spawn_conn(mut threads, s.clone(), got_w.fd, false, stop, std.sync.Shared.share(slots))
             continue
         }
         let got_c_opt = watch_ipc_accept_opt(cl, 10i32)
         if got_c_opt is .Some(got_c) {
-            let _ = try { watch_handle_local(mut s, got_c, true, stop)? } catch { _ => () }
+            let take = slots.with_mutex { mut sl => {
+                if sl.active >= 64u32 {
+                    false
+                } else {
+                    sl.active = sl.active + 1u32
+                    true
+                }
+            } }
+            if !take {
+                ipc_close(got_c)
+                continue
+            }
+            watch_spawn_conn(mut threads, s.clone(), got_c.fd, true, stop, std.sync.Shared.share(slots))
             continue
         }
     }
     s.stopping = true
+    ThreadBag.join_all(move threads)
     ipc_listener_drop(wl)
     ipc_listener_drop(cl)
     let _ = try { std.sys.Fs.remove(watch_sock)? } catch { _ => () }

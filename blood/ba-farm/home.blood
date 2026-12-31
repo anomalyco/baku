@@ -41,6 +41,9 @@ priv const home_TAG_RELEASE: u8 = 27u8
 priv const home_TAG_ERROR: u8 = 28u8
 priv const home_TAG_CAPACITY: u8 = 29u8
 priv const home_TAG_CACHE: u8 = 34u8
+priv const home_TAG_REMOTE_RUN: u8 = 43u8
+priv const home_TAG_REMOTE_RUN_DONE: u8 = 44u8
+priv const home_TAG_PULL_SCENE: u8 = 45u8
 priv const home_TAG_FLUSH_RESULT: u8 = 35u8
 priv const home_TAG_FLUSH_DISCARD: u8 = 36u8
 priv const home_TAG_RESUME_LEASE: u8 = 37u8
@@ -48,7 +51,15 @@ priv const home_TAG_BSG1_CAPS: u8 = 38u8
 priv const home_TAG_WARMING: u8 = 39u8
 priv const home_TAG_PEER_BYTES: u8 = 31u8
 priv const home_TAG_OFFER_REMOTE: u8 = 46u8
+priv const home_TAG_EXT_FETCH: u8 = 49u8
+priv const home_TAG_EXT_READY: u8 = 50u8
+priv const home_TAG_EXT_STAGE: u8 = 51u8
+priv const home_TAG_EXT_STAGED: u8 = 52u8
 priv const home_TAG_LOCALITY: u8 = 54u8
+
+priv const home_LIVENESS_MS: u64 = 9000u64
+priv const home_REMOTE_LIVENESS_MS: u64 = 120000u64
+priv const home_EXT_FETCH_TIMEOUT_MS: u64 = 300000u64
 
 priv const home_KIND_MANIFEST: u32 = 0u32
 priv const home_KIND_INPUT: u32 = 1u32
@@ -85,6 +96,10 @@ struct HomeConvArg {
     pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
+struct HomeConvOutcome {
+    pub owner: Option<Owner>,
+}
+
 struct HomeCapsParsed {
     pub names_host: str,
     pub names_label: str,
@@ -92,6 +107,7 @@ struct HomeCapsParsed {
     pub profile: Hash32,
     pub device: Device,
     pub credit: u8,
+    pub ext_caps: ExtCaps,
 }
 
 struct HomeOfferPlan {
@@ -169,10 +185,12 @@ struct HomeSelect {
     pub logical_bytes: u64,
     pub descriptor: Vec<u8>,
     pub manifest: ManManifest,
+    pub bundle: Vec<u8>,
     pub recipe: Recipe,
     pub profile: Hash32,
     pub attempt: Id16,
     pub units: Vec<Unit>,
+    pub sample_bytes: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +207,31 @@ priv fn home_ferr(kind: FarmErrKind, msg: str) -> FarmError {
 
 priv fn home_ferr_at(kind: FarmErrKind, msg: str, where_at: str, fix: str) -> FarmError {
     farm_err_at(kind, msg, where_at, fix)
+}
+
+pub fn home_remote_manifest_for_bundle(bytes: [u8]) -> ManManifest {
+    let recipe = Recipe { product: .Sequence, device: .Cpu, width: 64u32, height: 64u32, percentage: 100u32, samples: 1u32 }
+    man_manifest_from_bytes(bytes, recipe)
+}
+
+priv fn home_bytes_has(data: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if data.len() < needle.len() { return false }
+    let i: u64 = 0u64
+    while i + needle.len() <= data.len() {
+        let j: u64 = 0u64
+        let ok = true
+        while j < needle.len() {
+            if data[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok { return true }
+        i = i + 1u64
+    }
+    false
 }
 
 priv fn home_cur_fail(message: str) -> FarmError {
@@ -255,7 +298,10 @@ priv fn home_stream_close(stream: u64, kind: u32, code: u32) -> () needs { FarmT
     let z: [u8; 1] = [0u8; 1]
     let _ = try { FarmTransport.close(stream, kind, code, z[0..0]) ? } catch {
         TransportError { .. } => {
-            return
+        },
+    }
+    let _ = try { tp_drop_stream(stream) ? } catch {
+        TransportError { .. } => {
         },
     }
 }
@@ -505,6 +551,13 @@ priv fn home_send_offer(stream: u64, mut w: HomeWire, plan: HomeSelect, expires_
     let _ = home_send_frame(stream, mut w, home_TAG_OFFER, BinWriter.into_vec(move body))?
 }
 
+priv fn home_send_swarm_grant(stream: u64, mut w: HomeWire, run: Id16, token: Vec<u8>) -> () needs { FarmTransport } fails { FarmError } {
+    let body = BinWriter.with_cap(16u64 + token.len())
+    body.put_raw(run.raw)
+    body.put_pc_bytes(token)
+    let _ = home_send_frame(stream, mut w, 30u8, BinWriter.into_vec(move body))?
+}
+
 priv fn home_send_lease(stream: u64, mut w: HomeWire, run: Id16, offer: Id16, attempt: Id16, units: Vec<Unit>) -> () needs { FarmTransport } fails { FarmError } {
     let body = BinWriter.with_cap(128u64)
     body.put_raw(run.raw)
@@ -638,6 +691,7 @@ priv fn home_parse_caps(body: [u8]) -> HomeCapsParsed fails { FarmError } {
     }
     let host = ""
     let label = ""
+    let ext_caps = ExtCaps { target: "", has_blood: false, installed: Vec.new<InstalledExt>() }
     if c.rem(body) > 0u64 {
         let h = home_cstr(mut c, body, 253u64)?
         let l = home_cstr(mut c, body, 16u64)?
@@ -650,13 +704,16 @@ priv fn home_parse_caps(body: [u8]) -> HomeCapsParsed fails { FarmError } {
         host = h
         label = l
         if c.rem(body) > 0u64 {
-            let _ext = home_cbytes(mut c, body, home_MAX_FRAME)?
+            let ext_raw = home_cbytes(mut c, body, home_MAX_FRAME)?
+            if ext_raw.len() > 0u64 {
+                ext_caps = extb_caps_decode(ext_raw.view_of())?
+            }
         } else if host.len() == 0u64 && label.len() == 0u64 {
             fail home_ferr(.Protocol, "invalid worker names in capabilities")
         }
     }
     home_cfinish(c, body)?
-    HomeCapsParsed { names_host: host, names_label: label, abi: abi, profile: profile, device: device, credit: credit }
+    HomeCapsParsed { names_host: host, names_label: label, abi: abi, profile: profile, device: device, credit: credit, ext_caps: ext_caps }
 }
 
 priv fn home_parse_bsg1(body: [u8], device: Device) -> () fails { FarmError } {
@@ -849,7 +906,7 @@ priv fn home_parse_error(body: [u8]) -> Reason fails { FarmError } {
     reason
 }
 
-priv fn home_parse_cache(body: [u8]) -> (Id16, u64) fails { FarmError } {
+priv fn home_parse_cache(body: [u8]) -> (Id16, u64, u64) fails { FarmError } {
     let c = BinCur.new()
     let offer = home_cid16(mut c, body)?
     let used = home_cvu64(mut c, body)?
@@ -858,7 +915,7 @@ priv fn home_parse_cache(body: [u8]) -> (Id16, u64) fails { FarmError } {
     if used > budget {
         fail home_ferr(.Protocol, "cache report exceeds its budget")
     }
-    (offer, used)
+    (offer, used, budget)
 }
 
 priv fn home_parse_locality(body: [u8]) -> str fails { FarmError } {
@@ -903,6 +960,16 @@ priv fn home_parse_peer_bytes(body: [u8]) -> (Id16, u64) fails { FarmError } {
     let bytes = home_cvu64(mut c, body)?
     home_cfinish(c, body)?
     (offer, bytes)
+}
+
+priv fn home_parse_remote_done(body: [u8]) -> (Id16, u64, Hash32, Hash32) fails { FarmError } {
+    let c = BinCur.new()
+    let offer = home_cid16(mut c, body)?
+    let len = home_cvu64(mut c, body)?
+    let sha256 = home_chash32(mut c, body)?
+    let root = home_chash32(mut c, body)?
+    home_cfinish(c, body)?
+    (offer, len, sha256, root)
 }
 
 priv fn home_parse_result(body: [u8]) -> HomeResultReceipt fails { FarmError } {
@@ -1193,15 +1260,32 @@ priv fn home_recv_bulk_leaf(conn: u64, epoch: u64, run: Id16, offer: Id16, has_a
     data
 }
 
-priv fn home_wait_data_ack(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stream: u64, mut w: HomeWire, transfer: Id16, sha256: Hash32, deadline_ms: u64) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+priv fn home_wait_data_ack(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, transfer: Id16, sha256: Hash32, deadline_ms: u64) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     let _ = h
+    let last_rx = home_now_ms()
+    let next_beat = last_rx + HEARTBEAT_MS
+    let ping_nonce = 1u64
     loop {
-        if home_now_ms() > deadline_ms {
+        let now = home_now_ms()
+        if now > deadline_ms {
             fail home_ferr(.Timeout, "missing transfer acknowledgement")
         }
-        let Some(frame) = home_poll_frame(stream, mut w, 250i64)? else {
+        if home_conn_closed(conn) {
+            fail home_ferr(.Closed, "worker connection closed during transfer")
+        }
+        if now >= next_beat {
+            let active = Vec.new<Id16>()
+            home_send_ping(stream, mut ww, home_TAG_PING, ping_nonce, active)?
+            ping_nonce = ping_nonce + 1u64
+            next_beat = now + HEARTBEAT_MS
+        }
+        if now - last_rx > home_LIVENESS_MS {
+            fail home_ferr(.Timeout, "worker heartbeat missed during transfer")
+        }
+        let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
             continue
         }
+        last_rx = home_now_ms()
         if frame.tag == home_TAG_PING {
             let c = BinCur.new()
             let nonce = home_cvu64(mut c, frame.body)?
@@ -1212,7 +1296,7 @@ priv fn home_wait_data_ack(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 ids.push(home_cid16(mut c, frame.body)?)
             }
             home_cfinish(c, frame.body)?
-            home_send_ping(stream, mut w, home_TAG_PONG, nonce, ids)?
+            home_send_ping(stream, mut ww, home_TAG_PONG, nonce, ids)?
             continue
         }
         if frame.tag == home_TAG_PONG {
@@ -1307,122 +1391,24 @@ priv fn home_recv_table_leaf(conn: u64, epoch: u64, run: Id16, offer: Id16, atte
 // Trust and cloud authentication
 // ---------------------------------------------------------------------------
 
-priv fn home_invite_digest_ok(trust: TrustStore, invite_id: Id16, token: Hash32) -> bool {
-    let doc = try { json_parse_strict(trust.state_bytes, 16u64, true) ? } catch {
-        CodecError { .. } => {
-            return false
-        },
-    }
-    let root = JsonDoc.root(doc)
-    let Some(invites_node) = JsonDoc.obj_get(doc, root, "invites") else {
-        return false
-    }
-    let n = JsonDoc.arr_len(doc, invites_node)
-    let want_id = hex_encode_16(invite_id.raw)
-    let i: u64 = 0u64
-    while i < n {
-        let Some(item) = JsonDoc.arr_at(doc, invites_node, i) else {
-            return false
-        }
-        let id_ok = match JsonDoc.obj_get(doc, item, "id") {
-            .Some(k) => match JsonDoc.as_str(doc, k) {
-                .Some(s) => s == want_id,
-                .None => false,
-            },
-            .None => false,
-        }
-        if id_ok {
-            let Some(d_node) = JsonDoc.obj_get(doc, item, "token_digest") else {
-                return false
-            }
-            let Some(d_hex) = JsonDoc.as_str(doc, d_node) else {
-                return false
-            }
-            let digest = try { hex_decode_32(d_hex) ? } catch {
-                CodecError { .. } => {
-                    return false
-                },
-            }
-            let material = Vec.with_capacity<u8>(61u64)
-            material.push_bytes(std.bytes.of_str("baku/invite/1"))
-            material.push_bytes(invite_id.raw)
-            material.push_bytes(token.raw)
-            let calc = sha256_bytes(material.view_of())
-            return ct_eq_32(calc, digest)
-        }
-        i = i + 1u64
-    }
-    false
-}
-
 priv fn home_redeem_lan(mut trust: TrustStore, peer: Hash32, invite_id: Id16, token: Hash32, now_secs: u64) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let _ = now_secs
     if trust.role != .Home {
         fail home_ferr(.Auth, "only a home installation redeems invitations")
     }
-    let state = trust_state_decode(trust.state_bytes)?
-    let idx: u64 = 0u64
-    let found = false
-    let grant = ZERO_ID16
-    let expires: u64 = 0u64
-    while idx < state.invites.len() {
-        if id16_eq(state.invites[idx].id, invite_id) {
-            let inv_worker = state.invites[idx].worker
-            if !hash32_eq(inv_worker, peer) {
-                fail home_ferr(.Auth, "this invitation admits a different worker identity")
-            }
-            grant = state.invites[idx].grant
-            expires = state.invites[idx].expires
-            found = true
-            break
-        }
-        idx = idx + 1u64
-    }
-    if !found {
-        fail home_ferr(.Auth, "no pending invitation with that id")
-    }
-    if expires < 300u64 || now_secs >= expires || now_secs < expires - 300u64 {
-        fail home_ferr(.Auth, "the invitation has expired")
-    }
-    if !home_invite_digest_ok(trust, invite_id, token) {
-        fail home_ferr(.Auth, "the invitation token does not match")
-    }
     try {
-        let gone = state.invites.remove(idx)?
-        let _ = gone
+        trust_redeem(mut trust, peer, invite_id, token)?
     } catch {
-        std.NotFound { .. } => fail home_ferr(.Auth, "the invitation disappeared while being redeemed"),
-    }
-    let pi: u64 = 0u64
-    let updated = false
-    while pi < state.peers.len() {
-        if hash32_eq(state.peers[pi].id, peer) {
-            state.peers[pi].revoked_at = 0u64
-            state.peers[pi].paired = true
-            let has_grant = state.peers[pi].grants.contains(grant)
-            if !has_grant {
-                if state.peers[pi].grants.len() >= 64u64 {
-                    fail home_ferr(.Auth, "session grant capacity reached")
-                }
-                state.peers[pi].grants.push(grant)
+        FarmError { kind, message, where_at, fix } => {
+            if kind == .NotFound {
+                fail home_ferr(.Auth, "no pending invitation with that id")
             }
-            updated = true
-            break
-        }
-        pi = pi + 1u64
+            if kind == .Timeout {
+                fail home_ferr(.Auth, "the invitation has expired")
+            }
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
     }
-    if !updated {
-        let grants = Vec.with_capacity<Id16>(1u64)
-        grants.push(grant)
-        state.peers.push(TrustPeer {
-            id: peer,
-            grants: grants,
-            revoked_at: 0u64,
-            paired: true,
-            addr: EndpointAddr { id: peer, addrs: Vec.new<TransportAddr>() },
-        })
-    }
-    trust.state_bytes = trust_state_encode(mut state)
-    trust_save(trust)?
 }
 
 priv fn home_cloud_grant_live(g: BCloudGrant, now_ms: u64) -> bool needs { std.sys.Clock } {
@@ -1466,8 +1452,25 @@ priv fn home_run_allowed(st: BrokerState, idx: u64, peer: Hash32, cloud: Option<
     if run_cancelled {
         return false
     }
+    if st.runs[idx].declined.contains(peer) {
+        return false
+    }
     if sched_complete(st.runs[idx].scheduler) {
         return false
+    }
+    if st.runs[idx].refusal is .Some(ref_run) {
+        if ref_run.reason == "missing_extension" {
+            return false
+        }
+    }
+    match st.runs[idx].spec.worker {
+        .Some(ws) => {
+            let wanted = std.text.ascii_lower_str(ws.trim())
+            if wanted != hex_encode_32(peer.raw) {
+                return false
+            }
+        },
+        .None => {},
     }
     let Some(pi) = home_peer_index(st, peer) else {
         return false
@@ -1494,8 +1497,466 @@ priv fn home_run_allowed(st: BrokerState, idx: u64, peer: Hash32, cloud: Option<
     }
 }
 
+priv fn home_conn_closed(conn: u64) -> bool needs { FarmTransport } {
+    match home_conn_info(conn) {
+        .Some(info) => info.closed,
+        .None => true,
+    }
+}
+
+priv fn home_ext_is_http(source: str) -> bool {
+    let s = std.text.ascii_lower_str(source.trim())
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return true
+    }
+    false
+}
+
+priv fn home_ext_local_path(source: str) -> Option<str> {
+    let s = source.trim()
+    if std.text.starts_with(s, "file://") {
+        return .Some(s[7u64..s.len()].clone())
+    }
+    if home_ext_is_http(s) {
+        return .None
+    }
+    .Some(s.clone())
+}
+
+priv fn home_ext_strip_fragment(path: str) -> str {
+    let pos = try { path.find("#")? } catch { std.NotFound { .. } => path.len() }
+    path[0u64..pos].clone()
+}
+
+priv fn home_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn home_ext_root_for_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let clean = home_ext_strip_fragment(path)
+    if std.text.ends_with(clean.clone(), "extension.toml") {
+        if !home_fs_exists(clean.clone()) {
+            return .None
+        }
+        let p_opt: Option<str> = try { .Some(std.path.parent(clean.clone())?) } catch { _ => .None }
+        if p_opt is .Some(p) {
+            return .Some(p)
+        }
+        return .None
+    }
+    let manifest = std.path.join(clean.clone(), "extension.toml")
+    if home_fs_exists(manifest) {
+        return .Some(clean)
+    }
+    .None
+}
+
+priv fn home_ext_source_for(sources: Vec<ExtSource>, id: str, target: str) -> Option<ExtSource> {
+    let pass: u64 = 0u64
+    while pass < 3u64 {
+        for i in 0..sources.len() {
+            let src = sources[i].clone()
+            if src.id != id { continue }
+            let matches = if pass == 0u64 {
+                match src.target { .Some(t) => t == target, .None => false }
+            } else if pass == 1u64 {
+                src.target is .None
+            } else {
+                match src.target { .Some(t) => t == "source", .None => false }
+            }
+            if matches {
+                return .Some(src)
+            }
+        }
+        pass = pass + 1u64
+    }
+    .None
+}
+
+priv fn home_ext_merge_sources(a: Vec<ExtSource>, b: Vec<ExtSource>) -> Vec<ExtSource> {
+    let out = Vec.new<ExtSource>()
+    for i in 0..a.len() {
+        out.push(a[i].clone())
+    }
+    for j in 0..b.len() {
+        let cand = b[j].clone()
+        let dup = false
+        for k in 0..out.len() {
+            let same_target = match out[k].target {
+                .Some(t) => match cand.target { .Some(ct) => t == ct, .None => false },
+                .None => cand.target is .None,
+            }
+            if out[k].id == cand.id && out[k].source == cand.source && same_target {
+                dup = true
+            }
+        }
+        if !dup {
+            out.push(cand)
+        }
+    }
+    out
+}
+
+priv fn home_ext_pack_local(req_id: str, src: ExtSource, caps: ExtCaps) -> Option<ExtbBundle> needs { FarmOs, std.sys.Fs } {
+    let path_opt = home_ext_local_path(src.source)
+    let .Some(path0) = path_opt else { return .None }
+    let root_opt = home_ext_root_for_path(path0)
+    let .Some(root) = root_opt else { return .None }
+    let source_only = match src.target { .Some(t) => t == "source", .None => false }
+    if !source_only && caps.target.trim().len() > 0u64 {
+        let allow_generic = caps.target.trim() == extb_host_target()
+        let b_opt: Option<ExtbBundle> = try { .Some(extb_bundle_pack_binary(root.clone(), caps.target.trim().clone(), allow_generic)?) } catch { FarmError { .. } => .None }
+        if b_opt is .Some(b) {
+            if b.id == req_id {
+                return .Some(b)
+            }
+            return .None
+        }
+    }
+    if caps.has_blood {
+        let s_opt: Option<ExtbBundle> = try { .Some(extb_bundle_pack_source(root)?) } catch { FarmError { .. } => .None }
+        if s_opt is .Some(b) {
+            if b.id == req_id {
+                return .Some(b)
+            }
+        }
+    }
+    .None
+}
+
+priv fn home_ext_worker_has(caps: ExtCaps, id: str, b3: Hash32) -> bool {
+    for i in 0..caps.installed.len() {
+        let e = caps.installed[i]
+        if e.id == id && ct_eq_32(e.blake3.raw, b3.raw) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn home_ext_collect_plan(ext_spec: ExtSpec, caps: ExtCaps) -> (Vec<ExtbBundle>, Vec<ExtRequirement>, Vec<ExtSource>) needs { FarmOs, std.sys.Fs } {
+    let local_bundles = Vec.new<ExtbBundle>()
+    let remote_reqs = Vec.new<ExtRequirement>()
+    let cfg_sources = try { reg_ext_sources_load()? } catch { FarmError { .. } => Vec.new<ExtSource>() }
+    let effective_sources = home_ext_merge_sources(ext_spec.sources.clone(), cfg_sources)
+    if ext_spec.required.len() == 0u64 || ext_spec.bake_actors {
+        return (local_bundles, remote_reqs, effective_sources)
+    }
+    for i in 0..ext_spec.required.len() {
+        let req = ext_spec.required[i].clone()
+        let src_opt = home_ext_source_for(effective_sources.clone(), req.id.clone(), caps.target.trim().clone())
+        let is_remote = false
+        match src_opt {
+            .Some(src) => {
+                if home_ext_is_http(src.source) {
+                    is_remote = true
+                } else {
+                    let packed = home_ext_pack_local(req.id.clone(), src, caps)
+                    if packed is .Some(b) {
+                        if !home_ext_worker_has(caps, req.id.clone(), b.blake3) {
+                            local_bundles.push(b)
+                        }
+                    } else {
+                        is_remote = true
+                    }
+                }
+            },
+            .None => is_remote = true,
+        }
+        if is_remote {
+            remote_reqs.push(req)
+        }
+    }
+    (local_bundles, remote_reqs, effective_sources)
+}
+
+priv fn home_ext_append_envelope(scene: [u8], bundles: Vec<ExtbBundle>) -> Vec<u8> {
+    let head = BinWriter.with_cap(128u64)
+    head.put_u32_le(extb_ENVELOPE_VERSION)
+    head.put_u64_le(scene.len())
+    head.put_u32_le(bundles.len().to_u32())
+    let offset: u64 = scene.len()
+    let total_bundle: u64 = 0u64
+    for i in 0..bundles.len() {
+        let b = bundles[i]
+        head.put_le_str(b.id)
+        head.put_le_str(b.target)
+        head.put_u8(b.kind)
+        head.put_raw(b.blake3.raw)
+        head.put_u64_le(offset)
+        head.put_u64_le(b.bytes.len())
+        offset = offset + b.bytes.len()
+        total_bundle = total_bundle + b.bytes.len()
+    }
+    let index = BinWriter.into_vec(move head)
+    let out = Vec.with_capacity<u8>(scene.len() + total_bundle + index.len() + 12u64)
+    out.push_bytes(scene)
+    for i in 0..bundles.len() {
+        out.push_bytes(bundles[i].bytes.view_of())
+    }
+    out.push_bytes(index.view_of())
+    out.push_u32_le(index.len().to_u32())
+    out.push_bytes(extb_ENVELOPE_MAGIC[0u64..8u64])
+    out
+}
+
+priv fn home_ext_apply_bundles(move plan: HomeSelect, bundles: Vec<ExtbBundle>) -> HomeSelect fails { FarmError } {
+    if bundles.len() == 0u64 {
+        return plan
+    }
+    let combined = home_ext_append_envelope(plan.bundle.view_of(), bundles)
+    let manifest = man_manifest_from_bytes(combined.view_of(), plan.recipe)
+    let desc = man_manifest_descriptor(manifest, man_manifest_version(manifest))?
+    let logical = manifest.len
+    let dbytes = desc.bytes.clone()
+    let ddigest = Hash32 { raw: sha256_bytes(dbytes.view_of()) }
+    plan.bundle = combined
+    plan.manifest = manifest
+    plan.descriptor = dbytes
+    plan.digest = ddigest
+    plan.logical_bytes = logical
+    plan
+}
+
+priv fn home_send_ext_fetch(stream: u64, mut ww: HomeWire, req_id: Id16, offer: Id16, spec_bytes: [u8]) -> () needs { FarmTransport } fails { FarmError } {
+    let body = BinWriter.with_cap(64u64 + spec_bytes.len())
+    body.put_raw(req_id.raw)
+    body.put_raw(offer.raw)
+    body.put_pc_bytes(spec_bytes)
+    let _ = home_send_frame(stream, mut ww, home_TAG_EXT_FETCH, BinWriter.into_vec(move body))?
+}
+
+priv fn home_parse_ext_ready(body: [u8]) -> (Id16, str) fails { FarmError } {
+    let c = BinCur.new()
+    let req_id = home_cid16(mut c, body)?
+    let id = home_cstr(mut c, body, 1024u64)?
+    let _version = home_cstr(mut c, body, 1024u64)?
+    let _target = home_cstr(mut c, body, 1024u64)?
+    let _blake3 = home_chash32(mut c, body)?
+    let _len = home_cvu64(mut c, body)?
+    let _desc = home_cbytes(mut c, body, home_MAX_FRAME)?
+    home_cfinish(c, body)?
+    (req_id, id)
+}
+
+priv fn home_prepare_offer_exts(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, move plan: HomeSelect, metered: bool, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> (HomeSelect, u8, str) needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Random, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    let _ = epoch
+    let _ = framed
+    let _ = owner
+    let ext_spec = h.with_mutex { st => {
+        let i: u64 = 0u64
+        while i < st.runs.len() {
+            if id16_eq(st.runs[i].id, plan.run) {
+                return st.runs[i].spec.extensions.clone()
+            }
+            i = i + 1u64
+        }
+        ExtSpec.empty()
+    } }
+    if ext_spec.required.len() == 0u64 || ext_spec.bake_actors {
+        return (plan, 0u8, "")
+    }
+    let caps = h.with_mutex { st => {
+        match home_peer_index(st, peer) {
+            .Some(pi) => {
+                return ExtCaps { target: st.peers[pi].target.clone(), has_blood: st.peers[pi].has_blood, installed: st.peers[pi].extensions.clone() }
+            },
+            .None => {},
+        }
+        ExtCaps { target: "", has_blood: false, installed: Vec.new<InstalledExt>() }
+    } }
+    let cfg_sources = try { reg_ext_sources_load()? } catch { FarmError { .. } => Vec.new<ExtSource>() }
+    let effective_sources = home_ext_merge_sources(ext_spec.sources.clone(), cfg_sources)
+    let local_bundles = Vec.new<ExtbBundle>()
+    let remote_reqs = Vec.new<ExtRequirement>()
+    for i in 0..ext_spec.required.len() {
+        let req = ext_spec.required[i].clone()
+        let src_opt = home_ext_source_for(effective_sources.clone(), req.id.clone(), caps.target.trim().clone())
+        let is_remote = false
+        match src_opt {
+            .Some(src) => {
+                if home_ext_is_http(src.source) {
+                    is_remote = true
+                } else {
+                    let packed = home_ext_pack_local(req.id.clone(), src, caps)
+                    if packed is .Some(b) {
+                        if !home_ext_worker_has(caps, req.id.clone(), b.blake3) {
+                            local_bundles.push(b)
+                        }
+                    } else {
+                        is_remote = true
+                    }
+                }
+            },
+            .None => is_remote = true,
+        }
+        if is_remote {
+            remote_reqs.push(req)
+        }
+    }
+    if remote_reqs.len() > 0u64 {
+        if !metered {
+            return (plan, 1u8, "URL extension fetch requires METERED_ALPN worker".clone())
+        }
+        for ri in 0..remote_reqs.len() {
+            let req = remote_reqs[ri].clone()
+            let raw_req = try { rand_id16()? } catch { CodecError { message } => fail home_cur_fail(message) }
+            let req_id = Id16 { raw: raw_req }
+            let just = Vec.new<ExtRequirement>()
+            just.push(req.clone())
+            let spec = ExtSpec { required: just, sources: effective_sources.clone(), bake_actors: false }
+            let spec_bytes = extb_spec_encode(spec)
+            home_send_ext_fetch(stream, mut ww, req_id, plan.offer, spec_bytes.view_of())?
+            let deadline = home_now_ms() + home_EXT_FETCH_TIMEOUT_MS
+            let got = false
+            let fail_detail = ""
+            while !got && fail_detail.len() == 0u64 {
+                if stop_is_set(stop) {
+                    fail home_ferr(.Cancelled, "home is stopping")
+                }
+                if home_conn_closed(conn) {
+                    fail home_ferr(.Closed, "worker closed during extension fetch")
+                }
+                if home_now_ms() > deadline {
+                    fail home_ferr(.Timeout, "extension fetch timed out")
+                }
+                let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
+                    continue
+                }
+                let tag = frame.tag
+                if tag == home_TAG_PING {
+                    let c = BinCur.new()
+                    let nonce = home_cvu64(mut c, frame.body)?
+                    let count = home_cvu32(mut c, frame.body)?.to_u64()
+                    if count > 64u64 { fail home_ferr(.Protocol, "ping active list exceeds 64") }
+                    let ids = Vec.with_capacity<Id16>(count)
+                    let k: u64 = 0u64
+                    while k < count {
+                        ids.push(home_cid16(mut c, frame.body)?)
+                        k = k + 1u64
+                    }
+                    home_cfinish(c, frame.body)?
+                    home_send_ping(stream, mut ww, home_TAG_PONG, nonce, ids)?
+                    continue
+                }
+                if tag == home_TAG_PONG { continue }
+                if tag == home_TAG_PROGRESS {
+                    let _ = home_parse_progress(frame.body)?
+                    continue
+                }
+                if tag == home_TAG_CACHE {
+                    let _ = home_parse_cache(frame.body)?
+                    continue
+                }
+                if tag == home_TAG_LOCALITY {
+                    let _ = home_parse_locality(frame.body)?
+                    continue
+                }
+                if tag == home_TAG_WARMING { continue }
+                if tag == home_TAG_READY {
+                    let _rd = home_parse_ready(frame.body)?
+                    continue
+                }
+                if tag == home_TAG_EXT_READY {
+                    let er = home_parse_ext_ready(frame.body)?
+                    if !id16_eq(er.0, req_id) {
+                        fail home_ferr(.Protocol, "extension ready for another request")
+                    }
+                    if er.1 != req.id {
+                        fail_detail = "worker staged extension '${er.1}' for '${req.id}'"
+                    } else {
+                        got = true
+                    }
+                    continue
+                }
+                if tag == home_TAG_FAILED {
+                    let parsed = home_parse_failed(frame.body)?
+                    if !id16_eq(parsed.0, req_id) {
+                        fail home_ferr(.Protocol, "expected extension failure")
+                    }
+                    if parsed.3 {
+                        fail_detail = parsed.2.detail()
+                    } else {
+                        fail_detail = parsed.1.label()
+                    }
+                    continue
+                }
+                if tag == home_TAG_ERROR {
+                    let reason = home_parse_error(frame.body)?
+                    if reason == .NoSandbox || reason == .CacheFull {
+                        fail_detail = reason.label()
+                    } else {
+                        fail home_ferr(.Protocol, "unexpected worker error during extension fetch")
+                    }
+                    continue
+                }
+                fail home_ferr(.Protocol, "expected extension fetch reply")
+            }
+            if fail_detail.len() > 0u64 {
+                return (plan, 1u8, fail_detail)
+            }
+        }
+    }
+    plan = home_ext_apply_bundles(move plan, local_bundles)?
+    (plan, 0u8, "")
+}
 priv fn home_none_select() -> Option<HomeSelect> {
     .None
+}
+
+priv fn home_swarm_participants(st: BrokerState, idx: u64) -> Vec<Hash32> {
+    let out = Vec.new<Hash32>()
+    let run = st.runs[idx].clone()
+    if run.spec.worker is .Some(_) {
+        return out
+    }
+    if run.bundle.len() < 262144u64 {
+        return out
+    }
+    let cloud_run = run.access_cloud is .Some(_)
+    let pi: u64 = 0u64
+    while pi < st.peers.len() {
+        let p = st.peers[pi].clone()
+        let state_ok = p.state == .Idle || p.state == .Warming || p.state == .Staging || p.state == .Rendering
+        let class_ok = if cloud_run { broker_peer_is_cloud(st, p.id) } else { !broker_peer_is_cloud(st, p.id) }
+        let device_ok = p.device == run.spec.recipe.device && !hash32_eq(p.profile, UNKNOWN_GPU)
+        if state_ok && class_ok && device_ok && !run.declined.contains(p.id) {
+            let access_ok = match run.access_lan {
+                .Some(g) => !cloud_run && trust_allowed(st.trust, p.id, g),
+                .None => match run.access_cloud {
+                    .Some(members) => members.contains(p.id),
+                    .None => false,
+                },
+            }
+            if access_ok && p.swarm_addr is .Some(_) {
+                out.push(p.id)
+            }
+        }
+        pi = pi + 1u64
+    }
+    out
+}
+
+priv fn home_swarm_offer_allowed(mut st: BrokerState, idx: u64, peer: Hash32) -> bool {
+    let run_id = st.runs[idx].id
+    if st.runs[idx].spec.worker is .Some(_) { return true }
+    let participants = home_swarm_participants(st, idx)
+    if participants.len() < 2u64 { return true }
+    if !participants.contains(peer) { return true }
+    let prod_opt = broker_swarm_producer(st, run_id)
+    let prod = match prod_opt {
+        .Some(p) => if participants.contains(p) { p } else {
+            broker_swarm_clear_producer(mut st, run_id)
+            broker_swarm_set_producer(mut st, run_id, peer)
+            peer
+        },
+        .None => {
+            broker_swarm_set_producer(mut st, run_id, peer)
+            peer
+        },
+    }
+    if hash32_eq(peer, prod) { return true }
+    broker_swarm_ready(st, run_id)
 }
 
 priv fn home_select_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32, owner: Owner, profile: Hash32, cloud: Option<Id16>, now_ms: u64) -> Option<HomeSelect> needs { std.sys.Random } fails { FarmError } {
@@ -1517,28 +1978,28 @@ priv fn home_select_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
         while idx < st.runs.len() && chosen is .None {
             let eligible = home_run_allowed(st, idx, peer, cloud) && sched_pending(st.runs[idx].scheduler) > 0u32 && !sched_complete(st.runs[idx].scheduler)
             if eligible {
-                let Some(run) = st.runs.try_remove(idx) else {
-                    idx = idx + 1u64
-                    continue
-                }
-                let recipe = run.spec.recipe
+                let recipe = st.runs[idx].spec.recipe
                 if recipe.dimensions() is .None {
-                    st.runs.push(run)
                     idx = idx + 1u64
                     continue
                 }
-                let manifest = man_manifest_from_bytes(run.bundle.view_of(), recipe)
-                let desc = man_manifest_descriptor(manifest, man_VERSION)?
-                let lease_opt = sched_pull(mut run.scheduler, owner, 1u32, now_ms)
+                if !home_swarm_offer_allowed(mut st, idx, peer) {
+                    idx = idx + 1u64
+                    continue
+                }
+                let manifest = man_manifest_from_bytes(st.runs[idx].bundle.view_of(), recipe)
+                let desc = man_manifest_descriptor(manifest, man_manifest_version(manifest))?
+                let lease_opt = sched_pull(mut st.runs[idx].scheduler, owner, 1u32, now_ms)
                 match lease_opt {
                     .Some(lease) => {
                         let raw_id = try { rand_id16() ? } catch {
                             CodecError { message } => fail home_cur_fail(message),
                         }
-                        let run_id = run.id
+                        let run_id = st.runs[idx].id
                         let recipe_sha = man_manifest_recipe_hash(manifest)
                         let logical = manifest.len
-                        st.runs.push(run)
+                        let has_sim = home_bytes_has(st.runs[idx].bundle.view_of(), b"BASIM001") || home_bytes_has(st.runs[idx].bundle.view_of(), b"BFLUID01") || home_bytes_has(st.runs[idx].bundle.view_of(), b"BSNOW002")
+                        let sample_bytes: u64 = if has_sim { logical } else { 0u64 }
                         let pj: u64 = 0u64
                         while pj < st.peers.len() {
                             if hash32_eq(st.peers[pj].id, peer) {
@@ -1555,24 +2016,89 @@ priv fn home_select_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
                             logical_bytes: logical,
                             descriptor: desc.bytes,
                             manifest: manifest,
+                            bundle: st.runs[idx].bundle.clone(),
                             recipe: recipe,
                             profile: profile,
                             attempt: lease.attempt,
                             units: lease.units,
+                            sample_bytes: sample_bytes,
                         })
                     },
                     .None => {
-                        st.runs.push(run)
-                        idx = idx + 1u64
+                        let run_id = st.runs[idx].id
+                        match broker_swarm_producer(st, run_id) {
+                            .Some(p) => if hash32_eq(p, peer) && !broker_swarm_ready(st, run_id) {
+                                broker_swarm_clear_producer(mut st, run_id)
+                            },
+                            .None => {},
+                        }
                     },
                 }
-            } else {
-                idx = idx + 1u64
             }
+            idx = idx + 1u64
         }
         chosen
     } } catch { _ => ? }
     out
+}
+
+priv fn home_pull_next_lease(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, plan: HomeSelect, peer: Hash32, owner: Owner, now_ms: u64) -> Option<(Id16, Vec<Unit>)> {
+    if broker_is_revoked(h, peer) {
+        return .None
+    }
+    let pulled: Option<(Id16, Vec<Unit>)> = h.with_mutex { mut st =>
+        let out: Option<(Id16, Vec<Unit>)> = .None
+        match home_peer_index(st, peer) {
+            .Some(pi) => {
+                if !hash32_eq(st.peers[pi].owner.peer, owner.peer) || st.peers[pi].owner.epoch != owner.epoch {
+                    return out
+                }
+                if !hash32_eq(st.peers[pi].profile, plan.profile) {
+                    return out
+                }
+                let ri: Option<u64> = .None
+                let i: u64 = 0u64
+                while i < st.runs.len() {
+                    if id16_eq(st.runs[i].id, plan.run) {
+                        ri = .Some(i)
+                        break
+                    }
+                    i = i + 1u64
+                }
+                let Some(idx) = ri else { return out }
+                if st.runs[idx].cancelled || sched_complete(st.runs[idx].scheduler) {
+                    return out
+                }
+                if st.runs[idx].declined.contains(peer) {
+                    return out
+                }
+                let recipe = st.runs[idx].spec.recipe
+                if st.peers[pi].device != recipe.device || hash32_eq(st.peers[pi].profile, UNKNOWN_GPU) {
+                    return out
+                }
+                if sched_pending(st.runs[idx].scheduler) == 0u32 {
+                    return out
+                }
+                match sched_pull(mut st.runs[idx].scheduler, owner, 1u32, now_ms) {
+                    .Some(lease) => {
+                        st.peers[pi].state = .Rendering
+                        st.peers[pi].last_seen_ms = now_ms
+                        out = .Some((lease.attempt, lease.units))
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        out
+    }
+    match pulled {
+        .Some(pair) => {
+            broker_note_change(h)
+            .Some(pair)
+        },
+        .None => .None,
+    }
 }
 
 priv fn home_note_peer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32, owner: Owner, state: PeerState, reason: str, now_ms: u64) -> () {
@@ -1588,6 +2114,7 @@ priv fn home_note_peer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, pee
             i = i + 1u64
         }
     }
+    broker_note_change(h)
 }
 
 // ---------------------------------------------------------------------------
@@ -1627,19 +2154,68 @@ priv fn home_release_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         if !active {
             return
         }
-        let label = reason.label()
+        let reason_s = match reason {
+            .LocalPriority => "local_priority",
+            .NoSandbox => "no_sandbox",
+            .CacheFull => "cache_full",
+            .RelayBudget => "relay_budget",
+            .Timeout => "worker_timeout",
+            .Invalid => "invalid_result",
+            .Cancelled => "cancelled",
+            .Revoked => "revoked",
+            .AbiMismatch => "abi_mismatch",
+            .Warming => "warming",
+            .AssetOutsideRoot => "asset_outside_root",
+            .LocalOnly => "local_only",
+            .StaleLease => "stale_lease_rejected",
+            _ => "worker_render_failed",
+        }
+        let error_code = ""
         let detail = if has_diag { diag.detail() } else { "" }
+        match wire_reason_render_failure(reason) {
+            .Some(pair) => {
+                error_code = pair.0
+                if detail.len() == 0u64 {
+                    detail = pair.1
+                }
+            },
+            .None => {},
+        }
+        let hint = if reason_s == "worker_render_failed" { "Check the worker render diagnostics and retry." } else { "" }
+        let worker_hex = hex_encode_32(peer.raw)
         let rj: u64 = 0u64
         while rj < st.runs.len() {
             if id16_eq(st.runs[rj].id, run_id) {
-                let Some(run) = st.runs.try_remove(rj) else {
-                    break
+                sched_release(mut st.runs[rj].scheduler, owner)
+                let sig9 = match diag.signal {
+                    .Some(sig) => has_diag && sig == 9u8,
+                    .None => false,
                 }
-                sched_release(mut run.scheduler, owner)
-                if run.refusal is .None {
-                    run.refusal = .Some(BrokerRefusal { reason: label, detail: detail, hint: "" })
+                let unpinned = match st.runs[rj].spec.worker {
+                    .Some(_) => false,
+                    .None => true,
                 }
-                st.runs.push(run)
+                let restart = reason == .RenderCrash && sig9 && unpinned && !st.runs[rj].restarted.contains(peer)
+                if restart {
+                    st.runs[rj].restarted.push(peer)
+                } else if reason != .LocalPriority && !st.runs[rj].declined.contains(peer) {
+                    st.runs[rj].declined.push(peer)
+                }
+                match broker_swarm_producer(st, run_id) {
+                    .Some(p) => if hash32_eq(p, peer) && !broker_swarm_ready(st, run_id) {
+                        broker_swarm_clear_producer(mut st, run_id)
+                    },
+                    .None => {},
+                }
+                if st.runs[rj].refusal is .None || reason_s == "worker_render_failed" {
+                    st.runs[rj].refusal = .Some(BrokerRefusal {
+                        reason: reason_s.clone(),
+                        detail: detail.clone(),
+                        hint: hint.clone(),
+                        worker: worker_hex.clone(),
+                        error_code: error_code.clone(),
+                    })
+                }
                 break
             }
             rj = rj + 1u64
@@ -1648,12 +2224,14 @@ priv fn home_release_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         while pj < st.peers.len() {
             if hash32_eq(st.peers[pj].id, peer) && hash32_eq(st.peers[pj].owner.peer, owner.peer) && st.peers[pj].owner.epoch == owner.epoch {
                 st.peers[pj].state = .Yielded
+                st.peers[pj].reason = reason_s.clone()
                 st.peers[pj].last_seen_ms = now_ms
                 break
             }
             pj = pj + 1u64
         }
     }
+    broker_note_change(h)
 }
 
 priv fn home_credit_ready(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32, owner: Owner, credit: Option<bool>, now_ms: u64) -> () fails { FarmError } {
@@ -1666,11 +2244,7 @@ priv fn home_credit_ready(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
         }
         let ri: u64 = 0u64
         while ri < st.runs.len() {
-            let Some(run) = st.runs.try_remove(ri) else {
-                break
-            }
-            sched_release(mut run.scheduler, owner)
-            st.runs.push(run)
+            sched_release(mut st.runs[ri].scheduler, owner)
             ri = ri + 1u64
         }
         match credit {
@@ -1686,6 +2260,7 @@ priv fn home_credit_ready(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
         }
         st.peers[pi].last_seen_ms = now_ms
     } } catch { _ => ? }
+    broker_note_change(h)
 }
 
 priv fn home_capacity_refusal(quota: bool, required: u64, available: u64) -> BrokerRefusal {
@@ -1712,6 +2287,7 @@ priv fn home_set_run_refusal(h: view std.sync.Shared<std.sync.Mutex<BrokerState>
             i = i + 1u64
         }
     }
+    broker_note_change(h)
 }
 
 priv fn home_peer_set_reason(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32, owner: Owner, state: PeerState, now_ms: u64) -> () {
@@ -1726,6 +2302,7 @@ priv fn home_peer_set_reason(h: view std.sync.Shared<std.sync.Mutex<BrokerState>
             i = i + 1u64
         }
     }
+    broker_note_change(h)
 }
 
 // ---------------------------------------------------------------------------
@@ -1733,71 +2310,55 @@ priv fn home_peer_set_reason(h: view std.sync.Shared<std.sync.Mutex<BrokerState>
 // ---------------------------------------------------------------------------
 
 
-priv fn home_fetch_chunk_leaf_raw(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, run_id: Id16, manifest: ManManifest, index: u32) -> (Vec<u8>, Hash32, Hash32, u32) fails { FarmError } {
+priv fn home_fetch_chunk_leaf_raw(bundle: [u8], manifest: ManManifest, index: u32) -> (Vec<u8>, Hash32, Hash32, u32) fails { FarmError } {
     if index.to_u64() >= manifest.chunks.len() {
         fail home_ferr(.Protocol, "input index ${index.to_u64()} is outside the manifest")
     }
     let ii = index.to_u64()
-    let off: u64 = 0u64
-    let j: u64 = 0u64
-    while j < ii {
-        off = off + manifest.chunks[j].len.to_u64()
-        j = j + 1u64
-    }
+    let bounds = man_manifest_bounds(manifest, man_manifest_version(manifest), index)?
+    let off = bounds.0
+    let end = bounds.1
     let len = manifest.chunks[ii].len
     let sha = manifest.chunks[ii].sha256
     let b3 = manifest.chunks[ii].blake3
-    let fetched = try { h.with_mutex { mut st =>
-        let out: Option<Vec<u8>> = .None
-        let i: u64 = 0u64
-        while i < st.runs.len() {
-            if id16_eq(st.runs[i].id, run_id) {
-                let total = st.runs[i].bundle.len()
-                if off + len.to_u64() > total {
-                    fail home_ferr(.Protocol, "manifest leaf exceeds the stored bundle bytes")
-                }
-                out = .Some(st.runs[i].bundle[off..off + len.to_u64()].to_vec())
-                break
-            }
-            i = i + 1u64
-        }
-        out
-    } } catch { _ => ? }
-    let Some(bytes) = fetched else {
-        fail home_ferr(.Closed, "run closed while serving an input leaf")
+    if end > bundle.len() {
+        fail home_ferr(.Protocol, "manifest leaf exceeds the stored bundle bytes")
     }
-    (bytes, sha, b3, len)
+    (bundle[off..end].to_vec(), sha, b3, len)
 }
 
-priv fn home_send_leaf_acked(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut wire: HomeWire, epoch: u64, run_id: Id16, offer: Id16, kind: u32, index: u32, request_seq: u64, data: [u8], sha: Hash32, b3: Hash32, framed: bool) needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+priv fn home_send_leaf_acked(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, run_id: Id16, offer: Id16, kind: u32, index: u32, request_seq: u64, data: [u8], sha: Hash32, b3: Hash32, framed: bool) needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     let _ = h
     home_send_bulk_leaf(conn, epoch, run_id, offer, kind, index, request_seq, data, sha, b3, framed)?
     let transfer = home_credit_id(request_seq, index, false)
-    home_wait_data_ack(h, stream, mut wire, transfer, sha, home_now_ms() + TRANSFER_IDLE_MS)?
+    home_wait_data_ack(h, conn, stream, mut ww, mut rw, transfer, sha, home_now_ms() + TRANSFER_IDLE_MS)?
 }
 
-priv fn home_send_need_leaves(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut wire: HomeWire, epoch: u64, plan: HomeSelect, kind: u32, indices: Vec<u32>, request_seq: u64, framed: bool) needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+priv fn home_send_need_leaves(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, plan: HomeSelect, kind: u32, indices: Vec<u32>, request_seq: u64, framed: bool) needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     let i: u64 = 0u64
     while i < indices.len() {
         let index = indices[i]
         if kind == home_KIND_MANIFEST {
             let sha = Hash32 { raw: sha256_bytes(plan.descriptor.view_of()) }
             let b3 = Hash32 { raw: blake3_bytes(plan.descriptor.view_of()) }
-            home_send_leaf_acked(h, conn, stream, mut wire, epoch, plan.run, plan.offer, kind, index, request_seq, plan.descriptor.view_of(), sha, b3, framed)?
+            home_send_leaf_acked(h, conn, stream, mut ww, mut rw, epoch, plan.run, plan.offer, kind, index, request_seq, plan.descriptor.view_of(), sha, b3, framed)?
         } else {
-            let fetched = home_fetch_chunk_leaf_raw(h, plan.run, plan.manifest, index)?
+            let fetched = home_fetch_chunk_leaf_raw(plan.bundle.view_of(), plan.manifest, index)?
             let (data, sha, b3, _clen) = fetched
-            home_send_leaf_acked(h, conn, stream, mut wire, epoch, plan.run, plan.offer, kind, index, request_seq, data.view_of(), sha, b3, framed)?
+            home_send_leaf_acked(h, conn, stream, mut ww, mut rw, epoch, plan.run, plan.offer, kind, index, request_seq, data.view_of(), sha, b3, framed)?
         }
         i = i + 1u64
     }
 }
 
-priv fn home_accept_result_image(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut wire: HomeWire, epoch: u64, run_id: Id16, offer: Id16, attempt: Id16, ordinal: u32, receipt: HomeResultReceipt, recipe: Recipe, framed: bool) -> Vec<u8> needs { FarmTransport, std.sys.Clock, FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_accept_result_image(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, run_id: Id16, offer: Id16, attempt: Id16, ordinal: u32, receipt: HomeResultReceipt, recipe: Recipe, framed: bool) -> Vec<u8> needs { FarmTransport, std.sys.Clock, FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
     let _ = h
-    let seq_t = home_send_receive(stream, mut wire, attempt, ordinal, home_KIND_TABLE, home_single_index(0u32))?
+    if home_conn_closed(conn) {
+        fail home_ferr(.Closed, "worker connection closed before result upload")
+    }
+    let seq_t = home_send_receive(stream, mut ww, attempt, ordinal, home_KIND_TABLE, home_single_index(0u32))?
     let table = home_recv_table_leaf(conn, epoch, run_id, offer, attempt, ordinal, receipt.chunk_table_root, framed)?
-    home_send_data_ack(stream, mut wire, home_credit_id(seq_t, 0u32, true), receipt.chunk_table_root)?
+    home_send_data_ack(stream, mut ww, home_credit_id(seq_t, 0u32, true), receipt.chunk_table_root)?
     let manifest = man_manifest_decode(table)?
     match manifest.ocio {
         .Some(_) => fail home_ferr(.Protocol, "result manifest carries an unexpected native payload"),
@@ -1810,14 +2371,17 @@ priv fn home_accept_result_image(h: view std.sync.Shared<std.sync.Mutex<BrokerSt
     let image = Vec.with_capacity<u8>(cap)
     let i: u64 = 0u64
     while i < manifest.chunks.len() {
+        if home_conn_closed(conn) {
+            fail home_ferr(.Closed, "worker connection closed during result upload")
+        }
         let clen = manifest.chunks[i].len
         let csha = manifest.chunks[i].sha256
         let cb3 = manifest.chunks[i].blake3
         let chash = manifest.chunks[i].hash
         let idx = i.to_u32()
-        let seq_c = home_send_receive(stream, mut wire, attempt, ordinal, home_KIND_OUTPUT, home_single_index(idx))?
+        let seq_c = home_send_receive(stream, mut ww, attempt, ordinal, home_KIND_OUTPUT, home_single_index(idx))?
         let data = home_recv_bulk_leaf(conn, epoch, run_id, offer, true, attempt, true, ordinal, home_KIND_OUTPUT, idx, csha, cb3, clen, framed)?
-        home_send_data_ack(stream, mut wire, home_credit_id(seq_c, idx, true), csha)?
+        home_send_data_ack(stream, mut ww, home_credit_id(seq_c, idx, true), csha)?
         let mc = ManChunk { hash: chash, len: clen, sha256: csha, blake3: cb3 }
         if !man_chunk_check(mc, data.view_of()) {
             fail home_ferr(.Corrupt, "output chunk failed its manifest hash check")
@@ -1831,6 +2395,17 @@ priv fn home_accept_result_image(h: view std.sync.Shared<std.sync.Mutex<BrokerSt
     let digest = Hash32 { raw: sha256_bytes(image.view_of()) }
     if !hash32_eq(digest, receipt.sha256) {
         fail home_ferr(.Corrupt, "assembled result digest does not match the receipt")
+    }
+    let exr_magic = image.len() >= 4u64
+        && image[0u64] == 0x76u8 && image[1u64] == 0x2fu8
+        && image[2u64] == 0x31u8 && image[3u64] == 0x01u8
+    if exr_magic {
+        let v1 = img_validate_exr(image.view_of(), receipt.w, receipt.h, false)
+        if v1.ok { return image }
+        let v2 = img_validate_exr(image.view_of(), receipt.w, receipt.h, true)
+        if v2.ok { return image }
+        let detail = if v1.detail.len() > 0u64 { v1.detail } else { v2.detail }
+        fail home_ferr(.Corrupt, "result EXR failed validation: ${detail}")
     }
     let verdict = img_validate_frame(image.view_of(), .Png, receipt.w, receipt.h)
     if !verdict.ok {
@@ -1874,20 +2449,16 @@ priv fn home_renew_owner_attempt(h: view std.sync.Shared<std.sync.Mutex<BrokerSt
                     ok = false
                     break
                 }
-                let Some(run) = st.runs.try_remove(i) else {
-                    break
-                }
                 if progress {
-                    let noted = sched_note_progress(mut run.scheduler, owner, attempt, now_ms)
+                    let noted = sched_note_progress(mut st.runs[i].scheduler, owner, attempt, now_ms)
                     if noted {
                         ok = true
                     } else {
-                        ok = sched_renew(mut run.scheduler, owner, attempt, now_ms)
+                        ok = sched_renew(mut st.runs[i].scheduler, owner, attempt, now_ms)
                     }
                 } else {
-                    ok = sched_renew(mut run.scheduler, owner, attempt, now_ms)
+                    ok = sched_renew(mut st.runs[i].scheduler, owner, attempt, now_ms)
                 }
-                st.runs.push(run)
                 break
             }
             i = i + 1u64
@@ -1924,32 +2495,49 @@ priv fn home_parse_failed_reason(attempt: Id16, expected: Id16, frame: HomeFrame
     (parsed.1, parsed.2, parsed.3)
 }
 
-priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut wire: HomeWire, epoch: u64, peer: Hash32, owner: Owner, plan: HomeSelect, unit: Unit, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, plan: HomeSelect, unit: Unit, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
     let idle_deadline = home_now_ms() + PROGRESS_DEADLINE_MS
+    let last_rx = home_now_ms()
     let next_renew = home_now_ms() + HEARTBEAT_MS
+    let next_beat = last_rx + HEARTBEAT_MS
+    let ping_nonce = 1u64
     let receipt: Option<HomeResultReceipt> = .None
     while receipt is .None {
         if stop_is_set(stop) {
             fail home_ferr(.Cancelled, "home is stopping")
         }
         let now = home_now_ms()
+        if home_conn_closed(conn) {
+            fail home_ferr(.Closed, "worker connection closed during render")
+        }
+        if now >= next_beat {
+            let active = Vec.new<Id16>()
+            home_send_ping(stream, mut ww, home_TAG_PING, ping_nonce, active)?
+            ping_nonce = ping_nonce + 1u64
+            next_beat = now + HEARTBEAT_MS
+        }
+        if now - last_rx > home_LIVENESS_MS {
+            fail home_ferr(.Timeout, "worker heartbeat missed during render")
+        }
         if now >= next_renew {
             let alive = home_renew_owner_attempt(h, plan.run, owner, plan.attempt, now, false)?
             if !alive {
                 fail home_ferr(.Conflict, "stale lease")
             }
-            home_send_renew(stream, mut wire, plan.attempt, LEASE_MS.to_u32())?
+            home_send_renew(stream, mut ww, plan.attempt, LEASE_MS.to_u32())?
             next_renew = now + HEARTBEAT_MS
         }
         if now >= idle_deadline {
             fail home_ferr(.Timeout, "render timeout")
         }
-        let Some(frame) = home_poll_frame(stream, mut wire, 250i64)? else {
+        let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
             continue
         }
+        last_rx = home_now_ms()
         let tag = frame.tag
         if tag == home_TAG_PROGRESS {
             let prog = home_parse_progress(frame.body)?
+            broker_run_progress_report(h, plan.run, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
             if id16_eq(prog.0, plan.attempt) && prog.2 == unit.ordinal {
                 idle_deadline = home_now_ms() + PROGRESS_DEADLINE_MS
                 let _ = home_renew_owner_attempt(h, plan.run, owner, plan.attempt, home_now_ms(), true)?
@@ -1968,18 +2556,28 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
                 k = k + 1u64
             }
             home_cfinish(c, frame.body)?
-            home_send_ping(stream, mut wire, home_TAG_PONG, nonce, ids)?
+            home_send_ping(stream, mut ww, home_TAG_PONG, nonce, ids)?
             continue
         }
         if tag == home_TAG_PONG {
             continue
         }
         if tag == home_TAG_CACHE {
-            let _ = home_parse_cache(frame.body)?
+            let cache = home_parse_cache(frame.body)?
+            broker_peer_cache_report(h, peer, cache.1, cache.2, home_now_ms())
             continue
         }
         if tag == home_TAG_LOCALITY {
-            let _ = home_parse_locality(frame.body)?
+            let loc = home_parse_locality(frame.body)?
+            h.with_mutex { mut st =>
+                match home_peer_index(st, peer) {
+                    .Some(pi) => {
+                        st.peers[pi].cluster_id = loc.clone()
+                        broker_bump(mut st)
+                    },
+                    .None => {},
+                }
+            }
             continue
         }
         if tag == home_TAG_YIELD {
@@ -2029,26 +2627,51 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
     if authority != 0u8 {
         fail home_ferr(.Conflict, "stale result")
     }
-    let image = home_accept_result_image(h, conn, stream, mut wire, epoch, plan.run, plan.offer, plan.attempt, unit.ordinal, rc, plan.recipe, framed)?
+    let image = home_accept_result_image(h, conn, stream, mut ww, mut rw, epoch, plan.run, plan.offer, plan.attempt, unit.ordinal, rc, plan.recipe, framed)?
+    broker_run_progress_report(h, plan.run, 0u64, 0u64, 0u64, 0u64, 0u64, image.len(), 0u64, 0u64)
     let digest = home_commit_result(h, plan.run, owner, plan.attempt, unit.ordinal, unit.frame, image, home_now_ms())?
-    home_send_committed(stream, mut wire, plan.attempt, unit.ordinal, digest)?
+    home_send_committed(stream, mut ww, plan.attempt, unit.ordinal, digest)?
     1u8
 }
 
-priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut wire: HomeWire, epoch: u64, peer: Hash32, owner: Owner, plan: HomeSelect, metered: bool, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, move plan: HomeSelect, metered: bool, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
     let expires = home_staging_ms(plan.logical_bytes)
-    home_send_offer(stream, mut wire, plan, expires)?
+    if metered {
+        match broker_swarm_grant_build(h, plan.run, home_now_ms()) {
+            .Some(token) => home_send_swarm_grant(stream, mut ww, plan.run, token)?,
+            .None => {},
+        }
+    }
+    home_send_offer(stream, mut ww, plan, expires)?
     let descriptor_sent = false
     let sent: Vec<u32> = Vec.new<u32>()
     let peer_bytes_seen = false
+    let home_sent: u64 = 0u64
+    let scene_sent: u64 = 0u64
+    let peer_bytes_val: u64 = 0u64
+    let cache_hits_val: u64 = 0u64
     let activity = home_now_ms()
     let next_renew = home_now_ms() + HEARTBEAT_MS
+    let next_beat = home_now_ms() + HEARTBEAT_MS
+    let ping_nonce = 1u64
     let prepared = false
     while !prepared {
         if stop_is_set(stop) {
             fail home_ferr(.Cancelled, "home is stopping")
         }
         let now = home_now_ms()
+        if home_conn_closed(conn) {
+            fail home_ferr(.Closed, "worker connection closed during staging")
+        }
+        if now >= next_beat {
+            let active = Vec.new<Id16>()
+            home_send_ping(stream, mut ww, home_TAG_PING, ping_nonce, active)?
+            ping_nonce = ping_nonce + 1u64
+            next_beat = now + HEARTBEAT_MS
+        }
+        if now - activity > home_LIVENESS_MS {
+            fail home_ferr(.Timeout, "worker heartbeat missed during staging")
+        }
         if now >= next_renew {
             let alive = home_renew_owner_attempt(h, plan.run, owner, plan.attempt, now, false)?
             if !alive {
@@ -2059,7 +2682,7 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
         if now - activity > STAGING_IDLE_MS {
             fail home_ferr(.Timeout, "staging timeout")
         }
-        let Some(frame) = home_poll_frame(stream, mut wire, 250i64)? else {
+        let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
             continue
         }
         activity = home_now_ms()
@@ -2076,10 +2699,16 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
                 k = k + 1u64
             }
             home_cfinish(c, frame.body)?
-            home_send_ping(stream, mut wire, home_TAG_PONG, nonce, ids)?
+            home_send_ping(stream, mut ww, home_TAG_PONG, nonce, ids)?
             continue
         }
-        if tag == home_TAG_PONG || tag == home_TAG_PROGRESS {
+        if tag == home_TAG_PONG {
+            continue
+        }
+        if tag == home_TAG_PROGRESS {
+            let prog = home_parse_progress(frame.body)?
+            let _ = prog
+            broker_run_progress_report(h, plan.run, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
             continue
         }
         if tag == home_TAG_NEED {
@@ -2092,7 +2721,10 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
                     fail home_ferr(.Protocol, "unrequested manifest")
                 }
                 descriptor_sent = true
-                home_send_need_leaves(h, conn, stream, mut wire, epoch, plan, home_KIND_MANIFEST, need.2, frame.seq, framed)?
+                home_send_need_leaves(h, conn, stream, mut ww, mut rw, epoch, plan, home_KIND_MANIFEST, need.2, frame.seq, framed)?
+                home_sent = home_sent + plan.descriptor.len()
+                broker_peer_bytes_report(h, peer, home_sent, peer_bytes_val, cache_hits_val, activity)
+                broker_run_progress_report(h, plan.run, plan.descriptor.len(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
                 continue
             }
             if need.1 == home_KIND_INPUT {
@@ -2100,23 +2732,30 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
                     fail home_ferr(.Protocol, "invalid input window")
                 }
                 let k: u64 = 0u64
+                let batch_bytes: u64 = 0u64
                 while k < need.2.len() {
                     let idx = need.2[k]
                     if idx.to_u64() >= plan.manifest.chunks.len() || sent.contains(idx) {
                         fail home_ferr(.Protocol, "invalid input window")
                     }
                     sent.push(idx)
+                    batch_bytes = batch_bytes + plan.manifest.chunks[idx.to_u64()].len.to_u64()
                     k = k + 1u64
                 }
-                home_send_need_leaves(h, conn, stream, mut wire, epoch, plan, home_KIND_INPUT, need.2, frame.seq, framed)?
+                home_send_need_leaves(h, conn, stream, mut ww, mut rw, epoch, plan, home_KIND_INPUT, need.2, frame.seq, framed)?
+                home_sent = home_sent + batch_bytes
+                scene_sent = scene_sent + batch_bytes
+                cache_hits_val = if plan.logical_bytes > scene_sent + peer_bytes_val { plan.logical_bytes - scene_sent - peer_bytes_val } else { 0u64 }
+                broker_peer_bytes_report(h, peer, home_sent, peer_bytes_val, cache_hits_val, activity)
+                broker_run_progress_report(h, plan.run, batch_bytes, batch_bytes, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
                 continue
             }
             fail home_ferr(.Protocol, "unrequested input")
         }
         if tag == home_TAG_CACHE {
             let cache = home_parse_cache(frame.body)?
-            if !metered || !descriptor_sent || !id16_eq(cache.0, plan.offer) {
-                fail home_ferr(.Protocol, "expected preparation")
+            if metered {
+                broker_peer_cache_report(h, peer, cache.1, cache.2, activity)
             }
             continue
         }
@@ -2125,15 +2764,20 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
             if !descriptor_sent || !id16_eq(pb.0, plan.offer) || peer_bytes_seen {
                 fail home_ferr(.Protocol, "expected preparation")
             }
-            if metered && pb.1 != 0u64 {
-                fail home_ferr(.Protocol, "invalid seed count")
-            }
             peer_bytes_seen = true
+            peer_bytes_val = pb.1
+            cache_hits_val = if plan.logical_bytes > scene_sent + peer_bytes_val { plan.logical_bytes - scene_sent - peer_bytes_val } else { 0u64 }
+            let p2p_ok: u64 = if pb.1 > 0u64 { 1u64 } else { 0u64 }
+            broker_peer_bytes_report(h, peer, home_sent, peer_bytes_val, cache_hits_val, activity)
+            broker_run_progress_report(h, plan.run, 0u64, 0u64, pb.1, 0u64, 0u64, 0u64, 1u64, p2p_ok)
             continue
         }
         if tag == home_TAG_PREPARED {
             let prep = home_parse_prepared(frame.body)?
             if descriptor_sent && id16_eq(prep.0, plan.offer) && hash32_eq(prep.1, plan.digest) && hash32_eq(prep.2, plan.profile) {
+                cache_hits_val = if plan.logical_bytes > scene_sent + peer_bytes_val { plan.logical_bytes - scene_sent - peer_bytes_val } else { 0u64 }
+                broker_peer_bytes_report(h, peer, home_sent, peer_bytes_val, cache_hits_val, activity)
+                broker_run_progress_report(h, plan.run, 0u64, 0u64, 0u64, cache_hits_val, plan.sample_bytes, 0u64, 0u64, 0u64)
                 prepared = true
                 break
             }
@@ -2184,101 +2828,156 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
         }
         fail home_ferr(.Protocol, "expected preparation")
     }
-    let lease_ok = h.with_mutex { mut st =>
-        let ok = false
-        let pi: u64 = 0u64
-        while pi < st.peers.len() {
-            if hash32_eq(st.peers[pi].id, peer) && hash32_eq(st.peers[pi].owner.peer, owner.peer) && st.peers[pi].owner.epoch == owner.epoch {
-                st.peers[pi].state = .Rendering
-                st.peers[pi].last_seen_ms = home_now_ms()
-                ok = true
-                break
+    broker_swarm_set_ready(h, plan.run, peer)
+    let offer = plan.offer
+    let more_leases = true
+    while more_leases {
+        let lease_ok = h.with_mutex { mut st =>
+            let ok = false
+            let pi: u64 = 0u64
+            while pi < st.peers.len() {
+                if hash32_eq(st.peers[pi].id, peer) && hash32_eq(st.peers[pi].owner.peer, owner.peer) && st.peers[pi].owner.epoch == owner.epoch {
+                    st.peers[pi].state = .Rendering
+                    st.peers[pi].last_seen_ms = home_now_ms()
+                    ok = true
+                    break
+                }
+                pi = pi + 1u64
             }
-            pi = pi + 1u64
+            ok
         }
-        ok
-    }
-    if !lease_ok {
-        fail home_ferr(.Auth, "fenced connection")
-    }
-    home_send_lease(stream, mut wire, plan.run, plan.offer, plan.attempt, plan.units)?
-    let started_deadline = home_now_ms() + 15000u64
-    let started = false
-    while !started {
-        if stop_is_set(stop) {
-            fail home_ferr(.Cancelled, "home is stopping")
+        if !lease_ok {
+            fail home_ferr(.Auth, "fenced connection")
         }
-        if home_now_ms() > started_deadline {
-            fail home_ferr(.Timeout, "expected start")
-        }
-        let Some(frame) = home_poll_frame(stream, mut wire, 250i64)? else {
-            continue
-        }
-        let tag = frame.tag
-        if tag == home_TAG_STARTED {
-            let st_p = home_parse_started(frame.body)?
-            if !id16_eq(st_p.0, plan.attempt) || !hash32_eq(st_p.1, plan.profile) {
+        home_send_lease(stream, mut ww, plan.run, plan.offer, plan.attempt, plan.units)?
+        let started_deadline = home_now_ms() + 15000u64
+        let started_rx = home_now_ms()
+        let next_beat = started_rx + HEARTBEAT_MS
+        let ping_nonce = 1u64
+        let started = false
+        while !started {
+            if stop_is_set(stop) {
+                fail home_ferr(.Cancelled, "home is stopping")
+            }
+            let now = home_now_ms()
+            if home_conn_closed(conn) {
+                fail home_ferr(.Closed, "worker connection closed before start")
+            }
+            if now >= next_beat {
+                let active = Vec.new<Id16>()
+                home_send_ping(stream, mut ww, home_TAG_PING, ping_nonce, active)?
+                ping_nonce = ping_nonce + 1u64
+                next_beat = now + HEARTBEAT_MS
+            }
+            if now - started_rx > home_LIVENESS_MS {
+                fail home_ferr(.Timeout, "worker heartbeat missed before start")
+            }
+            if now > started_deadline {
+                fail home_ferr(.Timeout, "expected start")
+            }
+            let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
+                continue
+            }
+            started_rx = home_now_ms()
+            let tag = frame.tag
+            if tag == home_TAG_STARTED {
+                let st_p = home_parse_started(frame.body)?
+                if !id16_eq(st_p.0, plan.attempt) || !hash32_eq(st_p.1, plan.profile) {
+                    fail home_ferr(.Protocol, "expected start")
+                }
+                started = true
+                continue
+            }
+            if tag == home_TAG_PING {
+                let c = BinCur.new()
+                let nonce = home_cvu64(mut c, frame.body)?
+                let count = home_cvu32(mut c, frame.body)?.to_u64()
+                let ids = Vec.with_capacity<Id16>(count)
+                let k: u64 = 0u64
+                while k < count {
+                    ids.push(home_cid16(mut c, frame.body)?)
+                    k = k + 1u64
+                }
+                home_cfinish(c, frame.body)?
+                home_send_ping(stream, mut ww, home_TAG_PONG, nonce, ids)?
+                continue
+            }
+            if tag == home_TAG_PONG {
+                continue
+            }
+            if tag == home_TAG_PROGRESS {
+                let _ = home_parse_progress(frame.body)?
+                broker_run_progress_report(h, plan.run, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                continue
+            }
+            if tag == home_TAG_CACHE {
+                let cache = home_parse_cache(frame.body)?
+                broker_peer_cache_report(h, peer, cache.1, cache.2, home_now_ms())
+                continue
+            }
+            if tag == home_TAG_LOCALITY {
+                let loc = home_parse_locality(frame.body)?
+                h.with_mutex { mut st =>
+                    match home_peer_index(st, peer) {
+                        .Some(pi) => {
+                            st.peers[pi].cluster_id = loc.clone()
+                            broker_bump(mut st)
+                        },
+                        .None => {},
+                    }
+                }
+                continue
+            }
+            if tag == home_TAG_YIELD {
+                let y = home_parse_yield(frame.body)?
+                if id16_eq(y.0, plan.attempt) {
+                    home_release_offer(h, plan.run, peer, owner, y.1, Diagnostic.empty(), false, home_now_ms())
+                    return 1u8
+                }
                 fail home_ferr(.Protocol, "expected start")
             }
-            started = true
-            continue
-        }
-        if tag == home_TAG_PING {
-            let c = BinCur.new()
-            let nonce = home_cvu64(mut c, frame.body)?
-            let count = home_cvu32(mut c, frame.body)?.to_u64()
-            let ids = Vec.with_capacity<Id16>(count)
-            let k: u64 = 0u64
-            while k < count {
-                ids.push(home_cid16(mut c, frame.body)?)
-                k = k + 1u64
+            if tag == home_TAG_FAILED {
+                let parsed = home_parse_failed(frame.body)?
+                if id16_eq(parsed.0, plan.attempt) {
+                    home_release_offer(h, plan.run, peer, owner, parsed.1, parsed.2, parsed.3, home_now_ms())
+                    return 1u8
+                }
+                fail home_ferr(.Protocol, "expected start")
             }
-            home_cfinish(c, frame.body)?
-            home_send_ping(stream, mut wire, home_TAG_PONG, nonce, ids)?
-            continue
-        }
-        if tag == home_TAG_PONG || tag == home_TAG_PROGRESS {
-            continue
-        }
-        if tag == home_TAG_YIELD {
-            let y = home_parse_yield(frame.body)?
-            if id16_eq(y.0, plan.attempt) {
-                home_release_offer(h, plan.run, peer, owner, y.1, Diagnostic.empty(), false, home_now_ms())
-                return 1u8
+            if tag == home_TAG_ERROR {
+                let reason = home_parse_error(frame.body)?
+                if reason == .NoSandbox || reason == .CacheFull {
+                    home_peer_set_reason(h, peer, owner, .Unavailable, home_now_ms())
+                    return 0u8
+                }
+                fail home_ferr(.Protocol, "expected start")
             }
             fail home_ferr(.Protocol, "expected start")
         }
-        if tag == home_TAG_FAILED {
-            let parsed = home_parse_failed(frame.body)?
-            if id16_eq(parsed.0, plan.attempt) {
-                home_release_offer(h, plan.run, peer, owner, parsed.1, parsed.2, parsed.3, home_now_ms())
-                return 1u8
-            }
-            fail home_ferr(.Protocol, "expected start")
-        }
-        if tag == home_TAG_ERROR {
-            let reason = home_parse_error(frame.body)?
-            if reason == .NoSandbox || reason == .CacheFull {
-                home_peer_set_reason(h, peer, owner, .Unavailable, home_now_ms())
+        let u: u64 = 0u64
+        while u < plan.units.len() {
+            let unit = plan.units[u]
+            let status = home_serve_unit(h, conn, stream, mut ww, mut rw, epoch, peer, owner, plan, unit, framed, stop)?
+            if status == 0u8 {
                 return 0u8
             }
-            fail home_ferr(.Protocol, "expected start")
+            if status == 2u8 {
+                return 1u8
+            }
+            u = u + 1u64
         }
-        fail home_ferr(.Protocol, "expected start")
+        let next_opt = home_pull_next_lease(h, plan, peer, owner, home_now_ms())
+        match next_opt {
+            .Some(pair) => {
+                plan.attempt = pair.0
+                plan.units = pair.1
+            },
+            .None => {
+                more_leases = false
+            },
+        }
     }
-    let u: u64 = 0u64
-    while u < plan.units.len() {
-        let unit = plan.units[u]
-        let status = home_serve_unit(h, conn, stream, mut wire, epoch, peer, owner, plan, unit, framed, stop)?
-        if status == 0u8 {
-            return 0u8
-        }
-        if status == 2u8 {
-            return 1u8
-        }
-        u = u + 1u64
-    }
-    home_send_release(stream, mut wire, plan.offer)?
+    home_send_release(stream, mut ww, offer)?
     home_note_peer(h, peer, owner, .Warming, "", home_now_ms())
     1u8
 }
@@ -2287,7 +2986,7 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
 // Direct outbox flush
 // ---------------------------------------------------------------------------
 
-priv fn home_handle_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut wire: HomeWire, epoch: u64, peer: Hash32, owner: Owner, f: HomeFlushReceipt, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_handle_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, f: HomeFlushReceipt, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
     let recipe_opt: Option<Recipe> = .None
     let unit_frame_opt: Option<i32> = .None
     let discard: Option<Reason> = .None
@@ -2327,14 +3026,14 @@ priv fn home_handle_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
     }
     if discard is .Some(r) {
         let reason = match discard { .Some(v) => v, .None => Reason.Cancelled }
-        home_send_flush_discard(stream, mut wire, f.attempt, f.ordinal, reason)?
+        home_send_flush_discard(stream, mut ww, f.attempt, f.ordinal, reason)?
         return 1u8
     }
     if !ok_owner {
         fail home_ferr(.Auth, "fenced connection")
     }
     let Some(recipe) = recipe_opt else {
-        home_send_flush_discard(stream, mut wire, f.attempt, f.ordinal, .Cancelled)?
+        home_send_flush_discard(stream, mut ww, f.attempt, f.ordinal, .Cancelled)?
         return 1u8
     }
     match unit_frame_opt {
@@ -2342,7 +3041,7 @@ priv fn home_handle_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
             fail home_ferr(.Protocol, "invalid flush receipt")
         },
         .None => {
-            home_send_flush_discard(stream, mut wire, f.attempt, f.ordinal, .Cancelled)?
+            home_send_flush_discard(stream, mut ww, f.attempt, f.ordinal, .Cancelled)?
             return 1u8
         },
     }
@@ -2363,21 +3062,477 @@ priv fn home_handle_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, 
         timing_ms: f.timing_ms,
         warning_code_count: 0u64,
     }
-    let image = home_accept_result_image(h, conn, stream, mut wire, epoch, f.run, f.offer, f.attempt, f.ordinal, rc, recipe, framed)?
+    let image = home_accept_result_image(h, conn, stream, mut ww, mut rw, epoch, f.run, f.offer, f.attempt, f.ordinal, rc, recipe, framed)?
     if stop_is_set(stop) {
-        home_send_flush_discard(stream, mut wire, f.attempt, f.ordinal, .Cancelled)?
+        home_send_flush_discard(stream, mut ww, f.attempt, f.ordinal, .Cancelled)?
         return 0u8
     }
     let commit = home_commit_flush_result(h, f.run, owner, f.attempt, f.ordinal, f.frame, image, f.outbox_remaining, home_now_ms())?
     if commit.stale {
-        home_send_flush_discard(stream, mut wire, f.attempt, f.ordinal, .StaleLease)?
+        home_send_flush_discard(stream, mut ww, f.attempt, f.ordinal, .StaleLease)?
         return 1u8
     }
     if !commit.accepted && !commit.duplicate {
-        home_send_flush_discard(stream, mut wire, f.attempt, f.ordinal, .Cancelled)?
+        home_send_flush_discard(stream, mut ww, f.attempt, f.ordinal, .Cancelled)?
         return 1u8
     }
-    home_send_committed(stream, mut wire, f.attempt, f.ordinal, commit.sha256)?
+    home_send_committed(stream, mut ww, f.attempt, f.ordinal, commit.sha256)?
+    1u8
+}
+
+priv fn home_send_remote_run(stream: u64, mut w: HomeWire, run: Id16, offer: Id16, manifest_sha: Hash32, manifest_len: u64, logical: u64) -> () needs { FarmTransport } fails { FarmError } {
+    let body = BinWriter.with_cap(96u64)
+    body.put_raw(run.raw)
+    body.put_raw(offer.raw)
+    body.put_raw(manifest_sha.raw)
+    body.put_var_u64(manifest_len)
+    body.put_var_u64(logical)
+    let _ = home_send_frame(stream, mut w, home_TAG_REMOTE_RUN, BinWriter.into_vec(move body))?
+}
+
+priv fn home_send_pull_scene(stream: u64, mut w: HomeWire, run: Id16, offer: Id16, manifest_sha: Hash32, manifest_len: u64) -> () needs { FarmTransport } fails { FarmError } {
+    let body = BinWriter.with_cap(80u64)
+    body.put_raw(run.raw)
+    body.put_raw(offer.raw)
+    body.put_raw(manifest_sha.raw)
+    body.put_var_u64(manifest_len)
+    let _ = home_send_frame(stream, mut w, home_TAG_PULL_SCENE, BinWriter.into_vec(move body))?
+}
+
+priv fn home_bundle_chunk_bytes(bundle: [u8], manifest: ManManifest, index: u32) -> (Vec<u8>, Hash32, Hash32) fails { FarmError } {
+    if index.to_u64() >= manifest.chunks.len() {
+        fail home_ferr(.Protocol, "remote bulk index is outside the manifest")
+    }
+    let ii = index.to_u64()
+    let bounds = man_manifest_bounds(manifest, man_manifest_version(manifest), index)?
+    let off = bounds.0
+    let end = bounds.1
+    let ch = manifest.chunks[ii]
+    if end > bundle.len() {
+        fail home_ferr(.Protocol, "remote chunk exceeds the staged bundle")
+    }
+    (bundle[off..end].to_vec(), ch.sha256, ch.blake3)
+}
+
+priv fn home_remote_reply_ping(stream: u64, mut w: HomeWire, frame: HomeFrame) -> () needs { FarmTransport } fails { FarmError } {
+    let c = BinCur.new()
+    let nonce = home_cvu64(mut c, frame.body)?
+    let count = home_cvu32(mut c, frame.body)?.to_u64()
+    if count > 64u64 { fail home_ferr(.Protocol, "ping active list exceeds 64") }
+    let ids = Vec.with_capacity<Id16>(count)
+    let k: u64 = 0u64
+    while k < count {
+        ids.push(home_cid16(mut c, frame.body)?)
+        k = k + 1u64
+    }
+    home_cfinish(c, frame.body)?
+    home_send_ping(stream, mut w, home_TAG_PONG, nonce, ids)?
+}
+
+priv fn home_remote_send_need(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, run: Id16, offer: Id16, request_seq: u64, frame: HomeFrame, manifest: ManManifest, descriptor: [u8], manifest_sha: Hash32, bundle: [u8], has_bundle: bool, descriptor_sent: bool, framed: bool) -> bool needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    let need = home_parse_need(frame.body)?
+    if !id16_eq(need.0, offer) {
+        fail home_ferr(.Protocol, "expected remote preparation")
+    }
+    if need.1 == home_KIND_MANIFEST {
+        if descriptor_sent || need.2.len() != 1u64 || need.2[0] != 0u32 {
+            fail home_ferr(.Protocol, "unrequested remote manifest")
+        }
+        let b3 = Hash32 { raw: blake3_bytes(descriptor) }
+        home_send_leaf_acked(h, conn, stream, mut ww, mut rw, epoch, run, offer, home_KIND_MANIFEST, 0u32, request_seq, descriptor, manifest_sha, b3, framed)?
+        return true
+    }
+    if need.1 == home_KIND_INPUT {
+        if !has_bundle || !descriptor_sent || need.2.len() < 1u64 || need.2.len() > home_INPUT_WINDOW {
+            fail home_ferr(.Protocol, "invalid remote input window")
+        }
+        let k: u64 = 0u64
+        while k < need.2.len() {
+            let idx = need.2[k]
+            let fetched = home_bundle_chunk_bytes(bundle, manifest, idx)?
+            let (data, sha, b3) = fetched
+            home_send_leaf_acked(h, conn, stream, mut ww, mut rw, epoch, run, offer, home_KIND_INPUT, idx, request_seq, data.view_of(), sha, b3, framed)?
+            k = k + 1u64
+        }
+        return descriptor_sent
+    }
+    fail home_ferr(.Protocol, "unrequested remote preparation")
+}
+
+priv fn home_drive_remote_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, op: BrokerRemoteOp, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { FarmTransport, std.sys.Fs, std.sys.Clock, FarmOs, std.sys.Random } fails { FarmError } {
+    let _ = owner
+    let spec_opt: Option<RemoteRunSpec> = try { Option.Some(wire_remote_spec_decode(op.spec_bytes.view_of())?) } catch { _ => Option.None }
+    let ext_spec = match spec_opt { .Some(sp) => sp.extensions, .None => ExtSpec.empty() }
+    let caps = h.with_mutex { st => {
+        match home_peer_index(st, peer) {
+            .Some(pi) => {
+                return ExtCaps { target: st.peers[pi].target.clone(), has_blood: st.peers[pi].has_blood, installed: st.peers[pi].extensions.clone() }
+            },
+            .None => {},
+        }
+        ExtCaps { target: "", has_blood: false, installed: Vec.new<InstalledExt>() }
+    } }
+    let ext_plan = home_ext_collect_plan(ext_spec, caps)
+    let local_bundles = ext_plan.0
+    let remote_reqs = ext_plan.1
+    let effective_sources = ext_plan.2
+    if remote_reqs.len() > 0u64 {
+        for ri in 0..remote_reqs.len() {
+            let req = remote_reqs[ri].clone()
+            let raw_req = try { rand_id16()? } catch { CodecError { message } => fail home_cur_fail(message) }
+            let req_id = Id16 { raw: raw_req }
+            let just = Vec.new<ExtRequirement>()
+            just.push(req.clone())
+            let spec = ExtSpec { required: just, sources: effective_sources.clone(), bake_actors: false }
+            let spec_bytes = extb_spec_encode(spec)
+            home_send_ext_fetch(stream, mut ww, req_id, op.offer, spec_bytes.view_of())?
+            let deadline = home_now_ms() + home_EXT_FETCH_TIMEOUT_MS
+            let got = false
+            let fail_detail = ""
+            while !got && fail_detail.len() == 0u64 {
+                if stop_is_set(stop) {
+                    fail home_ferr(.Cancelled, "home is stopping")
+                }
+                if home_conn_closed(conn) {
+                    fail home_ferr(.Closed, "worker closed during extension fetch")
+                }
+                if home_now_ms() > deadline {
+                    fail home_ferr(.Timeout, "extension fetch timed out")
+                }
+                let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
+                    continue
+                }
+                let tag = frame.tag
+                if tag == home_TAG_PING {
+                    let c = BinCur.new()
+                    let nonce = home_cvu64(mut c, frame.body)?
+                    let count = home_cvu32(mut c, frame.body)?.to_u64()
+                    if count > 64u64 { fail home_ferr(.Protocol, "ping active list exceeds 64") }
+                    let ids = Vec.with_capacity<Id16>(count)
+                    let k: u64 = 0u64
+                    while k < count {
+                        ids.push(home_cid16(mut c, frame.body)?)
+                        k = k + 1u64
+                    }
+                    home_cfinish(c, frame.body)?
+                    home_send_ping(stream, mut ww, home_TAG_PONG, nonce, ids)?
+                    continue
+                }
+                if tag == home_TAG_PONG { continue }
+                if tag == home_TAG_PROGRESS {
+                    let _ = home_parse_progress(frame.body)?
+                    continue
+                }
+                if tag == home_TAG_CACHE {
+                    let _ = home_parse_cache(frame.body)?
+                    continue
+                }
+                if tag == home_TAG_LOCALITY {
+                    let _ = home_parse_locality(frame.body)?
+                    continue
+                }
+                if tag == home_TAG_WARMING { continue }
+                if tag == home_TAG_READY {
+                    let _rd = home_parse_ready(frame.body)?
+                    continue
+                }
+                if tag == home_TAG_EXT_READY {
+                    let er = home_parse_ext_ready(frame.body)?
+                    if !id16_eq(er.0, req_id) {
+                        fail home_ferr(.Protocol, "extension ready for another request")
+                    }
+                    if er.1 != req.id {
+                        fail_detail = "worker staged extension '${er.1}' for '${req.id}'"
+                    } else {
+                        got = true
+                    }
+                    continue
+                }
+                if tag == home_TAG_FAILED {
+                    let parsed = home_parse_failed(frame.body)?
+                    if !id16_eq(parsed.0, req_id) {
+                        fail home_ferr(.Protocol, "expected extension failure")
+                    }
+                    if parsed.3 {
+                        fail_detail = parsed.2.detail()
+                    } else {
+                        fail_detail = parsed.1.label()
+                    }
+                    continue
+                }
+                if tag == home_TAG_ERROR {
+                    let reason = home_parse_error(frame.body)?
+                    if reason == .NoSandbox || reason == .CacheFull {
+                        fail_detail = reason.label()
+                    } else {
+                        fail home_ferr(.Protocol, "unexpected worker error during extension fetch")
+                    }
+                    continue
+                }
+                fail home_ferr(.Protocol, "expected extension fetch reply")
+            }
+            if fail_detail.len() > 0u64 {
+                let _ = broker_remote_run_fail(h, op.id, fail_detail.clone())
+                return 2u8
+            }
+        }
+    }
+    if local_bundles.len() > 0u64 {
+        let _ = try { Option.Some(extb_envelope_append(op.bundle_path.clone(), local_bundles.clone())?) } catch {
+            FarmError { kind, message, where_at, fix } => {
+                fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            },
+        }
+    }
+    let bundle = try { std.sys.Fs.read(op.bundle_path.clone()) ? } catch {
+        std.sys.IoError { .. } => fail home_ferr(.Io, "cannot read the staged remote-run bundle")
+    }
+    let manifest = home_remote_manifest_for_bundle(bundle.view_of())
+    let desc = man_manifest_encode(manifest.clone(), man_manifest_version(manifest))?
+    let desc_sha = Hash32 { raw: sha256_bytes(desc.view_of()) }
+    if local_bundles.len() == 0u64 && remote_reqs.len() == 0u64 {
+        if !hash32_eq(desc_sha, op.manifest_sha256) || desc.len() != op.manifest_len {
+            fail home_ferr(.Corrupt, "staged remote-run bundle changed after admission")
+        }
+    }
+    let manifest_len = desc.len()
+    let logical = manifest.len
+    home_send_remote_run(stream, mut ww, op.id, op.offer, desc_sha, manifest_len, logical)?
+    let peer_bytes_reported = false
+    let descriptor_sent = false
+    let deadline = home_now_ms() + 1800000u64
+    let last_rx = home_now_ms()
+    let next_beat = last_rx + HEARTBEAT_MS
+    let ping_nonce = 1u64
+    loop {
+        if stop_is_set(stop) {
+            home_send_release(stream, mut ww, op.offer)?
+            let _ = broker_remote_run_cancel(h, op.id)
+            return 0u8
+        }
+        let now = home_now_ms()
+        if home_conn_closed(conn) {
+            fail home_ferr(.Closed, "worker connection closed during remote run")
+        }
+        if now >= next_beat {
+            let active = Vec.new<Id16>()
+            home_send_ping(stream, mut ww, home_TAG_PING, ping_nonce, active)?
+            ping_nonce = ping_nonce + 1u64
+            next_beat = now + HEARTBEAT_MS
+        }
+        if now - last_rx > home_REMOTE_LIVENESS_MS {
+            fail home_ferr(.Timeout, "worker heartbeat missed during remote run")
+        }
+        if now > deadline {
+            fail home_ferr(.Timeout, "remote run timed out")
+        }
+        let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
+            continue
+        }
+        last_rx = home_now_ms()
+        let tag = frame.tag
+        if tag == home_TAG_PING {
+            home_remote_reply_ping(stream, mut ww, frame)?
+            continue
+        }
+        if tag == home_TAG_PONG || tag == home_TAG_PROGRESS || tag == home_TAG_CACHE || tag == home_TAG_LOCALITY {
+            if tag == home_TAG_PROGRESS { let _ = home_parse_progress(frame.body)? }
+            if tag == home_TAG_CACHE { let _ = home_parse_cache(frame.body)? }
+            continue
+        }
+        if tag == home_TAG_NEED {
+            descriptor_sent = home_remote_send_need(h, conn, stream, mut ww, mut rw, epoch, op.id, op.offer, frame.seq, frame, manifest, desc.view_of(), desc_sha, bundle.view_of(), true, descriptor_sent, framed)?
+            continue
+        }
+        if tag == home_TAG_PEER_BYTES {
+            let pb = home_parse_peer_bytes(frame.body)?
+            if !id16_eq(pb.0, op.offer) || peer_bytes_reported {
+                fail home_ferr(.Protocol, "expected remote run message")
+            }
+            peer_bytes_reported = true
+            continue
+        }
+        if tag == home_TAG_DECLINE {
+            let dec = home_parse_decline(frame.body)?
+            if !id16_eq(dec.0, op.offer) { fail home_ferr(.Protocol, "expected remote decline") }
+            let _ = broker_remote_run_fail(h, op.id, "remote worker declined remote run")
+            home_send_release(stream, mut ww, op.offer)?
+            return 2u8
+        }
+        if tag == home_TAG_FAILED {
+            let parsed = home_parse_failed(frame.body)?
+            if !id16_eq(parsed.0, op.offer) { fail home_ferr(.Protocol, "expected remote failure") }
+            let detail = if parsed.3 { parsed.2.detail() } else { parsed.1.label() }
+            let _ = broker_remote_run_fail(h, op.id, detail)
+            return 2u8
+        }
+        if tag == home_TAG_REMOTE_RUN_DONE {
+            let done = home_parse_remote_done(frame.body)?
+            if !id16_eq(done.0, op.offer) { fail home_ferr(.Protocol, "remote result for another offer") }
+            let done_offer = done.0
+            let done_len = done.1
+            let done_sha = done.2
+            let table_root = done.3
+            let seq_t = home_send_receive(stream, mut ww, done_offer, 0u32, home_KIND_TABLE, home_single_index(0u32))?
+            let table = home_recv_table_leaf(conn, epoch, op.id, op.offer, done_offer, 0u32, table_root, framed)?
+            home_send_data_ack(stream, mut ww, home_credit_id(seq_t, 0u32, true), table_root)?
+            let rm = man_manifest_decode(table)?
+            if rm.ocio is .Some(_) || rm.len != done_len || !hash32_eq(rm.sha256, done_sha) {
+                fail home_ferr(.Protocol, "wrong remote result table")
+            }
+            let result = Vec.with_capacity<u8>(if done_len < 1048576u64 { done_len } else { 1048576u64 })
+            let i: u64 = 0u64
+            while i < rm.chunks.len() {
+                let idx = i.to_u32()
+                let ch = rm.chunks[i]
+                let seq_c = home_send_receive(stream, mut ww, done_offer, 0u32, home_KIND_OUTPUT, home_single_index(idx))?
+                let data = home_recv_bulk_leaf(conn, epoch, op.id, op.offer, true, done_offer, true, 0u32, home_KIND_OUTPUT, idx, ch.sha256, ch.blake3, ch.len, framed)?
+                home_send_data_ack(stream, mut ww, home_credit_id(seq_c, idx, true), ch.sha256)?
+                if !man_chunk_check(ch, data.view_of()) {
+                    fail home_ferr(.Corrupt, "remote result chunk failed its manifest check")
+                }
+                result.push_bytes(data)
+                i = i + 1u64
+            }
+            let result_digest = Hash32 { raw: sha256_bytes(result.view_of()) }
+            if result.len() != done_len || !hash32_eq(result_digest, done_sha) {
+                fail home_ferr(.Corrupt, "remote result payload mismatch")
+            }
+            let _valid = wire_remote_run_result_decode(result.view_of())?
+            home_send_release(stream, mut ww, op.offer)?
+            let _ = broker_remote_run_complete(h, op.id, result)
+            return 1u8
+        }
+        fail home_ferr(.Protocol, "expected remote run message")
+    }
+    1u8
+}
+
+priv fn home_drive_pull_scene(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, op: BrokerRemoteOp, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { FarmTransport, std.sys.Fs, std.sys.Clock, FarmOs } fails { FarmError } {
+    let _ = peer
+    let _ = owner
+    let pin = wire_remote_scene_pin_decode(op.pin_bytes.view_of())?
+    let descriptor = pin.manifest_descriptor.clone()
+    let manifest_sha = pin.manifest_sha256
+    let manifest = man_manifest_decode(descriptor.view_of())?
+    if !hash32_eq(Hash32 { raw: sha256_bytes(descriptor.view_of()) }, manifest_sha)
+        || !hash32_eq(manifest_sha, op.manifest_sha256) || descriptor.len() != op.manifest_len {
+        fail home_ferr(.Protocol, "pinned scene descriptor mismatch")
+    }
+    let raw_len = pin.meta.raw_scene_len
+    let expected_sha = pin.meta.raw_scene_sha256
+    if raw_len == 0u64 || raw_len > manifest.len {
+        fail home_ferr(.Protocol, "pinned scene raw length out of range")
+    }
+    home_send_pull_scene(stream, mut ww, op.id, op.offer, manifest_sha, op.manifest_len)?
+    let descriptor_sent = false
+    let prepared = false
+    let deadline = home_now_ms() + 1800000u64
+    let last_rx = home_now_ms()
+    let next_beat = last_rx + HEARTBEAT_MS
+    let ping_nonce = 1u64
+    while !prepared {
+        if stop_is_set(stop) {
+            home_send_release(stream, mut ww, op.offer)?
+            let _ = broker_remote_run_cancel(h, op.id)
+            return 0u8
+        }
+        let now = home_now_ms()
+        if home_conn_closed(conn) {
+            fail home_ferr(.Closed, "worker connection closed during pull scene")
+        }
+        if now >= next_beat {
+            let active = Vec.new<Id16>()
+            home_send_ping(stream, mut ww, home_TAG_PING, ping_nonce, active)?
+            ping_nonce = ping_nonce + 1u64
+            next_beat = now + HEARTBEAT_MS
+        }
+        if now - last_rx > home_REMOTE_LIVENESS_MS {
+            fail home_ferr(.Timeout, "worker heartbeat missed during pull scene")
+        }
+        if now > deadline { fail home_ferr(.Timeout, "pull scene timed out") }
+        let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else { continue }
+        last_rx = home_now_ms()
+        let tag = frame.tag
+        if tag == home_TAG_PING { home_remote_reply_ping(stream, mut ww, frame)?; continue }
+        if tag == home_TAG_PONG || tag == home_TAG_PROGRESS || tag == home_TAG_CACHE || tag == home_TAG_LOCALITY {
+            if tag == home_TAG_PROGRESS { let _ = home_parse_progress(frame.body)? }
+            continue
+        }
+        if tag == home_TAG_NEED {
+            descriptor_sent = home_remote_send_need(h, conn, stream, mut ww, mut rw, epoch, op.id, op.offer, frame.seq, frame, manifest, descriptor.view_of(), manifest_sha, Vec.new<u8>(), false, descriptor_sent, framed)?
+            continue
+        }
+        if tag == home_TAG_PREPARED {
+            let prep = home_parse_prepared(frame.body)?
+            if descriptor_sent && id16_eq(prep.0, op.offer) && hash32_eq(prep.1, manifest_sha) {
+                prepared = true
+                break
+            }
+            fail home_ferr(.Protocol, "expected pull scene preparation")
+        }
+        if tag == home_TAG_FAILED {
+            let parsed = home_parse_failed(frame.body)?
+            if !id16_eq(parsed.0, op.offer) { fail home_ferr(.Protocol, "expected pull scene failure") }
+            let detail = if parsed.3 { parsed.2.detail() } else { parsed.1.label() }
+            let _ = broker_remote_run_fail(h, op.id, detail)
+            return 2u8
+        }
+        fail home_ferr(.Protocol, "expected pull scene preparation")
+    }
+    let acc: u64 = 0u64
+    let need_chunks: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < manifest.chunks.len() && acc < raw_len {
+        acc = acc + manifest.chunks[ci].len.to_u64()
+        need_chunks = need_chunks + 1u64
+        ci = ci + 1u64
+    }
+    if acc < raw_len { fail home_ferr(.Protocol, "pinned scene manifest shorter than raw scene") }
+    let result = Vec.with_capacity<u8>(if raw_len < 1048576u64 { raw_len } else { 1048576u64 })
+    let remaining: u64 = raw_len
+    let start: u64 = 0u64
+    while start < need_chunks {
+        if stop_is_set(stop) {
+            home_send_release(stream, mut ww, op.offer)?
+            let _ = broker_remote_run_cancel(h, op.id)
+            return 0u8
+        }
+        if home_conn_closed(conn) {
+            fail home_ferr(.Closed, "worker connection closed while pulling scene")
+        }
+        let take: u64 = if need_chunks - start > home_INPUT_WINDOW { home_INPUT_WINDOW } else { need_chunks - start }
+        let batch = Vec.with_capacity<u32>(take)
+        let k: u64 = 0u64
+        while k < take {
+            batch.push((start + k).to_u32())
+            k = k + 1u64
+        }
+        let seq_c = home_send_receive(stream, mut ww, op.offer, 0u32, home_KIND_OUTPUT, batch)?
+        let bi: u64 = 0u64
+        while bi < batch.len() {
+            let idx = batch[bi]
+            let ch = manifest.chunks[idx.to_u64()]
+            let data = home_recv_bulk_leaf(conn, epoch, op.id, op.offer, true, op.offer, true, 0u32, home_KIND_OUTPUT, idx, ch.sha256, ch.blake3, ch.len, framed)?
+            home_send_data_ack(stream, mut ww, home_credit_id(seq_c, idx, true), ch.sha256)?
+            if !man_chunk_check(ch, data.view_of()) {
+                fail home_ferr(.Corrupt, "pinned scene chunk failed its manifest check")
+            }
+            let take_len: u64 = if remaining < data.len() { remaining } else { data.len() }
+            if take_len > 0u64 {
+                result.push_bytes(data[0u64..take_len])
+                remaining = remaining - take_len
+            }
+            bi = bi + 1u64
+        }
+        start = start + take
+    }
+    let result_digest = Hash32 { raw: sha256_bytes(result.view_of()) }
+    if remaining != 0u64 || result.len() != raw_len || !hash32_eq(result_digest, expected_sha) {
+        fail home_ferr(.Corrupt, "pulled scene SHA-256 or length mismatch")
+    }
+    home_send_release(stream, mut ww, op.offer)?
+    let _ = broker_remote_run_complete(h, op.id, result)
     1u8
 }
 
@@ -2389,7 +3544,7 @@ priv fn home_is_render_alpn(alpn: str) -> bool {
     alpn == ALPN_RENDER_V1 || alpn == ALPN_RENDER_SWARM || alpn == ALPN_RENDER_BSG1
 }
 
-priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, s: HomeServer, conn: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, s: HomeServer, conn: u64, mut outcome: HomeConvOutcome, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
     let info = try { FarmTransport.conn_info(conn) ? } catch {
         TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message.clone() }),
     }
@@ -2414,93 +3569,142 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
     let now_ms = home_now_ms()
     let now_secs_i = fos_wall_secs()
     let now_secs = if now_secs_i > 0i64 { now_secs_i.to_u64() } else { 0u64 }
-    let auth: HomeAuthOut = if f0.tag == home_TAG_PAIR {
+    let lan_pair = false
+    let lan_invite = ZERO_ID16
+    let lan_token = ZERO_HASH32
+    let auth_fail = home_ferr(.Auth, "pairing refused")
+    let auth_opt: Option<HomeAuthOut> = if f0.tag == home_TAG_PAIR {
         let pair = home_parse_pair(f0.body)?
-        let out = try { h.with_mutex { mut st =>
-            if native_lane {
-                home_redeem_lan(mut st.trust, peer, pair.0, pair.1, now_secs)?
-                HomeAuthOut { cloud: .None, pairing: true }
-            } else {
-                let cloud: Option<Id16> = .None
-                let cg: u64 = 0u64
-                while cg < st.cloud.grants.len() {
-                    if id16_eq(st.cloud.grants[cg].id, pair.0) {
-                        let g = st.cloud.grants[cg]
-                        cloud = .Some(g.id)
-                        break
+        try {
+            .Some(h.with_mutex { mut st =>
+                if native_lane {
+                    if !trust_peek_invite(st.trust, peer, pair.0, pair.1, now_secs, now_ms) {
+                        if trust_is_revoked(st.trust, peer) {
+                            fail home_ferr(.Revoked, "revoked")
+                        }
+                        fail home_ferr(.Auth, "pairing refused")
                     }
-                    cg = cg + 1u64
-                }
-                match cloud {
-                    .Some(gid) => {
-                        let live = false
-                        let bound_other = false
-                        let gi: u64 = 0u64
-                        while gi < st.cloud.grants.len() {
-                            if id16_eq(st.cloud.grants[gi].id, gid) {
-                                let g = st.cloud.grants[gi]
-                                live = home_cloud_grant_live(g, now_ms)
-                                match g.peer {
-                                    .Some(p) => if !hash32_eq(p, peer) { bound_other = true },
-                                    .None => {},
+                    lan_pair = true
+                    lan_invite = pair.0
+                    lan_token = pair.1
+                    HomeAuthOut { cloud: .None, pairing: true }
+                } else {
+                    let cloud: Option<Id16> = .None
+                    let cg: u64 = 0u64
+                    while cg < st.cloud.grants.len() {
+                        if id16_eq(st.cloud.grants[cg].id, pair.0) {
+                            let g = st.cloud.grants[cg]
+                            cloud = .Some(g.id)
+                            break
+                        }
+                        cg = cg + 1u64
+                    }
+                    match cloud {
+                        .Some(gid) => {
+                            let live = false
+                            let bound_other = false
+                            let gi: u64 = 0u64
+                            while gi < st.cloud.grants.len() {
+                                if id16_eq(st.cloud.grants[gi].id, gid) {
+                                    let g = st.cloud.grants[gi]
+                                    live = home_cloud_grant_live(g, now_ms)
+                                    match g.peer {
+                                        .Some(p) => if !hash32_eq(p, peer) { bound_other = true },
+                                        .None => {},
+                                    }
+                                    break
                                 }
-                                break
+                                gi = gi + 1u64
                             }
-                            gi = gi + 1u64
-                        }
-                        if !live {
-                            fail home_ferr(.Auth, "the cloud invitation has expired")
-                        }
-                        if bound_other {
-                            fail home_ferr(.Auth, "the cloud invitation was already consumed")
-                        }
-                        let bound = bcloud_pool_bind(mut st.cloud, gid, peer, now_ms)
-                        if !bound {
-                            fail home_ferr(.Auth, "pairing refused")
-                        }
-                        HomeAuthOut { cloud: .Some(gid), pairing: true }
-                    },
-                    .None => {
-                        home_redeem_lan(mut st.trust, peer, pair.0, pair.1, now_secs)?
-                        HomeAuthOut { cloud: .None, pairing: true }
-                    },
+                            if !live {
+                                fail home_ferr(.Auth, "the cloud invitation has expired")
+                            }
+                            if bound_other {
+                                fail home_ferr(.Auth, "the cloud invitation was already consumed")
+                            }
+                            let bound = bcloud_pool_bind(mut st.cloud, gid, peer, now_ms)
+                            if !bound {
+                                fail home_ferr(.Auth, "pairing refused")
+                            }
+                            HomeAuthOut { cloud: .Some(gid), pairing: true }
+                        },
+                        .None => {
+                            if !trust_peek_invite(st.trust, peer, pair.0, pair.1, now_secs, now_ms) {
+                                if trust_is_revoked(st.trust, peer) {
+                                    fail home_ferr(.Revoked, "revoked")
+                                }
+                                fail home_ferr(.Auth, "pairing refused")
+                            }
+                            lan_pair = true
+                            lan_invite = pair.0
+                            lan_token = pair.1
+                            HomeAuthOut { cloud: .None, pairing: true }
+                        },
+                    }
                 }
-            }
-        } } catch { _ => ? }
-        out
+            })
+        } catch {
+            FarmError { kind, message, where_at, fix } => {
+                if kind == .Revoked {
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                }
+                auth_fail = FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                .None
+            },
+        }
     } else if f0.tag == home_TAG_RESUME {
         home_parse_resume(f0.body)?
-        let out = try { h.with_mutex { mut st =>
-            if native_lane {
-                if !trust_admitted(st.trust, peer) {
-                    fail home_ferr(.Auth, "no LAN grant")
-                }
-                HomeAuthOut { cloud: .None, pairing: false }
-            } else if trust_admitted(st.trust, peer) {
-                HomeAuthOut { cloud: .None, pairing: false }
-            } else {
-                let found: Option<Id16> = .None
-                let gi: u64 = 0u64
-                while gi < st.cloud.grants.len() {
-                    let g = st.cloud.grants[gi]
-                    match g.peer {
-                        .Some(p) => if hash32_eq(p, peer) && home_cloud_grant_live(g, now_ms) {
-                            found = .Some(g.id)
-                            break
-                        },
-                        .None => {},
+        try {
+            .Some(h.with_mutex { mut st =>
+                if native_lane {
+                    if trust_is_revoked(st.trust, peer) {
+                        fail home_ferr(.Revoked, "revoked")
                     }
-                    gi = gi + 1u64
+                    if !trust_admitted(st.trust, peer) {
+                        fail home_ferr(.Auth, "denied")
+                    }
+                    HomeAuthOut { cloud: .None, pairing: false }
+                } else if trust_admitted(st.trust, peer) {
+                    HomeAuthOut { cloud: .None, pairing: false }
+                } else {
+                    let found: Option<Id16> = .None
+                    let gi: u64 = 0u64
+                    while gi < st.cloud.grants.len() {
+                        let g = st.cloud.grants[gi]
+                        match g.peer {
+                            .Some(p) => if hash32_eq(p, peer) && home_cloud_grant_live(g, now_ms) {
+                                found = .Some(g.id)
+                                break
+                            },
+                            .None => {},
+                        }
+                        gi = gi + 1u64
+                    }
+                    match found {
+                        .Some(gid) => HomeAuthOut { cloud: .Some(gid), pairing: false },
+                        .None => {
+                            if trust_is_revoked(st.trust, peer) {
+                                fail home_ferr(.Revoked, "revoked")
+                            }
+                            fail home_ferr(.Auth, "denied")
+                        },
+                    }
                 }
-                match found {
-                    .Some(gid) => HomeAuthOut { cloud: .Some(gid), pairing: false },
-                    .None => fail home_ferr(.Auth, "no grant"),
+            })
+        } catch {
+            FarmError { kind, message, where_at, fix } => {
+                if kind == .Revoked {
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
                 }
-            }
-        } } catch { _ => ? }
-        out
+                auth_fail = FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                .None
+            },
+        }
     } else {
         fail home_ferr(.Auth, "no grant")
+    }
+    let .Some(auth) = auth_opt else {
+        fail auth_fail
     }
     let epoch = try { rand_nonzero_u64() ? } catch {
         CodecError { message } => fail home_cur_fail(message),
@@ -2529,19 +3733,45 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         }
         home_parse_bsg1(fb.body, caps.device)?
     }
+    let peer_addr_opt: Option<EndpointAddr> = .None
     if metered {
         let fr = home_accept_frame(stream, mut rw, HELLO_MS.to_i64())?
         if fr.tag != home_TAG_ROUTES {
             fail home_ferr(.Protocol, "expected routes")
         }
         let raw_hints = home_parse_routes(fr.body)?
-        let decoded_ok = try { let _addr = decode_endpoint_ticket(raw_hints)?; true } catch { CodecError { .. } => false }
-        let _ = decoded_ok
+        let decoded: Option<EndpointAddr> = try { Option.Some(decode_endpoint_ticket(raw_hints)?) } catch { CodecError { .. } => Option.None }
+        peer_addr_opt = decoded
     }
     let cohort = Cohort { abi: caps.abi, profile: caps.profile, device: caps.device }
     let owner = Owner { peer: peer, epoch: epoch }
     let now_reg = home_now_ms()
-    let registered = try { h.with_mutex { mut st =>
+    let abi_bad = false
+    let reg_error: Option<FarmError> = .None
+    let registered = false
+    let reg_out = try { h.with_mutex { mut st =>
+        let cohort_ok = false
+        if Cohort.valid(cohort) {
+            let ci: u64 = 0u64
+            while ci < st.cohorts.len() {
+                let ours = st.cohorts[ci]
+                if hash32_eq(ours.abi, cohort.abi) && hash32_eq(ours.profile, cohort.profile) && ours.device == cohort.device {
+                    cohort_ok = true
+                    break
+                }
+                ci = ci + 1u64
+            }
+        }
+        if !cohort_ok {
+            abi_bad = true
+            st.reason = "abi_mismatch"
+            match auth.cloud {
+                .Some(gid) => bcloud_pool_reject(mut st.cloud, gid, "abi_mismatch", now_reg),
+                .None => {},
+            }
+            broker_bump(mut st)
+            return false
+        }
         if auth.cloud is .Some(gid) {
             let still = false
             let gi: u64 = 0u64
@@ -2559,30 +3789,15 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                 gi = gi + 1u64
             }
             if !still {
-                fail home_ferr(.Auth, "revoked")
+                fail home_ferr(.Revoked, "revoked")
+            }
+        } else if lan_pair {
+            home_redeem_lan(mut st.trust, peer, lan_invite, lan_token, now_secs)?
+            if !trust_admitted(st.trust, peer) {
+                fail home_ferr(.Revoked, "revoked")
             }
         } else if !trust_admitted(st.trust, peer) {
-            fail home_ferr(.Auth, "revoked")
-        }
-        let cohort_ok = false
-        if Cohort.valid(cohort) {
-            let ci: u64 = 0u64
-            while ci < st.cohorts.len() {
-                let ours = st.cohorts[ci]
-                if hash32_eq(ours.abi, cohort.abi) && hash32_eq(ours.profile, cohort.profile) && ours.device == cohort.device {
-                    cohort_ok = true
-                    break
-                }
-                ci = ci + 1u64
-            }
-        }
-        if !cohort_ok {
-            st.reason = "abi_mismatch"
-            match auth.cloud {
-                .Some(gid) => bcloud_pool_reject(mut st.cloud, gid, "abi_mismatch", now_reg),
-                .None => {},
-            }
-            return false
+            fail home_ferr(.Revoked, "revoked")
         }
         let old_names_host = caps.names_host.clone()
         let old_names_label = caps.names_label.clone()
@@ -2598,39 +3813,44 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         match existing {
             .Some(pi2) => {
                 let old_owner = st.peers[pi2].owner
+                broker_note_peer_epoch(mut st, peer, old_owner.epoch)
+                broker_note_peer_epoch(mut st, peer, owner.epoch)
+                let old_target = st.peers[pi2].target.clone()
                 let old_reconnecting = st.peers[pi2].state == .Reconnecting
                 let ri: u64 = 0u64
                 while ri < st.runs.len() {
-                    let Some(run) = st.runs.try_remove(ri) else {
-                        break
-                    }
                     if old_reconnecting {
-                        let rebound = sched_rebind_owner(mut run.scheduler, old_owner, owner, now_reg)
+                        let rebound = sched_rebind_owner(mut st.runs[ri].scheduler, old_owner, owner, now_reg)
                         let _ = rebound
                     }
-                    sched_release(mut run.scheduler, old_owner)
-                    st.runs.push(run)
+                    sched_release(mut st.runs[ri].scheduler, old_owner)
                     ri = ri + 1u64
                 }
-                let Some(p) = st.peers.try_remove(pi2) else {
-                    return false
-                }
-                p.owner = owner
-                p.device = caps.device
-                p.profile = caps.profile
-                p.abi = caps.abi
-                p.state = .Warming
-                p.grace_until_ms = .None
-                p.last_seen_ms = now_reg
+                st.peers[pi2].owner = owner
+                st.peers[pi2].device = caps.device
+                st.peers[pi2].profile = caps.profile
+                st.peers[pi2].abi = caps.abi
+                st.peers[pi2].state = .Warming
+                st.peers[pi2].grace_until_ms = .None
+                st.peers[pi2].last_seen_ms = now_reg
                 if old_names_host.len() > 0u64 {
-                    p.hostname = old_names_host
+                    st.peers[pi2].hostname = old_names_host
                 }
                 if old_names_label.len() > 0u64 {
-                    p.label = old_names_label
+                    st.peers[pi2].label = old_names_label
                 }
-                st.peers.push(p)
+                if caps.ext_caps.target.len() > 0u64 {
+                    st.peers[pi2].target = caps.ext_caps.target.clone()
+                } else if old_target.len() > 0u64 {
+                    st.peers[pi2].target = old_target
+                }
+                st.peers[pi2].has_blood = caps.ext_caps.has_blood
+                st.peers[pi2].extensions = caps.ext_caps.installed.clone()
+                st.peers[pi2].swarm_addr = peer_addr_opt
+                st.peers[pi2].swarm_metered = metered
             },
             .None => {
+                broker_note_peer_epoch(mut st, peer, owner.epoch)
                 st.peers.push(BrokerPeer {
                     id: peer,
                     owner: owner,
@@ -2642,6 +3862,13 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                     label: caps.names_label.clone(),
                     last_seen_ms: now_reg,
                     grace_until_ms: .None,
+                    reason: "",
+                    target: caps.ext_caps.target.clone(),
+                    has_blood: caps.ext_caps.has_blood,
+                    extensions: caps.ext_caps.installed.clone(),
+                    swarm_addr: peer_addr_opt,
+                    cluster_id: "",
+                    swarm_metered: metered,
                 })
             },
         }
@@ -2659,11 +3886,35 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             .None => {},
         }
         true
-    } } catch { _ => ? }
-    if !registered {
-        home_send_error(stream, mut ww, .AbiMismatch)?
-        fail home_ferr(.Auth, "abi_mismatch")
+    } } catch {
+        FarmError { kind, message, where_at, fix } => {
+            reg_error = .Some(FarmError { kind: kind, message: message, where_at: where_at, fix: fix })
+            false
+        },
     }
+    registered = reg_out
+    if !registered {
+        if abi_bad {
+            home_send_error(stream, mut ww, .AbiMismatch)?
+            let wait_until = home_now_ms() + 500u64
+            while home_now_ms() < wait_until {
+                let still_open = match home_conn_info(conn) {
+                    .Some(info) => !info.closed,
+                    .None => false,
+                }
+                if !still_open {
+                    break
+                }
+                fos_sleep_ms(20u64)
+            }
+            fail home_ferr(.Auth, "abi_mismatch")
+        }
+        let .Some(reg_fail) = reg_error else {
+            fail home_ferr(.Auth, "pairing refused")
+        }
+        fail reg_fail
+    }
+    outcome.owner = .Some(owner)
     let ready = false
     let last_rx = home_now_ms()
     let next_beat = last_rx + HEARTBEAT_MS
@@ -2681,10 +3932,55 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             next_beat = now + HEARTBEAT_MS
         }
         if ready {
-            let plan_opt = home_select_offer(h, peer, owner, cohort.profile, auth.cloud, now)?
-            if plan_opt is .Some(plan) {
+            let op_opt: Option<BrokerRemoteOp> = broker_remote_run_claim(h, peer, owner, now)
+            if op_opt is .Some(op) {
+                if !metered {
+                    let _ = broker_remote_run_fail(h, op.id, "remote operation requires METERED_ALPN worker")
+                    ready = true
+                    continue
+                }
                 ready = false
-                let status = home_serve_offer(h, conn, stream, mut ww, epoch, peer, owner, plan, metered, framed, stop)?
+                let op_id = op.id
+                let drive_res: Result<u8, FarmError> = try {
+                    let status = if op.kind == 1u8 {
+                        home_drive_remote_run(h, conn, stream, mut ww, mut rw, epoch, peer, owner, op, framed, stop)?
+                    } else if op.kind == 2u8 {
+                        home_drive_pull_scene(h, conn, stream, mut ww, mut rw, epoch, peer, owner, op, framed, stop)?
+                    } else {
+                        let _ = broker_remote_run_fail(h, op_id, "unknown remote operation kind")
+                        2u8
+                    }
+                    Result.Ok(status)
+                } catch {
+                    FarmError { kind, message, where_at, fix } => {
+                        let _ = broker_remote_run_fail(h, op_id, message.clone())
+                        .Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix })
+                    },
+                }
+                let status = match drive_res {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+                last_rx = home_now_ms()
+                if status == 0u8 {
+                    running = false
+                }
+                continue
+            }
+            let plan_opt = home_select_offer(h, peer, owner, cohort.profile, auth.cloud, now)?
+            if plan_opt is .Some(plan0) {
+                ready = false
+                let prep = home_prepare_offer_exts(h, conn, stream, mut ww, mut rw, epoch, peer, owner, move plan0, metered, framed, stop)?
+                let plan = prep.0
+                if prep.1 == 1u8 {
+                    home_release_offer(h, plan.run, peer, owner, .Failed, Diagnostic.empty(), false, home_now_ms())
+                    home_set_run_refusal(h, plan.run, "missing_extension", prep.2.clone(), "Provide the required extension and retry.")
+                    home_note_peer(h, peer, owner, .Idle, "", home_now_ms())
+                    broker_note_change(h)
+                    ready = true
+                    continue
+                }
+                let status = home_serve_offer(h, conn, stream, mut ww, mut rw, epoch, peer, owner, move plan, metered, framed, stop)?
                 last_rx = home_now_ms()
                 if status == 0u8 {
                     running = false
@@ -2692,8 +3988,11 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                 continue
             }
         }
-        let Some(frame) = home_poll_frame(stream, mut rw, 200i64)? else {
-            if home_now_ms() - last_rx > READER_IDLE_MS {
+        let Some(frame) = home_poll_frame(stream, mut rw, 10i64)? else {
+            if home_conn_closed(conn) {
+                fail home_ferr(.Closed, "worker connection closed")
+            }
+            if home_now_ms() - last_rx > home_LIVENESS_MS {
                 fail home_ferr(.Timeout, "reader idle before the next heartbeat")
             }
             continue
@@ -2752,10 +4051,20 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             if !id16_is_zero(cache.0) {
                 fail home_ferr(.Protocol, "unsolicited cache report")
             }
+            broker_peer_cache_report(h, peer, cache.1, cache.2, last_rx)
             continue
         }
         if tag == home_TAG_LOCALITY {
-            let _ = home_parse_locality(frame.body)?
+            let loc = home_parse_locality(frame.body)?
+            h.with_mutex { mut st =>
+                match home_peer_index(st, peer) {
+                    .Some(pi) => {
+                        st.peers[pi].cluster_id = loc.clone()
+                        broker_bump(mut st)
+                    },
+                    .None => {},
+                }
+            }
             continue
         }
         if tag == home_TAG_PROGRESS {
@@ -2772,15 +4081,11 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                         if st.runs[i].cancelled {
                             break
                         }
-                        let Some(run) = st.runs.try_remove(i) else {
-                            break
-                        }
-                        ok = sched_renew(mut run.scheduler, owner, rl.2, last_rx)
+                        ok = sched_renew(mut st.runs[i].scheduler, owner, rl.2, last_rx)
                         if !ok {
-                            let expired = sched_expire(mut run.scheduler, last_rx)
+                            let expired = sched_expire(mut st.runs[i].scheduler, last_rx)
                             let _ = expired
                         }
-                        st.runs.push(run)
                         break
                     }
                     i = i + 1u64
@@ -2796,7 +4101,7 @@ priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         }
         if tag == home_TAG_FLUSH_RESULT {
             let fl = home_parse_flush(frame.body)?
-            let status = home_handle_flush(h, conn, stream, mut ww, epoch, peer, owner, fl, framed, stop)?
+            let status = home_handle_flush(h, conn, stream, mut ww, mut rw, epoch, peer, owner, fl, framed, stop)?
             if status == 0u8 {
                 running = false
             }
@@ -2814,10 +4119,25 @@ priv fn home_peer_registered(st: BrokerState, peer: Hash32) -> bool {
     home_peer_index(st, peer) is .Some
 }
 
-priv fn home_unclean_disconnect(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32, now_ms: u64) -> () needs { std.sys.Clock } fails { FarmError } {
+priv fn home_unclean_disconnect(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32, owner_opt: Option<Owner>, now_ms: u64) -> () needs { std.sys.Clock } fails { FarmError } {
+    let Some(check_owner) = owner_opt else { return }
     h.with_mutex { mut st =>
         let Some(pi) = home_peer_index(st, peer) else {
             return
+        }
+        if !hash32_eq(st.peers[pi].owner.peer, check_owner.peer) || st.peers[pi].owner.epoch != check_owner.epoch {
+            return
+        }
+        let ri_c: u64 = 0u64
+        while ri_c < st.runs.len() {
+            let rid = st.runs[ri_c].id
+            match broker_swarm_producer(st, rid) {
+                .Some(p) => if hash32_eq(p, peer) && !broker_swarm_ready(st, rid) {
+                    broker_swarm_clear_producer(mut st, rid)
+                },
+                .None => {},
+            }
+            ri_c = ri_c + 1u64
         }
         if !home_peer_live_auth(st, peer, now_ms) {
             let Some(p) = st.peers.try_remove(pi) else {
@@ -2825,15 +4145,7 @@ priv fn home_unclean_disconnect(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
             }
             let old_owner = p.owner
             p.grace_until_ms = .None
-            let ri: u64 = 0u64
-            while ri < st.runs.len() {
-                let Some(run) = st.runs.try_remove(ri) else {
-                    break
-                }
-                sched_release(mut run.scheduler, old_owner)
-                st.runs.push(run)
-                ri = ri + 1u64
-            }
+            broker_release_peer_leases(mut st, peer, old_owner)
             return
         }
         let old_owner = st.peers[pi].owner
@@ -2841,11 +4153,8 @@ priv fn home_unclean_disconnect(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
         let effective: Option<u64> = .None
         let ri: u64 = 0u64
         while ri < st.runs.len() {
-            let Some(run) = st.runs.try_remove(ri) else {
-                break
-            }
-            if !run.cancelled && !sched_complete(run.scheduler) {
-                match sched_suspend_owner(mut run.scheduler, old_owner, candidate, now_ms) {
+            if !st.runs[ri].cancelled && !sched_complete(st.runs[ri].scheduler) {
+                match sched_suspend_owner(mut st.runs[ri].scheduler, old_owner, candidate, now_ms) {
                     .Some(d) => {
                         effective = match effective {
                             .Some(e) => if d > e { .Some(d) } else { .Some(e) },
@@ -2855,35 +4164,20 @@ priv fn home_unclean_disconnect(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
                     .None => {},
                 }
             }
-            st.runs.push(run)
             ri = ri + 1u64
         }
         match effective {
             .Some(deadline) => {
-                let Some(p) = st.peers.try_remove(pi) else {
-                    return
-                }
-                p.state = .Reconnecting
-                p.grace_until_ms = .Some(deadline)
-                st.peers.push(p)
+                st.peers[pi].state = .Reconnecting
+                st.peers[pi].grace_until_ms = .Some(deadline)
             },
             .None => {
-                let Some(p) = st.peers.try_remove(pi) else {
-                    return
-                }
-                let _ = p
-                let rj: u64 = 0u64
-                while rj < st.runs.len() {
-                    let Some(run) = st.runs.try_remove(rj) else {
-                        break
-                    }
-                    sched_release(mut run.scheduler, old_owner)
-                    st.runs.push(run)
-                    rj = rj + 1u64
-                }
+                let _ = st.peers.try_remove(pi)
+                broker_release_peer_leases(mut st, peer, old_owner)
             },
         }
     }
+    broker_note_change(h)
 }
 
 pub fn home_conversation(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: HomeServer, conn: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
@@ -2894,12 +4188,20 @@ pub fn home_conversation(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, m
     }
     let transient = false
     let proto = false
-    let ok = try { home_conversation_run(h, s, conn, stop)?; true } catch {
+    let revoked = false
+    let denied = false
+    let outcome = HomeConvOutcome { owner: .None }
+    let ok = try { home_conversation_run(h, s, conn, mut outcome, stop)?; true } catch {
         FarmError { kind, message, where_at, fix } => {
-            let _ = message
-            let _ = where_at
             let _ = fix
-            if kind == .Closed || kind == .Timeout || kind == .Io || kind == .Cancelled || kind == .Unavailable {
+            let log_b = std.bytes.of_str("ba-daemon: home conv ended: ${message} (${where_at})\n")
+            let log_n: u64 = 0u64
+            let _ = FarmOs.fd_write(2i32, log_b, 100i32, mut log_n)
+            if kind == .Revoked {
+                revoked = true
+            } else if kind == .Auth && message == "denied" {
+                denied = true
+            } else if kind == .Closed || kind == .Timeout || kind == .Io || kind == .Cancelled || kind == .Unavailable {
                 transient = true
             } else {
                 proto = true
@@ -2910,7 +4212,7 @@ pub fn home_conversation(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, m
     let _ = ok
     let info_end = home_conn_info(conn)
     let transport_drop = false
-    if !proto {
+    if !proto && !revoked && !denied {
         match info_end {
             .Some(info) => {
                 if info.closed {
@@ -2925,23 +4227,53 @@ pub fn home_conversation(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, m
         }
     }
     let Some(peer) = peer_opt else {
-        if proto {
+        if revoked {
+            home_conn_close(conn, CLOSE_REVOKED, "revoked")
+        } else if denied {
+            home_conn_close(conn, 2u32, "denied")
+        } else if proto {
             home_conn_close(conn, 1u32, "protocol")
         }
         return
     }
     let now = home_now_ms()
-    if !transport_drop {
-        let _ = try { broker_disconnect(h, peer, now) ? } catch {
-            FarmError { .. } => {
+    if revoked || denied {
+        match outcome.owner {
+            .Some(ow) => {
+                let _ = try { broker_disconnect_owner(h, peer, ow, now) ? } catch {
+                    FarmError { .. } => {
+                    },
+                }
+            },
+            .None => {
+                let _ = try { broker_disconnect(h, peer, now) ? } catch {
+                    FarmError { .. } => {
+                    },
+                }
             },
         }
-    } else {
-        home_unclean_disconnect(h, peer, now)?
-    }
-    if proto {
-        home_conn_close(conn, 1u32, "protocol")
     } else if !transport_drop {
+        match outcome.owner {
+            .Some(ow) => {
+                let _ = try { broker_disconnect_owner(h, peer, ow, now) ? } catch {
+                    FarmError { .. } => {
+                    },
+                }
+            },
+            .None => {},
+        }
+    } else {
+        home_unclean_disconnect(h, peer, outcome.owner, now)?
+    }
+    if revoked {
+        home_conn_close(conn, CLOSE_REVOKED, "revoked")
+    } else if denied {
+        home_conn_close(conn, 2u32, "denied")
+    } else if proto {
+        home_conn_close(conn, 1u32, "protocol")
+    } else if transport_drop {
+        home_conn_close(conn, 1u32, "control")
+    } else {
         home_conn_close(conn, 0u32, "end")
     }
 }
@@ -2988,9 +4320,9 @@ pub fn home_server_new(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, bin
 
 pub fn home_listen(mut s: HomeServer, port: u16) -> u16 needs { FarmTransport, FarmOs, std.sys.Clock, std.sys.Fs } fails { FarmError } {
     let alpns = Vec.with_capacity<str>(7u64)
-    alpns.push(ALPN_RENDER_V1.clone())
-    alpns.push(ALPN_RENDER_SWARM.clone())
     alpns.push(ALPN_RENDER_BSG1.clone())
+    alpns.push(ALPN_RENDER_SWARM.clone())
+    alpns.push(ALPN_RENDER_V1.clone())
     alpns.push(ALPN_MESH_UPSTREAM.clone())
     alpns.push(ALPN_CAS.clone())
     alpns.push(ALPN_CLOUD_BROKER.clone())
@@ -3012,7 +4344,7 @@ pub fn home_server_id(s: HomeServer) -> Hash32 {
 }
 
 pub fn home_server_address(s: HomeServer) -> Vec<u8> needs { FarmTransport } fails { FarmError } {
-    let raw = try { FarmTransport.addr_bytes(s.endpoint, 0u32) ? } catch {
+    let raw = try { FarmTransport.addr_bytes(s.endpoint, 1u32) ? } catch {
         TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message.clone() }),
     }
     raw
@@ -3183,6 +4515,8 @@ pub fn home_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: H
                             } else {
                                 home_conn_close(c, CLOSE_REVOKED, "revoked")
                             }
+                        } else if broker_is_revoked(h, info.remote_id) {
+                            home_conn_close(c, CLOSE_REVOKED, "revoked")
                         } else {
                             alive = true
                         }
@@ -3251,6 +4585,343 @@ pub fn home_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: H
                 .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
                     let HomeConvArg { h: failed_h, server: failed_server, conn: failed_conn, stop: failed_stop } = failed
                     let _ = failed_server
+                    let _ = error
+                    home_conn_close(failed_conn, 1u32, "busy")
+                    std.sync.Shared.release_mutex(move failed_h)
+                    stop_release(move failed_stop)
+                },
+            }
+        }
+    }
+    let k: u64 = 0u64
+    while k < s.conns.len() {
+        home_conn_close(s.conns[k], 0u32, "end")
+        k = k + 1u64
+    }
+    s.conns = Vec.new<u64>()
+}
+
+// ---------------------------------------------------------------------------
+// Full ALPN server: render, mesh upstream, CAS sync, cloud broker, session watch
+// ---------------------------------------------------------------------------
+
+struct HomeCasArg {
+    pub h: std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    pub cache: std.sync.Shared<std.sync.Mutex<CasState>>,
+    pub conn: u64,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+struct HomeCbArg {
+    pub h: std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    pub cb: CBBroker,
+    pub conn: u64,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+struct HomeWatchArg {
+    pub h: std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    pub hub: WatchHub,
+    pub conn: u64,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn home_alpn_allowed(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, peer: Hash32) -> bool needs { std.sys.Clock } {
+    h.with_mutex { mut st => home_peer_live_auth(st, peer, home_now_ms()) }
+}
+
+priv fn home_alpn_deny(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, peer: Hash32) -> () needs { std.sys.Clock, FarmTransport } {
+    let revoked = broker_is_revoked(h, peer)
+    if revoked {
+        home_conn_close(conn, CLOSE_REVOKED, "revoked")
+    } else {
+        home_conn_close(conn, 2u32, "denied")
+    }
+}
+
+priv fn home_cas_thread(move a: HomeCasArg) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } {
+    let HomeCasArg { h, cache, conn, stop } = move a
+    defer std.sync.Shared.release_mutex(move h)
+    defer std.sync.Shared.release_mutex(move cache)
+    defer stop_release(move stop)
+    let Some(info) = home_conn_info(conn) else {
+        home_conn_close(conn, 1u32, "handshake")
+        return
+    }
+    let peer = info.remote_id
+    while !stop_is_set(stop) {
+        if !home_alpn_allowed(h, peer) {
+            home_alpn_deny(h, conn, peer)
+            return
+        }
+        let acc = try {
+            FarmTransport.accept_stream(conn, 0u32, 200i64)?
+        } catch {
+            TransportError { kind, .. } => {
+                if kind == .Timeout || kind == .Again || kind == .Reset {
+                    continue
+                }
+                return
+            },
+        }
+        let stream = acc.0
+        let is_uni = acc.1
+        if is_uni {
+            home_stream_close(stream, 1u32, 0u32)
+            continue
+        }
+        if stop_is_set(stop) || !home_alpn_allowed(h, peer) {
+            home_stream_close(stream, 1u32, 0u32)
+            return
+        }
+        let req = CSyncReq { token: Vec.new<u8>(), caller_epoch: 0u64, hash: ZERO_HASH32 }
+        let _rc = try {
+            csync_serve_one(cache, stream, req, stop)?
+        } catch {
+            FarmError { .. } => 1i32
+        }
+        home_stream_close(stream, 0u32, 0u32)
+    }
+    let closed = match home_conn_info(conn) {
+        .Some(info) => info.closed,
+        .None => true,
+    }
+    if !closed {
+        home_conn_close(conn, 0u32, "end")
+    }
+}
+
+priv fn home_wait_peer_close(conn: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, FarmOs, FarmTransport } {
+    let waited: u64 = 0u64
+    while waited < 2000u64 {
+        if stop_is_set(stop) || home_conn_closed(conn) {
+            return
+        }
+        fos_sleep_ms(10u64)
+        waited = waited + 10u64
+    }
+}
+
+priv fn home_cb_thread(move a: HomeCbArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+    let HomeCbArg { h, cb, conn, stop } = move a
+    defer std.sync.Shared.release_mutex(move h)
+    defer stop_release(move stop)
+    let _ = try {
+        cb_handle_conn(mut cb, h, conn, stop)?
+        true
+    } catch {
+        FarmError { .. } => false
+    }
+    home_wait_peer_close(conn, stop)
+    let closed = match home_conn_info(conn) {
+        .Some(info) => info.closed,
+        .None => true,
+    }
+    if !closed {
+        home_conn_close(conn, 0u32, "end")
+    }
+}
+
+priv fn home_watch_thread(move a: HomeWatchArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+    let HomeWatchArg { h, hub, conn, stop } = move a
+    defer std.sync.Shared.release_mutex(move h)
+    defer stop_release(move stop)
+    let Some(info) = home_conn_info(conn) else {
+        home_conn_close(conn, 1u32, "handshake")
+        return
+    }
+    let peer = info.remote_id
+    if !home_alpn_allowed(h, peer) {
+        home_alpn_deny(h, conn, peer)
+        return
+    }
+    let local_hub = hub.clone()
+    let listed = watch_peer_allowed(local_hub, peer)
+    if !listed {
+        local_hub.peers.paired.push(peer)
+    }
+    let _ = try {
+        watch_handle_remote(mut local_hub, conn, stop)?
+        true
+    } catch {
+        FarmError { .. } => false
+    }
+    home_wait_peer_close(conn, stop)
+    let closed = match home_conn_info(conn) {
+        .Some(info) => info.closed,
+        .None => true,
+    }
+    if !closed {
+        home_conn_close(conn, 0u32, "end")
+    }
+}
+
+pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: HomeServer, stop: view std.sync.Shared<std.sync.Atomic<bool>>, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, watch: WatchHub, cb: CBBroker) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Net, FarmTransport, ba_bridge.Bridge, std.sys.Threads } fails { FarmError } {
+    if s.endpoint == 0u64 {
+        let bound = home_listen(mut s, s.bind.port)?
+        let _ = bound
+    }
+    csync_allow_all(cache, true)
+    let bag = ThreadBag.new()
+    defer { ThreadBag.join_all(move bag) }
+    let running = true
+    let last_stats: u64 = 0u64
+    while running {
+        if stop_is_set(stop) {
+            running = false
+            break
+        }
+        let _ = bag.reap()
+        let now = home_now_ms()
+        broker_tick_grace(h, now)?
+        if now >= last_stats + 1000u64 {
+            let stats = try { cas_stats(cache)? } catch {
+                FarmError { .. } => CasStats { used_bytes: 0u64, budget_bytes: 0u64, chunks: 0u64 },
+            }
+            broker_set_cache_stats(h, stats.used_bytes, stats.budget_bytes)
+            last_stats = now
+        }
+        let keep = Vec.with_capacity<u64>(s.conns.len())
+        let ci: u64 = 0u64
+        while ci < s.conns.len() {
+            let c = s.conns[ci]
+            let alive = false
+            match home_conn_info(c) {
+                .Some(info) => {
+                    if !info.closed {
+                        let registered = h.with_mutex { mut st => home_peer_registered(st, info.remote_id) }
+                        if registered {
+                            let admitted = h.with_mutex { mut st => home_peer_live_auth(st, info.remote_id, now) }
+                            if admitted {
+                                alive = true
+                            } else {
+                                home_conn_close(c, CLOSE_REVOKED, "revoked")
+                            }
+                        } else if broker_is_revoked(h, info.remote_id) {
+                            home_conn_close(c, CLOSE_REVOKED, "revoked")
+                        } else {
+                            alive = true
+                        }
+                    }
+                },
+                .None => {},
+            }
+            if alive {
+                keep.push(c)
+            }
+            ci = ci + 1u64
+        }
+        s.conns = keep
+        let Some(conn) = home_accept_poll(s.endpoint, home_ACCEPT_POLL_MS) else {
+            continue
+        }
+        let Some(info) = home_conn_info(conn) else {
+            home_conn_close(conn, 1u32, "handshake")
+            continue
+        }
+        let alpn = info.alpn.clone()
+        let peer = info.remote_id
+        let is_render = home_is_render_alpn(alpn)
+        let is_mesh = alpn == ALPN_MESH_UPSTREAM
+        let is_cas = alpn == ALPN_CAS
+        let is_cloud = alpn == ALPN_CLOUD_BROKER
+        let is_watch = alpn == ALPN_SESSION_WATCH
+        if !is_render && !is_mesh && !is_cas && !is_cloud && !is_watch {
+            home_conn_close(conn, 2u32, "denied")
+            continue
+        }
+        if s.conns.len() >= MAX_PEERS {
+            home_conn_close(conn, 1u32, "busy")
+            continue
+        }
+        if is_render || is_mesh {
+            let dup_handshake = h.with_mutex { st =>
+                let dup = false
+                match home_peer_index(st, peer) {
+                    .Some(pi) => {
+                        if st.peers[pi].state == .Warming && now - st.peers[pi].last_seen_ms < HELLO_MS {
+                            dup = true
+                        }
+                    },
+                    .None => {},
+                }
+                dup
+            }
+            if dup_handshake {
+                home_conn_close(conn, 1u32, "handshake")
+                continue
+            }
+        }
+        if is_cas || is_watch {
+            if !home_alpn_allowed(h, peer) {
+                home_alpn_deny(h, conn, peer)
+                continue
+            }
+        }
+        s.conns.push(conn)
+        if is_mesh {
+            let arg = HomeMeshArg { server: home_server_shallow(s), conn: conn, stop: stop_share(stop) }
+            let spawned = std.sys.Thread.spawn(arg, std.sys.Thread.Options {}, home_mesh_thread)
+            match move spawned {
+                .Ok(t) => bag.push(move t),
+                .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
+                    let HomeMeshArg { server: failed_server, conn: failed_conn, stop: failed_stop } = failed
+                    let _ = failed_server
+                    let _ = error
+                    home_conn_close(failed_conn, 1u32, "busy")
+                    stop_release(move failed_stop)
+                },
+            }
+        } else if is_render {
+            let arg = HomeConvArg { h: std.sync.Shared.share(h), server: home_server_shallow(s), conn: conn, stop: stop_share(stop) }
+            let spawned = std.sys.Thread.spawn(arg, std.sys.Thread.Options {}, home_conv_thread)
+            match move spawned {
+                .Ok(t) => bag.push(move t),
+                .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
+                    let HomeConvArg { h: failed_h, server: failed_server, conn: failed_conn, stop: failed_stop } = failed
+                    let _ = failed_server
+                    let _ = error
+                    home_conn_close(failed_conn, 1u32, "busy")
+                    std.sync.Shared.release_mutex(move failed_h)
+                    stop_release(move failed_stop)
+                },
+            }
+        } else if is_cas {
+            let arg = HomeCasArg { h: std.sync.Shared.share(h), cache: cas_share(cache), conn: conn, stop: stop_share(stop) }
+            let spawned = std.sys.Thread.spawn(arg, std.sys.Thread.Options {}, home_cas_thread)
+            match move spawned {
+                .Ok(t) => bag.push(move t),
+                .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
+                    let HomeCasArg { h: failed_h, cache: failed_cache, conn: failed_conn, stop: failed_stop } = failed
+                    let _ = error
+                    home_conn_close(failed_conn, 1u32, "busy")
+                    std.sync.Shared.release_mutex(move failed_h)
+                    std.sync.Shared.release_mutex(move failed_cache)
+                    stop_release(move failed_stop)
+                },
+            }
+        } else if is_cloud {
+            let arg = HomeCbArg { h: std.sync.Shared.share(h), cb: cb.clone(), conn: conn, stop: stop_share(stop) }
+            let spawned = std.sys.Thread.spawn(arg, std.sys.Thread.Options {}, home_cb_thread)
+            match move spawned {
+                .Ok(t) => bag.push(move t),
+                .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
+                    let HomeCbArg { h: failed_h, cb: failed_cb, conn: failed_conn, stop: failed_stop } = failed
+                    let _ = failed_cb
+                    let _ = error
+                    home_conn_close(failed_conn, 1u32, "busy")
+                    std.sync.Shared.release_mutex(move failed_h)
+                    stop_release(move failed_stop)
+                },
+            }
+        } else {
+            let arg = HomeWatchArg { h: std.sync.Shared.share(h), hub: watch.clone(), conn: conn, stop: stop_share(stop) }
+            let spawned = std.sys.Thread.spawn(arg, std.sys.Thread.Options {}, home_watch_thread)
+            match move spawned {
+                .Ok(t) => bag.push(move t),
+                .Err(std.sys.Thread.SpawnError { arg: failed, error }) => {
+                    let HomeWatchArg { h: failed_h, hub: failed_hub, conn: failed_conn, stop: failed_stop } = failed
+                    let _ = failed_hub
                     let _ = error
                     home_conn_close(failed_conn, 1u32, "busy")
                     std.sync.Shared.release_mutex(move failed_h)

@@ -1070,7 +1070,7 @@ priv fn img_exr_parse(data: [u8], expected_w: u32, expected_h: u32, multilayer: 
                 tile_level = lm
                 tile_round = rm
                 seen_tiles = true
-            } else if img_bytes_eq(name.view_of(), b"blockType")
+            } else if img_bytes_eq(name.view_of(), b"type")
                 && img_bytes_eq(typ.view_of(), b"string")
             {
                 let bv = data[val_start..val_end]

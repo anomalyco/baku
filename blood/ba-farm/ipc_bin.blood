@@ -188,8 +188,31 @@ priv fn ipcb_permits_parse(raw: str, scope: Hash32) -> Option<BrokerPermit> need
         raw
     }
     if rest.len() != 32u64 { return .None }
-    let decoded = try { hex_decode_32(rest)? } catch { _ => return Option.None }
-    .Some(BrokerPermit { operation: Hash32 { raw: decoded }, skip_home: skip_home, forward: forward, scope: scope })
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let b = std.text.byte(rest, i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return .None }
+        i = i + 1u64
+    }
+    let decoded = try { hex_decode_16(rest)? } catch { _ => return Option.None }
+    let op = [0u8; 32]
+    let k: u64 = 0u64
+    while k < 16u64 {
+        op[k] = decoded[k]
+        k = k + 1u64
+    }
+    .Some(BrokerPermit { operation: Hash32 { raw: op }, skip_home: skip_home, forward: forward, scope: scope })
+}
+
+priv fn ipcb_permit_id_hex(op: Hash32) -> str needs {} {
+    let raw = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        raw[i] = op.raw[i]
+        i = i + 1u64
+    }
+    hex_encode_16(raw)
 }
 
 priv fn ipcb_scope_gen(root: str, session: str)
@@ -493,9 +516,154 @@ priv fn ipcb_decode_pull_scene_req(body: [u8]) -> IpcbPullSceneReq fails { FarmE
 // Home BFI1 server
 // ---------------------------------------------------------------------------
 
+priv fn ipcb_wait_remote_op(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    s: view IpcStream, op_id: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>)
+    -> BrokerRemoteOp needs { FarmOs, std.sys.Clock, std.sys.Poll } fails { FarmError } {
+    let deadline = fos_now_ms() + 1800000u64
+    let last_beat = fos_now_ms()
+    loop {
+        if stop_is_set(stop) {
+            let _ = broker_remote_run_cancel(h, op_id)
+            fail farm_err_at(.Cancelled, "remote operation cancelled while the broker stopped", "wait for remote operation", "Retry once the farm broker is running.")
+        }
+        let op_opt = broker_remote_op_get(h, op_id)
+        let Some(op) = op_opt else {
+            fail farm_err_at(.Closed, "remote operation disappeared", "wait for remote operation", "Retry the operation.")
+        }
+        if op.state == 2u8 {
+            return op
+        }
+        if op.state == 3u8 {
+            let msg = if op.error.len() > 0u64 { op.error.clone() } else { "remote operation failed".clone() }
+            fail farm_err_at(.RenderFailed, msg, "remote operation", "Check worker status and retry.")
+        }
+        if op.state == 4u8 {
+            fail farm_err_at(.Cancelled, "remote operation was cancelled", "remote operation", "Retry the operation.")
+        }
+        let pr = FarmOs.fd_poll(s.fd, FOS_POLL_IN, 0i32)
+        if pr < 0i32 {
+            let _ = broker_remote_run_cancel(h, op_id)
+            fail farm_err_at(.Closed, "farm IPC socket failed while waiting for a remote operation", "wait for remote operation", "Reconnect and retry.")
+        }
+        if pr > 0i32 {
+            let fr = ipcb_read_frame(s)?
+            match fr {
+                .None => {
+                    let _ = broker_remote_run_cancel(h, op_id)
+                    fail farm_err_at(.Closed, "farm IPC client disconnected during a remote operation", "wait for remote operation", "Reconnect and retry.")
+                },
+                .Some(f) => {
+                    let _ = f.tag
+                },
+            }
+        }
+        let now = fos_now_ms()
+        if now >= last_beat + 5000u64 {
+            ipcb_write_heartbeat(s, 0u64, 0u64, 0u32)?
+            last_beat = now
+        }
+        if now >= deadline {
+            let _ = broker_remote_run_cancel(h, op_id)
+            fail farm_err_at(.Timeout, "remote operation timed out", "wait for remote operation", "Check worker status and retry.")
+        }
+        fos_sleep_ms(25u64)
+    }
+    fail farm_err_at(.Timeout, "remote operation timed out", "wait for remote operation", "Check worker status and retry.")
+}
+
+priv fn ipcb_drive_pinned_render(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    s: view IpcStream, run_id: Id16, total: u32, publication: bool,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>)
+    -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { FarmError } {
+    let delivered: u32 = 0u32
+    let last_beat = fos_now_ms()
+    loop {
+        if stop_is_set(stop) {
+            let _ = try { broker_cancel(h, run_id)?; true } catch { _ => false }
+            fail farm_err_at(.Cancelled, "pinned render cancelled while the broker stopped", "drive pinned render", "Retry once the farm broker is running.")
+        }
+        let ev_opt = broker_next_event(h, run_id, 100u64)?
+        match ev_opt {
+            .None => {
+                fail farm_err_at(.Closed, "pinned render ended without a result", "drive pinned render", "Check farm status and retry.")
+            },
+            .Some(ev) => {
+                match ev {
+                    .Render { attempt, unit } => {
+                        let _ = attempt
+                        let _ = unit
+                        let _ = try { broker_cancel(h, run_id)?; true } catch { _ => false }
+                        ipcb_write_refused(s, "remote_only", "Refusing local Home render for a remote-seeded scene.", "")?
+                        return
+                    },
+                    .Verified { unit, png, elapsed_ms, done } => {
+                        delivered = done
+                        let vw = BinWriter.with_cap(48u64)
+                        ipc_w_unit(mut vw, unit)
+                        vw.put_u64_le(png.len())
+                        vw.put_u64_le(elapsed_ms)
+                        vw.put_u32_le(done)
+                        ipcb_write_frame(s, ipcb_TAG_VERIFIED_FRAME, BinWriter.into_vec(move vw))?
+                        if png.len() > 0u64 {
+                            ipc_raw_write(s, png)?
+                        }
+                    },
+                    .Heartbeat { uploaded_bytes, peer_bytes, done } => {
+                        ipcb_write_heartbeat(s, uploaded_bytes, peer_bytes, done)?
+                    },
+                    .Rendered { other, refusal } => {
+                        if delivered != total {
+                            match refusal {
+                                .Some(r) => ipcb_write_refused(s, r.reason, r.detail, r.hint)?,
+                                .None => ipcb_write_refused(s, "render_failed", "pinned render produced an incomplete frame set", "")?,
+                            }
+                            let _ = try { broker_cancel(h, run_id)?; true } catch { _ => false }
+                            return
+                        }
+                        let rw = BinWriter.with_cap(8u64)
+                        ipcb_w_opt_device(mut rw, other)
+                        ipcb_write_frame(s, ipcb_TAG_RENDERED, BinWriter.into_vec(move rw))?
+                        let accepted = ipcb_wait_published_bfi(s, stop)?
+                        let fin = broker_finish_publication(h, run_id, accepted)?
+                        if !accepted || !fin {
+                            let _ = try { broker_cancel(h, run_id)?; true } catch { _ => false }
+                            ipcb_write_refused(s, "publication_failed", "render output publication was rejected or cancelled", "Check the output directory and retry the render.")?
+                            return
+                        }
+                    },
+                    .Complete { other, refusal } => {
+                        let failed = refusal is .Some(_)
+                        if failed && delivered != total {
+                            match refusal {
+                                .Some(r) => ipcb_write_refused(s, r.reason, r.detail, r.hint)?,
+                                .None => ipcb_write_refused(s, "render_failed", "pinned render failed", "")?,
+                            }
+                            return
+                        }
+                        if delivered != total {
+                            ipcb_write_refused(s, "render_failed", "pinned render produced an incomplete frame set", "")?
+                            return
+                        }
+                        let cw = BinWriter.with_cap(8u64)
+                        ipcb_w_opt_device(mut cw, other)
+                        ipcb_write_frame(s, ipcb_TAG_COMPLETE, BinWriter.into_vec(move cw))?
+                        return
+                    },
+                }
+            },
+        }
+        let now = fos_now_ms()
+        if now >= last_beat + 5000u64 {
+            ipcb_write_heartbeat(s, 0u64, 0u64, delivered)?
+            last_beat = now
+        }
+        let _ = publication
+    }
+}
+
 pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     root: str, s: IpcStream, tag: u8, body: [u8], stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmTransport, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, ba_bridge.Bridge }
     fails { FarmError } {
     let names = h.with_mutex { mut st => st.names.clone() }
     let scope = trust_names_scope(names)
@@ -510,9 +678,86 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
             return
         }
-        ipcb_write_refused(s, "unavailable",
-            "Home remote-run dispatch is not available: this broker build exposes no remote-run start API",
-            "Use a cloud permit through the paired Home cloud broker or wait for a broker with remote-run dispatch.")?
+        let permit_opt: Option<BrokerPermit> = .None
+        if req.permit_raw.len() > 0u64 {
+            match ipcb_permits_parse(req.permit_raw.clone(), req.scope) {
+                .Some(v) => permit_opt = .Some(v),
+                .None => {
+                    ipcb_write_refused(s, "invalid_permit", "invalid cloud operation ID", "Pass cloud:, cloud-only: or cloud-forward: followed by 32 lowercase hex characters.")?
+                    return
+                },
+            }
+        }
+        ipcb_write_frame(s, ipcb_TAG_UPLOAD_READY, Vec.new<u8>())?
+        let stage_dir = std.path.join(root, "remote-run-stage")
+        let path_opt = try { Option.Some(ipcb_stage_exact_bytes(s, stage_dir, req.bundle_len, stop)?) } catch {
+            FarmError { kind, message, where_at, fix } => {
+                let _ = where_at
+                ipcb_write_refused(s, ipcb_err_reason(kind), message, fix)?
+                .None
+            },
+        }
+        let .Some(bundle_path) = path_opt else {
+            return
+        }
+        let manifest_opt: Option<ManManifest> = try {
+            let bundle = std.sys.Fs.read(bundle_path.clone())?
+            Option.Some(home_remote_manifest_for_bundle(bundle.view_of()))
+        } catch {
+            _ => Option.None
+        }
+        let .Some(manifest) = manifest_opt else {
+            ipc_unlink_path(bundle_path)
+            ipcb_write_refused(s, "invalid_request", "failed to read staged remote-run bundle", "Ensure the input bundle is readable and retry.")?
+            return
+        }
+        let desc: Option<Vec<u8>> = try { Option.Some(man_manifest_encode(manifest.clone(), man_manifest_version(manifest))?) } catch {
+            _ => Option.None
+        }
+        let .Some(descriptor) = desc else {
+            ipc_unlink_path(bundle_path)
+            ipcb_write_refused(s, "invalid_request", "failed to encode the remote-run manifest", "Ensure the input bundle is valid and retry.")?
+            return
+        }
+        let manifest_sha = Hash32 { raw: sha256_bytes(descriptor.view_of()) }
+        let manifest_len = descriptor.len()
+        let logical_bytes = manifest.len
+        let started_res = try { Option.Some(broker_remote_run_start(h, req.session.clone(), req.generation, permit_opt, req.worker.clone(), req.spec_bytes.clone(), bundle_path.clone(), manifest_sha, manifest_len, logical_bytes, fos_now_ms())?) } catch {
+            FarmError { message, .. } => {
+                ipc_unlink_path(bundle_path)
+                ipcb_write_refused(s, "remote_run_failed", message, "")?
+                .None
+            },
+        }
+        let .Some(started) = started_res else {
+            return
+        }
+        if !started.ok {
+            ipc_unlink_path(bundle_path)
+            let reason = if started.reason.len() > 0u64 { started.reason.clone() } else { "remote_run_refused".clone() }
+            ipcb_write_refused(s, reason, started.detail, started.hint)?
+            return
+        }
+        let waited = try { Option.Some(ipcb_wait_remote_op(h, s, started.op_id, stop)?) } catch {
+            FarmError { kind, message, where_at, fix } => {
+                let _ = where_at
+                let _ = broker_remote_run_take(h, started.op_id)
+                ipc_unlink_path(bundle_path)
+                ipcb_write_refused(s, ipcb_err_reason(kind), message, fix)?
+                .None
+            },
+        }
+        ipc_unlink_path(bundle_path)
+        let .Some(op) = waited else {
+            return
+        }
+        let _ = broker_remote_run_take(h, started.op_id)
+        let rw = BinWriter.with_cap(8u64)
+        rw.put_u64_le(op.result_bytes.len())
+        ipcb_write_frame(s, ipcb_TAG_REMOTE_RUN_DONE, BinWriter.into_vec(move rw))?
+        if op.result_bytes.len() > 0u64 {
+            ipc_raw_write(s, op.result_bytes)?
+        }
         return
     }
     if tag == ipcb_TAG_START_REMOTE {
@@ -521,10 +766,121 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             ipcb_write_refused(s, "foreign_broker", "request scope does not match this Home broker", "Use the broker that owns this runtime, state and config root.")?
             return
         }
-        let _ = req.generation
-        ipcb_write_refused(s, "unavailable",
-            "Home pinned remote-render dispatch is not available: this broker build exposes no remote-render start API",
-            "Use a cloud permit through the paired Home cloud broker or wait for a broker with remote-render dispatch.")?
+        let spec = try { Option.Some(cb_decode_run_spec(req.spec_bytes.clone())?) } catch {
+            FarmError { .. } => {
+                ipcb_write_refused(s, "invalid_request", "invalid packed RunSpec in START_REMOTE request", "Send a canonical packed RunSpec.")?
+                .None
+            },
+        }
+        let .Some(spec0) = spec else {
+            return
+        }
+        let named = trust_names_lookup(names, spec0.session)?
+        if !ipc_opt_id_eq(named, req.generation) {
+            ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
+            return
+        }
+        let permit_opt: Option<BrokerPermit> = .None
+        if req.permit_raw.len() > 0u64 {
+            match ipcb_permits_parse(req.permit_raw.clone(), req.scope) {
+                .Some(v) => permit_opt = .Some(v),
+                .None => {
+                    ipcb_write_refused(s, "invalid_permit", "invalid cloud operation ID", "Pass cloud:, cloud-only: or cloud-forward: followed by 32 lowercase hex characters.")?
+                    return
+                },
+            }
+        }
+        let pin_opt = try { Option.Some(wire_remote_scene_pin_decode(req.pin_bytes.clone())?) } catch {
+            FarmError { .. } => {
+                ipcb_write_refused(s, "invalid_request", "invalid BRSP0001 scene pin in START_REMOTE request", "Send a valid pinned remote scene.")?
+                .None
+            },
+        }
+        let .Some(pin) = pin_opt else {
+            return
+        }
+        let pull_start = try { Option.Some(broker_pull_scene_peek(h, spec0.session.clone(), req.generation, permit_opt.clone(), req.pin_bytes.clone(), fos_now_ms())?) } catch {
+            FarmError { message, .. } => {
+                ipcb_write_refused(s, "remote_render_refused", message, "Ensure the producer pod is online and retry.")?
+                .None
+            },
+        }
+        let .Some(pull_op_start) = pull_start else {
+            return
+        }
+        if !pull_op_start.ok {
+            let reason = if pull_op_start.reason.len() > 0u64 { pull_op_start.reason.clone() } else { "pull_scene_refused".clone() }
+            ipcb_write_refused(s, reason, pull_op_start.detail, pull_op_start.hint)?
+            return
+        }
+        let pulled = try { Option.Some(ipcb_wait_remote_op(h, s, pull_op_start.op_id, stop)?) } catch {
+            FarmError { kind, message, where_at, fix } => {
+                let _ = where_at
+                let _ = broker_remote_run_take(h, pull_op_start.op_id)
+                ipcb_write_refused(s, ipcb_err_reason(kind), message, fix)?
+                .None
+            },
+        }
+        let .Some(pull_op) = pulled else {
+            return
+        }
+        let _ = broker_remote_run_take(h, pull_op_start.op_id)
+        let scene_bytes = pull_op.result_bytes.clone()
+        let spec = spec0.clone()
+        if permit_opt is .Some(_) {
+            spec.worker = .None
+        } else if spec.worker is .None {
+            spec.worker = .Some(hex_encode_32(pin.seeder_id.raw))
+        }
+        let publication = spec.recipe.product == .Sequence
+        let total = spec.frames.len().to_u32()
+        let start_res = try { Option.Some(broker_start(h, spec, req.generation, permit_opt, req.waiter, req.scene_label, scene_bytes.view_of(), fos_now_ms())?) } catch {
+            FarmError { message, .. } => {
+                ipcb_write_refused(s, "remote_render_refused", message, "Ensure the producer pod is online and retry.")?
+                .None
+            },
+        }
+        let .Some(started) = start_res else {
+            return
+        }
+        if started.kind != 1u8 || started.run_id is .None {
+            let reason = if started.reason.len() > 0u64 { started.reason.clone() } else { "remote_render_refused".clone() }
+            ipcb_write_refused(s, reason, started.detail, started.hint)?
+            return
+        }
+        let run_id = started.run_id ?? ZERO_ID16
+        let drive: Result<(), FarmError> = try {
+            ipcb_drive_pinned_render(h, s, run_id, total, publication, stop)?
+            Result.Ok(())
+        } catch {
+            FarmError { kind, message, where_at, fix } => {
+                let _ = where_at
+                let _ = try { broker_cancel(h, run_id)?; true } catch { _ => false }
+                .Err(FarmError { kind: kind, message: message, where_at: "", fix: fix })
+            },
+        }
+        match drive {
+            .Ok(_) => {},
+            .Err(e) => {
+                let stored: Option<BrokerRefusal> = match broker_find_run(h, run_id) {
+                    .Some(r) => r.refusal,
+                    .None => Option.None,
+                }
+                match stored {
+                    .Some(r) => {
+                        if r.reason.len() > 0u64 {
+                            let _ = try { ipcb_write_refused(s, r.reason.clone(), r.detail.clone(), r.hint.clone())?; true } catch { _ => false }
+                        } else {
+                            let _ = try { ipcb_write_refused(s, ipcb_err_reason(e.kind), e.message.clone(), e.fix.clone())?; true } catch { _ => false }
+                        }
+                    },
+                    .None => {
+                        let _ = try { ipcb_write_refused(s, ipcb_err_reason(e.kind), e.message.clone(), e.fix.clone())?; true } catch { _ => false }
+                    },
+                }
+                return
+            },
+        }
         return
     }
     if tag == ipcb_TAG_PULL_SCENE {
@@ -538,9 +894,58 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
             return
         }
-        ipcb_write_refused(s, "unavailable",
-            "Home remote scene pull is not available: this broker build exposes no remote-scene source API",
-            "Retry once the Home broker provides a pinned remote scene.")?
+        let permit_opt: Option<BrokerPermit> = .None
+        if req.permit_raw.len() > 0u64 {
+            match ipcb_permits_parse(req.permit_raw.clone(), req.scope) {
+                .Some(v) => permit_opt = .Some(v),
+                .None => {
+                    ipcb_write_refused(s, "invalid_permit", "invalid cloud operation ID", "Pass cloud:, cloud-only: or cloud-forward: followed by 32 lowercase hex characters.")?
+                    return
+                },
+            }
+        }
+        let start_res = try { Option.Some(broker_pull_scene(h, req.session.clone(), req.generation, permit_opt, req.pin_bytes.clone(), fos_now_ms())?) } catch {
+            FarmError { message, .. } => {
+                ipcb_write_refused(s, "pull_scene_refused", message, "")?
+                .None
+            },
+        }
+        let .Some(started) = start_res else {
+            return
+        }
+        if !started.ok {
+            let reason = if started.reason.len() > 0u64 { started.reason.clone() } else { "pull_scene_refused".clone() }
+            ipcb_write_refused(s, reason, started.detail, started.hint)?
+            return
+        }
+        let waited = try { Option.Some(ipcb_wait_remote_op(h, s, started.op_id, stop)?) } catch {
+            FarmError { kind, message, where_at, fix } => {
+                let _ = where_at
+                let _ = broker_remote_run_take(h, started.op_id)
+                ipcb_write_refused(s, ipcb_err_reason(kind), message, fix)?
+                .None
+            },
+        }
+        let .Some(op) = waited else {
+            return
+        }
+        let _ = broker_remote_run_take(h, started.op_id)
+        let data = op.result_bytes.clone()
+        let total = data.len()
+        let digest = Hash32 { raw: sha256_bytes(data.view_of()) }
+        let off: u64 = 0u64
+        while off < total {
+            let n: u64 = if total - off > ipcb_STREAM_CHUNK { ipcb_STREAM_CHUNK } else { total - off }
+            let cw = BinWriter.with_cap(4u64)
+            cw.put_u32_le(n.to_u32())
+            ipcb_write_frame(s, ipcb_TAG_SCENE_CHUNK, BinWriter.into_vec(move cw))?
+            ipc_raw_write(s, data[off..off + n])?
+            off = off + n
+        }
+        let dw = BinWriter.with_cap(40u64)
+        dw.put_u64_le(total)
+        dw.put_raw(digest.raw)
+        ipcb_write_frame(s, ipcb_TAG_PULL_DONE, BinWriter.into_vec(move dw))?
         return
     }
     fail farm_err_at(.Protocol, "unknown BFI1 request tag ${tag}", "dispatch Home BFI1 request", "Use matching broker and client builds.")
@@ -600,7 +1005,7 @@ priv fn ipcb_cloud_resolve(w: WorkerState, root: str, scope: Hash32, permit_raw:
             home: .None, ep: 0u64, owned_ep: false,
         }
     }
-    let sel_opt = ipc_cloud_forward_take(root, hex_encode_32(permit.operation.raw))?
+    let sel_opt = ipc_cloud_forward_take(root, ipcb_permit_id_hex(permit.operation))?
     let .Some(selection) = sel_opt else {
         return IpcbCloudResolve {
             ok: false, reason: "invalid_permit",

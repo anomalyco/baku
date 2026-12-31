@@ -10,6 +10,9 @@ pub const led_CHECKSUM_LEN: u64 = 32u64
 pub const led_UNBOUNDED_RESERVE_HORIZON_S: u64 = 3600u64
 pub const led_STOP_ALLOWANCE_S: u64 = 120u64
 pub const led_LEDGER_CONTEXT: str = "Baku cloud farm ledger v1"
+priv const led_ANCHOR_CONTEXT: str = "Baku cloud farm ledger anchor v1"
+priv const led_ANCHOR_LEN: u64 = 57u64
+priv const led_ANCHOR_BODY_LEN: u64 = 25u64
 
 pub struct LedLimits {
     pub max_instances: u32,
@@ -44,6 +47,7 @@ pub struct LedInstance {
     pub recovered: bool = false,
     pub preset: str,
     pub session: str,
+    pub image: str = "",
     pub rate_micro: u64,
     pub actual_rate_micro: Option<u64> = .None,
     pub started_at: u64,
@@ -237,7 +241,7 @@ priv fn led_sub_checked(a: u64, b: u64) -> u64 fails { FarmError } {
 }
 
 priv fn led_over_budget(reason: str, requested: u64, cap: u64) -> FarmError {
-    let msg = "${reason}: ${led_format_usd_micro(requested)} required, ${led_format_usd_micro(cap)} available"
+    let msg = "${reason}: $$${led_format_usd_micro(requested)} required, $$${led_format_usd_micro(cap)} available"
     farm_err(.OverBudget, msg)
 }
 
@@ -276,6 +280,8 @@ pub fn led_validate(l: LedLedger) -> () fails { FarmError } {
             || row.keep_warm_until < row.started_at
             || !led_valid_session_id(row.session)
             || !led_valid_session_id(row.preset)
+            || row.image.len() > 512u64
+            || led_has_control(row.image)
         {
             fail led_corrupt_err()
         }
@@ -376,6 +382,7 @@ pub fn led_reserve(mut l: LedLedger, limits: LedLimits, request: LedRequest, inv
         recovered: false,
         preset: request.preset.clone(),
         session: request.session.clone(),
+        image: "",
         rate_micro: request.rate_micro,
         actual_rate_micro: .None,
         started_at: request.now,
@@ -661,6 +668,36 @@ priv fn led_write_atomic(cloud_dir: str, name: str, data: [u8]) needs { FarmOs }
     let _ = tmp_name
 }
 
+pub fn led_render_instance_w(mut w: JsonWriter, row: LedInstance) {
+    w.begin_obj()
+    w.field_str("tag", row.tag)
+    w.field_str("invite", row.invite)
+    if row.id is .Some(id) {
+        w.field_str("id", id)
+    } else {
+        w.field_null("id")
+    }
+    w.field_bool("observed_live", row.observed_live)
+    w.field_bool("recovered", row.recovered)
+    w.field_str("preset", row.preset)
+    w.field_str("session", row.session)
+    if row.image.len() > 0u64 {
+        w.field_str("image", row.image)
+    }
+    w.field_u64("rate_micro", row.rate_micro)
+    if row.actual_rate_micro is .Some(rate) {
+        w.field_u64("actual_rate_micro", rate)
+    }
+    w.field_u64("started_at", row.started_at)
+    w.field_u64("last_active", row.last_active)
+    w.field_u64("keep_warm_s", row.keep_warm_s)
+    w.field_u64("keep_warm_until", row.keep_warm_until)
+    w.field_u64("expires_at", row.expires_at)
+    w.field_bool("retiring", row.retiring)
+    w.field_u64("reserved_micro", row.reserved_micro)
+    w.end_obj()
+}
+
 priv fn led_render_json(l: LedLedger) -> str {
     let w = JsonWriter.new()
     w.begin_obj()
@@ -669,30 +706,7 @@ priv fn led_render_json(l: LedLedger) -> str {
     w.key("instances")
     w.begin_arr()
     for row in l.instances {
-        w.begin_obj()
-        w.field_str("tag", row.tag)
-        w.field_str("invite", row.invite)
-        if row.id is .Some(id) {
-            w.field_str("id", id)
-        } else {
-            w.field_null("id")
-        }
-        w.field_bool("observed_live", row.observed_live)
-        w.field_bool("recovered", row.recovered)
-        w.field_str("preset", row.preset)
-        w.field_str("session", row.session)
-        w.field_u64("rate_micro", row.rate_micro)
-        if row.actual_rate_micro is .Some(rate) {
-            w.field_u64("actual_rate_micro", rate)
-        }
-        w.field_u64("started_at", row.started_at)
-        w.field_u64("last_active", row.last_active)
-        w.field_u64("keep_warm_s", row.keep_warm_s)
-        w.field_u64("keep_warm_until", row.keep_warm_until)
-        w.field_u64("expires_at", row.expires_at)
-        w.field_bool("retiring", row.retiring)
-        w.field_u64("reserved_micro", row.reserved_micro)
-        w.end_obj()
+        led_render_instance_w(mut w, row)
     }
     w.end_arr()
     w.field_u64("updated_at", l.updated_at)
@@ -708,7 +722,7 @@ priv fn led_json_u64(doc: JsonDoc, node: u32, what: str) -> u64 fails { FarmErro
 
 priv fn led_parse_instance(doc: JsonDoc, node: u32) -> LedInstance fails { FarmError } {
     if !(doc.kind(node) is .Obj) { fail led_corrupt_err() }
-    let allowed = ["tag", "invite", "id", "observed_live", "recovered", "preset", "session", "rate_micro", "actual_rate_micro", "started_at", "last_active", "keep_warm_s", "keep_warm_until", "expires_at", "retiring", "reserved_micro"]
+    let allowed = ["tag", "invite", "id", "observed_live", "recovered", "preset", "session", "image", "rate_micro", "actual_rate_micro", "started_at", "last_active", "keep_warm_s", "keep_warm_until", "expires_at", "retiring", "reserved_micro"]
     if !doc.obj_check_only_keys(node, allowed) { fail led_corrupt_err() }
     let tag_n = doc.obj_get(node, "tag") ?? fail led_corrupt_err()
     let invite_n = doc.obj_get(node, "invite") ?? fail led_corrupt_err()
@@ -748,6 +762,11 @@ priv fn led_parse_instance(doc: JsonDoc, node: u32) -> LedInstance fails { FarmE
             actual = .Some(doc.as_u64(n) ?? fail led_corrupt_err())
         }
     }
+    let image = ""
+    let img_n = doc.obj_get(node, "image")
+    if img_n is .Some(n) {
+        image = doc.as_str(n) ?? fail led_corrupt_err()
+    }
     LedInstance {
         tag: tag,
         invite: invite,
@@ -756,6 +775,7 @@ priv fn led_parse_instance(doc: JsonDoc, node: u32) -> LedInstance fails { FarmE
         recovered: recovered,
         preset: doc.as_str(preset_n) ?? fail led_corrupt_err(),
         session: doc.as_str(session_n) ?? fail led_corrupt_err(),
+        image: image,
         rate_micro: led_json_u64(doc, rate_n, "rate_micro")?,
         actual_rate_micro: actual,
         started_at: led_json_u64(doc, started_n, "started_at")?,
@@ -818,6 +838,61 @@ priv fn led_load_for_open(path: str, provider: str, lock_fd: i32) -> Option<(Led
     res
 }
 
+priv fn led_anchor_path(cloud_dir: str, provider: str) -> str {
+    std.path.join(cloud_dir, ".anchor-${provider}.bin")
+}
+
+priv fn led_anchor_checksum(provider: str, body: [u8]) -> [u8; 32] {
+    let material = Vec.with_capacity<u8>(provider.len() + 1u64 + body.len())
+    material.push_str(provider)
+    material.push_byte(0u8)
+    material.push_bytes(body)
+    blake3_derive(led_ANCHOR_CONTEXT, material.view_of())
+}
+
+priv fn led_anchor_write(cloud_dir: str, provider: str, provider_id: str, min_spent_micro: u64) -> () needs { FarmOs } fails { FarmError } {
+    if !led_is_hex(provider_id, 12u64) { fail led_corrupt_err() }
+    let body = Vec.with_capacity<u8>(led_ANCHOR_BODY_LEN)
+    body.push_str("BLDA")
+    body.push_byte(1u8)
+    body.push_str(provider_id)
+    body.push_u64_le(min_spent_micro)
+    let digest = led_anchor_checksum(provider, body.view_of())
+    body.push_bytes(digest)
+    led_write_atomic(cloud_dir, ".anchor-${provider}.bin", body.view_of())?
+}
+
+priv fn led_anchor_read(cloud_dir: str, provider: str) -> Option<u64> needs { FarmOs } fails { FarmError } {
+    let path = led_anchor_path(cloud_dir, provider)
+    let data_opt = led_read_file(path)?
+    if data_opt is .None { return .None }
+    let data = data_opt ?? return .None
+    if data.len() != led_ANCHOR_LEN { fail led_corrupt_err() }
+    let body = data[0u64..led_ANCHOR_BODY_LEN].to_vec()
+    let digest = led_anchor_checksum(provider, body.view_of())
+    let stored = data[led_ANCHOR_BODY_LEN..data.len()]
+    if !ct_eq_bytes(digest, stored) { fail led_corrupt_err() }
+    if body[0u64] != 66u8 || body[1u64] != 76u8 || body[2u64] != 68u8 || body[3u64] != 65u8 || body[4u64] != 1u8 {
+        fail led_corrupt_err()
+    }
+    let pid = std.text.from_utf8_lossy(body.view_of()[5u64..17u64])
+    if !led_is_hex(pid, 12u64) { fail led_corrupt_err() }
+    let min_spent = std.bytes.load_u64_le(body.view_of(), 17u64)
+    .Some(min_spent)
+}
+
+priv fn led_anchor_present(cloud_dir: str, provider: str) -> bool needs { FarmOs } fails { FarmError } {
+    let opt = led_anchor_read(cloud_dir, provider)?
+    match opt {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn led_missing_ledger_err(provider: str) -> FarmError {
+    farm_err_at(.Invalid, "cloud ledger for provider '${provider}' was deleted; refusing to reset accumulated spend", "cloud ledger open", "Restore ledger-${provider}.bin from backup before running cloud farm commands.")
+}
+
 pub fn led_open(cloud_dir: str, provider: str) -> LedStore needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
     if !led_valid_provider_name(provider) {
         fail farm_err_at(.Invalid, "invalid cloud provider name", "cloud ledger open", "Use a provider name of 1 to 64 lowercase letters, digits and hyphens.")
@@ -839,6 +914,11 @@ pub fn led_open(cloud_dir: str, provider: str) -> LedStore needs { FarmOs, std.s
             has_revision: true,
             revision: digest,
         }
+    }
+    let anchor_present = try { led_anchor_present(cloud_dir.clone(), provider.clone())? } catch { e => { let _ = fos_unlock_close(lock_fd); fail e } }
+    if anchor_present {
+        let _ = fos_unlock_close(lock_fd)
+        fail led_missing_ledger_err(provider)
     }
     let pid = try { rand_hex(6u64)? } catch { _ => { let _ = fos_unlock_close(lock_fd); fail farm_err(.Other, "cloud ledger requires OS randomness") } }
     let ledger = LedLedger {
@@ -868,6 +948,9 @@ pub fn led_load_readonly(cloud_dir: str, provider: str) -> Option<LedLedger> nee
     if loaded is .Some(pair) {
         let (ledger, _digest) = pair
         return .Some(ledger)
+    }
+    if led_anchor_present(cloud_dir.clone(), provider.clone())? {
+        fail led_missing_ledger_err(provider)
     }
     .None
 }
@@ -903,6 +986,12 @@ pub fn led_save(mut s: LedStore) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock
     let digest = led_checksum(s.provider, bytes.view_of())
     bytes.push_bytes(digest)
     led_write_atomic(s.directory, "ledger-${s.provider}.bin", bytes.view_of())?
+    let anchor_prev = led_anchor_read(s.directory.clone(), s.provider.clone())?
+    let mut_min_spent = s.ledger.spent_micro
+    if anchor_prev is .Some(old_min) {
+        if old_min > mut_min_spent { mut_min_spent = old_min }
+    }
+    led_anchor_write(s.directory.clone(), s.provider.clone(), s.ledger.provider_id.clone(), mut_min_spent)?
     s.revision = digest
     s.has_revision = true
 }
@@ -1092,4 +1181,85 @@ pub fn led_instance_packed(i: LedInstance) -> Vec<u8> needs {} {
     w.put_bool(i.retiring)
     w.put_u64_le(i.reserved_micro)
     BinWriter.into_vec(move w)
+}
+
+@derive(Copy, Eq)
+pub struct LedEstimate {
+    pub unit_micro: u64,
+    pub additional_micro: u64,
+    pub hourly_micro: u64,
+    pub total_micro: u64,
+    pub reserve_s: u64,
+}
+
+@derive(Copy, Eq)
+pub struct LedSpend {
+    pub spent_micro: u64,
+    pub reserved_micro: u64,
+    pub active_hourly_micro: u64,
+    pub active: u64,
+}
+
+pub fn led_spend(l: LedLedger, _provider: str, _now_unix: u64) -> LedSpend {
+    let reserved: u64 = 0u64
+    let hourly: u64 = 0u64
+    let active: u64 = 0u64
+    for inst in l.instances {
+        reserved = reserved.saturating_add(inst.reserved_micro)
+        hourly = hourly.saturating_add(inst.rate_micro)
+        active = active.saturating_add(1u64)
+    }
+    LedSpend {
+        spent_micro: l.spent_micro,
+        reserved_micro: reserved,
+        active_hourly_micro: hourly,
+        active: active,
+    }
+}
+
+pub fn led_estimate(
+    limits: LedLimits,
+    active_hourly_micro: u64,
+    spent_micro: u64,
+    rate_micro: u64,
+    count: u32,
+    reserve_s: u64,
+    max_usd_micro: Option<u64>,
+) -> LedEstimate fails { FarmError } {
+    if limits.max_instances == 0u32
+        || limits.max_hourly_micro == 0u64
+        || limits.max_total_micro == 0u64
+        || limits.idle_shutdown_s == 0u64
+        || (limits.max_lifetime_s != 0u64 && limits.idle_shutdown_s > limits.max_lifetime_s)
+        || reserve_s == 0u64
+        || rate_micro == 0u64
+    {
+        fail farm_err(.Invalid, "invalid cloud limits or reservation")
+    }
+    if count.to_u64() > limits.max_instances.to_u64() {
+        fail farm_err(.Invalid, "cloud instance limit exceeded")
+    }
+    let unit = led_charge(rate_micro, reserve_s)?
+    let add = led_mul_checked(unit, count.to_u64())?
+    let requested_hourly = led_mul_checked(rate_micro, count.to_u64())?
+    let hourly = led_add_checked(active_hourly_micro, requested_hourly)?
+    let total = led_add_checked(spent_micro, add)?
+    if hourly > limits.max_hourly_micro {
+        fail led_over_budget("cloud hourly spend limit exceeded", hourly, limits.max_hourly_micro)
+    }
+    if total > limits.max_total_micro {
+        fail led_over_budget("cloud cumulative spend limit exceeded", total, limits.max_total_micro)
+    }
+    if max_usd_micro is .Some(cap) {
+        if add > cap {
+            fail led_over_budget("cloud reservation exceeds --max-usd", add, cap)
+        }
+    }
+    LedEstimate {
+        unit_micro: unit,
+        additional_micro: add,
+        hourly_micro: hourly,
+        total_micro: total,
+        reserve_s: reserve_s,
+    }
 }

@@ -1396,7 +1396,6 @@ fn finish_cloud_trial(sb: &Sandbox, mock: &CloudMock, prop: &str, seen_spent: &m
 /// no worker is ready or only 1 frame remains / `farm == None`), the stale
 /// `.baku-farm-resume.bin` sidecar must still be removed on full completion.
 #[test]
-#[ignore = "known-bug: crates/ba-commands/src/handlers/render/farm.rs:1195 only calls clear_resume_sidecar inside SequenceFarm::publish; when an unpinned retry falls back to local rendering (crates/ba-commands/src/handlers/render.rs:9982-9999, farm == None, e.g. right after cancel/worker-yield when no worker is idle), all frames complete yet .baku-farm-resume.bin is left behind in out_dir"]
 fn p_bb_26_05_local_fallback_retry_clears_resume_sidecar() {
     let prop = "P-BB-26-05-SIDECAR";
     let Some(real) = require_cycles(prop) else {

@@ -42,7 +42,7 @@ const CC_REMOTE_RUN_CMD: u8 = 4;
 const EXIT_STOPPED: i32 = 0;
 const EXIT_REPLACE: i32 = 75;
 
-fn read_u8(payload: &[u8], what: &str) -> Result<(u8, &[u8]), String> {
+fn read_u8<'a>(payload: &'a [u8], what: &str) -> Result<(u8, &'a [u8]), String> {
     let Some((&first, rest)) = payload.split_first() else {
         return Err(format!("truncated {what} field in farm service payload"));
     };
@@ -78,7 +78,7 @@ fn read_str<'a>(payload: &'a [u8], what: &str) -> Result<(String, &'a [u8]), Str
     Ok((text, rest))
 }
 
-fn read_bool(payload: &[u8], what: &str) -> Result<(bool, &[u8]), String> {
+fn read_bool<'a>(payload: &'a [u8], what: &str) -> Result<(bool, &'a [u8]), String> {
     let (raw, rest) = read_u8(payload, what)?;
     match raw {
         0 => Ok((false, rest)),

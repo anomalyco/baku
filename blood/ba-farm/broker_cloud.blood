@@ -31,6 +31,7 @@ pub struct BCloudMembers {
 
 pub struct BCloudPermit {
     pub id: Id16,
+    pub name: str = "",
     pub document: Id16,
     pub scope: Hash32,
     pub members: BCloudMembers,
@@ -182,6 +183,74 @@ pub fn bcloud_pool_bind(mut p: BCloudPool, id: Id16, peer: Hash32,
     true
 }
 
+pub fn bcloud_pool_peek(p: BCloudPool, id: Id16, now_ms: u64)
+  -> Option<BCloudGrant> needs { std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        let g = p.grants[i].clone()
+        if id16_eq(g.id, id) {
+            if bcloud_grant_live(g, now_ms) {
+                return .Some(g)
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn bcloud_pool_peek_pending(p: BCloudPool, id: Id16, now_ms: u64)
+  -> Option<BCloudGrant> needs { std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        let g = p.grants[i].clone()
+        if id16_eq(g.id, id) {
+            if g.binding_kind == bcloud_BIND_PENDING && bcloud_grant_live(g, now_ms) {
+                return .Some(g)
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn bcloud_peek_invite(p: BCloudPool, id: Id16, now_ms: u64)
+  -> Option<BCloudGrant> needs { std.sys.Clock } {
+    bcloud_pool_peek(p, id, now_ms)
+}
+
+pub fn bcloud_peek_invite_pending(p: BCloudPool, id: Id16, now_ms: u64)
+  -> Option<BCloudGrant> needs { std.sys.Clock } {
+    bcloud_pool_peek_pending(p, id, now_ms)
+}
+
+pub fn bcloud_pool_bind_precheck(p: BCloudPool, id: Id16, peer: Hash32,
+  now_ms: u64) -> bool needs { std.sys.Clock } {
+    let idx_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        if id16_eq(p.grants[i].id, id) { idx_opt = .Some(i); break }
+        i = i + 1u64
+    }
+    let Some(idx) = idx_opt else { return false }
+    let g = p.grants[idx].clone()
+    if g.binding_kind != bcloud_BIND_PENDING { return false }
+    if g.peer is .Some(_) { return false }
+    if !bcloud_grant_live(g, now_ms) { return false }
+    let j: u64 = 0u64
+    while j < p.grants.len() {
+        if j != idx && p.grants[j].binding_kind == bcloud_BIND_PAIRED {
+            match p.grants[j].peer {
+                .Some(other) => if hash32_eq(other, peer) { return false },
+                .None => {},
+            }
+        }
+        j = j + 1u64
+    }
+    true
+}
+
 pub fn bcloud_pool_reject(mut p: BCloudPool, id: Id16, reason: str,
   now_ms: u64) -> () needs { std.sys.Clock } {
     let _ = now_ms
@@ -217,14 +286,32 @@ pub fn bcloud_pool_reject(mut p: BCloudPool, id: Id16, reason: str,
     }
 }
 
-priv fn bcloud_permit_matches(perm_id: Id16, query: Hash32) -> bool {
-    let head_ok = true
-    let tail_ok = true
+pub fn bcloud_permit_key(id: Id16) -> Hash32 needs {} {
+    let raw: [u8; 32] = [0u8; 32]
     let i: u64 = 0u64
     while i < 16u64 {
-        if perm_id.raw[i] != query.raw[i] { head_ok = false }
-        if perm_id.raw[i] != query.raw[i + 16u64] { tail_ok = false }
+        raw[i] = id.raw[i]
+        raw[i + 16u64] = id.raw[i]
         i = i + 1u64
+    }
+    Hash32 { raw: raw }
+}
+
+priv fn bcloud_permit_matches(perm_id: Id16, query: Hash32) -> bool {
+    let any = false
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if query.raw[i] != 0u8 { any = true }
+        i = i + 1u64
+    }
+    if !any { return false }
+    let head_ok = true
+    let tail_ok = true
+    let j: u64 = 0u64
+    while j < 16u64 {
+        if perm_id.raw[j] != query.raw[j] { head_ok = false }
+        if perm_id.raw[j] != query.raw[j + 16u64] { tail_ok = false }
+        j = j + 1u64
     }
     head_ok || tail_ok
 }
@@ -269,7 +356,7 @@ pub fn bcloud_pool_redeem(mut p: BCloudPool, permit_id: Hash32, scope: Hash32,
     let i: u64 = 0u64
     while i < p.permits.len() {
         let perm = p.permits[i].clone()
-        if bcloud_permit_matches_unused(perm.id, permit_id) && bcloud_permit_live(perm, now_ms) {
+        if bcloud_permit_matches(perm.id, permit_id) && bcloud_permit_live(perm, now_ms) {
             found = .Some(i)
             break
         }
@@ -285,8 +372,9 @@ pub fn bcloud_pool_redeem(mut p: BCloudPool, permit_id: Hash32, scope: Hash32,
     true
 }
 
-priv fn bcloud_permit_matches_unused(perm_id: Id16, query: Hash32) -> bool {
-    bcloud_permit_matches(perm_id, query)
+pub fn bcloud_pool_redeem_id(mut p: BCloudPool, id: Id16, scope: Hash32,
+  document_ok: bool, now_ms: u64) -> bool needs { std.sys.Clock } {
+    bcloud_pool_redeem(mut p, bcloud_permit_key(id), scope, document_ok, now_ms)
 }
 
 pub fn bcloud_pool_permit(mut p: BCloudPool, document: Id16,
@@ -312,6 +400,7 @@ pub fn bcloud_pool_permit(mut p: BCloudPool, document: Id16,
                 match g.peer {
                     .Some(gp) => if hash32_eq(gp, pair.0)
                         && g.binding_kind == bcloud_BIND_PAIRED
+                        && id16_eq(g.document, document)
                         && bcloud_grant_live(g, now_ms)
                     {
                         bound = true
@@ -325,6 +414,15 @@ pub fn bcloud_pool_permit(mut p: BCloudPool, document: Id16,
         if !bound { return .None }
         i = i + 1u64
     }
+    let name = ""
+    let n_i: u64 = 0u64
+    while n_i < p.grants.len() {
+        if id16_eq(p.grants[n_i].id, members.peers[0u64].1) {
+            name = p.grants[n_i].name.clone()
+            break
+        }
+        n_i = n_i + 1u64
+    }
     let raw = try { rand_id16()? } catch { _ => return .None }
     let id = Id16 { raw: raw }
     let k: u64 = 0u64
@@ -336,6 +434,7 @@ pub fn bcloud_pool_permit(mut p: BCloudPool, document: Id16,
     let expires_ms = if ttl == 0u64 { 0u64 } else { now_ms.saturating_add(ttl.saturating_mul(1000u64)) }
     let perm = BCloudPermit {
         id: id,
+        name: name.clone(),
         document: document,
         scope: scope,
         members: members.clone(),
@@ -560,5 +659,40 @@ pub fn bcloud_pool_revoke(mut p: BCloudPool, invite: Id16, now_ms: u64) -> bool 
         k = k + 1u64
     }
     p.permits = kept
+    true
+}
+
+pub fn bcloud_pool_revoke_peer(mut p: BCloudPool, peer: Hash32, now_ms: u64) -> bool
+  needs { std.sys.Clock } {
+    let kept = Vec.new<BCloudGrant>()
+    let removed = false
+    let i: u64 = 0u64
+    while i < p.grants.len() {
+        let g = p.grants[i].clone()
+        let drop_it = false
+        match g.peer {
+            .Some(gp) => if hash32_eq(gp, peer) { drop_it = true },
+            .None => {},
+        }
+        if drop_it { removed = true } else { kept.push(g) }
+        i = i + 1u64
+    }
+    if !removed { return false }
+    p.grants = kept
+    let kept_permits = Vec.new<BCloudPermit>()
+    let k: u64 = 0u64
+    while k < p.permits.len() {
+        let perm = p.permits[k].clone()
+        let drop_p = false
+        let m: u64 = 0u64
+        while m < perm.members.peers.len() {
+            if hash32_eq(perm.members.peers[m].0, peer) { drop_p = true }
+            m = m + 1u64
+        }
+        if !drop_p { kept_permits.push(perm) }
+        k = k + 1u64
+    }
+    p.permits = kept_permits
+    let _ = now_ms
     true
 }

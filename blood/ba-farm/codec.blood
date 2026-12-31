@@ -1383,16 +1383,16 @@ priv fn JsonParser.parse_number(mut p: JsonParser, src: [u8]) -> JsonNode fails 
 priv fn JsonParser.parse_array(mut p: JsonParser, src: [u8], depth: u64) -> u32 fails { CodecError } {
     p.pos += 1u64
     p.skip_ws(src)
-    let start_before = p.elems.len()
     if p.peek(src) is .Some(c) && c == ']' {
         p.pos += 1u64
-        let start = start_before.to_u32()
+        let start = p.elems.len().to_u32()
         return p.push_node(JsonNode { kind: JsonKind.Arr, start: start, count: 0u32 })
     }
+    let elems_here = Vec.new<u32>()
     let looping = true
     while looping {
         let child = p.parse_value(src, depth + 1u64)?
-        p.elems.push(child)
+        elems_here.push(child)
         p.skip_ws(src)
         let ch = p.peek(src) ?? fail CodecError {
             message: "invalid JSON at byte ${p.pos}: unterminated array; expected ',' or ']'"
@@ -1408,8 +1408,11 @@ priv fn JsonParser.parse_array(mut p: JsonParser, src: [u8], depth: u64) -> u32 
             }
         }
     }
-    let count = (p.elems.len() - start_before).to_u32()
-    let start = start_before.to_u32()
+    let start = p.elems.len().to_u32()
+    let count = elems_here.len().to_u32()
+    for ei in 0..elems_here.len() {
+        p.elems.push(elems_here[ei])
+    }
     p.push_node(JsonNode { kind: JsonKind.Arr, start: start, count: count })
 }
 
@@ -1732,6 +1735,11 @@ pub fn JsonWriter.str(mut w: JsonWriter, v: str) {
 }
 
 pub fn JsonWriter.raw_number(mut w: JsonWriter, raw: str) {
+    w.pre_value()
+    w.out.push(raw)
+}
+
+pub fn JsonWriter.raw_value(mut w: JsonWriter, raw: str) {
     w.pre_value()
     w.out.push(raw)
 }

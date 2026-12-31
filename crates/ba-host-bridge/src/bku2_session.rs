@@ -28,7 +28,8 @@ use ba_ui_rpc::binary::{
 };
 use ba_ui_rpc::bku2::{
     AnimTimelineBody, BlobKind, BlobRef, BsgMeshRef, BsgSkinRef, ClipChunkRef, H,
-    LiveBonePoseData, LiveBonePoseMeta, SceneStateBody,
+    LiveBonePoseData, LiveBonePoseMeta, PRIO_BULK, PRIO_INTERACTIVE, PRIO_OUTPUT,
+    SceneStateBody,
 };
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
@@ -150,6 +151,7 @@ pub(crate) struct Bku2TimelineSample {
 }
 
 pub(crate) struct PreviewRgbaSample {
+        #[allow(dead_code)]
     pub rev: u64,
     pub width: u32,
     pub height: u32,
@@ -157,6 +159,7 @@ pub(crate) struct PreviewRgbaSample {
 }
 
 pub(crate) struct Bku2DragSample {
+        #[allow(dead_code)]
     pub rev: u64,
     pub meta: LiveBonePoseMeta,
     pub data: LiveBonePoseData,

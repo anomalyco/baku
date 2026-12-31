@@ -51,6 +51,7 @@ pub struct ManManifest {
     pub sha256: Hash32,
     pub recipe: Recipe,
     pub ocio: Option<Hash32>,
+    pub version: u8 = 0u8,
 }
 
 pub struct ManDesc {
@@ -291,6 +292,48 @@ priv fn man_read_recipe(data: [u8], mut pos: u64) -> Recipe fails { FarmError } 
     }
 }
 
+priv fn man_manifest_fits_v1(m: ManManifest) -> bool {
+    let stride = man_stride(m.len).to_u64()
+    let i: u64 = 0u64
+    while i < m.chunks.len() {
+        let l = m.chunks[i].len.to_u64()
+        if l > stride {
+            return false
+        }
+        if i + 1u64 < m.chunks.len() && l != stride {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn man_manifest_version(m: ManManifest) -> u8 {
+    if m.version >= 1u8 && m.version <= 4u8 {
+        return m.version
+    }
+    if m.ocio is .Some(_) {
+        return man_BSG1
+    }
+    if !man_manifest_fits_v1(m) {
+        return man_SLICED
+    }
+    man_VERSION
+}
+
+priv fn man_manifest_resolve_version(m: ManManifest, version: u8) -> u8 {
+    if version != man_VERSION {
+        return version
+    }
+    if m.version > man_VERSION && m.version <= man_BSG1 {
+        return m.version
+    }
+    if m.version == 0u8 {
+        return man_manifest_version(m)
+    }
+    version
+}
+
 priv fn man_manifest_check_structure(m: ManManifest, version: u8) -> () fails { FarmError } {
     if version != man_VERSION && version != man_FILE_LEAVES && version != man_SLICED && version != man_BSG1 {
         fail farm_err_at(.Invalid, "unsupported manifest version ${version}", "manifest descriptor", "use version 1 to 4")
@@ -358,7 +401,8 @@ priv fn man_manifest_check_structure(m: ManManifest, version: u8) -> () fails { 
 }
 
 pub fn man_manifest_encode(m: ManManifest, version: u8) -> Vec<u8> fails { FarmError } {
-    man_manifest_encode_checked(m, version)?
+    let chosen = man_manifest_resolve_version(m, version)
+    man_manifest_encode_checked(m, chosen)?
 }
 
 priv fn man_manifest_encode_checked(m: ManManifest, version: u8) -> Vec<u8> fails { FarmError } {
@@ -458,6 +502,7 @@ pub fn man_manifest_decode(bytes: [u8]) -> ManManifest fails { FarmError } {
         sha256: root,
         recipe: recipe,
         ocio: ocio,
+        version: version,
     }
     man_manifest_check_structure(m, version)?
     let re = man_manifest_encode_checked(m, version)?
@@ -526,6 +571,7 @@ pub fn man_manifest_from_bytes(data: [u8], recipe: Recipe) -> ManManifest {
             sha256: ZERO_HASH32,
             recipe: recipe,
             ocio: Option.None,
+            version: man_VERSION,
         },
     }
 }
@@ -581,6 +627,7 @@ pub fn man_manifest_try_from_bytes(data: [u8], recipe: Recipe) -> ManManifest fa
         sha256: man_sha_hash(data),
         recipe: recipe,
         ocio: Option.None,
+        version: version,
     }
     man_manifest_check_structure(m, version)?
     m
@@ -610,6 +657,7 @@ pub fn man_manifest_from_output_bytes(data: [u8], recipe: Recipe) -> ManManifest
         sha256: digest,
         recipe: recipe,
         ocio: Option.None,
+        version: man_SLICED,
     }
     man_manifest_check_structure(m, man_SLICED)?
     m
@@ -749,6 +797,7 @@ pub fn man_manifest_from_input_bundle_bytes(data: [u8], recipe: Recipe) -> ManMa
         sha256: digest,
         recipe: recipe,
         ocio: Option.None,
+        version: man_SLICED,
     }
     man_manifest_check_structure(m, man_SLICED)?
     m
@@ -765,6 +814,7 @@ pub fn man_manifest_from_bsg1(data: [u8], recipe: Recipe, ocio: Hash32) -> ManMa
         sha256: man_sha_hash(data),
         recipe: recipe,
         ocio: Option.Some(ocio),
+        version: man_BSG1,
     }
     man_manifest_check_structure(m, man_BSG1)?
     m
@@ -773,6 +823,7 @@ pub fn man_manifest_from_bsg1(data: [u8], recipe: Recipe, ocio: Hash32) -> ManMa
 // ---------------- manifest verification and bounds ----------------
 
 pub fn man_manifest_bounds(m: ManManifest, version: u8, index: u32) -> (u64, u64) fails { FarmError } {
+    let version = man_manifest_resolve_version(m, version)
     if version != man_VERSION && version != man_FILE_LEAVES && version != man_SLICED && version != man_BSG1 {
         fail farm_err_at(.Invalid, "unsupported manifest version ${version}", "manifest bounds", "use a descriptor version 1 to 4")
     }
@@ -807,6 +858,7 @@ pub fn man_manifest_bounds(m: ManManifest, version: u8, index: u32) -> (u64, u64
 }
 
 pub fn man_manifest_verify(m: ManManifest, version: u8, data: [u8]) -> () fails { FarmError } {
+    let version = man_manifest_resolve_version(m, version)
     man_manifest_check_structure(m, version)?
     let has_ocio = version == man_BSG1
     let file_leaves = version == man_FILE_LEAVES
@@ -1192,6 +1244,7 @@ pub fn man_bsg_chunks(bytes: [u8]) -> Vec<ManChunk> fails { FarmError } {
 // ---------------- CAS streaming ----------------
 
 pub fn man_manifest_into_cas(h: view std.sync.Shared<std.sync.Mutex<CasState>>, m: ManManifest, version: u8, data: [u8]) -> u32 needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let version = man_manifest_resolve_version(m, version)
     if data.len() != m.len {
         fail farm_err_at(.Invalid, "data is ${data.len()} bytes but the manifest declares ${m.len}", "manifest CAS upload", "upload the exact payload the manifest describes")
     }
@@ -1256,6 +1309,7 @@ priv fn man_write_fd_all(fd: i32, bytes: [u8], what: str) -> () needs { FarmOs }
 }
 
 pub fn man_manifest_stage_from_cas(h: view std.sync.Shared<std.sync.Mutex<CasState>>, m: ManManifest, version: u8, dest_path: str) -> ManStageResult needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let version = man_manifest_resolve_version(m, version)
     man_manifest_check_structure(m, version)?
     let parent = man_path_parent(dest_path)
     let fname = man_path_base(dest_path)
@@ -2840,14 +2894,15 @@ priv fn man_finalize_projection(recipe: Recipe, bytes: [u8], linked: Option<Link
         i += 1u64
     }
     let digest_arr = digest.finish()
+    let version = if is_linked { man_FILE_LEAVES } else { man_SLICED }
     let m = ManManifest {
         chunks: chunks,
         len: view.len,
         sha256: Hash32 { raw: digest_arr },
         recipe: recipe,
         ocio: Option.None,
+        version: version,
     }
-    let version = if is_linked { man_FILE_LEAVES } else { man_SLICED }
     man_manifest_check_structure(m, version)?
     let descriptor = man_manifest_encode(m, version)?
     let root = man_sha_hash(descriptor)

@@ -1312,6 +1312,15 @@ priv fn extb_is_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn extb_is_file_or_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    match st.kind {
+        .File => true,
+        .Symlink => true,
+        _ => false,
+    }
+}
+
 priv fn extb_is_dir(path: str) -> bool needs { std.sys.Fs } {
     let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
     match st.kind {
@@ -1463,7 +1472,7 @@ priv fn extb_resolve_library_path(root: str, lib_name: str, target: str,
         let p = extb_join_path(root, norm)
         let pext = extb_file_ext(p)
         let matches_ext = pext.len() > 0u64 && pext.eq_ignore_ascii_case(ext)
-        if extb_is_file(p) && matches_ext && (is_host || allow_generic) {
+        if extb_is_file_or_symlink(p) && matches_ext && (is_host || allow_generic) {
             return .Some(p)
         }
         return .None
@@ -1488,7 +1497,7 @@ priv fn extb_resolve_library_path(root: str, lib_name: str, target: str,
             } else {
                 extb_join_path(extb_join_path(root, sub), fname)
             }
-            if extb_is_file(cand) {
+            if extb_is_file_or_symlink(cand) {
                 return .Some(cand)
             }
         }
@@ -1519,7 +1528,7 @@ priv fn extb_blood_entry_for_dir(root: str, m: ExtbManifest) -> Option<str> need
             let norm = try { extb_validate_rel_path(extb_replace_bs(t))? } catch { FarmError { .. } => "" }
             if norm.len() > 0u64 {
                 let p = extb_join_path(root, norm)
-                if extb_is_file(p) {
+                if extb_is_file_or_symlink(p) {
                     return .Some(p)
                 }
             }
@@ -1533,7 +1542,7 @@ priv fn extb_blood_entry_for_dir(root: str, m: ExtbManifest) -> Option<str> need
     candidates.push(extb_join_path(root, "main.blood"))
     candidates.push(extb_join_path(extb_join_path(root, "blood"), "package.blood"))
     for c in candidates.view_of() {
-        if extb_is_file(c) {
+        if extb_is_file_or_symlink(c) {
             return .Some(c.clone())
         }
     }
@@ -2288,24 +2297,25 @@ priv fn extb_compile_blood_inner(cache_root: str, ext_dir: str) -> str
     argv.push(out_lib.clone())
     let vars = try { fos_env_snapshot()? } catch { FosError { .. } => Vec.new<Vec<u8>>() }
     let has_toolchain = extb_env_lookup(vars, "BLOOD_TOOLCHAIN").is_some()
-    let has_cache_env = extb_env_lookup(vars, "BLOOD_CACHE_DIR").is_some()
     let env_vec = Vec.new<str>()
     for i in 0..vars.len() {
         let s = std.text.from_utf8_lossy(vars[i].view_of()).clone()
-        if s.starts_with("BLOOD_DB=") { continue }
+        if s.starts_with("BLOOD_DB=") || s.starts_with("BLOOD_CACHE_DIR=") { continue }
         env_vec.push(s)
     }
     if !has_toolchain {
         env_vec.push("BLOOD_TOOLCHAIN=local")
     }
-    if !has_cache_env && cache_root.len() > 0u64 {
-        let blood_cache = extb_join_path(cache_root, "blood-cache")
-        let ok = try { extb_make_dir_all(blood_cache, "creating Blood compile cache")? ; true } catch { FarmError { .. } => false }
-        if ok {
-            let _ = try { extb_chmod(blood_cache, 448u32)? } catch { FarmError { .. } => () }
-            let canon = try { std.sys.Fs.resolve(blood_cache)? } catch { std.sys.IoError { .. } => blood_cache.clone() }
-            env_vec.push("BLOOD_CACHE_DIR=${canon}")
-        }
+    if extb_env_lookup(vars, "PATH").is_none() {
+        env_vec.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    }
+    let cache_base = if cache_root.len() > 0u64 { cache_root.clone() } else { extb_parent_dir(ext_dir) }
+    let blood_cache = extb_join_path(cache_base, "blood-cache")
+    let cache_ok = try { extb_make_dir_all(blood_cache, "creating Blood compile cache")? ; true } catch { FarmError { .. } => false }
+    if cache_ok {
+        let _ = try { extb_chmod(blood_cache, 448u32)? } catch { FarmError { .. } => () }
+        let canon = try { std.sys.Fs.resolve(blood_cache)? } catch { std.sys.IoError { .. } => blood_cache.clone() }
+        env_vec.push("BLOOD_CACHE_DIR=${canon}")
     }
     let opts = FosSpawnOpts {
         exact_env: true,
@@ -3211,6 +3221,45 @@ priv fn extb_find_header_end(bytes: [u8]) -> Option<u64> {
     .None
 }
 
+priv fn extb_http_body_complete(bytes: [u8]) -> bool {
+    let hend_opt = extb_find_header_end(bytes)
+    if hend_opt is .None { return false }
+    let hend = match hend_opt { .Some(v) => v, .None => 0u64 }
+    let body_len = if hend + 4u64 <= bytes.len() { bytes.len() - hend - 4u64 } else { 0u64 }
+    let hdr = std.text.from_utf8_lossy(bytes[0u64..hend])
+    let lines = hdr.split("\r\n")
+    let cl_opt: Option<u64> = .None
+    let chunked = false
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = lines[i]
+        if line.contains(":") {
+            let colon = try { line.find(":")? } catch { std.NotFound { .. } => 0u64 }
+            let name = extb_sub(line, 0u64, colon).trim().clone()
+            let value = extb_sub(line, colon + 1u64, line.len()).trim().clone()
+            if name.eq_ignore_ascii_case("content-length") {
+                let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(value.clone())?) } catch { _ => Option.None }
+                if parsed is .Some(n) { cl_opt = .Some(n) }
+            }
+            if name.eq_ignore_ascii_case("transfer-encoding") && value.eq_ignore_ascii_case("chunked") {
+                chunked = true
+            }
+        }
+        i = i + 1u64
+    }
+    if chunked {
+        if body_len >= 5u64 {
+            let st = bytes.len() - 5u64
+            return bytes[st] == 48u8 && bytes[st + 1u64] == 13u8 && bytes[st + 2u64] == 10u8 && bytes[st + 3u64] == 13u8 && bytes[st + 4u64] == 10u8
+        }
+        return false
+    }
+    if cl_opt is .Some(n) {
+        return body_len >= n
+    }
+    false
+}
+
 priv fn extb_tls_connect(parsed: ExtbParsedUrl, ip: IpAddr) -> tls.io.Stream
     needs { std.sys.Net, std.sys.TlsRoots, tls.Tls, std.sys.Clock, std.sys.Random } fails { ExtbFetchFailure } {
     let sa = std.sys.SocketAddr.from_ip(extb_to_sys_ip(ip), parsed.port)
@@ -3351,12 +3400,38 @@ priv fn extb_http_get_once(url: str, allow_loopback: bool) -> ExtbHttpResponse
         }
         off = off + n
     }
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+        std.sys.IoError { kind, .. } => fail ExtbFetchFailure { fatal: false, message: "GET ${url}: nonblocking mode failed: ${kind.message()}" }
+    }
     let rx = std.bytes.Bytes.new()
-    loop {
-        let n = try { std.sys.Net.recv_upto(fd, mut rx, 65536u64)? } catch {
-            std.sys.IoError { kind, .. } => fail ExtbFetchFailure { fatal: false, message: "GET ${url}: read failed: ${kind.message()}" }
+    let idle_deadline = std.sys.Clock.now() / 1000000u64 + 30000u64
+    let done = false
+    while !done {
+        let chunk_opt: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut rx, 65536u64)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    let now = std.sys.Clock.now() / 1000000u64
+                    if now >= idle_deadline {
+                        fail ExtbFetchFailure { fatal: false, message: "GET ${url}: read timed out" }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                    Option.None
+                } else {
+                    fail ExtbFetchFailure { fatal: false, message: "GET ${url}: read failed: ${kind.message()}" }
+                }
+            },
         }
-        if n == 0u64 { break }
+        let .Some(n) = chunk_opt else { continue }
+        if n == 0u64 {
+            done = true
+        } else {
+            idle_deadline = std.sys.Clock.now() / 1000000u64 + 30000u64
+            if extb_http_body_complete(rx.view_of()) {
+                done = true
+            }
+        }
     }
     let raw = std.bytes.Bytes.into_vec(move rx)
     extb_http_parse_response(raw)?
@@ -3795,7 +3870,7 @@ priv fn extb_affixes_equal(a: Option<(str, str)>, b: Option<(str, str)>) -> bool
 }
 
 priv fn extb_find_extension_root(dir: str, id: str) -> Option<str> needs { FarmOs, std.sys.Fs } {
-    if extb_is_file(extb_join_path(dir, "extension.toml")) {
+    if extb_is_file_or_symlink(extb_join_path(dir, "extension.toml")) {
         return .Some(dir.clone())
     }
     let listed = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
@@ -3817,9 +3892,11 @@ priv fn extb_find_extension_root(dir: str, id: str) -> Option<str> needs { FarmO
             if ok_match {
                 return .Some(child.clone())
             }
+        } else if extb_is_file_or_symlink(mpath) {
+            return .Some(child.clone())
         }
     }
-    if children.len() == 1u64 && extb_is_file(extb_join_path(children[0], "extension.toml")) {
+    if children.len() == 1u64 && extb_is_file_or_symlink(extb_join_path(children[0], "extension.toml")) {
         return .Some(children[0].clone())
     }
     .None
@@ -3842,6 +3919,19 @@ priv fn extb_try_extension_dir(id: str, dir: str, hint: Option<str>, target: str
     }
     let root = match root_opt { .Some(v) => v, .None => dir.clone() }
     let mpath = extb_join_path(root, "extension.toml")
+    let confine_ok: Option<()> = try {
+        let canonical_root = extb_canonicalize(root.clone(), "resolving extension root")?
+        extb_ensure_manifest_confined(canonical_root, mpath.clone())?
+        .Some(())
+    } catch {
+        FarmError { message, .. } => {
+            tried.push("dir ${root}: ${message}")
+            .None
+        }
+    }
+    if confine_ok is .None {
+        return .None
+    }
     let manifest_opt: Option<ExtbManifest> = try { .Some(extb_manifest_parse(mpath)?) } catch {
         FarmError { message, .. } => {
             tried.push("dir ${root}: ${message}")
@@ -3867,6 +3957,9 @@ priv fn extb_try_extension_dir(id: str, dir: str, hint: Option<str>, target: str
                     tried.push("dir ${root} (target ${target}): ${message}")
                 } else {
                     tried.push("dir ${root} (binary for ${target}): ${message}")
+                }
+                if message.contains("symlink escape") {
+                    return .None
                 }
                 .None
             }
@@ -4728,8 +4821,32 @@ pub fn extb_preflight_targets(required: Vec<ExtRequirement>, sources: Vec<ExtSou
     }
 }
 
-pub fn extb_resolve_for_targets(required: Vec<ExtRequirement>, targets: Vec<ExtCaps>,
-    opts: ExtbResolveOptions) -> ExtbResolved
+priv fn extb_merge_extra_sources(extra: Vec<ExtSource>, base: Vec<ExtSource>) -> Vec<ExtSource> {
+    let out = Vec.new<ExtSource>()
+    for i in 0..extra.len() {
+        out.push(extra[i].clone())
+    }
+    for j in 0..base.len() {
+        let cand = base[j].clone()
+        let dup = false
+        for k in 0..out.len() {
+            let same_target = match out[k].target {
+                .Some(t) => match cand.target { .Some(ct) => t == ct, .None => false },
+                .None => cand.target is .None,
+            }
+            if out[k].id == cand.id && out[k].source == cand.source && same_target {
+                dup = true
+            }
+        }
+        if !dup {
+            out.push(cand)
+        }
+    }
+    out
+}
+
+pub fn extb_resolve_for_targets(required: Vec<ExtRequirement>, sources: Vec<ExtSource>,
+    targets: Vec<ExtCaps>, opts: ExtbResolveOptions) -> ExtbResolved
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
         std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
     let per_target = Vec.with_capacity<Vec<ExtbBundle>>(targets.len())
@@ -4744,7 +4861,8 @@ pub fn extb_resolve_for_targets(required: Vec<ExtRequirement>, targets: Vec<ExtC
     let host_target = if opts.host_target.trim().len() > 0u64 { opts.host_target.trim().clone() } else { extb_host_target() }
     let allow_network = opts.allow_network && !extb_env_offline()
     let cfg_path = if opts.config_path.trim().len() > 0u64 { opts.config_path.trim().clone() } else { extb_default_ext_config_path() }
-    let configured = extb_load_ext_config(cfg_path)
+    let configured_base = extb_load_ext_config(cfg_path)
+    let configured = extb_merge_extra_sources(sources, configured_base)
     let cwd = extb_bridge_current_dir()
     let local_manifests = extb_discover_manifests(Vec.new<str>(), .Some(cwd))?
     let fetch_cache = extb_default_fetch_cache(opts.cache_root)
@@ -4824,11 +4942,11 @@ pub fn extb_resolve_for_targets(required: Vec<ExtRequirement>, targets: Vec<ExtC
     ExtbResolved { per_target: per_target }
 }
 
-pub fn extb_resolve_plan_for_targets(required: Vec<ExtRequirement>, targets: Vec<ExtCaps>,
-    opts: ExtbResolveOptions) -> ExtbResolved
+pub fn extb_resolve_plan_for_targets(required: Vec<ExtRequirement>, sources: Vec<ExtSource>,
+    targets: Vec<ExtCaps>, opts: ExtbResolveOptions) -> ExtbResolved
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
         std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
-    extb_resolve_for_targets(required, targets, opts)?
+    extb_resolve_for_targets(required, sources, targets, opts)?
 }priv struct ExtbEnvelopeEntry {
     pub id: str,
     pub blake3: Hash32,
@@ -5030,6 +5148,13 @@ priv fn extb_envelope_detect(fd: i32, file_len: u64) -> Option<(u64, Vec<ExtbEnv
 pub fn extb_envelope_strip_install(file: str, cache_root: str, host_target: str)
     -> Vec<str> needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge }
     fails { FarmError } {
+    let pair = extb_envelope_strip_install_with_bundles(file, cache_root, host_target)?
+    pair.0
+}
+
+pub fn extb_envelope_strip_install_with_bundles(file: str, cache_root: str, host_target: str)
+    -> (Vec<str>, Vec<ExtbBundle>) needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge }
+    fails { FarmError } {
     let fd = FarmOs.open_nofollow(std.bytes.of_str(file), 2u32, 0u32)
     if fd < 0i32 {
         fail extb_fos_err("opening staged scene '${file}'", FosError.from_rc("open", fd))
@@ -5050,12 +5175,13 @@ pub fn extb_envelope_strip_install(file: str, cache_root: str, host_target: str)
     }
     if detected is .None {
         let _ = FarmOs.fd_close(fd)
-        return Vec.new<str>()
+        return (Vec.new<str>(), Vec.new<ExtbBundle>())
     }
     let pair = match detected { .Some(v) => v, .None => fail extb_err(.Invalid, "BAEXTE01 detection failed") }
     let scene_len = pair.0
     let entries = pair.1
     let dirs = Vec.with_capacity<str>(entries.len())
+    let bundles = Vec.with_capacity<ExtbBundle>(entries.len())
     let i: u64 = 0u64
     while i < entries.len() {
         let e = entries[i]
@@ -5094,6 +5220,22 @@ pub fn extb_envelope_strip_install(file: str, cache_root: str, host_target: str)
             }
         }
         if installed_opt is .Some(d) {
+            let prebuilt = extb_cached_ext_dir(cache_root.clone(), e.id.clone(), e.blake3)
+            let outgoing_opt: Option<ExtbBundle> = try {
+                if parsed.kind == 2u8 || d != prebuilt {
+                    .Some(extb_bundle_pack_binary(d.clone(), host_target.clone(), true)?)
+                } else {
+                    .Some(parsed.clone())
+                }
+            } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    let _ = FarmOs.fd_close(fd)
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                }
+            }
+            if outgoing_opt is .Some(ob) {
+                bundles.push(ob)
+            }
             dirs.push(d)
         }
         i = i + 1u64
@@ -5112,5 +5254,5 @@ pub fn extb_envelope_strip_install(file: str, cache_root: str, host_target: str)
     if crc != 0i32 {
         fail extb_fos_err("closing staged scene '${file}'", FosError.from_rc("close", crc))
     }
-    dirs
+    (dirs, bundles)
 }
