@@ -19,7 +19,7 @@ use ba_fluid_gpu::{
     sequence::{Layer, Sequence},
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Custom property that marks a material as one of this module's graphs. Its value is the
 /// name the graph was built under, so a renamed or user-made lookalike is never reused.
@@ -138,6 +138,10 @@ struct Builder<'a> {
     material: Handle,
     material_name: String,
     tree: Handle,
+    attrs: HashMap<String, Handle>,
+    light_path_node: Option<Handle>,
+    tex_coord_node: Option<Handle>,
+    flow_exists_node: Option<Handle>,
 }
 
 impl<'a> Builder<'a> {
@@ -168,6 +172,10 @@ impl<'a> Builder<'a> {
             material,
             material_name,
             tree,
+            attrs: HashMap::new(),
+            light_path_node: None,
+            tex_coord_node: None,
+            flow_exists_node: None,
         }))
     }
 
@@ -632,17 +640,25 @@ impl<'a> Builder<'a> {
         built
     }
 
+    /// One Attribute node per name, shared by every consumer in the tree.
     fn attribute(&mut self, name: &str, x: f32, y: f32) -> Result<Handle> {
+        if let Some(&node) = self.attrs.get(name) {
+            return Ok(node);
+        }
         let n = self.create("ShaderNodeAttribute", name, x, y)?;
         self.add_out(n, "NodeSocketColor", "Color", "Color")?;
         self.add_out(n, "NodeSocketVector", "Vector", "Vector")?;
         self.add_out(n, "NodeSocketFloat", "Fac", "Fac")?;
         self.add_out(n, "NodeSocketFloat", "Alpha", "Alpha")?;
         self.set_str(n, "attribute_name", name)?;
+        self.attrs.insert(name.to_owned(), n);
         Ok(n)
     }
 
     fn tex_coord(&mut self, x: f32, y: f32) -> Result<Handle> {
+        if let Some(n) = self.tex_coord_node {
+            return Ok(n);
+        }
         let n = self.create("ShaderNodeTexCoord", "Texture Coordinate", x, y)?;
         for out in [
             "Generated",
@@ -655,7 +671,39 @@ impl<'a> Builder<'a> {
         ] {
             self.add_out(n, "NodeSocketVector", out, out)?;
         }
+        self.tex_coord_node = Some(n);
         Ok(n)
+    }
+
+    fn flow_exists(&mut self, flow_a: Handle, y: f32) -> Result<Handle> {
+        if let Some(n) = self.flow_exists_node {
+            return Ok(n);
+        }
+        let length = self.vector_math("LENGTH", -2660.0, y + 320.0)?;
+        self.link(flow_a, 1, length, "Vector")?;
+        let exists = self.math("GREATER_THAN", -2400.0, y + 320.0)?;
+        self.constant(exists, 1, 0.0)?;
+        self.link_named_at(length, "Value", exists, 0)?;
+        self.flow_exists_node = Some(exists);
+        Ok(exists)
+    }
+
+    fn lerp_float(
+        &mut self,
+        a: (Handle, usize),
+        b: (Handle, usize),
+        fac: (Handle, usize),
+        x: f32,
+        y: f32,
+    ) -> Result<Handle> {
+        let diff = self.math("SUBTRACT", x - 140.0, y)?;
+        self.connect(b.0, b.1, diff, 0)?;
+        self.connect(a.0, a.1, diff, 1)?;
+        let out = self.math("MULTIPLY_ADD", x, y)?;
+        self.connect(diff, 0, out, 0)?;
+        self.connect(fac.0, fac.1, out, 1)?;
+        self.connect(a.0, a.1, out, 2)?;
+        Ok(out)
     }
 
     fn noise(&mut self, scale: f32, detail: f32, x: f32, y: f32) -> Result<Handle> {
@@ -837,6 +885,9 @@ impl<'a> Builder<'a> {
     }
 
     fn light_path(&mut self, x: f32, y: f32) -> Result<Handle> {
+        if let Some(node) = self.light_path_node {
+            return Ok(node);
+        }
         let n = self.create("ShaderNodeLightPath", "Light Path", x, y)?;
         for out in [
             "Is Camera Ray",
@@ -857,6 +908,7 @@ impl<'a> Builder<'a> {
         ] {
             self.add_out(n, "NodeSocketFloat", out, out)?;
         }
+        self.light_path_node = Some(n);
         Ok(n)
     }
 
@@ -874,29 +926,6 @@ impl<'a> Builder<'a> {
         self.engine
             .set_color_ramp(n, interpolation, stops)
             .map_err(text)?;
-        Ok(n)
-    }
-
-    fn volume_absorption(&mut self, color: [f32; 3], density: f32, y: f32) -> Result<Handle> {
-        let n = self.create("ShaderNodeVolumeAbsorption", "Medium", -550.0, y)?;
-        self.add_in_color(n, "Color", "Color", [color[0], color[1], color[2], 1.0])?;
-        self.add_in_float(n, "NodeSocketFloat", "Density", "Density", density)?;
-        self.add_out(n, "NodeSocketShader", "Volume", "Volume")?;
-        Ok(n)
-    }
-
-    fn volume_scatter(
-        &mut self,
-        color: [f32; 3],
-        density: f32,
-        anisotropy: f32,
-        y: f32,
-    ) -> Result<Handle> {
-        let n = self.create("ShaderNodeVolumeScatter", "Medium", -550.0, y)?;
-        self.add_in_color(n, "Color", "Color", [color[0], color[1], color[2], 1.0])?;
-        self.add_in_float(n, "NodeSocketFloat", "Density", "Density", density)?;
-        self.add_in_float(n, "NodeSocketFloat", "Anisotropy", "Anisotropy", anisotropy)?;
-        self.add_out(n, "NodeSocketShader", "Volume", "Volume")?;
         Ok(n)
     }
 
@@ -978,18 +1007,8 @@ fn advected_noise_with(
     let a = b.attribute("flow_a", -2950.0, y)?;
     let b_flow = b.attribute("flow_b", -2950.0, y - 400.0)?;
     let flow_mix = b.attribute("flow_mix", -2950.0, y + 200.0)?;
-    let cross = b.mix_rgb("MIX", -2350.0, y)?;
-    b.link(flow_mix, 2, cross, "Fac")?;
-
-    let length = b.vector_math("LENGTH", -2660.0, y + 320.0)?;
-    b.link(a, 1, length, "Vector")?;
-    let exists = b.math("GREATER_THAN", -2400.0, y + 320.0)?;
-    b.constant(exists, 1, 0.0)?;
-    b.link_named_at(length, "Value", exists, 0)?;
-
+    let exists = b.flow_exists(a, y)?;
     let object = b.tex_coord(-2670.0, y - 810.0)?;
-    let select = b.mix_rgb("MIX", -2090.0, y)?;
-    b.link(exists, 0, select, "Fac")?;
 
     let make_noise = |b: &mut Builder<'_>, ny: f32| -> Result<Handle> {
         let n = b.noise(frequency, detail, -2660.0, ny)?;
@@ -1001,17 +1020,14 @@ fn advected_noise_with(
 
     let noise_a = make_noise(b, y)?;
     b.link_named(a, "Vector", noise_a, "Vector")?;
-    b.link(noise_a, 0, cross, "Color1")?;
-
     let noise_b = make_noise(b, y - 400.0)?;
     b.link_named(b_flow, "Vector", noise_b, "Vector")?;
-    b.link(noise_b, 0, cross, "Color2")?;
-
     let noise_obj = make_noise(b, y - 820.0)?;
     b.link_named(object, "Object", noise_obj, "Vector")?;
-    b.link(noise_obj, 0, select, "Color1")?;
-    b.link(cross, 0, select, "Color2")?;
-    Ok(select)
+
+    // Scalar lerp avoids Float<->Color conversions (3 SVM stack slots each, x3 under Bump).
+    let cross = b.lerp_float((noise_a, 0), (noise_b, 0), (flow_mix, 2), -2350.0, y)?;
+    b.lerp_float((noise_obj, 0), (cross, 0), (exists, 0), -2090.0, y)
 }
 
 /// Independent wet-film coat IOR, tint, and advected ripple bump driving `Coat Normal`.
@@ -1042,52 +1058,26 @@ fn film(
 }
 
 struct Layers {
-    surface: Handle,
-    clear: Option<Handle>,
     color: Option<Handle>,
     roughness: Option<Handle>,
     fraction: Option<Handle>,
 }
 
-/// Dual-BSDF closure mix for turbid liquids (`clear_fraction < 1.0`): mixes an opaque
-/// `RANDOM_WALK` subsurface scattering body with a pure transmissive clear dielectric,
-/// modulated spatially by advected `heterogeneity_strength` pigment swirl.
+/// Turbid input modulation for closed liquids (`clear_fraction < 1.0`): configures the single
+/// `RANDOM_WALK` Principled BSDF and returns advected swirl pigment, roughness and clear
+/// fraction handles that blend into its inputs, with no second surface BSDF or Mix Shader.
 fn layered(
     b: &mut Builder<'_>,
     body: Handle,
     look: &BeerLambertLiquidShader,
     scale: f32,
-    normal: Option<Handle>,
-    swirl_clear: bool,
 ) -> Result<Layers> {
-    let clear = b.principled_node("Clear Dielectric", -250.0, -1080.0)?;
-    b.scalar(body, "Transmission Weight", 0.0)?;
     b.set_str(body, "subsurface_method", "RANDOM_WALK")?;
     b.vector(body, "Subsurface Radius", look.subsurface_radius)?;
     b.scalar(body, "Subsurface Anisotropy", look.subsurface_anisotropy)?;
     b.scalar(body, "Subsurface Scale", look.subsurface_scale_m / scale)?;
 
-    b.rgb(clear, "Base Color", look.clear_tint)?;
-    b.scalar(clear, "Transmission Weight", 1.0)?;
-    b.scalar(
-        clear,
-        "IOR",
-        look.clear_ior.unwrap_or((look.ior - 0.02).max(1.0)),
-    )?;
-    b.scalar(clear, "Roughness", look.coat_roughness)?;
-    b.scalar(clear, "Coat Weight", look.coat_weight)?;
-    b.scalar(clear, "Coat Roughness", look.coat_roughness)?;
-    if let Some(n) = normal {
-        b.link(n, 0, clear, "Normal")?;
-    }
-    film(b, look, scale, &[body, clear])?;
-
-    let mix = b.mix_shader(body, clear, 90.0, 640.0)?;
-    b.scalar(mix, "Fac", look.clear_fraction)?;
-
     let mut out = Layers {
-        surface: mix,
-        clear: Some(clear),
         color: None,
         roughness: None,
         fraction: None,
@@ -1116,32 +1106,6 @@ fn layered(
         b.link(thin_fac, 0, thin, "Fac")?;
         b.link(deep, 0, thin, "Color1")?;
         out.color = Some(thin);
-
-        if swirl_clear {
-            // Darken transmitted rays through dense clot patches so thin high-transmission jets
-            // still exhibit organic dark oxblood patches alongside bright ruby streaks.
-            let clear_swirl_fac = b.map_range(
-                "SMOOTHERSTEP",
-                true,
-                [0.15, 0.82, 0.0, 1.0],
-                -1560.0,
-                -1670.0,
-            )?;
-            b.link(pigment, 0, clear_swirl_fac, "Value")?;
-            let clear_swirl = b.mix_rgb("MIX", -820.0, -1670.0)?;
-            b.rgb(
-                clear_swirl,
-                "Color1",
-                [
-                    look.clear_tint[0] * (1.0 - 0.65 * s),
-                    look.clear_tint[1] * (1.0 - 0.90 * s),
-                    look.clear_tint[2] * (1.0 - 0.90 * s),
-                ],
-            )?;
-            b.rgb(clear_swirl, "Color2", look.clear_tint)?;
-            b.link(clear_swirl_fac, 0, clear_swirl, "Fac")?;
-            b.link(clear_swirl, 0, clear, "Base Color")?;
-        }
 
         let lo_frac = (look.clear_fraction * (1.0 - 0.68 * s)).clamp(0.16, 1.0);
         let hi_frac = (look.clear_fraction + 0.08 * s).min(0.99);
@@ -1193,8 +1157,62 @@ fn advected_swirl(b: &mut Builder<'_>, inv_scale_m: f32, y: f32) -> Result<Handl
     Ok(combined)
 }
 
+/// Gate Random-Walk subsurface weight to primary camera rays and attenuate it under
+/// turbid transmission and foam, keeping closed liquids at a single Principled BSDF.
+fn apply_sss(
+    b: &mut Builder<'_>,
+    bsdf: Handle,
+    look: &BeerLambertLiquidShader,
+    layers: &Layers,
+    source: Option<(Handle, usize)>,
+    froth: Option<Handle>,
+    turbid: bool,
+) -> Result<()> {
+    let mut current = source;
+    if current.is_none() && look.subsurface > 0.0 {
+        let node = b.math("MULTIPLY", -1980.0, 160.0)?;
+        b.constant(node, 0, look.subsurface)?;
+        b.constant(node, 1, 1.0)?;
+        current = Some((node, 0));
+    }
+    let Some(mut current) = current else {
+        return Ok(());
+    };
+    if turbid {
+        if let Some(fraction) = layers.fraction {
+            let one_minus = b.math("SUBTRACT", -1760.0, 120.0)?;
+            b.constant(one_minus, 0, 1.0)?;
+            b.connect(fraction, 0, one_minus, 1)?;
+            let mul = b.math("MULTIPLY", -1620.0, 120.0)?;
+            b.connect(current.0, current.1, mul, 0)?;
+            b.connect(one_minus, 0, mul, 1)?;
+            current = (mul, 0);
+        } else if look.clear_fraction > 0.0 {
+            let mul = b.math("MULTIPLY", -1620.0, 120.0)?;
+            b.connect(current.0, current.1, mul, 0)?;
+            b.constant(mul, 1, 1.0 - look.clear_fraction)?;
+            current = (mul, 0);
+        }
+    }
+    if let Some(froth) = froth {
+        let one_minus = b.math("SUBTRACT", -1620.0, 20.0)?;
+        b.constant(one_minus, 0, 1.0)?;
+        b.connect(froth, 0, one_minus, 1)?;
+        let mul = b.math("MULTIPLY", -1480.0, 20.0)?;
+        b.connect(current.0, current.1, mul, 0)?;
+        b.connect(one_minus, 0, mul, 1)?;
+        current = (mul, 0);
+    }
+    let path = b.light_path(-1480.0, 200.0)?;
+    let gate = b.math("MULTIPLY", -1340.0, 200.0)?;
+    b.connect(path, 0, gate, 0)?;
+    b.connect(current.0, current.1, gate, 1)?;
+    b.link(gate, 0, bsdf, "Subsurface Weight")
+}
+
 /// Dual-frequency advected micro-ripples, turbid/film layering, multi-phase surface
 /// Beer-Lambert backface absorption, and cellular contact foam with exponential age dissolve.
+/// Everything blends into the inputs of one Principled BSDF; no surface Mix Shader is emitted.
 fn surface_detail(
     b: &mut Builder<'_>,
     bsdf: Handle,
@@ -1202,7 +1220,6 @@ fn surface_detail(
     scale: f32,
     variant: &Variant,
 ) -> Result<Handle> {
-    let mut normal = None;
     if look.micro_ripple_strength > 0.0 {
         let mut octave = |coord: &str, y: f32| -> Result<Handle> {
             let flow = b.attribute(coord, -1980.0, y)?;
@@ -1239,7 +1256,6 @@ fn surface_detail(
         b.link(cross, 0, bump, "Height")?;
         b.link(gain, 0, bump, "Strength")?;
         b.link(bump, 0, bsdf, "Normal")?;
-        normal = Some(bump);
         if look.clear_fraction == 1.0 && look.coat_ripple_strength == 0.0 {
             b.link(bump, 0, bsdf, "Coat Normal")?;
         }
@@ -1247,28 +1263,22 @@ fn surface_detail(
 
     let turbid = look.clear_fraction < 1.0 && !variant.thin;
     let layers = if turbid {
-        layered(b, bsdf, look, scale, normal, !variant.mixed)?
+        film(b, look, scale, &[bsdf])?;
+        layered(b, bsdf, look, scale)?
     } else {
         if look.coat_ripple_strength > 0.0 || look.coat_ior != 1.45 || look.coat_tint != [1.0; 3] {
             film(b, look, scale, &[bsdf])?;
         }
         Layers {
-            surface: bsdf,
-            clear: None,
             color: None,
             roughness: None,
             fraction: None,
         }
     };
-    let (trans_node, trans_socket) = if turbid {
-        (layers.surface, "Fac")
-    } else {
-        (bsdf, "Transmission Weight")
-    };
 
     if variant.is_legacy() {
         if let Some(n) = layers.fraction {
-            b.link(n, 0, trans_node, trans_socket)?;
+            b.link(n, 0, bsdf, "Transmission Weight")?;
         }
         if let Some(n) = layers.color {
             b.link(n, 0, bsdf, "Base Color")?;
@@ -1292,12 +1302,21 @@ fn surface_detail(
         } else if let Some(n) = layers.roughness {
             b.link(n, 0, bsdf, "Roughness")?;
         }
-        return Ok(layers.surface);
+        if turbid {
+            apply_sss(b, bsdf, look, &layers, None, None, true)?;
+        }
+        return Ok(bsdf);
     }
 
     let mut base_color = layers.color.map(|node| (node, 0));
     let mut roughness = layers.roughness.map(|node| (node, 0));
     let mut transmission = layers.fraction.map(|node| (node, 0));
+    let transmission_default = if turbid {
+        look.clear_fraction
+    } else {
+        look.transmission_weight
+    };
+    let mut sss_source = None;
 
     if variant.mixed {
         let color_attr = b.attribute("mix_color", -1980.0, 1340.0)?;
@@ -1320,12 +1339,15 @@ fn surface_detail(
             b.connect(exp, 0, combine, slot)?;
         }
         let beer = b.mix_rgb("MULTIPLY", -1000.0, 1350.0)?;
-        if let Some(clear) = layers.clear {
+        if turbid {
             b.rgb(beer, "Color1", look.clear_tint)?;
             b.link_named(geometry, "Backfacing", beer, "Fac")?;
             b.connect(combine, 0, beer, 2)?;
-            b.link(beer, 0, clear, "Base Color")?;
-            base_color = Some((color_attr, 1));
+            let tinted = b.mix_rgb("MULTIPLY", -760.0, 1350.0)?;
+            b.scalar(tinted, "Fac", 1.0)?;
+            b.connect(color_attr, 1, tinted, 1)?;
+            b.connect(beer, 0, tinted, 2)?;
+            base_color = Some((tinted, 0));
         } else {
             b.link_named(geometry, "Backfacing", beer, "Fac")?;
             b.connect(color_attr, 1, beer, 1)?;
@@ -1342,7 +1364,7 @@ fn surface_detail(
         transmission = Some((mix_trans, 2));
         if variant.phase_sss {
             let mix_sss = b.attribute("mix_subsurface", -1980.0, 160.0)?;
-            b.link(mix_sss, 2, bsdf, "Subsurface Weight")?;
+            sss_source = Some((mix_sss, 2));
             if !turbid {
                 b.scalar(bsdf, "Subsurface Scale", 0.001 / scale.max(1e-6))?;
                 b.vector(bsdf, "Subsurface Radius", [1.0, 0.76, 0.49])?;
@@ -1350,6 +1372,7 @@ fn surface_detail(
         }
     }
 
+    let mut froth_handle = None;
     if let Some(foam) = variant.foam.as_ref() {
         let density_attr = b.attribute("foam_density", -1980.0, 920.0)?;
         let coverage = b.math("MULTIPLY", -1530.0, 920.0)?;
@@ -1369,6 +1392,7 @@ fn surface_detail(
 
         let froth = b.map_range("SMOOTHERSTEP", true, [0.16, 0.94, 0.0, 0.17], -880.0, 920.0)?;
         b.connect(depth, 0, froth, 0)?;
+        froth_handle = Some(froth);
 
         let foam_mix = b.mix_rgb("MIX", -520.0, 520.0)?;
         if base_color.is_none() {
@@ -1389,18 +1413,10 @@ fn surface_detail(
         if let Some((src, slot)) = transmission {
             b.connect(src, slot, trans, 1)?;
         } else {
-            b.constant(
-                trans,
-                1,
-                if turbid {
-                    look.clear_fraction
-                } else {
-                    look.transmission_weight
-                },
-            )?;
+            b.constant(trans, 1, transmission_default)?;
         }
         b.connect(one_minus, 0, trans, 0)?;
-        b.link(trans, 0, trans_node, trans_socket)?;
+        b.link(trans, 0, bsdf, "Transmission Weight")?;
 
         let rough_delta = b.math("SUBTRACT", -700.0, 20.0)?;
         b.constant(rough_delta, 0, 0.39)?;
@@ -1416,6 +1432,13 @@ fn surface_detail(
         b.connect(rough_delta, 0, rough, 1)?;
         b.link(rough, 0, bsdf, "Roughness")?;
         b.link(froth, 0, bsdf, "Sheen Weight")?;
+
+        // Foam breaks the mirror-wet clear coat while keeping its IOR, tint and ripples.
+        let coat = b.math("MULTIPLY_ADD", -700.0, -140.0)?;
+        b.constant(coat, 1, -0.35 * look.coat_weight)?;
+        b.constant(coat, 2, look.coat_weight)?;
+        b.connect(froth, 0, coat, 0)?;
+        b.link(coat, 0, bsdf, "Coat Weight")?;
     } else {
         if let Some((base, slot)) = base_color {
             b.link(base, slot, bsdf, "Base Color")?;
@@ -1424,10 +1447,24 @@ fn surface_detail(
             b.link(src, slot, bsdf, "Roughness")?;
         }
         if let Some((src, slot)) = transmission {
-            b.link(src, slot, trans_node, trans_socket)?;
+            b.link(src, slot, bsdf, "Transmission Weight")?;
+        } else if turbid {
+            b.scalar(bsdf, "Transmission Weight", transmission_default)?;
         }
     }
-    Ok(layers.surface)
+
+    if turbid || (variant.mixed && variant.phase_sss) {
+        apply_sss(
+            b,
+            bsdf,
+            look,
+            &layers,
+            sss_source,
+            froth_handle,
+            turbid,
+        )?;
+    }
+    Ok(bsdf)
 }
 
 /// Open interfaces have no reliable exit hit. Approximate a short chord
@@ -1448,8 +1485,9 @@ fn thin_wall(
     Ok(tint)
 }
 
-/// Managed dielectric liquid shader: dual-BSDF turbid random-walk + clear refraction when
-/// `clear_fraction < 1.0`, advected micro-ripples, coat ripples, foam, and Beer-Lambert volume.
+/// Managed dielectric liquid shader: one Principled BSDF blending turbid random-walk, clear
+/// transmission, advected micro-ripples, coat ripples and foam, plus one Beer-Lambert
+/// Principled Volume medium.
 fn dielectric(
     engine: &mut NativeEngine,
     look: &BeerLambertLiquidShader,
@@ -1494,25 +1532,10 @@ fn dielectric(
 
         let medium = if variant.thin {
             None
-        } else if variant.mixed {
-            if look.volume_scatter_density > 0.0 {
-                Some(b.volume_scatter(
-                    look.volume_scatter_color,
-                    look.volume_scatter_density * scale,
-                    look.volume_anisotropy,
-                    -530.0,
-                )?)
-            } else {
-                None
-            }
-        } else if look.volume_scatter_density > 0.0 {
-            Some(b.scattering_medium(look, scale)?)
         } else {
-            Some(b.volume_absorption(
-                look.volume_absorption_color,
-                look.volume_absorption_density * scale,
-                -320.0,
-            )?)
+            // One Principled Volume carries Beer-Lambert absorption and forward scatter for
+            // every closed look, including mixed-phase fluids and zero-density metals.
+            Some(b.scattering_medium(look, scale)?)
         };
         if let Some(medium) = medium {
             b.link(medium, 0, output, "Volume")?;
@@ -1935,6 +1958,7 @@ fn gas_material(engine: &mut NativeEngine, look: &VolumeFireShader) -> Result<St
         Ok(())
     })
 }
+
 
 // ---------------------------------------------------------------------------
 // Precipitation (RainMaterials: streaks, puddle, thin_film, surface_drops)
@@ -2836,7 +2860,7 @@ mod tests {
     }
 
     #[test]
-    fn arterial_blood_restores_dual_bsdf_heterogeneity_coat_micro_ripples_and_foam() {
+    fn arterial_blood_restores_single_bsdf_heterogeneity_coat_micro_ripples_and_foam() {
         let mut engine = testing::factory();
         let look = liquid_material_preset(LiquidPreset::ArterialBlood);
         let variant = Variant {
@@ -2849,12 +2873,26 @@ mod tests {
         let mat_name = dielectric(&mut engine, &look, &variant).unwrap();
         assert!(mat_name.starts_with("BA Fluid p1 · arterial_blood · "));
 
-        // Dual Principled BSDF (RANDOM_WALK body + clear dielectric) mixed via MixShader.
+        // One Principled BSDF blends body, clear transmission, coat, ripples and foam;
+        // no surface Mix Shader or second Principled BSDF remains.
         assert_eq!(
             count_idname(&engine, &mat_name, "ShaderNodeBsdfPrincipled"),
-            2
+            1
         );
-        assert_eq!(count_idname(&engine, &mat_name, "ShaderNodeMixShader"), 1);
+        assert_eq!(count_idname(&engine, &mat_name, "ShaderNodeMixShader"), 0);
+        assert_eq!(
+            count_idname(&engine, &mat_name, "ShaderNodeVolumePrincipled"),
+            1
+        );
+        assert_eq!(
+            count_idname(&engine, &mat_name, "ShaderNodeVolumeAbsorption"),
+            0
+        );
+        assert_eq!(
+            count_idname(&engine, &mat_name, "ShaderNodeVolumeScatter"),
+            0
+        );
+        assert_eq!(count_idname(&engine, &mat_name, "ShaderNodeAddShader"), 0);
         // Advected noise (3 for coat ripple + 6 for 2-octave heterogeneity swirl = 9)
         // + dual-frequency micro-ripple (4 noise nodes) = 13 noise textures.
         assert_eq!(count_idname(&engine, &mat_name, "ShaderNodeTexNoise"), 13);
@@ -2862,6 +2900,11 @@ mod tests {
         assert!(count_idname(&engine, &mat_name, "ShaderNodeMapRange") >= 7);
         assert_eq!(count_idname(&engine, &mat_name, "ShaderNodeLightPath"), 1);
         assert_eq!(count_idname(&engine, &mat_name, "ShaderNodeNewGeometry"), 1);
+        // Every attribute is cached once per material.
+        assert_eq!(
+            count_idname(&engine, &mat_name, "ShaderNodeAttribute"),
+            13
+        );
 
         for attr in [
             "flow_a",
@@ -2896,7 +2939,8 @@ mod tests {
             .material_frame_id(mat)
             .unwrap()
             .expect("lowered BSG1 material id");
-        let eval = ba_core::scene::rebuild(&engine.snapshot()).unwrap();
+        let snapshot = engine.snapshot();
+        let eval = ba_core::scene::rebuild(&snapshot).unwrap();
         let surface = eval.materials.get(&frame_id).expect("BSG1 material");
         assert!(
             surface.nodes.values().any(|n| n.ty == "noise_texture"),
@@ -2907,8 +2951,20 @@ mod tests {
             "ShaderNodeBump must lower to BSG1 bump"
         );
         assert!(
-            surface.nodes.values().any(|n| n.ty == "mix_closure"),
-            "Dual-BSDF MixShader must lower to BSG1 mix_closure"
+            !surface.nodes.values().any(|n| n.ty == "mix_closure"),
+            "single-BSDF material must not lower to mix_closure"
+        );
+        assert!(
+            surface.nodes.values().any(|n| n.ty == "add_closure"),
+            "surface and Principled Volume must combine through add_closure"
+        );
+        assert_eq!(
+            surface
+                .nodes
+                .values()
+                .filter(|n| n.ty == "principled_bsdf")
+                .count(),
+            1
         );
         assert!(
             surface.nodes.values().any(|n| {
@@ -2920,6 +2976,114 @@ mod tests {
             }),
             "Body BSDF must use random_walk subsurface_method"
         );
+        let counts = ba_core::shader_limits::closure_counts(&snapshot, surface);
+        assert_eq!(counts.surface, 12);
+        assert_eq!(counts.volume, 32);
+        assert_eq!(counts.total, 44);
+        assert_eq!(counts.cycles_main, 32);
+        assert!(
+            ba_core::shader_limits::graph_stack_slots(surface) <= 207,
+            "arterial blood must stay under the SVM stack budget"
+        );
+    }
+
+    #[test]
+    fn every_liquid_preset_stays_under_the_closure_and_stack_budget() {
+        let mut engine = testing::factory();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let presets = [
+            LiquidPreset::Water,
+            LiquidPreset::ArterialBlood,
+            LiquidPreset::ThickBlood,
+            LiquidPreset::Slime,
+            LiquidPreset::Ooze,
+            LiquidPreset::Honey,
+            LiquidPreset::Oil,
+            LiquidPreset::Milk,
+            LiquidPreset::Mercury,
+            LiquidPreset::Custom,
+        ];
+        let variants = [
+            (
+                "closed",
+                Variant {
+                    mixed: false,
+                    phase_sss: false,
+                    foam: None,
+                    legacy: false,
+                    thin: false,
+                },
+            ),
+            (
+                "mixed",
+                Variant {
+                    mixed: true,
+                    phase_sss: true,
+                    foam: Some(FoamConfig::default()),
+                    legacy: false,
+                    thin: false,
+                },
+            ),
+        ];
+        for preset in presets {
+            let look = liquid_material_preset(preset);
+            for (tag, variant) in &variants {
+                let mat_name = dielectric(&mut engine, &look, variant).unwrap();
+                assert_eq!(
+                    count_idname(&engine, &mat_name, "ShaderNodeBsdfPrincipled"),
+                    1,
+                    "{preset:?} {tag}"
+                );
+                assert_eq!(
+                    count_idname(&engine, &mat_name, "ShaderNodeMixShader"),
+                    0,
+                    "{preset:?} {tag}"
+                );
+                assert!(
+                    count_idname(&engine, &mat_name, "ShaderNodeVolumePrincipled") <= 1,
+                    "{preset:?} {tag}"
+                );
+                assert_eq!(
+                    count_idname(&engine, &mat_name, "ShaderNodeVolumeAbsorption"),
+                    0,
+                    "{preset:?} {tag}"
+                );
+                assert_eq!(
+                    count_idname(&engine, &mat_name, "ShaderNodeVolumeScatter"),
+                    0,
+                    "{preset:?} {tag}"
+                );
+                assert_eq!(
+                    count_idname(&engine, &mat_name, "ShaderNodeAddShader"),
+                    0,
+                    "{preset:?} {tag}"
+                );
+                let mat = engine.find(Kind::Material, &mat_name).unwrap();
+                if engine.material_slots(cube).unwrap().is_empty() {
+                    engine.append_material(cube, mat).unwrap();
+                } else {
+                    engine.set_material_slot(cube, 0, Some(mat)).unwrap();
+                }
+                let frame_id = engine
+                    .material_frame_id(mat)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{preset:?} {tag} failed BSG1 lowering"));
+                let snapshot = engine.snapshot();
+                let eval = ba_core::scene::rebuild(&snapshot).unwrap();
+                let graph = &eval.materials[&frame_id];
+                let counts = ba_core::shader_limits::closure_counts(&snapshot, graph);
+                assert_eq!(counts.surface, 12, "{preset:?} {tag}");
+                assert_eq!(counts.volume, 32, "{preset:?} {tag}");
+                assert_eq!(counts.total, 44, "{preset:?} {tag}");
+                assert!(counts.total <= 48, "{preset:?} {tag}");
+                assert_eq!(counts.cycles_main, 32, "{preset:?} {tag}");
+                assert!(
+                    ba_core::shader_limits::graph_stack_slots(graph) <= 207,
+                    "{preset:?} {tag} exceeds the SVM stack budget: {}",
+                    ba_core::shader_limits::graph_stack_slots(graph)
+                );
+            }
+        }
     }
 
     #[test]

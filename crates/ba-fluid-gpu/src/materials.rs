@@ -3,8 +3,9 @@
 //! Two Cycles node graphs cover every fluid this crate produces:
 //!
 //! * **Liquids** use a [`BeerLambertLiquidShader`]: a dielectric surface (optionally mixed
-//!   with a chromatic random-walk body) plus a matching Volume Absorption + Volume Scatter pair.
-//!   The pair follows the Beer-Lambert law `T = exp(-sigma_t * d)` with
+//!   with a chromatic random-walk body) plus a single Principled Volume driven by the
+//!   calibrated absorption and scattering coefficients.
+//!   The volume follows the Beer-Lambert law `T = exp(-sigma_t * d)` with
 //!   `sigma_t = sigma_a + sigma_s` per channel, so `volume_absorption_density` is
 //!   expressed in inverse meters and is independent of the render's domain scale.
 //!   The cinematic profiles use physical refractive indices (water `n = 1.333`,
@@ -274,6 +275,7 @@ impl BeerLambertLiquidShader {
         Ok(())
     }
 }
+
 
 /// Cycles Principled Volume + Blackbody Emission preset for smoke, fire, explosions and steam.
 #[derive(Debug, Clone, Serialize, Deserialize)]

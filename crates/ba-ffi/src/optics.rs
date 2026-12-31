@@ -91,7 +91,6 @@ struct BodyOptics {
     color_thin: [f32; 3],
     ior: f32,
     clear_fraction: f32,
-    clear_tint: [f32; 3],
     coat_weight: f32,
     coat_roughness: f32,
     coat_ior: f32,
@@ -132,7 +131,6 @@ fn resolve_body_optics(l: &Look) -> BodyOptics {
                 color_thin: [0.185, 0.0042, 0.0036],
                 ior: 1.39,
                 clear_fraction: 0.26,
-                clear_tint: [0.88, 0.14, 0.12],
                 coat_weight: l.coat_weight,
                 coat_roughness: l.coat_roughness.clamp(0.012, 0.022),
                 coat_ior: 1.39,
@@ -151,7 +149,6 @@ fn resolve_body_optics(l: &Look) -> BodyOptics {
                 color_thin: [0.240, 0.0055, 0.0045],
                 ior: 1.38,
                 clear_fraction: 0.34,
-                clear_tint: [0.95, 0.22, 0.18],
                 coat_weight: l.coat_weight,
                 coat_roughness: l.coat_roughness.clamp(0.012, 0.022),
                 coat_ior: 1.38,
@@ -171,7 +168,6 @@ fn resolve_body_optics(l: &Look) -> BodyOptics {
             color_thin: l.color_thin,
             ior: l.ior,
             clear_fraction: l.clear_fraction,
-            clear_tint: l.clear_tint,
             coat_weight: l.coat_weight,
             coat_roughness: if blood {
                 l.coat_roughness.clamp(0.012, 0.022)
@@ -207,7 +203,7 @@ fn build_body_graph(d: &mut Document, l: &Look, bo: &BodyOptics) -> Result<Mater
     let coat_rough = bo.coat_roughness;
     let body_sss = bo.sss_weight;
 
-    // Node 1 is the primary Principled BSDF (contiguous 1-based IDs required by add_medium).
+    // Node 1 is the single Principled BSDF (contiguous 1-based IDs required by add_medium).
     let mut g = MaterialGraph::principled(base_rgb);
     shader::set(&mut g, 1, "metallic", F32(l.metallic))?;
     shader::set(&mut g, 1, "roughness", F32(l.roughness))?;
@@ -236,11 +232,10 @@ fn build_body_graph(d: &mut Document, l: &Look, bo: &BodyOptics) -> Result<Mater
         Ok(())
     };
 
-    let (clear_id, mix_id) = if turbid {
-        // Opaque RANDOM_WALK hemoglobin subsurface body branch
-        shader::set(&mut g, 1, "transmission", F32(0.0))?;
+    if turbid {
+        shader::set(&mut g, 1, "transmission", F32(bo.clear_fraction))?;
         shader::set(&mut g, 1, "subsurface_method", Enum("random_walk".into()))?;
-        gate_sss(&mut g, body_sss)?;
+        gate_sss(&mut g, body_sss * (1.0 - bo.clear_fraction))?;
         shader::set(&mut g, 1, "subsurface_radius", F3(bo.sss_radius))?;
         shader::set(&mut g, 1, "subsurface_scale", F32(bo.sss_scale_m))?;
         shader::set(
@@ -249,29 +244,6 @@ fn build_body_graph(d: &mut Document, l: &Look, bo: &BodyOptics) -> Result<Mater
             "subsurface_anisotropy",
             F32(bo.sss_anisotropy),
         )?;
-
-        // Mirror-wet pure transmissive clear dielectric branch
-        let clear = shader::add(&mut g, "principled_bsdf")?;
-        let clear_ior = l.clear_ior.unwrap_or((bo.ior - 0.02).max(1.0));
-        shader::set(&mut g, clear, "base_color", F3(bo.clear_tint))?;
-        shader::set(&mut g, clear, "metallic", F32(0.0))?;
-        shader::set(&mut g, clear, "roughness", F32(coat_rough))?;
-        shader::set(&mut g, clear, "ior", F32(clear_ior))?;
-        shader::set(&mut g, clear, "specular_ior_level", F32(l.specular))?;
-        shader::set(&mut g, clear, "transmission", F32(1.0))?;
-        shader::set(&mut g, clear, "coat", F32(wet_coat))?;
-        shader::set(&mut g, clear, "coat_roughness", F32(coat_rough))?;
-        shader::set(&mut g, clear, "coat_ior", F32(bo.coat_ior))?;
-        shader::set(&mut g, clear, "coat_tint", F3(l.coat_tint))?;
-        shader::set(&mut g, clear, "subsurface_weight", F32(0.0))?;
-        shader::set(&mut g, clear, "thin_wall", I32(0))?;
-
-        let mix = shader::add(&mut g, "mix_closure")?;
-        shader::set(&mut g, mix, "fac", F32(bo.clear_fraction))?;
-        shader::link(&mut g, 1, "BSDF", mix, "closure1")?;
-        shader::link(&mut g, clear, "BSDF", mix, "closure2")?;
-        shader::link(&mut g, mix, "closure", 0, "surface")?;
-        (Some(clear), Some(mix))
     } else {
         shader::set(&mut g, 1, "transmission", F32(l.transmission_weight))?;
         gate_sss(&mut g, l.subsurface)?;
@@ -286,8 +258,8 @@ fn build_body_graph(d: &mut Document, l: &Look, bo: &BodyOptics) -> Result<Mater
                 F32(l.subsurface_anisotropy),
             )?;
         }
-        (None, None)
-    };
+    }
+    shader::link(&mut g, 1, "BSDF", 0, "surface")?;
 
     let need_coords = l.micro_ripple_strength > 0.0
         || (l.coat_ripple_strength > 0.0 && wet_coat > 0.0)
@@ -326,9 +298,6 @@ fn build_body_graph(d: &mut Document, l: &Look, bo: &BodyOptics) -> Result<Mater
         shader::set(&mut g, bump, "strength", F32(l.micro_ripple_strength))?;
         shader::link(&mut g, sum, "value", bump, "height")?;
         shader::link(&mut g, bump, "normal", 1, "normal")?;
-        if let Some(clear) = clear_id {
-            shader::link(&mut g, bump, "normal", clear, "normal")?;
-        }
         if !turbid && l.coat_ripple_strength == 0.0 && wet_coat > 0.0 {
             shader::link(&mut g, bump, "normal", 1, "coat_normal")?;
         }
@@ -350,14 +319,12 @@ fn build_body_graph(d: &mut Document, l: &Look, bo: &BodyOptics) -> Result<Mater
         shader::set(&mut g, cbump, "strength", F32(l.coat_ripple_strength))?;
         shader::link(&mut g, cn, "fac", cbump, "height")?;
         shader::link(&mut g, cbump, "normal", 1, "coat_normal")?;
-        if let Some(clear) = clear_id {
-            shader::link(&mut g, cbump, "normal", clear, "coat_normal")?;
-        }
     }
 
-    // Swirling dark oxblood heterogeneity (2-octave domain-warped noise -> ColorRamp + roughness + mix)
+    // Swirling dark oxblood heterogeneity (2-octave domain-warped noise -> ColorRamp + roughness + transmission)
     if l.heterogeneity_strength > 0.0
-        && let (Some(tc), Some(clear), Some(mix)) = (tex_coord, clear_id, mix_id)
+        && turbid
+        && let Some(tc) = tex_coord
     {
         let s = l.heterogeneity_strength.clamp(0.0, 1.0);
         let base_freq = (0.22 / l.heterogeneity_scale_m.max(1e-4)).max(0.25);
@@ -412,34 +379,7 @@ fn build_body_graph(d: &mut Document, l: &Look, bo: &BodyOptics) -> Result<Mater
         shader::link(&mut g, pigment, "result", ramp_id, "fac")?;
         shader::link(&mut g, ramp_id, "color", 1, "base_color")?;
 
-        // Modulate transmitted tint through dense venous patches
-        let clear_fac = shader::add(&mut g, "map_range")?;
-        shader::set(&mut g, clear_fac, "range_type", Enum("smootherstep".into()))?;
-        shader::set(&mut g, clear_fac, "clamp", Bool(true))?;
-        shader::set(&mut g, clear_fac, "from_min", F32(0.15))?;
-        shader::set(&mut g, clear_fac, "from_max", F32(0.82))?;
-        shader::set(&mut g, clear_fac, "to_min", F32(0.0))?;
-        shader::set(&mut g, clear_fac, "to_max", F32(1.0))?;
-        shader::link(&mut g, pigment, "result", clear_fac, "value")?;
-
-        let clear_swirl = shader::add(&mut g, "mix")?;
-        shader::set(&mut g, clear_swirl, "mix_type", Enum("mix".into()))?;
-        shader::set(&mut g, clear_swirl, "use_clamp", Bool(true))?;
-        shader::set(
-            &mut g,
-            clear_swirl,
-            "color1",
-            F3([
-                bo.clear_tint[0] * (1.0 - 0.65 * s),
-                bo.clear_tint[1] * (1.0 - 0.90 * s),
-                bo.clear_tint[2] * (1.0 - 0.90 * s),
-            ]),
-        )?;
-        shader::set(&mut g, clear_swirl, "color2", F3(bo.clear_tint))?;
-        shader::link(&mut g, clear_fac, "result", clear_swirl, "fac")?;
-        shader::link(&mut g, clear_swirl, "color", clear, "base_color")?;
-
-        // Modulate turbid/clear closure mix fraction
+        // Modulate transmitted fraction through dense venous patches
         let lo_floor = if is_blood_look(l) { 0.08 } else { 0.16 };
         let lo_frac = (bo.clear_fraction * (1.0 - 0.68 * s)).clamp(lo_floor, 1.0);
         let hi_frac = (bo.clear_fraction + 0.08 * s).min(0.99);
@@ -451,7 +391,7 @@ fn build_body_graph(d: &mut Document, l: &Look, bo: &BodyOptics) -> Result<Mater
         shader::set(&mut g, frac_map, "to_min", F32(lo_frac))?;
         shader::set(&mut g, frac_map, "to_max", F32(hi_frac))?;
         shader::link(&mut g, pigment, "result", frac_map, "value")?;
-        shader::link(&mut g, frac_map, "result", mix, "fac")?;
+        shader::link(&mut g, frac_map, "result", 1, "transmission")?;
 
         // Subtle organic roughness variation across patches
         let rough_map = shader::add(&mut g, "map_range")?;
@@ -491,7 +431,7 @@ fn build_body_graph(d: &mut Document, l: &Look, bo: &BodyOptics) -> Result<Mater
         shader::link(&mut g, sss_map, "result", 1, "subsurface_scale")?;
     }
 
-    // Beer-Lambert true volume absorption + forward scatter
+    // Beer-Lambert true volume absorption + forward scatter in one Principled Volume.
     ba_core::blend_bridge::add_medium(
         &mut g,
         &mut d.textures.assets,
@@ -845,12 +785,16 @@ mod tests {
         let jet = Layers::resolve(&mut d, u32::MAX, &look, None).unwrap();
         assert_ne!(jet.body, jet.spray);
         let body = &d.textures.graphs[&(jet.body as usize)];
-        // Dual-BSDF turbid RANDOM_WALK + clear mix + Beer-Lambert volume + 2-octave micro-ripples + heterogeneity ColorRamp
+        // Single-Principled turbid RANDOM_WALK + one Beer-Lambert volume + 2-octave micro-ripples + heterogeneity ColorRamp
         assert!(body.nodes.values().any(|n| n.ty == "add_closure"));
-        assert!(body.nodes.values().any(|n| n.ty == "mix_closure"));
+        assert!(!body.nodes.values().any(|n| n.ty == "mix_closure"));
+        assert!(!body
+            .nodes
+            .values()
+            .any(|n| matches!(n.ty, "absorption_volume" | "scatter_volume")));
         assert_eq!(
             body.nodes.values().filter(|n| n.ty == "principled_bsdf").count(),
-            2
+            1
         );
         assert_eq!(
             body.nodes[&1].params.get("subsurface_method"),

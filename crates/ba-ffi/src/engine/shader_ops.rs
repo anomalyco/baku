@@ -5236,6 +5236,45 @@ fn apply_pbr_sockets(
     Ok(())
 }
 
+/// Pack homogeneous Beer-Lambert absorption and Henyey-Greenstein scattering into one
+/// Principled Volume node, keeping the Cycles closure count at a single 32-closure medium.
+fn install_principled_volume(
+    engine: &mut NativeEngine,
+    tree: Handle,
+    absorption: [f32; 3],
+    scatter: [f32; 3],
+    anisotropy: f32,
+) -> Result<Handle> {
+    let absorption = absorption.map(|value| value.max(0.0));
+    let scatter = scatter.map(|value| value.max(0.0));
+    let density = (0..3)
+        .map(|i| scatter[i] + absorption[i])
+        .fold(0.0_f32, f32::max);
+    let mut color = [0.0_f32, 0.0, 0.0, 1.0];
+    let mut absorption_color = [1.0_f32; 4];
+    for i in 0..3 {
+        if density > 0.0 {
+            color[i] = scatter[i] / density;
+        }
+        let rest = density - scatter[i];
+        if rest > 0.0 {
+            absorption_color[i] = (1.0 - (absorption[i] / rest).min(1.0)).powi(2);
+        }
+    }
+    let node = create_node_template(engine, tree, "ShaderNodeVolumePrincipled", "principled_volume")?;
+    set_node_color_socket(engine, node, "Color", color)?;
+    set_node_float_socket(engine, node, "Density", density)?;
+    for key in ["Color Attribute", "Density Attribute"] {
+        let socket = required_input(engine, node, key)?;
+        engine.set_socket_string(socket, "").map_err(shim_err)?;
+    }
+    set_node_float_socket(engine, node, "Anisotropy", anisotropy)?;
+    set_node_color_socket(engine, node, "Absorption Color", absorption_color)?;
+    set_node_float_socket(engine, node, "Emission Strength", 0.0)?;
+    set_node_float_socket(engine, node, "Blackbody Intensity", 0.0)?;
+    Ok(node)
+}
+
 fn apply_pbr_volume(
     engine: &mut NativeEngine,
     tree: Handle,
@@ -5243,8 +5282,24 @@ fn apply_pbr_volume(
 ) -> Result<()> {
     let output = material_output_node(engine, tree)?
         .ok_or_else(|| invalid("material has no output node"))?;
-    let mut roots = Vec::new();
-    if spec.volume_absorption_density > 0.0 {
+    let absorption = spec.volume_absorption_density > 0.0;
+    let scatter = spec.volume_scatter_density > 0.0;
+    let (volume, out_key) = if absorption && scatter {
+        let coefficients = spec
+            .volume_absorption_color
+            .map(|c| (1.0 - c).max(0.0) * spec.volume_absorption_density);
+        let scatter_coefficients = spec
+            .volume_scatter_color
+            .map(|c| c.max(0.0) * spec.volume_scatter_density);
+        let node = install_principled_volume(
+            engine,
+            tree,
+            coefficients,
+            scatter_coefficients,
+            spec.volume_anisotropy,
+        )?;
+        (node, "Volume")
+    } else if absorption {
         let node = create_node_template(
             engine,
             tree,
@@ -5263,9 +5318,8 @@ fn apply_pbr_volume(
             ],
         )?;
         set_node_float_socket(engine, node, "Density", spec.volume_absorption_density)?;
-        roots.push(node);
-    }
-    if spec.volume_scatter_density > 0.0 {
+        (node, "Volume")
+    } else if scatter {
         let node = create_node_template(engine, tree, "ShaderNodeVolumeScatter", "volume_scatter")?;
         set_node_color_socket(
             engine,
@@ -5280,18 +5334,9 @@ fn apply_pbr_volume(
         )?;
         set_node_float_socket(engine, node, "Density", spec.volume_scatter_density)?;
         set_node_float_socket(engine, node, "Anisotropy", spec.volume_anisotropy)?;
-        roots.push(node);
-    }
-    let (volume, out_key) = match roots.as_slice() {
-        [] => return Ok(()),
-        [single] => (*single, "Volume"),
-        [first, second] => {
-            let add = create_node_template(engine, tree, "ShaderNodeAddShader", "add_shader")?;
-            connect_named(engine, tree, *first, "Volume", add, "closure1", true)?;
-            connect_named(engine, tree, *second, "Volume", add, "closure2", true)?;
-            (add, "closure")
-        }
-        _ => return Ok(()),
+        (node, "Volume")
+    } else {
+        return Ok(());
     };
     let out_socket = required_output(engine, volume, out_key)?;
     let dst = required_input(engine, output, "Volume")?;
@@ -5468,8 +5513,16 @@ fn install_graph_volume(
         .copied()
         .fold(0.0_f32, f32::max);
     let scatter_density = meta.scatter.iter().copied().fold(0.0_f32, f32::max);
-    let mut roots: Vec<(Handle, &'static str)> = Vec::new();
-    if absorption_density > 0.0 {
+    let (volume, out_key): (Handle, &str) = if absorption_density > 0.0 && scatter_density > 0.0 {
+        let node = install_principled_volume(
+            engine,
+            tree,
+            meta.absorption,
+            meta.scatter,
+            meta.anisotropy,
+        )?;
+        (node, "Volume")
+    } else if absorption_density > 0.0 {
         let node = create_node_template(
             engine,
             tree,
@@ -5488,9 +5541,8 @@ fn install_graph_volume(
             ],
         )?;
         set_node_float_socket(engine, node, "Density", absorption_density)?;
-        roots.push((node, "Volume"));
-    }
-    if scatter_density > 0.0 {
+        (node, "Volume")
+    } else if scatter_density > 0.0 {
         let node = create_node_template(
             engine,
             tree,
@@ -5510,18 +5562,9 @@ fn install_graph_volume(
         )?;
         set_node_float_socket(engine, node, "Density", scatter_density)?;
         set_node_float_socket(engine, node, "Anisotropy", meta.anisotropy)?;
-        roots.push((node, "Volume"));
-    }
-    let (volume, out_key) = match roots.as_slice() {
-        [] => return Ok(()),
-        [single] => *single,
-        [first, second] => {
-            let add = create_node_template(engine, tree, "ShaderNodeAddShader", "add_closure")?;
-            connect_named(engine, tree, first.0, first.1, add, "closure1", true)?;
-            connect_named(engine, tree, second.0, second.1, add, "closure2", true)?;
-            (add, "closure")
-        }
-        _ => return Err(invalid("too many volume media roots")),
+        (node, "Volume")
+    } else {
+        return Ok(());
     };
     let from = required_output(engine, volume, out_key)?;
     let to = required_input(engine, output, "Volume")?;
