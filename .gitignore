@@ -10,3 +10,6 @@ bench_out/
 .tear-failures/
 node_modules/
 .blood/
+/build/
+/dist/
+.idea/
