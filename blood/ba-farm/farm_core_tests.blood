@@ -1669,3 +1669,215 @@ test "FarmTransport P2p loopback streams, write before accept, EOF, close code 2
         FarmTransport.shutdown(ep_c)?
     }
 }
+
+test "broker mixed GPU cohorts, CPU-only mixed_gpu_abi, and cloud route gating" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b-mixed-cohort")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = "${td.path()}/home"
+        let state_dir = "${td.path()}/state"
+        let runtime_dir = "${td.path()}/runtime"
+        let config_file = "${td.path()}/config/config.json"
+        let runs_dir = "${td.path()}/runs"
+        std.sys.Fs.make_dir_all(runs_dir.clone())?
+        let names = trust_names_new(state_dir.clone(), runtime_dir.clone(), base.clone(), config_file.clone())
+        let paths = TrustPaths {
+            runtime_root: runtime_dir,
+            state_parent: state_dir.clone(),
+            farm_state_dir: "${state_dir}/farm",
+            trust_base: base.clone(),
+            config_file: config_file,
+            trust_dir: base.clone(),
+            names_dir: trust_names_dir(names),
+            names_scope: trust_names_scope(names),
+        }
+        let trust = trust_open(base, .Home, paths)?
+        let cpu_abi = ftest_seed32(0x11u8)
+        let gpu_abi = ftest_seed32(0x22u8)
+        let bad_abi = ftest_seed32(0x33u8)
+        let cpu_home = Cohort { abi: cpu_abi, profile: ftest_seed32(0x01u8), device: .Cpu }
+        let optix_peer = Cohort { abi: gpu_abi, profile: ftest_seed32(0x02u8), device: .Optix }
+        let metal_peer = Cohort { abi: gpu_abi, profile: ftest_seed32(0x03u8), device: .Metal }
+        let bad_optix = Cohort { abi: bad_abi, profile: ftest_seed32(0x04u8), device: .Optix }
+        let cpu_peer = Cohort { abi: cpu_abi, profile: ftest_seed32(0x05u8), device: .Cpu }
+
+        let cohorts = Vec.new<Cohort>()
+        cohorts.push(cpu_home)
+        let h = broker_new(trust, names, runs_dir, cohorts)?
+        defer broker_release(move h)
+
+        broker_set_mixed(h, true)
+        broker_set_mixed_gpu(h, true)
+        // Without mixed_gpu_abi, a CPU-only Home cannot admit a mixed-gpu/1 worker.
+        let before_ok = h.with_mutex { st => broker_can_register_cohort(st, optix_peer) }
+        assert !before_ok
+
+        broker_set_mixed_gpu_abi(h, .Some(gpu_abi))
+        let checks = h.with_mutex { st =>
+            let reg_optix = broker_can_register_cohort(st, optix_peer)
+            let reg_metal = broker_can_register_cohort(st, metal_peer)
+            let reg_bad = broker_can_register_cohort(st, bad_optix)
+            let reg_cpu = broker_can_register_cohort(st, cpu_peer)
+            let run_cloud_optix = broker_matches_for_run(st, optix_peer, .Optix, true)
+            let run_hybrid_cpu_optix = broker_matches_for_run(st, optix_peer, .Cpu, false)
+            let run_hybrid_optix_no_home = broker_matches_for_run(st, optix_peer, .Optix, false)
+            let run_cloud_bad = broker_matches_for_run(st, bad_optix, .Optix, true)
+            (reg_optix, reg_metal, reg_bad, reg_cpu, run_cloud_optix, run_hybrid_cpu_optix, run_hybrid_optix_no_home, run_cloud_bad)
+        }
+        assert checks.0 && checks.1 && !checks.2 && checks.3
+        assert checks.4 && !checks.5 && !checks.6 && !checks.7
+
+        // Cloud route gating: LAN-only addresses are refused when relay is required.
+        let pid = ftest_seed32(0x44u8)
+        let lan_addrs = Vec.new<TransportAddr>()
+        lan_addrs.push(.Ip { addr: SockAddr { ip: IpAddr.V4 { octets: [192u8, 168u8, 1u8, 10u8] }, port: 4444u16 } })
+        assert !dentry_cloud_route(false, true, EndpointAddr { id: pid, addrs: lan_addrs.clone() })
+        assert !dentry_cloud_route(false, false, EndpointAddr { id: pid, addrs: lan_addrs.clone() })
+        assert !dentry_cloud_route(true, false, EndpointAddr { id: pid, addrs: lan_addrs })
+
+        let relay_addrs = Vec.new<TransportAddr>()
+        relay_addrs.push(.Relay { url: "https://p2p.anoma.ly/".clone() })
+        assert dentry_cloud_route(false, true, EndpointAddr { id: pid, addrs: relay_addrs.clone() })
+        assert !dentry_cloud_route(false, false, EndpointAddr { id: pid, addrs: relay_addrs })
+
+        let lo_addrs = Vec.new<TransportAddr>()
+        lo_addrs.push(.Ip { addr: SockAddr { ip: IpAddr.V4 { octets: [127u8, 0u8, 0u8, 1u8] }, port: 5555u16 } })
+        assert dentry_cloud_route(true, false, EndpointAddr { id: pid, addrs: lo_addrs })
+    }
+}
+
+test "broker disk-backed bundle, sample_bytes, cross-device offer rewrite, ext envelope and cleanup" {
+    provide { std.sys.Host, FarmOs } {
+        assert !broker_scene_has_sim(b"plain-blend-scene")
+        assert !broker_scene_has_sim(b"BASIM00")
+        assert broker_scene_has_sim(b"xxBASIM001yy")
+        assert broker_scene_has_sim(b"BFLUID01")
+        assert broker_scene_has_sim(b"prefix-BSNOW002")
+
+        let td = std.r#test.TempDir.with_prefix("b-disk-bundle")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let now_s = ftest_now_s()
+        let base = "${td.path()}/home"
+        let state_dir = "${td.path()}/state"
+        let runtime_dir = "${td.path()}/runtime"
+        let config_file = "${td.path()}/config/config.json"
+        let runs_dir = "${td.path()}/runs"
+        std.sys.Fs.make_dir_all(runs_dir.clone())?
+        let names = trust_names_new(state_dir.clone(), runtime_dir.clone(), base.clone(), config_file.clone())
+        let paths = TrustPaths {
+            runtime_root: runtime_dir,
+            state_parent: state_dir.clone(),
+            farm_state_dir: "${state_dir}/farm",
+            trust_base: base.clone(),
+            config_file: config_file,
+            trust_dir: base.clone(),
+            names_dir: trust_names_dir(names),
+            names_scope: trust_names_scope(names),
+        }
+        let trust = trust_open(base, .Home, paths)?
+        let home_id = trust_id(trust)
+        let worker_id = ftest_seed32(0x77u8)
+        let grant = ftest_id16(0x55u8)
+        let tick = trust_host(mut trust, worker_id, grant, ftest_addr_for(home_id), .None, now_s + 300u64)?
+        let .Some(ticket) = tick else { assert false; return }
+        trust_redeem(mut trust, worker_id, ticket.id, ticket.token)?
+
+        let gpu_abi = ftest_seed32(0x22u8)
+        let metal_prof = ftest_seed32(0x01u8)
+        let optix_prof = ftest_seed32(0x02u8)
+        let cohorts = Vec.new<Cohort>()
+        cohorts.push(Cohort { abi: gpu_abi, profile: metal_prof, device: .Metal })
+        let h = broker_new(trust, names, runs_dir, cohorts)?
+        defer broker_release(move h)
+        broker_set_mixed(h, false)
+        broker_set_mixed_gpu(h, true)
+        broker_set_mixed_gpu_abi(h, .Some(gpu_abi))
+
+        let owner = Owner { peer: worker_id, epoch: 1u64 }
+        h.with_mutex { mut st =>
+            st.peers.push(BrokerPeer {
+                id: worker_id,
+                owner: owner,
+                device: .Optix,
+                profile: optix_prof,
+                abi: gpu_abi,
+                state: .Idle,
+                hostname: "optix-node".clone(),
+                label: "optix".clone(),
+                last_seen_ms: 1000u64,
+                grace_until_ms: .None,
+                target: "linux-x64".clone(),
+                has_blood: true,
+                extensions: Vec.new<InstalledExt>(),
+                swarm_addr: .None,
+                swarm_metered: true,
+            })
+        }
+
+        let frames = Vec.new<i32>()
+        frames.push(1i32)
+        frames.push(2i32)
+        frames.push(3i32)
+        frames.push(4i32)
+        let spec = RunSpec {
+            worker: .None,
+            calibration: .Default,
+            session: "shot".clone(),
+            job: .None,
+            recipe: Recipe { product: .Sequence, device: .Metal, width: 64u32, height: 64u32, percentage: 100u32, samples: 4u32 },
+            frames: frames,
+            chunk_size: 1u32,
+            extensions: ExtSpec.empty(),
+        }
+        let scene = Vec.new<u8>()
+        scene.push_bytes(b"BLENDER-TEST-SCENE-HEADER-")
+        scene.push_bytes(b"BSNOW002")
+        scene.push_bytes(b"-PAYLOAD-0123456789abcdef")
+        let started = broker_start(h, spec, .Some(grant), .None, .None, .None, scene.view_of(), fos_now_ms())?
+        assert started.kind == 1u8
+        let .Some(run_id) = started.run_id else { assert false; return }
+
+        let sel_opt = home_select_offer(h, worker_id, owner, optix_prof, .None, fos_now_ms())?
+        let .Some(plan) = sel_opt else { assert false; return }
+        assert plan.bundle.len() == 0u64
+        assert plan.bundle_path.len() > 0u64
+        let staged_path = plan.bundle_path.clone()
+        assert plan.sample_bytes == scene.len()
+        assert plan.recipe.device == .Optix
+        assert plan.manifest.recipe.device == .Optix
+        let dec_man = man_manifest_decode(plan.descriptor.clone())?
+        assert dec_man.recipe.device == .Optix
+        assert bytes_eq(sha256_bytes(plan.descriptor.view_of()), plan.digest.raw)
+        assert plan.recipe_sha256 == man_manifest_recipe_hash(dec_man)
+
+        // Chunk read comes straight from the staged bundle file on disk.
+        let leaf = home_fetch_chunk_leaf_plan(plan, 0u32)?
+        assert bytes_eq(leaf.0.view_of(), scene.view_of())
+
+        // Applying a local extension bundle loads the disk-backed scene and clears bundle_path.
+        let ext_bytes = Vec.new<u8>()
+        ext_bytes.push_bytes(b"EXT-PAYLOAD")
+        let ext_b3 = Hash32 { raw: blake3_bytes(ext_bytes.view_of()) }
+        let bundles = Vec.new<ExtbBundle>()
+        bundles.push(ExtbBundle {
+            id: "demo.ext".clone(),
+            version: "0.1.0".clone(),
+            target: "linux-x64".clone(),
+            kind: 0u8,
+            blake3: ext_b3,
+            bytes: ext_bytes,
+        })
+        let plan2 = home_ext_apply_bundles(move plan, bundles)?
+        assert plan2.bundle_path.len() == 0u64
+        assert plan2.logical_bytes > scene.len()
+        assert plan2.manifest.recipe.device == .Optix
+        let leaf2 = home_fetch_chunk_leaf_plan(plan2, 0u32)?
+        assert leaf2.0.len() == plan2.logical_bytes
+        assert bytes_eq(leaf2.0.view_of()[0u64..scene.len()], scene.view_of())
+
+        // Cancelling the run removes the staged bundle file from disk.
+        broker_cancel(h, run_id)?
+        let still_exists = try { let _ = std.sys.Fs.stat(staged_path)?; true } catch { std.sys.IoError { .. } => false }
+        assert !still_exists
+    }
+}

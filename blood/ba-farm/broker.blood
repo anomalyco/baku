@@ -70,6 +70,13 @@ pub struct BrokerRun {
     pub refusal: Option<BrokerRefusal>,
     pub declined: Vec<Hash32>,
     pub restarted: Vec<Hash32>,
+    pub bundle_path: str = "",
+    pub bundle_len: u64 = 0u64,
+    pub sample_bytes: u64 = 0u64,
+    pub cached_manifest: Option<ManManifest> = .None,
+    pub cached_desc: Vec<u8> = Vec.new<u8>(),
+    pub remote_only: bool = false,
+    pub seeder: Option<Hash32> = .None,
 }
 
 pub struct BrokerPeer {
@@ -521,7 +528,7 @@ pub fn broker_run_ready_lanes(st: BrokerState, run_id: Id16) -> u32 {
         let p = st.peers[i].clone()
         let state_ok = p.state == .Idle || p.state == .Warming || p.state == .Staging || p.state == .Rendering
         let mut_ok = state_ok && !r.declined.contains(p.id)
-            && p.device == r.spec.recipe.device && !hash32_eq(p.profile, UNKNOWN_GPU)
+            && broker_matches_for_run(st, broker_cohort_of_peer(p), r.spec.recipe.device, r.skip_home)
         if pin.len() > 0u64 && pin != hex_encode_32(p.id.raw) {
             mut_ok = false
         }
@@ -625,7 +632,7 @@ priv fn broker_spec_invalid(spec: RunSpec) -> Option<BrokerRefusal> {
     .None
 }
 
-priv fn broker_cohort_exact(st: BrokerState, peer: Cohort, requested: Device) -> bool {
+pub fn broker_cohort_exact(st: BrokerState, peer: Cohort, requested: Device) -> bool {
     if peer.device != requested { return false }
     if hash32_eq(peer.profile, UNKNOWN_GPU) { return false }
     let i: u64 = 0u64
@@ -669,7 +676,17 @@ priv fn broker_matches_mixed_gpu_abi(st: BrokerState, peer: Cohort) -> bool {
     }
 }
 
-priv fn broker_matches_for_run(st: BrokerState, peer: Cohort, requested: Device, skip_home: bool) -> bool {
+pub fn broker_can_register_cohort(st: BrokerState, peer: Cohort) -> bool {
+    if !Cohort.valid(peer) { return false }
+    let i: u64 = 0u64
+    while i < st.cohorts.len() {
+        if broker_cohort_matches(st, peer, st.cohorts[i].device) { return true }
+        i = i + 1u64
+    }
+    broker_matches_mixed_gpu_abi(st, peer)
+}
+
+pub fn broker_matches_for_run(st: BrokerState, peer: Cohort, requested: Device, skip_home: bool) -> bool {
     if broker_cohort_matches(st, peer, requested) { return true }
     if skip_home && requested != .Cpu && broker_matches_mixed_gpu_abi(st, peer) { return true }
     if skip_home && st.mixed && Cohort.valid(peer) && peer.device == .Cpu && requested == .Cpu {
@@ -682,7 +699,7 @@ priv fn broker_matches_for_run(st: BrokerState, peer: Cohort, requested: Device,
     false
 }
 
-priv fn broker_cohort_of_peer(p: BrokerPeer) -> Cohort {
+pub fn broker_cohort_of_peer(p: BrokerPeer) -> Cohort {
     Cohort { abi: p.abi, profile: p.profile, device: p.device }
 }
 
@@ -1202,6 +1219,14 @@ pub fn broker_set_mixed(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     h.with_mutex { mut st => {
         st.mixed = mixed
         st.mixed_gpu = mixed
+        broker_bump(mut st)
+    } }
+}
+
+pub fn broker_set_mixed_gpu(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  mixed_gpu: bool) -> () needs {} {
+    h.with_mutex { mut st => {
+        st.mixed_gpu = mixed_gpu
         broker_bump(mut st)
     } }
 }
@@ -1868,20 +1893,70 @@ priv fn broker_plan_core(mut st: BrokerState, eff_spec: RunSpec, access_lan: Opt
     }
 }
 
+pub fn broker_scene_has_sim(data: [u8]) -> bool {
+    if data.len() < 8u64 { return false }
+    let limit = data.len() - 8u64
+    let i: u64 = 0u64
+    while i <= limit {
+        if data[i] == 66u8 {
+            let s = data[i..(i + 8u64)]
+            if bytes_eq(s, b"BASIM001") || bytes_eq(s, b"BFLUID01") || bytes_eq(s, b"BSNOW002") {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn broker_bundle_file(run_dir: str, id: Id16) -> str {
+    std.path.join(run_dir, "${hex_encode_16(id.raw)}.bundle")
+}
+
+pub fn broker_remove_bundle_file(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, id: Id16) needs { std.sys.Fs } {
+    let p = h.with_mutex { st =>
+        match broker_run_idx(st, id) {
+            .Some(ri) => st.runs[ri].bundle_path.clone(),
+            .None => broker_bundle_file(st.dir.clone(), id),
+        }
+    }
+    if p.len() > 0u64 {
+        let _ = try { std.sys.Fs.remove(p)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
 pub fn broker_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, spec: RunSpec,
   generation: Option<Id16>, permit: Option<BrokerPermit>, waiter: Option<Id16>,
   scene_label: Option<str>, scene: [u8], now_ms: u64) -> BrokerStart
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
+    broker_start_inner(h, spec, generation, permit, waiter, scene_label, scene, .None, now_ms)?
+}
+
+pub fn broker_start_pinned(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, spec: RunSpec,
+  generation: Option<Id16>, permit: Option<BrokerPermit>, waiter: Option<Id16>,
+  scene_label: Option<str>, pin: RemoteScenePin, now_ms: u64) -> BrokerStart
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let empty = Vec.new<u8>()
+    broker_start_inner(h, spec, generation, permit, waiter, scene_label, empty.view_of(), .Some(pin.clone()), now_ms)?
+}
+
+priv fn broker_start_inner(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, spec: RunSpec,
+  generation: Option<Id16>, permit: Option<BrokerPermit>, waiter: Option<Id16>,
+  scene_label: Option<str>, scene: [u8], pinned: Option<RemoteScenePin>, now_ms: u64) -> BrokerStart
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
     match broker_spec_invalid(spec) {
         .Some(r) => return broker_refused(r.reason, r.detail, r.hint),
         .None => {},
     }
-    if scene.len() == 0u64 || scene.len() > broker_MAX_SCENE {
-        return broker_refused("invalid_run", "scene size ${scene.len()} is outside the supported range", "Provide a non-empty scene no larger than 64 GiB.")
-    }
-    let available = broker_available_bytes(h)?
-    if scene.len() > available {
-        return BrokerStart { kind: 3u8, run_id: .None, reason: "disk_full", detail: "insufficient disk space on Home", hint: "Free space in the state directory or choose a smaller scene.", required: scene.len(), available: available }
+    let is_pinned = pinned is .Some(_)
+    if !is_pinned {
+        if scene.len() == 0u64 || scene.len() > broker_MAX_SCENE {
+            return broker_refused("invalid_run", "scene size ${scene.len()} is outside the supported range", "Provide a non-empty scene no larger than 64 GiB.")
+        }
+        let available = broker_available_bytes(h)?
+        if scene.len() > available {
+            return BrokerStart { kind: 3u8, run_id: .None, reason: "disk_full", detail: "insufficient disk space on Home", hint: "Free space in the state directory or choose a smaller scene.", required: scene.len(), available: available }
+        }
     }
     let named_opt = broker_lookup_named(h, spec.session.clone())?
     let run_dir = h.with_mutex { st => st.dir.clone() }
@@ -1954,16 +2029,65 @@ pub fn broker_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, spec: 
     }
     let id = plan.id
     let eff_spec = plan.eff_spec.clone()
-    let manifest = man_manifest_from_bytes(scene, eff_spec.recipe)
-    let desc = try { man_manifest_descriptor(manifest, man_manifest_version(manifest))? } catch { FarmError { kind, message, where_at, fix } => fail farm_err_at(kind, message, where_at, fix) }
+    let bundle_path = ""
+    let bundle_len: u64 = 0u64
+    let sample_bytes: u64 = 0u64
+    let seeder_opt: Option<Hash32> = .None
+    let manifest = match pinned {
+        .Some(pin) => {
+            let pm = man_manifest_decode(pin.manifest_descriptor.clone())?
+            pm.recipe = eff_spec.recipe
+            bundle_len = pm.len
+            seeder_opt = .Some(pin.seeder_id)
+            pm
+        },
+        .None => {
+            let bp = broker_bundle_file(run_dir.clone(), id)
+            let bfd = FarmOs.open_nofollow(std.bytes.of_str(bp), FOS_OPEN_WRONLY | FOS_OPEN_CREAT | FOS_OPEN_TRUNC, 384u32)
+            if bfd < 0i32 { fail farm_err_at(.Io, "cannot create staged run bundle", bp, "Check disk space and permissions.") }
+            let boff: u64 = 0u64
+            while boff < scene.len() {
+                let bend = if scene.len() - boff > 16777216u64 { boff + 16777216u64 } else { scene.len() }
+                let wn: u64 = 0u64
+                let wrc = FarmOs.pwrite(bfd, scene[boff..bend], boff, mut wn)
+                if wrc != 0i32 || wn == 0u64 {
+                    let _ = FarmOs.fd_close(bfd)
+                    let _ = try { std.sys.Fs.remove(bp.clone())? } catch { std.sys.IoError { .. } => {} }
+                    fail farm_err_at(.Io, "cannot write staged run bundle", bp, "Check disk space and permissions.")
+                }
+                boff = boff + wn
+            }
+            let _ = FarmOs.fd_close(bfd)
+            bundle_path = bp
+            bundle_len = scene.len()
+            sample_bytes = if broker_scene_has_sim(scene) { scene.len() } else { 0u64 }
+            man_manifest_from_bytes(scene, eff_spec.recipe)
+        },
+    }
+    let desc = try { man_manifest_descriptor(manifest, man_manifest_version(manifest))? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            if bundle_path.len() > 0u64 { let _ = try { std.sys.Fs.remove(bundle_path.clone())? } catch { std.sys.IoError { .. } => {} } }
+            fail farm_err_at(kind, message, where_at, fix)
+        }
+    }
+    let cached_desc_bytes = desc.bytes.clone()
+    let cached_man = manifest.clone()
     let digest = Hash32 { raw: sha256_bytes(desc.bytes.view_of()) }
     let recipe_hash = man_manifest_recipe_hash(manifest)
     let scheduler = try { sched_new(eff_spec.frames.clone(), eff_spec.chunk_size)? } catch {
-        FarmError { message, .. } => return broker_refused("invalid_run", message, "Fix the run spec and retry."),
+        FarmError { message, .. } => {
+            if bundle_path.len() > 0u64 { let _ = try { std.sys.Fs.remove(bundle_path.clone())? } catch { std.sys.IoError { .. } => {} } }
+            return broker_refused("invalid_run", message, "Fix the run spec and retry.")
+        },
     }
     let local_queue = Vec.new<(Id16, Unit)>()
     // Pull local leases under the lock (fast, scheduler-only) after we know the run exists.
-    let journal = try { jnl_create(run_dir, id, plan.generation, digest, recipe_hash)? } catch { FarmError { kind, message, where_at, fix } => fail farm_err_at(kind, message, where_at, fix) }
+    let journal = try { jnl_create(run_dir, id, plan.generation, digest, recipe_hash)? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            if bundle_path.len() > 0u64 { let _ = try { std.sys.Fs.remove(bundle_path.clone())? } catch { std.sys.IoError { .. } => {} } }
+            fail farm_err_at(kind, message, where_at, fix)
+        },
+    }
     let journal_cleanup = journal.clone()
     let inserted: Option<BrokerStart> = h.with_mutex { mut st =>
         if st.upgrading {
@@ -2018,13 +2142,20 @@ pub fn broker_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, spec: 
             skip_home: plan.skip_home,
             scheduler: sched_final,
             journal: journal,
-            bundle: scene.to_vec(),
+            bundle: Vec.new<u8>(),
             cancelled: false,
             started_ms: now_ms,
             publication: if eff_spec.recipe.product == .Sequence { 1u8 } else { 0u8 },
             refusal: .None,
             declined: Vec.new<Hash32>(),
             restarted: Vec.new<Hash32>(),
+            bundle_path: bundle_path.clone(),
+            bundle_len: bundle_len,
+            sample_bytes: sample_bytes,
+            cached_manifest: .Some(cached_man),
+            cached_desc: cached_desc_bytes,
+            remote_only: is_pinned,
+            seeder: seeder_opt,
         })
         st.run_extra.push(BrokerRunExtra {
             run_id: id,
@@ -2060,8 +2191,8 @@ pub fn broker_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, spec: 
             declined: Vec.new<Hash32>(),
             contributors: Vec.new<(Hash32, u32)>(),
             trace: Vec.new<(i32, Device, Hash32, u64, u64)>(),
-            swarm_producer: Option.None,
-            swarm_ready: false,
+            swarm_producer: if is_pinned { seeder_opt } else { Option.None },
+            swarm_ready: is_pinned,
         })
         match plan.direct {
             .Some(_owner) => match plan.worker_peer {
@@ -2085,6 +2216,7 @@ pub fn broker_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, spec: 
         .Some(refused) => {
             let jc = journal_cleanup
             let _ = try { jnl_cleanup(mut jc)? } catch { _ => () }
+            if bundle_path.len() > 0u64 { let _ = try { std.sys.Fs.remove(bundle_path.clone())? } catch { std.sys.IoError { .. } => {} } }
             return refused
         },
         .None => {},
@@ -2824,14 +2956,14 @@ pub fn broker_next_event(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         match step {
             .Event { ev, cleanup } => {
                 match cleanup {
-                    .Some(j) => { let jc = j; let _ = try { jnl_cleanup(mut jc)? } catch { _ => () } },
+                    .Some(j) => { let jc = j; let _ = try { jnl_cleanup(mut jc)? } catch { _ => () }; broker_remove_bundle_file(h, run_id) },
                     .None => {},
                 }
                 return .Some(ev)
             },
             .Fail { err, cleanup } => {
                 match cleanup {
-                    .Some(j) => { let jc = j; let _ = try { jnl_cleanup(mut jc)? } catch { _ => () } },
+                    .Some(j) => { let jc = j; let _ = try { jnl_cleanup(mut jc)? } catch { _ => () }; broker_remove_bundle_file(h, run_id) },
                     .None => {},
                 }
                 fail err
@@ -2902,7 +3034,7 @@ priv fn broker_remote_ready_for(st: BrokerState, r: BrokerRun, ex: BrokerRunExtr
                 },
             }
             let cohort = broker_cohort_of_peer(p.clone())
-            let cohort_ok = broker_cohort_matches(st, cohort, r.spec.recipe.device)
+            let cohort_ok = broker_matches_for_run(st, cohort, r.spec.recipe.device, r.skip_home)
                 && (r.spec.recipe.product == .Sequence || broker_cohort_exact(st, cohort, r.spec.recipe.device))
                 && (r.spec.calibration != .Strict || broker_cohort_exact(st, cohort, r.spec.recipe.device))
             if access_ok && cohort_ok && !r.declined.contains(p.id) && !ex.declined.contains(p.id) {
@@ -3239,7 +3371,7 @@ pub fn broker_cancel(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         }
     }
     match cleanup {
-        .Some(j) => { let jc = j; let _ = try { jnl_cleanup(mut jc)? } catch { _ => () } },
+        .Some(j) => { let jc = j; let _ = try { jnl_cleanup(mut jc)? } catch { _ => () }; broker_remove_bundle_file(h, run_id) },
         .None => {},
     }
 }
@@ -3517,7 +3649,7 @@ pub fn broker_swarm_grant_build(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
             let p = st.peers[pi].clone()
             let state_ok = p.state == .Idle || p.state == .Warming || p.state == .Staging || p.state == .Rendering
             let class_ok = if cloud_run { broker_peer_is_cloud(st, p.id) } else { !broker_peer_is_cloud(st, p.id) }
-            let device_ok = p.device == run.spec.recipe.device && !hash32_eq(p.profile, UNKNOWN_GPU)
+            let device_ok = broker_matches_for_run(st, broker_cohort_of_peer(p), run.spec.recipe.device, run.skip_home)
             if state_ok && class_ok && device_ok && !run.declined.contains(p.id) {
                 let access_ok = match run.access_lan {
                     .Some(g) => !cloud_run && trust_allowed(st.trust, p.id, g),

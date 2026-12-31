@@ -1776,3 +1776,34 @@ test "p2p_transport: wire codecs (mDNS RFC 6762, relay URL, SDP meta, WS fragmen
         }
     }
 }
+
+test "p2p_transport: addr_bytes withholds relay route until relay handshake is authenticated" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, FarmTransport.P2p } {
+        let alpns = p2pt_test_alpn_list_one(ALPN_RENDER_V1.clone())
+        // Bind and immediately close a loopback TCP listener to get a closed port.
+        let probe_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+        let dead_port = try { std.sys.Net.local_port(probe_fd)? } catch {
+            e => {
+                std.sys.Net.close_quiet(move probe_fd)
+                fail e
+            }
+        }
+        std.sys.Net.close_quiet(move probe_fd)
+        let dead_url = "http://127.0.0.1:${dead_port}"
+
+        let ep_ro = FarmTransport.bind(p2pt_test_cfg(true, false, false, true, dead_url.clone(), 0u16, alpns.clone(), .None))?
+        assert p2pt_test_kind(p2pt_test_addr_error(ep_ro, 0u32)) == .Route
+        assert p2pt_test_kind(p2pt_test_addr_error(ep_ro, 1u32)) == .Route
+        FarmTransport.shutdown(ep_ro)?
+
+        let ep_mix = FarmTransport.bind(p2pt_test_cfg(true, false, false, false, dead_url, 0u16, alpns, .None))?
+        let raw_opt: Option<Vec<u8>> = try { .Some(FarmTransport.addr_bytes(ep_mix, 1u32)?) } catch { TransportError { .. } => .None }
+        if raw_opt is .Some(raw) {
+            let dec = decode_endpoint_addr(raw.view_of())?
+            for a in dec.addrs {
+                assert !(a is .Relay { .. })
+            }
+        }
+        FarmTransport.shutdown(ep_mix)?
+    }
+}

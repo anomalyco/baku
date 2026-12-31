@@ -2720,9 +2720,11 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     } catch {
         FarmError { kind, message, where_at, fix } => {
             let _ = try { broker_cancel(h, run_id)? } catch { FarmError { .. } => () }
+            broker_remove_bundle_file(h, run_id)
             fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
         }
     }
+    broker_remove_bundle_file(h, run_id)
 }
 
 priv fn ipc_handle_bfc1_frame(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,

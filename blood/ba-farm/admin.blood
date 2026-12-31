@@ -697,13 +697,13 @@ priv fn admin_home_connect_optional(env: AdminEnv) -> Option<IpcStream>
     let rc = FarmOs.unix_connect(std.bytes.of_str(path), 1000i32)
     if rc < 0i32 {
         let errno = FarmOs.last_errno()
-        if rc == -2i32 || errno == 111i32 || errno == 61i32 || errno == 2i32 {
+        if rc == -2i32 || errno == 111i32 || errno == 61i32 || errno == 2i32 || errno == 10061i32 {
             return .None
         }
         fail admin_err(.Io, "cannot connect to home admin socket (errno ${errno})", path, "check the runtime directory permissions")
     }
     let _ = FarmOs.fd_close(rc)
-    let stream = try { ipc_connect(path)? } catch { FarmError { .. } => { fail admin_err(.Io, "cannot open home admin channel", path, "check the broker is owned by this user") } }
+    let stream = try { ipc_connect(path)? } catch { FarmError { .. } => { if !admin_path_exists(path) { return .None }; fail admin_err(.Io, "cannot open home admin channel", path, "check the broker is owned by this user") } }
     .Some(stream)
 }
 
@@ -719,7 +719,30 @@ pub fn admin_inspect(env: AdminEnv, invite_id: Id16) -> str
     let w = BinWriter.new()
     w.put_le_str(hex_encode_16(invite_id.raw))
     let req = admin_req(.Inspect, w.into_vec())
-    let r = admin_call_close(env, stream, req)?
+    let r = try { admin_call_close(env, stream, req)? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let is_reset = (kind is .Io) && (
+                std.text.contains(message, "errno 104")
+                || std.text.contains(message, "errno 54")
+                || std.text.contains(message, "errno 32")
+                || std.text.contains(message, "errno 10054")
+                || std.text.contains(message, "errno 10053")
+                || std.text.contains(message, "errno 109")
+                || std.text.contains(message, "errno 232")
+                || std.text.contains(message, "errno 233")
+            )
+            if (kind is .Closed) || is_reset {
+                let again: Option<IpcStream> = try { admin_home_connect_optional(env)? } catch { FarmError { .. } => Option.None }
+                if again is .None {
+                    return "gone"
+                }
+                if again is .Some(s2) {
+                    ipc_close(s2)
+                }
+            }
+            fail FarmError { kind, message, where_at, fix }
+        }
+    }
     if r.tag != admin_TAG_STATE {
         fail admin_err(.Protocol, "invalid inspection reply", "admin reply", "restart the home broker")
     }

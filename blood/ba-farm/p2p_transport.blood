@@ -375,6 +375,7 @@ priv struct P2ptAddrSnap {
     policy: NetworkPolicy
     configured_relay: Option<P2ptRelayUrl>
     relay_canonical: str
+    relay_authed: bool
     bound_v4_port: u16
     bound_v6_port: u16
 }
@@ -1187,6 +1188,7 @@ pub layer FarmTransport.P2p: FarmTransport needs {
                 policy: g.policy.clone(),
                 configured_relay: g.configured_relay.clone(),
                 relay_canonical: g.relay_canonical.clone(),
+                relay_authed: g.relay_authed,
                 bound_v4_port: g.bound_v4_port,
                 bound_v6_port: g.bound_v6_port,
             }
@@ -1206,7 +1208,7 @@ pub layer FarmTransport.P2p: FarmTransport needs {
                 addrs.push(.Ip { addr: SockAddr { ip: IpAddr.V4 { octets: [127u8, 0u8, 0u8, 1u8] }, port: snap.bound_v4_port } })
             }
         } else {
-            if snap.policy.relay && snap.relay_canonical.len() > 0u64 {
+            if snap.policy.relay && snap.relay_authed && snap.relay_canonical.len() > 0u64 {
                 addrs.push(.Relay { url: snap.relay_canonical.clone() })
             }
             if !snap.policy.relay_only && snap.bound_v4_port != 0u16 {
@@ -1273,6 +1275,7 @@ pub layer FarmTransport.P2p: FarmTransport needs {
                 policy: g.policy.clone(),
                 configured_relay: g.configured_relay.clone(),
                 relay_canonical: g.relay_canonical.clone(),
+                relay_authed: g.relay_authed,
                 bound_v4_port: g.bound_v4_port,
                 bound_v6_port: g.bound_v6_port,
             }

@@ -1397,7 +1397,48 @@ priv fn dentry_home_active(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>)
     h.with_mutex { st => trust_is_active(st.trust) || st.cloud.grants.len() > 0u64 }
 }
 
-priv fn dentry_home_admin_handle(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, env: DentryEnv, tpaths: TrustPaths, primary: bool, admin_path: str, home_addr: Vec<u8>, loopback_policy: bool, op: u8, payload: [u8]) -> (u8, Vec<u8>) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Process, ba_bridge.Bridge, tls.Tls , ba_supervisor.SupOs } fails { FarmError } {
+// A LAN-only address book (e.g. while the relay is still connecting) is not a
+// usable rendezvous for a rented cloud worker.
+priv fn dentry_cloud_route(loopback_policy: bool, relay_policy: bool, addr: EndpointAddr) -> bool {
+    if loopback_policy {
+        for a in addr.addrs {
+            if a is .Ip { addr: sa } {
+                if sa.ip.is_loopback() && sa.port != 0u16 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if !relay_policy {
+        return false
+    }
+    for a in addr.addrs {
+        if a is .Relay { url } {
+            if url.len() > 0u64 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn dentry_live_home_addr(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, fallback: Vec<u8>, loopback_policy: bool, relay_policy: bool) -> EndpointAddr fails { FarmError } {
+    let raw = h.with_mutex { st =>
+        if st.home_addr_bytes.len() > 0u64 { st.home_addr_bytes.clone() } else { fallback.clone() }
+    }
+    let decoded = try { decode_endpoint_addr(raw.view_of())? } catch { CodecError { message } => { fail dentry_err(.Protocol, "invalid home endpoint address: ${message}", "home broker", "restart the home broker") } }
+    let np = NetworkPolicy {
+        relay: relay_policy,
+        mdns: false,
+        loopback: loopback_policy,
+        relay_only: false,
+        relay_url: "",
+    }
+    np.filter_addr(decoded)
+}
+
+priv fn dentry_home_admin_handle(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, env: DentryEnv, tpaths: TrustPaths, primary: bool, admin_path: str, home_addr: Vec<u8>, loopback_policy: bool, relay_policy: bool, op: u8, payload: [u8], mut stop_after: bool) -> (u8, Vec<u8>) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Process, ba_bridge.Bridge, tls.Tls, ba_supervisor.SupOs } fails { FarmError } {
     if op == dentry_ADMIN_OP_INVITE {
         let parsed = try {
             let c = BinCur.new()
@@ -1416,7 +1457,21 @@ priv fn dentry_home_admin_handle(mut b: CBBroker, h: view std.sync.Shared<std.sy
         if loopback != loopback_policy {
             return dentry_admin_reject("home broker loopback policy mismatch (broker loopback=${loopback_policy}, requested=${loopback})")
         }
-        let addr = try { decode_endpoint_addr(home_addr.view_of())? } catch { CodecError { message } => { fail dentry_err(.Protocol, "invalid home endpoint address: ${message}", "home broker", "restart the home broker") } }
+        let addr = dentry_live_home_addr(h, home_addr, loopback_policy, relay_policy)?
+        if relay_policy && !loopback_policy && !dentry_cloud_route(loopback_policy, relay_policy, addr) {
+            let wait_deadline = fos_now_ms() + 15000u64
+            while !stop_is_set(stop) && fos_now_ms() < wait_deadline {
+                fos_sleep_ms(100u64)
+                addr = dentry_live_home_addr(h, home_addr, loopback_policy, relay_policy)?
+                if dentry_cloud_route(loopback_policy, relay_policy, addr) {
+                    break
+                }
+            }
+        }
+        if !dentry_cloud_route(loopback_policy, relay_policy, addr) {
+            dentry_fd_eprintln("ba-daemon: refusing cloud invite without relay route (addrs=${addr.addrs.len()})")
+            return dentry_admin_reject("no cloud route available")
+        }
         let generation = dentry_generation_grant(tpaths.runtime_root, session)?
         let id_b = try { rand_id16()? } catch { CodecError { .. } => { return dentry_admin_reject("no cloud route available") } }
         let nonce_b = try { rand_hash32()? } catch { CodecError { .. } => { return dentry_admin_reject("no cloud route available") } }
@@ -1611,7 +1666,7 @@ priv fn dentry_home_admin_handle(mut b: CBBroker, h: view std.sync.Shared<std.sy
         }
         let worker_raw = try { hex_decode_32(worker_hex)? } catch { CodecError { .. } => { return dentry_admin_reject("invalid worker ID") } }
         let worker = Hash32 { raw: worker_raw }
-        let addr = try { decode_endpoint_addr(home_addr.view_of())? } catch { CodecError { message } => { fail dentry_err(.Protocol, "invalid home endpoint address: ${message}", "home broker", "restart the home broker") } }
+        let addr = dentry_live_home_addr(h, home_addr, loopback_policy, relay_policy)?
         let generation = dentry_generation_grant(tpaths.runtime_root, session)?
         let ticket_opt = h.with_mutex { mut st =>
             let tk = trust_host(mut st.trust, worker, generation, addr, Option.Some(session.clone()), 0u64)?
@@ -1668,7 +1723,8 @@ priv fn dentry_home_admin_handle(mut b: CBBroker, h: view std.sync.Shared<std.sy
         let active = dentry_home_active(h)
         if !active {
             dentry_config_disable_if_idle(env, .Home)
-            stop_set(stop)
+            dentry_remove_endpoint(admin_path)
+            stop_after = true
         }
         dentry_admin_ok()
     } else if op == dentry_ADMIN_OP_REVOKE {
@@ -1736,11 +1792,13 @@ priv fn dentry_home_admin_handle(mut b: CBBroker, h: view std.sync.Shared<std.sy
         let active = dentry_home_active(h)
         if !active {
             dentry_config_disable_if_idle(env, .Home)
+            // Unlink the admin endpoint before sleeping so concurrent callers
+            // do not queue into the listen backlog and hit ECONNRESET on close.
+            dentry_remove_endpoint(admin_path)
             // Give the home serve loop a moment to close any revoked worker
             // connection with CLOSE_REVOKED before the broker stops.
             fos_sleep_ms(350u64)
-            dentry_remove_endpoint(admin_path)
-            stop_set(stop)
+            stop_after = true
         }
         dentry_admin_ok()
     } else {
@@ -1858,22 +1916,25 @@ priv fn dentry_worker_admin_handle(mut b: CBBroker, w: view std.sync.Shared<std.
     }
 }
 
-priv fn dentry_admin_serve_home(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, env: DentryEnv, tpaths: TrustPaths, primary: bool, admin_path: str, home_addr: Vec<u8>, loopback_policy: bool, relay_policy: bool, stream: IpcStream) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Process, ba_bridge.Bridge, tls.Tls , ba_supervisor.SupOs } fails { FarmError } {
-    let _ = relay_policy
+priv fn dentry_admin_serve_home(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, env: DentryEnv, tpaths: TrustPaths, primary: bool, admin_path: str, home_addr: Vec<u8>, loopback_policy: bool, relay_policy: bool, stream: IpcStream) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Process, ba_bridge.Bridge, tls.Tls, ba_supervisor.SupOs } fails { FarmError } {
     let req_opt: Option<IpcAdminReq> = try { Option.Some(ipc_admin_read_request(stream, 10000i32)?) } catch { FarmError { .. } => Option.None }
     let .Some(req) = req_opt else {
         ipc_close(stream)
         return
     }
     let op = ipc_admin_op_code(req.op)
+    let stop_after = false
     let (tag, body) = try {
-        dentry_home_admin_handle(mut b, h, stop, env, tpaths, primary, admin_path, home_addr, loopback_policy, op, req.body.view_of())?
+        dentry_home_admin_handle(mut b, h, stop, env, tpaths, primary, admin_path, home_addr, loopback_policy, relay_policy, op, req.body.view_of(), mut stop_after)?
     } catch {
         FarmError { message, .. } => dentry_admin_reject(message)
     }
     let resp = IpcAdminResp { id: req.id, tag: tag, body: body }
     let _ = try { dentry_admin_write_reply(stream, resp)? } catch { FarmError { .. } => {} }
     ipc_close(stream)
+    if stop_after {
+        stop_set(stop)
+    }
 }
 
 priv fn dentry_admin_serve_worker(mut b: CBBroker, w: view std.sync.Shared<std.sync.Mutex<WorkerState>>, hc: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, env: DentryEnv, tpaths: TrustPaths, primary: bool, admin_path: str, ctl: view std.sync.Shared<std.sync.Mutex<DentryWorkerCtl>>, device: Device, stream: IpcStream) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Process, FarmTransport, ba_bridge.Bridge, tls.Tls , ba_supervisor.SupOs } fails { FarmError } {
@@ -1902,7 +1963,7 @@ priv fn dentry_home_serve_entry(move ctx: DentryHomeServeCtx) -> () needs { Farm
         defer std.sync.Shared.release_mutex(move h)
         defer std.sync.Shared.release_mutex(move cache)
         defer std.sync.Shared.release_atomic(move stop)
-        let _ = try { home_serve_full(h, mut server, stop, cache, watch, cb)? } catch { FarmError { .. } => {} }
+        let _ = try { home_serve_full(h, mut server, stop, cache, watch, cb)? } catch { FarmError { message, where_at, .. } => { dentry_fd_eprintln("ba-daemon: home_serve_full ended: ${message} (${where_at})") } }
         let _ = try { home_shutdown(mut server)? } catch { FarmError { .. } => {} }
     }
 }
@@ -1938,6 +1999,9 @@ priv fn dentry_home_admin_entry(move ctx: DentryHomeAdminCtx) -> () needs { Farm
             let accepted: Option<IpcStream> = try { Option.Some(ipc_accept(listener, 50i32)?) } catch { FarmError { .. } => Option.None }
             if accepted is .Some(stream) {
                 let _ = try { dentry_admin_serve_home(mut b, h, stop, env.clone(), tpaths.clone(), primary, admin_path, home_addr, loopback, relay, stream)? } catch { FarmError { .. } => {} }
+                if dentry_home_active(h) {
+                    grace_deadline = fos_now_ms() + 30000u64
+                }
             } else {
                 cb_expire_invites(mut b, h, fos_now_ms())
                 if !dentry_home_active(h) && fos_now_ms() >= grace_deadline {
@@ -1955,6 +2019,16 @@ priv fn dentry_home_admin_entry(move ctx: DentryHomeAdminCtx) -> () needs { Farm
             if stop_is_set(stop) {
                 running = false
             }
+        }
+        // Drain connections already queued in the kernel backlog before closing
+        // the listener so callers (e.g. admin_inspect) receive a clean reply
+        // instead of ECONNRESET (errno 104).
+        let drained: u64 = 0u64
+        while drained < 32u64 {
+            let q: Option<IpcStream> = try { Option.Some(ipc_accept(listener, 0i32)?) } catch { FarmError { .. } => Option.None }
+            let .Some(qs) = q else { break }
+            let _ = try { dentry_admin_serve_home(mut b, h, stop, env.clone(), tpaths.clone(), primary, admin_path, home_addr, loopback, relay, qs)? } catch { FarmError { .. } => {} }
+            drained = drained + 1u64
         }
         ipc_listener_drop(listener)
     }
@@ -2509,11 +2583,15 @@ priv fn dentry_home_body(opts: DentryOpts, stop: view std.sync.Shared<std.sync.A
     let home_seed = trust.seed
     let h = broker_new(trust, names, runs_dir, cohorts)?
     defer broker_release(move h)
-    let mixed = match policy.mixed {
-        .Some(v) => v,
-        .None => false,
+    let known_rel = try { gpu_cohort(.Cpu, false)?.known_release } catch { FarmError { .. } => false }
+    let mixed_cpu = gpu_mixed(policy.mixed, .Cpu, known_rel)
+    let mixed_gpu = gpu_mixed(policy.mixed, .Optix, known_rel)
+    broker_set_mixed(h, mixed_cpu)
+    broker_set_mixed_gpu(h, mixed_gpu)
+    if mixed_gpu {
+        let mg_abi: Option<Hash32> = try { Option.Some(gpu_mixed_gpu_abi()?) } catch { FarmError { .. } => Option.None }
+        broker_set_mixed_gpu_abi(h, mg_abi)
     }
-    broker_set_mixed(h, mixed)
     let bind = dentry_make_bind(policy, home_seed)
     let port_file = "${tpaths.farm_state_dir}/home.port"
     let port = dentry_read_home_port(port_file)?

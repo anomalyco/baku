@@ -50,7 +50,7 @@ pub struct BCloudRefusal {
     pub hint: str,
 }
 
-pub const bcloud_PERMIT_SECONDS: u64 = 120u64
+pub const bcloud_PERMIT_SECONDS: u64 = 3600u64
 
 // Binding kinds shared with home.blood, cloud_broker.blood and watch.blood:
 // 0 = pending invitation, 1 = rejected invitation, 2 = paired worker grant.

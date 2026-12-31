@@ -799,33 +799,6 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         let .Some(pin) = pin_opt else {
             return
         }
-        let pull_start = try { Option.Some(broker_pull_scene_peek(h, spec0.session.clone(), req.generation, permit_opt.clone(), req.pin_bytes.clone(), fos_now_ms())?) } catch {
-            FarmError { message, .. } => {
-                ipcb_write_refused(s, "remote_render_refused", message, "Ensure the producer pod is online and retry.")?
-                .None
-            },
-        }
-        let .Some(pull_op_start) = pull_start else {
-            return
-        }
-        if !pull_op_start.ok {
-            let reason = if pull_op_start.reason.len() > 0u64 { pull_op_start.reason.clone() } else { "pull_scene_refused".clone() }
-            ipcb_write_refused(s, reason, pull_op_start.detail, pull_op_start.hint)?
-            return
-        }
-        let pulled = try { Option.Some(ipcb_wait_remote_op(h, s, pull_op_start.op_id, stop)?) } catch {
-            FarmError { kind, message, where_at, fix } => {
-                let _ = where_at
-                let _ = broker_remote_run_take(h, pull_op_start.op_id)
-                ipcb_write_refused(s, ipcb_err_reason(kind), message, fix)?
-                .None
-            },
-        }
-        let .Some(pull_op) = pulled else {
-            return
-        }
-        let _ = broker_remote_run_take(h, pull_op_start.op_id)
-        let scene_bytes = pull_op.result_bytes.clone()
         let spec = spec0.clone()
         if permit_opt is .Some(_) {
             spec.worker = .None
@@ -834,7 +807,7 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         }
         let publication = spec.recipe.product == .Sequence
         let total = spec.frames.len().to_u32()
-        let start_res = try { Option.Some(broker_start(h, spec, req.generation, permit_opt, req.waiter, req.scene_label, scene_bytes.view_of(), fos_now_ms())?) } catch {
+        let start_res = try { Option.Some(broker_start_pinned(h, spec, req.generation, permit_opt, req.waiter, req.scene_label, pin, fos_now_ms())?) } catch {
             FarmError { message, .. } => {
                 ipcb_write_refused(s, "remote_render_refused", message, "Ensure the producer pod is online and retry.")?
                 .None
