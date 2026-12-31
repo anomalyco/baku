@@ -1,6 +1,7 @@
 //! Serializable, strictly validated configuration types for `ba-fluid-gpu`.
 
 use crate::error::{FluidError, FluidResult};
+use crate::transform::DomainTransform;
 use serde::{Deserialize, Serialize};
 
 /// Minimum allowed grid dimension along any axis (at least 1 full 8^3 brick).
@@ -120,6 +121,17 @@ impl BoundaryMask {
             y_min_closed: false,
             y_max_closed: false,
             z_min_closed: true,
+            z_max_closed: false,
+        }
+    }
+
+    pub const fn open_all() -> Self {
+        Self {
+            x_min_closed: false,
+            x_max_closed: false,
+            y_min_closed: false,
+            y_max_closed: false,
+            z_min_closed: false,
             z_max_closed: false,
         }
     }
@@ -458,6 +470,9 @@ pub struct LiquidConfig {
     pub whitewater: WhitewaterConfig,
     /// Foam generation/dissolve configuration. Whitewater is the master switch.
     pub foam: FoamConfig,
+    /// Sparse 8^3 brick-grid execution settings.
+    #[serde(default, skip_serializing_if = "SparseGridConfig::is_default")]
+    pub sparse: SparseGridConfig,
     /// Surfactant/mixing rate (s^-1, 0 disables component mixing).
     pub mixing_rate: f32,
     /// Meter continuous jets by the positive nozzle-relative normal flux.
@@ -552,6 +567,7 @@ impl LiquidConfig {
                 metered_inlet: false,
                 lip_inlet: false,
                 v6: false,
+                sparse: SparseGridConfig::default(),
             },
             LiquidPreset::ArterialBlood => Self {
                 preset,
@@ -584,6 +600,7 @@ impl LiquidConfig {
                 metered_inlet: false,
                 lip_inlet: false,
                 v6: false,
+                sparse: SparseGridConfig::default(),
             },
             LiquidPreset::ThickBlood => Self {
                 preset,
@@ -611,6 +628,7 @@ impl LiquidConfig {
                 metered_inlet: false,
                 lip_inlet: false,
                 v6: false,
+                sparse: SparseGridConfig::default(),
             },
             LiquidPreset::Ooze => Self {
                 preset,
@@ -641,6 +659,7 @@ impl LiquidConfig {
                 metered_inlet: false,
                 lip_inlet: false,
                 v6: false,
+                sparse: SparseGridConfig::default(),
             },
             LiquidPreset::Honey => Self {
                 preset,
@@ -671,6 +690,7 @@ impl LiquidConfig {
                 metered_inlet: false,
                 lip_inlet: false,
                 v6: false,
+                sparse: SparseGridConfig::default(),
             },
             LiquidPreset::Slime => Self {
                 preset,
@@ -802,6 +822,7 @@ impl LiquidConfig {
         self.whitewater.validate()?;
         self.foam.validate()?;
         check_finite_range("liquid.mixing_rate", self.mixing_rate, 0.0, 1e5)?;
+        self.sparse.validate()?;
         Ok(())
     }
 }
@@ -1233,7 +1254,13 @@ pub fn format_min_cell_hint(
     limit_bytes: u64,
     staggered: bool,
 ) -> String {
-    let dx = min_cell_size_for_binding(domain_min, domain_max, bytes_per_cell, limit_bytes, staggered);
+    let dx = min_cell_size_for_binding(
+        domain_min,
+        domain_max,
+        bytes_per_cell,
+        limit_bytes,
+        staggered,
+    );
     let grid: [u32; 3] = std::array::from_fn(|a| {
         let len = f64::from((domain_max[a] - domain_min[a]).max(1e-4));
         (len / dx).floor().max(f64::from(MIN_GRID_RES)) as u32
@@ -1300,6 +1327,217 @@ impl DryWitness {
     }
 }
 
+/// Sparse `8^3` brick grid execution settings on `LiquidConfig.sparse`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SparseGridConfig {
+    pub enabled: bool,
+    pub ghost_bricks: u32,
+    pub sleep_frames: u32,
+    pub sleep_speed_mps: f32,
+    pub host_paging: bool,
+    pub vram_target_bytes: u64,
+}
+
+impl Default for SparseGridConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ghost_bricks: 1,
+            sleep_frames: 0,
+            sleep_speed_mps: 0.02,
+            host_paging: true,
+            vram_target_bytes: 0,
+        }
+    }
+}
+
+impl SparseGridConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> FluidResult<()> {
+        check_finite_min("sparse.sleep_speed_mps", self.sleep_speed_mps, 0.0)
+    }
+}
+
+/// One explicit moving-window keyframe. Frame semantics mirror collider keyframes:
+/// the center holds outside the keyed range and interpolates linearly between keys.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowKeyframe {
+    pub frame: i32,
+    pub center: [f32; 3],
+}
+
+impl Default for WindowKeyframe {
+    fn default() -> Self {
+        Self {
+            frame: 0,
+            center: [0.0; 3],
+        }
+    }
+}
+
+/// Moving-domain window configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowConfig {
+    pub enabled: bool,
+    pub keyframes: Vec<WindowKeyframe>,
+    /// Center offset from the tracked target origin/bounds center, in metres.
+    pub anchor_offset: [f32; 3],
+    pub sponge_cells: u32,
+    pub sponge_strength: f32,
+    pub outflow_only: bool,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            keyframes: Vec::new(),
+            anchor_offset: [0.0; 3],
+            sponge_cells: 4,
+            sponge_strength: 0.35,
+            outflow_only: true,
+        }
+    }
+}
+
+impl WindowConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Evaluate the window center at `frame`, or `None` when disabled or unkeyed.
+    pub fn evaluate_center(&self, frame: f32) -> Option<[f32; 3]> {
+        if !self.enabled || self.keyframes.is_empty() || !frame.is_finite() {
+            return None;
+        }
+        let keys = &self.keyframes;
+        let last = keys.len() - 1;
+        let center = if frame <= keys[0].frame as f32 {
+            keys[0].center
+        } else if frame >= keys[last].frame as f32 {
+            keys[last].center
+        } else {
+            let next = keys.partition_point(|k| (k.frame as f32) < frame);
+            let b = &keys[next];
+            let a = &keys[next - 1];
+            let span = (b.frame - a.frame) as f32;
+            let t = (frame - a.frame as f32) / span;
+            [
+                a.center[0] + (b.center[0] - a.center[0]) * t,
+                a.center[1] + (b.center[1] - a.center[1]) * t,
+                a.center[2] + (b.center[2] - a.center[2]) * t,
+            ]
+        };
+        Some([
+            center[0] + self.anchor_offset[0],
+            center[1] + self.anchor_offset[1],
+            center[2] + self.anchor_offset[2],
+        ])
+    }
+
+    pub fn validate(&self) -> FluidResult<()> {
+        for v in self.anchor_offset {
+            if !v.is_finite() {
+                return Err(FluidError::InvalidConfig(
+                    "window.anchor_offset must be finite".into(),
+                ));
+            }
+        }
+        check_finite_min("window.sponge_strength", self.sponge_strength, 0.0)?;
+        let mut previous: Option<i32> = None;
+        for (i, key) in self.keyframes.iter().enumerate() {
+            if let Some(prev) = previous
+                && key.frame <= prev
+            {
+                return Err(FluidError::InvalidConfig(format!(
+                    "window.keyframes[{i}].frame={} must be strictly greater than {prev}",
+                    key.frame
+                )));
+            }
+            if key.center.iter().any(|v| !v.is_finite()) {
+                return Err(FluidError::InvalidConfig(format!(
+                    "window.keyframes[{i}].center must be finite"
+                )));
+            }
+            previous = Some(key.frame);
+        }
+        Ok(())
+    }
+}
+
+/// Nested parent/child band coupling configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NestedConfig {
+    pub enabled: bool,
+    pub band_cells: u32,
+    pub relax_rate: f32,
+    pub particles_per_cell: u32,
+    pub parent_dir: Option<String>,
+    pub export_dir: Option<String>,
+}
+
+impl Default for NestedConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            band_cells: 4,
+            relax_rate: 0.65,
+            particles_per_cell: 8,
+            parent_dir: None,
+            export_dir: None,
+        }
+    }
+}
+
+impl NestedConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> FluidResult<()> {
+        if self.band_cells == 0 {
+            return Err(FluidError::InvalidConfig(
+                "nested.band_cells must be >= 1".into(),
+            ));
+        }
+        check_finite_range("nested.relax_rate", self.relax_rate, 0.0, 1.0)?;
+        if self.particles_per_cell == 0 {
+            return Err(FluidError::InvalidConfig(
+                "nested.particles_per_cell must be >= 1".into(),
+            ));
+        }
+        for (name, dir) in [
+            ("nested.parent_dir", &self.parent_dir),
+            ("nested.export_dir", &self.export_dir),
+        ] {
+            if let Some(path) = dir
+                && path.trim().is_empty()
+            {
+                return Err(FluidError::InvalidConfig(format!(
+                    "{name} must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_finite_min(name: &str, v: f32, min: f32) -> FluidResult<()> {
+    if !v.is_finite() || v < min {
+        return Err(FluidError::InvalidConfig(format!(
+            "{name}={v} must be finite and >= {min}"
+        )));
+    }
+    Ok(())
+}
+
 /// Top-level 3D fluid domain configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1346,6 +1584,15 @@ pub struct DomainConfig {
     pub memory_budget: MemoryBudgetConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_witness: Option<DryWitness>,
+    /// Rigid local-to-world domain transform (identity by default).
+    #[serde(default, skip_serializing_if = "DomainTransform::is_default")]
+    pub transform: DomainTransform,
+    /// Moving-window tracking configuration.
+    #[serde(default, skip_serializing_if = "WindowConfig::is_default")]
+    pub window: WindowConfig,
+    /// Nested parent/child domain configuration.
+    #[serde(default, skip_serializing_if = "NestedConfig::is_default")]
+    pub nested: NestedConfig,
 }
 
 impl Default for DomainConfig {
@@ -1372,6 +1619,9 @@ impl Default for DomainConfig {
             meshing: MeshingConfig::default(),
             memory_budget: MemoryBudgetConfig::default(),
             dry_witness: None,
+            transform: DomainTransform::identity(),
+            window: WindowConfig::default(),
+            nested: NestedConfig::default(),
         }
     }
 }
@@ -1447,6 +1697,16 @@ impl DomainConfig {
         let ny = self.resolution[1] as u64;
         let nz = self.resolution[2] as u64;
         nx.checked_mul(ny)?.checked_mul(nz)
+    }
+
+    /// Dense cell count `nx * ny * nz` (checked for overflow), even in sparse mode.
+    pub fn dense_cell_count(&self) -> Option<u64> {
+        self.total_cells()
+    }
+
+    /// World-space AABB of the domain bounds under `self.transform`.
+    pub fn world_aabb(&self) -> ([f32; 3], [f32; 3]) {
+        self.transform.world_aabb(self.domain_min, self.domain_max)
     }
 
     /// Brick grid dimensions `[ceil(nx/8), ceil(ny/8), ceil(nz/8)]`.
@@ -1540,23 +1800,41 @@ impl DomainConfig {
     }
 
     fn bytes_at(&self, scale: u32) -> u64 {
-        let cells = self.total_cells().unwrap_or(u64::MAX);
         let grid_bytes_per_cell: u64 = match self.mode {
             SolverMode::Liquid => LIQUID_GRID_BYTES_PER_CELL,
             SolverMode::Gas => GAS_GRID_BYTES_PER_CELL,
             SolverMode::Coupled => LIQUID_GRID_BYTES_PER_CELL + GAS_GRID_BYTES_PER_CELL,
         };
-        let mut grid_bytes = cells.saturating_mul(grid_bytes_per_cell);
-        if self.mode != SolverMode::Gas {
-            let faces = self
-                .resolution
-                .into_iter()
-                .map(|n| u64::from(n) + 1)
-                .fold(1u64, u64::saturating_mul);
-            grid_bytes = grid_bytes
-                .saturating_add(faces.saturating_sub(cells).saturating_mul(80))
-                .saturating_add(crate::liquid_solver::COLLIDER_SLAB_BYTES);
-        }
+        let (cells, grid_bytes) = if self.liquid.sparse.enabled {
+            // Sparse execution only keeps active 8^3 bricks resident; size the
+            // footprint from the particle budget instead of the dense grid.
+            let ppc = u64::from(self.liquid.surface_particles_per_cell.max(1));
+            let active_cells =
+                (u64::from(self.liquid.max_particles) / ppc).max(u64::from(BRICK_VOXELS));
+            let bricks = active_cells.div_ceil(u64::from(BRICK_VOXELS));
+            let occupied = bricks.saturating_mul(u64::from(BRICK_VOXELS));
+            let mut grid = occupied.saturating_mul(grid_bytes_per_cell);
+            if self.mode != SolverMode::Gas {
+                grid = grid
+                    .saturating_add(occupied.saturating_mul(80))
+                    .saturating_add(crate::liquid_solver::COLLIDER_SLAB_BYTES);
+            }
+            (occupied, grid)
+        } else {
+            let dense_cells = self.total_cells().unwrap_or(u64::MAX);
+            let mut grid = dense_cells.saturating_mul(grid_bytes_per_cell);
+            if self.mode != SolverMode::Gas {
+                let faces = self
+                    .resolution
+                    .into_iter()
+                    .map(|n| u64::from(n) + 1)
+                    .fold(1u64, u64::saturating_mul);
+                grid = grid
+                    .saturating_add(faces.saturating_sub(dense_cells).saturating_mul(80))
+                    .saturating_add(crate::liquid_solver::COLLIDER_SLAB_BYTES);
+            }
+            (dense_cells, grid)
+        };
         let particle_bytes = if matches!(self.mode, SolverMode::Liquid | SolverMode::Coupled) {
             let cap = u64::from(self.liquid.max_particles);
             let p = if self.liquid.uses_narrow_band() {
@@ -1615,20 +1893,33 @@ impl DomainConfig {
 
     /// Validate all fields strictly (rejecting NaN, Inf, zero/negative volumes, out-of-range caps, OOM).
     pub fn validate(&self) -> FluidResult<()> {
-        for (i, &r) in self.resolution.iter().enumerate() {
-            if !(MIN_GRID_RES..=MAX_GRID_RES).contains(&r) {
+        if self.liquid.sparse.enabled {
+            for (i, &r) in self.resolution.iter().enumerate() {
+                if r < MIN_GRID_RES {
+                    return Err(FluidError::InvalidConfig(format!(
+                        "resolution[{i}]={r} must be >= {MIN_GRID_RES} in sparse mode"
+                    )));
+                }
+            }
+            self.total_cells().ok_or_else(|| {
+                FluidError::InvalidConfig("resolution product overflows u64".into())
+            })?;
+        } else {
+            for (i, &r) in self.resolution.iter().enumerate() {
+                if !(MIN_GRID_RES..=MAX_GRID_RES).contains(&r) {
+                    return Err(FluidError::InvalidConfig(format!(
+                        "resolution[{i}]={r} must be in {MIN_GRID_RES}..={MAX_GRID_RES}"
+                    )));
+                }
+            }
+            let cells = self.total_cells().ok_or_else(|| {
+                FluidError::InvalidConfig("resolution product overflows u64".into())
+            })?;
+            if cells > 134_217_728 {
                 return Err(FluidError::InvalidConfig(format!(
-                    "resolution[{i}]={r} must be in {MIN_GRID_RES}..={MAX_GRID_RES}"
+                    "total cells {cells} exceeds 512^3 limit"
                 )));
             }
-        }
-        let cells = self
-            .total_cells()
-            .ok_or_else(|| FluidError::InvalidConfig("resolution product overflows u64".into()))?;
-        if cells > 134_217_728 {
-            return Err(FluidError::InvalidConfig(format!(
-                "total cells {cells} exceeds 512^3 limit"
-            )));
         }
         for i in 0..3 {
             let lo = self.domain_min[i];
@@ -1701,6 +1992,9 @@ impl DomainConfig {
         }
         self.gas.validate()?;
         self.meshing.validate()?;
+        self.transform.validate()?;
+        self.window.validate()?;
+        self.nested.validate()?;
 
         if !self.memory_budget.is_auto() {
             let est = self.estimate_vram_bytes();

@@ -17,7 +17,7 @@ use crate::session::FluidSession;
 use crate::shallow_water::ShallowWaterConfig;
 use crate::thin_film::ThinFilmConfig;
 use crate::wetting::{self, Chart};
-use crate::{FluidError, FluidResult, SolverMode, vdb_writer};
+use crate::{FluidError, FluidResult, SolverMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1020,10 +1020,7 @@ impl Sequence {
             }
             Layer::Vdb => {
                 let bytes = if dir.is_some() {
-                    vdb_writer::write_vdb_bytes(
-                        &session.extract_gas_frame(1e-3)?,
-                        self.output.include_velocity,
-                    )?
+                    session.export_vdb_bytes(self.output.include_velocity)?
                 } else {
                     vec![]
                 };

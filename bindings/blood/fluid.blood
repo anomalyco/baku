@@ -190,6 +190,80 @@ pub fn FluidEmitter.with_jitter(e: FluidEmitter, jitter: f32) -> FluidEmitter {
     pub weber: f32 = 3.0
     pub eject: f32 = 0.2
 }
+/// Domain boundary closed-face bitmask values (bits 0..6: x-, x+, y-, y+, z-, z+).
+pub const BA_FLUID_WALL_X_MIN: u32 = 1u32
+pub const BA_FLUID_WALL_X_MAX: u32 = 2u32
+pub const BA_FLUID_WALL_Y_MIN: u32 = 4u32
+pub const BA_FLUID_WALL_Y_MAX: u32 = 8u32
+pub const BA_FLUID_WALL_Z_MIN: u32 = 16u32
+pub const BA_FLUID_WALL_Z_MAX: u32 = 32u32
+pub const BA_FLUID_WALLS_ALL: u32 = 63u32
+pub const BA_FLUID_WALLS_OPEN: u32 = 0u32
+pub const BA_FLUID_WALLS_OPEN_TOP: u32 = 31u32
+pub const BA_FLUID_WALLS_FLOOR_ONLY: u32 = 16u32
+
+/// BaLiquidOptions.flags bits.
+pub const BA_LIQUID_FLAG_HAS_TRANSFORM: u32 = 1u32
+pub const BA_LIQUID_FLAG_HAS_BOUNDARIES: u32 = 2u32
+pub const BA_LIQUID_FLAG_SPARSE_ENABLED: u32 = 4u32
+pub const BA_LIQUID_FLAG_SPARSE_HOST_PAGING: u32 = 8u32
+pub const BA_LIQUID_FLAG_WINDOW_ENABLED: u32 = 16u32
+pub const BA_LIQUID_FLAG_WINDOW_OUTFLOW_ONLY: u32 = 32u32
+pub const BA_LIQUID_FLAG_NESTED_ENABLED: u32 = 64u32
+
+/// Moving simulation window keyframe mirroring BaWindowKey (16 bytes).
+@derive(Copy) @repr(C)
+pub struct FluidWindowKey {
+    pub frame: i32 = 0
+    pub center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+/// Sparse brick grid paging and sleeping options.
+@derive(Copy)
+pub struct FluidSparse {
+    pub enabled: bool = true
+    pub ghost_bricks: u32 = 1
+    pub sleep_frames: u32 = 0
+    pub sleep_speed: f32 = 0.02
+    pub host_paging: bool = true
+}
+/// Moving active simulation window keyed in world space.
+pub struct FluidWindow {
+    pub enabled: bool = true
+    pub keys: Vec<FluidWindowKey> = []
+    pub anchor_offset: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub sponge_cells: u32 = 4
+    pub sponge_strength: f32 = 0.35
+    pub outflow_only: bool = true
+}
+/// Nested parent/child high-resolution domain refinement.
+pub struct FluidNested {
+    pub enabled: bool = true
+    pub parent_dir: Option<str> = .None
+    pub export_dir: Option<str> = .None
+    pub band_cells: u32 = 4
+    pub relax_rate: f32 = 0.65
+    pub particles_per_cell: u32 = 8
+}
+/// Mirrors BaLiquidOptions in baku.h (92 bytes, 23 x 4-byte fields).
+@repr(C)
+pub struct BaLiquidOptions {
+    pub abi_size: u32 = 92u32
+    pub version: u32 = 1u32
+    pub flags: u32 = 0u32
+    pub boundary_closed_mask: u32 = 0u32
+    pub origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rotation_xyzw: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    pub sparse_ghost_bricks: u32 = 1u32
+    pub sparse_sleep_frames: u32 = 0u32
+    pub sparse_sleep_speed: f32 = 0.02
+    pub window_anchor_offset: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub window_sponge_cells: u32 = 4u32
+    pub window_sponge_strength: f32 = 0.35
+    pub nested_band_cells: u32 = 4u32
+    pub nested_relax_rate: f32 = 0.65
+    pub nested_ppc: u32 = 8u32
+    pub reserved: u32 = 0u32
+}
 pub struct Fluid {
     pub look: LiquidLook = LiquidLook {}
     pub material: Option<Mat> = .None
@@ -218,6 +292,13 @@ pub struct Fluid {
     pub surface_tension: f32 = -1.0
     pub couple_snow: bool = true
     pub snow_coupling: Option<SnowLiquidCoupling> = .None
+    pub domain_origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rotation: Option<[f32; 3]> = .None
+    pub rotation_quat: Option<[f32; 4]> = .None
+    pub boundaries: Option<u32> = .None
+    pub sparse: Option<FluidSparse> = .None
+    pub window: Option<FluidWindow> = .None
+    pub nested: Option<FluidNested> = .None
 }
 @repr(C) pub struct BaJet {
     pub min: [f32; 3], pub max: [f32; 3], pub grid: [u32; 3], pub fps: f32
@@ -262,16 +343,129 @@ pub fn Fluid.with_adhesion(j: Fluid, a: FluidAdhesion) -> Fluid {
 pub fn Fluid.with_splash(j: Fluid, sp: FluidSplash) -> Fluid {
     Fluid { splash: .Some { value: sp }, ..j.clone() }
 }
+/// Convert Euler XYZ radians (Blender order Rz * Ry * Rx) to a unit xyzw quaternion.
+pub fn euler_xyz_to_quat_xyzw(rx: f32, ry: f32, rz: f32) -> [f32; 4] {
+    let hx = rx * 0.5
+    let hy = ry * 0.5
+    let hz = rz * 0.5
+    let cx = std.f32.cos(hx)
+    let sx = std.f32.sin(hx)
+    let cy = std.f32.cos(hy)
+    let sy = std.f32.sin(hy)
+    let cz = std.f32.cos(hz)
+    let sz = std.f32.sin(hz)
+    [
+        cz * cy * sx - sz * sy * cx,
+        cz * sy * cx + sz * cy * sx,
+        sz * cy * cx - cz * sy * sx,
+        cz * cy * cx + sz * sy * sx,
+    ]
+}
+pub fn Fluid.with_rotation(j: Fluid, rx: f32, ry: f32, rz: f32) -> Fluid {
+    Fluid { rotation: .Some { value: [rx, ry, rz] }, rotation_quat: .None, ..j.clone() }
+}
+pub fn Fluid.with_rotation_deg(j: Fluid, rx_deg: f32, ry_deg: f32, rz_deg: f32) -> Fluid {
+    let k = 0.017453292519943295
+    Fluid { rotation: .Some { value: [rx_deg * k, ry_deg * k, rz_deg * k] }, rotation_quat: .None, ..j.clone() }
+}
+pub fn Fluid.with_transform(j: Fluid, origin: [f32; 3], quat_xyzw: [f32; 4]) -> Fluid {
+    Fluid { domain_origin: origin, rotation_quat: .Some { value: quat_xyzw }, rotation: .None, ..j.clone() }
+}
+pub fn Fluid.with_sparse(j: Fluid, sp: FluidSparse) -> Fluid {
+    Fluid { sparse: .Some { value: sp }, ..j.clone() }
+}
+pub fn Fluid.with_window(j: Fluid, w: FluidWindow) -> Fluid {
+    Fluid { window: .Some { value: w.clone() }, ..j.clone() }
+}
+pub fn Fluid.with_nested(j: Fluid, n: FluidNested) -> Fluid {
+    Fluid { nested: .Some { value: n.clone() }, ..j.clone() }
+}
+pub fn Fluid.with_boundaries(j: Fluid, closed_mask: u32) -> Fluid {
+    Fluid { boundaries: .Some { value: closed_mask }, ..j.clone() }
+}
+priv fn liquid_flags(j: Fluid) -> u32 {
+    let flags = 0u32
+    if j.domain_origin[0] != 0.0 || j.domain_origin[1] != 0.0 || j.domain_origin[2] != 0.0
+        || j.rotation.is_some() || j.rotation_quat.is_some() {
+        flags = flags | BA_LIQUID_FLAG_HAS_TRANSFORM
+    }
+    if j.boundaries.is_some() {
+        flags = flags | BA_LIQUID_FLAG_HAS_BOUNDARIES
+    }
+    match j.sparse {
+        .Some { value: sp } => {
+            if sp.enabled {
+                flags = flags | BA_LIQUID_FLAG_SPARSE_ENABLED
+                if sp.host_paging { flags = flags | BA_LIQUID_FLAG_SPARSE_HOST_PAGING }
+            }
+        }
+        .None => ()
+    }
+    match j.window.clone() {
+        .Some { value: w } => {
+            if w.enabled {
+                flags = flags | BA_LIQUID_FLAG_WINDOW_ENABLED
+                if w.outflow_only { flags = flags | BA_LIQUID_FLAG_WINDOW_OUTFLOW_ONLY }
+            }
+        }
+        .None => ()
+    }
+    match j.nested.clone() {
+        .Some { value: n } => {
+            if n.enabled { flags = flags | BA_LIQUID_FLAG_NESTED_ENABLED }
+        }
+        .None => ()
+    }
+    flags
+}
+priv fn pack_liquid_options(j: Fluid) -> BaLiquidOptions {
+    let flags = liquid_flags(j.clone())
+    let rotation_xyzw = match j.rotation_quat {
+        .Some { value: q } => q,
+        .None => match j.rotation {
+            .Some { value: e } => euler_xyz_to_quat_xyzw(e[0], e[1], e[2]),
+            .None => [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        },
+    }
+    let boundaries = match j.boundaries { .Some { value: m } => m, .None => 0u32 }
+    let sp = match j.sparse { .Some { value: v } => v, .None => FluidSparse {} }
+    let w = match j.window.clone() { .Some { value: v } => v, .None => FluidWindow {} }
+    let nested = match j.nested.clone() { .Some { value: v } => v, .None => FluidNested {} }
+    BaLiquidOptions {
+        abi_size: 92u32,
+        version: 1u32,
+        flags: flags,
+        boundary_closed_mask: boundaries,
+        origin: j.domain_origin,
+        rotation_xyzw: rotation_xyzw,
+        sparse_ghost_bricks: sp.ghost_bricks,
+        sparse_sleep_frames: sp.sleep_frames,
+        sparse_sleep_speed: sp.sleep_speed,
+        window_anchor_offset: w.anchor_offset,
+        window_sponge_cells: w.sponge_cells,
+        window_sponge_strength: w.sponge_strength,
+        nested_band_cells: nested.band_cells,
+        nested_relax_rate: nested.relax_rate,
+        nested_ppc: nested.particles_per_cell,
+        reserved: 0u32,
+    }
+}
 pub fn Scene.liquid(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
+    let nested_parent_set = match j.nested.clone() {
+        .Some { value: n } => n.parent_dir.is_some(),
+        .None => false,
+    }
+    let has_prefills = !j.prefills.is_empty()
+    let has_emitters = !j.emitters.is_empty()
     let all_emitters: Vec<FluidEmitter> = []
     for pf in j.prefills {
         all_emitters.push(pf.clone())
     }
-    if !j.emitters.is_empty() {
+    if has_emitters {
         for em in j.emitters {
             all_emitters.push(em.clone())
         }
-    } else if j.radius > 0.0 {
+    } else if j.radius > 0.0 && !(nested_parent_set && !has_prefills) {
         all_emitters.push(
             FluidEmitter.jet(j.origin, j.velocity, j.radius, j.first, j.last)
                 .with_spread(j.spread)
@@ -297,9 +491,41 @@ pub fn Scene.liquid(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
         viscosity: j.viscosity, surface_tension: j.surface_tension
     }]
     let look: [BeerLambert; 1] = [j.look.optics.clone() ?? BeerLambert { custom: 0 }]
+    let use_ex = j.domain_origin[0] != 0.0 || j.domain_origin[1] != 0.0 || j.domain_origin[2] != 0.0
+        || j.rotation.is_some() || j.rotation_quat.is_some() || j.boundaries.is_some()
+        || j.sparse.is_some() || j.window.is_some() || j.nested.is_some()
     provide { std.mem.Arena } {
-        expect_ok(Baku.liquid(s.handle,cstr(j.look.preset)?,material_id(s,j.material)?,domain,look,
-            all_emitters,j.colliders))?
+        let preset = cstr(j.look.preset)?
+        let mat = material_id(s, j.material)?
+        if !use_ex {
+            expect_ok(Baku.liquid(s.handle, preset, mat, domain, look, all_emitters, j.colliders))?
+        } else {
+            let opts_arr: [BaLiquidOptions; 1] = [pack_liquid_options(j.clone())]
+            let window_keys: Vec<FluidWindowKey> = []
+            match j.window.clone() {
+                .Some { value: w } => {
+                    if w.enabled {
+                        for k in w.keys { window_keys.push(k.clone()) }
+                    }
+                }
+                .None => ()
+            }
+            let nested_parent: Option<std.ffi.CStr> = match j.nested.clone() {
+                .Some { value: n } => match n.parent_dir {
+                    .Some { value: p } => opt_cstr(p)?,
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let nested_export: Option<std.ffi.CStr> = match j.nested.clone() {
+                .Some { value: n } => match n.export_dir {
+                    .Some { value: p } => opt_cstr(p)?,
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            expect_ok(Baku.liquid_ex(s.handle, preset, mat, domain, look, all_emitters, j.colliders, opts_arr, window_keys, nested_parent, nested_export))?
+        }
     }
     if !j.couple_snow {
         s.couple_snow_liquid(false)?
@@ -454,4 +680,9 @@ pub fn Scene.vdb_smoke(s: Scene, smoke: VdbSmoke) -> Smoke needs { Baku } fails 
 }
 pub fn Smoke.save_vdb(v: Smoke, path: str, frame: u32) needs { Baku } fails { BaError } {
     provide { std.mem.Arena } { expect_ok(Baku.vdb(v.scene.handle,v.id,frame,cstr(path)?))? }
+}
+
+test "fluid ABI layouts match baku.h" {
+    assert std.mem.size_of<BaLiquidOptions>() == 92u64
+    assert std.mem.size_of<FluidWindowKey>() == 16u64
 }

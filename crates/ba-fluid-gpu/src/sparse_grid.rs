@@ -889,6 +889,8 @@ fn split_workgroups_2d(elements: u64, max_workgroups: u32) -> (u32, u32) {
     (x, y)
 }
 
+pub use crate::liquid_solver::sparse::{ParkedTile, SPARSE_BRICK_DIM, SparseLiquidSolver, SparseStats};
+
 #[cfg(test)]
 mod tests {
     use super::*;

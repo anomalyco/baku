@@ -1356,3 +1356,12 @@ BA_HIDDEN BaStatus ba_object_set_instance_ids(BaScene scene, uint32_t object, co
                                               size_t count) {
   BA_REQ_API(); return BA_TLS_HOST->object_set_instance_ids(scene, object, ids, count);
 }
+BA_HIDDEN BaStatus ba_scene_liquid_ex(BaScene s, const char *preset, uint32_t material,
+                                      const BaLiquidDomain *domain, const BaLiquidLook *look,
+                                      const BaEmitter *emitters, size_t emitter_count,
+                                      const BaObstacle *obstacles, size_t obstacle_count,
+                                      const BaLiquidOptions *options, const BaWindowKey *window_keys,
+                                      size_t window_key_count, const char *nested_parent_dir,
+                                      const char *nested_export_dir) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_liquid_ex(s, preset, material, domain, look, emitters, emitter_count, obstacles, obstacle_count, options, window_keys, window_key_count, nested_parent_dir, nested_export_dir);
+}

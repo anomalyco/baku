@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::DomainConfig;
 use crate::error::{FluidError, FluidResult};
+use crate::transform::DomainTransform;
 use crate::types::GpuColliderPrim;
 use glam::{Quat, Vec3};
 
@@ -930,8 +931,217 @@ impl Collider {
     ///
     /// Planes rotate about their closest surface point; all solid primitives
     /// rotate about their centre (see `rotation_reference` in the shader).
+    /// Colliders carrying keyframes evaluate their frame-0 pose; static
+    /// colliders evaluate bind space directly.
     pub fn evaluate_sdf(&self, p: [f32; 3]) -> ([f32; 3], f32) {
-        self.shape.evaluate_sdf(p)
+        if self.keyframes.is_empty() {
+            self.shape.evaluate_sdf(p)
+        } else {
+            self.evaluate_sdf_with_pose(p, 0.0, 1.0)
+        }
+    }
+
+    /// Signed distance at source-time `time_s` (keyframe frame index), with the
+    /// collider pose composed before the bind-space SDF.
+    pub fn evaluate_sdf_at(&self, p: [f32; 3], time_s: f32) -> f32 {
+        self.evaluate_sdf_with_pose(p, f64::from(time_s), 1.0).1
+    }
+
+    /// Signed distance + unit outward normal at `p` with the collider pose
+    /// evaluated at `frame` and `frame_dt` seconds per frame.
+    pub fn evaluate_sdf_with_pose(
+        &self,
+        p: [f32; 3],
+        frame: f64,
+        frame_dt: f32,
+    ) -> ([f32; 3], f32) {
+        if self.keyframes.is_empty() {
+            return self.shape.evaluate_sdf(p);
+        }
+        let pose = self.pose(frame, frame_dt);
+        let (normal, dist) = pose.evaluate(&self.shape, Vec3::from(p));
+        (normal.to_array(), dist)
+    }
+
+    /// Re-express this collider in a domain-local frame: `p_local =
+    /// R^T (p_world - origin)`.
+    ///
+    /// Point-set and direction shapes transform their geometry directly.
+    /// Axis-aligned `Box` and `Cylinder` shapes carry a static orientation
+    /// keyframe when the transform rotates them, orienting their bind-space
+    /// axes in the local frame. Keyframed rigid motion, pivots and velocities
+    /// are transformed with the same right-handed algebra so local and world
+    /// SDFs agree to float rounding.
+    pub fn transformed_to_local(&self, xf: &DomainTransform) -> Self {
+        if xf.is_identity() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.linear_velocity = xf.dir_world_to_local(self.linear_velocity);
+        out.angular_velocity = xf.dir_world_to_local(self.angular_velocity);
+
+        let q_xf = Quat::from_array(xf.rotation).normalize();
+        let pure_translation = xf.rotation == [0.0, 0.0, 0.0, 1.0] || xf.rotation == [0.0, 0.0, 0.0, -1.0];
+        let mut oriented_box = false;
+
+        match &self.shape {
+            ColliderShape::Plane { normal, offset } => {
+                let unit_normal = normalize_or(*normal, [0.0, 1.0, 0.0]);
+                let local_normal = xf.dir_world_to_local(unit_normal);
+                let local_offset = *offset - dot(xf.origin, unit_normal);
+                out.shape = ColliderShape::Plane {
+                    normal: local_normal,
+                    offset: local_offset,
+                };
+            }
+            ColliderShape::Sphere { center, radius } => {
+                out.shape = ColliderShape::Sphere {
+                    center: xf.point_world_to_local(*center),
+                    radius: *radius,
+                };
+            }
+            ColliderShape::Capsule { a, b, radius } => {
+                out.shape = ColliderShape::Capsule {
+                    a: xf.point_world_to_local(*a),
+                    b: xf.point_world_to_local(*b),
+                    radius: *radius,
+                };
+            }
+            ColliderShape::TriangleMesh(mesh) => {
+                let vertices = mesh
+                    .vertices
+                    .iter()
+                    .map(|v| xf.point_world_to_local(*v))
+                    .collect();
+                out.shape = ColliderShape::TriangleMesh(TriangleMeshData {
+                    vertices,
+                    triangles: mesh.triangles.clone(),
+                });
+            }
+            ColliderShape::DeformingMesh(mesh) => {
+                out.shape = ColliderShape::DeformingMesh(mesh.transformed_to_local(xf));
+            }
+            ColliderShape::Box { center, half_extents } => {
+                let center_local = xf.point_world_to_local(*center);
+                out.shape = ColliderShape::Box {
+                    center: center_local,
+                    half_extents: *half_extents,
+                };
+                if !pure_translation {
+                    let pivot_w = self
+                        .pivot
+                        .map(Vec3::from)
+                        .unwrap_or_else(|| Vec3::from(*center));
+                    transform_oriented_primitive(
+                        &mut out,
+                        self,
+                        xf,
+                        q_xf,
+                        Vec3::from(*center),
+                        pivot_w,
+                        center_local,
+                    );
+                    oriented_box = true;
+                }
+            }
+            ColliderShape::Cylinder {
+                center,
+                radius,
+                half_height,
+            } => {
+                let center_local = xf.point_world_to_local(*center);
+                out.shape = ColliderShape::Cylinder {
+                    center: center_local,
+                    radius: *radius,
+                    half_height: *half_height,
+                };
+                if !pure_translation {
+                    let pivot_w = self
+                        .pivot
+                        .map(Vec3::from)
+                        .unwrap_or_else(|| Vec3::from(*center));
+                    transform_oriented_primitive(
+                        &mut out,
+                        self,
+                        xf,
+                        q_xf,
+                        Vec3::from(*center),
+                        pivot_w,
+                        center_local,
+                    );
+                    oriented_box = true;
+                }
+            }
+        }
+
+        if !oriented_box {
+            transform_point_set_motion(&mut out, self, xf, q_xf);
+        }
+        out
+    }
+}
+
+fn transform_oriented_primitive(
+    out: &mut Collider,
+    original: &Collider,
+    xf: &DomainTransform,
+    q_xf: Quat,
+    center_w: Vec3,
+    pivot_w: Vec3,
+    center_local: [f32; 3],
+) {
+    let q_inv = q_xf.conjugate();
+    if original.keyframes.is_empty() {
+        out.keyframes = vec![ColliderKeyframe {
+            frame: 0,
+            translation: [0.0; 3],
+            rotation: q_inv.to_array(),
+        }];
+    } else {
+        let mut keys = Vec::with_capacity(original.keyframes.len());
+        for k in &original.keyframes {
+            let q_w = Quat::from_array(k.rotation).normalize();
+            let lever =
+                q_w * (center_w - pivot_w) - (center_w - pivot_w);
+            let t_world = Vec3::from(k.translation) + lever;
+            keys.push(ColliderKeyframe {
+                frame: k.frame,
+                translation: xf.dir_world_to_local(t_world.to_array()),
+                rotation: (q_inv * q_w).to_array(),
+            });
+        }
+        out.keyframes = keys;
+    }
+    out.pivot = Some(center_local);
+}
+
+fn transform_point_set_motion(
+    out: &mut Collider,
+    original: &Collider,
+    xf: &DomainTransform,
+    q_xf: Quat,
+) {
+    let q_inv = q_xf.conjugate();
+    if !original.keyframes.is_empty() {
+        out.keyframes = original
+            .keyframes
+            .iter()
+            .map(|k| ColliderKeyframe {
+                frame: k.frame,
+                translation: xf.dir_world_to_local(k.translation),
+                rotation: (q_inv * Quat::from_array(k.rotation).normalize() * q_xf)
+                    .to_array(),
+            })
+            .collect();
+    }
+    let needs_pivot = original.pivot.is_some()
+        || !original.keyframes.is_empty()
+        || original.angular_velocity != [0.0; 3];
+    if needs_pivot {
+        let pivot_w = original.reference();
+        out.pivot = Some(xf.point_world_to_local(pivot_w.to_array()));
+    } else {
+        out.pivot = None;
     }
 }
 
@@ -2064,6 +2274,7 @@ pub fn voxelize_triangle_meshes_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
 
     fn near(actual: f32, expected: f32, eps: f32) {
         assert!(
@@ -2753,5 +2964,189 @@ mod tests {
         let outside = index(2, 16, 16);
         assert_eq!(sdf[outside][3], SDF_FAR);
         assert_eq!(vel[outside], [0.0; 4]);
+    }
+
+    // -- world -> local rigid transform --------------------------------------
+
+    fn sample_transform_cases() -> Vec<([f32; 3], DomainTransform)> {
+        let transforms = [
+            DomainTransform::from_euler_xyz([0.4, -0.3, 0.2], [0.0, 0.0, 0.0]).unwrap(),
+            DomainTransform::from_euler_xyz([-0.5, 0.25, 1.0], [0.0, 0.0, PI / 6.0]).unwrap(),
+            DomainTransform::from_euler_xyz([0.1, -0.2, 0.3], [PI / 4.0, 0.0, 0.0]).unwrap(),
+            DomainTransform::from_euler_xyz([1.0, 0.5, -0.75], [0.3, -0.4, 0.7]).unwrap(),
+        ];
+        let probes = vec![
+            [0.2, 0.1, -0.3],
+            [0.8, -0.4, 1.1],
+            [-0.6, 0.5, 0.2],
+            [0.0, 0.0, 0.0],
+            [1.3, 1.2, -0.8],
+        ];
+        let mut out = Vec::new();
+        for xf in transforms {
+            for p in &probes {
+                out.push((*p, xf));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn transformed_sphere_and_plane_match_world_sdf() {
+        for (p, xf) in sample_transform_cases() {
+            let sphere = base_collider(ColliderShape::Sphere {
+                center: [0.3, -0.2, 0.4],
+                radius: 0.55,
+            });
+            let local_sphere = sphere.transformed_to_local(&xf);
+            local_sphere.validate().unwrap();
+            let (nw, dw) = sphere.evaluate_sdf(p);
+            let pl = xf.point_world_to_local(p);
+            let (nl, dl) = local_sphere.evaluate_sdf(pl);
+            near(dl, dw, 1.0e-4);
+            let n_world_back = xf.dir_local_to_world(nl);
+            near3(n_world_back, nw, 1.0e-4);
+
+            let plane = base_collider(ColliderShape::Plane {
+                normal: [0.3, 0.8, -0.5],
+                offset: 0.4,
+            });
+            let local_plane = plane.transformed_to_local(&xf);
+            local_plane.validate().unwrap();
+            let (nw, dw) = plane.evaluate_sdf(p);
+            let (nl, dl) = local_plane.evaluate_sdf(pl);
+            near(dl, dw, 1.0e-4);
+            near3(xf.dir_local_to_world(nl), nw, 1.0e-4);
+
+            let cylinder = base_collider(ColliderShape::Cylinder {
+                center: [0.15, -0.1, 0.2],
+                radius: 0.3,
+                half_height: 0.45,
+            });
+            let local_cylinder = cylinder.transformed_to_local(&xf);
+            local_cylinder.validate().unwrap();
+            let (nw, dw) = cylinder.evaluate_sdf(p);
+            let (nl, dl) = local_cylinder.evaluate_sdf(pl);
+            near(dl, dw, 1.0e-4);
+            near3(xf.dir_local_to_world(nl), nw, 1.0e-4);
+        }
+    }
+
+    #[test]
+    fn transformed_box_thirty_and_forty_five_degree_tilts_match_world_sdf() {
+        for angle in [PI / 6.0, PI / 4.0] {
+            let xf = DomainTransform::from_euler_xyz([0.25, -0.5, 0.75], [angle, 0.2, 0.0])
+                .unwrap();
+            let boxed = base_collider(ColliderShape::Box {
+                center: [0.1, 0.2, 0.3],
+                half_extents: [0.4, 0.25, 0.3],
+            });
+            let local = boxed.transformed_to_local(&xf);
+            local.validate().unwrap();
+            assert!(matches!(&local.shape, ColliderShape::Box { .. }));
+            for p_world in [
+                [0.0, 0.0, 0.0],
+                [0.45, 0.1, 0.2],
+                [0.6, 0.5, 0.8],
+                [-0.4, 0.2, 0.1],
+                [0.1, 0.2, 0.3],
+            ] {
+                let (_, d_world) = boxed.evaluate_sdf(p_world);
+                let p_local = xf.point_world_to_local(p_world);
+                let (_, d_local) = local.evaluate_sdf(p_local);
+                near(d_local, d_world, 1.0e-4);
+                near(local.evaluate_sdf_at(p_local, 0.0), d_world, 1.0e-4);
+            }
+            // A point strictly inside the rotated world box must stay inside.
+            let inside_world = boxed.pose(0.0, 1.0).world(Vec3::new(0.1, 0.2, 0.3));
+            let inside_local = xf.point_world_to_local(inside_world.to_array());
+            assert!(local.evaluate_sdf(inside_local).1 < 0.0);
+        }
+    }
+
+    #[test]
+    fn transformed_triangle_mesh_preserves_sdf_and_winding() {
+        let mesh = cube_mesh(0.4);
+        let collider = base_collider(ColliderShape::TriangleMesh(mesh));
+        for (p, xf) in sample_transform_cases() {
+            let local = collider.transformed_to_local(&xf);
+            local.validate().unwrap();
+            let (nw, dw) = collider.evaluate_sdf(p);
+            let pl = xf.point_world_to_local(p);
+            let (nl, dl) = local.evaluate_sdf(pl);
+            near(dl, dw, 1.0e-4);
+            // At the exact cube centre all six faces are equidistant, so the closest-face normal is a tie.
+            if p != [0.0, 0.0, 0.0] {
+                near3(xf.dir_local_to_world(nl), nw, 1.0e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn transformed_keyframed_collider_matches_world_at_motion_times() {
+        let xf = DomainTransform::from_euler_xyz([0.7, -0.2, 0.4], [PI / 6.0, -PI / 7.0, 0.3])
+            .unwrap();
+        let mut boxed = base_collider(ColliderShape::Box {
+            center: [0.2, 0.0, 0.1],
+            half_extents: [0.35, 0.2, 0.25],
+        });
+        boxed.keyframes = vec![
+            ColliderKeyframe {
+                frame: 0,
+                translation: [0.0, 0.0, 0.0],
+                rotation: Quat::IDENTITY.to_array(),
+            },
+            ColliderKeyframe {
+                frame: 12,
+                translation: [0.6, -0.3, 0.4],
+                rotation: (Quat::from_rotation_z(PI / 3.0)
+                    * Quat::from_rotation_y(PI / 5.0))
+                .to_array(),
+            },
+        ];
+        boxed.validate().unwrap();
+        let local = boxed.transformed_to_local(&xf);
+        local.validate().unwrap();
+        for frame in [0.0_f64, 3.5, 6.0, 12.0] {
+            for p_world in [
+                [0.1, 0.2, 0.3],
+                [0.9, -0.4, 0.8],
+                [-0.3, 0.1, -0.2],
+            ] {
+                let (_, d_world) = boxed.evaluate_sdf_with_pose(p_world, frame, 1.0);
+                let p_local = xf.point_world_to_local(p_world);
+                let (_, d_local) = local.evaluate_sdf_with_pose(p_local, frame, 1.0);
+                near(d_local, d_world, 1.0e-4);
+                near(
+                    local.evaluate_sdf_at(p_local, frame as f32),
+                    d_world,
+                    1.0e-4,
+                );
+            }
+        }
+
+        let mesh = base_collider(ColliderShape::TriangleMesh(cube_mesh(0.3)));
+        let mut keyed_mesh = mesh;
+        keyed_mesh.keyframes = vec![
+            ColliderKeyframe {
+                frame: 0,
+                translation: [0.0, 0.0, 0.0],
+                rotation: Quat::IDENTITY.to_array(),
+            },
+            ColliderKeyframe {
+                frame: 8,
+                translation: [0.4, 0.2, -0.1],
+                rotation: Quat::from_rotation_x(PI / 4.0).to_array(),
+            },
+        ];
+        let local_mesh = keyed_mesh.transformed_to_local(&xf);
+        local_mesh.validate().unwrap();
+        for frame in [0.0_f64, 4.0, 8.0] {
+            let p_world = [0.3, -0.2, 0.5];
+            let (_, d_world) = keyed_mesh.evaluate_sdf_with_pose(p_world, frame, 1.0);
+            let p_local = xf.point_world_to_local(p_world);
+            let (_, d_local) = local_mesh.evaluate_sdf_with_pose(p_local, frame, 1.0);
+            near(d_local, d_world, 1.0e-4);
+        }
     }
 }

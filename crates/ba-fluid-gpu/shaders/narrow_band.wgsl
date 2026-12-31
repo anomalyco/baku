@@ -40,6 +40,11 @@ fn cell(p: vec3<u32>) -> u32 {
 fn home(p: vec3<f32>) -> u32 {
   return cell(min(vec3<u32>((p-params.origin.xyz)/params.origin.w), params.dims.xyz-vec3<u32>(1u)));
 }
+fn outside_domain(p: vec3<f32>) -> bool {
+  let lo = params.origin.xyz;
+  let hi = lo + vec3<f32>(params.dims.xyz) * params.origin.w;
+  return any(p < lo) || any(p > hi);
+}
 fn face(p: vec3<u32>) -> u32 {
   return p.x + (params.dims.x+1u) * (p.y + (params.dims.y+1u)*p.z);
 }
@@ -216,6 +221,7 @@ fn merge_candidates(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_w
   if(i>=params.dims.w){return;}
   let p=particles[i];
   if((bitcast<u32>(p.c2_flags.w)&1u)==0u){return;}
+  if(outside_domain(p.pos_mass.xyz)){return;}
   let j=home(p.pos_mass.xyz);
   let v=atomicLoad(&cells[j].volume);
   if(p.c1_age.w>=0.0 && cells[j].depth_a<=3u && v>0u && f32(v)*params.step.z<0.62*UNIT){
@@ -234,23 +240,30 @@ fn classify_markers(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_w
   if (i<params.dims.w) {
     var p=particles[i];
     if ((bitcast<u32>(p.c2_flags.w)&1u)!=0u) {
-      let j=home(p.pos_mass.xyz);
-      var units=quanta(p);
-      if (atomicLoad(&cells[j].incoming)==i+1u) {
-        units+=atomicExchange(&cells[j].volume,0u);
-        p=parcel(p,units,1u,0u);
-        particles[i]=p;
-      }
-      // Only pure carrier may retire: a material front is an internal
-      // free surface and retains its own Lagrangian markers.
-      if (cells[j].depth_a>4u && p.c1_age.w>=0.0) {
-        atomicAdd(&cells[j].volume,units);
+      if (outside_domain(p.pos_mass.xyz)) {
+        // An open-face escapee leaves the Lagrangian pool instead of being
+        // clamped to a boundary cell by home(). Closed faces clamp inside.
         particles[i].c2_flags.w=0.;
         retired=1u;
       } else {
-        live=1u;
-        extra=marker_request(p,j);
-        add_volume(8u,units);
+        let j=home(p.pos_mass.xyz);
+        var units=quanta(p);
+        if (atomicLoad(&cells[j].incoming)==i+1u) {
+          units+=atomicExchange(&cells[j].volume,0u);
+          p=parcel(p,units,1u,0u);
+          particles[i]=p;
+        }
+        // Only pure carrier may retire: a material front is an internal
+        // free surface and retains its own Lagrangian markers.
+        if (cells[j].depth_a>4u && p.c1_age.w>=0.0) {
+          atomicAdd(&cells[j].volume,units);
+          particles[i].c2_flags.w=0.;
+          retired=1u;
+        } else {
+          live=1u;
+          extra=marker_request(p,j);
+          add_volume(8u,units);
+        }
       }
     }
   }

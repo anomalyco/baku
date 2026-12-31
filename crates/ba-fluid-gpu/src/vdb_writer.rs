@@ -22,6 +22,7 @@
 //! Three scalar grids are always written -- `density`, `temperature` and
 //! `flame` (`FloatGrid`, grid class `fog volume`) -- plus an optional
 //! `velocity` vector grid (`Vec3SGrid`, grid class `unknown`).
+//! [`VdbWriteOptions`] additionally supports an explicit `AffineMap` transform.
 //!
 //! The velocity grid is **collocated**: the solver stores one velocity vector
 //! per cell centre, exactly like density and temperature, so advertising the
@@ -254,7 +255,23 @@ struct GridTree {
     bbox: Option<([i32; 3], [i32; 3])>,
 }
 
-/// Writes `frame` as a complete OpenVDB file into memory.
+/// Options controlling the OpenVDB wire encoding of a gas volume frame.
+///
+/// The default options reproduce the legacy [`write_vdb_bytes`] output byte
+/// for byte: density, temperature and flame grids with a
+/// `UniformScaleTranslateMap` and no velocity.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VdbWriteOptions {
+    /// Emit the collocated `velocity` vector grid.
+    pub include_velocity: bool,
+    /// Optional OpenVDB `AffineMap` matrix (row-vector convention,
+    /// `p_world = p_index * M` with translation in row 3). When `None`, a
+    /// `UniformScaleTranslateMap` derived from the frame is written.
+    pub affine_row_vector: Option<[[f64; 4]; 4]>,
+}
+
+
+/// Writes `frame` as a complete OpenVDB file into memory using default options.
 ///
 /// The returned bytes are a standalone `.vdb` file: density, temperature and
 /// flame are always present, velocity only when `include_velocity` is `true`.
@@ -266,9 +283,31 @@ struct GridTree {
 /// the resolution, duplicate brick coordinates) and [`FluidError::InvalidState`]
 /// when a brick's voxel buffers do not hold exactly [`BRICK_VOXELS`] samples.
 pub fn write_vdb_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> FluidResult<Vec<u8>> {
-    validate_frame(frame)?;
+    write_vdb_bytes_with_options(
+        frame,
+        &VdbWriteOptions {
+            include_velocity,
+            ..VdbWriteOptions::default()
+        },
+    )
+}
 
-    let fields: &[Field] = if include_velocity {
+/// Writes `frame` as a complete OpenVDB file into memory with explicit options.
+///
+/// # Errors
+///
+/// Returns [`FluidError::InvalidConfig`] for unusable frame geometry or an
+/// invalid affine matrix (non-finite entry, non-affine last column, or
+/// singular/left-handed 3x3 block), and [`FluidError::InvalidState`] when a
+/// brick's voxel buffers do not hold exactly [`BRICK_VOXELS`] samples.
+pub fn write_vdb_bytes_with_options(
+    frame: &GasVolumeFrame,
+    opts: &VdbWriteOptions,
+) -> FluidResult<Vec<u8>> {
+    validate_frame(frame)?;
+    validate_options(opts)?;
+
+    let fields: &[Field] = if opts.include_velocity {
         &[
             Field::Density,
             Field::Temperature,
@@ -284,7 +323,7 @@ pub fn write_vdb_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> FluidR
         trees.push(build_tree(frame, field)?);
     }
 
-    let mut writer = ByteWriter::with_capacity(estimate_size(include_velocity, &trees));
+    let mut writer = ByteWriter::with_capacity(estimate_size(opts.include_velocity, &trees));
 
     // --- File header -----------------------------------------------------
     writer.u64(VDB_MAGIC);
@@ -292,7 +331,7 @@ pub fn write_vdb_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> FluidR
     writer.u32(VDB_LIBRARY_MAJOR_VERSION);
     writer.u32(VDB_LIBRARY_MINOR_VERSION);
     writer.u8(VDB_HAS_GRID_OFFSETS);
-    writer.raw(uuid_bytes(frame, include_velocity).as_bytes());
+    writer.raw(uuid_bytes_with_options(frame, opts).as_bytes());
 
     // File-level MetaMap (empty) and the number of non-null grids.
     writer.u32(0);
@@ -313,7 +352,7 @@ pub fn write_vdb_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> FluidR
         let grid_position = writer.len();
         writer.u32(COMPRESS_ACTIVE_MASK);
         write_grid_metadata(&mut writer, frame, field, tree);
-        write_transform(&mut writer, frame);
+        write_transform_with_options(&mut writer, frame, opts);
         write_tree_topology(&mut writer, field.kind(), tree)?;
         let block_position = writer.len();
         write_tree_buffers(&mut writer, field.kind(), tree);
@@ -338,7 +377,29 @@ pub fn write_vdb_file(
     frame: &GasVolumeFrame,
     include_velocity: bool,
 ) -> FluidResult<usize> {
-    let bytes = write_vdb_bytes(frame, include_velocity)?;
+    write_vdb_file_with_options(
+        path,
+        frame,
+        &VdbWriteOptions {
+            include_velocity,
+            ..VdbWriteOptions::default()
+        },
+    )
+}
+
+/// Writes `frame` to `path` as an OpenVDB file with explicit options and
+/// returns the number of bytes written.
+///
+/// # Errors
+///
+/// Propagates every error from [`write_vdb_bytes_with_options`] and wraps
+/// filesystem failures in [`FluidError::Io`].
+pub fn write_vdb_file_with_options(
+    path: &Path,
+    frame: &GasVolumeFrame,
+    opts: &VdbWriteOptions,
+) -> FluidResult<usize> {
+    let bytes = write_vdb_bytes_with_options(frame, opts)?;
     std::fs::write(path, &bytes)?;
     Ok(bytes.len())
 }
@@ -410,6 +471,46 @@ fn validate_frame(frame: &GasVolumeFrame) -> FluidResult<()> {
         return Err(FluidError::InvalidConfig(
             "vdb export brick count exceeds i32::MAX".to_string(),
         ));
+    }
+    Ok(())
+}
+
+/// Validates writer options before any bytes are produced.
+fn validate_options(opts: &VdbWriteOptions) -> FluidResult<()> {
+    if let Some(matrix) = opts.affine_row_vector {
+        validate_affine_matrix(matrix)?;
+    }
+    Ok(())
+}
+
+/// Validates an OpenVDB row-vector affine matrix: finite entries, affine last
+/// column `[0, 0, 0, 1]`, and a right-handed non-singular 3x3 linear block.
+fn validate_affine_matrix(matrix: [[f64; 4]; 4]) -> FluidResult<()> {
+    for (row, values) in matrix.iter().enumerate() {
+        for (column, &value) in values.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(FluidError::InvalidConfig(format!(
+                    "vdb export affine[{row}][{column}]={value} must be finite"
+                )));
+            }
+        }
+    }
+    let expected_column = [0.0, 0.0, 0.0, 1.0];
+    for (row, &expected) in expected_column.iter().enumerate() {
+        let value = matrix[row][3];
+        if (value - expected).abs() > 1e-9 {
+            return Err(FluidError::InvalidConfig(format!(
+                "vdb export affine[{row}][3]={value} must be {expected} (affine last column)"
+            )));
+        }
+    }
+    let determinant = matrix[0][0] * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
+        - matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
+        + matrix[0][2] * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0]);
+    if !determinant.is_finite() || determinant <= 1e-18 {
+        return Err(FluidError::InvalidConfig(format!(
+            "vdb export affine determinant={determinant} must be finite, > 1e-18 and right-handed"
+        )));
     }
     Ok(())
 }
@@ -638,6 +739,29 @@ fn write_meta_map(writer: &mut ByteWriter, entries: &[(&str, MetaValue<'_>)]) {
     }
 }
 
+/// Writes the grid transform: an explicit OpenVDB `AffineMap` when one is
+/// configured, otherwise the frame-derived `UniformScaleTranslateMap`.
+///
+/// `AffineMap::write` serializes only `mMatrix` (`Mat4d::write`: 16
+/// little-endian `f64` in row-major order), and `AffineMap::mapType()` is
+/// `"AffineMap"`.
+fn write_transform_with_options(
+    writer: &mut ByteWriter,
+    frame: &GasVolumeFrame,
+    opts: &VdbWriteOptions,
+) {
+    if let Some(matrix) = opts.affine_row_vector {
+        writer.name("AffineMap");
+        for row in matrix {
+            for value in row {
+                writer.f64(value);
+            }
+        }
+        return;
+    }
+    write_transform(writer, frame);
+}
+
 /// Writes an OpenVDB `UniformScaleTranslateMap` (index -> world).
 ///
 /// [`GasVolumeFrame::voxel_center`] places voxel `i` at
@@ -837,7 +961,30 @@ fn estimate_size(include_velocity: bool, trees: &[GridTree]) -> usize {
 /// otherwise identical voxels are different files, and sharing one UUID made
 /// downstream caches (and VDB re-imports keyed by header id) treat them as the
 /// same asset.
+#[cfg(test)]
 fn uuid_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> String {
+    render_uuid(frame_content_hash(frame, include_velocity))
+}
+
+/// Builds the header UUID including the non-default writer options.
+///
+/// Default options hash exactly the same bytes as [`uuid_bytes`], so legacy
+/// exports stay byte-identical; affine transforms get their own identifier.
+fn uuid_bytes_with_options(frame: &GasVolumeFrame, opts: &VdbWriteOptions) -> String {
+    let mut hash = frame_content_hash(frame, opts.include_velocity);
+    if let Some(matrix) = opts.affine_row_vector {
+        hash.push_u32(1); // options extension marker, absent for default options
+        for row in matrix {
+            for value in row {
+                hash.push_u64(value.to_bits());
+            }
+        }
+    }
+    render_uuid(hash)
+}
+
+/// Hashes the frame header fields and voxel payload shared by every export.
+fn frame_content_hash(frame: &GasVolumeFrame, include_velocity: bool) -> ContentHash {
     let mut hash = ContentHash::new();
     hash.push_u32(frame.frame);
     hash.push_u32(u32::from(include_velocity));
@@ -868,7 +1015,11 @@ fn uuid_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> String {
             }
         }
     }
+    hash
+}
 
+/// Formats a content hash as the 36-character ASCII UUID in the VDB header.
+fn render_uuid(hash: ContentHash) -> String {
     let (high, low) = hash.finish();
     format!(
         "{:08X}-{:04X}-{:04X}-{:04X}-{:012X}",
@@ -897,6 +1048,14 @@ impl ContentHash {
 
     /// Mixes four little-endian bytes into both lanes.
     fn push_u32(&mut self, value: u32) {
+        for byte in value.to_le_bytes() {
+            self.first = (self.first ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            self.second = (self.second ^ u64::from(byte)).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        }
+    }
+
+    /// Mixes eight little-endian bytes into both lanes.
+    fn push_u64(&mut self, value: u64) {
         for byte in value.to_le_bytes() {
             self.first = (self.first ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
             self.second = (self.second ^ u64::from(byte)).wrapping_mul(0x9e37_79b1_85eb_ca87);
@@ -1106,8 +1265,10 @@ mod tests {
         class: String,
         compression: u32,
         metadata: BTreeMap<String, String>,
+        map_name: String,
         translation: [f64; 3],
         scale: [f64; 3],
+        affine: Option<[[f64; 4]; 4]>,
         voxels: BTreeMap<[i32; 3], [f32; 3]>,
         leaf_count: usize,
     }
@@ -1195,12 +1356,26 @@ mod tests {
             }
 
             let map_name = body.name();
-            assert_eq!(map_name, "UniformScaleTranslateMap");
             let mut vectors = [[0f64; 3]; 6];
-            for vector in &mut vectors {
-                for component in vector {
-                    *component = body.f64();
+            let mut affine = None;
+            match map_name.as_str() {
+                "UniformScaleTranslateMap" => {
+                    for vector in &mut vectors {
+                        for component in vector {
+                            *component = body.f64();
+                        }
+                    }
                 }
+                "AffineMap" => {
+                    let mut matrix = [[0f64; 4]; 4];
+                    for row in &mut matrix {
+                        for value in row {
+                            *value = body.f64();
+                        }
+                    }
+                    affine = Some(matrix);
+                }
+                other => panic!("unexpected transform map {other}"),
             }
             let stride = if type_name.contains("vec3") { 3 } else { 1 };
 
@@ -1298,8 +1473,10 @@ mod tests {
                 class: metadata.get("class").cloned().unwrap_or_default(),
                 compression,
                 metadata,
+                map_name,
                 translation: vectors[0],
                 scale: vectors[1],
+                affine,
                 voxels,
                 leaf_count: leaves.len(),
             });
@@ -1617,4 +1794,147 @@ mod tests {
                 .all(|character| character.is_ascii_hexdigit() || character == '-')
         );
     }
+
+    fn sample_affine() -> [[f64; 4]; 4] {
+        [
+            [0.0, 0.5, 0.0, 0.0],
+            [-0.5, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.5, 0.0],
+            [3.0, -2.0, 1.5, 1.0],
+        ]
+    }
+
+    #[test]
+    fn affine_map_header_and_payload() {
+        let matrix = sample_affine();
+        let mut data = brick([0, 0, 0], 0.0);
+        data.density[0] = 1.0;
+        let opts = VdbWriteOptions {
+            affine_row_vector: Some(matrix),
+            include_velocity: true,
+        };
+        let bytes =
+            write_vdb_bytes_with_options(&frame([8, 8, 8], vec![data]), &opts).expect("write");
+        let grids = parse_file(&bytes);
+        assert_eq!(grids.len(), 4);
+        for grid in &grids {
+            assert_eq!(grid.map_name, "AffineMap");
+            assert_eq!(grid.affine, Some(matrix));
+        }
+
+        // The payload immediately after the length-prefixed "AffineMap" name
+        // is exactly 16 little-endian f64 values in row-major order, and no
+        // inverse matrix is serialized.
+        let map_marker = b"AffineMap";
+        let marker_start = bytes
+            .windows(4 + map_marker.len())
+            .position(|window| {
+                window[0..4] == (map_marker.len() as u32).to_le_bytes()
+                    && &window[4..] == map_marker.as_slice()
+            })
+            .expect("AffineMap name present");
+        let payload = &bytes[marker_start + 4 + map_marker.len()..];
+        let mut expected = Vec::with_capacity(16 * 8);
+        for row in matrix {
+            for value in row {
+                expected.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        assert_eq!(&payload[..expected.len()], expected.as_slice());
+    }
+
+    #[test]
+    fn uuid_sensitive_to_affine() {
+        let mut data = brick([0, 0, 0], 0.0);
+        data.density[0] = 1.0;
+        let frame = frame([8, 8, 8], vec![data]);
+
+        let base = VdbWriteOptions::default();
+        let affine = VdbWriteOptions {
+            affine_row_vector: Some(sample_affine()),
+            ..base
+        };
+        let base_bytes = write_vdb_bytes_with_options(&frame, &base).expect("write");
+        let affine_bytes = write_vdb_bytes_with_options(&frame, &affine).expect("write");
+        let affine_repeat = write_vdb_bytes_with_options(&frame, &affine).expect("write");
+        assert_eq!(affine_bytes, affine_repeat);
+        assert_ne!(&base_bytes[21..57], &affine_bytes[21..57]);
+        assert_eq!(
+            uuid_bytes_with_options(&frame, &base),
+            uuid_bytes(&frame, false)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_affine() {
+        let frame = frame([8, 8, 8], vec![brick([0, 0, 0], 0.0)]);
+
+        let mut nan = sample_affine();
+        nan[1][2] = f64::NAN;
+        let singular = [
+            [1.0, 2.0, 3.0, 0.0],
+            [2.0, 4.0, 6.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let reflected = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut non_affine = sample_affine();
+        non_affine[0][3] = 0.5;
+
+        for matrix in [nan, singular, reflected, non_affine] {
+            let opts = VdbWriteOptions {
+                affine_row_vector: Some(matrix),
+                ..VdbWriteOptions::default()
+            };
+            assert!(matches!(
+                write_vdb_bytes_with_options(&frame, &opts),
+                Err(FluidError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn legacy_write_is_byte_identical_to_default_options() {
+        let mut data = brick([0, 0, 0], 400.0);
+        for index in 0..8 {
+            data.density[index] = index as f32 * 0.5;
+            data.flame[index] = index as f32 * 0.25;
+            data.velocity[index] = [index as f32, -(index as f32), 0.5];
+        }
+        let frame = frame([16, 16, 16], vec![data]);
+        for include_velocity in [false, true] {
+            let legacy = write_vdb_bytes(&frame, include_velocity).expect("legacy");
+            let opts = VdbWriteOptions {
+                include_velocity,
+                ..VdbWriteOptions::default()
+            };
+            let with_options = write_vdb_bytes_with_options(&frame, &opts).expect("options");
+            assert_eq!(legacy, with_options);
+        }
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let legacy_path: PathBuf = directory.path().join("legacy.vdb");
+        let options_path: PathBuf = directory.path().join("options.vdb");
+        let legacy_len = write_vdb_file(&legacy_path, &frame, true).expect("legacy file");
+        let options_len = write_vdb_file_with_options(
+            &options_path,
+            &frame,
+            &VdbWriteOptions {
+                include_velocity: true,
+                ..VdbWriteOptions::default()
+            },
+        )
+        .expect("options file");
+        assert_eq!(legacy_len, options_len);
+        assert_eq!(
+            std::fs::read(&legacy_path).expect("legacy bytes"),
+            std::fs::read(&options_path).expect("options bytes")
+        );
+    }
+
 }

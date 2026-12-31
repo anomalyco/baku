@@ -164,6 +164,7 @@ liquid_fields!(
     metered_inlet,
     lip_inlet,
     v6,
+    sparse,
 );
 
 fn take_preset(map: &mut Map<String, Value>) -> FluidResult<Option<LiquidPreset>> {

@@ -238,6 +238,7 @@ fn upload_with_options(
     opts: UploadOptions,
 ) -> Result<(), CommandError> {
     let existing = engine.find(Kind::Object, name).ok();
+    let fresh = existing.is_none();
     if let Some(object) = existing
         && scene::object_type(engine, object)? != "MESH"
     {
@@ -339,11 +340,17 @@ fn upload_with_options(
             })?;
     }
     if vertex_count == 0 {
+        if fresh {
+            set_identity_transform(engine, name)?;
+        }
         return Ok(());
     }
     let object = engine
         .find(Kind::Object, name)
         .map_err(|e| error(text(e)))?;
+    if fresh {
+        set_identity_transform(engine, name)?;
+    }
     let set = |engine: &mut NativeEngine,
                attr_name: &str,
                ty: MeshAttributeType,
@@ -776,6 +783,26 @@ fn configure_volume(
     Ok(())
 }
 
+fn set_identity_transform(engine: &mut NativeEngine, name: &str) -> Result<(), CommandError> {
+    let handle = engine.find(Kind::Object, name).map_err(|e| error(text(e)))?;
+    let rotation_path = scene::rotation_path(&scene::rotation_mode(engine, handle));
+    let rotation: Vec<f32> = match rotation_path {
+        "rotation_quaternion" => vec![1.0, 0.0, 0.0, 0.0],
+        "rotation_axis_angle" => vec![0.0, 0.0, 1.0, 0.0],
+        _ => vec![0.0, 0.0, 0.0],
+    };
+    engine
+        .set_vec(handle, "location", &[0.0, 0.0, 0.0])
+        .map_err(|e| error(text(e)))?;
+    engine
+        .set_vec(handle, rotation_path, &rotation)
+        .map_err(|e| error(text(e)))?;
+    engine
+        .set_vec(handle, "scale", &[1.0, 1.0, 1.0])
+        .map_err(|e| error(text(e)))?;
+    Ok(())
+}
+
 fn publish_volume_sequence(
     engine: &mut NativeEngine,
     seq: &Sequence,
@@ -822,6 +849,7 @@ fn publish_volume_sequence(
     engine
         .create_object(name, Some(volume))
         .map_err(volume_error)?;
+    set_identity_transform(engine, name)?;
     if let Some(collection) = collection {
         scene::move_to_collection(engine, name, collection)?;
         set_owner(engine, Kind::Object, name, collection).map_err(error)?;
@@ -884,6 +912,7 @@ fn load_vdb_frame(
         )));
     }
     let existing = engine.find(Kind::Object, object).ok();
+    let fresh = existing.is_none();
     if let Some(handle) = existing
         && scene::object_type(engine, handle)? != "VOLUME"
     {
@@ -904,6 +933,9 @@ fn load_vdb_frame(
         }
     };
     configure_volume(engine, volume, &path, false, 1, 1, 0)?;
+    if fresh {
+        set_identity_transform(engine, object)?;
+    }
     let resolved = Materials::resolve(engine, seq, materials).map_err(error)?;
     resolved
         .bind(engine, object, Layer::Vdb, user)

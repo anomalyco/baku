@@ -1869,6 +1869,11 @@ impl GpuMesher {
             dispatch_pipeline,
         })
     }
+    /// Shift the mesher grid origin and bounds without reallocating GPU buffers.
+    pub fn set_domain_bounds(&mut self, domain_min: [f32; 3], domain_max: [f32; 3]) {
+        self.config.domain_min = domain_min;
+        self.config.domain_max = domain_max;
+    }
     /// Allocator plan including the largest permitted staging readback.
     pub fn reserved_bytes(&self) -> u64 {
         self.reserved_bytes
