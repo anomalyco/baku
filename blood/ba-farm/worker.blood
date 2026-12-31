@@ -1487,12 +1487,15 @@ pub fn worker_bulk_send_single(mut link: WorkerLink, run: Id16, offer: Id16, att
         }
         if m.tag == 6u8 {
             worker_link_reply_ping(mut link, m)?
+            deadline = worker_now_ms() + TRANSFER_IDLE_MS
             continue
         }
         if m.tag == 7u8 {
+            deadline = worker_now_ms() + TRANSFER_IDLE_MS
             continue
         }
         if m.tag == 18u8 && (m.attempt == offer || attempt is .Some(a) && m.attempt == a) {
+            deadline = worker_now_ms() + TRANSFER_IDLE_MS
             continue
         }
         fail farm_err(.Protocol, "missing transfer acknowledgement")
@@ -2466,6 +2469,14 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
                 bytes = maybe
             }
         }
+        if link.metered {
+            let now_b = worker_now_ms()
+            if now_b >= last_beat + HEARTBEAT_MS {
+                let prog_b = WorkerMsg { tag: 18u8, attempt: offer, kind: 0u8, num: 0u32, n1: now_b - last_beat, ..WorkerMsg.empty() }
+                worker_link_send_msg(mut link, prog_b)?
+                last_beat = now_b
+            }
+        }
         if have {
             for oi in 0..unique[ui].offsets.len() {
                 let off = unique[ui].offsets[oi]
@@ -2524,6 +2535,7 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
             if now >= last_beat + HEARTBEAT_MS {
                 let prog = WorkerMsg { tag: 18u8, attempt: offer, kind: 0u8, num: 0u32, n1: now - last_beat, ..WorkerMsg.empty() }
                 worker_link_send_msg(mut link, prog)?
+                last_beat = now
             }
         }
     }
@@ -3035,6 +3047,7 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
             } else {
                 fail farm_err(.Protocol, "unsupported upload request kind")
             }
+            deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
             continue
         }
         if m.tag == 22u8 {
@@ -3044,6 +3057,7 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
             fail farm_err(.Protocol, "missing receipt")
         }
         if m.tag == 14u8 {
+            deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
             continue
         }
         if m.tag == 36u8 {
@@ -3417,7 +3431,7 @@ priv fn worker_accept_conn(conn: u64, cache: view std.sync.Shared<std.sync.Mutex
     }
 }
 
-priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, ep: u64, runtime_root: str, run: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>, child_stopped: bool) -> u8 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge , ba_supervisor.SupOs } {
+priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, ep: u64, runtime_root: str, run: Id16, attempt: Id16, ordinal: u32, started_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, child_stopped: bool) -> u8 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge , ba_supervisor.SupOs } {
     if worker_conn_revoked(link.conn) {
         return 1u8
     }
@@ -3427,7 +3441,6 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
     if stop_is_set(stop) {
         return 1u8
     }
-    let _ = child_stopped
     worker_accept_poll(ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, runtime_root.clone())
     let now = worker_now_ms()
     if now > link.last_recv_ms + 9000u64 {
@@ -3437,6 +3450,10 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
         let active = Vec.new<Id16>()
         let sent = try {
             worker_link_send_ping(mut link, active)?
+            if !child_stopped {
+                let prog = WorkerMsg { tag: 18u8, attempt: attempt, kind: 0u8, num: ordinal, n1: now.saturating_sub(started_ms), ..WorkerMsg.empty() }
+                worker_link_send_msg(mut link, prog)?
+            }
             link.last_ping_ms = worker_now_ms()
             true
         } catch {
@@ -3665,7 +3682,7 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
             let sg: u64 = if work.slice_gen > 0u64 { work.slice_gen } else { ss.slice_gen }
             let t0 = worker_now_ms()
             let rr: Result<Vec<u8>, FarmError> = try {
-                let bytes = launch_pool_render(mut pool, work.scene_path.clone(), work.recipe, unit, slice_opt, sg, stop, { stopped => worker_render_pump(mut link, mut w, cache, mut ss, w.ep, root.clone(), work.run, stop, stopped) })?
+                let bytes = launch_pool_render(mut pool, work.scene_path.clone(), work.recipe, unit, slice_opt, sg, stop, { stopped => worker_render_pump(mut link, mut w, cache, mut ss, w.ep, root.clone(), work.run, m.attempt, unit.ordinal, t0, stop, stopped) })?
                 .Ok(bytes)
             } catch {
                 FarmError { kind, message, where_at, fix } => .Err(FarmError { kind: kind, message: message, where_at: where_at, fix: fix })
@@ -3832,6 +3849,7 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
                 } else {
                     fail farm_err(.Protocol, "unsupported flush request kind")
                 }
+                deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
                 continue
             }
             if m.tag == 22u8 {
@@ -4159,8 +4177,15 @@ pub fn worker_remote_send_result(mut link: WorkerLink, mut w: WorkerState, cache
             if worker_conn_closed(link.conn) { fail farm_err(.Closed, "home closed during remote result upload") }
             continue
         }
-        if m.tag == 6u8 { worker_link_reply_ping(mut link, m)?; continue }
-        if m.tag == 7u8 || m.tag == 19u8 || m.tag == 18u8 || m.tag == 14u8 { continue }
+        if m.tag == 6u8 {
+            worker_link_reply_ping(mut link, m)?
+            deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
+            continue
+        }
+        if m.tag == 7u8 || m.tag == 19u8 || m.tag == 18u8 || m.tag == 14u8 {
+            deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
+            continue
+        }
         if m.tag == 21u8 {
             if m.attempt != offer || m.num != 0u32 {
                 fail farm_err(.Protocol, "unsolicited remote request")
@@ -4188,6 +4213,7 @@ pub fn worker_remote_send_result(mut link: WorkerLink, mut w: WorkerState, cache
             } else {
                 fail farm_err(.Protocol, "invalid remote result request kind")
             }
+            deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
             continue
         }
         if m.tag == 27u8 && m.offer == offer { return }

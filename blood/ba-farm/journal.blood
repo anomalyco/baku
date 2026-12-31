@@ -707,17 +707,41 @@ priv fn jnl_stage_blob(blobs_dir: str, blobs_fd: i32, digest: Hash32, bytes: [u8
     true
 }
 
-pub fn jnl_append(mut j: JnlWriter, receipt: JnlReceipt, png: [u8]) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+// Stage a content-addressed blob in the journal's blobs directory without
+// recording an ordinal commit yet. Callers can run this outside the broker
+// mutex, then invoke jnl_append_staged atomically with the scheduler commit
+// so a concurrent worker revocation can never leave an orphaned ordinal in
+// journal.log that poisons a replacement worker's attempt.
+pub fn jnl_prepare_blob(j: JnlWriter, digest: Hash32, png: [u8]) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
     if j.closed {
         fail farm_err_at(.Permanent, "journal is closed; no further records can be appended", j.dir.clone(), "Open a fresh journal for subsequent work.")
     }
-    let digest = sha256_bytes(png)
+    let actual = sha256_bytes(png)
     let i: u64 = 0u64
     while i < 32u64 {
-        if digest[i] != receipt.sha256.raw[i] {
-            fail farm_err_at(.Corrupt, "journal content hash does not match ordinal ${receipt.ordinal}", j.dir.clone(), "Pass the exact bytes whose SHA-256 equals the receipt digest.")
+        if actual[i] != digest.raw[i] {
+            fail farm_err_at(.Corrupt, "journal content hash does not match staged blob", j.dir.clone(), "Pass the exact bytes whose SHA-256 equals the receipt digest.")
         }
         i = i + 1u64
+    }
+    let blobs_dir = std.path.join(j.dir, jnl_BLOBS_NAME)
+    let bfd = jnl_open_dir_path(blobs_dir)?
+    let staged = try {
+        let _ = jnl_stage_blob(blobs_dir, bfd, digest, png)?
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(bfd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let _ = staged
+    let _ = FarmOs.fd_close(bfd)
+}
+
+pub fn jnl_append_staged(mut j: JnlWriter, receipt: JnlReceipt, len: u64) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if j.closed {
+        fail farm_err_at(.Permanent, "journal is closed; no further records can be appended", j.dir.clone(), "Open a fresh journal for subsequent work.")
     }
     let lfd = jnl_open_log(j.dir, true)?
     let appended = try {
@@ -757,9 +781,21 @@ pub fn jnl_append(mut j: JnlWriter, receipt: JnlReceipt, png: [u8]) -> () needs 
                 jnl_verify_blob_in(bfd, blobs_dir, dup_receipt.sha256, dup_len)?
                 false
             } else {
-                let created = jnl_stage_blob(blobs_dir, bfd, receipt.sha256, png)?
-                let _ = created
-                let payload = jnl_record_commit_payload(receipt, png.len())
+                // jnl_prepare_blob already verified SHA-256 and fsynced the
+                // content-addressed blob; confirm presence, ownership, and size
+                // without re-reading multi-megabyte frames under the broker mutex.
+                let bname = hex_encode_32(receipt.sha256.raw)
+                let raw_st = Vec.filled(48u64, 0u8)
+                let bsrc = FarmOs.fstatat_nofollow(bfd, std.bytes.of_str(bname), mut raw_st)
+                if bsrc != 0i32 {
+                    let e = FosError.from_rc("stat staged journal blob", bsrc)
+                    fail farm_err_at(.Corrupt, "journal blob ${bname} is missing or unreadable: ${e.msg}", blobs_dir.clone(), "Stage the blob with jnl_prepare_blob before committing.")
+                }
+                let bst = FosStat.from_bytes(raw_st)
+                if !bst.is_reg() || bst.nlink != 1u32 || !fos_is_unix_owner(bst) || bst.size != len || len > jnl_MAX_RESULT_BYTES {
+                    fail farm_err_at(.Corrupt, "staged journal blob ${bname} failed metadata check", blobs_dir.clone(), "Re-stage the blob with jnl_prepare_blob before committing.")
+                }
+                let payload = jnl_record_commit_payload(receipt, len)
                 let frame = jnl_frame_encode(payload)?
                 let old_len = parsed.good_len
                 let append_res = try {
@@ -795,6 +831,22 @@ pub fn jnl_append(mut j: JnlWriter, receipt: JnlReceipt, png: [u8]) -> () needs 
     if appended {
         j.records = j.records + 1u64
     }
+}
+
+pub fn jnl_append(mut j: JnlWriter, receipt: JnlReceipt, png: [u8]) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if j.closed {
+        fail farm_err_at(.Permanent, "journal is closed; no further records can be appended", j.dir.clone(), "Open a fresh journal for subsequent work.")
+    }
+    let digest = sha256_bytes(png)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if digest[i] != receipt.sha256.raw[i] {
+            fail farm_err_at(.Corrupt, "journal content hash does not match ordinal ${receipt.ordinal}", j.dir.clone(), "Pass the exact bytes whose SHA-256 equals the receipt digest.")
+        }
+        i = i + 1u64
+    }
+    jnl_prepare_blob(j, receipt.sha256, png)?
+    jnl_append_staged(mut j, receipt, png.len())?
 }
 
 pub fn jnl_read_header(j: JnlWriter) -> JnlHeader needs { FarmOs } fails { FarmError } {

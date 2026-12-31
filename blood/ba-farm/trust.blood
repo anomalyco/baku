@@ -333,7 +333,7 @@ priv fn trust_prepare_dir_impl(dir: str) needs { FarmOs } fails { FarmError } {
     }
     if st.mode != FOS_MODE_PRIVATE_DIR {
         let rc = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_DIR)
-        if rc != 0i32 {
+        if rc != 0i32 && rc != -7i32 {
             let e = farm_err_at(.Io, "restrict ${dir} to its owner", "farm trust store", "set the trust directory mode to 0700")
             fail e
         }
@@ -1992,6 +1992,17 @@ pub fn trust_admitted(t: TrustStore, peer: Hash32) -> bool needs {} {
     }
     let .Some(raw) = raw_opt else { return false }
     trust_raw_admitted(raw, peer)
+}
+
+pub fn trust_peer_paired(t: TrustStore, peer: Hash32) -> bool needs {} {
+    let raw_opt = trust_try_store_raw(t)
+    let .Some(raw) = raw_opt else { return false }
+    for p in raw.peers {
+        if p.id == peer && p.revoked_at is .None && p.paired_at is .Some(_) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn trust_raw_allowed(raw: TrustRawState, peer: Hash32, generation: Id16) -> bool {

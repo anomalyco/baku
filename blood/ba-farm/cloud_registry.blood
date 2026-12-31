@@ -645,7 +645,8 @@ priv fn reg_find_byte_slice(data: [u8], needle: u8, from: u64) -> i64 {
 
 priv fn reg_trim_slashes(p: str) -> str {
     let end = p.len()
-    while end > 1u64 && p.byte(end - 1u64) == '/' {
+    let min_end: u64 = if std.os.windows() && p.len() >= 3u64 && p.byte(1u64) == ':' { 3u64 } else { 1u64 }
+    while end > min_end && (p.byte(end - 1u64) == '/' || (std.os.windows() && p.byte(end - 1u64) == '\\')) {
         end = end - 1u64
     }
     p[0u64..end].clone()

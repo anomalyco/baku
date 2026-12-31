@@ -1438,7 +1438,14 @@ static int win_stat_path(const wchar_t *w, uint8_t *out, size_t n) {
         return err_ret((int)e);
     }
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
-        return pack_stat(out, n, 3u, 0600u, 0u, 1u, 0, 0, 0, 0);
+        WIN32_FIND_DATAW fd;
+        HANDLE fh = FindFirstFileW(w, &fd);
+        uint32_t kind = 3u;
+        if (fh != INVALID_HANDLE_VALUE) {
+            if (fd.dwReserved0 == 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */) kind = 4u;
+            FindClose(fh);
+        }
+        return pack_stat(out, n, kind, 0600u, 0u, 1u, 0, 0, 0, 0);
     }
     HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -1521,6 +1528,7 @@ static int win_open_w(const wchar_t *w, uint32_t flags, uint32_t mode) {
     if (h == INVALID_HANDLE_VALUE) {
         int e = (int)GetLastError();
         if (e == ERROR_CANT_ACCESS_FILE || e == ERROR_TOO_MANY_LINKS) { g_err = ELOOP; return -6; }
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return err_ret(ENOENT);
         return err_ret(e);
     }
     BY_HANDLE_FILE_INFORMATION fi;
@@ -1671,7 +1679,7 @@ int32_t ba_fos_unix_listen(const uint8_t *path, size_t n, uint32_t mode, int32_t
     struct sockaddr_un sun;
     memset(&sun, 0, sizeof(sun));
     sun.sun_family = AF_UNIX;
-    memcpy(sun.sun_path, path, n);
+    for (size_t i = 0; i < n; i++) sun.sun_path[i] = path[i] == '/' ? '\\' : (char)path[i];
     sun.sun_path[n] = 0;
     socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n + 1);
     if (bind(s, (struct sockaddr *)&sun, alen) == SOCKET_ERROR) {
@@ -1703,7 +1711,7 @@ int32_t ba_fos_unix_connect(const uint8_t *path, size_t n, int32_t timeout_ms) {
     struct sockaddr_un sun;
     memset(&sun, 0, sizeof(sun));
     sun.sun_family = AF_UNIX;
-    memcpy(sun.sun_path, path, n);
+    for (size_t i = 0; i < n; i++) sun.sun_path[i] = path[i] == '/' ? '\\' : (char)path[i];
     sun.sun_path[n] = 0;
     socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n + 1);
     u_long nb = 1;
@@ -1789,18 +1797,18 @@ int32_t ba_fos_open_dir_anchored(const uint8_t *abs_path, size_t n, int32_t crea
     (void)mode;
     wchar_t *w = NULL;
     if (win_path(abs_path, n, &w) != 0) return -3;
-    if (!(w[0] && w[1] == L':' && (w[2] == L'\\' || w[2] == L'/') && w[3] == 0)) {
-        if (!(w[0] && w[1] == L':' && (w[2] == L'\\' || w[2] == L'/') && w[3] != 0)) {
-            free(w); return inv_ret();
-        }
+    const wchar_t *wp = w;
+    if (wcsncmp(wp, L"\\\\?\\", 4) == 0 && wp[4] && wp[5] == L':') wp += 4;
+    if (!(wp[0] && wp[1] == L':' && (wp[2] == L'\\' || wp[2] == L'/'))) {
+        free(w); return inv_ret();
     }
     wchar_t cur[4096];
     size_t clen = 0;
-    cur[clen++] = w[0];
+    cur[clen++] = wp[0];
     cur[clen++] = L':';
     cur[clen++] = L'\\';
     cur[clen] = 0;
-    const wchar_t *p = w + 3;
+    const wchar_t *p = wp + 3;
     while (*p == L'\\' || *p == L'/') p++;
     while (*p) {
         const wchar_t *slash = p;
@@ -2406,11 +2414,14 @@ int32_t ba_fos_env_snapshot(uint8_t *out, size_t out_len, uint64_t *need_out) {
     uint64_t total = 4;
     const wchar_t *p = block;
     while (*p) {
-        int n = WideCharToMultiByte(CP_UTF8, 0, p, -1, NULL, 0, NULL, NULL);
-        if (n <= 0) { FreeEnvironmentStringsW(block); return err_ret(EINVAL); }
-        total += 4 + (uint64_t)(n - 1);
-        count++;
-        p += wcslen(p) + 1;
+        size_t wlen = wcslen(p);
+        if (*p != L'=' && wlen > 0) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, p, (int)wlen, NULL, 0, NULL, NULL);
+            if (n <= 0) { FreeEnvironmentStringsW(block); return err_ret(EINVAL); }
+            total += 4 + (uint64_t)n;
+            count++;
+        }
+        p += wlen + 1;
     }
     if (!out || out_len < total) {
         FreeEnvironmentStringsW(block);
@@ -2420,13 +2431,17 @@ int32_t ba_fos_env_snapshot(uint8_t *out, size_t out_len, uint64_t *need_out) {
     size_t at = 4;
     p = block;
     while (*p) {
-        int n = WideCharToMultiByte(CP_UTF8, 0, p, -1, NULL, 0, NULL, NULL);
-        int bytes = n - 1;
-        put_u32le(out + at, (uint32_t)bytes);
-        at += 4;
-        WideCharToMultiByte(CP_UTF8, 0, p, -1, (char *)out + at, bytes, NULL, NULL);
-        at += (size_t)bytes;
-        p += wcslen(p) + 1;
+        size_t wlen = wcslen(p);
+        if (*p != L'=' && wlen > 0) {
+            int bytes = WideCharToMultiByte(CP_UTF8, 0, p, (int)wlen, NULL, 0, NULL, NULL);
+            put_u32le(out + at, (uint32_t)bytes);
+            at += 4;
+            if (bytes > 0) {
+                WideCharToMultiByte(CP_UTF8, 0, p, (int)wlen, (char *)out + at, bytes, NULL, NULL);
+            }
+            at += (size_t)bytes;
+        }
+        p += wlen + 1;
     }
     FreeEnvironmentStringsW(block);
     *need_out = total;

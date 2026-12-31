@@ -292,7 +292,8 @@ priv fn ipcb_temp_path(dir: str, prefix: str, pid: u64, attempt: u64) -> str nee
 }
 
 priv fn ipcb_stage_exact_bytes(s: view IpcStream, dir: str, len: u64,
-    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    on_progress: u64 -> ()) -> str
     needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     let made = try { fos_ensure_private_dir(dir)? } catch { FosError { msg, .. } => fail ipc_farm_err_io("prepare BFI1 staging directory", FosError { code: -1i32, errno: 0i32, msg: msg }) }
     let _ = made
@@ -320,6 +321,7 @@ priv fn ipcb_stage_exact_bytes(s: view IpcStream, dir: str, len: u64,
         ipc_unlink_path(path)
     }
     let left = len
+    let last_touch = fos_now_ms()
     while left > 0u64 {
         let want = if left < ipc_STREAM_CHUNK { left } else { ipc_STREAM_CHUNK }
         let buf = Vec.filled<u8>(want, 0u8)
@@ -341,12 +343,18 @@ priv fn ipcb_stage_exact_bytes(s: view IpcStream, dir: str, len: u64,
             off = off + put
         }
         left = left - got
+        let now = fos_now_ms()
+        if now.saturating_sub(last_touch) >= ipcb_HEARTBEAT_MS {
+            on_progress(now)
+            last_touch = now
+        }
     }
     let src = FarmOs.fsync(fd, 0i32)
     if src != 0i32 {
         let e = FosError.from_rc("flush BFI1 staging file", src)
         fail ipc_farm_err_io("flush BFI1 staging file", e)
     }
+    on_progress(fos_now_ms())
     let _ = FarmOs.fd_close(fd)
     path
 }
@@ -519,7 +527,6 @@ priv fn ipcb_decode_pull_scene_req(body: [u8]) -> IpcbPullSceneReq fails { FarmE
 priv fn ipcb_wait_remote_op(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     s: view IpcStream, op_id: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>)
     -> BrokerRemoteOp needs { FarmOs, std.sys.Clock, std.sys.Poll } fails { FarmError } {
-    let deadline = fos_now_ms() + 1800000u64
     let last_beat = fos_now_ms()
     loop {
         if stop_is_set(stop) {
@@ -546,7 +553,12 @@ priv fn ipcb_wait_remote_op(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>
             fail farm_err_at(.Closed, "farm IPC socket failed while waiting for a remote operation", "wait for remote operation", "Reconnect and retry.")
         }
         if pr > 0i32 {
-            let fr = ipcb_read_frame(s)?
+            let fr = try { ipcb_read_frame(s)? } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    let _ = broker_remote_run_cancel(h, op_id)
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                },
+            }
             match fr {
                 .None => {
                     let _ = broker_remote_run_cancel(h, op_id)
@@ -558,17 +570,22 @@ priv fn ipcb_wait_remote_op(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>
             }
         }
         let now = fos_now_ms()
-        if now >= last_beat + 5000u64 {
-            ipcb_write_heartbeat(s, 0u64, 0u64, 0u32)?
+        if now.saturating_sub(last_beat) >= ipcb_HEARTBEAT_MS {
+            let _ = try { ipcb_write_heartbeat(s, 0u64, 0u64, 0u32)? } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    let _ = broker_remote_run_cancel(h, op_id)
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                },
+            }
             last_beat = now
         }
-        if now >= deadline {
+        if broker_remote_op_stale(op, now, home_REMOTE_LIVENESS_MS) {
             let _ = broker_remote_run_cancel(h, op_id)
-            fail farm_err_at(.Timeout, "remote operation timed out", "wait for remote operation", "Check worker status and retry.")
+            fail farm_err_at(.Timeout, "remote operation worker heartbeat missed", "wait for remote operation", "Check worker status and retry.")
         }
         fos_sleep_ms(25u64)
     }
-    fail farm_err_at(.Timeout, "remote operation timed out", "wait for remote operation", "Check worker status and retry.")
+    fail farm_err_at(.Timeout, "remote operation worker heartbeat missed", "wait for remote operation", "Check worker status and retry.")
 }
 
 priv fn ipcb_drive_pinned_render(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
@@ -690,7 +707,13 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         }
         ipcb_write_frame(s, ipcb_TAG_UPLOAD_READY, Vec.new<u8>())?
         let stage_dir = std.path.join(root, "remote-run-stage")
-        let path_opt = try { Option.Some(ipcb_stage_exact_bytes(s, stage_dir, req.bundle_len, stop)?) } catch {
+        let touch_permit = permit_opt.clone()
+        let path_opt = try { Option.Some(ipcb_stage_exact_bytes(s, stage_dir, req.bundle_len, stop, { now_t =>
+            match touch_permit {
+                .Some(bp) => { let _ = broker_touch_permit(h, bp.operation, now_t) },
+                .None => {},
+            }
+        })?) } catch {
             FarmError { kind, message, where_at, fix } => {
                 let _ = where_at
                 ipcb_write_refused(s, ipcb_err_reason(kind), message, fix)?
@@ -722,6 +745,10 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         let manifest_sha = Hash32 { raw: sha256_bytes(descriptor.view_of()) }
         let manifest_len = descriptor.len()
         let logical_bytes = manifest.len
+        match permit_opt {
+            .Some(bp) => { let _ = broker_touch_permit(h, bp.operation, fos_now_ms()) },
+            .None => {},
+        }
         let started_res = try { Option.Some(broker_remote_run_start(h, req.session.clone(), req.generation, permit_opt, req.worker.clone(), req.spec_bytes.clone(), bundle_path.clone(), manifest_sha, manifest_len, logical_bytes, fos_now_ms())?) } catch {
             FarmError { message, .. } => {
                 ipc_unlink_path(bundle_path)
@@ -799,33 +826,6 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         let .Some(pin) = pin_opt else {
             return
         }
-        let pull_start = try { Option.Some(broker_pull_scene_peek(h, spec0.session.clone(), req.generation, permit_opt.clone(), req.pin_bytes.clone(), fos_now_ms())?) } catch {
-            FarmError { message, .. } => {
-                ipcb_write_refused(s, "remote_render_refused", message, "Ensure the producer pod is online and retry.")?
-                .None
-            },
-        }
-        let .Some(pull_op_start) = pull_start else {
-            return
-        }
-        if !pull_op_start.ok {
-            let reason = if pull_op_start.reason.len() > 0u64 { pull_op_start.reason.clone() } else { "pull_scene_refused".clone() }
-            ipcb_write_refused(s, reason, pull_op_start.detail, pull_op_start.hint)?
-            return
-        }
-        let pulled = try { Option.Some(ipcb_wait_remote_op(h, s, pull_op_start.op_id, stop)?) } catch {
-            FarmError { kind, message, where_at, fix } => {
-                let _ = where_at
-                let _ = broker_remote_run_take(h, pull_op_start.op_id)
-                ipcb_write_refused(s, ipcb_err_reason(kind), message, fix)?
-                .None
-            },
-        }
-        let .Some(pull_op) = pulled else {
-            return
-        }
-        let _ = broker_remote_run_take(h, pull_op_start.op_id)
-        let scene_bytes = pull_op.result_bytes.clone()
         let spec = spec0.clone()
         if permit_opt is .Some(_) {
             spec.worker = .None
@@ -834,7 +834,7 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         }
         let publication = spec.recipe.product == .Sequence
         let total = spec.frames.len().to_u32()
-        let start_res = try { Option.Some(broker_start(h, spec, req.generation, permit_opt, req.waiter, req.scene_label, scene_bytes.view_of(), fos_now_ms())?) } catch {
+        let start_res = try { Option.Some(broker_start_pinned(h, spec, req.generation, permit_opt, req.waiter, req.scene_label, pin, fos_now_ms())?) } catch {
             FarmError { message, .. } => {
                 ipcb_write_refused(s, "remote_render_refused", message, "Ensure the producer pod is online and retry.")?
                 .None
@@ -1072,6 +1072,7 @@ priv fn ipcb_wait_published_bfi(s: view IpcStream,
             .None => return false,
         }
         if frame.tag == ipcb_TAG_CLIENT_ALIVE {
+            deadline = fos_now_ms() + 120000u64
             continue
         }
         if frame.tag == ipcb_TAG_PUBLISHED {
@@ -1105,7 +1106,7 @@ pub fn ipcb_handle_cloud_forward(cache: view std.sync.Shared<std.sync.Mutex<CasS
         }
         let _ = file_sent
         let stage_dir = ipcb_cloud_dir(root)
-        let path_opt = try { Option.Some(ipcb_stage_exact_bytes(s, stage_dir, req.bundle_len, stop)?) } catch {
+        let path_opt = try { Option.Some(ipcb_stage_exact_bytes(s, stage_dir, req.bundle_len, stop, { _ => () })?) } catch {
             FarmError { .. } => {
                 ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
                 .None

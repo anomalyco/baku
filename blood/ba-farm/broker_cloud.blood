@@ -50,7 +50,7 @@ pub struct BCloudRefusal {
     pub hint: str,
 }
 
-pub const bcloud_PERMIT_SECONDS: u64 = 120u64
+pub const bcloud_PERMIT_SECONDS: u64 = 3600u64
 
 // Binding kinds shared with home.blood, cloud_broker.blood and watch.blood:
 // 0 = pending invitation, 1 = rejected invitation, 2 = paired worker grant.
@@ -58,7 +58,6 @@ priv const bcloud_BIND_PENDING: u8 = 0u8
 priv const bcloud_BIND_REJECTED: u8 = 1u8
 priv const bcloud_BIND_PAIRED: u8 = 2u8
 priv const bcloud_INVITE_TTL_SECS: u64 = 300u64
-priv const bcloud_MAX_PERMITS: u64 = 16u64
 priv const bcloud_MAX_PEERS: u64 = 32u64
 priv const bcloud_MAX_WINDOW_SECS: u64 = 315360000u64
 
@@ -381,7 +380,7 @@ pub fn bcloud_pool_permit(mut p: BCloudPool, document: Id16,
   members: BCloudMembers, skip_home: bool, ttl_s: u64, scope: Hash32, now_ms: u64)
   -> Option<BCloudPermit> needs { std.sys.Clock, std.sys.Random } {
     if members.peers.len() == 0u64 || members.peers.len() > bcloud_MAX_PEERS { return .None }
-    if p.permits.len() >= bcloud_MAX_PERMITS { return .None }
+    bcloud_prune_permits(mut p, now_ms)
     let i: u64 = 0u64
     while i < members.peers.len() {
         let pair = members.peers[i]
@@ -445,18 +444,43 @@ pub fn bcloud_pool_permit(mut p: BCloudPool, document: Id16,
     .Some(perm)
 }
 
-pub fn bcloud_pool_expire(mut p: BCloudPool, now_ms: u64, now_unix: u64) -> ()
+priv fn bcloud_prune_permits(mut p: BCloudPool, now_ms: u64) -> ()
   needs { std.sys.Clock } {
     let kept_permits = Vec.new<BCloudPermit>()
     let i: u64 = 0u64
     while i < p.permits.len() {
         let perm = p.permits[i].clone()
-        if perm.expires_ms == 0u64 || now_ms < perm.expires_ms {
+        if bcloud_permit_live(perm.clone(), now_ms) && bcloud_members_bound(p, perm.members.clone(), now_ms) {
             kept_permits.push(perm)
         }
         i = i + 1u64
     }
     p.permits = kept_permits
+}
+
+pub fn bcloud_pool_touch_permit(mut p: BCloudPool, id: Hash32, now_ms: u64) -> bool
+  needs { std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < p.permits.len() {
+        let perm = p.permits[i].clone()
+        if bcloud_permit_matches(perm.id, id) {
+            if !bcloud_permit_live(perm.clone(), now_ms) { return false }
+            if !bcloud_members_bound(p, perm.members, now_ms) { return false }
+            if perm.expires_ms != 0u64 {
+                let next = now_ms.saturating_add(bcloud_PERMIT_SECONDS.saturating_mul(1000u64))
+                if next > perm.expires_ms {
+                    p.permits[i].expires_ms = next
+                }
+            }
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn bcloud_pool_expire(mut p: BCloudPool, now_ms: u64, now_unix: u64) -> ()
+  needs { std.sys.Clock } {
     let kept_grants = Vec.new<BCloudGrant>()
     let j: u64 = 0u64
     while j < p.grants.len() {
@@ -472,6 +496,7 @@ pub fn bcloud_pool_expire(mut p: BCloudPool, now_ms: u64, now_unix: u64) -> ()
         j = j + 1u64
     }
     p.grants = kept_grants
+    bcloud_prune_permits(mut p, now_ms)
 }
 
 pub fn bcloud_pool_live_permit(p: BCloudPool, id: Hash32, now_ms: u64)

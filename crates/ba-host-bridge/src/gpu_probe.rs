@@ -16,6 +16,7 @@ use std::path::Path;
 const GP_DEVICES: u8 = 1;
 const GP_COHORT: u8 = 2;
 const GP_INFO: u8 = 3;
+const GP_MIXED_GPU_ABI: u8 = 4;
 
 #[cfg(any(target_os = "linux", windows))]
 const UNKNOWN_GPU: [u8; 32] = [0xff; 32];
@@ -76,6 +77,12 @@ fn run_gpu_probe(payload: &[u8]) -> Result<i32, String> {
                 return Err("GPU info probe takes no fields".into());
             }
             gpu_info()
+        }
+        GP_MIXED_GPU_ABI => {
+            if !rest.is_empty() {
+                return Err("mixed GPU ABI probe takes no fields".into());
+            }
+            gpu_mixed_gpu_abi_op()
         }
         other => Err(format!("unknown GPU probe subopcode {other}")),
     }
@@ -476,6 +483,21 @@ fn cohort(device: ba_commands::farm_abi::Device, mixed: bool) -> Result<Cohort, 
         profile: profile.finalize().into(),
         device,
     })
+}
+
+/// Deterministic `mixed-gpu/1` common ABI digest for this clean release.
+/// Requires no local GPU hardware or driver so CPU-only Home hosts can admit
+/// and schedule cloud GPU workers.
+fn gpu_mixed_gpu_abi_op() -> Result<i32, String> {
+    if !known_release() {
+        return Err("unknown release identity".into());
+    }
+    let runtime = crate::support::cycles_runtime()?;
+    let mut h = base_abi_hasher(&runtime.ocio_config)?;
+    h.update(b"mixed-gpu/1");
+    let abi: [u8; 32] = h.finalize().into();
+    set_out_vec(abi.to_vec());
+    Ok(0)
 }
 
 fn gpu_cohort_op(device_code: u8, mixed: u8) -> Result<i32, String> {

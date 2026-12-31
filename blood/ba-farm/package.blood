@@ -12,18 +12,25 @@ Package {
         Dep { name: "ba_remote_edit", allow_ffi: true, caps: [.Fs, .Clock, .Env, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "p2p_core", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", tag: "v0.4.0", path: "pkg/p2p_core" }, caps: [.Fs] }
+        Dep { name: "p2p_conn", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", tag: "v0.4.0", path: "pkg/p2p_conn" }, caps: [.Fs] }
+        Dep { name: "p2p_ice", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", tag: "v0.4.0", path: "pkg/p2p_ice" }, caps: [.Fs] }
+        Dep { name: "p2p_stun", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", tag: "v0.4.0", path: "pkg/p2p_stun" }, caps: [.Fs] }
+        Dep { name: "p2p_relay", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", tag: "v0.4.0", path: "pkg/p2p_relay" }, caps: [.Fs] }
     ]
     ffi: Ffi {
-        symbols: ["ba_iroh_*", "ba_fos_*", "ba_sos_*", "ba_sup_*", "ba_eng_*"]
+        symbols: ["ba_fos_*", "ba_sos_*", "ba_sup_*", "ba_eng_*"]
         common: Link {
             c_sources: ["farm_os.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
         }
         linux: Link {
-            libs: ["ba_iroh", "ba_ffi", "pthread", "dl", "m"]
+            libs: ["ba_ffi", "pthread", "dl", "m"]
         }
         macos: Link {
-            libs: ["ba_iroh", "ba_ffi", "objc", "pthread"]
+            libs: ["ba_ffi", "objc", "pthread"]
             frameworks: ["Security", "CoreFoundation", "SystemConfiguration", "Foundation"]
             ld_flags: [
                 "-Wl,-rpath,@executable_path/../lib"
@@ -31,7 +38,7 @@ Package {
             ]
         }
         windows: Link {
-            libs: ["ba_iroh", "ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
+            libs: ["ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
         }
     }
 }

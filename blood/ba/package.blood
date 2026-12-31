@@ -13,22 +13,23 @@ Package {
         Dep { name: "ba_farm", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
         Dep { name: "tar", source: .Blood }
         Dep { name: "zip", source: .Blood }
         Dep { name: "xz", source: .Blood }
         Dep { name: "semver", source: .Blood }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["ba_eng_*", "ba_iroh_*", "ba_fos_*", "ba_sos_*", "ba_sup_*", "baku_poll_fds", "baku_scm_*"]
+        symbols: ["ba_eng_*", "ba_fos_*", "ba_sos_*", "ba_sup_*", "baku_poll_fds", "baku_scm_*"]
         macos: Link {
-            libs: ["ba_iroh", "ba_ffi", "objc", "pthread"]
+            libs: ["ba_ffi", "objc", "pthread"]
             frameworks: ["Security", "CoreFoundation", "SystemConfiguration", "Foundation"]
             ld_flags: [
                 "-Wl,-rpath,@executable_path/../lib"
                 "-Wl,-rpath,@loader_path/../lib"
             ]
         }
-        linux: Link { libs: ["ba_iroh", "ba_ffi", "pthread", "dl", "m"] }
-        windows: Link { libs: ["ba_iroh", "ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"] }
+        linux: Link { libs: ["ba_ffi", "pthread", "dl", "m"] }
+        windows: Link { libs: ["ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"] }
     } }
 }

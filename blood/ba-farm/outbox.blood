@@ -472,7 +472,7 @@ priv fn out_ensure_private_dir(path: str) -> () needs { FarmOs } fails { FarmErr
 
 priv fn out_open_dir(path: str) -> i32 needs { FarmOs } fails { FarmError } {
     let pb = std.bytes.of_str(path)
-    let fd: i32 = if std.text.starts_with(path, "/") {
+    let fd: i32 = if std.path.is_abs_in(std.path.host_flavor(), path) {
         FarmOs.open_dir_anchored(pb, 0i32, 0u32)
     } else {
         FarmOs.open_nofollow(pb, 64u32, 0u32)

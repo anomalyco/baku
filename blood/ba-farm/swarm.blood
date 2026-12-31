@@ -83,7 +83,6 @@ pub const swarm_STATUS_UNAUTHORIZED: u8 = 2u8
 pub const swarm_STATUS_REVOKED: u8 = 3u8
 pub const swarm_STATUS_RELAY_BUDGET: u8 = 4u8
 pub const swarm_TTL_S: u64 = 86400u64
-pub const swarm_MAX_RELAY_BYTES: u64 = 8589934592u64
 
 priv fn swarm_hash_eq(a: Hash32, b: Hash32) -> bool {
     hash32_eq(a, b)
@@ -1514,10 +1513,6 @@ pub fn swarm_session_serve(mut s: SwarmHub, cache: view std.sync.Shared<std.sync
     }
     if !cas_chunk_check(chunk, data.view_of()) || !swarm_chunk_allowed(s, chunk) {
         swarm_write_status_quiet(stream, swarm_STATUS_NOT_FOUND)
-        return
-    }
-    if s.extra.relay_used.saturating_add(data.len()) > swarm_MAX_RELAY_BYTES {
-        swarm_write_status_quiet(stream, swarm_STATUS_RELAY_BUDGET)
         return
     }
     if stop_is_set(stop) || s.active.revoked {

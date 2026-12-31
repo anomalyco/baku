@@ -12,7 +12,6 @@ pub const shader_OPTIX: str = "cycles-optix-cache"
 pub const shader_KERNELS: str = "farm-kernels"
 pub const shader_STAGING: str = ".shader-staging"
 priv const shader_COPY_CHUNK: u64 = 65536u64
-priv const shader_SNAPSHOT_CAP: u64 = 536870912u64
 priv const shader_SNAPSHOT_ENTRIES: u64 = 4096u64
 priv const shader_SNAPSHOT_DEPTH: u64 = 8u64
 priv const shader_METAL_MAGIC: [u8; 4] = [0xcbu8, 0xfeu8, 0xbau8, 0xbeu8]
@@ -676,7 +675,7 @@ priv fn shader_snapshot_save_impl(state: str, scratch: str, bucket: str, budget:
     let outcome = try {
         shader_discard(tmp)?
         shader_ensure_private_dir(tmp)?
-        let cap = if budget < shader_SNAPSHOT_CAP { budget } else { shader_SNAPSHOT_CAP }
+        let cap = budget
         let b = ShaderCopyBudget { bytes: cap, entries: shader_SNAPSHOT_ENTRIES, metal: bucket == shader_METAL }
         let dest = std.path.join(tmp, "data")
         let copied = shader_copy_tree(scratch, dest, shader_SNAPSHOT_DEPTH, mut b)?
@@ -773,7 +772,7 @@ priv fn shader_snapshot_restore_impl(state: str, scratch: str, bucket: str, budg
     let tmp = std.path.join(parent, shader_STAGING)
     let outcome = try {
         shader_discard(tmp)?
-        let cap = if budget < shader_SNAPSHOT_CAP { budget } else { shader_SNAPSHOT_CAP }
+        let cap = budget
         let b = ShaderCopyBudget { bytes: cap, entries: shader_SNAPSHOT_ENTRIES, metal: bucket == shader_METAL }
         let source = std.path.join(persistent, "data")
         let copied = shader_copy_tree(source, tmp, shader_SNAPSHOT_DEPTH, mut b)?

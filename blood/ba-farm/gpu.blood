@@ -32,6 +32,7 @@ pub struct GpuPolicy { pub device: Option<str>, pub mixed: Option<bool> }
 priv const gpu_GP_DEVICES: u8 = 1u8
 priv const gpu_GP_COHORT: u8 = 2u8
 priv const gpu_GP_INFO: u8 = 3u8
+priv const gpu_GP_MIXED_GPU_ABI: u8 = 4u8
 
 priv fn gpu_bridge_err(what: str, rc: i32) -> FarmError needs { ba_bridge.Bridge } {
     let msg = ba_bridge.take_err_str()
@@ -201,6 +202,19 @@ pub fn gpu_cohort(device: Device, mixed: bool) -> GpuCohort
         device: dev,
         known_release: known_byte == 1u8,
     }
+}
+
+pub fn gpu_mixed_gpu_abi() -> Hash32 needs { ba_bridge.Bridge } fails { FarmError } {
+    let payload = gpu_payload_sub(gpu_GP_MIXED_GPU_ABI)
+    let out = gpu_rt_call(ba_bridge.RT_GPU_PROBE, payload, "compute mixed GPU ABI")?
+    if out.len() != 32u64 {
+        fail gpu_perr("mixed GPU ABI reply is ${out.len()} bytes; expected 32")
+    }
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        raw[i] = out[i]
+    }
+    Hash32 { raw: raw }
 }
 
 priv fn gpu_cfg_store(cfg: ba_protocol.BaConfig) -> u64 needs { ba_supervisor.SupOs } {

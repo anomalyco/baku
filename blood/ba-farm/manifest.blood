@@ -744,7 +744,7 @@ pub fn man_manifest_from_input_bundle_bytes(data: [u8], recipe: Recipe) -> ManMa
             aligned += 1u64
         }
     }
-    let coalesce_small = 1u64 + file_count + aligned > man_MAX_TAILS
+    let coalesce_small = 1u64 + file_count + aligned > 64u64
     if !coalesce_small {
         for e in entries {
             if e.2 - e.1 >= CHUNK_SIZE {
