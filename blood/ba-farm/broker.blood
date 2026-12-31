@@ -155,7 +155,8 @@ pub const broker_RETIRED_RUNS: u32 = 32u32
 priv const broker_WAITER_TTL_MS: u64 = 10000u64
 priv const broker_WAITER_CLAIM_TTL_MS: u64 = 30000u64
 priv const broker_GRACE_MS: u64 = 60000u64
-priv const broker_MAX_FRAMES: u64 = 100000u64
+// Matches Blender's full [-1048574..=1048574] frame span (launch_MAX_ORDINAL = 2097148).
+priv const broker_MAX_FRAMES: u64 = 2097149u64
 priv const broker_MAX_FRAME_ABS: i32 = 1048574i32
 priv const broker_MAX_SCENE: u64 = 68719476736u64
 priv const broker_PENDING_UPLOAD_TTL_MS: u64 = 3600000u64
@@ -302,6 +303,7 @@ pub struct BrokerRemoteOp {
     pub result_bytes: Vec<u8>,
     pub error: str,
     pub created_ms: u64,
+    pub last_activity_ms: u64,
     pub generation: Option<Id16>,
 }
 
@@ -609,8 +611,8 @@ priv fn broker_spec_invalid(spec: RunSpec) -> Option<BrokerRefusal> {
     if spec.frames.len() == 0u64 || spec.frames.len() > broker_MAX_FRAMES {
         return .Some(BrokerRefusal {
             reason: "invalid_run",
-            detail: "run must contain between 1 and 100000 frames",
-            hint: "Pass a non-empty frame list within the farm limit.",
+            detail: "run must contain between 1 and ${broker_MAX_FRAMES} frames",
+            hint: "Pass a non-empty frame list within Blender's supported frame range.",
         })
     }
     let i: u64 = 0u64
@@ -4905,7 +4907,7 @@ pub fn broker_remote_run_start(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
             manifest_sha256: manifest_sha256, manifest_len: manifest_len,
             logical_bytes: logical_bytes, pin_bytes: Vec.new<u8>(),
             spec_bytes: spec_bytes.clone(), result_bytes: Vec.new<u8>(), error: "",
-            created_ms: now_ms, generation: gen_opt,
+            created_ms: now_ms, last_activity_ms: now_ms, generation: gen_opt,
         })
         broker_bump(mut st)
         BrokerRemoteStart {
@@ -4994,7 +4996,7 @@ priv fn broker_pull_scene_inner(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
             manifest_sha256: pin.manifest_sha256, manifest_len: pin.manifest_descriptor.len(),
             logical_bytes: pin.logical_bytes, pin_bytes: pin_bytes.clone(),
             spec_bytes: Vec.new<u8>(), result_bytes: Vec.new<u8>(), error: "",
-            created_ms: now_ms, generation: gen_opt,
+            created_ms: now_ms, last_activity_ms: now_ms, generation: gen_opt,
         })
         broker_bump(mut st)
         BrokerRemoteStart {
@@ -5018,7 +5020,6 @@ pub fn broker_start_remote(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
 pub fn broker_remote_run_claim(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   peer: Hash32, owner: Owner, now_ms: u64) -> Option<BrokerRemoteOp>
   needs { std.sys.Clock } {
-    let _ = now_ms
     let out = h.with_mutex { mut st =>
         let pi_opt = broker_peer_idx(st, peer)
         let Some(pi) = pi_opt else { return .None }
@@ -5039,8 +5040,10 @@ pub fn broker_remote_run_claim(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
                 }
                 if auth_ok {
                     st.remote_ops[i].state = 1u8
+                    st.remote_ops[i].last_activity_ms = now_ms
+                    let claimed = st.remote_ops[i].clone()
                     broker_bump(mut st)
-                    return .Some(op)
+                    return .Some(claimed)
                 }
             }
             i = i + 1u64
@@ -5065,6 +5068,69 @@ pub fn broker_remote_op_get(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>
 pub fn broker_remote_run_get(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   op_id: Id16) -> Option<BrokerRemoteOp> needs {} {
     broker_remote_op_get(h, op_id)
+}
+
+pub fn broker_remote_run_touch(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  op_id: Id16, now_ms: u64) -> bool needs {} {
+    h.with_mutex { mut st =>
+        let i: u64 = 0u64
+        while i < st.remote_ops.len() {
+            if id16_eq(st.remote_ops[i].id, op_id) {
+                let s = st.remote_ops[i].state
+                if s != 0u8 && s != 1u8 { return false }
+                if now_ms > st.remote_ops[i].last_activity_ms {
+                    st.remote_ops[i].last_activity_ms = now_ms
+                }
+                return true
+            }
+            i = i + 1u64
+        }
+        false
+    }
+}
+
+pub fn broker_remote_run_cancelled(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  op_id: Id16) -> bool needs {} {
+    h.with_mutex { st =>
+        let i: u64 = 0u64
+        while i < st.remote_ops.len() {
+            if id16_eq(st.remote_ops[i].id, op_id) {
+                return st.remote_ops[i].state == 4u8
+            }
+            i = i + 1u64
+        }
+        true
+    }
+}
+
+pub fn broker_remote_op_stale(op: BrokerRemoteOp, now_ms: u64, liveness_ms: u64) -> bool needs {} {
+    (op.state == 0u8 || op.state == 1u8) && now_ms.saturating_sub(op.last_activity_ms) > liveness_ms
+}
+
+pub fn broker_touch_permit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  op: Hash32, now_ms: u64) -> bool needs { std.sys.Clock } {
+    h.with_mutex { mut st => bcloud_pool_touch_permit(mut st.cloud, op, now_ms) }
+}
+
+pub fn broker_touch_upload(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  upload_id: Id16, permit: Option<BrokerPermit>, now_ms: u64) -> () needs { std.sys.Clock } {
+    h.with_mutex { mut st =>
+        let i: u64 = 0u64
+        while i < st.pending_uploads.len() {
+            if id16_eq(st.pending_uploads[i].id, upload_id) {
+                let next = now_ms.saturating_add(broker_PENDING_UPLOAD_TTL_MS)
+                if next > st.pending_uploads[i].expires_ms {
+                    st.pending_uploads[i].expires_ms = next
+                }
+                break
+            }
+            i = i + 1u64
+        }
+        match permit {
+            .Some(bp) => { let _ = bcloud_pool_touch_permit(mut st.cloud, bp.operation, now_ms) },
+            .None => {},
+        }
+    }
 }
 
 pub fn broker_remote_run_complete(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,

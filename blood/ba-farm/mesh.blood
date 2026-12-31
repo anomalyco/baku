@@ -12,15 +12,12 @@ const mesh_FRAME_HDR_LEN: u64 = 76u64
 const mesh_FRAME_SIGN_LEN: u64 = 92u64
 const mesh_MAX_FRAME_BYTES: u64 = 1056768u64
 const mesh_CHUNK_BYTES: u64 = 524288u64
-const mesh_MAX_SESSION_BYTES: u64 = 2147483648u64
-const mesh_HALF_SESSION_BYTES: u64 = 1073741824u64
 const mesh_PIPE_BUF: u64 = 65536u64
 const mesh_HANDSHAKE_TIMEOUT_MS: i64 = 5000i64
 const mesh_IDLE_TIMEOUT_MS: i64 = 30000i64
 const mesh_POLL_MS: i64 = 50i64
 const mesh_MAX_UNITS: u64 = 64u64
 const mesh_MAX_RESULT_BYTES: u64 = 9223372036854775807u64
-const mesh_MAX_RELAY_BYTES: u64 = 8589934592u64
 const mesh_DOMAIN_HOME_CHALLENGE: [u8; 28] = b"baku/mesh-home-challenge/v1\x00"
 const mesh_DOMAIN_WORKER_AUTH: [u8; 25] = b"baku/mesh-worker-auth/v1\x00"
 const mesh_DOMAIN_SESSION_ID: [u8; 21] = b"baku/mesh-session/v1\x00"
@@ -402,11 +399,7 @@ pub fn mesh_reserve_relay(mut m: MeshRelay, sender: Hash32, recipient: Hash32, l
     if !has_sender || !has_recipient {
         return false
     }
-    let next = m.relay_used.saturating_add(len)
-    if next > mesh_MAX_RELAY_BYTES {
-        return false
-    }
-    m.relay_used = next
+    m.relay_used = m.relay_used.saturating_add(len)
     let i: u64 = 0u64
     while i < m.budget.len() {
         let entry = m.budget[i]
@@ -970,7 +963,6 @@ pub fn mesh_handle_upstream(mut m: MeshRelay, conn: u64, header: [u8], stop: vie
     let zero_nonce: [u8; 32] = [0u8; 32]
     let session_id = mesh_compute_session_id(up.run, m.home, up.peer, up.parent, up.epoch, zero_nonce, zero_nonce, zero_nonce)
     let seq: u64 = 1u64
-    let total: u64 = 0u64
     loop {
         if stop_is_set(stop) || mesh_run_revoked(m, up.run) {
             mesh_stream_reset_quiet(stream)
@@ -992,11 +984,7 @@ pub fn mesh_handle_upstream(mut m: MeshRelay, conn: u64, header: [u8], stop: vie
                 return
             },
         }
-        total = total.saturating_add(mesh_FRAME_HDR_LEN + payload.len())
-        if total > mesh_MAX_SESSION_BYTES {
-            mesh_stream_reset_quiet(stream)
-            fail farm_err_at(.OverBudget, "mesh session exceeded ${mesh_MAX_SESSION_BYTES} bytes", "mesh upstream", "Start a fresh tunnel for more traffic.")
-        }
+        let _ = payload
         seq = seq.saturating_add(1u64)
     }
 }
@@ -1012,9 +1000,6 @@ priv fn mesh_pump_side(src: u64, dst: u64, mut buf: [u8], eof_out: bool, total: 
     }
     let got = n.to_u64()
     let next = total.saturating_add(got)
-    if next > mesh_HALF_SESSION_BYTES {
-        fail farm_err_at(.OverBudget, "mesh relay direction exceeded ${mesh_HALF_SESSION_BYTES} bytes", "mesh relay", "Reset the tunnel and start a fresh grant.")
-    }
     mesh_tp_write_all(dst, buf[0..got], mesh_IDLE_TIMEOUT_MS)?
     (eof_out, next, std.sys.Clock.now() / 1000000u64)
 }

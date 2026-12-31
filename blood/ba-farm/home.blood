@@ -1846,6 +1846,7 @@ priv fn home_prepare_offer_exts(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
                 let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
                     continue
                 }
+                deadline = home_now_ms() + home_EXT_FETCH_TIMEOUT_MS
                 let tag = frame.tag
                 if tag == home_TAG_PING {
                     let c = BinCur.new()
@@ -3394,6 +3395,7 @@ priv fn home_remote_send_need(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         }
         let b3 = Hash32 { raw: blake3_bytes(descriptor) }
         home_send_leaf_acked(h, conn, stream, mut ww, mut rw, epoch, run, offer, home_KIND_MANIFEST, 0u32, request_seq, descriptor, manifest_sha, b3, framed)?
+        let _ = broker_remote_run_touch(h, run, home_now_ms())
         return true
     }
     if need.1 == home_KIND_INPUT {
@@ -3406,6 +3408,7 @@ priv fn home_remote_send_need(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             let fetched = home_bundle_chunk_bytes(bundle, manifest, idx)?
             let (data, sha, b3) = fetched
             home_send_leaf_acked(h, conn, stream, mut ww, mut rw, epoch, run, offer, home_KIND_INPUT, idx, request_seq, data.view_of(), sha, b3, framed)?
+            let _ = broker_remote_run_touch(h, run, home_now_ms())
             k = k + 1u64
         }
         return descriptor_sent
@@ -3447,15 +3450,25 @@ priv fn home_drive_remote_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                 if stop_is_set(stop) {
                     fail home_ferr(.Cancelled, "home is stopping")
                 }
+                if broker_remote_run_cancelled(h, op.id) {
+                    fail home_ferr(.Cancelled, "remote run was cancelled during extension fetch")
+                }
                 if home_conn_closed(conn) {
                     fail home_ferr(.Closed, "worker closed during extension fetch")
                 }
-                if home_now_ms() > deadline {
+                let ext_now = home_now_ms()
+                if ext_now > deadline {
                     fail home_ferr(.Timeout, "extension fetch timed out")
                 }
+                // Worker extension download runs synchronously with its own per-read idle
+                // timeout; keep the IPC waiter alive while Home supervises this fetch.
+                let _ = broker_remote_run_touch(h, op.id, ext_now)
                 let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
                     continue
                 }
+                let rx_now = home_now_ms()
+                deadline = rx_now + home_EXT_FETCH_TIMEOUT_MS
+                let _ = broker_remote_run_touch(h, op.id, rx_now)
                 let tag = frame.tag
                 if tag == home_TAG_PING {
                     let c = BinCur.new()
@@ -3555,8 +3568,8 @@ priv fn home_drive_remote_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
     let peer_bytes_reported = false
     let descriptor_sent = false
     let remote_sent: u64 = 0u64
-    let deadline = home_now_ms() + 3600000u64
     let last_rx = home_now_ms()
+    let _ = broker_remote_run_touch(h, op.id, last_rx)
     let next_beat = last_rx + HEARTBEAT_MS
     let ping_nonce = 1u64
     loop {
@@ -3564,6 +3577,10 @@ priv fn home_drive_remote_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             home_send_release(stream, mut ww, op.offer)?
             let _ = broker_remote_run_cancel(h, op.id)
             return 0u8
+        }
+        if broker_remote_run_cancelled(h, op.id) {
+            home_send_release(stream, mut ww, op.offer)?
+            return 2u8
         }
         let now = home_now_ms()
         if home_conn_closed(conn) {
@@ -3578,13 +3595,11 @@ priv fn home_drive_remote_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         if now.saturating_sub(last_rx) > home_REMOTE_LIVENESS_MS {
             fail home_ferr(.Timeout, "worker heartbeat missed during remote run")
         }
-        if now > deadline {
-            fail home_ferr(.Timeout, "remote run timed out")
-        }
         let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else {
             continue
         }
         last_rx = home_now_ms()
+        let _ = broker_remote_run_touch(h, op.id, last_rx)
         let tag = frame.tag
         if tag == home_TAG_PING {
             home_remote_reply_ping(stream, mut ww, frame)?
@@ -3599,6 +3614,7 @@ priv fn home_drive_remote_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             let ninfo = home_parse_need(frame.body)?
             descriptor_sent = home_remote_send_need(h, conn, stream, mut ww, mut rw, epoch, op.id, op.offer, frame.seq, frame, manifest, desc.view_of(), desc_sha, bundle.view_of(), true, descriptor_sent, framed)?
             last_rx = home_now_ms()
+            let _ = broker_remote_run_touch(h, op.id, last_rx)
             if ninfo.1 == home_KIND_INPUT {
                 let nk: u64 = 0u64
                 while nk < ninfo.2.len() {
@@ -3655,6 +3671,7 @@ priv fn home_drive_remote_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             let seq_t = home_send_receive(stream, mut ww, done_offer, 0u32, home_KIND_TABLE, home_single_index(0u32))?
             let table = home_recv_table_leaf(conn, epoch, op.id, op.offer, done_offer, 0u32, table_root, framed)?
             home_send_data_ack(stream, mut ww, home_credit_id(seq_t, 0u32, true), table_root)?
+            let _ = broker_remote_run_touch(h, op.id, home_now_ms())
             let rm = man_manifest_decode(table)?
             if rm.ocio is .Some(_) || rm.len != done_len || !hash32_eq(rm.sha256, done_sha) {
                 fail home_ferr(.Protocol, "wrong remote result table")
@@ -3662,11 +3679,21 @@ priv fn home_drive_remote_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             let result = Vec.with_capacity<u8>(if done_len < 1048576u64 { done_len } else { 1048576u64 })
             let i: u64 = 0u64
             while i < rm.chunks.len() {
+                if stop_is_set(stop) {
+                    home_send_release(stream, mut ww, op.offer)?
+                    let _ = broker_remote_run_cancel(h, op.id)
+                    return 0u8
+                }
+                if broker_remote_run_cancelled(h, op.id) {
+                    home_send_release(stream, mut ww, op.offer)?
+                    return 2u8
+                }
                 let idx = i.to_u32()
                 let ch = rm.chunks[i]
                 let seq_c = home_send_receive(stream, mut ww, done_offer, 0u32, home_KIND_OUTPUT, home_single_index(idx))?
                 let data = home_recv_bulk_leaf(conn, epoch, op.id, op.offer, true, done_offer, true, 0u32, home_KIND_OUTPUT, idx, ch.sha256, ch.blake3, ch.len, framed)?
                 home_send_data_ack(stream, mut ww, home_credit_id(seq_c, idx, true), ch.sha256)?
+                let _ = broker_remote_run_touch(h, op.id, home_now_ms())
                 if !man_chunk_check(ch, data.view_of()) {
                     fail home_ferr(.Corrupt, "remote result chunk failed its manifest check")
                 }
@@ -3706,8 +3733,8 @@ priv fn home_drive_pull_scene(h: view std.sync.Shared<std.sync.Mutex<BrokerState
     home_send_pull_scene(stream, mut ww, op.id, op.offer, manifest_sha, op.manifest_len)?
     let descriptor_sent = false
     let prepared = false
-    let deadline = home_now_ms() + 1800000u64
     let last_rx = home_now_ms()
+    let _ = broker_remote_run_touch(h, op.id, last_rx)
     let next_beat = last_rx + HEARTBEAT_MS
     let ping_nonce = 1u64
     while !prepared {
@@ -3715,6 +3742,10 @@ priv fn home_drive_pull_scene(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             home_send_release(stream, mut ww, op.offer)?
             let _ = broker_remote_run_cancel(h, op.id)
             return 0u8
+        }
+        if broker_remote_run_cancelled(h, op.id) {
+            home_send_release(stream, mut ww, op.offer)?
+            return 2u8
         }
         let now = home_now_ms()
         if home_conn_closed(conn) {
@@ -3729,9 +3760,9 @@ priv fn home_drive_pull_scene(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         if now.saturating_sub(last_rx) > home_REMOTE_LIVENESS_MS {
             fail home_ferr(.Timeout, "worker heartbeat missed during pull scene")
         }
-        if now > deadline { fail home_ferr(.Timeout, "pull scene timed out") }
         let Some(frame) = home_poll_frame(stream, mut rw, 250i64)? else { continue }
         last_rx = home_now_ms()
+        let _ = broker_remote_run_touch(h, op.id, last_rx)
         let tag = frame.tag
         if tag == home_TAG_PING { home_remote_reply_ping(stream, mut ww, frame)?; continue }
         if tag == home_TAG_PONG || tag == home_TAG_PROGRESS || tag == home_TAG_CACHE || tag == home_TAG_LOCALITY {
@@ -3740,6 +3771,8 @@ priv fn home_drive_pull_scene(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         }
         if tag == home_TAG_NEED {
             descriptor_sent = home_remote_send_need(h, conn, stream, mut ww, mut rw, epoch, op.id, op.offer, frame.seq, frame, manifest, descriptor.view_of(), manifest_sha, Vec.new<u8>(), false, descriptor_sent, framed)?
+            last_rx = home_now_ms()
+            let _ = broker_remote_run_touch(h, op.id, last_rx)
             continue
         }
         if tag == home_TAG_PREPARED {
@@ -3777,6 +3810,10 @@ priv fn home_drive_pull_scene(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             let _ = broker_remote_run_cancel(h, op.id)
             return 0u8
         }
+        if broker_remote_run_cancelled(h, op.id) {
+            home_send_release(stream, mut ww, op.offer)?
+            return 2u8
+        }
         if home_conn_closed(conn) {
             fail home_ferr(.Closed, "worker connection closed while pulling scene")
         }
@@ -3794,6 +3831,7 @@ priv fn home_drive_pull_scene(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             let ch = manifest.chunks[idx.to_u64()]
             let data = home_recv_bulk_leaf(conn, epoch, op.id, op.offer, true, op.offer, true, 0u32, home_KIND_OUTPUT, idx, ch.sha256, ch.blake3, ch.len, framed)?
             home_send_data_ack(stream, mut ww, home_credit_id(seq_c, idx, true), ch.sha256)?
+            let _ = broker_remote_run_touch(h, op.id, home_now_ms())
             if !man_chunk_check(ch, data.view_of()) {
                 fail home_ferr(.Corrupt, "pinned scene chunk failed its manifest check")
             }

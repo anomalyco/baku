@@ -2013,7 +2013,9 @@ priv fn ipc_mark_publication(h: view std.sync.Shared<std.sync.Mutex<BrokerState>
     } }
 }
 
-priv fn ipc_stage_scene_file(s: view IpcStream, stage_dir: str, len: u64,
+priv fn ipc_stage_scene_file(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    upload_id: Id16, permit: Option<BrokerPermit>,
+    s: view IpcStream, stage_dir: str, len: u64,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> str
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
     let name_hex = try { rand_hex(8u64)? } catch { CodecError { message, .. } => fail farm_err_at(.Io, message, "name staged scene file", "Check the random source and retry.") }
@@ -2030,6 +2032,7 @@ priv fn ipc_stage_scene_file(s: view IpcStream, stage_dir: str, len: u64,
         ipc_unlink_path(path)
     }
     let left = len
+    let last_touch = fos_now_ms()
     while left > 0u64 {
         let want = if left < ipc_STREAM_CHUNK { left } else { ipc_STREAM_CHUNK }
         let buf = Vec.filled<u8>(want, 0u8)
@@ -2051,12 +2054,18 @@ priv fn ipc_stage_scene_file(s: view IpcStream, stage_dir: str, len: u64,
             off = off + put
         }
         left = left - got
+        let now = fos_now_ms()
+        if now.saturating_sub(last_touch) >= ipc_HEARTBEAT_MS {
+            broker_touch_upload(h, upload_id, permit.clone(), now)
+            last_touch = now
+        }
     }
     let src = FarmOs.fsync(fd, 0i32)
     if src != 0i32 {
         let e = FosError.from_rc("flush staged scene file", src)
         fail ipc_farm_err_io("flush staged scene file", e)
     }
+    broker_touch_upload(h, upload_id, permit, fos_now_ms())
     let _ = FarmOs.fd_close(fd)
     path
 }
@@ -2655,7 +2664,7 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     }
     let .Some(made) = made_opt else { return }
     let _ = made
-    let path_opt: Option<str> = try { Option.Some(ipc_stage_scene_file(s, stage_dir, req.scene_len, stop)?) } catch {
+    let path_opt: Option<str> = try { Option.Some(ipc_stage_scene_file(h, upload_id, permit.clone(), s, stage_dir, req.scene_len, stop)?) } catch {
         FarmError { kind, message, where_at, fix } => {
             ipc_log("scene upload failed: ${message} (${where_at})")
             broker_release_upload(h)
@@ -3007,7 +3016,7 @@ pub fn ipc_cloud_forward_prepare(runtime_root: str, sel: CloudSelection) -> str
     let _ = made
     let payload = cb_selection_encode(sel)
     let out = Vec.with_capacity<u8>(8u64 + payload.len())
-    out.push_u64_le(fos_now_ms() + 120000u64)
+    out.push_u64_le(fos_now_ms().saturating_add(bcloud_PERMIT_SECONDS.saturating_mul(1000u64)))
     out.push_bytes(payload)
     let dirfd = FarmOs.open_dir_anchored(std.bytes.of_str(dir), 0i32, 0u32)
     if dirfd < 0i32 {

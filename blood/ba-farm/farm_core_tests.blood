@@ -1902,3 +1902,255 @@ test "broker disk-backed bundle, sample_bytes, cross-device offer rewrite, ext e
         assert (doc2.as_u64(doc2.obj_get(w2, "rtt_baseline_us") ?? 0u32) ?? 0u64) == 18000u64
     }
 }
+
+test "remote op liveness, progress renewal and cloud permit touch have no wall-clock cap" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let now_s = ftest_now_s()
+        let base = "${td.path()}/home"
+        let state_dir = "${td.path()}/state"
+        let runtime_dir = "${td.path()}/runtime"
+        let config_file = "${td.path()}/config/config.json"
+        let runs_dir = "${td.path()}/runs"
+        std.sys.Fs.make_dir_all(runs_dir.clone())?
+        let names = trust_names_new(state_dir.clone(), runtime_dir.clone(), base.clone(), config_file.clone())
+        let paths = TrustPaths {
+            runtime_root: runtime_dir,
+            state_parent: state_dir.clone(),
+            farm_state_dir: "${state_dir}/farm",
+            trust_base: base.clone(),
+            config_file: config_file,
+            trust_dir: base.clone(),
+            names_dir: trust_names_dir(names),
+            names_scope: trust_names_scope(names),
+        }
+        let trust = trust_open(base, .Home, paths)?
+        let home_id = trust_id(trust)
+        let worker_id = ftest_seed32(0x61u8)
+        let grant = ftest_id16(0x62u8)
+        let tick = trust_host(mut trust, worker_id, grant, ftest_addr_for(home_id), .None, now_s + 300u64)?
+        let .Some(ticket) = tick else { assert false; return }
+        trust_redeem(mut trust, worker_id, ticket.id, ticket.token)?
+
+        let abi = ftest_seed32(0x63u8)
+        let prof = ftest_seed32(0x64u8)
+        let cohorts = Vec.new<Cohort>()
+        cohorts.push(Cohort { abi: abi, profile: prof, device: .Cpu })
+        let h = broker_new(trust, names, runs_dir, cohorts)?
+        defer broker_release(move h)
+
+        let owner = Owner { peer: worker_id, epoch: 1u64 }
+        h.with_mutex { mut st =>
+            st.peers.push(BrokerPeer {
+                id: worker_id,
+                owner: owner,
+                device: .Cpu,
+                profile: prof,
+                abi: abi,
+                state: .Idle,
+                hostname: "bake-node".clone(),
+                label: "cpu".clone(),
+                last_seen_ms: 1000u64,
+                grace_until_ms: .None,
+                target: "linux-x64".clone(),
+                has_blood: true,
+                extensions: Vec.new<InstalledExt>(),
+                swarm_addr: .None,
+                swarm_metered: true,
+            })
+        }
+
+        let rspec = RemoteRunSpec {
+            session_id: "bake".clone(),
+            keep_session: false,
+            reset: false,
+            entry_mode: .Code,
+            entry: "fn main() {}".clone(),
+            rel_cwd: "".clone(),
+            inputs: Vec.new<str>(),
+            args: Vec.new<(str, str)>(),
+            denoise: false,
+            include_qa: false,
+            bake_actors: false,
+            frames: Vec.new<i32>(),
+            width: .None,
+            height: .None,
+            samples: .None,
+            file_format: .None,
+            film_transparent: .None,
+            engine: .None,
+            preferred_seeder: .None,
+            require_preferred_seeder: false,
+            provider: "".clone(),
+            preset: "".clone(),
+            volume_id: "".clone(),
+            extensions: ExtSpec.empty(),
+        }
+        let spec_bytes = wire_remote_spec_encode(rspec)?
+        let msha = ftest_seed32(0x65u8)
+
+        // 1. Live heartbeating remote op survives 2 hours (past old 30m and 60m caps).
+        let t0: u64 = 1000u64
+        let started = broker_remote_run_start(h, "bake".clone(), .Some(grant), .None, .None, spec_bytes.clone(), "${td.path()}/b.brrb", msha, 64u64, 128u64, t0)?
+        assert started.ok
+        let op_id = started.op_id
+        assert !broker_remote_run_cancelled(h, op_id)
+        let .Some(unclaimed) = broker_remote_op_get(h, op_id) else { assert false; return }
+        assert !broker_remote_op_stale(unclaimed.clone(), t0 + home_REMOTE_LIVENESS_MS, home_REMOTE_LIVENESS_MS)
+        assert broker_remote_op_stale(unclaimed, t0 + home_REMOTE_LIVENESS_MS + 1u64, home_REMOTE_LIVENESS_MS)
+
+        let .Some(claimed) = broker_remote_run_claim(h, worker_id, owner, t0 + 5000u64) else { assert false; return }
+        assert claimed.state == 1u8 && claimed.last_activity_ms == t0 + 5000u64
+        let t = t0 + 5000u64
+        while t < t0 + 7200000u64 {
+            t = t + 30000u64
+            let .Some(before) = broker_remote_op_get(h, op_id) else { assert false; return }
+            assert !broker_remote_op_stale(before, t, home_REMOTE_LIVENESS_MS)
+            assert broker_remote_run_touch(h, op_id, t)
+        }
+        let .Some(alive) = broker_remote_op_get(h, op_id) else { assert false; return }
+        assert alive.last_activity_ms == t
+        assert !broker_remote_op_stale(alive.clone(), t + home_REMOTE_LIVENESS_MS, home_REMOTE_LIVENESS_MS)
+        // Silent worker triggers liveness failure right after home_REMOTE_LIVENESS_MS.
+        assert broker_remote_op_stale(alive, t + home_REMOTE_LIVENESS_MS + 1u64, home_REMOTE_LIVENESS_MS)
+
+        // Cancellation is terminal and rejects further touches.
+        assert broker_remote_run_cancel(h, op_id)
+        assert broker_remote_run_cancelled(h, op_id)
+        assert !broker_remote_run_touch(h, op_id, t + 1000u64)
+        let .Some(cancelled_op) = broker_remote_op_get(h, op_id) else { assert false; return }
+        assert !broker_remote_op_stale(cancelled_op, t + 9999999u64, home_REMOTE_LIVENESS_MS)
+        let _ = broker_remote_run_take(h, op_id)
+        assert broker_remote_run_cancelled(h, op_id)
+
+        // 2. ipcb_wait_remote_op cancels promptly on client disconnect, stop, and stale worker.
+        let sock_path = "${td.path()}/w.sock"
+        let lfd = FarmOs.unix_listen(std.bytes.of_str(sock_path), FOS_MODE_PRIVATE_FILE, 4i32, 1i32)
+        assert lfd >= 0i32
+        defer { let _ = FarmOs.fd_close(lfd) }
+        let stop = stop_new()
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let cfd1 = FarmOs.unix_connect(std.bytes.of_str(sock_path), 2000i32)
+        assert cfd1 >= 0i32
+        let sfd1 = FarmOs.unix_accept(lfd, 2000i32)
+        assert sfd1 >= 0i32
+        let s1 = IpcStream { fd: sfd1, is_local: true }
+        let st_disc = broker_remote_run_start(h, "bake".clone(), .Some(grant), .None, .None, spec_bytes.clone(), "${td.path()}/b1.brrb", msha, 64u64, 128u64, fos_now_ms())?
+        assert st_disc.ok
+        let _ = FarmOs.fd_close(cfd1)
+        let disc_kind: Option<FarmErrKind> = try {
+            let _ = ipcb_wait_remote_op(h, s1, st_disc.op_id, stop)?
+            .None
+        } catch {
+            FarmError { kind, .. } => .Some(kind),
+        }
+        let _ = FarmOs.fd_close(sfd1)
+        assert disc_kind == .Some(.Closed)
+        assert broker_remote_run_cancelled(h, st_disc.op_id)
+        let _ = broker_remote_run_take(h, st_disc.op_id)
+
+        let cfd2 = FarmOs.unix_connect(std.bytes.of_str(sock_path), 2000i32)
+        assert cfd2 >= 0i32
+        let sfd2 = FarmOs.unix_accept(lfd, 2000i32)
+        assert sfd2 >= 0i32
+        let s2 = IpcStream { fd: sfd2, is_local: true }
+        let wall_ms = fos_now_ms()
+        if wall_ms > home_REMOTE_LIVENESS_MS + 5000u64 {
+            let stale_t = wall_ms - home_REMOTE_LIVENESS_MS - 5000u64
+            let st_stale = broker_remote_run_start(h, "bake".clone(), .Some(grant), .None, .None, spec_bytes.clone(), "${td.path()}/b2.brrb", msha, 64u64, 128u64, stale_t)?
+            assert st_stale.ok
+            let stale_kind: Option<FarmErrKind> = try {
+                let _ = ipcb_wait_remote_op(h, s2, st_stale.op_id, stop)?
+                .None
+            } catch {
+                FarmError { kind, .. } => .Some(kind),
+            }
+            assert stale_kind == .Some(.Timeout)
+            assert broker_remote_run_cancelled(h, st_stale.op_id)
+            let _ = broker_remote_run_take(h, st_stale.op_id)
+        }
+        let st_stop = broker_remote_run_start(h, "bake".clone(), .Some(grant), .None, .None, spec_bytes, "${td.path()}/b3.brrb", msha, 64u64, 128u64, fos_now_ms())?
+        assert st_stop.ok
+        stop_set(stop)
+        let stop_kind: Option<FarmErrKind> = try {
+            let _ = ipcb_wait_remote_op(h, s2, st_stop.op_id, stop)?
+            .None
+        } catch {
+            FarmError { kind, .. } => .Some(kind),
+        }
+        let _ = FarmOs.fd_close(cfd2)
+        let _ = FarmOs.fd_close(sfd2)
+        assert stop_kind == .Some(.Cancelled)
+        assert broker_remote_run_cancelled(h, st_stop.op_id)
+        let _ = broker_remote_run_take(h, st_stop.op_id)
+
+        // 3. Scheduler progress renewal keeps a heavy single-frame render alive past 2x PROGRESS_DEADLINE_MS.
+        let one = Vec.new<i32>()
+        one.push(1i32)
+        let sched = sched_new(one, 1u32)?
+        let .Some(lease) = sched_pull(mut sched, owner, 1u32, 1000u64) else { assert false; return }
+        let st_ms: u64 = 1000u64
+        while st_ms < 1000u64 + PROGRESS_DEADLINE_MS * 2u64 + 60000u64 {
+            st_ms = st_ms + HEARTBEAT_MS
+            assert sched_note_progress(mut sched, owner, lease.attempt, st_ms)
+            assert sched_current(sched, owner, lease.attempt, 0u32, st_ms)
+        }
+        // Without further progress, heartbeat-only renewal stops at PROGRESS_DEADLINE_MS.
+        let freeze_ms = st_ms
+        while st_ms + HEARTBEAT_MS < freeze_ms + PROGRESS_DEADLINE_MS {
+            st_ms = st_ms + HEARTBEAT_MS
+            assert sched_renew(mut sched, owner, lease.attempt, st_ms)
+        }
+        assert !sched_renew(mut sched, owner, lease.attempt, freeze_ms + PROGRESS_DEADLINE_MS)
+
+        // 4. Cloud permits inherit bcloud_PERMIT_SECONDS, have no 16-permit cap, extend on active upload,
+        //    and preserve single-use, expiry, and revocation safety.
+        assert cb_FORWARD_TTL == bcloud_PERMIT_SECONDS
+        assert cb_FORWARD_TTL >= 3600u64
+        let pool = bcloud_pool_new()
+        let inv = ftest_id16(0x71u8)
+        let doc = ftest_id16(0x72u8)
+        let scope = ftest_seed32(0x73u8)
+        let _ = bcloud_pool_register_invite(mut pool, inv, "bake".clone(), doc, now_s, 0u64, 1000u64)
+        assert bcloud_pool_bind(mut pool, inv, worker_id, 1000u64)
+        let mpeers = Vec.new<(Hash32, Id16)>()
+        mpeers.push((worker_id, inv))
+        let members = BCloudMembers { document: doc, peers: mpeers }
+        let minted = Vec.new<BCloudPermit>()
+        let mi: u64 = 0u64
+        while mi < 20u64 {
+            let .Some(pm) = bcloud_pool_permit(mut pool, doc, members.clone(), true, cb_FORWARD_TTL, scope, 1000u64) else { assert false; return }
+            minted.push(pm)
+            mi = mi + 1u64
+        }
+        assert pool.permits.len() == 20u64
+        let k0 = bcloud_permit_key(minted[0u64].id)
+        let k1 = bcloud_permit_key(minted[1u64].id)
+        let k2 = bcloud_permit_key(minted[2u64].id)
+        // Touch k0 across 2 hours while k1 sits idle and expires.
+        let pt: u64 = 1000u64
+        while pt < 7201000u64 {
+            pt = pt + 600000u64
+            assert bcloud_pool_touch_permit(mut pool, k0, pt)
+        }
+        assert bcloud_pool_live_permit(pool, k0, pt) is .Some
+        assert bcloud_pool_live_permit(pool, k1, pt) is .None
+        assert !bcloud_pool_touch_permit(mut pool, k1, pt)
+        // Single-use redeem consumes k0 permanently.
+        assert bcloud_pool_redeem(mut pool, k0, scope, true, pt)
+        assert !bcloud_pool_redeem(mut pool, k0, scope, true, pt)
+        assert !bcloud_pool_touch_permit(mut pool, k0, pt)
+        // Minting a fresh permit prunes all expired permits, leaving only the new one.
+        let .Some(fresh) = bcloud_pool_permit(mut pool, doc, members, true, cb_FORWARD_TTL, scope, pt) else { assert false; return }
+        assert pool.permits.len() == 1u64
+        let kf = bcloud_permit_key(fresh.id)
+        assert bcloud_pool_live_permit(pool, k2, pt) is .None
+        // Revoking the grant immediately kills the live permit so touch/redeem both fail.
+        assert bcloud_pool_revoke(mut pool, inv, pt)
+        assert !bcloud_pool_touch_permit(mut pool, kf, pt)
+        assert bcloud_pool_live_permit(pool, kf, pt) is .None
+        assert !bcloud_pool_redeem(mut pool, kf, scope, true, pt)
+    }
+}

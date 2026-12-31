@@ -44,7 +44,7 @@ pub const cb_PHASE_FINISHING: u8 = 5u8
 pub const cb_IO_CHUNK: u64 = 65536u64
 pub const cb_PULL_CHUNK: u64 = 262144u64
 pub const cb_MAX_SCENE: u64 = MAX_SCENE_BYTES
-pub const cb_FORWARD_TTL: u64 = 120u64
+pub const cb_FORWARD_TTL: u64 = bcloud_PERMIT_SECONDS
 
 pub struct CBProviderCatalog { pub home_id: Hash32, pub providers: Vec<CBProviderSummary> }
 pub struct CBProviderSummary { pub name: str, pub ready: bool, pub image: str,
