@@ -1635,7 +1635,6 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 "#;
 
 #[test]
-#[ignore = "known-bug: crates/ba-ffi/src/engine/object_ops.rs:192 — Obj.move_by documented as world-space translation (bindings/blood/objects.blood:581) adds delta to local location instead"]
 fn t06d_s01_move_by_world_space_contract() {
     let prop = "P-BB-06D-S01-8";
     let sb = Sandbox::new("t06-s01-8").expect("sandbox");
@@ -1705,7 +1704,6 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 "#;
 
 #[test]
-#[ignore = "known-bug: crates/ba-core/src/dom/inspect.rs:1082 — scene.inspect detail row only inserts documented matrix_world for CAMERA, omitting it for parented mesh objects"]
 fn t06d_s01_scene_inspect_parented_mesh_matrix_world() {
     let prop = "P-BB-06D-S01-9";
     let sb = Sandbox::new("t06-s01-9").expect("sandbox");

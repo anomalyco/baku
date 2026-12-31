@@ -327,6 +327,83 @@ struct Context<'a> {
     visiting: HashSet<String>,
     imported: HashMap<(String, String), u64>,
 }
+fn stored_parent_dir(path: &str) -> &str {
+    match path.rfind('/') {
+        None => "",
+        Some(0) => "/",
+        Some(2) if path.starts_with("//") => "//",
+        Some(i) => &path[..i],
+    }
+}
+
+fn lexical_file_relative(from_file: &str, to_file: &str) -> Option<String> {
+    let from = crate::linked::normalize_library_path(from_file);
+    let to = crate::linked::normalize_library_path(to_file);
+    if from.starts_with("//") || to.starts_with("//") {
+        return None;
+    }
+    let absolute = |path: &str| path.starts_with('/') || path.as_bytes().get(1) == Some(&b':');
+    if !absolute(from.as_str()) || !absolute(to.as_str()) {
+        return None;
+    }
+    let from_dir = stored_parent_dir(&from);
+    let from_parts: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to_parts: Vec<&str> = to.split('/').filter(|s| !s.is_empty()).collect();
+    if from_parts.first() != to_parts.first() {
+        return None;
+    }
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut parts: Vec<&str> = vec![".."; from_parts.len().saturating_sub(common)];
+    parts.extend(to_parts.iter().skip(common).copied());
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn nested_library_storage_path(
+    current_stored: &str,
+    current_source: &str,
+    raw_lib: &str,
+    resolved: &str,
+) -> String {
+    if !current_stored.starts_with("//") {
+        return resolved.to_owned();
+    }
+    let rel = if let Some(rest) = raw_lib.strip_prefix("//") {
+        rest.to_owned()
+    } else if raw_lib.is_empty()
+        || raw_lib.starts_with('/')
+        || raw_lib.starts_with('\\')
+        || raw_lib.as_bytes().get(1) == Some(&b':')
+    {
+        match lexical_file_relative(current_source, resolved) {
+            Some(rel) => rel,
+            None => return resolved.to_owned(),
+        }
+    } else {
+        raw_lib.to_owned()
+    };
+    let base = stored_parent_dir(current_stored);
+    let base = base.strip_prefix("//").unwrap_or(base);
+    let base = if base == "/" || base == "." { "" } else { base };
+    let joined = if base.is_empty() {
+        rel
+    } else {
+        format!("{base}/{rel}")
+    };
+    let normalized = crate::linked::normalize_library_path(&format!("//{joined}"));
+    if normalized == "//" {
+        "//".to_owned()
+    } else {
+        normalized
+    }
+}
+
 impl Context<'_> {
     fn import(
         &mut self,
@@ -355,7 +432,30 @@ impl Context<'_> {
             .map(|old| plan.id(*old))
             .collect::<Result<Vec<_>>>()?;
         plan.collect(&roots)?;
+        let is_override_data = |i: usize| -> bool {
+            let block = &source.blocks()[i];
+            block.code == *b"DATA"
+                && block.sdna != 0
+                && source
+                    .dna()
+                    .structure(block.sdna)
+                    .is_some_and(|structure| structure.name == "IDOverrideLibrary")
+        };
+        let mut live_referenced: HashSet<usize> = plan.roots.clone();
+        for (&i, relocs) in &plan.reloc {
+            if is_override_data(i) {
+                continue;
+            }
+            for &(_, dest) in relocs {
+                if let Some(dep) = dest
+                    && plan.owners.contains_key(&dep)
+                {
+                    live_referenced.insert(dep);
+                }
+            }
+        }
         let mut linked = HashMap::new();
+        let mut nested_raw: HashMap<String, String> = HashMap::new();
         let mut external = std::collections::BTreeMap::<String, Vec<(usize, String)>>::new();
         let libraries: HashMap<_, _> = source.libraries().map(|l| (l.old, l.path)).collect();
         for &i in plan.owners.keys() {
@@ -367,6 +467,9 @@ impl Context<'_> {
                     .get(&lib)
                     .ok_or(Error::Invalid("missing library for linked ID"))?;
                 let resolved = crate::linked::resolve_library_path(Some(source_path), lib_path);
+                nested_raw
+                    .entry(resolved.clone())
+                    .or_insert_with(|| lib_path.to_owned());
                 external
                     .entry(resolved)
                     .or_default()
@@ -405,13 +508,17 @@ impl Context<'_> {
                         .ok_or(Error::Invalid("missing nested library dependency"))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let raw_lib = nested_raw
+                .get(&resolved)
+                .map_or(resolved.as_str(), String::as_str);
+            let nested_stored = nested_library_storage_path(path, source_path, raw_lib, &resolved);
             if mode == Mode::Override {
                 let mut ov_missing = Vec::new();
                 let mut ov_targets = Vec::new();
                 let mut lk_missing = Vec::new();
                 let mut lk_targets = Vec::new();
                 for ((i, name), target) in missing.into_iter().zip(targets) {
-                    if matches!(&name[..2], "OB" | "GR") {
+                    if matches!(&name[..2], "OB" | "GR") && live_referenced.contains(&i) {
                         ov_missing.push((i, name));
                         ov_targets.push(target);
                     } else {
@@ -424,7 +531,7 @@ impl Context<'_> {
                         out,
                         &nested,
                         &resolved,
-                        &resolved,
+                        &nested_stored,
                         &ov_targets,
                         Mode::Override,
                     )?;
@@ -434,8 +541,14 @@ impl Context<'_> {
                     }
                 }
                 if !lk_targets.is_empty() {
-                    let assigned =
-                        self.import(out, &nested, &resolved, &resolved, &lk_targets, Mode::Link)?;
+                    let assigned = self.import(
+                        out,
+                        &nested,
+                        &resolved,
+                        &nested_stored,
+                        &lk_targets,
+                        Mode::Link,
+                    )?;
                     for ((i, name), address) in lk_missing.into_iter().zip(assigned) {
                         self.imported.insert((resolved.clone(), name), address);
                         linked.insert(i, address);
@@ -447,8 +560,14 @@ impl Context<'_> {
                 } else {
                     Mode::Link
                 };
-                let assigned =
-                    self.import(out, &nested, &resolved, &resolved, &targets, nested_mode)?;
+                let assigned = self.import(
+                    out,
+                    &nested,
+                    &resolved,
+                    &nested_stored,
+                    &targets,
+                    nested_mode,
+                )?;
                 for ((i, name), address) in missing.into_iter().zip(assigned) {
                     self.imported.insert((resolved.clone(), name), address);
                     linked.insert(i, address);
@@ -508,7 +627,22 @@ impl Context<'_> {
         };
         let mapped = if mode == Mode::Override {
             let (linked_map, linked_copied) = plan.allocate(out, linked)?;
-            let (local_map, local_copied) = plan.allocate(out, external_ids)?;
+            let mut overrides: HashSet<usize> = HashSet::new();
+            let mut local_seed = external_ids;
+            for &owner in plan.owners.keys() {
+                let source_local =
+                    id_value(source, &source.blocks()[owner]).is_some_and(|id| id.ptr("lib") == 0);
+                if source_local && plan.needs_local_override(owner) {
+                    overrides.insert(owner);
+                    continue;
+                }
+                for d in plan.group(owner) {
+                    if let Some(&addr) = linked_map.get(&d) {
+                        local_seed.insert(d, addr);
+                    }
+                }
+            }
+            let (local_map, local_copied) = plan.allocate_selected(out, &linked_map, &overrides)?;
             plan.emit(out, 0, &local_map, &local_copied, Some(&linked_map))?;
             plan.emit(out, library, &linked_map, &linked_copied, None)?;
             local_map
@@ -555,6 +689,9 @@ impl<'a> Output<'a> {
         }
         let mut linked_ids = HashMap::new();
         for linked in file.linked_ids() {
+            if file.get(linked.old).is_some_and(|value| value.ty() == "ID") {
+                continue;
+            }
             linked_ids
                 .entry((linked.library, linked.code, linked.name))
                 .or_insert(linked.old);
@@ -715,6 +852,7 @@ struct Plan<'a> {
     ids: HashMap<u64, usize>,
     data: HashMap<(usize, u64), usize>,
     owners: std::collections::BTreeMap<usize, usize>,
+    roots: HashSet<usize>,
     // Source block -> [(byte offset, destination block or null)].
     reloc: HashMap<usize, Vec<(usize, Option<usize>)>>,
     layouts: HashMap<usize, Vec<Pointer>>,
@@ -742,6 +880,7 @@ impl<'a> Plan<'a> {
             ids,
             data,
             owners: Default::default(),
+            roots: HashSet::new(),
             reloc: HashMap::new(),
             layouts: HashMap::new(),
         }
@@ -772,6 +911,24 @@ impl<'a> Plan<'a> {
             .count();
         owner..owner + 1 + count
     }
+    fn is_override_owner(&self, owner: usize) -> bool {
+        let block = &self.file.blocks()[owner];
+        match (block.code[0], block.code[1]) {
+            (b'O', b'B')
+            | (b'G', b'R')
+            | (b'K', b'E')
+            | (b'A', b'C')
+            | (b'C', b'A')
+            | (b'L', b'A') => true,
+            (b'M', b'E') => {
+                Value::new(self.file, block, 0).is_some_and(|value| value.ptr("key") != 0)
+            }
+            _ => false,
+        }
+    }
+    fn needs_local_override(&self, owner: usize) -> bool {
+        self.roots.contains(&owner) || self.is_override_owner(owner)
+    }
     fn resolve(&self, owner: usize, addr: u64, global: bool) -> Option<usize> {
         let local = self.data.get(&(owner, addr));
         let global_id = self.ids.get(&addr);
@@ -786,6 +943,7 @@ impl<'a> Plan<'a> {
         let file = self.file;
         let h = file.header();
         let root_set: HashSet<usize> = roots.iter().copied().collect();
+        self.roots = root_set.clone();
         let mut queue: VecDeque<_> = roots
             .iter()
             .map(|&i| {
@@ -907,6 +1065,25 @@ impl<'a> Plan<'a> {
         }
         Ok((map, copied))
     }
+    fn allocate_selected(
+        &self,
+        out: &mut Output<'_>,
+        base: &HashMap<usize, u64>,
+        selected: &HashSet<usize>,
+    ) -> Result<(HashMap<usize, u64>, CopyList)> {
+        let mut map = base.clone();
+        let mut copied = Vec::new();
+        for (&owner, &root) in &self.owners {
+            if !selected.contains(&owner) {
+                continue;
+            }
+            copied.push((owner, root));
+            for i in self.group(owner) {
+                map.insert(i, out.alloc()?);
+            }
+        }
+        Ok((map, copied))
+    }
     fn emit(
         &self,
         out: &mut Output<'_>,
@@ -919,6 +1096,7 @@ impl<'a> Plan<'a> {
         let dna = out.file.dna();
         let mut checked = HashSet::new();
         let mut override_addrs = HashMap::new();
+        let mut skip_layouts = HashMap::new();
         if overrides.is_some() {
             for &(owner, _) in copied {
                 override_addrs.insert(owner, out.alloc()?);
@@ -926,7 +1104,11 @@ impl<'a> Plan<'a> {
         }
         for &(owner, root) in copied {
             let override_addr = override_addrs.get(&owner).copied().unwrap_or(0);
+            let skipped = override_payload_subgraph(self.file, owner, &mut skip_layouts);
             for i in self.group(owner) {
+                if skipped.contains(&i) {
+                    continue;
+                }
                 let b = &self.file.blocks()[i];
                 let mut payload = self.file.payload(b).to_vec();
                 let sdna = if b.sdna == 0 {
@@ -1261,6 +1443,121 @@ fn collect_data_subgraph(
     order
 }
 
+const OB_INLINE_FIELDS: &[&str] = &[
+    "loc",
+    "dloc",
+    "rot",
+    "drot",
+    "quat",
+    "dquat",
+    "rotAxis",
+    "rotAngle",
+    "drotAxis",
+    "drotAngle",
+    "rotmode",
+    "scale",
+    "size",
+    "dscale",
+    "obmat",
+    "parentinv",
+    "visibility_flag",
+    "restrictflag",
+    "partype",
+    "parsubstr",
+    "col",
+    "empty_drawsize",
+    "empty_drawtype",
+    "pass_index",
+];
+
+fn nested_override_reference(
+    source: &Blend<'_>,
+    plan: &Plan<'_>,
+    src_owner: usize,
+    nested_addr_by_owner: &HashMap<usize, u64>,
+) -> Option<(usize, u64)> {
+    let ov_addr = Value::new(source, &source.blocks()[src_owner], 0)?.ptr("id.override_library");
+    if ov_addr == 0 {
+        return None;
+    }
+    let data_idx = plan
+        .group(src_owner)
+        .find(|&i| source.blocks()[i].code == *b"DATA" && source.blocks()[i].old == ov_addr)?;
+    let ref_old = Value::new(source, &source.blocks()[data_idx], 0)?.ptr("reference");
+    if ref_old == 0 {
+        return None;
+    }
+    let ref_idx = *plan.ids.get(&ref_old)?;
+    let ref_id = id_value(source, &source.blocks()[ref_idx])?;
+    if ref_id.ptr("lib") == 0 {
+        return None;
+    }
+    let target_ref_old = *nested_addr_by_owner.get(&ref_idx)?;
+    (target_ref_old != 0).then_some((ref_idx, target_ref_old))
+}
+
+fn inherit_nested_override_fields(
+    source: &Blend<'_>,
+    source_pair: (usize, usize),
+    target: &Blend<'_>,
+    emitted_payloads: &HashMap<u64, (usize, Vec<u8>)>,
+    target_by_old: &HashMap<u64, usize>,
+    target_ref_old: u64,
+    owner: (usize, &mut [u8]),
+) -> Result<()> {
+    let (source_owner_idx, source_ref_idx) = source_pair;
+    let (owner_sdna, owner_payload) = owner;
+    let owner_block = &source.blocks()[source_owner_idx];
+    let ref_block = &source.blocks()[source_ref_idx];
+    let owner_source = source.payload(owner_block);
+    let ref_source = source.payload(ref_block);
+    let (ref_sdna, ref_payload) =
+        if let Some((sdna, payload)) = emitted_payloads.get(&target_ref_old) {
+            (*sdna, payload.clone())
+        } else if let Some(&idx) = target_by_old.get(&target_ref_old) {
+            let block = &target.blocks()[idx];
+            (block.sdna, target.payload(block).to_vec())
+        } else {
+            return Ok(());
+        };
+    for &field_path in OB_INLINE_FIELDS {
+        let (Some(owner_bytes), Some(ref_bytes)) = (
+            field_slice(source.dna(), owner_block.sdna, owner_source, field_path),
+            field_slice(source.dna(), ref_block.sdna, ref_source, field_path),
+        ) else {
+            continue;
+        };
+        if owner_bytes != ref_bytes {
+            continue;
+        }
+        let Some(new_bytes) = field_slice(target.dna(), ref_sdna, &ref_payload, field_path) else {
+            continue;
+        };
+        if let Ok(dst) = field_mut(target.dna(), owner_sdna, owner_payload, field_path)
+            && dst.len() == new_bytes.len()
+        {
+            dst.copy_from_slice(new_bytes);
+        }
+    }
+    Ok(())
+}
+
+fn override_payload_subgraph(
+    file: &Blend<'_>,
+    owner: usize,
+    layouts: &mut HashMap<usize, Vec<Pointer>>,
+) -> HashSet<usize> {
+    let Some(addr) = Value::new(file, &file.blocks()[owner], 0)
+        .map(|value| value.ptr("id.override_library"))
+        .filter(|&addr| addr != 0)
+    else {
+        return HashSet::new();
+    };
+    collect_data_subgraph(file, owner, addr, layouts)
+        .into_iter()
+        .collect()
+}
+
 fn data_subgraphs_equal(
     file: &Blend<'_>,
     owner_a: usize,
@@ -1554,6 +1851,11 @@ pub fn reload_libraries(target: &Blend<'_>, doc_path: &Path) -> Result<Option<Ve
     })
 }
 
+type SourceKey = (String, String);
+type LinkedLibKey = (u64, String, String);
+type OverrideEntry = (usize, usize, String, String);
+type HierarchyKey = (u64, u64);
+
 /// Reload reachable linked libraries using a caller-supplied file loader `read`.
 /// Returning `Ok(None)` from `read` skips an unavailable library gracefully.
 pub fn reload_libraries_with(
@@ -1566,14 +1868,14 @@ pub fn reload_libraries_with(
         return Ok(None);
     }
     let doc_str = doc_path.and_then(|p| p.to_str());
-    let mut loaded_libs: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut loaded_libs: Vec<(u64, String, Vec<u8>)> = Vec::new();
     for lib in &libs {
         let resolved = crate::linked::resolve_library_path(doc_str, &lib.path);
         if resolved.is_empty() {
             continue;
         }
         if let Some(bytes) = read(&resolved)? {
-            loaded_libs.push((lib.old, bytes));
+            loaded_libs.push((lib.old, resolved, bytes));
         }
     }
     if loaded_libs.is_empty() {
@@ -1583,27 +1885,31 @@ pub fn reload_libraries_with(
     let h = target.header();
     let dna = target.dna();
 
-    let mut parsed_libs: Vec<(u64, Blend<'_>)> = Vec::new();
-    for (lib_old, bytes) in &loaded_libs {
+    let mut parsed_libs: Vec<(u64, String, Blend<'_>)> = Vec::new();
+    for (lib_old, resolved, bytes) in &loaded_libs {
         let src = Blend::parse(bytes)?;
         if src.header().pointer_size != h.pointer_size || src.header().endian != h.endian {
-            continue;
+            return Err(Error::Invalid(
+                "linked library has incompatible blend pointer layout",
+            ));
         }
-        parsed_libs.push((*lib_old, src));
+        parsed_libs.push((*lib_old, resolved.clone(), src));
     }
     if parsed_libs.is_empty() {
         return Ok(None);
     }
 
-    // Index existing linked IDs belonging to loaded libraries and local overrides referencing them.
-    let loaded_set: HashSet<u64> = parsed_libs.iter().map(|(old, _)| *old).collect();
-    let mut linked_by_lib: HashMap<u64, HashMap<(String, String), usize>> = HashMap::new();
-    let mut linked_owner_by_addr: HashMap<u64, (u64, usize)> = HashMap::new();
-    // (lib_old, hierarchy_root) -> Vec<(target_ov_idx, target_ref_idx, code, name)>
-    #[allow(clippy::type_complexity)]
-    let mut overrides_by_hierarchy: HashMap<(u64, u64), Vec<(usize, usize, String, String)>> =
-        HashMap::new();
+    let mut target_lib_by_resolved: HashMap<String, u64> = HashMap::new();
+    for lib in &libs {
+        let resolved = crate::linked::resolve_library_path(doc_str, &lib.path);
+        if !resolved.is_empty() {
+            target_lib_by_resolved.entry(resolved).or_insert(lib.old);
+        }
+    }
 
+    let mut linked_by_lib: HashMap<u64, Vec<(String, String, usize)>> = HashMap::new();
+    let mut linked_key_to_idx: HashMap<LinkedLibKey, usize> = HashMap::new();
+    let mut linked_owner_by_addr: HashMap<u64, (u64, usize)> = HashMap::new();
     for (i, b) in target.blocks().iter().enumerate() {
         if b.code == *b"DATA" {
             continue;
@@ -1612,19 +1918,23 @@ pub fn reload_libraries_with(
             continue;
         };
         let lib_ptr = id.ptr("lib");
-        if lib_ptr != 0 && loaded_set.contains(&lib_ptr) {
-            let full = id.string("name");
-            if full.len() > 2 && full.as_bytes()[..2].is_ascii() {
-                let code = full[..2].to_owned();
-                let name = full[2..].to_owned();
-                linked_by_lib
-                    .entry(lib_ptr)
-                    .or_default()
-                    .insert((code, name), i);
-                linked_owner_by_addr.insert(b.old, (lib_ptr, i));
-            }
+        if lib_ptr == 0 {
+            continue;
         }
+        let full = id.string("name");
+        if full.len() <= 2 || !full.as_bytes()[..2].is_ascii() {
+            continue;
+        }
+        let code = full[..2].to_owned();
+        let name = full[2..].to_owned();
+        linked_by_lib
+            .entry(lib_ptr)
+            .or_default()
+            .push((code.clone(), name.clone(), i));
+        linked_key_to_idx.entry((lib_ptr, code, name)).or_insert(i);
+        linked_owner_by_addr.insert(b.old, (lib_ptr, i));
     }
+    let mut overrides_by_hierarchy: HashMap<HierarchyKey, Vec<OverrideEntry>> = HashMap::new();
     for (i, b) in target.blocks().iter().enumerate() {
         if b.code == *b"DATA" {
             continue;
@@ -1662,6 +1972,26 @@ pub fn reload_libraries_with(
                 ref_full[2..].to_owned(),
             ));
     }
+    let mut override_hier_by_key: HashMap<LinkedLibKey, Vec<HierarchyKey>> = HashMap::new();
+    for (&hk, entries) in &overrides_by_hierarchy {
+        for (_, _, code, name) in entries {
+            override_hier_by_key
+                .entry((hk.0, code.clone(), name.clone()))
+                .or_default()
+                .push(hk);
+        }
+    }
+    for hks in override_hier_by_key.values_mut() {
+        hks.sort_unstable();
+        hks.dedup();
+    }
+
+    let mut target_by_old: HashMap<u64, usize> = HashMap::new();
+    for (i, b) in target.blocks().iter().enumerate() {
+        if b.code != *b"DATA" && b.old != 0 {
+            target_by_old.entry(b.old).or_insert(i);
+        }
+    }
 
     let mut used: HashSet<u64> = target.blocks().iter().map(|b| b.old).collect();
     let mut next_addr: u64 = 0x10000;
@@ -1675,9 +2005,16 @@ pub fn reload_libraries_with(
     };
 
     let mut replaced_target_owners: HashSet<usize> = HashSet::new();
+    let mut removed_target_owners: HashSet<usize> = HashSet::new();
+    let mut removed_id_addrs: HashSet<u64> = HashSet::new();
     let mut override_blocks_out: Vec<u8> = Vec::new();
     let mut linked_blocks_out: Vec<u8> = Vec::new();
     let mut target_layouts: HashMap<usize, Vec<Pointer>> = HashMap::new();
+    let mut target_block_edits: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut group_data_out: HashMap<usize, Vec<u8>> = HashMap::new();
+    // (new object target address, parent target address, hierarchy fallback anchor)
+    let mut new_object_links: Vec<(u64, u64, u64)> = Vec::new();
+    let mut emitted_payloads: HashMap<u64, (usize, Vec<u8>)> = HashMap::new();
     let mut any_reloaded = false;
 
     let emit_block = |buf: &mut Vec<u8>,
@@ -1700,54 +2037,241 @@ pub fn reload_libraries_with(
         Ok(())
     };
 
-    for (lib_old, source) in &parsed_libs {
-        let Some(existing_linked) = linked_by_lib.get(lib_old) else {
-            continue;
-        };
-        // Match existing linked IDs in `target` to fresh IDs in `source`.
-        let mut matched_roots: Vec<usize> = Vec::new();
-        for (code, name) in existing_linked.keys() {
-            let found = source
-                .blocks()
-                .iter()
-                .enumerate()
-                .find(|(_, b)| {
-                    b.code != *b"DATA"
-                        && id_value(source, b).is_some_and(|id| {
-                            id.ptr("lib") == 0
-                                && id.string("name").starts_with(code.as_str())
-                                && &id.string("name")[2..] == name.as_str()
-                        })
-                })
-                .or_else(|| {
-                    source.blocks().iter().enumerate().find(|(_, b)| {
-                        b.code != *b"DATA"
-                            && id_value(source, b).is_some_and(|id| {
-                                id.string("name").starts_with(code.as_str())
-                                    && &id.string("name")[2..] == name.as_str()
-                            })
-                    })
-                })
-                .map(|(idx, _)| idx);
-            if let Some(src_idx) = found
-                && !matched_roots.contains(&src_idx)
-            {
-                matched_roots.push(src_idx);
+    // Detect target linked IDs and local overrides whose master ID disappeared from a
+    // successfully parsed library. Missing libraries never enter `parsed_libs`; corrupt ones fail above.
+    let mut source_local_keys_by_lib: HashMap<u64, HashSet<SourceKey>> = HashMap::new();
+    for (lib_old, _, source) in &parsed_libs {
+        let mut keys = HashSet::new();
+        for b in source.blocks() {
+            if b.code == *b"DATA" {
+                continue;
+            }
+            let Some(id) = id_value(source, b) else {
+                continue;
+            };
+            if id.ptr("lib") != 0 {
+                continue;
+            }
+            let full = id.string("name");
+            if full.len() > 2 && full.as_bytes()[..2].is_ascii() {
+                keys.insert((full[..2].to_owned(), full[2..].to_owned()));
             }
         }
+        source_local_keys_by_lib.insert(*lib_old, keys);
+    }
+    for (lib_old, _, _) in &parsed_libs {
+        let Some(keys) = source_local_keys_by_lib.get(lib_old) else {
+            continue;
+        };
+        let mut stale_refs: HashSet<usize> = HashSet::new();
+        if let Some(entries) = linked_by_lib.get(lib_old) {
+            for (code, name, t_idx) in entries {
+                if !keys.contains(&(code.clone(), name.clone())) {
+                    stale_refs.insert(*t_idx);
+                }
+            }
+        }
+        for (&(l, _), entries) in &overrides_by_hierarchy {
+            if l != *lib_old {
+                continue;
+            }
+            for &(t_ov_idx, t_ref_idx, ref code, ref name) in entries {
+                if (stale_refs.contains(&t_ref_idx)
+                    || !keys.contains(&(code.clone(), name.clone())))
+                    && removed_target_owners.insert(t_ov_idx)
+                {
+                    removed_id_addrs.insert(target.blocks()[t_ov_idx].old);
+                    any_reloaded = true;
+                }
+            }
+        }
+        for &t_idx in &stale_refs {
+            if removed_target_owners.insert(t_idx) {
+                removed_id_addrs.insert(target.blocks()[t_idx].old);
+                any_reloaded = true;
+            }
+        }
+    }
+
+    let id_name_size = dna
+        .field(
+            dna.find("ID")
+                .ok_or(Error::Invalid("missing ID structure"))?,
+            "name",
+        )
+        .ok_or(Error::Invalid("missing ID name"))?
+        .size;
+    let mut local_names: HashSet<String> = target
+        .blocks()
+        .iter()
+        .filter(|b| b.code != *b"DATA")
+        .filter_map(|b| id_value(target, b))
+        .filter(|id| id.ptr("lib") == 0)
+        .map(|id| id.string("name").to_owned())
+        .collect();
+
+    for (lib_old, resolved_lib, source) in &parsed_libs {
+        let mut source_local_by_key: HashMap<SourceKey, usize> = HashMap::new();
+        let mut source_by_old: HashMap<u64, usize> = HashMap::new();
+        for (idx, b) in source.blocks().iter().enumerate() {
+            if b.code == *b"DATA" {
+                continue;
+            }
+            let Some(id) = id_value(source, b) else {
+                continue;
+            };
+            let full = id.string("name");
+            source_by_old.insert(b.old, idx);
+            if id.ptr("lib") == 0 && full.len() > 2 && full.as_bytes()[..2].is_ascii() {
+                source_local_by_key
+                    .entry((full[..2].to_owned(), full[2..].to_owned()))
+                    .or_insert(idx);
+            }
+        }
+        let mut existing_linked_keys: HashSet<SourceKey> = HashSet::new();
+        let mut matched_roots: Vec<usize> = Vec::new();
+        if let Some(entries) = linked_by_lib.get(lib_old) {
+            for (code, name, t_idx) in entries {
+                if removed_target_owners.contains(t_idx) {
+                    continue;
+                }
+                existing_linked_keys.insert((code.clone(), name.clone()));
+                if let Some(&src_idx) = source_local_by_key.get(&(code.clone(), name.clone()))
+                    && !matched_roots.contains(&src_idx)
+                {
+                    matched_roots.push(src_idx);
+                }
+            }
+        }
+
+        // Discover source-local OB descendants newly parented under an already linked
+        // object in this library.
+        let mut new_children_by_hier: HashMap<HierarchyKey, Vec<usize>> = HashMap::new();
+        let mut new_link_children: Vec<(usize, usize)> = Vec::new();
+        let mut new_roots: Vec<usize> = Vec::new();
+        for (src_idx, b) in source.blocks().iter().enumerate() {
+            if b.code != *b"OB\0\0" {
+                continue;
+            }
+            let Some(id) = id_value(source, b) else {
+                continue;
+            };
+            if id.ptr("lib") != 0 {
+                continue;
+            }
+            let full = id.string("name");
+            if full.len() <= 2 || !full.as_bytes()[..2].is_ascii() {
+                continue;
+            }
+            let key = (full[..2].to_owned(), full[2..].to_owned());
+            if key.0 != "OB" || existing_linked_keys.contains(&key) {
+                continue;
+            }
+            let mut cur = src_idx;
+            let mut seen = HashSet::new();
+            let mut ancestor = None;
+            let mut override_hier: Option<Vec<HierarchyKey>> = None;
+            while seen.insert(cur) {
+                let parent_addr = Value::new(source, &source.blocks()[cur], 0)
+                    .map(|value| value.ptr("parent"))
+                    .unwrap_or(0);
+                if parent_addr == 0 {
+                    break;
+                }
+                let Some(&parent_idx) = source_by_old.get(&parent_addr) else {
+                    break;
+                };
+                let Some(parent_id) = id_value(source, &source.blocks()[parent_idx]) else {
+                    break;
+                };
+                let prefix = parent_id.string("name");
+                if prefix.len() <= 2 || !prefix.as_bytes()[..2].is_ascii() {
+                    break;
+                }
+                let pkey = (prefix[..2].to_owned(), prefix[2..].to_owned());
+                if existing_linked_keys.contains(&pkey) {
+                    ancestor = Some(parent_idx);
+                    override_hier = override_hier_by_key
+                        .get(&(*lib_old, pkey.0.clone(), pkey.1.clone()))
+                        .cloned();
+                    break;
+                }
+                if source.blocks()[parent_idx].code != *b"OB\0\0" || parent_id.ptr("lib") != 0 {
+                    break;
+                }
+                cur = parent_idx;
+            }
+            let Some(ancestor_idx) = ancestor else {
+                continue;
+            };
+            if let Some(hks) = override_hier {
+                for hk in hks {
+                    new_children_by_hier.entry(hk).or_default().push(src_idx);
+                }
+            } else {
+                new_link_children.push((src_idx, ancestor_idx));
+            }
+            new_roots.push(src_idx);
+        }
+        new_roots.sort_unstable();
+        new_roots.dedup();
+        for children in new_children_by_hier.values_mut() {
+            children.sort_unstable();
+            children.dedup();
+        }
+        new_link_children.sort_unstable();
+        new_link_children.dedup();
+        for &root in &new_roots {
+            if !matched_roots.contains(&root) {
+                matched_roots.push(root);
+            }
+        }
+        matched_roots.sort_unstable();
+        matched_roots.dedup();
         if matched_roots.is_empty() {
             continue;
         }
+
         let mut plan = Plan::new(source);
         plan.collect(&matched_roots)?;
         let mut checked = HashSet::new();
-
-        // Build linked_map: reuse existing linked ID addresses in `target` for address stability.
-        let mut linked_map: HashMap<usize, u64> = HashMap::new();
+        let mut source_layouts: HashMap<usize, Vec<Pointer>> = HashMap::new();
+        let source_lib_paths: HashMap<u64, String> =
+            source.libraries().map(|l| (l.old, l.path)).collect();
+        let mut nested_addr_by_owner: HashMap<usize, u64> = HashMap::new();
         for &src_owner in plan.owners.keys() {
+            let Some(id) = id_value(source, &source.blocks()[src_owner]) else {
+                continue;
+            };
+            let src_lib_ptr = id.ptr("lib");
+            if src_lib_ptr == 0 {
+                continue;
+            }
+            let Some(raw) = source_lib_paths.get(&src_lib_ptr) else {
+                continue;
+            };
+            let resolved = crate::linked::resolve_library_path(Some(resolved_lib.as_str()), raw);
             let full = plan.name(src_owner)?;
             let key = (full[..2].to_owned(), full[2..].to_owned());
-            let owner_addr = if let Some(&t_idx) = existing_linked.get(&key) {
+            let addr = target_lib_by_resolved
+                .get(&resolved)
+                .and_then(|tlib| linked_key_to_idx.get(&(*tlib, key.0.clone(), key.1.clone())))
+                .filter(|&&idx| !removed_target_owners.contains(&idx))
+                .map_or(0, |&idx| target.blocks()[idx].old);
+            nested_addr_by_owner.insert(src_owner, addr);
+        }
+
+        let mut linked_map: HashMap<usize, u64> = nested_addr_by_owner.clone();
+        let mut emit_linked: Vec<usize> = Vec::new();
+        for &src_owner in plan.owners.keys() {
+            if nested_addr_by_owner.contains_key(&src_owner) {
+                continue;
+            }
+            let full = plan.name(src_owner)?;
+            let key = (full[..2].to_owned(), full[2..].to_owned());
+            let owner_addr = if let Some(&t_idx) = linked_key_to_idx.get(&(*lib_old, key.0, key.1))
+                && !removed_target_owners.contains(&t_idx)
+            {
                 replaced_target_owners.insert(t_idx);
                 target.blocks()[t_idx].old
             } else {
@@ -1757,11 +2281,18 @@ pub fn reload_libraries_with(
             for d in plan.group(src_owner).skip(1) {
                 linked_map.insert(d, alloc()?);
             }
+            emit_linked.push(src_owner);
         }
 
-        // Emit fresh linked reference blocks.
-        for &src_owner in plan.owners.keys() {
+        // Emit fresh linked reference blocks only for source-local IDs.
+        for &src_owner in &emit_linked {
+            let skipped = override_payload_subgraph(source, src_owner, &mut source_layouts);
+            let nested_ref =
+                nested_override_reference(source, &plan, src_owner, &nested_addr_by_owner);
             for i in plan.group(src_owner) {
+                if skipped.contains(&i) {
+                    continue;
+                }
                 let b = &source.blocks()[i];
                 let mut payload = source.payload(b).to_vec();
                 let sdna = if b.sdna == 0 {
@@ -1790,6 +2321,19 @@ pub fn reload_libraries_with(
                     write_text_field(dna, sdna, &mut payload, "id.name", src_name)?;
                     write_ptr_field(dna, sdna, &mut payload, "id.lib", *lib_old, h)?;
                 }
+                if i == src_owner
+                    && let Some((source_ref_idx, target_ref_old)) = nested_ref
+                {
+                    inherit_nested_override_fields(
+                        source,
+                        (src_owner, source_ref_idx),
+                        target,
+                        &emitted_payloads,
+                        &target_by_old,
+                        target_ref_old,
+                        (sdna, &mut payload),
+                    )?;
+                }
                 emit_block(
                     &mut linked_blocks_out,
                     b.code,
@@ -1798,91 +2342,152 @@ pub fn reload_libraries_with(
                     b.count,
                     &payload,
                 )?;
+                if b.code != *b"DATA" {
+                    emitted_payloads.insert(linked_map[&i], (sdna, payload));
+                }
+            }
+        }
+
+        for &(src_child, ancestor_idx) in &new_link_children {
+            let Some(&object) = linked_map.get(&src_child) else {
+                continue;
+            };
+            let parent = Value::new(source, &source.blocks()[src_child], 0)
+                .map(|value| value.ptr("parent"))
+                .and_then(|addr| plan.ids.get(&addr).copied())
+                .and_then(|pidx| linked_map.get(&pidx).copied())
+                .unwrap_or(0);
+            let fallback = linked_map.get(&ancestor_idx).copied().unwrap_or(parent);
+            if parent != 0 {
+                new_object_links.push((object, parent, fallback));
             }
         }
 
         // Resync every local override hierarchy referencing this library.
-        let mut hier_keys: Vec<(u64, u64)> = overrides_by_hierarchy
+        let mut hier_keys: Vec<HierarchyKey> = overrides_by_hierarchy
             .keys()
             .copied()
             .filter(|(l, _)| l == lib_old)
             .collect();
         hier_keys.sort_unstable();
-
-        // Index all existing local overrides for this library so cross-hierarchy references
-        // (e.g. a shared material or a separately-rooted parent from the same library) reuse
-        // their existing local override instead of being duplicated into every hierarchy.
-        let mut lib_ov_by_name: HashMap<(String, String), Vec<u64>> = HashMap::new();
+        let is_live_entry = |t_ov_idx: usize, t_ref_idx: usize| {
+            !removed_target_owners.contains(&t_ov_idx)
+                && !removed_target_owners.contains(&t_ref_idx)
+        };
+        let mut lib_ov_by_name: HashMap<SourceKey, Vec<u64>> = HashMap::new();
         for &hk in &hier_keys {
-            for &(t_ov_idx, _, ref code, ref name) in &overrides_by_hierarchy[&hk] {
+            for &(t_ov_idx, t_ref_idx, ref code, ref name) in &overrides_by_hierarchy[&hk] {
+                if !is_live_entry(t_ov_idx, t_ref_idx) {
+                    continue;
+                }
                 lib_ov_by_name
                     .entry((code.clone(), name.clone()))
                     .or_default()
                     .push(target.blocks()[t_ov_idx].old);
             }
         }
-        let mut src_owner_by_name: HashMap<(String, String), usize> = HashMap::new();
+        let mut src_local_by_name: HashMap<SourceKey, usize> = HashMap::new();
         for &src_owner in plan.owners.keys() {
+            if nested_addr_by_owner.contains_key(&src_owner) {
+                continue;
+            }
             let full = plan.name(src_owner)?;
-            src_owner_by_name.insert((full[..2].to_owned(), full[2..].to_owned()), src_owner);
+            src_local_by_name.insert((full[..2].to_owned(), full[2..].to_owned()), src_owner);
         }
 
         for hier_key in hier_keys {
             let hier_root_old = hier_key.1;
-            let entries = &overrides_by_hierarchy[&hier_key];
-            // Map (code, name) -> (target_ov_idx, target_ref_idx)
-            let mut ov_by_name: HashMap<(String, String), (usize, usize)> = HashMap::new();
+            let hierarchy_removed = removed_id_addrs.contains(&hier_root_old);
+            let mut ov_by_name: HashMap<SourceKey, (usize, usize)> = HashMap::new();
             let mut ref_to_ov_addr: HashMap<u64, u64> = HashMap::new();
-            for &(t_ov_idx, t_ref_idx, ref code, ref name) in entries {
+            let mut live_entries = 0usize;
+            for &(t_ov_idx, t_ref_idx, ref code, ref name) in &overrides_by_hierarchy[&hier_key] {
+                if !is_live_entry(t_ov_idx, t_ref_idx) {
+                    continue;
+                }
+                live_entries += 1;
                 ov_by_name.insert((code.clone(), name.clone()), (t_ov_idx, t_ref_idx));
                 ref_to_ov_addr.insert(
                     target.blocks()[t_ref_idx].old,
                     target.blocks()[t_ov_idx].old,
                 );
             }
+            if live_entries == 0 && !new_children_by_hier.contains_key(&hier_key) {
+                continue;
+            }
 
-            // Collect only `src_owner`s belonging to this hierarchy plus any newly-added
-            // transitive dependencies in the updated master.
             let mut hier_emit: Vec<usize> = Vec::new();
             let mut hier_seen: HashSet<usize> = HashSet::new();
             let mut hier_queue: VecDeque<usize> = VecDeque::new();
-            let mut local_map: HashMap<usize, u64> = HashMap::new();
-            // The queue's order is the order of the new addresses: seed it in file order, so
-            // reloading the same files always gives the same bytes.
+            let mut local_map: HashMap<usize, u64> = nested_addr_by_owner.clone();
             let mut seeds: Vec<usize> = ov_by_name
                 .keys()
-                .filter_map(|key| src_owner_by_name.get(key).copied())
+                .filter_map(|key| src_local_by_name.get(key).copied())
                 .collect();
+            if let Some(children) = new_children_by_hier.get(&hier_key) {
+                seeds.extend(children.iter().copied());
+            }
             seeds.sort_unstable();
+            seeds.dedup();
             for src_owner in seeds {
                 if hier_seen.insert(src_owner) {
                     hier_queue.push_back(src_owner);
                 }
             }
             while let Some(src_owner) = hier_queue.pop_front() {
+                if nested_addr_by_owner.contains_key(&src_owner) {
+                    local_map
+                        .entry(src_owner)
+                        .or_insert(nested_addr_by_owner[&src_owner]);
+                    continue;
+                }
                 let full = plan.name(src_owner)?;
                 let key = (full[..2].to_owned(), full[2..].to_owned());
+                let emit_local;
                 if let Some(&(t_ov_idx, _)) = ov_by_name.get(&key) {
                     local_map.insert(src_owner, target.blocks()[t_ov_idx].old);
+                    emit_local = true;
                 } else if let Some(others) = lib_ov_by_name.get(&key)
                     && others.len() == 1
                 {
-                    // Owned by a sibling override hierarchy of the same library; point to it
-                    // without emitting a duplicate copy here.
                     local_map.insert(src_owner, others[0]);
                     continue;
-                } else {
+                } else if plan.is_override_owner(src_owner) {
                     local_map.insert(src_owner, alloc()?);
+                    emit_local = true;
+                } else {
+                    for d in plan.group(src_owner) {
+                        if let Some(&addr) = linked_map.get(&d) {
+                            local_map.insert(d, addr);
+                        }
+                    }
+                    for i in plan.group(src_owner) {
+                        if let Some(reloc) = plan.reloc.get(&i) {
+                            for &(_, dest) in reloc {
+                                if let Some(dep) = dest
+                                    && plan.owners.contains_key(&dep)
+                                    && !nested_addr_by_owner.contains_key(&dep)
+                                    && hier_seen.insert(dep)
+                                {
+                                    hier_queue.push_back(dep);
+                                }
+                            }
+                        }
+                    }
+                    continue;
                 }
-                hier_emit.push(src_owner);
-                for d in plan.group(src_owner).skip(1) {
-                    local_map.insert(d, alloc()?);
+                if emit_local {
+                    hier_emit.push(src_owner);
+                    for d in plan.group(src_owner).skip(1) {
+                        local_map.insert(d, alloc()?);
+                    }
                 }
                 for i in plan.group(src_owner) {
                     if let Some(reloc) = plan.reloc.get(&i) {
                         for &(_, dest) in reloc {
                             if let Some(dep) = dest
                                 && plan.owners.contains_key(&dep)
+                                && !nested_addr_by_owner.contains_key(&dep)
                                 && hier_seen.insert(dep)
                             {
                                 hier_queue.push_back(dep);
@@ -1892,6 +2497,20 @@ pub fn reload_libraries_with(
                 }
             }
             hier_emit.sort_unstable();
+
+            if let Some(children) = new_children_by_hier.get(&hier_key) {
+                for &src_child in children {
+                    let Some(&object) = local_map.get(&src_child) else {
+                        continue;
+                    };
+                    let parent = Value::new(source, &source.blocks()[src_child], 0)
+                        .map(|value| value.ptr("parent"))
+                        .and_then(|addr| plan.ids.get(&addr).copied())
+                        .and_then(|pidx| local_map.get(&pidx).copied())
+                        .unwrap_or(hier_root_old);
+                    new_object_links.push((object, parent, hier_root_old));
+                }
+            }
 
             for src_owner in hier_emit {
                 let full = plan.name(src_owner)?;
@@ -1910,6 +2529,34 @@ pub fn reload_libraries_with(
                         &mut target_layouts,
                     )
                 {
+                    if hierarchy_removed
+                        && let Some(old_ov_val) = Value::new(target, &target.blocks()[t_ov_idx], 0)
+                        && old_ov_val.ptr("id.override_library") != 0
+                    {
+                        let mut patch_layouts = HashMap::new();
+                        let subgraph = collect_data_subgraph(
+                            target,
+                            t_ov_idx,
+                            old_ov_val.ptr("id.override_library"),
+                            &mut patch_layouts,
+                        );
+                        if let Some(&root_idx) = subgraph.first() {
+                            let block = &target.blocks()[root_idx];
+                            let mut payload = target_block_edits
+                                .get(&root_idx)
+                                .cloned()
+                                .unwrap_or_else(|| target.payload(block).to_vec());
+                            write_ptr_field(
+                                dna,
+                                block.sdna,
+                                &mut payload,
+                                "hierarchy_root",
+                                target.blocks()[t_ov_idx].old,
+                                h,
+                            )?;
+                            target_block_edits.insert(root_idx, payload);
+                        }
+                    }
                     continue;
                 }
 
@@ -1939,15 +2586,33 @@ pub fn reload_libraries_with(
                     }
                 }
 
-                // Preserve existing local override ID name if present.
-                let local_name = existing
-                    .and_then(|(t_ov_idx, _)| id_value(target, &target.blocks()[t_ov_idx]))
-                    .map(|id| id.string("name").to_owned())
-                    .unwrap_or_else(|| full.to_owned());
+                // Preserve existing local override ID name if present; new overrides take
+                // a unique local name when their source name is already taken.
+                let local_name = if let Some((t_ov_idx, _)) = existing {
+                    id_value(target, &target.blocks()[t_ov_idx])
+                        .map(|id| id.string("name").to_owned())
+                        .unwrap_or_else(|| full.to_owned())
+                } else {
+                    unique_local_name(&mut local_names, full, id_name_size)?
+                };
                 write_text_field(dna, owner_sdna, &mut owner_payload, "id.name", &local_name)?;
                 write_ptr_field(dna, owner_sdna, &mut owner_payload, "id.lib", 0, h)?;
 
                 let mut extra_data: Vec<(u64, usize, usize, Vec<u8>)> = Vec::new();
+                if code == "OB"
+                    && let Some((source_ref_idx, target_ref_old)) =
+                        nested_override_reference(source, &plan, src_owner, &nested_addr_by_owner)
+                {
+                    inherit_nested_override_fields(
+                        source,
+                        (src_owner, source_ref_idx),
+                        target,
+                        &emitted_payloads,
+                        &target_by_old,
+                        target_ref_old,
+                        (owner_sdna, &mut owner_payload),
+                    )?;
+                }
 
                 // For Object (`OB`) overrides, overlay all locally edited fields and DATA subgraphs
                 // (transforms, animation data `adt`, visibility, local parent, custom properties,
@@ -1960,32 +2625,6 @@ pub fn reload_libraries_with(
                     let old_ov_payload = target.payload(old_ov_b);
                     let old_ref_payload = target.payload(old_ref_b);
 
-                    const OB_INLINE_FIELDS: &[&str] = &[
-                        "loc",
-                        "dloc",
-                        "rot",
-                        "drot",
-                        "quat",
-                        "dquat",
-                        "rotAxis",
-                        "rotAngle",
-                        "drotAxis",
-                        "drotAngle",
-                        "rotmode",
-                        "scale",
-                        "size",
-                        "dscale",
-                        "obmat",
-                        "parentinv",
-                        "visibility_flag",
-                        "restrictflag",
-                        "partype",
-                        "parsubstr",
-                        "col",
-                        "empty_drawsize",
-                        "empty_drawtype",
-                        "pass_index",
-                    ];
                     for &field_path in OB_INLINE_FIELDS {
                         if let (Some(ov_bytes), Some(ref_bytes)) = (
                             field_slice(dna, old_ov_b.sdna, old_ov_payload, field_path),
@@ -2010,7 +2649,7 @@ pub fn reload_libraries_with(
                             .get(&ref_parent)
                             .copied()
                             .unwrap_or(ref_parent);
-                        if ov_parent != expected_parent {
+                        if ov_parent != expected_parent && !removed_id_addrs.contains(&ov_parent) {
                             let _ = write_ptr_field(
                                 dna,
                                 owner_sdna,
@@ -2035,6 +2674,7 @@ pub fn reload_libraries_with(
                             id.filter(|id| id.ty() == "ID")
                         });
                         if ov_data != 0
+                            && !removed_id_addrs.contains(&ov_data)
                             && let Some(local_id) = local_data
                             && local_id.ptr("lib") == 0
                         {
@@ -2219,6 +2859,9 @@ pub fn reload_libraries_with(
                 {
                     let mut id_remap = HashMap::new();
                     id_remap.insert(target.blocks()[t_ref_idx].old, linked_map[&src_owner]);
+                    if hierarchy_removed {
+                        id_remap.insert(hier_root_old, local_map[&src_owner]);
+                    }
                     if let Some((new_ov, blocks)) = clone_data_subgraph(
                         target,
                         t_ov_idx,
@@ -2256,8 +2899,13 @@ pub fn reload_libraries_with(
                     let ov_sdna = dna
                         .find("IDOverrideLibrary")
                         .ok_or(Error::Invalid("missing IDOverrideLibrary"))?;
+                    let hierarchy_root = if hierarchy_removed {
+                        local_map[&src_owner]
+                    } else {
+                        hier_root_old
+                    };
                     let ov_payload =
-                        make_override_payload(dna, h, linked_map[&src_owner], hier_root_old)?;
+                        make_override_payload(dna, h, linked_map[&src_owner], hierarchy_root)?;
                     extra_data.push((ov_addr, ov_sdna, 1, ov_payload));
                 }
 
@@ -2271,7 +2919,15 @@ pub fn reload_libraries_with(
                     owner_block.count,
                     &owner_payload,
                 )?;
+                if owner_block.code != *b"DATA" {
+                    emitted_payloads.insert(local_map[&src_owner], (owner_sdna, owner_payload));
+                }
+                let skipped_source =
+                    override_payload_subgraph(source, src_owner, &mut source_layouts);
                 for d in plan.group(src_owner).skip(1) {
+                    if skipped_source.contains(&d) {
+                        continue;
+                    }
                     let b = &source.blocks()[d];
                     let mut payload = source.payload(b).to_vec();
                     let sdna = if b.sdna == 0 {
@@ -2323,12 +2979,213 @@ pub fn reload_libraries_with(
         return Ok(None);
     }
 
-    // Reassemble the target `.blend` stream: keep all non-replaced block groups verbatim,
-    // emit refreshed local overrides before refreshed linked references, then append DNA1..ENDB.
     let blocks = target.blocks();
     let Some(dna_idx) = blocks.iter().position(|b| b.code == *b"DNA1") else {
         return Err(Error::Invalid("missing DNA1 block"));
     };
+    let mut removed_blocks: HashSet<usize> = HashSet::new();
+    for &owner in &removed_target_owners {
+        removed_blocks.extend(block_group(target, owner));
+    }
+    prune_removed_target(
+        target,
+        &replaced_target_owners,
+        &removed_target_owners,
+        &removed_id_addrs,
+        &mut removed_blocks,
+        &mut target_block_edits,
+        dna_idx,
+    )?;
+
+    if !new_object_links.is_empty() {
+        new_object_links.sort_unstable();
+        new_object_links.dedup();
+        let mut new_parent: HashMap<u64, u64> = HashMap::new();
+        for &(object, parent, _) in &new_object_links {
+            new_parent.entry(object).or_insert(parent);
+        }
+        let mut membership: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (idx, b) in target.blocks().iter().enumerate() {
+            if removed_blocks.contains(&idx) {
+                continue;
+            }
+            let Some(value) = Value::new(target, b, 0) else {
+                continue;
+            };
+            if value.ty() != "Collection" {
+                continue;
+            }
+            let Some(id) = id_value(target, b) else {
+                continue;
+            };
+            if id.ptr("lib") != 0 || id.ptr("override_library") != 0 {
+                continue;
+            }
+            let owner = block_owner_index(target, idx);
+            if replaced_target_owners.contains(&owner) || removed_target_owners.contains(&owner) {
+                continue;
+            }
+            for link in value.list("gobject") {
+                let ob = link.ptr("ob");
+                if ob != 0 && !removed_id_addrs.contains(&ob) {
+                    let cols = membership.entry(ob).or_default();
+                    if !cols.contains(&idx) {
+                        cols.push(idx);
+                    }
+                }
+            }
+        }
+        let mut additions: Vec<(usize, u64)> = Vec::new();
+        let mut seen_additions: HashSet<(usize, u64)> = HashSet::new();
+        for &(object, _, fallback) in &new_object_links {
+            let mut anchor = object;
+            let mut seen = HashSet::new();
+            while let Some(&parent) = new_parent.get(&anchor) {
+                if !seen.insert(anchor) {
+                    break;
+                }
+                anchor = parent;
+            }
+            for candidate in [anchor, fallback] {
+                if candidate == 0 {
+                    continue;
+                }
+                let Some(cols) = membership.get(&candidate) else {
+                    continue;
+                };
+                for &collection in cols {
+                    if seen_additions.insert((collection, object)) {
+                        additions.push((collection, object));
+                    }
+                }
+                break;
+            }
+        }
+        additions.sort_unstable();
+        let co_sdna = dna
+            .find("CollectionObject")
+            .ok_or(Error::Invalid("missing CollectionObject"))?;
+        let co_size = dna
+            .structure(co_sdna)
+            .ok_or(Error::Invalid("missing CollectionObject"))?
+            .size;
+        let mut pos = 0;
+        while pos < additions.len() {
+            let collection_idx = additions[pos].0;
+            let mut end = pos + 1;
+            while end < additions.len() && additions[end].0 == collection_idx {
+                end += 1;
+            }
+            let objects: Vec<u64> = additions[pos..end].iter().map(|&(_, ob)| ob).collect();
+            pos = end;
+            let owner_idx = block_owner_index(target, collection_idx);
+            let collection_block = &target.blocks()[collection_idx];
+            let col_sdna = collection_block.sdna;
+            let mut col_payload = target_block_edits
+                .get(&collection_idx)
+                .cloned()
+                .unwrap_or_else(|| target.payload(collection_block).to_vec());
+            let old_first =
+                payload_ptr_field(dna, col_sdna, &col_payload, "gobject.first", h).unwrap_or(0);
+            let old_last =
+                payload_ptr_field(dna, col_sdna, &col_payload, "gobject.last", h).unwrap_or(0);
+            let existing: HashSet<u64> = Value::new(target, collection_block, 0)
+                .map(|value| {
+                    value
+                        .list("gobject")
+                        .filter_map(|link| {
+                            let ob = link.ptr("ob");
+                            (ob != 0).then_some(ob)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let objects: Vec<u64> = objects
+                .into_iter()
+                .filter(|object| !existing.contains(object))
+                .collect();
+            if objects.is_empty() {
+                continue;
+            }
+            let mut link_addrs = Vec::with_capacity(objects.len());
+            for _ in &objects {
+                link_addrs.push(alloc()?);
+            }
+            if old_last != 0 {
+                let last_idx = block_group(target, owner_idx)
+                    .find(|&i| {
+                        target.blocks()[i].code == *b"DATA" && target.blocks()[i].old == old_last
+                    })
+                    .ok_or(Error::Invalid("missing collection object link"))?;
+                let last_block = &target.blocks()[last_idx];
+                let last_payload = target_block_edits
+                    .entry(last_idx)
+                    .or_insert_with(|| target.payload(last_block).to_vec());
+                write_ptr_field(dna, last_block.sdna, last_payload, "next", link_addrs[0], h)?;
+            }
+            if old_first == 0 {
+                write_ptr_field(
+                    dna,
+                    col_sdna,
+                    &mut col_payload,
+                    "gobject.first",
+                    link_addrs[0],
+                    h,
+                )?;
+            }
+            write_ptr_field(
+                dna,
+                col_sdna,
+                &mut col_payload,
+                "gobject.last",
+                *link_addrs.last().unwrap(),
+                h,
+            )?;
+            target_block_edits.insert(collection_idx, col_payload);
+            let mut appended = Vec::new();
+            for (k, (&addr, &object)) in link_addrs.iter().zip(&objects).enumerate() {
+                let mut payload = vec![0u8; co_size];
+                write_ptr_field(
+                    dna,
+                    co_sdna,
+                    &mut payload,
+                    "next",
+                    link_addrs.get(k + 1).copied().unwrap_or(0),
+                    h,
+                )?;
+                write_ptr_field(
+                    dna,
+                    co_sdna,
+                    &mut payload,
+                    "prev",
+                    if k == 0 { old_last } else { link_addrs[k - 1] },
+                    h,
+                )?;
+                write_ptr_field(dna, co_sdna, &mut payload, "ob", object, h)?;
+                if dna.field(co_sdna, "sort_index").is_some() {
+                    write_int_field(dna, co_sdna, &mut payload, "sort_index", u64::MAX, h.endian)?;
+                }
+                if dna.field(co_sdna, "parented_sort_index").is_some() {
+                    write_int_field(
+                        dna,
+                        co_sdna,
+                        &mut payload,
+                        "parented_sort_index",
+                        u64::MAX,
+                        h.endian,
+                    )?;
+                }
+                emit_block(&mut appended, *b"DATA", addr, co_sdna, 1, &payload)?;
+            }
+            group_data_out
+                .entry(owner_idx)
+                .or_default()
+                .extend_from_slice(&appended);
+        }
+    }
+
+    // Reassemble the target `.blend` stream: keep all non-replaced block groups verbatim,
+    // emit refreshed local overrides before refreshed linked references, then append DNA1..ENDB.
     let header_len = blocks
         .first()
         .map_or(0, |b| b.start.saturating_sub(h.block_size()));
@@ -2342,11 +3199,30 @@ pub fn reload_libraries_with(
     while idx < dna_idx {
         let group = block_group(target, idx);
         let group_end = group.end.min(dna_idx);
-        if !replaced_target_owners.contains(&idx) {
-            let start_byte = blocks[idx].start - h.block_size();
-            let last = &blocks[group_end - 1];
-            let end_byte = last.start + last.len;
-            result.extend_from_slice(&raw[start_byte..end_byte]);
+        if !replaced_target_owners.contains(&idx) && !removed_target_owners.contains(&idx) {
+            let needs_split = (idx..group_end)
+                .any(|bi| removed_blocks.contains(&bi) || target_block_edits.contains_key(&bi));
+            if !needs_split {
+                let start_byte = blocks[idx].start - h.block_size();
+                let last = &blocks[group_end - 1];
+                let end_byte = last.start + last.len;
+                result.extend_from_slice(&raw[start_byte..end_byte]);
+            } else {
+                for (bi, b) in blocks.iter().enumerate().take(group_end).skip(idx) {
+                    if removed_blocks.contains(&bi) {
+                        continue;
+                    }
+                    if let Some(payload) = target_block_edits.get(&bi) {
+                        emit_block(&mut result, b.code, b.old, b.sdna, b.count, payload)?;
+                    } else {
+                        let start_byte = b.start - h.block_size();
+                        result.extend_from_slice(&raw[start_byte..b.start + b.len]);
+                    }
+                }
+            }
+        }
+        if let Some(extra) = group_data_out.remove(&idx) {
+            result.extend_from_slice(&extra);
         }
         idx = group_end;
     }
@@ -2355,6 +3231,383 @@ pub fn reload_libraries_with(
     result.extend_from_slice(&raw[dna_start..]);
     Ok(Some(result))
 }
+
+fn unique_local_name(names: &mut HashSet<String>, base: &str, field_size: usize) -> Result<String> {
+    if names.insert(base.to_owned()) {
+        return Ok(base.to_owned());
+    }
+    let stem = base
+        .rsplit_once('.')
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
+        .map_or(base, |(stem, _)| stem);
+    for i in 1..=names.len() + 1 {
+        let suffix = format!(".{i:03}");
+        let end =
+            stem.floor_char_boundary(stem.len().min(field_size.saturating_sub(suffix.len() + 1)));
+        let candidate = format!("{}{suffix}", &stem[..end]);
+        if names.insert(candidate.clone()) {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Invalid("no free ID name"))
+}
+
+fn block_owner_index(file: &Blend<'_>, mut idx: usize) -> usize {
+    let blocks = file.blocks();
+    while idx > 0 && blocks[idx].code == *b"DATA" {
+        idx -= 1;
+    }
+    idx
+}
+
+fn payload_ptr_field(dna: &Dna, sdna: usize, payload: &[u8], path: &str, h: Header) -> Option<u64> {
+    let bytes = field_slice(dna, sdna, payload, path)?;
+    (bytes.len() == h.pointer_size).then(|| read_ptr(bytes, h.pointer_size, h.endian))
+}
+
+fn block_ptr_of(
+    target: &Blend<'_>,
+    payload_patches: &HashMap<usize, Vec<u8>>,
+    idx: usize,
+    path: &str,
+) -> u64 {
+    let b = &target.blocks()[idx];
+    let bytes = payload_patches
+        .get(&idx)
+        .map_or_else(|| target.payload(b), Vec::as_slice);
+    let Some(slice) = field_slice(target.dna(), b.sdna, bytes, path) else {
+        return 0;
+    };
+    let h = target.header();
+    let Some(src) = slice.get(..h.pointer_size) else {
+        return 0;
+    };
+    read_ptr(src, h.pointer_size, h.endian)
+}
+
+fn set_block_ptr(
+    target: &Blend<'_>,
+    payload_patches: &mut HashMap<usize, Vec<u8>>,
+    idx: usize,
+    path: &str,
+    value: u64,
+) -> Result<()> {
+    let b = &target.blocks()[idx];
+    let payload = payload_patches
+        .entry(idx)
+        .or_insert_with(|| target.payload(b).to_vec());
+    write_ptr_field(target.dna(), b.sdna, payload, path, value, target.header())
+}
+
+fn prune_list(
+    target: &Blend<'_>,
+    group_map: &HashMap<u64, usize>,
+    removed_blocks: &HashSet<usize>,
+    payload_patches: &mut HashMap<usize, Vec<u8>>,
+    parent_idx: usize,
+    path: &str,
+) -> Result<()> {
+    let first_path = format!("{path}.first");
+    let last_path = format!("{path}.last");
+    let first = block_ptr_of(target, payload_patches, parent_idx, &first_path);
+    let last = block_ptr_of(target, payload_patches, parent_idx, &last_path);
+    if first == 0 && last == 0 {
+        return Ok(());
+    }
+    let mut kept: Vec<u64> = Vec::new();
+    let mut cur = first;
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut removed_here = 0usize;
+    while cur != 0 && seen.insert(cur) {
+        let Some(&node_idx) = group_map.get(&cur) else {
+            break;
+        };
+        let next = block_ptr_of(target, payload_patches, node_idx, "next");
+        if removed_blocks.contains(&node_idx) {
+            removed_here += 1;
+        } else {
+            kept.push(cur);
+        }
+        cur = next;
+    }
+    if removed_here == 0 {
+        return Ok(());
+    }
+    let new_first = kept.first().copied().unwrap_or(0);
+    let new_last = kept.last().copied().unwrap_or(0);
+    if new_first != first {
+        set_block_ptr(target, payload_patches, parent_idx, &first_path, new_first)?;
+    }
+    if new_last != last {
+        set_block_ptr(target, payload_patches, parent_idx, &last_path, new_last)?;
+    }
+    for (i, &node_old) in kept.iter().enumerate() {
+        let node_idx = group_map[&node_old];
+        let next = kept.get(i + 1).copied().unwrap_or(0);
+        let prev = if i == 0 { 0 } else { kept[i - 1] };
+        if block_ptr_of(target, payload_patches, node_idx, "next") != next {
+            set_block_ptr(target, payload_patches, node_idx, "next", next)?;
+        }
+        if block_ptr_of(target, payload_patches, node_idx, "prev") != prev {
+            set_block_ptr(target, payload_patches, node_idx, "prev", prev)?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_removed_target(
+    target: &Blend<'_>,
+    replaced_target_owners: &HashSet<usize>,
+    removed_target_owners: &HashSet<usize>,
+    removed_id_addrs: &HashSet<u64>,
+    removed_blocks: &mut HashSet<usize>,
+    payload_patches: &mut HashMap<usize, Vec<u8>>,
+    dna_idx: usize,
+) -> Result<()> {
+    let blocks = target.blocks();
+    let h = target.header();
+    let dna = target.dna();
+    let mut removed_data_by_owner: HashMap<usize, HashSet<u64>> = HashMap::new();
+
+    // Pass 1: drop structural link nodes pointing at eliminated IDs.
+    let mut idx = 0;
+    while idx < dna_idx {
+        let group = block_group(target, idx);
+        let group_end = group.end.min(dna_idx);
+        if !replaced_target_owners.contains(&idx) && !removed_target_owners.contains(&idx) {
+            let mut group_map: HashMap<u64, usize> = HashMap::new();
+            for (bi, b) in blocks
+                .iter()
+                .enumerate()
+                .take(group_end)
+                .skip(group.start + 1)
+            {
+                if b.code == *b"DATA" && b.old != 0 {
+                    group_map.insert(b.old, bi);
+                }
+            }
+            for bi in group.start..group_end {
+                if removed_blocks.contains(&bi) {
+                    continue;
+                }
+                let b = &blocks[bi];
+                if b.sdna == 0 {
+                    continue;
+                }
+                let Some(st) = dna.structure(b.sdna) else {
+                    continue;
+                };
+                let drop = match st.name.as_str() {
+                    "CollectionObject" | "GroupObject" => Value::new(target, b, 0)
+                        .is_some_and(|v| removed_id_addrs.contains(&v.ptr("ob"))),
+                    "CollectionChild" => Value::new(target, b, 0)
+                        .is_some_and(|v| removed_id_addrs.contains(&v.ptr("collection"))),
+                    "Base" => Value::new(target, b, 0)
+                        .is_some_and(|v| removed_id_addrs.contains(&v.ptr("object"))),
+                    "LayerCollection" => Value::new(target, b, 0)
+                        .is_some_and(|v| removed_id_addrs.contains(&v.ptr("collection"))),
+                    _ => false,
+                };
+                if drop {
+                    removed_blocks.insert(bi);
+                    removed_data_by_owner.entry(idx).or_default().insert(b.old);
+                    if st.name == "LayerCollection" {
+                        let mut queue = VecDeque::new();
+                        queue.push_back(bi);
+                        while let Some(lc_idx) = queue.pop_front() {
+                            let lc = &blocks[lc_idx];
+                            if let Some(value) = Value::new(target, lc, 0) {
+                                for link in value.list("layer_collections") {
+                                    let child = link.old();
+                                    if child != 0
+                                        && let Some(&child_idx) = group_map.get(&child)
+                                        && removed_blocks.insert(child_idx)
+                                    {
+                                        removed_data_by_owner
+                                            .entry(idx)
+                                            .or_default()
+                                            .insert(blocks[child_idx].old);
+                                        queue.push_back(child_idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        idx = group_end;
+    }
+
+    // Pass 2: repair all ListBase chains that lost nodes.
+    let list_fields: &[(&str, &[&str])] = &[
+        ("Collection", &["gobject", "children"]),
+        ("ViewLayer", &["object_bases", "layer_collections"]),
+        ("LayerCollection", &["layer_collections"]),
+        ("Scene", &["base"]),
+    ];
+    idx = 0;
+    while idx < dna_idx {
+        let group = block_group(target, idx);
+        let group_end = group.end.min(dna_idx);
+        if !replaced_target_owners.contains(&idx) && !removed_target_owners.contains(&idx) {
+            let mut group_map: HashMap<u64, usize> = HashMap::new();
+            for (bi, b) in blocks
+                .iter()
+                .enumerate()
+                .take(group_end)
+                .skip(group.start + 1)
+            {
+                if b.code == *b"DATA" && b.old != 0 {
+                    group_map.insert(b.old, bi);
+                }
+            }
+            for (bi, b) in blocks.iter().enumerate().take(group_end).skip(group.start) {
+                if removed_blocks.contains(&bi) {
+                    continue;
+                }
+                if b.sdna == 0 {
+                    continue;
+                }
+                let Some(st) = dna.structure(b.sdna) else {
+                    continue;
+                };
+                let Some((_, fields)) = list_fields.iter().find(|(ty, _)| *ty == st.name.as_str())
+                else {
+                    continue;
+                };
+                for &path in *fields {
+                    let first_path = format!("{path}.first");
+                    if field_slice(dna, b.sdna, target.payload(b), &first_path).is_none() {
+                        continue;
+                    }
+                    prune_list(
+                        target,
+                        &group_map,
+                        removed_blocks,
+                        payload_patches,
+                        bi,
+                        path,
+                    )?;
+                }
+            }
+        }
+        idx = group_end;
+    }
+
+    // Pass 3: clear active pointers to removed nodes and scrub dangling pointers/arrays.
+    let mut layouts: HashMap<usize, Vec<Pointer>> = HashMap::new();
+    idx = 0;
+    while idx < dna_idx {
+        let group = block_group(target, idx);
+        let group_end = group.end.min(dna_idx);
+        if !replaced_target_owners.contains(&idx) && !removed_target_owners.contains(&idx) {
+            let removed_data = removed_data_by_owner.get(&idx).cloned();
+            let arrays = collect_pointer_array_blocks(target, idx, &mut layouts);
+            for (bi, b) in blocks.iter().enumerate().take(group_end).skip(group.start) {
+                if removed_blocks.contains(&bi) {
+                    continue;
+                }
+                if b.sdna == 0 {
+                    continue;
+                }
+                if let Some(st) = dna.structure(b.sdna)
+                    && matches!(st.name.as_str(), "ViewLayer" | "Scene")
+                {
+                    for path in ["basact", "active_collection"] {
+                        if field_slice(dna, b.sdna, target.payload(b), path).is_none() {
+                            continue;
+                        }
+                        let cur = block_ptr_of(target, payload_patches, bi, path);
+                        if cur != 0 && removed_data.as_ref().is_some_and(|set| set.contains(&cur)) {
+                            set_block_ptr(target, payload_patches, bi, path, 0)?;
+                        }
+                    }
+                }
+                if b.count != 0 && b.len / b.count != 0 {
+                    let ptrs = layouts
+                        .entry(b.sdna)
+                        .or_insert_with(|| {
+                            let mut v = Vec::new();
+                            let _ = pointers(dna, b.sdna, 0, &mut v);
+                            v
+                        })
+                        .clone();
+                    let width = b.len / b.count;
+                    let mut offsets = Vec::new();
+                    {
+                        let bytes = payload_patches
+                            .get(&bi)
+                            .map_or_else(|| target.payload(b), Vec::as_slice);
+                        for n in 0..b.count {
+                            for p in &ptrs {
+                                let at = n * width + p.offset;
+                                let Some(src) = bytes.get(at..at + h.pointer_size) else {
+                                    continue;
+                                };
+                                let addr = read_ptr(src, h.pointer_size, h.endian);
+                                if addr != 0
+                                    && (removed_id_addrs.contains(&addr)
+                                        || removed_data
+                                            .as_ref()
+                                            .is_some_and(|set| set.contains(&addr)))
+                                {
+                                    offsets.push(at);
+                                }
+                            }
+                        }
+                    }
+                    if !offsets.is_empty() {
+                        let payload = payload_patches
+                            .entry(bi)
+                            .or_insert_with(|| target.payload(b).to_vec());
+                        for at in offsets {
+                            write_ptr(
+                                &mut payload[at..at + h.pointer_size],
+                                0,
+                                h.pointer_size,
+                                h.endian,
+                            );
+                        }
+                    }
+                }
+                if arrays.contains(&bi) {
+                    let mut offsets = Vec::new();
+                    {
+                        let bytes = payload_patches
+                            .get(&bi)
+                            .map_or_else(|| target.payload(b), Vec::as_slice);
+                        for (k, word) in bytes.chunks_exact(h.pointer_size).enumerate() {
+                            let addr = read_ptr(word, h.pointer_size, h.endian);
+                            if addr != 0
+                                && (removed_id_addrs.contains(&addr)
+                                    || removed_data.as_ref().is_some_and(|set| set.contains(&addr)))
+                            {
+                                offsets.push(k * h.pointer_size);
+                            }
+                        }
+                    }
+                    if !offsets.is_empty() {
+                        let payload = payload_patches
+                            .entry(bi)
+                            .or_insert_with(|| target.payload(b).to_vec());
+                        for at in offsets {
+                            write_ptr(
+                                &mut payload[at..at + h.pointer_size],
+                                0,
+                                h.pointer_size,
+                                h.endian,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        idx = group_end;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod merge_checks {
     use super::*;
@@ -2444,6 +3697,331 @@ mod review5_checks {
 
     fn default_bytes() -> Result<Vec<u8>> {
         writer::Scene::default().encode(Compression::Raw)
+    }
+
+    #[test]
+    fn override_shares_plain_mesh_and_keeps_object_overrides() -> Result<()> {
+        let target_bytes = default_bytes()?;
+        let target = Blend::parse(&target_bytes)?;
+        let source_bytes = mesh_scene("Prop").encode(Compression::Raw)?;
+        let source = Blend::parse(&source_bytes)?;
+        let object = source
+            .ids("OB")
+            .find(|v| v.id_name() == "Prop")
+            .unwrap()
+            .old();
+        let base_me = target.ids("ME").count();
+        let base_ma = target.ids("MA").count();
+        let mut bytes = target_bytes.clone();
+        for _ in 0..2 {
+            let merged = merge_with(
+                &Blend::parse(&bytes)?,
+                &source,
+                "/libs/props.blend",
+                "/libs/props.blend",
+                &[object],
+                Mode::Override,
+                |_| Err(Error::Invalid("unexpected library path")),
+            )?;
+            bytes = merged.bytes;
+        }
+        let doc = Blend::parse(&bytes)?;
+        assert_eq!(
+            doc.ids("ME").count(),
+            base_me + 1,
+            "plain ME stays one linked block"
+        );
+        assert_eq!(
+            doc.ids("MA").count(),
+            base_ma + 1,
+            "plain MA stays one linked block"
+        );
+        let linked_obs: Vec<_> = doc
+            .ids("OB")
+            .filter(|v| v.id_name().starts_with("Prop") && v.ptr("id.lib") != 0)
+            .collect();
+        assert_eq!(linked_obs.len(), 1, "one shared linked OB reference");
+        let local: Vec<_> = doc
+            .ids("OB")
+            .filter(|v| v.id_name().starts_with("Prop") && v.ptr("id.lib") == 0)
+            .collect();
+        assert_eq!(local.len(), 2);
+        let linked_mesh = doc.ids("ME").find(|v| v.ptr("id.lib") != 0).unwrap();
+        for ob in local {
+            let mesh = ob.follow("data").expect("mesh");
+            assert_eq!(
+                mesh.old(),
+                linked_mesh.old(),
+                "override data points at shared ME"
+            );
+            assert_ne!(mesh.ptr("id.lib"), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_relative_library_paths_stay_relative() -> Result<()> {
+        let master = mesh_scene("Root").encode(Compression::Raw)?;
+        let master_doc = Blend::parse(&master)?;
+        let root = master_doc
+            .ids("OB")
+            .find(|v| v.id_name() == "Root")
+            .unwrap()
+            .old();
+        let base_bytes = default_bytes()?;
+        let base = Blend::parse(&base_bytes)?;
+        let mid_bytes = merge_with(
+            &base,
+            &master_doc,
+            "/proj/assets/a/master.blend",
+            "//../../assets/a/master.blend",
+            &[root],
+            Mode::Override,
+            |_| Err(Error::Invalid("unexpected library path")),
+        )?
+        .bytes;
+        let mid = Blend::parse(&mid_bytes)?;
+        let mid_root = mid
+            .ids("OB")
+            .find(|v| v.id_name() == "Root" && v.ptr("id.lib") == 0)
+            .unwrap()
+            .old();
+        let shot_bytes = merge_with(
+            &base,
+            &mid,
+            "/proj/sets/b/mid.blend",
+            "//../../sets/b/mid.blend",
+            &[mid_root],
+            Mode::Override,
+            |path| match path {
+                "/proj/assets/a/master.blend" => Ok(master.clone()),
+                _ => Err(Error::Invalid("unexpected library path")),
+            },
+        )?
+        .bytes;
+        let shot = Blend::parse(&shot_bytes)?;
+        let paths: Vec<_> = shot.libraries().map(|lib| lib.path).collect();
+        assert!(
+            paths.iter().all(|path| path.starts_with("//")),
+            "nested paths must stay relative: {paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "//../../assets/a/master.blend"),
+            "master path stays relative to destination: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path == "//../../sets/b/mid.blend"),
+            "mid path stays relative to destination: {paths:?}"
+        );
+        let master_li = shot
+            .libraries()
+            .find(|lib| lib.path == "//../../assets/a/master.blend")
+            .unwrap();
+        assert_eq!(
+            crate::linked::resolve_library_path(Some("/proj/shots/d/shot.blend"), &master_li.path),
+            "/proj/assets/a/master.blend"
+        );
+        Ok(())
+    }
+
+    fn parented_child_master() -> Result<Vec<u8>> {
+        let scene = writer::Scene {
+            materials: vec![writer::Shader::default()],
+            meshes: vec![
+                writer::MeshObject {
+                    name: "Root".into(),
+                    geometry: triangle(),
+                    ..Default::default()
+                },
+                writer::MeshObject {
+                    name: "ChildB".into(),
+                    geometry: triangle(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut bytes = scene.encode(Compression::Raw)?;
+        let parsed = Blend::parse(&bytes)?;
+        let root = parsed
+            .ids("OB")
+            .find(|v| v.id_name() == "Root")
+            .unwrap()
+            .old();
+        let child = parsed
+            .ids("OB")
+            .find(|v| v.id_name() == "ChildB")
+            .unwrap()
+            .old();
+        let child_block = parsed.blocks().iter().find(|b| b.old == child).unwrap();
+        let offset = parsed
+            .dna()
+            .field(child_block.sdna, "parent")
+            .unwrap()
+            .offset;
+        let start = child_block.start;
+        let ptr_size = parsed.header().pointer_size;
+        drop(parsed);
+        bytes[start + offset..start + offset + ptr_size]
+            .copy_from_slice(&root.to_le_bytes()[..ptr_size]);
+        Ok(bytes)
+    }
+
+    #[test]
+    fn reload_nested_override_keeps_distinct_addresses_and_is_deterministic() -> Result<()> {
+        let master_bytes = mesh_scene("Root").encode(Compression::Raw)?;
+        let master = Blend::parse(&master_bytes)?;
+        let root = master
+            .ids("OB")
+            .find(|v| v.id_name() == "Root")
+            .unwrap()
+            .old();
+        let base_bytes = default_bytes()?;
+        let base = Blend::parse(&base_bytes)?;
+        let mid_bytes = merge_with(
+            &base,
+            &master,
+            "/proj/assets/a/master.blend",
+            "/proj/assets/a/master.blend",
+            &[root],
+            Mode::Override,
+            |_| Err(Error::Invalid("unexpected library path")),
+        )?
+        .bytes;
+        let mid = Blend::parse(&mid_bytes)?;
+        let mid_root = mid
+            .ids("OB")
+            .find(|v| v.id_name() == "Root" && v.ptr("id.lib") == 0)
+            .unwrap()
+            .old();
+        let shot_bytes = merge_with(
+            &base,
+            &mid,
+            "/proj/sets/b/mid.blend",
+            "/proj/sets/b/mid.blend",
+            &[mid_root],
+            Mode::Override,
+            |path| match path {
+                "/proj/assets/a/master.blend" => Ok(master_bytes.clone()),
+                _ => Err(Error::Invalid("unexpected library path")),
+            },
+        )?
+        .bytes;
+        let shot = Blend::parse(&shot_bytes)?;
+        assert_eq!(shot.libraries().count(), 2);
+        let load = |path: &str| match path {
+            "/proj/assets/a/master.blend" => Ok(Some(master_bytes.clone())),
+            "/proj/sets/b/mid.blend" => Ok(Some(mid_bytes.clone())),
+            _ => Err(Error::Invalid("unexpected library path")),
+        };
+        let doc_path = Some(Path::new("/proj/shots/c/shot.blend"));
+        let first = reload_libraries_with(&shot, doc_path, |path| load(path))?
+            .expect("nested libraries reload");
+        let again = reload_libraries_with(&shot, doc_path, |path| load(path))?
+            .expect("nested libraries reload again");
+        assert_eq!(first, again, "nested reload must be deterministic");
+        let reloaded = Blend::parse(&first)?;
+        assert_eq!(reloaded.libraries().count(), 2);
+        let mut seen = HashSet::new();
+        for block in reloaded.blocks() {
+            if block.code != *b"DATA" && block.old != 0 {
+                assert!(seen.insert(block.old), "duplicate ID address {}", block.old);
+            }
+        }
+        let second = reload_libraries_with(&reloaded, doc_path, |path| load(path))?
+            .expect("nested libraries reload again");
+        let reparsed = Blend::parse(&second)?;
+        assert_eq!(reparsed.blocks().len(), reloaded.blocks().len());
+        Ok(())
+    }
+
+    #[test]
+    fn reload_adds_new_master_child_override_and_removes_deleted_child() -> Result<()> {
+        let v1_bytes = mesh_scene("Root").encode(Compression::Raw)?;
+        let v1 = Blend::parse(&v1_bytes)?;
+        let v1_root = v1.ids("OB").find(|v| v.id_name() == "Root").unwrap().old();
+        let base_bytes = default_bytes()?;
+        let base = Blend::parse(&base_bytes)?;
+        let shot_bytes = merge(&base, &v1, "/proj/master.blend", &[v1_root], Mode::Override)?.bytes;
+        let shot = Blend::parse(&shot_bytes)?;
+        let v2_bytes = parented_child_master()?;
+        let v2 = Blend::parse(&v2_bytes)?;
+        let v2_root = v2.ids("OB").find(|v| v.id_name() == "Root").unwrap().old();
+        let v2_child = v2
+            .ids("OB")
+            .find(|v| v.id_name() == "ChildB")
+            .unwrap()
+            .old();
+        let reloaded_bytes = reload_libraries_with(&shot, None, |_| Ok(Some(v2_bytes.clone())))?
+            .expect("added child reload");
+        let reloaded = Blend::parse(&reloaded_bytes)?;
+        let root_ov = reloaded
+            .ids("OB")
+            .find(|v| v.id_name() == "Root" && v.ptr("id.lib") == 0)
+            .expect("Root override");
+        let child_ov = reloaded
+            .ids("OB")
+            .find(|v| v.id_name() == "ChildB" && v.ptr("id.lib") == 0)
+            .expect("new local ChildB override");
+        let child_linked = reloaded
+            .ids("OB")
+            .find(|v| v.id_name() == "ChildB" && v.ptr("id.lib") != 0)
+            .expect("new linked ChildB reference");
+        let root_linked = reloaded
+            .ids("OB")
+            .find(|v| v.id_name() == "Root" && v.ptr("id.lib") != 0)
+            .expect("linked Root reference");
+        assert_eq!(child_ov.ptr("parent"), root_ov.old());
+        assert_eq!(child_linked.ptr("parent"), root_linked.old());
+        let ov = child_ov.follow("id.override_library").unwrap();
+        assert_eq!(ov.ptr("reference"), child_linked.old());
+        assert_eq!(ov.ptr("hierarchy_root"), root_ov.old());
+        assert!(
+            reloaded
+                .ids("ME")
+                .any(|v| v.id_name().starts_with("ChildB") && v.ptr("id.lib") != 0),
+            "new child mesh linked"
+        );
+        let deterministic =
+            reload_libraries_with(&shot, None, |_| Ok(Some(v2_bytes.clone())))?.unwrap();
+        assert_eq!(reloaded_bytes, deterministic);
+
+        // Now reload a shot containing ChildB against a master without ChildB.
+        let shot_v2_bytes = merge(
+            &base,
+            &v2,
+            "/proj/master.blend",
+            &[v2_root, v2_child],
+            Mode::Override,
+        )?
+        .bytes;
+        let shot_v2 = Blend::parse(&shot_v2_bytes)?;
+        let removed_bytes = reload_libraries_with(&shot_v2, None, |_| Ok(Some(v1_bytes.clone())))?
+            .expect("removed child reload");
+        let removed = Blend::parse(&removed_bytes)?;
+        assert!(
+            removed
+                .ids("OB")
+                .all(|v| !v.id_name().starts_with("ChildB")),
+            "removed master child and its override must disappear"
+        );
+        assert!(
+            removed
+                .ids("OB")
+                .any(|v| v.id_name() == "Root" && v.ptr("id.lib") == 0),
+            "surviving Root override remains"
+        );
+        assert!(
+            reload_libraries_with(&shot_v2, None, |_| Ok(None))?.is_none(),
+            "missing master preserves blocks"
+        );
+        assert!(
+            reload_libraries_with(&shot_v2, None, |_| Ok(Some(vec![0u8; 8]))).is_err(),
+            "corrupt master must fail closed"
+        );
+        Ok(())
     }
 
     #[test]
@@ -2783,8 +4361,10 @@ mod review5_checks {
         let merged = merge(&base, &source, "/proj/pines.blend", &roots, Mode::Override)?;
         let shot = Blend::parse(&merged.bytes)?;
         let reload = || -> Result<Vec<u8>> {
-            Ok(reload_libraries_with(&shot, None, |_| Ok(Some(master_bytes.clone())))?
-                .expect("the library was read"))
+            Ok(
+                reload_libraries_with(&shot, None, |_| Ok(Some(master_bytes.clone())))?
+                    .expect("the library was read"),
+            )
         };
         let first = reload()?;
         for _ in 0..8 {

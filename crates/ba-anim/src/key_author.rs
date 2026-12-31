@@ -329,31 +329,35 @@ impl StudioTimelineMeta {
         Ok(&self.tracks[idx])
     }
 
-    /// Set clip length on all tracks belonging to the selected clip.
+    /// Set clip length on the selected clip, optionally scoped to one actor.
     pub fn set_clip_length(
         &mut self,
+        actor: Option<&str>,
         clip: Option<&str>,
         length: i32,
     ) -> Result<i32, KeyLockError> {
         validate_clip_len(length)?;
         let clip_name = self.resolve_clip(clip)?;
+        let actor = actor.filter(|a| !a.trim().is_empty());
         for track in &mut self.tracks {
-            if track.clip == clip_name {
+            if track.clip == clip_name && actor.is_none_or(|a| track.actor == a) {
                 track.length = length;
             }
         }
         Ok(length)
     }
 
-    /// Set the looping flag on all tracks belonging to the selected clip.
+    /// Set the looping flag on the selected clip, optionally scoped to one actor.
     pub fn set_clip_loop(
         &mut self,
+        actor: Option<&str>,
         clip: Option<&str>,
         looping: bool,
     ) -> Result<bool, KeyLockError> {
         let clip_name = self.resolve_clip(clip)?;
+        let actor = actor.filter(|a| !a.trim().is_empty());
         for track in &mut self.tracks {
-            if track.clip == clip_name {
+            if track.clip == clip_name && actor.is_none_or(|a| track.actor == a) {
                 track.looping = looping;
             }
         }
@@ -627,17 +631,24 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(meta.set_clip_length(Some("Run"), 96).unwrap(), 96);
+        assert_eq!(
+            meta.set_clip_length(Some("Manny"), Some("Run"), 96).unwrap(),
+            96
+        );
         assert_eq!(meta.tracks[0].length, 96);
-        assert!(!meta.set_clip_loop(Some("Run"), false).unwrap());
+        assert!(
+            !meta
+                .set_clip_loop(Some("Manny"), Some("Run"), false)
+                .unwrap()
+        );
         assert!(!meta.tracks[0].looping);
 
         assert!(matches!(
-            meta.set_clip_length(Some("Run"), 0),
+            meta.set_clip_length(Some("Manny"), Some("Run"), 0),
             Err(KeyLockError::InvalidInput(_))
         ));
         assert!(matches!(
-            meta.set_clip_length(Some("Run"), 100_001),
+            meta.set_clip_length(Some("Manny"), Some("Run"), 100_001),
             Err(KeyLockError::InvalidInput(_))
         ));
         assert!(matches!(
@@ -648,6 +659,56 @@ mod tests {
             meta.add_track("Manny", Some("Run"), 60, f32::NAN, true),
             Err(KeyLockError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn clip_metadata_edits_scope_to_actor_when_supplied() {
+        let mut meta = StudioTimelineMeta::default();
+        meta.add_track("Manny", Some("Run"), 60, 30.0, true)
+            .unwrap();
+        meta.add_track("Trish", Some("Run"), 90, 24.0, true)
+            .unwrap();
+
+        assert_eq!(
+            meta.set_clip_length(Some("Manny"), Some("Run"), 96).unwrap(),
+            96
+        );
+        assert_eq!(meta.tracks[0].length, 96);
+        assert_eq!(meta.tracks[1].length, 90);
+
+        assert!(
+            !meta
+                .set_clip_loop(Some("Manny"), Some("Run"), false)
+                .unwrap()
+        );
+        assert!(!meta.tracks[0].looping);
+        assert!(meta.tracks[1].looping);
+
+        // Unknown actor is a no-op returning the requested value.
+        assert_eq!(
+            meta.set_clip_length(Some("Nobody"), Some("Run"), 12).unwrap(),
+            12
+        );
+        assert!(
+            !meta
+                .set_clip_loop(Some("Nobody"), Some("Run"), false)
+                .unwrap()
+        );
+        assert_eq!(meta.tracks[0].length, 96);
+        assert_eq!(meta.tracks[1].length, 90);
+        assert!(meta.tracks[1].looping);
+
+        // Without an actor (or with a blank actor) the clip-wide legacy behavior remains.
+        assert_eq!(meta.set_clip_length(None, Some("Run"), 48).unwrap(), 48);
+        assert_eq!(meta.tracks[0].length, 48);
+        assert_eq!(meta.tracks[1].length, 48);
+        assert!(
+            !meta
+                .set_clip_loop(Some("  "), Some("Run"), false)
+                .unwrap()
+        );
+        assert!(!meta.tracks[0].looping);
+        assert!(!meta.tracks[1].looping);
     }
 
     #[test]

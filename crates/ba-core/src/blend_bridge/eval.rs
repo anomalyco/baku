@@ -237,7 +237,7 @@ enum Step {
     Geometry(Modifier, Option<f32>),
     #[allow(dead_code)]
     Subdivision(Modifier, u32),
-    SubdivisionUv(Modifier, u32, u8),
+    SubdivisionUv(Modifier, u32, u8, Vec<(u32, u32, f32)>),
     Profile {
         op: ba_geonodes_gpu::Bevel,
         options: BevelGeometryOptions,
@@ -763,6 +763,37 @@ fn reflect(
     )
 }
 
+fn edge_creases(file: &Blend<'_>, mesh: &Mesh) -> Vec<(u32, u32, f32)> {
+    let Ok((attrs, _)) = file.generic_attributes(mesh) else {
+        return Vec::new();
+    };
+    let Some(values) = attrs.into_iter().find_map(|attr| {
+        if attr.name != "crease_edge" || attr.domain != ba_blend::mesh::MeshDomain::Edge {
+            return None;
+        }
+        match attr.values {
+            ba_blend::mesh::AttributeValues::Float(v) => Some(v),
+            _ => None,
+        }
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let vertex_count = mesh.positions.len();
+    for (edge, &crease) in mesh.edges.iter().zip(&values) {
+        let [a, b] = *edge;
+        if a < 0 || b < 0 || a == b || !crease.is_finite() || crease <= 0.0 {
+            continue;
+        }
+        let (a, b) = (a as u32, b as u32);
+        if (a as usize) >= vertex_count || (b as usize) >= vertex_count {
+            continue;
+        }
+        out.push((a.min(b), a.max(b), crease.clamp(0.0, 1.0)));
+    }
+    out
+}
+
 fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
     // Charge every stage before allocating, including unsuccessful attempts.
     charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
@@ -939,7 +970,9 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 )?;
                 cage.validate()?;
             }
-            Step::Geometry(op, _) | Step::Subdivision(op, _) | Step::SubdivisionUv(op, _, _) => {
+            Step::Geometry(op, _)
+            | Step::Subdivision(op, _)
+            | Step::SubdivisionUv(op, _, _, _) => {
                 let limit = match step {
                     Step::Geometry(_, angle) => angle.as_ref(),
                     _ => None,
@@ -1015,21 +1048,50 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 }
                 let subsurf_uv = match step {
                     Step::Subdivision(_, quality) => Some((0, *quality)),
-                    Step::SubdivisionUv(_, quality, uv_smooth) => Some((*uv_smooth, *quality)),
+                    Step::SubdivisionUv(_, quality, uv_smooth, _) => {
+                        Some((*uv_smooth, *quality))
+                    }
                     _ => None,
                 };
-                let mut next = op.apply(&engine, &cage)?;
+                let creases: &[(u32, u32, f32)] = match step {
+                    Step::SubdivisionUv(_, _, _, c) => c.as_slice(),
+                    _ => &[],
+                };
+                let apply_creases = !creases.is_empty()
+                    && cage.vertex_count() == mesh.positions.len()
+                    && creases.iter().all(|&(a, b, _)| {
+                        (a as usize) < cage.vertex_count() && (b as usize) < cage.vertex_count()
+                    });
+                let mut sharp_edges = Vec::new();
+                let mut next = if let Modifier::Subsurf(s) = op
+                    && !s.simple
+                    && s.levels > 0
+                    && apply_creases
+                {
+                    let (next, edges) = s.apply_with_creases(&engine, &cage, creases)?;
+                    sharp_edges = edges;
+                    next
+                } else {
+                    op.apply(&engine, &cage)?
+                };
                 if let Modifier::Subsurf(s) = op
                     && s.levels > 0
                     && !s.simple
                 {
                     let corners = match step {
-                        Step::Subdivision(_, quality) | Step::SubdivisionUv(_, quality, _) => {
+                        Step::Subdivision(_, quality)
+                        | Step::SubdivisionUv(_, quality, _, _) => {
                             Some((&cage, s.levels, *quality))
                         }
                         _ => None,
                     };
-                    subdivision::project(&engine, &mut next, corners)?;
+                    subdivision::project(
+                        &engine,
+                        &mut next,
+                        corners,
+                        apply_creases,
+                        &sharp_edges,
+                    )?;
                 }
                 next.validate()?;
                 if !uv.is_empty() {
@@ -2151,7 +2213,7 @@ fn run_stack<'a>(
                     && matches!(
                         &stack[0],
                         Step::Subdivision(Modifier::Subsurf(s), _)
-                            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _)
+                            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _, _)
                             if !s.simple && (1..=6).contains(&s.levels)
                     );
                 current = Some(evaluate(
@@ -2366,7 +2428,7 @@ fn run_stack<'a>(
                 [] => (0, true),
                 [
                     Step::Subdivision(Modifier::Subsurf(s), _)
-                    | Step::SubdivisionUv(Modifier::Subsurf(s), _, _),
+                    | Step::SubdivisionUv(Modifier::Subsurf(s), _, _, _),
                 ] => (s.levels, s.simple),
                 _ => anyhow::bail!("unsupported pre-skin stack"),
             };
@@ -2460,7 +2522,7 @@ fn run_stack<'a>(
                     && matches!(
                         &stack[0],
                         Step::Subdivision(Modifier::Subsurf(s), _)
-                            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _)
+                            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _, _)
                             if !s.simple && (1..=6).contains(&s.levels)
                     );
                 current = Some(evaluate(
@@ -2781,10 +2843,21 @@ fn run_stack<'a>(
                     || u8::from(raw.int("flags") & (1 << 3) != 0),
                     |v| v.int("").clamp(0, 5) as u8,
                 );
+                let creases = if !s.simple
+                    && raw.int("flags") & (1 << 4) != 0
+                    && current
+                        .as_ref()
+                        .is_none_or(|c| c.positions.len() == source.positions.len())
+                {
+                    edge_creases(file, source)
+                } else {
+                    Vec::new()
+                };
                 stack.push(Step::SubdivisionUv(
                     op,
                     quality.clamp(1, 10) as u32,
                     uv_smooth,
+                    creases,
                 ));
                 ordered_current = after_ordered;
                 // A following Mirror compacts the source and copy in
@@ -2935,7 +3008,7 @@ fn evaluate_ordered(
             }
             Step::Geometry(Modifier::Subsurf(s), _)
             | Step::Subdivision(Modifier::Subsurf(s), _)
-            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _) => {
+            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _, _) => {
                 subdiv_order::restore(input, s.levels, &mut output).context("unordered subsurf")?;
                 if let Some(flags) = selected.as_deref_mut() {
                     let cells = 1usize
@@ -3185,7 +3258,7 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
     if let [
         Step::Geometry(Modifier::Subsurf(s), _)
         | Step::Subdivision(Modifier::Subsurf(s), _)
-        | Step::SubdivisionUv(Modifier::Subsurf(s), _, _),
+        | Step::SubdivisionUv(Modifier::Subsurf(s), _, _, _),
     ] = stack
         && s.levels == 1
     {

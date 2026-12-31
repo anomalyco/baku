@@ -1437,6 +1437,10 @@ impl NativeEngine {
     pub fn document(&self) -> &Blend<'static> {
         self.doc.blend()
     }
+    /// The document with the current frame's animated channels and drivers applied.
+    pub fn evaluated_document(&self) -> &Blend<'static> {
+        self.doc.evaluated().blend()
+    }
     /// Run a batch of authored SDNA edits (such as interactive clip switching or timeline/pose
     /// writes) without re-running CPU mesh deformation on every intermediate edit. Call
     /// [`Self::flush_deferred_eval`] before operations that consume evaluated BSG1 geometry.
@@ -1577,16 +1581,24 @@ impl NativeEngine {
                 Some(self.doc.file.document_id()),
                 None,
             )?;
+            if self.in_transaction {
+                self.doc = doc;
+                return Ok(());
+            }
             let graph = (*doc.graph).clone();
             return self.publish(doc, graph);
         }
         if self.doc.dirty {
             let flushed = self.doc.flush_document()?;
-            let graph = flushed.graph.clone();
-            if graph.root() != self.store.head().root() {
-                self.publish((*flushed).clone(), (*graph).clone())?;
-            } else {
+            if self.in_transaction {
                 self.doc = (*flushed).clone();
+            } else {
+                let graph = flushed.graph.clone();
+                if graph.root() != self.store.head().root() {
+                    self.publish((*flushed).clone(), (*graph).clone())?;
+                } else {
+                    self.doc = (*flushed).clone();
+                }
             }
         }
         Ok(())
@@ -1719,7 +1731,8 @@ impl NativeEngine {
     /// Dropping the candidate rolls back both `Err` and unwinding closures.
     pub fn transaction<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if !self.has_live_observers() {
-            let backup = self.doc.clone();
+            let mut backup = self.doc.clone();
+            backup.lazy = Arc::new(LazyDoc::default());
             let mut guard = CacheGuard {
                 doc: backup.clone(),
                 active: true,
@@ -1747,17 +1760,19 @@ impl NativeEngine {
                         return Err(error);
                     }
                     self.transaction_pending_link = outer_pending;
-                    if !self.doc.dirty && self.doc.graph.root() != self.store.head().root() {
-                        let doc = self.doc.clone();
-                        let graph = doc.graph.clone();
-                        if let Err(error) = self.publish(doc, (*graph).clone()) {
-                            self.doc = backup;
-                            guard.active = false;
-                            guard.doc.clear_caches();
-                            return Err(error);
+                    if !self.doc.dirty {
+                        if self.doc.graph.root() == self.store.head().root() {
+                            self.doc.graph = self.store.head();
+                        } else if !outer_transaction {
+                            let doc = self.doc.clone();
+                            let graph = doc.graph.clone();
+                            if let Err(error) = self.publish(doc, (*graph).clone()) {
+                                self.doc = backup;
+                                guard.active = false;
+                                guard.doc.clear_caches();
+                                return Err(error);
+                            }
                         }
-                    } else if !self.doc.dirty {
-                        self.doc.graph = self.store.head();
                     }
                     guard.active = false;
                     Ok(value)
@@ -1803,6 +1818,7 @@ impl NativeEngine {
             preserve_plan_rev_depth: 0,
             frame_eval_active: false,
         };
+        staged.doc.lazy = Arc::new(LazyDoc::default());
         let result = run(&mut staged)?;
         let changed = !blends_equal(staged.document(), self.document());
         if changed {

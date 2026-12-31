@@ -232,11 +232,11 @@ pub fn Mat.name(m: Mat) -> str needs { Baku } fails { BaError } {
 }
 /// Set the Principled BSDF base color in place with opaque alpha.
 pub fn Mat.set_base_color(m: Mat, r: f32, g: f32, b: f32) -> Mat needs { Baku } fails { BaError } {
-    m.set_base_color_rgba(r, g, b, 1.0f32)?
+    mat_set_rgba(m, BA_MAT_BASE_COLOR, r, g, b, 1.0f32)?
 }
 /// Set the Principled BSDF base color and alpha in place.
 pub fn Mat.set_base_color_rgba(m: Mat, r: f32, g: f32, b: f32, a: f32) -> Mat needs { Baku } fails { BaError } {
-    mat_set_rgba(m, BA_MAT_BASE_COLOR, r, g, b, a)?
+    mat_set_rgba(m, BA_MAT_BASE_COLOR, r, g, b, a)?.set_alpha(a)?
 }
 /// Read the Principled BSDF base color RGBA in place.
 pub fn Mat.get_base_color(m: Mat) -> [f32; 4] needs { Baku } fails { BaError } {

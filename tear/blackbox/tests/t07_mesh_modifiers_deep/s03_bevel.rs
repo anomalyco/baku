@@ -809,7 +809,6 @@ fn t07d_s03_p4_bevel_modifier_profile_angle_clamp_harden_and_vertex_affect() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-core/src/blend_bridge/bevel_vmesh.rs:468-478 — tri_corner_test takes offset_l from b.edges (which can be an unbeveled diagonal on a triangulated cube) and falls back to adj_vmesh (line 540), so profile=1.0 seg=2 overshoots the unit cube (bbox max 0.505656, vol 1.0001646 vs Blender 5.3 max 0.5, vol 1.0)"]
 fn t07d_s03_p4c_bevel_modifier_profile_one_stays_within_cube() {
     const PROP: &str = "P-BB-07D-S03-4C";
     let sb = Sandbox::new("t07-s03-4c").expect("sandbox");
@@ -991,7 +990,6 @@ fn t07d_s03_p5_bevel_ex_affect_modes_and_parameter_validation() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-core/src/bmesh/bevel.rs:137 — bmesh_ops bevel ignores schema defaults: offset defaults to 0.0 (no-op instead of 0.05) and clamp_overlap defaults to false at line 139 (instead of true)"]
 fn t07d_s03_p6_bmesh_ops_bevel_default_omission_spec_mismatch() {
     const PROP: &str = "P-BB-07D-S03-6";
     let sb = Sandbox::new("t07-s03-6").expect("sandbox");

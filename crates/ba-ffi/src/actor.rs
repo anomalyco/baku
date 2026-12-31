@@ -333,6 +333,11 @@ fn id_bytes(object: ba_blend::Value<'_>, key: &str) -> Option<Vec<u8>> {
         })
 }
 
+/// Whether a blend object carries an actor part's mark.
+pub(crate) fn is_actor_part_object(object: ba_blend::Value<'_>) -> bool {
+    parts::is_marked(object)
+}
+
 fn request(
     blend: &ba_blend::Blend<'_>,
     object: ba_blend::Value<'_>,

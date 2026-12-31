@@ -53,7 +53,8 @@ pub(super) fn power(light: &Light, pose: Mat4) -> f32 {
 /// A static Track To on the render camera is evaluated by the depsgraph
 /// even when the saved Euler transform is already close to the target.
 /// Preserve Blender's project/normalize order (constraint.cc::vectomat).
-fn track_to(file: &ba_blend::Blend<'_>) -> Option<Vec<u8>> {
+/// Returns `(owner_old, BACAM001_payload)`.
+fn track_to(file: &ba_blend::Blend<'_>) -> Option<(u64, Vec<u8>)> {
     use glam::Vec3;
     let scene = file
         .ids("GLOB")
@@ -133,11 +134,18 @@ fn track_to(file: &ba_blend::Blend<'_>) -> Option<Vec<u8>> {
             record.extend(super::geometry::color_bytes(m.col(i % 4)[i / 4]));
         }
     }
-    Some(record)
+    Some((owner.old, record))
+}
+
+/// The active render camera whose static Track To is staged as `BACAM001`.
+/// `constraints::solve` leaves its authored scene transform untouched so the
+/// native worker keeps applying the staged evaluated pose.
+pub(super) fn tracked_camera(file: &ba_blend::Blend<'_>) -> Option<u64> {
+    track_to(file).map(|(old, _)| old)
 }
 
 pub(super) fn stage_camera(file: &ba_blend::Blend<'_>, scene: &mut ba_scene_graph::Scene) {
-    if let Some(bytes) = track_to(file) {
+    if let Some((_, bytes)) = track_to(file) {
         let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
         scene.assets.0.insert(hash[..16].try_into().unwrap(), bytes);
     }

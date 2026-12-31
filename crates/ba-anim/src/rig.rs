@@ -519,7 +519,9 @@ impl Rig {
         let lookup = |name: &str| {
             let raw = file
                 .ids("OB")
-                .find(|o| o.id_name() == name)
+                .filter(|o| o.id_name() == name)
+                // A local override shadows its same-named linked reference.
+                .min_by_key(|o| o.ptr("id.lib") != 0)
                 .or_else(|| {
                     file.linked_ids()
                         .find(|id| id.code == "OB" && id.name == name)

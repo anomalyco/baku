@@ -1,6 +1,7 @@
 //! Source properties not represented by the compact entity/light records.
 //! Light linking runtime indices are evaluated data. Build the sets from
 //! authored receiver/blocker collections rather than reading saved pointers.
+use crate::blend_bridge::rigs::ObjectNames;
 use ba_blend::{Blend, Value};
 use ba_scene_graph::{Scene, wire};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -357,13 +358,10 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
     let objects: Vec<_> = file.ids("OB").collect();
     let lights = linking(&objects, "receiver_collection").unwrap_or_default();
     let shadows = linking(&objects, "blocker_collection").unwrap_or_default();
-    let mut unique = HashMap::new();
-    for o in &objects {
-        *unique.entry(o.id_name()).or_insert(0usize) += 1;
-    }
+    let names = ObjectNames::from_file(file);
     for o in objects {
         let name = o.id_name();
-        if name.is_empty() || unique[name] != 1 {
+        if name.is_empty() || !names.unique(file, name, o.old()) {
             continue;
         }
         let Some(settings) = object_settings(&o, &lights, &shadows) else {

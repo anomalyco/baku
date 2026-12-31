@@ -923,6 +923,7 @@ mod tests {
             rotation_euler: [0.0; 3],
             scale: [1.0; 3],
             bounds_local: Some((min, max)),
+            world_bounds: None,
             hide_viewport: false,
             hide_render: false,
             renders: true,

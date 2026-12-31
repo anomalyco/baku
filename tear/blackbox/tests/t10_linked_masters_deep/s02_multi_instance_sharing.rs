@@ -445,7 +445,6 @@ fn t10d_s02_instances_trs_envelope_flat_size_pbt() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-commands/src/native_core_ops/geom/capture.rs:569 — scene.object_inspect world_bbox for an instances_trs PointCloud uses the prototype mesh bounds and ignores instance placements"]
 fn t10d_s02_instances_trs_envelope_bbox_pbt() {
     let prop = "P-BB-10D-S02-2-BBOX";
     let sb = Sandbox::new("t10-s02-2-bbox").expect("sandbox");
@@ -765,7 +764,6 @@ fn t10d_s02_override_transform_independence_delete_sibling() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-blend/src/linker.rs:511 — Mode::Override allocates a local duplicate of the shared ME data-block per override, so four overrides yield 5 ME blocks"]
 fn t10d_s02_override_mesh_sharing_and_size_probe() {
     let prop = "P-BB-10D-S02-5";
     let sb = Sandbox::new("t10-s02-5").expect("sandbox");

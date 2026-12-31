@@ -849,14 +849,9 @@ fn t09d_s06_packed_vs_external_srgb_noncolor_exr_parity() {
 
 // ---------------------------------------------------------------------------
 // P-BB-09D-S06-5b: unpacked external texture missing-image contract.
-// Isolated known bug: image_load packs file bytes via create_packed_image, so
-// an image loaded without Image.pack() is still serialized packed and
-// scene.validate skips it (packedfile != 0), and reopen renders the packed
-// pixels instead of the Blender/Cycles magenta missing-image placeholder.
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "known-bug: crates/ba-ffi/src/engine/shader_ops.rs:7179 — image_load calls create_packed_image and auto-packs external images, so unpacked textures saved and reopened after source deletion report no missing_image and render packed pixels instead of magenta"]
 fn t09d_s06_unpacked_external_texture_missing_image_magenta_oracle() {
     let Some(_w) = require_cycles(P_PACK) else {
         return;

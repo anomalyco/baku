@@ -320,21 +320,29 @@ mod native {
                 );
                 assert!(link.follow("fromsock").is_some() && link.follow("tosock").is_some());
             }
-            for id in [ob, mesh, mat] {
-                assert_eq!(id.ptr("id.lib") != 0, mode == Mode::Link);
-                if mode == Mode::Override {
-                    let original = id
-                        .follow("id.override_library")
-                        .unwrap()
-                        .follow("reference")
-                        .unwrap();
-                    assert!(original.follow("id.lib").is_some());
-                }
+            assert_eq!(ob.ptr("id.lib") != 0, mode == Mode::Link);
+            if mode == Mode::Override {
+                assert_ne!(ob.ptr("id.override_library"), 0);
+                let original = ob
+                    .follow("id.override_library")
+                    .unwrap()
+                    .follow("reference")
+                    .unwrap();
+                assert_ne!(original.ptr("id.lib"), 0);
+                let original_mesh = original.follow("data").unwrap();
+                assert_eq!(original_mesh.old(), mesh.old());
+                assert_ne!(mesh.ptr("id.lib"), 0);
+            } else {
+                assert_eq!(ob.ptr("id.override_library"), 0);
             }
-            let copies = if mode == Mode::Override { 2 } else { 1 };
-            assert_eq!(doc.ids("OB").count(), base_ob + copies);
-            assert_eq!(doc.ids("ME").count(), base_me + copies);
-            assert_eq!(doc.ids("MA").count(), base_ma + copies);
+            for id in [mesh, mat] {
+                assert_eq!(id.ptr("id.lib") != 0, mode != Mode::Append);
+                assert_eq!(id.ptr("id.override_library"), 0);
+            }
+            let ob_copies = if mode == Mode::Override { 2 } else { 1 };
+            assert_eq!(doc.ids("OB").count(), base_ob + ob_copies);
+            assert_eq!(doc.ids("ME").count(), base_me + 1);
+            assert_eq!(doc.ids("MA").count(), base_ma + 1);
             match mode {
                 Mode::Append => assert_eq!(doc.libraries().count(), base_libraries),
                 Mode::Link | Mode::Override => {

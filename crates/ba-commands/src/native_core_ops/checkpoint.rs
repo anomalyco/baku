@@ -114,7 +114,9 @@ impl Staged {
                 .filter_map(|row| row["file"].as_str())
                 .filter(|file| crate::state::plain_file_name(file));
             for file in files {
-                let _ = std::fs::remove_file(blobs.join(file));
+                let blob = blobs.join(file);
+                let _ = std::fs::remove_file(&blob);
+                let _ = std::fs::remove_file(blob.with_extension("blrc"));
             }
             for hash in state.files.blobs() {
                 let _ = std::fs::remove_file(kept.join(hash));

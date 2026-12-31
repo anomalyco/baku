@@ -1488,8 +1488,15 @@ fn build_pin_plans(
         if let Some(foot_role) =
             role.filter(|r| matches!(r, HumanoidRole::LFoot | HumanoidRole::RFoot))
         {
-            let (thigh, shin, ankle, toe, left) = find_leg_chain(rig, foot_role, None)
-                .ok_or_else(|| anyhow!("leg chain missing for pinned joint `{}`", pin.joint_id))?;
+            let toe_role = if foot_role == HumanoidRole::LFoot {
+                HumanoidRole::LToe
+            } else {
+                HumanoidRole::RToe
+            };
+            let (thigh, shin, ankle, toe, left) =
+                find_leg_chain(rig, foot_role, Some(toe_role)).ok_or_else(|| {
+                    anyhow!("leg chain missing for pinned joint `{}`", pin.joint_id)
+                })?;
             let desired_rot = match target_rot {
                 Some(rot) => rot,
                 None => {
@@ -3273,6 +3280,49 @@ mod tests {
         for toe_id in ["l_ball", "r_ball"] {
             let toe = solved.joints.iter().find(|j| j.id == toe_id).unwrap();
             assert!(toe.world_pos[2] >= -0.001, "{toe_id} dipped below floor");
+        }
+    }
+
+    #[test]
+    fn floor_pinned_ankle_levels_dropped_toe_above_floor() {
+        let mut joints = humanoid();
+        for j in &mut joints {
+            if matches!(j.id.as_str(), "l_ball" | "r_ball") {
+                j.local_pos[2] = -0.03;
+                j.rest_local_pos = Some(j.local_pos);
+            }
+        }
+        let pins = vec![
+            PinConstraint {
+                joint_id: "l_ankle".to_string(),
+                mode: PinMode::Floor,
+                target_pos: [-0.10, 0.0, 0.0],
+                target_rot: None,
+            },
+            PinConstraint {
+                joint_id: "r_ankle".to_string(),
+                mode: PinMode::Floor,
+                target_pos: [0.10, 0.0, 0.0],
+                target_rot: None,
+            },
+        ];
+        let req = FullBodyIkRequest {
+            joints: joints.clone(),
+            drag: None,
+            pins,
+            balance: false,
+            floor_z: 0.0,
+            iterations: 8,
+        };
+        let solved = solve_fullbody_ik(&req).unwrap();
+        assert_pose_biomechanics(&joints, &solved);
+        for j in &solved.joints {
+            assert!(
+                j.world_pos[2] >= -1e-3,
+                "joint `{}` penetrates floor: z={}",
+                j.id,
+                j.world_pos[2]
+            );
         }
     }
 

@@ -1,3 +1,4 @@
+use crate::blend_digest::IdDigest;
 use ba_protocol::platform::scratch_dir;
 use ba_supervisor::liveness::{OwnedDir, remove_unowned_dir};
 use serde::{Deserialize, Serialize};
@@ -26,9 +27,9 @@ pub struct SnapshotMeta {
     pub created_at: f64,
     pub bytes: u64,
     pub objects: usize,
-    /// Hash of every datablock in the snapshot's uncompressed .blend, keyed by ID code and
-    /// name (crate::blend_digest::digest_blend_ids).
-    pub id_digest: BTreeMap<(String, String), u64>,
+    /// Hash of every datablock in the snapshot's uncompressed .blend, keyed by ID code, name
+    /// and (for a linked ID) library (crate::blend_digest::digest_blend_ids).
+    pub id_digest: IdDigest,
     /// The file journal's next sequence number when the snapshot was saved: its restore point for
     /// the files Baku wrote (crate::file_rollback).
     pub file_seq: u64,
@@ -447,7 +448,19 @@ impl SessionState {
             };
             let (file, reason) = match store_snapshot_blob(&snapshot.path, blobs)? {
                 Stored::Copied { file, path } => {
+                    let src_rc = snapshot.path.with_extension("blrc");
+                    let dst_rc = path.with_extension("blrc");
                     written.push(path);
+                    if src_rc.is_file() {
+                        std::fs::copy(&src_rc, &dst_rc).map_err(|e| {
+                            format!(
+                                "copy snapshot library receipts {} to {}: {e}",
+                                src_rc.display(),
+                                dst_rc.display()
+                            )
+                        })?;
+                        written.push(dst_rc);
+                    }
                     (Some(file), None)
                 }
                 Stored::Pinned { reason } => (None, Some(reason)),
@@ -629,6 +642,26 @@ impl SessionState {
                     )
                 })?;
                 moved.push(destination.clone());
+                let src_rc = source.with_extension("blrc");
+                if src_rc.is_file() {
+                    let staged_rc = stage.join(format!("{index}.blrc"));
+                    let dst_rc = destination.with_extension("blrc");
+                    std::fs::copy(&src_rc, &staged_rc).map_err(|e| {
+                        format!(
+                            "copy snapshot '{}' library receipts from {}: {e}",
+                            snapshot.name,
+                            src_rc.display()
+                        )
+                    })?;
+                    ba_protocol::platform::replace_file(&staged_rc, &dst_rc).map_err(|e| {
+                        format!(
+                            "move snapshot '{}' library receipts to {}: {e}",
+                            snapshot.name,
+                            dst_rc.display()
+                        )
+                    })?;
+                    moved.push(dst_rc);
+                }
                 paths.push(destination);
             }
             Ok(paths)
@@ -736,6 +769,7 @@ impl SessionState {
     pub fn clear_snapshots(&mut self) {
         for meta in self.snapshots.values() {
             let _ = std::fs::remove_file(&meta.path);
+            let _ = std::fs::remove_file(meta.path.with_extension("blrc"));
         }
         self.snapshots.clear();
         self.snapshot_order.clear();
@@ -869,19 +903,25 @@ fn resolve_blob(dir: &Path, file: &str) -> Result<PathBuf, String> {
     Ok(dir.join(file))
 }
 
-fn digest_rows(digest: &BTreeMap<(String, String), u64>) -> Vec<Value> {
+fn digest_rows(digest: &IdDigest) -> Vec<Value> {
     digest
         .iter()
-        .map(|((code, name), hash)| json!([code, name, hash]))
+        .map(|((code, name, library), hash)| {
+            let name = match library {
+                Some(library) => format!("{library}\0{name}"),
+                None => name.clone(),
+            };
+            json!([code, name, hash])
+        })
         .collect()
 }
 
 /// Tuple map keys cannot be JSON object keys, so rows are `[id code, name, hash]`.
-fn digest_from_rows(
-    snapshot: &str,
-    value: Option<&Value>,
-) -> Result<BTreeMap<(String, String), u64>, String> {
-    let mut digest = BTreeMap::new();
+/// A linked ID carries its library as `<library>\0<name>` in the name field: ID names are
+/// C strings and cannot contain NUL, so old rows (no NUL) still decode as local IDs and
+/// the row stays three fields.
+fn digest_from_rows(snapshot: &str, value: Option<&Value>) -> Result<IdDigest, String> {
+    let mut digest = IdDigest::new();
     let Some(value) = value else {
         return Ok(digest);
     };
@@ -902,7 +942,11 @@ fn digest_from_rows(
         let hash = parts[2]
             .as_u64()
             .ok_or_else(|| format!("snapshot '{snapshot}' digest row has no hash"))?;
-        digest.insert((code.to_string(), name.to_string()), hash);
+        let (name, library) = match name.split_once('\0') {
+            Some((library, name)) => (name.to_string(), Some(library.to_string())),
+            None => (name.to_string(), None),
+        };
+        digest.insert((code.to_string(), name, library), hash);
     }
     Ok(digest)
 }
@@ -1005,10 +1049,10 @@ mod tests {
         SessionState::in_dir(session, owner)
     }
 
-    fn digest(entries: &[(&str, &str, u64)]) -> BTreeMap<(String, String), u64> {
+    fn digest(entries: &[(&str, &str, u64)]) -> IdDigest {
         entries
             .iter()
-            .map(|(code, name, hash)| ((code.to_string(), name.to_string()), *hash))
+            .map(|(code, name, hash)| ((code.to_string(), name.to_string(), None), *hash))
             .collect()
     }
 
@@ -1018,7 +1062,7 @@ mod tests {
         bytes: &[u8],
         parent: Option<&str>,
         note: &str,
-        id_digest: BTreeMap<(String, String), u64>,
+        id_digest: IdDigest,
     ) -> SnapshotMeta {
         let path = state.scratch_dir.join(format!("{name}.blend"));
         std::fs::write(&path, bytes).expect("write snapshot blob");
@@ -1124,6 +1168,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn digest_rows_round_trip_a_linked_library() {
+        let mut ids = IdDigest::new();
+        ids.insert(("LI".to_string(), "master".to_string(), None), 1);
+        ids.insert(("OB".to_string(), "Root".to_string(), None), 2);
+        ids.insert(
+            (
+                "OB".to_string(),
+                "Root".to_string(),
+                Some("master".to_string()),
+            ),
+            3,
+        );
+        let rows = digest_rows(&ids);
+        assert!(
+            rows.iter()
+                .all(|row| row.as_array().is_some_and(|r| r.len() == 3))
+        );
+        let value = serde_json::Value::Array(rows);
+        assert_eq!(digest_from_rows("s", Some(&value)).unwrap(), ids);
+    }
+
     /// A park written before file rollback (a manifest with no files and snapshots with no
     /// file_seq) loads: the journal starts empty, each snapshot's restore point at 0.
     #[test]
@@ -1217,7 +1283,7 @@ mod tests {
                 objects: 0,
                 loaded_source: None,
                 access: SceneAccess::default(),
-                id_digest: BTreeMap::new(),
+                id_digest: IdDigest::new(),
                 file_seq: 0,
             },
         );

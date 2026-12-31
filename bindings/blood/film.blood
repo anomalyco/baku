@@ -471,7 +471,7 @@ pub fn Obj.constraint(o: Obj, kind: ConstraintKind, target: Obj, influence: f32)
         .CopyTransforms => BA_CONSTRAINT_COPY_TRANSFORMS,
         .ChildOf => BA_CONSTRAINT_CHILD_OF,
     }
-    expect_ok(Baku.object_add_constraint(o.scene.handle, o.id, k, target.id, influence, 0u32, 1u32))?
+    expect_ok(Baku.object_add_constraint(o.scene.handle, o.id, k, target.id, influence, 5u32, 1u32))?
     o
 }
 pub fn Obj.track_to(o: Obj, target: Obj, influence: f32, track_axis: u32, up_axis: u32) -> Obj needs { Baku } fails { BaError } {

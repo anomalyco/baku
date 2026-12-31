@@ -667,7 +667,6 @@ fn t06d_s04_01_reparent_unparent_subtree_drop_world_pbt() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "known-bug: crates/ba-ffi/src/engine/object_ops.rs:192 — Obj.move_by adds the delta to local location instead of calling translate_world, so world-space moves under rotated/scaled parents are wrong"]
 fn t06d_s04_02_move_by_world_space_under_reparented_parent_pbt() {
     const PROP: &str = "P-BB-06D-S04-2";
     let sb = Sandbox::new("t06-s04-2").expect("sandbox");
@@ -1046,7 +1045,6 @@ fn t06d_s04_03_delete_root_mid_leaf_parent_survival_e2e() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "known-bug: crates/ba-ffi/src/engine/object_ops.rs:249 — set_parent writes only the parent pointer and leaves partype=7/parsubstr, so a bone-parented object reparented to a plain mesh stays classified under the old bone instead of the object's children"]
 fn t06d_s04_04_bone_parent_reparent_to_object_clears_type_e2e() {
     const PROP: &str = "P-BB-06D-S04-4";
     let sb = Sandbox::new("t06-s04-4").expect("sandbox");
@@ -1409,7 +1407,6 @@ fn t06d_s04_06_save_reopen_reparented_parent_inverse_e2e() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "known-bug: crates/ba-ffi/src/engine/object_ops.rs:192 — Obj.move_by adds the delta to local location instead of calling translate_world, so world-space moves under rotated/scaled parents are wrong"]
 fn t06d_s04_06b_save_reopen_move_by_world_space_e2e() {
     const PROP: &str = "P-BB-06D-S04-6b";
     let sb = Sandbox::new("t06-s04-6b").expect("sandbox");

@@ -9,13 +9,13 @@
 use super::support::{elapsed_ms, i64_param, invalid_state, not_found, shim, validation};
 use super::{NativeCommandContext, NativeRegistry};
 use crate::SessionState;
-use crate::blend_digest::{IdDigestCategory, diff_id_digests, digest_blend_ids_doc};
+use crate::blend_digest::{IdDigest, IdDigestCategory, diff_id_digests, digest_blend_ids_doc};
 use crate::state::{SceneAccess, SnapshotMeta};
 use ba_blend::{Blend, Endian};
 use ba_core::dom::NativeEngine;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Datablock kinds other than objects and materials that snapshot.diff reports, in order.
@@ -31,8 +31,6 @@ const OTHER_KINDS: [&str; 10] = [
     "node_trees",
     "other",
 ];
-
-type IdDigest = BTreeMap<(String, String), u64>;
 
 fn now_epoch() -> f64 {
     SystemTime::now()
@@ -177,7 +175,7 @@ fn require_snapshot<'a>(
 }
 
 fn object_count(ids: &IdDigest) -> usize {
-    ids.keys().filter(|(code, _)| code == "OB").count()
+    ids.keys().filter(|(code, _, _)| code == "OB").count()
 }
 
 /// The snapshot one step back: the parent, else the one created before it.
@@ -305,6 +303,26 @@ fn save(
             state.scratch_dir.display()
         ))
     })?;
+    let receipts_path = path.with_extension("blrc");
+    match state.inputs.encode_libraries() {
+        Ok(Some(receipts)) => {
+            std::fs::write(&receipts_path, receipts).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::BlenderError,
+                    format!("Could not write snapshot library receipts for '{name}': {e}"),
+                )
+            })?;
+        }
+        Ok(None) => {
+            let _ = std::fs::remove_file(&receipts_path);
+        }
+        Err(message) => {
+            return Err(CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Could not record snapshot library receipts for '{name}': {message}"),
+            ));
+        }
+    }
     let save_ms = elapsed_ms(started);
     let objects = object_count(&id_digest);
     // Re-saving an existing name overwrites in place and keeps its slot in
@@ -386,8 +404,29 @@ fn restore_to(
     let refuse = state.file_run.is_some();
     let plan = state.plan_files(file_seq, file_cap, false, refuse)?;
 
+    let receipts_path = path.with_extension("blrc");
+    let restored_inputs = match std::fs::read(&receipts_path) {
+        Ok(bytes) => crate::render_inputs::Inputs::from_libraries(&bytes).map_err(|message| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Could not read snapshot library receipts for '{name}': {message}"),
+            )
+            .with_hint("The snapshot library receipts may be corrupt; save a fresh checkpoint.")
+        })?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(err) => {
+            return Err(CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Could not read snapshot library receipts for '{name}': {err}"),
+            ));
+        }
+    };
+
     let started = Instant::now();
-    let objects = engine.file_open_copy(&path).map_err(|e| {
+    // Restore the exact stream file_save_exact wrote instead of reloading linked libraries from
+    // disk, so snapshot.diff against the restored snapshot stays empty and disk edits stay gated
+    // by the saved library receipts.
+    let objects = engine.file_open_exact(&path).map_err(|e| {
         shim(e).with_hint("The snapshot .blend may be corrupt; save a fresh checkpoint.")
     })?;
     engine.stop_renderer();
@@ -414,8 +453,9 @@ fn restore_to(
     state.replica_sync = None;
     #[cfg(feature = "farm")]
     state.clear_remote_scene();
-    // What the replaced scene read from disk is not what the snapshot's scene reads.
-    state.inputs = Default::default();
+    // What the replaced scene read from disk is not what the snapshot's scene reads;
+    // keep only the linked-library receipts stamped when this snapshot was saved.
+    state.inputs = restored_inputs;
     state.current_snapshot = Some(name.to_string());
     state.dirty = false;
     // The snapshot was opened while the files written since were still on disk: once they

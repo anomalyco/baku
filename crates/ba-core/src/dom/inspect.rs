@@ -900,7 +900,9 @@ fn object_data_json(file: &Blend<'_>, eval_file: &Blend<'_>, object: &Object) ->
     }
 }
 
-fn camera_has_world_offset(object: &Object, raw: Option<Value<'_>>) -> bool {
+/// Whether the object's world matrix is moved off its own stored location, rotation and
+/// scale: a parent or constraint moves it, or a stored offset changes object.matrix_world.
+fn object_has_world_offset(object: &Object, raw: Option<Value<'_>>) -> bool {
     if object.parent.is_some() || raw.is_some_and(|r| r.ptr("constraints.first") != 0) {
         return true;
     }
@@ -989,10 +991,11 @@ fn world_value(_file: &Blend<'_>, scene: Value<'_>) -> Json {
 // Rows and detailed objects
 // ---------------------------------------------------------------------------
 
-fn basic_scene_rows(file: &Blend<'_>, _scene: Value<'_>) -> Json {
+fn basic_scene_rows(file: &Blend<'_>, eval_file: &Blend<'_>, _scene: Value<'_>) -> Json {
     let mut rows = Vec::new();
     for object in file.objects() {
         let raw = file.get(object.old);
+        let custom_raw = eval_file.get(object.old).or(raw);
         let parent = object
             .parent
             .and_then(|old| name_of_old(file, old))
@@ -1013,7 +1016,7 @@ fn basic_scene_rows(file: &Blend<'_>, _scene: Value<'_>) -> Json {
             "parent": parent,
             "modifiers_count": modifiers.len() as i64,
             "drivers_count": drivers,
-            "custom_props": object_custom_props(raw),
+            "custom_props": object_custom_props(custom_raw),
         }));
     }
     Json::Array(rows)
@@ -1070,16 +1073,17 @@ fn full_object_row(
     row.insert("modifiers".into(), Json::Array(modifiers));
     row.insert("constraints".into(), Json::Array(constraints));
     row.insert("materials".into(), Json::Array(materials));
+    let custom_raw = eval_file.get(object.old).or(raw);
     row.insert(
         "custom_props".into(),
-        Json::Object(object_custom_props(raw)),
+        Json::Object(object_custom_props(custom_raw)),
     );
     if (object.kind == "CAMERA" || object.kind == "LIGHT")
         && let Some(data) = object_data_json(file, eval_file, object)
     {
         row.insert("data".into(), data);
     }
-    if object.kind == "CAMERA" && camera_has_world_offset(object, raw) {
+    if object_has_world_offset(object, raw) {
         row.insert(
             "matrix_world".into(),
             world_matrix_json(snapshot, snap_map, object),
@@ -1203,7 +1207,8 @@ fn scene_full_collections(file: &Blend<'_>, scene: Value<'_>) -> Json {
 fn scene_inspect_value(engine: &NativeEngine) -> Result<Json> {
     let scene = scene_value(engine)?;
     let file = engine.document();
-    let rows = basic_scene_rows(file, scene);
+    let eval_file = engine.doc.evaluated().blend();
+    let rows = basic_scene_rows(file, eval_file, scene);
     let camera = scene.ptr("camera");
     let camera = name_of_old(file, camera)
         .map(Json::String)
@@ -1362,6 +1367,50 @@ fn sample_object_transform(file: &Blend<'_>, object: &mut Object, frame: f32) {
     }
 }
 
+fn sample_shape_key_values(
+    blend: &Blend<'_>,
+    keys: &ba_blend::shape::ShapeKeys,
+    frame: f32,
+) -> Vec<f32> {
+    let base: Vec<f32> = keys.blocks.iter().map(|block| block.value).collect();
+    if !frame.is_finite() {
+        return base;
+    }
+    let Some(key) = blend.get(keys.old).filter(|value| value.ty() == "Key") else {
+        return base;
+    };
+    let Some(data) = ba_blend::rig::anim_data(key) else {
+        return base;
+    };
+    let actions: Vec<_> = blend.actions().collect();
+    let stacks = ba_anim::fmodifier::stacks(blend, &actions);
+    let Ok(mut values) = ba_anim::action::evaluate_with(
+        &data,
+        &actions,
+        frame,
+        &ba_anim::action::Values::new(),
+        &stacks,
+    ) else {
+        return base;
+    };
+    if key
+        .follow("adt")
+        .is_some_and(|adt| adt.ptr("drivers.first") != 0)
+        && let Ok(drivers) = ba_anim::driver::Drivers::read_at(key, frame)
+    {
+        let mut driven = values.clone();
+        if drivers.evaluate(frame, &mut driven).is_ok() {
+            values = driven;
+        }
+    }
+    let mut weights = base.clone();
+    let mut time = keys.time;
+    if ba_anim::binding::apply_shapes(&values, keys, &mut weights, &mut time).is_err() {
+        return base;
+    }
+    weights
+}
+
 fn object_detail_value(
     engine: &NativeEngine,
     name: &str,
@@ -1517,21 +1566,29 @@ fn object_detail_value(
         })
         .collect();
     out.insert("materials".into(), Json::Array(materials));
+    let custom_raw = eval_file.and_then(|f| f.get(object.old)).or(raw);
     out.insert(
         "custom_props".into(),
-        Json::Object(object_custom_props(raw)),
+        Json::Object(object_custom_props(custom_raw)),
     );
     let data = raw.and_then(|r| r.follow("data"));
     if let Some(data) = data
         && let Ok(Some(keys)) = ba_blend::shape::shape_keys(data)
     {
+        let sampled = evaluate
+            .then(|| sample_shape_key_values(eval_file.unwrap_or(file), &keys, sample_frame));
         let blocks: Vec<Json> = keys
             .blocks
             .into_iter()
-            .map(|kb| {
+            .enumerate()
+            .map(|(index, kb)| {
+                let value = sampled
+                    .as_ref()
+                    .and_then(|weights| weights.get(index).copied())
+                    .unwrap_or(kb.value);
                 json!({
                     "name": kb.name,
-                    "value": jf(kb.value),
+                    "value": jf(value),
                     "slider_min": jf(kb.slider_min),
                     "slider_max": jf(kb.slider_max),
                 })
@@ -1938,7 +1995,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
                 let mut cd = Map::new();
                 cd.insert("name".into(), Json::String(object.name.clone()));
                 cd.extend(camera_data_json(cam));
-                if camera_has_world_offset(object, file.get(object.old)) {
+                if object_has_world_offset(object, file.get(object.old)) {
                     cd.insert(
                         "matrix_world".into(),
                         world_matrix_json(&snapshot, &snap_map, object),
@@ -1997,7 +2054,8 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
     let mut anchors = Vec::new();
     for object in &objects {
         let raw = file.get(object.old);
-        let props = object_custom_props_ui(raw);
+        let evaluated_raw = eval_file.get(object.old).or(raw);
+        let props = object_custom_props_ui(evaluated_raw);
         if !props.is_empty() {
             custom_props.push(json!({
                 "object": object.name,
@@ -2005,7 +2063,7 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
             }));
         }
         if object.kind == "EMPTY"
-            && let Some(root) = raw.and_then(id_property_group)
+            && let Some(root) = evaluated_raw.and_then(id_property_group)
             && let Some(anchor) = idprop_members(root)
                 .into_iter()
                 .find(|p| p.string("name") == "anchor")
@@ -2307,6 +2365,42 @@ mod tests {
         assert_eq!(detail_op["mesh"]["polygons"], 6);
 
         assert!(engine.object_inspect("Missing").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parented_object_rows_report_matrix_world() -> Result<()> {
+        use crate::dom::{Kind, ResetSpec};
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let light = engine.find(Kind::Object, "Light")?;
+        engine.set_vec(light, "location", &[2.0, 0.0, 0.0])?;
+        engine.set_vec(cube, "location", &[1.0, 0.0, 0.0])?;
+        engine.set_ptr(cube, "parent", Some(light))?;
+        let rows = engine.inspect_objects(false)?;
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row["name"] == name)
+                .unwrap_or_else(|| panic!("{name} row missing"))
+        };
+        assert_eq!(row("Cube")["location"], json!([1.0, 0.0, 0.0]));
+        assert_eq!(
+            row("Cube")["matrix_world"],
+            json!([
+                [1.0, 0.0, 0.0, 3.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+        );
+        // An unparented object with a plain transform keeps omitting matrix_world.
+        assert!(row("Light").get("matrix_world").is_none());
         Ok(())
     }
 

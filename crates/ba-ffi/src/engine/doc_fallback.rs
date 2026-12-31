@@ -1642,13 +1642,20 @@ pub extern "C" fn ba_object_move_by(scene: u64, id: u32, dx: f32, dy: f32, dz: f
                 super::object_ops::move_by(ctx, id, dx, dy, dz)
             });
         }
-        with(&SCENES, scene, |doc| {
-            let mut transform = fallback_object_transform(doc, id)?;
-            transform.location[0] += dx;
-            transform.location[1] += dy;
-            transform.location[2] += dz;
-            super::check_finite3(transform.location, "location")?;
-            fallback_set_object_transform(doc, id, transform)
+        with(&SCENES, scene, |doc| match decode_fb_object(doc, id)? {
+            FbObject::Mesh(_) => {
+                fallback_translate_mesh_world(doc, id, Vec3::from_array(delta))?;
+                doc.edited = true;
+                Ok(())
+            }
+            FbObject::Light(_) | FbObject::Camera(_) => {
+                let mut transform = fallback_object_transform(doc, id)?;
+                transform.location[0] += dx;
+                transform.location[1] += dy;
+                transform.location[2] += dz;
+                super::check_finite3(transform.location, "location")?;
+                fallback_set_object_transform(doc, id, transform)
+            }
         })
     })
 }

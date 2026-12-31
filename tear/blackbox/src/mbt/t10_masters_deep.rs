@@ -1,10 +1,9 @@
-//! M-BB-10D-1: Linked-master lifecycle model (master_a + mid_b -> shot).
+//! M-BB-10D-1: Linked-master lifecycle model (master_a -> mid_b -> shot).
 //!
-//! Authors master_a.blend (a parameterized box) and an independent mid_b.blend
-//! (MidBox) with a short-lived helper daemon, then drives a separate shot daemon
-//! that links overrides of master_a and mid_b directly into shot (avoiding the
-//! nested-override duplicate-ID-address bug at crates/ba-blend/src/linker.rs:1749-1801,
-//! pinned in t10d_s03_tri_level_chain_master_edit_propagates_across_reopen) and
+//! Authors master_a.blend (a parameterized box) and mid_b.blend, which links an
+//! override of master_a's Root and parents it under its local MidBox, then
+//! drives a separate shot daemon that links mid_b's MidBox hierarchy as an
+//! override so master_a arrives transitively (master_a -> mid_b -> shot) and
 //! adds a local instance with its own override. Override move/rotate/scale/visibility, local instance
 //! add/delete, master_a edits on disk, snapshot save/restore and shot
 //! save/reopen are checked against independent world-matrix, evaluated mesh
@@ -25,6 +24,7 @@ use tear_host::{ErasedTest, Failure, TestInfo, g};
 
 const PROP: &str = "M-BB-10D-1";
 const BUG: &str = "mbb10d-drop-override-or-stale";
+const MIDBOX_WORLD_LOC: [f64; 3] = [0.0, -1.0, 0.4];
 
 const MASTER_A_BLOOD: &str = r#"use baku;
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
@@ -42,7 +42,10 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 const MID_B_BLOOD: &str = r#"use baku;
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let size = baku.arg_f32("size", 0.8)
-    let _ = s.box("MidBox", size, size, size)?.at(0.0, -0.5, size * 0.5)?
+    let master = baku.arg_str("master", "")
+    let midbox = s.box("MidBox", size, size, size)?.at(0.0, -0.5, size * 0.5)?
+    let parts = s.link_asset(master, "Root", true)?
+    let _ = parts[0].parent(midbox)?
     s.sky(0.05, 0.05, 0.05)?
 }
 "#;
@@ -50,10 +53,12 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 const SHOT_PREP_BLOOD: &str = r#"use baku;
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let x = baku.arg_f32("x", 0.0)
+    let mid = baku.arg_str("mid", "")
     let root = baku.arg_str("root", "Root")
     let midbox = baku.arg_str("midbox", "MidBox")
-    let _ = s.object(root)?.at(x, 0.0, 0.5)?
+    let _ = s.link_asset(mid, midbox, true)?
     let _ = s.object(midbox)?.at(0.0, -1.0, 0.4)?
+    let _ = s.object(root)?.at(x, 0.0, 0.5)?
     s.sky(0.25, 0.25, 0.25)?
     s.light(baku.point(900.0, 0.5).at(2.0, -3.0, 3.0))?
     s.shot(baku.Shot { frame: 0u32, name: "Main", camera: baku.camera(50.0).at(0.0, -4.0, 1.5).look_at(0.0, 0.0, 0.5) })?
@@ -263,12 +268,14 @@ struct SnapModel {
     loc_x: f64,
     loc_z: f64,
     loaded_version: i32,
+    receipt_version: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
 struct Model {
     master_version: i32,
     master_hash: String,
+    mid_hash: String,
     master_present: bool,
     linked: bool,
     loaded_version: Option<i32>,
@@ -328,7 +335,7 @@ impl AppTest for MastersDeepModel {
         TestInfo {
             id: "bb_t10_masters_deep".into(),
             description: Some(
-                "Linked master lifecycle (master_a + mid_b linked into shot): override transforms/visibility, local instances, master edit staleness, save/reopen propagation, snapshot restore and fail-closed render (M-BB-10D-1)".into(),
+                "Linked master lifecycle (master_a -> mid_b -> shot nested chain): override transforms/visibility, local instances, master edit staleness, save/reopen propagation, snapshot restore and fail-closed render (M-BB-10D-1)".into(),
             ),
             max_steps: Some(8),
             bug: Some(BUG.into()),
@@ -376,7 +383,10 @@ impl AppTest for MastersDeepModel {
                 )
             })?;
             let _ = client.ok("session.reset", json!({}))?;
-            let mid_args = vec!["size=0.8".to_owned()];
+            let mid_args = vec![
+                "size=0.8".to_owned(),
+                format!("master={}", master_a.to_string_lossy()),
+            ];
             let _ = run_blood(&mut client, &cwd, MID_B_BLOOD, &mid_args)?;
             let _ = client.ok("session.save", json!({"path": &mid_b, "copy": false}))?;
         }
@@ -385,6 +395,7 @@ impl AppTest for MastersDeepModel {
         let daemon = Daemon::start_isolated(DaemonOpts::direct("bbt10d-shot"))?;
         ctx.state.master_version = 0;
         ctx.state.master_hash = hash_file(&master_a);
+        ctx.state.mid_hash = hash_file(&mid_b);
         ctx.state.master_present = true;
         Ok(App {
             daemon,
@@ -455,7 +466,7 @@ impl AppTest for MastersDeepModel {
             out.push(Choice::exact(Op::SaveShot).weight(4));
             if state.saved {
                 // Keep save/reopen well represented in short runs so the
-                // non-nested link round-trip is exercised reliably.
+                // nested master_a -> mid_b -> shot link round-trip is exercised reliably.
                 out.push(Choice::exact(Op::ReopenShot).weight(10));
             }
         } else {
@@ -498,60 +509,16 @@ impl AppTest for MastersDeepModel {
         match action {
             Op::LinkShot => {
                 let _ = client.ok("session.reset", json!({}))?;
-                // Link master_a and mid_b directly (two independent libraries,
-                // no nested override chain) to avoid the pinned duplicate
-                // ID address bug at crates/ba-blend/src/linker.rs:1749-1801
-                // (t10d_s03_tri_level_chain_master_edit_propagates_across_reopen).
-                let mut names: Vec<String> = Vec::new();
-                for (path, object) in [(&app.master_a, "Root"), (&app.mid_b, "MidBox")] {
-                    let loaded = client.ok(
-                        "asset.load",
-                        json!({
-                            "path": path,
-                            "datablocks": {"objects": [object]},
-                            "link": true,
-                            "override": true,
-                        }),
-                    )?;
-                    let reported: Vec<String> = loaded["datablocks"]["objects"]
-                        .as_array()
-                        .map(|rows| {
-                            rows.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if reported.len() != 1 {
-                        return Err(Failure::assert(
-                            format!("{PROP}@asset.load"),
-                            format!("asset.load did not report one override root: {loaded}"),
-                        ));
-                    }
-                    let outside = loaded["not_in_scene"]
-                        .as_array()
-                        .is_some_and(|rows| !rows.is_empty());
-                    if outside {
-                        return Err(Failure::assert(
-                            format!("{PROP}@asset.load"),
-                            format!("linked overrides must be in the active scene: {loaded}"),
-                        ));
-                    }
-                    names.extend(reported);
-                }
-                if names.len() != 2 {
-                    return Err(Failure::assert(
-                        format!("{PROP}@asset.load"),
-                        format!("asset.load did not report both override roots: {names:?}"),
-                    ));
-                }
-                let root_name = names[0].clone();
-                let midbox_name = names[1].clone();
+                // Link mid_b's MidBox hierarchy as an override; master_a's Root arrives as a
+                // nested transitive override (master_a -> mid_b -> shot).
+                let root_name = "Root".to_owned();
+                let midbox_name = "MidBox".to_owned();
                 app.root_name = root_name.clone();
                 app.midbox_name = midbox_name.clone();
                 let args = vec![
                     format!("root={root_name}"),
                     format!("midbox={midbox_name}"),
+                    format!("mid={}", app.mid_b.to_string_lossy()),
                     "x=0".to_owned(),
                 ];
                 let _ = run_blood(&mut client, &cwd, SHOT_PREP_BLOOD, &args)?;
@@ -607,6 +574,8 @@ impl AppTest for MastersDeepModel {
                     let _ = run_blood(&mut client, &cwd, ROOT_TRANSFORM_BLOOD, &args)?;
                 }
                 ctx.state.root_rot = nr;
+                ctx.state.root_loc_x = f64::from(ctx.state.root_x);
+                ctx.state.root_loc_z = 0.5;
                 Ok(json!({"rot": nr}))
             }
             Op::ScaleOverride { scale } => {
@@ -626,6 +595,8 @@ impl AppTest for MastersDeepModel {
                     let _ = run_blood(&mut client, &cwd, ROOT_TRANSFORM_BLOOD, &args)?;
                 }
                 ctx.state.root_scale = ns;
+                ctx.state.root_loc_x = f64::from(ctx.state.root_x);
+                ctx.state.root_loc_z = 0.5;
                 Ok(json!({"scale": ns}))
             }
             Op::ToggleVisible => {
@@ -641,6 +612,8 @@ impl AppTest for MastersDeepModel {
                     let _ = run_blood(&mut client, &cwd, ROOT_TRANSFORM_BLOOD, &args)?;
                 }
                 ctx.state.root_hidden = hidden;
+                ctx.state.root_loc_x = f64::from(ctx.state.root_x);
+                ctx.state.root_loc_z = 0.5;
                 Ok(json!({"hidden": hidden}))
             }
             Op::AddInstance { x } => {
@@ -753,6 +726,7 @@ impl AppTest for MastersDeepModel {
                     loc_x: ctx.state.root_loc_x,
                     loc_z: ctx.state.root_loc_z,
                     loaded_version: ctx.state.loaded_version.unwrap_or(0),
+                    receipt_version: ctx.state.receipt_version,
                 };
                 let _ = client.ok(
                     "snapshot.save",
@@ -769,37 +743,29 @@ impl AppTest for MastersDeepModel {
                     )
                 })?;
                 let _ = client.ok("snapshot.restore", json!({"name": "s1"}))?;
-                let mut loc_x = snap.loc_x;
-                let mut loc_z = snap.loc_z;
-                let loaded_version = if ctx.state.master_present {
-                    if loc_matches_master(loc_x, loc_z, snap.loaded_version) {
-                        let base = master_base_loc(ctx.state.master_version);
-                        loc_x = base[0];
-                        loc_z = base[2];
-                    }
-                    ctx.state.master_version
-                } else {
-                    snap.loaded_version
-                };
                 ctx.state.root_x = snap.x;
-                ctx.state.root_loc_x = loc_x;
-                ctx.state.root_loc_z = loc_z;
+                ctx.state.root_loc_x = snap.loc_x;
+                ctx.state.root_loc_z = snap.loc_z;
                 ctx.state.root_rot = snap.rot;
                 ctx.state.root_scale = snap.scale;
                 ctx.state.root_hidden = snap.hidden;
                 ctx.state.has_instance = snap.has_instance;
                 ctx.state.inst_x = snap.inst_x;
-                ctx.state.loaded_version = Some(loaded_version);
-                ctx.state.receipt_version = ctx
-                    .state
-                    .master_present
-                    .then_some(ctx.state.master_version);
+                ctx.state.loaded_version = Some(snap.loaded_version);
+                ctx.state.receipt_version = snap.receipt_version;
                 Ok(json!({"restored": "s1"}))
             }
             Op::Render => {
                 let stale = !ctx.state.master_present
                     || ctx.state.loaded_version != Some(ctx.state.master_version)
                     || ctx.state.receipt_version != Some(ctx.state.master_version);
+                if stale && bug && ctx.state.master_present {
+                    // Planted bug: re-bless a stale master by reopening before rendering.
+                    let blessed = app.project.path().join("blessed.blend");
+                    let _ = client.ok("session.save", json!({"path": &blessed, "copy": false}))?;
+                    let _ = client.ok("session.reset", json!({}))?;
+                    let _ = client.ok("session.open", json!({"path": &blessed}))?;
+                }
                 let _ = fs::remove_file(&app.render_png);
                 let reply = client.call(
                     "render.frame",
@@ -862,6 +828,16 @@ impl AppTest for MastersDeepModel {
             return Err(Failure::assert(
                 format!("{PROP}@master-aside"),
                 "hidden master_a aside file is missing",
+            ));
+        }
+        let mid_current = hash_file(&app.mid_b);
+        if mid_current != state.mid_hash {
+            return Err(Failure::assert(
+                format!("{PROP}@mid-hash"),
+                format!(
+                    "mid_b BLAKE3 {mid_current} expected {} (shot ops must never mutate the intermediate master)",
+                    state.mid_hash
+                ),
             ));
         }
         if state.saved {
@@ -962,7 +938,31 @@ impl AppTest for MastersDeepModel {
                     ),
                 ));
             }
-            let want_world = expected_world(want_loc, state.root_rot, state.root_scale);
+            if root["parent"].as_str() != Some(midbox_name.as_str()) {
+                return Err(Failure::assert(
+                    format!("{PROP}@root-parent"),
+                    format!(
+                        "Root parent {:?} expected {:?} (nested master_a -> mid_b -> shot)",
+                        root["parent"], midbox_name
+                    ),
+                ));
+            }
+            let root_materials: Vec<&str> = root["materials"]
+                .as_array()
+                .map(|rows| rows.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if root_materials != ["MasterMat"] {
+                return Err(Failure::assert(
+                    format!("{PROP}@root-material"),
+                    format!("Root materials {root_materials:?} expected [MasterMat]"),
+                ));
+            }
+            let want_world_loc = [
+                MIDBOX_WORLD_LOC[0] + want_loc[0],
+                MIDBOX_WORLD_LOC[1] + want_loc[1],
+                MIDBOX_WORLD_LOC[2] + want_loc[2],
+            ];
+            let want_world = expected_world(want_world_loc, state.root_rot, state.root_scale);
             let rows = root["world_matrix"].as_array().ok_or_else(|| {
                 Failure::assert(
                     format!("{PROP}@override-matrix"),
@@ -1005,7 +1005,7 @@ impl AppTest for MastersDeepModel {
             let side = a_side(loaded_version) * f64::from(state.root_scale);
             let hx = 0.5 * side * (theta.cos().abs() + theta.sin().abs());
             let half = [hx, hx, 0.5 * side];
-            let center = want_loc;
+            let center = want_world_loc;
             check_mesh(
                 &mut client,
                 &root_name,
@@ -1018,17 +1018,40 @@ impl AppTest for MastersDeepModel {
             let midbox = client
                 .call("scene.object_inspect", json!({"name": &midbox_name}))?
                 .expect_ok(&format!("{PROP}@midbox-inspect"))?;
+            if midbox["parent"].as_str().is_some() {
+                return Err(Failure::assert(
+                    format!("{PROP}@midbox-parent"),
+                    format!(
+                        "MidBox must stay a root object, got parent {:?}",
+                        midbox["parent"]
+                    ),
+                ));
+            }
             let mid_loc = json_vec3(&midbox["transform"]["location"]);
-            if !vec3_near(mid_loc, [0.0, -1.0, 0.4], 1e-3) {
+            if !vec3_near(mid_loc, MIDBOX_WORLD_LOC, 1e-3) {
                 return Err(Failure::assert(
                     format!("{PROP}@midbox-transform"),
-                    format!("MidBox location {mid_loc:?} expected [0,-1,0.4]"),
+                    format!("MidBox location {mid_loc:?} expected {MIDBOX_WORLD_LOC:?}"),
+                ));
+            }
+            let mid_rot = json_vec3(&midbox["transform"]["rotation_euler"]);
+            if !vec3_near(mid_rot, [0.0, 0.0, 0.0], 1e-3) {
+                return Err(Failure::assert(
+                    format!("{PROP}@midbox-transform"),
+                    format!("MidBox rotation {mid_rot:?} expected [0,0,0]"),
+                ));
+            }
+            let mid_scale = json_vec3(&midbox["transform"]["scale"]);
+            if !vec3_near(mid_scale, [1.0, 1.0, 1.0], 1e-3) {
+                return Err(Failure::assert(
+                    format!("{PROP}@midbox-transform"),
+                    format!("MidBox scale {mid_scale:?} expected [1,1,1]"),
                 ));
             }
             check_mesh(
                 &mut client,
                 &midbox_name,
-                [0.0, -1.0, 0.4],
+                MIDBOX_WORLD_LOC,
                 [0.4, 0.4, 0.4],
                 0.8_f64.powi(3),
                 "midbox",
@@ -1073,11 +1096,19 @@ impl AppTest for MastersDeepModel {
                         .collect()
                 })
                 .unwrap_or_default();
-            let joined = libraries.join("|");
-            if !joined.contains("master_a.blend") || !joined.contains("mid_b.blend") {
+            let exact = libraries.len() == 2
+                && libraries
+                    .iter()
+                    .any(|p| Path::new(p).ends_with("master_a.blend"))
+                && libraries
+                    .iter()
+                    .any(|p| Path::new(p).ends_with("mid_b.blend"));
+            if !exact {
                 return Err(Failure::assert(
                     format!("{PROP}@libraries"),
-                    format!("multi-level linked libraries missing: {libraries:?}"),
+                    format!(
+                        "nested linked libraries must be exactly master_a.blend + mid_b.blend: {libraries:?}"
+                    ),
                 ));
             }
         }

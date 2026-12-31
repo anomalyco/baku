@@ -259,11 +259,18 @@ fn entity_name(s: &Snapshot, entity: &Entity) -> Option<String> {
     scene::decode_string(s.bytes(entity.name)?, "entity name").ok()
 }
 
-/// Every shader in use, one per distinct graph.
+/// Every shader in use: one entry per material, world, or light, even when two owners
+/// share an identical graph hash.
 fn shaders(s: &Snapshot) -> Vec<Shader> {
     let root = s.root_record();
+    let actors = crate::cycles_live::render_view_actors(s);
     let mut users: BTreeMap<Id, Option<String>> = BTreeMap::new();
     for entity in scene::entities(s) {
+        if !actors.contains(&entity.id)
+            && (entity.visibility == 0 || entity.geometry == [0; 16])
+        {
+            continue;
+        }
         let slots = if entity.override_slots == NULL {
             s.mesh(entity.geometry).map(|mesh| mesh.slots)
         } else {
@@ -281,6 +288,16 @@ fn shaders(s: &Snapshot) -> Vec<Shader> {
     let headers: Vec<&[u8]> = scene::ids(s, root.assets)
         .filter_map(|id| s.asset(id))
         .filter(|data| data.starts_with(b"BAPCLD") || data.starts_with(b"BAPHAR"))
+        .filter(|data| {
+            let Some(bytes) = data.get(8..24) else {
+                return true;
+            };
+            let Ok(id): Result<Id, _> = bytes.try_into() else {
+                return true;
+            };
+            s.entity(id)
+                .is_none_or(|entity| entity.visibility != 0 || actors.contains(&id))
+        })
         .map(|data| &data[..data.len().min(128)])
         .collect();
     let mut found = Vec::new();
@@ -297,10 +314,9 @@ fn shaders(s: &Snapshot) -> Vec<Shader> {
         let user = s.entity(light.entity).and_then(|e| entity_name(s, &e));
         found.push((Owner::Light, user, light.shader));
     }
-    let mut seen = HashSet::new();
     found
         .into_iter()
-        .filter(|(_, _, hash)| *hash != NULL && seen.insert(*hash))
+        .filter(|(_, _, hash)| *hash != NULL)
         .filter_map(|(owner, user, hash)| Shader::new(s, owner, user, hash))
         .collect()
 }
@@ -336,7 +352,13 @@ impl Finding {
     /// reports a shader when it compiles it, so a warm render of the same material is silent.
     fn still_in_use(&self, all: &[Shader]) -> Option<Self> {
         let mut shaders = self.shaders.clone();
-        shaders.retain(|s| all.iter().any(|now| now.hash == s.hash));
+        shaders.retain(|s| {
+            all.iter().any(|now| {
+                now.hash == s.hash
+                    && now.owner == s.owner
+                    && (now.owner != Owner::Light || now.user == s.user)
+            })
+        });
         let limit = match self.limit {
             Limit::Closures { limit, .. } if self.certain => Limit::Closures {
                 used: shaders.iter().map(|s| s.closures).max()?,
@@ -708,5 +730,71 @@ mod tests {
         let rest = sure.still_in_use(&all[2..]).unwrap();
         assert_eq!(rest.limit, limit(72));
         assert!(sure.still_in_use(&all[..1]).is_none());
+    }
+
+    #[test]
+    fn identical_graphs_keep_every_owner() {
+        let first = material(1, 8);
+        let mut second = material(2, 8);
+        second.hash = first.hash;
+        let shared = first.hash;
+        let all = [first, second];
+        let sure = over_closures(Limit::Closures { used: 96, limit: 64 }, 96, &all);
+        assert!(sure.certain);
+        assert_eq!(sure.shaders.len(), 2);
+        let names = HashMap::from([
+            ([1; 16], "M0".to_owned()),
+            ([2; 16], "M1".to_owned()),
+        ]);
+        let text = sure.text(&names);
+        assert!(text.starts_with(
+            "Material 'M0' and material 'M1' exceed Cycles' shader closure limit (96 > 64 closures):"
+        ));
+
+        // Editing one of two identical-graph materials keeps only the untouched one named.
+        let mut edited = material(1, 1);
+        edited.hash = [9; 32];
+        let mut remaining = material(2, 8);
+        remaining.hash = shared;
+        let rest = sure.still_in_use(&[edited, remaining]).unwrap();
+        assert_eq!(rest.shaders.len(), 1);
+        assert_eq!(rest.shaders[0].owner, Owner::Material([2; 16]));
+    }
+
+    #[test]
+    fn hidden_entity_material_is_not_in_use() {
+        let visible = [1u8; 16];
+        let hidden = [2u8; 16];
+        let mut scene = Scene::default();
+        scene
+            .materials
+            .insert(visible, MaterialGraph::principled([0.8; 3]));
+        scene
+            .materials
+            .insert(hidden, MaterialGraph::principled([0.2; 3]));
+        for (entity_id, mesh_id, material, visibility) in [
+            ([3u8; 16], [10u8; 16], visible, 63u32),
+            ([4u8; 16], [11u8; 16], hidden, 0u32),
+        ] {
+            scene.meshes.insert(
+                mesh_id,
+                Mesh {
+                    positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                    indices: vec![[0, 1, 2]],
+                    tri_material: vec![0],
+                    tri_flags: vec![0],
+                    slots: vec![material],
+                    ..Default::default()
+                },
+            );
+            let mut entity = Entity::new(entity_id);
+            entity.geometry = mesh_id;
+            entity.visibility = visibility;
+            scene.entities.insert(entity_id, entity);
+        }
+        let snapshot = scene.build().unwrap();
+        let used: Vec<_> = shaders(&snapshot).into_iter().map(|s| s.owner).collect();
+        assert!(used.contains(&Owner::Material(visible)));
+        assert!(!used.contains(&Owner::Material(hidden)));
     }
 }

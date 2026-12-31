@@ -1,6 +1,7 @@
 //! Resolve shader IDs in the declaring file's address space. Libraries are
 //! data, never search paths: only packed and confined // sources are eligible.
 use super::{Material, MaterialGraph, NodeTree, groups};
+use crate::blend_bridge::rigs::ObjectNames;
 use ba_blend::{Blend, Value};
 use ba_scene_graph::{Id, Scene, wire};
 use std::{
@@ -227,10 +228,7 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> anyhow::
         return Ok(());
     }
     let objects: Vec<_> = file.objects().collect();
-    let mut names = HashMap::new();
-    for obj in &objects {
-        *names.entry(&obj.name).or_insert(0) += 1;
-    }
+    let names = ObjectNames::from_file(file);
     let mut bindings = BTreeMap::<(&str, usize), Id>::new();
     for library in file.libraries() {
         let references =
@@ -248,7 +246,7 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> anyhow::
         };
         let mut resolved = HashMap::new();
         for obj in &objects {
-            if obj.name.is_empty() || names[&obj.name] != 1 {
+            if obj.name.is_empty() || !names.unique(file, &obj.name, obj.old) {
                 continue;
             }
             let mesh = references(obj.data, "ME").and_then(|v| lib.resolve("ME", v.id_name()));

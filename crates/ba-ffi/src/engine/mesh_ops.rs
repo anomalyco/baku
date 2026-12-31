@@ -16,7 +16,7 @@ use ba_core::dom::{
 use ba_fluid_gpu::gpu_context::GpuContext;
 use ba_geonodes_gpu::{
     Array as GnArray, Engine as GnEngine, Mesh as GnMesh, Mirror as GnMirror,
-    Solidify as GnSolidify, Topology as GnTopology,
+    Modifier as GnModifier, Solidify as GnSolidify, Topology as GnTopology,
 };
 use ba_shape::model;
 use ba_remesh_gpu::{Decimate as RemeshDecimate, Mesh as RemeshMesh, Settings as RemeshSettings};
@@ -766,14 +766,29 @@ fn to_gn_mesh(engine: &GnEngine, geometry: &MeshGeometry) -> Result<(GnMesh, boo
     Ok((mesh, has_uvs))
 }
 
+fn remap_corner_uvs(
+    op: &GnModifier,
+    before: &GnMesh,
+    after: &GnMesh,
+    old: &MeshGeometry,
+    has_uvs: bool,
+) -> Result<Option<Vec<[f32; 2]>>> {
+    if !has_uvs {
+        return Ok(None);
+    }
+    let uvs = engine_result(ba_core::blend_bridge::remap_modifier_uvs(
+        op, before, after, &old.uvs,
+    ))?;
+    Ok(Some(uvs))
+}
+
 fn from_gn_mesh(
     engine: &GnEngine,
     mesh: &GnMesh,
-    keep_uvs: bool,
+    corner_uvs: Option<&[[f32; 2]]>,
     had_materials: bool,
 ) -> Result<MeshGeometry> {
     let positions_v4 = engine_result(engine.download(&mesh.positions))?;
-    let uvs_v2 = engine_result(engine.download(&mesh.uvs))?;
     let materials = engine_result(engine.download(&mesh.materials))?;
     let positions: Vec<[f32; 3]> = positions_v4
         .into_iter()
@@ -791,20 +806,14 @@ fn from_gn_mesh(
         .iter()
         .map(|&offset| offset as i32)
         .collect();
-    let uvs = if keep_uvs && !uvs_v2.is_empty() {
-        mesh.topology
-            .indices
-            .iter()
-            .map(|&index| {
-                uvs_v2
-                    .get(index as usize)
-                    .copied()
-                    .unwrap_or(Vec2::ZERO)
-                    .to_array()
-            })
-            .collect()
-    } else {
-        Vec::new()
+    let uvs: Vec<[f32; 2]> = match corner_uvs {
+        Some(values) => {
+            if values.len() != corner_verts.len() {
+                return Err(invalid("remapped UV count does not match output corners"));
+            }
+            values.to_vec()
+        }
+        None => Vec::new(),
     };
     let material_indices = if had_materials && materials.len() == mesh.topology.face_count() {
         materials
@@ -861,15 +870,14 @@ pub(crate) fn solidify(ctx: &mut EngineCtx<'_>, id: u32, thickness: f32, offset:
     let had_materials = !old.material_indices.is_empty();
     let engine = GnEngine::cpu();
     let (input, has_uvs) = to_gn_mesh(&engine, &old)?;
-    let output = engine_result(
-        GnSolidify {
-            thickness,
-            offset,
-            rim: true,
-        }
-        .apply(&engine, &input),
-    )?;
-    let next = from_gn_mesh(&engine, &output, has_uvs, had_materials)?;
+    let op = GnSolidify {
+        thickness,
+        offset,
+        rim: true,
+    };
+    let output = engine_result(op.apply(&engine, &input))?;
+    let corner_uvs = remap_corner_uvs(&GnModifier::Solidify(op), &input, &output, &old, has_uvs)?;
+    let next = from_gn_mesh(&engine, &output, corner_uvs.as_deref(), had_materials)?;
     replace_with_gn(ctx, mesh_h, &old, next)?;
     ctx.mark_edited();
     Ok(())
@@ -1223,17 +1231,16 @@ pub(crate) fn array(
     let had_materials = !old.material_indices.is_empty();
     let engine = GnEngine::cpu();
     let (input, has_uvs) = to_gn_mesh(&engine, &old)?;
-    let output = engine_result(
-        GnArray {
-            count,
-            constant: Vec3::new(ox, oy, oz),
-            relative: Vec3::ZERO,
-            object: Mat4::IDENTITY,
-            merge: None,
-        }
-        .apply(&engine, &input),
-    )?;
-    let next = from_gn_mesh(&engine, &output, has_uvs, had_materials)?;
+    let op = GnArray {
+        count,
+        constant: Vec3::new(ox, oy, oz),
+        relative: Vec3::ZERO,
+        object: Mat4::IDENTITY,
+        merge: None,
+    };
+    let output = engine_result(op.apply(&engine, &input))?;
+    let corner_uvs = remap_corner_uvs(&GnModifier::Array(op), &input, &output, &old, has_uvs)?;
+    let next = from_gn_mesh(&engine, &output, corner_uvs.as_deref(), had_materials)?;
     replace_with_gn(ctx, mesh_h, &old, next)?;
     ctx.mark_edited();
     Ok(())
@@ -1250,15 +1257,14 @@ pub(crate) fn mirror_axes(ctx: &mut EngineCtx<'_>, id: u32, axis_mask: u32) -> R
     let had_materials = !old.material_indices.is_empty();
     let engine = GnEngine::cpu();
     let (input, has_uvs) = to_gn_mesh(&engine, &old)?;
-    let output = engine_result(
-        GnMirror {
-            axes: [axis_mask & 1 != 0, axis_mask & 2 != 0, axis_mask & 4 != 0],
-            bisect: false,
-            merge: Some(1e-4),
-        }
-        .apply(&engine, &input),
-    )?;
-    let next = from_gn_mesh(&engine, &output, has_uvs, had_materials)?;
+    let op = GnMirror {
+        axes: [axis_mask & 1 != 0, axis_mask & 2 != 0, axis_mask & 4 != 0],
+        bisect: false,
+        merge: Some(1e-4),
+    };
+    let output = engine_result(op.apply(&engine, &input))?;
+    let corner_uvs = remap_corner_uvs(&GnModifier::Mirror(op), &input, &output, &old, has_uvs)?;
+    let next = from_gn_mesh(&engine, &output, corner_uvs.as_deref(), had_materials)?;
     replace_with_gn(ctx, mesh_h, &old, next)?;
     ctx.mark_edited();
     Ok(())
@@ -1364,6 +1370,25 @@ enum JoinAttributeData {
     Ints(Vec<i32>),
 }
 
+struct JoinShapeKeyBlock {
+    name: String,
+    points: Vec<[f32; 3]>,
+    relative: usize,
+    value: f32,
+    slider_min: f32,
+    slider_max: f32,
+    position: f32,
+    interpolation: i32,
+    muted: bool,
+    vertex_group: String,
+}
+
+struct JoinShapeKeys {
+    relative: bool,
+    time: f32,
+    blocks: Vec<JoinShapeKeyBlock>,
+}
+
 struct JoinSnapshot {
     object: Handle,
     mesh_handle: Handle,
@@ -1372,6 +1397,63 @@ struct JoinSnapshot {
     materials: Vec<Option<Handle>>,
     uv_layers: Vec<(String, Vec<[f32; 2]>)>,
     attributes: Vec<JoinAttribute>,
+    shape_keys: Option<JoinShapeKeys>,
+}
+
+fn read_join_shape_keys(
+    engine: &NativeEngine,
+    mesh_h: Handle,
+    relative: Mat4,
+) -> Result<Option<JoinShapeKeys>> {
+    let Some(key_h) = dom(engine.ptr(mesh_h, "shape_keys"))? else {
+        return Ok(None);
+    };
+    let key = dom(engine.value(key_h))?;
+    if key.ty() != "Key" {
+        return Err(invalid("invalid shape key data"));
+    }
+    let relative_key = key.int("type") != 0;
+    let time = key.float("ctime");
+    let mut blocks = Vec::new();
+    let mut seen = HashSet::new();
+    for block_h in shape_key_blocks(engine, mesh_h)? {
+        let v = dom(engine.value(block_h))?;
+        if v.ty() != "KeyBlock" {
+            return Err(invalid("invalid shape key block"));
+        }
+        let name = v.string("name").to_owned();
+        if !seen.insert(name.clone()) {
+            return Err(invalid(&format!(
+                "mesh has duplicate shape key name {name:?} | fix: make shape key names unique before joining"
+            )));
+        }
+        let raw_points = dom(engine.key_block_points(block_h))?;
+        let mut points = Vec::with_capacity(raw_points.len());
+        for p in raw_points {
+            let transformed = relative.transform_point3(Vec3::from(p));
+            if !transformed.is_finite() {
+                return Err(invalid("joined shape key has non-finite coordinates"));
+            }
+            points.push(transformed.to_array());
+        }
+        blocks.push(JoinShapeKeyBlock {
+            name,
+            points,
+            relative: usize::try_from(v.int("relative").max(0)).unwrap_or(0),
+            value: v.float("curval"),
+            slider_min: v.float("slidermin"),
+            slider_max: v.float("slidermax"),
+            position: v.float("pos"),
+            interpolation: i32::try_from(v.int("type")).unwrap_or(0),
+            muted: v.int("flag") & 1 != 0,
+            vertex_group: v.string("vgroup").to_owned(),
+        });
+    }
+    Ok(Some(JoinShapeKeys {
+        relative: relative_key,
+        time,
+        blocks,
+    }))
 }
 
 pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -> Result {
@@ -1481,6 +1563,7 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
                 data,
             });
         }
+        let shape_keys = read_join_shape_keys(ctx.engine, mesh_h, relative)?;
         snapshots.push(JoinSnapshot {
             object: obj_h,
             mesh_handle: mesh_h,
@@ -1489,6 +1572,7 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
             materials,
             uv_layers,
             attributes,
+            shape_keys,
         });
     }
     let mut merged_materials: Vec<Option<Handle>> = snapshots[0].materials.clone();
@@ -1673,6 +1757,8 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
         sharp_face,
         sharp_edge,
     };
+    let target_shape_key = dom(ctx.engine.ptr(target_mesh, "shape_keys"))?;
+    let target_shapenr = dom(ctx.engine.value(target_obj))?.int("shapenr");
     let merged_mats_ref = &merged_materials;
     let vg_batch: Vec<(String, Vec<i32>, Vec<f32>)> = vg_order
         .into_iter()
@@ -1682,6 +1768,9 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
         })
         .collect();
     dom(ctx.engine.transaction(|eng| {
+        if target_shape_key.is_some() {
+            eng.mesh_detach_shape_keys(target_mesh)?;
+        }
         if !vg_batch.is_empty() {
             eng.mesh_clear_vertex_groups(target_mesh)?;
         }
@@ -1694,6 +1783,9 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
             }
         }
         eng.mesh_replace_dropping_attrs(target_mesh, &geometry)?;
+        if let Some(key) = target_shape_key {
+            eng.mesh_attach_shape_keys(target_mesh, key)?;
+        }
         if !vg_batch.is_empty() {
             eng.vertex_groups_assign_batch(snapshots[0].object, &vg_batch)?;
         }
@@ -1855,6 +1947,14 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
             .engine
             .set_json(target_mesh, "default_color_attribute", json!(default_color)))?;
     }
+    apply_join_shape_keys(
+        ctx,
+        &snapshots,
+        target_obj,
+        target_mesh,
+        target_shape_key,
+        target_shapenr,
+    )?;
     for snapshot in &snapshots[1..] {
         dom(ctx.engine.remove_object_unlinking(snapshot.object))?;
         let users = dom(ctx.engine.get_json(snapshot.mesh_handle, "users"))?
@@ -1865,6 +1965,276 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
         }
     }
     ctx.mark_edited();
+    Ok(())
+}
+
+fn shape_key_interpolation_name(code: i32) -> Result<&'static str> {
+    match code {
+        0 => Ok("KEY_LINEAR"),
+        1 => Ok("KEY_CARDINAL"),
+        2 => Ok("KEY_BSPLINE"),
+        3 => Ok("KEY_CATMULL_ROM"),
+        _ => Err(invalid(&format!(
+            "shape key interpolation {code} is not supported | fix: use 0 linear, 1 cardinal, 2 B-spline or 3 Catmull-Rom"
+        ))),
+    }
+}
+
+fn combined_shape_key_points(
+    snapshots: &[JoinSnapshot],
+    bases: &[Vec<[f32; 3]>],
+    name: Option<&str>,
+) -> Vec<[f32; 3]> {
+    let mut out = Vec::new();
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        let block = snapshot
+            .shape_keys
+            .as_ref()
+            .filter(|keys| !keys.blocks.is_empty())
+            .and_then(|keys| match name {
+                None => keys.blocks.first(),
+                Some(name) => keys
+                    .blocks
+                    .iter()
+                    .find(|block| block.name.as_str() == name),
+            });
+        match block {
+            Some(block) => out.extend_from_slice(&block.points),
+            None => out.extend_from_slice(&bases[index]),
+        }
+    }
+    out
+}
+
+fn apply_new_join_shape_key_metadata(
+    ctx: &mut EngineCtx<'_>,
+    block: Handle,
+    meta: &JoinShapeKeyBlock,
+    interpolation: &str,
+) -> Result<()> {
+    dom(ctx
+        .engine
+        .set_json(block, "value", json!(f64::from(meta.value))))?;
+    dom(ctx
+        .engine
+        .set_json(block, "slider_min", json!(f64::from(meta.slider_min))))?;
+    dom(ctx
+        .engine
+        .set_json(block, "slider_max", json!(f64::from(meta.slider_max))))?;
+    dom(ctx.engine.set_json(block, "mute", json!(meta.muted)))?;
+    if !meta.vertex_group.is_empty() {
+        dom(ctx
+            .engine
+            .set_json(block, "vertex_group", json!(meta.vertex_group.as_str())))?;
+    }
+    dom(ctx
+        .engine
+        .set_json(block, "interpolation", json!(interpolation)))?;
+    Ok(())
+}
+
+fn apply_join_shape_keys(
+    ctx: &mut EngineCtx<'_>,
+    snapshots: &[JoinSnapshot],
+    target_obj: Handle,
+    target_mesh: Handle,
+    target_key: Option<Handle>,
+    target_shapenr: i64,
+) -> Result<()> {
+    let any_keys = snapshots
+        .iter()
+        .any(|snapshot| snapshot.shape_keys.as_ref().is_some_and(|keys| !keys.blocks.is_empty()));
+    if !any_keys {
+        return Ok(());
+    }
+    let mut basis_name = "Basis".to_owned();
+    let mut basis_source: Option<(usize, usize)> = None;
+    for (snapshot_index, snapshot) in snapshots.iter().enumerate() {
+        let Some(keys) = &snapshot.shape_keys else {
+            continue;
+        };
+        let Some(block) = keys.blocks.first() else {
+            continue;
+        };
+        basis_name.clone_from(&block.name);
+        basis_source = Some((snapshot_index, 0));
+        break;
+    }
+    let mut combined_names = vec![basis_name.clone()];
+    let mut name_to_index: HashMap<String, usize> = HashMap::new();
+    name_to_index.insert(basis_name.clone(), 0);
+    for snapshot in snapshots {
+        let Some(keys) = &snapshot.shape_keys else {
+            continue;
+        };
+        for block in keys.blocks.iter().skip(1) {
+            if !name_to_index.contains_key(&block.name) {
+                let index = combined_names.len();
+                name_to_index.insert(block.name.clone(), index);
+                combined_names.push(block.name.clone());
+            }
+        }
+    }
+    let block_maps: Vec<Vec<usize>> = snapshots
+        .iter()
+        .map(|snapshot| match &snapshot.shape_keys {
+            Some(keys) if !keys.blocks.is_empty() => {
+                let mut map = Vec::with_capacity(keys.blocks.len());
+                map.push(0);
+                for block in keys.blocks.iter().skip(1) {
+                    map.push(name_to_index.get(&block.name).copied().unwrap_or(0));
+                }
+                map
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    let mut bases: Vec<Vec<[f32; 3]>> = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        let vertex_count = snapshot.mesh.positions.len();
+        let points = match &snapshot.shape_keys {
+            Some(keys) if !keys.blocks.is_empty() => {
+                for block in &keys.blocks {
+                    if block.points.len() != vertex_count {
+                        return Err(invalid(&format!(
+                            "shape key {:?} has {} points but the mesh has {vertex_count} vertices | fix: rebuild the shape key before joining",
+                            block.name,
+                            block.points.len()
+                        )));
+                    }
+                }
+                keys.blocks[0].points.clone()
+            }
+            _ => {
+                let mut points = Vec::with_capacity(vertex_count);
+                for &point in &snapshot.mesh.positions {
+                    let transformed = snapshot.relative.transform_point3(Vec3::from(point));
+                    if !transformed.is_finite() {
+                        return Err(invalid("joined shape key has non-finite coordinates"));
+                    }
+                    points.push(transformed.to_array());
+                }
+                points
+            }
+        };
+        bases.push(points);
+    }
+    let (combined_relative, combined_time) = if target_key.is_some() {
+        snapshots[0]
+            .shape_keys
+            .as_ref()
+            .map_or((true, 0.0), |keys| (keys.relative, keys.time))
+    } else {
+        snapshots
+            .iter()
+            .filter_map(|snapshot| snapshot.shape_keys.as_ref())
+            .find(|keys| !keys.blocks.is_empty())
+            .map_or((true, 0.0), |keys| (keys.relative, keys.time))
+    };
+    let target_blocks = shape_key_blocks(ctx.engine, target_mesh)?;
+    let mut existing: HashMap<String, Handle> = HashMap::new();
+    for block in target_blocks {
+        let name = dom(ctx.engine.value(block))?.string("name").to_owned();
+        existing.insert(name, block);
+    }
+    let basis_points = combined_shape_key_points(snapshots, &bases, None);
+    if let Some(&handle) = existing.get(&basis_name) {
+        dom(ctx.engine.key_block_rewrite(handle, &basis_points, None, None))?;
+    } else {
+        let basis_meta = basis_source.and_then(|(snapshot_index, block_index)| {
+            let block = snapshots[snapshot_index]
+                .shape_keys
+                .as_ref()?
+                .blocks
+                .get(block_index)?;
+            Some((block, snapshot_index))
+        });
+        let mapped_relative = match basis_meta {
+            Some((meta, snapshot_index)) => block_maps[snapshot_index]
+                .get(meta.relative)
+                .copied()
+                .ok_or_else(|| {
+                    invalid(&format!(
+                        "shape key {:?} refers to missing shape key {} | fix: repair the shape key relative index before joining",
+                        meta.name, meta.relative
+                    ))
+                })?,
+            None => 0,
+        };
+        let position = basis_meta.map_or(0.0, |(meta, _)| meta.position);
+        let interpolation = match basis_meta {
+            Some((meta, _)) => shape_key_interpolation_name(meta.interpolation)?,
+            None => "KEY_LINEAR",
+        };
+        let new_block = dom(ctx.engine.shape_key_add(target_obj, &basis_name, false))?;
+        dom(ctx.engine.key_block_rewrite(
+            new_block,
+            &basis_points,
+            Some(mapped_relative),
+            Some(position),
+        ))?;
+        if let Some((meta, _)) = basis_meta {
+            apply_new_join_shape_key_metadata(ctx, new_block, meta, interpolation)?;
+        }
+    }
+    for name in combined_names.iter().skip(1) {
+        let Some((meta, mapped_relative)) = snapshots
+            .iter()
+            .enumerate()
+            .find_map(|(snapshot_index, snapshot)| {
+                let keys = snapshot.shape_keys.as_ref()?;
+                let block_index = keys
+                    .blocks
+                    .iter()
+                    .position(|block| block.name.as_str() == name.as_str())?;
+                let meta = &keys.blocks[block_index];
+                let mapped_relative = block_maps[snapshot_index]
+                    .get(meta.relative)
+                    .copied()
+                    .ok_or_else(|| {
+                        invalid(&format!(
+                            "shape key {:?} refers to missing shape key {} | fix: repair the shape key relative index before joining",
+                            meta.name, meta.relative
+                        ))
+                    });
+                Some(mapped_relative.map(|mapped_relative| (meta, mapped_relative)))
+            })
+            .transpose()?
+        else {
+            continue;
+        };
+        let points = combined_shape_key_points(snapshots, &bases, Some(name.as_str()));
+        if let Some(&handle) = existing.get(name.as_str()) {
+            dom(ctx.engine.key_block_rewrite(handle, &points, None, None))?;
+        } else {
+            let interpolation = shape_key_interpolation_name(meta.interpolation)?;
+            let new_block = dom(ctx.engine.shape_key_add(target_obj, name, false))?;
+            dom(ctx.engine.key_block_rewrite(
+                new_block,
+                &points,
+                Some(mapped_relative),
+                Some(meta.position),
+            ))?;
+            apply_new_join_shape_key_metadata(ctx, new_block, meta, interpolation)?;
+        }
+    }
+    if target_key.is_none() {
+        let key_h = dom(ctx.engine.ptr(target_mesh, "shape_keys"))?
+            .ok_or_else(|| invalid("shape key creation failed"))?;
+        dom(ctx
+            .engine
+            .set_json(key_h, "use_relative", json!(combined_relative)))?;
+        dom(ctx
+            .engine
+            .set_json(key_h, "eval_time", json!(f64::from(combined_time))))?;
+        dom(ctx
+            .engine
+            .set_json(target_obj, "active_shape_key_index", json!(0)))?;
+    } else if target_shapenr > 0 {
+        dom(ctx
+            .engine
+            .set_json(target_obj, "active_shape_key_index", json!(target_shapenr - 1)))?;
+    }
     Ok(())
 }
 
@@ -2004,6 +2374,9 @@ pub(crate) fn add_modifier(
             }
             BA_MOD_MASK => {
                 dom(ctx.engine.set_json(modifier, "vertex_group", json!(label)))?;
+                dom(ctx
+                    .engine
+                    .set_json(modifier, "threshold", json!(f64::from(spec.param0))))?;
                 if spec.flags & 1 != 0 {
                     dom(ctx
                         .engine
@@ -2051,6 +2424,8 @@ pub(crate) fn set_modifier_param(
         ("DISPLACE", "mid_level" | "midlevel" | "param1") => ("mid_level", 1),
         ("ARRAY", "count") => ("count", 0),
         ("DATA_TRANSFER", "mix_factor" | "param0") => ("mix_factor", 1),
+        ("MASK", "threshold" | "param0") => ("threshold", 1),
+        ("MASK", "invert" | "flags") => ("invert_vertex_group", 2),
         _ => {
             let existing = dom(ctx.engine.get_json(modifier, param_name))?;
             if existing.is_boolean() {

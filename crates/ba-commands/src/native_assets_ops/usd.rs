@@ -255,6 +255,100 @@ fn extract_bracket_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
+/// The prim body without the contents of nested child prim blocks, keeping
+/// line breaks so single-line properties still end at the right place.
+fn top_level_body(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut depth = 0usize;
+    for ch in body.chars() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            '\n' => out.push('\n'),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The prim's local `xformOp:transform` matrix, or identity when absent/unusable.
+fn xform_of(attributes: &str) -> Mat4 {
+    let Some(xform_s) = extract_bracket_value(attributes, "xformOp:transform") else {
+        return Mat4::IDENTITY;
+    };
+    let f = parse_floats(xform_s);
+    if f.len() != 16 {
+        return Mat4::IDENTITY;
+    }
+    let Ok(arr) = <[f64; 16]>::try_from(f) else {
+        return Mat4::IDENTITY;
+    };
+    DMat4::from_cols_array(&arr).as_mat4()
+}
+
+/// The target prim path from a relationship value such as `<...>`.
+fn binding_target(value: &str) -> Option<&str> {
+    let start = value.find('<')?;
+    let end = value[start + 1..].find('>')?;
+    Some(&value[start + 1..start + 1 + end])
+}
+
+/// Bodies of each direct child prim of type `prim_type` in a prim body.
+fn child_blocks<'a>(body: &'a str, prim_type: &str) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = body[cursor..].find("def ") {
+        let start = cursor + rel;
+        let line_end = body[start..].find('\n').map_or(body.len(), |i| start + i);
+        let kind = body[start..line_end].split_whitespace().nth(1);
+        let Some(open_rel) = body[start..].find('{') else {
+            break;
+        };
+        let open = start + open_rel;
+        let mut depth = 0usize;
+        let mut close = body.len();
+        for (i, ch) in body[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = open + i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if close >= body.len() {
+            break;
+        }
+        if kind == Some(prim_type) {
+            blocks.push(&body[open + 1..close]);
+        }
+        cursor = close + 1;
+    }
+    blocks
+}
+
+fn slot_for_material(slots: &mut Vec<Option<usize>>, material: usize) -> u32 {
+    if let Some(index) = slots.iter().position(|slot| *slot == Some(material)) {
+        return index as u32;
+    }
+    slots.push(Some(material));
+    slots.len() as u32 - 1
+}
+
+fn trimmed_token(s: &str) -> &str {
+    s.trim().trim_matches(|c| c == '"' || c == '\'')
+}
+
+fn extract_token<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let value = extract_bracket_value(text, key)?;
+    Some(extract_quoted(value).unwrap_or_else(|| trimmed_token(value)))
+}
+
 /// Read a `#usda 1.0` ASCII USD file into a [`Model`].
 pub fn read(bytes: &[u8]) -> Result<Model, String> {
     if bytes.starts_with(b"PXR-USDC") {
@@ -304,8 +398,10 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
         }
     }
     let unit_scale = Mat4::from_scale(glam::Vec3::splat(mpu as f32));
+    let unit_inverse = Mat4::from_scale(glam::Vec3::splat(1.0 / (mpu as f32)));
     let axis_mat = if up_y { y_up_to_z_up() } else { Mat4::IDENTITY };
     let world_fix = axis_mat * unit_scale;
+    let world_back = unit_inverse * axis_mat.transpose();
 
     let mut model = Model::default();
     let mut mat_by_path: HashMap<String, usize> = HashMap::new();
@@ -313,7 +409,7 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
     // Parse prim blocks cleanly by scanning `def <Type> "<Name>" { ... }`
     let bytes_str = text.as_bytes();
     let mut cursor = 0usize;
-    let mut path_stack: Vec<(String, usize)> = Vec::new();
+    let mut path_stack: Vec<(String, usize, Mat4)> = Vec::new();
     let mut brace_depth = 0usize;
 
     while cursor < text.len() {
@@ -327,7 +423,7 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                 brace_depth += 1;
             } else if b == b'}' {
                 brace_depth = brace_depth.saturating_sub(1);
-                while path_stack.last().is_some_and(|(_, d)| *d >= brace_depth) {
+                while path_stack.last().is_some_and(|(_, d, _)| *d >= brace_depth) {
                     path_stack.pop();
                 }
             }
@@ -365,11 +461,12 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
         } else {
             let prefix: String = path_stack
                 .iter()
-                .map(|(n, _)| format!("/{n}"))
+                .map(|(n, _, _)| format!("/{n}"))
                 .collect();
             format!("{prefix}/{prim_name}")
         };
         let body = &text[open_brace + 1..close_brace];
+        let parent_xform = path_stack.last().map_or(Mat4::IDENTITY, |(_, _, m)| *m);
 
         match prim_type {
             "Material" => {
@@ -410,33 +507,63 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                 continue;
             }
             "Mesh" => {
+                let top = top_level_body(body);
                 let mut mesh = Mesh::named(prim_name);
-                if let Some(pts_s) = extract_bracket_value(body, "points") {
+                if let Some(pts_s) = extract_bracket_value(&top, "points") {
                     let floats = parse_floats(pts_s);
                     for c in floats.as_chunks::<3>().0 {
                         mesh.positions.push([c[0] as f32, c[1] as f32, c[2] as f32]);
                     }
                 }
                 if let (Some(cnt_s), Some(idx_s)) = (
-                    extract_bracket_value(body, "faceVertexCounts"),
-                    extract_bracket_value(body, "faceVertexIndices"),
+                    extract_bracket_value(&top, "faceVertexCounts"),
+                    extract_bracket_value(&top, "faceVertexIndices"),
                 ) {
                     let counts = parse_ints(cnt_s);
                     let indices = parse_ints(idx_s);
-                    let mut off = 0usize;
+                    let mut widths = Vec::with_capacity(counts.len());
+                    let mut total = 0usize;
                     for cnt in counts {
-                        let c = cnt.max(0) as usize;
-                        if off + c <= indices.len() && c >= 3 {
-                            let ring: Vec<u32> = indices[off..off + c]
-                                .iter()
-                                .map(|&i| i.max(0) as u32)
-                                .collect();
-                            mesh.push_face(&ring);
+                        if cnt < 3 {
+                            return Err(format!(
+                                "USD Mesh '{prim_name}' has faceVertexCount {cnt} (at least 3 required)"
+                            ));
                         }
-                        off += c;
+                        let width = usize::try_from(cnt).map_err(|_| {
+                            format!("USD Mesh '{prim_name}' faceVertexCount {cnt} is too large")
+                        })?;
+                        total = total.checked_add(width).ok_or_else(|| {
+                            format!("USD Mesh '{prim_name}' faceVertexCounts sum overflows")
+                        })?;
+                        widths.push(width);
+                    }
+                    if total != indices.len() {
+                        return Err(format!(
+                            "USD Mesh '{prim_name}' faceVertexCounts sum ({total}) != faceVertexIndices length ({})",
+                            indices.len()
+                        ));
+                    }
+                    let nverts = mesh.positions.len();
+                    let mut off = 0usize;
+                    for width in widths {
+                        let mut ring = Vec::with_capacity(width);
+                        for &raw in &indices[off..off + width] {
+                            let v = usize::try_from(raw)
+                                .ok()
+                                .filter(|&v| v < nverts)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .ok_or_else(|| {
+                                    format!(
+                                        "USD Mesh '{prim_name}' vertex index {raw} out of range (verts={nverts})"
+                                    )
+                                })?;
+                            ring.push(v);
+                        }
+                        mesh.push_face(&ring);
+                        off += width;
                     }
                 }
-                if let Some(n_s) = extract_bracket_value(body, "normals") {
+                if let Some(n_s) = extract_bracket_value(&top, "normals") {
                     let floats = parse_floats(n_s);
                     let ns: Vec<[f32; 3]> = floats
                         .as_chunks::<3>()
@@ -450,7 +577,7 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                         mesh.normals = mesh.corners.iter().map(|&v| ns[v as usize]).collect();
                     }
                 }
-                if let Some(uv_s) = extract_bracket_value(body, "primvars:st") {
+                if let Some(uv_s) = extract_bracket_value(&top, "primvars:st") {
                     let floats = parse_floats(uv_s);
                     let uvs: Vec<[f32; 2]> = floats
                         .as_chunks::<2>()
@@ -464,7 +591,7 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                         mesh.uvs = mesh.corners.iter().map(|&v| uvs[v as usize]).collect();
                     }
                 }
-                if let Some(col_s) = extract_bracket_value(body, "primvars:displayColor") {
+                if let Some(col_s) = extract_bracket_value(&top, "primvars:displayColor") {
                     let floats = parse_floats(col_s);
                     let cols: Vec<[f32; 4]> = floats
                         .as_chunks::<3>()
@@ -479,24 +606,75 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                         mesh.colors.push(("displayColor".into(), exp));
                     }
                 }
-                if let Some(bind_s) = extract_bracket_value(body, "material:binding")
-                    && let Some(start) = bind_s.find('<')
-                    && let Some(end) = bind_s[start + 1..].find('>')
-                {
-                    let target = &bind_s[start + 1..start + 1 + end];
-                    if let Some(&mi) = mat_by_path.get(target) {
-                        mesh.slots.push(Some(mi));
-                        mesh.face_slots = vec![0; mesh.face_count()];
+                let mesh_slot = extract_bracket_value(&top, "material:binding")
+                    .and_then(binding_target)
+                    .and_then(|target| mat_by_path.get(target).copied());
+                let face_count = mesh.face_count();
+                let mut slots: Vec<Option<usize>> = Vec::new();
+                let mut face_slots: Vec<Option<u32>> = Vec::new();
+                if let Some(material) = mesh_slot {
+                    let slot = slot_for_material(&mut slots, material);
+                    face_slots = vec![Some(slot); face_count];
+                }
+                for subset in child_blocks(body, "GeomSubset") {
+                    let element = extract_token(subset, "elementType").unwrap_or("face");
+                    if element != "face" {
+                        continue;
+                    }
+                    let family = extract_token(subset, "familyName").unwrap_or("materialBind");
+                    if family != "materialBind" {
+                        continue;
+                    }
+                    let Some(target) = extract_bracket_value(subset, "material:binding")
+                        .and_then(binding_target)
+                    else {
+                        continue;
+                    };
+                    let Some(&material) = mat_by_path.get(target) else {
+                        continue;
+                    };
+                    let Some(indices) = extract_bracket_value(subset, "indices") else {
+                        continue;
+                    };
+                    let faces: Vec<usize> = parse_ints(indices)
+                        .into_iter()
+                        .filter_map(|raw| usize::try_from(raw).ok())
+                        .filter(|&i| i < face_count)
+                        .collect();
+                    if faces.is_empty() {
+                        continue;
+                    }
+                    let slot = slot_for_material(&mut slots, material);
+                    if face_slots.is_empty() {
+                        face_slots.resize(face_count, None);
+                    }
+                    for face in faces {
+                        if let Some(entry) = face_slots.get_mut(face) {
+                            *entry = Some(slot);
+                        }
                     }
                 }
-                if let Some(xform_s) = extract_bracket_value(body, "xformOp:transform") {
-                    let f = parse_floats(xform_s);
-                    if f.len() == 16 {
-                        let arr: [f64; 16] = f.try_into().unwrap();
-                        mesh.set_matrix(DMat4::from_cols_array(&arr).as_mat4());
-                    }
+                if !slots.is_empty() && face_count > 0 && !face_slots.is_empty() {
+                    let blank_slot = if face_slots.iter().any(|slot| slot.is_none()) {
+                        slots.push(None);
+                        (slots.len() - 1) as u32
+                    } else {
+                        0
+                    };
+                    mesh.slots = slots;
+                    mesh.face_slots = face_slots
+                        .into_iter()
+                        .map(|slot| slot.unwrap_or(blank_slot))
+                        .collect();
                 }
+                let stage = parent_xform * xform_of(&top);
                 mesh.apply(world_fix);
+                let transform = if stage == Mat4::IDENTITY {
+                    Mat4::IDENTITY
+                } else {
+                    world_fix * stage * world_back
+                };
+                mesh.set_matrix(transform);
                 if !mesh.positions.is_empty() && mesh.face_count() > 0 {
                     model.meshes.push(mesh);
                 }
@@ -504,22 +682,16 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                 continue;
             }
             "Camera" => {
-                let mut m = Mat4::IDENTITY;
-                if let Some(xform_s) = extract_bracket_value(body, "xformOp:transform") {
-                    let f = parse_floats(xform_s);
-                    if f.len() == 16 {
-                        let arr: [f64; 16] = f.try_into().unwrap();
-                        m = DMat4::from_cols_array(&arr).as_mat4();
-                    }
-                }
-                let fl = extract_bracket_value(body, "focalLength")
+                let top = top_level_body(body);
+                let stage = parent_xform * xform_of(&top);
+                let fl = extract_bracket_value(&top, "focalLength")
                     .and_then(|s| parse_floats(s).first().copied())
                     .unwrap_or(50.0);
-                let vap = extract_bracket_value(body, "verticalAperture")
+                let vap = extract_bracket_value(&top, "verticalAperture")
                     .and_then(|s| parse_floats(s).first().copied())
                     .unwrap_or(24.0);
                 let yfov = (2.0 * (vap / (2.0 * fl.max(1.0))).atan()) as f32;
-                let (near, far) = extract_bracket_value(body, "clippingRange")
+                let (near, far) = extract_bracket_value(&top, "clippingRange")
                     .map(|s| {
                         let f = parse_floats(s);
                         (
@@ -530,7 +702,7 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                     .unwrap_or((0.1, Some(1000.0)));
                 model.cameras.push(Camera {
                     name: prim_name.to_owned(),
-                    transform: super::model::rows(world_fix * m),
+                    transform: super::model::rows(world_fix * stage * unit_inverse),
                     projection: Projection::Perspective { yfov },
                     near,
                     far,
@@ -539,25 +711,19 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                 continue;
             }
             "DistantLight" | "SphereLight" | "RectLight" => {
-                let mut m = Mat4::IDENTITY;
-                if let Some(xform_s) = extract_bracket_value(body, "xformOp:transform") {
-                    let f = parse_floats(xform_s);
-                    if f.len() == 16 {
-                        let arr: [f64; 16] = f.try_into().unwrap();
-                        m = DMat4::from_cols_array(&arr).as_mat4();
-                    }
-                }
-                let color = extract_bracket_value(body, "inputs:color")
+                let top = top_level_body(body);
+                let stage = parent_xform * xform_of(&top);
+                let color = extract_bracket_value(&top, "inputs:color")
                     .map(parse_floats)
                     .filter(|f| f.len() >= 3)
                     .map(|f| [f[0] as f32, f[1] as f32, f[2] as f32])
                     .unwrap_or([1.0; 3]);
-                let intensity = extract_bracket_value(body, "inputs:intensity")
+                let intensity = extract_bracket_value(&top, "inputs:intensity")
                     .and_then(|s| parse_floats(s).first().copied())
                     .unwrap_or(1.0) as f32;
                 model.lights.push(Light {
                     name: prim_name.to_owned(),
-                    transform: super::model::rows(world_fix * m),
+                    transform: super::model::rows(world_fix * stage * unit_inverse),
                     kind: match prim_type {
                         "DistantLight" => LightKind::Sun,
                         "RectLight" => LightKind::Area,
@@ -571,8 +737,10 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                 continue;
             }
             _ => {
-                // Container prim (Xform, Scope, etc.): push onto path stack and descend inside!
-                path_stack.push((prim_name.to_owned(), brace_depth));
+                // Container prim (Xform, Scope, etc.): accumulate its transform and descend inside.
+                let top = top_level_body(body);
+                let transform = parent_xform * xform_of(&top);
+                path_stack.push((prim_name.to_owned(), brace_depth, transform));
                 brace_depth += 1;
                 cursor = open_brace + 1;
             }

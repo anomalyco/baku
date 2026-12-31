@@ -1214,7 +1214,6 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 "#;
 
 #[test]
-#[ignore = "known-bug: crates/ba-commands/src/handlers/anim_studio.rs:455 — object_row_major_matrix misreads column-major matrix_world as row-major, so rig.transfer_weights ignores object translation"]
 fn t08d_s07_transfer_weights_respects_object_translation() {
     const PROP: &str = "P-BB-08D-S07-5B";
     let sb = Sandbox::new("t08-s07-5b").expect("sandbox");

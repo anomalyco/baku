@@ -1079,6 +1079,55 @@ fn lights_are_canonical(snapshot: &Snapshot) -> bool {
     true
 }
 
+/// Entities the Cycles worker needs as actors even when every render ray is
+/// off: lights, the active camera, and particle/instance-cloud owners whose
+/// pose or visibility comes from an asset. Other `visibility == 0` entities
+/// are render-hidden and are omitted from the private render view.
+pub(crate) fn render_view_actors(
+    snapshot: &Snapshot,
+) -> std::collections::HashSet<ba_scene_graph::Id> {
+    use crate::scene::ids;
+    let root = snapshot.root_record();
+    let camera = snapshot.render_settings().camera;
+    let active = snapshot
+        .camera(camera)
+        .map(|_| camera)
+        .or_else(|| ids(snapshot, root.cameras).next());
+    let mut actors: std::collections::HashSet<_> = ids(snapshot, root.lights)
+        .filter_map(|id| snapshot.light(id).map(|light| light.entity))
+        .collect();
+    if let Some(id) = active
+        && let Some(camera) = snapshot.camera(id)
+    {
+        actors.insert(camera.entity);
+    }
+    for id in ids(snapshot, root.assets) {
+        let Some(data) = snapshot.asset(id) else {
+            continue;
+        };
+        if ((data.starts_with(b"BAPCLD01") || data.starts_with(b"BAPCLD02")) && data.len() >= 24)
+            || (data.starts_with(b"BAINST01") && data.len() >= 40)
+        {
+            let entity: ba_scene_graph::Id = data[8..24].try_into().unwrap();
+            actors.insert(entity);
+        } else if data.starts_with(b"BAPHAR01") && data.len() >= 24 {
+            // Hair assets carry their own visibility override; keep the emitter
+            // pose only when its mesh is renderable (zero-triangle proxies would
+            // otherwise be rejected as unbound geometry after removal).
+            let entity: ba_scene_graph::Id = data[8..24].try_into().unwrap();
+            if snapshot.entity(entity).is_some_and(|e| {
+                e.geometry != [0; 16]
+                    && snapshot
+                        .mesh(e.geometry)
+                        .is_some_and(|mesh| mesh.triangles != 0)
+            }) {
+                actors.insert(entity);
+            }
+        }
+    }
+    actors
+}
+
 /// The editor retains reusable meshes after their last instance is removed.
 /// The worker accepts only bound shapes, light actors and (unless it reads
 /// profile-v2 snapshots) one active camera. Project that subset on a private
@@ -1102,29 +1151,21 @@ fn render_view_with_cache<'a>(
     use crate::scene::{entities, ids, rebuild};
     use std::collections::{HashMap, HashSet};
     let root = snapshot.root_record();
-    let camera = snapshot.render_settings().camera;
-    let active = snapshot
-        .camera(camera)
-        .map(|_| camera)
-        .or_else(|| ids(snapshot, root.cameras).next());
-    let mut actors: HashSet<_> = ids(snapshot, root.lights)
-        .filter_map(|id| snapshot.light(id).map(|l| l.entity))
-        .collect();
-    if let Some(id) = active {
-        actors.insert(snapshot.camera(id).unwrap().entity);
-    }
+    let active = {
+        let camera = snapshot.render_settings().camera;
+        snapshot
+            .camera(camera)
+            .map(|_| camera)
+            .or_else(|| ids(snapshot, root.cameras).next())
+    };
+    let actors = render_view_actors(snapshot);
     let mut used = HashMap::new();
     let mut instanced_geoms = HashSet::new();
     for id in ids(snapshot, root.assets) {
         let Some(data) = snapshot.asset(id) else {
             continue;
         };
-        if (data.starts_with(b"BAPCLD01") || data.starts_with(b"BAPCLD02")) && data.len() >= 24 {
-            let entity: ba_scene_graph::Id = data[8..24].try_into().unwrap();
-            actors.insert(entity);
-        } else if data.starts_with(b"BAINST01") && data.len() >= 40 {
-            let entity: ba_scene_graph::Id = data[8..24].try_into().unwrap();
-            actors.insert(entity);
+        if data.starts_with(b"BAINST01") && data.len() >= 40 {
             let geometry: ba_scene_graph::Id = data[24..40].try_into().unwrap();
             if snapshot
                 .mesh(geometry)
@@ -1152,6 +1193,11 @@ fn render_view_with_cache<'a>(
     let mut remove_entities = Vec::new();
     let mut clear_parent_entities = Vec::new();
     for entity in entities(snapshot) {
+        if entity.visibility == 0 && !actors.contains(&entity.id) {
+            project = true;
+            remove_entities.push(entity.id);
+            continue;
+        }
         if entity.parent != [0; 16] {
             project = true;
             clear_parent_entities.push(entity.clone());
@@ -1265,7 +1311,7 @@ fn render_view_with_cache<'a>(
     scene.entities.retain(|id, e| {
         // BSG1 transforms are already world space.
         e.parent = [0; 16];
-        actors.contains(id) || used.contains_key(&e.geometry)
+        actors.contains(id) || (e.visibility != 0 && used.contains_key(&e.geometry))
     });
     {
         let ba_scene_graph::Scene {
@@ -3807,6 +3853,42 @@ mod projection_tests {
             let actor = staged.entity(original.id).unwrap();
             assert!(staged.mesh_view(actor.geometry).unwrap().uv.is_some());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_entities_are_dropped_from_render_view() -> Result<()> {
+        let mut scene = Scene::default();
+        let material = [5u8; 16];
+        scene
+            .materials
+            .insert(material, MaterialGraph::principled([0.8; 3]));
+        for (entity_id, mesh_id, visibility) in [
+            ([1u8; 16], [3u8; 16], 63u32),
+            ([2u8; 16], [4u8; 16], 0u32),
+        ] {
+            let mut entity = Entity::new(entity_id);
+            entity.geometry = mesh_id;
+            entity.visibility = visibility;
+            scene.entities.insert(entity_id, entity);
+            scene.meshes.insert(
+                mesh_id,
+                Mesh {
+                    positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                    indices: vec![[0, 1, 2]],
+                    tri_material: vec![0],
+                    tri_flags: vec![0],
+                    slots: vec![material],
+                    ..Default::default()
+                },
+            );
+        }
+        let snapshot = scene.build()?;
+        let view = render_view(&snapshot)?;
+        assert!(view.entity([1u8; 16]).is_some());
+        assert!(view.entity([2u8; 16]).is_none());
+        assert!(view.mesh([3u8; 16]).is_some());
+        assert!(view.mesh([4u8; 16]).is_none());
         Ok(())
     }
 

@@ -413,10 +413,10 @@ impl HandlerRegistry {
                 // A render runs in another process and reads the scene's external files
                 // itself: what the session read is stamped where it loads them.
                 let inspection = match cmd {
-                    "session.open" | "session.reset" | "snapshot.restore" => {
-                        ctx.state.inputs.rebase(ctx.engine)
+                    "session.open" | "session.reset" => ctx.state.inputs.rebase(ctx.engine),
+                    "asset.load" | "asset.import" | "snapshot.restore" => {
+                        ctx.state.inputs.imported(ctx.engine)
                     }
-                    "asset.load" | "asset.import" => ctx.state.inputs.imported(ctx.engine),
                     "session.save"
                     | "bake.physics"
                     | "bake.maps"

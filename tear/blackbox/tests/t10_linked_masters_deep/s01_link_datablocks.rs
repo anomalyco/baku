@@ -1038,7 +1038,6 @@ fn t10d_s01_linked_skinned_armature_pose_deformation() {
 }
 
 /// P-BB-10D-S01-3: linked skinned armature pose deformation on the evaluated mesh.
-#[ignore = "known-bug: crates/ba-core/src/blend_bridge/rigs.rs:162 — linked override object name collides with linked reference, so armature skinning is skipped and evaluated vertices stay at rest"]
 #[test]
 fn t10d_s01_linked_skinned_armature_pose_deformation_moves() {
     const PROP: &str = "P-BB-10D-S01-3-pose";

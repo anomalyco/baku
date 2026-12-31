@@ -956,6 +956,368 @@ fn int_bytes(value: i32, width: usize, endian: ba_blend::Endian) -> Option<Vec<u
     })
 }
 
+fn double_bytes(value: f32, endian: ba_blend::Endian) -> [u8; 8] {
+    let bits = f64::from(value).to_bits();
+    match endian {
+        ba_blend::Endian::Little => bits.to_le_bytes(),
+        ba_blend::Endian::Big => bits.to_be_bytes(),
+    }
+}
+
+const IDP_INT: i64 = 1;
+const IDP_FLOAT: i64 = 2;
+const IDP_ARRAY: i64 = 5;
+const IDP_GROUP: i64 = 6;
+const IDP_DOUBLE: i64 = 8;
+const IDP_IDPARRAY: i64 = 9;
+const IDP_BOOLEAN: i64 = 10;
+
+enum IdpropSegment {
+    Key(String),
+    Index(usize),
+    Member(String),
+}
+
+enum IdpropTarget<'a> {
+    Scalar(ba_blend::Value<'a>),
+    Element {
+        prop: ba_blend::Value<'a>,
+        index: usize,
+    },
+}
+
+fn parse_idprop_path(path: &str) -> Option<Vec<IdpropSegment>> {
+    if !path.starts_with('[') {
+        return None;
+    }
+    let bytes = path.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'[' {
+            pos += 1;
+            let quote = *bytes.get(pos)?;
+            if quote == b'"' || quote == b'\'' {
+                pos += 1;
+                let start = pos;
+                let mut escaped = false;
+                let mut end = None;
+                while pos < bytes.len() {
+                    let byte = bytes[pos];
+                    if escaped {
+                        escaped = false;
+                        pos += 1;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                        pos += 1;
+                    } else if byte == quote {
+                        end = Some(pos);
+                        pos += 1;
+                        break;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                let end = end?;
+                if bytes.get(pos) != Some(&b']') {
+                    return None;
+                }
+                pos += 1;
+                let raw = &bytes[start..end];
+                let mut key = Vec::with_capacity(raw.len());
+                let mut at = 0usize;
+                while at < raw.len() {
+                    let byte = raw[at];
+                    if byte == b'\\' && at + 1 < raw.len() {
+                        let mapped = match raw[at + 1] {
+                            b'"' => Some(b'"'),
+                            b'\\' => Some(b'\\'),
+                            b't' => Some(b'\t'),
+                            b'n' => Some(b'\n'),
+                            b'r' => Some(b'\r'),
+                            b'a' => Some(0x07),
+                            b'b' => Some(0x08),
+                            b'f' => Some(0x0c),
+                            _ => None,
+                        };
+                        if let Some(value) = mapped {
+                            key.push(value);
+                            at += 2;
+                            continue;
+                        }
+                    }
+                    key.push(byte);
+                    at += 1;
+                }
+                out.push(IdpropSegment::Key(
+                    String::from_utf8(key).unwrap_or_else(|error| {
+                        String::from_utf8_lossy(error.as_bytes()).into_owned()
+                    }),
+                ));
+            } else {
+                let start = pos;
+                while pos < bytes.len() && bytes[pos] != b']' {
+                    pos += 1;
+                }
+                if pos == start || pos >= bytes.len() {
+                    return None;
+                }
+                let text = std::str::from_utf8(&bytes[start..pos]).ok()?;
+                let index = text.trim().parse::<i64>().ok()?;
+                out.push(IdpropSegment::Index(usize::try_from(index).ok()?));
+                pos += 1;
+            }
+            if bytes.get(pos) == Some(&b'.') {
+                pos += 1;
+            }
+        } else {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'.' && bytes[pos] != b'[' {
+                pos += 1;
+            }
+            if pos == start {
+                return None;
+            }
+            let name = std::str::from_utf8(&bytes[start..pos]).ok()?;
+            out.push(IdpropSegment::Member(name.to_owned()));
+            if bytes.get(pos) == Some(&b'.') {
+                pos += 1;
+            }
+        }
+    }
+    if !matches!(out.first(), Some(IdpropSegment::Key(_))) {
+        return None;
+    }
+    Some(out)
+}
+
+fn idprop_child<'a>(group: ba_blend::Value<'a>, name: &str) -> Option<ba_blend::Value<'a>> {
+    if group.ty() != "IDProperty" || group.int("type") != IDP_GROUP {
+        return None;
+    }
+    if group
+        .field("data.group")
+        .and_then(|list| list.follow("first"))
+        .is_some()
+    {
+        return group
+            .list("data.group")
+            .find(|child| child.ty() == "IDProperty" && child.string("name") == name);
+    }
+    let declared = group.int("len");
+    if declared <= 0 {
+        return None;
+    }
+    let declared = usize::try_from(declared).ok()?;
+    let width = group.header().pointer_size;
+    if width == 0 {
+        return None;
+    }
+    let available = group.data("data.pointer")?.len() / width;
+    (0..declared.min(available)).find_map(|index| {
+        let old = idprop_pointer_at(group, index)?;
+        if old == 0 {
+            return None;
+        }
+        group
+            .get(old)
+            .filter(|child| child.ty() == "IDProperty" && child.string("name") == name)
+    })
+}
+
+fn idprop_pointer_at(prop: ba_blend::Value<'_>, index: usize) -> Option<u64> {
+    let len = usize::try_from(prop.int("len")).ok()?;
+    if index >= len {
+        return None;
+    }
+    let width = prop.header().pointer_size;
+    let bytes = prop.data("data.pointer")?;
+    let start = index.checked_mul(width)?;
+    let chunk = bytes.get(start..start.checked_add(width)?)?;
+    match width {
+        4 => Some(u64::from(prop.header().endian.u32(chunk.try_into().ok()?))),
+        8 => Some(prop.header().endian.u64(chunk.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+fn idprop_member_index(name: &str, len: usize) -> Option<usize> {
+    let bytes = name.as_bytes();
+    if bytes.len() != 1 {
+        return None;
+    }
+    let index = match bytes[0] {
+        b'x' | b'r' => 0,
+        b'y' | b'g' => 1,
+        b'z' | b'b' => 2,
+        b'w' | b'a' => 3,
+        _ => return None,
+    };
+    (index < len).then_some(index)
+}
+
+fn resolve_idprop<'a>(
+    id: ba_blend::Value<'a>,
+    path: &str,
+    channel_index: i32,
+) -> Option<IdpropTarget<'a>> {
+    let segments = parse_idprop_path(path)?;
+    let IdpropSegment::Key(first) = segments.first()? else {
+        return None;
+    };
+    let root = id
+        .follow("id.properties")
+        .or_else(|| id.follow("properties"))?;
+    let mut prop = idprop_child(root, first)?;
+    let mut element = None;
+    let last = segments.len() - 1;
+    for (position, segment) in segments.iter().enumerate().skip(1) {
+        let terminal = position == last;
+        match segment {
+            IdpropSegment::Key(name) => {
+                if element.is_some() {
+                    return None;
+                }
+                prop = idprop_child(prop, name)?;
+            }
+            IdpropSegment::Index(index) => {
+                if element.is_some() {
+                    return None;
+                }
+                match prop.int("type") {
+                    IDP_ARRAY if prop.int("subtype") == IDP_GROUP => {
+                        let old = idprop_pointer_at(prop, *index)?;
+                        prop = prop
+                            .get(old)
+                            .filter(|child| child.ty() == "IDProperty")?;
+                    }
+                    IDP_ARRAY => {
+                        if !terminal {
+                            return None;
+                        }
+                        element = Some(*index);
+                    }
+                    IDP_IDPARRAY => {
+                        prop = prop.array("data.pointer").nth(*index)?;
+                        if prop.ty() != "IDProperty" {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            IdpropSegment::Member(name) => {
+                if element.is_some() {
+                    return None;
+                }
+                if prop.int("type") == IDP_GROUP {
+                    prop = idprop_child(prop, name)?;
+                } else if matches!(prop.int("type"), IDP_ARRAY | IDP_IDPARRAY) {
+                    let len = usize::try_from(prop.int("len")).ok()?;
+                    let index = idprop_member_index(name, len)?;
+                    if prop.int("type") == IDP_IDPARRAY {
+                        prop = prop.array("data.pointer").nth(index)?;
+                        if prop.ty() != "IDProperty" {
+                            return None;
+                        }
+                    } else if prop.int("subtype") == IDP_GROUP {
+                        let old = idprop_pointer_at(prop, index)?;
+                        prop = prop
+                            .get(old)
+                            .filter(|child| child.ty() == "IDProperty")?;
+                    } else if terminal {
+                        element = Some(index);
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    let at = usize::try_from(channel_index.max(0)).ok()?;
+    if prop.int("type") == IDP_ARRAY {
+        if prop.int("subtype") == IDP_GROUP {
+            return None;
+        }
+        let len = usize::try_from(prop.int("len")).ok()?;
+        let index = element.unwrap_or(at);
+        if index >= len {
+            return None;
+        }
+        Some(IdpropTarget::Element { prop, index })
+    } else if element.is_some() || at != 0 || prop.int("type") == IDP_IDPARRAY {
+        None
+    } else {
+        Some(IdpropTarget::Scalar(prop))
+    }
+}
+
+fn idprop_patch(
+    id: ba_blend::Value<'_>,
+    path: &str,
+    index: i32,
+    value: f32,
+    endian: ba_blend::Endian,
+) -> Option<(super::Key, usize, Vec<u8>)> {
+    if !value.is_finite() {
+        return None;
+    }
+    match resolve_idprop(id, path, index)? {
+        IdpropTarget::Scalar(prop) => {
+            let slot = prop.field("data.val")?;
+            let offset = slot.offset();
+            let bytes = match prop.int("type") {
+                IDP_INT if slot.bytes().len() == 4 => {
+                    int_bytes(value.round() as i32, 4, endian)?
+                }
+                IDP_BOOLEAN if slot.bytes().len() == 4 => {
+                    int_bytes(i32::from(value != 0.0), 4, endian)?
+                }
+                IDP_FLOAT if slot.bytes().len() == 4 => float_bytes(value, endian).to_vec(),
+                IDP_DOUBLE => double_bytes(value, endian).to_vec(),
+                _ => return None,
+            };
+            let block = id.block(prop.old())?;
+            let payload = id.file().payload(block);
+            let end = offset.checked_add(bytes.len())?;
+            if end > payload.len() || &payload[offset..end] == bytes.as_slice() {
+                return None;
+            }
+            Some((super::Key::data(id.old(), prop.old()), offset, bytes))
+        }
+        IdpropTarget::Element { prop, index } => {
+            let len = usize::try_from(prop.int("len")).ok()?;
+            if index >= len {
+                return None;
+            }
+            let (width, bytes) = match prop.int("subtype") {
+                IDP_INT => (4, int_bytes(value.round() as i32, 4, endian)?),
+                IDP_BOOLEAN => (1, vec![u8::from(value != 0.0)]),
+                IDP_FLOAT => (4, float_bytes(value, endian).to_vec()),
+                IDP_DOUBLE => (8, double_bytes(value, endian).to_vec()),
+                _ => return None,
+            };
+            let old = prop.ptr("data.pointer");
+            if old == 0 {
+                return None;
+            }
+            let offset = index.checked_mul(width)?;
+            let end = offset.checked_add(width)?;
+            let data = prop.data("data.pointer")?;
+            if end > data.len() {
+                return None;
+            }
+            let _ = id.block(old)?;
+            if &data[offset..end] == bytes.as_slice() {
+                return None;
+            }
+            Some((super::Key::data(id.old(), old), offset, bytes))
+        }
+    }
+}
+
 /// Resolve an animated `bNodeTree` socket `default_value` channel to the owned
 /// SDNA `bNodeSocketValue*` block, byte offset and replacement bytes.
 fn node_socket_patch(
@@ -1295,6 +1657,7 @@ fn collect_channel_patches(
                     for ((path, index), value) in values {
                         if let Some(patch) =
                             node_socket_patch(id.old(), id, &path, index, value, endian)
+                                .or_else(|| idprop_patch(id, &path, index, value, endian))
                         {
                             patches.push(patch);
                         }
@@ -1333,6 +1696,9 @@ fn collect_channel_patches(
                         continue;
                     }
                     let Some(field) = channel_field(id, &path, index) else {
+                        if let Some(patch) = idprop_patch(id, &path, index, value, endian) {
+                            patches.push(patch);
+                        }
                         continue;
                     };
                     let Some(slot) = id.field(field.0).and_then(|v| v.at(field.1)) else {
@@ -1370,6 +1736,7 @@ fn collect_channel_patches(
                 for ((path, index), value) in values {
                     if let Some(patch) =
                         node_socket_patch(id.old(), tree, &path, index, value, endian)
+                            .or_else(|| idprop_patch(tree, &path, index, value, endian))
                     {
                         patches.push(patch);
                     }

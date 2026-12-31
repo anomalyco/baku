@@ -1394,7 +1394,6 @@ fn t13d_s05_corrupt_matrix_all_formats() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-commands/src/native_assets_ops/usd.rs:429 — native USD reader silently accepts a faceVertexIndices length that differs from the sum of faceVertexCounts"]
 fn t13d_s05_usd_badlen_rejected() {
     let prop = "P-BB-13D-S05-4";
     let sb = Sandbox::new("t13-s05-4-usd-badlen").unwrap();

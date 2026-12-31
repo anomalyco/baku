@@ -223,7 +223,9 @@ fn export_obj(scene: &Scene, path: &Path) -> anyhow::Result<()> {
         let _ = writeln!(text, "o {}", obj.name);
         for &p in &g.positions {
             let wp = m.transform_point3(Vec3::from(p));
-            let _ = writeln!(text, "v {} {} {}", wp.x, wp.y, wp.z);
+            // Blender/OBJ is Y-up: convert world Z-up (x, y, z) to (x, z, -y).
+            // This is a proper rotation, so winding and UVs stay as written.
+            let _ = writeln!(text, "v {} {} {}", wp.x, wp.z, -wp.y);
         }
         let has_uv = g.uvs.len() == g.corner_verts.len() && !g.uvs.is_empty();
         if has_uv {

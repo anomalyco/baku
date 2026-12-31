@@ -361,7 +361,6 @@ fn t09d_s07_closure_dead_ghost_hidden_suppression() {
 /// P-BB-09D-S07-3: a hidden object's over-limit material is never compiled and
 /// therefore does not warn.
 #[test]
-#[ignore = "known-bug: crates/ba-core/src/shader_limits.rs:266 (and native/ba-cycles-worker/scene.cpp:100) — hidden-in-render entity (visibility=0) is still synced to Cycles and collected by shaders(), so its over-limit material still warns"]
 fn t09d_s07_hidden_material_suppression() {
     let prop = "P-BB-09D-S07-3";
     let Some(_worker) = require_cycles(prop) else {
@@ -847,7 +846,6 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 /// P-BB-09D-S07-8: two distinct live materials with identical over-64-closure
 /// graphs must both be named in the closure-limit warning.
 #[test]
-#[ignore = "known-bug: crates/ba-core/src/shader_limits.rs:303 — shaders() deduplicates by graph hash via seen.insert(*hash) and keeps only one owner, omitting a second distinct material with an identical over-limit graph"]
 fn t09d_s07_identical_over_limit_materials_both_named() {
     let prop = "P-BB-09D-S07-8";
     let Some(_worker) = require_cycles(prop) else {

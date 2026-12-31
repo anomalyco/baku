@@ -581,15 +581,14 @@ fn t10d_s05_park_wake_nested_chain_relative_masters_and_pixels() {
             libs.len() >= 2,
             "{prop}: expected nested libraries >= 2, got {libs:?}"
         );
-        // Direct B master keeps its relative spelling. The transitive C master is
-        // present but currently stored as an absolute path: the linker.rs:427
-        // transitive relative-path bug is pinned in t10d_s03.
+        // Both direct B and transitive C masters keep their exact relative
+        // spelling, resolved from the shot at proj/shots/a.blend.
         assert!(
             libs.iter().any(|p| p == "//../lib/b/b.blend"),
             "{prop}: missing relative B library in {libs:?}"
         );
         assert!(
-            libs.iter().any(|p| p.ends_with("proj/lib/c/c.blend")),
+            libs.iter().any(|p| p == "//../lib/c/c.blend"),
             "{prop}: missing transitive C library in {libs:?}"
         );
         let before = client_inspect_object(&mut c, "BObj", prop);

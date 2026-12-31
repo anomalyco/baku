@@ -392,8 +392,14 @@ pub fn handle_clip_set_length(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let clip = params.get("clip").and_then(Value::as_str);
+    let actor = params
+        .get("actor")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
     let mut meta = load_meta(ctx.engine);
-    let length = meta.set_clip_length(clip, length).map_err(lock_error)?;
+    let length = meta
+        .set_clip_length(actor, clip, length)
+        .map_err(lock_error)?;
     store_meta(ctx, &meta)?;
     if sync_scene {
         let scene = active_scene(ctx)?;
@@ -419,8 +425,14 @@ pub fn handle_clip_set_loop(
         .and_then(Value::as_bool)
         .ok_or_else(|| invalid("invalid parameters for 'loop': expected boolean"))?;
     let clip = params.get("clip").and_then(Value::as_str);
+    let actor = params
+        .get("actor")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
     let mut meta = load_meta(ctx.engine);
-    let looping = meta.set_clip_loop(clip, looping).map_err(lock_error)?;
+    let looping = meta
+        .set_clip_loop(actor, clip, looping)
+        .map_err(lock_error)?;
     store_meta(ctx, &meta)?;
     Ok(json!({
         "ok": true,
@@ -452,23 +464,27 @@ fn find_mesh_object(
     Ok(h)
 }
 
+/// Reads `matrix_world`, which `get_json` returns as a column-major flat array
+/// (`flat[col * 4 + row]`), and returns it in row-major form (`m[row][col]`).
 fn object_row_major_matrix(engine: &NativeEngine, object: ba_core::dom::Handle) -> [[f32; 4]; 4] {
-    let mut flat = [
-        1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-    ];
     if let Ok(mw) = engine.get_json(object, "matrix_world")
         && let Some(arr) = mw.as_array()
         && arr.len() >= 16
     {
-        for (i, v) in arr.iter().take(16).enumerate() {
-            flat[i] = v.as_f64().unwrap_or(0.0) as f32;
+        let at = |i: usize| arr[i].as_f64().unwrap_or(0.0) as f32;
+        let mut rows = [[0.0_f32; 4]; 4];
+        for (r, row) in rows.iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
+                *cell = at(c * 4 + r);
+            }
         }
+        return rows;
     }
     [
-        [flat[0], flat[1], flat[2], flat[3]],
-        [flat[4], flat[5], flat[6], flat[7]],
-        [flat[8], flat[9], flat[10], flat[11]],
-        [flat[12], flat[13], flat[14], flat[15]],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
     ]
 }
 

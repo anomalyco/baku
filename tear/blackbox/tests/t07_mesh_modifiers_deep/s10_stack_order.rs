@@ -731,7 +731,6 @@ fn t07d_s10_lifecycle_flags_save_reopen() {
 }
 
 #[test]
-#[ignore = "known-bug: crates/ba-core/src/dom/mod.rs:1750-1769 — nested transaction publishes the viewport-evaluated graph to self.store while outer rollback restores only self.doc (not self.store), so mesh.inspect after mesh.evaluate reads the viewport stack"]
 fn t07d_s10_inspect_render_stack_after_viewport_read() {
     let prop = "P-BB-07D-S10-3B";
     let sb = Sandbox::new("t07-s10-3b").expect("sandbox");

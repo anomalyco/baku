@@ -1343,7 +1343,6 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 "#;
 
 #[test]
-#[ignore = "known-bug: crates/ba-ffi/src/engine/object_ops.rs:607-621 — TrackTo track_axis/up_axis arguments are validated at lines 592-593 but never written onto the created constraint, so custom axes are ignored"]
 fn t06d_s07_track_to_custom_axes_bug() {
     let prop = "P-BB-06D-S07-7";
     let sb = Sandbox::new("t06-s07-7").expect("sandbox");
@@ -1377,7 +1376,6 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 "#;
 
 #[test]
-#[ignore = "known-bug: crates/ba-core/src/blend_bridge/constraints.rs:84 — camera objects (type 11) are excluded from constraint solving, so camera CopyTransforms leaves the world matrix unconstrained"]
 fn t06d_s07_camera_constraint_bug() {
     let prop = "P-BB-06D-S07-8";
     let sb = Sandbox::new("t06-s07-8").expect("sandbox");

@@ -20,6 +20,16 @@ pub(super) fn remap(op: &Modifier, before: &Mesh, after: &Mesh, uv: &[Uv]) -> Re
     remap_corners(op, before, after, uv)
 }
 
+/// Remap face-corner UVs from a modifier input mesh to its output mesh.
+pub fn remap_modifier_uvs(
+    op: &Modifier,
+    before: &Mesh,
+    after: &Mesh,
+    uv: &[[f32; 2]],
+) -> Result<Vec<[f32; 2]>> {
+    remap(op, before, after, uv)
+}
+
 pub(super) fn remap_corners<const N: usize>(
     op: &Modifier,
     before: &Mesh,

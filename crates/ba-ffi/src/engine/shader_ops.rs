@@ -7174,14 +7174,20 @@ pub(crate) fn image_load(
     let bytes = std::fs::read(&resolved).map_err(crate::io_at(&resolved))?;
     let pixels = decode_image_pixels(&bytes).map_err(shim_err)?;
     let name = image_name_for_path(&resolved);
+    let stored = std::fs::canonicalize(&resolved)
+        .map(|canonical| canonical.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| resolved.clone());
+    // Keep an external texture unpacked until Image.pack(): missing-file
+    // checks, the magenta placeholder and save/reopen parity depend on it.
     let image = ctx
         .engine
-        .create_packed_image(&name, &resolved, &bytes)
-        .map_err(shim_err)?;
-    set_image_colorspace(ctx.engine, image, space)?;
-    set_image_alpha_metadata(ctx.engine, image, alpha)?;
-    ctx.engine
-        .set_image_external_meta(image, &resolved, pixels.width, pixels.height)
+        .transaction(|engine| {
+            let handle = engine.create(Kind::Image, &name)?;
+            engine.set_json(handle, "colorspace_settings.name", json!(space))?;
+            engine.set_json(handle, "[\"baku_alpha\"]", json!(alpha))?;
+            engine.set_image_external_meta(handle, &stored, pixels.width, pixels.height)?;
+            Ok(handle)
+        })
         .map_err(shim_err)?;
     let id = ctx.intern_image(image);
     ctx.mark_edited();

@@ -4,7 +4,8 @@ use super::*;
 use ba_core::bmesh::{Corner as BmCorner, Face as BmFace, Mesh as BMesh};
 use ba_geonodes_gpu::{
     Array as GnArray, Engine as GnEngine, Mesh as GnMesh, Mirror as GnMirror,
-    Solidify as GnSolidify, Subsurf as GnSubsurf, Topology as GnTopology,
+    Modifier as GnModifier, Solidify as GnSolidify, Subsurf as GnSubsurf,
+    Topology as GnTopology,
 };
 use ba_shape::{Geometry as Triangles, model};
 use ba_remesh_gpu::{Decimate as RemeshDecimate, Mesh as RemeshMesh, Settings as RemeshSettings};
@@ -225,21 +226,40 @@ pub(crate) fn to_gn_mesh(e: &GnEngine, g: &Geometry) -> Result<(GnMesh, bool)> {
     Ok((mesh, has_uvs))
 }
 
-pub(crate) fn from_gn_mesh(e: &GnEngine, m: &GnMesh, keep_uvs: bool, had_materials: bool) -> Result<Geometry> {
+fn remap_corner_uvs(
+    op: &GnModifier,
+    before: &GnMesh,
+    after: &GnMesh,
+    old: &Geometry,
+    has_uvs: bool,
+) -> Result<Option<Vec<[f32; 2]>>> {
+    if !has_uvs {
+        return Ok(None);
+    }
+    let uvs = ba_core::blend_bridge::remap_modifier_uvs(op, before, after, &old.uvs)
+        .map_err(engine)?;
+    Ok(Some(uvs))
+}
+
+pub(crate) fn from_gn_mesh(
+    e: &GnEngine,
+    m: &GnMesh,
+    corner_uvs: Option<&[[f32; 2]]>,
+    had_materials: bool,
+) -> Result<Geometry> {
     let pos_v4 = e.download(&m.positions).map_err(engine)?;
-    let uv_v2 = e.download(&m.uvs).map_err(engine)?;
     let mats = e.download(&m.materials).map_err(engine)?;
     let positions: Vec<[f32; 3]> = pos_v4.into_iter().map(|v| [v.x, v.y, v.z]).collect();
     let corner_verts: Vec<i32> = m.topology.indices.iter().map(|&i| i as i32).collect();
     let face_offsets: Vec<i32> = m.topology.face_offsets.iter().map(|&i| i as i32).collect();
-    let uvs = if keep_uvs && !uv_v2.is_empty() {
-        m.topology
-            .indices
-            .iter()
-            .map(|&i| uv_v2.get(i as usize).copied().unwrap_or(Vec2::ZERO).to_array())
-            .collect()
-    } else {
-        Vec::new()
+    let uvs: Vec<[f32; 2]> = match corner_uvs {
+        Some(values) => {
+            if values.len() != corner_verts.len() {
+                return Err(invalid("remapped UV count does not match output corners"));
+            }
+            values.to_vec()
+        }
+        None => Vec::new(),
     };
     let material_indices = if had_materials && mats.len() == m.topology.face_count() {
         mats.into_iter().map(|x| x as i32).collect()
@@ -655,14 +675,15 @@ pub extern "C" fn ba_mesh_solidify(
         let had_mats = !geo.material_indices.is_empty();
         let eng = GnEngine::cpu();
         let (gn, has_uvs) = to_gn_mesh(&eng, &geo)?;
-        let out_gn = GnSolidify {
+        let op = GnSolidify {
             thickness,
             offset,
             rim: true,
-        }
-        .apply(&eng, &gn)
-        .map_err(engine)?;
-        let out = from_gn_mesh(&eng, &out_gn, has_uvs, had_mats)?;
+        };
+        let out_gn = op.apply(&eng, &gn).map_err(engine)?;
+        let corner_uvs =
+            remap_corner_uvs(&GnModifier::Solidify(op), &gn, &out_gn, &geo, has_uvs)?;
+        let out = from_gn_mesh(&eng, &out_gn, corner_uvs.as_deref(), had_mats)?;
         replace_geometry(d, id, out)
     })
 }
@@ -889,16 +910,17 @@ pub extern "C" fn ba_mesh_array(
         let had_mats = !geo.material_indices.is_empty();
         let eng = GnEngine::cpu();
         let (gn, has_uvs) = to_gn_mesh(&eng, &geo)?;
-        let out_gn = GnArray {
+        let op = GnArray {
             count,
             constant: Vec3::new(ox, oy, oz),
             relative: Vec3::ZERO,
             object: Mat4::IDENTITY,
             merge: None,
-        }
-        .apply(&eng, &gn)
-        .map_err(engine)?;
-        let out = from_gn_mesh(&eng, &out_gn, has_uvs, had_mats)?;
+        };
+        let out_gn = op.apply(&eng, &gn).map_err(engine)?;
+        let corner_uvs =
+            remap_corner_uvs(&GnModifier::Array(op), &gn, &out_gn, &geo, has_uvs)?;
+        let out = from_gn_mesh(&eng, &out_gn, corner_uvs.as_deref(), had_mats)?;
         replace_geometry(d, id, out)
     })
 }
@@ -920,7 +942,7 @@ pub extern "C" fn ba_mesh_mirror_axes(scene: u64, id: u32, axis_mask: u32) -> Ba
         let had_mats = !geo.material_indices.is_empty();
         let eng = GnEngine::cpu();
         let (gn, has_uvs) = to_gn_mesh(&eng, &geo)?;
-        let out_gn = GnMirror {
+        let op = GnMirror {
             axes: [
                 axis_mask & 1 != 0,
                 axis_mask & 2 != 0,
@@ -928,10 +950,11 @@ pub extern "C" fn ba_mesh_mirror_axes(scene: u64, id: u32, axis_mask: u32) -> Ba
             ],
             bisect: false,
             merge: Some(1e-4),
-        }
-        .apply(&eng, &gn)
-        .map_err(engine)?;
-        let out = from_gn_mesh(&eng, &out_gn, has_uvs, had_mats)?;
+        };
+        let out_gn = op.apply(&eng, &gn).map_err(engine)?;
+        let corner_uvs =
+            remap_corner_uvs(&GnModifier::Mirror(op), &gn, &out_gn, &geo, has_uvs)?;
+        let out = from_gn_mesh(&eng, &out_gn, corner_uvs.as_deref(), had_mats)?;
         replace_geometry(d, id, out)
     })
 }
@@ -1057,14 +1080,15 @@ pub(crate) fn evaluate_modifiers(
                     let geo = &scene.meshes[id as usize].geometry;
                     let had_mats = !geo.material_indices.is_empty();
                     let (gn, has_uvs) = to_gn_mesh(&eng, geo)?;
-                    let out = GnSubsurf {
+                    let op = GnSubsurf {
                         levels,
                         simple: false,
-                    }
-                    .apply(&eng, &gn)
-                    .map_err(engine)?;
+                    };
+                    let out = op.apply(&eng, &gn).map_err(engine)?;
+                    let corner_uvs =
+                        remap_corner_uvs(&GnModifier::Subsurf(op), &gn, &out, geo, has_uvs)?;
                     scene.meshes[id as usize].geometry =
-                        from_gn_mesh(&eng, &out, has_uvs, had_mats)?;
+                        from_gn_mesh(&eng, &out, corner_uvs.as_deref(), had_mats)?;
                     smooth_map.entry(id).or_insert(AUTO);
                 }
                 BA_MOD_BEVEL => {
@@ -1105,15 +1129,16 @@ pub(crate) fn evaluate_modifiers(
                     let geo = &scene.meshes[id as usize].geometry;
                     let had_mats = !geo.material_indices.is_empty();
                     let (gn, has_uvs) = to_gn_mesh(&eng, geo)?;
-                    let out = GnSolidify {
+                    let op = GnSolidify {
                         thickness,
                         offset,
                         rim,
-                    }
-                    .apply(&eng, &gn)
-                    .map_err(engine)?;
+                    };
+                    let out = op.apply(&eng, &gn).map_err(engine)?;
+                    let corner_uvs =
+                        remap_corner_uvs(&GnModifier::Solidify(op), &gn, &out, geo, has_uvs)?;
                     scene.meshes[id as usize].geometry =
-                        from_gn_mesh(&eng, &out, has_uvs, had_mats)?;
+                        from_gn_mesh(&eng, &out, corner_uvs.as_deref(), had_mats)?;
                 }
                 BA_MOD_DISPLACE => {
                     let strength = entry.param0;

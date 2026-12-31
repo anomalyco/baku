@@ -1033,6 +1033,8 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
                 ("PROJECTED_FACE_INTERPOLATED", 0x0800_0680),
             ],
         ),
+        ("MaskModifierData", "vertex_group" | "vgroup") => Text("vgroup"),
+        ("MaskModifierData", "threshold") => Number("threshold", 0., 1.),
         (ty, "vertex_group")
             if ty.ends_with("ModifierData") && record.field("defgrp_name").is_some() =>
         {
@@ -6380,6 +6382,21 @@ mod tests {
             assert!((engine.value(node)?.float("locy") - 6.0).abs() < 1e-6);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn mask_modifier_maps_vertex_group_and_threshold() -> Result<()> {
+        let mut engine = factory()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let modifier = engine.create_modifier(cube, "MASK", "Mask")?;
+        engine.set_json(modifier, "vertex_group", json!("Keep"))?;
+        assert_eq!(engine.get_json(modifier, "vertex_group")?, json!("Keep"));
+        assert_eq!(engine.value(modifier)?.string("vgroup"), "Keep");
+        engine.set_json(modifier, "threshold", json!(0.25))?;
+        assert_eq!(engine.get_json(modifier, "threshold")?, json!(0.25));
+        engine.set_json(modifier, "invert_vertex_group", json!(true))?;
+        assert_eq!(engine.get_json(modifier, "invert_vertex_group")?, json!(true));
         Ok(())
     }
 }

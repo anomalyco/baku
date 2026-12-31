@@ -385,11 +385,23 @@ fn f_a13_set_parent_resets_parentinv() {
         0.0, 0.0, 0.0, 1.0,
     ];
     e.set_json(ch, "matrix_parent_inverse", trans.clone()).unwrap();
+    e.set_json(ch, "parent_type", json!("BONE")).unwrap();
+    e.set_json(ch, "parent_bone", json!("Tip")).unwrap();
+    assert_eq!(e.value(ch).unwrap().int("partype") & 15, 7);
+    assert_eq!(e.value(ch).unwrap().string("parsubstr"), "Tip");
     e.set_ptr(ch, "parent", Some(p1)).unwrap();
     assert_eq!(e.value(ch).unwrap().floats::<16>("parentinv"), ident);
+    assert_eq!(e.value(ch).unwrap().int("partype") & 15, 0);
+    assert!(e.value(ch).unwrap().string("parsubstr").is_empty());
     e.set_json(ch, "matrix_parent_inverse", trans).unwrap();
+    e.set_json(ch, "parent_type", json!("BONE")).unwrap();
+    e.set_json(ch, "parent_bone", json!("Tip")).unwrap();
+    assert_eq!(e.value(ch).unwrap().int("partype") & 15, 7);
+    assert_eq!(e.value(ch).unwrap().string("parsubstr"), "Tip");
     e.set_ptr(ch, "parent", None).unwrap();
     assert_eq!(e.value(ch).unwrap().floats::<16>("parentinv"), ident);
+    assert_eq!(e.value(ch).unwrap().int("partype") & 15, 0);
+    assert!(e.value(ch).unwrap().string("parsubstr").is_empty());
 }
 
 #[test]
