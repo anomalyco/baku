@@ -1,0 +1,1579 @@
+namespace ba_farm
+
+// Shared identifiers, digests, diagnostics, protocol constants and domain types.
+
+@derive(Copy, Eq) pub struct Id16 { pub raw: [u8; 16] }
+@derive(Copy, Eq) pub struct Hash32 { pub raw: [u8; 32] }
+@derive(Copy, Eq) pub struct Sig64 { pub raw: [u8; 64] }
+
+pub const ZERO_ID16: Id16 = Id16 { raw: [0u8; 16] }
+pub const ZERO_HASH32: Hash32 = Hash32 { raw: [0u8; 32] }
+
+pub fn id16_eq(a: Id16, b: Id16) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a.raw[i] != b.raw[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn hash32_eq(a: Hash32, b: Hash32) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a.raw[i] != b.raw[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn id16_is_zero(a: Id16) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a.raw[i] != 0u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn hash32_is_zero(a: Hash32) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a.raw[i] != 0u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn id16_from_slice(s: [u8]) -> Option<Id16> {
+    if s.len() < 16u64 { return .None }
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = s[i]
+        i = i + 1u64
+    }
+    .Some(Id16 { raw: out })
+}
+
+pub fn hash32_from_slice(s: [u8]) -> Option<Hash32> {
+    if s.len() < 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = s[i]
+        i = i + 1u64
+    }
+    .Some(Hash32 { raw: out })
+}
+
+pub fn sig64_from_slice(s: [u8]) -> Option<Sig64> {
+    if s.len() < 64u64 { return .None }
+    let out: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        out[i] = s[i]
+        i = i + 1u64
+    }
+    .Some(Sig64 { raw: out })
+}
+
+pub fn hash32_cmp(a: Hash32, b: Hash32) -> i32 {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a.raw[i] < b.raw[i] { return -1i32 }
+        if a.raw[i] > b.raw[i] { return 1i32 }
+        i = i + 1u64
+    }
+    0i32
+}
+
+// ---------------- diagnostics ----------------
+
+@derive(Copy, Eq) pub enum FarmErrKind {
+    Invalid,
+    Io,
+    Auth,
+    Revoked,
+    NotFound,
+    Conflict,
+    Timeout,
+    Closed,
+    Cancelled,
+    OverBudget,
+    Unavailable,
+    Protocol,
+    Corrupt,
+    DiskFull,
+    MissingExt,
+    Permanent,
+    RenderFailed,
+    Other,
+}
+
+pub fn FarmErrKind.as_str(k: FarmErrKind) -> str {
+    match k {
+        .Invalid => "invalid input",
+        .Io => "io failure",
+        .Auth => "authentication failed",
+        .Revoked => "access revoked",
+        .NotFound => "not found",
+        .Conflict => "conflict",
+        .Timeout => "timed out",
+        .Closed => "connection closed",
+        .Cancelled => "cancelled",
+        .OverBudget => "over budget",
+        .Unavailable => "unavailable",
+        .Protocol => "protocol error",
+        .Corrupt => "corrupt data",
+        .DiskFull => "disk full",
+        .MissingExt => "missing extension",
+        .Permanent => "permanent failure",
+        .RenderFailed => "render failed",
+        .Other => "failure",
+    }
+}
+
+pub struct FarmError {
+    pub kind: FarmErrKind,
+    pub message: str,
+    pub where_at: str,
+    pub fix: str,
+}
+
+pub fn farm_err(kind: FarmErrKind, msg: str) -> FarmError {
+    FarmError { kind, message: msg.clone(), where_at: "", fix: "" }
+}
+
+pub fn farm_err_at(kind: FarmErrKind, msg: str, where_at: str, fix: str) -> FarmError {
+    FarmError { kind, message: msg.clone(), where_at: where_at.clone(), fix: fix.clone() }
+}
+
+pub fn FarmError.format(e: FarmError) -> str {
+    let head = "${e.kind.as_str()}: ${e.message}"
+    if e.where_at.len() == 0u64 && e.fix.len() == 0u64 {
+        return head
+    }
+    if e.where_at.len() == 0u64 {
+        return "${head} (fix: ${e.fix})"
+    }
+    if e.fix.len() == 0u64 {
+        return "${head} (at ${e.where_at})"
+    }
+    "${head} (at ${e.where_at}; fix: ${e.fix})"
+}
+
+// ---------------- protocol ALPNs ----------------
+
+pub const ALPN_RENDER_V1: str = "baku/render/1"
+pub const ALPN_RENDER_SWARM: str = "baku/render+swarm/3"
+pub const ALPN_RENDER_BSG1: str = "baku/render+bsg1/1"
+pub const ALPN_CAS: str = "baku/cas/1"
+pub const ALPN_SEED: str = "baku/seed/1"
+pub const ALPN_MESH_RELAY: str = "baku/mesh-relay/1"
+pub const ALPN_MESH_UPSTREAM: str = "baku/mesh-upstream/1"
+pub const ALPN_CLOUD_BROKER: str = "baku/cloud-broker/1"
+pub const ALPN_SESSION_WATCH: str = "baku/session-watch/1"
+
+// ---------------- timing and limits ----------------
+
+pub const HELLO_MS: u64 = 5000u64
+pub const HEARTBEAT_MS: u64 = 3000u64
+pub const READER_IDLE_MS: u64 = 15000u64
+pub const WRITER_TIMEOUT_MS: u64 = 9000u64
+pub const LEASE_MS: u64 = 15000u64
+pub const GRACE_MIN_MS: u64 = 60000u64
+pub const PROGRESS_DEADLINE_MS: u64 = 600000u64
+pub const STAGING_IDLE_MS: u64 = 180000u64
+pub const TRANSFER_IDLE_MS: u64 = 90000u64
+pub const OUTBOX_TTL_S: u64 = 900u64
+pub const OUTBOX_MAX: u64 = 64u64
+pub const CHUNK_SIZE: u64 = 4194304u64
+pub const MAX_ROUTES: u64 = 16u64
+pub const MAX_PEERS: u64 = 32u64
+pub const MAX_SIDE: u32 = 65536u32
+pub const WORKER_FILE_BYTES: u64 = 268435456u64
+pub const WORKER_SCRATCH_BYTES: u64 = 2147483648u64
+pub const MAX_SCENE_BYTES: u64 = 68719476736u64
+pub const CLOSE_OK: u32 = 0u32
+pub const CLOSE_REVOKED: u32 = 2u32
+pub const EXIT_STOPPED: i32 = 0i32
+pub const EXIT_REPLACE: i32 = 75i32
+pub const EXIT_METAL_WATCHDOG: i32 = 77i32
+pub const EXIT_BACKEND_UNAVAILABLE: i32 = 78i32
+
+// ---------------- device / product / format ----------------
+
+@derive(Copy, Eq) pub enum Device {
+    Cpu,
+    Optix,
+    Cuda,
+    Hip,
+    Oneapi,
+    Metal,
+}
+
+pub fn Device.to_str(d: Device) -> str {
+    match d {
+        .Cpu => "CPU",
+        .Optix => "OPTIX",
+        .Cuda => "CUDA",
+        .Hip => "HIP",
+        .Oneapi => "ONEAPI",
+        .Metal => "METAL",
+    }
+}
+
+pub fn Device.from_str(s: str) -> Option<Device> {
+    match s {
+        "CPU" => .Some(.Cpu),
+        "OPTIX" => .Some(.Optix),
+        "CUDA" => .Some(.Cuda),
+        "HIP" => .Some(.Hip),
+        "ONEAPI" => .Some(.Oneapi),
+        "METAL" => .Some(.Metal),
+        _ => .None,
+    }
+}
+
+pub fn Device.to_u8(d: Device) -> u8 {
+    match d {
+        .Cpu => 0u8,
+        .Optix => 1u8,
+        .Cuda => 2u8,
+        .Hip => 3u8,
+        .Oneapi => 4u8,
+        .Metal => 5u8,
+    }
+}
+
+pub fn Device.from_u8(v: u8) -> Option<Device> {
+    match v {
+        0u8 => .Some(.Cpu),
+        1u8 => .Some(.Optix),
+        2u8 => .Some(.Cuda),
+        3u8 => .Some(.Hip),
+        4u8 => .Some(.Oneapi),
+        5u8 => .Some(.Metal),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq) pub enum Product {
+    Sequence,
+    Tile,
+    ContactSheet,
+}
+
+pub fn Product.to_u8(p: Product) -> u8 {
+    match p {
+        .Sequence => 0u8,
+        .Tile => 1u8,
+        .ContactSheet => 2u8,
+    }
+}
+
+pub fn Product.from_u8(v: u8) -> Option<Product> {
+    match v {
+        0u8 => .Some(.Sequence),
+        1u8 => .Some(.Tile),
+        2u8 => .Some(.ContactSheet),
+        _ => .None,
+    }
+}
+
+pub fn Product.as_str(p: Product) -> str {
+    match p {
+        .Sequence => "sequence",
+        .Tile => "tile",
+        .ContactSheet => "contact_sheet",
+    }
+}
+
+@derive(Copy, Eq) pub enum OutputFormat {
+    Png,
+    OpenExr,
+    OpenExrMultilayer,
+}
+
+pub fn OutputFormat.to_str(f: OutputFormat) -> str {
+    match f {
+        .Png => "PNG",
+        .OpenExr => "OPEN_EXR",
+        .OpenExrMultilayer => "OPEN_EXR_MULTILAYER",
+    }
+}
+
+pub fn OutputFormat.from_str(s: str) -> Option<OutputFormat> {
+    match s {
+        "PNG" => .Some(.Png),
+        "OPEN_EXR" => .Some(.OpenExr),
+        "OPEN_EXR_MULTILAYER" => .Some(.OpenExrMultilayer),
+        _ => .None,
+    }
+}
+
+pub fn OutputFormat.to_u8(f: OutputFormat) -> u8 {
+    match f {
+        .Png => 0u8,
+        .OpenExr => 1u8,
+        .OpenExrMultilayer => 2u8,
+    }
+}
+
+pub fn OutputFormat.from_u8(v: u8) -> Option<OutputFormat> {
+    match v {
+        0u8 => .Some(.Png),
+        1u8 => .Some(.OpenExr),
+        2u8 => .Some(.OpenExrMultilayer),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq) pub enum Role {
+    Home,
+    Worker,
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .Home => "home",
+        .Worker => "worker",
+    }
+}
+
+pub fn Role.from_str(s: str) -> Option<Role> {
+    match s {
+        "home" => .Some(.Home),
+        "worker" => .Some(.Worker),
+        _ => .None,
+    }
+}
+
+// ---------------- reason and exit codes ----------------
+
+@derive(Copy, Eq) pub enum Reason {
+    Cancelled,
+    AbiMismatch,
+    LocalPriority,
+    Failed,
+    NoSandbox,
+    CacheFull,
+    Invalid,
+    Timeout,
+    Revoked,
+    RelayBudget,
+    LocalOnly,
+    AssetOutsideRoot,
+    Warming,
+    StaleLease,
+    SceneInput,
+    SceneOpen,
+    SceneIneligible,
+    SceneSave,
+    SceneDigest,
+    ReloadMismatch,
+    DeviceInit,
+    DeviceActivation,
+    Kernels,
+    CyclesRender,
+    FrameOutput,
+    FrameAssets,
+    RenderState,
+    RenderTimeout,
+    RenderCrash,
+}
+
+pub fn Reason.code(r: Reason) -> u8 {
+    match r {
+        .Cancelled => 0u8,
+        .AbiMismatch => 1u8,
+        .LocalPriority => 2u8,
+        .Failed => 3u8,
+        .NoSandbox => 4u8,
+        .CacheFull => 5u8,
+        .Invalid => 6u8,
+        .Timeout => 7u8,
+        .Revoked => 8u8,
+        .RelayBudget => 9u8,
+        .LocalOnly => 10u8,
+        .AssetOutsideRoot => 11u8,
+        .Warming => 12u8,
+        .StaleLease => 13u8,
+        .SceneInput => 80u8,
+        .SceneOpen => 81u8,
+        .SceneIneligible => 82u8,
+        .SceneSave => 83u8,
+        .SceneDigest => 84u8,
+        .ReloadMismatch => 85u8,
+        .DeviceInit => 86u8,
+        .DeviceActivation => 87u8,
+        .Kernels => 88u8,
+        .CyclesRender => 89u8,
+        .FrameOutput => 90u8,
+        .FrameAssets => 91u8,
+        .RenderState => 92u8,
+        .RenderTimeout => 93u8,
+        .RenderCrash => 94u8,
+    }
+}
+
+pub fn Reason.from_code(code: u8) -> Option<Reason> {
+    match code {
+        0u8 => .Some(.Cancelled),
+        1u8 => .Some(.AbiMismatch),
+        2u8 => .Some(.LocalPriority),
+        3u8 => .Some(.Failed),
+        4u8 => .Some(.NoSandbox),
+        5u8 => .Some(.CacheFull),
+        6u8 => .Some(.Invalid),
+        7u8 => .Some(.Timeout),
+        8u8 => .Some(.Revoked),
+        9u8 => .Some(.RelayBudget),
+        10u8 => .Some(.LocalOnly),
+        11u8 => .Some(.AssetOutsideRoot),
+        12u8 => .Some(.Warming),
+        13u8 => .Some(.StaleLease),
+        80u8 => .Some(.SceneInput),
+        81u8 => .Some(.SceneOpen),
+        82u8 => .Some(.SceneIneligible),
+        83u8 => .Some(.SceneSave),
+        84u8 => .Some(.SceneDigest),
+        85u8 => .Some(.ReloadMismatch),
+        86u8 => .Some(.DeviceInit),
+        87u8 => .Some(.DeviceActivation),
+        88u8 => .Some(.Kernels),
+        89u8 => .Some(.CyclesRender),
+        90u8 => .Some(.FrameOutput),
+        91u8 => .Some(.FrameAssets),
+        92u8 => .Some(.RenderState),
+        93u8 => .Some(.RenderTimeout),
+        94u8 => .Some(.RenderCrash),
+        _ => .None,
+    }
+}
+
+pub fn Reason.label(r: Reason) -> str {
+    match r {
+        .Failed => "render_child_failed",
+        .SceneInput => "scene_input_failed",
+        .SceneOpen => "scene_open_failed",
+        .SceneIneligible => "scene_ineligible",
+        .SceneSave => "scene_resave_failed",
+        .SceneDigest => "scene_digest_failed",
+        .ReloadMismatch => "scene_digest_mismatch",
+        .DeviceInit => "device_init_failed",
+        .DeviceActivation => "cycles_device_failed",
+        .Kernels => "cycles_kernel_failed",
+        .CyclesRender => "cycles_render_failed",
+        .FrameOutput => "frame_output_failed",
+        .FrameAssets => "frame_assets_failed",
+        .RenderState => "render_state_invalid",
+        .RenderTimeout => "render_timeout",
+        .RenderCrash => "render_child_terminated",
+        .Cancelled => "cancelled",
+        .AbiMismatch => "abi_mismatch",
+        .LocalPriority => "local_priority",
+        .NoSandbox => "no_sandbox",
+        .CacheFull => "cache_full",
+        .Invalid => "invalid",
+        .Timeout => "timeout",
+        .Revoked => "revoked",
+        .RelayBudget => "relay_budget",
+        .LocalOnly => "local_only",
+        .AssetOutsideRoot => "asset_outside_root",
+        .Warming => "warming",
+        .StaleLease => "stale_lease",
+    }
+}
+
+// ---------------- leases, recipe, run specs ----------------
+
+@derive(Copy, Eq) pub struct Owner {
+    pub peer: Hash32,
+    pub epoch: u64,
+}
+
+pub const OWNER_HOME: Owner = Owner { peer: ZERO_HASH32, epoch: 0u64 }
+
+pub fn Owner.new(peer: Hash32, epoch: u64) -> Owner {
+    Owner { peer, epoch }
+}
+
+pub fn Owner.is_home(o: Owner) -> bool {
+    hash32_is_zero(o.peer)
+}
+
+@derive(Copy, Eq) pub struct Unit {
+    pub ordinal: u32,
+    pub frame: i32,
+    pub recipe_index: u32,
+}
+
+@derive(Copy, Eq) pub enum Calibration {
+    Default,
+    Strict,
+    Off,
+}
+
+pub fn Calibration.to_u8(c: Calibration) -> u8 {
+    match c {
+        .Default => 0u8,
+        .Strict => 1u8,
+        .Off => 2u8,
+    }
+}
+
+pub fn Calibration.from_u8(v: u8) -> Option<Calibration> {
+    match v {
+        0u8 => .Some(.Default),
+        1u8 => .Some(.Strict),
+        2u8 => .Some(.Off),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq) pub struct Recipe {
+    pub product: Product,
+    pub device: Device,
+    pub width: u32,
+    pub height: u32,
+    pub percentage: u32,
+    pub samples: u32,
+}
+
+pub fn Recipe.dimensions(r: Recipe) -> Option<(u32, u32)> {
+    if r.percentage < 1u32 || r.percentage > 32767u32 { return .None }
+    if r.samples < 1u32 || r.samples > 16777216u32 { return .None }
+    if r.width < 1u32 || r.width > MAX_SIDE { return .None }
+    if r.height < 1u32 || r.height > MAX_SIDE { return .None }
+    let w = (r.width * r.percentage) / 100u32
+    let h = (r.height * r.percentage) / 100u32
+    if w < 1u32 || w > MAX_SIDE || h < 1u32 || h > MAX_SIDE { return .None }
+    .Some((w, h))
+}
+
+pub struct ExtRelease {
+    pub target: str,
+    pub url: str,
+}
+
+pub struct ExtProvenance {
+    pub id: str,
+    pub version: str,
+    pub eval_ids: Vec<str>,
+    pub source: str,
+    pub repository: str,
+    pub commit: str,
+    pub blake3: Option<Hash32>,
+    pub releases: Vec<ExtRelease>,
+}
+
+pub struct ExtRequirement {
+    pub id: str,
+    pub eval_ids: Vec<str>,
+    pub provenance: Option<ExtProvenance>,
+}
+
+pub struct ExtSource {
+    pub id: str,
+    pub source: str,
+    pub target: Option<str>,
+}
+
+pub struct InstalledExt {
+    pub id: str,
+    pub version: str,
+    pub blake3: Hash32,
+}
+
+pub struct ExtCaps {
+    pub target: str,
+    pub has_blood: bool,
+    pub installed: Vec<InstalledExt>,
+}
+
+pub struct ExtSpec {
+    pub required: Vec<ExtRequirement>,
+    pub sources: Vec<ExtSource>,
+    pub bake_actors: bool,
+}
+
+pub fn ExtSpec.empty() -> ExtSpec {
+    ExtSpec { required: Vec.new<ExtRequirement>(), sources: Vec.new<ExtSource>(), bake_actors: false }
+}
+
+pub struct RunSpec {
+    pub worker: Option<str>,
+    pub calibration: Calibration,
+    pub session: str,
+    pub job: Option<str>,
+    pub recipe: Recipe,
+    pub frames: Vec<i32>,
+    pub chunk_size: u32,
+    pub extensions: ExtSpec,
+}
+
+// ---------------- cohorts, capabilities, peers ----------------
+
+@derive(Copy, Eq) pub struct Cohort {
+    pub abi: Hash32,
+    pub profile: Hash32,
+    pub device: Device,
+}
+
+pub const UNKNOWN_GPU: Hash32 = Hash32 { raw: [255u8; 32] }
+
+pub fn Cohort.valid(c: Cohort) -> bool {
+    !hash32_is_zero(c.abi) && !hash32_is_zero(c.profile)
+}
+
+pub fn Cohort.exact(c: Cohort, other: Cohort) -> bool {
+    hash32_eq(c.abi, other.abi) && hash32_eq(c.profile, other.profile) && c.device == other.device && !hash32_eq(c.profile, UNKNOWN_GPU)
+}
+
+pub struct Caps {
+    pub names: Option<(str, str)>,
+    pub ext_caps: Option<ExtCaps>,
+    pub abi: Hash32,
+    pub profile: Hash32,
+    pub device: Device,
+    pub caps_rev: u64,
+    pub credit: u8,
+}
+
+pub struct Bsg1Caps {
+    pub bsg1_schema_hash: Hash32,
+    pub cycles_worker_version: u32,
+    pub ocio_hash: Hash32,
+    pub gpu: str,
+}
+
+pub fn Bsg1Caps.validate(c: Bsg1Caps) -> bool {
+    c.cycles_worker_version == 1u32
+        && !hash32_is_zero(c.ocio_hash)
+        && (c.gpu == "OPTIX" || c.gpu == "METAL" || c.gpu == "CPU")
+}
+
+@derive(Copy, Eq) pub enum PeerState {
+    Warming,
+    Staging,
+    Idle,
+    Rendering,
+    Yielded,
+    Reconnecting,
+    Unavailable,
+}
+
+pub fn PeerState.as_str(s: PeerState) -> str {
+    match s {
+        .Warming => "warming",
+        .Staging => "staging",
+        .Idle => "idle",
+        .Rendering => "rendering",
+        .Yielded => "yielded",
+        .Reconnecting => "reconnecting",
+        .Unavailable => "unavailable",
+    }
+}
+
+pub fn PeerState.from_str(s: str) -> Option<PeerState> {
+    match s {
+        "warming" => .Some(.Warming),
+        "staging" => .Some(.Staging),
+        "idle" => .Some(.Idle),
+        "rendering" => .Some(.Rendering),
+        "yielded" => .Some(.Yielded),
+        "reconnecting" => .Some(.Reconnecting),
+        "unavailable" => .Some(.Unavailable),
+        _ => .None,
+    }
+}
+
+pub struct WorkerSummary {
+    pub id: str,
+    pub hostname: str,
+    pub label: str,
+    pub state: str,
+    pub device: Device,
+    pub target: str,
+    pub has_blood: bool,
+    pub extensions: Vec<InstalledExt>,
+}
+
+pub struct OfflineWorker {
+    pub id: str,
+    pub hostname: str,
+    pub label: str,
+}
+
+pub struct RosterAlias {
+    pub name: str,
+    pub id: str,
+}
+
+pub struct Roster {
+    pub workers: Vec<WorkerSummary>,
+    pub aliases: Vec<RosterAlias>,
+    pub offline: Vec<OfflineWorker>,
+}
+
+pub fn Roster.empty() -> Roster {
+    Roster {
+        workers: Vec.new<WorkerSummary>(),
+        aliases: Vec.new<RosterAlias>(),
+        offline: Vec.new<OfflineWorker>(),
+    }
+}
+
+// ---------------- locality ----------------
+
+pub const ENV_CLUSTER_ID: str = "BAKU_CLUSTER_ID"
+pub const ENV_CLUSTER_PROVIDER: str = "BAKU_CLOUD_PROVIDER"
+pub const ENV_CLUSTER_REGION: str = "BAKU_CLOUD_REGION"
+pub const LAN_CLUSTER: str = "lan"
+pub const DEFAULT_CLOUD_CLUSTER: str = "cloud:default"
+pub const MAX_CLUSTER_ID_LEN: u64 = 128u64
+
+pub struct Locality {
+    pub cluster_id: str,
+}
+
+pub fn Locality.lan() -> Locality {
+    Locality { cluster_id: LAN_CLUSTER.clone() }
+}
+
+pub fn Locality.default_cloud() -> Locality {
+    Locality { cluster_id: DEFAULT_CLOUD_CLUSTER.clone() }
+}
+
+pub fn Locality.parse(raw: str) -> Option<Locality> {
+    let id = std.text.ascii_lower_str(raw.trim())
+    if id.len() < 1u64 || id.len() > MAX_CLUSTER_ID_LEN { return .None }
+    let i: u64 = 0u64
+    while i < id.len() {
+        let b = std.text.byte(id, i)
+        let alpha = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let punct = b == 46u8 || b == 95u8 || b == 58u8 || b == 45u8
+        if !alpha && !punct { return .None }
+        i = i + 1u64
+    }
+    if std.text.byte(id, 0u64) == 58u8 { return .None }
+    if std.text.byte(id, id.len() - 1u64) == 58u8 { return .None }
+    if std.text.contains(id, "::") { return .None }
+    .Some(Locality { cluster_id: id })
+}
+
+pub fn Locality.cloud(provider: str, reg: Option<str>) -> Option<Locality> {
+    let p = std.text.ascii_lower_str(provider.trim())
+    match reg {
+        .Some(r) => {
+            let t = std.text.ascii_lower_str(r.trim())
+            if t.len() == 0u64 {
+                return Locality.parse("cloud:${p}")
+            }
+            Locality.parse("cloud:${p}:${t}")
+        }
+        .None => Locality.parse("cloud:${p}"),
+    }
+}
+
+pub fn Locality.is_lan(l: Locality) -> bool {
+    l.cluster_id == "lan"
+}
+
+pub fn Locality.is_remote(l: Locality) -> bool {
+    !l.is_lan()
+}
+
+pub fn Locality.same_cluster(l: Locality, other: Locality) -> bool {
+    l.cluster_id == other.cluster_id
+}
+
+// ---------------- health ----------------
+
+@derive(Copy, Eq) pub enum HealthStatus {
+    Healthy,
+    Unhealthy,
+    Terminated,
+    Unknown,
+}
+
+pub fn HealthStatus.as_str(h: HealthStatus) -> str {
+    match h {
+        .Healthy => "healthy",
+        .Unhealthy => "unhealthy",
+        .Terminated => "terminated",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn HealthStatus.parse(s: str) -> Option<HealthStatus> {
+    match s {
+        "healthy" => .Some(.Healthy),
+        "unhealthy" => .Some(.Unhealthy),
+        "terminated" => .Some(.Terminated),
+        "unknown" => .Some(.Unknown),
+        _ => .None,
+    }
+}
+
+pub fn HealthStatus.is_dead(h: HealthStatus) -> bool {
+    h == .Unhealthy || h == .Terminated
+}
+
+// ---------------- render child diagnostic ----------------
+
+pub struct Diagnostic {
+    pub exit_code: Option<u32>,
+    pub signal: Option<u8>,
+    pub stderr: str,
+}
+
+pub fn Diagnostic.empty() -> Diagnostic {
+    Diagnostic { exit_code: .None, signal: .None, stderr: "" }
+}
+
+pub fn Diagnostic.is_empty(d: Diagnostic) -> bool {
+    d.exit_code is .None && d.signal is .None && d.stderr.len() == 0u64
+}
+
+pub fn Diagnostic.detail(d: Diagnostic) -> str {
+    let head = if d.signal is .Some(sig) {
+        "render child killed by signal ${sig}"
+    } else if d.exit_code is .Some(code) {
+        let label = if code <= 255u32 {
+            let r = Reason.from_code(code.to_u8())
+            match r {
+                .Some(v) => v.label(),
+                .None => "failed",
+            }
+        } else {
+            "failed"
+        }
+        "render child exited with status ${code} (${label})"
+    } else {
+        "render child status unavailable"
+    }
+    if d.stderr.len() == 0u64 {
+        return head
+    }
+    if std.text.contains(d.stderr, "\n") {
+        return "${head}; stderr tail:\n${d.stderr}"
+    }
+    "${head}; stderr tail: ${d.stderr}"
+}
+
+pub fn diagnostic_new(exit_code: Option<i32>, signal: Option<i32>, stderr: [u8]) -> Diagnostic {
+    let stderr_text = std.text.from_utf8_lossy(stderr)
+    if signal is .Some(s) {
+        if s >= 1i32 && s <= 127i32 {
+            return Diagnostic { exit_code: .None, signal: .Some(s.to_u8()), stderr: stderr_text }
+        }
+    }
+    match exit_code {
+        .Some(code) => Diagnostic { exit_code: .Some(code.to_u32()), signal: .None, stderr: stderr_text },
+        .None => Diagnostic { exit_code: .None, signal: .None, stderr: stderr_text },
+    }
+}
+
+// ---------------- remote runs and cloud selection ----------------
+
+@derive(Copy, Eq) pub enum RemoteRunStage {
+    Uploading,
+    Unpacking,
+    Compiling,
+    Executing,
+    Packing,
+    IndexingCas,
+    Pulling,
+}
+
+pub fn RemoteRunStage.code(s: RemoteRunStage) -> u8 {
+    match s {
+        .Uploading => 0u8,
+        .Unpacking => 1u8,
+        .Compiling => 2u8,
+        .Executing => 3u8,
+        .Packing => 4u8,
+        .IndexingCas => 5u8,
+        .Pulling => 6u8,
+    }
+}
+
+pub fn RemoteRunStage.from_code(code: u8) -> Option<RemoteRunStage> {
+    match code {
+        0u8 => .Some(.Uploading),
+        1u8 => .Some(.Unpacking),
+        2u8 => .Some(.Compiling),
+        3u8 => .Some(.Executing),
+        4u8 => .Some(.Packing),
+        5u8 => .Some(.IndexingCas),
+        6u8 => .Some(.Pulling),
+        _ => .None,
+    }
+}
+
+pub fn RemoteRunStage.as_str(s: RemoteRunStage) -> str {
+    match s {
+        .Uploading => "uploading",
+        .Unpacking => "unpacking",
+        .Compiling => "compiling",
+        .Executing => "executing",
+        .Packing => "packing",
+        .IndexingCas => "indexing_cas",
+        .Pulling => "pulling",
+    }
+}
+
+pub fn RemoteRunStage.worker_state(s: RemoteRunStage) -> str {
+    match s {
+        .Uploading => "staging",
+        .Unpacking => "unpacking",
+        .Compiling => "compiling",
+        .Executing => "executing",
+        .Packing => "sealing",
+        .IndexingCas => "indexing",
+        .Pulling => "pulling",
+    }
+}
+
+@derive(Copy, Eq) pub enum EntryMode {
+    Path,
+    Code,
+}
+
+pub fn EntryMode.to_u8(m: EntryMode) -> u8 {
+    match m {
+        .Path => 0u8,
+        .Code => 1u8,
+    }
+}
+
+pub fn EntryMode.from_u8(v: u8) -> Option<EntryMode> {
+    match v {
+        0u8 => .Some(.Path),
+        1u8 => .Some(.Code),
+        _ => .None,
+    }
+}
+
+pub struct RemoteRunSpec {
+    pub session_id: str,
+    pub keep_session: bool,
+    pub reset: bool,
+    pub entry_mode: EntryMode,
+    pub entry: str,
+    pub rel_cwd: str,
+    pub inputs: Vec<str>,
+    pub args: Vec<(str, str)>,
+    pub denoise: bool,
+    pub include_qa: bool,
+    pub bake_actors: bool,
+    pub frames: Vec<i32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub samples: Option<u32>,
+    pub file_format: Option<str>,
+    pub film_transparent: Option<bool>,
+    pub engine: Option<str>,
+    pub preferred_seeder: Option<Hash32>,
+    pub require_preferred_seeder: bool,
+    pub provider: str,
+    pub preset: str,
+    pub volume_id: str,
+    pub extensions: ExtSpec,
+}
+
+pub struct RemoteFrameSlice {
+    pub frame: i32,
+    pub manifest_descriptor: Vec<u8>,
+    pub manifest_sha256: Hash32,
+    pub logical_bytes: u64,
+    pub sample_bytes: u64,
+}
+
+pub struct RemoteSimSlices {
+    pub base_manifest_descriptor: Vec<u8>,
+    pub base_manifest_sha256: Hash32,
+    pub base_logical_bytes: u64,
+    pub frames: Vec<RemoteFrameSlice>,
+}
+
+pub struct RemoteSceneMeta {
+    pub width: u32,
+    pub height: u32,
+    pub percentage: u32,
+    pub samples: u32,
+    pub device: Device,
+    pub frame_start: i32,
+    pub frame_end: i32,
+    pub fps: f32,
+    pub engine: str,
+    pub file_format: str,
+    pub color_mode: str,
+    pub color_depth: str,
+    pub film_transparent: bool,
+    pub packed_frames: Vec<i32>,
+    pub has_sim_bundle: bool,
+    pub sim_bytes: u64,
+    pub blend_bytes: u64,
+    pub raw_scene_len: u64,
+    pub raw_scene_sha256: Hash32,
+    pub has_ext_envelope: bool,
+    pub required_extensions: Vec<ExtRequirement>,
+    pub warnings: Vec<str>,
+}
+
+pub struct RemoteScenePin {
+    pub manifest_descriptor: Vec<u8>,
+    pub manifest_sha256: Hash32,
+    pub logical_bytes: u64,
+    pub seeder_id: Hash32,
+    pub shared_volume: bool,
+    pub volume_id: str,
+    pub provider: str,
+    pub preset: str,
+    pub meta: RemoteSceneMeta,
+    pub input_bytes_uploaded: u64,
+    pub input_cache_hit_bytes: u64,
+    pub cas_new_bytes: u64,
+    pub cas_reused_bytes: u64,
+    pub sim_slices: Option<RemoteSimSlices>,
+}
+
+pub struct RemoteRunOk {
+    pub pin: RemoteScenePin,
+    pub stdout: str,
+    pub artifact_hash: str,
+    pub cache_hit: bool,
+    pub compile_ms: u64,
+    pub exec_ms: u64,
+    pub pack_ms: u64,
+    pub qa_summary: str,
+}
+
+pub struct RemoteRunErr {
+    pub error_code: str,
+    pub message: str,
+    pub hint: str,
+    pub stdout: str,
+}
+
+pub enum RemoteRunResult {
+    Ok { ok: RemoteRunOk },
+    Err { err: RemoteRunErr },
+}
+
+pub struct CloudSelection {
+    pub provider: str,
+    pub preset: str,
+    pub count: u32,
+    pub image: Option<str>,
+    pub keep_warm_s: Option<u64>,
+    pub max_usd_micro: Option<u64>,
+    pub cloud_only: bool,
+    pub r#region: Option<str>,
+    pub volume_id: Option<str>,
+    pub volume_mount: Option<str>,
+}
+
+@derive(Copy, Eq) pub enum CloudPermitKind {
+    Local,
+    CloudOnly,
+    CloudForward,
+}
+
+pub fn CloudPermitKind.as_str(k: CloudPermitKind) -> str {
+    match k {
+        .Local => "",
+        .CloudOnly => "cloud-only:",
+        .CloudForward => "cloud-forward:",
+    }
+}
+
+pub fn CloudPermitKind.skip_home(k: CloudPermitKind) -> bool {
+    k != .Local
+}
+
+pub fn CloudPermitKind.is_forward(k: CloudPermitKind) -> bool {
+    k == .CloudForward
+}
+
+// ---------------- network and address types ----------------
+
+@derive(Copy, Eq) pub enum IpAddr {
+    V4 { octets: [u8; 4] },
+    V6 { octets: [u8; 16] },
+}
+
+pub fn IpAddr.is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        .V4 { octets } => octets[0] == 127u8,
+        .V6 { octets } => {
+            let i: u64 = 0u64
+            while i < 15u64 {
+                if octets[i] != 0u8 { return false }
+                i = i + 1u64
+            }
+            octets[15] == 1u8
+        }
+    }
+}
+
+pub fn IpAddr.is_unspecified(ip: IpAddr) -> bool {
+    match ip {
+        .V4 { octets } => octets[0] == 0u8 && octets[1] == 0u8 && octets[2] == 0u8 && octets[3] == 0u8,
+        .V6 { octets } => {
+            let i: u64 = 0u64
+            while i < 16u64 {
+                if octets[i] != 0u8 { return false }
+                i = i + 1u64
+            }
+            true
+        }
+    }
+}
+
+pub fn IpAddr.is_multicast(ip: IpAddr) -> bool {
+    match ip {
+        .V4 { octets } => octets[0] >= 224u8 && octets[0] <= 239u8,
+        .V6 { octets } => octets[0] == 255u8,
+    }
+}
+
+pub fn IpAddr.is_broadcast(ip: IpAddr) -> bool {
+    match ip {
+        .V4 { octets } => octets[0] == 255u8 && octets[1] == 255u8 && octets[2] == 255u8 && octets[3] == 255u8,
+        .V6 { octets } => {
+            let _ = octets[0]
+            false
+        }
+    }
+}
+
+pub fn IpAddr.is_link_local(ip: IpAddr) -> bool {
+    match ip {
+        .V4 { octets } => octets[0] == 169u8 && octets[1] == 254u8,
+        .V6 { octets } => octets[0] == 254u8 && (octets[1] & 192u8) == 128u8,
+    }
+}
+
+@derive(Copy, Eq) pub struct SockAddr {
+    pub ip: IpAddr,
+    pub port: u16,
+}
+
+pub enum TransportAddr {
+    Relay { url: str },
+    Ip { addr: SockAddr },
+}
+
+pub struct EndpointAddr {
+    pub id: Hash32,
+    pub addrs: Vec<TransportAddr>,
+}
+
+pub struct NetworkPolicy {
+    pub relay: bool,
+    pub mdns: bool,
+    pub loopback: bool,
+    pub relay_only: bool,
+    pub relay_url: str,
+}
+
+pub fn NetworkPolicy.is_valid(p: NetworkPolicy) -> bool {
+    if p.loopback && (p.relay || p.mdns || p.relay_only) { return false }
+    if p.relay_only && !p.relay { return false }
+    true
+}
+
+pub fn NetworkPolicy.permits_addr(p: NetworkPolicy, a: TransportAddr) -> bool {
+    match a {
+        .Relay { url } => {
+            if !p.relay { return false }
+            if p.relay_url.len() == 0u64 {
+                return std.text.starts_with(url, "https://") || std.text.starts_with(url, "http://")
+            }
+            url == p.relay_url
+        }
+        .Ip { addr } => {
+            if addr.port == 0u16 { return false }
+            if addr.ip.is_loopback() != p.loopback { return false }
+            if addr.ip.is_unspecified() || addr.ip.is_multicast() { return false }
+            if addr.ip.is_broadcast() || addr.ip.is_link_local() { return false }
+            true
+        }
+    }
+}
+
+pub fn NetworkPolicy.filter_addr(p: NetworkPolicy, addr: EndpointAddr) -> EndpointAddr {
+    let out = Vec.new<TransportAddr>()
+    for a in addr.addrs {
+        if out.len() >= MAX_ROUTES { break }
+        if a is .Relay { 
+            if p.permits_addr(a) { out.push(a.clone()) }
+        }
+    }
+    for a in addr.addrs {
+        if out.len() >= MAX_ROUTES { break }
+        if a is .Ip {
+            if p.permits_addr(a) { out.push(a.clone()) }
+        }
+    }
+    EndpointAddr { id: addr.id, addrs: out }
+}
+
+pub struct BindConfig {
+    pub relay: bool,
+    pub mdns: bool,
+    pub loopback: bool,
+    pub relay_only: bool,
+    pub relay_url: str,
+    pub port: u16,
+    pub alpns: Vec<str>,
+    pub seed: Option<Hash32>,
+}
+
+pub fn BindConfig.is_valid(c: BindConfig) -> bool {
+    let p = NetworkPolicy {
+        relay: c.relay,
+        mdns: c.mdns,
+        loopback: c.loopback,
+        relay_only: c.relay_only,
+        relay_url: c.relay_url.clone(),
+    }
+    p.is_valid()
+}
+
+pub fn BindConfig.to_policy(c: BindConfig) -> NetworkPolicy {
+    NetworkPolicy {
+        relay: c.relay,
+        mdns: c.mdns,
+        loopback: c.loopback,
+        relay_only: c.relay_only,
+        relay_url: c.relay_url.clone(),
+    }
+}
+
+@derive(Copy, Eq) pub enum PathKind {
+    Unknown,
+    Direct,
+    Relay,
+}
+
+pub fn PathKind.to_u8(k: PathKind) -> u8 {
+    match k {
+        .Unknown => 0u8,
+        .Direct => 1u8,
+        .Relay => 2u8,
+    }
+}
+
+pub fn PathKind.from_u8(v: u8) -> Option<PathKind> {
+    match v {
+        0u8 => .Some(.Unknown),
+        1u8 => .Some(.Direct),
+        2u8 => .Some(.Relay),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq) pub enum CloseKind {
+    ApplicationClosed,
+    ConnectionClosed,
+    TimedOut,
+    LocallyClosed,
+    Other,
+}
+
+pub fn CloseKind.to_u8(k: CloseKind) -> u8 {
+    match k {
+        .ApplicationClosed => 0u8,
+        .ConnectionClosed => 1u8,
+        .TimedOut => 2u8,
+        .LocallyClosed => 3u8,
+        .Other => 4u8,
+    }
+}
+
+pub fn CloseKind.from_u8(v: u8) -> Option<CloseKind> {
+    match v {
+        0u8 => .Some(.ApplicationClosed),
+        1u8 => .Some(.ConnectionClosed),
+        2u8 => .Some(.TimedOut),
+        3u8 => .Some(.LocallyClosed),
+        4u8 => .Some(.Other),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq) pub enum StreamMode {
+    Bidi,
+    Uni,
+}
+
+pub fn StreamMode.to_u8(m: StreamMode) -> u8 {
+    match m {
+        .Bidi => 0u8,
+        .Uni => 1u8,
+    }
+}
+
+@derive(Copy, Eq) pub enum CloseOp {
+    FinishSend,
+    CloseStream,
+    CloseConn,
+    CloseConnKeep,
+    DropConn,
+    StopRecv,
+    ResetSend,
+    DropStream,
+}
+
+pub fn CloseOp.to_u32(op: CloseOp) -> u32 {
+    match op {
+        .FinishSend => 0u32,
+        .CloseStream => 1u32,
+        .CloseConn => 2u32,
+        .CloseConnKeep => 3u32,
+        .DropConn => 4u32,
+        .StopRecv => 5u32,
+        .ResetSend => 6u32,
+        .DropStream => 7u32,
+    }
+}
+
+pub struct ConnInfo {
+    pub remote_id: Hash32,
+    pub stable_id: u64,
+    pub path: PathKind,
+    pub rtt_us: u64,
+    pub alpn: str,
+    pub closed: bool,
+    pub close_kind: CloseKind,
+    pub close_code: u64,
+    pub reason: str,
+}
+
+// ---------------- environment snapshot ----------------
+
+pub struct EnvKv {
+    pub key: str,
+    pub value: str,
+}
+
+pub fn env_kv(key: str, value: str) -> EnvKv {
+    EnvKv { key: key.clone(), value: value.clone() }
+}
+
+pub struct FarmEnv {
+    pub vars: Vec<EnvKv>,
+    pub cloud_keys: Vec<EnvKv>,
+    pub mock_env_name: Option<str>,
+    pub mock_http: Option<str>,
+    pub self_exe: str,
+    pub cwd: str,
+    pub version: str,
+}
+
+pub fn FarmEnv.new(
+    vars: Vec<EnvKv>,
+    cloud_keys: Vec<EnvKv>,
+    self_exe: str,
+    cwd: str,
+    version: str,
+) -> FarmEnv {
+    FarmEnv {
+        vars: vars.clone(),
+        cloud_keys: cloud_keys.clone(),
+        mock_env_name: .None,
+        mock_http: .None,
+        self_exe: self_exe.clone(),
+        cwd: cwd.clone(),
+        version: version.clone(),
+    }
+}
+
+pub fn FarmEnv.get(e: FarmEnv, key: str) -> Option<str> {
+    for kv in e.vars {
+        if kv.key == key { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+pub fn FarmEnv.get_key(e: FarmEnv, name: str) -> Option<str> {
+    for kv in e.cloud_keys {
+        if kv.key == name { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+pub fn FarmEnv.is_isolated(e: FarmEnv) -> bool {
+    e.mock_env_name is .Some || e.mock_http is .Some
+}
+
+// ---------------- runtime paths ----------------
+
+// Unix path limit used by the long-path socket fallback.
+pub const MAX_SOCKET_PATH_BYTES: u64 = 100u64
+
+pub struct FarmPaths {
+    pub runtime_root: str,
+    pub state_root: str,
+    pub config_dir: str,
+    pub config_file: str,
+    pub farm_state: str,
+    pub farm_runtime: str,
+    pub trust_dir: str,
+    pub cache_dir: str,
+    pub runs_dir: str,
+    pub cloud_dir: str,
+    pub providers_dir: str,
+}
+
+pub fn FarmPaths.new(runtime_root: str, state_root: str, config_dir: str) -> FarmPaths {
+    let farm_state = "${state_root}/farm"
+    FarmPaths {
+        runtime_root: runtime_root.clone(),
+        state_root: state_root.clone(),
+        config_dir: config_dir.clone(),
+        config_file: "${config_dir}/config.json",
+        farm_state: farm_state.clone(),
+        farm_runtime: "${runtime_root}/farm",
+        trust_dir: config_dir.clone(),
+        cache_dir: "${farm_state}/cache",
+        runs_dir: "${farm_state}/runs",
+        cloud_dir: "${farm_state}/cloud-forward",
+        providers_dir: "${config_dir}/farm/providers",
+    }
+}
+
+@overflow(wrap)
+pub fn fnv1a64(bytes: [u8]) -> u64 {
+    let hash: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i].to_u64()) * 1099511628211u64
+        i = i + 1u64
+    }
+    hash
+}
+
+priv fn hash_str_bytes(mut v: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        v.push_byte(std.text.byte(s, i))
+        i = i + 1u64
+    }
+}
+
+pub fn FarmPaths.socket_path(p: FarmPaths, kind: str) -> str {
+    let plain = "${p.farm_runtime}/${kind}.sock"
+    if plain.len() <= MAX_SOCKET_PATH_BYTES { return plain }
+    let key = Vec.new<u8>()
+    hash_str_bytes(mut key, p.runtime_root)
+    key.push_byte(0u8)
+    hash_str_bytes(mut key, kind)
+    let h = fnv1a64(key.view_of())
+    "${p.runtime_root}/s/f${std.text.fmt_hex_u64(h, 16u64)}.sock"
+}
+
+pub fn FarmPaths.cap_path(p: FarmPaths, sock: str) -> str {
+    let _ = p
+    "${sock}.cap"
+}
+
+pub fn FarmPaths.admin_path(p: FarmPaths) -> str {
+    p.socket_path("admin")
+}
+
+pub fn FarmPaths.role_admin_path(p: FarmPaths, role: str) -> str {
+    p.socket_path("${role}-admin")
+}
+
+pub fn FarmPaths.session_path(p: FarmPaths) -> str {
+    p.socket_path("s")
+}
+
+pub fn FarmPaths.cloud_forward_path(p: FarmPaths) -> str {
+    p.socket_path("cf")
+}
+
+pub fn FarmPaths.watch_path(p: FarmPaths) -> str {
+    p.socket_path("watch")
+}
+
+pub fn FarmPaths.control_path(p: FarmPaths) -> str {
+    p.socket_path("control")
+}
+
+pub fn FarmPaths.broker_lock_path(p: FarmPaths, role: str, primary: bool) -> str {
+    if primary { return "${p.farm_state}/broker.lock" }
+    "${p.farm_state}/${role}-broker.lock"
+}
+
+pub fn FarmPaths.status_path(p: FarmPaths) -> str {
+    "${p.farm_state}/status.json"
+}
+
+pub fn FarmPaths.home_port_path(p: FarmPaths) -> str {
+    "${p.farm_state}/home.port"
+}
+
+// ---------------- thread bag and stop flag ----------------
+
+linear struct ThreadBag {
+    priv threads: Vec<std.sys.Thread<()>>,
+}
+
+pub fn ThreadBag.new() -> ThreadBag {
+    ThreadBag { threads: Vec.new_linear<std.sys.Thread<()>>() }
+}
+
+pub fn ThreadBag.push(mut b: ThreadBag, move t: std.sys.Thread<()>) {
+    b.threads.push_linear(move t)
+}
+
+pub fn ThreadBag.reap(mut b: ThreadBag) -> u64 {
+    let n: u64 = 0u64
+    let old = std.mem.replace(mut b.threads, Vec.new_linear<std.sys.Thread<()>>())
+    old.drain_with { move t =>
+        if std.sys.Thread.is_finished(t) {
+            std.sys.Thread.join(move t)
+            n = n + 1u64
+        } else {
+            b.threads.push_linear(move t)
+        }
+    }
+    n
+}
+
+pub fn ThreadBag.join_all(move b: ThreadBag) {
+    let ThreadBag { threads } = move b
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+}
+
+pub fn ThreadBag.len(b: ThreadBag) -> u64 {
+    b.threads.len()
+}
+
+pub fn stop_new() -> std.sync.Shared<std.sync.Atomic<bool>> {
+    std.sync.Shared.new_atomic<bool>(false)
+}
+
+pub fn stop_share(s: view std.sync.Shared<std.sync.Atomic<bool>>) -> std.sync.Shared<std.sync.Atomic<bool>> {
+    std.sync.Shared.share(s)
+}
+
+pub fn stop_set(s: view std.sync.Shared<std.sync.Atomic<bool>>) {
+    s.with { a => a.store(true, std.sync.Ordering.Release) }
+}
+
+pub fn stop_is_set(s: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    s.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+pub fn stop_release(move s: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.release_atomic(move s)
+}

@@ -435,7 +435,6 @@ for sym in \
     ba_eng_proto \
     ba_eng_runtime \
     ba_eng_render_worker \
-    ba_farm_run \
     ba_cli_dispatch
 do
     if has_exported_sym "$BLOOD_LIB" "$sym"; then

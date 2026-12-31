@@ -1,0 +1,908 @@
+namespace ba_farm
+
+// Linked asset bundle (BALINK01) parsing, validation, extraction and staging.
+
+pub struct LinkedEntry { pub name: str, pub len: u64 }
+pub struct LinkedIndex { pub scene: str, pub scene_len: u64, pub files: Vec<LinkedEntry> }
+pub struct LinkedOpen { pub root: Option<str>, pub scene_path: str, pub linked: bool }
+pub const linked_MAX_FILES: u32 = 8192u32
+
+priv const linked_MAGIC: [u8; 8] = b"BALINK01"
+priv const linked_MAX_INDEX: u64 = 2097152u64
+priv const linked_MAX_NAME_BYTES: u64 = 1024u64
+priv const linked_MAX_PARTS: u64 = 64u64
+priv const linked_MAX_PART_BYTES: u64 = 255u64
+priv const linked_COPY_CHUNK: u64 = 65536u64
+
+priv fn linked_bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn linked_io_err(what: str, e: std.sys.IoError) -> FarmError {
+    farm_err_at(.Io, "${what}: ${e.kind.message()} (${e.path})", "linked bundle staging", "check directory ownership, permissions and free space, then retry")
+}
+
+priv fn linked_fos_err(what: str, e: FosError) -> FarmError {
+    farm_err_at(.Io, "${what}: ${e.msg}", "linked bundle staging", "check directory ownership, permissions and free space, then retry")
+}
+
+priv fn linked_corrupt(msg: str) -> FarmError {
+    farm_err_at(.Corrupt, msg, "BALINK01 linked bundle footer", "re-export the scene so the linked bundle carries a valid index and asset tree")
+}
+
+priv fn linked_part_has_control(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+        if b == 0xc2u8 && i + 1u64 < s.len() {
+            let next = s.byte(i + 1u64)
+            if next >= 0x80u8 && next <= 0x9fu8 {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn linked_part_has_forbidden(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 || b == 58u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 124u8 || b == 63u8 || b == 42u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn linked_part_is_device_stem(part: str) -> bool {
+    let dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < part.len() {
+        if part.byte(i) == 46u8 {
+            dot = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    let raw = if dot >= 0i64 {
+        let at = dot.to_u64()
+        let v: view str = part[0u64..at]
+        v.to_owned()
+    } else {
+        part.clone()
+    }
+    let trimmed = std.text.trim_end(raw)
+    let stem = std.text.ascii_upper_str(trimmed)
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" {
+        return true
+    }
+    let com = std.text.starts_with(stem, "COM")
+    let lpt = std.text.starts_with(stem, "LPT")
+    if com || lpt {
+        let rest: view str = stem[3u64..stem.len()]
+        if rest == "0" || rest == "1" || rest == "2" || rest == "3" || rest == "4" || rest == "5" || rest == "6" || rest == "7" || rest == "8" || rest == "9" || rest == "¹" || rest == "²" || rest == "³" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn linked_part_portable(part: str) -> bool {
+    if part.len() == 0u64 || part.len() > linked_MAX_PART_BYTES {
+        return false
+    }
+    let last = part.len() - 1u64
+    let lastb = part.byte(last)
+    if lastb == 46u8 || lastb == 32u8 {
+        return false
+    }
+    if linked_part_has_forbidden(part) || linked_part_has_control(part) {
+        return false
+    }
+    !linked_part_is_device_stem(part)
+}
+
+pub fn linked_name_portable(name: str) -> bool needs {} {
+    if name.len() == 0u64 || name.len() > linked_MAX_NAME_BYTES {
+        return false
+    }
+    let parts = std.text.split(name, "/")
+    if parts.len() > linked_MAX_PARTS {
+        return false
+    }
+    for part in parts {
+        if !linked_part_portable(part) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn linked_index_encode(idx: LinkedIndex, magic: bool) -> Vec<u8> needs {} {
+    let w = JsonWriter.new()
+    w.begin_obj()
+    w.field_str("scene", idx.scene)
+    w.field_u64("scene_len", idx.scene_len)
+    w.key("files")
+    w.begin_arr()
+    for e in idx.files {
+        w.begin_arr()
+        w.str(e.name)
+        w.u64(e.len)
+        w.end_arr()
+    }
+    w.end_arr()
+    w.end_obj()
+    let text = JsonWriter.finish(move w)
+    let out = std.bytes.of_str(text)
+    if magic {
+        let n = out.len().to_u32()
+        out.push_u32_le(n)
+        out.push_bytes(linked_MAGIC)
+    }
+    out
+}
+
+priv fn linked_validate_index(idx: LinkedIndex, payload: u64) -> () fails { FarmError } {
+    if idx.files.len() == 0u64 {
+        fail linked_corrupt("linked scene index has no external files")
+    }
+    if idx.files.len() > linked_MAX_FILES.to_u64() {
+        fail linked_corrupt("linked scene index lists ${idx.files.len()} files, above the ${linked_MAX_FILES} file limit")
+    }
+    if payload > MAX_SCENE_BYTES {
+        fail linked_corrupt("linked scene payload is ${payload} bytes, above the ${MAX_SCENE_BYTES} byte limit")
+    }
+    let names = Set.new<str>()
+    let remaining = payload
+    let all = Vec.with_capacity<LinkedEntry>(idx.files.len() + 1u64)
+    all.push(LinkedEntry { name: idx.scene.clone(), len: idx.scene_len })
+    for e in idx.files {
+        all.push(LinkedEntry { name: e.name.clone(), len: e.len })
+    }
+    for e in all {
+        if e.len == 0u64 {
+            fail linked_corrupt("linked asset '${e.name}' has zero length")
+        }
+        if !linked_name_portable(e.name) {
+            fail linked_corrupt("linked asset name '${e.name}' is not portable: it must use forward slashes, avoid control and Windows-reserved characters, and stay below 1024 bytes")
+        }
+        let lower = std.text.lower(e.name)
+        if !names.insert(lower) {
+            fail linked_corrupt("linked asset name '${e.name}' collides with another entry when case is ignored")
+        }
+        if remaining < e.len {
+            fail linked_corrupt("linked asset lengths exceed the ${payload} byte payload")
+        }
+        remaining = remaining - e.len
+    }
+    if remaining != 0u64 {
+        fail linked_corrupt("linked scene has ${remaining} unindexed payload bytes")
+    }
+}
+
+priv fn linked_json_skip_ws(json: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < json.len() {
+        let b = json[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn linked_json_decode_string(token: [u8]) -> str fails { FarmError } {
+    let doc = try {
+        json_parse_strict(token, 8u64, true)?
+    } catch {
+        CodecError { message } => fail linked_corrupt("linked scene index has an invalid JSON string: ${message}")
+    }
+    let root = JsonDoc.root(doc)
+    doc.as_str(root) ?? fail linked_corrupt("linked scene index string value is missing")
+}
+
+priv fn linked_json_string(json: [u8], pos: u64) -> (str, u64) fails { FarmError } {
+    let i = linked_json_skip_ws(json, pos)
+    if i >= json.len() || json[i] != 34u8 {
+        fail linked_corrupt("linked scene index expected a JSON string at byte ${i}")
+    }
+    let start = i
+    i = i + 1u64
+    while i < json.len() {
+        let b = json[i]
+        if b == 34u8 {
+            let end = i + 1u64
+            let value = linked_json_decode_string(json[start..end])?
+            return (value, end)
+        }
+        if b < 0x20u8 {
+            fail linked_corrupt("linked scene index string contains an unescaped control character at byte ${i}")
+        }
+        if b == 92u8 {
+            i = i + 1u64
+            if i >= json.len() {
+                fail linked_corrupt("linked scene index string ends with an incomplete escape")
+            }
+            if json[i] == 117u8 {
+                if i + 4u64 >= json.len() {
+                    fail linked_corrupt("linked scene index string has an incomplete unicode escape")
+                }
+                i = i + 4u64
+            }
+        }
+        i = i + 1u64
+    }
+    fail linked_corrupt("linked scene index string is not terminated")
+    ("".clone(), json.len())
+}
+
+priv fn linked_json_u64(json: [u8], pos: u64) -> (u64, u64) fails { FarmError } {
+    let i = linked_json_skip_ws(json, pos)
+    if i >= json.len() {
+        fail linked_corrupt("linked scene index expected an unsigned integer at end of input")
+    }
+    let start = i
+    let first = json[i]
+    if first == 48u8 {
+        i = i + 1u64
+        if i < json.len() {
+            let nb = json[i]
+            if nb >= 48u8 && nb <= 57u8 {
+                fail linked_corrupt("linked scene index unsigned integer has a leading zero at byte ${start}")
+            }
+        }
+    } else if first >= 49u8 && first <= 57u8 {
+        i = i + 1u64
+        while i < json.len() {
+            let nb = json[i]
+            if nb >= 48u8 && nb <= 57u8 {
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+    } else {
+        fail linked_corrupt("linked scene index expected an unsigned integer at byte ${i}")
+    }
+    let text = try {
+        std.text.from_utf8_slice(json[start..i])?
+    } catch {
+        std.Malformed { .. } => fail linked_corrupt("linked scene index unsigned integer bytes are not valid UTF-8")
+    }
+    let value = try {
+        std.text.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail linked_corrupt("linked scene index unsigned integer '${text}' is malformed")
+        std.Overflow { .. } => fail linked_corrupt("linked scene index unsigned integer '${text}' is too large")
+    }
+    (value, i)
+}
+
+priv fn linked_json_expect(json: [u8], pos: u64, want: u8, what: str) -> u64 fails { FarmError } {
+    let i = linked_json_skip_ws(json, pos)
+    if i >= json.len() || json[i] != want {
+        fail linked_corrupt("linked scene index expected ${what} at byte ${i}")
+    }
+    i + 1u64
+}
+
+priv fn linked_parse_files_array(json: [u8], pos: u64) -> (Vec<LinkedEntry>, u64) fails { FarmError } {
+    let i = linked_json_expect(json, pos, 91u8, "'['")?
+    let files = Vec.new<LinkedEntry>()
+    i = linked_json_skip_ws(json, i)
+    if i < json.len() && json[i] == 93u8 {
+        return (files, i + 1u64)
+    }
+    let looping = true
+    while looping {
+        i = linked_json_expect(json, i, 91u8, "'[' for a file entry")?
+        let name_pair = linked_json_string(json, i)?
+        let name = name_pair.0
+        i = linked_json_expect(json, name_pair.1, 44u8, "',' between a file name and its length")?
+        let size_pair = linked_json_u64(json, i)?
+        let size = size_pair.0
+        i = linked_json_expect(json, size_pair.1, 93u8, "']' after a file length")?
+        files.push(LinkedEntry { name: name, len: size })
+        i = linked_json_skip_ws(json, i)
+        if i >= json.len() {
+            fail linked_corrupt("linked scene index files array is not terminated")
+        }
+        let ch = json[i]
+        if ch == 44u8 {
+            i = i + 1u64
+        } else if ch == 93u8 {
+            i = i + 1u64
+            break
+        } else {
+            fail linked_corrupt("linked scene index expected ',' or ']' after a file entry at byte ${i}")
+        }
+    }
+    (files, i)
+}
+
+priv fn linked_parse_index_json(json: [u8], payload: u64) -> LinkedIndex fails { FarmError } {
+    let pos = linked_json_expect(json, 0u64, 123u8, "'{'")?
+    let scene = ""
+    let scene_len = 0u64
+    let has_scene = false
+    let has_scene_len = false
+    let has_files = false
+    let files = Vec.new<LinkedEntry>()
+    let i = linked_json_skip_ws(json, pos)
+    if i < json.len() && json[i] == 125u8 {
+        fail linked_corrupt("linked scene index object is empty; missing scene, scene_len and files")
+    }
+    let looping = true
+    while looping {
+        let key_pair = linked_json_string(json, i)?
+        let key = key_pair.0
+        i = linked_json_expect(json, key_pair.1, 58u8, "':' after an object field name")?
+        if key == "scene" {
+            if has_scene {
+                fail linked_corrupt("linked scene index has duplicate field 'scene'")
+            }
+            let val = linked_json_string(json, i)?
+            scene = val.0
+            i = val.1
+            has_scene = true
+        } else if key == "scene_len" {
+            if has_scene_len {
+                fail linked_corrupt("linked scene index has duplicate field 'scene_len'")
+            }
+            let val = linked_json_u64(json, i)?
+            scene_len = val.0
+            i = val.1
+            has_scene_len = true
+        } else if key == "files" {
+            if has_files {
+                fail linked_corrupt("linked scene index has duplicate field 'files'")
+            }
+            let val = linked_parse_files_array(json, i)?
+            files = val.0
+            i = val.1
+            has_files = true
+        } else {
+            fail linked_corrupt("linked scene index has unexpected field '${key}'")
+        }
+        i = linked_json_skip_ws(json, i)
+        if i >= json.len() {
+            fail linked_corrupt("linked scene index object is not terminated")
+        }
+        let ch = json[i]
+        if ch == 44u8 {
+            i = i + 1u64
+            i = linked_json_skip_ws(json, i)
+        } else if ch == 125u8 {
+            i = i + 1u64
+            break
+        } else {
+            fail linked_corrupt("linked scene index expected ',' or '}' at byte ${i}")
+        }
+    }
+    let tail = linked_json_skip_ws(json, i)
+    if tail != json.len() {
+        fail linked_corrupt("linked scene index has trailing bytes after the JSON object")
+    }
+    if !has_scene || !has_scene_len || !has_files {
+        fail linked_corrupt("linked scene index must contain scene, scene_len and files")
+    }
+    let idx = LinkedIndex { scene: scene, scene_len: scene_len, files: files }
+    linked_validate_index(idx, payload)?
+    idx
+}
+
+pub fn linked_index_parse(bytes: [u8]) -> Option<LinkedIndex> fails { FarmError } {
+    if bytes.len() < 8u64 {
+        return .None
+    }
+    let magic_at = bytes.len() - 8u64
+    if !linked_bytes_eq_slice(bytes[magic_at..bytes.len()], linked_MAGIC) {
+        return .None
+    }
+    if bytes.len() < 12u64 {
+        fail linked_corrupt("linked scene footer is truncated before its index length")
+    }
+    let rest_len = bytes.len() - 12u64
+    let json_len32 = std.bytes.load_u32_le(bytes, rest_len)
+    let json_len = json_len32.to_u64()
+    if json_len > linked_MAX_INDEX {
+        fail linked_corrupt("linked scene index length ${json_len} exceeds the ${linked_MAX_INDEX} byte bound")
+    }
+    if json_len > rest_len {
+        fail linked_corrupt("linked scene index length ${json_len} exceeds the ${rest_len} bytes before it")
+    }
+    let payload = rest_len - json_len
+    let idx = linked_parse_index_json(bytes[payload..rest_len], payload)?
+    .Some(idx)
+}
+
+priv fn linked_fos_from_rc(what: str, rc: i32) -> FarmError needs { FarmOs } {
+    let e = FosError.from_rc(what, rc)
+    linked_fos_err(what, e)
+}
+
+priv fn linked_create_root(root: str) -> i32 needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let abs = std.path.is_abs(root)
+    if abs {
+        let pv = std.path.parent_view(root)
+        let fv = std.path.file_name_view(root)
+        let parent = match pv {
+            .Some(p) => p.to_owned(),
+            .None => fail farm_err_at(.Invalid, "linked staging root has no parent directory: ${root}", "linked staging", "stage the linked tree below a private job directory"),
+        }
+        let leaf = match fv {
+            .Some(f) => f.to_owned(),
+            .None => fail farm_err_at(.Invalid, "linked staging root has no directory name: ${root}", "linked staging", "stage the linked tree below a private job directory"),
+        }
+        let pfd = FarmOs.open_dir_anchored(std.bytes.of_str(parent), 0i32, 0u32)
+        if pfd < 0i32 {
+            fail linked_fos_from_rc("open linked staging parent ${parent}", pfd)
+        }
+        defer { let _ = FarmOs.fd_close(pfd) }
+        let mrc = FarmOs.mkdirat(pfd, std.bytes.of_str(leaf), FOS_MODE_PRIVATE_DIR)
+        if mrc != 0i32 {
+            let e = FosError.from_rc("create linked staging directory ${root}", mrc)
+            fail farm_err_at(.Conflict, "linked staging directory already exists or cannot be created: ${e.msg}", "linked staging", "use a fresh private job directory for every render")
+        }
+        let rfd = FarmOs.openat_nofollow(pfd, std.bytes.of_str(leaf), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+        if rfd < 0i32 {
+            fail linked_fos_from_rc("open linked staging directory ${root}", rfd)
+        }
+        rfd
+    } else {
+        let created = try {
+            std.sys.Fs.create_dir_mode(root, FOS_MODE_PRIVATE_DIR)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !created {
+            fail farm_err_at(.Conflict, "linked staging directory already exists or cannot be created: ${root}", "linked staging", "use a fresh private job directory for every render")
+        }
+        let resolved = try {
+            std.sys.Fs.resolve(root)?
+        } catch {
+            std.sys.IoError { kind, path } => fail linked_io_err("resolve linked staging directory ${root}", std.sys.IoError { kind: kind, path: path })
+        }
+        let rfd = FarmOs.open_dir_anchored(std.bytes.of_str(resolved), 0i32, 0u32)
+        if rfd < 0i32 {
+            fail linked_fos_from_rc("open linked staging directory ${resolved}", rfd)
+        }
+        rfd
+    }
+}
+
+priv fn linked_cleanup_root(root: str) -> () needs { std.sys.Fs } {
+    let _: bool = try {
+        std.sys.Fs.remove_tree(root)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn linked_write_all(fd: i32, data: [u8]) -> () needs { FarmOs } fails { FarmError } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_write(fd, data[off..data.len()], -1i32, mut n)
+        if rc != 0i32 {
+            fail linked_fos_from_rc("write linked asset", rc)
+        }
+        if n == 0u64 {
+            fail farm_err_at(.Io, "write linked asset made no progress", "linked bundle staging", "check free space and retry")
+        }
+        off = off + n
+    }
+}
+
+priv fn linked_read_exact_at(fd: i32, start: u64, len: u64) -> Vec<u8> needs { FarmOs } fails { FarmError } {
+    let out = Vec.with_capacity<u8>(if len < linked_COPY_CHUNK { len } else { linked_COPY_CHUNK })
+    let off = start
+    let left = len
+    while left > 0u64 {
+        let want = if left < linked_COPY_CHUNK { left } else { linked_COPY_CHUNK }
+        let chunk = Vec.filled(want, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.pread(fd, mut chunk, off, mut n)
+        if rc != 0i32 {
+            fail linked_fos_from_rc("read linked bundle footer", rc)
+        }
+        if n == 0u64 {
+            fail linked_corrupt("linked bundle ended before its indexed footer at offset ${off}")
+        }
+        out.push_bytes(chunk[0u64..n])
+        off = off + n
+        left = left - n
+    }
+    out
+}
+
+priv fn linked_copy_from_fd(outfd: i32, srcfd: i32, start: u64, len: u64) -> () needs { FarmOs } fails { FarmError } {
+    let off = start
+    let left = len
+    while left > 0u64 {
+        let want = if left < linked_COPY_CHUNK { left } else { linked_COPY_CHUNK }
+        let chunk = Vec.filled(want, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.pread(srcfd, mut chunk, off, mut n)
+        if rc != 0i32 {
+            fail linked_fos_from_rc("read linked asset source", rc)
+        }
+        if n == 0u64 {
+            fail linked_corrupt("linked asset ended before its indexed length at offset ${off}")
+        }
+        linked_write_all(outfd, chunk[0u64..n])?
+        off = off + n
+        left = left - n
+    }
+}
+
+priv fn linked_write_entry_mem(rootfd: i32, name: str, data: [u8], mut created: Set<str>) -> () needs { FarmOs } fails { FarmError } {
+    let parts = std.text.split(name, "/")
+    let last = parts.len() - 1u64
+    let curfd = rootfd
+    let owned = false
+    let prefix = ""
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if prefix.len() > 0u64 {
+            prefix.push_byte(47u8)
+        }
+        prefix.push(part)
+        if i < last {
+            if created.insert(prefix.clone()) {
+                let mrc = FarmOs.mkdirat(curfd, std.bytes.of_str(part), FOS_MODE_PRIVATE_DIR)
+                if mrc != 0i32 {
+                    if owned {
+                        let _ = FarmOs.fd_close(curfd)
+                    }
+                    fail linked_fos_from_rc("create linked asset directory ${prefix}", mrc)
+                }
+            }
+            let next = FarmOs.openat_nofollow(curfd, std.bytes.of_str(part), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+            if next < 0i32 {
+                if owned {
+                    let _ = FarmOs.fd_close(curfd)
+                }
+                fail linked_fos_from_rc("open linked asset directory ${prefix}", next)
+            }
+            if owned {
+                let _ = FarmOs.fd_close(curfd)
+            }
+            curfd = next
+            owned = true
+        } else {
+            let fd = FarmOs.openat_nofollow(curfd, std.bytes.of_str(part), FOS_OPEN_WRONLY | FOS_OPEN_CREAT | FOS_OPEN_EXCL, FOS_MODE_PRIVATE_FILE)
+            if fd < 0i32 {
+                if owned {
+                    let _ = FarmOs.fd_close(curfd)
+                }
+                fail linked_fos_from_rc("create linked asset file ${prefix}", fd)
+            }
+            let wr_ok = try {
+                linked_write_all(fd, data)?
+                true
+            } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    let _ = FarmOs.fd_close(fd)
+                    if owned {
+                        let _ = FarmOs.fd_close(curfd)
+                    }
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                }
+            }
+            let _ = wr_ok
+            let _ = FarmOs.fd_close(fd)
+        }
+    }
+    if owned {
+        let _ = FarmOs.fd_close(curfd)
+    }
+}
+
+priv fn linked_write_entry_fd(rootfd: i32, name: str, srcfd: i32, start: u64, len: u64, mut created: Set<str>) -> () needs { FarmOs } fails { FarmError } {
+    let parts = std.text.split(name, "/")
+    let last = parts.len() - 1u64
+    let curfd = rootfd
+    let owned = false
+    let prefix = ""
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if prefix.len() > 0u64 {
+            prefix.push_byte(47u8)
+        }
+        prefix.push(part)
+        if i < last {
+            if created.insert(prefix.clone()) {
+                let mrc = FarmOs.mkdirat(curfd, std.bytes.of_str(part), FOS_MODE_PRIVATE_DIR)
+                if mrc != 0i32 {
+                    if owned {
+                        let _ = FarmOs.fd_close(curfd)
+                    }
+                    fail linked_fos_from_rc("create linked asset directory ${prefix}", mrc)
+                }
+            }
+            let next = FarmOs.openat_nofollow(curfd, std.bytes.of_str(part), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+            if next < 0i32 {
+                if owned {
+                    let _ = FarmOs.fd_close(curfd)
+                }
+                fail linked_fos_from_rc("open linked asset directory ${prefix}", next)
+            }
+            if owned {
+                let _ = FarmOs.fd_close(curfd)
+            }
+            curfd = next
+            owned = true
+        } else {
+            let fd = FarmOs.openat_nofollow(curfd, std.bytes.of_str(part), FOS_OPEN_WRONLY | FOS_OPEN_CREAT | FOS_OPEN_EXCL, FOS_MODE_PRIVATE_FILE)
+            if fd < 0i32 {
+                if owned {
+                    let _ = FarmOs.fd_close(curfd)
+                }
+                fail linked_fos_from_rc("create linked asset file ${prefix}", fd)
+            }
+            let cp_ok = try {
+                linked_copy_from_fd(fd, srcfd, start, len)?
+                true
+            } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    let _ = FarmOs.fd_close(fd)
+                    if owned {
+                        let _ = FarmOs.fd_close(curfd)
+                    }
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                }
+            }
+            let _ = cp_ok
+            let _ = FarmOs.fd_close(fd)
+        }
+    }
+    if owned {
+        let _ = FarmOs.fd_close(curfd)
+    }
+}
+
+pub fn linked_extract(bytes: [u8], root: str) -> bool
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let idx_opt = linked_index_parse(bytes)?
+    let idx = match idx_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let rootfd = linked_create_root(root)?
+    let created = Set.new<str>()
+    let ok = try {
+        let off = 0u64
+        if idx.scene_len > bytes.len() {
+            fail linked_corrupt("linked scene length ${idx.scene_len} exceeds the ${bytes.len()} byte bundle")
+        }
+        linked_write_entry_mem(rootfd, idx.scene, bytes[0u64..idx.scene_len], mut created)?
+        off = idx.scene_len
+        for e in idx.files {
+            if off + e.len > bytes.len() {
+                fail linked_corrupt("linked asset '${e.name}' extends past the bundle payload")
+            }
+            linked_write_entry_mem(rootfd, e.name, bytes[off..off + e.len], mut created)?
+            off = off + e.len
+        }
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(rootfd)
+            linked_cleanup_root(root)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        }
+    }
+    let _ = FarmOs.fd_close(rootfd)
+    ok
+}
+
+pub fn linked_stage(input: str, job_dir: str) -> bool
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let srcfd = FarmOs.open_nofollow(std.bytes.of_str(input), FOS_OPEN_RDONLY, 0u32)
+    if srcfd < 0i32 {
+        fail linked_fos_from_rc("open linked bundle input ${input}", srcfd)
+    }
+    defer { let _ = FarmOs.fd_close(srcfd) }
+    let st = try {
+        fos_fstat(srcfd)?
+    } catch {
+        FosError { msg, .. } => fail linked_fos_err("inspect linked bundle input ${input}", FosError { code: -1i32, errno: 0i32, msg: msg })
+    }
+    if st.kind != 1u32 {
+        fail farm_err_at(.Invalid, "linked bundle input is not a regular file: ${input}", "linked bundle staging", "stage a sealed scene file")
+    }
+    let total = st.size
+    if total < 8u64 {
+        return false
+    }
+    let max_tail = linked_MAX_INDEX + 12u64
+    let tail_len = if total < max_tail { total } else { max_tail }
+    let tail_off = total - tail_len
+    let tail = linked_read_exact_at(srcfd, tail_off, tail_len)?
+    if tail.len() < 8u64 {
+        return false
+    }
+    if !linked_bytes_eq_slice(tail[tail.len() - 8u64..tail.len()], linked_MAGIC) {
+        return false
+    }
+    if total < 12u64 || tail.len() < 12u64 {
+        fail linked_corrupt("linked scene footer is truncated before its index length")
+    }
+    let rest_len = total - 12u64
+    let json_len_at = tail.len() - 12u64
+    let json_len = std.bytes.load_u32_le(tail, json_len_at).to_u64()
+    if json_len > linked_MAX_INDEX {
+        fail linked_corrupt("linked scene index length ${json_len} exceeds the ${linked_MAX_INDEX} byte bound")
+    }
+    if json_len > rest_len {
+        fail linked_corrupt("linked scene index length ${json_len} exceeds the ${rest_len} bytes before it")
+    }
+    if json_len + 12u64 > tail.len() {
+        fail linked_corrupt("linked scene index length ${json_len} exceeds the tail buffer")
+    }
+    let payload = rest_len - json_len
+    let json_start = tail.len() - 12u64 - json_len
+    let idx = linked_parse_index_json(tail[json_start..json_start + json_len], payload)?
+    let root = std.path.join(job_dir, "linked")
+    let rootfd = linked_create_root(root)?
+    let created = Set.new<str>()
+    let ok = try {
+        let off = 0u64
+        if idx.scene_len > payload {
+            fail linked_corrupt("linked scene length ${idx.scene_len} exceeds the ${payload} byte payload")
+        }
+        linked_write_entry_fd(rootfd, idx.scene, srcfd, 0u64, idx.scene_len, mut created)?
+        off = idx.scene_len
+        for e in idx.files {
+            if off + e.len > payload {
+                fail linked_corrupt("linked asset '${e.name}' extends past the payload")
+            }
+            linked_write_entry_fd(rootfd, e.name, srcfd, off, e.len, mut created)?
+            off = off + e.len
+        }
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(rootfd)
+            linked_cleanup_root(root)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        }
+    }
+    let _ = FarmOs.fd_close(rootfd)
+    ok
+}
+
+pub fn linked_open_plan(idx: Option<LinkedIndex>, input: str) -> LinkedOpen needs {} {
+    match idx {
+        .Some(v) => {
+            let pv = std.path.parent_view(input)
+            let parent = match pv {
+                .Some(p) => p.to_owned(),
+                .None => "",
+            }
+            let root = if parent.len() > 0u64 {
+                std.path.join(parent, "linked")
+            } else {
+                "linked"
+            }
+            LinkedOpen { root: .Some(root.clone()), scene_path: std.path.join(root, v.scene), linked: true }
+        },
+        .None => LinkedOpen { root: .None, scene_path: input.clone(), linked: false },
+    }
+}
+
+pub fn linked_sim_slice_path(input: str) -> str needs {} {
+    let pv = std.path.parent_view(input)
+    let parent = match pv {
+        .Some(p) => p.to_owned(),
+        .None => "",
+    }
+    if parent.len() > 0u64 {
+        std.path.join(parent, "sim_slice.basim")
+    } else {
+        "sim_slice.basim"
+    }
+}
+
+priv fn linked_unlink_if_exists(dirfd: i32, name: str, is_dir: bool) -> () needs { FarmOs } fails { FarmError } {
+    let rc = FarmOs.unlinkat(dirfd, std.bytes.of_str(name), if is_dir { 1i32 } else { 0i32 })
+    if rc != 0i32 {
+        if rc == -1i32 && (FarmOs.last_errno() == 2i32 || FarmOs.last_errno() == 3i32) {
+            return
+        }
+        fail linked_fos_from_rc("remove ${name}", rc)
+    }
+}
+
+pub fn linked_stage_sim_slice(input: str, slice_path: Option<str>) -> ()
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let pv = std.path.parent_view(input)
+    let parent = match pv {
+        .Some(p) => p.to_owned(),
+        .None => fail farm_err_at(.Invalid, "scene path has no parent directory: ${input}", "sim slice staging", "stage the sealed scene inside the job directory"),
+    }
+    let dirfd = FarmOs.open_dir_anchored(std.bytes.of_str(parent), 0i32, 0u32)
+    if dirfd < 0i32 {
+        fail linked_fos_from_rc("open scene directory ${parent}", dirfd)
+    }
+    defer { let _ = FarmOs.fd_close(dirfd) }
+    match slice_path {
+        .None => {
+            linked_unlink_if_exists(dirfd, "sim_slice.basim", false)?
+            let _ = FarmOs.fsync(dirfd, 1i32)
+        },
+        .Some(src) => {
+            let srcfd = FarmOs.open_nofollow(std.bytes.of_str(src), FOS_OPEN_RDONLY, 0u32)
+            if srcfd < 0i32 {
+                fail linked_fos_from_rc("open simulation slice ${src}", srcfd)
+            }
+            defer { let _ = FarmOs.fd_close(srcfd) }
+            let st = try {
+                fos_fstat(srcfd)?
+            } catch {
+                FosError { msg, .. } => fail linked_fos_err("inspect simulation slice ${src}", FosError { code: -1i32, errno: 0i32, msg: msg })
+            }
+            if st.kind != 1u32 {
+                fail farm_err_at(.Invalid, "simulation slice is not a regular file: ${src}", "sim slice staging", "pass a sealed simulation slice file")
+            }
+            linked_unlink_if_exists(dirfd, "sim_slice.next", false)?
+            let tmp_path = std.path.join(parent, "sim_slice.next")
+            let linked = try {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(tmp_path))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !linked {
+                let tmpfd = FarmOs.openat_nofollow(dirfd, std.bytes.of_str("sim_slice.next"), FOS_OPEN_WRONLY | FOS_OPEN_CREAT | FOS_OPEN_EXCL, FOS_MODE_PRIVATE_FILE)
+                if tmpfd < 0i32 {
+                    fail linked_fos_from_rc("create simulation slice staging file", tmpfd)
+                }
+                let copied = try {
+                    linked_copy_from_fd(tmpfd, srcfd, 0u64, st.size)?
+                    let frc = FarmOs.fsync(tmpfd, 0i32)
+                    if frc != 0i32 {
+                        fail linked_fos_from_rc("flush simulation slice staging file", frc)
+                    }
+                    true
+                } catch {
+                    FarmError { kind, message, where_at, fix } => {
+                        let _ = FarmOs.fd_close(tmpfd)
+                        let _ = FarmOs.unlinkat(dirfd, std.bytes.of_str("sim_slice.next"), 0i32)
+                        fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                    }
+                }
+                let _ = copied
+                let _ = FarmOs.fd_close(tmpfd)
+            }
+            let rrc = FarmOs.renameat(dirfd, std.bytes.of_str("sim_slice.next"), std.bytes.of_str("sim_slice.basim"))
+            if rrc != 0i32 {
+                let _ = FarmOs.unlinkat(dirfd, std.bytes.of_str("sim_slice.next"), 0i32)
+                fail linked_fos_from_rc("publish simulation slice", rrc)
+            }
+            let _ = FarmOs.fsync(dirfd, 1i32)
+        },
+    }
+}

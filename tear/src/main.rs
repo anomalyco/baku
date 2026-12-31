@@ -1,5 +1,5 @@
 //! tear model-based tests of Baku (see tear/PROPERTIES.md): check real daemons
-//! or the in-process cloud broker and ledger against a model after every step.
+//! against a model after every step.
 //! Run with tear/run.sh:
 //!   tear/run.sh --test authoring --runs 100 --time 8m
 //!   tear/run.sh --test authoring --plant-bug
@@ -15,9 +15,6 @@
 #![allow(dead_code, unused_imports)]
 
 mod authoring;
-mod cloud_farm;
-#[path = "../tests/support/farm_fixture.rs"]
-pub(crate) mod farm_fixture;
 mod export;
 mod freestyle;
 mod frontdoors;
@@ -30,14 +27,12 @@ mod model;
 mod pooled;
 mod render;
 mod script;
-mod self_healing_mesh;
 mod snapshots;
 
 fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     let mut tests: Vec<Box<dyn tear_host::ErasedTest>> = Vec::new();
     // Each test module adds itself here: tests.extend(<module>::tests());
     tests.extend(authoring::tests());
-    tests.extend(cloud_farm::tests());
     tests.extend(export::tests());
     tests.extend(freestyle::tests());
     tests.extend(frontdoors::tests());
@@ -45,7 +40,6 @@ fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     tests.extend(lint::tests());
     tests.extend(render::tests());
     tests.extend(script::tests());
-    tests.extend(self_healing_mesh::tests());
     tests.extend(snapshots::tests());
     tests.extend(jobs::tests());
     tests.push(harness::test(leases::Leases));

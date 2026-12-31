@@ -384,7 +384,7 @@ pub fn legacy_serve_conn(
     fd: i32,
     first_pre: [u8],
     meta: DaemonMeta,
-) needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let first = true
     while !ctx_is_shutdown(ctx) {
         let len_buf = if first {
@@ -573,7 +573,7 @@ priv fn legacy_handle_park_clean(
     adm: LegacyAdmit,
     meta: DaemonMeta,
     started_ns: u64,
-) -> bool needs { Os, ba_bridge.Bridge } {
+) -> bool needs { Os, ba_bridge.Bridge, std.sys.Process } {
     let epoch = ctx_work_sequence(ctx)
     let target = match proto_bsl_kv_get(adm.extra_kv, "target") { .Some(v) => v, .None => "" }
     let req_build = match proto_bsl_kv_get(adm.extra_kv, "build") { .Some(v) => v, .None => "" }
@@ -585,7 +585,7 @@ priv fn legacy_handle_park_clean(
     } else {
         ""
     }
-    let my_pid = "${Os.getpid()}"
+    let my_pid = "${os_getpid()}"
 
     let eligible = meta.has_token
         && !target.is_empty()
@@ -655,7 +655,7 @@ priv fn legacy_handle_admitted(
     raw_req: [u8],
     meta: DaemonMeta,
     started_ns: u64,
-) -> bool needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) -> bool needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     if adm.cmd.starts_with("job.") || adm.cmd == "config.get" {
         let _ = ctx_claim(ctx, adm.cmd)
     }
@@ -699,7 +699,7 @@ priv fn legacy_try_control_plane(
     adm: LegacyAdmit,
     meta: DaemonMeta,
     started_ns: u64,
-) -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     if adm.cmd == "session.status" {
         let status_blob = ctx_get_status(ctx)
         if status_blob.is_empty() {
@@ -805,7 +805,7 @@ priv fn legacy_handle_job_control(
     req_id: str,
     adm: LegacyAdmit,
     started_ns: u64,
-) -> Vec<u8> needs { Os, ba_bridge.Bridge, std.sys.Stdio } {
+) -> Vec<u8> needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
     let eb = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
     if legacy_validate_job(has_id, req_id, adm.cmd, adm.norm_params, eb) is .Some(err_resp) {
         return err_resp
@@ -1065,7 +1065,7 @@ priv fn legacy_submit_job(
     adm: LegacyAdmit,
     meta: DaemonMeta,
     started_ns: u64,
-) -> Vec<u8> needs { Os, ba_bridge.Bridge } {
+) -> Vec<u8> needs { Os, ba_bridge.Bridge, std.sys.Clock } {
     let eb0 = proto_elapsed_ms_bits(started_ns, std.perf.now_ns())
 
     let scene_replace = adm.scene_replace || ctx_replaces_scene(adm.cmd)

@@ -26,14 +26,10 @@ pub extern service Os {
     fn global_set(slot: u32, val: u64) = "ba_os_global_set";
     fn global_get(slot: u32) -> u64 = "ba_os_global_get";
 
-    // Real OS threads (pthread), clocks, pid, RSS, random
+    // Real OS threads (pthread)
     fn set_thread_entry(fn_addr: u64) = "ba_os_set_thread_entry";
     fn thread_spawn(kind: u32, arg: u64, detached: i32) -> u64 = "ba_os_thread_spawn";
     fn thread_join(handle: u64) -> i32 = "ba_os_thread_join";
-    fn sleep_ms(ms: u64) = "ba_os_sleep_ms";
-    fn realtime_ns() -> u64 = "ba_os_realtime_ns";
-    fn getpid() -> u32 = "ba_os_getpid";
-    fn random_u64() -> u64 = "ba_os_random_u64";
 
     // 64-bit atomics
     fn atomic_new(init: u64) -> u64 = "ba_os_atomic_new";
@@ -314,6 +310,35 @@ pub fn os_socketpair() -> Option<(i32, i32)> needs { Os } {
 
 pub fn os_ct_eq_str(a: str, b: str) -> bool {
     std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b))
+}
+
+pub fn os_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    if ms == 0u64 {
+        return
+    }
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+pub fn os_realtime_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0i64 {
+        return 0u64
+    }
+    ts.ns.to_u64()
+}
+
+pub fn os_getpid() -> u32 needs { std.sys.Process } {
+    std.sys.Process.pid()
+}
+
+pub fn os_random_u64() -> u64 needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(8u64)? } catch {
+        std.os.Errno { .. } => return std.perf.now_ns() ^ 0x9e3779b97f4a7c15u64,
+    }
+    if raw.len() < 8u64 {
+        return std.perf.now_ns() ^ 0x9e3779b97f4a7c15u64
+    }
+    std.bytes.load_u64_le(raw, 0u64)
 }
 
 pub fn os_write_stdout(text: str) -> bool needs { std.sys.Stdio } {

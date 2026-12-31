@@ -92,7 +92,7 @@ priv fn main_to_exit_code(rc: i32) -> u8 {
     }
 }
 
-priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, std.sys.Env, std.sys.Stdio } {
+priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Tty, ba_farm.FarmTransport, ba_farm.FarmOs, tls.Tls } {
     let args = std.os.args()
     if args.len() > 0u64 {
         let first = args[0]
@@ -101,15 +101,7 @@ priv fn main_run() -> i32 needs { ba_bridge.Bridge, Os, std.sys.Env, std.sys.Std
             return 0
         }
         if is_farm_flag(first) {
-            let argv_bsl = ba_bridge.encode_bsl(args)
-            let rc = ba_bridge.Bridge.farm_run(argv_bsl)
-            if rc != 0 {
-                let err = ba_bridge.take_err_str()
-                if !err.is_empty() {
-                    std.sys.Stdio.eprintln("ba-daemon: ${err}")
-                }
-            }
-            return rc
+            return ba_farm.dentry_run(args)
         }
     }
 
@@ -197,7 +189,7 @@ pub fn main() -> u8 {
         let _ = ba_daemon_job_cb(0u64, THREAD_NOOP)
         let _ = ba_daemon_render_cb(0u64, THREAD_NOOP)
     }
-    provide { std.sys.Host, ba_bridge.Bridge, Os, DaemonSyms } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, ba_bridge.Bridge, Os, DaemonSyms, ba_farm.FarmOs, ba_farm.Iroh, ba_farm.FarmTransport.Iroh, tls.Unaudited } {
         Os.set_thread_entry(std.ffi.CFn.raw(DaemonSyms.thread_entry_sym()))
         Os.set_progress_cb(std.ffi.CFn.raw(DaemonSyms.progress_cb_sym()))
         Os.set_job_cb(std.ffi.CFn.raw(DaemonSyms.job_cb_sym()))

@@ -3,18 +3,17 @@ namespace ba_bridge
 // Ultra-thin, STATELESS, zero-JSON C ABI bridge between pure-Blood `ba` / `ba-daemon`
 // and the single shared Rust engine library `libba_ffi.{so,dylib}` (crates/ba-host-bridge).
 //
-// EXACTLY 21 `extern "C"` entrypoints:
+// EXACTLY 20 `extern "C"` entrypoints:
 //   - 4 thread-local output/error buffer readers
 //   - 10 opaque `EngineBox` (`NativeEngine` + `SessionState`) calls owned strictly by
 //     the single main-thread Blood actor (ZERO Rust daemon actor/server/jobs/lock/parking state)
 //   - 5 stateless thread-safe helpers (hooks, cancel, wire codec, runtime metadata, render-worker)
-//   - 1 isolated farm entrypoint (`ba_farm_run`) sharing ZERO mutable state with the actor
 //   - 1 stateless CLI dispatch entrypoint (`ba_cli_dispatch`) for `blood/ba`
 //
 // All payloads are packed, versioned, little-endian binary (BSL1 or tagged LE frames).
 // ZERO JSON in `blood/` or `crates/ba-host-bridge/`.
 
-pub extern service Bridge {
+pub shareable extern service Bridge {
     // 1..4: Thread-local output / error buffers
     fn out_len() -> u64 = "ba_eng_out_len";
     fn out_copy(mut dst: [u8]) -> u64 = "ba_eng_out_copy";
@@ -39,9 +38,6 @@ pub extern service Bridge {
     fn eng_proto(op: u32, payload: [u8]) -> i32 = "ba_eng_proto";
     fn eng_runtime(op: u32, payload: [u8]) -> i32 = "ba_eng_runtime";
     fn eng_render_worker() -> i32 = "ba_eng_render_worker";
-
-    // 20: Single isolated farm entrypoint (iroh QUIC / relay / CAS / RunPod broker)
-    fn farm_run(argv_bsl: [u8]) -> i32 = "ba_farm_run";
 
     // 21: Stateless CLI helpers for pure-Blood `ba`
     fn cli_dispatch(op: u32, globals_bsl: [u8], args_bsl: [u8]) -> i32 = "ba_cli_dispatch";
@@ -146,6 +142,16 @@ pub const RT_VALIDATE_SESSION_ID: u32 = 35    // in: session -> rc=0 ok, -1 err
 pub const RT_LIFE_LOCK_RECORD: u32 = 36       // in: pid:u32 -> out: exact lock file content bytes (matches ba_supervisor::liveness::unix)
 pub const RT_MARK_WORK: u32 = 37              // in: empty (updates ba_commands::handlers::session::mark_work for session.info parity)
 pub const RT_WORK_IDLE_MS: u32 = 38           // in: empty -> out: u64 LE
+pub const RT_RENDER_CHILD_OP: u32 = 40        // stateless/TLS-handle engine render-child ops (1=init,2=probe,3=open,4=render,5=free)
+pub const RT_REMOTE_RUN_OP: u32 = 41          // remote-run-child engine ops (1=init,2=exec,3=free)
+pub const RT_REMOTE_EDIT_OP: u32 = 42         // ba-remote-edit registry ops (1=open,2=conn_open,3=conn_close,4=handle,5=slots_current,6=close)
+pub const RT_GPU_PROBE: u32 = 43              // stateless GPU/cohort/Cycles/OCIO probe (1=devices,2=cohort,3=info)
+pub const RT_VERIFY_EXR: u32 = 44             // full OpenEXR pixel-decode verification via ba-imaging/exr
+pub const RT_FARM_PATHS: u32 = 45             // runtime/state/trust/socket/generation path helpers (1..6)
+pub const RT_SERVICE_OP: u32 = 46             // ba-supervisor login-service & upgrade helpers (1..8)
+pub const RT_GPU_SLOT_OP: u32 = 47            // ba-supervisor GPU slot & local-priority helpers (1..9)
+pub const RT_CLI_CLOUD_RPC: u32 = 48          // permit-carrying local session RPC helpers (1..4)
+pub const RT_CLOUD_MOCK_ENV: u32 = 49         // test-hooks only: returns BSL1 [env_name, value] if set, else empty
 
 // --- Boot stage constants ---
 pub const BOOT_SETUP: u32 = 0

@@ -7,7 +7,6 @@ description = "Out-of-process fault and recovery checks for Baku render farms"
 
 [dependencies]
 anyhow.workspace = true
-ba-farm = { path = "../ba-farm" }
 ba-protocol = { path = "../ba-protocol", features = ["farm"] }
 ba-supervisor = { path = "../ba-supervisor", features = ["farm"] }
 ba-ui-rpc = { path = "../ba-ui-rpc" }

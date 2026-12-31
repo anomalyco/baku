@@ -1,0 +1,1144 @@
+namespace ba_farm
+
+// Deterministic, clock-injected single-run pull scheduler.
+//
+// One SchedState owns the frames of one sealed run. Lanes pull slices; the
+// scheduler never pushes, talks to the network or reads the clock. Every
+// decision is a pure function of state plus the caller's millisecond clock.
+
+pub const sched_MAX_ATTEMPTS: u8 = 3u8
+pub const sched_TARGET_SLICE_S: f64 = 20.0
+pub const sched_MAX_SLICE: u32 = 64u32
+
+priv const sched_DEFAULT_FRAME_S: f64 = 1.0
+priv const sched_ALPHA: f64 = 0.25
+priv const sched_MIN_FRAME_S: f64 = 0.05
+priv const sched_STATE_PENDING: u8 = 0u8
+priv const sched_STATE_LEASED: u8 = 1u8
+priv const sched_STATE_DONE: u8 = 2u8
+priv const sched_STATE_DROPPED: u8 = 3u8
+
+pub struct SchedLease {
+    pub owner: Owner,
+    pub attempt: Id16,
+    pub units: Vec<Unit>,
+    pub expires_ms: u64,
+}
+
+pub struct SchedUnitState {
+    pub unit: Unit,
+    pub attempts: u8,
+    pub state: u8,
+    pub sha256: Hash32,
+    pub peer: Hash32,
+    pub ms: u32,
+    pub attempt: Id16,
+}
+
+pub struct SchedState {
+    pub slots: Vec<SchedUnitState>,
+    pub verified: u64,
+    pub retries: u64,
+    pub chunk_size: u32,
+    pub cancelled: bool,
+    pub losses: Vec<Owner>,
+    pub attempt_prefix: [u8; 8],
+    pub last_seq: u64,
+    pub stale_rejections: u64,
+    priv queue: Vec<u32>,
+    priv queue_pos: u64,
+    priv retry: Vec<u32>,
+    priv live: Vec<SchedLive>,
+    priv lanes: Vec<SchedLane>,
+    priv global: SchedLane,
+}
+
+priv struct SchedLive {
+    attempt: Id16,
+    owner: Owner,
+    deadline: u64,
+    progress_deadline: u64,
+    suspended: bool,
+    grace_ceiling: Option<u64>,
+    units: Vec<u32>,
+}
+
+@derive(Copy)
+priv struct SchedLane {
+    peer: Hash32,
+    cold_ms: Option<f64>,
+    warm_ms: f64,
+    warm: u32,
+}
+
+pub fn sched_owner_home() -> Owner {
+    OWNER_HOME
+}
+
+pub fn sched_owner_new(peer: Hash32, epoch: u64) -> Owner {
+    Owner { peer: peer, epoch: epoch }
+}
+
+pub fn sched_owner_is_home(o: Owner) -> bool {
+    Owner.is_home(o)
+}
+
+pub fn sched_adaptive_chunk_size(frames: u64) -> u32 {
+    if frames <= 1u64 { return 1u32 }
+    if frames <= 8u64 { return 4u32 }
+    if frames <= 32u64 { return 10u32 }
+    16u32
+}
+
+pub fn sched_new(frames: Vec<i32>, chunk_size: u32) -> SchedState
+    needs { std.sys.Random } fails { FarmError }
+{
+    sched_with_recipe(frames, chunk_size, 0u32)?
+}
+
+pub fn sched_with_recipe(frames: Vec<i32>, chunk_size: u32, recipe_index: u32)
+    -> SchedState needs { std.sys.Random } fails { FarmError }
+{
+    if frames.len() == 0u64 {
+        fail farm_err(.Invalid, "a run needs at least one frame")
+    }
+    if chunk_size == 0u32 {
+        fail farm_err(.Invalid, "chunk size must be positive")
+    }
+    if frames.len() > std.u32.MAX.to_u64() {
+        fail farm_err(.Invalid, "run has too many frames")
+    }
+    let slots = Vec.with_capacity<SchedUnitState>(frames.len())
+    let queue = Vec.with_capacity<u32>(frames.len())
+    let i: u64 = 0u64
+    while i < frames.len() {
+        let unit = Unit {
+            ordinal: i.to_u32(),
+            frame: frames[i],
+            recipe_index: recipe_index,
+        }
+        slots.push(SchedUnitState {
+            unit: unit,
+            attempts: 0u8,
+            state: sched_STATE_PENDING,
+            sha256: ZERO_HASH32,
+            peer: ZERO_HASH32,
+            ms: 0u32,
+            attempt: ZERO_ID16,
+        })
+        queue.push(i.to_u32())
+        i = i + 1u64
+    }
+    let rnd = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        std.os.Errno { .. } => fail farm_err_at(.Other, "OS random source failed while creating the scheduler attempt prefix", "scheduler attempt prefix", "check the process entropy source and retry")
+    }
+    let prefix: [u8; 8] = [0u8; 8]
+    let k: u64 = 0u64
+    while k < 8u64 {
+        prefix[k] = rnd[k]
+        k = k + 1u64
+    }
+    SchedState {
+        slots: slots,
+        verified: 0u64,
+        retries: 0u64,
+        chunk_size: chunk_size,
+        cancelled: false,
+        losses: Vec.new<Owner>(),
+        attempt_prefix: prefix,
+        last_seq: 0u64,
+        stale_rejections: 0u64,
+        queue: queue,
+        queue_pos: 0u64,
+        retry: Vec.new<u32>(),
+        live: Vec.new<SchedLive>(),
+        lanes: Vec.new<SchedLane>(),
+        global: SchedLane {
+            peer: ZERO_HASH32,
+            cold_ms: .None,
+            warm_ms: 0.0,
+            warm: 0u32,
+        },
+    }
+}
+
+pub fn sched_pull(mut s: SchedState, owner: Owner, ready_lanes: u32,
+    now_ms: u64) -> Option<SchedLease>
+{
+    sched_issue(mut s, owner, ready_lanes, now_ms, false)
+}
+
+pub fn sched_pull_remote_for(mut s: SchedState, owner: Owner,
+    ready_lanes: u32, now_ms: u64, reserve_for_home: bool) -> Option<SchedLease>
+{
+    sched_issue(mut s, owner, ready_lanes, now_ms, reserve_for_home)
+}
+
+pub fn sched_current(s: SchedState, owner: Owner, attempt: Id16,
+    ordinal: u32, now_ms: u64) -> bool
+{
+    if s.cancelled { return false }
+    let idx = sched_live_index(s, attempt)
+    if idx is .None { return false }
+    let live = s.live[idx.unwrap_or(0u64)]
+    if !(live.owner == owner) { return false }
+    if live.deadline <= now_ms { return false }
+    sched_units_contains(live.units.view_of(), ordinal)
+}
+
+pub fn sched_commit(mut s: SchedState, owner: Owner, attempt: Id16,
+    ordinal: u32, sha256: Hash32, elapsed_ms: u32, now_ms: u64)
+    -> bool fails { FarmError }
+{
+    if s.cancelled {
+        fail farm_err(.Cancelled, "run was cancelled")
+    }
+    let index = ordinal.to_u64()
+    if index >= s.slots.len() {
+        fail farm_err(.Conflict, "lease is stale")
+    }
+    let state = s.slots[index].state
+    let attempts = s.slots[index].attempts
+    if state == sched_STATE_DONE {
+        if !hash32_eq(s.slots[index].sha256, sha256) {
+            fail farm_err(.Conflict, "unit already verified with another hash")
+        }
+        if !id16_eq(s.slots[index].attempt, attempt) {
+            sched_mark_stale(mut s, owner, attempt, ordinal, now_ms)
+        }
+        return false
+    }
+    if state == sched_STATE_LEASED {
+        if !hash32_eq(s.slots[index].peer, owner.peer) || !id16_eq(s.slots[index].attempt, attempt) {
+            sched_mark_stale(mut s, owner, attempt, ordinal, now_ms)
+            fail farm_err(.Conflict, "lease is stale")
+        }
+    } else {
+        sched_mark_stale(mut s, owner, attempt, ordinal, now_ms)
+        fail farm_err(.Conflict, "lease is stale")
+    }
+    let first_attempt = attempts == 1u8
+    let live_idx = sched_live_index(s, attempt)
+    if live_idx is .None {
+        sched_mark_stale(mut s, owner, attempt, ordinal, now_ms)
+        fail farm_err(.Conflict, "lease is stale")
+    }
+    let li = live_idx.unwrap_or(0u64)
+    let held_by = s.live[li].owner
+    let deadline = s.live[li].deadline
+    if !(held_by == owner) || deadline <= now_ms {
+        sched_mark_stale(mut s, owner, attempt, ordinal, now_ms)
+        if deadline <= now_ms {
+            sched_expire_inner(mut s, now_ms)
+        }
+        fail farm_err(.Conflict, "lease is stale")
+    }
+    s.verified = s.verified + 1u64
+    s.slots[index].state = sched_STATE_DONE
+    s.slots[index].sha256 = sha256
+    s.slots[index].peer = owner.peer
+    s.slots[index].ms = elapsed_ms
+    s.slots[index].attempt = attempt
+    // Locate the live entry again: expire_inner was not called in this path,
+    // but re-resolving keeps the code independent of index stability.
+    let li2 = sched_live_index(s, attempt)
+    if li2 is .Some(ix) {
+        let new_units = sched_units_without(s.live[ix].units.view_of(), ordinal)
+        s.live[ix].progress_deadline = now_ms + PROGRESS_DEADLINE_MS
+        if new_units.len() == 0u64 {
+            let _ = s.live.try_remove(ix)
+        } else {
+            s.live[ix].units = new_units
+        }
+    }
+    if first_attempt {
+        sched_observe(mut s, owner, elapsed_ms.to_u64())
+    }
+    true
+}
+
+pub fn sched_commit_reconnected(mut s: SchedState, owner: Owner,
+    attempt: Id16, ordinal: u32, sha256: Hash32, elapsed_ms: u32, now_ms: u64)
+    -> bool fails { FarmError }
+{
+    if s.cancelled {
+        fail farm_err(.Cancelled, "run was cancelled")
+    }
+    let index = ordinal.to_u64()
+    if index >= s.slots.len() {
+        fail farm_err(.Conflict, "lease is stale")
+    }
+    let state = s.slots[index].state
+    let attempts = s.slots[index].attempts
+    if state == sched_STATE_DONE {
+        if id16_eq(s.slots[index].attempt, attempt) {
+            return false
+        }
+        sched_mark_stale(mut s, owner, attempt, ordinal, now_ms)
+        fail farm_err(.Conflict, "lease is stale")
+    }
+    if state == sched_STATE_LEASED
+        && hash32_eq(s.slots[index].peer, owner.peer)
+        && id16_eq(s.slots[index].attempt, attempt)
+    {
+        let valid = sched_live_valid(s, owner, attempt, ordinal, now_ms)
+        if !valid {
+            sched_mark_stale(mut s, owner, attempt, ordinal, now_ms)
+            fail farm_err(.Conflict, "lease is stale")
+        }
+        let li = sched_live_index(s, attempt).unwrap_or(0u64)
+        let new_units = sched_units_without(s.live[li].units.view_of(), ordinal)
+        s.live[li].grace_ceiling = .None
+        s.live[li].progress_deadline = now_ms + PROGRESS_DEADLINE_MS
+        if new_units.len() == 0u64 {
+            let _ = s.live.try_remove(li)
+        } else {
+            s.live[li].units = new_units
+        }
+    } else {
+        sched_mark_stale(mut s, owner, attempt, ordinal, now_ms)
+        fail farm_err(.Conflict, "lease is stale")
+    }
+    let first_attempt = attempts <= 1u8
+    s.verified = s.verified + 1u64
+    s.slots[index].state = sched_STATE_DONE
+    s.slots[index].sha256 = sha256
+    s.slots[index].peer = owner.peer
+    s.slots[index].ms = elapsed_ms
+    s.slots[index].attempt = attempt
+    if first_attempt {
+        sched_observe(mut s, owner, elapsed_ms.to_u64())
+    }
+    true
+}
+
+pub fn sched_stale_upload(s: SchedState, owner: Owner, attempt: Id16,
+    ordinal: u32, now_ms: u64) -> bool
+{
+    if s.cancelled { return false }
+    if !sched_issued_attempt(s, attempt) { return false }
+    let index = ordinal.to_u64()
+    if index >= s.slots.len() { return false }
+    let state = s.slots[index].state
+    if state == sched_STATE_DONE {
+        return !id16_eq(s.slots[index].attempt, attempt)
+    }
+    if state == sched_STATE_LEASED {
+        if !hash32_eq(s.slots[index].peer, owner.peer) || !id16_eq(s.slots[index].attempt, attempt) {
+            return true
+        }
+        let li = sched_live_index(s, attempt)
+        if li is .None { return true }
+        let live = s.live[li.unwrap_or(0u64)]
+        if !(live.owner == owner) { return true }
+        if live.deadline <= now_ms { return true }
+        if live.progress_deadline <= now_ms { return true }
+        if !sched_units_contains(live.units.view_of(), ordinal) { return true }
+        return false
+    }
+    true
+}
+
+pub fn sched_note_stale(mut s: SchedState, stale: bool) -> () {
+    if stale {
+        s.stale_rejections = s.stale_rejections.saturating_add(1u64)
+    }
+}
+
+pub fn sched_renew(mut s: SchedState, owner: Owner, attempt: Id16,
+    now_ms: u64) -> bool
+{
+    if s.cancelled { return false }
+    let li = sched_live_index(s, attempt)
+    if li is .None { return false }
+    let ix = li.unwrap_or(0u64)
+    if !(s.live[ix].owner == owner) { return false }
+    if s.live[ix].deadline <= now_ms { return false }
+    if s.live[ix].progress_deadline <= now_ms { return false }
+    let next_deadline = now_ms + LEASE_MS
+    let pd = s.live[ix].progress_deadline
+    if next_deadline < pd {
+        s.live[ix].deadline = next_deadline
+    } else {
+        s.live[ix].deadline = pd
+    }
+    true
+}
+
+pub fn sched_note_progress(mut s: SchedState, owner: Owner, attempt: Id16,
+    now_ms: u64) -> bool
+{
+    if s.cancelled { return false }
+    let li = sched_live_index(s, attempt)
+    if li is .None { return false }
+    let ix = li.unwrap_or(0u64)
+    if !(s.live[ix].owner == owner) { return false }
+    if s.live[ix].deadline <= now_ms { return false }
+    if s.live[ix].progress_deadline <= now_ms { return false }
+    s.live[ix].progress_deadline = now_ms + PROGRESS_DEADLINE_MS
+    s.live[ix].deadline = now_ms + LEASE_MS
+    true
+}
+
+pub fn sched_suspend_owner(mut s: SchedState, owner: Owner, grace_deadline_ms: u64,
+    now_ms: u64) -> Option<u64>
+{
+    if s.cancelled { return .None }
+    let effective_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < s.live.len() {
+        if s.live[i].owner == owner && s.live[i].units.len() > 0u64 {
+            let base = if s.live[i].grace_ceiling is .Some(old) {
+                old
+            } else {
+                s.live[i].grace_ceiling = .Some(grace_deadline_ms)
+                grace_deadline_ms
+            }
+            let pd = s.live[i].progress_deadline
+            let ceiling = if base < pd { base } else { pd }
+            if ceiling > now_ms {
+                s.live[i].suspended = true
+                if ceiling > s.live[i].deadline {
+                    s.live[i].deadline = ceiling
+                }
+                effective_opt = match effective_opt {
+                    .Some(prev) => .Some(if prev > ceiling { prev } else { ceiling }),
+                    .None => .Some(ceiling),
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    effective_opt
+}
+
+pub fn sched_rebind_owner(mut s: SchedState, old: Owner, new: Owner,
+    now_ms: u64) -> Vec<(Id16, Vec<u32>)>
+{
+    if s.cancelled || !hash32_eq(old.peer, new.peer) {
+        return Vec.new<(Id16, Vec<u32>)>()
+    }
+    let out = Vec.new<(Id16, Vec<u32>)>()
+    let i: u64 = 0u64
+    while i < s.live.len() {
+        if s.live[i].owner == old
+            && s.live[i].deadline > now_ms
+            && s.live[i].progress_deadline > now_ms
+            && s.live[i].units.len() > 0u64
+        {
+            let attempt = s.live[i].attempt
+            let units = s.live[i].units.clone()
+            s.live[i].owner = new
+            s.live[i].suspended = false
+            let extended = now_ms + LEASE_MS
+            let base = if s.live[i].deadline > extended { s.live[i].deadline } else { extended }
+            let pd = s.live[i].progress_deadline
+            s.live[i].deadline = if base < pd { base } else { pd }
+            let k: u64 = 0u64
+            while k < units.len() {
+                let ord = units[k].to_u64()
+                if ord < s.slots.len() {
+                    s.slots[ord].state = sched_STATE_LEASED
+                    s.slots[ord].peer = new.peer
+                    s.slots[ord].attempt = attempt
+                }
+                k = k + 1u64
+            }
+            out.push((attempt, units))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn sched_renew_owner(mut s: SchedState, owner: Owner, now_ms: u64)
+    -> Vec<Id16>
+{
+    if s.cancelled { return Vec.new<Id16>() }
+    let out = Vec.new<Id16>()
+    let i: u64 = 0u64
+    while i < s.live.len() {
+        if s.live[i].owner == owner
+            && s.live[i].deadline > now_ms
+            && s.live[i].progress_deadline > now_ms
+        {
+            let extended = now_ms + LEASE_MS
+            let base = if s.live[i].deadline > extended { s.live[i].deadline } else { extended }
+            let pd = s.live[i].progress_deadline
+            s.live[i].deadline = if base < pd { base } else { pd }
+            out.push(s.live[i].attempt)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn sched_release(mut s: SchedState, owner: Owner) -> () {
+    let attempts = Vec.new<Id16>()
+    let i: u64 = 0u64
+    while i < s.live.len() {
+        if s.live[i].owner == owner {
+            attempts.push(s.live[i].attempt)
+        }
+        i = i + 1u64
+    }
+    let k: u64 = 0u64
+    while k < attempts.len() {
+        let li = sched_live_index(s, attempts[k])
+        if li is .Some(ix) {
+            let lv = s.live.try_remove(ix)
+            if lv is .Some(live) {
+                let units = live.units
+                let u: u64 = 0u64
+                while u < units.len() {
+                    sched_requeue(mut s, units[u])
+                    u = u + 1u64
+                }
+            }
+        }
+        k = k + 1u64
+    }
+    let kept = Vec.new<Owner>()
+    let j: u64 = 0u64
+    while j < s.losses.len() {
+        if !(s.losses[j] == owner) {
+            kept.push(s.losses[j])
+        }
+        j = j + 1u64
+    }
+    s.losses = kept
+}
+
+pub fn sched_requeue(mut s: SchedState, ordinal: u32) -> () {
+    let index = ordinal.to_u64()
+    if index >= s.slots.len() { return }
+    if s.slots[index].state != sched_STATE_LEASED { return }
+    if s.slots[index].attempts >= sched_MAX_ATTEMPTS {
+        s.slots[index].state = sched_STATE_DROPPED
+    } else {
+        s.slots[index].state = sched_STATE_PENDING
+        sched_retry_insert(mut s, ordinal)
+    }
+}
+
+pub fn sched_expire(mut s: SchedState, now_ms: u64) -> Vec<Owner> {
+    sched_expire_inner(mut s, now_ms)
+    let out = Vec.new<Owner>()
+    let i: u64 = 0u64
+    while i < s.losses.len() {
+        let owner = s.losses[i]
+        let mutfound = false
+        let j: u64 = 0u64
+        while j < out.len() {
+            if out[j] == owner { mutfound = true }
+            j = j + 1u64
+        }
+        if !mutfound { out.push(owner) }
+        i = i + 1u64
+    }
+    s.losses = Vec.new<Owner>()
+    out
+}
+
+pub fn sched_cancel(mut s: SchedState) -> () {
+    if s.cancelled { return }
+    s.cancelled = true
+    while s.live.len() > 0u64 {
+        let lv = s.live.try_remove(0u64)
+        if lv is .Some(live) {
+            let units = live.units
+            let u: u64 = 0u64
+            while u < units.len() {
+                sched_requeue(mut s, units[u])
+                u = u + 1u64
+            }
+        }
+    }
+}
+
+pub fn sched_complete(s: SchedState) -> bool {
+    s.verified == s.slots.len()
+}
+
+pub fn sched_failed(s: SchedState) -> bool {
+    let i: u64 = 0u64
+    while i < s.slots.len() {
+        if s.slots[i].state == sched_STATE_DROPPED { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn sched_cancelled(s: SchedState) -> bool {
+    s.cancelled
+}
+
+pub fn sched_pending(s: SchedState) -> u32 {
+    let fresh = s.queue.len() - s.queue_pos
+    (fresh + s.retry.len()).to_u32()
+}
+
+pub fn sched_verified(s: SchedState) -> u32 {
+    s.verified.to_u32()
+}
+
+pub fn sched_in_flight(s: SchedState) -> u32 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.live.len() {
+        n = n + s.live[i].units.len()
+        i = i + 1u64
+    }
+    n.to_u32()
+}
+
+pub fn sched_retries(s: SchedState) -> u32 {
+    s.retries.to_u32()
+}
+
+pub fn sched_total(s: SchedState) -> u32 {
+    s.slots.len().to_u32()
+}
+
+pub fn sched_active_attempts(s: SchedState, owner: Owner) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.live.len() {
+        if s.live[i].owner == owner && s.live[i].units.len() > 0u64 {
+            n = n + 1u32
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+pub fn sched_is_warm(s: SchedState, owner: Owner) -> bool {
+    let i: u64 = 0u64
+    while i < s.lanes.len() {
+        if hash32_eq(s.lanes[i].peer, owner.peer) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn sched_can_prefetch(s: SchedState, owner: Owner, other_idle: u32) -> bool {
+    if s.cancelled { return false }
+    if !sched_can_delegate(s) { return false }
+    if sched_active_attempts(s, owner) >= 2u32 { return false }
+    if !sched_is_warm(s, owner) { return false }
+    sched_pending(s) > other_idle
+}
+
+pub fn sched_assignments(s: SchedState) -> Vec<Unit> {
+    let out = Vec.new<Unit>()
+    let i: u64 = 0u64
+    while i < s.live.len() {
+        let u: u64 = 0u64
+        while u < s.live[i].units.len() {
+            let ord = s.live[i].units[u].to_u64()
+            if ord < s.slots.len() {
+                out.push(s.slots[ord].unit)
+            }
+            u = u + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn sched_held_by(s: SchedState, owner: Owner) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < s.live.len() {
+        if s.live[i].owner == owner {
+            let u: u64 = 0u64
+            while u < s.live[i].units.len() {
+                out.push(s.live[i].units[u])
+                u = u + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    out.sort()
+    out
+}
+
+pub fn sched_done_hash(s: SchedState, ordinal: u32) -> Option<Hash32> {
+    let index = ordinal.to_u64()
+    if index >= s.slots.len() { return .None }
+    if s.slots[index].state != sched_STATE_DONE { return .None }
+    .Some(s.slots[index].sha256)
+}
+
+pub fn sched_is_done(s: SchedState, ordinal: u32) -> bool {
+    let index = ordinal.to_u64()
+    if index >= s.slots.len() { return false }
+    s.slots[index].state == sched_STATE_DONE
+}
+
+pub fn sched_dropped(s: SchedState, ordinal: u32) -> bool {
+    let index = ordinal.to_u64()
+    if index >= s.slots.len() { return false }
+    s.slots[index].state == sched_STATE_DROPPED
+}
+
+// ---- additional scheduler helpers (kept for broker telemetry / parity) ----
+
+pub fn sched_done_attempt(s: SchedState, ordinal: u32) -> Option<Id16> {
+    let index = ordinal.to_u64()
+    if index >= s.slots.len() { return .None }
+    if s.slots[index].state != sched_STATE_DONE { return .None }
+    .Some(s.slots[index].attempt)
+}
+
+pub fn sched_done_by_other(s: SchedState, ordinal: u32, peer: Hash32) -> Option<Hash32> {
+    let index = ordinal.to_u64()
+    if index >= s.slots.len() { return .None }
+    if s.slots[index].state != sched_STATE_DONE { return .None }
+    if hash32_eq(s.slots[index].peer, peer) { return .None }
+    .Some(s.slots[index].sha256)
+}
+
+pub fn sched_deadline(s: SchedState, attempt: Id16) -> Option<u64> {
+    let li = sched_live_index(s, attempt)
+    if li is .None { return .None }
+    let ix = li.unwrap_or(0u64)
+    .Some(s.live[ix].deadline)
+}
+
+pub fn sched_can_delegate(s: SchedState) -> bool {
+    sched_can_delegate_for(s, true)
+}
+
+pub fn sched_can_delegate_for(s: SchedState, reserve_for_home: bool) -> bool {
+    let head = sched_first_pending(s)
+    if head is .None { return false }
+    sched_delegable(s, head.unwrap_or(0u32), reserve_for_home)
+}
+
+pub fn sched_frame_seconds(s: SchedState, owner: Option<Owner>) -> f64 {
+    if owner is .Some(o) {
+        let by_lane = sched_lane_seconds_of(s, o.peer)
+        if by_lane is .Some(v) { return v }
+    }
+    let g = sched_lane_seconds(s.global)
+    if g is .Some(v) { return v }
+    sched_DEFAULT_FRAME_S
+}
+
+pub fn sched_is_cold(s: SchedState, owner: Owner) -> bool {
+    let i: u64 = 0u64
+    while i < s.lanes.len() {
+        if hash32_eq(s.lanes[i].peer, owner.peer) {
+            return s.lanes[i].warm == 0u32
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn sched_estimate_s(s: SchedState, lanes: u64) -> u64 {
+    let units = sched_pending(s).to_u64() + sched_in_flight(s).to_u64()
+    if units == 0u64 { return 0u64 }
+    let frame = sched_frame_seconds(s, .None)
+    let denom = if lanes < 1u64 { 1u64 } else { lanes }
+    let seconds = units.to_f64() * frame / denom.to_f64()
+    if !std.f64.is_finite(seconds) { return std.u64.MAX }
+    if seconds <= 0.0 { return 0u64 }
+    std.f64.ceil(seconds).to_u64()
+}
+
+pub fn sched_eta_s(s: SchedState) -> u64 {
+    sched_estimate_s(s, s.live.len())
+}
+
+pub fn sched_lane_estimate_s(s: SchedState, owner: Owner, units: u64,
+    missing_bytes: u64, link_bytes_per_s: u64) -> f64
+{
+    let frame = sched_frame_seconds(s, .Some(owner))
+    let warmup: f64 = if sched_is_cold(s, owner) { frame } else { 0.0 }
+    let transfer: f64 = if link_bytes_per_s == 0u64 {
+        0.0
+    } else {
+        missing_bytes.to_f64() / link_bytes_per_s.to_f64()
+    }
+    units.to_f64() * frame + warmup + transfer
+}
+
+pub fn sched_next_slice(s: SchedState, owner: Owner, lanes: u64) -> u32 {
+    sched_slice(s, owner, sched_pending(s), lanes)
+}
+
+// ---- internals ----
+
+priv fn sched_first_pending(s: SchedState) -> Option<u32> {
+    if s.retry.len() > 0u64 {
+        return .Some(s.retry[0u64])
+    }
+    if s.queue_pos < s.queue.len() {
+        return .Some(s.queue[s.queue_pos])
+    }
+    .None
+}
+
+priv fn sched_delegable(s: SchedState, ordinal: u32, reserve_for_home: bool) -> bool {
+    let index = ordinal.to_u64()
+    if index >= s.slots.len() { return false }
+    let cap: u8 = if reserve_for_home { sched_MAX_ATTEMPTS - 1u8 } else { sched_MAX_ATTEMPTS }
+    s.slots[index].attempts < cap
+}
+
+priv fn sched_mark_stale(mut s: SchedState, owner: Owner, attempt: Id16,
+    ordinal: u32, now_ms: u64)
+{
+    let stale = sched_stale_upload(s, owner, attempt, ordinal, now_ms)
+    sched_note_stale(mut s, stale)
+}
+
+priv fn sched_live_valid(s: SchedState, owner: Owner, attempt: Id16,
+    ordinal: u32, now_ms: u64) -> bool
+{
+    let li = sched_live_index(s, attempt)
+    if li is .None { return false }
+    let live = s.live[li.unwrap_or(0u64)]
+    if !(live.owner == owner) { return false }
+    if live.deadline <= now_ms { return false }
+    if live.progress_deadline <= now_ms { return false }
+    sched_units_contains(live.units.view_of(), ordinal)
+}
+
+priv fn sched_issue(mut s: SchedState, owner: Owner, ready_lanes: u32,
+    now_ms: u64, remote: bool) -> Option<SchedLease>
+{
+    sched_expire_inner(mut s, now_ms)
+    if s.cancelled { return .None }
+    let remaining = sched_pending(s)
+    if remaining == 0u32 { return .None }
+    let from_retry = s.retry.len() > 0u64
+    let head = if from_retry {
+        s.retry[0u64]
+    } else {
+        if s.queue_pos >= s.queue.len() { return .None }
+        s.queue[s.queue_pos]
+    }
+    let lanes: u32 = if ready_lanes == 0u32 { 1u32 } else { ready_lanes }
+    let limit = sched_slice(s, owner, remaining, lanes.to_u64())
+    let wanted: u32 = 0u32
+    while wanted < limit {
+        let next_wide = head.to_u64() + wanted.to_u64()
+        if next_wide > 4294967295u64 { break }
+        let next = next_wide.to_u32()
+        let present = if from_retry {
+            sched_retry_contains(s, next)
+        } else {
+            let qi = s.queue_pos + wanted.to_u64()
+            qi < s.queue.len() && s.queue[qi] == next
+        }
+        if !present { break }
+        if remote && !sched_delegable(s, next, true) { break }
+        wanted = wanted + 1u32
+    }
+    if wanted == 0u32 { return .None }
+    let attempt = sched_fresh_attempt(mut s)
+    let deadline = now_ms + LEASE_MS
+    let units = Vec.with_capacity<Unit>(wanted.to_u64())
+    let ordinals = Vec.with_capacity<u32>(wanted.to_u64())
+    let k: u32 = 0u32
+    while k < wanted {
+        let ordinal = if from_retry {
+            sched_retry_pop_first(mut s)
+        } else {
+            let qi = s.queue_pos
+            s.queue_pos = s.queue_pos + 1u64
+            s.queue[qi]
+        }
+        let index = ordinal.to_u64()
+        if index < s.slots.len() {
+            if s.slots[index].attempts > 0u8 {
+                s.retries = s.retries + 1u64
+            }
+            s.slots[index].attempts = s.slots[index].attempts.saturating_add(1u8)
+            s.slots[index].state = sched_STATE_LEASED
+            s.slots[index].peer = owner.peer
+            s.slots[index].attempt = attempt
+            units.push(s.slots[index].unit)
+            ordinals.push(ordinal)
+        }
+        k = k + 1u32
+    }
+    if units.len() == 0u64 { return .None }
+    // Attempt tokens are monotonic within one scheduler, so pushing keeps the
+    // live table ordered by attempt token.
+    s.live.push(SchedLive {
+        attempt: attempt,
+        owner: owner,
+        deadline: deadline,
+        progress_deadline: now_ms + PROGRESS_DEADLINE_MS,
+        suspended: false,
+        grace_ceiling: .None,
+        units: ordinals,
+    })
+    .Some(SchedLease {
+        owner: owner,
+        attempt: attempt,
+        units: units,
+        expires_ms: deadline,
+    })
+}
+
+priv fn sched_fresh_attempt(mut s: SchedState) -> Id16 {
+    s.last_seq = s.last_seq + 1u64
+    sched_attempt_token(s.attempt_prefix, s.last_seq)
+}
+
+priv fn sched_attempt_token(prefix: [u8; 8], sequence: u64) -> Id16 {
+    let raw: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        raw[i] = prefix[i]
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < 8u64 {
+        let shift = (7u64 - j) * 8u64
+        raw[8u64 + j] = ((sequence >> shift) & 255u64).to_u8()
+        j = j + 1u64
+    }
+    Id16 { raw: raw }
+}
+
+priv fn sched_attempt_sequence(a: Id16) -> u64 {
+    let v: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 8u64 {
+        v = (v << 8u64) | a.raw[8u64 + j].to_u64()
+        j = j + 1u64
+    }
+    v
+}
+
+priv fn sched_issued_attempt(s: SchedState, attempt: Id16) -> bool {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if attempt.raw[i] != s.attempt_prefix[i] { return false }
+        i = i + 1u64
+    }
+    let seq = sched_attempt_sequence(attempt)
+    seq >= 1u64 && seq <= s.last_seq
+}
+
+priv fn sched_id16_cmp(a: Id16, b: Id16) -> i32 {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a.raw[i] < b.raw[i] { return -1i32 }
+        if a.raw[i] > b.raw[i] { return 1i32 }
+        i = i + 1u64
+    }
+    0i32
+}
+
+priv fn sched_live_index(s: SchedState, attempt: Id16) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.live.len() {
+        if id16_eq(s.live[i].attempt, attempt) { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn sched_units_contains(units: [u32], ordinal: u32) -> bool {
+    let i: u64 = 0u64
+    while i < units.len() {
+        if units[i] == ordinal { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn sched_units_without(units: [u32], ordinal: u32) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < units.len() {
+        if units[i] != ordinal {
+            out.push(units[i])
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sched_retry_contains(s: SchedState, ordinal: u32) -> bool {
+    let i: u64 = 0u64
+    while i < s.retry.len() {
+        if s.retry[i] == ordinal { return true }
+        if s.retry[i] > ordinal { return false }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn sched_retry_insert(mut s: SchedState, ordinal: u32) {
+    let lo: u64 = 0u64
+    let hi: u64 = s.retry.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let v = s.retry[mid]
+        if v == ordinal { return }
+        if v < ordinal {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let out = Vec.with_capacity<u32>(s.retry.len() + 1u64)
+    let i: u64 = 0u64
+    while i < lo {
+        out.push(s.retry[i])
+        i = i + 1u64
+    }
+    out.push(ordinal)
+    let j: u64 = lo
+    while j < s.retry.len() {
+        out.push(s.retry[j])
+        j = j + 1u64
+    }
+    s.retry = out
+}
+
+priv fn sched_retry_pop_first(mut s: SchedState) -> u32 {
+    let first = s.retry[0u64]
+    let out = Vec.with_capacity<u32>(s.retry.len() - 1u64)
+    let i: u64 = 1u64
+    while i < s.retry.len() {
+        out.push(s.retry[i])
+        i = i + 1u64
+    }
+    s.retry = out
+    first
+}
+
+priv fn sched_slice(s: SchedState, owner: Owner, remaining: u32, lanes: u64) -> u32 {
+    if Owner.is_home(owner) { return 1u32 }
+    let effective_max: u32 = if s.chunk_size == 0u32 {
+        sched_adaptive_chunk_size(s.slots.len())
+    } else {
+        s.chunk_size
+    }
+    let cap = if effective_max < sched_MAX_SLICE { effective_max } else { sched_MAX_SLICE }
+    let cap = if cap < remaining { cap } else { remaining }
+    if cap <= 1u32 || sched_is_cold(s, owner) {
+        return 1u32
+    }
+    let lanes2 = lanes.saturating_mul(2u64)
+    if remaining.to_u64() <= lanes2 {
+        return 1u32
+    }
+    let lane_div = if lanes < 1u64 { 1u64 } else { lanes }
+    let fair_raw = remaining.to_u64() / lane_div
+    let fair_cap_u64 = if fair_raw < 1u64 { 1u64 } else { fair_raw }
+    let fair_cap = fair_cap_u64.to_u32()
+    let fr = sched_frame_seconds(s, .Some(owner))
+    let seconds = if fr > sched_MIN_FRAME_S { fr } else { sched_MIN_FRAME_S }
+    let ideal_f = std.f64.floor(sched_TARGET_SLICE_S / seconds)
+    if !std.f64.is_finite(ideal_f) || ideal_f < 1.0 {
+        return 1u32
+    }
+    let ideal_u = ideal_f.to_u32()
+    let hi = if cap < fair_cap { cap } else { fair_cap }
+    if ideal_u < 1u32 { return 1u32 }
+    if ideal_u > hi { return hi }
+    ideal_u
+}
+
+priv fn sched_expire_inner(mut s: SchedState, now_ms: u64) {
+    let attempts = Vec.new<Id16>()
+    let i: u64 = 0u64
+    while i < s.live.len() {
+        if s.live[i].deadline <= now_ms || s.live[i].progress_deadline <= now_ms {
+            attempts.push(s.live[i].attempt)
+        }
+        i = i + 1u64
+    }
+    let k: u64 = 0u64
+    while k < attempts.len() {
+        let li = sched_live_index(s, attempts[k])
+        if li is .Some(ix) {
+            let lv = s.live.try_remove(ix)
+            if lv is .Some(live) {
+                s.losses.push(live.owner)
+                let units = live.units
+                let u: u64 = 0u64
+                while u < units.len() {
+                    sched_requeue(mut s, units[u])
+                    u = u + 1u64
+                }
+            }
+        }
+        k = k + 1u64
+    }
+}
+
+priv fn sched_lane_seconds(stats: SchedLane) -> Option<f64> {
+    if stats.warm > 0u32 {
+        return .Some(stats.warm_ms / 1000.0)
+    }
+    if stats.cold_ms is .Some(c) {
+        return .Some(c / 1000.0)
+    }
+    .None
+}
+
+priv fn sched_lane_seconds_of(s: SchedState, peer: Hash32) -> Option<f64> {
+    let i: u64 = 0u64
+    while i < s.lanes.len() {
+        if hash32_eq(s.lanes[i].peer, peer) {
+            return sched_lane_seconds(s.lanes[i])
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn sched_lane_observe(lane: SchedLane, ms: f64) -> SchedLane {
+    let out = lane
+    if out.cold_ms is .None {
+        out.cold_ms = .Some(ms)
+        return out
+    }
+    out.warm = out.warm.saturating_add(1u32)
+    if out.warm == 1u32 {
+        out.warm_ms = ms
+    } else {
+        out.warm_ms = sched_ALPHA * ms + (1.0 - sched_ALPHA) * out.warm_ms
+    }
+    out
+}
+
+priv fn sched_observe(mut s: SchedState, owner: Owner, elapsed_ms: u64) {
+    let raw = if elapsed_ms < 1u64 { 1u64 } else { elapsed_ms }
+    let ms = raw.to_f64()
+    let lane_found = false
+    let i: u64 = 0u64
+    while i < s.lanes.len() {
+        if hash32_eq(s.lanes[i].peer, owner.peer) {
+            let updated = sched_lane_observe(s.lanes[i], ms)
+            s.lanes[i] = updated
+            lane_found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !lane_found {
+        let fresh = SchedLane {
+            peer: owner.peer,
+            cold_ms: .Some(ms),
+            warm_ms: 0.0,
+            warm: 0u32,
+        }
+        s.lanes.push(fresh)
+    }
+    let updated_global = sched_lane_observe(s.global, ms)
+    s.global = updated_global
+}

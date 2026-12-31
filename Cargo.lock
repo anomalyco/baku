@@ -226,7 +226,6 @@ name = "ba-chaos"
 version = "0.7.5"
 dependencies = [
  "anyhow",
- "ba-farm",
  "ba-protocol",
  "ba-supervisor",
  "ba-ui-rpc",
@@ -550,7 +549,6 @@ dependencies = [
  "ba-core",
  "ba-edit",
  "ba-ext",
- "ba-farm",
  "ba-fluid-gpu",
  "ba-geonodes-gpu",
  "ba-hair-gpu",
@@ -562,7 +560,6 @@ dependencies = [
  "ba-scene-graph",
  "ba-shape",
  "ba-snow-gpu",
- "ba-ui-rpc",
  "blake3",
  "bytemuck",
  "exr",
@@ -577,12 +574,9 @@ dependencies = [
  "ruzstd 0.9.1",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
- "tokio",
  "ufbx",
  "ufbx-write",
- "ureq",
  "windows-sys 0.61.2",
 ]
 
@@ -665,12 +659,34 @@ dependencies = [
 name = "ba-host-bridge"
 version = "0.7.5"
 dependencies = [
+ "anyhow",
+ "ba-anim",
+ "ba-blend",
  "ba-cli",
- "ba-daemon",
+ "ba-commands",
+ "ba-core",
  "ba-ext",
  "ba-ffi",
+ "ba-imaging",
+ "ba-protocol",
+ "ba-remote-edit",
+ "ba-scene-graph",
+ "ba-spec",
  "ba-supervisor",
+ "ba-ui-rpc",
+ "base64 0.22.1",
  "blake3",
+ "exr",
+ "glam",
+ "libc",
+ "memmap2",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -689,6 +705,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tobj",
+]
+
+[[package]]
+name = "ba-iroh-transport"
+version = "0.7.5"
+dependencies = [
+ "iroh",
+ "iroh-mdns-address-lookup",
+ "iroh-tickets",
+ "tokio",
 ]
 
 [[package]]

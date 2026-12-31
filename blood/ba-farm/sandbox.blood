@@ -1,0 +1,714 @@
+namespace ba_farm
+
+// Direct cross-platform render-child process runner: per-job environment,
+// credential stripping, process-group/Job-Object lifetime and anchored frame output.
+
+pub struct SandPrepared { pub input: str, pub output: str, pub scratch: str }
+pub const sand_FRAME_FILE: str = "frame.png"
+pub const sand_ENV_INPUT: str = "BA_RENDER_INPUT"
+pub const sand_ENV_OUTPUT: str = "BA_RENDER_OUTPUT"
+pub const sand_ENV_SCRATCH: str = "BA_RENDER_SCRATCH"
+
+priv const sand_MAX_OUTPUT_BYTES: u64 = 9223372036854775807u64
+priv const sand_IO_TIMEOUT_MS: i32 = 30000i32
+priv const sand_SIGKILL: i32 = 9i32
+priv const sand_READ_CHUNK: u64 = 65536u64
+
+priv fn sand_io_err(what: str, e: std.sys.IoError) -> FarmError {
+    farm_err_at(.Io, "${what}: ${e.kind.message()} (${e.path})", "sandbox file system", "check that the path exists, is owned by this user and is writable")
+}
+
+priv fn sand_fos_err(what: str, e: FosError) -> FarmError {
+    farm_err_at(.Io, "${what}: ${e.msg}", "sandbox process operation", "check the path permissions, process limits and free space")
+}
+
+priv fn sand_fos_from_rc(what: str, rc: i32) -> FarmError needs { FarmOs } {
+    let e = FosError.from_rc(what, rc)
+    sand_fos_err(what, e)
+}
+
+priv fn sand_parent(path: str) -> str {
+    let pv = std.path.parent_view(path)
+    match pv {
+        .Some(p) => p.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn sand_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn sand_lstat_opt(path: str) -> Option<FosStat> needs { FarmOs } fails { FarmError } {
+    let res = try {
+        Option.Some(fos_lstat(path)?)
+    } catch {
+        FosError { code, errno, msg } => {
+            if code == -1i32 && (errno == 2i32 || errno == 3i32) {
+                Option.None
+            } else {
+                fail farm_err_at(.Io, "inspect ${path}: ${msg}", "sandbox file system", "check that the path is accessible to this user")
+            }
+        }
+    }
+    res
+}
+
+priv fn sand_make_dir_all(path: str) -> () needs { std.sys.Fs } fails { FarmError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail sand_io_err("create directory ${path}", std.sys.IoError { kind: kind, path: path })
+    }
+}
+
+priv fn sand_remove_path(path: str) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let st_opt = sand_lstat_opt(path)?
+    if st_opt is .Some(lst) {
+        try {
+            if lst.is_dir() {
+                std.sys.Fs.remove_tree(path)?
+            } else {
+                std.sys.Fs.remove(path)?
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .NotFound) {
+                    fail sand_io_err("remove ${path}", std.sys.IoError { kind: kind, path: path })
+                }
+            }
+        }
+    }
+}
+
+priv fn sand_strip_key(key: str) -> bool {
+    if key == "BAKU_JOIN_TOKEN" || key == "BAKU_TOKEN" || key == "BAKU_REQUIRE_CHECKPOINT" || key == "BLOOD_DB" {
+        return true
+    }
+    let up = std.text.ascii_upper_str(key)
+    std.text.starts_with(up, "BAKU_") && std.text.ends_with(up, "_API_KEY")
+}
+
+priv fn sand_key_overridden(key: str, device: Device) -> bool {
+    if key == "BA_RENDER_INPUT" || key == "BA_RENDER_OUTPUT" || key == "BA_RENDER_SCRATCH" {
+        return true
+    }
+    if key == "BA_CYCLES_WORKER" || key == "OCIO" || key == "BA_CYCLES_PRIVATE_SLOTS" {
+        return true
+    }
+    if key == "HOME" || key == "TMPDIR" || key == "TMP" || key == "TEMP" {
+        return true
+    }
+    if key == "XDG_CONFIG_HOME" || key == "XDG_CACHE_HOME" || key == "XDG_DATA_HOME" || key == "XDG_RUNTIME_DIR" {
+        return true
+    }
+    if key == "RUST_BACKTRACE" || key == "BA_EXTENSIONS_DIR" {
+        return true
+    }
+    if device is .Cpu {
+        if key == "CUDA_VISIBLE_DEVICES" || key == "HIP_VISIBLE_DEVICES" || key == "ROCR_VISIBLE_DEVICES" {
+            return true
+        }
+    }
+    if std.os.linux() {
+        if key == "LD_LIBRARY_PATH" {
+            return true
+        }
+        if !(device is .Cpu) && (key == "OPTIX_CACHE_PATH" || key == "CUDA_CACHE_PATH") {
+            return true
+        }
+    }
+    if std.os.macos() && key == "CFFIXED_USER_HOME" {
+        return true
+    }
+    false
+}
+
+priv fn sand_env_find(host_env: Vec<EnvKv>, key: str) -> Option<str> {
+    for kv in host_env {
+        if kv.key == key {
+            return .Some(kv.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn sand_env_string(host_env: Vec<EnvKv>, key: str) -> str {
+    match sand_env_find(host_env, key) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+priv fn sand_join_paths(parts: Vec<str>) -> str {
+    let sep = if std.os.windows() { ";" } else { ":" }
+    let out = ""
+    let first = true
+    for p in parts {
+        if p.len() == 0u64 {
+            continue
+        }
+        if !first {
+            out.push(sep)
+        }
+        out.push(p)
+        first = false
+    }
+    out
+}
+
+priv fn sand_jobs_dir(output: str) -> str {
+    if std.os.macos() {
+        return output.clone()
+    }
+    let parent = sand_parent(output)
+    if parent.len() > 0u64 {
+        std.path.join(parent, "jobs")
+    } else {
+        std.path.join(output, "jobs")
+    }
+}
+
+pub fn sand_check_platform(device: Device) -> str needs {} {
+    if std.os.linux() {
+        match device {
+            .Cpu | .Optix | .Cuda => return "",
+            _ => return "device ${device.to_str()} is not supported on Linux; use CPU, OPTIX or CUDA",
+        }
+    }
+    if std.os.macos() {
+        match device {
+            .Cpu | .Metal => return "",
+            _ => return "device ${device.to_str()} is not supported on macOS; use CPU or METAL",
+        }
+    }
+    if std.os.windows() {
+        match device {
+            .Cpu | .Optix | .Cuda | .Hip | .Oneapi => return "",
+            _ => return "device ${device.to_str()} is not supported on Windows; use CPU, OPTIX, CUDA, HIP or ONEAPI",
+        }
+    }
+    "device ${device.to_str()} is not supported on this operating system; use CPU"
+}
+
+pub fn sand_available(device: Device) -> bool
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    if std.os.linux() {
+        match device {
+            .Cpu => return true,
+            .Optix | .Cuda => {
+                let minor: u64 = 0u64
+                while minor <= 253u64 {
+                    let path = "/dev/nvidia${minor}"
+                    let st_opt = sand_lstat_opt(path)?
+                    if st_opt is .Some(st) {
+                        if st.kind == 0u32 {
+                            let fd = FarmOs.open_nofollow(std.bytes.of_str(path), FOS_OPEN_RDWR, 0u32)
+                            if fd >= 0i32 {
+                                let raw = Vec.filled(48u64, 0u8)
+                                let rc = FarmOs.fstat(fd, mut raw)
+                                let _ = FarmOs.fd_close(fd)
+                                if rc == 0i32 {
+                                    let fst = FosStat.from_bytes(raw)
+                                    if fst.kind == 0u32 {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    minor = minor + 1u64
+                }
+                false
+            },
+            _ => false,
+        }
+    } else if std.os.macos() {
+        match device {
+            .Cpu | .Metal => true,
+            _ => false,
+        }
+    } else if std.os.windows() {
+        match device {
+            .Cpu | .Optix | .Cuda | .Hip | .Oneapi => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+pub fn sand_prepare_outputs(input: str, output: str, scratch: Option<str>)
+    -> SandPrepared needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    if !std.path.is_abs(input) {
+        fail farm_err_at(.Invalid, "render input must be absolute: ${input}", "render child startup", "pass an absolute BA_RENDER_INPUT path")
+    }
+    if !std.path.is_abs(output) {
+        fail farm_err_at(.Invalid, "render output must be absolute: ${output}", "render child startup", "pass an absolute BA_RENDER_OUTPUT path")
+    }
+    let ist = try {
+        std.sys.Fs.stat(input)?
+    } catch {
+        std.sys.IoError { kind, path } => fail sand_io_err("inspect render input ${input}", std.sys.IoError { kind: kind, path: path })
+    }
+    if !(ist.kind is .File) || ist.len == 0u64 {
+        fail farm_err_at(.Invalid, "render input is missing or empty: ${input}", "render child startup", "stage the sealed scene file before starting the render child")
+    }
+    sand_make_dir_all(output)?
+    let scratch_path = match scratch {
+        .Some(s) => {
+            if s.len() > 0u64 {
+                s.clone()
+            } else {
+                std.path.join(output, "render")
+            }
+        },
+        .None => std.path.join(output, "render"),
+    }
+    let scratch_st = sand_lstat_opt(scratch_path)?
+    if scratch_st is .Some(st) {
+        let _ = st
+        sand_remove_path(scratch_path)?
+    }
+    sand_make_dir_all(scratch_path)?
+    SandPrepared { input: input.clone(), output: output.clone(), scratch: scratch_path }
+}
+
+pub fn sand_child_env(input: str, output: str, scratch: str, device: Device,
+    ext_dirs: Vec<str>, host_env: Vec<EnvKv>) -> Vec<EnvKv>
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let jobs = sand_jobs_dir(output)
+    let host_home = sand_env_string(host_env, "HOME")
+    let host_xdg_data = sand_env_string(host_env, "XDG_DATA_HOME")
+    let host_extensions = sand_env_string(host_env, "BA_EXTENSIONS_DIR")
+    let host_worker = sand_env_string(host_env, "BA_CYCLES_WORKER")
+    let host_ocio = sand_env_string(host_env, "OCIO")
+    let host_ld = sand_env_string(host_env, "LD_LIBRARY_PATH")
+    let bt_opt = sand_env_find(host_env, "RUST_BACKTRACE")
+    let rust_bt = match bt_opt {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                v
+            } else {
+                "1".clone()
+            }
+        },
+        .None => "1".clone(),
+    }
+    let default_ext = if host_xdg_data.len() > 0u64 {
+        std.path.join(std.path.join(host_xdg_data, "baku"), "extensions")
+    } else if host_home.len() > 0u64 {
+        let p1 = std.path.join(host_home, ".local")
+        let p2 = std.path.join(p1, "share")
+        let p3 = std.path.join(p2, "baku")
+        std.path.join(p3, "extensions")
+    } else {
+        ""
+    }
+    let out = Vec.with_capacity<EnvKv>(host_env.len() + 28u64)
+    for kv in host_env {
+        if sand_strip_key(kv.key) {
+            continue
+        }
+        if sand_key_overridden(kv.key, device) {
+            continue
+        }
+        out.push(env_kv(kv.key.clone(), kv.value.clone()))
+    }
+    out.push(env_kv(sand_ENV_INPUT, input.clone()))
+    out.push(env_kv(sand_ENV_OUTPUT, output.clone()))
+    let scratch_value = if scratch.len() > 0u64 {
+        scratch.clone()
+    } else {
+        std.path.join(jobs, "render")
+    }
+    out.push(env_kv(sand_ENV_SCRATCH, scratch_value))
+    if host_worker.len() > 0u64 {
+        out.push(env_kv("BA_CYCLES_WORKER", host_worker.clone()))
+    }
+    let lib = if host_worker.len() > 0u64 { sand_parent(host_worker) } else { "" }
+    let ocio_value = if host_ocio.len() > 0u64 {
+        host_ocio.clone()
+    } else if lib.len() > 0u64 {
+        let cm = std.path.join(lib, "colormanagement")
+        std.path.join(cm, "config.ocio")
+    } else {
+        ""
+    }
+    if ocio_value.len() > 0u64 {
+        out.push(env_kv("OCIO", ocio_value))
+    }
+    out.push(env_kv("BA_CYCLES_PRIVATE_SLOTS", "1".clone()))
+    out.push(env_kv("HOME", std.path.join(jobs, "home")))
+    let tmp = std.path.join(jobs, "tmp")
+    out.push(env_kv("TMPDIR", tmp.clone()))
+    out.push(env_kv("TMP", tmp.clone()))
+    out.push(env_kv("TEMP", tmp.clone()))
+    out.push(env_kv("XDG_CONFIG_HOME", std.path.join(jobs, "config")))
+    out.push(env_kv("XDG_CACHE_HOME", std.path.join(jobs, "cache")))
+    out.push(env_kv("XDG_DATA_HOME", std.path.join(jobs, "data")))
+    out.push(env_kv("XDG_RUNTIME_DIR", std.path.join(jobs, "run")))
+    out.push(env_kv("RUST_BACKTRACE", rust_bt))
+    let ext_base = Vec.new<str>()
+    if host_extensions.len() > 0u64 {
+        let parsed = std.path.split_paths(host_extensions)
+        for part in parsed {
+            if part.len() > 0u64 {
+                ext_base.push(part.clone())
+            }
+        }
+    }
+    if default_ext.len() > 0u64 && sand_dir_exists(default_ext) && !ext_base.contains(default_ext) {
+        ext_base.push(default_ext.clone())
+    }
+    let ext_final = sand_prepend_ext_dirs(ext_base, ext_dirs)
+    if ext_final.len() > 0u64 {
+        out.push(env_kv("BA_EXTENSIONS_DIR", sand_join_paths(ext_final)))
+    }
+    if device is .Cpu {
+        out.push(env_kv("CUDA_VISIBLE_DEVICES", "".clone()))
+        out.push(env_kv("HIP_VISIBLE_DEVICES", "".clone()))
+        out.push(env_kv("ROCR_VISIBLE_DEVICES", "".clone()))
+    }
+    if std.os.linux() {
+        let ld_parts = Vec.new<str>()
+        if lib.len() > 0u64 {
+            ld_parts.push(lib.clone())
+            ld_parts.push(std.path.join(lib, "lib"))
+        }
+        if !(device is .Cpu) {
+            ld_parts.push("/usr/local/nvidia/lib64".clone())
+            ld_parts.push("/usr/local/nvidia/lib".clone())
+        }
+        if host_ld.len() > 0u64 {
+            let parsed_ld = std.path.split_paths(host_ld)
+            for part in parsed_ld {
+                if part.len() > 0u64 {
+                    ld_parts.push(part.clone())
+                }
+            }
+        }
+        if ld_parts.len() > 0u64 {
+            out.push(env_kv("LD_LIBRARY_PATH", sand_join_paths(ld_parts)))
+        }
+        if !(device is .Cpu) {
+            let cache = std.path.join(jobs, "cache")
+            out.push(env_kv("OPTIX_CACHE_PATH", std.path.join(cache, "optix")))
+            out.push(env_kv("CUDA_CACHE_PATH", std.path.join(cache, "cuda")))
+        }
+    }
+    if std.os.macos() {
+        out.push(env_kv("CFFIXED_USER_HOME", std.path.join(jobs, "home")))
+    }
+    out
+}
+
+priv fn sand_ensure_ready_dirs(prepared: SandPrepared) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let jobs = sand_jobs_dir(prepared.output)
+    if std.os.linux() {
+        let ofd = FarmOs.open_dir_anchored(std.bytes.of_str(prepared.output), 1i32, FOS_MODE_PRIVATE_DIR)
+        if ofd < 0i32 {
+            fail sand_fos_from_rc("prepare render output directory ${prepared.output}", ofd)
+        }
+        let mrc = FarmOs.fchmod(ofd, FOS_MODE_PRIVATE_DIR)
+        let _ = FarmOs.fd_close(ofd)
+        if mrc != 0i32 && mrc != -7i32 {
+            fail sand_fos_from_rc("restrict render output directory ${prepared.output}", mrc)
+        }
+    } else {
+        sand_make_dir_all(prepared.output)?
+    }
+    sand_make_dir_all(jobs)?
+    let names = Vec.with_capacity<str>(6u64)
+    names.push("home".clone())
+    names.push("tmp".clone())
+    names.push("config".clone())
+    names.push("cache".clone())
+    names.push("data".clone())
+    names.push("run".clone())
+    for name in names {
+        sand_make_dir_all(std.path.join(jobs, name))?
+    }
+    if prepared.scratch.len() > 0u64 {
+        sand_make_dir_all(prepared.scratch)?
+    }
+    if std.os.linux() {
+        let ofd = FarmOs.open_dir_anchored(std.bytes.of_str(prepared.output), 0i32, 0u32)
+        if ofd < 0i32 {
+            fail sand_fos_from_rc("open render output directory ${prepared.output}", ofd)
+        }
+        defer { let _ = FarmOs.fd_close(ofd) }
+        let ffd = FarmOs.openat_nofollow(ofd, std.bytes.of_str(sand_FRAME_FILE), FOS_OPEN_WRONLY | FOS_OPEN_CREAT | FOS_OPEN_TRUNC, FOS_MODE_PRIVATE_FILE)
+        if ffd < 0i32 {
+            fail sand_fos_from_rc("create ${sand_FRAME_FILE}", ffd)
+        }
+        let _ = FarmOs.fd_close(ffd)
+    }
+}
+
+pub fn sand_spawn_render_child(exe: str, prepared: SandPrepared, device: Device,
+    ext_dirs: Vec<str>, host_env: Vec<EnvKv>) -> FosChild
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    if !std.path.is_abs(exe) {
+        fail farm_err_at(.Invalid, "render executable must be absolute: ${exe}", "sandbox spawn", "pass the absolute path of the Baku executable")
+    }
+    if !std.path.is_abs(prepared.input) {
+        fail farm_err_at(.Invalid, "render input must be absolute: ${prepared.input}", "sandbox spawn", "stage the scene below an absolute job directory")
+    }
+    if !std.path.is_abs(prepared.output) {
+        fail farm_err_at(.Invalid, "render output must be absolute: ${prepared.output}", "sandbox spawn", "stage the output below an absolute job directory")
+    }
+    let exe_st = try {
+        std.sys.Fs.stat(exe)?
+    } catch {
+        std.sys.IoError { kind, path } => fail sand_io_err("inspect render executable ${exe}", std.sys.IoError { kind: kind, path: path })
+    }
+    if !(exe_st.kind is .File) {
+        fail farm_err_at(.Invalid, "render executable not found: ${exe}", "sandbox spawn", "pass the absolute path of an existing Baku executable")
+    }
+    let in_st = try {
+        std.sys.Fs.stat(prepared.input)?
+    } catch {
+        std.sys.IoError { kind, path } => fail sand_io_err("inspect scene ${prepared.input}", std.sys.IoError { kind: kind, path: path })
+    }
+    if !(in_st.kind is .File) || in_st.len == 0u64 {
+        fail farm_err_at(.Invalid, "scene is missing or empty: ${prepared.input}", "sandbox spawn", "stage a non-empty sealed scene file")
+    }
+    sand_ensure_ready_dirs(prepared)?
+    let env = sand_child_env(prepared.input, prepared.output, prepared.scratch, device, ext_dirs, host_env)?
+    let env_lines = Vec.with_capacity<str>(env.len())
+    for kv in env {
+        env_lines.push("${kv.key}=${kv.value}")
+    }
+    let argv = Vec.with_capacity<str>(2u64)
+    argv.push(exe.clone())
+    argv.push("--render-child".clone())
+    let opts = FosSpawnOpts {
+        exact_env: true,
+        isolate_group: true,
+        detached: false,
+        pipe_stdin: true,
+        pipe_stdout: true,
+        pipe_stderr: true,
+        null_stdin: false,
+        null_stdout: false,
+        null_stderr: false,
+        inherit_stderr: false,
+        close_extra_fds: true,
+    }
+    try {
+        fos_spawn(argv, env_lines, prepared.output, opts)?
+    } catch {
+        FosError { msg, .. } => fail sand_fos_err("spawn render child ${exe}", FosError { code: -1i32, errno: 0i32, msg: msg })
+    }
+}
+
+pub fn sand_kill_tree(child: FosChild) -> () needs { FarmOs } fails { FarmError } {
+    if child.pid == 0u64 {
+        fail farm_err_at(.Invalid, "cannot kill an unstarted render child", "sandbox kill", "only kill a child returned by sand_spawn_render_child")
+    }
+    let _ = FarmOs.kill_pg(child.pid, sand_SIGKILL)
+}
+
+pub fn sand_wait_child(child: FosChild, timeout_ms: u64) -> Option<FosExit>
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if child.pid == 0u64 {
+        fail farm_err_at(.Invalid, "cannot wait for an unstarted render child", "sandbox wait", "only wait for a child returned by sand_spawn_render_child")
+    }
+    let timeout_i32 = if timeout_ms > 2147483647u64 { 2147483647i32 } else { timeout_ms.to_i32() }
+    let res = try {
+        fos_wait_pid(child.pid, timeout_i32)?
+    } catch {
+        FosError { msg, .. } => fail sand_fos_err("wait for render child", FosError { code: -1i32, errno: 0i32, msg: msg })
+    }
+    res
+}
+
+pub fn sand_write_frame(child: view FosChild, bytes: [u8]) -> ()
+    needs { FarmOs } fails { FarmError } {
+    if child.in_fd < 0i32 {
+        fail farm_err_at(.Closed, "render child input pipe is not open", "sandbox write frame", "spawn the render child with an input pipe")
+    }
+    try {
+        let _ = fos_write_frame_u32be(child.in_fd, bytes, sand_IO_TIMEOUT_MS)?
+        let _ = bytes.len()
+    } catch {
+        FosError { msg, .. } => fail sand_fos_err("write render child frame", FosError { code: -1i32, errno: 0i32, msg: msg })
+    }
+}
+
+pub fn sand_read_frame(child: view FosChild, max: u64) -> Option<Vec<u8>>
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if child.out_fd < 0i32 {
+        fail farm_err_at(.Closed, "render child output pipe is not open", "sandbox read frame", "spawn the render child with an output pipe")
+    }
+    let res = try {
+        Option.Some(fos_read_frame_u32be(child.out_fd, max, -1i32)?)
+    } catch {
+        FosError { code, errno, msg } => {
+            if code == FOS_EOF || (code == -1i32 && (errno == 32i32 || errno == 104i32 || errno == 109i32)) {
+                Option.None
+            } else if code == FOS_TIMEOUT {
+                Option.None
+            } else {
+                fail sand_fos_err("read render child frame", FosError { code: code, errno: errno, msg: msg })
+            }
+        }
+    }
+    res
+}
+
+pub fn sand_reset_output(prepared: SandPrepared) -> ()
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    if !std.path.is_abs(prepared.output) {
+        fail farm_err_at(.Invalid, "output directory must be absolute: ${prepared.output}", "sandbox reset output", "stage the output below an absolute job directory")
+    }
+    let dirfd = FarmOs.open_nofollow(std.bytes.of_str(prepared.output), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+    if dirfd < 0i32 {
+        fail sand_fos_from_rc("open output directory ${prepared.output}", dirfd)
+    }
+    defer { let _ = FarmOs.fd_close(dirfd) }
+    let fd = FarmOs.openat_nofollow(dirfd, std.bytes.of_str(sand_FRAME_FILE), FOS_OPEN_WRONLY | FOS_OPEN_NONBLOCK, 0u32)
+    if fd < 0i32 {
+        fail sand_fos_from_rc("open ${sand_FRAME_FILE} in ${prepared.output}", fd)
+    }
+    defer { let _ = FarmOs.fd_close(fd) }
+    let st = try {
+        fos_fstat(fd)?
+    } catch {
+        FosError { msg, .. } => fail sand_fos_err("inspect ${sand_FRAME_FILE}", FosError { code: -1i32, errno: 0i32, msg: msg })
+    }
+    if st.kind != 1u32 || st.nlink != 1u32 {
+        fail farm_err_at(.Invalid, "${sand_FRAME_FILE} is not a single-link regular file", "sandbox reset output", "remove any symlink or hard link in the job output directory")
+    }
+    let rc = FarmOs.ftruncate(fd, 0u64)
+    if rc != 0i32 {
+        fail sand_fos_from_rc("truncate ${sand_FRAME_FILE}", rc)
+    }
+}
+
+pub fn sand_write_output(prepared: SandPrepared, bytes: [u8]) -> ()
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    if !std.path.is_abs(prepared.output) {
+        fail farm_err_at(.Invalid, "output directory must be absolute: ${prepared.output}", "sandbox write output", "stage the output below an absolute job directory")
+    }
+    let dirfd = FarmOs.open_nofollow(std.bytes.of_str(prepared.output), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+    if dirfd < 0i32 {
+        fail sand_fos_from_rc("open output directory ${prepared.output}", dirfd)
+    }
+    defer { let _ = FarmOs.fd_close(dirfd) }
+    let fd = FarmOs.openat_nofollow(dirfd, std.bytes.of_str(sand_FRAME_FILE), FOS_OPEN_WRONLY | FOS_OPEN_CREAT | FOS_OPEN_NONBLOCK, FOS_MODE_PRIVATE_FILE)
+    if fd < 0i32 {
+        fail sand_fos_from_rc("open ${sand_FRAME_FILE} in ${prepared.output}", fd)
+    }
+    defer { let _ = FarmOs.fd_close(fd) }
+    let st = try {
+        fos_fstat(fd)?
+    } catch {
+        FosError { msg, .. } => fail sand_fos_err("inspect ${sand_FRAME_FILE}", FosError { code: -1i32, errno: 0i32, msg: msg })
+    }
+    if st.kind != 1u32 || st.nlink != 1u32 {
+        fail farm_err_at(.Invalid, "${sand_FRAME_FILE} is not a single-link regular file", "sandbox write output", "remove any symlink or hard link in the job output directory")
+    }
+    let trc = FarmOs.ftruncate(fd, 0u64)
+    if trc != 0i32 {
+        fail sand_fos_from_rc("truncate ${sand_FRAME_FILE}", trc)
+    }
+    let off: u64 = 0u64
+    while off < bytes.len() {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_write(fd, bytes[off..bytes.len()], -1i32, mut n)
+        if rc != 0i32 {
+            fail sand_fos_from_rc("write ${sand_FRAME_FILE}", rc)
+        }
+        if n == 0u64 {
+            fail farm_err_at(.Io, "write ${sand_FRAME_FILE} made no progress", "sandbox write output", "check free space in the job output directory")
+        }
+        off = off + n
+    }
+    let src = FarmOs.fsync(fd, 0i32)
+    if src != 0i32 {
+        fail sand_fos_from_rc("flush ${sand_FRAME_FILE}", src)
+    }
+}
+
+pub fn sand_read_output(prepared: SandPrepared) -> Vec<u8>
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    if !std.path.is_abs(prepared.output) {
+        fail farm_err_at(.Invalid, "output directory must be absolute: ${prepared.output}", "sandbox read output", "stage the output below an absolute job directory")
+    }
+    let dirfd = FarmOs.open_nofollow(std.bytes.of_str(prepared.output), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+    if dirfd < 0i32 {
+        fail sand_fos_from_rc("open output directory ${prepared.output}", dirfd)
+    }
+    defer { let _ = FarmOs.fd_close(dirfd) }
+    let fd = FarmOs.openat_nofollow(dirfd, std.bytes.of_str(sand_FRAME_FILE), FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
+    if fd < 0i32 {
+        fail sand_fos_from_rc("open ${sand_FRAME_FILE} in ${prepared.output}", fd)
+    }
+    defer { let _ = FarmOs.fd_close(fd) }
+    let st = try {
+        fos_fstat(fd)?
+    } catch {
+        FosError { msg, .. } => fail sand_fos_err("inspect ${sand_FRAME_FILE}", FosError { code: -1i32, errno: 0i32, msg: msg })
+    }
+    if st.kind != 1u32 {
+        fail farm_err_at(.Invalid, "${sand_FRAME_FILE} is not a regular file", "sandbox read output", "render the frame before reading it")
+    }
+    if st.nlink != 1u32 {
+        fail farm_err_at(.Invalid, "${sand_FRAME_FILE} is not a single-link regular file", "sandbox read output", "remove any symlink or hard link in the job output directory")
+    }
+    let size = st.size
+    if size == 0u64 || size > sand_MAX_OUTPUT_BYTES {
+        fail farm_err_at(.Invalid, "${sand_FRAME_FILE} has an invalid size: ${size} bytes", "sandbox read output", "render the frame again and check the output directory")
+    }
+    let out = Vec.with_capacity<u8>(if size < 1048576u64 { size } else { 1048576u64 })
+    let chunk = Vec.filled(sand_READ_CHUNK, 0u8)
+    let looping = true
+    while looping {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(fd, mut chunk, -1i32, mut n)
+        if rc != 0i32 {
+            fail sand_fos_from_rc("read ${sand_FRAME_FILE}", rc)
+        }
+        if n == 0u64 {
+            break
+        }
+        if out.len() + n > size {
+            fail farm_err_at(.Io, "${sand_FRAME_FILE} changed length while it was read", "sandbox read output", "do not modify the frame while the launcher reads it")
+        }
+        out.push_bytes(chunk[0u64..n])
+    }
+    if out.len() != size {
+        fail farm_err_at(.Io, "${sand_FRAME_FILE} length changed: expected ${size} bytes, read ${out.len()}", "sandbox read output", "render the frame again and avoid modifying the output directory")
+    }
+    out
+}
+
+pub fn sand_silence_stdout() -> () needs { FarmOs } fails { FarmError } {
+    let duped = FarmOs.detach_stdout()
+    if duped < 0i32 {
+        fail sand_fos_from_rc("silence render child stdout", duped)
+    }
+    let _ = FarmOs.fd_close(duped)
+}
+
+pub fn sand_prepend_ext_dirs(existing: Vec<str>, dirs: Vec<str>) -> Vec<str> needs {} {
+    let out = Vec.with_capacity<str>(dirs.len() + existing.len())
+    for d in dirs {
+        if d.len() > 0u64 && !out.contains(d) {
+            out.push(d.clone())
+        }
+    }
+    for d in existing {
+        if d.len() > 0u64 && !out.contains(d) {
+            out.push(d.clone())
+        }
+    }
+    out
+}

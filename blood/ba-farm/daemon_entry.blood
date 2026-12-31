@@ -1,0 +1,2686 @@
+namespace ba_farm
+
+// Pure-Blood `ba-daemon` farm entry: CLI dispatch, broker lifecycle, admin
+// socket service, render/remote-run children and frame verification.
+// Only main-thread entry functions in this file may use Env/Signals/Tty/Unix;
+// spawned thread entries use only shareable services and Shared<Mutex<...>>.
+
+pub enum DentryMode {
+    FarmHome { resume: bool, activate: bool, rest: Vec<str> },
+    FarmWorker { resume: bool, activate: bool, rest: Vec<str> },
+    FarmAdmin(Vec<str>),
+    RenderChild,
+    RemoteRunChild,
+    FarmVerify,
+    Normal,
+}
+
+pub struct DentryEnv {
+    pub runtime_root: str,
+    pub state_dir: str,
+    pub config_dir: str,
+    pub config_path: str,
+    pub exe: str,
+}
+
+pub struct DentryOpts {
+    pub mode: DentryMode,
+    pub env: DentryEnv,
+    pub flags: Vec<str>,
+    pub farm_env: FarmEnv,
+}
+
+pub struct DentryPolicy {
+    pub relay: bool,
+    pub mdns: bool,
+    pub loopback: bool,
+    pub mixed: Option<bool>,
+    pub device: Option<str>,
+    pub edit_projects: Vec<str>,
+    pub read_only: bool,
+    pub cache_budget_gb: Option<u64>,
+    pub max_scene_bytes: Option<u64>,
+}
+
+priv const dentry_ADMIN_OP_WHO: u8 = 1u8
+priv const dentry_ADMIN_OP_JOIN: u8 = 2u8
+priv const dentry_ADMIN_OP_RESUME: u8 = 3u8
+priv const dentry_ADMIN_OP_REVOKE: u8 = 4u8
+priv const dentry_ADMIN_OP_HOST: u8 = 6u8
+priv const dentry_ADMIN_OP_UNHOST: u8 = 7u8
+priv const dentry_ADMIN_OP_PERMIT: u8 = 8u8
+priv const dentry_ADMIN_OP_INVITE: u8 = 9u8
+priv const dentry_ADMIN_OP_INSPECT: u8 = 10u8
+priv const dentry_ADMIN_OP_HEALTH: u8 = 11u8
+priv const dentry_ADMIN_OP_CLOUD_PROVIDERS: u8 = 12u8
+priv const dentry_ADMIN_OP_CLOUD_FORWARD_PREPARE: u8 = 13u8
+
+priv const dentry_ADMIN_TAG_WHO: u8 = 1u8
+priv const dentry_ADMIN_TAG_TICKET: u8 = 2u8
+priv const dentry_ADMIN_TAG_INVITATION: u8 = 3u8
+priv const dentry_ADMIN_TAG_STATE: u8 = 4u8
+priv const dentry_ADMIN_TAG_PERMIT: u8 = 5u8
+priv const dentry_ADMIN_TAG_CLOUD_PROVIDERS: u8 = 6u8
+priv const dentry_ADMIN_TAG_OK: u8 = 7u8
+priv const dentry_ADMIN_TAG_REJECTED: u8 = 8u8
+
+
+priv fn dentry_err(kind: FarmErrKind, msg: str, where_at: str, fix: str) -> FarmError {
+    farm_err_at(kind, msg, where_at, fix)
+}
+
+priv fn dentry_diag(e: FarmError) -> str {
+    if e.where_at.len() == 0u64 && e.fix.len() == 0u64 {
+        return e.message.clone()
+    }
+    if e.where_at.len() == 0u64 {
+        return "${e.message} (fix: ${e.fix})"
+    }
+    if e.fix.len() == 0u64 {
+        return "${e.message} (at ${e.where_at})"
+    }
+    "${e.message} (at ${e.where_at}; fix: ${e.fix})"
+}
+
+priv fn dentry_eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn dentry_fd_eprintln(s: str) needs { FarmOs } {
+    let b = std.bytes.of_str("${s}\n")
+    let pos: u64 = 0u64
+    while pos < b.len() {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_write(2i32, b.view_of()[pos..b.len()], -1i32, mut n)
+        if rc != 0i32 || n == 0u64 {
+            break
+        }
+        pos = pos + n
+    }
+}
+
+priv fn dentry_fd_write_all(fd: i32, data: [u8]) -> () needs { FarmOs } fails { FarmError } {
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_write(fd, data[pos..data.len()], -1i32, mut n)
+        if rc != 0i32 || n == 0u64 {
+            let e = FosError.from_rc("write descriptor", rc)
+            fail dentry_err(.Io, e.msg, "descriptor write", "check the target descriptor")
+        }
+        pos = pos + n
+    }
+}
+
+priv fn dentry_fd_read_exact(fd: i32, mut buf: [u8], timeout_ms: i32) -> bool
+    needs { FarmOs } fails { FarmError } {
+    let got: u64 = 0u64
+    while got < buf.len() {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(fd, mut buf[got..], timeout_ms, mut n)
+        if rc != 0i32 {
+            let e = FosError.from_rc("read descriptor", rc)
+            fail dentry_err(.Io, e.msg, "descriptor read", "check the target descriptor")
+        }
+        if n == 0u64 {
+            return false
+        }
+        got = got + n
+    }
+    true
+}
+
+priv fn dentry_bridge_err(op: str) -> FarmError needs { ba_bridge.Bridge } {
+    let msg = ba_bridge.take_err_str()
+    let detail = if msg.len() > 0u64 { msg } else { "${op} failed" }
+    farm_err_at(.Other, detail, op, "check the bridge diagnostic and retry")
+}
+
+priv fn dentry_ok_session(session: str) -> bool {
+    if session.len() == 0u64 || session.len() > 64u64 {
+        return false
+    }
+    let first = std.text.byte(session, 0u64)
+    let first_ok = (first >= 48u8 && first <= 57u8)
+        || (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+    if !first_ok {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < session.len() {
+        let b = std.text.byte(session, i)
+        let alpha = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        let punct = b == 46u8 || b == 95u8 || b == 45u8
+        if !alpha && !punct {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn dentry_lower_hex(s: str) -> bool {
+    if s.len() == 0u64 || s.len() % 2u64 != 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        let hex = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !hex {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn dentry_edit_project_ok(root: str) -> bool {
+    if root.len() == 0u64 || root.len() > 4096u64 {
+        return false
+    }
+    let abs = std.text.byte(root, 0u64) == 47u8
+        || (root.len() >= 3u64 && std.text.byte(root, 1u64) == 58u8 && (std.text.byte(root, 2u64) == 47u8 || std.text.byte(root, 2u64) == 92u8))
+    if !abs {
+        return false
+    }
+    let last = std.text.byte(root, root.len() - 1u64)
+    if last == 47u8 || last == 92u8 {
+        return false
+    }
+    // Reject whole ".." path components.
+    let i: u64 = 0u64
+    while i + 2u64 <= root.len() {
+        let a = std.text.byte(root, i)
+        let b = std.text.byte(root, i + 1u64)
+        if a == 46u8 && b == 46u8 {
+            let before = i == 0u64 || std.text.byte(root, i - 1u64) == 47u8 || std.text.byte(root, i - 1u64) == 92u8
+            let after = i + 2u64 == root.len() || std.text.byte(root, i + 2u64) == 47u8 || std.text.byte(root, i + 2u64) == 92u8
+            if before && after {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn dentry_env_key_name(key: str) -> bool {
+    if !std.text.starts_with(key, "BAKU_") || !std.text.ends_with(key, "_API_KEY") {
+        return false
+    }
+    if key.len() < 14u64 || key.len() > 96u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < key.len() {
+        let b = std.text.byte(key, i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn dentry_env_key(line: str) -> str {
+    let i: u64 = 0u64
+    while i < line.len() {
+        if std.text.byte(line, i) == 61u8 {
+            return line[0u64..i].clone()
+        }
+        i = i + 1u64
+    }
+    line.clone()
+}
+
+priv fn dentry_env_value(line: str) -> str {
+    let i: u64 = 0u64
+    while i < line.len() {
+        if std.text.byte(line, i) == 61u8 {
+            if i + 1u64 >= line.len() {
+                return ""
+            }
+            return line[i + 1u64..line.len()].clone()
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+priv fn dentry_farm_env_capture(capture_keys: bool, env: DentryEnv) -> FarmEnv
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge } {
+    let entries = try { fos_env_snapshot()? } catch { FosError { .. } => Vec.new<Vec<u8>>() }
+    let vars = Vec.new<EnvKv>()
+    let cloud_keys = Vec.new<EnvKv>()
+    for raw in entries {
+        let line = std.text.from_utf8_lossy(raw.view_of())
+        let key = dentry_env_key(line)
+        let value = dentry_env_value(line)
+        if key.len() == 0u64 {
+            continue
+        }
+        let is_api_key = dentry_env_key_name(key)
+        if capture_keys && is_api_key {
+            let _ = FarmOs.unsetenv(std.bytes.of_str(key))
+            let valid_len = value.len() >= 1u64 && value.len() <= 4096u64
+            let graphic = true
+            if valid_len {
+                let bi: u64 = 0u64
+                while bi < value.len() {
+                    let b = std.text.byte(value, bi)
+                    if b < 33u8 || b > 126u8 {
+                        graphic = false
+                    }
+                    bi = bi + 1u64
+                }
+            }
+            if valid_len && graphic {
+                cloud_keys.push(EnvKv { key: key.clone(), value: value.clone() })
+            }
+            continue
+        }
+        vars.push(EnvKv { key, value })
+    }
+    let mock_env_name: Option<str> = .None
+    let mock_http: Option<str> = .None
+    let empty = Vec.new<u8>()
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CLOUD_MOCK_ENV, empty.view_of())
+    if rc == 0i32 {
+        let out = ba_bridge.take_out_bytes()
+        if out.len() > 0u64 {
+            let items = ba_bridge.decode_bsl(out.view_of())
+            if items.len() == 2u64 {
+                mock_env_name = Option.Some(items[0].clone())
+                mock_http = Option.Some(items[1].clone())
+            }
+        }
+    }
+    let exe_fallback = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => env.exe.clone() }
+    let self_exe = if env.exe.len() > 0u64 { env.exe.clone() } else { exe_fallback }
+    let cwd_empty = Vec.new<u8>()
+    let cwd = if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CURRENT_DIR, cwd_empty.view_of()) == 0i32 {
+        ba_bridge.take_out_str()
+    } else {
+        ""
+    }
+    let ver_empty = Vec.new<u8>()
+    let version = if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_DAEMON_VERSION, ver_empty.view_of()) == 0i32 {
+        let v = ba_bridge.take_out_str()
+        if v.len() > 0u64 { v } else { "unknown" }
+    } else {
+        "unknown"
+    }
+    FarmEnv {
+        vars,
+        cloud_keys,
+        mock_env_name,
+        mock_http,
+        self_exe,
+        cwd,
+        version,
+    }
+}
+
+pub fn dentry_env_load() -> DentryEnv needs { std.sys.Env, ba_bridge.Bridge } fails { FarmError } {
+    let override_rt = std.sys.Env.var("BAKU_RUNTIME_DIR") ?? ""
+    let w = BinWriter.new()
+    w.put_u8(1u8)
+    w.put_le_str(override_rt)
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FARM_PATHS, w.into_vec().view_of())
+    if rc != 0i32 {
+        fail dentry_bridge_err("resolve farm paths")
+    }
+    let out = ba_bridge.take_out_bytes()
+    let parsed = try {
+        let c = BinCur.new()
+        let runtime_root = c.get_le_str(out.view_of(), 65536u64)?
+        let state_parent = c.get_le_str(out.view_of(), 65536u64)?
+        let _farm_state_dir = c.get_le_str(out.view_of(), 65536u64)?
+        let trust_base_dir = c.get_le_str(out.view_of(), 65536u64)?
+        let config_file = c.get_le_str(out.view_of(), 65536u64)?
+        let _names_dir = c.get_le_str(out.view_of(), 65536u64)?
+        let _scope = c.get_arr32(out.view_of())?
+        c.finish(out.view_of())?
+        (runtime_root, state_parent, trust_base_dir, config_file)
+    } catch {
+        CodecError { message } => { fail dentry_err(.Protocol, "invalid farm paths reply: ${message}", "farm paths", "check the bridge farm path helper") }
+    }
+    let (runtime_root, state_parent, trust_base_dir, config_file) = parsed
+    let exe_empty = Vec.new<u8>()
+    let exe = if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CURRENT_EXE, exe_empty.view_of()) == 0i32 {
+        ba_bridge.take_out_str()
+    } else {
+        ""
+    }
+    DentryEnv {
+        runtime_root,
+        state_dir: state_parent,
+        config_dir: trust_base_dir,
+        config_path: config_file,
+        exe,
+    }
+}
+
+priv fn dentry_parse_broker_flags(role: Role, flags: Vec<str>) -> DentryPolicy fails { FarmError } {
+    let out = DentryPolicy {
+        relay: false,
+        mdns: false,
+        loopback: false,
+        mixed: .None,
+        device: .None,
+        edit_projects: Vec.new<str>(),
+        read_only: false,
+        cache_budget_gb: .None,
+        max_scene_bytes: .None,
+    }
+    let i: u64 = 0u64
+    while i < flags.len() {
+        let flag = flags[i]
+        if flag == "--cpu" {
+            if role != .Worker || out.device is .Some("CPU") {
+                fail dentry_err(.Invalid, "invalid broker argument: ${flag}", "broker arguments", "use --cpu once for a worker broker")
+            }
+            out.device = .Some("CPU".clone())
+            i = i + 1u64
+        } else if flag == "--read-only" {
+            if out.read_only {
+                fail dentry_err(.Invalid, "invalid broker argument: ${flag}", "broker arguments", "use --read-only once")
+            }
+            out.read_only = true
+            i = i + 1u64
+        } else if flag == "--edit-project" {
+            if i + 1u64 >= flags.len() {
+                fail dentry_err(.Invalid, "--edit-project requires a directory", "broker arguments", "pass an absolute project directory")
+            }
+            let root = flags[i + 1u64]
+            if !dentry_edit_project_ok(root) {
+                fail dentry_err(.Invalid, "edit project must be an absolute project directory without '..'", "broker arguments", "pass an absolute project directory without '..'")
+            }
+            out.edit_projects.push(root.clone())
+            i = i + 2u64
+        } else {
+            fail dentry_err(.Invalid, "invalid broker argument: ${flag}", "broker arguments", "pass --read-only, --edit-project DIR or worker --cpu")
+        }
+    }
+    out
+}
+
+pub fn dentry_parse_args(args: Vec<str>, env: DentryEnv, farm_env: FarmEnv) -> DentryOpts fails { FarmError } {
+    if args.len() == 0u64 {
+        return DentryOpts { mode: .Normal, env: env.clone(), flags: Vec.new<str>(), farm_env: farm_env.clone() }
+    }
+    let first = args[0]
+    if first == "--render-child" {
+        if args.len() != 1u64 {
+            fail dentry_err(.Invalid, "invalid farm mode", "farm arguments", "pass --render-child alone")
+        }
+        return DentryOpts { mode: .RenderChild, env: env.clone(), flags: Vec.new<str>(), farm_env: farm_env.clone() }
+    }
+    if first == "--remote-run-child" {
+        if args.len() != 1u64 {
+            fail dentry_err(.Invalid, "invalid farm mode", "farm arguments", "pass --remote-run-child alone")
+        }
+        return DentryOpts { mode: .RemoteRunChild, env: env.clone(), flags: Vec.new<str>(), farm_env: farm_env.clone() }
+    }
+    if first == "--farm-verify" {
+        if args.len() != 1u64 {
+            fail dentry_err(.Invalid, "invalid farm mode", "farm arguments", "pass --farm-verify alone")
+        }
+        return DentryOpts { mode: .FarmVerify, env: env.clone(), flags: Vec.new<str>(), farm_env: farm_env.clone() }
+    }
+    if first == "--farm-admin" {
+        let rest = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            rest.push(args[i].clone())
+            i = i + 1u64
+        }
+        return DentryOpts { mode: .FarmAdmin(rest), env: env.clone(), flags: Vec.new<str>(), farm_env: farm_env.clone() }
+    }
+    if first == "--farm-home" || first == "--farm-worker" {
+        let role = if first == "--farm-home" { Role.Home } else { Role.Worker }
+        let rest = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            rest.push(args[i].clone())
+            i = i + 1u64
+        }
+        // Ephemeral cloud worker is the exact pair --farm-worker --ephemeral.
+        if first == "--farm-worker" && rest.len() == 1u64 && rest[0] == "--ephemeral" {
+            return DentryOpts {
+                mode: .FarmWorker { resume: false, activate: false, rest: rest.clone() },
+                env: env.clone(),
+                flags: rest,
+                farm_env: farm_env.clone(),
+            }
+        }
+        let skip_idx: u64 = if rest.len() > 0u64 && rest[0] == "--supervised" { 1u64 } else { 0u64 }
+        let resume = rest.len() > skip_idx && rest[skip_idx] == "--resume"
+        let activate = resume && rest.len() > skip_idx + 1u64 && rest[skip_idx + 1u64] == "--activate"
+        let flags = Vec.new<str>()
+        let start: u64 = if activate { skip_idx + 2u64 } else if resume { skip_idx + 1u64 } else { skip_idx }
+        let fi: u64 = start
+        while fi < rest.len() {
+            flags.push(rest[fi].clone())
+            fi = fi + 1u64
+        }
+        let parsed = dentry_parse_broker_flags(role, flags.clone())?
+        let _ = parsed
+        let mode = if role == .Home {
+            DentryMode.FarmHome { resume, activate, rest: flags.clone() }
+        } else {
+            DentryMode.FarmWorker { resume, activate, rest: flags.clone() }
+        }
+        return DentryOpts { mode, env: env.clone(), flags, farm_env: farm_env.clone() }
+    }
+    DentryOpts { mode: .Normal, env: env.clone(), flags: Vec.new<str>(), farm_env: farm_env.clone() }
+}
+
+priv fn dentry_mode_resume(mode: DentryMode) -> bool {
+    match mode {
+        .FarmHome { resume, .. } => resume,
+        .FarmWorker { resume, .. } => resume,
+        _ => false,
+    }
+}
+
+priv fn dentry_mode_activate(mode: DentryMode) -> bool {
+    match mode {
+        .FarmHome { activate, .. } => activate,
+        .FarmWorker { activate, .. } => activate,
+        _ => false,
+    }
+}
+
+priv fn dentry_perf_config(root: str) needs { ba_bridge.Bridge } {
+    let items = Vec.new<str>()
+    items.push(root.clone())
+    items.push("farm".clone())
+    let payload = ba_bridge.encode_bsl(items)
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PERF_RING_CONFIG, payload.view_of())
+}
+
+priv fn dentry_perf_flush() needs { ba_bridge.Bridge } {
+    let w = BinWriter.new()
+    w.put_u32_le(0u32)
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PERF_RING_FLUSH, w.into_vec().view_of())
+}
+
+pub fn dentry_run(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, FarmTransport, FarmOs, ba_bridge.Bridge, tls.Tls } {
+    let first = if args.len() > 0u64 { args[0].clone() } else { "" }
+    let farm_mode = first == "--farm-home" || first == "--farm-worker" || first == "--farm-admin" || first == "--render-child" || first == "--remote-run-child" || first == "--farm-verify"
+    if !farm_mode {
+        let d = DentryOpts {
+            mode: .Normal,
+            env: DentryEnv { runtime_root: "", state_dir: "", config_dir: "", config_path: "", exe: "" },
+            flags: Vec.new<str>(),
+            farm_env: FarmEnv.new(Vec.new<EnvKv>(), Vec.new<EnvKv>(), "", "", "unknown"),
+        }
+        let _ = d
+        return 0i32
+    }
+    let capture_keys = first == "--farm-home" || first == "--farm-admin"
+    let record_perf = first != "--farm-admin"
+    let outcome = try {
+        let env = dentry_env_load()?
+        if record_perf {
+            dentry_perf_config(env.runtime_root)
+        }
+        let farm_env = dentry_farm_env_capture(capture_keys, env)
+        let opts = dentry_parse_args(args, env, farm_env)?
+        let code = try {
+            dentry_dispatch(opts)?
+        } catch {
+            FarmError { kind, message, where_at, fix } => {
+                let e = FarmError { kind, message, where_at, fix }
+                dentry_eprintln("ba-daemon: ${dentry_diag(e)}")
+                1i32
+            }
+        }
+        if record_perf {
+            dentry_perf_flush()
+        }
+        code
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let e = FarmError { kind, message, where_at, fix }
+            dentry_eprintln("ba-daemon: ${dentry_diag(e)}")
+            1i32
+        }
+    }
+    outcome
+}
+
+priv fn dentry_dispatch(opts: DentryOpts) -> i32 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, FarmTransport, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+    let mode = opts.mode.clone()
+    match mode {
+        .RenderChild => dentry_run_render_child(opts)?,
+        .RemoteRunChild => dentry_run_remote_child(opts)?,
+        .FarmVerify => dentry_run_farm_verify(opts)?,
+        .FarmAdmin(_rest) => dentry_run_admin(opts)?,
+        .FarmHome { resume: _r, activate: _a, rest } => {
+            let _ = rest
+            let stop = stop_new()
+            let code = try {
+                dentry_run_home(opts, stop)?
+            } catch {
+                FarmError { kind, message, where_at, fix } => { stop_release(move stop); fail FarmError { kind, message, where_at, fix } }
+            }
+            stop_release(move stop)
+            code
+        },
+        .FarmWorker { resume: _r, activate: _a, rest } => {
+            let ephemeral = rest.len() == 1u64 && rest[0] == "--ephemeral"
+            let stop = stop_new()
+            let code = try {
+                if ephemeral {
+                    dentry_run_ephemeral(opts, stop)?
+                } else {
+                    dentry_run_worker(opts, stop)?
+                }
+            } catch {
+                FarmError { kind, message, where_at, fix } => { stop_release(move stop); fail FarmError { kind, message, where_at, fix } }
+            }
+            stop_release(move stop)
+            code
+        },
+        .Normal => 0i32,
+    }
+}
+// ---------------- policy and config ----------------
+
+priv fn dentry_config_farm(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return false
+    }
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { fail dentry_err(.Permanent, "invalid Baku configuration: cannot read ${path}", path, "check the configuration file permissions") } }
+    let doc = try { json_parse_strict(raw.view_of(), 64u64, true)? } catch { CodecError { message } => { fail dentry_err(.Permanent, "invalid Baku configuration: ${message}", path, "repair config.json") } }
+    let root = doc.root()
+    if doc.kind(root) is .Obj {
+        if doc.obj_get(root, "farm") is .Some(n) {
+            return doc.as_bool(n) ?? false
+        }
+    }
+    false
+}
+
+priv fn dentry_json_clone(mut w: JsonWriter, doc: JsonDoc, node: u32) {
+    match doc.kind(node) {
+        .Null => w.null(),
+        .Bool => { let v = doc.as_bool(node) ?? false; w.bool(v) },
+        .Int => { let v = doc.as_i64(node) ?? 0i64; w.i64(v) },
+        .Uint => { let v = doc.as_u64(node) ?? 0u64; w.u64(v) },
+        .Float => { let v = doc.as_f64(node) ?? 0.0f64; w.f64(v) },
+        .Str => { let v = doc.as_str(node) ?? ""; w.str(v) },
+        .Arr => {
+            w.begin_arr()
+            let n = doc.arr_len(node)
+            let i: u64 = 0u64
+            while i < n {
+                if doc.arr_at(node, i) is .Some(c) {
+                    dentry_json_clone(mut w, doc, c)
+                }
+                i = i + 1u64
+            }
+            w.end_arr()
+        }
+        .Obj => {
+            w.begin_obj()
+            let n = doc.obj_len(node)
+            let i: u64 = 0u64
+            while i < n {
+                if doc.obj_key_at(node, i) is .Some(k) && doc.obj_val_at(node, i) is .Some(v) {
+                    w.key(k)
+                    dentry_json_clone(mut w, doc, v)
+                }
+                i = i + 1u64
+            }
+            w.end_obj()
+        }
+    }
+}
+
+priv fn dentry_config_set_farm(path: str, on: bool) -> () needs { std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    let doc_opt: Option<JsonDoc> = if exists {
+        let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { fail dentry_err(.Permanent, "invalid Baku configuration: cannot read ${path}", path, "check the configuration file permissions") } }
+        let doc = try { json_parse_strict(raw.view_of(), 64u64, true)? } catch { CodecError { message } => { fail dentry_err(.Permanent, "invalid Baku configuration: ${message}", path, "repair config.json") } }
+        .Some(doc)
+    } else {
+        .None
+    }
+    let w = JsonWriter.new()
+    w.begin_obj()
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        let n = doc.obj_len(root)
+        let i: u64 = 0u64
+        while i < n {
+            if doc.obj_key_at(root, i) is .Some(k) && doc.obj_val_at(root, i) is .Some(v) {
+                if k != "farm" {
+                    w.key(k)
+                    dentry_json_clone(mut w, doc, v)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    w.field_bool("farm", on)
+    w.end_obj()
+    let text = w.finish()
+    let bytes = std.bytes.of_str(text)
+    try { std.sys.Fs.write_atomic(path, bytes.view_of())? } catch { std.sys.IoError { .. } => { fail dentry_err(.Io, "cannot write ${path}", path, "check the configuration directory permissions") } }
+}
+
+priv fn dentry_policy_load(base: str) -> DentryPolicy needs { FarmOs } fails { FarmError } {
+    let tp = try {
+        trust_policy_load(base)?
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = kind
+            fail dentry_err(.Permanent, message, where_at, fix)
+        }
+    }
+    DentryPolicy {
+        relay: tp.relay,
+        mdns: tp.mdns,
+        loopback: tp.loopback,
+        mixed: tp.mixed,
+        device: tp.device,
+        edit_projects: tp.edit_projects,
+        read_only: tp.read_only,
+        cache_budget_gb: tp.cache_budget_gb,
+        max_scene_bytes: tp.max_scene_bytes,
+    }
+}
+
+// ---------------- trust and paths ----------------
+
+priv fn dentry_close_lock(fd: i32) needs { FarmOs } {
+    let _ = fos_unlock_close(fd)
+}
+
+priv fn dentry_close_fd(fd: i32) needs { FarmOs } {
+    let _ = FarmOs.fd_close(fd)
+}
+
+priv fn dentry_acquire_broker_lock(path: str) -> i32 needs { FarmOs } fails { FarmError } {
+    let locked = try { fos_try_lock_file(path)? } catch { FosError { code, errno, msg } => { fail dentry_err(.Io, msg, "broker lock", "check the runtime directory permissions and lock file") } }
+    match locked {
+        .Some(fd) => fd,
+        .None => fail dentry_err(.Permanent, "broker already running", "broker lock", "wait for the running broker to stop"),
+    }
+}
+
+priv fn dentry_role_endpoints(tpaths: TrustPaths, role: Role) -> (str, bool, str, str, FarmPaths)
+    needs { FarmOs } fails { FarmError } {
+    let fp = FarmPaths.new(tpaths.runtime_root, tpaths.state_parent, tpaths.trust_base)
+    let dir = trust_role_dir(tpaths.trust_base, role)?
+    let primary = dir == tpaths.trust_base
+    let admin_path = if primary { fp.admin_path() } else { fp.role_admin_path(role.as_str()) }
+    let lock_path = if primary {
+        "${fp.farm_runtime}/broker.lock"
+    } else {
+        "${fp.farm_runtime}/${role.as_str()}-broker.lock"
+    }
+    (dir, primary, admin_path, lock_path, fp)
+}
+
+priv fn dentry_identity_guard(trust: TrustStore) -> i32 needs { FarmOs } fails { FarmError } {
+    let uid = FarmOs.geteuid()
+    let key = "baku-farm-${uid}-${hex_encode_32(trust_id(trust).raw)}"
+    let res = try { fos_abstract_guard(key)? } catch { FosError { code, .. } => { if code == -7i32 { return -1i32 } else { fail dentry_err(.Io, "farm identity guard failed", "identity guard", "check local socket support") } } }
+    match res {
+        .Some(fd) => fd,
+        .None => fail dentry_err(.Conflict, "farm identity already active", "identity guard", "stop the other broker holding this identity"),
+    }
+}
+
+priv fn dentry_capabilities(activate: bool) -> (Hash32, Hash32) needs { FarmOs, std.sys.Random } fails { FarmError } {
+    let a = try { rand_hash32()? } catch { CodecError { .. } => { fail dentry_err(.Other, "cannot generate admin capability", "capabilities", "retry the broker start") } }
+    let b = try { rand_hash32()? } catch { CodecError { .. } => { fail dentry_err(.Other, "cannot generate session capability", "capabilities", "retry the broker start") } }
+    if !activate {
+        return (Hash32 { raw: a }, Hash32 { raw: b })
+    }
+    let buf = Vec.filled(64u64, 0u8)
+    let ok = try { dentry_fd_read_exact(0i32, mut buf, -1i32)? } catch { FarmError { .. } => false }
+    if !ok {
+        fail dentry_err(.Invalid, "broker activation requires 64 capability bytes on stdin", "capabilities", "launch through the administration command")
+    }
+    let first: [u8; 32] = [0u8; 32]
+    let second: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        first[i] = buf[i]
+        second[i] = buf[32u64 + i]
+        i = i + 1u64
+    }
+    (Hash32 { raw: first }, Hash32 { raw: second })
+}
+
+priv fn dentry_respond_ready(activate: bool) -> () needs { FarmOs } fails { FarmError } {
+    if !activate {
+        return
+    }
+    let one: [u8; 1] = [1u8; 1]
+    dentry_fd_write_all(1i32, one)?
+}
+
+// ---------------- admin bridge to admin.blood ----------------
+
+pub fn dentry_run_admin(opts: DentryOpts) -> i32 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, FarmOs, ba_bridge.Bridge } fails { FarmError } {
+    let rest = match opts.mode {
+        .FarmAdmin(v) => v,
+        _ => Vec.new<str>(),
+    }
+    let env = AdminEnv {
+        runtime_root: opts.env.runtime_root.clone(),
+        state_dir: opts.env.state_dir.clone(),
+        trust_base: opts.env.config_dir.clone(),
+        config_file: opts.env.config_path.clone(),
+        exe: opts.env.exe.clone(),
+        home_keys: opts.farm_env.cloud_keys.clone(),
+    }
+    admin_run(rest, env)?
+}
+
+// ---------------- render child, remote-run child, frame verify ----------------
+
+priv fn dentry_run_render_child(opts: DentryOpts) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, FarmOs, ba_bridge.Bridge } fails { FarmError } {
+    let _ = opts
+    launch_serve_render_child()
+}
+
+pub fn dentry_run_remote_child(opts: DentryOpts) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, FarmOs, ba_bridge.Bridge } fails { FarmError } {
+    launch_serve_remote_child(opts.farm_env.clone())
+}
+
+pub fn dentry_run_farm_verify(opts: DentryOpts) -> i32 needs { std.sys.Stdio, std.sys.Fs, FarmOs, ba_bridge.Bridge } fails { FarmError } {
+    let _ = opts
+    let head = Vec.filled(8u64, 0u8)
+    let got = try { dentry_fd_read_exact(0i32, mut head, -1i32)? } catch { FarmError { .. } => false }
+    if !got {
+        return 1i32
+    }
+    let w = std.bytes.load_u32_be(head.view_of(), 0u64)
+    let h = std.bytes.load_u32_be(head.view_of(), 4u64)
+    if w == 0u32 || h == 0u32 {
+        return 1i32
+    }
+    let payload = Vec.new<u8>()
+    loop {
+        let chunk = Vec.filled(65536u64, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(0i32, mut chunk, -1i32, mut n)
+        if rc != 0i32 {
+            return 1i32
+        }
+        if n == 0u64 {
+            break
+        }
+        payload.push_bytes(chunk.view_of()[0u64..n])
+    }
+    if payload.len() == 0u64 {
+        return 1i32
+    }
+    let canonical = try {
+        img_canonical(payload.view_of(), w, h)?
+    } catch {
+        FarmError { message, .. } => {
+            dentry_fd_eprintln("ba-daemon: ${message}")
+            return 1i32
+        }
+    }
+    try {
+        std.sys.Stdio.write_out(canonical.view_of())?
+    } catch {
+        std.sys.IoError { .. } => { return 1i32 }
+    }
+    0i32
+}
+
+// ---------------- broker shared helpers ----------------
+
+pub struct DentryWorkerCtl {
+    pub paired: bool,
+    pub active: bool,
+    pub connected: bool,
+    pub resume_seq: u64,
+    pub join_seq: u64,
+    pub join_ticket: Option<str>,
+    pub join_done: u64,
+    pub join_ok: bool,
+    pub join_err: str,
+}
+
+pub struct DentryHomeServeCtx {
+    pub h: std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    pub server: HomeServer,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub struct DentryHomeSessionCtx {
+    pub h: std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    pub root: str,
+    pub listener: IpcListener,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub struct DentryWatchCtx {
+    pub hub: WatchHub,
+    pub watch_sock: str,
+    pub control_sock: str,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub struct DentryHomeAdminCtx {
+    pub listener: IpcListener,
+    pub h: std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    pub b: CBBroker,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub env: DentryEnv,
+    pub tpaths: TrustPaths,
+    pub fp: FarmPaths,
+    pub primary: bool,
+    pub admin_path: str,
+    pub home_addr: Vec<u8>,
+    pub loopback: bool,
+    pub relay: bool,
+}
+
+pub struct DentryWorkerAdminCtx {
+    pub listener: IpcListener,
+    pub w: std.sync.Shared<std.sync.Mutex<WorkerState>>,
+    pub hc: std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    pub b: CBBroker,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub env: DentryEnv,
+    pub tpaths: TrustPaths,
+    pub fp: FarmPaths,
+    pub primary: bool,
+    pub admin_path: str,
+    pub ctl: std.sync.Shared<std.sync.Mutex<DentryWorkerCtl>>,
+    pub device: Device,
+}
+
+pub struct DentryWorkerLoopCtx {
+    pub w: std.sync.Shared<std.sync.Mutex<WorkerState>>,
+    pub cache: std.sync.Shared<std.sync.Mutex<CasState>>,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub ctl: std.sync.Shared<std.sync.Mutex<DentryWorkerCtl>>,
+    pub env: DentryEnv,
+    pub device: Device,
+    pub exe: str,
+}
+
+
+priv fn dentry_consume_home_serve(move ctx: DentryHomeServeCtx) {
+    let DentryHomeServeCtx { h, server, stop } = move ctx
+    let _ = server
+    std.sync.Shared.release_mutex(move h)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn dentry_consume_home_session(move ctx: DentryHomeSessionCtx) {
+    let DentryHomeSessionCtx { h, root, listener, stop } = move ctx
+    let _ = root
+    let _ = listener
+    std.sync.Shared.release_mutex(move h)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn dentry_consume_watch(move ctx: DentryWatchCtx) {
+    let DentryWatchCtx { hub, watch_sock, control_sock, stop } = move ctx
+    let _ = hub
+    let _ = watch_sock
+    let _ = control_sock
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn dentry_consume_home_admin(move ctx: DentryHomeAdminCtx) {
+    let DentryHomeAdminCtx { listener, h, b, stop, env, tpaths, fp, primary, admin_path, home_addr, loopback, relay } = move ctx
+    let _ = listener
+    let _ = b
+    let _ = env
+    let _ = tpaths
+    let _ = fp
+    let _ = primary
+    let _ = admin_path
+    let _ = home_addr
+    let _ = loopback
+    let _ = relay
+    std.sync.Shared.release_mutex(move h)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn dentry_consume_worker_admin(move ctx: DentryWorkerAdminCtx) {
+    let DentryWorkerAdminCtx { listener, w, hc, b, stop, env, tpaths, fp, primary, admin_path, ctl, device } = move ctx
+    let _ = listener
+    let _ = b
+    let _ = env
+    let _ = tpaths
+    let _ = fp
+    let _ = primary
+    let _ = admin_path
+    let _ = device
+    std.sync.Shared.release_mutex(move w)
+    std.sync.Shared.release_mutex(move hc)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move ctl)
+}
+
+priv fn dentry_consume_cloud_forward(move ctx: DentryCloudForwardCtx) {
+    let DentryCloudForwardCtx { root, listener, cache, w, ctl, stop } = move ctx
+    let _ = root
+    let _ = listener
+    std.sync.Shared.release_mutex(move w)
+    std.sync.Shared.release_mutex(move ctl)
+    std.sync.Shared.release_mutex(move cache)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn dentry_consume_worker_loop(move ctx: DentryWorkerLoopCtx) {
+    let DentryWorkerLoopCtx { w, cache, stop, ctl, env, device, exe } = move ctx
+    let _ = env
+    let _ = device
+    let _ = exe
+    std.sync.Shared.release_mutex(move w)
+    std.sync.Shared.release_mutex(move cache)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move ctl)
+}
+
+priv fn dentry_consume_parent(move ctx: DentryParentCtx) {
+    let DentryParentCtx { stop } = move ctx
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn dentry_lp_text(s: str) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.put_le_str(s)
+    w.into_vec()
+}
+
+priv fn dentry_admin_reject(msg: str) -> (u8, Vec<u8>) {
+    (dentry_ADMIN_TAG_REJECTED, dentry_lp_text(msg))
+}
+
+priv fn dentry_admin_ok() -> (u8, Vec<u8>) {
+    (dentry_ADMIN_TAG_OK, Vec.new<u8>())
+}
+
+priv fn dentry_admin_write_reply(stream: view IpcStream, resp: IpcAdminResp) -> () needs { FarmOs } fails { FarmError } {
+    let hdr = Vec.with_capacity<u8>(14u64)
+    hdr.push_bytes(b"BFA1")
+    hdr.push(1u8)
+    hdr.push(resp.tag)
+    hdr.push_u32_le(resp.id)
+    hdr.push_u32_le(resp.body.len().to_u32())
+    dentry_fd_write_all(stream.fd, hdr.view_of())?
+    if resp.body.len() > 0u64 {
+        dentry_fd_write_all(stream.fd, resp.body.view_of())?
+    }
+}
+
+priv fn dentry_remove_endpoint(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+    let cap = "${path}.cap"
+    let _ = try { std.sys.Fs.remove(cap)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn dentry_admin_decode_payload(payload: [u8], ret: u64, at: u64, max: u64) -> str fails { FarmError } {
+    try {
+        let c = BinCur.new()
+        let s = c.get_le_str(payload, max)?
+        let _ = ret
+        let _ = at
+        s
+    } catch {
+        CodecError { message } => { fail dentry_err(.Protocol, "invalid admin request: ${message}", "admin socket", "send a valid packed admin request") }
+    }
+}
+
+priv fn dentry_generation_grant(root: str, session: str) -> Id16 needs { ba_bridge.Bridge } fails { FarmError } {
+    let w = BinWriter.new()
+    w.put_u8(4u8)
+    w.put_le_str(root)
+    w.put_le_str(session)
+    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_FARM_PATHS, w.into_vec().view_of())
+    if rc != 0i32 {
+        fail dentry_bridge_err("grant session generation")
+    }
+    let out = ba_bridge.take_out_bytes()
+    if out.len() < 16u64 {
+        fail dentry_err(.Protocol, "generation grant returned no bytes", "session generation", "check the bridge farm path helper")
+    }
+    let raw: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        raw[i] = out[i]
+        i = i + 1u64
+    }
+    Id16 { raw }
+}
+
+priv fn dentry_config_disable_if_idle(env: DentryEnv, self_role: Role) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+    let other = if self_role == .Home { Role.Worker } else { Role.Home }
+    let active = try {
+        let tpaths = trust_paths(env.runtime_root)?
+        let (dir, primary, _a, lock_path, _fp) = dentry_role_endpoints(tpaths, other)?
+        let is_live = false
+        if try { std.sys.Fs.exists(lock_path)? } catch { std.sys.IoError { .. } => false } {
+            let locked = try { fos_try_lock_file(lock_path)? } catch { FosError { .. } => .None }
+            if locked is .Some(fd) {
+                let _ = fos_unlock_close(fd)
+            } else {
+                is_live = true
+            }
+        }
+        if is_live {
+            true
+        } else {
+            let seen = try { trust_peek_role(dir)? } catch { FarmError { .. } => .None }
+            if seen is .Some(r) && r == other {
+                let opened = try { Option.Some(trust_open(dir, other, tpaths)?) } catch { FarmError { .. } => .None }
+                if opened is .Some(t) {
+                    let live = trust_is_active(t)
+                    trust_close(t)
+                    live
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    } catch {
+        FarmError { .. } => false
+    }
+    if !active {
+        let _ = try { dentry_config_set_farm(env.config_path, false)? } catch { FarmError { .. } => {} }
+    }
+}
+
+priv fn dentry_home_active(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>) -> bool {
+    h.with_mutex { st => trust_is_active(st.trust) || st.cloud.grants.len() > 0u64 }
+}
+
+priv fn dentry_home_admin_handle(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, env: DentryEnv, tpaths: TrustPaths, primary: bool, admin_path: str, home_addr: Vec<u8>, loopback_policy: bool, op: u8, payload: [u8]) -> (u8, Vec<u8>) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Process, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+    if op == dentry_ADMIN_OP_INVITE {
+        let parsed = try {
+            let c = BinCur.new()
+            let session = c.get_le_str(payload, 256u64)?
+            let lifetime = c.get_u64_le(payload)?
+            let loopback = c.get_bool(payload)?
+            c.finish(payload)?
+            (session, lifetime, loopback)
+        } catch {
+            CodecError { message } => { return dentry_admin_reject("invalid invitation request: ${message}") }
+        }
+        let (session, lifetime, loopback) = parsed
+        if !dentry_ok_session(session) {
+            return dentry_admin_reject("invalid session ID")
+        }
+        if loopback != loopback_policy {
+            return dentry_admin_reject("home broker loopback policy mismatch (broker loopback=${loopback_policy}, requested=${loopback})")
+        }
+        let addr = try { decode_endpoint_addr(home_addr.view_of())? } catch { CodecError { message } => { fail dentry_err(.Protocol, "invalid home endpoint address: ${message}", "home broker", "restart the home broker") } }
+        let generation = dentry_generation_grant(tpaths.runtime_root, session)?
+        let id_b = try { rand_id16()? } catch { CodecError { .. } => { return dentry_admin_reject("no cloud route available") } }
+        let nonce_b = try { rand_hash32()? } catch { CodecError { .. } => { return dentry_admin_reject("no cloud route available") } }
+        let id = Id16 { raw: id_b }
+        let nonce = Hash32 { raw: nonce_b }
+        let now_sec_i = fos_wall_secs()
+        let issued = if now_sec_i > 0i64 { now_sec_i.to_u64() } else { 0u64 }
+        let redeem_by = if lifetime == 0u64 { issued + 300u64 } else if lifetime < 300u64 { issued + lifetime } else { issued + 300u64 }
+        let expires = if lifetime == 0u64 { 0u64 } else { issued + lifetime }
+        let made = h.with_mutex { mut st =>
+            let ticket_res: Option<str> = try {
+                Option.Some(invite_encode_cloud(st.trust.seed, st.trust.id, id, nonce, st.names.scope, issued, redeem_by, expires, addr.clone())?)
+            } catch { FarmError { .. } => Option.None }
+            if ticket_res is .Some(ticket) {
+                let _g = bcloud_pool_register_invite(mut st.cloud, id, session.clone(), generation.clone(), issued, lifetime, fos_now_ms())
+                Option.Some((hex_encode_16(id.raw), ticket))
+            } else {
+                Option.None
+            }
+        }
+        match made {
+            .Some(pair) => {
+                let (id, token) = pair
+                let _ = try { dentry_config_set_farm(env.config_path, true)? } catch { FarmError { .. } => {} }
+                let w = BinWriter.new()
+                w.put_le_str(id)
+                w.put_le_str(token)
+                (dentry_ADMIN_TAG_INVITATION, w.into_vec())
+            },
+            .None => dentry_admin_reject("no cloud route available"),
+        }
+    } else if op == dentry_ADMIN_OP_INSPECT {
+        let id_hex = try { dentry_admin_decode_payload(payload, 0u64, 0u64, 256u64)? } catch { FarmError { message, .. } => { return dentry_admin_reject(message) } }
+        if id_hex.len() != 32u64 || !dentry_lower_hex(id_hex) {
+            return dentry_admin_reject("invalid invitation ID")
+        }
+        let raw16 = try { hex_decode_16(id_hex)? } catch { CodecError { .. } => { return dentry_admin_reject("invalid invitation ID") } }
+        let target = Id16 { raw: raw16 }
+        let state = h.with_mutex { st =>
+            let out = "gone".clone()
+            for g in st.cloud.grants {
+                if id16_eq(g.id, target) {
+                    if g.reject_reason.len() > 0u64 {
+                        out = "gone".clone()
+                    } else if !g.registered {
+                        out = "pending".clone()
+                    } else {
+                        out = "idle".clone()
+                        if g.peer is .Some(ph) {
+                            for p in st.peers {
+                                if hash32_eq(p.id, ph) {
+                                    if p.state is .Rendering {
+                                        out = "busy".clone()
+                                    } else if p.state is .Reconnecting || p.state is .Unavailable {
+                                        out = "reconnecting".clone()
+                                    } else {
+                                        out = "idle".clone()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        }
+        (dentry_ADMIN_TAG_STATE, dentry_lp_text(state))
+    } else if op == dentry_ADMIN_OP_HEALTH {
+        let parsed = try {
+            let c = BinCur.new()
+            let id_hex = c.get_le_str(payload, 256u64)?
+            let status = c.get_le_str(payload, 128u64)?
+            c.finish(payload)?
+            (id_hex, status)
+        } catch {
+            CodecError { message } => { return dentry_admin_reject("invalid health request: ${message}") }
+        }
+        let (id_hex, status) = parsed
+        if id_hex.len() != 32u64 || !dentry_lower_hex(id_hex) {
+            return dentry_admin_reject("invalid invitation ID")
+        }
+        if HealthStatus.parse(status) is .None {
+            return dentry_admin_reject("invalid health status '${status}'")
+        }
+        let raw16 = try { hex_decode_16(id_hex)? } catch { CodecError { .. } => { return dentry_admin_reject("invalid invitation ID") } }
+        cb_report_health(mut b, h, Id16 { raw: raw16 }, status, fos_now_ms())?
+        dentry_admin_ok()
+    } else if op == dentry_ADMIN_OP_PERMIT {
+        let parsed = try {
+            let c = BinCur.new()
+            let session = c.get_le_str(payload, 256u64)?
+            let count = c.get_u32_le(payload)?.to_u64()
+            if count > MAX_PEERS {
+                fail CodecError { message: "too many invitation IDs" }
+            }
+            let ids = Vec.with_capacity<Id16>(count)
+            let i: u64 = 0u64
+            while i < count {
+                let raw = c.get_arr16(payload)?
+                ids.push(Id16 { raw })
+                i = i + 1u64
+            }
+            let skip_home = c.get_bool(payload)?
+            c.finish(payload)?
+            (session, ids, skip_home)
+        } catch {
+            CodecError { message } => { return dentry_admin_reject("invalid permit request: ${message}") }
+        }
+        let (session, ids, skip_home) = parsed
+        let _ = session
+        let resp = cb_acquire_permit(mut b, h, ids, skip_home, fos_now_ms())?
+        match resp {
+            .Some(opstr) => (dentry_ADMIN_TAG_PERMIT, dentry_lp_text(opstr)),
+            .None => dentry_admin_reject("missing document generation"),
+        }
+    } else if op == dentry_ADMIN_OP_HOST {
+        let parsed = try {
+            let c = BinCur.new()
+            let session = c.get_le_str(payload, 256u64)?
+            let worker_hex = c.get_le_str(payload, 128u64)?
+            c.finish(payload)?
+            (session, worker_hex)
+        } catch {
+            CodecError { message } => { return dentry_admin_reject("invalid host request: ${message}") }
+        }
+        let (session, worker_hex) = parsed
+        if !dentry_ok_session(session) {
+            return dentry_admin_reject("invalid session ID")
+        }
+        if worker_hex.len() != 64u64 || !dentry_lower_hex(worker_hex) {
+            return dentry_admin_reject("invalid worker ID")
+        }
+        let worker_raw = try { hex_decode_32(worker_hex)? } catch { CodecError { .. } => { return dentry_admin_reject("invalid worker ID") } }
+        let worker = Hash32 { raw: worker_raw }
+        let addr = try { decode_endpoint_addr(home_addr.view_of())? } catch { CodecError { message } => { fail dentry_err(.Protocol, "invalid home endpoint address: ${message}", "home broker", "restart the home broker") } }
+        let generation = dentry_generation_grant(tpaths.runtime_root, session)?
+        let ticket_opt = h.with_mutex { mut st =>
+            trust_host(mut st.trust, worker, generation, addr, Option.Some(session.clone()), 0u64)?
+        }
+        match ticket_opt {
+            .Some(t) => {
+                let text = invite_ticket_encode(t)
+                let _ = try { dentry_config_set_farm(env.config_path, true)? } catch { FarmError { .. } => {} }
+                let w = BinWriter.new()
+                w.put_le_str(hex_encode_32(t.home.id.raw))
+                w.put_le_str(hex_encode_16(t.id.raw))
+                w.put_u64_le(t.expires_at)
+                w.put_le_str(text)
+                (dentry_ADMIN_TAG_TICKET, w.into_vec())
+            },
+            .None => {
+                let _ = try { dentry_config_set_farm(env.config_path, true)? } catch { FarmError { .. } => {} }
+                dentry_admin_ok()
+            },
+        }
+    } else if op == dentry_ADMIN_OP_UNHOST {
+        let parsed = try {
+            let c = BinCur.new()
+            let session = c.get_le_str(payload, 256u64)?
+            let worker_hex = c.get_le_str(payload, 128u64)?
+            c.finish(payload)?
+            (session, worker_hex)
+        } catch {
+            CodecError { message } => { return dentry_admin_reject("invalid unhost request: ${message}") }
+        }
+        let (session, worker_hex) = parsed
+        if !dentry_ok_session(session) {
+            return dentry_admin_reject("invalid session ID")
+        }
+        if worker_hex.len() != 64u64 || !dentry_lower_hex(worker_hex) {
+            return dentry_admin_reject("invalid worker ID")
+        }
+        let worker_raw = try { hex_decode_32(worker_hex)? } catch { CodecError { .. } => { return dentry_admin_reject("invalid worker ID") } }
+        let worker = Hash32 { raw: worker_raw }
+        let removed = h.with_mutex { mut st =>
+            trust_unhost(mut st.trust, worker, session)?
+        }
+        if !removed {
+            return dentry_admin_reject("worker ${worker_hex} is not hosted for session '${session}'")
+        }
+        let active = dentry_home_active(h)
+        if !active {
+            dentry_config_disable_if_idle(env, .Home)
+            stop_set(stop)
+        }
+        dentry_admin_ok()
+    } else if op == dentry_ADMIN_OP_REVOKE {
+        let id_text = try { dentry_admin_decode_payload(payload, 0u64, 0u64, 256u64)? } catch { FarmError { message, .. } => { return dentry_admin_reject(message) } }
+        let (removed_trust, removed_cloud) = h.with_mutex { mut st =>
+            let ok = trust_revoke_text(mut st.trust, id_text)?
+            let kept_grants = Vec.new<BCloudGrant>()
+            let removed_cloud_i = false
+            for g in st.cloud.grants {
+                let is_match = false
+                if id_text.len() == 32u64 && dentry_lower_hex(id_text) {
+                    let raw16 = try { hex_decode_16(id_text)? } catch { CodecError { .. } => [0u8; 16] }
+                    if id16_eq(g.id, Id16 { raw: raw16 }) {
+                        is_match = true
+                    }
+                } else if id_text.len() == 64u64 && dentry_lower_hex(id_text) {
+                    let raw32 = try { hex_decode_32(id_text)? } catch { CodecError { .. } => [0u8; 32] }
+                    if g.peer is .Some(ph) && hash32_eq(ph, Hash32 { raw: raw32 }) {
+                        is_match = true
+                    }
+                }
+                if is_match {
+                    removed_cloud_i = true
+                } else {
+                    kept_grants.push(g.clone())
+                }
+            }
+            st.cloud.grants = kept_grants
+            (ok, removed_cloud_i)
+        }
+        if !removed_trust && !removed_cloud {
+            return dentry_admin_reject("unknown worker or invitation '${id_text}'")
+        }
+        let active = dentry_home_active(h)
+        if !active {
+            dentry_config_disable_if_idle(env, .Home)
+            dentry_remove_endpoint(admin_path)
+            stop_set(stop)
+        }
+        dentry_admin_ok()
+    } else {
+        dentry_admin_reject("request requires a farm worker broker, not a home broker")
+    }
+}
+// Worker admin request handler.
+priv fn dentry_worker_admin_handle(mut b: CBBroker, w: view std.sync.Shared<std.sync.Mutex<WorkerState>>, hc: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, env: DentryEnv, tpaths: TrustPaths, primary: bool, admin_path: str, ctl: view std.sync.Shared<std.sync.Mutex<DentryWorkerCtl>>, op: u8, payload: [u8]) -> (u8, Vec<u8>) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Process, FarmTransport, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+    let _ = b
+    let _ = hc
+    if op == dentry_ADMIN_OP_WHO {
+        let (id_hex, paired) = w.with_mutex { st => (hex_encode_32(trust_id(st.trust).raw), trust_is_paired(st.trust)) }
+        let out = BinWriter.new()
+        out.put_le_str(id_hex)
+        out.put_bool(paired)
+        (dentry_ADMIN_TAG_WHO, out.into_vec())
+    } else if op == dentry_ADMIN_OP_RESUME {
+        let paired = w.with_mutex { st => trust_is_paired(st.trust) }
+        if !paired {
+            return dentry_admin_reject("worker is not paired with a home; run 'ba worker join' with an invitation ticket")
+        }
+        ctl.with_mutex { mut c =>
+            c.active = true
+            c.resume_seq = c.resume_seq + 1u64
+        }
+        dentry_admin_ok()
+    } else if op == dentry_ADMIN_OP_JOIN {
+        let ticket = try { dentry_admin_decode_payload(payload, 0u64, 0u64, 16384u64)? } catch { FarmError { message, .. } => { return dentry_admin_reject(message) } }
+        if !std.text.starts_with(ticket, invite_KIND) {
+            return dentry_admin_reject("invalid invitation ticket: expected a '${invite_KIND}' ticket")
+        }
+        let paired = w.with_mutex { st => trust_is_paired(st.trust) }
+        let busy = ctl.with_mutex { c => c.connected }
+        if paired && busy {
+            return dentry_admin_reject("worker is already paired and connected to a home; revoke it before joining another")
+        }
+        let seq: u64 = 0u64
+        ctl.with_mutex { mut c =>
+            c.join_seq = c.join_seq + 1u64
+            seq = c.join_seq
+            c.join_ticket = Option.Some(ticket.clone())
+            c.join_err = "".clone()
+        }
+        let done = false
+        let ok = false
+        let err_text = "".clone()
+        let deadline = fos_now_ms() + 60000u64
+        while fos_now_ms() < deadline {
+            ctl.with_mutex { c =>
+                if c.join_done >= seq {
+                    done = true
+                    ok = c.join_ok
+                    err_text = c.join_err.clone()
+                }
+            }
+            if done {
+                break
+            }
+            fos_sleep_ms(20u64)
+        }
+        if !done {
+            return dentry_admin_reject("pairing failed")
+        }
+        if ok {
+            let _ = try { dentry_config_set_farm(env.config_path, true)? } catch { FarmError { .. } => {} }
+            dentry_admin_ok()
+        } else {
+            let needle = ticket.trim()
+            let msg = if needle.len() > 0u64 { std.text.replace(err_text, needle, "<redacted>") } else { err_text }
+            dentry_admin_reject(msg)
+        }
+    } else if op == dentry_ADMIN_OP_CLOUD_PROVIDERS {
+        let pinned = w.with_mutex { st => (trust_is_paired(st.trust), st.ep, st.home_addr.clone()) }
+        let paired = pinned.0
+        let ep = pinned.1
+        let home_opt = pinned.2
+        if !paired {
+            return dentry_admin_reject("this machine is not paired with a Home broker; run `ba worker join` first")
+        }
+        let .Some(home_addr) = home_opt else {
+            return dentry_admin_reject("paired Home endpoint address is unavailable")
+        }
+        let cat = try { cb_list_providers(ep, home_addr)? } catch { FarmError { message, .. } => { return dentry_admin_reject(message) } }
+        (dentry_ADMIN_TAG_CLOUD_PROVIDERS, admin_catalog_encode(cat))
+    } else if op == dentry_ADMIN_OP_CLOUD_FORWARD_PREPARE {
+        let paired = w.with_mutex { st => trust_is_paired(st.trust) }
+        if !paired {
+            return dentry_admin_reject("this machine is not paired with a Home broker; run `ba worker join` first")
+        }
+        let sel = try { admin_sel_decode(payload)? } catch { FarmError { message, .. } => { return dentry_admin_reject(message) } }
+        let permit = ipc_cloud_forward_prepare(env.runtime_root.clone(), sel)?
+        (dentry_ADMIN_TAG_PERMIT, dentry_lp_text(permit))
+    } else if op == dentry_ADMIN_OP_REVOKE {
+        let id_text = try { dentry_admin_decode_payload(payload, 0u64, 0u64, 256u64)? } catch { FarmError { message, .. } => { return dentry_admin_reject(message) } }
+        if id_text.len() != 64u64 || !dentry_lower_hex(id_text) {
+            return dentry_admin_reject("unknown home '${id_text}'")
+        }
+        let raw = try { hex_decode_32(id_text)? } catch { CodecError { .. } => { return dentry_admin_reject("unknown home '${id_text}'") } }
+        let target = Hash32 { raw }
+        let removed = w.with_mutex { mut st =>
+            let before_bytes = st.trust.state_bytes.clone()
+            let before_revoked = st.revoked
+            worker_revoke(mut st, target)?
+            st.revoked || !bytes_eq(before_bytes.view_of(), st.trust.state_bytes.view_of()) || (!before_revoked && st.revoked)
+        }
+        if !removed {
+            return dentry_admin_reject("unknown home '${id_text}'")
+        }
+        dentry_config_disable_if_idle(env, .Worker)
+        dentry_remove_endpoint(admin_path)
+        stop_set(stop)
+        dentry_admin_ok()
+    } else {
+        dentry_admin_reject("request requires a farm home broker, not a worker broker")
+    }
+}
+
+priv fn dentry_admin_serve_home(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, env: DentryEnv, tpaths: TrustPaths, primary: bool, admin_path: str, home_addr: Vec<u8>, loopback_policy: bool, relay_policy: bool, stream: IpcStream) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Process, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+    let _ = relay_policy
+    let req_opt: Option<IpcAdminReq> = try { Option.Some(ipc_admin_read_request(stream, 10000i32)?) } catch { FarmError { .. } => Option.None }
+    let .Some(req) = req_opt else {
+        ipc_close(stream)
+        return
+    }
+    let op = ipc_admin_op_code(req.op)
+    let (tag, body) = try {
+        dentry_home_admin_handle(mut b, h, stop, env, tpaths, primary, admin_path, home_addr, loopback_policy, op, req.body.view_of())?
+    } catch {
+        FarmError { message, .. } => dentry_admin_reject(message)
+    }
+    let resp = IpcAdminResp { id: req.id, tag: tag, body: body }
+    let _ = try { dentry_admin_write_reply(stream, resp)? } catch { FarmError { .. } => {} }
+    ipc_close(stream)
+}
+
+priv fn dentry_admin_serve_worker(mut b: CBBroker, w: view std.sync.Shared<std.sync.Mutex<WorkerState>>, hc: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, env: DentryEnv, tpaths: TrustPaths, primary: bool, admin_path: str, ctl: view std.sync.Shared<std.sync.Mutex<DentryWorkerCtl>>, device: Device, stream: IpcStream) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Process, FarmTransport, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+    let _ = device
+    let req_opt: Option<IpcAdminReq> = try { Option.Some(ipc_admin_read_request(stream, 10000i32)?) } catch { FarmError { .. } => Option.None }
+    let .Some(req) = req_opt else {
+        ipc_close(stream)
+        return
+    }
+    let op = ipc_admin_op_code(req.op)
+    let (tag, body) = try {
+        dentry_worker_admin_handle(mut b, w, hc, stop, env, tpaths, primary, admin_path, ctl, op, req.body.view_of())?
+    } catch {
+        FarmError { message, .. } => dentry_admin_reject(message)
+    }
+    let resp = IpcAdminResp { id: req.id, tag: tag, body: body }
+    let _ = try { dentry_admin_write_reply(stream, resp)? } catch { FarmError { .. } => {} }
+    ipc_close(stream)
+}
+// ---------------- spawned thread entries (shareable services only) ----------------
+
+priv fn dentry_home_serve_entry(move ctx: DentryHomeServeCtx) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Threads, FarmTransport, ba_bridge.Bridge, tls.Tls } {
+    let DentryHomeServeCtx { h, server, stop } = move ctx
+    defer std.sync.Shared.release_mutex(move h)
+    defer std.sync.Shared.release_atomic(move stop)
+    let _ = try { home_serve(h, mut server, stop)? } catch { FarmError { .. } => {} }
+    let _ = try { home_shutdown(mut server)? } catch { FarmError { .. } => {} }
+}
+
+priv fn dentry_home_session_entry(move ctx: DentryHomeSessionCtx) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, FarmTransport, ba_bridge.Bridge, tls.Tls } {
+    let DentryHomeSessionCtx { h, root, listener, stop } = move ctx
+    defer std.sync.Shared.release_mutex(move h)
+    defer std.sync.Shared.release_atomic(move stop)
+    let _ = try { ipc_server_session(h, root, listener, stop)? } catch { FarmError { .. } => {} }
+    ipc_listener_drop(listener)
+}
+
+priv fn dentry_watch_entry(move ctx: DentryWatchCtx) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+    let DentryWatchCtx { hub, watch_sock, control_sock, stop } = move ctx
+    defer std.sync.Shared.release_atomic(move stop)
+    let _ = try { watch_listen(mut hub, watch_sock, control_sock, stop)? } catch { FarmError { .. } => {} }
+}
+
+priv fn dentry_home_admin_entry(move ctx: DentryHomeAdminCtx) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Process, ba_bridge.Bridge, tls.Tls } {
+    let DentryHomeAdminCtx { listener, h, b, stop, env, tpaths, fp, primary, admin_path, home_addr, loopback, relay } = move ctx
+    defer std.sync.Shared.release_mutex(move h)
+    defer std.sync.Shared.release_atomic(move stop)
+    let _ = fp
+    let grace_deadline = fos_now_ms() + 30000u64
+    let running = true
+    while running && !stop_is_set(stop) {
+        let accepted: Option<IpcStream> = try { Option.Some(ipc_accept(listener, 200i32)?) } catch { FarmError { .. } => Option.None }
+        if accepted is .Some(stream) {
+            let _ = try { dentry_admin_serve_home(mut b, h, stop, env, tpaths, primary, admin_path, home_addr, loopback, relay, stream)? } catch { FarmError { .. } => {} }
+        } else {
+            cb_expire_invites(mut b, h, fos_now_ms())
+            if !dentry_home_active(h) && fos_now_ms() >= grace_deadline {
+                stop_set(stop)
+            }
+        }
+        if stop_is_set(stop) {
+            running = false
+        }
+    }
+    ipc_listener_drop(listener)
+}
+
+priv fn dentry_worker_admin_entry(move ctx: DentryWorkerAdminCtx) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Process, FarmTransport, ba_bridge.Bridge, tls.Tls } {
+    let DentryWorkerAdminCtx { listener, w, hc, b, stop, env, tpaths, fp, primary, admin_path, ctl, device } = move ctx
+    defer std.sync.Shared.release_mutex(move w)
+    defer std.sync.Shared.release_mutex(move hc)
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_mutex(move ctl)
+    let _ = fp
+    let running = true
+    while running && !stop_is_set(stop) {
+        let accepted: Option<IpcStream> = try { Option.Some(ipc_accept(listener, 200i32)?) } catch { FarmError { .. } => Option.None }
+        if accepted is .Some(stream) {
+            let _ = try { dentry_admin_serve_worker(mut b, w, hc, stop, env, tpaths, primary, admin_path, ctl, device, stream)? } catch { FarmError { .. } => {} }
+        } else {
+            cb_expire_invites(mut b, hc, fos_now_ms())
+        }
+        if stop_is_set(stop) {
+            running = false
+        }
+    }
+    ipc_listener_drop(listener)
+}
+
+priv fn dentry_make_renderer(env: DentryEnv, device: Device, exe: str) -> WorkerRenderer needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+    let cfg = LaunchCfg {
+        gpu_slots: 1u32,
+        mixed: false,
+        runtime_root: env.runtime_root.clone(),
+        state_dir: "${env.state_dir}/farm",
+        config_path: env.config_path.clone(),
+    }
+    let pool = launch_pool_new(exe, "${env.state_dir}/farm", cfg, device)?
+    WorkerRenderer { launcher: pool }
+}
+
+priv fn dentry_worker_loop_entry(move ctx: DentryWorkerLoopCtx) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, FarmTransport, ba_bridge.Bridge, tls.Tls } {
+    let DentryWorkerLoopCtx { w, cache, stop, ctl, env, device, exe } = move ctx
+    defer std.sync.Shared.release_mutex(move w)
+    defer std.sync.Shared.release_mutex(move cache)
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_mutex(move ctl)
+    let renderer_opt: Option<WorkerRenderer> = try { Option.Some(dentry_make_renderer(env, device, exe)?) } catch { FarmError { .. } => Option.None }
+    let resume_seen: u64 = 0u64
+    let next_retry = fos_now_ms()
+    let backoff: u64 = 250u64
+    let running = true
+    while running && !stop_is_set(stop) {
+        let join_ticket: Option<str> = Option.None
+        let is_join = false
+        let join_seq: u64 = 0u64
+        let do_connect = false
+        ctl.with_mutex { mut c =>
+            if c.join_seq > c.join_done && c.join_ticket is .Some(t) {
+                join_ticket = Option.Some(t.clone())
+                c.join_ticket = Option.None
+                is_join = true
+                join_seq = c.join_seq
+                do_connect = true
+            } else if c.active && c.resume_seq > resume_seen {
+                resume_seen = c.resume_seq
+                do_connect = true
+            } else if c.active && c.paired && !c.connected && fos_now_ms() >= next_retry {
+                do_connect = true
+            }
+        }
+        if !do_connect {
+            fos_sleep_ms(50u64)
+            if stop_is_set(stop) {
+                running = false
+            }
+            continue
+        }
+        let paired_now = w.with_mutex { st => trust_is_paired(st.trust) }
+        if !is_join && !paired_now {
+            fos_sleep_ms(50u64)
+            continue
+        }
+        let session_opt: Option<WorkerSession> = Option.None
+        let connect_err = try {
+            let session = w.with_mutex { mut st => worker_connect(mut st, join_ticket, stop)? }
+            session_opt = Option.Some(session)
+            ""
+        } catch {
+            FarmError { message, .. } => message,
+        }
+        if connect_err.len() > 0u64 {
+            if is_join {
+                ctl.with_mutex { mut c =>
+                    c.join_done = join_seq
+                    c.join_ok = false
+                    c.join_err = connect_err.clone()
+                    c.join_ticket = Option.None
+                }
+            } else {
+                ctl.with_mutex { mut c => c.connected = false }
+            }
+            next_retry = fos_now_ms() + backoff
+            backoff = if backoff < 5000u64 { backoff * 2u64 } else { 5000u64 }
+            fos_sleep_ms(50u64)
+            continue
+        }
+        if is_join {
+            ctl.with_mutex { mut c =>
+                c.join_done = join_seq
+                c.join_ok = true
+                c.join_err = "".clone()
+                c.paired = true
+                c.active = true
+                c.connected = true
+            }
+        } else {
+            ctl.with_mutex { mut c =>
+                c.paired = true
+                c.connected = true
+            }
+        }
+        backoff = 250u64
+        let session = match session_opt {
+            .Some(s) => s,
+            .None => { fos_sleep_ms(50u64); continue },
+        }
+        let w_clone = w.with_mutex { st => st.clone() }
+        if renderer_opt is .Some(renderer) {
+            let _ = try { worker_serve(mut w_clone, cache, session, renderer, stop)? } catch { FarmError { .. } => {} }
+            let revoked = worker_is_revoked(w_clone)
+            w.with_mutex { mut st =>
+                st.trust.state_bytes = w_clone.trust.state_bytes.clone()
+                st.revoked = w_clone.revoked
+                st.connected = w_clone.connected
+                st.state = w_clone.state.clone()
+                st.reason = w_clone.reason.clone()
+                st.home_addr = w_clone.home_addr.clone()
+                st.ep = w_clone.ep
+            }
+            ctl.with_mutex { mut c => c.connected = false }
+            if revoked {
+                dentry_config_disable_if_idle(env, .Worker)
+                stop_set(stop)
+                running = false
+            } else if stop_is_set(stop) {
+                running = false
+            }
+        } else {
+            ctl.with_mutex { mut c => c.connected = false }
+        }
+        next_retry = fos_now_ms() + 250u64
+        fos_sleep_ms(50u64)
+    }
+}
+// ---------------- upgrade and broker setup helpers ----------------
+
+priv fn dentry_is_windows() -> bool {
+    match std.os.target() {
+        .Windows => true,
+        _ => false,
+    }
+}
+
+priv fn dentry_restart_to(target: str, mode_flag: str, flags: Vec<str>) -> i32 needs { FarmOs } fails { FarmError } {
+    if dentry_is_windows() {
+        return EXIT_REPLACE
+    }
+    let argv = Vec.new<str>()
+    argv.push(target.clone())
+    argv.push(mode_flag.clone())
+    argv.push("--resume".clone())
+    for f in flags {
+        argv.push(f.clone())
+    }
+    try { fos_exec_replace(argv)? } catch { FosError { msg, .. } => { fail dentry_err(.Io, "cannot replace broker: ${msg}", "broker upgrade", "check the replacement executable permissions") } }
+    EXIT_REPLACE
+}
+
+priv fn dentry_upgrade_check() -> Option<str> needs { ba_bridge.Bridge } {
+    let w = BinWriter.new()
+    w.put_u8(5u8)
+    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SERVICE_OP, w.into_vec().view_of()) != 0i32 {
+        return .None
+    }
+    let out = ba_bridge.take_out_bytes()
+    if out.len() < 2u64 || out[0] != 1u8 {
+        return .None
+    }
+    let path: Option<str> = try {
+        let c = BinCur.new()
+        let s = c.get_le_str(out.view_of()[1u64..out.len()], 65536u64)?
+        Option.Some(s)
+    } catch {
+        CodecError { .. } => Option.None
+    }
+    match path {
+        .Some(s) => Option.Some(s),
+        .None => Option.None,
+    }
+}
+
+priv fn dentry_upgrade_publish(root: str, draining: bool) needs { ba_bridge.Bridge } {
+    let w = BinWriter.new()
+    w.put_u8(7u8)
+    w.put_le_str(root)
+    w.put_bool(draining)
+    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_SERVICE_OP, w.into_vec().view_of())
+}
+
+priv fn dentry_merge_policy(base: DentryPolicy, flags: DentryPolicy) -> DentryPolicy {
+    let out = DentryPolicy {
+        relay: base.relay,
+        mdns: base.mdns,
+        loopback: base.loopback,
+        mixed: base.mixed,
+        device: base.device.clone(),
+        edit_projects: base.edit_projects.clone(),
+        read_only: base.read_only || flags.read_only,
+        cache_budget_gb: base.cache_budget_gb,
+        max_scene_bytes: base.max_scene_bytes,
+    }
+    if flags.device is .Some(d) {
+        out.device = Option.Some(d.clone())
+    }
+    if flags.edit_projects.len() > 0u64 {
+        out.edit_projects = flags.edit_projects.clone()
+    }
+    out
+}
+
+priv fn dentry_policy_network_ok(policy: DentryPolicy) -> () fails { FarmError } {
+    if policy.loopback && (policy.relay || policy.mdns) {
+        fail dentry_err(.Permanent, "invalid farm policy: loopback cannot be combined with relay or mdns", "farm-policy.json", "set exactly one of loopback or relay")
+    }
+}
+
+priv fn dentry_make_bind(policy: DentryPolicy) -> BindConfig {
+    let alpns = Vec.new<str>()
+    alpns.push(ALPN_RENDER_V1.clone())
+    alpns.push(ALPN_RENDER_SWARM.clone())
+    alpns.push(ALPN_RENDER_BSG1.clone())
+    alpns.push(ALPN_CAS.clone())
+    alpns.push(ALPN_SEED.clone())
+    alpns.push(ALPN_CLOUD_BROKER.clone())
+    BindConfig {
+        relay: policy.relay,
+        mdns: policy.mdns,
+        loopback: policy.loopback,
+        relay_only: false,
+        relay_url: "",
+        port: 0u16,
+        alpns,
+        seed: Option.None,
+    }
+}
+
+priv fn dentry_home_cohorts(policy: DentryPolicy) -> Vec<Cohort> needs { ba_bridge.Bridge } fails { FarmError } {
+    let cohorts = Vec.new<Cohort>()
+    let mixed = match policy.mixed {
+        .Some(v) => v,
+        .None => false,
+    }
+    let cpu = gpu_cohort(.Cpu, false)?
+    let cpu_c = Cohort { abi: cpu.abi, profile: cpu.profile, device: cpu.device }
+    if !Cohort.valid(cpu_c) {
+        fail dentry_err(.Unavailable, "home CPU cohort is unavailable", "home cohorts", "check the bridge GPU cohort probe")
+    }
+    cohorts.push(cpu_c)
+    let req_raw = match policy.device {
+        .Some(d) => d,
+        .None => "AUTO".clone(),
+    }
+    let req = std.text.ascii_upper_str(req_raw)
+    if req == "CPU" {
+        return cohorts
+    }
+    if req == "AUTO" || req == "GPU" {
+        let devices = try { gpu_probe_devices()? } catch { FarmError { .. } => Vec.new<Device>() }
+        for d in devices {
+            if !(d is .Cpu) {
+                let g = try { gpu_cohort(d, mixed)? } catch { FarmError { .. } => continue }
+                let c = Cohort { abi: g.abi, profile: g.profile, device: g.device }
+                if Cohort.valid(c) {
+                    cohorts.push(c)
+                }
+            }
+        }
+        return cohorts
+    }
+    let d = match Device.from_str(req) {
+        .Some(v) => v,
+        .None => fail dentry_err(.Permanent, "invalid farm device policy", "farm-policy.json", "use CPU, AUTO or a supported GPU device"),
+    }
+    let g = gpu_cohort(d, mixed)?
+    let c = Cohort { abi: g.abi, profile: g.profile, device: g.device }
+    if !Cohort.valid(c) {
+        fail dentry_err(.Unavailable, "farm device cohort is unavailable", "home cohorts", "check the bridge GPU cohort probe")
+    }
+    cohorts.push(c)
+    cohorts
+}
+
+priv fn dentry_worker_device(policy: DentryPolicy) -> Device needs { ba_bridge.Bridge } fails { FarmError } {
+    let req_raw = match policy.device {
+        .Some(d) => d,
+        .None => "CPU".clone(),
+    }
+    let req = std.text.ascii_upper_str(req_raw)
+    if req == "CPU" {
+        return .Cpu
+    }
+    if req == "AUTO" || req == "GPU" {
+        let devices = try { gpu_probe_devices()? } catch { FarmError { .. } => Vec.new<Device>() }
+        for d in devices {
+            if !(d is .Cpu) {
+                return d
+            }
+        }
+        return .Cpu
+    }
+    match Device.from_str(req) {
+        .Some(v) => v,
+        .None => fail dentry_err(.Permanent, "invalid farm device policy", "farm-policy.json", "use CPU, AUTO or a supported GPU device"),
+    }
+}
+
+priv fn dentry_read_home_port(path: str) -> u16 needs { std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return 0u16
+    }
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { fail dentry_err(.Permanent, "invalid home.port", path, "check the home.port file permissions") } }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    match parse_u16_strict(text.trim()) {
+        .Some(p) => p,
+        .None => fail dentry_err(.Permanent, "invalid home.port", path, "write an ASCII decimal UDP port"),
+    }
+}
+
+priv fn dentry_write_home_port(path: str, port: u16) needs { std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let text = u64_to_str(port.to_u64())
+    let bytes = std.bytes.of_str(text)
+    try { std.sys.Fs.write_atomic(path, bytes.view_of())? } catch { std.sys.IoError { .. } => { fail dentry_err(.Io, "cannot write home.port", path, "check the farm state directory permissions") } }
+}
+
+priv fn dentry_trust_open_checked(dir: str, role: Role, tpaths: TrustPaths) -> TrustStore needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FarmError } {
+    try {
+        trust_open(dir, role, tpaths)?
+    } catch {
+        FarmError { message, .. } => { fail dentry_err(.Permanent, "cannot open farm trust: ${message}", "farm trust", "check the trust directory, identity.key and workers.json") }
+    }
+}
+// ---------------- home broker ----------------
+
+priv fn dentry_wait_socket_caps(paths: Vec<str>) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = fos_now_ms() + 2000u64
+    let ready = false
+    while !ready && fos_now_ms() < deadline {
+        let all = true
+        for p in paths {
+            if !admin_path_exists("${p}.cap") {
+                all = false
+            }
+        }
+        if all {
+            ready = true
+        } else {
+            fos_sleep_ms(5u64)
+        }
+    }
+}
+
+pub struct DentryCloudForwardCtx {
+    pub root: str,
+    pub listener: IpcListener,
+    pub cache: std.sync.Shared<std.sync.Mutex<CasState>>,
+    pub w: std.sync.Shared<std.sync.Mutex<WorkerState>>,
+    pub ctl: std.sync.Shared<std.sync.Mutex<DentryWorkerCtl>>,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn dentry_cloud_forward_entry(move ctx: DentryCloudForwardCtx) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, FarmTransport, ba_bridge.Bridge } {
+    let DentryCloudForwardCtx { root, listener, cache, w, ctl, stop } = move ctx
+    defer std.sync.Shared.release_mutex(move w)
+    defer std.sync.Shared.release_mutex(move ctl)
+    defer std.sync.Shared.release_mutex(move cache)
+    defer std.sync.Shared.release_atomic(move stop)
+    let ready = false
+    while !ready && !stop_is_set(stop) {
+        let paired = ctl.with_mutex { c => c.paired }
+        let paired2 = w.with_mutex { st => trust_is_paired(st.trust) }
+        if paired || paired2 {
+            ready = true
+        } else {
+            fos_sleep_ms(50u64)
+        }
+    }
+    if !stop_is_set(stop) {
+        let w_copy = w.with_mutex { st => st.clone() }
+        let _ = try { ipc_server_cloud_forward(root, listener, cache, mut w_copy, stop)? } catch { FarmError { .. } => {} }
+    }
+    ipc_listener_drop(listener)
+}
+
+priv fn dentry_bind_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, bind: BindConfig, port: u16) -> (HomeServer, u16) needs { FarmTransport, FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let server = home_server_new(h, bind.clone())?
+    let first: Option<u16> = try {
+        Option.Some(home_listen(mut server, port)?)
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            if port != 0u16 {
+                Option.None
+            } else {
+                fail FarmError { kind, message, where_at, fix }
+            }
+        }
+    }
+    if first is .Some(actual) {
+        return (server, actual)
+    }
+    let server2 = home_server_new(h, bind)?
+    let actual2 = home_listen(mut server2, 0u16)?
+    (server2, actual2)
+}
+
+priv fn dentry_home_body(opts: DentryOpts, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> i32 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, FarmTransport, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+    let resume = dentry_mode_resume(opts.mode.clone())
+    let activate = dentry_mode_activate(opts.mode.clone())
+    let flags_copy = opts.flags.clone()
+    let env = opts.env.clone()
+    if !activate {
+        let pending = dentry_upgrade_check()
+        if pending is .Some(target) {
+            return dentry_restart_to(target, "--farm-home", flags_copy)?
+        }
+    }
+    let (admin_cap, session_cap) = dentry_capabilities(activate)?
+    let farm_enabled = dentry_config_farm(env.config_path)?
+    if !activate && !farm_enabled {
+        return 0i32
+    }
+    let tpaths = try { trust_paths(env.runtime_root)? } catch { FarmError { message, .. } => { fail dentry_err(.Permanent, "invalid farm configuration directory: ${message}", "farm paths", "check the runtime, state and config directories") } }
+    let (trust_dir, primary, admin_path, lock_path, fp) = try { dentry_role_endpoints(tpaths.clone(), .Home)? } catch { FarmError { message, .. } => { fail dentry_err(.Permanent, "invalid farm configuration directory: ${message}", "farm paths", "check the trust directory") } }
+    try { fos_ensure_private_dir(fp.farm_runtime)? } catch { FosError { code, errno, msg } => { fail dentry_err(.Io, msg, "prepare farm runtime", "check runtime directory permissions") } }
+    try { fos_ensure_private_dir(tpaths.farm_state_dir)? } catch { FosError { code, errno, msg } => { fail dentry_err(.Io, msg, "prepare farm state", "check state directory permissions") } }
+    let lock_fd = dentry_acquire_broker_lock(lock_path)?
+    defer dentry_close_lock(lock_fd)
+    let policy_base = dentry_policy_load(tpaths.trust_base)?
+    let flag_policy = dentry_parse_broker_flags(.Home, flags_copy.clone())?
+    let policy = dentry_merge_policy(policy_base, flag_policy)
+    dentry_policy_network_ok(policy)?
+    let trust0 = dentry_trust_open_checked(trust_dir, .Home, tpaths)?
+    if !activate && !trust_is_active(trust0) {
+        dentry_config_disable_if_idle(env, .Home)
+        dentry_fd_eprintln("ba-daemon: farm home trust has no active grants; stopping")
+        return EXIT_STOPPED
+    }
+    let trust = trust_with_names(mut trust0, tpaths)?
+    let paired_ids = Vec.new<Hash32>()
+    let tsum_opt: Option<TrustState> = try { Option.Some(trust_state_decode(trust.state_bytes.view_of())?) } catch { FarmError { .. } => Option.None }
+    if tsum_opt is .Some(tsum) {
+        for p in tsum.peers {
+            if p.paired || p.grants.len() > 0u64 {
+                paired_ids.push(p.id)
+            }
+        }
+    }
+    let guard_fd = dentry_identity_guard(trust)?
+    defer dentry_close_fd(guard_fd)
+    let cohorts = dentry_home_cohorts(policy)?
+    let names = trust_names_new(tpaths.farm_state_dir, tpaths.runtime_root, tpaths.trust_base, tpaths.config_file)
+    let runs_dir = "${tpaths.farm_state_dir}/runs"
+    try { std.sys.Fs.make_dir_all(runs_dir)? } catch { std.sys.IoError { .. } => { fail dentry_err(.Io, "cannot create farm runs directory", runs_dir, "check the farm state directory permissions") } }
+    let h = broker_new(trust, names, runs_dir, cohorts)?
+    defer broker_release(move h)
+    let mixed = match policy.mixed {
+        .Some(v) => v,
+        .None => false,
+    }
+    broker_set_mixed(h, mixed)
+    let bind = dentry_make_bind(policy)
+    let port_file = "${tpaths.farm_state_dir}/home.port"
+    let port = dentry_read_home_port(port_file)?
+    let (server, actual_port) = dentry_bind_home(h, bind, port)?
+    if actual_port != port {
+        dentry_write_home_port(port_file, actual_port)?
+    }
+    let home_addr = home_server_address(server)?
+    let session_listener = ipc_listen(fp.session_path(), session_cap)?
+    let admin_listener = ipc_listen(admin_path, admin_cap)?
+    let peers = WatchPeers { home: true, paired: paired_ids.clone(), resolved: Vec.new<(Hash32, Hash32)>() }
+    let hub0 = watch_service_new(env.runtime_root.clone(), peers)
+    let hub = try {
+        watch_with_edits(mut hub0, policy.edit_projects.clone(), policy.read_only)?
+    } catch {
+        FarmError { message, .. } => { fail dentry_err(.Permanent, "invalid farm edit project configuration: ${message}", "farm-policy.json", "fix edit_projects and read_only") }
+    }
+    let b0 = cb_service_new(h, CBBackend { state_dir: tpaths.farm_state_dir.clone(), catalog_path: "" })?
+    let b = cb_configure(mut b0, opts.farm_env.clone())?
+    let bag = ThreadBag.new()
+    defer ThreadBag.join_all(move bag)
+    let serve_ctx = DentryHomeServeCtx { h: broker_share(h), server, stop: stop_share(stop) }
+    let serve_ctx_thread = match std.sys.Thread.spawn(move serve_ctx, std.sys.Thread.Options { name: Option.Some("farm-home"), stack_bytes: Option.None }, dentry_home_serve_entry) {
+        .Ok(t) => t,
+        .Err(_e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move _e
+            let _ = error
+            dentry_consume_home_serve(move arg)
+            fail dentry_err(.Other, "cannot start farm thread", "threads", "check process thread limits")
+        }
+    }
+    bag.push(serve_ctx_thread)
+    let session_ctx = DentryHomeSessionCtx { h: broker_share(h), root: env.runtime_root.clone(), listener: session_listener, stop: stop_share(stop) }
+    let session_ctx_thread = match std.sys.Thread.spawn(move session_ctx, std.sys.Thread.Options { name: Option.Some("farm-session"), stack_bytes: Option.None }, dentry_home_session_entry) {
+        .Ok(t) => t,
+        .Err(_e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move _e
+            let _ = error
+            dentry_consume_home_session(move arg)
+            fail dentry_err(.Other, "cannot start farm thread", "threads", "check process thread limits")
+        }
+    }
+    bag.push(session_ctx_thread)
+    if primary {
+        let watch_ctx = DentryWatchCtx { hub, watch_sock: fp.watch_path(), control_sock: fp.control_path(), stop: stop_share(stop) }
+        let watch_ctx_thread = match std.sys.Thread.spawn(move watch_ctx, std.sys.Thread.Options { name: Option.Some("farm-watch"), stack_bytes: Option.None }, dentry_watch_entry) {
+        .Ok(t) => t,
+        .Err(_e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move _e
+            let _ = error
+            dentry_consume_watch(move arg)
+            fail dentry_err(.Other, "cannot start farm thread", "threads", "check process thread limits")
+        }
+    }
+    bag.push(watch_ctx_thread)
+    } else {
+        let _ = hub
+    }
+    let admin_ctx = DentryHomeAdminCtx {
+        listener: admin_listener,
+        h: broker_share(h),
+        b,
+        stop: stop_share(stop),
+        env: env.clone(),
+        tpaths: tpaths.clone(),
+        fp: fp.clone(),
+        primary,
+        admin_path: admin_path.clone(),
+        home_addr,
+        loopback: policy.loopback,
+        relay: policy.relay,
+    }
+    if primary {
+        let caps_to_wait = Vec.new<str>()
+        caps_to_wait.push(fp.watch_path())
+        caps_to_wait.push(fp.control_path())
+        dentry_wait_socket_caps(caps_to_wait)
+    }
+    let admin_ctx_thread = match std.sys.Thread.spawn(move admin_ctx, std.sys.Thread.Options { name: Option.Some("farm-admin"), stack_bytes: Option.None }, dentry_home_admin_entry) {
+        .Ok(t) => t,
+        .Err(_e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move _e
+            let _ = error
+            dentry_consume_home_admin(move arg)
+            fail dentry_err(.Other, "cannot start farm thread", "threads", "check process thread limits")
+        }
+    }
+    bag.push(admin_ctx_thread)
+    if primary {
+        dentry_upgrade_publish(env.runtime_root.clone(), false)
+    }
+    if primary {
+        dentry_upgrade_publish(env.runtime_root.clone(), false)
+    }
+    dentry_respond_ready(activate)?
+    let watcher = try {
+        std.sys.Signals.open([.Int, .Term, .Hup])?
+    } catch {
+        std.sys.IoError { .. } => { fail dentry_err(.Io, "cannot open signal watcher", "signals", "check process signal permissions") }
+    }
+    let pending_target: Option<str> = Option.None
+    let restart = false
+    let last_check: u64 = 0u64
+    while !stop_is_set(stop) {
+        let sig = try {
+            std.sys.Signals.wait(watcher, Option.Some(100000000u64))?
+        } catch {
+            std.sys.IoError { .. } => {
+                stop_set(stop)
+                Option.Some(std.sys.Signal.Term)
+            }
+        }
+        if sig is .Some(s) {
+            stop_set(stop)
+            break
+        }
+        let now = fos_now_ms()
+        if now >= last_check + 250u64 {
+            last_check = now
+            if pending_target is .None {
+                let chk = dentry_upgrade_check()
+                if chk is .Some(p) {
+                    pending_target = Option.Some(p)
+                    if primary {
+                        dentry_upgrade_publish(env.runtime_root.clone(), true)
+                    }
+                }
+            }
+            if pending_target is .Some(p) {
+                let _ = p
+                if broker_upgrade_ready(h) {
+                    restart = true
+                    stop_set(stop)
+                    break
+                }
+            }
+        }
+    }
+    let _ = try { std.sys.Signals.close(move watcher)? } catch { std.sys.IoError { .. } => {} }
+    stop_set(stop)
+    h.with_mutex { st => trust_close(st.trust) }
+    dentry_remove_endpoint(admin_path)
+    dentry_remove_endpoint(fp.session_path())
+    if primary {
+        dentry_remove_endpoint(fp.watch_path())
+        dentry_remove_endpoint(fp.control_path())
+    }
+    if restart && pending_target is .Some(target) {
+        return dentry_restart_to(target, "--farm-home", flags_copy)?
+    }
+    0i32
+}
+
+pub fn dentry_run_home(opts: DentryOpts, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> i32 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, FarmTransport, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+    let resume = dentry_mode_resume(opts.mode.clone())
+    let activate = dentry_mode_activate(opts.mode.clone())
+    try {
+        dentry_home_body(opts, stop)?
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let e = FarmError { kind, message, where_at, fix }
+            if !activate && resume && kind is .Permanent {
+                dentry_fd_eprintln("ba-daemon: ${dentry_diag(e)}")
+                EXIT_STOPPED
+            } else {
+                fail e
+            }
+        }
+    }
+}
+// ---------------- worker broker ----------------
+
+priv fn dentry_cache_config(farm_env: FarmEnv, policy: DentryPolicy) -> CasConfig fails { FarmError } {
+    let base = cas_config_default()
+    let override_gb: Option<u64> = match farm_env.get("BAKU_FARM_CACHE_GB") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            match parse_u64_strict(trimmed) {
+                .Some(v) => {
+                    if v < 1u64 || v > 2048u64 {
+                        fail dentry_err(.Invalid, "farm cache budget must be 1..=2048 GiB", "BAKU_FARM_CACHE_GB", "set a whole number of GiB in 1..=2048")
+                    }
+                    Option.Some(v)
+                },
+                .None => fail dentry_err(.Invalid, "invalid BAKU_FARM_CACHE_GB", "BAKU_FARM_CACHE_GB", "set a whole number of GiB in 1..=2048"),
+            }
+        },
+        .None => Option.None,
+    }
+    let gb_opt = match override_gb {
+        .Some(v) => Option.Some(v),
+        .None => policy.cache_budget_gb,
+    }
+    match gb_opt {
+        .Some(gb) => {
+            if gb < 1u64 || gb > 2048u64 {
+                fail dentry_err(.Permanent, "farm cache budget must be 1..=2048 GiB", "farm-policy.json", "set cache_budget_gb to 1..=2048")
+            }
+            CasConfig { budget_bytes: gb * 1073741824u64 }
+        },
+        .None => base,
+    }
+}
+
+priv fn dentry_worker_body(opts: DentryOpts, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> i32 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, FarmTransport, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+    let resume = dentry_mode_resume(opts.mode.clone())
+    let activate = dentry_mode_activate(opts.mode.clone())
+    let flags_copy = opts.flags.clone()
+    let env = opts.env.clone()
+    let farm_env = opts.farm_env.clone()
+    if !activate {
+        let pending = dentry_upgrade_check()
+        if pending is .Some(target) {
+            return dentry_restart_to(target, "--farm-worker", flags_copy)?
+        }
+    }
+    let (admin_cap, session_cap) = dentry_capabilities(activate)?
+    let farm_enabled = dentry_config_farm(env.config_path)?
+    if !activate && !farm_enabled {
+        return 0i32
+    }
+    let tpaths = try { trust_paths(env.runtime_root)? } catch { FarmError { message, .. } => { fail dentry_err(.Permanent, "invalid farm configuration directory: ${message}", "farm paths", "check the runtime, state and config directories") } }
+    let (trust_dir, primary, admin_path, lock_path, fp) = try { dentry_role_endpoints(tpaths.clone(), .Worker)? } catch { FarmError { message, .. } => { fail dentry_err(.Permanent, "invalid farm configuration directory: ${message}", "farm paths", "check the trust directory") } }
+    try { fos_ensure_private_dir(fp.farm_runtime)? } catch { FosError { code, errno, msg } => { fail dentry_err(.Io, msg, "prepare farm runtime", "check runtime directory permissions") } }
+    try { fos_ensure_private_dir(tpaths.farm_state_dir)? } catch { FosError { code, errno, msg } => { fail dentry_err(.Io, msg, "prepare farm state", "check state directory permissions") } }
+    let lock_fd = dentry_acquire_broker_lock(lock_path)?
+    defer dentry_close_lock(lock_fd)
+    let policy_base = dentry_policy_load(tpaths.trust_base)?
+    let flag_policy = dentry_parse_broker_flags(.Worker, flags_copy.clone())?
+    let policy = dentry_merge_policy(policy_base, flag_policy)
+    dentry_policy_network_ok(policy)?
+    let trust0 = dentry_trust_open_checked(trust_dir, .Worker, tpaths)?
+    if !activate && !trust_is_active(trust0) {
+        dentry_config_disable_if_idle(env, .Worker)
+        dentry_fd_eprintln("ba-daemon: farm worker trust has no paired home; stopping")
+        return EXIT_STOPPED
+    }
+    let paired_initial = trust_is_paired(trust0)
+    let trust = trust0
+    let paired_ids = Vec.new<Hash32>()
+    let tsum_opt: Option<TrustState> = try { Option.Some(trust_state_decode(trust.state_bytes.view_of())?) } catch { FarmError { .. } => Option.None }
+    if tsum_opt is .Some(tsum) {
+        for p in tsum.peers {
+            if p.paired || p.grants.len() > 0u64 {
+                paired_ids.push(p.id)
+            }
+        }
+    }
+    let guard_fd = dentry_identity_guard(trust)?
+    defer dentry_close_fd(guard_fd)
+    let device = dentry_worker_device(policy)?
+    let available = try { sand_available(device)? } catch { FarmError { .. } => false }
+    if !available {
+        fail dentry_err(.Unavailable, "worker device ${Device.to_str(device)} is unavailable on this host", "worker device", "install the matching Cycles device support or use --cpu")
+    }
+    let cache_cfg = dentry_cache_config(farm_env, policy)?
+    let cache_dir = "${tpaths.farm_state_dir}/cache"
+    let cache = cas_open(cache_dir, cache_cfg)?
+    defer cas_release(move cache)
+    let bind = dentry_make_bind(policy)
+    let trust_cloud = trust.clone()
+    let names = trust_names_new(tpaths.farm_state_dir, tpaths.runtime_root, tpaths.trust_base, tpaths.config_file)
+    let names_cloud = names.clone()
+    let wstate = worker_bind(trust, cache, tpaths.farm_state_dir.clone(), device, bind)?
+    let cohort_g = gpu_cohort(device, false)?
+    let worker_cohort = Cohort { abi: cohort_g.abi, profile: cohort_g.profile, device: cohort_g.device }
+    if !Cohort.valid(worker_cohort) {
+        fail dentry_err(.Unavailable, "worker cohort is unavailable", "worker device", "check the bridge GPU cohort probe")
+    }
+    let cohorts = Vec.new<Cohort>()
+    cohorts.push(worker_cohort)
+    let runs_dir = "${tpaths.farm_state_dir}/runs"
+    try { std.sys.Fs.make_dir_all(runs_dir)? } catch { std.sys.IoError { .. } => { fail dentry_err(.Io, "cannot create farm runs directory", runs_dir, "check the farm state directory permissions") } }
+    let hc = broker_new(trust_cloud, names_cloud, runs_dir, cohorts)?
+    defer broker_release(move hc)
+    let b0 = cb_service_new(hc, CBBackend { state_dir: tpaths.farm_state_dir.clone(), catalog_path: "" })?
+    let b = cb_configure(mut b0, farm_env.clone())?
+    let admin_listener = ipc_listen(admin_path, admin_cap)?
+    let cf_listener = ipc_listen(fp.cloud_forward_path(), session_cap)?
+    let ctl_init = DentryWorkerCtl {
+        paired: paired_initial,
+        active: !activate,
+        connected: false,
+        resume_seq: if !activate { 1u64 } else { 0u64 },
+        join_seq: 0u64,
+        join_ticket: Option.None,
+        join_done: 0u64,
+        join_ok: false,
+        join_err: "".clone(),
+    }
+    let ctl = std.sync.Shared.new_mutex(move ctl_init)
+    defer std.sync.Shared.release_mutex(move ctl)
+    let w_handle = std.sync.Shared.new_mutex(move wstate)
+    defer std.sync.Shared.release_mutex(move w_handle)
+    let peers = WatchPeers { home: false, paired: paired_ids.clone(), resolved: Vec.new<(Hash32, Hash32)>() }
+    let hub0 = watch_service_new(env.runtime_root.clone(), peers)
+    let hub = try {
+        watch_with_edits(mut hub0, policy.edit_projects.clone(), policy.read_only)?
+    } catch {
+        FarmError { message, .. } => { fail dentry_err(.Permanent, "invalid farm edit project configuration: ${message}", "farm-policy.json", "fix edit_projects and read_only") }
+    }
+    let bag = ThreadBag.new()
+    defer ThreadBag.join_all(move bag)
+    let cf_ctx = DentryCloudForwardCtx {
+        root: env.runtime_root.clone(),
+        listener: cf_listener,
+        cache: cas_share(cache),
+        w: std.sync.Shared.share(w_handle),
+        ctl: std.sync.Shared.share(ctl),
+        stop: stop_share(stop),
+    }
+    let cf_ctx_thread = match std.sys.Thread.spawn(move cf_ctx, std.sys.Thread.Options { name: Option.Some("farm-cloud-forward"), stack_bytes: Option.None }, dentry_cloud_forward_entry) {
+        .Ok(t) => t,
+        .Err(_e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move _e
+            let _ = error
+            dentry_consume_cloud_forward(move arg)
+            fail dentry_err(.Other, "cannot start farm thread", "threads", "check process thread limits")
+        }
+    }
+    bag.push(cf_ctx_thread)
+    if primary {
+        let watch_ctx = DentryWatchCtx { hub, watch_sock: fp.watch_path(), control_sock: fp.control_path(), stop: stop_share(stop) }
+        let watch_ctx_thread = match std.sys.Thread.spawn(move watch_ctx, std.sys.Thread.Options { name: Option.Some("farm-watch"), stack_bytes: Option.None }, dentry_watch_entry) {
+        .Ok(t) => t,
+        .Err(_e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move _e
+            let _ = error
+            dentry_consume_watch(move arg)
+            fail dentry_err(.Other, "cannot start farm thread", "threads", "check process thread limits")
+        }
+    }
+    bag.push(watch_ctx_thread)
+    } else {
+        let _ = hub
+    }
+    let loop_ctx = DentryWorkerLoopCtx {
+        w: std.sync.Shared.share(w_handle),
+        cache: cas_share(cache),
+        stop: stop_share(stop),
+        ctl: std.sync.Shared.share(ctl),
+        env: env.clone(),
+        device,
+        exe: if env.exe.len() > 0u64 { env.exe.clone() } else { try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "".clone() } },
+    }
+    let loop_ctx_thread = match std.sys.Thread.spawn(move loop_ctx, std.sys.Thread.Options { name: Option.Some("farm-worker"), stack_bytes: Option.None }, dentry_worker_loop_entry) {
+        .Ok(t) => t,
+        .Err(_e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move _e
+            let _ = error
+            dentry_consume_worker_loop(move arg)
+            fail dentry_err(.Other, "cannot start farm thread", "threads", "check process thread limits")
+        }
+    }
+    bag.push(loop_ctx_thread)
+    let admin_ctx = DentryWorkerAdminCtx {
+        listener: admin_listener,
+        w: std.sync.Shared.share(w_handle),
+        hc: broker_share(hc),
+        b,
+        stop: stop_share(stop),
+        env: env.clone(),
+        tpaths: tpaths.clone(),
+        fp: fp.clone(),
+        primary,
+        admin_path: admin_path.clone(),
+        ctl: std.sync.Shared.share(ctl),
+        device,
+    }
+    if primary {
+        let caps_to_wait = Vec.new<str>()
+        caps_to_wait.push(fp.watch_path())
+        caps_to_wait.push(fp.control_path())
+        dentry_wait_socket_caps(caps_to_wait)
+    }
+    let admin_ctx_thread = match std.sys.Thread.spawn(move admin_ctx, std.sys.Thread.Options { name: Option.Some("farm-admin"), stack_bytes: Option.None }, dentry_worker_admin_entry) {
+        .Ok(t) => t,
+        .Err(_e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move _e
+            let _ = error
+            dentry_consume_worker_admin(move arg)
+            fail dentry_err(.Other, "cannot start farm thread", "threads", "check process thread limits")
+        }
+    }
+    bag.push(admin_ctx_thread)
+    dentry_respond_ready(activate)?
+    let watcher = try {
+        std.sys.Signals.open([.Int, .Term, .Hup])?
+    } catch {
+        std.sys.IoError { .. } => { fail dentry_err(.Io, "cannot open signal watcher", "signals", "check process signal permissions") }
+    }
+    let pending_target: Option<str> = Option.None
+    let restart = false
+    let last_check: u64 = 0u64
+    while !stop_is_set(stop) {
+        let sig = try {
+            std.sys.Signals.wait(watcher, Option.Some(100000000u64))?
+        } catch {
+            std.sys.IoError { .. } => {
+                stop_set(stop)
+                Option.Some(std.sys.Signal.Term)
+            }
+        }
+        if sig is .Some(s) {
+            stop_set(stop)
+            break
+        }
+        let now = fos_now_ms()
+        if now >= last_check + 250u64 {
+            last_check = now
+            if pending_target is .None {
+                let chk = dentry_upgrade_check()
+                if chk is .Some(p) {
+                    pending_target = Option.Some(p)
+                    if primary {
+                        dentry_upgrade_publish(env.runtime_root.clone(), true)
+                    }
+                }
+            }
+            if pending_target is .Some(p) {
+                let _ = p
+                let active = ctl.with_mutex { c => c.active }
+                if active && broker_upgrade_ready(hc) {
+                    restart = true
+                    stop_set(stop)
+                    break
+                }
+            }
+        }
+    }
+    let _ = try { std.sys.Signals.close(move watcher)? } catch { std.sys.IoError { .. } => {} }
+    stop_set(stop)
+    let _ = try { w_handle.with_mutex { mut st =>
+        let purge = st.revoked
+        worker_shutdown(mut st, cache, purge)?
+        trust_close(st.trust)
+    } } catch { FarmError { .. } => {} }
+    dentry_remove_endpoint(admin_path)
+    dentry_remove_endpoint(fp.cloud_forward_path())
+    if primary {
+        dentry_remove_endpoint(fp.watch_path())
+        dentry_remove_endpoint(fp.control_path())
+    }
+    if restart && pending_target is .Some(target) {
+        return dentry_restart_to(target, "--farm-worker", flags_copy)?
+    }
+    0i32
+}
+
+pub fn dentry_run_worker(opts: DentryOpts, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> i32 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, FarmTransport, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+    let resume = dentry_mode_resume(opts.mode.clone())
+    let activate = dentry_mode_activate(opts.mode.clone())
+    try {
+        dentry_worker_body(opts, stop)?
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let e = FarmError { kind, message, where_at, fix }
+            if !activate && resume && kind is .Permanent {
+                dentry_fd_eprintln("ba-daemon: ${dentry_diag(e)}")
+                EXIT_STOPPED
+            } else {
+                fail e
+            }
+        }
+    }
+}
+
+// ---------------- ephemeral cloud worker ----------------
+
+pub struct DentryParentCtx {
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn dentry_parent_close_entry(move ctx: DentryParentCtx) -> () needs { FarmOs } {
+    let DentryParentCtx { stop } = move ctx
+    defer std.sync.Shared.release_atomic(move stop)
+    let one: [u8; 1] = [0u8; 1]
+    let n: u64 = 0u64
+    let _ = FarmOs.fd_read(0i32, mut one, -1i32, mut n)
+    stop_set(stop)
+}
+
+priv fn dentry_finish_parent(move t: std.sys.Thread<()>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Process, std.sys.Threads, FarmOs } {
+    stop_set(stop)
+    let _ = FarmOs.fd_close(0i32)
+    std.sys.Thread.join(move t)
+}
+
+priv fn dentry_ephemeral_read_ticket() -> str needs { FarmOs } fails { FarmError } {
+    let buf = Vec.with_capacity<u8>(256u64)
+    let count: u64 = 0u64
+    while count < 8194u64 {
+        let one: [u8; 1] = [0u8; 1]
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(0i32, mut one, -1i32, mut n)
+        if rc != 0i32 {
+            let e = FosError.from_rc("read ticket", rc)
+            fail dentry_err(.Io, e.msg, "stdin ticket", "pass one invitation ticket line")
+        }
+        if n == 0u64 {
+            break
+        }
+        let b = one[0]
+        buf.push(b)
+        count = count + 1u64
+        if b == 10u8 {
+            break
+        }
+    }
+    let sl = buf.view_of()
+    let end: u64 = sl.len()
+    let end_idx = end
+    while end_idx > 0u64 && (sl[end_idx - 1u64] == 10u8 || sl[end_idx - 1u64] == 13u8) {
+        end_idx = end_idx - 1u64
+    }
+    let text = std.text.from_utf8_lossy(sl[0u64..end_idx])
+    if text.len() < 1u64 || text.len() > 8192u64 {
+        fail dentry_err(.Invalid, "invalid ticket length", "stdin ticket", "pass one invitation ticket line of at most 8192 bytes")
+    }
+    text
+}
+
+priv fn dentry_temp_dir_name(base: str, prefix: str) -> str needs { std.sys.Random } fails { FarmError } {
+    let tag = try { rand_hex(8u64)? } catch { CodecError { .. } => { fail dentry_err(.Other, "cannot generate temporary directory name", "ephemeral worker", "retry the command") } }
+    "${base}/${prefix}-${tag}"
+}
+
+priv fn dentry_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn dentry_run_ephemeral(opts: DentryOpts, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> i32 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, FarmTransport, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+    let env = opts.env.clone()
+    let ticket = dentry_ephemeral_read_ticket()?
+    if !std.text.starts_with(ticket, invite_CLOUD_PREFIX) {
+        fail dentry_err(.Invalid, "expected a cloud invitation", "ephemeral worker", "pass a bkt1_ cloud invitation ticket")
+    }
+    let tpaths = trust_paths(env.runtime_root)?
+    let (base_dir, primary, _admin_path, lock_path, fp) = dentry_role_endpoints(tpaths, .Worker)?
+    let _ = primary
+    let _ = base_dir
+    try { fos_ensure_private_dir(fp.farm_runtime)? } catch { FosError { code, errno, msg } => { fail dentry_err(.Io, msg, "prepare farm runtime", "check runtime directory permissions") } }
+    try { fos_ensure_private_dir(tpaths.farm_state_dir)? } catch { FosError { code, errno, msg } => { fail dentry_err(.Io, msg, "prepare farm state", "check state directory permissions") } }
+    let lock_fd = try { dentry_acquire_broker_lock(lock_path)? } catch { FarmError { kind, message, where_at, fix } => { fail dentry_err(.Conflict, "worker runtime locked: ${message}", "ephemeral worker", "stop the running worker broker") } }
+    defer dentry_close_lock(lock_fd)
+    let policy_base = dentry_policy_load(tpaths.trust_base)?
+    let policy = DentryPolicy {
+        relay: !policy_base.loopback,
+        mdns: false,
+        loopback: policy_base.loopback,
+        mixed: policy_base.mixed,
+        device: policy_base.device.clone(),
+        edit_projects: policy_base.edit_projects.clone(),
+        read_only: policy_base.read_only,
+        cache_budget_gb: policy_base.cache_budget_gb,
+        max_scene_bytes: policy_base.max_scene_bytes,
+    }
+    let device = dentry_worker_device(policy)?
+    let available = try { sand_available(device)? } catch { FarmError { .. } => false }
+    if !available {
+        fail dentry_err(.Unavailable, "worker device ${Device.to_str(device)} is unavailable on this host", "ephemeral worker", "install the matching Cycles device support or use a CPU worker")
+    }
+    let temp_dir = dentry_temp_dir_name(tpaths.farm_state_dir.clone(), "ephemeral")?
+    try { fos_ensure_private_dir(temp_dir)? } catch { FosError { code, errno, msg } => { fail dentry_err(.Io, msg, "ephemeral worker", "check the farm state directory permissions") } }
+    defer dentry_remove_tree_quiet(temp_dir.clone())
+    let trust = try {
+        trust_open(temp_dir.clone(), .Worker, tpaths)?
+    } catch {
+        FarmError { message, .. } => { fail dentry_err(.Io, "cannot create temporary worker identity: ${message}", "ephemeral worker", "check the farm state directory permissions") }
+    }
+    let id_key = "${temp_dir}/identity.key"
+    try {
+        std.sys.Fs.remove(id_key)?
+    } catch {
+        std.sys.IoError { .. } => { fail dentry_err(.Io, "cannot remove disposable worker identity key", id_key, "check the temporary directory permissions") }
+    }
+    let cache_dir = dentry_temp_dir_name(tpaths.farm_state_dir.clone(), "cloud")?
+    try { fos_ensure_private_dir(cache_dir)? } catch { FosError { code, errno, msg } => { fail dentry_err(.Io, msg, "ephemeral worker", "check the farm state directory permissions") } }
+    defer dentry_remove_tree_quiet(cache_dir.clone())
+    let cache = cas_open(cache_dir, cas_config_default())?
+    defer cas_release(move cache)
+    let bind = dentry_make_bind(policy)
+    let wstate = worker_bind(trust, cache, tpaths.farm_state_dir.clone(), device, bind)?
+    let exe = if env.exe.len() > 0u64 { env.exe.clone() } else { try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "".clone() } }
+    let renderer = dentry_make_renderer(env.clone(), device, exe)?
+    let parent_ctx = DentryParentCtx { stop: stop_share(stop) }
+    let parent_thread = match std.sys.Thread.spawn(move parent_ctx, std.sys.Thread.Options { name: Option.Some("farm-parent"), stack_bytes: Option.None }, dentry_parent_close_entry) {
+        .Ok(t) => t,
+        .Err(_e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move _e
+            let _ = error
+            dentry_consume_parent(move arg)
+            fail dentry_err(.Other, "cannot start farm thread", "threads", "check process thread limits")
+        }
+    }
+    defer dentry_finish_parent(move parent_thread, stop)
+    let running = true
+    let ticket_opt: Option<str> = Option.Some(ticket.clone())
+    let backoff: u64 = 250u64
+    while running && !stop_is_set(stop) {
+        let session_opt: Option<WorkerSession> = Option.None
+        let connect_err = try {
+            let session = worker_connect(mut wstate, ticket_opt, stop)?
+            ticket_opt = Option.None
+            session_opt = Option.Some(session)
+            ""
+        } catch {
+            FarmError { message, .. } => message,
+        }
+        if connect_err.len() > 0u64 {
+            if worker_pinned_home(wstate) is .None {
+                fail dentry_err(.Unavailable, "home unreachable or invitation rejected: ${connect_err}", "ephemeral worker", "check the cloud invitation and network route")
+            }
+            fos_sleep_ms(backoff)
+            backoff = if backoff < 5000u64 { backoff * 2u64 } else { 5000u64 }
+            continue
+        }
+        match session_opt {
+            .Some(session) => {
+                backoff = 250u64
+                let _ = try { worker_serve(mut wstate, cache, session, renderer, stop)? } catch { FarmError { message, .. } => { dentry_fd_eprintln("ba-daemon: cloud worker session ended: ${message}"); } }
+                if worker_pinned_home(wstate) is .None {
+                    fail dentry_err(.Revoked, "worker grant revoked or closed", "ephemeral worker", "request a new cloud invitation")
+                }
+            },
+            .None => {},
+        }
+        fos_sleep_ms(backoff)
+        backoff = if backoff < 5000u64 { backoff * 2u64 } else { 5000u64 }
+    }
+    trust_close(wstate.trust)
+    0i32
+}
+
+// ---------------- signal loop and compatibility entries ----------------
+
+pub fn dentry_signal_loop(watcher: std.sys.SignalWatcher, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Signals, std.sys.Clock } fails { FarmError } {
+    while !stop_is_set(stop) {
+        let sig = try {
+            std.sys.Signals.wait(watcher, Option.Some(100000000u64))?
+        } catch {
+            std.sys.IoError { .. } => { stop_set(stop); return }
+        }
+        if sig is .Some(_s) {
+            stop_set(stop)
+            return
+        }
+    }
+}
+
+pub fn dentry_service_loop(opts: DentryOpts, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> i32 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_bridge.Bridge } fails { FarmError } {
+    let _ = opts
+    while !stop_is_set(stop) {
+        std.time.sleep(std.time.millis(250i64))
+    }
+    0i32
+}

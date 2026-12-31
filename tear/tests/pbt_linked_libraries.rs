@@ -1,8 +1,6 @@
 //! Model Blender's owner forest (including cycles and missing parents),
 //! then exercise the actual linked transfer codec against an independent CAS.
 use ba_commands::{render_export::resolve_linked, render_inputs::library_owners};
-use ba_farm::{Device, Product, Recipe, manifest::Manifest};
-use ba_protocol::farm::linked::Index;
 use std::collections::BTreeSet;
 use tear_pbt::prelude::*;
 
@@ -60,54 +58,6 @@ fn library_graph_and_portability() {
     .check();
 }
 
-#[test]
-fn independent_file_leaves_survive_reordering_and_different_shot_sizes() {
-    property(r#gen::vec(r#gen::u8_range(0..=255), 4..=40), |_, data| {
-        let recipe = Recipe {
-            product: Product::Sequence,
-            device: Device::Cpu,
-            width: 192,
-            height: 160,
-            percentage: 100,
-            samples: 2,
-        };
-        let mut cache = BTreeSet::new();
-        for i in 0..3 {
-            let mut payload = vec![i; 4000 + i as usize * 1337];
-            let mut files = vec![
-                ("hero.blend".to_string(), data.clone()),
-                ("props/a.png".to_string(), vec![5; 79]),
-            ];
-            if i == 1 {
-                files.reverse();
-            }
-            let index = Index {
-                scene: format!("shots/{i}/main.blend"),
-                scene_len: payload.len(),
-                files: files.iter().map(|(s, v)| (s.clone(), v.len())).collect(),
-            };
-            for (_, bytes) in &files {
-                payload.extend_from_slice(bytes);
-            }
-            payload.extend(index.footer(payload.len()).unwrap());
-            let m = Manifest::from_bytes(&payload, recipe).unwrap();
-            let m = Manifest::decode(&m.encode().unwrap()).unwrap();
-            m.verify(&payload).unwrap();
-            for (j, chunk) in m.chunks.iter().enumerate() {
-                let new = cache.insert(chunk.blake3);
-                assert_eq!(new, i == 0 || j == 0 || j == 3);
-                if matches!(j, 1 | 2) {
-                    assert_eq!(m.chunk(j as u32, &payload).unwrap(), files[j - 1].1);
-                }
-            }
-            payload[index.scene_len] ^= 1;
-            assert!(m.verify(&payload).is_err());
-        }
-    })
-    .seed(0x5b11)
-    .runs(100)
-    .check();
-}
 
 #[test]
 fn overlapping_shot_renders_only_advance_the_verified_revision() {

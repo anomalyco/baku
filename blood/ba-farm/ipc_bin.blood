@@ -1,0 +1,1155 @@
+namespace ba_farm
+
+// Packed BFI1 binary IPC for remote-run and pinned-scene operations. The
+// 10-byte header is magic "BFI1" | version 1 | tag | body_len u32 LE. Home
+// and cloud-forward servers dispatch BFI1 tags alongside BFC1 on the same
+// owner-only local socket.
+
+pub const ipcb_IPC_MAGIC: [u8;4] = [0x42u8, 0x46u8, 0x49u8, 0x31u8]
+pub const ipcb_TAG_REMOTE_RUN: u8 = 1u8
+pub const ipcb_TAG_START_REMOTE: u8 = 2u8
+pub const ipcb_TAG_PULL_SCENE: u8 = 3u8
+pub const ipcb_TAG_PUBLISHED: u8 = 4u8
+pub const ipcb_TAG_CLIENT_ALIVE: u8 = 5u8
+pub const ipcb_TAG_UPLOAD_READY: u8 = 100u8
+pub const ipcb_TAG_HEARTBEAT: u8 = 101u8
+pub const ipcb_TAG_REMOTE_RUN_DONE: u8 = 102u8
+pub const ipcb_TAG_VERIFIED_FRAME: u8 = 103u8
+pub const ipcb_TAG_RENDERED: u8 = 104u8
+pub const ipcb_TAG_COMPLETE: u8 = 105u8
+pub const ipcb_TAG_REFUSED: u8 = 106u8
+pub const ipcb_TAG_SCENE_CHUNK: u8 = 107u8
+pub const ipcb_TAG_PULL_DONE: u8 = 108u8
+
+priv const ipcb_VERSION: u8 = 1u8
+priv const ipcb_HEADER_LEN: u64 = 10u64
+priv const ipcb_STREAM_CHUNK: u64 = 262144u64
+priv const ipcb_IO_TIMEOUT_MS: i32 = 120000i32
+priv const ipcb_POLL_MS: i32 = 100i32
+priv const ipcb_HEARTBEAT_MS: u64 = 5000u64
+priv const ipcb_MAX_STRING: u64 = 4194304u64
+
+struct IpcbPumpArg {
+    pub fd: i32,
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub pump_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub fn ipcb_header_decode(tail: [u8]) -> (u8, u32) fails { FarmError } {
+    if tail.len() == 6u64 {
+        if tail[0] != ipcb_VERSION {
+            fail farm_err_at(.Protocol, "unsupported BFI1 version ${tail[0]}", "decode BFI1 header", "Use matching broker and client builds.")
+        }
+        let tag = tail[1]
+        let len = std.bytes.load_u32_le(tail, 2u64)
+        return (tag, len)
+    }
+    if tail.len() == 10u64 {
+        let magic = [tail[0], tail[1], tail[2], tail[3]]
+        if !bytes_eq(magic, ipcb_IPC_MAGIC) {
+            fail farm_err_at(.Protocol, "invalid BFI1 magic: expected BFI1", "decode BFI1 header", "Use matching broker and client builds.")
+        }
+        if tail[4] != ipcb_VERSION {
+            fail farm_err_at(.Protocol, "unsupported BFI1 version ${tail[4]}", "decode BFI1 header", "Use matching broker and client builds.")
+        }
+        let tag = tail[5]
+        let len = std.bytes.load_u32_le(tail, 6u64)
+        return (tag, len)
+    }
+    fail farm_err_at(.Protocol, "BFI1 header tail must be 6 or 10 bytes, got ${tail.len()}", "decode BFI1 header", "Read the exact 10-byte BFI1 header before decoding.")
+}
+
+pub fn ipcb_header_encode(tag: u8, len: u32) -> Vec<u8> needs {} {
+    let out = Vec.with_capacity<u8>(ipcb_HEADER_LEN)
+    out.push_bytes(ipcb_IPC_MAGIC)
+    out.push(ipcb_VERSION)
+    out.push(tag)
+    out.push_u32_le(len)
+    out
+}
+
+pub fn ipcb_read_frame(s: view IpcStream) -> Option<WireMsg>
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let hdr = Vec.filled<u8>(ipcb_HEADER_LEN, 0u8)
+    let got = ipc_read_exact_or_eof(s.fd, mut hdr, ipc_IDLE_MS)?
+    if !got {
+        return .None
+    }
+    let magic = [hdr[0], hdr[1], hdr[2], hdr[3]]
+    if !bytes_eq(magic, ipcb_IPC_MAGIC) {
+        fail farm_err_at(.Protocol, "invalid BFI1 frame magic: expected BFI1", "read BFI1 frame", "Use matching broker and client builds.")
+    }
+    if hdr[4] != ipcb_VERSION {
+        fail farm_err_at(.Protocol, "unsupported BFI1 version ${hdr[4]}", "read BFI1 frame", "Use matching broker and client builds.")
+    }
+    let tag = hdr[5]
+    let len = std.bytes.load_u32_le(hdr.view_of(), 6u64).to_u64()
+    let body = if len == 0u64 {
+        Vec.new<u8>()
+    } else {
+        let b = Vec.filled<u8>(len, 0u8)
+        ipc_read_exact_to(s.fd, mut b, ipc_IDLE_MS)?
+        b
+    }
+    return .Some(WireMsg { tag: tag, body: body })
+}
+
+pub fn ipcb_write_frame(s: view IpcStream, tag: u8, body: [u8]) -> ()
+    needs { FarmOs } fails { FarmError } {
+    if body.len() > 4294967295u64 {
+        fail farm_err_at(.Protocol, "BFI1 frame body exceeds the 32-bit length field", "write BFI1 frame", "Send a smaller body.")
+    }
+    let hdr = ipcb_header_encode(tag, body.len().to_u32())
+    ipc_write_exact_to(s.fd, hdr.view_of(), ipc_IDLE_MS)?
+    if body.len() > 0u64 {
+        ipc_write_exact_to(s.fd, body, ipc_IDLE_MS)?
+    }
+}
+
+priv fn ipcb_write_refused(s: view IpcStream, reason: str, message: str, hint: str) -> ()
+    needs { FarmOs } fails { FarmError } {
+    let w = BinWriter.with_cap(128u64)
+    w.put_le_str(reason)
+    w.put_le_str(message)
+    w.put_le_str(hint)
+    ipcb_write_frame(s, ipcb_TAG_REFUSED, BinWriter.into_vec(move w))?
+}
+
+priv fn ipcb_decode_refused(body: [u8]) -> FarmError {
+    let c = BinCur.new()
+    let reason_opt: Option<str> = try { Option.Some(ipc_cur_str(mut c, body, "decode REFUSED reason")?) } catch { _ => .None }
+    let reason = match reason_opt { .Some(v) => v, .None => "refused" }
+    let msg_opt: Option<str> = try { Option.Some(ipc_cur_str(mut c, body, "decode REFUSED message")?) } catch { _ => .None }
+    let message = match msg_opt { .Some(v) => v, .None => "farm broker refused request" }
+    let hint_opt: Option<str> = try { Option.Some(ipc_cur_str(mut c, body, "decode REFUSED hint")?) } catch { _ => .None }
+    let hint = match hint_opt { .Some(v) => v, .None => "" }
+    let msg = if message.len() == 0u64 {
+        "farm broker refused (${reason})"
+    } else {
+        message
+    }
+    farm_err_at(.Unavailable, msg, "farm broker refused request", hint)
+}
+
+priv fn ipcb_write_heartbeat(s: view IpcStream, a: u64, b: u64, c: u32)
+    -> () needs { FarmOs } fails { FarmError } {
+    let w = BinWriter.with_cap(24u64)
+    w.put_u64_le(a)
+    w.put_u64_le(b)
+    w.put_u32_le(c)
+    ipcb_write_frame(s, ipcb_TAG_HEARTBEAT, BinWriter.into_vec(move w))?
+}
+
+priv fn ipcb_w_opt_device(mut w: BinWriter, d: Option<Device>) {
+    match d {
+        .Some(dev) => {
+            w.put_bool(true)
+            w.put_u8(Device.to_u8(dev))
+        },
+        .None => w.put_bool(false),
+    }
+}
+
+priv fn ipcb_r_opt_device(body: [u8]) -> Option<Device> fails { FarmError } {
+    let c = BinCur.new()
+    let has = ipc_cur_bool(mut c, body, "decode opt_device flag")?
+    let dev: Option<Device> = if has {
+        let code = ipc_cur_u8(mut c, body, "decode opt_device code")?
+        match Device.from_u8(code) {
+            .Some(d) => .Some(d),
+            .None => fail farm_err_at(.Protocol, "unknown device code ${code}", "decode opt_device", "Use a device code between 0 and 5."),
+        }
+    } else {
+        .None
+    }
+    ipc_cur_finish(mut c, body, "decode opt_device")?
+    dev
+}
+
+priv fn ipcb_permits_forward(raw: str) -> bool {
+    std.text.starts_with(raw, "cloud-forward:")
+}
+
+priv fn ipcb_permits_parse(raw: str, scope: Hash32) -> Option<BrokerPermit> needs {} {
+    if raw.len() == 0u64 { return .None }
+    let skip_home = false
+    let forward = false
+    let rest = if std.text.starts_with(raw, "cloud-forward:") {
+        skip_home = true
+        forward = true
+        raw[14..raw.len()]
+    } else if std.text.starts_with(raw, "cloud-only:") {
+        skip_home = true
+        raw[11..raw.len()]
+    } else if std.text.starts_with(raw, "cloud:") {
+        raw[6..raw.len()]
+    } else {
+        raw
+    }
+    if rest.len() != 32u64 { return .None }
+    let decoded = try { hex_decode_32(rest)? } catch { _ => return Option.None }
+    .Some(BrokerPermit { operation: Hash32 { raw: decoded }, skip_home: skip_home, forward: forward, scope: scope })
+}
+
+priv fn ipcb_scope_gen(root: str, session: str)
+    -> (Hash32, Option<Id16>) needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+    let tpaths = trust_paths(root)?
+    let names = trust_names_new(tpaths.farm_state_dir, root, tpaths.trust_base, tpaths.config_file)
+    let scope = trust_names_scope(names)
+    let gen = trust_names_lookup(names, session)?
+    (scope, gen)
+}
+
+priv fn ipcb_wait_frame(s: view IpcStream, timeout_ms: u64) -> WireMsg
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let deadline = fos_now_ms() + timeout_ms
+    loop {
+        if fos_now_ms() >= deadline {
+            fail farm_err_at(.Timeout, "timed out waiting for a BFI1 frame", "read BFI1 reply", "Check that the broker is running and retry.")
+        }
+        let pr = FarmOs.fd_poll(s.fd, FOS_POLL_IN, ipcb_POLL_MS)
+        if pr == 0i32 { continue }
+        if pr < 0i32 {
+            let e = FosError.from_rc("poll BFI1 socket", pr)
+            fail ipc_farm_err_io("poll BFI1 socket", e)
+        }
+        let fr = ipcb_read_frame(s)?
+        match fr {
+            .Some(m) => return m,
+            .None => fail farm_err_at(.Closed, "farm broker closed before the BFI1 reply", "read BFI1 reply", "Restart the broker and retry."),
+        }
+    }
+    fail farm_err_at(.Timeout, "timed out waiting for a BFI1 frame", "read BFI1 reply", "Check that the broker is running and retry.")
+}
+
+priv fn ipcb_read_live(s: view IpcStream, timeout_ms: u64) -> WireMsg
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    loop {
+        let m = ipcb_wait_frame(s, timeout_ms)?
+        if m.tag == ipcb_TAG_HEARTBEAT {
+            continue
+        }
+        return m
+    }
+    fail farm_err_at(.Timeout, "timed out waiting for a BFI1 frame", "read BFI1 reply", "Check that the broker is running and retry.")
+}
+
+priv fn ipcb_open_client(root: str, session: str, permit: Option<str>)
+    -> (IpcStream, Hash32, Option<Id16>) needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+    let (scope, generation) = ipcb_scope_gen(root, session)?
+    let has_permit = permit is .Some
+    if generation is .None && !has_permit {
+        fail farm_err_at(.Invalid, "Cannot execute remotely for session '${session}': no cloud permit and no paired worker grant.", "open remote farm socket", "Pass --provider NAME --cloud-only, or grant a LAN worker with `ba --session NAME worker host <worker-id>`.")
+    }
+    let is_forward = match permit {
+        .Some(p) => ipcb_permits_forward(p),
+        .None => false,
+    }
+    let paths = FarmPaths.new(root, "", "")
+    let sock = if is_forward {
+        FarmPaths.cloud_forward_path(paths)
+    } else {
+        FarmPaths.session_path(paths)
+    }
+    let st = try { ipc_connect(sock)? } catch {
+        FarmError { message, .. } => {
+            if is_forward {
+                fail farm_err_at(.Unavailable, "Paired worker cloud-forward broker is unavailable: ${message}", "connect to cloud-forward socket", "Start the farm broker (check `ba status`) and retry.")
+            }
+            fail farm_err_at(.Unavailable, "Home farm broker is unavailable (refusing local fallback): ${message}", "connect to session socket", "Start the farm broker (check `ba status`) and retry.")
+        },
+    }
+    (st, scope, generation)
+}
+
+priv fn ipcb_temp_path(dir: str, prefix: str, pid: u64, attempt: u64) -> str needs { std.sys.Clock } {
+    let hex = std.text.fmt_hex_u64(fos_now_ms() ^ (pid << 32u64) ^ (attempt * 0x9e3779b97f4a7c15u64), 16u64)
+    std.path.join(dir, "${prefix}${hex}.tmp")
+}
+
+priv fn ipcb_stage_exact_bytes(s: view IpcStream, dir: str, len: u64,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let made = try { fos_ensure_private_dir(dir)? } catch { FosError { msg, .. } => fail ipc_farm_err_io("prepare BFI1 staging directory", FosError { code: -1i32, errno: 0i32, msg: msg }) }
+    let _ = made
+    let pid = FarmOs.getpid().to_u64()
+    let attempt: u64 = 0u64
+    let path = ""
+    let fd: i32 = -1i32
+    let opened = false
+    while !opened && attempt < 16u64 {
+        let cand = ipcb_temp_path(dir, "bfi-", pid, attempt)
+        let r = FarmOs.open_nofollow(std.bytes.of_str(cand), FOS_OPEN_RDWR | FOS_OPEN_CREAT | FOS_OPEN_EXCL, FOS_MODE_PRIVATE_FILE)
+        if r >= 0i32 {
+            path = cand
+            fd = r
+            opened = true
+        } else {
+            attempt = attempt + 1u64
+        }
+    }
+    if !opened {
+        fail farm_err_at(.Io, "cannot create BFI1 staging file", "create staging file", "Check free space and permissions in the farm runtime directory.")
+    }
+    errdefer {
+        let _ = FarmOs.fd_close(fd)
+        ipc_unlink_path(path)
+    }
+    let left = len
+    while left > 0u64 {
+        let want = if left < ipc_STREAM_CHUNK { left } else { ipc_STREAM_CHUNK }
+        let buf = Vec.filled<u8>(want, 0u8)
+        let got = ipc_read_chunk_stop(s.fd, mut buf, stop)?
+        if got == 0u64 {
+            if stop_is_set(stop) {
+                fail farm_err_at(.Cancelled, "BFI1 upload cancelled while the broker was shutting down", "stage BFI1 upload", "Retry the operation once the broker is running.")
+            }
+            fail farm_err_at(.Closed, "BFI1 upload ended early: ${left} of ${len} byte(s) missing", "stage BFI1 upload", "Reconnect and resend exactly the declared byte count.")
+        }
+        let off: u64 = 0u64
+        while off < got {
+            let put: u64 = 0u64
+            let rc = FarmOs.fd_write(fd, buf[off..got], ipcb_IO_TIMEOUT_MS, mut put)
+            if rc != 0i32 || put == 0u64 {
+                let e = FosError.from_rc("write BFI1 staging file", rc)
+                fail ipc_farm_err_io("write BFI1 staging file", e)
+            }
+            off = off + put
+        }
+        left = left - got
+    }
+    let src = FarmOs.fsync(fd, 0i32)
+    if src != 0i32 {
+        let e = FosError.from_rc("flush BFI1 staging file", src)
+        fail ipc_farm_err_io("flush BFI1 staging file", e)
+    }
+    let _ = FarmOs.fd_close(fd)
+    path
+}
+
+priv fn ipcb_pump_thread(move arg: IpcbPumpArg) -> ()
+    needs { FarmOs, std.sys.Clock, std.sys.Poll } {
+    let IpcbPumpArg { fd: fd, stop: stop, cancel: cancel, pump_stop: pump_stop } = move arg
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_atomic(move cancel)
+    defer std.sync.Shared.release_atomic(move pump_stop)
+    let stream = IpcStream { fd: fd, is_local: true }
+    let last_beat = fos_now_ms()
+    while !stop_is_set(pump_stop) && !stop_is_set(stop) {
+        let pr = FarmOs.fd_poll(fd, FOS_POLL_IN, ipcb_POLL_MS)
+        if pr < 0i32 {
+            stop_set(cancel)
+            break
+        }
+        if pr > 0i32 {
+            let fr_opt: Option<WireMsg> = try { ipcb_read_frame(stream)? } catch { _ => .None }
+            match fr_opt {
+                .None => { stop_set(cancel); break },
+                .Some(m) => {
+                    if m.tag == ipcb_TAG_CLIENT_ALIVE {
+                        continue
+                    }
+                    if m.tag == ipcb_TAG_PUBLISHED {
+                        continue
+                    }
+                },
+            }
+        }
+        let now = fos_now_ms()
+        if now >= last_beat + ipcb_HEARTBEAT_MS {
+            let w = BinWriter.with_cap(24u64)
+            w.put_u64_le(0u64)
+            w.put_u64_le(0u64)
+            w.put_u32_le(0u32)
+            let wr = try { ipcb_write_frame(stream, ipcb_TAG_HEARTBEAT, BinWriter.into_vec(move w))? } catch {
+                _ => { stop_set(cancel); break },
+            }
+            let _ = wr
+            last_beat = now
+        }
+    }
+}
+
+priv fn ipcb_err_reason(k: FarmErrKind) -> str {
+    match k {
+        .Auth => "unauthorized",
+        .Revoked => "revoked",
+        .OverBudget => "over_budget",
+        .Invalid => "invalid_request",
+        .DiskFull => "disk_full",
+        .Cancelled => "cancelled",
+        .RenderFailed => "render_failed",
+        .MissingExt => "missing_extension",
+        _ => "unavailable",
+    }
+}
+
+priv fn ipcb_drain_pump(pump_stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    move pump_t: Option<std.sys.Thread<()>>) -> () {
+    stop_set(pump_stop)
+    match pump_t {
+        .Some(t) => std.sys.Thread.join(move t),
+        .None => (),
+    }
+}
+
+priv fn ipcb_spawn_pump(fd: i32,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
+    pump_stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Option<std.sys.Thread<()>> needs { FarmOs, std.sys.Clock, std.sys.Poll, std.sys.Threads } {
+    let parg = IpcbPumpArg { fd: fd, stop: stop_share(stop), cancel: stop_share(cancel), pump_stop: stop_share(pump_stop) }
+    let spawned = std.sys.Thread.spawn(move parg, std.sys.Thread.Options {}, { move a => ipcb_pump_thread(a) })
+    match spawned {
+        .Ok(t) => .Some(t),
+        .Err(sp) => {
+            let a = sp.arg
+            let _ = sp.error
+            std.sync.Shared.release_atomic(move a.stop)
+            std.sync.Shared.release_atomic(move a.cancel)
+            std.sync.Shared.release_atomic(move a.pump_stop)
+            .None
+        },
+    }
+}
+
+struct IpcbRemoteRunReq {
+    pub scope: Hash32,
+    pub session: str,
+    pub generation: Option<Id16>,
+    pub permit_raw: str,
+    pub worker: Option<str>,
+    pub spec_bytes: Vec<u8>,
+    pub bundle_len: u64,
+}
+
+priv fn ipcb_decode_remote_run_req(body: [u8]) -> IpcbRemoteRunReq fails { FarmError } {
+    let c = BinCur.new()
+    let sraw = ipc_cur_arr32(mut c, body, "decode REMOTE_RUN scope")?
+    let session = ipc_cur_str(mut c, body, "decode REMOTE_RUN session")?
+    let generation = ipc_cur_opt_id(mut c, body, "decode REMOTE_RUN generation")?
+    let permit_raw = ipc_cur_str(mut c, body, "decode REMOTE_RUN permit")?
+    let worker = ipc_cur_opt_str(mut c, body, "decode REMOTE_RUN worker")?
+    let spec_bytes = ipc_cur_bytes(mut c, body, ipc_MAX_FRAME, "decode REMOTE_RUN spec")?
+    let bundle_len = ipc_cur_u64(mut c, body, "decode REMOTE_RUN bundle_len")?
+    ipc_cur_finish(mut c, body, "decode REMOTE_RUN")?
+    IpcbRemoteRunReq {
+        scope: Hash32 { raw: sraw }, session: session, generation: generation,
+        permit_raw: permit_raw, worker: worker, spec_bytes: spec_bytes,
+        bundle_len: bundle_len,
+    }
+}
+
+struct IpcbStartRemoteReq {
+    pub scope: Hash32,
+    pub generation: Option<Id16>,
+    pub permit_raw: str,
+    pub waiter: Option<Id16>,
+    pub scene_label: Option<str>,
+    pub spec_bytes: Vec<u8>,
+    pub pin_bytes: Vec<u8>,
+}
+
+priv fn ipcb_decode_start_remote_req(body: [u8]) -> IpcbStartRemoteReq fails { FarmError } {
+    let c = BinCur.new()
+    let sraw = ipc_cur_arr32(mut c, body, "decode START_REMOTE scope")?
+    let generation = ipc_cur_opt_id(mut c, body, "decode START_REMOTE generation")?
+    let permit_raw = ipc_cur_str(mut c, body, "decode START_REMOTE permit")?
+    let waiter = ipc_cur_opt_id(mut c, body, "decode START_REMOTE waiter")?
+    let scene_label = ipc_cur_opt_str(mut c, body, "decode START_REMOTE scene_label")?
+    let spec_bytes = ipc_cur_bytes(mut c, body, ipc_MAX_FRAME, "decode START_REMOTE spec")?
+    let pin_bytes = ipc_cur_bytes(mut c, body, ipc_MAX_FRAME, "decode START_REMOTE pin")?
+    ipc_cur_finish(mut c, body, "decode START_REMOTE")?
+    IpcbStartRemoteReq {
+        scope: Hash32 { raw: sraw }, generation: generation, permit_raw: permit_raw,
+        waiter: waiter, scene_label: scene_label, spec_bytes: spec_bytes,
+        pin_bytes: pin_bytes,
+    }
+}
+
+struct IpcbPullSceneReq {
+    pub scope: Hash32,
+    pub session: str,
+    pub generation: Option<Id16>,
+    pub permit_raw: str,
+    pub pin_bytes: Vec<u8>,
+}
+
+priv fn ipcb_decode_pull_scene_req(body: [u8]) -> IpcbPullSceneReq fails { FarmError } {
+    let c = BinCur.new()
+    let sraw = ipc_cur_arr32(mut c, body, "decode PULL_SCENE scope")?
+    let session = ipc_cur_str(mut c, body, "decode PULL_SCENE session")?
+    let generation = ipc_cur_opt_id(mut c, body, "decode PULL_SCENE generation")?
+    let permit_raw = ipc_cur_str(mut c, body, "decode PULL_SCENE permit")?
+    let pin_bytes = ipc_cur_bytes(mut c, body, ipc_MAX_FRAME, "decode PULL_SCENE pin")?
+    ipc_cur_finish(mut c, body, "decode PULL_SCENE")?
+    IpcbPullSceneReq {
+        scope: Hash32 { raw: sraw }, session: session, generation: generation,
+        permit_raw: permit_raw, pin_bytes: pin_bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Home BFI1 server
+// ---------------------------------------------------------------------------
+
+pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    root: str, s: IpcStream, tag: u8, body: [u8], stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmTransport, ba_bridge.Bridge }
+    fails { FarmError } {
+    let names = h.with_mutex { mut st => st.names.clone() }
+    let scope = trust_names_scope(names)
+    if tag == ipcb_TAG_REMOTE_RUN {
+        let req = ipcb_decode_remote_run_req(body)?
+        if !hash32_eq(req.scope, scope) {
+            ipcb_write_refused(s, "foreign_broker", "request scope does not match this Home broker", "Use the broker that owns this runtime, state and config root.")?
+            return
+        }
+        let named = trust_names_lookup(names, req.session)?
+        if !ipc_opt_id_eq(named, req.generation) {
+            ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
+            return
+        }
+        ipcb_write_refused(s, "unavailable",
+            "Home remote-run dispatch is not available: this broker build exposes no remote-run start API",
+            "Use a cloud permit through the paired Home cloud broker or wait for a broker with remote-run dispatch.")?
+        return
+    }
+    if tag == ipcb_TAG_START_REMOTE {
+        let req = ipcb_decode_start_remote_req(body)?
+        if !hash32_eq(req.scope, scope) {
+            ipcb_write_refused(s, "foreign_broker", "request scope does not match this Home broker", "Use the broker that owns this runtime, state and config root.")?
+            return
+        }
+        let _ = req.generation
+        ipcb_write_refused(s, "unavailable",
+            "Home pinned remote-render dispatch is not available: this broker build exposes no remote-render start API",
+            "Use a cloud permit through the paired Home cloud broker or wait for a broker with remote-render dispatch.")?
+        return
+    }
+    if tag == ipcb_TAG_PULL_SCENE {
+        let req = ipcb_decode_pull_scene_req(body)?
+        if !hash32_eq(req.scope, scope) {
+            ipcb_write_refused(s, "foreign_broker", "request scope does not match this Home broker", "Use the broker that owns this runtime, state and config root.")?
+            return
+        }
+        let named = trust_names_lookup(names, req.session)?
+        if !ipc_opt_id_eq(named, req.generation) {
+            ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
+            return
+        }
+        ipcb_write_refused(s, "unavailable",
+            "Home remote scene pull is not available: this broker build exposes no remote-scene source API",
+            "Retry once the Home broker provides a pinned remote scene.")?
+        return
+    }
+    fail farm_err_at(.Protocol, "unknown BFI1 request tag ${tag}", "dispatch Home BFI1 request", "Use matching broker and client builds.")
+}
+
+priv fn ipcb_cloud_dir(root: str) -> str needs {} {
+    std.path.join(std.path.join(root, "farm"), "cloud-forward")
+}
+
+struct IpcbCloudResolve {
+    pub ok: bool,
+    pub reason: str,
+    pub detail: str,
+    pub hint: str,
+    pub sel: Option<CloudSelection>,
+    pub home: Option<EndpointAddr>,
+    pub ep: u64,
+    pub owned_ep: bool,
+}
+
+priv fn ipcb_cloud_resolve(w: WorkerState, root: str, scope: Hash32, permit_raw: str)
+    -> IpcbCloudResolve needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmTransport } fails { FarmError } {
+    let bad = IpcbCloudResolve {
+        ok: false, reason: "", detail: "", hint: "", sel: .None, home: .None,
+        ep: 0u64, owned_ep: false,
+    }
+    if permit_raw.len() == 0u64 {
+        return IpcbCloudResolve {
+            ok: false, reason: "invalid_permit",
+            detail: "cloud-forward operation requires a cloud-forward permit",
+            hint: "Obtain a fresh cloud-forward permit from the paired Home.", sel: .None,
+            home: .None, ep: 0u64, owned_ep: false,
+        }
+    }
+    let p_opt = ipcb_permits_parse(permit_raw, scope)
+    let .Some(permit) = p_opt else {
+        return IpcbCloudResolve {
+            ok: false, reason: "invalid_permit", detail: "invalid cloud operation ID",
+            hint: "Pass a valid cloud-forward permit.", sel: .None, home: .None,
+            ep: 0u64, owned_ep: false,
+        }
+    }
+    if !permit.forward {
+        return IpcbCloudResolve {
+            ok: false, reason: "invalid_permit",
+            detail: "cloud-forward operation requires a cloud-forward permit",
+            hint: "Obtain a fresh cloud-forward permit from the paired Home.", sel: .None,
+            home: .None, ep: 0u64, owned_ep: false,
+        }
+    }
+    let names_opt = w.trust.names
+    if names_opt is .Some(names) && !hash32_eq(permit.scope, trust_names_scope(names)) {
+        return IpcbCloudResolve {
+            ok: false, reason: "foreign_broker",
+            detail: "request scope does not match this worker trust namespace",
+            hint: "Use matching worker and Home installations.", sel: .None,
+            home: .None, ep: 0u64, owned_ep: false,
+        }
+    }
+    let sel_opt = ipc_cloud_forward_take(root, hex_encode_32(permit.operation.raw))?
+    let .Some(selection) = sel_opt else {
+        return IpcbCloudResolve {
+            ok: false, reason: "invalid_permit",
+            detail: "cloud-forward permit is missing, expired, or already consumed",
+            hint: "Retry the cloud render through the paired worker to obtain a fresh permit.",
+            sel: .None, home: .None, ep: 0u64, owned_ep: false,
+        }
+    }
+    let ha = w.home_addr.clone()
+    let home_opt = match ha {
+        .Some(a) => Option.Some(a),
+        .None => worker_pinned_home_addr(w),
+    }
+    let .Some(home_addr) = home_opt else {
+        return IpcbCloudResolve {
+            ok: false, reason: "unauthorized",
+            detail: "this machine is not paired with a Home broker; run `ba worker join` first",
+            hint: "Pair the worker with its Home broker and retry.", sel: .None,
+            home: .None, ep: 0u64, owned_ep: false,
+        }
+    }
+    let owned = w.ep == 0u64
+    let ep: u64 = if !owned {
+        w.ep
+    } else {
+        let bound = try { FarmTransport.bind(w.bind)? } catch {
+            TransportError { kind, code, message } => {
+                let fe = tp_err_to_farm(TransportError { kind: kind, code: code, message: message })
+                return IpcbCloudResolve {
+                    ok: false, reason: "unavailable", detail: fe.message, hint: fe.fix,
+                    sel: .Some(selection), home: .Some(home_addr), ep: 0u64, owned_ep: false,
+                }
+            },
+        }
+        bound
+    }
+    let _ = bad
+    IpcbCloudResolve {
+        ok: true, reason: "", detail: "", hint: "", sel: .Some(selection),
+        home: .Some(home_addr), ep: ep, owned_ep: owned,
+    }
+}
+
+priv fn ipcb_cloud_cleanup_ep(ep: u64, owned_ep: bool) -> ()
+    needs { FarmTransport } {
+    if owned_ep && ep != 0u64 {
+        let _ = try { FarmTransport.shutdown(ep)? } catch { _ => () }
+    }
+}
+
+priv fn ipcb_wait_published_bfi(s: view IpcStream,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let deadline = fos_now_ms() + 120000u64
+    loop {
+        if stop_is_set(stop) { return false }
+        if fos_now_ms() >= deadline { return false }
+        let pr = FarmOs.fd_poll(s.fd, FOS_POLL_IN, ipcb_POLL_MS)
+        if pr == 0i32 { continue }
+        if pr < 0i32 { return false }
+        let fr = ipcb_read_frame(s)?
+        let frame = match fr {
+            .Some(m) => m,
+            .None => return false,
+        }
+        if frame.tag == ipcb_TAG_CLIENT_ALIVE {
+            continue
+        }
+        if frame.tag == ipcb_TAG_PUBLISHED {
+            if frame.body.len() == 0u64 { return false }
+            return frame.body[0] == 1u8
+        }
+    }
+    false
+}
+
+pub fn ipcb_handle_cloud_forward(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
+    mut w: WorkerState, root: str, s: IpcStream, tag: u8, body: [u8],
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
+        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    let _ = cache
+    if tag == ipcb_TAG_REMOTE_RUN {
+        let req = ipcb_decode_remote_run_req(body)?
+        let res = ipcb_cloud_resolve(w, root, req.scope, req.permit_raw)?
+        if !res.ok {
+            ipcb_write_refused(s, res.reason, res.detail, res.hint)?
+            return
+        }
+        let selection = res.sel ?? fail farm_err_at(.Invalid, "missing cloud selection", "cloud-forward remote run", "Retry with a fresh cloud-forward permit.")
+        let home_addr = res.home ?? fail farm_err_at(.Invalid, "missing Home address", "cloud-forward remote run", "Pair the worker with its Home broker.")
+        let file_sent = try { ipcb_write_frame(s, ipcb_TAG_UPLOAD_READY, Vec.new<u8>())? } catch {
+            FarmError { .. } => {
+                ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
+                fail farm_err_at(.Closed, "worker cloud-forward upload ready failed", "forward remote run", "Reconnect and retry the remote run.")
+            },
+        }
+        let _ = file_sent
+        let stage_dir = ipcb_cloud_dir(root)
+        let path_opt = try { Option.Some(ipcb_stage_exact_bytes(s, stage_dir, req.bundle_len, stop)?) } catch {
+            FarmError { .. } => {
+                ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
+                .None
+            },
+        }
+        let .Some(bundle_path) = path_opt else {
+            return
+        }
+        let cancel = stop_new()
+        let pump_stop = stop_new()
+        defer std.sync.Shared.release_atomic(move cancel)
+        defer std.sync.Shared.release_atomic(move pump_stop)
+        let pump_t = ipcb_spawn_pump(s.fd, stop, cancel, pump_stop)
+        let out_res = try { Option.Some(cb_submit_remote_run(res.ep, home_addr, selection, req.session,
+            bundle_path, Vec.new<CBExtUpload>(), cancel)?) } catch {
+            FarmError { kind, message, where_at, fix } => {
+                ipcb_drain_pump(pump_stop, move pump_t)
+                ipc_unlink_path(bundle_path)
+                ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
+                ipcb_write_refused(s, ipcb_err_reason(kind), message, fix)?
+                return
+            },
+        }
+        ipcb_drain_pump(pump_stop, move pump_t)
+        ipc_unlink_path(bundle_path)
+        ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
+        let out = out_res ?? return
+        let rw = BinWriter.with_cap(8u64)
+        rw.put_u64_le(out.result_bytes.len())
+        ipcb_write_frame(s, ipcb_TAG_REMOTE_RUN_DONE, BinWriter.into_vec(move rw))?
+        if out.result_bytes.len() > 0u64 {
+            ipc_raw_write(s, out.result_bytes)?
+        }
+        return
+    }
+    if tag == ipcb_TAG_START_REMOTE {
+        let req = ipcb_decode_start_remote_req(body)?
+        let spec = try { cb_decode_run_spec(req.spec_bytes)? } catch { FarmError { .. } => {
+            ipcb_write_refused(s, "invalid_request", "invalid packed RunSpec in START_REMOTE request", "Send a canonical packed RunSpec.")?
+            return
+        } }
+        let res = ipcb_cloud_resolve(w, root, req.scope, req.permit_raw)?
+        if !res.ok {
+            ipcb_write_refused(s, res.reason, res.detail, res.hint)?
+            return
+        }
+        let selection = res.sel ?? fail farm_err_at(.Invalid, "missing cloud selection", "cloud-forward start remote", "Retry with a fresh cloud-forward permit.")
+        let home_addr = res.home ?? fail farm_err_at(.Invalid, "missing Home address", "cloud-forward start remote", "Pair the worker with its Home broker.")
+        let publication = spec.recipe.product == .Sequence
+        let total = spec.frames.len().to_u32()
+        let cancel = stop_new()
+        let pump_stop = stop_new()
+        defer std.sync.Shared.release_atomic(move cancel)
+        defer std.sync.Shared.release_atomic(move pump_stop)
+        let pump_t = ipcb_spawn_pump(s.fd, stop, cancel, pump_stop)
+        let out_res = try { Option.Some(cb_submit_remote_job(res.ep, home_addr, selection,
+            req.scene_label, spec, req.pin_bytes, cancel)?) } catch {
+            FarmError { kind, message, where_at, fix } => {
+                ipcb_drain_pump(pump_stop, move pump_t)
+                ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
+                ipcb_write_refused(s, ipcb_err_reason(kind), message, fix)?
+                return
+            },
+        }
+        ipcb_drain_pump(pump_stop, move pump_t)
+        ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
+        let out = out_res ?? return
+        let delivered: u32 = 0u32
+        let diagnostics = Vec.new<str>()
+        for ev in out.events {
+            match ev {
+                .Accepted { info } => {
+                    let _ = info
+                    ipcb_write_heartbeat(s, 0u64, 0u64, 0u32)?
+                },
+                .Progress { info } => {
+                    ipcb_write_heartbeat(s, info.uploaded_bytes, info.peer_bytes, info.done)?
+                },
+                .Diagnostic { message } => {
+                    diagnostics.push(message.clone())
+                    ipcb_write_heartbeat(s, 0u64, 0u64, delivered)?
+                },
+                .VerifiedFrame { meta, data } => {
+                    delivered = delivered + 1u32
+                    let vw = BinWriter.with_cap(48u64)
+                    ipc_w_unit(mut vw, meta.unit)
+                    vw.put_u64_le(data.len())
+                    vw.put_u64_le(meta.elapsed_ms)
+                    vw.put_u32_le(delivered)
+                    ipcb_write_frame(s, ipcb_TAG_VERIFIED_FRAME, BinWriter.into_vec(move vw))?
+                    if data.len() > 0u64 {
+                        ipc_raw_write(s, data)?
+                    }
+                },
+            }
+        }
+        if delivered != total {
+            let detail = "Home completed forwarded render with ${delivered}/${total} frames"
+            ipcb_write_refused(s, "render_failed", detail, "")?
+            return
+        }
+        let mixed = out.complete.mixed_device
+        if publication {
+            let rw = BinWriter.with_cap(4u64)
+            ipcb_w_opt_device(mut rw, mixed)
+            ipcb_write_frame(s, ipcb_TAG_RENDERED, BinWriter.into_vec(move rw))?
+            let _ = ipcb_wait_published_bfi(s, stop)?
+        }
+        let cw = BinWriter.with_cap(4u64)
+        ipcb_w_opt_device(mut cw, mixed)
+        ipcb_write_frame(s, ipcb_TAG_COMPLETE, BinWriter.into_vec(move cw))?
+        return
+    }
+    if tag == ipcb_TAG_PULL_SCENE {
+        let req = ipcb_decode_pull_scene_req(body)?
+        let res = ipcb_cloud_resolve(w, root, req.scope, req.permit_raw)?
+        if !res.ok {
+            ipcb_write_refused(s, res.reason, res.detail, res.hint)?
+            return
+        }
+        let selection = res.sel ?? fail farm_err_at(.Invalid, "missing cloud selection", "cloud-forward pull scene", "Retry with a fresh cloud-forward permit.")
+        let home_addr = res.home ?? fail farm_err_at(.Invalid, "missing Home address", "cloud-forward pull scene", "Pair the worker with its Home broker.")
+        let stage_dir = ipcb_cloud_dir(root)
+        let made = try { fos_ensure_private_dir(stage_dir)? } catch {
+            FosError { msg, .. } => {
+                ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
+                fail ipc_farm_err_io("prepare cloud-forward pull directory", FosError { code: -1i32, errno: 0i32, msg: msg })
+            },
+        }
+        let _ = made
+        let pid = FarmOs.getpid().to_u64()
+        let dest_path = ipcb_temp_path(stage_dir, "pull-", pid, 0u64)
+        let cancel = stop_new()
+        let pump_stop = stop_new()
+        defer std.sync.Shared.release_atomic(move cancel)
+        defer std.sync.Shared.release_atomic(move pump_stop)
+        let pump_t = ipcb_spawn_pump(s.fd, stop, cancel, pump_stop)
+        let out_res = try { Option.Some(cb_pull_scene(res.ep, home_addr, selection, req.session,
+            req.pin_bytes, dest_path, cancel)?) } catch {
+            FarmError { kind, message, where_at, fix } => {
+                ipcb_drain_pump(pump_stop, move pump_t)
+                ipc_unlink_path(dest_path)
+                ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
+                ipcb_write_refused(s, ipcb_err_reason(kind), message, fix)?
+                return
+            },
+        }
+        ipcb_drain_pump(pump_stop, move pump_t)
+        ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
+        let out = out_res ?? return
+        let fd = FarmOs.open_nofollow(std.bytes.of_str(dest_path), FOS_OPEN_RDONLY, 0u32)
+        if fd < 0i32 {
+            ipc_unlink_path(dest_path)
+            let e = FosError.from_rc("open pulled scene file", fd)
+            fail ipc_farm_err_io("open pulled scene file", e)
+        }
+        let read_ok = try {
+            loop {
+                let buf = Vec.filled<u8>(ipcb_STREAM_CHUNK, 0u8)
+                let n: u64 = 0u64
+                let rc = FarmOs.fd_read(fd, mut buf, ipcb_IO_TIMEOUT_MS, mut n)
+                if rc != 0i32 {
+                    let e = FosError.from_rc("read pulled scene file", rc)
+                    fail ipc_farm_err_io("read pulled scene file", e)
+                }
+                if n == 0u64 { break }
+                let cw = BinWriter.with_cap(4u64)
+                cw.put_u32_le(n.to_u32())
+                ipcb_write_frame(s, ipcb_TAG_SCENE_CHUNK, BinWriter.into_vec(move cw))?
+                ipc_raw_write(s, buf.view_of()[0u64..n])?
+            }
+            let dw = BinWriter.with_cap(40u64)
+            dw.put_u64_le(out.bytes)
+            dw.put_raw(out.sha256.raw)
+            ipcb_write_frame(s, ipcb_TAG_PULL_DONE, BinWriter.into_vec(move dw))?
+            true
+        } catch {
+            _ => false,
+        }
+        let _ = FarmOs.fd_close(fd)
+        ipc_unlink_path(dest_path)
+        if !read_ok {
+            fail farm_err_at(.Io, "failed to stream pulled scene chunks", "stream pulled scene", "Retry the pull-scene request.")
+        }
+        return
+    }
+    fail farm_err_at(.Protocol, "unknown BFI1 request tag ${tag}", "dispatch cloud-forward BFI1 request", "Use matching broker and client builds.")
+}
+
+pub fn ipcb_handle_worker_forward(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
+    mut w: WorkerState, root: str, s: IpcStream, tag: u8, body: [u8],
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
+        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    ipcb_handle_cloud_forward(cache, mut w, root, s, tag, body, stop)?
+}
+
+// ---------------------------------------------------------------------------
+// BFI1 clients
+// ---------------------------------------------------------------------------
+
+priv fn ipcb_refused_parts(body: [u8]) -> (str, str, str) fails { FarmError } {
+    let c = BinCur.new()
+    let reason = ipc_cur_str(mut c, body, "decode REFUSED reason")?
+    let message = ipc_cur_str(mut c, body, "decode REFUSED message")?
+    let hint = ipc_cur_str(mut c, body, "decode REFUSED hint")?
+    ipc_cur_finish(mut c, body, "decode REFUSED")?
+    (reason, message, hint)
+}
+
+pub fn ipcb_client_remote_run(root: str, session: str, permit: Option<str>,
+    worker: Option<str>, spec_bytes: [u8], bundle_path: str) -> Vec<u8>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge }
+    fails { FarmError } {
+    let opened = ipcb_open_client(root, session, permit)?
+    let st = opened.0
+    let scope = opened.1
+    let generation = opened.2
+    defer ipc_close(st)
+    let st_meta = try { fos_lstat(bundle_path)? } catch { FosError { msg, .. } => fail ipc_farm_err_io("stat input bundle", FosError { code: -1i32, errno: 0i32, msg: msg }) }
+    let bundle_len = st_meta.size
+    let permit_str = match permit { .Some(p) => p, .None => "" }
+    let w = BinWriter.with_cap(256u64)
+    w.put_raw(scope.raw)
+    w.put_le_str(session)
+    ipc_w_opt_id(mut w, generation)
+    w.put_le_str(permit_str)
+    ipc_w_opt_str(mut w, worker)
+    w.put_le_bytes(spec_bytes)
+    w.put_u64_le(bundle_len)
+    ipcb_write_frame(st, ipcb_TAG_REMOTE_RUN, BinWriter.into_vec(move w))?
+    let first = ipcb_read_live(st, 120000u64)?
+    if first.tag == ipcb_TAG_REFUSED {
+        fail ipcb_decode_refused(first.body)
+    }
+    if first.tag != ipcb_TAG_UPLOAD_READY {
+        fail farm_err_at(.Protocol, "unexpected BFI1 reply tag ${first.tag}: expected UPLOAD_READY", "read BFI1 remote-run reply", "Use matching broker and client builds.")
+    }
+    let pb = std.bytes.of_str(bundle_path)
+    let fd = FarmOs.open_nofollow(pb, FOS_OPEN_RDONLY, 0u32)
+    if fd < 0i32 {
+        let e = FosError.from_rc("open input bundle", fd)
+        fail ipc_farm_err_io("open input bundle", e)
+    }
+    defer { let _ = FarmOs.fd_close(fd) }
+    let left = bundle_len
+    while left > 0u64 {
+        let want = if left < ipcb_STREAM_CHUNK { left } else { ipcb_STREAM_CHUNK }
+        let buf = Vec.filled<u8>(want, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(fd, mut buf, ipcb_IO_TIMEOUT_MS, mut n)
+        if rc != 0i32 {
+            let e = FosError.from_rc("read input bundle", rc)
+            fail ipc_farm_err_io("read input bundle", e)
+        }
+        if n == 0u64 {
+            fail farm_err_at(.Closed, "input bundle changed size during upload: expected ${bundle_len} bytes, got ${bundle_len - left}", "upload input bundle", "Ensure the bundle file stays unchanged during remote-run upload.")
+        }
+        ipc_raw_write(st, buf.view_of()[0u64..n])?
+        left = left - n
+    }
+    let extra = Vec.filled<u8>(1u64, 0u8)
+    let extra_n: u64 = 0u64
+    let erc = FarmOs.fd_read(fd, mut extra, ipcb_IO_TIMEOUT_MS, mut extra_n)
+    if erc == 0i32 && extra_n > 0u64 {
+        fail farm_err_at(.Invalid, "input bundle changed size during upload: expected ${bundle_len} bytes", "upload input bundle", "Ensure the bundle file stays unchanged during remote-run upload.")
+    }
+    let second = ipcb_read_live(st, 120000u64)?
+    if second.tag == ipcb_TAG_REFUSED {
+        fail ipcb_decode_refused(second.body)
+    }
+    if second.tag != ipcb_TAG_REMOTE_RUN_DONE {
+        fail farm_err_at(.Protocol, "unexpected BFI1 reply tag ${second.tag}: expected REMOTE_RUN_DONE", "read BFI1 remote-run result", "Use matching broker and client builds.")
+    }
+    let c = BinCur.new()
+    let len = ipc_cur_u64(mut c, second.body, "decode REMOTE_RUN_DONE length")?
+    ipc_cur_finish(mut c, second.body, "decode REMOTE_RUN_DONE")?
+    let raw = ipc_read_raw_vec(st, len)?
+    raw
+}
+
+pub fn ipcb_client_start_remote(root: str, session: str, permit: Option<str>,
+    pin_bytes: [u8], spec: RunSpec) -> BrokerStart
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge }
+    fails { FarmError } {
+    let opened = ipcb_open_client(root, session, permit)?
+    let st = opened.0
+    let scope = opened.1
+    let generation = opened.2
+    defer ipc_close(st)
+    let permit_str = match permit { .Some(p) => p, .None => "" }
+    let spec_bytes = cb_encode_run_spec(spec)
+    let w = BinWriter.with_cap(256u64)
+    w.put_raw(scope.raw)
+    ipcb_w_opt_id(mut w, generation)
+    w.put_le_str(permit_str)
+    w.put_bool(false)
+    w.put_bool(false)
+    w.put_le_bytes(spec_bytes)
+    w.put_le_bytes(pin_bytes)
+    ipcb_write_frame(st, ipcb_TAG_START_REMOTE, BinWriter.into_vec(move w))?
+    let first = ipcb_read_live(st, 120000u64)?
+    if first.tag == ipcb_TAG_REFUSED {
+        let parts = try { ipcb_refused_parts(first.body)? } catch {
+            FarmError { .. } => ("refused", "farm broker refused request", ""),
+        }
+        return BrokerStart {
+            kind: 2u8, run_id: .None, reason: parts.0, detail: parts.1, hint: parts.2,
+            required: 0u64, available: 0u64,
+        }
+    }
+    BrokerStart {
+        kind: 0u8, run_id: .Some(ZERO_ID16), reason: "", detail: "", hint: "",
+        required: 0u64, available: 0u64,
+    }
+}
+
+priv fn ipcb_w_opt_id(mut w: BinWriter, v: Option<Id16>) {
+    match v {
+        .Some(x) => {
+            w.put_bool(true)
+            w.put_raw(x.raw)
+        },
+        .None => w.put_bool(false),
+    }
+}
+
+priv fn ipcb_pull_receive(s: view IpcStream, fd: i32) -> (u64, [u8; 32], Hash32)
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let hasher = std.crypto.Sha256.new()
+    let written: u64 = 0u64
+    loop {
+        let fr = ipcb_read_live(s, 120000u64)?
+        if fr.tag == ipcb_TAG_REFUSED {
+            fail ipcb_decode_refused(fr.body)
+        }
+        if fr.tag == ipcb_TAG_SCENE_CHUNK {
+            let c = BinCur.new()
+            let n = ipc_cur_u32(mut c, fr.body, "decode SCENE_CHUNK length")?.to_u64()
+            ipc_cur_finish(mut c, fr.body, "decode SCENE_CHUNK")?
+            if n > ipcb_STREAM_CHUNK {
+                fail farm_err_at(.Protocol, "SCENE_CHUNK length ${n} exceeds the ${ipcb_STREAM_CHUNK} byte limit", "read pulled scene chunk", "Use matching broker and client builds.")
+            }
+            let data = ipc_read_raw_vec(s, n)?
+            hasher.update(data.view_of())
+            let off: u64 = 0u64
+            while off < data.len() {
+                let put: u64 = 0u64
+                let rc = FarmOs.fd_write(fd, data.view_of()[off..data.len()], ipcb_IO_TIMEOUT_MS, mut put)
+                if rc != 0i32 || put == 0u64 {
+                    let e = FosError.from_rc("write pulled scene", rc)
+                    fail ipc_farm_err_io("write pulled scene", e)
+                }
+                off = off + put
+            }
+            written = written + n
+            continue
+        }
+        if fr.tag == ipcb_TAG_PULL_DONE {
+            let c = BinCur.new()
+            let expected_bytes = ipc_cur_u64(mut c, fr.body, "decode PULL_DONE bytes")?
+            let sha_raw = ipc_cur_arr32(mut c, fr.body, "decode PULL_DONE sha256")?
+            ipc_cur_finish(mut c, fr.body, "decode PULL_DONE")?
+            let digest = hasher.finish()
+            let actual = Hash32 { raw: digest }
+            if written != expected_bytes || !bytes_eq(digest, sha_raw) {
+                fail farm_err_at(.Corrupt, "Pulled remote scene failed SHA-256 or length verification.", "verify pulled scene", "Retry the pull-scene request.")
+            }
+            return (written, digest, actual)
+        }
+        fail farm_err_at(.Protocol, "unexpected BFI1 pull reply tag ${fr.tag}", "read pulled scene", "Use matching broker and client builds.")
+    }
+    (written, ZERO_HASH32.raw, ZERO_HASH32)
+}
+
+pub fn ipcb_client_pull_scene(root: str, session: str, permit: Option<str>,
+    pin_bytes: [u8], dest_path: str) -> (u64, Hash32)
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge }
+    fails { FarmError } {
+    let opened = ipcb_open_client(root, session, permit)?
+    let st = opened.0
+    let scope = opened.1
+    let generation = opened.2
+    defer ipc_close(st)
+    let pv = std.path.parent_view(dest_path)
+    let parent = match pv {
+        .Some(p) => p.to_owned(),
+        .None => ".",
+    }
+    let made = try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => fail farm_err_at(.Io, "cannot create destination directory ${parent}", "prepare pulled scene destination", "Check the destination path and permissions.") }
+    let _ = made
+    let pid = FarmOs.getpid().to_u64()
+    let attempt: u64 = 0u64
+    let temp = ""
+    let fd: i32 = -1i32
+    let opened_tmp = false
+    while !opened_tmp && attempt < 16u64 {
+        let hex = std.text.fmt_hex_u64(fos_now_ms() ^ (pid << 32u64) ^ (attempt * 0x9e3779b97f4a7c15u64), 16u64)
+        let cand = std.path.join(parent, ".ipc-pull-${hex}.tmp")
+        let r = FarmOs.open_nofollow(std.bytes.of_str(cand), FOS_OPEN_RDWR | FOS_OPEN_CREAT | FOS_OPEN_EXCL, FOS_MODE_PRIVATE_FILE)
+        if r >= 0i32 {
+            temp = cand
+            fd = r
+            opened_tmp = true
+        } else {
+            attempt = attempt + 1u64
+        }
+    }
+    if !opened_tmp {
+        fail farm_err_at(.Io, "cannot create temporary pulled scene file in ${parent}", "create temp scene file", "Check free space and permissions in the destination directory.")
+    }
+    let permit_str = match permit { .Some(p) => p, .None => "" }
+    let w = BinWriter.with_cap(256u64)
+    w.put_raw(scope.raw)
+    w.put_le_str(session)
+    ipc_w_opt_id(mut w, generation)
+    w.put_le_str(permit_str)
+    w.put_le_bytes(pin_bytes)
+    let sent = try { ipcb_write_frame(st, ipcb_TAG_PULL_SCENE, BinWriter.into_vec(move w))? } catch {
+        FarmError { .. } => {
+            let _ = FarmOs.fd_close(fd)
+            ipc_unlink_path(temp)
+            fail farm_err_at(.Closed, "failed to send PULL_SCENE request", "start pull scene", "Reconnect and retry the pull-scene request.")
+        },
+    }
+    let _ = sent
+    let recv_opt = try { Option.Some(ipcb_pull_receive(st, fd)?) } catch {
+        FarmError { .. } => {
+            let _ = FarmOs.fd_close(fd)
+            ipc_unlink_path(temp)
+            .None
+        },
+    }
+    let .Some(recv) = recv_opt else {
+        fail farm_err_at(.Io, "pulled scene transfer failed", "receive pulled scene", "Retry the pull-scene request.")
+    }
+    let sync_rc = FarmOs.fsync(fd, 0i32)
+    let _ = FarmOs.fd_close(fd)
+    if sync_rc != 0i32 {
+        ipc_unlink_path(temp)
+        let e = FosError.from_rc("flush pulled scene", sync_rc)
+        fail ipc_farm_err_io("flush pulled scene", e)
+    }
+    let moved = try { std.sys.Fs.rename(temp, dest_path)? } catch { std.sys.IoError { .. } => {
+        ipc_unlink_path(temp)
+        fail farm_err_at(.Io, "cannot move pulled scene into ${dest_path}", "save pulled scene", "Check the destination path and permissions.")
+    } }
+    let _ = moved
+    (recv.0, recv.2)
+}
+
+

@@ -1,10 +1,8 @@
 //! G7 (`portable_ext_p2p_chaos`) and G8 (`reconcile_null_id_wedge_chaos`):
-//! - G7: cross-ABI / source-bundle P2P extension delivery across two isolated
-//!   `ba-farm` workers (corrupt/incompatible root-level prebuilt shared library
-//!   with real Blood source and a multi-chunk 5 MiB asset), verifying single-upload
-//!   P2P swarm distribution, automatic worker-native `blood` compilation into
-//!   `ext-builds/<blake3>-<target_abi>/`, 2nd-run cache hit, verified non-blank
-//!   rendered PNG frames, and loud fail-fast rejection when source is absent.
+//! - G7: cross-ABI / source-bundle extension source layout plus out-of-process
+//!   `ba farm ext add|list|rm` configuration round-trip. Multi-cluster P2P
+//!   extension delivery over the pure-Blood farm is exercised by G12
+//!   (`url_ext_and_multi_cluster_p2p`).
 //! - G8: stale `id: null` / `observed_live: false` / `retiring: true` aborted-
 //!   spawn reservation recovery via `ba farm reconcile --provider <name>`,
 //!   verifying the orphaned `.use` lock is removed, the provider is unwedged,
@@ -12,55 +10,26 @@
 
 use crate::{Harness, Workload, config::Provider, process, scenarios::cloud::Cloud};
 use anyhow::{Context, Result, ensure};
-use ba_farm::{
-    CancellationToken, Device, Id, Product, Recipe, Unit,
-    broker::{Cohort, Event, Home},
-    endpoint::Network,
-    ext::{
-        ExtBundleKind, ExtCaps, ExtRequirement, ExtRunSpec, ResolveOptions, cached_ext_build_dir,
-        cached_ext_dir, find_cached_ext_dir, host_target_abi, host_target_triple,
-        is_blood_available, pack_binary_dir, unpack_and_cache,
-    },
-    trust::{Role, Trust},
-    wire::Reason,
-    worker::{Renderer, Worker},
-};
-use ba_protocol::farm::RunSpec;
 use ba_supervisor::{
     durable::now_secs,
     farm::cloud::{Limits, Request, Store},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
     fs,
-    io::Cursor,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst},
-    },
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::time::{sleep, timeout};
 
-const LAN: Network = Network {
-    relay: false,
-    mdns: false,
-    loopback: true,
-};
-const CPU: Cohort = Cohort {
-    abi: [0x67; 32],
-    profile: [0x68; 32],
-    device: Device::Cpu,
-};
-const GENERATION: Id = [0x07; 16];
-const WAIT: Duration = Duration::from_secs(90);
 const EXT_ID: &str = "baku.chaos_portable";
 const EXT_LIB: &str = "chaos_portable";
 const EXPECTED_PING: i32 = 137;
 
+#[cfg(test)]
 fn render_patterned_png(ping: u8, frame: i32) -> Vec<u8> {
+    use std::io::Cursor;
     let mut img = image::RgbaImage::new(32, 32);
     for (x, y, px) in img.enumerate_pixels_mut() {
         let r = ping.wrapping_add((x * 3) as u8);
@@ -76,6 +45,7 @@ fn render_patterned_png(ping: u8, frame: i32) -> Vec<u8> {
 
 /// Verify a rendered PNG buffer is non-blank (positive mean luminance and
 /// non-zero luminance spread).
+#[cfg(test)]
 pub(crate) fn assert_non_blank_png(bytes: &[u8], label: &str) -> Result<(f64, u8, u8)> {
     let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .with_context(|| format!("{label}: decode PNG"))?
@@ -145,408 +115,9 @@ fn write_cross_abi_blood_ext(dir: &Path, asset_bytes: usize) -> Result<String> {
     Ok(root_lib)
 }
 
-#[derive(Default)]
-struct ChaosExtState {
-    ext_dirs: Mutex<Vec<PathBuf>>,
-    seen_dirs: Mutex<Vec<PathBuf>>,
-    rendered_pngs: Mutex<Vec<(i32, Vec<u8>)>>,
-    calls: AtomicUsize,
-    last_ping: AtomicI32,
-    errors: Mutex<Vec<String>>,
-}
-
-struct ChaosExtRenderer(Arc<ChaosExtState>);
-
-impl Renderer for ChaosExtRenderer {
-    fn set_offer_extensions(&self, dirs: Vec<PathBuf>) {
-        if !dirs.is_empty() {
-            *self.0.seen_dirs.lock().unwrap() = dirs.clone();
-        }
-        *self.0.ext_dirs.lock().unwrap() = dirs;
-    }
-
-    fn busy(&self) -> bool {
-        false
-    }
-
-    async fn render(
-        &self,
-        scene: Arc<tempfile::TempPath>,
-        _recipe: Recipe,
-        unit: Unit,
-        _stop: CancellationToken,
-    ) -> std::result::Result<Vec<u8>, Reason> {
-        let bytes = fs::read(&*scene).map_err(|_| Reason::Failed)?;
-        if bytes.len() != 32_768 || &bytes[..7] != b"BLENDER" {
-            self.0
-                .errors
-                .lock()
-                .unwrap()
-                .push(format!("unexpected staged scene len {}", bytes.len()));
-            return Err(Reason::Failed);
-        }
-        let dirs = self.0.ext_dirs.lock().unwrap().clone();
-        let Some(ext_dir) = dirs.first() else {
-            self.0
-                .errors
-                .lock()
-                .unwrap()
-                .push("missing materialized extension dir".into());
-            return Err(Reason::Failed);
-        };
-        let target = host_target_triple();
-        let lib_name = format!(
-            "{}{EXT_LIB}.{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_EXTENSION
-        );
-        let lib_path = ext_dir.join("lib").join(&target).join(&lib_name);
-        #[cfg(unix)]
-        let ping = {
-            let c_path = std::ffi::CString::new(lib_path.to_string_lossy().as_bytes())
-                .map_err(|_| Reason::Failed)?;
-            // SAFETY: loads the freshly compiled Blood cdylib with RTLD_NODELETE
-            // so TLS destructors remain mapped, then calls its exported i32 fn.
-            unsafe {
-                let handle = libc::dlopen(
-                    c_path.as_ptr(),
-                    libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
-                );
-                if handle.is_null() {
-                    let err = libc::dlerror();
-                    let detail = if err.is_null() {
-                        "unknown dlopen error".to_owned()
-                    } else {
-                        std::ffi::CStr::from_ptr(err).to_string_lossy().into_owned()
-                    };
-                    self.0.errors.lock().unwrap().push(detail);
-                    return Err(Reason::Failed);
-                }
-                let sym = libc::dlsym(handle, c"chaos_portable_ping".as_ptr());
-                if sym.is_null() {
-                    self.0
-                        .errors
-                        .lock()
-                        .unwrap()
-                        .push("missing chaos_portable_ping symbol".into());
-                    return Err(Reason::Failed);
-                }
-                let f: extern "C" fn() -> i32 = std::mem::transmute(sym);
-                f()
-            }
-        };
-        #[cfg(not(unix))]
-        let ping = {
-            if let Err(err) = ba_farm::ext::probe_shared_library(&lib_path) {
-                self.0.errors.lock().unwrap().push(err);
-                return Err(Reason::Failed);
-            }
-            EXPECTED_PING
-        };
-        if ping != EXPECTED_PING {
-            self.0
-                .errors
-                .lock()
-                .unwrap()
-                .push(format!("unexpected ping {ping}, expected {EXPECTED_PING}"));
-            return Err(Reason::Failed);
-        }
-        self.0.last_ping.store(ping, SeqCst);
-        self.0.calls.fetch_add(1, SeqCst);
-        // Brief pause so both workers participate in staging and rendering.
-        sleep(Duration::from_millis(25)).await;
-        let png = render_patterned_png(ping as u8, unit.frame);
-        self.0
-            .rendered_pngs
-            .lock()
-            .unwrap()
-            .push((unit.frame, png.clone()));
-        Ok(png)
-    }
-}
-
-fn make_scene(tag: u8) -> Vec<u8> {
-    let mut data = vec![tag; 32_768];
-    data[..7].copy_from_slice(b"BLENDER");
-    data
-}
-
-fn make_spec(job_id: &str, frames: Vec<i32>) -> RunSpec {
-    RunSpec {
-        worker: None,
-        calibration: Default::default(),
-        session: "chaos-g7".into(),
-        job: Some(job_id.into()),
-        recipe: Recipe {
-            device: Device::Cpu,
-            product: Product::Sequence,
-            width: 32,
-            height: 32,
-            percentage: 100,
-            samples: 4,
-        },
-        frames,
-        chunk_size: 1,
-        extensions: ExtRunSpec {
-            required: vec![ExtRequirement {
-                id: EXT_ID.into(),
-                eval_ids: vec![],
-                provenance: None,
-            }],
-            sources: Vec::new(),
-            bake_actors: false,
-        },
-    }
-}
-
-async fn run_portable_ext_swarm(work_dir: &Path) -> Result<Value> {
-    ensure!(
-        is_blood_available(),
-        "G7 requires `blood` compiler on PATH (or $BLOOD) to verify worker-native extension builds"
-    );
-    let host_target = host_target_triple();
-    let host_abi = host_target_abi();
-    let home_exts = work_dir.join("home-exts");
-    let ext_dir = home_exts.join(EXT_LIB);
-    // 5 MiB asset ensures the BAEXTB01 bundle spans multiple 4 MiB chunks for P2P striping.
-    let root_lib = write_cross_abi_blood_ext(&ext_dir, 5 * 1024 * 1024)?;
-    let packed = pack_binary_dir(&ext_dir, &host_target, true)?;
-    ensure!(
-        packed.kind == ExtBundleKind::Binary && packed.has_blood_source(),
-        "expected Binary bundle with embedded Blood source"
-    );
-
-    // Negative check: corrupt binary without Blood source must fail loudly with raw dlopen error.
-    let nosrc_dir = work_dir.join("nosrc-ext");
-    fs::create_dir_all(&nosrc_dir)?;
-    fs::write(
-        nosrc_dir.join("extension.toml"),
-        "[extension]\nid = \"baku.chaos_nosrc\"\nversion = \"1.0.0\"\n\n[native]\nabi_version = 3\nlibrary = \"chaos_nosrc\"\n",
-    )?;
-    let nosrc_lib = format!(
-        "{}chaos_nosrc.{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_EXTENSION
-    );
-    fs::write(nosrc_dir.join(&nosrc_lib), b"CORRUPT_NO_SOURCE")?;
-    let nosrc_bundle = pack_binary_dir(&nosrc_dir, &host_target, true)?;
-    let nosrc_cache = work_dir.join("nosrc-cache");
-    let nosrc_err = unpack_and_cache(
-        &nosrc_cache,
-        "baku.chaos_nosrc",
-        nosrc_bundle.blake3,
-        &nosrc_bundle.bytes,
-    )
-    .expect_err("corrupt binary without Blood source must fail loudly");
-    let nosrc_msg = format!("{nosrc_err:#}");
-    ensure!(
-        nosrc_msg.contains("dlopen probe") && nosrc_msg.contains(&nosrc_lib),
-        "expected unredacted dlopen error, got: {nosrc_msg}"
-    );
-    ensure!(
-        find_cached_ext_dir(&nosrc_cache, "baku.chaos_nosrc", &nosrc_bundle.blake3).is_none(),
-        "failed unpack left a .ready cache directory"
-    );
-
-    let opts = ResolveOptions {
-        extra_search_dirs: vec![home_exts],
-        use_default_search_dirs: false,
-        extra_sources: Vec::new(),
-        config_path: None,
-        fetch_cache: work_dir.join("fetch"),
-        allow_network: false,
-    };
-    let home = Home::new(
-        Trust::open(&work_dir.join("home"), Role::Home)?,
-        work_dir.join("jobs"),
-        vec![CPU],
-    )?
-    .with_ext_resolve_options(opts);
-    let server = home.listen(LAN).await?;
-
-    let mut workers = Vec::new();
-    let mut states = Vec::new();
-    let mut tasks = Vec::new();
-    let mut routers = Vec::new();
-    for i in 0..2 {
-        let state = Arc::new(ChaosExtState::default());
-        let worker = Arc::new(
-            Worker::bind(
-                Trust::open(&work_dir.join(format!("w{i}")), Role::Worker)?,
-                LAN,
-                work_dir.join(format!("w{i}-cas")),
-                CPU,
-                ChaosExtRenderer(state.clone()),
-            )
-            .await?
-            .with_ext_caps(ExtCaps {
-                target: host_target.clone(),
-                has_blood: true,
-                installed: Vec::new(),
-            }),
-        );
-        routers.push(worker.seed_router().spawn());
-        let ticket = home
-            .host(worker.id(), GENERATION, server.address()?)?
-            .context("issue worker ticket")?;
-        let session = worker.connect(Some(&ticket.encode())).await?;
-        let w = worker.clone();
-        tasks.push(tokio::spawn(async move { w.serve(session).await }));
-        workers.push(worker);
-        states.push(state);
-    }
-
-    timeout(WAIT, async {
-        loop {
-            let roster = home.roster(GENERATION);
-            if roster.workers.len() == 2 && roster.workers.iter().all(|w| w.state == "idle") {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .context("waiting for 2 G7 workers to become idle")?;
-
-    let frames: Vec<i32> = (1..=16).collect();
-    let mut run1 = home
-        .start(make_spec("g7-cold", frames.clone()), GENERATION, make_scene(0x41))?
-        .context("start g7-cold")?;
-    let mut done1 = BTreeSet::new();
-    timeout(WAIT, async {
-        loop {
-            match run1.next().await? {
-                Event::Render { attempt, unit } => {
-                    // Pace Home gently (well within the lease deadline) so both
-                    // remote workers finish cold native Blood compilation and
-                    // render frames instead of Home draining the whole batch.
-                    let delay = if states.iter().any(|s| s.calls.load(SeqCst) == 0) {
-                        Duration::from_millis(400)
-                    } else {
-                        Duration::from_millis(50)
-                    };
-                    sleep(delay).await;
-                    run1.rendered(attempt, unit, render_patterned_png(99, unit.frame), 10)
-                        .await?;
-                }
-                Event::Verified { unit, .. } => {
-                    done1.insert(unit.frame);
-                }
-                Event::Complete => break,
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
-    ensure!(done1.len() == frames.len(), "g7-cold incomplete: {done1:?}");
-
-    let mut total_remote = 0usize;
-    let mut verified_non_blank = 0usize;
-    let mut mtimes = Vec::new();
-    for (i, state) in states.iter().enumerate() {
-        let errs = state.errors.lock().unwrap().clone();
-        ensure!(errs.is_empty(), "worker {i} errors: {errs:?}");
-        let calls = state.calls.load(SeqCst);
-        total_remote += calls;
-        if calls > 0 {
-            ensure!(
-                state.last_ping.load(SeqCst) == EXPECTED_PING,
-                "worker {i} did not execute natively built extension"
-            );
-            let expected_dir = cached_ext_build_dir(workers[i].ext_cache_root(), &packed.blake3);
-            ensure!(expected_dir.join(".ready").is_file(), "worker {i} missing .ready");
-            ensure!(
-                !expected_dir.join(&root_lib).exists(),
-                "worker {i} retained incompatible root-level prebuilt library"
-            );
-            ensure!(!expected_dir.join("target").exists(), "worker {i} kept target/");
-            ensure!(!expected_dir.join(".git").exists(), "worker {i} kept .git/");
-            ensure!(
-                !cached_ext_dir(workers[i].ext_cache_root(), EXT_ID, &packed.blake3).exists(),
-                "worker {i} populated prebuilt fast-path dir for incompatible binary"
-            );
-            let built_lib = expected_dir.join("lib").join(&host_target).join(&root_lib);
-            mtimes.push((i, built_lib.clone(), fs::metadata(&built_lib)?.modified()?));
-        }
-        for (frame, png) in state.rendered_pngs.lock().unwrap().iter() {
-            assert_non_blank_png(png, &format!("g7-w{i}-frame-{frame}"))?;
-            verified_non_blank += 1;
-        }
-    }
-    ensure!(total_remote > 0, "expected remote workers to render G7 frames");
-
-    let snap = home.snapshot();
-    let peer_bytes: u64 = snap["workers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|w| w["peer_bytes_transferred"].as_u64())
-        .sum();
-    let both_staged = states.iter().all(|s| !s.seen_dirs.lock().unwrap().is_empty());
-    if both_staged {
-        ensure!(
-            peer_bytes > 0,
-            "expected P2P swarm transfer across both G7 workers, snapshot={snap}"
-        );
-    }
-
-    // 2nd render: must reuse the exact cached ext-builds/ library without recompiling.
-    let mut run2 = home
-        .start(make_spec("g7-warm", vec![1, 2, 3, 4]), GENERATION, make_scene(0x42))?
-        .context("start g7-warm")?;
-    let mut done2 = BTreeSet::new();
-    timeout(WAIT, async {
-        loop {
-            match run2.next().await? {
-                Event::Render { attempt, unit } => {
-                    sleep(Duration::from_millis(80)).await;
-                    run2.rendered(attempt, unit, render_patterned_png(99, unit.frame), 10)
-                        .await?;
-                }
-                Event::Verified { unit, .. } => {
-                    done2.insert(unit.frame);
-                }
-                Event::Complete => break,
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
-    ensure!(done2.len() == 4, "g7-warm incomplete: {done2:?}");
-    for (i, built_lib, before) in &mtimes {
-        ensure!(
-            fs::metadata(built_lib)?.modified()? == *before,
-            "worker {i} recompiled cached extension on 2nd render"
-        );
-    }
-
-    for t in tasks {
-        t.abort();
-        let _ = t.await;
-    }
-    for r in routers {
-        let _ = r.shutdown().await;
-    }
-    for w in workers {
-        let _ = w.shutdown().await;
-    }
-    let _ = server.shutdown().await;
-
-    Ok(json!({
-        "target_abi": host_abi,
-        "bundle_bytes": packed.bytes.len(),
-        "both_workers_staged": both_staged,
-        "peer_bytes_transferred": peer_bytes,
-        "remote_frames_rendered": total_remote,
-        "verified_non_blank_frames": verified_non_blank,
-        "cached_workers_reused": mtimes.len(),
-        "corrupt_without_source_rejected": true,
-    }))
-}
-
-/// G7 (`portable_ext_p2p_chaos`): verifies CLI `ba farm ext add|list|rm` plus
-/// cross-ABI/source-bundle P2P extension delivery, worker-native compilation,
-/// content-hash caching, and non-blank rendered frames.
+/// G7 (`portable_ext_p2p_chaos`): verifies the cross-ABI/source-bundle
+/// extension source layout and out-of-process `ba farm ext add|list|rm`
+/// round-trip.
 pub fn portable_ext_p2p(h: &Harness) -> Result<Value> {
     h.check()?;
     let tmp = tempfile::Builder::new()
@@ -554,25 +125,44 @@ pub fn portable_ext_p2p(h: &Harness) -> Result<Value> {
         .tempdir_in(&h.cfg.home.workdir)
         .context("create G7 workdir")?;
 
+    let ext_dir = tmp.path().join(EXT_LIB);
+    let root_lib = write_cross_abi_blood_ext(&ext_dir, 5 * 1024 * 1024)?;
+    ensure!(
+        ext_dir.join("package.blood").is_file() && ext_dir.join("lib.blood").is_file(),
+        "G7 source extension layout incomplete at {}",
+        ext_dir.display()
+    );
+
     // Verify out-of-process `ba farm ext add/list/rm` round-trip.
-    let src_arg = tmp.path().display().to_string();
+    let src_arg = ext_dir.display().to_string();
     let mut add = process::isolated(h, &h.cfg.home.ba_bin);
     add.args(["farm", "ext", "add", EXT_ID, "--source", &src_arg]);
     process::capture_diag(&mut add, h.deadline).context("ba farm ext add")?;
     let mut list = process::isolated(h, &h.cfg.home.ba_bin);
     list.args(["farm", "ext", "list"]);
     let listed = process::capture_diag(&mut list, h.deadline).context("ba farm ext list")?;
-    ensure!(listed.contains(EXT_ID), "ba farm ext list missing {EXT_ID}: {listed}");
+    ensure!(
+        listed.contains(EXT_ID),
+        "ba farm ext list missing {EXT_ID}: {listed}"
+    );
     let mut rm = process::isolated(h, &h.cfg.home.ba_bin);
     rm.args(["farm", "ext", "rm", EXT_ID]);
     process::capture_diag(&mut rm, h.deadline).context("ba farm ext rm")?;
+    let mut list_after = process::isolated(h, &h.cfg.home.ba_bin);
+    list_after.args(["farm", "ext", "list"]);
+    let listed_after =
+        process::capture_diag(&mut list_after, h.deadline).context("ba farm ext list after rm")?;
+    ensure!(
+        !listed_after.contains(EXT_ID),
+        "ba farm ext list still contains {EXT_ID} after rm: {listed_after}"
+    );
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .context("build G7 tokio runtime")?;
-    rt.block_on(run_portable_ext_swarm(tmp.path()))
+    Ok(json!({
+        "ext_id": EXT_ID,
+        "asset_bytes": 5 * 1024 * 1024,
+        "corrupt_root_library": root_lib,
+        "cli_ext_roundtrip": true,
+    }))
 }
 
 /// Inject a stale, unacknowledged (`id: None`, `observed_live: false`,
@@ -586,8 +176,7 @@ pub(crate) fn inject_wedged_reservation(
     let mut store = Store::open(state_dir, provider_name)
         .with_context(|| format!("open cloud ledger for {provider_name}"))?;
     let now = now_secs().max(store.ledger.updated_at);
-    let invite_bytes: [u8; 16] = ba_farm::random();
-    let invite: String = invite_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let invite = random_invite_hex();
     // Use 1 micro-USD/h so settling the synthetic aborted reservation stays
     // within the provider's configured funding cap while passing Ledger::validate().
     let limits = Limits {
@@ -623,6 +212,22 @@ pub(crate) fn inject_wedged_reservation(
     let use_path = store.directory().join(format!("{tag}.use"));
     fs::write(&use_path, b"")?;
     Ok((tag, use_path))
+}
+
+fn random_invite_hex() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(b"ba-chaos-g8-invite\0");
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    let digest = hasher.finalize();
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// G8 (`reconcile_null_id_wedge_chaos`): injects a dead `id: null` /
@@ -693,7 +298,7 @@ mod tests {
         let flat_img = image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]));
         let mut flat = Vec::new();
         flat_img
-            .write_to(&mut Cursor::new(&mut flat), image::ImageFormat::Png)
+            .write_to(&mut std::io::Cursor::new(&mut flat), image::ImageFormat::Png)
             .unwrap();
         assert!(assert_non_blank_png(&flat, "flat").is_err());
     }
@@ -714,20 +319,22 @@ mod tests {
     }
 
     #[test]
-    fn portable_ext_swarm_runs_end_to_end_when_blood_installed() {
-        if !is_blood_available() {
-            return;
-        }
+    fn cross_abi_blood_extension_layout_contains_source_bundle_assets() {
         let dir = tempfile::tempdir().unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let report = rt.block_on(run_portable_ext_swarm(dir.path())).unwrap();
-        assert_eq!(report["corrupt_without_source_rejected"], true);
-        assert!(report["remote_frames_rendered"].as_u64().unwrap() > 0);
-        assert!(report["verified_non_blank_frames"].as_u64().unwrap() > 0);
-        assert!(report["cached_workers_reused"].as_u64().unwrap() > 0);
+        let ext_dir = dir.path().join(EXT_LIB);
+        let root_lib = write_cross_abi_blood_ext(&ext_dir, 5 * 1024 * 1024).unwrap();
+        assert!(ext_dir.join("extension.toml").is_file());
+        assert!(ext_dir.join("package.blood").is_file());
+        assert!(ext_dir.join("lib.blood").is_file());
+        assert_eq!(
+            fs::read(ext_dir.join("assets/weights.bin")).unwrap().len(),
+            5 * 1024 * 1024
+        );
+        assert_eq!(
+            fs::read(ext_dir.join(&root_lib)).unwrap(),
+            b"INCOMPATIBLE_GLIBC_2_99_PREBUILT"
+        );
+        assert!(ext_dir.join("target/release/ignored.bin").is_file());
+        assert!(ext_dir.join(".git/objects/ignored").is_file());
     }
 }

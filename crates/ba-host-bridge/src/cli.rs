@@ -22,7 +22,7 @@ const CLI_COMPILE_LEGACY_BLOOD: u32 = 14;
 const CLI_COERCE_PROGRAM_RUN: u32 = 15;
 const CLI_MISPLACED_FLAG: u32 = 16;
 
-fn parse_globals(bytes: &[u8]) -> Result<Globals, String> {
+pub(crate) fn parse_globals(bytes: &[u8]) -> Result<Globals, String> {
     let kv = decode_bsl_kv(bytes)?;
     ch::parse_globals(&kv)
 }
@@ -45,7 +45,7 @@ pub(crate) fn dispatch(op: u32, globals_raw: &[u8], args_raw: &[u8]) -> i32 {
                     return 2;
                 }
             };
-            ba_daemon::engine_ops::set_direct_host_info(true, crate::common::direct_abi_tag());
+            crate::engine_ops::set_direct_host_info(true, crate::common::direct_abi_tag());
             ch::cli_init(&globals);
             0
         }
@@ -159,7 +159,7 @@ pub(crate) fn dispatch(op: u32, globals_raw: &[u8], args_raw: &[u8]) -> i32 {
                 let elapsed_ns = crate::common::monotonic_ns_now().saturating_sub(start_ns);
                 req_kv.push(("_elapsed_before_ns".to_owned(), elapsed_ns.to_string()));
             }
-            ba_daemon::engine_ops::set_direct_host_info(true, crate::common::direct_abi_tag());
+            crate::engine_ops::set_direct_host_info(true, crate::common::direct_abi_tag());
             ch::cli_program_run_rpc(&globals, &req_kv)
         }
         CLI_ENSURE_DAEMON => {

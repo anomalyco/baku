@@ -1,0 +1,1448 @@
+namespace ba_farm
+
+// Run-scoped, self-contained P2P CAS seeding authority on baku/seed/1.
+// Workers verify Home's signed RunToken offline on every stream; chunks are
+// fetched over the exact seed request header and Bao-encoded response.
+
+const swarm_DOMAIN: [u8; 20] = b"baku/swarm-token/v2\x00"
+const swarm_MAX_GRANT: u64 = 40960u64
+const swarm_MAX_CHUNKS: u64 = 28672u64
+const swarm_QUARANTINE_BASE_MS: u64 = 1000u64
+const swarm_QUARANTINE_MAX_MS: u64 = 15000u64
+const swarm_HELLO_MS: i64 = 5000i64
+const swarm_DIAL_RELAY_MS: i64 = 15000i64
+const swarm_PUNCH_MS: i64 = 5000i64
+const swarm_FETCH_MS: u64 = 90000u64
+const swarm_FETCH_I64: i64 = 90000i64
+const swarm_RELAY_BUDGET_REASON: u8 = 4u8
+const swarm_VERIFY_REASON: u8 = 6u8
+const swarm_TRANSFER_REASON: u8 = 7u8
+const swarm_UNREACHABLE_REASON: u8 = 8u8
+const swarm_TIMEOUT_REASON: u8 = 9u8
+
+pub struct SwarmPeer {
+    pub id: Hash32,
+    pub addr: EndpointAddr,
+    pub epoch: u64,
+}
+
+pub struct SwarmToken {
+    pub run: Id16,
+    pub issued: u64,
+    pub peers: Vec<SwarmPeer>,
+    pub producer: Option<Hash32>,
+    pub clusters: Vec<str>,
+    pub aux: bool,
+}
+
+pub struct SwarmActive {
+    pub run: Id16,
+    pub token: Vec<u8>,
+    pub owner: Owner,
+    pub deadline_ms: u64,
+    pub revoked: bool,
+    pub aux: bool,
+}
+
+priv struct SwarmHubExtra {
+    pub revoked_sigs: Vec<[u8; 64]>,
+    pub revoked_runs: Vec<Id16>,
+    pub leaves: Vec<ManChunk>,
+    pub expected: Vec<ManChunk>,
+    pub relay_used: u64,
+}
+
+pub struct SwarmHub {
+    pub home: Hash32,
+    pub local: Hash32,
+    pub local_epoch: u64,
+    pub token: Vec<u8>,
+    pub active: SwarmActive,
+    pub failed: Vec<SwarmPeerFailure>,
+    priv extra: SwarmHubExtra,
+}
+
+pub struct SwarmPeerFailure {
+    pub peer: Hash32,
+    pub count: u8,
+    pub retry_at_ms: Option<u64>,
+    pub reason: u8,
+}
+
+pub const swarm_STATUS_OK: u8 = 0u8
+pub const swarm_STATUS_NOT_FOUND: u8 = 1u8
+pub const swarm_STATUS_UNAUTHORIZED: u8 = 2u8
+pub const swarm_STATUS_REVOKED: u8 = 3u8
+pub const swarm_STATUS_RELAY_BUDGET: u8 = 4u8
+pub const swarm_TTL_S: u64 = 86400u64
+pub const swarm_MAX_RELAY_BYTES: u64 = 8589934592u64
+
+priv fn swarm_hash_eq(a: Hash32, b: Hash32) -> bool {
+    hash32_eq(a, b)
+}
+
+priv fn swarm_token_sig(token: [u8]) -> Option<[u8; 64]> {
+    if token.len() < 64u64 {
+        return .None
+    }
+    let off = token.len() - 64u64
+    let sig: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        sig[i] = token[off + i]
+        i = i + 1u64
+    }
+    .Some(sig)
+}
+
+priv fn swarm_decode_transport_addr_raw(mut c: BinCur, data: [u8]) -> TransportAddr fails { CodecError } {
+    let tag = c.get_var_u32(data)?
+    if tag == 0u32 {
+        let url = c.get_pc_str(data, data.len())?
+        return .Relay { url: url }
+    }
+    if tag == 1u32 {
+        let family = c.get_var_u32(data)?
+        if family == 0u32 {
+            let a = c.get_u8(data)?
+            let b = c.get_u8(data)?
+            let d = c.get_u8(data)?
+            let e = c.get_u8(data)?
+            let port = c.get_var_u16(data)?
+            let sa = SockAddr { ip: .V4 { octets: [a, b, d, e] }, port: port }
+            return .Ip { addr: sa }
+        }
+        if family == 1u32 {
+            let octets = c.get_arr16(data)?
+            let port = c.get_var_u16(data)?
+            let sa = SockAddr { ip: .V6 { octets: octets }, port: port }
+            return .Ip { addr: sa }
+        }
+        fail CodecError {
+            message: "unsupported IP address family tag ${family} in endpoint address; expected 0 (IPv4) or 1 (IPv6)",
+        }
+    }
+    fail CodecError {
+        message: "unsupported transport address tag ${tag} in endpoint address; expected 0 (Relay) or 1 (Ip)",
+    }
+}
+
+priv fn swarm_decode_endpoint_addr_raw(mut c: BinCur, data: [u8]) -> EndpointAddr fails { CodecError } {
+    let id = c.get_arr32(data)?
+    let count = c.get_var_u64(data)?
+    let rem = c.rem(data)
+    if count > rem / 2u64 {
+        fail CodecError {
+            message: "endpoint address declares ${count} addrs but only ${rem} byte(s) remain",
+        }
+    }
+    let addrs = Vec.with_capacity<TransportAddr>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let item = swarm_decode_transport_addr_raw(mut c, data)?
+        addrs.push(item)
+        i = i + 1u64
+    }
+    EndpointAddr { id: Hash32 { raw: id }, addrs: addrs }
+}
+
+priv fn swarm_token_decode_raw(body: [u8]) -> SwarmToken fails { CodecError } {
+    let c = BinCur.new()
+    let run = Id16 { raw: c.get_arr16(body)? }
+    let issued = c.get_var_u64(body)?
+    let count = c.get_var_u64(body)?
+    if count > MAX_PEERS {
+        fail CodecError {
+            message: "run token declares ${count} peers; the maximum is ${MAX_PEERS}",
+        }
+    }
+    let peers = Vec.with_capacity<SwarmPeer>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let addr = swarm_decode_endpoint_addr_raw(mut c, body)?
+        let epoch = c.get_var_u64(body)?
+        let id = addr.id
+        peers.push(SwarmPeer { id: id, addr: addr, epoch: epoch })
+        i = i + 1u64
+    }
+    let opt_tag = c.get_u8(body)?
+    let producer: Option<Hash32> = if opt_tag == 0u8 {
+        .None
+    } else if opt_tag == 1u8 {
+        let p = Hash32 { raw: c.get_arr32(body)? }
+        .Some(p)
+    } else {
+        fail CodecError {
+            message: "invalid producer option tag ${opt_tag}; expected 0 or 1",
+        }
+    }
+    let ccount = c.get_var_u64(body)?
+    if ccount > MAX_PEERS {
+        fail CodecError {
+            message: "run token declares ${ccount} clusters; the maximum is ${MAX_PEERS}",
+        }
+    }
+    let clusters = Vec.with_capacity<str>(ccount)
+    let j: u64 = 0u64
+    while j < ccount {
+        let cl = c.get_pc_str(body, body.len())?
+        clusters.push(cl)
+        j = j + 1u64
+    }
+    let aux = c.get_bool(body)?
+    c.finish(body)?
+    SwarmToken {
+        run: run,
+        issued: issued,
+        peers: peers,
+        producer: producer,
+        clusters: clusters,
+        aux: aux,
+    }
+}
+
+priv fn swarm_token_encode_body(token: SwarmToken) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.put_raw(token.run.raw)
+    w.put_var_u64(token.issued)
+    w.put_var_u64(token.peers.len())
+    for peer in token.peers {
+        let encoded = encode_endpoint_addr(peer.addr)
+        w.put_raw(encoded.view_of())
+        w.put_var_u64(peer.epoch)
+    }
+    match token.producer {
+        .Some(p) => {
+            w.put_u8(1u8)
+            w.put_raw(p.raw)
+        },
+        .None => {
+            w.put_u8(0u8)
+        },
+    }
+    w.put_var_u64(token.clusters.len())
+    for cl in token.clusters {
+        w.put_pc_str(cl)
+    }
+    w.put_bool(token.aux)
+    BinWriter.into_vec(move w)
+}
+
+priv fn swarm_validate_token_shape(token: SwarmToken) -> () fails { FarmError } {
+    let n = token.peers.len()
+    if n < 2u64 || n > MAX_PEERS {
+        fail farm_err_at(.Invalid, "run token must name 2..=${MAX_PEERS} peers, found ${n}", "swarm token", "Issue the token for a cohort of at least two and at most 32 peers.")
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            if swarm_hash_eq(token.peers[i].id, token.peers[j].id) {
+                fail farm_err_at(.Invalid, "run token repeats peer ${hex_encode_32(token.peers[i].id.raw)}", "swarm token", "Every peer id in a run token must be unique.")
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    if !token.clusters.is_empty() && token.clusters.len() != n {
+        fail farm_err_at(.Invalid, "run token cluster list length ${token.clusters.len()} does not match peer count ${n}", "swarm token", "Supply either no clusters or one cluster id per peer.")
+    }
+    if token.producer is .Some(p) {
+        let found = false
+        for peer in token.peers {
+            if swarm_hash_eq(peer.id, p) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail farm_err_at(.Invalid, "run token producer is not one of its peers", "swarm token", "Set producer to a peer id that appears in the peer list.")
+        }
+    }
+}
+
+pub fn swarm_token_sign(seed: Hash32, run: Id16, issued: u64, peers: Vec<SwarmPeer>, producer: Option<Hash32>, clusters: Vec<str>, aux: bool) -> Vec<u8> needs { std.sys.Clock } fails { FarmError } {
+    let i: u64 = 0u64
+    while i < peers.len() {
+        if !swarm_hash_eq(peers[i].id, peers[i].addr.id) {
+            fail farm_err_at(.Invalid, "run token peer id does not match its endpoint address id", "swarm token", "Keep SwarmPeer.id equal to SwarmPeer.addr.id.")
+        }
+        i = i + 1u64
+    }
+    let token = SwarmToken {
+        run: run,
+        issued: issued,
+        peers: peers.clone(),
+        producer: producer,
+        clusters: clusters.clone(),
+        aux: aux,
+    }
+    swarm_validate_token_shape(token.clone())?
+    let body = swarm_token_encode_body(token.clone())
+    let msg = Vec.with_capacity<u8>(swarm_DOMAIN.len() + body.len())
+    msg.push_bytes(swarm_DOMAIN)
+    msg.push_bytes(body.view_of())
+    if msg.len() + 64u64 > swarm_MAX_GRANT {
+        fail farm_err_at(.Invalid, "run token is too large: ${msg.len() + 64u64} bytes exceeds ${swarm_MAX_GRANT}", "swarm token", "Reduce peer addresses or cluster ids in the token.")
+    }
+    let sig = ed25519_sign(seed.raw, msg.view_of())
+    let out = Vec.with_capacity<u8>(msg.len() + 64u64)
+    out.push_bytes(msg.view_of())
+    out.push_bytes(sig)
+    out
+}
+
+pub fn swarm_token_verify(token: [u8], home: Hash32, expected_run: Option<Id16>, local: Owner) -> SwarmToken fails { FarmError } {
+    if token.len() > swarm_MAX_GRANT {
+        fail farm_err_at(.Auth, "run token is too large: ${token.len()} bytes exceeds ${swarm_MAX_GRANT}", "swarm token", "Use the Home-signed token without appending data.")
+    }
+    if token.len() < 64u64 + swarm_DOMAIN.len() + 1u64 {
+        fail farm_err_at(.Auth, "run token is truncated", "swarm token", "Use the complete Home-signed token bytes.")
+    }
+    let split = token.len() - 64u64
+    let message = token[0..split]
+    let sig: [u8; 64] = [0u8; 64]
+    let si: u64 = 0u64
+    while si < 64u64 {
+        sig[si] = token[split + si]
+        si = si + 1u64
+    }
+    if !ed25519_verify(home.raw, message, sig) {
+        fail farm_err_at(.Auth, "run token signature does not verify against the home key", "swarm token", "Ask Home for a freshly signed token for this run.")
+    }
+    if !bytes_starts_with(message, swarm_DOMAIN) {
+        fail farm_err_at(.Auth, "run token has the wrong signing domain", "swarm token", "Sign tokens with the baku/swarm-token/v2 domain prefix.")
+    }
+    let body = message[swarm_DOMAIN.len()..]
+    let decoded = try { swarm_token_decode_raw(body)? } catch {
+        CodecError { message } => fail farm_err_at(.Invalid, message, "swarm token", "Send a canonical postcard-encoded RunToken body with no trailing bytes."),
+    }
+    swarm_validate_token_shape(decoded.clone())?
+    if expected_run is .Some(run) {
+        if !id16_eq(decoded.run, run) {
+            fail farm_err_at(.Auth, "run token is for a different run", "swarm token", "Request a token issued for the exact run id being fetched.")
+        }
+    }
+    let has_local = false
+    for peer in decoded.peers {
+        if swarm_hash_eq(peer.id, local.peer) && peer.epoch == local.epoch {
+            has_local = true
+            break
+        }
+    }
+    if !has_local {
+        fail farm_err_at(.Auth, "run token does not name the local peer and epoch", "swarm token", "Ensure the token includes this peer id and its current epoch.")
+    }
+    decoded
+}
+
+priv fn swarm_make_extra() -> SwarmHubExtra {
+    SwarmHubExtra {
+        revoked_sigs: Vec.new<[u8; 64]>(),
+        revoked_runs: Vec.new<Id16>(),
+        leaves: Vec.new<ManChunk>(),
+        expected: Vec.new<ManChunk>(),
+        relay_used: 0u64,
+    }
+}
+
+pub fn swarm_hub_new(home: Hash32, local: Hash32, local_epoch: u64, token: Vec<u8>, now_ms: u64) -> SwarmHub needs { FarmOs, std.sys.Clock, std.sys.Fs } fails { FarmError } {
+    let owner = Owner { peer: local, epoch: local_epoch }
+    let tok = swarm_token_verify(token.view_of(), home, .None, owner)?
+    let deadline = now_ms.saturating_add(swarm_TTL_S.saturating_mul(1000u64))
+    SwarmHub {
+        home: home,
+        local: local,
+        local_epoch: local_epoch,
+        token: token.clone(),
+        active: SwarmActive {
+            run: tok.run,
+            token: token.clone(),
+            owner: owner,
+            deadline_ms: deadline,
+            revoked: false,
+            aux: tok.aux,
+        },
+        failed: Vec.new<SwarmPeerFailure>(),
+        extra: swarm_make_extra(),
+    }
+}
+
+priv fn swarm_clear_run_revoked(mut s: SwarmHub, run: Id16) {
+    let kept = Vec.new<Id16>()
+    for r in s.extra.revoked_runs {
+        if !id16_eq(r, run) {
+            kept.push(r.clone())
+        }
+    }
+    s.extra.revoked_runs = kept
+}
+
+priv fn swarm_sig_revoked(s: SwarmHub, sig: [u8; 64]) -> bool {
+    for old in s.extra.revoked_sigs {
+        if ct_eq_bytes(old, sig) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn swarm_run_revoked(s: SwarmHub, run: Id16) -> bool {
+    for r in s.extra.revoked_runs {
+        if id16_eq(r, run) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn swarm_token_install(mut s: SwarmHub, run: Id16, token: Vec<u8>, owner: Owner, now_ms: u64, aux: bool, leaves: Vec<ManChunk>, expected: Vec<ManChunk>) -> () fails { FarmError } {
+    if !swarm_hash_eq(owner.peer, s.local) || owner.epoch != s.local_epoch {
+        fail farm_err_at(.Auth, "session owner does not match the local peer and epoch", "swarm session", "Install the token with the local peer id and current epoch.")
+    }
+    let tok = swarm_token_verify(token.view_of(), s.home, .Some(run), owner)?
+    let _ = tok.aux
+    if swarm_token_sig(token.view_of()) is .Some(sig) {
+        if swarm_sig_revoked(s, sig) {
+            fail farm_err_at(.Revoked, "run token signature has been revoked", "swarm session", "Ask Home for a new token after the revocation.")
+        }
+    }
+    swarm_clear_run_revoked(mut s, run)
+    let deadline = now_ms.saturating_add(swarm_TTL_S.saturating_mul(1000u64))
+    s.token = token.clone()
+    s.active = SwarmActive {
+        run: run,
+        token: token.clone(),
+        owner: owner,
+        deadline_ms: deadline,
+        revoked: false,
+        aux: aux,
+    }
+    s.extra.leaves = leaves.clone()
+    s.extra.expected = expected.clone()
+    s.extra.relay_used = 0u64
+    s.failed.clear()
+}
+
+pub fn swarm_session_receiving(mut s: SwarmHub, run: Id16, token: Vec<u8>, owner: Owner, now_ms: u64) -> () fails { FarmError } {
+    swarm_token_install(mut s, run, token, owner, now_ms, false, Vec.new<ManChunk>(), Vec.new<ManChunk>())?
+}
+
+pub fn swarm_seed_chunks_sign(seed: Hash32, run: Id16, peers: Vec<SwarmPeer>, chunks: Vec<ManChunk>, producer: Hash32) -> Option<Vec<u8>> needs { std.sys.Clock } fails { FarmError } {
+    let n = peers.len()
+    if n < 2u64 || n > MAX_PEERS {
+        return .None
+    }
+    let has_prod = false
+    for peer in peers {
+        if swarm_hash_eq(peer.id, producer) {
+            has_prod = true
+            break
+        }
+    }
+    if !has_prod {
+        return .None
+    }
+    if chunks.len() < 1u64 || chunks.len() > swarm_MAX_CHUNKS {
+        return .None
+    }
+    let seen = Vec.new<Hash32>()
+    for chunk in chunks {
+        if chunk.len < 1u32 || chunk.len.to_u64() > CHUNK_SIZE {
+            return .None
+        }
+        let dup = false
+        for h in seen {
+            if swarm_hash_eq(h, chunk.blake3) || swarm_hash_eq(h, chunk.hash) {
+                dup = true
+                break
+            }
+        }
+        if dup {
+            return .None
+        }
+        seen.push(chunk.blake3.clone())
+    }
+    let secs = fos_wall_secs()
+    let issued = if secs < 0i64 { 0u64 } else { secs.to_u64() }
+    let signed = try {
+        swarm_token_sign(seed, run, issued, peers.clone(), .Some(producer), Vec.new<str>(), true)?
+    } catch {
+        FarmError { .. } => return .None,
+    }
+    .Some(signed)
+}
+
+pub fn swarm_seed_chunks_install(mut s: SwarmHub, run: Id16, token: Vec<u8>, chunks: Vec<ManChunk>, now_ms: u64) -> () fails { FarmError } {
+    if chunks.len() < 1u64 || chunks.len() > swarm_MAX_CHUNKS {
+        fail farm_err_at(.Invalid, "seed chunk count ${chunks.len()} is outside 1..=${swarm_MAX_CHUNKS}", "seed chunks", "Send between 1 and 28672 unique chunks.")
+    }
+    let seen = Vec.new<Hash32>()
+    for chunk in chunks {
+        if chunk.len < 1u32 || chunk.len.to_u64() > CHUNK_SIZE {
+            fail farm_err_at(.Invalid, "seed chunk length ${chunk.len} is outside 1..=${CHUNK_SIZE}", "seed chunks", "Every seed chunk must fit within one CAS chunk.")
+        }
+        let dup = false
+        for h in seen {
+            if swarm_hash_eq(h, chunk.blake3) || swarm_hash_eq(h, chunk.hash) {
+                dup = true
+                break
+            }
+        }
+        if dup {
+            fail farm_err_at(.Invalid, "seed chunks repeat digest ${hex_encode_32(chunk.blake3.raw)}", "seed chunks", "Send each chunk digest at most once.")
+        }
+        seen.push(chunk.blake3.clone())
+    }
+    let owner = Owner { peer: s.local, epoch: s.local_epoch }
+    swarm_token_install(mut s, run, token, owner, now_ms, true, chunks.clone(), chunks)?
+    if !swarm_session_live(s, now_ms) {
+        fail farm_err_at(.Revoked, "seed chunks session is not live", "seed chunks", "Install a fresh grant before serving chunks.")
+    }
+}
+
+pub fn swarm_session_revoke(mut s: SwarmHub, run: Id16) -> () {
+    if id16_eq(s.active.run, run) {
+        s.active.revoked = true
+        if swarm_token_sig(s.active.token.view_of()) is .Some(sig) {
+            if !swarm_sig_revoked(s, sig) {
+                if s.extra.revoked_sigs.len() >= 512u64 {
+                    s.extra.revoked_sigs.drop_front(1u64)
+                }
+                s.extra.revoked_sigs.push(sig)
+            }
+        }
+    }
+    let found = swarm_run_revoked(s, run)
+    if !found {
+        if s.extra.revoked_runs.len() >= 256u64 {
+            s.extra.revoked_runs.drop_front(1u64)
+        }
+        s.extra.revoked_runs.push(run)
+    }
+    s.extra.leaves.clear()
+    s.extra.expected.clear()
+}
+
+pub fn swarm_session_live(s: SwarmHub, now_ms: u64) -> bool {
+    if s.active.revoked {
+        return false
+    }
+    if s.token.len() == 0u64 || s.active.token.len() == 0u64 {
+        return false
+    }
+    if now_ms >= s.active.deadline_ms {
+        return false
+    }
+    swarm_hash_eq(s.active.owner.peer, s.local) && s.active.owner.epoch == s.local_epoch
+}
+
+priv fn swarm_cooldown_ms(count: u8) -> u64 {
+    let c = count.to_u64()
+    if c <= 1u64 {
+        return swarm_QUARANTINE_BASE_MS
+    }
+    if c == 2u64 {
+        return 2000u64
+    }
+    if c == 3u64 {
+        return 4000u64
+    }
+    if c == 4u64 {
+        return 8000u64
+    }
+    swarm_QUARANTINE_MAX_MS
+}
+
+pub fn swarm_quarantine(mut s: SwarmHub, peer: Hash32, reason: u8, now_ms: u64, permanent: bool) -> () {
+    let idx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < s.failed.len() {
+        if swarm_hash_eq(s.failed[i].peer, peer) {
+            idx = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if idx < 0i64 {
+        let count: u8 = if permanent { 2u8 } else { 1u8 }
+        let retry: Option<u64> = if permanent {
+            .None
+        } else {
+            .Some(now_ms.saturating_add(swarm_cooldown_ms(count)))
+        }
+        s.failed.push(SwarmPeerFailure {
+            peer: peer,
+            count: count,
+            retry_at_ms: retry,
+            reason: reason,
+        })
+        return
+    }
+    let ui = idx.to_u64()
+    let cur = s.failed[ui].count
+    let next: u8 = if cur < 255u8 { cur + 1u8 } else { 255u8 }
+    let final_count: u8 = if permanent {
+        if next < 2u8 { 2u8 } else { next }
+    } else {
+        next
+    }
+    s.failed[ui].count = final_count
+    s.failed[ui].reason = reason
+    if permanent {
+        s.failed[ui].retry_at_ms = .None
+    } else {
+        s.failed[ui].retry_at_ms = .Some(now_ms.saturating_add(swarm_cooldown_ms(final_count)))
+    }
+}
+
+priv fn swarm_is_quarantined(s: SwarmHub, peer: Hash32, now_ms: u64) -> bool {
+    for f in s.failed {
+        if swarm_hash_eq(f.peer, peer) {
+            if f.retry_at_ms is .None {
+                return true
+            }
+            if f.retry_at_ms is .Some(until) {
+                return now_ms < until
+            }
+        }
+    }
+    false
+}
+
+priv fn swarm_clear_peer_failure(mut s: SwarmHub, peer: Hash32) {
+    let kept = Vec.new<SwarmPeerFailure>()
+    for f in s.failed {
+        if !swarm_hash_eq(f.peer, peer) {
+            kept.push(f.clone())
+        }
+    }
+    s.failed = kept
+}
+
+priv fn swarm_reason_of(kind: FarmErrKind) -> u8 {
+    match kind {
+        .Auth => swarm_STATUS_UNAUTHORIZED,
+        .Revoked => swarm_STATUS_REVOKED,
+        .OverBudget => swarm_STATUS_RELAY_BUDGET,
+        .NotFound => swarm_STATUS_NOT_FOUND,
+        .Corrupt | .Protocol => swarm_VERIFY_REASON,
+        .Timeout => swarm_TIMEOUT_REASON,
+        .Unavailable => swarm_UNREACHABLE_REASON,
+        .Io | .Closed => swarm_TRANSFER_REASON,
+        _ => swarm_TRANSFER_REASON,
+    }
+}
+
+priv fn swarm_note_failure(mut s: SwarmHub, peer: Hash32, kind: FarmErrKind, now_ms: u64) {
+    if kind is .NotFound {
+        return
+    }
+    if swarm_is_quarantined(s, peer, now_ms) {
+        return
+    }
+    let reason = swarm_reason_of(kind)
+    if kind is .Auth || kind is .Revoked || kind is .Corrupt || kind is .Protocol {
+        swarm_quarantine(mut s, peer, reason, now_ms, true)
+        return
+    }
+    if kind is .OverBudget {
+        swarm_quarantine(mut s, peer, reason, now_ms, false)
+        return
+    }
+    swarm_quarantine(mut s, peer, reason, now_ms, false)
+}
+
+priv fn swarm_hash_slot(hash: Hash32, n: u64) -> u32 {
+    if n == 0u64 {
+        return 0u32
+    }
+    let v = std.bytes.load_u64_le(hash.raw, 0u64)
+    (v % n).to_u32()
+}
+
+priv fn swarm_cluster_of(tok: SwarmToken, idx: u64) -> str {
+    if tok.clusters.len() == tok.peers.len() && idx < tok.clusters.len() {
+        return tok.clusters[idx].clone()
+    }
+    LAN_CLUSTER.clone()
+}
+
+priv fn swarm_is_multi_cluster(tok: SwarmToken) -> bool {
+    if tok.clusters.len() != tok.peers.len() || tok.clusters.len() == 0u64 {
+        return false
+    }
+    let first = tok.clusters[0].clone()
+    for c in tok.clusters {
+        if c != first {
+            return true
+        }
+    }
+    false
+}
+
+priv fn swarm_source_tier(local_cluster: str, peer_cluster: str) -> u8 {
+    if local_cluster == peer_cluster {
+        return 0u8
+    }
+    if local_cluster != LAN_CLUSTER && peer_cluster != LAN_CLUSTER {
+        return 1u8
+    }
+    2u8
+}
+
+priv fn swarm_cluster_members(tok: SwarmToken, cluster: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < tok.peers.len() {
+        if swarm_cluster_of(tok, i) == cluster {
+            out.push(i.to_u32())
+        }
+        i = i + 1u64
+    }
+    let a: u64 = 1u64
+    while a < out.len() {
+        let key = out[a]
+        let b: u64 = a
+        while b > 0u64 {
+            let prev = out[b - 1u64]
+            let cmp = hash32_cmp(tok.peers[prev.to_u64()].id, tok.peers[key.to_u64()].id)
+            if cmp <= 0i32 {
+                break
+            }
+            out[b] = prev
+            out[b - 1u64] = key
+            b = b - 1u64
+        }
+        a = a + 1u64
+    }
+    out
+}
+
+priv fn swarm_first_remote_cluster(tok: SwarmToken) -> Option<str> {
+    let best: Option<str> = .None
+    let i: u64 = 0u64
+    while i < tok.peers.len() {
+        let c = swarm_cluster_of(tok, i)
+        if c != LAN_CLUSTER {
+            if best is .None {
+                best = .Some(c)
+            } else if best is .Some(cur) {
+                let ord = std.text.cmp(c, cur)
+                if ord is .Less {
+                    best = .Some(c)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+priv fn swarm_parent_idx(tok: SwarmToken, hash: Hash32, caller: Hash32) -> Option<u32> {
+    let caller_idx: i64 = -1i64
+    let ci: u64 = 0u64
+    while ci < tok.peers.len() {
+        if swarm_hash_eq(tok.peers[ci].id, caller) {
+            caller_idx = ci.to_i64()
+            break
+        }
+        ci = ci + 1u64
+    }
+    if caller_idx < 0i64 {
+        return .None
+    }
+    let cidx = caller_idx.to_u64()
+    let n = tok.peers.len()
+    if n == 0u64 {
+        return .None
+    }
+    if tok.aux || !swarm_is_multi_cluster(tok) {
+        if tok.producer is .Some(p) {
+            let pidx: i64 = -1i64
+            let k: u64 = 0u64
+            while k < n {
+                if swarm_hash_eq(tok.peers[k].id, p) {
+                    pidx = k.to_i64()
+                    break
+                }
+                k = k + 1u64
+            }
+            if pidx < 0i64 {
+                return .None
+            }
+            if pidx.to_u64() == cidx {
+                return .None
+            }
+            return .Some(pidx.to_u32())
+        }
+        let slot = swarm_hash_slot(hash, n).to_u64()
+        if slot == cidx {
+            return .None
+        }
+        return .Some(slot.to_u32())
+    }
+    let caller_cluster = swarm_cluster_of(tok, cidx)
+    let caller_members = swarm_cluster_members(tok, caller_cluster)
+    if caller_members.len() == 0u64 {
+        return .None
+    }
+    let caller_gw = caller_members[0]
+    let first_remote = swarm_first_remote_cluster(tok)
+    if tok.producer is .Some(p) {
+        let pidx: i64 = -1i64
+        let k: u64 = 0u64
+        while k < n {
+            if swarm_hash_eq(tok.peers[k].id, p) {
+                pidx = k.to_i64()
+                break
+            }
+            k = k + 1u64
+        }
+        if pidx < 0i64 {
+            return .None
+        }
+        let pu = pidx.to_u64()
+        if pu == cidx {
+            return .None
+        }
+        let prod_cluster = swarm_cluster_of(tok, pu)
+        if caller_cluster == prod_cluster {
+            return .Some(pu.to_u32())
+        }
+        if cidx != caller_gw.to_u64() {
+            return .Some(caller_gw)
+        }
+        if prod_cluster != LAN_CLUSTER {
+            return .Some(pu.to_u32())
+        }
+        if first_remote is .Some(rc) {
+            if rc == caller_cluster {
+                return .Some(pu.to_u32())
+            }
+            let members = swarm_cluster_members(tok, rc)
+            if members.len() > 0u64 {
+                return .Some(members[0])
+            }
+        }
+        return .None
+    }
+    if caller_cluster == LAN_CLUSTER {
+        let slot = swarm_hash_slot(hash, caller_members.len()).to_u64()
+        let owner_idx = caller_members[slot]
+        if owner_idx.to_u64() == cidx {
+            return .None
+        }
+        return .Some(owner_idx)
+    }
+    let origin = first_remote
+    if origin is .None {
+        return .None
+    }
+    let origin_cluster = match origin {
+        .Some(rc) => rc,
+        .None => return .None,
+    }
+    let origin_members = swarm_cluster_members(tok, origin_cluster)
+    if origin_members.len() == 0u64 {
+        return .None
+    }
+    let origin_gw = origin_members[0]
+    if caller_cluster == origin_cluster {
+        if cidx == origin_gw.to_u64() {
+            return .None
+        }
+        return .Some(origin_gw)
+    }
+    if cidx == caller_gw.to_u64() {
+        return .Some(origin_gw)
+    }
+    .Some(caller_gw)
+}
+
+pub fn swarm_peer_parent(peers: Vec<SwarmPeer>, producer: Option<Hash32>, hash: Hash32, caller: Hash32) -> Option<u32> {
+    let n = peers.len()
+    if n == 0u64 {
+        return .None
+    }
+    let cidx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if swarm_hash_eq(peers[i].id, caller) {
+            cidx = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if cidx < 0i64 {
+        return .None
+    }
+    let cu = cidx.to_u64()
+    if producer is .Some(p) {
+        let pidx: i64 = -1i64
+        let k: u64 = 0u64
+        while k < n {
+            if swarm_hash_eq(peers[k].id, p) {
+                pidx = k.to_i64()
+                break
+            }
+            k = k + 1u64
+        }
+        if pidx < 0i64 {
+            return .None
+        }
+        let pu = pidx.to_u64()
+        if pu == cu {
+            return .None
+        }
+        return .Some(pu.to_u32())
+    }
+    let slot = swarm_hash_slot(hash, n).to_u64()
+    if slot == cu {
+        return .None
+    }
+    .Some(slot.to_u32())
+}
+
+priv fn swarm_status_kind(status: u8) -> FarmErrKind {
+    match status {
+        0u8 => .Other,
+        1u8 => .NotFound,
+        2u8 => .Auth,
+        3u8 => .Revoked,
+        4u8 => .OverBudget,
+        _ => .Protocol,
+    }
+}
+
+pub fn swarm_session_reply_status(s: SwarmHub, req: CSyncReq) -> u8 {
+    if s.active.revoked {
+        return swarm_STATUS_REVOKED
+    }
+    if req.token.len() == 0u64 {
+        return swarm_STATUS_UNAUTHORIZED
+    }
+    let owner = Owner { peer: s.local, epoch: s.local_epoch }
+    let verified = try {
+        Option.Some(swarm_token_verify(req.token, s.home, .Some(s.active.run), owner)?)
+    } catch {
+        FarmError { kind, message: _, where_at: _, fix: _ } => {
+            if kind is .Revoked {
+                .None
+            } else {
+                .None
+            }
+        },
+    }
+    let tok = match verified {
+        .Some(v) => v,
+        .None => return swarm_STATUS_UNAUTHORIZED,
+    }
+    if swarm_token_sig(req.token) is .Some(sig) {
+        if swarm_sig_revoked(s, sig) {
+            return swarm_STATUS_REVOKED
+        }
+    }
+    if swarm_run_revoked(s, s.active.run) {
+        return swarm_STATUS_REVOKED
+    }
+    let caller_ok = false
+    for peer in tok.peers {
+        if peer.epoch == req.caller_epoch {
+            caller_ok = true
+            break
+        }
+    }
+    if !caller_ok {
+        return swarm_STATUS_UNAUTHORIZED
+    }
+    if s.extra.leaves.len() > 0u64 {
+        let found = false
+        for leaf in s.extra.leaves {
+            if swarm_hash_eq(leaf.blake3, req.hash) || swarm_hash_eq(leaf.hash, req.hash) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return swarm_STATUS_NOT_FOUND
+        }
+    }
+    if s.extra.expected.len() > 0u64 && s.extra.leaves.len() == 0u64 {
+        let found2 = false
+        for leaf in s.extra.expected {
+            if swarm_hash_eq(leaf.blake3, req.hash) || swarm_hash_eq(leaf.hash, req.hash) {
+                found2 = true
+                break
+            }
+        }
+        if !found2 {
+            return swarm_STATUS_NOT_FOUND
+        }
+    }
+    swarm_STATUS_OK
+}
+
+priv fn swarm_man_matches(c: ManChunk, chunk: CasChunk) -> bool {
+    if c.len != chunk.len {
+        return false
+    }
+    if !swarm_hash_eq(c.sha256, chunk.sha256) {
+        return false
+    }
+    swarm_hash_eq(c.blake3, chunk.hash) || swarm_hash_eq(c.hash, chunk.hash)
+}
+
+priv fn swarm_chunk_allowed(s: SwarmHub, chunk: CasChunk) -> bool {
+    if s.extra.leaves.len() > 0u64 {
+        for leaf in s.extra.leaves {
+            if swarm_man_matches(leaf, chunk) {
+                return true
+            }
+        }
+        return false
+    }
+    if s.extra.expected.len() > 0u64 {
+        for leaf in s.extra.expected {
+            if swarm_man_matches(leaf, chunk) {
+                return true
+            }
+        }
+        return false
+    }
+    true
+}
+
+priv fn swarm_tp_bind(cfg: BindConfig) -> u64 needs { FarmTransport } fails { FarmError } {
+    let ep = try { FarmTransport.bind(cfg)? } catch {
+        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
+    }
+    ep
+}
+
+priv fn swarm_tp_connect(ep: u64, ticket: [u8], alpns: Vec<str>, timeout_ms: i64) -> u64 needs { FarmTransport } fails { FarmError } {
+    let conn = try { FarmTransport.connect(ep, ticket, alpns, timeout_ms)? } catch {
+        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
+    }
+    conn
+}
+
+priv fn swarm_tp_conn_info(conn: u64) -> ConnInfo needs { FarmTransport } fails { FarmError } {
+    let info = try { FarmTransport.conn_info(conn)? } catch {
+        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
+    }
+    info
+}
+
+priv fn swarm_tp_open_stream(conn: u64, mode: u32, priority: i32, timeout_ms: i64) -> u64 needs { FarmTransport } fails { FarmError } {
+    let stream = try { FarmTransport.open_stream(conn, mode, priority, timeout_ms)? } catch {
+        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
+    }
+    stream
+}
+
+priv fn swarm_tp_read_exact(stream: u64, mut buf: [u8], timeout_ms: i64) -> u64 needs { FarmTransport } fails { FarmError } {
+    let n = try { tp_read_exact(stream, mut buf, timeout_ms)? } catch {
+        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
+    }
+    n
+}
+
+priv fn swarm_tp_write_all(stream: u64, buf: [u8], timeout_ms: i64) -> u64 needs { FarmTransport } fails { FarmError } {
+    let n = try { tp_write_all(stream, buf, timeout_ms)? } catch {
+        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
+    }
+    n
+}
+
+priv fn swarm_tp_read_to_end(stream: u64, max_len: u64, timeout_ms: i64) -> Vec<u8> needs { FarmTransport } fails { FarmError } {
+    let out = try { tp_read_to_end(stream, max_len, timeout_ms)? } catch {
+        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
+    }
+    out
+}
+
+priv fn swarm_tp_finish(stream: u64) -> () needs { FarmTransport } fails { FarmError } {
+    let r = try { tp_finish_send(stream)?; true } catch {
+        TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message }),
+    }
+    let _ = r
+}
+
+priv fn swarm_ep_shutdown_quiet(ep: u64) needs { FarmTransport } {
+    let r = try { FarmTransport.shutdown(ep)?; true } catch {
+        TransportError { .. } => false,
+    }
+    let _ = r
+}
+
+priv fn swarm_conn_close_quiet(conn: u64) needs { FarmTransport } {
+    let reason: [u8; 3] = b"end"
+    let r = try { tp_close_conn(conn, CLOSE_OK, reason)?; true } catch {
+        TransportError { .. } => false,
+    }
+    let _ = r
+}
+
+priv fn swarm_stream_close_quiet(stream: u64) needs { FarmTransport } {
+    let r = try { tp_drop_stream(stream)?; true } catch {
+        TransportError { .. } => false,
+    }
+    let _ = r
+}
+
+priv fn swarm_write_status_quiet(stream: u64, status: u8) needs { FarmTransport } {
+    let buf: [u8; 1] = [status]
+    let ok = try {
+        let _ = swarm_tp_write_all(stream, buf[0..1], swarm_HELLO_MS)?
+        let _ = swarm_tp_finish(stream)?
+        true
+    } catch {
+        FarmError { .. } => false,
+    }
+    let _ = ok
+}
+
+priv fn swarm_bind_for_peer(addr: EndpointAddr) -> (EndpointAddr, BindConfig) fails { FarmError } {
+    let has_relay = false
+    let has_loop = false
+    for a in addr.addrs {
+        match a {
+            .Relay { url: _ } => { has_relay = true },
+            .Ip { addr: sa } => {
+                if sa.ip.is_loopback() {
+                    has_loop = true
+                }
+            },
+        }
+    }
+    let loopback = has_loop && !has_relay
+    let relay = if loopback { false } else { has_relay }
+    let mdns = if loopback { false } else { true }
+    let alpns = Vec.new<str>()
+    alpns.push(ALPN_SEED.clone())
+    let cfg = BindConfig {
+        relay: relay,
+        mdns: mdns,
+        loopback: loopback,
+        relay_only: false,
+        relay_url: "".clone(),
+        port: 0u16,
+        alpns: alpns,
+        seed: .None,
+    }
+    let policy = cfg.to_policy()
+    let filtered = policy.filter_addr(addr)
+    if filtered.addrs.len() == 0u64 && !mdns {
+        fail farm_err_at(.Unavailable, "run token peer has no permitted transport route", "swarm dial", "Add a permitted relay or local route to the peer address, or enable discovery.")
+    }
+    (filtered, cfg)
+}
+
+priv fn swarm_pull_once(cache: view std.sync.Shared<std.sync.Mutex<CasState>>, token: Vec<u8>, local_epoch: u64, location: Hash32, peer: SwarmPeer, chunk: CasChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8> needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+    if stop_is_set(stop) {
+        fail farm_err_at(.Cancelled, "swarm fetch was cancelled", "swarm fetch", "Retry after the session is active.")
+    }
+    if swarm_hash_eq(peer.id, location) {
+        fail farm_err_at(.Revoked, "swarm fetch would dial the local peer", "swarm fetch", "Fetch from Home or a remote peer instead.")
+    }
+    let bound = swarm_bind_for_peer(peer.addr.clone())?
+    let filtered = bound.0
+    let cfg = bound.1
+    let ep = swarm_tp_bind(cfg)?
+    let ticket = encode_endpoint_ticket(filtered)
+    let alpns = Vec.new<str>()
+    alpns.push(ALPN_SEED.clone())
+    let dial_ms = if cfg.relay { swarm_DIAL_RELAY_MS } else { swarm_HELLO_MS }
+    let conn = try { swarm_tp_connect(ep, ticket.view_of(), alpns, dial_ms)? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            swarm_ep_shutdown_quiet(ep)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let stream = try {
+        let info = swarm_tp_conn_info(conn)?
+        if !swarm_hash_eq(info.remote_id, peer.id) || info.alpn != ALPN_SEED || info.closed {
+            fail farm_err_at(.Auth, "swarm peer dialed the wrong endpoint or ALPN", "swarm dial", "Check the peer id and baku/seed/1 ALPN in the run token.")
+        }
+        let s = swarm_tp_open_stream(conn, 0u32, 0i32, dial_ms)?
+        s
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            swarm_conn_close_quiet(conn)
+            swarm_ep_shutdown_quiet(ep)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let result = try {
+        let header = csync_seed_header_encode(token.view_of(), local_epoch, chunk.hash)
+        let _ = swarm_tp_write_all(stream, header.view_of(), swarm_FETCH_I64)?
+        swarm_tp_finish(stream)?
+        let status_buf = Vec.filled<u8>(1u64, 0u8)
+        let _ = swarm_tp_read_exact(stream, mut status_buf, swarm_FETCH_I64)?
+        let status = status_buf[0]
+        if status != swarm_STATUS_OK {
+            fail farm_err_at(swarm_status_kind(status), "swarm peer rejected the request with status ${status}", "swarm fetch", "Check the run token, peer epoch, revocation state and relay budget.")
+        }
+        let max_body = chunk.len.to_u64().saturating_mul(2u64).saturating_add(65536u64)
+        let encoded = swarm_tp_read_to_end(stream, max_body, swarm_FETCH_I64)?
+        let bytes = csync_bao_decode(encoded.view_of(), chunk.hash, chunk.len)?
+        if !cas_chunk_check(chunk, bytes.view_of()) {
+            fail farm_err_at(.Corrupt, "swarm peer returned bytes that fail the chunk length or digest check", "swarm fetch", "Do not trust this peer; the swarm quarantines it and retries another source.")
+        }
+        csync_verified_put(cache, chunk, bytes.view_of())?
+        if stop_is_set(stop) {
+            fail farm_err_at(.Cancelled, "swarm fetch was cancelled", "swarm fetch", "Retry after the session is active.")
+        }
+        bytes
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            swarm_stream_close_quiet(stream)
+            swarm_conn_close_quiet(conn)
+            swarm_ep_shutdown_quiet(ep)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    swarm_stream_close_quiet(stream)
+    swarm_conn_close_quiet(conn)
+    swarm_ep_shutdown_quiet(ep)
+    result
+}
+
+priv fn swarm_pick_alternate(tok: SwarmToken, exclude_idx: u32, local: Hash32, failed: Vec<SwarmPeerFailure>, now_ms: u64) -> Option<u32> {
+    let local_cluster = {
+        let found = ""
+        let i: u64 = 0u64
+        while i < tok.peers.len() {
+            if swarm_hash_eq(tok.peers[i].id, local) {
+                found = swarm_cluster_of(tok, i)
+                break
+            }
+            i = i + 1u64
+        }
+        found
+    }
+    let filter_wan = swarm_is_multi_cluster(tok) && tok.producer is .None
+    let best_idx: i64 = -1i64
+    let best_tier: u8 = 255u8
+    let best_id = ZERO_HASH32
+    let i: u64 = 0u64
+    while i < tok.peers.len() {
+        let p = tok.peers[i]
+        let skip = i.to_u32() == exclude_idx || swarm_hash_eq(p.id, local)
+        let quarantined = false
+        if !skip {
+            let k: u64 = 0u64
+            while k < failed.len() {
+                if swarm_hash_eq(failed[k].peer, p.id) {
+                    if failed[k].retry_at_ms is .None {
+                        quarantined = true
+                    }
+                    if failed[k].retry_at_ms is .Some(until) {
+                        if now_ms < until {
+                            quarantined = true
+                        }
+                    }
+                    break
+                }
+                k = k + 1u64
+            }
+        }
+        if !skip && !quarantined {
+            let tier = swarm_source_tier(local_cluster, swarm_cluster_of(tok, i))
+            let allow = if !filter_wan { true } else { tier != 2u8 }
+            if allow {
+                let better = if best_idx < 0i64 {
+                    true
+                } else if tier < best_tier {
+                    true
+                } else if tier == best_tier {
+                    hash32_cmp(p.id, best_id) < 0i32
+                } else {
+                    false
+                }
+                if better {
+                    best_idx = i.to_i64()
+                    best_tier = tier
+                    best_id = p.id
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if best_idx < 0i64 {
+        return .None
+    }
+    .Some(best_idx.to_u32())
+}
+
+pub fn swarm_session_fetch(mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, chunk: CasChunk, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<u8> needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+    let now = fos_now_ms()
+    if !swarm_session_live(s, now) {
+        fail farm_err_at(.Revoked, "swarm session is not live", "swarm fetch", "Install a fresh token and retry before the session deadline.")
+    }
+    let owner = Owner { peer: s.local, epoch: s.local_epoch }
+    let tok = swarm_token_verify(s.token.view_of(), s.home, .Some(s.active.run), owner)?
+    let parent_opt = swarm_parent_idx(tok.clone(), chunk.hash, s.local)
+    if parent_opt is .None {
+        fail farm_err_at(.NotFound, "chunk ${hex_encode_32(chunk.hash.raw)} is rooted locally; fetch it from Home", "swarm fetch", "Use the Home fallback for locally rooted chunks.")
+    }
+    let primary_idx = match parent_opt {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+    let primary_peer = tok.peers[primary_idx.to_u64()].clone()
+    let primary_quarantined = swarm_is_quarantined(s, primary_peer.id, now)
+    let saved: Option<FarmError> = .None
+    if !primary_quarantined {
+        let got: Option<Vec<u8>> = try {
+            let bytes = swarm_pull_once(cache, s.token.clone(), s.local_epoch, s.local, primary_peer.clone(), chunk, stop)?
+            .Some(bytes)
+        } catch {
+            FarmError { kind, message, where_at, fix } => {
+                let err = FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                swarm_note_failure(mut s, primary_peer.id, kind, now)
+                saved = .Some(err)
+                .None
+            },
+        }
+        if got is .Some(bytes) {
+            swarm_clear_peer_failure(mut s, primary_peer.id)
+            return bytes
+        }
+    } else {
+        saved = .Some(farm_err_at(.Unavailable, "primary seed peer is quarantined", "swarm fetch", "Trying an alternate peer."))
+    }
+    let .Some(original) = saved else {
+        fail farm_err_at(.Unavailable, "swarm fetch failed without a primary reason", "swarm fetch", "Retry with a fresh token.")
+    }
+    if original.kind is .Auth || original.kind is .Revoked {
+        fail original
+    }
+    let alt_opt = swarm_pick_alternate(tok.clone(), primary_idx, s.local, s.failed.clone(), now)
+    if alt_opt is .None {
+        fail original
+    }
+    let alt_idx = match alt_opt {
+        .Some(v) => v,
+        .None => primary_idx,
+    }
+    let alt_peer = tok.peers[alt_idx.to_u64()].clone()
+    if swarm_is_quarantined(s, alt_peer.id, now) {
+        fail original
+    }
+    let alt_got: Option<Vec<u8>> = try {
+        let bytes = swarm_pull_once(cache, s.token.clone(), s.local_epoch, s.local, alt_peer.clone(), chunk, stop)?
+        .Some(bytes)
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = message
+            let _ = where_at
+            let _ = fix
+            swarm_note_failure(mut s, alt_peer.id, kind, now)
+            .None
+        },
+    }
+    if alt_got is .Some(bytes) {
+        swarm_clear_peer_failure(mut s, alt_peer.id)
+        return bytes
+    }
+    fail original
+}
+
+priv fn swarm_read_request(stream: u64) -> CSyncReq needs { FarmTransport } fails { FarmError } {
+    let len_buf = Vec.filled<u8>(4u64, 0u8)
+    let _ = swarm_tp_read_exact(stream, mut len_buf, swarm_HELLO_MS)?
+    let len_u = std.bytes.load_u32_le(len_buf, 0u64).to_u64()
+    if len_u < 1u64 || len_u > swarm_MAX_GRANT {
+        fail farm_err_at(.Protocol, "seed request token length ${len_u} is outside 1..=${swarm_MAX_GRANT}", "seed request", "Send [u32le token_len][token][u64le caller_epoch][blake3].")
+    }
+    let token = Vec.filled<u8>(len_u, 0u8)
+    let _ = swarm_tp_read_exact(stream, mut token, swarm_HELLO_MS)?
+    let epoch_buf = Vec.filled<u8>(8u64, 0u8)
+    let _ = swarm_tp_read_exact(stream, mut epoch_buf, swarm_HELLO_MS)?
+    let hash_buf = Vec.filled<u8>(32u64, 0u8)
+    let _ = swarm_tp_read_exact(stream, mut hash_buf, swarm_HELLO_MS)?
+    let _ = swarm_tp_read_to_end(stream, 0u64, swarm_HELLO_MS)?
+    let header = Vec.with_capacity<u8>(4u64 + len_u + 40u64)
+    header.push_u32_le(len_u.to_u32())
+    header.push_bytes(token.view_of())
+    header.push_bytes(epoch_buf.view_of())
+    header.push_bytes(hash_buf.view_of())
+    let req = csync_seed_header_decode(header.view_of())?
+    req
+}
+
+pub fn swarm_session_serve(mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, stream: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } fails { FarmError } {
+    let req_opt: Option<CSyncReq> = try {
+        let r = swarm_read_request(stream)?
+        .Some(r)
+    } catch {
+        FarmError { .. } => .None
+    }
+    let req = match req_opt {
+        .Some(r) => r,
+        .None => {
+            swarm_write_status_quiet(stream, swarm_STATUS_UNAUTHORIZED)
+            return
+        },
+    }
+    let now = fos_now_ms()
+    if stop_is_set(stop) || s.active.revoked || now >= s.active.deadline_ms {
+        swarm_write_status_quiet(stream, swarm_STATUS_REVOKED)
+        return
+    }
+    let status = swarm_session_reply_status(s, req)
+    if status != swarm_STATUS_OK {
+        swarm_write_status_quiet(stream, status)
+        return
+    }
+    let data_opt: Option<Vec<u8>> = try {
+        .Some(cas_get(cache, req.hash)?)
+    } catch {
+        FarmError { .. } => .None
+    }
+    let data = match data_opt {
+        .Some(d) => d,
+        .None => {
+            swarm_write_status_quiet(stream, swarm_STATUS_NOT_FOUND)
+            return
+        },
+    }
+    if data.len() == 0u64 || data.len() > CHUNK_SIZE {
+        swarm_write_status_quiet(stream, swarm_STATUS_NOT_FOUND)
+        return
+    }
+    let chunk = CasChunk {
+        hash: req.hash,
+        len: data.len().to_u32(),
+        sha256: Hash32 { raw: sha256_bytes(data.view_of()) },
+    }
+    if !cas_chunk_check(chunk, data.view_of()) || !swarm_chunk_allowed(s, chunk) {
+        swarm_write_status_quiet(stream, swarm_STATUS_NOT_FOUND)
+        return
+    }
+    if s.extra.relay_used.saturating_add(data.len()) > swarm_MAX_RELAY_BYTES {
+        swarm_write_status_quiet(stream, swarm_STATUS_RELAY_BUDGET)
+        return
+    }
+    if stop_is_set(stop) || s.active.revoked {
+        swarm_write_status_quiet(stream, swarm_STATUS_REVOKED)
+        return
+    }
+    let body = csync_bao_encode(data.view_of())
+    let ok_flag: [u8; 1] = [swarm_STATUS_OK]
+    let wrote = try {
+        let _ = swarm_tp_write_all(stream, ok_flag[0..1], swarm_FETCH_I64)?
+        let _ = swarm_tp_write_all(stream, body.view_of(), swarm_FETCH_I64)?
+        swarm_tp_finish(stream)?
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            swarm_stream_close_quiet(stream)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let _ = wrote
+    s.extra.relay_used = s.extra.relay_used.saturating_add(data.len())
+}

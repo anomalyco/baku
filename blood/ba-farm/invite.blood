@@ -1,0 +1,735 @@
+namespace ba_farm
+
+// Signed LAN and cloud pairing tickets. A LAN ticket ("bakuwrk" + lowercase unpadded
+// base32 postcard envelope) binds one worker identity, an invite id, a 256-bit token and
+// an absolute expiry, signed by the home Ed25519 identity over a domain separator and
+// the canonical postcard body. A cloud bootstrap ticket ("bkt1_" + lowercase hex
+// postcard (Body, Signature)) carries a home endpoint address and a short redemption
+// window and never supplies a worker identity key.
+
+pub struct InviteTicket {
+    pub v: u8,
+    pub home: EndpointAddr,
+    pub worker: Hash32,
+    pub id: Id16,
+    pub token: Hash32,
+    pub expires_at: u64,
+    pub signature: Sig64,
+}
+
+pub struct InviteCloud {
+    pub version: u8,
+    pub home: EndpointAddr,
+    pub id: Id16,
+    pub nonce: Hash32,
+    pub scope: Hash32,
+    pub issued: u64,
+    pub redeem_by: u64,
+    pub expires: u64,
+    pub signature: Sig64,
+}
+
+pub struct InvitePairing {
+    pub addr: EndpointAddr,
+    pub msg_tag: u8,
+    pub invite_id: Id16,
+    pub token: Hash32,
+    pub ephemeral: bool,
+}
+
+pub const invite_KIND: str = "bakuwrk"
+pub const invite_CLOUD_PREFIX: str = "bkt1_"
+pub const invite_TTL_SECS: u64 = 300u64
+
+const invite_VERSION: u8 = 1u8
+const invite_MAX_ADDRS: u64 = 16u64
+const invite_MAX_TICKET_BYTES: u64 = 8192u64
+const invite_MAX_ENCODED_LEN: u64 = 8192u64
+const invite_DOMAIN_LAN: [u8; 13] = b"baku/invite/1"
+const invite_DOMAIN_CLOUD: [u8; 19] = b"baku/cloud/invite/1"
+const invite_DOMAIN_CLOUD_LEN: u64 = 19u64
+const invite_MSG_TAG_PAIR: u8 = 1u8
+
+priv fn invite_now_unix() -> u64 needs { std.sys.Clock } {
+    let secs = fos_wall_secs()
+    if secs < 0i64 {
+        return 0u64
+    }
+    secs.to_u64()
+}
+
+priv fn invite_check_relay_url(url: str) -> () fails { FarmError } {
+    let n = url.len()
+    if n == 0u64 {
+        let e = farm_err(.Invalid, "relay route must be http or https")
+        fail e
+    }
+    let sep: i64 = -1i64
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if url.byte(i) == ':' && url.byte(i + 1u64) == '/' && url.byte(i + 2u64) == '/' {
+            sep = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if sep < 0i64 {
+        let e = farm_err(.Invalid, "relay route must be http or https")
+        fail e
+    }
+    let sp = sep.to_u64()
+    if sp == 0u64 {
+        let e = farm_err(.Invalid, "relay route must be http or https")
+        fail e
+    }
+    let scheme_ok = false
+    if sp == 4u64 {
+        let b0 = std.text.ascii_lower(url.byte(0u64))
+        let b1 = std.text.ascii_lower(url.byte(1u64))
+        let b2 = std.text.ascii_lower(url.byte(2u64))
+        let b3 = std.text.ascii_lower(url.byte(3u64))
+        if b0 == 'h' && b1 == 't' && b2 == 't' && b3 == 'p' {
+            scheme_ok = true
+        }
+    } else if sp == 5u64 {
+        let b0 = std.text.ascii_lower(url.byte(0u64))
+        let b1 = std.text.ascii_lower(url.byte(1u64))
+        let b2 = std.text.ascii_lower(url.byte(2u64))
+        let b3 = std.text.ascii_lower(url.byte(3u64))
+        let b4 = std.text.ascii_lower(url.byte(4u64))
+        if b0 == 'h' && b1 == 't' && b2 == 't' && b3 == 'p' && b4 == 's' {
+            scheme_ok = true
+        }
+    }
+    if !scheme_ok {
+        let e = farm_err(.Invalid, "relay route must be http or https")
+        fail e
+    }
+    let aend: u64 = n
+    let j: u64 = sp + 3u64
+    while j < n {
+        let b = url.byte(j)
+        if b == '/' || b == '?' || b == '#' {
+            aend = j
+            break
+        }
+        j = j + 1u64
+    }
+    let auth = url[sp + 3u64..aend]
+    if auth.len() == 0u64 {
+        let e = farm_err(.Invalid, "relay route without a host")
+        fail e
+    }
+    if auth.byte(0u64) == '[' {
+        let rb: i64 = -1i64
+        let k: u64 = 1u64
+        while k < auth.len() {
+            if auth.byte(k) == ']' {
+                rb = k.to_i64()
+                break
+            }
+            k = k + 1u64
+        }
+        if rb < 0i64 || rb == 1i64 {
+            let e = farm_err(.Invalid, "relay route without a host")
+            fail e
+        }
+    } else {
+        let colon: i64 = -1i64
+        let k: u64 = 0u64
+        while k < auth.len() {
+            if auth.byte(k) == ':' {
+                colon = k.to_i64()
+                break
+            }
+            k = k + 1u64
+        }
+        let hlen = if colon >= 0i64 { colon.to_u64() } else { auth.len() }
+        if hlen == 0u64 {
+            let e = farm_err(.Invalid, "relay route without a host")
+            fail e
+        }
+    }
+    if std.text.contains(auth, "@") {
+        let e = farm_err(.Invalid, "relay route with credentials")
+        fail e
+    }
+    let qf = false
+    let q: u64 = sp + 3u64
+    while q < n {
+        let b = url.byte(q)
+        if b == '?' || b == '#' {
+            qf = true
+            break
+        }
+        q = q + 1u64
+    }
+    if qf {
+        let e = farm_err(.Invalid, "relay route with a query or fragment")
+        fail e
+    }
+}
+
+priv fn invite_check_route(route: TransportAddr) -> () fails { FarmError } {
+    match route {
+        .Ip { addr } => {
+            if addr.port == 0u16 {
+                let e = farm_err(.Invalid, "route with port zero")
+                fail e
+            }
+            if addr.ip.is_unspecified() {
+                let e = farm_err(.Invalid, "route to an unspecified address")
+                fail e
+            }
+            if addr.ip.is_multicast() {
+                let e = farm_err(.Invalid, "route to a multicast address")
+                fail e
+            }
+            if addr.ip.is_broadcast() {
+                let e = farm_err(.Invalid, "route to the broadcast address")
+                fail e
+            }
+        },
+        .Relay { url } => {
+            invite_check_relay_url(url)?
+        },
+    }
+}
+
+pub fn invite_check_routes(routes: Vec<TransportAddr>) -> () fails { FarmError } {
+    if routes.len() > invite_MAX_ADDRS {
+        let e = farm_err(.Invalid, "at most 16 routing hints are accepted, got ${routes.len()}")
+        fail e
+    }
+    for route in routes {
+        invite_check_route(route)?
+    }
+}
+
+priv fn invite_cloud_check_routes(routes: Vec<TransportAddr>) -> () fails { FarmError } {
+    if routes.len() == 0u64 {
+        let e = farm_err(.Invalid, "no permitted cloud route")
+        fail e
+    }
+    let p_loop = NetworkPolicy {
+        relay: false,
+        mdns: false,
+        loopback: true,
+        relay_only: false,
+        relay_url: "",
+    }
+    let p_relay = NetworkPolicy {
+        relay: true,
+        mdns: false,
+        loopback: false,
+        relay_only: false,
+        relay_url: "",
+    }
+    let all_loop = true
+    let all_relay = true
+    for route in routes {
+        if !p_loop.permits_addr(route) {
+            all_loop = false
+        }
+        if !p_relay.permits_addr(route) {
+            all_relay = false
+        }
+    }
+    if !all_loop && !all_relay {
+        let e = farm_err(.Invalid, "no permitted cloud route")
+        fail e
+    }
+}
+
+priv fn invite_lan_body_bytes(v: u8, home: EndpointAddr, worker: Hash32, id: Id16, token: Hash32, expires_at: u64) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.put_u8(v)
+    w.put_raw(encode_endpoint_addr(home))
+    w.put_raw(worker.raw)
+    w.put_raw(id.raw)
+    w.put_raw(token.raw)
+    w.put_var_u64(expires_at)
+    BinWriter.into_vec(move w)
+}
+
+priv fn invite_lan_signing_bytes(home: EndpointAddr, worker: Hash32, id: Id16, token: Hash32, expires_at: u64) -> Vec<u8> {
+    let body = invite_lan_body_bytes(invite_VERSION, home, worker, id, token, expires_at)
+    let w = BinWriter.with_cap(13u64 + body.len())
+    w.put_raw(invite_DOMAIN_LAN)
+    w.put_raw(body)
+    BinWriter.into_vec(move w)
+}
+
+priv fn invite_cloud_body_postcard(version: u8, home: EndpointAddr, id: Id16, nonce: Hash32, scope: Hash32, issued: u64, redeem_by: u64, expires: u64) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.put_u8(version)
+    w.put_raw(encode_endpoint_addr(home))
+    w.put_raw(id.raw)
+    w.put_raw(nonce.raw)
+    w.put_raw(scope.raw)
+    w.put_var_u64(issued)
+    w.put_var_u64(redeem_by)
+    w.put_var_u64(expires)
+    BinWriter.into_vec(move w)
+}
+
+priv fn invite_cloud_signed_bytes(version: u8, home: EndpointAddr, id: Id16, nonce: Hash32, scope: Hash32, issued: u64, redeem_by: u64, expires: u64) -> Vec<u8> {
+    let body = invite_cloud_body_postcard(version, home, id, nonce, scope, issued, redeem_by, expires)
+    let w = BinWriter.with_cap(1u64 + 19u64 + body.len())
+    w.put_var_u64(invite_DOMAIN_CLOUD_LEN)
+    w.put_raw(invite_DOMAIN_CLOUD)
+    w.put_raw(body)
+    BinWriter.into_vec(move w)
+}
+
+priv fn invite_cloud_pair_bytes(version: u8, home: EndpointAddr, id: Id16, nonce: Hash32, scope: Hash32, issued: u64, redeem_by: u64, expires: u64, signature: Sig64) -> Vec<u8> {
+    let body = invite_cloud_body_postcard(version, home, id, nonce, scope, issued, redeem_by, expires)
+    let w = BinWriter.with_cap(body.len() + 64u64)
+    w.put_raw(body)
+    w.put_raw(signature.raw)
+    BinWriter.into_vec(move w)
+}
+
+priv fn invite_cloud_validate(version: u8, home: EndpointAddr, issued: u64, redeem_by: u64, expires: u64) -> () fails { FarmError } {
+    let expires_ok = if expires == 0u64 { true } else { redeem_by <= expires }
+    let window_ok = false
+    if issued > 0u64 && issued < redeem_by {
+        if redeem_by - issued <= invite_TTL_SECS {
+            window_ok = true
+        }
+    }
+    if !(version == 1u8 && window_ok && expires_ok) {
+        let e = farm_err(.Invalid, "invalid or expired invitation")
+        fail e
+    }
+    invite_check_routes(home.addrs)?
+    invite_cloud_check_routes(home.addrs)?
+}
+
+// Postcard decoding helpers (produce CodecError; invite wrappers map to FarmError).
+
+priv fn invite_pc_read_endpoint_addr(mut c: BinCur, data: [u8]) -> EndpointAddr fails { CodecError } {
+    let id = c.get_arr32(data)?
+    let count = c.get_var_u64(data)?
+    let rem = c.rem(data)
+    if count > rem {
+        fail CodecError { message: "endpoint address count exceeds remaining bytes" }
+    }
+    let addrs = Vec.with_capacity<TransportAddr>(count)
+    for _ in 0..count {
+        let tag = c.get_var_u32(data)?
+        if tag == 0u32 {
+            let url = c.get_pc_str(data, data.len())?
+            addrs.push(.Relay { url: url })
+        } else if tag == 1u32 {
+            let fam = c.get_var_u32(data)?
+            if fam == 0u32 {
+                let a = c.get_u8(data)?
+                let b = c.get_u8(data)?
+                let d = c.get_u8(data)?
+                let e = c.get_u8(data)?
+                let port = c.get_var_u16(data)?
+                addrs.push(.Ip { addr: SockAddr { ip: .V4 { octets: [a, b, d, e] }, port: port } })
+            } else if fam == 1u32 {
+                let octets = c.get_arr16(data)?
+                let port = c.get_var_u16(data)?
+                addrs.push(.Ip { addr: SockAddr { ip: .V6 { octets: octets }, port: port } })
+            } else {
+                fail CodecError { message: "unsupported IP address family in endpoint address" }
+            }
+        } else {
+            fail CodecError { message: "unsupported transport address tag in endpoint address" }
+        }
+    }
+    EndpointAddr { id: Hash32 { raw: id }, addrs: addrs }
+}
+
+priv fn invite_lan_decode_bytes(bytes: [u8]) -> InviteTicket fails { FarmError } {
+    if bytes.len() > invite_MAX_TICKET_BYTES {
+        let e = farm_err(.Invalid, "invalid ticket: verification failed: ticket is too large")
+        fail e
+    }
+    let c = BinCur.new()
+    let parsed = try {
+        let v = c.get_u8(bytes)?
+        let home = invite_pc_read_endpoint_addr(mut c, bytes)?
+        let worker_raw = c.get_arr32(bytes)?
+        let id_raw = c.get_arr16(bytes)?
+        let token_raw = c.get_arr32(bytes)?
+        let expires_at = c.get_var_u64(bytes)?
+        let sig_raw = c.get_arr64(bytes)?
+        (v, home, worker_raw, id_raw, token_raw, expires_at, sig_raw)
+    } catch {
+        CodecError { .. } => {
+            let e = farm_err(.Invalid, "invalid ticket: malformed ticket bytes")
+            fail e
+        },
+    }
+    let (v, home, worker_raw, id_raw, token_raw, expires_at, sig_raw) = parsed
+    if c.rem(bytes) != 0u64 {
+        let e = farm_err(.Invalid, "invalid ticket: verification failed: ticket has trailing bytes")
+        fail e
+    }
+    if v != invite_VERSION {
+        let e = farm_err(.Invalid, "invalid ticket: verification failed: unsupported ticket version")
+        fail e
+    }
+    let worker = Hash32 { raw: worker_raw }
+    let id = Id16 { raw: id_raw }
+    let token = Hash32 { raw: token_raw }
+    let signature = Sig64 { raw: sig_raw }
+    let canonical = invite_lan_body_bytes(invite_VERSION, home, worker, id, token, expires_at)
+    let cw = BinWriter.with_cap(canonical.len() + 64u64)
+    cw.put_raw(canonical)
+    cw.put_raw(signature.raw)
+    let canon_env = BinWriter.into_vec(move cw)
+    if !bytes_eq(bytes, canon_env.view_of()) {
+        let e = farm_err(.Invalid, "invalid ticket: verification failed: noncanonical ticket")
+        fail e
+    }
+    if home.id == worker {
+        let e = farm_err(.Invalid, "invalid ticket: verification failed: a ticket cannot bind a home to itself")
+        fail e
+    }
+    let routes_ok = try { invite_check_routes(home.addrs.clone())?; true } catch {
+        FarmError { .. } => false,
+    }
+    if !routes_ok {
+        let e = farm_err(.Invalid, "invalid ticket: verification failed: ticket carries an unsafe route")
+        fail e
+    }
+    if expires_at == 0u64 {
+        let e = farm_err(.Invalid, "invalid ticket: verification failed: ticket expiry is out of range")
+        fail e
+    }
+    let signed = invite_lan_signing_bytes(home, worker, id, token, expires_at)
+    if !ed25519_verify(home.id.raw, signed.view_of(), signature.raw) {
+        let e = farm_err(.Invalid, "invalid ticket: verification failed: ticket signature does not verify")
+        fail e
+    }
+    InviteTicket {
+        v: v,
+        home: home,
+        worker: worker,
+        id: id,
+        token: token,
+        expires_at: expires_at,
+        signature: signature,
+    }
+}
+
+pub fn invite_decode_lan(text: str) -> InviteTicket needs {} fails { FarmError } {
+    let trimmed = std.text.trim(text)
+    if trimmed.len() > invite_MAX_ENCODED_LEN {
+        let e = farm_err(.Invalid, "ticket is longer than 8192 characters")
+        fail e
+    }
+    if trimmed.len() == 0u64 {
+        let e = farm_err(.Invalid, "ticket is empty")
+        fail e
+    }
+    if !std.text.starts_with(trimmed, invite_KIND) {
+        let e = farm_err(.Invalid, "invalid ticket: wrong prefix, expected bakuwrk")
+        fail e
+    }
+    let payload = trimmed[7u64..trimmed.len()].clone()
+    let lower = std.text.ascii_lower_str(payload)
+    let bytes = try {
+        base32_lower_nopad_decode(lower)?
+    } catch {
+        CodecError { .. } => {
+            let e = farm_err(.Invalid, "invalid ticket: malformed base32 ticket encoding")
+            fail e
+        },
+    }
+    invite_lan_decode_bytes(bytes)?
+}
+
+pub fn invite_issue_lan(home_seed: Hash32, worker: Hash32, id: Id16, token: Hash32, expires_at: u64, home_addr: EndpointAddr) -> InviteTicket needs { std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let pub_raw = ed25519_pub(home_seed.raw)
+    if !bytes_eq(pub_raw, home_addr.id.raw) {
+        let e = farm_err(.Invalid, "an invitation must carry the address of the home that signs it")
+        fail e
+    }
+    if home_addr.id == worker {
+        let e = farm_err(.Invalid, "a home cannot invite its own endpoint identity")
+        fail e
+    }
+    invite_check_routes(home_addr.addrs)?
+    let now = invite_now_unix()
+    if expires_at <= now {
+        let e = farm_err(.Invalid, "an invitation cannot be issued expired")
+        fail e
+    }
+    let limit = now.saturating_add(invite_TTL_SECS)
+    if expires_at > limit {
+        let e = farm_err(.Invalid, "an invitation may live at most 300 s")
+        fail e
+    }
+    let signed = invite_lan_signing_bytes(home_addr, worker, id, token, expires_at)
+    let sig_raw = ed25519_sign(home_seed.raw, signed.view_of())
+    InviteTicket {
+        v: invite_VERSION,
+        home: home_addr.clone(),
+        worker: worker,
+        id: id,
+        token: token,
+        expires_at: expires_at,
+        signature: Sig64 { raw: sig_raw },
+    }
+}
+
+pub fn invite_encode_lan(home_seed: Hash32, worker: Hash32, id: Id16, token: Hash32, expires_at: u64, home_addr: EndpointAddr) -> str needs { std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let ticket = invite_issue_lan(home_seed, worker, id, token, expires_at, home_addr)?
+    invite_ticket_encode(ticket)
+}
+
+pub fn invite_ticket_encode(t: InviteTicket) -> str {
+    let body = invite_lan_body_bytes(invite_VERSION, t.home, t.worker, t.id, t.token, t.expires_at)
+    let w = BinWriter.with_cap(body.len() + 64u64)
+    w.put_raw(body)
+    w.put_raw(t.signature.raw)
+    let bytes = BinWriter.into_vec(move w)
+    let encoded = base32_lower_nopad_encode(bytes)
+    "${invite_KIND}${encoded}"
+}
+
+pub fn invite_digest_lan(id: Id16, token: Hash32) -> Hash32 {
+    let w = BinWriter.with_cap(13u64 + 16u64 + 32u64)
+    w.put_raw(invite_DOMAIN_LAN)
+    w.put_raw(id.raw)
+    w.put_raw(token.raw)
+    let bytes = BinWriter.into_vec(move w)
+    Hash32 { raw: sha256_bytes(bytes) }
+}
+
+pub fn invite_digest_cloud(id: Id16, nonce: Hash32) -> Hash32 {
+    let w = BinWriter.with_cap(19u64 + 16u64 + 32u64)
+    w.put_raw(invite_DOMAIN_CLOUD)
+    w.put_raw(id.raw)
+    w.put_raw(nonce.raw)
+    let bytes = BinWriter.into_vec(move w)
+    Hash32 { raw: sha256_bytes(bytes) }
+}
+
+pub fn invite_cloud_scope(home: Hash32, document: Id16, name: str) -> Hash32 {
+    let w = BinWriter.new()
+    w.put_raw(invite_DOMAIN_CLOUD)
+    w.put_raw(home.raw)
+    w.put_raw(document.raw)
+    w.put_raw(std.bytes.of_str(name))
+    let bytes = BinWriter.into_vec(move w)
+    Hash32 { raw: sha256_bytes(bytes) }
+}
+
+pub fn invite_encode_cloud(home_seed: Hash32, worker: Hash32, id: Id16, nonce: Hash32, scope: Hash32, issued: u64, redeem_by: u64, expires: u64, home_addr: EndpointAddr) -> str needs { std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let _ = worker
+    let pub_raw = ed25519_pub(home_seed.raw)
+    if !bytes_eq(pub_raw, home_addr.id.raw) {
+        let e = farm_err(.Invalid, "wrong home")
+        fail e
+    }
+    invite_cloud_validate(1u8, home_addr, issued, redeem_by, expires)?
+    let signed = invite_cloud_signed_bytes(1u8, home_addr, id, nonce, scope, issued, redeem_by, expires)
+    let sig_raw = ed25519_sign(home_seed.raw, signed.view_of())
+    let signature = Sig64 { raw: sig_raw }
+    let pair = invite_cloud_pair_bytes(1u8, home_addr, id, nonce, scope, issued, redeem_by, expires, signature)
+    let hex = hex_encode(pair)
+    let encoded = "${invite_CLOUD_PREFIX}${hex}"
+    if encoded.len() > invite_MAX_ENCODED_LEN {
+        let e = farm_err(.Invalid, "oversized cloud invitation")
+        fail e
+    }
+    encoded
+}
+
+pub fn invite_cloud_encode_full(c: InviteCloud) -> str {
+    let pair = invite_cloud_pair_bytes(c.version, c.home, c.id, c.nonce, c.scope, c.issued, c.redeem_by, c.expires, c.signature)
+    let hex = hex_encode(pair)
+    "${invite_CLOUD_PREFIX}${hex}"
+}
+
+priv fn invite_cloud_decode_rest(encoded: str) -> InviteCloud fails { FarmError } {
+    if encoded.len() > invite_MAX_ENCODED_LEN - 5u64 {
+        let e = farm_err(.Invalid, "invalid cloud invitation")
+        fail e
+    }
+    let has_upper = false
+    for i in 0..encoded.len() {
+        let b = encoded.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+            break
+        }
+    }
+    if has_upper {
+        let e = farm_err(.Invalid, "invalid cloud invitation")
+        fail e
+    }
+    let bytes = try {
+        hex_decode_strict_lower(encoded)?
+    } catch {
+        CodecError { .. } => {
+            let e = farm_err(.Invalid, "invalid cloud invitation")
+            fail e
+        },
+    }
+    let c = BinCur.new()
+    let parsed = try {
+        let version = c.get_u8(bytes)?
+        let home = invite_pc_read_endpoint_addr(mut c, bytes)?
+        let id_raw = c.get_arr16(bytes)?
+        let nonce_raw = c.get_arr32(bytes)?
+        let scope_raw = c.get_arr32(bytes)?
+        let issued = c.get_var_u64(bytes)?
+        let redeem_by = c.get_var_u64(bytes)?
+        let expires = c.get_var_u64(bytes)?
+        let sig_raw = c.get_arr64(bytes)?
+        (version, home, id_raw, nonce_raw, scope_raw, issued, redeem_by, expires, sig_raw)
+    } catch {
+        CodecError { .. } => {
+            let e = farm_err(.Invalid, "invalid cloud invitation")
+            fail e
+        },
+    }
+    let (version, home, id_raw, nonce_raw, scope_raw, issued, redeem_by, expires, sig_raw) = parsed
+    if c.rem(bytes) != 0u64 {
+        let e = farm_err(.Invalid, "invalid cloud invitation")
+        fail e
+    }
+    let id = Id16 { raw: id_raw }
+    let nonce = Hash32 { raw: nonce_raw }
+    let scope = Hash32 { raw: scope_raw }
+    let signature = Sig64 { raw: sig_raw }
+    let canonical = invite_cloud_pair_bytes(version, home, id, nonce, scope, issued, redeem_by, expires, signature)
+    if !bytes_eq(bytes, canonical.view_of()) {
+        let e = farm_err(.Invalid, "noncanonical cloud invitation")
+        fail e
+    }
+    invite_cloud_validate(version, home, issued, redeem_by, expires)?
+    let signed = invite_cloud_signed_bytes(version, home, id, nonce, scope, issued, redeem_by, expires)
+    if !ed25519_verify(home.id.raw, signed.view_of(), signature.raw) {
+        let e = farm_err(.Invalid, "invalid cloud signature")
+        fail e
+    }
+    InviteCloud {
+        version: version,
+        home: home,
+        id: id,
+        nonce: nonce,
+        scope: scope,
+        issued: issued,
+        redeem_by: redeem_by,
+        expires: expires,
+        signature: signature,
+    }
+}
+
+pub fn invite_decode_cloud(text: str) -> InviteCloud needs {} fails { FarmError } {
+    let trimmed = std.text.trim(text)
+    if !std.text.starts_with(trimmed, invite_CLOUD_PREFIX) {
+        let e = farm_err(.Invalid, "invalid cloud invitation")
+        fail e
+    }
+    let rest = trimmed[5u64..trimmed.len()]
+    invite_cloud_decode_rest(rest)?
+}
+
+pub fn invite_parse(text: str, worker: Hash32) -> InvitePairing needs { std.sys.Clock, std.sys.Random } fails { FarmError } {
+    let trimmed = std.text.trim(text)
+    if std.text.starts_with(trimmed, invite_CLOUD_PREFIX) {
+        let rest = trimmed[5u64..trimmed.len()]
+        let cloud = invite_cloud_decode_rest(rest)?
+        return InvitePairing {
+            addr: cloud.home,
+            msg_tag: invite_MSG_TAG_PAIR,
+            invite_id: cloud.id,
+            token: cloud.nonce,
+            ephemeral: true,
+        }
+    }
+    let ticket = invite_decode_lan(trimmed)?
+    if !(ticket.worker == worker) {
+        let e = farm_err(.Auth, "this ticket admits a different worker identity")
+        fail e
+    }
+    InvitePairing {
+        addr: ticket.home,
+        msg_tag: invite_MSG_TAG_PAIR,
+        invite_id: ticket.id,
+        token: ticket.token,
+        ephemeral: false,
+    }
+}
+
+pub fn invite_verify_lan(t: InviteTicket, worker: Hash32, now: u64) -> bool needs {} {
+    if t.v != invite_VERSION {
+        return false
+    }
+    if t.home.id == t.worker {
+        return false
+    }
+    if t.expires_at == 0u64 {
+        return false
+    }
+    let routes_ok = try { invite_check_routes(t.home.addrs.clone())?; true } catch {
+        FarmError { .. } => false,
+    }
+    if !routes_ok {
+        return false
+    }
+    if !(t.worker == worker) {
+        return false
+    }
+    if t.expires_at <= now {
+        return false
+    }
+    let signed = invite_lan_signing_bytes(t.home, t.worker, t.id, t.token, t.expires_at)
+    ed25519_verify(t.home.id.raw, signed.view_of(), t.signature.raw)
+}
+
+pub fn invite_verify_cloud(c: InviteCloud, home: Hash32, now: u64, loopback: bool, relay: bool) -> bool needs {} {
+    let valid = try { invite_cloud_validate(c.version, c.home, c.issued, c.redeem_by, c.expires)?; true } catch {
+        FarmError { .. } => false,
+    }
+    if !valid {
+        return false
+    }
+    if !(c.home.id == home) {
+        return false
+    }
+    if now < c.issued || now >= c.redeem_by {
+        return false
+    }
+    let signed = invite_cloud_signed_bytes(c.version, c.home, c.id, c.nonce, c.scope, c.issued, c.redeem_by, c.expires)
+    if !ed25519_verify(c.home.id.raw, signed.view_of(), c.signature.raw) {
+        return false
+    }
+    let policy = NetworkPolicy {
+        relay: relay,
+        mdns: false,
+        loopback: loopback,
+        relay_only: false,
+        relay_url: "",
+    }
+    if !policy.is_valid() {
+        return false
+    }
+    if c.home.addrs.len() == 0u64 {
+        return false
+    }
+    for route in c.home.addrs {
+        if !policy.permits_addr(route) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn invite_ticket_prefix(text: str) -> bool needs {} {
+    let trimmed = std.text.trim(text)
+    if std.text.starts_with(trimmed, invite_KIND) {
+        return true
+    }
+    std.text.starts_with(trimmed, invite_CLOUD_PREFIX)
+}

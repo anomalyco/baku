@@ -50,7 +50,7 @@ const BAKU_PACKAGE_MANIFEST: &str = "Package {\n\
             \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n\
             \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n\
             \"ba_ext_*\", \"ba_actor_*\", \"ba_curves_*\", \"ba_armature_*\", \"ba_cloth_*\", \"ba_hair_*\",\n\
-            \"ba_last_error\", \"ba_set_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n\
+            \"ba_last_error\", \"ba_set_last_error\", \"ba_bytes_free\",\n\
             \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\", \"ba_snow_*\", \"ba_garment_*\", \"ba_links_*\",\n\
             \"ba_fluid_step_ns\", \"ba_fluid_read_mask\", \"ba_fluid_free\",\n\
             \"ba_render_bsg1\", \"ba_render_bsg1_with_options\"\n\

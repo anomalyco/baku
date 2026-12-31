@@ -50,7 +50,7 @@ uint64_t ba_os_monotonic_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-uint64_t ba_os_realtime_ns(void) {
+static uint64_t os_realtime_ns_local(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
         return 0;
@@ -61,7 +61,7 @@ uint64_t ba_os_realtime_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-uint64_t ba_os_random_u64(void) {
+uint64_t os_platform_random_u64(void) {
     uint64_t v = 0;
 #if defined(__APPLE__)
     arc4random_buf(&v, sizeof(v));
@@ -91,7 +91,7 @@ uint64_t ba_os_random_u64(void) {
     }
     static _Atomic uint64_t fallback_ctr = 0x9e3779b97f4a7c15ULL;
     uint64_t c = atomic_fetch_add_explicit(&fallback_ctr, 0x9e3779b97f4a7c15ULL, memory_order_relaxed);
-    v = ba_os_monotonic_ns() ^ ba_os_realtime_ns() ^ ((uint64_t)getpid() << 32) ^ c;
+    v = ba_os_monotonic_ns() ^ os_realtime_ns_local() ^ ((uint64_t)getpid() << 32) ^ c;
     v ^= v >> 30;
     v *= 0xbf58476d1ce4e5b9ULL;
     v ^= v >> 27;
@@ -196,26 +196,6 @@ int32_t ba_os_thread_join(uint64_t handle) {
         return -1;
     }
     return 0;
-}
-
-void ba_os_sleep_ms(uint64_t ms) {
-    if (ms == 0) {
-        return;
-    }
-    struct timespec req;
-    req.tv_sec = (time_t)(ms / 1000ULL);
-    req.tv_nsec = (long)((ms % 1000ULL) * 1000000ULL);
-    struct timespec rem;
-    while (nanosleep(&req, &rem) != 0) {
-        if (errno != EINTR) {
-            break;
-        }
-        req = rem;
-    }
-}
-
-uint32_t ba_os_getpid(void) {
-    return (uint32_t)getpid();
 }
 
 /* =========================================================================

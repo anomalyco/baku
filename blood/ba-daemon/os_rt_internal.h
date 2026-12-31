@@ -219,9 +219,7 @@ static inline void os_put_u64_le(uint8_t *dst, uint64_t v) {
 
 /* Cross-TU public declarations referenced by os_rt.c / adapters */
 uint64_t ba_os_monotonic_ns(void);
-uint64_t ba_os_realtime_ns(void);
-uint64_t ba_os_random_u64(void);
-uint32_t ba_os_getpid(void);
+uint64_t os_platform_random_u64(void);
 int32_t ba_os_signal_received(void);
 int32_t ba_os_mkdir_parent_0700(const uint8_t *path, size_t path_len);
 int32_t ba_os_unlink(const uint8_t *path, size_t path_len);

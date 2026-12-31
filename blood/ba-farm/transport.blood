@@ -1,0 +1,188 @@
+namespace ba_farm
+
+// Transport-agnostic farm transport service and pure-Blood stream helpers.
+
+@derive(Copy, Eq) pub enum TransportErrKind {
+    Invalid,
+    Closed,
+    Timeout,
+    Again,
+    Buffer,
+    Handle,
+    Route,
+    Alpn,
+    Reset,
+    Panic,
+    Other,
+}
+
+pub fn TransportErrKind.as_str(k: TransportErrKind) -> str {
+    match k {
+        .Invalid => "invalid input",
+        .Closed => "connection closed",
+        .Timeout => "timed out",
+        .Again => "not ready",
+        .Buffer => "buffer too small",
+        .Handle => "invalid handle",
+        .Route => "no permitted route",
+        .Alpn => "ALPN negotiation failed",
+        .Reset => "stream reset",
+        .Panic => "transport backend panic",
+        .Other => "transport error",
+    }
+}
+
+pub struct TransportError {
+    pub kind: TransportErrKind,
+    pub code: u64,
+    pub message: str,
+}
+
+pub fn tp_error(kind: TransportErrKind, msg: str) -> TransportError {
+    TransportError { kind, code: 0u64, message: msg.clone() }
+}
+
+pub fn TransportError.new(kind: TransportErrKind, code: u64, msg: str) -> TransportError {
+    TransportError { kind, code, message: msg.clone() }
+}
+
+pub fn TransportError.format(e: TransportError) -> str {
+    if e.message.len() == 0u64 {
+        return "${e.kind.as_str()}"
+    }
+    "${e.kind.as_str()}: ${e.message}"
+}
+
+// Minimal transport-agnostic interface; no backend types appear here.
+pub shareable service FarmTransport {
+    fn bind(cfg: BindConfig) -> u64 fails { TransportError }
+    fn peer_id(ep: u64) -> Hash32 fails { TransportError }
+    fn addr_bytes(ep: u64, fmt: u32) -> Vec<u8> fails { TransportError }
+    fn connect(ep: u64, ticket: [u8], alpns: Vec<str>, timeout_ms: i64) -> u64 fails { TransportError }
+    fn accept(ep: u64, timeout_ms: i64) -> u64 fails { TransportError }
+    fn conn_info(conn: u64) -> ConnInfo fails { TransportError }
+    fn open_stream(conn: u64, mode: u32, priority: i32, timeout_ms: i64) -> u64 fails { TransportError }
+    fn accept_stream(conn: u64, mode: u32, timeout_ms: i64) -> (u64, bool) fails { TransportError }
+    fn read(stream: u64, mut buf: [u8], timeout_ms: i64) -> u64 fails { TransportError }
+    fn write(stream: u64, buf: [u8], timeout_ms: i64) -> u64 fails { TransportError }
+    fn close(handle: u64, kind: u32, code: u32, reason: [u8]) fails { TransportError }
+    fn shutdown(ep: u64) fails { TransportError }
+}
+
+pub fn tp_bound_port(ep: u64) -> u16 needs { FarmTransport } fails { TransportError } {
+    let bytes = FarmTransport.addr_bytes(ep, 2u32)?
+    if bytes.len() < 2u64 {
+        fail tp_error(.Other, "bound port reply is shorter than two bytes")
+    }
+    bytes[0].to_u16() | (bytes[1].to_u16() << 8u16)
+}
+
+pub fn tp_read_exact(stream: u64, mut buf: [u8], timeout_ms: i64) -> u64 needs { FarmTransport } fails { TransportError } {
+    let total = buf.len()
+    let done: u64 = 0u64
+    while done < total {
+        let n = FarmTransport.read(stream, mut buf[done..total], timeout_ms)?
+        if n == 0u64 {
+            fail tp_error(.Closed, "unexpected end of stream before the expected bytes arrived")
+        }
+        done = done + n
+    }
+    done
+}
+
+pub fn tp_write_all(stream: u64, buf: [u8], timeout_ms: i64) -> u64 needs { FarmTransport } fails { TransportError } {
+    let total = buf.len()
+    let done: u64 = 0u64
+    while done < total {
+        let n = FarmTransport.write(stream, buf[done..total], timeout_ms)?
+        if n == 0u64 {
+            fail tp_error(.Closed, "peer stopped accepting stream bytes")
+        }
+        done = done + n
+    }
+    done
+}
+
+pub fn tp_read_to_end(stream: u64, max_len: u64, timeout_ms: i64) -> Vec<u8> needs { FarmTransport } fails { TransportError } {
+    let out = Vec.new<u8>()
+    let cap: u64 = 65536u64
+    let chunk = Vec.filled<u8>(cap, 0u8)
+    let done: bool = false
+    while !done {
+        let n = FarmTransport.read(stream, mut chunk, timeout_ms)?
+        if n == 0u64 { break }
+        if out.len() + n > max_len {
+            fail tp_error(.Invalid, "stream payload exceeds the allowed maximum length")
+        }
+        out.push_bytes(chunk.view_of()[0..n])
+    }
+    out
+}
+
+pub fn tp_finish_send(stream: u64) -> () needs { FarmTransport } fails { TransportError } {
+    let z: [u8; 1] = [0u8; 1]
+    FarmTransport.close(stream, 0u32, 0u32, z[0..0])?
+}
+
+pub fn tp_close_stream(stream: u64) -> () needs { FarmTransport } fails { TransportError } {
+    let z: [u8; 1] = [0u8; 1]
+    FarmTransport.close(stream, 1u32, 0u32, z[0..0])?
+}
+
+pub fn tp_drop_stream(stream: u64) -> () needs { FarmTransport } fails { TransportError } {
+    let z: [u8; 1] = [0u8; 1]
+    FarmTransport.close(stream, 7u32, 0u32, z[0..0])?
+}
+
+pub fn tp_stop_recv(stream: u64, code: u32) -> () needs { FarmTransport } fails { TransportError } {
+    let z: [u8; 1] = [0u8; 1]
+    FarmTransport.close(stream, 5u32, code, z[0..0])?
+}
+
+pub fn tp_reset_send(stream: u64, code: u32) -> () needs { FarmTransport } fails { TransportError } {
+    let z: [u8; 1] = [0u8; 1]
+    FarmTransport.close(stream, 6u32, code, z[0..0])?
+}
+
+pub fn tp_close_conn(conn: u64, code: u32, reason: [u8]) -> () needs { FarmTransport } fails { TransportError } {
+    FarmTransport.close(conn, 2u32, code, reason)?
+}
+
+pub fn tp_close_conn_keep(conn: u64, code: u32, reason: [u8]) -> () needs { FarmTransport } fails { TransportError } {
+    FarmTransport.close(conn, 3u32, code, reason)?
+}
+
+pub fn tp_drop_conn(conn: u64) -> () needs { FarmTransport } fails { TransportError } {
+    let z: [u8; 1] = [0u8; 1]
+    FarmTransport.close(conn, 4u32, 0u32, z[0..0])?
+}
+
+pub fn tp_err_to_farm(e: TransportError) -> FarmError {
+    let fix = match e.kind {
+        .Invalid => "Check the transport arguments and address encoding, then retry.",
+        .Closed => "The peer closed the connection; reconnect and retry.",
+        .Timeout => "The peer did not respond in time; check reachability or raise the timeout.",
+        .Again => "The non-blocking transport had no data yet; wait and poll again.",
+        .Buffer => "The transport output buffer was too small; retry with a larger buffer.",
+        .Handle => "The handle is unknown or already closed; open a new endpoint, connection, or stream.",
+        .Route => "The address policy permits no route; check relay, loopback, and discovery settings.",
+        .Alpn => "No shared application protocol was negotiated; check the requested ALPN list.",
+        .Reset => "The peer reset or stopped the stream; retry work on a fresh stream.",
+        .Panic => "The native transport backend failed unexpectedly; restart and report the message.",
+        .Other => "Check the transport message, then retry.",
+    }
+    let kind: FarmErrKind = match e.kind {
+        .Invalid => FarmErrKind.Invalid,
+        .Closed => FarmErrKind.Closed,
+        .Timeout => FarmErrKind.Timeout,
+        .Again => FarmErrKind.Unavailable,
+        .Buffer => FarmErrKind.Protocol,
+        .Handle => FarmErrKind.Closed,
+        .Route => FarmErrKind.Unavailable,
+        .Alpn => FarmErrKind.Protocol,
+        .Reset => FarmErrKind.Closed,
+        .Panic => FarmErrKind.Other,
+        .Other => FarmErrKind.Other,
+    }
+    farm_err_at(kind, e.message, "farm transport", fix)
+}

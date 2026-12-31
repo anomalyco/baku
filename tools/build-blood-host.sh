@@ -126,12 +126,22 @@ if [[ "$skip_rust" -eq 0 ]]; then
   [[ "${CARGO_LOCKED:-}" == true ]] && cargo_flags+=(--locked)
   [[ -n "$host_features" ]] && cargo_flags+=(--features "$host_features")
   cargo build --manifest-path "$repo_root/Cargo.toml" "${cargo_flags[@]}" -p ba-host-bridge
+
+  # ba-iroh-transport has no test-hooks feature: always build it without --features.
+  echo "[build-blood-host] building ba-iroh-transport (release, jobs=$CARGO_BUILD_JOBS)"
+  iroh_flags=(--release)
+  [[ "${CARGO_LOCKED:-}" == true ]] && iroh_flags+=(--locked)
+  cargo build --manifest-path "$repo_root/Cargo.toml" "${iroh_flags[@]}" -p ba-iroh-transport
 fi
 
 src_lib="$target_dir/release/$src_lib_name"
 dst_lib="$out_dir/lib/$dst_lib_name"
 [[ -f "$src_lib" ]] || die "missing built library: $src_lib"
 cp -f "$src_lib" "$dst_lib"
+if [[ "$skip_blood" -eq 0 ]]; then
+  [[ -f "$target_dir/release/libba_iroh.a" ]] ||
+    die "missing built static library: $target_dir/release/libba_iroh.a"
+fi
 
 if [[ "$os" == "macos" ]]; then
   if command -v install_name_tool >/dev/null 2>&1; then
@@ -219,7 +229,17 @@ EOF
     fi
   fi
 
-  export LIBRARY_PATH="$out_dir/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+  # Prefetch verified locked package dependencies before building when a lockfile is present.
+  if [[ -f "$repo_root/package.lock" && "${BLOOD_OFFLINE:-}" != "1" && "${BLOOD_OFFLINE:-}" != "true" ]]; then
+    echo "[build-blood-host] fetching locked Blood packages"
+    (
+      cd "$repo_root"
+      "$blood_bin" --no-color pkg fetch
+    ) || die "blood pkg fetch failed"
+  fi
+
+  # libba_iroh.a is statically linked into ba and ba-daemon; leave it in target/release.
+  export LIBRARY_PATH="$out_dir/lib:$target_dir/release${LIBRARY_PATH:+:$LIBRARY_PATH}"
   blood_args=(--no-color build)
 
   echo "[build-blood-host] building blood/ba -> $out_dir/bin/ba"

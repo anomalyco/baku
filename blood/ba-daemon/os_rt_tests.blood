@@ -2,9 +2,9 @@ namespace ba_daemon
 
 // Unit tests for codec.blood, os_rt.c / os_rt.blood, and state.blood.
 
-priv fn test_tmp_path(tag: str) -> str needs { Os } {
-    let pid = Os.getpid()
-    let rnd = u64_to_hex(Os.random_u64())
+priv fn test_tmp_path(tag: str) -> str needs { Os, std.sys.Process, std.sys.Random } {
+    let pid = os_getpid()
+    let rnd = u64_to_hex(os_random_u64())
     "/tmp/ba-os-rt-${tag}-${pid}-${rnd}"
 }
 
@@ -238,7 +238,7 @@ test "os_rt shm_create_pair and dup_cloexec" {
 }
 
 test "os_rt flock, stat_id, write_atomic, and listen_unix dir refusal" {
-    provide { std.sys.SystemFs, Os } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, Os } {
         let base = test_tmp_path("fs")
         let lock_path = "${base}/s.lock"
         let lpb = str_to_bytes(lock_path)

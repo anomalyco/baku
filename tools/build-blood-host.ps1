@@ -81,6 +81,22 @@ if (-not $SkipRust) {
     if ($LASTEXITCODE -ne 0) {
         Stop-HostBuild "cargo build -p ba-host-bridge failed (exit $LASTEXITCODE)"
     }
+
+    Write-Output "[build-blood-host] building ba-iroh-transport (release, jobs=$($env:CARGO_BUILD_JOBS))"
+    $irohArgs = @('build', '--manifest-path', ([IO.Path]::Combine($repoRoot, 'Cargo.toml')), '--release')
+    if ($env:CARGO_LOCKED -eq 'true') {
+        $irohArgs += '--locked'
+    }
+    $irohArgs += @('-p', 'ba-iroh-transport')
+    & cargo @irohArgs
+    if ($LASTEXITCODE -ne 0) {
+        Stop-HostBuild "cargo build -p ba-iroh-transport failed (exit $LASTEXITCODE)"
+    }
+}
+
+$irohLib = [IO.Path]::Combine($targetDir, 'release', 'ba_iroh.lib')
+if (-not $SkipBlood -and -not (Test-Path -LiteralPath $irohLib -PathType Leaf)) {
+    Stop-HostBuild "missing built static library: $irohLib"
 }
 
 $srcDll = [IO.Path]::Combine($targetDir, 'release', 'ba_host_ffi.dll')
@@ -164,11 +180,12 @@ if (-not $SkipBlood) {
     }
 
     $bloodMode = if ($Dev) { '--dev' } else { '--release' }
+    $releaseDir = [IO.Path]::Combine($targetDir, 'release')
     $savedLib = $env:LIB
     $savedLibraryPath = $env:LIBRARY_PATH
     try {
-        $env:LIB = if ($savedLib) { "$libDir;$savedLib" } else { $libDir }
-        $env:LIBRARY_PATH = if ($savedLibraryPath) { "$libDir;$savedLibraryPath" } else { $libDir }
+        $env:LIB = if ($savedLib) { "$libDir;$releaseDir;$savedLib" } else { "$libDir;$releaseDir" }
+        $env:LIBRARY_PATH = if ($savedLibraryPath) { "$libDir;$releaseDir;$savedLibraryPath" } else { "$libDir;$releaseDir" }
 
         Push-Location -LiteralPath $repoRoot
         try {

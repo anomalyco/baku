@@ -248,7 +248,7 @@ uint64_t ba_os_monotonic_ns(void) {
     return secs * 1000000000ULL + (rem * 1000000000ULL) / g_qpc_freq;
 }
 
-uint64_t ba_os_realtime_ns(void) {
+static uint64_t os_realtime_ns_local(void) {
     FILETIME ft;
     GetSystemTimePreciseAsFileTime(&ft);
     uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
@@ -259,14 +259,14 @@ uint64_t ba_os_realtime_ns(void) {
     return (t - unix_epoch_100ns) * 100ULL;
 }
 
-uint64_t ba_os_random_u64(void) {
+uint64_t os_platform_random_u64(void) {
     uint64_t v = 0;
     if (BCryptGenRandom(NULL, (PUCHAR)&v, (ULONG)sizeof(v), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
         return v;
     }
     static _Atomic uint64_t fallback_ctr = 0x9e3779b97f4a7c15ULL;
     uint64_t c = atomic_fetch_add_explicit(&fallback_ctr, 0x9e3779b97f4a7c15ULL, memory_order_relaxed);
-    v = ba_os_monotonic_ns() ^ ba_os_realtime_ns() ^ ((uint64_t)GetCurrentProcessId() << 32) ^ c;
+    v = ba_os_monotonic_ns() ^ os_realtime_ns_local() ^ ((uint64_t)GetCurrentProcessId() << 32) ^ c;
     v ^= v >> 30;
     v *= 0xbf58476d1ce4e5b9ULL;
     v ^= v >> 27;
@@ -365,18 +365,6 @@ int32_t ba_os_thread_join(uint64_t handle) {
         return -1;
     }
     return 0;
-}
-
-void ba_os_sleep_ms(uint64_t ms) {
-    while (ms > 0) {
-        DWORD chunk = ms > (uint64_t)(INFINITE - 1u) ? (DWORD)(INFINITE - 1u) : (DWORD)ms;
-        Sleep(chunk);
-        ms -= (uint64_t)chunk;
-    }
-}
-
-uint32_t ba_os_getpid(void) {
-    return (uint32_t)GetCurrentProcessId();
 }
 
 /* -------------------------------------------------------------------------
@@ -1245,7 +1233,7 @@ int32_t ba_os_socketpair(int32_t *out2, size_t out2_len) {
     for (int attempt = 0; attempt < 8; attempt++) {
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
-        uint64_t rnd = ba_os_random_u64();
+        uint64_t rnd = os_platform_random_u64();
         int pn = snprintf(
             addr.sun_path, sizeof(addr.sun_path), "%s\\bap-%lx-%016llx",
             dir, (unsigned long)GetCurrentProcessId(), (unsigned long long)rnd
@@ -1575,7 +1563,12 @@ int32_t ba_os_poll_many(
     }
     if (count == 0) {
         if (timeout_ms > 0) {
-            ba_os_sleep_ms((uint64_t)timeout_ms);
+            uint64_t ms = (uint64_t)timeout_ms;
+            while (ms > 0) {
+                DWORD chunk = ms > (uint64_t)(INFINITE - 1u) ? (DWORD)(INFINITE - 1u) : (DWORD)ms;
+                Sleep(chunk);
+                ms -= (uint64_t)chunk;
+            }
         }
         return 0;
     }

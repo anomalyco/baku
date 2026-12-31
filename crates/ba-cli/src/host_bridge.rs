@@ -1964,6 +1964,363 @@ fn canonical_project(path: &std::path::Path) -> Result<std::path::PathBuf, CliEr
     Ok(canonical)
 }
 
+/// Render a permit-carrying render.sequence / render.frame request.
+///
+/// Uses the same CLI parameter coercion as [run_command], but sends the
+/// request directly to the active session with Request.id = request_id
+/// (the cloud permit prefix). No cloud pool logic runs here.
+pub fn cli_render_with_id(
+    globals: &Globals,
+    command: &str,
+    tokens: &[String],
+    request_id: &str,
+) -> i32 {
+    if tokens
+        .iter()
+        .any(|token| token == "--help" || token == "-h")
+    {
+        return registry_cmds::describe(globals, &[command.to_string()]);
+    }
+    let Some(spec) = ba_spec::SpecRegistry::find_command(command) else {
+        let error = registry_cmds::unknown_command(command);
+        out::print_error(&error, globals.pretty);
+        return error.exit;
+    };
+    let mut params = match params::coerce_params(&spec, tokens) {
+        Ok(params) => params,
+        Err(error) => {
+            out::print_error(&error, globals.pretty);
+            return error.exit;
+        }
+    };
+    if matches!(
+        command,
+        "render.frame" | "render.sequence" | "render.contact_sheet"
+    ) && std::env::var_os("BAKU_NO_AUTO_BAKE").is_some_and(|v| v == "1")
+    {
+        params["auto_bake"] = Value::Bool(false);
+    }
+    ba_spec::coerce_params(&mut params, &spec.params_schema);
+    for key in ["path", "out_dir"] {
+        if let Some(path) = params[key].as_str()
+            && path.starts_with('~')
+        {
+            params[key] = serde_json::json!(ba_protocol::platform::expand_home(path));
+        }
+    }
+    if command == "render.frame"
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("farm".to_owned(), Value::Bool(true));
+    }
+    if let Err(error) = session::logical_dispatch(globals, "session.info", &json!({})) {
+        out::print_error(&error, globals.pretty);
+        return error.exit;
+    }
+    if let Err(error) = native::handoff_to_daemon_if_native(
+        globals,
+        &format!("{command} on cloud farm requires ba-daemon"),
+    ) {
+        out::print_error(&error, globals.pretty);
+        return error.exit;
+    }
+    let sess = match session::resolve_for_call(
+        globals,
+        session::Start::for_command(command, globals.no_start),
+    ) {
+        Ok(sess) => sess,
+        Err(error) => {
+            out::print_error(&error, globals.pretty);
+            return error.exit;
+        }
+    };
+    if let Err(error) = session::check_protocol(globals, &sess) {
+        out::print_error(&error, globals.pretty);
+        return error.exit;
+    }
+    let req = Request {
+        id: Some(request_id.to_owned()),
+        cmd: command.to_owned(),
+        params,
+        token: sess.token.clone(),
+        protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
+    };
+    let response =
+        client::Client::connect(&sess.socket_path).and_then(|mut connection| connection.call(&req));
+    match response {
+        Ok(r) if r.ok => {
+            let mut value = attach_recovery(r.result.unwrap_or(Value::Null), sess.recovery);
+            out::attach_daemon_stale(&mut value, r.build.as_deref(), &sess.session_id);
+            out::print_json(&value, globals.pretty);
+            if value["ok"] == false {
+                ba_mcp::result::EXIT_CHECK_FAILED
+            } else {
+                0
+            }
+        }
+        Ok(r) => {
+            out::print_response_error(&r, &sess.session_id, globals.pretty);
+            r.error
+                .as_ref()
+                .map(|error| ba_mcp::result::exit_code(error.code.as_str()))
+                .unwrap_or(ba_mcp::result::EXIT_FAILURE)
+        }
+        Err(error) => {
+            out::print_error(&error, globals.pretty);
+            error.exit
+        }
+    }
+}
+
+#[cfg(feature = "farm")]
+fn cli_lp_str<'a>(data: &'a [u8], what: &str) -> Result<(&'a str, &'a [u8]), CliError> {
+    if data.len() < 4 {
+        return Err(CliError::validation(format!(
+            "remote-run call is truncated before {what}"
+        )));
+    }
+    let len = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let end = 4usize.checked_add(len).ok_or_else(|| {
+        CliError::validation(format!("remote-run call {what} length overflow"))
+    })?;
+    if end > data.len() {
+        return Err(CliError::validation(format!(
+            "remote-run call is truncated inside {what}"
+        )));
+    }
+    let text = std::str::from_utf8(&data[4..end])
+        .map_err(|e| CliError::validation(format!("remote-run call {what} is not UTF-8: {e}")))?;
+    Ok((text, &data[end..]))
+}
+
+fn cli_static_code(code: &str) -> &'static str {
+    for candidate in ba_protocol::ErrorCode::ALL {
+        if candidate.as_str() == code {
+            return candidate.as_str();
+        }
+    }
+    match code {
+        "BLOOD_COMPILE_ERROR" => "BLOOD_COMPILE_ERROR",
+        "IO_ERROR" => "IO_ERROR",
+        "UNSUPPORTED" => "INVALID_STATE",
+        _ => "INTERNAL_ERROR",
+    }
+}
+
+/// Round-trip one BKU1 RemoteRun call with the permit field set to
+/// request_id. The packed call carries session, worker, bundle_path and
+/// result_path as four length-prefixed UTF-8 strings.
+pub fn cli_remote_run_with_permit(globals: &Globals, request_id: &str, call_bytes: &[u8]) -> i32 {
+    #[cfg(feature = "farm")]
+    {
+        use ba_ui_rpc::binary::{Call, Response as BinResp};
+        let parsed = (|| -> Result<(String, String, String, String), CliError> {
+            let (session, rest) = cli_lp_str(call_bytes, "session")?;
+            let (worker, rest) = cli_lp_str(rest, "worker")?;
+            let (bundle_path, rest) = cli_lp_str(rest, "bundle_path")?;
+            let (result_path, rest) = cli_lp_str(rest, "result_path")?;
+            if !rest.is_empty() {
+                return Err(CliError::validation(
+                    "remote-run call has trailing bytes after result_path",
+                ));
+            }
+            Ok((
+                session.to_owned(),
+                worker.to_owned(),
+                bundle_path.to_owned(),
+                result_path.to_owned(),
+            ))
+        })();
+        let (session, worker, bundle_path, result_path) = match parsed {
+            Ok(values) => values,
+            Err(error) => {
+                out::print_error(&error, globals.pretty);
+                return error.exit;
+            }
+        };
+        let call = Call::RemoteRun {
+            session,
+            permit: request_id.to_owned(),
+            worker,
+            bundle_path,
+            result_path,
+        };
+        match crate::cloud::bku1_session_call(globals, &call) {
+            Ok(BinResp::RemoteRun { .. }) => 0,
+            Ok(BinResp::Error {
+                code,
+                message,
+                fix_hint,
+            }) => {
+                let mut error = CliError::new(cli_static_code(&code), message);
+                if !fix_hint.is_empty() {
+                    error = error.with_hint(fix_hint);
+                }
+                out::print_error(&error, globals.pretty);
+                error.exit
+            }
+            Ok(other) => {
+                let error = CliError::internal(format!(
+                    "unexpected BKU1 reply for RemoteRun: 0x{:02x}",
+                    other.op()
+                ));
+                out::print_error(&error, globals.pretty);
+                error.exit
+            }
+            Err(error) => {
+                let error = CliError::internal(format!("{error:#}"));
+                out::print_error(&error, globals.pretty);
+                error.exit
+            }
+        }
+    }
+    #[cfg(not(feature = "farm"))]
+    {
+        let _ = (globals, request_id, call_bytes);
+        let error = CliError::validation("remote run requires farm support enabled in this build");
+        out::print_error(&error, globals.pretty);
+        error.exit
+    }
+}
+
+fn cli_push_lp(out: &mut Vec<u8>, value: &str) {
+    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn cli_pack_preflight(
+    scene_bytes: u64,
+    local_s: f32,
+    frame_count: u64,
+    local_device: &str,
+    error_code: &str,
+    error_message: &str,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&scene_bytes.to_le_bytes());
+    out.extend_from_slice(&local_s.to_le_bytes());
+    out.extend_from_slice(&frame_count.to_le_bytes());
+    cli_push_lp(&mut out, local_device);
+    cli_push_lp(&mut out, error_code);
+    cli_push_lp(&mut out, error_message);
+    out
+}
+
+/// Build the packed ETA-guard fields from a render.farm_preflight RPC.
+///
+/// Malformed transport failures are reported in the error_code / error_message
+/// fields so the caller can print its normal CLI error.
+pub fn cli_preflight_fields(globals: &Globals, params_kv: &[(String, String)]) -> Vec<u8> {
+    let mut tokens = Vec::new();
+    let mut specials = Vec::new();
+    for (key, value) in params_kv {
+        if key.starts_with('_') {
+            specials.push((key.clone(), value.clone()));
+        } else {
+            tokens.push(format!("--{key}"));
+            tokens.push(value.clone());
+        }
+    }
+    let Some(spec) = ba_spec::SpecRegistry::find_command("render.sequence") else {
+        return cli_pack_preflight(
+            0,
+            0.0,
+            0,
+            "",
+            "INTERNAL_ERROR",
+            "render.sequence spec is unavailable",
+        );
+    };
+    let mut params = match params::coerce_params(&spec, &tokens) {
+        Ok(params) => params,
+        Err(error) => {
+            return cli_pack_preflight(0, 0.0, 0, "", error.code, &error.message);
+        }
+    };
+    ba_spec::coerce_params(&mut params, &spec.params_schema);
+    if let Some(obj) = params.as_object_mut() {
+        for (key, value) in specials {
+            let parsed = if key == "_cloud_target" {
+                Value::String(value)
+            } else {
+                match value.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => Value::Bool(true),
+                    "0" | "false" | "no" | "off" => Value::Bool(false),
+                    _ => Value::String(value),
+                }
+            };
+            obj.insert(key, parsed);
+        }
+    }
+    if let Err(error) = session::logical_dispatch(globals, "session.info", &json!({})) {
+        return cli_pack_preflight(0, 0.0, 0, "", error.code, &error.message);
+    }
+    if let Err(error) =
+        native::handoff_to_daemon_if_native(globals, "cloud farm preflight requires ba-daemon")
+    {
+        return cli_pack_preflight(0, 0.0, 0, "", error.code, &error.message);
+    }
+    let sess = match session::resolve_for_call(
+        globals,
+        session::Start::for_command("render.sequence", globals.no_start),
+    ) {
+        Ok(sess) => sess,
+        Err(error) => {
+            return cli_pack_preflight(0, 0.0, 0, "", error.code, &error.message);
+        }
+    };
+    if let Err(error) = session::check_protocol(globals, &sess) {
+        return cli_pack_preflight(0, 0.0, 0, "", error.code, &error.message);
+    }
+    let req = Request {
+        id: None,
+        cmd: "render.farm_preflight".to_owned(),
+        params,
+        token: sess.token.clone(),
+        protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
+    };
+    let response =
+        client::Client::connect(&sess.socket_path).and_then(|mut connection| connection.call(&req));
+    match response {
+        Ok(r) if r.ok => {
+            let result = r.result.unwrap_or(Value::Null);
+            let scene_bytes = result["estimated_scene_bytes"].as_u64().unwrap_or(0);
+            let local_s = result["estimated_local_render_s"].as_f64().unwrap_or(0.0) as f32;
+            let frame_count = result["frame_count"].as_u64().unwrap_or(0);
+            let local_device = result["local_device"].as_str().unwrap_or("");
+            cli_pack_preflight(
+                scene_bytes,
+                local_s,
+                frame_count,
+                local_device,
+                "",
+                "",
+            )
+        }
+        Ok(r) => {
+            let (code, message) = match r.error {
+                Some(error) => (
+                    cli_static_code(error.code.as_str()).to_owned(),
+                    error.message,
+                ),
+                None => (
+                    "INTERNAL_ERROR".to_owned(),
+                    "render.farm_preflight failed".to_owned(),
+                ),
+            };
+            cli_pack_preflight(0, 0.0, 0, "", &code, &message)
+        }
+        Err(error) => cli_pack_preflight(0, 0.0, 0, "", error.code, &error.message),
+    }
+}
+
+/// Run the full cloud-aware ba run command path (same as run_cmd::run).
+pub fn cli_remote_run_cmd(globals: &Globals, tokens: &[String]) -> i32 {
+    run_cmd::run(globals, tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

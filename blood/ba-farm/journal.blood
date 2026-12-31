@@ -1,0 +1,1196 @@
+namespace ba_farm
+
+// One-writer append-only binary ledger for accepted render results plus the
+// content-addressed blobs it names. Frames are
+// [u32 BE payload_len][postcard Record][SHA-256(len prefix || payload)].
+
+const jnl_VERSION: u8 = 1u8
+const jnl_LOG_NAME: str = "journal.log"
+const jnl_BLOBS_NAME: str = "blobs"
+const jnl_TEMP_PREFIX: str = ".tmp-"
+const jnl_MAX_RECORD_PAYLOAD: u64 = 1024u64
+const jnl_MAX_LOG_READ: u64 = 17179869184u64
+const jnl_MAX_RESULT_BYTES: u64 = 9223372036854775807u64
+
+pub struct JnlHeader {
+    pub version: u8,
+    pub run: Id16,
+    pub generation: Id16,
+    pub manifest_sha256: Hash32,
+    pub recipe_hash: Hash32,
+}
+
+pub struct JnlReceipt {
+    pub peer: Hash32,
+    pub epoch: u64,
+    pub attempt: Id16,
+    pub ordinal: u32,
+    pub frame: i32,
+    pub sha256: Hash32,
+}
+
+pub struct JnlWriter {
+    pub dir: str,
+    pub header: JnlHeader,
+    pub closed: bool,
+    pub records: u64,
+}
+
+priv struct JnlCommitted {
+    pub receipt: JnlReceipt,
+    pub len: u64,
+}
+
+priv struct JnlParsed {
+    pub header: JnlHeader,
+    pub entries: Vec<JnlCommitted>,
+    pub good_len: u64,
+    pub had_tail: bool,
+}
+
+priv enum JnlDecoded {
+    Header { version: u32, run: Id16, generation: Id16, manifest: Hash32, recipe: Hash32 },
+    Commit { receipt: JnlReceipt, len: u64 },
+}
+
+priv fn jnl_check(what: str, rc: i32) -> () needs { FarmOs } fails { FarmError } {
+    if rc == 0i32 {
+        return
+    }
+    let e = FosError.from_rc(what, rc)
+    fail farm_err_at(.Io, e.msg, "journal", "Check the journal path permissions, ownership and free disk space, then retry.")
+}
+
+priv fn jnl_fstat_fd(fd: i32) -> FosStat needs { FarmOs } fails { FarmError } {
+    let raw = Vec.filled(48u64, 0u8)
+    let rc = FarmOs.fstat(fd, mut raw)
+    if rc != 0i32 {
+        let e = FosError.from_rc("stat journal descriptor", rc)
+        fail farm_err_at(.Io, e.msg, "journal", "The journal descriptor is no longer usable; reopen the run journal.")
+    }
+    FosStat.from_bytes(raw)
+}
+
+priv fn jnl_validate_dir_fd(fd: i32, path: str) -> () needs { FarmOs } fails { FarmError } {
+    let st = jnl_fstat_fd(fd)?
+    if !st.is_dir() {
+        fail farm_err_at(.Invalid, "journal path is not a directory: ${path}", path.clone(), "Pass a real directory, not a symlink or regular file.")
+    }
+    if !fos_is_unix_owner(st) {
+        fail farm_err_at(.Auth, "journal directory is owned by uid ${st.uid}, expected uid ${FarmOs.geteuid()}: ${path}", path.clone(), "Own the journal directory with the current user.")
+    }
+    let mrc = FarmOs.fchmod(fd, FOS_MODE_PRIVATE_DIR)
+    if mrc != 0i32 && mrc != FOS_UNSUPPORTED && mrc != -1i32 {
+        let e = FosError.from_rc("restrict journal directory permissions", mrc)
+        fail farm_err_at(.Io, e.msg, path.clone(), "Set the journal directory to owner-only mode 0700.")
+    }
+}
+
+priv fn jnl_open_dir_path(path: str) -> i32 needs { FarmOs } fails { FarmError } {
+    if path.len() == 0u64 {
+        fail farm_err_at(.Invalid, "journal path is empty", "journal", "Pass a non-empty directory path.")
+    }
+    let pb = std.bytes.of_str(path)
+    let absolute = path.byte(0u64) == 47u8
+    let fd: i32 = if absolute {
+        FarmOs.open_dir_anchored(pb, 0i32, FOS_MODE_PRIVATE_DIR)
+    } else {
+        FarmOs.open_nofollow(pb, FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+    }
+    if fd < 0i32 {
+        let e = FosError.from_rc("open journal directory without following symlinks", fd)
+        fail farm_err_at(.Io, e.msg, path.clone(), "Use a real directory owned by the current user; replace symlinks with directories.")
+    }
+    let checked = try {
+        jnl_validate_dir_fd(fd, path)?
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(fd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let _ = checked
+    fd
+}
+
+priv fn jnl_open_root(root: str) -> i32 needs { FarmOs } fails { FarmError } {
+    if root.len() == 0u64 {
+        fail farm_err_at(.Invalid, "journal root path is empty", "journal", "Pass the run journal root directory.")
+    }
+    let raw = Vec.filled(48u64, 0u8)
+    let rc = FarmOs.lstat(std.bytes.of_str(root), mut raw)
+    if rc == 0i32 {
+        let st = FosStat.from_bytes(raw)
+        if !st.is_dir() {
+            fail farm_err_at(.Invalid, "journal root is not a real directory: ${root}", root.clone(), "Replace the symlink or file with a real directory.")
+        }
+        return jnl_open_dir_path(root)?
+    }
+    let err = FarmOs.last_errno()
+    if rc != -1i32 || err != 2i32 {
+        let e = FosError.from_rc("check the journal root", rc)
+        fail farm_err_at(.Io, e.msg, root.clone(), "Create the parent directory and retry.")
+    }
+    if root.byte(0u64) != 47u8 {
+        fail farm_err_at(.NotFound, "journal root does not exist and is not an absolute path: ${root}", root.clone(), "Create the journal root directory first or pass an absolute path with an existing parent.")
+    }
+    let fd = FarmOs.open_dir_anchored(std.bytes.of_str(root), 1i32, FOS_MODE_PRIVATE_DIR)
+    if fd < 0i32 {
+        let e = FosError.from_rc("create journal root directory", fd)
+        fail farm_err_at(.Io, e.msg, root.clone(), "Create the parent directory and ensure the current user can write it.")
+    }
+    let checked = try {
+        jnl_validate_dir_fd(fd, root)?
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(fd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let _ = checked
+    fd
+}
+
+priv fn jnl_run_name(run: Id16) -> str {
+    "run-${hex_encode_16(run.raw)}"
+}
+
+priv fn jnl_run_dir(root: str, run: Id16) -> str {
+    std.path.join(root, jnl_run_name(run))
+}
+
+pub fn jnl_blob_path(j: JnlWriter, sha256: Hash32) -> str {
+    std.path.join(std.path.join(j.dir, jnl_BLOBS_NAME), hex_encode_32(sha256.raw))
+}
+
+priv fn jnl_put_receipt(mut w: BinWriter, r: JnlReceipt) {
+    w.put_raw(r.peer.raw)
+    w.put_var_u64(r.epoch)
+    w.put_raw(r.attempt.raw)
+    w.put_var_u32(r.ordinal)
+    w.put_var_i32(r.frame)
+    w.put_raw(r.sha256.raw)
+}
+
+pub fn jnl_record_encode(r: JnlReceipt) -> Vec<u8> {
+    let w = BinWriter.new()
+    jnl_put_receipt(mut w, r)
+    BinWriter.into_vec(move w)
+}
+
+priv fn jnl_record_decode_raw(bytes: [u8]) -> JnlReceipt fails { CodecError } {
+    let c = BinCur.new()
+    let peer = Hash32 { raw: c.get_arr32(bytes)? }
+    let epoch = c.get_var_u64(bytes)?
+    let attempt = Id16 { raw: c.get_arr16(bytes)? }
+    let ordinal = c.get_var_u32(bytes)?
+    let frame = c.get_var_i32(bytes)?
+    let sha256 = Hash32 { raw: c.get_arr32(bytes)? }
+    c.finish(bytes)?
+    JnlReceipt {
+        peer: peer,
+        epoch: epoch,
+        attempt: attempt,
+        ordinal: ordinal,
+        frame: frame,
+        sha256: sha256,
+    }
+}
+
+pub fn jnl_record_decode(bytes: [u8]) -> JnlReceipt fails { FarmError } {
+    let r = try { jnl_record_decode_raw(bytes)? } catch {
+        CodecError { message } => fail farm_err_at(.Corrupt, message, "journal receipt", "The receipt bytes are truncated or malformed; encode with jnl_record_encode."),
+    }
+    r
+}
+
+priv fn jnl_record_header_payload(h: JnlHeader) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.put_var_u32(0u32)
+    w.put_var_u32(h.version.to_u32())
+    w.put_raw(h.run.raw)
+    w.put_raw(h.generation.raw)
+    w.put_raw(h.manifest_sha256.raw)
+    w.put_raw(h.recipe_hash.raw)
+    BinWriter.into_vec(move w)
+}
+
+priv fn jnl_record_commit_payload(r: JnlReceipt, len: u64) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.put_var_u32(1u32)
+    jnl_put_receipt(mut w, r)
+    w.put_var_u64(len)
+    BinWriter.into_vec(move w)
+}
+
+priv fn jnl_decode_record_raw(payload: [u8]) -> JnlDecoded fails { CodecError } {
+    let c = BinCur.new()
+    let tag = c.get_var_u32(payload)?
+    if tag == 0u32 {
+        let version = c.get_var_u32(payload)?
+        let run = Id16 { raw: c.get_arr16(payload)? }
+        let generation = Id16 { raw: c.get_arr16(payload)? }
+        let manifest = Hash32 { raw: c.get_arr32(payload)? }
+        let recipe = Hash32 { raw: c.get_arr32(payload)? }
+        c.finish(payload)?
+        return .Header {
+            version: version,
+            run: run,
+            generation: generation,
+            manifest: manifest,
+            recipe: recipe,
+        }
+    }
+    if tag == 1u32 {
+        let peer = Hash32 { raw: c.get_arr32(payload)? }
+        let epoch = c.get_var_u64(payload)?
+        let attempt = Id16 { raw: c.get_arr16(payload)? }
+        let ordinal = c.get_var_u32(payload)?
+        let frame = c.get_var_i32(payload)?
+        let sha256 = Hash32 { raw: c.get_arr32(payload)? }
+        let len = c.get_var_u64(payload)?
+        c.finish(payload)?
+        return .Commit {
+            receipt: JnlReceipt {
+                peer: peer,
+                epoch: epoch,
+                attempt: attempt,
+                ordinal: ordinal,
+                frame: frame,
+                sha256: sha256,
+            },
+            len: len,
+        }
+    }
+    fail CodecError {
+        message: "unknown journal record tag ${tag}; expected 0 (header) or 1 (commit)",
+    }
+}
+
+priv fn jnl_decode_record(payload: [u8]) -> JnlDecoded fails { FarmError } {
+    let out = try { jnl_decode_record_raw(payload)? } catch {
+        CodecError { message } => fail farm_err_at(.Corrupt, message, "journal record", "The journal log is damaged; keep the file for diagnosis and start a new run."),
+    }
+    out
+}
+
+priv fn jnl_frame_encode(payload: [u8]) -> Vec<u8> fails { FarmError } {
+    if payload.len() < 1u64 || payload.len() > jnl_MAX_RECORD_PAYLOAD {
+        fail farm_err_at(.Invalid, "journal record payload length ${payload.len()} is outside 1..=${jnl_MAX_RECORD_PAYLOAD}", "journal", "Keep each journal record within 1024 encoded bytes.")
+    }
+    let frame = Vec.with_capacity<u8>(4u64 + payload.len() + 32u64)
+    frame.push_u32_be(payload.len().to_u32())
+    frame.push_bytes(payload)
+    let digest = sha256_bytes(frame.view_of())
+    frame.push_bytes(digest)
+    frame
+}
+
+priv fn jnl_hash_eq(a: Hash32, b: Hash32) -> bool {
+    hash32_eq(a, b)
+}
+
+priv fn jnl_header_matches(actual: JnlHeader, expected: JnlHeader) -> bool {
+    actual.version == expected.version
+        && id16_eq(actual.run, expected.run)
+        && id16_eq(actual.generation, expected.generation)
+        && jnl_hash_eq(actual.manifest_sha256, expected.manifest_sha256)
+        && jnl_hash_eq(actual.recipe_hash, expected.recipe_hash)
+}
+
+priv fn jnl_parse_log(bytes: [u8], expected: Option<JnlHeader>) -> JnlParsed fails { FarmError } {
+    let entries = Vec.new<JnlCommitted>()
+    let have_header = false
+    let header = JnlHeader {
+        version: 0u8,
+        run: ZERO_ID16,
+        generation: ZERO_ID16,
+        manifest_sha256: ZERO_HASH32,
+        recipe_hash: ZERO_HASH32,
+    }
+    let pos: u64 = 0u64
+    let had_tail = false
+    while pos < bytes.len() {
+        let rest = bytes.len() - pos
+        if rest < 4u64 {
+            had_tail = true
+            break
+        }
+        let plen = std.bytes.load_u32_be(bytes, pos).to_u64()
+        if plen < 1u64 || plen > jnl_MAX_RECORD_PAYLOAD {
+            fail farm_err_at(.Corrupt, "journal record length ${plen} is invalid at byte ${pos}", "journal log", "Restore the journal log from a consistent copy; do not reuse this run.")
+        }
+        let frame_len = 4u64 + plen + 32u64
+        if rest < frame_len {
+            had_tail = true
+            break
+        }
+        let payload = bytes[pos + 4u64..pos + 4u64 + plen]
+        let digest_raw = bytes[pos + 4u64 + plen..pos + frame_len]
+        let sum_bytes = bytes[pos..pos + 4u64 + plen]
+        let sum = sha256_bytes(sum_bytes)
+        let i: u64 = 0u64
+        while i < 32u64 {
+            if sum[i] != digest_raw[i] {
+                fail farm_err_at(.Corrupt, "journal record checksum mismatch at byte ${pos}", "journal log", "Restore the journal log from a consistent copy; do not reuse this run.")
+            }
+            i = i + 1u64
+        }
+        let decoded = jnl_decode_record(payload)?
+        match decoded {
+            .Header { version, run, generation, manifest, recipe } => {
+                if pos != 0u64 {
+                    fail farm_err_at(.Corrupt, "journal header is not the first record at byte ${pos}", "journal log", "Restore the journal log from a consistent copy; do not reuse this run.")
+                }
+                if version != 1u32 {
+                    fail farm_err_at(.Corrupt, "unsupported journal version ${version}; expected 1", "journal header", "Open the journal with the matching format version.")
+                }
+                let h = JnlHeader {
+                    version: 1u8,
+                    run: run,
+                    generation: generation,
+                    manifest_sha256: manifest,
+                    recipe_hash: recipe,
+                }
+                if expected is .Some(exp) {
+                    if !jnl_header_matches(h, exp) {
+                        fail farm_err_at(.Conflict, "journal belongs to a different run, generation, manifest or recipe", "journal header", "Reopen the journal with its exact run identity; do not mix runs.")
+                    }
+                }
+                header = h
+                have_header = true
+            },
+            .Commit { receipt, len } => {
+                if !have_header {
+                    fail farm_err_at(.Corrupt, "journal commit precedes its header at byte ${pos}", "journal log", "Restore the journal log from a consistent copy; do not reuse this run.")
+                }
+                if len > jnl_MAX_RESULT_BYTES {
+                    fail farm_err_at(.Corrupt, "journal record content length ${len} is too large", "journal log", "Restore the journal log from a consistent copy; do not reuse this run.")
+                }
+                let exists = false
+                for e in entries {
+                    if e.receipt.ordinal == receipt.ordinal {
+                        exists = true
+                        break
+                    }
+                }
+                if exists {
+                    fail farm_err_at(.Corrupt, "journal repeats ordinal ${receipt.ordinal}", "journal log", "Restore the journal log from a consistent copy; do not reuse this run.")
+                }
+                entries.push(JnlCommitted { receipt: receipt, len: len })
+            },
+        }
+        pos = pos + frame_len
+    }
+    if !have_header {
+        fail farm_err_at(.Corrupt, "journal has no header", "journal log", "Start a fresh journal; the log is empty or truncated before its header.")
+    }
+    JnlParsed {
+        header: header,
+        entries: entries,
+        good_len: pos,
+        had_tail: had_tail,
+    }
+}
+
+priv fn jnl_read_all(fd: i32) -> Vec<u8> needs { FarmOs } fails { FarmError } {
+    let st = jnl_fstat_fd(fd)?
+    if !st.is_reg() {
+        fail farm_err_at(.Invalid, "journal log is not a regular file", "journal log", "Use a regular journal.log file.")
+    }
+    let size = st.size
+    if size > jnl_MAX_LOG_READ {
+        fail farm_err_at(.Corrupt, "journal log size ${size} exceeds the ${jnl_MAX_LOG_READ} byte safety limit", "journal log", "Inspect the damaged log and start a new run.")
+    }
+    let out = Vec.with_capacity<u8>(if size > 0u64 && size < 1048576u64 { size } else { 65536u64 })
+    let off: u64 = 0u64
+    while off < size {
+        let want64 = size - off
+        let want = if want64 > 65536u64 { 65536u64 } else { want64 }
+        let buf = Vec.filled<u8>(want, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.pread(fd, mut buf, off, mut n)
+        if rc != 0i32 {
+            let e = FosError.from_rc("read journal log", rc)
+            fail farm_err_at(.Io, e.msg, "journal log", "Retry after checking the journal file and disk.")
+        }
+        if n == 0u64 {
+            fail farm_err_at(.Corrupt, "journal log ended at byte ${off}, expected ${size}", "journal log", "Restore the journal log from a consistent copy.")
+        }
+        out.push_bytes(buf.view_of()[0..n])
+        off = off + n
+    }
+    out
+}
+
+priv fn jnl_pwrite_all(fd: i32, data: [u8], off: u64) -> () needs { FarmOs } fails { FarmError } {
+    let done: u64 = 0u64
+    while done < data.len() {
+        let n: u64 = 0u64
+        let rc = FarmOs.pwrite(fd, data[done..data.len()], off + done, mut n)
+        if rc != 0i32 {
+            let e = FosError.from_rc("write journal log", rc)
+            fail farm_err_at(.Io, e.msg, "journal log", "Check free disk space and permissions, then retry.")
+        }
+        if n == 0u64 {
+            fail farm_err_at(.Io, "write journal log made no progress", "journal log", "Check free disk space and retry.")
+        }
+        done = done + n
+    }
+}
+
+priv fn jnl_open_log(run_dir: str, exclusive: bool) -> i32 needs { FarmOs } fails { FarmError } {
+    let dirfd = jnl_open_dir_path(run_dir)?
+    let name = std.bytes.of_str(jnl_LOG_NAME)
+    let fd = FarmOs.openat_nofollow(dirfd, name, FOS_OPEN_RDWR, 0u32)
+    let _ = FarmOs.fd_close(dirfd)
+    if fd < 0i32 {
+        let e = FosError.from_rc("open journal log without following symlinks", fd)
+        fail farm_err_at(.Io, e.msg, run_dir.clone(), "Use a real journal.log regular file owned by the current user.")
+    }
+    let st = try { jnl_fstat_fd(fd)? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(fd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    if !st.is_reg() || st.nlink != 1u32 || !fos_is_unix_owner(st) {
+        let _ = FarmOs.fd_close(fd)
+        fail farm_err_at(.Invalid, "journal log must be a singly linked regular file owned by the current user", run_dir.clone(), "Replace the journal log with a real owner-only file.")
+    }
+    let mode = if exclusive { FOS_FLOCK_EXCL_NB } else { FOS_FLOCK_SHARED_NB }
+    let lrc = FarmOs.flock(fd, mode)
+    if lrc != 0i32 {
+        let _ = FarmOs.fd_close(fd)
+        if lrc == -2i32 {
+            fail farm_err_at(.Conflict, "the journal already has a writer", run_dir.clone(), "Wait for the active writer to finish; only one writer may append to a run journal.")
+        }
+        let e = FosError.from_rc("lock journal log", lrc)
+        fail farm_err_at(.Io, e.msg, run_dir.clone(), "Check the journal file and filesystem lock support.")
+    }
+    fd
+}
+
+priv fn jnl_close_quiet(fd: i32) needs { FarmOs } {
+    let _ = FarmOs.flock(fd, FOS_FLOCK_UNLOCK)
+    let _ = FarmOs.fd_close(fd)
+}
+
+priv fn jnl_list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { FarmError } {
+    let out = try { std.sys.Fs.list(path)? } catch {
+        std.sys.IoError { .. } => fail farm_err_at(.Io, "list directory: ${path}", path.clone(), "Check that the directory exists, is readable and is owned by the current user."),
+    }
+    out
+}
+
+priv fn jnl_verify_blob_in(blobs_fd: i32, blobs_dir: str, digest: Hash32, len: u64) -> () needs { FarmOs } fails { FarmError } {
+    let name = hex_encode_32(digest.raw)
+    let fd = FarmOs.openat_nofollow(blobs_fd, std.bytes.of_str(name), FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
+    if fd < 0i32 {
+        let e = FosError.from_rc("open journal blob", fd)
+        fail farm_err_at(.Corrupt, "journal blob ${name} is missing or unreadable: ${e.msg}", blobs_dir.clone(), "Restore the blob from a consistent copy or start a new run.")
+    }
+    let checked = try {
+        let st = jnl_fstat_fd(fd)?
+        if !st.is_reg() || st.nlink != 1u32 || !fos_is_unix_owner(st) {
+            fail farm_err_at(.Corrupt, "journal blob is not a singly linked owner-owned regular file: ${name}", blobs_dir.clone(), "Restore the blob from a consistent copy.")
+        }
+        if st.size != len || len > jnl_MAX_RESULT_BYTES {
+            fail farm_err_at(.Corrupt, "journal blob length changed for ${name}: expected ${len}, found ${st.size}", blobs_dir.clone(), "Restore the blob from a consistent copy.")
+        }
+        let data = jnl_read_all(fd)?
+        let got = sha256_bytes(data.view_of())
+        let i: u64 = 0u64
+        while i < 32u64 {
+            if got[i] != digest.raw[i] {
+                fail farm_err_at(.Corrupt, "journal blob checksum mismatch for ${name}", blobs_dir.clone(), "Restore the blob from a consistent copy or start a new run.")
+            }
+            i = i + 1u64
+        }
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(fd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let _ = checked
+    let _ = FarmOs.fd_close(fd)
+}
+
+pub fn jnl_create(root: str, run: Id16, generation: Id16, digest: Hash32, recipe_hash: Hash32) -> JnlWriter needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let rootfd = jnl_open_root(root)?
+    let name = jnl_run_name(run)
+    let mrc = FarmOs.mkdirat(rootfd, std.bytes.of_str(name), FOS_MODE_PRIVATE_DIR)
+    if mrc == 1i32 {
+        let _ = FarmOs.fd_close(rootfd)
+        fail farm_err_at(.Conflict, "a journal for run ${hex_encode_16(run.raw)} already exists; an existing run is reopened with recover", root.clone(), "Use a fresh run id; never reuse an existing run journal directory.")
+    }
+    if mrc != 0i32 {
+        let _ = FarmOs.fd_close(rootfd)
+        let e = FosError.from_rc("create journal run directory", mrc)
+        fail farm_err_at(.Io, e.msg, root.clone(), "Check root directory permissions and free space.")
+    }
+    let runfd = FarmOs.openat_nofollow(rootfd, std.bytes.of_str(name), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+    if runfd < 0i32 {
+        let _ = FarmOs.fd_close(rootfd)
+        let e = FosError.from_rc("open journal run directory", runfd)
+        fail farm_err_at(.Io, e.msg, root.clone(), "Inspect the journal root directory.")
+    }
+    let setup = try {
+        jnl_validate_dir_fd(runfd, std.path.join(root, name))?
+        let brc = FarmOs.mkdirat(runfd, std.bytes.of_str(jnl_BLOBS_NAME), FOS_MODE_PRIVATE_DIR)
+        if brc != 0i32 {
+            if brc == 1i32 {
+                fail farm_err_at(.Conflict, "journal blobs directory already exists in a fresh run", "journal create", "Use a fresh run id; never reuse an existing run journal directory.")
+            }
+            let e = FosError.from_rc("create journal blobs directory", brc)
+            fail farm_err_at(.Io, e.msg, "journal create", "Check directory permissions and free space.")
+        }
+        let _ = FarmOs.fsync(runfd, 1i32)
+        let _ = FarmOs.fsync(rootfd, 1i32)
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(runfd)
+            let _ = FarmOs.fd_close(rootfd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let _ = setup
+    let lfd = FarmOs.openat_nofollow(runfd, std.bytes.of_str(jnl_LOG_NAME), FOS_OPEN_RDWR | FOS_OPEN_CREAT | FOS_OPEN_EXCL, FOS_MODE_PRIVATE_FILE)
+    if lfd < 0i32 {
+        let _ = FarmOs.fd_close(runfd)
+        let _ = FarmOs.fd_close(rootfd)
+        let e = FosError.from_rc("create journal log", lfd)
+        fail farm_err_at(.Io, e.msg, root.clone(), "Check directory permissions and free space.")
+    }
+    let header = JnlHeader {
+        version: jnl_VERSION,
+        run: run,
+        generation: generation,
+        manifest_sha256: digest,
+        recipe_hash: recipe_hash,
+    }
+    let finish = try {
+        let st = jnl_fstat_fd(lfd)?
+        if !fos_is_private_file(st) {
+            fail farm_err_at(.Invalid, "fresh journal log is not a private regular file", "journal create", "Check file creation modes and ownership.")
+        }
+        let lrc = FarmOs.flock(lfd, FOS_FLOCK_EXCL_NB)
+        if lrc != 0i32 {
+            let e = FosError.from_rc("lock fresh journal log", lrc)
+            fail farm_err_at(.Io, e.msg, "journal create", "Retry with a fresh run id.")
+        }
+        let payload = jnl_record_header_payload(header)
+        let frame = jnl_frame_encode(payload)?
+        jnl_pwrite_all(lfd, frame.view_of(), 0u64)?
+        let src = FarmOs.fsync(lfd, 0i32)
+        jnl_check("flush journal header", src)?
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(lfd)
+            let _ = FarmOs.fd_close(runfd)
+            let _ = FarmOs.fd_close(rootfd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let _ = finish
+    jnl_close_quiet(lfd)
+    let _ = FarmOs.fd_close(runfd)
+    let _ = FarmOs.fd_close(rootfd)
+    JnlWriter {
+        dir: jnl_run_dir(root, run),
+        header: header,
+        closed: false,
+        records: 0u64,
+    }
+}
+
+priv fn jnl_receipt_same(a: JnlReceipt, b: JnlReceipt) -> bool {
+    a.ordinal == b.ordinal
+        && id16_eq(a.attempt, b.attempt)
+        && a.frame == b.frame
+        && jnl_hash_eq(a.sha256, b.sha256)
+}
+
+priv fn jnl_blob_is_name(name: str) -> bool {
+    if name.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let b = std.text.byte(name, i)
+        let digit = b >= 48u8 && b <= 57u8
+        let lower = b >= 97u8 && b <= 102u8
+        let upper = b >= 65u8 && b <= 70u8
+        if !digit && !lower && !upper {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn jnl_temp_name(attempt: u64) -> str needs { FarmOs, std.sys.Clock } {
+    let pid = FarmOs.getpid().to_u64()
+    let now = fos_now_ms()
+    let mix = now ^ (pid << 32u64) ^ (attempt.wrapping_mul(0x9e3779b97f4a7c15u64))
+    "${jnl_TEMP_PREFIX}${std.text.fmt_hex_u64(mix, 16u64)}"
+}
+
+priv fn jnl_stage_blob(blobs_dir: str, blobs_fd: i32, digest: Hash32, bytes: [u8]) -> bool needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let name = hex_encode_32(digest.raw)
+    let raw_st = Vec.filled(48u64, 0u8)
+    let src = FarmOs.fstatat_nofollow(blobs_fd, std.bytes.of_str(name), mut raw_st)
+    if src == 0i32 {
+        let st = FosStat.from_bytes(raw_st)
+        if !st.is_reg() || st.nlink != 1u32 || !fos_is_unix_owner(st) {
+            fail farm_err_at(.Corrupt, "journal blob is not a regular owner file: ${name}", blobs_dir.clone(), "Remove the corrupt blob and restore a consistent copy.")
+        }
+        jnl_verify_blob_in(blobs_fd, blobs_dir, digest, bytes.len())?
+        return false
+    }
+    let errno = FarmOs.last_errno()
+    if src != -1i32 || errno != 2i32 {
+        let e = FosError.from_rc("check journal blob", src)
+        fail farm_err_at(.Io, e.msg, blobs_dir.clone(), "Inspect the journal blobs directory.")
+    }
+    let tfd: i32 = -1i32
+    let tname = ""
+    let attempt: u64 = 0u64
+    loop {
+        let cand = jnl_temp_name(attempt)
+        let fd = FarmOs.openat_nofollow(blobs_fd, std.bytes.of_str(cand), FOS_OPEN_RDWR | FOS_OPEN_CREAT | FOS_OPEN_EXCL, FOS_MODE_PRIVATE_FILE)
+        if fd >= 0i32 {
+            tfd = fd
+            tname = cand
+            break
+        }
+        let e = FarmOs.last_errno()
+        if (e == 17i32 || e == 183i32) && attempt < 32u64 {
+            attempt = attempt + 1u64
+            continue
+        }
+        let err = FosError.from_rc("create journal staging file", fd)
+        fail farm_err_at(.Io, err.msg, blobs_dir.clone(), "Check directory permissions and free space.")
+    }
+    let staged = try {
+        let st = jnl_fstat_fd(tfd)?
+        if !fos_is_private_file(st) {
+            fail farm_err_at(.Invalid, "journal staging file is not private and regular", "journal staging", "Check file creation modes and ownership.")
+        }
+        jnl_pwrite_all(tfd, bytes, 0u64)?
+        let src2 = FarmOs.fsync(tfd, 0i32)
+        jnl_check("flush journal staging file", src2)?
+        let crc = FarmOs.fd_close(tfd)
+        jnl_check("close journal staging file", crc)?
+        let rrc = FarmOs.renameat(blobs_fd, std.bytes.of_str(tname), std.bytes.of_str(name))
+        if rrc != 0i32 {
+            let _ = FarmOs.unlinkat(blobs_fd, std.bytes.of_str(tname), 0i32)
+            let e = FosError.from_rc("rename journal blob into place", rrc)
+            fail farm_err_at(.Io, e.msg, blobs_dir.clone(), "Check directory permissions and free space.")
+        }
+        let drc = FarmOs.fsync(blobs_fd, 1i32)
+        jnl_check("sync journal blobs directory", drc)?
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.unlinkat(blobs_fd, std.bytes.of_str(tname), 0i32)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let _ = staged
+    true
+}
+
+pub fn jnl_append(mut j: JnlWriter, receipt: JnlReceipt, png: [u8]) -> () needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    if j.closed {
+        fail farm_err_at(.Permanent, "journal is closed; no further records can be appended", j.dir.clone(), "Open a fresh journal for subsequent work.")
+    }
+    let digest = sha256_bytes(png)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if digest[i] != receipt.sha256.raw[i] {
+            fail farm_err_at(.Corrupt, "journal content hash does not match ordinal ${receipt.ordinal}", j.dir.clone(), "Pass the exact bytes whose SHA-256 equals the receipt digest.")
+        }
+        i = i + 1u64
+    }
+    let lfd = jnl_open_log(j.dir, true)?
+    let appended = try {
+        let bytes = jnl_read_all(lfd)?
+        let parsed = jnl_parse_log(bytes.view_of(), .Some(j.header.clone()))?
+        if parsed.had_tail {
+            let trc = FarmOs.ftruncate(lfd, parsed.good_len)
+            jnl_check("truncate incomplete journal tail", trc)?
+            let src = FarmOs.fsync(lfd, 0i32)
+            jnl_check("flush truncated journal log", src)?
+        }
+        let duplicate = false
+        let dup_receipt = JnlReceipt {
+            peer: ZERO_HASH32,
+            epoch: 0u64,
+            attempt: ZERO_ID16,
+            ordinal: 0u32,
+            frame: 0i32,
+            sha256: ZERO_HASH32,
+        }
+        let dup_len: u64 = 0u64
+        for e in parsed.entries {
+            if e.receipt.ordinal == receipt.ordinal {
+                duplicate = true
+                dup_receipt = e.receipt
+                dup_len = e.len
+                break
+            }
+        }
+        let blobs_dir = std.path.join(j.dir, jnl_BLOBS_NAME)
+        let bfd = jnl_open_dir_path(blobs_dir)?
+        let result = try {
+            if duplicate {
+                if !jnl_receipt_same(dup_receipt, receipt) {
+                    fail farm_err_at(.Conflict, "journal ordinal ${receipt.ordinal} already has a different accepted result", j.dir.clone(), "Keep the first accepted result for an ordinal; never replace it.")
+                }
+                jnl_verify_blob_in(bfd, blobs_dir, dup_receipt.sha256, dup_len)?
+                false
+            } else {
+                let created = jnl_stage_blob(blobs_dir, bfd, receipt.sha256, png)?
+                let _ = created
+                let payload = jnl_record_commit_payload(receipt, png.len())
+                let frame = jnl_frame_encode(payload)?
+                let old_len = parsed.good_len
+                let append_res = try {
+                    jnl_pwrite_all(lfd, frame.view_of(), old_len)?
+                    let src = FarmOs.fsync(lfd, 0i32)
+                    jnl_check("flush journal record", src)?
+                    true
+                } catch {
+                    FarmError { kind, message, where_at, fix } => {
+                        let _ = FarmOs.ftruncate(lfd, old_len)
+                        let _ = FarmOs.fsync(lfd, 0i32)
+                        fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                    },
+                }
+                let _ = append_res
+                true
+            }
+        } catch {
+            FarmError { kind, message, where_at, fix } => {
+                let _ = FarmOs.fd_close(bfd)
+                fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            },
+        }
+        let _ = FarmOs.fd_close(bfd)
+        result
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            jnl_close_quiet(lfd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    jnl_close_quiet(lfd)
+    if appended {
+        j.records = j.records + 1u64
+    }
+}
+
+pub fn jnl_read_header(j: JnlWriter) -> JnlHeader needs { FarmOs } fails { FarmError } {
+    if j.dir.len() == 0u64 {
+        fail farm_err_at(.Invalid, "journal writer has an empty directory", "journal read header", "Create the journal with jnl_create before reading it.")
+    }
+    let lfd = jnl_open_log(j.dir, false)?
+    let out = try {
+        let bytes = jnl_read_all(lfd)?
+        let parsed = jnl_parse_log(bytes.view_of(), .Some(j.header.clone()))?
+        parsed.header
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            jnl_close_quiet(lfd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    jnl_close_quiet(lfd)
+    out
+}
+
+pub fn jnl_read_receipts(j: JnlWriter) -> Vec<JnlReceipt> needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let lfd = jnl_open_log(j.dir, true)?
+    let out = try {
+        let bytes = jnl_read_all(lfd)?
+        let parsed = jnl_parse_log(bytes.view_of(), .Some(j.header.clone()))?
+        if parsed.had_tail {
+            let trc = FarmOs.ftruncate(lfd, parsed.good_len)
+            jnl_check("truncate incomplete journal tail", trc)?
+            let src = FarmOs.fsync(lfd, 0i32)
+            jnl_check("flush truncated journal log", src)?
+        }
+        let blobs_dir = std.path.join(j.dir, jnl_BLOBS_NAME)
+        let bfd = jnl_open_dir_path(blobs_dir)?
+        let referenced = Vec.new<Hash32>()
+        for e in parsed.entries {
+            referenced.push(e.receipt.sha256)
+        }
+        let cleanup = try {
+            let entries = jnl_list_dir(blobs_dir)?
+            for ent in entries {
+                let name = ent.name.clone()
+                let is_file = match ent.kind {
+                    .File => true,
+                    _ => false,
+                }
+                let is_tmp = std.text.starts_with(name, jnl_TEMP_PREFIX)
+                let is_blob = jnl_blob_is_name(name)
+                if !is_tmp && !is_blob {
+                    fail farm_err_at(.Corrupt, "unexpected journal blob entry ${name}", blobs_dir.clone(), "Remove unknown files from the journal blobs directory.")
+                }
+                if !is_file {
+                    fail farm_err_at(.Corrupt, "journal blob entry is not a regular file: ${name}", blobs_dir.clone(), "Remove the non-file entry from the journal blobs directory.")
+                }
+                if is_tmp {
+                    jnl_unlink_entry(bfd, name)?
+                    continue
+                }
+                let digest_bytes = try { hex_decode_32(name)? } catch {
+                    CodecError { .. } => fail farm_err_at(.Corrupt, "journal blob name is not a valid digest: ${name}", blobs_dir.clone(), "Remove the corrupt blob entry."),
+                }
+                let digest = Hash32 { raw: digest_bytes }
+                let found = false
+                for r in referenced {
+                    if jnl_hash_eq(r, digest) {
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    jnl_unlink_entry(bfd, name)?
+                }
+            }
+            let drc = FarmOs.fsync(bfd, 1i32)
+            let _ = drc
+            true
+        } catch {
+            FarmError { kind, message, where_at, fix } => {
+                let _ = FarmOs.fd_close(bfd)
+                fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            },
+        }
+        let _ = cleanup
+        let receipts = Vec.new<JnlReceipt>()
+        for e in parsed.entries {
+            jnl_verify_blob_in(bfd, blobs_dir, e.receipt.sha256, e.len)?
+            receipts.push(e.receipt.clone())
+        }
+        let _ = FarmOs.fd_close(bfd)
+        receipts
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            jnl_close_quiet(lfd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    jnl_close_quiet(lfd)
+    out
+}
+
+priv fn jnl_unlink_entry(dirfd: i32, name: str) -> () needs { FarmOs } fails { FarmError } {
+    let rc = FarmOs.unlinkat(dirfd, std.bytes.of_str(name), 0i32)
+    if rc != 0i32 {
+        let errno = FarmOs.last_errno()
+        if rc == -1i32 && errno == 2i32 {
+            return
+        }
+        let e = FosError.from_rc("remove journal blob entry", rc)
+        fail farm_err_at(.Io, e.msg, name.clone(), "Check permissions on the journal blobs directory.")
+    }
+}
+
+pub fn jnl_read_blob(j: JnlWriter, sha256: Hash32) -> Vec<u8> needs { FarmOs } fails { FarmError } {
+    let blobs_dir = std.path.join(j.dir, jnl_BLOBS_NAME)
+    let name = hex_encode_32(sha256.raw)
+    let bfd = jnl_open_dir_path(blobs_dir)?
+    let fd = FarmOs.openat_nofollow(bfd, std.bytes.of_str(name), FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
+    let _ = FarmOs.fd_close(bfd)
+    if fd < 0i32 {
+        let e = FosError.from_rc("open journal blob", fd)
+        fail farm_err_at(.NotFound, "journal blob ${name} is missing: ${e.msg}", j.dir.clone(), "Check that the blob was committed and has not been removed.")
+    }
+    let out = try {
+        let st = jnl_fstat_fd(fd)?
+        if !st.is_reg() || st.nlink != 1u32 || !fos_is_unix_owner(st) {
+            fail farm_err_at(.Corrupt, "journal content is not a singly linked owner-owned regular file", j.dir.clone(), "Restore the blob from a consistent copy.")
+        }
+        if st.size > jnl_MAX_RESULT_BYTES {
+            fail farm_err_at(.Corrupt, "journal content length is too large", j.dir.clone(), "Restore the blob from a consistent copy.")
+        }
+        let data = jnl_read_all(fd)?
+        let got = sha256_bytes(data.view_of())
+        let i: u64 = 0u64
+        while i < 32u64 {
+            if got[i] != sha256.raw[i] {
+                fail farm_err_at(.Corrupt, "journal content checksum mismatch", j.dir.clone(), "Restore the blob from a consistent copy; corruption is not a cache miss.")
+            }
+            i = i + 1u64
+        }
+        data
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(fd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let _ = FarmOs.fd_close(fd)
+    out
+}
+
+priv fn jnl_remove_run_layout(path: str, runfd: i32, bfd: i32, lfd: i32) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let blobs_dir = std.path.join(path, jnl_BLOBS_NAME)
+    let names = Vec.new<str>()
+    let blobs = jnl_list_dir(blobs_dir)?
+    for ent in blobs {
+        let nm = ent.name.clone()
+        if !(std.text.starts_with(nm, jnl_TEMP_PREFIX) || jnl_blob_is_name(nm)) {
+            fail farm_err_at(.Corrupt, "refusing to remove unexpected journal blob entry ${nm}", blobs_dir.clone(), "Inspect the blobs directory manually.")
+        }
+        let is_file = match ent.kind {
+            .File => true,
+            _ => false,
+        }
+        if !is_file {
+            fail farm_err_at(.Corrupt, "refusing to remove non-file journal blob entry ${nm}", blobs_dir.clone(), "Inspect the blobs directory manually.")
+        }
+        names.push(nm)
+    }
+    let entries = jnl_list_dir(path)?
+    for ent in entries {
+        let nm2 = ent.name.clone()
+        if nm2 != jnl_LOG_NAME && nm2 != jnl_BLOBS_NAME {
+            fail farm_err_at(.Corrupt, "refusing to remove unexpected journal entry ${nm2}", path.clone(), "Inspect the run journal directory manually.")
+        }
+    }
+    for nm in names {
+        let urc = FarmOs.unlinkat(bfd, std.bytes.of_str(nm), 0i32)
+        if urc != 0i32 {
+            let errno = FarmOs.last_errno()
+            if !(urc == -1i32 && errno == 2i32) {
+                let e = FosError.from_rc("remove journal blob", urc)
+                fail farm_err_at(.Io, e.msg, blobs_dir.clone(), "Check permissions on the journal blobs directory.")
+            }
+        }
+    }
+    let brc = FarmOs.unlinkat(runfd, std.bytes.of_str(jnl_BLOBS_NAME), 1i32)
+    if brc != 0i32 {
+        let e = FosError.from_rc("remove journal blobs directory", brc)
+        fail farm_err_at(.Io, e.msg, blobs_dir.clone(), "Ensure the blobs directory is empty and owned by the current user.")
+    }
+    if lfd >= 0i32 {
+        jnl_close_quiet(lfd)
+    }
+    let lrc = FarmOs.unlinkat(runfd, std.bytes.of_str(jnl_LOG_NAME), 0i32)
+    if lrc != 0i32 {
+        let e = FosError.from_rc("remove journal log", lrc)
+        fail farm_err_at(.Io, e.msg, path.clone(), "Ensure the journal log is owned by the current user.")
+    }
+    let _ = bfd
+}
+
+pub fn jnl_cleanup(mut j: JnlWriter) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    if j.closed {
+        return
+    }
+    if j.dir.len() == 0u64 {
+        fail farm_err_at(.Invalid, "journal writer has an empty directory", "journal cleanup", "Create the journal before cleaning it up.")
+    }
+    let runfd = jnl_open_dir_path(j.dir)?
+    let blobs_dir = std.path.join(j.dir, jnl_BLOBS_NAME)
+    let bfd = FarmOs.openat_nofollow(runfd, std.bytes.of_str(jnl_BLOBS_NAME), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+    if bfd < 0i32 {
+        let _ = FarmOs.fd_close(runfd)
+        let e = FosError.from_rc("open journal blobs directory", bfd)
+        fail farm_err_at(.Io, e.msg, blobs_dir.clone(), "Inspect the journal run directory.")
+    }
+    let lfd = FarmOs.openat_nofollow(runfd, std.bytes.of_str(jnl_LOG_NAME), FOS_OPEN_RDWR, 0u32)
+    if lfd < 0i32 {
+        let _ = FarmOs.fd_close(bfd)
+        let _ = FarmOs.fd_close(runfd)
+        let e = FosError.from_rc("open journal log for cleanup", lfd)
+        fail farm_err_at(.Io, e.msg, j.dir.clone(), "Inspect the journal run directory.")
+    }
+    let work = try {
+        let lrc = FarmOs.flock(lfd, FOS_FLOCK_EXCL_NB)
+        if lrc == -2i32 {
+            fail farm_err_at(.Conflict, "the journal already has a writer", j.dir.clone(), "Wait for the active writer to finish before cleaning up the run journal.")
+        }
+        if lrc != 0i32 {
+            let e = FosError.from_rc("lock journal log for cleanup", lrc)
+            fail farm_err_at(.Io, e.msg, j.dir.clone(), "Inspect the journal file and filesystem lock support.")
+        }
+        jnl_remove_run_layout(j.dir, runfd, bfd, lfd)?
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(lfd)
+            let _ = FarmOs.fd_close(bfd)
+            let _ = FarmOs.fd_close(runfd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let _ = work
+    let _ = FarmOs.fd_close(bfd)
+    let _ = FarmOs.fd_close(runfd)
+    let parent_opt = std.path.parent_view(j.dir)
+    if parent_opt is .Some(pv) {
+        let parent = pv.to_owned()
+        let pfd = jnl_open_dir_path(parent)?
+        let base_opt = std.path.file_name_view(j.dir)
+        if base_opt is .Some(bv) {
+            let base = bv.to_owned()
+            let rrc = FarmOs.unlinkat(pfd, std.bytes.of_str(base), 1i32)
+            if rrc != 0i32 {
+                let _ = FarmOs.fd_close(pfd)
+                let e = FosError.from_rc("remove journal run directory", rrc)
+                fail farm_err_at(.Io, e.msg, j.dir.clone(), "Ensure the run directory is empty and owned by the current user.")
+            }
+            let _ = FarmOs.fsync(pfd, 1i32)
+        }
+        let _ = FarmOs.fd_close(pfd)
+    }
+    j.closed = true
+    j.records = 0u64
+}
+
+priv fn jnl_reclaim_one(path: str, run: Id16) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let runfd = jnl_open_dir_path(path)?
+    let blobs_dir = std.path.join(path, jnl_BLOBS_NAME)
+    let bfd = FarmOs.openat_nofollow(runfd, std.bytes.of_str(jnl_BLOBS_NAME), FOS_OPEN_RDONLY | FOS_OPEN_DIRECTORY, 0u32)
+    if bfd < 0i32 {
+        let _ = FarmOs.fd_close(runfd)
+        let e = FosError.from_rc("open abandoned journal blobs directory", bfd)
+        fail farm_err_at(.Io, e.msg, path.clone(), "Inspect the abandoned run journal directory.")
+    }
+    let lfd = FarmOs.openat_nofollow(runfd, std.bytes.of_str(jnl_LOG_NAME), FOS_OPEN_RDWR, 0u32)
+    if lfd < 0i32 {
+        let _ = FarmOs.fd_close(bfd)
+        let _ = FarmOs.fd_close(runfd)
+        let e = FosError.from_rc("open abandoned journal log", lfd)
+        fail farm_err_at(.Io, e.msg, path.clone(), "Inspect the abandoned run journal directory.")
+    }
+    let work = try {
+        let lrc = FarmOs.flock(lfd, FOS_FLOCK_EXCL_NB)
+        if lrc == -2i32 {
+            fail farm_err_at(.Conflict, "journal is locked by a live writer", path.clone(), "Leave the live journal alone.")
+        }
+        if lrc != 0i32 {
+            let e = FosError.from_rc("lock abandoned journal log", lrc)
+            fail farm_err_at(.Io, e.msg, path.clone(), "Inspect the run journal directory.")
+        }
+        let st = jnl_fstat_fd(lfd)?
+        if !st.is_reg() || !fos_is_unix_owner(st) {
+            fail farm_err_at(.Corrupt, "abandoned journal log is not a regular owner file", path.clone(), "Leave the unexpected entry in place.")
+        }
+        let all = jnl_read_all(lfd)?
+        if all.len() < 4u64 {
+            fail farm_err_at(.Corrupt, "abandoned journal header is truncated", path.clone(), "Leave the damaged directory in place for inspection.")
+        }
+        let plen = std.bytes.load_u32_be(all, 0u64).to_u64()
+        if plen < 1u64 || plen > jnl_MAX_RECORD_PAYLOAD {
+            fail farm_err_at(.Corrupt, "abandoned journal header length is invalid", path.clone(), "Leave the damaged directory in place for inspection.")
+        }
+        let frame_len = 4u64 + plen + 32u64
+        if all.len() < frame_len {
+            fail farm_err_at(.Corrupt, "abandoned journal header is incomplete", path.clone(), "Leave the damaged directory in place for inspection.")
+        }
+        let sum = sha256_bytes(all[0..4u64 + plen])
+        let i: u64 = 0u64
+        while i < 32u64 {
+            if sum[i] != all[4u64 + plen + i] {
+                fail farm_err_at(.Corrupt, "abandoned journal header checksum mismatch", path.clone(), "Leave the damaged directory in place for inspection.")
+            }
+            i = i + 1u64
+        }
+        let decoded = jnl_decode_record(all[4u64..4u64 + plen])?
+        match decoded {
+            .Header { version, run: stored_run, generation: _, manifest: _, recipe: _ } => {
+                if version != 1u32 || !id16_eq(stored_run, run) {
+                    fail farm_err_at(.Corrupt, "abandoned journal header identity mismatch", path.clone(), "Leave the unexpected directory in place.")
+                }
+            },
+            .Commit { .. } => {
+                fail farm_err_at(.Corrupt, "abandoned journal does not start with a header", path.clone(), "Leave the damaged directory in place.")
+            },
+        }
+        jnl_remove_run_layout(path, runfd, bfd, lfd)?
+        true
+    } catch {
+        FarmError { kind, message, where_at, fix } => {
+            let _ = FarmOs.fd_close(lfd)
+            let _ = FarmOs.fd_close(bfd)
+            let _ = FarmOs.fd_close(runfd)
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        },
+    }
+    let _ = work
+    let _ = FarmOs.fd_close(bfd)
+    let _ = FarmOs.fd_close(runfd)
+    let parent_opt = std.path.parent_view(path)
+    if parent_opt is .Some(pv) {
+        let parent = pv.to_owned()
+        let pfd = jnl_open_dir_path(parent)?
+        let base_opt = std.path.file_name_view(path)
+        if base_opt is .Some(bv) {
+            let base = bv.to_owned()
+            let rrc = FarmOs.unlinkat(pfd, std.bytes.of_str(base), 1i32)
+            if rrc != 0i32 {
+                let _ = FarmOs.fd_close(pfd)
+                let e = FosError.from_rc("remove abandoned journal run directory", rrc)
+                fail farm_err_at(.Io, e.msg, path.clone(), "Ensure the run directory is empty and owned by the current user.")
+            }
+            let _ = FarmOs.fsync(pfd, 1i32)
+        }
+        let _ = FarmOs.fd_close(pfd)
+    }
+}
+
+pub fn jnl_sweep_abandoned(root: str) -> u32 needs { FarmOs, std.sys.Clock, std.sys.Fs } fails { FarmError } {
+    let rootfd = jnl_open_dir_path(root)?
+    let _ = FarmOs.fd_close(rootfd)
+    let entries = jnl_list_dir(root)?
+    let count: u32 = 0u32
+    for ent in entries {
+        let name = ent.name.clone()
+        if !std.text.starts_with(name, "run-") {
+            continue
+        }
+        let hex = name[4u64..name.len()]
+        if hex.len() != 32u64 {
+            continue
+        }
+        let decoded = try { hex_decode_16(hex)? } catch {
+            CodecError { .. } => continue,
+        }
+        let run = Id16 { raw: decoded }
+        if jnl_run_name(run) != name {
+            continue
+        }
+        let is_dir = match ent.kind {
+            .Dir => true,
+            _ => false,
+        }
+        if !is_dir {
+            continue
+        }
+        let path = std.path.join(root, name)
+        let reclaimed = try {
+            jnl_reclaim_one(path, run)?
+            true
+        } catch {
+            FarmError { .. } => false,
+        }
+        if reclaimed {
+            count = count + 1u32
+        }
+    }
+    count
+}

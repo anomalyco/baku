@@ -2663,7 +2663,6 @@ const EXPECTED_BRIDGE_EXPORTS: &[&str] = &[
     "ba_eng_proto",
     "ba_eng_runtime",
     "ba_eng_render_worker",
-    "ba_farm_run",
     "ba_cli_dispatch",
 ];
 
@@ -2732,13 +2731,6 @@ fn exported_symbols_with_prefix(lib: &Path, prefix: &str) -> Vec<String> {
 #[test]
 fn p_bd_15_zero_split_architecture_and_ffi_surface() {
     let root = repo_root();
-
-    let old_host_bridge = root.join("crates/ba-daemon/src/host_bridge.rs");
-    assert!(
-        !old_host_bridge.exists(),
-        "P-BD-15: {} must not exist in the zero-split design",
-        old_host_bridge.display()
-    );
 
     let bridge_src = root.join("crates/ba-host-bridge/src");
     assert!(
