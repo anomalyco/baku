@@ -1,0 +1,397 @@
+namespace ba_bake_gpu
+
+// Small 2D/3D f32/f64 vector helpers, total float ordering, checked integer
+// arithmetic, tile keys, shader UBO wrapping and BLAKE3 digest formatting for
+// the pure-Blood texture baker.
+
+@derive(Copy, Eq, Show)
+pub struct V2 {
+    pub x: f32
+    pub y: f32
+}
+
+pub fn V2.new(x: f32, y: f32) -> V2 {
+    V2 { x: x, y: y }
+}
+
+pub fn V2.zero() -> V2 {
+    V2 { x: 0.0f32, y: 0.0f32 }
+}
+
+pub fn V2.splat(s: f32) -> V2 {
+    V2 { x: s, y: s }
+}
+
+pub fn V2.from_arr(v: [f32; 2]) -> V2 {
+    V2 { x: v[0], y: v[1] }
+}
+
+pub fn V2.to_arr(v: V2) -> [f32; 2] {
+    [v.x, v.y]
+}
+
+pub fn V2.add(a: V2, b: V2) -> V2 {
+    V2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn V2.sub(a: V2, b: V2) -> V2 {
+    V2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn V2.mul(a: V2, b: V2) -> V2 {
+    V2 { x: a.x * b.x, y: a.y * b.y }
+}
+
+pub fn V2.scale(a: V2, s: f32) -> V2 {
+    V2 { x: a.x * s, y: a.y * s }
+}
+
+pub fn V2.neg(a: V2) -> V2 {
+    V2 { x: -a.x, y: -a.y }
+}
+
+pub fn V2.dot(a: V2, b: V2) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+pub fn V2.cross(a: V2, b: V2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn V2.len_sq(a: V2) -> f32 {
+    V2.dot(a, a)
+}
+
+pub fn V2.len(a: V2) -> f32 {
+    std.f32.sqrt(V2.len_sq(a))
+}
+
+pub fn V2.normalize_or_zero(a: V2) -> V2 {
+    let n = V2.len(a)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return V2.zero()
+    }
+    V2.scale(a, 1.0f32 / n)
+}
+
+pub fn V2.min(a: V2, b: V2) -> V2 {
+    V2 { x: std.f32.min(a.x, b.x), y: std.f32.min(a.y, b.y) }
+}
+
+pub fn V2.max(a: V2, b: V2) -> V2 {
+    V2 { x: std.f32.max(a.x, b.x), y: std.f32.max(a.y, b.y) }
+}
+
+pub fn V2.is_finite(a: V2) -> bool {
+    std.f32.is_finite(a.x) && std.f32.is_finite(a.y)
+}
+
+@derive(Copy, Eq, Show)
+pub struct V3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn V3.new(x: f32, y: f32, z: f32) -> V3 {
+    V3 { x: x, y: y, z: z }
+}
+
+pub fn V3.zero() -> V3 {
+    V3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+}
+
+pub fn V3.splat(s: f32) -> V3 {
+    V3 { x: s, y: s, z: s }
+}
+
+pub fn V3.from_arr(v: [f32; 3]) -> V3 {
+    V3 { x: v[0], y: v[1], z: v[2] }
+}
+
+pub fn V3.to_arr(v: V3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+pub fn V3.add(a: V3, b: V3) -> V3 {
+    V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn V3.sub(a: V3, b: V3) -> V3 {
+    V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn V3.mul(a: V3, b: V3) -> V3 {
+    V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn V3.scale(a: V3, s: f32) -> V3 {
+    V3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn V3.neg(a: V3) -> V3 {
+    V3 { x: -a.x, y: -a.y, z: -a.z }
+}
+
+pub fn V3.dot(a: V3, b: V3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn V3.len_sq(a: V3) -> f32 {
+    V3.dot(a, a)
+}
+
+pub fn V3.len(a: V3) -> f32 {
+    std.f32.sqrt(V3.len_sq(a))
+}
+
+pub fn V3.normalize_or_zero(a: V3) -> V3 {
+    let n = V3.len(a)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return V3.zero()
+    }
+    V3.scale(a, 1.0f32 / n)
+}
+
+pub fn V3.min(a: V3, b: V3) -> V3 {
+    V3 {
+        x: std.f32.min(a.x, b.x),
+        y: std.f32.min(a.y, b.y),
+        z: std.f32.min(a.z, b.z),
+    }
+}
+
+pub fn V3.max(a: V3, b: V3) -> V3 {
+    V3 {
+        x: std.f32.max(a.x, b.x),
+        y: std.f32.max(a.y, b.y),
+        z: std.f32.max(a.z, b.z),
+    }
+}
+
+pub fn V3.is_finite(a: V3) -> bool {
+    std.f32.is_finite(a.x) && std.f32.is_finite(a.y) && std.f32.is_finite(a.z)
+}
+
+pub fn V3.to_v3d(a: V3) -> V3d {
+    V3d { x: a.x.to_f64(), y: a.y.to_f64(), z: a.z.to_f64() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct V3d {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn V3d.new(x: f64, y: f64, z: f64) -> V3d {
+    V3d { x: x, y: y, z: z }
+}
+
+pub fn V3d.zero() -> V3d {
+    V3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+}
+
+pub fn V3d.splat(s: f64) -> V3d {
+    V3d { x: s, y: s, z: s }
+}
+
+pub fn V3d.from_arr(v: [f64; 3]) -> V3d {
+    V3d { x: v[0], y: v[1], z: v[2] }
+}
+
+pub fn V3d.to_arr(v: V3d) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+pub fn V3d.from_v3(v: V3) -> V3d {
+    V3d { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() }
+}
+
+pub fn V3d.to_v3(v: V3d) -> V3 {
+    V3 { x: v.x.to_f32(), y: v.y.to_f32(), z: v.z.to_f32() }
+}
+
+pub fn V3d.add(a: V3d, b: V3d) -> V3d {
+    V3d { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn V3d.sub(a: V3d, b: V3d) -> V3d {
+    V3d { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn V3d.mul(a: V3d, b: V3d) -> V3d {
+    V3d { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn V3d.scale(a: V3d, s: f64) -> V3d {
+    V3d { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn V3d.neg(a: V3d) -> V3d {
+    V3d { x: -a.x, y: -a.y, z: -a.z }
+}
+
+pub fn V3d.dot(a: V3d, b: V3d) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn V3d.cross(a: V3d, b: V3d) -> V3d {
+    V3d {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn V3d.len_sq(a: V3d) -> f64 {
+    V3d.dot(a, a)
+}
+
+pub fn V3d.len(a: V3d) -> f64 {
+    std.f64.sqrt(V3d.len_sq(a))
+}
+
+pub fn V3d.normalize_or_zero(a: V3d) -> V3d {
+    let n = V3d.len(a)
+    if n <= 0.0f64 || !std.f64.is_finite(n) {
+        return V3d.zero()
+    }
+    V3d.scale(a, 1.0f64 / n)
+}
+
+pub fn V3d.min(a: V3d, b: V3d) -> V3d {
+    V3d {
+        x: std.f64.min(a.x, b.x),
+        y: std.f64.min(a.y, b.y),
+        z: std.f64.min(a.z, b.z),
+    }
+}
+
+pub fn V3d.max(a: V3d, b: V3d) -> V3d {
+    V3d {
+        x: std.f64.max(a.x, b.x),
+        y: std.f64.max(a.y, b.y),
+        z: std.f64.max(a.z, b.z),
+    }
+}
+
+pub fn V3d.is_finite(a: V3d) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+// IEEE-754 total order matching Rust f32::total_cmp: map raw bits to a signed
+// key by flipping the non-sign bits of negative values, then compare as i32.
+pub fn f32_total_cmp(a: f32, b: f32) -> std.Ordering {
+    let ab = std.f32.to_bits(a)
+    let bb = std.f32.to_bits(b)
+    let at = if (ab & 0x80000000u32) != 0u32 { ab ^ 0x7fffffffu32 } else { ab }
+    let bt = if (bb & 0x80000000u32) != 0u32 { bb ^ 0x7fffffffu32 } else { bb }
+    let ai = std.u32.cast_signed(at)
+    let bi = std.u32.cast_signed(bt)
+    if ai < bi {
+        return std.Ordering.Less
+    }
+    if ai > bi {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+// Canonicalize -0.0 to +0.0; all other values keep their exact IEEE-754 bits.
+pub fn f32_norm_bits(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    if bits == 0x80000000u32 {
+        return 0u32
+    }
+    bits
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PosKey {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+pub fn PosKey.new(x: u32, y: u32, z: u32) -> PosKey {
+    PosKey { x: x, y: y, z: z }
+}
+
+pub fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    let q = au / bu
+    let r = au % bu
+    if r != 0u64 {
+        (q + 1u64).to_u32()
+    } else {
+        q.to_u32()
+    }
+}
+
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    let q = a / b
+    let r = a % b
+    if r != 0u64 {
+        q + 1u64
+    } else {
+        q
+    }
+}
+
+pub fn checked_mul_u64(a: u64, b: u64, msg: str) -> u64 fails { Error } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail err(msg)
+    }
+    a * b
+}
+
+pub fn checked_add_u64(a: u64, b: u64, msg: str) -> u64 fails { Error } {
+    if a > std.u64.MAX - b {
+        fail err(msg)
+    }
+    a + b
+}
+
+// Wrap a compute program's Slang source in a std140 uniform parameter block.
+// Callers pass param_words as a multiple of 4 (16-byte aligned).
+pub fn wrap_slang_ubo(prog: graphics.shaders.ComputeProgram, param_words: u32) -> str fails { graphics.shaders.MissingInput } {
+    let uniform_args: Vec<str> = []
+    let k: u32 = 0u32
+    while k < param_words {
+        uniform_args.push("pr_params.p${k}")
+        k = k + 1u32
+    }
+    let cs = prog.slang("cs_main", uniform_args)?
+    if param_words == 0u32 {
+        return cs.source.clone()
+    }
+    let out = ""
+    out.push("struct PrParams {\n")
+    let j: u32 = 0u32
+    while j < param_words {
+        out.push("    uint p${j};\n")
+        j = j + 1u32
+    }
+    out.push("};\n")
+    out.push("[[vk::binding(0, 0)]] ConstantBuffer<PrParams> pr_params : register(b0, space0);\n")
+    out.push(cs.source)
+    out
+}
+
+pub fn blake3_hex(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}

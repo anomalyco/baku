@@ -4,11 +4,11 @@ namespace ba_bridge
 // `ba_supervisor`, `ba_mcp`, `ba_remote_edit`, `ba_farm`) and the shared Rust
 // 3D engine library `libba_ffi.{so,dylib,dll}` (`crates/ba-host-bridge`).
 //
-// 19 `extern "C"` entrypoints (no `ba_cli_dispatch`, no `ba_eng_proto`):
+// 20 `extern "C"` entrypoints (no `ba_cli_dispatch`, no `ba_eng_proto`):
 //   - 4 thread-local output/error buffer readers
 //   - 10 opaque `EngineBox` (`NativeEngine` + `SessionState`) calls owned by
 //     the single main-thread Blood actor
-//   - 5 thread-safe engine/runtime helpers (job/render hooks, control-plane hook,
+//   - 6 thread-safe engine/runtime helpers (job/render hooks, control-plane hook, GPU hook,
 //     cancel render, runtime/engine-tool dispatch, render-worker entry)
 
 pub shareable extern service Bridge {
@@ -30,9 +30,10 @@ pub shareable extern service Bridge {
     fn eng_tick(eng: u64) -> i32 = "ba_eng_tick";
     fn eng_checkpoint(eng: u64, op: u32, args_bin: [u8]) -> i32 = "ba_eng_checkpoint";
 
-    // 15..19: Thread-safe engine/runtime helpers
+    // 15..20: Thread-safe engine/runtime helpers
     fn eng_install_hooks(job_cb: u64, render_cb: u64, ctx: u64) = "ba_eng_install_hooks";
     fn eng_install_cp_hook(cp_cb: u64, ctx: u64) = "ba_eng_install_cp_hook";
+    fn eng_install_gpu_hook(gpu_cb: u64, ctx: u64) = "ba_eng_install_gpu_hook";
     fn eng_cancel_render(stop_all: u32) = "ba_eng_cancel_render";
     fn eng_runtime(op: u32, payload: [u8]) -> i32 = "ba_eng_runtime";
     fn eng_render_worker() -> i32 = "ba_eng_render_worker";

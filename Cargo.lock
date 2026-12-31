@@ -85,24 +85,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ba-bake-gpu"
-version = "0.7.5"
-dependencies = [
- "anyhow",
- "ba-fluid-gpu",
- "bevy_mikktspace",
- "bytemuck",
- "exr",
- "glam",
- "png",
- "pollster",
- "serde",
- "serde_json",
- "tempfile",
- "wgpu",
-]
-
-[[package]]
 name = "ba-bench"
 version = "0.7.5"
 dependencies = [
@@ -171,7 +153,6 @@ version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-anim",
- "ba-bake-gpu",
  "ba-blend",
  "ba-cloth-gpu",
  "ba-commands",
@@ -184,8 +165,6 @@ dependencies = [
  "ba-frames",
  "ba-hair-gpu",
  "ba-imaging",
- "ba-remesh-gpu",
- "ba-rigid-gpu",
  "ba-scene-graph",
  "ba-snow-gpu",
  "base64 0.22.1",
@@ -324,7 +303,6 @@ dependencies = [
  "addr2line",
  "anyhow",
  "ba-anim",
- "ba-bake-gpu",
  "ba-blend",
  "ba-cloth-gpu",
  "ba-core",
@@ -335,8 +313,6 @@ dependencies = [
  "ba-hair-gpu",
  "ba-imaging",
  "ba-links",
- "ba-remesh-gpu",
- "ba-rigid-gpu",
  "ba-scene-graph",
  "ba-shape",
  "ba-snow-gpu",
@@ -500,30 +476,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ba-remesh-gpu"
-version = "0.7.5"
-dependencies = [
- "anyhow",
- "bytemuck",
- "glam",
- "pollster",
- "rayon",
- "wgpu",
-]
-
-[[package]]
-name = "ba-rigid-gpu"
-version = "0.7.5"
-dependencies = [
- "anyhow",
- "ba-links",
- "bytemuck",
- "glam",
- "pollster",
- "wgpu",
-]
-
-[[package]]
 name = "ba-scene-graph"
 version = "0.7.5"
 dependencies = [
@@ -585,12 +537,6 @@ name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
-
-[[package]]
-name = "bevy_mikktspace"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bff34eb29ff4b8a8688bc7299f14fb6b597461ca80fec03ed7d22939ab33e48f"
 
 [[package]]
 name = "bit-set"

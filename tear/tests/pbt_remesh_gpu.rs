@@ -23,23 +23,24 @@
 //! - **P-REMESH-GPU-9**: repeated remesh, boolean and decimate calls are bit-identical.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
-use ba_fluid_gpu::gpu_context::{GpuContext, gpu_available};
-use ba_remesh_gpu::{Decimate, Mesh, Mode, Op, Settings, boolean, check_closed, decimate, remesh};
+use ba_core::engine_abi::gpu_hook::remesh::{
+    Decimate, Mesh, Mode, Op, Settings, boolean, check_closed, decimate, remesh,
+};
 use glam::DVec3;
 use tear_pbt::prelude::*;
 
-fn gpu() -> Option<Arc<GpuContext>> {
-    static GPU: OnceLock<Option<Arc<GpuContext>>> = OnceLock::new();
-    GPU.get_or_init(|| {
-        if gpu_available() {
-            Some(GpuContext::acquire().expect("hardware adapter initialization failed"))
-        } else {
-            None
-        }
-    })
-    .clone()
+fn gpu() -> Option<()> {
+    static GPU: OnceLock<bool> = OnceLock::new();
+    let available = *GPU.get_or_init(|| {
+        let available = matches!(
+            ba_core::engine_abi::gpu_hook::probe(),
+            Ok(probe) if probe.available
+        );
+        available || std::env::var("BA_TEAR_GPU").as_deref() == Ok("1")
+    });
+    available.then_some(())
 }
 
 fn mode_from(tag: u8) -> Mode {
@@ -550,7 +551,7 @@ fn mesh_bits_equal(a: &Mesh, b: &Mesh) -> bool {
 
 #[test]
 fn p_remesh_manifold() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-REMESH-GPU-1] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -564,8 +565,7 @@ fn p_remesh_manifold() {
         |_cx, (kind, mode_tag, voxel, size)| {
             let input = shape_mesh(kind, size);
             let settings = base_settings(voxel as f32, mode_from(mode_tag));
-            let out =
-                remesh(&gpu.device, &gpu.queue, &input, settings).expect("remesh must succeed");
+            let out = remesh(&input, settings).expect("remesh must succeed");
             assert_nonempty_mesh_ok(&out, "remesh");
         },
     )
@@ -579,7 +579,7 @@ fn p_remesh_manifold() {
 
 #[test]
 fn p_remesh_volume() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-REMESH-GPU-2] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -596,8 +596,7 @@ fn p_remesh_volume() {
             let area = surface_area(&input);
             prop_assert!(input_volume > 0.0 && area > 0.0);
             let settings = base_settings(voxel as f32, mode_from(mode_tag));
-            let out =
-                remesh(&gpu.device, &gpu.queue, &input, settings).expect("remesh must succeed");
+            let out = remesh(&input, settings).expect("remesh must succeed");
             let volume = result_volume(&out, "remesh volume");
             let tolerance = 0.02 * input_volume.abs();
             prop_assert!(
@@ -616,7 +615,7 @@ fn p_remesh_volume() {
 
 #[test]
 fn p_remesh_chamfer() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-REMESH-GPU-3] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -630,8 +629,7 @@ fn p_remesh_chamfer() {
         |_cx, (kind, mode_tag, voxel, size)| {
             let input = shape_mesh(kind, size);
             let settings = base_settings(voxel as f32, mode_from(mode_tag));
-            let out =
-                remesh(&gpu.device, &gpu.queue, &input, settings).expect("remesh must succeed");
+            let out = remesh(&input, settings).expect("remesh must succeed");
             result_volume(&out, "remesh chamfer");
             let (mean, max) = chamfer_stats(&input, &out);
             prop_assert!(
@@ -658,7 +656,7 @@ fn p_remesh_chamfer() {
 
 #[test]
 fn p_remesh_csg_algebra() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-REMESH-GPU-4] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -692,7 +690,7 @@ fn p_remesh_csg_algebra() {
             };
             let run = |op: Op, swap: bool, settings: Settings| -> f64 {
                 let (left, right) = if swap { (&b, &a) } else { (&a, &b) };
-                let out = boolean(&gpu.device, &gpu.queue, left, right, op, settings)
+                let out = boolean(left, right, op, settings)
                     .expect("boolean must succeed");
                 result_volume(&out, "boolean")
             };
@@ -753,7 +751,7 @@ fn p_remesh_csg_algebra() {
 
 #[test]
 fn p_remesh_empty_boolean() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-REMESH-GPU-5] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -765,8 +763,6 @@ fn p_remesh_empty_boolean() {
             let containing = box_mesh([0.0; 3], [0.8, 0.8, 0.8]);
             let far = box_mesh([2.0, 0.0, 0.0], [0.4, 0.4, 0.4]);
             let self_difference = boolean(
-                &gpu.device,
-                &gpu.queue,
                 &a,
                 &a,
                 Op::Difference,
@@ -775,8 +771,6 @@ fn p_remesh_empty_boolean() {
             .expect("difference with self must return an empty mesh, not an error");
             assert_empty_boolean(&self_difference, "difference self");
             let contained = boolean(
-                &gpu.device,
-                &gpu.queue,
                 &a,
                 &containing,
                 Op::Difference,
@@ -785,8 +779,6 @@ fn p_remesh_empty_boolean() {
             .expect("difference by a containing solid must return an empty mesh, not an error");
             assert_empty_boolean(&contained, "difference contained");
             let disjoint = boolean(
-                &gpu.device,
-                &gpu.queue,
                 &a,
                 &far,
                 Op::Intersect,
@@ -806,7 +798,7 @@ fn p_remesh_empty_boolean() {
 
 #[test]
 fn p_remesh_budget() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-REMESH-GPU-6] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -819,18 +811,18 @@ fn p_remesh_budget() {
             let mut over = base_settings(0.15, mode);
             over.budget_bytes = budget;
             prop_assert!(
-                remesh(&gpu.device, &gpu.queue, &a, over).is_err(),
+                remesh(&a, over).is_err(),
                 "remesh accepted an over-budget setting of {budget} bytes"
             );
             prop_assert!(
-                boolean(&gpu.device, &gpu.queue, &a, &b, Op::Union, over).is_err(),
+                boolean(&a, &b, Op::Union, over).is_err(),
                 "boolean accepted an over-budget setting of {budget} bytes"
             );
             let roomy = base_settings(0.15, mode);
-            let remeshed = remesh(&gpu.device, &gpu.queue, &a, roomy)
-                .expect("remesh must accept a setting with ample default budget");
+            let remeshed =
+                remesh(&a, roomy).expect("remesh must accept a setting with ample default budget");
             prop_assert!(result_volume(&remeshed, "remesh budget headroom") > 0.0);
-            let combined = boolean(&gpu.device, &gpu.queue, &a, &b, Op::Union, roomy)
+            let combined = boolean(&a, &b, Op::Union, roomy)
                 .expect("boolean must accept a setting with ample default budget");
             prop_assert!(result_volume(&combined, "boolean budget headroom") > 0.0);
         },
@@ -973,7 +965,7 @@ fn p_remesh_qem_boundaries() {
 
 #[test]
 fn p_remesh_determinism() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-REMESH-GPU-9] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -988,19 +980,15 @@ fn p_remesh_determinism() {
             let a = shape_mesh(kind, 0.55);
             let b = box_mesh([0.25, 0.15, -0.1], [0.35, 0.3, 0.4]);
             let settings = base_settings(voxel as f32, mode_from(mode_tag));
-            let first =
-                remesh(&gpu.device, &gpu.queue, &a, settings).expect("first remesh must succeed");
-            let second =
-                remesh(&gpu.device, &gpu.queue, &a, settings).expect("second remesh must succeed");
+            let first = remesh(&a, settings).expect("first remesh must succeed");
+            let second = remesh(&a, settings).expect("second remesh must succeed");
             prop_assert!(
                 mesh_bits_equal(&first, &second),
                 "repeated remesh calls diverged bitwise"
             );
             let op = op_from(op_tag);
-            let first = boolean(&gpu.device, &gpu.queue, &a, &b, op, settings)
-                .expect("first boolean must succeed");
-            let second = boolean(&gpu.device, &gpu.queue, &a, &b, op, settings)
-                .expect("second boolean must succeed");
+            let first = boolean(&a, &b, op, settings).expect("first boolean must succeed");
+            let second = boolean(&a, &b, op, settings).expect("second boolean must succeed");
             prop_assert!(
                 mesh_bits_equal(&first, &second),
                 "repeated boolean calls diverged bitwise for {op:?}"

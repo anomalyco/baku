@@ -8,7 +8,7 @@ use ba_geonodes_gpu::{
     Topology as GnTopology,
 };
 use ba_shape::{Geometry as Triangles, model};
-use ba_remesh_gpu::{Decimate as RemeshDecimate, Mesh as RemeshMesh, Settings as RemeshSettings};
+use ba_core::engine_abi::gpu_hook::remesh::{Decimate as RemeshDecimate, Mesh as RemeshMesh, Settings as RemeshSettings};
 use glam::{Mat4, Vec2, Vec3};
 use serde_json::json;
 
@@ -795,10 +795,7 @@ pub extern "C" fn ba_mesh_remesh(scene: u64, id: u32, voxel_size: f32) -> BaStat
             materials: Vec::new(),
             uvs: Vec::new(),
         };
-        let gpu = ba_fluid_gpu::gpu_context::GpuContext::acquire().map_err(engine)?;
-        let remeshed = ba_remesh_gpu::remesh(
-            &gpu.device,
-            &gpu.queue,
+        let remeshed = ba_core::engine_abi::gpu_hook::remesh::remesh(
             &input,
             RemeshSettings {
                 voxel_size,
@@ -838,7 +835,7 @@ pub extern "C" fn ba_mesh_decimate(scene: u64, id: u32, ratio: f32) -> BaStatus 
             materials: Vec::new(),
             uvs: Vec::new(),
         };
-        let dec = ba_remesh_gpu::decimate_best_effort(
+        let dec = ba_core::engine_abi::gpu_hook::remesh::decimate_best_effort(
             &input,
             RemeshDecimate {
                 target_tris,

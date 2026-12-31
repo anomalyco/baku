@@ -7,12 +7,12 @@ pub(crate) mod metrics;
 use super::remesh::shared::{
     Operand, commit_result, editable_target, internal_error, nonnegative_mm, on_gpu, params_map,
     positive_mm, read_operand, readable_operand, required_object_name, response, response_with,
-    scene_mm_per_bu, state_error, validate_result, validation, voxel_mm,
+    scene_mm_per_bu, validate_result, validation, voxel_mm,
 };
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_core::dom::Handle;
 use ba_core::engine_abi::CommandError;
-use ba_remesh_gpu::Op;
+use ba_core::engine_abi::gpu_hook::remesh::Op;
 use serde_json::{Map, Value};
 
 const CMD: &str = "mesh.boolean";
@@ -62,7 +62,10 @@ fn combine_slots(a: &[Option<Handle>], b: &[Option<Handle>]) -> (Slots, Vec<usiz
     (appended, map_a, map_b)
 }
 
-fn remap_materials(mesh: &mut ba_remesh_gpu::Mesh, map: &[usize]) -> Result<(), CommandError> {
+fn remap_materials(
+    mesh: &mut ba_core::engine_abi::gpu_hook::remesh::Mesh,
+    map: &[usize],
+) -> Result<(), CommandError> {
     if mesh.triangles.is_empty() {
         return Ok(());
     }
@@ -162,7 +165,7 @@ fn handle_boolean(
     let mut append_slots = Slots::new();
     let mut slot = Map::new();
     let result = if a_empty && b_empty {
-        ba_remesh_gpu::Mesh::default()
+        ba_core::engine_abi::gpu_hook::remesh::Mesh::default()
     } else if a_empty && union {
         // The union with nothing is the second operand, under its own materials.
         let (appended, _, map_b) = if a.slots.is_empty() {
@@ -178,7 +181,7 @@ fn handle_boolean(
         append_slots = appended;
         b.mesh
     } else if a_empty || b_empty {
-        ba_remesh_gpu::Mesh::default()
+        ba_core::engine_abi::gpu_hook::remesh::Mesh::default()
     } else {
         let (appended, map_a, map_b) = combine_slots(&a.slots, &b.slots);
         remap_materials(&mut a.mesh, &map_a)?;
@@ -186,24 +189,16 @@ fn handle_boolean(
         validated(&a, &a_name)?;
         validated(&b, &b_name)?;
         append_slots = appended;
-        let settings = ba_remesh_gpu::Settings {
+        let settings = ba_core::engine_abi::gpu_hook::remesh::Settings {
             voxel_size,
-            mode: ba_remesh_gpu::Mode::DualContour,
+            mode: ba_core::engine_abi::gpu_hook::remesh::Mode::DualContour,
             smooth_radius,
             transfer_attributes: true,
             ..Default::default()
         };
         // Both solids are sampled on the compute device; there is no host fallback.
-        let (result, taken) = on_gpu(ctx.config, CMD, "boolean", |device| {
-            ba_remesh_gpu::boolean(
-                &device.device,
-                &device.queue,
-                &a.mesh,
-                &b.mesh,
-                op,
-                settings,
-            )
-            .map_err(|error| state_error(CMD, format!("GPU boolean failed: {error}")))
+        let (result, taken) = on_gpu(ctx.config, CMD, "boolean", || {
+            ba_core::engine_abi::gpu_hook::remesh::boolean(&a.mesh, &b.mesh, op, settings)
         })?;
         slot = taken;
         result
@@ -997,7 +992,7 @@ mod tests {
             assert_eq!(combine_slots(a, b), combined, "{a:?} {b:?}");
         }
 
-        let mut mesh = ba_remesh_gpu::Mesh {
+        let mut mesh = ba_core::engine_abi::gpu_hook::remesh::Mesh {
             positions: vec![[0.0; 3]; 3],
             triangles: vec![[0, 1, 2]; 3],
             ..Default::default()

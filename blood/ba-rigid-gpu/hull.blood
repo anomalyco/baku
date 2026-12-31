@@ -1,0 +1,204 @@
+namespace ba_rigid_gpu
+
+// Deterministic incremental hull construction for Blender point clouds.
+
+priv fn hull_normal(p: Vec<V3d>, f: [u32; 3]) -> V3d {
+    let a = p[f[0].to_u64()]
+    let b = p[f[1].to_u64()]
+    let c = p[f[2].to_u64()]
+    V3d.normalize_or_zero(V3d.cross(V3d.sub(b, a), V3d.sub(c, a)))
+}
+
+priv fn hull_orient(p: Vec<V3d>, inside: V3d, f: [u32; 3]) -> [u32; 3] {
+    let n = hull_normal(p, f)
+    let base = p[f[0].to_u64()]
+    if V3d.dot(n, V3d.sub(inside, base)) > 0.0f64 {
+        [f[0], f[2], f[1]]
+    } else {
+        f
+    }
+}
+
+pub fn hull_validate(vertices: [[f32; 3]], faces: [[u32; 3]]) fails { Error } {
+    let p = Vec.new<V3d>()
+    let i = 0u64
+    while i < vertices.len() {
+        let v = vertices[i]
+        p.push(V3d.new(v[0].to_f64(), v[1].to_f64(), v[2].to_f64()))
+        i += 1u64
+    }
+    let tolerance = 0.0f64
+    let j = 0u64
+    while j < p.len() {
+        let d = V3d.distance(p[j], p[0u64])
+        tolerance = std.f64.max(tolerance, d)
+        j += 1u64
+    }
+    tolerance = tolerance * 1.0e-6f64
+    let fi = 0u64
+    while fi < faces.len() {
+        let f = faces[fi]
+        let n = hull_normal(p, f)
+        let anchor = p[f[0].to_u64()]
+        let vi = 0u64
+        while vi < p.len() {
+            if !(V3d.dot(n, V3d.sub(p[vi], anchor)) <= tolerance) {
+                fail err("expected an outward-wound convex hull")
+            }
+            vi += 1u64
+        }
+        fi += 1u64
+    }
+}
+
+/// Build a solid convex hull from points, independently of the source
+/// mesh topology.
+pub fn Shape.convex_hull(points: [[f32; 3]]) -> Shape fails { Error } {
+    let valid = points.len() >= 4u64
+    if valid {
+        let k = 0u64
+        while k < points.len() {
+            let q = points[k]
+            if !std.f32.is_finite(q[0]) || !std.f32.is_finite(q[1]) || !std.f32.is_finite(q[2]) {
+                valid = false
+            }
+            k += 1u64
+        }
+    }
+    if !valid {
+        fail err("expected 4..4096 finite hull points")
+    }
+    let p = Vec.new<V3d>()
+    let pi = 0u64
+    while pi < points.len() {
+        let q = points[pi]
+        p.push(V3d.new(q[0].to_f64(), q[1].to_f64(), q[2].to_f64()))
+        pi += 1u64
+    }
+    let ia = 0u64
+    let best_a = -p[0u64].x
+    let i1 = 1u64
+    while i1 < p.len() {
+        let val = -p[i1].x
+        if f64_total_cmp(val, best_a) != std.Ordering.Less {
+            ia = i1
+            best_a = val
+        }
+        i1 += 1u64
+    }
+    let ib = 0u64
+    let best_b = V3d.distance_sq(p[0u64], p[ia])
+    let i2 = 1u64
+    while i2 < p.len() {
+        let d = V3d.distance_sq(p[i2], p[ia])
+        if f64_total_cmp(d, best_b) != std.Ordering.Less {
+            ib = i2
+            best_b = d
+        }
+        i2 += 1u64
+    }
+    let line = V3d.sub(p[ib], p[ia])
+    let ic = 0u64
+    let c0 = V3d.cross(line, V3d.sub(p[0u64], p[ia]))
+    let best_c = V3d.len_sq(c0)
+    let i3 = 1u64
+    while i3 < p.len() {
+        let cvec = V3d.cross(line, V3d.sub(p[i3], p[ia]))
+        let d = V3d.len_sq(cvec)
+        if f64_total_cmp(d, best_c) != std.Ordering.Less {
+            ic = i3
+            best_c = d
+        }
+        i3 += 1u64
+    }
+    let axis = V3d.normalize_or_zero(V3d.cross(line, V3d.sub(p[ic], p[ia])))
+    let id = 0u64
+    let best_d = std.f64.abs(V3d.dot(axis, V3d.sub(p[0u64], p[ia])))
+    let i4 = 1u64
+    while i4 < p.len() {
+        let d = std.f64.abs(V3d.dot(axis, V3d.sub(p[i4], p[ia])))
+        if f64_total_cmp(d, best_d) != std.Ordering.Less {
+            id = i4
+            best_d = d
+        }
+        i4 += 1u64
+    }
+    let eps = V3d.length(line) * 1.0e-8f64
+    if !(std.f64.abs(V3d.dot(axis, V3d.sub(p[id], p[ia]))) > eps) {
+        fail err("degenerate convex hull")
+    }
+    let inside = V3d.scale(
+        V3d.add(V3d.add(V3d.add(p[ia], p[ib]), p[ic]), p[id]),
+        0.25f64,
+    )
+    let au = ia.to_u32()
+    let bu = ib.to_u32()
+    let cu = ic.to_u32()
+    let du = id.to_u32()
+    let faces = Vec.new<[u32; 3]>()
+    faces.push(hull_orient(p, inside, [au, bu, cu]))
+    faces.push(hull_orient(p, inside, [au, cu, du]))
+    faces.push(hull_orient(p, inside, [au, du, bu]))
+    faces.push(hull_orient(p, inside, [bu, du, cu]))
+    let vi = 0u64
+    while vi < p.len() {
+        let v = p[vi]
+        let rim = std.BTreeSet.new<u64>()
+        let kept = Vec.new<[u32; 3]>()
+        let qi = 0u64
+        while qi < faces.len() {
+            let f = faces[qi]
+            let n = hull_normal(p, f)
+            let anchor = p[f[0].to_u64()]
+            if V3d.dot(n, V3d.sub(v, anchor)) <= eps {
+                kept.push(f)
+            } else {
+                let ek = 0u64
+                while ek < 3u64 {
+                    let u = f[ek].to_u64()
+                    let w = f[(ek + 1u64) % 3u64].to_u64()
+                    let rev = (w << 32u64) | u
+                    let fwd = (u << 32u64) | w
+                    if !rim.remove(rev) {
+                        rim.insert(fwd)
+                    }
+                    ek += 1u64
+                }
+            }
+            qi += 1u64
+        }
+        faces = kept
+        let rim_keys = rim.to_vec_cloned()
+        let ri = 0u64
+        while ri < rim_keys.len() {
+            let key = rim_keys[ri]
+            let u = (key >> 32u64).to_u32()
+            let w = (key & 4294967295u64).to_u32()
+            faces.push(hull_orient(p, inside, [u, w, vi.to_u32()]))
+            ri += 1u64
+        }
+        vi += 1u64
+    }
+    let vertices = Vec.new<[f32; 3]>()
+    let indices = std.BTreeMap.new<u64, u64>()
+    let fi = 0u64
+    while fi < faces.len() {
+        let f = faces[fi]
+        let slot = 0u64
+        while slot < 3u64 {
+            let orig = f[slot].to_u64()
+            if indices.get_cloned(orig) is .Some(mapped) {
+                f[slot] = mapped.to_u32()
+            } else {
+                let idx = vertices.len()
+                vertices.push(points[orig])
+                indices.insert(orig, idx)
+                f[slot] = idx.to_u32()
+            }
+            slot += 1u64
+        }
+        faces[fi] = f
+        fi += 1u64
+    }
+    Shape.Hull { vertices: move vertices, faces: move faces }
+}

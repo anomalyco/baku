@@ -1,0 +1,729 @@
+namespace ba_bake_gpu
+
+// GPU/CPU dispatch execution for the bake and padding kernels. The bake keeps
+// scene inputs and the seed buffer persistent across batches, streams pixels
+// through batches sized from the real device limits, and runs every padding
+// pass in one list with ping-pong buffers.
+
+priv const GPU_PIXEL_STREAM_CHUNK_BYTES: u64 = 134217728u64
+
+priv fn gpu_ns_to_ms(start: u64, end: u64) -> f64 {
+    (end - start).to_f64() / 1000000.0f64
+}
+
+priv fn gpu_cpu_step_error(step: Option<u64>) -> Error {
+    match step {
+        .Some(at) => err("CPU dispatch error at step ${at}")
+        .None => err("CPU dispatch error")
+    }
+}
+
+priv fn gpu_append_error_detail(msg: str) -> Error needs { graphics.gpu.Gpu } {
+    let detail = graphics.gpu.Gpu.last_error_detail() ?? ""
+    if detail.len() == 0u64 {
+        err(msg)
+    } else {
+        err("${msg}: ${detail}")
+    }
+}
+
+priv fn gpu_error_from_kind(kind: graphics.dispatch.gpu.Error.Kind) -> Error needs { graphics.gpu.Gpu } {
+    match kind {
+        .Gpu { cause } => match cause {
+            .NoDevice => err_no_gpu("no GPU adapter available: ${kind}")
+            _ => gpu_append_error_detail("GPU dispatch error: ${kind}")
+        }
+        _ => gpu_append_error_detail("GPU dispatch error: ${kind}")
+    }
+}
+
+priv fn gpu_check_caps(caps: graphics.gpu.DeviceCapabilities) fails { Error } {
+    if caps.max_buffer_size == 0u64 {
+        fail err_no_gpu("no GPU adapter available")
+    }
+    if caps.max_storage_buffers_per_stage < 7u32 {
+        fail err("GPU device supports fewer than 7 storage buffers per stage")
+    }
+    if caps.max_compute_workgroup_invocations < 64u32 {
+        fail err("GPU device supports fewer than 64 compute workgroup invocations")
+    }
+}
+
+priv fn gpu_max_dispatch_dim(caps: graphics.gpu.DeviceCapabilities) -> u32 {
+    let raw = caps.max_compute_workgroups_per_dim
+    if raw == 0u32 || raw > graphics.dispatch.MAX_GROUPS {
+        graphics.dispatch.MAX_GROUPS
+    } else {
+        raw
+    }
+}
+
+priv fn gpu_dispatch_width_for(count: u32, max_dim: u32) -> u32 {
+    if count == 0u32 {
+        return 1u32
+    }
+    let dim = if max_dim == 0u32 { 1u32 } else { max_dim }
+    let preferred = if dim < 1024u32 { dim } else { 1024u32 }
+    if count <= preferred {
+        return count
+    }
+    if count.to_u64() <= preferred.to_u64() * dim.to_u64() {
+        return preferred
+    }
+    let needed = (count.to_u64() + dim.to_u64() - 1u64) / dim.to_u64()
+    if needed > dim.to_u64() {
+        return dim
+    }
+    needed.to_u32()
+}
+
+priv fn gpu_format_stride(settings: Settings) -> u32 {
+    let per_map: u64 = if settings.format is .Png8 { 1u64 } else { 3u64 }
+    (settings.maps.len() * per_map).to_u32()
+}
+
+priv fn gpu_seed_bytes_for(resolution: u32) -> u64 {
+    let n = resolution.to_u64()
+    n * n * 4u64
+}
+
+priv fn gpu_sized_bytes(words: u64) -> u64 {
+    if words == 0u64 {
+        4u64
+    } else {
+        words * 4u64
+    }
+}
+
+priv fn gpu_compute_batch(total_tiles: u64, stride: u32, max_buffer_size: u64, max_dim: u32) -> u32 fails { Error } {
+    if total_tiles == 0u64 {
+        return 0u32
+    }
+    let per_tile = 64u64 * stride.to_u64() * 4u64
+    let limit = if max_buffer_size < GPU_PIXEL_STREAM_CHUNK_BYTES {
+        max_buffer_size
+    } else {
+        GPU_PIXEL_STREAM_CHUNK_BYTES
+    }
+    let batch = limit / per_tile
+    if batch == 0u64 {
+        fail err("one pixel batch of ${per_tile} bytes exceeds device max_buffer_size of ${max_buffer_size} bytes")
+    }
+    let dim = max_dim.to_u64()
+    let cap_by_groups = dim * dim
+    let clipped = if batch > cap_by_groups { cap_by_groups } else { batch }
+    let final_batch = if clipped > total_tiles { total_tiles } else { clipped }
+    final_batch.to_u32()
+}
+
+priv fn gpu_check_buffer_limit(name: str, bytes: u64, max_bytes: u64) fails { Error } {
+    if max_bytes > 0u64 && bytes > max_bytes {
+        fail err("${name} buffer (${bytes} bytes) exceeds device max_buffer_size (${max_bytes} bytes)")
+    }
+}
+
+priv fn gpu_bake_module(metal: bool) -> graphics.dispatch.gpu.KernelModule fails { Error } {
+    if metal {
+        graphics.dispatch.gpu.KernelModule {
+            format: .Msl
+            entry: "cs_main"
+            bytes: std.bytes.of_str(MSL_BAKE)
+            params: .Some(graphics.dispatch.gpu.ParamsMode.UniformBuffer {
+                group: 0u32
+                binding: 0u32
+                metal_slot: 0u32
+                bytes: 112u32
+            })
+        }
+    } else {
+        let encoded = std.bytes.of_str(SPV_BAKE_B64)
+        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+            _ => fail err("bake.main SPIR-V base64 is invalid")
+        }
+        graphics.dispatch.gpu.KernelModule {
+            format: .Spirv
+            entry: "main"
+            bytes: move decoded
+            params: .Some(graphics.dispatch.gpu.ParamsMode.UniformBuffer {
+                group: 0u32
+                binding: 0u32
+                metal_slot: 0u32
+                bytes: 112u32
+            })
+        }
+    }
+}
+
+priv fn gpu_pad_module(metal: bool) -> graphics.dispatch.gpu.KernelModule fails { Error } {
+    if metal {
+        graphics.dispatch.gpu.KernelModule {
+            format: .Msl
+            entry: "cs_main"
+            bytes: std.bytes.of_str(MSL_PAD)
+            params: .Some(graphics.dispatch.gpu.ParamsMode.UniformBuffer {
+                group: 0u32
+                binding: 0u32
+                metal_slot: 0u32
+                bytes: 16u32
+            })
+        }
+    } else {
+        let encoded = std.bytes.of_str(SPV_PAD_B64)
+        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+            _ => fail err("bake.pad SPIR-V base64 is invalid")
+        }
+        graphics.dispatch.gpu.KernelModule {
+            format: .Spirv
+            entry: "main"
+            bytes: move decoded
+            params: .Some(graphics.dispatch.gpu.ParamsMode.UniformBuffer {
+                group: 0u32
+                binding: 0u32
+                metal_slot: 0u32
+                bytes: 16u32
+            })
+        }
+    }
+}
+
+priv fn gpu_ensure_kernels(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    caps: graphics.gpu.DeviceCapabilities,
+) needs { graphics.gpu.Gpu } fails { Error } {
+    let metal = caps.backend is .Metal
+    if cache.bake_sig is .None {
+        let module = gpu_bake_module(metal)?
+        let sig = try {
+            runner.set_kernel("bake.main", prog_bake(), module)?
+        } catch {
+            graphics.dispatch.gpu.Error { kind, .. } => fail gpu_error_from_kind(kind)
+        }
+        cache.bake_sig = .Some(move sig)
+    }
+    if cache.pad_sig is .None {
+        let module = gpu_pad_module(metal)?
+        let sig = try {
+            runner.set_kernel("bake.pad", prog_pad(), module)?
+        } catch {
+            graphics.dispatch.gpu.Error { kind, .. } => fail gpu_error_from_kind(kind)
+        }
+        cache.pad_sig = .Some(move sig)
+    }
+}
+
+priv fn gpu_require_bake_sig(cache: KernelCache) -> graphics.dispatch.Kernel fails { Error } {
+    match cache.bake_sig {
+        .Some(sig) => sig.clone()
+        .None => fail err("bake.main kernel is not cached")
+    }
+}
+
+priv fn gpu_require_pad_sig(cache: KernelCache) -> graphics.dispatch.Kernel fails { Error } {
+    match cache.pad_sig {
+        .Some(sig) => sig.clone()
+        .None => fail err("bake.pad kernel is not cached")
+    }
+}
+
+priv fn gpu_bake_param_words(
+    settings: Settings,
+    scene: Scene,
+    start: u32,
+    end: u32,
+    dispatch_width: u32,
+) -> Vec<u32> {
+    let params: Vec<u32> = Vec.filled(28u64, 0u32)
+    for i in 12u64..24u64 {
+        params[i] = 0xffffffffu32
+    }
+    let map_count = settings.maps.len()
+    for i in 0..map_count {
+        params[12u64 + i] = settings.maps[i].to_u32()
+    }
+    let flags = 0u32
+    if scene.self_bake {
+        flags = flags | 1u32
+    }
+    if settings.directx {
+        flags = flags | 2u32
+    }
+    for m in settings.maps {
+        match m {
+            .Ao | .BentNormal => { flags = flags | 4u32 }
+            .Thickness => { flags = flags | 8u32 }
+            _ => ()
+        }
+    }
+    let scale = if settings.max_ray_distance > settings.cage_extrusion {
+        settings.max_ray_distance
+    } else {
+        settings.cage_extrusion
+    }
+    params[0] = settings.resolution
+    params[1] = settings.aa
+    params[2] = settings.ao_samples
+    params[3] = flags
+    params[4] = std.f32.to_bits(settings.ao_distance)
+    params[5] = std.f32.to_bits(settings.max_ray_distance)
+    params[6] = std.f32.to_bits(scene.bias)
+    params[7] = std.f32.to_bits(scale)
+    params[8] = start
+    params[9] = end
+    params[10] = gpu_format_stride(settings)
+    params[11] = settings.format.to_u32()
+    params[24] = scene.node_count
+    params[25] = dispatch_width
+    params[26] = 0u32
+    params[27] = 0u32
+    move params
+}
+
+priv fn gpu_build_bake_list(
+    sig: graphics.dispatch.Kernel,
+    scene: Scene,
+    settings: Settings,
+    start: u32,
+    end: u32,
+    dispatch_width: u32,
+    first_batch: bool,
+) -> graphics.dispatch.List {
+    let list = graphics.dispatch.List {}
+    let kernel = sig.clone()
+    list.declare(move kernel)
+    let low_bytes = gpu_sized_bytes(scene.low.len())
+    let high_bytes = gpu_sized_bytes(scene.high.len())
+    let nodes_bytes = gpu_sized_bytes(scene.nodes.len())
+    let bins_bytes = gpu_sized_bytes(scene.bins.len())
+    let tiles_bytes = gpu_sized_bytes(scene.tiles.len())
+    let seed_bytes = gpu_seed_bytes_for(settings.resolution)
+    let stride = gpu_format_stride(settings)
+    let count = end - start
+    let pixels_bytes = count.to_u64() * 64u64 * stride.to_u64() * 4u64
+    let low_id = list.push_resource("bake.low", low_bytes, .Persistent)
+    let high_id = list.push_resource("bake.high", high_bytes, .Persistent)
+    let nodes_id = list.push_resource("bake.nodes", nodes_bytes, .Persistent)
+    let bins_id = list.push_resource("bake.bins", bins_bytes, .Persistent)
+    let tiles_id = list.push_resource("bake.tiles", tiles_bytes, .Persistent)
+    let seeds_id = list.push_resource("bake.seeds", seed_bytes, .Persistent)
+    let pixels_id = list.push_resource("bake.pixels", pixels_bytes, .Output)
+    if first_batch {
+        list.fill(graphics.dispatch.Fill { resource: seeds_id, value: 0u32 })
+    }
+    list.fill(graphics.dispatch.Fill { resource: pixels_id, value: 0u32 })
+    let y64 = (count.to_u64() + dispatch_width.to_u64() - 1u64) / dispatch_width.to_u64()
+    let y = y64.to_u32()
+    let params = gpu_bake_param_words(settings, scene, start, end, dispatch_width)
+    list.compute(graphics.dispatch.Dispatch {
+        kernel: "bake.main"
+        extent: .Groups { x: dispatch_width, y: y, z: 1u32 }
+        bindings: [
+            graphics.dispatch.Binding.read(0u32, 8u32, low_id),
+            graphics.dispatch.Binding.read(0u32, 9u32, high_id),
+            graphics.dispatch.Binding.read(0u32, 10u32, nodes_id),
+            graphics.dispatch.Binding.read(0u32, 11u32, bins_id),
+            graphics.dispatch.Binding.read(0u32, 12u32, tiles_id),
+            graphics.dispatch.Binding.read_write(3u32, 24u32, pixels_id),
+            graphics.dispatch.Binding.read_write(3u32, 25u32, seeds_id),
+        ]
+        params: .Some(.Inline { words: move params })
+    })
+    move list
+}
+
+priv fn gpu_build_pad_list(
+    sig: graphics.dispatch.Kernel,
+    resolution: u32,
+    margin_px: u32,
+) -> (graphics.dispatch.List, bool) {
+    let list = graphics.dispatch.List {}
+    let kernel = sig.clone()
+    list.declare(move kernel)
+    let seed_bytes = gpu_seed_bytes_for(resolution)
+    let seeds_id = list.push_resource("bake.seeds", seed_bytes, .Persistent)
+    let scratch_id = list.push_resource("bake.pad_scratch", seed_bytes, .Output)
+    let cols = (resolution + 7u32) / 8u32
+    let in_seeds = true
+    let jump = 1u32
+    loop {
+        let src_id = if in_seeds { seeds_id } else { scratch_id }
+        let dst_id = if in_seeds { scratch_id } else { seeds_id }
+        let words: Vec<u32> = [resolution, margin_px, jump, 0u32]
+        list.compute(graphics.dispatch.Dispatch {
+            kernel: "bake.pad"
+            extent: .Groups { x: cols, y: cols, z: 1u32 }
+            bindings: [
+                graphics.dispatch.Binding.read(0u32, 8u32, src_id),
+                graphics.dispatch.Binding.read_write(3u32, 24u32, dst_id),
+            ]
+            params: .Some(.Inline { words: move words })
+        })
+        in_seeds = !in_seeds
+        if jump == 0u32 {
+            break
+        }
+        if jump <= margin_px / 2u32 {
+            jump = jump * 2u32
+        } else {
+            jump = 0u32
+        }
+    }
+    (move list, in_seeds)
+}
+
+priv fn gpu_run_gpu_list(
+    mut runner: graphics.dispatch.gpu.Runner,
+    list: graphics.dispatch.List,
+) needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        runner.run(list)?
+    } catch {
+        graphics.dispatch.Error { kind, .. } => fail err("dispatch error: ${kind}")
+        graphics.dispatch.gpu.Error { kind, .. } => fail gpu_error_from_kind(kind)
+    }
+}
+
+priv fn gpu_run_cpu_list(
+    mut runner: graphics.dispatch.cpu.Runner,
+    list: graphics.dispatch.List,
+) fails { Error } {
+    try {
+        runner.run(list)?
+    } catch {
+        graphics.dispatch.Error { kind, .. } => fail err("dispatch error: ${kind}")
+        graphics.dispatch.cpu.Error { step, .. } => fail gpu_cpu_step_error(step)
+    }
+}
+
+priv fn gpu_read_gpu_words(
+    runner: graphics.dispatch.gpu.Runner,
+    name: str,
+) -> Vec<u32> needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        runner.read(name)?
+    } catch {
+        graphics.dispatch.gpu.Error { kind, .. } => fail gpu_error_from_kind(kind)
+    }
+}
+
+priv fn gpu_read_cpu_words(
+    runner: graphics.dispatch.cpu.Runner,
+    name: str,
+) -> Vec<u32> fails { Error } {
+    try {
+        runner.read(name)?
+    } catch {
+        graphics.dispatch.cpu.Error { step, .. } => fail gpu_cpu_step_error(step)
+    }
+}
+
+priv fn gpu_make_lookup(scene: Scene, resolution: u32) -> Vec<u32> {
+    let cols = (resolution + 7u32) / 8u32
+    let lookup: Vec<u32> = Vec.filled(cols.to_u64() * cols.to_u64(), 0u32)
+    for i in 0..scene.tiles.len() {
+        let tile = scene.tiles[i].to_u64()
+        lookup[tile] = i.to_u32()
+    }
+    move lookup
+}
+
+priv fn gpu_count_covered(seeds: [u32]) -> u32 {
+    let covered = 0u32
+    for i in 0..seeds.len() {
+        if seeds[i].to_u64() == i + 1u64 {
+            covered += 1u32
+        }
+    }
+    covered
+}
+
+priv fn gpu_assemble_bake(
+    adapter: str,
+    build_ms: f64,
+    move settings: Settings,
+    scene: Scene,
+    move seeds: Vec<u32>,
+    move data: Vec<u32>,
+    covered: u32,
+    gpu_ms: Option<f64>,
+    padding_ms: Option<f64>,
+    readback_ms: f64,
+) -> Bake fails { Error } {
+    if covered == 0u32 {
+        fail err("projection missed every texel; check UVs, transforms and cage distances")
+    }
+    let lookup = gpu_make_lookup(scene, settings.resolution)
+    let metrics = Metrics {
+        adapter: adapter.clone()
+        covered: covered
+        build_ms: build_ms
+        gpu_ms: gpu_ms
+        padding_ms: padding_ms
+        readback_ms: readback_ms
+    }
+    Bake {
+        metrics: metrics
+        settings: move settings
+        seeds: move seeds
+        lookup: move lookup
+        data: move data
+    }
+}
+
+priv fn gpu_adapter_label(backend: graphics.gpu.BackendKind) -> str {
+    match backend {
+        .Metal => "Metal"
+        .Vulkan => "Vulkan"
+        .D3d12 => "D3D12"
+        .WebGpu => "WebGPU"
+        .Sim => "Sim"
+    }
+}
+
+pub fn run_prepared(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    adapter: str,
+    move prep: PreparedBake,
+) -> Bake needs { graphics.gpu.Gpu } fails { Error } {
+    defer runner.reset()
+    let caps = graphics.gpu.Gpu.capabilities()
+    gpu_check_caps(caps)?
+    let max_dim = gpu_max_dispatch_dim(caps)
+    let PreparedBake { scene, settings, build_ms } = move prep
+    gpu_ensure_kernels(mut runner, mut cache, caps)?
+    let bake_sig = gpu_require_bake_sig(cache)?
+    let low_bytes = gpu_sized_bytes(scene.low.len())
+    let high_bytes = gpu_sized_bytes(scene.high.len())
+    let nodes_bytes = gpu_sized_bytes(scene.nodes.len())
+    let bins_bytes = gpu_sized_bytes(scene.bins.len())
+    let tiles_bytes = gpu_sized_bytes(scene.tiles.len())
+    let seed_bytes = gpu_seed_bytes_for(settings.resolution)
+    gpu_check_buffer_limit("bake.low", low_bytes, caps.max_buffer_size)?
+    gpu_check_buffer_limit("bake.high", high_bytes, caps.max_buffer_size)?
+    gpu_check_buffer_limit("bake.nodes", nodes_bytes, caps.max_buffer_size)?
+    gpu_check_buffer_limit("bake.bins", bins_bytes, caps.max_buffer_size)?
+    gpu_check_buffer_limit("bake.tiles", tiles_bytes, caps.max_buffer_size)?
+    gpu_check_buffer_limit("bake.seeds", seed_bytes, caps.max_buffer_size)?
+    let stride = gpu_format_stride(settings)
+    let total_tiles = scene.tiles.len()
+    let batch = gpu_compute_batch(total_tiles, stride, caps.max_buffer_size, max_dim)?
+    if scene.low.len() == 0u64 { runner.write("bake.low", [0u32]) } else { runner.write("bake.low", scene.low) }
+    if scene.high.len() == 0u64 { runner.write("bake.high", [0u32]) } else { runner.write("bake.high", scene.high) }
+    if scene.nodes.len() == 0u64 { runner.write("bake.nodes", [0u32]) } else { runner.write("bake.nodes", scene.nodes) }
+    if scene.bins.len() == 0u64 { runner.write("bake.bins", [0u32]) } else { runner.write("bake.bins", scene.bins) }
+    if scene.tiles.len() == 0u64 { runner.write("bake.tiles", [0u32]) } else { runner.write("bake.tiles", scene.tiles) }
+    let data: Vec<u32> = Vec.with_capacity(total_tiles * 64u64 * stride.to_u64())
+    let gpu_ms_total = 0.0f64
+    let readback_ms = 0.0f64
+    let start = 0u64
+    let first = true
+    while start < total_tiles {
+        let remaining = total_tiles - start
+        let count_u64 = if remaining < batch.to_u64() { remaining } else { batch.to_u64() }
+        let end = start + count_u64
+        let count = count_u64.to_u32()
+        let width = gpu_dispatch_width_for(count, max_dim)
+        let list = gpu_build_bake_list(
+            bake_sig,
+            scene,
+            settings,
+            start.to_u32(),
+            end.to_u32(),
+            width,
+            first,
+        )
+        let t0 = std.perf.now_ns()
+        gpu_run_gpu_list(mut runner, list)?
+        let t1 = std.perf.now_ns()
+        gpu_ms_total += gpu_ns_to_ms(t0, t1)
+        let r0 = std.perf.now_ns()
+        let batch_words = gpu_read_gpu_words(runner, "bake.pixels")?
+        let r1 = std.perf.now_ns()
+        readback_ms += gpu_ns_to_ms(r0, r1)
+        for w in batch_words {
+            data.push(w)
+        }
+        start = end
+        first = false
+    }
+    let padding_ms: Option<f64> = .None
+    let seeds_words: Vec<u32> = []
+    if settings.margin_px > 0u32 {
+        let pad_sig = gpu_require_pad_sig(cache)?
+        let cols = (settings.resolution + 7u32) / 8u32
+        if cols > max_dim {
+            fail err("bake.pad grid ${cols} exceeds device max_compute_workgroups_per_dim ${max_dim}")
+        }
+        let (list, final_in_seeds) = gpu_build_pad_list(pad_sig, settings.resolution, settings.margin_px)
+        let p0 = std.perf.now_ns()
+        gpu_run_gpu_list(mut runner, list)?
+        let p1 = std.perf.now_ns()
+        padding_ms = .Some(gpu_ns_to_ms(p0, p1))
+        let r0 = std.perf.now_ns()
+        if final_in_seeds {
+            seeds_words = gpu_read_gpu_words(runner, "bake.seeds")?
+        } else {
+            seeds_words = gpu_read_gpu_words(runner, "bake.pad_scratch")?
+        }
+        let r1 = std.perf.now_ns()
+        readback_ms += gpu_ns_to_ms(r0, r1)
+    } else {
+        padding_ms = .Some(0.0f64)
+        if total_tiles == 0u64 {
+            fail err("projection missed every texel; check UVs, transforms and cage distances")
+        }
+        let r0 = std.perf.now_ns()
+        seeds_words = gpu_read_gpu_words(runner, "bake.seeds")?
+        let r1 = std.perf.now_ns()
+        readback_ms += gpu_ns_to_ms(r0, r1)
+    }
+    let covered = gpu_count_covered(seeds_words)
+    gpu_assemble_bake(
+        adapter,
+        build_ms,
+        move settings,
+        scene,
+        move seeds_words,
+        move data,
+        covered,
+        .Some(gpu_ms_total),
+        padding_ms,
+        readback_ms,
+    )?
+}
+
+pub fn bake_with_runner(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    adapter: str,
+    low: [Triangle],
+    high: Option<[Triangle]>,
+    cage: Option<[Triangle]>,
+    settings: Settings,
+) -> Bake needs { graphics.gpu.Gpu } fails { Error } {
+    let prep = prepare_bake(low, high, cage, settings)?
+    run_prepared(mut runner, mut cache, adapter, move prep)?
+}
+
+pub fn bake(
+    low: [Triangle],
+    high: Option<[Triangle]>,
+    cage: Option<[Triangle]>,
+    settings: Settings,
+) -> Bake needs { graphics.gpu.Gpu } fails { Error } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    let adapter = gpu_adapter_label(caps.backend)
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    bake_with_runner(mut runner, mut cache, adapter, low, high, cage, settings)?
+}
+
+priv fn gpu_take_prepared(move prep: PreparedBake) -> (Scene, Settings, f64) {
+    let PreparedBake { scene, settings, build_ms } = move prep
+    (move scene, move settings, build_ms)
+}
+
+pub fn bake_cpu(
+    low: [Triangle],
+    high: Option<[Triangle]>,
+    cage: Option<[Triangle]>,
+    settings: Settings,
+) -> Bake fails { Error } {
+    let prep = prepare_bake(low, high, cage, settings)?
+    let (scene, prep_settings, build_ms) = gpu_take_prepared(move prep)
+    let runner = graphics.dispatch.cpu.Runner.new()
+    let bake_sig = try {
+        runner.set_kernel("bake.main", prog_bake())?
+    } catch {
+        graphics.dispatch.cpu.Error { step, .. } => fail gpu_cpu_step_error(step)
+    }
+    let pad_sig = try {
+        runner.set_kernel("bake.pad", prog_pad())?
+    } catch {
+        graphics.dispatch.cpu.Error { step, .. } => fail gpu_cpu_step_error(step)
+    }
+    if scene.low.len() == 0u64 { runner.write("bake.low", [0u32]) } else { runner.write("bake.low", scene.low) }
+    if scene.high.len() == 0u64 { runner.write("bake.high", [0u32]) } else { runner.write("bake.high", scene.high) }
+    if scene.nodes.len() == 0u64 { runner.write("bake.nodes", [0u32]) } else { runner.write("bake.nodes", scene.nodes) }
+    if scene.bins.len() == 0u64 { runner.write("bake.bins", [0u32]) } else { runner.write("bake.bins", scene.bins) }
+    if scene.tiles.len() == 0u64 { runner.write("bake.tiles", [0u32]) } else { runner.write("bake.tiles", scene.tiles) }
+    let max_dim = graphics.dispatch.MAX_GROUPS
+    let stride = gpu_format_stride(prep_settings)
+    let total_tiles = scene.tiles.len()
+    let batch = gpu_compute_batch(total_tiles, stride, GPU_PIXEL_STREAM_CHUNK_BYTES, max_dim)?
+    let data: Vec<u32> = Vec.with_capacity(total_tiles * 64u64 * stride.to_u64())
+    let gpu_ms_total = 0.0f64
+    let readback_ms = 0.0f64
+    let start = 0u64
+    let first = true
+    while start < total_tiles {
+        let remaining = total_tiles - start
+        let count_u64 = if remaining < batch.to_u64() { remaining } else { batch.to_u64() }
+        let end = start + count_u64
+        let count = count_u64.to_u32()
+        let width = gpu_dispatch_width_for(count, max_dim)
+        let list = gpu_build_bake_list(
+            bake_sig,
+            scene,
+            prep_settings,
+            start.to_u32(),
+            end.to_u32(),
+            width,
+            first,
+        )
+        let t0 = std.perf.now_ns()
+        gpu_run_cpu_list(mut runner, list)?
+        let t1 = std.perf.now_ns()
+        gpu_ms_total += gpu_ns_to_ms(t0, t1)
+        let r0 = std.perf.now_ns()
+        let batch_words = gpu_read_cpu_words(runner, "bake.pixels")?
+        let r1 = std.perf.now_ns()
+        readback_ms += gpu_ns_to_ms(r0, r1)
+        for w in batch_words {
+            data.push(w)
+        }
+        start = end
+        first = false
+    }
+    let padding_ms: Option<f64> = .None
+    let seeds_words: Vec<u32> = []
+    if prep_settings.margin_px > 0u32 {
+        let (list, final_in_seeds) = gpu_build_pad_list(pad_sig, prep_settings.resolution, prep_settings.margin_px)
+        let p0 = std.perf.now_ns()
+        gpu_run_cpu_list(mut runner, list)?
+        let p1 = std.perf.now_ns()
+        padding_ms = .Some(gpu_ns_to_ms(p0, p1))
+        let r0 = std.perf.now_ns()
+        if final_in_seeds {
+            seeds_words = gpu_read_cpu_words(runner, "bake.seeds")?
+        } else {
+            seeds_words = gpu_read_cpu_words(runner, "bake.pad_scratch")?
+        }
+        let r1 = std.perf.now_ns()
+        readback_ms += gpu_ns_to_ms(r0, r1)
+    } else {
+        padding_ms = .Some(0.0f64)
+        if total_tiles == 0u64 {
+            fail err("projection missed every texel; check UVs, transforms and cage distances")
+        }
+        let r0 = std.perf.now_ns()
+        seeds_words = gpu_read_cpu_words(runner, "bake.seeds")?
+        let r1 = std.perf.now_ns()
+        readback_ms += gpu_ns_to_ms(r0, r1)
+    }
+    let covered = gpu_count_covered(seeds_words)
+    gpu_assemble_bake(
+        "cpu",
+        build_ms,
+        move prep_settings,
+        scene,
+        move seeds_words,
+        move data,
+        covered,
+        .Some(gpu_ms_total),
+        padding_ms,
+        readback_ms,
+    )?
+}

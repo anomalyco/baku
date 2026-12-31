@@ -1,0 +1,336 @@
+namespace ba_bake_gpu
+
+// Image encoders for baked map textures. Pure computation: no GPU or FFI work.
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push_byte((v >> 8u16).to_u8())
+    out.push_byte((v & 255u16).to_u8())
+}
+
+// IEEE 802.3 CRC-32 (reflected polynomial 0xEDB88320) over a PNG chunk type and payload.
+priv fn crc32_ieee_chunk(t0: u8, t1: u8, t2: u8, t3: u8, data: [u8]) -> u32 {
+    let table: [u32; 256] = [0u32; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let c: u32 = i.to_u32()
+        let k: u64 = 0u64
+        while k < 8u64 {
+            if (c & 1u32) != 0u32 {
+                c = 0xEDB88320u32 ^ (c >> 1u32)
+            } else {
+                c = c >> 1u32
+            }
+            k += 1u64
+        }
+        table[i] = c
+        i += 1u64
+    }
+    let crc: u32 = 0xFFFFFFFFu32
+    let kind: [u8; 4] = [t0, t1, t2, t3]
+    let h: u64 = 0u64
+    while h < 4u64 {
+        let idx = ((crc ^ kind[h].to_u32()) & 255u32).to_u64()
+        crc = table[idx] ^ (crc >> 8u32)
+        h += 1u64
+    }
+    let j: u64 = 0u64
+    while j < data.len() {
+        let idx = ((crc ^ data[j].to_u32()) & 255u32).to_u64()
+        crc = table[idx] ^ (crc >> 8u32)
+        j += 1u64
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv fn png_chunk(mut out: Vec<u8>, t0: u8, t1: u8, t2: u8, t3: u8, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_byte(t0)
+    out.push_byte(t1)
+    out.push_byte(t2)
+    out.push_byte(t3)
+    out.push_bytes(data)
+    let crc = crc32_ieee_chunk(t0, t1, t2, t3, data)
+    out.push_u32_be(crc)
+}
+
+priv fn encode_png(n: u32, raw: Vec<u8>, depth: u8) -> Vec<u8> fails { Error } {
+    let compressed = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
+    if compressed.len() > 2147483647u64 {
+        fail err("PNG image data exceeds the maximum chunk size")
+    }
+    let out = Vec.with_capacity<u8>(8u64 + 25u64 + 12u64 + compressed.len() + 12u64)
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out.push_bytes(sig)
+    let ihdr: [u8; 13] = [0u8; 13]
+    ihdr[0] = ((n >> 24u32) & 255u32).to_u8()
+    ihdr[1] = ((n >> 16u32) & 255u32).to_u8()
+    ihdr[2] = ((n >> 8u32) & 255u32).to_u8()
+    ihdr[3] = (n & 255u32).to_u8()
+    ihdr[4] = ((n >> 24u32) & 255u32).to_u8()
+    ihdr[5] = ((n >> 16u32) & 255u32).to_u8()
+    ihdr[6] = ((n >> 8u32) & 255u32).to_u8()
+    ihdr[7] = (n & 255u32).to_u8()
+    ihdr[8] = depth
+    ihdr[9] = 2u8
+    ihdr[10] = 0u8
+    ihdr[11] = 0u8
+    ihdr[12] = 0u8
+    png_chunk(mut out, 73u8, 72u8, 68u8, 82u8, ihdr)
+    png_chunk(mut out, 73u8, 68u8, 65u8, 84u8, compressed.view_of())
+    let empty = Vec.new<u8>()
+    png_chunk(mut out, 73u8, 69u8, 78u8, 68u8, empty.view_of())
+    out
+}
+
+priv fn push_exr_channel(mut out: Vec<u8>, name: str) {
+    out.push_str(name)
+    out.push_byte(0u8)
+    out.push_u32_le(2u32)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+}
+
+priv fn exr_attr_head(mut out: Vec<u8>, name: str, kind: str, size: u32) {
+    out.push_str(name)
+    out.push_byte(0u8)
+    out.push_str(kind)
+    out.push_byte(0u8)
+    out.push_u32_le(size)
+}
+
+priv fn exr_attr(mut out: Vec<u8>, name: str, kind: str, value: [u8]) {
+    exr_attr_head(mut out, name, kind, value.len().to_u32())
+    out.push_bytes(value)
+}
+
+priv fn map_slot(s: Settings, map: MapKind) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.maps.len() {
+        if s.maps[i] == map {
+            return Option<u64>.Some(i)
+        }
+        i += 1u64
+    }
+    Option<u64>.None
+}
+
+priv fn pixel_index(b: Bake, x: u32, y: u32) -> Option<u64> {
+    let n: u64 = b.settings.resolution.to_u64()
+    let xu: u64 = x.to_u64()
+    let yu: u64 = y.to_u64()
+    if xu >= n || yu >= n {
+        return Option<u64>.None
+    }
+    let seed: u32 = b.seeds[xu + yu * n]
+    if seed == 0u32 {
+        return Option<u64>.None
+    }
+    let p: u64 = (seed - 1u32).to_u64()
+    let px: u64 = p % n
+    let py: u64 = p / n
+    let cols: u64 = (n + 7u64) / 8u64
+    let tile: u64 = b.lookup[px / 8u64 + (py / 8u64) * cols].to_u64()
+    Option<u64>.Some(tile * 64u64 + (py % 8u64) * 8u64 + (px % 8u64))
+}
+
+priv fn read_pixel(b: Bake, slot: u64, pixel: u64) -> [f32; 3] {
+    let maps_len: u64 = b.settings.maps.len()
+    let at: u64 = pixel * maps_len + slot
+    if b.settings.format == Format.Png8 {
+        let packed: u32 = b.data[at]
+        let r: f32 = (packed & 255u32).to_f32() / 255.0f32
+        let g: f32 = ((packed >> 8u32) & 255u32).to_f32() / 255.0f32
+        let bb: f32 = ((packed >> 16u32) & 255u32).to_f32() / 255.0f32
+        return [r, g, bb]
+    }
+    let offset: u64 = at * 3u64
+    let r: f32 = std.f32.from_bits(b.data[offset])
+    let g: f32 = std.f32.from_bits(b.data[offset + 1u64])
+    let bb: f32 = std.f32.from_bits(b.data[offset + 2u64])
+    [r, g, bb]
+}
+
+priv fn rgb_at(b: Bake, slot: u64, x: u32, y: u32) -> [f32; 3] {
+    match pixel_index(b, x, y) {
+        .Some(p) => read_pixel(b, slot, p),
+        .None => [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn Bake.pixel(b: Bake, map: MapKind, x: u32, y: u32) -> Option<[f32; 3]> {
+    let slot: u64 = match map_slot(b.settings, map) {
+        .Some(v) => v,
+        .None => return Option<[f32; 3]>.None
+    }
+    let pixel: u64 = match pixel_index(b, x, y) {
+        .Some(v) => v,
+        .None => return Option<[f32; 3]>.None
+    }
+    Option<[f32; 3]>.Some(read_pixel(b, slot, pixel))
+}
+
+priv fn encode_png8(b: Bake, slot: u64) -> Vec<u8> fails { Error } {
+    let n: u32 = b.settings.resolution
+    let n64: u64 = n.to_u64()
+    let raw = Vec.with_capacity<u8>(n64 * (1u64 + n64 * 3u64))
+    let y: u32 = 0u32
+    while y < n {
+        raw.push_byte(0u8)
+        let x: u32 = 0u32
+        while x < n {
+            let packed: u32 = match pixel_index(b, x, y) {
+                .Some(p) => b.data[p * b.settings.maps.len() + slot],
+                .None => 0u32
+            }
+            raw.push_byte((packed & 255u32).to_u8())
+            raw.push_byte(((packed >> 8u32) & 255u32).to_u8())
+            raw.push_byte(((packed >> 16u32) & 255u32).to_u8())
+            x += 1u32
+        }
+        y += 1u32
+    }
+    encode_png(n, raw, 8u8)?
+}
+
+priv fn encode_png16(b: Bake, slot: u64) -> Vec<u8> fails { Error } {
+    let n: u32 = b.settings.resolution
+    let n64: u64 = n.to_u64()
+    let raw = Vec.with_capacity<u8>(n64 * (1u64 + n64 * 6u64))
+    let y: u32 = 0u32
+    while y < n {
+        raw.push_byte(0u8)
+        let x: u32 = 0u32
+        while x < n {
+            let c: [f32; 3] = rgb_at(b, slot, x, y)
+            let r: u16 = (c[0] * 65535.0f32).round().to_u16()
+            let g: u16 = (c[1] * 65535.0f32).round().to_u16()
+            let bb: u16 = (c[2] * 65535.0f32).round().to_u16()
+            push_u16_be(mut raw, r)
+            push_u16_be(mut raw, g)
+            push_u16_be(mut raw, bb)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    encode_png(n, raw, 16u8)?
+}
+
+priv fn encode_exr(b: Bake, slot: u64) -> Vec<u8> fails { Error } {
+    let n: u32 = b.settings.resolution
+    if n == 0u32 {
+        fail err("EXR resolution must be positive")
+    }
+    let n64: u64 = n.to_u64()
+    let row_bytes: u64 = n64 * 12u64
+    let block_bytes: u64 = 8u64 + row_bytes
+    if block_bytes > 2147483647u64 {
+        fail err("EXR scanline exceeds the maximum block size")
+    }
+    let out = Vec.new<u8>()
+    out.push_u32_le(0x01312f76u32)
+    out.push_u32_le(2u32)
+    let ch = Vec.new<u8>()
+    push_exr_channel(mut ch, "B")
+    push_exr_channel(mut ch, "G")
+    push_exr_channel(mut ch, "R")
+    ch.push_byte(0u8)
+    exr_attr(mut out, "channels", "chlist", ch.view_of())
+    let compression: [u8; 1] = [0u8; 1]
+    exr_attr(mut out, "compression", "compression", compression)
+    exr_attr_head(mut out, "dataWindow", "box2i", 16u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(n - 1u32)
+    out.push_u32_le(n - 1u32)
+    exr_attr_head(mut out, "displayWindow", "box2i", 16u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(n - 1u32)
+    out.push_u32_le(n - 1u32)
+    let line_order: [u8; 1] = [0u8; 1]
+    exr_attr(mut out, "lineOrder", "lineOrder", line_order)
+    let aspect: [u8; 4] = [0u8; 4]
+    aspect[0] = (std.f32.to_bits(1.0f32) & 255u32).to_u8()
+    aspect[1] = ((std.f32.to_bits(1.0f32) >> 8u32) & 255u32).to_u8()
+    aspect[2] = ((std.f32.to_bits(1.0f32) >> 16u32) & 255u32).to_u8()
+    aspect[3] = ((std.f32.to_bits(1.0f32) >> 24u32) & 255u32).to_u8()
+    exr_attr(mut out, "pixelAspectRatio", "float", aspect)
+    let center: [u8; 8] = [0u8; 8]
+    exr_attr(mut out, "screenWindowCenter", "v2f", center)
+    exr_attr(mut out, "screenWindowWidth", "float", aspect)
+    out.push_byte(0u8)
+    let header_len: u64 = out.len()
+    let table_end: u64 = header_len + n64 * 8u64
+    out.reserve(n64 * 8u64 + n64 * block_bytes)
+    let y: u64 = 0u64
+    while y < n64 {
+        out.push_u64_le(table_end + y * block_bytes)
+        y += 1u64
+    }
+    let row_b = Vec.with_capacity<u8>(row_bytes)
+    let row_g = Vec.with_capacity<u8>(row_bytes)
+    let row_r = Vec.with_capacity<u8>(row_bytes)
+    y = 0u64
+    while y < n64 {
+        out.push_u32_le(y.to_u32())
+        out.push_u32_le(row_bytes.to_u32())
+        row_b.clear()
+        row_g.clear()
+        row_r.clear()
+        let x: u64 = 0u64
+        while x < n64 {
+            let c: [f32; 3] = rgb_at(b, slot, x.to_u32(), y.to_u32())
+            row_b.push_u32_le(std.f32.to_bits(c[2]))
+            row_g.push_u32_le(std.f32.to_bits(c[1]))
+            row_r.push_u32_le(std.f32.to_bits(c[0]))
+            x += 1u64
+        }
+        out.push_bytes(row_b.view_of())
+        out.push_bytes(row_g.view_of())
+        out.push_bytes(row_r.view_of())
+        y += 1u64
+    }
+    out
+}
+
+pub fn Bake.encode_map(b: Bake, map_index: u64) -> Vec<u8> fails { Error } {
+    if map_index >= b.settings.maps.len() {
+        fail err("map index out of range")
+    }
+    let out: Vec<u8> = match b.settings.format {
+        .Png8 => encode_png8(b, map_index)?,
+        .Png16 => encode_png16(b, map_index)?,
+        .Exr32 => encode_exr(b, map_index)?
+    }
+    out
+}
+
+pub fn Bake.write(b: Bake, paths: [str]) needs { std.sys.Fs } fails { Error } {
+    if paths.len() != b.settings.maps.len() {
+        fail err("provide one output per map")
+    }
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let path: str = paths[i].clone()
+        let encoded: Vec<u8> = b.encode_map(i)?
+        let parent_opt: Option<view str> = std.path.parent_view_in(std.path.host_flavor(), path)
+        let .Some(parent_view) = parent_opt else {
+            i += 1u64
+            continue
+        }
+        let parent: str = parent_view.to_owned()
+        if parent.len() != 0 {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => {
+                fail err("could not create output directory $parent")
+            } }
+        }
+        try { std.sys.Fs.write_atomic(path, encoded.view_of())? } catch { std.sys.IoError { .. } => {
+            fail err("could not write output $path")
+        } }
+        i += 1u64
+    }
+}

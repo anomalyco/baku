@@ -25,10 +25,10 @@ fn handle_remesh(
         CMD,
     )?;
     let mode = match map.get("mode") {
-        None | Some(Value::Null) => ba_remesh_gpu::Mode::DualContour,
+        None | Some(Value::Null) => ba_core::engine_abi::gpu_hook::remesh::Mode::DualContour,
         Some(Value::String(mode)) => match mode.as_str() {
-            "dual_contour" => ba_remesh_gpu::Mode::DualContour,
-            "surface_nets" => ba_remesh_gpu::Mode::SurfaceNets,
+            "dual_contour" => ba_core::engine_abi::gpu_hook::remesh::Mode::DualContour,
+            "surface_nets" => ba_core::engine_abi::gpu_hook::remesh::Mode::SurfaceNets,
             other => {
                 return Err(validation(CMD, format!("unknown mode '{other}'"))
                     .with_hint("Use dual_contour or surface_nets."));
@@ -58,7 +58,7 @@ fn handle_remesh(
         )
     })?;
 
-    let settings = ba_remesh_gpu::Settings {
+    let settings = ba_core::engine_abi::gpu_hook::remesh::Settings {
         voxel_size,
         mode,
         smooth_radius: 0.0,
@@ -66,16 +66,13 @@ fn handle_remesh(
         ..Default::default()
     };
     // The surface is sampled on the compute device; there is no host fallback.
-    let (result, slot) = on_gpu(ctx.config, CMD, "remesh", |device| {
-        ba_remesh_gpu::remesh_adaptive(
-            &device.device,
-            &device.queue,
+    let (result, slot) = on_gpu(ctx.config, CMD, "remesh", || {
+        ba_core::engine_abi::gpu_hook::remesh::remesh_adaptive(
             &input.mesh,
             settings,
             adaptivity,
             preserve_sharp,
         )
-        .map_err(|error| state_error(CMD, format!("GPU remesh failed: {error}")))
     })?;
 
     if result.triangles.is_empty() {

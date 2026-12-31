@@ -1,13 +1,14 @@
 //! GPU UV-space map baking: `bake.maps`.
 //!
 //! Geometry extraction lives in the sibling `bake_geometry` module; the bake itself and the
-//! image encoders live in `ba_bake_gpu`. This module owns the command contract: parsing the
-//! flattened settings, optional high/cage loading, host-confined output paths, and publishing
+//! image encoders live behind `ba_core::engine_abi::gpu_hook::bake`. This module owns the
+//! command contract: parsing the flattened settings, optional high/cage loading, host-confined
+//! output paths, and publishing
 //! all map files as one pack.
 
 use super::{Host, NativeContext, bake_geometry, invalid, scene, state};
 use crate::file_rollback;
-use ba_bake_gpu::{Bake, Settings};
+use ba_core::engine_abi::gpu_hook::bake::{self, Bake, Settings};
 use ba_core::dom::NativeEngine;
 use ba_core::engine_abi::{CommandError, ErrorCode};
 use serde_json::{Value, json};
@@ -470,7 +471,7 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
     }
     let bake = {
         let _slot = ctx.host.gpu_slot()?;
-        ba_bake_gpu::bake(
+        bake::bake(
             &low_mesh,
             high_mesh.as_deref(),
             cage_mesh.as_deref(),

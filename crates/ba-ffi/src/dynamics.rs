@@ -3,7 +3,7 @@ use super::*;
 use ba_cloth_gpu::{self as cloth, softbody};
 use ba_core::dom::Handle;
 use ba_hair_gpu as hair;
-use ba_rigid_gpu as rigid;
+use ba_core::engine_abi::gpu_hook::rigid;
 use glam::Vec3;
 
 pub const BA_FORCE_WIND: u32 = 0;
@@ -864,8 +864,7 @@ fn solve_rigid(c: &BaRigid, bodies: &[rigid::Body]) -> Result<Vec<Vec<rigid::Pos
         budget_bytes: c.budget_bytes,
     };
     rigid::estimate_bytes(bodies, settings).map_err(engine)?;
-    let gpu = ba_fluid_gpu::gpu_context::GpuContext::acquire().map_err(engine)?;
-    rigid::solve(&gpu.device, &gpu.queue, bodies, settings).map_err(engine)
+    rigid::solve(bodies, settings).map_err(engine)
 }
 
 /// Marks the action a bake wrote, so that the next bake may replace it.

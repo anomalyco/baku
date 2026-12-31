@@ -13,7 +13,7 @@
 //! mesh still has its faces, and hidden objects are shown while their geometry is read.
 
 use super::{scene, xform};
-use ba_bake_gpu::{Corner, Triangle};
+use ba_core::engine_abi::gpu_hook::bake::{Corner, Triangle};
 use ba_blend::mesh::{Mesh, MeshDomain};
 use ba_core::dom::{Handle, Kind, NativeEngine, eval::EvaluatedMesh};
 use ba_core::engine_abi::{CommandError, ErrorCode};

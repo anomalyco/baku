@@ -1,0 +1,145 @@
+namespace ba_remesh_gpu
+
+// Shared remesh records, settings, defaults, and GPU kernel cache for the
+// pure-Blood sparse surface extractor and QEM decimator.
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+    pub gpu_unavailable: bool = false
+}
+
+pub fn err(msg: str) -> Error {
+    Error { message: msg.clone(), gpu_unavailable: false }
+}
+
+pub fn err_no_gpu(msg: str) -> Error {
+    Error { message: msg.clone(), gpu_unavailable: true }
+}
+
+@derive(Eq)
+pub struct Mesh {
+    pub positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub materials: Vec<u32>
+    pub uvs: Vec<[[f32; 2]; 3]>
+}
+
+impl std.Show for Mesh {
+    fn show(m: Mesh, mut s: str) {
+        let _ = m
+        s.push("Mesh")
+    }
+}
+
+pub fn Mesh.empty() -> Mesh {
+    Mesh {
+        positions: Vec.new<[f32; 3]>(),
+        triangles: Vec.new<[u32; 3]>(),
+        materials: Vec.new<u32>(),
+        uvs: Vec.new<[[f32; 2]; 3]>(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    DualContour,
+    SurfaceNets,
+}
+
+pub fn Mode.to_u32(m: Mode) -> u32 {
+    match m {
+        .DualContour => 0u32,
+        .SurfaceNets => 1u32,
+    }
+}
+
+pub fn Mode.from_u32(v: u32) -> Option<Mode> {
+    match v {
+        0u32 => .Some(Mode.DualContour),
+        1u32 => .Some(Mode.SurfaceNets),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Union,
+    Difference,
+    Intersect,
+    SmoothUnion,
+    SmoothDifference,
+}
+
+pub fn Op.to_u32(op: Op) -> u32 {
+    match op {
+        .Union => 1u32,
+        .Difference => 2u32,
+        .Intersect => 3u32,
+        .SmoothUnion => 4u32,
+        .SmoothDifference => 5u32,
+    }
+}
+
+pub fn Op.from_u32(v: u32) -> Option<Op> {
+    match v {
+        1u32 => .Some(Op.Union),
+        2u32 => .Some(Op.Difference),
+        3u32 => .Some(Op.Intersect),
+        4u32 => .Some(Op.SmoothUnion),
+        5u32 => .Some(Op.SmoothDifference),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub voxel_size: f32
+    pub mode: Mode
+    pub smooth_radius: f32
+    pub transfer_attributes: bool
+    pub budget_bytes: u64
+}
+
+pub fn Settings.default() -> Settings {
+    Settings {
+        voxel_size: 0.01f32,
+        mode: Mode.DualContour,
+        smooth_radius: 0.0f32,
+        transfer_attributes: true,
+        budget_bytes: 512u64 << 20u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Decimate {
+    pub target_tris: u64
+    pub preserve_uv_seams: bool
+    pub preserve_boundaries: bool
+    pub preserve_sharp: bool
+}
+
+pub struct KernelCache {
+    pub extract_sig: Option<graphics.dispatch.Kernel>
+}
+
+pub fn KernelCache.new() -> KernelCache {
+    KernelCache {
+        extract_sig: Option<graphics.dispatch.Kernel>.None,
+    }
+}
+
+pub const EXTRACT_PARAM_WORDS: u32 = 12u32
+
+@derive(Copy, Eq, Show)
+priv struct Cell {
+    priv p: [f32; 3]
+    priv flags: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct UKey3 {
+    priv x: u32
+    priv y: u32
+    priv z: u32
+}

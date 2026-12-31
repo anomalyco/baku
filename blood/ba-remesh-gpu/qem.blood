@@ -1,0 +1,1188 @@
+namespace ba_remesh_gpu
+
+// Quadric error metric edge-collapse decimation, ported from qem.rs.
+// All geometry math is f64; candidate evaluation is deterministic.
+
+priv const QEM_NONE: u32 = std.u32.MAX
+priv const QEM_SHARP_COS: f64 = 0.8660254037844386f64
+priv const QEM_UV_EPS_SQ: f64 = 1e-12f64
+
+priv struct QemQuadric {
+    priv a00: f64
+    priv a01: f64
+    priv a02: f64
+    priv a11: f64
+    priv a12: f64
+    priv a22: f64
+    priv b0: f64
+    priv b1: f64
+    priv b2: f64
+    priv c: f64
+}
+
+priv fn qem_quadric_default() -> QemQuadric {
+    QemQuadric {
+        a00: 0.0f64,
+        a01: 0.0f64,
+        a02: 0.0f64,
+        a11: 0.0f64,
+        a12: 0.0f64,
+        a22: 0.0f64,
+        b0: 0.0f64,
+        b1: 0.0f64,
+        b2: 0.0f64,
+        c: 0.0f64,
+    }
+}
+
+priv fn qem_quadric_add_plane(mut q: QemQuadric, n: [f64; 3], d: f64, w: f64) {
+    let x = n[0]
+    let y = n[1]
+    let z = n[2]
+    let wx = w * x
+    let wy = w * y
+    let wz = w * z
+    q.a00 = q.a00 + wx * x
+    q.a01 = q.a01 + wx * y
+    q.a02 = q.a02 + wx * z
+    q.a11 = q.a11 + wy * y
+    q.a12 = q.a12 + wy * z
+    q.a22 = q.a22 + wz * z
+    q.b0 = q.b0 + w * d * x
+    q.b1 = q.b1 + w * d * y
+    q.b2 = q.b2 + w * d * z
+    q.c = q.c + w * d * d
+}
+
+priv fn qem_quadric_add(mut q: QemQuadric, o: QemQuadric) {
+    q.a00 = q.a00 + o.a00
+    q.a01 = q.a01 + o.a01
+    q.a02 = q.a02 + o.a02
+    q.a11 = q.a11 + o.a11
+    q.a12 = q.a12 + o.a12
+    q.a22 = q.a22 + o.a22
+    q.b0 = q.b0 + o.b0
+    q.b1 = q.b1 + o.b1
+    q.b2 = q.b2 + o.b2
+    q.c = q.c + o.c
+}
+
+priv fn qem_quadric_eval(q: QemQuadric, p: [f64; 3]) -> f64 {
+    let x = p[0]
+    let y = p[1]
+    let z = p[2]
+    let quad = q.a00 * x * x
+        + q.a11 * y * y
+        + q.a22 * z * z
+        + 2.0f64 * (q.a01 * x * y + q.a02 * x * z + q.a12 * y * z)
+    let lin = 2.0f64 * (q.b0 * x + q.b1 * y + q.b2 * z)
+    let e = quad + lin + q.c
+    if e > 0.0f64 { e } else { 0.0f64 }
+}
+
+priv fn qem_quadric_optimal(q: QemQuadric) -> Option<[f64; 3]> {
+    let tr = q.a00 + q.a11 + q.a22
+    if !std.f64.is_finite(tr) || tr <= 0.0f64 {
+        return Option<[f64; 3]>.None
+    }
+    let a = q.a00
+    let b = q.a01
+    let c = q.a02
+    let d = q.a11
+    let e = q.a12
+    let f = q.a22
+    let det = a * (d * f - e * e) - b * (b * f - e * c) + c * (b * e - d * c)
+    if !std.f64.is_finite(det) || det <= 1e-12f64 * tr * tr * tr {
+        return Option<[f64; 3]>.None
+    }
+    let r0 = -q.b0
+    let r1 = -q.b1
+    let r2 = -q.b2
+    let det0 = r0 * (d * f - e * e) - b * (r1 * f - e * r2) + c * (r1 * e - d * r2)
+    let det1 = a * (r1 * f - e * r2) - r0 * (b * f - e * c) + c * (b * r2 - r1 * c)
+    let det2 = a * (d * r2 - r1 * e) - b * (b * r2 - r1 * c) + r0 * (b * e - d * c)
+    let x = det0 / det
+    let y = det1 / det
+    let z = det2 / det
+    if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z) {
+        Option<[f64; 3]>.Some([x, y, z])
+    } else {
+        Option<[f64; 3]>.None
+    }
+}
+
+@derive(Copy)
+priv struct QemFaceGeom {
+    priv normal: [f64; 3]
+    priv area: f64
+    priv d: f64
+}
+
+@derive(Copy)
+priv struct QemFace {
+    priv verts: [u32; 3]
+    priv material: u32
+    priv uvs: [[f32; 2]; 3]
+    priv alive: bool
+}
+
+@derive(Copy)
+priv struct QemEdgeInfo {
+    priv u: u32
+    priv v: u32
+    priv faces: [u32; 2]
+    priv opp: [u32; 2]
+    priv count: u32
+}
+
+priv struct QemEdgeTable {
+    priv keys: Vec<u64>
+    priv vals: Vec<u32>
+    priv mask: u64
+}
+
+priv struct QemTopology {
+    priv offsets: Vec<u64>
+    priv vfaces: Vec<u32>
+    priv edges: Vec<QemEdgeInfo>
+    priv table: QemEdgeTable
+}
+
+@derive(Copy)
+priv struct QemCandidate {
+    priv cost: f64
+    priv u: u32
+    priv v: u32
+    priv pos: [f32; 3]
+    priv reduction: u8
+}
+
+priv fn qem_edge_info_add_face(mut e: QemEdgeInfo, face: u32, opp: u32) {
+    if e.count == 0u32 {
+        e.faces[0] = face
+        e.opp[0] = opp
+        e.count = 1u32
+    } else if e.count == 1u32 {
+        e.faces[1] = face
+        e.opp[1] = opp
+        e.count = 2u32
+    } else {
+        e.count = 3u32
+    }
+}
+
+priv fn qem_edge_table_new(half_edges: u64) -> QemEdgeTable {
+    let need = half_edges.saturating_mul(3u64) / 2u64 + 1u64
+    if need < 16u64 {
+        need = 16u64
+    }
+    let cap = 1u64
+    while cap < need {
+        cap = cap << 1u64
+    }
+    let keys = Vec.filled<u64>(cap, 0u64)
+    let vals = Vec.filled<u32>(cap, 0u32)
+    QemEdgeTable { keys: keys, vals: vals, mask: cap - 1u64 }
+}
+
+priv fn qem_edge_table_hash(key: u64) -> u64 {
+    let z = std.u64.wrapping_add(key, 0x9e3779b97f4a7c15u64)
+    let z2 = std.u64.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    let z3 = std.u64.wrapping_mul(z2 ^ (z2 >> 27u64), 0x94d049bb133111ebu64)
+    z3 ^ (z3 >> 31u64)
+}
+
+priv fn qem_edge_table_insert_face(
+    mut t: QemEdgeTable,
+    mut edges: Vec<QemEdgeInfo>,
+    key: u64,
+    u: u32,
+    v: u32,
+    face: u32,
+    opp: u32,
+) {
+    let idx = qem_edge_table_hash(key) & t.mask
+    loop {
+        let slot = t.vals[idx]
+        if slot == 0u32 {
+            let ei = edges.len().to_u32()
+            let e = QemEdgeInfo {
+                u: u,
+                v: v,
+                faces: [QEM_NONE, QEM_NONE],
+                opp: [QEM_NONE, QEM_NONE],
+                count: 0u32,
+            }
+            qem_edge_info_add_face(mut e, face, opp)
+            edges.push(e)
+            t.keys[idx] = key
+            t.vals[idx] = ei + 1u32
+            return
+        }
+        if t.keys[idx] == key {
+            let ei = (slot - 1u32).to_u64()
+            let e = edges[ei]
+            qem_edge_info_add_face(mut e, face, opp)
+            edges[ei] = e
+            return
+        }
+        idx = (idx + 1u64) & t.mask
+    }
+}
+
+priv fn qem_edge_key(u: u32, v: u32) -> u64 {
+    let a: u32 = if u < v { u } else { v }
+    let b: u32 = if u < v { v } else { u }
+    (a.to_u64() << 32u64) | b.to_u64()
+}
+
+priv fn qem_v3(p: [f32; 3]) -> [f64; 3] {
+    [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()]
+}
+
+priv fn qem_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn qem_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn qem_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn qem_tri_contains(t: [u32; 3], x: u32) -> bool {
+    t[0] == x || t[1] == x || t[2] == x
+}
+
+priv fn qem_pos_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn qem_f64_order_key(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    if (bits & 0x8000000000000000u64) != 0u64 {
+        bits ^ 0xffffffffffffffffu64
+    } else {
+        bits ^ 0x8000000000000000u64
+    }
+}
+
+priv fn qem_candidate_before(err_a: f64, order_a: u8, err_b: f64, order_b: u8) -> bool {
+    let ka = qem_f64_order_key(err_a)
+    let kb = qem_f64_order_key(err_b)
+    if ka < kb {
+        return true
+    }
+    if ka > kb {
+        return false
+    }
+    order_a < order_b
+}
+
+priv fn qem_candidate_cmp(a: QemCandidate, b: QemCandidate) -> std.Ordering {
+    let ka = qem_f64_order_key(a.cost)
+    let kb = qem_f64_order_key(b.cost)
+    if ka < kb {
+        std.Ordering.Less
+    } else if ka > kb {
+        std.Ordering.Greater
+    } else if a.u < b.u {
+        std.Ordering.Less
+    } else if a.u > b.u {
+        std.Ordering.Greater
+    } else if a.v < b.v {
+        std.Ordering.Less
+    } else if a.v > b.v {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn qem_face_geometries(faces: Vec<QemFace>, pos: Vec<[f32; 3]>) -> Vec<QemFaceGeom> {
+    let out = Vec.with_capacity<QemFaceGeom>(faces.len())
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        if !face.alive {
+            out.push(QemFaceGeom { normal: [0.0f64, 0.0f64, 0.0f64], area: 0.0f64, d: 0.0f64 })
+        } else {
+            let a = qem_v3(pos[face.verts[0].to_u64()])
+            let b = qem_v3(pos[face.verts[1].to_u64()])
+            let c = qem_v3(pos[face.verts[2].to_u64()])
+            let n = qem_cross(qem_sub(b, a), qem_sub(c, a))
+            let len2 = qem_dot(n, n)
+            if !std.f64.is_finite(len2) || len2 <= 0.0f64 {
+                out.push(QemFaceGeom { normal: [0.0f64, 0.0f64, 0.0f64], area: 0.0f64, d: 0.0f64 })
+            } else {
+                let len = std.f64.sqrt(len2)
+                let normal = [n[0] / len, n[1] / len, n[2] / len]
+                let d = -qem_dot(normal, a)
+                out.push(QemFaceGeom { normal: normal, area: 0.5f64 * len, d: d })
+            }
+        }
+        fi = fi + 1u64
+    }
+    out
+}
+
+priv fn qem_build_quadrics(
+    pos: Vec<[f32; 3]>,
+    geom: Vec<QemFaceGeom>,
+    topo: QemTopology,
+    add_boundary: bool,
+) -> Vec<QemQuadric> {
+    let nverts = pos.len()
+    let quads = Vec.with_capacity<QemQuadric>(nverts)
+    let v: u64 = 0u64
+    while v < nverts {
+        let q = qem_quadric_default()
+        let p = topo.offsets[v]
+        let pend = topo.offsets[v + 1u64]
+        while p < pend {
+            let f = topo.vfaces[p].to_u64()
+            let g = geom[f]
+            if g.area > 0.0f64 {
+                qem_quadric_add_plane(mut q, g.normal, g.d, g.area)
+            }
+            p = p + 1u64
+        }
+        quads.push(q)
+        v = v + 1u64
+    }
+    if add_boundary {
+        let ei: u64 = 0u64
+        while ei < topo.edges.len() {
+            let e = topo.edges[ei]
+            if e.count == 1u32 {
+                let f = e.faces[0]
+                if f != QEM_NONE {
+                    let n = geom[f.to_u64()].normal
+                    let pu = qem_v3(pos[e.u.to_u64()])
+                    let pv = qem_v3(pos[e.v.to_u64()])
+                    let edge = qem_sub(pv, pu)
+                    let len2 = qem_dot(edge, edge)
+                    if len2 > 0.0f64 {
+                        let m = qem_cross(edge, n)
+                        let mlen2 = qem_dot(m, m)
+                        if mlen2 > 0.0f64 {
+                            let inv = 1.0f64 / std.f64.sqrt(mlen2)
+                            let mn = [m[0] * inv, m[1] * inv, m[2] * inv]
+                            let d = -qem_dot(mn, pu)
+                            let w = 0.5f64 * len2
+                            let ui = e.u.to_u64()
+                            let qu = quads[ui].clone()
+                            qem_quadric_add_plane(mut qu, mn, d, w)
+                            quads[ui] = qu
+                            let vi = e.v.to_u64()
+                            let qv = quads[vi].clone()
+                            qem_quadric_add_plane(mut qv, mn, d, w)
+                            quads[vi] = qv
+                        }
+                    }
+                }
+            }
+            ei = ei + 1u64
+        }
+    }
+    quads
+}
+
+priv fn qem_corner_of(face: QemFace, v: u32) -> Option<u64> {
+    if face.verts[0] == v {
+        Option<u64>.Some(0u64)
+    } else if face.verts[1] == v {
+        Option<u64>.Some(1u64)
+    } else if face.verts[2] == v {
+        Option<u64>.Some(2u64)
+    } else {
+        Option<u64>.None
+    }
+}
+
+priv fn qem_uv_at(face: QemFace, v: u32) -> Option<[f64; 2]> {
+    match qem_corner_of(face, v) {
+        .Some(c) => {
+            let uv = face.uvs[c]
+            Option<[f64; 2]>.Some([uv[0].to_f64(), uv[1].to_f64()])
+        },
+        .None => Option<[f64; 2]>.None,
+    }
+}
+
+priv fn qem_uv_differs(a: [f64; 2], b: [f64; 2]) -> bool {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    dx * dx + dy * dy > QEM_UV_EPS_SQ
+}
+
+priv fn qem_uv_pair_differs(a: Option<[f64; 2]>, b: Option<[f64; 2]>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => qem_uv_differs(x, y),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn qem_has_edge(topo: QemTopology, a: u32, b: u32) -> bool {
+    let key = qem_edge_key(a, b)
+    let idx = qem_edge_table_hash(key) & topo.table.mask
+    loop {
+        let slot = topo.table.vals[idx]
+        if slot == 0u32 {
+            return false
+        }
+        if topo.table.keys[idx] == key {
+            return true
+        }
+        idx = (idx + 1u64) & topo.table.mask
+    }
+}
+
+priv fn qem_topology_build(faces: Vec<QemFace>, nverts: u64) -> QemTopology {
+    let deg = Vec.filled<u64>(nverts, 0u64)
+    let alive_faces = 0u64
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        if face.alive {
+            alive_faces = alive_faces + 1u64
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let v = face.verts[k].to_u64()
+                deg[v] = deg[v] + 1u64
+                k = k + 1u64
+            }
+        }
+        fi = fi + 1u64
+    }
+    let offsets = Vec.with_capacity<u64>(nverts + 1u64)
+    offsets.push(0u64)
+    let i: u64 = 0u64
+    while i < nverts {
+        offsets.push(offsets[i] + deg[i])
+        i = i + 1u64
+    }
+    let cursor = Vec.with_capacity<u64>(nverts)
+    i = 0u64
+    while i < nverts {
+        cursor.push(offsets[i])
+        i = i + 1u64
+    }
+    let vfaces = Vec.filled<u32>(offsets[nverts], 0u32)
+    let table = qem_edge_table_new(alive_faces.saturating_mul(3u64))
+    let edges = Vec.with_capacity<QemEdgeInfo>(alive_faces.saturating_mul(3u64) / 2u64 + 1u64)
+    fi = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        if face.alive {
+            let fiu = fi.to_u32()
+            let tri = face.verts
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let v = tri[k].to_u64()
+                let p = cursor[v]
+                vfaces[p] = fiu
+                cursor[v] = p + 1u64
+                k = k + 1u64
+            }
+            let a0 = tri[0]
+            let b0 = tri[1]
+            let o0 = tri[2]
+            let u0 = if a0 < b0 { a0 } else { b0 }
+            let v0 = if a0 < b0 { b0 } else { a0 }
+            qem_edge_table_insert_face(mut table, mut edges, qem_edge_key(u0, v0), u0, v0, fiu, o0)
+            let a1 = tri[1]
+            let b1 = tri[2]
+            let o1 = tri[0]
+            let u1 = if a1 < b1 { a1 } else { b1 }
+            let v1 = if a1 < b1 { b1 } else { a1 }
+            qem_edge_table_insert_face(mut table, mut edges, qem_edge_key(u1, v1), u1, v1, fiu, o1)
+            let a2 = tri[2]
+            let b2 = tri[0]
+            let o2 = tri[1]
+            let u2 = if a2 < b2 { a2 } else { b2 }
+            let v2 = if a2 < b2 { b2 } else { a2 }
+            qem_edge_table_insert_face(mut table, mut edges, qem_edge_key(u2, v2), u2, v2, fiu, o2)
+        }
+        fi = fi + 1u64
+    }
+    QemTopology { offsets: offsets, vfaces: vfaces, edges: edges, table: table }
+}
+
+priv fn qem_compute_locked(
+    faces: Vec<QemFace>,
+    geom: Vec<QemFaceGeom>,
+    topo: QemTopology,
+    nverts: u64,
+    settings: Decimate,
+    has_uvs: bool,
+) -> Vec<bool> {
+    let locked = Vec.filled<bool>(nverts, false)
+    let ei: u64 = 0u64
+    while ei < topo.edges.len() {
+        let e = topo.edges[ei]
+        let protect = false
+        if e.count == 1u32 {
+            if settings.preserve_boundaries {
+                protect = true
+            }
+        } else if e.count == 2u32 {
+            let f0i = e.faces[0].to_u64()
+            let f1i = e.faces[1].to_u64()
+            if faces[f0i].material != faces[f1i].material {
+                protect = true
+            }
+            if settings.preserve_uv_seams && has_uvs {
+                let u0 = qem_uv_at(faces[f0i], e.u)
+                let u1 = qem_uv_at(faces[f1i], e.u)
+                let v0 = qem_uv_at(faces[f0i], e.v)
+                let v1 = qem_uv_at(faces[f1i], e.v)
+                if qem_uv_pair_differs(u0, u1) || qem_uv_pair_differs(v0, v1) {
+                    protect = true
+                }
+            }
+            if settings.preserve_sharp {
+                let d = qem_dot(geom[f0i].normal, geom[f1i].normal)
+                if d < QEM_SHARP_COS {
+                    protect = true
+                }
+            }
+        } else if e.count != 0u32 {
+            protect = true
+        }
+        if protect {
+            locked[e.u.to_u64()] = true
+            locked[e.v.to_u64()] = true
+        }
+        ei = ei + 1u64
+    }
+    locked
+}
+
+priv fn qem_link_condition(topo: QemTopology, faces: Vec<QemFace>, edge: QemEdgeInfo) -> bool {
+    if edge.count != 1u32 && edge.count != 2u32 {
+        return false
+    }
+    let u = edge.u
+    let v = edge.v
+    let e0 = edge.opp[0]
+    let e1: u32 = if edge.count == 2u32 { edge.opp[1] } else { QEM_NONE }
+    if e0 == QEM_NONE || e0 == u || e0 == v {
+        return false
+    }
+    if edge.count == 2u32 && (e1 == QEM_NONE || e1 == e0 || e1 == u || e1 == v) {
+        return false
+    }
+    if edge.count == 2u32 {
+        let all_share = true
+        let xi: u64 = 0u64
+        while xi < 2u64 {
+            let x = if xi == 0u64 { u } else { v }
+            let found = false
+            let p = topo.offsets[x.to_u64()]
+            let pend = topo.offsets[x.to_u64() + 1u64]
+            while p < pend {
+                let f = topo.vfaces[p].to_u64()
+                let t = faces[f].verts
+                if qem_tri_contains(t, e0) && qem_tri_contains(t, e1) {
+                    found = true
+                }
+                p = p + 1u64
+            }
+            if !found {
+                all_share = false
+            }
+            xi = xi + 1u64
+        }
+        if all_share {
+            return false
+        }
+    }
+    let fu_n = topo.offsets[u.to_u64() + 1u64] - topo.offsets[u.to_u64()]
+    let fv_n = topo.offsets[v.to_u64() + 1u64] - topo.offsets[v.to_u64()]
+    let s = if fu_n <= fv_n { u } else { v }
+    let other = if fu_n <= fv_n { v } else { u }
+    let p = topo.offsets[s.to_u64()]
+    let pend = topo.offsets[s.to_u64() + 1u64]
+    while p < pend {
+        let tri = faces[topo.vfaces[p].to_u64()].verts
+        let wi: u64 = 0u64
+        while wi < 3u64 {
+            let w = tri[wi]
+            if w != s && w != other && w != e0 && w != e1 {
+                if qem_has_edge(topo, other, w) {
+                    return false
+                }
+            }
+            wi = wi + 1u64
+        }
+        p = p + 1u64
+    }
+    true
+}
+
+priv fn qem_face_flips(
+    pos: Vec<[f32; 3]>,
+    faces: Vec<QemFace>,
+    geom: Vec<QemFaceGeom>,
+    fi: u32,
+    u: u32,
+    v: u32,
+    x: [f64; 3],
+) -> bool {
+    let tri = faces[fi.to_u64()].verts
+    let has_u = qem_tri_contains(tri, u)
+    let has_v = qem_tri_contains(tri, v)
+    if has_u && has_v {
+        return false
+    }
+    let p0 = if tri[0] == u || tri[0] == v { x } else { qem_v3(pos[tri[0].to_u64()]) }
+    let p1 = if tri[1] == u || tri[1] == v { x } else { qem_v3(pos[tri[1].to_u64()]) }
+    let p2 = if tri[2] == u || tri[2] == v { x } else { qem_v3(pos[tri[2].to_u64()]) }
+    let n = qem_cross(qem_sub(p1, p0), qem_sub(p2, p0))
+    let len2 = qem_dot(n, n)
+    if !std.f64.is_finite(len2) || len2 <= 0.0f64 {
+        return true
+    }
+    qem_dot(n, geom[fi.to_u64()].normal) <= 0.0f64
+}
+
+priv fn qem_no_flip(
+    pos: Vec<[f32; 3]>,
+    faces: Vec<QemFace>,
+    geom: Vec<QemFaceGeom>,
+    topo: QemTopology,
+    u: u32,
+    v: u32,
+    x: [f64; 3],
+) -> bool {
+    let p = topo.offsets[u.to_u64()]
+    let pend = topo.offsets[u.to_u64() + 1u64]
+    while p < pend {
+        let fi = topo.vfaces[p]
+        if qem_face_flips(pos, faces, geom, fi, u, v, x) {
+            return false
+        }
+        p = p + 1u64
+    }
+    let q = topo.offsets[v.to_u64()]
+    let qend = topo.offsets[v.to_u64() + 1u64]
+    while q < qend {
+        let fi = topo.vfaces[q]
+        if qem_face_flips(pos, faces, geom, fi, u, v, x) {
+            return false
+        }
+        q = q + 1u64
+    }
+    true
+}
+
+priv fn qem_eval_edge(
+    edge: QemEdgeInfo,
+    pos: Vec<[f32; 3]>,
+    faces: Vec<QemFace>,
+    geom: Vec<QemFaceGeom>,
+    quads: Vec<QemQuadric>,
+    topo: QemTopology,
+    locked: Vec<bool>,
+) -> Option<QemCandidate> {
+    if edge.count != 1u32 && edge.count != 2u32 {
+        return Option<QemCandidate>.None
+    }
+    let u = edge.u
+    let v = edge.v
+    if locked[u.to_u64()] || locked[v.to_u64()] {
+        return Option<QemCandidate>.None
+    }
+    if !qem_link_condition(topo, faces, edge) {
+        return Option<QemCandidate>.None
+    }
+    let q = quads[u.to_u64()].clone()
+    qem_quadric_add(mut q, quads[v.to_u64()])
+    let pu = qem_v3(pos[u.to_u64()])
+    let pv = qem_v3(pos[v.to_u64()])
+    let raw: [[f64; 3]; 4] = [[0.0f64, 0.0f64, 0.0f64]; 4]
+    let raw_n: u64 = 0u64
+    match qem_quadric_optimal(q) {
+        .Some(x) => {
+            raw[raw_n] = x
+            raw_n = raw_n + 1u64
+        },
+        .None => {}
+    }
+    raw[raw_n] = [
+        (pu[0] + pv[0]) * 0.5f64,
+        (pu[1] + pv[1]) * 0.5f64,
+        (pu[2] + pv[2]) * 0.5f64,
+    ]
+    raw_n = raw_n + 1u64
+    raw[raw_n] = pu
+    raw_n = raw_n + 1u64
+    raw[raw_n] = pv
+    raw_n = raw_n + 1u64
+
+    let xs: [[f32; 3]; 4] = [[0.0f32, 0.0f32, 0.0f32]; 4]
+    let errs: [f64; 4] = [0.0f64; 4]
+    let order: [u8; 4] = [0u8; 4]
+    let n: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < raw_n {
+        let r = raw[ri]
+        let x32: [f32; 3] = [r[0].to_f32(), r[1].to_f32(), r[2].to_f32()]
+        let finite = std.f32.is_finite(x32[0])
+            && std.f32.is_finite(x32[1])
+            && std.f32.is_finite(x32[2])
+        let dup = false
+        if finite {
+            let k: u64 = 0u64
+            while k < n {
+                if qem_pos_eq(xs[k], x32) {
+                    dup = true
+                }
+                k = k + 1u64
+            }
+        }
+        if finite && !dup {
+            let xf = qem_v3(x32)
+            let err = qem_quadric_eval(q, xf)
+            if std.f64.is_finite(err) {
+                xs[n] = x32
+                errs[n] = err
+                order[n] = ri.to_u8()
+                n = n + 1u64
+            }
+        }
+        ri = ri + 1u64
+    }
+    if n == 0u64 {
+        return Option<QemCandidate>.None
+    }
+    let idx: [u64; 4] = [0u64, 1u64, 2u64, 3u64]
+    let i: u64 = 1u64
+    while i < n {
+        let key = idx[i]
+        let j: u64 = i
+        while j > 0u64 {
+            let prev = idx[j - 1u64]
+            if !qem_candidate_before(errs[prev], order[prev], errs[key], order[key]) {
+                break
+            }
+            idx[j] = prev
+            j = j - 1u64
+        }
+        idx[j] = key
+        i = i + 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < n {
+        let slot = idx[mi]
+        let x32 = xs[slot]
+        let xf = qem_v3(x32)
+        if qem_no_flip(pos, faces, geom, topo, u, v, xf) {
+            return Option<QemCandidate>.Some(QemCandidate {
+                cost: errs[slot],
+                u: u,
+                v: v,
+                pos: x32,
+                reduction: edge.count.to_u8(),
+            })
+        }
+        mi = mi + 1u64
+    }
+    Option<QemCandidate>.None
+}
+
+priv fn qem_interpolate_uv(
+    face: QemFace,
+    index: u64,
+    side: u64,
+    w0_valid: bool,
+    w0_pair: [[f64; 2]; 2],
+    w0_uv: [f32; 2],
+    w1_valid: bool,
+    w1_pair: [[f64; 2]; 2],
+    w1_uv: [f32; 2],
+) -> [f32; 2] {
+    let cur = face.uvs[index]
+    let current: [f64; 2] = [cur[0].to_f64(), cur[1].to_f64()]
+    if w0_valid && !qem_uv_differs(w0_pair[side], current) {
+        return w0_uv
+    }
+    if w1_valid && !qem_uv_differs(w1_pair[side], current) {
+        return w1_uv
+    }
+    cur
+}
+
+priv fn qem_apply_collapses(
+    selected: Vec<QemCandidate>,
+    topo: QemTopology,
+    mut faces: Vec<QemFace>,
+    mut pos: Vec<[f32; 3]>,
+    has_uvs: bool,
+) {
+    let si: u64 = 0u64
+    while si < selected.len() {
+        let c = selected[si]
+        let u = c.u
+        let v = c.v
+        let ui = u.to_u64()
+        let vi = v.to_u64()
+        let pu = qem_v3(pos[ui])
+        let pv = qem_v3(pos[vi])
+
+        let w0_valid = false
+        let w0_pair: [[f64; 2]; 2] = [[0.0f64, 0.0f64], [0.0f64, 0.0f64]]
+        let w0_uv: [f32; 2] = [0.0f32, 0.0f32]
+        let w1_valid = false
+        let w1_pair: [[f64; 2]; 2] = [[0.0f64, 0.0f64], [0.0f64, 0.0f64]]
+        let w1_uv: [f32; 2] = [0.0f32, 0.0f32]
+        if has_uvs {
+            let xf = qem_v3(c.pos)
+            let d = qem_sub(pv, pu)
+            let l2 = qem_dot(d, d)
+            let t: f64 = if l2 > 0.0f64 {
+                std.f64.clamp(qem_dot(qem_sub(xf, pu), d) / l2, 0.0f64, 1.0f64)
+            } else {
+                0.5f64
+            }
+            let slot: u64 = 0u64
+            let p = topo.offsets[ui]
+            let pend = topo.offsets[ui + 1u64]
+            while p < pend && slot < 2u64 {
+                let fi = topo.vfaces[p].to_u64()
+                let face = faces[fi]
+                if qem_tri_contains(face.verts, v) {
+                    match qem_uv_at(face, u) {
+                        .Some(a) => match qem_uv_at(face, v) {
+                            .Some(b) => {
+                                let uv: [f32; 2] = [
+                                    (a[0] + (b[0] - a[0]) * t).to_f32(),
+                                    (a[1] + (b[1] - a[1]) * t).to_f32(),
+                                ]
+                                let pair: [[f64; 2]; 2] = [a, b]
+                                if slot == 0u64 {
+                                    w0_valid = true
+                                    w0_pair = pair
+                                    w0_uv = uv
+                                } else {
+                                    w1_valid = true
+                                    w1_pair = pair
+                                    w1_uv = uv
+                                }
+                            },
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                    slot = slot + 1u64
+                }
+                p = p + 1u64
+            }
+        }
+
+        let p = topo.offsets[ui]
+        let pend = topo.offsets[ui + 1u64]
+        while p < pend {
+            let fi = topo.vfaces[p].to_u64()
+            let face = faces[fi]
+            if face.alive {
+                let tri = face.verts
+                if qem_tri_contains(tri, v) {
+                    face.alive = false
+                    faces[fi] = face
+                } else if has_uvs {
+                    match qem_corner_of(face, u) {
+                        .Some(corner) => {
+                            face.uvs[corner] = qem_interpolate_uv(
+                                face,
+                                corner,
+                                0u64,
+                                w0_valid,
+                                w0_pair,
+                                w0_uv,
+                                w1_valid,
+                                w1_pair,
+                                w1_uv,
+                            )
+                            faces[fi] = face
+                        },
+                        .None => {}
+                    }
+                }
+            }
+            p = p + 1u64
+        }
+
+        let q = topo.offsets[vi]
+        let qend = topo.offsets[vi + 1u64]
+        while q < qend {
+            let fi = topo.vfaces[q].to_u64()
+            let face = faces[fi]
+            if face.alive {
+                match qem_corner_of(face, v) {
+                    .Some(corner) => {
+                        face.verts[corner] = u
+                        if has_uvs {
+                            face.uvs[corner] = qem_interpolate_uv(
+                                face,
+                                corner,
+                                1u64,
+                                w0_valid,
+                                w0_pair,
+                                w0_uv,
+                                w1_valid,
+                                w1_pair,
+                                w1_uv,
+                            )
+                        }
+                        faces[fi] = face
+                    },
+                    .None => {}
+                }
+            }
+            q = q + 1u64
+        }
+
+        pos[ui] = c.pos
+        pos[vi] = c.pos
+        si = si + 1u64
+    }
+}
+
+priv fn qem_simplify(mesh: Mesh, settings: Decimate, exact: bool) -> Mesh fails { Error } {
+    let raw_tris = mesh.triangles.len()
+    let cleaned = mesh.repair_degenerates()?
+    let input_tris = cleaned.triangles.len()
+    let target = settings.target_tris
+    if target == 0u64 {
+        fail err("target_tris must be at least 1")
+    }
+    if target == input_tris || (!exact && target > input_tris && target <= raw_tris) {
+        return cleaned
+    }
+    if !(target < input_tris) {
+        fail err("target_tris ${target} exceeds input triangle count ${input_tris}")
+    }
+
+    let has_materials = !cleaned.materials.is_empty()
+    let has_uvs = !cleaned.uvs.is_empty()
+    let pos = Vec.with_capacity<[f32; 3]>(cleaned.positions.len())
+    let pi: u64 = 0u64
+    while pi < cleaned.positions.len() {
+        pos.push(cleaned.positions[pi])
+        pi = pi + 1u64
+    }
+    let faces = Vec.with_capacity<QemFace>(cleaned.triangles.len())
+    let fi: u64 = 0u64
+    while fi < cleaned.triangles.len() {
+        let tri = cleaned.triangles[fi]
+        let mat: u32 = if has_materials { cleaned.materials[fi] } else { 0u32 }
+        let uv: [[f32; 2]; 3] = if has_uvs {
+            cleaned.uvs[fi]
+        } else {
+            [
+                [0.0f32, 0.0f32],
+                [0.0f32, 0.0f32],
+                [0.0f32, 0.0f32],
+            ]
+        }
+        faces.push(QemFace { verts: tri, material: mat, uvs: uv, alive: true })
+        fi = fi + 1u64
+    }
+    let nverts = pos.len()
+    let current_tris = input_tris
+
+    let quads = Vec.new<QemQuadric>()
+    let have_quads = false
+    let closed = false
+    while current_tris > target {
+        let topo = qem_topology_build(faces, nverts)
+        let geom = qem_face_geometries(faces, pos)
+        if !have_quads {
+            let all_two = true
+            let ei: u64 = 0u64
+            while ei < topo.edges.len() {
+                if topo.edges[ei].count != 2u32 {
+                    all_two = false
+                }
+                ei = ei + 1u64
+            }
+            closed = all_two
+            quads = qem_build_quadrics(pos, geom, topo, !settings.preserve_boundaries)
+            have_quads = true
+        }
+        if exact && closed && (target % 2u64) != 0u64 {
+            fail err("a closed mesh requires an even triangle target")
+        }
+        let locked = qem_compute_locked(faces, geom, topo, nverts, settings, has_uvs)
+        let candidates = Vec.with_capacity<QemCandidate>(topo.edges.len())
+        let ei: u64 = 0u64
+        while ei < topo.edges.len() {
+            let e = topo.edges[ei]
+            match qem_eval_edge(e, pos, faces, geom, quads, topo, locked) {
+                .Some(c) => candidates.push(c),
+                .None => {}
+            }
+            ei = ei + 1u64
+        }
+        candidates.sort_by { a, b => qem_candidate_cmp(a, b) }
+
+        let remaining = current_tris - target
+        let reduction_sum = 0u64
+        let used_v = Vec.filled<bool>(nverts, false)
+        let selected = Vec.new<QemCandidate>()
+        let ci: u64 = 0u64
+        while ci < candidates.len() {
+            let c = candidates[ci]
+            let red = c.reduction.to_u64()
+            let take = true
+            if reduction_sum + red > remaining {
+                take = false
+            }
+            if used_v[c.u.to_u64()] || used_v[c.v.to_u64()] {
+                take = false
+            }
+            if take {
+                let rv: u64 = 0u64
+                while rv < 2u64 {
+                    let v = if rv == 0u64 { c.u } else { c.v }
+                    let p = topo.offsets[v.to_u64()]
+                    let pend = topo.offsets[v.to_u64() + 1u64]
+                    while p < pend {
+                        let fbi = topo.vfaces[p].to_u64()
+                        let tri = faces[fbi].verts
+                        used_v[tri[0].to_u64()] = true
+                        used_v[tri[1].to_u64()] = true
+                        used_v[tri[2].to_u64()] = true
+                        p = p + 1u64
+                    }
+                    rv = rv + 1u64
+                }
+                selected.push(c)
+                reduction_sum = reduction_sum + red
+                if reduction_sum == remaining {
+                    break
+                }
+            }
+            ci = ci + 1u64
+        }
+        if selected.len() == 0u64 {
+            if !exact {
+                break
+            }
+            fail err("cannot decimate to exact target_tris ${target}: stopped at ${current_tris} triangles")
+        }
+        let si: u64 = 0u64
+        while si < selected.len() {
+            let c = selected[si]
+            let other = quads[c.v.to_u64()].clone()
+            let qu = quads[c.u.to_u64()].clone()
+            qem_quadric_add(mut qu, other)
+            quads[c.u.to_u64()] = qu
+            si = si + 1u64
+        }
+        qem_apply_collapses(selected, topo, mut faces, mut pos, has_uvs)
+        let kept = Vec.with_capacity<QemFace>(faces.len())
+        let kf: u64 = 0u64
+        while kf < faces.len() {
+            let f = faces[kf]
+            if f.alive {
+                kept.push(f)
+            }
+            kf = kf + 1u64
+        }
+        faces = kept
+        current_tris = current_tris - reduction_sum
+    }
+
+    if current_tris == input_tris {
+        return cleaned
+    }
+    let final_target: u64 = if exact { target } else { current_tris }
+    let alive_faces = Vec.with_capacity<u64>(final_target)
+    let used_vertex = Vec.filled<bool>(nverts, false)
+    let fi2: u64 = 0u64
+    while fi2 < faces.len() {
+        let face = faces[fi2]
+        if face.alive {
+            alive_faces.push(fi2)
+            used_vertex[face.verts[0].to_u64()] = true
+            used_vertex[face.verts[1].to_u64()] = true
+            used_vertex[face.verts[2].to_u64()] = true
+        }
+        fi2 = fi2 + 1u64
+    }
+    if alive_faces.len() != final_target {
+        let actual = alive_faces.len()
+        fail err("internal decimation count mismatch: ${actual} != ${final_target}")
+    }
+    let remap = Vec.filled<u32>(nverts, QEM_NONE)
+    let out_positions = Vec.with_capacity<[f32; 3]>(nverts)
+    let rv: u64 = 0u64
+    while rv < nverts {
+        if used_vertex[rv] {
+            remap[rv] = out_positions.len().to_u32()
+            out_positions.push(pos[rv])
+        }
+        rv = rv + 1u64
+    }
+    let out_triangles = Vec.with_capacity<[u32; 3]>(final_target)
+    let out_materials: Vec<u32> = if has_materials {
+        Vec.with_capacity<u32>(final_target)
+    } else {
+        Vec.new<u32>()
+    }
+    let out_uvs: Vec<[[f32; 2]; 3]> = if has_uvs {
+        Vec.with_capacity<[[f32; 2]; 3]>(final_target)
+    } else {
+        Vec.new<[[f32; 2]; 3]>()
+    }
+    let ai: u64 = 0u64
+    while ai < alive_faces.len() {
+        let face = faces[alive_faces[ai]]
+        out_triangles.push([
+            remap[face.verts[0].to_u64()],
+            remap[face.verts[1].to_u64()],
+            remap[face.verts[2].to_u64()],
+        ])
+        if has_materials {
+            out_materials.push(face.material)
+        }
+        if has_uvs {
+            out_uvs.push(face.uvs)
+        }
+        ai = ai + 1u64
+    }
+    let out = Mesh {
+        positions: out_positions,
+        triangles: out_triangles,
+        materials: out_materials,
+        uvs: out_uvs,
+    }
+    if closed {
+        check_closed(out)?
+    } else {
+        out.validate()?
+    }
+    out
+}
+
+pub fn decimate(mesh: Mesh, cfg: Decimate) -> Mesh fails { Error } {
+    qem_simplify(mesh, cfg, true)?
+}
+
+/// For ratios and adaptivity, keep the last legal mesh if constraints
+/// prevent reaching the requested reduction. Explicit targets stay exact.
+pub fn decimate_best_effort(mesh: Mesh, cfg: Decimate) -> Mesh fails { Error } {
+    qem_simplify(mesh, cfg, false)?
+}

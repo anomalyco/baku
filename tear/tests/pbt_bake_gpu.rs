@@ -4,7 +4,7 @@
 //! closed form. It acquires a real wgpu adapter through `bake`; without one the property
 //! skips rather than failing on a headless machine.
 
-use ba_bake_gpu::{Corner, Format, Map, Settings, Triangle, bake};
+use ba_core::engine_abi::gpu_hook::bake::{Corner, Format, Map, Settings, Triangle, bake};
 use ba_snow_gpu::SnowMesh;
 use ba_snow_gpu::bake_maps::{
     BakedSnowMaps, SnowBakeParams, SnowNormalSpace, SnowProjection, UvTargetTri, bake_maps,
@@ -140,6 +140,12 @@ fn uv_pixel(uv: [f32; 2], res: u32) -> (u32, u32) {
 
 /// True when a failure is just the absence of a wgpu adapter on a headless runner.
 fn no_adapter(error: &anyhow::Error) -> bool {
+    if error
+        .downcast_ref::<ba_core::engine_abi::gpu_hook::GpuUnavailable>()
+        .is_some()
+    {
+        return true;
+    }
     let text = format!("{error:#}").to_ascii_lowercase();
     text.contains("no adapter")
         || text.contains("no gpu adapter")
@@ -156,7 +162,7 @@ fn try_bake(
     high: Option<&[Triangle]>,
     cage: Option<&[Triangle]>,
     settings: &Settings,
-) -> Option<ba_bake_gpu::Bake> {
+) -> Option<ba_core::engine_abi::gpu_hook::bake::Bake> {
     match bake(low, high, cage, settings) {
         Ok(bake) => Some(bake),
         Err(error) if no_adapter(&error) => None,
@@ -783,7 +789,7 @@ fn decode_normal(pixel: [f32; 3]) -> Vec3 {
     Vec3::new(pixel[0] * 2. - 1., pixel[1] * 2. - 1., pixel[2] * 2. - 1.)
 }
 
-fn bake_error(result: anyhow::Result<ba_bake_gpu::Bake>) -> String {
+fn bake_error(result: anyhow::Result<ba_core::engine_abi::gpu_hook::bake::Bake>) -> String {
     format!("{:#}", result.unwrap_err())
 }
 

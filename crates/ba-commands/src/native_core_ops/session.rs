@@ -505,7 +505,7 @@ fn handle_reset(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Va
         .file_reset(reset.width, reset.height, reset.samples, reset.fps)
         .map_err(shim)?;
     crate::render_executor::reset();
-    ba_bake_gpu::release_idle();
+    ba_core::engine_abi::gpu_hook::release_idle();
     ba_eval_gpu::release_idle();
     ba_core::preview_raster::release_idle();
     ctx.state.metal_tile_cap = None;

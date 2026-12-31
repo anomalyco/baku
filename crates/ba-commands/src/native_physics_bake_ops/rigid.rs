@@ -1,8 +1,9 @@
 //! GPU rigid bodies: `rigid.solve`, `rigid.presets` and `bake.physics` with kind RIGIDBODY.
 //!
 //! The scene's rigid-body world is read from the document (bodies, collision shapes, material
-//! values, animated PASSIVE and kinematic bodies), solved by `ba-rigid-gpu` and written back as
-//! location and rotation keys on the ACTIVE bodies. A keyed body leaves the rigid-body world, so
+//! values, animated PASSIVE and kinematic bodies), solved by the GPU rigid solver and written
+//! back as location and rotation keys on the ACTIVE bodies. A keyed body leaves the rigid-body
+//! world, so
 //! its keys, not a later simulation, drive it. Shapes, constraints and body options the solver
 //! does not implement fail closed before anything is changed.
 
@@ -13,6 +14,7 @@ use super::{
     xform::{self, M4},
 };
 use ba_core::dom::{Handle, Kind, NativeEngine};
+use ba_core::engine_abi::gpu_hook::{GpuUnavailable, rigid};
 use ba_core::engine_abi::{CommandError, ErrorCode};
 use glam::{Quat, Vec3};
 use serde_json::{Value, json};
@@ -245,7 +247,7 @@ fn pose_quat_wxyz(q: &Quat) -> [f64; 4] {
     }
 }
 
-fn matrix_from_pose(pose: ba_rigid_gpu::Pose, scale: [f64; 3]) -> M4 {
+fn matrix_from_pose(pose: rigid::Pose, scale: [f64; 3]) -> M4 {
     let r = xform::mat3_from_quat(pose_quat_wxyz(&pose.rotation));
     let p = [
         pose.position.x as f64,
@@ -263,10 +265,10 @@ fn matrix_from_pose(pose: ba_rigid_gpu::Pose, scale: [f64; 3]) -> M4 {
     m
 }
 
-fn pose_of(matrix: M4) -> (ba_rigid_gpu::Pose, [f64; 3]) {
+fn pose_of(matrix: M4) -> (rigid::Pose, [f64; 3]) {
     let (position, rotation, scale) = xform::decompose(matrix);
     (
-        ba_rigid_gpu::Pose {
+        rigid::Pose {
             position: Vec3::new(position[0] as f32, position[1] as f32, position[2] as f32),
             rotation: Quat::from_xyzw(
                 rotation[1] as f32,
@@ -280,7 +282,7 @@ fn pose_of(matrix: M4) -> (ba_rigid_gpu::Pose, [f64; 3]) {
     )
 }
 
-fn same_pose(a: ba_rigid_gpu::Pose, b: ba_rigid_gpu::Pose) -> bool {
+fn same_pose(a: rigid::Pose, b: rigid::Pose) -> bool {
     (a.position - b.position).length() <= 1e-6 && a.rotation.abs_diff_eq(b.rotation, 1e-6)
 }
 
@@ -352,7 +354,7 @@ fn shape_for_body(
     shape_name: &str,
     scale: [f64; 3],
     mass: f32,
-) -> Result<ba_rigid_gpu::Shape> {
+) -> Result<rigid::Shape> {
     let object_type = scene::object_type(engine, object)?;
     if object_type != "MESH" {
         return Err(unsupported(
@@ -408,14 +410,14 @@ fn shape_for_body(
                     "Give the mesh positive extent in all three axes.",
                 ));
             }
-            ba_rigid_gpu::Shape::Box { half }
+            rigid::Shape::Box { half }
         }
         "SPHERE" => {
             let radius = half.x.max(half.y).max(half.z);
             if radius <= 0.0 {
                 return Err(degenerate("zero radius", "Give the mesh positive extent."));
             }
-            ba_rigid_gpu::Shape::Sphere { radius }
+            rigid::Shape::Sphere { radius }
         }
         "CAPSULE" => {
             // The solver's capsules run along local Z.
@@ -426,12 +428,12 @@ fn shape_for_body(
                     "Give the mesh positive X/Y extent.",
                 ));
             }
-            ba_rigid_gpu::Shape::Capsule {
+            rigid::Shape::Capsule {
                 radius,
                 half_segment: (half.z - radius).max(0.0),
             }
         }
-        "CONVEX_HULL" => ba_rigid_gpu::Shape::convex_hull(&vertices).map_err(|error| {
+        "CONVEX_HULL" => rigid::Shape::convex_hull(&vertices).map_err(|error| {
             unsupported(
                 format!("{name}: {error}"),
                 "Use a simpler collision mesh or a primitive collision shape.",
@@ -445,7 +447,7 @@ fn shape_for_body(
                     face.swap(1, 2);
                 }
             }
-            ba_rigid_gpu::Shape::Mesh { vertices, faces }
+            rigid::Shape::Mesh { vertices, faces }
         }
         other => {
             return Err(unsupported(
@@ -643,7 +645,7 @@ pub(crate) fn run(
         })?;
         let (pose, scale) = pose_of(matrix);
         let shape = shape_for_body(ctx.engine, object, name, shape_name, scale, mass)?;
-        let mut solver_body = ba_rigid_gpu::Body::new(shape, pose.position, mass);
+        let mut solver_body = rigid::Body::new(shape, pose.position, mass);
         solver_body.rotation = pose.rotation;
         solver_body.friction = body.float("friction");
         solver_body.restitution = body.float("restitution");
@@ -702,7 +704,7 @@ pub(crate) fn run(
                 "frames": frame_count,
             }))
     };
-    let settings = ba_rigid_gpu::Settings {
+    let settings = rigid::Settings {
         frames: simulation_frames as u32,
         fps,
         gravity,
@@ -710,19 +712,20 @@ pub(crate) fn run(
         iterations: preset.iterations,
         ..Default::default()
     };
-    ba_rigid_gpu::estimate_bytes(&bodies, settings)
+    rigid::estimate_bytes(&bodies, settings)
         .map_err(|error| rejected("GPU rigid solver rejected the scene before solving", &error))?;
 
     let slot = ctx.host.gpu_slot()?;
-    let gpu = ba_fluid_gpu::gpu_context::GpuContext::acquire().map_err(|error| {
-        super::state(
-            format!("GPU rigid solver unavailable: {error}"),
-            "Ensure a wgpu adapter is available (Metal, Vulkan or DX12).",
-        )
+    let poses = rigid::solve(&bodies, settings).map_err(|error| {
+        if error.downcast_ref::<GpuUnavailable>().is_some() {
+            super::state(
+                format!("GPU rigid solver unavailable: {error}"),
+                "Ensure a wgpu adapter is available (Metal, Vulkan or DX12).",
+            )
+        } else {
+            rejected("GPU rigid solve failed", &error)
+        }
     })?;
-    let poses = ba_rigid_gpu::solve(&gpu.device, &gpu.queue, &bodies, settings)
-        .map_err(|error| rejected("GPU rigid solve failed", &error))?;
-    drop(gpu);
     drop(slot);
     if poses.len() != simulation_frames || poses.iter().any(|frame| frame.len() != bodies.len()) {
         return Err(scene::internal(format!(

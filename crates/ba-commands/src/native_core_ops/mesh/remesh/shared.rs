@@ -10,14 +10,13 @@ use crate::native_core_ops::geom::{author, capture};
 use crate::native_core_ops::support::shim;
 use ba_core::dom::mesh::MeshGeometry;
 use ba_core::dom::{Handle, Kind, NativeEngine};
-use ba_fluid_gpu::gpu_context::GpuContext;
 use ba_core::engine_abi::{BaConfig, CommandError, ErrorCode};
 use glam::{DMat4, DVec2, DVec3};
 use serde_json::{Map, Value, json};
 
 /// One mesh object in world-space millimetres.
 pub(crate) struct Operand {
-    pub mesh: ba_remesh_gpu::Mesh,
+    pub mesh: ba_core::engine_abi::gpu_hook::remesh::Mesh,
     /// The object and its mesh datablock.
     pub object: Handle,
     pub data: Handle,
@@ -461,7 +460,7 @@ pub(crate) fn read_operand(
         }
     }
     Ok(Operand {
-        mesh: ba_remesh_gpu::Mesh {
+        mesh: ba_core::engine_abi::gpu_hook::remesh::Mesh {
             positions,
             triangles,
             materials,
@@ -477,7 +476,7 @@ pub(crate) fn read_operand(
 
 /// A processed mesh must be well formed and name only material slots the target has.
 pub(crate) fn validate_result(
-    result: &ba_remesh_gpu::Mesh,
+    result: &ba_core::engine_abi::gpu_hook::remesh::Mesh,
     slot_count: usize,
     cmd: &str,
 ) -> Result<(), CommandError> {
@@ -593,7 +592,7 @@ pub(crate) fn commit_result(
     engine: &mut NativeEngine,
     name: &str,
     target: &Operand,
-    result: &ba_remesh_gpu::Mesh,
+    result: &ba_core::engine_abi::gpu_hook::remesh::Mesh,
     append_slots: &[Option<Handle>],
     uv_name: &str,
     cmd: &str,
@@ -668,17 +667,24 @@ pub(crate) fn on_gpu<T>(
     config: &BaConfig,
     cmd: &str,
     what: &str,
-    compute: impl FnOnce(&GpuContext) -> Result<T, CommandError>,
+    compute: impl FnOnce() -> anyhow::Result<T>,
 ) -> Result<(T, Map<String, Value>), CommandError> {
     use crate::handlers::gpu as admission;
     let mut out = None;
     let report = admission::run_command(admission::settings(config, true), || {
         admission::acquire()?;
-        let device = GpuContext::acquire().map_err(|error| {
-            state_error(cmd, format!("GPU {what} unavailable: {error}"))
-                .with_hint("Ensure a wgpu adapter is available (Metal/Vulkan/DX12).")
+        let value = compute().map_err(|error| {
+            if error
+                .downcast_ref::<ba_core::engine_abi::gpu_hook::GpuUnavailable>()
+                .is_some()
+            {
+                state_error(cmd, format!("GPU {what} unavailable: {error}"))
+                    .with_hint("Ensure a wgpu adapter is available (Metal/Vulkan/DX12).")
+            } else {
+                state_error(cmd, format!("GPU {what} failed: {error}"))
+            }
         })?;
-        out = Some(compute(&device)?);
+        out = Some(value);
         Ok(Value::Object(Map::new()))
     })?;
     let out = out.ok_or_else(|| internal_error(cmd, format!("GPU {what} did not run")))?;
@@ -1147,7 +1153,7 @@ mod tests {
         assert_eq!(operand.mesh.materials, vec![0; 20]);
         assert!(operand.mesh.uvs.is_empty() && operand.slots.is_empty());
         // Wound outwards in the world although the object is mirrored, in millimetres.
-        ba_remesh_gpu::check_closed(&operand.mesh).unwrap();
+        ba_core::engine_abi::gpu_hook::remesh::check_closed(&operand.mesh).unwrap();
         let volume: f64 = operand
             .mesh
             .triangles

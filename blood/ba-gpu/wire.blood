@@ -1,0 +1,1104 @@
+namespace ba_gpu
+
+// BGPU v1 packed little-endian binary wire codec.
+//
+// Every request (except NOOP, RELEASE_IDLE and PROBE which accept empty or a
+// header) and every non-empty OK response starts with the 8-byte header
+// magic=0x55504742 ("BGPU" LE) and version=1. All integers and IEEE-754 floats
+// are little-endian with zero padding. Counts are overflow-checked against the
+// remaining input before any allocation, booleans and option tags are strict
+// 0/1 bytes, strings must be valid UTF-8, and trailing bytes are rejected.
+
+pub const BGPU_MAGIC: u32 = 0x55504742u32
+pub const BGPU_VERSION: u32 = 1u32
+
+pub const GPU_NOOP: u32 = 0u32
+pub const GPU_RELEASE_IDLE: u32 = 1u32
+pub const GPU_PROBE: u32 = 2u32
+pub const GPU_BAKE_RUN: u32 = 10u32
+pub const GPU_BAKE_VALIDATE: u32 = 11u32
+pub const GPU_REMESH_RUN: u32 = 20u32
+pub const GPU_REMESH_ADAPTIVE: u32 = 21u32
+pub const GPU_REMESH_BOOLEAN: u32 = 22u32
+pub const GPU_REMESH_DECIMATE: u32 = 23u32
+pub const GPU_REMESH_CHECK_CLOSED: u32 = 24u32
+pub const GPU_REMESH_VALIDATE: u32 = 25u32
+pub const GPU_REMESH_REPAIR: u32 = 26u32
+pub const GPU_REMESH_CHAMFER: u32 = 27u32
+pub const GPU_RIGID_ESTIMATE: u32 = 30u32
+pub const GPU_RIGID_SOLVE: u32 = 31u32
+pub const GPU_RIGID_CONVEX_HULL: u32 = 32u32
+
+pub const RC_OK: i32 = 0i32
+pub const RC_ERR: i32 = 1i32
+pub const RC_NO_GPU: i32 = 2i32
+pub const RC_INTERNAL: i32 = -1i32
+
+@derive(Eq, Show)
+pub struct WireError {
+    pub message: str
+}
+
+priv fn checked_add(a: u64, b: u64, what: str) -> u64 fails { WireError } {
+    let v = try { std.u64.checked_add(a, b)? } catch {
+        std.Overflow { .. } => fail WireError {
+            message: "BGPU length overflow: ${a} + ${b} (${what})"
+        },
+    }
+    v
+}
+
+priv fn checked_mul(a: u64, b: u64, what: str) -> u64 fails { WireError } {
+    let v = try { std.u64.checked_mul(a, b)? } catch {
+        std.Overflow { .. } => fail WireError {
+            message: "BGPU length overflow: ${a} * ${b} (${what})"
+        },
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Reader
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct Reader {
+    pub pos: u64
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { pos: 0u64 }
+}
+
+pub fn Reader.at(pos: u64) -> Reader {
+    Reader { pos: pos }
+}
+
+pub fn Reader.remaining(r: Reader, data: [u8]) -> u64 {
+    if r.pos >= data.len() {
+        0u64
+    } else {
+        data.len() - r.pos
+    }
+}
+
+pub fn Reader.take(mut r: Reader, data: [u8], len: u64) -> [u8] fails { WireError } {
+    let remaining = r.remaining(data)
+    if len > remaining {
+        fail WireError {
+            message: "truncated BGPU payload at offset ${r.pos}: need ${len} byte(s), ${remaining} remaining"
+        }
+    }
+    let start = r.pos
+    let end = checked_add(start, len, "payload offset")?
+    r.pos = end
+    data[start..end]
+}
+
+pub fn Reader.read_header(mut r: Reader, data: [u8]) -> () fails { WireError } {
+    if r.pos != 0u64 {
+        fail WireError { message: "BGPU header must be read at offset 0" }
+    }
+    let remaining = r.remaining(data)
+    if remaining < 8u64 {
+        fail WireError { message: "truncated BGPU header" }
+    }
+    let magic = std.bytes.load_u32_le(data, 0u64)
+    if magic != BGPU_MAGIC {
+        fail WireError { message: "bad BGPU magic ${magic}" }
+    }
+    let version = std.bytes.load_u32_le(data, 4u64)
+    if version != BGPU_VERSION {
+        fail WireError { message: "unsupported BGPU version ${version}" }
+    }
+    r.pos = 8u64
+}
+
+pub fn Reader.new_with_header(data: [u8]) -> Reader fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    r
+}
+
+pub fn Reader.finish(r: Reader, data: [u8]) -> () fails { WireError } {
+    if r.pos != data.len() {
+        let left = if r.pos < data.len() { data.len() - r.pos } else { 0u64 }
+        fail WireError {
+            message: "trailing bytes after BGPU payload: ${left} unconsumed"
+        }
+    }
+}
+
+pub fn Reader.read_u8(mut r: Reader, data: [u8]) -> u8 fails { WireError } {
+    let bytes = r.take(data, 1u64)?
+    bytes[0]
+}
+
+pub fn Reader.read_bool(mut r: Reader, data: [u8]) -> bool fails { WireError } {
+    let at = r.pos
+    let b = r.read_u8(data)?
+    if b == 0u8 {
+        return false
+    }
+    if b == 1u8 {
+        return true
+    }
+    fail WireError { message: "invalid BGPU bool byte ${b} at offset ${at}" }
+}
+
+pub fn Reader.read_u32(mut r: Reader, data: [u8]) -> u32 fails { WireError } {
+    let bytes = r.take(data, 4u64)?
+    std.bytes.load_u32_le(bytes, 0u64)
+}
+
+pub fn Reader.read_u64(mut r: Reader, data: [u8]) -> u64 fails { WireError } {
+    let bytes = r.take(data, 8u64)?
+    std.bytes.load_u64_le(bytes, 0u64)
+}
+
+pub fn Reader.read_f32(mut r: Reader, data: [u8]) -> f32 fails { WireError } {
+    let bits = r.read_u32(data)?
+    std.f32.from_bits(bits)
+}
+
+pub fn Reader.read_f64(mut r: Reader, data: [u8]) -> f64 fails { WireError } {
+    let bits = r.read_u64(data)?
+    std.f64.from_bits(bits)
+}
+
+pub fn Reader.read_str(mut r: Reader, data: [u8]) -> str fails { WireError } {
+    let len = r.read_u64(data)?
+    let remaining = r.remaining(data)
+    if len > remaining {
+        fail WireError {
+            message: "truncated BGPU string: need ${len} byte(s), ${remaining} remaining"
+        }
+    }
+    let bytes = r.take(data, len)?
+    let text = try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => fail WireError {
+            message: "invalid BGPU UTF-8 string"
+        },
+    }
+    text
+}
+
+pub fn Reader.read_opt_f64(mut r: Reader, data: [u8]) -> Option<f64> fails { WireError } {
+    let at = r.pos
+    let tag = r.read_u8(data)?
+    if tag == 0u8 {
+        return Option<f64>.None
+    }
+    if tag == 1u8 {
+        let v = r.read_f64(data)?
+        return Option<f64>.Some(v)
+    }
+    fail WireError { message: "invalid BGPU option tag ${tag} at offset ${at}" }
+}
+
+pub fn Reader.read_u32_vec(mut r: Reader, data: [u8]) -> Vec<u32> fails { WireError } {
+    let count = r.read_u64(data)?
+    let need = checked_mul(count, 4u64, "u32 vector length")?
+    let remaining = r.remaining(data)
+    if need > remaining {
+        fail WireError {
+            message: "truncated BGPU u32 vector: need ${need} byte(s), ${remaining} remaining"
+        }
+    }
+    let out = Vec.with_capacity<u32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(r.read_u32(data)?)
+        i += 1u64
+    }
+    out
+}
+
+pub fn Reader.read_f32x2(mut r: Reader, data: [u8]) -> [f32; 2] fails { WireError } {
+    let a = r.read_f32(data)?
+    let b = r.read_f32(data)?
+    [a, b]
+}
+
+pub fn Reader.read_f32x3(mut r: Reader, data: [u8]) -> [f32; 3] fails { WireError } {
+    let a = r.read_f32(data)?
+    let b = r.read_f32(data)?
+    let c = r.read_f32(data)?
+    [a, b, c]
+}
+
+pub fn Reader.read_f32x4(mut r: Reader, data: [u8]) -> [f32; 4] fails { WireError } {
+    let a = r.read_f32(data)?
+    let b = r.read_f32(data)?
+    let c = r.read_f32(data)?
+    let d = r.read_f32(data)?
+    [a, b, c, d]
+}
+
+pub fn Reader.read_u32x3(mut r: Reader, data: [u8]) -> [u32; 3] fails { WireError } {
+    let a = r.read_u32(data)?
+    let b = r.read_u32(data)?
+    let c = r.read_u32(data)?
+    [a, b, c]
+}
+
+priv fn ensure_count(r: Reader, data: [u8], count: u64, elem_bytes: u64, what: str) -> () fails { WireError } {
+    let need = checked_mul(count, elem_bytes, what)?
+    let remaining = r.remaining(data)
+    if need > remaining {
+        fail WireError {
+            message: "truncated BGPU ${what}: need ${need} byte(s), ${remaining} remaining"
+        }
+    }
+}
+
+priv fn read_f32x3_vec(mut r: Reader, data: [u8], what: str) -> Vec<[f32; 3]> fails { WireError } {
+    let count = r.read_u64(data)?
+    ensure_count(r, data, count, 12u64, what)?
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(r.read_f32x3(data)?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn read_u32x3_vec(mut r: Reader, data: [u8], what: str) -> Vec<[u32; 3]> fails { WireError } {
+    let count = r.read_u64(data)?
+    ensure_count(r, data, count, 12u64, what)?
+    let out = Vec.with_capacity<[u32; 3]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(r.read_u32x3(data)?)
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Writer wrapping std.bytes.Bytes
+// ---------------------------------------------------------------------------
+
+pub struct Writer {
+    pub bytes: std.bytes.Bytes
+}
+
+pub fn Writer.new() -> Writer {
+    Writer { bytes: std.bytes.Bytes.new() }
+}
+
+pub fn Writer.with_header() -> Writer {
+    let w = Writer.new()
+    w.write_header()
+    w
+}
+
+pub fn Writer.len(w: Writer) -> u64 {
+    w.bytes.len()
+}
+
+pub fn Writer.view(w: Writer) -> [u8] {
+    w.bytes.view_of()
+}
+
+pub fn Writer.into_vec(move w: Writer) -> Vec<u8> {
+    w.bytes.into_vec()
+}
+
+pub fn Writer.write_header(mut w: Writer) {
+    w.bytes.push_u32_le(BGPU_MAGIC)
+    w.bytes.push_u32_le(BGPU_VERSION)
+}
+
+pub fn Writer.write_u8(mut w: Writer, v: u8) {
+    w.bytes.push_byte(v)
+}
+
+pub fn Writer.write_bool(mut w: Writer, v: bool) {
+    if v {
+        w.bytes.push_byte(1u8)
+    } else {
+        w.bytes.push_byte(0u8)
+    }
+}
+
+pub fn Writer.write_u32(mut w: Writer, v: u32) {
+    w.bytes.push_u32_le(v)
+}
+
+pub fn Writer.write_u64(mut w: Writer, v: u64) {
+    w.bytes.push_u64_le(v)
+}
+
+pub fn Writer.write_f32(mut w: Writer, v: f32) {
+    w.bytes.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn Writer.write_f64(mut w: Writer, v: f64) {
+    w.bytes.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn Writer.write_str(mut w: Writer, s: str) {
+    w.write_u64(s.len())
+    w.bytes.push_str(s)
+}
+
+pub fn Writer.write_opt_f64(mut w: Writer, v: Option<f64>) {
+    match v {
+        .None => w.write_u8(0u8),
+        .Some(x) => {
+            w.write_u8(1u8)
+            w.write_f64(x)
+        },
+    }
+}
+
+pub fn Writer.write_u32_vec(mut w: Writer, values: [u32]) {
+    w.write_u64(values.len())
+    let i: u64 = 0u64
+    while i < values.len() {
+        w.write_u32(values[i])
+        i += 1u64
+    }
+}
+
+pub fn Writer.write_f32x2(mut w: Writer, v: [f32; 2]) {
+    w.write_f32(v[0])
+    w.write_f32(v[1])
+}
+
+pub fn Writer.write_f32x3(mut w: Writer, v: [f32; 3]) {
+    w.write_f32(v[0])
+    w.write_f32(v[1])
+    w.write_f32(v[2])
+}
+
+pub fn Writer.write_f32x4(mut w: Writer, v: [f32; 4]) {
+    w.write_f32(v[0])
+    w.write_f32(v[1])
+    w.write_f32(v[2])
+    w.write_f32(v[3])
+}
+
+pub fn Writer.write_u32x3(mut w: Writer, v: [u32; 3]) {
+    w.write_u32(v[0])
+    w.write_u32(v[1])
+    w.write_u32(v[2])
+}
+
+pub fn Writer.write_raw(mut w: Writer, bytes: [u8]) {
+    w.bytes.push_bytes(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// ProbeInfo
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ProbeInfo {
+    pub available: bool
+    pub backend: u8
+    pub max_buffer_size: u64
+    pub max_storage_buffers: u32
+    pub max_wg_storage: u32
+    pub max_wg_invocations: u32
+    pub max_wg_per_dim: u32
+    pub adapter: str
+}
+
+pub fn encode_probe_info(p: ProbeInfo) -> Vec<u8> {
+    let w = Writer.with_header()
+    w.write_bool(p.available)
+    w.write_u8(p.backend)
+    w.write_u64(p.max_buffer_size)
+    w.write_u32(p.max_storage_buffers)
+    w.write_u32(p.max_wg_storage)
+    w.write_u32(p.max_wg_invocations)
+    w.write_u32(p.max_wg_per_dim)
+    w.write_str(p.adapter)
+    Writer.into_vec(move w)
+}
+
+pub fn decode_probe_info(data: [u8]) -> ProbeInfo fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let available = r.read_bool(data)?
+    let backend = r.read_u8(data)?
+    let max_buffer_size = r.read_u64(data)?
+    let max_storage_buffers = r.read_u32(data)?
+    let max_wg_storage = r.read_u32(data)?
+    let max_wg_invocations = r.read_u32(data)?
+    let max_wg_per_dim = r.read_u32(data)?
+    let adapter = r.read_str(data)?
+    r.finish(data)?
+    ProbeInfo {
+        available: available,
+        backend: backend,
+        max_buffer_size: max_buffer_size,
+        max_storage_buffers: max_storage_buffers,
+        max_wg_storage: max_wg_storage,
+        max_wg_invocations: max_wg_invocations,
+        max_wg_per_dim: max_wg_per_dim,
+        adapter: adapter,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bake payloads
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct BakeSettings {
+    pub resolution: u32
+    pub maps: Vec<u32>
+    pub format_tag: u32
+    pub directx: bool
+    pub aa: u32
+    pub ao_samples: u32
+    pub ao_distance: f32
+    pub cage_extrusion: f32
+    pub max_ray_distance: f32
+    pub margin_px: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct BakeCorner {
+    pub position: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub color: [f32; 3]
+}
+
+@derive(Eq, Show)
+pub struct BakeTriangle {
+    pub corners: [BakeCorner; 3]
+    pub material: u32
+}
+
+@derive(Eq, Show)
+pub struct BakeTriSlice {
+    pub triangles: Vec<BakeTriangle>
+}
+
+@derive(Eq, Show)
+pub struct OptBakeTriSlice {
+    pub value: Option<BakeTriSlice>
+}
+
+@derive(Eq, Show)
+pub struct BakeRunReq {
+    pub settings: BakeSettings
+    pub low: BakeTriSlice
+    pub high: OptBakeTriSlice
+    pub cage: OptBakeTriSlice
+}
+
+priv fn read_bake_settings(mut r: Reader, data: [u8]) -> BakeSettings fails { WireError } {
+    let resolution = r.read_u32(data)?
+    let maps = r.read_u32_vec(data)?
+    let format_tag = r.read_u32(data)?
+    let directx = r.read_bool(data)?
+    let aa = r.read_u32(data)?
+    let ao_samples = r.read_u32(data)?
+    let ao_distance = r.read_f32(data)?
+    let cage_extrusion = r.read_f32(data)?
+    let max_ray_distance = r.read_f32(data)?
+    let margin_px = r.read_u32(data)?
+    BakeSettings {
+        resolution: resolution,
+        maps: move maps,
+        format_tag: format_tag,
+        directx: directx,
+        aa: aa,
+        ao_samples: ao_samples,
+        ao_distance: ao_distance,
+        cage_extrusion: cage_extrusion,
+        max_ray_distance: max_ray_distance,
+        margin_px: margin_px,
+    }
+}
+
+pub fn decode_bake_settings(data: [u8]) -> BakeSettings fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let settings = read_bake_settings(mut r, data)?
+    r.finish(data)?
+    settings
+}
+
+priv fn read_bake_corner(mut r: Reader, data: [u8]) -> BakeCorner fails { WireError } {
+    let position = r.read_f32x3(data)?
+    let normal = r.read_f32x3(data)?
+    let uv = r.read_f32x2(data)?
+    let color = r.read_f32x3(data)?
+    BakeCorner {
+        position: position,
+        normal: normal,
+        uv: uv,
+        color: color,
+    }
+}
+
+priv fn read_bake_triangle(mut r: Reader, data: [u8]) -> BakeTriangle fails { WireError } {
+    let c0 = read_bake_corner(mut r, data)?
+    let c1 = read_bake_corner(mut r, data)?
+    let c2 = read_bake_corner(mut r, data)?
+    let material = r.read_u32(data)?
+    BakeTriangle {
+        corners: [c0, c1, c2],
+        material: material,
+    }
+}
+
+priv fn read_bake_tri_slice(mut r: Reader, data: [u8]) -> BakeTriSlice fails { WireError } {
+    let count = r.read_u64(data)?
+    ensure_count(r, data, count, 136u64, "BakeTriSlice")?
+    let triangles = Vec.with_capacity<BakeTriangle>(count)
+    let i: u64 = 0u64
+    while i < count {
+        triangles.push(read_bake_triangle(mut r, data)?)
+        i += 1u64
+    }
+    BakeTriSlice { triangles: move triangles }
+}
+
+priv fn read_opt_bake_tri_slice(mut r: Reader, data: [u8]) -> OptBakeTriSlice fails { WireError } {
+    let has = r.read_bool(data)?
+    if has {
+        let slice = read_bake_tri_slice(mut r, data)?
+        return OptBakeTriSlice { value: Option<BakeTriSlice>.Some(move slice) }
+    }
+    OptBakeTriSlice { value: Option<BakeTriSlice>.None }
+}
+
+pub fn decode_bake_run(data: [u8]) -> BakeRunReq fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let settings = read_bake_settings(mut r, data)?
+    let low = read_bake_tri_slice(mut r, data)?
+    let high = read_opt_bake_tri_slice(mut r, data)?
+    let cage = read_opt_bake_tri_slice(mut r, data)?
+    r.finish(data)?
+    BakeRunReq {
+        settings: move settings,
+        low: move low,
+        high: move high,
+        cage: move cage,
+    }
+}
+
+priv fn write_bake_settings(mut w: Writer, s: BakeSettings) {
+    w.write_u32(s.resolution)
+    w.write_u32_vec(s.maps.view_of())
+    w.write_u32(s.format_tag)
+    w.write_bool(s.directx)
+    w.write_u32(s.aa)
+    w.write_u32(s.ao_samples)
+    w.write_f32(s.ao_distance)
+    w.write_f32(s.cage_extrusion)
+    w.write_f32(s.max_ray_distance)
+    w.write_u32(s.margin_px)
+}
+
+priv fn write_bake_corner(mut w: Writer, c: BakeCorner) {
+    w.write_f32x3(c.position)
+    w.write_f32x3(c.normal)
+    w.write_f32x2(c.uv)
+    w.write_f32x3(c.color)
+}
+
+priv fn write_bake_triangle(mut w: Writer, t: BakeTriangle) {
+    write_bake_corner(mut w, t.corners[0])
+    write_bake_corner(mut w, t.corners[1])
+    write_bake_corner(mut w, t.corners[2])
+    w.write_u32(t.material)
+}
+
+priv fn write_bake_tri_slice(mut w: Writer, s: BakeTriSlice) {
+    w.write_u64(s.triangles.len())
+    let i: u64 = 0u64
+    while i < s.triangles.len() {
+        write_bake_triangle(mut w, s.triangles[i])
+        i += 1u64
+    }
+}
+
+priv fn write_opt_bake_tri_slice(mut w: Writer, o: OptBakeTriSlice) {
+    match o.value {
+        .None => w.write_u8(0u8),
+        .Some(slice) => {
+            w.write_u8(1u8)
+            write_bake_tri_slice(mut w, slice)
+        },
+    }
+}
+
+pub fn encode_bake_settings(s: BakeSettings) -> Vec<u8> {
+    let w = Writer.with_header()
+    write_bake_settings(mut w, s)
+    Writer.into_vec(move w)
+}
+
+pub fn decode_bake_tri_slice(data: [u8]) -> BakeTriSlice fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let slice = read_bake_tri_slice(mut r, data)?
+    r.finish(data)?
+    slice
+}
+
+pub fn decode_opt_bake_tri_slice(data: [u8]) -> OptBakeTriSlice fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let slice = read_opt_bake_tri_slice(mut r, data)?
+    r.finish(data)?
+    slice
+}
+
+pub fn encode_bake_tri_slice(s: BakeTriSlice) -> Vec<u8> {
+    let w = Writer.with_header()
+    write_bake_tri_slice(mut w, s)
+    Writer.into_vec(move w)
+}
+
+pub fn encode_opt_bake_tri_slice(o: OptBakeTriSlice) -> Vec<u8> {
+    let w = Writer.with_header()
+    write_opt_bake_tri_slice(mut w, o)
+    Writer.into_vec(move w)
+}
+
+pub fn encode_bake_run(req: BakeRunReq) -> Vec<u8> {
+    let w = Writer.with_header()
+    write_bake_settings(mut w, req.settings)
+    write_bake_tri_slice(mut w, req.low)
+    write_opt_bake_tri_slice(mut w, req.high)
+    write_opt_bake_tri_slice(mut w, req.cage)
+    Writer.into_vec(move w)
+}
+
+pub fn encode_bake_resp(b: ba_bake_gpu.Bake) -> Vec<u8> {
+    let w = Writer.with_header()
+    w.write_str(b.metrics.adapter)
+    w.write_u32(b.metrics.covered)
+    w.write_f64(b.metrics.build_ms)
+    w.write_opt_f64(b.metrics.gpu_ms)
+    w.write_opt_f64(b.metrics.padding_ms)
+    w.write_f64(b.metrics.readback_ms)
+    w.write_u32_vec(b.seeds.view_of())
+    w.write_u32_vec(b.lookup.view_of())
+    w.write_u32_vec(b.data.view_of())
+    Writer.into_vec(move w)
+}
+
+// ---------------------------------------------------------------------------
+// Remesh payloads
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct RemeshMesh {
+    pub positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub materials: Vec<u32>
+    pub uvs: Vec<[[f32; 2]; 3]>
+}
+
+@derive(Copy, Eq, Show)
+pub struct RemeshSettings {
+    pub voxel_size: f32
+    pub mode: u32
+    pub smooth_radius: f32
+    pub transfer_attributes: bool
+    pub budget_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RemeshDecimate {
+    pub target_tris: u64
+    pub preserve_uv_seams: bool
+    pub preserve_boundaries: bool
+    pub preserve_sharp: bool
+}
+
+priv fn read_remesh_mesh(mut r: Reader, data: [u8]) -> RemeshMesh fails { WireError } {
+    let n_pos = r.read_u64(data)?
+    ensure_count(r, data, n_pos, 12u64, "RemeshMesh positions")?
+    let positions = Vec.with_capacity<[f32; 3]>(n_pos)
+    let i: u64 = 0u64
+    while i < n_pos {
+        positions.push(r.read_f32x3(data)?)
+        i += 1u64
+    }
+    let n_tri = r.read_u64(data)?
+    ensure_count(r, data, n_tri, 12u64, "RemeshMesh triangles")?
+    let triangles = Vec.with_capacity<[u32; 3]>(n_tri)
+    i = 0u64
+    while i < n_tri {
+        triangles.push(r.read_u32x3(data)?)
+        i += 1u64
+    }
+    let n_mat = r.read_u64(data)?
+    ensure_count(r, data, n_mat, 4u64, "RemeshMesh materials")?
+    let materials = Vec.with_capacity<u32>(n_mat)
+    i = 0u64
+    while i < n_mat {
+        materials.push(r.read_u32(data)?)
+        i += 1u64
+    }
+    let n_uv = r.read_u64(data)?
+    ensure_count(r, data, n_uv, 24u64, "RemeshMesh uvs")?
+    let uvs = Vec.with_capacity<[[f32; 2]; 3]>(n_uv)
+    i = 0u64
+    while i < n_uv {
+        let a = r.read_f32x2(data)?
+        let b = r.read_f32x2(data)?
+        let c = r.read_f32x2(data)?
+        uvs.push([a, b, c])
+        i += 1u64
+    }
+    RemeshMesh {
+        positions: move positions,
+        triangles: move triangles,
+        materials: move materials,
+        uvs: move uvs,
+    }
+}
+
+priv fn read_remesh_settings(mut r: Reader, data: [u8]) -> RemeshSettings fails { WireError } {
+    let voxel_size = r.read_f32(data)?
+    let mode = r.read_u32(data)?
+    let smooth_radius = r.read_f32(data)?
+    let transfer_attributes = r.read_bool(data)?
+    let budget_bytes = r.read_u64(data)?
+    RemeshSettings {
+        voxel_size: voxel_size,
+        mode: mode,
+        smooth_radius: smooth_radius,
+        transfer_attributes: transfer_attributes,
+        budget_bytes: budget_bytes,
+    }
+}
+
+priv fn read_remesh_decimate(mut r: Reader, data: [u8]) -> RemeshDecimate fails { WireError } {
+    let target_tris = r.read_u64(data)?
+    let preserve_uv_seams = r.read_bool(data)?
+    let preserve_boundaries = r.read_bool(data)?
+    let preserve_sharp = r.read_bool(data)?
+    RemeshDecimate {
+        target_tris: target_tris,
+        preserve_uv_seams: preserve_uv_seams,
+        preserve_boundaries: preserve_boundaries,
+        preserve_sharp: preserve_sharp,
+    }
+}
+
+pub fn decode_remesh_mesh(data: [u8]) -> RemeshMesh fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let mesh = read_remesh_mesh(mut r, data)?
+    r.finish(data)?
+    mesh
+}
+
+pub fn decode_remesh_run(data: [u8]) -> (RemeshMesh, RemeshSettings) fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let mesh = read_remesh_mesh(mut r, data)?
+    let settings = read_remesh_settings(mut r, data)?
+    r.finish(data)?
+    (move mesh, move settings)
+}
+
+pub fn decode_remesh_adaptive(data: [u8]) -> (RemeshMesh, RemeshSettings, f64, bool) fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let mesh = read_remesh_mesh(mut r, data)?
+    let settings = read_remesh_settings(mut r, data)?
+    let adaptivity = r.read_f64(data)?
+    let preserve_sharp = r.read_bool(data)?
+    r.finish(data)?
+    (move mesh, move settings, adaptivity, preserve_sharp)
+}
+
+pub fn decode_remesh_boolean(data: [u8]) -> (RemeshMesh, RemeshMesh, u32, RemeshSettings) fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let a = read_remesh_mesh(mut r, data)?
+    let b = read_remesh_mesh(mut r, data)?
+    let op = r.read_u32(data)?
+    let settings = read_remesh_settings(mut r, data)?
+    r.finish(data)?
+    (move a, move b, op, move settings)
+}
+
+pub fn decode_remesh_decimate(data: [u8]) -> (RemeshMesh, RemeshDecimate, bool) fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let mesh = read_remesh_mesh(mut r, data)?
+    let cfg = read_remesh_decimate(mut r, data)?
+    let exact = r.read_bool(data)?
+    r.finish(data)?
+    (move mesh, cfg, exact)
+}
+
+pub fn decode_remesh_chamfer(data: [u8]) -> (RemeshMesh, RemeshMesh, f32) fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let a = read_remesh_mesh(mut r, data)?
+    let b = read_remesh_mesh(mut r, data)?
+    let pitch = r.read_f32(data)?
+    r.finish(data)?
+    (move a, move b, pitch)
+}
+
+priv fn write_remesh_mesh(mut w: Writer, m: RemeshMesh) {
+    w.write_u64(m.positions.len())
+    let i: u64 = 0u64
+    while i < m.positions.len() {
+        w.write_f32x3(m.positions[i])
+        i += 1u64
+    }
+    w.write_u64(m.triangles.len())
+    i = 0u64
+    while i < m.triangles.len() {
+        w.write_u32x3(m.triangles[i])
+        i += 1u64
+    }
+    w.write_u64(m.materials.len())
+    i = 0u64
+    while i < m.materials.len() {
+        w.write_u32(m.materials[i])
+        i += 1u64
+    }
+    w.write_u64(m.uvs.len())
+    i = 0u64
+    while i < m.uvs.len() {
+        let uv = m.uvs[i]
+        w.write_f32x2(uv[0])
+        w.write_f32x2(uv[1])
+        w.write_f32x2(uv[2])
+        i += 1u64
+    }
+}
+
+pub fn encode_remesh_mesh(m: RemeshMesh) -> Vec<u8> {
+    let w = Writer.with_header()
+    write_remesh_mesh(mut w, m)
+    Writer.into_vec(move w)
+}
+
+pub fn encode_remesh_settings(s: RemeshSettings) -> Vec<u8> {
+    let w = Writer.with_header()
+    w.write_f32(s.voxel_size)
+    w.write_u32(s.mode)
+    w.write_f32(s.smooth_radius)
+    w.write_bool(s.transfer_attributes)
+    w.write_u64(s.budget_bytes)
+    Writer.into_vec(move w)
+}
+
+// ---------------------------------------------------------------------------
+// Rigid payloads
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct RigidPose {
+    pub pos: [f32; 3]
+    pub rot: [f32; 4]
+}
+
+@derive(Eq)
+pub enum RigidShape {
+    Sphere { radius: f32 }
+    Box { half: [f32; 3] }
+    Capsule { radius: f32, half_segment: f32 }
+    Hull { vertices: Vec<[f32; 3]>, faces: Vec<[u32; 3]> }
+    Mesh { vertices: Vec<[f32; 3]>, faces: Vec<[u32; 3]> }
+}
+
+@derive(Eq)
+pub struct RigidBody {
+    pub shape: RigidShape
+    pub pos: [f32; 3]
+    pub rot: [f32; 4]
+    pub vel: [f32; 3]
+    pub ang_vel: [f32; 3]
+    pub mass: f32
+    pub friction: f32
+    pub restitution: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub keys: Vec<RigidPose>
+}
+
+@derive(Copy, Eq, Show)
+pub struct RigidSettings {
+    pub frames: u32
+    pub fps: f32
+    pub gravity: [f32; 3]
+    pub substeps: u32
+    pub iterations: u32
+    pub budget_bytes: u64
+}
+
+priv fn read_rigid_pose(mut r: Reader, data: [u8]) -> RigidPose fails { WireError } {
+    let pos = r.read_f32x3(data)?
+    let rot = r.read_f32x4(data)?
+    RigidPose {
+        pos: pos,
+        rot: rot,
+    }
+}
+
+priv fn read_rigid_shape(mut r: Reader, data: [u8]) -> RigidShape fails { WireError } {
+    let tag = r.read_u32(data)?
+    if tag == 0u32 {
+        let radius = r.read_f32(data)?
+        return RigidShape.Sphere { radius: radius }
+    }
+    if tag == 1u32 {
+        let half = r.read_f32x3(data)?
+        return RigidShape.Box { half: half }
+    }
+    if tag == 2u32 {
+        let radius = r.read_f32(data)?
+        let half_segment = r.read_f32(data)?
+        return RigidShape.Capsule { radius: radius, half_segment: half_segment }
+    }
+    if tag == 3u32 {
+        let vertices = read_f32x3_vec(mut r, data, "RigidShape hull vertices")?
+        let faces = read_u32x3_vec(mut r, data, "RigidShape hull faces")?
+        return RigidShape.Hull { vertices: move vertices, faces: move faces }
+    }
+    if tag == 4u32 {
+        let vertices = read_f32x3_vec(mut r, data, "RigidShape mesh vertices")?
+        let faces = read_u32x3_vec(mut r, data, "RigidShape mesh faces")?
+        return RigidShape.Mesh { vertices: move vertices, faces: move faces }
+    }
+    fail WireError { message: "invalid BGPU RigidShape tag ${tag}" }
+}
+
+priv fn read_rigid_body(mut r: Reader, data: [u8]) -> RigidBody fails { WireError } {
+    let shape = read_rigid_shape(mut r, data)?
+    let pos = r.read_f32x3(data)?
+    let rot = r.read_f32x4(data)?
+    let vel = r.read_f32x3(data)?
+    let ang_vel = r.read_f32x3(data)?
+    let mass = r.read_f32(data)?
+    let friction = r.read_f32(data)?
+    let restitution = r.read_f32(data)?
+    let linear_damping = r.read_f32(data)?
+    let angular_damping = r.read_f32(data)?
+    let n_keys = r.read_u64(data)?
+    ensure_count(r, data, n_keys, 28u64, "RigidBody keys")?
+    let keys = Vec.with_capacity<RigidPose>(n_keys)
+    let i: u64 = 0u64
+    while i < n_keys {
+        keys.push(read_rigid_pose(mut r, data)?)
+        i += 1u64
+    }
+    RigidBody {
+        shape: move shape,
+        pos: pos,
+        rot: rot,
+        vel: vel,
+        ang_vel: ang_vel,
+        mass: mass,
+        friction: friction,
+        restitution: restitution,
+        linear_damping: linear_damping,
+        angular_damping: angular_damping,
+        keys: move keys,
+    }
+}
+
+priv fn read_rigid_settings(mut r: Reader, data: [u8]) -> RigidSettings fails { WireError } {
+    let frames = r.read_u32(data)?
+    let fps = r.read_f32(data)?
+    let gravity = r.read_f32x3(data)?
+    let substeps = r.read_u32(data)?
+    let iterations = r.read_u32(data)?
+    let budget_bytes = r.read_u64(data)?
+    RigidSettings {
+        frames: frames,
+        fps: fps,
+        gravity: gravity,
+        substeps: substeps,
+        iterations: iterations,
+        budget_bytes: budget_bytes,
+    }
+}
+
+pub fn decode_rigid_req(data: [u8]) -> (Vec<RigidBody>, RigidSettings) fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let count = r.read_u64(data)?
+    ensure_count(r, data, count, 88u64, "RigidBody list")?
+    let bodies = Vec.with_capacity<RigidBody>(count)
+    let i: u64 = 0u64
+    while i < count {
+        bodies.push(read_rigid_body(mut r, data)?)
+        i += 1u64
+    }
+    let settings = read_rigid_settings(mut r, data)?
+    r.finish(data)?
+    (move bodies, move settings)
+}
+
+pub fn decode_points(data: [u8]) -> Vec<[f32; 3]> fails { WireError } {
+    let r = Reader.new()
+    r.read_header(data)?
+    let count = r.read_u64(data)?
+    ensure_count(r, data, count, 12u64, "points")?
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(r.read_f32x3(data)?)
+        i += 1u64
+    }
+    r.finish(data)?
+    out
+}
+
+pub fn encode_u64(v: u64) -> Vec<u8> {
+    let w = Writer.with_header()
+    w.write_u64(v)
+    Writer.into_vec(move w)
+}
+
+pub fn encode_f64(v: f64) -> Vec<u8> {
+    let w = Writer.with_header()
+    w.write_f64(v)
+    Writer.into_vec(move w)
+}
+
+pub fn encode_rigid_resp(r: ba_rigid_gpu.SolveResult) -> Vec<u8> {
+    let w = Writer.with_header()
+    w.write_u64(r.frames)
+    w.write_u64(r.bodies)
+    let i: u64 = 0u64
+    while i < r.poses.len() {
+        let p = r.poses[i]
+        w.write_f32x3(p.position)
+        w.write_f32x4(p.rotation)
+        i += 1u64
+    }
+    Writer.into_vec(move w)
+}
+
+pub fn encode_hull(verts: Vec<[f32; 3]>, faces: Vec<[u32; 3]>) -> Vec<u8> {
+    let w = Writer.with_header()
+    w.write_u64(verts.len())
+    let i: u64 = 0u64
+    while i < verts.len() {
+        w.write_f32x3(verts[i])
+        i += 1u64
+    }
+    w.write_u64(faces.len())
+    i = 0u64
+    while i < faces.len() {
+        w.write_u32x3(faces[i])
+        i += 1u64
+    }
+    Writer.into_vec(move w)
+}

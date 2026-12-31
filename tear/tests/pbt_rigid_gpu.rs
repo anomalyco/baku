@@ -18,23 +18,22 @@
 //! - **P-RIGID-GPU-7**: `estimate_bytes` and `solve` reject over-budget settings and
 //!   `solve` accepts a setting with headroom.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
-use ba_fluid_gpu::gpu_context::{GpuContext, gpu_available};
-use ba_rigid_gpu::{Body, Pose, Settings, Shape, estimate_bytes, solve};
+use ba_core::engine_abi::gpu_hook::rigid::{Body, Pose, Settings, Shape, estimate_bytes, solve};
 use glam::{Quat, Vec3};
 use tear_pbt::prelude::*;
 
-fn gpu() -> Option<Arc<GpuContext>> {
-    static GPU: OnceLock<Option<Arc<GpuContext>>> = OnceLock::new();
-    GPU.get_or_init(|| {
-        if gpu_available() {
-            GpuContext::acquire().ok()
-        } else {
-            None
-        }
-    })
-    .clone()
+fn gpu() -> Option<()> {
+    static GPU: OnceLock<bool> = OnceLock::new();
+    let available = *GPU.get_or_init(|| {
+        let available = matches!(
+            ba_core::engine_abi::gpu_hook::probe(),
+            Ok(probe) if probe.available
+        );
+        available || std::env::var("BA_TEAR_GPU").as_deref() == Ok("1")
+    });
+    available.then_some(())
 }
 
 fn finite(pose: &Pose) -> bool {
@@ -56,7 +55,7 @@ fn pose_bits_equal(a: Pose, b: Pose) -> bool {
 
 #[test]
 fn p_rigid_free_fall() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-RIGID-GPU-1] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -93,8 +92,7 @@ fn p_rigid_free_fall() {
                 iterations: 4,
                 ..Settings::default()
             };
-            let out = solve(&gpu.device, &gpu.queue, &bodies, settings)
-                .expect("free-fall solve must succeed");
+            let out = solve(&bodies, settings).expect("free-fall solve must succeed");
             prop_assert_eq!(out.len(), frames as usize);
             prop_assert_eq!(
                 out[0][0],
@@ -149,7 +147,7 @@ const BALL_RADIUS: f32 = 0.12;
 const DROP_FPS: f32 = 60.0;
 const DROP_FRAMES: u32 = 90;
 
-fn drop_run(gpu: &GpuContext, drop: f32, restitution: f32) -> Vec<Vec<Pose>> {
+fn drop_run(drop: f32, restitution: f32) -> Vec<Vec<Pose>> {
     let mut ball = Body::new(
         Shape::Sphere {
             radius: BALL_RADIUS,
@@ -178,12 +176,12 @@ fn drop_run(gpu: &GpuContext, drop: f32, restitution: f32) -> Vec<Vec<Pose>> {
         iterations: 8,
         ..Settings::default()
     };
-    solve(&gpu.device, &gpu.queue, &[ball, floor], settings).expect("drop solve must succeed")
+    solve(&[ball, floor], settings).expect("drop solve must succeed")
 }
 
 #[test]
 fn p_rigid_restitution() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-RIGID-GPU-2] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -192,8 +190,8 @@ fn p_rigid_restitution() {
         |_cx, (drop, restitution)| {
             let drop = drop as f32;
             let e = restitution as f32;
-            let bouncy = drop_run(&gpu, drop, e);
-            let dead = drop_run(&gpu, drop, 0.0);
+            let bouncy = drop_run(drop, e);
+            let dead = drop_run(drop, 0.0);
             prop_assert_eq!(bouncy.len(), DROP_FRAMES as usize);
             prop_assert_eq!(dead.len(), DROP_FRAMES as usize);
             let zs = |run: &[Vec<Pose>]| -> Vec<f32> {
@@ -260,7 +258,7 @@ fn p_rigid_restitution() {
     .check();
 }
 
-fn slide_run(gpu: &GpuContext, mu: f32, vx: f32, frames: u32) -> Vec<Vec<Pose>> {
+fn slide_run(mu: f32, vx: f32, frames: u32) -> Vec<Vec<Pose>> {
     let mut floor = Body::new(
         Shape::Box {
             half: Vec3::new(4.0, 4.0, 0.1),
@@ -300,13 +298,12 @@ fn slide_run(gpu: &GpuContext, mu: f32, vx: f32, frames: u32) -> Vec<Vec<Pose>> 
         iterations: 8,
         ..Settings::default()
     };
-    solve(&gpu.device, &gpu.queue, &[floor, slider, rester], settings)
-        .expect("friction solve must succeed")
+    solve(&[floor, slider, rester], settings).expect("friction solve must succeed")
 }
 
 #[test]
 fn p_rigid_friction_cutoff() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-RIGID-GPU-3] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -319,8 +316,8 @@ fn p_rigid_friction_cutoff() {
         |_cx, (mu, vx)| {
             let mu = mu as f32;
             let vx = vx as f32;
-            let slide = slide_run(&gpu, mu, vx, FRAMES);
-            let free = slide_run(&gpu, 0.0, vx, FRAMES);
+            let slide = slide_run(mu, vx, FRAMES);
+            let free = slide_run(0.0, vx, FRAMES);
             prop_assert_eq!(slide.len(), FRAMES as usize);
             prop_assert_eq!(free.len(), FRAMES as usize);
             prop_assert!(slide.iter().flatten().all(finite));
@@ -412,7 +409,7 @@ fn determinism_bodies(t: f32) -> Vec<Body> {
 
 #[test]
 fn p_rigid_determinism() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-RIGID-GPU-4] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -433,10 +430,8 @@ fn p_rigid_determinism() {
             iterations: 6,
             ..Settings::default()
         };
-        let first = solve(&gpu.device, &gpu.queue, &bodies, settings)
-            .expect("first deterministic solve must succeed");
-        let second = solve(&gpu.device, &gpu.queue, &bodies, settings)
-            .expect("second deterministic solve must succeed");
+        let first = solve(&bodies, settings).expect("first deterministic solve must succeed");
+        let second = solve(&bodies, settings).expect("second deterministic solve must succeed");
         prop_assert_eq!(first.len(), 30);
         prop_assert_eq!(second.len(), 30);
         for (index, _) in bodies.iter().enumerate() {
@@ -477,7 +472,7 @@ fn p_rigid_determinism() {
 
 #[test]
 fn p_rigid_no_tunnel() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-RIGID-GPU-5] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -530,7 +525,7 @@ fn p_rigid_no_tunnel() {
                 iterations: 6,
                 ..Settings::default()
             };
-            let out = solve(&gpu.device, &gpu.queue, &[ball, obstacle], settings)
+            let out = solve(&[ball, obstacle], settings)
                 .expect("no-tunnel solve must succeed");
             prop_assert_eq!(out.len(), 15);
             prop_assert!(out.iter().flatten().all(finite));
@@ -575,7 +570,7 @@ fn p_rigid_no_tunnel() {
 
 #[test]
 fn p_rigid_stacks() {
-    let Some(gpu) = gpu() else {
+    let Some(_gpu) = gpu() else {
         eprintln!("[P-RIGID-GPU-6] no wgpu adapter; skipping the real-GPU property");
         return;
     };
@@ -621,7 +616,7 @@ fn p_rigid_stacks() {
                 iterations,
                 ..Settings::default()
             };
-            let out = solve(&gpu.device, &gpu.queue, &bodies, settings)
+            let out = solve(&bodies, settings)
                 .expect("stack solve must succeed");
             prop_assert_eq!(out.len(), frames as usize);
             prop_assert!(out.iter().flatten().all(finite));
@@ -727,9 +722,9 @@ fn p_rigid_budget_rejection() {
                 "estimate_bytes accepted a budget of {} for an estimated {need} bytes",
                 over.budget_bytes
             );
-            if let Some(gpu) = gpu.as_ref() {
+            if gpu.is_some() {
                 prop_assert!(
-                    solve(&gpu.device, &gpu.queue, &bodies, over).is_err(),
+                    solve(&bodies, over).is_err(),
                     "solve accepted an over-budget setting of {} bytes (estimate {need})",
                     over.budget_bytes
                 );
@@ -737,7 +732,7 @@ fn p_rigid_budget_rejection() {
                     budget_bytes: need.saturating_add(1 << 20),
                     ..settings
                 };
-                let out = match solve(&gpu.device, &gpu.queue, &bodies, roomy) {
+                let out = match solve(&bodies, roomy) {
                     Ok(out) => out,
                     Err(err) => {
                         prop_assert!(false, "solve with budget headroom failed: {err:#}");

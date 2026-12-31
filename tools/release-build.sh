@@ -94,7 +94,7 @@ check_required_lib() {
   label="${rel}.${ext_}"
   path="${root}/${label}"
   case "${rel}" in
-    libba_ffi)        req='^ba_last_error$ ^ba_scene_new$ ^ba_eng_new$ ^ba_eng_install_cp_hook$' ;;
+    libba_ffi)        req='^ba_last_error$ ^ba_scene_new$ ^ba_eng_new$ ^ba_eng_install_cp_hook$ ^ba_eng_install_gpu_hook$' ;;
     edit/libba_media) req='^avcodec_version$ ^avformat_version$ ^avutil_version$' ;;
     *)                req='' ;;
   esac

@@ -72,7 +72,9 @@ fn handle_decimate(
             let requested = ((input_tris as f64 * ratio).round() as usize).max(1);
             // Interior collapses remove triangles in pairs, so a ratio is rounded to the
             // nearest count a closed or border-preserving mesh can reach.
-            if preserve_boundaries || ba_remesh_gpu::check_closed(&input.mesh).is_ok() {
+            if preserve_boundaries
+                || ba_core::engine_abi::gpu_hook::remesh::check_closed(&input.mesh).is_ok()
+            {
                 let remove = input_tris.saturating_sub(requested);
                 input_tris.saturating_sub(remove & !1)
             } else {
@@ -87,13 +89,13 @@ fn handle_decimate(
     // A ratio keeps the last legal mesh when constraints stop the reduction early; an
     // explicit target is exact or an error.
     let simplify = if ratio.is_some() {
-        ba_remesh_gpu::decimate_best_effort
+        ba_core::engine_abi::gpu_hook::remesh::decimate_best_effort
     } else {
-        ba_remesh_gpu::decimate
+        ba_core::engine_abi::gpu_hook::remesh::decimate
     };
     let result = simplify(
         &input.mesh,
-        ba_remesh_gpu::Decimate {
+        ba_core::engine_abi::gpu_hook::remesh::Decimate {
             target_tris: target,
             preserve_uv_seams,
             preserve_boundaries,

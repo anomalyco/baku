@@ -1,0 +1,1172 @@
+namespace ba_bake_gpu
+
+// MikkTSpace tangent-space generation ported from the reference algorithm.
+// Copyright (C) 2011 by Morten S. Mikkelsen. Released under the zlib license
+// (and also available under MIT through the safe reimplementation mirrored
+// here). The original notice: this software is provided as-is, without any
+// express or implied warranty; the origin of this software must not be
+// misrepresented; altered versions must be plainly marked as such and must not
+// be misrepresented as the original software; this notice may not be removed
+// or altered. This pure-Blood port keeps the reference legacy edge sort and
+// vertex weld behavior so triangle tangent spaces match byte for byte.
+
+priv const MIKK_NONE: u64 = 18446744073709551615u64
+priv const MIKK_QS_SEED: u32 = 39871946u32
+priv const MIKK_LINEAR_THRESHOLD: f32 = -1.0f32
+
+@derive(Copy)
+priv struct MikkV3 {
+    priv x: f32
+    priv y: f32
+    priv z: f32
+}
+
+@derive(Copy)
+priv struct MikkRaw {
+    priv s: MikkV3
+    priv t: MikkV3
+    priv s_magnitude: f32
+    priv t_magnitude: f32
+}
+
+@derive(Copy)
+priv struct MikkTS {
+    priv value: MikkRaw
+    priv is_combined: bool
+    priv orientation_preserving: bool
+}
+
+@derive(Copy)
+priv struct MikkSlot {
+    priv has: bool
+    priv value: MikkTS
+}
+
+priv struct MikkTriInfo {
+    priv face_neighbors: [u64; 3]
+    priv assigned_group: [u64; 3]
+    priv tangent: MikkRaw
+    priv original_face_index: u64
+    priv tangent_spaces_offset: u64
+    priv is_degenerate: bool
+    priv group_with_any: bool
+    priv orientation_preserving: bool
+}
+
+priv struct MikkGroup {
+    priv id: u64
+    priv face_indices: Vec<u64>
+    priv vertex_representative: u64
+    priv orientation_preserving: bool
+}
+
+@derive(Copy)
+priv struct MikkEdge {
+    priv i0: u64
+    priv i1: u64
+    priv f: u64
+}
+
+@derive(Copy)
+priv struct MikkEdgeHit {
+    priv n: u64
+    priv i0: u64
+    priv i1: u64
+}
+
+@derive(Copy)
+priv struct MikkTempVertex {
+    priv position: [f32; 3]
+    priv original_index: u64
+    priv bucket: u64
+}
+
+@derive(Copy)
+priv struct MikkRange {
+    priv lo: u64
+    priv hi: u64
+}
+
+@derive(Copy)
+priv struct MikkSortTask {
+    priv start: u64
+    priv end: u64
+    priv seed: u32
+}
+
+priv fn mikk_v3_zero() -> MikkV3 {
+    MikkV3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+}
+
+priv fn mikk_v3_from_arr(v: [f32; 3]) -> MikkV3 {
+    MikkV3 { x: v[0], y: v[1], z: v[2] }
+}
+
+priv fn mikk_v3_add(a: MikkV3, b: MikkV3) -> MikkV3 {
+    MikkV3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+priv fn mikk_v3_sub(a: MikkV3, b: MikkV3) -> MikkV3 {
+    MikkV3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn mikk_v3_scale(v: MikkV3, s: f32) -> MikkV3 {
+    MikkV3 { x: s * v.x, y: s * v.y, z: s * v.z }
+}
+
+priv fn mikk_v3_dot(a: MikkV3, b: MikkV3) -> f32 {
+    (a.x * b.x + a.y * b.y) + a.z * b.z
+}
+
+priv fn mikk_v3_length_squared(v: MikkV3) -> f32 {
+    mikk_v3_dot(v, v)
+}
+
+priv fn mikk_v3_length(v: MikkV3) -> f32 {
+    std.f32.sqrt(mikk_v3_length_squared(v))
+}
+
+priv fn mikk_not_zero(x: f32) -> bool {
+    std.f32.abs(x) > std.f32.MIN_POSITIVE
+}
+
+priv fn mikk_v3_normalized_or_zero(v: MikkV3) -> MikkV3 {
+    if mikk_not_zero(v.x) || mikk_not_zero(v.y) || mikk_not_zero(v.z) {
+        let length = mikk_v3_length(v)
+        let inv = if length == 0.0f32 { std.f32.INFINITY } else { 1.0f32 / length }
+        MikkV3 { x: inv * v.x, y: inv * v.y, z: inv * v.z }
+    } else {
+        v
+    }
+}
+
+priv fn mikk_v3_eq(a: MikkV3, b: MikkV3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+priv fn mikk_raw_zero() -> MikkRaw {
+    MikkRaw {
+        s: mikk_v3_zero(),
+        t: mikk_v3_zero(),
+        s_magnitude: 0.0f32,
+        t_magnitude: 0.0f32,
+    }
+}
+
+priv fn mikk_raw_eq(a: MikkRaw, b: MikkRaw) -> bool {
+    mikk_v3_eq(a.s, b.s)
+        && mikk_v3_eq(a.t, b.t)
+        && a.s_magnitude == b.s_magnitude
+        && a.t_magnitude == b.t_magnitude
+}
+
+priv fn mikk_raw_combine(a: MikkRaw, b: MikkRaw) -> MikkRaw {
+    if mikk_raw_eq(a, b) {
+        a
+    } else {
+        MikkRaw {
+            s_magnitude: 0.5f32 * (a.s_magnitude + b.s_magnitude),
+            t_magnitude: 0.5f32 * (a.t_magnitude + b.t_magnitude),
+            s: mikk_v3_normalized_or_zero(mikk_v3_add(a.s, b.s)),
+            t: mikk_v3_normalized_or_zero(mikk_v3_add(a.t, b.t)),
+        }
+    }
+}
+
+priv fn mikk_empty_ts() -> MikkTS {
+    MikkTS {
+        value: mikk_raw_zero(),
+        is_combined: false,
+        orientation_preserving: false,
+    }
+}
+
+priv fn mikk_empty_slot() -> MikkSlot {
+    MikkSlot { has: false, value: mikk_empty_ts() }
+}
+
+priv fn mikk_pos_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn mikk_uv_eq(a: [f32; 2], b: [f32; 2]) -> bool {
+    a[0] == b[0] && a[1] == b[1]
+}
+
+priv fn mikk_fv_face(fv: u64) -> u64 {
+    fv / 4u64
+}
+
+priv fn mikk_fv_vertex(fv: u64) -> u64 {
+    fv % 4u64
+}
+
+priv fn mikk_fv_pos(mesh: [Triangle], fv: u64) -> [f32; 3] {
+    let face = mikk_fv_face(fv)
+    let vertex = mikk_fv_vertex(fv)
+    mesh[face].corners[vertex].position
+}
+
+priv fn mikk_fv_normal(mesh: [Triangle], fv: u64) -> [f32; 3] {
+    let face = mikk_fv_face(fv)
+    let vertex = mikk_fv_vertex(fv)
+    mesh[face].corners[vertex].normal
+}
+
+priv fn mikk_fv_uv(mesh: [Triangle], fv: u64) -> [f32; 2] {
+    let face = mikk_fv_face(fv)
+    let vertex = mikk_fv_vertex(fv)
+    mesh[face].corners[vertex].uv
+}
+
+priv fn mikk_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn mikk_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn mikk_min_f32(a: f32, b: f32) -> f32 {
+    std.f32.min(a, b)
+}
+
+priv fn mikk_max_f32(a: f32, b: f32) -> f32 {
+    std.f32.max(a, b)
+}
+
+priv fn mikk_widest_axis(d: [f32; 3]) -> u64 {
+    if d[1] > d[0] && d[1] > d[2] {
+        1u64
+    } else if d[2] > d[0] {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+priv fn mikk_edge_key(e: MikkEdge, by_f: bool) -> u64 {
+    if by_f { e.f } else { e.i0 }
+}
+
+priv fn mikk_edge_le(a: MikkEdge, b: MikkEdge) -> bool {
+    if a.i0 < b.i0 {
+        true
+    } else if a.i0 > b.i0 {
+        false
+    } else if a.i1 < b.i1 {
+        true
+    } else if a.i1 > b.i1 {
+        false
+    } else {
+        a.f <= b.f
+    }
+}
+
+priv fn mikk_qs_edges_range(
+    mut edges: Vec<MikkEdge>,
+    start: u64,
+    end: u64,
+    by_f: bool,
+    seed: u32,
+) {
+    let stack = Vec.new<MikkSortTask>()
+    stack.push(MikkSortTask { start: start, end: end, seed: seed })
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let task = stack[top]
+        stack.truncate(top)
+        let len = task.end - task.start
+        if len <= 1u64 {
+            continue
+        }
+        if len == 2u64 {
+            if mikk_edge_key(edges[task.start + 1u64], by_f)
+                < mikk_edge_key(edges[task.start], by_f) {
+                edges.swap(task.start, task.start + 1u64)
+            }
+            continue
+        }
+        let t = task.seed & 31u32
+        let t_rot = std.u32.rotate_left(task.seed, t)
+        let seed2 = std.u32.wrapping_add(std.u32.wrapping_add(task.seed, t_rot), 3u32)
+        let pivot_index = task.start + (seed2 % len.to_u32()).to_u64()
+        let pivot = mikk_edge_key(edges[pivot_index], by_f)
+        let a = task.start
+        let b = task.end - 1u64
+        while a <= b {
+            let left = a
+            let found_a = false
+            while left < task.end {
+                if mikk_edge_key(edges[left], by_f) >= pivot {
+                    a = left
+                    found_a = true
+                    break
+                }
+                left += 1u64
+            }
+            if !found_a {
+                a = task.end
+            }
+            let right = b
+            let found_b = false
+            let scanning = true
+            while scanning {
+                if mikk_edge_key(edges[right], by_f) <= pivot {
+                    b = right
+                    found_b = true
+                    scanning = false
+                } else if right == task.start {
+                    scanning = false
+                } else {
+                    right -= 1u64
+                }
+            }
+            if !found_b {
+                b = task.start
+            }
+            if a <= b {
+                edges.swap(a, b)
+                a = a + 1u64
+                if b > task.start {
+                    b -= 1u64
+                }
+            } else {
+                break
+            }
+        }
+        let lesser_end = b + 1u64
+        if lesser_end > task.start && lesser_end - task.start >= 2u64 {
+            stack.push(MikkSortTask { start: task.start, end: lesser_end, seed: seed2 })
+        }
+        if task.end > a && task.end - a >= 2u64 {
+            stack.push(MikkSortTask { start: a, end: task.end, seed: seed2 })
+        }
+    }
+}
+
+priv fn mikk_sort_edges_lex(mut edges: Vec<MikkEdge>, start: u64, end: u64) {
+    let len = end - start
+    if len <= 1u64 {
+        return
+    }
+    let work = Vec.with_capacity<MikkEdge>(len)
+    let fill = 0u64
+    while fill < len {
+        let e: MikkEdge = edges[start + fill]
+        work.push(e)
+        fill += 1u64
+    }
+    let width = 1u64
+    while width < len {
+        let step = width + width
+        let left = 0u64
+        while left < len {
+            let mid = if left + width < len { left + width } else { len }
+            let right = if left + step < len { left + step } else { len }
+            let i = left
+            let j = mid
+            let t = left
+            while i < mid && j < right {
+                if mikk_edge_le(edges[start + i], edges[start + j]) {
+                    work[t] = edges[start + i]
+                    i += 1u64
+                } else {
+                    work[t] = edges[start + j]
+                    j += 1u64
+                }
+                t += 1u64
+            }
+            while i < mid {
+                work[t] = edges[start + i]
+                i += 1u64
+                t += 1u64
+            }
+            while j < right {
+                work[t] = edges[start + j]
+                j += 1u64
+                t += 1u64
+            }
+            let q = left
+            while q < right {
+                edges[start + q] = work[q]
+                q += 1u64
+            }
+            left += step
+        }
+        width = width * 2u64
+    }
+}
+
+priv fn mikk_quick_sort_edges(mut edges: Vec<MikkEdge>) {
+    let n = edges.len()
+    if n == 0u64 {
+        return
+    }
+    mikk_qs_edges_range(mut edges, 0u64, n, false, MIKK_QS_SEED)
+    let last_i0 = edges[n - 1u64].i0
+    let last_len = 1u64
+    let k = n - 1u64
+    let scanning = true
+    while scanning && k > 0u64 {
+        k -= 1u64
+        if edges[k].i0 == last_i0 {
+            last_len += 1u64
+        } else {
+            scanning = false
+        }
+    }
+    let good_end = n - last_len
+    mikk_sort_edges_lex(mut edges, 0u64, good_end)
+    let bad_ranges = Vec.new<MikkRange>()
+    let pos = good_end
+    while pos < n {
+        let range_start = pos
+        let i1 = edges[pos].i1
+        pos += 1u64
+        while pos < n && edges[pos].i1 == i1 {
+            pos += 1u64
+        }
+        bad_ranges.push(MikkRange { lo: range_start, hi: pos })
+    }
+    let rem = bad_ranges.len()
+    if rem > 1u64 {
+        let r_idx = rem - 1u64
+        while r_idx > 0u64 {
+            r_idx -= 1u64
+            let r: MikkRange = bad_ranges[r_idx]
+            mikk_qs_edges_range(mut edges, r.lo, r.hi, true, MIKK_QS_SEED)
+        }
+    }
+}
+
+priv fn mikk_merge_verts_fast(
+    mesh: [Triangle],
+    mut tvl: Vec<u64>,
+    mut buffer: Vec<MikkTempVertex>,
+    lo: u64,
+    hi: u64,
+) {
+    let stack = Vec.new<MikkRange>()
+    stack.push(MikkRange { lo: lo, hi: hi })
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let range: MikkRange = stack[top]
+        stack.truncate(top)
+        let rlo = range.lo
+        let rhi = range.hi
+        if rhi - rlo < 2u64 {
+            continue
+        }
+        let p_first = buffer[rlo].position
+        let min = p_first
+        let max = p_first
+        let idx = rlo + 1u64
+        while idx < rhi {
+            let p = buffer[idx].position
+            min[0] = mikk_min_f32(min[0], p[0])
+            min[1] = mikk_min_f32(min[1], p[1])
+            min[2] = mikk_min_f32(min[2], p[2])
+            max[0] = mikk_max_f32(max[0], p[0])
+            max[1] = mikk_max_f32(max[1], p[1])
+            max[2] = mikk_max_f32(max[2], p[2])
+            idx += 1u64
+        }
+        let d: [f32; 3] = [
+            max[0] - min[0],
+            max[1] - min[1],
+            max[2] - min[2],
+        ]
+        let c = mikk_widest_axis(d)
+        let sep = 0.5f32 * (max[c] + min[c])
+        if !std.f32.is_finite(sep) {
+            continue
+        }
+        if !(min[c] < sep && sep < max[c]) {
+            let l = rlo
+            while l < rhi {
+                let i = buffer[l].original_index
+                let vi = tvl[i]
+                let apos = buffer[l].position
+                let anorm = mikk_fv_normal(mesh, vi)
+                let auv = mikk_fv_uv(mesh, vi)
+                let found = false
+                let rep = 0u64
+                let m = rlo
+                while m < l {
+                    let j = buffer[m].original_index
+                    let vj = tvl[j]
+                    let bpos = buffer[m].position
+                    if mikk_pos_eq(apos, bpos) {
+                        let bnorm = mikk_fv_normal(mesh, vj)
+                        if mikk_pos_eq(anorm, bnorm) {
+                            let buv = mikk_fv_uv(mesh, vj)
+                            if mikk_uv_eq(auv, buv) {
+                                rep = vj
+                                found = true
+                                break
+                            }
+                        }
+                    }
+                    m += 1u64
+                }
+                if found {
+                    tvl[i] = rep
+                }
+                l += 1u64
+            }
+            continue
+        }
+        let us = rlo
+        let ue = rhi
+        while ue > us && ue - us >= 2u64 {
+            let a_idx = us
+            let a_found = false
+            let ii = us
+            while ii < ue {
+                if buffer[ii].position[c] >= sep {
+                    a_idx = ii
+                    a_found = true
+                    break
+                }
+                ii += 1u64
+            }
+            if a_found {
+                let b_idx = a_idx + 1u64
+                let b_found = false
+                let jj = ue
+                while jj > a_idx + 1u64 {
+                    jj -= 1u64
+                    if buffer[jj].position[c] < sep {
+                        b_idx = jj
+                        b_found = true
+                        break
+                    }
+                }
+                if b_found {
+                    buffer.swap(a_idx, b_idx)
+                    us = a_idx + 1u64
+                    ue = b_idx
+                } else {
+                    us = a_idx
+                    ue = a_idx + 1u64
+                }
+            } else {
+                us = ue
+            }
+        }
+        let partition = if ue > us && buffer[us].position[c] < sep { us + 1u64 } else { us }
+        if partition > rlo && partition - rlo >= 2u64 {
+            stack.push(MikkRange { lo: rlo, hi: partition })
+        }
+        if rhi > partition && rhi - partition >= 2u64 {
+            stack.push(MikkRange { lo: partition, hi: rhi })
+        }
+    }
+}
+
+priv fn mikk_weld_vertices(mesh: [Triangle], mut tvl: Vec<u64>) {
+    let count = tvl.len()
+    if count == 0u64 {
+        return
+    }
+    let first_pos = mikk_fv_pos(mesh, tvl[0])
+    let min = first_pos
+    let max = first_pos
+    let idx = 1u64
+    while idx < count {
+        let p = mikk_fv_pos(mesh, tvl[idx])
+        min[0] = mikk_min_f32(min[0], p[0])
+        min[1] = mikk_min_f32(min[1], p[1])
+        min[2] = mikk_min_f32(min[2], p[2])
+        max[0] = mikk_max_f32(max[0], p[0])
+        max[1] = mikk_max_f32(max[1], p[1])
+        max[2] = mikk_max_f32(max[2], p[2])
+        idx += 1u64
+    }
+    let d: [f32; 3] = [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
+    let c_max = mikk_widest_axis(d)
+    let temporary = Vec.with_capacity<MikkTempVertex>(count)
+    let i = 0u64
+    while i < count {
+        let p = mikk_fv_pos(mesh, tvl[i])
+        let span = d[c_max]
+        let t = if span == 0.0f32 {
+            std.f32.NAN
+        } else {
+            (p[c_max] - min[c_max]) / span
+        }
+        let tc = if t < 0.0f32 {
+            0.0f32
+        } else if t > 1.0f32 {
+            1.0f32
+        } else {
+            t
+        }
+        let g16 = std.f32.to_u16(2048.0f32 * tc)
+        let bucket = if g16 > 2047u16 { 2047u16 } else { g16 }
+        temporary.push(MikkTempVertex {
+            position: p,
+            original_index: i,
+            bucket: bucket.to_u64(),
+        })
+        i += 1u64
+    }
+    let counts: [u64; 2048] = [0u64; 2048]
+    let ci = 0u64
+    while ci < count {
+        let b = temporary[ci].bucket
+        counts[b] = counts[b] + 1u64
+        ci += 1u64
+    }
+    let next_pos: [u64; 2048] = [0u64; 2048]
+    let acc = 0u64
+    let bi = 0u64
+    while bi < 2048u64 {
+        next_pos[bi] = acc
+        acc += counts[bi]
+        bi += 1u64
+    }
+    let sorted = Vec.with_capacity<MikkTempVertex>(count)
+    let zi = 0u64
+    while zi < count {
+        let tv: MikkTempVertex = temporary[zi]
+        sorted.push(tv)
+        zi += 1u64
+    }
+    let oi = 0u64
+    while oi < count {
+        let tv: MikkTempVertex = temporary[oi]
+        let b = tv.bucket
+        let at = next_pos[b]
+        sorted[at] = tv
+        next_pos[b] = at + 1u64
+        oi += 1u64
+    }
+    let start = 0u64
+    while start < count {
+        let bucket = sorted[start].bucket
+        let end = start + 1u64
+        while end < count && sorted[end].bucket == bucket {
+            end += 1u64
+        }
+        mikk_merge_verts_fast(mesh, mut tvl, mut sorted, start, end)
+        start = end
+    }
+}
+
+priv fn mikk_get_edge(tvl: Vec<u64>, f: u64, i0: u64, i1: u64) -> MikkEdgeHit {
+    let base = f * 3u64
+    let want0 = mikk_min_u64(i0, i1)
+    let want1 = mikk_max_u64(i0, i1)
+    let k = 0u64
+    while k < 3u64 {
+        let next = if k == 2u64 { 0u64 } else { k + 1u64 }
+        let va = tvl[base + k]
+        let vb = tvl[base + next]
+        let lo = mikk_min_u64(va, vb)
+        let hi = mikk_max_u64(va, vb)
+        if lo == want0 && hi == want1 {
+            return MikkEdgeHit { n: k, i0: va, i1: vb }
+        }
+        k += 1u64
+    }
+    MikkEdgeHit { n: 0u64, i0: 0u64, i1: 0u64 }
+}
+
+priv fn mikk_build_neighbors(mut infos: Vec<MikkTriInfo>, tvl: Vec<u64>) {
+    let good_len = infos.len()
+    let edges = Vec.with_capacity<MikkEdge>(good_len * 3u64)
+    let f = 0u64
+    while f < good_len {
+        let base = f * 3u64
+        let v0 = tvl[base]
+        let v1 = tvl[base + 1u64]
+        let v2 = tvl[base + 2u64]
+        edges.push(MikkEdge { i0: mikk_min_u64(v0, v1), i1: mikk_max_u64(v0, v1), f: f })
+        edges.push(MikkEdge { i0: mikk_min_u64(v1, v2), i1: mikk_max_u64(v1, v2), f: f })
+        edges.push(MikkEdge { i0: mikk_min_u64(v2, v0), i1: mikk_max_u64(v2, v0), f: f })
+        f += 1u64
+    }
+    mikk_quick_sort_edges(mut edges)
+    let i = 0u64
+    while i < edges.len() {
+        let a: MikkEdge = edges[i]
+        let hit_a = mikk_get_edge(tvl, a.f, a.i0, a.i1)
+        let n_a = hit_a.n
+        if infos[a.f].face_neighbors[n_a] == MIKK_NONE {
+            let j = i + 1u64
+            while j < edges.len() {
+                let b: MikkEdge = edges[j]
+                if b.i0 != a.i0 || b.i1 != a.i1 {
+                    break
+                }
+                let hit_b = mikk_get_edge(tvl, b.f, b.i0, b.i1)
+                if hit_a.i0 == hit_b.i1
+                    && hit_a.i1 == hit_b.i0
+                    && infos[b.f].face_neighbors[hit_b.n] == MIKK_NONE {
+                    infos[a.f].face_neighbors[n_a] = b.f
+                    infos[b.f].face_neighbors[hit_b.n] = a.f
+                    break
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn mikk_assign_group(
+    mut infos: Vec<MikkTriInfo>,
+    mut face_indices: Vec<u64>,
+    g_id: u64,
+    g_rep: u64,
+    g_op: bool,
+    tvl: Vec<u64>,
+    start_tri: u64,
+) {
+    let stack = Vec.new<u64>()
+    stack.push(start_tri)
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let tri = stack[top]
+        stack.truncate(top)
+        let base = tri * 3u64
+        let pos = 0u64
+        let pos_found = false
+        let k = 0u64
+        while k < 3u64 {
+            if tvl[base + k] == g_rep {
+                pos = k
+                pos_found = true
+                break
+            }
+            k += 1u64
+        }
+        if pos_found {
+            let assigned = infos[tri].assigned_group[pos]
+            if assigned == MIKK_NONE {
+                if infos[tri].group_with_any
+                    && infos[tri].assigned_group[0] == MIKK_NONE
+                    && infos[tri].assigned_group[1] == MIKK_NONE
+                    && infos[tri].assigned_group[2] == MIKK_NONE {
+                    infos[tri].orientation_preserving = false
+                    if g_op {
+                        infos[tri].orientation_preserving = true
+                    }
+                }
+                if infos[tri].orientation_preserving == g_op {
+                    face_indices.push(tri)
+                    infos[tri].assigned_group[pos] = g_id
+                    let edge0 = (pos + 2u64) % 3u64
+                    let e0 = infos[tri].face_neighbors[edge0]
+                    let e1 = infos[tri].face_neighbors[pos]
+                    if e1 != MIKK_NONE {
+                        stack.push(e1)
+                    }
+                    if e0 != MIKK_NONE {
+                        stack.push(e0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn mikk_build_groups(mut infos: Vec<MikkTriInfo>, tvl: Vec<u64>) -> Vec<MikkGroup> {
+    let groups = Vec.new<MikkGroup>()
+    let next_id = 0u64
+    let f = 0u64
+    while f < infos.len() {
+        let i = 0u64
+        while i < 3u64 {
+            if !infos[f].group_with_any && infos[f].assigned_group[i] == MIKK_NONE {
+                let g_op = infos[f].orientation_preserving
+                let g_id = next_id
+                next_id += 1u64
+                let g_rep = tvl[f * 3u64 + i]
+                infos[f].assigned_group[i] = g_id
+                let edge0 = (i + 2u64) % 3u64
+                let n0 = infos[f].face_neighbors[edge0]
+                let n1 = infos[f].face_neighbors[i]
+                let face_indices = Vec.new<u64>()
+                face_indices.push(f)
+                if n0 != MIKK_NONE {
+                    mikk_assign_group(mut infos, mut face_indices, g_id, g_rep, g_op, tvl, n0)
+                }
+                if n1 != MIKK_NONE {
+                    mikk_assign_group(mut infos, mut face_indices, g_id, g_rep, g_op, tvl, n1)
+                }
+                let group = MikkGroup {
+                    id: g_id,
+                    face_indices: move face_indices,
+                    vertex_representative: g_rep,
+                    orientation_preserving: g_op,
+                }
+                groups.push(move group)
+            }
+            i += 1u64
+        }
+        f += 1u64
+    }
+    groups
+}
+
+priv fn mikk_evaluate_tangent_space(
+    face_indices: Vec<u64>,
+    tvl: Vec<u64>,
+    infos: Vec<MikkTriInfo>,
+    mesh: [Triangle],
+    vertex_representative: u64,
+) -> MikkRaw {
+    let res = mikk_raw_zero()
+    let angle_sum = 0.0f32
+    let idx = 0u64
+    while idx < face_indices.len() {
+        let f = face_indices[idx]
+        if !infos[f].group_with_any {
+            let base = f * 3u64
+            let pos = 0u64
+            let k = 0u64
+            while k < 3u64 {
+                if tvl[base + k] == vertex_representative {
+                    pos = k
+                    break
+                }
+                k += 1u64
+            }
+            let vid = tvl[base + pos]
+            let n = mikk_v3_from_arr(mikk_fv_normal(mesh, vid))
+            let p0 = mikk_v3_from_arr(mikk_fv_pos(mesh, tvl[base + ((pos + 1u64) % 3u64)]))
+            let p1 = mikk_v3_from_arr(mikk_fv_pos(mesh, tvl[base + pos]))
+            let p2 = mikk_v3_from_arr(mikk_fv_pos(mesh, tvl[base + ((pos + 2u64) % 3u64)]))
+            let e0 = mikk_v3_sub(p0, p1)
+            let e1 = mikk_v3_sub(p2, p1)
+            let v0 = mikk_v3_normalized_or_zero(
+                mikk_v3_sub(e0, mikk_v3_scale(n, mikk_v3_dot(n, e0))),
+            )
+            let v1 = mikk_v3_normalized_or_zero(
+                mikk_v3_sub(e1, mikk_v3_scale(n, mikk_v3_dot(n, e1))),
+            )
+            let raw_cos = mikk_v3_dot(v0, v1)
+            let cos = if raw_cos < -1.0f32 {
+                -1.0f32
+            } else if raw_cos > 1.0f32 {
+                1.0f32
+            } else {
+                raw_cos
+            }
+            let angle = std.f64.acos(cos.to_f64()).to_f32()
+            let ts = mikk_v3_normalized_or_zero(
+                mikk_v3_sub(
+                    infos[f].tangent.s,
+                    mikk_v3_scale(n, mikk_v3_dot(n, infos[f].tangent.s)),
+                ),
+            )
+            let tt = mikk_v3_normalized_or_zero(
+                mikk_v3_sub(
+                    infos[f].tangent.t,
+                    mikk_v3_scale(n, mikk_v3_dot(n, infos[f].tangent.t)),
+                ),
+            )
+            res.s = mikk_v3_add(res.s, mikk_v3_scale(ts, angle))
+            res.t = mikk_v3_add(res.t, mikk_v3_scale(tt, angle))
+            res.s_magnitude = res.s_magnitude + angle * infos[f].tangent.s_magnitude
+            res.t_magnitude = res.t_magnitude + angle * infos[f].tangent.t_magnitude
+            angle_sum += angle
+        }
+        idx += 1u64
+    }
+    res.s = mikk_v3_normalized_or_zero(res.s)
+    res.t = mikk_v3_normalized_or_zero(res.t)
+    if angle_sum > 0.0f32 {
+        res.s_magnitude = res.s_magnitude / angle_sum
+        res.t_magnitude = res.t_magnitude / angle_sum
+    }
+    res
+}
+
+priv fn mikk_generate_tangent_spaces(
+    mut infos: Vec<MikkTriInfo>,
+    degenerate: Vec<MikkTriInfo>,
+    tvl: Vec<u64>,
+    mesh: [Triangle],
+) -> Vec<MikkSlot> {
+    let good_len = infos.len()
+    let deg_len = degenerate.len()
+    let total = mesh.len() * 3u64
+    mikk_build_neighbors(mut infos, tvl)
+    let groups = mikk_build_groups(mut infos, tvl)
+    let tangent_spaces = Vec.with_capacity<MikkSlot>(total)
+    let init = 0u64
+    while init < total {
+        tangent_spaces.push(mikk_empty_slot())
+        init += 1u64
+    }
+    let sub_group_tangent_spaces = Vec.new<MikkRaw>()
+    let unified_sub_groups = Vec.new<Vec<u64>>()
+    let g = 0u64
+    while g < groups.len() {
+        let gid = groups[g].id
+        let g_op = groups[g].orientation_preserving
+        let g_rep = groups[g].vertex_representative
+        let fi = 0u64
+        while fi < groups[g].face_indices.len() {
+            let f = groups[g].face_indices[fi]
+            let pos = 0u64
+            let k = 0u64
+            while k < 3u64 {
+                if infos[f].assigned_group[k] == gid {
+                    pos = k
+                    break
+                }
+                k += 1u64
+            }
+            let vid = tvl[f * 3u64 + pos]
+            let n = mikk_v3_from_arr(mikk_fv_normal(mesh, vid))
+            let s_a = mikk_v3_normalized_or_zero(
+                mikk_v3_sub(
+                    infos[f].tangent.s,
+                    mikk_v3_scale(n, mikk_v3_dot(n, infos[f].tangent.s)),
+                ),
+            )
+            let t_a = mikk_v3_normalized_or_zero(
+                mikk_v3_sub(
+                    infos[f].tangent.t,
+                    mikk_v3_scale(n, mikk_v3_dot(n, infos[f].tangent.t)),
+                ),
+            )
+            let tmp_group = Vec.new<u64>()
+            let fj = 0u64
+            while fj < groups[g].face_indices.len() {
+                let t_idx = groups[g].face_indices[fj]
+                let s_b = mikk_v3_normalized_or_zero(
+                    mikk_v3_sub(
+                        infos[t_idx].tangent.s,
+                        mikk_v3_scale(n, mikk_v3_dot(n, infos[t_idx].tangent.s)),
+                    ),
+                )
+                let t_b = mikk_v3_normalized_or_zero(
+                    mikk_v3_sub(
+                        infos[t_idx].tangent.t,
+                        mikk_v3_scale(n, mikk_v3_dot(n, infos[t_idx].tangent.t)),
+                    ),
+                )
+                let s_cos = mikk_v3_dot(s_a, s_b)
+                let t_cos = mikk_v3_dot(t_a, t_b)
+                let meets_threshold = s_cos > MIKK_LINEAR_THRESHOLD
+                    && t_cos > MIKK_LINEAR_THRESHOLD
+                let any = infos[f].group_with_any || infos[t_idx].group_with_any
+                let same_original_face = infos[f].original_face_index == infos[t_idx].original_face_index
+                if any || same_original_face || meets_threshold {
+                    tmp_group.push(t_idx)
+                }
+                fj += 1u64
+            }
+            tmp_group.sort_unstable()
+            let found_idx = MIKK_NONE
+            let ug = 0u64
+            while ug < unified_sub_groups.len() {
+                let matches = unified_sub_groups[ug].len() == tmp_group.len()
+                if matches {
+                    let uj = 0u64
+                    while uj < tmp_group.len() {
+                        if unified_sub_groups[ug][uj] != tmp_group[uj] {
+                            matches = false
+                            break
+                        }
+                        uj += 1u64
+                    }
+                }
+                if matches {
+                    found_idx = ug
+                    break
+                }
+                ug += 1u64
+            }
+            let value: MikkRaw = if found_idx != MIKK_NONE {
+                sub_group_tangent_spaces[found_idx]
+            } else {
+                let new_value = mikk_evaluate_tangent_space(
+                    tmp_group,
+                    tvl,
+                    infos,
+                    mesh,
+                    g_rep,
+                )
+                sub_group_tangent_spaces.push(new_value)
+                unified_sub_groups.push(move tmp_group)
+                new_value
+            }
+            let out_idx = infos[f].tangent_spaces_offset + pos
+            let existing = tangent_spaces[out_idx]
+            if existing.has {
+                let combined = MikkTS {
+                    value: mikk_raw_combine(existing.value.value, value),
+                    is_combined: true,
+                    orientation_preserving: g_op,
+                }
+                tangent_spaces[out_idx] = MikkSlot { has: true, value: combined }
+            } else {
+                let made = MikkTS {
+                    value: value,
+                    is_combined: false,
+                    orientation_preserving: g_op,
+                }
+                tangent_spaces[out_idx] = MikkSlot { has: true, value: made }
+            }
+            fi += 1u64
+        }
+        sub_group_tangent_spaces.clear()
+        unified_sub_groups.clear()
+        g += 1u64
+    }
+    let di = 0u64
+    while di < deg_len {
+        let chunk_base = (good_len + di) * 3u64
+        let i = 0u64
+        while i < 3u64 {
+            let av = tvl[chunk_base + i]
+            let found = false
+            let src_idx = 0u64
+            let b = 0u64
+            while b < good_len && !found {
+                let b_base = b * 3u64
+                let j = 0u64
+                while j < 3u64 {
+                    if tvl[b_base + j] == av {
+                        src_idx = infos[b].tangent_spaces_offset + j
+                        found = true
+                        break
+                    }
+                    j += 1u64
+                }
+                b += 1u64
+            }
+            if found {
+                let dst = degenerate[di].tangent_spaces_offset + i
+                tangent_spaces[dst] = tangent_spaces[src_idx]
+            }
+            i += 1u64
+        }
+        di += 1u64
+    }
+    tangent_spaces
+}
+
+priv fn mikk_make_tri_info(mesh: [Triangle], f: u64) -> MikkTriInfo {
+    let info = MikkTriInfo {
+        face_neighbors: [MIKK_NONE; 3],
+        assigned_group: [MIKK_NONE; 3],
+        tangent: mikk_raw_zero(),
+        original_face_index: f,
+        tangent_spaces_offset: f * 3u64,
+        is_degenerate: false,
+        group_with_any: false,
+        orientation_preserving: false,
+    }
+    let p0 = mesh[f].corners[0].position
+    let p1 = mesh[f].corners[1].position
+    let p2 = mesh[f].corners[2].position
+    if mikk_pos_eq(p0, p1) || mikk_pos_eq(p1, p2) || mikk_pos_eq(p2, p0) {
+        info.is_degenerate = true
+        return info
+    }
+    let tx0 = mesh[f].corners[0].uv
+    let tx1 = mesh[f].corners[1].uv
+    let tx2 = mesh[f].corners[2].uv
+    let dt00 = tx1[0] - tx0[0]
+    let dt01 = tx1[1] - tx0[1]
+    let dt10 = tx2[0] - tx0[0]
+    let dt11 = tx2[1] - tx0[1]
+    let v0 = mikk_v3_from_arr(p0)
+    let v1 = mikk_v3_from_arr(p1)
+    let v2 = mikk_v3_from_arr(p2)
+    let dv0 = mikk_v3_sub(v1, v0)
+    let dv1 = mikk_v3_sub(v2, v0)
+    let signed_area_double = dt00 * dt11 - dt01 * dt10
+    let area_double = std.f32.abs(signed_area_double)
+    let s = mikk_v3_sub(mikk_v3_scale(dv0, dt11), mikk_v3_scale(dv1, dt01))
+    let t = mikk_v3_add(mikk_v3_scale(dv0, -dt10), mikk_v3_scale(dv1, dt00))
+    info.group_with_any = true
+    if signed_area_double > 0.0f32 {
+        info.orientation_preserving = true
+    }
+    if mikk_not_zero(area_double) {
+        let sign = if info.orientation_preserving { 1.0f32 } else { -1.0f32 }
+        let s_norm = mikk_v3_normalized_or_zero(s)
+        let t_norm = mikk_v3_normalized_or_zero(t)
+        info.tangent = MikkRaw {
+            s: mikk_v3_scale(s_norm, sign),
+            t: mikk_v3_scale(t_norm, sign),
+            s_magnitude: mikk_v3_length(s) / area_double,
+            t_magnitude: mikk_v3_length(t) / area_double,
+        }
+        if mikk_not_zero(info.tangent.s_magnitude)
+            && mikk_not_zero(info.tangent.t_magnitude) {
+            info.group_with_any = false
+        }
+    }
+    info
+}
+
+priv fn mikk_encode_slot(slot: MikkSlot) -> [f32; 4] {
+    if !slot.has {
+        return [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    let sign = if slot.value.orientation_preserving { 1.0f32 } else { -1.0f32 }
+    [
+        slot.value.value.s.x,
+        slot.value.value.s.y,
+        slot.value.value.s.z,
+        sign,
+    ]
+}
+
+pub fn generate_mikktspace_tangents(mesh: [Triangle]) -> Vec<[[f32; 4]; 3]> {
+    let n = mesh.len()
+    let good = Vec.with_capacity<MikkTriInfo>(n)
+    let deg = Vec.with_capacity<MikkTriInfo>(n)
+    let f = 0u64
+    while f < n {
+        let info = mikk_make_tri_info(mesh, f)
+        if info.is_degenerate {
+            deg.push(info)
+        } else {
+            good.push(info)
+        }
+        f += 1u64
+    }
+    let tvl = Vec.with_capacity<u64>(n * 3u64)
+    let gi = 0u64
+    while gi < good.len() {
+        let orig = good[gi].original_face_index
+        tvl.push(orig * 4u64)
+        tvl.push(orig * 4u64 + 1u64)
+        tvl.push(orig * 4u64 + 2u64)
+        gi += 1u64
+    }
+    let di = 0u64
+    while di < deg.len() {
+        let orig = deg[di].original_face_index
+        tvl.push(orig * 4u64)
+        tvl.push(orig * 4u64 + 1u64)
+        tvl.push(orig * 4u64 + 2u64)
+        di += 1u64
+    }
+    mikk_weld_vertices(mesh, mut tvl)
+    let slots = mikk_generate_tangent_spaces(mut good, deg, tvl, mesh)
+    let out = Vec.with_capacity<[[f32; 4]; 3]>(n)
+    let of = 0u64
+    while of < n {
+        let base = of * 3u64
+        let row: [[f32; 4]; 3] = [
+            mikk_encode_slot(slots[base]),
+            mikk_encode_slot(slots[base + 1u64]),
+            mikk_encode_slot(slots[base + 2u64]),
+        ]
+        out.push(row)
+        of += 1u64
+    }
+    out
+}

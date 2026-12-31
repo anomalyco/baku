@@ -1,0 +1,818 @@
+namespace ba_gpu
+
+// Shared GPU session and BGPU opcode dispatch for the pure-Blood solver
+// vertical slice. CPU-only operations run on the calling thread without
+// touching the GPU; GPU operations use the session's persistent Runner and
+// per-solver kernel caches on the dedicated worker.
+
+priv const HG_PREPARED_BAKE_OP: u32 = 100u32
+
+pub linear struct GpuSession {
+    pub runner: graphics.dispatch.gpu.Runner
+    pub bake: ba_bake_gpu.KernelCache
+    pub remesh: ba_remesh_gpu.KernelCache
+    pub rigid: ba_rigid_gpu.KernelCache
+    pub adapter: str
+    pub caps: graphics.gpu.DeviceCapabilities
+}
+
+priv fn hg_backend_label(b: graphics.gpu.BackendKind) -> str {
+    match b {
+        .Sim => "Sim"
+        .Metal => "Metal"
+        .Vulkan => "Vulkan"
+        .D3d12 => "D3D12"
+        .WebGpu => "WebGPU"
+    }
+}
+
+pub fn backend_tag(b: graphics.gpu.BackendKind) -> u8 {
+    match b {
+        .Metal => 1u8
+        .Vulkan => 2u8
+        _ => 3u8
+    }
+}
+
+pub fn GpuSession.new() -> GpuSession needs { graphics.gpu.Gpu } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    GpuSession {
+        runner: graphics.dispatch.gpu.Runner.new(),
+        bake: ba_bake_gpu.KernelCache.new(),
+        remesh: ba_remesh_gpu.KernelCache.new(),
+        rigid: ba_rigid_gpu.KernelCache.new(),
+        adapter: hg_backend_label(caps.backend),
+        caps: caps,
+    }
+}
+
+pub fn GpuSession.destroy(move s: GpuSession) needs { graphics.gpu.Gpu } {
+    let GpuSession { runner, bake: _, remesh: _, rigid: _, adapter: _, caps: _ } = move s
+    runner.destroy()
+}
+
+pub fn probe_info(s: GpuSession) -> ProbeInfo {
+    ProbeInfo {
+        available: s.caps.max_buffer_size > 0u64,
+        backend: backend_tag(s.caps.backend),
+        max_buffer_size: s.caps.max_buffer_size,
+        max_storage_buffers: s.caps.max_storage_buffers_per_stage,
+        max_wg_storage: s.caps.max_workgroup_storage_bytes,
+        max_wg_invocations: s.caps.max_compute_workgroup_invocations,
+        max_wg_per_dim: s.caps.max_compute_workgroups_per_dim,
+        adapter: s.adapter.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error response helpers
+// ---------------------------------------------------------------------------
+
+priv fn hg_internal_pair(msg: str) -> (i32, Vec<u8>) {
+    (RC_INTERNAL, std.bytes.of_str(msg))
+}
+
+priv fn hg_wire_pair(e: WireError) -> (i32, Vec<u8>) {
+    (RC_INTERNAL, std.bytes.of_str(e.message))
+}
+
+priv fn hg_solver_pair(msg: str, gpu_unavailable: bool) -> (i32, Vec<u8>) {
+    let rc = if gpu_unavailable { RC_NO_GPU } else { RC_ERR }
+    (rc, std.bytes.of_str(msg))
+}
+
+// ---------------------------------------------------------------------------
+// Bake wire conversion
+// ---------------------------------------------------------------------------
+
+priv fn hg_map_from_wire(tag: u32) -> ba_bake_gpu.MapKind fails { WireError } {
+    match ba_bake_gpu.MapKind.from_u32(tag) {
+        .Some(m) => m
+        .None => fail WireError { message: "invalid BGPU bake map tag ${tag}" }
+    }
+}
+
+priv fn hg_format_from_wire(tag: u32) -> ba_bake_gpu.Format fails { WireError } {
+    match ba_bake_gpu.Format.from_u32(tag) {
+        .Some(f) => f
+        .None => fail WireError { message: "invalid BGPU bake format tag ${tag}" }
+    }
+}
+
+priv fn hg_bake_settings_from_wire(move s: BakeSettings) -> ba_bake_gpu.Settings fails { WireError } {
+    let BakeSettings {
+        resolution,
+        maps,
+        format_tag,
+        directx,
+        aa,
+        ao_samples,
+        ao_distance,
+        cage_extrusion,
+        max_ray_distance,
+        margin_px
+    } = move s
+    let out_maps = Vec.with_capacity<ba_bake_gpu.MapKind>(maps.len())
+    for tag in maps {
+        out_maps.push(hg_map_from_wire(tag)?)
+    }
+    let format = hg_format_from_wire(format_tag)?
+    ba_bake_gpu.Settings {
+        resolution: resolution,
+        maps: move out_maps,
+        format: format,
+        directx: directx,
+        aa: aa,
+        ao_samples: ao_samples,
+        ao_distance: ao_distance,
+        cage_extrusion: cage_extrusion,
+        max_ray_distance: max_ray_distance,
+        margin_px: margin_px,
+    }
+}
+
+priv fn hg_bake_corner_from_wire(c: BakeCorner) -> ba_bake_gpu.Corner {
+    ba_bake_gpu.Corner {
+        position: c.position,
+        normal: c.normal,
+        uv: c.uv,
+        color: c.color,
+    }
+}
+
+priv fn hg_bake_tri_from_wire(move t: BakeTriangle) -> ba_bake_gpu.Triangle {
+    let BakeTriangle { corners, material } = move t
+    let c0 = hg_bake_corner_from_wire(corners[0u64])
+    let c1 = hg_bake_corner_from_wire(corners[1u64])
+    let c2 = hg_bake_corner_from_wire(corners[2u64])
+    ba_bake_gpu.Triangle {
+        corners: [c0, c1, c2],
+        material: material,
+    }
+}
+
+priv fn hg_bake_tris_from_wire(move slice: BakeTriSlice) -> Vec<ba_bake_gpu.Triangle> {
+    let BakeTriSlice { triangles } = move slice
+    let out = Vec.with_capacity<ba_bake_gpu.Triangle>(triangles.len())
+    for t in move triangles {
+        out.push(hg_bake_tri_from_wire(move t))
+    }
+    out
+}
+
+priv fn hg_opt_bake_tris_from_wire(move o: OptBakeTriSlice) -> Option<Vec<ba_bake_gpu.Triangle>> {
+    let OptBakeTriSlice { value } = move o
+    match move value {
+        .None => Option<Vec<ba_bake_gpu.Triangle>>.None
+        .Some(slice) => Option<Vec<ba_bake_gpu.Triangle>>.Some(hg_bake_tris_from_wire(move slice))
+    }
+}
+
+priv fn hg_bake_prepare_call(
+    low: [ba_bake_gpu.Triangle],
+    high: Option<[ba_bake_gpu.Triangle]>,
+    cage: Option<[ba_bake_gpu.Triangle]>,
+    settings: ba_bake_gpu.Settings,
+) -> Result<ba_bake_gpu.PreparedBake, (i32, Vec<u8>)> {
+    let res: Result<ba_bake_gpu.PreparedBake, ba_bake_gpu.Error> = try ba_bake_gpu.prepare_bake(low, high, cage, settings)
+    match res {
+        .Ok(p) => .Ok(p)
+        .Err(e) => .Err(hg_solver_pair(e.message, e.gpu_unavailable))
+    }
+}
+
+pub fn precheck_and_run_bake_prep(input: [u8]) -> Result<ba_bake_gpu.PreparedBake, (i32, Vec<u8>)> {
+    let dec: Result<BakeRunReq, WireError> = try decode_bake_run(input)
+    let req = match dec {
+        .Ok(v) => v
+        .Err(e) => return .Err(hg_wire_pair(e))
+    }
+    let BakeRunReq { settings, low, high, cage } = move req
+    let conv: Result<ba_bake_gpu.Settings, WireError> = try hg_bake_settings_from_wire(move settings)
+    let s = match conv {
+        .Ok(v) => v
+        .Err(e) => return .Err(hg_wire_pair(e))
+    }
+    let low_tris = hg_bake_tris_from_wire(move low)
+    let high_opt = hg_opt_bake_tris_from_wire(move high)
+    let cage_opt = hg_opt_bake_tris_from_wire(move cage)
+    match (move high_opt, move cage_opt) {
+        (.None, .None) => hg_bake_prepare_call(
+            low_tris.view_of(),
+            Option<[ba_bake_gpu.Triangle]>.None,
+            Option<[ba_bake_gpu.Triangle]>.None,
+            s,
+        )
+        (.None, .Some(cage_vec)) => hg_bake_prepare_call(
+            low_tris.view_of(),
+            Option<[ba_bake_gpu.Triangle]>.None,
+            Option<[ba_bake_gpu.Triangle]>.Some(cage_vec.view_of()),
+            s,
+        )
+        (.Some(high_vec), .None) => hg_bake_prepare_call(
+            low_tris.view_of(),
+            Option<[ba_bake_gpu.Triangle]>.Some(high_vec.view_of()),
+            Option<[ba_bake_gpu.Triangle]>.None,
+            s,
+        )
+        (.Some(high_vec), .Some(cage_vec)) => hg_bake_prepare_call(
+            low_tris.view_of(),
+            Option<[ba_bake_gpu.Triangle]>.Some(high_vec.view_of()),
+            Option<[ba_bake_gpu.Triangle]>.Some(cage_vec.view_of()),
+            s,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remesh wire conversion
+// ---------------------------------------------------------------------------
+
+priv fn hg_remesh_mode_from_wire(tag: u32) -> ba_remesh_gpu.Mode fails { WireError } {
+    match ba_remesh_gpu.Mode.from_u32(tag) {
+        .Some(m) => m
+        .None => fail WireError { message: "invalid BGPU remesh mode tag ${tag}" }
+    }
+}
+
+priv fn hg_remesh_op_from_wire(tag: u32) -> ba_remesh_gpu.Op fails { WireError } {
+    match ba_remesh_gpu.Op.from_u32(tag) {
+        .Some(op) => op
+        .None => fail WireError { message: "invalid BGPU remesh boolean op tag ${tag}" }
+    }
+}
+
+priv fn hg_remesh_settings_from_wire(s: RemeshSettings) -> ba_remesh_gpu.Settings fails { WireError } {
+    let m = hg_remesh_mode_from_wire(s.mode)?
+    ba_remesh_gpu.Settings {
+        voxel_size: s.voxel_size,
+        mode: m,
+        smooth_radius: s.smooth_radius,
+        transfer_attributes: s.transfer_attributes,
+        budget_bytes: s.budget_bytes,
+    }
+}
+
+priv fn hg_remesh_decimate_from_wire(c: RemeshDecimate) -> ba_remesh_gpu.Decimate {
+    ba_remesh_gpu.Decimate {
+        target_tris: c.target_tris,
+        preserve_uv_seams: c.preserve_uv_seams,
+        preserve_boundaries: c.preserve_boundaries,
+        preserve_sharp: c.preserve_sharp,
+    }
+}
+
+priv fn hg_mesh_from_wire(move m: RemeshMesh) -> ba_remesh_gpu.Mesh {
+    let RemeshMesh { positions, triangles, materials, uvs } = move m
+    ba_remesh_gpu.Mesh {
+        positions: move positions,
+        triangles: move triangles,
+        materials: move materials,
+        uvs: move uvs,
+    }
+}
+
+priv fn hg_mesh_to_wire(move m: ba_remesh_gpu.Mesh) -> RemeshMesh {
+    let ba_remesh_gpu.Mesh { positions, triangles, materials, uvs } = move m
+    RemeshMesh {
+        positions: move positions,
+        triangles: move triangles,
+        materials: move materials,
+        uvs: move uvs,
+    }
+}
+
+priv fn hg_check_remesh_inputs(
+    a: ba_remesh_gpu.Mesh,
+    b: Option<ba_remesh_gpu.Mesh>,
+    op: u32,
+    settings: ba_remesh_gpu.Settings,
+) -> Option<(i32, Vec<u8>)> {
+    let res: Result<(), ba_remesh_gpu.Error> = try ba_remesh_gpu.validate_remesh_inputs(a, b, op, settings)
+    match res {
+        .Ok(_) => .None
+        .Err(e) => .Some(hg_solver_pair(e.message, e.gpu_unavailable))
+    }
+}
+
+pub fn precheck_remesh(op: u32, input: [u8]) -> Option<(i32, Vec<u8>)> {
+    if op == GPU_REMESH_RUN {
+        let dec: Result<(RemeshMesh, RemeshSettings), WireError> = try decode_remesh_run(input)
+        let pair = match dec {
+            .Ok(v) => v
+            .Err(e) => return .Some(hg_wire_pair(e))
+        }
+        let (wm, ws) = pair
+        let mesh = hg_mesh_from_wire(move wm)
+        let conv: Result<ba_remesh_gpu.Settings, WireError> = try hg_remesh_settings_from_wire(ws)
+        let settings = match conv {
+            .Ok(v) => v
+            .Err(e) => return .Some(hg_wire_pair(e))
+        }
+        return hg_check_remesh_inputs(mesh, Option<ba_remesh_gpu.Mesh>.None, 0u32, settings)
+    }
+    if op == GPU_REMESH_ADAPTIVE {
+        let dec: Result<(RemeshMesh, RemeshSettings, f64, bool), WireError> = try decode_remesh_adaptive(input)
+        let pair = match dec {
+            .Ok(v) => v
+            .Err(e) => return .Some(hg_wire_pair(e))
+        }
+        let (wm, ws, adaptivity, _preserve_sharp) = pair
+        let mesh = hg_mesh_from_wire(move wm)
+        let conv: Result<ba_remesh_gpu.Settings, WireError> = try hg_remesh_settings_from_wire(ws)
+        let settings = match conv {
+            .Ok(v) => v
+            .Err(e) => return .Some(hg_wire_pair(e))
+        }
+        if !(adaptivity >= 0.0f64 && adaptivity < 1.0f64) {
+            return .Some(hg_solver_pair("adaptivity must be in [0, 1)", false))
+        }
+        return hg_check_remesh_inputs(mesh, Option<ba_remesh_gpu.Mesh>.None, 0u32, settings)
+    }
+    if op == GPU_REMESH_BOOLEAN {
+        let dec: Result<(RemeshMesh, RemeshMesh, u32, RemeshSettings), WireError> = try decode_remesh_boolean(input)
+        let pair = match dec {
+            .Ok(v) => v
+            .Err(e) => return .Some(hg_wire_pair(e))
+        }
+        let (wma, wmb, op_tag, ws) = pair
+        let mesh_a = hg_mesh_from_wire(move wma)
+        let mesh_b = hg_mesh_from_wire(move wmb)
+        let conv: Result<ba_remesh_gpu.Settings, WireError> = try hg_remesh_settings_from_wire(ws)
+        let settings = match conv {
+            .Ok(v) => v
+            .Err(e) => return .Some(hg_wire_pair(e))
+        }
+        return hg_check_remesh_inputs(
+            mesh_a,
+            Option<ba_remesh_gpu.Mesh>.Some(mesh_b),
+            op_tag,
+            settings,
+        )
+    }
+    return .Some(hg_internal_pair("unknown remesh opcode ${op.to_u64()}"))
+}
+
+// ---------------------------------------------------------------------------
+// Rigid wire conversion
+// ---------------------------------------------------------------------------
+
+priv fn hg_rigid_pose_from_wire(p: RigidPose) -> ba_rigid_gpu.Pose {
+    ba_rigid_gpu.Pose {
+        position: p.pos,
+        rotation: p.rot,
+    }
+}
+
+priv fn hg_rigid_shape_from_wire(move s: RigidShape) -> ba_rigid_gpu.Shape {
+    match move s {
+        .Sphere { radius } => ba_rigid_gpu.Shape.Sphere { radius: radius }
+        .Box { half } => ba_rigid_gpu.Shape.Box { half: half }
+        .Capsule { radius, half_segment } => ba_rigid_gpu.Shape.Capsule {
+            radius: radius,
+            half_segment: half_segment,
+        }
+        .Hull { vertices, faces } => ba_rigid_gpu.Shape.Hull {
+            vertices: move vertices,
+            faces: move faces,
+        }
+        .Mesh { vertices, faces } => ba_rigid_gpu.Shape.Mesh {
+            vertices: move vertices,
+            faces: move faces,
+        }
+    }
+}
+
+priv fn hg_rigid_keys_from_wire(move keys: Vec<RigidPose>) -> Vec<ba_rigid_gpu.Pose> {
+    let out = Vec.with_capacity<ba_rigid_gpu.Pose>(keys.len())
+    for p in move keys {
+        out.push(hg_rigid_pose_from_wire(p))
+    }
+    out
+}
+
+priv fn hg_rigid_body_from_wire(move b: RigidBody) -> ba_rigid_gpu.Body {
+    let RigidBody {
+        shape,
+        pos,
+        rot,
+        vel,
+        ang_vel,
+        mass,
+        friction,
+        restitution,
+        linear_damping,
+        angular_damping,
+        keys
+    } = move b
+    ba_rigid_gpu.Body {
+        shape: hg_rigid_shape_from_wire(move shape),
+        position: pos,
+        rotation: rot,
+        velocity: vel,
+        angular_velocity: ang_vel,
+        mass: mass,
+        friction: friction,
+        restitution: restitution,
+        linear_damping: linear_damping,
+        angular_damping: angular_damping,
+        keyframes: hg_rigid_keys_from_wire(move keys),
+    }
+}
+
+priv fn hg_rigid_bodies_from_wire(move bodies: Vec<RigidBody>) -> Vec<ba_rigid_gpu.Body> {
+    let out = Vec.with_capacity<ba_rigid_gpu.Body>(bodies.len())
+    for b in move bodies {
+        out.push(hg_rigid_body_from_wire(move b))
+    }
+    out
+}
+
+priv fn hg_rigid_settings_from_wire(s: RigidSettings) -> ba_rigid_gpu.Settings {
+    ba_rigid_gpu.Settings {
+        frames: s.frames,
+        fps: s.fps,
+        gravity: s.gravity,
+        substeps: s.substeps,
+        iterations: s.iterations,
+        budget_bytes: s.budget_bytes,
+    }
+}
+
+priv fn hg_rigid_req_from_wire(
+    input: [u8],
+) -> Result<(Vec<ba_rigid_gpu.Body>, ba_rigid_gpu.Settings), (i32, Vec<u8>)> {
+    let dec: Result<(Vec<RigidBody>, RigidSettings), WireError> = try decode_rigid_req(input)
+    let (wbody, wset) = match dec {
+        .Ok(v) => v
+        .Err(e) => return .Err(hg_wire_pair(e))
+    }
+    let bodies = hg_rigid_bodies_from_wire(move wbody)
+    let settings = hg_rigid_settings_from_wire(wset)
+    .Ok((move bodies, settings))
+}
+
+pub fn precheck_rigid(input: [u8]) -> Option<(i32, Vec<u8>)> {
+    let req = match hg_rigid_req_from_wire(input) {
+        .Ok(v) => v
+        .Err(pair) => return .Some(pair)
+    }
+    let (bodies, settings) = req
+    let res: Result<u64, ba_rigid_gpu.Error> = try ba_rigid_gpu.estimate_bytes(bodies.view_of(), settings)
+    match res {
+        .Ok(_) => .None
+        .Err(e) => .Some(hg_solver_pair(e.message, e.gpu_unavailable))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU-only opcodes (never touch the GPU)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_cpu_op(op: u32, input: [u8]) -> (i32, Vec<u8>) {
+    if op == GPU_BAKE_VALIDATE {
+        let dec: Result<BakeSettings, WireError> = try decode_bake_settings(input)
+        let ws = match dec {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let conv: Result<ba_bake_gpu.Settings, WireError> = try hg_bake_settings_from_wire(move ws)
+        let settings = match conv {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let res: Result<(), ba_bake_gpu.Error> = try ba_bake_gpu.Settings.validate(settings)
+        return match res {
+            .Ok(_) => (RC_OK, Vec.new<u8>())
+            .Err(e) => hg_solver_pair(e.message, e.gpu_unavailable)
+        }
+    }
+    if op == GPU_REMESH_DECIMATE {
+        let dec: Result<(RemeshMesh, RemeshDecimate, bool), WireError> = try decode_remesh_decimate(input)
+        let pair = match dec {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let (wm, wcfg, exact) = pair
+        let mesh = hg_mesh_from_wire(move wm)
+        let cfg = hg_remesh_decimate_from_wire(wcfg)
+        let res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = if exact {
+            try ba_remesh_gpu.decimate(mesh, cfg)
+        } else {
+            try ba_remesh_gpu.decimate_best_effort(mesh, cfg)
+        }
+        return match res {
+            .Ok(m) => (RC_OK, encode_remesh_mesh(hg_mesh_to_wire(move m)))
+            .Err(e) => hg_solver_pair(e.message, e.gpu_unavailable)
+        }
+    }
+    if op == GPU_REMESH_CHECK_CLOSED {
+        let dec: Result<RemeshMesh, WireError> = try decode_remesh_mesh(input)
+        let wm = match dec {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let mesh = hg_mesh_from_wire(move wm)
+        let res: Result<(), ba_remesh_gpu.Error> = try ba_remesh_gpu.check_closed(mesh)
+        return match res {
+            .Ok(_) => (RC_OK, Vec.new<u8>())
+            .Err(e) => hg_solver_pair(e.message, e.gpu_unavailable)
+        }
+    }
+    if op == GPU_REMESH_VALIDATE {
+        let dec: Result<RemeshMesh, WireError> = try decode_remesh_mesh(input)
+        let wm = match dec {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let mesh = hg_mesh_from_wire(move wm)
+        let res: Result<(), ba_remesh_gpu.Error> = try ba_remesh_gpu.Mesh.validate(mesh)
+        return match res {
+            .Ok(_) => (RC_OK, Vec.new<u8>())
+            .Err(e) => hg_solver_pair(e.message, e.gpu_unavailable)
+        }
+    }
+    if op == GPU_REMESH_REPAIR {
+        let dec: Result<RemeshMesh, WireError> = try decode_remesh_mesh(input)
+        let wm = match dec {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let mesh = hg_mesh_from_wire(move wm)
+        let res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.Mesh.repair_degenerates(mesh)
+        return match res {
+            .Ok(m) => (RC_OK, encode_remesh_mesh(hg_mesh_to_wire(move m)))
+            .Err(e) => hg_solver_pair(e.message, e.gpu_unavailable)
+        }
+    }
+    if op == GPU_REMESH_CHAMFER {
+        let dec: Result<(RemeshMesh, RemeshMesh, f32), WireError> = try decode_remesh_chamfer(input)
+        let pair = match dec {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let (wma, wmb, pitch) = pair
+        let a = hg_mesh_from_wire(move wma)
+        let b = hg_mesh_from_wire(move wmb)
+        let res: Result<f64, ba_remesh_gpu.Error> = try ba_remesh_gpu.sampled_chamfer(a, b, pitch)
+        return match res {
+            .Ok(v) => (RC_OK, encode_f64(v))
+            .Err(e) => hg_solver_pair(e.message, e.gpu_unavailable)
+        }
+    }
+    if op == GPU_RIGID_ESTIMATE {
+        let req = match hg_rigid_req_from_wire(input) {
+            .Ok(v) => v
+            .Err(pair) => return pair
+        }
+        let (bodies, settings) = req
+        let res: Result<u64, ba_rigid_gpu.Error> = try ba_rigid_gpu.estimate_bytes(bodies.view_of(), settings)
+        return match res {
+            .Ok(v) => (RC_OK, encode_u64(v))
+            .Err(e) => hg_solver_pair(e.message, e.gpu_unavailable)
+        }
+    }
+    if op == GPU_RIGID_CONVEX_HULL {
+        let dec: Result<Vec<[f32; 3]>, WireError> = try decode_points(input)
+        let points = match dec {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let res: Result<ba_rigid_gpu.Shape, ba_rigid_gpu.Error> = try ba_rigid_gpu.Shape.convex_hull(points.view_of())
+        let shape = match res {
+            .Ok(v) => v
+            .Err(e) => return hg_solver_pair(e.message, e.gpu_unavailable)
+        }
+        return match move shape {
+            .Hull { vertices, faces } => (RC_OK, encode_hull(vertices, faces))
+            _ => hg_internal_pair("convex hull did not produce a hull shape")
+        }
+    }
+    hg_internal_pair("unknown cpu gpu_hook opcode ${op.to_u64()}")
+}
+
+// ---------------------------------------------------------------------------
+// GPU worker opcodes
+// ---------------------------------------------------------------------------
+
+priv fn hg_bake_run_prepared(
+    mut s: GpuSession,
+    move prep: ba_bake_gpu.PreparedBake,
+) -> (i32, Vec<u8>) needs { graphics.gpu.Gpu } {
+    let res: Result<ba_bake_gpu.Bake, ba_bake_gpu.Error> = try ba_bake_gpu.run_prepared(
+        mut s.runner,
+        mut s.bake,
+        s.adapter.clone(),
+        move prep,
+    )
+    match res {
+        .Ok(b) => (RC_OK, encode_bake_resp(b))
+        .Err(e) => hg_solver_pair(e.message, e.gpu_unavailable)
+    }
+}
+
+priv fn hg_remesh_dispatch(
+    mut s: GpuSession,
+    op: u32,
+    input: [u8],
+) -> (i32, Vec<u8>) needs { graphics.gpu.Gpu } {
+    if op == GPU_REMESH_RUN {
+        let dec: Result<(RemeshMesh, RemeshSettings), WireError> = try decode_remesh_run(input)
+        let pair = match dec {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let (wm, ws) = pair
+        let mesh = hg_mesh_from_wire(move wm)
+        let conv: Result<ba_remesh_gpu.Settings, WireError> = try hg_remesh_settings_from_wire(ws)
+        let settings = match conv {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_with_runner(
+            mut s.runner,
+            mut s.remesh,
+            mesh,
+            settings,
+        )
+        return match res {
+            .Ok(m) => (RC_OK, encode_remesh_mesh(hg_mesh_to_wire(move m)))
+            .Err(e) => hg_solver_pair(e.message, e.gpu_unavailable)
+        }
+    }
+    if op == GPU_REMESH_ADAPTIVE {
+        let dec: Result<(RemeshMesh, RemeshSettings, f64, bool), WireError> = try decode_remesh_adaptive(input)
+        let pair = match dec {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let (wm, ws, adaptivity, preserve_sharp) = pair
+        let mesh = hg_mesh_from_wire(move wm)
+        let conv: Result<ba_remesh_gpu.Settings, WireError> = try hg_remesh_settings_from_wire(ws)
+        let settings = match conv {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_adaptive_with_runner(
+            mut s.runner,
+            mut s.remesh,
+            mesh,
+            settings,
+            adaptivity,
+            preserve_sharp,
+        )
+        return match res {
+            .Ok(m) => (RC_OK, encode_remesh_mesh(hg_mesh_to_wire(move m)))
+            .Err(e) => hg_solver_pair(e.message, e.gpu_unavailable)
+        }
+    }
+    if op == GPU_REMESH_BOOLEAN {
+        let dec: Result<(RemeshMesh, RemeshMesh, u32, RemeshSettings), WireError> = try decode_remesh_boolean(input)
+        let pair = match dec {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let (wma, wmb, op_tag, ws) = pair
+        let mesh_a = hg_mesh_from_wire(move wma)
+        let mesh_b = hg_mesh_from_wire(move wmb)
+        let conv: Result<ba_remesh_gpu.Settings, WireError> = try hg_remesh_settings_from_wire(ws)
+        let settings = match conv {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let op_conv: Result<ba_remesh_gpu.Op, WireError> = try hg_remesh_op_from_wire(op_tag)
+        let op_value = match op_conv {
+            .Ok(v) => v
+            .Err(e) => return hg_wire_pair(e)
+        }
+        let res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.boolean_with_runner(
+            mut s.runner,
+            mut s.remesh,
+            mesh_a,
+            mesh_b,
+            op_value,
+            settings,
+        )
+        return match res {
+            .Ok(m) => (RC_OK, encode_remesh_mesh(hg_mesh_to_wire(move m)))
+            .Err(e) => hg_solver_pair(e.message, e.gpu_unavailable)
+        }
+    }
+    hg_internal_pair("unknown remesh opcode ${op.to_u64()}")
+}
+
+priv fn hg_rigid_dispatch(
+    mut s: GpuSession,
+    input: [u8],
+) -> (i32, Vec<u8>) needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Stdio } {
+    let req = match hg_rigid_req_from_wire(input) {
+        .Ok(v) => v
+        .Err(pair) => return pair
+    }
+    let (bodies, settings) = req
+    let profile = match std.sys.Env.var("BA_RIGID_TIMINGS") {
+        .Some(_) => true
+        .None => false
+    }
+    let res: Result<ba_rigid_gpu.SolveResult, ba_rigid_gpu.Error> = try ba_rigid_gpu.solve_with_runner(
+        mut s.runner,
+        mut s.rigid,
+        bodies.view_of(),
+        settings,
+        profile,
+    )
+    let solved = match res {
+        .Ok(v) => v
+        .Err(e) => return hg_solver_pair(e.message, e.gpu_unavailable)
+    }
+    match solved.timing_report.clone() {
+        .Some(report) => std.sys.Stdio.eprintln(report)
+        .None => ()
+    }
+    (RC_OK, encode_rigid_resp(solved))
+}
+
+priv fn hg_probe_input_valid(input: [u8]) -> () fails { WireError } {
+    let r = Reader.new()
+    r.read_header(input)?
+    r.finish(input)?
+}
+
+pub fn dispatch_gpu_op(
+    mut s: GpuSession,
+    op: u32,
+    input: [u8],
+) -> (i32, Vec<u8>) needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Stdio } {
+    if op == GPU_PROBE {
+        if input.len() != 0u64 {
+            let valid: Result<(), WireError> = try hg_probe_input_valid(input)
+            match valid {
+                .Ok(_) => ()
+                .Err(e) => return hg_wire_pair(e)
+            }
+        }
+        return (RC_OK, encode_probe_info(probe_info(s)))
+    }
+    if op == GPU_BAKE_RUN {
+        let prep = match precheck_and_run_bake_prep(input) {
+            .Ok(p) => p
+            .Err(pair) => return pair
+        }
+        return hg_bake_run_prepared(mut s, move prep)
+    }
+    if op == HG_PREPARED_BAKE_OP {
+        if input.len() != 8u64 {
+            return hg_internal_pair("invalid prepared bake handle payload")
+        }
+        let h = std.bytes.load_u64_le(input, 0u64)
+        let taken: Option<ba_bake_gpu.PreparedBake> = std.hot.try_box_take<ba_bake_gpu.PreparedBake>(h)
+        let prep = match taken {
+            .Some(p) => p
+            .None => return hg_internal_pair("invalid prepared bake handle")
+        }
+        return hg_bake_run_prepared(mut s, move prep)
+    }
+    if op == GPU_REMESH_RUN || op == GPU_REMESH_ADAPTIVE || op == GPU_REMESH_BOOLEAN {
+        return hg_remesh_dispatch(mut s, op, input)
+    }
+    if op == GPU_RIGID_SOLVE {
+        return hg_rigid_dispatch(mut s, input)
+    }
+    hg_internal_pair("unknown gpu_hook opcode ${op.to_u64()}")
+}
+
+// ---------------------------------------------------------------------------
+// Shader source inventory
+// ---------------------------------------------------------------------------
+
+pub fn all_shader_sources() -> Vec<(str, str, str, str)> fails { WireError } {
+    let out: Vec<(str, str, str, str)> = []
+    let bake_res: Result<Vec<(str, str, str)>, ba_bake_gpu.Error> = try ba_bake_gpu.shader_sources()
+    let bake = match bake_res {
+        .Ok(v) => v
+        .Err(e) => fail WireError { message: e.message }
+    }
+    for e in move bake {
+        let (kernel, slang, hash) = e
+        out.push(("ba-bake-gpu", kernel, slang, hash))
+    }
+    let remesh_res: Result<Vec<(str, str, str)>, ba_remesh_gpu.Error> = try ba_remesh_gpu.shader_sources()
+    let remesh = match remesh_res {
+        .Ok(v) => v
+        .Err(e) => fail WireError { message: e.message }
+    }
+    for e in move remesh {
+        let (kernel, slang, hash) = e
+        out.push(("ba-remesh-gpu", kernel, slang, hash))
+    }
+    let rigid_res: Result<Vec<(str, str, str)>, ba_rigid_gpu.Error> = try ba_rigid_gpu.shader_sources()
+    let rigid = match rigid_res {
+        .Ok(v) => v
+        .Err(e) => fail WireError { message: e.message }
+    }
+    for e in move rigid {
+        let (kernel, slang, hash) = e
+        out.push(("ba-rigid-gpu", kernel, slang, hash))
+    }
+    out
+}

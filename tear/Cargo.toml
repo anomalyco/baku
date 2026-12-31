@@ -19,7 +19,7 @@ path = "src/main.rs"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "io-util", "time", "macros"] }
 ba-imaging = { path = "../crates/ba-imaging" }
 ba-test-support = { path = "../crates/ba-test-support" }
-ba-core = { path = "../crates/ba-core", default-features = false }
+ba-core = { path = "../crates/ba-core", default-features = false, features = ["test-hooks"] }
 ba-commands = { path = "../crates/ba-commands", features = ["farm", "test-hooks"] }
 tear-host = { git = "https://github.com/anomalyco/tear.git", rev = "2819cc4306fc6b4ab7eed94ee475fbc4493043df" }
 serde = { version = "1", features = ["derive"] }
@@ -37,11 +37,8 @@ exr = { version = "1.74.3", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
 ba-hair-gpu = { path = "../crates/ba-hair-gpu" }
 ba-links = { path = "../crates/ba-links" }
-ba-rigid-gpu = { path = "../crates/ba-rigid-gpu" }
 ba-eval-gpu = { path = "../crates/ba-eval-gpu" }
-ba-bake-gpu = { path = "../crates/ba-bake-gpu" }
 ba-cloth-gpu = { path = "../crates/ba-cloth-gpu" }
-ba-remesh-gpu = { path = "../crates/ba-remesh-gpu" }
 glam = "0.30"
 ba-frames = { path = "../crates/ba-frames" }
 ba-blend = { path = "../crates/ba-blend" }

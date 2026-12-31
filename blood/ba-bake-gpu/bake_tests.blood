@@ -1,0 +1,1777 @@
+namespace ba_bake_gpu
+
+// Pure-Blood CPU tests for the texture baker. No GPU adapter is required:
+// every case exercises the shared prepare/bake/pad kernels through the CPU
+// dispatch runner, plus byte-exact PNG/EXR encoding and validation errors.
+
+priv fn bt_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn bt_near(a: f32, b: f32, tol: f32) -> bool {
+    bt_abs(a - b) <= tol
+}
+
+priv fn bt_near3(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+    bt_abs(a[0] - b[0]) <= tol && bt_abs(a[1] - b[1]) <= tol && bt_abs(a[2] - b[2]) <= tol
+}
+
+priv fn bt_add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn bt_scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn bt_cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn bt_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn bt_len3(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(bt_dot3(a, a))
+}
+
+priv fn bt_normalize3(a: [f32; 3]) -> [f32; 3] {
+    let l = bt_len3(a)
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+priv fn bt_maps(xs: [MapKind]) -> Vec<MapKind> {
+    let out = Vec.new<MapKind>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn bt_defaults() -> Settings {
+    Settings {
+        resolution: 1024u32,
+        maps: bt_maps([MapKind.Normal]),
+        format: Format.Png8,
+        directx: false,
+        aa: 1u32,
+        ao_samples: 16u32,
+        ao_distance: 1.0f32,
+        cage_extrusion: 0.1f32,
+        max_ray_distance: 0.1f32,
+        margin_px: 16u32,
+    }
+}
+
+priv fn bt_make(
+    resolution: u32,
+    maps: [MapKind],
+    format: Format,
+    directx: bool,
+    aa: u32,
+    ao_samples: u32,
+    ao_distance: f32,
+    cage_extrusion: f32,
+    max_ray_distance: f32,
+    margin_px: u32,
+) -> Settings {
+    Settings {
+        resolution: resolution,
+        maps: bt_maps(maps),
+        format: format,
+        directx: directx,
+        aa: aa,
+        ao_samples: ao_samples,
+        ao_distance: ao_distance,
+        cage_extrusion: cage_extrusion,
+        max_ray_distance: max_ray_distance,
+        margin_px: margin_px,
+    }
+}
+
+priv fn bt_validate_ok(s: Settings) -> bool {
+    let res: Result<(), Error> = try Settings.validate(s)
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn bt_validate_msg(s: Settings) -> str {
+    let res: Result<(), Error> = try Settings.validate(s)
+    match res {
+        .Ok(_) => "",
+        .Err(e) => e.message,
+    }
+}
+
+priv fn bt_corner(pos: [f32; 3], n: [f32; 3], uv: [f32; 2], color: [f32; 3]) -> Corner {
+    Corner { position: pos, normal: n, uv: uv, color: color }
+}
+
+priv fn bt_tri(c0: Corner, c1: Corner, c2: Corner, material: u32) -> Triangle {
+    Triangle { corners: [c0, c1, c2], material: material }
+}
+
+// A quad centered at center with half-extents a and b, normals along a x b,
+// and UVs spanning [0,1]. mirror_u flips the U coordinate only.
+priv fn bt_quad_axis(
+    center: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    color: [f32; 3],
+    material: u32,
+    mirror_u: bool,
+) -> Vec<Triangle> {
+    let n = bt_normalize3(bt_cross3(a, b))
+    let neg_a = bt_scale3(a, -1.0f32)
+    let neg_b = bt_scale3(b, -1.0f32)
+    let p0 = bt_add3(bt_add3(center, neg_a), neg_b)
+    let p1 = bt_add3(bt_add3(center, a), neg_b)
+    let p2 = bt_add3(bt_add3(center, a), b)
+    let p3 = bt_add3(bt_add3(center, neg_a), b)
+    let u0: f32 = if mirror_u { 1.0f32 } else { 0.0f32 }
+    let u1: f32 = if mirror_u { 0.0f32 } else { 1.0f32 }
+    let v0 = bt_corner(p0, n, [u0, 0.0f32], color)
+    let v1 = bt_corner(p1, n, [u1, 0.0f32], color)
+    let v2 = bt_corner(p2, n, [u1, 1.0f32], color)
+    let v3 = bt_corner(p3, n, [u0, 1.0f32], color)
+    let out = Vec.new<Triangle>()
+    out.push(bt_tri(v0, v1, v2, material))
+    out.push(bt_tri(v0, v2, v3, material))
+    out
+}
+
+priv fn bt_flat_low(color: [f32; 3], material: u32) -> Vec<Triangle> {
+    bt_quad_axis([0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], color, material, false)
+}
+
+// Quad whose UVs map a pixel rectangle in top-down image space to a flat XY
+// quad. Coordinates are in pixels at resolution res.
+priv fn bt_pixel_quad(
+    res: u32,
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    color: [f32; 3],
+    material: u32,
+) -> Vec<Triangle> {
+    let r = res.to_f32()
+    let u0 = x0 / r
+    let u1 = x1 / r
+    let v0 = 1.0f32 - y1 / r
+    let v1 = 1.0f32 - y0 / r
+    let n = [0.0f32, 0.0f32, 1.0f32]
+    let c0 = bt_corner([-1.0f32, -1.0f32, 0.0f32], n, [u0, v0], color)
+    let c1 = bt_corner([1.0f32, -1.0f32, 0.0f32], n, [u1, v0], color)
+    let c2 = bt_corner([1.0f32, 1.0f32, 0.0f32], n, [u1, v1], color)
+    let c3 = bt_corner([-1.0f32, 1.0f32, 0.0f32], n, [u0, v1], color)
+    let out = Vec.new<Triangle>()
+    out.push(bt_tri(c0, c1, c2, material))
+    out.push(bt_tri(c0, c2, c3, material))
+    out
+}
+
+priv fn bt_append(mut dst: Vec<Triangle>, src: Vec<Triangle>) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1u64
+    }
+}
+
+priv fn bt_scene_fallback() -> PreparedBake {
+    PreparedBake {
+        scene: Scene {
+            low: Vec.new<u32>(),
+            high: Vec.new<u32>(),
+            nodes: Vec.new<u32>(),
+            node_count: 0u32,
+            bins: Vec.new<u32>(),
+            tiles: Vec.new<u32>(),
+            lookup: Vec.new<u32>(),
+            active_tiles: 0u32,
+            bias: 0.0f32,
+            self_bake: false,
+            scale: 0.0f32,
+        },
+        settings: Settings.default(),
+        build_ms: 0.0f64,
+    }
+}
+
+priv fn bt_prepare_ok(
+    low: [Triangle],
+    high: Option<[Triangle]>,
+    cage: Option<[Triangle]>,
+    settings: Settings,
+) -> PreparedBake {
+    let res: Result<PreparedBake, Error> = try prepare_bake(low, high, cage, settings)
+    match res {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert(false)
+            bt_scene_fallback()
+        }
+    }
+}
+
+priv fn bt_prepare_err(
+    low: [Triangle],
+    high: Option<[Triangle]>,
+    cage: Option<[Triangle]>,
+    settings: Settings,
+) -> str {
+    let res: Result<PreparedBake, Error> = try prepare_bake(low, high, cage, settings)
+    match res {
+        .Ok(_) => "",
+        .Err(e) => e.message,
+    }
+}
+
+priv fn bt_high_words(p: PreparedBake) -> u64 {
+    p.scene.high.len() / 12u64
+}
+
+priv fn bt_low_f32(p: PreparedBake, at: u64) -> f32 {
+    std.f32.from_bits(p.scene.low[at])
+}
+
+priv fn bt_tangent(p: PreparedBake, face: u64, corner: u64) -> [f32; 4] {
+    let base = face * 48u64 + corner * 16u64 + 8u64
+    [
+        bt_low_f32(p, base),
+        bt_low_f32(p, base + 1u64),
+        bt_low_f32(p, base + 2u64),
+        bt_low_f32(p, base + 3u64),
+    ]
+}
+
+priv fn bt_tangent3(t: [f32; 4]) -> [f32; 3] {
+    [t[0], t[1], t[2]]
+}
+
+priv fn bt_bake_fallback(msg: str) -> Bake {
+    Bake {
+        metrics: Metrics {
+            adapter: msg.clone(),
+            covered: 0u32,
+            build_ms: 0.0f64,
+            gpu_ms: Option<f64>.None,
+            padding_ms: Option<f64>.None,
+            readback_ms: 0.0f64,
+        },
+        settings: Settings.default(),
+        seeds: Vec.new<u32>(),
+        lookup: Vec.new<u32>(),
+        data: Vec.new<u32>(),
+    }
+}
+
+priv fn bt_bake_ok(
+    low: [Triangle],
+    high: Option<[Triangle]>,
+    cage: Option<[Triangle]>,
+    settings: Settings,
+) -> Bake {
+    let res: Result<Bake, Error> = try bake_cpu(low, high, cage, settings)
+    match res {
+        .Ok(b) => b,
+        .Err(e) => {
+            assert(false)
+            bt_bake_fallback(e.message)
+        }
+    }
+}
+
+priv fn bt_bake_err(
+    low: [Triangle],
+    high: Option<[Triangle]>,
+    cage: Option<[Triangle]>,
+    settings: Settings,
+) -> str {
+    let res: Result<Bake, Error> = try bake_cpu(low, high, cage, settings)
+    match res {
+        .Ok(_) => "",
+        .Err(e) => e.message,
+    }
+}
+
+priv fn bt_pixel3(b: Bake, map: MapKind, x: u32, y: u32) -> f32 {
+    match b.pixel(map, x, y) {
+        .Some(c) => c[0],
+        .None => {
+            assert(false)
+            0.0f32
+        }
+    }
+}
+
+priv fn bt_pixel_arr(b: Bake, map: MapKind, x: u32, y: u32) -> [f32; 3] {
+    match b.pixel(map, x, y) {
+        .Some(c) => c,
+        .None => {
+            assert(false)
+            [0.0f32, 0.0f32, 0.0f32]
+        }
+    }
+}
+
+priv fn bt_pixel_some(b: Bake, map: MapKind, x: u32, y: u32) -> bool {
+    match b.pixel(map, x, y) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn bt_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        false
+    } else {
+        s[0..prefix.len()] == prefix
+    }
+}
+
+priv fn bt_contains_line(lines: Vec<str>, want: str) -> bool {
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if lines[i] == want {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bt_count_prefix_lines(lines: Vec<str>, prefix: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if bt_starts_with(lines[i], prefix) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn bt_count_param_fields(lines: Vec<str>) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if bt_starts_with(lines[i], "    uint p") && !bt_starts_with(lines[i], "    uint pr_") {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn bt_blake3_hex(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+priv fn bt_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffffffffu32
+    let i: u64 = 0u64
+    while i < data.len() {
+        let c = crc ^ data[i].to_u32()
+        let bit: u64 = 0u64
+        while bit < 8u64 {
+            if (c & 1u32) != 0u32 {
+                c = 0xedb88320u32 ^ (c >> 1u32)
+            } else {
+                c = c >> 1u32
+            }
+            bit += 1u64
+        }
+        crc = c
+        i += 1u64
+    }
+    crc ^ 0xffffffffu32
+}
+
+priv struct BtPng {
+    priv width: u32
+    priv height: u32
+    priv depth: u8
+    priv color_type: u8
+    priv compression: u8
+    priv filter_method: u8
+    priv interlace: u8
+    priv idat: Vec<u8>
+    priv chunks: u32
+    priv saw_ihdr: bool
+    priv saw_idat: bool
+    priv saw_end: bool
+}
+
+priv fn bt_parse_png(data: [u8]) -> BtPng {
+    assert(data.len() >= 8u64)
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let si: u64 = 0u64
+    while si < 8u64 {
+        assert(data[si] == sig[si])
+        si += 1u64
+    }
+    let p = BtPng {
+        width: 0u32,
+        height: 0u32,
+        depth: 0u8,
+        color_type: 0u8,
+        compression: 0u8,
+        filter_method: 0u8,
+        interlace: 0u8,
+        idat: Vec.new<u8>(),
+        chunks: 0u32,
+        saw_ihdr: false,
+        saw_idat: false,
+        saw_end: false,
+    }
+    let at: u64 = 8u64
+    while at < data.len() {
+        assert(!p.saw_end)
+        assert(at + 12u64 <= data.len())
+        let len = std.bytes.load_u32_be(data, at).to_u64()
+        let payload = at + 8u64
+        let endp = payload + len
+        assert(endp + 4u64 <= data.len())
+        let stored = std.bytes.load_u32_be(data, endp)
+        let crc_buf = Vec.with_capacity<u8>(4u64 + len)
+        crc_buf.push_byte(data[at + 4u64])
+        crc_buf.push_byte(data[at + 5u64])
+        crc_buf.push_byte(data[at + 6u64])
+        crc_buf.push_byte(data[at + 7u64])
+        crc_buf.push_bytes(data[payload..endp])
+        assert(bt_crc32(crc_buf.view_of()) == stored)
+        let t0 = data[at + 4u64]
+        let t1 = data[at + 5u64]
+        let t2 = data[at + 6u64]
+        let t3 = data[at + 7u64]
+        p.chunks += 1u32
+        if t0 == 73u8 && t1 == 72u8 && t2 == 68u8 && t3 == 82u8 {
+            assert(!p.saw_ihdr)
+            assert(p.chunks == 1u32)
+            assert(len == 13u64)
+            p.saw_ihdr = true
+            p.width = std.bytes.load_u32_be(data, payload)
+            p.height = std.bytes.load_u32_be(data, payload + 4u64)
+            p.depth = data[payload + 8u64]
+            p.color_type = data[payload + 9u64]
+            p.compression = data[payload + 10u64]
+            p.filter_method = data[payload + 11u64]
+            p.interlace = data[payload + 12u64]
+        } else if t0 == 73u8 && t1 == 68u8 && t2 == 65u8 && t3 == 84u8 {
+            assert(p.saw_ihdr)
+            p.saw_idat = true
+            p.idat.push_bytes(data[payload..endp])
+        } else if t0 == 73u8 && t1 == 69u8 && t2 == 78u8 && t3 == 68u8 {
+            assert(len == 0u64)
+            assert(p.saw_idat)
+            assert(endp + 4u64 == data.len())
+            p.saw_end = true
+        } else {
+            assert(false)
+        }
+        at = endp + 4u64
+    }
+    assert(at == data.len())
+    assert(p.saw_ihdr)
+    assert(p.saw_idat)
+    assert(p.saw_end)
+    p
+}
+
+priv fn bt_inflate_zlib(data: [u8]) -> Vec<u8> {
+    let res: Result<Vec<u8>, std.compress.deflate.Error> = try std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options.default())
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn bt_slice_str(data: [u8], from: u64, to: u64) -> str {
+    try { std.bytes.to_str(data[from..to])? } catch { _ => {
+        assert(false)
+        ""
+    } }
+}
+
+priv fn bt_exr_header_end(data: [u8]) -> u64 {
+    let at: u64 = 8u64
+    while at + 1u64 < data.len() {
+        if data[at] == 0u8 {
+            return at
+        }
+        while data[at] != 0u8 {
+            at += 1u64
+        }
+        at += 1u64
+        while data[at] != 0u8 {
+            at += 1u64
+        }
+        at += 1u64
+        let size = std.bytes.load_u32_le(data, at).to_u64()
+        at += 4u64 + size
+    }
+    assert(false)
+    0u64
+}
+
+priv struct BtExrAttr {
+    priv found: bool
+    priv kind: str
+    priv value_at: u64
+    priv size: u32
+}
+
+priv fn bt_exr_find(data: [u8], header_end: u64, want: str) -> BtExrAttr {
+    let out = BtExrAttr { found: false, kind: "", value_at: 0u64, size: 0u32 }
+    let at: u64 = 8u64
+    while at < header_end {
+        let name_start = at
+        while data[at] != 0u8 {
+            at += 1u64
+        }
+        let name_end = at
+        at += 1u64
+        let kind_start = at
+        while data[at] != 0u8 {
+            at += 1u64
+        }
+        let kind_end = at
+        at += 1u64
+        let size = std.bytes.load_u32_le(data, at)
+        at += 4u64
+        let name_len = name_end - name_start
+        let want_bytes = std.bytes.of_str(want)
+        let same = name_len == want_bytes.len()
+        if same {
+            let ni: u64 = 0u64
+            while ni < name_len {
+                if data[name_start + ni] != want_bytes[ni] {
+                    same = false
+                }
+                ni += 1u64
+            }
+        }
+        if same {
+            out.found = true
+            out.kind = bt_slice_str(data, kind_start, kind_end)
+            out.value_at = at
+            out.size = size
+            return out
+        }
+        at += size.to_u64()
+    }
+    out
+}
+
+priv fn bt_encode_ok(b: Bake, index: u64) -> Vec<u8> {
+    let res: Result<Vec<u8>, Error> = try b.encode_map(index)
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn bt_encode_err(b: Bake, index: u64) -> str {
+    let res: Result<Vec<u8>, Error> = try b.encode_map(index)
+    match res {
+        .Ok(_) => "",
+        .Err(e) => e.message,
+    }
+}
+
+priv fn bt_wrap_reference(prog: graphics.shaders.ComputeProgram, words: u32) -> str {
+    let args: Vec<str> = []
+    let i: u32 = 0u32
+    while i < words {
+        args.push("pr_params.p${i}")
+        i += 1u32
+    }
+    let cs: Result<graphics.shaders.ComputeSlang, graphics.shaders.MissingInput> = try prog.slang("cs_main", args)
+    let source = match cs {
+        .Ok(c) => c.source.clone(),
+        .Err(_) => {
+            assert(false)
+            ""
+        }
+    }
+    let out = "struct PrParams {\n"
+    let j: u32 = 0u32
+    while j < words {
+        out.push("    uint p${j};\n")
+        j += 1u32
+    }
+    out.push("};\n")
+    out.push("[[vk::binding(0, 0)]] ConstantBuffer<PrParams> pr_params : register(b0, space0);\n")
+    out.push(source)
+    out
+}
+
+test "settings defaults map format roundtrips and validation order" {
+    let d = Settings.default()
+    assert(d.resolution == 1024u32)
+    assert(d.maps.len() == 1u64 && d.maps[0] == MapKind.Normal)
+    assert(d.format == Format.Png8)
+    assert(!d.directx)
+    assert(d.aa == 1u32)
+    assert(d.ao_samples == 16u32)
+    assert(d.ao_distance == 1.0f32)
+    assert(d.cage_extrusion == 0.1f32)
+    assert(d.max_ray_distance == 0.1f32)
+    assert(d.margin_px == 16u32)
+    assert(bt_validate_ok(Settings.default()))
+
+    let all_maps: [MapKind] = [
+        MapKind.Normal,
+        MapKind.ObjectNormal,
+        MapKind.Ao,
+        MapKind.BentNormal,
+        MapKind.Curvature,
+        MapKind.Thickness,
+        MapKind.Height,
+        MapKind.MaterialId,
+        MapKind.VertexColor,
+    ]
+    let names: [str] = [
+        "normal",
+        "object_normal",
+        "ao",
+        "bent_normal",
+        "curvature",
+        "thickness",
+        "height",
+        "material_id",
+        "vertex_color",
+    ]
+    let mi: u64 = 0u64
+    while mi < 9u64 {
+        let m = all_maps[mi]
+        assert(MapKind.to_u32(m) == mi.to_u32())
+        assert(MapKind.name(m) == names[mi])
+        match MapKind.from_u32(mi.to_u32()) {
+            .Some(back) => assert(back == m),
+            .None => assert(false),
+        }
+        mi += 1u64
+    }
+    assert(MapKind.from_u32(9u32) is .None)
+    assert(MapKind.from_u32(0xffffffffu32) is .None)
+
+    let all_formats: [Format] = [Format.Png8, Format.Png16, Format.Exr32]
+    let exts: [str] = ["png", "png", "exr"]
+    let fi: u64 = 0u64
+    while fi < 3u64 {
+        let f = all_formats[fi]
+        assert(Format.to_u32(f) == fi.to_u32())
+        assert(Format.extension(f) == exts[fi])
+        match Format.from_u32(fi.to_u32()) {
+            .Some(back) => assert(back == f),
+            .None => assert(false),
+        }
+        fi += 1u64
+    }
+    assert(Format.from_u32(3u32) is .None)
+
+    // Valid boundaries.
+    let ok = bt_defaults()
+    ok.resolution = 1u32
+    assert(bt_validate_ok(ok))
+    ok.resolution = 4096u32
+    assert(bt_validate_ok(ok))
+    ok.resolution = 1024u32
+    ok.maps = bt_maps(all_maps)
+    assert(bt_validate_ok(ok))
+    ok.maps = bt_maps([MapKind.Ao, MapKind.Height])
+    ok.aa = 2u32
+    assert(bt_validate_ok(ok))
+    ok.aa = 4u32
+    assert(bt_validate_ok(ok))
+    ok.ao_samples = 1u32
+    assert(bt_validate_ok(ok))
+    ok.ao_samples = 64u32
+    assert(bt_validate_ok(ok))
+    ok.margin_px = 0u32
+    assert(bt_validate_ok(ok))
+    ok.margin_px = 64u32
+    assert(bt_validate_ok(ok))
+    ok.cage_extrusion = 0.0f32
+    assert(bt_validate_ok(ok))
+
+    // Exact messages and validation order.
+    let s = bt_defaults()
+    s.resolution = 0u32
+    assert(bt_validate_msg(s) == "resolution must be 1..4096")
+    s.resolution = 4097u32
+    assert(bt_validate_msg(s) == "resolution must be 1..4096")
+    s.resolution = 0u32
+    s.aa = 3u32
+    assert(bt_validate_msg(s) == "resolution must be 1..4096")
+
+    let s2 = bt_defaults()
+    s2.maps = Vec.new<MapKind>()
+    assert(bt_validate_msg(s2) == "choose one or more distinct maps")
+    s2.maps = bt_maps([MapKind.Ao, MapKind.Normal, MapKind.Ao])
+    assert(bt_validate_msg(s2) == "choose one or more distinct maps")
+    s2.maps = Vec.new<MapKind>()
+    s2.aa = 3u32
+    assert(bt_validate_msg(s2) == "choose one or more distinct maps")
+
+    let s3 = bt_defaults()
+    s3.aa = 0u32
+    assert(bt_validate_msg(s3) == "aa must be 1, 2 or 4")
+    s3.aa = 3u32
+    assert(bt_validate_msg(s3) == "aa must be 1, 2 or 4")
+    s3.aa = 5u32
+    assert(bt_validate_msg(s3) == "aa must be 1, 2 or 4")
+    s3.aa = 3u32
+    s3.ao_samples = 0u32
+    assert(bt_validate_msg(s3) == "aa must be 1, 2 or 4")
+
+    let s4 = bt_defaults()
+    s4.ao_samples = 0u32
+    assert(bt_validate_msg(s4) == "ao_samples must be 1..64")
+    s4.ao_samples = 65u32
+    assert(bt_validate_msg(s4) == "ao_samples must be 1..64")
+    s4.ao_samples = 0u32
+    s4.margin_px = 65u32
+    assert(bt_validate_msg(s4) == "ao_samples must be 1..64")
+
+    let s5 = bt_defaults()
+    s5.margin_px = 65u32
+    assert(bt_validate_msg(s5) == "margin_px must be 0..64")
+    s5.margin_px = 65u32
+    s5.ao_distance = 0.0f32
+    assert(bt_validate_msg(s5) == "margin_px must be 0..64")
+
+    let dist_msg = "expected finite positive distances and non-negative cage_extrusion"
+    let s6 = bt_defaults()
+    s6.ao_distance = 0.0f32
+    assert(bt_validate_msg(s6) == dist_msg)
+    s6.ao_distance = -1.0f32
+    assert(bt_validate_msg(s6) == dist_msg)
+    s6.ao_distance = std.f32.NAN
+    assert(bt_validate_msg(s6) == dist_msg)
+    s6.ao_distance = std.f32.INFINITY
+    assert(bt_validate_msg(s6) == dist_msg)
+    s6.ao_distance = 1.0f32
+    s6.max_ray_distance = 0.0f32
+    assert(bt_validate_msg(s6) == dist_msg)
+    s6.max_ray_distance = std.f32.NEG_INFINITY
+    assert(bt_validate_msg(s6) == dist_msg)
+    s6.max_ray_distance = std.f32.NAN
+    assert(bt_validate_msg(s6) == dist_msg)
+    s6.max_ray_distance = 0.1f32
+    s6.cage_extrusion = -0.001f32
+    assert(bt_validate_msg(s6) == dist_msg)
+    s6.cage_extrusion = std.f32.NAN
+    assert(bt_validate_msg(s6) == dist_msg)
+    s6.cage_extrusion = std.f32.INFINITY
+    assert(bt_validate_msg(s6) == dist_msg)
+}
+
+test "prepare_bake rejects invalid settings meshes cages and UV layouts" {
+    let color = [0.25f32, 0.75f32, 1.0f32]
+    let mat = 0x432123u32
+    let low = bt_flat_low(color, mat)
+    let low_s = low.view_of()
+    let no_high: Option<[Triangle]> = .None
+    let no_cage: Option<[Triangle]> = .None
+
+    // Settings are validated before geometry.
+    let bad_s = bt_defaults()
+    bad_s.aa = 3u32
+    assert(bt_prepare_err(low_s, no_high, no_cage, bad_s) == "aa must be 1, 2 or 4")
+
+    // Empty low and empty high.
+    let empty: [Triangle] = []
+    assert(bt_prepare_err(empty, no_high, no_cage, bt_defaults()) == "expected 1..650000 triangles per mesh")
+    let empty_high: Option<[Triangle]> = .Some(empty)
+    assert(bt_prepare_err(low_s, empty_high, no_cage, bt_defaults()) == "expected 1..650000 triangles per mesh")
+
+    // Cage requires high and matching low topology.
+    let one_tri: [Triangle] = [low[0]]
+    let cage_short: Option<[Triangle]> = .Some(one_tri)
+    let high_opt: Option<[Triangle]> = .Some(low_s)
+    assert(bt_prepare_err(low_s, no_high, high_opt, bt_defaults()) == "cage requires high and matching low topology")
+    assert(bt_prepare_err(low_s, high_opt, cage_short, bt_defaults()) == "cage requires high and matching low topology")
+
+    // Invalid cage positions.
+    let bad_cage = bt_flat_low(color, mat)
+    bad_cage[0].corners[1].position[2] = std.f32.NAN
+    let bad_cage_s = bad_cage.view_of()
+    let bad_cage_opt: Option<[Triangle]> = .Some(bad_cage_s)
+    assert(bt_prepare_err(low_s, high_opt, bad_cage_opt, bt_defaults()) == "invalid cage positions")
+
+    // Zero normal, NaN UV, and non-finite corner fields.
+    let zero_n = bt_flat_low(color, mat)
+    zero_n[0].corners[0].normal = [0.0f32, 0.0f32, 0.0f32]
+    assert(bt_prepare_err(zero_n.view_of(), no_high, no_cage, bt_defaults()) == "invalid corner or zero normal")
+    let zero_n_high = bt_flat_low(color, mat)
+    zero_n_high[1].corners[2].normal = [0.0f32, 0.0f32, 0.0f32]
+    let zero_n_high_opt: Option<[Triangle]> = .Some(zero_n_high.view_of())
+    assert(bt_prepare_err(low_s, zero_n_high_opt, no_cage, bt_defaults()) == "invalid corner or zero normal")
+    let nan_uv = bt_flat_low(color, mat)
+    nan_uv[0].corners[1].uv[0] = std.f32.NAN
+    assert(bt_prepare_err(nan_uv.view_of(), no_high, no_cage, bt_defaults()) == "invalid corner or zero normal")
+    let inf_pos = bt_flat_low(color, mat)
+    inf_pos[0].corners[2].position[1] = std.f32.INFINITY
+    assert(bt_prepare_err(inf_pos.view_of(), no_high, no_cage, bt_defaults()) == "invalid corner or zero normal")
+    let nan_color = bt_flat_low(color, mat)
+    nan_color[0].corners[0].color[0] = std.f32.NAN
+    assert(bt_prepare_err(nan_color.view_of(), no_high, no_cage, bt_defaults()) == "invalid corner or zero normal")
+
+    // Material index must fit RGB24 (strictly below 1 << 24).
+    let big_mat = bt_flat_low(color, 16777216u32)
+    assert(bt_prepare_err(big_mat.view_of(), no_high, no_cage, bt_defaults()) == "material index exceeds RGB24")
+    let max_mat = bt_flat_low(color, 16777215u32)
+    let prep_max = bt_prepare_ok(max_mat.view_of(), no_high, no_cage, bt_defaults())
+    assert(prep_max.scene.high[3u64] == std.f32.to_bits(std.u32.to_f32(16777215u32)))
+
+    // Collapsed source extent.
+    let collapsed = bt_flat_low(color, mat)
+    let ci: u64 = 0u64
+    while ci < 2u64 {
+        let k: u64 = 0u64
+        while k < 3u64 {
+            collapsed[ci].corners[k].position = [0.0f32, 0.0f32, 0.0f32]
+            k += 1u64
+        }
+        ci += 1u64
+    }
+    assert(bt_prepare_err(collapsed.view_of(), no_high, no_cage, bt_defaults()) == "source has zero or non-finite extent")
+    // Low has extent, high (the source) collapses.
+    let collapsed_high = bt_flat_low(color, mat)
+    let ch: u64 = 0u64
+    while ch < 2u64 {
+        let k: u64 = 0u64
+        while k < 3u64 {
+            collapsed_high[ch].corners[k].position = [0.0f32, 0.0f32, 0.0f32]
+            k += 1u64
+        }
+        ch += 1u64
+    }
+    let collapsed_high_opt: Option<[Triangle]> = .Some(collapsed_high.view_of())
+    assert(bt_prepare_err(low_s, collapsed_high_opt, no_cage, bt_defaults()) == "source has zero or non-finite extent")
+
+    // UVs wholly outside [0,1] are clipped away.
+    let outside = bt_flat_low(color, mat)
+    let oi: u64 = 0u64
+    while oi < 2u64 {
+        let k: u64 = 0u64
+        while k < 3u64 {
+            outside[oi].corners[k].uv = [outside[oi].corners[k].uv[0] + 2.0f32, outside[oi].corners[k].uv[1]]
+            k += 1u64
+        }
+        oi += 1u64
+    }
+    assert(bt_prepare_err(outside.view_of(), no_high, no_cage, bt_defaults()) == "no nondegenerate UV triangles in [0,1]")
+
+    // Degenerate UV triangles (zero UV area) are dropped.
+    let deg_uv = bt_flat_low(color, mat)
+    let di: u64 = 0u64
+    while di < 2u64 {
+        let k: u64 = 0u64
+        while k < 3u64 {
+            deg_uv[di].corners[k].uv = [0.25f32, 0.25f32]
+            k += 1u64
+        }
+        di += 1u64
+    }
+    assert(bt_prepare_err(deg_uv.view_of(), no_high, no_cage, bt_defaults()) == "no nondegenerate UV triangles in [0,1]")
+    let collinear_uv = bt_flat_low(color, mat)
+    let vi: u64 = 0u64
+    while vi < 2u64 {
+        collinear_uv[vi].corners[0].uv = [0.0f32, 0.0f32]
+        collinear_uv[vi].corners[1].uv = [0.5f32, 0.5f32]
+        collinear_uv[vi].corners[2].uv = [1.0f32, 1.0f32]
+        vi += 1u64
+    }
+    assert(bt_prepare_err(collinear_uv.view_of(), no_high, no_cage, bt_defaults()) == "no nondegenerate UV triangles in [0,1]")
+
+    // Excessive UV overlap: 62 full-atlas triangles at 4096 exceed 16M tile refs.
+    let huge = Vec.new<Triangle>()
+    let copies: u64 = 0u64
+    while copies < 31u64 {
+        bt_append(mut huge, bt_flat_low(color, mat))
+        copies += 1u64
+    }
+    assert(huge.len() == 62u64)
+    let big_s = bt_defaults()
+    big_s.resolution = 4096u32
+    big_s.maps = bt_maps([MapKind.Normal])
+    assert(bt_prepare_err(huge.view_of(), no_high, no_cage, big_s) == "excessive UV overlap")
+}
+
+test "prepare_bake BVH bins lookup bias and packed word layout" {
+    let color = [0.25f32, 0.75f32, 1.0f32]
+    let mat = 0x432123u32
+    let low = bt_flat_low(color, mat)
+    let s = bt_defaults()
+    s.resolution = 8u32
+    s.max_ray_distance = 0.5f32
+    s.cage_extrusion = 0.1f32
+    let prep = bt_prepare_ok(low.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, s)
+    let sc = prep.scene
+    assert(sc.self_bake)
+    assert(sc.low.len() == 96u64)
+    assert(sc.high.len() == 72u64)
+    assert(sc.node_count == 1u32)
+    assert(sc.nodes.len() == 8u64)
+    // Root leaf over the two triangles: bounds [-1,1] x [-1,1] x [0,0].
+    assert(std.f32.from_bits(sc.nodes[0u64]) == -1.0f32)
+    assert(std.f32.from_bits(sc.nodes[1u64]) == -1.0f32)
+    assert(std.f32.from_bits(sc.nodes[2u64]) == 0.0f32)
+    assert(sc.nodes[3u64] == 0u32)
+    assert(std.f32.from_bits(sc.nodes[4u64]) == 1.0f32)
+    assert(std.f32.from_bits(sc.nodes[5u64]) == 1.0f32)
+    assert(std.f32.from_bits(sc.nodes[6u64]) == 0.0f32)
+    assert(sc.nodes[7u64] == 2u32)
+    assert(bt_near(sc.bias, 2.0e-6f32, 1.0e-9f32))
+    assert(bt_near(sc.scale, 0.5f32, 1.0e-7f32))
+    assert(sc.active_tiles == 1u32)
+    assert(sc.tiles.len() == 1u64 && sc.tiles[0] == 0u32)
+    assert(sc.lookup.len() == 1u64 && sc.lookup[0] == 0u32)
+    // One tile: bins = [start=2, end=4, tri0, tri1].
+    assert(sc.bins.len() == 4u64)
+    assert(sc.bins[0] == 2u32)
+    assert(sc.bins[1] == 4u32)
+    assert(sc.bins[2] == 0u32)
+    assert(sc.bins[3] == 1u32)
+
+    // Low layout: p[4], n[4], t[4], cage[4] as f32 bits.
+    let lbase = 0u64
+    assert(bt_low_f32(prep, lbase + 0u64) == -1.0f32)
+    assert(bt_low_f32(prep, lbase + 1u64) == -1.0f32)
+    assert(bt_low_f32(prep, lbase + 2u64) == 0.0f32)
+    assert(bt_near(bt_low_f32(prep, lbase + 3u64), 0.0f32, 1.0e-7f32))
+    assert(bt_near3([bt_low_f32(prep, lbase + 4u64), bt_low_f32(prep, lbase + 5u64), bt_low_f32(prep, lbase + 6u64)], [0.0f32, 0.0f32, 1.0f32], 1.0e-6f32))
+    assert(bt_near(bt_low_f32(prep, lbase + 7u64), 8.0f32, 1.0e-6f32))
+    let tan0 = bt_tangent(prep, 0u64, 0u64)
+    assert(bt_near3(bt_tangent3(tan0), [1.0f32, 0.0f32, 0.0f32], 1.0e-5f32))
+    assert(bt_near(tan0[3], 1.0f32, 1.0e-7f32))
+    // Self-bake cage word keeps the BVH face index; default extrusion along +Z.
+    assert(bt_near(bt_low_f32(prep, lbase + 12u64), 0.0f32, 1.0e-7f32))
+    assert(bt_near(bt_low_f32(prep, lbase + 13u64), 0.0f32, 1.0e-7f32))
+    assert(bt_near(bt_low_f32(prep, lbase + 14u64), 0.1f32, 1.0e-6f32))
+    assert(bt_low_f32(prep, lbase + 15u64) == 0.0f32)
+
+    // High layout: p[4] (material in w), n[4] (curvature in w), color[4].
+    assert(sc.high[3u64] == std.f32.to_bits(std.u32.to_f32(mat)))
+    assert(sc.high[7u64] == std.f32.to_bits(0.5f32))
+    assert(sc.high[8u64] == std.f32.to_bits(0.25f32))
+    assert(sc.high[9u64] == std.f32.to_bits(0.75f32))
+    assert(sc.high[10u64] == std.f32.to_bits(1.0f32))
+    assert(sc.high[11u64] == std.f32.to_bits(0.0f32))
+    assert(bt_high_words(prep) == 6u64)
+}
+
+test "prepare_bake MikkTSpace tangents flat mirrored tilted and shared" {
+    let color = [0.25f32, 0.75f32, 1.0f32]
+    let mat = 0x432123u32
+    let s = bt_defaults()
+    s.resolution = 8u32
+
+    // Flat quad: tangent +X, handedness +1, bitangent +Y.
+    let flat = bt_flat_low(color, mat)
+    let pf = bt_prepare_ok(flat.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, s)
+    let n_flat = [0.0f32, 0.0f32, 1.0f32]
+    let flat_t = bt_tangent(pf, 0u64, 0u64)
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        let ci: u64 = 0u64
+        while ci < 3u64 {
+            let t4 = bt_tangent(pf, fi, ci)
+            let t = bt_tangent3(t4)
+            assert(bt_near(bt_len3(t), 1.0f32, 1.0e-5f32))
+            assert(bt_abs(bt_dot3(t, n_flat)) < 1.0e-5f32)
+            assert(bt_near3(t, [1.0f32, 0.0f32, 0.0f32], 1.0e-5f32))
+            assert(bt_near(t4[3], 1.0f32, 1.0e-7f32))
+            let bitan = bt_scale3(bt_cross3(n_flat, t), t4[3])
+            assert(bt_near3(bitan, [0.0f32, 1.0f32, 0.0f32], 1.0e-5f32))
+            assert(bt_near(bt_dot3(bt_cross3(t, bitan), n_flat), 1.0f32, 1.0e-5f32))
+            ci += 1u64
+        }
+        fi += 1u64
+    }
+
+    // Mirrored U: tangent flips to -X and handedness sign flips to -1, so the
+    // reconstructed bitangent remains +Y.
+    let mir = bt_quad_axis([0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], color, mat, true)
+    let pm = bt_prepare_ok(mir.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, s)
+    let mfi: u64 = 0u64
+    while mfi < 2u64 {
+        let ci: u64 = 0u64
+        while ci < 3u64 {
+            let t4 = bt_tangent(pm, mfi, ci)
+            let t = bt_tangent3(t4)
+            assert(bt_near3(t, [-1.0f32, 0.0f32, 0.0f32], 1.0e-5f32))
+            assert(bt_near(t4[3], -1.0f32, 1.0e-7f32))
+            assert(flat_t[3] * t4[3] < -0.999f32)
+            let bitan = bt_scale3(bt_cross3(n_flat, t), t4[3])
+            assert(bt_near3(bitan, [0.0f32, 1.0f32, 0.0f32], 1.0e-5f32))
+            ci += 1u64
+        }
+        mfi += 1u64
+    }
+
+    // Tilted plane with shared vertices: orthonormal in-plane tangent/bitangent.
+    let a_t = [0.6f32, 0.0f32, 0.8f32]
+    let b_t = [0.0f32, 1.0f32, 0.0f32]
+    let n_t = bt_normalize3(bt_cross3(a_t, b_t))
+    let tilt = bt_quad_axis([0.0f32, 0.0f32, 0.0f32], a_t, b_t, color, mat, false)
+    let pt = bt_prepare_ok(tilt.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, s)
+    let t00 = bt_tangent(pt, 0u64, 0u64)
+    let t02 = bt_tangent(pt, 0u64, 2u64)
+    let t10 = bt_tangent(pt, 1u64, 0u64)
+    let t12 = bt_tangent(pt, 1u64, 2u64)
+    // Shared corners (position + normal + uv) weld to one tangent.
+    assert(bt_near3(bt_tangent3(t00), bt_tangent3(t02), 1.0e-6f32))
+    assert(bt_near3(bt_tangent3(t00), bt_tangent3(t10), 1.0e-6f32))
+    assert(bt_near3(bt_tangent3(t02), bt_tangent3(t12), 1.0e-6f32))
+    let ti: u64 = 0u64
+    while ti < 2u64 {
+        let ci: u64 = 0u64
+        while ci < 3u64 {
+            let t4 = bt_tangent(pt, ti, ci)
+            let t = bt_tangent3(t4)
+            assert(bt_near(bt_len3(t), 1.0f32, 1.0e-5f32))
+            assert(bt_abs(bt_dot3(t, n_t)) < 1.0e-5f32)
+            assert(bt_near(t4[3], 1.0f32, 1.0e-7f32))
+            assert(bt_near3(t, a_t, 1.0e-5f32))
+            let bitan = bt_scale3(bt_cross3(n_t, t), t4[3])
+            assert(bt_near3(bitan, b_t, 1.0e-5f32))
+            ci += 1u64
+        }
+        ti += 1u64
+    }
+
+    // Tilted mirrored shared-vertex mesh: sign and bitangent flip behavior.
+    let tilt_m = bt_quad_axis([0.0f32, 0.0f32, 0.0f32], a_t, b_t, color, mat, true)
+    let ptm = bt_prepare_ok(tilt_m.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, s)
+    let tmi: u64 = 0u64
+    while tmi < 2u64 {
+        let ci: u64 = 0u64
+        while ci < 3u64 {
+            let t4 = bt_tangent(ptm, tmi, ci)
+            let t = bt_tangent3(t4)
+            assert(bt_near3(t, bt_scale3(a_t, -1.0f32), 1.0e-5f32))
+            assert(bt_near(t4[3], -1.0f32, 1.0e-7f32))
+            let bitan = bt_scale3(bt_cross3(n_t, t), t4[3])
+            assert(bt_near3(bitan, b_t, 1.0e-5f32))
+            ci += 1u64
+        }
+        tmi += 1u64
+    }
+
+    // Skewed UV basis (dP/dv not parallel to bitangent): still unit ortho + handedness.
+    let skew = bt_quad_axis([0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.6f32, 0.8f32, 0.0f32], color, mat, false)
+    let ps = bt_prepare_ok(skew.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, s)
+    let si: u64 = 0u64
+    while si < 2u64 {
+        let ci: u64 = 0u64
+        while ci < 3u64 {
+            let t4 = bt_tangent(ps, si, ci)
+            let t = bt_tangent3(t4)
+            assert(bt_near(bt_len3(t), 1.0f32, 1.0e-5f32))
+            assert(bt_abs(bt_dot3(t, n_flat)) < 1.0e-5f32)
+            assert(bt_near(t4[3], 1.0f32, 1.0e-7f32))
+            let bitan = bt_scale3(bt_cross3(n_flat, t), t4[3])
+            assert(bt_near(bt_dot3(bt_cross3(t, bitan), n_flat), 1.0f32, 1.0e-5f32))
+            ci += 1u64
+        }
+        si += 1u64
+    }
+}
+
+test "programs manifests and shader sources invariant" {
+    let pb = prog_bake()
+    let pp = prog_pad()
+    let tb = pb.threads()
+    let tp = pp.threads()
+    assert(tb[0] == 8u32 && tb[1] == 8u32 && tb[2] == 1u32)
+    assert(tp[0] == 8u32 && tp[1] == 8u32 && tp[2] == 1u32)
+    assert(pb.is_precise_all())
+    assert(pp.is_precise_all())
+    assert(!pb.has_atomics())
+    assert(!pp.has_atomics())
+    assert(!pb.has_barriers())
+    assert(!pp.has_barriers())
+    assert(!pb.uses_subgroups())
+    assert(!pp.uses_subgroups())
+    assert(pb.samplers().len() == 0u64)
+    assert(pp.samplers().len() == 0u64)
+    assert(pb.function_count() >= 1u64)
+
+    let mb = pb.manifest()
+    let mp = pp.manifest()
+    let ms: u32 = 0u32
+    while ms < 5u32 {
+        assert(mb.find("pr_ubuf${ms}") is .Some)
+        ms += 1u32
+    }
+    assert(mb.find("pr_ubuf5") is .None)
+    assert(mb.find("pr_rwu0") is .Some)
+    assert(mb.find("pr_rwu1") is .Some)
+    assert(mb.find("pr_rwu2") is .None)
+    assert(mp.find("pr_ubuf0") is .Some)
+    assert(mp.find("pr_ubuf1") is .None)
+    assert(mp.find("pr_rwu0") is .Some)
+    assert(mp.find("pr_rwu1") is .None)
+    assert(mb == prog_bake().manifest())
+    assert(mp == prog_pad().manifest())
+
+    let src_res: Result<Vec<(str, str, str)>, Error> = try shader_sources()
+    let srcs = match src_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert(false)
+            Vec.new<(str, str, str)>()
+        }
+    }
+    assert(srcs.len() == 2u64)
+    let bake_src = ""
+    let bake_hash = ""
+    let pad_src = ""
+    let pad_hash = ""
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let item = srcs[i]
+        if item.0 == "bake" {
+            bake_src = item.1.clone()
+            bake_hash = item.2.clone()
+        } else if item.0 == "pad" {
+            pad_src = item.1.clone()
+            pad_hash = item.2.clone()
+        } else {
+            assert(false)
+        }
+        i += 1u64
+    }
+    assert(bake_src.len() > 0u64)
+    assert(pad_src.len() > 0u64)
+    assert(bake_src == bt_wrap_reference(pb, 28u32))
+    assert(pad_src == bt_wrap_reference(pp, 4u32))
+    assert(bake_hash.len() == 0u64 || bake_hash == bt_blake3_hex(bake_src))
+    assert(pad_hash.len() == 0u64 || pad_hash == bt_blake3_hex(pad_src))
+
+    let bake_lines = bake_src.lines()
+    let pad_lines = pad_src.lines()
+    assert(bt_contains_line(bake_lines, "struct PrParams {"))
+    assert(bt_contains_line(bake_lines, "};"))
+    assert(bt_contains_line(bake_lines, "[[vk::binding(0, 0)]] ConstantBuffer<PrParams> pr_params : register(b0, space0);"))
+    assert(bt_contains_line(pad_lines, "struct PrParams {"))
+    assert(bt_contains_line(pad_lines, "[[vk::binding(0, 0)]] ConstantBuffer<PrParams> pr_params : register(b0, space0);"))
+    assert(bt_count_param_fields(bake_lines) == 28u64)
+    assert(bt_count_param_fields(pad_lines) == 4u64)
+    assert(bt_count_prefix_lines(bake_lines, "[[vk::binding(") == 8u64)
+    assert(bt_count_prefix_lines(pad_lines, "[[vk::binding(") == 3u64)
+    let bs: u32 = 0u32
+    while bs < 5u32 {
+        assert(bt_contains_line(bake_lines, "[[vk::binding(${8u32 + bs}, 0)]] StructuredBuffer<uint> pr_ubuf${bs} : register(t${8u32 + bs}, space0);"))
+        bs += 1u32
+    }
+    let rs: u32 = 0u32
+    while rs < 2u32 {
+        assert(bt_contains_line(bake_lines, "[[vk::binding(${24u32 + rs}, 3)]] RWStructuredBuffer<uint> pr_rwu${rs} : register(u${24u32 + rs}, space3);"))
+        rs += 1u32
+    }
+    assert(bt_contains_line(pad_lines, "[[vk::binding(8, 0)]] StructuredBuffer<uint> pr_ubuf0 : register(t8, space0);"))
+    assert(bt_contains_line(pad_lines, "[[vk::binding(24, 3)]] RWStructuredBuffer<uint> pr_rwu0 : register(u24, space3);"))
+    let pi: u32 = 0u32
+    let bake_has_all = true
+    while pi < 28u32 {
+        if !bt_contains_line(bake_lines, "    uint p${pi};") {
+            bake_has_all = false
+        }
+        pi += 1u32
+    }
+    assert(bake_has_all)
+    let pj: u32 = 0u32
+    let pad_has_all = true
+    while pj < 4u32 {
+        if !bt_contains_line(pad_lines, "    uint p${pj};") {
+            pad_has_all = false
+        }
+        pj += 1u32
+    }
+    assert(pad_has_all)
+    let has_entry = false
+    let li: u64 = 0u64
+    while li < bake_lines.len() {
+        if bt_starts_with(bake_lines[li], "void cs_main(") {
+            has_entry = true
+        }
+        li += 1u64
+    }
+    assert(has_entry)
+    let pad_entry = false
+    li = 0u64
+    while li < pad_lines.len() {
+        if bt_starts_with(pad_lines[li], "void cs_main(") {
+            pad_entry = true
+        }
+        li += 1u64
+    }
+    assert(pad_entry)
+}
+
+test "bake_cpu flat self-bake maps and coverage" {
+    let color = [0.25f32, 0.75f32, 1.0f32]
+    let mat = 0x432123u32
+    let low = bt_flat_low(color, mat)
+    let s = bt_make(
+        8u32,
+        [
+            MapKind.Normal,
+            MapKind.ObjectNormal,
+            MapKind.Height,
+            MapKind.Curvature,
+            MapKind.MaterialId,
+            MapKind.VertexColor,
+            MapKind.Ao,
+        ],
+        Format.Exr32,
+        false,
+        1u32,
+        4u32,
+        8.0f32,
+        0.1f32,
+        0.1f32,
+        0u32,
+    )
+    let b = bt_bake_ok(low.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, s)
+    assert(b.metrics.covered == 64u32)
+    assert(b.metrics.adapter == "cpu")
+    assert(std.f64.is_finite(b.metrics.build_ms))
+    match b.metrics.padding_ms {
+        .Some(v) => assert(v == 0.0f64),
+        .None => assert(false),
+    }
+    assert(!bt_pixel_some(b, MapKind.Normal, 8u32, 0u32))
+    assert(!bt_pixel_some(b, MapKind.Normal, 0u32, 8u32))
+    assert(!bt_pixel_some(b, MapKind.BentNormal, 0u32, 0u32))
+
+    let y: u32 = 0u32
+    while y < 8u32 {
+        let x: u32 = 0u32
+        while x < 8u32 {
+            let nrm = bt_pixel_arr(b, MapKind.Normal, x, y)
+            assert(bt_near3(nrm, [0.5f32, 0.5f32, 1.0f32], 1.0e-5f32))
+            let obj = bt_pixel_arr(b, MapKind.ObjectNormal, x, y)
+            assert(bt_near3(obj, [0.5f32, 0.5f32, 1.0f32], 1.0e-5f32))
+            let hgt = bt_pixel_arr(b, MapKind.Height, x, y)
+            assert(bt_near3(hgt, [0.0f32, 0.0f32, 0.0f32], 1.0e-6f32))
+            let crv = bt_pixel_arr(b, MapKind.Curvature, x, y)
+            assert(bt_near3(crv, [0.5f32, 0.5f32, 0.5f32], 1.0e-5f32))
+            let mid = bt_pixel_arr(b, MapKind.MaterialId, x, y)
+            let r = (0x23u32).to_f32() / 255.0f32
+            let g = (0x21u32).to_f32() / 255.0f32
+            let bl = (0x43u32).to_f32() / 255.0f32
+            assert(bt_near3(mid, [r, g, bl], 1.0e-5f32))
+            let col = bt_pixel_arr(b, MapKind.VertexColor, x, y)
+            assert(bt_near3(col, color, 1.0e-5f32))
+            let ao = bt_pixel_arr(b, MapKind.Ao, x, y)
+            assert(bt_near3(ao, [1.0f32, 1.0f32, 1.0f32], 1.0e-5f32))
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+test "bake_cpu margin padding Euclidean tie-break and out-of-margin" {
+    let res = 8u32
+    let eps = 0.0625f32
+    let col_a = [0.25f32, 0.5f32, 0.75f32]
+    let col_b = [0.75f32, 0.5f32, 0.25f32]
+    let low = Vec.new<Triangle>()
+    bt_append(mut low, bt_pixel_quad(res, 1.0f32 + eps, 3.0f32 - eps, 4.0f32 + eps, 6.0f32 - eps, col_a, 1u32))
+    bt_append(mut low, bt_pixel_quad(res, 4.0f32 + eps, 6.0f32 - eps, 4.0f32 + eps, 6.0f32 - eps, col_b, 2u32))
+    let no_margin = bt_make(res, [MapKind.VertexColor], Format.Exr32, false, 1u32, 1u32, 1.0f32, 0.1f32, 0.1f32, 0u32)
+    let b0 = bt_bake_ok(low.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, no_margin)
+    assert(b0.metrics.covered == 8u32)
+    // Without margin only the 8 rasterised texels resolve.
+    let x0: u32 = 0u32
+    while x0 < 8u32 {
+        let y0: u32 = 0u32
+        while y0 < 8u32 {
+            let in_a = (x0 == 1u32 || x0 == 2u32) && (y0 == 4u32 || y0 == 5u32)
+            let in_b = (x0 == 4u32 || x0 == 5u32) && (y0 == 4u32 || y0 == 5u32)
+            if in_a {
+                assert(bt_near3(bt_pixel_arr(b0, MapKind.VertexColor, x0, y0), col_a, 1.0e-5f32))
+            } else if in_b {
+                assert(bt_near3(bt_pixel_arr(b0, MapKind.VertexColor, x0, y0), col_b, 1.0e-5f32))
+            } else {
+                assert(!bt_pixel_some(b0, MapKind.VertexColor, x0, y0))
+            }
+            y0 += 1u32
+        }
+        x0 += 1u32
+    }
+
+    let radius = 2u32
+    let with_margin = bt_make(res, [MapKind.VertexColor], Format.Exr32, false, 1u32, 1u32, 1.0f32, 0.1f32, 0.1f32, radius)
+    let b = bt_bake_ok(low.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, with_margin)
+    assert(b.metrics.covered == 8u32)
+    match b.metrics.padding_ms {
+        .Some(_) => {}
+        .None => assert(false),
+    }
+
+    let y: u32 = 0u32
+    while y < 8u32 {
+        let x: u32 = 8u32
+        while x > 0u32 {
+            x -= 1u32
+            // Reference Euclidean nearest covered texel, tie broken by seed = y*8+x+1.
+            let best_d2: u64 = 0xffffffffffffffffu64
+            let best_seed: u64 = 0xffffffffffffffffu64
+            let best_kind: u32 = 0u32
+            let cy: u32 = 4u32
+            while cy < 6u32 {
+                let cx: u32 = 1u32
+                while cx < 3u32 {
+                    let dx = x.to_i64() - cx.to_i64()
+                    let dy = y.to_i64() - cy.to_i64()
+                    let d2 = (dx * dx + dy * dy).to_u64()
+                    let seed = cy.to_u64() * 8u64 + cx.to_u64() + 1u64
+                    if d2 < best_d2 || (d2 == best_d2 && seed < best_seed) {
+                        best_d2 = d2
+                        best_seed = seed
+                        best_kind = 1u32
+                    }
+                    cx += 1u32
+                }
+                cx = 4u32
+                while cx < 6u32 {
+                    let dx = x.to_i64() - cx.to_i64()
+                    let dy = y.to_i64() - cy.to_i64()
+                    let d2 = (dx * dx + dy * dy).to_u64()
+                    let seed = cy.to_u64() * 8u64 + cx.to_u64() + 1u64
+                    if d2 < best_d2 || (d2 == best_d2 && seed < best_seed) {
+                        best_d2 = d2
+                        best_seed = seed
+                        best_kind = 2u32
+                    }
+                    cx += 1u32
+                }
+                cy += 1u32
+            }
+            let limit = radius.to_u64() * radius.to_u64()
+            if best_d2 <= limit {
+                if best_kind == 1u32 {
+                    assert(bt_near3(bt_pixel_arr(b, MapKind.VertexColor, x, y), col_a, 1.0e-5f32))
+                } else {
+                    assert(bt_near3(bt_pixel_arr(b, MapKind.VertexColor, x, y), col_b, 1.0e-5f32))
+                }
+            } else {
+                assert(!bt_pixel_some(b, MapKind.VertexColor, x, y))
+            }
+        }
+        y += 1u32
+    }
+
+    // Explicit tie-break and distance boundary checks.
+    // (3,4) is equidistant from A(2,4) and B(4,4); smaller seed A wins.
+    assert(bt_near3(bt_pixel_arr(b, MapKind.VertexColor, 3u32, 4u32), col_a, 1.0e-5f32))
+    assert(bt_near3(bt_pixel_arr(b, MapKind.VertexColor, 3u32, 5u32), col_a, 1.0e-5f32))
+    // Distance exactly 2 is inside, sqrt(5) is outside.
+    assert(bt_near3(bt_pixel_arr(b, MapKind.VertexColor, 2u32, 7u32), col_a, 1.0e-5f32))
+    assert(!bt_pixel_some(b, MapKind.VertexColor, 0u32, 7u32))
+    assert(!bt_pixel_some(b, MapKind.VertexColor, 7u32, 6u32))
+    assert(bt_near3(bt_pixel_arr(b, MapKind.VertexColor, 6u32, 4u32), col_b, 1.0e-5f32))
+    assert(bt_near3(bt_pixel_arr(b, MapKind.VertexColor, 4u32, 2u32), col_b, 1.0e-5f32))
+    assert(!bt_pixel_some(b, MapKind.VertexColor, 4u32, 1u32))
+}
+
+test "bake_cpu tilted high normal directx aa formats and height ramp" {
+    let low_col = [0.25f32, 0.75f32, 1.0f32]
+    let high_col = [0.4f32, 0.5f32, 0.6f32]
+    let mat = 0x432123u32
+    let a_hi = [2.0f32, 0.0f32, 0.2f32]
+    let b_hi = [0.0f32, 2.0f32, -0.4f32]
+    let hn = bt_normalize3(bt_cross3(a_hi, b_hi))
+    let high = bt_quad_axis([0.0f32, 0.0f32, 0.0f32], a_hi, b_hi, high_col, mat, false)
+    let cage = bt_quad_axis([0.0f32, 0.0f32, 0.5f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], low_col, mat, false)
+    let high_opt: Option<[Triangle]> = .Some(high.view_of())
+    let cage_opt: Option<[Triangle]> = .Some(cage.view_of())
+
+    let formats: [Format] = [Format.Png8, Format.Png16, Format.Exr32]
+    let aas: [u32] = [1u32, 2u32, 4u32]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let mirror = mi == 1u64
+        let low = bt_quad_axis([0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], low_col, mat, mirror)
+        let low_s = low.view_of()
+        let di: u64 = 0u64
+        while di < 2u64 {
+            let directx = di == 1u64
+            let fi: u64 = 0u64
+            while fi < 3u64 {
+                let fmt = formats[fi]
+                let aa = aas[fi]
+                let s = bt_make(8u32, [MapKind.Normal, MapKind.Height], fmt, directx, aa, 16u32, 1.0f32, 0.1f32, 0.5f32, 0u32)
+                let b = bt_bake_ok(low_s, high_opt, cage_opt, s)
+                assert(b.metrics.covered == 64u32)
+                let t_sign_x: f32 = if mirror { -1.0f32 } else { 1.0f32 }
+                let t_x = [t_sign_x, 0.0f32, 0.0f32]
+                let bitan_y: f32 = if directx { -1.0f32 } else { 1.0f32 }
+                let bitan = [0.0f32, bitan_y, 0.0f32]
+                let n_low = [0.0f32, 0.0f32, 1.0f32]
+                let tn = [bt_dot3(hn, t_x), bt_dot3(hn, bitan), bt_dot3(hn, n_low)]
+                let expected_n = [tn[0] * 0.5f32 + 0.5f32, tn[1] * 0.5f32 + 0.5f32, tn[2] * 0.5f32 + 0.5f32]
+                let norm_tol: f32 = if fmt == Format.Png8 { 0.004f32 } else { 2.0e-5f32 }
+                let height_tol: f32 = if fmt == Format.Png8 { 0.003f32 } else if fmt == Format.Png16 { 2.0e-5f32 } else { 2.0e-5f32 }
+                let y: u32 = 0u32
+                while y < 8u32 {
+                    let x: u32 = 0u32
+                    while x < 8u32 {
+                        let nrm = bt_pixel_arr(b, MapKind.Normal, x, y)
+                        assert(bt_near3(nrm, expected_n, norm_tol))
+                        let px = x.to_f32() + 0.5f32
+                        let py = y.to_f32() + 0.5f32
+                        let u_center = px / 4.0f32 - 1.0f32
+                        let v_center = 1.0f32 - py / 4.0f32
+                        let u_pos = if mirror { -u_center } else { u_center }
+                        let h = 0.1f32 * u_pos - 0.2f32 * v_center
+                        let expected_h: f32 = if fmt == Format.Exr32 { h } else { 0.5f32 + h }
+                        let hv = bt_pixel3(b, MapKind.Height, x, y)
+                        assert(bt_near(hv, expected_h, height_tol))
+                        x += 1u32
+                    }
+                    y += 1u32
+                }
+                fi += 1u64
+            }
+            di += 1u64
+        }
+        mi += 1u64
+    }
+}
+
+test "bake_cpu closed cage AO thickness material and vertex color" {
+    let color = [0.25f32, 0.75f32, 1.0f32]
+    let mat = 0x432123u32
+    let low = bt_flat_low(color, mat)
+    let high = Vec.new<Triangle>()
+    bt_append(mut high, bt_flat_low(color, mat))
+    let axes: [[f32; 3]; 3] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+    ]
+    let ai: u64 = 0u64
+    while ai < 3u64 {
+        let axis = axes[ai]
+        let u = [axis[1], axis[2], axis[0]]
+        let v = [axis[2], axis[0], axis[1]]
+        let pos = bt_scale3(axis, 1.0f32)
+        let neg = bt_scale3(axis, -1.0f32)
+        bt_append(mut high, bt_quad_axis(pos, u, v, color, mat, false))
+        bt_append(mut high, bt_quad_axis(neg, u, v, color, mat, false))
+        ai += 1u64
+    }
+    assert(high.len() == 14u64)
+    let s = bt_make(
+        8u32,
+        [MapKind.Ao, MapKind.Thickness, MapKind.MaterialId, MapKind.VertexColor, MapKind.Height],
+        Format.Exr32,
+        false,
+        1u32,
+        4u32,
+        8.0f32,
+        0.1f32,
+        0.1f32,
+        0u32,
+    )
+    let b = bt_bake_ok(low.view_of(), Option<[Triangle]>.Some(high.view_of()), Option<[Triangle]>.None, s)
+    assert(b.metrics.covered == 64u32)
+    let r = (0x23u32).to_f32() / 255.0f32
+    let g = (0x21u32).to_f32() / 255.0f32
+    let bl = (0x43u32).to_f32() / 255.0f32
+    let y: u32 = 0u32
+    while y < 8u32 {
+        let x: u32 = 0u32
+        while x < 8u32 {
+            assert(bt_near3(bt_pixel_arr(b, MapKind.Ao, x, y), [0.0f32, 0.0f32, 0.0f32], 1.0e-5f32))
+            assert(bt_near3(bt_pixel_arr(b, MapKind.Thickness, x, y), [0.125f32, 0.125f32, 0.125f32], 1.0e-5f32))
+            assert(bt_near3(bt_pixel_arr(b, MapKind.MaterialId, x, y), [r, g, bl], 1.0e-5f32))
+            assert(bt_near3(bt_pixel_arr(b, MapKind.VertexColor, x, y), color, 1.0e-5f32))
+            assert(bt_near3(bt_pixel_arr(b, MapKind.Height, x, y), [0.0f32, 0.0f32, 0.0f32], 1.0e-4f32))
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+test "encode_map PNG8 PNG16 and EXR32 byte exact" {
+    let color = [0.25f32, 0.75f32, 1.0f32]
+    let mat = 0x432123u32
+    let low = bt_flat_low(color, mat)
+
+    // PNG8: signature, IHDR, CRC32, zlib IDAT, exact RGB bytes.
+    let s8 = bt_make(8u32, [MapKind.Normal, MapKind.VertexColor, MapKind.MaterialId], Format.Png8, false, 1u32, 1u32, 1.0f32, 0.1f32, 0.1f32, 0u32)
+    let b8 = bt_bake_ok(low.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, s8)
+    let png0 = bt_encode_ok(b8, 0u64)
+    let png = bt_parse_png(png0.view_of())
+    assert(png.width == 8u32 && png.height == 8u32)
+    assert(png.depth == 8u8)
+    assert(png.color_type == 2u8)
+    assert(png.compression == 0u8 && png.filter_method == 0u8 && png.interlace == 0u8)
+    assert(png.chunks == 3u32)
+    let raw8 = bt_inflate_zlib(png.idat.view_of())
+    assert(raw8.len() == 8u64 * (1u64 + 8u64 * 3u64))
+    let y8: u64 = 0u64
+    while y8 < 8u64 {
+        assert(raw8[y8 * 25u64] == 0u8)
+        let x8: u64 = 0u64
+        while x8 < 8u64 {
+            let at = y8 * 25u64 + 1u64 + x8 * 3u64
+            assert(raw8[at] == 128u8 && raw8[at + 1u64] == 128u8 && raw8[at + 2u64] == 255u8)
+            x8 += 1u64
+        }
+        y8 += 1u64
+    }
+    let png1 = bt_encode_ok(b8, 1u64)
+    let p1 = bt_parse_png(png1.view_of())
+    let raw_v = bt_inflate_zlib(p1.idat.view_of())
+    y8 = 0u64
+    while y8 < 8u64 {
+        assert(raw_v[y8 * 25u64] == 0u8)
+        let x8: u64 = 0u64
+        while x8 < 8u64 {
+            let at = y8 * 25u64 + 1u64 + x8 * 3u64
+            assert(raw_v[at] == 64u8 && raw_v[at + 1u64] == 191u8 && raw_v[at + 2u64] == 255u8)
+            x8 += 1u64
+        }
+        y8 += 1u64
+    }
+    let png2 = bt_encode_ok(b8, 2u64)
+    let p2 = bt_parse_png(png2.view_of())
+    let raw_m = bt_inflate_zlib(p2.idat.view_of())
+    y8 = 0u64
+    while y8 < 8u64 {
+        let x8: u64 = 0u64
+        while x8 < 8u64 {
+            let at = y8 * 25u64 + 1u64 + x8 * 3u64
+            assert(raw_m[at] == 0x23u8 && raw_m[at + 1u64] == 0x21u8 && raw_m[at + 2u64] == 0x43u8)
+            x8 += 1u64
+        }
+        y8 += 1u64
+    }
+    assert(bt_encode_err(b8, 3u64) == "map index out of range")
+
+    // PNG16: 16-bit big-endian RGB scanlines with exact 16-bit values.
+    let s16 = bt_make(8u32, [MapKind.Normal, MapKind.VertexColor], Format.Png16, false, 1u32, 1u32, 1.0f32, 0.1f32, 0.1f32, 0u32)
+    let b16 = bt_bake_ok(low.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, s16)
+    let png16_0 = bt_encode_ok(b16, 0u64)
+    let p16 = bt_parse_png(png16_0.view_of())
+    assert(p16.width == 8u32 && p16.height == 8u32 && p16.depth == 16u8 && p16.color_type == 2u8)
+    let raw16 = bt_inflate_zlib(p16.idat.view_of())
+    assert(raw16.len() == 8u64 * (1u64 + 8u64 * 6u64))
+    let y16: u64 = 0u64
+    while y16 < 8u64 {
+        assert(raw16[y16 * 49u64] == 0u8)
+        let x16: u64 = 0u64
+        while x16 < 8u64 {
+            let at = y16 * 49u64 + 1u64 + x16 * 6u64
+            let r16 = std.bytes.load_u16_be(raw16.view_of(), at)
+            let g16 = std.bytes.load_u16_be(raw16.view_of(), at + 2u64)
+            let b16v = std.bytes.load_u16_be(raw16.view_of(), at + 4u64)
+            assert(r16 == 32768u16 && g16 == 32768u16 && b16v == 65535u16)
+            x16 += 1u64
+        }
+        y16 += 1u64
+    }
+    let png16_1 = bt_encode_ok(b16, 1u64)
+    let p16c = bt_parse_png(png16_1.view_of())
+    let raw16c = bt_inflate_zlib(p16c.idat.view_of())
+    y16 = 0u64
+    while y16 < 8u64 {
+        let x16: u64 = 0u64
+        while x16 < 8u64 {
+            let at = y16 * 49u64 + 1u64 + x16 * 6u64
+            let r16 = std.bytes.load_u16_be(raw16c.view_of(), at)
+            let g16 = std.bytes.load_u16_be(raw16c.view_of(), at + 2u64)
+            let b16v = std.bytes.load_u16_be(raw16c.view_of(), at + 4u64)
+            assert(r16 == 16384u16 && g16 == 49151u16 && b16v == 65535u16)
+            x16 += 1u64
+        }
+        y16 += 1u64
+    }
+
+    // EXR32: magic, version, all required attributes, offset table, planar
+    // B/G/R f32 scanlines with exact bits and pixel ordering.
+    let se = bt_make(8u32, [MapKind.Normal, MapKind.VertexColor], Format.Exr32, false, 1u32, 1u32, 1.0f32, 0.1f32, 0.1f32, 0u32)
+    let be = bt_bake_ok(low.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, se)
+    let exr0 = bt_encode_ok(be, 0u64)
+    let d = exr0.view_of()
+    assert(std.bytes.load_u32_le(d, 0u64) == 0x01312f76u32)
+    assert(std.bytes.load_u32_le(d, 4u64) == 2u32)
+    let hend = bt_exr_header_end(d)
+    let a_ch = bt_exr_find(d, hend, "channels")
+    assert(a_ch.found && a_ch.kind == "chlist" && a_ch.size == 55u32)
+    let ch_names: [str] = ["B", "G", "R"]
+    let cpos = a_ch.value_at
+    let off: u64 = 0u64
+    let ck: u64 = 0u64
+    while ck < 3u64 {
+        let ns = cpos + off
+        let ne = ns
+        while d[ne] != 0u8 {
+            ne += 1u64
+        }
+        assert(bt_slice_str(d, ns, ne) == ch_names[ck])
+        let p = ne + 1u64
+        assert(std.bytes.load_u32_le(d, p) == 2u32)
+        assert(d[p + 4u64] == 0u8)
+        assert(d[p + 5u64] == 0u8 && d[p + 6u64] == 0u8 && d[p + 7u64] == 0u8)
+        assert(std.bytes.load_u32_le(d, p + 8u64) == 1u32)
+        assert(std.bytes.load_u32_le(d, p + 12u64) == 1u32)
+        off += (ne - ns) + 1u64 + 16u64
+        ck += 1u64
+    }
+    assert(d[cpos + off] == 0u8)
+    assert(a_ch.value_at + a_ch.size.to_u64() == cpos + off + 1u64)
+
+    let a_cmp = bt_exr_find(d, hend, "compression")
+    assert(a_cmp.found && a_cmp.kind == "compression" && a_cmp.size == 1u32 && d[a_cmp.value_at] == 0u8)
+    let a_dw = bt_exr_find(d, hend, "dataWindow")
+    assert(a_dw.found && a_dw.kind == "box2i" && a_dw.size == 16u32)
+    assert(std.bytes.load_u32_le(d, a_dw.value_at) == 0u32)
+    assert(std.bytes.load_u32_le(d, a_dw.value_at + 4u64) == 0u32)
+    assert(std.bytes.load_u32_le(d, a_dw.value_at + 8u64) == 7u32)
+    assert(std.bytes.load_u32_le(d, a_dw.value_at + 12u64) == 7u32)
+    let a_disp = bt_exr_find(d, hend, "displayWindow")
+    assert(a_disp.found && a_disp.kind == "box2i" && a_disp.size == 16u32)
+    assert(std.bytes.load_u32_le(d, a_disp.value_at) == 0u32)
+    assert(std.bytes.load_u32_le(d, a_disp.value_at + 4u64) == 0u32)
+    assert(std.bytes.load_u32_le(d, a_disp.value_at + 8u64) == 7u32)
+    assert(std.bytes.load_u32_le(d, a_disp.value_at + 12u64) == 7u32)
+    let a_lo = bt_exr_find(d, hend, "lineOrder")
+    assert(a_lo.found && a_lo.kind == "lineOrder" && a_lo.size == 1u32 && d[a_lo.value_at] == 0u8)
+    let a_par = bt_exr_find(d, hend, "pixelAspectRatio")
+    assert(a_par.found && a_par.kind == "float" && a_par.size == 4u32)
+    assert(std.bytes.load_u32_le(d, a_par.value_at) == 0x3f800000u32)
+    let a_sc = bt_exr_find(d, hend, "screenWindowCenter")
+    assert(a_sc.found && a_sc.kind == "v2f" && a_sc.size == 8u32)
+    assert(std.bytes.load_u32_le(d, a_sc.value_at) == 0u32 && std.bytes.load_u32_le(d, a_sc.value_at + 4u64) == 0u32)
+    let a_sw = bt_exr_find(d, hend, "screenWindowWidth")
+    assert(a_sw.found && a_sw.kind == "float" && a_sw.size == 4u32)
+    assert(std.bytes.load_u32_le(d, a_sw.value_at) == 0x3f800000u32)
+
+    let table = hend + 1u64
+    let n: u64 = 8u64
+    let block_bytes: u64 = 8u64 + n * 12u64
+    assert(block_bytes == 104u64)
+    assert(d.len() == table + n * 8u64 + n * block_bytes)
+    let ey: u64 = 0u64
+    while ey < n {
+        let block = std.bytes.load_u64_le(d, table + ey * 8u64)
+        assert(block == table + n * 8u64 + ey * block_bytes)
+        assert(std.bytes.load_u32_le(d, block) == ey.to_u32())
+        assert(std.bytes.load_u32_le(d, block + 4u64) == (n * 12u64).to_u32())
+        let b_base = block + 8u64
+        let g_base = b_base + n * 4u64
+        let r_base = g_base + n * 4u64
+        let ex: u64 = 0u64
+        while ex < n {
+            let b_bits = std.bytes.load_u32_le(d, b_base + ex * 4u64)
+            let g_bits = std.bytes.load_u32_le(d, g_base + ex * 4u64)
+            let r_bits = std.bytes.load_u32_le(d, r_base + ex * 4u64)
+            assert(b_bits == 0x3f800000u32)
+            assert(g_bits == 0x3f000000u32)
+            assert(r_bits == 0x3f000000u32)
+            ex += 1u64
+        }
+        ey += 1u64
+    }
+
+    let exr1 = bt_encode_ok(be, 1u64)
+    let vc = exr1.view_of()
+    let hend1 = bt_exr_header_end(vc)
+    assert(std.bytes.load_u32_le(vc, 0u64) == 0x01312f76u32)
+    assert(std.bytes.load_u32_le(vc, 4u64) == 2u32)
+    let table1 = hend1 + 1u64
+    assert(vc.len() == table1 + n * 8u64 + n * block_bytes)
+    let vy: u64 = 0u64
+    while vy < n {
+        let block = std.bytes.load_u64_le(vc, table1 + vy * 8u64)
+        assert(block == table1 + n * 8u64 + vy * block_bytes)
+        let b_base = block + 8u64
+        let g_base = b_base + n * 4u64
+        let r_base = g_base + n * 4u64
+        let vx: u64 = 0u64
+        while vx < n {
+            let b_bits = std.bytes.load_u32_le(vc, b_base + vx * 4u64)
+            let g_bits = std.bytes.load_u32_le(vc, g_base + vx * 4u64)
+            let r_bits = std.bytes.load_u32_le(vc, r_base + vx * 4u64)
+            let pix = bt_pixel_arr(be, MapKind.VertexColor, vx.to_u32(), vy.to_u32())
+            assert(b_bits == std.f32.to_bits(pix[2]))
+            assert(g_bits == std.f32.to_bits(pix[1]))
+            assert(r_bits == std.f32.to_bits(pix[0]))
+            assert(bt_near(std.f32.from_bits(r_bits), 0.25f32, 1.0e-5f32))
+            assert(bt_near(std.f32.from_bits(g_bits), 0.75f32, 1.0e-5f32))
+            assert(bt_near(std.f32.from_bits(b_bits), 1.0f32, 1.0e-5f32))
+            vx += 1u64
+        }
+        vy += 1u64
+    }
+}
+
+test "bake_write writes each encoded map through std.sys.Fs" {
+    provide { std.sys.MemFs } {
+        let color = [0.25f32, 0.75f32, 1.0f32]
+        let mat = 0x432123u32
+        let low = bt_flat_low(color, mat)
+        let s = bt_make(8u32, [MapKind.Normal, MapKind.MaterialId], Format.Png8, false, 1u32, 1u32, 1.0f32, 0.1f32, 0.1f32, 0u32)
+        let b = bt_bake_ok(low.view_of(), Option<[Triangle]>.None, Option<[Triangle]>.None, s)
+        let paths: [str] = ["/bake_out/normal.png", "/bake_out/material_id.png"]
+        let wrote: Result<(), Error> = try b.write(paths)
+        match wrote {
+            .Ok(_) => {}
+            .Err(_) => assert(false),
+        }
+        let exp0 = bt_encode_ok(b, 0u64)
+        let exp1 = bt_encode_ok(b, 1u64)
+        let got0: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("/bake_out/normal.png")
+        let got1: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("/bake_out/material_id.png")
+        match got0 {
+            .Ok(v) => assert(std.bytes.eq(v.view_of(), exp0.view_of())),
+            .Err(_) => assert(false),
+        }
+        match got1 {
+            .Ok(v) => assert(std.bytes.eq(v.view_of(), exp1.view_of())),
+            .Err(_) => assert(false),
+        }
+        let one: [str] = ["/bake_out/only_one.png"]
+        let bad: Result<(), Error> = try b.write(one)
+        match bad {
+            .Ok(_) => assert(false),
+            .Err(e) => assert(e.message == "provide one output per map"),
+        }
+        let empty_paths: [str] = []
+        let bad2: Result<(), Error> = try b.write(empty_paths)
+        match bad2 {
+            .Ok(_) => assert(false),
+            .Err(e) => assert(e.message == "provide one output per map"),
+        }
+    }
+}

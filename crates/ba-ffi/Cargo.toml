@@ -11,12 +11,9 @@ description = "Standalone Baku C ABI for scenes, GPU evaluation, wake masks and 
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ba-bake-gpu = { path = "../ba-bake-gpu" }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
 ba-hair-gpu = { path = "../ba-hair-gpu" }
 ba-links = { path = "../ba-links" }
-ba-remesh-gpu = { path = "../ba-remesh-gpu" }
-ba-rigid-gpu = { path = "../ba-rigid-gpu" }
 ufbx = "0.11.7"
 ufbx-write = { path = "../ufbx-write" }
 image.workspace = true
@@ -54,6 +51,7 @@ libc.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Threading"] }
 
 [dev-dependencies]
+ba-core = { path = "../ba-core", default-features = false, features = ["test-hooks"] }
 sha2.workspace = true
 exr.workspace = true
 image.workspace = true
@@ -61,7 +59,7 @@ image.workspace = true
 [features]
 default = ["standalone-pbt"]
 standalone-pbt = []
-test-hooks = []
+test-hooks = ["ba-core/test-hooks"]
 
 [[test]]
 name = "pbt_ffi_aovs_wake"

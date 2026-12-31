@@ -10,6 +10,10 @@ Workspace {
         "blood/ba-remote-edit",
         "blood/ba-mcp",
         "blood/ba-farm",
+        "blood/ba-bake-gpu",
+        "blood/ba-remesh-gpu",
+        "blood/ba-rigid-gpu",
+        "blood/ba-gpu",
         "blood/ba",
         "blood/ba-daemon",
     ]

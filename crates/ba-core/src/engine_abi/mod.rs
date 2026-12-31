@@ -4,6 +4,7 @@ pub mod config;
 pub mod cp_hook;
 pub mod error;
 pub mod ext_meta;
+pub mod gpu_hook;
 pub mod platform;
 pub mod progress;
 

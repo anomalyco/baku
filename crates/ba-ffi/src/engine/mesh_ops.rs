@@ -13,13 +13,12 @@ use ba_core::dom::mesh::MeshGeometry;
 use ba_core::dom::{
     Handle, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
 };
-use ba_fluid_gpu::gpu_context::GpuContext;
 use ba_geonodes_gpu::{
     Array as GnArray, Engine as GnEngine, Mesh as GnMesh, Mirror as GnMirror,
     Modifier as GnModifier, Solidify as GnSolidify, Topology as GnTopology,
 };
 use ba_shape::model;
-use ba_remesh_gpu::{Decimate as RemeshDecimate, Mesh as RemeshMesh, Settings as RemeshSettings};
+use ba_core::engine_abi::gpu_hook::remesh::{Decimate as RemeshDecimate, Mesh as RemeshMesh, Settings as RemeshSettings};
 use glam::{Mat4, Vec2, Vec3};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -996,10 +995,7 @@ pub(crate) fn remesh(ctx: &mut EngineCtx<'_>, id: u32, voxel_size: f32) -> Resul
         materials: Vec::new(),
         uvs: Vec::new(),
     };
-    let gpu = engine_result(GpuContext::acquire())?;
-    let remeshed = engine_result(ba_remesh_gpu::remesh(
-        &gpu.device,
-        &gpu.queue,
+    let remeshed = engine_result(ba_core::engine_abi::gpu_hook::remesh::remesh(
         &input,
         RemeshSettings {
             voxel_size,
@@ -1071,7 +1067,7 @@ pub(crate) fn decimate(ctx: &mut EngineCtx<'_>, id: u32, ratio: f32) -> Result {
         materials: if has_materials { tri_materials } else { Vec::new() },
         uvs: if has_uv { tri_uvs } else { Vec::new() },
     };
-    let decimated = engine_result(ba_remesh_gpu::decimate_best_effort(
+    let decimated = engine_result(ba_core::engine_abi::gpu_hook::remesh::decimate_best_effort(
         &input,
         RemeshDecimate {
             target_tris,

@@ -20,12 +20,9 @@ memmap2 = "0.9"
 ba-frames = { path = "../ba-frames" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-snow-gpu = { path = "../ba-snow-gpu" }
-ba-rigid-gpu = { path = "../ba-rigid-gpu" }
 ba-eval-gpu = { path = "../ba-eval-gpu" }
 rayon = "1.12"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
-ba-remesh-gpu = { path = "../ba-remesh-gpu" }
-ba-bake-gpu = { path = "../ba-bake-gpu" }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
 ba-hair-gpu = { path = "../ba-hair-gpu" }
 ba-core = { path = "../ba-core", default-features = false }
@@ -56,7 +53,7 @@ draco-gltf = { version = "=0.11.1", default-features = false, features = ["draco
 [features]
 farm = []
 # Failure injection for this crate's own tests (crate::file_rollback); never in a release build.
-test-hooks = []
+test-hooks = ["ba-core/test-hooks"]
 
 [target.'cfg(windows)'.dependencies]
 # GetFileInformationByHandle: a file's identity and link count (crate::file_rollback).
@@ -64,6 +61,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 wgpu = "30"
+ba-core = { path = "../ba-core", default-features = false, features = ["test-hooks"] }
 ba-frames = { path = "../ba-frames", features = ["test-hooks"] }
 tempfile.workspace = true
 ba-commands = { path = ".", features = ["test-hooks"] }

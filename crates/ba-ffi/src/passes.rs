@@ -2,7 +2,7 @@
 //! multilayer EXR/AOVs, and GPU selected-to-active / tangent-normal baking.
 use super::*;
 use ba_core::blend_bridge::{CurveHandle, ViewCurvePoint, ViewCurves};
-use ba_bake_gpu::{Corner as BakeCorner, Format as BakeFormat, Map as BakeMap, Settings as BakeSettings, Triangle as BakeTriangle};
+use ba_core::engine_abi::gpu_hook::bake::{Corner as BakeCorner, Format as BakeFormat, Map as BakeMap, Settings as BakeSettings, Triangle as BakeTriangle};
 use ba_scene_graph::{MaterialGraph, shader::Value};
 use glam::{Mat4, Vec3};
 use std::path::{Path, PathBuf};
@@ -1203,7 +1203,7 @@ fn extract_bake_triangles(
 
 /// # Safety
 /// cfg and out_path are valid for the duration of the call. Runs GPU selected-to-active /
-/// multi-slot / tangent-normal baking via `ba-bake-gpu`.
+/// multi-slot / tangent-normal baking via the pure-Blood GPU bake solver.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_bake_selected(
     scene: u64,
@@ -1288,7 +1288,7 @@ pub unsafe extern "C" fn ba_scene_bake_selected(
             };
             Ok((low_tris, high_tris, cage_tris))
         })?;
-        let baked = ba_bake_gpu::bake(
+        let baked = ba_core::engine_abi::gpu_hook::bake::bake(
             &low_tris,
             high_tris.as_deref(),
             cage_tris.as_deref(),

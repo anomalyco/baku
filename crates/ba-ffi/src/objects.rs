@@ -32,7 +32,7 @@ pub(super) struct Objects {
     pub curve_shape: Option<[u8; 2]>,
     pub(super) visibility: BTreeMap<u32, (u32, u32)>,
     pub cloth: HashMap<u32, Vec<Vec<[f32; 3]>>>,
-    pub rigid: HashMap<u32, Vec<ba_rigid_gpu::Pose>>,
+    pub rigid: HashMap<u32, Vec<ba_core::engine_abi::gpu_hook::rigid::Pose>>,
 }
 
 impl Objects {
