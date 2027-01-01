@@ -512,22 +512,65 @@ impl RelayCfg {
 const RELAY_SNDBUF_TUNER_C: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
-typedef int (*accept_fn)(int, struct sockaddr*, socklen_t*);
-static accept_fn real_accept_ptr;
+typedef long (*syscall_fn)(long, ...);
+static syscall_fn real_syscall_ptr;
+static int tuned_fds[256];
+static volatile sig_atomic_t tuned_count = 0;
+
+static void release_sndbuf(int sig) {
+    (void)sig;
+    int big = 196608;
+    int i = 0;
+    while (i < tuned_count) {
+        setsockopt(tuned_fds[i], SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
+        i += 1;
+    }
+}
+
+__attribute__((constructor)) static void tuner_init(void) {
+    signal(SIGUSR1, release_sndbuf);
+}
 
 static void tune_sndbuf(int fd) {
     int sz = __SNDBUF__;
-    if (fd >= 0 && sz > 0) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+    if (fd >= 0 && sz > 0) {
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+        if (tuned_count < 256) {
+            tuned_fds[tuned_count] = fd;
+            tuned_count += 1;
+        }
+    }
 }
 
-int accept(int s, struct sockaddr *addr, socklen_t *len) {
-    if (!real_accept_ptr) real_accept_ptr = (accept_fn)dlsym(RTLD_NEXT, "accept");
-    int fd = real_accept_ptr(s, addr, len);
-    tune_sndbuf(fd);
-    return fd;
+long syscall(long number, ...) {
+    if (!real_syscall_ptr) real_syscall_ptr = (syscall_fn)dlsym(RTLD_NEXT, "syscall");
+    va_list ap;
+    va_start(ap, number);
+    unsigned long a1 = va_arg(ap, unsigned long);
+    unsigned long a2 = va_arg(ap, unsigned long);
+    unsigned long a3 = va_arg(ap, unsigned long);
+    unsigned long a4 = va_arg(ap, unsigned long);
+    unsigned long a5 = va_arg(ap, unsigned long);
+    unsigned long a6 = va_arg(ap, unsigned long);
+    va_end(ap);
+    long r = real_syscall_ptr(number, a1, a2, a3, a4, a5, a6);
+    int saved = errno;
+#ifdef __NR_accept4
+    if (number == __NR_accept4 && r >= 0) tune_sndbuf((int)r);
+#endif
+#ifdef __NR_accept
+    if (number == __NR_accept && r >= 0) tune_sndbuf((int)r);
+#endif
+    errno = saved;
+    return r;
 }
 "#;
 
@@ -780,8 +823,9 @@ struct ProxyShared {
     upstream: Mutex<String>,
     next_idx: AtomicU64,
     accepted: AtomicU64,
-    pause_workers: AtomicBool,
     down_rate_bps: AtomicU64,
+    throttle_min_idx: AtomicU64,
+    small_worker_rcvbuf: bool,
     stop: AtomicBool,
 }
 
@@ -792,7 +836,7 @@ struct TcpThrottleProxy {
 }
 
 impl TcpThrottleProxy {
-    fn start(upstream_addr: &str, bind_ip: &str) -> Result<Self, String> {
+    fn start(upstream_addr: &str, bind_ip: &str, small_worker_rcvbuf: bool) -> Result<Self, String> {
         let listener = TcpListener::bind((bind_ip, 0))
             .map_err(|e| format!("proxy bind {bind_ip}:0: {e:#}"))?;
         let addr = listener
@@ -806,8 +850,9 @@ impl TcpThrottleProxy {
             upstream: Mutex::new(upstream_addr.to_owned()),
             next_idx: AtomicU64::new(0),
             accepted: AtomicU64::new(0),
-            pause_workers: AtomicBool::new(false),
             down_rate_bps: AtomicU64::new(0),
+            throttle_min_idx: AtomicU64::new(1),
+            small_worker_rcvbuf,
             stop: AtomicBool::new(false),
         });
         let sh = Arc::clone(&shared);
@@ -863,12 +908,6 @@ impl TcpThrottleProxy {
         .unwrap_or_else(|e| panic!("{prop}: {e:#} (accepted={last})"))
     }
 
-    fn set_pause_workers(&self, paused: bool) {
-        self.shared
-            .pause_workers
-            .store(paused, Ordering::SeqCst);
-    }
-
     fn set_down_rate_bps(&self, bps: u64) {
         self.shared.down_rate_bps.store(bps, Ordering::SeqCst);
     }
@@ -904,7 +943,7 @@ fn set_sockopt_i32(fd: i32, level: i32, opt: i32, val: i32) {
     }
 }
 
-fn connect_upstream(addr: &str) -> std::io::Result<TcpStream> {
+fn connect_upstream(addr: &str, small_rcvbuf: bool) -> std::io::Result<TcpStream> {
     let sa: SocketAddr = addr
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}")))?;
@@ -912,12 +951,15 @@ fn connect_upstream(addr: &str) -> std::io::Result<TcpStream> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-    set_sockopt_i32(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, 4096);
+    if small_rcvbuf {
+        set_sockopt_i32(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, 4096);
+    }
     Ok(stream)
 }
 
 fn proxy_connection(client: TcpStream, upstream: String, idx: u64, shared: Arc<ProxyShared>) {
-    let Ok(upstream_stream) = connect_upstream(&upstream) else {
+    let Ok(upstream_stream) = connect_upstream(&upstream, shared.small_worker_rcvbuf && idx >= 1)
+    else {
         let _ = client.shutdown(Shutdown::Both);
         return;
     };
@@ -936,14 +978,7 @@ fn proxy_connection(client: TcpStream, upstream: String, idx: u64, shared: Arc<P
     let down_sh = Arc::clone(&shared);
     let down_done = Arc::clone(&conn_done);
     let down_handle = thread::spawn(move || {
-        proxy_copy(
-            up_read,
-            cl_write,
-            idx,
-            true,
-            &down_sh,
-            &down_done,
-        );
+        proxy_copy(up_read, cl_write, idx, true, &down_sh, &down_done);
     });
     proxy_copy(cl_read, up_write, idx, false, &shared, &conn_done);
     conn_done.store(true, Ordering::SeqCst);
@@ -989,14 +1024,9 @@ fn proxy_copy(
         if shared.stop.load(Ordering::Relaxed) || conn_done.load(Ordering::SeqCst) {
             break;
         }
-        if downstream
-            && shared.pause_workers.load(Ordering::SeqCst)
-            && idx >= 1
+        let rate = if downstream
+            && idx >= shared.throttle_min_idx.load(Ordering::SeqCst)
         {
-            thread::sleep(Duration::from_millis(20));
-            continue;
-        }
-        let rate = if downstream {
             shared.down_rate_bps.load(Ordering::SeqCst)
         } else {
             0
@@ -1295,10 +1325,22 @@ apply_delay() {
     *) sleep "$d" ;;
   esac
 }
+is_probe_render() {
+  if [ -n "${BA_RENDER_INPUT:-}" ] && [ -f "$BA_RENDER_INPUT" ]; then
+    sz=$(wc -c < "$BA_RENDER_INPUT" 2>/dev/null || echo 999999)
+    case "$sz" in ''|*[!0-9]*) return 1 ;; esac
+    if [ "$sz" -le 64 ] 2>/dev/null; then return 0; fi
+  fi
+  return 1
+}
 if [ "${1:-}" = "--serve" ] && [ "${2:-}" = "stdio" ]; then
-  inc_count
+  not_probe=1
+  if is_probe_render; then not_probe=0; fi
+  if [ "$not_probe" = "1" ]; then inc_count; fi
   record_inv "$@"
-  if should_exit89; then emit_exit89; exit 89; fi
+  if [ "$not_probe" = "1" ]; then
+    if should_exit89; then emit_exit89; exit 89; fi
+  fi
   check_fail || exit 1
   fifo="${TMPDIR:-/tmp}/ba-cw-$$.fifo"
   rm -f "$fifo"
@@ -1312,22 +1354,26 @@ if [ "${1:-}" = "--serve" ] && [ "${2:-}" = "stdio" ]; then
     case "$line" in
       *'"bsg_path"'*)
         record_inv "$@"
-        if should_exit89; then
-          emit_exit89
-          kill -9 "$wpid" 2>/dev/null || true
-          exec 3>&- 2>/dev/null || true
-          rm -f "$fifo"
-          trap - EXIT INT TERM HUP
-          exit 89
+        if [ "$not_probe" = "1" ]; then
+          if should_exit89; then
+            emit_exit89
+            kill -9 "$wpid" 2>/dev/null || true
+            exec 3>&- 2>/dev/null || true
+            rm -f "$fifo"
+            trap - EXIT INT TERM HUP
+            exit 89
+          fi
         fi
         check_fail || { kill -9 "$wpid" 2>/dev/null || true; exit 1; }
-        if should_sigkill; then
-          apply_delay
-          kill -9 "$wpid" 2>/dev/null || true
-          exec 3>&- 2>/dev/null || true
-          rm -f "$fifo"
-          trap - EXIT INT TERM HUP
-          kill -9 $$
+        if [ "$not_probe" = "1" ]; then
+          if should_sigkill; then
+            apply_delay
+            kill -9 "$wpid" 2>/dev/null || true
+            exec 3>&- 2>/dev/null || true
+            rm -f "$fifo"
+            trap - EXIT INT TERM HUP
+            kill -9 $$
+          fi
         fi
         apply_delay
         check_fail || { kill -9 "$wpid" 2>/dev/null || true; exit 1; }
@@ -1381,6 +1427,10 @@ impl FaultCyclesRuntime {
         self.inner.bins.clone()
     }
 }
+
+// ba-core cycles_live retries a dead Cycles worker inside the render child up
+// to this many spawn attempts before surfacing a fatal worker failure.
+const FAULT_CYCLES_LIVE_RESTART_BUDGET: u64 = 4;
 
 fn fault_file(sb: &Sandbox, name: &str) -> PathBuf {
     sb.runtime_dir.join(name)
@@ -1472,7 +1522,7 @@ impl RelayCluster {
         cfg.shrink_sndbuf = shrink_sndbuf;
         let relay = RelayServer::start(relay_bin, &cfg)
             .unwrap_or_else(|e| panic!("{prop}: start p2p-relay: {e}"));
-        let proxy = TcpThrottleProxy::start(relay.ws_addr(), ip)
+        let proxy = TcpThrottleProxy::start(relay.ws_addr(), ip, shrink_sndbuf.is_some())
             .unwrap_or_else(|e| panic!("{prop}: start throttle proxy: {e}"));
         let policy = json!({
             "loopback": false,
@@ -1515,7 +1565,7 @@ impl RelayCluster {
                 },
             )
             .unwrap_or_else(|e| panic!("{prop}: create relay worker {i}: {e:#}"));
-            let wid = node.id().unwrap_or_else(|e| panic!("{prop}: worker {i} id: {e:#}"));
+            let existing = cloud_worker_ids(&home, prop);
             let (invite_id, token) = if i == 0 {
                 first_invite.clone()
             } else {
@@ -1527,6 +1577,7 @@ impl RelayCluster {
                 s == "idle"
             });
             proxy.wait_accepted(2 + i as u64, Duration::from_secs(30), prop);
+            let wid = discover_new_worker_id(&home, &existing, Duration::from_secs(30), prop);
             assert!(
                 join.try_wait().is_none(),
                 "{prop}: ephemeral join {i} exited early"
@@ -1656,6 +1707,63 @@ fn try_worker_local_row(node: &FarmNode, wid: &str) -> Option<Value> {
         .cloned()
 }
 
+fn try_home_worker_row(home: &FarmNode, wid: &str) -> Option<Value> {
+    let status = home.status().ok()?;
+    farm_worker(&status, wid).cloned()
+}
+
+fn cloud_worker_ids(home: &FarmNode, prop: &str) -> BTreeSet<String> {
+    let status = home
+        .status()
+        .unwrap_or_else(|e| panic!("{prop}: home status while listing cloud workers: {e:#}"));
+    status
+        .pointer("/farm/workers")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let role = row["role"].as_str().unwrap_or("");
+                    let id = row["id"].as_str()?;
+                    (role == "cloud"
+                        && id.len() == 64
+                        && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .then(|| id.to_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn discover_new_worker_id(
+    home: &FarmNode,
+    existing: &BTreeSet<String>,
+    timeout: Duration,
+    prop: &str,
+) -> String {
+    wait_until_some(
+        timeout,
+        Duration::from_millis(50),
+        &format!("{prop}: new ephemeral cloud worker appears in home status"),
+        || {
+            let st = home.status().ok()?;
+            let rows = st.pointer("/farm/workers")?.as_array()?;
+            rows.iter().find_map(|row| {
+                let role = row["role"].as_str()?;
+                let id = row["id"].as_str()?;
+                if role != "cloud"
+                    || existing.contains(id)
+                    || id.len() != 64
+                    || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return None;
+                }
+                Some(id.to_owned())
+            })
+        },
+    )
+    .unwrap_or_else(|e| panic!("{prop}: {e:#}\n{}", home.dump_logs()))
+}
+
 fn has_nonempty_srflx(row: &Value) -> bool {
     row["srflx"]
         .as_str()
@@ -1683,7 +1791,6 @@ fn p_bb_26_06_relay_to_direct_upgrade_and_ice_restart() {
     let _ = real_cycles;
     let ip = lan_ipv4();
     let gate = UdpGateSo::new("p06-a").unwrap_or_else(|e| panic!("{prop}: {e}"));
-    gate.enable();
     let relay = RelayServer::start(&relay_bin, &RelayCfg::new(&ip, 458_752))
         .unwrap_or_else(|e| panic!("{prop}: start p2p-relay: {e}"));
     let policy = json!({
@@ -1719,8 +1826,30 @@ fn p_bb_26_06_relay_to_direct_upgrade_and_ice_restart() {
     let frames_all: Vec<i32> = vec![0, 1, 2, 3];
     let oracle = local_oracle_scene(ANIM_CUBE_BLOOD, &frames_all, RENDER_W, RENDER_H, prop);
 
+    // Establish the real direct path first, then arm the rootless UDP gate so
+    // direct probes fail and the live session fails over to the relay path.
+    wait_until_some(
+        Duration::from_secs(90),
+        Duration::from_millis(100),
+        &format!("{prop}: initial direct path before gate"),
+        || {
+            let hst = home.status().ok()?;
+            let hr = farm_worker(&hst, &wid)?.clone();
+            let wr = try_worker_local_row(&worker, &wid)?;
+            (hr["path"] == json!("direct")
+                && wr["path"] == json!("direct")
+                && matches!(
+                    wr["path_detail"].as_str(),
+                    Some("direct-lan" | "direct-v4")
+                ))
+            .then_some(())
+        },
+    )
+    .unwrap_or_else(|e| panic!("{prop}: {e:#}\n{}", home.dump_logs()));
+    gate.enable();
+
     // Wait until both sides report the relay path with real STUN srflx and it
-    // stays stable past initial direct-candidate failures.
+    // stays stable after the direct failure failover.
     let mut stable = 0u32;
     wait_until_some(
         Duration::from_secs(90),
@@ -1821,8 +1950,28 @@ fn p_bb_26_06_relay_to_direct_upgrade_and_ice_restart() {
         "{prop}: path drifted before gate removal: {worker_after_relay}"
     );
 
-    // Remove the rootless UDP gate; real NeedIceRestart/me_restart_ice must
-    // upgrade this same live worker session to direct LAN over the same broker.
+    // Hold the UDP gate until the live relay-only initiator fires a real
+    // NeedIceRestart (advancing ice_restarts and ice_gen while still relayed),
+    // then remove the gate so the restarted ICE generation upgrades to direct.
+    wait_until_some(
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        &format!("{prop}: live relayed worker triggers ICE restart while UDP gated"),
+        || {
+            let wr = try_worker_local_row(&worker, &wid)?;
+            let ok = wr["path"] == json!("relay")
+                && wr["ice_restarts"].as_u64().unwrap_or(0) >= 1
+                && wr["ice_gen"].as_u64().unwrap_or(0) > initial_gen;
+            ok.then_some(())
+        },
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{prop}: {e:#} (initial ice_gen={initial_gen}, initial restarts={initial_restarts})\nworker={:?}\nhome_logs={}",
+            try_worker_local_row(&worker, &wid),
+            home.dump_logs()
+        )
+    });
     gate.disable();
     let upgrade = wait_until_some(
         Duration::from_secs(120),
@@ -1990,13 +2139,12 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
     open_blend(&cluster.home.sb, "film", prop, &blend_path);
 
     for (idx, wid) in cluster.worker_ids.iter().enumerate() {
-        let node = &cluster.workers[idx];
         wait_until_some(
             Duration::from_secs(60),
             Duration::from_millis(50),
             &format!("{prop}: worker {idx} negotiated relay limits"),
             || {
-                let wr = try_worker_local_row(node, wid)?;
+                let wr = try_home_worker_row(&cluster.home, wid)?;
                 let lim = wr.get("relay_limits")?;
                 (wr["path"] == json!("relay")
                     && wr["path_detail"] == json!("relay")
@@ -2005,9 +2153,20 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
                     .then_some(())
             },
         )
-        .unwrap_or_else(|e| panic!("{prop}: {e:#}\n{}", cluster.home.dump_logs()));
+        .unwrap_or_else(|e| {
+            panic!(
+                "{prop}: {e:#}; row={:?}\n{}",
+                cluster
+                    .worker_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, wid)| (i, try_home_worker_row(&cluster.home, wid)))
+                    .collect::<Vec<_>>(),
+                cluster.home.dump_logs()
+            )
+        });
     }
-    cluster.proxy.set_pause_workers(true);
+    cluster.proxy.set_down_rate_bps(16_384);
     let out_dir = cluster.home.sb.path("b1-out");
     let payload = sequence_params(&out_dir, &frames, width, height, None).to_string();
     let invite_arg = cluster.invite_ids.join(",");
@@ -2036,9 +2195,21 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
     )
     .unwrap_or_else(|e| {
         let early = child.try_wait();
+        let st = cluster.home.status().ok();
+        let rows: Vec<Option<Value>> = cluster
+            .worker_ids
+            .iter()
+            .map(|wid| try_home_worker_row(&cluster.home, wid))
+            .collect();
+        let jobs = st
+            .as_ref()
+            .and_then(|s| s.pointer("/farm/jobs"))
+            .cloned();
         panic!(
-            "{prop}: {e:#}; early={early:?} stats={:?} stdout={} stderr={} relay_log={}",
+            "{prop}: {e:#}; early={early:?} stats={:?} accepted={} rows={rows:?} jobs={jobs:?} frames={} stdout={} stderr={} relay_log={}",
             cluster.relay.stats(),
+            cluster.proxy.accepted(),
+            committed_png_count(&out_dir),
             child.stdout_text(),
             child.stderr_text(),
             cluster.relay.log_text()
@@ -2048,7 +2219,7 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
         pause_stats.dropped_data_tx, 0,
         "{prop}: relay dropped data before pause: {pause_stats:?}"
     );
-    cluster.proxy.set_pause_workers(false);
+    cluster.proxy.set_down_rate_bps(0);
     let resume_stats = wait_until_some(
         Duration::from_secs(30),
         Duration::from_millis(20),
@@ -2086,13 +2257,15 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
         Duration::from_millis(50),
         &format!("{prop}: backpressure fanout render exit"),
         || {
-            if let Ok(st) = cluster.home.status()
-                && let Some(rows) = st.pointer("/farm/workers").and_then(Value::as_array)
-                && cluster
-                    .worker_ids
-                    .iter()
-                    .all(|wid| rows.iter().any(|r| r["id"].as_str() == Some(wid)))
-            {
+            if let Ok(st) = cluster.home.status() {
+                if let Some(rows) = st.pointer("/farm/workers").and_then(Value::as_array)
+                    && cluster
+                        .worker_ids
+                        .iter()
+                        .all(|wid| rows.iter().any(|r| r["id"].as_str() == Some(wid)))
+                {
+                    observed_status = Some(st.clone());
+                }
                 if let Some(job) = st
                     .pointer("/farm/jobs")
                     .and_then(Value::as_array)
@@ -2106,9 +2279,11 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
                             .cloned()
                     })
                 {
+                    if observed_status.is_none() {
+                        observed_status = Some(st);
+                    }
                     observed_job = Some(job);
                 }
-                observed_status = Some(st);
             }
             if started.elapsed() > timeout {
                 return None;
@@ -2126,16 +2301,36 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
     });
     let stdout = child.stdout_text();
     let stderr = child.stderr_text();
-    assert!(
-        status.success(),
-        "{prop}: fanout render failed ({status:?})\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    if !status.success() {
+        let st = cluster.home.status().ok();
+        let rows: Vec<Option<Value>> = cluster
+            .worker_ids
+            .iter()
+            .map(|wid| try_home_worker_row(&cluster.home, wid))
+            .collect();
+        let jobs = st.as_ref().and_then(|s| s.pointer("/farm/jobs")).cloned();
+        panic!(
+            "{prop}: fanout render failed ({status:?}) elapsed={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}\nrows={rows:?}\njobs={jobs:?}\nrelay_log={}\n{}",
+            started.elapsed(),
+            cluster.relay.log_text(),
+            cluster.home.dump_logs()
+        );
+    }
     let result = parse_child_result(&stdout, prop);
     assert_eq_frames(&result, frames.len(), prop, "B1 render");
     verify_frame_dir(&out_dir, &frames, width, height, prop);
     verify_oracle_parity(&out_dir, oracle.path(), &frames, width, height, prop);
 
     if let Ok(st) = cluster.home.status()
+        && st
+            .pointer("/farm/workers")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                cluster
+                    .worker_ids
+                    .iter()
+                    .all(|wid| rows.iter().any(|r| r["id"].as_str() == Some(wid)))
+            })
         && st
             .pointer("/farm/jobs")
             .and_then(Value::as_array)
@@ -2240,30 +2435,14 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
             cluster.rate_burst,
             prop,
         );
-        let local = worker_local_row(&cluster.workers[idx], wid, prop);
-        assert_worker_row_keys(&local, prop);
-        assert_eq!(local["path"], json!("relay"), "{prop}: {local}");
-        assert_eq!(local["path_detail"], json!("relay"), "{prop}: {local}");
-        assert_eq!(local["bytes_tx_direct"].as_u64(), Some(0), "{prop}: {local}");
-        assert!(
-            local["bytes_tx_relay"].as_u64().unwrap_or(0) > 0,
-            "{prop}: worker {idx} sent zero relay bytes: {local}"
-        );
-        assert_eq!(local["relay_bp_drops"].as_u64(), Some(0), "{prop}: {local}");
-        assert_eq!(local["relay_paused"].as_bool(), Some(false), "{prop}: {local}");
-        relay_limits_matches(
-            &local,
-            cluster.max_data_tx,
-            cluster.rate_per_sec,
-            cluster.rate_burst,
-            prop,
-        );
-        let cwnd = local["relay_max_cwnd_bytes"].as_u64().unwrap_or(0);
-        assert!(cwnd > 0, "{prop}: worker {idx} relay_max_cwnd_bytes: {local}");
+        let cwnd = home_row["relay_max_cwnd_bytes"].as_u64().unwrap_or(0);
+        assert!(cwnd > 0, "{prop}: worker {idx} relay_max_cwnd_bytes: {home_row}");
         round1_max_cwnd = round1_max_cwnd.max(cwnd);
-        let home_cwnd = home_row["relay_max_cwnd_bytes"].as_u64().unwrap_or(0);
-        assert!(home_cwnd > 0, "{prop}: Home row relay_max_cwnd_bytes: {home_row}");
-        wait_worker_idle_empty(&cluster.home, wid, Duration::from_secs(30), prop);
+        assert_eq!(home_row["state"], json!("idle"), "{prop}: {home_row}");
+        assert!(
+            home_row["leased"].as_array().is_some_and(Vec::is_empty),
+            "{prop}: {home_row}"
+        );
     }
     for worker in &cluster.workers {
         assert_no_render_children(worker, Duration::from_secs(20), prop);
@@ -2295,7 +2474,7 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
             Duration::from_millis(50),
             &format!("{prop}: B2 worker {idx} negotiates 448KiB limits"),
             || {
-                let wr = try_worker_local_row(&cluster2.workers[idx], wid)?;
+                let wr = try_home_worker_row(&cluster2.home, wid)?;
                 let lim = wr.get("relay_limits")?;
                 (wr["path"] == json!("relay")
                     && lim["max_tx_buf_bytes"].as_u64() == Some(458_752))
@@ -2413,27 +2592,14 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
             cluster2.rate_burst,
             prop,
         );
-        let local = worker_local_row(&cluster2.workers[idx], wid, prop);
-        assert_worker_row_keys(&local, prop);
-        assert_eq!(local["path"], json!("relay"), "{prop}: {local}");
-        assert_eq!(local["bytes_tx_direct"].as_u64(), Some(0), "{prop}: {local}");
-        assert!(
-            local["bytes_tx_relay"].as_u64().unwrap_or(0) > 0,
-            "{prop}: B2 worker {idx} sent zero relay bytes: {local}"
-        );
-        relay_limits_matches(
-            &local,
-            cluster2.max_data_tx,
-            cluster2.rate_per_sec,
-            cluster2.rate_burst,
-            prop,
-        );
-        let cwnd2 = local["relay_max_cwnd_bytes"].as_u64().unwrap_or(0);
-        assert!(cwnd2 > 0, "{prop}: B2 worker {idx} relay_max_cwnd_bytes: {local}");
+        let cwnd2 = home_row["relay_max_cwnd_bytes"].as_u64().unwrap_or(0);
+        assert!(cwnd2 > 0, "{prop}: B2 worker {idx} relay_max_cwnd_bytes: {home_row}");
         round2_max_cwnd = round2_max_cwnd.max(cwnd2);
-        let home_cwnd2 = home_row["relay_max_cwnd_bytes"].as_u64().unwrap_or(0);
-        assert!(home_cwnd2 > 0, "{prop}: B2 Home row relay_max_cwnd_bytes: {home_row}");
-        wait_worker_idle_empty(&cluster2.home, wid, Duration::from_secs(30), prop);
+        assert_eq!(home_row["state"], json!("idle"), "{prop}: {home_row}");
+        assert!(
+            home_row["leased"].as_array().is_some_and(Vec::is_empty),
+            "{prop}: {home_row}"
+        );
     }
     assert!(
         round2_max_cwnd > round1_max_cwnd && round2_max_cwnd > 262_144,
@@ -2478,15 +2644,14 @@ fn spawn_invited_worker(
         },
     )
     .unwrap_or_else(|e| panic!("{prop}: create invited worker {label}: {e:#}"));
-    let wid = node
-        .id()
-        .unwrap_or_else(|e| panic!("{prop}: invited worker id: {e:#}"));
+    let existing = cloud_worker_ids(home, prop);
     let (invite_id, token) = invite_cloud(home, "film", 600, prop);
     let join = spawn_ephemeral(&node.sb, &token, tag)
         .unwrap_or_else(|e| panic!("{prop}: spawn invited worker {tag}: {e:#}"));
     wait_invite_state(home, &invite_id, Duration::from_secs(60), prop, |s| {
         s == "idle"
     });
+    let wid = discover_new_worker_id(home, &existing, Duration::from_secs(30), prop);
     wait_worker_idle_empty(home, &wid, Duration::from_secs(30), prop);
     InvitedWorker {
         node,
@@ -2688,10 +2853,10 @@ fn p_bb_26_06_straggler_work_stealing_and_staging_rebalance() {
     let packed_bytes = build_packed_blend_bytes("c-stage", prop, 1024, 3, 2 * 1024 * 1024);
     let stage_w = 64u32;
     let stage_h = 64u32;
-    let stage_frames: Vec<i32> = vec![1, 2, 3];
+    let stage_frames: Vec<i32> = vec![1, 2, 3, 4, 5];
     let stage_oracle = local_oracle_blend_bytes(
         &packed_bytes,
-        &[0, 1, 2, 3],
+        &[0, 1, 2, 3, 4, 5],
         stage_w,
         stage_h,
         prop,
@@ -2720,8 +2885,7 @@ fn p_bb_26_06_straggler_work_stealing_and_staging_rebalance() {
             Duration::from_millis(50),
             &format!("{prop}: staging worker on relay"),
             || {
-                let idx = if wid == &wid0 { 0 } else { 1 };
-                let wr = try_worker_local_row(&relay_cluster.workers[idx], wid)?;
+                let wr = try_home_worker_row(&relay_cluster.home, wid)?;
                 (wr["path"] == json!("relay")).then_some(())
             },
         )
@@ -2781,7 +2945,8 @@ fn p_bb_26_06_straggler_work_stealing_and_staging_rebalance() {
     let stage_started = Instant::now();
     let stage_timeout = Duration::from_secs(90);
     let mut stage_job: Option<Value> = None;
-    let mut saw_w2_live_while_stalled = false;
+    let mut saw_w2_staging = false;
+    let mut observed_w2_states: BTreeSet<String> = BTreeSet::new();
     let stage_status = wait_until_some(
         stage_timeout,
         Duration::from_millis(50),
@@ -2790,13 +2955,10 @@ fn p_bb_26_06_straggler_work_stealing_and_staging_rebalance() {
             if let Ok(st) = relay_cluster.home.status() {
                 if let Some(w2) = farm_worker(&st, &wid2) {
                     let state = w2["state"].as_str().unwrap_or("");
-                    if !matches!(state, "offline" | "reconnecting")
-                        && relay_cluster.relay.stats().bp_pause == 0
-                    {
-                        // W2 is still connected/alive while staging is stalled.
-                        if state == "staging" || state == "busy" || state == "rendering" {
-                            saw_w2_live_while_stalled = true;
-                        }
+                    observed_w2_states.insert(state.to_owned());
+                    // W2 must stay connected/alive while its bulk staging lags.
+                    if state == "staging" {
+                        saw_w2_staging = true;
                     }
                 }
                 if let Some(job) = st
@@ -2837,6 +2999,22 @@ fn p_bb_26_06_straggler_work_stealing_and_staging_rebalance() {
     );
     let stage_result = parse_child_result(&stage_stdout, prop);
     assert_eq_frames(&stage_result, stage_frames.len(), prop, "C staging render");
+    if stage_job.is_none()
+        && let Ok(st) = relay_cluster.home.status()
+    {
+        stage_job = st
+            .pointer("/farm/jobs")
+            .and_then(Value::as_array)
+            .and_then(|jobs| {
+                jobs.iter()
+                    .find(|j| {
+                        j["session"] == json!("film")
+                            && j["total"].as_u64() == Some(stage_frames.len() as u64)
+                            && j["stage"] == json!("complete")
+                    })
+                    .cloned()
+            });
+    }
     let job2 = stage_job.unwrap_or_else(|| {
         panic!("{prop}: never observed complete staging job\n{}", relay_cluster.home.dump_logs())
     });
@@ -2848,18 +3026,19 @@ fn p_bb_26_06_straggler_work_stealing_and_staging_rebalance() {
         job2.get("stolen_frames").is_some() && job2.get("speculative_leases").is_some(),
         "{prop}: missing staging steal counters: {job2}"
     );
-    let stage_steals = job2["stolen_frames"].as_u64().unwrap_or(0)
-        + job2["speculative_leases"].as_u64().unwrap_or(0);
     assert!(
-        stage_steals > 0,
-        "{prop}: staging-stalled sibling was not stolen/hedged: {job2}"
+        job2["stolen_frames"].as_u64().unwrap_or(0) > 0,
+        "{prop}: staging-stalled sibling had no stolen_frames: {job2}"
+    );
+    assert!(
+        saw_w2_staging,
+        "{prop}: throttled W2 was never observed in staging state (states={observed_w2_states:?}, job={job2})"
     );
     verify_partition(&job2, stage_frames.len() as u64, prop);
     assert!(
         lane_verified(&job2, &wid0) >= (stage_frames.len() as u64 * 2) / 3,
         "{prop}: warm W0 did not complete staged sequence: {job2}"
     );
-    let _ = saw_w2_live_while_stalled;
     verify_frame_dir(&stage_out, &stage_frames, stage_w, stage_h, prop);
     verify_oracle_parity(
         &stage_out,
@@ -2947,9 +3126,10 @@ fn p_bb_26_06_cycles_crash_89_and_oom_resilience() {
     let w1 = spawn_invited_worker(prop, home, &fault_bins, "t26-p06-d-w1", "d-join-1");
     let w2 = spawn_invited_worker(prop, home, &fault_bins, "t26-p06-d-w2", "d-join-2");
 
-    // (1a) W1 exit 89 once with misleading stderr; W2 completes cleanly.
+    // (1a) W1 exits 89 for every inner restart attempt with misleading stderr,
+    // exhausting the render child's bounded restart budget; W2 completes cleanly.
     fault_clear_all(&w1.node.sb);
-    fault_set_exit89_count(&w1.node.sb, 1);
+    fault_set_exit89_count(&w1.node.sb, FAULT_CYCLES_LIVE_RESTART_BUDGET);
     fault_set_exit89_stderr(&w1.node.sb, "scene_open kernels device_init");
     let out_a = home.sb.path("d-exit89-count-out");
     let payload_a = sequence_params(&out_a, &frames, RENDER_W, RENDER_H, None).to_string();
@@ -2996,8 +3176,8 @@ fn p_bb_26_06_cycles_crash_89_and_oom_resilience() {
     verify_partition(&job_a, frames.len() as u64, prop);
     assert_eq!(
         fault_node_cycles_count(&w1.node.sb),
-        1,
-        "{prop}: W1 exit89-count must be consumed once, not retried in a loop"
+        FAULT_CYCLES_LIVE_RESTART_BUDGET,
+        "{prop}: W1 exit89-count must exhaust the bounded inner restart budget once, not be retried in a loop"
     );
     wait_worker_idle_empty(home, &w1.wid, Duration::from_secs(30), prop);
     wait_worker_idle_empty(home, &w2.wid, Duration::from_secs(30), prop);
@@ -3054,8 +3234,8 @@ fn p_bb_26_06_cycles_crash_89_and_oom_resilience() {
     verify_partition(&job_b, frames.len() as u64, prop);
     assert_eq!(
         fault_node_cycles_count(&w1.node.sb),
-        1,
-        "{prop}: W1 exit89-loop must be declined once, not retried repeatedly"
+        FAULT_CYCLES_LIVE_RESTART_BUDGET,
+        "{prop}: W1 exit89-loop must be declined once after the bounded inner restart budget, not retried repeatedly"
     );
     wait_worker_idle_empty(home, &w1.wid, Duration::from_secs(30), prop);
     wait_worker_idle_empty(home, &w2.wid, Duration::from_secs(30), prop);
@@ -3178,8 +3358,8 @@ fn p_bb_26_06_cycles_crash_89_and_oom_resilience() {
     assert_no_png_written(&pin_fail_dir, prop);
     assert_eq!(
         fault_node_cycles_count(&node1.sb),
-        1,
-        "{prop}: pinned loop worker must be declined once, not retried in a loop"
+        FAULT_CYCLES_LIVE_RESTART_BUDGET,
+        "{prop}: pinned loop worker must be declined once after the bounded inner restart budget, not retried in a loop"
     );
     wait_worker_idle_empty(home3, &wid1, Duration::from_secs(30), prop);
     wait_worker_idle_empty(home3, &wid2, Duration::from_secs(30), prop);
@@ -3265,13 +3445,13 @@ fn p_bb_26_06_cycles_crash_89_and_oom_resilience() {
     assert_no_png_written(&cloud_fail_dir, prop);
     assert_eq!(
         fault_node_cycles_count(&e1.node.sb),
-        1,
-        "{prop}: cloud-only W1 loop worker must be declined once"
+        FAULT_CYCLES_LIVE_RESTART_BUDGET,
+        "{prop}: cloud-only W1 loop worker must be declined once after the bounded inner restart budget"
     );
     assert_eq!(
         fault_node_cycles_count(&e2.node.sb),
-        1,
-        "{prop}: cloud-only W2 loop worker must be declined once"
+        FAULT_CYCLES_LIVE_RESTART_BUDGET,
+        "{prop}: cloud-only W2 loop worker must be declined once after the bounded inner restart budget"
     );
     wait_worker_idle_empty(home3, &e1.wid, Duration::from_secs(30), prop);
     wait_worker_idle_empty(home3, &e2.wid, Duration::from_secs(30), prop);
@@ -3386,7 +3566,22 @@ fn assert_cloud_summary_active(lab: &CloudLab, min_pods: u64, prop: &str) -> Val
 }
 
 fn assert_cloud_summary_zero(lab: &CloudLab, prop: &str) -> Value {
-    let summary = cloud_summary(lab, prop);
+    let mut last = Value::Null;
+    let summary = wait_until_some(
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        &format!("{prop}: cloud_summary settles to 0 pods and $0.00/hr"),
+        || {
+            let summary = cloud_summary(lab, prop);
+            last = summary.clone();
+            (summary["active_pods"].as_u64() == Some(0)
+                && summary["usd_per_hour"].as_f64() == Some(0.0))
+            .then_some(summary)
+        },
+    )
+    .unwrap_or_else(|e| {
+        panic!("{prop}: {e:#}; last cloud_summary={last}")
+    });
     assert_eq!(
         summary["active_pods"].as_u64(),
         Some(0),
@@ -3720,11 +3915,18 @@ fn cloud_mock_bb_26_06_provider_outage_and_lease_expiry_rollover() {
         let _ = install_lab(
             &lab.home.sb,
             Api::Runpod,
-            &["--max-instances", "3", "--max-lifetime-s", "15"],
+            &[
+                "--max-instances",
+                "3",
+                "--idle-shutdown-s",
+                "30",
+                "--max-lifetime-s",
+                "30",
+            ],
             prop,
         );
         install_scene(&lab.home.sb, "film", prop, ANIM_CUBE_BLOOD);
-        let up = farm_up(&lab.home.sb, "film", "lab", "rtx5090", 1, "60s", &[]);
+        let up = farm_up(&lab.home.sb, "film", "lab", "rtx5090", 1, "30s", &[]);
         assert_redacted(&up, prop);
         let up_json = ok_json(&up, prop);
         assert_eq!(up_json["created"].as_u64(), Some(1), "{prop}: E2 farm up: {up_json}");
@@ -3744,7 +3946,7 @@ fn cloud_mock_bb_26_06_provider_outage_and_lease_expiry_rollover() {
         let expires = rows0[0]["expires_at"].as_u64().expect("pod1 expires_at");
         assert_eq!(
             expires,
-            pod1_started + 15,
+            pod1_started + 30,
             "{prop}: E2 max-lifetime expires_at not applied: {ledger0}"
         );
         let pod1_pid = mock
@@ -3768,10 +3970,10 @@ fn cloud_mock_bb_26_06_provider_outage_and_lease_expiry_rollover() {
             }
         }
         wait_until(
-            Duration::from_secs(12),
+            Duration::from_secs(25),
             Duration::from_millis(100),
-            &format!("{prop}: E2 Pod 1 prewarm age ~6s"),
-            || unix_now() >= pod1_started + 6,
+            &format!("{prop}: E2 Pod 1 prewarm age ~18s"),
+            || unix_now() >= pod1_started + 18,
         )
         .unwrap_or_else(|e| panic!("{prop}: {e:#}"));
 

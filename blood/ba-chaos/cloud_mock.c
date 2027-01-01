@@ -16,6 +16,9 @@ int32_t ba_chos_pick_tcp_port(uint16_t *out_port) { (void)out_port; return -1; }
 int32_t ba_chos_symlink(const uint8_t *t, size_t tl, const uint8_t *l, size_t ll) { (void)t; (void)tl; (void)l; (void)ll; return -1; }
 int64_t ba_chos_tcp_throttle_start(uint32_t ip, uint16_t port, uint64_t bps, uint16_t *out_port) { (void)ip; (void)port; (void)bps; (void)out_port; return -1; }
 void ba_chos_tcp_throttle_stop(int64_t h) { (void)h; }
+void ba_chos_tcp_throttle_set_pause(int64_t h, int32_t paused) { (void)h; (void)paused; }
+void ba_chos_tcp_throttle_set_bps(int64_t h, uint64_t bps) { (void)h; (void)bps; }
+uint64_t ba_chos_tcp_throttle_accepted(int64_t h) { (void)h; return 0u; }
 int32_t ba_chos_cloud_mock_outage(int64_t h, int32_t mode, uint32_t code) { (void)h; (void)mode; (void)code; return -1; }
 int64_t ba_chos_cloud_mock_start(const uint8_t *d, size_t dl, const uint8_t *dev, size_t devl, const uint8_t *cw, size_t cwl, const uint8_t *root, size_t rl, uint16_t *op) { (void)d; (void)dl; (void)dev; (void)devl; (void)cw; (void)cwl; (void)root; (void)rl; (void)op; return -1; }
 void ba_chos_cloud_mock_stop(int64_t h) { (void)h; }
@@ -153,6 +156,7 @@ struct TProxy {
     uint16_t target_port;
     uint64_t bps;
     int stop;
+    int pause_workers;
     int conn_seq;
     pthread_t accept_th;
     TProxyConn conns[64];
@@ -168,6 +172,13 @@ static void *cm_proxy_conn(void *arg) {
     sa.sin_addr.s_addr = htonl(t->ip_be);
     sa.sin_port = htons(t->target_port);
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd >= 0) {
+        (void)fcntl(sfd, F_SETFD, FD_CLOEXEC);
+        if (c->worker) {
+            int rcv = 4096;
+            (void)setsockopt(sfd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+        }
+    }
     if (sfd < 0 || connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
         if (sfd >= 0) close(sfd);
         pthread_mutex_lock(&t->mtx);
@@ -189,16 +200,18 @@ static void *cm_proxy_conn(void *arg) {
         pthread_mutex_lock(&t->mtx);
         int stop = t->stop;
         int worker = c->worker;
+        int paused = (worker && t->pause_workers) ? 1 : 0;
+        uint64_t bps = t->bps;
         pthread_mutex_unlock(&t->mtx);
         if (stop) break;
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(c->cfd, &rfds);
-        FD_SET(sfd, &rfds);
+        if (!paused) FD_SET(sfd, &rfds);
         int maxfd = c->cfd > sfd ? c->cfd : sfd;
         struct timeval tv;
         tv.tv_sec = 0;
-        tv.tv_usec = 200000;
+        tv.tv_usec = paused ? 20000 : 200000;
         int r = select(maxfd + 1, &rfds, NULL, NULL, &tv);
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (r == 0) continue;
@@ -206,12 +219,14 @@ static void *cm_proxy_conn(void *arg) {
         if (FD_ISSET(c->cfd, &rfds)) { src = c->cfd; dst = sfd; }
         else if (FD_ISSET(sfd, &rfds)) { src = sfd; dst = c->cfd; }
         if (src < 0) continue;
-        ssize_t n = read(src, buf, sizeof(buf));
+        size_t want = (worker && src == sfd && bps > 0u) ? 1024u : sizeof(buf);
+        ssize_t n = read(src, buf, want);
         if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
         if (cm_write_all(dst, buf, (size_t)n) != 0) break;
-        if (worker && src == sfd && t->bps > 0u) {
-            uint64_t ms = ((uint64_t)n * 1000ull) / t->bps;
-            if (ms > 0u && ms < 2000u) cm_msleep(ms);
+        if (worker && src == sfd && bps > 0u) {
+            uint64_t ms = ((uint64_t)n * 1000ull) / bps;
+            if (ms == 0u) ms = 1u;
+            if (ms < 2000u) cm_msleep(ms);
         }
     }
     pthread_mutex_lock(&t->mtx);
@@ -245,6 +260,7 @@ static void *cm_proxy_accept(void *arg) {
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (r == 0) continue;
         int cfd = accept(t->lfd, NULL, NULL);
+        if (cfd >= 0) (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
         if (cfd < 0) { if (errno == EINTR) continue; break; }
         int slot = -1;
         int need_join = 0;
@@ -301,13 +317,14 @@ int64_t ba_chos_tcp_throttle_start(uint32_t ip_be, uint16_t target_port, uint64_
     t->target_port = target_port;
     t->bps = bps;
     t->lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (t->lfd >= 0) (void)fcntl(t->lfd, F_SETFD, FD_CLOEXEC);
     if (t->lfd < 0) { pthread_mutex_destroy(&t->mtx); free(t); return -1; }
     int one = 1;
     (void)setsockopt(t->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(0x7f000001u);
+    sa.sin_addr.s_addr = htonl(t->ip_be);
     sa.sin_port = 0;
     if (bind(t->lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(t->lfd, 64) != 0) {
         close(t->lfd); pthread_mutex_destroy(&t->mtx); free(t); return -1;
@@ -350,6 +367,31 @@ void ba_chos_tcp_throttle_stop(int64_t h) {
     free(t);
 }
 
+void ba_chos_tcp_throttle_set_pause(int64_t h, int32_t paused) {
+    if (h <= 0) return;
+    TProxy *t = (TProxy *)(uintptr_t)h;
+    pthread_mutex_lock(&t->mtx);
+    t->pause_workers = paused ? 1 : 0;
+    pthread_mutex_unlock(&t->mtx);
+}
+
+void ba_chos_tcp_throttle_set_bps(int64_t h, uint64_t bps) {
+    if (h <= 0) return;
+    TProxy *t = (TProxy *)(uintptr_t)h;
+    pthread_mutex_lock(&t->mtx);
+    t->bps = bps;
+    pthread_mutex_unlock(&t->mtx);
+}
+
+uint64_t ba_chos_tcp_throttle_accepted(int64_t h) {
+    if (h <= 0) return 0u;
+    TProxy *t = (TProxy *)(uintptr_t)h;
+    pthread_mutex_lock(&t->mtx);
+    uint64_t n = t->conn_seq > 0 ? (uint64_t)t->conn_seq : 0u;
+    pthread_mutex_unlock(&t->mtx);
+    return n;
+}
+
 /* ---------------- Cloud provider loopback mock ---------------- */
 #define CM_MAX_LEASES 64
 #define CM_MAX_FAULTS 256
@@ -359,6 +401,7 @@ typedef struct CmLease {
     char tag[160];
     char sku[80];
     pid_t pid;
+    int stdin_fd;
     int deleted;
     int reaped;
 } CmLease;
@@ -451,7 +494,10 @@ static void cm_reap_locked(CloudMock *m) {
         if (l->pid > 0 && !l->reaped) {
             int st = 0;
             pid_t r = waitpid(l->pid, &st, WNOHANG);
-            if (r == l->pid || (r < 0 && errno == ECHILD)) l->reaped = 1;
+            if (r == l->pid || (r < 0 && errno == ECHILD)) {
+                l->reaped = 1;
+                if (l->stdin_fd >= 0) { close(l->stdin_fd); l->stdin_fd = -1; }
+            }
         }
     }
 }
@@ -478,6 +524,7 @@ static void cm_kill_pid(pid_t pid) {
 }
 
 static void cm_kill_lease_locked(CmLease *l) {
+    if (l->stdin_fd >= 0) { close(l->stdin_fd); l->stdin_fd = -1; }
     if (l->pid > 0 && !l->reaped) {
         cm_kill_pid(l->pid);
         int st = 0;
@@ -580,7 +627,8 @@ static int cm_spawn_worker_locked(CloudMock *m, int idx, const char *token) {
         cm_kill_pid(pid);
         return -1;
     }
-    close(pfd[1]);
+    (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+    l->stdin_fd = pfd[1];
     l->pid = pid;
     l->reaped = 0;
     return 0;
@@ -753,6 +801,7 @@ static void cm_handle(CloudMock *self, int fd) {
                 } else {
                     CmLease *l = &self->leases[self->lease_count];
                     memset(l, 0, sizeof(*l));
+                    l->stdin_fd = -1;
                     snprintf(l->id, sizeof(l->id), "lease-%d", self->lease_count + 1);
                     snprintf(l->tag, sizeof(l->tag), "%s", tag);
                     snprintf(l->sku, sizeof(l->sku), "%s", csku);
@@ -829,6 +878,7 @@ static void cm_handle(CloudMock *self, int fd) {
 static int cm_open_listener(CloudMock *m) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in sa;
@@ -857,12 +907,13 @@ static void *cm_server_main(void *arg) {
         FD_SET(lfd, &rfds);
         struct timeval tv;
         tv.tv_sec = 0;
-        tv.tv_usec = 200000;
+        tv.tv_usec = 50000;
         int r = select(lfd + 1, &rfds, NULL, NULL, &tv);
-        if (r < 0) { if (errno == EINTR || errno == EBADF) continue; break; }
+        if (r < 0) { if (errno == EINTR || errno == EBADF || errno == EINVAL) continue; break; }
         if (r == 0) continue;
         int cfd = accept(lfd, NULL, NULL);
-        if (cfd < 0) { if (errno == EINTR || errno == EBADF) continue; break; }
+        if (cfd < 0) { if (errno == EINTR || errno == EBADF || errno == EINVAL) continue; break; }
+        (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
         cm_handle(m, cfd);
         close(cfd);
     }
@@ -876,13 +927,19 @@ int32_t ba_chos_cloud_mock_outage(int64_t h, int32_t mode, uint32_t code) {
     int old = m->outage_mode;
     m->outage_mode = (int)mode;
     m->outage_code = code;
+    int rc = 0;
     if (mode == 3 && old != 3) {
-        if (m->lfd >= 0) { close(m->lfd); m->lfd = -1; }
+        if (m->lfd >= 0) { shutdown(m->lfd, SHUT_RDWR); close(m->lfd); m->lfd = -1; }
     } else if (mode != 3 && old == 3) {
-        m->lfd = cm_open_listener(m);
+        for (int attempt = 0; attempt < 25; attempt++) {
+            m->lfd = cm_open_listener(m);
+            if (m->lfd >= 0) break;
+            cm_msleep(20u);
+        }
+        if (m->lfd < 0) rc = -1;
     }
     pthread_mutex_unlock(&m->mtx);
-    return 0;
+    return rc;
 }
 
 int64_t ba_chos_cloud_mock_start(const uint8_t *daemon, size_t daemon_len,
@@ -902,6 +959,7 @@ int64_t ba_chos_cloud_mock_start(const uint8_t *daemon, size_t daemon_len,
     if (cm_mkdir_p(m->root) != 0) goto fail0;
     m->lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (m->lfd < 0) goto fail0;
+    (void)fcntl(m->lfd, F_SETFD, FD_CLOEXEC);
     int one = 1;
     (void)setsockopt(m->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in sa;
@@ -953,7 +1011,7 @@ int32_t ba_chos_cloud_mock_fault(int64_t h, int32_t target, int32_t action, uint
 }
 
 int32_t ba_chos_cloud_mock_stats(int64_t h, uint64_t *out, size_t len) {
-    if (h <= 0 || !out || len < 8u) return -1;
+    if (h <= 0 || !out || len < 9u) return -1;
     CloudMock *m = (CloudMock *)(uintptr_t)h;
     pthread_mutex_lock(&m->mtx);
     cm_reap_locked(m);

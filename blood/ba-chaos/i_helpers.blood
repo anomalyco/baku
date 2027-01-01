@@ -117,6 +117,7 @@ pub fn i_relay_start(
     max_data_tx: u64,
     rate_per_sec: u32,
     rate_burst: u32,
+    shrink_sndbuf: Option<i32>,
     deadline: u64,
 ) -> IRelay needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
     let bin = i_resolve_bin(raw_bin, "p2p-relay")?
@@ -141,6 +142,13 @@ pub fn i_relay_start(
     let spec = CmdSpec.new(bin.clone())
     spec.cwd = root.clone()
     spec.env_clear = false
+    match shrink_sndbuf {
+        .Some(sz) => {
+            let tuner = i_build_relay_sndbuf_tuner(path_join(root.clone(), "sndbuf-tuner"), sz)?
+            spec = spec.env("LD_PRELOAD", tuner)
+        }
+        .None => {}
+    }
     spec = spec.env("INFERNO_PUBLIC_IP", public_ip.clone())
     spec = spec.env("INFERNO_HOSTNAME", "127.0.0.1")
     spec = spec.env("TURN_AUTH_SECRET", secret_a)
@@ -387,6 +395,21 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
     return real_sendmsg(fd, msg, flags);
 }
 
+ssize_t send(int fd, const void *buf, size_t len, int flags) {
+    static ssize_t (*real_send)(int, const void *, size_t, int) = NULL;
+    if (!real_send) real_send = dlsym(RTLD_NEXT, "send");
+    if (gate_active()) {
+        int type = 0;
+        socklen_t tl = sizeof(type);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_DGRAM
+            && !drop_udp(fd, NULL, 0)) {
+            return real_send(fd, buf, len, flags);
+        }
+        if (type == SOCK_DGRAM) return (ssize_t)len;
+    }
+    return real_send(fd, buf, len, flags);
+}
+
 int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
     static ssize_t (*real_sendmsg)(int, const struct msghdr *, int) = NULL;
     static int (*real_sendmmsg)(int, struct mmsghdr *, unsigned int, int) = NULL;
@@ -437,6 +460,93 @@ pub fn i_build_udp_gate(dir: str) -> str needs { ChaosOs, std.sys.Fs } fails { C
     so
 }
 
+pub const RELAY_SNDBUF_TUNER_C: str = r##"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+typedef int (*accept_fn)(int, struct sockaddr*, socklen_t*);
+typedef int (*accept4_fn)(int, struct sockaddr*, socklen_t*, int);
+typedef long (*syscall_fn)(long, ...);
+static accept_fn real_accept_ptr;
+static accept4_fn real_accept4_ptr;
+static syscall_fn real_syscall_ptr;
+
+static void tune_sndbuf(int fd) {
+    int sz = __SNDBUF__;
+    if (fd >= 0 && sz > 0) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+}
+
+int accept(int s, struct sockaddr *addr, socklen_t *len) {
+    if (!real_accept_ptr) real_accept_ptr = (accept_fn)dlsym(RTLD_NEXT, "accept");
+    int fd = real_accept_ptr(s, addr, len);
+    tune_sndbuf(fd);
+    return fd;
+}
+
+int accept4(int s, struct sockaddr *addr, socklen_t *len, int flags) {
+    if (!real_accept4_ptr) real_accept4_ptr = (accept4_fn)dlsym(RTLD_NEXT, "accept4");
+    int fd = real_accept4_ptr(s, addr, len, flags);
+    tune_sndbuf(fd);
+    return fd;
+}
+
+long syscall(long number, ...) {
+    if (!real_syscall_ptr) real_syscall_ptr = (syscall_fn)dlsym(RTLD_NEXT, "syscall");
+    va_list ap;
+    va_start(ap, number);
+    unsigned long a1 = va_arg(ap, unsigned long);
+    unsigned long a2 = va_arg(ap, unsigned long);
+    unsigned long a3 = va_arg(ap, unsigned long);
+    unsigned long a4 = va_arg(ap, unsigned long);
+    unsigned long a5 = va_arg(ap, unsigned long);
+    unsigned long a6 = va_arg(ap, unsigned long);
+    va_end(ap);
+    long r = real_syscall_ptr(number, a1, a2, a3, a4, a5, a6);
+    int saved = errno;
+#ifdef __NR_accept4
+    if (number == __NR_accept4 && r >= 0) tune_sndbuf((int)r);
+#endif
+#ifdef __NR_accept
+    if (number == __NR_accept && r >= 0) tune_sndbuf((int)r);
+#endif
+    errno = saved;
+    return r;
+}
+"##
+
+pub fn i_build_relay_sndbuf_tuner(dir: str, sndbuf: i32) -> str needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    if !std.os.linux() {
+        fail cerr("I2 relay SO_SNDBUF tuner requires Linux LD_PRELOAD")
+    }
+    fs_mkdir_private(dir.clone())?
+    let src = path_join(dir.clone(), "relay_sndbuf_tuner.c")
+    let so = path_join(dir.clone(), "libba_chaos_relay_sndbuf_tuner.so")
+    let source = std.text.replace(RELAY_SNDBUF_TUNER_C.clone(), "__SNDBUF__", "${sndbuf.to_i64().to_u64()}")
+    fs_write_text(src.clone(), source)?
+    let spec = CmdSpec.new("cc")
+    spec.args.push("-O2")
+    spec.args.push("-shared")
+    spec.args.push("-fPIC")
+    spec.args.push(src)
+    spec.args.push("-ldl")
+    spec.args.push("-o")
+    spec.args.push(so.clone())
+    spec.stdin_mode = IO_NULL
+    spec.stdout_mode = IO_PIPE
+    spec.stderr_mode = IO_PIPE
+    let p = Process.spawn(spec)?
+    let out = p.wait_output(now_mono_ns() + 30_000_000_000u64)?
+    if out.0 != 0i32 || !fs_is_file(so.clone()) {
+        let err = std.text.from_utf8_lossy(out.2.view_of())
+        fail cerr("build I2 relay sndbuf tuner failed: ${str_tail_chars(err, 300u64)}")
+    }
+    so
+}
+
 pub fn i_resolve_real_cycles_worker(ba_bin: str) -> Option<str> needs { ChaosOs, std.sys.Env, std.sys.Fs } {
     let candidates = Vec.new<str>()
     for key in ["BA_CYCLES_WORKER", "BAKU_CYCLES_WORKER", "BA_BLOOD_CYCLES", "BA_BLOOD_CYCLES_WORKER"] {
@@ -451,7 +561,8 @@ pub fn i_resolve_real_cycles_worker(ba_bin: str) -> Option<str> needs { ChaosOs,
             match path_parent(parent.clone()) {
                 .Some(grand) => {
                     candidates.push(path_join(grand.clone(), "native/ba-cycles-worker"))
-                    candidates.push(path_join(grand, "lib/ba-cycles-worker"))
+                    candidates.push(path_join(grand.clone(), "lib/ba-cycles-worker"))
+                    candidates.push(path_join(grand, "lib/cycles/ba-cycles-worker"))
                 }
                 .None => {}
             }
@@ -470,6 +581,14 @@ pub fn i_resolve_real_cycles_worker(ba_bin: str) -> Option<str> needs { ChaosOs,
 pub fn i_cycles_wrapper(root: str, real_raw: str) -> ICyclesWrapper needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
     let real_resolved = i_resolve_bin(real_raw, "cycles worker")?
     let real = path_canonical(real_resolved.clone())?
+    match path_parent(root.clone()) {
+        .Some(parent) => {
+            if parent.len() > 0u64 {
+                fs_mkdir_all(parent)?
+            }
+        }
+        .None => {}
+    }
     fs_mkdir_private(root.clone())?
     let real_parent = match path_parent(real.clone()) {
         .Some(p) => p,
@@ -680,19 +799,30 @@ pub fn i_self_row(status: std.json.Value, id: str) -> Option<std.json.Value> {
     .None
 }
 
+pub fn i_unwrap_farm_status(doc: std.json.Value) -> std.json.Value {
+    match j_get(doc.clone(), "farm") {
+        .Some(f) => {
+            if f.is_object() {
+                return f
+            }
+        }
+        .None => {}
+    }
+    doc.clone()
+}
+
 pub fn i_home_status(mut env: IsolatedHome) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
     let res = env.ba_session("chaos", ["status"], Vec.new<(str, str)>())?
     if !res.success {
         let diag = swm_redact_diagnostic(res.stdout, res.stderr)
         fail cerr("ba status failed on Home: ${diag}")
     }
-    j_parse(std.text.trim(res.stdout))?
+    let doc = j_parse(std.text.trim(res.stdout))?
+    i_unwrap_farm_status(doc)
 }
 
 pub fn i_lane_status(l: Lane) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
     let args = Vec.new<str>()
-    args.push("--session")
-    args.push("chaos")
     args.push("status")
     let spec = Lane.command(l, l.worker.ba_bin.clone(), args)
     spec.stdin_mode = IO_NULL
@@ -704,7 +834,8 @@ pub fn i_lane_status(l: Lane) -> std.json.Value needs { ChaosOs, std.sys.Env, st
         let err = std.text.from_utf8_lossy(out.2.view_of())
         fail cerr("worker status failed: ${str_tail_chars(err, 300u64)}")
     }
-    j_parse(std.text.from_utf8_lossy(out.1.view_of()))?
+    let doc = j_parse(std.text.from_utf8_lossy(out.1.view_of()))?
+    i_unwrap_farm_status(doc)
 }
 
 pub fn i_json_eq_u64(v: std.json.Value, key: str, expected: u64) -> bool {
@@ -716,6 +847,17 @@ pub fn i_json_eq_u64(v: std.json.Value, key: str, expected: u64) -> bool {
 
 pub fn i_json_has_nonzero(v: std.json.Value, key: str) -> bool {
     (j_u64_at(v, key) ?? 0u64) > 0u64
+}
+
+pub fn i_worker_leased_items(w: std.json.Value) -> Vec<std.json.Value> {
+    match j_get(w.clone(), "leased") {
+        .Some(v) => return j_arr_items(v),
+        .None => {}
+    }
+    match j_get(w.clone(), "leased_frames") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
 }
 
 pub fn i_count_workers_state(status: std.json.Value, want_state: str, want_leased_empty: bool) -> u64 {
@@ -869,11 +1011,18 @@ priv fn i_parse_error_json(text: str) -> Option<(str, str, str)> {
         .Ok(x) => x
         .Err(_) => return .None
     }
-    let code_opt: Option<str> = match j_ptr(v.clone(), "/error/code") {
+    let detail_code_opt: Option<str> = match j_ptr(v.clone(), "/error/details/error_code") {
         .Some(c) => c.as_str()
-        .None => match j_str_at(v.clone(), "error_code") {
-            .Some(c) => .Some(c)
-            .None => j_str_at(v.clone(), "code")
+        .None => .None
+    }
+    let code_opt: Option<str> = match detail_code_opt {
+        .Some(c) => .Some(c)
+        .None => match j_ptr(v.clone(), "/error/code") {
+            .Some(c) => c.as_str()
+            .None => match j_str_at(v.clone(), "error_code") {
+                .Some(c) => .Some(c)
+                .None => j_str_at(v.clone(), "code")
+            }
         }
     }
     let code = code_opt ?? ""
@@ -1008,4 +1157,123 @@ pub fn i_file_mtime_size(path: str) -> (u64, u64) needs { std.sys.Fs } fails { C
         .Ok(st) => (st.modified.ns.to_u64(), st.len)
         .Err(_) => fail cerr("stat failed: ${path}")
     }
+}
+
+pub fn i_json_value_text(v: std.json.Value) -> str {
+    if v.is_null() {
+        return ""
+    }
+    match v.as_str() {
+        .Some(s) => return s,
+        .None => {}
+    }
+    match v.as_u64() {
+        .Some(x) => return "${x}",
+        .None => {}
+    }
+    match v.as_i64() {
+        .Some(x) => return "${x}",
+        .None => {}
+    }
+    match v.as_f64() {
+        .Some(x) => return "${x}",
+        .None => {}
+    }
+    ""
+}
+
+pub fn i_error_json_value(stdout: str, stderr: str) -> Option<std.json.Value> {
+    let out_trim = std.text.trim(stdout.clone())
+    if std.text.starts_with(out_trim.clone(), "{") {
+        let res: Result<std.json.Value, ChaosError> = try j_parse(out_trim)
+        if res is .Ok(v) {
+            return .Some(v)
+        }
+    }
+    let err_trim = std.text.trim(stderr.clone())
+    if std.text.starts_with(err_trim.clone(), "{") {
+        let res: Result<std.json.Value, ChaosError> = try j_parse(err_trim)
+        if res is .Ok(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+pub fn i_error_json_field(v: std.json.Value, paths: [str]) -> str {
+    for p in paths {
+        match j_ptr(v.clone(), p) {
+            .Some(x) => {
+                let t = i_json_value_text(x)
+                if t.len() > 0u64 {
+                    return t
+                }
+            }
+            .None => {}
+        }
+    }
+    ""
+}
+
+pub fn i_error_detail(stdout: str, stderr: str) -> str {
+    let v_opt = i_error_json_value(stdout, stderr)
+    match v_opt {
+        .Some(v) => {
+            let paths = [
+                "/error/details/detail",
+                "/error/details/message",
+                "/error/message",
+                "/detail",
+                "/message",
+            ]
+            return i_error_json_field(v, paths)
+        }
+        .None => return ""
+    }
+}
+
+pub fn i_error_kill_evidence(stdout: str, stderr: str) -> (bool, str) {
+    let raw = "${stdout}\n${stderr}"
+    let detail = i_error_detail(stdout.clone(), stderr.clone())
+    let v_opt = i_error_json_value(stdout.clone(), stderr.clone())
+    let d_sig = ""
+    let d_exit = ""
+    match v_opt {
+        .Some(v) => {
+            let sig_paths = [
+                "/error/details/d_sig",
+                "/error/details/signal",
+                "/error/details/diagnostic/d_sig",
+                "/error/details/diagnostic/signal",
+                "/d_sig",
+                "/signal",
+            ]
+            d_sig = i_error_json_field(v.clone(), sig_paths)
+            let exit_paths = [
+                "/error/details/d_exit",
+                "/error/details/exit_code",
+                "/error/details/diagnostic/d_exit",
+                "/error/details/diagnostic/exit_code",
+                "/d_exit",
+                "/exit_code",
+            ]
+            d_exit = i_error_json_field(v, exit_paths)
+        }
+        .None => {}
+    }
+    let marker_cycles = std.text.contains(detail.clone(), "cycles_worker_killed")
+        || std.text.contains(raw.clone(), "cycles_worker_killed")
+    let detail_signal9 = std.text.contains(detail.clone(), "render child killed by signal 9")
+        || std.text.contains(raw.clone(), "render child killed by signal 9")
+        || std.text.contains(detail.clone(), "cycles_worker_killed: signal 9")
+        || std.text.contains(raw.clone(), "cycles_worker_killed: signal 9")
+    if d_sig == "9" || detail_signal9 {
+        let ev = if d_sig == "9" { "d_sig=9".clone() } else { "detail_signal9".clone() }
+        return (true, ev)
+    }
+    if d_exit == "137" && marker_cycles {
+        return (true, "d_exit=137+cycles_worker_killed".clone())
+    }
+    let ev = "d_exit=${d_exit},d_sig=${d_sig},detail=${str_truncate_chars(detail, 120u64)}"
+    (false, ev)
 }

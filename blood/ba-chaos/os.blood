@@ -100,6 +100,9 @@ pub shareable extern service ChaosOs {
     fn symlink(target: [u8], link_path: [u8]) -> i32 = "ba_chos_symlink"
     fn tcp_throttle_start(ip_be: u32, target_port: u16, bps: u64, mut out_port: u16) -> i64 = "ba_chos_tcp_throttle_start"
     fn tcp_throttle_stop(h: i64) = "ba_chos_tcp_throttle_stop"
+    fn tcp_throttle_set_pause(h: i64, paused: i32) = "ba_chos_tcp_throttle_set_pause"
+    fn tcp_throttle_set_bps(h: i64, bps: u64) = "ba_chos_tcp_throttle_set_bps"
+    fn tcp_throttle_accepted(h: i64) -> u64 = "ba_chos_tcp_throttle_accepted"
     fn cloud_mock_start(daemon: [u8], device: [u8], cw: [u8], root: [u8], mut out_port: u16) -> i64 = "ba_chos_cloud_mock_start"
     fn cloud_mock_stop(h: i64) = "ba_chos_cloud_mock_stop"
     fn cloud_mock_fault(h: i64, target: i32, action: i32, code: u32) -> i32 = "ba_chos_cloud_mock_fault"
@@ -1002,6 +1005,22 @@ pub fn os_tcp_throttle_stop(h: i64) needs { ChaosOs } {
     if h > 0i64 {
         ChaosOs.tcp_throttle_stop(h)
     }
+}
+
+pub fn os_tcp_throttle_set_pause(h: i64, paused: bool) needs { ChaosOs } {
+    if h > 0i64 {
+        ChaosOs.tcp_throttle_set_pause(h, if paused { 1i32 } else { 0i32 })
+    }
+}
+
+pub fn os_tcp_throttle_set_bps(h: i64, bps: u64) needs { ChaosOs } {
+    if h > 0i64 {
+        ChaosOs.tcp_throttle_set_bps(h, bps)
+    }
+}
+
+pub fn os_tcp_throttle_accepted(h: i64) -> u64 needs { ChaosOs } {
+    if h > 0i64 { ChaosOs.tcp_throttle_accepted(h) } else { 0u64 }
 }
 
 pub fn os_cloud_mock_start(daemon: str, device: str, cw: str, root: str) -> (i64, u16) needs { ChaosOs } fails { ChaosError } {
