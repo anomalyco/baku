@@ -5100,7 +5100,7 @@ priv fn broker_fence_peer(mut st: BrokerState, peer: Hash32, now_ms: u64,
         while exi < st.run_extra.len() {
             if id16_eq(st.run_extra[exi].run_id, rr.id) {
                 match st.run_extra[exi].swarm_producer {
-                    .Some(prod) => if hash32_eq(prod, peer) && !st.run_extra[exi].swarm_ready {
+                    .Some(prod) => if hash32_eq(prod, peer) {
                         st.run_extra[exi].swarm_producer = Option.None
                         st.run_extra[exi].swarm_ready = false
                         st.run_extra[exi].swarm_producer_sent = false
