@@ -571,7 +571,7 @@ test "blend_file_drivers_match_blender_5_3" {
         if path.len() == 0u64 {
             std.test.assert_msg(
                 false,
-                "driver_parity.blend not found; expected crates/ba-anim/tests/driver_parity.blend, ../../crates/ba-anim/tests/driver_parity.blend, or BAKU_REPO_ROOT containing crates/ba-anim/tests/driver_parity.blend"
+                "driver_parity.blend not found; expected tear/blackbox/tests/fixtures/driver_parity.blend, ../../tear/blackbox/tests/fixtures/driver_parity.blend, or BAKU_REPO_ROOT containing tear/blackbox/tests/fixtures/driver_parity.blend"
             )
             return
         }

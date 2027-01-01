@@ -1792,7 +1792,7 @@ test "rig fcurve legacy fpoint keys and cycles edge cases" {
 
 test "rig driver curves match blender parity fixture" {
     provide { std.sys.Host } {
-        let raw = std.sys.Fs.read("crates/ba-anim/tests/driver_parity.blend")?
+        let raw = std.sys.Fs.read("tear/blackbox/tests/fixtures/driver_parity.blend")?
         let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
         let view = BlendOwned.as_view(owned)
         let objs = Blend.ids(view, "OB")

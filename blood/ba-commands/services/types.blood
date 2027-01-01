@@ -520,6 +520,46 @@ pub struct BakeMapsResp {
     pub maps: Vec<BakedMap>
     pub backend: str
     pub warnings: Vec<str>
+    pub adapter: str = ""
+    pub covered: u64 = 0u64
+    pub build_ms: f64 = 0.0f64
+    pub gpu_ms: f64 = 0.0f64
+    pub padding_ms: f64 = 0.0f64
+    pub readback_ms: f64 = 0.0f64
+}
+
+pub struct CyclesBakeReq {
+    pub object: str
+    pub frame: Option<i32>
+    pub bake_type: str
+    pub pass_filter: Vec<str>
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub margin: u32
+    pub margin_type: str
+    pub material_slots: Vec<u32>
+    pub normal_space: str
+    pub normal_r: str
+    pub normal_g: str
+    pub normal_b: str
+    pub sources: Vec<str>
+    pub use_cage: bool
+    pub cage_object: Option<str>
+    pub cage_extrusion: f32
+    pub max_ray_distance: f32
+    pub device: str
+    pub is_exr: bool
+    pub uv_map: Option<str> = .None
+    pub clear: bool = true
+}
+
+pub struct CyclesBakeResp {
+    pub bytes: Vec<u8>
+    pub texels: u64
+    pub width: u32
+    pub height: u32
+    pub warnings: Vec<str> = Vec.new<str>()
 }
 
 // ============================================================================
@@ -758,6 +798,15 @@ pub struct SnowSolveReq {
     pub seed: u32
     pub output_dir: str
     pub overwrite: bool
+    pub material: str = "packed"
+    pub depth_m: f32 = 0.0f32
+    pub params_json: std.json.Value = std.json.Value.Null
+    pub receiver_meshes: Vec<TriMesh> = Vec.new<TriMesh>()
+    pub volume_meshes: Vec<TriMesh> = Vec.new<TriMesh>()
+    pub solid_meshes: Vec<TriMesh> = Vec.new<TriMesh>()
+    pub solid_names: Vec<str> = Vec.new<str>()
+    pub gravity: [f32; 3] = [0.0f32, 0.0f32, -9.81f32]
+    pub has_gravity: bool = false
 }
 
 pub struct SnowFrameOut {

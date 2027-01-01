@@ -3536,7 +3536,7 @@ test "tbw properties preservation" {
 test "tbw tracked blend fixtures parse" {
     provide { std.sys.Host } {
         let paths = Vec.with_capacity<str>(28u64)
-        paths.push("crates/ba-anim/tests/driver_parity.blend")
+        paths.push("tear/blackbox/tests/fixtures/driver_parity.blend")
         paths.push("blood/ba-blend/testdata/cloth.blend")
         paths.push("blood/ba-blend/testdata/geometry.blend")
         paths.push("blood/ba-blend/testdata/instances.blend")

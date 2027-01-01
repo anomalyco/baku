@@ -1812,7 +1812,7 @@ pub fn RenderSettings.default_settings() -> RenderSettings {
         pixel_aspect_y: 1.0f32,
         fps: 24i32,
         fps_base: 1.0f32,
-        frame_map_old: 1i32,
+        frame_map_old: 100i32,
         frame_map_new: 100i32,
         file_format: "PNG",
         color_mode: "RGBA",

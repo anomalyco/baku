@@ -137,6 +137,7 @@ pub struct EvaluatorDesc {
     pub slot_id: str
     pub default_state: Vec<u8>
     pub flags: u32
+    pub channels: Vec<ba_ext.NativeChannelInfo> = Vec.new<ba_ext.NativeChannelInfo>()
 }
 
 /// World-instance geometry for a scene mesh sampled across frames.

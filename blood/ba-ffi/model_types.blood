@@ -841,6 +841,7 @@ pub struct ActorBinding {
     pub deleted_records: Vec<(str, u32)> = Vec.new<(str, u32)>()
     pub actor_hidden_records: Vec<(str, u32)> = Vec.new<(str, u32)>()
     pub bake_record: Option<ActorBakeRecord> = .None
+    pub declared_channels: Vec<ba_ext.NativeChannelInfo> = Vec.new<ba_ext.NativeChannelInfo>()
 }
 
 @derive(Eq, Show)
@@ -1036,6 +1037,7 @@ pub struct SceneState {
     pub resolution_percentage: u32 = 100u32
     pub render_samples: u32 = 16u32
     pub render_format: str = "PNG"
+    pub saved_in_run: bool = false
     /// Linked libraries as (library name, stored filepath), preserving LI provenance.
     pub libraries: Vec<(str, str)> = Vec.new<(str, str)>()
 }
