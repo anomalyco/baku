@@ -311,31 +311,32 @@ priv fn p2pt_direct_handle_challenge(
     if !rs.carriers[ci].is_initiator { return }
     if rs.carriers[ci].state != 2u8 || rs.carriers[ci].answered { return }
     if !p2pt_arr16_eq(rs.carriers[ci].dial_id, dial_id) { return }
-    rs.carriers[ci].offer_cookie = .Some(nonce)
-    rs.carriers[ci].last_remote = .Some(remote)
-    let sdp = rs.carriers[ci].offer_sdp.clone()
-    let peer = rs.carriers[ci].peer_pub
     let n = rs.carriers[ci].offer_targets.len()
+    let target_idx: Option<u64> = .None
     let i: u64 = 0u64
-    let matched_remote = false
     while i < n {
-        let taddr = rs.carriers[ci].offer_targets[i].addr
-        if p2pt_core_sock_eq(taddr, remote) { matched_remote = true }
-        let body = P2ptSigBody.Offer { dst_addr: taddr, alpn: P2PT_CARRIER_PROTOCOL, alts: Vec.new<str>(), sdp: sdp.clone(), cookie: .Some(nonce) }
-        let enc = p2pt_sig_encode(rs.ed_seed, rs.local_pub, peer, dial_id, body)
-        if enc is .Some(bt) {
-            let _ = p2pt_send_direct_bytes(mut rs, taddr, bt.view_of())
-            rs.carriers[ci].offer_targets[i].bytes = bt
+        if target_idx is .None && !rs.carriers[ci].offer_targets[i].wrong_peer && p2pt_core_sock_eq(rs.carriers[ci].offer_targets[i].addr, remote) {
+            target_idx = .Some(i)
         }
         i += 1u64
     }
-    if !matched_remote {
-        let body2 = P2ptSigBody.Offer { dst_addr: remote, alpn: P2PT_CARRIER_PROTOCOL, alts: Vec.new<str>(), sdp: sdp.clone(), cookie: .Some(nonce) }
-        let enc2 = p2pt_sig_encode(rs.ed_seed, rs.local_pub, peer, dial_id, body2)
-        if enc2 is .Some(bt2) {
-            let _ = p2pt_send_direct_bytes(mut rs, remote, bt2.view_of())
-            rs.carriers[ci].offer_targets.push(P2ptOfferTarget { addr: remote, bytes: bt2, wrong_peer: false })
-        }
+    let .Some(idx) = target_idx else { return }
+    let prev_opt = rs.carriers[ci].offer_targets[idx].last_challenge_nonce
+    match prev_opt {
+        .Some(prev) => { if p2p_core.mc_ct_eq(prev, nonce) { return } },
+        .None => (),
+    }
+    let sdp = rs.carriers[ci].offer_sdp.clone()
+    let peer = rs.carriers[ci].peer_pub
+    let taddr = rs.carriers[ci].offer_targets[idx].addr
+    let body = P2ptSigBody.Offer { dst_addr: taddr, alpn: P2PT_CARRIER_PROTOCOL, alts: Vec.new<str>(), sdp: sdp, cookie: .Some(nonce) }
+    let enc = p2pt_sig_encode(rs.ed_seed, rs.local_pub, peer, dial_id, body)
+    if enc is .Some(bt) {
+        let _ = p2pt_send_direct_bytes(mut rs, taddr, bt.view_of())
+        rs.carriers[ci].offer_targets[idx].bytes = bt
+        rs.carriers[ci].offer_targets[idx].last_challenge_nonce = .Some(nonce)
+        rs.carriers[ci].offer_cookie = .Some(nonce)
+        rs.carriers[ci].last_remote = .Some(remote)
     }
 }
 

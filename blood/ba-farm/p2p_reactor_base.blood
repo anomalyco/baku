@@ -29,7 +29,9 @@ priv const P2PT_RESTART_DEADLINE_NS: u64 = 10000000000u64
 priv const P2PT_RESTART_RTX_NS: u64 = 250000000u64
 priv const P2PT_ACCEPT_Q_CAP: u64 = 256u64
 priv const P2PT_DONE_SEQ_CAP: u64 = 4096u64
-priv const P2PT_CHALLENGE_CAP: u64 = 4u64
+// Pre-replacement anti-DoS replay-table bound for pending direct-offer challenges.
+// Matches P2PT_DEDUP_CAP; this bounds adversarial challenge table growth, not workload.
+priv const P2PT_CHALLENGE_CAP: u64 = P2PT_DEDUP_CAP
 priv const P2PT_MAX_WAIT_NS: u64 = 5000000000u64
 priv const P2PT_WAIT_CHUNK_NS: u64 = 60000000000u64
 priv const P2PT_RX_HIGH_WATER: u64 = 4194304u64
@@ -197,6 +199,7 @@ priv struct P2ptOfferTarget {
     addr: p2p_core.SocketAddr
     bytes: Vec<u8>
     wrong_peer: bool
+    last_challenge_nonce: Option<[u8; 32]>
 }
 
 priv struct P2ptDedupEntry {
