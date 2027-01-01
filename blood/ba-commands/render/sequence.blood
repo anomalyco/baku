@@ -1699,6 +1699,7 @@ pub fn render_frame_binary(mut ctx: ba_commands.state.CommandContext, req: Binar
             }
             if !req.preset.is_empty() {
                 ba_commands.jv.set(mut fp, "preset", ba_commands.jv.str_v(req.preset))
+                ba_commands.jv.set(mut fp, "_internal_binary", ba_commands.jv.bool_v(true))
             } else if _wireframe {
                 ba_commands.jv.set(mut fp, "preset", ba_commands.jv.str_v("wireframe"))
                 ba_commands.jv.set(mut fp, "_internal_binary", ba_commands.jv.bool_v(true))

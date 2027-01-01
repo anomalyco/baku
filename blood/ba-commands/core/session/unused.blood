@@ -1131,7 +1131,7 @@ priv fn analyze(doc: ba_commands.dom.MemDoc) -> Analysis {
         }
     }
     let override_libs = override_used_libraries(doc)
-    let lib_start = catalog.starts[kind_index(BlockKind.Library)]
+    let lib_start = starts[kind_index(BlockKind.Library)]
     for i in 0..override_libs.len() {
         if override_libs[i] {
             let li = lib_start + i

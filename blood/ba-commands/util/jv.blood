@@ -455,6 +455,43 @@ pub fn str_or(v: std.json.Value, k: str, fallback: str) -> str {
 }
 
 pub fn eq_val(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys: ak, values: av } {
+        if b is .Object { keys: bk, values: bv } {
+            let an = if av.len() < ak.len() { av.len() } else { ak.len() }
+            let bn = if bv.len() < bk.len() { bv.len() } else { bk.len() }
+            if an != bn { return false }
+            let i = 0u64
+            while i < an {
+                let k = ak[i]
+                let found = false
+                let j = 0u64
+                while j < bn {
+                    if bk[j] == k {
+                        if !eq_val(av[i], bv[j]) { return false }
+                        found = true
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if !found { return false }
+                i = i + 1u64
+            }
+            return true
+        }
+        return false
+    }
+    if a is .List { items: ai } {
+        if b is .List { items: bi } {
+            if ai.len() != bi.len() { return false }
+            let i = 0u64
+            while i < ai.len() {
+                if !eq_val(ai[i], bi[i]) { return false }
+                i = i + 1u64
+            }
+            return true
+        }
+        return false
+    }
     std.Eq.eq(a, b)
 }
 

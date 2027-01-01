@@ -3558,7 +3558,8 @@ test "film ba_light_link rejects document scene and links engine objects" {
         assert l3.len() == 2u64
         assert l3[0u64].0 == lb && l3[0u64].1 == (0x80000000u32 | BA_LINK_SHADOW)
         assert l3[1u64].0 == lb && l3[1u64].1 == BA_LINK_LIGHT
-        impl_ba_light_link(scene, lid, BA_LINK_LIGHT, 0u64, 0u64, 0u32)?
+        scene_engine_tests_expect_status(try impl_ba_light_link(scene, lid, BA_LINK_LIGHT, 0u64, 0u64, 0u32), .InvalidArgument)
+        impl_ba_light_link(scene, lid, BA_LINK_LIGHT, 0u64, 0u64, 1u32)?
         let l4 = scene_engine_tests_light_link_flags(scene, lid)?
         assert l4.len() == 1u64
         assert l4[0u64].0 == lb && l4[0u64].1 == (0x80000000u32 | BA_LINK_SHADOW)

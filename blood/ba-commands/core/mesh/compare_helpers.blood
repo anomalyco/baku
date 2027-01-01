@@ -1368,7 +1368,7 @@ priv fn convex_axis_pass(
 }
 
 priv fn convex_depth(a: Solid, b: Solid, eps: f64) -> Option<f64> {
-    if !a.closed || !b.closed {
+    if !a.closed || !b.closed || a.faces.len() > 64u64 || b.faces.len() > 64u64 {
         return .None
     }
     if !is_convex_solid(a, eps) || !is_convex_solid(b, eps) {
