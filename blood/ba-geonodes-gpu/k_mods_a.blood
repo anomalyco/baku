@@ -1,0 +1,766 @@
+// Kernels 15..19: armature skin, armature deform, displace, array bounds,
+// and array transform. Faithful port of the reference WGSL logic with 2D
+// linear dispatch and 2D-safe bound reduction.
+
+namespace ba_geonodes_gpu
+
+// ---------------------------------------------------------------------------
+// Armature helpers (quaternions, cofactor normal matrix)
+// ---------------------------------------------------------------------------
+
+priv fn kma_safe_norm3(v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let l2 = v.dot(v)
+    let cond = l2.gt(graphics.shaders.f(1.0e-16f32))
+    let scaled = v.times(l2.rsqrt())
+    let zero = graphics.shaders.vec(
+        graphics.shaders.f(0.0f32),
+        graphics.shaders.f(0.0f32),
+        graphics.shaders.f(0.0f32)
+    )
+    cond.select_vec3(scaled, zero)
+}
+
+priv fn kma_quat_mul(a: graphics.shaders.Vec4, b: graphics.shaders.Vec4) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    let x = a.w.mul(b.x).add(a.x.mul(b.w)).add(a.y.mul(b.z)).sub(a.z.mul(b.y))
+    let y = a.w.mul(b.y).sub(a.x.mul(b.z)).add(a.y.mul(b.w)).add(a.z.mul(b.x))
+    let z = a.w.mul(b.z).add(a.x.mul(b.y)).sub(a.y.mul(b.x)).add(a.z.mul(b.w))
+    let w = a.w.mul(b.w).sub(a.x.mul(b.x)).sub(a.y.mul(b.y)).sub(a.z.mul(b.z))
+    graphics.shaders.vec4(x, y, z, w)
+}
+
+priv fn kma_quat_conj(q: graphics.shaders.Vec4) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    graphics.shaders.vec4(q.x.neg(), q.y.neg(), q.z.neg(), q.w)
+}
+
+priv fn kma_quat_rotate(q: graphics.shaders.Vec4, v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let u = q.xyz()
+    let inner = k_cross(u, v).add(v.times(q.w))
+    let outer = k_cross(u, inner)
+    v.add(outer.times(graphics.shaders.f(2.0f32)))
+}
+
+priv fn kma_quat_from_matrix(m: graphics.shaders.Mat4) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    let zero_f = graphics.shaders.f(0.0f32)
+    let one_f = graphics.shaders.f(1.0f32)
+    let quarter = graphics.shaders.f(0.25f32)
+    let half = graphics.shaders.f(0.5f32)
+    let two = graphics.shaders.f(2.0f32)
+    let eps = graphics.shaders.f(1.0e-8f32)
+    let ident = graphics.shaders.vec4(zero_f, zero_f, zero_f, one_f)
+    let x = kma_safe_norm3(m.c0.xyz())
+    let x_dot = x.dot(x)
+    let x_valid = x_dot.lt(half).not()
+    let raw_y = m.c1.xyz()
+    let y_raw = raw_y.sub(x.times(x.dot(raw_y)))
+    let y = kma_safe_norm3(y_raw)
+    let y_valid = y.dot(y).lt(half).not()
+    let raw_z = m.c2.xyz()
+    let z_raw = raw_z.sub(x.times(x.dot(raw_z))).sub(y.times(y.dot(raw_z)))
+    let z0 = kma_safe_norm3(z_raw)
+    let z_valid = z0.dot(z0).lt(half).not()
+    let flip_z = k_cross(x, y).dot(z0).lt(zero_f)
+    let z = flip_z.select_vec3(z0.neg(), z0)
+
+    let tr = x.x.add(y.y).add(z.z)
+    let s0 = tr.add(one_f).max(eps).sqrt().mul(two)
+    let q0 = graphics.shaders.vec4(
+        y.z.sub(z.y).div(s0),
+        z.x.sub(x.z).div(s0),
+        x.y.sub(y.x).div(s0),
+        quarter.mul(s0)
+    )
+    let s1 = one_f.add(x.x).sub(y.y).sub(z.z).max(eps).sqrt().mul(two)
+    let q1 = graphics.shaders.vec4(
+        quarter.mul(s1),
+        y.x.add(x.y).div(s1),
+        z.x.add(x.z).div(s1),
+        y.z.sub(z.y).div(s1)
+    )
+    let s2 = one_f.add(y.y).sub(x.x).sub(z.z).max(eps).sqrt().mul(two)
+    let q2 = graphics.shaders.vec4(
+        y.x.add(x.y).div(s2),
+        quarter.mul(s2),
+        z.y.add(y.z).div(s2),
+        z.x.sub(x.z).div(s2)
+    )
+    let s3 = one_f.add(z.z).sub(x.x).sub(y.y).max(eps).sqrt().mul(two)
+    let q3 = graphics.shaders.vec4(
+        z.x.add(x.z).div(s3),
+        z.y.add(y.z).div(s3),
+        quarter.mul(s3),
+        x.y.sub(y.x).div(s3)
+    )
+    let cond0 = tr.gt(zero_f)
+    let cond1 = x.x.gt(y.y).and(x.x.gt(z.z))
+    let cond2 = y.y.gt(z.z)
+    let pick23 = cond2.select_vec4(q2, q3)
+    let pick123 = cond1.select_vec4(q1, pick23)
+    let q = cond0.select_vec4(q0, pick123)
+    let l = q.dot(q).sqrt()
+    let q_div = q.div(graphics.shaders.splat4(l))
+    let q_ok = l.gt(eps).select_vec4(q_div, ident)
+    let valid = x_valid.and(y_valid).and(z_valid)
+    valid.select_vec4(q_ok, ident)
+}
+
+priv fn kma_apply_normal_matrix(m: graphics.shaders.Mat4, n: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let a0 = m.c0.xyz()
+    let a1 = m.c1.xyz()
+    let a2 = m.c2.xyz()
+    let c0 = k_cross(a1, a2)
+    let c1 = k_cross(a2, a0)
+    let c2 = k_cross(a0, a1)
+    let det = a0.dot(c0)
+    let valid_det = det.abs().gt(graphics.shaders.f(1.0e-8f32))
+    let denom = valid_det.select(det, graphics.shaders.f(1.0f32))
+    let r = c0.times(n.x).add(c1.times(n.y)).add(c2.times(n.z)).div(graphics.shaders.splat(denom))
+    let l = r.length()
+    let ok = valid_det.and(l.gt(graphics.shaders.f(1.0e-8f32)))
+    let unit = r.div(graphics.shaders.splat(l))
+    ok.select_vec3(unit, n)
+}
+
+priv fn kma_load_v4(a: graphics.shaders.LocalArrayF32) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.vec4(
+        a.load(graphics.shaders.u(0u32)),
+        a.load(graphics.shaders.u(1u32)),
+        a.load(graphics.shaders.u(2u32)),
+        a.load(graphics.shaders.u(3u32))
+    )
+}
+
+priv fn kma_store_v4(a: graphics.shaders.LocalArrayF32, v: graphics.shaders.Vec4) needs { graphics.shaders.ComputeBuild } {
+    a.store(graphics.shaders.u(0u32), v.x)
+    a.store(graphics.shaders.u(1u32), v.y)
+    a.store(graphics.shaders.u(2u32), v.z)
+    a.store(graphics.shaders.u(3u32), v.w)
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 15: ArmatureSkin
+// ---------------------------------------------------------------------------
+
+pub fn prog_armature_skin() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let vert_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let stride = graphics.shaders.u_input(2u32)
+        let use_dqs = graphics.shaders.u_input(3u32).eq(graphics.shaders.u(0u32)).not()
+        let bone_count = graphics.shaders.u_input(4u32)
+        let i = k_linear_id_64(vert_count, rg)
+
+        let p = k_load_vec3_from_vec4(0u32, i)
+        let nrm = k_load_vec3_from_vec4(1u32, i)
+        let raw_cnt = graphics.shaders.load_raw_u32(1u32, i)
+        let cnt = raw_cnt.min(stride)
+
+        let lbs_px = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let lbs_py = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let lbs_pz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let lbs_nx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let lbs_ny = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let lbs_nz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let dq_real = graphics.shaders.local_array_f32(4u32)
+        let dq_dual = graphics.shaders.local_array_f32(4u32)
+        let q_ref = graphics.shaders.local_array_f32(4u32)
+        let has_ref = graphics.shaders.local_bool(graphics.shaders.b(false))
+        kma_store_v4(q_ref, graphics.shaders.vec4(
+            graphics.shaders.f(0.0f32),
+            graphics.shaders.f(0.0f32),
+            graphics.shaders.f(0.0f32),
+            graphics.shaders.f(1.0f32)
+        ))
+
+        let k = graphics.shaders.begin_for(graphics.shaders.u(0u32), cnt, 0xffffffffu32)
+            let offset = i.mul(stride).add(k)
+            let bone_index = graphics.shaders.load_raw_u32(0u32, offset)
+            let weight = graphics.shaders.load_at(3u32, offset)
+            graphics.shaders.begin_if(bone_index.lt(bone_count))
+                let bone_m = k_load_mat4(2u32, bone_index)
+
+                let p4 = graphics.shaders.vec4(p.x, p.y, p.z, graphics.shaders.f(1.0f32))
+                let affine = k_mat4_mul_vec4(bone_m, p4)
+                lbs_px.set(lbs_px.get().add(weight.mul(affine.x)))
+                lbs_py.set(lbs_py.get().add(weight.mul(affine.y)))
+                lbs_pz.set(lbs_pz.get().add(weight.mul(affine.z)))
+
+                let nn = kma_apply_normal_matrix(bone_m, nrm)
+                lbs_nx.set(lbs_nx.get().add(weight.mul(nn.x)))
+                lbs_ny.set(lbs_ny.get().add(weight.mul(nn.y)))
+                lbs_nz.set(lbs_nz.get().add(weight.mul(nn.z)))
+
+                graphics.shaders.begin_if(use_dqs)
+                    let q = kma_quat_from_matrix(bone_m)
+                    graphics.shaders.begin_if(has_ref.get().not())
+                        kma_store_v4(q_ref, q)
+                        has_ref.set(graphics.shaders.b(true))
+                    graphics.shaders.end_if()
+                    let p_vec = graphics.shaders.vec(p.x, p.y, p.z)
+                    let t = affine.xyz().sub(kma_quat_rotate(q, p_vec))
+                    let half_t = graphics.shaders.vec4(
+                        t.x.mul(graphics.shaders.f(0.5f32)),
+                        t.y.mul(graphics.shaders.f(0.5f32)),
+                        t.z.mul(graphics.shaders.f(0.5f32)),
+                        graphics.shaders.f(0.0f32)
+                    )
+                    let dual = kma_quat_mul(half_t, q)
+                    let qref = kma_load_v4(q_ref)
+                    let flip = qref.dot(q).lt(graphics.shaders.f(0.0f32))
+                    let aligned_q = flip.select_vec4(q.neg(), q)
+                    let aligned_d = flip.select_vec4(dual.neg(), dual)
+                    let real_cur = kma_load_v4(dq_real)
+                    kma_store_v4(dq_real, real_cur.add(aligned_q.times(weight)))
+                    let dual_cur = kma_load_v4(dq_dual)
+                    kma_store_v4(dq_dual, dual_cur.add(aligned_d.times(weight)))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+
+        let final_px = graphics.shaders.local_f32(p.x)
+        let final_py = graphics.shaders.local_f32(p.y)
+        let final_pz = graphics.shaders.local_f32(p.z)
+        let final_nx = graphics.shaders.local_f32(nrm.x)
+        let final_ny = graphics.shaders.local_f32(nrm.y)
+        let final_nz = graphics.shaders.local_f32(nrm.z)
+
+        graphics.shaders.begin_if(cnt.gt(graphics.shaders.u(0u32)))
+            let lbs_n = graphics.shaders.vec(lbs_nx.get(), lbs_ny.get(), lbs_nz.get())
+            let lbs_norm = kma_safe_norm3(lbs_n)
+            let fallback_n = lbs_norm.dot(lbs_norm).gt(graphics.shaders.f(0.5f32)).select_vec3(lbs_norm, nrm)
+            graphics.shaders.begin_if(use_dqs)
+                let real_all = kma_load_v4(dq_real)
+                let dual_all = kma_load_v4(dq_dual)
+                let real_len2 = real_all.dot(real_all)
+                graphics.shaders.begin_if(real_len2.gt(graphics.shaders.f(1.0e-12f32)))
+                    let inv_len = real_len2.rsqrt()
+                    let real_part = real_all.times(inv_len)
+                    let dual_orth = dual_all.sub(real_all.times(real_all.dot(dual_all).div(real_len2)))
+                    let dual_part = dual_orth.times(inv_len)
+                    let trans_q = kma_quat_mul(dual_part, kma_quat_conj(real_part))
+                    let p_rot = kma_quat_rotate(real_part, p)
+                    let trans_xyz = trans_q.xyz()
+                    let fp = p_rot.add(trans_xyz.times(graphics.shaders.f(2.0f32)))
+                    final_px.set(fp.x)
+                    final_py.set(fp.y)
+                    final_pz.set(fp.z)
+                    let rotated_n = kma_safe_norm3(kma_quat_rotate(real_part, nrm))
+                    let fnorm = rotated_n.dot(rotated_n).gt(graphics.shaders.f(0.5f32)).select_vec3(rotated_n, fallback_n)
+                    final_nx.set(fnorm.x)
+                    final_ny.set(fnorm.y)
+                    final_nz.set(fnorm.z)
+                graphics.shaders.begin_else()
+                    final_px.set(lbs_px.get())
+                    final_py.set(lbs_py.get())
+                    final_pz.set(lbs_pz.get())
+                    final_nx.set(fallback_n.x)
+                    final_ny.set(fallback_n.y)
+                    final_nz.set(fallback_n.z)
+                graphics.shaders.end_if()
+            graphics.shaders.begin_else()
+                final_px.set(lbs_px.get())
+                final_py.set(lbs_py.get())
+                final_pz.set(lbs_pz.get())
+                final_nx.set(fallback_n.x)
+                final_ny.set(fallback_n.y)
+                final_nz.set(fallback_n.z)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        k_store_vec4(
+            graphics.shaders.rw_buffer_f32(0u32),
+            i,
+            final_px.get(),
+            final_py.get(),
+            final_pz.get(),
+            graphics.shaders.f(1.0f32)
+        )
+        k_store_vec4(
+            graphics.shaders.rw_buffer_f32(1u32),
+            i,
+            final_nx.get(),
+            final_ny.get(),
+            final_nz.get(),
+            graphics.shaders.f(0.0f32)
+        )
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 16: ArmatureDeform
+// ---------------------------------------------------------------------------
+
+pub fn prog_armature_deform() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let vert_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let shape_count = graphics.shaders.u_input(2u32)
+        let stride = graphics.shaders.u_input(3u32)
+        let use_dqs = graphics.shaders.u_input(4u32).eq(graphics.shaders.u(0u32)).not()
+        let masked = graphics.shaders.u_input(5u32).eq(graphics.shaders.u(0u32)).not()
+        let bone_mat_count = graphics.shaders.u_input(6u32)
+        let i = k_linear_id_64(vert_count, rg)
+
+        let px = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let py = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let pz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let base = k_load_vec3_from_vec4(0u32, i)
+        px.set(base.x)
+        py.set(base.y)
+        pz.set(base.z)
+
+        let key = graphics.shaders.begin_for(graphics.shaders.u(0u32), shape_count, 0xffffffffu32)
+            let idx = key.mul(vert_count).add(i)
+            let delta = k_load_vec3_from_vec4(1u32, idx)
+            let coeff = graphics.shaders.load_at(2u32, key)
+            px.set(px.get().add(delta.x.mul(coeff)))
+            py.set(py.get().add(delta.y.mul(coeff)))
+            pz.set(pz.get().add(delta.z.mul(coeff)))
+        graphics.shaders.end_for()
+
+        let rest_x = px.get()
+        let rest_y = py.get()
+        let rest_z = pz.get()
+
+        let raw_cnt = graphics.shaders.load_raw_u32(1u32, i)
+        let cnt = raw_cnt.min(stride)
+        let armature_weight = graphics.shaders.local_f32(graphics.shaders.f(1.0f32))
+        graphics.shaders.begin_if(masked)
+            let mask_idx = shape_count.mul(vert_count).add(i)
+            let mask_vec = k_load_vec4(1u32, mask_idx)
+            armature_weight.set(mask_vec.w)
+        graphics.shaders.end_if()
+
+        let lbs_px = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let lbs_py = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let lbs_pz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let dq_real = graphics.shaders.local_array_f32(4u32)
+        let dq_dual = graphics.shaders.local_array_f32(4u32)
+
+        let apply_cond = cnt.gt(graphics.shaders.u(0u32)).and(armature_weight.get().eq(graphics.shaders.f(0.0f32)).not())
+        graphics.shaders.begin_if(apply_cond)
+            graphics.shaders.begin_if(use_dqs)
+                let pre_m = k_load_mat4(3u32, bone_mat_count)
+                let pre_p = graphics.shaders.vec4(px.get(), py.get(), pz.get(), graphics.shaders.f(1.0f32))
+                let pre_v = k_mat4_mul_vec4(pre_m, pre_p)
+                px.set(pre_v.x)
+                py.set(pre_v.y)
+                pz.set(pre_v.z)
+            graphics.shaders.end_if()
+
+            let k = graphics.shaders.begin_for(graphics.shaders.u(0u32), cnt, 0xffffffffu32)
+                let offset = i.mul(stride).add(k)
+                let bone_index = graphics.shaders.load_raw_u32(0u32, offset)
+                let weight = graphics.shaders.load_at(4u32, offset)
+                graphics.shaders.begin_if(bone_index.lt(bone_mat_count))
+                    let bone_m = k_load_mat4(3u32, bone_index)
+                    let pcur = graphics.shaders.vec4(px.get(), py.get(), pz.get(), graphics.shaders.f(1.0f32))
+                    let affine = k_mat4_mul_vec4(bone_m, pcur).xyz()
+                    lbs_px.set(lbs_px.get().add(weight.mul(affine.x)))
+                    lbs_py.set(lbs_py.get().add(weight.mul(affine.y)))
+                    lbs_pz.set(lbs_pz.get().add(weight.mul(affine.z)))
+                    graphics.shaders.begin_if(use_dqs)
+                        let q = graphics.shaders.vec4(bone_m.c0.w, bone_m.c1.w, bone_m.c2.w, bone_m.c3.w)
+                        let pvec = graphics.shaders.vec(px.get(), py.get(), pz.get())
+                        let t = affine.sub(kma_quat_rotate(q, pvec))
+                        let half_t = graphics.shaders.vec4(
+                            t.x.mul(graphics.shaders.f(0.5f32)),
+                            t.y.mul(graphics.shaders.f(0.5f32)),
+                            t.z.mul(graphics.shaders.f(0.5f32)),
+                            graphics.shaders.f(0.0f32)
+                        )
+                        let d = kma_quat_mul(half_t, q)
+                        let real_cur = kma_load_v4(dq_real)
+                        let flip = real_cur.dot(q).lt(graphics.shaders.f(0.0f32))
+                        let w = flip.select(weight.neg(), weight)
+                        kma_store_v4(dq_real, real_cur.add(q.times(w)))
+                        let dual_cur = kma_load_v4(dq_dual)
+                        kma_store_v4(dq_dual, dual_cur.add(d.times(w)))
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_for()
+
+            graphics.shaders.begin_if(use_dqs)
+                let real_all = kma_load_v4(dq_real)
+                let dual_all = kma_load_v4(dq_dual)
+                let real_len2 = real_all.dot(real_all)
+                graphics.shaders.begin_if(real_len2.gt(graphics.shaders.f(1.0e-12f32)))
+                    let inv_len = real_len2.rsqrt()
+                    let real_part = real_all.times(inv_len)
+                    let dual_orth = dual_all.sub(real_all.times(real_all.dot(dual_all).div(real_len2)))
+                    let dual_part = dual_orth.times(inv_len)
+                    let trans_q = kma_quat_mul(dual_part, kma_quat_conj(real_part))
+                    let pvec_in = graphics.shaders.vec(px.get(), py.get(), pz.get())
+                    let p_rot = kma_quat_rotate(real_part, pvec_in)
+                    let trans_xyz = trans_q.xyz()
+                    let dp = p_rot.add(trans_xyz.times(graphics.shaders.f(2.0f32)))
+                    px.set(dp.x)
+                    py.set(dp.y)
+                    pz.set(dp.z)
+                graphics.shaders.begin_else()
+                    px.set(lbs_px.get())
+                    py.set(lbs_py.get())
+                    pz.set(lbs_pz.get())
+                graphics.shaders.end_if()
+                let post_m = k_load_mat4(3u32, bone_mat_count.add(graphics.shaders.u(1u32)))
+                let post_p = graphics.shaders.vec4(px.get(), py.get(), pz.get(), graphics.shaders.f(1.0f32))
+                let post_v = k_mat4_mul_vec4(post_m, post_p)
+                px.set(post_v.x)
+                py.set(post_v.y)
+                pz.set(post_v.z)
+            graphics.shaders.begin_else()
+                px.set(lbs_px.get())
+                py.set(lbs_py.get())
+                pz.set(lbs_pz.get())
+            graphics.shaders.end_if()
+
+            graphics.shaders.begin_if(armature_weight.get().eq(graphics.shaders.f(1.0f32)).not())
+                let aw = armature_weight.get()
+                px.set(rest_x.add(px.get().sub(rest_x).mul(aw)))
+                py.set(rest_y.add(py.get().sub(rest_y).mul(aw)))
+                pz.set(rest_z.add(pz.get().sub(rest_z).mul(aw)))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        k_store_vec4(
+            graphics.shaders.rw_buffer_f32(0u32),
+            i,
+            px.get(),
+            py.get(),
+            pz.get(),
+            graphics.shaders.f(1.0f32)
+        )
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 17: Displace
+// ---------------------------------------------------------------------------
+
+pub fn prog_displace() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let (h_noise, h_vor) = k_define_noise_fns()
+        let vert_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let i = k_linear_id_64(vert_count, rg)
+        let p = k_load_vec3_from_vec4(0u32, i)
+        let nrm = k_load_vec3_from_vec4(1u32, i)
+        let uv = k_load_vec2(2u32, i)
+        let kind = graphics.shaders.u_input(2u32)
+        let height = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+
+        graphics.shaders.begin_switch(kind)
+            graphics.shaders.begin_case(0u32)
+                let scale = graphics.shaders.u_input(3u32).as_f32()
+                let detail = graphics.shaders.u_input(4u32)
+                let roughness = graphics.shaders.u_input(5u32).as_f32()
+                height.set(k_call_noise3d(h_noise, p.times(scale), detail, roughness))
+            graphics.shaders.begin_case(1u32)
+                let scale = graphics.shaders.u_input(3u32).as_f32()
+                height.set(k_call_voronoi3d(h_vor, p.times(scale)))
+            graphics.shaders.begin_case(2u32)
+                let scale = graphics.shaders.u_input(3u32).as_f32()
+                let distortion = graphics.shaders.u_input(4u32).as_f32()
+                let phase = graphics.shaders.u_input(5u32).as_f32()
+                let sx = p.x.mul(scale)
+                let sy = p.y.mul(scale)
+                let inner = sx.add(distortion.mul(sy.sin())).add(phase)
+                let wv = inner.sin()
+                height.set(graphics.shaders.f(0.5f32).add(graphics.shaders.f(0.5f32).mul(wv)))
+            graphics.shaders.begin_default()
+                let w = graphics.shaders.u_input(3u32)
+                let h = graphics.shaders.u_input(4u32)
+                graphics.shaders.begin_if(w.gt(graphics.shaders.u(0u32)).and(h.gt(graphics.shaders.u(0u32))))
+                    let wm1 = w.sub(graphics.shaders.u(1u32))
+                    let hm1 = h.sub(graphics.shaders.u(1u32))
+                    let wf = wm1.to_f32()
+                    let hf = hm1.to_f32()
+                    let xy = uv.saturate().mul(graphics.shaders.vec2(wf, hf))
+                    let t = xy.fract()
+                    let ax_raw = xy.x.to_uint()
+                    let ay_raw = xy.y.to_uint()
+                    let ax = ax_raw.min(wm1)
+                    let ay = ay_raw.min(hm1)
+                    let bx = ax.lt(wm1).select_uint(ax.add(graphics.shaders.u(1u32)), ax)
+                    let by = ay.lt(hm1).select_uint(ay.add(graphics.shaders.u(1u32)), ay)
+                    let row0 = ay.mul(w)
+                    let row1 = by.mul(w)
+                    let p00 = graphics.shaders.load_at(3u32, row0.add(ax))
+                    let p10 = graphics.shaders.load_at(3u32, row0.add(bx))
+                    let p01 = graphics.shaders.load_at(3u32, row1.add(ax))
+                    let p11 = graphics.shaders.load_at(3u32, row1.add(bx))
+                    let top = p00.mix(p10, t.x)
+                    let bot = p01.mix(p11, t.x)
+                    height.set(top.mix(bot, t.y))
+                graphics.shaders.end_if()
+            graphics.shaders.end_switch()
+
+        let strength = graphics.shaders.u_input(6u32).as_f32()
+        let midlevel = graphics.shaders.u_input(7u32).as_f32()
+        let dir = graphics.shaders.u_input(8u32)
+        let zero_f = graphics.shaders.f(0.0f32)
+        let one_f = graphics.shaders.f(1.0f32)
+        let xdir = graphics.shaders.vec(one_f, zero_f, zero_f)
+        let ydir = graphics.shaders.vec(zero_f, one_f, zero_f)
+        let zdir = graphics.shaders.vec(zero_f, zero_f, one_f)
+        let dir_z = dir.eq(graphics.shaders.u(3u32)).select_vec3(zdir, nrm)
+        let dir_y = dir.eq(graphics.shaders.u(2u32)).select_vec3(ydir, dir_z)
+        let dir_x = dir.eq(graphics.shaders.u(1u32)).select_vec3(xdir, dir_y)
+        let dir_v = dir.eq(graphics.shaders.u(0u32)).select_vec3(nrm, dir_x)
+        let offset = strength.mul(height.get().sub(midlevel))
+        let out = p.add(dir_v.times(offset))
+        k_store_vec4(
+            graphics.shaders.rw_buffer_f32(0u32),
+            i,
+            out.x,
+            out.y,
+            out.z,
+            graphics.shaders.f(1.0f32)
+        )
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 18: ArrayBounds
+// ---------------------------------------------------------------------------
+
+priv fn kma_bnd_step(
+    lid: graphics.shaders.Uint,
+    lo_x: graphics.shaders.SharedF32,
+    lo_y: graphics.shaders.SharedF32,
+    lo_z: graphics.shaders.SharedF32,
+    lo_w: graphics.shaders.SharedF32,
+    hi_x: graphics.shaders.SharedF32,
+    hi_y: graphics.shaders.SharedF32,
+    hi_z: graphics.shaders.SharedF32,
+    hi_w: graphics.shaders.SharedF32,
+    stride: u32
+) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.begin_if(lid.lt(graphics.shaders.u(stride)))
+        let j = lid.add(graphics.shaders.u(stride))
+        lo_x.store(lid, lo_x.load(lid).min(lo_x.load(j)))
+        lo_y.store(lid, lo_y.load(lid).min(lo_y.load(j)))
+        lo_z.store(lid, lo_z.load(lid).min(lo_z.load(j)))
+        lo_w.store(lid, lo_w.load(lid).min(lo_w.load(j)))
+        hi_x.store(lid, hi_x.load(lid).max(hi_x.load(j)))
+        hi_y.store(lid, hi_y.load(lid).max(hi_y.load(j)))
+        hi_z.store(lid, hi_z.load(lid).max(hi_z.load(j)))
+        hi_w.store(lid, hi_w.load(lid).max(hi_w.load(j)))
+    graphics.shaders.end_if()
+}
+
+pub fn prog_array_bounds() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let vert_count = graphics.shaders.u_input(0u32)
+        let lid = graphics.shaders.local_id().x
+        let lo_x_s = graphics.shaders.shared_f32(64u32)
+        let lo_y_s = graphics.shaders.shared_f32(64u32)
+        let lo_z_s = graphics.shaders.shared_f32(64u32)
+        let lo_w_s = graphics.shaders.shared_f32(64u32)
+        let hi_x_s = graphics.shaders.shared_f32(64u32)
+        let hi_y_s = graphics.shaders.shared_f32(64u32)
+        let hi_z_s = graphics.shaders.shared_f32(64u32)
+        let hi_w_s = graphics.shaders.shared_f32(64u32)
+
+        let big = graphics.shaders.f(3.4028234e38f32)
+        let nbig = graphics.shaders.f(-3.4028234e38f32)
+        let one_f = graphics.shaders.f(1.0f32)
+        let lo_x = graphics.shaders.local_f32(big)
+        let lo_y = graphics.shaders.local_f32(big)
+        let lo_z = graphics.shaders.local_f32(big)
+        let lo_w = graphics.shaders.local_f32(one_f)
+        let hi_x = graphics.shaders.local_f32(nbig)
+        let hi_y = graphics.shaders.local_f32(nbig)
+        let hi_z = graphics.shaders.local_f32(nbig)
+        let hi_w = graphics.shaders.local_f32(one_f)
+        let idx = graphics.shaders.local_u32(lid)
+
+        graphics.shaders.begin_compute_loop(0xffffffffu32)
+            graphics.shaders.break_if(idx.get().ge(vert_count))
+            let p = k_load_vec4(0u32, idx.get())
+            lo_x.set(lo_x.get().min(p.x))
+            lo_y.set(lo_y.get().min(p.y))
+            lo_z.set(lo_z.get().min(p.z))
+            lo_w.set(lo_w.get().min(p.w))
+            hi_x.set(hi_x.get().max(p.x))
+            hi_y.set(hi_y.get().max(p.y))
+            hi_z.set(hi_z.get().max(p.z))
+            hi_w.set(hi_w.get().max(p.w))
+            idx.set(idx.get().add(graphics.shaders.u(64u32)))
+        graphics.shaders.end_compute_loop()
+
+        lo_x_s.store(lid, lo_x.get())
+        lo_y_s.store(lid, lo_y.get())
+        lo_z_s.store(lid, lo_z.get())
+        lo_w_s.store(lid, lo_w.get())
+        hi_x_s.store(lid, hi_x.get())
+        hi_y_s.store(lid, hi_y.get())
+        hi_z_s.store(lid, hi_z.get())
+        hi_w_s.store(lid, hi_w.get())
+        graphics.shaders.workgroup_barrier()
+
+        kma_bnd_step(lid, lo_x_s, lo_y_s, lo_z_s, lo_w_s, hi_x_s, hi_y_s, hi_z_s, hi_w_s, 32u32)
+        graphics.shaders.workgroup_barrier()
+        kma_bnd_step(lid, lo_x_s, lo_y_s, lo_z_s, lo_w_s, hi_x_s, hi_y_s, hi_z_s, hi_w_s, 16u32)
+        graphics.shaders.workgroup_barrier()
+        kma_bnd_step(lid, lo_x_s, lo_y_s, lo_z_s, lo_w_s, hi_x_s, hi_y_s, hi_z_s, hi_w_s, 8u32)
+        graphics.shaders.workgroup_barrier()
+        kma_bnd_step(lid, lo_x_s, lo_y_s, lo_z_s, lo_w_s, hi_x_s, hi_y_s, hi_z_s, hi_w_s, 4u32)
+        graphics.shaders.workgroup_barrier()
+        kma_bnd_step(lid, lo_x_s, lo_y_s, lo_z_s, lo_w_s, hi_x_s, hi_y_s, hi_z_s, hi_w_s, 2u32)
+        graphics.shaders.workgroup_barrier()
+        kma_bnd_step(lid, lo_x_s, lo_y_s, lo_z_s, lo_w_s, hi_x_s, hi_y_s, hi_z_s, hi_w_s, 1u32)
+        graphics.shaders.workgroup_barrier()
+
+        graphics.shaders.begin_if(lid.eq(graphics.shaders.u(0u32)))
+            let i0 = graphics.shaders.u(0u32)
+            let out = graphics.shaders.rw_buffer_f32(0u32)
+            k_store_vec4(out, i0, lo_x_s.load(i0), lo_y_s.load(i0), lo_z_s.load(i0), lo_w_s.load(i0))
+            k_store_vec4(
+                out,
+                graphics.shaders.u(1u32),
+                hi_x_s.load(i0),
+                hi_y_s.load(i0),
+                hi_z_s.load(i0),
+                hi_w_s.load(i0)
+            )
+        graphics.shaders.end_if()
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 19: ArrayTransform
+// ---------------------------------------------------------------------------
+
+priv fn kma_store_local_mat4(a: graphics.shaders.LocalArrayF32, m: graphics.shaders.Mat4) needs { graphics.shaders.ComputeBuild } {
+    a.store(graphics.shaders.u(0u32), m.c0.x)
+    a.store(graphics.shaders.u(1u32), m.c0.y)
+    a.store(graphics.shaders.u(2u32), m.c0.z)
+    a.store(graphics.shaders.u(3u32), m.c0.w)
+    a.store(graphics.shaders.u(4u32), m.c1.x)
+    a.store(graphics.shaders.u(5u32), m.c1.y)
+    a.store(graphics.shaders.u(6u32), m.c1.z)
+    a.store(graphics.shaders.u(7u32), m.c1.w)
+    a.store(graphics.shaders.u(8u32), m.c2.x)
+    a.store(graphics.shaders.u(9u32), m.c2.y)
+    a.store(graphics.shaders.u(10u32), m.c2.z)
+    a.store(graphics.shaders.u(11u32), m.c2.w)
+    a.store(graphics.shaders.u(12u32), m.c3.x)
+    a.store(graphics.shaders.u(13u32), m.c3.y)
+    a.store(graphics.shaders.u(14u32), m.c3.z)
+    a.store(graphics.shaders.u(15u32), m.c3.w)
+}
+
+priv fn kma_load_local_mat4(a: graphics.shaders.LocalArrayF32) -> graphics.shaders.Mat4 needs { graphics.shaders.ComputeBuild } {
+    let c0 = graphics.shaders.vec4(
+        a.load(graphics.shaders.u(0u32)),
+        a.load(graphics.shaders.u(1u32)),
+        a.load(graphics.shaders.u(2u32)),
+        a.load(graphics.shaders.u(3u32))
+    )
+    let c1 = graphics.shaders.vec4(
+        a.load(graphics.shaders.u(4u32)),
+        a.load(graphics.shaders.u(5u32)),
+        a.load(graphics.shaders.u(6u32)),
+        a.load(graphics.shaders.u(7u32))
+    )
+    let c2 = graphics.shaders.vec4(
+        a.load(graphics.shaders.u(8u32)),
+        a.load(graphics.shaders.u(9u32)),
+        a.load(graphics.shaders.u(10u32)),
+        a.load(graphics.shaders.u(11u32))
+    )
+    let c3 = graphics.shaders.vec4(
+        a.load(graphics.shaders.u(12u32)),
+        a.load(graphics.shaders.u(13u32)),
+        a.load(graphics.shaders.u(14u32)),
+        a.load(graphics.shaders.u(15u32))
+    )
+    graphics.shaders.Mat4.from_cols(c0, c1, c2, c3)
+}
+
+priv fn kma_mat4_power(base: graphics.shaders.Mat4, exp: graphics.shaders.Uint) -> graphics.shaders.Mat4 needs { graphics.shaders.ComputeBuild } {
+    let res = graphics.shaders.local_array_f32(16u32)
+    let cur = graphics.shaders.local_array_f32(16u32)
+    let z = graphics.shaders.f(0.0f32)
+    let o = graphics.shaders.f(1.0f32)
+    let ident = graphics.shaders.Mat4.from_cols(
+        graphics.shaders.vec4(o, z, z, z),
+        graphics.shaders.vec4(z, o, z, z),
+        graphics.shaders.vec4(z, z, o, z),
+        graphics.shaders.vec4(z, z, z, o)
+    )
+    kma_store_local_mat4(res, ident)
+    kma_store_local_mat4(cur, base)
+    let e = graphics.shaders.local_u32(exp)
+    graphics.shaders.begin_compute_loop(32u32)
+        graphics.shaders.break_if(e.get().eq(graphics.shaders.u(0u32)))
+        let odd = e.get().bit_and(graphics.shaders.u(1u32)).eq(graphics.shaders.u(0u32)).not()
+        graphics.shaders.begin_if(odd)
+            let r = kma_load_local_mat4(res)
+            let b = kma_load_local_mat4(cur)
+            kma_store_local_mat4(res, k_mat4_mul(r, b))
+        graphics.shaders.end_if()
+        let b2 = kma_load_local_mat4(cur)
+        kma_store_local_mat4(cur, k_mat4_mul(b2, b2))
+        e.set(e.get().shr(graphics.shaders.u(1u32)))
+    graphics.shaders.end_compute_loop()
+    kma_load_local_mat4(res)
+}
+
+pub fn prog_array_transform() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let total_verts = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let src_verts = graphics.shaders.u_input(2u32)
+        let i = k_linear_id_64(total_verts, rg)
+        graphics.shaders.return_if(src_verts.eq(graphics.shaders.u(0u32)))
+        let copy_idx = i.div(src_verts)
+        let vertex_idx = i.rem(src_verts)
+
+        let b0 = k_load_vec4(1u32, graphics.shaders.u(0u32))
+        let b1 = k_load_vec4(1u32, graphics.shaders.u(1u32))
+        let bsize = b1.xyz().sub(b0.xyz())
+        let cx = graphics.shaders.u_input(4u32).as_f32()
+        let cy = graphics.shaders.u_input(5u32).as_f32()
+        let cz = graphics.shaders.u_input(6u32).as_f32()
+        let rx = graphics.shaders.u_input(7u32).as_f32()
+        let ry = graphics.shaders.u_input(8u32).as_f32()
+        let rz = graphics.shaders.u_input(9u32).as_f32()
+        let rel = graphics.shaders.vec(rx, ry, rz).mul(bsize)
+        let base_offset = graphics.shaders.vec(cx, cy, cz).add(rel)
+
+        let c0 = k_load_vec4(2u32, graphics.shaders.u(0u32))
+        let c1 = k_load_vec4(2u32, graphics.shaders.u(1u32))
+        let c2 = k_load_vec4(2u32, graphics.shaders.u(2u32))
+        let c3_raw = k_load_vec4(2u32, graphics.shaders.u(3u32))
+        let c3 = c3_raw.add(graphics.shaders.vec4(
+            base_offset.x,
+            base_offset.y,
+            base_offset.z,
+            graphics.shaders.f(0.0f32)
+        ))
+        let m = graphics.shaders.Mat4.from_cols(c0, c1, c2, c3)
+        let xf = kma_mat4_power(m, copy_idx)
+        let local_pos = k_load_vec4(0u32, vertex_idx)
+        let world = k_mat4_mul_vec4(xf, local_pos)
+        let shifted = world.xyz()
+        k_store_vec4(
+            graphics.shaders.rw_buffer_f32(0u32),
+            i,
+            shifted.x,
+            shifted.y,
+            shifted.z,
+            graphics.shaders.f(1.0f32)
+        )
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}

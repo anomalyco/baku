@@ -1,0 +1,114 @@
+// Random-mode distribution over an evaluated triangle. Blender rounds
+// density per triangle, then consumes that same stream in barycentric
+// pairs. The exact float bits of each pair are part of the point ID.
+
+namespace ba_geonodes_gpu
+
+priv fn fp_pair(x: u32, y: u32) -> u32 {
+    let init = 0xdeadbf04u32
+    noise_finalize(init.wrapping_add(x), init.wrapping_add(y), init)
+}
+
+priv fn fp_triple(a_key: u32, b_key: u32, c_key: u32) -> u32 {
+    let base = 0xdeadbf08u32
+    noise_finalize(
+        base.wrapping_add(a_key),
+        base.wrapping_add(b_key),
+        base.wrapping_add(c_key)
+    )
+}
+
+priv fn fp_lcg_next(state: u64) -> (u64, f32) {
+    let next = state.wrapping_mul(0x5deece66du64).wrapping_add(11u64) & 0x0000ffffffffffffu64
+    let value = (next >> 17u64).to_f32() / 2147483648.0f32
+    (next, value)
+}
+
+@derive(Copy, Eq, Show)
+pub struct FacePoint {
+    pub weights: Vec3
+    pub id: u32
+}
+
+/// Vector-valued Random Value field, with the implicit ID input.
+pub fn FacePoint.random_vector(p: FacePoint, seed: u32) -> Vec3 {
+    let denom = std.u32.MAX.to_f32()
+    let r0 = fp_triple(seed, p.id, 0u32).to_f32() / denom
+    let r1 = fp_triple(seed, p.id, 1u32).to_f32() / denom
+    let r2 = fp_triple(seed, p.id, 2u32).to_f32() / denom
+    Vec3.new(r0, r1, r2)
+}
+
+@derive(Copy, Eq, Show)
+pub struct FacePoints {
+    priv state: u64
+    priv seed: u32
+    priv remaining: u32
+    priv next_index: u32
+}
+
+pub fn FacePoints.len(fp: FacePoints) -> u64 {
+    fp.remaining.to_u64()
+}
+
+pub fn FacePoints.is_empty(fp: FacePoints) -> bool {
+    fp.remaining == 0u32
+}
+
+pub fn FacePoints.next(mut fp: FacePoints) -> Option<FacePoint> {
+    if fp.remaining == 0u32 {
+        return .None
+    }
+    let (s2, x0) = fp_lcg_next(fp.state)
+    fp.state = s2
+    let (s3, y0) = fp_lcg_next(fp.state)
+    fp.state = s3
+    let x = x0
+    let y = y0
+    if x + y > 1.0f32 {
+        x = 1.0f32 - x
+        y = 1.0f32 - y
+    }
+    let weights = Vec3.new(x, y, 1.0f32 - x - y)
+    let id = fp_pair(
+        fp_triple(
+            std.f32.to_bits(weights.x),
+            std.f32.to_bits(weights.y),
+            std.f32.to_bits(weights.z)
+        ),
+        fp.seed
+    )
+    fp.remaining = fp.remaining - 1u32
+    fp.next_index = fp.next_index + 1u32
+    .Some(FacePoint { weights: weights, id: id })
+}
+
+pub fn FacePoints.collect(mut fp: FacePoints) -> Vec<FacePoint> {
+    let out: Vec<FacePoint> = Vec.with_capacity(fp.remaining.to_u64())
+    while !fp.is_empty() {
+        let next_opt = fp.next()
+        match next_opt {
+            .Some(p) => out.push(move p),
+            .None => return out,
+        }
+    }
+    out
+}
+
+pub fn face_points(index: u32, seed: u32, expected: f32) -> Option<FacePoints> {
+    let max_exclusive = std.u32.MAX.to_f32()
+    if std.f32.is_nan(expected) || expected < 0.0f32 || expected >= max_exclusive {
+        return .None
+    }
+    let hash = fp_pair(index, seed.wrapping_mul(5383843u32))
+    let state = (hash.to_u64() << 16u64) | 0x330eu64
+    let frac = expected - std.f32.trunc(expected)
+    let (s1, rounding_draw) = fp_lcg_next(state)
+    let count = expected.to_u64() + (if frac > rounding_draw { 1u64 } else { 0u64 })
+    .Some(FacePoints {
+        state: s1
+        seed: index
+        remaining: count.to_u32()
+        next_index: 0u32
+    })
+}

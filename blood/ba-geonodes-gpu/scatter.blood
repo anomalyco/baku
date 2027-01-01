@@ -1,0 +1,347 @@
+// Point scattering over mesh faces with a cumulative area table.
+// Faithful port of crates/ba-geonodes-gpu/src/geonodes/scatter.rs.
+
+namespace ba_geonodes_gpu
+
+@derive(Copy, Eq, Show)
+pub struct DistributePoints {
+    pub count: u32
+    pub seed: u32
+    pub min_distance: f32
+}
+
+@derive(Copy, Eq, Show)
+priv struct sct_Hit {
+    pos: Vec3
+    nrm: Vec3
+}
+
+// Build a point-cloud mesh (empty topology) from resident position, normal and
+// UV buffers.
+pub fn point_mesh(
+    mut e: Engine,
+    move positions: Buf,
+    move normals: Buf,
+    move uvs: Buf,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let topology = Topology.empty()
+    let indices = e.upload_u32(topology.indices.view_of())?
+    let face_offsets = e.upload_u32(topology.face_offsets.view_of())?
+    let materials = e.alloc(0u64, 1u32)?
+    let smooth = e.alloc(0u64, 1u32)?
+    Mesh {
+        positions: move positions,
+        normals: move normals,
+        uvs: move uvs,
+        topology: move topology,
+        indices: move indices,
+        face_offsets: move face_offsets,
+        materials: move materials,
+        smooth: move smooth,
+    }
+}
+
+priv fn sct_empty_point_mesh(mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let positions = e.alloc(0u64, 4u32)?
+    let normals = e.alloc(0u64, 4u32)?
+    let uvs = e.alloc(0u64, 2u32)?
+    point_mesh(mut e, move positions, move normals, move uvs)?
+}
+
+pub fn distribute_points(
+    mut e: Engine,
+    m: Mesh,
+    settings: DistributePoints,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    settings.apply(mut e, m)?
+}
+
+pub fn distribute_points_cpu(
+    m: Mesh,
+    settings: DistributePoints,
+) -> Mesh fails { Error } {
+    let outcome: Result<Mesh, Error> = provide { graphics.gpu.Gpu.Sim } {
+        let cpu = Engine.cpu()
+        defer cpu.destroy()
+        try {
+            let out = distribute_points(mut cpu, m, settings)?
+            Result.Ok(out)
+        } catch {
+            Error { message } => .Err(err(message.clone())),
+        }
+    }
+    match outcome {
+        .Ok(out) => out,
+        .Err(e2) => fail e2,
+    }
+}
+
+pub fn DistributePoints.apply_cpu(s: DistributePoints, m: Mesh) -> Mesh fails { Error } {
+    distribute_points_cpu(m, s)?
+}
+
+/// With a positive minimum distance, count is the candidate budget.
+/// Thin by stable point priority (Matern type II); unlike rejection sampling
+/// this finishes even when the requested packing is impossible.
+pub fn DistributePoints.apply(
+    s: DistributePoints,
+    mut e: Engine,
+    m: Mesh,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let _ = check_size(s.count.to_u64())?
+    if !std.f32.is_finite(s.min_distance) || s.min_distance < 0.0f32 {
+        fail err("min_distance must be finite and nonnegative")
+    }
+
+    if s.count == 0u32 {
+        return sct_empty_point_mesh(mut e)?
+    }
+
+    let face_count = m.topology.face_count()
+    if face_count == 0u64 {
+        fail err("scatter requires a mesh with faces")
+    }
+    if m.topology.face_offsets.len() != face_count + 1u64 {
+        fail err("invalid topology face offsets")
+    }
+    if m.indices.len() != m.topology.indices.len() {
+        fail err("index buffer length mismatch")
+    }
+    if m.face_offsets.len() != face_count + 1u64 {
+        fail err("face offset buffer length mismatch")
+    }
+    if m.normals.len() != m.positions.len() {
+        fail err("normal length mismatch")
+    }
+    let fi = 0u64
+    while fi < face_count {
+        let face = m.topology.face(fi)
+        if face.len() < 3u64 {
+            fail err("faces must have at least three vertices")
+        }
+        let k = 0u64
+        while k < face.len() {
+            if face[k].to_u64() >= m.positions.len() {
+                fail err("face index out of bounds")
+            }
+            k = k + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let face_u = check_size(face_count)?
+
+    if s.min_distance > 0.0f32 {
+        let candidates = DistributePoints {
+            count: s.count,
+            seed: s.seed,
+            min_distance: 0.0f32,
+        }
+        let base = candidates.apply(mut e, m)?
+        return merge_by_distance(mut e, base, s.min_distance)?
+    }
+    if !e.is_gpu() {
+        return sct_apply_cpu(s, mut e, m)?
+    }
+
+    let count = s.count.to_u64()
+    let cdf = e.alloc(face_count, 1u32)?
+    defer { e.release(cdf) }
+    let cdf_bindings: Vec<BufBind> = Vec.with_capacity(4u64)
+    cdf_bindings.push(BufBind.ro_f32(0u32, m.positions.clone()))
+    cdf_bindings.push(BufBind.ro_u32(0u32, m.indices.clone()))
+    cdf_bindings.push(BufBind.ro_u32(1u32, m.face_offsets.clone()))
+    cdf_bindings.push(BufBind.rw_f32(0u32, cdf.clone()))
+    e.dispatch(
+        KernelId.ScatterCdf,
+        1u64,
+        cdf_bindings.view_of(),
+        [face_u, 0u32, 0u32, 0u32],
+    )?
+
+    let out_pos = e.alloc(count, 4u32)?
+    let out_norm = e.alloc(count, 4u32)?
+    let out_uv = e.alloc(count, 2u32)?
+    let bindings: Vec<BufBind> = Vec.with_capacity(8u64)
+    bindings.push(BufBind.ro_f32(0u32, m.positions.clone()))
+    bindings.push(BufBind.ro_f32(1u32, m.normals.clone()))
+    bindings.push(BufBind.ro_f32(2u32, cdf.clone()))
+    bindings.push(BufBind.ro_u32(0u32, m.indices.clone()))
+    bindings.push(BufBind.ro_u32(1u32, m.face_offsets.clone()))
+    bindings.push(BufBind.rw_f32(0u32, out_pos.clone()))
+    bindings.push(BufBind.rw_f32(1u32, out_norm.clone()))
+    bindings.push(BufBind.rw_f32(2u32, out_uv.clone()))
+    e.dispatch(
+        KernelId.ScatterSample,
+        count,
+        bindings.view_of(),
+        [s.count, 0u32, face_u, s.seed],
+    )?
+    point_mesh(mut e, move out_pos, move out_norm, move out_uv)?
+}
+
+priv fn sct_tri_area_cpu(a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    0.5f32 * b.sub(a).cross(c.sub(a)).length()
+}
+
+priv fn sct_hash_u32_cpu(v_in: u32) -> u32 {
+    let v1 = v_in ^ (v_in >> 16u32)
+    let v2 = v1.wrapping_mul(0x7feb352du32)
+    let v3 = v2 ^ (v2 >> 15u32)
+    let v4 = v3.wrapping_mul(0x846ca68bu32)
+    v4 ^ (v4 >> 16u32)
+}
+
+priv fn sct_rand_f32_cpu(seed: u32, slot: u32, attempt: u32, stream: u32) -> f32 {
+    let h0 = seed ^ slot.wrapping_mul(0x9e3779b9u32) ^ attempt.wrapping_mul(0x85ebca6bu32)
+    let h1 = sct_hash_u32_cpu(h0)
+    let h2 = sct_hash_u32_cpu(h1 ^ stream.wrapping_mul(0xc2b2ae35u32))
+    (h2 >> 8u32).to_f32() * 5.9604645e-8f32
+}
+
+priv fn sct_sample_cpu(
+    positions: [Vec4],
+    normals: [Vec4],
+    indices: [u32],
+    offsets: [u32],
+    cdf: [f32],
+    r1: f32,
+    r2: f32,
+    r3: f32,
+    r4: f32,
+) -> Option<sct_Hit> {
+    if offsets.is_empty() {
+        return .None
+    }
+    let face_count = offsets.len() - 1u64
+    if face_count == 0u64 {
+        return .None
+    }
+    let total = cdf[face_count - 1u64]
+    if total <= 1.0e-20f32 {
+        // Preserve fixed cardinality as a surface collapses during playback.
+        let idx0 = indices[0u64].to_u64()
+        return .Some(sct_Hit { pos: positions[idx0].truncate(), nrm: Vec3.Z })
+    }
+    let sample_key = r1 * total
+    if sample_key >= total {
+        sample_key = total * 0.999999f32
+    }
+    let lo = 0u64
+    let hi = face_count - 1u64
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if cdf[mid] <= sample_key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let face = lo
+    let prev = if face == 0u64 { 0.0f32 } else { cdf[face - 1u64] }
+    let face_area = cdf[face] - prev
+    let start = offsets[face].to_u64()
+    let end = offsets[face + 1u64].to_u64()
+    if end < start + 3u64 {
+        return .None
+    }
+    let vert_count = end - start
+    let i0 = indices[start].to_u64()
+    let p0 = positions[i0].truncate()
+    let i1 = indices[start + 1u64].to_u64()
+    let i2 = indices[start + 2u64].to_u64()
+    let accum = 0.0f32
+    let local_sample_key = r2 * face_area
+    let j = 1u64
+    let done = false
+    while j + 1u64 < vert_count && !done {
+        let ib = indices[start + j].to_u64()
+        let ic = indices[start + j + 1u64].to_u64()
+        accum = accum + sct_tri_area_cpu(p0, positions[ib].truncate(), positions[ic].truncate())
+        i1 = ib
+        i2 = ic
+        if accum > local_sample_key || j + 2u64 == vert_count {
+            done = true
+        }
+        j = j + 1u64
+    }
+    let p1 = positions[i1].truncate()
+    let p2 = positions[i2].truncate()
+    let su = std.f32.sqrt(std.f32.clamp(r3, 0.0f32, 1.0f32))
+    let sv = std.f32.clamp(r4, 0.0f32, 1.0f32)
+    let b0 = 1.0f32 - su
+    let b1 = su * (1.0f32 - sv)
+    let b2 = su * sv
+    let pos = p0.scale(b0).add(p1.scale(b1)).add(p2.scale(b2))
+    let n0 = normals[i0].truncate()
+    let n1 = normals[i1].truncate()
+    let n2 = normals[i2].truncate()
+    let n = n0.scale(b0).add(n1.scale(b1)).add(n2.scale(b2))
+    if n.length_squared() < 1.0e-12f32 {
+        n = p1.sub(p0).cross(p2.sub(p0))
+    }
+    if n.length_squared() < 1.0e-12f32 {
+        n = Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    }
+    .Some(sct_Hit { pos: pos, nrm: n.normalize() })
+}
+
+priv fn sct_apply_cpu(s: DistributePoints, mut e: Engine, m: Mesh) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let positions = m.positions.cpu_vec4()?
+    let normals = m.normals.cpu_vec4()?
+    let face_count = m.topology.face_count()
+    let cdf: Vec<f32> = Vec.filled(face_count, 0.0f32)
+    let accum = 0.0f32
+    let f = 0u64
+    while f < face_count {
+        let start = m.topology.face_offsets[f].to_u64()
+        let end = m.topology.face_offsets[f + 1u64].to_u64()
+        if end >= start + 3u64 {
+            let p0 = positions[m.topology.indices[start].to_u64()].truncate()
+            let vert_count = end - start
+            let j = 1u64
+            while j + 1u64 < vert_count {
+                let ib = m.topology.indices[start + j].to_u64()
+                let ic = m.topology.indices[start + j + 1u64].to_u64()
+                accum = accum + sct_tri_area_cpu(p0, positions[ib].truncate(), positions[ic].truncate())
+                j = j + 1u64
+            }
+        }
+        cdf[f] = accum
+        f = f + 1u64
+    }
+
+    let count = s.count.to_u64()
+    let out_pos: Vec<Vec4> = Vec.filled(count, Vec4.ZERO)
+    let out_norm: Vec<Vec4> = Vec.filled(count, Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+    let i = 0u64
+    while i < count {
+        let slot = i.to_u32()
+        let r1 = sct_rand_f32_cpu(s.seed, slot, 0u32, 1u32)
+        let r2 = sct_rand_f32_cpu(s.seed, slot, 0u32, 2u32)
+        let r3 = sct_rand_f32_cpu(s.seed, slot, 0u32, 3u32)
+        let r4 = sct_rand_f32_cpu(s.seed, slot, 0u32, 4u32)
+        let sampled = sct_sample_cpu(
+            positions.view_of(),
+            normals.view_of(),
+            m.topology.indices.view_of(),
+            m.topology.face_offsets.view_of(),
+            cdf.view_of(),
+            r1,
+            r2,
+            r3,
+            r4,
+        )
+        if sampled is .Some(hit) {
+            out_pos[i] = Vec4.new(hit.pos.x, hit.pos.y, hit.pos.z, 1.0f32)
+            out_norm[i] = Vec4.new(hit.nrm.x, hit.nrm.y, hit.nrm.z, 0.0f32)
+        } else {
+            fail err("failed to sample surface")
+        }
+        i = i + 1u64
+    }
+    let out_uv: Vec<Vec2> = Vec.filled(count, Vec2.ZERO)
+    let pbuf = e.upload_vec4(out_pos.view_of())?
+    let nbuf = e.upload_vec4(out_norm.view_of())?
+    let ubuf = e.upload_vec2(out_uv.view_of())?
+    point_mesh(mut e, move pbuf, move nbuf, move ubuf)?
+}

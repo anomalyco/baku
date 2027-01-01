@@ -10,6 +10,8 @@ Workspace {
         "blood/ba-remote-edit",
         "blood/ba-mcp",
         "blood/ba-farm",
+        "blood/ba-geonodes-gpu",
+        "blood/ba-eval-gpu",
         "blood/ba",
         "blood/ba-daemon",
     ]

@@ -1,0 +1,3453 @@
+namespace ba_geonodes_gpu
+
+// Runtime and geometric tests for the ba_geonodes_gpu port.
+// All private helpers use the gnt_ prefix.
+
+priv fn gnt_require_gpu_value(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => s == "1" || std.text.eq_ignore_ascii_case(s, "true")
+        .None => false
+    }
+}
+
+priv fn gnt_dispose(move e: Engine) needs { graphics.gpu.Gpu } {
+    e.destroy()
+}
+
+priv fn gnt_read_vec4(mut e: Engine, b: Buf) -> Vec<Vec4> needs { graphics.gpu.Gpu } fails { Error } {
+    if b.is_gpu() {
+        e.download_vec4(b)?
+    } else {
+        b.cpu_vec4()?
+    }
+}
+
+priv fn gnt_read_vec2(mut e: Engine, b: Buf) -> Vec<Vec2> needs { graphics.gpu.Gpu } fails { Error } {
+    if b.is_gpu() {
+        e.download_vec2(b)?
+    } else {
+        b.cpu_vec2()?
+    }
+}
+
+priv fn gnt_read_u32(mut e: Engine, b: Buf) -> Vec<u32> needs { graphics.gpu.Gpu } fails { Error } {
+    if b.is_gpu() {
+        e.download_u32(b)?
+    } else {
+        b.cpu_u32()?
+    }
+}
+
+priv fn gnt_read_f32(mut e: Engine, b: Buf) -> Vec<f32> needs { graphics.gpu.Gpu } fails { Error } {
+    if b.is_gpu() {
+        e.download_f32(b)?
+    } else {
+        b.cpu_f32()?
+    }
+}
+
+priv fn gnt_close(a: f32, b: f32, tol: f32) {
+    assert std.f32.abs(a - b) <= tol
+}
+
+priv fn gnt_eq_vec4(got: Vec4, want: Vec4, tol: f32) {
+    gnt_close(got.x, want.x, tol)
+    gnt_close(got.y, want.y, tol)
+    gnt_close(got.z, want.z, tol)
+    gnt_close(got.w, want.w, tol)
+}
+
+priv fn gnt_eq_vec2(got: Vec2, want: Vec2, tol: f32) {
+    gnt_close(got.x, want.x, tol)
+    gnt_close(got.y, want.y, tol)
+}
+
+priv fn gnt_assert_vec2s(got: [Vec2], want: [Vec2], tol: f32) {
+    assert got.len() == want.len()
+    let i = 0u64
+    while i < got.len() {
+        gnt_close(got[i].x, want[i].x, tol)
+        gnt_close(got[i].y, want[i].y, tol)
+        i += 1u64
+    }
+}
+
+priv fn gnt_assert_vec3s(got: [Vec3], want: [Vec3], tol: f32) {
+    assert got.len() == want.len()
+    let i = 0u64
+    while i < got.len() {
+        gnt_close(got[i].x, want[i].x, tol)
+        gnt_close(got[i].y, want[i].y, tol)
+        gnt_close(got[i].z, want[i].z, tol)
+        i += 1u64
+    }
+}
+
+priv fn gnt_assert_vec4s(got: [Vec4], want: [Vec4], tol: f32) {
+    assert got.len() == want.len()
+    let i = 0u64
+    while i < got.len() {
+        gnt_close(got[i].x, want[i].x, tol)
+        gnt_close(got[i].y, want[i].y, tol)
+        gnt_close(got[i].z, want[i].z, tol)
+        gnt_close(got[i].w, want[i].w, tol)
+        i += 1u64
+    }
+}
+
+priv fn gnt_parity(mut actual_e: Engine, expected: Mesh, actual: Mesh, tol: f32) needs { graphics.gpu.Gpu } fails { Error } {
+    expected.validate()?
+    actual.validate()?
+    assert expected.topology == actual.topology
+    let ep = gnt_read_vec4(mut actual_e, expected.positions)?
+    let ap = gnt_read_vec4(mut actual_e, actual.positions)?
+    gnt_assert_vec4s(ap.view_of(), ep.view_of(), tol)
+    let en = gnt_read_vec4(mut actual_e, expected.normals)?
+    let an = gnt_read_vec4(mut actual_e, actual.normals)?
+    gnt_assert_vec4s(an.view_of(), en.view_of(), tol)
+    let eu = gnt_read_vec2(mut actual_e, expected.uvs)?
+    let au = gnt_read_vec2(mut actual_e, actual.uvs)?
+    gnt_assert_vec2s(au.view_of(), eu.view_of(), tol)
+    let em = gnt_read_u32(mut actual_e, expected.materials)?
+    let am = gnt_read_u32(mut actual_e, actual.materials)?
+    assert em.len() == am.len()
+    let mi = 0u64
+    while mi < em.len() {
+        assert em[mi] == am[mi]
+        mi += 1u64
+    }
+    let es = gnt_read_u32(mut actual_e, expected.smooth)?
+    let as_ = gnt_read_u32(mut actual_e, actual.smooth)?
+    assert es.len() == as_.len()
+    let si = 0u64
+    while si < es.len() {
+        assert es[si] == as_[si]
+        si += 1u64
+    }
+}
+
+priv fn gnt_sorted_has(xs: [u64], target: u64) -> bool {
+    let lo = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == target {
+            return true
+        }
+        if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn gnt_closed(m: Mesh) fails { Error } {
+    m.validate()?
+    let fc = m.topology.face_count()
+    let edges: Vec<u64> = Vec.new<u64>()
+    let fi = 0u64
+    while fi < fc {
+        let face = m.topology.face(fi)
+        let n = face.len()
+        assert n >= 3u64
+        let k = 0u64
+        while k < n {
+            let a = face[k]
+            let b = face[(k + 1u64) % n]
+            assert a != b
+            edges.push((a.to_u64() << 32u64) | b.to_u64())
+            k += 1u64
+        }
+        fi += 1u64
+    }
+    edges.sort()
+    let i = 1u64
+    while i < edges.len() {
+        assert edges[i] != edges[i - 1u64]
+        i += 1u64
+    }
+    let j = 0u64
+    while j < edges.len() {
+        let key = edges[j]
+        let a = key >> 32u64
+        let b = key & 0xffffffffu64
+        let rev = (b << 32u64) | a
+        assert gnt_sorted_has(edges.view_of(), rev)
+        j += 1u64
+    }
+}
+
+priv fn gnt_pack_vec4_words(values: [Vec4]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(values.len() * 4u64)
+    let i = 0u64
+    while i < values.len() {
+        let p = pack_vec4(values[i])
+        out.push(p[0u64])
+        out.push(p[1u64])
+        out.push(p[2u64])
+        out.push(p[3u64])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn gnt_deep_add(depth: u32) -> FieldExpr {
+    if depth == 0u32 {
+        return FieldExpr.Float(1.0f32)
+    }
+    let inner = gnt_deep_add(depth - 1u32)
+    FieldExpr.Add(Box.new(FieldExpr.Float(1.0f32)), Box.new(move inner))
+}
+
+priv fn gnt_quad_mesh(mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let positions: Vec<Vec3> = [
+        Vec3.new(-1.0f32, -1.0f32, 0.0f32),
+        Vec3.new(1.0f32, -1.0f32, 0.0f32),
+        Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        Vec3.new(-1.0f32, 1.0f32, 0.0f32),
+    ]
+    let topo = Topology.empty()
+    topo.push([0u32, 1u32, 2u32, 3u32])?
+    let uvs: Vec<Vec2> = []
+    Mesh.new(mut e, positions.view_of(), move topo, uvs.view_of())?
+}
+
+priv fn gnt_fixture_mesh(mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let positions: Vec<Vec3> = [
+        Vec3.new(-1.0f32, -1.0f32, 0.0f32),
+        Vec3.new(1.0f32, -1.0f32, 0.0f32),
+        Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        Vec3.new(-1.0f32, 1.0f32, 0.0f32),
+        Vec3.new(0.0f32, 0.0f32, 1.0f32),
+    ]
+    let topo = Topology.empty()
+    topo.push([0u32, 1u32, 4u32])?
+    topo.push([1u32, 2u32, 4u32])?
+    topo.push([2u32, 3u32, 4u32])?
+    topo.push([3u32, 0u32, 4u32])?
+    topo.push([0u32, 3u32, 2u32, 1u32])?
+    let uvs: Vec<Vec2> = []
+    Mesh.new(mut e, positions.view_of(), move topo, uvs.view_of())?
+}
+
+priv fn gnt_fixture_deltas() -> Vec<Vec<Vec3>> {
+    let bulge: Vec<Vec3> = Vec.filled<Vec3>(5u64, Vec3.ZERO)
+    bulge[4u64] = Vec3.new(0.2f32, 0.0f32, 1.0f32)
+    bulge[0u64] = Vec3.new(0.0f32, 0.0f32, 0.1f32)
+    let twist: Vec<Vec3> = Vec.filled<Vec3>(5u64, Vec3.ZERO)
+    twist[1u64] = Vec3.new(0.0f32, 0.1f32, 0.0f32)
+    twist[2u64] = Vec3.new(0.0f32, -0.1f32, 0.2f32)
+    let push: Vec<Vec3> = Vec.filled<Vec3>(5u64, Vec3.ZERO)
+    push[3u64] = Vec3.new(0.1f32, 0.2f32, -0.1f32)
+    push[4u64] = Vec3.new(0.0f32, 0.1f32, 0.2f32)
+    let out: Vec<Vec<Vec3>> = []
+    out.push(move bulge)
+    out.push(move twist)
+    out.push(move push)
+    move out
+}
+
+priv fn gnt_fixture_weights() -> Vec<Vec<(u32, f32)>> {
+    let out: Vec<Vec<(u32, f32)>> = []
+    let a: Vec<(u32, f32)> = [(0u32, 1.0f32)]
+    let b: Vec<(u32, f32)> = [(0u32, 0.6f32), (1u32, 0.4f32)]
+    let c: Vec<(u32, f32)> = [(1u32, 1.0f32)]
+    let d: Vec<(u32, f32)> = [(0u32, 0.3f32), (1u32, 0.7f32)]
+    let f: Vec<(u32, f32)> = [(0u32, 0.5f32), (1u32, 0.5f32)]
+    out.push(move a)
+    out.push(move b)
+    out.push(move c)
+    out.push(move d)
+    out.push(move f)
+    move out
+}
+
+priv fn gnt_weights_single(count: u64, bone: u32, w: f32) -> Vec<Vec<(u32, f32)>> {
+    let out: Vec<Vec<(u32, f32)>> = Vec.with_capacity(count)
+    let inner: Vec<(u32, f32)> = [(bone, w)]
+    let i = 0u64
+    while i < count {
+        out.push(inner.clone())
+        i += 1u64
+    }
+    move out
+}
+
+priv fn gnt_weights_repeat(count: u64, bone0: u32, w0: f32, bone1: u32, w1: f32) -> Vec<Vec<(u32, f32)>> {
+    let out: Vec<Vec<(u32, f32)>> = Vec.with_capacity(count)
+    let inner: Vec<(u32, f32)> = [(bone0, w0), (bone1, w1)]
+    let i = 0u64
+    while i < count {
+        out.push(inner.clone())
+        i += 1u64
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Pure CPU tests
+// ---------------------------------------------------------------------------
+
+priv fn gnt_noise_grid() {
+    let value = noise3d(Vec3.new(-1.0f32, -0.9354838f32, 0.0f32).scale(2.0f32), 2u32, 0.5f32)
+    assert std.f32.abs(value - 0.486474f32) < 1.0e-6f32
+    assert noise3d(Vec3.ZERO, 0u32, 0.5f32) == 0.5f32
+}
+
+priv fn gnt_extent_2d_check() fails { Error } {
+    let a = extent_2d(0u64, 64u32, 65535u32)?
+    assert a.0 == 0u32
+    assert a.1 == 0u32
+    let b = extent_2d(1u64, 64u32, 65535u32)?
+    assert b.0 == 1u32
+    assert b.1 == 1u32
+    let c = extent_2d(64u64, 64u32, 65535u32)?
+    assert c.0 == 1u32
+    assert c.1 == 1u32
+    let d = extent_2d(4194240u64, 64u32, 65535u32)?
+    assert d.0 == 65535u32
+    assert d.1 == 1u32
+    let e = extent_2d(4194241u64, 64u32, 65535u32)?
+    assert e.0 == 65535u32
+    assert e.1 == 2u32
+    let f = extent_2d(std.u32.MAX.to_u64(), 64u32, 65535u32)?
+    assert f.0 == 65535u32
+    assert f.1 == 1025u32
+    let bad0 = try {
+        let _ = extent_2d(1u64, 0u32, 65535u32)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad0
+    let bad1 = try {
+        let _ = extent_2d(1u64, 64u32, 0u32)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad1
+    let bad2 = try {
+        let _ = extent_2d(0x100000000u64, 64u32, 65535u32)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad2
+}
+
+priv fn gnt_scatter_graph() -> NodeGraph {
+    let nodes: Vec<Node> = Vec.with_capacity(9u64)
+    nodes.push(Node.MeshPrimitive(MeshPrimitive.Grid { vertices: [11u32, 9u32], size: Vec2.new(3.0f32, 2.0f32) }))
+    nodes.push(Node.SetPosition {
+        input: 0u64
+        position: FieldExpr.Position
+        offset: FieldExpr.Vector(Vec3.Z)
+        selection: FieldExpr.Bool(true)
+    })
+    nodes.push(Node.DistributePointsOnFaces {
+        input: 1u64
+        settings: DistributePoints { count: 257u32, seed: 42u32, min_distance: 0.0f32 }
+    })
+    nodes.push(Node.MeshPrimitive(MeshPrimitive.Cube { size: Vec3.splat(0.02f32) }))
+    nodes.push(Node.SetMaterial { input: 3u64, material: 7u32 })
+    nodes.push(Node.InstanceOnPoints { points: 2u64, prototype: 4u64, transform: Mat4.IDENTITY })
+    nodes.push(Node.RealizeInstances { input: 5u64 })
+    nodes.push(Node.SetShadeSmooth { input: 6u64, smooth: true })
+    let join_inputs: Vec<u64> = [7u64, 3u64]
+    nodes.push(Node.JoinGeometry(move join_inputs))
+    NodeGraph { nodes: move nodes, output: 8u64 }
+}
+
+priv fn gnt_scatter_eval(mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let graph = gnt_scatter_graph()
+    let plan = graph.compile()?
+    let hosts = plan.host_nodes()
+    assert hosts.is_empty()
+    let value = plan.evaluate(mut e)?
+    let mesh = value.mesh()?
+    mesh.validate()?
+    assert mesh.vertex_count() == 258u64 * 8u64
+    assert mesh.topology.face_count() == 258u64 * 6u64
+    if e.is_gpu() {
+        assert mesh.positions.is_gpu()
+    }
+    let positions = gnt_read_vec4(mut e, mesh.positions)?
+    assert positions.len() == 258u64 * 8u64
+    let pi = 0u64
+    while pi < 257u64 * 8u64 {
+        assert std.f32.abs(positions[pi].z - 1.0f32) < 0.011f32
+        pi += 1u64
+    }
+    let materials = gnt_read_u32(mut e, mesh.materials)?
+    assert materials.len() == 258u64 * 6u64
+    let mi = 0u64
+    while mi < 257u64 * 6u64 {
+        assert materials[mi] == 7u32
+        mi += 1u64
+    }
+    move mesh
+}
+
+priv fn gnt_compile_fails(g: NodeGraph) -> bool {
+    let failed = try {
+        let _ = g.compile()?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    failed
+}
+
+priv fn gnt_graph_compile_links(mut e: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let graph = gnt_scatter_graph()
+    graph.nodes[1u64] = Node.SetMaterial { input: 2u64, material: 4u32 }
+    assert gnt_compile_fails(graph)
+    graph.nodes[1u64] = Node.SetMaterial { input: 5u64, material: 4u32 }
+    assert gnt_compile_fails(graph)
+    graph.nodes[1u64] = Node.SetMaterial { input: std.u64.MAX, material: 4u32 }
+    assert gnt_compile_fails(graph)
+    graph.nodes[1u64] = Node.SetMaterial { input: 0u64, material: 4u32 }
+    graph.nodes.push(Node.SubdivideMesh { input: 0u64, levels: std.u32.MAX })
+    graph.output = 5u64
+    let value = graph.evaluate(mut e)?
+    let is_inst = match value {
+        .Instances(_) => true
+        .Mesh(_) => false
+    }
+    assert is_inst
+}
+
+priv fn gnt_graph_host_planning(mut e: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let graph = gnt_scatter_graph()
+    graph.nodes[1u64] = Node.MergeByDistance { input: 0u64, distance: 0.001f32 }
+    let plan = graph.compile()?
+    let hosts = plan.host_nodes()
+    assert hosts.len() == 2u64
+    assert hosts[0u64] == 0u64
+    assert hosts[1u64] == 1u64
+    let value = graph.evaluate(mut e)?
+    let mesh = value.mesh()?
+    assert mesh.positions.is_gpu() == e.is_gpu()
+}
+
+priv fn gnt_height_displace(mut e: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let positions: Vec<Vec3> = [Vec3.ZERO]
+    let topo = Topology.empty()
+    let uvs: Vec<Vec2> = [Vec2.splat(0.5f32)]
+    let m = Mesh.new(mut e, positions.view_of(), move topo, uvs.view_of())?
+    let pixels: Vec<f32> = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let op = Displace {
+        texture: Texture.Height { size: [2u32, 2u32], pixels: move pixels }
+        direction: Direction.Y
+        strength: 2.0f32
+        midlevel: 0.5f32
+    }
+    let result = op.apply(mut e, m)?
+    let got = gnt_read_vec4(mut e, result.positions)?
+    let want: Vec<Vec4> = [Vec4.new(0.0f32, 2.0f32, 0.0f32, 1.0f32)]
+    gnt_assert_vec4s(got.view_of(), want.view_of(), 1.0e-6f32)
+}
+
+priv fn gnt_constant_field_safe_math(mut e: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let input = MeshPrimitive.Grid { vertices: [2u32, 2u32], size: Vec2.ONE }.build(mut e)?
+    let zero = FieldExpr.Divide(Box.new(FieldExpr.Float(2.0f32)), Box.new(FieldExpr.Float(0.0f32)))
+    let m = set_position(mut e, input, FieldExpr.Position, zero, FieldExpr.Bool(true))?
+    let before = gnt_read_vec4(mut e, input.positions)?
+    let after = gnt_read_vec4(mut e, m.positions)?
+    gnt_assert_vec4s(after.view_of(), before.view_of(), 0.0f32)
+    let invalid = FieldExpr.Noise3D {
+        position: Box.new(FieldExpr.Position)
+        detail: 1u32
+        roughness: -1.0f32
+    }
+    let failed = try {
+        let _ = set_position(mut e, input, FieldExpr.Position, invalid, FieldExpr.Bool(true))?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert failed
+}
+
+// ---------------------------------------------------------------------------
+// Field expression evaluation helpers
+// ---------------------------------------------------------------------------
+
+priv fn gnt_field_values(m: Mesh, expr: FieldExpr) -> Vec<Vec3> fails { Error } {
+    let out = set_position_cpu(m, expr, FieldExpr.Float(0.0f32), FieldExpr.Bool(true))?
+    let ps = out.positions.cpu_vec4()?
+    let rs: Vec<Vec3> = Vec.with_capacity(ps.len())
+    let i = 0u64
+    while i < ps.len() {
+        rs.push(ps[i].truncate())
+        i += 1u64
+    }
+    move rs
+}
+
+priv fn gnt_field_check_const(m: Mesh, expr: FieldExpr, want: Vec3, tol: f32) fails { Error } {
+    let got = gnt_field_values(m, expr)?
+    let want_v: Vec<Vec3> = Vec.filled<Vec3>(got.len(), want)
+    gnt_assert_vec3s(got.view_of(), want_v.view_of(), tol)
+}
+
+priv fn gnt_field_check_vec(m: Mesh, expr: FieldExpr, want: Vec<Vec3>, tol: f32) fails { Error } {
+    let got = gnt_field_values(m, expr)?
+    gnt_assert_vec3s(got.view_of(), want.view_of(), tol)
+}
+
+priv fn gnt_field_ops_check() needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    defer { gnt_dispose(move cpu) }
+    let pos: Vec<Vec3> = [
+        Vec3.new(1.0f32, 2.0f32, 3.0f32),
+        Vec3.new(4.0f32, -5.0f32, 6.0f32),
+        Vec3.new(-7.0f32, 8.0f32, 9.0f32),
+    ]
+    let topo = Topology.empty()
+    topo.push([0u32, 1u32, 2u32])?
+    let uvs: Vec<Vec2> = []
+    let base = Mesh.new(mut cpu, pos.view_of(), move topo, uvs.view_of())?
+    let tol = 1.0e-5f32
+
+    let want_pos: Vec<Vec3> = [pos[0u64], pos[1u64], pos[2u64]]
+    gnt_field_check_vec(base, FieldExpr.Position, want_pos, tol)?
+
+    let normals = base.normals.cpu_vec4()?
+    let want_norm: Vec<Vec3> = Vec.with_capacity(3u64)
+    let ni = 0u64
+    while ni < 3u64 {
+        want_norm.push(normals[ni].truncate())
+        ni += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Normal, want_norm, 1.0e-4f32)?
+
+    let want_idx: Vec<Vec3> = [Vec3.ZERO, Vec3.ONE, Vec3.splat(2.0f32)]
+    gnt_field_check_vec(base, FieldExpr.Index, want_idx, tol)?
+
+    gnt_field_check_const(base, FieldExpr.Float(2.5f32), Vec3.splat(2.5f32), tol)?
+    gnt_field_check_const(base, FieldExpr.Vector(Vec3.new(1.0f32, -2.0f32, 3.0f32)), Vec3.new(1.0f32, -2.0f32, 3.0f32), tol)?
+    gnt_field_check_const(base, FieldExpr.Bool(true), Vec3.ONE, tol)?
+    gnt_field_check_const(base, FieldExpr.Bool(false), Vec3.ZERO, tol)?
+
+    let add_vec = Vec3.new(10.0f32, 20.0f32, 30.0f32)
+    let want_add: Vec<Vec3> = Vec.with_capacity(3u64)
+    let vi = 0u64
+    while vi < 3u64 {
+        want_add.push(pos[vi].add(add_vec))
+        vi += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Add(Box.new(FieldExpr.Position), Box.new(FieldExpr.Vector(add_vec))), want_add, tol)?
+
+    let sub_vec = Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    let want_sub: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_sub.push(pos[vi].sub(sub_vec))
+        vi += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Subtract(Box.new(FieldExpr.Position), Box.new(FieldExpr.Vector(sub_vec))), want_sub, tol)?
+
+    let mul_vec = Vec3.new(2.0f32, 3.0f32, 4.0f32)
+    let want_mul: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_mul.push(pos[vi].mul(mul_vec))
+        vi += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Multiply(Box.new(FieldExpr.Position), Box.new(FieldExpr.Vector(mul_vec))), want_mul, tol)?
+
+    let div_vec = Vec3.new(2.0f32, 4.0f32, 5.0f32)
+    let want_div: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_div.push(pos[vi].div(div_vec))
+        vi += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Divide(Box.new(FieldExpr.Position), Box.new(FieldExpr.Vector(div_vec))), want_div, tol)?
+
+    let min_vec = Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    let want_min: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_min.push(pos[vi].min(min_vec))
+        vi += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Min(Box.new(FieldExpr.Position), Box.new(FieldExpr.Vector(min_vec))), want_min, tol)?
+
+    let max_vec = Vec3.new(-1.0f32, 0.0f32, 5.0f32)
+    let want_max: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_max.push(pos[vi].max(max_vec))
+        vi += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Max(Box.new(FieldExpr.Position), Box.new(FieldExpr.Vector(max_vec))), want_max, tol)?
+
+    let want_clamp: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_clamp.push(pos[vi].clamp(Vec3.splat(-1.0f32), Vec3.splat(1.0f32)))
+        vi += 1u64
+    }
+    gnt_field_check_vec(
+        base,
+        FieldExpr.Clamp(Box.new(FieldExpr.Position), Box.new(FieldExpr.Float(-1.0f32)), Box.new(FieldExpr.Float(1.0f32))),
+        want_clamp,
+        tol
+    )?
+
+    let want_combine: Vec<Vec3> = [
+        Vec3.new(7.0f32, 0.0f32, -3.0f32),
+        Vec3.new(7.0f32, 1.0f32, -3.0f32),
+        Vec3.new(7.0f32, 2.0f32, -3.0f32),
+    ]
+    gnt_field_check_vec(
+        base,
+        FieldExpr.CombineXYZ(Box.new(FieldExpr.Float(7.0f32)), Box.new(FieldExpr.Index), Box.new(FieldExpr.Float(-3.0f32))),
+        want_combine,
+        tol
+    )?
+
+    let axes: Vec<Axis> = [Axis.X, Axis.Y, Axis.Z]
+    let ai = 0u64
+    while ai < 3u64 {
+        let axis = axes[ai]
+        let want_axis: Vec<Vec3> = Vec.with_capacity(3u64)
+        let pj = 0u64
+        while pj < 3u64 {
+            let p = pos[pj]
+            let component = if axis is .X { p.x } else if axis is .Y { p.y } else { p.z }
+            want_axis.push(Vec3.splat(component))
+            pj += 1u64
+        }
+        gnt_field_check_vec(base, FieldExpr.SeparateXYZ(Box.new(FieldExpr.Position), axis), want_axis, tol)?
+        ai += 1u64
+    }
+
+    let dot_vec = Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    let want_dot: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_dot.push(Vec3.splat(pos[vi].dot(dot_vec)))
+        vi += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Dot(Box.new(FieldExpr.Position), Box.new(FieldExpr.Vector(dot_vec))), want_dot, tol)?
+
+    let cross_vec = Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    let want_cross: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_cross.push(pos[vi].cross(cross_vec))
+        vi += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Cross(Box.new(FieldExpr.Position), Box.new(FieldExpr.Vector(cross_vec))), want_cross, tol)?
+
+    let want_normalize: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_normalize.push(pos[vi].normalize())
+        vi += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Normalize(Box.new(FieldExpr.Position)), want_normalize, 1.0e-4f32)?
+
+    let want_len: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_len.push(Vec3.splat(pos[vi].length()))
+        vi += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Length(Box.new(FieldExpr.Position)), want_len, 1.0e-4f32)?
+
+    let want_abs: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_abs.push(pos[vi].abs())
+        vi += 1u64
+    }
+    gnt_field_check_vec(base, FieldExpr.Absolute(Box.new(FieldExpr.Position)), want_abs, tol)?
+
+    let trig = Vec3.new(0.5f32, -1.0f32, 1.57f32)
+    let want_sin: Vec<Vec3> = Vec.filled<Vec3>(3u64, Vec3.new(std.f32.sin(trig.x), std.f32.sin(trig.y), std.f32.sin(trig.z)))
+    gnt_field_check_vec(base, FieldExpr.Sine(Box.new(FieldExpr.Vector(trig))), want_sin, 1.0e-4f32)?
+    let want_cos: Vec<Vec3> = Vec.filled<Vec3>(3u64, Vec3.new(std.f32.cos(trig.x), std.f32.cos(trig.y), std.f32.cos(trig.z)))
+    gnt_field_check_vec(base, FieldExpr.Cosine(Box.new(FieldExpr.Vector(trig))), want_cos, 1.0e-4f32)?
+
+    let want_map_clamp: Vec<Vec3> = [Vec3.splat(10.0f32), Vec3.splat(15.0f32), Vec3.splat(20.0f32)]
+    gnt_field_check_vec(
+        base,
+        FieldExpr.MapRange {
+            value: Box.new(FieldExpr.Index)
+            from_min: Box.new(FieldExpr.Float(0.0f32))
+            from_max: Box.new(FieldExpr.Float(2.0f32))
+            to_min: Box.new(FieldExpr.Float(10.0f32))
+            to_max: Box.new(FieldExpr.Float(20.0f32))
+            clamp: true
+        },
+        want_map_clamp,
+        tol
+    )?
+    let want_map_open: Vec<Vec3> = [Vec3.splat(10.0f32), Vec3.splat(20.0f32), Vec3.splat(30.0f32)]
+    gnt_field_check_vec(
+        base,
+        FieldExpr.MapRange {
+            value: Box.new(FieldExpr.Multiply(Box.new(FieldExpr.Index), Box.new(FieldExpr.Float(2.0f32))))
+            from_min: Box.new(FieldExpr.Float(0.0f32))
+            from_max: Box.new(FieldExpr.Float(2.0f32))
+            to_min: Box.new(FieldExpr.Float(10.0f32))
+            to_max: Box.new(FieldExpr.Float(20.0f32))
+            clamp: false
+        },
+        want_map_open,
+        tol
+    )?
+    gnt_field_check_const(
+        base,
+        FieldExpr.MapRangeSmooth {
+            value: Box.new(FieldExpr.Float(0.25f32))
+            from_min: Box.new(FieldExpr.Float(0.0f32))
+            from_max: Box.new(FieldExpr.Float(1.0f32))
+            to_min: Box.new(FieldExpr.Float(0.0f32))
+            to_max: Box.new(FieldExpr.Float(1.0f32))
+            smoother: false
+        },
+        Vec3.splat(0.15625f32),
+        tol
+    )?
+    gnt_field_check_const(
+        base,
+        FieldExpr.MapRangeSmooth {
+            value: Box.new(FieldExpr.Float(0.25f32))
+            from_min: Box.new(FieldExpr.Float(0.0f32))
+            from_max: Box.new(FieldExpr.Float(1.0f32))
+            to_min: Box.new(FieldExpr.Float(0.0f32))
+            to_max: Box.new(FieldExpr.Float(1.0f32))
+            smoother: true
+        },
+        Vec3.splat(0.103515625f32),
+        tol
+    )?
+
+    let stops: Vec<(f32, Vec3)> = [
+        (0.0f32, Vec3.ZERO),
+        (0.5f32, Vec3.new(0.0f32, 0.0f32, 0.1f32)),
+        (1.0f32, Vec3.new(0.2f32, 0.0f32, 0.0f32)),
+    ]
+    let want_ramp: Vec<Vec3> = [
+        Vec3.ZERO,
+        Vec3.new(0.0f32, 0.0f32, 0.1f32),
+        Vec3.new(0.2f32, 0.0f32, 0.0f32),
+    ]
+    gnt_field_check_vec(
+        base,
+        FieldExpr.ColorRamp {
+            fac: Box.new(FieldExpr.Divide(Box.new(FieldExpr.Index), Box.new(FieldExpr.Float(2.0f32))))
+            stops: move stops
+        },
+        want_ramp,
+        1.0e-5f32
+    )?
+
+    let want_noise: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_noise.push(Vec3.splat(noise3d(pos[vi], 2u32, 0.5f32)))
+        vi += 1u64
+    }
+    gnt_field_check_vec(
+        base,
+        FieldExpr.Noise3D {
+            position: Box.new(FieldExpr.Position)
+            detail: 2u32
+            roughness: 0.5f32
+        },
+        want_noise,
+        1.0e-4f32
+    )?
+
+    let want_voronoi: Vec<Vec3> = Vec.with_capacity(3u64)
+    vi = 0u64
+    while vi < 3u64 {
+        want_voronoi.push(Vec3.splat(voronoi3d(pos[vi])))
+        vi += 1u64
+    }
+    gnt_field_check_vec(
+        base,
+        FieldExpr.Voronoi3D { position: Box.new(FieldExpr.Position) },
+        want_voronoi,
+        1.0e-4f32
+    )?
+
+    let ops: Vec<CompareOp> = [CompareOp.Eq, CompareOp.Ne, CompareOp.Lt, CompareOp.Le, CompareOp.Gt, CompareOp.Ge]
+    let oi = 0u64
+    while oi < ops.len() {
+        let op = ops[oi]
+        let want_cmp: Vec<Vec3> = Vec.with_capacity(3u64)
+        let ci = 0u64
+        while ci < 3u64 {
+            let flag = match op {
+                .Eq => ci == 1u64
+                .Ne => ci != 1u64
+                .Lt => ci < 1u64
+                .Le => ci <= 1u64
+                .Gt => ci > 1u64
+                .Ge => ci >= 1u64
+            }
+            want_cmp.push(if flag { Vec3.ONE } else { Vec3.ZERO })
+            ci += 1u64
+        }
+        gnt_field_check_vec(
+            base,
+            FieldExpr.Compare {
+                a: Box.new(FieldExpr.Index)
+                b: Box.new(FieldExpr.Float(1.0f32))
+                op: op
+            },
+            want_cmp,
+            tol
+        )?
+        oi += 1u64
+    }
+
+    let want_sel: Vec<Vec3> = [
+        Vec3.new(-1.0f32, -2.0f32, -3.0f32),
+        Vec3.new(1.0f32, 2.0f32, 3.0f32),
+        Vec3.new(1.0f32, 2.0f32, 3.0f32),
+    ]
+    gnt_field_check_vec(
+        base,
+        FieldExpr.Select {
+            condition: Box.new(FieldExpr.Compare {
+                a: Box.new(FieldExpr.Index)
+                b: Box.new(FieldExpr.Float(0.0f32))
+                op: CompareOp.Gt
+            })
+            if_true: Box.new(FieldExpr.Vector(Vec3.new(1.0f32, 2.0f32, 3.0f32)))
+            if_false: Box.new(FieldExpr.Vector(Vec3.new(-1.0f32, -2.0f32, -3.0f32)))
+        },
+        want_sel,
+        tol
+    )?
+}
+
+priv fn gnt_field_bytecode_deep() needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    defer { gnt_dispose(move cpu) }
+    let deep = gnt_deep_add(40u32)
+    let (code, ramps, pos_reg, off_reg, sel_reg, num_regs) = field_compile_bytecode(FieldExpr.Position, deep, FieldExpr.Bool(true))?
+    assert num_regs > 32u32
+    assert code.len() > 0u64
+    assert code.len() % 8u64 == 0u64
+    assert ramps.is_empty()
+    let positions: Vec<Vec3> = [Vec3.ZERO]
+    let topo = Topology.empty()
+    let uvs: Vec<Vec2> = []
+    let m = Mesh.new(mut cpu, positions.view_of(), move topo, uvs.view_of())?
+    let out = set_position_cpu(m, FieldExpr.Position, deep, FieldExpr.Bool(true))?
+    let ps = out.positions.cpu_vec4()?
+    let want: Vec<Vec4> = [Vec4.new(41.0f32, 41.0f32, 41.0f32, 1.0f32)]
+    gnt_assert_vec4s(ps.view_of(), want.view_of(), 1.0e-4f32)
+    assert pos_reg == 0u32
+    let _ = off_reg
+    let _ = sel_reg
+}
+
+// ---------------------------------------------------------------------------
+// Modifier CPU tests
+// ---------------------------------------------------------------------------
+
+priv fn gnt_closed_primitives_cpu() needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    defer { gnt_dispose(move cpu) }
+    let shapes: Vec<MeshPrimitive> = [
+        MeshPrimitive.Cylinder { vertices: 9u32, radius: 1.0f32, depth: 1.0f32 },
+        MeshPrimitive.Cone { vertices: 9u32, radius_bottom: 1.0f32, radius_top: 0.0f32, depth: 2.0f32 },
+        MeshPrimitive.Torus { major_segments: 10u32, minor_segments: 7u32, major_radius: 1.0f32, minor_radius: 0.25f32 },
+        MeshPrimitive.IcoSphere { subdivisions: 3u32, radius: 1.0f32 },
+        MeshPrimitive.UVSphere { segments: 9u32, rings: 7u32, radius: 1.0f32 },
+    ]
+    let si = 0u64
+    while si < shapes.len() {
+        let built = shapes[si].build(mut cpu)?
+        gnt_closed(built)?
+        si += 1u64
+    }
+    let cube = MeshPrimitive.Cube { size: Vec3.splat(2.0f32) }.build(mut cpu)?
+    let modes: Vec<BevelMode> = [BevelMode.Edges, BevelMode.Vertices]
+    let segments: Vec<u32> = [1u32, 3u32, 5u32]
+    let mi = 0u64
+    while mi < modes.len() {
+        let se = 0u64
+        while se < segments.len() {
+            let bevel = Bevel { width: 0.1f32, mode: modes[mi], segments: segments[se] }
+            let a = bevel.apply(mut cpu, cube)?
+            gnt_closed(a)?
+            se += 1u64
+        }
+        mi += 1u64
+    }
+}
+
+priv fn gnt_modifier_parity_cpu() needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    defer { gnt_dispose(move cpu) }
+    let cube = MeshPrimitive.Cube { size: Vec3.splat(2.0f32) }.build(mut cpu)?
+    let bones: Vec<Mat4> = [
+        Mat4.from_translation(Vec3.new(0.0f32, 1.0f32, 2.0f32)),
+        Mat4.from_rotation_x(0.73f32),
+    ]
+    let modifiers: Vec<Modifier> = []
+    modifiers.push(Modifier.Armature(Armature {
+        bones: bones.clone()
+        weights: gnt_weights_repeat(8u64, 0u32, 0.4f32, 1u32, 0.6f32)
+        dual_quaternion: true
+    }))
+    modifiers.push(Modifier.Armature(Armature {
+        bones: move bones
+        weights: gnt_weights_repeat(8u64, 0u32, 0.2f32, 1u32, 0.8f32)
+        dual_quaternion: false
+    }))
+    modifiers.push(Modifier.Array(Array {
+        count: 4u32
+        constant: Vec3.Y
+        relative: Vec3.X
+        object: Mat4.from_rotation_z(0.15f32)
+        merge: .None
+    }))
+    modifiers.push(Modifier.Solidify(Solidify { thickness: 0.1f32, offset: 0.2f32, rim: true }))
+    modifiers.push(Modifier.Mirror(Mirror { axes: [true, true, true], bisect: false, merge: .None }))
+    modifiers.push(Modifier.Subsurf(Subsurf { levels: 3u32, simple: false }))
+    let mods_ref = modifiers.view_of()
+    let mi = 0u64
+    while mi < mods_ref.len() {
+        let a = mods_ref[mi].apply(mut cpu, cube)?
+        gnt_closed(a)?
+        mi += 1u64
+    }
+    let parts: Vec<Mesh> = Vec.with_capacity(2u64)
+    parts.push(cube.clone())
+    parts.push(move cube)
+    let joined = join(mut cpu, parts.view_of())?
+    let welded = merge_by_distance(mut cpu, joined, 0.001f32)?
+    assert welded.vertex_count() == 8u64
+    let reference = merge_by_distance(mut cpu, welded, 0.001f32)?
+    assert reference.vertex_count() == 8u64
+}
+
+priv fn gnt_fused_fields_cpu() needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    defer { gnt_dispose(move cpu) }
+    let grid = MeshPrimitive.Grid { vertices: [17u32, 13u32], size: Vec2.splat(2.0f32) }.build(mut cpu)?
+    let stops: Vec<(f32, Vec3)> = [
+        (0.0f32, Vec3.ZERO),
+        (0.5f32, Vec3.Z.scale(0.1f32)),
+        (1.0f32, Vec3.X.scale(0.2f32)),
+    ]
+    let expr1 = FieldExpr.ColorRamp {
+        fac: Box.new(FieldExpr.MapRange {
+            value: Box.new(FieldExpr.Noise3D {
+                position: Box.new(FieldExpr.Position)
+                detail: 3u32
+                roughness: 0.55f32
+            })
+            from_min: Box.new(FieldExpr.Float(0.0f32))
+            from_max: Box.new(FieldExpr.Float(1.0f32))
+            to_min: Box.new(FieldExpr.Float(0.1f32))
+            to_max: Box.new(FieldExpr.Float(0.9f32))
+            clamp: true
+        })
+        stops: move stops
+    }
+    let selection = FieldExpr.Compare {
+        a: Box.new(FieldExpr.Index)
+        b: Box.new(FieldExpr.Float(15.0f32))
+        op: CompareOp.Gt
+    }
+    let a = set_position(mut cpu, grid, FieldExpr.Position, expr1, selection)?
+    a.validate()?
+    let p0 = gnt_read_vec4(mut cpu, grid.positions)?
+    let p1 = gnt_read_vec4(mut cpu, a.positions)?
+    assert p0.len() == p1.len()
+    let i = 0u64
+    let changed = false
+    while i < p0.len() {
+        if i <= 15u64 {
+            gnt_eq_vec4(p1[i], p0[i], 0.0f32)
+        } else {
+            let d = p1[i].sub(p0[i]).abs().max_element()
+            if d > 1.0e-5f32 { changed = true }
+        }
+        i += 1u64
+    }
+    assert changed
+
+    let expr2 = FieldExpr.Multiply(
+        Box.new(FieldExpr.Voronoi3D { position: Box.new(FieldExpr.Position) }),
+        Box.new(FieldExpr.Vector(Vec3.Z.scale(0.1f32)))
+    )
+    let b = set_position(mut cpu, grid, FieldExpr.Position, expr2, selection)?
+    b.validate()?
+    let pb = gnt_read_vec4(mut cpu, b.positions)?
+    assert pb.len() == p0.len()
+}
+
+priv fn gnt_poisson_cpu() needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    defer { gnt_dispose(move cpu) }
+    let grid = MeshPrimitive.Grid { vertices: [5u32, 5u32], size: Vec2.splat(2.0f32) }.build(mut cpu)?
+    let distances: Vec<f32> = [0.17f32, 4.0f32]
+    let di = 0u64
+    while di < distances.len() {
+        let min_distance = distances[di]
+        let op = DistributePoints { count: 200u32, seed: 18u32, min_distance: min_distance }
+        let points = op.apply(mut cpu, grid)?
+        points.validate()?
+        let p = gnt_read_vec4(mut cpu, points.positions)?
+        assert !p.is_empty()
+        if min_distance > 3.0f32 {
+            assert p.len() == 1u64
+        }
+        let i = 0u64
+        while i < p.len() {
+            let j = 0u64
+            while j < i {
+                assert p[i].distance(p[j]) >= min_distance
+                j += 1u64
+            }
+            i += 1u64
+        }
+        di += 1u64
+    }
+}
+
+priv fn gnt_lbs_result(mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let plane = MeshPrimitive.Grid { vertices: [2u32, 2u32], size: Vec2.ONE }.build(mut e)?
+    let bone = Mat4.from_rotation_y(0.7f32).mul(Mat4.from_scale(Vec3.new(2.0f32, 3.0f32, 0.5f32)))
+    let bones: Vec<Mat4> = [bone]
+    let arm = Armature {
+        bones: move bones
+        weights: gnt_weights_single(4u64, 0u32, 1.0f32)
+        dual_quaternion: false
+    }
+    let result = arm.apply(mut e, plane)?
+    let expected = bone.inverse().transpose().transform_vector3(Vec3.Z).normalize()
+    let normals = gnt_read_vec4(mut e, result.normals)?
+    let n = normals[0u64].truncate()
+    assert n.distance(expected) < 1.0e-5f32
+    move result
+}
+
+priv fn gnt_translation_normals_result(mut e: Engine) -> (Mesh, Mesh) needs { graphics.gpu.Gpu } fails { Error } {
+    let grid = MeshPrimitive.Grid { vertices: [2u32, 2u32], size: Vec2.ONE }.build(mut e)?
+    let op = DistributePoints { count: 3u32, seed: 1u32, min_distance: 0.0f32 }
+    let points = op.apply(mut e, grid)?
+    let moved = transform(mut e, points, Mat4.from_translation(Vec3.X.scale(4.0f32)))?
+    let pn = gnt_read_vec4(mut e, points.normals)?
+    let mn = gnt_read_vec4(mut e, moved.normals)?
+    gnt_assert_vec4s(mn.view_of(), pn.view_of(), 1.0e-6f32)
+    (move points, move moved)
+}
+
+priv fn gnt_guarded_result(mut e: Engine) -> (Mesh, Mesh) needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = MeshPrimitive.Grid { vertices: [2u32, 2u32], size: Vec2.ONE }.build(mut e)?
+    let value = FieldExpr.Clamp(
+        Box.new(FieldExpr.Float(0.5f32)),
+        Box.new(FieldExpr.Float(2.0f32)),
+        Box.new(FieldExpr.Float(1.0f32))
+    )
+    let overflow = FieldExpr.Multiply(Box.new(FieldExpr.Float(2.0e20f32)), Box.new(FieldExpr.Float(2.0e20f32)))
+    let result = set_position(mut e, mesh, value, overflow, FieldExpr.Bool(true))?
+    let positions = gnt_read_vec4(mut e, result.positions)?
+    let i = 0u64
+    while i < positions.len() {
+        gnt_eq_vec4(positions[i], Vec4.ONE, 1.0e-6f32)
+        i += 1u64
+    }
+    let base = Mat4.from_scale(Vec3.new(1.7f32, 1.0f32, 1.0f32)).inverse()
+    let w = base.w_axis
+    let w2 = Vec4.new(w.x, w.y, w.z, 0.99999994f32)
+    let matrix = Mat4.from_cols(base.x_axis, base.y_axis, base.z_axis, w2)
+    let moved = transform(mut e, mesh, matrix)?
+    let mp = gnt_read_vec4(mut e, moved.positions)?
+    let j = 0u64
+    while j < mp.len() {
+        gnt_close(mp[j].w, 1.0f32, 1.0e-6f32)
+        j += 1u64
+    }
+    (move result, move moved)
+}
+
+priv fn gnt_welding_loose_cpu() needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    defer { gnt_dispose(move cpu) }
+    let topo = Topology.empty()
+    topo.push([0u32, 1u32, 2u32])?
+    let positions: Vec<Vec3> = [Vec3.ZERO, Vec3.X.scale(0.02f32), Vec3.Y]
+    let uvs: Vec<Vec2> = []
+    let mesh = Mesh.new(mut cpu, positions.view_of(), move topo, uvs.view_of())?
+    let array = Array {
+        count: 2u32
+        constant: Vec3.X.scale(0.02f32)
+        relative: Vec3.ZERO
+        object: Mat4.IDENTITY
+        merge: .Some(0.03f32)
+    }
+    let merged = array.apply(mut cpu, mesh)?
+    merged.validate()?
+    assert merged.topology.face_count() == 0u64
+    let loose_topo = Topology.empty()
+    let loose_pos: Vec<Vec3> = [Vec3.X]
+    let loose = Mesh.new(mut cpu, loose_pos.view_of(), move loose_topo, uvs.view_of())?
+    let reflected = Mirror {
+        axes: [true, false, false]
+        merge: .Some(1.0e-4f32)
+        bisect: false
+    }.apply(mut cpu, loose)?
+    assert reflected.vertex_count() == 2u64
+}
+
+priv fn gnt_reflected_run(mut e: Engine) -> (Mesh, Mesh, Mesh) needs { graphics.gpu.Gpu } fails { Error } {
+    let cube = MeshPrimitive.Cube { size: Vec3.ONE }.build(mut e)?
+    let plane = MeshPrimitive.Grid { vertices: [2u32, 2u32], size: Vec2.ONE }.build(mut e)?
+    let array = Array {
+        count: 2u32
+        object: Mat4.from_scale(Vec3.new(-1.0f32, 1.0f32, 1.0f32))
+        relative: Vec3.ZERO
+        constant: Vec3.X
+        merge: .None
+    }
+    let reflected = array.apply(mut e, plane)?
+    let normals = gnt_read_vec4(mut e, reflected.normals)?
+    let ni = 0u64
+    while ni < normals.len() {
+        assert normals[ni].z > 0.999f32
+        ni += 1u64
+    }
+    let tiny = MeshPrimitive.Grid { vertices: [2u32, 2u32], size: Vec2.splat(1.0e-11f32) }.build(mut e)?
+    let op = DistributePoints { count: 8u32, seed: 0u32, min_distance: 0.0f32 }
+    let points = op.apply(mut e, tiny)?
+    let batch = instance_on_points(mut e, points, cube, Mat4.IDENTITY)?
+    let realized = realize(mut e, batch)?
+    assert realized.vertex_count() == 64u64
+    (move reflected, move points, move realized)
+}
+
+priv fn gnt_deterministic_cpu() needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    defer { gnt_dispose(move cpu) }
+    let cube = MeshPrimitive.Cube { size: Vec3.ONE }.build(mut cpu)?
+    let ops: Vec<Modifier> = [
+        Modifier.Array(Array {
+            count: 8u32
+            constant: Vec3.X.scale(0.25f32)
+            relative: Vec3.ZERO
+            object: Mat4.IDENTITY
+            merge: .Some(0.75f32)
+        }),
+        Modifier.Mirror(Mirror { axes: [true, true, false], bisect: true, merge: .Some(0.5f32) }),
+        Modifier.Solidify(Solidify { thickness: 0.1f32, offset: 0.2f32, rim: true }),
+        Modifier.Subsurf(Subsurf { levels: 2u32, simple: false }),
+        Modifier.Bevel(Bevel.edges(0.05f32, 2u32)),
+    ]
+    let ops_ref = ops.view_of()
+    let oi = 0u64
+    while oi < ops_ref.len() {
+        let first = ops_ref[oi].apply(mut cpu, cube)?
+        let second = ops_ref[oi].apply(mut cpu, cube)?
+        assert first.topology == second.topology
+        let p1 = gnt_read_vec4(mut cpu, first.positions)?
+        let p2 = gnt_read_vec4(mut cpu, second.positions)?
+        gnt_assert_vec4s(p2.view_of(), p1.view_of(), 0.0f32)
+        let m1 = gnt_read_u32(mut cpu, first.materials)?
+        let m2 = gnt_read_u32(mut cpu, second.materials)?
+        assert m1.len() == m2.len()
+        let k = 0u64
+        while k < m1.len() {
+            assert m1[k] == m2[k]
+            k += 1u64
+        }
+        let s1 = gnt_read_u32(mut cpu, first.smooth)?
+        let s2 = gnt_read_u32(mut cpu, second.smooth)?
+        assert s1.len() == s2.len()
+        k = 0u64
+        while k < s1.len() {
+            assert s1[k] == s2[k]
+            k += 1u64
+        }
+        oi += 1u64
+    }
+    let points: Vec<Vec3> = Vec.filled<Vec3>(4096u64, Vec3.new(1.0f32, 2.0f32, 3.0f32))
+    let topo = Topology.empty()
+    let uvs: Vec<Vec2> = []
+    let mesh = Mesh.new(mut cpu, points.view_of(), move topo, uvs.view_of())?
+    let array = Array {
+        count: 16u32
+        constant: Vec3.ZERO
+        relative: Vec3.ZERO
+        object: Mat4.IDENTITY
+        merge: .Some(1.0f32)
+    }
+    let welded = array.apply(mut cpu, mesh)?
+    assert welded.vertex_count() == 1u64
+}
+
+priv fn gnt_armature_dqs_scale_result(mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let positions: Vec<Vec3> = [Vec3.new(1.0f32, 0.0f32, 0.0f32)]
+    let topo = Topology.empty()
+    let uvs: Vec<Vec2> = []
+    let mesh = Mesh.new(mut e, positions.view_of(), move topo, uvs.view_of())?
+    let bones: Vec<Mat4> = [Mat4.from_scale(Vec3.splat(2.0f32))]
+    let arm = Armature {
+        bones: move bones
+        weights: gnt_weights_single(1u64, 0u32, 1.0f32)
+        dual_quaternion: true
+    }
+    let out = arm.apply(mut e, mesh)?
+    let pos = gnt_read_vec4(mut e, out.positions)?
+    assert pos[0u64].truncate().distance(Vec3.new(2.0f32, 0.0f32, 0.0f32)) < 1.0e-4f32
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Density, face points and subdivision
+// ---------------------------------------------------------------------------
+
+priv fn gnt_face_points_check() {
+    let .Some(points_seq) = face_points(0u32, 9u32, 9.257145f32) else {
+        assert false
+        return ()
+    }
+    let points = points_seq.collect()
+    assert points.len() == 9u64
+    let first = points[0u64]
+    gnt_close(first.weights.x, 0.45238775f32, 1.0e-6f32)
+    gnt_close(first.weights.y, 0.45455337f32, 1.0e-6f32)
+    gnt_close(first.weights.z, 0.093058884f32, 1.0e-6f32)
+    assert first.id == 2643519669u32
+    let rv = first.random_vector(3u32)
+    gnt_close(rv.x, 0.44332156f32, 1.0e-6f32)
+    gnt_close(rv.y, 0.91168356f32, 1.0e-6f32)
+    gnt_close(rv.z, 0.9390363f32, 1.0e-6f32)
+    let .Some(p2_seq) = face_points(0u32, 9u32, 9.0f32) else {
+        assert false
+        return ()
+    }
+    let p2 = p2_seq.collect()
+    assert p2.len() == 9u64
+    let .Some(p0_seq) = face_points(0u32, 9u32, 0.0f32) else {
+        assert false
+        return ()
+    }
+    let p0 = p0_seq.collect()
+    assert p0.len() == 0u64
+    let nan_none = match face_points(0u32, 9u32, std.f32.NAN) {
+        .None => true
+        .Some(_) => false
+    }
+    assert nan_none
+    let neg_none = match face_points(0u32, 9u32, -1.0f32) {
+        .None => true
+        .Some(_) => false
+    }
+    assert neg_none
+    let max_none = match face_points(0u32, 9u32, std.u32.MAX.to_f32()) {
+        .None => true
+        .Some(_) => false
+    }
+    assert max_none
+    let .Some(huge) = face_points(0u32, 9u32, 1073741824.0f32) else {
+        assert false
+        return ()
+    }
+    assert huge.len() == 1073741824u64
+    assert !huge.is_empty()
+    let _ = huge.next()
+    assert huge.len() == 1073741823u64
+    assert !huge.is_empty()
+}
+
+priv fn gnt_density_cpu_check() needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    defer { gnt_dispose(move cpu) }
+    let grid = MeshPrimitive.Grid { vertices: [5u32, 5u32], size: Vec2.splat(2.0f32) }.build(mut cpu)?
+    let batch = scatter_density(mut cpu, grid, 4.0f32, 7u32, 64u32)?
+    let positions = batch.points.positions.cpu_vec4()?
+    let normals = batch.points.normals.cpu_vec4()?
+    let uvs = batch.points.uvs.cpu_vec2()?
+    assert positions.len() == 64u64
+    assert normals.len() == 64u64
+    assert uvs.len() == 64u64
+    let generated = 0u64
+    while generated < 64u64 && normals[generated].length() > 0.5f32 {
+        generated += 1u64
+    }
+    assert generated > 0u64
+    assert generated < 64u64
+    let i = generated
+    while i < 64u64 {
+        gnt_eq_vec4(positions[i], Vec4.ZERO, 0.0f32)
+        gnt_eq_vec4(normals[i], Vec4.ZERO, 0.0f32)
+        i += 1u64
+    }
+    let ui = 0u64
+    while ui < 64u64 {
+        gnt_eq_vec2(uvs[ui], Vec2.ZERO, 0.0f32)
+        ui += 1u64
+    }
+    let mismatch = try {
+        batch.check_count(mut cpu)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert mismatch
+    let cap = generated.to_u32()
+    let batch2 = scatter_density(mut cpu, grid, 4.0f32, 7u32, cap)?
+    batch2.check_count(mut cpu)?
+    let bad_density = try {
+        let _ = scatter_density(mut cpu, grid, -1.0f32, 7u32, 10u32)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_density
+}
+
+priv fn gnt_max_extent(mut e: Engine, m: Mesh) -> f32 needs { graphics.gpu.Gpu } fails { Error } {
+    let positions = gnt_read_vec4(mut e, m.positions)?
+    let best = 0.0f32
+    let i = 0u64
+    while i < positions.len() {
+        let p = positions[i]
+        best = std.f32.max(best, std.f32.max(std.f32.abs(p.x), std.f32.max(std.f32.abs(p.y), std.f32.abs(p.z))))
+        i += 1u64
+    }
+    best
+}
+
+priv fn gnt_subsurf_check(mut e: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let positions: Vec<Vec3> = [
+        Vec3.new(-0.5f32, -0.5f32, -0.5f32),
+        Vec3.new(0.5f32, -0.5f32, -0.5f32),
+        Vec3.new(0.5f32, 0.5f32, -0.5f32),
+        Vec3.new(-0.5f32, 0.5f32, -0.5f32),
+        Vec3.new(-0.5f32, -0.5f32, 0.5f32),
+        Vec3.new(0.5f32, -0.5f32, 0.5f32),
+        Vec3.new(0.5f32, 0.5f32, 0.5f32),
+        Vec3.new(-0.5f32, 0.5f32, 0.5f32),
+    ]
+    let topo = Topology.empty()
+    topo.push([0u32, 3u32, 2u32, 1u32])?
+    topo.push([4u32, 5u32, 6u32, 7u32])?
+    topo.push([0u32, 1u32, 5u32, 4u32])?
+    topo.push([3u32, 7u32, 6u32, 2u32])?
+    topo.push([0u32, 4u32, 7u32, 3u32])?
+    topo.push([1u32, 2u32, 6u32, 5u32])?
+    let uvs: Vec<Vec2> = []
+    let cube = Mesh.new(mut e, positions.view_of(), move topo, uvs.view_of())?
+    let op = Subsurf { levels: 2u32, simple: false }
+    let smooth = op.apply(mut e, cube)?
+    let empty_creases: Vec<(u32, u32, f32)> = []
+    let empty_pair = op.apply_with_creases(mut e, cube, empty_creases.view_of())?
+    let (from_empty, sharp_empty) = empty_pair
+    assert sharp_empty.is_empty()
+    let ps = gnt_read_vec4(mut e, smooth.positions)?
+    let pe = gnt_read_vec4(mut e, from_empty.positions)?
+    gnt_assert_vec4s(pe.view_of(), ps.view_of(), 1.0e-6f32)
+    let smooth_extent = gnt_max_extent(mut e, smooth)?
+    gnt_close(smooth_extent, 253.0f32 / 576.0f32, 1.0e-5f32)
+    let all_edges: Vec<(u32, u32, f32)> = [
+        (0u32, 1u32, 1.0f32), (1u32, 2u32, 1.0f32), (2u32, 3u32, 1.0f32), (0u32, 3u32, 1.0f32),
+        (4u32, 5u32, 1.0f32), (5u32, 6u32, 1.0f32), (6u32, 7u32, 1.0f32), (4u32, 7u32, 1.0f32),
+        (0u32, 4u32, 1.0f32), (1u32, 5u32, 1.0f32), (2u32, 6u32, 1.0f32), (3u32, 7u32, 1.0f32),
+    ]
+    let sharp_pair = op.apply_with_creases(mut e, cube, all_edges.view_of())?
+    let (sharp, sharp_edges) = sharp_pair
+    assert sharp_edges.len() == 48u64
+    let ei = 0u64
+    while ei < sharp_edges.len() {
+        let e0 = sharp_edges[ei]
+        assert e0.0 < e0.1
+        assert e0.1 < sharp.vertex_count().to_u32()
+        gnt_close(e0.2, 10.0f32, 1.0e-6f32)
+        if ei > 0u64 {
+            let prev = sharp_edges[ei - 1u64]
+            let k0 = (prev.0.to_u64() << 32u64) | prev.1.to_u64()
+            let k1 = (e0.0.to_u64() << 32u64) | e0.1.to_u64()
+            assert k0 < k1
+        }
+        ei += 1u64
+    }
+    let sharp_extent = gnt_max_extent(mut e, sharp)?
+    gnt_close(sharp_extent, 0.5f32, 1.0e-6f32)
+    let semi_edges: Vec<(u32, u32, f32)> = Vec.with_capacity(12u64)
+    let si = 0u64
+    while si < all_edges.len() {
+        let ec = all_edges[si]
+        semi_edges.push((ec.0, ec.1, 0.25f32))
+        si += 1u64
+    }
+    let semi_pair = op.apply_with_creases(mut e, cube, semi_edges.view_of())?
+    let (semi, semi_sharp) = semi_pair
+    assert semi_sharp.is_empty()
+    let semi_extent = gnt_max_extent(mut e, semi)?
+    assert semi_extent > smooth_extent + 1.0e-4f32
+    assert semi_extent < sharp_extent - 1.0e-4f32
+
+    let bow_pos: Vec<Vec3> = [
+        Vec3.ZERO,
+        Vec3.X,
+        Vec3.Y,
+        Vec3.Z,
+        Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+    ]
+    let bow_topo = Topology.empty()
+    bow_topo.push([0u32, 1u32, 2u32])?
+    bow_topo.push([0u32, 3u32, 4u32])?
+    let bow_uvs: Vec<Vec2> = []
+    let bow = Mesh.new(mut e, bow_pos.view_of(), move bow_topo, bow_uvs.view_of())?
+    let junctions = subdivision_junctions(bow)?
+    assert junctions.len() == 5u64
+    assert junctions[0u64]
+    assert !junctions[1u64]
+    assert !junctions[2u64]
+    assert !junctions[3u64]
+    assert !junctions[4u64]
+    let cube_junctions = subdivision_junctions(cube)?
+    assert cube_junctions.len() == 8u64
+    let ji = 0u64
+    while ji < 8u64 {
+        assert !cube_junctions[ji]
+        ji += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine backend selection and CPU runner smoke tests
+// ---------------------------------------------------------------------------
+
+priv fn gnt_engine_sim_fallback() needs { graphics.gpu.Gpu } {
+    let rejected = try {
+        let g = Engine.gpu()?
+        g.destroy()
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert rejected
+    let auto = Engine.auto()
+    defer { gnt_dispose(move auto) }
+    assert !auto.is_gpu()
+    assert auto.adapter_name() == "CPU"
+    let cpu = Engine.cpu()
+    defer { gnt_dispose(move cpu) }
+    assert !cpu.is_gpu()
+}
+
+priv fn gnt_cpu_set_kernel(
+    mut r: graphics.dispatch.cpu.Runner,
+    name: str,
+    move program: graphics.shaders.ComputeProgram,
+) -> graphics.dispatch.Kernel fails { Error } {
+    let outcome: Result<graphics.dispatch.Kernel, Error> = try {
+        let sig = r.set_kernel(name, move program)?
+        Result.Ok(sig)
+    } catch {
+        graphics.dispatch.cpu.Error { .. } => .Err(err("cpu runner set_kernel failed"))
+    }
+    match outcome {
+        .Ok(sig) => sig
+        .Err(e) => fail e
+    }
+}
+
+priv fn gnt_cpu_run(mut r: graphics.dispatch.cpu.Runner, list: graphics.dispatch.List) fails { Error } {
+    let outcome: Result<(), Error> = try {
+        r.run(list)?
+        Result.Ok(())
+    } catch {
+        graphics.dispatch.Error { .. } => .Err(err("cpu runner list error"))
+        graphics.dispatch.cpu.Error { .. } => .Err(err("cpu runner execution error"))
+    }
+    match outcome {
+        .Ok => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn gnt_cpu_read(r: graphics.dispatch.cpu.Runner, name: str) -> Vec<u32> fails { Error } {
+    let outcome: Result<Vec<u32>, Error> = try {
+        let v = r.read(name)?
+        Result.Ok(v)
+    } catch {
+        graphics.dispatch.cpu.Error { .. } => .Err(err("cpu runner read failed"))
+    }
+    match outcome {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn gnt_cpu_runner_smoke() fails { Error } {
+    let r = graphics.dispatch.cpu.Runner.new()
+    let fill_sig = gnt_cpu_set_kernel(mut r, "gnt_fill", move prog_fill())?
+    let field_sig = gnt_cpu_set_kernel(mut r, "gnt_field", move prog_field_set_position())?
+    let bounds_sig = gnt_cpu_set_kernel(mut r, "gnt_bounds", move prog_array_bounds())?
+
+    // Fill with a 2D grid: 200 items, row_groups = 2, extent (2,2,1).
+    let fill_list = graphics.dispatch.List {}
+    fill_list.declare(move fill_sig)
+    let fill_out = fill_list.push_resource("gnt_fill_out", 256u64 * 4u64, .Output)
+    let fill_bindings: Vec<graphics.dispatch.Binding> = [
+        graphics.dispatch.Binding.read_write(3u32, 24u32, fill_out),
+    ]
+    let fill_words: Vec<u32> = [200u32, 2u32, 0x12345678u32, 0u32]
+    fill_list.compute(graphics.dispatch.Dispatch {
+        kernel: "gnt_fill"
+        extent: .Groups { x: 2u32, y: 2u32, z: 1u32 }
+        bindings: move fill_bindings
+        params: .Some(graphics.dispatch.Params.Inline { words: move fill_words })
+    })
+    gnt_cpu_run(mut r, fill_list)?
+    let fill_got = gnt_cpu_read(r, "gnt_fill_out")?
+    assert fill_got.len() == 256u64
+    let fi = 0u64
+    while fi < 200u64 {
+        assert fill_got[fi] == 0x12345678u32
+        fi += 1u64
+    }
+    assert fill_got[200u64] == graphics.dispatch.cpu.UNDEFINED_WORD
+
+    // FieldSetPosition with a deep spill expression on a 2D grid.
+    let deep = gnt_deep_add(40u32)
+    let (code, ramps, pos_reg, off_reg, sel_reg, num_regs) = field_compile_bytecode(FieldExpr.Position, deep, FieldExpr.Bool(true))?
+    assert num_regs > 32u32
+    assert code.len() % 8u64 == 0u64
+    let n = 130u64
+    let pos_vals: Vec<Vec4> = Vec.with_capacity(n)
+    let norm_vals: Vec<Vec4> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        pos_vals.push(Vec4.new(i.to_f32(), 0.5f32, -1.0f32, 1.0f32))
+        norm_vals.push(Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+        i += 1u64
+    }
+    let pos_words = gnt_pack_vec4_words(pos_vals.view_of())
+    let norm_words = gnt_pack_vec4_words(norm_vals.view_of())
+    let ramps_words: Vec<u32> = Vec.with_capacity(if ramps.is_empty() { 1u64 } else { ramps.len() })
+    if ramps.is_empty() {
+        ramps_words.push(0u32)
+    } else {
+        let ri = 0u64
+        while ri < ramps.len() {
+            ramps_words.push(std.f32.to_bits(ramps[ri]))
+            ri += 1u64
+        }
+    }
+    let spill_slots = if num_regs > 32u32 { num_regs - 32u32 } else { 0u32 }
+    let spill_words_len = if spill_slots > 0u32 { spill_slots.to_u64() * n * 3u64 } else { 1u64 }
+    let field_list = graphics.dispatch.List {}
+    field_list.declare(move field_sig)
+    let f_pos = field_list.push_resource("gnt_f_pos", n * 16u64, .Input)
+    let f_norm = field_list.push_resource("gnt_f_norm", n * 16u64, .Input)
+    let f_ramps = field_list.push_resource("gnt_f_ramps", ramps_words.len() * 4u64, .Input)
+    let f_code = field_list.push_resource("gnt_f_code", code.len() * 4u64, .Input)
+    let f_out = field_list.push_resource("gnt_f_out", n * 16u64, .Output)
+    let f_spill = field_list.push_resource("gnt_f_spill", spill_words_len * 4u64, .Scratch)
+    r.write("gnt_f_pos", pos_words.view_of())
+    r.write("gnt_f_norm", norm_words.view_of())
+    r.write("gnt_f_ramps", ramps_words.view_of())
+    r.write("gnt_f_code", code.view_of())
+    let field_bindings: Vec<graphics.dispatch.Binding> = [
+        graphics.dispatch.Binding.read(0u32, 1u32, f_pos),
+        graphics.dispatch.Binding.read(0u32, 2u32, f_norm),
+        graphics.dispatch.Binding.read(0u32, 3u32, f_ramps),
+        graphics.dispatch.Binding.read(0u32, 8u32, f_code),
+        graphics.dispatch.Binding.read_write(3u32, 16u32, f_out),
+        graphics.dispatch.Binding.read_write(3u32, 17u32, f_spill),
+    ]
+    let instr_count = (code.len() / 8u64).to_u32()
+    let n_u32 = n.to_u32()
+    let field_params: Vec<u32> = [
+        n_u32, 2u32, instr_count, pos_reg, off_reg, sel_reg, 0u32, n_u32,
+    ]
+    field_list.compute(graphics.dispatch.Dispatch {
+        kernel: "gnt_field"
+        extent: .Groups { x: 2u32, y: 2u32, z: 1u32 }
+        bindings: move field_bindings
+        params: .Some(graphics.dispatch.Params.Inline { words: move field_params })
+    })
+    gnt_cpu_run(mut r, field_list)?
+    let field_out = gnt_cpu_read(r, "gnt_f_out")?
+    assert field_out.len() == n * 4u64
+    let vi = 0u64
+    while vi < n {
+        let pv = unpack_vec4([field_out[vi * 4u64], field_out[vi * 4u64 + 1u64], field_out[vi * 4u64 + 2u64], field_out[vi * 4u64 + 3u64]])
+        let p = pos_vals[vi]
+        gnt_close(pv.x, p.x + 41.0f32, 1.0e-4f32)
+        gnt_close(pv.y, p.y + 41.0f32, 1.0e-4f32)
+        gnt_close(pv.z, p.z + 41.0f32, 1.0e-4f32)
+        gnt_close(pv.w, 1.0f32, 1.0e-4f32)
+        vi += 1u64
+    }
+
+    // ArrayBounds with row_groups = 2 and gy = 3 (six workgroups, one barrier).
+    let bounds_pos: Vec<Vec4> = Vec.with_capacity(n)
+    let min_x = 1.0e30f32
+    let max_x = -1.0e30f32
+    let min_y = 1.0e30f32
+    let max_y = -1.0e30f32
+    let min_z = 1.0e30f32
+    let max_z = -1.0e30f32
+    let bi = 0u64
+    while bi < n {
+        let x = bi.to_f32() - 50.0f32
+        let y = (bi % 7u64).to_f32() * 2.0f32 - 6.0f32
+        let z = -(bi.to_f32()) * 0.25f32
+        bounds_pos.push(Vec4.new(x, y, z, 1.0f32))
+        min_x = std.f32.min(min_x, x)
+        max_x = std.f32.max(max_x, x)
+        min_y = std.f32.min(min_y, y)
+        max_y = std.f32.max(max_y, y)
+        min_z = std.f32.min(min_z, z)
+        max_z = std.f32.max(max_z, z)
+        bi += 1u64
+    }
+    let bounds_words = gnt_pack_vec4_words(bounds_pos.view_of())
+    let bounds_list = graphics.dispatch.List {}
+    bounds_list.declare(move bounds_sig)
+    let b_pos = bounds_list.push_resource("gnt_b_pos", n * 16u64, .Input)
+    let b_out = bounds_list.push_resource("gnt_b_out", 32u64, .Output)
+    r.write("gnt_b_pos", bounds_words.view_of())
+    let bounds_bindings: Vec<graphics.dispatch.Binding> = [
+        graphics.dispatch.Binding.read(0u32, 1u32, b_pos),
+        graphics.dispatch.Binding.read_write(3u32, 16u32, b_out),
+    ]
+    let bounds_params: Vec<u32> = [n_u32, 2u32, 0u32, 0u32]
+    bounds_list.compute(graphics.dispatch.Dispatch {
+        kernel: "gnt_bounds"
+        extent: .Groups { x: 2u32, y: 3u32, z: 1u32 }
+        bindings: move bounds_bindings
+        params: .Some(graphics.dispatch.Params.Inline { words: move bounds_params })
+    })
+    gnt_cpu_run(mut r, bounds_list)?
+    let bounds_got = gnt_cpu_read(r, "gnt_b_out")?
+    assert bounds_got.len() == 8u64
+    let got_min = unpack_vec4([bounds_got[0u64], bounds_got[1u64], bounds_got[2u64], bounds_got[3u64]])
+    let got_max = unpack_vec4([bounds_got[4u64], bounds_got[5u64], bounds_got[6u64], bounds_got[7u64]])
+    gnt_close(got_min.x, min_x, 1.0e-4f32)
+    gnt_close(got_min.y, min_y, 1.0e-4f32)
+    gnt_close(got_min.z, min_z, 1.0e-4f32)
+    gnt_close(got_min.w, 1.0f32, 1.0e-4f32)
+    gnt_close(got_max.x, max_x, 1.0e-4f32)
+    gnt_close(got_max.y, max_y, 1.0e-4f32)
+    gnt_close(got_max.z, max_z, 1.0e-4f32)
+    gnt_close(got_max.w, 1.0f32, 1.0e-4f32)
+}
+
+// ---------------------------------------------------------------------------
+// AnimatedRig and DeformProgram tests
+// ---------------------------------------------------------------------------
+
+priv fn gnt_palette_body() -> Vec<Mat4> {
+    let p: Vec<Mat4> = [
+        Mat4.from_translation(Vec3.X),
+        Mat4.from_translation(Vec3.Y),
+    ]
+    move p
+}
+
+priv fn gnt_palette_cap() -> Vec<Mat4> {
+    let t = Mat4.from_translation(Vec3.new(2.0f32, 1.0f32, 0.0f32)).mul(Mat4.from_rotation_y(0.4f32))
+    let p: Vec<Mat4> = [t, Mat4.IDENTITY]
+    move p
+}
+
+priv fn gnt_skin_frame_body() -> SkinFrame {
+    let coeffs: Vec<f32> = []
+    SkinFrame {
+        to_armature: Mat4.IDENTITY
+        to_mesh: Mat4.IDENTITY
+        palette: gnt_palette_body()
+        coefficients: move coeffs
+    }
+}
+
+priv fn gnt_skin_frame_cap() -> SkinFrame {
+    let coeffs: Vec<f32> = [0.5f32]
+    SkinFrame {
+        to_armature: Mat4.IDENTITY
+        to_mesh: Mat4.IDENTITY
+        palette: gnt_palette_cap()
+        coefficients: move coeffs
+    }
+}
+
+priv fn gnt_animated_rig_check(mut e: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let palette_rest: Vec<Mat4> = [Mat4.IDENTITY, Mat4.IDENTITY]
+    let quad_basis: Vec<Vec3> = [
+        Vec3.new(-1.0f32, -1.0f32, 0.0f32),
+        Vec3.new(1.0f32, -1.0f32, 0.0f32),
+        Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        Vec3.new(-1.0f32, 1.0f32, 0.0f32),
+    ]
+    let quad_indices: Vec<u32> = [0u32, 1u32, 2u32, 3u32]
+    let quad_offsets: Vec<u32> = [0u32, 4u32]
+    let empty_deltas: Vec<Vec<Vec3>> = []
+    let body_weights = gnt_weights_repeat(4u64, 0u32, 0.6f32, 1u32, 0.4f32)
+    let tri_basis: Vec<Vec3> = [Vec3.ZERO, Vec3.X, Vec3.Y]
+    let tri_indices: Vec<u32> = [0u32, 1u32, 2u32]
+    let tri_offsets: Vec<u32> = [0u32, 3u32]
+    let tri_delta: Vec<Vec3> = Vec.filled<Vec3>(3u64, Vec3.Z)
+    let tri_deltas: Vec<Vec<Vec3>> = []
+    tri_deltas.push(move tri_delta)
+    let cap_weights = gnt_weights_single(3u64, 0u32, 1.0f32)
+    let mask_weights: Vec<f32> = [0.0f32, 0.25f32, 0.75f32]
+    let cap_mask = ArmatureMask { weights: move mask_weights, invert: false }
+    let skins: Vec<RigSkin> = Vec.with_capacity(2u64)
+    skins.push(RigSkin {
+        name: "body"
+        basis: move quad_basis
+        deltas: move empty_deltas
+        indices: move quad_indices
+        face_offsets: move quad_offsets
+        weights: move body_weights
+        dual_quaternion: false
+        mask: .None
+    })
+    skins.push(RigSkin {
+        name: "cap"
+        basis: move tri_basis
+        deltas: move tri_deltas
+        indices: move tri_indices
+        face_offsets: move tri_offsets
+        weights: move cap_weights
+        dual_quaternion: true
+        mask: .Some(move cap_mask)
+    })
+    let spec = RigSpec { palette_rest: move palette_rest, skins: move skins }
+    let rig = AnimatedRig.prepare(mut e, move spec)?
+    assert rig.skin_count() == 2u64
+    let got_spec = rig.spec()
+    assert got_spec.palette_rest.len() == 2u64
+    assert got_spec.skins.len() == 2u64
+    assert got_spec.skins[0u64].name == "body"
+    assert got_spec.skins[1u64].name == "cap"
+
+    let frame_skins: Vec<SkinFrame> = Vec.with_capacity(2u64)
+    frame_skins.push(gnt_skin_frame_body())
+    frame_skins.push(gnt_skin_frame_cap())
+    let frame = RigFrame {
+        world: Mat4.IDENTITY
+        bones: Vec.new<Mat4>()
+        skins: move frame_skins
+    }
+    let meshes = rig.deform(mut e, frame)?
+    assert meshes.len() == 2u64
+    let out0 = meshes[0u64].clone()
+    out0.validate()?
+    let p0 = gnt_read_vec4(mut e, out0.positions)?
+    let basis: Vec<Vec3> = [
+        Vec3.new(-1.0f32, -1.0f32, 0.0f32),
+        Vec3.new(1.0f32, -1.0f32, 0.0f32),
+        Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        Vec3.new(-1.0f32, 1.0f32, 0.0f32),
+    ]
+    let i = 0u64
+    while i < 4u64 {
+        let want = basis[i].add(Vec3.new(0.6f32, 0.4f32, 0.0f32))
+        let got = p0[i].truncate()
+        assert got.distance(want) < 1.0e-5f32
+        i += 1u64
+    }
+    let out1 = meshes[1u64].clone()
+    out1.validate()?
+    let p1 = gnt_read_vec4(mut e, out1.positions)?
+    let tri: Vec<Vec3> = [Vec3.ZERO, Vec3.X, Vec3.Y]
+    let cap_mask: Vec<f32> = [0.0f32, 0.25f32, 0.75f32]
+    let transform = Mat4.from_translation(Vec3.new(2.0f32, 1.0f32, 0.0f32)).mul(Mat4.from_rotation_y(0.4f32))
+    let j = 0u64
+    while j < 3u64 {
+        let shaped = tri[j].add(Vec3.new(0.0f32, 0.0f32, 0.5f32))
+        let moved = transform.transform_point3(shaped)
+        let expected = shaped.add(moved.sub(shaped).scale(cap_mask[j]))
+        let got = p1[j].truncate()
+        assert got.distance(expected) < 1.0e-5f32
+        j += 1u64
+    }
+
+    let short_skins: Vec<SkinFrame> = []
+    let short_frame = RigFrame {
+        world: Mat4.IDENTITY
+        bones: Vec.new<Mat4>()
+        skins: move short_skins
+    }
+    let failed_short = try {
+        let _ = rig.deform(mut e, short_frame)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert failed_short
+    let long_skins: Vec<SkinFrame> = Vec.with_capacity(3u64)
+    long_skins.push(gnt_skin_frame_body())
+    long_skins.push(gnt_skin_frame_cap())
+    long_skins.push(gnt_skin_frame_body())
+    let long_frame = RigFrame {
+        world: Mat4.IDENTITY
+        bones: Vec.new<Mat4>()
+        skins: move long_skins
+    }
+    let failed_long = try {
+        let _ = rig.deform(mut e, long_frame)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert failed_long
+}
+
+priv fn gnt_deform_case(mut e: Engine, case: u32) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    if case <= 3u32 {
+        let mesh = gnt_fixture_mesh(mut e)?
+        let deltas = gnt_fixture_deltas()
+        let dual = case >= 2u32
+        let arm = Armature {
+            bones: Vec.filled<Mat4>(2u64, Mat4.IDENTITY)
+            weights: gnt_fixture_weights()
+            dual_quaternion: dual
+        }
+        let program = arm.prepare_deform(mut e, mesh, deltas.view_of())?
+        let bones_a: Vec<Mat4> = [
+            Mat4.from_translation(Vec3.new(0.3f32, -0.2f32, 0.5f32)).mul(Mat4.from_rotation_y(0.6f32)),
+            Mat4.from_translation(Vec3.new(-0.4f32, 0.1f32, -0.3f32)).mul(Mat4.from_rotation_x(-0.5f32)),
+        ]
+        let bones_b: Vec<Mat4> = [
+            Mat4.from_rotation_z(0.4f32).mul(Mat4.from_translation(Vec3.new(0.1f32, 0.2f32, 0.0f32))),
+            Mat4.from_translation(Vec3.new(0.2f32, 0.0f32, 0.3f32)).mul(Mat4.from_rotation_y(0.8f32)),
+        ]
+        let coeff_a: Vec<f32> = [1.0f32, 0.35f32, -0.5f32]
+        let coeff_b: Vec<f32> = [-0.25f32, 1.2f32, 0.75f32]
+        let use_a = case == 0u32 || case == 2u32
+        if use_a {
+            return program.run(mut e, bones_a.view_of(), coeff_a.view_of())?
+        }
+        return program.run(mut e, bones_b.view_of(), coeff_b.view_of())?
+    }
+    if case == 4u32 {
+        let mesh = gnt_quad_mesh(mut e)?
+        let delta: Vec<Vec3> = Vec.filled<Vec3>(4u64, Vec3.ZERO)
+        delta[2u64] = Vec3.Z
+        let deltas: Vec<Vec<Vec3>> = []
+        deltas.push(move delta)
+        let weights: Vec<Vec<(u32, f32)>> = Vec.with_capacity(4u64)
+        let empty_inf: Vec<(u32, f32)> = []
+        let i = 0u64
+        while i < 4u64 {
+            weights.push(empty_inf.clone())
+            i += 1u64
+        }
+        let arm = Armature {
+            bones: Vec.new<Mat4>()
+            weights: move weights
+            dual_quaternion: false
+        }
+        let program = arm.prepare_deform(mut e, mesh, deltas.view_of())?
+        let bones: Vec<Mat4> = []
+        let coeffs: Vec<f32> = [1.0f32]
+        return program.run(mut e, bones.view_of(), coeffs.view_of())?
+    }
+    if case >= 5u32 && case <= 8u32 {
+        let mesh = gnt_quad_mesh(mut e)?
+        let delta: Vec<Vec3> = Vec.filled<Vec3>(4u64, Vec3.Z)
+        let deltas: Vec<Vec<Vec3>> = []
+        deltas.push(move delta)
+        let transform = Mat4.from_translation(Vec3.new(2.0f32, 1.0f32, 0.0f32)).mul(Mat4.from_rotation_y(0.4f32))
+        let dual = case == 7u32 || case == 8u32
+        let invert = case == 6u32 || case == 8u32
+        let mask_weights: Vec<f32> = [0.0f32, 0.25f32, 0.75f32, 1.0f32]
+        let arm = Armature {
+            bones: Vec.filled<Mat4>(1u64, Mat4.IDENTITY)
+            weights: gnt_weights_single(4u64, 0u32, 1.0f32)
+            dual_quaternion: dual
+        }
+        let mask = ArmatureMask { weights: move mask_weights, invert: invert }
+        let mask_opt: Option<ArmatureMask> = .Some(move mask)
+        let program = arm.prepare_deform_masked(mut e, mesh, deltas.view_of(), mask_opt)?
+        let bones: Vec<Mat4> = [transform]
+        let coeffs: Vec<f32> = [0.75f32]
+        return program.run(mut e, bones.view_of(), coeffs.view_of())?
+    }
+    if case == 9u32 {
+        let positions: Vec<Vec3> = [Vec3.X]
+        let topo = Topology.empty()
+        let uvs: Vec<Vec2> = []
+        let mesh = Mesh.new(mut e, positions.view_of(), move topo, uvs.view_of())?
+        let arm = Armature {
+            bones: Vec.filled<Mat4>(1u64, Mat4.IDENTITY)
+            weights: gnt_weights_single(1u64, 0u32, 1.0f32)
+            dual_quaternion: true
+        }
+        let no_deltas: Vec<Vec<Vec3>> = []
+        let program = arm.prepare_deform(mut e, mesh, no_deltas.view_of())?
+        let rest: Vec<Mat4> = [Mat4.IDENTITY]
+        program.bind_rest(rest.view_of())
+        let bones: Vec<Mat4> = [Mat4.from_scale(Vec3.splat(2.0f32))]
+        let coeffs: Vec<f32> = []
+        return program.run(mut e, bones.view_of(), coeffs.view_of())?
+    }
+    if case == 10u32 {
+        let positions: Vec<Vec3> = [Vec3.X]
+        let topo = Topology.empty()
+        let uvs: Vec<Vec2> = []
+        let mesh = Mesh.new(mut e, positions.view_of(), move topo, uvs.view_of())?
+        let arm = Armature {
+            bones: Vec.filled<Mat4>(1u64, Mat4.IDENTITY)
+            weights: gnt_weights_single(1u64, 0u32, 1.0f32)
+            dual_quaternion: true
+        }
+        let no_deltas: Vec<Vec<Vec3>> = []
+        let program = arm.prepare_deform(mut e, mesh, no_deltas.view_of())?
+        let rest: Vec<Mat4> = [Mat4.IDENTITY]
+        program.bind_rest(rest.view_of())
+        let pre = Mat4.from_scale(Vec3.new(2.0f32, 1.0f32, 1.0f32))
+        let post = pre.inverse()
+        let bones: Vec<Mat4> = [Mat4.from_rotation_z(std.f32.HALF_PI)]
+        let coeffs: Vec<f32> = []
+        return program.run_in_space(mut e, bones.view_of(), coeffs.view_of(), pre, post)?
+    }
+    if case == 11u32 {
+        let positions: Vec<Vec3> = [Vec3.X]
+        let topo = Topology.empty()
+        let uvs: Vec<Vec2> = []
+        let mesh = Mesh.new(mut e, positions.view_of(), move topo, uvs.view_of())?
+        let weights: Vec<Vec<(u32, f32)>> = Vec.with_capacity(1u64)
+        let w: Vec<(u32, f32)> = [(0u32, 0.01f32), (1u32, 0.495f32), (2u32, 0.495f32)]
+        weights.push(move w)
+        let arm = Armature {
+            bones: Vec.filled<Mat4>(3u64, Mat4.IDENTITY)
+            weights: move weights
+            dual_quaternion: true
+        }
+        let no_deltas: Vec<Vec<Vec3>> = []
+        let program = arm.prepare_deform(mut e, mesh, no_deltas.view_of())?
+        let angle = 100.0f32 * std.f32.PI / 180.0f32
+        let bones: Vec<Mat4> = [
+            Mat4.from_rotation_z(angle),
+            Mat4.IDENTITY,
+            Mat4.from_rotation_z(-angle),
+        ]
+        let coeffs: Vec<f32> = []
+        return program.run(mut e, bones.view_of(), coeffs.view_of())?
+    }
+    fail err("unknown deform case")
+}
+
+priv fn gnt_deform_verify(mut e: Engine, case: u32, mesh: Mesh) needs { graphics.gpu.Gpu } fails { Error } {
+    mesh.validate()?
+    let positions = gnt_read_vec4(mut e, mesh.positions)?
+    if case <= 3u32 {
+        assert positions.len() == 5u64
+        let i = 0u64
+        while i < positions.len() {
+            assert positions[i].is_finite()
+            i += 1u64
+        }
+        let use_a = case == 0u32 || case == 2u32
+        let shaped_z = if use_a { 0.1f32 } else { -0.025f32 }
+        let shaped = Vec3.new(-1.0f32, -1.0f32, shaped_z)
+        let bone = if use_a {
+            Mat4.from_translation(Vec3.new(0.3f32, -0.2f32, 0.5f32)).mul(Mat4.from_rotation_y(0.6f32))
+        } else {
+            Mat4.from_rotation_z(0.4f32).mul(Mat4.from_translation(Vec3.new(0.1f32, 0.2f32, 0.0f32)))
+        }
+        let want = bone.transform_point3(shaped)
+        assert positions[0u64].truncate().distance(want) < 1.0e-4f32
+        return ()
+    }
+    if case == 4u32 {
+        assert positions.len() == 4u64
+        assert positions[2u64].truncate().distance(Vec3.new(1.0f32, 1.0f32, 1.0f32)) < 1.0e-5f32
+        let normals = gnt_read_vec4(mut e, mesh.normals)?
+        assert normals[0u64].z < 0.99f32
+        return ()
+    }
+    if case >= 5u32 && case <= 8u32 {
+        assert positions.len() == 4u64
+        let basis: Vec<Vec3> = [
+            Vec3.new(-1.0f32, -1.0f32, 0.0f32),
+            Vec3.new(1.0f32, -1.0f32, 0.0f32),
+            Vec3.new(1.0f32, 1.0f32, 0.0f32),
+            Vec3.new(-1.0f32, 1.0f32, 0.0f32),
+        ]
+        let mask_weights: Vec<f32> = [0.0f32, 0.25f32, 0.75f32, 1.0f32]
+        let invert = case == 6u32 || case == 8u32
+        let transform = Mat4.from_translation(Vec3.new(2.0f32, 1.0f32, 0.0f32)).mul(Mat4.from_rotation_y(0.4f32))
+        let i = 0u64
+        while i < 4u64 {
+            let shaped = basis[i].add(Vec3.new(0.0f32, 0.0f32, 0.75f32))
+            let moved = transform.transform_point3(shaped)
+            let influence = if invert { 1.0f32 - mask_weights[i] } else { mask_weights[i] }
+            let expected = shaped.add(moved.sub(shaped).scale(influence))
+            assert positions[i].truncate().distance(expected) < 1.0e-5f32
+            i += 1u64
+        }
+        return ()
+    }
+    if case == 9u32 {
+        assert positions[0u64].truncate().distance(Vec3.new(2.0f32, 0.0f32, 0.0f32)) < 1.0e-4f32
+        return ()
+    }
+    if case == 10u32 {
+        assert positions[0u64].truncate().distance(Vec3.new(0.0f32, 2.0f32, 0.0f32)) < 1.0e-5f32
+        return ()
+    }
+    if case == 11u32 {
+        let angle = 100.0f32 * std.f32.PI / 180.0f32
+        let half = angle * 0.5f32
+        let s = std.f32.sin(half)
+        let c = std.f32.cos(half)
+        let twisted = 2.0f32 * std.f32.atan2(-0.485f32 * s, 0.505f32 * c + 0.495f32)
+        let expected = Mat4.from_rotation_z(twisted).transform_point3(Vec3.X)
+        assert positions[0u64].truncate().distance(expected) < 1.0e-5f32
+        return ()
+    }
+    fail err("unknown deform verify case")
+}
+
+priv fn gnt_deform_reuse_positions(mut e: Engine) -> (Vec<Vec4>, Vec<Vec4>) needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = gnt_fixture_mesh(mut e)?
+    let deltas = gnt_fixture_deltas()
+    let arm = Armature {
+        bones: Vec.filled<Mat4>(2u64, Mat4.IDENTITY)
+        weights: gnt_fixture_weights()
+        dual_quaternion: false
+    }
+    let program = arm.prepare_deform(mut e, mesh, deltas.view_of())?
+    let bones_a: Vec<Mat4> = [
+        Mat4.from_translation(Vec3.new(0.3f32, -0.2f32, 0.5f32)).mul(Mat4.from_rotation_y(0.6f32)),
+        Mat4.from_translation(Vec3.new(-0.4f32, 0.1f32, -0.3f32)).mul(Mat4.from_rotation_x(-0.5f32)),
+    ]
+    let bones_b: Vec<Mat4> = [
+        Mat4.from_rotation_z(0.4f32).mul(Mat4.from_translation(Vec3.new(0.1f32, 0.2f32, 0.0f32))),
+        Mat4.from_translation(Vec3.new(0.2f32, 0.0f32, 0.3f32)).mul(Mat4.from_rotation_y(0.8f32)),
+    ]
+    let coeff_a: Vec<f32> = [1.0f32, 0.35f32, -0.5f32]
+    let coeff_b: Vec<f32> = [-0.25f32, 1.2f32, 0.75f32]
+    let out_a = program.run(mut e, bones_a.view_of(), coeff_a.view_of())?
+    let pa = gnt_read_vec4(mut e, out_a.positions)?
+    let out_b = program.run(mut e, bones_b.view_of(), coeff_b.view_of())?
+    let pb = gnt_read_vec4(mut e, out_b.positions)?
+    (move pa, move pb)
+}
+
+priv fn gnt_deform_rejects(mut e: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let mesh = gnt_quad_mesh(mut e)?
+    let bones: Vec<Mat4> = [Mat4.IDENTITY]
+    let arm = Armature {
+        bones: move bones
+        weights: gnt_weights_single(4u64, 0u32, 1.0f32)
+        dual_quaternion: false
+    }
+    let short_delta: Vec<Vec3> = Vec.filled<Vec3>(3u64, Vec3.ZERO)
+    let bad_lens: Vec<Vec<Vec3>> = []
+    bad_lens.push(move short_delta)
+    let f1 = try {
+        let _ = arm.prepare_deform(mut e, mesh, bad_lens.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert f1
+    let bad_delta: Vec<Vec3> = Vec.filled<Vec3>(4u64, Vec3.ZERO)
+    bad_delta[1u64] = Vec3.new(std.f32.NAN, 0.0f32, 0.0f32)
+    let bad_deltas: Vec<Vec<Vec3>> = []
+    bad_deltas.push(move bad_delta)
+    let f2 = try {
+        let _ = arm.prepare_deform(mut e, mesh, bad_deltas.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert f2
+    let no_deltas: Vec<Vec<Vec3>> = []
+    let program = arm.prepare_deform(mut e, mesh, no_deltas.view_of())?
+    let two_bones: Vec<Mat4> = [Mat4.IDENTITY, Mat4.IDENTITY]
+    let one_bone: Vec<Mat4> = [Mat4.IDENTITY]
+    let no_bones: Vec<Mat4> = []
+    let no_coeffs: Vec<f32> = []
+    let one_coeff: Vec<f32> = [1.0f32]
+    let f3 = try {
+        let _ = program.run(mut e, two_bones.view_of(), no_coeffs.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert f3
+    let f4 = try {
+        let _ = program.run(mut e, no_bones.view_of(), no_coeffs.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert f4
+    let f5 = try {
+        let _ = program.run(mut e, one_bone.view_of(), one_coeff.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert f5
+    let _ = program.run(mut e, one_bone.view_of(), no_coeffs.view_of())?
+    let key_delta: Vec<Vec3> = Vec.filled<Vec3>(4u64, Vec3.ZERO)
+    let keys: Vec<Vec<Vec3>> = []
+    keys.push(move key_delta)
+    let key_program = arm.prepare_deform(mut e, mesh, keys.view_of())?
+    let nan_coeff: Vec<f32> = [std.f32.NAN]
+    let f6 = try {
+        let _ = key_program.run(mut e, one_bone.view_of(), nan_coeff.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert f6
+    let bad_bone = Mat4.from_translation(Vec3.new(std.f32.INFINITY, 0.0f32, 0.0f32))
+    let bad_bones: Vec<Mat4> = [bad_bone]
+    let zero_coeff: Vec<f32> = [0.0f32]
+    let f7 = try {
+        let _ = key_program.run(mut e, bad_bones.view_of(), zero_coeff.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert f7
+    let short_mask_weights: Vec<f32> = [0.0f32]
+    let short_am = ArmatureMask { weights: move short_mask_weights, invert: false }
+    let short_mask: Option<ArmatureMask> = .Some(move short_am)
+    let f8 = try {
+        let _ = arm.prepare_deform_masked(mut e, mesh, no_deltas.view_of(), short_mask)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert f8
+    let nan_mask_weights: Vec<f32> = Vec.filled<f32>(4u64, 0.0f32)
+    nan_mask_weights[0u64] = std.f32.NAN
+    let nan_am = ArmatureMask { weights: move nan_mask_weights, invert: true }
+    let nan_mask: Option<ArmatureMask> = .Some(move nan_am)
+    let f9 = try {
+        let _ = arm.prepare_deform_masked(mut e, mesh, no_deltas.view_of(), nan_mask)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert f9
+}
+
+// ---------------------------------------------------------------------------
+// GPU parity and 2D dispatch helpers
+// ---------------------------------------------------------------------------
+
+priv fn gnt_make_modifiers() -> Vec<Modifier> {
+    let bones: Vec<Mat4> = [
+        Mat4.from_translation(Vec3.new(0.0f32, 1.0f32, 2.0f32)),
+        Mat4.from_rotation_x(0.73f32),
+    ]
+    let modifiers: Vec<Modifier> = []
+    modifiers.push(Modifier.Armature(Armature {
+        bones: bones.clone()
+        weights: gnt_weights_repeat(8u64, 0u32, 0.4f32, 1u32, 0.6f32)
+        dual_quaternion: true
+    }))
+    modifiers.push(Modifier.Armature(Armature {
+        bones: move bones
+        weights: gnt_weights_repeat(8u64, 0u32, 0.2f32, 1u32, 0.8f32)
+        dual_quaternion: false
+    }))
+    modifiers.push(Modifier.Array(Array {
+        count: 4u32
+        constant: Vec3.Y
+        relative: Vec3.X
+        object: Mat4.from_rotation_z(0.15f32)
+        merge: .None
+    }))
+    modifiers.push(Modifier.Solidify(Solidify { thickness: 0.1f32, offset: 0.2f32, rim: true }))
+    modifiers.push(Modifier.Mirror(Mirror { axes: [true, true, true], bisect: false, merge: .None }))
+    modifiers.push(Modifier.Subsurf(Subsurf { levels: 3u32, simple: false }))
+    move modifiers
+}
+
+priv fn gnt_make_det_ops() -> Vec<Modifier> {
+    let ops: Vec<Modifier> = []
+    ops.push(Modifier.Array(Array {
+        count: 8u32
+        constant: Vec3.X.scale(0.25f32)
+        relative: Vec3.ZERO
+        object: Mat4.IDENTITY
+        merge: .Some(0.75f32)
+    }))
+    ops.push(Modifier.Mirror(Mirror { axes: [true, true, false], bisect: true, merge: .Some(0.5f32) }))
+    ops.push(Modifier.Solidify(Solidify { thickness: 0.1f32, offset: 0.2f32, rim: true }))
+    ops.push(Modifier.Subsurf(Subsurf { levels: 2u32, simple: false }))
+    ops.push(Modifier.Bevel(Bevel.edges(0.05f32, 2u32)))
+    move ops
+}
+
+priv fn gnt_gpu_graph_parity(mut gpu: Engine, mut cpu: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu_mesh = gnt_scatter_eval(mut cpu)?
+    let gpu_mesh = gnt_scatter_eval(mut gpu)?
+    gnt_parity(mut gpu, cpu_mesh, gpu_mesh, 1.0e-4f32)?
+    gnt_graph_compile_links(mut cpu)?
+    gnt_graph_compile_links(mut gpu)?
+    let auto = Engine.auto()
+    defer { gnt_dispose(move auto) }
+    assert auto.is_gpu()
+    gnt_graph_host_planning(mut auto)?
+    gnt_height_displace(mut cpu)?
+    gnt_height_displace(mut gpu)?
+    gnt_constant_field_safe_math(mut cpu)?
+    gnt_constant_field_safe_math(mut gpu)?
+}
+
+priv fn gnt_gpu_modifier_parity(mut gpu: Engine, mut cpu: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let shapes: Vec<MeshPrimitive> = [
+        MeshPrimitive.Cylinder { vertices: 9u32, radius: 1.0f32, depth: 1.0f32 },
+        MeshPrimitive.Cone { vertices: 9u32, radius_bottom: 1.0f32, radius_top: 0.0f32, depth: 2.0f32 },
+        MeshPrimitive.Torus { major_segments: 10u32, minor_segments: 7u32, major_radius: 1.0f32, minor_radius: 0.25f32 },
+        MeshPrimitive.IcoSphere { subdivisions: 3u32, radius: 1.0f32 },
+        MeshPrimitive.UVSphere { segments: 9u32, rings: 7u32, radius: 1.0f32 },
+    ]
+    let si = 0u64
+    while si < shapes.len() {
+        let shape = shapes[si]
+        let a = shape.build(mut cpu)?
+        let b = shape.build(mut gpu)?
+        gnt_closed(a)?
+        gnt_closed(b)?
+        gnt_parity(mut gpu, a, b, 1.0e-4f32)?
+        si += 1u64
+    }
+    let cube_cpu = MeshPrimitive.Cube { size: Vec3.splat(2.0f32) }.build(mut cpu)?
+    let cube_gpu = MeshPrimitive.Cube { size: Vec3.splat(2.0f32) }.build(mut gpu)?
+    let modes: Vec<BevelMode> = [BevelMode.Edges, BevelMode.Vertices]
+    let segments: Vec<u32> = [1u32, 3u32, 5u32]
+    let mi = 0u64
+    while mi < modes.len() {
+        let se = 0u64
+        while se < segments.len() {
+            let bevel = Bevel { width: 0.1f32, mode: modes[mi], segments: segments[se] }
+            let a = bevel.apply(mut cpu, cube_cpu)?
+            let b = bevel.apply(mut gpu, cube_gpu)?
+            gnt_closed(a)?
+            gnt_closed(b)?
+            gnt_parity(mut gpu, a, b, 1.0e-4f32)?
+            se += 1u64
+        }
+        mi += 1u64
+    }
+    let mods_cpu = gnt_make_modifiers()
+    let mods_gpu = gnt_make_modifiers()
+    let mc = mods_cpu.view_of()
+    let mg = mods_gpu.view_of()
+    let k = 0u64
+    while k < mc.len() {
+        let a = mc[k].apply(mut cpu, cube_cpu)?
+        let b = mg[k].apply(mut gpu, cube_gpu)?
+        gnt_closed(a)?
+        gnt_closed(b)?
+        gnt_parity(mut gpu, a, b, 1.0e-4f32)?
+        k += 1u64
+    }
+    let parts_cpu: Vec<Mesh> = Vec.with_capacity(2u64)
+    parts_cpu.push(cube_cpu.clone())
+    parts_cpu.push(move cube_cpu)
+    let parts_gpu: Vec<Mesh> = Vec.with_capacity(2u64)
+    parts_gpu.push(cube_gpu.clone())
+    parts_gpu.push(move cube_gpu)
+    let joined_cpu = join(mut cpu, parts_cpu.view_of())?
+    let joined_gpu = join(mut gpu, parts_gpu.view_of())?
+    let weld_cpu = merge_by_distance(mut cpu, joined_cpu, 0.001f32)?
+    let weld_gpu = merge_by_distance(mut gpu, joined_gpu, 0.001f32)?
+    assert weld_gpu.vertex_count() == 8u64
+    gnt_parity(mut gpu, weld_cpu, weld_gpu, 1.0e-4f32)?
+
+    // Fused fields parity.
+    let grid_cpu = MeshPrimitive.Grid { vertices: [17u32, 13u32], size: Vec2.splat(2.0f32) }.build(mut cpu)?
+    let grid_gpu = MeshPrimitive.Grid { vertices: [17u32, 13u32], size: Vec2.splat(2.0f32) }.build(mut gpu)?
+    let stops: Vec<(f32, Vec3)> = [
+        (0.0f32, Vec3.ZERO),
+        (0.5f32, Vec3.Z.scale(0.1f32)),
+        (1.0f32, Vec3.X.scale(0.2f32)),
+    ]
+    let expr1 = FieldExpr.ColorRamp {
+        fac: Box.new(FieldExpr.MapRange {
+            value: Box.new(FieldExpr.Noise3D {
+                position: Box.new(FieldExpr.Position)
+                detail: 3u32
+                roughness: 0.55f32
+            })
+            from_min: Box.new(FieldExpr.Float(0.0f32))
+            from_max: Box.new(FieldExpr.Float(1.0f32))
+            to_min: Box.new(FieldExpr.Float(0.1f32))
+            to_max: Box.new(FieldExpr.Float(0.9f32))
+            clamp: true
+        })
+        stops: move stops
+    }
+    let selection = FieldExpr.Compare {
+        a: Box.new(FieldExpr.Index)
+        b: Box.new(FieldExpr.Float(15.0f32))
+        op: CompareOp.Gt
+    }
+    let fc = set_position(mut cpu, grid_cpu, FieldExpr.Position, expr1, selection)?
+    let fg = set_position(mut gpu, grid_gpu, FieldExpr.Position, expr1, selection)?
+    gnt_parity(mut gpu, fc, fg, 1.0e-4f32)?
+    let expr2 = FieldExpr.Multiply(
+        Box.new(FieldExpr.Voronoi3D { position: Box.new(FieldExpr.Position) }),
+        Box.new(FieldExpr.Vector(Vec3.Z.scale(0.1f32)))
+    )
+    let vc = set_position(mut cpu, grid_cpu, FieldExpr.Position, expr2, selection)?
+    let vg = set_position(mut gpu, grid_gpu, FieldExpr.Position, expr2, selection)?
+    gnt_parity(mut gpu, vc, vg, 1.0e-4f32)?
+
+    // Poisson scatter parity.
+    let pgrid_cpu = MeshPrimitive.Grid { vertices: [5u32, 5u32], size: Vec2.splat(2.0f32) }.build(mut cpu)?
+    let pgrid_gpu = MeshPrimitive.Grid { vertices: [5u32, 5u32], size: Vec2.splat(2.0f32) }.build(mut gpu)?
+    let distances: Vec<f32> = [0.17f32, 4.0f32]
+    let di = 0u64
+    while di < distances.len() {
+        let op = DistributePoints { count: 200u32, seed: 18u32, min_distance: distances[di] }
+        let a = op.apply(mut cpu, pgrid_cpu)?
+        let b = op.apply(mut gpu, pgrid_gpu)?
+        gnt_parity(mut gpu, a, b, 1.0e-4f32)?
+        di += 1u64
+    }
+
+    // LBS normals parity.
+    let lc = gnt_lbs_result(mut cpu)?
+    let lg = gnt_lbs_result(mut gpu)?
+    gnt_parity(mut gpu, lc, lg, 1.0e-5f32)?
+
+    // Scatter normals under translation parity.
+    let (pc, mc2) = gnt_translation_normals_result(mut cpu)?
+    let (pg, mg2) = gnt_translation_normals_result(mut gpu)?
+    gnt_parity(mut gpu, pc, pg, 1.0e-4f32)?
+    gnt_parity(mut gpu, mc2, mg2, 1.0e-4f32)?
+
+    // Guarded fields and rounded affine parity.
+    let (sc, tc) = gnt_guarded_result(mut cpu)?
+    let (sg, tg) = gnt_guarded_result(mut gpu)?
+    gnt_parity(mut gpu, sc, sg, 1.0e-4f32)?
+    gnt_parity(mut gpu, tc, tg, 1.0e-4f32)?
+
+    // Host-planned weld cases through evaluate_stack on the GPU engine.
+    let wtopo = Topology.empty()
+    wtopo.push([0u32, 1u32, 2u32])?
+    let wpos: Vec<Vec3> = [Vec3.ZERO, Vec3.X.scale(0.02f32), Vec3.Y]
+    let wuvs: Vec<Vec2> = []
+    let wmesh = Mesh.new(mut cpu, wpos.view_of(), move wtopo, wuvs.view_of())?
+    let warray = Array {
+        count: 2u32
+        constant: Vec3.X.scale(0.02f32)
+        relative: Vec3.ZERO
+        object: Mat4.IDENTITY
+        merge: .Some(0.03f32)
+    }
+    let wmerged_cpu = warray.apply(mut cpu, wmesh)?
+    assert wmerged_cpu.topology.face_count() == 0u64
+    let wstack: Vec<Modifier> = [Modifier.Array(warray)]
+    let wmerged_gpu = evaluate_stack(mut gpu, wmesh, wstack.view_of())?
+    assert wmerged_gpu.topology.face_count() == 0u64
+    gnt_parity(mut gpu, wmerged_cpu, wmerged_gpu, 1.0e-4f32)?
+    let ltopo = Topology.empty()
+    let lpos: Vec<Vec3> = [Vec3.X]
+    let lmesh = Mesh.new(mut cpu, lpos.view_of(), move ltopo, wuvs.view_of())?
+    let lmirror = Mirror { axes: [true, false, false], merge: .Some(1.0e-4f32), bisect: false }
+    let lref_cpu = lmirror.apply(mut cpu, lmesh)?
+    assert lref_cpu.vertex_count() == 2u64
+    let lstack: Vec<Modifier> = [Modifier.Mirror(lmirror)]
+    let lref_gpu = evaluate_stack(mut gpu, lmesh, lstack.view_of())?
+    assert lref_gpu.vertex_count() == 2u64
+    gnt_parity(mut gpu, lref_cpu, lref_gpu, 1.0e-4f32)?
+
+    // Reflected array and mixed residency parity.
+    let (rc, rp, rz) = gnt_reflected_run(mut cpu)?
+    let (rg, rp2, rz2) = gnt_reflected_run(mut gpu)?
+    gnt_parity(mut gpu, rc, rg, 1.0e-4f32)?
+    gnt_parity(mut gpu, rp, rp2, 1.0e-4f32)?
+    gnt_parity(mut gpu, rz, rz2, 1.0e-4f32)?
+
+    // Deterministic plans / dense weld parity through host-planned stacks.
+    let dcube_cpu = MeshPrimitive.Cube { size: Vec3.ONE }.build(mut cpu)?
+    let det_cpu = gnt_make_det_ops()
+    let det_ref = det_cpu.view_of()
+    let oi = 0u64
+    while oi < det_ref.len() {
+        let a = det_ref[oi].apply(mut cpu, dcube_cpu)?
+        let stack: Vec<Modifier> = [det_ref[oi].clone()]
+        let b = evaluate_stack(mut gpu, dcube_cpu, stack.view_of())?
+        gnt_parity(mut gpu, a, b, 1.0e-4f32)?
+        oi += 1u64
+    }
+    let dense_points: Vec<Vec3> = Vec.filled<Vec3>(4096u64, Vec3.new(1.0f32, 2.0f32, 3.0f32))
+    let dense_topo = Topology.empty()
+    let dense_uvs: Vec<Vec2> = []
+    let dense_mesh = Mesh.new(mut cpu, dense_points.view_of(), move dense_topo, dense_uvs.view_of())?
+    let dense_array = Array {
+        count: 16u32
+        constant: Vec3.ZERO
+        relative: Vec3.ZERO
+        object: Mat4.IDENTITY
+        merge: .Some(1.0f32)
+    }
+    let dense_cpu = dense_array.apply(mut cpu, dense_mesh)?
+    assert dense_cpu.vertex_count() == 1u64
+    let dense_stack: Vec<Modifier> = [Modifier.Array(dense_array)]
+    let dense_gpu = evaluate_stack(mut gpu, dense_mesh, dense_stack.view_of())?
+    assert dense_gpu.vertex_count() == 1u64
+    gnt_parity(mut gpu, dense_cpu, dense_gpu, 1.0e-4f32)?
+
+    // Armature DQS scale parity.
+    let ac = gnt_armature_dqs_scale_result(mut cpu)?
+    let ag = gnt_armature_dqs_scale_result(mut gpu)?
+    gnt_parity(mut gpu, ac, ag, 1.0e-4f32)?
+}
+
+priv fn gnt_gpu_replay_recording(mut gpu: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let base = MeshPrimitive.Cube { size: Vec3.ONE }.build(mut gpu)?
+    gpu.begin_record()?
+    let a = transform(mut gpu, base, Mat4.from_translation(Vec3.X))?
+    let b = transform(mut gpu, base, Mat4.from_translation(Vec3.Y))?
+    let parts: Vec<Mesh> = Vec.with_capacity(2u64)
+    parts.push(move a)
+    parts.push(move b)
+    let joined = join(mut gpu, parts.view_of())?
+    let program = gpu.end_record()?
+    let first = gnt_read_vec4(mut gpu, joined.positions)?
+    let input = gnt_read_vec4(mut gpu, base.positions)?
+    let i = 0u64
+    while i < input.len() {
+        let p = input[i]
+        input[i] = Vec4.new(p.x, p.y, p.z + 1.0f32, p.w)
+        i += 1u64
+    }
+    gpu.update_vec4(base.positions, input.view_of())?
+    program.run(mut gpu)?
+    let second = gnt_read_vec4(mut gpu, joined.positions)?
+    assert first.len() == second.len()
+    let k = 0u64
+    while k < first.len() {
+        let want = first[k].add(Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+        gnt_close(second[k].x, want.x, 1.0e-5f32)
+        gnt_close(second[k].y, want.y, 1.0e-5f32)
+        gnt_close(second[k].z, want.z, 1.0e-5f32)
+        gnt_close(second[k].w, want.w, 1.0e-5f32)
+        k += 1u64
+    }
+    let short: Vec<Vec4> = Vec.with_capacity(1u64)
+    short.push(input[0u64])
+    let bad_update = try {
+        gpu.update_vec4(base.positions, short.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_update
+
+    gpu.begin_record()?
+    let bad_download = try {
+        let _ = gpu.download_vec4(base.positions)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert gpu.is_recording()
+    let nested = try {
+        gpu.begin_record()?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert nested
+    gpu.abort_record()
+    assert !gpu.is_recording()
+    assert bad_download
+    let no_record_end = try {
+        let _ = gpu.end_record()?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert no_record_end
+
+    let e2 = Engine.gpu()?
+    defer { gnt_dispose(move e2) }
+    let cross_dl = try {
+        let _ = e2.download_vec4(base.positions)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert cross_dl
+    let cross_up = try {
+        e2.update_vec4(base.positions, input.view_of())?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert cross_up
+    let cross_prog = try {
+        let _ = program.run(mut e2)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert cross_prog
+}
+
+priv fn gnt_gpu_fill_2d(mut e: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let n = 4200000u64
+    let (gx, gy) = extent_2d(n, 64u32, e.max_dispatch_dim())?
+    assert gx == 65535u32
+    assert gy == 2u32
+    let value = 0x12345678u32
+    let buf = e.filled(n, value)?
+    let words = e.download_u32(buf)?
+    assert words.len() == n
+    assert words[0u64] == value
+    assert words[4194239u64] == value
+    assert words[4194240u64] == value
+    assert words[4194241u64] == value
+    assert words[4199999u64] == value
+    e.release(buf)
+}
+
+priv fn gnt_gpu_gather_2d(mut e: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let n = 4200000u64
+    let table: Vec<u32> = Vec.with_capacity(1024u64)
+    let ti = 0u64
+    while ti < 1024u64 {
+        table.push(ti.to_u32().wrapping_mul(7u32).wrapping_add(3u32))
+        ti += 1u64
+    }
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    let ii = 0u64
+    while ii < n {
+        ids.push(ii.to_u32() & 1023u32)
+        ii += 1u64
+    }
+    let src = e.upload_u32(table.view_of())?
+    let id_buf = e.upload_u32(ids.view_of())?
+    let out = e.alloc(n, 1u32)?
+    let binds: Vec<BufBind> = [
+        BufBind.ro_u32(0u32, src.clone()),
+        BufBind.ro_u32(1u32, id_buf.clone()),
+        BufBind.rw_u32(0u32, out.clone()),
+    ]
+    let params: Vec<u32> = [n.to_u32(), 0u32, 1u32, 0u32]
+    e.dispatch(KernelId.Gather, n, binds.view_of(), params.view_of())?
+    let got = e.download_u32(out)?
+    assert got.len() == n
+    let idxs: Vec<u64> = [0u64, 4194239u64, 4194240u64, 4194241u64, 4199999u64]
+    let k = 0u64
+    while k < idxs.len() {
+        let idx = idxs[k]
+        let want = table[(idx.to_u32() & 1023u32).to_u64()]
+        assert got[idx] == want
+        k += 1u64
+    }
+    e.release(src)
+    e.release(id_buf)
+    e.release(out)
+}
+
+priv fn gnt_generate_positions(mut e: Engine, n: u64) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    let expr = FieldExpr.CombineXYZ(
+        Box.new(FieldExpr.Index),
+        Box.new(FieldExpr.Float(2.0f32)),
+        Box.new(FieldExpr.Float(3.0f32))
+    )
+    let (code, ramps, pos_reg, off_reg, sel_reg, num_regs) = field_compile_bytecode(
+        expr,
+        FieldExpr.Vector(Vec3.ZERO),
+        FieldExpr.Bool(true)
+    )?
+    let _ = ramps
+    let _ = num_regs
+    let code_buf = e.upload_u32(code.view_of())?
+    let ramp_vec: Vec<f32> = [0.0f32]
+    let ramp_buf = e.upload_f32(ramp_vec.view_of())?
+    let input_pos = e.alloc_zero(n, 4u32)?
+    let input_norm = e.alloc_zero(n, 4u32)?
+    let out = e.alloc(n, 4u32)?
+    let spill = e.alloc(1u64, 1u32)?
+    let binds: Vec<BufBind> = [
+        BufBind.ro_f32(0u32, input_pos.clone()),
+        BufBind.ro_f32(1u32, input_norm.clone()),
+        BufBind.ro_f32(2u32, ramp_buf.clone()),
+        BufBind.ro_u32(0u32, code_buf.clone()),
+        BufBind.rw_f32(0u32, out.clone()),
+        BufBind.rw_f32(1u32, spill.clone()),
+    ]
+    let instr_count = (code.len() / 8u64).to_u32()
+    let params: Vec<u32> = [n.to_u32(), 0u32, instr_count, pos_reg, off_reg, sel_reg, 0u32, 0u32]
+    e.dispatch(KernelId.FieldSetPosition, n, binds.view_of(), params.view_of())?
+    e.release(code_buf)
+    e.release(ramp_buf)
+    e.release(input_pos)
+    e.release(input_norm)
+    e.release(spill)
+    move out
+}
+
+priv fn gnt_gpu_points_2d(mut e: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let n = 4200000u64
+    let positions_buf = gnt_generate_positions(mut e, n)?
+    let normals_buf = e.alloc_zero(n, 4u32)?
+    let uvs_buf = e.alloc_zero(n, 2u32)?
+    let topo = Topology.empty()
+    let indices_buf = e.alloc(0u64, 1u32)?
+    let face_offsets_vec: Vec<u32> = [0u32]
+    let fo_buf = e.upload_u32(face_offsets_vec.view_of())?
+    let materials_buf = e.alloc(0u64, 1u32)?
+    let smooth_buf = e.alloc(0u64, 1u32)?
+    let input_mesh = Mesh {
+        positions: positions_buf.clone()
+        normals: normals_buf.clone()
+        uvs: uvs_buf.clone()
+        topology: move topo
+        indices: indices_buf.clone()
+        face_offsets: fo_buf.clone()
+        materials: materials_buf.clone()
+        smooth: smooth_buf.clone()
+    }
+    input_mesh.validate()?
+    let out_mesh = set_position(
+        mut e,
+        input_mesh,
+        FieldExpr.Position,
+        FieldExpr.Vector(Vec3.new(1.0f32, 2.0f32, 3.0f32)),
+        FieldExpr.Bool(true)
+    )?
+    out_mesh.validate()?
+    assert out_mesh.vertex_count() == n
+    assert out_mesh.positions.is_gpu()
+    let got = e.download_vec4(out_mesh.positions)?
+    assert got.len() == n
+    let idxs: Vec<u64> = [0u64, 4194239u64, 4194240u64, 4194241u64, 4199999u64]
+    let k = 0u64
+    while k < idxs.len() {
+        let idx = idxs[k]
+        let p = got[idx]
+        gnt_close(p.x, idx.to_f32() + 1.0f32, 1.0e-3f32)
+        gnt_close(p.y, 4.0f32, 1.0e-3f32)
+        gnt_close(p.z, 6.0f32, 1.0e-3f32)
+        gnt_close(p.w, 1.0f32, 1.0e-3f32)
+        k += 1u64
+    }
+    let moved = transform(mut e, out_mesh, Mat4.from_translation(Vec3.X))?
+    moved.validate()?
+    let mgot = e.download_vec4(moved.positions)?
+    assert mgot.len() == n
+    let mi = 0u64
+    while mi < idxs.len() {
+        let idx = idxs[mi]
+        let p = mgot[idx]
+        gnt_close(p.x, idx.to_f32() + 2.0f32, 1.0e-3f32)
+        gnt_close(p.y, 4.0f32, 1.0e-3f32)
+        gnt_close(p.z, 6.0f32, 1.0e-3f32)
+        gnt_close(p.w, 1.0f32, 1.0e-3f32)
+        mi += 1u64
+    }
+    e.release(moved.positions)
+    e.release(moved.normals)
+    e.release(out_mesh.positions)
+    e.release(out_mesh.normals)
+    e.release(out_mesh.indices)
+    e.release(out_mesh.face_offsets)
+    e.release(positions_buf)
+    e.release(normals_buf)
+    e.release(uvs_buf)
+    e.release(indices_buf)
+    e.release(fo_buf)
+    e.release(materials_buf)
+    e.release(smooth_buf)
+}
+
+priv fn gnt_gpu_deep_spill_parity(mut gpu: Engine, mut cpu: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let deep = gnt_deep_add(40u32)
+    let (code, ramps, pos_reg, off_reg, sel_reg, num_regs) = field_compile_bytecode(
+        FieldExpr.Position,
+        deep,
+        FieldExpr.Bool(true)
+    )?
+    assert num_regs > 32u32
+    let _ = code
+    let _ = ramps
+    let _ = pos_reg
+    let _ = off_reg
+    let _ = sel_reg
+    let grid_cpu = MeshPrimitive.Grid { vertices: [17u32, 13u32], size: Vec2.splat(2.0f32) }.build(mut cpu)?
+    let grid_gpu = MeshPrimitive.Grid { vertices: [17u32, 13u32], size: Vec2.splat(2.0f32) }.build(mut gpu)?
+    let cpu_out = set_position(mut cpu, grid_cpu, FieldExpr.Position, deep, FieldExpr.Bool(true))?
+    let gpu_out = set_position(mut gpu, grid_gpu, FieldExpr.Position, deep, FieldExpr.Bool(true))?
+    assert gpu_out.positions.is_gpu()
+    let base = gnt_read_vec4(mut cpu, grid_cpu.positions)?
+    let cp = gnt_read_vec4(mut cpu, cpu_out.positions)?
+    let gp = gnt_read_vec4(mut gpu, gpu_out.positions)?
+    assert base.len() == cp.len()
+    assert base.len() == gp.len()
+    let i = 0u64
+    while i < base.len() {
+        let want = Vec4.new(base[i].x + 41.0f32, base[i].y + 41.0f32, base[i].z + 41.0f32, 1.0f32)
+        gnt_close(cp[i].x, want.x, 1.0e-4f32)
+        gnt_close(cp[i].y, want.y, 1.0e-4f32)
+        gnt_close(cp[i].z, want.z, 1.0e-4f32)
+        gnt_close(gp[i].x, want.x, 1.0e-4f32)
+        gnt_close(gp[i].y, want.y, 1.0e-4f32)
+        gnt_close(gp[i].z, want.z, 1.0e-4f32)
+        gnt_close(gp[i].x, cp[i].x, 1.0e-5f32)
+        gnt_close(gp[i].y, cp[i].y, 1.0e-5f32)
+        gnt_close(gp[i].z, cp[i].z, 1.0e-5f32)
+        gnt_close(gp[i].w, cp[i].w, 1.0e-5f32)
+        i += 1u64
+    }
+    gnt_parity(mut gpu, cpu_out, gpu_out, 1.0e-4f32)?
+}
+
+priv fn gnt_gpu_deform_parity(mut gpu: Engine, mut cpu: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let case = 0u32
+    while case < 12u32 {
+        let c = gnt_deform_case(mut cpu, case)?
+        let g = gnt_deform_case(mut gpu, case)?
+        gnt_deform_verify(mut cpu, case, c)?
+        gnt_deform_verify(mut gpu, case, g)?
+        gnt_parity(mut gpu, c, g, 1.0e-5f32)?
+        case += 1u32
+    }
+    let ca_pair = gnt_deform_reuse_positions(mut cpu)?
+    let ga_pair = gnt_deform_reuse_positions(mut gpu)?
+    let (ca, cb) = ca_pair
+    let (ga, gb) = ga_pair
+    gnt_assert_vec4s(ga.view_of(), ca.view_of(), 1.0e-5f32)
+    gnt_assert_vec4s(gb.view_of(), cb.view_of(), 1.0e-5f32)
+    let moved = 0.0f32
+    let i = 0u64
+    while i < ca.len() {
+        moved = std.f32.max(moved, ca[i].sub(cb[i]).truncate().length())
+        i += 1u64
+    }
+    assert moved > 1.0e-3f32
+    gnt_deform_rejects(mut cpu)?
+    gnt_deform_rejects(mut gpu)?
+}
+
+priv fn gnt_gpu_density_parity(mut gpu: Engine, mut cpu: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    let grid_cpu = MeshPrimitive.Grid { vertices: [5u32, 5u32], size: Vec2.splat(2.0f32) }.build(mut cpu)?
+    let grid_gpu = MeshPrimitive.Grid { vertices: [5u32, 5u32], size: Vec2.splat(2.0f32) }.build(mut gpu)?
+    let batch_cpu = scatter_density(mut cpu, grid_cpu, 4.0f32, 7u32, 64u32)?
+    let batch_gpu = scatter_density(mut gpu, grid_gpu, 4.0f32, 7u32, 64u32)?
+    let cp = gnt_read_vec4(mut cpu, batch_cpu.points.positions)?
+    let cn = gnt_read_vec4(mut cpu, batch_cpu.points.normals)?
+    let cu = gnt_read_vec2(mut cpu, batch_cpu.points.uvs)?
+    let gp = gnt_read_vec4(mut gpu, batch_gpu.points.positions)?
+    let gn = gnt_read_vec4(mut gpu, batch_gpu.points.normals)?
+    let gu = gnt_read_vec2(mut gpu, batch_gpu.points.uvs)?
+    assert cp.len() == 64u64
+    assert gp.len() == 64u64
+    gnt_assert_vec4s(gp.view_of(), cp.view_of(), 1.0e-4f32)
+    gnt_assert_vec4s(gn.view_of(), cn.view_of(), 1.0e-4f32)
+    gnt_assert_vec2s(gu.view_of(), cu.view_of(), 1.0e-5f32)
+    let generated = 0u64
+    while generated < 64u64 && cn[generated].length() > 0.5f32 {
+        generated += 1u64
+    }
+    assert generated > 0u64
+    assert generated < 64u64
+    let i = generated
+    while i < 64u64 {
+        gnt_eq_vec4(cp[i], Vec4.ZERO, 0.0f32)
+        gnt_eq_vec4(cn[i], Vec4.ZERO, 0.0f32)
+        gnt_eq_vec4(gp[i], Vec4.ZERO, 0.0f32)
+        gnt_eq_vec4(gn[i], Vec4.ZERO, 0.0f32)
+        i += 1u64
+    }
+    let ui = 0u64
+    while ui < 64u64 {
+        gnt_eq_vec2(cu[ui], Vec2.ZERO, 0.0f32)
+        gnt_eq_vec2(gu[ui], Vec2.ZERO, 0.0f32)
+        ui += 1u64
+    }
+    let mismatch = try {
+        batch_gpu.check_count(mut gpu)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert mismatch
+    let cap = generated.to_u32()
+    let batch_gpu2 = scatter_density(mut gpu, grid_gpu, 4.0f32, 7u32, cap)?
+    batch_gpu2.check_count(mut gpu)?
+}
+
+priv fn gnt_gpu_runner_roundtrip() needs { graphics.gpu.Gpu } fails { Error } {
+    let e = Engine.gpu()?
+    let before = e.adapter_name()
+    let before_dim = e.max_dispatch_dim()
+    let p_res: Result<Vec<Vec4>, Error> = try {
+        let cube = MeshPrimitive.Cube { size: Vec3.ONE }.build(mut e)?
+        let moved = transform(mut e, cube, Mat4.from_translation(Vec3.X))?
+        gnt_read_vec4(mut e, moved.positions)?
+    }
+    let p = match move p_res {
+        .Ok(v) => v
+        .Err(cause) => {
+            e.destroy()
+            fail cause
+        }
+    }
+    let (runner, cache) = Engine.into_runner(move e)?
+    let e2 = Engine.from_runner(move runner, move cache, 424242u64)?
+    defer { gnt_dispose(move e2) }
+    assert e2.is_gpu()
+    assert e2.adapter_name() == before
+    assert e2.max_dispatch_dim() == before_dim
+    let cube2 = MeshPrimitive.Cube { size: Vec3.ONE }.build(mut e2)?
+    let moved2 = transform(mut e2, cube2, Mat4.from_translation(Vec3.X))?
+    let p2 = gnt_read_vec4(mut e2, moved2.positions)?
+    gnt_assert_vec4s(p2.view_of(), p.view_of(), 1.0e-6f32)
+}
+
+priv fn gnt_gpu_review_regressions(mut gpu: Engine) needs { graphics.gpu.Gpu } fails { Error } {
+    // G1: engines from the same scope id still have distinct identities.
+    let runner_a = graphics.dispatch.gpu.Runner.new()
+    let a = Engine.from_runner(move runner_a, KernelCache.new(), 7u64)?
+    defer { a.destroy() }
+    let runner_b = graphics.dispatch.gpu.Runner.new()
+    let b = Engine.from_runner(move runner_b, KernelCache.new(), 7u64)?
+    defer { b.destroy() }
+    let vals_a: Vec<u32> = [11u32]
+    let buf_a = a.upload_u32(vals_a.view_of())?
+    let vals_b: Vec<u32> = [22u32]
+    let buf_b = b.upload_u32(vals_b.view_of())?
+    let cross_dl = try {
+        let _ = b.download_u32(buf_a)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert cross_dl
+    let own_b = b.download_u32(buf_b)?
+    assert own_b.len() == 1u64
+    assert own_b[0u64] == 22u32
+    a.release(buf_a)
+    b.release(buf_b)
+
+    // G2: releasing a recorded input after end_record keeps the program valid.
+    let vals_rec: Vec<u32> = [7u32]
+    let inp = gpu.upload_u32(vals_rec.view_of())?
+    gpu.begin_record()?
+    let parts: Vec<Buf> = Vec.with_capacity(1u64)
+    parts.push(inp.clone())
+    let out = gpu.concatenate(parts.view_of(), 1u32)?
+    let prog = gpu.end_record()?
+    gpu.release(inp)
+    prog.run(mut gpu)?
+    let got_rec = gpu.download_u32(out)?
+    assert got_rec.len() == 1u64
+    assert got_rec[0u64] == 7u32
+    prog.release(mut gpu)
+
+    // G7: GPU Noise3D matches CPU at huge finite coordinates.
+    let huge_bits = std.f32.from_bits(0x69d00000u32)
+    let noise_pos: Vec<Vec3> = [
+        Vec3.new(2147483648.0f32, 0.0f32, 0.0f32),
+        Vec3.new(huge_bits, 0.0f32, 0.0f32),
+    ]
+    let noise_uvs: Vec<Vec2> = []
+    let gtopo = Topology.empty()
+    let gmesh = Mesh.new(mut gpu, noise_pos.view_of(), move gtopo, noise_uvs.view_of())?
+    let gexpr = FieldExpr.Noise3D {
+        position: Box.new(FieldExpr.Position)
+        detail: 0u32
+        roughness: 0.5f32
+    }
+    let gout = set_position(mut gpu, gmesh, gexpr, FieldExpr.Float(0.0f32), FieldExpr.Bool(true))?
+    gout.validate()?
+    let gp = gpu.download_vec4(gout.positions)?
+    let cpu = Engine.cpu()
+    defer { cpu.destroy() }
+    let ctopo = Topology.empty()
+    let cmesh = Mesh.new(mut cpu, noise_pos.view_of(), move ctopo, noise_uvs.view_of())?
+    let cexpr = FieldExpr.Noise3D {
+        position: Box.new(FieldExpr.Position)
+        detail: 0u32
+        roughness: 0.5f32
+    }
+    let cout = set_position(mut cpu, cmesh, cexpr, FieldExpr.Float(0.0f32), FieldExpr.Bool(true))?
+    let cp = gnt_read_vec4(mut cpu, cout.positions)?
+    assert gp.len() == 2u64
+    assert cp.len() == 2u64
+    let ni = 0u64
+    while ni < 2u64 {
+        gnt_close(gp[ni].x, cp[ni].x, 1.0e-5f32)
+        gnt_close(gp[ni].y, cp[ni].y, 1.0e-5f32)
+        gnt_close(gp[ni].z, cp[ni].z, 1.0e-5f32)
+        ni += 1u64
+    }
+    gnt_close(gp[0u64].x, 0.5f32, 1.0e-5f32)
+
+    // G11: resident rejects meshes owned by another engine.
+    let other = Engine.gpu()?
+    defer { other.destroy() }
+    let cube = MeshPrimitive.Cube { size: Vec3.ONE }.build(mut gpu)?
+    let resident_failed = try {
+        let _ = cube.resident(mut other)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert resident_failed
+
+    // G13: density count overflow is reported in the second output word.
+    let tri_pos: Vec<Vec4> = [
+        Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        Vec4.new(2.0f32, 0.0f32, 0.0f32, 1.0f32),
+        Vec4.new(0.0f32, 1.0f32, 0.0f32, 1.0f32),
+    ]
+    let tri_ids: Vec<u32> = [0u32, 1u32, 2u32, 0xdeadbf04u32]
+    let pos_buf = gpu.upload_vec4(tri_pos.view_of())?
+    let tri_buf = gpu.upload_u32(tri_ids.view_of())?
+    let offsets = gpu.alloc(2u64, 1u32)?
+    let count_out = gpu.alloc_zero(2u64, 1u32)?
+    let counts_binds: Vec<BufBind> = [
+        BufBind.ro_f32(0u32, pos_buf.clone()),
+        BufBind.ro_u32(0u32, tri_buf.clone()),
+        BufBind.rw_u32(0u32, offsets.clone()),
+        BufBind.rw_u32(1u32, count_out.clone()),
+    ]
+    let params1: Vec<u32> = [1u32, 0u32, std.f32.to_bits(16777218.0f32), 16777216u32]
+    gpu.dispatch(KernelId.DensityCounts, 1u64, counts_binds.view_of(), params1.view_of())?
+    let counts1 = gpu.download_u32(count_out)?
+    assert counts1.len() == 2u64
+    assert counts1[0u64] == 16777216u32
+    assert counts1[1u64] == 1u32
+    let params2: Vec<u32> = [1u32, 0u32, std.f32.to_bits(1.0e12f32), std.u32.MAX]
+    gpu.dispatch(KernelId.DensityCounts, 1u64, counts_binds.view_of(), params2.view_of())?
+    let counts2 = gpu.download_u32(count_out)?
+    assert counts2.len() == 2u64
+    assert counts2[0u64] == std.u32.MAX
+    assert counts2[1u64] == 1u32
+    gpu.release(pos_buf)
+    gpu.release(tri_buf)
+    gpu.release(offsets)
+    gpu.release(count_out)
+
+    // G15: GPU weld keeps distinct points when distance squared overflows.
+    let weld_d = std.f32.from_bits(0x60000000u32)
+    let wpos: Vec<Vec3> = [
+        Vec3.ZERO,
+        Vec3.new(9160.0f32 * weld_d, 0.0f32, 45720.0f32 * weld_d),
+    ]
+    let wuvs: Vec<Vec2> = []
+    let wtopo = Topology.empty()
+    let wmesh = Mesh.new(mut gpu, wpos.view_of(), move wtopo, wuvs.view_of())?
+    let welded = merge_by_distance(mut gpu, wmesh, weld_d)?
+    assert welded.vertex_count() == 2u64
+}
+
+priv fn gnt_gpu_suite() needs { graphics.gpu.Gpu } fails { Error } {
+    let gpu = Engine.gpu()?
+    defer { gnt_dispose(move gpu) }
+    let cpu = Engine.cpu()
+    defer { cpu.destroy() }
+    gnt_gpu_graph_parity(mut gpu, mut cpu)?
+    gnt_gpu_modifier_parity(mut gpu, mut cpu)?
+    gnt_gpu_replay_recording(mut gpu)?
+    gnt_gpu_fill_2d(mut gpu)?
+    gnt_gpu_gather_2d(mut gpu)?
+    gnt_gpu_points_2d(mut gpu)?
+    gnt_gpu_deep_spill_parity(mut gpu, mut cpu)?
+    gnt_gpu_deform_parity(mut gpu, mut cpu)?
+    gnt_gpu_density_parity(mut gpu, mut cpu)?
+    gnt_gpu_runner_roundtrip()?
+    gnt_gpu_review_regressions(mut gpu)?
+    let auto = Engine.auto()
+    defer { gnt_dispose(move auto) }
+    assert auto.is_gpu()
+}
+
+// ---------------------------------------------------------------------------
+// CPU engine wrappers and tests
+// ---------------------------------------------------------------------------
+
+priv fn gnt_scatter_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let e = Engine.cpu()
+    defer { gnt_dispose(move e) }
+    let _ = gnt_scatter_eval(mut e)?
+}
+
+priv fn gnt_compile_links_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let a = Engine.cpu()
+    defer { gnt_dispose(move a) }
+    let b = Engine.auto()
+    defer { gnt_dispose(move b) }
+    gnt_graph_compile_links(mut a)?
+    gnt_graph_compile_links(mut b)?
+    assert !b.is_gpu()
+}
+
+priv fn gnt_host_planning_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let a = Engine.cpu()
+    defer { gnt_dispose(move a) }
+    let b = Engine.auto()
+    defer { gnt_dispose(move b) }
+    gnt_graph_host_planning(mut a)?
+    gnt_graph_host_planning(mut b)?
+    assert !b.is_gpu()
+}
+
+priv fn gnt_height_displace_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let a = Engine.cpu()
+    defer { gnt_dispose(move a) }
+    let b = Engine.auto()
+    defer { gnt_dispose(move b) }
+    gnt_height_displace(mut a)?
+    gnt_height_displace(mut b)?
+    assert !b.is_gpu()
+}
+
+priv fn gnt_constant_field_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let a = Engine.cpu()
+    defer { gnt_dispose(move a) }
+    let b = Engine.auto()
+    defer { gnt_dispose(move b) }
+    gnt_constant_field_safe_math(mut a)?
+    gnt_constant_field_safe_math(mut b)?
+    assert !b.is_gpu()
+}
+
+priv fn gnt_lbs_normals_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let a = Engine.cpu()
+    defer { gnt_dispose(move a) }
+    let b = Engine.auto()
+    defer { gnt_dispose(move b) }
+    let _ = gnt_lbs_result(mut a)?
+    let _ = gnt_lbs_result(mut b)?
+    assert !b.is_gpu()
+}
+
+priv fn gnt_translation_normals_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let a = Engine.cpu()
+    defer { gnt_dispose(move a) }
+    let b = Engine.auto()
+    defer { gnt_dispose(move b) }
+    let _ = gnt_translation_normals_result(mut a)?
+    let _ = gnt_translation_normals_result(mut b)?
+    assert !b.is_gpu()
+}
+
+priv fn gnt_guarded_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let a = Engine.cpu()
+    defer { gnt_dispose(move a) }
+    let b = Engine.auto()
+    defer { gnt_dispose(move b) }
+    let _ = gnt_guarded_result(mut a)?
+    let _ = gnt_guarded_result(mut b)?
+    assert !b.is_gpu()
+}
+
+priv fn gnt_reflected_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let a = Engine.cpu()
+    defer { gnt_dispose(move a) }
+    let b = Engine.auto()
+    defer { gnt_dispose(move b) }
+    let ac = gnt_reflected_run(mut a)?
+    let bc = gnt_reflected_run(mut b)?
+    assert !b.is_gpu()
+    let (ra, pa, za) = ac
+    let (rb, pb, zb) = bc
+    gnt_parity(mut b, ra, rb, 1.0e-6f32)?
+    gnt_parity(mut b, pa, pb, 1.0e-6f32)?
+    gnt_parity(mut b, za, zb, 1.0e-6f32)?
+}
+
+priv fn gnt_armature_dqs_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let a = Engine.cpu()
+    defer { gnt_dispose(move a) }
+    let b = Engine.auto()
+    defer { gnt_dispose(move b) }
+    let _ = gnt_armature_dqs_scale_result(mut a)?
+    let _ = gnt_armature_dqs_scale_result(mut b)?
+    assert !b.is_gpu()
+}
+
+priv fn gnt_animated_rig_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let e = Engine.cpu()
+    defer { gnt_dispose(move e) }
+    gnt_animated_rig_check(mut e)?
+}
+
+priv fn gnt_deform_program_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    let e = Engine.cpu()
+    defer { gnt_dispose(move e) }
+    let case = 0u32
+    while case < 12u32 {
+        let out = gnt_deform_case(mut e, case)?
+        gnt_deform_verify(mut e, case, out)?
+        case += 1u32
+    }
+    let pair = gnt_deform_reuse_positions(mut e)?
+    let (pa, pb) = pair
+    let moved = 0.0f32
+    let i = 0u64
+    while i < pa.len() {
+        moved = std.f32.max(moved, pa[i].sub(pb[i]).truncate().length())
+        i += 1u64
+    }
+    assert moved > 1.0e-3f32
+    gnt_deform_rejects(mut e)?
+}
+
+priv fn gnt_density_subsurf_cpu_test() needs { graphics.gpu.Gpu } fails { Error } {
+    gnt_face_points_check()
+    gnt_density_cpu_check()?
+    let e = Engine.cpu()
+    defer { gnt_dispose(move e) }
+    gnt_subsurf_check(mut e)?
+}
+
+priv fn gnt_review_regressions_cpu() needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    defer { cpu.destroy() }
+
+    // G4: from_parts rejects incorrectly typed position buffers.
+    let bad_words: Vec<u32> = [0u32]
+    let bad_positions = cpu.upload_u32(bad_words.view_of())?
+    let empty_uvs: Vec<Vec2> = []
+    let bad_uvs = cpu.upload_vec2(empty_uvs.view_of())?
+    let bad_materials = cpu.alloc(0u64, 1u32)?
+    let bad_smooth = cpu.alloc(0u64, 1u32)?
+    let bad_topo = Topology.empty()
+    let g4_failed = try {
+        let _ = Mesh.from_parts(
+            mut cpu,
+            move bad_positions,
+            move bad_uvs,
+            move bad_topo,
+            move bad_materials,
+            move bad_smooth
+        )?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert g4_failed
+
+    // G6: from_runner rejects the simulated backend.
+    let g6_failed = try {
+        let runner = graphics.dispatch.gpu.Runner.new()
+        let e = Engine.from_runner(move runner, KernelCache.new(), 7u64)?
+        e.destroy()
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert g6_failed
+
+    // G7: huge noise coordinates stay finite and preserve the midpoint.
+    let huge_bits = std.f32.from_bits(0x69d00000u32)
+    let n_bits = noise3d(Vec3.new(huge_bits, 0.0f32, 0.0f32), 0u32, 0.5f32)
+    assert std.f32.is_finite(n_bits)
+    let n_big = noise3d(Vec3.new(2147483648.0f32, 0.0f32, 0.0f32), 0u32, 0.5f32)
+    gnt_close(n_big, 0.5f32, 1.0e-6f32)
+    let npos: Vec<Vec3> = [
+        Vec3.new(2147483648.0f32, 0.0f32, 0.0f32),
+        Vec3.new(huge_bits, 0.0f32, 0.0f32),
+    ]
+    let nuvs: Vec<Vec2> = []
+    let ntopo = Topology.empty()
+    let nmesh = Mesh.new(mut cpu, npos.view_of(), move ntopo, nuvs.view_of())?
+    let nexpr = FieldExpr.Noise3D {
+        position: Box.new(FieldExpr.Position)
+        detail: 0u32
+        roughness: 0.5f32
+    }
+    let nout = set_position(mut cpu, nmesh, nexpr, FieldExpr.Float(0.0f32), FieldExpr.Bool(true))?
+    let np = gnt_read_vec4(mut cpu, nout.positions)?
+    gnt_close(np[0u64].x, 0.5f32, 1.0e-6f32)
+    gnt_close(np[1u64].x, n_bits, 1.0e-6f32)
+
+    // G8: height texture sampling at the far edge does not run out of bounds.
+    let hpos: Vec<Vec3> = [Vec3.ZERO]
+    let huvs: Vec<Vec2> = [Vec2.new(1.0f32, 0.0f32)]
+    let htopo = Topology.empty()
+    let hmesh = Mesh.new(mut cpu, hpos.view_of(), move htopo, huvs.view_of())?
+    let pixels = Vec.filled<f32>(16777220u64, 1.0f32)
+    let hop = Displace {
+        texture: Texture.Height { size: [16777220u32, 1u32], pixels: move pixels }
+        direction: Direction.X
+        strength: 2.0f32
+        midlevel: 0.5f32
+    }
+    let hout = hop.apply(mut cpu, hmesh)?
+    let hgot = gnt_read_vec4(mut cpu, hout.positions)?
+    gnt_eq_vec4(hgot[0u64], Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), 1.0e-6f32)
+
+    // G14: color ramp endpoint interpolation with a huge first stop.
+    let cpos: Vec<Vec3> = [Vec3.ZERO]
+    let cuvs: Vec<Vec2> = []
+    let ctopo = Topology.empty()
+    let cmesh = Mesh.new(mut cpu, cpos.view_of(), move ctopo, cuvs.view_of())?
+    let stops: Vec<(f32, Vec3)> = [
+        (0.0f32, Vec3.new(1.0e20f32, 0.0f32, 0.0f32)),
+        (1.0f32, Vec3.new(1.0f32, 0.0f32, 0.0f32)),
+    ]
+    let ramp = FieldExpr.ColorRamp {
+        fac: Box.new(FieldExpr.Float(1.0f32))
+        stops: move stops
+    }
+    let cout = set_position(mut cpu, cmesh, ramp, FieldExpr.Float(0.0f32), FieldExpr.Bool(true))?
+    let cgot = gnt_read_vec4(mut cpu, cout.positions)?
+    assert cgot[0u64].x == 1.0f32
+
+    // G15: weld distance whose square overflows f32 keeps distinct points.
+    let weld_d = std.f32.from_bits(0x60000000u32)
+    let wpos: Vec<Vec3> = [
+        Vec3.ZERO,
+        Vec3.new(9160.0f32 * weld_d, 0.0f32, 45720.0f32 * weld_d),
+    ]
+    let wuvs: Vec<Vec2> = []
+    let wtopo = Topology.empty()
+    let wmesh = Mesh.new(mut cpu, wpos.view_of(), move wtopo, wuvs.view_of())?
+    let welded = merge_by_distance(mut cpu, wmesh, weld_d)?
+    assert welded.vertex_count() == 2u64
+
+    // G18: compute_normals_cpu rejects out-of-range topology indices.
+    let norm_positions: Vec<Vec4> = [Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)]
+    let bad_idx: Vec<u32> = [0u32, 1u32, 0u32]
+    let bad_off: Vec<u32> = [0u32, 3u32]
+    let bad_norm_topo = Topology { indices: move bad_idx, face_offsets: move bad_off }
+    let g18_failed = try {
+        let _ = compute_normals_cpu(norm_positions.view_of(), bad_norm_topo)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert g18_failed
+}
+
+test "blender_noise_grid" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_noise_grid()
+    }
+}
+
+test "extent_2d tiling and bounds" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_extent_2d_check()?
+    }
+}
+
+test "scatter_realize_and_join" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_scatter_cpu_test()?
+    }
+}
+
+test "compile_checks_links_and_releases_dead_branches" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_compile_links_cpu_test()?
+    }
+}
+
+test "host_planning_stops_at_coordinate_dependent_nodes" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_host_planning_cpu_test()?
+    }
+}
+
+test "height_displacement_bilinear_center" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_height_displace_cpu_test()?
+    }
+}
+
+test "constant_field_safe_math" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_constant_field_cpu_test()?
+    }
+}
+
+test "closed_primitives_and_segmented_bevels" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_closed_primitives_cpu()?
+    }
+}
+
+test "modifier_parity" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_closed_primitives_cpu()?
+        gnt_modifier_parity_cpu()?
+    }
+}
+
+test "cpu_gpu_fused_fields" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_fused_fields_cpu()?
+    }
+}
+
+test "poisson_saturates" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_poisson_cpu()?
+    }
+}
+
+test "lbs_normals" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_lbs_normals_cpu_test()?
+    }
+}
+
+test "translation_preserves_scattered_normals" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_translation_normals_cpu_test()?
+    }
+}
+
+test "guarded_fields_and_rounded_affine_inputs" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_guarded_cpu_test()?
+    }
+}
+
+test "welding_drops_collapsed_faces_but_keeps_loose_points" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_welding_loose_cpu()?
+    }
+}
+
+test "reflected_array" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_reflected_cpu_test()?
+    }
+}
+
+test "cpu_plans_are_deterministic_and_weld_dense_inputs" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_deterministic_cpu()?
+    }
+}
+
+test "f_c24_armature_dqs_preserves_bone_scale" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_armature_dqs_cpu_test()?
+    }
+}
+
+test "field_expr_all_29_ops" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_field_ops_check()?
+    }
+}
+
+test "field_compile_bytecode_deep_spill" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_field_bytecode_deep()?
+    }
+}
+
+test "animated_rig_prepare_deform_and_mismatch" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_animated_rig_cpu_test()?
+    }
+}
+
+test "deform_program_lbs_dqs_shape_mask_space" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_deform_program_cpu_test()?
+    }
+}
+
+test "face_points_density_subsurf_creases" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_density_subsurf_cpu_test()?
+    }
+}
+
+test "review_regressions_cpu" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_review_regressions_cpu()?
+    }
+}
+
+test "engine_rejects_sim_and_auto_falls_back" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_engine_sim_fallback()
+    }
+}
+
+test "cpu_runner_kernel_smoke" {
+    provide { graphics.gpu.Gpu.Sim } {
+        gnt_cpu_runner_smoke()?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU hardware tests (Metal on macOS, Vulkan on Linux/Windows)
+// ---------------------------------------------------------------------------
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu_suite_metal" {
+    let require_gpu = provide { std.sys.SystemEnv } { gnt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal } {
+        gnt_gpu_suite()?
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu_suite_vulkan_linux" {
+    let require_gpu = provide { std.sys.SystemEnv } { gnt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan } {
+            gnt_gpu_suite()?
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu_suite_vulkan_windows" {
+    let require_gpu = provide { std.sys.SystemEnv } { gnt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan } {
+            gnt_gpu_suite()?
+        }
+    }
+}

@@ -1,0 +1,408 @@
+// Kernels 6,7,8,10 and kernel program/module selection and shader sources.
+namespace ba_eval_gpu
+
+// ---------------------------------------------------------------------------
+// Smooth kernel
+// ---------------------------------------------------------------------------
+
+priv fn keb_smooth_evaluate(i: graphics.shaders.Uint, base: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let offsets_base = ke_data_u(graphics.shaders.u(3u32))
+    let counts_base = ke_data_u(graphics.shaders.u(4u32))
+    let inv_counts_base = ke_data_u(graphics.shaders.u(5u32))
+    let neighbors_base = ke_data_u(graphics.shaders.u(6u32))
+    let off = ke_data_u(offsets_base.add(i))
+    let cnt = ke_data_u(counts_base.add(i))
+    let p = ke_point(base, i)
+    let ax = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let ay = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let az = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let k = graphics.shaders.begin_for(graphics.shaders.u(0u32), cnt, 0xffffffffu32)
+        let j = ke_data_u(neighbors_base.add(off).add(k))
+        let q = ke_point(base, j)
+        ax.set(ax.get().add(graphics.shaders.f(0.5f32).mul(p.x.add(q.x))))
+        ay.set(ay.get().add(graphics.shaders.f(0.5f32).mul(p.y.add(q.y))))
+        az.set(az.get().add(graphics.shaders.f(0.5f32).mul(p.z.add(q.z))))
+    graphics.shaders.end_for()
+    graphics.shaders.begin_if(cnt.gt(graphics.shaders.u(0u32)))
+        let inv = ke_data_f(inv_counts_base.add(i))
+        ax.set(ax.get().mul(inv))
+        ay.set(ay.get().mul(inv))
+        az.set(az.get().mul(inv))
+    graphics.shaders.end_if()
+    let fac_new = ke_data_f(graphics.shaders.u(0u32))
+    let fac_orig = ke_data_f(graphics.shaders.u(1u32))
+    let mask = ke_data_u(graphics.shaders.u(2u32))
+    let bx = fac_orig.mul(p.x).add(fac_new.mul(ax.get()))
+    let by = fac_orig.mul(p.y).add(fac_new.mul(ay.get()))
+    let bz = fac_orig.mul(p.z).add(fac_new.mul(az.get()))
+    let rx = mask.bit_and(graphics.shaders.u(1u32)).eq(graphics.shaders.u(0u32)).select(p.x, bx)
+    let ry = mask.bit_and(graphics.shaders.u(2u32)).eq(graphics.shaders.u(0u32)).select(p.y, by)
+    let rz = mask.bit_and(graphics.shaders.u(4u32)).eq(graphics.shaders.u(0u32)).select(p.z, bz)
+    graphics.shaders.vec(rx, ry, rz)
+}
+
+pub fn prog_smooth() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let (i, frame, base, slot, count) = ke_mesh_header()
+        let _ = frame
+        let out = keb_smooth_evaluate(i, base)
+        ke_mesh_store(slot, count, i, out)
+        graphics.shaders.finish_compute(128u32, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Corrective smooth kernel
+// ---------------------------------------------------------------------------
+
+priv fn keb_corrective_evaluate(i: graphics.shaders.Uint, base: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let offsets_base = ke_data_u(graphics.shaders.u(0u32))
+    let counts_base = ke_data_u(graphics.shaders.u(1u32))
+    let neighbors_base = ke_data_u(graphics.shaders.u(2u32))
+    let roles_base = ke_data_u(graphics.shaders.u(3u32))
+    let divs_base = ke_data_u(graphics.shaders.u(4u32))
+    let off = ke_data_u(offsets_base.add(i))
+    let cnt = ke_data_u(counts_base.add(i))
+    let p = ke_point(base, i)
+    let dx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let dy = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let dz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let k = graphics.shaders.begin_for(graphics.shaders.u(0u32), cnt, 0xffffffffu32)
+        let idx = off.add(k)
+        let j = ke_data_u(neighbors_base.add(idx))
+        let role = ke_data_u(roles_base.add(idx))
+        let q = ke_point(base, j)
+        graphics.shaders.begin_if(role.eq(graphics.shaders.u(0u32)))
+            let edge = q.sub(p)
+            dx.set(dx.get().add(edge.x))
+            dy.set(dy.get().add(edge.y))
+            dz.set(dz.get().add(edge.z))
+        graphics.shaders.begin_else()
+            let edge = p.sub(q)
+            dx.set(dx.get().sub(edge.x))
+            dy.set(dy.get().sub(edge.y))
+            dz.set(dz.get().sub(edge.z))
+        graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    let div = ke_data_f(divs_base.add(i))
+    graphics.shaders.vec(
+        p.x.add(dx.get().mul(div)),
+        p.y.add(dy.get().mul(div)),
+        p.z.add(dz.get().mul(div))
+    )
+}
+
+pub fn prog_smooth_corrective() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let (i, frame, base, slot, count) = ke_mesh_header()
+        let _ = frame
+        let out = keb_corrective_evaluate(i, base)
+        ke_mesh_store(slot, count, i, out)
+        graphics.shaders.finish_compute(128u32, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Corrective smooth reconstruct kernel
+// ---------------------------------------------------------------------------
+
+priv fn keb_smooth_norm(v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let d = v.x.mul(v.x).add(v.y.mul(v.y)).add(v.z.mul(v.z))
+    let eps = graphics.shaders.f(1.0e-35f32)
+    let denom = d.gt(eps).select(d, graphics.shaders.f(1.0f32))
+    let inv = graphics.shaders.f(1.0f32).div(denom.sqrt())
+    let yes = v.times(inv)
+    let no = graphics.shaders.vec(graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32))
+    d.gt(eps).select_vec3(yes, no)
+}
+
+priv fn keb_smooth_close(a: graphics.shaders.Vec3, b: graphics.shaders.Vec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    let limit = graphics.shaders.f(1.1920928955078125e-6f32)
+    a.x.sub(b.x).abs().le(limit)
+        .and(a.y.sub(b.y).abs().le(limit))
+        .and(a.z.sub(b.z).abs().le(limit))
+}
+
+priv fn keb_smooth_acos_approx(x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let fx = x.abs()
+    let one = graphics.shaders.f(1.0f32)
+    let m = fx.lt(one).select(one.sub(one.sub(fx)), one)
+    let poly = graphics.shaders.f(-0.213300989f32).add(
+        m.mul(graphics.shaders.f(0.077980478f32).add(m.mul(graphics.shaders.f(-0.02164095f32))))
+    )
+    let a = one.sub(m).sqrt().mul(graphics.shaders.f(1.5707963267f32).add(m.mul(poly)))
+    x.lt(graphics.shaders.f(0.0f32)).select(graphics.shaders.f(3.141592653589793f32).sub(a), a)
+}
+
+priv fn keb_smooth_tangent(prev_dir: graphics.shaders.Vec3, next_dir: graphics.shaders.Vec3) -> (graphics.shaders.Vec3, graphics.shaders.Vec3, graphics.shaders.Vec3, graphics.shaders.Scalar) needs { graphics.shaders.Build } {
+    let close = keb_smooth_close(prev_dir, next_dir)
+    let r2c = keb_smooth_norm(ke_cross(prev_dir, next_dir))
+    let r0c = keb_smooth_norm(prev_dir.add(next_dir))
+    let r1c = ke_cross(r2c, r0c)
+    let d = next_dir.x.mul(prev_dir.x).add(next_dir.y.mul(prev_dir.y)).add(next_dir.z.mul(prev_dir.z))
+    let wc = keb_smooth_acos_approx(d).abs()
+    let dr0 = graphics.shaders.vec(graphics.shaders.f(1.0f32), graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32))
+    let dr1 = graphics.shaders.vec(graphics.shaders.f(0.0f32), graphics.shaders.f(1.0f32), graphics.shaders.f(0.0f32))
+    let dr2 = graphics.shaders.vec(graphics.shaders.f(0.0f32), graphics.shaders.f(0.0f32), graphics.shaders.f(1.0f32))
+    let r0 = close.select_vec3(dr0, r0c)
+    let r1 = close.select_vec3(dr1, r1c)
+    let r2 = close.select_vec3(dr2, r2c)
+    let weight = close.select(graphics.shaders.f(0.0f32), wc)
+    (r0, r1, r2, weight)
+}
+
+priv fn keb_smooth_corner_tangent(curr: graphics.shaders.Vec3, prev_pos: graphics.shaders.Vec3, next_pos: graphics.shaders.Vec3) -> (graphics.shaders.Vec3, graphics.shaders.Vec3, graphics.shaders.Vec3, graphics.shaders.Scalar) needs { graphics.shaders.Build } {
+    let prev_dir = keb_smooth_norm(prev_pos.sub(curr))
+    let next_dir = keb_smooth_norm(curr.sub(next_pos))
+    keb_smooth_tangent(prev_dir, next_dir)
+}
+
+priv fn keb_reconstruct_evaluate(i: graphics.shaders.Uint, base: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let offsets_base = ke_data_u(graphics.shaders.u(0u32))
+    let counts_base = ke_data_u(graphics.shaders.u(1u32))
+    let prev_base = ke_data_u(graphics.shaders.u(2u32))
+    let next_base = ke_data_u(graphics.shaders.u(3u32))
+    let delta_base = ke_data_u(graphics.shaders.u(4u32))
+    let scale = ke_data_f(graphics.shaders.u(5u32))
+    let off = ke_data_u(offsets_base.add(i))
+    let cnt = ke_data_u(counts_base.add(i))
+    let p = ke_point(base, i)
+    let total_weight = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let k = graphics.shaders.begin_for(graphics.shaders.u(0u32), cnt, 0xffffffffu32)
+        let idx = off.add(k)
+        let pv = ke_data_u(prev_base.add(idx))
+        let nv = ke_data_u(next_base.add(idx))
+        let (_, _, _, weight) = keb_smooth_corner_tangent(p, ke_point(base, pv), ke_point(base, nv))
+        total_weight.set(total_weight.get().add(weight))
+    graphics.shaders.end_for()
+    let rx = graphics.shaders.local_f32(p.x)
+    let ry = graphics.shaders.local_f32(p.y)
+    let rz = graphics.shaders.local_f32(p.z)
+    graphics.shaders.begin_if(total_weight.get().gt(graphics.shaders.f(0.0f32)))
+        let k2 = graphics.shaders.begin_for(graphics.shaders.u(0u32), cnt, 0xffffffffu32)
+            let idx = off.add(k2)
+            let pv = ke_data_u(prev_base.add(idx))
+            let nv = ke_data_u(next_base.add(idx))
+            let (r0, r1, r2, raw_weight) = keb_smooth_corner_tangent(p, ke_point(base, pv), ke_point(base, nv))
+            let weight = raw_weight.div(total_weight.get())
+            graphics.shaders.begin_if(weight.gt(graphics.shaders.f(0.0f32)))
+                let db = delta_base.add(idx.mul(graphics.shaders.u(3u32)))
+                let dlx = ke_data_f(db)
+                let dly = ke_data_f(db.add(graphics.shaders.u(1u32)))
+                let dlz = ke_data_f(db.add(graphics.shaders.u(2u32)))
+                let deltax = r0.x.mul(dlx).add(r1.x.mul(dly)).add(r2.x.mul(dlz))
+                let deltay = r0.y.mul(dlx).add(r1.y.mul(dly)).add(r2.y.mul(dlz))
+                let deltaz = r0.z.mul(dlx).add(r1.z.mul(dly)).add(r2.z.mul(dlz))
+                rx.set(rx.get().add(deltax.mul(weight).mul(scale)))
+                ry.set(ry.get().add(deltay.mul(weight).mul(scale)))
+                rz.set(rz.get().add(deltaz.mul(weight).mul(scale)))
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+    graphics.shaders.end_if()
+    graphics.shaders.vec(rx.get(), ry.get(), rz.get())
+}
+
+pub fn prog_smooth_reconstruct() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let (i, frame, base, slot, count) = ke_mesh_header()
+        let _ = frame
+        let out = keb_reconstruct_evaluate(i, base)
+        ke_mesh_store(slot, count, i, out)
+        graphics.shaders.finish_compute(128u32, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Subdivision surface kernel
+// ---------------------------------------------------------------------------
+
+priv fn keb_subdiv_evaluate(i: graphics.shaders.Uint, base: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let offsets = ke_data_u(graphics.shaders.u(0u32))
+    let entries = ke_data_u(graphics.shaders.u(1u32))
+    let start = ke_data_u(offsets.add(i))
+    let end = ke_data_u(offsets.add(i).add(graphics.shaders.u(1u32)))
+    let ax = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let ay = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let az = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let k = graphics.shaders.begin_for(start, end, 0xffffffffu32)
+        let e = entries.add(graphics.shaders.u(2u32).mul(k))
+        let vi = ke_data_u(e)
+        let w = ke_data_f(e.add(graphics.shaders.u(1u32)))
+        let q = ke_point(base, vi)
+        ax.set(ax.get().add(q.x.mul(w)))
+        ay.set(ay.get().add(q.y.mul(w)))
+        az.set(az.get().add(q.z.mul(w)))
+    graphics.shaders.end_for()
+    graphics.shaders.vec(ax.get(), ay.get(), az.get())
+}
+
+pub fn prog_subdiv() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let (i, frame, base, slot, count) = ke_mesh_header()
+        let _ = frame
+        let out = keb_subdiv_evaluate(i, base)
+        ke_mesh_store(slot, count, i, out)
+        graphics.shaders.finish_compute(128u32, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Overlap bitset kernel
+// ---------------------------------------------------------------------------
+
+pub fn prog_overlap() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let n = graphics.shaders.u_input(0u32)
+        let words = graphics.shaders.u_input(1u32)
+        let row_groups = graphics.shaders.u_input(2u32)
+        let total = n.mul(words)
+        graphics.shaders.return_if(total.eq(graphics.shaders.u(0u32)))
+        let gid = graphics.shaders.group_id()
+        let g = gid.y.mul(row_groups).add(gid.x)
+        let last_g = total.sub(graphics.shaders.u(1u32)).div(graphics.shaders.u(128u32))
+        graphics.shaders.return_if(g.gt(last_g))
+        let gbase = g.mul(graphics.shaders.u(128u32))
+        let lid = graphics.shaders.local_id().x
+        graphics.shaders.return_if(lid.ge(total.sub(gbase)))
+        let idx = gbase.add(lid)
+        let i = idx.div(words)
+        let word_index = idx.rem(words)
+        let ai = i.mul(graphics.shaders.u(8u32))
+        let a_min_x = graphics.shaders.load_raw_u32(0u32, ai)
+        let a_min_y = graphics.shaders.load_raw_u32(0u32, ai.add(graphics.shaders.u(1u32)))
+        let a_min_z = graphics.shaders.load_raw_u32(0u32, ai.add(graphics.shaders.u(2u32)))
+        let a_max_x = graphics.shaders.load_raw_u32(0u32, ai.add(graphics.shaders.u(4u32)))
+        let a_max_y = graphics.shaders.load_raw_u32(0u32, ai.add(graphics.shaders.u(5u32)))
+        let a_max_z = graphics.shaders.load_raw_u32(0u32, ai.add(graphics.shaders.u(6u32)))
+        let mask = graphics.shaders.local_u32(graphics.shaders.u(0u32))
+        let first = word_index.mul(graphics.shaders.u(32u32))
+        let k = graphics.shaders.begin_for(graphics.shaders.u(0u32), graphics.shaders.u(32u32), 32u32)
+            let j = first.add(k)
+            graphics.shaders.begin_if(j.gt(i).and(j.lt(n)))
+                let bi = j.mul(graphics.shaders.u(8u32))
+                let b_min_x = graphics.shaders.load_raw_u32(0u32, bi)
+                let b_min_y = graphics.shaders.load_raw_u32(0u32, bi.add(graphics.shaders.u(1u32)))
+                let b_min_z = graphics.shaders.load_raw_u32(0u32, bi.add(graphics.shaders.u(2u32)))
+                let b_max_x = graphics.shaders.load_raw_u32(0u32, bi.add(graphics.shaders.u(4u32)))
+                let b_max_y = graphics.shaders.load_raw_u32(0u32, bi.add(graphics.shaders.u(5u32)))
+                let b_max_z = graphics.shaders.load_raw_u32(0u32, bi.add(graphics.shaders.u(6u32)))
+                let overlap = a_min_x.le(b_max_x).and(b_min_x.le(a_max_x))
+                    .and(a_min_y.le(b_max_y)).and(b_min_y.le(a_max_y))
+                    .and(a_min_z.le(b_max_z)).and(b_min_z.le(a_max_z))
+                graphics.shaders.begin_if(overlap)
+                    mask.set(mask.get().bit_or(graphics.shaders.u(1u32).shl(k)))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        graphics.shaders.rw_buffer_u32(0u32).store(idx, mask.get())
+        graphics.shaders.finish_compute(128u32, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel selection and shader sources
+// ---------------------------------------------------------------------------
+
+pub fn kernel_program(k: KernelKind) -> graphics.shaders.ComputeProgram {
+    match k {
+        .Armature => prog_armature()
+        .Normals => prog_normals()
+        .Shrink => prog_shrink()
+        .ShrinkStream => prog_shrink_stream()
+        .Smooth => prog_smooth()
+        .SmoothCorrective => prog_smooth_corrective()
+        .SmoothReconstruct => prog_smooth_reconstruct()
+        .Subdiv => prog_subdiv()
+        .DisplaceAxis => prog_displace_axis()
+        .Overlap => prog_overlap()
+    }
+}
+
+priv fn keb_msl(k: KernelKind) -> str {
+    match k {
+        .Armature => MSL_ARMATURE
+        .Normals => MSL_NORMALS
+        .Shrink => MSL_SHRINK
+        .ShrinkStream => MSL_SHRINK_STREAM
+        .Smooth => MSL_SMOOTH
+        .SmoothCorrective => MSL_SMOOTH_CORRECTIVE
+        .SmoothReconstruct => MSL_SMOOTH_RECONSTRUCT
+        .Subdiv => MSL_SUBDIV
+        .DisplaceAxis => MSL_DISPLACE_AXIS
+        .Overlap => MSL_OVERLAP
+    }
+}
+
+priv fn keb_spv_b64(k: KernelKind) -> str {
+    match k {
+        .Armature => SPV_ARMATURE_B64
+        .Normals => SPV_NORMALS_B64
+        .Shrink => SPV_SHRINK_B64
+        .ShrinkStream => SPV_SHRINK_STREAM_B64
+        .Smooth => SPV_SMOOTH_B64
+        .SmoothCorrective => SPV_SMOOTH_CORRECTIVE_B64
+        .SmoothReconstruct => SPV_SMOOTH_RECONSTRUCT_B64
+        .Subdiv => SPV_SUBDIV_B64
+        .DisplaceAxis => SPV_DISPLACE_AXIS_B64
+        .Overlap => SPV_OVERLAP_B64
+    }
+}
+
+priv fn keb_hash(k: KernelKind) -> str {
+    match k {
+        .Armature => HASH_ARMATURE
+        .Normals => HASH_NORMALS
+        .Shrink => HASH_SHRINK
+        .ShrinkStream => HASH_SHRINK_STREAM
+        .Smooth => HASH_SMOOTH
+        .SmoothCorrective => HASH_SMOOTH_CORRECTIVE
+        .SmoothReconstruct => HASH_SMOOTH_RECONSTRUCT
+        .Subdiv => HASH_SUBDIV
+        .DisplaceAxis => HASH_DISPLACE_AXIS
+        .Overlap => HASH_OVERLAP
+    }
+}
+
+pub fn kernel_module(k: KernelKind, metal: bool) -> graphics.dispatch.gpu.KernelModule fails { Error } {
+    let params = graphics.dispatch.gpu.ParamsMode.UniformBuffer {
+        group: 0u32
+        binding: 0u32
+        metal_slot: 0u32
+        bytes: 16u32
+    }
+    if metal {
+        let text = keb_msl(k)
+        return graphics.dispatch.gpu.KernelModule {
+            format: .Msl
+            entry: "cs_main"
+            bytes: std.bytes.of_str(text)
+            params: .Some(params)
+        }
+    }
+    let text = keb_spv_b64(k)
+    let encoded = std.bytes.of_str(text)
+    let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+        _ => fail err("invalid embedded SPIR-V base64")
+    }
+    graphics.dispatch.gpu.KernelModule {
+        format: .Spirv
+        entry: "main"
+        bytes: move decoded
+        params: .Some(params)
+    }
+}
+
+pub fn shader_sources() -> Vec<(str, str, str)> fails { Error } {
+    let out = Vec.new<(str, str, str)>()
+    let all = KernelKind.all()
+    for k in all {
+        let wrapped = wrap_slang_ubo(kernel_program(k), 4u32)?
+        out.push((KernelKind.name(k).clone(), wrapped.clone(), keb_hash(k).clone()))
+    }
+    out
+}

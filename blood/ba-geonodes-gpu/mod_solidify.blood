@@ -1,0 +1,489 @@
+// Solidify modifier: shell extrusion with rim faces, material/smooth/uv
+// duplication and Vertex/Extrude kernel positions.
+// Faithful port of crates/ba-geonodes-gpu/src/modifiers/solidify.rs.
+
+namespace ba_geonodes_gpu
+
+@derive(Copy, Eq, Show)
+pub struct Solidify {
+    pub thickness: f32
+    pub offset: f32
+    pub rim: bool
+}
+
+pub fn Solidify.apply(op: Solidify, mut e: Engine, m: Mesh) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    op.apply_with_flip(mut e, m, false)?
+}
+
+pub fn Solidify.apply_flipped(op: Solidify, mut e: Engine, m: Mesh) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    op.apply_with_flip(mut e, m, true)?
+}
+
+pub fn Solidify.apply_with_flip(
+    op: Solidify,
+    mut e: Engine,
+    m: Mesh,
+    flip: bool,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    if !std.f32.is_finite(op.thickness) {
+        fail err("solidify thickness must be finite")
+    }
+    if !std.f32.is_finite(op.offset) {
+        fail err("solidify offset must be finite")
+    }
+    let outer_shift = op.thickness * (0.5f32 + 0.5f32 * op.offset)
+    let inner_shift = op.thickness * (0.5f32 - 0.5f32 * op.offset)
+    if !(std.f32.is_finite(outer_shift) && std.f32.is_finite(inner_shift)) {
+        fail err("solidify shell offset overflow")
+    }
+    let ofs_orig = -inner_shift
+    let ofs_new = outer_shift
+    let high = if ofs_new >= ofs_orig { ofs_new } else { ofs_orig }
+    let low = if ofs_new >= ofs_orig { ofs_orig } else { ofs_new }
+    let first_shift = if flip { low } else { high }
+    let second_shift = if flip { high } else { low }
+
+    let v = m.vertex_count()
+    if m.positions.len() != v {
+        fail err("positions length mismatch")
+    }
+    if v == 0u64 {
+        return m.clone()
+    }
+    if m.normals.len() != v {
+        fail err("normals length mismatch")
+    }
+    if v > std.u32.MAX.to_u64() {
+        fail err("too many vertices")
+    }
+    if v > std.u64.MAX / 2u64 {
+        fail err("too many vertices")
+    }
+
+    let out_len = v * 2u64
+    let _ = check_size(out_len)?
+
+    let (topology, face_ids) = msl_build_shell_topology(m, v, 0u32, v.to_u32(), op.rim)?
+    let positions = msl_compute_solidify_positions(
+        mut e,
+        m,
+        v,
+        out_len,
+        first_shift,
+        second_shift,
+    )?
+    let uvs = msl_duplicate_uvs(mut e, m, v, out_len)?
+    let original_faces = m.topology.face_count()
+    let materials = msl_copy_face_attr(
+        mut e,
+        m.materials,
+        original_faces,
+        face_ids.view_of(),
+    )?
+    let smooth = msl_copy_face_attr(
+        mut e,
+        m.smooth,
+        original_faces,
+        face_ids.view_of(),
+    )?
+
+    Mesh.from_parts(mut e, move positions, move uvs, move topology, move materials, move smooth)?
+}
+
+pub fn Solidify.extrude(mut e: Engine, m: Mesh, offset: Vec3) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    if !(std.f32.is_finite(offset.x) && std.f32.is_finite(offset.y) && std.f32.is_finite(offset.z)) {
+        fail err("extrude offset must be finite")
+    }
+
+    let v = m.vertex_count()
+    if m.positions.len() != v {
+        fail err("positions length mismatch")
+    }
+    if v == 0u64 {
+        return m.clone()
+    }
+    if v > std.u32.MAX.to_u64() {
+        fail err("too many vertices")
+    }
+    if v > std.u64.MAX / 2u64 {
+        fail err("too many vertices")
+    }
+
+    let out_len = v * 2u64
+    let _ = check_size(out_len)?
+
+    let (topology, face_ids) = msl_build_shell_topology(m, v, v.to_u32(), 0u32, true)?
+    let positions = msl_compute_extrude_positions(mut e, m, v, out_len, offset)?
+    let uvs = msl_duplicate_uvs(mut e, m, v, out_len)?
+    let original_faces = m.topology.face_count()
+    let materials = msl_copy_face_attr(
+        mut e,
+        m.materials,
+        original_faces,
+        face_ids.view_of(),
+    )?
+    let smooth = msl_copy_face_attr(
+        mut e,
+        m.smooth,
+        original_faces,
+        face_ids.view_of(),
+    )?
+
+    Mesh.from_parts(mut e, move positions, move uvs, move topology, move materials, move smooth)?
+}
+
+pub fn Solidify.apply_cpu(op: Solidify, m: Mesh) -> Mesh fails { Error } {
+    msl_apply_with_flip_cpu(op, m, false)?
+}
+
+pub fn Solidify.apply_flipped_cpu(op: Solidify, m: Mesh) -> Mesh fails { Error } {
+    msl_apply_with_flip_cpu(op, m, true)?
+}
+
+pub fn Solidify.apply_with_flip_cpu(op: Solidify, m: Mesh, flip: bool) -> Mesh fails { Error } {
+    msl_apply_with_flip_cpu(op, m, flip)?
+}
+
+pub fn Solidify.extrude_cpu(m: Mesh, offset: Vec3) -> Mesh fails { Error } {
+    provide { graphics.gpu.Gpu.Sim } {
+        let e = Engine.cpu()
+        defer e.destroy()
+        Solidify.extrude(mut e, m, offset)?
+    }
+}
+
+priv fn msl_apply_with_flip_cpu(op: Solidify, m: Mesh, flip: bool) -> Mesh fails { Error } {
+    provide { graphics.gpu.Gpu.Sim } {
+        let e = Engine.cpu()
+        defer e.destroy()
+        op.apply_with_flip(mut e, m, flip)?
+    }
+}
+
+priv fn msl_validate_indices(m: Mesh, v: u64) fails { Error } {
+    let face_count = m.topology.face_count()
+    let fi = 0u64
+    while fi < face_count {
+        let face = m.topology.face(fi)
+        let n = face.len()
+        let k = 0u64
+        while k < n {
+            let idx = face[k]
+            if idx.to_u64() >= v {
+                fail err("topology index out of range")
+            }
+            k = k + 1u64
+        }
+        fi = fi + 1u64
+    }
+}
+
+priv fn msl_boundary_edges(m: Mesh, v: u64) -> Vec<(u32, u32, u32)> fails { Error } {
+    let face_count = m.topology.face_count()
+    if face_count > std.u32.MAX.to_u64() {
+        fail err("too many faces")
+    }
+    let counts = Map.new<u64, u32>()
+
+    let fi = 0u64
+    while fi < face_count {
+        let face = m.topology.face(fi)
+        let n = face.len()
+        let k = 0u64
+        while k < n {
+            let idx = face[k]
+            if idx.to_u64() >= v {
+                fail err("topology index out of range")
+            }
+            k = k + 1u64
+        }
+        if n >= 2u64 {
+            let i = 0u64
+            while i < n {
+                let a = face[i]
+                let b = face[(i + 1u64) % n]
+                if a != b {
+                    let key = edge_key(a, b)
+                    let existing = counts.lookup(key)
+                    if existing is .Some(c) {
+                        counts.insert(key, c + 1u32)
+                    } else {
+                        counts.insert(key, 1u32)
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        fi = fi + 1u64
+    }
+
+    let result: Vec<(u32, u32, u32)> = Vec.new<(u32, u32, u32)>()
+    fi = 0u64
+    while fi < face_count {
+        let face = m.topology.face(fi)
+        let n = face.len()
+        if n >= 2u64 {
+            let i = 0u64
+            while i < n {
+                let a = face[i]
+                let b = face[(i + 1u64) % n]
+                if a != b {
+                    let key = edge_key(a, b)
+                    let existing = counts.lookup(key)
+                    if existing is .Some(c) {
+                        if c == 1u32 {
+                            result.push((a, b, fi.to_u32()))
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        fi = fi + 1u64
+    }
+    result
+}
+
+priv fn msl_push_checked(mut topo: Topology, face: [u32]) fails { Error } {
+    let add = face.len()
+    let cur = topo.indices.len()
+    if add > std.u64.MAX - cur {
+        fail err("solidify topology index count overflow")
+    }
+    let len = cur + add
+    let _ = check_size(len)?
+    topo.push(face)?
+    ()
+}
+
+priv fn msl_build_shell_topology(
+    m: Mesh,
+    v: u64,
+    layer_same: u32,
+    layer_reversed: u32,
+    rim: bool,
+) -> (Topology, Vec<u32>) fails { Error } {
+    let face_count = m.topology.face_count()
+    if face_count > std.u32.MAX.to_u64() {
+        fail err("too many faces")
+    }
+    if face_count > std.u64.MAX / 2u64 {
+        fail err("too many faces")
+    }
+    let double_faces = face_count * 2u64
+    if double_faces > 0u64 {
+        let _ = check_size(double_faces)?
+    }
+
+    let boundary: Vec<(u32, u32, u32)> = if rim {
+        msl_boundary_edges(m, v)?
+    } else {
+        msl_validate_indices(m, v)?
+        Vec.new<(u32, u32, u32)>()
+    }
+
+    if boundary.len() > std.u64.MAX - double_faces {
+        fail err("too many faces")
+    }
+    let new_face_count = double_faces + boundary.len()
+    if new_face_count > 0u64 {
+        let _ = check_size(new_face_count)?
+    }
+
+    let topo = Topology.empty()
+    let face_ids: Vec<u32> = Vec.with_capacity(new_face_count)
+    let tmp: Vec<u32> = Vec.new<u32>()
+
+    let fi = 0u64
+    while fi < face_count {
+        tmp.clear()
+        let face = m.topology.face(fi)
+        let n = face.len()
+        let k = 0u64
+        while k < n {
+            tmp.push(layer_same + face[k])
+            k = k + 1u64
+        }
+        msl_push_checked(mut topo, tmp.view_of())?
+        face_ids.push(fi.to_u32())
+        fi = fi + 1u64
+    }
+
+    fi = 0u64
+    while fi < face_count {
+        tmp.clear()
+        let face = m.topology.face(fi)
+        let n = face.len()
+        let k = n
+        while k > 0u64 {
+            k = k - 1u64
+            tmp.push(layer_reversed + face[k])
+        }
+        msl_push_checked(mut topo, tmp.view_of())?
+        face_ids.push(fi.to_u32())
+        fi = fi + 1u64
+    }
+
+    let bi = 0u64
+    while bi < boundary.len() {
+        let (a, b, f) = boundary[bi]
+        tmp.clear()
+        tmp.push(layer_same + a)
+        tmp.push(layer_reversed + a)
+        tmp.push(layer_reversed + b)
+        tmp.push(layer_same + b)
+        msl_push_checked(mut topo, tmp.view_of())?
+        face_ids.push(f)
+        bi = bi + 1u64
+    }
+
+    (move topo, move face_ids)
+}
+
+priv fn msl_copy_face_attr(
+    mut e: Engine,
+    attr: Buf,
+    original_faces: u64,
+    face_ids: [u32],
+) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    if attr.is_empty() {
+        return attr.clone()
+    }
+    if attr.len() != original_faces {
+        fail err("face attribute length mismatch")
+    }
+    gather(mut e, attr, face_ids)?
+}
+
+priv fn msl_duplicate_uvs(
+    mut e: Engine,
+    m: Mesh,
+    v: u64,
+    out_len: u64,
+) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    if !(m.uvs.is_empty() || m.uvs.len() == v) {
+        fail err("uvs length mismatch")
+    }
+    if m.uvs.is_empty() {
+        let zeros: Vec<Vec2> = Vec.filled(out_len, Vec2.ZERO)
+        return e.upload_vec2(zeros.view_of())?
+    }
+
+    if v > std.u32.MAX.to_u64() {
+        fail err("too many vertices")
+    }
+    let ids: Vec<u32> = Vec.with_capacity(out_len)
+    let i = 0u64
+    while i < v {
+        ids.push(i.to_u32())
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < v {
+        ids.push(i.to_u32())
+        i = i + 1u64
+    }
+    gather(mut e, m.uvs, ids.view_of())?
+}
+
+priv fn msl_compute_solidify_positions(
+    mut e: Engine,
+    m: Mesh,
+    v: u64,
+    out_len: u64,
+    first_shift: f32,
+    second_shift: f32,
+) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    if e.is_gpu() {
+        let out = e.alloc(out_len, 4u32)?
+        let vert_u32 = to_u32(v, "too many vertices")?
+        e.dispatch(
+            KernelId.Solidify,
+            v,
+            [
+                BufBind.ro_f32(0u32, m.positions.clone())
+                BufBind.ro_f32(1u32, m.normals.clone())
+                BufBind.rw_f32(0u32, out.clone())
+            ],
+            [vert_u32, 0u32, std.f32.to_bits(first_shift), std.f32.to_bits(second_shift)],
+        )?
+        out
+    } else {
+        let positions = m.positions.cpu_vec4()?
+        let normals = m.normals.cpu_vec4()?
+        if !(positions.len() == v && normals.len() == v) {
+            fail err("solidify input length mismatch")
+        }
+
+        let out: Vec<Vec4> = Vec.with_capacity(out_len)
+        let i = 0u64
+        while i < v {
+            let p = positions[i].truncate()
+            let n = normals[i].truncate()
+            let q = Vec3.add(p, Vec3.scale(n, first_shift))
+            out.push(Vec4.new(q.x, q.y, q.z, 1.0f32))
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < v {
+            let p = positions[i].truncate()
+            let n = normals[i].truncate()
+            let q = Vec3.add(p, Vec3.scale(n, second_shift))
+            out.push(Vec4.new(q.x, q.y, q.z, 1.0f32))
+            i = i + 1u64
+        }
+        e.upload_vec4(out.view_of())?
+    }
+}
+
+priv fn msl_compute_extrude_positions(
+    mut e: Engine,
+    m: Mesh,
+    v: u64,
+    out_len: u64,
+    offset: Vec3,
+) -> Buf needs { graphics.gpu.Gpu } fails { Error } {
+    if e.is_gpu() {
+        let out = e.alloc(out_len, 4u32)?
+        let vert_u32 = to_u32(v, "too many vertices")?
+        e.dispatch(
+            KernelId.Extrude,
+            v,
+            [
+                BufBind.ro_f32(0u32, m.positions.clone())
+                BufBind.rw_f32(0u32, out.clone())
+            ],
+            [
+                vert_u32,
+                0u32,
+                std.f32.to_bits(offset.x),
+                std.f32.to_bits(offset.y),
+                std.f32.to_bits(offset.z),
+                0u32,
+                0u32,
+                0u32
+            ],
+        )?
+        out
+    } else {
+        let positions = m.positions.cpu_vec4()?
+        if positions.len() != v {
+            fail err("extrude input length mismatch")
+        }
+
+        let out: Vec<Vec4> = Vec.with_capacity(out_len)
+        let i = 0u64
+        while i < positions.len() {
+            let p = positions[i]
+            out.push(Vec4.new(p.x, p.y, p.z, 1.0f32))
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < positions.len() {
+            let p = Vec3.add(positions[i].truncate(), offset)
+            out.push(Vec4.new(p.x, p.y, p.z, 1.0f32))
+            i = i + 1u64
+        }
+        e.upload_vec4(out.view_of())?
+    }
+}

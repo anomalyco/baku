@@ -1,0 +1,385 @@
+// Instance transforms and realization, faithful to
+// crates/ba-geonodes-gpu/src/geonodes/instances.rs.
+
+namespace ba_geonodes_gpu
+
+/// A compact batch of rigid/affine instance transforms referencing a shared prototype.
+@derive(Eq, Show)
+pub struct Instances {
+    pub transforms: Buf
+    pub prototype: Mesh
+    pub count: u64
+    priv normal_matrix: Mat4
+}
+
+pub fn normal_matrix_for(transform: Mat4) -> Mat4 {
+    let linear = Mat3.from_mat4(transform)
+    let determinant = Mat3.determinant(linear)
+    if std.f32.is_finite(determinant) && std.f32.abs(determinant) > 1.0e-12f32 {
+        let inv = Mat3.inverse(linear)
+        let transposed = Mat3.transpose(inv)
+        Mat4.from_mat3(transposed)
+    } else {
+        Mat4.from_mat3(linear)
+    }
+}
+
+/// Instance the prototype at every vertex of `points`, using `xform` as the
+/// prototype's local transform. The per-instance matrix is `T(point) * xform`.
+pub fn instance_on_points(
+    mut e: Engine,
+    points: Mesh,
+    prototype: Mesh,
+    xform: Mat4,
+) -> Instances needs { graphics.gpu.Gpu } fails { Error } {
+    points.validate()?
+    prototype.validate()?
+    let transform = affine(xform)?
+    let pts = points.resident(mut e)?
+    let proto = prototype.resident(mut e)?
+    let count = pts.vertex_count()
+    let pt_count = check_size(count)?
+    let normal_matrix = normal_matrix_for(transform)
+    if proto.normals.len() != proto.vertex_count() {
+        fail err("prototype normals length does not match vertex count")
+    }
+    if proto.uvs.len() != proto.vertex_count() {
+        fail err("prototype uvs length does not match vertex count")
+    }
+
+    let transforms: Buf = if e.is_gpu() {
+        let out = e.alloc(count, 16u32)?
+        let params: Vec<u32> = Vec.with_capacity(20u64)
+        params.push(pt_count)
+        params.push(0u32)
+        params.push(0u32)
+        params.push(0u32)
+        let packed = pack_mat4(transform)
+        let pi = 0u64
+        while pi < 16u64 {
+            params.push(packed[pi])
+            pi = pi + 1u64
+        }
+        let bindings: Vec<BufBind> = Vec.with_capacity(2u64)
+        bindings.push(BufBind.ro_f32(0u32, pts.positions.clone()))
+        bindings.push(BufBind.rw_f32(0u32, out.clone()))
+        e.dispatch(
+            KernelId.InstanceTransforms,
+            count,
+            bindings.view_of(),
+            params.view_of(),
+        )?
+        out
+    } else {
+        let source_points = pts.positions.cpu_vec4()?
+        let data: Vec<Mat4> = Vec.with_capacity(count)
+        let i = 0u64
+        while i < source_points.len() {
+            let point = source_points[i]
+            let placement = Mat4.from_translation(Vec3.new(point.x, point.y, point.z))
+            data.push(Mat4.mul(placement, transform))
+            i = i + 1u64
+        }
+        e.upload_mat4(data.view_of())?
+    }
+
+    if transforms.elem_words != 16u32 {
+        fail err("instance transform buffer element width must be 16 words, got ${transforms.elem_words}")
+    }
+    Instances {
+        transforms: move transforms
+        prototype: move proto
+        count: count
+        normal_matrix: normal_matrix
+    }
+}
+
+priv fn ins_plan_realized_topology(
+    prototype: Mesh,
+    count: u64,
+    flip: bool,
+) -> Topology fails { Error } {
+    let indices_len = prototype.topology.indices.len()
+    if indices_len != 0u64 && count > std.u64.MAX / indices_len {
+        fail err("realization size overflow")
+    }
+    let total = indices_len * count
+    let _ = check_size(total)?
+    let face_count = prototype.topology.face_count()
+    if face_count != 0u64 && count > std.u64.MAX / face_count {
+        fail err("realization face count overflow")
+    }
+    let face_prod = face_count * count
+    if face_prod == std.u64.MAX {
+        fail err("realization face count overflow")
+    }
+    let face_total = face_prod + 1u64
+    let _ = check_size(face_prod)?
+
+    let indices: Vec<u32> = Vec.with_capacity(total)
+    let face_offsets: Vec<u32> = Vec.with_capacity(face_total)
+    face_offsets.push(0u32)
+    let local = prototype.topology.indices.clone()
+    if flip {
+        let fo_len = prototype.topology.face_offsets.len()
+        let windows = if fo_len >= 2u64 { fo_len - 1u64 } else { 0u64 }
+        let fi = 0u64
+        while fi < windows {
+            let start = prototype.topology.face_offsets[fi].to_u64()
+            let end = prototype.topology.face_offsets[fi + 1u64].to_u64()
+            if end > start {
+                let len = end - start
+                let half = len / 2u64
+                let k = 0u64
+                while k < half {
+                    let lo = start + k
+                    let hi = end - 1u64 - k
+                    let tmp = local[lo]
+                    local[lo] = local[hi]
+                    local[hi] = tmp
+                    k = k + 1u64
+                }
+            }
+            fi = fi + 1u64
+        }
+    }
+    let vcount = prototype.vertex_count()
+    let fo_len = prototype.topology.face_offsets.len()
+    let i = 0u64
+    while i < count {
+        let offset = indices.len().to_u32()
+        let base = (i * vcount).to_u32()
+        let li = 0u64
+        while li < local.len() {
+            indices.push(local[li] + base)
+            li = li + 1u64
+        }
+        let j = 1u64
+        while j < fo_len {
+            face_offsets.push(prototype.topology.face_offsets[j] + offset)
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    Topology {
+        indices: move indices
+        face_offsets: move face_offsets
+    }
+}
+
+/// Materialize all instances into one mesh. Geometry and face attributes are
+/// gathered in batched GPU kernels on a GPU backend, never read back.
+pub fn realize(mut e: Engine, instances: Instances) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    if instances.transforms.elem_words != 16u32 {
+        fail err("instance transform buffer element width must be 16 words, got ${instances.transforms.elem_words}")
+    }
+    let Instances {
+        transforms
+        prototype
+        count: _
+        normal_matrix
+    } = instances.clone()
+    prototype.validate()?
+    let count = transforms.len()
+
+    if e.is_gpu() && !transforms.is_gpu() {
+        let tr_vec = transforms.cpu_mat4()?
+        let up_tr = e.upload_mat4(tr_vec.view_of())?
+        let up_proto = prototype.resident(mut e)?
+        let uploaded = Instances {
+            transforms: move up_tr
+            prototype: move up_proto
+            count: count
+            normal_matrix: normal_matrix
+        }
+        return realize(mut e, uploaded)?
+    }
+
+    let proto_v = prototype.vertex_count()
+    let _ = check_size(count)?
+
+    if count == 0u64 || proto_v == 0u64 {
+        let empty_p: Vec<Vec3> = Vec.new<Vec3>()
+        let empty_u: Vec<Vec2> = Vec.new<Vec2>()
+        let empty_topo = Topology.empty()
+        return Mesh.new(mut e, empty_p.view_of(), move empty_topo, empty_u.view_of())?
+    }
+
+    if count != 0u64 && proto_v > std.u64.MAX / count {
+        fail err("instance realization vertex count overflow")
+    }
+    let total_vertices = proto_v * count
+    let _ = check_size(total_vertices)?
+
+    if !(prototype.positions.len() == proto_v
+        && prototype.normals.len() == proto_v
+        && prototype.uvs.len() == proto_v) {
+        fail err("prototype vertex attributes are not full length")
+    }
+
+    let proto_faces = prototype.topology.face_count()
+    if count != 0u64 && proto_faces > std.u64.MAX / count {
+        fail err("instance realization face count overflow")
+    }
+    let total_faces = proto_faces * count
+    let _ = check_size(total_faces)?
+    if !(prototype.materials.len() == proto_faces && prototype.smooth.len() == proto_faces) {
+        fail err("prototype face attributes are not full length")
+    }
+
+    prototype.validate()?
+    let flip = Mat4.determinant(normal_matrix) < 0.0f32
+    let topo = ins_plan_realized_topology(prototype, count, flip)?
+    let indices = topo.indices
+    let face_offsets = topo.face_offsets
+
+    let out_quad: (Buf, Buf, Buf, Buf, Buf) = if e.is_gpu() {
+        let out_positions = e.alloc(total_vertices, 4u32)?
+        let out_normals = e.alloc(total_vertices, 4u32)?
+        let out_uvs = e.alloc(total_vertices, 2u32)?
+        let geo_params: Vec<u32> = Vec.with_capacity(20u64)
+        geo_params.push(total_vertices.to_u32())
+        geo_params.push(0u32)
+        geo_params.push(proto_v.to_u32())
+        geo_params.push(proto_faces.to_u32())
+        let nm = pack_mat4(normal_matrix)
+        let pi = 0u64
+        while pi < 16u64 {
+            geo_params.push(nm[pi])
+            pi = pi + 1u64
+        }
+        let geo_binds: Vec<BufBind> = Vec.with_capacity(7u64)
+        geo_binds.push(BufBind.ro_f32(0u32, prototype.positions.clone()))
+        geo_binds.push(BufBind.ro_f32(1u32, prototype.normals.clone()))
+        geo_binds.push(BufBind.ro_f32(2u32, prototype.uvs.clone()))
+        geo_binds.push(BufBind.ro_f32(3u32, transforms.clone()))
+        geo_binds.push(BufBind.rw_f32(0u32, out_positions.clone()))
+        geo_binds.push(BufBind.rw_f32(1u32, out_normals.clone()))
+        geo_binds.push(BufBind.rw_f32(2u32, out_uvs.clone()))
+        e.dispatch(
+            KernelId.RealizeGeometry,
+            total_vertices,
+            geo_binds.view_of(),
+            geo_params.view_of(),
+        )?
+        let out_materials = e.alloc(total_faces, 1u32)?
+        let out_smooth = e.alloc(total_faces, 1u32)?
+        if total_faces > 0u64 {
+            let attr_params: Vec<u32> = Vec.with_capacity(4u64)
+            attr_params.push(total_faces.to_u32())
+            attr_params.push(0u32)
+            attr_params.push(proto_faces.to_u32())
+            attr_params.push(0u32)
+            let attr_binds: Vec<BufBind> = Vec.with_capacity(4u64)
+            attr_binds.push(BufBind.ro_u32(0u32, prototype.materials.clone()))
+            attr_binds.push(BufBind.ro_u32(1u32, prototype.smooth.clone()))
+            attr_binds.push(BufBind.rw_u32(0u32, out_materials.clone()))
+            attr_binds.push(BufBind.rw_u32(1u32, out_smooth.clone()))
+            e.dispatch(
+                KernelId.RealizeAttributes,
+                total_faces,
+                attr_binds.view_of(),
+                attr_params.view_of(),
+            )?
+        }
+        (move out_positions, move out_normals, move out_uvs, move out_materials, move out_smooth)
+    } else {
+        let tr_list = transforms.cpu_mat4()?
+        if tr_list.len() != count {
+            fail err("instance transform count mismatch")
+        }
+        let source_positions = prototype.positions.cpu_vec4()?
+        let source_normals = prototype.normals.cpu_vec4()?
+        let source_uvs = prototype.uvs.cpu_vec2()?
+        if !(source_positions.len() == proto_v
+            && source_normals.len() == proto_v
+            && source_uvs.len() == proto_v) {
+            fail err("prototype vertex attribute buffers are not full length")
+        }
+
+        let linear_normal = Mat3.from_mat4(normal_matrix)
+        let cpu_positions: Vec<Vec4> = Vec.with_capacity(total_vertices)
+        let cpu_normals: Vec<Vec4> = Vec.with_capacity(total_vertices)
+        let cpu_uvs: Vec<Vec2> = Vec.with_capacity(total_vertices)
+        let ti = 0u64
+        while ti < tr_list.len() {
+            let transform = tr_list[ti]
+            let local = 0u64
+            while local < proto_v {
+                let source_position = source_positions[local]
+                let world_position = Mat4.mul_vec4(
+                    transform,
+                    Vec4.new(source_position.x, source_position.y, source_position.z, 1.0f32),
+                )
+                cpu_positions.push(Vec4.new(
+                    world_position.x,
+                    world_position.y,
+                    world_position.z,
+                    1.0f32,
+                ))
+                let source_normal = source_normals[local]
+                let normal0 = Mat3.mul_vec3(
+                    linear_normal,
+                    Vec3.new(source_normal.x, source_normal.y, source_normal.z),
+                )
+                let normal = if Vec3.length_squared(normal0) > 1.0e-24f32 {
+                    Vec3.normalize(normal0)
+                } else {
+                    Vec3.ZERO
+                }
+                cpu_normals.push(Vec4.new(normal.x, normal.y, normal.z, 0.0f32))
+                cpu_uvs.push(source_uvs[local])
+                local = local + 1u64
+            }
+            ti = ti + 1u64
+        }
+
+        let face_pair: (Vec<u32>, Vec<u32>) = if total_faces > 0u64 {
+            let source_materials = prototype.materials.cpu_u32()?
+            let source_smooth = prototype.smooth.cpu_u32()?
+            if !(source_materials.len() == proto_faces && source_smooth.len() == proto_faces) {
+                fail err("prototype face attribute buffers are not full length")
+            }
+            let filled_materials: Vec<u32> = Vec.with_capacity(total_faces)
+            let filled_smooth: Vec<u32> = Vec.with_capacity(total_faces)
+            let ci = 0u64
+            while ci < count {
+                let mi = 0u64
+                while mi < source_materials.len() {
+                    filled_materials.push(source_materials[mi])
+                    filled_smooth.push(source_smooth[mi])
+                    mi = mi + 1u64
+                }
+                ci = ci + 1u64
+            }
+            (move filled_materials, move filled_smooth)
+        } else {
+            (Vec.new<u32>(), Vec.new<u32>())
+        }
+        let (cpu_materials, cpu_smooth) = face_pair
+
+        let pos_buf = e.upload_vec4(cpu_positions.view_of())?
+        let norm_buf = e.upload_vec4(cpu_normals.view_of())?
+        let uv_buf = e.upload_vec2(cpu_uvs.view_of())?
+        let mat_buf = e.upload_u32(cpu_materials.view_of())?
+        let smooth_buf = e.upload_u32(cpu_smooth.view_of())?
+        (move pos_buf, move norm_buf, move uv_buf, move mat_buf, move smooth_buf)
+    }
+
+    let (positions, normals, uvs, materials, smooth) = out_quad
+    let index_buf = e.upload_u32(indices.view_of())?
+    let offset_buf = e.upload_u32(face_offsets.view_of())?
+    Mesh {
+        positions: move positions
+        normals: move normals
+        uvs: move uvs
+        topology: Topology {
+            indices: move indices
+            face_offsets: move face_offsets
+        }
+        indices: move index_buf
+        face_offsets: move offset_buf
+        materials: move materials
+        smooth: move smooth
+    }
+}

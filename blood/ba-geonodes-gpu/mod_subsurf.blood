@@ -1,0 +1,1339 @@
+// Catmull-Clark subdivision, creases, junction pins and vertex stencils.
+// Faithful port of modifiers/subsurf.rs.
+
+namespace ba_geonodes_gpu
+
+priv const msb_SHARPNESS_INFINITE: f32 = 10.0f32
+
+// Edge crease tuples are (u32, u32, f32): (a, b, crease).
+
+@derive(Copy, Eq, Show)
+pub struct Subsurf {
+    pub levels: u32
+    pub simple: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum msb_VertexRule {
+    Smooth
+    Crease
+    Corner
+}
+
+@derive(Copy, Eq, Show)
+priv struct msb_EdgeRec {
+    a: u32
+    b: u32
+    f0: u32
+    f1: u32
+    face_count: u32
+    first_forward: bool
+    flipped: bool
+}
+
+priv struct msb_Plan {
+    offsets: Vec<u32>
+    ids: Vec<u32>
+    weights: Vec<f32>
+    topology: Topology
+    face_owner: Vec<u32>
+    vertex_count: u64
+    sharp_edges: Vec<(u32, u32, f32)>
+}
+
+priv fn msb_crease_to_sharpness(crease: f32) -> f32 {
+    if !std.f32.is_finite(crease) || crease <= 0.0f32 {
+        0.0f32
+    } else if crease >= 1.0f32 {
+        msb_SHARPNESS_INFINITE
+    } else {
+        crease * crease * msb_SHARPNESS_INFINITE
+    }
+}
+
+priv fn msb_decrement_sharpness(s: f32) -> f32 {
+    if s <= 0.0f32 {
+        0.0f32
+    } else if s >= msb_SHARPNESS_INFINITE {
+        msb_SHARPNESS_INFINITE
+    } else if s > 1.0f32 {
+        s - 1.0f32
+    } else {
+        0.0f32
+    }
+}
+
+priv fn msb_vertex_rule(sharp_count: u64) -> msb_VertexRule {
+    if sharp_count <= 1u64 {
+        .Smooth
+    } else if sharp_count == 2u64 {
+        .Crease
+    } else {
+        .Corner
+    }
+}
+
+priv fn msb_pair_key(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32u64) | b.to_u64()
+}
+
+priv fn msb_edge_key_u64(a: u32, b: u32) -> u64 {
+    if a < b {
+        msb_pair_key(a, b)
+    } else {
+        msb_pair_key(b, a)
+    }
+}
+
+priv fn msb_add_contrib(mut atom: Vec<(u32, f32)>, id: u32, w: f32) {
+    atom.push((id, w))
+}
+
+priv fn msb_normalize_atom(move atom: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+    atom.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let out: Vec<(u32, f32)> = Vec.with_capacity(atom.len())
+    let i = 0u64
+    while i < atom.len() {
+        let entry = atom[i]
+        if !out.is_empty() {
+            let last_idx = out.len() - 1u64
+            let last = out[last_idx]
+            if last.0 == entry.0 {
+                out[last_idx] = (entry.0, last.1 + entry.1)
+                i = i + 1u64
+                continue
+            }
+        }
+        out.push((entry.0, entry.1))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn msb_blend_atoms(
+    a: [(u32, f32)],
+    wa: f32,
+    b: [(u32, f32)],
+    wb: f32,
+) -> Vec<(u32, f32)> {
+    let atom: Vec<(u32, f32)> = Vec.with_capacity(a.len() + b.len())
+    let i = 0u64
+    while i < a.len() {
+        let entry = a[i]
+        msb_add_contrib(mut atom, entry.0, wa * entry.1)
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < b.len() {
+        let entry = b[j]
+        msb_add_contrib(mut atom, entry.0, wb * entry.1)
+        j = j + 1u64
+    }
+    msb_normalize_atom(move atom)
+}
+
+priv fn msb_edge_at(edges: [msb_EdgeRec], ei: u32) -> msb_EdgeRec fails { Error } {
+    let idx = ei.to_u64()
+    if idx >= edges.len() {
+        fail err("subsurf: invalid edge")
+    }
+    edges[idx]
+}
+
+priv fn msb_smooth_vertex_atom(
+    v: u32,
+    topo: Topology,
+    edges: [msb_EdgeRec],
+    inc_edges: [u32],
+    inc_faces: [u32],
+) -> Vec<(u32, f32)> fails { Error } {
+    if inc_faces.len() == 0u64 {
+        let out: Vec<(u32, f32)> = Vec.with_capacity(1u64)
+        out.push((v, 1.0f32))
+        return move out
+    }
+    let a: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+    let n = inc_edges.len()
+    let n_f = n.to_f32()
+    let nf_f = inc_faces.len().to_f32()
+    msb_add_contrib(mut a, v, (n_f - 3.0f32) / n_f)
+    let f_count = topo.face_count()
+    let i = 0u64
+    while i < inc_faces.len() {
+        let fi = inc_faces[i]
+        if fi.to_u64() >= f_count {
+            fail err("subsurf: invalid face")
+        }
+        let face = topo.face(fi.to_u64())
+        let w = 1.0f32 / (n_f * nf_f * face.len().to_f32())
+        let j = 0u64
+        while j < face.len() {
+            msb_add_contrib(mut a, face[j], w)
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let w_edge = 1.0f32 / (n_f * n_f)
+    let k = 0u64
+    while k < inc_edges.len() {
+        let ed = msb_edge_at(edges, inc_edges[k])?
+        msb_add_contrib(mut a, ed.a, w_edge)
+        msb_add_contrib(mut a, ed.b, w_edge)
+        k = k + 1u64
+    }
+    msb_normalize_atom(move a)
+}
+
+priv fn msb_append_composed(
+    atom: [(u32, f32)],
+    cur_off: [u32],
+    cur_ids: [u32],
+    cur_w: [f32],
+    mut new_off: Vec<u32>,
+    mut new_ids: Vec<u32>,
+    mut new_w: Vec<f32>,
+) fails { Error } {
+    let entries: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+    let ai = 0u64
+    while ai < atom.len() {
+        let old_v = atom[ai].0
+        let aw = atom[ai].1
+        let ov = old_v.to_u64()
+        if ov >= cur_off.len() {
+            fail err("subsurf: invalid stencil offset")
+        }
+        let start = cur_off[ov].to_u64()
+        if ov + 1u64 >= cur_off.len() {
+            fail err("subsurf: invalid stencil offset")
+        }
+        let end = cur_off[ov + 1u64].to_u64()
+        if end > cur_ids.len() || end > cur_w.len() {
+            fail err("subsurf: invalid stencil range")
+        }
+        let k = start
+        while k < end {
+            if k >= cur_ids.len() {
+                fail err("subsurf: invalid stencil id")
+            }
+            let id = cur_ids[k]
+            if k >= cur_w.len() {
+                fail err("subsurf: invalid stencil weight")
+            }
+            let cw = cur_w[k]
+            entries.push((id, aw * cw))
+            k = k + 1u64
+        }
+        ai = ai + 1u64
+    }
+    entries.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let start_new = new_ids.len()
+    let ei = 0u64
+    while ei < entries.len() {
+        let id = entries[ei].0
+        let w = entries[ei].1
+        if new_ids.len() != start_new {
+            let last_idx = new_ids.len() - 1u64
+            if new_ids[last_idx] == id {
+                new_w[last_idx] = new_w[last_idx] + w
+                ei = ei + 1u64
+                continue
+            }
+        }
+        let cur_len = new_ids.len()
+        if cur_len >= std.u32.MAX.to_u64() {
+            fail err("subsurf: stencil table index overflow")
+        }
+        new_ids.push(id)
+        new_w.push(w)
+        ei = ei + 1u64
+    }
+    new_off.push(new_ids.len().to_u32())
+}
+
+priv fn msb_validate_topology(t: Topology) fails { Error } {
+    if t.face_offsets.is_empty() {
+        fail err("subsurf: missing face offsets")
+    }
+    if t.face_offsets[0u64] != 0u32 {
+        fail err("subsurf: face offsets must start at zero")
+    }
+    let last = t.face_offsets[t.face_offsets.len() - 1u64]
+    if last.to_u64() != t.indices.len() {
+        fail err("subsurf: face offsets do not match indices")
+    }
+    let i = 0u64
+    while i + 1u64 < t.face_offsets.len() {
+        if t.face_offsets[i] > t.face_offsets[i + 1u64] {
+            fail err("subsurf: face offsets must be nondecreasing")
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn msb_root(mut parent: Vec<u64>, i: u64) -> u64 {
+    let idx = i
+    while parent[idx] != idx {
+        let p = parent[idx]
+        parent[idx] = parent[p]
+        idx = parent[idx]
+    }
+    idx
+}
+
+pub fn subdivision_junctions(mesh: Mesh) -> Vec<bool> fails { Error } {
+    let topology = mesh.topology.clone()
+    msb_validate_topology(topology)?
+    let parent: Vec<u64> = Vec.with_capacity(topology.indices.len())
+    let pi = 0u64
+    while pi < topology.indices.len() {
+        parent.push(pi)
+        pi = pi + 1u64
+    }
+    let halves = Map.new<u64, u64>()
+    let face_count = topology.face_count()
+    let f = 0u64
+    while f < face_count {
+        let face = topology.face(f)
+        let n = face.len()
+        let start = topology.face_offsets[f].to_u64()
+        let i = 0u64
+        while i < n {
+            let v = face[i]
+            let prev = face[(i + n - 1u64) % n]
+            let next = face[(i + 1u64) % n]
+            let ws: [u32; 2] = [prev, next]
+            let wi = 0u64
+            while wi < 2u64 {
+                let w = ws[wi]
+                let key = msb_pair_key(v, w)
+                let existing = halves.lookup(key)
+                if existing is .Some(other) {
+                    let a = msb_root(mut parent, start + i)
+                    let b = msb_root(mut parent, other)
+                    parent[a] = b
+                } else {
+                    halves.insert(key, start + i)
+                }
+                wi = wi + 1u64
+            }
+            i = i + 1u64
+        }
+        f = f + 1u64
+    }
+    let vc = mesh.vertex_count()
+    let seen: Vec<Option<u64>> = Vec.with_capacity(vc)
+    let pins: Vec<bool> = Vec.filled(vc, false)
+    let si = 0u64
+    while si < vc {
+        seen.push(.None)
+        si = si + 1u64
+    }
+    let ii = 0u64
+    while ii < topology.indices.len() {
+        let v = topology.indices[ii].to_u64()
+        if v >= seen.len() {
+            fail err("subsurf: invalid vertex")
+        }
+        let component = msb_root(mut parent, ii)
+        let old = seen[v]
+        seen[v] = .Some(component)
+        if old is .Some(prev_component) {
+            if prev_component != component {
+                pins[v] = true
+            }
+        }
+        ii = ii + 1u64
+    }
+    pins
+}
+
+priv fn msb_build_plan(
+    m: Mesh,
+    levels: u32,
+    simple: bool,
+    creases: [(u32, u32, f32)],
+) -> msb_Plan fails { Error } {
+    let orig_v = m.vertex_count()
+    let orig_faces = m.topology.face_count()
+    let orig_topo = m.topology.clone()
+    msb_validate_topology(orig_topo)?
+    if orig_v > std.u32.MAX.to_u64() {
+        fail err("subsurf: too many vertices")
+    }
+    if orig_faces > std.u32.MAX.to_u64() {
+        fail err("subsurf: too many faces")
+    }
+    let pins: Vec<bool> = if simple {
+        Vec.new<bool>()
+    } else {
+        subdivision_junctions(m)?
+    }
+    let cur_v = orig_v
+    let cur_faces = orig_faces
+    let cur_topo = Topology {
+        indices: orig_topo.indices.clone()
+        face_offsets: orig_topo.face_offsets.clone()
+    }
+    let cur_owner: Vec<u32> = Vec.with_capacity(orig_faces)
+    let oi = 0u64
+    while oi < orig_faces {
+        cur_owner.push(oi.to_u32())
+        oi = oi + 1u64
+    }
+    let off: Vec<u32> = Vec.with_capacity(orig_v + 1u64)
+    let offi = 0u64
+    while offi <= orig_v {
+        off.push(offi.to_u32())
+        offi = offi + 1u64
+    }
+    let ids: Vec<u32> = Vec.with_capacity(orig_v)
+    let idi = 0u64
+    while idi < orig_v {
+        ids.push(idi.to_u32())
+        idi = idi + 1u64
+    }
+    let weights: Vec<f32> = Vec.filled(orig_v, 1.0f32)
+    let prev_sharp = Map.new<u64, f32>()
+    if !simple {
+        let ci = 0u64
+        while ci < creases.len() {
+            let crease = creases[ci]
+            let a = crease.0
+            let b = crease.1
+            let c = crease.2
+            if a == b {
+                ci = ci + 1u64
+                continue
+            }
+            let s = msb_crease_to_sharpness(c)
+            if s > 0.0f32 {
+                let key = msb_edge_key_u64(a, b)
+                let old = prev_sharp.lookup(key) ?? 0.0f32
+                prev_sharp.insert(key, std.f32.max(old, s))
+            }
+            ci = ci + 1u64
+        }
+    }
+
+    let level = 0u32
+    while level < levels {
+        let f_count = cur_topo.face_count()
+        if f_count != cur_faces {
+            fail err("subsurf: inconsistent topology face count")
+        }
+
+        let edge_map = Map.new<u64, u32>()
+        let edges: Vec<msb_EdgeRec> = Vec.new<msb_EdgeRec>()
+        let fi = 0u64
+        while fi < f_count {
+            let face = cur_topo.face(fi)
+            if face.len() < 3u64 {
+                fail err("subsurf: face ${fi} has fewer than three vertices")
+            }
+            let fv = 0u64
+            while fv < face.len() {
+                let v = face[fv]
+                if v.to_u64() >= cur_v {
+                    fail err("subsurf: vertex ${v} out of range")
+                }
+                fv = fv + 1u64
+            }
+            let fi_u = fi.to_u32()
+            let n = face.len()
+            let ci = 0u64
+            while ci < n {
+                let a = face[ci]
+                let b = face[(ci + 1u64) % n]
+                if a == b {
+                    fail err("subsurf: degenerate edge")
+                }
+                let key = msb_edge_key_u64(a, b)
+                let idx = match edge_map.lookup(key) {
+                    .Some(found) => found
+                    .None => {
+                        if edges.len() > std.u32.MAX.to_u64() {
+                            fail err("subsurf: too many edges")
+                        }
+                        let fresh = edges.len().to_u32()
+                        edge_map.insert(key, fresh)
+                        let lo = if a < b { a } else { b }
+                        let hi = if a < b { b } else { a }
+                        edges.push(msb_EdgeRec {
+                            a: lo
+                            b: hi
+                            f0: std.u32.MAX
+                            f1: std.u32.MAX
+                            face_count: 0u32
+                            first_forward: a < b
+                            flipped: false
+                        })
+                        fresh
+                    }
+                }
+                let idx_u64 = idx.to_u64()
+                if idx_u64 >= edges.len() {
+                    fail err("subsurf: invalid edge index")
+                }
+                if edges[idx_u64].face_count == 0u32 {
+                    edges[idx_u64].f0 = fi_u
+                } else if edges[idx_u64].face_count == 1u32 {
+                    edges[idx_u64].f1 = fi_u
+                    edges[idx_u64].flipped = edges[idx_u64].first_forward == (a < b)
+                }
+                let old_count = edges[idx_u64].face_count
+                if old_count == std.u32.MAX {
+                    fail err("subsurf: edge face count overflow")
+                }
+                edges[idx_u64].face_count = old_count + 1u32
+                ci = ci + 1u64
+            }
+            fi = fi + 1u64
+        }
+
+        let e_count = edges.len()
+        let edge_sharp: Vec<f32> = Vec.filled(e_count, 0.0f32)
+        if !simple {
+            let ei = 0u64
+            while ei < edges.len() {
+                let ed = edges[ei]
+                let key = msb_edge_key_u64(ed.a, ed.b)
+                if ed.face_count != 2u32 || ed.flipped {
+                    edge_sharp[ei] = msb_SHARPNESS_INFINITE
+                } else {
+                    edge_sharp[ei] = prev_sharp.lookup(key) ?? 0.0f32
+                }
+                ei = ei + 1u64
+            }
+        }
+        let f_count_u = f_count
+        if e_count > 0xffffffffffffffffu64 - cur_v {
+            fail err("subsurf: vertex count overflow")
+        }
+        let cur_plus_e = cur_v + e_count
+        if f_count_u > 0xffffffffffffffffu64 - cur_plus_e {
+            fail err("subsurf: vertex count overflow")
+        }
+        let new_v = cur_plus_e + f_count_u
+        let _ = check_size(new_v)?
+
+        let new_face_count: u64 = 0u64
+        let sfi = 0u64
+        while sfi < f_count_u {
+            let fl = cur_topo.face(sfi).len()
+            if fl > 0xffffffffffffffffu64 - new_face_count {
+                fail err("subsurf: face count overflow")
+            }
+            new_face_count = new_face_count + fl
+            sfi = sfi + 1u64
+        }
+        let _ = check_size(new_face_count)?
+        if new_face_count > 0xffffffffffffffffu64 / 4u64 {
+            fail err("subsurf: index count overflow")
+        }
+        let new_idx_len = new_face_count * 4u64
+        let _ = check_size(new_idx_len)?
+
+        if cur_v > std.u32.MAX.to_u64() {
+            fail err("subsurf: too many vertices")
+        }
+        let cur_v_u = cur_v.to_u32()
+        if e_count > std.u32.MAX.to_u64() {
+            fail err("subsurf: too many edges")
+        }
+        let e_count_u = e_count.to_u32()
+
+        let vert_edge_offsets: Vec<u32> = Vec.filled(cur_v + 1u64, 0u32)
+        let ei = 0u64
+        while ei < edges.len() {
+            let ed = edges[ei]
+            vert_edge_offsets[ed.a.to_u64() + 1u64] += 1u32
+            vert_edge_offsets[ed.b.to_u64() + 1u64] += 1u32
+            ei = ei + 1u64
+        }
+        let vp = 0u64
+        while vp < cur_v {
+            vert_edge_offsets[vp + 1u64] += vert_edge_offsets[vp]
+            vp = vp + 1u64
+        }
+        let vert_edge_cursor: Vec<u32> = vert_edge_offsets.slice(0u64, cur_v)
+        let vert_edges: Vec<u32> = Vec.filled(vert_edge_offsets[cur_v].to_u64(), 0u32)
+        let fei = 0u64
+        while fei < edges.len() {
+            let ed = edges[fei]
+            if fei > std.u32.MAX.to_u64() {
+                fail err("subsurf: too many edges")
+            }
+            let ei_u = fei.to_u32()
+            let dst_a = vert_edge_cursor[ed.a.to_u64()]
+            vert_edges[dst_a.to_u64()] = ei_u
+            vert_edge_cursor[ed.a.to_u64()] = dst_a + 1u32
+            let dst_b = vert_edge_cursor[ed.b.to_u64()]
+            vert_edges[dst_b.to_u64()] = ei_u
+            vert_edge_cursor[ed.b.to_u64()] = dst_b + 1u32
+            fei = fei + 1u64
+        }
+        let vert_face_offsets: Vec<u32> = Vec.filled(cur_v + 1u64, 0u32)
+        let vfi = 0u64
+        while vfi < f_count_u {
+            let face = cur_topo.face(vfi)
+            let j = 0u64
+            while j < face.len() {
+                vert_face_offsets[face[j].to_u64() + 1u64] += 1u32
+                j = j + 1u64
+            }
+            vfi = vfi + 1u64
+        }
+        let vfp = 0u64
+        while vfp < cur_v {
+            vert_face_offsets[vfp + 1u64] += vert_face_offsets[vfp]
+            vfp = vfp + 1u64
+        }
+        let vert_face_cursor: Vec<u32> = vert_face_offsets.slice(0u64, cur_v)
+        let vert_faces: Vec<u32> = Vec.filled(vert_face_offsets[cur_v].to_u64(), 0u32)
+        let vff = 0u64
+        while vff < f_count_u {
+            if vff > std.u32.MAX.to_u64() {
+                fail err("subsurf: too many faces")
+            }
+            let fi_u = vff.to_u32()
+            let face = cur_topo.face(vff)
+            let j = 0u64
+            while j < face.len() {
+                let v = face[j].to_u64()
+                let dst = vert_face_cursor[v]
+                vert_faces[dst.to_u64()] = fi_u
+                vert_face_cursor[v] = dst + 1u32
+                j = j + 1u64
+            }
+            vff = vff + 1u64
+        }
+
+        let new_off: Vec<u32> = Vec.with_capacity(new_v + 1u64)
+        new_off.push(0u32)
+        let new_ids: Vec<u32> = Vec.new<u32>()
+        let new_w: Vec<f32> = Vec.new<f32>()
+
+        let vi = 0u64
+        while vi < cur_v {
+            let v = vi.to_u32()
+            let atom: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+            let pinned = vi < pins.len() && pins[vi]
+            if simple || pinned {
+                atom.push((v, 1.0f32))
+            } else {
+                let inc_edges: Vec<u32> = vert_edges.slice(
+                    vert_edge_offsets[vi].to_u64(),
+                    vert_edge_offsets[vi + 1u64].to_u64(),
+                )
+                let inc_faces: Vec<u32> = vert_faces.slice(
+                    vert_face_offsets[vi].to_u64(),
+                    vert_face_offsets[vi + 1u64].to_u64(),
+                )
+                if inc_edges.len() == 0u64 {
+                    atom.push((v, 1.0f32))
+                } else {
+                    let boundary: Vec<u32> = Vec.new<u32>()
+                    let non_manifold = 0u64
+                    let interior_crease = 0u64
+                    let iei = 0u64
+                    while iei < inc_edges.len() {
+                        let ei = inc_edges[iei]
+                        let ed = msb_edge_at(edges.view_of(), ei)?
+                        if ed.face_count > 2u32 || ed.flipped {
+                            non_manifold = non_manifold + 1u64
+                        }
+                        if ed.face_count != 2u32 || ed.flipped {
+                            boundary.push(if ed.a == v { ed.b } else { ed.a })
+                        } else if edge_sharp[ei.to_u64()] > 0.0f32 {
+                            interior_crease = interior_crease + 1u64
+                        }
+                        iei = iei + 1u64
+                    }
+                    if !boundary.is_empty() {
+                        let a: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+                        if interior_crease == 0u64 {
+                            if boundary.len() == 2u64 && non_manifold != 1u64 {
+                                msb_add_contrib(mut a, v, 6.0f32 / 8.0f32)
+                                msb_add_contrib(mut a, boundary[0u64], 1.0f32 / 8.0f32)
+                                msb_add_contrib(mut a, boundary[1u64], 1.0f32 / 8.0f32)
+                            } else if boundary.len() == 1u64 && non_manifold == 0u64 {
+                                msb_add_contrib(mut a, v, 3.0f32 / 4.0f32)
+                                msb_add_contrib(mut a, boundary[0u64], 1.0f32 / 4.0f32)
+                            } else {
+                                msb_add_contrib(mut a, v, 1.0f32)
+                            }
+                        } else {
+                            let sharp_neighbors: Vec<u32> = Vec.new<u32>()
+                            let sei = 0u64
+                            while sei < inc_edges.len() {
+                                let ei = inc_edges[sei]
+                                let ed = msb_edge_at(edges.view_of(), ei)?
+                                if ed.face_count != 2u32
+                                    || ed.flipped
+                                    || edge_sharp[ei.to_u64()] > 0.0f32
+                                {
+                                    sharp_neighbors.push(if ed.a == v { ed.b } else { ed.a })
+                                }
+                                sei = sei + 1u64
+                            }
+                            if sharp_neighbors.len() >= 3u64 {
+                                msb_add_contrib(mut a, v, 1.0f32)
+                            } else if sharp_neighbors.len() == 2u64 {
+                                msb_add_contrib(mut a, v, 0.75f32)
+                                msb_add_contrib(mut a, sharp_neighbors[0u64], 0.125f32)
+                                msb_add_contrib(mut a, sharp_neighbors[1u64], 0.125f32)
+                            } else if sharp_neighbors.len() == 1u64 && non_manifold == 0u64 {
+                                msb_add_contrib(mut a, v, 3.0f32 / 4.0f32)
+                                msb_add_contrib(mut a, sharp_neighbors[0u64], 1.0f32 / 4.0f32)
+                            } else {
+                                msb_add_contrib(mut a, v, 1.0f32)
+                            }
+                        }
+                        atom = msb_normalize_atom(move a)
+                    } else {
+                        let sharp: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+                        let sei = 0u64
+                        while sei < inc_edges.len() {
+                            let ei = inc_edges[sei]
+                            let ed = msb_edge_at(edges.view_of(), ei)?
+                            let s = edge_sharp[ei.to_u64()]
+                            if s > 0.0f32 {
+                                sharp.push((if ed.a == v { ed.b } else { ed.a }, s))
+                            }
+                            sei = sei + 1u64
+                        }
+                        if sharp.len() <= 1u64 {
+                            atom = msb_smooth_vertex_atom(
+                                v,
+                                cur_topo,
+                                edges.view_of(),
+                                inc_edges.view_of(),
+                                inc_faces.view_of(),
+                            )?
+                        } else {
+                            let parent_rule = msb_vertex_rule(sharp.len())
+                            let parent_mask: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+                            match parent_rule {
+                                .Crease => {
+                                    parent_mask.push((v, 0.75f32))
+                                    parent_mask.push((sharp[0u64].0, 0.125f32))
+                                    parent_mask.push((sharp[1u64].0, 0.125f32))
+                                }
+                                .Corner => parent_mask.push((v, 1.0f32))
+                                .Smooth => parent_mask.push((v, 1.0f32))
+                            }
+                            let child_edges: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+                            let chi = 0u64
+                            while chi < sharp.len() {
+                                let entry = sharp[chi]
+                                if msb_decrement_sharpness(entry.1) > 0.0f32 {
+                                    child_edges.push((entry.0, entry.1))
+                                }
+                                chi = chi + 1u64
+                            }
+                            let child_rule = msb_vertex_rule(child_edges.len())
+                            let same_rule = match parent_rule {
+                                .Smooth => child_rule is .Smooth
+                                .Crease => child_rule is .Crease
+                                .Corner => child_rule is .Corner
+                            }
+                            if same_rule {
+                                atom = move parent_mask
+                            } else {
+                                let sum = 0.0f32
+                                let count = 0u64
+                                let shi = 0u64
+                                while shi < sharp.len() {
+                                    let s = sharp[shi].1
+                                    if s <= 1.0f32 {
+                                        sum = sum + s
+                                        count = count + 1u64
+                                    }
+                                    shi = shi + 1u64
+                                }
+                                let p_weight = if count == 0u64 {
+                                    0.0f32
+                                } else {
+                                    let raw = sum / count.to_f32()
+                                    std.f32.min(std.f32.max(raw, 0.0f32), 1.0f32)
+                                }
+                                let child_mask: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+                                match child_rule {
+                                    .Crease => {
+                                        child_mask.push((v, 0.75f32))
+                                        child_mask.push((child_edges[0u64].0, 0.125f32))
+                                        child_mask.push((child_edges[1u64].0, 0.125f32))
+                                    }
+                                    .Corner => child_mask.push((v, 1.0f32))
+                                    .Smooth => {
+                                        child_mask = msb_smooth_vertex_atom(
+                                            v,
+                                            cur_topo,
+                                            edges.view_of(),
+                                            inc_edges.view_of(),
+                                            inc_faces.view_of(),
+                                        )?
+                                    }
+                                }
+                                atom = msb_blend_atoms(
+                                    parent_mask.view_of(),
+                                    p_weight,
+                                    child_mask.view_of(),
+                                    1.0f32 - p_weight,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            msb_append_composed(
+                atom.view_of(),
+                off.view_of(),
+                ids.view_of(),
+                weights.view_of(),
+                mut new_off,
+                mut new_ids,
+                mut new_w,
+            )?
+            vi = vi + 1u64
+        }
+
+        let esi = 0u64
+        while esi < e_count {
+            let s = edge_sharp[esi]
+            if esi > std.u32.MAX.to_u64() {
+                fail err("subsurf: too many edges")
+            }
+            let ed = msb_edge_at(edges.view_of(), esi.to_u32())?
+            let atom: Vec<(u32, f32)> = Vec.new<(u32, f32)>()
+            if simple {
+                atom.push((ed.a, 0.5f32))
+                atom.push((ed.b, 0.5f32))
+            } else if ed.face_count == 2u32 && !ed.flipped {
+                if s <= 0.0f32 {
+                    atom.push((ed.a, 0.25f32))
+                    atom.push((ed.b, 0.25f32))
+                    let f0 = ed.f0.to_u64()
+                    let f1 = ed.f1.to_u64()
+                    let face_pair: [u64; 2] = [f0, f1]
+                    let fpi = 0u64
+                    while fpi < 2u64 {
+                        let face_id = face_pair[fpi]
+                        if face_id >= f_count_u {
+                            fail err("subsurf: invalid adjacent face")
+                        }
+                        let face = cur_topo.face(face_id)
+                        let w = 0.25f32 / face.len().to_f32()
+                        let j = 0u64
+                        while j < face.len() {
+                            msb_add_contrib(mut atom, face[j], w)
+                            j = j + 1u64
+                        }
+                        fpi = fpi + 1u64
+                    }
+                    atom = msb_normalize_atom(move atom)
+                } else if s >= 1.0f32 {
+                    atom.push((ed.a, 0.5f32))
+                    atom.push((ed.b, 0.5f32))
+                } else {
+                    let w_end = 0.25f32 + 0.25f32 * s
+                    atom.push((ed.a, w_end))
+                    atom.push((ed.b, w_end))
+                    let face_w = 0.25f32 * (1.0f32 - s)
+                    let f0 = ed.f0.to_u64()
+                    let f1 = ed.f1.to_u64()
+                    let face_pair: [u64; 2] = [f0, f1]
+                    let fpi = 0u64
+                    while fpi < 2u64 {
+                        let face_id = face_pair[fpi]
+                        if face_id >= f_count_u {
+                            fail err("subsurf: invalid adjacent face")
+                        }
+                        let face = cur_topo.face(face_id)
+                        let w = face_w / face.len().to_f32()
+                        let j = 0u64
+                        while j < face.len() {
+                            msb_add_contrib(mut atom, face[j], w)
+                            j = j + 1u64
+                        }
+                        fpi = fpi + 1u64
+                    }
+                    atom = msb_normalize_atom(move atom)
+                }
+            } else {
+                atom.push((ed.a, 0.5f32))
+                atom.push((ed.b, 0.5f32))
+            }
+            msb_append_composed(
+                atom.view_of(),
+                off.view_of(),
+                ids.view_of(),
+                weights.view_of(),
+                mut new_off,
+                mut new_ids,
+                mut new_w,
+            )?
+            esi = esi + 1u64
+        }
+
+        let next_sharp = Map.new<u64, f32>()
+        if !simple {
+            let ei = 0u64
+            while ei < edges.len() {
+                let ed = edges[ei]
+                if ed.face_count == 2u32 && !ed.flipped {
+                    let s = edge_sharp[ei]
+                    if s > 0.0f32 {
+                        let child = msb_decrement_sharpness(s)
+                        if child > 0.0f32 {
+                            if ei > std.u32.MAX.to_u64() {
+                                fail err("subsurf: too many edges")
+                            }
+                            let ei_u = ei.to_u32()
+                            let ep = cur_v_u + ei_u
+                            next_sharp.insert(msb_edge_key_u64(ed.a, ep), child)
+                            next_sharp.insert(msb_edge_key_u64(ep, ed.b), child)
+                        }
+                    }
+                }
+                ei = ei + 1u64
+            }
+        }
+
+        let fp_i = 0u64
+        while fp_i < f_count_u {
+            let face = cur_topo.face(fp_i)
+            let w = 1.0f32 / face.len().to_f32()
+            let a: Vec<(u32, f32)> = Vec.with_capacity(face.len())
+            let j = 0u64
+            while j < face.len() {
+                msb_add_contrib(mut a, face[j], w)
+                j = j + 1u64
+            }
+            let atom = msb_normalize_atom(move a)
+            msb_append_composed(
+                atom.view_of(),
+                off.view_of(),
+                ids.view_of(),
+                weights.view_of(),
+                mut new_off,
+                mut new_ids,
+                mut new_w,
+            )?
+            fp_i = fp_i + 1u64
+        }
+        if new_off.len() != new_v + 1u64 {
+            fail err("subsurf: stencil offset count mismatch")
+        }
+
+        let new_indices: Vec<u32> = Vec.with_capacity(new_idx_len)
+        let new_face_offsets: Vec<u32> = Vec.with_capacity(new_face_count + 1u64)
+        new_face_offsets.push(0u32)
+        let new_owner: Vec<u32> = Vec.with_capacity(new_face_count)
+        let nfi = 0u64
+        while nfi < f_count_u {
+            if nfi >= cur_owner.len() {
+                fail err("subsurf: missing face owner")
+            }
+            let owner = cur_owner[nfi]
+            if nfi > std.u32.MAX.to_u64() {
+                fail err("subsurf: too many faces")
+            }
+            let fi_u = nfi.to_u32()
+            let fp = cur_v_u + e_count_u + fi_u
+            let face = cur_topo.face(nfi)
+            let n = face.len()
+            let i = 0u64
+            while i < n {
+                let v = face[i]
+                let v_next = face[(i + 1u64) % n]
+                let v_prev = face[(i + n - 1u64) % n]
+                let e_next = match edge_map.lookup(msb_edge_key_u64(v, v_next)) {
+                    .Some(found) => found
+                    .None => fail err("subsurf: missing edge")
+                }
+                let e_prev = match edge_map.lookup(msb_edge_key_u64(v_prev, v)) {
+                    .Some(found) => found
+                    .None => fail err("subsurf: missing edge")
+                }
+                new_indices.push(v)
+                new_indices.push(cur_v_u + e_next)
+                new_indices.push(fp)
+                new_indices.push(cur_v_u + e_prev)
+                if new_indices.len() > std.u32.MAX.to_u64() {
+                    fail err("subsurf: index overflow")
+                }
+                new_face_offsets.push(new_indices.len().to_u32())
+                new_owner.push(owner)
+                i = i + 1u64
+            }
+            nfi = nfi + 1u64
+        }
+        if new_indices.len() != new_idx_len {
+            fail err("subsurf: index count mismatch")
+        }
+        if new_owner.len() != new_face_count {
+            fail err("subsurf: face owner count mismatch")
+        }
+
+        cur_v = new_v
+        cur_faces = new_face_count
+        cur_topo = Topology {
+            indices: move new_indices
+            face_offsets: move new_face_offsets
+        }
+        cur_owner = move new_owner
+        off = move new_off
+        ids = move new_ids
+        weights = move new_w
+        prev_sharp = move next_sharp
+        level = level + 1u32
+    }
+
+    let sharp_edges: Vec<(u32, u32, f32)> = Vec.new<(u32, u32, f32)>()
+    let keys = prev_sharp.keys()
+    let ki = 0u64
+    while ki < keys.len() {
+        let key = keys[ki]
+        let s = prev_sharp.lookup(key) ?? 0.0f32
+        if s > 0.0f32 {
+            let a = (key >> 32u64).to_u32()
+            let b = (key & 0xffffffffu64).to_u32()
+            sharp_edges.push((a, b, s))
+        }
+        ki = ki + 1u64
+    }
+    sharp_edges.sort_by { a, b => {
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else if a.0 > b.0 {
+            std.Ordering.Greater
+        } else if a.1 < b.1 {
+            std.Ordering.Less
+        } else if a.1 > b.1 {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    } }
+    msb_Plan {
+        offsets: move off
+        ids: move ids
+        weights: move weights
+        topology: move cur_topo
+        face_owner: move cur_owner
+        vertex_count: cur_v
+        sharp_edges: move sharp_edges
+    }
+}
+
+pub fn Subsurf.apply(s: Subsurf, mut e: Engine, m: Mesh) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let empty: Vec<(u32, u32, f32)> = Vec.new<(u32, u32, f32)>()
+    let pair = s.apply_with_creases(mut e, m, empty.view_of())?
+    let (mesh, sharp) = pair
+    let _ = sharp
+    mesh
+}
+
+pub fn Subsurf.apply_with_creases(
+    s: Subsurf,
+    mut e: Engine,
+    m: Mesh,
+    creases: [(u32, u32, f32)],
+) -> (Mesh, Vec<(u32, u32, f32)>) needs { graphics.gpu.Gpu } fails { Error } {
+    m.validate()?
+    let orig_v = m.vertex_count()
+    if s.levels == 0u32 || orig_v == 0u64 || m.topology.face_count() == 0u64 {
+        let empty: Vec<(u32, u32, f32)> = Vec.new<(u32, u32, f32)>()
+        return (m.clone(), move empty)
+    }
+    if !(m.uvs.is_empty() || m.uvs.len() == orig_v) {
+        fail err("subsurf: uv count does not match vertex count")
+    }
+
+    let out_faces = m.topology.indices.len()
+    let li = 1u32
+    while li < s.levels {
+        let _ = check_size(out_faces)?
+        out_faces = out_faces * 4u64
+        li = li + 1u32
+    }
+    let _ = check_size(out_faces)?
+    let plan = msb_build_plan(m, s.levels, s.simple, creases)?
+    let sharp_edges = plan.sharp_edges.clone()
+
+    let out_pair: (Buf, Buf) = if e.is_gpu() {
+        let off_buf = e.upload_u32(plan.offsets.view_of())?
+        defer { e.release(off_buf) }
+        let id_buf = e.upload_u32(plan.ids.view_of())?
+        defer { e.release(id_buf) }
+        let w_buf = e.upload_f32(plan.weights.view_of())?
+        defer { e.release(w_buf) }
+        let uv_dummy = m.uvs.is_empty()
+        let uv_in: Buf = if uv_dummy {
+            let zeros: Vec<Vec2> = Vec.filled(orig_v, Vec2.ZERO)
+            e.upload_vec2(zeros.view_of())?
+        } else {
+            m.uvs.clone()
+        }
+        defer { if uv_dummy { e.release(uv_in) } }
+        let out_pos = e.alloc(plan.vertex_count, 4u32)?
+        let out_uv = e.alloc(plan.vertex_count, 2u32)?
+        let out_verts = check_size(plan.vertex_count)?
+        e.dispatch(
+            KernelId.Subsurf,
+            plan.vertex_count,
+            [
+                BufBind.ro_f32(0u32, m.positions.clone())
+                BufBind.ro_f32(1u32, uv_in.clone())
+                BufBind.ro_f32(2u32, w_buf.clone())
+                BufBind.ro_u32(0u32, off_buf.clone())
+                BufBind.ro_u32(1u32, id_buf.clone())
+                BufBind.rw_f32(0u32, out_pos.clone())
+                BufBind.rw_f32(1u32, out_uv.clone())
+            ],
+            [out_verts, 0u32, 0u32, 0u32],
+        )?
+        (move out_pos, move out_uv)
+    } else {
+        let src_pos = m.positions.cpu_vec4()?
+        if src_pos.len() < orig_v {
+            fail err("subsurf: position buffer is too short")
+        }
+        let has_uv = !m.uvs.is_empty()
+        let src_uv: Vec<Vec2> = if has_uv {
+            m.uvs.cpu_vec2()?
+        } else {
+            Vec.new<Vec2>()
+        }
+        if has_uv && src_uv.len() < orig_v {
+            fail err("subsurf: uv buffer is too short")
+        }
+        let out_pos: Vec<Vec4> = Vec.with_capacity(plan.vertex_count)
+        let out_uv: Vec<Vec2> = Vec.with_capacity(plan.vertex_count)
+        let i = 0u64
+        while i < plan.vertex_count {
+            if i >= plan.offsets.len() {
+                fail err("subsurf: missing stencil offset")
+            }
+            let start = plan.offsets[i].to_u64()
+            if i + 1u64 >= plan.offsets.len() {
+                fail err("subsurf: missing stencil offset")
+            }
+            let end = plan.offsets[i + 1u64].to_u64()
+            let p: Vec4 = Vec4.ZERO
+            let uv: Vec2 = Vec2.ZERO
+            let k = start
+            while k < end {
+                if k >= plan.ids.len() {
+                    fail err("subsurf: missing stencil id")
+                }
+                let id = plan.ids[k].to_u64()
+                if k >= plan.weights.len() {
+                    fail err("subsurf: missing stencil weight")
+                }
+                let w = plan.weights[k]
+                if id >= src_pos.len() {
+                    fail err("subsurf: stencil vertex out of range")
+                }
+                let sp = src_pos[id]
+                p = Vec4.add(p, Vec4.scale(sp, w))
+                if has_uv {
+                    if id >= src_uv.len() {
+                        fail err("subsurf: stencil uv out of range")
+                    }
+                    let suv = src_uv[id]
+                    uv = Vec2.add(uv, Vec2.scale(suv, w))
+                }
+                k = k + 1u64
+            }
+            p.w = 1.0f32
+            out_pos.push(p)
+            out_uv.push(uv)
+            i = i + 1u64
+        }
+        let uploaded_pos = e.upload_vec4(out_pos.view_of())?
+        let uploaded_uv = e.upload_vec2(out_uv.view_of())?
+        (move uploaded_pos, move uploaded_uv)
+    }
+    let (out_pos, out_uv) = out_pair
+
+    let out_materials = gather(mut e, m.materials, plan.face_owner.view_of())?
+    let out_smooth = gather(mut e, m.smooth, plan.face_owner.view_of())?
+    let mesh = Mesh.from_parts(
+        mut e,
+        move out_pos,
+        move out_uv,
+        plan.topology.clone(),
+        move out_materials,
+        move out_smooth,
+    )?
+    (move mesh, move sharp_edges)
+}
+
+pub fn Subsurf.face_owner(s: Subsurf, m: Mesh) -> Vec<u32> fails { Error } {
+    m.validate()?
+    let faces = m.topology.face_count()
+    if s.levels == 0u32 || m.vertex_count() == 0u64 || faces == 0u64 {
+        let out: Vec<u32> = Vec.with_capacity(faces)
+        let i = 0u64
+        while i < faces {
+            out.push(i.to_u32())
+            i = i + 1u64
+        }
+        return move out
+    }
+    let empty: Vec<(u32, u32, f32)> = Vec.new<(u32, u32, f32)>()
+    let plan = msb_build_plan(m, s.levels, s.simple, empty.view_of())?
+    plan.face_owner.clone()
+}
+
+pub fn Subsurf.interpolate_points(
+    s: Subsurf,
+    m: Mesh,
+    values: [f32],
+    components: u64,
+) -> Vec<f32> fails { Error } {
+    m.validate()?
+    let vc = m.vertex_count()
+    let total: u64 = if components != 0u64 && vc > 0xffffffffffffffffu64 / components {
+        fail err("subsurf: point value count does not match vertex count")
+    } else {
+        vc * components
+    }
+    if values.len() != total {
+        fail err("subsurf: point value count does not match vertex count")
+    }
+    if s.levels == 0u32 || vc == 0u64 || m.topology.face_count() == 0u64 {
+        return values.to_vec()
+    }
+    let empty: Vec<(u32, u32, f32)> = Vec.new<(u32, u32, f32)>()
+    let plan = msb_build_plan(m, s.levels, s.simple, empty.view_of())?
+    if components != 0u64 && plan.vertex_count > 0xffffffffffffffffu64 / components {
+        fail err("subsurf: output point count overflow")
+    }
+    let out: Vec<f32> = Vec.with_capacity(plan.vertex_count * components)
+    let i = 0u64
+    while i < plan.vertex_count {
+        if i >= plan.offsets.len() {
+            fail err("subsurf: missing stencil offset")
+        }
+        let start = plan.offsets[i].to_u64()
+        if i + 1u64 >= plan.offsets.len() {
+            fail err("subsurf: missing stencil offset")
+        }
+        let end = plan.offsets[i + 1u64].to_u64()
+        let acc: Vec<f32> = Vec.filled(components, 0.0f32)
+        let k = start
+        while k < end {
+            if k >= plan.ids.len() {
+                fail err("subsurf: missing stencil id")
+            }
+            let id = plan.ids[k].to_u64()
+            if k >= plan.weights.len() {
+                fail err("subsurf: missing stencil weight")
+            }
+            let weight = plan.weights[k]
+            if id >= vc {
+                fail err("subsurf: stencil vertex out of range")
+            }
+            let base = id * components
+            let c = 0u64
+            while c < components {
+                acc[c] = acc[c] + values[base + c] * weight
+                c = c + 1u64
+            }
+            k = k + 1u64
+        }
+        let ci = 0u64
+        while ci < components {
+            if !std.f32.is_finite(acc[ci]) {
+                fail err("subsurf: non-finite interpolated point")
+            }
+            out.push(acc[ci])
+            ci = ci + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn Subsurf.interpolate_points_scalar(
+    s: Subsurf,
+    m: Mesh,
+    values: [f32],
+) -> Vec<f32> fails { Error } {
+    s.interpolate_points(m, values, 1u64)?
+}
+
+pub fn Subsurf.interpolate_points_vec4(
+    s: Subsurf,
+    m: Mesh,
+    values: [Vec4],
+) -> Vec<Vec4> fails { Error } {
+    let flat: Vec<f32> = Vec.with_capacity(values.len() * 4u64)
+    let i = 0u64
+    while i < values.len() {
+        let v = values[i]
+        flat.push(v.x)
+        flat.push(v.y)
+        flat.push(v.z)
+        flat.push(v.w)
+        i = i + 1u64
+    }
+    let out = s.interpolate_points(m, flat.view_of(), 4u64)?
+    let res: Vec<Vec4> = Vec.with_capacity(out.len() / 4u64)
+    let j = 0u64
+    while j + 3u64 < out.len() {
+        res.push(Vec4.new(out[j], out[j + 1u64], out[j + 2u64], out[j + 3u64]))
+        j = j + 4u64
+    }
+    res
+}
+
+pub fn Subsurf.interpolate_points_vec3(
+    s: Subsurf,
+    m: Mesh,
+    values: [Vec3],
+) -> Vec<Vec3> fails { Error } {
+    let flat: Vec<f32> = Vec.with_capacity(values.len() * 3u64)
+    let i = 0u64
+    while i < values.len() {
+        let v = values[i]
+        flat.push(v.x)
+        flat.push(v.y)
+        flat.push(v.z)
+        i = i + 1u64
+    }
+    let out = s.interpolate_points(m, flat.view_of(), 3u64)?
+    let res: Vec<Vec3> = Vec.with_capacity(out.len() / 3u64)
+    let j = 0u64
+    while j + 2u64 < out.len() {
+        res.push(Vec3.new(out[j], out[j + 1u64], out[j + 2u64]))
+        j = j + 3u64
+    }
+    res
+}
+
+pub fn Subsurf.interpolate_points_vec2(
+    s: Subsurf,
+    m: Mesh,
+    values: [Vec2],
+) -> Vec<Vec2> fails { Error } {
+    let flat: Vec<f32> = Vec.with_capacity(values.len() * 2u64)
+    let i = 0u64
+    while i < values.len() {
+        let v = values[i]
+        flat.push(v.x)
+        flat.push(v.y)
+        i = i + 1u64
+    }
+    let out = s.interpolate_points(m, flat.view_of(), 2u64)?
+    let res: Vec<Vec2> = Vec.with_capacity(out.len() / 2u64)
+    let j = 0u64
+    while j + 1u64 < out.len() {
+        res.push(Vec2.new(out[j], out[j + 1u64]))
+        j = j + 2u64
+    }
+    res
+}

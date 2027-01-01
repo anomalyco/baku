@@ -1,0 +1,598 @@
+// Core ba_geonodes_gpu compute kernels: Fill, Gather, FaceNormals,
+// VertexNormals, Transform, and the FieldSetPosition bytecode VM. Faithful
+// port of the reference WGSL/CPU logic with 2D linear dispatch.
+
+namespace ba_geonodes_gpu
+
+// ---------------------------------------------------------------------------
+// Shared math helpers
+// ---------------------------------------------------------------------------
+
+priv fn kcr_div_guard(x: graphics.shaders.Scalar, y: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let valid = y.abs().gt(graphics.shaders.f(1.0e-12f32))
+    let num = valid.select(x, graphics.shaders.f(0.0f32))
+    let den = valid.select(y, graphics.shaders.f(1.0f32))
+    num.div(den)
+}
+
+priv fn kcr_div3(a: graphics.shaders.Vec3, b: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(
+        kcr_div_guard(a.x, b.x),
+        kcr_div_guard(a.y, b.y),
+        kcr_div_guard(a.z, b.z)
+    )
+}
+
+priv fn kcr_clamp3(a: graphics.shaders.Vec3, lo: graphics.shaders.Vec3, hi: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(
+        a.x.max(lo.x).min(hi.x),
+        a.y.max(lo.y).min(hi.y),
+        a.z.max(lo.z).min(hi.z)
+    )
+}
+
+priv fn kcr_sin3(a: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(a.x.sin(), a.y.sin(), a.z.sin())
+}
+
+priv fn kcr_cos3(a: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(a.x.cos(), a.y.cos(), a.z.cos())
+}
+
+priv fn kcr_any_gt3(a: graphics.shaders.Vec3, t: graphics.shaders.Scalar) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.gt(t).or(a.y.gt(t)).or(a.z.gt(t))
+}
+
+priv fn kcr_max_abs3(a: graphics.shaders.Vec3) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let v = a.abs()
+    v.x.max(v.y.max(v.z))
+}
+
+priv fn kcr_shrink_comp(x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let bits = x.as_uint()
+    let shifted = bits.sub(graphics.shaders.u(0x00800000u32))
+    let shrunk = shifted.as_f32()
+    let half = x.mul(graphics.shaders.f(0.5f32))
+    x.abs().gt(graphics.shaders.f(1.0e30f32)).select(shrunk, half)
+}
+
+priv fn kcr_shrink(v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    graphics.shaders.vec(
+        kcr_shrink_comp(v.x),
+        kcr_shrink_comp(v.y),
+        kcr_shrink_comp(v.z)
+    )
+}
+
+priv fn kcr_field_unit(a: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let len = a.dot(a).sqrt()
+    let valid = len.gt(graphics.shaders.f(0.0f32))
+    let den = valid.select(len, graphics.shaders.f(1.0f32))
+    let q = a.div(graphics.shaders.splat(den))
+    valid.select_vec3(q, graphics.shaders.splat(graphics.shaders.f(0.0f32)))
+}
+
+priv fn kcr_normalize_or_zero3(v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let d = v.dot(v)
+    let valid = d.gt(graphics.shaders.f(0.0f32))
+    let len = d.sqrt()
+    let den = valid.select(len, graphics.shaders.f(1.0f32))
+    let q = v.div(graphics.shaders.splat(den))
+    valid.select_vec3(q, graphics.shaders.splat(graphics.shaders.f(0.0f32)))
+}
+
+priv fn kcr_normalize_or_zero4(v: graphics.shaders.Vec4) -> graphics.shaders.Vec4 needs { graphics.shaders.Build } {
+    let d = v.dot(v)
+    let valid = d.gt(graphics.shaders.f(0.0f32))
+    let len = d.sqrt()
+    let den = valid.select(len, graphics.shaders.f(1.0f32))
+    let q = v.div(graphics.shaders.vec4(den, den, den, den))
+    valid.select_vec4(q, graphics.shaders.vec4(
+        graphics.shaders.f(0.0f32),
+        graphics.shaders.f(0.0f32),
+        graphics.shaders.f(0.0f32),
+        graphics.shaders.f(0.0f32)
+    ))
+}
+
+priv fn kcr_vertex_unit(d: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let big = kcr_any_gt3(d.abs(), graphics.shaders.f(1.0e30f32))
+    let a = big.select_vec3(d.times(graphics.shaders.f(1.0e-20f32)), d)
+    let av = a.abs()
+    let size = av.x.max(av.y.max(av.z))
+    let size_pos = size.gt(graphics.shaders.f(0.0f32))
+    let safe_size = size_pos.select(size, graphics.shaders.f(1.0f32))
+    let scaled = a.div(graphics.shaders.splat(safe_size))
+    let cond = size_pos.and(size.gt(graphics.shaders.f(1.0e8f32)).or(size.lt(graphics.shaders.f(1.0e-8f32))))
+    let v = cond.select_vec3(scaled, a)
+    kcr_normalize_or_zero3(v)
+}
+
+priv fn kcr_edge(a: graphics.shaders.Vec3, b: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let big = kcr_any_gt3(k_max3(k_abs3(a), k_abs3(b)), graphics.shaders.f(1.0e30f32))
+    let delta = big.select_vec3(kcr_shrink(a).sub(kcr_shrink(b)), a.sub(b))
+    kcr_vertex_unit(delta)
+}
+
+priv fn kcr_angle(u: graphics.shaders.Vec3, v: graphics.shaders.Vec3) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let x = u.dot(v)
+    let m = graphics.shaders.f(1.0f32).sub(graphics.shaders.f(1.0f32).sub(x.abs().min(graphics.shaders.f(1.0f32))))
+    let d = u.sub(v.times(x.sign()))
+    let dv = d.abs()
+    let peak = dv.x.max(dv.y.max(dv.z))
+    let adj = peak.gt(graphics.shaders.f(0.0f32)).and(peak.lt(graphics.shaders.f(1.0e-8f32)))
+    let safe_peak = adj.select(peak, graphics.shaders.f(1.0f32))
+    let dscaled = d.div(graphics.shaders.splat(safe_peak))
+    let len_adj = dscaled.dot(dscaled).sqrt().mul(peak)
+    let len = adj.select(len_adj, d.dot(d).sqrt())
+    let half_chord = m.gt(graphics.shaders.f(0.9f32)).select(
+        len.mul(graphics.shaders.f(0.70710678f32)),
+        graphics.shaders.f(1.0f32).sub(m).sqrt()
+    )
+    let q1 = m.mul(graphics.shaders.f(0.02164095f32))
+    let q2 = graphics.shaders.f(0.077980478f32).sub(q1)
+    let q3 = m.mul(q2)
+    let q4 = graphics.shaders.f(-0.213300989f32).add(q3)
+    let q5 = m.mul(q4)
+    let poly = graphics.shaders.f(1.5707963267f32).add(q5)
+    let a = half_chord.mul(poly)
+    x.lt(graphics.shaders.f(0.0f32)).select(graphics.shaders.f(3.141592654f32).sub(a), a)
+}
+
+priv fn kcr_compare_value(aux: graphics.shaders.Uint, av: graphics.shaders.Scalar, bv: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let one = graphics.shaders.f(1.0f32)
+    let zero = graphics.shaders.f(0.0f32)
+    let eqf = av.eq(bv).select(one, zero)
+    let nef = av.eq(bv).not().select(one, zero)
+    let ltf = av.lt(bv).select(one, zero)
+    let lef = av.le(bv).select(one, zero)
+    let gtf = av.gt(bv).select(one, zero)
+    let gef = av.ge(bv).select(one, zero)
+    let r5 = aux.eq(graphics.shaders.u(5u32)).select(gef, zero)
+    let r4 = aux.eq(graphics.shaders.u(4u32)).select(gtf, r5)
+    let r3 = aux.eq(graphics.shaders.u(3u32)).select(lef, r4)
+    let r2 = aux.eq(graphics.shaders.u(2u32)).select(ltf, r3)
+    let r1 = aux.eq(graphics.shaders.u(1u32)).select(nef, r2)
+    aux.eq(graphics.shaders.u(0u32)).select(eqf, r1)
+}
+
+// ---------------------------------------------------------------------------
+// VM register file helpers (32 local registers plus spill buffer)
+// ---------------------------------------------------------------------------
+
+priv fn kcr_reg_load(rx: graphics.shaders.LocalArrayF32, ry: graphics.shaders.LocalArrayF32, rz: graphics.shaders.LocalArrayF32, spill: graphics.shaders.RWBufferF32, r: graphics.shaders.Uint, local_v: graphics.shaders.Uint, spill_stride: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let lx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let ly = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    let lz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+    graphics.shaders.begin_if(r.lt(graphics.shaders.u(FIELD_LOCAL_REGS)))
+        lx.set(rx.load(r))
+        ly.set(ry.load(r))
+        lz.set(rz.load(r))
+    graphics.shaders.begin_else()
+        let base = r.sub(graphics.shaders.u(FIELD_LOCAL_REGS)).mul(spill_stride).add(local_v).mul(graphics.shaders.u(3u32))
+        lx.set(spill.load(base))
+        ly.set(spill.load(base.add(graphics.shaders.u(1u32))))
+        lz.set(spill.load(base.add(graphics.shaders.u(2u32))))
+    graphics.shaders.end_if()
+    graphics.shaders.vec(lx.get(), ly.get(), lz.get())
+}
+
+priv fn kcr_reg_store(rx: graphics.shaders.LocalArrayF32, ry: graphics.shaders.LocalArrayF32, rz: graphics.shaders.LocalArrayF32, spill: graphics.shaders.RWBufferF32, r: graphics.shaders.Uint, v: graphics.shaders.Vec3, local_v: graphics.shaders.Uint, spill_stride: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.begin_if(r.lt(graphics.shaders.u(FIELD_LOCAL_REGS)))
+        rx.store(r, v.x)
+        ry.store(r, v.y)
+        rz.store(r, v.z)
+    graphics.shaders.begin_else()
+        let base = r.sub(graphics.shaders.u(FIELD_LOCAL_REGS)).mul(spill_stride).add(local_v).mul(graphics.shaders.u(3u32))
+        spill.store(base, v.x)
+        spill.store(base.add(graphics.shaders.u(1u32)), v.y)
+        spill.store(base.add(graphics.shaders.u(2u32)), v.z)
+    graphics.shaders.end_if()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 0: Fill
+// ---------------------------------------------------------------------------
+
+pub fn prog_fill() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let value = graphics.shaders.u_input(2u32)
+        let out = graphics.shaders.rw_buffer_u32(0u32)
+        let i = k_linear_id_64(count, rg)
+        out.store(i, value)
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 1: Gather
+// ---------------------------------------------------------------------------
+
+pub fn prog_gather() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let id_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let elem_words = graphics.shaders.u_input(2u32)
+        let out = graphics.shaders.rw_buffer_u32(0u32)
+        let output_index = k_linear_id_64(id_count, rg)
+        let source_index = graphics.shaders.load_raw_u32(1u32, output_index)
+        let out_base = output_index.mul(elem_words)
+        let src_base = source_index.mul(elem_words)
+        let w = graphics.shaders.begin_for(graphics.shaders.u(0u32), elem_words, 0xffffffffu32)
+            out.store(out_base.add(w), graphics.shaders.load_raw_u32(0u32, src_base.add(w)))
+        graphics.shaders.end_for()
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 2: FaceNormals
+// ---------------------------------------------------------------------------
+
+pub fn prog_face_normals() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let face_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let slot_pos = 0u32
+        let slot_idx = 0u32
+        let slot_offsets = 1u32
+        let out_n = graphics.shaders.rw_buffer_f32(0u32)
+        let f = k_linear_id_64(face_count, rg)
+        let start = graphics.shaders.load_raw_u32(slot_offsets, f)
+        let end = graphics.shaders.load_raw_u32(slot_offsets, f.add(graphics.shaders.u(1u32)))
+        let origin_idx = graphics.shaders.load_raw_u32(slot_idx, start)
+        let origin = kcr_shrink(k_load_vec3_from_vec4(slot_pos, origin_idx))
+        let ex = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let ey = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let ez = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let j = graphics.shaders.begin_for(start.add(graphics.shaders.u(1u32)), end, 0xffffffffu32)
+            let pidx = graphics.shaders.load_raw_u32(slot_idx, j)
+            let pp = k_load_vec3_from_vec4(slot_pos, pidx)
+            let ext = k_abs3(kcr_shrink(pp).sub(origin))
+            ex.set(ex.get().max(ext.x))
+            ey.set(ey.get().max(ext.y))
+            ez.set(ez.get().max(ext.z))
+        graphics.shaders.end_for()
+        let size = ex.get().max(ey.get().max(ez.get()))
+        let factor = graphics.shaders.local_f32(graphics.shaders.f(1.0f32))
+        let c1 = size.gt(graphics.shaders.f(1.0e30f32))
+        let c2 = size.gt(graphics.shaders.f(1.0e8f32))
+        let c3 = size.gt(graphics.shaders.f(0.0f32)).and(size.lt(graphics.shaders.f(1.0e-8f32)))
+        graphics.shaders.begin_if(c1)
+            factor.set(graphics.shaders.f(1.0e-30f32))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(c1.not().and(c2))
+            factor.set(graphics.shaders.f(1.0e6f32).div(size))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(c1.not().and(c2.not()).and(c3))
+            factor.set(graphics.shaders.f(1.0f32).div(size.max(graphics.shaders.f(std.f32.MIN_POSITIVE))))
+        graphics.shaders.end_if()
+        let nx = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let ny = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let nz = graphics.shaders.local_f32(graphics.shaders.f(0.0f32))
+        let hi = end.gt(graphics.shaders.u(1u32)).select_uint(end.sub(graphics.shaders.u(1u32)), graphics.shaders.u(0u32))
+        let j2 = graphics.shaders.begin_for(start.add(graphics.shaders.u(1u32)), hi, 0xffffffffu32)
+            let ia = graphics.shaders.load_raw_u32(slot_idx, j2)
+            let ib = graphics.shaders.load_raw_u32(slot_idx, j2.add(graphics.shaders.u(1u32)))
+            let pa = kcr_shrink(k_load_vec3_from_vec4(slot_pos, ia)).sub(origin)
+            let pb = kcr_shrink(k_load_vec3_from_vec4(slot_pos, ib)).sub(origin)
+            let fac = factor.get()
+            let cr = pa.times(fac).cross(pb.times(fac))
+            nx.set(nx.get().add(cr.x))
+            ny.set(ny.get().add(cr.y))
+            nz.set(nz.get().add(cr.z))
+        graphics.shaders.end_for()
+        let nvec = graphics.shaders.vec(nx.get(), ny.get(), nz.get())
+        let peak = kcr_max_abs3(nvec)
+        let scale_cond = peak.gt(graphics.shaders.f(0.0f32)).and(
+            peak.lt(graphics.shaders.f(1.0e-8f32)).or(peak.gt(graphics.shaders.f(1.0e8f32)))
+        )
+        let safe_peak = scale_cond.select(peak, graphics.shaders.f(1.0f32))
+        let normal = scale_cond.select_vec3(nvec.div(graphics.shaders.splat(safe_peak)), nvec)
+        let unit_n = kcr_normalize_or_zero3(normal)
+        k_store_vec4(out_n, f, unit_n.x, unit_n.y, unit_n.z, graphics.shaders.f(0.0f32))
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 3: VertexNormals
+// ---------------------------------------------------------------------------
+
+pub fn prog_vertex_normals() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let vert_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let slot_pos = 0u32
+        let slot_face = 1u32
+        let slot_offsets = 0u32
+        let slot_corner = 1u32
+        let out_n = graphics.shaders.rw_buffer_f32(0u32)
+        let i = k_linear_id_64(vert_count, rg)
+        let start = graphics.shaders.load_raw_u32(slot_offsets, i)
+        let end = graphics.shaders.load_raw_u32(slot_offsets, i.add(graphics.shaders.u(1u32)))
+        graphics.shaders.begin_if(end.eq(start.add(graphics.shaders.u(1u32))))
+            let c0 = graphics.shaders.load_raw_u32(slot_corner, start.mul(graphics.shaders.u(3u32)))
+            let fv = k_load_vec4(slot_face, c0)
+            k_store_vec4v(out_n, i, fv)
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let origin = k_load_vec3_from_vec4(slot_pos, i)
+        let init_n = start.eq(end).select_vec3(origin, graphics.shaders.splat(graphics.shaders.f(0.0f32)))
+        let nx = graphics.shaders.local_f32(init_n.x)
+        let ny = graphics.shaders.local_f32(init_n.y)
+        let nz = graphics.shaders.local_f32(init_n.z)
+        let k = graphics.shaders.begin_for(start, end, 0xffffffffu32)
+            let three_k = k.mul(graphics.shaders.u(3u32))
+            let c0 = graphics.shaders.load_raw_u32(slot_corner, three_k)
+            let c1 = graphics.shaders.load_raw_u32(slot_corner, three_k.add(graphics.shaders.u(1u32)))
+            let c2 = graphics.shaders.load_raw_u32(slot_corner, three_k.add(graphics.shaders.u(2u32)))
+            let pa = k_load_vec3_from_vec4(slot_pos, c1)
+            let pb = k_load_vec3_from_vec4(slot_pos, c2)
+            let ea = kcr_edge(pa, origin)
+            let eb = kcr_edge(pb, origin)
+            let ang = kcr_angle(ea, eb)
+            let fn3 = k_load_vec3_from_vec4(slot_face, c0)
+            let contrib = fn3.times(ang)
+            nx.set(nx.get().add(contrib.x))
+            ny.set(ny.get().add(contrib.y))
+            nz.set(nz.get().add(contrib.z))
+        graphics.shaders.end_for()
+        let nvec = graphics.shaders.vec(nx.get(), ny.get(), nz.get())
+        let un = kcr_vertex_unit(nvec)
+        k_store_vec4(out_n, i, un.x, un.y, un.z, graphics.shaders.f(0.0f32))
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 4: Transform
+// ---------------------------------------------------------------------------
+
+pub fn prog_transform() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let vert_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let dst_p = graphics.shaders.rw_buffer_f32(0u32)
+        let dst_n = graphics.shaders.rw_buffer_f32(1u32)
+        let i = k_linear_id_64(vert_count, rg)
+        let xform = k_load_mat4(2u32, graphics.shaders.u(0u32))
+        let normal_xform = k_load_mat4(2u32, graphics.shaders.u(1u32))
+        let src_p = k_load_vec4(0u32, i)
+        let src_n = k_load_vec4(1u32, i)
+        let n4 = k_mat4_mul_vec4(normal_xform, src_n)
+        let out_n = kcr_normalize_or_zero4(n4)
+        k_store_vec4v(dst_n, i, out_n)
+        let p3 = src_p.xyz()
+        let p4 = graphics.shaders.vec4(p3.x, p3.y, p3.z, graphics.shaders.f(1.0f32))
+        let q = k_mat4_mul_vec4(xform, p4)
+        k_store_vec4(dst_p, i, q.x, q.y, q.z, graphics.shaders.f(1.0f32))
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 5: FieldSetPosition bytecode VM (29 opcodes, 8 u32 words/instr)
+// ---------------------------------------------------------------------------
+
+pub fn prog_field_set_position() -> graphics.shaders.ComputeProgram {
+    let built = provide { graphics.shaders.ComputeRecord } {
+        let (fn_noise, fn_voronoi) = k_define_noise_fns()
+        let chunk_count = graphics.shaders.u_input(0u32)
+        let rg = graphics.shaders.u_input(1u32)
+        let instr_count = graphics.shaders.u_input(2u32)
+        let pos_reg = graphics.shaders.u_input(3u32)
+        let off_reg = graphics.shaders.u_input(4u32)
+        let sel_reg = graphics.shaders.u_input(5u32)
+        let vert_offset = graphics.shaders.u_input(6u32)
+        let spill_stride = graphics.shaders.u_input(7u32)
+        let slot_pos = 0u32
+        let slot_norm = 1u32
+        let slot_ramps = 2u32
+        let slot_code = 0u32
+        let out_p = graphics.shaders.rw_buffer_f32(0u32)
+        let spill = graphics.shaders.rw_buffer_f32(1u32)
+        let local_v = k_linear_id_64(chunk_count, rg)
+        let v_idx = vert_offset.add(local_v)
+        let rx = graphics.shaders.local_array_f32(FIELD_LOCAL_REGS)
+        let ry = graphics.shaders.local_array_f32(FIELD_LOCAL_REGS)
+        let rz = graphics.shaders.local_array_f32(FIELD_LOCAL_REGS)
+        let ins = graphics.shaders.begin_for(graphics.shaders.u(0u32), instr_count, 0xffffffffu32)
+            let base = ins.mul(graphics.shaders.u(8u32))
+            let op = graphics.shaders.load_raw_u32(slot_code, base)
+            let dst = graphics.shaders.load_raw_u32(slot_code, base.add(graphics.shaders.u(1u32)))
+            let a = graphics.shaders.load_raw_u32(slot_code, base.add(graphics.shaders.u(2u32)))
+            let b = graphics.shaders.load_raw_u32(slot_code, base.add(graphics.shaders.u(3u32)))
+            let c = graphics.shaders.load_raw_u32(slot_code, base.add(graphics.shaders.u(4u32)))
+            let d = graphics.shaders.load_raw_u32(slot_code, base.add(graphics.shaders.u(5u32)))
+            let e = graphics.shaders.load_raw_u32(slot_code, base.add(graphics.shaders.u(6u32)))
+            let aux = graphics.shaders.load_raw_u32(slot_code, base.add(graphics.shaders.u(7u32)))
+            graphics.shaders.begin_switch(op)
+                graphics.shaders.begin_case(FOP_POSITION)
+                    let in_p = k_load_vec3_from_vec4(slot_pos, v_idx)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(in_p), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_NORMAL)
+                    let in_n = k_load_vec3_from_vec4(slot_norm, v_idx)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(in_n), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_INDEX)
+                    let iv = v_idx.to_f32()
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.splat(iv)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_FLOAT)
+                    let fv = a.as_f32()
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.splat(fv)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_VECTOR)
+                    let vx = a.as_f32()
+                    let vy = b.as_f32()
+                    let vz = c.as_f32()
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.vec(vx, vy, vz)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_BOOL)
+                    let bv = a.eq(graphics.shaders.u(0u32)).select(graphics.shaders.f(0.0f32), graphics.shaders.f(1.0f32))
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.splat(bv)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_ADD)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vb = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(va.add(vb)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_SUB)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vb = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(va.sub(vb)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_MUL)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vb = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(va.mul(vb)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_DIV)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vb = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(kcr_div3(va, vb)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_MIN)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vb = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(va.min(vb)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_MAX)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vb = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(va.max(vb)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_DOT)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vb = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    let dv = va.dot(vb)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.splat(dv)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_CROSS)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vb = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(va.cross(vb)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_CLAMP)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vlo = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    let vhi = kcr_reg_load(rx, ry, rz, spill, c, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(kcr_clamp3(va, vlo, vhi)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_COMBINE_XYZ)
+                    let vx = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vy = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    let vz = kcr_reg_load(rx, ry, rz, spill, c, local_v, spill_stride)
+                    let cv = graphics.shaders.vec(vx.x, vy.x, vz.x)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(cv), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_SEPARATE_XYZ)
+                    let vv = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let comp = aux.eq(graphics.shaders.u(0u32)).select(
+                        vv.x,
+                        aux.eq(graphics.shaders.u(1u32)).select(vv.y, vv.z)
+                    )
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.splat(comp)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_NORMALIZE)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(kcr_field_unit(va)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_LENGTH)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let lv = va.dot(va).sqrt()
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.splat(lv)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_ABS)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(va.abs()), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_SIN)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(kcr_sin3(va)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_COS)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(kcr_cos3(va)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_MAP_RANGE)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vb = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    let vc = kcr_reg_load(rx, ry, rz, spill, c, local_v, spill_stride)
+                    let vd = kcr_reg_load(rx, ry, rz, spill, d, local_v, spill_stride)
+                    let ve = kcr_reg_load(rx, ry, rz, spill, e, local_v, spill_stride)
+                    let t0 = kcr_div_guard(va.x.sub(vb.x), vc.x.sub(vb.x))
+                    let t1 = t0.max(graphics.shaders.f(0.0f32)).min(graphics.shaders.f(1.0f32))
+                    let tv = aux.eq(graphics.shaders.u(0u32)).select(t0, t1)
+                    let mapped = vd.x.add(tv.mul(ve.x.sub(vd.x)))
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.splat(mapped)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_MAP_RANGE_SMOOTH)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vb = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    let vc = kcr_reg_load(rx, ry, rz, spill, c, local_v, spill_stride)
+                    let vd = kcr_reg_load(rx, ry, rz, spill, d, local_v, spill_stride)
+                    let ve = kcr_reg_load(rx, ry, rz, spill, e, local_v, spill_stride)
+                    let raw = kcr_div_guard(va.x.sub(vb.x), vc.x.sub(vb.x))
+                    let t = raw.max(graphics.shaders.f(0.0f32)).min(graphics.shaders.f(1.0f32))
+                    let tt = t.mul(t)
+                    let cubic = graphics.shaders.f(3.0f32).sub(graphics.shaders.f(2.0f32).mul(t)).mul(tt)
+                    let quintic = tt.mul(t).mul(
+                        t.mul(t.mul(graphics.shaders.f(6.0f32)).sub(graphics.shaders.f(15.0f32))).add(graphics.shaders.f(10.0f32))
+                    )
+                    let factor = aux.eq(graphics.shaders.u(0u32)).select(cubic, quintic)
+                    let mapped = vd.x.add(factor.mul(ve.x.sub(vd.x)))
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.splat(mapped)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_COLOR_RAMP)
+                    let vfac = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let t = vfac.x.max(graphics.shaders.f(0.0f32)).min(graphics.shaders.f(1.0f32))
+                    let stop_off = b
+                    let stop_count = c
+                    let base0 = stop_off.mul(graphics.shaders.u(4u32))
+                    let cx = graphics.shaders.local_f32(graphics.shaders.load_at(slot_ramps, base0.add(graphics.shaders.u(1u32))))
+                    let cy = graphics.shaders.local_f32(graphics.shaders.load_at(slot_ramps, base0.add(graphics.shaders.u(2u32))))
+                    let cz = graphics.shaders.local_f32(graphics.shaders.load_at(slot_ramps, base0.add(graphics.shaders.u(3u32))))
+                    let ri = graphics.shaders.begin_for(graphics.shaders.u(1u32), stop_count, 0xffffffffu32)
+                        let ai = stop_off.add(ri.sub(graphics.shaders.u(1u32))).mul(graphics.shaders.u(4u32))
+                        let bi = stop_off.add(ri).mul(graphics.shaders.u(4u32))
+                        let ax = graphics.shaders.load_at(slot_ramps, ai)
+                        let ay = graphics.shaders.load_at(slot_ramps, ai.add(graphics.shaders.u(1u32)))
+                        let az = graphics.shaders.load_at(slot_ramps, ai.add(graphics.shaders.u(2u32)))
+                        let aw = graphics.shaders.load_at(slot_ramps, ai.add(graphics.shaders.u(3u32)))
+                        let bx = graphics.shaders.load_at(slot_ramps, bi)
+                        let by = graphics.shaders.load_at(slot_ramps, bi.add(graphics.shaders.u(1u32)))
+                        let bz = graphics.shaders.load_at(slot_ramps, bi.add(graphics.shaders.u(2u32)))
+                        let bw = graphics.shaders.load_at(slot_ramps, bi.add(graphics.shaders.u(3u32)))
+                        graphics.shaders.begin_if(t.ge(ax))
+                            let fv = kcr_div_guard(t.sub(ax), bx.sub(ax))
+                            let fc = fv.max(graphics.shaders.f(0.0f32)).min(graphics.shaders.f(1.0f32))
+                            cx.set(ay.mix(by, fc))
+                            cy.set(az.mix(bz, fc))
+                            cz.set(aw.mix(bw, fc))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_for()
+                    let rv = graphics.shaders.vec(cx.get(), cy.get(), cz.get())
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(rv), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_NOISE3D)
+                    let vp = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let detail = b.min(graphics.shaders.u(15u32))
+                    let rough = c.as_f32()
+                    let nv = k_call_noise3d(fn_noise, vp, detail, rough)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.splat(nv)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_VORONOI3D)
+                    let vp = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vv = k_call_voronoi3d(fn_voronoi, vp)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.splat(vv)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_COMPARE)
+                    let va = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vb = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    let cv = kcr_compare_value(aux, va.x, vb.x)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(graphics.shaders.splat(cv)), local_v, spill_stride)
+                graphics.shaders.begin_case(FOP_SELECT)
+                    let vc = kcr_reg_load(rx, ry, rz, spill, a, local_v, spill_stride)
+                    let vt = kcr_reg_load(rx, ry, rz, spill, b, local_v, spill_stride)
+                    let vf = kcr_reg_load(rx, ry, rz, spill, c, local_v, spill_stride)
+                    let cond = vc.x.eq(graphics.shaders.f(0.0f32)).not()
+                    let sv = cond.select_vec3(vt, vf)
+                    kcr_reg_store(rx, ry, rz, spill, dst, k_finite_vec3(sv), local_v, spill_stride)
+                graphics.shaders.begin_default()
+                graphics.shaders.end_switch()
+        graphics.shaders.end_for()
+        let in_pos = k_load_vec3_from_vec4(slot_pos, v_idx)
+        let sel_v = kcr_reg_load(rx, ry, rz, spill, sel_reg, local_v, spill_stride)
+        let pos_v = kcr_reg_load(rx, ry, rz, spill, pos_reg, local_v, spill_stride)
+        let off_v = kcr_reg_load(rx, ry, rz, spill, off_reg, local_v, spill_stride)
+        let moved = k_finite_vec3(pos_v.add(off_v))
+        let use_sel = sel_v.x.eq(graphics.shaders.f(0.0f32)).not()
+        let new_pos = use_sel.select_vec3(moved, in_pos)
+        k_store_vec4(out_p, v_idx, new_pos.x, new_pos.y, new_pos.z, graphics.shaders.f(1.0f32))
+        graphics.shaders.finish_compute(GEO_WG, 1u32, 1u32)
+    }
+    built.with_cse().with_precise_all()
+}

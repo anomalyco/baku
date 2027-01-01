@@ -1,0 +1,1113 @@
+// Binary golden parity tests for ba_geonodes_gpu against packed BGNO0001 and
+// BGNF0001 oracle files. Gated on BAKU_GEO_ORACLE_DIR; unset or empty skips
+// cleanly unless BAKU_REQUIRE_ORACLE=1 is set.
+namespace ba_geonodes_gpu
+
+priv fn gno_oracle_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("BAKU_GEO_ORACLE_DIR") {
+        .Some(d) => if d.len() > 0u64 { Option.Some(d) } else { Option.None }
+        .None => Option.None
+    }
+}
+
+priv fn gno_require_oracle() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BAKU_REQUIRE_ORACLE") {
+        .Some(v) => v == "1"
+        .None => false
+    }
+}
+
+priv fn gno_read_file(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, dir, name)
+    std.sys.Fs.read(path)?
+}
+
+priv fn gno_magic_ok(data: [u8], magic: str) -> bool {
+    if data.len() < 8u64 || magic.len() != 8u64 {
+        return false
+    }
+    let mb = std.bytes.of_str(magic)
+    let i = 0u64
+    while i < 8u64 {
+        if data[i] != mb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gno_max_diff(cur: f32, d: f32) -> f32 {
+    if !std.f32.is_finite(d) {
+        return 1000000000.0f32
+    }
+    let a = std.f32.abs(d)
+    if a > cur { a } else { cur }
+}
+
+priv fn gno_weights_repeat(count: u64, bone0: u32, w0: f32, bone1: u32, w1: f32) -> Vec<Vec<(u32, f32)>> {
+    let out: Vec<Vec<(u32, f32)>> = Vec.with_capacity(count)
+    let inner: Vec<(u32, f32)> = [(bone0, w0), (bone1, w1)]
+    let i = 0u64
+    while i < count {
+        out.push(inner.clone())
+        i += 1u64
+    }
+    move out
+}
+
+priv fn gno_grid9x7(mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let prim = MeshPrimitive.Grid { vertices: [9u32, 7u32], size: Vec2.new(3.0f32, 2.0f32) }
+    prim.build(mut e)?
+}
+
+priv fn gno_cube2(mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let prim = MeshPrimitive.Cube { size: Vec3.splat(2.0f32) }
+    prim.build(mut e)?
+}
+
+priv fn gno_cube1(mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let prim = MeshPrimitive.Cube { size: Vec3.ONE }
+    prim.build(mut e)?
+}
+
+priv fn gno_check_mesh_file(
+    dir: str,
+    file_name: str,
+    label: str,
+    kind: str,
+    mut e: Engine,
+    m: Mesh
+) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let raw = gno_read_file(dir, file_name)?
+    let data = raw.view_of()
+    assert gno_magic_ok(data, "BGNO0001")
+    assert data.len() >= 24u64
+    let nverts = std.bytes.load_u32_le(data, 8u64).to_u64()
+    let nuvs = std.bytes.load_u32_le(data, 12u64).to_u64()
+    let nfaces = std.bytes.load_u32_le(data, 16u64).to_u64()
+    let nindices = std.bytes.load_u32_le(data, 20u64).to_u64()
+    let pos_off = 24u64
+    let nrm_off = pos_off + nverts * 16u64
+    let uv_off = nrm_off + nverts * 16u64
+    let fo_off = uv_off + nuvs * 8u64
+    let idx_off = fo_off + (nfaces + 1u64) * 4u64
+    let mat_off = idx_off + nindices * 4u64
+    let smooth_off = mat_off + nfaces * 4u64
+    assert data.len() == smooth_off + nfaces * 4u64
+
+    let positions = e.download_vec4(m.positions)?
+    let normals = e.download_vec4(m.normals)?
+    let uvs = e.download_vec2(m.uvs)?
+    let materials = e.download_u32(m.materials)?
+    let smooth = e.download_u32(m.smooth)?
+
+    assert nverts == positions.len()
+    assert nverts == normals.len()
+    assert nuvs == uvs.len()
+    assert nfaces == m.topology.face_count()
+    assert nindices == m.topology.indices.len()
+    assert nfaces == materials.len()
+    assert nfaces == smooth.len()
+    assert m.topology.face_offsets.len() == nfaces + 1u64
+
+    let max_pos = 0.0f32
+    let max_nrm = 0.0f32
+    let max_uv = 0.0f32
+
+    let i = 0u64
+    while i < nverts {
+        let pbase = pos_off + i * 16u64
+        let p = positions[i]
+        max_pos = gno_max_diff(max_pos, p.x - std.f32.from_bits(std.bytes.load_u32_le(data, pbase)))
+        max_pos = gno_max_diff(max_pos, p.y - std.f32.from_bits(std.bytes.load_u32_le(data, pbase + 4u64)))
+        max_pos = gno_max_diff(max_pos, p.z - std.f32.from_bits(std.bytes.load_u32_le(data, pbase + 8u64)))
+        max_pos = gno_max_diff(max_pos, p.w - std.f32.from_bits(std.bytes.load_u32_le(data, pbase + 12u64)))
+
+        let nbase = nrm_off + i * 16u64
+        let n = normals[i]
+        max_nrm = gno_max_diff(max_nrm, n.x - std.f32.from_bits(std.bytes.load_u32_le(data, nbase)))
+        max_nrm = gno_max_diff(max_nrm, n.y - std.f32.from_bits(std.bytes.load_u32_le(data, nbase + 4u64)))
+        max_nrm = gno_max_diff(max_nrm, n.z - std.f32.from_bits(std.bytes.load_u32_le(data, nbase + 8u64)))
+        max_nrm = gno_max_diff(max_nrm, n.w - std.f32.from_bits(std.bytes.load_u32_le(data, nbase + 12u64)))
+        i += 1u64
+    }
+
+    let ui = 0u64
+    while ui < nuvs {
+        let ubase = uv_off + ui * 8u64
+        let uv = uvs[ui]
+        max_uv = gno_max_diff(max_uv, uv.x - std.f32.from_bits(std.bytes.load_u32_le(data, ubase)))
+        max_uv = gno_max_diff(max_uv, uv.y - std.f32.from_bits(std.bytes.load_u32_le(data, ubase + 4u64)))
+        ui += 1u64
+    }
+
+    let fo = 0u64
+    while fo < nfaces + 1u64 {
+        let want = std.bytes.load_u32_le(data, fo_off + fo * 4u64)
+        assert want == m.topology.face_offsets[fo]
+        fo += 1u64
+    }
+
+    let ii = 0u64
+    while ii < nindices {
+        let want = std.bytes.load_u32_le(data, idx_off + ii * 4u64)
+        assert want == m.topology.indices[ii]
+        ii += 1u64
+    }
+
+    let fi = 0u64
+    while fi < nfaces {
+        let want_m = std.bytes.load_u32_le(data, mat_off + fi * 4u64)
+        let want_s = std.bytes.load_u32_le(data, smooth_off + fi * 4u64)
+        assert want_m == materials[fi]
+        assert want_s == smooth[fi]
+        fi += 1u64
+    }
+
+    dbg("ORACLE geo ${kind} ${label}: max_pos=${max_pos} max_nrm=${max_nrm} max_uv=${max_uv}")
+    assert max_pos <= 1.0e-4f32
+    assert max_nrm <= 1.0e-4f32
+    assert max_uv <= 1.0e-4f32
+    ()
+}
+
+priv fn gno_check_face_points(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = gno_read_file(dir, "face_points.bin")?
+    let data = raw.view_of()
+    assert gno_magic_ok(data, "BGNF0001")
+    assert data.len() >= 24u64
+    let index_g = std.bytes.load_u32_le(data, 8u64)
+    let seed_g = std.bytes.load_u32_le(data, 12u64)
+    let expected_bits_g = std.bytes.load_u32_le(data, 16u64)
+    let count_g = std.bytes.load_u32_le(data, 20u64).to_u64()
+    assert data.len() == 24u64 + count_g * 28u64
+    let expected = 9.257145f32
+    assert index_g == 0u32
+    assert seed_g == 9u32
+    assert expected_bits_g == std.f32.to_bits(expected)
+
+    let points_opt = face_points(0u32, 9u32, expected)
+    let .Some(points_seq) = points_opt else {
+        assert false
+        return
+    }
+    let points = points_seq.collect()
+    assert points.len() == count_g
+
+    let max_w = 0.0f32
+    let max_rv = 0.0f32
+    let id_mismatch = 0u64
+    let i = 0u64
+    while i < count_g {
+        let p = points[i]
+        let base = 24u64 + i * 28u64
+        let wx = std.f32.from_bits(std.bytes.load_u32_le(data, base))
+        let wy = std.f32.from_bits(std.bytes.load_u32_le(data, base + 4u64))
+        let wz = std.f32.from_bits(std.bytes.load_u32_le(data, base + 8u64))
+        let id_g = std.bytes.load_u32_le(data, base + 12u64)
+        let rvx = std.f32.from_bits(std.bytes.load_u32_le(data, base + 16u64))
+        let rvy = std.f32.from_bits(std.bytes.load_u32_le(data, base + 20u64))
+        let rvz = std.f32.from_bits(std.bytes.load_u32_le(data, base + 24u64))
+        max_w = gno_max_diff(max_w, p.weights.x - wx)
+        max_w = gno_max_diff(max_w, p.weights.y - wy)
+        max_w = gno_max_diff(max_w, p.weights.z - wz)
+        if p.id != id_g {
+            id_mismatch += 1u64
+        }
+        let rv = p.random_vector(3u32)
+        max_rv = gno_max_diff(max_rv, rv.x - rvx)
+        max_rv = gno_max_diff(max_rv, rv.y - rvy)
+        max_rv = gno_max_diff(max_rv, rv.z - rvz)
+        i += 1u64
+    }
+    dbg("ORACLE geo cpu face_points: max_w=${max_w} max_rv=${max_rv} id_mismatch=${id_mismatch}")
+    assert max_w <= 1.0e-6f32
+    assert max_rv <= 1.0e-6f32
+    assert id_mismatch == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic inputs matching the oracle generator
+// ---------------------------------------------------------------------------
+
+priv fn gno_fused_fields_expr() -> FieldExpr {
+    let stops: Vec<(f32, Vec3)> = Vec.with_capacity(3u64)
+    stops.push((0.0f32, Vec3.ZERO))
+    stops.push((0.5f32, Vec3.Z.scale(0.1f32)))
+    stops.push((1.0f32, Vec3.X.scale(0.2f32)))
+    let ramp = FieldExpr.ColorRamp {
+        fac: Box.new(FieldExpr.MapRange {
+            value: Box.new(FieldExpr.Noise3D {
+                position: Box.new(FieldExpr.Position)
+                detail: 3u32
+                roughness: 0.55f32
+            })
+            from_min: Box.new(FieldExpr.Float(0.0f32))
+            from_max: Box.new(FieldExpr.Float(1.0f32))
+            to_min: Box.new(FieldExpr.Float(0.1f32))
+            to_max: Box.new(FieldExpr.Float(0.9f32))
+            clamp: true
+        })
+        stops: move stops
+    }
+    let voronoi = FieldExpr.Voronoi3D { position: Box.new(FieldExpr.Position) }
+    FieldExpr.Multiply(Box.new(move ramp), Box.new(move voronoi))
+}
+
+priv fn gno_all_ops_expr() -> FieldExpr {
+    let add = FieldExpr.Add(
+        Box.new(FieldExpr.Position),
+        Box.new(FieldExpr.Float(0.65f32))
+    )
+    let sub = FieldExpr.Subtract(
+        Box.new(move add),
+        Box.new(FieldExpr.Vector(Vec3.new(0.3f32, -0.4f32, 0.5f32)))
+    )
+    let mul = FieldExpr.Multiply(
+        Box.new(move sub),
+        Box.new(FieldExpr.Float(1.25f32))
+    )
+    let div = FieldExpr.Divide(
+        Box.new(move mul),
+        Box.new(FieldExpr.Float(1.1f32))
+    )
+    let min = FieldExpr.Min(
+        Box.new(move div),
+        Box.new(FieldExpr.Float(0.9f32))
+    )
+    let max = FieldExpr.Max(
+        Box.new(move min),
+        Box.new(FieldExpr.Float(-0.75f32))
+    )
+    let clamp = FieldExpr.Clamp(
+        Box.new(move max),
+        Box.new(FieldExpr.Float(-1.0f32)),
+        Box.new(FieldExpr.Float(1.0f32))
+    )
+    let dot = FieldExpr.Dot(
+        Box.new(FieldExpr.Position),
+        Box.new(FieldExpr.Vector(Vec3.new(0.3f32, -0.4f32, 0.5f32)))
+    )
+    let cross = FieldExpr.Cross(
+        Box.new(FieldExpr.Position),
+        Box.new(FieldExpr.Normal)
+    )
+    let combine = FieldExpr.CombineXYZ(
+        Box.new(FieldExpr.Position),
+        Box.new(FieldExpr.Normal),
+        Box.new(FieldExpr.Index)
+    )
+    let sep_x = FieldExpr.SeparateXYZ(Box.new(move cross), Axis.X)
+    let sep_y = FieldExpr.SeparateXYZ(Box.new(FieldExpr.Position), Axis.Y)
+    let sep_z = FieldExpr.SeparateXYZ(Box.new(FieldExpr.Position), Axis.Z)
+    let norm_inner = FieldExpr.Add(
+        Box.new(FieldExpr.Position),
+        Box.new(FieldExpr.Vector(Vec3.new(0.1f32, 0.2f32, 0.3f32)))
+    )
+    let normalize = FieldExpr.Normalize(Box.new(move norm_inner))
+    let length = FieldExpr.Length(Box.new(FieldExpr.Vector(Vec3.new(0.3f32, -0.4f32, 0.5f32))))
+    let abs_inner = FieldExpr.Subtract(
+        Box.new(FieldExpr.Index),
+        Box.new(FieldExpr.Float(3.0f32))
+    )
+    let abs = FieldExpr.Absolute(Box.new(move abs_inner))
+    let sin_inner = FieldExpr.Add(
+        Box.new(FieldExpr.Position),
+        Box.new(FieldExpr.Vector(Vec3.new(0.1f32, 0.2f32, 0.3f32)))
+    )
+    let sin = FieldExpr.Sine(Box.new(move sin_inner))
+    let cos_inner = FieldExpr.Add(
+        Box.new(FieldExpr.Position),
+        Box.new(FieldExpr.Vector(Vec3.new(0.2f32, 0.1f32, 0.4f32)))
+    )
+    let cos = FieldExpr.Cosine(Box.new(move cos_inner))
+    let mrs_false = FieldExpr.MapRangeSmooth {
+        value: Box.new(FieldExpr.Index)
+        from_min: Box.new(FieldExpr.Float(0.0f32))
+        from_max: Box.new(FieldExpr.Float(60.0f32))
+        to_min: Box.new(FieldExpr.Float(0.0f32))
+        to_max: Box.new(FieldExpr.Float(1.0f32))
+        smoother: false
+    }
+    let mrs_true = FieldExpr.MapRangeSmooth {
+        value: Box.new(FieldExpr.Index)
+        from_min: Box.new(FieldExpr.Float(0.0f32))
+        from_max: Box.new(FieldExpr.Float(60.0f32))
+        to_min: Box.new(FieldExpr.Float(0.0f32))
+        to_max: Box.new(FieldExpr.Float(1.0f32))
+        smoother: true
+    }
+    let cmp1 = FieldExpr.Compare { a: Box.new(FieldExpr.Index), b: Box.new(FieldExpr.Float(1.0f32)), op: CompareOp.Eq }
+    let cmp2 = FieldExpr.Compare { a: Box.new(FieldExpr.Index), b: Box.new(FieldExpr.Float(2.0f32)), op: CompareOp.Ne }
+    let cmp3 = FieldExpr.Compare { a: Box.new(FieldExpr.Index), b: Box.new(FieldExpr.Float(30.0f32)), op: CompareOp.Lt }
+    let cmp4 = FieldExpr.Compare { a: Box.new(FieldExpr.Index), b: Box.new(FieldExpr.Float(31.0f32)), op: CompareOp.Le }
+    let cmp5 = FieldExpr.Compare { a: Box.new(FieldExpr.Index), b: Box.new(FieldExpr.Float(15.0f32)), op: CompareOp.Gt }
+    let cmp6 = FieldExpr.Compare { a: Box.new(FieldExpr.Index), b: Box.new(FieldExpr.Float(20.0f32)), op: CompareOp.Ge }
+    let cmp_a = FieldExpr.Add(Box.new(move cmp1), Box.new(move cmp2))
+    let cmp_b = FieldExpr.Add(Box.new(move cmp_a), Box.new(move cmp3))
+    let cmp_c = FieldExpr.Add(Box.new(move cmp_b), Box.new(move cmp4))
+    let cmp_d = FieldExpr.Add(Box.new(move cmp_c), Box.new(move cmp5))
+    let cmp_acc = FieldExpr.Add(Box.new(move cmp_d), Box.new(move cmp6))
+    let select_cond = FieldExpr.Compare { a: Box.new(FieldExpr.Index), b: Box.new(FieldExpr.Float(30.0f32)), op: CompareOp.Lt }
+    let select = FieldExpr.Select {
+        condition: Box.new(move select_cond)
+        if_true: Box.new(move sin)
+        if_false: Box.new(move cos)
+    }
+    let select_bool = FieldExpr.Select {
+        condition: Box.new(FieldExpr.Bool(true))
+        if_true: Box.new(FieldExpr.Float(0.5f32))
+        if_false: Box.new(FieldExpr.Float(-0.5f32))
+    }
+    let acc1 = FieldExpr.Add(Box.new(move clamp), Box.new(move dot))
+    let acc2 = FieldExpr.Add(Box.new(move acc1), Box.new(move combine))
+    let acc3 = FieldExpr.Add(Box.new(move acc2), Box.new(move sep_x))
+    let acc4 = FieldExpr.Add(Box.new(move acc3), Box.new(move sep_y))
+    let acc5 = FieldExpr.Add(Box.new(move acc4), Box.new(move sep_z))
+    let acc6 = FieldExpr.Add(Box.new(move acc5), Box.new(move normalize))
+    let acc7 = FieldExpr.Add(Box.new(move acc6), Box.new(move length))
+    let acc8 = FieldExpr.Add(Box.new(move acc7), Box.new(move abs))
+    let acc9 = FieldExpr.Add(Box.new(move acc8), Box.new(move mrs_false))
+    let acc10 = FieldExpr.Add(Box.new(move acc9), Box.new(move mrs_true))
+    let acc11 = FieldExpr.Add(Box.new(move acc10), Box.new(move cmp_acc))
+    let acc12 = FieldExpr.Add(Box.new(move acc11), Box.new(move select))
+    let acc13 = FieldExpr.Add(Box.new(move acc12), Box.new(move select_bool))
+    FieldExpr.Multiply(Box.new(move acc13), Box.new(FieldExpr.Float(0.05f32)))
+}
+
+priv fn gno_deep_leaf(i: u64) -> FieldExpr {
+    let rem = i % 3u64
+    if rem == 0u64 {
+        FieldExpr.MapRange {
+            value: Box.new(FieldExpr.Index)
+            from_min: Box.new(FieldExpr.Float((i % 5u64).to_f32() * 0.05f32))
+            from_max: Box.new(FieldExpr.Float(80.0f32 + i.to_f32() * 0.1f32))
+            to_min: Box.new(FieldExpr.Float(-0.25f32))
+            to_max: Box.new(FieldExpr.Float(0.25f32 + i.to_f32() * 0.002f32))
+            clamp: true
+        }
+    } else if rem == 1u64 {
+        FieldExpr.Clamp(
+            Box.new(FieldExpr.SeparateXYZ(Box.new(FieldExpr.Position), Axis.X)),
+            Box.new(FieldExpr.Float(-0.5f32 - i.to_f32() * 0.001f32)),
+            Box.new(FieldExpr.Float(0.5f32 + i.to_f32() * 0.001f32))
+        )
+    } else {
+        let shifted = FieldExpr.Add(
+            Box.new(FieldExpr.Position),
+            Box.new(FieldExpr.Vector(Vec3.new(
+                i.to_f32() * 0.13f32,
+                i.to_f32() * (-0.07f32),
+                i.to_f32() * 0.05f32
+            )))
+        )
+        FieldExpr.Noise3D {
+            position: Box.new(move shifted)
+            detail: (i % 4u64).to_u32() + 1u32
+            roughness: 0.5f32
+        }
+    }
+}
+
+priv fn gno_deep_acc(i: i64, move acc: FieldExpr) -> FieldExpr {
+    if i < 0i64 {
+        return acc
+    }
+    let leaf = gno_deep_leaf(i.to_u64())
+    return gno_deep_acc(i - 1i64, FieldExpr.Add(Box.new(move leaf), Box.new(move acc)))
+}
+
+priv fn gno_deep_spill_expr() -> FieldExpr {
+    let acc = gno_deep_leaf(39u64)
+    gno_deep_acc(38i64, move acc)
+}
+
+priv fn gno_scatter_graph() -> NodeGraph {
+    let nodes: Vec<Node> = Vec.with_capacity(9u64)
+    nodes.push(Node.MeshPrimitive(MeshPrimitive.Grid { vertices: [11u32, 9u32], size: Vec2.new(3.0f32, 2.0f32) }))
+    nodes.push(Node.SetPosition {
+        input: 0u64
+        position: FieldExpr.Position
+        offset: FieldExpr.Vector(Vec3.Z)
+        selection: FieldExpr.Bool(true)
+    })
+    nodes.push(Node.DistributePointsOnFaces {
+        input: 1u64
+        settings: DistributePoints { count: 257u32, seed: 42u32, min_distance: 0.0f32 }
+    })
+    nodes.push(Node.MeshPrimitive(MeshPrimitive.Cube { size: Vec3.splat(0.02f32) }))
+    nodes.push(Node.SetMaterial { input: 3u64, material: 7u32 })
+    nodes.push(Node.InstanceOnPoints { points: 2u64, prototype: 4u64, transform: Mat4.IDENTITY })
+    nodes.push(Node.RealizeInstances { input: 5u64 })
+    nodes.push(Node.SetShadeSmooth { input: 6u64, smooth: true })
+    let join_inputs: Vec<u64> = [7u64, 3u64]
+    nodes.push(Node.JoinGeometry(move join_inputs))
+    NodeGraph { nodes: move nodes, output: 8u64 }
+}
+
+priv fn gno_extrude_subdiv_merge_graph() -> NodeGraph {
+    let nodes: Vec<Node> = Vec.with_capacity(7u64)
+    nodes.push(Node.MeshPrimitive(MeshPrimitive.Grid { vertices: [3u32, 2u32], size: Vec2.new(2.0f32, 1.0f32) }))
+    nodes.push(Node.SubdivideMesh { input: 0u64, levels: 2u32 })
+    nodes.push(Node.ExtrudeMesh { input: 1u64, offset: Vec3.new(0.0f32, 0.0f32, 0.25f32) })
+    let xform = Mat4.from_translation(Vec3.new(0.1f32, 0.2f32, 0.3f32)).mul(Mat4.from_rotation_x(0.4f32))
+    nodes.push(Node.TransformGeometry { input: 2u64, transform: move xform })
+    nodes.push(Node.SetMaterial { input: 3u64, material: 5u32 })
+    nodes.push(Node.SetShadeSmooth { input: 4u64, smooth: false })
+    nodes.push(Node.MergeByDistance { input: 5u64, distance: 0.001f32 })
+    NodeGraph { nodes: move nodes, output: 6u64 }
+}
+
+priv fn gno_instance_transform() -> Mat4 {
+    Mat4.from_translation(Vec3.new(0.25f32, -0.5f32, 0.125f32))
+        .mul(Mat4.from_rotation_z(0.7f32))
+        .mul(Mat4.from_scale(Vec3.new(1.5f32, 0.8f32, 1.2f32)))
+}
+
+priv fn gno_instance_transform_reflected() -> Mat4 {
+    Mat4.from_translation(Vec3.new(0.1f32, 0.2f32, 0.3f32))
+        .mul(Mat4.from_rotation_y(0.4f32))
+        .mul(Mat4.from_scale(Vec3.new(-1.0f32, 1.5f32, 0.5f32)))
+}
+
+priv fn gno_build_instances(mut e: Engine, transform: Mat4) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let points: Vec<Vec3> = [
+        Vec3.new(-0.75f32, -0.625f32, -0.25f32),
+        Vec3.new(0.75f32, -0.625f32, -0.25f32),
+        Vec3.new(-0.75f32, 0.625f32, -0.25f32),
+        Vec3.new(0.75f32, 0.625f32, -0.25f32),
+        Vec3.new(-0.75f32, -0.625f32, 0.25f32),
+        Vec3.new(0.75f32, -0.625f32, 0.25f32),
+        Vec3.new(-0.75f32, 0.625f32, 0.25f32),
+        Vec3.new(0.75f32, 0.625f32, 0.25f32),
+    ]
+    let uvs: Vec<Vec2> = []
+    let topo = Topology.empty()
+    let points_mesh = Mesh.new(mut e, points.view_of(), move topo, uvs.view_of())?
+    let proto_prim = MeshPrimitive.Cube { size: Vec3.new(0.5f32, 0.75f32, 1.0f32) }
+    let proto = proto_prim.build(mut e)?
+    let inst = instance_on_points(mut e, points_mesh, proto, transform)?
+    realize(mut e, inst)?
+}
+
+priv fn gno_height_pixels() -> Vec<f32> {
+    let out: Vec<f32> = [
+        0.0f32, 0.25f32, 0.5f32, 0.75f32,
+        0.1f32, 0.35f32, 0.6f32, 0.85f32,
+        0.2f32, 0.45f32, 0.7f32, 1.0f32,
+    ]
+    move out
+}
+
+priv fn gno_deform_grid(mut e: Engine) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let prim = MeshPrimitive.Grid { vertices: [3u32, 2u32], size: Vec2.new(2.0f32, 1.0f32) }
+    prim.build(mut e)?
+}
+
+priv fn gno_deform_deltas() -> Vec<Vec<Vec3>> {
+    let out: Vec<Vec<Vec3>> = Vec.with_capacity(3u64)
+    let row0: Vec<Vec3> = [
+        Vec3.new(0.10f32, 0.0f32, 0.0f32),
+        Vec3.new(-0.05f32, 0.15f32, 0.0f32),
+        Vec3.new(0.0f32, 0.05f32, 0.20f32),
+        Vec3.new(0.08f32, -0.10f32, 0.05f32),
+        Vec3.new(0.15f32, 0.0f32, 0.10f32),
+        Vec3.new(-0.12f32, 0.06f32, 0.0f32),
+    ]
+    let row1: Vec<Vec3> = [
+        Vec3.new(0.0f32, 0.0f32, 0.30f32),
+        Vec3.new(0.12f32, 0.0f32, 0.0f32),
+        Vec3.new(0.0f32, -0.08f32, 0.18f32),
+        Vec3.new(0.0f32, 0.10f32, 0.0f32),
+        Vec3.new(-0.07f32, 0.03f32, 0.22f32),
+        Vec3.new(0.05f32, -0.02f32, 0.16f32),
+    ]
+    let row2: Vec<Vec3> = [
+        Vec3.new(0.20f32, -0.10f32, 0.0f32),
+        Vec3.new(0.0f32, 0.25f32, 0.0f32),
+        Vec3.new(-0.15f32, 0.0f32, 0.0f32),
+        Vec3.new(0.06f32, 0.12f32, 0.04f32),
+        Vec3.new(-0.04f32, -0.06f32, 0.08f32),
+        Vec3.new(0.10f32, 0.0f32, -0.12f32),
+    ]
+    out.push(move row0)
+    out.push(move row1)
+    out.push(move row2)
+    move out
+}
+
+priv fn gno_deform_weights() -> Vec<Vec<(u32, f32)>> {
+    let out: Vec<Vec<(u32, f32)>> = Vec.with_capacity(6u64)
+    let r0: Vec<(u32, f32)> = [(0u32, 1.0f32)]
+    let r1: Vec<(u32, f32)> = [(0u32, 0.75f32), (1u32, 0.25f32)]
+    let r2: Vec<(u32, f32)> = [(0u32, 0.5f32), (1u32, 0.5f32)]
+    let r3: Vec<(u32, f32)> = [(0u32, 0.25f32), (1u32, 0.75f32)]
+    let r4: Vec<(u32, f32)> = [(1u32, 1.0f32)]
+    let r5: Vec<(u32, f32)> = [(0u32, 0.6f32), (1u32, 0.4f32)]
+    out.push(move r0)
+    out.push(move r1)
+    out.push(move r2)
+    out.push(move r3)
+    out.push(move r4)
+    out.push(move r5)
+    move out
+}
+
+priv fn gno_deform_rest() -> Vec<Mat4> {
+    let out: Vec<Mat4> = Vec.with_capacity(2u64)
+    out.push(Mat4.from_rotation_z(0.1f32))
+    out.push(Mat4.from_rotation_x(-0.15f32))
+    move out
+}
+
+priv fn gno_deform_bones() -> Vec<Mat4> {
+    let rest = gno_deform_rest()
+    let out: Vec<Mat4> = Vec.with_capacity(2u64)
+    let b0 = rest[0u64]
+        .mul(Mat4.from_translation(Vec3.new(0.2f32, 0.1f32, 0.0f32)))
+        .mul(Mat4.from_rotation_z(0.4f32))
+    let b1 = rest[1u64]
+        .mul(Mat4.from_translation(Vec3.new(-0.1f32, 0.25f32, 0.1f32)))
+        .mul(Mat4.from_rotation_x(0.35f32))
+        .mul(Mat4.from_scale(Vec3.new(1.2f32, 1.0f32, 0.8f32)))
+    out.push(move b0)
+    out.push(move b1)
+    move out
+}
+
+priv fn gno_deform_space() -> (Mat4, Mat4) {
+    let pre = Mat4.from_translation(Vec3.new(0.1f32, -0.2f32, 0.3f32))
+        .mul(Mat4.from_rotation_z(0.2f32))
+        .mul(Mat4.from_scale(Vec3.new(1.5f32, 1.0f32, 0.5f32)))
+    (pre, pre.inverse())
+}
+
+priv fn gno_run_deform(
+    mut e: Engine,
+    dual_quaternion: bool,
+    masked: Option<ArmatureMask>
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let base = gno_deform_grid(mut e)?
+    let deltas = gno_deform_deltas()
+    let weights = gno_deform_weights()
+    let rest = gno_deform_rest()
+    let bones = gno_deform_bones()
+    let (pre, post) = gno_deform_space()
+    let abones: Vec<Mat4> = Vec.with_capacity(2u64)
+    abones.push(Mat4.IDENTITY)
+    abones.push(Mat4.IDENTITY)
+    let armature = Armature {
+        bones: move abones
+        weights: move weights
+        dual_quaternion: dual_quaternion
+    }
+    let program = armature.prepare_deform_masked(mut e, base, deltas.view_of(), masked)?
+    if dual_quaternion {
+        program.bind_rest(rest.view_of())
+    }
+    let coeffs: Vec<f32> = [0.75f32, -0.5f32, 1.25f32]
+    program.run_in_space(mut e, bones.view_of(), coeffs.view_of(), pre, post)?
+}
+
+// ---------------------------------------------------------------------------
+// Case batteries
+// ---------------------------------------------------------------------------
+
+priv fn gno_check_primitives(dir: str, kind: str, mut e: Engine) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let prims: Vec<(str, MeshPrimitive)> = Vec.with_capacity(8u64)
+    prims.push(("prim_cube", MeshPrimitive.Cube { size: Vec3.splat(2.0f32) }))
+    prims.push(("prim_grid", MeshPrimitive.Grid { vertices: [9u32, 7u32], size: Vec2.new(3.0f32, 2.0f32) }))
+    prims.push(("prim_uvsphere", MeshPrimitive.UVSphere { segments: 9u32, rings: 7u32, radius: 1.0f32 }))
+    prims.push(("prim_icosphere", MeshPrimitive.IcoSphere { subdivisions: 3u32, radius: 1.0f32 }))
+    prims.push(("prim_cylinder", MeshPrimitive.Cylinder { vertices: 9u32, radius: 1.0f32, depth: 1.0f32 }))
+    prims.push(("prim_cone_rt03", MeshPrimitive.Cone { vertices: 9u32, radius_bottom: 1.0f32, radius_top: 0.3f32, depth: 2.0f32 }))
+    prims.push(("prim_cone_rt0", MeshPrimitive.Cone { vertices: 9u32, radius_bottom: 1.0f32, radius_top: 0.0f32, depth: 2.0f32 }))
+    prims.push(("prim_torus", MeshPrimitive.Torus { major_segments: 10u32, minor_segments: 7u32, major_radius: 1.0f32, minor_radius: 0.25f32 }))
+    for entry in prims {
+        let (name, prim) = entry
+        let mesh = prim.build(mut e)?
+        gno_check_mesh_file(dir, "${name}_${kind}.bin", name, kind, mut e, mesh)?
+    }
+}
+
+priv fn gno_check_fields(dir: str, kind: str, mut e: Engine) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let grid1 = gno_grid9x7(mut e)?
+    let sel1 = FieldExpr.Compare {
+        a: Box.new(FieldExpr.Index)
+        b: Box.new(FieldExpr.Float(15.0f32))
+        op: CompareOp.Gt
+    }
+    let out1 = set_position(mut e, grid1, FieldExpr.Position, gno_fused_fields_expr(), sel1)?
+    gno_check_mesh_file(dir, "fused_fields_${kind}.bin", "fused_fields", kind, mut e, out1)?
+
+    let grid2 = gno_grid9x7(mut e)?
+    let out2 = set_position(mut e, grid2, FieldExpr.Position, gno_all_ops_expr(), FieldExpr.Bool(true))?
+    gno_check_mesh_file(dir, "all_ops_${kind}.bin", "all_ops", kind, mut e, out2)?
+
+    let grid3 = gno_grid9x7(mut e)?
+    let value = FieldExpr.Clamp(
+        Box.new(FieldExpr.Float(0.5f32)),
+        Box.new(FieldExpr.Float(2.0f32)),
+        Box.new(FieldExpr.Float(1.0f32))
+    )
+    let overflow = FieldExpr.Add(
+        Box.new(FieldExpr.Multiply(
+            Box.new(FieldExpr.Float(2.0e20f32)),
+            Box.new(FieldExpr.Float(2.0e20f32))
+        )),
+        Box.new(FieldExpr.Divide(
+            Box.new(FieldExpr.Float(2.0f32)),
+            Box.new(FieldExpr.Float(0.0f32))
+        ))
+    )
+    let out3 = set_position(mut e, grid3, value, overflow, FieldExpr.Bool(true))?
+    gno_check_mesh_file(dir, "guarded_${kind}.bin", "guarded", kind, mut e, out3)?
+
+    let grid4 = gno_grid9x7(mut e)?
+    let out4 = set_position(mut e, grid4, FieldExpr.Position, gno_deep_spill_expr(), FieldExpr.Bool(true))?
+    gno_check_mesh_file(dir, "deep_spill_${kind}.bin", "deep_spill", kind, mut e, out4)?
+}
+
+priv fn gno_check_graphs(dir: str, kind: str, mut e: Engine) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let g1 = gno_scatter_graph()
+    let v1 = g1.evaluate(mut e)?
+    let m1 = v1.mesh()?
+    gno_check_mesh_file(dir, "scatter_realize_and_join_${kind}.bin", "scatter_realize_and_join", kind, mut e, m1)?
+
+    let g2 = gno_extrude_subdiv_merge_graph()
+    let v2 = g2.evaluate(mut e)?
+    let m2 = v2.mesh()?
+    gno_check_mesh_file(dir, "graph_extrude_subdiv_merge_${kind}.bin", "graph_extrude_subdiv_merge", kind, mut e, m2)?
+}
+
+priv fn gno_check_scatter(dir: str, kind: str, mut e: Engine) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let g1 = MeshPrimitive.Grid { vertices: [11u32, 9u32], size: Vec2.new(3.0f32, 2.0f32) }.build(mut e)?
+    let s1 = DistributePoints { count: 257u32, seed: 42u32, min_distance: 0.0f32 }
+    let o1 = s1.apply(mut e, g1)?
+    gno_check_mesh_file(dir, "scatter_uniform_${kind}.bin", "scatter_uniform", kind, mut e, o1)?
+
+    let g2 = MeshPrimitive.Grid { vertices: [5u32, 5u32], size: Vec2.splat(2.0f32) }.build(mut e)?
+    let s2 = DistributePoints { count: 200u32, seed: 18u32, min_distance: 0.17f32 }
+    let o2 = s2.apply(mut e, g2)?
+    gno_check_mesh_file(dir, "scatter_poisson_${kind}.bin", "scatter_poisson", kind, mut e, o2)?
+
+    let g3 = MeshPrimitive.Grid { vertices: [2u32, 2u32], size: Vec2.splat(1.0e-11f32) }.build(mut e)?
+    let s3 = DistributePoints { count: 8u32, seed: 0u32, min_distance: 0.0f32 }
+    let o3 = s3.apply(mut e, g3)?
+    gno_check_mesh_file(dir, "scatter_tiny_grid_${kind}.bin", "scatter_tiny_grid", kind, mut e, o3)?
+
+    let g4 = MeshPrimitive.Grid { vertices: [5u32, 5u32], size: Vec2.splat(2.0f32) }.build(mut e)?
+    let batch = scatter_density(mut e, g4, 12.0f32, 9u32, 96u32)?
+    gno_check_mesh_file(dir, "density_cpu.bin", "density", kind, mut e, batch.points)?
+}
+
+priv fn gno_check_instances(dir: str, kind: str, mut e: Engine) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let t1 = gno_instance_transform()
+    let m1 = gno_build_instances(mut e, t1)?
+    gno_check_mesh_file(dir, "instance_realize_${kind}.bin", "instance_realize", kind, mut e, m1)?
+
+    let t2 = gno_instance_transform_reflected()
+    let m2 = gno_build_instances(mut e, t2)?
+    gno_check_mesh_file(dir, "instance_realize_reflected_${kind}.bin", "instance_realize_reflected", kind, mut e, m2)?
+}
+
+priv fn gno_check_transform_weld(dir: str, kind: str, mut e: Engine) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let base1 = gno_cube2(mut e)?
+    let x1 = Mat4.from_translation(Vec3.new(0.5f32, -0.25f32, 1.0f32))
+        .mul(Mat4.from_rotation_z(0.6f32))
+        .mul(Mat4.from_rotation_x(0.35f32))
+        .mul(Mat4.from_scale(Vec3.new(1.5f32, 0.75f32, 1.25f32)))
+    let o1 = transform(mut e, base1, x1)?
+    gno_check_mesh_file(dir, "transform_affine_${kind}.bin", "transform_affine", kind, mut e, o1)?
+
+    let base2 = MeshPrimitive.Grid { vertices: [3u32, 2u32], size: Vec2.new(2.0f32, 1.0f32) }.build(mut e)?
+    let x2 = Mat4.from_translation(Vec3.new(0.25f32, 0.0f32, 0.0f32))
+        .mul(Mat4.from_rotation_y(0.4f32))
+        .mul(Mat4.from_scale(Vec3.new(-1.0f32, 2.0f32, 1.5f32)))
+    let o2 = transform(mut e, base2, x2)?
+    gno_check_mesh_file(dir, "transform_reflected_${kind}.bin", "transform_reflected", kind, mut e, o2)?
+
+    let a = gno_cube2(mut e)?
+    let b = transform(mut e, a, Mat4.from_translation(Vec3.new(2.0f32, 0.0f32, 0.0f32)))?
+    let meshes: Vec<Mesh> = Vec.with_capacity(2u64)
+    meshes.push(move a)
+    meshes.push(move b)
+    let joined = join(mut e, meshes.view_of())?
+    let welded = merge_by_distance(mut e, joined, 0.001f32)?
+    gno_check_mesh_file(dir, "join_weld_cubes_${kind}.bin", "join_weld_cubes", kind, mut e, welded)?
+
+    if kind == "cpu" {
+        let positions: Vec<Vec3> = [Vec3.ZERO, Vec3.X.scale(0.02f32), Vec3.Y]
+        let topo = Topology.empty()
+        topo.push([0u32, 1u32, 2u32])?
+        let uvs: Vec<Vec2> = []
+        let mesh = Mesh.new(mut e, positions.view_of(), move topo, uvs.view_of())?
+        let op = Array {
+            count: 2u32
+            constant: Vec3.X.scale(0.02f32)
+            relative: Vec3.ZERO
+            object: Mat4.IDENTITY
+            merge: .Some(0.03f32)
+        }
+        let out = op.apply(mut e, mesh)?
+        gno_check_mesh_file(dir, "weld_collapsed_cpu.bin", "weld_collapsed", kind, mut e, out)?
+    }
+}
+
+priv fn gno_check_modifiers(dir: str, kind: str, mut e: Engine) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let b = gno_cube2(mut e)?
+    let o = Subsurf { levels: 1u32, simple: false }.apply(mut e, b)?
+    gno_check_mesh_file(dir, "subsurf_catmark_l1_${kind}.bin", "subsurf_catmark_l1", kind, mut e, o)?
+
+    let b = gno_cube2(mut e)?
+    let o = Subsurf { levels: 2u32, simple: false }.apply(mut e, b)?
+    gno_check_mesh_file(dir, "subsurf_catmark_l2_${kind}.bin", "subsurf_catmark_l2", kind, mut e, o)?
+
+    let b = gno_cube2(mut e)?
+    let o = Subsurf { levels: 3u32, simple: false }.apply(mut e, b)?
+    gno_check_mesh_file(dir, "subsurf_catmark_l3_${kind}.bin", "subsurf_catmark_l3", kind, mut e, o)?
+
+    let b = gno_cube2(mut e)?
+    let o = Subsurf { levels: 2u32, simple: true }.apply(mut e, b)?
+    gno_check_mesh_file(dir, "subsurf_simple_l2_${kind}.bin", "subsurf_simple_l2", kind, mut e, o)?
+
+    let b = gno_cube2(mut e)?
+    let creases: Vec<(u32, u32, f32)> = [
+        (0u32, 1u32, 1.0f32),
+        (0u32, 2u32, 1.0f32),
+        (0u32, 4u32, 0.5f32),
+        (1u32, 3u32, 0.75f32),
+        (4u32, 5u32, 0.25f32),
+        (6u32, 7u32, 1.0f32),
+    ]
+    let pair = Subsurf { levels: 2u32, simple: false }.apply_with_creases(mut e, b, creases.view_of())?
+    let (o, sharp) = pair
+    let _ = sharp
+    gno_check_mesh_file(dir, "subsurf_creased_l2_${kind}.bin", "subsurf_creased_l2", kind, mut e, o)?
+
+    let b = gno_cube2(mut e)?
+    let mirror_xyz = Mirror { axes: [true, true, true], bisect: false, merge: .None }
+    let o = mirror_xyz.apply(mut e, b)?
+    gno_check_mesh_file(dir, "mirror_xyz_${kind}.bin", "mirror_xyz", kind, mut e, o)?
+
+    let mirror_bisect = Mirror { axes: [true, true, false], bisect: true, merge: .Some(0.5f32) }
+    let o_bisect = if e.is_gpu() {
+        let cpu = Engine.cpu()
+        defer cpu.destroy()
+        let b1 = MeshPrimitive.Cube { size: Vec3.ONE }.build(mut cpu)?
+        let stack: Vec<Modifier> = Vec.with_capacity(1u64)
+        stack.push(Modifier.Mirror(mirror_bisect))
+        evaluate_stack(mut e, b1, stack.view_of())?
+    } else {
+        let b1 = gno_cube1(mut e)?
+        mirror_bisect.apply(mut e, b1)?
+    }
+    gno_check_mesh_file(dir, "mirror_bisect_merge_${kind}.bin", "mirror_bisect_merge", kind, mut e, o_bisect)?
+
+    let b = gno_cube2(mut e)?
+    let array_full = Array {
+        count: 4u32
+        constant: Vec3.Y
+        relative: Vec3.X
+        object: Mat4.from_rotation_z(0.15f32)
+        merge: .None
+    }
+    let o = array_full.apply(mut e, b)?
+    gno_check_mesh_file(dir, "array_full_${kind}.bin", "array_full", kind, mut e, o)?
+
+    let plane = MeshPrimitive.Grid { vertices: [2u32, 2u32], size: Vec2.ONE }.build(mut e)?
+    let array_reflected = Array {
+        count: 2u32
+        object: Mat4.from_scale(Vec3.new(-1.0f32, 1.0f32, 1.0f32))
+        relative: Vec3.ZERO
+        constant: Vec3.X
+        merge: .None
+    }
+    let o = array_reflected.apply(mut e, plane)?
+    gno_check_mesh_file(dir, "array_reflected_${kind}.bin", "array_reflected", kind, mut e, o)?
+
+    let array_merge = Array {
+        count: 8u32
+        constant: Vec3.X.scale(0.25f32)
+        relative: Vec3.ZERO
+        object: Mat4.IDENTITY
+        merge: .Some(0.75f32)
+    }
+    let o_merge = if e.is_gpu() {
+        let cpu = Engine.cpu()
+        defer cpu.destroy()
+        let b1 = MeshPrimitive.Cube { size: Vec3.ONE }.build(mut cpu)?
+        let stack: Vec<Modifier> = Vec.with_capacity(1u64)
+        stack.push(Modifier.Array(array_merge))
+        evaluate_stack(mut e, b1, stack.view_of())?
+    } else {
+        let b1 = gno_cube1(mut e)?
+        array_merge.apply(mut e, b1)?
+    }
+    gno_check_mesh_file(dir, "array_merge_${kind}.bin", "array_merge", kind, mut e, o_merge)?
+
+    let b = gno_cube2(mut e)?
+    let solidify_rim = Solidify { thickness: 0.1f32, offset: 0.2f32, rim: true }
+    let o = solidify_rim.apply(mut e, b)?
+    gno_check_mesh_file(dir, "solidify_rim_${kind}.bin", "solidify_rim", kind, mut e, o)?
+
+    let b = gno_cube2(mut e)?
+    let solidify_norim = Solidify { thickness: 0.1f32, offset: 0.2f32, rim: false }
+    let o = solidify_norim.apply(mut e, b)?
+    gno_check_mesh_file(dir, "solidify_norim_${kind}.bin", "solidify_norim", kind, mut e, o)?
+
+    let b = gno_cube2(mut e)?
+    let o = Solidify.extrude(mut e, b, Vec3.new(0.2f32, -0.1f32, 0.3f32))?
+    gno_check_mesh_file(dir, "extrude_${kind}.bin", "extrude", kind, mut e, o)?
+
+    let segs: [u32; 3] = [1u32, 3u32, 5u32]
+    let si = 0u64
+    while si < 3u64 {
+        let segments = segs[si]
+        let b = gno_cube2(mut e)?
+        let bevel_e = Bevel { width: 0.1f32, mode: BevelMode.Edges, segments: segments }
+        let o = bevel_e.apply(mut e, b)?
+        gno_check_mesh_file(dir, "bevel_edges_s${segments}_${kind}.bin", "bevel_edges_s${segments}", kind, mut e, o)?
+
+        let b2 = gno_cube2(mut e)?
+        let bevel_v = Bevel { width: 0.1f32, mode: BevelMode.Vertices, segments: segments }
+        let o2 = bevel_v.apply(mut e, b2)?
+        gno_check_mesh_file(dir, "bevel_verts_s${segments}_${kind}.bin", "bevel_verts_s${segments}", kind, mut e, o2)?
+        si += 1u64
+    }
+
+    let g1 = gno_grid9x7(mut e)?
+    let displace_noise = Displace {
+        texture: Texture.Noise { scale: 1.5f32, detail: 3u32, roughness: 0.55f32 }
+        direction: Direction.Normal
+        strength: 0.4f32
+        midlevel: 0.5f32
+    }
+    let o = displace_noise.apply(mut e, g1)?
+    gno_check_mesh_file(dir, "displace_noise_${kind}.bin", "displace_noise", kind, mut e, o)?
+
+    let g2 = gno_grid9x7(mut e)?
+    let displace_voronoi = Displace {
+        texture: Texture.Voronoi { scale: 2.0f32 }
+        direction: Direction.Normal
+        strength: 0.25f32
+        midlevel: 0.1f32
+    }
+    let o = displace_voronoi.apply(mut e, g2)?
+    gno_check_mesh_file(dir, "displace_voronoi_${kind}.bin", "displace_voronoi", kind, mut e, o)?
+
+    let g3 = gno_grid9x7(mut e)?
+    let displace_wave = Displace {
+        texture: Texture.Wave { scale: 1.5f32, distortion: 0.7f32, phase: 0.25f32 }
+        direction: Direction.Normal
+        strength: 0.5f32
+        midlevel: 0.5f32
+    }
+    let o = displace_wave.apply(mut e, g3)?
+    gno_check_mesh_file(dir, "displace_wave_${kind}.bin", "displace_wave", kind, mut e, o)?
+
+    let g4 = gno_grid9x7(mut e)?
+    let pixels_n = gno_height_pixels()
+    let displace_height_normal = Displace {
+        texture: Texture.Height { size: [4u32, 3u32], pixels: move pixels_n }
+        direction: Direction.Normal
+        strength: 0.75f32
+        midlevel: 0.5f32
+    }
+    let o = displace_height_normal.apply(mut e, g4)?
+    gno_check_mesh_file(dir, "displace_height_normal_${kind}.bin", "displace_height_normal", kind, mut e, o)?
+
+    let g5 = gno_grid9x7(mut e)?
+    let pixels_y = gno_height_pixels()
+    let displace_height_y = Displace {
+        texture: Texture.Height { size: [4u32, 3u32], pixels: move pixels_y }
+        direction: Direction.Y
+        strength: 0.75f32
+        midlevel: 0.5f32
+    }
+    let o = displace_height_y.apply(mut e, g5)?
+    gno_check_mesh_file(dir, "displace_height_y_${kind}.bin", "displace_height_y", kind, mut e, o)?
+
+    let bones: Vec<Mat4> = Vec.with_capacity(2u64)
+    bones.push(Mat4.from_translation(Vec3.new(0.0f32, 1.0f32, 2.0f32)))
+    bones.push(Mat4.from_rotation_x(0.73f32))
+    let weights_lbs = gno_weights_repeat(8u64, 0u32, 0.2f32, 1u32, 0.8f32)
+    let armature_lbs = Armature { bones: bones.clone(), weights: weights_lbs, dual_quaternion: false }
+    let b = gno_cube2(mut e)?
+    let o = armature_lbs.apply(mut e, b)?
+    gno_check_mesh_file(dir, "armature_lbs_${kind}.bin", "armature_lbs", kind, mut e, o)?
+
+    let weights_dqs = gno_weights_repeat(8u64, 0u32, 0.4f32, 1u32, 0.6f32)
+    let armature_dqs = Armature { bones: bones.clone(), weights: weights_dqs, dual_quaternion: true }
+    let b = gno_cube2(mut e)?
+    let o = armature_dqs.apply(mut e, b)?
+    gno_check_mesh_file(dir, "armature_dqs_${kind}.bin", "armature_dqs", kind, mut e, o)?
+
+    let bones_s: Vec<Mat4> = Vec.with_capacity(1u64)
+    bones_s.push(Mat4.from_scale(Vec3.splat(2.0f32)))
+    let weights_s: Vec<Vec<(u32, f32)>> = Vec.with_capacity(1u64)
+    let w_s: Vec<(u32, f32)> = [(0u32, 1.0f32)]
+    weights_s.push(move w_s)
+    let armature_scaled = Armature { bones: move bones_s, weights: move weights_s, dual_quaternion: true }
+    let pos_s: Vec<Vec3> = [Vec3.new(1.0f32, 0.0f32, 0.0f32)]
+    let uvs_s: Vec<Vec2> = []
+    let topo_s = Topology.empty()
+    let mesh_s = Mesh.new(mut e, pos_s.view_of(), move topo_s, uvs_s.view_of())?
+    let o = armature_scaled.apply(mut e, mesh_s)?
+    // Rust SKIN_WGSL used bone_m[3].xyz and dropped bone scale (1.0 instead of 2.0),
+    // diverging from its own CPU path (f_c24) and deform.wgsl; compare against the
+    // scale-preserving CPU golden on both backends.
+    gno_check_mesh_file(dir, "armature_dqs_scaled_cpu.bin", "armature_dqs_scaled", kind, mut e, o)?
+}
+
+priv fn gno_check_deforms(dir: str, kind: str, mut e: Engine) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let no_mask: Option<ArmatureMask> = .None
+    let o1 = gno_run_deform(mut e, false, no_mask)?
+    gno_check_mesh_file(dir, "deform_lbs_shapes_${kind}.bin", "deform_lbs_shapes", kind, mut e, o1)?
+
+    let mask_weights: Vec<f32> = [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32, 0.4f32]
+    let mask = ArmatureMask { weights: mask_weights, invert: false }
+    let mask_opt: Option<ArmatureMask> = .Some(mask)
+    let o2 = gno_run_deform(mut e, true, mask_opt)?
+    gno_check_mesh_file(dir, "deform_dqs_shapes_masked_${kind}.bin", "deform_dqs_shapes_masked", kind, mut e, o2)?
+
+    let mask_weights_inv: Vec<f32> = [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32, 0.4f32]
+    let mask_inv = ArmatureMask { weights: mask_weights_inv, invert: true }
+    let mask_inv_opt: Option<ArmatureMask> = .Some(mask_inv)
+    let o3 = gno_run_deform(mut e, true, mask_inv_opt)?
+    gno_check_mesh_file(dir, "deform_dqs_shapes_masked_inv_${kind}.bin", "deform_dqs_shapes_masked_inv", kind, mut e, o3)?
+}
+
+priv fn gno_check_common(dir: str, kind: str, mut e: Engine) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    gno_check_primitives(dir, kind, mut e)?
+    gno_check_fields(dir, kind, mut e)?
+    gno_check_graphs(dir, kind, mut e)?
+    gno_check_scatter(dir, kind, mut e)?
+    gno_check_instances(dir, kind, mut e)?
+    gno_check_transform_weld(dir, kind, mut e)?
+    gno_check_modifiers(dir, kind, mut e)?
+    gno_check_deforms(dir, kind, mut e)?
+}
+
+priv fn gno_check_replay(dir: str, mut e: Engine) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let base = gno_cube1(mut e)?
+    e.begin_record()?
+    let a = transform(mut e, base, Mat4.from_translation(Vec3.X))?
+    let b = transform(mut e, base, Mat4.from_translation(Vec3.Y))?
+    let meshes: Vec<Mesh> = Vec.with_capacity(2u64)
+    meshes.push(move a)
+    meshes.push(move b)
+    let output = join(mut e, meshes.view_of())?
+    let program = e.end_record()?
+    let base_pos = e.download_vec4(base.positions)?
+    let input: Vec<Vec4> = Vec.with_capacity(base_pos.len())
+    let i = 0u64
+    while i < base_pos.len() {
+        let p = base_pos[i]
+        input.push(Vec4.new(p.x, p.y, p.z + 1.0f32, p.w))
+        i += 1u64
+    }
+    e.update_vec4(base.positions, input.view_of())?
+    program.run(mut e)?
+    gno_check_mesh_file(dir, "replay_after_update_first_gpu.bin", "replay_after_update_first", "gpu", mut e, output)?
+    gno_check_mesh_file(dir, "replay_after_update_gpu.bin", "replay_after_update", "gpu", mut e, output)?
+}
+
+priv fn gno_check_cpu_all(dir: str) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let cpu = Engine.cpu()
+    defer { cpu.destroy() }
+    gno_check_common(dir, "cpu", mut cpu)?
+    gno_check_face_points(dir)?
+    ()
+}
+
+priv fn gno_check_gpu_all(dir: str) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let e = Engine.gpu()?
+    defer { Engine.destroy(move e) }
+    gno_check_common(dir, "gpu", mut e)?
+    gno_check_replay(dir, mut e)?
+    ()
+}
+
+test "oracle geo cpu goldens" {
+    provide { std.sys.Host } {
+        match gno_oracle_dir() {
+            .Some(dir) => {
+                provide { graphics.gpu.Gpu.Sim } {
+                    gno_check_cpu_all(dir)?
+                }
+            }
+            .None => {
+                assert !gno_require_oracle()
+            }
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "oracle geo gpu goldens (Metal)" {
+    provide { std.sys.Host } {
+        match gno_oracle_dir() {
+            .Some(dir) => {
+                let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+                if ok {
+                    provide { graphics.gpu_runtime.Metal } {
+                        gno_check_gpu_all(dir)?
+                    }
+                } else {
+                    assert !gno_require_oracle()
+                }
+            }
+            .None => {
+                assert !gno_require_oracle()
+            }
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "oracle geo gpu goldens (Vulkan linux)" {
+    let (dir_opt, req) = provide { std.sys.SystemEnv } { (gno_oracle_dir(), gno_require_oracle()) }
+    let .Some(dir) = dir_opt else {
+        assert !req
+        return
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !req
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+            gno_check_gpu_all(dir)?
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "oracle geo gpu goldens (Vulkan windows)" {
+    let (dir_opt, req) = provide { std.sys.SystemEnv } { (gno_oracle_dir(), gno_require_oracle()) }
+    let .Some(dir) = dir_opt else {
+        assert !req
+        return
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !req
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+            gno_check_gpu_all(dir)?
+        }
+    }
+}
