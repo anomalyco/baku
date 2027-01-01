@@ -1739,7 +1739,7 @@ priv fn expand_home_path(raw: str) -> str needs { std.sys.Env } {
     match rest_opt {
         .Some(rest) => match home_opt {
             .Some(home) => if home.len() > 0u64 {
-                if rest.is_empty() { home } else { std.path.join(home, rest) }
+                if rest.is_empty() { home } else { std.path.join_in(std.path.host_flavor(), home, rest) }
             } else {
                 raw.clone()
             },

@@ -583,9 +583,9 @@ pub fn prog_full_scan_top() -> graphics.shaders.ComputeProgram fails { SnowError
         let sum = graphics.shaders.local_u32(ku(0u32))
         let count = k_ceil_div_u(n, ku(256u32))
         let c = graphics.shaders.begin_for(ku(0u32), count, K_UNBOUNDED_ITERS)
-            let own = chunks.u(base.add(c))
+            let own = graphics.shaders.local_u32(chunks.u(base.add(c)))
             chunks.set_u(base.add(c), sum.get())
-            sum.set(sum.get().add(own))
+            sum.set(sum.get().add(own.get()))
         graphics.shaders.end_for()
         counters.atomic_store(ku(14u32), sum.get())
         kc_finish(1u32, 1u32, 1u32)?

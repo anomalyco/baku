@@ -3017,6 +3017,29 @@ priv fn cl_requeue_after_failure(mut st: ClState) {
     }
 }
 
+priv fn cl_same_dir(a: str, b: str) -> bool {
+    if a == b { return true }
+    if a.is_empty() || b.is_empty() { return false }
+    let fl = std.path.host_flavor()
+    let na = std.path.normalize_in(fl, a)
+    let nb = std.path.normalize_in(fl, b)
+    if na == nb { return true }
+    if fl == std.path.PathFlavor.Windows {
+        let sa = if std.text.starts_with(na, "\\\\?\\") { na[4u64..na.len()].clone() } else { na }
+        let sb = if std.text.starts_with(nb, "\\\\?\\") { nb[4u64..nb.len()].clone() } else { nb }
+        if sa.len() != sb.len() { return false }
+        for i in 0u64..sa.len() {
+            let ca = sa.byte(i)
+            let cb = sb.byte(i)
+            let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+            let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+            if la != lb { return false }
+        }
+        return true
+    }
+    false
+}
+
 priv fn cl_find_linux_slot(path: str) -> bool {
     if !std.os.linux() {
         return false
@@ -3574,7 +3597,7 @@ priv fn cl_handle_notification(mut st: ClState, notification: ClNotification) ne
         .None => {}
     }
     let private = match ba_core.path_parent(notification.shm_path.clone()) {
-        .Some(parent) => parent == st.scratch,
+        .Some(parent) => cl_same_dir(parent, st.scratch),
         .None => false,
     }
     let linux_slot = cl_find_linux_slot(notification.shm_path.clone())
@@ -4747,7 +4770,7 @@ priv fn cl_lease_tick(mut st: ClState, mut ctx: ClLeaseCtx) needs { std.sys.Fs, 
                                 return
                             }
                             let private = match ba_core.path_parent(notif.shm_path.clone()) {
-                                .Some(parent) => parent == st.scratch,
+                                .Some(parent) => cl_same_dir(parent, st.scratch),
                                 .None => false,
                             }
                             let linux_slot = cl_find_linux_slot(notif.shm_path.clone())

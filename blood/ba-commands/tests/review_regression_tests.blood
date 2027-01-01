@@ -98,7 +98,7 @@ pub fn vec3_tri(a: f64, b: f64, c: f64) -> std.json.Value {
 priv fn test_c1_real_blend_fixture_bytes() -> Result<(), str> needs { ba_commands.svc.host.CmdEnv } {
     {
         let tmp: str = mk_tmp("c1")
-        let fixture_rel: str = "crates/ba-commands/src/native_physics_bake_ops/fixtures/cloth.blend"
+        let fixture_rel: str = "blood/ba-blend/testdata/cloth.blend"
         let fixture: str = match ba_commands.path.absolutize(fixture_rel) {
             .Ok(p) => p,
             .Err(_) => fixture_rel,

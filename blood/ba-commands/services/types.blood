@@ -548,6 +548,11 @@ pub struct DecimateReq {
     pub mode: str
     pub angle_limit: f32
     pub iterations: u32
+    pub best_effort: bool = false
+    pub preserve_sharp: bool = false
+    pub preserve_uv: bool = false
+    pub preserve_seams: bool = false
+    pub sharp_angle_deg: f32 = 0.0f32
 }
 
 pub struct RemeshResp {
@@ -787,6 +792,10 @@ pub struct SnowMapsReq {
     pub target: Option<str>
     pub uv_map: Option<str>
     pub output_dir: str
+    pub target_verts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    pub target_uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    pub target_tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    pub target_uv_tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
 }
 
 pub struct SnowMapsResp {
@@ -1203,6 +1212,7 @@ pub struct FarmRemoteRunOutcome {
     pub qa_summary: str
     pub stdout: str
     pub warnings: Vec<str>
+    pub pin: Option<ba_farm.RemoteScenePin> = .None
 }
 
 pub struct SchemaMatch {

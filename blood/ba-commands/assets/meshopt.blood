@@ -121,7 +121,7 @@ pub fn index_stream(raw: [u8], count: u64, wide: bool, triangles: bool) -> Resul
         vertices = maxv.to_u64() + 1u64
     }
     if triangles {
-        return ba_commands.codec.meshopt.encode_index_buffer(values.view_of(), vertices.to_u8())
+        return ba_commands.codec.meshopt.encode_index_buffer(values.view_of(), 0u8)
     }
     return ba_commands.codec.meshopt.encode_index_sequence(values.view_of())
 }
