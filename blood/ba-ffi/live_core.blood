@@ -1875,7 +1875,7 @@ priv fn lc_graph_from_node_tree(tree: ba_commands.dom.NodeTreeData) -> MaterialG
         let gn = ShaderNode {
             id: gid,
             node_type: ty.clone(),
-            label: if dn.label.is_empty() { dn.name.clone() } else { dn.label.clone() },
+            label: dn.label.clone(),
             params: Map.new<str, ShaderVal>(),
         }
         for j in 0u64..dn.inputs.len() {

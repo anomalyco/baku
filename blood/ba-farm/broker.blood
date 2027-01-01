@@ -53,6 +53,9 @@ pub struct BrokerState {
     priv history: Vec<BrokerHistoryEntry>,
     priv journal_busy: Vec<Id16>,
     priv peer_epochs: Vec<(Hash32, u64)>,
+    priv remote_exts: Vec<BrokerRemoteExt>,
+    priv seed_outbox: Vec<BrokerSeedMsg>,
+    priv seed_ready: Vec<BrokerSeedReady>,
 }
 
 pub struct BrokerRun {
@@ -249,6 +252,34 @@ priv struct BrokerPeerMeta {
     path: PathKind,
     rtt_us: u64,
     baseline_us: u64,
+    remote_stage: Option<RemoteRunStage>,
+    cached_chunks: Vec<Hash32>,
+}
+
+priv struct BrokerSeedMsg {
+    peer: Hash32,
+    run: Id16,
+    grant: Vec<u8>,
+    chunks: Vec<u8>,
+}
+
+priv struct BrokerSeedReady {
+    peer: Hash32,
+    run: Id16,
+    done: bool,
+    ok: bool,
+}
+
+pub struct BrokerRemoteExt {
+    pub key: Hash32,
+    pub id: str,
+    pub version: str,
+    pub target: str,
+    pub blake3: Hash32,
+    pub len: u64,
+    pub manifest_descriptor: Vec<u8>,
+    pub chunks: Vec<ManChunk>,
+    pub seeders: Vec<(Hash32, Owner)>,
 }
 
 priv struct BrokerKnownName {
@@ -552,6 +583,8 @@ priv fn broker_meta_default(id: Hash32) -> BrokerPeerMeta {
         path: .Unknown,
         rtt_us: 0u64,
         baseline_us: 0u64,
+        remote_stage: .None,
+        cached_chunks: Vec.new<Hash32>(),
     }
 }
 
@@ -579,9 +612,510 @@ priv fn broker_meta_ensure(mut st: BrokerState, id: Hash32) -> u64 {
                 path: .Unknown,
                 rtt_us: 0u64,
                 baseline_us: 0u64,
+                remote_stage: .None,
+                cached_chunks: Vec.new<Hash32>(),
             })
             st.peer_meta.len() - 1u64
         },
+    }
+}
+
+priv fn broker_peer_clear_stage(mut st: BrokerState, peer: Hash32) -> () {
+    match broker_meta_idx(st, peer) {
+        .Some(mi) => { st.peer_meta[mi].remote_stage = .None },
+        .None => {},
+    }
+}
+
+priv fn broker_fail_peer_seeds(mut st: BrokerState, peer: Hash32) {
+    let i: u64 = 0u64
+    while i < st.seed_ready.len() {
+        if hash32_eq(st.seed_ready[i].peer, peer) && !st.seed_ready[i].done {
+            st.seed_ready[i].done = true
+            st.seed_ready[i].ok = false
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn broker_meta_chunks_add_locked(mut st: BrokerState, peer: Hash32, chunks: Vec<Hash32>) -> bool {
+    let mi = broker_meta_ensure(mut st, peer)
+    let list = st.peer_meta[mi].cached_chunks.clone()
+    let added = false
+    for ch in chunks {
+        let seen = false
+        let i: u64 = 0u64
+        while i < list.len() {
+            if hash32_eq(list[i], ch) {
+                seen = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !seen {
+            list.push(ch)
+            added = true
+        }
+    }
+    if added { st.peer_meta[mi].cached_chunks = list }
+    added
+}
+
+pub fn broker_remote_stage_set(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, stage: Option<RemoteRunStage>, now_ms: u64) -> () needs {} {
+    let _ = now_ms
+    h.with_mutex { mut st =>
+        let mi = broker_meta_ensure(mut st, peer)
+        let same = match st.peer_meta[mi].remote_stage {
+            .Some(old) => match stage {
+                .Some(nv) => old == nv,
+                .None => false,
+            },
+            .None => stage is .None,
+        }
+        if !same {
+            st.peer_meta[mi].remote_stage = stage
+            broker_bump(mut st)
+        }
+    }
+}
+
+pub fn broker_peer_chunks_add(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, chunks: Vec<Hash32>) -> () needs {} {
+    h.with_mutex { mut st =>
+        if broker_meta_chunks_add_locked(mut st, peer, chunks) {
+            broker_bump(mut st)
+        }
+    }
+}
+
+pub fn broker_input_seed_choose(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  target: Hash32, chunks: Vec<ManChunk>) -> Option<(Hash32, Vec<ManChunk>)> needs {} {
+    h.with_mutex { st =>
+        let target_has = match broker_meta_idx(st, target) {
+            .Some(ti) => st.peer_meta[ti].cached_chunks.clone(),
+            .None => Vec.new<Hash32>(),
+        }
+        let missing = Vec.new<ManChunk>()
+        for ch in chunks {
+            let has = false
+            for h0 in target_has {
+                if hash32_eq(h0, ch.blake3) { has = true; break }
+            }
+            if has { continue }
+            let dup = false
+            for m in missing {
+                if hash32_eq(m.blake3, ch.blake3) || hash32_eq(m.hash, ch.hash) {
+                    dup = true
+                    break
+                }
+            }
+            if !dup { missing.push(ch) }
+        }
+        if missing.len() == 0u64 { return .None }
+        let target_cluster = match broker_peer_idx(st, target) {
+            .Some(ti) => st.peers[ti].cluster_id.clone(),
+            .None => "".clone(),
+        }
+        let best_id = ZERO_HASH32
+        let best_found = false
+        let best_same = false
+        let best_count = 0u64
+        let pi: u64 = 0u64
+        while pi < st.peers.len() {
+            let p = st.peers[pi].clone()
+            if hash32_eq(p.id, target) || p.swarm_addr is .None || !p.swarm_metered {
+                pi = pi + 1u64
+                continue
+            }
+            if p.state == .Unavailable || p.state == .Reconnecting {
+                pi = pi + 1u64
+                continue
+            }
+            let has = match broker_meta_idx(st, p.id) {
+                .Some(mi) => st.peer_meta[mi].cached_chunks.clone(),
+                .None => Vec.new<Hash32>(),
+            }
+            if has.len() == 0u64 {
+                pi = pi + 1u64
+                continue
+            }
+            let count = 0u64
+            for ch in missing {
+                for h0 in has {
+                    if hash32_eq(h0, ch.blake3) {
+                        count = count + 1u64
+                        break
+                    }
+                }
+            }
+            if count > 0u64 {
+                let same = p.cluster_id == target_cluster
+                let better = if !best_found {
+                    true
+                } else if same != best_same {
+                    same
+                } else if count != best_count {
+                    count > best_count
+                } else {
+                    hash32_cmp(p.id, best_id) < 0i32
+                }
+                if better {
+                    best_id = p.id
+                    best_found = true
+                    best_same = same
+                    best_count = count
+                }
+            }
+            pi = pi + 1u64
+        }
+        if best_count == 0u64 { return .None }
+        let best_has = match broker_meta_idx(st, best_id) {
+            .Some(mi) => st.peer_meta[mi].cached_chunks.clone(),
+            .None => Vec.new<Hash32>(),
+        }
+        let matched = Vec.new<ManChunk>()
+        for ch in missing {
+            for h0 in best_has {
+                if hash32_eq(h0, ch.blake3) {
+                    matched.push(ch)
+                    break
+                }
+            }
+        }
+        if matched.len() == 0u64 { return .None }
+        .Some((best_id, matched))
+    }
+}
+
+pub fn broker_seed_grant_build(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  run: Id16, seeder: Hash32, puller: Hash32, now_ms: u64) -> Option<Vec<u8>>
+  needs { std.sys.Clock } {
+    let parts: Option<(Hash32, EndpointAddr, u64, Hash32, EndpointAddr, u64, Hash32)> = h.with_mutex { st =>
+        let Some(si) = broker_peer_idx(st, seeder) else { return .None }
+        let Some(pi) = broker_peer_idx(st, puller) else { return .None }
+        let sp = st.peers[si].clone()
+        let pp = st.peers[pi].clone()
+        if !sp.swarm_metered || !pp.swarm_metered { return .None }
+        let Some(saddr) = sp.swarm_addr else { return .None }
+        let Some(paddr) = pp.swarm_addr else { return .None }
+        .Some((sp.id, saddr, sp.owner.epoch, pp.id, paddr, pp.owner.epoch, st.trust.seed))
+    }
+    let Some(pp) = parts else { return .None }
+    let (sid, saddr, sepoch, pid, paddr, pepoch, seed) = pp
+    let peers = Vec.new<SwarmPeer>()
+    peers.push(SwarmPeer { id: sid, addr: saddr, epoch: sepoch })
+    peers.push(SwarmPeer { id: pid, addr: paddr, epoch: pepoch })
+    let signed = try {
+        Option.Some(swarm_token_sign(seed, run, now_ms / 1000u64, peers, .Some(seeder), Vec.new<str>(), true)?)
+    } catch { _ => Option.None }
+    signed
+}
+
+pub fn broker_seed_queue_push(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, run: Id16, grant: Vec<u8>, chunks: Vec<u8>) -> () needs {} {
+    h.with_mutex { mut st =>
+        let kept = Vec.new<BrokerSeedMsg>()
+        for m in st.seed_outbox {
+            if !(hash32_eq(m.peer, peer) && id16_eq(m.run, run)) { kept.push(m.clone()) }
+        }
+        kept.push(BrokerSeedMsg { peer: peer, run: run, grant: grant.clone(), chunks: chunks.clone() })
+        st.seed_outbox = kept
+        let kr = Vec.new<BrokerSeedReady>()
+        for r in st.seed_ready {
+            if !(hash32_eq(r.peer, peer) && id16_eq(r.run, run)) { kr.push(r.clone()) }
+        }
+        kr.push(BrokerSeedReady { peer: peer, run: run, done: false, ok: false })
+        st.seed_ready = kr
+        broker_bump(mut st)
+    }
+}
+
+pub fn broker_seed_queue_take(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32) -> Vec<(Id16, Vec<u8>, Vec<u8>)> needs {} {
+    h.with_mutex { mut st =>
+        let out = Vec.new<(Id16, Vec<u8>, Vec<u8>)>()
+        let kept = Vec.new<BrokerSeedMsg>()
+        for m in st.seed_outbox {
+            if hash32_eq(m.peer, peer) {
+                out.push((m.run, m.grant.clone(), m.chunks.clone()))
+            } else {
+                kept.push(m.clone())
+            }
+        }
+        if out.len() > 0u64 {
+            st.seed_outbox = kept
+            broker_bump(mut st)
+        }
+        out
+    }
+}
+
+pub fn broker_seed_mark_ready(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, run: Id16, ok: bool) -> () needs {} {
+    h.with_mutex { mut st =>
+        let found = false
+        let i: u64 = 0u64
+        while i < st.seed_ready.len() {
+            if hash32_eq(st.seed_ready[i].peer, peer) && id16_eq(st.seed_ready[i].run, run) {
+                st.seed_ready[i].done = true
+                st.seed_ready[i].ok = ok
+                found = true
+                break
+            }
+            i = i + 1u64
+        }
+        if found { broker_bump(mut st) }
+    }
+}
+
+pub fn broker_seed_wait_state(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, run: Id16) -> i32 needs {} {
+    h.with_mutex { mut st =>
+        let i: u64 = 0u64
+        while i < st.seed_ready.len() {
+            if hash32_eq(st.seed_ready[i].peer, peer) && id16_eq(st.seed_ready[i].run, run) {
+                if !st.seed_ready[i].done {
+                    let alive = match broker_peer_idx(st, peer) {
+                        .Some(pi) => {
+                            let ps = st.peers[pi].state
+                            ps != .Unavailable && ps != .Reconnecting
+                        },
+                        .None => false,
+                    }
+                    if !alive {
+                        st.seed_ready[i].done = true
+                        st.seed_ready[i].ok = false
+                        broker_bump(mut st)
+                        return -1i32
+                    }
+                    return 0i32
+                }
+                let ok = st.seed_ready[i].ok
+                let _ = st.seed_ready.try_remove(i)
+                broker_bump(mut st)
+                if ok { return 1i32 }
+                return -1i32
+            }
+            i = i + 1u64
+        }
+        -1i32
+    }
+}
+
+pub fn broker_remote_ext_get(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  key: Hash32, now_ms: u64) -> Option<BrokerRemoteExt> needs {} {
+    let _ = now_ms
+    h.with_mutex { mut st =>
+        let idx: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < st.remote_exts.len() {
+            if hash32_eq(st.remote_exts[i].key, key) {
+                idx = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        let Some(ri) = idx else { return .None }
+        let entry = st.remote_exts[ri].clone()
+        let live = Vec.new<(Hash32, Owner)>()
+        for se in entry.seeders {
+            let ok = match broker_peer_idx(st, se.0) {
+                .Some(pi) => {
+                    let p = st.peers[pi].clone()
+                    hash32_eq(p.owner.peer, se.1.peer) && p.owner.epoch == se.1.epoch
+                        && p.swarm_addr is .Some(_) && p.swarm_metered
+                        && p.state != .Unavailable && p.state != .Reconnecting
+                },
+                .None => false,
+            }
+            if ok { live.push(se.clone()) }
+        }
+        if live.len() == 0u64 {
+            let _ = st.remote_exts.try_remove(ri)
+            broker_bump(mut st)
+            return .None
+        }
+        if live.len() != entry.seeders.len() {
+            st.remote_exts[ri].seeders = live.clone()
+            broker_bump(mut st)
+        }
+        let out = entry.clone()
+        out.seeders = live
+        .Some(out)
+    }
+}
+
+pub fn broker_remote_ext_record(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  key: Hash32, id: str, version: str, target: str, blake3: Hash32, len: u64,
+  manifest_descriptor: Vec<u8>, chunks: Vec<ManChunk>, seeder: Hash32, owner: Owner) -> () needs {} {
+    h.with_mutex { mut st =>
+        let seeders = Vec.new<(Hash32, Owner)>()
+        seeders.push((seeder, owner))
+        let entry = BrokerRemoteExt {
+            key: key, id: id.clone(), version: version.clone(), target: target.clone(),
+            blake3: blake3, len: len, manifest_descriptor: manifest_descriptor.clone(),
+            chunks: chunks.clone(), seeders: seeders,
+        }
+        let kept = Vec.new<BrokerRemoteExt>()
+        for e in st.remote_exts {
+            if !hash32_eq(e.key, key) { kept.push(e.clone()) }
+        }
+        kept.push(entry)
+        st.remote_exts = kept
+        let hashes = Vec.new<Hash32>()
+        for ch in chunks { hashes.push(ch.blake3) }
+        let _ = broker_meta_chunks_add_locked(mut st, seeder, hashes)
+        broker_bump(mut st)
+    }
+}
+
+pub fn broker_remote_ext_add_seeder(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  key: Hash32, seeder: Hash32, owner: Owner, chunks: Vec<ManChunk>) -> () needs {} {
+    h.with_mutex { mut st =>
+        let i: u64 = 0u64
+        while i < st.remote_exts.len() {
+            if hash32_eq(st.remote_exts[i].key, key) {
+                let entry = st.remote_exts[i].clone()
+                let present = false
+                let kept = Vec.new<(Hash32, Owner)>()
+                for se in entry.seeders {
+                    if hash32_eq(se.0, seeder) && hash32_eq(se.1.peer, owner.peer) && se.1.epoch == owner.epoch {
+                        present = true
+                    }
+                    kept.push(se.clone())
+                }
+                if !present { kept.push((seeder, owner)) }
+                st.remote_exts[i].seeders = kept
+                break
+            }
+            i = i + 1u64
+        }
+        let hashes = Vec.new<Hash32>()
+        for ch in chunks { hashes.push(ch.blake3) }
+        let _ = broker_meta_chunks_add_locked(mut st, seeder, hashes)
+        broker_bump(mut st)
+    }
+}
+
+pub fn broker_remote_ext_drop_seeder(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  key: Hash32, seeder: Hash32, owner: Owner) -> () needs {} {
+    h.with_mutex { mut st =>
+        let kept = Vec.new<BrokerRemoteExt>()
+        for e in st.remote_exts {
+            if hash32_eq(e.key, key) {
+                let se_kept = Vec.new<(Hash32, Owner)>()
+                for se in e.seeders {
+                    if !(hash32_eq(se.0, seeder) && hash32_eq(se.1.peer, owner.peer) && se.1.epoch == owner.epoch) {
+                        se_kept.push(se.clone())
+                    }
+                }
+                if se_kept.len() > 0u64 {
+                    let ne = e.clone()
+                    ne.seeders = se_kept
+                    kept.push(ne)
+                }
+            } else {
+                kept.push(e.clone())
+            }
+        }
+        st.remote_exts = kept
+        broker_bump(mut st)
+    }
+}
+
+pub fn broker_peer_bytes_add(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, delta: u64, now_ms: u64) -> () needs {} {
+    let _ = now_ms
+    h.with_mutex { mut st =>
+        let mi = broker_meta_ensure(mut st, peer)
+        st.peer_meta[mi].peer_bytes = st.peer_meta[mi].peer_bytes.saturating_add(delta)
+        broker_bump(mut st)
+    }
+}
+
+pub fn broker_record_cancelled(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  session: str, job: str, total: u32, device: Device, skip_home: bool, now_ms: u64) -> () needs {} {
+    if job.len() == 0u64 || session.len() == 0u64 { return }
+    let key_s = "cancelled:${session.len()}:${session}:${job}"
+    let digest = blake3_bytes(std.bytes.of_str(key_s.clone()))
+    let raw: [u8; 16] = [0u8; 16]
+    let ri: u64 = 0u64
+    while ri < 16u64 {
+        raw[ri] = digest[ri]
+        ri = ri + 1u64
+    }
+    let rec_id = Id16 { raw: raw }
+    h.with_mutex { mut st =>
+        let already = false
+        let i: u64 = 0u64
+        while i < st.runs.len() {
+            if st.runs[i].spec.session == session {
+                match st.runs[i].spec.job {
+                    .Some(j) => if j == job { already = true; break },
+                    .None => {},
+                }
+            }
+            i = i + 1u64
+        }
+        if !already {
+            let hi: u64 = 0u64
+            while hi < st.history.len() {
+                if st.history[hi].session == session {
+                    match st.history[hi].job {
+                        .Some(j) => if j == job { already = true; break },
+                        .None => {},
+                    }
+                }
+                hi = hi + 1u64
+            }
+        }
+        if already { return }
+        st.history.push(BrokerHistoryEntry {
+            id: rec_id,
+            stats: BrokerStats {
+                stage: "cancelled", total: total, verified: 0u32, in_flight: 0u32,
+                retries: 0u32, failed: false, cancelled: true,
+            },
+            refusal: .None,
+            session: session.clone(),
+            scene_label: "",
+            started_ms: now_ms,
+            ended_ms: now_ms,
+            home_bytes: 0u64,
+            peer_bytes: 0u64,
+            stale_rejections: 0u32,
+            job: .Some(job.clone()),
+            lanes: Vec.new<(Hash32, u32)>(),
+            home_frames: 0u32,
+            skip_home: skip_home,
+            cycles: device,
+            calibration: .Off,
+            home_scene_bytes: 0u64,
+            hits: 0u64,
+            sample_bytes: 0u64,
+            output: 0u64,
+            p2p_attempted: 0u64,
+            p2p_succeeded: 0u64,
+            last_committed: .None,
+            mixed: .None,
+            direct: false,
+            provenance: Vec.new<(i32, Device, Hash32, u64, u64)>(),
+        })
+        while st.history.len() > broker_MAX_HISTORY.to_u64() {
+            let _ = st.history.try_remove(0u64)
+        }
+        broker_bump(mut st)
+    }
+}
+
+pub fn broker_peer_input_set(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32, input: u64, now_ms: u64) -> () needs {} {
+    let _ = now_ms
+    h.with_mutex { mut st =>
+        let mi = broker_meta_ensure(mut st, peer)
+        st.peer_meta[mi].input = input
+        broker_bump(mut st)
     }
 }
 
@@ -1328,6 +1862,9 @@ pub fn broker_new(trust: TrustStore, names: TrustNames, run_dir: str,
         history: Vec.new<BrokerHistoryEntry>(),
         journal_busy: Vec.new<Id16>(),
         peer_epochs: Vec.new<(Hash32, u64)>(),
+        remote_exts: Vec.new<BrokerRemoteExt>(),
+        seed_outbox: Vec.new<BrokerSeedMsg>(),
+        seed_ready: Vec.new<BrokerSeedReady>(),
     }
     std.sync.Shared.new_mutex<BrokerState>(move st)
 }
@@ -3702,6 +4239,8 @@ priv fn broker_fence_peer(mut st: BrokerState, peer: Hash32, now_ms: u64,
         .Some(pi) => {
             owner_opt = .Some(st.peers[pi].owner)
             let _ = st.peers.try_remove(pi)
+            broker_peer_clear_stage(mut st, peer)
+            broker_fail_peer_seeds(mut st, peer)
         },
         .None => {},
     }
@@ -4221,9 +4760,13 @@ pub fn broker_disconnect(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 st.peers[pi].grace_until_ms = .Some(deadline)
                 st.peers[pi].last_seen_ms = now_ms
                 match broker_meta_idx(st, peer) {
-                    .Some(mi) => st.peer_meta[mi].health = .Unknown,
+                    .Some(mi) => {
+                        st.peer_meta[mi].health = .Unknown
+                        st.peer_meta[mi].remote_stage = .None
+                    },
                     .None => {},
                 }
+                broker_fail_peer_seeds(mut st, peer)
                 broker_bump(mut st)
                 return true
             },
@@ -4574,7 +5117,16 @@ priv fn broker_status_peer_row(mut w: JsonWriter, st: BrokerState, p: BrokerPeer
     let health = broker_meta_health(st, p.id)
     let is_cloud = broker_peer_is_cloud(st, p.id)
     let leased = broker_status_leased(st.clone(), p.id)
-    let state_s = if p.state == .Unavailable { "offline".clone() } else { p.state.as_str().clone() }
+    let state_s = if p.state == .Unavailable {
+        "offline".clone()
+    } else if p.state == .Reconnecting {
+        p.state.as_str().clone()
+    } else {
+        match meta.remote_stage {
+            .Some(stage) => stage.worker_state().clone(),
+            .None => p.state.as_str().clone(),
+        }
+    }
     let reason_s = if p.reason.len() > 0u64 {
         p.reason.clone()
     } else if p.state == .Reconnecting {
@@ -5195,6 +5747,7 @@ pub fn broker_remote_run_start(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
         let offer_raw = try { rand_id16()? } catch { _ => return broker_remote_start_fail("unavailable", "OS randomness failed", "Check the process entropy source and retry.") }
         let op_id = Id16 { raw: id_raw }
         let offer = Id16 { raw: offer_raw }
+        broker_peer_clear_stage(mut st, chosen)
         st.remote_ops.push(BrokerRemoteOp {
             id: op_id, offer: offer, worker: chosen, owner: owner, session: session.clone(),
             skip_home: true, kind: 1u8, state: 0u8, bundle_path: bundle_path.clone(),
@@ -5284,6 +5837,7 @@ priv fn broker_pull_scene_inner(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
         let offer_raw = try { rand_id16()? } catch { _ => return broker_remote_start_fail("unavailable", "OS randomness failed", "Check the process entropy source and retry.") }
         let op_id = Id16 { raw: id_raw }
         let offer = Id16 { raw: offer_raw }
+        broker_peer_clear_stage(mut st, chosen)
         st.remote_ops.push(BrokerRemoteOp {
             id: op_id, offer: offer, worker: chosen, owner: owner, session: session.clone(),
             skip_home: true, kind: 2u8, state: 0u8, bundle_path: "",
@@ -5434,9 +5988,11 @@ pub fn broker_remote_run_complete(h: view std.sync.Shared<std.sync.Mutex<BrokerS
         while i < st.remote_ops.len() {
             if id16_eq(st.remote_ops[i].id, op_id) {
                 if st.remote_ops[i].state == 4u8 { return false }
+                let w = st.remote_ops[i].worker
                 st.remote_ops[i].state = 2u8
                 st.remote_ops[i].result_bytes = result_bytes.clone()
                 st.remote_ops[i].error = ""
+                broker_peer_clear_stage(mut st, w)
                 broker_bump(mut st)
                 return true
             }
@@ -5459,8 +6015,10 @@ pub fn broker_remote_run_fail(h: view std.sync.Shared<std.sync.Mutex<BrokerState
         while i < st.remote_ops.len() {
             if id16_eq(st.remote_ops[i].id, op_id) {
                 if st.remote_ops[i].state == 4u8 { return false }
+                let w = st.remote_ops[i].worker
                 st.remote_ops[i].state = 3u8
                 st.remote_ops[i].error = message.clone()
+                broker_peer_clear_stage(mut st, w)
                 broker_bump(mut st)
                 return true
             }
@@ -5478,7 +6036,9 @@ pub fn broker_remote_run_cancel(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
         while i < st.remote_ops.len() {
             if id16_eq(st.remote_ops[i].id, op_id) {
                 if st.remote_ops[i].state == 2u8 || st.remote_ops[i].state == 3u8 { return false }
+                let w = st.remote_ops[i].worker
                 st.remote_ops[i].state = 4u8
+                broker_peer_clear_stage(mut st, w)
                 broker_bump(mut st)
                 return true
             }
@@ -5509,6 +6069,7 @@ pub fn broker_remote_run_take(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                     .Some(v) => v,
                     .None => return .None,
                 }
+                broker_peer_clear_stage(mut st, op.worker)
                 broker_bump(mut st)
                 return .Some(op)
             }

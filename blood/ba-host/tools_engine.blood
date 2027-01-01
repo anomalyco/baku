@@ -231,7 +231,7 @@ pub fn compile_legacy_blood(payload: [u8]) -> (i32, Vec<u8>, str)
         modules.push((items[i].clone(), items[i + 1u64].clone()))
         i = i + 2u64
     }
-    let proj_opt: Option<str> = if project_cwd.len() > 0u64 {
+    let proj_cand: Option<str> = if project_cwd.len() > 0u64 {
         .Some(project_cwd.clone())
     } else {
         match ba_commands.path.cwd() {
@@ -239,9 +239,13 @@ pub fn compile_legacy_blood(payload: [u8]) -> (i32, Vec<u8>, str)
             .Err(_) => .None,
         }
     }
+    let proj_opt: Option<str> = match proj_cand {
+        .Some(p) => if ba_commands.farm_abi.ext_is_untrusted_project_dir(p.clone()) { .None } else { .Some(p) },
+        .None => .None,
+    }
     let extra = Vec.new<str>()
     let (manifests, _errors) = ba_ext.discover_manifests(extra, proj_opt)
-    let pkgs = std.BTreeMap.new<str, (str, str)>()
+    let pkgs = std.BTreeMap.new<str, (str, str, str)>()
     let mi = 0u64
     while mi < manifests.len() {
         match manifests[mi].blood_package {
@@ -250,7 +254,8 @@ pub fn compile_legacy_blood(payload: [u8]) -> (i32, Vec<u8>, str)
                 if !pkgs.contains(name.clone()) {
                     let dir = bp.package_dir.clone()
                     let version = manifests[mi].version.clone()
-                    pkgs.insert(move name, (move dir, move version))
+                    let root_dir = manifests[mi].root_dir.clone()
+                    pkgs.insert(move name, (move dir, move version, move root_dir))
                 }
             }
             .None => {}
@@ -264,7 +269,8 @@ pub fn compile_legacy_blood(payload: [u8]) -> (i32, Vec<u8>, str)
         let name = entries[ei].0.clone()
         let dir = entries[ei].1.0.clone()
         let version = entries[ei].1.1.clone()
-        exts.push(ba_commands.blood_compile.ExtPkgInput { name: name, dir: dir, version: version })
+        let root_dir = entries[ei].1.2.clone()
+        exts.push(ba_commands.blood_compile.ExtPkgInput { name: name, dir: dir, version: version, root: root_dir })
         ei = ei + 1u64
     }
     let compiled = match ba_commands.blood_compile.compile_or_cached(

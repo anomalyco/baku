@@ -518,6 +518,69 @@ pub fn swarm_seed_chunks_install(mut s: SwarmHub, run: Id16, token: Vec<u8>, chu
     }
 }
 
+pub fn swarm_manifest_chunks_unique(chunks: Vec<ManChunk>) -> Vec<ManChunk> {
+    let out = Vec.new<ManChunk>()
+    for ch in chunks {
+        let dup = false
+        for u in out {
+            if u.blake3 == ch.blake3 || u.hash == ch.hash {
+                dup = true
+                break
+            }
+        }
+        if !dup { out.push(ch) }
+    }
+    out
+}
+
+pub fn swarm_encode_chunks(chunks: Vec<ManChunk>) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.put_var_u32(chunks.len().to_u32())
+    for ch in chunks {
+        w.put_u32_le(ch.len)
+        w.put_raw(ch.sha256.raw)
+        w.put_raw(ch.blake3.raw)
+        w.put_raw(ch.hash.raw)
+    }
+    BinWriter.into_vec(move w)
+}
+
+pub fn swarm_decode_chunks(bytes: [u8]) -> Vec<ManChunk> fails { FarmError } {
+    let c = BinCur.new()
+    let n = try { c.get_var_u32(bytes)? } catch {
+        CodecError { .. } => fail farm_err_at(.Protocol, "malformed seed chunks descriptor", "seed chunks", "Send a canonical chunks descriptor.")
+    }.to_u64()
+    if n < 1u64 || n > swarm_MAX_CHUNKS {
+        fail farm_err_at(.Invalid, "seed chunks count ${n} is outside 1..=${swarm_MAX_CHUNKS}", "seed chunks", "Send between 1 and 28672 unique chunks.")
+    }
+    let rem = bytes.len() - c.pos
+    if rem != n * 100u64 {
+        fail farm_err_at(.Protocol, "seed chunks descriptor length mismatch", "seed chunks", "Send a canonical chunks descriptor.")
+    }
+    let out = Vec.with_capacity<ManChunk>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let len = try { c.get_u32_le(bytes)? } catch {
+            CodecError { .. } => fail farm_err_at(.Protocol, "malformed seed chunks descriptor", "seed chunks", "Send a canonical chunks descriptor.")
+        }
+        let sha = try { c.get_arr32(bytes)? } catch {
+            CodecError { .. } => fail farm_err_at(.Protocol, "malformed seed chunks descriptor", "seed chunks", "Send a canonical chunks descriptor.")
+        }
+        let blake = try { c.get_arr32(bytes)? } catch {
+            CodecError { .. } => fail farm_err_at(.Protocol, "malformed seed chunks descriptor", "seed chunks", "Send a canonical chunks descriptor.")
+        }
+        let hash = try { c.get_arr32(bytes)? } catch {
+            CodecError { .. } => fail farm_err_at(.Protocol, "malformed seed chunks descriptor", "seed chunks", "Send a canonical chunks descriptor.")
+        }
+        out.push(ManChunk { hash: Hash32 { raw: hash }, len: len, sha256: Hash32 { raw: sha }, blake3: Hash32 { raw: blake } })
+        i = i + 1u64
+    }
+    try { c.finish(bytes)? } catch {
+        CodecError { .. } => fail farm_err_at(.Protocol, "seed chunks descriptor has trailing bytes", "seed chunks", "Send a canonical chunks descriptor.")
+    }
+    out
+}
+
 pub fn swarm_session_revoke(mut s: SwarmHub, run: Id16) -> () {
     if id16_eq(s.active.run, run) {
         s.active.revoked = true

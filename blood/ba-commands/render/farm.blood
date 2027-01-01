@@ -846,6 +846,44 @@ pub fn render_farm_unit(
     .Ok((bytes, info))
 }
 
+priv fn record_pre_dispatch_cancel(
+    root: str,
+    session: str,
+    scope: [u8; 32],
+    spec: ba_farm.RunSpec,
+    skip_home: bool,
+) -> () needs { ba_commands.svc.host.CmdEnv } {
+    match spec.job.clone() {
+        .Some(jid) => {
+            if jid.len() > 0u64 {
+                let total = if spec.frames.len() > 0u64 { spec.frames.len().to_u32() } else { 1u32 }
+                ba_commands.svc.host.FarmSvc.record_cancelled(root, session, scope, jid, total, spec.recipe.device, skip_home)
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn record_pre_dispatch_cancel_ctx(
+    ctx: ba_commands.state.CommandContext,
+    spec: ba_farm.RunSpec,
+    explicit: bool,
+) -> () needs { ba_commands.svc.host.CmdEnv } {
+    let skip_home = farm_skip_home(ctx)
+    let pinned_remote = match spec.worker.clone() {
+        .Some(w) => !ba_commands.farm_abi.is_home(w),
+        .None => false,
+    }
+    if !(explicit || pinned_remote || skip_home) { return }
+    match farm_root(ctx) {
+        .Some(root) => {
+            let scope = resolve_farm_scope(root.clone())
+            record_pre_dispatch_cancel(root, ctx.state.session_id.clone(), scope, spec, skip_home)
+        },
+        .None => (),
+    }
+}
+
 /// Render a sequence frame range on the farm. Returns `None` when farm rendering is unavailable
 /// so the caller can use the ordinary local path.
 pub fn run_farm_sequence(
@@ -858,6 +896,7 @@ pub fn run_farm_sequence(
     explicit: bool,
 ) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     if ctx.is_cancelled() {
+        record_pre_dispatch_cancel_ctx(ctx, spec, explicit)
         return .Err(ba_commands.jv.err_cancelled("render.sequence cancelled"))
     }
     let skip_home = farm_skip_home(ctx)
@@ -896,6 +935,10 @@ pub fn run_farm_sequence(
     let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
+            if ctx.is_cancelled() && (explicit || pinned_remote || skip_home) {
+                record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+                return .Err(e)
+            }
             if forbid_local {
                 return .Err(e)
             }
@@ -944,6 +987,9 @@ pub fn run_farm_sequence(
     while !loop_done {
         if ctx.is_cancelled() {
             release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+            if explicit || pinned_remote || skip_home {
+                record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+            }
             return .Err(ba_commands.jv.err_cancelled("render.sequence cancelled"))
         }
         let committed = read_resume_frames_valid(out_dir.clone(), resume_key, fmt, dims)
@@ -957,6 +1003,9 @@ pub fn run_farm_sequence(
         if missing.len() == 0u64 {
             if ctx.is_cancelled() {
                 release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+                if explicit || pinned_remote || skip_home {
+                    record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+                }
                 return .Err(ba_commands.jv.err_cancelled("render.sequence cancelled"))
             }
             let synth = ba_commands.svc.types.FarmRunOutcome {
@@ -1139,6 +1188,7 @@ pub fn run_farm_frame(
     explicit: bool,
 ) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     if ctx.is_cancelled() {
+        record_pre_dispatch_cancel_ctx(ctx, spec, explicit)
         return .Err(ba_commands.jv.err_cancelled("render.frame cancelled"))
     }
     let skip_home = farm_skip_home(ctx)
@@ -1159,9 +1209,17 @@ pub fn run_farm_frame(
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
     let scope = resolve_farm_scope(root)
+    let pinned_wait_remote: bool = match spec.worker.clone() {
+        .Some(w) => !ba_commands.farm_abi.is_home(w),
+        .None => false,
+    }
     let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
+            if ctx.is_cancelled() && (explicit || pinned_wait_remote || skip_home) {
+                record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+                return .Err(e)
+            }
             if forbid_local {
                 return .Err(e)
             }
@@ -1211,6 +1269,9 @@ pub fn run_farm_frame(
     while !loop_done {
         if ctx.is_cancelled() {
             release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+            if explicit || pinned_remote || skip_home {
+                record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+            }
             return .Err(ba_commands.jv.err_cancelled("render.frame cancelled"))
         }
         let run_spec = spec.clone()
@@ -1300,9 +1361,17 @@ pub fn run_farm_sheet(
         .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
     }
     let scope = resolve_farm_scope(root)
+    let pinned_wait_remote: bool = match spec.worker.clone() {
+        .Some(w) => !ba_commands.farm_abi.is_home(w),
+        .None => false,
+    }
     let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
+            if ctx.is_cancelled() && (explicit || pinned_wait_remote || skip_home) {
+                record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+                return .Err(e)
+            }
             if forbid_local {
                 return .Err(e)
             }
@@ -1518,6 +1587,11 @@ pub fn run_remote_pinned_frame(
     }
     let permit = farm_active_permit(ctx)
     let started = std.sys.Clock.now()
+    if ctx.is_cancelled() {
+        let scope = resolve_farm_scope(root.clone())
+        record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), true)
+        return .Err(ba_commands.jv.err_cancelled("render.frame cancelled"))
+    }
     let outcome = ba_commands.svc.host.FarmSvc.start_remote_render(root, session, permit, pin_bytes.view_of(), spec)?
     finalize_still_outcome(mut ctx, root, session, spec, outcome, out_path, dims, fmt, started)
 }
@@ -1545,6 +1619,11 @@ pub fn run_remote_pinned(
     }
     let permit = farm_active_permit(ctx)
     let started = std.sys.Clock.now()
+    if ctx.is_cancelled() {
+        let scope = resolve_farm_scope(root.clone())
+        record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), true)
+        return .Err(ba_commands.jv.err_cancelled("render.sequence cancelled"))
+    }
     let run = ba_commands.svc.host.FarmSvc.start_remote_render(root, session, permit, pin_bytes.view_of(), spec)
     let outcome = match run {
         .Ok(v) => v

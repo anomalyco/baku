@@ -792,6 +792,45 @@ priv struct dtc_Refs {
     pub object_ids: Map<u64, ba_core.dom.Handle>
 }
 
+priv fn dtc_is_standard_cycles_key(k: str) -> bool {
+    k == "samples" || k == "device" || k == "use_denoising" || k == "denoiser"
+        || k == "denoising_input_passes" || k == "denoising_use_gpu"
+        || k == "use_adaptive_sampling" || k == "adaptive_threshold"
+        || k == "max_bounces" || k == "diffuse_bounces" || k == "glossy_bounces"
+        || k == "transmission_bounces" || k == "volume_bounces"
+        || k == "transparent_max_bounces" || k == "tile_size" || k == "use_auto_tile"
+        || k == "seed" || k == "use_animated_seed" || k == "time_limit"
+}
+
+priv fn dtc_set_cycles_extra_if_changed(
+    mut eng: ba_core.dom.NativeEngine,
+    scene_h: ba_core.dom.Handle,
+    key: str,
+    val: std.json.Value,
+) needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    match eng.scene_cycles_setting(scene_h, key.clone()) {
+        .Ok(.Some(cur)) => {
+            if ba_commands.jv.eq_val(cur, val.clone()) {
+                return
+            }
+        },
+        _ => {},
+    }
+    dtc_try_json(mut eng, scene_h, "cycles.${key}", val)
+}
+
+priv fn dtc_lib_scoped_key(lib_key: str, item: str) -> str {
+    "${lib_key.len()}:${lib_key}|${item}"
+}
+
+priv fn dtc_lib_id_key(lib_key: str, old: u64) -> str {
+    "${lib_key.len()}:${lib_key}|${old}"
+}
+
+priv fn dtc_lib_stub_key(lib_key: str, old: u64, base_name: str) -> str {
+    "${lib_key.len()}:${lib_key}|${old}|${base_name}"
+}
+
 priv fn dtc_refs_new(scene: ba_core.dom.Handle) -> dtc_Refs {
     return dtc_Refs {
         scene: scene
@@ -1775,13 +1814,30 @@ priv fn dtc_apply_scene(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.
     let ci = 0u64
     while ci < ckeys.len() {
         let ck = ckeys[ci].clone()
-        match r.cycles_extra.get_cloned(ck.clone()) {
-            .Some(cv) => {
-                dtc_try_json(mut eng, scene_h, "cycles.${ck}", cv)
+        if !dtc_is_standard_cycles_key(ck.clone()) {
+            match r.cycles_extra.get_cloned(ck.clone()) {
+                .Some(cv) => dtc_set_cycles_extra_if_changed(mut eng, scene_h, ck, cv),
+                .None => {}
             }
-            .None => {}
         }
         ci += 1u64
+    }
+    match sc.idprops.get_cloned("cycles".clone()) {
+        .Some(cyc_grp) => {
+            let gkeys = ba_commands.jv.keys(cyc_grp.clone())
+            let gi = 0u64
+            while gi < gkeys.len() {
+                let gk = gkeys[gi].clone()
+                gi += 1u64
+                if !dtc_is_standard_cycles_key(gk.clone()) && !r.cycles_extra.contains(gk.clone()) {
+                    match ba_commands.jv.get(cyc_grp.clone(), gk.clone()) {
+                        .Some(gv) => dtc_set_cycles_extra_if_changed(mut eng, scene_h, gk, gv),
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
     }
     let col = sc.color
     dtc_try_str(mut eng, scene_h, "display_settings.display_device", col.display_device.clone())
@@ -1852,7 +1908,9 @@ priv fn dtc_apply_scene(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.
             let _ = eng.set_ptr(scene_h, "world", Option<ba_core.dom.Handle>.None)
         }
     }
-    dtc_apply_idprops(mut eng, scene_h, sc.idprops, sc.idprop_bytes)?
+    let sc_idprops = sc.idprops.clone()
+    let _ = sc_idprops.remove("cycles".clone())
+    dtc_apply_idprops(mut eng, scene_h, sc_idprops, sc.idprop_bytes)?
     dtc_apply_props(mut eng, scene_h, sc.props)
     let frame_now = sc.frame_current
     dtc_try_i32(mut eng, scene_h, "frame_current", frame_now)
@@ -3177,13 +3235,13 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
         if is_linked_entry {
             refs.objects_linked.insert(o.name.clone(), h)
             let linked_base = dtc_master_base_name(o.name.clone())
-            let linked_tuple_key = "${linked_lib_key_for_id}|${linked_base}"
+            let linked_tuple_key = dtc_lib_scoped_key(linked_lib_key_for_id.clone(), linked_base)
             match refs.linked_by_lib.lookup_str(linked_tuple_key.clone()) {
                 .Some(_) => {}
                 .None => { let _ = refs.linked_by_lib.insert(linked_tuple_key, h) }
             }
             if o.id != 0u64 {
-                let id_tuple_key = "${linked_lib_key_for_id}|${o.id}"
+                let id_tuple_key = dtc_lib_id_key(linked_lib_key_for_id.clone(), o.id)
                 match refs.linked_by_lib_id.lookup_str(id_tuple_key.clone()) {
                     .Some(_) => {}
                     .None => { let _ = refs.linked_by_lib_id.insert(id_tuple_key, h) }
@@ -3318,12 +3376,12 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
         let parts = dtc_override_ref_parts(o.override_ref.clone())
         let lib_opt = dtc_override_library_name(doc, o)
         let lib_key = dtc_library_key(doc, lib_opt.clone())
-        let link_key = "${lib_key}|${base_name}"
-        let stub_key = "${lib_key}|${parts.1}|${base_name}"
+        let link_key = dtc_lib_scoped_key(lib_key.clone(), base_name.clone())
+        let stub_key = dtc_lib_stub_key(lib_key.clone(), parts.1, base_name.clone())
         match synth_stubs.lookup_str(stub_key.clone()) {
             .Some(sh_have) => {
                 if parts.1 != 0u64 {
-                    let id_key = "${lib_key}|${parts.1}"
+                    let id_key = dtc_lib_id_key(lib_key.clone(), parts.1)
                     match refs.linked_by_lib_id.lookup_str(id_key.clone()) {
                         .Some(_) => {}
                         .None => { let _ = refs.linked_by_lib_id.insert(id_key, sh_have) }
@@ -3365,7 +3423,7 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
             match existing_opt {
                 .Some(sh_have) => {
                     if parts.1 != 0u64 {
-                        let id_key = "${lib_key}|${parts.1}"
+                        let id_key = dtc_lib_id_key(lib_key.clone(), parts.1)
                         match refs.linked_by_lib_id.lookup_str(id_key.clone()) {
                             .Some(_) => {}
                             .None => { let _ = refs.linked_by_lib_id.insert(id_key, sh_have) }
@@ -3399,7 +3457,7 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
         let _ = synth_stubs.insert(stub_key.clone(), sh)
         let _ = refs.linked_synth_old.insert(link_key.clone(), parts.1)
         if parts.1 != 0u64 {
-            let id_key = "${lib_key}|${parts.1}"
+            let id_key = dtc_lib_id_key(lib_key.clone(), parts.1)
             match refs.linked_by_lib_id.lookup_str(id_key.clone()) {
                 .Some(_) => {}
                 .None => { let _ = refs.linked_by_lib_id.insert(id_key, sh) }
@@ -3418,7 +3476,8 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                 dtc_try_json(mut eng, sh, "rotation_mode", ba_core.j_str(mo.rotation_mode.clone()))
                 dtc_try_json(mut eng, sh, "rotation_euler", ba_core.j_f32_3(mo.rotation_euler))
                 dtc_try_json(mut eng, sh, "rotation_quaternion", ba_core.j_f32_4(mo.rotation_quaternion))
-                dtc_try_json(mut eng, sh, "rotation_axis_angle", ba_core.j_f32_4(mo.rotation_axis_angle))
+                let mo_aa: [f32; 4] = [mo.rotation_axis_angle[3u64], mo.rotation_axis_angle[0u64], mo.rotation_axis_angle[1u64], mo.rotation_axis_angle[2u64]]
+                dtc_try_json(mut eng, sh, "rotation_axis_angle", ba_core.j_f32_4(mo_aa))
                 dtc_try_json(mut eng, sh, "scale", ba_core.j_f32_3(mo.scale))
                 dtc_try_bool(mut eng, sh, "hide_viewport", mo.hide_viewport)
                 dtc_try_bool(mut eng, sh, "hide_render", mo.hide_render)
@@ -3465,16 +3524,15 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                     let base_o = dtc_master_base_name(o.name.clone())
                     let ov_lib_key = dtc_library_key(doc, dtc_override_library_name(doc, o))
                     let linked_handle: Option<ba_core.dom.Handle> = if ov_lib_key.len() > 0u64 {
-                        match refs.linked_by_lib.lookup_str("${ov_lib_key}|${base_o}") {
+                        let ov_parts = dtc_override_ref_parts(o.override_ref.clone())
+                        let by_id: Option<ba_core.dom.Handle> = if ov_parts.1 != 0u64 {
+                            refs.linked_by_lib_id.lookup_str(dtc_lib_id_key(ov_lib_key.clone(), ov_parts.1))
+                        } else {
+                            Option<ba_core.dom.Handle>.None
+                        }
+                        match by_id {
                             .Some(h) => .Some(h),
-                            .None => {
-                                let ov_parts = dtc_override_ref_parts(o.override_ref.clone())
-                                if ov_parts.1 != 0u64 {
-                                    refs.linked_by_lib_id.lookup_str("${ov_lib_key}|${ov_parts.1}")
-                                } else {
-                                    Option<ba_core.dom.Handle>.None
-                                }
-                            },
+                            .None => refs.linked_by_lib.lookup_str(dtc_lib_scoped_key(ov_lib_key.clone(), base_o)),
                         }
                     } else {
                         refs.objects_linked.lookup_str(base_o)
@@ -3483,7 +3541,7 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                         .Some(sh) => {
                             let base_p = dtc_master_base_name(pn.clone())
                             let parent_handle: Option<ba_core.dom.Handle> = if ov_lib_key.len() > 0u64 {
-                                refs.linked_by_lib.lookup_str("${ov_lib_key}|${base_p}")
+                                refs.linked_by_lib.lookup_str(dtc_lib_scoped_key(ov_lib_key.clone(), base_p))
                             } else {
                                 refs.objects_linked.lookup_str(base_p)
                             }
@@ -4334,7 +4392,7 @@ priv fn dtc_object_override_target(doc: ba_commands.dom.MemDoc, refs: dtc_Refs, 
     let lib_key = dtc_library_key(doc, .Some(parts.0.clone()))
     let base_name = dtc_master_base_name(self_name.clone())
     if lib_key.len() > 0u64 && old != 0u64 {
-        match refs.linked_by_lib_id.lookup_str("${lib_key}|${old}") {
+        match refs.linked_by_lib_id.lookup_str(dtc_lib_id_key(lib_key.clone(), old)) {
             .Some(h) => {
                 if h.old() != self_h.old() {
                     return .Some(h)
@@ -4354,7 +4412,7 @@ priv fn dtc_object_override_target(doc: ba_commands.dom.MemDoc, refs: dtc_Refs, 
         }
     }
     if lib_key.len() > 0u64 {
-        match refs.linked_by_lib.lookup_str("${lib_key}|${base_name}") {
+        match refs.linked_by_lib.lookup_str(dtc_lib_scoped_key(lib_key.clone(), base_name.clone())) {
             .Some(h) => {
                 if h.old() != self_h.old() {
                     return .Some(h)
@@ -4362,7 +4420,7 @@ priv fn dtc_object_override_target(doc: ba_commands.dom.MemDoc, refs: dtc_Refs, 
             },
             .None => {}
         }
-        match refs.linked_by_lib.lookup_str("${lib_key}|${self_name}") {
+        match refs.linked_by_lib.lookup_str(dtc_lib_scoped_key(lib_key.clone(), self_name.clone())) {
             .Some(h) => {
                 if h.old() != self_h.old() {
                     return .Some(h)

@@ -3339,6 +3339,15 @@ fn inspect_bsnow_chunks(path: str, strict_root: Option<str>) -> Result<Vec<([u8;
                             },
                             .Err(_) => return .Err(sim_missing_data(path.clone(), "invalid BSNOW002 inline zstd frame")),
                         }
+                        let dec: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(bytes[off12..off12 + stored_len], raw_chunk_len)
+                        match move dec {
+                            .Ok(decoded) => {
+                                if decoded.len() != raw_chunk_len {
+                                    return .Err(sim_missing_data(path.clone(), "BSNOW002 inline zstd chunk decoded length mismatch"))
+                                }
+                            },
+                            .Err(_) => return .Err(sim_missing_data(path.clone(), "corrupt BSNOW002 inline zstd chunk")),
+                        }
                     }
                     offset = off12 + stored_len
                     total = total + raw_chunk_len

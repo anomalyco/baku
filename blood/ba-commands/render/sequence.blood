@@ -981,7 +981,7 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
     let last_device: str = requested_device.clone()
     let store_root_opt: Option<str> = bin_frame_store_root()
     let store_root: str = match store_root_opt { .Some(s) => s, .None => "" }
-    let store_active: bool = store_root.len() > 0u64 && fmt == .Png && !ctx.state.render_replica
+    let store_active: bool = store_root.len() > 0u64 && !ctx.state.render_replica
     let store_digest: [u8; 32] = [0u8; 32]
     if store_active {
         match ctx.state.cached_sequence_digest(ctx.engine) {
@@ -1045,16 +1045,39 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
                 w.lp_str(cam_s)
                 let preset_s: str = match ba_commands.jv.str_at(params.clone(), "preset") { .Some(p) => p, .None => "" }
                 w.lp_str(preset_s)
+                let ft_tag: u8 = match ba_commands.jv.bool_at(params.clone(), "film_transparent") {
+                    .None => 0u8,
+                    .Some(false) => 1u8,
+                    .Some(true) => 2u8,
+                }
+                let dn_tag: u8 = match ba_commands.jv.bool_at(params.clone(), "denoise") {
+                    .None => 0u8,
+                    .Some(false) => 1u8,
+                    .Some(true) => 2u8,
+                }
+                w.put_u8(ft_tag)
+                w.put_u8(dn_tag)
+                w.put_u32_le(seq_passes.len().to_u32())
+                for sp_i in 0..seq_passes.len() {
+                    w.lp_str(seq_passes[sp_i].clone())
+                }
                 let payload = ba_commands.jv.BinWriter.into_vec(move w)
                 let key: str = ba_commands.svc.core.FramesSvc.cache_key("seq-frame:v1", payload.view_of())
-                cache_path = ba_commands.path.join(ba_commands.path.join(store_root.clone(), "seq-frames"), "${key}.png")
+                cache_path = ba_commands.path.join(ba_commands.path.join(store_root.clone(), "seq-frames"), "${key}.${fmt.extension()}")
                 if ba_commands.path.is_file(cache_path.clone()) {
                     match ba_commands.path.read_bytes(cache_path.clone()) {
                         .Ok(cb) => {
                             if cb.len() > 0u64 {
-                                match ba_commands.svc.core.FramesSvc.verify_frame(cache_path.clone(), dims.0, dims.1, fmt.to_frame_format()) {
-                                    .Ok(_) => { mut_hit_ok = true; hit_bytes = cb },
-                                    .Err(_) => { store_rejected += 1u64 }
+                                let verified_ok: bool = match fmt {
+                                    .Png => ba_commands.svc.core.FramesSvc.verify_frame(cache_path.clone(), dims.0, dims.1, fmt.to_frame_format()) is .Ok(_),
+                                    .OpenExr => ba_commands.render_plan.checked_exr(cb.view_of(), [dims.0, dims.1], false) is .Ok(_),
+                                    .OpenExrMultilayer => ba_commands.render_plan.checked_exr(cb.view_of(), [dims.0, dims.1], true) is .Ok(_),
+                                }
+                                if verified_ok {
+                                    mut_hit_ok = true
+                                    hit_bytes = cb
+                                } else {
+                                    store_rejected += 1u64
                                 }
                             }
                         },
@@ -1080,14 +1103,16 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
                 }
                 store_hits += 1u64
                 cached_count += 1u64
-                match ba_commands.svc.media.ImagingSvc.decode_rgba8(hit_bytes.view_of()) {
-                    .Ok(img) => {
-                        let st_json = ba_commands.render.image.image_stats_json(img)
-                        mean_luma = ba_commands.jv.f64_or(st_json.clone(), "mean_luma", 0.0)
-                        clipped_pct = ba_commands.jv.f64_or(st_json.clone(), "clipped_pct", 0.0)
-                        is_blank = ba_commands.jv.bool_or(st_json, "is_blank", false)
-                    },
-                    .Err(_) => ()
+                if fmt == .Png {
+                    match ba_commands.svc.media.ImagingSvc.decode_rgba8(hit_bytes.view_of()) {
+                        .Ok(img) => {
+                            let st_json = ba_commands.render.image.image_stats_json(img)
+                            mean_luma = ba_commands.jv.f64_or(st_json.clone(), "mean_luma", 0.0)
+                            clipped_pct = ba_commands.jv.f64_or(st_json.clone(), "clipped_pct", 0.0)
+                            is_blank = ba_commands.jv.bool_or(st_json, "is_blank", false)
+                        },
+                        .Err(_) => ()
+                    }
                 }
             } else if !overwrite && exists {
                 cached_count += 1u64

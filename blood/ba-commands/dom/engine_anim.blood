@@ -3188,9 +3188,9 @@ priv fn da_apply_action_to_object(mut doc: MemDoc, oi: u64, ai: u64, slot: i32, 
         let nv: f32 = if bt == "ADD" {
             cur + val * influence
         } else if bt == "MULTIPLY" {
-            cur * (1.0f32 + (val - 1.0f32) * influence)
+            if influence == 1.0f32 { cur * val } else if influence == 0.0f32 { cur } else { cur * (1.0f32 + (val - 1.0f32) * influence) }
         } else {
-            cur + (val - cur) * influence
+            if influence == 1.0f32 { val } else if influence == 0.0f32 { cur } else { cur + (val - cur) * influence }
         }
         let _ = da_write_object_prop(mut doc, oi, fc.data_path.clone(), fc.array_index.to_i64(), nv)
     }

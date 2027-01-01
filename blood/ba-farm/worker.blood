@@ -682,6 +682,10 @@ pub fn worker_msg_body(m: WorkerMsg) -> Vec<u8> {
         54u8 => {
             w.put_pc_str(m.s1)
         }
+        55u8 => {
+            w.put_raw(m.run.raw)
+            w.put_u8(if m.flag { 1u8 } else { 0u8 })
+        }
         _ => {
             let _ = m.tag
         }
@@ -999,6 +1003,12 @@ pub fn worker_msg_decode(tag: u8, body: [u8]) -> WorkerMsg fails { FarmError } {
         }
         54u8 => {
             out.s1 = x.pc_str(body, 128u64)?
+        }
+        55u8 => {
+            out.run = x.id16(body)?
+            let f = x.u8(body)?
+            if f > 1u8 { fail farm_err(.Protocol, "invalid seed ready flag") }
+            out.flag = f == 1u8
         }
         _ => {
             fail farm_err(.Protocol, "unknown wire message tag ${tag}")
@@ -1407,6 +1417,8 @@ pub fn worker_pump_control(mut link: WorkerLink, mut w: WorkerState, mut ss: Wor
                 ()
             } else if m.tag == 30u8 {
                 worker_swarm_apply_grant(w, mut ss, link.epoch, m.run, m.bytes.clone())
+            } else if m.tag == 53u8 {
+                let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
             } else if m.tag == 32u8 {
                 worker_swarm_apply_revoke(mut ss, m.run)
             } else {
@@ -1744,6 +1756,32 @@ pub fn worker_swarm_apply_grant(w: WorkerState, mut ss: WorkerSession, epoch: u6
     if inst is .Some(hub) {
         ss.swarm = .Some(hub)
     }
+}
+
+pub fn worker_seed_chunks_apply(mut link: WorkerLink, w: WorkerState, mut ss: WorkerSession, epoch: u64, m: WorkerMsg) -> bool needs { FarmOs, std.sys.Clock, std.sys.Fs, FarmTransport } {
+    let chunks_opt: Option<Vec<ManChunk>> = try {
+        Option.Some(swarm_decode_chunks(m.bytes2.view_of())?)
+    } catch {
+        _ => Option.None,
+    }
+    let ok = match chunks_opt {
+        .Some(chunks) => {
+            let hub_opt = worker_swarm_install_chunks(w, m.bytes.clone(), m.run, epoch, chunks)
+            match hub_opt {
+                .Some(hub) => {
+                    ss.swarm = .Some(hub)
+                    true
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+    if !worker_conn_closed(link.conn) {
+        let r = WorkerMsg { tag: 55u8, run: m.run, flag: ok, ..WorkerMsg.empty() }
+        let _ = try { worker_link_send_msg(mut link, r)?; true } catch { _ => false }
+    }
+    ok
 }
 
 pub fn worker_swarm_apply_revoke(mut ss: WorkerSession, run: Id16) -> () {
@@ -3227,6 +3265,10 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
             worker_swarm_apply_grant(w, mut ss, link.epoch, m.run, m.bytes.clone())
             continue
         }
+        if m.tag == 53u8 {
+            let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
+            continue
+        }
         if m.tag == 32u8 {
             worker_swarm_apply_revoke(mut ss, m.run)
             continue
@@ -3686,6 +3728,11 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
         worker_publish_status(mut w, cache, runtime_root, false)
         return 0u8
     }
+    if m.tag == 53u8 {
+        let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
+        worker_publish_status(mut w, cache, runtime_root, false)
+        return 0u8
+    }
     if m.tag == 32u8 {
         worker_swarm_apply_revoke(mut ss, m.run)
         worker_publish_status(mut w, cache, runtime_root, false)
@@ -3772,6 +3819,10 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
         }
         if m.tag == 30u8 {
             worker_swarm_apply_grant(w, mut ss, link.epoch, m.run, m.bytes.clone())
+            continue
+        }
+        if m.tag == 53u8 {
+            let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
             continue
         }
         if m.tag == 32u8 {
@@ -4025,6 +4076,10 @@ pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view
             }
             if m.tag == 30u8 {
                 worker_swarm_apply_grant(w, mut ss, link.epoch, m.run, m.bytes.clone())
+                continue
+            }
+            if m.tag == 53u8 {
+                let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
                 continue
             }
             if m.tag == 32u8 {
@@ -4724,6 +4779,8 @@ pub fn worker_remote_run_inner(mut link: WorkerLink, mut w: WorkerState, cache: 
                     worker_link_reply_ping(mut link, m)?
                 } else if m.tag == 7u8 || m.tag == 19u8 || m.tag == 18u8 || m.tag == 14u8 {
                     ()
+                } else if m.tag == 53u8 {
+                    let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
                 } else if m.tag == 25u8 && m.run == run {
                     cancelled_by_home = true
                     let _ = try { fos_kill_pg(child.pid, 9i32)? } catch { _ => () }
@@ -5010,6 +5067,10 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
         }
         if m.tag == 30u8 {
             worker_swarm_apply_grant(w, mut mut2, link.epoch, m.run, m.bytes.clone())
+            continue
+        }
+        if m.tag == 53u8 {
+            let _ = worker_seed_chunks_apply(mut link, w, mut mut2, link.epoch, m)
             continue
         }
         if m.tag == 32u8 {

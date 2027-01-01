@@ -1056,8 +1056,31 @@ pub fn sim_persist_sync_coupled_keys(mut s: SceneState) -> bool {
     if s.snows.is_empty() || s.liquids.is_empty() { return false }
     let cfg = if s.couplings.is_empty() { sim_persist_default_coupling() } else { s.couplings[0u64].spec }
     if cfg.enabled == 0u32 { return false }
-    if !sim_persist_has_coupled_overlap(s) { return false }
+    let changed = false
+    let claimed = Vec.new<u64>()
     for si in 0u64..s.snows.len() {
+        let s_min = s.snows[si].config.min
+        let s_max = s.snows[si].config.max
+        let s_hash = snow_source_config_hash(s.snows[si])
+        let li: u64 = 0u64
+        let matched: Option<u64> = .None
+        while li < s.liquids.len() && matched is .None {
+            if s.liquids[li].kind == "jet" && !claimed.contains(li) {
+                let domain_opt: Option<BaLiquidDomain> = match s.liquids[li].spec.clone() {
+                    .Some(sp) => sp.domain,
+                    .None => Option<BaLiquidDomain>.None,
+                }
+                match domain_opt {
+                    .Some(d) => if sim_persist_bounds_overlap(s_min, s_max, d.min, d.max) {
+                        matched = .Some(li)
+                    },
+                    .None => {},
+                }
+            }
+            li += 1u64
+        }
+        let .Some(mi) = matched else { continue }
+        claimed.push(mi)
         if s.snows[si].cache_dir is .Some(sd0) {
             let sd = sd0.clone()
             if !sd.is_empty() {
@@ -1066,81 +1089,30 @@ pub fn sim_persist_sync_coupled_keys(mut s: SceneState) -> bool {
                     .None => false,
                 }
                 if !keyed {
-                    let s_min = s.snows[si].config.min
-                    let s_max = s.snows[si].config.max
-                    let li: u64 = 0u64
-                    let matched: Option<u64> = .None
-                    while li < s.liquids.len() && matched is .None {
-                        if s.liquids[li].kind == "jet" {
-                            let domain_opt: Option<BaLiquidDomain> = match s.liquids[li].spec.clone() {
-                                .Some(sp) => sp.domain,
-                                .None => Option<BaLiquidDomain>.None,
-                            }
-                            match domain_opt {
-                                .Some(d) => if sim_persist_bounds_overlap(s_min, s_max, d.min, d.max) {
-                                    matched = .Some(li)
-                                },
-                                .None => {},
-                            }
-                        }
-                        li += 1u64
+                    let need = match s.liquids[mi].cache_dir {
+                        .Some(cd) => cd.is_empty(),
+                        .None => true,
                     }
-                    match matched {
-                        .Some(mi) => {
-                            let need = match s.liquids[mi].cache_dir {
-                                .Some(cd) => cd.is_empty(),
-                                .None => true,
-                            }
-                            if need {
-                                s.liquids[mi].cache_dir = .Some(path_join(sd.clone(), "liquid"))
-                            }
-                        },
-                        .None => {},
+                    if need {
+                        s.liquids[mi].cache_dir = .Some(path_join(sd.clone(), "liquid"))
                     }
                 }
             }
         }
-    }
-    let liq_count = 0u64
-    let first_liq: [u8; 32] = [0u8; 32]
-    for i in 0u64..s.liquids.len() {
-        if s.liquids[i].kind != "jet" { continue }
-        if liq_count == 0u64 {
-            first_liq = s.liquids[i].config_hash
+        let l_hash = s.liquids[mi].config_hash
+        if sim_persist_same_coupled_key8(l_hash, s_hash) {
+            continue
         }
-        liq_count += 1u64
-    }
-    if liq_count == 0u64 { return false }
-    let first_snow = snow_source_config_hash(s.snows[0])
-    let already = liq_count == 1u64 && s.liquids.len() == 1u64 && s.snows.len() == 1u64
-        && sim_persist_same_coupled_key8(first_liq, first_snow)
-    if already { return false }
-    // If every snow/liquid already shares the coupled key, leave it alone.
-    if sim_persist_same_coupled_key8(first_liq, first_snow) {
-        let all_same = true
-        for i in 0u64..s.snows.len() {
-            if !sim_persist_same_coupled_key8(snow_source_config_hash(s.snows[i]), first_liq) { all_same = false }
-        }
-        for i in 0u64..s.liquids.len() {
-            if s.liquids[i].kind == "jet" && !sim_persist_same_coupled_key8(s.liquids[i].config_hash, first_liq) { all_same = false }
-        }
-        if all_same { return false }
-    }
-    let ch = sim_persist_couple_hash(first_liq, first_snow, cfg)
-    for i in 0u64..s.liquids.len() {
-        if s.liquids[i].kind == "jet" {
-            s.liquids[i].config_hash = ch
-        }
-    }
-    for i in 0u64..s.snows.len() {
-        match s.snows[i].spec.clone() {
+        let ch = sim_persist_couple_hash(l_hash, s_hash, cfg)
+        s.liquids[mi].config_hash = ch
+        match s.snows[si].spec.clone() {
             .Some(sp0) => {
                 let sp = sp0.clone()
                 sp.config_hash = ch
-                s.snows[i].spec = .Some(sp)
+                s.snows[si].spec = .Some(sp)
             },
             .None => {
-                s.snows[i].spec = .Some(SnowSpec {
+                s.snows[si].spec = .Some(SnowSpec {
                     config_hash: ch
                     materials: Vec.new<BaSnowMaterial>()
                     solids: Vec.new<BaSnowSolid>()
@@ -1153,9 +1125,12 @@ pub fn sim_persist_sync_coupled_keys(mut s: SceneState) -> bool {
                 })
             },
         }
+        changed = true
     }
-    s.edited = true
-    true
+    if changed {
+        s.edited = true
+    }
+    changed
 }
 
 pub fn engine_ensure_sim_frames(

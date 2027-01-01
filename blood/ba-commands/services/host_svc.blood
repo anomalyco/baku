@@ -820,6 +820,9 @@ needs { ba_farm.FarmOs, std.sys.Clock, ba_commands.svc.host.JobSvc } {
     w.lp_bytes(spec_bytes.view_of())
     w.lp_bytes(pin_bytes)
     let body = ba_commands.jv.BinWriter.into_vec(move w)
+    if ba_commands.svc.host.JobSvc.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("Render cancelled"))
+    }
     match send_bfi1_frame(c, ba_farm.ipcb_TAG_START_REMOTE, body.view_of()) {
         .Ok(_) => (),
         .Err(e) => return .Err(e),
@@ -1094,6 +1097,43 @@ pub layer PluginSvc.Ref: PluginSvc {
     }
 }
 
+priv fn farm_record_cancelled_live(
+    root: str,
+    session: str,
+    scope: [u8; 32],
+    job: str,
+    total: u32,
+    device: ba_farm.Device,
+    skip_home: bool,
+) -> ()
+needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.SupOs } {
+    if job.len() == 0u64 || session.len() == 0u64 { return }
+    match farm_connect(root, session.clone()) {
+        .Ok(c) => {
+            ba_farm.ipc_client_record_cancelled(c, hash32_of(scope), session, job, total, device, skip_home)
+            close_client(c)
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn farm_record_cancelled_spec(
+    root: str,
+    session: str,
+    scope: [u8; 32],
+    spec: ba_farm.RunSpec,
+    skip_home: bool,
+) -> ()
+needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.SupOs } {
+    match spec.job.clone() {
+        .Some(jid) => {
+            let total = if spec.frames.len() > 0u64 { spec.frames.len().to_u32() } else { 1u32 }
+            farm_record_cancelled_live(root, session, scope, jid, total, spec.recipe.device, skip_home)
+        },
+        .None => (),
+    }
+}
+
 priv fn farm_run_scene_impl(
     root: str,
     session: str,
@@ -1111,10 +1151,11 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, std.sys.
     let gen_raw: Option<[u8; 16]> = if skip_home {
         .None
     } else if permit.len() > 0u64 {
-        resolve_remote_scope_gen(root, session, permit.clone()).1
+        resolve_remote_scope_gen(root.clone(), session.clone(), permit.clone()).1
     } else {
-        resolve_scope_gen(root, session).1
+        resolve_scope_gen(root.clone(), session.clone()).1
     }
+    let spec_copy = spec.clone()
     let res = run_scene_live(c, scope, gen_raw, permit.clone(), waiter, spec, scene_bytes, scene_label, local_cb)
     let keep_open = match res {
         .Ok(o) => o.pending_pub.is_some(),
@@ -1122,6 +1163,9 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, std.sys.
     }
     if !keep_open {
         close_client(c)
+    }
+    if res is .Err(_) && ba_commands.svc.host.JobSvc.is_cancelled() {
+        farm_record_cancelled_spec(root, session, scope, spec_copy, skip_home)
     }
     res
 }
@@ -1144,6 +1188,7 @@ pub service FarmSvc default FarmSvc.Off {
     fn publish_ack(root: str, session: str, published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError>;
     fn finish_publish(root: str, session: str, pending: ba_commands.svc.types.FarmPendingPub, published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError>;
     fn local_only(root: str, session: str, reason: str) -> ();
+    fn record_cancelled(root: str, session: str, scope: [u8; 32], job: str, total: u32, device: ba_farm.Device, skip_home: bool) -> ();
 }
 
 pub layer FarmSvc.Off: FarmSvc {
@@ -1196,6 +1241,9 @@ pub layer FarmSvc.Off: FarmSvc {
         .Ok(.None)
     }
     fn local_only(_root: str, _session: str, _reason: str) -> () {
+        ()
+    }
+    fn record_cancelled(_root: str, _session: str, _scope: [u8; 32], _job: str, _total: u32, _device: ba_farm.Device, _skip_home: bool) -> () {
         ()
     }
 }
@@ -1292,8 +1340,9 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.Su
         res
     }
     fn start_remote_render(root: str, session: str, permit: str, pin_bytes: [u8], spec: ba_farm.RunSpec) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
-        let c = farm_connect_mode(root, session.clone(), permit.clone())?
-        let (rscope, gen_raw) = resolve_remote_scope_gen(root, session, permit.clone())
+        let c = farm_connect_mode(root.clone(), session.clone(), permit.clone())?
+        let (rscope, gen_raw) = resolve_remote_scope_gen(root.clone(), session.clone(), permit.clone())
+        let spec_copy = spec.clone()
         let res = start_remote_live(c, rscope, gen_raw, permit, pin_bytes, spec)
         let keep_open = match res {
             .Ok(o) => o.pending_pub.is_some(),
@@ -1301,6 +1350,9 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.Su
         }
         if !keep_open {
             close_client(c)
+        }
+        if res is .Err(_) && ba_commands.svc.host.JobSvc.is_cancelled() {
+            farm_record_cancelled_spec(root, session, rscope, spec_copy, true)
         }
         res
     }
@@ -1426,6 +1478,9 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.Su
             },
             .Err(_e) => (),
         }
+    }
+    fn record_cancelled(root: str, session: str, scope: [u8; 32], job: str, total: u32, device: ba_farm.Device, skip_home: bool) -> () {
+        farm_record_cancelled_live(root, session, scope, job, total, device, skip_home)
     }
 }
 

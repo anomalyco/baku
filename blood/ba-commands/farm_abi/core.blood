@@ -1291,10 +1291,6 @@ priv fn augment_ext_standard_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs
         },
         .None => {},
     }
-    match ba_commands.path.cwd() {
-        .Ok(cwd) => augment_ext_push_root(mut roots, ba_commands.path.join3(cwd.clone(), ".baku".clone(), "extensions".clone())),
-        .Err(_) => {},
-    }
     roots
 }
 
@@ -1395,7 +1391,61 @@ priv fn ext_pkg_rel_path_ok(rel: str) -> bool {
     true
 }
 
-priv fn ext_path_strictly_inside(root_real: str, pkg_real: str) -> bool {
+priv fn ext_path_same_dir(a: str, b: str) -> bool {
+    match ba_commands.path.strip_prefix_path(a.clone(), b.clone()) {
+        .Some(rel) => rel.len() == 0u64 || rel == ".",
+        .None => false,
+    }
+}
+
+/// Reject filesystem roots and shared temporary directories as implicit
+/// `.baku/extensions` project discovery roots.
+pub fn ext_is_untrusted_project_dir(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if dir.len() == 0u64 {
+        return true
+    }
+    let dir_norm = ba_commands.path.normalize(dir.clone())
+    let dir_phys = match ba_commands.path.physical(dir.clone()) {
+        .Ok(p) => ba_commands.path.normalize(p),
+        .Err(_) => dir_norm.clone(),
+    }
+    let roots = Vec.new<str>()
+    roots.push("/".clone())
+    roots.push("/tmp".clone())
+    roots.push("/var/tmp".clone())
+    roots.push("/private/tmp".clone())
+    roots.push("/private/var/tmp".clone())
+    roots.push("/dev/shm".clone())
+    let td = ba_protocol.temp_dir()
+    if td.len() > 0u64 { roots.push(td) }
+    for ev in ["TMPDIR", "TMP", "TEMP"] {
+        match std.sys.Env.var(ev.clone()) {
+            .Some(v) => if v.len() > 0u64 { roots.push(v) },
+            .None => {},
+        }
+    }
+    let i = 0u64
+    while i < roots.len() {
+        let cand = roots[i].clone()
+        i = i + 1u64
+        let norm = ba_commands.path.normalize(cand.clone())
+        if ext_path_same_dir(dir_norm.clone(), norm.clone()) || ext_path_same_dir(dir_phys.clone(), norm) {
+            return true
+        }
+        match ba_commands.path.physical(cand) {
+            .Ok(cp) => {
+                let cpn = ba_commands.path.normalize(cp)
+                if ext_path_same_dir(dir_norm.clone(), cpn.clone()) || ext_path_same_dir(dir_phys.clone(), cpn) {
+                    return true
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    false
+}
+
+pub fn ext_path_strictly_inside(root_real: str, pkg_real: str) -> bool {
     let rn = root_real.len()
     let pn = pkg_real.len()
     if rn == 0u64 || pn == 0u64 {
@@ -1418,8 +1468,10 @@ priv fn ext_path_strictly_inside(root_real: str, pkg_real: str) -> bool {
         let a = root_real.byte(i)
         let b = pkg_real.byte(i)
         let same = if std.os.windows() {
-            let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
-            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            let na = if a == 92u8 { 47u8 } else { a }
+            let nb = if b == 92u8 { 47u8 } else { b }
+            let la = if na >= 65u8 && na <= 90u8 { na + 32u8 } else { na }
+            let lb = if nb >= 65u8 && nb <= 90u8 { nb + 32u8 } else { nb }
             la == lb
         } else {
             a == b
@@ -1578,7 +1630,7 @@ pub fn discover_ext_manifests_local(projects: [str]) -> Vec<ba_commands.svc.type
     while pi < projects.len() {
         let p = projects[pi].clone()
         pi = pi + 1u64
-        if p.len() == 0u64 {
+        if p.len() == 0u64 || ext_is_untrusted_project_dir(p.clone()) {
             continue
         }
         augment_ext_push_root(mut roots, ba_commands.path.join3(p.clone(), ".baku".clone(), "extensions".clone()))

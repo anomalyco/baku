@@ -28,6 +28,7 @@ pub struct ExtPkgInput {
     pub name: str,
     pub dir: str,
     pub version: str,
+    pub root: str = "",
 }
 
 pub struct ByteSink {
@@ -1381,6 +1382,97 @@ priv fn walk_files_map(dir: str, prefix: str, mut map: std.BTreeMap<str, str>) -
     .Ok(())
 }
 
+priv fn walk_ext_files_confined(
+    ext_name: str,
+    dir: str,
+    prefix: str,
+    confine_root_real: str,
+    mut visited: Vec<str>,
+    mut map: std.BTreeMap<str, str>,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let entries = match ba_commands.path.list_dir(dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.jv.err_io("read directory", dir, e)),
+    }
+    let names = Vec.with_capacity<str>(entries.len())
+    let ei: u64 = 0
+    while ei < entries.len() {
+        names.push(entries[ei].name.clone())
+        ei = ei + 1u64
+    }
+    ba_commands.jv.sort_strs(mut names)
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i].clone()
+        i = i + 1u64
+        if starts_with_str(name, ".") {
+            continue
+        }
+        let child = ba_commands.path.join(dir, name)
+        let rel = if prefix.len() == 0u64 {
+            name.clone()
+        } else {
+            "${prefix}/${name}"
+        }
+        let child_real = match ba_commands.path.physical(child.clone()) {
+            .Ok(p) => p,
+            .Err(_) => return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' entry '${rel}' cannot be resolved inside the extension root", MISSING_EXT_FIX_HINT)),
+        }
+        if !ba_commands.farm_abi.ext_path_strictly_inside(confine_root_real.clone(), child_real.clone()) {
+            return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' entry '${rel}' escapes the extension root", MISSING_EXT_FIX_HINT))
+        }
+        let st = match ba_commands.path.stat_nofollow(child_real.clone()) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(ba_commands.jv.err_io("stat", child_real, e)),
+        }
+        match st.kind {
+            .Dir => {
+                if ba_commands.jv.contains_str(visited.view_of(), child_real.clone()) {
+                    return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' entry '${rel}' forms a directory symlink cycle", MISSING_EXT_FIX_HINT))
+                }
+                visited.push(child_real.clone())
+                walk_ext_files_confined(ext_name.clone(), child_real, rel, confine_root_real.clone(), mut visited, mut map)?
+            },
+            .File => {
+                map.insert(move rel, move child_real)
+            },
+            _ => {
+                return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' entry '${rel}' is not a regular file or directory", MISSING_EXT_FIX_HINT))
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn collect_ext_files_confined(ext: ExtPkgInput) -> Result<std.BTreeMap<str, str>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let ext_name = ext.name.clone()
+    let ext_dir = ext.dir.clone()
+    if !ba_commands.path.is_dir(ext_dir.clone()) {
+        return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' directory '${ext_dir}' does not exist", MISSING_EXT_FIX_HINT))
+    }
+    let dir_real = match ba_commands.path.physical(ext_dir.clone()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(ba_commands.jv.err_io("resolve", ext_dir, e)),
+    }
+    let confine_real = if ext.root.len() > 0u64 {
+        match ba_commands.path.physical(ext.root.clone()) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(ba_commands.jv.err_io("resolve", ext.root.clone(), e)),
+        }
+    } else {
+        dir_real.clone()
+    }
+    let same_root = blood_path_same(dir_real.clone(), confine_real.clone())
+    if !same_root && !ba_commands.farm_abi.ext_path_strictly_inside(confine_real.clone(), dir_real.clone()) {
+        return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' directory escapes its extension root", MISSING_EXT_FIX_HINT))
+    }
+    let visited = Vec.new<str>()
+    visited.push(dir_real.clone())
+    let files = std.BTreeMap.new<str, str>()
+    walk_ext_files_confined(ext_name, dir_real, "", confine_real, mut visited, mut files)?
+    .Ok(files)
+}
+
 priv fn join_rel(base: str, rel: str) -> str {
     let out: str = ""
     out.push(base)
@@ -1593,14 +1685,7 @@ priv fn hash_ext_dirs(sdk_hash: str, exts: [ExtPkgInput]) -> Result<str, ba_prot
         sink.put_len_str(ext_name)
         sink.put_len_str(ext_dir)
         sink.put_len_str(ext_ver)
-        if !ba_commands.path.is_dir(ext_dir) {
-            return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' directory '${ext_dir}' does not exist", MISSING_EXT_FIX_HINT))
-        }
-        let files = std.BTreeMap.new<str, str>()
-        match walk_files_map(ext_dir, "", mut files) {
-            .Ok(_) => (),
-            .Err(e) => return .Err(e),
-        }
+        let files = collect_ext_files_confined(exts[i].clone())?
         let entries = files.entries_cloned()
         let fi: u64 = 0
         while fi < entries.len() {
@@ -1740,15 +1825,7 @@ priv fn ensure_workspace_staged(
     let xi: u64 = 0
     while xi < staged_exts.len() {
         let ext_name = staged_exts[xi].name.clone()
-        let ext_dir = staged_exts[xi].dir.clone()
-        if !ba_commands.path.is_dir(ext_dir) {
-            return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' directory '${ext_dir}' does not exist", MISSING_EXT_FIX_HINT))
-        }
-        let files = std.BTreeMap.new<str, str>()
-        match walk_files_map(ext_dir, "", mut files) {
-            .Ok(_) => (),
-            .Err(e) => return .Err(e),
-        }
+        let files = collect_ext_files_confined(staged_exts[xi].clone())?
         let entries = files.entries_cloned()
         let fi: u64 = 0
         while fi < entries.len() {
@@ -1825,32 +1902,7 @@ priv fn blood_path_same(a: str, b: str) -> bool {
 }
 
 priv fn blood_compile_skip_project_dir(entry_dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    if entry_dir.len() == 0u64 {
-        return true
-    }
-    let roots = Vec.new<str>()
-    roots.push("/".clone())
-    roots.push("/tmp".clone())
-    roots.push("/var/tmp".clone())
-    roots.push("/private/tmp".clone())
-    let td = ba_protocol.temp_dir()
-    if td.len() > 0u64 {
-        roots.push(td.clone())
-    }
-    let i = 0u64
-    while i < roots.len() {
-        let cand = roots[i].clone()
-        i = i + 1u64
-        let norm = ba_commands.path.normalize(cand.clone())
-        if blood_path_same(entry_dir.clone(), norm.clone()) {
-            return true
-        }
-        let phys = physical_or(cand.clone())
-        if blood_path_same(entry_dir.clone(), phys) {
-            return true
-        }
-    }
-    false
+    ba_commands.farm_abi.ext_is_untrusted_project_dir(entry_dir)
 }
 
 priv fn discover_ext_pkgs_for(source: str, entry_name: str, modules: [(str, str)]) -> Vec<ExtPkgInput> needs { std.sys.Fs, std.sys.Env } {
@@ -1935,7 +1987,7 @@ priv fn discover_ext_pkgs_for(source: str, entry_name: str, modules: [(str, str)
                 }
                 if !dup {
                     let ver = if pkg.version.len() > 0u64 { pkg.version.clone() } else { m.version.clone() }
-                    out.push(ExtPkgInput { name: pkg.name, dir: pkg.dir, version: ver })
+                    out.push(ExtPkgInput { name: pkg.name, dir: pkg.dir, version: ver, root: physical_or(m.dir.clone()) })
                 }
             },
             .None => {},
