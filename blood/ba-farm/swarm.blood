@@ -6,7 +6,8 @@ namespace ba_farm
 
 const swarm_DOMAIN: [u8; 20] = b"baku/swarm-token/v2\x00"
 const swarm_MAX_GRANT: u64 = 40960u64
-const swarm_MAX_CHUNKS: u64 = 28672u64
+pub const swarm_MAX_CHUNKS: u64 = 28672u64
+pub const swarm_MAX_SEED_CHUNKS_BYTES: u64 = swarm_MAX_CHUNKS * 100u64 + 5u64
 const swarm_QUARANTINE_BASE_MS: u64 = 1000u64
 const swarm_QUARANTINE_MAX_MS: u64 = 15000u64
 const swarm_HELLO_MS: i64 = 5000i64
@@ -67,6 +68,9 @@ pub struct SwarmHub {
     pub conn_peer: Hash32 = ZERO_HASH32,
     pub conn_epoch: u64 = 0u64,
     pub conn_ep: u64 = 0u64,
+    pub shared_ep: u64 = 0u64,
+    pub owns_conn_ep: bool = false,
+    pub policy: Option<NetworkPolicy> = .None,
     pub local_seed: Option<Hash32> = .None,
     pub relay_only: bool = false,
     pub stun_addr: str = "",
@@ -382,6 +386,9 @@ pub fn swarm_hub_new(home: Hash32, local: Hash32, local_epoch: u64, token: Vec<u
         conn_peer: ZERO_HASH32,
         conn_epoch: 0u64,
         conn_ep: 0u64,
+        shared_ep: 0u64,
+        owns_conn_ep: false,
+        policy: .None,
         local_seed: .None,
         relay_only: false,
         stun_addr: "",
@@ -537,7 +544,10 @@ pub fn swarm_manifest_chunks_unique(chunks: Vec<ManChunk>) -> Vec<ManChunk> {
     out
 }
 
-pub fn swarm_encode_chunks(chunks: Vec<ManChunk>) -> Vec<u8> {
+pub fn swarm_encode_chunks(chunks: Vec<ManChunk>) -> Vec<u8> fails { FarmError } {
+    if chunks.len() > swarm_MAX_CHUNKS {
+        fail farm_err_at(.Invalid, "seed chunks count ${chunks.len()} exceeds ${swarm_MAX_CHUNKS}", "seed chunks", "Send at most 28672 unique chunks.")
+    }
     let w = BinWriter.new()
     w.put_var_u32(chunks.len().to_u32())
     for ch in chunks {
@@ -1202,6 +1212,40 @@ priv fn swarm_write_status_quiet(stream: u64, status: u8) needs { FarmTransport 
     let _ = ok
 }
 
+pub fn swarm_filter_peer_addr(addr: EndpointAddr, policy: NetworkPolicy) -> EndpointAddr {
+    let base = policy.filter_addr(addr)
+    if !policy.relay_only {
+        return base
+    }
+    let out = Vec.new<TransportAddr>()
+    for a in base.addrs {
+        match a {
+            .Relay => out.push(a.clone()),
+            .Ip => {},
+        }
+    }
+    EndpointAddr { id: addr.id, addrs: out }
+}
+
+pub fn swarm_hub_should_shutdown_ep(shared_ep: u64, conn_ep: u64, owns: bool) -> bool {
+    owns && conn_ep != 0u64 && (shared_ep == 0u64 || conn_ep != shared_ep)
+}
+
+pub fn swarm_hub_close(mut s: SwarmHub) needs { FarmTransport } {
+    if s.conn != 0u64 {
+        swarm_conn_close_quiet(s.conn)
+        s.conn = 0u64
+    }
+    if s.owns_conn_ep && s.conn_ep != 0u64 {
+        if swarm_hub_should_shutdown_ep(s.shared_ep, s.conn_ep, s.owns_conn_ep) {
+            swarm_ep_shutdown_quiet(s.conn_ep)
+        }
+        s.conn_ep = 0u64
+        s.ep = 0u64
+        s.owns_conn_ep = false
+    }
+}
+
 priv fn swarm_bind_for_peer(addr: EndpointAddr, relay_only: bool, stun_addr: str) -> (EndpointAddr, BindConfig) fails { FarmError } {
     let has_relay = false
     let has_loop = false
@@ -1258,22 +1302,71 @@ priv fn swarm_pull_once(mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mu
     if swarm_hash_eq(peer.id, s.local) {
         fail farm_err_at(.Revoked, "swarm fetch would dial the local peer", "swarm fetch", "Fetch from Home or a remote peer instead.")
     }
-    let bound = swarm_bind_for_peer(peer.addr.clone(), s.relay_only, s.stun_addr.clone())?
-    let filtered = bound.0
-    let cfg = bound.1
-    cfg.seed = s.local_seed
+    let filtered = EndpointAddr { id: peer.addr.id, addrs: Vec.new<TransportAddr>() }
+    let cfg = BindConfig {
+        relay: false,
+        mdns: false,
+        loopback: false,
+        relay_only: false,
+        relay_url: "",
+        stun_addr: s.stun_addr.clone(),
+        port: 0u16,
+        alpns: Vec.new<str>(),
+        seed: s.local_seed,
+    }
+    match s.policy {
+        .Some(pol) => {
+            filtered = swarm_filter_peer_addr(peer.addr.clone(), pol)
+            if filtered.addrs.len() == 0u64 && !pol.mdns {
+                fail farm_err_at(.Unavailable, "run token peer has no permitted transport route", "swarm dial", "Add a permitted relay or local route to the peer address, or enable discovery.")
+            }
+            let palpns = Vec.new<str>()
+            palpns.push(ALPN_SEED.clone())
+            cfg = BindConfig {
+                relay: pol.relay,
+                mdns: pol.mdns,
+                loopback: pol.loopback,
+                relay_only: pol.relay_only,
+                relay_url: pol.relay_url.clone(),
+                stun_addr: s.stun_addr.clone(),
+                port: 0u16,
+                alpns: palpns,
+                seed: s.local_seed,
+            }
+        },
+        .None => {
+            let bound = swarm_bind_for_peer(peer.addr.clone(), s.relay_only, s.stun_addr.clone())?
+            filtered = bound.0
+            cfg = bound.1
+            cfg.seed = s.local_seed
+        },
+    }
     let ep: u64 = 0u64
-    if s.ep != 0u64 && s.ep_relay == cfg.relay && s.ep_loop == cfg.loopback && s.ep_mdns == cfg.mdns {
-        ep = s.ep
-    } else {
-        if s.ep != 0u64 {
-            swarm_ep_shutdown_quiet(s.ep)
+    if s.shared_ep != 0u64 {
+        if s.owns_conn_ep && s.conn_ep != 0u64 && s.conn_ep != s.shared_ep {
+            swarm_ep_shutdown_quiet(s.conn_ep)
         }
-        ep = swarm_tp_bind(cfg)?
-        s.ep = ep
+        ep = s.shared_ep
+        s.conn_ep = ep
+        s.owns_conn_ep = false
         s.ep_relay = cfg.relay
         s.ep_loop = cfg.loopback
         s.ep_mdns = cfg.mdns
+    } else {
+        if s.ep != 0u64 && s.ep_relay == cfg.relay && s.ep_loop == cfg.loopback && s.ep_mdns == cfg.mdns {
+            ep = s.ep
+        } else {
+            if s.ep != 0u64 {
+                swarm_ep_shutdown_quiet(s.ep)
+            }
+            ep = swarm_tp_bind(cfg)?
+            s.ep = ep
+            s.ep_relay = cfg.relay
+            s.ep_loop = cfg.loopback
+            s.ep_mdns = cfg.mdns
+        }
+        s.owns_conn_ep = true
+        s.conn_ep = ep
     }
     let ticket = encode_endpoint_ticket(filtered)
     let alpns = Vec.new<str>()

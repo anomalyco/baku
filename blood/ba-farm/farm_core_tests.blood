@@ -1929,7 +1929,7 @@ test "broker disk-backed bundle, sample_bytes, cross-device offer rewrite, ext e
 
 test "remote op liveness, progress renewal and cloud permit touch have no wall-clock cap" {
     provide { std.sys.Host, FarmOs } {
-        let td = std.r#test.TempDir.with_prefix("b-live")?
+        let td = std.r#test.TempDir.with_prefix("l")?
         defer std.r#test.TempDir.close_quiet(move td)
         let now_s = ftest_now_s()
         let base = "${td.path()}/home"
@@ -2532,13 +2532,31 @@ test "scheduler drain unstarted keeps in-progress, avoids retries and marks beni
 
 test "killed worker diagnostics, cloud grant draining and skip-home refusal preservation" {
     provide { std.sys.Host } {
-        let diag = launch_diag_from_exit(137i32, 0i32, "oom")
-        assert std.text.starts_with(diag, "render child killed by signal 9 (OOM/worker kill)")
-        let err137 = launch_reason_from_exit(137i32, 0i32, false, .Cpu, diag.clone())
+        let diag137 = launch_diag_from_exit(137i32, 0i32, "oom")
+        assert std.text.starts_with(diag137, "render child exited with status 137 (render_child_terminated)")
+        assert !std.text.contains(diag137, "killed by signal")
+        let err137 = launch_reason_from_exit(137i32, 0i32, false, .Cpu, diag137.clone())
         assert err137.kind == .RenderFailed
         assert std.text.starts_with(err137.message, "render_child_terminated:")
-        let fields = worker_diag_fields(launch_diag_from_exit(137i32, 0i32, ""))
-        assert fields.1 == .Some(9u32)
+        let f137 = worker_diag_fields(diag137)
+        assert f137.0 == .Some(137u32)
+        assert f137.1 is .None
+        let diag_sig9 = launch_diag_from_exit(0i32, 9i32, "killed")
+        assert std.text.starts_with(diag_sig9, "render child killed by signal 9")
+        let fsig9 = worker_diag_fields(diag_sig9)
+        assert fsig9.0 is .None
+        assert fsig9.1 == .Some(9u32)
+        let d_sig9 = Diagnostic { exit_code: .None, signal: .Some(9u8), stderr: "" }
+        assert home_diag_is_inner_worker_sigkill(d_sig9, true)
+        assert home_should_restart_after_failure(.RenderCrash, d_sig9, true, true, false)
+        let d_inner137 = Diagnostic { exit_code: .Some(137u32), signal: .None, stderr: "farm render failed: cycles_worker_killed: signal 9".clone() }
+        assert home_diag_is_inner_worker_sigkill(d_inner137, true)
+        assert home_should_restart_after_failure(.RenderCrash, d_inner137, true, true, false)
+        let d_plain137 = Diagnostic { exit_code: .Some(137u32), signal: .None, stderr: "ordinary render child exit".clone() }
+        assert !home_diag_is_inner_worker_sigkill(d_plain137, true)
+        assert !home_should_restart_after_failure(.RenderCrash, d_plain137, true, true, false)
+        assert !home_should_restart_after_failure(.RenderCrash, d_sig9, true, true, true)
+        assert !home_should_restart_after_failure(.RenderCrash, d_sig9, true, false, false)
         let fields_exit = worker_diag_fields(launch_diag_from_exit(89i32, 0i32, ""))
         assert fields_exit.0 == .Some(89u32)
         let fields_sig = worker_diag_fields(launch_diag_from_exit(0i32, 11i32, ""))
@@ -2605,5 +2623,276 @@ test "killed worker diagnostics, cloud grant draining and skip-home refusal pres
         let none2 = Vec.new<Hash32>()
         bcloud_pool_expire_keep_active(mut pool2, 31000u64, now_s + 31u64, none2)
         assert pool2.grants.len() == 0u64
+    }
+}
+test "extension provenance pins, archive guards and swarm route policy" {
+    provide { std.sys.Host } {
+        // H1: only explicit caller-supplied cryptographic pins may be shared.
+        let req = ExtRequirement { id: "baku.pure_ext".clone(), eval_ids: Vec.new<str>(), provenance: Option.None }
+        let unpinned = Vec.new<ExtSource>()
+        unpinned.push(ExtSource { id: "baku.pure_ext".clone(), source: "https://example.com/baku_pure_ext.tar.gz".clone(), target: .None })
+        let no_pin = extb_select_pinned_source(req.clone(), unpinned, "linux-x86_64", true)?
+        assert no_pin is .None
+        let h11 = hex_encode_32(ftest_seed32(0x11u8).raw)
+        let h22 = hex_encode_32(ftest_seed32(0x22u8).raw)
+        let git_src = Vec.new<ExtSource>()
+        git_src.push(ExtSource { id: "baku.pure_ext".clone(), source: "https://example.com/repo.git#sha256=${h11}".clone(), target: .None })
+        let git_sel = extb_select_pinned_source(req.clone(), git_src, "linux-x86_64", true)?
+        assert git_sel is .None
+        let pinned = Vec.new<ExtSource>()
+        pinned.push(ExtSource { id: "baku.pure_ext".clone(), source: "https://example.com/baku_pure_ext.tar.gz#sha256=${h11}".clone(), target: .None })
+        let .Some(sel) = extb_select_pinned_source(req.clone(), pinned.clone(), "linux-x86_64", true)? else { assert false; return }
+        assert sel.expected.has_sha256 && !sel.expected.has_blake3
+        assert ct_eq_32(sel.expected.sha256, ftest_seed32(0x11u8).raw)
+        assert sel.suffix == ".tar.gz"
+        let prov = ExtProvenance {
+            id: "baku.pure_ext".clone(), version: "".clone(), eval_ids: Vec.new<str>(),
+            source: "".clone(), repository: "".clone(), commit: "".clone(),
+            blake3: .Some(ftest_seed32(0x22u8)), releases: Vec.new<ExtRelease>(),
+        }
+        let req_conflict = ExtRequirement { id: "baku.pure_ext".clone(), eval_ids: Vec.new<str>(), provenance: .Some(prov) }
+        let conflicting = Vec.new<ExtSource>()
+        conflicting.push(ExtSource { id: "baku.pure_ext".clone(), source: "https://example.com/baku_pure_ext.tar.gz#blake3=${h11}".clone(), target: .None })
+        let bad_conflict = try { let _ = extb_select_pinned_source(req_conflict, conflicting, "linux-x86_64", true)?; false } catch { FarmError { .. } => true }
+        assert bad_conflict
+        // H5/M9: tampered chunks must fail even when the attacker-supplied blake3 matches the tampered bytes.
+        let good = Vec.new<u8>()
+        good.push_bytes(b"good-extension-archive-bytes")
+        let good_sha = sha256_bytes(good.view_of())
+        let good_b3 = blake3_bytes(good.view_of())
+        let expected = ExtbExpectedDigest { has_sha256: true, sha256: good_sha, has_blake3: true, blake3: good_b3 }
+        let tampered = Vec.new<u8>()
+        tampered.push_bytes(b"tampered-extension-payload")
+        let tam_sha = sha256_bytes(tampered.view_of())
+        let tam_b3 = blake3_bytes(tampered.view_of())
+        let tam_verr = worker_ext_stage_verify(expected, Hash32 { raw: tam_b3 }, Hash32 { raw: tam_sha }, tam_sha, tam_b3)
+        assert tam_verr is .Some(_)
+        let good_verr = worker_ext_stage_verify(expected, Hash32 { raw: good_b3 }, Hash32 { raw: good_sha }, good_sha, good_b3)
+        assert good_verr is .None
+        let no_pin_digest = ExtbExpectedDigest { has_sha256: false, sha256: [0u8; 32], has_blake3: false, blake3: [0u8; 32] }
+        assert worker_ext_stage_verify(no_pin_digest, Hash32 { raw: good_b3 }, Hash32 { raw: good_sha }, good_sha, good_b3) is .Some(_)
+        // H5: manifest.len beyond CAS budget / disk is refused before allocation or transfer.
+        assert worker_ext_archive_size_error(68719476736u64, .None, 68719476736u64, 0u64, 4194304u64)
+        assert worker_ext_archive_size_error(0u64, .None, 68719476736u64, 0u64, 0u64)
+        assert worker_ext_archive_size_error(1048576u64, .None, 1024u64, 0u64, 0u64)
+        assert !worker_ext_archive_size_error(1048576u64, .None, 68719476736u64, 0u64, 67108864u64)
+        assert extb_valid_archive_suffix(".baext") && extb_valid_archive_suffix(".tar.zst")
+        assert extb_valid_archive_suffix(".tar.gz") && extb_valid_archive_suffix(".tar") && extb_valid_archive_suffix(".bin")
+        assert !extb_valid_archive_suffix(".exe")
+
+        // M11: 28,672-chunk descriptor is accepted end to end within the exact wire bound.
+        assert swarm_MAX_SEED_CHUNKS_BYTES == 2867205u64
+        let many = Vec.with_capacity<ManChunk>(swarm_MAX_CHUNKS)
+        let ci: u64 = 0u64
+        while ci < swarm_MAX_CHUNKS {
+            many.push(ManChunk { hash: ZERO_HASH32, len: 1u32, sha256: ZERO_HASH32, blake3: ZERO_HASH32 })
+            ci = ci + 1u64
+        }
+        let encoded_chunks = swarm_encode_chunks(many)?
+        assert encoded_chunks.len() <= swarm_MAX_SEED_CHUNKS_BYTES
+        let decoded_chunks = swarm_decode_chunks(encoded_chunks.view_of())?
+        assert decoded_chunks.len() == 28672u64
+        let too_many = Vec.with_capacity<ManChunk>(swarm_MAX_CHUNKS + 1u64)
+        let ti: u64 = 0u64
+        while ti < swarm_MAX_CHUNKS + 1u64 {
+            too_many.push(ManChunk { hash: ZERO_HASH32, len: 1u32, sha256: ZERO_HASH32, blake3: ZERO_HASH32 })
+            ti = ti + 1u64
+        }
+        let too_bad = try { let _ = swarm_encode_chunks(too_many)?; false } catch { FarmError { .. } => true }
+        assert too_bad
+
+        // H4: peer advertised routes obey the local worker policy, never the peer's claims.
+        let peer = ftest_seed32(0x31u8)
+        let pol = NetworkPolicy { relay: true, mdns: false, loopback: false, relay_only: false, relay_url: "https://relay.example.com/ws".clone() }
+        let wrong_relay = Vec.new<TransportAddr>()
+        wrong_relay.push(.Relay { url: "https://evil.example.com/ws".clone() })
+        let filtered_wrong = swarm_filter_peer_addr(EndpointAddr { id: peer, addrs: wrong_relay }, pol.clone())
+        assert filtered_wrong.addrs.len() == 0u64
+        let mixed = Vec.new<TransportAddr>()
+        mixed.push(.Relay { url: "https://relay.example.com/ws".clone() })
+        mixed.push(.Ip { addr: SockAddr { ip: .V4 { octets: [127u8, 0u8, 0u8, 1u8] }, port: 9000u16 } })
+        let filtered_mixed = swarm_filter_peer_addr(EndpointAddr { id: peer, addrs: mixed }, pol.clone())
+        assert filtered_mixed.addrs.len() == 1u64
+        assert filtered_mixed.addrs[0u64] is .Relay { .. }
+        let relay_only_pol = NetworkPolicy { relay: true, mdns: false, loopback: false, relay_only: true, relay_url: "https://relay.example.com/ws".clone() }
+        let with_ip = Vec.new<TransportAddr>()
+        with_ip.push(.Relay { url: "https://relay.example.com/ws".clone() })
+        with_ip.push(.Ip { addr: SockAddr { ip: .V4 { octets: [203u8, 0u8, 113u8, 5u8] }, port: 9000u16 } })
+        let filtered_ro = swarm_filter_peer_addr(EndpointAddr { id: peer, addrs: with_ip }, relay_only_pol)
+        assert filtered_ro.addrs.len() == 1u64
+        assert filtered_ro.addrs[0u64] is .Relay { .. }
+        let loop_pol = NetworkPolicy { relay: false, mdns: false, loopback: true, relay_only: false, relay_url: "".clone() }
+        let loop_addrs = Vec.new<TransportAddr>()
+        loop_addrs.push(.Ip { addr: SockAddr { ip: .V4 { octets: [127u8, 0u8, 0u8, 1u8] }, port: 9001u16 } })
+        loop_addrs.push(.Ip { addr: SockAddr { ip: .V4 { octets: [10u8, 0u8, 0u8, 5u8] }, port: 9001u16 } })
+        let filtered_loop = swarm_filter_peer_addr(EndpointAddr { id: peer, addrs: loop_addrs }, loop_pol)
+        assert filtered_loop.addrs.len() == 1u64
+        assert filtered_loop.addrs[0u64] is .Ip { .. }
+        let wrong_id = home_filter_swarm_addr(pol.clone(), peer, EndpointAddr { id: ftest_seed32(0x32u8), addrs: Vec.new<TransportAddr>() })
+        assert wrong_id is .None
+        assert !swarm_hub_should_shutdown_ep(55u64, 55u64, true)
+        assert !swarm_hub_should_shutdown_ep(55u64, 55u64, false)
+        assert swarm_hub_should_shutdown_ep(0u64, 55u64, true)
+    }
+}
+
+test "benign supersession renew status is distinct from stale" {
+    provide { std.sys.Host } {
+        let s = sched_owner_new(ftest_seed32(0x61u8), 1u64)
+        let h = sched_owner_new(ftest_seed32(0x62u8), 1u64)
+        let st = cde_warmed(5u64, s, h, 100u32, 1000u32)?
+        let .Some(l5) = sched_pull(mut st, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        sched_mark_unit_started(mut st, h, l5.attempt, 4u32, 2000u64)
+        sched_mark_alive(mut st, h, 2600u64)
+        let hs = Vec.new<SchedHolder>()
+        hs.push(SchedHolder { owner: h, state: 2u8 })
+        let .Some(reb) = sched_try_rebalance(mut st, s, 2600u64, hs) else { fail farm_err(.Other, "hedge did not trigger") }
+        let hedge = reb.lease.attempt
+        assert sched_renew_status(mut st, s, hedge, .Some(4u32), 2700u64, false) == sched_RENEW_OK
+        assert sched_commit(mut st, h, l5.attempt, 4u32, ftest_seed32(0x63u8), 1000u32, 2800u64)?
+        assert sched_renew_status(mut st, s, hedge, .Some(4u32), 2900u64, false) == sched_RENEW_BENIGN
+        assert sched_renew_status(mut st, s, hedge, .Some(4u32), 2900u64, true) == sched_RENEW_BENIGN
+        let unknown = ftest_id16(0x64u8)
+        assert sched_renew_status(mut st, s, unknown, .Some(4u32), 2900u64, false) == sched_RENEW_STALE
+        // Hedge renew works for a live hedge before any winner commits.
+        let st2 = cde_warmed(5u64, s, h, 100u32, 1000u32)?
+        let .Some(l6) = sched_pull(mut st2, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        sched_mark_unit_started(mut st2, h, l6.attempt, 4u32, 2000u64)
+        sched_mark_alive(mut st2, h, 2600u64)
+        let hs2 = Vec.new<SchedHolder>()
+        hs2.push(SchedHolder { owner: h, state: 2u8 })
+        let .Some(reb2) = sched_try_rebalance(mut st2, s, 2600u64, hs2) else { fail farm_err(.Other, "hedge did not trigger") }
+        assert sched_renew_status(mut st2, s, reb2.lease.attempt, .Some(4u32), 2700u64, false) == sched_RENEW_OK
+    }
+}
+priv fn cde_install_scheduler(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+    run_id: Id16, move sch: SchedState, local_attempt: Id16) -> () {
+    h.with_mutex { mut st =>
+        let ri = broker_run_idx(st.clone(), run_id) ?? 0u64
+        let ei = broker_extra_idx(st.clone(), run_id) ?? 0u64
+        st.runs[ri].scheduler = sch
+        st.run_extra[ei].local_attempt = .Some(local_attempt)
+        st.run_extra[ei].local_count = 0u32
+        st.run_extra[ei].stale_in_run = 0u64
+        st.stale_rejections = 0u64
+    }
+}
+
+test "broker pixels accepts benign superseded local hedge without overwrite or stale" {
+    provide { std.sys.Host, FarmOs } {
+        let td = std.r#test.TempDir.with_prefix("b-pixels-benign")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let now_s = ftest_now_s()
+        let base = "${td.path()}/home"
+        let state_dir = "${td.path()}/state"
+        let runtime_dir = "${td.path()}/runtime"
+        let config_file = "${td.path()}/config/config.json"
+        let runs_dir = "${td.path()}/runs"
+        std.sys.Fs.make_dir_all(runs_dir.clone())?
+        let names = trust_names_new(state_dir.clone(), runtime_dir.clone(), base.clone(), config_file.clone())
+        let paths = TrustPaths {
+            runtime_root: runtime_dir,
+            state_parent: state_dir.clone(),
+            farm_state_dir: "${state_dir}/farm",
+            trust_base: base.clone(),
+            config_file: config_file,
+            trust_dir: base.clone(),
+            names_dir: trust_names_dir(names),
+            names_scope: trust_names_scope(names),
+        }
+        let trust = trust_open(base, .Home, paths)?
+        let home_id = trust_id(trust)
+        let worker_id = ftest_seed32(0x71u8)
+        let grant = ftest_id16(0x72u8)
+        let tick = trust_host(mut trust, worker_id, grant, ftest_addr_for(home_id), .None, now_s + 300u64)?
+        let .Some(ticket) = tick else { assert false; return }
+        trust_redeem(mut trust, worker_id, ticket.id, ticket.token)?
+        let abi = ftest_seed32(0x73u8)
+        let prof = ftest_seed32(0x74u8)
+        let cohorts = Vec.new<Cohort>()
+        cohorts.push(Cohort { abi: abi, profile: prof, device: .Cpu })
+        let h = broker_new(trust, names, runs_dir, cohorts)?
+        defer broker_release(move h)
+        let owner = Owner { peer: worker_id, epoch: 1u64 }
+        h.with_mutex { mut st =>
+            st.peers.push(BrokerPeer {
+                id: worker_id,
+                owner: owner,
+                device: .Cpu,
+                profile: prof,
+                abi: abi,
+                state: .Rendering,
+                hostname: "cpu-node".clone(),
+                label: "cpu".clone(),
+                last_seen_ms: 1000u64,
+                grace_until_ms: .None,
+                target: "linux-x86_64".clone(),
+                has_blood: true,
+                extensions: Vec.new<InstalledExt>(),
+                swarm_addr: .None,
+                swarm_metered: true,
+            })
+        }
+        let frames = Vec.new<i32>()
+        frames.push(1i32)
+        frames.push(2i32)
+        frames.push(3i32)
+        let spec = RunSpec {
+            worker: .None,
+            calibration: .Default,
+            session: "shot".clone(),
+            job: .None,
+            recipe: Recipe { product: .Sequence, device: .Cpu, width: 64u32, height: 64u32, percentage: 100u32, samples: 4u32 },
+            frames: frames.clone(),
+            chunk_size: 1u32,
+            extensions: ExtSpec.empty(),
+        }
+        let scene = Vec.new<u8>()
+        scene.push_bytes(b"BLENDER-TEST-SCENE-HEADER-BSNOW002-PAYLOAD")
+        let started = broker_start(h, spec, .Some(grant), .None, .None, .None, scene.view_of(), fos_now_ms())?
+        assert started.kind == 1u8
+        let .Some(run_id) = started.run_id else { assert false; return }
+
+        let sch = sched_new(frames, 1u32)?
+        let remote = Owner { peer: worker_id, epoch: 1u64 }
+        let t: u64 = 1000u64
+        let .Some(remote_lease) = sched_pull(mut sch, remote, 1u32, t) else { assert false; return }
+        assert remote_lease.units[0u64].ordinal == 0u32
+        let .Some(home_lease1) = sched_pull(mut sch, OWNER_HOME, 1u32, t) else { assert false; return }
+        assert sched_commit(mut sch, OWNER_HOME, home_lease1.attempt, home_lease1.units[0u64].ordinal, ftest_seed32(0x81u8), 100u32, t)?
+        let .Some(_home_lease2) = sched_pull(mut sch, OWNER_HOME, 1u32, t) else { assert false; return }
+        assert sched_pending(sch) == 0u32
+        sched_mark_unit_started(mut sch, remote, remote_lease.attempt, 0u32, t)
+        sched_mark_alive(mut sch, remote, t + 200u64)
+        let holders = Vec.new<SchedHolder>()
+        holders.push(SchedHolder { owner: remote, state: 2u8 })
+        let .Some(reb) = sched_try_rebalance(mut sch, OWNER_HOME, t + 200u64, holders) else { assert false; return }
+        assert reb.kind == 3u8
+        let hedge = reb.lease.attempt
+        assert sched_commit(mut sch, remote, remote_lease.attempt, 0u32, ftest_seed32(0x82u8), 50u32, t + 300u64)?
+        assert sched_is_benign_superseded(sch, hedge, 0u32)
+        cde_install_scheduler(h, run_id, move sch, hedge)
+
+        let renew_status = home_renew_owner_attempt(h, run_id, OWNER_HOME, hedge, .Some(0u32), t + 400u64, false)?
+        assert renew_status == home_RENEW_BENIGN
+
+        let bytes = Vec.new<u8>()
+        bytes.push_bytes(b"losing-hedge-frame-pixels")
+        let unit = Unit { ordinal: 0u32, frame: 1i32, recipe_index: 0u32 }
+        let ok = broker_pixels(h, run_id, hedge, unit, bytes.view_of(), 0u64, 0u64, 10u64)?
+        assert ok
+        h.with_mutex { mut st =>
+            let ri = broker_run_idx(st.clone(), run_id) ?? 0u64
+            let ei = broker_extra_idx(st.clone(), run_id) ?? 0u64
+            assert st.run_extra[ei].local_attempt is .None
+            assert st.run_extra[ei].local_count == 0u32
+            assert st.stale_rejections == 0u64
+            assert st.run_extra[ei].stale_in_run == 0u64
+            assert st.run_extra[ei].receipts.len() == 0u64
+            match sched_done_hash(st.runs[ri].scheduler, 0u32) {
+                .Some(existing) => assert ct_eq_32(existing.raw, ftest_seed32(0x82u8).raw),
+                .None => assert false,
+            }
+        }
     }
 }

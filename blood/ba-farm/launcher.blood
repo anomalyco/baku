@@ -219,10 +219,10 @@ priv fn launch_err_is_metal_watchdog(e: FarmError) -> bool {
 pub fn launch_diag_from_exit(code: i32, sig: i32, tail: str) -> str {
     let head = if sig != 0i32 {
         "render child killed by signal ${sig}"
-    } else if code == 137i32 {
-        "render child killed by signal 9 (OOM/worker kill)"
     } else if code >= 0i32 {
-        let label = if code <= 255i32 {
+        let label = if code == 137i32 {
+            "render_child_terminated".clone()
+        } else if code <= 255i32 {
             match Reason.from_code(code.to_u8()) {
                 .Some(r) => r.label(),
                 .None => "failed",

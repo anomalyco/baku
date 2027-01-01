@@ -357,6 +357,8 @@ pub struct BrokerRemoteExt {
     pub target: str,
     pub blake3: Hash32,
     pub len: u64,
+    pub suffix: str,
+    pub expected: ExtbExpectedDigest,
     pub manifest_descriptor: Vec<u8>,
     pub chunks: Vec<ManChunk>,
     pub seeders: Vec<(Hash32, Owner)>,
@@ -886,6 +888,7 @@ pub fn broker_input_seed_choose(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
         let best_id = ZERO_HASH32
         let best_found = false
         let best_same = false
+        let best_idle = false
         let best_count = 0u64
         let pi: u64 = 0u64
         while pi < st.peers.len() {
@@ -917,8 +920,11 @@ pub fn broker_input_seed_choose(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
             }
             if count > 0u64 {
                 let same = p.cluster_id == target_cluster
+                let idle = p.state == .Idle
                 let better = if !best_found {
                     true
+                } else if idle != best_idle {
+                    idle
                 } else if same != best_same {
                     same
                 } else if count != best_count {
@@ -930,6 +936,7 @@ pub fn broker_input_seed_choose(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
                     best_id = p.id
                     best_found = true
                     best_same = same
+                    best_idle = idle
                     best_count = count
                 }
             }
@@ -1114,13 +1121,15 @@ pub fn broker_remote_ext_get(h: view std.sync.Shared<std.sync.Mutex<BrokerState>
 
 pub fn broker_remote_ext_record(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   key: Hash32, id: str, version: str, target: str, blake3: Hash32, len: u64,
+  suffix: str, expected: ExtbExpectedDigest,
   manifest_descriptor: Vec<u8>, chunks: Vec<ManChunk>, seeder: Hash32, owner: Owner) -> () needs {} {
     h.with_mutex { mut st =>
         let seeders = Vec.new<(Hash32, Owner)>()
         seeders.push((seeder, owner))
         let entry = BrokerRemoteExt {
             key: key, id: id.clone(), version: version.clone(), target: target.clone(),
-            blake3: blake3, len: len, manifest_descriptor: manifest_descriptor.clone(),
+            blake3: blake3, len: len, suffix: suffix.clone(), expected: expected,
+            manifest_descriptor: manifest_descriptor.clone(),
             chunks: chunks.clone(), seeders: seeders,
         }
         let kept = Vec.new<BrokerRemoteExt>()
@@ -3757,16 +3766,46 @@ pub fn broker_pixels(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                 if id16_eq(slot.attempt, attempt) && hash32_eq(slot.peer, ZERO_HASH32) {
                     return 6u8
                 }
+                if sched_is_benign_superseded(r.scheduler, attempt, unit.ordinal) {
+                    if ex.local_attempt is .Some(la) {
+                        if id16_eq(la, attempt) {
+                            st.run_extra[ei].local_attempt = .None
+                            broker_bump(mut st)
+                        }
+                    }
+                    return 6u8
+                }
                 return 0u8
             },
             .None => {},
         }
         let is_cur = sched_current(r.scheduler, OWNER_HOME, attempt, unit.ordinal, now_ms)
         if !is_cur {
+            if sched_is_benign_superseded(r.scheduler, attempt, unit.ordinal) {
+                if ex.local_attempt is .Some(la) {
+                    if id16_eq(la, attempt) {
+                        st.run_extra[ei].local_attempt = .None
+                        broker_bump(mut st)
+                    }
+                }
+                return 6u8
+            }
             let rr = r.clone()
             let renewed = sched_renew(mut rr.scheduler, OWNER_HOME, attempt, now_ms)
+            let benign_renew = sched_is_benign_superseded(rr.scheduler, attempt, unit.ordinal)
             st.runs[ri].scheduler = rr.scheduler
-            if !renewed { return 0u8 }
+            if !renewed {
+                if benign_renew {
+                    if ex.local_attempt is .Some(la) {
+                        if id16_eq(la, attempt) {
+                            st.run_extra[ei].local_attempt = .None
+                            broker_bump(mut st)
+                        }
+                    }
+                    return 6u8
+                }
+                return 0u8
+            }
         }
         let dims = match r.spec.recipe.dimensions() {
             .Some(d) => d,
@@ -3807,6 +3846,15 @@ pub fn broker_pixels(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         let r = st.runs[ri].clone()
         let ex = st.run_extra[ei].clone()
         if r.cancelled || !broker_access_current(st, r.clone(), ex.clone()) { return false }
+        if sched_is_benign_superseded(r.scheduler, attempt, unit.ordinal) {
+            if ex.local_attempt is .Some(la) {
+                if id16_eq(la, attempt) {
+                    st.run_extra[ei].local_attempt = .None
+                    broker_bump(mut st)
+                }
+            }
+            return true
+        }
         let rr = r.clone()
         let now2 = fos_now_ms()
         let ok = try { sched_commit(mut rr.scheduler, OWNER_HOME, attempt, unit.ordinal, digest, broker_clamp_u32(elapsed_ms), now2)? } catch {
@@ -4271,18 +4319,32 @@ priv fn broker_next_event_step(mut st: BrokerState, run_id: Id16) -> BrokerStep 
             },
         }
     }
-    if st.run_extra[ei].local_queue.len() > 0u64 {
+    while st.run_extra[ei].local_queue.len() > 0u64 {
         let pair = st.run_extra[ei].local_queue[0u64]
         let _ = st.run_extra[ei].local_queue.try_remove(0u64)
-        st.run_extra[ei].local_attempt = .Some(pair.0)
         let r3 = st.runs[ri].clone()
+        if sched_is_done(r3.scheduler, pair.1.ordinal)
+            || sched_is_benign_superseded(r3.scheduler, pair.0, pair.1.ordinal) {
+            if st.run_extra[ei].local_attempt is .Some(la) {
+                if id16_eq(la, pair.0) {
+                    st.run_extra[ei].local_attempt = .None
+                }
+            }
+            continue
+        }
         let cur = sched_current(r3.scheduler, OWNER_HOME, pair.0, pair.1.ordinal, now)
         if !cur {
             let renewed = sched_renew(mut st.runs[ri].scheduler, OWNER_HOME, pair.0, now)
             if !renewed {
-                return BrokerStep.Wait
+                if st.run_extra[ei].local_attempt is .Some(la) {
+                    if id16_eq(la, pair.0) {
+                        st.run_extra[ei].local_attempt = .None
+                    }
+                }
+                continue
             }
         }
+        st.run_extra[ei].local_attempt = .Some(pair.0)
         broker_bump(mut st)
         return BrokerStep.Event { ev: BrokerEvent.Render { attempt: pair.0, unit: pair.1 }, cleanup: .None }
     }

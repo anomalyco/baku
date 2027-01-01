@@ -410,7 +410,6 @@ priv fn fe_fail_render(
     let kernel = kernels == "failed" || (std.text.contains(message.clone(), "kernel".clone()) && has_backend)
     let worker_killed = std.text.contains(message.clone(), "cycles_worker_killed")
         || std.text.contains(message.clone(), "worker signal: 9")
-        || std.text.contains(message.clone(), "worker exit status: 137")
     let failed = probe && device != .Cpu && error.code == ba_protocol.ErrorCode.BlenderError && kernel
     let reason: u8 = if kernel {
         fe_REASON_KERNELS

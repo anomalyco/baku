@@ -102,6 +102,8 @@ pub struct WorkerStagedExt {
     pub len: u64,
     pub dir: str,
     pub manifest_descriptor: Vec<u8>,
+    pub bundle_blake3: Hash32,
+    pub bundle_descriptor: Vec<u8>,
 }
 
 pub struct WorkerOffer {
@@ -147,9 +149,12 @@ pub struct WorkerMsg {
     pub s1: str,
     pub s2: str,
     pub s3: str,
+    pub s4: str,
     pub flag: bool,
     pub has_names: bool,
     pub has_ext: bool,
+    pub has_sha256: bool,
+    pub has_blake3: bool,
     pub has_diag: bool,
     pub diag_exit: Option<u32>,
     pub diag_signal: Option<u32>,
@@ -376,9 +381,12 @@ pub fn WorkerMsg.empty() -> WorkerMsg {
         s1: "",
         s2: "",
         s3: "",
+        s4: "",
         flag: false,
         has_names: false,
         has_ext: false,
+        has_sha256: false,
+        has_blake3: false,
         has_diag: false,
         diag_exit: .None,
         diag_signal: .None,
@@ -691,7 +699,13 @@ pub fn worker_msg_body(m: WorkerMsg) -> Vec<u8> {
             w.put_raw(m.req_id.raw)
             w.put_raw(m.offer.raw)
             w.put_pc_str(m.s1)
+            w.put_pc_str(m.s2)
+            w.put_pc_str(m.s3)
             w.put_raw(m.h1.raw)
+            w.put_u8((if m.has_sha256 { 1u8 } else { 0u8 }) | (if m.has_blake3 { 2u8 } else { 0u8 }))
+            w.put_raw(m.h2.raw)
+            w.put_raw(m.h3.raw)
+            w.put_pc_str(m.s4)
             w.put_var_u64(m.n1)
             w.put_pc_bytes(m.bytes.view_of())
         }
@@ -1017,7 +1031,16 @@ pub fn worker_msg_decode(tag: u8, body: [u8]) -> WorkerMsg fails { FarmError } {
             out.req_id = x.id16(body)?
             out.offer = x.id16(body)?
             out.s1 = x.pc_str(body, worker_MAX_CONTROL)?
+            out.s2 = x.pc_str(body, worker_MAX_CONTROL)?
+            out.s3 = x.pc_str(body, worker_MAX_CONTROL)?
             out.h1 = x.hash32(body)?
+            let flags = x.u8(body)?
+            if (flags & 252u8) != 0u8 { fail farm_err(.Protocol, "invalid extension stage digest flags") }
+            out.has_sha256 = (flags & 1u8) != 0u8
+            out.has_blake3 = (flags & 2u8) != 0u8
+            out.h2 = x.hash32(body)?
+            out.h3 = x.hash32(body)?
+            out.s4 = x.pc_str(body, 32u64)?
             out.n1 = x.u64v(body)?
             out.bytes = x.pc_bytes(body, worker_MAX_DESCRIPTOR)?
         }
@@ -1029,7 +1052,7 @@ pub fn worker_msg_decode(tag: u8, body: [u8]) -> WorkerMsg fails { FarmError } {
         53u8 => {
             out.run = x.id16(body)?
             out.bytes = x.pc_bytes(body, 40960u64)?
-            out.bytes2 = x.pc_bytes(body, worker_MAX_DESCRIPTOR)?
+            out.bytes2 = x.pc_bytes(body, swarm_MAX_SEED_CHUNKS_BYTES)?
         }
         54u8 => {
             out.s1 = x.pc_str(body, 128u64)?
@@ -1813,6 +1836,9 @@ pub fn worker_swarm_install(w: WorkerState, grant: [u8], run: Id16, epoch: u64) 
     let _ = verified
     let hub = try { swarm_hub_new(home_id, local, epoch, grant.to_vec(), worker_now_ms())? } catch { _ => return .None }
     hub.local_seed = .Some(trust_key_seed(w.trust))
+    hub.shared_ep = w.ep
+    hub.owns_conn_ep = false
+    hub.policy = .Some(w.bind.to_policy())
     hub.relay_only = w.bind.relay_only
     hub.stun_addr = w.bind.stun_addr.clone()
     let _ = try { swarm_session_receiving(mut hub, run, grant.to_vec(), owner, worker_now_ms())? } catch { _ => return .None }
@@ -1830,6 +1856,9 @@ pub fn worker_swarm_install_chunks(w: WorkerState, grant: [u8], run: Id16, epoch
     let _ = verified
     let hub = try { swarm_hub_new(home_id, local, epoch, grant.to_vec(), worker_now_ms())? } catch { _ => return .None }
     hub.local_seed = .Some(trust_key_seed(w.trust))
+    hub.shared_ep = w.ep
+    hub.owns_conn_ep = false
+    hub.policy = .Some(w.bind.to_policy())
     hub.relay_only = w.bind.relay_only
     hub.stun_addr = w.bind.stun_addr.clone()
     if chunks.len() > 0u64 {
@@ -1859,7 +1888,17 @@ pub fn worker_swarm_install_chunks(w: WorkerState, grant: [u8], run: Id16, epoch
     .Some(hub)
 }
 
-pub fn worker_swarm_apply_grant(w: WorkerState, mut ss: WorkerSession, epoch: u64, run: Id16, grant: Vec<u8>) -> () needs { FarmOs, std.sys.Clock, std.sys.Fs } {
+priv fn worker_swarm_replace(mut ss: WorkerSession, move hub: SwarmHub) needs { FarmTransport } {
+    let taken = ss.swarm
+    ss.swarm = .None
+    match move taken {
+        .Some(prev) => { swarm_hub_close(mut prev) },
+        .None => (),
+    }
+    ss.swarm = .Some(hub)
+}
+
+pub fn worker_swarm_apply_grant(w: WorkerState, mut ss: WorkerSession, epoch: u64, run: Id16, grant: Vec<u8>) -> () needs { FarmOs, std.sys.Clock, std.sys.Fs, FarmTransport } {
     let kept = Vec.new<WorkerGrant>()
     let old = std.mem.replace(mut ss.grants, Vec.new<WorkerGrant>())
     for g in move old {
@@ -1876,7 +1915,7 @@ pub fn worker_swarm_apply_grant(w: WorkerState, mut ss: WorkerSession, epoch: u6
     }
     let inst = worker_swarm_install_chunks(w, grant, run, epoch, chunks)
     if inst is .Some(hub) {
-        ss.swarm = .Some(hub)
+        worker_swarm_replace(mut ss, move hub)
     }
 }
 
@@ -1891,7 +1930,7 @@ pub fn worker_seed_chunks_apply(mut link: WorkerLink, w: WorkerState, mut ss: Wo
             let hub_opt = worker_swarm_install_chunks(w, m.bytes.clone(), m.run, epoch, chunks)
             match hub_opt {
                 .Some(hub) => {
-                    ss.swarm = .Some(hub)
+                    worker_swarm_replace(mut ss, move hub)
                     true
                 },
                 .None => false,
@@ -1906,7 +1945,7 @@ pub fn worker_seed_chunks_apply(mut link: WorkerLink, w: WorkerState, mut ss: Wo
     ok
 }
 
-pub fn worker_swarm_apply_revoke(mut ss: WorkerSession, run: Id16) -> () {
+pub fn worker_swarm_apply_revoke(mut ss: WorkerSession, run: Id16) -> () needs { FarmTransport } {
     let kept = Vec.new<WorkerGrant>()
     let old = std.mem.replace(mut ss.grants, Vec.new<WorkerGrant>())
     for g in move old {
@@ -1918,6 +1957,9 @@ pub fn worker_swarm_apply_revoke(mut ss: WorkerSession, run: Id16) -> () {
     match move taken {
         .Some(hub) => {
             swarm_session_revoke(mut hub, run)
+            if id16_eq(hub.active.run, run) {
+                swarm_hub_close(mut hub)
+            }
             ss.swarm = .Some(hub)
         },
         .None => (),
@@ -2727,7 +2769,7 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
         if g_clone is .Some(g) {
             let inst = worker_swarm_install_chunks(w, g, run, link.epoch, staged_chunks)
             if inst is .Some(hub) {
-                ss.swarm = .Some(hub)
+                worker_swarm_replace(mut ss, move hub)
             }
         }
     }
@@ -3060,7 +3102,7 @@ pub fn worker_fetch_manifest_file(mut link: WorkerLink, mut w: WorkerState, cach
         if g_clone is .Some(g) {
             let inst = worker_swarm_install_chunks(w, g, run, link.epoch, manifest.chunks.clone())
             if inst is .Some(hub) {
-                ss.swarm = .Some(hub)
+                worker_swarm_replace(mut ss, move hub)
             }
         }
     }
@@ -3202,34 +3244,81 @@ pub fn worker_cas_store_bytes(cache: view std.sync.Shared<std.sync.Mutex<CasStat
 
 pub fn worker_handle_ext_fetch(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, msg: WorkerMsg, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, FarmTransport, FarmHost, tls.Tls } fails { FarmError } {
     let _ = stop
-    let m0 = WorkerMsg.empty()
     let req_id = msg.req_id
     let offer = msg.offer
     let res: Option<()> = try {
         let spec = extb_spec_decode(msg.bytes.view_of())?
         let caps = extb_caps_host(Vec.new<str>(), .None)?
-        let targets = Vec.new<ExtCaps>()
-        targets.push(caps.clone())
         let cache_root = worker_cache_root(cache)
-        worker_pump_control(mut link, mut w, mut ss, 0i64)?
-        let opts = ExtbResolveOptions { cache_root: cache_root.clone(), config_path: "", allow_network: true, host_target: caps.target.clone() }
-        let resolved = extb_resolve_for_targets(spec.required, spec.sources.clone(), targets, opts)?
-        worker_pump_control(mut link, mut w, mut ss, 0i64)?
-        let bundle_opt = worker_first_bundle(resolved)
-        let .Some(bundle) = bundle_opt else {
-            fail farm_err(.MissingExt, "extension resolution produced no bundle")
-        }
-        let dir = extb_cache_unpack(cache_root, bundle.id.clone(), bundle.blake3, bundle.bytes.view_of())?
         let dummy = Recipe { product: .Sequence, device: w.device, width: 64u32, height: 64u32, percentage: 100u32, samples: 1u32 }
-        let manifest = man_manifest_from_output_bytes(bundle.bytes.view_of(), dummy)?
-        let desc = man_manifest_encode(manifest.clone(), man_manifest_version(manifest.clone()))?
-        let tag = "ext-"
-        std.text.push(mut tag, hex_encode_32(bundle.blake3.raw))
-        worker_cas_store_bytes(cache, tag, bundle.bytes.view_of(), manifest.clone())?
-        ss.staged_exts.push(WorkerStagedExt { req_id: req_id, offer: offer, id: bundle.id.clone(), version: bundle.version.clone(), target: bundle.target.clone(), blake3: bundle.blake3, len: bundle.bytes.len(), dir: dir.clone(), manifest_descriptor: desc.clone() })
-        worker_send_cache_report(mut link, cache, offer)?
-        let ready = WorkerMsg { tag: 50u8, req_id: req_id, s1: bundle.id.clone(), s2: bundle.version.clone(), s3: bundle.target.clone(), h1: bundle.blake3, n1: bundle.bytes.len(), bytes: desc, ..WorkerMsg.empty() }
-        worker_link_send_msg(mut link, ready)?
+        let pinned_opt: Option<ExtbPinnedFetched> = if spec.required.len() > 0u64 {
+            extb_fetch_pinned_source(spec.required[0u64].clone(), spec.sources.clone(), caps.target.trim().clone(), caps.has_blood, cache_root.clone())?
+        } else {
+            Option.None
+        }
+        if pinned_opt is .Some(fetched) {
+            let raw_bytes = worker_fs_read(fetched.raw_path.clone())?
+            let raw_sha = sha256_bytes(raw_bytes.view_of())
+            let raw_b3 = blake3_bytes(raw_bytes.view_of())
+            if fetched.source.expected.has_sha256 && !ct_eq_32(raw_sha, fetched.source.expected.sha256) {
+                fail farm_err(.Corrupt, "extension '${fetched.bundle.id}' archive sha256 does not match caller pin")
+            }
+            if fetched.source.expected.has_blake3 && !ct_eq_32(raw_b3, fetched.source.expected.blake3) {
+                fail farm_err(.Corrupt, "extension '${fetched.bundle.id}' archive blake3 does not match caller pin")
+            }
+            let bundle = fetched.bundle
+            let raw_manifest = man_manifest_from_output_bytes(raw_bytes.view_of(), dummy)?
+            let raw_desc = man_manifest_encode(raw_manifest.clone(), man_manifest_version(raw_manifest.clone()))?
+            let raw_blake = Hash32 { raw: raw_b3 }
+            let raw_tag = "ext-raw-"
+            std.text.push(mut raw_tag, hex_encode_32(raw_blake.raw))
+            worker_cas_store_bytes(cache, raw_tag, raw_bytes.view_of(), raw_manifest.clone())?
+            let bundle_manifest = man_manifest_from_output_bytes(bundle.bytes.view_of(), dummy)?
+            let bundle_desc = man_manifest_encode(bundle_manifest.clone(), man_manifest_version(bundle_manifest.clone()))?
+            let bundle_tag = "ext-bun-"
+            std.text.push(mut bundle_tag, hex_encode_32(bundle.blake3.raw))
+            worker_cas_store_bytes(cache, bundle_tag, bundle.bytes.view_of(), bundle_manifest.clone())?
+            let dir = extb_cache_unpack(cache_root.clone(), bundle.id.clone(), bundle.blake3, bundle.bytes.view_of())?
+            ss.staged_exts.push(WorkerStagedExt {
+                req_id: req_id, offer: offer, id: bundle.id.clone(), version: bundle.version.clone(),
+                target: bundle.target.clone(), blake3: raw_blake, len: raw_bytes.len(), dir: dir.clone(),
+                manifest_descriptor: raw_desc.clone(), bundle_blake3: bundle.blake3, bundle_descriptor: bundle_desc.clone(),
+            })
+            worker_send_cache_report(mut link, cache, offer)?
+            let ready = WorkerMsg {
+                tag: 50u8, req_id: req_id, s1: bundle.id.clone(), s2: bundle.version.clone(), s3: bundle.target.clone(),
+                h1: raw_blake, n1: raw_bytes.len(), bytes: raw_desc, ..WorkerMsg.empty()
+            }
+            worker_link_send_msg(mut link, ready)?
+        } else {
+            let targets = Vec.new<ExtCaps>()
+            targets.push(caps.clone())
+            worker_pump_control(mut link, mut w, mut ss, 0i64)?
+            let opts = ExtbResolveOptions { cache_root: cache_root.clone(), config_path: "", allow_network: true, host_target: caps.target.clone() }
+            let resolved = extb_resolve_for_targets(spec.required, spec.sources.clone(), targets, opts)?
+            worker_pump_control(mut link, mut w, mut ss, 0i64)?
+            let bundle_opt = worker_first_bundle(resolved)
+            let .Some(bundle) = bundle_opt else {
+                fail farm_err(.MissingExt, "extension resolution produced no bundle")
+            }
+            let dir = extb_cache_unpack(cache_root.clone(), bundle.id.clone(), bundle.blake3, bundle.bytes.view_of())?
+            let manifest = man_manifest_from_output_bytes(bundle.bytes.view_of(), dummy)?
+            let desc = man_manifest_encode(manifest.clone(), man_manifest_version(manifest.clone()))?
+            let tag = "ext-"
+            std.text.push(mut tag, hex_encode_32(bundle.blake3.raw))
+            worker_cas_store_bytes(cache, tag, bundle.bytes.view_of(), manifest.clone())?
+            ss.staged_exts.push(WorkerStagedExt {
+                req_id: req_id, offer: offer, id: bundle.id.clone(), version: bundle.version.clone(),
+                target: bundle.target.clone(), blake3: bundle.blake3, len: bundle.bytes.len(), dir: dir.clone(),
+                manifest_descriptor: desc.clone(), bundle_blake3: bundle.blake3, bundle_descriptor: desc.clone(),
+            })
+            worker_send_cache_report(mut link, cache, offer)?
+            let ready = WorkerMsg {
+                tag: 50u8, req_id: req_id, s1: bundle.id.clone(), s2: bundle.version.clone(), s3: bundle.target.clone(),
+                h1: bundle.blake3, n1: bundle.bytes.len(), bytes: desc, ..WorkerMsg.empty()
+            }
+            worker_link_send_msg(mut link, ready)?
+        }
         .Some(())
     } catch {
         FarmError { message, .. } => {
@@ -3240,37 +3329,84 @@ pub fn worker_handle_ext_fetch(mut link: WorkerLink, mut w: WorkerState, cache: 
     }
     let _ = res
 }
-
 pub fn worker_first_bundle(r: ExtbResolved) -> Option<ExtbBundle> {
     for i in 0..r.per_target.len() {
         if r.per_target[i].len() > 0u64 {
-            return .Some(r.per_target[i][0].clone())
+            return .Some(r.per_target[i][0u64].clone())
         }
     }
     .None
 }
 
+pub fn worker_ext_archive_size_error(manifest_len: u64, quota: Option<u64>,
+    free: u64, runtime: u64, cas_budget: u64) -> bool {
+    if manifest_len == 0u64 { return true }
+    if cas_budget > 0u64 && manifest_len > cas_budget { return true }
+    let cap = worker_capacity(manifest_len, quota, free, runtime.saturating_add(worker_HEADROOM), cas_budget)
+    cap is .Some(_)
+}
+
+pub fn worker_ext_stage_verify(expected: ExtbExpectedDigest, claim_blake: Hash32,
+    manifest_sha: Hash32, actual_sha: [u8; 32], actual_b3: [u8; 32]) -> Option<str> {
+    if !expected.has_sha256 && !expected.has_blake3 {
+        return .Some("extension staging requires a trusted caller-supplied integrity pin")
+    }
+    if !ct_eq_32(actual_sha, manifest_sha.raw) {
+        return .Some("extension archive sha256 digest mismatch")
+    }
+    if expected.has_sha256 && !ct_eq_32(actual_sha, expected.sha256) {
+        return .Some("extension archive sha256 does not match caller pin")
+    }
+    if expected.has_blake3 && !ct_eq_32(actual_b3, expected.blake3) {
+        return .Some("extension archive blake3 does not match caller pin")
+    }
+    if !ct_eq_32(actual_b3, claim_blake.raw) {
+        return .Some("extension archive blake3 does not match descriptor")
+    }
+    .None
+}
+
 pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, msg: WorkerMsg, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost } fails { FarmError } {
-    let m0 = WorkerMsg.empty()
     let req_id = msg.req_id
     let offer = msg.offer
     let id = msg.s1.clone()
+    let version = msg.s2.clone()
+    let target = msg.s3.clone()
+    let suffix = msg.s4.clone()
     let blake = msg.h1
+    let expected = ExtbExpectedDigest {
+        has_sha256: msg.has_sha256,
+        sha256: msg.h2.raw,
+        has_blake3: msg.has_blake3,
+        blake3: msg.h3.raw,
+    }
     let len = msg.n1
     let run = msg.run
     let descriptor = msg.bytes
     let cache_root0 = worker_cache_root(cache)
-    let cached0 = extb_find_cached(cache_root0.clone(), id.clone(), blake)?
-    if cached0 is .Some(dir0) {
-        ss.staged_exts.push(WorkerStagedExt { req_id: req_id, offer: offer, id: id.clone(), version: "", target: "", blake3: blake, len: len, dir: dir0.clone(), manifest_descriptor: descriptor.clone() })
-        let staged = WorkerMsg { tag: 52u8, req_id: req_id, h1: blake, n1: 0u64, ..WorkerMsg.empty() }
-        worker_link_send_msg(mut link, staged)?
-        return
-    }
     let res: Option<()> = try {
+        if !expected.has_sha256 && !expected.has_blake3 {
+            fail farm_err(.Invalid, "extension staging requires a trusted caller-supplied integrity pin")
+        }
+        if !extb_valid_archive_suffix(suffix.clone()) {
+            fail farm_err(.Invalid, "extension staging has invalid archive suffix '${suffix}'")
+        }
         let manifest = man_manifest_decode(descriptor.clone())?
-        if manifest.len != len { fail farm_err(.Invalid, "extension '${id}' manifest length mismatch") }
-        let buf = Vec.filled(manifest.len, 0u8)
+        if manifest.len == 0u64 || manifest.len != len {
+            fail farm_err(.Invalid, "extension '${id}' manifest length mismatch")
+        }
+        let stats = cas_stats(cache)?
+        let freep = worker_disk_free(w.spool)?
+        if worker_ext_archive_size_error(manifest.len, w.quota, freep.0, w.runtime_bytes, stats.budget_bytes) {
+            fail farm_err(.DiskFull, "worker cannot fit extension '${id}' archive ${manifest.len} bytes within its CAS budget and free disk space")
+        }
+        let temp = extb_unique_temp_file(cache_root0.clone(), suffix.clone())?
+        defer { worker_fs_remove(temp.clone()) }
+        let fd = worker_fd_open_create(temp.clone())?
+        let fd_closed = false
+        defer { if !fd_closed { worker_fd_close(fd) } }
+        let sha_h = std.crypto.Sha256.new()
+        let b3_h = std.hash.Blake3.new()
         let cursor: u64 = 0u64
         let peer_bytes: u64 = 0u64
         for ci in 0..manifest.chunks.len() {
@@ -3279,20 +3415,14 @@ pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: 
             worker_accept_poll(w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone())
             let ch = manifest.chunks[ci].clone()
             let cc = worker_cas_chunk(ch.clone())
-            let have: bool = false
             let bytes = Vec.new<u8>()
             if cas_has(cache, ch.blake3)? {
                 let maybe = try { cas_get(cache, ch.blake3)? } catch { _ => Vec.new<u8>() }
                 if maybe.len() > 0u64 && man_chunk_check(ch, maybe.view_of()) {
-                    have = true
                     bytes = maybe
                 }
             }
-            if have {
-                for k in 0..ch.len.to_u64() {
-                    buf[cursor + k] = bytes[k]
-                }
-            } else {
+            if bytes.len() == 0u64 {
                 let taken = ss.swarm
                 ss.swarm = .None
                 let fetched: Option<Vec<u8>> = match move taken {
@@ -3300,33 +3430,60 @@ pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: 
                         let got = worker_swarm_fetch(mut hub, cache, ch.clone(), stop)
                         ss.swarm = .Some(hub)
                         got
-                    }
+                    },
                     .None => .None,
                 }
                 if fetched is .None {
                     fail farm_err(.NotFound, "extension '${id}': SeedFailure (no P2P seed session installed)")
                 }
                 let .Some(fbytes) = fetched else { fail farm_err(.Other, "missing extension chunk") }
-                cas_put(cache, cc, fbytes.view_of())?
-                for k in 0..ch.len.to_u64() {
-                    buf[cursor + k] = fbytes[k]
+                if !man_chunk_check(ch, fbytes.view_of()) {
+                    fail farm_err(.Corrupt, "extension '${id}' chunk failed manifest validation")
                 }
+                cas_put(cache, cc, fbytes.view_of())?
+                bytes = fbytes
                 peer_bytes = peer_bytes + ch.len.to_u64()
             }
-            cursor = cursor + ch.len.to_u64()
+            let chunk_len = ch.len.to_u64()
+            if bytes.len() != chunk_len {
+                fail farm_err(.Corrupt, "extension '${id}' chunk length mismatch")
+            }
+            worker_fd_pwrite(fd, bytes.view_of(), cursor)?
+            sha_h.update(bytes[0u64..chunk_len])
+            b3_h.update(bytes[0u64..chunk_len])
+            cursor = cursor + chunk_len
         }
-        if blake3_bytes(buf.view_of()) != blake.raw {
-            fail farm_err(.Corrupt, "extension '${id}' bundle BLAKE3 mismatch")
+        if cursor != manifest.len {
+            fail farm_err(.Invalid, "extension '${id}' assembled length mismatch")
         }
-        let tag = "ext-"
-        std.text.push(mut tag, hex_encode_32(blake.raw))
-        worker_cas_store_bytes(cache, tag, buf.view_of(), manifest.clone())?
-        let parsed = extb_bundle_parse(buf.view_of())?
-        if parsed.id != id || parsed.blake3 != blake {
-            fail farm_err(.Corrupt, "extension '${parsed.id}' bundle identity mismatch")
+        let actual_sha = sha_h.finish()
+        let actual_b3 = b3_h.finish()
+        let verr = worker_ext_stage_verify(expected, blake, manifest.sha256, actual_sha, actual_b3)
+        if verr is .Some(msg) {
+            fail farm_err(.Corrupt, "extension '${id}': ${msg}")
         }
-        let dir = extb_cache_unpack(cache_root0, id.clone(), blake, parsed.bytes.view_of())?
-        ss.staged_exts.push(WorkerStagedExt { req_id: req_id, offer: offer, id: parsed.id.clone(), version: parsed.version.clone(), target: parsed.target.clone(), blake3: blake, len: len, dir: dir.clone(), manifest_descriptor: descriptor.clone() })
+        worker_fd_fsync(fd)?
+        worker_fd_close(fd)
+        fd_closed = true
+        let caps = extb_caps_host(Vec.new<str>(), .None)?
+        let bundle = extb_install_archive_file(id.clone(), version.clone(), target.clone(), temp.clone(), caps.target.trim().clone(), caps.has_blood, cache_root0.clone())?
+        let dir = extb_cache_unpack(cache_root0.clone(), bundle.id.clone(), bundle.blake3, bundle.bytes.view_of())?
+        let dummy = Recipe { product: .Sequence, device: w.device, width: 64u32, height: 64u32, percentage: 100u32, samples: 1u32 }
+        let bundle_manifest = man_manifest_from_output_bytes(bundle.bytes.view_of(), dummy)?
+        let bundle_desc = man_manifest_encode(bundle_manifest.clone(), man_manifest_version(bundle_manifest.clone()))?
+        let bundle_tag = "ext-bun-"
+        std.text.push(mut bundle_tag, hex_encode_32(bundle.blake3.raw))
+        worker_cas_store_bytes(cache, bundle_tag, bundle.bytes.view_of(), bundle_manifest.clone())?
+        let pin_tag = "ext-raw-"
+        std.text.push(mut pin_tag, hex_encode_32(blake.raw))
+        for ci in 0..manifest.chunks.len() {
+            cas_pin(cache, pin_tag.clone(), manifest.chunks[ci].blake3)?
+        }
+        ss.staged_exts.push(WorkerStagedExt {
+            req_id: req_id, offer: offer, id: bundle.id.clone(), version: bundle.version.clone(),
+            target: bundle.target.clone(), blake3: blake, len: len, dir: dir.clone(),
+            manifest_descriptor: descriptor.clone(), bundle_blake3: bundle.blake3, bundle_descriptor: bundle_desc.clone(),
+        })
         w.peer_bytes = w.peer_bytes.saturating_add(peer_bytes)
         let staged = WorkerMsg { tag: 52u8, req_id: req_id, h1: blake, n1: peer_bytes, ..WorkerMsg.empty() }
         worker_link_send_msg(mut link, staged)?
@@ -3340,9 +3497,7 @@ pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: 
     }
     let _ = res
     let _ = run
-}
-
-pub fn worker_reason_from_message(msg: str) -> u8 {
+}pub fn worker_reason_from_message(msg: str) -> u8 {
     // Structured launcher errors start with "Reason.label: ...". Match the
     // prefix first so Cycles stderr tails cannot reclassify the failure.
     if std.text.starts_with(msg, "local_priority") { return Reason.code(.LocalPriority) }
@@ -4450,10 +4605,13 @@ pub fn worker_take_grant(mut ss: WorkerSession, run: Id16) -> Option<Vec<u8>> {
 }
 
 priv fn worker_ext_bundle_from_staged(cache: view std.sync.Shared<std.sync.Mutex<CasState>>, ex: WorkerStagedExt) -> Option<ExtbBundle> needs { FarmOs, std.sys.Fs } fails { FarmError } {
-    let manifest_opt: Option<ManManifest> = try { Option.Some(man_manifest_decode(ex.manifest_descriptor.clone())?) } catch { FarmError { .. } => Option.None }
+    let use_bundle = ex.bundle_descriptor.len() > 0u64
+    let desc = if use_bundle { ex.bundle_descriptor.clone() } else { ex.manifest_descriptor.clone() }
+    let expected_blake = if use_bundle { ex.bundle_blake3 } else { ex.blake3 }
+    let manifest_opt: Option<ManManifest> = try { Option.Some(man_manifest_decode(desc)?) } catch { FarmError { .. } => Option.None }
     if manifest_opt is .None { return .None }
     let manifest = match manifest_opt { .Some(m) => m, .None => return .None }
-    let buf = Vec.filled(manifest.len, 0u8)
+    let buf = Vec.new<u8>()
     let cursor: u64 = 0u64
     for ci in 0..manifest.chunks.len() {
         let ch = manifest.chunks[ci].clone()
@@ -4462,12 +4620,12 @@ priv fn worker_ext_bundle_from_staged(cache: view std.sync.Shared<std.sync.Mutex
         if !cas_has(cache, ch.blake3)? { return .None }
         let got = cas_get(cache, ch.blake3)?
         if got.len() != n { return .None }
-        for k in 0..n { buf[cursor + k] = got[k] }
+        buf.push_bytes(got)
         cursor = cursor + n
     }
-    if cursor != manifest.len { return .None }
+    if cursor != manifest.len || buf.len() != manifest.len { return .None }
     let b = extb_bundle_parse(buf.view_of())?
-    if b.id != ex.id || b.blake3 != ex.blake3 { return .None }
+    if b.id != ex.id || !ct_eq_32(b.blake3.raw, expected_blake.raw) { return .None }
     .Some(b)
 }
 

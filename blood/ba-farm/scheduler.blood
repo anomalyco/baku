@@ -7,6 +7,9 @@ namespace ba_farm
 // decision is a pure function of state plus the caller's millisecond clock.
 
 pub const sched_MAX_ATTEMPTS: u8 = 3u8
+pub const sched_RENEW_OK: u8 = 0u8
+pub const sched_RENEW_BENIGN: u8 = 1u8
+pub const sched_RENEW_STALE: u8 = 2u8
 pub const sched_TARGET_SLICE_S: f64 = 20.0
 pub const sched_MAX_SLICE: u32 = 64u32
 
@@ -923,6 +926,38 @@ pub fn sched_dropped(s: SchedState, ordinal: u32) -> bool {
 }
 
 // ---- rebalance / hedge helpers ----
+
+pub fn sched_attempt_has_benign(s: SchedState, attempt: Id16) -> bool {
+    let i: u64 = 0u64
+    while i < s.benign_superseded.len() {
+        if id16_eq(s.benign_superseded[i].0, attempt) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn sched_renew_status(mut s: SchedState, owner: Owner, attempt: Id16,
+    ordinal: Option<u32>, now_ms: u64, progress: bool) -> u8 {
+    if s.cancelled { return sched_RENEW_STALE }
+    let ok = if progress {
+        let noted = sched_note_progress(mut s, owner, attempt, now_ms)
+        if noted { true } else { sched_renew(mut s, owner, attempt, now_ms) }
+    } else {
+        sched_renew(mut s, owner, attempt, now_ms)
+    }
+    if ok { return sched_RENEW_OK }
+    match ordinal {
+        .Some(ord) => if sched_is_benign_superseded(s, attempt, ord) {
+            return sched_RENEW_BENIGN
+        },
+        .None => if sched_attempt_has_benign(s, attempt) {
+            return sched_RENEW_BENIGN
+        },
+    }
+    sched_RENEW_STALE
+}
 
 pub fn sched_is_benign_superseded(s: SchedState, attempt: Id16, ordinal: u32) -> bool {
     let i: u64 = 0u64
