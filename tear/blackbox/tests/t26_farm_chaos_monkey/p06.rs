@@ -2825,37 +2825,11 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
         .expect("spawn B2 render");
     let started2 = Instant::now();
     let timeout2 = Duration::from_secs(150);
-    let mut observed_status2: Option<Value> = None;
-    let mut observed_job2: Option<Value> = None;
     let status2 = wait_until_some(
         timeout2,
         Duration::from_millis(50),
         &format!("{prop}: B2 render exit"),
         || {
-            if let Ok(st) = cluster2.home.status()
-                && let Some(rows) = st.pointer("/farm/workers").and_then(Value::as_array)
-                && cluster2
-                    .worker_ids
-                    .iter()
-                    .all(|wid| rows.iter().any(|r| r["id"].as_str() == Some(wid)))
-            {
-                if let Some(job) = st
-                    .pointer("/farm/jobs")
-                    .and_then(Value::as_array)
-                    .and_then(|jobs| {
-                        jobs.iter()
-                            .find(|j| {
-                                j["session"] == json!("film")
-                                    && j["total"].as_u64() == Some(frames2.len() as u64)
-                                    && j["stage"] == json!("complete")
-                            })
-                            .cloned()
-                    })
-                {
-                    observed_job2 = Some(job);
-                }
-                observed_status2 = Some(st);
-            }
             if started2.elapsed() > timeout2 {
                 return None;
             }
@@ -2880,29 +2854,22 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
     assert_eq_frames(&result2, frames2.len(), prop, "B2 render");
     verify_frame_dir(&out_dir2, &frames2, width, height, prop);
     verify_oracle_parity(&out_dir2, oracle.path(), &frames2, width, height, prop);
-    let _ = observed_status2;
-    let status2_final = wait_until_some(
+    let (status2_final, job2) = wait_until_some(
         Duration::from_secs(15),
         Duration::from_millis(50),
         &format!("{prop}: B2 post-exit complete job and idle workers"),
         || {
             let st = cluster2.home.status().ok()?;
-            if let Some(job) = st
-                .pointer("/farm/jobs")
-                .and_then(Value::as_array)
-                .and_then(|jobs| {
-                    jobs.iter()
-                        .find(|j| {
-                            j["session"] == json!("film")
-                                && j["total"].as_u64() == Some(frames2.len() as u64)
-                                && j["stage"] == json!("complete")
-                        })
-                        .cloned()
-                })
-            {
-                observed_job2 = Some(job);
-            }
-            observed_job2.as_ref()?;
+            let job = st
+                .pointer("/farm/jobs")?
+                .as_array()?
+                .iter()
+                .find(|j| {
+                    j["session"] == json!("film")
+                        && j["total"].as_u64() == Some(frames2.len() as u64)
+                        && j["stage"] == json!("complete")
+                })?
+                .clone();
             let rows = st.pointer("/farm/workers")?.as_array()?;
             let all_idle = cluster2.worker_ids.iter().all(|wid| {
                 rows.iter().any(|r| {
@@ -2911,19 +2878,13 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
                         && r["leased"].as_array().is_some_and(Vec::is_empty)
                 })
             });
-            all_idle.then_some(st)
+            all_idle.then_some((st, job))
         },
     )
     .unwrap_or_else(|e| {
         panic!(
             "{prop}: {e:#}; last_status={:?}\n{}",
             cluster2.home.status().ok(),
-            cluster2.home.dump_logs()
-        )
-    });
-    let job2 = observed_job2.unwrap_or_else(|| {
-        panic!(
-            "{prop}: never observed complete B2 job row\n{}",
             cluster2.home.dump_logs()
         )
     });

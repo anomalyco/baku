@@ -3780,7 +3780,6 @@ priv fn home_pull_next_lease(h: view std.sync.Shared<std.sync.Mutex<BrokerState>
                         if reb_opt is .Some(reb) {
                             st.peers[pi].state = .Rendering
                             st.peers[pi].reason = ""
-                            st.peers[pi].last_seen_ms = now_ms
                             broker_bump(mut st)
                             out = .Some((reb.lease.attempt, reb.lease.units))
                         }
@@ -3793,7 +3792,6 @@ priv fn home_pull_next_lease(h: view std.sync.Shared<std.sync.Mutex<BrokerState>
                     .Some(lease) => {
                         st.peers[pi].state = .Rendering
                         st.peers[pi].reason = ""
-                        st.peers[pi].last_seen_ms = now_ms
                         broker_bump(mut st)
                         out = .Some((lease.attempt, lease.units))
                     },
@@ -3819,7 +3817,9 @@ priv fn home_note_peer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, pee
         while i < st.peers.len() {
             if hash32_eq(st.peers[i].id, peer) && hash32_eq(st.peers[i].owner.peer, owner.peer) && st.peers[i].owner.epoch == owner.epoch {
                 st.peers[i].state = state
-                st.peers[i].last_seen_ms = now_ms
+                if state == .Warming {
+                    st.peers[i].last_seen_ms = now_ms
+                }
                 st.peers[i].reason = reason.clone()
                 if state == .Idle || state == .Warming || state == .Staging || state == .Rendering {
                     st.peers[i].reason = ""
@@ -4158,6 +4158,7 @@ priv fn home_accept_result_image(h: view std.sync.Shared<std.sync.Mutex<BrokerSt
     home_upload_renew(h, run_id, owner, attempt, ordinal)?
     let seq_t = home_send_receive(stream, mut ww, attempt, ordinal, home_KIND_TABLE, home_single_index(0u32))?
     let table = home_recv_table_leaf(conn, epoch, run_id, offer, attempt, ordinal, receipt.chunk_table_root, framed)?
+    home_mark_peer_alive(h, owner, home_now_ms())
     home_upload_renew(h, run_id, owner, attempt, ordinal)?
     home_send_data_ack(stream, mut ww, home_credit_id(seq_t, 0u32, true), receipt.chunk_table_root)?
     let manifest = man_manifest_decode(table)?
@@ -4183,6 +4184,7 @@ priv fn home_accept_result_image(h: view std.sync.Shared<std.sync.Mutex<BrokerSt
         home_upload_renew(h, run_id, owner, attempt, ordinal)?
         let seq_c = home_send_receive(stream, mut ww, attempt, ordinal, home_KIND_OUTPUT, home_single_index(idx))?
         let data = home_recv_bulk_leaf(conn, epoch, run_id, offer, true, attempt, true, ordinal, home_KIND_OUTPUT, idx, csha, cb3, clen, framed)?
+        home_mark_peer_alive(h, owner, home_now_ms())
         home_upload_renew(h, run_id, owner, attempt, ordinal)?
         home_send_data_ack(stream, mut ww, home_credit_id(seq_c, idx, true), csha)?
         let mc = ManChunk { hash: chash, len: clen, sha256: csha, blake3: cb3 }
@@ -4507,7 +4509,6 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
     }
     let _ = home_renew_owner_attempt(h, plan.run, owner, plan.attempt, .Some(unit.ordinal), home_now_ms(), true)?
     let image = home_accept_result_image(h, conn, stream, mut ww, mut rw, epoch, plan.run, owner, plan.offer, plan.attempt, unit.ordinal, rc, plan.recipe, framed)?
-    home_mark_peer_alive(h, owner, home_now_ms())
     broker_run_progress_report(h, plan.run, 0u64, 0u64, 0u64, 0u64, 0u64, image.len(), 0u64, 0u64)
     let commit = home_commit_result(h, plan.run, owner, plan.attempt, unit.ordinal, unit.frame, image, home_now_ms())?
     if commit.superseded {
@@ -4793,12 +4794,11 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
     let more_leases = true
     while more_leases {
         home_swarm_push(h, stream, mut ww, mut swarm_push, peer, metered, .Some(plan.run))?
-        let lease_ok = h.with_mutex { mut st =>
+        let lease_ok = h.with_mutex { st =>
             let ok = false
             let pi: u64 = 0u64
             while pi < st.peers.len() {
                 if hash32_eq(st.peers[pi].id, peer) && hash32_eq(st.peers[pi].owner.peer, owner.peer) && st.peers[pi].owner.epoch == owner.epoch {
-                    st.peers[pi].last_seen_ms = home_now_ms()
                     ok = true
                     break
                 }
@@ -4826,10 +4826,11 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
         }
         plan.units = owned_units
         home_send_lease(stream, mut ww, plan.run, plan.offer, plan.attempt, plan.units)?
-        let started_deadline = home_now_ms() + 15000u64
-        let started_rx = home_now_ms()
-        let next_beat = started_rx + HEARTBEAT_MS
-        let next_renew = started_rx + HEARTBEAT_MS
+        let lease_sent_ms = home_now_ms()
+        let started_deadline = lease_sent_ms + 15000u64
+        let started_rx = broker_peer_last_seen(h, peer) ?? 0u64
+        let next_beat = lease_sent_ms + HEARTBEAT_MS
+        let next_renew = lease_sent_ms + HEARTBEAT_MS
         let ping_nonce = 1u64
         let started = false
         while !started {
@@ -4853,7 +4854,7 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
                 ping_nonce = ping_nonce + 1u64
                 next_beat = now + HEARTBEAT_MS
             }
-            if now.saturating_sub(started_rx) > home_LIVENESS_MS {
+            if started_rx == 0u64 || now.saturating_sub(started_rx) > home_LIVENESS_MS {
                 fail home_ferr(.Timeout, "worker heartbeat missed before start")
             }
             if now >= next_renew {
@@ -5450,8 +5451,10 @@ priv fn home_drive_remote_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             let table_root = done.3
             let seq_t = home_send_receive(stream, mut ww, done_offer, 0u32, home_KIND_TABLE, home_single_index(0u32))?
             let table = home_recv_table_leaf(conn, epoch, op.id, op.offer, done_offer, 0u32, table_root, framed)?
+            let rx_t = home_now_ms()
+            broker_peer_touch_seen(h, peer, rx_t)
             home_send_data_ack(stream, mut ww, home_credit_id(seq_t, 0u32, true), table_root)?
-            let _ = broker_remote_run_touch(h, op.id, home_now_ms())
+            let _ = broker_remote_run_touch(h, op.id, rx_t)
             let rm = man_manifest_decode(table)?
             if rm.ocio is .Some(_) || rm.len != done_len || !hash32_eq(rm.sha256, done_sha) {
                 fail home_ferr(.Protocol, "wrong remote result table")
@@ -5472,8 +5475,10 @@ priv fn home_drive_remote_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState
                 let ch = rm.chunks[i]
                 let seq_c = home_send_receive(stream, mut ww, done_offer, 0u32, home_KIND_OUTPUT, home_single_index(idx))?
                 let data = home_recv_bulk_leaf(conn, epoch, op.id, op.offer, true, done_offer, true, 0u32, home_KIND_OUTPUT, idx, ch.sha256, ch.blake3, ch.len, framed)?
+                let rx_c = home_now_ms()
+                broker_peer_touch_seen(h, peer, rx_c)
                 home_send_data_ack(stream, mut ww, home_credit_id(seq_c, idx, true), ch.sha256)?
-                let _ = broker_remote_run_touch(h, op.id, home_now_ms())
+                let _ = broker_remote_run_touch(h, op.id, rx_c)
                 if !man_chunk_check(ch, data.view_of()) {
                     fail home_ferr(.Corrupt, "remote result chunk failed its manifest check")
                 }
@@ -5625,8 +5630,10 @@ priv fn home_drive_pull_scene(h: view std.sync.Shared<std.sync.Mutex<BrokerState
             let idx = batch[bi]
             let ch = manifest.chunks[idx.to_u64()]
             let data = home_recv_bulk_leaf(conn, epoch, op.id, op.offer, true, op.offer, true, 0u32, home_KIND_OUTPUT, idx, ch.sha256, ch.blake3, ch.len, framed)?
+            let rx_c = home_now_ms()
+            broker_peer_touch_seen(h, peer, rx_c)
             home_send_data_ack(stream, mut ww, home_credit_id(seq_c, idx, true), ch.sha256)?
-            let _ = broker_remote_run_touch(h, op.id, home_now_ms())
+            let _ = broker_remote_run_touch(h, op.id, rx_c)
             if !man_chunk_check(ch, data.view_of()) {
                 fail home_ferr(.Corrupt, "pinned scene chunk failed its manifest check")
             }
