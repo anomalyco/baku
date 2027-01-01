@@ -891,3 +891,461 @@ priv fn read_ext_spec(mut c: ba_commands.jv.BinCursor, bytes: [u8]) -> Result<ba
     }
     .Ok(ba_farm.ExtSpec { required: required, sources: sources, bake_actors: bake_actors })
 }
+// ---------------------------------------------------------------------------
+// Farm extension options and scene-required extension provenance
+// ---------------------------------------------------------------------------
+
+pub fn parse_ext_source_flag(spec: str) -> Result<ba_farm.ExtSource, ba_protocol.CommandError> {
+    let pair = ba_commands.jv.split_once(spec.clone(), "=")
+    let .Some(p) = pair else {
+        return .Err(ba_commands.jv.err_val_hint("invalid --ext-source '${spec}': expected <ID>=<PATH|URL> (or <ID>@<TARGET>=<PATH|URL>)", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>."))
+    }
+    let source = std.text.trim(p.1.clone())
+    if source.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint("invalid --ext-source '${spec}': source path or URL must not be empty", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>."))
+    }
+    let at = ba_commands.jv.split_once(p.0.clone(), "@")
+    let id = match at.clone() {
+        .Some(ap) => std.text.trim(ap.0.clone()),
+        .None => std.text.trim(p.0.clone()),
+    }
+    let target: Option<str> = match at {
+        .Some(ap) => {
+            let t = std.text.trim(ap.1.clone())
+            if t.len() == 0u64 {
+                return .Err(ba_commands.jv.err_val_hint("invalid --ext-source '${spec}': target after '@' must not be empty", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>."))
+            }
+            .Some(t)
+        },
+        .None => .None,
+    }
+    if id.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint("invalid --ext-source '${spec}': extension ID must not be empty", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>."))
+    }
+    .Ok(ba_farm.ExtSource { id: id, source: source, target: target })
+}
+
+pub fn parse_ext_options(params: std.json.Value) -> Result<(Vec<ba_farm.ExtSource>, bool), ba_protocol.CommandError> {
+    let bake_actors: bool = ba_commands.jv.bool_or(params.clone(), "bake_actors", false)
+    let require_explicit: bool = match ba_commands.jv.bool_at(params.clone(), "require_extensions") {
+        .Some(v) => v,
+        .None => false,
+    }
+    if bake_actors && require_explicit {
+        return .Err(ba_commands.jv.err_val_hint("--require-extensions and --bake-actors are mutually exclusive", "Omit --bake-actors to run live native extensions on workers, or omit --require-extensions to bake actor geometry."))
+    }
+    let sources = Vec.new<ba_farm.ExtSource>()
+    match ba_commands.jv.get(params.clone(), "ext_sources") {
+        .Some(v) => {
+            if !(v is .Null) {
+                if !(v is .List { items: _ }) {
+                    return .Err(ba_commands.jv.err_val_hint("ext_sources entries must be strings of the form <ID>=<PATH|URL>", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>."))
+                }
+                let arr: Vec<std.json.Value> = ba_commands.jv.items(v)
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    let item = arr[i].clone()
+                    match item {
+                        .Str { value } => {
+                            let parsed = parse_ext_source_flag(value.clone())
+                            match parsed {
+                                .Ok(src) => sources.push(src),
+                                .Err(e) => return .Err(e),
+                            }
+                        },
+                        _ => return .Err(ba_commands.jv.err_val_hint("ext_sources entries must be strings of the form <ID>=<PATH|URL>", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>.")),
+                    }
+                    i = i + 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    .Ok((sources, bake_actors))
+}
+
+priv fn ext_str_list_contains(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn ext_starts_with_eval(eval_id: str, ext_id: str) -> bool {
+    if ext_id.len() == 0u64 || eval_id.len() <= ext_id.len() {
+        return false
+    }
+    if !std.text.starts_with(eval_id.clone(), ext_id.clone()) { return false }
+    eval_id.byte(ext_id.len()) == '.'
+}
+
+priv fn ext_derive_id(eval_id: str) -> str {
+    if std.text.ends_with(eval_id.clone(), ".eval") {
+        return eval_id[0u64..(eval_id.len() - 5u64)].clone()
+    }
+    match ba_commands.jv.rsplit_once(eval_id.clone(), ".") {
+        .Some(p) => {
+            let before = std.text.trim(p.0.clone())
+            if before.len() > 0u64 && !std.text.ends_with(before.clone(), ".eval") { before } else { eval_id }
+        },
+        .None => eval_id,
+    }
+}
+
+pub fn decode_scene_extensions(bytes: [u8]) -> Vec<ba_farm.ExtProvenance> {
+    let out = Vec.new<ba_farm.ExtProvenance>()
+    let magic: [u8; 8] = [66u8, 65u8, 69u8, 88u8, 84u8, 77u8, 48u8, 49u8]
+    let c = ba_commands.jv.BinCursor.new()
+    let mres: Result<(), str> = c.expect_magic(bytes, magic)
+    match mres { .Ok(_) => {}, .Err(_) => return out }
+    let vres: Result<u32, str> = c.read_u32_le(bytes)
+    let version = match vres { .Ok(v) => v, .Err(_) => return out }
+    if version != 1u32 { return out }
+    let cres: Result<u32, str> = c.read_u32_le(bytes)
+    let count = match cres { .Ok(v) => v.to_u64(), .Err(_) => return out }
+    let ci: u64 = 0u64
+    while ci < count {
+        let id = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+        let ver = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+        let ec_res: Result<u32, str> = c.read_u32_le(bytes)
+        let ec = match ec_res { .Ok(v) => v.to_u64(), .Err(_) => return out }
+        let eval_ids = Vec.new<str>()
+        let ei: u64 = 0u64
+        while ei < ec {
+            match c.lp_str(bytes) {
+                .Ok(s) => eval_ids.push(s),
+                .Err(_) => return out,
+            }
+            ei = ei + 1u64
+        }
+        let source = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+        let repository = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+        let commit = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+        let flag_res: Result<u8, str> = c.read_u8(bytes)
+        let flag = match flag_res { .Ok(v) => v, .Err(_) => return out }
+        let blake3: Option<ba_farm.Hash32> = if flag == 1u8 {
+            let ares: Result<[u8; 32], str> = c.arr32(bytes)
+            match ares {
+                .Ok(raw) => .Some(ba_farm.Hash32 { raw: raw }),
+                .Err(_) => return out,
+            }
+        } else if flag == 0u8 { .None } else { return out }
+        let rc_res: Result<u32, str> = c.read_u32_le(bytes)
+        let rc = match rc_res { .Ok(v) => v.to_u64(), .Err(_) => return out }
+        let releases = Vec.new<ba_farm.ExtRelease>()
+        let ri: u64 = 0u64
+        while ri < rc {
+            let k = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+            let u = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+            if k != "abi_version" {
+                releases.push(ba_farm.ExtRelease { target: k, url: u })
+            }
+            ri = ri + 1u64
+        }
+        out.push(ba_farm.ExtProvenance {
+            id: id,
+            version: ver,
+            eval_ids: eval_ids,
+            source: source,
+            repository: repository,
+            commit: commit,
+            blake3: blake3,
+            releases: releases,
+        })
+        ci = ci + 1u64
+    }
+    out
+}
+
+pub fn scene_extension_provenance(e: ba_commands.dom.NativeEngine) -> Vec<ba_farm.ExtProvenance> {
+    let out = Vec.new<ba_farm.ExtProvenance>()
+    let di: u64 = 0u64
+    while di < e.doc.scenes.len() {
+        let sc = e.doc.scenes[di]
+        let b1: Option<Vec<u8>> = sc.idprop_bytes.get_cloned("ba_extensions".clone())
+        let b2: Option<Vec<u8>> = sc.idprop_bytes.get_cloned("baku_extensions".clone())
+        match b1 {
+            .Some(b) => {
+                let list = decode_scene_extensions(b.view_of())
+                let li: u64 = 0u64
+                while li < list.len() { out.push(list[li].clone()); li = li + 1u64 }
+            },
+            .None => {},
+        }
+        match b2 {
+            .Some(b) => {
+                let list = decode_scene_extensions(b.view_of())
+                let li: u64 = 0u64
+                while li < list.len() { out.push(list[li].clone()); li = li + 1u64 }
+            },
+            .None => {},
+        }
+        di = di + 1u64
+    }
+    out
+}
+
+pub fn scene_actor_eval_ids(e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let out = Vec.new<str>()
+    let oi: u64 = 0u64
+    while oi < e.doc.objects.len() {
+        let obj = e.doc.objects[oi]
+        match obj.idprop_bytes.get_cloned("ba_actor".clone()) {
+            .Some(bytes) => {
+                let c = ba_commands.jv.BinCursor.new()
+                let mres: Result<u32, str> = c.read_u32_le(bytes.view_of())
+                let magic = match mres { .Ok(v) => v, .Err(_) => { oi = oi + 1u64; continue } }
+                if magic != 0x54434142u32 { oi = oi + 1u64; continue }
+                let vres: Result<u32, str> = c.read_u32_le(bytes.view_of())
+                match vres { .Ok(_) => {}, .Err(_) => { oi = oi + 1u64; continue } }
+                let ares: Result<u64, str> = c.read_u64_le(bytes.view_of())
+                match ares { .Ok(_) => {}, .Err(_) => { oi = oi + 1u64; continue } }
+                match c.lp_str(bytes.view_of()) {
+                    .Ok(eval_id) => {
+                        if eval_id.len() > 0u64 && !ext_str_list_contains(out.view_of(), eval_id.clone()) {
+                            out.push(eval_id)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            },
+            .None => {},
+        }
+        oi = oi + 1u64
+    }
+    out
+}
+
+pub fn build_ext_requirements(
+    e: ba_commands.dom.NativeEngine,
+    bake_actors: bool,
+    manifests: Vec<ba_commands.svc.types.ExtManifest>,
+) -> Vec<ba_farm.ExtRequirement> {
+    let out = Vec.new<ba_farm.ExtRequirement>()
+    if bake_actors { return out }
+    let stored = scene_extension_provenance(e)
+    let eval_ids = scene_actor_eval_ids(e)
+    let req_ids = Vec.new<str>()
+    let req_evals = Vec.new<Vec<str>>()
+    let req_provs = Vec.new<Option<ba_farm.ExtProvenance>>()
+    let ei: u64 = 0u64
+    while ei < eval_ids.len() {
+        let eval_id = eval_ids[ei]
+        let ext_id_mut = ext_derive_id(eval_id.clone())
+        let prov_mut: Option<ba_farm.ExtProvenance> = .None
+        let si: u64 = 0u64
+        while si < stored.len() {
+            let p = stored[si].clone()
+            if ext_str_list_contains(p.eval_ids.view_of(), eval_id.clone()) || p.id == eval_id || ext_starts_with_eval(eval_id.clone(), p.id.clone()) {
+                ext_id_mut = p.id.clone()
+                prov_mut = .Some(p)
+                break
+            }
+            si = si + 1u64
+        }
+        let mi: u64 = 0u64
+        while mi < manifests.len() {
+            let m = manifests[mi].clone()
+            if ext_id_mut == eval_id || m.id == eval_id || ext_starts_with_eval(eval_id.clone(), m.id.clone()) || (prov_mut is .None && ext_starts_with_eval(eval_id.clone(), m.id.clone())) {
+                if ext_id_mut == eval_id || m.id == eval_id || ext_starts_with_eval(eval_id.clone(), m.id.clone()) {
+                    ext_id_mut = m.id.clone()
+                    if prov_mut is .None {
+                        let ev = Vec.new<str>()
+                        ev.push(eval_id.clone())
+                        prov_mut = .Some(ba_farm.ExtProvenance {
+                            id: m.id.clone(),
+                            version: m.version.clone(),
+                            eval_ids: ev,
+                            source: "".clone(),
+                            repository: "".clone(),
+                            commit: "".clone(),
+                            blake3: .None,
+                            releases: Vec.new<ba_farm.ExtRelease>(),
+                        })
+                    }
+                    break
+                }
+            }
+            mi = mi + 1u64
+        }
+        let found = false
+        let ri: u64 = 0u64
+        while ri < req_ids.len() {
+            if req_ids[ri] == ext_id_mut {
+                let evs = req_evals[ri].clone()
+                if !ext_str_list_contains(evs.view_of(), eval_id.clone()) { evs.push(eval_id.clone()) }
+                req_evals[ri] = evs
+                if req_provs[ri] is .None && prov_mut is .Some(_) { req_provs[ri] = prov_mut.clone() }
+                found = true
+                break
+            }
+            ri = ri + 1u64
+        }
+        if !found {
+            req_ids.push(ext_id_mut.clone())
+            let evs = Vec.new<str>()
+            evs.push(eval_id.clone())
+            req_evals.push(evs)
+            req_provs.push(prov_mut.clone())
+        }
+        ei = ei + 1u64
+    }
+    let k: u64 = 0u64
+    while k < req_ids.len() {
+        out.push(ba_farm.ExtRequirement {
+            id: req_ids[k].clone(),
+            eval_ids: req_evals[k].clone(),
+            provenance: req_provs[k].clone(),
+        })
+        k = k + 1u64
+    }
+    out
+}
+
+pub fn augment_ext_sources(
+    required: Vec<ba_farm.ExtRequirement>,
+    explicit: Vec<ba_farm.ExtSource>,
+    manifests: Vec<ba_commands.svc.types.ExtManifest>,
+) -> Vec<ba_farm.ExtSource> needs { std.sys.Fs } {
+    let out = Vec.new<ba_farm.ExtSource>()
+    let i: u64 = 0u64
+    while i < explicit.len() {
+        out.push(explicit[i].clone())
+        i = i + 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < required.len() {
+        let req = required[ri].clone()
+        let has = false
+        let oi: u64 = 0u64
+        while oi < out.len() {
+            if out[oi].id == req.id && out[oi].target is .None { has = true; break }
+            oi = oi + 1u64
+        }
+        if !has {
+            let mi: u64 = 0u64
+            while mi < manifests.len() {
+                let m = manifests[mi].clone()
+                if m.id == req.id || ext_starts_with_eval(req.id.clone(), m.id.clone()) {
+                    let dir = m.dir.clone()
+                    if dir.len() > 0u64 {
+                        let abs = match ba_commands.path.absolutize(dir.clone()) { .Ok(p) => p, .Err(_) => dir }
+                        out.push(ba_farm.ExtSource { id: m.id.clone(), source: abs, target: .None })
+                        break
+                    }
+                }
+                mi = mi + 1u64
+            }
+        }
+        ri = ri + 1u64
+    }
+    out
+}
+
+priv fn farm_rna_str(e: ba_commands.dom.NativeEngine, path: str) -> Option<str> {
+    match e.rna_get_value(path.clone()) {
+        .Ok(v) => {
+            let boxed: std.json.Value = ba_commands.jv.obj()
+            ba_commands.jv.set(mut boxed, "v", v)
+            match ba_commands.jv.text_opt(boxed, "v") {
+                .Ok(opt) => opt,
+                .Err(_) => .None,
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn resolve_farm_device(
+    e: ba_commands.dom.NativeEngine,
+    state: ba_commands.state.SessionState,
+    config: ba_protocol.BaConfig,
+    requested: str,
+    engine_name: str,
+) -> Result<ba_farm.Device, ba_protocol.CommandError> needs { ba_commands.svc.core.CoreSvc, ba_commands.svc.host.RenderExecSvc } {
+    let req = ba_commands.jv.upper(requested.clone())
+    if req == "CPU" { return .Ok(ba_farm.Device.Cpu) }
+    let lazy = ba_commands.render_executor.enabled() || (config.gpu != ba_protocol.GpuMode.Off && match state.gpu_renderer_state.clone() {
+        .Some(rsv) => ba_commands.jv.bool_or(rsv, "enabled", false),
+        .None => false,
+    })
+    let scene_dev = match farm_rna_str(e, "scene.cycles.device") { .Some(s) => ba_commands.jv.upper(s), .None => "CPU".clone() }
+    let wants_gpu = if req == "GPU" || req == "OPTIX" || req == "METAL" {
+        true
+    } else if req == "AUTO" {
+        engine_name == "CYCLES" && scene_dev == "GPU"
+    } else {
+        engine_name == "CYCLES" && scene_dev == "GPU"
+    }
+    if !wants_gpu { return .Ok(ba_farm.Device.Cpu) }
+    let gpu_ready = e.gpu_on || lazy
+    if !gpu_ready {
+        return .Err(ba_commands.jv.err_state_hint("device ${req} needs the GPU, but this daemon was started without GPU init (gpu = false)", "This session runs GPU-free (session.info gpu.reason says why) and never takes VRAM. Restart it with the GPU when the card is free: BAKU_GPU=1 ba --session <name> daemon restart (ba-daemon --gpu when launching the daemon directly). GPU-free sessions can still render with Cycles on the CPU (engine CYCLES)."))
+    }
+    let active_res = Vec.new<str>()
+    let ca = ba_commands.jv.upper(e.cycles_device_active.clone())
+    if ca.len() > 0u64 && ca != "CPU" && ca != "AUTO" && ca != "NONE" { active_res.push(ca) }
+    match state.gpu_renderer_state.clone() {
+        .Some(rsv) => {
+            if ba_commands.jv.bool_or(rsv.clone(), "enabled", false) {
+                let cd = match ba_commands.jv.str_at(rsv.clone(), "cycles_device") { .Some(s) => ba_commands.jv.upper(s), .None => "".clone() }
+                if cd.len() > 0u64 && cd != "CPU" && cd != "AUTO" && cd != "NONE" { active_res.push(cd) }
+                let dv = match ba_commands.jv.str_at(rsv.clone(), "device") { .Some(s) => ba_commands.jv.upper(s), .None => "".clone() }
+                if dv.len() > 0u64 && dv != "CPU" && dv != "AUTO" && dv != "NONE" { active_res.push(dv) }
+                let bk = match ba_commands.jv.str_at(rsv, "backend") { .Some(s) => ba_commands.jv.upper(s), .None => "".clone() }
+                if bk.len() > 0u64 && bk != "LAZY" && bk != "NONE" && bk != "CPU" { active_res.push(bk) }
+            }
+        },
+        .None => {},
+    }
+    let mut_active: Option<ba_farm.Device> = .None
+    let ai: u64 = 0u64
+    while ai < active_res.len() {
+        match device_from_backend(active_res[ai].clone()) {
+            .Some(d) => {
+                if d != ba_farm.Device.Cpu { mut_active = .Some(d); break }
+            },
+            .None => {},
+        }
+        ai = ai + 1u64
+    }
+    if mut_active is .None && (e.gpu_on || lazy) {
+        if std.os.macos() {
+            mut_active = .Some(ba_farm.Device.Metal)
+        } else {
+            let devs: Vec<str> = ba_commands.svc.core.CoreSvc.probe_cycles_devices(true)
+            let order = Vec.new<str>()
+            order.push("OPTIX".clone())
+            order.push("CUDA".clone())
+            order.push("HIP".clone())
+            order.push("ONEAPI".clone())
+            order.push("METAL".clone())
+            let oi: u64 = 0u64
+            while oi < order.len() && mut_active is .None {
+                let di: u64 = 0u64
+                while di < devs.len() {
+                    if ba_commands.jv.eq_ci(devs[di].clone(), order[oi].clone()) {
+                        mut_active = device_from_backend(order[oi].clone())
+                        break
+                    }
+                    di = di + 1u64
+                }
+                oi = oi + 1u64
+            }
+        }
+    }
+    if req == "GPU" {
+        match mut_active {
+            .Some(d) => return .Ok(d),
+            .None => return .Err(ba_commands.jv.err_state_hint("device GPU: the active renderer has no usable Cycles GPU", "Use a session with an active Cycles GPU backend before renting cloud workers.")),
+        }
+    }
+    if req == "METAL" { return .Ok(ba_farm.Device.Metal) }
+    if req == "OPTIX" { return .Ok(ba_farm.Device.Optix) }
+    match mut_active {
+        .Some(d) => .Ok(d),
+        .None => .Ok(ba_farm.Device.Cpu),
+    }
+}

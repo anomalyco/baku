@@ -117,8 +117,9 @@ pub fn dispatch(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std
     if !handles(cmd) {
         return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.UnknownCommand, "'${cmd}' is not a native bake or physics command"))
     }
-    if command_needs_gpu(cmd) && gpu_allowed(ctx) {
-        let slot = match ba_commands.handlers.gpu.solver_slot(mut ctx.state, ctx.config, ctx.engine.gpu_enabled()) {
+    let physics_gpu = physics_gpu_enabled(ctx)
+    if command_needs_gpu(cmd) && physics_gpu {
+        let slot = match ba_commands.handlers.gpu.solver_slot(mut ctx.state, ctx.config, physics_gpu) {
             .Ok(s) => s,
             .Err(error) => return .Err(error)
         }
@@ -140,11 +141,28 @@ priv fn command_needs_gpu(cmd: str) -> bool {
     }
 }
 
-priv fn gpu_allowed(ctx: ba_commands.state.CommandContext) -> bool {
+/// True when physics may use the GPU: not disabled by config, and the engine or a lazy
+/// GPU renderer state has it enabled.
+pub fn physics_gpu_enabled(ctx: ba_commands.state.CommandContext) -> bool {
     match ctx.config.gpu {
         .Off => false,
-        _ => ctx.engine.gpu_enabled()
+        _ => {
+            if ctx.engine.gpu_enabled() {
+                return true
+            }
+            match ctx.state.gpu_renderer_state {
+                .Some(rs) => match ba_commands.jv.bool_at(rs, "enabled") {
+                    .Some(b) => b,
+                    .None => false
+                },
+                .None => false
+            }
+        }
     }
+}
+
+priv fn gpu_allowed(ctx: ba_commands.state.CommandContext) -> bool {
+    physics_gpu_enabled(ctx)
 }
 
 priv fn call_handler(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {

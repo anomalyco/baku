@@ -560,6 +560,7 @@ pub fn handle_reset(mut ctx: ba_commands.state.CommandContext, params: std.json.
     ctx.state.digest_cache = ba_commands.state.DigestCache.new()
     ctx.state.replica_sync = .None
     ctx.state.blood_scene = .None
+    ctx.state.sim_cache_root_override = .None
     ctx.state.loaded_source = .None
     ctx.state.access = ba_commands.state.SceneAccess.default_access()
     ctx.state.clear_remote_scene()
@@ -758,6 +759,11 @@ pub fn handle_open(mut ctx: ba_commands.state.CommandContext, params: std.json.V
             ctx.state.metal_tile_cap = .None
             ctx.state.replica_sync = .None
             ctx.state.blood_scene = .None
+            match blend_cache_root_for(file.clone()) {
+                .Some(root) => ctx.state.sim_cache_root_override = .Some(root),
+                .None => ctx.state.sim_cache_root_override = .None
+            }
+            hydrate_sim_sources(mut ctx)
             ctx.state.clear_remote_scene()
             ctx.set_dirty_override(.Some(false))
             .Ok(result)
@@ -794,9 +800,16 @@ priv fn parent_dir_of(p: str) -> Option<str> {
 priv fn encode_scene_bytes(engine: ba_commands.dom.NativeEngine, compress: bool, keep_unused: bool) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     if engine.has_raw_blend() && engine.raw_blend_unmodified() {
         let raw = engine.exact_save()
-        if compress && !ba_commands.dom.is_zstd_bytes(raw.view_of()) {
+        let is_zstd = ba_commands.dom.is_zstd_bytes(raw.view_of())
+        if compress && !is_zstd {
             let compressed = ba_commands.svc.core.BlendSvc.compress_zstd(raw.view_of())
             return .Ok(compressed)
+        }
+        if !compress && is_zstd {
+            match ba_commands.svc.core.BlendSvc.decompress_zstd(raw.view_of()) {
+                .Ok(plain) => return .Ok(plain),
+                .Err(msg) => return .Err(ba_commands.jv.err_blender(msg)),
+            }
         }
         return .Ok(raw)
     }
@@ -914,85 +927,336 @@ priv fn copy_dir_recursive(src: str, dst: str) -> Result<(), ba_protocol.Command
     .Ok(())
 }
 
-priv fn sync_auto_cache(mut ctx: ba_commands.state.CommandContext, dest: str, copy: bool) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
-    let src_opt = ctx.state.auto_sim_cache_dir.clone()
-    let src = match src_opt {
+priv fn blend_cache_root_for(file: str) -> Option<str> {
+    if file.len() == 0u64 {
+        return .None
+    }
+    let parent = ba_commands.path.parent_or_empty(file)
+    let stem = match ba_commands.path.file_stem(file) {
         .Some(s) => s,
-        .None => return .Ok(())
+        .None => return .None
     }
-    if src.len() == 0u64 {
-        return .Ok(())
+    if stem.len() == 0u64 {
+        return .None
     }
-    let parent = match ba_commands.path.parent(dest) {
-        .Some(p) => p,
-        .None => "."
-    }
-    let stem = match ba_commands.path.file_stem(dest) {
-        .Some(s) => s,
-        .None => "scene"
-    }
-    let cache_name = "blendcache_${stem}"
-    let root = ba_commands.path.join(parent, cache_name)
-    let base_name = match ba_commands.path.file_name(src) {
-        .Some(n) => n,
-        .None => ""
-    }
-    let dest_dir = if base_name == "snow" { ba_commands.path.join(root, "snow") } else { root }
-    if ba_commands.path.normalize(src) == ba_commands.path.normalize(dest_dir) {
-        return .Ok(())
-    }
-    if ba_commands.path.is_dir(src) {
-        copy_dir_recursive(src, dest_dir)?
-        if !copy {
-            ba_commands.path.remove_tree_quiet(src)
-            ctx.state.auto_sim_cache_dir = .Some(dest_dir.clone())
-            let bs_opt = ctx.state.blood_scene.clone()
-            match bs_opt {
-                .Some(bs) => {
-                    for i in 0..bs.overlay.snow.len() {
-                        if bs.overlay.snow[i].cache_dir == src {
-                            bs.overlay.snow[i].cache_dir = dest_dir.clone()
-                        }
+    let base = if parent.len() == 0u64 { "blendcache_${stem}".clone() } else { ba_commands.path.join(parent, "blendcache_${stem}") }
+    .Some(ba_commands.path.join(base, "snow"))
+}
+
+pub fn hydrate_sim_sources(mut ctx: ba_commands.state.CommandContext) {
+    ctx.state.blood_scene = .None
+    match read_persisted_sim_sources(ctx) {
+        .Some(bytes) => {
+            match ba_commands.state.EngineOverlay.decode_basimsrc(bytes.view_of()) {
+                .Ok(ov) => {
+                    if ov.has_snow() || ov.has_liquids() {
+                        ctx.state.blood_scene = .Some(ba_commands.state.BloodSceneState {
+                            overlay: ov,
+                            last_hash: "",
+                        })
                     }
-                    for i in 0..bs.overlay.liquids.len() {
-                        if bs.overlay.liquids[i].cache_dir == src {
-                            bs.overlay.liquids[i].cache_dir = dest_dir.clone()
-                        }
-                    }
-                    ctx.state.blood_scene = .Some(bs)
-                }
-                .None => ()
+                },
+                .Err(_) => ()
             }
+        },
+        .None => ()
+    }
+}
+
+priv fn push_sim_root(mut roots: Vec<str>, r: str) {
+    if r.len() == 0u64 {
+        return
+    }
+    let norm = ba_commands.path.normalize(r)
+    for i in 0..roots.len() {
+        if roots[i] == norm {
+            return
+        }
+    }
+    roots.push(norm)
+}
+
+priv fn sim_cache_roots(ctx: ba_commands.state.CommandContext) -> Vec<str> needs { std.sys.Env } {
+    let roots = Vec.new<str>()
+    match ctx.state.auto_sim_cache_dir.clone() {
+        .Some(d) => {
+            push_sim_root(mut roots, d.clone())
+            push_sim_root(mut roots, ba_commands.path.join(d, "snow"))
+        },
+        .None => ()
+    }
+    match ctx.state.sim_cache_root_override.clone() {
+        .Some(d) => push_sim_root(mut roots, d),
+        .None => ()
+    }
+    let home_opt: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(h) => if !h.is_empty() { .Some(h.clone()) } else { .None },
+        .None => .None
+    }
+    let home: Option<str> = match home_opt {
+        .Some(h) => .Some(h),
+        .None => match std.sys.Env.var("USERPROFILE") {
+            .Some(u) => if !u.is_empty() { .Some(u.clone()) } else { .None },
+            .None => .None
+        }
+    }
+    match home {
+        .Some(h) => {
+            let cache_root = ba_commands.path.join(ba_commands.path.join(h, ".cache"), "baku-sim")
+            push_sim_root(mut roots, ba_commands.path.join(cache_root, "snow"))
+        },
+        .None => ()
+    }
+    let tmp = ba_protocol.temp_dir()
+    if !tmp.is_empty() {
+        let tr = ba_commands.path.join(ba_commands.path.join(tmp, "baku-sim"), "snow")
+        push_sim_root(mut roots, tr)
+    }
+    roots
+}
+
+priv fn relocate_cache_path(old_dir: str, roots: Vec<str>, dest_root: str) -> Option<str> {
+    if old_dir.len() == 0u64 {
+        return .None
+    }
+    let old_norm = ba_commands.path.normalize(old_dir)
+    let best_root: Option<str> = .None
+    let best_suffix: Option<str> = .None
+    let best_len: u64 = 0u64
+    for i in 0..roots.len() {
+        let root = roots[i].clone()
+        match ba_commands.path.strip_prefix_path(old_norm.clone(), root.clone()) {
+            .Some(rel) => {
+                if root.len() >= best_len {
+                    best_len = root.len()
+                    best_root = .Some(root)
+                    best_suffix = .Some(rel)
+                }
+            },
+            .None => ()
+        }
+    }
+    match best_root {
+        .Some(_) => {
+            let rel: str = match best_suffix {
+                .Some(r) => r,
+                .None => "".clone()
+            }
+            if rel.len() == 0u64 {
+                return .Some(ba_commands.path.normalize(dest_root))
+            }
+            .Some(ba_commands.path.normalize(ba_commands.path.join(dest_root, rel)))
+        },
+        .None => .None
+    }
+}
+
+priv fn relocate_cache_dir(old_dir: str, new_dir: str, copy: bool) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let old_norm = ba_commands.path.normalize(old_dir)
+    let new_norm = ba_commands.path.normalize(new_dir)
+    if old_norm == new_norm {
+        return Result.Ok(())
+    }
+    if ba_commands.path.is_dir(old_dir) {
+        copy_dir_recursive(old_dir, new_dir)?
+        if !copy {
+            ba_commands.path.remove_tree_quiet(old_dir)
         }
     }
     .Ok(())
 }
 
-priv fn persist_sim_sources_for_save(mut ctx: ba_commands.state.CommandContext, dest: str, copy: bool) -> Result<bool, ba_protocol.CommandError> needs { std.sys.Fs } {
-    let bs_opt = ctx.state.blood_scene.clone()
-    let bs = match bs_opt {
-        .Some(b) => b,
-        .None => return .Ok(false)
+priv fn sync_auto_cache(mut ctx: ba_commands.state.CommandContext, dest: str, copy: bool) -> Result<bool, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let parent = match ba_commands.path.parent(dest) {
+        .Some(p) => p,
+        .None => ".".clone()
     }
-    if !(bs.overlay.has_snow() || bs.overlay.has_liquids()) {
+    let stem = match ba_commands.path.file_stem(dest) {
+        .Some(s) => s,
+        .None => "scene".clone()
+    }
+    let cache_base = if parent == "." {
+        "blendcache_${stem}".clone()
+    } else {
+        ba_commands.path.join(parent, "blendcache_${stem}")
+    }
+    let dest_root = ba_commands.path.normalize(ba_commands.path.join(cache_base, "snow"))
+    let roots = sim_cache_roots(ctx)
+
+    let existing_bytes = read_persisted_sim_sources(ctx)
+    let existing_doc: Option<ba_commands.state.BasimsrcDoc> = .None
+    let legacy_overlay: Option<ba_commands.state.EngineOverlay> = .None
+    match existing_bytes {
+        .Some(bytes) => {
+            match ba_commands.state.BasimsrcDoc.decode_real(bytes.view_of()) {
+                .Ok(d) => existing_doc = .Some(d),
+                .Err(_) => match ba_commands.state.EngineOverlay.decode_basimsrc(bytes.view_of()) {
+                    .Ok(o) => legacy_overlay = .Some(o),
+                    .Err(_) => ()
+                }
+            }
+        },
+        .None => ()
+    }
+
+    match existing_doc.clone() {
+        .Some(d) => {
+            let nd = d.clone()
+            for i in 0..nd.snow.len() {
+                let old = nd.snow[i].cache_dir.clone()
+                match relocate_cache_path(old.clone(), roots.clone(), dest_root.clone()) {
+                    .Some(newd) => {
+                        if ba_commands.path.normalize(old.clone()) != ba_commands.path.normalize(newd.clone()) {
+                            relocate_cache_dir(old, newd.clone(), copy)?
+                            nd.snow[i].cache_dir = newd
+                        }
+                    },
+                    .None => ()
+                }
+            }
+            for i in 0..nd.liquids.len() {
+                let old = nd.liquids[i].cache_dir.clone()
+                match relocate_cache_path(old.clone(), roots.clone(), dest_root.clone()) {
+                    .Some(newd) => {
+                        if ba_commands.path.normalize(old.clone()) != ba_commands.path.normalize(newd.clone()) {
+                            relocate_cache_dir(old, newd.clone(), copy)?
+                            nd.liquids[i].cache_dir = newd
+                        }
+                    },
+                    .None => ()
+                }
+            }
+            existing_doc = .Some(nd)
+        },
+        .None => ()
+    }
+
+    let overlay_opt: Option<ba_commands.state.EngineOverlay> = .None
+    match ctx.state.blood_scene.clone() {
+        .Some(bs) => overlay_opt = .Some(bs.overlay.clone()),
+        .None => match legacy_overlay {
+            .Some(o) => overlay_opt = .Some(o),
+            .None => ()
+        }
+    }
+    match overlay_opt.clone() {
+        .Some(ov) => {
+            let no = ov.clone()
+            for i in 0..no.snow.len() {
+                let old = no.snow[i].cache_dir.clone()
+                match relocate_cache_path(old.clone(), roots.clone(), dest_root.clone()) {
+                    .Some(newd) => {
+                        if ba_commands.path.normalize(old.clone()) != ba_commands.path.normalize(newd.clone()) {
+                            relocate_cache_dir(old, newd.clone(), copy)?
+                            no.snow[i].cache_dir = newd
+                        }
+                    },
+                    .None => ()
+                }
+            }
+            for i in 0..no.liquids.len() {
+                let old = no.liquids[i].cache_dir.clone()
+                match relocate_cache_path(old.clone(), roots.clone(), dest_root.clone()) {
+                    .Some(newd) => {
+                        if ba_commands.path.normalize(old.clone()) != ba_commands.path.normalize(newd.clone()) {
+                            relocate_cache_dir(old, newd.clone(), copy)?
+                            no.liquids[i].cache_dir = newd
+                        }
+                    },
+                    .None => ()
+                }
+            }
+            overlay_opt = .Some(no)
+        },
+        .None => ()
+    }
+
+    let final_doc: Option<ba_commands.state.BasimsrcDoc> = .None
+    match overlay_opt.clone() {
+        .Some(ov) => {
+            if ov.has_snow() || ov.has_liquids() {
+                final_doc = .Some(ba_commands.state.BasimsrcDoc.from_overlay(ov.clone(), existing_doc.clone()))
+            }
+        },
+        .None => ()
+    }
+    if final_doc is .None {
+        match existing_doc.clone() {
+            .Some(d) => {
+                if d.snow.len() > 0u64 || d.liquids.len() > 0u64 {
+                    final_doc = .Some(d)
+                }
+            },
+            .None => ()
+        }
+    }
+
+    let persisted = match final_doc {
+        .Some(d) => {
+            let encoded = match ba_commands.state.BasimsrcDoc.encode_real(d) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(ba_commands.jv.err_state("could not encode simulation sources: ${e}"))
+            }
+            if encoded.len() == 0u64 {
+                false
+            } else {
+                let scene = match ctx.engine.active_scene() {
+                    .Ok(h) => h,
+                    .Err(e) => return .Err(ba_commands.handlers.session.map_shim_err(e))
+                }
+                match ctx.engine.idprop_set_bytes(scene, ba_commands.state.SIM_SOURCES_PROP, encoded.view_of()) {
+                    .Ok(_) => true,
+                    .Err(e) => return .Err(ba_commands.handlers.session.map_shim_err(e)),
+                }
+            }
+        },
+        .None => false
+    }
+
+    if !copy {
+        match overlay_opt {
+            .Some(ov) => {
+                match ctx.state.blood_scene.clone() {
+                    .Some(bs) => {
+                        let nb = bs
+                        nb.overlay = ov
+                        ctx.state.blood_scene = .Some(nb)
+                    },
+                    .None => {
+                        if ov.has_snow() || ov.has_liquids() {
+                            ctx.state.blood_scene = .Some(ba_commands.state.BloodSceneState {
+                                overlay: ov,
+                                last_hash: "",
+                            })
+                        }
+                    }
+                }
+            },
+            .None => ()
+        }
+        if persisted {
+            ctx.state.auto_sim_cache_dir = .Some(dest_root.clone())
+            ctx.state.sim_cache_root_override = .Some(dest_root)
+            ctx.state.keep_auto_sim_cache = true
+        }
+    }
+    .Ok(persisted)
+}
+
+priv fn persist_sim_sources_for_save(mut ctx: ba_commands.state.CommandContext, dest: str, copy: bool) -> Result<bool, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let overlay_has = match ctx.state.blood_scene.clone() {
+        .Some(bs) => bs.overlay.has_snow() || bs.overlay.has_liquids(),
+        .None => false
+    }
+    let existing = read_persisted_sim_sources(ctx)
+    let engine_has = match existing {
+        .Some(b) => b.len() > 0u64,
+        .None => false
+    }
+    if !overlay_has && !engine_has {
         return .Ok(false)
     }
-    sync_auto_cache(mut ctx, dest, copy)?
-    let bs2_opt = ctx.state.blood_scene.clone()
-    let bs2 = match bs2_opt {
-        .Some(b) => b,
-        .None => return .Ok(false)
-    }
-    let bytes = ba_commands.state.EngineOverlay.encode_basimsrc(bs2.overlay)
-    let scene = match ctx.engine.active_scene() {
-        .Ok(h) => h,
-        .Err(e) => return .Err(ba_commands.handlers.session.map_shim_err(e))
-    }
-    match ctx.engine.idprop_set_bytes(scene, ba_commands.state.SIM_SOURCES_PROP, bytes.view_of()) {
-        .Ok(_) => (),
-        .Err(e) => return .Err(ba_commands.handlers.session.map_shim_err(e))
-    }
-    .Ok(true)
+    sync_auto_cache(mut ctx, dest, copy)
 }
 
 pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
@@ -1139,7 +1403,13 @@ pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.V
     jput(mut result, "dest", ba_commands.jv.str_v(dest))
     jput(mut result, "copy", ba_commands.jv.bool_v(copy))
     jput(mut result, "compressed", ba_commands.jv.bool_v(compress))
-    let problems = ba_commands.core.session.unused.reopen_loss_problems(ctx.engine.doc)
+    let problems = if keep_unused {
+        ba_commands.core.session.unused.reopen_loss_problems(ctx.engine.doc)
+    } else {
+        let stripped = ctx.engine.doc.clone()
+        let _removed = ba_commands.core.session.unused.strip_unused(mut stripped)
+        ba_commands.core.session.unused.reopen_loss_problems(stripped)
+    }
     if problems.len() > 0u64 {
         let pv = str_vec_json(problems)
         jput(mut result, "problems", pv)

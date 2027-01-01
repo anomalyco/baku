@@ -434,6 +434,7 @@ priv fn apply_listing_filters(mut result: std.json.Value, assets_only: bool, typ
         let val = ba_commands.jv.get_or_null(dbs_old, k)
         let items = ba_commands.jv.items(val)
         let arr = ba_commands.jv.arr()
+        let kept_n: u64 = 0u64
         for item in items {
             match item {
                 .Str { value: nm } => {
@@ -446,12 +447,15 @@ priv fn apply_listing_filters(mut result: std.json.Value, assets_only: bool, typ
                         let sv = ba_commands.jv.str_v(nm)
                         ba_commands.jv.push(mut arr, move sv)
                         total = total + 1u64
+                        kept_n = kept_n + 1u64
                     }
                 }
                 _ => {}
             }
         }
-        set_value(mut dbs, k, move arr)
+        if !assets_only || kept_n > 0u64 {
+            set_value(mut dbs, k, move arr)
+        }
     }
     set_value(mut result, "datablocks", move dbs)
     let assets_val = ba_commands.jv.list_v(move assets)
@@ -654,6 +658,85 @@ priv fn relative_stored_path(ctx: ba_commands.state.CommandContext, path: str) -
     }
 }
 
+priv fn lib_find_missing_nested(
+    files: ba_commands.assets.files.FileAccess,
+    path: str,
+    depth: u64,
+    mut seen: Vec<str>,
+) -> bool needs { std.sys.Fs, ba_commands.svc.core.BlendSvc } {
+    if depth > 8u64 || ba_commands.jv.contains_str(seen.view_of(), path.clone()) {
+        return false
+    }
+    seen.push(path.clone())
+    let nested_paths = inspect_library_paths(path.clone())
+    for lib_path in nested_paths {
+        let linked: str = ba_commands.svc.core.BlendSvc.resolve_library_path(lib_path, path.clone())
+        if linked.is_empty() {
+            continue
+        }
+        let allowed: str = match files.source(linked.clone()) {
+            .Ok(p) => p,
+            .Err(_) => return true,
+        }
+        match ba_commands.path.stat_follow(allowed) {
+            .Ok(st) => {
+                match st.kind {
+                    .File => {
+                        if lib_find_missing_nested(files, linked, depth + 1u64, mut seen) {
+                            return true
+                        }
+                    },
+                    _ => return true,
+                }
+            },
+            .Err(_) => return true,
+        }
+    }
+    false
+}
+
+priv fn lib_add_entry(mut ctx: ba_commands.state.CommandContext, filepath: str, display: str) {
+    let n = ctx.engine.doc.libraries.len()
+    let i = 0u64
+    while i < n {
+        if ctx.engine.doc.libraries[i].filepath == filepath || ctx.engine.doc.libraries[i].name == display {
+            return
+        }
+        i = i + 1u64
+    }
+    match ctx.engine.create(ba_commands.dom.Kind.Library, display.clone()) {
+        .Ok(h) => {
+            let idx = ctx.engine.doc.libraries.len() - 1u64
+            if idx < ctx.engine.doc.libraries.len() && ctx.engine.doc.libraries[idx].id == h.id {
+                ctx.engine.doc.libraries[idx].name = display.clone()
+                ctx.engine.doc.libraries[idx].filepath = filepath.clone()
+            }
+        },
+        .Err(_) => {}
+    }
+}
+
+priv fn lib_preserve_unresolved(mut ctx: ba_commands.state.CommandContext, files: ba_commands.assets.files.FileAccess, path: str, relative: bool) needs { std.sys.Fs, ba_commands.svc.core.BlendSvc } {
+    let disp = match ba_commands.path.file_stem(path.clone()) {
+        .Some(s) => s,
+        .None => path.clone(),
+    }
+    let top = if relative { relative_stored_path(ctx, path.clone()) } else { path.clone() }
+    lib_add_entry(mut ctx, top.clone(), disp.clone())
+    let nested_paths = inspect_library_paths(path.clone())
+    for lib_path in nested_paths {
+        let linked: str = ba_commands.svc.core.BlendSvc.resolve_library_path(lib_path, path.clone())
+        if linked.is_empty() {
+            continue
+        }
+        let ndisp = match ba_commands.path.file_stem(linked.clone()) {
+            .Some(s) => s,
+            .None => linked.clone(),
+        }
+        lib_add_entry(mut ctx, linked, ndisp)
+    }
+}
+
 pub fn handle_load(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv, ba_commands.svc.media.AssetCodecSvc } {
     let started: u64 = std.sys.Clock.now()
     let path: str = library_path(ctx, params)?
@@ -739,6 +822,22 @@ pub fn handle_load(mut ctx: ba_commands.state.CommandContext, params: std.json.V
         set_value(mut dbs_payload, plural, move arr_v)
     }
     set_value(mut load_payload, "datablocks", move dbs_payload)
+    if link {
+        let seen = Vec.new<str>()
+        if lib_find_missing_nested(files, path.clone(), 0u64, mut seen) {
+            lib_preserve_unresolved(mut ctx, files, path.clone(), relative)
+            let res = ba_commands.jv.obj()
+            set_str(mut res, "path", path.clone())
+            set_value(mut res, "datablocks", ba_commands.jv.obj())
+            set_value(mut res, "loaded", ba_commands.jv.arr())
+            set_value(mut res, "loaded_count", ba_commands.jv.u64_v(0u64))
+            set_value(mut res, "missing", ba_commands.jv.arr())
+            set_value(mut res, "not_in_scene", ba_commands.jv.arr())
+            let ms: f64 = elapsed_ms_since(started)
+            set_f64(mut res, "elapsed_ms", ms)
+            return .Ok(res)
+        }
+    }
     let load_raw: str = if ba_commands.svc.core.BlendSvc.has_live_sdna() {
         let req = load_payload.clone()
         set_str(mut req, "document_path", ctx.engine.file_path())

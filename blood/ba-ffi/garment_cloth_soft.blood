@@ -2953,6 +2953,575 @@ priv fn garment_cloth_soft_scene_garments_inner(mut st: SceneState, args: garmen
     idx.to_u32()
 }
 
+// ---- Lazy .bcloth cache: shot sidecar serialization ----
+
+priv fn gs_put_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn gs_put_u32_vec(mut b: std.bytes.Bytes, v: [u32]) {
+    b.push_u32_le(v.len().to_u32())
+    for i in 0u64..v.len() { b.push_u32_le(v[i]) }
+}
+
+priv fn gs_put_f32_vec(mut b: std.bytes.Bytes, v: [f32]) {
+    b.push_u32_le(v.len().to_u32())
+    for i in 0u64..v.len() { gs_put_f32(mut b, v[i]) }
+}
+
+priv fn gs_put_points(mut b: std.bytes.Bytes, pts: [[f32; 3]]) {
+    b.push_u32_le(pts.len().to_u32())
+    for i in 0u64..pts.len() {
+        gs_put_f32(mut b, pts[i][0u64])
+        gs_put_f32(mut b, pts[i][1u64])
+        gs_put_f32(mut b, pts[i][2u64])
+    }
+}
+
+priv fn gs_put_triangles(mut b: std.bytes.Bytes, tris: [[u32; 3]]) {
+    b.push_u32_le(tris.len().to_u32())
+    for i in 0u64..tris.len() {
+        b.push_u32_le(tris[i][0u64])
+        b.push_u32_le(tris[i][1u64])
+        b.push_u32_le(tris[i][2u64])
+    }
+}
+
+priv fn gs_put_tracks(mut b: std.bytes.Bytes, tracks: [ba_cloth_gpu.garment.cache.Track]) {
+    b.push_u32_le(tracks.len().to_u32())
+    for ti in 0u64..tracks.len() {
+        let tr = tracks[ti]
+        let n = ba_cloth_gpu.garment.cache.Track.frames(tr.clone())
+        b.push_u32_le(n.to_u32())
+        for f in 0u64..n {
+            let fu = f.to_u32()
+            let m = match ba_cloth_gpu.garment.cache.Track.matrix(tr.clone(), fu) {
+                .Some(v) => v,
+                .None => [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            }
+            for k in 0u64..16u64 { gs_put_f32(mut b, m[k]) }
+            let pts = ba_cloth_gpu.garment.cache.Track.world(tr.clone(), fu)
+            gs_put_points(mut b, pts.view_of())
+        }
+    }
+}
+
+priv fn gs_put_material(mut b: std.bytes.Bytes, m: ba_cloth_gpu.garment.Material) fails { FfiError } {
+    bin_push_lp_str(mut b, m.name.clone())?
+    gs_put_f32(mut b, m.kg_m2)
+    gs_put_f32(mut b, m.stretch[0u64])
+    gs_put_f32(mut b, m.stretch[1u64])
+    gs_put_f32(mut b, m.shear)
+    gs_put_f32(mut b, m.poisson)
+    gs_put_f32(mut b, m.max_stretch[0u64])
+    gs_put_f32(mut b, m.max_stretch[1u64])
+    for i in 0u64..3u64 { gs_put_f32(mut b, m.bend[i]) }
+    gs_put_f32(mut b, m.bend_hardening)
+    gs_put_f32(mut b, m.crease_angle)
+    gs_put_f32(mut b, m.crease_rate)
+    gs_put_f32(mut b, m.damping[0u64])
+    gs_put_f32(mut b, m.damping[1u64])
+    gs_put_f32(mut b, m.thickness)
+    gs_put_f32(mut b, m.friction[0u64])
+    gs_put_f32(mut b, m.friction[1u64])
+    gs_put_f32(mut b, m.body_friction[0u64])
+    gs_put_f32(mut b, m.body_friction[1u64])
+    gs_put_f32(mut b, m.drag)
+    gs_put_f32(mut b, m.skin_drag)
+    gs_put_f32(mut b, m.lift)
+}
+
+pub fn garment_shot_encode(shot: ba_cloth_gpu.garment.cache.Shot) -> Vec<u8> fails { FfiError } {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("GSHOT01")
+    let c = shot.config
+    gs_put_f32(mut b, c.fps)
+    for i in 0u64..3u64 { gs_put_f32(mut b, c.gravity[i]) }
+    gs_put_f32(mut b, c.air_density)
+    gs_put_f32(mut b, c.wind.velocity[0u64])
+    gs_put_f32(mut b, c.wind.velocity[1u64])
+    gs_put_f32(mut b, c.wind.velocity[2u64])
+    gs_put_f32(mut b, c.wind.gust)
+    gs_put_f32(mut b, c.wind.turbulence)
+    gs_put_f32(mut b, c.wind.eddy)
+    b.push_u32_le(c.wind.seed)
+    match c.substeps {
+        .Some(v) => {
+            b.push_byte(1u8)
+            b.push_u32_le(v)
+        },
+        .None => { b.push_byte(0u8) },
+    }
+    gs_put_f32(mut b, c.damping)
+    b.push_byte(if c.self_collision { 1u8 } else { 0u8 })
+    b.push_u32_le(c.ties.len().to_u32())
+    for ti in 0u64..c.ties.len() {
+        let t = c.ties[ti]
+        b.push_u32_le(t.garment_a)
+        b.push_u32_le(t.vertex_a)
+        b.push_u32_le(t.garment_b)
+        b.push_u32_le(t.vertex_b[0u64])
+        b.push_u32_le(t.vertex_b[1u64])
+        gs_put_f32(mut b, t.t)
+        gs_put_f32(mut b, t.rest_length)
+        gs_put_f32(mut b, t.stiffness)
+    }
+    b.push_u32_le(c.disabled_collisions.len().to_u32())
+    for di in 0u64..c.disabled_collisions.len() {
+        b.push_u32_le(c.disabled_collisions[di][0u64])
+        b.push_u32_le(c.disabled_collisions[di][1u64])
+    }
+    match c.timeout_ns {
+        .Some(v) => {
+            b.push_byte(1u8)
+            b.push_u64_le(v)
+        },
+        .None => { b.push_byte(0u8) },
+    }
+    b.push_u32_le(shot.garments.len().to_u32())
+    for gi in 0u64..shot.garments.len() {
+        let g = shot.garments[gi]
+        bin_push_lp_str(mut b, g.name.clone())?
+        gs_put_points(mut b, g.positions.view_of())
+        gs_put_triangles(mut b, g.triangles.view_of())
+        match g.rest {
+            .Shape { positions, warp } => {
+                b.push_byte(0u8)
+                gs_put_points(mut b, positions.view_of())
+                for i in 0u64..3u64 { gs_put_f32(mut b, warp[i]) }
+            },
+            .Pattern { corners } => {
+                b.push_byte(1u8)
+                b.push_u32_le(corners.len().to_u32())
+                for i in 0u64..corners.len() {
+                    for k in 0u64..3u64 {
+                        gs_put_f32(mut b, corners[i][k][0u64])
+                        gs_put_f32(mut b, corners[i][k][1u64])
+                    }
+                }
+            },
+        }
+        match g.folds {
+            .Flat => { b.push_byte(0u8) },
+            .FromShape => { b.push_byte(1u8) },
+        }
+        b.push_u32_le(g.materials.len().to_u32())
+        for mi in 0u64..g.materials.len() {
+            gs_put_material(mut b, g.materials[mi])?
+        }
+        gs_put_u32_vec(mut b, g.triangle_material.view_of())
+        b.push_u32_le(g.layer)
+        gs_put_u32_vec(mut b, g.triangle_layer.view_of())
+        gs_put_u32_vec(mut b, g.triangle_part.view_of())
+        gs_put_f32_vec(mut b, g.pins.view_of())
+        gs_put_f32_vec(mut b, g.pin_stiffness.view_of())
+        b.push_u32_le(g.elastic.len().to_u32())
+        for i in 0u64..g.elastic.len() {
+            gs_put_f32(mut b, g.elastic[i][0u64])
+            gs_put_f32(mut b, g.elastic[i][1u64])
+        }
+        gs_put_f32_vec(mut b, g.stiffness.view_of())
+        b.push_u32_le(g.creases.len().to_u32())
+        for i in 0u64..g.creases.len() {
+            let cr = g.creases[i]
+            b.push_u32_le(cr.edge[0u64])
+            b.push_u32_le(cr.edge[1u64])
+            gs_put_f32(mut b, cr.angle)
+            gs_put_f32(mut b, cr.stiffness)
+        }
+        b.push_u32_le(g.seams.len().to_u32())
+        for i in 0u64..g.seams.len() {
+            let sm = g.seams[i]
+            b.push_u32_le(sm.pairs.len().to_u32())
+            for pi in 0u64..sm.pairs.len() {
+                b.push_u32_le(sm.pairs[pi][0u64])
+                b.push_u32_le(sm.pairs[pi][1u64])
+            }
+            b.push_u32_le(sm.start_frame)
+            b.push_u32_le(sm.frames)
+        }
+        b.push_u32_le(g.chambers.len().to_u32())
+        for i in 0u64..g.chambers.len() {
+            let ch = g.chambers[i]
+            gs_put_u32_vec(mut b, ch.triangles.view_of())
+            gs_put_f32(mut b, ch.pressure)
+            b.push_byte(if ch.sealed { 1u8 } else { 0u8 })
+        }
+        b.push_u32_le(g.attachments.len().to_u32())
+        for i in 0u64..g.attachments.len() {
+            let a = g.attachments[i]
+            b.push_u32_le(a.vertex)
+            b.push_u32_le(a.body)
+            b.push_u32_le(a.triangle)
+            for k in 0u64..3u64 { gs_put_f32(mut b, a.barycentric[k]) }
+            gs_put_f32(mut b, a.offset)
+            gs_put_f32(mut b, a.normal_stiffness)
+            gs_put_f32(mut b, a.tangent_stiffness)
+        }
+    }
+    b.push_u32_le(shot.bodies.len().to_u32())
+    for bi in 0u64..shot.bodies.len() {
+        let bd = shot.bodies[bi]
+        bin_push_lp_str(mut b, bd.name.clone())?
+        gs_put_points(mut b, bd.positions.view_of())
+        gs_put_triangles(mut b, bd.triangles.view_of())
+        gs_put_f32(mut b, bd.friction)
+        gs_put_f32(mut b, bd.gap)
+    }
+    gs_put_tracks(mut b, shot.cloth.view_of())
+    gs_put_tracks(mut b, shot.body.view_of())
+    b.push_u32_le(shot.settle)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gs_read_points(mut r: BinReader, data: [u8], what: str) -> Vec<[f32; 3]> fails { FfiError } {
+    let n = r.read_u32(data, what)?.to_u64()
+    if n > r.remaining(data) / 12u64 { fail err_invalid("truncated ${what}") }
+    let pts = Vec.with_capacity<[f32; 3]>(n)
+    for _ in 0u64..n {
+        let x = r.read_f32(data, what)?
+        let y = r.read_f32(data, what)?
+        let z = r.read_f32(data, what)?
+        pts.push([x, y, z])
+    }
+    pts
+}
+
+priv fn gs_read_triangles(mut r: BinReader, data: [u8], what: str) -> Vec<[u32; 3]> fails { FfiError } {
+    let n = r.read_u32(data, what)?.to_u64()
+    if n > r.remaining(data) / 12u64 { fail err_invalid("truncated ${what}") }
+    let tris = Vec.with_capacity<[u32; 3]>(n)
+    for _ in 0u64..n {
+        let a = r.read_u32(data, what)?
+        let c = r.read_u32(data, what)?
+        let d = r.read_u32(data, what)?
+        tris.push([a, c, d])
+    }
+    tris
+}
+
+priv fn gs_read_u32_vec(mut r: BinReader, data: [u8], what: str) -> Vec<u32> fails { FfiError } {
+    let n = r.read_u32(data, what)?.to_u64()
+    if n > r.remaining(data) / 4u64 { fail err_invalid("truncated ${what}") }
+    let out = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { out.push(r.read_u32(data, what)?) }
+    out
+}
+
+priv fn gs_read_f32_vec(mut r: BinReader, data: [u8], what: str) -> Vec<f32> fails { FfiError } {
+    let n = r.read_u32(data, what)?.to_u64()
+    if n > r.remaining(data) / 4u64 { fail err_invalid("truncated ${what}") }
+    let out = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n { out.push(r.read_f32(data, what)?) }
+    out
+}
+
+priv fn gs_read_material(mut r: BinReader, data: [u8], what: str) -> ba_cloth_gpu.garment.Material fails { FfiError } {
+    let name = r.read_lp_str(data, what)?
+    let kg_m2 = r.read_f32(data, what)?
+    let stretch: [f32; 2] = [r.read_f32(data, what)?, 0.0f32]
+    stretch[1u64] = r.read_f32(data, what)?
+    let shear = r.read_f32(data, what)?
+    let poisson = r.read_f32(data, what)?
+    let max_stretch: [f32; 2] = [r.read_f32(data, what)?, 0.0f32]
+    max_stretch[1u64] = r.read_f32(data, what)?
+    let bend: [f32; 3] = [r.read_f32(data, what)?, 0.0f32, 0.0f32]
+    bend[1u64] = r.read_f32(data, what)?
+    bend[2u64] = r.read_f32(data, what)?
+    let bend_hardening = r.read_f32(data, what)?
+    let crease_angle = r.read_f32(data, what)?
+    let crease_rate = r.read_f32(data, what)?
+    let damping: [f32; 2] = [r.read_f32(data, what)?, 0.0f32]
+    damping[1u64] = r.read_f32(data, what)?
+    let thickness = r.read_f32(data, what)?
+    let friction: [f32; 2] = [r.read_f32(data, what)?, 0.0f32]
+    friction[1u64] = r.read_f32(data, what)?
+    let body_friction: [f32; 2] = [r.read_f32(data, what)?, 0.0f32]
+    body_friction[1u64] = r.read_f32(data, what)?
+    let drag = r.read_f32(data, what)?
+    let skin_drag = r.read_f32(data, what)?
+    let lift = r.read_f32(data, what)?
+    ba_cloth_gpu.garment.Material {
+        name: name
+        kg_m2: kg_m2
+        stretch: stretch
+        shear: shear
+        poisson: poisson
+        max_stretch: max_stretch
+        bend: bend
+        bend_hardening: bend_hardening
+        crease_angle: crease_angle
+        crease_rate: crease_rate
+        damping: damping
+        thickness: thickness
+        friction: friction
+        body_friction: body_friction
+        drag: drag
+        skin_drag: skin_drag
+        lift: lift
+    }
+}
+
+priv fn gs_read_tracks(mut r: BinReader, data: [u8], what: str) -> Vec<ba_cloth_gpu.garment.cache.Track> fails { FfiError } {
+    let nt = r.read_u32(data, what)?.to_u64()
+    let out = Vec.with_capacity<ba_cloth_gpu.garment.cache.Track>(nt)
+    for _ in 0u64..nt {
+        let nf = r.read_u32(data, what)?.to_u64()
+        let tr = ba_cloth_gpu.garment.cache.Track.default()
+        for _ in 0u64..nf {
+            let m: [f32; 16] = [
+                1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            ]
+            for k in 0u64..16u64 { m[k] = r.read_f32(data, what)? }
+            let pts = gs_read_points(mut r, data, what)?
+            let _ = m
+            let idm: [f32; 16] = [
+                1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            ]
+            tr.push(idm, pts.view_of()) catch { e => fail err_engine(e.message) }
+        }
+        out.push(tr)
+    }
+    out
+}
+
+pub fn garment_shot_decode(bytes: [u8]) -> ba_cloth_gpu.garment.cache.Shot fails { FfiError } {
+    if bytes.len() < 7u64 || bytes[0u64] != 71u8 || bytes[1u64] != 83u8 || bytes[2u64] != 72u8
+        || bytes[3u64] != 79u8 || bytes[4u64] != 84u8 || bytes[5u64] != 48u8 || bytes[6u64] != 49u8
+    {
+        fail err_invalid("garment shot sidecar has a bad magic")
+    }
+    let r = BinReader { pos: 7u64 }
+    let what = "garment shot"
+    let fps = r.read_f32(bytes, what)?
+    let gravity: [f32; 3] = [r.read_f32(bytes, what)?, 0.0f32, 0.0f32]
+    gravity[1u64] = r.read_f32(bytes, what)?
+    gravity[2u64] = r.read_f32(bytes, what)?
+    let air_density = r.read_f32(bytes, what)?
+    let wv: [f32; 3] = [r.read_f32(bytes, what)?, 0.0f32, 0.0f32]
+    wv[1u64] = r.read_f32(bytes, what)?
+    wv[2u64] = r.read_f32(bytes, what)?
+    let wind = ba_cloth_gpu.garment.Wind {
+        velocity: wv
+        gust: r.read_f32(bytes, what)?
+        turbulence: r.read_f32(bytes, what)?
+        eddy: r.read_f32(bytes, what)?
+        seed: r.read_u32(bytes, what)?
+    }
+    let substeps: Option<u32> = if r.read_u8(bytes, what)? != 0u8 {
+        .Some(r.read_u32(bytes, what)?)
+    } else {
+        .None
+    }
+    let damping = r.read_f32(bytes, what)?
+    let self_collision = r.read_u8(bytes, what)? != 0u8
+    let ties = Vec.new<ba_cloth_gpu.garment.Tie>()
+    let nties = r.read_u32(bytes, what)?.to_u64()
+    for _ in 0u64..nties {
+        let ga = r.read_u32(bytes, what)?
+        let va = r.read_u32(bytes, what)?
+        let gb = r.read_u32(bytes, what)?
+        let vb0 = r.read_u32(bytes, what)?
+        let vb1 = r.read_u32(bytes, what)?
+        ties.push(ba_cloth_gpu.garment.Tie {
+            garment_a: ga
+            vertex_a: va
+            garment_b: gb
+            vertex_b: [vb0, vb1]
+            t: r.read_f32(bytes, what)?
+            rest_length: r.read_f32(bytes, what)?
+            stiffness: r.read_f32(bytes, what)?
+        })
+    }
+    let disabled = Vec.new<[u32; 2]>()
+    let ndis = r.read_u32(bytes, what)?.to_u64()
+    for _ in 0u64..ndis {
+        let da = r.read_u32(bytes, what)?
+        let dc = r.read_u32(bytes, what)?
+        disabled.push([da, dc])
+    }
+    let timeout_ns: Option<u64> = if r.read_u8(bytes, what)? != 0u8 {
+        .Some(r.read_u64(bytes, what)?)
+    } else {
+        .None
+    }
+    let config = ba_cloth_gpu.garment.Config {
+        fps: fps
+        gravity: gravity
+        air_density: air_density
+        wind: wind
+        substeps: substeps
+        damping: damping
+        self_collision: self_collision
+        ties: ties
+        disabled_collisions: disabled
+        timeout_ns: timeout_ns
+        cancel: .None
+    }
+    let garments = Vec.new<ba_cloth_gpu.garment.Garment>()
+    let ng = r.read_u32(bytes, what)?.to_u64()
+    for _ in 0u64..ng {
+        let name = r.read_lp_str(bytes, what)?
+        let positions = gs_read_points(mut r, bytes, what)?
+        let triangles = gs_read_triangles(mut r, bytes, what)?
+        let rtag = r.read_u8(bytes, what)?
+        let rest: ba_cloth_gpu.garment.Rest = if rtag == 0u8 {
+            let rp = gs_read_points(mut r, bytes, what)?
+            let warp: [f32; 3] = [r.read_f32(bytes, what)?, 0.0f32, 0.0f32]
+            warp[1u64] = r.read_f32(bytes, what)?
+            warp[2u64] = r.read_f32(bytes, what)?
+            .Shape { positions: rp, warp: warp }
+        } else if rtag == 1u8 {
+            let nc = r.read_u32(bytes, what)?.to_u64()
+            let corners = Vec.with_capacity<[[f32; 2]; 3]>(nc)
+            for _ in 0u64..nc {
+                let tri: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]]
+                for k in 0u64..3u64 {
+                    tri[k][0u64] = r.read_f32(bytes, what)?
+                    tri[k][1u64] = r.read_f32(bytes, what)?
+                }
+                corners.push(tri)
+            }
+            .Pattern { corners: corners }
+        } else {
+            fail err_invalid("garment shot has an unknown rest kind")
+        }
+        let ftag = r.read_u8(bytes, what)?
+        let folds: ba_cloth_gpu.garment.RestFold = if ftag == 0u8 { .Flat } else if ftag == 1u8 { .FromShape } else {
+            fail err_invalid("garment shot has an unknown fold kind")
+        }
+        let mats = Vec.new<ba_cloth_gpu.garment.Material>()
+        let nm = r.read_u32(bytes, what)?.to_u64()
+        for _ in 0u64..nm { mats.push(gs_read_material(mut r, bytes, what)?) }
+        let tri_mat = gs_read_u32_vec(mut r, bytes, what)?
+        let layer = r.read_u32(bytes, what)?
+        let tri_layer = gs_read_u32_vec(mut r, bytes, what)?
+        let tri_part = gs_read_u32_vec(mut r, bytes, what)?
+        let pins = gs_read_f32_vec(mut r, bytes, what)?
+        let pin_stiff = gs_read_f32_vec(mut r, bytes, what)?
+        let elastic = Vec.new<[f32; 2]>()
+        let ne = r.read_u32(bytes, what)?.to_u64()
+        for _ in 0u64..ne {
+            let e: [f32; 2] = [r.read_f32(bytes, what)?, 0.0f32]
+            e[1u64] = r.read_f32(bytes, what)?
+            elastic.push(e)
+        }
+        let stiffness = gs_read_f32_vec(mut r, bytes, what)?
+        let creases = Vec.new<ba_cloth_gpu.garment.Crease>()
+        let ncr = r.read_u32(bytes, what)?.to_u64()
+        for _ in 0u64..ncr {
+            let e0 = r.read_u32(bytes, what)?
+            let e1 = r.read_u32(bytes, what)?
+            creases.push(ba_cloth_gpu.garment.Crease {
+                edge: [e0, e1]
+                angle: r.read_f32(bytes, what)?
+                stiffness: r.read_f32(bytes, what)?
+            })
+        }
+        let seams = Vec.new<ba_cloth_gpu.garment.Seam>()
+        let nsm = r.read_u32(bytes, what)?.to_u64()
+        for _ in 0u64..nsm {
+            let np = r.read_u32(bytes, what)?.to_u64()
+            let pairs = Vec.with_capacity<[u32; 2]>(np)
+            for _ in 0u64..np {
+                let sa = r.read_u32(bytes, what)?
+                let sc = r.read_u32(bytes, what)?
+                pairs.push([sa, sc])
+            }
+            seams.push(ba_cloth_gpu.garment.Seam {
+                pairs: pairs
+                start_frame: r.read_u32(bytes, what)?
+                frames: r.read_u32(bytes, what)?
+            })
+        }
+        let chambers = Vec.new<ba_cloth_gpu.garment.Chamber>()
+        let nch = r.read_u32(bytes, what)?.to_u64()
+        for _ in 0u64..nch {
+            let triangles_c = gs_read_u32_vec(mut r, bytes, what)?
+            chambers.push(ba_cloth_gpu.garment.Chamber {
+                triangles: triangles_c
+                pressure: r.read_f32(bytes, what)?
+                sealed: r.read_u8(bytes, what)? != 0u8
+            })
+        }
+        let attachments = Vec.new<ba_cloth_gpu.garment.Attachment>()
+        let nat = r.read_u32(bytes, what)?.to_u64()
+        for _ in 0u64..nat {
+            let av = r.read_u32(bytes, what)?
+            let ab = r.read_u32(bytes, what)?
+            let at = r.read_u32(bytes, what)?
+            let bary: [f32; 3] = [r.read_f32(bytes, what)?, 0.0f32, 0.0f32]
+            bary[1u64] = r.read_f32(bytes, what)?
+            bary[2u64] = r.read_f32(bytes, what)?
+            attachments.push(ba_cloth_gpu.garment.Attachment {
+                vertex: av
+                body: ab
+                triangle: at
+                barycentric: bary
+                offset: r.read_f32(bytes, what)?
+                normal_stiffness: r.read_f32(bytes, what)?
+                tangent_stiffness: r.read_f32(bytes, what)?
+            })
+        }
+        garments.push(ba_cloth_gpu.garment.Garment {
+            name: name
+            positions: positions
+            triangles: triangles
+            rest: rest
+            folds: folds
+            materials: mats
+            triangle_material: tri_mat
+            layer: layer
+            triangle_layer: tri_layer
+            triangle_part: tri_part
+            pins: pins
+            pin_stiffness: pin_stiff
+            elastic: elastic
+            stiffness: stiffness
+            creases: creases
+            seams: seams
+            chambers: chambers
+            attachments: attachments
+        })
+    }
+    let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+    let nb = r.read_u32(bytes, what)?.to_u64()
+    for _ in 0u64..nb {
+        let bname = r.read_lp_str(bytes, what)?
+        let bpos = gs_read_points(mut r, bytes, what)?
+        let btris = gs_read_triangles(mut r, bytes, what)?
+        let bfric = r.read_f32(bytes, what)?
+        let bgap = r.read_f32(bytes, what)?
+        bodies.push(ba_cloth_gpu.garment.Body {
+            name: bname
+            positions: bpos
+            triangles: btris
+            friction: bfric
+            gap: bgap
+        })
+    }
+    let cloth = gs_read_tracks(mut r, bytes, what)?
+    let body = gs_read_tracks(mut r, bytes, what)?
+    let settle = r.read_u32(bytes, what)?
+    if r.pos != bytes.len() {
+        fail err_invalid("garment shot sidecar has trailing bytes")
+    }
+    ba_cloth_gpu.garment.cache.Shot {
+        config: config
+        garments: garments
+        bodies: bodies
+        cloth: cloth
+        body: body
+        settle: settle
+    }
+}
+
 /// Solve a registered garment source from a complete scene shot into stats and frames.
 pub fn solve_garment_source_with_shot(mut src: GarmentSource, shot: ba_cloth_gpu.garment.cache.Shot) needs { SimBackend } fails { FfiError } {
     let solved = try SimBackend.solve_garment_scene(GarmentSolveRequest {
@@ -3197,11 +3766,23 @@ pub fn impl_ba_scene_garments(
     )?
 }
 
-pub fn impl_ba_scene_garment_stats(scene: u64, index: u32, stats: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+pub fn impl_ba_scene_garment_stats(scene: u64, index: u32, stats: u64) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
     check_ptr(stats, 4u64)?
     let (s_idx, s_bid, st) = scene_take(scene)?
     let res: Result<BaGarmentStats, FfiError> = if index.to_u64() < st.garments.len() {
-        .Ok(st.garments[index.to_u64()].stats)
+        let idx = index.to_u64()
+        let source = st.garments[idx].clone()
+        let solved = try SimBackend.solve_garment_system(source)
+        match solved {
+            .Ok(rs) => {
+                st.garments[idx].stats = rs.stats
+                for fi in 0u64..rs.frames.len() {
+                    st.garments[idx].frames.insert(rs.frames[fi].0, rs.frames[fi].1.clone())
+                }
+                .Ok(rs.stats)
+            },
+            .Err(_) => .Ok(st.garments[idx].stats),
+        }
     } else {
         .Err(err_invalid("garment index"))
     }

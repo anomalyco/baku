@@ -1081,15 +1081,17 @@ priv fn asset_install_import(
             mesh.material_indices = Vec.new<u32>()
         } else {
             let tris = mesh.indices.len() / 3u64
+            let face_count = if mesh.face_offsets.len() >= 2u64 { mesh.face_offsets.len() - 1u64 } else { tris }
             let new_mi = Vec.new<u32>()
             if mesh.material_indices.is_empty() {
                 let t: u64 = 0u64
-                while t < tris {
+                while t < face_count {
                     new_mi.push(0u32)
                     t += 1u64
                 }
             } else {
-                for f in 0u64..mesh.material_indices.len() {
+                let keep = if mesh.material_indices.len() < face_count { mesh.material_indices.len() } else { face_count }
+                for f in 0u64..keep {
                     let raw = mesh.material_indices[f].to_u64()
                     if raw < mat_ids.len() {
                         new_mi.push(raw.to_u32())
@@ -1097,9 +1099,9 @@ priv fn asset_install_import(
                         new_mi.push(0u32)
                     }
                 }
-                if new_mi.len() < tris {
-                    new_mi.reserve(tris - new_mi.len())
-                    while new_mi.len() < tris {
+                if new_mi.len() < face_count {
+                    new_mi.reserve(face_count - new_mi.len())
+                    while new_mi.len() < face_count {
                         new_mi.push(0u32)
                     }
                 }

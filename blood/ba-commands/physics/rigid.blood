@@ -110,6 +110,25 @@ priv fn read_world(e: ba_commands.dom.NativeEngine) -> Result<Option<RigidWorld>
     let world_h = match world_opt {
         .Some(h) => h,
         .None => {
+            let coll_opt: Option<ba_commands.dom.Handle> = match e.active_scene_data() {
+                .Ok(scene) => match scene.rigidbody_collection.clone() {
+                    .Some(name) => match e.find(ba_commands.dom.Kind.Collection, name) {
+                        .Ok(h) => .Some(h),
+                        .Err(_) => .None,
+                    },
+                    .None => .None,
+                },
+                .Err(_) => .None,
+            }
+            match coll_opt {
+                .Some(coll_h) => return .Ok(.Some(RigidWorld {
+                    collection: .Some(coll_h),
+                    constraints: .None,
+                    time_scale: 1.0f32,
+                    baked: false,
+                })),
+                .None => {}
+            }
             let has_body = false
             for obj in e.doc.objects {
                 if obj.rigid_body is .Some(_) {

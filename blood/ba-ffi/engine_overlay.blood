@@ -584,7 +584,9 @@ priv fn engine_overlay_stale_ballistic_cleanup(mut s: SceneState, wanted: [str])
     let stale = Vec.new<str>()
     for i in 0u64..s.objects.len() {
         let obj = s.objects[i].clone()
-        if engine_overlay_object_owned(obj) {
+        if obj.kind == BA_OBJ_POINTCLOUD
+            && engine_overlay_idprop_text_eq(obj.idprops, OVERLAY_DROPS_OWNER_PROP, OVERLAY_DROPS_OWNER_TAG)
+        {
             if !engine_overlay_contains_str(wanted, obj.name) {
                 stale.push(obj.name.clone())
             }
@@ -1284,37 +1286,85 @@ pub fn engine_materialize_overlay_classified(
     }
 }
 
+priv fn engine_overlay_dress_one(mut s: SceneState, gi: u64, frame: u32) -> bool fails { FfiError } {
+    let g = s.garments[gi].clone()
+    let frame_opt = g.frames.get_cloned(frame)
+    match frame_opt {
+        .Some(per_mesh) => {
+            let n = if per_mesh.len() < g.mesh_ids.len() { per_mesh.len() } else { g.mesh_ids.len() }
+            for k in 0u64..n {
+                let mesh_id = g.mesh_ids[k]
+                let (_, mi) = s.resolve_mesh_obj(mesh_id)?
+                let positions = per_mesh[k].clone()
+                let old_len = s.meshes[mi].positions.len()
+                if positions.len() != old_len {
+                    fail err_invalid("garment mesh '$mesh_id' frame vertex count mismatch")
+                }
+                for pi in 0u64..positions.len() {
+                    if !engine_overlay_vec3_finite(positions[pi]) {
+                        fail err_invalid("non-finite garment mesh vertex")
+                    }
+                }
+                let m = s.meshes[mi].clone()
+                m.positions = positions
+                s.meshes[mi] = m
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
 pub fn engine_dress_garments(mut s: SceneState, frame: u32) -> bool fails { FfiError } {
     if s.garments.is_empty() {
         return false
     }
     let gcount = s.garments.len()
     for gi in 0u64..gcount {
+        let _ = engine_overlay_dress_one(mut s, gi, frame)?
+    }
+    true
+}
+
+/// Dresses garments through the shared .bcloth cache session, reading, verifying
+/// and healing the frame on disk before applying it.
+pub fn engine_dress_garments_live(mut s: SceneState, frame: u32) -> bool needs { std.sys.Fs, SimBackend } fails { FfiError } {
+    if s.garments.is_empty() {
+        return false
+    }
+    let gcount = s.garments.len()
+    for gi in 0u64..gcount {
         let g = s.garments[gi].clone()
-        let frame_opt = g.frames.get_cloned(frame)
-        match frame_opt {
-            .Some(per_mesh) => {
-                let n = if per_mesh.len() < g.mesh_ids.len() { per_mesh.len() } else { g.mesh_ids.len() }
-                for k in 0u64..n {
-                    let mesh_id = g.mesh_ids[k]
-                    let (_, mi) = s.resolve_mesh_obj(mesh_id)?
-                    let positions = per_mesh[k].clone()
-                    let old_len = s.meshes[mi].positions.len()
-                    if positions.len() != old_len {
-                        fail err_invalid("garment mesh '$mesh_id' frame vertex count mismatch")
-                    }
-                    for pi in 0u64..positions.len() {
-                        if !engine_overlay_vec3_finite(positions[pi]) {
-                            fail err_invalid("non-finite garment mesh vertex")
+        match g.cache_dir.clone() {
+            .Some(root) => {
+                if ls_shot_sidecar_exists(root.clone()) {
+                    let dummy_cfg = ba_cloth_gpu.garment.Config.default()
+                    let req = GarmentSolveRequest {
+                        shot: ba_cloth_gpu.garment.cache.Shot {
+                            config: dummy_cfg
+                            garments: Vec.new<ba_cloth_gpu.garment.Garment>()
+                            bodies: Vec.new<ba_cloth_gpu.garment.Body>()
+                            cloth: Vec.new<ba_cloth_gpu.garment.cache.Track>()
+                            body: Vec.new<ba_cloth_gpu.garment.cache.Track>()
+                            settle: 0x80000000u32 | frame
                         }
+                        cache_dir: g.cache_dir.clone()
                     }
-                    let m = s.meshes[mi].clone()
-                    m.positions = positions
-                    s.meshes[mi] = m
+                    let solved = try SimBackend.solve_garment_scene(req)
+                    match solved {
+                        .Ok(rs) => {
+                            s.garments[gi].stats = rs.stats
+                            for fi in 0u64..rs.frames.len() {
+                                s.garments[gi].frames.insert(rs.frames[fi].0, rs.frames[fi].1.clone())
+                            }
+                        },
+                        .Err(e) => fail e.clone(),
+                    }
                 }
             },
             .None => {},
         }
+        let _ = engine_overlay_dress_one(mut s, gi, frame)?
     }
     true
 }

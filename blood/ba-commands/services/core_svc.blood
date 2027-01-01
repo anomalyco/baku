@@ -1686,8 +1686,9 @@ pub service CoreSvc default CoreSvc.Memory {
     fn release_preview_idle() -> ();
     fn eval_compositor(e: ba_commands.dom.NativeEngine, out: ba_commands.dom.RenderOutput, base_dir: str) -> Result<ba_commands.svc.types.CompositorEvalResp, ba_protocol.CommandError>;
     fn schema_search(query: str, kind_filter: Option<str>, limit: Option<u64>) -> Result<std.json.Value, ba_protocol.CommandError>;
-    fn schema_describe(name: str, kind_filter: Option<str>) -> Option<std.json.Value>;
+    fn schema_describe(name: str, kind_filter: Option<str>) -> Result<Option<std.json.Value>, ba_protocol.CommandError>;
     fn schema_struct_count() -> u64;
+    fn bake_cycles(e: ba_commands.dom.NativeEngine, req: ba_commands.svc.types.CyclesBakeReq) -> Result<ba_commands.svc.types.CyclesBakeResp, ba_protocol.CommandError>;
     fn write_cam_sidecar(image_path: str, sidecar: ba_commands.svc.types.CamSidecar) -> Result<str, ba_protocol.CommandError>;
     fn is_internal_staging_file(path: str) -> bool;
     fn evaluate_lasso(e: ba_commands.dom.NativeEngine, reg: ba_commands.svc.types.LassoRegion, cam_meta: Option<std.json.Value>, img_w: u32, img_h: u32, margin: f64) -> Result<ba_commands.svc.types.LassoResult, ba_protocol.CommandError>;
@@ -1940,7 +1941,7 @@ pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock
         .Ok(o)
     }
 
-    fn schema_describe(name: str, kind_filter: Option<str>) -> Option<std.json.Value> {
+    fn schema_describe(name: str, kind_filter: Option<str>) -> Result<Option<std.json.Value>, ba_protocol.CommandError> {
         let catalog = schema_catalog()
         for e in catalog {
             let kind_ok = true
@@ -1956,10 +1957,14 @@ pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock
                 continue
             }
             if e.id == name || e.name == name {
-                return .Some(schema_match_json(e))
+                return .Ok(.Some(schema_match_json(e)))
             }
         }
-        .None
+        .Ok(.None)
+    }
+
+    fn bake_cycles(_e: ba_commands.dom.NativeEngine, _req: ba_commands.svc.types.CyclesBakeReq) -> Result<ba_commands.svc.types.CyclesBakeResp, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_internal("bake.cycles requires the live core service layer"))
     }
 
     fn schema_struct_count() -> u64 {

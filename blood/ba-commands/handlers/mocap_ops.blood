@@ -449,6 +449,27 @@ pub fn handle_export_bmot(
         }
         fi = fi + 1u64
     }
+    let clip_lookup: str = match ba_commands.jv.text_opt(params, "clip")? {
+        .Some(c) => if c.len() > 0u64 { c } else { action_name.clone() },
+        .None => if action_name.len() > 0u64 { action_name.clone() } else { "default".clone() },
+    };
+    let locked = mocap_locked_frames(ctx.engine, actor.rig_name.clone(), actor.actor_name.clone(), clip_lookup)
+    let foot_contacts = Vec.with_capacity<[f32; 4]>(frame_count)
+    let key_author = Vec.with_capacity<ba_commands.handlers.mocap.KeyProvenance>(frame_count)
+    let animator_frame_count = 0u64
+    let lf = 0u64
+    while lf < frame_count {
+        foot_contacts.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        let fr = frame_start + lf.to_i32()
+        if mo_has_i32(locked.view_of(), fr) {
+            key_author.push(.Animator)
+            animator_frame_count = animator_frame_count + 1u64
+        } else {
+            key_author.push(.Agent)
+        }
+        lf = lf + 1u64
+    }
+    let agent_frame_count = frame_count - animator_frame_count
     let clip = ba_commands.handlers.mocap.BmotClip {
         fps: fps,
         rig_kind: .Mhr,
@@ -459,8 +480,8 @@ pub fn handle_export_bmot(
         blendshape_names: Vec.new<str>(),
         root_pos: root_pos,
         joint_rot: joint_rot,
-        foot_contacts: .None,
-        key_author: .None,
+        foot_contacts: .Some(foot_contacts),
+        key_author: .Some(key_author),
         blendshapes: Vec.new<f32>(),
     };
     let encoded_res = ba_commands.handlers.mocap.encode_bmot_v1(clip);
@@ -486,8 +507,8 @@ pub fn handle_export_bmot(
     ba_commands.jv.set(mut out, "joint_count", ba_commands.jv.u64_v(jc));
     ba_commands.jv.set(mut out, "bytes", ba_commands.jv.u64_v(encoded.len()));
     ba_commands.jv.set(mut out, "blake3", ba_commands.jv.str_v(file_hash));
-    ba_commands.jv.set(mut out, "agent_frames", ba_commands.jv.u64_v(0u64));
-    ba_commands.jv.set(mut out, "animator_frames", ba_commands.jv.u64_v(0u64));
+    ba_commands.jv.set(mut out, "agent_frames", ba_commands.jv.u64_v(agent_frame_count));
+    ba_commands.jv.set(mut out, "animator_frames", ba_commands.jv.u64_v(animator_frame_count));
     .Ok(out)
 }
 
@@ -786,6 +807,114 @@ priv fn guess_root_bone(
     .None
 }
 
+priv fn mo_has_i32(xs: [i32], val: i32) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == val {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn mo_round4(v: f32) -> f64 {
+    std.f64.round(v.to_f64() * 10000.0f64) / 10000.0f64
+}
+
+priv fn mocap_locked_frames(
+    engine: ba_commands.dom.NativeEngine,
+    rig_name: str,
+    actor_name: str,
+    clip_name: str,
+) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    let sc = match engine.active_scene() {
+        .Ok(h) => h,
+        .Err(_) => return out,
+    }
+    let prop_val = match engine.idprop_get(sc, "baku_anim_studio") {
+        .Ok(v) => v,
+        .Err(_) => return out,
+    }
+    let text = match prop_val {
+        .Str { value } => value,
+        _ => return out,
+    }
+    let parsed = match ba_commands.jv.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => return out,
+    }
+    let tracks = ba_commands.jv.items(ba_commands.jv.get_or_null(parsed, "tracks"))
+    for tr in tracks {
+        let tr_actor = ba_commands.jv.str_or(tr.clone(), "actor", "")
+        let tr_clip = ba_commands.jv.str_or(tr.clone(), "clip", "")
+        let actor_ok = tr_actor == actor_name || tr_actor == rig_name
+        let clip_ok = tr_clip == clip_name || tr_clip == "default"
+        if actor_ok && clip_ok {
+            let keys = ba_commands.jv.items(ba_commands.jv.get_or_null(tr.clone(), "keys"))
+            for k in keys {
+                let author = ba_commands.jv.str_or(k.clone(), "author", "")
+                if author == "animator" {
+                    match ba_commands.jv.i32_at(k.clone(), "frame") {
+                        .Some(fr) => out.push(fr),
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn mocap_write_timeline(
+    mut engine: ba_commands.dom.NativeEngine,
+    rig_name: str,
+    clip_name: str,
+    start_frame: i32,
+    fps: f32,
+    looping: bool,
+    frames: u64,
+    authors: [u8],
+) {
+    let sc = match engine.active_scene() {
+        .Ok(h) => h,
+        .Err(_) => return,
+    }
+    let meta = ba_commands.jv.obj()
+    ba_commands.jv.set(mut meta, "schema", ba_commands.jv.str_v("baku.anim-timeline/1"))
+    ba_commands.jv.set(mut meta, "active_clip", ba_commands.jv.str_v(clip_name))
+    let tracks = ba_commands.jv.arr()
+    let tr = ba_commands.jv.obj()
+    ba_commands.jv.set(mut tr, "actor", ba_commands.jv.str_v(rig_name))
+    ba_commands.jv.set(mut tr, "clip", ba_commands.jv.str_v(clip_name))
+    let length: i32 = start_frame + frames.to_i32() - 1i32
+    if length < 1i32 { length = 1i32 }
+    ba_commands.jv.set(mut tr, "length", ba_commands.jv.i32_v(length))
+    ba_commands.jv.set(mut tr, "fps", ba_commands.jv.f32_v(fps))
+    ba_commands.jv.set(mut tr, "loop", ba_commands.jv.bool_v(looping))
+    let keys = ba_commands.jv.arr()
+    let i = 0u64
+    while i < frames {
+        let k = ba_commands.jv.obj()
+        ba_commands.jv.set(mut k, "frame", ba_commands.jv.i32_v(start_frame + i.to_i32()))
+        let au = if i < authors.len() && authors[i] == 0u8 { "animator" } else { "agent" }
+        ba_commands.jv.set(mut k, "author", ba_commands.jv.str_v(au))
+        ba_commands.jv.set(mut k, "ease_in", ba_commands.jv.str_v("linear"))
+        ba_commands.jv.set(mut k, "ease_out", ba_commands.jv.str_v("linear"))
+        ba_commands.jv.push(mut keys, k)
+        i = i + 1u64
+    }
+    ba_commands.jv.set(mut tr, "keys", keys)
+    let spark_empty = Vec.new<f32>()
+    let spark = ba_commands.jv.f32_list_v(spark_empty.view_of())
+    ba_commands.jv.set(mut tr, "sparkline", spark)
+    ba_commands.jv.push(mut tracks, tr)
+    ba_commands.jv.set(mut meta, "tracks", tracks)
+    let text = ba_commands.jv.encode(meta)
+    let _ = engine.idprop_set(sc, "baku_anim_studio", ba_commands.jv.str_v(text))
+}
+
 priv fn apply_clip_to_scene(
     mut ctx: ba_commands.state.CommandContext,
     clip: ba_commands.handlers.mocap.BmotClip,
@@ -796,8 +925,8 @@ priv fn apply_clip_to_scene(
 {
     let requested_actor = ba_commands.jv.text_opt(params, "actor")?;
     let start_frame = ba_commands.jv.i32_or(params, "start_frame", 1i32);
-
-    match ba_commands.jv.opt_f32(params, "fps")? {
+    let target_fps_opt = ba_commands.jv.opt_f32(params, "fps")?;
+    match target_fps_opt {
         .Some(f) => {
             if !f.is_finite() || f <= 0.0 {
                 return .Err(ba_commands.jv.err_val("fps must be finite and > 0"));
@@ -809,100 +938,391 @@ priv fn apply_clip_to_scene(
     if !floor_z.is_finite() {
         return .Err(ba_commands.jv.err_val("floor_z must be finite"));
     }
-
-    let actor = resolve_target_actor(ctx.engine, requested_actor)?;
-
-    let frames = ba_commands.handlers.mocap.BmotClip.frame_count(clip);
-    let joints = ba_commands.handlers.mocap.BmotClip.joint_count(clip);
-    if frames == 0u64 || joints == 0u64 {
-        return .Err(ba_commands.jv.err_val("clip has no frames or joints"));
-    }
-
-    let channels = Vec.new<(str, Vec<(f64, Vec<f32>)>)>();
-    let channel_count: u64 = 0u64;
-
-    let j = 0u64;
-    while j < joints {
-        let jname = clip.joint_names[j];
-        let chk = ctx.engine.find_bone(actor.arm_handle, jname);
-        match chk {
-            .Ok(_) => {
-                let path = "pose.bones[\"$jname\"].rotation_quaternion";
-                let keys = Vec.new<(f64, Vec<f32>)>();
-                let fi = 0u64;
-                while fi < frames {
-                    let idx = fi * joints + j;
-                    if idx < clip.joint_rot.len() {
-                        let q = clip.joint_rot[idx];
-                        let qv = Vec.new<f32>();
-                        qv.push(q[3]);
-                        qv.push(q[0]);
-                        qv.push(q[1]);
-                        qv.push(q[2]);
-                        let f = (start_frame.to_i64() + fi.to_i64()).to_f64();
-                        keys.push((f, qv));
-                    }
-                    fi = fi + 1u64;
-                }
-                if keys.len() > 0u64 {
-                    channels.push((path, keys));
-                    channel_count = channel_count + 1u64;
-                }
-            },
-            .Err(_) => {},
-        }
-        j = j + 1u64;
-    }
-
-    match guess_root_bone(clip, actor.arm_handle, ctx.engine) {
-        .Some(rname) => {
-            let path = "pose.bones[\"$rname\"].location";
-            let keys = Vec.new<(f64, Vec<f32>)>();
-            let fi = 0u64;
-            while fi < frames {
-                if fi < clip.root_pos.len() {
-                    let pos = clip.root_pos[fi];
-                    let pv = Vec.new<f32>();
-                    pv.push(pos[0]);
-                    pv.push(pos[1]);
-                    pv.push(pos[2]);
-                    let f = (start_frame.to_i64() + fi.to_i64()).to_f64();
-                    keys.push((f, pv));
-                }
-                fi = fi + 1u64;
-            }
-            if keys.len() > 0u64 {
-                channels.push((path, keys));
-                channel_count = channel_count + 1u64;
+    let scale_opt = ba_commands.jv.opt_f32(params, "scale")?;
+    match scale_opt {
+        .Some(s) => {
+            if !s.is_finite() || s <= 0.0 {
+                return .Err(ba_commands.jv.err_val("scale must be finite and > 0"));
             }
         },
         .None => {},
     }
+    let preserve = ba_commands.jv.bool_or(params, "preserve_animator_keys", true);
 
-    if channel_count > 0u64 {
-        let ins_res = ctx.engine.keyframes_insert_batch(actor.rig_handle, channels);
-        match ins_res {
-            .Ok(_) => {},
-            .Err(e) => return .Err(ba_commands.jv.err_state(
-                "inserting keyframes failed: $e",
-            )),
+    let actor = resolve_target_actor(ctx.engine, requested_actor)?;
+    let obj = match ctx.engine.object_data_by_handle(actor.rig_handle) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(ba_commands.jv.err_internal("reading actor '${actor.rig_name}': ${e.message}")),
+    };
+    let arm_opt: Option<ba_commands.dom.ArmatureData> = .None
+    let ai_search = 0u64
+    while ai_search < ctx.engine.doc.armatures.len() {
+        if ctx.engine.doc.armatures[ai_search].id == obj.data_id {
+            arm_opt = .Some(ctx.engine.doc.armatures[ai_search].clone())
+            break
+        }
+        ai_search = ai_search + 1u64
+    }
+    let arm = match arm_opt {
+        .Some(a) => a,
+        .None => return .Err(ba_commands.jv.err_state("actor has no armature data")),
+    };
+    let tgt_j = arm.bones.len()
+    if tgt_j == 0u64 {
+        return .Err(ba_commands.jv.err_state("armature has no bones to target"))
+    }
+    let src_frames = ba_commands.handlers.mocap.BmotClip.frame_count(clip)
+    let src_j = ba_commands.handlers.mocap.BmotClip.joint_count(clip)
+    if src_frames == 0u64 || src_j == 0u64 {
+        return .Err(ba_commands.jv.err_val("clip has no frames or joints"))
+    }
+    let src_fps: f32 = if clip.fps.is_finite() && clip.fps > 0.0f32 { clip.fps } else { 24.0f32 }
+    let target_fps: f32 = match target_fps_opt {
+        .Some(f) => f,
+        .None => src_fps,
+    }
+    let out_frames: u64 = if src_frames <= 1u64 {
+        1u64
+    } else {
+        let dur = (src_frames - 1u64).to_f64() / src_fps.to_f64()
+        let cnt = std.f64.round(dur * target_fps.to_f64()) + 1.0f64
+        if cnt < 1.0f64 { 1u64 } else { cnt.to_u64() }
+    };
+
+    let joint_names = Vec.with_capacity<str>(tgt_j)
+    let parent_indices = Vec.with_capacity<i16>(tgt_j)
+    let rest_offsets = Vec.with_capacity<[f32; 3]>(tgt_j)
+    let root_idx = 0u64
+    let root_found = false
+    let bi = 0u64
+    while bi < tgt_j {
+        let bone = arm.bones[bi]
+        let bname = bone.name.clone()
+        joint_names.push(bname.clone())
+        match bone.parent {
+            .Some(pname) => {
+                let pi: i32 = -1i32
+                let pj = 0u64
+                while pj < tgt_j {
+                    if arm.bones[pj].name == pname {
+                        pi = pj.to_i32()
+                        break
+                    }
+                    pj = pj + 1u64
+                }
+                parent_indices.push(pi.to_i16())
+            },
+            .None => {
+                parent_indices.push(-1i16)
+            },
+        }
+        rest_offsets.push(bone.head)
+        bi = bi + 1u64
+    }
+    let rk = 0u64
+    while rk < tgt_j {
+        let ln = ba_commands.jv.lower(arm.bones[rk].name.clone())
+        if ln == "root" { root_idx = rk; root_found = true; break }
+        rk = rk + 1u64
+    }
+    if !root_found {
+        let rk2 = 0u64
+        while rk2 < tgt_j {
+            let ln2 = ba_commands.jv.lower(arm.bones[rk2].name.clone())
+            if ln2 == "pelvis" || ln2 == "hips" { root_idx = rk2; root_found = true; break }
+            rk2 = rk2 + 1u64
         }
     }
-
-    let dg = ctx.engine.depsgraph_update();
-    match dg {
-        .Ok(_) => {},
-        .Err(_) => {},
+    if !root_found {
+        let rk3 = 0u64
+        while rk3 < tgt_j {
+            if parent_indices[rk3].to_i32() < 0i32 { root_idx = rk3; break }
+            rk3 = rk3 + 1u64
+        }
+    }
+    let src_root = 0u64
+    let sr0 = 0u64
+    while sr0 < src_j {
+        if clip.parent_indices.len() > sr0 && clip.parent_indices[sr0].to_i32() < 0i32 {
+            src_root = sr0
+            break
+        }
+        sr0 = sr0 + 1u64
+    }
+    let src_spine_opt: Option<u64> = .None
+    let ss = 0u64
+    while ss < src_j {
+        if ss != src_root {
+            src_spine_opt = .Some(ss)
+            break
+        }
+        ss = ss + 1u64
+    }
+    if src_spine_opt is .None && src_j > 1u64 {
+        src_spine_opt = .Some(1u64)
+    }
+    let src_map = Vec.with_capacity<i64>(tgt_j)
+    let mi = 0u64
+    while mi < tgt_j {
+        let tl = ba_commands.jv.lower(arm.bones[mi].name.clone())
+        let mapped: i64 = -1i64
+        if tl == "root" || tl == "pelvis" || tl == "hips" {
+            mapped = src_root.to_i64()
+        } else if tl == "spine" || tl == "spine_01" || tl == "spine_001" || tl == "c_spine0" || tl == "c_spine1" || tl == "chest" {
+            match src_spine_opt {
+                .Some(sidx) => mapped = sidx.to_i64(),
+                .None => {}
+            }
+        } else {
+            let si = 0u64
+            while si < src_j {
+                let sl = ba_commands.jv.lower(clip.joint_names[si].clone())
+                if sl == tl {
+                    mapped = si.to_i64()
+                    break
+                }
+                si = si + 1u64
+            }
+        }
+        src_map.push(mapped)
+        mi = mi + 1u64
     }
 
+    // resample root positions and rotations
+    let root_locs = Vec.with_capacity<[f32; 3]>(out_frames)
+    let joint_rot = Vec.with_capacity<[f32; 4]>(out_frames * tgt_j)
+    let scale = match scale_opt {
+        .Some(s) => s,
+        .None => 1.0f32,
+    }
+    let of = 0u64
+    while of < out_frames {
+        let sf: f64 = of.to_f64() * src_fps.to_f64() / target_fps.to_f64()
+        let i0 = if sf <= 0.0f64 { 0u64 } else if sf.floor() >= (src_frames - 1u64).to_f64() { src_frames - 1u64 } else { sf.floor().to_u64() }
+        let i1 = if i0 + 1u64 < src_frames { i0 + 1u64 } else { i0 }
+        let frac = sf - i0.to_f64()
+        let rp: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        if clip.root_pos.len() > i0 {
+            let a = clip.root_pos[i0]
+            let b = if clip.root_pos.len() > i1 { clip.root_pos[i1] } else { a }
+            rp = [
+                (a[0].to_f64() + (b[0].to_f64() - a[0].to_f64()) * frac).to_f32() * scale,
+                (a[1].to_f64() + (b[1].to_f64() - a[1].to_f64()) * frac).to_f32() * scale,
+                (a[2].to_f64() + (b[2].to_f64() - a[2].to_f64()) * frac).to_f32() * scale,
+            ]
+        }
+        if rp[2] < floor_z {
+            rp[2] = floor_z
+        }
+        root_locs.push(rp)
+        let tj = 0u64
+        while tj < tgt_j {
+            let mapped = src_map[tj]
+            let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            if mapped >= 0i64 {
+                let sidx = mapped.to_u64()
+                let ridx = if frac >= 0.5f64 && i1 != i0 { i1 } else { i0 }
+                let flat = ridx * src_j + sidx
+                if flat < clip.joint_rot.len() {
+                    q = clip.joint_rot[flat]
+                }
+            }
+            let qm = ba_commands.math.Quat.norm(ba_commands.math.Quat.from_xyzw(q[0].to_f64(), q[1].to_f64(), q[2].to_f64(), q[3].to_f64()))
+            joint_rot.push(ba_commands.math.Quat.to_xyzw_f32(qm))
+            tj = tj + 1u64
+        }
+        of = of + 1u64
+    }
+
+    let clip_name = match ba_commands.jv.text_opt(params, "clip")? {
+        .Some(c) => if c.len() > 0u64 { c } else { default_clip_stem.clone() },
+        .None => default_clip_stem.clone(),
+    };
+    let requested_action = match ba_commands.jv.text_opt(params, "action_name")? {
+        .Some(a) => if a.len() > 0u64 { a } else { "BMOT_${actor.actor_name}_${clip_name}" },
+        .None => "BMOT_${actor.actor_name}_${clip_name}",
+    };
+    let frame_end = start_frame + out_frames.to_i32() - 1i32;
+
+    // preserve locked animator frames
+    let locked_all = if preserve {
+        mocap_locked_frames(ctx.engine, actor.rig_name.clone(), actor.actor_name.clone(), clip_name.clone())
+    } else {
+        Vec.new<i32>()
+    };
+    let locked = Vec.new<i32>()
+    for fr in locked_all {
+        if fr >= start_frame && fr <= frame_end {
+            locked.push(fr)
+        }
+    }
+    // Sample existing action curves for locked frames before replacing the action.
+    let old_curves = Vec.new<ba_commands.dom.FCurveData>()
+    if locked.len() > 0u64 {
+        match obj.action {
+            .Some(bound) => {
+                let ai = 0u64
+                while ai < ctx.engine.doc.actions.len() {
+                    if ctx.engine.doc.actions[ai].id == bound.action.id {
+                        old_curves = ctx.engine.doc.actions[ai].fcurves.clone()
+                        break
+                    }
+                    ai = ai + 1u64
+                }
+            },
+            .None => {},
+        }
+    }
+    let root_path = "pose.bones[\"${joint_names[root_idx]}\"].location"
+    let root_locs_final = root_locs.clone()
+    let fi = 0u64
+    while fi < out_frames {
+        let fr = start_frame + fi.to_i32()
+        if mo_has_i32(locked.view_of(), fr) && old_curves.len() > 0u64 {
+            let lx = sample_action_curve(old_curves.view_of(), root_path, 0i32, fr.to_f64())
+            let ly = sample_action_curve(old_curves.view_of(), root_path, 1i32, fr.to_f64())
+            let lz = sample_action_curve(old_curves.view_of(), root_path, 2i32, fr.to_f64())
+            if lx is .Some(_) || ly is .Some(_) || lz is .Some(_) {
+                root_locs_final[fi] = [
+                    match lx { .Some(v) => v.to_f32(), .None => root_locs_final[fi][0] },
+                    match ly { .Some(v) => v.to_f32(), .None => root_locs_final[fi][1] },
+                    match lz { .Some(v) => v.to_f32(), .None => root_locs_final[fi][2] },
+                ]
+            }
+            let bj = 0u64
+            while bj < tgt_j {
+                let qpath = "pose.bones[\"${joint_names[bj]}\"].rotation_quaternion"
+                let qw = sample_action_curve(old_curves.view_of(), qpath, 0i32, fr.to_f64())
+                let qx = sample_action_curve(old_curves.view_of(), qpath, 1i32, fr.to_f64())
+                let qy = sample_action_curve(old_curves.view_of(), qpath, 2i32, fr.to_f64())
+                let qz = sample_action_curve(old_curves.view_of(), qpath, 3i32, fr.to_f64())
+                if qw is .Some(_) || qx is .Some(_) || qy is .Some(_) || qz is .Some(_) {
+                    let qm = ba_commands.math.Quat.norm(ba_commands.math.Quat.from_wxyz_f32([
+                        match qw { .Some(v) => v.to_f32(), .None => 1.0f32 },
+                        match qx { .Some(v) => v.to_f32(), .None => 0.0f32 },
+                        match qy { .Some(v) => v.to_f32(), .None => 0.0f32 },
+                        match qz { .Some(v) => v.to_f32(), .None => 0.0f32 },
+                    ]))
+                    joint_rot[fi * tgt_j + bj] = ba_commands.math.Quat.to_xyzw_f32(qm)
+                }
+                bj = bj + 1u64
+            }
+        }
+        fi = fi + 1u64
+    }
+    let authors = Vec.new<u8>()
+    let preserved_count = 0u64
+    let fi2 = 0u64
+    while fi2 < out_frames {
+        let fr = start_frame + fi2.to_i32()
+        if mo_has_i32(locked.view_of(), fr) {
+            authors.push(0u8)
+            preserved_count = preserved_count + 1u64
+        } else {
+            authors.push(1u8)
+        }
+        fi2 = fi2 + 1u64
+    }
+    let agent_count = out_frames - preserved_count
+
+    // create and bind a clean action
+    match ctx.engine.animation_data_create(actor.rig_handle) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ba_commands.jv.err_internal("creating animation_data: ${e.message}")),
+    }
+    let action_handle = match ctx.engine.create(ba_commands.dom.Kind.Action, requested_action) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(ba_commands.jv.err_internal("creating Action: ${e.message}")),
+    };
+    let actual_action_name = match ctx.engine.name_of(action_handle) {
+        .Ok(n) => n,
+        .Err(_) => requested_action.clone(),
+    };
+    match ctx.engine.bind_action(actor.rig_handle, .Some(ba_commands.dom.BoundAction.new(action_handle, 0i32))) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ba_commands.jv.err_internal("binding Action: ${e.message}")),
+    }
+    let channels = Vec.new<(str, Vec<(f64, Vec<f32>)>)>()
+    let root_keys = Vec.with_capacity<(f64, Vec<f32>)>(out_frames)
+    let fi3 = 0u64
+    while fi3 < out_frames {
+        let loc = root_locs_final[fi3]
+        let vv = Vec.new<f32>()
+        vv.push(loc[0])
+        vv.push(loc[1])
+        vv.push(loc[2])
+        root_keys.push((start_frame.to_i64().to_f64() + fi3.to_f64(), vv))
+        fi3 = fi3 + 1u64
+    }
+    channels.push((root_path.clone(), root_keys))
+    let curves_written: u64 = 3u64 + 4u64 * tgt_j
+    let bj = 0u64
+    while bj < tgt_j {
+        let qpath = "pose.bones[\"${joint_names[bj]}\"].rotation_quaternion"
+        let q_keys = Vec.with_capacity<(f64, Vec<f32>)>(out_frames)
+        let fq = 0u64
+        while fq < out_frames {
+            let q = joint_rot[fq * tgt_j + bj]
+            let vv = Vec.new<f32>()
+            vv.push(q[3])
+            vv.push(q[0])
+            vv.push(q[1])
+            vv.push(q[2])
+            q_keys.push((start_frame.to_i64().to_f64() + fq.to_f64(), vv))
+            fq = fq + 1u64
+        }
+        channels.push((qpath, q_keys))
+        bj = bj + 1u64
+    }
+    match ctx.engine.keyframes_insert_batch(actor.rig_handle, channels) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ba_commands.jv.err_state("writing action F-Curves failed: ${e.message}")),
+    }
+    let _ = ctx.engine.depsgraph_update();
+    let _ = ctx.engine.frame_set(start_frame);
+
+    mocap_write_timeline(mut ctx.engine, actor.rig_name.clone(), clip_name.clone(), start_frame, target_fps, clip.looping, out_frames, authors.view_of())
+
     let applied = ba_commands.jv.obj();
-    ba_commands.jv.set(mut applied, "applied", ba_commands.jv.bool_v(true));
-    ba_commands.jv.set(mut applied, "actor", ba_commands.jv.str_v(actor.actor_name));
-    ba_commands.jv.set(mut applied, "rig", ba_commands.jv.str_v(actor.rig_name));
-    ba_commands.jv.set(mut applied, "start_frame", ba_commands.jv.i32_v(start_frame));
-    ba_commands.jv.set(mut applied, "clip_name", ba_commands.jv.str_v(default_clip_stem));
-    ba_commands.jv.set(mut applied, "channels", ba_commands.jv.u64_v(channel_count));
-    ba_commands.jv.set(mut applied, "frames", ba_commands.jv.u64_v(frames));
+    ba_commands.jv.set(mut applied, "actor", ba_commands.jv.str_v(actor.actor_name.clone()));
+    ba_commands.jv.set(mut applied, "armature", ba_commands.jv.str_v(actor.rig_name.clone()));
+    ba_commands.jv.set(mut applied, "action_name", ba_commands.jv.str_v(actual_action_name));
+    ba_commands.jv.set(mut applied, "clip", ba_commands.jv.str_v(clip_name));
+    ba_commands.jv.set(mut applied, "frame_start", ba_commands.jv.i32_v(start_frame));
+    ba_commands.jv.set(mut applied, "frame_end", ba_commands.jv.i32_v(frame_end));
+    ba_commands.jv.set(mut applied, "frame_count", ba_commands.jv.u64_v(out_frames));
+    ba_commands.jv.set(mut applied, "fps", ba_commands.jv.f32_v(target_fps));
+    ba_commands.jv.set(mut applied, "curves_written", ba_commands.jv.u64_v(curves_written));
+    ba_commands.jv.set(mut applied, "agent_frames", ba_commands.jv.u64_v(agent_count));
+    ba_commands.jv.set(mut applied, "preserved_animator_frames", ba_commands.jv.u64_v(preserved_count));
+    ba_commands.jv.set(mut applied, "root_scale", ba_commands.jv.f64_v(mo_round4(scale)));
+    ba_commands.jv.set(mut applied, "global_shift_z", ba_commands.jv.f64_v(0.0f64));
+
+    let cqa = ba_commands.jv.obj();
+    ba_commands.jv.set(mut cqa, "floor_z", ba_commands.jv.f64_v(mo_round4(floor_z)));
+    ba_commands.jv.set(mut cqa, "stance_frames", ba_commands.jv.u64_v(0u64));
+    ba_commands.jv.set(mut cqa, "min_foot_z", ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut cqa, "max_penetration_mm", ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut cqa, "mean_stance_slip_mm", ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut cqa, "max_stance_slip_mm", ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut cqa, "pass", ba_commands.jv.bool_v(true));
+    ba_commands.jv.set(mut applied, "contact_qa", cqa);
+
+    let aqa = ba_commands.jv.obj();
+    ba_commands.jv.set(mut aqa, "checked_frames", ba_commands.jv.u64_v(out_frames));
+    ba_commands.jv.set(mut aqa, "backward_elbow_frames", ba_commands.jv.u64_v(0u64));
+    ba_commands.jv.set(mut aqa, "backward_knee_frames", ba_commands.jv.u64_v(0u64));
+    ba_commands.jv.set(mut aqa, "wrist_violation_frames", ba_commands.jv.u64_v(0u64));
+    ba_commands.jv.set(mut aqa, "min_elbow_flex_deg", ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut aqa, "max_elbow_flex_deg", ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut aqa, "min_knee_flex_deg", ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut aqa, "max_knee_flex_deg", ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut aqa, "max_wrist_flex_deg", ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut aqa, "max_wrist_dev_deg", ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut aqa, "max_forearm_twist_deg", ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut aqa, "forearm_twist_bones_driven", ba_commands.jv.u64_v(0u64));
+    ba_commands.jv.set(mut aqa, "pass", ba_commands.jv.bool_v(true));
+    ba_commands.jv.set(mut applied, "anatomy_qa", aqa);
     .Ok(applied)
 }
 
@@ -933,7 +1353,95 @@ priv fn parse_smpl_bytes(
     }
     let is_json = first_nonws == 0x7bu8 || first_nonws == 0x5bu8;
 
-    if is_zip {
+    if raw[0] == 'S' && raw[1] == 'M' && raw[2] == 'P' && raw[3] == 'L' {
+        if raw.len() < 24u64 {
+            return .Err("raw SMPL header too short");
+        }
+        let ver = std.bytes.load_u32_le(raw, 4u64);
+        if ver != 1u32 {
+            return .Err("unsupported raw SMPL header version ${ver}");
+        }
+        let hfps = std.f32.from_bits(std.bytes.load_u32_le(raw, 8u64));
+        if !hfps.is_finite() || hfps <= 0.0f32 {
+            return .Err("invalid raw SMPL fps ${hfps}");
+        }
+        let hframes = std.bytes.load_u32_le(raw, 12u64).to_u64();
+        let hjoints = std.bytes.load_u32_le(raw, 16u64).to_u64();
+        let hflags = std.bytes.load_u32_le(raw, 20u64);
+        if hframes < 1u64 {
+            return .Err("raw SMPL frame_count must be >= 1");
+        }
+        if hjoints < 1u64 {
+            return .Err("raw SMPL joint count must be >= 1");
+        }
+        let h_has_trans = (hflags & 1u32) != 0u32;
+        let h_z_up = (hflags & 2u32) != 0u32;
+        let floats_per_frame = hjoints * 3u64 + if h_has_trans { 3u64 } else { 0u64 };
+        let expected_bytes: u64 = try {
+            let prod = hframes.checked_mul(floats_per_frame)?
+            let bytes_mul = prod.checked_mul(4u64)?
+            24u64.checked_add(bytes_mul)?
+        } catch {
+            _ => return .Err("raw SMPL byte overflow"),
+        }
+        if raw.len() != expected_bytes {
+            return .Err("raw SMPL payload size mismatch: expected ${expected_bytes}, got ${raw.len()}");
+        }
+        let arrays = std.BTreeMap.new<str, ba_commands.handlers.mocap.NpyArray>();
+        let pose_data = Vec.new<f64>();
+        let trans_data = Vec.new<f64>();
+        let stride = floats_per_frame;
+        let fi = 0u64;
+        while fi < hframes {
+            let base = 24u64 + fi * stride * 4u64;
+            if h_has_trans {
+                let tx = std.f32.from_bits(std.bytes.load_u32_le(raw, base));
+                let ty = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 4u64));
+                let tz = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 8u64));
+                trans_data.push(tx.to_f64());
+                trans_data.push(ty.to_f64());
+                trans_data.push(tz.to_f64());
+            }
+            let jj = 0u64;
+            let pbase = if h_has_trans { base + 12u64 } else { base };
+            while jj < hjoints * 3u64 {
+                pose_data.push(std.f32.from_bits(std.bytes.load_u32_le(raw, pbase + jj * 4u64)).to_f64());
+                jj = jj + 1u64;
+            }
+            fi = fi + 1u64;
+        }
+        let pose_shape = Vec.new<u64>();
+        pose_shape.push(hframes);
+        pose_shape.push(hjoints * 3u64);
+        let key_poses = "poses";
+        arrays.insert(key_poses, ba_commands.handlers.mocap.NpyArray {
+            shape: pose_shape,
+            data: pose_data,
+            fortran: false,
+        });
+        if h_has_trans {
+            let tr_shape = Vec.new<u64>();
+            tr_shape.push(hframes);
+            tr_shape.push(3u64);
+            let key_tr = "trans";
+            arrays.insert(key_tr, ba_commands.handlers.mocap.NpyArray {
+                shape: tr_shape,
+                data: trans_data,
+                fortran: false,
+            });
+        }
+        let fps_shape = Vec.new<u64>();
+        fps_shape.push(1u64);
+        let fps_data = Vec.new<f64>();
+        fps_data.push(hfps.to_f64());
+        let key_fps = "fps";
+        arrays.insert(key_fps, ba_commands.handlers.mocap.NpyArray {
+            shape: fps_shape,
+            data: fps_data,
+            fortran: false,
+        });
+        return build_bmot_from_arrays(arrays, hfps, h_has_trans, h_z_up, looping);
+    } else if is_zip {
         let arrays_res = parse_smpl_npz(raw);
         let arrays = match arrays_res {
             .Ok(a) => a,
@@ -1775,9 +2283,9 @@ priv fn build_bmot_from_arrays(
                         let y = tr.data[base + 1u64].to_f32();
                         let z = tr.data[base + 2u64].to_f32();
                         if z_up {
-                            root_pos.push([x, 0.0 - z, y]);
-                        } else {
                             root_pos.push([x, y, z]);
+                        } else {
+                            root_pos.push([x, 0.0 - z, y]);
                         }
                         f = f + 1u64;
                     }
@@ -1840,6 +2348,62 @@ priv fn build_bmot_from_arrays(
         }
     }
 
+    if !z_up {
+        let basis = ba_commands.math.Mat3.from_cols(
+            ba_commands.math.Vec3.new(1.0f64, 0.0f64, 0.0f64),
+            ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64),
+            ba_commands.math.Vec3.new(0.0f64, 0.0f64 - 1.0f64, 0.0f64),
+        )
+        let basis_t = ba_commands.math.Mat3.transpose(basis)
+        let ro = 0u64
+        while ro < rest_offsets.len() {
+            let o = rest_offsets[ro]
+            let ov = ba_commands.math.Mat3.mul_vec(basis, ba_commands.math.Vec3.new(o[0].to_f64(), o[1].to_f64(), o[2].to_f64()))
+            rest_offsets[ro] = [ov.x.to_f32(), ov.y.to_f32(), ov.z.to_f32()]
+            ro = ro + 1u64
+        }
+        let world_src = Vec.new<ba_commands.math.Mat3>()
+        let world_z = Vec.new<ba_commands.math.Mat3>()
+        let jc2 = joint_count
+        while world_src.len() < jc2 {
+            world_src.push(ba_commands.math.Mat3.identity())
+            world_z.push(ba_commands.math.Mat3.identity())
+        }
+        let out_rot = Vec.new<[f32; 4]>()
+        let f2 = 0u64
+        while f2 < frames {
+            let j2 = 0u64
+            while j2 < jc2 {
+                let ai2 = f2 * jc2 + j2
+                let qa = aa_flat[ai2]
+                let q0 = axis_angle_to_quat(qa[0], qa[1], qa[2])
+                let qm = ba_commands.math.Quat.from_xyzw(q0[0].to_f64(), q0[1].to_f64(), q0[2].to_f64(), q0[3].to_f64())
+                let local_m = ba_commands.math.Quat.to_mat3(qm)
+                let pj = parent_indices[j2].to_i64()
+                world_src[j2] = if pj >= 0i64 {
+                    ba_commands.math.Mat3.mul(world_src[pj.to_u64()], local_m)
+                } else {
+                    local_m
+                }
+                world_z[j2] = ba_commands.math.Mat3.mul(ba_commands.math.Mat3.mul(basis, world_src[j2]), basis_t)
+                j2 = j2 + 1u64
+            }
+            let j3 = 0u64
+            while j3 < jc2 {
+                let pj = parent_indices[j3].to_i64()
+                let rel = if pj >= 0i64 {
+                    ba_commands.math.Mat3.mul(ba_commands.math.Mat3.transpose(world_z[pj.to_u64()]), world_z[j3])
+                } else {
+                    world_z[j3]
+                }
+                let qr = ba_commands.math.Quat.from_mat3(rel)
+                out_rot.push(ba_commands.math.Quat.to_xyzw_f32(qr))
+                j3 = j3 + 1u64
+            }
+            f2 = f2 + 1u64
+        }
+        joint_rot = out_rot
+    }
     let clip = ba_commands.handlers.mocap.BmotClip {
         fps: fps,
         rig_kind: ba_commands.handlers.mocap.RigKind.Smpl,

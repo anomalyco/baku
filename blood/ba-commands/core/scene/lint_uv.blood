@@ -2143,22 +2143,6 @@ pub fn process_uv_layer(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.Object
         let msg = "UV coordinates outside [0,1] on ${obj.name} (${layer_name})"
         emit(mut findings, "uv_out_of_bounds", "atlas", SEV_WARNING, msg, obj.name, layer_name, out_of_bounds_max, 1.0, move d)
     }
-    let overlap_pairs = detect_overlaps(records, exempt)
-    for pi in 0..overlap_pairs.len() {
-        let a = overlap_pairs[pi].0
-        let b = overlap_pairs[pi].1
-        let ra = records[a]
-        let rb = records[b]
-        let d = ba_commands.jv.obj()
-        jset_u64(mut d, "triangle_a", a)
-        jset_u64(mut d, "triangle_b", b)
-        jset_u64(mut d, "face_a", ra.face)
-        jset_u64(mut d, "face_b", rb.face)
-        jset_str(mut d, "layer", layer_name)
-        let msg = "UV triangles overlap on ${obj.name} (${layer_name})"
-        let other = layer_name
-        emit(mut findings, "uv_overlap", "uv", SEV_WARNING, msg, obj.name, other, 1.0, 0.0, move d)
-    }
     let slot_textured = Vec.new<bool>()
     for s in 0..slot_info_idx.len() {
         let texd = false

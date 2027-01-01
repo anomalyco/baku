@@ -116,8 +116,13 @@ pub fn handle_lasso(
             if !ba_commands.path.exists(scene_path) {
                 return .Err(ba_commands.jv.err_not_found_hint("Scene file '$scene_path' not found", "Pass an existing .blend file path in 'scene'."))
             }
-            let temp_engine = match ba_commands.dom.NativeEngine.open(scene_path) {
+            let temp_engine = match ba_commands.dom.NativeEngine.new() {
                 .Ok(e) => e,
+                .Err(shim) => return .Err(ba_commands.core.support.shim(shim)),
+            }
+            temp_engine.gpu_on = ctx.engine.gpu_on
+            match ba_commands.core.session.open_engine_file(mut temp_engine, scene_path.clone()) {
+                .Ok(_) => {},
                 .Err(shim) => return .Err(ba_commands.core.support.shim(shim)),
             }
             let target_frame: i32 = resolve_target_frame(frame_param, meta_has_explicit, meta_frame, temp_engine.frame())
@@ -132,8 +137,13 @@ pub fn handle_lasso(
                     .Some(p) => p,
                     .None => return .Err(ba_commands.jv.err_internal("Lasso scene path missing")),
                 }
-                let temp_engine = match ba_commands.dom.NativeEngine.open(meta_scene) {
+                let temp_engine = match ba_commands.dom.NativeEngine.new() {
                     .Ok(e) => e,
+                    .Err(shim) => return .Err(ba_commands.core.support.shim(shim)),
+                }
+                temp_engine.gpu_on = ctx.engine.gpu_on
+                match ba_commands.core.session.open_engine_file(mut temp_engine, meta_scene.clone()) {
+                    .Ok(_) => {},
                     .Err(shim) => return .Err(ba_commands.core.support.shim(shim)),
                 }
                 let target_frame: i32 = resolve_target_frame(frame_param, true, meta_frame, temp_engine.frame())
@@ -185,6 +195,7 @@ pub fn handle_lasso(
         }
     }
 
+    let crop_json: std.json.Value = ba_commands.jv.null_v()
     if out_crop_path is .Some(crop_path) {
         let bbox_opt: Option<[f64; 4]> = match res.lasso_bbox_px.clone() {
             .Some(b) => .Some(b),
@@ -254,6 +265,18 @@ pub fn handle_lasso(
         if key_opt is .Some(k) {
             ctx.state.after_file_write(k)
         }
+        let crop_obj = ba_commands.jv.obj()
+        put_val(mut crop_obj, "path", ba_commands.jv.str_v(crop_path.clone()))
+        let rect_items = Vec.new<std.json.Value>()
+        rect_items.push(ba_commands.jv.u32_v(x0))
+        rect_items.push(ba_commands.jv.u32_v(y0))
+        rect_items.push(ba_commands.jv.u32_v(cw))
+        rect_items.push(ba_commands.jv.u32_v(ch))
+        put_val(mut crop_obj, "rect_px", ba_commands.jv.list_v(move rect_items))
+        put_val(mut crop_obj, "width", ba_commands.jv.u32_v(cw))
+        put_val(mut crop_obj, "height", ba_commands.jv.u32_v(ch))
+        put_val(mut crop_obj, "bytes", ba_commands.jv.u64_v(png_bytes.len()))
+        crop_json = crop_obj
         res.crop_path = .Some(crop_path.clone())
         res.out_path = .Some(crop_path)
     }
@@ -262,7 +285,7 @@ pub fn handle_lasso(
     let elapsed_ns: u64 = ba_commands.jv.elapsed_ns(started_ns, now_ns)
     res.elapsed_ms = ba_commands.jv.ns_to_ms_round3(elapsed_ns)
 
-    .Ok(lasso_result_json(res))
+    .Ok(lasso_result_json(res, note_opt.clone(), crop_json))
 }
 
 priv struct MetaInfo {
@@ -771,26 +794,47 @@ priv fn str_vec_v(items: Vec<str>) -> std.json.Value {
     ba_commands.jv.list_v(move out)
 }
 
-priv fn hit_objects_v(items: Vec<(str, u64)>) -> std.json.Value {
+priv fn hit_objects_v(items: Vec<(str, u64)>, rays_cast: u64, hit_count: u64) -> std.json.Value {
     let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let ray_denom: f64 = if rays_cast > 0u64 { rays_cast.to_f64() } else { 1.0 }
+    let hit_denom: f64 = if hit_count > 0u64 { hit_count.to_f64() } else { 1.0 }
     for i in 0..items.len() {
-        let pair: Vec<std.json.Value> = Vec.new<std.json.Value>()
-        pair.push(ba_commands.jv.str_v(items[i].0))
-        pair.push(ba_commands.jv.u64_v(items[i].1))
-        out.push(ba_commands.jv.list_v(move pair))
+        let row = ba_commands.jv.obj()
+        let count = items[i].1
+        let count_f = count.to_f64()
+        let coverage = std.f64.round((count_f / ray_denom) * 100.0 * 100.0) / 100.0
+        let share = std.f64.round((count_f / hit_denom) * 100.0 * 100.0) / 100.0
+        put_val(mut row, "name", ba_commands.jv.str_v(items[i].0.clone()))
+        put_val(mut row, "coverage_pct", ba_commands.jv.f64_v(coverage))
+        put_val(mut row, "hit_share_pct", ba_commands.jv.f64_v(share))
+        put_val(mut row, "hit_count", ba_commands.jv.u64_v(count))
+        out.push(row)
     }
     ba_commands.jv.list_v(move out)
 }
 
-priv fn lasso_result_json(res: ba_commands.svc.types.LassoResult) -> std.json.Value {
+priv fn lasso_result_json(res: ba_commands.svc.types.LassoResult, note_opt: Option<str>, crop_json: std.json.Value) -> std.json.Value {
     let out: std.json.Value = ba_commands.jv.obj()
     put_val(mut out, "hit", ba_commands.jv.bool_v(res.hit))
     put_val(mut out, "rays_cast", ba_commands.jv.u64_v(res.rays_cast))
     put_val(mut out, "hit_count", ba_commands.jv.u64_v(res.hit_count))
-    put_val(mut out, "hit_objects", hit_objects_v(res.hit_objects))
+    put_val(mut out, "hit_objects", hit_objects_v(res.hit_objects.clone(), res.rays_cast, res.hit_count))
     put_val(mut out, "center", opt_f64_3_v(res.center))
     put_val(mut out, "nearest", opt_f64_3_v(res.nearest))
     put_val(mut out, "normal", opt_f64_3_v(res.normal))
+    let bbox_v: std.json.Value = match res.bbox_min {
+        .Some(mn) => match res.bbox_max {
+            .Some(mx) => {
+                let b = ba_commands.jv.obj()
+                put_val(mut b, "min", ba_commands.jv.f64_3_v(mn))
+                put_val(mut b, "max", ba_commands.jv.f64_3_v(mx))
+                b
+            },
+            .None => ba_commands.jv.null_v(),
+        },
+        .None => ba_commands.jv.null_v(),
+    }
+    put_val(mut out, "bbox", bbox_v)
     put_val(mut out, "bbox_min", opt_f64_3_v(res.bbox_min))
     put_val(mut out, "bbox_max", opt_f64_3_v(res.bbox_max))
     put_val(mut out, "radius", ba_commands.jv.f64_v(res.radius))
@@ -803,6 +847,11 @@ priv fn lasso_result_json(res: ba_commands.svc.types.LassoResult) -> std.json.Va
     put_val(mut out, "lasso_bbox_norm", opt_f64_4_v(res.lasso_bbox_norm))
     put_val(mut out, "crop_path", ba_commands.jv.opt_str_v(res.crop_path))
     put_val(mut out, "out_path", ba_commands.jv.opt_str_v(res.out_path))
+    put_val(mut out, "crop", crop_json)
+    match note_opt {
+        .Some(n) => put_val(mut out, "note", ba_commands.jv.str_v(n)),
+        .None => {},
+    }
     put_val(mut out, "agent_prompt", ba_commands.jv.str_v(res.agent_prompt))
     put_val(mut out, "elapsed_ms", ba_commands.jv.f64_v(res.elapsed_ms))
     out

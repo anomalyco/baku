@@ -6763,7 +6763,19 @@ pub fn NativeEngine.object_inspect_at(e: NativeEngine, name: str, frame: Option<
     }
     ba_commands.jv.set(mut out, "modifiers", dp_modifiers_json_list(orig.clone()))
     ba_commands.jv.set(mut out, "constraints", dp_constraints_json_list(orig.clone()))
-    ba_commands.jv.set(mut out, "materials", dp_str_vec_v(dp_effective_materials(e, orig.clone())))
+    let eff_mats = dp_effective_materials(e, orig.clone())
+    let eff_mats_json = Vec.new<std.json.Value>()
+    let emi: u64 = 0u64
+    while emi < eff_mats.len() {
+        let emn = eff_mats[emi].clone()
+        if emn.len() > 0u64 {
+            eff_mats_json.push(ba_commands.jv.str_v(emn))
+        } else {
+            eff_mats_json.push(.Null)
+        }
+        emi = emi + 1u64
+    }
+    ba_commands.jv.set(mut out, "materials", ba_commands.jv.list_v(move eff_mats_json))
     ba_commands.jv.set(mut out, "custom_props", dp_idprops_json(orig.idprops.clone()))
     ba_commands.jv.set(mut out, "drivers", dp_drivers_for(e, orig.id, "object"))
     ba_commands.jv.set(mut out, "fcurves", dp_fcurves_json(e, orig.clone()))
@@ -6824,14 +6836,7 @@ priv fn dp_effective_materials(e: NativeEngine, o: ObjectData) -> Vec<str> {
             } else {
                 let i: u64 = 0u64
                 while i < o.material_slots.len() {
-                    let s: str = o.material_slots[i].clone()
-                    if s.len() > 0u64 {
-                        out.push(s)
-                    } else if i < m.materials.len() {
-                        out.push(m.materials[i].clone())
-                    } else {
-                        out.push(s)
-                    }
+                    out.push(o.material_slots[i].clone())
                     i = i + 1u64
                 }
             }
@@ -7218,12 +7223,64 @@ pub fn NativeEngine.inspect_overview(e: NativeEngine) -> Result<std.json.Value, 
         mi3 = mi3 + 1u64
     }
     ba_commands.jv.set(mut out, "materials", ba_commands.jv.list_v(move mats_out))
+    let root_idx_opt: Option<u64> = match dp_find_id_by_name(e.doc, Kind.Collection, s.master_collection.clone()) {
+        .Some(rid) => dp_find_idx_by_id(e.doc, Kind.Collection, rid),
+        .None => {
+            match dp_find_id_by_name(e.doc, Kind.Collection, "Scene Collection") {
+                .Some(rid2) => dp_find_idx_by_id(e.doc, Kind.Collection, rid2),
+                .None => {
+                    if e.doc.collections.len() > 0u64 { .Some(0u64) } else { .None }
+                }
+            }
+        }
+    }
+    let root_name: str = match root_idx_opt {
+        .Some(ri) => e.doc.collections[ri].name.clone(),
+        .None => ""
+    }
+    let parent_of = std.BTreeMap.new<str, str>()
+    let pc: u64 = 0u64
+    while pc < e.doc.collections.len() {
+        let pcol = e.doc.collections[pc].clone()
+        let pdisp: str = if pcol.name == root_name { "Scene Collection".clone() } else { pcol.name.clone() }
+        let pci: u64 = 0u64
+        while pci < pcol.children.len() {
+            parent_of.insert(pcol.children[pci].clone(), pdisp.clone())
+            pci = pci + 1u64
+        }
+        pc = pc + 1u64
+    }
+    let seen_cols = Vec.new<str>()
+    let linked_objs = Vec.new<str>()
+    let queue_names = Vec.new<str>()
+    let queue_disps = Vec.new<str>()
+    match root_idx_opt {
+        .Some(ri) => {
+            let rn = e.doc.collections[ri].name.clone()
+            seen_cols.push(rn.clone())
+            queue_names.push(rn)
+            queue_disps.push("Scene Collection".clone())
+        },
+        .None => {}
+    }
     let cols = Vec.new<std.json.Value>()
-    let k: u64 = 0u64
-    while k < e.doc.collections.len() {
-        let c = e.doc.collections[k].clone()
+    let qhead: u64 = 0u64
+    while qhead < queue_names.len() {
+        let cname = queue_names[qhead].clone()
+        let disp = queue_disps[qhead].clone()
+        qhead = qhead + 1u64
+        let cidx_opt: Option<u64> = match dp_find_id_by_name(e.doc, Kind.Collection, cname.clone()) {
+            .Some(cid) => dp_find_idx_by_id(e.doc, Kind.Collection, cid),
+            .None => .None
+        }
+        let cidx: u64 = match cidx_opt { .Some(x) => x, .None => continue }
+        let c = e.doc.collections[cidx].clone()
         let co = ba_commands.jv.obj()
-        ba_commands.jv.set(mut co, "name", ba_commands.jv.str_v(c.name.clone()))
+        ba_commands.jv.set(mut co, "name", ba_commands.jv.str_v(disp))
+        match parent_of.get_cloned(c.name.clone()) {
+            .Some(par) => { ba_commands.jv.set(mut co, "parent", ba_commands.jv.str_v(par)) },
+            .None => {}
+        }
         if c.hide_render { ba_commands.jv.set(mut co, "hide_render", .Bool { value: true }) }
         ba_commands.jv.set(mut co, "objects", ba_commands.jv.u64_v(c.objects.len()))
         let by_type = std.BTreeMap.new<str, Vec<str>>()
@@ -7234,6 +7291,13 @@ pub fn NativeEngine.inspect_overview(e: NativeEngine) -> Result<std.json.Value, 
                     match dp_find_idx_by_id(e.doc, Kind.Object, oid) {
                         .Some(obj_i) => {
                             let o2 = e.doc.objects[obj_i].clone()
+                            let lob = false
+                            let lj: u64 = 0u64
+                            while lj < linked_objs.len() {
+                                if linked_objs[lj] == o2.name { lob = true; break }
+                                lj = lj + 1u64
+                            }
+                            if !lob { linked_objs.push(o2.name.clone()) }
                             match by_type.get_cloned(o2.obj_type.clone()) {
                                 .Some(list_arg) => {
                                     let list = list_arg.clone()
@@ -7266,9 +7330,56 @@ pub fn NativeEngine.inspect_overview(e: NativeEngine) -> Result<std.json.Value, 
         }
         ba_commands.jv.set(mut co, "names", names_obj)
         cols.push(co)
-        k = k + 1u64
+        let chi: u64 = 0u64
+        while chi < c.children.len() {
+            let child = c.children[chi].clone()
+            let have = false
+            let sk: u64 = 0u64
+            while sk < seen_cols.len() {
+                if seen_cols[sk] == child { have = true; break }
+                sk = sk + 1u64
+            }
+            if !have {
+                seen_cols.push(child.clone())
+                queue_names.push(child.clone())
+                queue_disps.push(child)
+            }
+            chi = chi + 1u64
+        }
     }
     ba_commands.jv.set(mut out, "collections", ba_commands.jv.list_v(move cols))
+    let unlinked_cols = Vec.new<std.json.Value>()
+    let uci: u64 = 0u64
+    while uci < e.doc.collections.len() {
+        let ucn = e.doc.collections[uci].name.clone()
+        let have = false
+        let sk2: u64 = 0u64
+        while sk2 < seen_cols.len() {
+            if seen_cols[sk2] == ucn { have = true; break }
+            sk2 = sk2 + 1u64
+        }
+        if !have { unlinked_cols.push(ba_commands.jv.str_v(ucn)) }
+        uci = uci + 1u64
+    }
+    if unlinked_cols.len() > 0u64 {
+        ba_commands.jv.set(mut out, "collections_unlinked", ba_commands.jv.list_v(move unlinked_cols))
+    }
+    let unlinked_objs = Vec.new<std.json.Value>()
+    let uoi: u64 = 0u64
+    while uoi < e.doc.objects.len() {
+        let uon = e.doc.objects[uoi].name.clone()
+        let have = false
+        let lj2: u64 = 0u64
+        while lj2 < linked_objs.len() {
+            if linked_objs[lj2] == uon { have = true; break }
+            lj2 = lj2 + 1u64
+        }
+        if !have { unlinked_objs.push(ba_commands.jv.str_v(uon)) }
+        uoi = uoi + 1u64
+    }
+    if unlinked_objs.len() > 0u64 {
+        ba_commands.jv.set(mut out, "objects_unlinked", ba_commands.jv.list_v(move unlinked_objs))
+    }
 
     // parents: object and bone-parent forest
     let children_of = std.BTreeMap.new<str, Vec<str>>()
@@ -7279,7 +7390,7 @@ pub fn NativeEngine.inspect_overview(e: NativeEngine) -> Result<std.json.Value, 
         let o = e.doc.objects[poi].clone()
         match o.parent.clone() {
             .Some(pname) => {
-                if o.parent_type == "BONE" && o.parent_bone.len() > 0u64 {
+                if (o.parent_type == "BONE" || o.parent_bone.len() > 0u64) && o.parent_bone.len() > 0u64 {
                     let bones_opt = bone_children_of.get_cloned(pname.clone())
                     let bones = match bones_opt { .Some(b) => b, .None => std.BTreeMap.new<str, Vec<str>>() }
                     let list_opt = bones.get_cloned(o.parent_bone.clone())
@@ -8880,13 +8991,17 @@ pub fn NativeEngine.library_json(mut e: NativeEngine, op: str, payload: str) -> 
         }
     }
     let missing = Vec.new<std.json.Value>()
+    let loaded_count: u64 = loaded.len()
+    let missing_count: u64 = missing.len()
     let out = ba_commands.jv.obj()
     ba_commands.jv.set(mut out, "ok", .Bool { value: true })
     ba_commands.jv.set(mut out, "path", ba_commands.jv.str_v(abs_path.clone()))
     ba_commands.jv.set(mut out, "stored_path", ba_commands.jv.str_v(stored_path.clone()))
     ba_commands.jv.set(mut out, "mode", ba_commands.jv.str_v(mode.clone()))
     ba_commands.jv.set(mut out, "loaded", ba_commands.jv.list_v(move loaded))
+    ba_commands.jv.set(mut out, "loaded_count", ba_commands.jv.u64_v(loaded_count))
     ba_commands.jv.set(mut out, "handles", ba_commands.jv.list_v(move handles_out))
     ba_commands.jv.set(mut out, "missing", ba_commands.jv.list_v(move missing))
+    ba_commands.jv.set(mut out, "missing_count", ba_commands.jv.u64_v(missing_count))
     .Ok(ba_commands.jv.encode(out))
 }

@@ -2028,7 +2028,7 @@ priv fn closest_distance(a: Solid, b: Solid) -> Option<f64> {
             }
         }
     }
-    return .Some(best)
+    return .Some(std.f64.sqrt(best))
 }
 
 priv fn crossing_probe(

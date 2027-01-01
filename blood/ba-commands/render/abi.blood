@@ -3,7 +3,7 @@ namespace ba_commands.render.abi
 
 pub const ALLOWED_FORMATS: [str; 5] = ["PNG", "OPEN_EXR", "OPEN_EXR_MULTILAYER", "TIFF", "TGA"]
 pub const SUPPORTED_EXR_PASSES: str = "beauty, alpha, depth, normal, albedo, emission, diffuse_direct, glossy_direct, transmittance, holdout"
-priv const GPU_OPT_IN_HINT: str = "This session runs GPU-free (session.info gpu.reason says why) and never takes VRAM. Restart it with the GPU when the card is free: BAKU_GPU=1 ba --session <name> daemon restart (ba-daemon --gpu when launching the daemon directly). GPU-free sessions can still render with Cycles on the CPU (engine CYCLES)."
+pub const GPU_OPT_IN_HINT: str = "This session runs GPU-free (session.info gpu.reason says why) and never takes VRAM. Restart it with the GPU when the card is free: BAKU_GPU=1 ba --session <name> daemon restart (ba-daemon --gpu when launching the daemon directly). GPU-free sessions can still render with Cycles on the CPU (engine CYCLES)."
 
 pub struct RenderOverrides {
     pub preset: str
@@ -80,6 +80,21 @@ pub fn parse_passes(params: std.json.Value, fmt: str) -> Result<Vec<str>, ba_pro
     }
 }
 
+priv fn abi_current_frame(e: ba_commands.dom.NativeEngine) -> i32 {
+    let active = e.doc.active_scene_name
+    let i: u64 = 0u64
+    while i < e.doc.scenes.len() {
+        if e.doc.scenes[i].name == active {
+            return e.doc.scenes[i].frame_current
+        }
+        i = i + 1u64
+    }
+    if e.doc.scenes.len() > 0u64 {
+        return e.doc.scenes[0].frame_current
+    }
+    1i32
+}
+
 pub fn resolve_camera(e: ba_commands.dom.NativeEngine, requested: Option<str>) -> Result<(Option<str>, str, bool), ba_protocol.CommandError> {
     match requested {
         .Some(req) => {
@@ -107,6 +122,15 @@ pub fn resolve_camera(e: ba_commands.dom.NativeEngine, requested: Option<str>) -
             }
         }
         .None => ()
+    }
+    let cur_frame = abi_current_frame(e)
+    let marker_pair = ba_commands.shots.shots(e, cur_frame, cur_frame)
+    let marker_shots = marker_pair.0
+    if marker_shots.len() > 0u64 {
+        let cam = marker_shots[0].camera.clone()
+        if cam.len() > 0u64 {
+            return .Ok((.Some(cam), "marker", false))
+        }
     }
     match scene_camera(e) {
         .Some(cam) => .Ok((.Some(cam), "scene", false)),
@@ -148,12 +172,6 @@ pub fn apply_overrides(mut e: ba_commands.dom.NativeEngine, ov: RenderOverrides,
                 ))
             }
         }
-    }
-    if eng_name == "BLENDER_EEVEE" && !e.gpu_enabled() && !lazy_gpu_allowed {
-        return .Err(ba_commands.jv.err_state_hint(
-            "BLENDER_EEVEE renders need the GPU, but this daemon was started without GPU init (gpu = false)",
-            GPU_OPT_IN_HINT,
-        ))
     }
     if eng_name != "" {
         shim_res(move e.rna_set_str("scene.render.engine", eng_name), "scene.render.engine")?
@@ -255,11 +273,15 @@ pub fn native_render_one(mut ctx: ba_commands.state.CommandContext, ov: RenderOv
             return .Err(e)
         }
     }
-    let cam_tuple = match resolve_camera(ctx.engine, ov.camera) {
-        .Ok(t) => t,
-        .Err(e) => {
-            let _r = ctx.engine.restore(cp)
-            return .Err(e)
+    let cam_tuple = if ov.view_matrix is .Some(_) && ov.camera is .None {
+        (Option<str>.None, "view", false)
+    } else {
+        match resolve_camera(ctx.engine, ov.camera) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let _r = ctx.engine.restore(cp)
+                return .Err(e)
+            }
         }
     }
     let (cam_opt, cam_source, auto_camera) = cam_tuple

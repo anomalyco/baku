@@ -516,8 +516,8 @@ priv fn pt_types(types: Vec<str>) -> Vec<i64> {
     out
 }
 
-priv fn gpu_ready(e: ba_commands.dom.NativeEngine) -> bool needs { ba_commands.svc.gpu_geom.BakeGpuSvc } {
-    e.gpu_enabled() && ba_commands.svc.gpu_geom.BakeGpuSvc.available_gpu()
+priv fn gpu_ready(ctx: ba_commands.state.CommandContext) -> bool needs { ba_commands.svc.gpu_geom.BakeGpuSvc } {
+    ba_commands.physics.host.physics_gpu_enabled(ctx) && ba_commands.svc.gpu_geom.BakeGpuSvc.available_gpu()
 }
 
 priv fn no_cpu_solver(family: str) -> ba_protocol.CommandError {
@@ -704,7 +704,7 @@ priv fn bake_deformable(
     let reason = Option<str>.None
     if request.frame_step != 1i64 {
         reason = .Some("${label} requires frame_step: 1")
-    } else if !gpu_ready(ctx.engine) {
+    } else if !gpu_ready(ctx) {
         reason = .Some("${label} needs a GPU, and this session has none")
     }
     if reason is .Some(msg) {
@@ -749,11 +749,11 @@ priv fn bake_rigid(
             "Add the objects to the scene's rigid-body world with an ACTIVE body (a PASSIVE body keeps its own animation), or omit objects to key every ACTIVE body.",
         ).with_details(rigid_no_body_details(request.objects, world)))
     }
-    if !gpu_ready(ctx.engine) {
+    if !gpu_ready(ctx) {
         return .Err(ba_commands.physics.scene.state(
             "This session has no usable GPU for the rigid-body solver",
             "Enable the GPU for this session and make sure a wgpu adapter is available.",
-        ).with_details(rigid_no_gpu_details(ctx.engine.gpu_enabled())))
+        ).with_details(rigid_no_gpu_details(ba_commands.physics.host.physics_gpu_enabled(ctx))))
     }
     ba_commands.physics.rigid.run_bake(mut ctx, request.frame_start.to_i32(), request.frame_end.to_i32(), .Some(preset))
 }
@@ -813,7 +813,7 @@ priv fn bake_selected(
         let outcome_err = Option<str>.None
         if request.frame_step != 1i64 {
             outcome_err = .Some("GPU ${kind} bakes require frame_step: 1")
-        } else if !gpu_ready(ctx.engine) {
+        } else if !gpu_ready(ctx) {
             outcome_err = .Some("this session has no usable GPU")
         } else {
             let objs = objects.view_of()
@@ -1148,7 +1148,7 @@ pub fn handle_physics(
                 .Some(v) => v.clone(),
                 .None => ba_commands.jv.obj()
             }
-            ba_commands.physics.snow.bake(mut ctx, objs, request.frame_start.to_i32(), request.frame_end.to_i32(), gpu_snow)?
+            ba_commands.physics.snow.bake(mut ctx, objs, request.frame_start.to_i32(), request.frame_end.to_i32(), request.frame_step.to_i32(), gpu_snow)?
         } else if solver == "GPU" {
             return .Err(ba_commands.physics.scene.invalid(
                 "solver=GPU requires a single supported simulation family: this request selects ${join_strs(types)}",

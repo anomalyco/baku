@@ -577,6 +577,189 @@ priv fn sgb_snow_read_frame(dir: str, frame: u32, label: str, required: bool) ->
     }
 }
 
+priv fn sgb_snow_json_f32(obj: std.json.Value, key: str, fallback: f32) -> f32 {
+    match ba_commands.jv.f32_at(obj, key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn sgb_snow_json_u32(obj: std.json.Value, key: str, fallback: u32) -> u32 {
+    match ba_commands.jv.u32_at(obj, key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn sgb_snow_val_f32(v: std.json.Value) -> Option<f32> {
+    let o = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.f32_at(o, "v")
+}
+
+priv fn sgb_snow_sub(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !ba_commands.jv.has_non_null(obj, key) {
+        return .None
+    }
+    ba_commands.jv.get(obj, key)
+}
+
+priv fn sgb_snow_f32_2(obj: std.json.Value, key: str) -> Option<[f32; 2]> {
+    let v = match sgb_snow_sub(obj, key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let items = ba_commands.jv.items(v)
+    if items.len() != 2u64 {
+        return .None
+    }
+    let a = match sgb_snow_val_f32(items[0]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let b = match sgb_snow_val_f32(items[1]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some([a, b])
+}
+
+priv fn sgb_snow_f32_3(obj: std.json.Value, key: str) -> Option<[f32; 3]> {
+    let v = match sgb_snow_sub(obj, key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let items = ba_commands.jv.items(v)
+    if items.len() != 3u64 {
+        return .None
+    }
+    let a = match sgb_snow_val_f32(items[0]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let b = match sgb_snow_val_f32(items[1]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let c = match sgb_snow_val_f32(items[2]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some([a, b, c])
+}
+
+priv fn sgb_snow_f32_4(obj: std.json.Value, key: str) -> Option<[f32; 4]> {
+    let v = match sgb_snow_sub(obj, key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let items = ba_commands.jv.items(v)
+    if items.len() != 4u64 {
+        return .None
+    }
+    let a = match sgb_snow_val_f32(items[0]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let b = match sgb_snow_val_f32(items[1]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let c = match sgb_snow_val_f32(items[2]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let d = match sgb_snow_val_f32(items[3]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some([a, b, c, d])
+}
+
+priv fn sgb_snow_parse_cover(params: std.json.Value, depth_m: f32, seed: u32) -> ba_snow_gpu.CoverConfig {
+    let cc = ba_snow_gpu.CoverConfig.default()
+    if depth_m > 0.0f32 {
+        cc.depth_m = depth_m
+    }
+    cc.seed = seed
+    match sgb_snow_sub(params, "cover") {
+        .Some(cov) => {
+            cc.max_slope_deg = sgb_snow_json_f32(cov, "max_slope_deg", cc.max_slope_deg)
+            cc.edge_rounding_m = sgb_snow_json_f32(cov, "edge_rounding_m", cc.edge_rounding_m)
+            cc.overhang_m = sgb_snow_json_f32(cov, "overhang_m", cc.overhang_m)
+            cc.undulation = sgb_snow_json_f32(cov, "undulation", cc.undulation)
+            cc.undulation_scale_m = sgb_snow_json_f32(cov, "undulation_scale_m", cc.undulation_scale_m)
+            cc.grain = sgb_snow_json_f32(cov, "grain", cc.grain)
+            cc.clearance_m = sgb_snow_json_f32(cov, "clearance_m", cc.clearance_m)
+            cc.sky_exposure = sgb_snow_json_f32(cov, "sky_exposure", cc.sky_exposure)
+            match sgb_snow_f32_2(cov, "wind") {
+                .Some(w) => cc.wind = w,
+                .None => {}
+            }
+            cc.seed = sgb_snow_json_u32(cov, "seed", cc.seed)
+        },
+        .None => {}
+    }
+    cc
+}
+
+priv fn sgb_snow_parse_wind(params: std.json.Value) -> Option<ba_snow_gpu.WindConfig> {
+    let obj = match sgb_snow_sub(params, "wind") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let wc = ba_snow_gpu.WindConfig.default()
+    match sgb_snow_f32_3(obj, "velocity") {
+        .Some(v) => wc.velocity = v,
+        .None => {}
+    }
+    wc.gust = sgb_snow_json_f32(obj, "gust", wc.gust)
+    wc.turbulence = sgb_snow_json_f32(obj, "turbulence", wc.turbulence)
+    wc.eddy = sgb_snow_json_f32(obj, "eddy", wc.eddy)
+    wc.cell = sgb_snow_json_f32(obj, "cell", wc.cell)
+    wc.seed = sgb_snow_json_u32(obj, "seed", wc.seed)
+    .Some(wc)
+}
+
+priv fn sgb_snow_parse_fall(params: std.json.Value) -> Option<ba_snow_gpu.SnowfallConfig> {
+    let obj = match sgb_snow_sub(params, "fall") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let fc = ba_snow_gpu.SnowfallConfig.default()
+    fc.flakes = sgb_snow_json_u32(obj, "flakes", fc.flakes)
+    match sgb_snow_f32_2(obj, "size") {
+        .Some(v) => fc.size = v,
+        .None => {}
+    }
+    match sgb_snow_f32_4(obj, "mix") {
+        .Some(v) => fc.mix = v,
+        .None => {}
+    }
+    fc.accumulation = sgb_snow_json_f32(obj, "accumulation", fc.accumulation)
+    fc.material = sgb_snow_json_u32(obj, "material", fc.material)
+    fc.seed = sgb_snow_json_u32(obj, "seed", fc.seed)
+    .Some(fc)
+}
+
+priv fn sgb_snow_parse_powder(params: std.json.Value) -> Option<ba_snow_gpu.PowderConfig> {
+    let obj = match sgb_snow_sub(params, "powder") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let pc = ba_snow_gpu.PowderConfig.default()
+    pc.capacity = sgb_snow_json_u32(obj, "capacity", pc.capacity)
+    pc.threshold = sgb_snow_json_f32(obj, "threshold", pc.threshold)
+    pc.rate = sgb_snow_json_f32(obj, "rate", pc.rate)
+    match sgb_snow_f32_2(obj, "radius") {
+        .Some(v) => pc.radius = v,
+        .None => {}
+    }
+    pc.seed = sgb_snow_json_u32(obj, "seed", pc.seed)
+    .Some(pc)
+}
+
 priv fn sgb_snow_scene(req: ba_commands.svc.types.SnowSolveReq) -> Result<ba_snow_gpu.SnowSceneConfig, ba_protocol.CommandError> {
     let min_b = req.bounds_min
     let max_b = req.bounds_max
@@ -596,6 +779,72 @@ priv fn sgb_snow_scene(req: ba_commands.svc.types.SnowSolveReq) -> Result<ba_sno
         return .Err(ba_commands.jv.err_val("snow frame_start must be >= 0"))
     }
     let fps = if req.fps > 0.0f32 && std.f32.is_finite(req.fps) { req.fps } else { 24.0f32 }
+    let params = match req.params_json {
+        .Object { .. } => req.params_json.clone(),
+        _ => ba_commands.jv.obj(),
+    }
+    let material_res: Result<ba_snow_gpu.SnowMaterial, ba_snow_gpu.SnowError> = try ba_snow_gpu.SnowMaterial.named(req.material)
+    let material = match material_res {
+        .Ok(m) => m,
+        .Err(e) => return .Err(sgb_snow_err("preparing snow material", e)),
+    }
+    match sgb_snow_sub(params, "material_overrides") {
+        .Some(ov) => {
+            let entries = ba_commands.jv.entries(ov)
+            for i in 0..entries.len() {
+                let key = entries[i].0
+                let val = entries[i].1
+                if key == "sinter_time" && val is .Null {
+                    material.sinter_time = std.f32.INFINITY
+                    continue
+                }
+                let num = match sgb_snow_val_f32(val) {
+                    .Some(x) => x,
+                    .None => continue,
+                }
+                if key == "density" {
+                    material.density = num
+                } else if key == "youngs" {
+                    material.youngs = num
+                } else if key == "poisson" {
+                    material.poisson = num
+                } else if key == "stiffening" {
+                    material.stiffening = num
+                } else if key == "crush" {
+                    material.crush = num
+                } else if key == "crush_hardening" {
+                    material.crush_hardening = num
+                } else if key == "tensile" {
+                    material.tensile = num
+                } else if key == "cohesion" {
+                    material.cohesion = num
+                } else if key == "strength_hardening" {
+                    material.strength_hardening = num
+                } else if key == "friction_deg" {
+                    material.friction_deg = num
+                } else if key == "crack_opening" {
+                    material.crack_opening = num
+                } else if key == "crack_slip" {
+                    material.crack_slip = num
+                } else if key == "healing" {
+                    material.healing = num
+                } else if key == "sinter_time" {
+                    material.sinter_time = num
+                } else if key == "residual" {
+                    material.residual = num
+                } else if key == "displacement" {
+                    material.displacement = num
+                } else if key == "damping" {
+                    material.damping = num
+                } else if key == "variation" {
+                    material.variation = num
+                } else if key == "wetness" {
+                    material.wetness = num
+                }
+            }
+        },
+        .None => {}
+    }
     let sc = ba_snow_gpu.SnowSceneConfig.default()
     let solver = ba_snow_gpu.SnowConfig.default()
     solver.cell = req.cell
@@ -603,36 +852,92 @@ priv fn sgb_snow_scene(req: ba_commands.svc.types.SnowSolveReq) -> Result<ba_sno
     solver.min = min_b
     solver.max = max_b
     solver.substeps = req.substeps
-    sc.solver = move solver
-    let sx = max_b[0] - min_b[0]
-    let sy = max_b[1] - min_b[1]
-    let sz = max_b[2] - min_b[2]
-    let z = min_b[2] + sz * 0.25f32
-    let verts = Vec.new<[f32; 3]>()
-    verts.push([min_b[0], min_b[1], z])
-    verts.push([max_b[0], min_b[1], z])
-    verts.push([max_b[0], max_b[1], z])
-    verts.push([min_b[0], max_b[1], z])
-    let tris = Vec.new<[u32; 3]>()
-    tris.push([0u32, 1u32, 2u32])
-    tris.push([0u32, 2u32, 3u32])
-    let surf = ba_snow_gpu.Surface {
-        vertices: move verts
-        triangles: move tris
-        holds_snow: true
+    if req.has_gravity {
+        solver.gravity = req.gravity
     }
-    let surfaces = Vec.new<ba_snow_gpu.Surface>()
-    surfaces.push(move surf)
-    let ccfg = ba_snow_gpu.CoverConfig.default()
-    ccfg.seed = req.seed
-    ccfg.depth_m = std.f32.max(req.cell, std.f32.min(0.05f32, sz * 0.2f32))
-    let cover = ba_snow_gpu.Cover {
-        surfaces: move surfaces
-        config: move ccfg
+    let mats = Vec.new<ba_snow_gpu.SnowMaterial>()
+    mats.push(material)
+    solver.materials = mats
+    let colliders = Vec.new<ba_snow_gpu.SnowCollider>()
+    for i in 0..req.solid_meshes.len() {
+        let mesh = req.solid_meshes[i].clone()
+        let name = if i < req.solid_names.len() {
+            req.solid_names[i].clone()
+        } else {
+            "SnowSolid.${i}"
+        }
+        let shape: ba_snow_gpu.ColliderShape = .TriangleMesh(ba_snow_gpu.TriangleMeshData {
+            vertices: mesh.positions,
+            triangles: mesh.triangles,
+        })
+        colliders.push(ba_snow_gpu.SnowCollider.new(name, move shape))
     }
+    solver.colliders = colliders
+    sc.solver = solver
     let covers = Vec.new<ba_snow_gpu.Cover>()
-    covers.push(move cover)
-    sc.covers = move covers
+    let volumes = Vec.new<ba_snow_gpu.Volume>()
+    if req.receiver_meshes.len() > 0u64 {
+        let surfaces = Vec.new<ba_snow_gpu.Surface>()
+        for i in 0..req.receiver_meshes.len() {
+            let mesh = req.receiver_meshes[i].clone()
+            surfaces.push(ba_snow_gpu.Surface {
+                vertices: mesh.positions,
+                triangles: mesh.triangles,
+                holds_snow: true,
+            })
+        }
+        let ccfg = sgb_snow_parse_cover(params, req.depth_m, req.seed)
+        covers.push(ba_snow_gpu.Cover {
+            surfaces: surfaces,
+            config: ccfg,
+        })
+    }
+    for i in 0..req.volume_meshes.len() {
+        let mesh = req.volume_meshes[i].clone()
+        let surf = ba_snow_gpu.Surface {
+            vertices: mesh.positions,
+            triangles: mesh.triangles,
+            holds_snow: true,
+        }
+        volumes.push(ba_snow_gpu.Volume {
+            shape: .Mesh(surf),
+            velocity: [0.0f32, 0.0f32, 0.0f32],
+            material: 0u32,
+            at_rest: false,
+        })
+    }
+    if covers.len() == 0u64 && volumes.len() == 0u64 {
+        let sz = max_b[2] - min_b[2]
+        let z = min_b[2] + sz * 0.25f32
+        let verts = Vec.new<[f32; 3]>()
+        verts.push([min_b[0], min_b[1], z])
+        verts.push([max_b[0], min_b[1], z])
+        verts.push([max_b[0], max_b[1], z])
+        verts.push([min_b[0], max_b[1], z])
+        let tris = Vec.new<[u32; 3]>()
+        tris.push([0u32, 1u32, 2u32])
+        tris.push([0u32, 2u32, 3u32])
+        let surf = ba_snow_gpu.Surface {
+            vertices: verts,
+            triangles: tris,
+            holds_snow: true,
+        }
+        let surfaces = Vec.new<ba_snow_gpu.Surface>()
+        surfaces.push(surf)
+        let ccfg = sgb_snow_parse_cover(params, req.depth_m, req.seed)
+        if req.depth_m <= 0.0f32 {
+            ccfg.depth_m = std.f32.max(req.cell, std.f32.min(0.05f32, sz * 0.2f32))
+        }
+        covers.push(ba_snow_gpu.Cover {
+            surfaces: surfaces,
+            config: ccfg,
+        })
+    }
+    sc.covers = covers
+    sc.volumes = volumes
+    sc.wind = sgb_snow_parse_wind(params)
+    sc.fall = sgb_snow_parse_fall(params)
+    sc.powder = sgb_snow_parse_powder(params)
     .Ok(sc)
 }
 

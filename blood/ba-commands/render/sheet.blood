@@ -65,6 +65,43 @@ pub struct ComposedSheetInfo {
     pub bytes: u64,
 }
 
+priv fn sheet_validate_device(
+    e: ba_commands.dom.NativeEngine,
+    ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let raw: str = match ba_commands.jv.text_opt(params, "device")? {
+        .Some(s) => s.clone(),
+        .None => "".clone(),
+    }
+    let dev_up = ba_commands.jv.upper(raw.clone())
+    if dev_up != "" && dev_up != "AUTO" {
+        let is_cpu = dev_up == "CPU"
+        let is_gpu = dev_up == "GPU" || dev_up == "OPTIX" || dev_up == "CUDA" || dev_up == "HIP" || dev_up == "METAL"
+        if !is_cpu && !is_gpu {
+            return .Err(ba_commands.jv.err_val_hint(
+                "Unknown device '${raw}'",
+                "Use AUTO (the scene's device), CPU, GPU, OPTIX, CUDA, HIP, or METAL.",
+            ))
+        }
+        if is_gpu && !e.gpu_enabled() {
+            let lazy = ba_commands.render_executor.enabled()
+                || (ctx.config.gpu != ba_protocol.GpuMode.Off
+                    && match ctx.state.gpu_renderer_state.clone() {
+                        .Some(rsv) => ba_commands.jv.bool_or(rsv, "enabled", false),
+                        .None => false,
+                    })
+            if !lazy {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "device ${raw} needs the GPU, but this daemon was started without GPU init (gpu = false)",
+                    ba_commands.render.abi.GPU_OPT_IN_HINT,
+                ))
+            }
+        }
+    }
+    .Ok(())
+}
+
 pub fn handle_contact_sheet(
     mut ctx: ba_commands.state.CommandContext,
     params: std.json.Value,
@@ -77,6 +114,7 @@ pub fn handle_contact_sheet(
     if has_images {
         return contact_sheet_from_images(mut ctx, params, started)
     }
+    sheet_validate_device(ctx.engine, ctx, params)?
     let checkpoint = ctx.engine.checkpoint()
     let result = handle_scene_sheet(mut ctx, params, started)
     ctx.engine.restore(checkpoint)
@@ -883,11 +921,13 @@ priv fn auto_cols_for(n: u64) -> i32 {
 }
 
 priv fn auto_label_scale(w: u32, h: u32) -> u32 {
-    let m = if w < h { w } else { h }
-    if m >= 512u32 {
-        2u32
-    } else {
+    let a = w / 160u32
+    let b = h / 90u32
+    let m = if a < b { a } else { b }
+    if m < 1u32 {
         1u32
+    } else {
+        m
     }
 }
 
@@ -912,7 +952,7 @@ priv fn label_band_height(pos: SheetLabelPos, label_scale: u32) -> u32 {
     match pos {
         .Above => {
             let s = if label_scale > 0u32 { label_scale } else { 1u32 }
-            s * 8u32 + 4u32
+            11u32 * s
         }
         _ => 0u32,
     }
@@ -923,7 +963,7 @@ priv fn title_strip_height(title: Option<str>, label_scale: u32) -> u32 {
         .Some(t) => {
             if t.len() > 0u64 {
                 let s = if label_scale > 0u32 { label_scale } else { 1u32 }
-                s * 12u32 + 8u32
+                11u32 * s
             } else {
                 0u32
             }
@@ -2407,6 +2447,7 @@ priv fn scene_sheet_go(
     started: u64,
     isolation_active: bool,
 ) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    sheet_validate_device(ctx.engine, ctx, params)?
     let scene_start = scene_i32(ctx.engine, "scene.frame_start", 1)
     let scene_end = scene_i32(ctx.engine, "scene.frame_end", 250)
     let (chosen, source, cameras) = sheet_source(ctx.engine, params, scene_start, scene_end)?

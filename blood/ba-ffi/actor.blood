@@ -369,6 +369,174 @@ priv fn act_check_value(kind: u32, v: [f32; 4], id: u32) -> [f32; 4] fails { Ffi
     v
 }
 
+priv const act_decl_prop_key: str = "ba_actor_channels"
+
+priv fn act_decl_encode(decls: [ba_ext.NativeChannelInfo]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64 + decls.len() * 48u64)
+    b.push_u32_le(decls.len().to_u32())
+    for i in 0u64..decls.len() {
+        let dc = decls[i]
+        let nb = std.bytes.of_str(dc.name.clone())
+        b.push_u32_le(nb.len().to_u32())
+        b.push_bytes(nb)
+        b.push_u32_le(ba_ext.ChannelKind.code(dc.kind))
+        b.push_u32_le(dc.flags)
+        for k in 0u64..4u64 {
+            b.push_u32_le(std.f32.to_bits(dc.value[k]))
+        }
+        b.push_u32_le(std.f32.to_bits(dc.range[0u64]))
+        b.push_u32_le(std.f32.to_bits(dc.range[1u64]))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn act_decl_decode(data: [u8]) -> Option<Vec<ba_ext.NativeChannelInfo>> {
+    if data.len() < 4u64 {
+        return .None
+    }
+    let count = load_u32_le(data, 0u64).to_u64()
+    let pos = 4u64
+    if count > (data.len() - pos) / 44u64 + 1u64 {
+        return .None
+    }
+    let out = Vec.with_capacity<ba_ext.NativeChannelInfo>(count)
+    for _ in 0u64..count {
+        if pos + 4u64 > data.len() {
+            return .None
+        }
+        let slen = load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if slen > data.len() - pos {
+            return .None
+        }
+        let slice = data[pos..pos + slen].to_vec()
+        pos += slen
+        let name_res = try std.text.from_utf8(slice)
+        let name = match name_res {
+            .Ok(s) => s,
+            .Err(_) => return .None,
+        }
+        if pos + 44u64 > data.len() {
+            return .None
+        }
+        let code = load_u32_le(data, pos)
+        pos += 4u64
+        let flags = load_u32_le(data, pos)
+        pos += 4u64
+        let value: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        for k in 0u64..4u64 {
+            value[k] = std.f32.from_bits(load_u32_le(data, pos))
+            pos += 4u64
+        }
+        let range: [f32; 2] = [std.f32.from_bits(load_u32_le(data, pos)), 0.0f32]
+        pos += 4u64
+        range[1u64] = std.f32.from_bits(load_u32_le(data, pos))
+        pos += 4u64
+        let kind = match ba_ext.ChannelKind.from_code(code) {
+            .Some(k) => k,
+            .None => return .None,
+        }
+        out.push(ba_ext.NativeChannelInfo {
+            name: name
+            kind: kind
+            flags: flags
+            value: value
+            range: range
+        })
+    }
+    .Some(out)
+}
+
+priv fn act_store_declared_prop(mut st: SceneState, entity: str, decls: [ba_ext.NativeChannelInfo]) {
+    if act_find_object_idx(st, entity) is .Some(oi) {
+        if decls.len() == 0u64 {
+            let _ = st.objects[oi].idprops.remove(act_decl_prop_key.clone())
+        } else {
+            let bytes = act_decl_encode(decls)
+            st.objects[oi].idprops.insert(act_decl_prop_key.clone(), IdProp.Bytes { value: bytes })
+        }
+    }
+}
+
+priv fn act_declared_for(st: SceneState, b: ActorBinding) -> Vec<ba_ext.NativeChannelInfo> {
+    if !b.declared_channels.is_empty() {
+        return b.declared_channels.clone()
+    }
+    if act_find_object_idx(st, b.entity) is .Some(oi) {
+        if st.objects[oi].idprops.get_cloned(act_decl_prop_key.clone()) is .Some(prop) {
+            if prop.as_bytes() is .Some(bytes) {
+                if act_decl_decode(bytes.view_of()) is .Some(v) {
+                    return v
+                }
+            }
+        }
+    }
+    Vec.new<ba_ext.NativeChannelInfo>()
+}
+
+priv fn act_decl_find(decls: [ba_ext.NativeChannelInfo], name: str) -> Option<ba_ext.NativeChannelInfo> {
+    for i in 0u64..decls.len() {
+        if decls[i].name == name {
+            return .Some(decls[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn act_decl_has(decls: [ba_ext.NativeChannelInfo], name: str) -> bool {
+    for i in 0u64..decls.len() {
+        if decls[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn act_object_stored_channel(st: SceneState, entity: str, name: str, width: u64) -> Option<[f32; 4]> {
+    let .Some(oi) = act_find_object_idx(st, entity.clone()) else {
+        return .None
+    }
+    let .Some(prop) = st.objects[oi].idprops.get_cloned(name.clone()) else {
+        return .None
+    }
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let ok = match prop {
+        .Float { value } => {
+            if width != 1u64 { false } else { out[0u64] = value.to_f32(); true }
+        },
+        .Int { value } => {
+            if width != 1u64 { false } else { out[0u64] = value.to_f32(); true }
+        },
+        .Bool { value } => {
+            if width != 1u64 { false } else { out[0u64] = if value { 1.0f32 } else { 0.0f32 }; true }
+        },
+        .Vec3 { value } => {
+            if width != 3u64 { false } else {
+                out[0u64] = value[0u64]
+                out[1u64] = value[1u64]
+                out[2u64] = value[2u64]
+                true
+            }
+        },
+        .Vec4 { value } => {
+            if width != 4u64 { false } else {
+                for k in 0u64..4u64 { out[k] = value[k] }
+                true
+            }
+        },
+        _ => false,
+    }
+    if !ok {
+        return .None
+    }
+    if !(std.f32.is_finite(out[0u64]) && std.f32.is_finite(out[1u64])
+        && std.f32.is_finite(out[2u64]) && std.f32.is_finite(out[3u64]))
+    {
+        return .None
+    }
+    .Some(out)
+}
+
 priv fn act_channel_index(b: ActorBinding, name: str) -> Option<u64> {
     for i in 0u64..b.channels.len() {
         if b.channels[i].name == name { return .Some(i) }
@@ -376,11 +544,18 @@ priv fn act_channel_index(b: ActorBinding, name: str) -> Option<u64> {
     .None
 }
 
-priv fn act_unknown_channel_error(entity: str, eval_id: str, name: str, b: ActorBinding) -> FfiError {
+priv fn act_unknown_channel_error(entity: str, eval_id: str, name: str, b: ActorBinding, decls: [ba_ext.NativeChannelInfo]) -> FfiError {
     let valid = ""
-    for i in 0u64..b.channels.len() {
-        if i > 0u64 { valid.push(", ") }
-        valid.push(b.channels[i].name.clone())
+    if decls.len() > 0u64 {
+        for i in 0u64..decls.len() {
+            if i > 0u64 { valid.push(", ") }
+            valid.push(decls[i].name.clone())
+        }
+    } else {
+        for i in 0u64..b.channels.len() {
+            if i > 0u64 { valid.push(", ") }
+            valid.push(b.channels[i].name.clone())
+        }
     }
     err_invalid("unknown channel '$name' for actor '$entity' (evaluator '$eval_id'); valid channels: $valid")
 }
@@ -391,16 +566,35 @@ priv fn act_claim(mut st: SceneState, actor_idx: u64, name: str, kind: u32) fail
     }
     let entity = st.actors[actor_idx].entity.clone()
     let b = st.actors[actor_idx].clone()
-    match act_channel_index(b, name) {
-        .Some(ci) => {
-            let known = b.channels[ci].kind
+    let decls = act_declared_for(st, b.clone())
+    let known_opt: Option<u32> = match act_decl_find(decls.view_of(), name.clone()) {
+        .Some(dc) => .Some(ba_ext.ChannelKind.code(dc.kind)),
+        .None => match act_channel_index(b.clone(), name.clone()) {
+            .Some(ci) => .Some(b.channels[ci].kind),
+            .None => .None,
+        },
+    }
+    match known_opt {
+        .Some(known) => {
             if known != kind {
                 let expected = act_kind_name(known)
                 let got = act_kind_name(kind)
                 fail err_invalid("channel '$name' on actor '$entity' expects kind $expected, got $got")
             }
+            if act_channel_index(b.clone(), name.clone()) is .None {
+                st.actors[actor_idx].channels.push(ActorChannel {
+                    name: name.clone(),
+                    kind: kind,
+                    value: Vec.new<f32>(),
+                    text: "",
+                    keys: Vec.new<ActorChannelKey>(),
+                })
+            }
         },
         .None => {
+            if !decls.is_empty() {
+                fail act_unknown_channel_error(entity, b.ext_id, name, b, decls.view_of())
+            }
             st.actors[actor_idx].channels.push(ActorChannel {
                 name: name.clone(),
                 kind: kind,
@@ -681,26 +875,333 @@ priv fn act_sample_channel(ch: ActorChannel, frame: f32, fps: f32) -> act_channe
 priv fn act_channel_get_inner(st: SceneState, entity: str, name: str, frame: f32) -> BaChannelValue fails { FfiError } {
     let idx = act_require_bound(st, entity)?
     let b = st.actors[idx].clone()
-    let ci = match act_channel_index(b, name) {
-        .Some(v) => v,
-        .None => {
-            if b.channels.is_empty() {
-                fail err_invalid("actor '$entity' has no channel '$name'")
-            }
-            fail act_unknown_channel_error(entity, b.ext_id, name, b)
-        },
-    }
-    let ch = b.channels[ci].clone()
+    let decls = act_declared_for(st, b.clone())
     let fps_raw = if std.f32.is_finite(st.fps) && st.fps > 0.0f32 { st.fps / std.f32.max(st.fps_base, 1e-6f32) } else { 24.0f32 }
     let fps = if std.f32.is_finite(fps_raw) && fps_raw > 0.0f32 { fps_raw } else { 24.0f32 }
-    let sample = act_sample_channel(ch, frame, fps)
-    BaChannelValue {
-        name_hash: act_channel_hash(ch.name),
-        kind: ch.kind,
-        reserved: 0u32,
-        v: sample.v,
-        id: sample.id,
-        previous_id: sample.previous_id,
+    match act_channel_index(b.clone(), name.clone()) {
+        .Some(ci) => {
+            let ch = b.channels[ci].clone()
+            let width = act_kind_width(ch.kind)
+            let rest = if ch.value.len() > 0u64 {
+                act_pad_width(ch.value.view_of(), width)
+            } else {
+                match act_object_stored_channel(st, entity.clone(), name.clone(), width) {
+                    .Some(sv) => sv,
+                    .None => match act_decl_find(decls.view_of(), name.clone()) {
+                        .Some(dc) => dc.value,
+                        .None => act_default_value(ch.kind),
+                    },
+                }
+            }
+            let ch2 = ActorChannel {
+                name: ch.name.clone(),
+                kind: ch.kind,
+                value: act_vec_from4(rest, width),
+                text: ch.text.clone(),
+                keys: ch.keys.clone(),
+            }
+            let sample = act_sample_channel(ch2, frame, fps)
+            BaChannelValue {
+                name_hash: act_channel_hash(ch.name),
+                kind: ch.kind,
+                reserved: 0u32,
+                v: sample.v,
+                id: sample.id,
+                previous_id: sample.previous_id,
+            }
+        },
+        .None => match act_decl_find(decls.view_of(), name.clone()) {
+            .Some(dc) => {
+                let code = ba_ext.ChannelKind.code(dc.kind)
+                let width = act_kind_width(code)
+                let rest = match act_object_stored_channel(st, entity.clone(), name.clone(), width) {
+                    .Some(sv) => sv,
+                    .None => dc.value,
+                }
+                let sample = act_sample_channel(ActorChannel {
+                    name: name.clone(),
+                    kind: code,
+                    value: act_vec_from4(rest, width),
+                    text: "",
+                    keys: Vec.new<ActorChannelKey>(),
+                }, frame, fps)
+                BaChannelValue {
+                    name_hash: act_channel_hash(name.clone()),
+                    kind: code,
+                    reserved: 0u32,
+                    v: sample.v,
+                    id: sample.id,
+                    previous_id: sample.previous_id,
+                }
+            },
+            .None => {
+                if decls.is_empty() {
+                    fail err_invalid("actor '$entity' has no channel '$name'")
+                }
+                fail act_unknown_channel_error(entity, b.ext_id, name, b, decls.view_of())
+            },
+        },
+    }
+}
+
+priv fn act_frame_u32(frame: f32) -> u32 {
+    if !std.f32.is_finite(frame) { return 0u32 }
+    let r = std.f32.round(frame)
+    if r <= 0.0f32 { return 0u32 }
+    if r >= 4294967295.0f32 { return std.u32.MAX }
+    r.to_u32()
+}
+
+priv fn act_ctx_hidden_add(mut out: Vec<str>, mut seen: Vec<str>, name: str) {
+    if name.is_empty() { return }
+    for i in 0u64..seen.len() {
+        if seen[i] == name { return }
+    }
+    seen.push(name.clone())
+    out.push(name.clone())
+}
+
+priv fn act_ctx_bone_put(mut out: Vec<lm_ActorCtxBone>, name: str, kind: u32, v: [f32; 4]) {
+    for i in 0u64..out.len() {
+        if out[i].name == name {
+            out[i].kind = kind
+            out[i].v = v
+            return
+        }
+    }
+    out.push(lm_ActorCtxBone { name: name.clone(), kind: kind, v: v })
+}
+
+priv fn act_quat_len_ok(q: Quat) -> bool {
+    if !std.f32.is_finite(q.x) || !std.f32.is_finite(q.y) || !std.f32.is_finite(q.z) || !std.f32.is_finite(q.w) {
+        return false
+    }
+    q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w > 1e-12f32
+}
+
+priv fn act_rot_of(m: Mat4) -> Mat4 {
+    let cx = Vec3.new(m.m[0u64], m.m[1u64], m.m[2u64])
+    let cy = Vec3.new(m.m[4u64], m.m[5u64], m.m[6u64])
+    let cz = Vec3.new(m.m[8u64], m.m[9u64], m.m[10u64])
+    let lx = cx.length()
+    let ly = cy.length()
+    let lz = cz.length()
+    let nx = if lx > 1e-12f32 { Vec3.new(cx.x / lx, cx.y / lx, cx.z / lx) } else { Vec3.unit_x() }
+    let ny = if ly > 1e-12f32 { Vec3.new(cy.x / ly, cy.y / ly, cy.z / ly) } else { Vec3.unit_y() }
+    let nz = if lz > 1e-12f32 { Vec3.new(cz.x / lz, cz.y / lz, cz.z / lz) } else { Vec3.unit_z() }
+    Mat4.from_cols(
+        [nx.x, nx.y, nx.z, 0.0f32],
+        [ny.x, ny.y, ny.z, 0.0f32],
+        [nz.x, nz.y, nz.z, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+}
+
+priv fn act_rot_transpose(r: Mat4) -> Mat4 {
+    Mat4 { m: [
+        r.m[0u64], r.m[4u64], r.m[8u64], 0.0f32,
+        r.m[1u64], r.m[5u64], r.m[9u64], 0.0f32,
+        r.m[2u64], r.m[6u64], r.m[10u64], 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ] }
+}
+
+priv fn act_ik_local_quat(arm: ArmatureData, mats: Vec<Mat4>, index: u64) -> Option<Quat> {
+    if index >= arm.bones.len() || index >= mats.len() {
+        return .None
+    }
+    let bone = arm.bones[index].clone()
+    let pose_rot = act_rot_of(mats[index])
+    let local = if bone.parent >= 0i32 {
+        let pidx = bone.parent.to_u64()
+        if pidx >= mats.len() {
+            return .None
+        }
+        let parent_rot = act_rot_of(mats[pidx])
+        act_rot_transpose(parent_rot).mul(pose_rot)
+    } else {
+        let rest = armature_rest_matrix(bone.clone())
+        act_rot_transpose(act_rot_of(rest)).mul(pose_rot)
+    }
+    let q = Mat4.to_quat(local).normalize()
+    if act_quat_len_ok(q) { .Some(q) } else { .None }
+}
+
+priv fn act_build_eval_ctx(st: SceneState, b: ActorBinding, frame: f32) -> lm_ActorEvalCtx {
+    let fps_raw = if std.f32.is_finite(st.fps) && st.fps > 0.0f32 { st.fps / std.f32.max(st.fps_base, 1e-6f32) } else { 24.0f32 }
+    let fps = if std.f32.is_finite(fps_raw) && fps_raw > 0.0f32 { fps_raw } else { 24.0f32 }
+    let has_world = false
+    let world: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    ]
+    let oi_opt = act_find_object_idx(st, b.entity.clone())
+    if oi_opt is .Some(oi) {
+        if (b.flags & BA_EXT_ACTOR_PLACED) != 0u32 {
+            let w_res = try sim_object_world_matrix_at(st, st.objects[oi].id, act_frame_u32(frame))
+            match w_res {
+                .Ok(m) => {
+                    world = m.to_affine_3x4()
+                    has_world = true
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    let hidden = Vec.new<str>()
+    let seen_hidden = Vec.new<str>()
+    for i in 0u64..b.parts.len() {
+        let pname = b.parts[i].0.clone()
+        let pid = b.parts[i].1
+        let actor_hidden = for rec in b.actor_hidden_records.clone() {
+            if rec.0 == pname { break true }
+        } else { false }
+        if actor_hidden { continue }
+        let hidden_by_actor = for rec in b.part_records.clone() {
+            if rec.name == pname { break rec.hidden is .Some(true) }
+        } else { false }
+        if st.find_object_idx(pid) is .Some(poi) {
+            let obj = st.objects[poi].clone()
+            if obj.hidden_viewport || (obj.hidden_render && !hidden_by_actor) {
+                act_ctx_hidden_add(mut hidden, mut seen_hidden, pname.clone())
+            }
+        }
+    }
+    for i in 0u64..b.part_records.len() {
+        let rec = b.part_records[i].clone()
+        let actor_hidden = for arec in b.actor_hidden_records.clone() {
+            if arec.0 == rec.name { break true }
+        } else { false }
+        if actor_hidden { continue }
+        if act_find_object_idx(st, rec.object.clone()) is .Some(poi) {
+            let obj = st.objects[poi].clone()
+            let hidden_by_actor = rec.hidden is .Some(true)
+            if obj.hidden_viewport || (obj.hidden_render && !hidden_by_actor) {
+                act_ctx_hidden_add(mut hidden, mut seen_hidden, rec.name.clone())
+            }
+        }
+    }
+    for i in 0u64..b.hidden_parts.len() {
+        act_ctx_hidden_add(mut hidden, mut seen_hidden, b.hidden_parts[i].clone())
+    }
+    for i in 0u64..b.deleted_records.len() {
+        act_ctx_hidden_add(mut hidden, mut seen_hidden, b.deleted_records[i].0.clone())
+    }
+    for i in 0u64..b.deleted_parts.len() {
+        act_ctx_hidden_add(mut hidden, mut seen_hidden, b.deleted_parts[i].clone())
+    }
+    let stored = Vec.new<lm_ActorCtxStored>()
+    if oi_opt is .Some(oi) {
+        for entry in st.objects[oi].idprops.clone().into_entries() {
+            let nm = entry.0.clone()
+            match entry.1 {
+                .Float { value } => stored.push(lm_ActorCtxStored { name: nm, width: 1u32, v: [value.to_f32(), 0.0f32, 0.0f32, 0.0f32] }),
+                .Int { value } => stored.push(lm_ActorCtxStored { name: nm, width: 1u32, v: [value.to_f32(), 0.0f32, 0.0f32, 0.0f32] }),
+                .Vec3 { value } => stored.push(lm_ActorCtxStored { name: nm, width: 3u32, v: [value[0u64], value[1u64], value[2u64], 0.0f32] }),
+                .Vec4 { value } => stored.push(lm_ActorCtxStored { name: nm, width: 4u32, v: [value[0u64], value[1u64], value[2u64], value[3u64]] }),
+                _ => {},
+            }
+        }
+    }
+    let bones = Vec.new<lm_ActorCtxBone>()
+    if (b.flags & BA_EXT_ACTOR_RIG) != 0u32 && oi_opt is .Some(oi) {
+        if st.objects[oi].kind == BA_OBJ_ARMATURE && st.objects[oi].data_id is .Some(did) {
+            if st.find_armature_idx(did) is .Some(ai) {
+                let arm = st.armatures[ai].clone()
+                let mats = Vec.new<Mat4>()
+                let eres = try eval_armature_local(st, b.entity.clone(), frame)
+                match eres {
+                    .Ok(list) => {
+                        for item in list {
+                            mats.push(Mat4 { m: item.1 })
+                        }
+                    },
+                    .Err(_) => {},
+                }
+                for bi in 0u64..arm.bones.len() {
+                    let bd = arm.bones[bi].clone()
+                    let has_keys = !bd.keys.is_empty() || !bd.frac_keys.is_empty() || !bd.layer_keys.is_empty()
+                    let pose_q = Quat.from_xyzw(bd.pose_quat).normalize()
+                    let held_q = act_quat_len_ok(pose_q) && (std.f32.abs(pose_q.w - 1.0f32) > 1e-6f32
+                        || std.f32.abs(pose_q.x) > 1e-6f32 || std.f32.abs(pose_q.y) > 1e-6f32 || std.f32.abs(pose_q.z) > 1e-6f32)
+                    let held_at = std.f32.abs(bd.pose_loc[0u64]) > 1e-6f32
+                        || std.f32.abs(bd.pose_loc[1u64]) > 1e-6f32 || std.f32.abs(bd.pose_loc[2u64]) > 1e-6f32
+                    let sample = armature_bone_sample(bd.clone(), frame)
+                    let q = sample.0.normalize()
+                    let loc = sample.1
+                    if has_keys {
+                        let combine = for lk in bd.layer_keys {
+                            if lk.blend_mode == 1u32 || lk.blend_mode == 4u32 { break true }
+                        } else { false }
+                        if combine {
+                            if act_quat_len_ok(q) {
+                                act_ctx_bone_put(mut bones, "bone:${bd.name}", 2u32, [q.x, q.y, q.z, q.w])
+                            }
+                            if held_at || std.f32.abs(loc[0u64]) > 1e-6f32 || std.f32.abs(loc[1u64]) > 1e-6f32 || std.f32.abs(loc[2u64]) > 1e-6f32 {
+                                act_ctx_bone_put(mut bones, "bone_at:${bd.name}", 1u32, [loc[0u64], loc[1u64], loc[2u64], 0.0f32])
+                            }
+                        } else {
+                            if act_quat_len_ok(q) {
+                                act_ctx_bone_put(mut bones, "bone_laid:${bd.name}", 2u32, [q.x, q.y, q.z, q.w])
+                            }
+                            if held_at || std.f32.abs(loc[0u64]) > 1e-6f32 || std.f32.abs(loc[1u64]) > 1e-6f32 || std.f32.abs(loc[2u64]) > 1e-6f32 {
+                                act_ctx_bone_put(mut bones, "bone_laid_at:${bd.name}", 1u32, [loc[0u64], loc[1u64], loc[2u64], 0.0f32])
+                            }
+                        }
+                    } else if held_q || held_at {
+                        if act_quat_len_ok(pose_q) {
+                            act_ctx_bone_put(mut bones, "bone:${bd.name}", 2u32, [pose_q.x, pose_q.y, pose_q.z, pose_q.w])
+                        }
+                        if held_at {
+                            act_ctx_bone_put(mut bones, "bone_at:${bd.name}", 1u32, [bd.pose_loc[0u64], bd.pose_loc[1u64], bd.pose_loc[2u64], 0.0f32])
+                        }
+                    }
+                }
+                if mats.len() == arm.bones.len() && !arm.ik.is_empty() {
+                    for c in arm.ik {
+                        if c.influence <= 0.0f32 { continue }
+                        let .Some(end_idx) = armature_find_bone(arm.bones.view_of(), c.bone.clone()) else {
+                            continue
+                        }
+                        let idx = end_idx
+                        let taken = 0u64
+                        while true {
+                            if idx < arm.bones.len() {
+                                let bname = arm.bones[idx].name.clone()
+                                if act_ik_local_quat(arm.clone(), mats.clone(), idx) is .Some(iq) {
+                                    act_ctx_bone_put(mut bones, "bone_laid:${bname}", 2u32, [iq.x, iq.y, iq.z, iq.w])
+                                }
+                                taken += 1u64
+                                if c.chain_len != 0u32 && taken >= c.chain_len.to_u64() { break }
+                                let p = arm.bones[idx].parent
+                                if p < 0i32 { break }
+                                idx = p.to_u64()
+                            } else { break }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    lm_ActorEvalCtx {
+        fps: fps
+        has_world: has_world
+        world: world
+        hidden: hidden
+        bones: bones
+        stored: stored
+    }
+}
+
+priv fn act_ext_eval_v3(st: SceneState, b: ActorBinding, frame: f32) -> Vec<u8> needs { ExtBackend, FfiOs } fails { FfiError } {
+    let ctx = act_build_eval_ctx(st, b.clone(), frame)
+    lm_actor_ctx_push(ctx)
+    let res = try ExtBackend.actor_eval_v3(b.ext_id.clone(), b.clone(), frame, b.flags)
+    lm_actor_ctx_pop()
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
     }
 }
 
@@ -708,7 +1209,7 @@ priv fn act_channel_get_inner(st: SceneState, entity: str, name: str, frame: f32
 // Actor bind / unbind / update / parts
 // ---------------------------------------------------------------------------
 
-priv fn act_bind_inner(mut st: SceneState, entity: str, eval_id: str, desc: EvaluatorDesc, state: Option<Vec<u8>>) -> u32 needs { ExtBackend } fails { FfiError } {
+priv fn act_bind_inner(mut st: SceneState, entity: str, eval_id: str, desc: EvaluatorDesc, state: Option<Vec<u8>>) -> u32 needs { ExtBackend, FfiOs } fails { FfiError } {
     let object_id: u32 = 0u32
     if act_find_object_idx(st, entity) is .Some(oi) {
         object_id = st.objects[oi].id
@@ -737,6 +1238,7 @@ priv fn act_bind_inner(mut st: SceneState, entity: str, eval_id: str, desc: Eval
             }
         },
     }
+    let declared = desc.channels.clone()
     let nb = ActorBinding {
         entity: entity.clone(),
         ext_id: eval_id.clone(),
@@ -759,11 +1261,13 @@ priv fn act_bind_inner(mut st: SceneState, entity: str, eval_id: str, desc: Eval
         deleted_records: base.deleted_records.clone(),
         actor_hidden_records: base.actor_hidden_records.clone(),
         bake_record: .None,
+        declared_channels: declared.clone(),
     }
     match prev_idx {
         .Some(pi) => { st.actors[pi] = nb.clone() },
         .None => { st.actors.push(nb.clone()) },
     }
+    act_store_declared_prop(mut st, entity.clone(), declared.view_of())
     let idx = match act_find_actor_idx(st, entity) { .Some(pi) => pi, .None => 0u64 }
     match state.clone() {
         .Some(v) => { act_sync_state(mut st, idx, slot, v.view_of()) },
@@ -777,7 +1281,7 @@ priv fn act_bind_inner(mut st: SceneState, entity: str, eval_id: str, desc: Eval
     }
     let b = st.actors[idx].clone()
     let frame = st.frame_current.to_f32()
-    let raw = ExtBackend.actor_eval_v3(b.ext_id, b, frame, b.flags)?
+    let raw = act_ext_eval_v3(st, b, frame)?
     st.actors[idx].last_eval = raw
     st.edited = true
     object_id
@@ -808,7 +1312,7 @@ priv fn act_unbind_inner(mut st: SceneState, entity: str, keep_parts: u32) fails
     st.edited = true
 }
 
-priv fn act_update_inner(mut st: SceneState, entity: Option<str>) needs { ExtBackend } fails { FfiError } {
+priv fn act_update_inner(mut st: SceneState, entity: Option<str>) needs { ExtBackend, FfiOs } fails { FfiError } {
     let indices = Vec.new<u64>()
     match entity {
         .Some(name) => {
@@ -831,7 +1335,7 @@ priv fn act_update_inner(mut st: SceneState, entity: Option<str>) needs { ExtBac
         }
         let b = st.actors[i].clone()
         let frame = st.frame_current.to_f32()
-        let raw = ExtBackend.actor_eval_v3(b.ext_id, b, frame, b.flags)?
+        let raw = act_ext_eval_v3(st, b, frame)?
         st.actors[i].last_eval = raw
     }
     st.edited = true
@@ -1278,14 +1782,14 @@ pub fn engine_state_changed(mut s: SceneState, entity: str, slot_id: str, bytes:
     }
 }
 
-pub fn capture_frame_eval(s: SceneState, entity: str, frame: f32) -> Vec<u8> needs { ExtBackend } fails { FfiError } {
+pub fn capture_frame_eval(s: SceneState, entity: str, frame: f32) -> Vec<u8> needs { ExtBackend, FfiOs } fails { FfiError } {
     check_finite_f32("frame", frame)?
     let .Some(idx) = act_find_actor_idx(s, entity) else {
         return Vec.new<u8>()
     }
     let _ = idx
     let binding = act_bound_synced(s, entity)?
-    let raw = ExtBackend.actor_eval_v3(binding.ext_id, binding, frame, binding.flags)?
+    let raw = act_ext_eval_v3(s, binding.clone(), frame)?
     if binding.bake_record.is_none() && binding.bake_path.is_none() && binding.bake_info.is_none() {
         return raw
     }
@@ -1484,12 +1988,13 @@ pub fn impl_ba_actor_eval(
     let entity_s = read_text(entity)?
     let (s_idx, s_bid, st) = scene_take(scene)?
     let res = try act_bound_synced(st, entity_s)
+    let st_ctx = st.clone()
     scene_put(s_idx, s_bid, move st)
     let binding = match res {
         .Ok(v) => v,
         .Err(e) => fail e.clone(),
     }
-    let bytes = ExtBackend.actor_eval_v3(binding.ext_id.clone(), binding.clone(), frame, binding.flags)?
+    let bytes = act_ext_eval_v3(st_ctx, binding.clone(), frame)?
     write_bytes_buf(bytes.view_of(), out, cap, out_len)?
 }
 
@@ -1699,17 +2204,22 @@ priv fn act_channel_clear_inner(mut st: SceneState, entity: str, name: str) fail
         fail err_invalid("reserved or empty channel name")
     }
     let b = st.actors[idx].clone()
-    let ci = match act_channel_index(b, name) {
-        .Some(v) => v,
-        .None => {
-            if b.channels.is_empty() {
-                fail err_invalid("actor '$entity' has no channel '$name'")
-            }
-            fail act_unknown_channel_error(entity, b.ext_id, name, b)
-        },
+    let decls = act_declared_for(st, b.clone())
+    let ci_opt = act_channel_index(b.clone(), name.clone())
+    let known = act_decl_has(decls.view_of(), name.clone()) || ci_opt is .Some(_)
+    if !known {
+        if decls.is_empty() {
+            fail err_invalid("actor '$entity' has no channel '$name'")
+        }
+        fail act_unknown_channel_error(entity, b.ext_id, name, b, decls.view_of())
     }
-    st.actors[idx].channels[ci].keys = Vec.new<ActorChannelKey>()
-    st.actors[idx].channels[ci].value = Vec.new<f32>()
+    match ci_opt {
+        .Some(ci) => {
+            st.actors[idx].channels[ci].keys = Vec.new<ActorChannelKey>()
+            st.actors[idx].channels[ci].value = Vec.new<f32>()
+        },
+        .None => {},
+    }
     act_remove_channel_idprop(mut st, idx, name)
     act_touch_bake_stale(mut st, idx)
     st.edited = true

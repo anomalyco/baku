@@ -237,7 +237,163 @@ priv fn compare_reference(ref_path: str, rw: u32, rh: u32, img_w: u32, img_h: u3
     o
 }
 
+priv fn cam_unit_axis(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l: f64 = std.f64.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+    if !std.f64.is_finite(l) || l <= 0.0 { return .None }
+    .Some([a[0] / l, a[1] / l, a[2] / l])
+}
+
+priv fn cam_json_f64(v: std.json.Value) -> Option<f64> {
+    v.as_f64()
+}
+
+priv fn cam_meta_panel(
+    name: str,
+    meta: std.json.Value,
+    rect_px: [u32; 4],
+    pixel_aspect: [f64; 2],
+) -> Option<ba_commands.svc.types.CamPanel> {
+    if rect_px[2] == 0u32 || rect_px[3] == 0u32 { return .None }
+    let mw_v: std.json.Value = match ba_commands.jv.get(meta.clone(), "matrix_world") { .Some(v) => v, .None => return .None }
+    let mw = ba_commands.jv.items(mw_v)
+    if mw.len() != 16u64 { return .None }
+    let cols: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let x = match cam_json_f64(mw[i].clone()) { .Some(v) => v, .None => return .None }
+        if !std.f64.is_finite(x) { return .None }
+        cols[i] = x
+        i = i + 1u64
+    }
+    let right = match cam_unit_axis([cols[0u64], cols[1u64], cols[2u64]]) { .Some(v) => v, .None => return .None }
+    let up = match cam_unit_axis([cols[4u64], cols[5u64], cols[6u64]]) { .Some(v) => v, .None => return .None }
+    let back = match cam_unit_axis([cols[8u64], cols[9u64], cols[10u64]]) { .Some(v) => v, .None => return .None }
+    let forward: [f64; 3] = [0.0 - back[0u64], 0.0 - back[1u64], 0.0 - back[2u64]]
+    let camera_pos: [f64; 3] = [cols[12u64], cols[13u64], cols[14u64]]
+    let cam_type: str = ba_commands.jv.lower(ba_commands.jv.str_or(meta.clone(), "cam_type", "PERSP"))
+    let is_ortho: bool = cam_type == "ortho" || cam_type == "orthographic"
+    let lens_mm: f64 = ba_commands.jv.f64_at(meta.clone(), "lens") ?? 50.0
+    let sensor_w: f64 = ba_commands.jv.f64_at(meta.clone(), "sensor_width") ?? 36.0
+    let sensor_h: f64 = ba_commands.jv.f64_at(meta.clone(), "sensor_height") ?? 24.0
+    let sensor_fit: str = ba_commands.jv.upper(ba_commands.jv.str_or(meta.clone(), "sensor_fit", "AUTO"))
+    let shift_x: f64 = ba_commands.jv.f64_at(meta.clone(), "shift_x") ?? 0.0
+    let shift_y: f64 = ba_commands.jv.f64_at(meta.clone(), "shift_y") ?? 0.0
+    let near: f64 = ba_commands.jv.f64_at(meta.clone(), "clip_start") ?? 0.1
+    let far: f64 = ba_commands.jv.f64_at(meta.clone(), "clip_end") ?? 1000.0
+    let ortho_scale: f64 = ba_commands.jv.f64_at(meta.clone(), "ortho_scale") ?? 6.0
+    let n_ok: f64 = if std.f64.is_finite(near) { near } else { 0.1 }
+    let f_ok: f64 = if std.f64.is_finite(far) { far } else { 1000.0 }
+    if f_ok <= n_ok { return .None }
+    let full_w: f64 = rect_px[2].to_f64()
+    let full_h: f64 = rect_px[3].to_f64()
+    let asp_x: f64 = if std.f64.is_finite(pixel_aspect[0]) && pixel_aspect[0] > 0.0 { pixel_aspect[0] } else { 1.0 }
+    let asp_y: f64 = if std.f64.is_finite(pixel_aspect[1]) && pixel_aspect[1] > 0.0 { pixel_aspect[1] } else { 1.0 }
+    let ax: f64 = full_w * asp_x
+    let ay: f64 = full_h * asp_y
+    if ax <= 0.0 || ay <= 0.0 { return .None }
+    let horizontal: bool = if sensor_fit == "HORIZONTAL" { true } else if sensor_fit == "VERTICAL" { false } else { ax >= ay }
+    let sensor: f64 = if sensor_fit == "VERTICAL" { sensor_h } else { sensor_w }
+    let plane_size: f64 = if is_ortho {
+        if !std.f64.is_finite(ortho_scale) || ortho_scale <= 0.0 { return .None }
+        ortho_scale
+    } else {
+        if !std.f64.is_finite(lens_mm) || lens_mm <= 0.0 || !std.f64.is_finite(sensor) || sensor <= 0.0 { return .None }
+        sensor / lens_mm
+    }
+    let half_x: f64 = if horizontal { 0.5 * plane_size } else { 0.5 * plane_size * ax / ay }
+    let half_y: f64 = if horizontal { 0.5 * plane_size * ay / ax } else { 0.5 * plane_size }
+    let sx: f64 = shift_x * plane_size
+    let sy: f64 = shift_y * plane_size
+    let view_plane: [f64; 4] = [sx - half_x, sx + half_x, sy - half_y, sy + half_y]
+    let _ = (full_w, full_h)
+    if !std.f64.is_finite(view_plane[0]) || !std.f64.is_finite(view_plane[1]) || !std.f64.is_finite(view_plane[2]) || !std.f64.is_finite(view_plane[3]) || view_plane[1] <= view_plane[0] || view_plane[3] <= view_plane[2] { return .None }
+    let projection: ba_commands.svc.types.CamProjection = if is_ortho { .Ortho } else { .Perspective }
+    let fov_y_rad: Option<f64> = if is_ortho { .None } else {
+        let fov: f64 = 2.0 * std.f64.atan(0.5 * (view_plane[3] - view_plane[2]))
+        if std.f64.is_finite(fov) && fov > 0.0 && fov < std.f64.PI { .Some(fov) } else { .None }
+    }
+    let ortho_out: Option<f64> = if is_ortho { .Some(ortho_scale) } else { .None }
+    let pname: str = if name.len() == 0u64 { "Camera".clone() } else { name }
+    .Some(ba_commands.svc.types.CamPanel {
+        name: pname,
+        rect_px: rect_px,
+        projection: projection,
+        camera_pos: camera_pos,
+        forward: forward,
+        right: right,
+        up: up,
+        fov_y_rad: fov_y_rad,
+        ortho_scale: ortho_out,
+        view_plane: .Some(view_plane),
+        near: n_ok,
+        far: f_ok,
+    })
+}
+
+priv fn write_frame_cam_sidecar(
+    mut ctx: ba_commands.state.CommandContext,
+    out: str,
+    frame: i32,
+    camera_name: Option<str>,
+    view_opt: Option<std.json.Value>,
+    format: str,
+    out_w: u32,
+    out_h: u32,
+) needs { ba_commands.svc.host.CmdEnv } {
+    if format != "PNG" { return }
+    if ba_commands.path.is_under(out.clone(), ctx.state.scratch_dir.clone()) { return }
+    if ba_commands.svc.core.CoreSvc.is_internal_staging_file(out.clone()) { return }
+    let parsed_view: Option<ba_commands.render.views.View> = match view_opt {
+        .Some(vv) => {
+            if vv.is_null() { .None } else {
+                match ba_commands.render.views.View.parse(vv, "view") {
+                    .Ok(v) => .Some(v),
+                    .Err(_) => return,
+                }
+            }
+        },
+        .None => .None,
+    }
+    let meta = match ba_commands.render.views.capture(mut ctx.engine, frame, camera_name.clone(), parsed_view.clone(), [out_w, out_h]) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let asp_x: f64 = match ctx.engine.active_scene_data() {
+        .Ok(sc) => sc.render.pixel_aspect_x.to_f64(),
+        .Err(_) => 1.0,
+    }
+    let asp_y: f64 = match ctx.engine.active_scene_data() {
+        .Ok(sc) => sc.render.pixel_aspect_y.to_f64(),
+        .Err(_) => 1.0,
+    }
+    let panel_name: str = match camera_name {
+        .Some(n) => if n.len() > 0u64 { n } else { if parsed_view is .Some(_) { "View".clone() } else { "Camera".clone() } },
+        .None => if parsed_view is .Some(_) { "View".clone() } else { "Camera".clone() },
+    }
+    let panel = match cam_meta_panel(panel_name, meta, [0u32, 0u32, out_w, out_h], [asp_x, asp_y]) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let panels = Vec.new<ba_commands.svc.types.CamPanel>()
+    panels.push(panel)
+    let raw_path: str = ctx.engine.file_path()
+    let scene_path: Option<str> = if raw_path.len() == 0u64 { .None } else {
+        let abs = match ba_commands.path.absolutize(raw_path.clone()) { .Ok(p) => p, .Err(_) => raw_path.clone() }
+        .Some(abs)
+    }
+    let sidecar = ba_commands.svc.types.CamSidecar {
+        version: 1u32,
+        width: out_w,
+        height: out_h,
+        scene_path: scene_path,
+        frame: frame,
+        panels: panels,
+    }
+    let _ = ba_commands.svc.core.CoreSvc.write_cam_sidecar(out, sidecar)
+}
+
 pub fn handle_frame(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let _ext_opts = ba_commands.farm_abi.parse_ext_options(params.clone())?
     if ctx.state.active_remote_scene(ctx.engine) is .Some(pin) {
         return handle_frame_remote_pinned(mut ctx, pin, params)
     }
@@ -248,6 +404,7 @@ pub fn handle_frame(mut ctx: ba_commands.state.CommandContext, params: std.json.
 }
 
 pub fn handle_frame_remote_pinned(mut ctx: ba_commands.state.CommandContext, pin: ba_farm.RemoteScenePin, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let _ext_opts = ba_commands.farm_abi.parse_ext_options(params.clone())?
     let _ = ba_commands.farm_abi.remote_run.seeder_hex(pin)
     let ff = frame_files(mut ctx, params, false, .None)?
     let w_eff: u32 = match ba_commands.jv.opt_i32(params, "width")? {
@@ -297,13 +454,14 @@ pub fn handle_frame_remote_pinned(mut ctx: ba_commands.state.CommandContext, pin
         },
         frames: [frame_eff],
         chunk_size: 1u32,
-        extensions: ba_farm.ExtSpec.empty(),
+        extensions: ba_commands.render.sequence.build_ext_spec(mut ctx, params.clone())?,
     }
     let farm_fmt = ba_commands.render.farm.FarmFrameFormat.from_str(ff.format) ?? ba_commands.render.farm.FarmFrameFormat.Png
     ba_commands.render.farm.run_remote_pinned_frame(mut ctx, pin, spec, ff.out, farm_fmt)
 }
 
 priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, pinned: bool) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let _ext_opts = ba_commands.farm_abi.parse_ext_options(params.clone())?
     let started = std.sys.Clock.now()
     ba_commands.handlers.session.scene_guard(ctx.engine, params)?
     let preset: str = match ba_commands.jv.text_opt(params, "preset")? {
@@ -516,7 +674,7 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     }
     if wants_farm {
         let farm_fmt = ba_commands.render.farm.FarmFrameFormat.from_str(ff.format) ?? ba_commands.render.farm.FarmFrameFormat.Png
-        let dev_enum = ba_commands.farm_abi.device_from_backend(dev_req) ?? (ba_commands.farm_abi.device_from_backend(ctx.engine.cycles_device_active) ?? ba_farm.Device.Cpu)
+        let dev_enum = ba_commands.farm_abi.resolve_farm_device(ctx.engine, ctx.state, ctx.config, dev_req.clone(), engine_name.clone())?
         let cal_str = ba_commands.jv.str_or(params, "farm_calibration", "default")
         let cal = ba_commands.farm_abi.calibration_from_str(cal_str) ?? ba_farm.Calibration.Default
         let farm_samples: u32 = match samples_opt {
@@ -538,14 +696,21 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
             },
             frames: [ff.frame],
             chunk_size: 1u32,
-            extensions: ba_farm.ExtSpec.empty(),
+            extensions: ba_commands.render.sequence.build_ext_spec(mut ctx, params.clone())?,
         }
         let asset_root = ba_commands.jv.text_opt(params, "asset_root")?
         let no_wait = ba_commands.jv.flag(params, "no_wait", false)?
         let explicit = use_farm || remote_worker || cloud_only
         let farm_res = ba_commands.render.farm.run_farm_frame(mut ctx, spec, ff.out, farm_fmt, asset_root, no_wait, explicit)?
         match farm_res {
-            .Some(res) => return .Ok(res),
+            .Some(res) => {
+    let fw: u32 = match ba_commands.jv.u64_at(res.clone(), "width") { .Some(v) => v.to_u32(), .None => 0u32 }
+                let fh: u32 = match ba_commands.jv.u64_at(res.clone(), "height") { .Some(v) => v.to_u32(), .None => 0u32 }
+                let out_w: u32 = if fw > 0u32 { fw } else { eff_w }
+                let out_h: u32 = if fh > 0u32 { fh } else { eff_h }
+                write_frame_cam_sidecar(mut ctx, ff.out, ff.frame, camera_name.clone(), view_opt.clone(), ff.format.clone(), out_w, out_h)
+                return .Ok(res)
+            },
             .None => {
                 if explicit {
                     return .Err(ba_commands.jv.err_state_hint("Farm rendering was explicitly requested, but no farm broker is available (refusing local fallback).", "Start the farm broker or omit worker/farm to render locally."))
@@ -658,6 +823,7 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     let out_len = out_bytes.len()
     let out_sha256: str = ba_commands.jv.sha256_hex(out_bytes.view_of())
     ba_commands.render.core.write_journaled(mut ctx, ff.out, out_bytes.view_of())?
+    write_frame_cam_sidecar(mut ctx, ff.out, ff.frame, camera_name.clone(), view_opt.clone(), ff.format.clone(), width_px, height_px)
     let first_render = !ctx.state.first_render_done
     if first_render {
         ctx.state.first_render_done = true

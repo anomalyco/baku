@@ -341,7 +341,7 @@ priv fn sc_schema_search(query: str, kind_filter: Option<str>, limit: Option<u64
     }
 }
 
-priv fn sc_schema_describe(name: str, kind_filter: Option<str>) -> Option<std.json.Value>
+priv fn sc_schema_describe(name: str, kind_filter: Option<str>) -> Result<Option<std.json.Value>, ba_protocol.CommandError>
     needs { ba_core.CoreOs } {
     let params = ba_commands.jv.obj()
     sc_jset(mut params, "id", ba_commands.jv.str_v(name))
@@ -354,8 +354,8 @@ priv fn sc_schema_describe(name: str, kind_filter: Option<str>) -> Option<std.js
         .None => {},
     }
     match ba_core.schema_oracle.describe(params) {
-        .Ok(v) => .Some(v),
-        .Err(_) => .None,
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(e) => .Err(sc_core_cmd_err(e)),
     }
 }
 
@@ -1119,6 +1119,1661 @@ priv fn sc_decode_aovs(bytes: [u8], passes: [str], px64: u64) -> Vec<(str, Vec<f
 }
 
 // ---------------------------------------------------------------------------
+// Cycles bake (CoreSvc.bake_cycles)
+// ---------------------------------------------------------------------------
+
+priv struct ScBakeExport {
+    pub snapshot: ba_scene_graph.Snapshot
+    pub entity: [u8; 16]
+    pub sources: Vec<[u8; 16]>
+    pub cage: Option<[u8; 16]>
+    pub generated: bool
+}
+
+priv fn sc_bake_shim(e: ba_core.dom.ShimError, what: str) -> ba_protocol.CommandError {
+    let s = sc_core_shim(e)
+    ba_commands.dom.ShimError.to_command_error(s, what)
+}
+
+priv fn sc_bake_id_in(xs: Vec<[u8; 16]>, id: [u8; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == id {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn sc_bake_color_bytes(value: f32) -> [u8; 4] {
+    let v: f32 = if value == 0.0f32 { 0.0f32 } else { value }
+    let bits = std.f32.to_bits(v)
+    [
+        (bits & 0xffu32).to_u8(),
+        ((bits >> 8u32) & 0xffu32).to_u8(),
+        ((bits >> 16u32) & 0xffu32).to_u8(),
+        ((bits >> 24u32) & 0xffu32).to_u8(),
+    ]
+}
+
+priv fn sc_bake_cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { return Ordering.Less }
+    if a > b { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn sc_bake_authored_corners(
+    authored: ba_blend.Mesh,
+    positions: [[f32; 3]],
+    triangles: [[u32; 3]],
+) -> Option<Vec<[u64; 3]>> {
+    if authored.positions.len() != positions.len() {
+        return .None
+    }
+    let corners = Vec.with_capacity<[u64; 3]>(triangles.len())
+    let tri_idx = 0u64
+    let face = 0u64
+    while face < authored.face_count() {
+        if face >= authored.face_offsets.len() {
+            return .None
+        }
+        let fo = authored.face_offsets[face]
+        if fo < 0i32 {
+            return .None
+        }
+        let start = fo.to_u64()
+        let verts = match authored.face_verts(face) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if verts.len() < 2u64 {
+            return .None
+        }
+        let ntri = verts.len() - 2u64
+        let t: u64 = 0u64
+        while t < ntri {
+            if tri_idx >= triangles.len() {
+                return .None
+            }
+            let triangle = triangles[tri_idx]
+            tri_idx = tri_idx + 1u64
+            let mapped: [u64; 3] = [0u64, 0u64, 0u64]
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let v = triangle[k]
+                if v > 2147483647u32 {
+                    return .None
+                }
+                let vi = v.to_i32()
+                let pos_opt: Option<u64> = .None
+                let j: u64 = 0u64
+                while j < verts.len() {
+                    if verts[j] == vi {
+                        pos_opt = .Some(j)
+                        break
+                    }
+                    j = j + 1u64
+                }
+                let pos = match pos_opt {
+                    .Some(x) => x,
+                    .None => return .None,
+                }
+                mapped[k] = start + pos
+                k = k + 1u64
+            }
+            corners.push(mapped)
+            t = t + 1u64
+        }
+        face = face + 1u64
+    }
+    if tri_idx != triangles.len() {
+        return .None
+    }
+    .Some(corners)
+}
+
+priv fn sc_bake_layer_triangle_uvs(
+    object: str,
+    authored: ba_blend.Mesh,
+    positions: [[f32; 3]],
+    triangles: [[u32; 3]],
+    evaluated_uvs: [[f32; 2]],
+    layer_name: str,
+    carried_name: Option<str>,
+) -> Result<Vec<[f32; 2]>, ba_protocol.CommandError> {
+    let map = match authored.uv_map(layer_name.clone()) {
+        .Some(m) => m,
+        .None => {
+            return .Err(ba_commands.jv.err_state_hint(
+                "UV map '${layer_name}' not found on object '${object}'",
+                "Check the mesh UV layers and bake again.",
+            ))
+        }
+    }
+    if map.values.len() != authored.corner_verts.len() {
+        return .Err(ba_commands.jv.err_state_hint(
+            "UV map '${layer_name}' on object '${object}' does not match its face corners",
+            "Check the mesh UV layer and bake again.",
+        ))
+    }
+    let corners_opt = sc_bake_authored_corners(authored, positions, triangles)
+    if corners_opt is .Some(corners) {
+        let out = Vec.with_capacity<[f32; 2]>(triangles.len() * 3u64)
+        for triangle in move corners {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let idx = triangle[k]
+                out.push(map.values[idx])
+                k = k + 1u64
+            }
+        }
+        return .Ok(out)
+    }
+    let carried_same = match carried_name {
+        .Some(c) => c.clone() == layer_name,
+        .None => false,
+    }
+    if carried_same && evaluated_uvs.len() == triangles.len() * 3u64 {
+        return .Ok(evaluated_uvs.to_vec())
+    }
+    .Err(ba_commands.jv.err_state_hint(
+        "UV map '${layer_name}' does not reach the evaluated mesh of object '${object}'",
+        "Apply the modifiers that change the faces, or make that UV map the active map, then bake again.",
+    ))
+}
+
+priv fn sc_bake_graph_has_node(g: ba_scene_graph.MaterialGraph, id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].0 == id {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn sc_bake_rewrite_graph(graph: ba_scene_graph.MaterialGraph, render_uv: str) -> Option<ba_scene_graph.MaterialGraph> {
+    let out = graph.clone()
+    let texcoord = std.BTreeSet.new<u32>()
+    let default_uvmap = std.BTreeSet.new<u32>()
+    let default_normal_maps = Vec.new<u32>()
+    let ni: u64 = 0u64
+    while ni < out.nodes.len() {
+        let id = out.nodes[ni].0
+        let ty = out.nodes[ni].1.ty
+        if ty == "texture_coordinate" {
+            let _ = texcoord.insert(id)
+        }
+        if ty == "uvmap" {
+            let is_default = match out.nodes[ni].1.params.get_view("attribute") {
+                .None => true,
+                .Some(v) => {
+                    match v {
+                        .Str(s) => s.is_empty(),
+                        _ => false,
+                    }
+                }
+            }
+            if is_default {
+                let _ = default_uvmap.insert(id)
+            }
+        }
+        if ty == "normal_map" {
+            let is_default = match out.nodes[ni].1.params.get_view("attribute") {
+                .None => true,
+                .Some(v) => {
+                    match v {
+                        .Str(s) => s.is_empty(),
+                        _ => false,
+                    }
+                }
+            }
+            if is_default {
+                default_normal_maps.push(id)
+            }
+        }
+        ni = ni + 1u64
+    }
+    let uv_links = false
+    let li: u64 = 0u64
+    while li < out.links.len() {
+        let out_name = out.links[li].out
+        let src = out.links[li].src
+        if (out_name == "UV" && texcoord.contains(src)) || default_uvmap.contains(src) {
+            uv_links = true
+        }
+        li = li + 1u64
+    }
+    let unlinked = Vec.new<u32>()
+    let ni2: u64 = 0u64
+    while ni2 < out.nodes.len() {
+        if out.nodes[ni2].1.ty == "image_texture" {
+            let id = out.nodes[ni2].0
+            let linked = false
+            let lj: u64 = 0u64
+            while lj < out.links.len() {
+                if out.links[lj].dst == id && out.links[lj].inlet == "vector" {
+                    linked = true
+                    break
+                }
+                lj = lj + 1u64
+            }
+            if !linked {
+                unlinked.push(id)
+            }
+        }
+        ni2 = ni2 + 1u64
+    }
+    unlinked.sort_by { a, b => sc_bake_cmp_u32(a, b) }
+    if !uv_links && unlinked.is_empty() && default_normal_maps.len() == 0u64 {
+        return .None
+    }
+    for nm_id in default_normal_maps {
+        let ni3: u64 = 0u64
+        while ni3 < out.nodes.len() {
+            if out.nodes[ni3].0 == nm_id {
+                let entry = out.nodes[ni3].clone()
+                let node = entry.1
+                node.params.insert("attribute", ba_scene_graph.ShaderValue.Str(".cycles.uv.${render_uv}"))
+                out.nodes[ni3] = (entry.0, node)
+                break
+            }
+            ni3 = ni3 + 1u64
+        }
+    }
+    let max_id = 0u32
+    let ni4: u64 = 0u64
+    while ni4 < out.nodes.len() {
+        if out.nodes[ni4].0 > max_id {
+            max_id = out.nodes[ni4].0
+        }
+        ni4 = ni4 + 1u64
+    }
+    let attr_id = max_id + 1u32
+    let params = Map.new<str, ba_scene_graph.ShaderValue>()
+    params.insert("attribute", ba_scene_graph.ShaderValue.Str(".cycles.uv.${render_uv}"))
+    out.nodes.push(
+        (
+            attr_id,
+            ba_scene_graph.ShaderNode { ty: "attribute", params: params },
+        ),
+    )
+    let lk: u64 = 0u64
+    while lk < out.links.len() {
+        let out_name = out.links[lk].out
+        let src = out.links[lk].src
+        if (out_name == "UV" && texcoord.contains(src)) || default_uvmap.contains(src) {
+            out.links[lk].src = attr_id
+            out.links[lk].out = "vector"
+        }
+        lk = lk + 1u64
+    }
+    for target in move unlinked {
+        out.links.push(
+            ba_scene_graph.ShaderLink { src: attr_id, out: "vector", dst: target, inlet: "vector" },
+        )
+    }
+    let keep = std.BTreeSet.new<u32>()
+    let _ = keep.insert(0u32)
+    let changed = true
+    while changed {
+        changed = false
+        let kl: u64 = 0u64
+        while kl < out.links.len() {
+            let src = out.links[kl].src
+            let dst = out.links[kl].dst
+            if keep.contains(dst) && !keep.contains(src) && sc_bake_graph_has_node(out, src) {
+                let _ = keep.insert(src)
+                changed = true
+            }
+            kl = kl + 1u64
+        }
+    }
+    let kept_nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let kn: u64 = 0u64
+    while kn < out.nodes.len() {
+        let id = out.nodes[kn].0
+        if keep.contains(id) {
+            match out.nodes.get_cloned(kn) {
+                .Some(entry) => kept_nodes.push(move entry),
+                .None => {}
+            }
+        }
+        kn = kn + 1u64
+    }
+    kept_nodes.sort_by { a, b => sc_bake_cmp_u32(a.0, b.0) }
+    let kept_links = Vec.new<ba_scene_graph.ShaderLink>()
+    let kl2: u64 = 0u64
+    while kl2 < out.links.len() {
+        let src = out.links[kl2].src
+        let dst = out.links[kl2].dst
+        if keep.contains(src) && keep.contains(dst) {
+            match out.links.get_cloned(kl2) {
+                .Some(link) => kept_links.push(move link),
+                .None => {}
+            }
+        }
+        kl2 = kl2 + 1u64
+    }
+    .Some(
+        ba_scene_graph.MaterialGraph { nodes: move kept_nodes, links: move kept_links },
+    )
+}
+
+priv fn sc_bake_rewrite_materials(
+    mut scene: ba_scene_graph.Scene,
+    entity: [u8; 16],
+    geometry: [u8; 16],
+    render_uv: str,
+) -> bool {
+    let gkey = ba_scene_graph.id_to_key(geometry)
+    let slots: Vec<[u8; 16]> = match scene.meshes.get_view(gkey) {
+        .Some(mesh) => mesh.slots.clone(),
+        .None => return false,
+    }
+    let mapping = Map.new<ba_scene_graph.IdKey16, [u8; 16]>()
+    for old in move slots {
+        let old_key = ba_scene_graph.id_to_key(old)
+        if mapping.get_view(old_key) is .Some(_) {
+            continue
+        }
+        let graph = match scene.materials.get_cloned(old_key) {
+            .Some(g) => g,
+            .None => continue,
+        }
+        let rewritten = match sc_bake_rewrite_graph(graph, render_uv) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let buf = Vec.new<u8>()
+        buf.push_str("bake target material")
+        buf.push_bytes(old)
+        buf.push_bytes(entity)
+        buf.push_bytes(geometry)
+        let private = ba_core.blake3_16(buf.view_of())
+        scene.materials.insert(ba_scene_graph.id_to_key(private), move rewritten)
+        mapping.insert(old_key, private)
+    }
+    if mapping.is_empty() {
+        return false
+    }
+    match scene.meshes.get_cloned(gkey) {
+        .Some(new_mesh) => {
+            let si: u64 = 0u64
+            while si < new_mesh.slots.len() {
+                let old = new_mesh.slots[si]
+                match mapping.get_cloned(ba_scene_graph.id_to_key(old)) {
+                    .Some(nw) => new_mesh.slots[si] = nw,
+                    .None => {}
+                }
+                si = si + 1u64
+            }
+            let _old = scene.meshes.replace(gkey, move new_mesh)
+        }
+        .None => {}
+    }
+    true
+}
+
+priv fn sc_bake_emit_uv_attribute(
+    mut scene: ba_scene_graph.Scene,
+    geometry: [u8; 16],
+    owner: str,
+    label: str,
+    uvs: [[f32; 2]],
+) -> Result<(), ba_protocol.CommandError> {
+    let gkey = ba_scene_graph.id_to_key(geometry)
+    let mesh = match scene.meshes.get_cloned(gkey) {
+        .Some(m) => m,
+        .None => return .Err(ba_commands.jv.err_state("missing bake mesh")),
+    }
+    if uvs.len() != mesh.indices.len() * 3u64 {
+        return .Err(ba_commands.jv.err_state("UV attribute does not match bake triangles"))
+    }
+    let positions = Vec.new<u8>()
+    let pi: u64 = 0u64
+    while pi < mesh.positions.len() {
+        let p = mesh.positions[pi]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            positions.push_bytes(sc_bake_color_bytes(p[k]))
+            k = k + 1u64
+        }
+        pi = pi + 1u64
+    }
+    let indices = Vec.new<u8>()
+    let ii: u64 = 0u64
+    while ii < mesh.indices.len() {
+        let t = mesh.indices[ii]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            indices.push_u32_le(t[k])
+            k = k + 1u64
+        }
+        ii = ii + 1u64
+    }
+    let data = Vec.new<u8>()
+    data.push_str("BAATTR01")
+    let h_pos = ba_scene_graph.slab_hash(13u16, 7u16, 12u32, mesh.positions.len(), positions.view_of())
+    data.push_bytes(h_pos)
+    let h_idx = ba_scene_graph.slab_hash(13u16, 9u16, 12u32, mesh.indices.len(), indices.view_of())
+    data.push_bytes(h_idx)
+    data.push_u32_le(owner.len().to_u32())
+    data.push_str(owner)
+    data.push_u32_le(label.len().to_u32())
+    data.push_str(label)
+    data.push_byte(1u8)
+    for uv in uvs {
+        let vals: [f32; 4] = [uv[0], uv[1], 0.0f32, 1.0f32]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            data.push_bytes(sc_bake_color_bytes(vals[k]))
+            k = k + 1u64
+        }
+    }
+    let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, data.len(), data.view_of())
+    let id = ba_core.id_from_slice(hash, 0u64)
+    let akey = ba_scene_graph.id_to_key(id)
+    let exists = scene.assets.map.get_view(akey) is .Some(_)
+    if !exists {
+        scene.assets.insert(id, move data)
+    }
+    .Ok(())
+}
+
+priv fn sc_bake_atlas_uvs(count: u64) -> Vec<[f32; 2]> {
+    let side = std.f64.ceil(std.f64.sqrt(count.to_f64())).to_u64()
+    let uv = Vec.with_capacity<[f32; 2]>(3u64 * count)
+    let i: u64 = 0u64
+    while i < count {
+        let x = (i % side).to_f32()
+        let y = (i / side).to_f32()
+        let n = side.to_f32()
+        uv.push([x / n, y / n])
+        uv.push([(x + 1.0f32) / n, y / n])
+        uv.push([(x + 0.5f32) / n, (y + 1.0f32) / n])
+        i = i + 1u64
+    }
+    uv
+}
+
+priv fn sc_bake_unit_scale(m: [f32; 12]) -> f32 {
+    let det = m[0u64] * (m[5u64] * m[10u64] - m[6u64] * m[9u64])
+        - m[1u64] * (m[4u64] * m[10u64] - m[6u64] * m[8u64])
+        + m[2u64] * (m[4u64] * m[9u64] - m[5u64] * m[8u64])
+    let d0: f32 = if det < 0.0f32 { -det } else { det }
+    let d = d0
+    let scale = 1.0f32
+    while d > 0.0f32 && d <= 1.0e-12f32 {
+        d = d * 8.0f32
+        scale = scale * 2.0f32
+    }
+    scale
+}
+
+priv fn sc_bake_ensure_private_geometry(
+    mut scene: ba_scene_graph.Scene,
+    entity: [u8; 16],
+    geometry: [u8; 16],
+) -> [u8; 16] {
+    let shared = false
+    for ent in scene.entities.entries() {
+        if ent.1.id != entity && ent.1.geometry == geometry {
+            shared = true
+            break
+        }
+    }
+    if !shared {
+        return geometry
+    }
+    let copy = match scene.meshes.get_cloned(ba_scene_graph.id_to_key(geometry)) {
+        .Some(m) => m,
+        .None => return geometry,
+    }
+    let buf = Vec.new<u8>()
+    buf.push_str("bake target")
+    buf.push_bytes(geometry)
+    buf.push_bytes(entity)
+    let private = ba_core.blake3_16(buf.view_of())
+    scene.meshes.insert(ba_scene_graph.id_to_key(private), move copy)
+    match scene.entities.get_cloned(ba_scene_graph.id_to_key(entity)) {
+        .Some(ent) => {
+            let upd = ent
+            upd.geometry = private
+            let _old = scene.entities.replace(ba_scene_graph.id_to_key(entity), move upd)
+        }
+        .None => {}
+    }
+    private
+}
+
+priv fn sc_bake_render_uv_candidate(
+    authored: ba_blend.Mesh,
+    default_name: str,
+    active_name: str,
+    bake_name: str,
+) -> Option<str> {
+    let render = ""
+    if default_name.len() > 0u64 {
+        render = default_name.clone()
+    } else if active_name.len() > 0u64 {
+        render = active_name.clone()
+    } else if authored.uv_maps.len() > 0u64 {
+        render = authored.uv_maps[0u64].name.clone()
+    }
+    if render.len() > 0u64 && render != bake_name && authored.uv_map(render.clone()) is .Some(_) {
+        return .Some(render)
+    }
+    .None
+}
+
+priv fn sc_bake_project(mut scene: ba_scene_graph.Scene, target: [u8; 16]) {
+    if scene.cameras.len() == 0u64 {
+        let candidate: [u8; 16] = [0u8; 16]
+        candidate[0] = 1u8
+        let found = false
+        while !found {
+            if !scene.cameras.contains(ba_scene_graph.id_to_key(candidate)) {
+                break
+            }
+            let carry = true
+            let bi: u64 = 0u64
+            while bi < 16u64 && carry {
+                let v = candidate[bi].to_u32() + 1u32
+                if v > 255u32 {
+                    candidate[bi] = 0u8
+                } else {
+                    candidate[bi] = v.to_u8()
+                    carry = false
+                }
+                bi = bi + 1u64
+            }
+        }
+        let cam_id: [u8; 16] = candidate
+        let cam_entity = ba_scene_graph.Entity.new(cam_id)
+        cam_entity.transform[11u64] = 10.0f32
+        scene.entities.insert(ba_scene_graph.id_to_key(cam_id), move cam_entity)
+        scene.cameras.insert(
+            ba_scene_graph.id_to_key(cam_id),
+            ba_scene_graph.Camera {
+                entity: cam_id,
+                projection: 1u32,
+                fit: 0u32,
+                lens_mm: 50.0f32,
+                sensor_x_mm: 36.0f32,
+                sensor_y_mm: 24.0f32,
+                shift_x: 0.0f32,
+                shift_y: 0.0f32,
+                ortho_scale: 1.0f32,
+                near: 0.1f32,
+                far: 1000.0f32,
+                focus_m: 10.0f32,
+                fstop: 0.0f32,
+                aperture_ratio: 1.0f32,
+                blade_rotation: 0.0f32,
+                blades: 0u32,
+                options: [0u8; 32],
+            },
+        )
+    }
+    let active: Option<[u8; 16]> = .None
+    if scene.cameras.contains(ba_scene_graph.id_to_key(scene.render.camera)) {
+        active = .Some(scene.render.camera)
+    } else if scene.cameras.len() > 0u64 {
+        let keys = scene.cameras.keys()
+        let best_index = 0u64
+        let oi: u64 = 1u64
+        while oi < keys.len() {
+            let best_id = ba_scene_graph.key_to_id(keys[best_index])
+            let cur_id = ba_scene_graph.key_to_id(keys[oi])
+            if ba_scene_graph.id_cmp(cur_id, best_id) < 0i32 {
+                best_index = oi
+            }
+            oi = oi + 1u64
+        }
+        active = .Some(ba_scene_graph.key_to_id(keys[best_index]))
+    }
+    let actors = Vec.new<[u8; 16]>()
+    let light_entries = scene.lights.entries()
+    let lti: u64 = 0u64
+    while lti < light_entries.len() {
+        actors.push(light_entries[lti].1.entity)
+        lti = lti + 1u64
+    }
+    if active is .Some(aid) {
+        match scene.cameras.get_view(ba_scene_graph.id_to_key(aid)) {
+            .Some(cam) => actors.push(cam.entity),
+            .None => {}
+        }
+    }
+    let used = Map.new<ba_scene_graph.IdKey16, f32>()
+    let ent_entries = scene.entities.entries()
+    let ei: u64 = 0u64
+    while ei < ent_entries.len() {
+        let entity = ent_entries[ei].1
+        let gkey = ba_scene_graph.id_to_key(entity.geometry)
+        match scene.meshes.get_view(gkey) {
+            .Some(mesh) => {
+                if mesh.indices.len() > 0u64 {
+                    if used.contains(gkey) {
+                        let _ = used.replace(gkey, 1.0f32)
+                    } else {
+                        used.insert(gkey, sc_bake_unit_scale(entity.transform))
+                    }
+                }
+            }
+            .None => {}
+        }
+        ei = ei + 1u64
+    }
+    let cam_keys = scene.cameras.keys()
+    let cki: u64 = 0u64
+    while cki < cam_keys.len() {
+        let key = cam_keys[cki]
+        let cid = ba_scene_graph.key_to_id(key)
+        let keep = match active {
+            .Some(aid) => cid == aid,
+            .None => false,
+        }
+        if !keep {
+            let _ = scene.cameras.remove(key)
+        }
+        cki = cki + 1u64
+    }
+    match active {
+        .Some(aid) => { scene.render.camera = aid },
+        .None => { scene.render.camera = [0u8; 16] },
+    }
+    let mesh_keys = scene.meshes.keys()
+    let mki: u64 = 0u64
+    while mki < mesh_keys.len() {
+        let key = mesh_keys[mki]
+        if !used.contains(key) {
+            let _ = scene.meshes.remove(key)
+        }
+        mki = mki + 1u64
+    }
+    let mesh_keys2 = scene.meshes.keys()
+    let mki2: u64 = 0u64
+    while mki2 < mesh_keys2.len() {
+        let mkey = mesh_keys2[mki2]
+        let mid = ba_scene_graph.key_to_id(mkey)
+        if mid != target {
+            match scene.meshes.get_cloned(mkey) {
+                .Some(mesh) => {
+                    let reads_uv = false
+                    for slot in mesh.slots {
+                        match scene.materials.get_view(ba_scene_graph.id_to_key(slot)) {
+                            .Some(graph) => {
+                                for nd in graph.nodes {
+                                    let ty = nd.1.ty
+                                    if ty == "image_texture" || ty == "normal_map" {
+                                        reads_uv = true
+                                    }
+                                }
+                                for lk in graph.links {
+                                    if lk.out == "UV" {
+                                        reads_uv = true
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    if !reads_uv && mesh.uv.len() > 0u64 {
+                        let upd = mesh
+                        upd.uv = Vec.new<[f32; 2]>()
+                        let _old = scene.meshes.replace(mkey, move upd)
+                    }
+                }
+                .None => {}
+            }
+        }
+        mki2 = mki2 + 1u64
+    }
+    let ent_keys = scene.entities.keys()
+    let eki: u64 = 0u64
+    while eki < ent_keys.len() {
+        let key = ent_keys[eki]
+        match scene.entities.get_cloned(key) {
+            .Some(entity) => {
+                let keep = sc_bake_id_in(actors, entity.id)
+                    || used.contains(ba_scene_graph.id_to_key(entity.geometry))
+                if keep {
+                    let upd = entity
+                    upd.parent = [0u8; 16]
+                    let _old = scene.entities.replace(key, move upd)
+                } else {
+                    let _ = scene.entities.remove(key)
+                }
+            }
+            .None => {}
+        }
+        eki = eki + 1u64
+    }
+    let bound = false
+    let asset_entries = scene.assets.map.entries()
+    let ai: u64 = 0u64
+    while ai < asset_entries.len() {
+        let data = asset_entries[ai].1
+        let bytes = data.view_of()
+        if std.bytes.starts_with(bytes, b"BAATTR01")
+            || std.bytes.starts_with(bytes, b"BAATTR01")
+            || std.bytes.starts_with(bytes, b"BAHAIR01")
+            || std.bytes.starts_with(bytes, b"BALINK01")
+        {
+            bound = true
+        }
+        ai = ai + 1u64
+    }
+    let ent_entries2 = scene.entities.entries()
+    let ei2: u64 = 0u64
+    while ei2 < ent_entries2.len() {
+        let ekey = ent_entries2[ei2].0
+        let entity = ent_entries2[ei2].1.clone()
+        let geometry = entity.geometry
+        let scale_opt = used.get_cloned(ba_scene_graph.id_to_key(geometry))
+        match scale_opt {
+            .Some(scale) => {
+                if scale == 1.0f32 {
+                    ei2 = ei2 + 1u64
+                    continue
+                }
+                if !ba_scene_graph.h_is_null(entity.motion) {
+                    ei2 = ei2 + 1u64
+                    continue
+                }
+                let mesh_opt = scene.meshes.get_cloned(ba_scene_graph.id_to_key(geometry))
+                match mesh_opt {
+                    .Some(mesh) => {
+                        let reads_position = false
+                        for slot in mesh.slots {
+                            match scene.materials.get_view(ba_scene_graph.id_to_key(slot)) {
+                                .Some(graph) => {
+                                    for nd in graph.nodes {
+                                        let ty = nd.1.ty
+                                        if ty.ends_with("_texture") || ty == "texture_coordinate" || ty == "attribute" {
+                                            reads_position = true
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        if !ba_scene_graph.h_is_null(mesh.deform) {
+                            ei2 = ei2 + 1u64
+                            continue
+                        }
+                        if reads_position || bound {
+                            ei2 = ei2 + 1u64
+                            continue
+                        }
+                        let m = mesh
+                        let pj: u64 = 0u64
+                        while pj < m.positions.len() {
+                            let p = m.positions[pj]
+                            p[0] = p[0] / scale
+                            p[1] = p[1] / scale
+                            p[2] = p[2] / scale
+                            m.positions[pj] = p
+                            pj = pj + 1u64
+                        }
+                        let en = entity
+                        let r: u64 = 0u64
+                        while r < 3u64 {
+                            let c: u64 = 0u64
+                            while c < 3u64 {
+                                let idx = r * 4u64 + c
+                                en.transform[idx] = en.transform[idx] * scale
+                                c = c + 1u64
+                            }
+                            r = r + 1u64
+                        }
+                        let mkey = ba_scene_graph.id_to_key(geometry)
+                        let _om = scene.meshes.replace(mkey, move m)
+                        let _oe = scene.entities.replace(ekey, move en)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        ei2 = ei2 + 1u64
+    }
+}
+
+priv fn sc_bake_export(
+    mut ce: ba_core.dom.NativeEngine,
+    req: ba_commands.svc.types.CyclesBakeReq,
+) -> Result<ScBakeExport, ba_protocol.CommandError>
+    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs }
+{
+    let object = req.object.clone()
+    let handle = match ce.find(ba_core.dom.Kind.Object, object.clone()) {
+        .Ok(h) => h,
+        .Err(_) => {
+            return .Err(ba_commands.jv.err_not_found_hint(
+                "unknown bake target '${object}'",
+                "Run scene.inspect to list object names.",
+            ))
+        }
+    }
+    let obj_val = match ce.value(handle) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sc_bake_shim(e, "reading bake target '${object}'")),
+    }
+    let is_mesh = obj_val.ty == "Object" && obj_val.int("type") == 1i64
+    if !is_mesh {
+        return .Err(ba_commands.jv.err_state_hint(
+            "bake target is not a mesh",
+            "Pass a mesh object.",
+        ))
+    }
+    let authored = match ce.mesh_read(handle) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(sc_bake_shim(e, "reading bake target '${object}'")),
+    }
+    let has_uv_map = authored.uv_maps.len() > 0u64
+    let data_h_opt = match ce.ptr(handle, "data") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(sc_bake_shim(e, "reading bake target '${object}'")),
+    }
+    let active_name = ""
+    let default_name = ""
+    match data_h_opt {
+        .Some(data_h) => {
+            match ce.value(data_h) {
+                .Ok(mesh_val) => {
+                    active_name = mesh_val.string("active_uv_map_attribute")
+                    default_name = mesh_val.string("default_uv_map_attribute")
+                }
+                .Err(e) => return .Err(sc_bake_shim(e, "reading bake target '${object}'")),
+            }
+        }
+        .None => {
+            return .Err(ba_commands.jv.err_state_hint(
+                "bake target has no mesh data",
+                "Pass a mesh object.",
+            ))
+        }
+    }
+    let evaluated = match ce.evaluated_mesh_named(object.clone()) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(sc_bake_shim(e, "evaluating bake target '${object}'")),
+    }
+    let carried: Option<str> = .None
+    if active_name.len() > 0u64 && authored.uv_map(active_name.clone()) is .Some(_) {
+        carried = .Some(active_name.clone())
+    } else if authored.uv_maps.len() > 0u64 {
+        carried = .Some(authored.uv_maps[0u64].name.clone())
+    }
+    let snapshot = match ce.snapshot() {
+        .Ok(s) => s,
+        .Err(e) => return .Err(sc_bake_shim(e, "Reading the evaluated scene")),
+    }
+    let scene = match ba_core.scene.rebuild(snapshot) {
+        .Ok(s) => s,
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_blender_hint(
+                "Reading the evaluated scene: ${ba_core.Error.format(e)}",
+                "Check the bake target's UV map and material, then bake again.",
+            ))
+        }
+    }
+    let entity = evaluated.entity
+    let geometry = evaluated.geometry
+    let mesh_clone = match scene.meshes.get_cloned(ba_scene_graph.id_to_key(geometry)) {
+        .Some(m) => m,
+        .None => {
+            return .Err(ba_commands.jv.err_state_hint(
+                "bake target is not a mesh",
+                "Pass a mesh object.",
+            ))
+        }
+    }
+    if mesh_clone.indices.len() == 0u64 {
+        return .Err(ba_commands.jv.err_state_hint(
+            "bake wrote 0 texels: empty mesh",
+            "Give the bake target at least one face.",
+        ))
+    }
+    let triangle_count = mesh_clone.indices.len()
+    let generated = false
+    if !has_uv_map {
+        return .Err(ba_commands.jv.err_state_hint(
+            "object '${object}' has no UV map; pass --unwrap true to generate an atlas",
+            "Unwrap the mesh, or pass unwrap: true or one uv pair per triangle corner.",
+        ))
+    }
+    if mesh_clone.uv.len() != triangle_count * 3u64 {
+        return .Err(ba_commands.jv.err_state_hint(
+            "the UV map of object '${object}' does not reach its evaluated mesh",
+            "Apply the modifiers that drop the UV map, then bake again.",
+        ))
+    }
+    let geometry_final = geometry
+    let new_uv_opt: Option<Vec<[f32; 2]>> = .None
+    let render_uv_name: Option<str> = .None
+    let positions = evaluated.positions.view_of()
+    let triangles = evaluated.triangles.view_of()
+    let evaluated_uvs = evaluated.uvs.view_of()
+    match req.uv_map.clone() {
+        .Some(name) => {
+            let uvs = sc_bake_layer_triangle_uvs(
+                object.clone(),
+                authored,
+                positions,
+                triangles,
+                evaluated_uvs,
+                name.clone(),
+                carried.clone(),
+            )?
+            new_uv_opt = .Some(uvs)
+            render_uv_name = sc_bake_render_uv_candidate(authored, default_name.clone(), active_name.clone(), name)
+        }
+        .None => {
+            if !generated {
+                let target_uv: Option<str> = if active_name.len() > 0u64 && authored.uv_map(active_name.clone()) is .Some(_) {
+                    .Some(active_name.clone())
+                } else {
+                    carried.clone()
+                }
+                match target_uv {
+                    .Some(bake_name) => {
+                        let same_carried = match carried.clone() {
+                            .Some(c) => c == bake_name,
+                            .None => false,
+                        }
+                        if !same_carried {
+                            let uvs = sc_bake_layer_triangle_uvs(
+                                object.clone(),
+                                authored,
+                                positions,
+                                triangles,
+                                evaluated_uvs,
+                                bake_name.clone(),
+                                carried.clone(),
+                            )?
+                            new_uv_opt = .Some(uvs)
+                        }
+                        render_uv_name = sc_bake_render_uv_candidate(authored, default_name.clone(), active_name.clone(), bake_name)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    let mut_scene = scene
+    let mut_gf = geometry_final
+    match new_uv_opt {
+        .Some(uvs) => {
+            mut_gf = sc_bake_ensure_private_geometry(mut mut_scene, entity, mut_gf)
+            match mut_scene.meshes.get_cloned(ba_scene_graph.id_to_key(mut_gf)) {
+                .Some(mesh_upd) => {
+                    let upd = mesh_upd
+                    upd.uv = uvs
+                    let _old = mut_scene.meshes.replace(ba_scene_graph.id_to_key(mut_gf), move upd)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let render_attribute: Option<(str, Vec<[f32; 2]>)> = .None
+    match render_uv_name {
+        .Some(render_uv) => {
+            let uvs = sc_bake_layer_triangle_uvs(
+                object.clone(),
+                authored,
+                positions,
+                triangles,
+                evaluated_uvs,
+                render_uv.clone(),
+                carried.clone(),
+            )?
+            mut_gf = sc_bake_ensure_private_geometry(mut mut_scene, entity, mut_gf)
+            if sc_bake_rewrite_materials(mut mut_scene, entity, mut_gf, render_uv.clone()) {
+                render_attribute = .Some((render_uv.clone(), uvs))
+            }
+        }
+        .None => {}
+    }
+    let sources = Vec.new<[u8; 16]>()
+    let cage_entity: Option<[u8; 16]> = .None
+    if req.sources.len() > 0u64 {
+        let si: u64 = 0u64
+        while si < req.sources.len() {
+            let src_name = req.sources[si].clone()
+            let src_handle = match ce.find(ba_core.dom.Kind.Object, src_name.clone()) {
+                .Ok(h) => h,
+                .Err(_) => {
+                    return .Err(ba_commands.jv.err_not_found_hint(
+                        "unknown bake source '${src_name}'",
+                        "Run scene.inspect to list object names.",
+                    ))
+                }
+            }
+            let src_val = match ce.value(src_handle) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(sc_bake_shim(e, "reading bake source '${src_name}'")),
+            }
+            let src_mesh = src_val.ty == "Object" && src_val.int("type") == 1i64
+            if !src_mesh {
+                si = si + 1u64
+                continue
+            }
+            let src_eval = match ce.evaluated_mesh_named(src_name.clone()) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(sc_bake_shim(e, "evaluating bake source '${src_name}'")),
+            }
+            if src_eval.entity != evaluated.entity && mut_scene.entities.get_view(ba_scene_graph.id_to_key(src_eval.entity)) is .Some(_) {
+                sources.push(src_eval.entity)
+            }
+            si = si + 1u64
+        }
+        match req.cage_object.clone() {
+            .Some(cage_name) => {
+                let cage_handle = match ce.find(ba_core.dom.Kind.Object, cage_name.clone()) {
+                    .Ok(h) => h,
+                    .Err(_) => {
+                        return .Err(ba_commands.jv.err_not_found_hint(
+                            "unknown bake cage object '${cage_name}'",
+                            "Run scene.inspect to list object names.",
+                        ))
+                    }
+                }
+                let cage_val = match ce.value(cage_handle) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(sc_bake_shim(e, "reading bake cage '${cage_name}'")),
+                }
+                let cage_mesh_obj = cage_val.ty == "Object" && cage_val.int("type") == 1i64
+                if !cage_mesh_obj {
+                    return .Err(ba_commands.jv.err_state_hint(
+                        "bake cage object '${cage_name}' is not a mesh",
+                        "Choose a mesh object with matching topology as the cage.",
+                    ))
+                }
+                let mut_found = false
+                match ce.evaluated_mesh_named(cage_name.clone()) {
+                    .Ok(ceval) => {
+                        if mut_scene.entities.get_view(ba_scene_graph.id_to_key(ceval.entity)) is .Some(_) {
+                            cage_entity = .Some(ceval.entity)
+                            mut_found = true
+                        }
+                    }
+                    .Err(_) => {}
+                }
+                if !mut_found {
+                    let cage_mesh = match ce.mesh_read(cage_handle) {
+                        .Ok(m) => m,
+                        .Err(e) => return .Err(sc_bake_shim(e, "reading bake cage '${cage_name}'")),
+                    }
+                    let idx = Vec.new<[u32; 3]>()
+                    let face: u64 = 0u64
+                    while face < cage_mesh.face_count() {
+                        match cage_mesh.face_verts(face) {
+                            .Some(verts) => {
+                                if verts.len() >= 3u64 {
+                                    let v0 = verts[0u64].to_u32()
+                                    let ti: u64 = 1u64
+                                    while ti + 1u64 < verts.len() {
+                                        idx.push([v0, verts[ti].to_u32(), verts[ti + 1u64].to_u32()])
+                                        ti = ti + 1u64
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        face = face + 1u64
+                    }
+                    let transform: [f32; 12] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+                    match ce.get_json(cage_handle, "matrix_world") {
+                        .Ok(mv) => {
+                            let rows = ba_commands.jv.items(mv)
+                            if rows.len() >= 3u64 {
+                                let parsed: [f32; 12] = [0.0f32; 12]
+                                let ok = true
+                                let r: u64 = 0u64
+                                while r < 3u64 {
+                                    let row = ba_commands.jv.items(rows[r])
+                                    if row.len() >= 4u64 {
+                                        let c: u64 = 0u64
+                                        while c < 4u64 {
+                                            let col_vals = ba_commands.jv.items(rows[r])
+                                            match ba_commands.jv.parse_f64_opt(ba_commands.jv.encode(col_vals[c])) {
+                                                .Some(v) => {
+                                                    parsed[r * 4u64 + c] = v.to_f32()
+                                                }
+                                                .None => {
+                                                    ok = false
+                                                }
+                                            }
+                                            c = c + 1u64
+                                        }
+                                    } else {
+                                        ok = false
+                                    }
+                                    r = r + 1u64
+                                }
+                                if ok {
+                                    transform = parsed
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                    let fallback_slot: [u8; 16] = match mut_scene.meshes.get_view(ba_scene_graph.id_to_key(mut_gf)) {
+                        .Some(m) => {
+                            if m.slots.len() > 0u64 {
+                                m.slots[0u64]
+                            } else {
+                                match mut_scene.materials.keys().get_cloned(0u64) {
+                                    .Some(k) => ba_scene_graph.key_to_id(k),
+                                    .None => [0u8; 16],
+                                }
+                            }
+                        }
+                        .None => {
+                            match mut_scene.materials.keys().get_cloned(0u64) {
+                                .Some(k) => ba_scene_graph.key_to_id(k),
+                                .None => [0u8; 16],
+                            }
+                        }
+                    }
+                    let name_bytes = std.bytes.of_str(cage_name.clone())
+                    let buf1 = Vec.new<u8>()
+                    buf1.push_str("bake cage entity")
+                    buf1.push_bytes(name_bytes)
+                    let cage_id = ba_core.blake3_16(buf1.view_of())
+                    let buf2 = Vec.new<u8>()
+                    buf2.push_str("bake cage geom")
+                    buf2.push_bytes(name_bytes)
+                    let cage_geo = ba_core.blake3_16(buf2.view_of())
+                    let slots = Vec.with_capacity<[u8; 16]>(1u64)
+                    slots.push(fallback_slot)
+                    let sg_mesh = ba_scene_graph.Mesh {
+                        positions: cage_mesh.positions.clone(),
+                        indices: idx,
+                        normals: Vec.new<[f32; 3]>(),
+                        corner_normals: false,
+                        uv: Vec.new<[f32; 2]>(),
+                        tri_material: Vec.new<u32>(),
+                        tri_flags: Vec.new<u8>(),
+                        attrs: Vec.new<ba_scene_graph.Attribute>(),
+                        slots: slots,
+                        author_topology: [0u8; 32],
+                        deform: [0u8; 32],
+                    }
+                    let sg_ent = ba_scene_graph.Entity.new(cage_id)
+                    sg_ent.geometry = cage_geo
+                    sg_ent.visibility = 0u32
+                    sg_ent.transform = transform
+                    mut_scene.meshes.insert(ba_scene_graph.id_to_key(cage_geo), move sg_mesh)
+                    mut_scene.entities.insert(ba_scene_graph.id_to_key(cage_id), move sg_ent)
+                    cage_entity = .Some(cage_id)
+                }
+            }
+            .None => {}
+        }
+    }
+    mut_scene.render.width = req.width
+    mut_scene.render.height = req.height
+    mut_scene.render.samples = req.samples
+    mut_scene.render.shutter = [0.0f32, 0.0f32]
+    sc_bake_project(mut mut_scene, mut_gf)
+    match render_attribute {
+        .Some(attr) => {
+            let label = ".cycles.uv.${attr.0}"
+            let attr_uvs = attr.1.clone()
+            sc_bake_emit_uv_attribute(
+                mut mut_scene,
+                mut_gf,
+                req.object.clone(),
+                label,
+                attr_uvs.view_of(),
+            )?
+        }
+        .None => {}
+    }
+    let built = match ba_core.lift_bsg(mut_scene.build()) {
+        .Ok(s) => s,
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_blender_hint(
+                "Encoding the scene for the worker: ${ba_core.Error.format(e)}",
+                "Check the bake target's UV map and material, then bake again.",
+            ))
+        }
+    }
+    .Ok(ScBakeExport {
+        snapshot: built,
+        entity: evaluated.entity,
+        sources: sources,
+        cage: cage_entity,
+        generated: generated,
+    })
+}
+
+priv fn sc_bake_cleanup(dir: str) needs { std.sys.Fs } {
+    let _ = ba_core.fs_remove_tree(dir)
+}
+
+priv fn sc_bake_tail(raw: [u8]) -> str {
+    let text = ba_core.str_from_utf8_lossy(raw)
+    let lines = std.text.split(text, "\n")
+    let clean = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = std.text.trim_end(lines[i].clone())
+        if line.len() > 0u64 {
+            clean.push(line)
+        }
+        i = i + 1u64
+    }
+    let start: u64 = if clean.len() > 12u64 { clean.len() - 12u64 } else { 0u64 }
+    let out = ""
+    let j: u64 = start
+    while j < clean.len() {
+        if j > start {
+            out.push("\n")
+        }
+        out.push(clean[j].clone())
+        j = j + 1u64
+    }
+    if out.len() > 2000u64 {
+        return out[out.len() - 2000u64..].clone()
+    }
+    out
+}
+
+priv fn sc_bake_parse_texels_line(line: str, texels: u64, found: bool) -> (u64, bool) {
+    let t = std.text.trim(line)
+    if t.len() == 0u64 {
+        return (texels, found)
+    }
+    match ba_core.j_parse(t) {
+        .Ok(v) => match ba_core.j_get_u64(v, "texels") {
+            .Some(n) => (n, true),
+            .None => (texels, found),
+        },
+        .Err(_) => (texels, found),
+    }
+}
+
+priv fn sc_bake_check_image(
+    bytes: [u8],
+    is_exr: bool,
+    width: u32,
+    height: u32,
+) -> Result<(), str> {
+    let info = match ba_core.img_io.probe(bytes) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.Error.format(e)),
+    }
+    if is_exr {
+        if !(info.format == ba_core.img_io.ImgFormat.Exr) {
+            return .Err("invalid float lightmap")
+        }
+        let img = match ba_core.img_io.decode_rgba32f(bytes, false) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(ba_core.Error.format(e)),
+        }
+        if img.width != width || img.height != height {
+            return .Err("wrong lightmap dimensions")
+        }
+        let pi: u64 = 0u64
+        while pi < img.pixels.len() {
+            let px = img.pixels[pi]
+            if !std.f32.is_finite(px[0])
+                || !std.f32.is_finite(px[1])
+                || !std.f32.is_finite(px[2])
+                || !std.f32.is_finite(px[3])
+            {
+                return .Err("invalid float lightmap")
+            }
+            pi = pi + 1u64
+        }
+        return .Ok(())
+    }
+    if !(info.format == ba_core.img_io.ImgFormat.Png) {
+        return .Err("expected raw RGBA16 lightmap")
+    }
+    if bytes.len() < 26u64 || bytes[24u64] != 16u8 || bytes[25u64] != 6u8 {
+        return .Err("expected raw RGBA16 lightmap")
+    }
+    if info.width != width || info.height != height {
+        return .Err("wrong lightmap dimensions")
+    }
+    .Ok(())
+}
+
+priv fn sc_bake_cycles_live(
+    mut ce: ba_core.dom.NativeEngine,
+    req: ba_commands.svc.types.CyclesBakeReq,
+) -> Result<ba_commands.svc.types.CyclesBakeResp, ba_protocol.CommandError>
+    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, std.sys.Process, ba_commands.svc.host.JobSvc }
+{
+    let binary = match ba_core.cycles_live.discover_worker(Vec.new<str>()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_state_hint(
+                "ba-cycles-worker is not installed",
+                "Install the ba-cycles-worker package next to ba, or set BA_CYCLES_WORKER to the worker executable.",
+            ))
+        }
+    }
+    match req.frame {
+        .Some(f) => {
+            match ce.frame_set(f) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(sc_bake_shim(e, "evaluating bake at frame ${f}")),
+            }
+        }
+        .None => {}
+    }
+    let exported = sc_bake_export(mut ce, req.clone())?
+    let prefix = ba_core.path_join(ba_core.path_temp_dir(), "ba-cycles-bake-")
+    let dir = match ba_core.os_mkdtemp(prefix) {
+        .Ok(p) => p,
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_blender_hint(
+                "Could not export the scene for ba-cycles-worker: ${ba_core.Error.format(e)}",
+                "Check that the temporary directory is writable and has free space.",
+            ))
+        }
+    }
+    errdefer sc_bake_cleanup(dir.clone())
+    let bsg = ba_core.path_join(dir.clone(), "scene.bsg")
+    let arena_path = ba_core.path_join(dir.clone(), "scene.bin")
+    let descriptor = exported.snapshot.descriptor()
+    let slabs = exported.snapshot.slabs()
+    if slabs.len() == 0u64 || slabs.len() > 4294967295u64 {
+        return .Err(ba_commands.jv.err_blender_hint(
+            "Could not export the scene for ba-cycles-worker: scene slab count ${slabs.len()} out of range",
+            "Check that the temporary directory is writable and has free space.",
+        ))
+    }
+    match ba_core.fs_write(bsg.clone(), descriptor.view_of()) {
+        .Ok(()) => {}
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_blender_hint(
+                "Could not export the scene for ba-cycles-worker: ${ba_core.Error.format(e)}",
+                "Check that the temporary directory is writable and has free space.",
+            ))
+        }
+    }
+    let arena = Vec.new<u8>()
+    let si: u64 = 0u64
+    while si < slabs.len() {
+        let bytes = slabs[si].bytes()
+        arena.push_bytes(bytes)
+        let len = bytes.len()
+        let pad: u64 = if len == 0u64 { 64u64 } else { (64u64 - (len % 64u64)) % 64u64 }
+        let pi: u64 = 0u64
+        while pi < pad {
+            arena.push(0u8)
+            pi = pi + 1u64
+        }
+        si = si + 1u64
+    }
+    match ba_core.fs_write(arena_path.clone(), arena.view_of()) {
+        .Ok(()) => {}
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_blender_hint(
+                "Could not export the scene for ba-cycles-worker: ${ba_core.Error.format(e)}",
+                "Check that the temporary directory is writable and has free space.",
+            ))
+        }
+    }
+    let scratch = ba_core.path_join(dir.clone(), "tmp")
+    match ba_core.fs_mkdir_all(scratch.clone()) {
+        .Ok(()) => {}
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_blender_hint(
+                "Could not export the scene for ba-cycles-worker: ${ba_core.Error.format(e)}",
+                "Check that the temporary directory is writable and has free space.",
+            ))
+        }
+    }
+    let raw_output = ba_core.path_join(dir.clone(), if req.is_exr { "bake.exr" } else { "bake.png" })
+    let stderr_log = ba_core.path_join(dir.clone(), "stderr.log")
+    if ba_commands.svc.host.JobSvc.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("The bake was cancelled"))
+    }
+    let entity_hex = ba_core.id_to_hex(exported.entity)
+    let argv = Vec.new<str>()
+    argv.push("--scene")
+    argv.push(bsg.clone())
+    argv.push("--arena")
+    argv.push(arena_path.clone())
+    argv.push("--device")
+    argv.push(req.device.clone())
+    argv.push("--bake-object")
+    argv.push(entity_hex)
+    argv.push("--bake-type")
+    argv.push(req.bake_type.clone())
+    argv.push("--bake-margin")
+    argv.push("${req.margin}")
+    if req.margin_type != "EXTEND" {
+        argv.push("--bake-margin-type")
+        argv.push(req.margin_type.clone())
+    }
+    if req.pass_filter.len() > 0u64 {
+        let joined = ""
+        let pi: u64 = 0u64
+        while pi < req.pass_filter.len() {
+            if pi > 0u64 {
+                joined.push(",")
+            }
+            joined.push(req.pass_filter[pi].clone())
+            pi = pi + 1u64
+        }
+        argv.push("--bake-pass-filter")
+        argv.push(joined)
+    }
+    if req.material_slots.len() > 0u64 {
+        let csv = ""
+        let mi: u64 = 0u64
+        while mi < req.material_slots.len() {
+            if mi > 0u64 {
+                csv.push(",")
+            }
+            csv.push("${req.material_slots[mi]}")
+            mi = mi + 1u64
+        }
+        argv.push("--bake-material-slots")
+        argv.push(csv)
+    }
+    if req.bake_type == "NORMAL" {
+        argv.push("--bake-normal-space")
+        argv.push(req.normal_space.clone())
+        argv.push("--bake-normal-swizzle")
+        argv.push("${req.normal_r},${req.normal_g},${req.normal_b}")
+    }
+    if req.sources.len() > 0u64 {
+        let csv = ""
+        let si2: u64 = 0u64
+        while si2 < exported.sources.len() {
+            if si2 > 0u64 {
+                csv.push(",")
+            }
+            csv.push(ba_core.id_to_hex(exported.sources[si2]))
+            si2 = si2 + 1u64
+        }
+        argv.push("--bake-sources")
+        argv.push(csv)
+        if req.use_cage {
+            argv.push("--bake-use-cage")
+        }
+        match exported.cage {
+            .Some(cid) => {
+                argv.push("--bake-cage-object")
+                argv.push(ba_core.id_to_hex(cid))
+            }
+            .None => {}
+        }
+        if req.cage_extrusion > 0.0f32 {
+            argv.push("--bake-cage-extrusion")
+            argv.push("${req.cage_extrusion}")
+        }
+        if req.max_ray_distance > 0.0f32 {
+            argv.push("--bake-max-ray-distance")
+            argv.push("${req.max_ray_distance}")
+        }
+    }
+    if req.is_exr {
+        argv.push("--out-exr")
+    } else {
+        argv.push("--out-png")
+    }
+    argv.push(raw_output.clone())
+    let env_delta = Vec.new<str>()
+    env_delta.push("TMPDIR=${scratch}")
+    env_delta.push("TEMP=${scratch}")
+    env_delta.push("TMP=${scratch}")
+    env_delta.push("LD_LIBRARY_PATH")
+    env_delta.push("DYLD_LIBRARY_PATH")
+    let keep_fds = Vec.new<i32>()
+    let pair = match ba_core.os_proc_spawn(binary.clone(), argv, env_delta, "", stderr_log.clone(), keep_fds) {
+        .Ok(v) => v,
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_state_hint(
+                "Could not start ba-cycles-worker at '${binary}': ${ba_core.Error.format(e)}",
+                "Install the ba-cycles-worker package next to ba, or set BA_CYCLES_WORKER to the worker executable.",
+            ))
+        }
+    }
+    let proc_handle = pair.0
+    let exit_code: i32 = 0i32
+    let exited = false
+    let texels: u64 = 0u64
+    let texels_found = false
+    while !exited {
+        if ba_commands.svc.host.JobSvc.is_cancelled() {
+            let _ = ba_core.os_proc_kill(proc_handle)
+            let _ = ba_core.os_proc_wait(proc_handle)
+            ba_core.os_proc_free(proc_handle)
+            return .Err(ba_commands.jv.err_cancelled("The bake was cancelled"))
+        }
+        match ba_core.os_proc_read_line(proc_handle, 10i64) {
+            .Ok(rl) => {
+                match rl {
+                    .Line { data } => {
+                        let line = ba_core.str_from_utf8_lossy(data.view_of())
+                        let parsed = sc_bake_parse_texels_line(line, texels, texels_found)
+                        texels = parsed.0
+                        texels_found = parsed.1
+                    }
+                    .Wait => {}
+                    .Eof => {
+                        ba_core.os_sleep_ms(1u64)
+                    }
+                }
+            }
+            .Err(e) => {
+                let _ = ba_core.os_proc_kill(proc_handle)
+                let _ = ba_core.os_proc_wait(proc_handle)
+                ba_core.os_proc_free(proc_handle)
+                return .Err(ba_commands.jv.err_blender_hint(
+                    "Waiting for ba-cycles-worker: ${ba_core.Error.format(e)}",
+                    "Check the worker's message; a GPU device needs a worker built for it.",
+                ))
+            }
+        }
+        match ba_core.os_proc_try_wait(proc_handle) {
+            .Ok(code_opt) => {
+                match code_opt {
+                    .Some(code) => {
+                        exit_code = code
+                        exited = true
+                    }
+                    .None => {}
+                }
+            }
+            .Err(e) => {
+                let _ = ba_core.os_proc_kill(proc_handle)
+                let _ = ba_core.os_proc_wait(proc_handle)
+                ba_core.os_proc_free(proc_handle)
+                return .Err(ba_commands.jv.err_blender_hint(
+                    "Waiting for ba-cycles-worker: ${ba_core.Error.format(e)}",
+                    "Check the worker's message; a GPU device needs a worker built for it.",
+                ))
+            }
+        }
+    }
+    let drain_done = false
+    while !drain_done {
+        match ba_core.os_proc_read_line(proc_handle, 0i64) {
+            .Ok(rl) => {
+                match rl {
+                    .Line { data } => {
+                        let line = ba_core.str_from_utf8_lossy(data.view_of())
+                        let parsed = sc_bake_parse_texels_line(line, texels, texels_found)
+                        texels = parsed.0
+                        texels_found = parsed.1
+                    }
+                    .Wait => { drain_done = true }
+                    .Eof => { drain_done = true }
+                }
+            }
+            .Err(_) => { drain_done = true }
+        }
+    }
+    ba_core.os_proc_free(proc_handle)
+    let stderr_bytes = match ba_core.fs_read(stderr_log.clone()) {
+        .Ok(b) => b,
+        .Err(_) => Vec.new<u8>(),
+    }
+    if exit_code != 0i32 {
+        let ended: str = if exit_code < 0i32 {
+            "was stopped by a signal".clone()
+        } else {
+            "exited with status ${exit_code}"
+        }
+        return .Err(ba_commands.jv.err_blender_hint(
+            "ba-cycles-worker ${ended}: ${sc_bake_tail(stderr_bytes.view_of())}",
+            "Check the worker's message; a GPU device needs a worker built for it.",
+        ))
+    }
+    if !texels_found {
+        return .Err(sc_bake_worker_error("missing bake coverage"))
+    }
+    if texels == 0u64 {
+        return .Err(sc_bake_worker_error("bake wrote 0 texels"))
+    }
+    let bytes = match ba_core.fs_read(raw_output.clone()) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(sc_bake_worker_error(ba_core.Error.format(e))),
+    }
+    match sc_bake_check_image(bytes.view_of(), req.is_exr, req.width, req.height) {
+        .Ok(()) => {}
+        .Err(msg) => return .Err(sc_bake_worker_error(msg)),
+    }
+    sc_bake_cleanup(dir.clone())
+    .Ok(ba_commands.svc.types.CyclesBakeResp {
+        bytes: bytes,
+        texels: texels,
+        width: req.width,
+        height: req.height,
+        warnings: Vec.new<str>(),
+    })
+}
+
+priv fn sc_bake_worker_error(message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_blender_hint(
+        "ba-cycles-worker: ${message}",
+        "Check the bake target's UV map and material, then bake again.",
+    )
+}
+
+priv fn sc_bake_device_code(device: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint(
+        "bake on ${device} needs a GPU and this session runs without one",
+        "Pass device: CPU, or run the command in a session that has GPU access.",
+    )
+}
+// ---------------------------------------------------------------------------
 // CoreSvcLive
 // ---------------------------------------------------------------------------
 
@@ -1132,6 +2787,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         std.sys.FsSys,
         std.sys.Process,
         std.sys.Stdio,
+        ba_commands.svc.host.JobSvc,
     } {
     fn render_preview(
         e: ba_commands.dom.NativeEngine,
@@ -1340,12 +2996,36 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         sc_schema_search(query, kind_filter, limit)
     }
 
-    fn schema_describe(name: str, kind_filter: Option<str>) -> Option<std.json.Value> {
+    fn schema_describe(name: str, kind_filter: Option<str>) -> Result<Option<std.json.Value>, ba_protocol.CommandError> {
         sc_schema_describe(name, kind_filter)
     }
 
     fn schema_struct_count() -> u64 {
         sc_schema_struct_count()
+    }
+
+    fn bake_cycles(
+        e: ba_commands.dom.NativeEngine,
+        req: ba_commands.svc.types.CyclesBakeReq,
+    ) -> Result<ba_commands.svc.types.CyclesBakeResp, ba_protocol.CommandError> {
+        if req.device != "CPU" && req.device != "AUTO" && !e.gpu_enabled() {
+            return .Err(sc_bake_device_code(req.device.clone()))
+        }
+        let dg = e.doc_gen
+        let ar = e.authored_rev_val
+        let pair = match core_slot_take_synced(e) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(ba_commands.jv.err_internal(msg)),
+        }
+        let handle = pair.0
+        let ce = pair.1
+        let cp = ce.checkpoint()
+        let res = sc_bake_cycles_live(mut ce, req)
+        let _ = ce.restore(mut cp)
+        if handle != 0u64 {
+            core_slot_put(handle, move ce, dg, ar)
+        }
+        res
     }
 
     fn write_cam_sidecar(image_path: str, sidecar: ba_commands.svc.types.CamSidecar)

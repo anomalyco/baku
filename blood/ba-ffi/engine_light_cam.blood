@@ -41,29 +41,7 @@ priv fn engine_light_cam_kelvin_to_rgb(kelvin: f32) -> [f32; 3] {
     if !std.f32.is_finite(kelvin) {
         return [1.0f32, 1.0f32, 1.0f32]
     }
-    let t = std.f32.clamp(kelvin, 1000.0f32, 40000.0f32) / 100.0f32
-    let red = if t <= 66.0f32 {
-        255.0f32
-    } else {
-        329.69873f32 * std.f32.pow(t - 60.0f32, -0.1332f32)
-    }
-    let green = if t <= 66.0f32 {
-        99.4708f32 * std.f32.ln(t) - 161.1196f32
-    } else {
-        288.12216f32 * std.f32.pow(t - 60.0f32, -0.0755f32)
-    }
-    let blue = if t >= 66.0f32 {
-        255.0f32
-    } else if t <= 19.0f32 {
-        0.0f32
-    } else {
-        138.51773f32 * std.f32.ln(t - 10.0f32) - 305.0448f32
-    }
-    [
-        std.f32.clamp(red / 255.0f32, 0.0f32, 1.0f32),
-        std.f32.clamp(green / 255.0f32, 0.0f32, 1.0f32),
-        std.f32.clamp(blue / 255.0f32, 0.0f32, 1.0f32),
-    ]
+    ba_core.blend_bridge.spectral.blackbody_rgb(kelvin)
 }
 
 priv fn engine_light_cam_find_data_object_idx(s: SceneState, kind: u32, data_id: u32) -> Option<u64> {
@@ -79,10 +57,26 @@ priv fn engine_light_cam_find_data_object_idx(s: SceneState, kind: u32, data_id:
 }
 
 priv fn engine_light_cam_light_idx(s: SceneState, id: u32) -> u64 fails { FfiError } {
-    let .Some(i) = s.find_light_idx(id) else {
+    if !s.is_engine {
+        if id.to_u64() < s.lights.len() {
+            return id.to_u64()
+        }
+        if s.find_light_idx(id) is .Some(i) {
+            return i
+        }
         fail err_invalid("light id out of range")
     }
-    i
+    if s.find_light_idx(id) is .Some(i) {
+        return i
+    }
+    if id.to_u64() < s.lights.len() {
+        return id.to_u64()
+    }
+    fail err_invalid("light id out of range")
+}
+
+priv fn engine_light_cam_public_light_id(s: SceneState, li: u64) -> u32 {
+    if s.is_engine { s.lights[li].id } else { li.to_u32() }
 }
 
 priv fn engine_light_cam_camera_idx(s: SceneState, id: u32) -> u64 fails { FfiError } {
@@ -122,14 +116,15 @@ priv fn engine_light_cam_sync_rotation(mut s: SceneState, kind: u32, data_id: u3
 
 priv fn engine_light_cam_ensure_light_object(mut s: SceneState, light_id: u32) -> u32 fails { FfiError } {
     let li = engine_light_cam_light_idx(s, light_id)?
-    if engine_light_cam_find_data_object_idx(s, BA_OBJ_LIGHT, light_id) is .Some(oi) {
+    let internal = s.lights[li].id
+    if engine_light_cam_find_data_object_idx(s, BA_OBJ_LIGHT, internal) is .Some(oi) {
         return s.objects[oi].id
     }
     let lname = s.lights[li].name.clone()
     let lpos = s.lights[li].position
     let lrot = s.lights[li].rotation
     let oid = s.alloc_obj_id()?
-    let obj = SceneObject.new(oid, lname, BA_OBJ_LIGHT, .Some(light_id))
+    let obj = SceneObject.new(oid, lname, BA_OBJ_LIGHT, .Some(internal))
     obj.transform = Transform {
         location: lpos,
         rotation: lrot,
@@ -361,12 +356,12 @@ priv fn engine_light_cam_fit_camera(
 
 priv fn engine_light_cam_light_find(s: SceneState, name: str) -> u32 fails { FfiError } {
     for i in 0u64..s.lights.len() {
-        if s.lights[i].name == name { return s.lights[i].id }
+        if s.lights[i].name == name { return engine_light_cam_public_light_id(s, i) }
     }
     for i in 0u64..s.objects.len() {
         if s.objects[i].kind == BA_OBJ_LIGHT && s.objects[i].name == name {
             if s.objects[i].data_id is .Some(did) {
-                if s.find_light_idx(did) is .Some(_) { return did }
+                if s.find_light_idx(did) is .Some(li) { return engine_light_cam_public_light_id(s, li) }
             }
         }
     }
@@ -397,8 +392,9 @@ priv fn engine_light_cam_light_set_pos(mut s: SceneState, id: u32, x: f32, y: f3
     let pos = [x, y, z]
     engine_light_cam_finite3("light position", pos)?
     let li = engine_light_cam_light_idx(s, id)?
+    let internal = s.lights[li].id
     s.lights[li].position = pos
-    engine_light_cam_sync_location(mut s, BA_OBJ_LIGHT, id, pos)
+    engine_light_cam_sync_location(mut s, BA_OBJ_LIGHT, internal, pos)
     s.edited = true
 }
 
@@ -406,11 +402,12 @@ priv fn engine_light_cam_light_look_at(mut s: SceneState, id: u32, tx: f32, ty: 
     let target = [tx, ty, tz]
     engine_light_cam_finite3("light target", target)?
     let li = engine_light_cam_light_idx(s, id)?
+    let internal = s.lights[li].id
     let eye = s.lights[li].position
     let pose = engine_light_cam_aim(eye, target)?
     s.lights[li].target = target
     s.lights[li].rotation = pose.rotation
-    engine_light_cam_sync_rotation(mut s, BA_OBJ_LIGHT, id, pose.rotation)
+    engine_light_cam_sync_rotation(mut s, BA_OBJ_LIGHT, internal, pose.rotation)
     s.edited = true
 }
 

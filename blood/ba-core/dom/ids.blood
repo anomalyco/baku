@@ -1310,7 +1310,7 @@ priv fn did_set_defaults(
             e.string(key, "velocity_name", ".velocities")?
         }
     } else if kind == Kind.Library {
-        e.string(key, "name", name)?
+        e.string(key, "id.name", name)?
     } else if kind == Kind.Scene {
         e.int(key, "r.cfra", 1i64)?
         e.int(key, "r.sfra", 1i64)?

@@ -25,6 +25,7 @@ pub struct BinaryRenderFrameReq {
     pub camera: str,
     pub preset: str,
     pub use_cache: bool,
+    pub scene: str = "",
 }
 
 pub struct BinaryRenderFrameReply {
@@ -58,6 +59,7 @@ pub struct BinaryRenderSequenceReq {
     pub camera: str,
     pub encode_mp4: str,
     pub audio: str,
+    pub scene: str = "",
 }
 
 pub struct BinaryRenderSequenceReply {
@@ -655,7 +657,7 @@ priv fn default_run_spec() -> ba_farm.RunSpec {
     }
 }
 
-priv fn build_run_spec(ctx: ba_commands.state.CommandContext, params: std.json.Value, device: ba_farm.Device, width: u32, height: u32, percentage: u32, samples: u32, frames: [i32], chunk_size: u32) -> Result<ba_farm.RunSpec, ba_protocol.CommandError> {
+priv fn build_run_spec(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, device: ba_farm.Device, width: u32, height: u32, percentage: u32, samples: u32, frames: [i32], chunk_size: u32) -> Result<ba_farm.RunSpec, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let worker: Option<str> = ba_commands.jv.text_opt(params, "worker")?
     let cal_str: str = ba_commands.jv.str_or(params, "farm_calibration", "default")
     let calibration: ba_farm.Calibration = match ba_commands.farm_abi.calibration_from_str(cal_str) {
@@ -670,34 +672,36 @@ priv fn build_run_spec(ctx: ba_commands.state.CommandContext, params: std.json.V
         recipe: ba_farm.Recipe { product: ba_farm.Product.Sequence, device: device, width: width, height: height, percentage: percentage, samples: samples },
         frames: frames.to_vec(),
         chunk_size: chunk_size,
-        extensions: ba_farm.ExtSpec.empty(),
+        extensions: build_ext_spec(mut ctx, params)?,
     })
 }
 
-priv fn local_device_for_preflight(e: ba_commands.dom.NativeEngine, requested: str, engine_name: str) -> str {
-    if requested == "CPU" {
-        return "CPU"
+pub fn build_ext_spec(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<ba_farm.ExtSpec, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let opts = ba_commands.farm_abi.parse_ext_options(params)?
+    let explicit_sources = opts.0
+    let bake_actors = opts.1
+    if bake_actors {
+        return .Ok(ba_farm.ExtSpec { required: Vec.new<ba_farm.ExtRequirement>(), sources: explicit_sources, bake_actors: true })
     }
-    if requested == "GPU" {
-        return "CUDA"
-    }
-    if requested == "OPTIX" {
-        return "OPTIX"
-    }
-    if requested == "METAL" {
-        return "METAL"
-    }
-    if engine_name == "CYCLES" {
-        match dom_read_str(e, "scene.cycles.device") {
-            .Some(d) => if d == "GPU" { "CUDA" } else { "CPU" },
-            .None => "CPU",
+    if ctx.state.ext_manifests.len() == 0u64 {
+        let project_opt: Option<str> = ctx.state.extensions_project.clone()
+        match ba_commands.handlers.ext_v2.ensure_discovered(mut ctx, project_opt) {
+            .Ok(_) => {},
+            .Err(_) => {},
         }
-    } else {
-        "CPU"
     }
+    let manifests = ctx.state.ext_manifests.clone()
+    let required = ba_commands.farm_abi.build_ext_requirements(ctx.engine, false, manifests.clone())
+    let sources = ba_commands.farm_abi.augment_ext_sources(required.clone(), explicit_sources, manifests)
+    .Ok(ba_farm.ExtSpec { required: required, sources: sources, bake_actors: false })
+}
+
+priv fn local_device_for_preflight(ctx: ba_commands.state.CommandContext, requested: str, engine_name: str) -> Result<ba_farm.Device, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ba_commands.farm_abi.resolve_farm_device(ctx.engine, ctx.state, ctx.config, requested, engine_name)
 }
 
 pub fn handle_sequence(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let _ext_opts = ba_commands.farm_abi.parse_ext_options(params.clone())?
     match ctx.state.active_remote_scene(ctx.engine) {
         .Some(pin) => return render_sequence_remote(mut ctx, pin, params),
         .None => (),
@@ -712,12 +716,19 @@ pub fn handle_sequence(mut ctx: ba_commands.state.CommandContext, params: std.js
 }
 
 priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let _ext_opts = ba_commands.farm_abi.parse_ext_options(params.clone())?
     reject_chunk_size_param(params)?
     let fmt: ba_commands.render.farm.FarmFrameFormat = parse_sequence_format(params)?
     let out_dir: str = require_out_dir(params)?
     let audio_mp4: (Option<str>, Option<str>) = audio_and_mp4(params)?
     let encode_mp4_opt: Option<str> = audio_mp4.0
     let audio_opt: Option<str> = audio_mp4.1
+    if is_exr(fmt) {
+        match encode_mp4_opt {
+            .Some(_) => return .Err(ba_commands.jv.err_val_hint("'encode_mp4' requires file_format PNG", "Omit encode_mp4 when rendering OPEN_EXR or OPEN_EXR_MULTILAYER plates.")),
+            .None => (),
+        }
+    }
     let width_param: i32 = match ba_commands.jv.opt_i32(params, "width")? {
         .Some(v) => v,
         .None => 0i32,
@@ -796,8 +807,8 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
         }
         let no_wait: bool = ba_commands.jv.flag(params, "no_wait", false)?
         let explicit = explicit_farm || explicit_remote || cloud_only
-        let farm_dev: ba_farm.Device = ba_commands.farm_abi.device_from_backend(local_device_for_preflight(ctx.engine, requested_device, engine_name)) ?? ba_farm.Device.Cpu
-        let spec: ba_farm.RunSpec = build_run_spec(ctx, params, farm_dev, width_raw.to_u32(), height_raw.to_u32(), pct_raw.to_u32(), chunk_samples, frames.view_of(), chunk_size.to_u32())?
+        let farm_dev: ba_farm.Device = local_device_for_preflight(ctx, requested_device.clone(), engine_name.clone())?
+        let spec: ba_farm.RunSpec = build_run_spec(mut ctx, params, farm_dev, width_raw.to_u32(), height_raw.to_u32(), pct_raw.to_u32(), chunk_samples, frames.view_of(), chunk_size.to_u32())?
         match ba_commands.render.farm.run_farm_sequence(mut ctx, spec, out_dir, fmt, asset_root, no_wait, explicit)? {
             .Some(v) => return .Ok(v),
             .None => {
@@ -1043,11 +1054,8 @@ priv fn preflight_farm_sequence_inner(mut ctx: ba_commands.state.CommandContext,
     let dims: (u32, u32) = ba_commands.render.core.scale_dims(width_raw, height_raw, pct_raw)?
     let overwrite: bool = ba_commands.jv.flag(params, "overwrite", true)?
     let pending: u64 = pending_frame_count(out_dir, frames, fmt, overwrite)?
-    let local_dev_str: str = local_device_for_preflight(ctx.engine, requested_device, engine_name)
-    let local_dev: ba_farm.Device = match ba_commands.farm_abi.device_from_backend(local_dev_str) {
-        .Some(d) => d,
-        .None => ba_farm.Device.Cpu,
-    }
+    let local_dev: ba_farm.Device = local_device_for_preflight(ctx, requested_device.clone(), engine_name.clone())?
+    let local_dev_str: str = ba_commands.farm_abi.device_backend(local_dev)
     let est_s: f64 = estimate_local_render_seconds(pending, dims.0, dims.1, recipe_samples.to_u32(), local_dev)
     let est_rounded: f64 = ba_commands.jv.round3(est_s)
     let est_scene: u64 = estimate_scene_upload_bytes(ctx.engine)
@@ -1199,7 +1207,7 @@ pub fn render_sequence_remote(mut ctx: ba_commands.state.CommandContext, pin: ba
     let dev_str: str = ba_commands.farm_abi.device_backend(pin.meta.device)
     let started: u64 = std.sys.Clock.now()
     let eff_samples: u32 = if samples_param > 0i32 { samples_param.to_u32() } else if pin.meta.samples > 0u32 { pin.meta.samples } else { 1u32 }
-    let spec: ba_farm.RunSpec = build_run_spec(ctx, params, pin.meta.device, width_raw.to_u32(), height_raw.to_u32(), pct_raw.to_u32(), eff_samples, frames.view_of(), auto_chunk_size(frames.len(), width_raw.to_u32(), height_raw.to_u32(), eff_samples))?
+    let spec: ba_farm.RunSpec = build_run_spec(mut ctx, params, pin.meta.device, width_raw.to_u32(), height_raw.to_u32(), pct_raw.to_u32(), eff_samples, frames.view_of(), auto_chunk_size(frames.len(), width_raw.to_u32(), height_raw.to_u32(), eff_samples))?
     let res: std.json.Value = ba_commands.render.farm.run_remote_pinned(mut ctx, pin, spec, out_dir, fmt)?
     if !ba_commands.jv.has(res, "out_dir") {
         ba_commands.jv.set(mut res, "out_dir", ba_commands.jv.str_v(out_dir))
@@ -1350,13 +1358,22 @@ priv fn bin_frame_materialize(frame_path: str, final_path: str, bytes: [u8]) -> 
     .Ok(())
 }
 
+priv fn binary_scene_guard(e: ba_commands.dom.NativeEngine, scene: str) -> Result<(), ba_protocol.CommandError> {
+    if scene.is_empty() {
+        return ba_commands.handlers.session.scene_guard(e, ba_commands.jv.obj())
+    }
+    let p: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut p, "scene", ba_commands.jv.str_v(scene))
+    ba_commands.handlers.session.scene_guard(e, p)
+}
+
 pub fn render_frame_binary(mut ctx: ba_commands.state.CommandContext, req: BinaryRenderFrameReq) -> Result<BinaryRenderFrameReply, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let remote_pinned: bool = match ctx.state.active_remote_scene(ctx.engine) {
         .Some(_) => true,
         .None => false,
     }
     if !remote_pinned {
-        ba_commands.handlers.session.scene_guard(ctx.engine, ba_commands.jv.obj())?
+        binary_scene_guard(ctx.engine, req.scene.clone())?
     }
     let engine_info: (str, bool) = bin_engine(req.engine_tag)?
     let engine_name: str = engine_info.0
@@ -1568,7 +1585,7 @@ pub fn render_sequence_binary(mut ctx: ba_commands.state.CommandContext, req: Bi
         .None => false,
     }
     if !remote_pinned {
-        ba_commands.handlers.session.scene_guard(ctx.engine, ba_commands.jv.obj())?
+        binary_scene_guard(ctx.engine, req.scene.clone())?
     }
     let engine_info: (str, bool) = bin_engine(req.engine_tag)?
     let engine_name: str = engine_info.0

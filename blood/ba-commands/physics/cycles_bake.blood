@@ -1053,6 +1053,22 @@ fn parse_request(
         frame,
     ))
 }
+priv fn bake_ctx_gpu_enabled(ctx: ba_commands.state.CommandContext) -> bool needs { ba_commands.svc.host.RenderExecSvc } {
+    if ctx.engine.gpu_enabled() {
+        return true
+    }
+    if ba_commands.render_executor.enabled() {
+        return true
+    }
+    if ctx.config.gpu == ba_protocol.GpuMode.Off {
+        return false
+    }
+    match ctx.state.gpu_renderer_state.clone() {
+        .Some(rsv) => ba_commands.jv.bool_or(rsv, "enabled", false),
+        .None => false,
+    }
+}
+
 fn build_request(
     object: str,
     path_opt: Option<str>,
@@ -1081,7 +1097,7 @@ fn build_request(
     uv: Option<Vec<[f32; 2]>>,
     unwrap: bool,
     frame: Option<u32>,
-) -> Request {
+) -> Request needs { ba_commands.svc.host.RenderExecSvc } {
     let margin_type = match ba_commands.jv.str_at(params, "margin_type") {
         .Some(s) => s,
         .None => "ADJACENT_FACES"
@@ -1095,7 +1111,7 @@ fn build_request(
         .None => "AUTO"
     };
     let device = if requested_device == "AUTO" || requested_device == "GPU" {
-        if ctx.engine.gpu_enabled() {
+        if bake_ctx_gpu_enabled(ctx) {
             "AUTO"
         } else {
             "CPU"
@@ -1435,41 +1451,61 @@ fn encode_bake_output(
     }
 }
 
-fn update_scene_image(
+fn store_image_failed(what: str, image_name: str, e: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    ba_commands.jv.err_blender_hint(
+        "Could not ${what} image '${image_name}': ${e.message}",
+        "Check that the scene image datablock is local and writable.",
+    )
+}
+
+fn store_baked_image(
     mut ctx: ba_commands.state.CommandContext,
     image_name: str,
-    baked: ba_commands.svc.types.BakedMap,
+    filepath: str,
+    bytes: [u8],
 ) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
-    let image_handle = match ctx.engine.find(ba_commands.dom.Kind.Image, image_name) {
-        .Ok(h) => h,
-        .Err(_) => match ctx.engine.create(ba_commands.dom.Kind.Image, image_name) {
-            .Ok(h) => h,
-            .Err(e) => {
-                return .Err(ba_commands.physics.scene.shim("creating image '$image_name'", e))
+    match ctx.engine.find(ba_commands.dom.Kind.Image, image_name.clone()) {
+        .Ok(handle) => {
+            if filepath.len() > 0u64 {
+                match ctx.engine.set_image_filepath(handle, filepath.clone()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(store_image_failed("update the filepath of", image_name.clone(), e)),
+                }
             }
-        },
-    };
-    let px = Vec.new<f32>()
-    px.append_copy(baked.rgba)
-    let pixels = match ba_commands.dom.ImagePixels.new(baked.width, baked.height, px) {
-        .Ok(p) => p,
-        .Err(e) => {
-            return .Err(ba_commands.physics.scene.shim("creating image pixels", e))
+            match ctx.engine.set_image_packed_bytes(handle, bytes) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(store_image_failed("update", image_name.clone(), e)),
+            }
+            ctx.engine.image_mark_painted(handle, false)
+            .Ok(())
         }
-    };
-    match ctx.engine.set_image_pixels(image_handle, pixels) {
-        .Ok(()) => {}
         .Err(e) => {
-            return .Err(ba_commands.physics.scene.shim("setting image pixels", e))
+            if e.code == ba_commands.dom.BA_ERR_NOT_FOUND {
+                match ctx.engine.create_packed_image(image_name.clone(), filepath, bytes) {
+                    .Ok(_) => .Ok(()),
+                    .Err(e2) => .Err(store_image_failed("create", image_name.clone(), e2)),
+                }
+            } else {
+                .Err(store_image_failed("find", image_name.clone(), e))
+            }
         }
-    };
-    ctx.engine.image_mark_painted(image_handle, false)
-    .Ok(())
+    }
+}
+
+fn convert_png16_to_png8(bytes: [u8]) -> Result<Vec<u8>, str> {
+    let img = match ba_commands.codec.img.decode_png_rgba8(bytes) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    match ba_commands.codec.img.encode_png_rgba8(img) {
+        .Ok(v) => .Ok(v),
+        .Err(msg) => .Err(msg),
+    }
 }
 
 fn build_result(
     request: Request,
-    baked: ba_commands.svc.types.BakedMap,
+    texels: u64,
     bytes_len: u64,
     device_resolved: str,
     uv_kind: str,
@@ -1487,10 +1523,8 @@ fn build_result(
     ba_commands.jv.set(mut result, "object", move obj_val)
     let type_val = ba_commands.jv.str_v(request.pass)
     ba_commands.jv.set(mut result, "type", move type_val)
-    let texels = request.width.to_u64() * request.height.to_u64()
     let texels_val = ba_commands.jv.u64_v(texels)
     ba_commands.jv.set(mut result, "texels", move texels_val)
-    let _texels_type = baked.kind
     let bytes_val = ba_commands.jv.u64_v(bytes_len)
     ba_commands.jv.set(mut result, "bytes", move bytes_val)
     let w_val = ba_commands.jv.u32_v(request.width)
@@ -1571,126 +1605,105 @@ pub fn handle(
         ))
     }
     let (target_uvs, generated) = resolve_target_uvs(ctx, evaluated, request)?
-    let low_mesh = make_bake_mesh_from_evaluated(evaluated, .Some(target_uvs))
+    let _unused_target_uvs = target_uvs
 
-    // Apply material slots filter if specified
-    if request.material_slots.len() > 0u64 {
-        let orig_ids = low_mesh.material_ids.clone()
-        let filtered_ids = Vec.new<u32>()
-        for i in 0..orig_ids.len() {
-            let orig = orig_ids[i]
-            let found = false
-            for m in request.material_slots.view_of() {
-                if orig == m {
-                    found = true
-                    break
-                }
-            }
-            if found {
-                filtered_ids.push(orig)
-            } else {
-                filtered_ids.push(0u32)
-            }
-        }
-        low_mesh.material_ids = filtered_ids
-    }
-
-    // Build high mesh for selected-to-active
-    let high_mesh: Option<ba_commands.svc.types.BakeMesh> = .None
-    if request.use_selected_to_active && request.source_objects.len() > 0u64 {
-        let first_opt = request.source_objects.get_cloned(0u64)
-        match first_opt {
-            .Some(src_name) => {
-                match build_high_or_cage_mesh(ctx, src_name) {
-                    .Ok(m) => {
-                        high_mesh = .Some(m)
-                    }
-                    .Err(e) => return .Err(e)
-                }
-            }
-            .None => {}
+    let pf = Vec.new<str>()
+    for t in split_by_comma(request.pass_filter.clone()).view_of() {
+        if t.len() > 0u64 {
+            pf.push(t.clone())
         }
     }
-    // Build cage mesh if requested
-    let cage_mesh: Option<ba_commands.svc.types.BakeMesh> = .None
-    if request.use_cage {
-        match request.cage_object {
-            .Some(cage_name) => {
-                match build_high_or_cage_mesh(ctx, cage_name) {
-                    .Ok(m) => {
-                        cage_mesh = .Some(m)
-                    }
-                    .Err(e) => return .Err(e)
-                }
-            }
-            .None => {}
-        }
-    }
-
-    let swizzle_str = "${request.normal_r},${request.normal_g},${request.normal_b}"
-
-    let maps = Vec.new<str>()
-    maps.push(request.pass.clone())
-
-    let bake_req = ba_commands.svc.types.BakeMapsReq {
-        low: low_mesh,
-        high: high_mesh,
-        cage: cage_mesh,
-        maps: maps,
+    let cycles_req = ba_commands.svc.types.CyclesBakeReq {
+        object: request.object.clone(),
+        frame: match request.frame {
+            .Some(f) => .Some(f.to_i32()),
+            .None => .None,
+        },
+        bake_type: request.pass.clone(),
+        pass_filter: pf,
         width: request.width,
         height: request.height,
+        samples: request.samples,
         margin: request.margin,
-        max_ray_dist: request.max_ray_distance,
-        extrusion: request.cage_extrusion,
-        ao_samples: 16u32,
-        ao_distance: 1.0f32,
+        margin_type: request.margin_type.clone(),
+        material_slots: request.material_slots.clone(),
         normal_space: request.normal_space.clone(),
-        swizzle: swizzle_str,
-        seed: 0u32,
+        normal_r: request.normal_r.clone(),
+        normal_g: request.normal_g.clone(),
+        normal_b: request.normal_b.clone(),
+        sources: request.source_objects.clone(),
+        use_cage: request.use_cage,
+        cage_object: request.cage_object.clone(),
+        cage_extrusion: request.cage_extrusion,
+        max_ray_distance: request.max_ray_distance,
+        device: request.device.clone(),
+        is_exr: match request.format {
+            .Exr32 => true,
+            _ => false,
+        },
+        uv_map: request.uv_map.clone(),
+        clear: true,
     };
 
-    let resp = match ba_commands.svc.gpu_geom.BakeGpuSvc.bake_maps(bake_req) {
+    let resp = match ba_commands.svc.core.CoreSvc.bake_cycles(ctx.engine, cycles_req) {
         .Ok(r) => r,
-        .Err(e) => return .Err(e)
+        .Err(e) => return .Err(e),
     };
-
-    if resp.maps.is_empty() {
-        return .Err(ba_commands.jv.err_internal(
-            "bake service produced no maps for '${request.object}'",
-        ))
-    }
-    let baked = resp.maps[0].clone()
-
-    if baked.width == 0u32 || baked.height == 0u32 {
+    if resp.width == 0u32 || resp.height == 0u32 {
         return .Err(ba_commands.jv.err_internal("bake produced empty image"))
     }
 
-    let bytes = encode_bake_output(baked.clone(), request.format)?
-
-    if request.path is .Some(p) {
-        match ba_commands.path.ensure_parent(p) {
-            .Ok(()) => {}
-            .Err(e) => return .Err(e)
-        }
-        match ba_commands.path.write_atomic(p, bytes.view_of(), "bake") {
-            .Ok(()) => {}
-            .Err(e) => {
-                return .Err(ba_commands.jv.err_io("writing bake output", p, e))
+    let mut_bytes = resp.bytes.clone()
+    match request.format {
+        .Png8 => {
+            match convert_png16_to_png8(mut_bytes.view_of()) {
+                .Ok(v) => mut_bytes = v,
+                .Err(msg) => {
+                    return .Err(ba_commands.jv.err_blender_hint(
+                        "ba-cycles-worker: could not convert the lightmap to 8-bit PNG: ${msg}",
+                        "Check the bake target's UV map and material, then bake again.",
+                    ))
+                }
             }
         }
+        _ => {}
     }
 
-    if request.image_name is .Some(name) {
-        update_scene_image(mut ctx, name, baked.clone())?
+    let path_opt = request.path.clone()
+    let filepath: str = match path_opt.clone() {
+        .Some(p) => p.clone(),
+        .None => "".clone(),
+    }
+    match path_opt {
+        .Some(p) => {
+            match ba_commands.path.ensure_parent(p) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+            match ba_commands.path.write_atomic(p, mut_bytes.view_of(), "bake") {
+                .Ok(()) => {}
+                .Err(e) => {
+                    return .Err(ba_commands.jv.err_io("writing bake output", p, e))
+                }
+            }
+        }
+        .None => {}
     }
 
-    let bytes_len = bytes.len()
-    let device_resolved = map_backend_device(resp.backend)
+    match request.image_name.clone() {
+        .Some(name) => {
+            store_baked_image(mut ctx, name, filepath, mut_bytes.view_of())?
+        }
+        .None => {}
+    }
+
+    let bytes_len = mut_bytes.len()
+    let device_resolved = request.device.clone()
     let uv_kind = if generated {
         "generated"
     } else {
         "mesh"
     };
-    let result = build_result(request, baked, bytes_len, device_resolved, uv_kind)
+    let result = build_result(request, resp.texels, bytes_len, device_resolved, uv_kind)
     .Ok(result)
 }

@@ -90,7 +90,7 @@ pub struct Params {
 
 pub fn is_allowed_key(k: str) -> bool {
     match k {
-        "before" | "after" | "out" | "path" | "threshold" | "max_changed_pct" | "min_ssim" | "min_psnr" | "max_delta" | "min_area" | "dilate" | "max_regions" | "align" | "apply_align" | "mode" | "layout" | "width" | "height" | "samples" | "spp" | "device" | "preset" | "frame" | "camera" | "session" | "label" | "views" | "render" | "tolerance" | "contact_sheet" | "padding" | "ignore_alpha" => true,
+        "before" | "after" | "out" | "path" | "threshold" | "max_changed_pct" | "min_ssim" | "min_psnr" | "max_delta" | "min_area" | "dilate" | "max_regions" | "align" | "apply_align" | "mode" | "layout" | "width" | "height" | "tile_width" | "tile_height" | "samples" | "spp" | "device" | "preset" | "frame" | "camera" | "session" | "label" | "views" | "render" | "tolerance" | "contact_sheet" | "padding" | "ignore_alpha" => true,
         _ => false,
     }
 }
@@ -1623,11 +1623,15 @@ pub fn plane_from_render(out: ba_commands.dom.RenderOutput) -> Plane {
     Plane { w: w, h: h, px: px }
 }
 
-pub fn render_scene_plane(path: str, req: Params) -> Result<Plane, ba_protocol.CommandError> needs { ba_commands.svc.core.CoreSvc, std.sys.Fs } {
-    let e = match ba_commands.dom.NativeEngine.open(path) {
+pub fn render_scene_plane(path: str, req: Params) -> Result<Plane, ba_protocol.CommandError> needs { ba_commands.svc.core.CoreSvc, std.sys.Fs, ba_commands.svc.core.BlendSvc } {
+    let e = match ba_commands.dom.NativeEngine.new() {
         .Ok(v) => v,
         .Err(er) => return .Err(er.to_command_error("open scene")),
     };
+    match ba_commands.core.session.open_engine_file(mut e, path) {
+        .Ok(_) => {},
+        .Err(er) => return .Err(er.to_command_error("open scene")),
+    }
     if req.frame is .Some(f) {
         let fr = e.frame_set(f);
         if fr is .Err(er) {

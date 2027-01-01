@@ -322,10 +322,24 @@ priv fn sgg_bake_maps_live(req: ba_commands.svc.types.BakeMapsReq) -> Result<ba_
     if req.high is .None {
         warnings.push("no high-poly mesh supplied; maps computed from low-poly only")
     }
+    let gpu_ms: f64 = match bake.metrics.gpu_ms {
+        .Some(v) => v,
+        .None => 0.0f64,
+    }
+    let padding_ms: f64 = match bake.metrics.padding_ms {
+        .Some(v) => v,
+        .None => 0.0f64,
+    }
     .Ok(ba_commands.svc.types.BakeMapsResp {
         maps: maps_out,
         backend: bake.metrics.adapter.clone(),
         warnings: warnings,
+        adapter: bake.metrics.adapter.clone(),
+        covered: bake.metrics.covered.to_u64(),
+        build_ms: bake.metrics.build_ms,
+        gpu_ms: gpu_ms,
+        padding_ms: padding_ms,
+        readback_ms: bake.metrics.readback_ms,
     })
 }
 

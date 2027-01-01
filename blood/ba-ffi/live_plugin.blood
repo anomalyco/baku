@@ -457,7 +457,7 @@ priv fn lp_exec_plugin(
 
     match out_scene {
         .Some(updated) => {
-            if updated.edited {
+            if updated.edited || updated.saved_in_run {
                 let mf: u32 = if updated.frame_current < 0i32 { 0u32 } else { updated.frame_current.to_u32() }
                 match engine_materialize_overlay_classified(mut updated, mf) {
                     .Ok(_) => {},

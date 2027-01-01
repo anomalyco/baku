@@ -231,7 +231,7 @@ priv fn encode_checkpoint_bytes(e: ba_commands.dom.NativeEngine) -> Result<Vec<u
     .Ok(e.exact_save())
 }
 
-priv fn digest_of_engine(e: ba_commands.dom.NativeEngine, _cameras: Vec<str>) -> Result<std.json.Value, ba_protocol.CommandError> {
+priv fn digest_of_engine(e: ba_commands.dom.NativeEngine, _cameras: Vec<str>) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.core.BlendSvc } {
     let digest = match ba_commands.blend_digest.digest_engine(e) {
         .Ok(d) => d,
         .Err(msg) => return .Err(ba_commands.jv.err_state("checkpoint: could not digest the scene: $msg")),
@@ -330,7 +330,17 @@ priv fn discard(dir: str, state: ba_commands.state.SessionState, staged: Staged)
     }
 }
 
-priv fn save_into(mut ctx: ba_commands.state.CommandContext, dir: str, mut staged: Staged) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+priv fn gpu_capable_of(state: ba_commands.state.SessionState, e: ba_commands.dom.NativeEngine) -> bool {
+    if e.gpu_enabled() {
+        return true
+    }
+    match state.gpu_renderer_state.clone() {
+        .Some(v) => return ba_commands.jv.bool_or(v, "enabled", false),
+        .None => false,
+    }
+}
+
+priv fn save_into(mut ctx: ba_commands.state.CommandContext, dir: str, mut staged: Staged) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv, ba_commands.svc.core.BlendSvc } {
     if !ba_commands.path.is_dir(dir) {
         return .Err(ba_commands.jv.err_state("checkpoint: staging dir $dir does not exist; parks write a new epoch dir"))
     }
@@ -474,7 +484,7 @@ priv fn save_into(mut ctx: ba_commands.state.CommandContext, dir: str, mut stage
     put(mut out, "scene", ba_commands.jv.str_v(identity.scene))
     put(mut out, "view_layer", ba_commands.jv.opt_str_v(identity.view_layer))
     put(mut out, "command_count", ba_commands.jv.u64_v(ctx.state.command_count))
-    put(mut out, "gpu_capable", ba_commands.jv.bool_v(ctx.engine.gpu_enabled()))
+    put(mut out, "gpu_capable", ba_commands.jv.bool_v(gpu_capable_of(ctx.state, ctx.engine)))
     put(mut out, "blender_version", ba_commands.jv.str_v(ctx.engine.version()))
     put(mut out, "lib_patch", ba_commands.jv.null_v())
     put(mut out, "build", build)
@@ -733,7 +743,7 @@ priv fn verify_identity(expected: Identity, got: Identity) -> Result<(), ba_prot
     .Ok(())
 }
 
-priv fn verify_digest(fields: std.json.Value, e: ba_commands.dom.NativeEngine, got: Identity) -> Result<(), ba_protocol.CommandError> {
+priv fn verify_digest(fields: std.json.Value, e: ba_commands.dom.NativeEngine, got: Identity) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.core.BlendSvc } {
     let recorded = match ba_commands.jv.get(fields, "digest") {
         .Some(v) => v,
         .None => return .Err(ba_commands.jv.err_state("checkpoint: metadata has no 'digest'; the restored scene cannot be verified")),
@@ -810,7 +820,7 @@ pub fn restore(mut ctx: ba_commands.state.CommandContext, dir: str, meta: std.js
         }
     }
     let gpu_capable = meta_bool(fields, "gpu_capable")?
-    if !gpu_capable && ctx.engine.gpu_enabled() {
+    if !gpu_capable && gpu_capable_of(ctx.state, ctx.engine) {
         return .Err(ba_commands.jv.err_state("checkpoint: parked in a GPU-free session; this worker is GPU-capable, and automatic promotion is disabled"))
     }
     let lib_sidecar = ba_commands.path.join(dir, LIBRARIES_FILE)
@@ -897,5 +907,6 @@ pub fn restore(mut ctx: ba_commands.state.CommandContext, dir: str, meta: std.js
         .Some(pin) => ctx.state.set_remote_scene(ctx.engine, pin)
         .None => ctx.state.clear_remote_scene()
     }
+    ba_commands.core.session.hydrate_sim_sources(mut ctx)
     .Ok(ba_commands.jv.obj())
 }

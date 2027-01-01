@@ -759,6 +759,90 @@ priv fn lm_act_sample_channel(ch: ActorChannel, frame: f32, fps: f32) -> act_cha
     out
 }
 
+pub struct lm_ActorCtxBone {
+    pub name: str
+    pub kind: u32
+    pub v: [f32; 4]
+}
+
+pub struct lm_ActorCtxStored {
+    pub name: str
+    pub width: u32
+    pub v: [f32; 4]
+}
+
+pub struct lm_ActorEvalCtx {
+    pub fps: f32
+    pub has_world: bool
+    pub world: [f32; 12]
+    pub hidden: Vec<str>
+    pub bones: Vec<lm_ActorCtxBone>
+    pub stored: Vec<lm_ActorCtxStored>
+}
+
+pub fn lm_actor_ctx_empty() -> lm_ActorEvalCtx {
+    lm_ActorEvalCtx {
+        fps: 24.0f32
+        has_world: false
+        world: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        hidden: Vec.new<str>()
+        bones: Vec.new<lm_ActorCtxBone>()
+        stored: Vec.new<lm_ActorCtxStored>()
+    }
+}
+
+priv const lm_TLS_ACTOR_CTX: u32 = 6u32
+
+pub fn lm_actor_ctx_push(move ctx: lm_ActorEvalCtx) needs { FfiOs } {
+    match std.hot.try_box_new<lm_ActorEvalCtx>(move ctx) {
+        .Ok(id) => {
+            let prev = FfiOs.tls_slot_swap(lm_TLS_ACTOR_CTX, id)
+            if prev != 0u64 {
+                let _ = std.hot.try_box_drop<lm_ActorEvalCtx>(prev)
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+pub fn lm_actor_ctx_pop() needs { FfiOs } {
+    let prev = FfiOs.tls_slot_swap(lm_TLS_ACTOR_CTX, 0u64)
+    if prev != 0u64 {
+        let _ = std.hot.try_box_drop<lm_ActorEvalCtx>(prev)
+    }
+}
+
+priv fn lm_actor_ctx_get() -> Option<lm_ActorEvalCtx> needs { FfiOs } {
+    let id = FfiOs.tls_slot_get(lm_TLS_ACTOR_CTX)
+    if id == 0u64 {
+        return .None
+    }
+    let got = std.hot.try_with_box<lm_ActorEvalCtx, Option<lm_ActorEvalCtx>>(id) { c =>
+        Option<lm_ActorEvalCtx>.Some(lm_ActorEvalCtx {
+            fps: c.fps
+            has_world: c.has_world
+            world: c.world
+            hidden: c.hidden.clone()
+            bones: c.bones.clone()
+            stored: c.stored.clone()
+        })
+    }
+    match got {
+        .Some(v) => v,
+        .None => .None,
+    }
+}
+
+priv fn lm_ctx_stored_get(ctx: lm_ActorEvalCtx, name: str, width: u64) -> Option<[f32; 4]> {
+    for i in 0u64..ctx.stored.len() {
+        let s = ctx.stored[i]
+        if s.name == name && s.width.to_u64() == width {
+            return .Some(s.v)
+        }
+    }
+    .None
+}
+
 priv fn lm_binding_channel(binding: ActorBinding, name: str) -> Option<ActorChannel> {
     for i in 0u64..binding.channels.len() {
         if binding.channels[i].name == name {
@@ -782,41 +866,64 @@ priv fn lm_actor_inputs(
     binding: ActorBinding,
     frame: f32,
     flags: u32,
+    ctx_opt: Option<lm_ActorEvalCtx>,
 ) -> Vec<ba_ext.ChannelValue> fails { FfiError } {
     let channels = Vec.new<ba_ext.ChannelValue>()
-    let fps = 24.0f32
+    let has_ctx = match ctx_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    let ctx = match ctx_opt.clone() {
+        .Some(c) => c.clone(),
+        .None => lm_actor_ctx_empty(),
+    }
+    let fps = ctx.fps
+    if !(std.f32.is_finite(fps) && fps > 0.0f32) {
+        fps = 24.0f32
+    }
     let no_clip = act_no_clip
     if actor_opt is .Some(actor) {
         for dc in actor.channels {
             let code = ba_ext.ChannelKind.code(dc.kind)
+            let width = lm_act_kind_width(code)
             let bopt = lm_binding_channel(binding.clone(), dc.name.clone())
-            let rest = match bopt {
+            let rest = match bopt.clone() {
                 .Some(ch) => {
                     if ch.value.len() > 0u64 {
-                        lm_act_pad_width(ch.value.view_of(), lm_act_kind_width(code))
+                        lm_act_pad_width(ch.value.view_of(), width)
                     } else {
-                        dc.value
+                        match lm_ctx_stored_get(ctx, dc.name.clone(), width) {
+                            .Some(sv) => sv,
+                            .None => dc.value,
+                        }
                     }
                 },
-                .None => dc.value,
+                .None => match lm_ctx_stored_get(ctx, dc.name.clone(), width) {
+                    .Some(sv) => sv,
+                    .None => dc.value,
+                },
             }
-            let sample = match bopt {
+            let ch_value = match bopt.clone() {
                 .Some(ch) => {
-                    let ch_value = if ch.value.len() > 0u64 {
+                    if ch.value.len() > 0u64 {
                         ch.value
                     } else {
-                        lm_act_vec_from4(rest, lm_act_kind_width(code))
+                        lm_act_vec_from4(rest, width)
                     }
-                    lm_act_sample_channel(ActorChannel {
-                        name: dc.name.clone()
-                        kind: code
-                        value: ch_value
-                        text: ch.text
-                        keys: ch.keys
-                    }, frame, fps)
                 },
-                .None => act_channel_sample { v: rest, id: 0u32, previous_id: no_clip },
+                .None => lm_act_vec_from4(rest, width),
             }
+            let keys = match bopt {
+                .Some(ch) => ch.keys,
+                .None => Vec.new<ActorChannelKey>(),
+            }
+            let sample = lm_act_sample_channel(ActorChannel {
+                name: dc.name.clone()
+                kind: code
+                value: ch_value
+                text: ""
+                keys: keys
+            }, frame, fps)
             let kind = match ba_ext.ChannelKind.from_code(code) {
                 .Some(k) => k,
                 .None => fail err_invalid("unknown channel kind ${code}"),
@@ -834,7 +941,9 @@ priv fn lm_actor_inputs(
         .Some(a) => a.channels.clone(),
         .None => Vec.new<ba_ext.NativeChannelInfo>(),
     }
-    for bc in binding.channels {
+    let binding_channels = binding.channels.clone()
+    for bi in 0u64..binding_channels.len() {
+        let bc = binding_channels[bi]
         if lm_decl_has(decls.view_of(), bc.name.clone()) {
             continue
         }
@@ -842,7 +951,23 @@ priv fn lm_actor_inputs(
             .Some(k) => k,
             .None => fail err_invalid("unknown channel kind ${bc.kind}"),
         }
-        let sample = lm_act_sample_channel(bc.clone(), frame, fps)
+        let width = lm_act_kind_width(bc.kind)
+        let rest = match lm_ctx_stored_get(ctx, bc.name.clone(), width) {
+            .Some(sv) => sv,
+            .None => lm_act_default_value(bc.kind),
+        }
+        let ch_value = if bc.value.len() > 0u64 {
+            bc.value.clone()
+        } else {
+            lm_act_vec_from4(rest, width)
+        }
+        let sample = lm_act_sample_channel(ActorChannel {
+            name: bc.name.clone()
+            kind: bc.kind
+            value: ch_value
+            text: bc.text.clone()
+            keys: bc.keys.clone()
+        }, frame, fps)
         channels.push(ba_ext.ChannelValue {
             name_hash: ba_ext.channel_hash(bc.name.clone())
             kind: kind
@@ -853,33 +978,65 @@ priv fn lm_actor_inputs(
     }
     if (flags & ba_ext.BA_EXT_ACTOR_HEARS_HIDDEN) != 0u32 {
         let seen = Vec.new<str>()
-        for name in binding.deleted_parts {
-            let full = "hidden:${name}"
-            let known = for s in seen { if s == full { break true } } else { false }
-            if !known {
-                seen.push(full.clone())
-                channels.push(ba_ext.ChannelValue {
-                    name_hash: ba_ext.channel_hash(full)
-                    kind: ba_ext.ChannelKind.Float
-                    v: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
-                    id: 0u32
-                    previous_id: no_clip
-                })
+        if has_ctx {
+            for name in ctx.hidden.clone() {
+                let full = "hidden:${name}"
+                let known = for s in seen { if s == full { break true } } else { false }
+                if !known {
+                    seen.push(full.clone())
+                    channels.push(ba_ext.ChannelValue {
+                        name_hash: ba_ext.channel_hash(full)
+                        kind: ba_ext.ChannelKind.Float
+                        v: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        id: 0u32
+                        previous_id: no_clip
+                    })
+                }
+            }
+        } else {
+            for name in binding.deleted_parts {
+                let full = "hidden:${name}"
+                let known = for s in seen { if s == full { break true } } else { false }
+                if !known {
+                    seen.push(full.clone())
+                    channels.push(ba_ext.ChannelValue {
+                        name_hash: ba_ext.channel_hash(full)
+                        kind: ba_ext.ChannelKind.Float
+                        v: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        id: 0u32
+                        previous_id: no_clip
+                    })
+                }
+            }
+            for rec in binding.deleted_records {
+                let full = "hidden:${rec.0}"
+                let known = for s in seen { if s == full { break true } } else { false }
+                if !known {
+                    seen.push(full.clone())
+                    channels.push(ba_ext.ChannelValue {
+                        name_hash: ba_ext.channel_hash(full)
+                        kind: ba_ext.ChannelKind.Float
+                        v: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        id: 0u32
+                        previous_id: no_clip
+                    })
+                }
             }
         }
-        for rec in binding.deleted_records {
-            let full = "hidden:${rec.0}"
-            let known = for s in seen { if s == full { break true } } else { false }
-            if !known {
-                seen.push(full.clone())
-                channels.push(ba_ext.ChannelValue {
-                    name_hash: ba_ext.channel_hash(full)
-                    kind: ba_ext.ChannelKind.Float
-                    v: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
-                    id: 0u32
-                    previous_id: no_clip
-                })
+    }
+    if (flags & ba_ext.BA_EXT_ACTOR_RIG) != 0u32 {
+        for bone in ctx.bones.clone() {
+            let kind = match ba_ext.ChannelKind.from_code(bone.kind) {
+                .Some(k) => k,
+                .None => continue,
             }
+            channels.push(ba_ext.ChannelValue {
+                name_hash: ba_ext.channel_hash(bone.name.clone())
+                kind: kind
+                v: bone.v
+                id: 0u32
+                previous_id: no_clip
+            })
         }
     }
     channels
@@ -1349,9 +1506,14 @@ pub layer ExtBackendLive: ExtBackend needs {
             .Some(m) => m.version,
             .None => "",
         }
-        let flags = match reg.actor(eval_id.clone()) {
-            .Some(a) => a.flags,
-            .None => 0u32,
+        let flags = 0u32
+        let channels = Vec.new<ba_ext.NativeChannelInfo>()
+        match reg.actor(eval_id.clone()) {
+            .Some(a) => {
+                flags = a.flags
+                channels = a.channels.clone()
+            },
+            .None => {},
         }
         let default_tgt: Option<ba_ext.ExrInvokeTarget> = if slot_id.is_empty() {
             .None
@@ -1373,6 +1535,7 @@ pub layer ExtBackendLive: ExtBackend needs {
             slot_id: slot_id
             default_state: default_state
             flags: flags
+            channels: channels
         }
     }
 
@@ -1402,10 +1565,18 @@ pub layer ExtBackendLive: ExtBackend needs {
             .Some(t) => t,
             .None => fail err_invalid("evaluator '${ext_id}' not found"),
         }
-        let channels = lm_actor_inputs(actor_opt, binding.clone(), frame, flags)?
+        let ctx_opt = lm_actor_ctx_get()
+        let fps = match ctx_opt {
+            .Some(c) => if std.f32.is_finite(c.fps) && c.fps > 0.0f32 { c.fps } else { 24.0f32 },
+            .None => 24.0f32,
+        }
+        let world: Option<[f32; 12]> = match ctx_opt {
+            .Some(c) => if c.has_world { .Some(c.world) } else { .None },
+            .None => .None,
+        }
+        let channels = lm_actor_inputs(actor_opt, binding.clone(), frame, flags, ctx_opt)?
         let resident = Vec.new<u64>()
-        let world: Option<[f32; 12]> = .None
-        let inputs = ba_ext.encode_inputs_ex(frame, 24.0f32, channels.view_of(), resident.view_of(), world)
+        let inputs = ba_ext.encode_inputs_ex(frame, fps, channels.view_of(), resident.view_of(), world)
         match target.eval(binding.state.view_of(), frame, inputs.view_of()) {
             .Ok(v) => v,
             .Err(e) => fail err_invalid(lm_ext_error_text(e)),

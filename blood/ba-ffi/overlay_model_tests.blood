@@ -4188,16 +4188,19 @@ test "film primitives material pbr and assignment" {
         scene_put(i1, b1, move st1)
         assert cube_mesh.name == "Cube"
         assert cube_mesh.positions.len() == 8u64
-        assert cube_mesh.face_count() == 6u64
-        assert cube_mesh.corner_count() == 24u64
-        assert cube_mesh.face_offsets.len() == 7u64
-        assert cube_mesh.corner_verts.len() == 24u64
+        assert cube_mesh.face_count() == 12u64
+        assert cube_mesh.corner_count() == 36u64
+        assert cube_mesh.face_offsets.len() == 13u64
+        assert cube_mesh.corner_verts.len() == 36u64
         assert cube_mesh.tri_count() == 12u64
-        assert cube_mesh.normals.len() == 8u64
-        assert cube_mesh.uv_layers.len() == 1u64
-        assert cube_mesh.uv_layers[0u64].uvs.len() == 24u64
-        assert cube_mesh.material_indices.len() == 6u64
-        for i in 0u64..6u64 {
+        assert cube_mesh.normals.len() == 0u64
+        assert cube_mesh.uv_layers.len() == 0u64
+        assert cube_mesh.sharp_faces.len() == 12u64
+        for i in 0u64..12u64 {
+            assert cube_mesh.sharp_faces[i]
+        }
+        assert cube_mesh.material_indices.len() == 12u64
+        for i in 0u64..12u64 {
             assert cube_mesh.material_indices[i] == 0u32
         }
         assert cube_obj.kind == BA_OBJ_MESH
@@ -4220,22 +4223,27 @@ test "film primitives material pbr and assignment" {
         let ball_mesh = st2.meshes[1u64].clone()
         scene_put(i2, b2, move st2)
         assert ball_mesh.name == "Ball"
-        assert ball_mesh.positions.len() == 26u64
-        assert ball_mesh.normals.len() == 26u64
-        assert ball_mesh.tri_count() == 48u64
+        assert ball_mesh.positions.len() == 18u64
+        assert ball_mesh.normals.len() == 0u64
+        assert ball_mesh.tri_count() == 32u64
+        assert ball_mesh.uv_layers.len() == 0u64
+        assert ball_mesh.face_offsets.len() == 33u64
+        assert ball_mesh.corner_verts.len() == 96u64
         for i in 0u64..ball_mesh.positions.len() {
             let p = ball_mesh.positions[i]
             let r = std.f32.sqrt(p[0u64] * p[0u64] + p[1u64] * p[1u64] + p[2u64] * p[2u64])
             assert overlay_model_tests_near(r, 1.5f32, 1e-3f32)
         }
 
-        let c_dup: i32 = try {
-            impl_ba_scene_primitive(h, cube_nm, BA_BOX, 2.0f32, 2.0f32, 2.0f32, 8u32, out)?
-            BA_OK
-        } catch {
-            FfiError { status: s, .. } => s.code(),
-        }
-        assert c_dup == BA_INVALID_ARGUMENT
+        impl_ba_scene_primitive(h, cube_nm, BA_BOX, 2.0f32, 2.0f32, 2.0f32, 8u32, out)?
+        let cube_dup_id = raw_read_u32(out)
+        assert cube_dup_id != cube_id
+        let (idup, bdup, stdup) = scene_take(h)?
+        let dup_mesh = stdup.meshes[2u64].clone()
+        scene_put(idup, bdup, move stdup)
+        assert dup_mesh.name == "Cube.001"
+        assert dup_mesh.positions.len() == 8u64
+        assert dup_mesh.tri_count() == 12u64
         let c_cam: i32 = try {
             impl_ba_scene_primitive(h, cam_nm, BA_BOX, 2.0f32, 2.0f32, 2.0f32, 8u32, out)?
             BA_OK
@@ -4327,8 +4335,8 @@ test "film primitives material pbr and assignment" {
         }
         let cube_o = st4.objects[coi].clone()
         scene_put(i4, b4, move st4)
-        assert cube_m.material_indices.len() == 6u64
-        for i in 0u64..6u64 {
+        assert cube_m.material_indices.len() == 12u64
+        for i in 0u64..12u64 {
             assert cube_m.material_indices[i] == 0u32
         }
         assert cube_o.materials.len() == 1u64
@@ -4467,7 +4475,7 @@ test "film lights keys links and world settings" {
         let (i2, b2, st2) = scene_take(h)?
         let ld1 = st2.lights[1u64].clone()
         scene_put(i2, b2, move st2)
-        assert ld1.name == "Light.1"
+        assert ld1.name == "Light.001"
         assert ld1.kind == BA_SUN
         assert ld1.temperature == .Some(2000.0f32)
         assert ld1.color[0u64] > ld1.color[2u64]

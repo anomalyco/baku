@@ -552,6 +552,8 @@ pub fn handle(
         wi += 1u64
     }
     let policy = ba_commands.core.scene.lint.policy.LintPolicy.from_params(params)
+    let lint_targets = ba_commands.core.scene.lint.policy.select_targets(ctx.engine, params)?
+    let _ = policy.count_materials(ctx.engine, params, lint_targets.view_of())
     let kept = Vec.new<ba_commands.core.scene.lint.policy.LintFinding>()
     let ki: u64 = 0u64
     while ki < findings.len() {

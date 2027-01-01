@@ -821,12 +821,9 @@ test "fluid solve writes bfld and bsat sequence and rejects v1" {
         ba_commands.jv.set(mut p, "output_dir", ba_commands.jv.str_v(out_dir))
         ba_commands.jv.set(mut p, "frame_start", ba_commands.jv.i64_v(1i64))
         ba_commands.jv.set(mut p, "frame_end", ba_commands.jv.i64_v(3i64))
-        ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v("FluidEmitter"))
         ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["FluidEmitter"]))
         ba_commands.jv.set(mut p, "output_object", ba_commands.jv.str_v("FluidGPU"))
-        ba_commands.jv.set(mut p, "cell", ba_commands.jv.f64_v(0.1f64))
         ba_commands.jv.set(mut p, "cell_size", ba_commands.jv.f64_v(0.1f64))
-        ba_commands.jv.set(mut p, "resolution", ba_commands.jv.i64_v(16i64))
         let solved = ba_commands.physics.host.dispatch(mut ctx, "fluid.solve", p)
         match solved {
             .Ok(_) => (),
@@ -938,6 +935,7 @@ test "snow solve frames load and bake snow cache maps" {
             .Ok(_) => (),
             .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
         }
+        attach_uv_grid(mut ctx, gm, 12u64, "UVMap")
         match ctx.engine.create_object("SnowGPU", .Some(gm)) {
             .Ok(_) => (),
             .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
@@ -1043,6 +1041,7 @@ test "snow bake snow index requires overlay unless populated" {
             .Ok(_) => (),
             .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }
         }
+        attach_uv_grid(mut ctx2, gm, 12u64, "UVMap")
         match ctx2.engine.create_object("SnowGPU", .Some(gm)) {
             .Ok(_) => (),
             .Err(_) => { ba_commands.path.remove_tree_quiet(dir); assert false; return }

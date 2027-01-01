@@ -4350,6 +4350,7 @@ priv fn scene_core_save_blend_inner(mut st: SceneState, path: str) needs { std.s
         match st.source_bytes.clone() {
             .Some(bytes) => {
                 scene_core_write_file(path, bytes.view_of())?
+                st.saved_in_run = true
                 return
             },
             .None => {},
@@ -4357,6 +4358,7 @@ priv fn scene_core_save_blend_inner(mut st: SceneState, path: str) needs { std.s
     }
     let bytes = CoreBackend.save_blend_bytes(st, false)?
     scene_core_write_file(path, bytes.view_of())?
+    st.saved_in_run = true
 }
 
 pub fn impl_ba_scene_save_blend(scene: u64, path: u64) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend } fails { FfiError } {
@@ -4508,6 +4510,11 @@ pub fn impl_ba_scene_set_transform(scene: u64, mesh_id: u32, trs: u64) needs { s
 
 priv fn scene_core_set_transform_inner(mut st: SceneState, mesh_id: u32, vals: [f32]) fails { FfiError } {
     scene_core_reject_removed_obj(st, mesh_id)?
+    if st.find_object_idx(mesh_id) is .Some(oi) {
+        if st.objects[oi].library is .Some(_) && !st.objects[oi].is_override {
+            fail err_invalid("linked datablock: create a local override first")
+        }
+    }
     let .Some(oi) = scene_core_find_mesh_obj_index(st, mesh_id) else {
         fail err_invalid("mesh index")
     }

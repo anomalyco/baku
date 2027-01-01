@@ -1689,6 +1689,9 @@ priv fn game_ops_inner_attr_read_colors(st: SceneState, id: u32, name: str) -> V
 
 priv fn game_ops_inner_set_material_slot(mut st: SceneState, id: u32, slot: u32, mat_id: u32) -> () fails { FfiError } {
     let oi = game_ops_resolve_obj_index(st, id)?
+    if st.objects[oi].library is .Some(_) && !st.objects[oi].is_override {
+        fail err_invalid("linked datablock: create a local override first")
+    }
     if mat_id != BA_INVALID_ID {
         let .Some(_) = st.find_material_idx(mat_id) else {
             fail err_invalid("unknown material id")
@@ -1716,6 +1719,9 @@ priv fn game_ops_inner_set_material_slot(mut st: SceneState, id: u32, slot: u32,
 
 priv fn game_ops_inner_clear_materials(mut st: SceneState, id: u32) -> () fails { FfiError } {
     let oi = game_ops_resolve_obj_index(st, id)?
+    if st.objects[oi].library is .Some(_) && !st.objects[oi].is_override {
+        fail err_invalid("linked datablock: create a local override first")
+    }
     let linked_data = st.objects[oi].data_id
     for j in 0u64..st.objects.len() {
         let same = j == oi || (linked_data is .Some(did) && st.objects[j].data_id is .Some(d2) && did == d2)
@@ -1935,6 +1941,7 @@ priv fn game_ops_inner_save_blend(mut st: SceneState, path: str, flags: u32) nee
     st.source_path = .Some(path.clone())
     st.source_bytes = .Some(bytes.clone())
     st.edited = false
+    st.saved_in_run = true
 }
 
 priv fn game_ops_inner_export(st: SceneState, path: str, opts: ExportAssetOptions) needs { CoreBackend } fails { FfiError } {
@@ -2981,7 +2988,7 @@ pub fn standalone_eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { 
         let entry = mods[k]
         if !entry.enabled { continue }
         if entry.kind == BA_MOD_SUBSURF {
-            let levels = if entry.spec.count == 0u32 { 1u32 } else { entry.spec.count }
+            let levels = entry.spec.count
             out = game_ops_eval_subsurf_mesh(out, levels)?
         } else if entry.kind == BA_MOD_SHRINKWRAP {
             let target_id = engine_mesh_mat_modifier_target_id(scene, entry)
@@ -3008,7 +3015,7 @@ pub fn standalone_eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { 
                 engine_mesh_mat_data_transfer(mut out, src_world, target_world, target_positions.view_of(), target_indices.view_of(), target_uvs.view_of())
             }
         } else {
-            engine_mesh_mat_apply_mesh_modifier(mut out, entry)?
+            out = engine_mesh_mat_apply_mesh_modifier(mut out, entry)?
         }
     }
     out

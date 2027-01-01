@@ -511,10 +511,11 @@ pub fn present(e: ba_commands.dom.NativeEngine) -> bool {
 }
 
 priv fn unsupported_for(
-    e: ba_commands.dom.NativeEngine,
+    ctx: ba_commands.state.CommandContext,
     objects: [str]
 ) -> Result<Vec<str>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
-    if !e.gpu_enabled() {
+    let e = ctx.engine
+    if !ba_commands.physics.host.physics_gpu_enabled(ctx) {
         return .Ok(["GPU disabled for this daemon"])
     }
     let objs = ba_commands.physics.scene.scene_objects(e)?
@@ -619,9 +620,9 @@ priv fn unsupported_for(
     .Ok(Vec.new<str>())
 }
 
-pub fn unsupported(e: ba_commands.dom.NativeEngine) -> Vec<str> needs { ba_commands.svc.host.CmdEnv } {
+pub fn unsupported(ctx: ba_commands.state.CommandContext) -> Vec<str> needs { ba_commands.svc.host.CmdEnv } {
     let empty: [str] = []
-    match unsupported_for(e, empty) {
+    match unsupported_for(ctx, empty) {
         .Ok(v) => v,
         .Err(err) => {
             let out = Vec.new<str>()
@@ -650,7 +651,7 @@ pub fn handle_solve(
             "Use solver: \"AUTO\" or \"GPU\"."
         ))
     }
-    let reasons = unsupported_for(ctx.engine, request.objects.view_of())?
+    let reasons = unsupported_for(ctx, request.objects.view_of())?
     if reasons.len() > 0u64 {
         let reason = reasons[0].clone()
         let hint: str = "The GPU solver is the only soft body solver of the native scene engine; change the scene as the message says."
@@ -836,7 +837,7 @@ pub fn bake(
     }
     let options_val = extract_options(params)
     let opts = parse_options(options_val)?
-    if !ctx.engine.gpu_enabled() {
+    if !ba_commands.physics.host.physics_gpu_enabled(ctx) {
         return .Err(ba_commands.jv.err_state_hint(
             "GPU disabled for this daemon",
             "GPU soft body needs a session with the GPU enabled."
@@ -858,7 +859,7 @@ pub fn bake(
     if names.len() == 0u64 {
         return .Err(ba_commands.physics.cloth.sim.failed("No soft body objects to bake"))
     }
-    let reasons = unsupported_for(ctx.engine, names.view_of())?
+    let reasons = unsupported_for(ctx, names.view_of())?
     if reasons.len() > 0u64 {
         let reason = reasons[0].clone()
         return .Err(ba_commands.physics.cloth.sim.failed(reason).with_hint("Use the GPU soft body solver with a supported scene."))

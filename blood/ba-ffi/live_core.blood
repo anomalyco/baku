@@ -13,13 +13,13 @@ priv fn lc_u32(v: u64) -> u32 {
 
 priv fn lc_note_id(mut doc: ba_commands.dom.MemDoc, id: u64) {
     if id >= doc.next_id {
-        doc.next_id = id + 1u64
+        doc.next_id = std.u64.saturating_add(id, 1u64)
     }
 }
 
 priv fn lc_alloc_doc_id(mut doc: ba_commands.dom.MemDoc) -> u64 {
     let id = doc.next_id
-    doc.next_id = id + 1u64
+    doc.next_id = std.u64.saturating_add(id, 1u64)
     id
 }
 
@@ -1777,10 +1777,223 @@ priv fn lc_tree_node_idx_by_id(tree: ba_commands.dom.NodeTreeData, id: u64) -> O
     .None
 }
 
+
+priv fn lc_words_from_key(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 4u64)
+    let upper = true
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        if b == 95u8 {
+            upper = true
+        } else if upper {
+            if b >= 97u8 && b <= 122u8 { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+            upper = false
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn lc_principled_sock_meta(key: str) -> (str, str) {
+    if key == "base_color" { return ("Base Color".clone(), "NodeSocketColor".clone()) }
+    if key == "metallic" { return ("Metallic".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "roughness" { return ("Roughness".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "ior" { return ("IOR".clone(), "NodeSocketFloat".clone()) }
+    if key == "alpha" { return ("Alpha".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "thin_wall" { return ("Thin Wall".clone(), "NodeSocketBool".clone()) }
+    if key == "normal" { return ("Normal".clone(), "NodeSocketVector".clone()) }
+    if key == "weight" { return ("Weight".clone(), "NodeSocketFloat".clone()) }
+    if key == "diffuse_roughness" { return ("Diffuse Roughness".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "subsurface_weight" { return ("Subsurface Weight".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "subsurface_radius" { return ("Subsurface Radius".clone(), "NodeSocketVector".clone()) }
+    if key == "subsurface_scale" { return ("Subsurface Scale".clone(), "NodeSocketFloatDistance".clone()) }
+    if key == "subsurface_ior" { return ("Subsurface IOR".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "subsurface_anisotropy" { return ("Subsurface Anisotropy".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "specular_ior_level" { return ("Specular IOR Level".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "specular_tint" { return ("Specular Tint".clone(), "NodeSocketColor".clone()) }
+    if key == "anisotropic" { return ("Anisotropic".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "anisotropic_rotation" { return ("Anisotropic Rotation".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "tangent" { return ("Tangent".clone(), "NodeSocketVector".clone()) }
+    if key == "transmission" { return ("Transmission Weight".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "transmission_dispersion_scale" { return ("Transmission Dispersion Scale".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "transmission_dispersion_abbe_number" { return ("Transmission Dispersion Abbe Number".clone(), "NodeSocketFloat".clone()) }
+    if key == "coat" { return ("Coat Weight".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "coat_roughness" { return ("Coat Roughness".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "coat_ior" { return ("Coat IOR".clone(), "NodeSocketFloat".clone()) }
+    if key == "coat_tint" { return ("Coat Tint".clone(), "NodeSocketColor".clone()) }
+    if key == "coat_normal" { return ("Coat Normal".clone(), "NodeSocketVector".clone()) }
+    if key == "sheen_weight" { return ("Sheen Weight".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "sheen_roughness" { return ("Sheen Roughness".clone(), "NodeSocketFloatFactor".clone()) }
+    if key == "sheen_tint" { return ("Sheen Tint".clone(), "NodeSocketColor".clone()) }
+    if key == "emission_color" { return ("Emission Color".clone(), "NodeSocketColor".clone()) }
+    if key == "emission_strength" { return ("Emission Strength".clone(), "NodeSocketFloat".clone()) }
+    if key == "thin_film_thickness" { return ("Thin Film Thickness".clone(), "NodeSocketFloatWavelength".clone()) }
+    if key == "thin_film_ior" { return ("Thin Film IOR".clone(), "NodeSocketFloat".clone()) }
+    ("".clone(), "".clone())
+}
+
+priv fn lc_val_has_color(v: ShaderVal) -> bool {
+    match v {
+        .Vec3 { .. } => true,
+        .Vec4 { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn lc_node_input_sock(ty: str, key: str, val: ShaderVal) -> (str, str, str) {
+    if ty == "principled_bsdf" {
+        let p = lc_principled_sock_meta(key.clone())
+        if !p.0.is_empty() { return (p.0.clone(), p.0, p.1) }
+    }
+    if ty == "emission" || ty == "background_shader" {
+        if key == "color" { return ("Color".clone(), "Color".clone(), "NodeSocketColor".clone()) }
+        if key == "strength" { return ("Strength".clone(), "Strength".clone(), "NodeSocketFloat".clone()) }
+    }
+    if ty == "mix_closure" || ty == "add_closure" {
+        if key == "fac" { return ("Fac".clone(), "Fac".clone(), "NodeSocketFloat".clone()) }
+        if key == "closure1" { return ("Shader".clone(), "Shader".clone(), "NodeSocketShader".clone()) }
+        if key == "closure2" { return ("Shader".clone(), "Shader_001".clone(), "NodeSocketShader".clone()) }
+    }
+    if ty == "mix_color" {
+        if key == "fac" { return ("Factor".clone(), "Factor_Float".clone(), "NodeSocketFloat".clone()) }
+        if key == "a" || key == "b" {
+            let prefix = if key == "a" { "A".clone() } else { "B".clone() }
+            if lc_val_has_color(val.clone()) {
+                return (prefix.clone(), "${prefix}_Color", "NodeSocketColor".clone())
+            }
+            return (prefix.clone(), "${prefix}_Float", "NodeSocketFloat".clone())
+        }
+    }
+    if ty == "mix" {
+        if key == "fac" { return ("Fac".clone(), "Fac".clone(), "NodeSocketFloat".clone()) }
+        if key == "color1" { return ("Color1".clone(), "Color1".clone(), "NodeSocketColor".clone()) }
+        if key == "color2" { return ("Color2".clone(), "Color2".clone(), "NodeSocketColor".clone()) }
+    }
+    if ty == "mapping" {
+        if key == "location" { return ("Location".clone(), "Location".clone(), "NodeSocketVector".clone()) }
+        if key == "rotation" { return ("Rotation".clone(), "Rotation".clone(), "NodeSocketVector".clone()) }
+        if key == "scale" { return ("Scale".clone(), "Scale".clone(), "NodeSocketVector".clone()) }
+        if key == "vector" { return ("Vector".clone(), "Vector".clone(), "NodeSocketVector".clone()) }
+    }
+    if ty == "diffuse_bsdf" || ty == "glossy_bsdf" || ty == "glass_bsdf" || ty == "refraction_bsdf"
+        || ty == "translucent_bsdf" || ty == "transparent_bsdf" || ty == "sheen_bsdf" || ty == "metallic_bsdf"
+    {
+        if key == "color" { return ("Color".clone(), "Color".clone(), "NodeSocketColor".clone()) }
+        if key == "roughness" { return ("Roughness".clone(), "Roughness".clone(), "NodeSocketFloat".clone()) }
+        if key == "ior" { return ("IOR".clone(), "IOR".clone(), "NodeSocketFloat".clone()) }
+        if key == "normal" { return ("Normal".clone(), "Normal".clone(), "NodeSocketVector".clone()) }
+        if key == "tangent" { return ("Tangent".clone(), "Tangent".clone(), "NodeSocketVector".clone()) }
+        if key == "anisotropy" { return ("Anisotropy".clone(), "Anisotropy".clone(), "NodeSocketFloat".clone()) }
+        if key == "rotation" { return ("Rotation".clone(), "Rotation".clone(), "NodeSocketFloat".clone()) }
+    }
+    let nm = lc_words_from_key(key.clone())
+    let low = std.text.ascii_lower_str(key.clone())
+    let is_color = str_has(low.clone(), "color") || low == "tint"
+    let ty_s = match val {
+        .Bool { .. } => "NodeSocketBool".clone(),
+        .I32 { .. } => "NodeSocketInt".clone(),
+        .F32 { .. } => "NodeSocketFloat".clone(),
+        .Vec3 { .. } => if is_color { "NodeSocketColor".clone() } else { "NodeSocketVector".clone() },
+        .Vec4 { .. } => "NodeSocketColor".clone(),
+        .Str { .. } => "NodeSocketString".clone(),
+        .ImagePath { .. } => "NodeSocketString".clone(),
+        .ImageId { .. } => "NodeSocketString".clone(),
+        .Ramp { .. } => "NodeSocketColor".clone(),
+    }
+    (nm.clone(), nm, ty_s)
+}
+
+priv fn str_has(s: str, needle: str) -> bool {
+    std.text.contains(s, needle)
+}
+
+priv fn lc_closure_node_output(ty: str) -> (str, str) {
+    if ty == "emission" { return ("Emission".clone(), "NodeSocketShader".clone()) }
+    if ty == "mix_closure" || ty == "add_closure" { return ("Shader".clone(), "NodeSocketShader".clone()) }
+    if ty == "holdout" { return ("Holdout".clone(), "NodeSocketShader".clone()) }
+    if ty == "background_shader" { return ("Background".clone(), "NodeSocketShader".clone()) }
+    if ty == "subsurface_scattering" { return ("BSSRDF".clone(), "NodeSocketShader".clone()) }
+    if ty == "principled_volume" || ty == "absorption_volume" || ty == "scatter_volume" || ty == "volume_coefficients" {
+        return ("Volume".clone(), "NodeSocketShader".clone())
+    }
+    if ty == "principled_bsdf" || ty == "diffuse_bsdf" || ty == "glossy_bsdf" || ty == "glass_bsdf"
+        || ty == "refraction_bsdf" || ty == "translucent_bsdf" || ty == "transparent_bsdf"
+        || ty == "sheen_bsdf" || ty == "metallic_bsdf" || ty == "principled_hair_bsdf" || ty == "toon_bsdf"
+        || ty == "hair_bsdf"
+    {
+        return ("BSDF".clone(), "NodeSocketShader".clone())
+    }
+    ("".clone(), "".clone())
+}
+
+priv fn lc_node_output_sock(ty: str, key: str) -> (str, str, str) {
+    let c = lc_closure_node_output(ty.clone())
+    if !c.0.is_empty() { return (c.0.clone(), c.0, c.1) }
+    if ty == "mix_color" {
+        return ("Result".clone(), "Result_Color".clone(), "NodeSocketColor".clone())
+    }
+    if ty == "mix_float" {
+        return ("Result".clone(), "Result_Float".clone(), "NodeSocketFloat".clone())
+    }
+    if ty == "mix_vector" || ty == "mix_vector_non_uniform" {
+        return ("Result".clone(), "Result_Vector".clone(), "NodeSocketVector".clone())
+    }
+    if ty == "image_texture" {
+        if key == "color" { return ("Color".clone(), "Color".clone(), "NodeSocketColor".clone()) }
+        if key == "alpha" { return ("Alpha".clone(), "Alpha".clone(), "NodeSocketFloat".clone()) }
+    }
+    if ty == "rgb_ramp" {
+        if key == "color" { return ("Color".clone(), "Color".clone(), "NodeSocketColor".clone()) }
+        if key == "alpha" { return ("Alpha".clone(), "Alpha".clone(), "NodeSocketFloat".clone()) }
+    }
+    let nm = lc_words_from_key(key.clone())
+    let low = std.text.ascii_lower_str(key.clone())
+    if str_has(low.clone(), "color") { return (nm.clone(), nm, "NodeSocketColor".clone()) }
+    if low == "normal" || low == "vector" || low == "position" || low == "tangent" || low == "incoming"
+        || low == "true_normal" || low == "parametric"
+    {
+        return (nm.clone(), nm, "NodeSocketVector".clone())
+    }
+    (nm.clone(), nm, "NodeSocketFloat".clone())
+}
+
+priv fn lc_shader_val_json_for_type(v: ShaderVal, sock_type: str) -> std.json.Value {
+    if sock_type == "NodeSocketColor" {
+        match v {
+            .Vec4 { v } => return ba_commands.jv.f32_4_v(v),
+            .Vec3 { v } => return ba_commands.jv.f32_4_v([v[0u64], v[1u64], v[2u64], 1.0f32]),
+            .F32 { v } => return ba_commands.jv.f32_4_v([v, v, v, 1.0f32]),
+            .I32 { v } => {
+                let x = v.to_f32()
+                return ba_commands.jv.f32_4_v([x, x, x, 1.0f32])
+            },
+            _ => {},
+        }
+    }
+    if sock_type == "NodeSocketBool" {
+        match v {
+            .Bool { v } => return ba_commands.jv.bool_v(v),
+            .I32 { v } => return ba_commands.jv.bool_v(v != 0i32),
+            .F32 { v } => return ba_commands.jv.bool_v(v != 0.0f32),
+            _ => {},
+        }
+    }
+    lc_shader_val_json(v)
+}
+
+priv fn lc_graph_node_type(g: MaterialGraph, id: u32) -> str {
+    for i in 0u64..g.nodes.len() {
+        if g.nodes[i].id == id { return g.nodes[i].node_type.clone() }
+    }
+    "".clone()
+}
+
 priv fn lc_tree_ensure_input(
     mut tree: ba_commands.dom.NodeTreeData,
     node_id: u64,
     name: str,
+    ident: str,
     sock_type: str,
     sid: u64,
 ) -> u64 {
@@ -1788,11 +2001,11 @@ priv fn lc_tree_ensure_input(
         .Some(ni) => {
             for i in 0u64..tree.nodes[ni].inputs.len() {
                 let s = tree.nodes[ni].inputs[i]
-                if s.identifier == name || s.name == name {
+                if s.identifier == ident || s.name == name {
                     return 0u64
                 }
             }
-            let sock = ba_commands.dom.ShaderSocket.new(sid, name.clone(), name.clone(), sock_type, false)
+            let sock = ba_commands.dom.ShaderSocket.new(sid, name.clone(), ident.clone(), sock_type, false)
             tree.nodes[ni].inputs.push(move sock)
             return sid + 1u64
         },
@@ -1805,6 +2018,7 @@ priv fn lc_tree_ensure_output(
     mut tree: ba_commands.dom.NodeTreeData,
     node_id: u64,
     name: str,
+    ident: str,
     sock_type: str,
     sid: u64,
 ) -> u64 {
@@ -1812,11 +2026,11 @@ priv fn lc_tree_ensure_output(
         .Some(ni) => {
             for i in 0u64..tree.nodes[ni].outputs.len() {
                 let s = tree.nodes[ni].outputs[i]
-                if s.identifier == name || s.name == name {
+                if s.identifier == ident || s.name == name {
                     return 0u64
                 }
             }
-            let sock = ba_commands.dom.ShaderSocket.new(sid, name.clone(), name.clone(), sock_type, true)
+            let sock = ba_commands.dom.ShaderSocket.new(sid, name.clone(), ident.clone(), sock_type, true)
             tree.nodes[ni].outputs.push(move sock)
             return sid + 1u64
         },
@@ -1876,13 +2090,10 @@ priv fn lc_node_tree_from_graph(
             if lc_shader_prop_apply(mut dn, gn.node_type.clone(), key.clone(), val.clone()) {
                 continue
             }
-            let ty = lc_shader_socket_type(val.clone())
-            let sname = if gn.node_type == "principled_bsdf" && key == "emission_color" { "Emission Color".clone() }
-                else if gn.node_type == "principled_bsdf" && key == "emission_strength" { "Emission Strength".clone() }
-                else { key.clone() }
-            let sock = ba_commands.dom.ShaderSocket.new(sid, sname.clone(), sname, ty.clone(), false)
+            let meta = lc_node_input_sock(gn.node_type.clone(), key.clone(), val.clone())
+            let sock = ba_commands.dom.ShaderSocket.new(sid, meta.0.clone(), meta.1.clone(), meta.2.clone(), false)
             sid = sid + 1u64
-            sock.default_value = lc_shader_val_json(val.clone())
+            sock.default_value = lc_shader_val_json_for_type(val.clone(), meta.2.clone())
             match val {
                 .ImagePath { path } => {
                     match lc_image_name_for_path(images, path.clone()) {
@@ -1903,15 +2114,20 @@ priv fn lc_node_tree_from_graph(
         }
         tree.nodes.push(move dn)
     }
+    let dummy_val = ShaderVal.Vec3 { v: [0.0f32, 0.0f32, 0.0f32] }
     for i in 0u64..graph.links.len() {
         let l = graph.links[i]
         let src_id = l.src_node.to_u64()
         let dst_id = l.dst_node.to_u64()
-        let sid2 = lc_tree_ensure_output(mut tree, src_id, l.src_output.clone(), "NodeSocketShader", sid)
+        let src_ty = lc_graph_node_type(graph.clone(), l.src_node)
+        let dst_ty = lc_graph_node_type(graph.clone(), l.dst_node)
+        let om = lc_node_output_sock(src_ty.clone(), l.src_output.clone())
+        let im = lc_node_input_sock(dst_ty.clone(), l.dst_input.clone(), dummy_val.clone())
+        let sid2 = lc_tree_ensure_output(mut tree, src_id, om.0.clone(), om.1.clone(), om.2.clone(), sid)
         if sid2 != 0u64 { sid = sid2 }
-        let sid3 = lc_tree_ensure_input(mut tree, dst_id, l.dst_input.clone(), "NodeSocketFloat", sid)
+        let sid3 = lc_tree_ensure_input(mut tree, dst_id, im.0.clone(), im.1.clone(), im.2.clone(), sid)
         if sid3 != 0u64 { sid = sid3 }
-        let dl = ba_commands.dom.ShaderLink.new(src_id, l.src_output.clone(), 0u32, dst_id, l.dst_input.clone(), 0u32)
+        let dl = ba_commands.dom.ShaderLink.new(src_id, om.1.clone(), 0u32, dst_id, im.1.clone(), 0u32)
         tree.links.push(move dl)
     }
     let next_id = graph.next_node_id.to_u64()
@@ -1925,33 +2141,39 @@ priv fn lc_node_tree_from_graph(
     match graph.surface_out {
         .Some(pair) => {
             let src_id = pair.0.to_u64()
-            let sid2 = lc_tree_ensure_output(mut tree, src_id, pair.1.clone(), "NodeSocketShader", sid)
+            let src_ty = lc_graph_node_type(graph.clone(), pair.0)
+            let om = lc_node_output_sock(src_ty.clone(), pair.1.clone())
+            let sid2 = lc_tree_ensure_output(mut tree, src_id, om.0.clone(), om.1.clone(), om.2.clone(), sid)
             if sid2 != 0u64 { sid = sid2 }
-            let sid3 = lc_tree_ensure_input(mut tree, out_id, "Surface".clone(), "NodeSocketShader", sid)
+            let sid3 = lc_tree_ensure_input(mut tree, out_id, "Surface".clone(), "Surface".clone(), "NodeSocketShader".clone(), sid)
             if sid3 != 0u64 { sid = sid3 }
-            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, pair.1.clone(), 0u32, out_id, "Surface".clone(), 0u32))
+            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, om.1.clone(), 0u32, out_id, "Surface".clone(), 0u32))
         },
         .None => {},
     }
     match graph.volume_out {
         .Some(pair) => {
             let src_id = pair.0.to_u64()
-            let sid2 = lc_tree_ensure_output(mut tree, src_id, pair.1.clone(), "NodeSocketShader", sid)
+            let src_ty = lc_graph_node_type(graph.clone(), pair.0)
+            let om = lc_node_output_sock(src_ty.clone(), pair.1.clone())
+            let sid2 = lc_tree_ensure_output(mut tree, src_id, om.0.clone(), om.1.clone(), om.2.clone(), sid)
             if sid2 != 0u64 { sid = sid2 }
-            let sid3 = lc_tree_ensure_input(mut tree, out_id, "Volume".clone(), "NodeSocketShader", sid)
+            let sid3 = lc_tree_ensure_input(mut tree, out_id, "Volume".clone(), "Volume".clone(), "NodeSocketShader".clone(), sid)
             if sid3 != 0u64 { sid = sid3 }
-            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, pair.1.clone(), 0u32, out_id, "Volume".clone(), 0u32))
+            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, om.1.clone(), 0u32, out_id, "Volume".clone(), 0u32))
         },
         .None => {},
     }
     match graph.displacement_out {
         .Some(pair) => {
             let src_id = pair.0.to_u64()
-            let sid2 = lc_tree_ensure_output(mut tree, src_id, pair.1.clone(), "NodeSocketVector", sid)
+            let src_ty = lc_graph_node_type(graph.clone(), pair.0)
+            let om = lc_node_output_sock(src_ty.clone(), pair.1.clone())
+            let sid2 = lc_tree_ensure_output(mut tree, src_id, om.0.clone(), om.1.clone(), om.2.clone(), sid)
             if sid2 != 0u64 { sid = sid2 }
-            let sid3 = lc_tree_ensure_input(mut tree, out_id, "Displacement".clone(), "NodeSocketVector", sid)
+            let sid3 = lc_tree_ensure_input(mut tree, out_id, "Displacement".clone(), "Displacement".clone(), "NodeSocketVector".clone(), sid)
             if sid3 != 0u64 { sid = sid3 }
-            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, pair.1.clone(), 0u32, out_id, "Displacement".clone(), 0u32))
+            tree.links.push(ba_commands.dom.ShaderLink.new(src_id, om.1.clone(), 0u32, out_id, "Displacement".clone(), 0u32))
         },
         .None => {},
     }
@@ -3247,7 +3469,11 @@ priv fn lc_object_from_dom(o: ba_commands.dom.ObjectData, doc: ba_commands.dom.M
         .Some(nm) => lc_object_id_by_name(doc.clone(), nm),
         .None => Option<u32>.None,
     }
-    let parent_bone: Option<str> = if o.parent_bone.is_empty() { .None } else { .Some(o.parent_bone.clone()) }
+    let parent_bone: Option<str> = if parent is .Some(_) && o.parent_type == "BONE" && !o.parent_bone.is_empty() {
+        .Some(o.parent_bone.clone())
+    } else {
+        .None
+    }
     let mats = Vec.new<u32>()
     for i in 0u64..o.material_slots.len() {
         let mid = lc_material_id_by_name(doc.clone(), o.material_slots[i].clone())
@@ -3327,9 +3553,16 @@ priv fn lc_object_to_dom(scene: SceneState, o: SceneObject, mut doc: ba_commands
         },
         .None => md.parent = .None,
     }
-    match o.parent_bone {
-        .Some(nm) => md.parent_bone = nm.clone(),
-        .None => md.parent_bone = "".clone(),
+    let bone_name = match o.parent_bone {
+        .Some(nm) => nm.clone(),
+        .None => "".clone(),
+    }
+    if md.parent is .Some(_) && !bone_name.is_empty() {
+        md.parent_bone = bone_name
+        md.parent_type = "BONE".clone()
+    } else {
+        md.parent_bone = "".clone()
+        md.parent_type = "OBJECT".clone()
     }
     md.location = o.transform.location.clone()
     md.rotation_mode = "XYZ".clone()
@@ -3861,8 +4094,164 @@ priv fn lc_apply_dom_actions(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
     }
 }
 
+
+priv fn lc_shadow_dropped(names: [str], shadow: [bool], i: u64) -> bool {
+    if i >= shadow.len() || !shadow[i] { return false }
+    for j in 0u64..names.len() {
+        if j != i && j < shadow.len() && !shadow[j] && names[j] == names[i] { return true }
+    }
+    false
+}
+
+priv fn lc_dom_filter_objects(mut doc: ba_commands.dom.MemDoc) {
+    let names = Vec.new<str>()
+    let shadow = Vec.new<bool>()
+    for i in 0u64..doc.objects.len() {
+        let o = doc.objects[i]
+        names.push(o.name.clone())
+        shadow.push(o.library is .Some(_) && !o.is_override)
+    }
+    let next = Vec.new<ba_commands.dom.ObjectData>()
+    for i in 0u64..doc.objects.len() {
+        if !lc_shadow_dropped(names.view_of(), shadow.view_of(), i) {
+            next.push(doc.objects[i].clone())
+        }
+    }
+    doc.objects = next
+}
+
+priv fn lc_dom_filter_meshes(mut doc: ba_commands.dom.MemDoc) {
+    let names = Vec.new<str>()
+    let shadow = Vec.new<bool>()
+    for i in 0u64..doc.meshes.len() {
+        let m = doc.meshes[i]
+        names.push(m.name.clone())
+        let ov = lc_dom_prop_bool(m.props.clone(), "is_override", false)
+        shadow.push(m.library is .Some(_) && !ov)
+    }
+    let next = Vec.new<ba_commands.dom.MeshData>()
+    for i in 0u64..doc.meshes.len() {
+        if !lc_shadow_dropped(names.view_of(), shadow.view_of(), i) {
+            next.push(doc.meshes[i].clone())
+        }
+    }
+    doc.meshes = next
+}
+
+priv fn lc_dom_filter_materials(mut doc: ba_commands.dom.MemDoc) {
+    let names = Vec.new<str>()
+    let shadow = Vec.new<bool>()
+    for i in 0u64..doc.materials.len() {
+        let m = doc.materials[i]
+        names.push(m.name.clone())
+        let ov = lc_dom_prop_bool(m.props.clone(), "is_override", false)
+        shadow.push(m.library is .Some(_) && !ov)
+    }
+    let next = Vec.new<ba_commands.dom.MaterialData>()
+    for i in 0u64..doc.materials.len() {
+        if !lc_shadow_dropped(names.view_of(), shadow.view_of(), i) {
+            next.push(doc.materials[i].clone())
+        }
+    }
+    doc.materials = next
+}
+
+priv fn lc_dom_filter_collections(mut doc: ba_commands.dom.MemDoc) {
+    let names = Vec.new<str>()
+    let shadow = Vec.new<bool>()
+    for i in 0u64..doc.collections.len() {
+        let c = doc.collections[i]
+        names.push(c.name.clone())
+        shadow.push(c.library is .Some(_) && !c.is_override)
+    }
+    let next = Vec.new<ba_commands.dom.CollectionData>()
+    for i in 0u64..doc.collections.len() {
+        if !lc_shadow_dropped(names.view_of(), shadow.view_of(), i) {
+            next.push(doc.collections[i].clone())
+        }
+    }
+    doc.collections = next
+}
+
+priv fn lc_remap_dom_ids(mut doc: ba_commands.dom.MemDoc) {
+    let data_map = std.BTreeMap.new<u64, u32>()
+    let next_data: u32 = 1u32
+    for i in 0u64..doc.meshes.len() {
+        let old = doc.meshes[i].id
+        let _ = data_map.insert(old, next_data)
+        doc.meshes[i].id = next_data.to_u64()
+        next_data = std.u32.saturating_add(next_data, 1u32)
+    }
+    for i in 0u64..doc.lights.len() {
+        let old = doc.lights[i].id
+        let _ = data_map.insert(old, next_data)
+        doc.lights[i].id = next_data.to_u64()
+        next_data = std.u32.saturating_add(next_data, 1u32)
+    }
+    for i in 0u64..doc.cameras.len() {
+        let old = doc.cameras[i].id
+        let _ = data_map.insert(old, next_data)
+        doc.cameras[i].id = next_data.to_u64()
+        next_data = std.u32.saturating_add(next_data, 1u32)
+    }
+    for i in 0u64..doc.armatures.len() {
+        let old = doc.armatures[i].id
+        let _ = data_map.insert(old, next_data)
+        doc.armatures[i].id = next_data.to_u64()
+        next_data = std.u32.saturating_add(next_data, 1u32)
+    }
+    for i in 0u64..doc.curves.len() {
+        let old = doc.curves[i].id
+        let _ = data_map.insert(old, next_data)
+        doc.curves[i].id = next_data.to_u64()
+        next_data = std.u32.saturating_add(next_data, 1u32)
+    }
+    for i in 0u64..doc.pointclouds.len() {
+        let old = doc.pointclouds[i].id
+        let _ = data_map.insert(old, next_data)
+        doc.pointclouds[i].id = next_data.to_u64()
+        next_data = std.u32.saturating_add(next_data, 1u32)
+    }
+    let next_obj: u32 = 1u32
+    for i in 0u64..doc.objects.len() {
+        let old = doc.objects[i].id
+        doc.objects[i].id = next_obj.to_u64()
+        next_obj = std.u32.saturating_add(next_obj, 1u32)
+        let _ = old
+    }
+    let next_mat: u32 = 1u32
+    for i in 0u64..doc.materials.len() {
+        doc.materials[i].id = next_mat.to_u64()
+        next_mat = std.u32.saturating_add(next_mat, 1u32)
+    }
+    let next_img: u32 = 1u32
+    for i in 0u64..doc.images.len() {
+        doc.images[i].id = next_img.to_u64()
+        next_img = std.u32.saturating_add(next_img, 1u32)
+    }
+    let next_col: u32 = 1u32
+    for i in 0u64..doc.collections.len() {
+        doc.collections[i].id = next_col.to_u64()
+        next_col = std.u32.saturating_add(next_col, 1u32)
+    }
+    for i in 0u64..doc.objects.len() {
+        let old_data = doc.objects[i].data_id
+        if old_data != 0u64 {
+            match data_map.get_cloned(old_data) {
+                .Some(new_id) => doc.objects[i].data_id = new_id.to_u64(),
+                .None => doc.objects[i].data_id = 0u64,
+            }
+        }
+    }
+}
+
 pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
     let doc = e.doc.clone()
+    lc_dom_filter_objects(mut doc)
+    lc_dom_filter_meshes(mut doc)
+    lc_dom_filter_materials(mut doc)
+    lc_dom_filter_collections(mut doc)
+    lc_remap_dom_ids(mut doc)
     let st = SceneState.new(.EngineOwned)
     st.is_engine = true
     st.live_borrowed = false
@@ -3958,6 +4347,65 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
         let lib = doc.libraries[i]
         st.libraries.push((lib.name.clone(), lib.filepath.clone()))
     }
+    // Restore light links carried by DOM light object props and linking collections.
+    let link_col_names = Vec.new<str>()
+    for li in 0u64..st.lights.len() {
+        let lid = st.lights[li].id
+        let lo_opt: Option<ba_commands.dom.ObjectData> = .None
+        for oi in 0u64..doc.objects.len() {
+            let o = doc.objects[oi]
+            if o.obj_type == "LIGHT" && o.data_id == lid.to_u64() {
+                lo_opt = .Some(o.clone())
+                break
+            }
+        }
+        let lo = match lo_opt { .Some(v) => v, .None => continue }
+        let links = Vec.new<(u32, u32)>()
+        for pass in 0u64..2u64 {
+            let key = if pass == 0u64 { "receiver_collection".clone() } else { "blocker_collection".clone() }
+            let ekey1 = if pass == 0u64 { "receiver_collection_exclude".clone() } else { "blocker_collection_exclude".clone() }
+            let ekey2 = if pass == 0u64 { "receiver_exclude".clone() } else { "blocker_exclude".clone() }
+            let cname = lc_dom_prop_str(lo.props.clone(), key, "")
+            if cname.is_empty() { continue }
+            if !lc_str_contains(link_col_names.view_of(), cname.clone()) { link_col_names.push(cname.clone()) }
+            let mut_excl = lc_dom_prop_bool(lo.props.clone(), ekey1.clone(), lc_dom_prop_bool(lo.props.clone(), ekey2, false))
+            let members = Vec.new<u32>()
+            for ci in 0u64..doc.collections.len() {
+                let c = doc.collections[ci]
+                if c.name != cname { continue }
+                let state = lc_dom_prop_i64(c.idprops.clone(), "light_linking.link_state", lc_dom_prop_i64(c.idprops.clone(), "baku_link_state", 0i64))
+                if state != 0i64 { mut_excl = true }
+                for oi in 0u64..c.objects.len() {
+                    match st.find_object_by_name(c.objects[oi].clone()) {
+                        .Some(idx) => {
+                            let oid = st.objects[idx].id
+                            if !lc_u32_contains(members.view_of(), oid) { members.push(oid) }
+                        },
+                        .None => {},
+                    }
+                }
+                break
+            }
+            let base_flag = if pass == 0u64 { BA_LINK_LIGHT } else { BA_LINK_SHADOW }
+            let flags = if mut_excl { base_flag | 0x80000000u32 } else { base_flag }
+            for mi in 0u64..members.len() {
+                let dup = for k in 0u64..links.len() {
+                    if links[k].0 == members[mi] && links[k].1 == flags { break true }
+                } else { false }
+                if !dup { links.push((members[mi], flags)) }
+            }
+        }
+        if !links.is_empty() { st.lights[li].links = links }
+    }
+    if !link_col_names.is_empty() {
+        let kept_cols = Vec.new<CollectionData>()
+        for ci in 0u64..st.collections.len() {
+            if !lc_str_contains(link_col_names.view_of(), st.collections[ci].name.clone()) {
+                kept_cols.push(st.collections[ci].clone())
+            }
+        }
+        st.collections = kept_cols
+    }
     for oi in 0u64..st.objects.len() {
         if st.objects[oi].kind != BA_OBJ_MESH { continue }
         match st.objects[oi].data_id {
@@ -4039,19 +4487,52 @@ pub fn scene_from_cmd_engine(e: ba_commands.dom.NativeEngine) -> SceneState {
         },
         .None => st.active_object = .None,
     }
-    if doc.next_id > std.u32.MAX.to_u64() { st.next_id = std.u32.MAX } else { st.next_id = doc.next_id.to_u32() }
-    if st.next_id == 0u32 { st.next_id = 1u32 }
+    st.next_id = 1u32
     st.next_obj_id = 1u32
     for oi in 0u64..st.objects.len() {
-        if st.objects[oi].id >= st.next_obj_id { st.next_obj_id = st.objects[oi].id + 1u32 }
+        let id = st.objects[oi].id
+        if id >= st.next_obj_id { st.next_obj_id = std.u32.saturating_add(id, 1u32) }
+        if id >= st.next_id { st.next_id = std.u32.saturating_add(id, 1u32) }
+    }
+    for mi in 0u64..st.meshes.len() {
+        let id = st.meshes[mi].id
+        if id >= st.next_id { st.next_id = std.u32.saturating_add(id, 1u32) }
     }
     st.next_mat_id = 1u32
     for mi in 0u64..st.materials.len() {
-        if st.materials[mi].id >= st.next_mat_id { st.next_mat_id = st.materials[mi].id + 1u32 }
+        let id = st.materials[mi].id
+        if id >= st.next_mat_id { st.next_mat_id = std.u32.saturating_add(id, 1u32) }
+        if id >= st.next_id { st.next_id = std.u32.saturating_add(id, 1u32) }
     }
     st.next_img_id = 1u32
     for ii in 0u64..st.images.len() {
-        if st.images[ii].id >= st.next_img_id { st.next_img_id = st.images[ii].id + 1u32 }
+        let id = st.images[ii].id
+        if id >= st.next_img_id { st.next_img_id = std.u32.saturating_add(id, 1u32) }
+        if id >= st.next_id { st.next_id = std.u32.saturating_add(id, 1u32) }
+    }
+    for li in 0u64..st.lights.len() {
+        let id = st.lights[li].id
+        if id >= st.next_id { st.next_id = std.u32.saturating_add(id, 1u32) }
+    }
+    for ci in 0u64..st.cameras.len() {
+        let id = st.cameras[ci].id
+        if id >= st.next_id { st.next_id = std.u32.saturating_add(id, 1u32) }
+    }
+    for ai in 0u64..st.armatures.len() {
+        let id = st.armatures[ai].id
+        if id >= st.next_id { st.next_id = std.u32.saturating_add(id, 1u32) }
+    }
+    for ci in 0u64..st.curves.len() {
+        let id = st.curves[ci].id
+        if id >= st.next_id { st.next_id = std.u32.saturating_add(id, 1u32) }
+    }
+    for pi in 0u64..st.pointclouds.len() {
+        let id = st.pointclouds[pi].id
+        if id >= st.next_id { st.next_id = std.u32.saturating_add(id, 1u32) }
+    }
+    for ci in 0u64..st.collections.len() {
+        let id = st.collections[ci].id
+        if id >= st.next_id { st.next_id = std.u32.saturating_add(id, 1u32) }
     }
     // Scene idprops and extension metadata
     match sc_opt {
@@ -4973,7 +5454,15 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
     doc.generation = 0u64
     doc.active_scene_name = "Scene".clone()
     doc.next_id = 1u64
+    let mesh_names = Vec.new<str>()
+    let mesh_shadow = Vec.new<bool>()
     for i in 0u64..scene.meshes.len() {
+        let m = scene.meshes[i]
+        mesh_names.push(m.name.clone())
+        mesh_shadow.push(m.library is .Some(_) && !m.is_override)
+    }
+    for i in 0u64..scene.meshes.len() {
+        if lc_shadow_dropped(mesh_names.view_of(), mesh_shadow.view_of(), i) { continue }
         let md = lc_mesh_to_dom(scene.meshes[i].clone())
         lc_note_id(mut doc, md.id)
         doc.meshes.push(move md)
@@ -5061,7 +5550,15 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
             }
         }
     }
+    let mat_names = Vec.new<str>()
+    let mat_shadow = Vec.new<bool>()
     for i in 0u64..scene.materials.len() {
+        let m = scene.materials[i]
+        mat_names.push(m.name.clone())
+        mat_shadow.push(m.library is .Some(_) && !m.is_override)
+    }
+    for i in 0u64..scene.materials.len() {
+        if lc_shadow_dropped(mat_names.view_of(), mat_shadow.view_of(), i) { continue }
         let md = lc_material_to_dom(scene.materials[i].clone(), all_images.view_of())
         lc_note_id(mut doc, md.id)
         doc.materials.push(move md)
@@ -5102,7 +5599,15 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
         let lib = ba_commands.dom.LibraryData.new(lid, pair.0.clone(), pair.1.clone())
         doc.libraries.push(move lib)
     }
+    let obj_names = Vec.new<str>()
+    let obj_shadow = Vec.new<bool>()
     for i in 0u64..scene.objects.len() {
+        let o = scene.objects[i]
+        obj_names.push(o.name.clone())
+        obj_shadow.push(o.library is .Some(_) && !o.is_override)
+    }
+    for i in 0u64..scene.objects.len() {
+        if lc_shadow_dropped(obj_names.view_of(), obj_shadow.view_of(), i) { continue }
         let md = lc_object_to_dom(scene.clone(), scene.objects[i].clone(), mut doc)
         lc_note_id(mut doc, md.id)
         doc.objects.push(move md)
@@ -5151,10 +5656,130 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
             doc.objects.push(move obj)
         }
     }
-    let master_name = if scene.collections.len() > 0u64 {
-        scene.collections[0u64].name.clone()
-    } else {
-        "Scene Collection".clone()
+    // Materialise light links as standalone linking collections and light object props.
+    for li in 0u64..scene.lights.len() {
+        let ld = scene.lights[li]
+        if ld.links.is_empty() { continue }
+        let lo_idx: Option<u64> = .None
+        for oi in 0u64..doc.objects.len() {
+            if doc.objects[oi].obj_type == "LIGHT" && doc.objects[oi].data_id == ld.id.to_u64() {
+                lo_idx = .Some(oi)
+                break
+            }
+        }
+        let lo_name = match lo_idx {
+            .Some(oi) => doc.objects[oi].name.clone(),
+            .None => ld.name.clone(),
+        }
+        let recv_objs = Vec.new<str>()
+        let blk_objs = Vec.new<str>()
+        let has_recv = false
+        let has_blk = false
+        let recv_excl = false
+        let blk_excl = false
+        for k in 0u64..ld.links.len() {
+            let pair = ld.links[k]
+            let flags = pair.1
+            let excl = (flags & 0x80000000u32) != 0u32
+            let ob_name = ""
+            for oi in 0u64..doc.objects.len() {
+                if lc_u32(doc.objects[oi].id) == pair.0 {
+                    ob_name = doc.objects[oi].name.clone()
+                    break
+                }
+            }
+            if ob_name.is_empty() { continue }
+            if (flags & BA_LINK_LIGHT) != 0u32 {
+                has_recv = true
+                if excl { recv_excl = true }
+                if !lc_str_contains(recv_objs.view_of(), ob_name.clone()) { recv_objs.push(ob_name.clone()) }
+            }
+            if (flags & BA_LINK_SHADOW) != 0u32 {
+                has_blk = true
+                if excl { blk_excl = true }
+                if !lc_str_contains(blk_objs.view_of(), ob_name.clone()) { blk_objs.push(ob_name.clone()) }
+            }
+        }
+        if has_recv {
+            let cname = "Receivers for ${lo_name}"
+            let cid = lc_alloc_doc_id(mut doc)
+            let cd = ba_commands.dom.CollectionData.new(cid, cname.clone())
+            for i in 0u64..recv_objs.len() { cd.objects.push(recv_objs[i].clone()) }
+            let state = if recv_excl { 1i64 } else { 0i64 }
+            cd.idprops.insert("light_linking.link_state".clone(), ba_commands.jv.i64_v(state))
+            cd.idprops.insert("baku_link_state".clone(), ba_commands.jv.i64_v(state))
+            let existing_idx: Option<u64> = .None
+            for ci in 0u64..doc.collections.len() {
+                if doc.collections[ci].name == cname { existing_idx = .Some(ci); break }
+            }
+            match existing_idx {
+                .Some(ci) => {
+                    doc.collections[ci].objects = recv_objs.clone()
+                    doc.collections[ci].idprops.insert("light_linking.link_state".clone(), ba_commands.jv.i64_v(state))
+                    doc.collections[ci].idprops.insert("baku_link_state".clone(), ba_commands.jv.i64_v(state))
+                },
+                .None => { doc.collections.push(move cd) },
+            }
+            match lo_idx {
+                .Some(oi) => {
+                    doc.objects[oi].props.insert("receiver_collection".clone(), ba_commands.jv.str_v(cname.clone()))
+                    doc.objects[oi].props.insert("receiver_collection_exclude".clone(), ba_commands.jv.bool_v(recv_excl))
+                    doc.objects[oi].props.insert("receiver_exclude".clone(), ba_commands.jv.bool_v(recv_excl))
+                },
+                .None => {},
+            }
+        }
+        if has_blk {
+            let cname = "Blockers for ${lo_name}"
+            let cid = lc_alloc_doc_id(mut doc)
+            let cd = ba_commands.dom.CollectionData.new(cid, cname.clone())
+            for i in 0u64..blk_objs.len() { cd.objects.push(blk_objs[i].clone()) }
+            let state = if blk_excl { 1i64 } else { 0i64 }
+            cd.idprops.insert("light_linking.link_state".clone(), ba_commands.jv.i64_v(state))
+            cd.idprops.insert("baku_link_state".clone(), ba_commands.jv.i64_v(state))
+            let existing_idx: Option<u64> = .None
+            for ci in 0u64..doc.collections.len() {
+                if doc.collections[ci].name == cname { existing_idx = .Some(ci); break }
+            }
+            match existing_idx {
+                .Some(ci) => {
+                    doc.collections[ci].objects = blk_objs.clone()
+                    doc.collections[ci].idprops.insert("light_linking.link_state".clone(), ba_commands.jv.i64_v(state))
+                    doc.collections[ci].idprops.insert("baku_link_state".clone(), ba_commands.jv.i64_v(state))
+                },
+                .None => { doc.collections.push(move cd) },
+            }
+            match lo_idx {
+                .Some(oi) => {
+                    doc.objects[oi].props.insert("blocker_collection".clone(), ba_commands.jv.str_v(cname.clone()))
+                    doc.objects[oi].props.insert("blocker_collection_exclude".clone(), ba_commands.jv.bool_v(blk_excl))
+                    doc.objects[oi].props.insert("blocker_exclude".clone(), ba_commands.jv.bool_v(blk_excl))
+                },
+                .None => {},
+            }
+        }
+    }
+    let master_name = "Scene Collection".clone()
+    let found_named = false
+    for ci in 0u64..scene.collections.len() {
+        if scene.collections[ci].name == "Scene Collection" {
+            master_name = "Scene Collection".clone()
+            found_named = true
+            break
+        }
+    }
+    let found_parentless = found_named
+    if !found_parentless {
+        for ci in 0u64..scene.collections.len() {
+            if scene.collections[ci].parent is .None {
+                master_name = scene.collections[ci].name.clone()
+                found_parentless = true
+                break
+            }
+        }
+    }
+    if !found_parentless && scene.collections.len() > 0u64 {
+        master_name = scene.collections[0u64].name.clone()
     }
     let master_idx = 0u64
     let found_master = false
@@ -5193,6 +5818,8 @@ priv fn lc_build_doc_from_scene(scene: SceneState) -> ba_commands.dom.MemDoc {
         let on = doc.objects[di].name.clone()
         let in_any = false
         for ci in 0u64..doc.collections.len() {
+            let cn = doc.collections[ci].name.clone()
+            if std.text.starts_with(cn.clone(), "Receivers for ") || std.text.starts_with(cn.clone(), "Blockers for ") { continue }
             if lc_str_contains(doc.collections[ci].objects.clone().view_of(), on.clone()) {
                 in_any = true
                 break
@@ -7187,6 +7814,37 @@ priv fn lc_link_asset_into(mut st: SceneState, path: str, kind: str, name: str) 
         }
     }
     let stored_path = if std.text.starts_with(path.clone(), "//") { path.clone() } else { abs_guess.clone() }
+    if !make_override {
+        let existing = Vec.new<u32>()
+        for oi in 0u64..st.objects.len() {
+            let o = st.objects[oi]
+            if o.is_override || o.name != name { continue }
+            match o.library {
+                .Some(lib) => {
+                    let mut_same = lib == stored_path || lib == abs_guess
+                        || lib == lc_path_stem(stored_path.clone(), "")
+                        || lib == lc_path_stem(abs_guess.clone(), "")
+                    if !mut_same {
+                        for li in 0u64..st.libraries.len() {
+                            let pair = st.libraries[li]
+                            if pair.0 == lib && (pair.1 == stored_path || pair.1 == abs_guess
+                                || lc_path_stem(pair.1.clone(), "") == lc_path_stem(abs_guess.clone(), "")) {
+                                mut_same = true
+                                break
+                            }
+                        }
+                    }
+                    if mut_same { existing.push(o.id) }
+                },
+                .None => {},
+            }
+        }
+        if !existing.is_empty() {
+            let out = std.bytes.Bytes.with_capacity(existing.len() * 4u64)
+            for i in 0u64..existing.len() { out.push_u32_le(existing[i]) }
+            return std.bytes.Bytes.into_vec(move out)
+        }
+    }
     let bytes = lc_read_file(abs_guess.clone())?
     let owned = match ba_blend.BlendOwned.parse(bytes.view_of()) {
         .Ok(v) => v,

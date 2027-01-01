@@ -231,10 +231,11 @@ pub fn run_remote_program(
 pub fn start_remote_render(
     root: str,
     session: str,
+    permit: str,
     pin_bytes: [u8],
     spec: ba_farm.RunSpec,
 ) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> needs { ba_commands.svc.host.FarmSvc } {
-    ba_commands.svc.host.FarmSvc.start_remote_render(root, session, pin_bytes, spec)
+    ba_commands.svc.host.FarmSvc.start_remote_render(root, session, permit, pin_bytes, spec)
 }
 
 /// Explicitly stream a pinned remote scene back to Home.

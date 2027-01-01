@@ -989,10 +989,13 @@ priv fn shots_json(e: ba_commands.dom.NativeEngine, scene: ba_commands.dom.Scene
                 let end = min_i32(next_frame - 1i32, frame_end)
                 if start <= end {
                     let shot = ba_commands.jv.obj()
+                    put(mut shot, "index", ba_commands.jv.u64_v(i))
                     put(mut shot, "name", ba_commands.jv.str_v(m.name))
                     put(mut shot, "camera", ba_commands.jv.str_v(cam))
+                    put(mut shot, "marker_frame", ba_commands.jv.i32_v(m.frame))
                     put(mut shot, "frame_start", ba_commands.jv.i32_v(start))
                     put(mut shot, "frame_end", ba_commands.jv.i32_v(end))
+                    put(mut shot, "frame_count", ba_commands.jv.i64_v((end - start + 1i32).to_i64()))
                     arr_push(mut out, shot)
                 }
             }

@@ -3134,6 +3134,7 @@ pub fn write_gltf(
     frame_end: i32,
     fps: f64,
     force_sampling: bool,
+    ranged: bool,
 ) -> Result<u64, ba_protocol.CommandError> {
     let safe_fps = if std.f64.is_finite(fps) && fps > 0.0f64 {
         fps
@@ -3142,7 +3143,7 @@ pub fn write_gltf(
     }
     let ctx = build_ctx(e, root, y_up)?
     let actions = parse_all_actions(e)
-    let explicit_range: Option<(f32, f32)> = if mode == .Scene {
+    let explicit_range: Option<(f32, f32)> = if mode == .Scene || !ranged {
         .None
     } else {
         .Some((frame_start.to_f32(), frame_end.to_f32()))

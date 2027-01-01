@@ -160,14 +160,13 @@ priv fn scene_engine_tests_add_material(scene: u64, name: str) -> u32 needs { st
 }
 
 priv fn scene_engine_tests_add_light(scene: u64, spec: BaLight) -> u32 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let out = FfiOs.alloc(4u64)
+    defer FfiOs.free(out)
     let lp = FfiOs.alloc(64u64)
     defer FfiOs.free(lp)
     write_BaLight(lp, spec)?
-    impl_ba_scene_light(scene, lp)?
-    let (si, sb, st) = scene_take(scene)?
-    let id = if st.lights.is_empty() { BA_INVALID_ID } else { st.lights[st.lights.len() - 1u64].id }
-    scene_put(si, sb, move st)
-    id
+    impl_ba_scene_add_light(scene, lp, out)?
+    raw_read_u32(out)
 }
 
 priv fn scene_engine_tests_add_camera(scene: u64, name: str, spec: BaCamera) -> u32 needs { std.Unsafe, FfiOs } fails { FfiError } {
@@ -464,7 +463,21 @@ priv fn scene_engine_tests_material_color(scene: u64, mat: u32, param: u32) -> [
 priv fn scene_engine_tests_light_link_flags(scene: u64, light: u32) -> Vec<(u32, u32)> needs { FfiOs } fails { FfiError } {
     let (si, sb, st) = scene_take(scene)?
     let out = Vec.new<(u32, u32)>()
-    if st.find_light_idx(light) is .Some(li) {
+    let li_opt: Option<u64> = .None
+    if !st.is_engine {
+        if light.to_u64() < st.lights.len() {
+            li_opt = .Some(light.to_u64())
+        } else if st.find_light_idx(light) is .Some(i) {
+            li_opt = .Some(i)
+        }
+    } else {
+        if st.find_light_idx(light) is .Some(i) {
+            li_opt = .Some(i)
+        } else if light.to_u64() < st.lights.len() {
+            li_opt = .Some(light.to_u64())
+        }
+    }
+    if li_opt is .Some(li) {
         for pair in st.lights[li].links {
             out.push(pair)
         }
@@ -512,7 +525,8 @@ test "scene_core BASCENE1 round-trip preserves full scene state uncompressed and
             angle: 0.7f32,
             blend: 0.2f32,
         })?
-        assert light_id != 0u32
+        assert light_id == 0u32
+        let internal_light_id: u32 = 0u32
         let cam_id = scene_engine_tests_add_camera(scene, "CamMain", BaCamera {
             eye: [0.0f32, -5.0f32, 2.0f32],
             target: [0.0f32, 0.0f32, 0.0f32],
@@ -560,6 +574,7 @@ test "scene_core BASCENE1 round-trip preserves full scene state uncompressed and
         e2_exp.push(9u8)
         e2_exp.push(8u8)
         let (si, sb, st) = scene_take(scene)?
+        if !st.lights.is_empty() { internal_light_id = st.lights[0u64].id }
         let e1 = e1_exp.clone()
         let e2 = e2_exp.clone()
         st.ext_states.insert(k1.clone(), move e1)
@@ -665,7 +680,8 @@ test "scene_core BASCENE1 round-trip preserves full scene state uncompressed and
         assert dec.materials[0u64].metallic == 0.1f32
         assert dec.materials[0u64].roughness == 0.2f32
         assert dec.materials[0u64].emission == [0.1f32, 0.0f32, 0.0f32]
-        assert dec.lights[0u64].id == light_id
+        assert dec.lights[0u64].id == internal_light_id
+        assert dec.lights[0u64].id != 0u32
         assert dec.lights[0u64].name == "Light"
         assert dec.lights[0u64].position == [1.0f32, 2.0f32, 3.0f32]
         assert dec.lights[0u64].target == [0.0f32, 0.0f32, 0.0f32]
@@ -2638,7 +2654,8 @@ test "engine_light_cam light add find position look_at energy color temperature 
         let ltarget: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
         let lrot: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
         let (si, sb, st) = scene_take(scene)?
-        if st.find_light_idx(lid) is .Some(li) {
+        if lid.to_u64() < st.lights.len() {
+            let li = lid.to_u64()
             ltarget = st.lights[li].target
             lrot = st.lights[li].rotation
         }
@@ -2648,7 +2665,8 @@ test "engine_light_cam light add find position look_at energy color temperature 
         scene_engine_tests_expect_status(try impl_ba_light_look_at(scene, lid, 0.0f32, 0.0f32, 0.0f32), .InvalidArgument)
         let ltarget2: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
         let (si2, sb2, st2) = scene_take(scene)?
-        if st2.find_light_idx(lid) is .Some(li) {
+        if lid.to_u64() < st2.lights.len() {
+            let li = lid.to_u64()
             ltarget2 = st2.lights[li].target
         }
         scene_put(si2, sb2, move st2)
@@ -2673,7 +2691,8 @@ test "engine_light_cam light add find position look_at energy color temperature 
         assert warm[0u64] > warm[2u64]
         let t2000: f32 = 0.0f32
         let (si3, sb3, st3) = scene_take(scene)?
-        if st3.find_light_idx(lid) is .Some(li) {
+        if lid.to_u64() < st3.lights.len() {
+            let li = lid.to_u64()
             if st3.lights[li].temperature is .Some(tv) {
                 t2000 = tv
             }
@@ -2691,7 +2710,8 @@ test "engine_light_cam light add find position look_at energy color temperature 
         impl_ba_light_set_shadow(scene, lid, 0u32)?
         let sh0: bool = true
         let (si4, sb4, st4) = scene_take(scene)?
-        if st4.find_light_idx(lid) is .Some(li) {
+        if lid.to_u64() < st4.lights.len() {
+            let li = lid.to_u64()
             sh0 = st4.lights[li].shadow
         }
         scene_put(si4, sb4, move st4)
@@ -2699,7 +2719,8 @@ test "engine_light_cam light add find position look_at energy color temperature 
         impl_ba_light_set_shadow(scene, lid, 1u32)?
         let sh1: bool = false
         let (si5, sb5, st5) = scene_take(scene)?
-        if st5.find_light_idx(lid) is .Some(li) {
+        if lid.to_u64() < st5.lights.len() {
+            let li = lid.to_u64()
             sh1 = st5.lights[li].shadow
         }
         scene_put(si5, sb5, move st5)
@@ -2717,8 +2738,8 @@ test "engine_light_cam light add find position look_at energy color temperature 
         })?
         assert lid2 == 1u32
         let ln2 = scene_engine_tests_light_name(scene, lid2)?
-        assert std.bytes.eq(ln2.view_of(), std.bytes.of_str("Light.1"))
-        let n_light1 = scene_engine_tests_cstr("Light.1")
+        assert std.bytes.eq(ln2.view_of(), std.bytes.of_str("Light.001"))
+        let n_light1 = scene_engine_tests_cstr("Light.001")
         defer FfiOs.free(n_light1)
         impl_ba_light_find(scene, n_light1, out)?
         assert raw_read_u32(out) == 1u32
@@ -3083,10 +3104,13 @@ test "film six primitives produce finite valid meshes with positive solid volume
             if kinds[i] == BA_BOX {
                 assert nv == 8u64
                 assert ni == 36u64
-                assert mesh.face_count() == 6u64
-                assert mesh.face_offsets.len() == 7u64
-                assert mesh.corner_verts.len() == 24u64
+                assert mesh.face_count() == 12u64
+                assert mesh.face_offsets.len() == 13u64
+                assert mesh.corner_verts.len() == 36u64
                 assert mesh.tri_count() == 12u64
+                assert mesh.normals.len() == 0u64
+                assert mesh.uv_layers.len() == 0u64
+                assert mesh.sharp_faces.len() == 12u64
                 assert scene_engine_tests_approx(vol, 3.0f32, 1e-4f32)
             }
         }
@@ -4027,17 +4051,31 @@ test "engine_mesh_mat apply modifiers solidify rim shape keys and unsupported ro
             target_id: BA_INVALID_ID,
             text: 0u64,
         })?
-        scene_engine_tests_add_modifier(scene, obj, "Bevel", BaModifierSpec {
-            kind: BA_MOD_BEVEL,
-            param0: 0.05f32,
-            param1: 0.5f32,
-            param2: 0.0f32,
-            param3: 0.0f32,
-            count: 1u32,
-            flags: 0u32,
-            target_id: BA_INVALID_ID,
-            text: 0u64,
-        })?
+        let (suns, buns, stuns) = scene_take(scene)?
+        if stuns.find_object_idx(obj) is .Some(oi) {
+            let spec_unsupported = BaModifierSpec {
+                kind: 99u32,
+                param0: 0.05f32,
+                param1: 0.5f32,
+                param2: 0.0f32,
+                param3: 0.0f32,
+                count: 1u32,
+                flags: 0u32,
+                target_id: BA_INVALID_ID,
+                text: 0u64,
+            }
+            stuns.objects[oi].modifiers.push(ModifierEntry {
+                name: "Unsupported",
+                kind: 99u32,
+                spec: spec_unsupported,
+                target_name: "",
+                params: Vec.new<f32>(),
+                enabled: true,
+                show_viewport: true,
+                show_render: true,
+            })
+        }
+        scene_put(suns, buns, move stuns)
         let before_pos = Vec.new<[f32; 3]>()
         let before_idx = Vec.new<u32>()
         let before_stack: u64 = 0u64

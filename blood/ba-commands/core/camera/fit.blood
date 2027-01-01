@@ -693,38 +693,325 @@ priv fn fit_distance_branch(
     return .Ok((cam.moved_to(loc), converged, after, per_frame))
 }
 
+priv fn fh_mat4(m: ba_commands.math.Mat4) -> [[f64; 4]; 4] {
+    let r = ba_commands.math.Mat4.to_rows(m)
+    let out: [[f64; 4]; 4] = [[0.0f64; 4]; 4]
+    for row in 0u64..4u64 {
+        for col in 0u64..4u64 {
+            out[row][col] = r[row * 4u64 + col]
+        }
+    }
+    out
+}
+
+priv fn fh_mat4_back(m: [[f64; 4]; 4]) -> ba_commands.math.Mat4 {
+    let arr: [f64; 16] = [0.0f64; 16]
+    for row in 0u64..4u64 {
+        for col in 0u64..4u64 {
+            arr[row * 4u64 + col] = m[row][col]
+        }
+    }
+    ba_commands.math.Mat4.from_rows_arr(arr)
+}
+
+priv fn fh_camera(cam: ba_commands.core.camera.project_helpers.Camera) -> ba_commands.core.camera.fit_helpers.Camera {
+    ba_commands.core.camera.fit_helpers.Camera {
+        view: fh_mat4(cam.view_mat),
+        matrix: fh_mat4(cam.matrix),
+        lens: cam.lens,
+        plane: cam.plane,
+        clip_start: cam.clip_start,
+        clip_end: cam.clip_end,
+    }
+}
+
+priv fn fh_object_idx(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        if e.doc.objects[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn fh_parent_inverse(a: [f32; 16]) -> ba_commands.math.Mat4 {
+    let all_zero: bool = true
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a[i] != 0.0f32 {
+            all_zero = false
+        }
+        i = i + 1u64
+    }
+    if all_zero {
+        return ba_commands.math.Mat4.identity()
+    }
+    ba_commands.math.Mat4.from_rows_f32(a)
+}
+
+priv fn fh_to_parent(
+    e: ba_commands.dom.NativeEngine,
+    obj: ba_commands.dom.ObjectData,
+) -> Option<[[f64; 4]; 4]> {
+    let id: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    match obj.parent {
+        .None => .Some(id),
+        .Some(pname) => {
+            let ptype = obj.parent_type.clone()
+            if ptype != "OBJECT" && ptype != "ARMATURE" {
+                return .Some(id)
+            }
+            let pworld = e.world_matrix_of(pname)
+            let pinv = fh_parent_inverse(obj.matrix_parent_inverse)
+            let space = ba_commands.math.Mat4.mul(pworld, pinv)
+            match ba_commands.math.Mat4.inv(space) {
+                .Some(inv) => .Some(fh_mat4(inv)),
+                .None => .None,
+            }
+        }
+    }
+}
+
 priv fn handle_points(
     mut ctx: ba_commands.state.CommandContext,
     params: std.json.Value,
 ) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
-    let solve_name = match ba_commands.jv.str_at(params, "solve") {
-        .Some(s) => s,
-        .None => "dlt",
+    let solve = ba_commands.core.camera.fit_helpers.solve_param(params, "points")?
+    let points = ba_commands.core.camera.fit_helpers.parse_points(params)?
+    let apply = ba_commands.core.support.bool_param(params, "apply", false)
+    let names = Vec.new<str>()
+    for i in 0u64..points.len() {
+        match points[i].0 {
+            .World { world } => {}
+            .Object { name, vertex } => {
+                let present = ba_commands.jv.contains_str(names.view_of(), name)
+                if !present {
+                    names.push(name.clone())
+                }
+            }
+        }
     }
-    let bad_solve = "unknown solve '$solve_name'"
-    let solve_opt = ba_commands.core.camera.fit_helpers.Solve.parse(solve_name)
-    let solve = match solve_opt {
-        .Some(s) => s,
-        .None => return .Err(ba_commands.core.support.validation(bad_solve)),
+    let frames_res: Result<Option<Vec<i64>>, ba_protocol.CommandError> = ba_commands.core.geom.select.frames_param(ctx.engine, params)
+    let frames = match frames_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
     }
-    let cam_name = match ba_commands.jv.str_at(params, "camera") {
-        .Some(c) => c,
-        .None => return .Err(ba_commands.core.support.validation("a points solve needs a 'camera' name")),
+    let evaluated = match frames.clone() {
+        .Some(xs) => xs,
+        .None => {
+            let one = Vec.new<i64>()
+            one.push(ba_commands.core.camera.project_helpers.current_frame(ctx.engine))
+            one
+        },
     }
-    let found = ctx.engine.find(ba_commands.dom.Kind.Object, cam_name)
-    if found is .Err(_e) {
-        let missing = "Camera '$cam_name' not found"
-        return .Err(ba_commands.core.support.not_found(missing))
+    let camera_opt: Option<str> = match ba_commands.core.camera.project_helpers.marker_cameras(ctx.engine, params, evaluated.view_of()) {
+        .Some(groups) => {
+            if groups.len() > 0u64 {
+                .Some(groups[0].0.clone())
+            } else {
+                ba_commands.jv.str_at(params, "camera")
+            }
+        },
+        .None => ba_commands.jv.str_at(params, "camera"),
+    }
+    let plan = ba_commands.core.camera.project_helpers.Plan.single(ctx.engine, camera_opt, frames)
+    let listed: Option<Vec<str>> = Option.Some(names)
+    let gather_res = ba_commands.core.camera.project_helpers.gather(
+        mut ctx.engine,
+        plan,
+        listed,
+        false,
+        ba_commands.core.camera.project_helpers.Hold.Bounds,
+        check_frame_flat,
+    )
+    let g = match gather_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if g.frames.len() == 0u64 {
+        return .Err(ba_commands.core.support.validation("no frame to evaluate"))
+    }
+    let camera = g.camera.clone()
+    let frame = g.frames[0].clone()
+    frame.camera.check_flat(g.camera.clone())?
+    if !frame.camera.perspective() {
+        let msg = "Camera '${g.camera}' is orthographic; a pose solve fits perspective cameras"
+        return .Err(ba_commands.jv.err_state_hint(msg, "Use a perspective camera, or frame with objects and mode \"lens\"."))
+    }
+    let pairs = Vec.with_capacity<ba_commands.core.camera.fit_helpers.Pair>(points.len())
+    for i in 0u64..points.len() {
+        let pixel: [f64; 2] = points[i].1
+        let world: [f64; 3] = match points[i].0 {
+            .World { world } => world,
+            .Object { name, vertex } => {
+                let obj_opt: Option<ba_commands.core.camera.project_helpers.Obj> = {
+                    let found: Option<ba_commands.core.camera.project_helpers.Obj> = .None
+                    for oi in 0u64..frame.objects.len() {
+                        if frame.objects[oi].name == name {
+                            found = .Some(frame.objects[oi].clone())
+                            break
+                        }
+                    }
+                    found
+                }
+                let obj = match obj_opt {
+                    .Some(o) => o,
+                    .None => return .Err(ba_commands.core.support.not_found("Object '${name}' not found")),
+                }
+                match vertex {
+                    .None => ba_commands.math.Vec3.to_arr(ba_commands.math.Mat4.translation(obj.matrix)),
+                    .Some(v) => {
+                        let mesh_res = ba_commands.core.geom.author.read_mesh(ctx.engine, name.clone())
+                        let mesh = match mesh_res {
+                            .Ok(m) => m,
+                            .Err(_) => return .Err(ba_commands.core.support.validation("points[${i}]: '${name}' has no mesh vertex ${v}")),
+                        }
+                        if v >= mesh.positions.len() {
+                            return .Err(ba_commands.core.support.validation("points[${i}]: '${name}' has no mesh vertex ${v}"))
+                        }
+                        let lp = ba_commands.math.Vec3.from_f32(mesh.positions[v])
+                        let wp = ba_commands.math.Mat4.transform_point(obj.matrix, lp)
+                        ba_commands.math.Vec3.to_arr(wp)
+                    }
+                }
+            }
+        }
+        pairs.push(ba_commands.core.camera.fit_helpers.Pair.new(world, pixel))
+    }
+    let image = ba_commands.core.camera.fit_helpers.Image.new(g.width.to_f64(), g.height.to_f64())
+    let fh_cam = fh_camera(frame.camera)
+    let before_opt = ba_commands.core.camera.fit_helpers.residuals_px(fh_cam, image, pairs.clone())
+    let solution = match ba_commands.core.camera.fit_helpers.solve(fh_cam, image, pairs.clone(), solve) {
+        .Ok(s) => s,
+        .Err(refusal) => {
+            let msg = "camera.fit points: ${refusal.reason}"
+            return .Err(ba_commands.jv.err_state_hint(msg, "Check each pixel against its point (camera.project reports where points land now), or change the points."))
+        }
+    }
+    let solved_fh = solution.camera
+    let solved_m = fh_mat4_back(solved_fh.matrix)
+    let finite_mat = ba_commands.math.Mat4.is_finite(solved_m)
+    if !(finite_mat && std.f64.is_finite(solved_fh.lens) && std.f64.is_finite(solution.rms_px)) {
+        let msg = "camera.fit: the solve for camera '${camera}' is not finite"
+        return .Err(ba_commands.jv.err_state_hint(msg, "Check the points: coordinates this large cannot be solved."))
+    }
+    let obj_idx = match fh_object_idx(ctx.engine, camera) {
+        .Some(i) => i,
+        .None => return .Err(ba_commands.core.support.not_found("Camera '${camera}' not found")),
+    }
+    let obj_data = ctx.engine.doc.objects[obj_idx].clone()
+    let mode: str = if obj_data.rotation_mode.is_empty() { "XYZ" } else { obj_data.rotation_mode.clone() }
+    let to_parent = match fh_to_parent(ctx.engine, obj_data.clone()) {
+        .Some(m) => m,
+        .None => {
+            let msg = "Camera '${camera}' has a parent with a singular world matrix (zero scale)"
+            return .Err(ba_commands.jv.err_state_hint(msg, "Give the camera object, and what parents it, a scale other than zero."))
+        }
+    }
+    let local = ba_commands.core.camera.fit_helpers.local_transform(
+        to_parent,
+        solved_fh.matrix,
+        mode.clone(),
+        ba_commands.core.camera.fit_helpers.Deltas.identity(),
+    )
+    let solves_lens = solve != .Pose
+    let solves_pose = solve != .Lens
+    let warnings = Vec.new<str>()
+    let fitted_props = Vec.new<str>()
+    if solves_pose {
+        fitted_props.push("location")
+        fitted_props.push(local.rotation_prop.clone())
+        fitted_props.push("delta_location")
+        if local.rotation_prop == "rotation_quaternion" {
+            fitted_props.push("delta_rotation_quaternion")
+        } else {
+            fitted_props.push("delta_rotation_euler")
+        }
+    }
+    if solves_lens {
+        fitted_props.push("lens")
+    }
+    let animated = own_animated(ctx.engine, camera.clone(), fitted_props.view_of(), solves_lens)
+    if animated.len() > 0u64 {
+        let anim_join = join_with(animated.view_of(), ", ")
+        let msg = "Camera '${camera}' is animated (${anim_join}): the next frame change re-evaluates it and loses the fit. Key the solved values at the frames you need, or remove the animation."
+        warnings.push(msg)
+    }
+    if solves_pose && obj_data.constraints.len() > 0u64 {
+        let cnames = Vec.new<str>()
+        for ci in 0u64..obj_data.constraints.len() {
+            cnames.push(obj_data.constraints[ci].name.clone())
+        }
+        let joined = join_with(cnames.view_of(), ", ")
+        let msg = "Camera '${camera}' has constraints (${joined}) that recompute its transform: the solved pose holds only without them."
+        warnings.push(msg)
+    }
+    if apply {
+        if solves_pose {
+            let r = ctx.engine.set_world_matrix_of(camera.clone(), solved_m)
+            match r {
+                .Ok(_) => {},
+                .Err(e) => return .Err(ba_commands.core.support.shim(e)),
+            }
+        }
+        if solves_lens {
+            let optics_res = set_camera_optics(mut ctx.engine, camera.clone(), true, solved_fh.lens)
+            match optics_res {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+        }
+        let fr = ctx.engine.flush_deferred_eval()
+        if fr is .Err(e) {
+            return .Err(ba_commands.core.support.shim(e))
+        }
     }
     let out = ba_commands.jv.obj()
-    let cam_v = ba_commands.jv.str_v(cam_name)
-    ba_commands.jv.set(mut out, "camera", move cam_v)
+    let camera_v = ba_commands.jv.str_v(camera.clone())
+    ba_commands.jv.set(mut out, "camera", move camera_v)
     let solve_v = ba_commands.jv.str_v(ba_commands.core.camera.fit_helpers.Solve.name(solve))
     ba_commands.jv.set(mut out, "solve", move solve_v)
-    let need_v = ba_commands.jv.u64_v(ba_commands.core.camera.fit_helpers.Solve.min_points(solve))
-    ba_commands.jv.set(mut out, "min_points", move need_v)
-    let render_v = ba_commands.jv.bool_v(ba_commands.core.support.bool_param(params, "render", false))
-    ba_commands.jv.set(mut out, "render", move render_v)
+    let frame_v = ba_commands.jv.i64_v(frame.frame)
+    ba_commands.jv.set(mut out, "frame", move frame_v)
+    let applied_v = ba_commands.jv.bool_v(apply)
+    ba_commands.jv.set(mut out, "applied", move applied_v)
+    let conv_v = ba_commands.jv.bool_v(solution.converged)
+    ba_commands.jv.set(mut out, "converged", move conv_v)
+    let rms_v = ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(solution.rms_px))
+    ba_commands.jv.set(mut out, "rms_px", move rms_v)
+    let loc_v = ba_commands.core.camera.project_helpers.rounded(local.location)
+    ba_commands.jv.set(mut out, "location", move loc_v)
+    let mode_v = ba_commands.jv.str_v(mode.clone())
+    ba_commands.jv.set(mut out, "rotation_mode", move mode_v)
+    let lens_v = ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(solved_fh.lens))
+    ba_commands.jv.set(mut out, "lens", move lens_v)
+    let matrix_rows = Vec.new<std.json.Value>()
+    for row in 0u64..4u64 {
+        let rv = Vec.new<f64>()
+        for col in 0u64..4u64 {
+            rv.push(solved_fh.matrix[row][col])
+        }
+        matrix_rows.push(ba_commands.core.camera.project_helpers.rounded(rv.view_of()))
+    }
+    ba_commands.jv.set(mut out, "matrix_world", move ba_commands.jv.list_v(move matrix_rows))
+    let rot_key = local.rotation_prop.clone()
+    let rot_v = ba_commands.core.camera.project_helpers.rounded(local.rotation_value.view_of())
+    ba_commands.jv.set(mut out, rot_key, move rot_v)
+    if warnings.len() > 0u64 {
+        let wv = ba_commands.jv.str_list_v(warnings.view_of())
+        ba_commands.jv.set(mut out, "warnings", move wv)
+    }
+    let pts_v = ba_commands.jv.u64_v(pairs.len())
+    ba_commands.jv.set(mut out, "points", move pts_v)
+    let rms_before_v: std.json.Value = match before_opt {
+        .Some(rv) => ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(ba_commands.core.camera.fit_helpers.rms(rv))),
+        .None => ba_commands.jv.null_v(),
+    }
+    ba_commands.jv.set(mut out, "rms_px_before", move rms_before_v)
+    let residual_v = ba_commands.core.camera.project_helpers.rounded(solution.residual_px.view_of())
+    ba_commands.jv.set(mut out, "residual_px", move residual_v)
     return .Ok(out)
 }
 

@@ -245,11 +245,14 @@ priv fn dispatch_inner(
     let exact_generation: u64 = ctx.engine.file_generation()
     let revision: u64 = ctx.engine.snapshot().revision
     let routing_v: Vec<Option<str>> = routing(ctx.engine)
+    let document_path_str: str = ctx.engine.file_path()
+    let exact_params: std.json.Value = params.clone()
+    ba_commands.jv.set(mut exact_params, "__baku_document_path", ba_commands.jv.str_v(document_path_str))
 
     loop {
         let task: ba_commands.svc.types.RenderExecTask = ba_commands.svc.types.RenderExecTask {
             op: op,
-            params: params.clone(),
+            params: exact_params.clone(),
             exact_scene_path: .Some(path.clone()),
             revision: revision,
             digest: digest,

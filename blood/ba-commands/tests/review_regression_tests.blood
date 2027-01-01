@@ -87,6 +87,12 @@ priv fn add_cube_obj(mut ctx: ba_commands.state.CommandContext, name: str, size:
     .Ok(oh)
 }
 
+priv fn add_camera_obj(mut ctx: ba_commands.state.CommandContext, name: str) -> Result<ba_commands.dom.Handle, str> {
+    let ch = match ctx.engine.create(.Camera, name) { .Ok(h) => h, .Err(e) => return .Err(e.message) }
+    let oh = match ctx.engine.create_object(name, .Some(ch)) { .Ok(h) => h, .Err(e) => return .Err(e.message) }
+    .Ok(oh)
+}
+
 pub fn vec3_tri(a: f64, b: f64, c: f64) -> std.json.Value {
     ba_commands.jv.f64_3_v([a, b, c])
 }
@@ -363,6 +369,7 @@ priv fn test_h3_blender_relative_path_after_save() -> Result<(), str> needs { ba
 
         let p_reset: std.json.Value = ba_commands.jv.obj()
         let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+        let _ = add_camera_obj(mut ctx, "Camera")?
 
         let sub: str = ba_commands.path.join(tmp, "sub")
         let target: str = ba_commands.path.join(sub, "scene.blend")
@@ -430,6 +437,7 @@ priv fn test_h7_reference_rasterizer_honest_backend() -> Result<(), str> needs {
 
         let p_reset: std.json.Value = ba_commands.jv.obj()
         let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+        let _ = add_camera_obj(mut ctx, "Camera")?
 
         let out: str = ba_commands.path.join(tmp, "r.png")
         let p_r: std.json.Value = ba_commands.jv.obj()
@@ -490,6 +498,7 @@ priv fn test_h8_scene_defaults_and_view_overrides() -> Result<(), str> needs { b
 
         let p_reset: std.json.Value = ba_commands.jv.obj()
         let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+        let _ = add_camera_obj(mut ctx, "Camera")?
 
         // Set scene defaults on the active scene, then render with NO overrides!
         let sc = match ctx.engine.active_scene_data() { .Ok(x) => x, .Err(e) => return .Err(e.message) }
@@ -1199,6 +1208,7 @@ priv fn test_m1_m3_m4_m5_combined() -> Result<(), str> needs { ba_commands.svc.h
         // m3: OPEN_EXR_MULTILAYER with Depth+Normal produces >4 channels and full stats
         let p_reset: std.json.Value = ba_commands.jv.obj()
         let _ = call_ok(reg, "session.reset", p_reset, mut ctx)?
+        let _ = add_camera_obj(mut ctx, "Camera")?
         let exr: str = ba_commands.path.join(tmp, "multi.exr")
         let passes: Vec<std.json.Value> = Vec.new<std.json.Value>()
         passes.push(ba_commands.jv.str_v("Depth"))

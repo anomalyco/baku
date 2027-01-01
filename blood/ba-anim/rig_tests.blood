@@ -318,6 +318,21 @@ test "pole_reference_survives_disconnected_offsets" {
 
 priv fn rgt_locate_blend() -> str needs { std.sys.Fs, std.sys.Env } {
     let flavor = std.path.host_flavor()
+    let tear_one = std.path.join_in(flavor, "tear", "blackbox")
+    let tear_two = std.path.join_in(flavor, tear_one, "tests")
+    let tear_three = std.path.join_in(flavor, tear_two, "fixtures")
+    let tear_direct = std.path.join_in(flavor, tear_three, "driver_parity.blend")
+    if std.sys.Fs.exists(tear_direct) ?? false {
+        return tear_direct
+    }
+    let tear_up1 = std.path.join_in(flavor, "../..", "tear")
+    let tear_up2 = std.path.join_in(flavor, tear_up1, "blackbox")
+    let tear_up3 = std.path.join_in(flavor, tear_up2, "tests")
+    let tear_up4 = std.path.join_in(flavor, tear_up3, "fixtures")
+    let tear_relative = std.path.join_in(flavor, tear_up4, "driver_parity.blend")
+    if std.sys.Fs.exists(tear_relative) ?? false {
+        return tear_relative
+    }
     let one = std.path.join_in(flavor, "crates", "ba-anim")
     let two = std.path.join_in(flavor, one, "tests")
     let direct = std.path.join_in(flavor, two, "driver_parity.blend")
@@ -333,12 +348,20 @@ priv fn rgt_locate_blend() -> str needs { std.sys.Fs, std.sys.Env } {
     }
     let root = std.os.env("BAKU_REPO_ROOT") ?? ""
     if root.len() > 0u64 {
-        let env1 = std.path.join_in(flavor, root, "crates")
-        let env2 = std.path.join_in(flavor, env1, "ba-anim")
+        let env1 = std.path.join_in(flavor, root, "tear")
+        let env2 = std.path.join_in(flavor, env1, "blackbox")
         let env3 = std.path.join_in(flavor, env2, "tests")
-        let from_env = std.path.join_in(flavor, env3, "driver_parity.blend")
+        let env4 = std.path.join_in(flavor, env3, "fixtures")
+        let from_env = std.path.join_in(flavor, env4, "driver_parity.blend")
         if std.sys.Fs.exists(from_env) ?? false {
             return from_env
+        }
+        let old1 = std.path.join_in(flavor, root, "crates")
+        let old2 = std.path.join_in(flavor, old1, "ba-anim")
+        let old3 = std.path.join_in(flavor, old2, "tests")
+        let old_env = std.path.join_in(flavor, old3, "driver_parity.blend")
+        if std.sys.Fs.exists(old_env) ?? false {
+            return old_env
         }
     }
     return ""

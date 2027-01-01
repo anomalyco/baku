@@ -2689,8 +2689,6 @@ pub fn NativeEngine.frame_set_subframe(mut e: NativeEngine, frame: i32, subframe
         .Some(i) => i,
         .None => return .Err(ShimError.missing("no scene"))
     }
-    let moved: bool = e.doc.scenes[si].frame_current != frame || e.doc.scenes[si].frame_subframe != subframe
-    if !moved { return .Ok(()) }
     e.doc.scenes[si].frame_current = frame
     e.doc.scenes[si].frame_subframe = subframe
     apply_animation_at_frame(mut e, frame, subframe)
@@ -3107,6 +3105,7 @@ pub fn NativeEngine.create(mut e: NativeEngine, kind: Kind, name: str) -> Result
     let id: u64 = dd_alloc_id(mut e)
     if kind == Kind.Scene {
         let sc = SceneData.new(id, unique.clone())
+        sc.master_collection = "Scene Collection"
         if e.doc.active_scene_name.len() == 0u64 { e.doc.active_scene_name = unique.clone() }
         e.doc.scenes.push(sc)
         if dd_collection_idx_by_name(e.doc, "Scene Collection") is .None {

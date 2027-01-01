@@ -83,6 +83,12 @@ pub fn failure_site_record_raised(message: str) needs { FfiOs } {
     if bid != 0u64 {
         let same = std.hot.try_with_box<RecordedSite, bool>(bid) { r => fs_msg_matches(r, message) } ?? false
         if same { return }
+        let h = std.hash.blake3(std.bytes.of_str(message))
+        let _ = std.hot.try_with_box_mut<RecordedSite, ()>(bid) { mut r =>
+            r.msg_hash = h
+            r.msg_len = message.len()
+        }
+        return
     }
     failure_site_record(message)
 }

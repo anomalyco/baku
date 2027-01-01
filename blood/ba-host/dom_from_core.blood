@@ -1529,6 +1529,127 @@ priv fn dfc_mesh_attr_skip(list: Vec<ba_commands.dom.UvLayer>, name: str) -> boo
     return false
 }
 
+priv fn dfc_mesh_attr_emitted(list: Vec<ba_commands.dom.MeshAttribute>, name: str) -> bool {
+    let i = 0u64
+    while i < list.len() {
+        if list[i].name == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn dfc_light_link_excluded(blend: ba_blend.Blend, coll_old: u64, obj_old: u64) -> bool {
+    if coll_old == 0u64 || obj_old == 0u64 {
+        return false
+    }
+    match blend.get(coll_old) {
+        .Some(cv) => {
+            let gos = cv.list("gobject")
+            let gi = 0u64
+            while gi < gos.len() {
+                let go = gos[gi]
+                gi = gi + 1u64
+                if (go.ty == "CollectionObject" || go.ty == "GroupObject") && go.ptr("ob") == obj_old {
+                    if go.int("light_linking.link_state") != 0i64 {
+                        return true
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+priv fn dfc_mesh_attrs_ordered(mut out: ba_commands.dom.MeshData, blend: ba_blend.Blend, raw: ba_blend.Value, mesh: ba_blend.Mesh) {
+    let ga = Vec.new<ba_blend.GenericAttribute>()
+    match blend.generic_attributes(mesh.clone()) {
+        .Ok(pair) => {
+            let gen = pair.0
+            let i = 0u64
+            while i < gen.len() {
+                ga.push(gen[i].clone())
+                i = i + 1u64
+            }
+        }
+        .Err(_) => {}
+    }
+    let storage_names = Vec.new<str>()
+    match raw.field("attribute_storage") {
+        .Some(st) => {
+            let arr = st.array("dna_attributes")
+            let si = 0u64
+            while si < arr.len() {
+                storage_names.push(arr[si].string("name"))
+                si = si + 1u64
+            }
+        }
+        .None => {}
+    }
+    let si = 0u64
+    while si < storage_names.len() {
+        let nm = storage_names[si]
+        si = si + 1u64
+        if dfc_mesh_attr_emitted(out.attributes.clone(), nm.clone()) {
+            continue
+        }
+        let done = false
+        let gi = 0u64
+        while gi < ga.len() {
+            if ga[gi].name == nm {
+                if !dfc_mesh_attr_skip(out.uv_layers.clone(), nm.clone()) {
+                    match dfc_attr_from_generic(ga[gi].clone()) {
+                        .Some(attr) => {
+                            out.attributes.push(attr)
+                            done = true
+                        }
+                        .None => {}
+                    }
+                }
+                break
+            }
+            gi = gi + 1u64
+        }
+        if done {
+            continue
+        }
+        let ci = 0u64
+        while ci < mesh.colors.len() {
+            if mesh.colors[ci].name == nm {
+                out.attributes.push(dfc_attr_from_color(mesh.colors[ci].clone()))
+                break
+            }
+            ci = ci + 1u64
+        }
+    }
+    let gi = 0u64
+    while gi < ga.len() {
+        let nm = ga[gi].name.clone()
+        gi = gi + 1u64
+        if dfc_mesh_attr_emitted(out.attributes.clone(), nm.clone()) {
+            continue
+        }
+        if dfc_mesh_attr_skip(out.uv_layers.clone(), nm.clone()) {
+            continue
+        }
+        match dfc_attr_from_generic(ga[gi - 1u64].clone()) {
+            .Some(attr) => out.attributes.push(attr),
+            .None => {}
+        }
+    }
+    let ci = 0u64
+    while ci < mesh.colors.len() {
+        let attr = dfc_attr_from_color(mesh.colors[ci].clone())
+        ci = ci + 1u64
+        if dfc_mesh_attr_emitted(out.attributes.clone(), attr.name.clone()) {
+            continue
+        }
+        out.attributes.push(attr)
+    }
+}
+
 priv fn dfc_mesh_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands.dom.MeshData {
     let out = ba_commands.dom.MeshData.new(raw.old, raw.id_name())
     out.use_fake_user = dfc_fake_user(raw)
@@ -1604,40 +1725,7 @@ priv fn dfc_mesh_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_commands
     if raw.field("default_color_attribute") is .Some(_) {
         out.default_color = raw.string("default_color_attribute")
     }
-    match blend.generic_attributes(mesh.clone()) {
-        .Ok(pair) => {
-            let ga = pair.0
-            let i = 0u64
-            while i < ga.len() {
-                if !dfc_mesh_attr_skip(out.uv_layers.clone(), ga[i].name.clone()) {
-                    match dfc_attr_from_generic(ga[i].clone()) {
-                        .Some(attr) => out.attributes.push(attr),
-                        .None => {}
-                    }
-                }
-                i = i + 1u64
-            }
-        }
-        .Err(_) => {}
-    }
-    let ci = 0u64
-    while ci < mesh.colors.len() {
-        let ca = mesh.colors[ci].clone()
-        let attr = dfc_attr_from_color(ca)
-        let dup = false
-        let ai = 0u64
-        while ai < out.attributes.len() {
-            if out.attributes[ai].name == attr.name {
-                dup = true
-                break
-            }
-            ai = ai + 1u64
-        }
-        if !dup {
-            out.attributes.push(attr)
-        }
-        ci = ci + 1u64
-    }
+    dfc_mesh_attrs_ordered(mut out, blend, raw, mesh.clone())
     let totcol = raw.int("totcol")
     let ptrs = raw.pointers("mat")
     let avail = ptrs.len()
@@ -2440,6 +2528,16 @@ priv fn dfc_collection_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_co
     out.use_fake_user = dfc_fake_user(raw)
     let ip = dfc_idprops_of(raw)
     out.idprops = ip.props
+    let gos = raw.list("gobject")
+    let gi = 0u64
+    while gi < gos.len() {
+        if gos[gi].int("light_linking.link_state") != 0i64 {
+            out.idprops.insert("light_linking.link_state".clone(), ba_commands.jv.i64_v(1i64))
+            out.idprops.insert("baku_link_state".clone(), ba_commands.jv.i64_v(1i64))
+            break
+        }
+        gi = gi + 1u64
+    }
     return out
 }
 
@@ -2795,9 +2893,16 @@ priv fn dfc_scene_data(blend: ba_blend.Blend, raw: ba_blend.Value, gen: u64, mut
             out.rigidbody_world_enabled = (rbw.int("flag") & 1i64) != 0i64
             out.rigidbody_substeps = dfc_i32_or(rbw, "substeps", 10i32)
             out.rigidbody_solver_iters = dfc_i32_or(rbw, "solver_iterations", 10i32)
-            let cols = rbw.list("collections")
-            if cols.len() > 0u64 {
-                out.rigidbody_collection = dfc_ptr_name(blend, cols[0u64].ptr("coll"))
+            let grp_ptr = rbw.ptr("group")
+            let grp_opt = if grp_ptr != 0u64 { dfc_ptr_name(blend, grp_ptr) } else { Option<str>.None }
+            match grp_opt {
+                .Some(gname) => out.rigidbody_collection = .Some(gname),
+                .None => {
+                    let cols = rbw.list("collections")
+                    if cols.len() > 0u64 {
+                        out.rigidbody_collection = dfc_ptr_name(blend, cols[0u64].ptr("coll"))
+                    }
+                }
             }
             match rbw.follow("point_cache") {
                 .Some(pc) => {
@@ -3104,6 +3209,9 @@ priv fn dfc_object_data(blend: ba_blend.Blend, raw: ba_blend.Value, obj: ba_blen
                         .Some(nm) => out.props.insert("receiver_collection".clone(), ba_commands.jv.str_v(nm))
                         .None => {}
                     }
+                    let rex = dfc_light_link_excluded(blend, rec, raw.old)
+                    out.props.insert("receiver_collection_exclude".clone(), ba_commands.jv.bool_v(rex))
+                    out.props.insert("receiver_exclude".clone(), ba_commands.jv.bool_v(rex))
                 }
                 let blk = ll.ptr("blocker_collection")
                 if blk != 0u64 {
@@ -3111,6 +3219,9 @@ priv fn dfc_object_data(blend: ba_blend.Blend, raw: ba_blend.Value, obj: ba_blen
                         .Some(nm) => out.props.insert("blocker_collection".clone(), ba_commands.jv.str_v(nm))
                         .None => {}
                     }
+                    let bex = dfc_light_link_excluded(blend, blk, raw.old)
+                    out.props.insert("blocker_collection_exclude".clone(), ba_commands.jv.bool_v(bex))
+                    out.props.insert("blocker_exclude".clone(), ba_commands.jv.bool_v(bex))
                 }
             }
         }

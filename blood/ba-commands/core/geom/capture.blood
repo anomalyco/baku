@@ -85,6 +85,21 @@ priv fn mat4_from_f32_16(a: [f32; 16], fallback: ba_commands.math.Mat4) -> ba_co
     return fallback
 }
 
+priv fn parent_inverse_matrix(a: [f32; 16]) -> ba_commands.math.Mat4 {
+    let all_zero: bool = true
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a[i] != 0.0f32 {
+            all_zero = false
+        }
+        i = i + 1u64
+    }
+    if all_zero {
+        return ba_commands.math.Mat4.identity()
+    }
+    return mat4_from_f32_16(a, ba_commands.math.Mat4.identity())
+}
+
 priv fn mat4_from_affine_f32(a: [f32; 12]) -> ba_commands.math.Mat4 {
     let m = ba_commands.math.Mat4.from_affine(a)
     if ba_commands.math.Mat4.is_finite(m) {
@@ -492,7 +507,7 @@ priv fn authored_world(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.ObjectD
     let mats = Vec.new<ba_commands.math.Mat4>()
     let invs = Vec.new<ba_commands.math.Mat4>()
     mats.push(object_local_matrix(obj))
-    invs.push(mat4_from_f32_16(obj.matrix_parent_inverse, ba_commands.math.Mat4.identity()))
+    invs.push(parent_inverse_matrix(obj.matrix_parent_inverse))
     let parent_name: Option<str> = obj.parent.clone()
     let seen = Vec.new<str>()
     seen.push(obj.name.clone())
@@ -505,7 +520,7 @@ priv fn authored_world(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.ObjectD
         match find_object(doc, name_now) {
             .Some(p) => {
                 mats.push(object_local_matrix(p))
-                invs.push(mat4_from_f32_16(p.matrix_parent_inverse, ba_commands.math.Mat4.identity()))
+                invs.push(parent_inverse_matrix(p.matrix_parent_inverse))
                 parent_name = p.parent.clone()
             }
             .None => {

@@ -1874,9 +1874,71 @@ priv fn rw_render_task(mut rep: rw_Replica, task: rw_Task) -> Result<rw_Message,
                 let av = ba_commands.jv.str_v(rw_hex16(got))
                 return .Err(rw_reload_mismatch(".render.blend", ev, av))
             }
-            match rep.engine.file_open_copy_with_home(path, document_path) {
-                .Ok(_) => {},
-                .Err(e) => return .Err(rw_failure(ba_commands.dom.ShimError.to_str(e))),
+            let staged_bytes = match ba_commands.path.read_bytes(path.clone()) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(rw_failure("cannot read staged render scene '${path}': ${e}")),
+            }
+            let home: str = match document_path {
+                .Some(p) => if p.len() > 0u64 { p.clone() } else { path.clone() },
+                .None => path.clone(),
+            }
+            let gpu_on: bool = rep.engine.gpu_on
+            let next = match ba_commands.svc.core.BlendSvc.open_engine_blend(staged_bytes.view_of(), home.clone(), gpu_on) {
+                .Ok(n) => n,
+                .Err(msg) => return .Err(rw_failure(msg)),
+            }
+            let next_raw_unmod: bool = next.raw_blend_unmodified()
+            let next_file_path: str = next.file_path_val.clone()
+            let next_file_gen: u64 = next.file_gen
+            let next_doc_gen: u64 = next.doc_gen
+            let next_authored: u64 = next.authored_rev_val
+            let next_snap: u64 = next.snap_rev
+            let next_view_layer: str = next.active_view_layer.clone()
+            let next_cycles_active: str = next.cycles_device_active.clone()
+            let next_cycles_avail: Vec<str> = next.cycles_devices_available.clone()
+            rep.engine.doc = next.doc
+            rep.engine.file_path_val = if next_file_path.len() > 0u64 { next_file_path } else { home.clone() }
+            rep.engine.file_gen = next_file_gen
+            rep.engine.doc_gen = next_doc_gen
+            rep.engine.authored_rev_val = next_authored
+            rep.engine.snap_rev = next_snap
+            rep.engine.active_view_layer = next_view_layer
+            rep.engine.eval_dirty = true
+            rep.engine.cached_save_rev = 0u64
+            rep.engine.cached_save_bytes = Vec.new<u8>()
+            rep.engine.cached_snap = .None
+            if next_cycles_active.len() > 0u64 && (rep.engine.cycles_device_active.len() == 0u64 || rep.engine.cycles_device_active == "CPU") {
+                rep.engine.cycles_device_active = next_cycles_active
+            }
+            if next_cycles_avail.len() > 0u64 && rep.engine.cycles_devices_available.len() == 0u64 {
+                rep.engine.cycles_devices_available = next_cycles_avail
+            }
+            if rep.engine.doc.raw_blend is .Some(_) {
+                if next_raw_unmod {
+                    rep.engine.doc.extra_props.insert(ba_commands.dom.RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(rep.engine.authored_rev_val))
+                } else {
+                    rep.engine.doc.extra_props.insert(ba_commands.dom.RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
+                }
+            }
+            rep.state.blood_scene = .None
+            match rep.engine.active_scene() {
+                .Ok(scene_h) => {
+                    match rep.engine.idprop_get_bytes(scene_h, ba_commands.state.SIM_SOURCES_PROP) {
+                        .Ok(prop_bytes) => {
+                            match ba_commands.state.EngineOverlay.decode_basimsrc(prop_bytes.view_of()) {
+                                .Ok(overlay) => {
+                                    rep.state.blood_scene = .Some(ba_commands.state.BloodSceneState {
+                                        overlay: overlay,
+                                        last_hash: "",
+                                    })
+                                },
+                                .Err(_) => {}
+                            }
+                        },
+                        .Err(_) => {}
+                    }
+                },
+                .Err(_) => {}
             }
             let actual_routing = rw_engine_routing(rep.engine)
             rw_verify_routing(routing, actual_routing)?

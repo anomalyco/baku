@@ -500,20 +500,47 @@ priv fn decompose_quat_ts(m: ba_commands.math.Mat4) -> Option<([f32; 3], [f32; 4
     .Some((location, qw, scale))
 }
 
+priv fn bone_roll_basis(dir: ba_commands.math.Vec3) -> ba_commands.math.Mat3 {
+    let len = ba_commands.math.Vec3.len(dir)
+    if !std.f64.is_finite(len) || len <= 1.0e-12f64 {
+        return ba_commands.math.Mat3.identity()
+    }
+    let x = dir.x / len
+    let y = dir.y / len
+    let z = dir.z / len
+    let safe_threshold: f64 = 6.1e-3f64
+    let critical_threshold: f64 = 2.5e-4f64
+    let threshold_squared: f64 = critical_threshold * critical_threshold
+    let theta = 1.0f64 + y
+    let theta_alt = x * x + z * z
+    if theta > safe_threshold || theta_alt > threshold_squared {
+        let th: f64 = if theta <= safe_threshold {
+            theta_alt * 0.5f64 + theta_alt * theta_alt * 0.125f64
+        } else {
+            theta
+        }
+        return ba_commands.math.Mat3.from_cols(
+            ba_commands.math.Vec3.new(1.0f64 - (x * x) / th, -x, (-x * z) / th),
+            ba_commands.math.Vec3.new(x, y, z),
+            ba_commands.math.Vec3.new((-x * z) / th, -z, 1.0f64 - (z * z) / th),
+        )
+    }
+    ba_commands.math.Mat3.from_cols(
+        ba_commands.math.Vec3.new(-1.0f64, 0.0f64, 0.0f64),
+        ba_commands.math.Vec3.new(0.0f64, -1.0f64, 0.0f64),
+        ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64),
+    )
+}
+
 priv fn bone_rest_matrix(head: [f32; 3], tail: [f32; 3]) -> ba_commands.math.Mat4 {
     let h = ba_commands.math.Vec3.from_f32(head)
     let t = ba_commands.math.Vec3.from_f32(tail)
     let dir = ba_commands.math.Vec3.sub(t, h)
-    let y = ba_commands.math.Vec3.norm_or(dir, ba_commands.math.Vec3.new(0.0f64, 1.0f64, 0.0f64))
-    let x = ba_commands.math.Vec3.cross(ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64), y)
-    if ba_commands.math.Vec3.len(x) < 1e-6f64 {
-        x = ba_commands.math.Vec3.cross(ba_commands.math.Vec3.new(1.0f64, 0.0f64, 0.0f64), y)
-    }
-    let xn = ba_commands.math.Vec3.norm_or(x, ba_commands.math.Vec3.new(1.0f64, 0.0f64, 0.0f64))
-    let z = ba_commands.math.Vec3.norm_or(ba_commands.math.Vec3.cross(xn, y), ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64))
-    let c0 = ba_commands.math.Vec4.new(xn.x, xn.y, xn.z, 0.0f64)
-    let c1 = ba_commands.math.Vec4.new(y.x, y.y, y.z, 0.0f64)
-    let c2 = ba_commands.math.Vec4.new(z.x, z.y, z.z, 0.0f64)
+    let rot = bone_roll_basis(dir)
+    let c = ba_commands.math.Mat3.to_cols(rot)
+    let c0 = ba_commands.math.Vec4.new(c[0u64], c[1u64], c[2u64], 0.0f64)
+    let c1 = ba_commands.math.Vec4.new(c[3u64], c[4u64], c[5u64], 0.0f64)
+    let c2 = ba_commands.math.Vec4.new(c[6u64], c[7u64], c[8u64], 0.0f64)
     let c3 = ba_commands.math.Vec4.new(h.x, h.y, h.z, 1.0f64)
     ba_commands.math.Mat4.from_cols(c0, c1, c2, c3)
 }
@@ -1241,11 +1268,47 @@ priv fn collect_object_mesh(mut model: ba_commands.assets.model.Model, e: ba_com
         }
         ci = ci + 1u64
     }
-    let uvi: u64 = 1u64
+    let primary_uv: Option<u64> = .None
+    let uvi_pick: u64 = 0u64
+    while uvi_pick < md.uv_layers.len() {
+        if md.uv_layers[uvi_pick].active_render {
+            primary_uv = .Some(uvi_pick)
+            break
+        }
+        uvi_pick = uvi_pick + 1u64
+    }
+    if primary_uv is .None {
+        let uvi_act: u64 = 0u64
+        while uvi_act < md.uv_layers.len() {
+            if md.uv_layers[uvi_act].active {
+                primary_uv = .Some(uvi_act)
+                break
+            }
+            uvi_act = uvi_act + 1u64
+        }
+    }
+    if primary_uv is .None && md.uv_layers.len() > 0u64 {
+        primary_uv = .Some(0u64)
+    }
+    match primary_uv {
+        .Some(pidx) => {
+            if pidx < md.uv_layers.len() && md.uv_layers[pidx].uvs.len() == corner_count {
+                mesh.uvs = md.uv_layers[pidx].uvs.clone()
+            }
+        }
+        .None => {}
+    }
+    let uvi: u64 = 0u64
     while uvi < md.uv_layers.len() {
-        let uvl = md.uv_layers[uvi]
-        if uvl.uvs.len() == corner_count {
-            mesh.extra_uvs.push((uvl.name.clone(), uvl.uvs.clone()))
+        let is_primary = match primary_uv {
+            .Some(pidx) => pidx == uvi,
+            .None => false,
+        }
+        if !is_primary {
+            let uvl = md.uv_layers[uvi]
+            if uvl.uvs.len() == corner_count {
+                mesh.extra_uvs.push((uvl.name.clone(), uvl.uvs.clone()))
+            }
         }
         uvi = uvi + 1u64
     }

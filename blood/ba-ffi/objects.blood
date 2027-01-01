@@ -751,7 +751,7 @@ priv fn objects_add_shape_key_inner(
         mesh2.shape_keys.push(ShapeKey {
             name: "Basis".clone(),
             positions: mesh2.positions.clone(),
-            weight: 0.0f32,
+            weight: 1.0f32,
             keys: Vec.new<(u32, f32)>(),
         })
     }

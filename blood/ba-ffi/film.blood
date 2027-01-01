@@ -4,8 +4,6 @@
 namespace ba_ffi
 
 priv const film_PI: f32 = 3.141592653589793f32
-priv const film_MIN_BLACKBODY_K: f32 = 1000.0f32
-priv const film_MAX_BLACKBODY_K: f32 = 40000.0f32
 
 priv fn film_finite3(v: [f32; 3]) -> bool {
     std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
@@ -436,15 +434,7 @@ priv fn film_aim(eye: [f32; 3], target: [f32; 3]) -> Transform fails { FfiError 
 
 priv fn film_blackbody_color(kelvin: f32) -> [f32; 3] {
     if !std.f32.is_finite(kelvin) { return [1.0f32, 1.0f32, 1.0f32] }
-    let t = std.f32.clamp(kelvin, film_MIN_BLACKBODY_K, film_MAX_BLACKBODY_K) / 100.0f32
-    let red = if t <= 66.0f32 { 255.0f32 } else { 329.69873f32 * std.f32.pow(t - 60.0f32, -0.1332f32) }
-    let green = if t <= 66.0f32 { 99.4708f32 * std.f32.ln(t) - 161.1196f32 } else { 288.12216f32 * std.f32.pow(t - 60.0f32, -0.0755f32) }
-    let blue = if t >= 66.0f32 { 255.0f32 } else if t <= 19.0f32 { 0.0f32 } else { 138.51773f32 * std.f32.ln(t - 10.0f32) - 305.0448f32 }
-    [
-        std.f32.clamp(red / 255.0f32, 0.0f32, 1.0f32),
-        std.f32.clamp(green / 255.0f32, 0.0f32, 1.0f32),
-        std.f32.clamp(blue / 255.0f32, 0.0f32, 1.0f32),
-    ]
+    ba_core.blend_bridge.spectral.blackbody_rgb(kelvin)
 }
 
 priv fn film_interval_check(duration: f32, open: f32, close: f32) fails { FfiError } {
@@ -512,7 +502,7 @@ priv fn film_light_from_raw(id: u32, name: str, pose: Transform, l: BaLight) -> 
         spot_size: l.angle,
         spot_blend: l.blend,
         spread: l.angle,
-        angle: l.angle,
+        angle: if l.kind == BA_SUN { l.size } else { l.angle },
         shape: 0u32,
         shadow: true,
         ray_visibility: BA_RAY_ALL,
@@ -528,8 +518,14 @@ priv fn film_light_from_raw(id: u32, name: str, pose: Transform, l: BaLight) -> 
 }
 
 priv fn film_light_idx(st: SceneState, id: u32) -> u64 fails { FfiError } {
-    let .Some(li) = st.find_light_idx(id) else { fail err_invalid("light index") }
-    li
+    if !st.is_engine {
+        if id.to_u64() < st.lights.len() { return id.to_u64() }
+        if st.find_light_idx(id) is .Some(li) { return li }
+        fail err_invalid("light index")
+    }
+    if st.find_light_idx(id) is .Some(li) { return li }
+    if id.to_u64() < st.lights.len() { return id.to_u64() }
+    fail err_invalid("light index")
 }
 
 priv fn film_push_light(mut st: SceneState, raw: BaLight) -> u32 fails { FfiError } {
@@ -540,12 +536,13 @@ priv fn film_push_light(mut st: SceneState, raw: BaLight) -> u32 fails { FfiErro
     if n > std.u32.MAX.to_u64() { fail err_invalid("light count overflow") }
     let ordinal = n.to_u32()
     let id = st.alloc_id()?
-    let name = if ordinal == 0u32 { "Light" } else { "Light.$ordinal" }
+    let name = if ordinal == 0u32 { "Light".clone() } else { format_suffix_3("Light", ordinal) }
+    let obj_name = name.clone()
     let data = film_light_from_raw(id, name, pose, l)
     st.lights.push(move data)
     if st.is_engine {
         let oid = st.alloc_obj_id()?
-        let obj = SceneObject.new(oid, name, BA_OBJ_LIGHT, .Some(id))
+        let obj = SceneObject.new(oid, obj_name, BA_OBJ_LIGHT, .Some(id))
         obj.transform = Transform {
             location: pose.location,
             rotation: pose.rotation,
@@ -554,7 +551,7 @@ priv fn film_push_light(mut st: SceneState, raw: BaLight) -> u32 fails { FfiErro
         st.objects.push(move obj)
     }
     st.edited = true
-    id
+    if st.is_engine { id } else { ordinal }
 }
 
 priv fn film_apply_light_fields(mut st: SceneState, li: u64, pose: Transform, l: BaLight) {
@@ -569,7 +566,7 @@ priv fn film_apply_light_fields(mut st: SceneState, li: u64, pose: Transform, l:
     st.lights[li].spot_size = l.angle
     st.lights[li].spot_blend = l.blend
     st.lights[li].spread = l.angle
-    st.lights[li].angle = l.angle
+    st.lights[li].angle = if l.kind == BA_SUN { l.size } else { l.angle }
     st.lights[li].temperature = if l.kelvin > 0.0f32 { .Some(l.kelvin) } else { .None }
 }
 
@@ -1166,7 +1163,6 @@ pub fn eval_scene_snapshot_at(st: SceneState, frame: u32) -> SceneState fails { 
 
 priv struct film_geo {
     priv positions: Vec<[f32; 3]>,
-    priv normals: Vec<[f32; 3]>,
     priv corner_uvs: Vec<[f32; 2]>,
     priv indices: Vec<u32>,
     priv face_offsets: Vec<u32>,
@@ -1176,7 +1172,6 @@ priv struct film_geo {
 priv fn film_geo_new() -> film_geo {
     film_geo {
         positions: Vec.new<[f32; 3]>(),
-        normals: Vec.new<[f32; 3]>(),
         corner_uvs: Vec.new<[f32; 2]>(),
         indices: Vec.new<u32>(),
         face_offsets: Vec.new<u32>(),
@@ -1184,28 +1179,23 @@ priv fn film_geo_new() -> film_geo {
     }
 }
 
-priv fn film_geo_vertex(mut g: film_geo, p: [f32; 3], n: [f32; 3]) -> u32 {
+priv fn film_geo_vertex(mut g: film_geo, p: [f32; 3]) -> u32 {
     let idx = g.positions.len().to_u32()
     g.positions.push(p)
-    g.normals.push(n)
     idx
 }
 
-priv fn film_geo_tri_uv(
-    mut g: film_geo,
-    a: u32,
-    b: u32,
-    c: u32,
-    ua: [f32; 2],
-    ub: [f32; 2],
-    uc: [f32; 2],
-) {
+priv fn film_geo_tri(mut g: film_geo, a: u32, b: u32, c: u32) {
+    if g.face_offsets.is_empty() {
+        g.face_offsets.push(0u32)
+    }
+    g.corner_verts.push(a)
+    g.corner_verts.push(b)
+    g.corner_verts.push(c)
+    g.face_offsets.push(g.corner_verts.len().to_u32())
     g.indices.push(a)
     g.indices.push(b)
     g.indices.push(c)
-    g.corner_uvs.push(ua)
-    g.corner_uvs.push(ub)
-    g.corner_uvs.push(uc)
 }
 
 priv fn film_geo_quad_poly(
@@ -1244,25 +1234,26 @@ priv fn film_geo_box(a: f32, b: f32, c: f32) -> film_geo {
     let hx = a * 0.5f32
     let hy = b * 0.5f32
     let hz = c * 0.5f32
-    let inv = 1.0f32 / std.f32.sqrt(3.0f32)
-    let v0 = film_geo_vertex(mut g, [-hx, -hy, -hz], [-inv, -inv, -inv])
-    let v1 = film_geo_vertex(mut g, [hx, -hy, -hz], [inv, -inv, -inv])
-    let v2 = film_geo_vertex(mut g, [hx, hy, -hz], [inv, inv, -inv])
-    let v3 = film_geo_vertex(mut g, [-hx, hy, -hz], [-inv, inv, -inv])
-    let v4 = film_geo_vertex(mut g, [-hx, -hy, hz], [-inv, -inv, inv])
-    let v5 = film_geo_vertex(mut g, [hx, -hy, hz], [inv, -inv, inv])
-    let v6 = film_geo_vertex(mut g, [hx, hy, hz], [inv, inv, inv])
-    let v7 = film_geo_vertex(mut g, [-hx, hy, hz], [-inv, inv, inv])
-    let u0: [f32; 2] = [0.0f32, 0.0f32]
-    let u1: [f32; 2] = [1.0f32, 0.0f32]
-    let u2: [f32; 2] = [1.0f32, 1.0f32]
-    let u3: [f32; 2] = [0.0f32, 1.0f32]
-    film_geo_quad_poly(mut g, v1, v2, v6, v5, u0, u1, u2, u3)
-    film_geo_quad_poly(mut g, v4, v7, v3, v0, u0, u1, u2, u3)
-    film_geo_quad_poly(mut g, v2, v3, v7, v6, u0, u1, u2, u3)
-    film_geo_quad_poly(mut g, v0, v1, v5, v4, u0, u1, u2, u3)
-    film_geo_quad_poly(mut g, v4, v5, v6, v7, u0, u1, u2, u3)
-    film_geo_quad_poly(mut g, v3, v2, v1, v0, u0, u1, u2, u3)
+    let v0 = film_geo_vertex(mut g, [-hx, -hy, -hz])
+    let v1 = film_geo_vertex(mut g, [hx, -hy, -hz])
+    let v2 = film_geo_vertex(mut g, [hx, hy, -hz])
+    let v3 = film_geo_vertex(mut g, [-hx, hy, -hz])
+    let v4 = film_geo_vertex(mut g, [-hx, -hy, hz])
+    let v5 = film_geo_vertex(mut g, [hx, -hy, hz])
+    let v6 = film_geo_vertex(mut g, [hx, hy, hz])
+    let v7 = film_geo_vertex(mut g, [-hx, hy, hz])
+    film_geo_tri(mut g, v1, v2, v6)
+    film_geo_tri(mut g, v1, v6, v5)
+    film_geo_tri(mut g, v4, v7, v3)
+    film_geo_tri(mut g, v4, v3, v0)
+    film_geo_tri(mut g, v2, v3, v7)
+    film_geo_tri(mut g, v2, v7, v6)
+    film_geo_tri(mut g, v0, v1, v5)
+    film_geo_tri(mut g, v0, v5, v4)
+    film_geo_tri(mut g, v4, v5, v6)
+    film_geo_tri(mut g, v4, v6, v7)
+    film_geo_tri(mut g, v3, v2, v1)
+    film_geo_tri(mut g, v3, v1, v0)
     g
 }
 
@@ -1270,11 +1261,10 @@ priv fn film_geo_plane(a: f32, b: f32) -> film_geo {
     let g = film_geo_new()
     let hx = a * 0.5f32
     let hy = b * 0.5f32
-    let n: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
-    let v0 = film_geo_vertex(mut g, [-hx, -hy, 0.0f32], n)
-    let v1 = film_geo_vertex(mut g, [hx, -hy, 0.0f32], n)
-    let v2 = film_geo_vertex(mut g, [hx, hy, 0.0f32], n)
-    let v3 = film_geo_vertex(mut g, [-hx, hy, 0.0f32], n)
+    let v0 = film_geo_vertex(mut g, [-hx, -hy, 0.0f32])
+    let v1 = film_geo_vertex(mut g, [hx, -hy, 0.0f32])
+    let v2 = film_geo_vertex(mut g, [hx, hy, 0.0f32])
+    let v3 = film_geo_vertex(mut g, [-hx, hy, 0.0f32])
     film_geo_quad_poly(
         mut g,
         v0,
@@ -1291,77 +1281,75 @@ priv fn film_geo_plane(a: f32, b: f32) -> film_geo {
 
 priv fn film_geo_sphere(r: f32, segments: u32) -> film_geo {
     let g = film_geo_new()
-    let segs = segments
-    let rings = if segments / 2u32 < 2u32 { 2u32 } else { segments / 2u32 }
-    let north = film_geo_vertex(mut g, [0.0f32, 0.0f32, r], [0.0f32, 0.0f32, 1.0f32])
-    let south = film_geo_vertex(mut g, [0.0f32, 0.0f32, -r], [0.0f32, 0.0f32, -1.0f32])
-    let ring_start = 2u32
-    let i: u32 = 1u32
-    while i < rings {
-        let theta = film_PI * i.to_f32() / rings.to_f32()
-        let sc = std.f32.sin_cos(theta)
-        let sin_t = sc.0
-        let cos_t = sc.1
-        let j: u32 = 0u32
-        while j < segs {
-            let phi = 2.0f32 * film_PI * j.to_f32() / segs.to_f32()
-            let sp = std.f32.sin_cos(phi)
-            let nx = sin_t * sp.1
-            let ny = sin_t * sp.0
-            let nz = cos_t
-            let _ = film_geo_vertex(mut g, [r * nx, r * ny, r * nz], [nx, ny, nz])
-            j += 1u32
+    let k = segments / 4u32 + if segments % 4u32 == 0u32 { 0u32 } else { 1u32 }
+    let kk = k.to_i32()
+    let verts: Map<(i32, i32, i32), u32> = Map.new<(i32, i32, i32), u32>()
+    let oct: u32 = 0u32
+    while oct < 8u32 {
+        let sx = if (oct & 1u32) == 0u32 { 1i32 } else { -1i32 }
+        let sy = if (oct & 2u32) == 0u32 { 1i32 } else { -1i32 }
+        let sz = if (oct & 4u32) == 0u32 { 1i32 } else { -1i32 }
+        let i: i32 = 0i32
+        while i <= kk {
+            let jmax = kk - i
+            let j: i32 = 0i32
+            while j <= jmax {
+                let l = kk - i - j
+                let key = (sx * i, sy * j, sz * l)
+                if !verts.contains(key) {
+                    let fx = key.0.to_f32()
+                    let fy = key.1.to_f32()
+                    let fz = key.2.to_f32()
+                    let inv = r / std.f32.sqrt(fx * fx + fy * fy + fz * fz)
+                    let idx = film_geo_vertex(mut g, [fx * inv, fy * inv, fz * inv])
+                    verts.insert(key, idx)
+                }
+                j += 1i32
+            }
+            i += 1i32
         }
-        i += 1u32
+        oct += 1u32
     }
-    let v_ring1 = 1.0f32 - 1.0f32 / rings.to_f32()
-    let j1: u32 = 0u32
-    while j1 < segs {
-        let jn = j1 + 1u32
-        let jm = if jn == segs { 0u32 } else { jn }
-        let r0 = ring_start + j1
-        let r1 = ring_start + jm
-        let u0 = j1.to_f32() / segs.to_f32()
-        let u1 = jn.to_f32() / segs.to_f32()
-        let north_uv: [f32; 2] = [(j1.to_f32() + 0.5f32) / segs.to_f32(), 1.0f32]
-        film_geo_tri_uv(mut g, north, r0, r1, north_uv, [u0, v_ring1], [u1, v_ring1])
-        j1 += 1u32
-    }
-    let ii: u32 = 1u32
-    while ii + 1u32 < rings {
-        let upper = ring_start + (ii - 1u32) * segs
-        let lower = ring_start + ii * segs
-        let v_up = 1.0f32 - ii.to_f32() / rings.to_f32()
-        let v_lo = 1.0f32 - (ii + 1u32).to_f32() / rings.to_f32()
-        let j: u32 = 0u32
-        while j < segs {
-            let jn = j + 1u32
-            let jm = if jn == segs { 0u32 } else { jn }
-            let uj = j.to_f32() / segs.to_f32()
-            let ujn = jn.to_f32() / segs.to_f32()
-            let up_j = upper + j
-            let up_jn = upper + jm
-            let lo_j = lower + j
-            let lo_jn = lower + jm
-            film_geo_tri_uv(mut g, up_j, lo_j, lo_jn, [uj, v_up], [uj, v_lo], [ujn, v_lo])
-            film_geo_tri_uv(mut g, up_j, lo_jn, up_jn, [uj, v_up], [ujn, v_lo], [ujn, v_up])
-            j += 1u32
+    oct = 0u32
+    while oct < 8u32 {
+        let sx = if (oct & 1u32) == 0u32 { 1i32 } else { -1i32 }
+        let sy = if (oct & 2u32) == 0u32 { 1i32 } else { -1i32 }
+        let sz = if (oct & 4u32) == 0u32 { 1i32 } else { -1i32 }
+        let flip = (sx * sy * sz) < 0i32
+        let i: i32 = 0i32
+        while i < kk {
+            let jmax = kk - i
+            let j: i32 = 0i32
+            while j < jmax {
+                let l = kk - i - j
+                let k00 = (sx * i, sy * j, sz * l)
+                let k10 = (sx * (i + 1i32), sy * j, sz * (l - 1i32))
+                let k01 = (sx * i, sy * (j + 1i32), sz * (l - 1i32))
+                let a = match verts.lookup(k00) { .Some(v) => v, .None => 0u32 }
+                let b = match verts.lookup(k10) { .Some(v) => v, .None => 0u32 }
+                let c = match verts.lookup(k01) { .Some(v) => v, .None => 0u32 }
+                if l == 1i32 {
+                    if flip {
+                        film_geo_tri(mut g, a, c, b)
+                    } else {
+                        film_geo_tri(mut g, a, b, c)
+                    }
+                } else {
+                    let k11 = (sx * (i + 1i32), sy * (j + 1i32), sz * (l - 2i32))
+                    let d = match verts.lookup(k11) { .Some(v) => v, .None => 0u32 }
+                    if flip {
+                        film_geo_tri(mut g, a, d, b)
+                        film_geo_tri(mut g, a, c, d)
+                    } else {
+                        film_geo_tri(mut g, a, b, d)
+                        film_geo_tri(mut g, a, d, c)
+                    }
+                }
+                j += 1i32
+            }
+            i += 1i32
         }
-        ii += 1u32
-    }
-    let last = ring_start + (rings - 2u32) * segs
-    let v_last = 1.0f32 - (rings - 1u32).to_f32() / rings.to_f32()
-    let j2: u32 = 0u32
-    while j2 < segs {
-        let jn = j2 + 1u32
-        let jm = if jn == segs { 0u32 } else { jn }
-        let r0 = last + j2
-        let r1 = last + jm
-        let u0 = j2.to_f32() / segs.to_f32()
-        let u1 = jn.to_f32() / segs.to_f32()
-        let south_uv: [f32; 2] = [(j2.to_f32() + 0.5f32) / segs.to_f32(), 0.0f32]
-        film_geo_tri_uv(mut g, r0, south, r1, [u0, v_last], south_uv, [u1, v_last])
-        j2 += 1u32
+        oct += 1u32
     }
     g
 }
@@ -1375,9 +1363,7 @@ priv fn film_geo_cylinder(r: f32, h: f32, segments: u32) -> film_geo {
     while j < segs {
         let ang = 2.0f32 * film_PI * j.to_f32() / segs.to_f32()
         let sc = std.f32.sin_cos(ang)
-        let c = sc.1
-        let s = sc.0
-        let _ = film_geo_vertex(mut g, [r * c, r * s, hz], [c, s, 0.0f32])
+        let _ = film_geo_vertex(mut g, [r * sc.1, r * sc.0, hz])
         j += 1u32
     }
     let bot_start = top_start + segs
@@ -1385,42 +1371,25 @@ priv fn film_geo_cylinder(r: f32, h: f32, segments: u32) -> film_geo {
     while jb < segs {
         let ang = 2.0f32 * film_PI * jb.to_f32() / segs.to_f32()
         let sc = std.f32.sin_cos(ang)
-        let c = sc.1
-        let s = sc.0
-        let _ = film_geo_vertex(mut g, [r * c, r * s, -hz], [c, s, 0.0f32])
+        let _ = film_geo_vertex(mut g, [r * sc.1, r * sc.0, -hz])
         jb += 1u32
     }
     let j2: u32 = 0u32
     while j2 < segs {
         let jn = j2 + 1u32
         let jm = if jn == segs { 0u32 } else { jn }
-        let u0 = j2.to_f32() / segs.to_f32()
-        let u1 = jn.to_f32() / segs.to_f32()
         let t0 = top_start + j2
         let t1 = top_start + jm
         let b0 = bot_start + j2
         let b1 = bot_start + jm
-        film_geo_tri_uv(mut g, b0, b1, t1, [u0, 0.0f32], [u1, 0.0f32], [u1, 1.0f32])
-        film_geo_tri_uv(mut g, b0, t1, t0, [u0, 0.0f32], [u1, 1.0f32], [u0, 1.0f32])
+        film_geo_tri(mut g, b0, b1, t1)
+        film_geo_tri(mut g, b0, t1, t0)
         j2 += 1u32
     }
     let k: u32 = 1u32
     while k + 1u32 < segs {
-        let a0 = 2.0f32 * film_PI * k.to_f32() / segs.to_f32()
-        let a1 = 2.0f32 * film_PI * (k + 1u32).to_f32() / segs.to_f32()
-        let s0 = std.f32.sin_cos(a0)
-        let s1 = std.f32.sin_cos(a1)
-        let p0: [f32; 2] = [0.5f32 + 0.5f32 * s0.1, 0.5f32 + 0.5f32 * s0.0]
-        let p1: [f32; 2] = [0.5f32 + 0.5f32 * s1.1, 0.5f32 + 0.5f32 * s1.0]
-        let pfirst: [f32; 2] = [1.0f32, 0.5f32]
-        let tfirst = top_start
-        let bfirst = bot_start
-        let tk = top_start + k
-        let tk1 = top_start + k + 1u32
-        let bk = bot_start + k
-        let bk1 = bot_start + k + 1u32
-        film_geo_tri_uv(mut g, tfirst, tk, tk1, pfirst, p0, p1)
-        film_geo_tri_uv(mut g, bfirst, bk1, bk, pfirst, p1, p0)
+        film_geo_tri(mut g, top_start, top_start + k, top_start + k + 1u32)
+        film_geo_tri(mut g, bot_start, bot_start + k + 1u32, bot_start + k)
         k += 1u32
     }
     g
@@ -1430,43 +1399,25 @@ priv fn film_geo_cone(r: f32, h: f32, segments: u32) -> film_geo {
     let g = film_geo_new()
     let hz = h * 0.5f32
     let segs = segments
-    let apex = film_geo_vertex(mut g, [0.0f32, 0.0f32, hz], [0.0f32, 0.0f32, 1.0f32])
+    let apex = film_geo_vertex(mut g, [0.0f32, 0.0f32, hz])
     let ring_start = 1u32
     let j: u32 = 0u32
     while j < segs {
         let ang = 2.0f32 * film_PI * j.to_f32() / segs.to_f32()
         let sc = std.f32.sin_cos(ang)
-        let c = sc.1
-        let s = sc.0
-        let n = Vec3.new(c * h, s * h, r).normalize_or(Vec3.unit_z())
-        let _ = film_geo_vertex(mut g, [r * c, r * s, -hz], [n.x, n.y, n.z])
+        let _ = film_geo_vertex(mut g, [r * sc.1, r * sc.0, -hz])
         j += 1u32
     }
     let j2: u32 = 0u32
     while j2 < segs {
         let jn = j2 + 1u32
         let jm = if jn == segs { 0u32 } else { jn }
-        let u0 = j2.to_f32() / segs.to_f32()
-        let u1 = jn.to_f32() / segs.to_f32()
-        let um = (j2.to_f32() + 0.5f32) / segs.to_f32()
-        let b0 = ring_start + j2
-        let b1 = ring_start + jm
-        film_geo_tri_uv(mut g, b0, b1, apex, [u0, 0.0f32], [u1, 0.0f32], [um, 1.0f32])
+        film_geo_tri(mut g, ring_start + j2, ring_start + jm, apex)
         j2 += 1u32
     }
     let k: u32 = 1u32
     while k + 1u32 < segs {
-        let a0 = 2.0f32 * film_PI * k.to_f32() / segs.to_f32()
-        let a1 = 2.0f32 * film_PI * (k + 1u32).to_f32() / segs.to_f32()
-        let s0 = std.f32.sin_cos(a0)
-        let s1 = std.f32.sin_cos(a1)
-        let p0: [f32; 2] = [0.5f32 + 0.5f32 * s0.1, 0.5f32 + 0.5f32 * s0.0]
-        let p1: [f32; 2] = [0.5f32 + 0.5f32 * s1.1, 0.5f32 + 0.5f32 * s1.0]
-        let pfirst: [f32; 2] = [1.0f32, 0.5f32]
-        let bfirst = ring_start
-        let bk = ring_start + k
-        let bk1 = ring_start + k + 1u32
-        film_geo_tri_uv(mut g, bfirst, bk1, bk, pfirst, p1, p0)
+        film_geo_tri(mut g, ring_start, ring_start + k + 1u32, ring_start + k)
         k += 1u32
     }
     g
@@ -1484,54 +1435,34 @@ priv fn film_geo_tube(r_out: f32, h: f32, r_in: f32, segments: u32) -> film_geo 
     while j < segs {
         let ang = 2.0f32 * film_PI * j.to_f32() / segs.to_f32()
         let sc = std.f32.sin_cos(ang)
-        let c = sc.1
-        let s = sc.0
-        let _ = film_geo_vertex(mut g, [r_out * c, r_out * s, -hz], [c, s, 0.0f32])
+        let _ = film_geo_vertex(mut g, [r_out * sc.1, r_out * sc.0, -hz])
         j += 1u32
     }
     let jt: u32 = 0u32
     while jt < segs {
         let ang = 2.0f32 * film_PI * jt.to_f32() / segs.to_f32()
         let sc = std.f32.sin_cos(ang)
-        let c = sc.1
-        let s = sc.0
-        let _ = film_geo_vertex(mut g, [r_out * c, r_out * s, hz], [c, s, 0.0f32])
+        let _ = film_geo_vertex(mut g, [r_out * sc.1, r_out * sc.0, hz])
         jt += 1u32
     }
     let jib: u32 = 0u32
     while jib < segs {
         let ang = 2.0f32 * film_PI * jib.to_f32() / segs.to_f32()
         let sc = std.f32.sin_cos(ang)
-        let c = sc.1
-        let s = sc.0
-        let _ = film_geo_vertex(mut g, [r_in * c, r_in * s, -hz], [-c, -s, 0.0f32])
+        let _ = film_geo_vertex(mut g, [r_in * sc.1, r_in * sc.0, -hz])
         jib += 1u32
     }
     let jit: u32 = 0u32
     while jit < segs {
         let ang = 2.0f32 * film_PI * jit.to_f32() / segs.to_f32()
         let sc = std.f32.sin_cos(ang)
-        let c = sc.1
-        let s = sc.0
-        let _ = film_geo_vertex(mut g, [r_in * c, r_in * s, hz], [-c, -s, 0.0f32])
+        let _ = film_geo_vertex(mut g, [r_in * sc.1, r_in * sc.0, hz])
         jit += 1u32
     }
     let j2: u32 = 0u32
     while j2 < segs {
         let jn = j2 + 1u32
         let jm = if jn == segs { 0u32 } else { jn }
-        let a0 = 2.0f32 * film_PI * j2.to_f32() / segs.to_f32()
-        let a1 = 2.0f32 * film_PI * jn.to_f32() / segs.to_f32()
-        let s0 = std.f32.sin_cos(a0)
-        let s1 = std.f32.sin_cos(a1)
-        let c0 = s0.1
-        let sn0 = s0.0
-        let c1 = s1.1
-        let sn1 = s1.0
-        let u0 = j2.to_f32() / segs.to_f32()
-        let u1 = jn.to_f32() / segs.to_f32()
-        let p0: [f32; 2] = [0.5f32 + 0.5f32 * c0, 0.5f32 + 0.5f32 * sn0]
-        let p1: [f32; 2] = [0.5f32 + 0.5f32 * c1, 0.5f32 + 0.5f32 * sn1]
         let ob0 = ob_start + j2
         let ob1 = ob_start + jm
         let ot0 = ot_start + j2
@@ -1540,14 +1471,14 @@ priv fn film_geo_tube(r_out: f32, h: f32, r_in: f32, segments: u32) -> film_geo 
         let ib1 = ib_start + jm
         let it0 = it_start + j2
         let it1 = it_start + jm
-        film_geo_tri_uv(mut g, ob0, ob1, ot1, [u0, 0.0f32], [u1, 0.0f32], [u1, 1.0f32])
-        film_geo_tri_uv(mut g, ob0, ot1, ot0, [u0, 0.0f32], [u1, 1.0f32], [u0, 1.0f32])
-        film_geo_tri_uv(mut g, ib0, it1, ib1, [u0, 0.0f32], [u1, 1.0f32], [u1, 0.0f32])
-        film_geo_tri_uv(mut g, ib0, it0, it1, [u0, 0.0f32], [u0, 1.0f32], [u1, 1.0f32])
-        film_geo_tri_uv(mut g, ot0, ot1, it1, p0, p1, p1)
-        film_geo_tri_uv(mut g, ot0, it1, it0, p0, p1, p0)
-        film_geo_tri_uv(mut g, ob0, ib1, ob1, p0, p1, p1)
-        film_geo_tri_uv(mut g, ob0, ib0, ib1, p0, p0, p1)
+        film_geo_tri(mut g, ob0, ob1, ot1)
+        film_geo_tri(mut g, ob0, ot1, ot0)
+        film_geo_tri(mut g, ib0, it1, ib1)
+        film_geo_tri(mut g, ib0, it0, it1)
+        film_geo_tri(mut g, ot0, ot1, it1)
+        film_geo_tri(mut g, ot0, it1, it0)
+        film_geo_tri(mut g, ob0, ib1, ob1)
+        film_geo_tri(mut g, ob0, ib0, ib1)
         j2 += 1u32
     }
     g
@@ -1568,7 +1499,7 @@ priv fn film_primitive_geometry(kind: u32, a: f32, b: f32, c: f32, segments: u32
         fail err_invalid("invalid segment count or unrepresentable corner count")
     }
     let n = segments.to_u64()
-    let rings = if segments / 2u32 < 2u32 { 2u32 } else { segments / 2u32 }
+    let k = n / 4u64 + if n % 4u64 == 0u64 { 0u64 } else { 1u64 }
     let verts: u64 = 0u64
     let tris: u64 = 0u64
     match kind {
@@ -1577,18 +1508,17 @@ priv fn film_primitive_geometry(kind: u32, a: f32, b: f32, c: f32, segments: u32
             tris = 12u64
         },
         BA_SPHERE => {
-            let rm1 = rings.to_u64() - 1u64
-            let ring_verts = checked_mul_u64(rm1, n)?
-            verts = checked_add_u64(2u64, ring_verts)?
-            tris = checked_mul_u64(checked_mul_u64(2u64, n)?, rm1)?
+            let kk = checked_mul_u64(k, k)?
+            verts = checked_add_u64(checked_mul_u64(4u64, kk)?, 2u64)?
+            tris = checked_mul_u64(8u64, kk)?
         },
         BA_CYLINDER => {
-            verts = checked_add_u64(2u64, checked_mul_u64(2u64, n)?)?
-            tris = checked_mul_u64(4u64, n)?
+            verts = checked_mul_u64(2u64, n)?
+            tris = checked_mul_u64(4u64, n)? - 4u64
         },
         BA_CONE => {
-            verts = checked_add_u64(2u64, n)?
-            tris = checked_mul_u64(2u64, n)?
+            verts = checked_add_u64(n, 1u64)?
+            tris = checked_mul_u64(2u64, n)? - 2u64
         },
         BA_TUBE => {
             verts = checked_mul_u64(4u64, n)?
@@ -1625,12 +1555,12 @@ priv fn film_make_mesh(id: u32, name: str, move geo: film_geo) -> MeshData {
     let m = MeshData.new(id, name)
     m.positions = move geo.positions
     m.indices = move geo.indices
-    m.normals = move geo.normals
+    m.normals = Vec.new<[f32; 3]>()
     m.edges = Vec.new<[i32; 2]>()
     m.face_offsets = move geo.face_offsets
     m.corner_verts = move geo.corner_verts
     m.material_indices = Vec.filled<u32>(face_count, 0u32)
-    m.sharp_faces = Vec.filled<bool>(face_count, false)
+    m.sharp_faces = Vec.filled<bool>(face_count, true)
     m.sharp_edges = Vec.new<bool>()
     m.attrs = Vec.new<MeshAttr>()
     m.users = 1u32
@@ -2171,13 +2101,73 @@ priv fn film_unique_name(st: SceneState, base: str) -> str {
     base.clone()
 }
 
+priv fn film_engine_strip_numeric_suffix(base: str) -> str {
+    let n = base.len()
+    if n == 0u64 { return base.clone() }
+    let dot: Option<u64> = .None
+    for i in 0u64..n {
+        if base.byte(i) == 46u8 { dot = .Some(i) }
+    }
+    if dot is .Some(d) {
+        if d + 1u64 < n {
+            let all_digits = true
+            for j in (d + 1u64)..n {
+                let c = base.byte(j)
+                if c < 48u8 || c > 57u8 { all_digits = false }
+            }
+            if all_digits {
+                return base[0u64..d].clone()
+            }
+        }
+    }
+    base.clone()
+}
+
+priv fn film_engine_name_used(st: SceneState, name: str) -> bool {
+    for i in 0u64..st.objects.len() {
+        if st.objects[i].name == name { return true }
+    }
+    for i in 0u64..st.meshes.len() {
+        if st.meshes[i].name == name { return true }
+    }
+    false
+}
+
+priv fn film_engine_mesh_name(st: SceneState, name: str) -> str {
+    let lim = if name.len() > 255u64 { name.floor_char_boundary(255u64) } else { name.len() }
+    let base = name[0u64..lim].clone()
+    if !film_engine_name_used(st, base) {
+        return base
+    }
+    let stem = film_engine_strip_numeric_suffix(base)
+    let n: u32 = 1u32
+    while true {
+        let suffix = format_suffix_3("", n)
+        let suffix_len = suffix.len()
+        let avail_max = if 255u64 > suffix_len { 255u64 - suffix_len } else { 0u64 }
+        let avail = if avail_max < stem.len() { avail_max } else { stem.len() }
+        let cut = stem.floor_char_boundary(avail)
+        let head = stem[0u64..cut].clone()
+        let cand = "$head$suffix"
+        if !film_engine_name_used(st, cand) {
+            return cand
+        }
+        n += 1u32
+    }
+    base
+}
+
 priv fn film_scene_primitive_inner(mut st: SceneState, name: str, kind: u32, a: f32, b: f32, c: f32, segments: u32) -> u32 fails { FfiError } {
     if name == "Camera" || name == "Light" {
         fail err_invalid("invalid or duplicate mesh name")
     }
-    let final_name = name.clone()
-    if film_live_name_used(st, name) {
-        fail err_invalid("invalid or duplicate mesh name")
+    let final_name = if st.is_engine {
+        film_engine_mesh_name(st, name)
+    } else {
+        if film_live_name_used(st, name) {
+            fail err_invalid("invalid or duplicate mesh name")
+        }
+        name.clone()
     }
     let geo = film_primitive_geometry(kind, a, b, c, segments)?
     let oid = st.alloc_obj_id()?

@@ -90,53 +90,328 @@ pub fn EngineOverlay.restore(mut o: EngineOverlay, cp: EngineOverlay) {
     o.revision = cp.revision
 }
 
-pub fn EngineOverlay.encode_basimsrc(o: EngineOverlay) -> Vec<u8> {
-    let w = ba_commands.jv.BinWriter.new()
-    w.put_raw(BASIMSRC_MAGIC)
-    w.put_u8(1u8)
-    w.put_u64_le(o.revision)
-
-    w.put_u32_le(o.snow.len().to_u32())
-    let snow_n = o.snow.len()
-    for i in 0..snow_n {
-        let src = o.snow[i]
-        w.put_u32_le(src.index)
-        w.lp_str(src.name)
-        w.lp_str(src.cache_dir)
-        w.lp_str(src.object_name)
-        w.put_i32_le(src.frame_start)
-        w.put_i32_le(src.frame_end)
-        w.put_bool(src.auto_cache)
-        w.put_f32_3_le(src.bounds_min)
-        w.put_f32_3_le(src.bounds_max)
-        w.put_u32_le(src.frames.len().to_u32())
-        let frame_n = src.frames.len()
-        for j in 0..frame_n {
-            let frame_num = src.frames[j].0
-            let fb = src.frames[j].1
-            w.put_i32_le(frame_num)
-            w.lp_bytes(fb.view_of())
-        }
-    }
-
-    w.put_u32_le(o.liquids.len().to_u32())
-    let liquid_n = o.liquids.len()
-    for i in 0..liquid_n {
-        let src = o.liquids[i]
-        w.put_u32_le(src.index)
-        w.lp_str(src.name)
-        w.lp_str(src.cache_dir)
-        w.lp_str(src.object_name)
-        w.lp_str(src.preset)
-        w.put_i32_le(src.frame_start)
-        w.put_i32_le(src.frame_end)
-        w.put_bool(src.auto_cache)
-    }
-
-    return w.into_vec()
+// Real BASIMSRC v1 body shared with ba-ffi/sim_persist.blood: magic + u32
+// version + u32 snow/liquid counts and per-source fields.
+pub struct BasimsrcContactTarget {
+    pub collider_index: u32
+    pub object_name: str
+    pub vertex_offset: u32
+    pub vertex_count: u32
 }
 
-pub fn EngineOverlay.decode_basimsrc(b: [u8]) -> Result<EngineOverlay, str> {
+pub struct BasimsrcSnowSource {
+    pub index: u32
+    pub cache_dir: str
+    pub fps: f32
+    pub last_frame: u32
+    pub show_powder_mesh: bool
+    pub mist_density: f32
+    pub mist_cell: f32
+    pub snow_material: str
+    pub flake_material: str
+    pub powder_material: str
+    pub contact_targets: Vec<BasimsrcContactTarget>
+}
+
+pub struct BasimsrcLiquidSource {
+    pub index: u32
+    pub cache_dir: str
+    pub fps: f32
+    pub body_material: str
+    pub spray_material: str
+    pub pool_material: str
+}
+
+pub struct BasimsrcDoc {
+    pub snow: Vec<BasimsrcSnowSource>
+    pub liquids: Vec<BasimsrcLiquidSource>
+}
+
+pub fn BasimsrcDoc.new() -> BasimsrcDoc {
+    BasimsrcDoc {
+        snow: Vec.new<BasimsrcSnowSource>(),
+        liquids: Vec.new<BasimsrcLiquidSource>(),
+    }
+}
+
+priv fn basimsrc_valid_fps(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0f32
+}
+
+priv fn basimsrc_valid_mist(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0f32
+}
+
+pub fn BasimsrcDoc.decode_real(b: [u8]) -> Result<BasimsrcDoc, str> {
+    let c = ba_commands.jv.BinCursor.new()
+    c.expect_magic(b, BASIMSRC_MAGIC)?
+    let version = c.read_u32_le(b)?
+    if version != 1u32 {
+        return .Err("unsupported BASIMSRC version")
+    }
+    let snow_n = c.read_u32_le(b)?.to_u64()
+    if snow_n > c.remaining(b) / 40u64 {
+        return .Err("truncated BASIMSRC snow source table")
+    }
+    let snow = Vec.with_capacity<BasimsrcSnowSource>(snow_n)
+    for _i in 0..snow_n {
+        let index = c.read_u32_le(b)?
+        let cache_dir = c.lp_str(b)?
+        let fps = c.read_f32_le(b)?
+        if !basimsrc_valid_fps(fps) {
+            return .Err("invalid BASIMSRC snow fps")
+        }
+        let last_frame = c.read_u32_le(b)?
+        let flags = c.read_u32_le(b)?
+        if (flags & 4294967292u32) != 0u32 {
+            return .Err("unknown BASIMSRC snow flags")
+        }
+        let mist_density = c.read_f32_le(b)?
+        let mist_cell = c.read_f32_le(b)?
+        if !basimsrc_valid_mist(mist_density) || !basimsrc_valid_mist(mist_cell) {
+            return .Err("invalid BASIMSRC snow mist parameters")
+        }
+        let snow_material = c.lp_str(b)?
+        let flake_material = c.lp_str(b)?
+        let powder_material = c.lp_str(b)?
+        let contact_targets = Vec.new<BasimsrcContactTarget>()
+        if (flags & 2u32) != 0u32 {
+            let target_count = c.read_u32_le(b)?.to_u64()
+            if target_count > c.remaining(b) / 16u64 {
+                return .Err("truncated BASIMSRC snow contact target table")
+            }
+            for _j in 0..target_count {
+                let collider_index = c.read_u32_le(b)?
+                let object_name = c.lp_str(b)?
+                let vertex_offset = c.read_u32_le(b)?
+                let vertex_count = c.read_u32_le(b)?
+                contact_targets.push(BasimsrcContactTarget {
+                    collider_index: collider_index,
+                    object_name: object_name,
+                    vertex_offset: vertex_offset,
+                    vertex_count: vertex_count,
+                })
+            }
+        }
+        snow.push(BasimsrcSnowSource {
+            index: index,
+            cache_dir: cache_dir,
+            fps: fps,
+            last_frame: last_frame,
+            show_powder_mesh: (flags & 1u32) != 0u32,
+            mist_density: mist_density,
+            mist_cell: mist_cell,
+            snow_material: snow_material,
+            flake_material: flake_material,
+            powder_material: powder_material,
+            contact_targets: contact_targets,
+        })
+    }
+    let liquid_n = c.read_u32_le(b)?.to_u64()
+    if liquid_n > c.remaining(b) / 24u64 {
+        return .Err("truncated BASIMSRC liquid source table")
+    }
+    let liquids = Vec.with_capacity<BasimsrcLiquidSource>(liquid_n)
+    for _i in 0..liquid_n {
+        let index = c.read_u32_le(b)?
+        let cache_dir = c.lp_str(b)?
+        let fps = c.read_f32_le(b)?
+        if !basimsrc_valid_fps(fps) {
+            return .Err("invalid BASIMSRC liquid fps")
+        }
+        let body_material = c.lp_str(b)?
+        let spray_material = c.lp_str(b)?
+        let pool_material = c.lp_str(b)?
+        liquids.push(BasimsrcLiquidSource {
+            index: index,
+            cache_dir: cache_dir,
+            fps: fps,
+            body_material: body_material,
+            spray_material: spray_material,
+            pool_material: pool_material,
+        })
+    }
+    c.expect_end(b)?
+    return .Ok(BasimsrcDoc { snow: snow, liquids: liquids })
+}
+
+pub fn BasimsrcDoc.encode_real(p: BasimsrcDoc) -> Result<Vec<u8>, str> {
+    let w = ba_commands.jv.BinWriter.new()
+    w.put_raw(BASIMSRC_MAGIC)
+    w.put_u32_le(1u32)
+    if p.snow.len() > 4294967295u64 || p.liquids.len() > 4294967295u64 {
+        return .Err("BASIMSRC source count overflow")
+    }
+    w.put_u32_le(p.snow.len().to_u32())
+    for i in 0..p.snow.len() {
+        let s = p.snow[i]
+        if !basimsrc_valid_fps(s.fps) {
+            return .Err("invalid snow fps")
+        }
+        if !basimsrc_valid_mist(s.mist_density) || !basimsrc_valid_mist(s.mist_cell) {
+            return .Err("invalid snow mist parameters")
+        }
+        w.put_u32_le(s.index)
+        w.lp_str(s.cache_dir.clone())
+        w.put_f32_le(s.fps)
+        w.put_u32_le(s.last_frame)
+        let flags: u32 = 0u32
+        if s.show_powder_mesh { flags = flags | 1u32 }
+        if !s.contact_targets.is_empty() { flags = flags | 2u32 }
+        w.put_u32_le(flags)
+        w.put_f32_le(s.mist_density)
+        w.put_f32_le(s.mist_cell)
+        w.lp_str(s.snow_material.clone())
+        w.lp_str(s.flake_material.clone())
+        w.lp_str(s.powder_material.clone())
+        if !s.contact_targets.is_empty() {
+            w.put_u32_le(s.contact_targets.len().to_u32())
+            for j in 0..s.contact_targets.len() {
+                let t = s.contact_targets[j]
+                w.put_u32_le(t.collider_index)
+                w.lp_str(t.object_name.clone())
+                w.put_u32_le(t.vertex_offset)
+                w.put_u32_le(t.vertex_count)
+            }
+        }
+    }
+    w.put_u32_le(p.liquids.len().to_u32())
+    for i in 0..p.liquids.len() {
+        let l = p.liquids[i]
+        if !basimsrc_valid_fps(l.fps) {
+            return .Err("invalid liquid fps")
+        }
+        w.put_u32_le(l.index)
+        w.lp_str(l.cache_dir.clone())
+        w.put_f32_le(l.fps)
+        w.lp_str(l.body_material.clone())
+        w.lp_str(l.spray_material.clone())
+        w.lp_str(l.pool_material.clone())
+    }
+    .Ok(w.into_vec())
+}
+
+pub fn BasimsrcDoc.to_overlay(p: BasimsrcDoc, frame_start: i32, frame_end: i32) -> EngineOverlay {
+    let snow = Vec.with_capacity<OverlaySnowSource>(p.snow.len())
+    for i in 0..p.snow.len() {
+        let s = p.snow[i]
+        let nm: str = if i == 0u64 { "Snow".clone() } else { "Snow.${i}" }
+        snow.push(OverlaySnowSource {
+            index: s.index,
+            name: nm,
+            cache_dir: s.cache_dir.clone(),
+            object_name: "SnowGPU".clone(),
+            frame_start: frame_start,
+            frame_end: frame_end,
+            auto_cache: false,
+            bounds_min: [0.0f32, 0.0f32, 0.0f32],
+            bounds_max: [0.0f32, 0.0f32, 0.0f32],
+            frames: Vec.new<(i32, Vec<u8>)>(),
+        })
+    }
+    let liquids = Vec.with_capacity<OverlayLiquidSource>(p.liquids.len())
+    for i in 0..p.liquids.len() {
+        let l = p.liquids[i]
+        let nm: str = if i == 0u64 { "Liquid".clone() } else { "Liquid.${i}" }
+        liquids.push(OverlayLiquidSource {
+            index: l.index,
+            name: nm,
+            cache_dir: l.cache_dir.clone(),
+            object_name: "FluidGPU".clone(),
+            preset: "water".clone(),
+            frame_start: frame_start,
+            frame_end: frame_end,
+            auto_cache: false,
+        })
+    }
+    EngineOverlay { snow: snow, liquids: liquids, revision: 0u64 }
+}
+
+pub fn BasimsrcDoc.from_overlay(o: EngineOverlay, prev: Option<BasimsrcDoc>) -> BasimsrcDoc {
+    let out = BasimsrcDoc.new()
+    for i in 0..o.snow.len() {
+        let s = o.snow[i]
+        let old_opt = match prev {
+            .Some(p) => {
+                let found: Option<BasimsrcSnowSource> = .None
+                for j in 0..p.snow.len() {
+                    if p.snow[j].index == s.index {
+                        found = .Some(p.snow[j].clone())
+                        break
+                    }
+                }
+                found
+            }
+            .None => Option<BasimsrcSnowSource>.None,
+        }
+        match old_opt {
+            .Some(old) => {
+                let keep = old
+                keep.cache_dir = s.cache_dir.clone()
+                out.snow.push(keep)
+            }
+            .None => {
+                out.snow.push(BasimsrcSnowSource {
+                    index: s.index,
+                    cache_dir: s.cache_dir.clone(),
+                    fps: 24.0f32,
+                    last_frame: if s.frame_end > 0i32 { s.frame_end.to_u32() } else { 0u32 },
+                    show_powder_mesh: false,
+                    mist_density: 0.0f32,
+                    mist_cell: 0.0f32,
+                    snow_material: "".clone(),
+                    flake_material: "".clone(),
+                    powder_material: "".clone(),
+                    contact_targets: Vec.new<BasimsrcContactTarget>(),
+                })
+            }
+        }
+    }
+    for i in 0..o.liquids.len() {
+        let l = o.liquids[i]
+        let old_opt = match prev {
+            .Some(p) => {
+                let found: Option<BasimsrcLiquidSource> = .None
+                for j in 0..p.liquids.len() {
+                    if p.liquids[j].index == l.index {
+                        found = .Some(p.liquids[j].clone())
+                        break
+                    }
+                }
+                found
+            }
+            .None => Option<BasimsrcLiquidSource>.None,
+        }
+        match old_opt {
+            .Some(old) => {
+                let keep = old
+                keep.cache_dir = l.cache_dir.clone()
+                out.liquids.push(keep)
+            }
+            .None => {
+                out.liquids.push(BasimsrcLiquidSource {
+                    index: l.index,
+                    cache_dir: l.cache_dir.clone(),
+                    fps: 24.0f32,
+                    body_material: "".clone(),
+                    spray_material: "".clone(),
+                    pool_material: "".clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn EngineOverlay.encode_basimsrc(o: EngineOverlay) -> Vec<u8> {
+    let doc = BasimsrcDoc.from_overlay(o, Option.None)
+    match BasimsrcDoc.encode_real(doc) {
+        .Ok(b) => b,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn decode_basimsrc_legacy(b: [u8]) -> Result<EngineOverlay, str> {
     let c = ba_commands.jv.BinCursor.new()
     c.expect_magic(b, BASIMSRC_MAGIC)?
     let ver = c.read_u8(b)?
@@ -203,6 +478,18 @@ pub fn EngineOverlay.decode_basimsrc(b: [u8]) -> Result<EngineOverlay, str> {
 
     c.expect_end(b)?
     return .Ok(EngineOverlay { snow: snow, liquids: liquids, revision: rev })
+}
+
+pub fn EngineOverlay.decode_basimsrc_scene(b: [u8], frame_start: i32, frame_end: i32) -> Result<EngineOverlay, str> {
+    match BasimsrcDoc.decode_real(b) {
+        .Ok(p) => return .Ok(BasimsrcDoc.to_overlay(p, frame_start, frame_end)),
+        .Err(_) => ()
+    }
+    decode_basimsrc_legacy(b)
+}
+
+pub fn EngineOverlay.decode_basimsrc(b: [u8]) -> Result<EngineOverlay, str> {
+    EngineOverlay.decode_basimsrc_scene(b, 0i32, 2147483647i32)
 }
 
 pub struct BloodSceneState {
@@ -375,6 +662,7 @@ pub struct SessionState {
     pub active_cloud_permit: Option<str> = .None
     pub active_cloud_skip_home: bool = false
     pub raw_basimsrc: Option<Vec<u8>> = .None
+    pub sim_cache_root_override: Option<str> = .None
 }
 
 pub fn session_dir(scratch: str, session_id: str) -> str needs { std.sys.Process } {
@@ -1311,7 +1599,7 @@ pub fn SessionState.clear_snapshots(mut s: SessionState) needs { std.sys.Fs } {
     s.forget_files()
 }
 
-pub fn SessionState.cached_scene_digest(mut s: SessionState, e: ba_commands.dom.NativeEngine) -> Result<ba_commands.blend_digest.SceneDigest, str> {
+pub fn SessionState.cached_scene_digest(mut s: SessionState, e: ba_commands.dom.NativeEngine) -> Result<ba_commands.blend_digest.SceneDigest, str> needs { ba_commands.svc.core.BlendSvc } {
     let stamp = DigestStamp.of(s, e)
     if s.digest_cache.scene is .Some(pair) {
         if pair.0 == stamp {

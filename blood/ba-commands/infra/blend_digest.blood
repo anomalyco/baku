@@ -3069,6 +3069,29 @@ priv fn bd_canon_bound_action(ba: ba_commands.dom.BoundAction, refs: std.BTreeMa
     return ba_commands.dom.BoundAction.new(h, ba.slot)
 }
 
+priv fn bd_is_standard_cycles_key(k: str) -> bool {
+    if k == "samples" { return true }
+    if k == "device" { return true }
+    if k == "use_denoising" { return true }
+    if k == "denoiser" { return true }
+    if k == "denoising_input_passes" { return true }
+    if k == "denoising_use_gpu" { return true }
+    if k == "use_adaptive_sampling" { return true }
+    if k == "adaptive_threshold" { return true }
+    if k == "max_bounces" { return true }
+    if k == "diffuse_bounces" { return true }
+    if k == "glossy_bounces" { return true }
+    if k == "transmission_bounces" { return true }
+    if k == "volume_bounces" { return true }
+    if k == "transparent_max_bounces" { return true }
+    if k == "tile_size" { return true }
+    if k == "use_auto_tile" { return true }
+    if k == "seed" { return true }
+    if k == "use_animated_seed" { return true }
+    if k == "time_limit" { return true }
+    false
+}
+
 priv fn bd_canon_doc(doc: ba_commands.dom.MemDoc) -> ba_commands.dom.MemDoc {
     let out = doc.clone()
     let refs = std.BTreeMap.new<u64, u64>()
@@ -3214,6 +3237,13 @@ priv fn bd_canon_doc(doc: ba_commands.dom.MemDoc) -> ba_commands.dom.MemDoc {
         let sc = out.scenes[i].clone()
         sc.idprop_bytes.remove("__ba_ffi_live_core_aux".clone())
         sc.idprops.remove("__ba_ffi_live_core_aux".clone())
+        let ckeys = sc.render.cycles_extra.keys_cloned()
+        for ci in 0..ckeys.len() {
+            let ck = ckeys[ci].clone()
+            if bd_is_standard_cycles_key(ck.clone()) {
+                sc.render.cycles_extra.remove(ck)
+            }
+        }
         match sc.action {
             .Some(ba) => {
                 sc.action = .Some(bd_canon_bound_action(ba, refs.clone()))
@@ -3326,6 +3356,17 @@ priv fn bd_canon_doc(doc: ba_commands.dom.MemDoc) -> ba_commands.dom.MemDoc {
     i = 0u64
     while i < out.worlds.len() {
         let wd = out.worlds[i].clone()
+        let pkeys = wd.props.keys_cloned()
+        for pi in 0..pkeys.len() {
+            let pk = pkeys[pi].clone()
+            if !wd.idprops.contains(pk.clone()) {
+                match wd.props.get_cloned(pk.clone()) {
+                    .Some(pv) => wd.idprops.insert(pk.clone(), pv),
+                    .None => ()
+                }
+            }
+        }
+        wd.props = std.BTreeMap.new<str, std.json.Value>()
         let old_id = wd.id
         let nt = bd_canon_node_tree(wd.node_tree.clone())
         nt.id = bd_ref_lookup(refs, old_id, nt.id)
@@ -3837,7 +3878,14 @@ pub fn digest_blend_doc(bytes: [u8]) -> Result<SceneDigest, str> {
     .Ok(blend_digest_scene(p, bytes, false))
 }
 
-pub fn digest_engine(e: ba_commands.dom.NativeEngine) -> Result<SceneDigest, str> {
+pub fn digest_engine(e: ba_commands.dom.NativeEngine) -> Result<SceneDigest, str> needs { ba_commands.svc.core.BlendSvc } {
+    if ba_commands.svc.core.BlendSvc.has_live_sdna() {
+        let ec = e.clone()
+        match ba_commands.svc.core.BlendSvc.encode_engine_blend(ec, false) {
+            .Ok(bytes) => return digest_blend_doc(bytes.view_of()),
+            .Err(msg) => return .Err(msg),
+        }
+    }
     .Ok(memdoc_digest_scene(e.doc, DigestMode.Shot))
 }
 

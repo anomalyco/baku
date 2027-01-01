@@ -104,6 +104,101 @@ priv fn engine_mesh_mat_color_default(param: u32) -> [f32; 4] fails { FfiError }
     }
 }
 
+priv fn engine_mesh_mat_sync_f32_param(mut st: SceneState, mi: u64, p: Map<str, ShaderVal>, nid: u32, key: str, v: f32) {
+    match p.get_cloned(key) {
+        .Some(.I32 { .. }) => shader_put_i32(mut st.materials[mi].graph, nid, key, std.f32.round(v).to_i32()),
+        .Some(.F32 { .. }) => shader_put_f32(mut st.materials[mi].graph, nid, key, v),
+        _ => {},
+    }
+}
+
+priv fn engine_mesh_mat_sync_i32_param(mut st: SceneState, mi: u64, p: Map<str, ShaderVal>, nid: u32, key: str, v: i32) {
+    match p.get_cloned(key) {
+        .Some(.I32 { .. }) => shader_put_i32(mut st.materials[mi].graph, nid, key, v),
+        _ => {},
+    }
+}
+
+priv fn engine_mesh_mat_sync_color_param(mut st: SceneState, mi: u64, p: Map<str, ShaderVal>, nid: u32, key: str, rgb: [f32; 3], a: f32) {
+    match p.get_cloned(key) {
+        .Some(.Vec4 { .. }) => shader_put_param(mut st.materials[mi].graph, nid, key, ShaderVal.Vec4 { v: [rgb[0u64], rgb[1u64], rgb[2u64], a] }),
+        .Some(.Vec3 { .. }) => shader_put_f3(mut st.materials[mi].graph, nid, key, rgb),
+        _ => {},
+    }
+}
+
+priv fn engine_mesh_mat_sync_vec3_param(mut st: SceneState, mi: u64, p: Map<str, ShaderVal>, nid: u32, key: str, v: [f32; 3]) {
+    match p.get_cloned(key) {
+        .Some(.Vec3 { .. }) => shader_put_f3(mut st.materials[mi].graph, nid, key, v),
+        .Some(.Vec4 { .. }) => shader_put_param(mut st.materials[mi].graph, nid, key, ShaderVal.Vec4 { v: [v[0u64], v[1u64], v[2u64], 1.0f32] }),
+        _ => {},
+    }
+}
+
+priv fn engine_mesh_mat_sync_principled_graph(mut st: SceneState, mi: u64) {
+    let gi = 0u64
+    let found = false
+    let node_count = st.materials[mi].graph.nodes.len()
+    for i in 0u64..node_count {
+        if st.materials[mi].graph.nodes[i].node_type == "principled_bsdf" {
+            gi = i
+            found = true
+            break
+        }
+    }
+    if !found { return }
+    let nid = st.materials[mi].graph.nodes[gi].id
+    let mat = st.materials[mi].clone()
+    let p = st.materials[mi].graph.nodes[gi].params.clone()
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "metallic", mat.metallic)
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "roughness", mat.roughness)
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "ior", mat.ior)
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "alpha", mat.base_color[3u64])
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "specular_ior_level", mat.specular)
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "emission_strength", mat.emission_strength)
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "transmission", mat.transmission)
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "coat", mat.coat)
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "coat_roughness", mat.coat_roughness)
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "subsurface_weight", mat.sss)
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "anisotropic", mat.aniso)
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "sheen_weight", mat.sheen)
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "sheen_roughness", mat.sheen_roughness)
+    let sss_scale = match mat.extra_floats.get_cloned(BA_MAT_SUBSURFACE_SCALE) {
+        .Some(v) => v,
+        .None => mat.sss_scale,
+    }
+    engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "subsurface_scale", sss_scale)
+    if mat.extra_floats.get_cloned(BA_MAT_COAT_IOR) is .Some(v) {
+        engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "coat_ior", v)
+    }
+    if mat.extra_floats.get_cloned(BA_MAT_THIN_FILM_THICKNESS) is .Some(v) {
+        engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "thin_film_thickness", v)
+    }
+    if mat.extra_floats.get_cloned(BA_MAT_THIN_FILM_IOR) is .Some(v) {
+        engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "thin_film_ior", v)
+    }
+    if mat.extra_floats.get_cloned(BA_MAT_DIFFUSE_ROUGHNESS) is .Some(v) {
+        engine_mesh_mat_sync_f32_param(mut st, mi, p.clone(), nid, "diffuse_roughness", v)
+    }
+    engine_mesh_mat_sync_color_param(mut st, mi, p.clone(), nid, "base_color", [mat.base_color[0u64], mat.base_color[1u64], mat.base_color[2u64]], mat.base_color[3u64])
+    let em_a: f32 = match mat.extra_colors.get_cloned(BA_MAT_EMISSION_COLOR) {
+        .Some(c) => c[3u64],
+        .None => 1.0f32,
+    }
+    engine_mesh_mat_sync_color_param(mut st, mi, p.clone(), nid, "emission_color", mat.emission, em_a)
+    if mat.extra_colors.get_cloned(BA_MAT_SPECULAR_TINT) is .Some(c) {
+        engine_mesh_mat_sync_color_param(mut st, mi, p.clone(), nid, "specular_tint", [c[0u64], c[1u64], c[2u64]], c[3u64])
+    }
+    if mat.extra_colors.get_cloned(BA_MAT_COAT_TINT) is .Some(c) {
+        engine_mesh_mat_sync_color_param(mut st, mi, p.clone(), nid, "coat_tint", [c[0u64], c[1u64], c[2u64]], c[3u64])
+    }
+    if mat.extra_colors.get_cloned(BA_MAT_SHEEN_TINT) is .Some(c) {
+        engine_mesh_mat_sync_color_param(mut st, mi, p.clone(), nid, "sheen_tint", [c[0u64], c[1u64], c[2u64]], c[3u64])
+    }
+    engine_mesh_mat_sync_vec3_param(mut st, mi, p.clone(), nid, "subsurface_radius", mat.sss_radius)
+    engine_mesh_mat_sync_i32_param(mut st, mi, p.clone(), nid, "thin_wall", mat.thin_wall.to_i32())
+}
+
 priv fn engine_mesh_mat_set_float_param(mut st: SceneState, mi: u64, param: u32, value: f32) {
     match param {
         BA_MAT_METALLIC => {
@@ -154,6 +249,7 @@ priv fn engine_mesh_mat_set_float_param(mut st: SceneState, mi: u64, param: u32,
             st.materials[mi].extra_floats.insert(param, value)
         },
     }
+    engine_mesh_mat_sync_principled_graph(mut st, mi)
 }
 
 priv fn engine_mesh_mat_float_value(st: SceneState, mi: u64, param: u32) -> f32 fails { FfiError } {
@@ -214,6 +310,7 @@ priv fn engine_mesh_mat_set_color_param(mut st: SceneState, mi: u64, param: u32,
             st.materials[mi].extra_colors.insert(param, rgba)
         },
     }
+    engine_mesh_mat_sync_principled_graph(mut st, mi)
 }
 
 priv fn engine_mesh_mat_color_value(st: SceneState, mi: u64, param: u32) -> [f32; 4] fails { FfiError } {
@@ -310,6 +407,7 @@ priv fn engine_mesh_mat_remove_object_from_scene(mut st: SceneState, oid: u32) {
         if st.objects[oi].parent is .Some(p) {
             if p == oid {
                 st.objects[oi].parent = .None
+                st.objects[oi].parent_bone = .None
             }
         }
     }
@@ -786,7 +884,6 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
             match param_name {
                 "levels" | "level" | "param0" | "render_levels" => {
                     count = engine_mesh_mat_checked_count(value)?
-                    if count == 0u32 { count = 1u32 }
                     known = true
                 },
                 _ => {},
@@ -1373,13 +1470,13 @@ priv fn engine_mesh_mat_modifier_target_id(st: SceneState, entry: ModifierEntry)
     .None
 }
 
-priv fn engine_mesh_mat_apply_mesh_modifier(mut mesh: MeshData, entry: ModifierEntry) fails { FfiError } {
+priv fn engine_mesh_mat_apply_mesh_modifier(mut mesh: MeshData, entry: ModifierEntry) -> MeshData fails { FfiError } {
     let kind = entry.kind
     let spec = entry.spec
     match kind {
         BA_MOD_SUBSURF => {
-            let levels = if spec.count == 0u32 { 1u32 } else { spec.count }
-            engine_mesh_mat_subdivide(mut mesh, levels)?
+            let levels = spec.count
+            mesh = game_ops_eval_subsurf_mesh(mesh, levels)?
         },
         BA_MOD_BEVEL => {
             let width = if spec.param0 > 0.0f32 { spec.param0 } else { 0.05f32 }
@@ -1435,6 +1532,7 @@ priv fn engine_mesh_mat_apply_mesh_modifier(mut mesh: MeshData, entry: ModifierE
             fail err_engine("unsupported modifier kind $kind")
         },
     }
+    mesh.clone()
 }
 
 /// Apply the enabled modifier stack to a cloned mesh, without scene context.
@@ -1443,7 +1541,7 @@ pub fn engine_apply_modifiers_to_mesh(mesh: MeshData, mods: [ModifierEntry]) -> 
     for k in 0u64..mods.len() {
         if !mods[k].enabled { continue }
         let entry = mods[k].clone()
-        engine_mesh_mat_apply_mesh_modifier(mut work, entry)?
+        work = engine_mesh_mat_apply_mesh_modifier(mut work, entry)?
     }
     work
 }
@@ -1452,6 +1550,9 @@ priv fn engine_mesh_mat_apply_modifiers_inner(mut st: SceneState, id: u32) fails
     let (oi, mi) = st.resolve_mesh_obj(id)?
     let nmods = st.objects[oi].modifiers.len()
     if nmods == 0u64 { return }
+    if st.meshes[mi].shape_keys.len() > 0u64 {
+        fail err_invalid("mesh rewrite does not support shape keys")
+    }
     let mods = Vec.with_capacity<ModifierEntry>(nmods)
     for k in 0u64..nmods {
         mods.push(st.objects[oi].modifiers[k].clone())
@@ -1484,7 +1585,7 @@ priv fn engine_mesh_mat_apply_modifiers_inner(mut st: SceneState, id: u32) fails
                 engine_mesh_mat_data_transfer(mut work, src_world, target_world, target_positions.view_of(), target_indices.view_of(), target_uvs.view_of())
             }
         } else {
-            engine_mesh_mat_apply_mesh_modifier(mut work, entry)?
+            work = engine_mesh_mat_apply_mesh_modifier(mut work, entry)?
         }
     }
     st.meshes[mi] = work

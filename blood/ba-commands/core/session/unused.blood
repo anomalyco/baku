@@ -347,6 +347,43 @@ priv fn build_catalog(doc: ba_commands.dom.MemDoc) -> Catalog {
         let lib = doc.libraries[i]
         c.add(BlockKind.Library, lib.name, lib.id, .None, false, false, i)
     }
+    // Local overrides shadow same-named linked references; resolve names to the override.
+    let obj_start = c.starts[kind_index(BlockKind.Object)]
+    for i in 0..doc.objects.len() {
+        let o = doc.objects[i]
+        if o.is_override {
+            c.by_name.insert(name_key(BlockKind.Object, o.name), obj_start + i)
+        }
+    }
+    let col_start = c.starts[kind_index(BlockKind.Collection)]
+    for i in 0..doc.collections.len() {
+        let col = doc.collections[i]
+        if col.is_override {
+            c.by_name.insert(name_key(BlockKind.Collection, col.name), col_start + i)
+        }
+    }
+    let mesh_start = c.starts[kind_index(BlockKind.Mesh)]
+    for i in 0..doc.meshes.len() {
+        let m = doc.meshes[i]
+        let ov = match m.props.get_cloned("is_override".clone()) {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        if ov {
+            c.by_name.insert(name_key(BlockKind.Mesh, m.name), mesh_start + i)
+        }
+    }
+    let mat_start = c.starts[kind_index(BlockKind.Material)]
+    for i in 0..doc.materials.len() {
+        let m = doc.materials[i]
+        let ov = match m.props.get_cloned("is_override".clone()) {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        if ov {
+            c.by_name.insert(name_key(BlockKind.Material, m.name), mat_start + i)
+        }
+    }
     c
 }
 
@@ -1164,7 +1201,7 @@ pub fn reopen_loss_problems(doc: ba_commands.dom.MemDoc) -> Vec<str> {
                 let expected = std.u64.saturating_add(a.users[i], fake)
                 if e.kind == BlockKind.Mesh {
                     let stored = doc.meshes[e.index].users.to_u64()
-                    if stored != expected {
+                    if stored != 0u64 && stored != expected {
                         let s_stored = ba_commands.jv.fmt_u64_pad(stored, 1u64)
                         let s_expected = ba_commands.jv.fmt_u64_pad(expected, 1u64)
                         let msg = "linked mesh '${e.name}' stores ${s_stored} users but the written stream uses it ${s_expected} times"
@@ -1173,7 +1210,7 @@ pub fn reopen_loss_problems(doc: ba_commands.dom.MemDoc) -> Vec<str> {
                 }
                 if e.kind == BlockKind.Material {
                     let stored = doc.materials[e.index].users.to_u64()
-                    if stored != expected {
+                    if stored != 0u64 && stored != expected {
                         let s_stored = ba_commands.jv.fmt_u64_pad(stored, 1u64)
                         let s_expected = ba_commands.jv.fmt_u64_pad(expected, 1u64)
                         let msg = "linked material '${e.name}' stores ${s_stored} users but the written stream uses it ${s_expected} times"

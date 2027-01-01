@@ -2061,7 +2061,7 @@ priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, ca
             .Ok((wire, true, false))
         },
         .RenderFrame { frame, width, height, percentage, samples, engine, device, file_format, film_transparent, camera, scene, passes, path, use_cache, .. } => {
-            let _ = (passes, scene)
+            let _ = passes
             ba_commands.handlers.session.work_started(mut eb.state)
             if eb_cancelled(cancel_ptr) {
                 ba_commands.handlers.session.work_finished(mut eb.state)
@@ -2070,6 +2070,7 @@ priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, ca
             }
             let path_s: str = match path.clone() { .Some(p) => p.clone(), .None => "".clone() }
             let cam_s: str = match camera.clone() { .Some(c) => c.clone(), .None => "".clone() }
+            let scene_s: str = match scene.clone() { .Some(s) => s.clone(), .None => "".clone() }
             let rf = ba_commands.render.sequence.BinaryRenderFrameReq {
                 frame: frame,
                 width: width,
@@ -2085,6 +2086,7 @@ priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, ca
                 camera: cam_s,
                 preset: "",
                 use_cache: use_cache,
+                scene: scene_s,
             }
             let ctx = eb_take_ctx(mut eb)
             let mut_ctx = ctx
@@ -2111,7 +2113,7 @@ priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, ca
             }
         },
         .RenderSequence { start, end, step, frames, width, height, percentage, samples, engine, device, file_format, film_transparent, camera, scene, passes, output_dir, use_cache, .. } => {
-            let _ = (percentage, scene, passes, use_cache)
+            let _ = (percentage, passes, use_cache)
             ba_commands.handlers.session.work_started(mut eb.state)
             if eb_cancelled(cancel_ptr) {
                 ba_commands.handlers.session.work_finished(mut eb.state)
@@ -2120,6 +2122,7 @@ priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, ca
             }
             let out_dir_s: str = match output_dir.clone() { .Some(d) => d.clone(), .None => "".clone() }
             let cam_s: str = match camera.clone() { .Some(c) => c.clone(), .None => "".clone() }
+            let scene_s: str = match scene.clone() { .Some(s) => s.clone(), .None => "".clone() }
             let sr = ba_commands.render.sequence.BinaryRenderSequenceReq {
                 out_dir: out_dir_s,
                 frames: frames.clone(),
@@ -2137,6 +2140,7 @@ priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, ca
                 camera: cam_s,
                 encode_mp4: "",
                 audio: "",
+                scene: scene_s,
             }
             let ctx = eb_take_ctx(mut eb)
             let mut_ctx = ctx

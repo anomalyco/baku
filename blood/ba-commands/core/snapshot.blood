@@ -1021,6 +1021,7 @@ priv fn restore_to(mut ctx: ba_commands.state.CommandContext, name: str) -> Resu
     ctx.state.current_snapshot = .Some(name.clone())
     ctx.state.dirty = false
     ctx.state.set_dirty_override(.Some(false))
+    ba_commands.core.session.hydrate_sim_sources(mut ctx)
     let files_restored = match ctx.state.restore_files_to_with(file_seq, false, false) {
         .Ok(r) => r,
         .Err(e) => return .Err(e),

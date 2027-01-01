@@ -1373,6 +1373,11 @@ pub fn impl_ba_armature_put(
             if name.byte(ni) == 0u8 { break true }
         } else { false }
         if has_nul { fail err_invalid("bone name contains NUL") }
+        for prev in 0u64..specs.len() {
+            if specs[prev].name == name {
+                fail err_invalid("duplicate bone name '$name'")
+            }
+        }
         let parent: i32 = -1i32
         if def.parent >= 0i32 {
             let pi = def.parent.to_u64()

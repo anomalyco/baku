@@ -218,15 +218,51 @@ priv fn decompose_trs(m: ba_commands.math.Mat4) -> ([f64; 3], [f64; 4], [f64; 3]
     (trans_arr, rot_arr, scale_arr)
 }
 
+priv fn bone_roll_basis(dir: ba_commands.math.Vec3) -> ba_commands.math.Mat3 {
+    let len = ba_commands.math.Vec3.len(dir)
+    if !std.f64.is_finite(len) || len <= 1.0e-12f64 {
+        return ba_commands.math.Mat3.identity()
+    }
+    let x = dir.x / len
+    let y = dir.y / len
+    let z = dir.z / len
+    let safe_threshold: f64 = 6.1e-3f64
+    let critical_threshold: f64 = 2.5e-4f64
+    let threshold_squared: f64 = critical_threshold * critical_threshold
+    let theta = 1.0f64 + y
+    let theta_alt = x * x + z * z
+    if theta > safe_threshold || theta_alt > threshold_squared {
+        let th: f64 = if theta <= safe_threshold {
+            theta_alt * 0.5f64 + theta_alt * theta_alt * 0.125f64
+        } else {
+            theta
+        }
+        return ba_commands.math.Mat3.from_cols(
+            ba_commands.math.Vec3.new(1.0f64 - (x * x) / th, -x, (-x * z) / th),
+            ba_commands.math.Vec3.new(x, y, z),
+            ba_commands.math.Vec3.new((-x * z) / th, -z, 1.0f64 - (z * z) / th),
+        )
+    }
+    ba_commands.math.Mat3.from_cols(
+        ba_commands.math.Vec3.new(-1.0f64, 0.0f64, 0.0f64),
+        ba_commands.math.Vec3.new(0.0f64, -1.0f64, 0.0f64),
+        ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64),
+    )
+}
+
 priv fn bone_rest_matrix_armature_space(head: [f32; 3], tail: [f32; 3]) -> ba_commands.math.Mat4 {
     let h = ba_commands.math.Vec3.new(head[0].to_f64(), head[1].to_f64(), head[2].to_f64())
     let dx = (tail[0] - head[0]).to_f64()
     let dy = (tail[1] - head[1]).to_f64()
     let dz = (tail[2] - head[2]).to_f64()
-    let raw_dir = ba_commands.math.Vec3.new(dx, dy, dz)
-    let dir = ba_commands.math.Vec3.norm_or(raw_dir, ba_commands.math.Vec3.new(0.0f64, 1.0f64, 0.0f64))
-    let q = ba_commands.math.Quat.from_rotation_arc(ba_commands.math.Vec3.new(0.0f64, 1.0f64, 0.0f64), dir)
-    ba_commands.math.Mat4.from_trs(h, q, ba_commands.math.Vec3.one())
+    let dir = ba_commands.math.Vec3.new(dx, dy, dz)
+    let rot = bone_roll_basis(dir)
+    let c = ba_commands.math.Mat3.to_cols(rot)
+    let c0 = ba_commands.math.Vec4.new(c[0u64], c[1u64], c[2u64], 0.0f64)
+    let c1 = ba_commands.math.Vec4.new(c[3u64], c[4u64], c[5u64], 0.0f64)
+    let c2 = ba_commands.math.Vec4.new(c[6u64], c[7u64], c[8u64], 0.0f64)
+    let c3 = ba_commands.math.Vec4.new(h.x, h.y, h.z, 1.0f64)
+    ba_commands.math.Mat4.from_cols(c0, c1, c2, c3)
 }
 
 priv fn find_object_index(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {

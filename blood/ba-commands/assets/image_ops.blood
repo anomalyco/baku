@@ -745,6 +745,14 @@ priv fn decode_image(bytes: [u8]) -> Result<(ba_commands.codec.img.RgbaF32, u32,
     .Ok((img, dims.0, dims.1))
 }
 
+priv fn decode_stored_image(bytes: [u8]) -> Result<ba_commands.codec.img.RgbaF32, str> {
+    if ba_commands.codec.img.is_exr(bytes) {
+        return ba_commands.codec.img.decode_any_f32(bytes)
+    }
+    let rgba = ba_commands.codec.img.decode_any_rgba8(bytes)?
+    .Ok(ba_commands.codec.img.Rgba8.to_f32_srgb(rgba))
+}
+
 priv fn stored_pixels(
     ctx: ba_commands.state.CommandContext,
     image: ba_commands.dom.Handle,
@@ -754,7 +762,7 @@ priv fn stored_pixels(
         .Err(e) => return .Err(ba_commands.dom.ShimError.to_str(e)),
     }
     if packed is .Some(bytes) {
-        let img = match ba_commands.codec.img.decode_any_f32(bytes.view_of()) {
+        let img = match decode_stored_image(bytes.view_of()) {
             .Ok(i) => i,
             .Err(e) => return .Err(e),
         }
@@ -839,7 +847,7 @@ priv fn stored_pixels(
         .Ok(b) => b,
         .Err(_) => return .Err("cannot read the image file"),
     }
-    let img = match ba_commands.codec.img.decode_any_f32(bytes.view_of()) {
+    let img = match decode_stored_image(bytes.view_of()) {
         .Ok(i) => i,
         .Err(e) => return .Err(e),
     }

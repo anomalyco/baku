@@ -414,7 +414,11 @@ priv fn da_expr_parse_or(mut p: da_ExprParser) -> Result<f64, str> {
         da_expr_advance(mut p)?
         let rhs = da_expr_parse_or(mut p)?
         da_expr_node(mut p)?
-        if p.da_eval && (v != 0.0f64 || rhs != 0.0f64) { 1.0f64 } else { 0.0f64 }
+        if p.da_eval {
+            if v != 0.0f64 { v } else { rhs }
+        } else {
+            0.0f64
+        }
     } else {
         v
     }
@@ -429,7 +433,11 @@ priv fn da_expr_parse_and(mut p: da_ExprParser) -> Result<f64, str> {
         da_expr_advance(mut p)?
         let rhs = da_expr_parse_and(mut p)?
         da_expr_node(mut p)?
-        if p.da_eval && v != 0.0f64 && rhs != 0.0f64 { 1.0f64 } else { 0.0f64 }
+        if p.da_eval {
+            if v == 0.0f64 { v } else { rhs }
+        } else {
+            0.0f64
+        }
     } else {
         v
     }
@@ -4579,13 +4587,8 @@ priv fn da_skin_geometry(doc: MemDoc, oi: u64, mut g: MeshGeometry, m: ModifierD
                 let pl2 = ba_commands.math.Mat4.transform_point(mwi_mat, pw2)
                 g.positions[vi] = pl2.to_f32()
             }
-        } else if sumw_v > 0.0f64 {
-            let def_v = accum_v
-            if sumw_v < 1.0f64 {
-                def_v = def_v.add(p_arm.scale(1.0f64 - sumw_v))
-            } else if sumw_v > 1.0f64 {
-                def_v = def_v.scale(1.0f64 / sumw_v)
-            }
+        } else if sumw_v > 0.0001f64 {
+            let def_v = accum_v.scale(1.0f64 / sumw_v)
             let pw2 = ba_commands.math.Mat4.transform_point(aw_mat, def_v)
             let pl2 = ba_commands.math.Mat4.transform_point(mwi_mat, pw2)
             g.positions[vi] = pl2.to_f32()

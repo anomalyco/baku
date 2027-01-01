@@ -1293,7 +1293,14 @@ uint64_t ba_hos_canonicalize(const uint8_t *path, size_t path_len, uint8_t *dst,
         return 0u;
     }
     CloseHandle(h);
-    uint64_t r = ba_hos_wide_to_utf8_result(wres, dst, cap, t);
+    const wchar_t *wout = wres;
+    if (got >= 8u && wcsncmp(wres, L"\\\\?\\UNC\\", 8u) == 0) {
+        wres[6] = L'\\';
+        wout = wres + 6;
+    } else if (got >= 6u && wcsncmp(wres, L"\\\\?\\", 4u) == 0 && wres[5] == L':') {
+        wout = wres + 4;
+    }
+    uint64_t r = ba_hos_wide_to_utf8_result(wout, dst, cap, t);
     free(wres);
     return r;
 #else

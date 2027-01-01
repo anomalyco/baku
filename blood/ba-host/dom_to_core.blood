@@ -774,6 +774,7 @@ priv struct dtc_Refs {
     pub libraries: Map<str, ba_core.dom.Handle>
     pub collections: Map<str, ba_core.dom.Handle>
     pub objects: Map<str, ba_core.dom.Handle>
+    pub objects_linked: Map<str, ba_core.dom.Handle>
     pub object_ids: Map<u64, ba_core.dom.Handle>
 }
 
@@ -808,6 +809,7 @@ priv fn dtc_refs_new(scene: ba_core.dom.Handle) -> dtc_Refs {
         libraries: Map.new<str, ba_core.dom.Handle>()
         collections: Map.new<str, ba_core.dom.Handle>()
         objects: Map.new<str, ba_core.dom.Handle>()
+        objects_linked: Map.new<str, ba_core.dom.Handle>()
         object_ids: Map.new<u64, ba_core.dom.Handle>()
     }
 }
@@ -876,6 +878,200 @@ priv fn dtc_apply_props(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom.Handle
     }
 }
 
+priv fn dtc_prop_i64(props: std.BTreeMap<str, std.json.Value>, key: str, fallback: i64) -> i64 {
+    match props.get_cloned(key) {
+        .Some(v) => {
+            match v.as_i64() {
+                .Some(x) => return x,
+                .None => {
+                    match v.as_f64() {
+                        .Some(f) => return f.to_i64(),
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    fallback
+}
+
+priv fn dtc_prop_bool(props: std.BTreeMap<str, std.json.Value>, key: str, fallback: bool) -> bool {
+    match props.get_cloned(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => return b,
+            .None => {}
+        }
+        .None => {}
+    }
+    fallback
+}
+
+priv fn dtc_collection_link_has(eng: ba_core.dom.NativeEngine, ch: ba_core.dom.Handle, oh: ba_core.dom.Handle) -> bool {
+    let target = oh.old()
+    match eng.value(ch) {
+        .Ok(v) => {
+            let gos = v.list("gobject")
+            let gi = 0u64
+            while gi < gos.len() {
+                if gos[gi].ptr("ob") == target {
+                    return true
+                }
+                gi = gi + 1u64
+            }
+        }
+        .Err(_) => {}
+    }
+    false
+}
+
+priv fn dtc_link_collection_object(mut eng: ba_core.dom.NativeEngine, ch: ba_core.dom.Handle, oh: ba_core.dom.Handle, state: i64) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if !dtc_collection_link_has(eng, ch, oh) {
+        dtc_e(eng.link_object(ch, oh))?
+    }
+    if state != 0i64 {
+        let ck = ch.key
+        let target = oh.old()
+        let link_olds = Vec.new<u64>()
+        match eng.value(ch) {
+            .Ok(v) => {
+                let gos = v.list("gobject")
+                let gi = 0u64
+                while gi < gos.len() {
+                    let go = gos[gi]
+                    gi += 1u64
+                    if (go.ty == "CollectionObject" || go.ty == "GroupObject") && go.ptr("ob") == target {
+                        link_olds.push(go.old)
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        match eng.edit({ mut e =>
+            let li = 0u64
+            while li < link_olds.len() {
+                let gk = ba_core.dom.Key.data(ck.owner, link_olds[li])
+                e.int(gk, "light_linking.link_state", state)?
+                li += 1u64
+            }
+            .Ok(())
+        }) {
+            .Ok(_) => {}
+            .Err(err) => return .Err(ba_core.dom.ShimError.format(err))
+        }
+    }
+    .Ok(())
+}
+
+priv fn dtc_object_excluded_for(doc: ba_commands.dom.MemDoc, obj_name: str, coll_name: str) -> bool {
+    let i = 0u64
+    while i < doc.objects.len() {
+        let o = doc.objects[i].clone()
+        i += 1u64
+        if o.name != obj_name {
+            continue
+        }
+        let rec = match o.props.get_cloned("receiver_collection".clone()) {
+            .Some(v) => match v.as_str() { .Some(s) => s.clone(), .None => "".clone() },
+            .None => "".clone(),
+        }
+        let blk = match o.props.get_cloned("blocker_collection".clone()) {
+            .Some(v) => match v.as_str() { .Some(s) => s.clone(), .None => "".clone() },
+            .None => "".clone(),
+        }
+        if rec == coll_name {
+            if dtc_prop_bool(o.props.clone(), "receiver_collection_exclude".clone(), false)
+                || dtc_prop_bool(o.props.clone(), "receiver_exclude".clone(), false) {
+                return true
+            }
+        }
+        if blk == coll_name {
+            if dtc_prop_bool(o.props.clone(), "blocker_collection_exclude".clone(), false)
+                || dtc_prop_bool(o.props.clone(), "blocker_exclude".clone(), false) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn dtc_force_object_name(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom.Handle, name: str) needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if name.len() == 0u64 { return }
+    let full = "OB${name}"
+    let hk = h.key
+    let max_len = 255u64
+    let lim = if max_len < full.len() { max_len } else { full.len() }
+    let cut = std.text.floor_char_boundary(full.clone(), lim)
+    let clipped = full[0u64..cut].clone()
+    match eng.edit({ mut e => e.string(hk, "id.name", clipped) }) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn dtc_override_ref_parts(r: Option<str>) -> (str, u64) {
+    match r {
+        .Some(s) => {
+            match ba_core.str_rfind(s.clone(), ":") {
+                .Some(idx) => {
+                    match ba_commands.jv.parse_u64_opt(s[idx + 1u64..].trim()) {
+                        .Some(old) => return (s[0u64..idx].clone(), old),
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            return (s.clone(), 0u64)
+        }
+        .None => {}
+    }
+    ("".clone(), 0u64)
+}
+
+priv fn dtc_override_library_name(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.ObjectData) -> Option<str> {
+    let parts = dtc_override_ref_parts(o.override_ref.clone())
+    let path = parts.0
+    let i = 0u64
+    while i < doc.libraries.len() {
+        let lib = doc.libraries[i].clone()
+        i += 1u64
+        if lib.filepath == path || lib.name == path {
+            return .Some(lib.name.clone())
+        }
+    }
+    match o.library {
+        .Some(l) => {
+            if l.len() > 0u64 {
+                let li = 0u64
+                while li < doc.libraries.len() {
+                    let lib = doc.libraries[li].clone()
+                    li += 1u64
+                    if lib.name == l || lib.filepath == l {
+                        return .Some(lib.name.clone())
+                    }
+                }
+                return .Some(l.clone())
+            }
+        }
+        .None => {}
+    }
+    i = 0u64
+    while i < doc.libraries.len() {
+        let lib = doc.libraries[i].clone()
+        i += 1u64
+        if path.len() > 0u64 && lib.filepath.len() > 0u64 {
+            if ba_core.str_rfind(lib.filepath.clone(), path.clone()) is .Some(_)
+                || ba_core.str_rfind(path.clone(), lib.filepath.clone()) is .Some(_) {
+                return .Some(lib.name.clone())
+            }
+        }
+    }
+    if doc.libraries.len() > 0u64 {
+        return .Some(doc.libraries[0u64].name.clone())
+    }
+    .None
+}
+
 priv fn dtc_make_images(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, mut refs: dtc_Refs) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
     let i = 0u64
     while i < doc.images.len() {
@@ -906,28 +1102,28 @@ priv fn dtc_make_images(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.
             1i64
         }
         dtc_try_raw_i32(mut eng, h, "source", src_code)
+        let is_external = img.filepath.len() > 0u64 && !img.packed && img.source != "GENERATED"
         if img.packed_bytes.len() > 0u64 {
             dtc_e(eng.set_image_packed_bytes(h, img.packed_bytes.view_of()))?
-        } else if img.packed && img.packed_bytes.len() == 0u64 {
+        } else if is_external {
+            // Keep the external filepath link; never pack external pixels on load.
+        } else if img.pixels is .Some(pix) {
+            match ba_core.dom.media.ImagePixels.new(pix.width, pix.height, pix.rgba.clone()) {
+                .Ok(ip) => {
+                    match eng.set_image_pixels_as(h, ip, img.file_format.clone()) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        } else if img.packed {
             if img.width > 0u32 && img.height > 0u32 {
                 let n = img.width.to_u64() * img.height.to_u64() * 4u64
                 let zero = Vec.filled<f32>(n, 0.0f32)
                 match ba_core.dom.media.ImagePixels.new(img.width, img.height, move zero) {
                     .Ok(pix) => {
                         match eng.set_image_pixels_as(h, pix, img.file_format.clone()) {
-                            .Ok(_) => {}
-                            .Err(_) => {}
-                        }
-                    }
-                    .Err(_) => {}
-                }
-            }
-        }
-        if img.pixels is .Some(pix) {
-            if img.packed_bytes.len() == 0u64 && !img.packed {
-                match ba_core.dom.media.ImagePixels.new(pix.width, pix.height, pix.rgba.clone()) {
-                    .Ok(ip) => {
-                        match eng.set_image_pixels_as(h, ip, img.file_format.clone()) {
                             .Ok(_) => {}
                             .Err(_) => {}
                         }
@@ -1237,7 +1433,7 @@ priv fn dtc_populate_tree(mut eng: ba_core.dom.NativeEngine, refs: dtc_Refs, tre
             let stype = if sk.socket_type.len() > 0u64 { sk.socket_type.clone() } else { "NodeSocketFloat".clone() }
             let ident = if sk.identifier.len() > 0u64 { sk.identifier.clone() } else if sk.name.len() > 0u64 { sk.name.clone() } else { "Socket".clone() }
             let sname = if sk.name.len() > 0u64 { sk.name.clone() } else { ident.clone() }
-            match eng.create_socket(node_h, is_out, stype, ident, sname) {
+            match eng.create_socket(node_h, !is_out, stype, ident, sname) {
                 .Ok(sock_h) => {
                     if sk.default_value is .Null {
                     } else {
@@ -1329,14 +1525,16 @@ priv fn dtc_make_materials(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.d
         dtc_try_bool(mut eng, h, "use_backface_culling", m.use_backface_culling)
         dtc_try_f32(mut eng, h, "alpha_threshold", m.alpha_threshold)
         dtc_try_bool(mut eng, h, "use_fake_user", m.use_fake_user)
-        if m.use_nodes || !m.node_tree.nodes.is_empty() || !m.node_tree.links.is_empty() {
+        dtc_try_raw_i32(mut eng, h, "id.us", m.users.to_i64())
+        let has_nodes = m.use_nodes || !m.node_tree.nodes.is_empty() || !m.node_tree.links.is_empty()
+        if has_nodes {
+            dtc_e(eng.remove_node_tree(h))?
             let tname = if m.node_tree.name.len() > 0u64 { m.node_tree.name.clone() } else { m.name.clone() }
-            match eng.create_node_tree(h, tname) {
-                .Ok(tree_h) => {
-                    dtc_populate_tree(mut eng, refs, tree_h, m.node_tree.clone())?
-                }
-                .Err(_) => {}
-            }
+            let tree_h = dtc_e(eng.create_node_tree(h, tname))?
+            dtc_populate_tree(mut eng, refs, tree_h, m.node_tree.clone())?
+        } else {
+            dtc_e(eng.remove_node_tree(h))?
+            dtc_try_raw_i32(mut eng, h, "use_nodes", 0i64)
         }
         dtc_apply_idprops(mut eng, h, m.idprops.clone(), m.idprop_bytes.clone())?
         dtc_apply_props(mut eng, h, m.props.clone())
@@ -1636,6 +1834,7 @@ priv fn dtc_make_meshes(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.
         refs.meshes.insert(m.id, h)
         refs.mesh_names.insert(m.name.clone(), h)
         dtc_try_bool(mut eng, h, "use_fake_user", m.use_fake_user)
+        dtc_try_raw_i32(mut eng, h, "id.us", m.users.to_i64())
         let mut_mats = dtc_mesh_slot_names(doc.clone(), m.id)
         let mat_i = 0u64
         while mat_i < mut_mats.len() {
@@ -1986,6 +2185,7 @@ priv fn dtc_make_libraries(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.d
         match eng.create(ba_core.dom.Kind.Library, l.name.clone()) {
             .Ok(h) => {
                 refs.libraries.insert(l.name.clone(), h)
+                dtc_try_raw_str(mut eng, h, "name", l.filepath.clone())
                 dtc_try_raw_str(mut eng, h, "filepath", l.filepath.clone())
                 dtc_try_raw_i32(mut eng, h, "version", l.version.to_i64())
                 dtc_try_raw_i32(mut eng, h, "packed", if l.packed { 1i64 } else { 0i64 })
@@ -2437,7 +2637,9 @@ priv fn dtc_make_collections(mut eng: ba_core.dom.NativeEngine, doc: ba_commands
             ci = 0u64
             while ci < doc.collections.len() {
                 let c = doc.collections[ci].clone()
-                if c.name != master_name && !linked.contains_str(c.name.clone()) {
+                let is_link_col = std.text.starts_with(c.name.clone(), "Receivers for ")
+                    || std.text.starts_with(c.name.clone(), "Blockers for ")
+                if c.name != master_name && !linked.contains_str(c.name.clone()) && !is_link_col {
                     match refs.collections.lookup_str(c.name.clone()) {
                         .Some(ch) => {
                             if ch.old() != mh.old() {
@@ -2573,13 +2775,48 @@ priv fn dtc_apply_pose_bone(mut eng: ba_core.dom.NativeEngine, chan_h: ba_core.d
     .Ok(())
 }
 
+priv fn dtc_parent_ref(refs: dtc_Refs, name: str, is_override: bool) -> Option<ba_core.dom.Handle> {
+    if is_override {
+        match refs.objects.lookup_str(name.clone()) {
+            .Some(h) => return .Some(h),
+            .None => {}
+        }
+    }
+    match refs.objects_linked.lookup_str(name.clone()) {
+        .Some(h) => return .Some(h),
+        .None => {}
+    }
+    refs.objects.lookup_str(name)
+}
+
 priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, mut refs: dtc_Refs) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let seen_names = Set.new<str>()
+    let multi_names = Set.new<str>()
+    let ni = 0u64
+    while ni < doc.objects.len() {
+        let nm = doc.objects[ni].name.clone()
+        if !seen_names.insert(nm.clone()) {
+            let _ = multi_names.insert(nm)
+        }
+        ni += 1u64
+    }
     let i = 0u64
     while i < doc.objects.len() {
         let o = doc.objects[i].clone()
         let data_opt = dtc_object_data(refs, o.clone())
         let h = dtc_e(eng.create_unlinked_object(o.name.clone(), data_opt))?
-        refs.objects.insert(o.name.clone(), h)
+        let is_ov = o.is_override
+        let is_linked_entry = !is_ov && o.library is .Some(_)
+        let name_prev = refs.objects.lookup_str(o.name.clone())
+        if name_prev is .None || is_ov {
+            refs.objects.insert(o.name.clone(), h)
+        }
+        if is_linked_entry {
+            refs.objects_linked.insert(o.name.clone(), h)
+        }
+        if multi_names.contains_str(o.name.clone()) {
+            dtc_force_object_name(mut eng, h, o.name.clone())
+        }
         if o.id != 0u64 { refs.object_ids.insert(o.id, h) }
         dtc_try_json(mut eng, h, "location", ba_core.j_f32_3(o.location))
         dtc_try_json(mut eng, h, "rotation_mode", ba_core.j_str(o.rotation_mode.clone()))
@@ -2657,19 +2894,65 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
         }
         i += 1u64
     }
+    // Synthesize the linked reference stub for a local override when the DOM no
+    // longer carries the shadow object (the override points at the linked master).
     i = 0u64
     while i < doc.objects.len() {
         let o = doc.objects[i].clone()
-        let obj_h = match refs.objects.lookup_str(o.name.clone()) {
-            .Some(h) => h
-            .None => {
-                i += 1u64
-                continue
+        i += 1u64
+        if !o.is_override {
+            continue
+        }
+        let have_linked = match refs.objects_linked.lookup_str(o.name.clone()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if have_linked {
+            continue
+        }
+        let lib_opt = dtc_override_library_name(doc.clone(), o.clone())
+        let sh = dtc_e(eng.create_unlinked_object(o.name.clone(), dtc_object_data(refs, o.clone())))?
+        dtc_force_object_name(mut eng, sh, o.name.clone())
+        refs.objects_linked.insert(o.name.clone(), sh)
+        let parts = dtc_override_ref_parts(o.override_ref.clone())
+        if parts.1 != 0u64 {
+            match refs.object_ids.lookup(parts.1) {
+                .Some(_) => {}
+                .None => { refs.object_ids.insert(parts.1, sh) }
+            }
+        }
+        dtc_try_json(mut eng, sh, "location", ba_core.j_f32_3(o.location))
+        dtc_try_json(mut eng, sh, "rotation_mode", ba_core.j_str(o.rotation_mode.clone()))
+        dtc_try_json(mut eng, sh, "rotation_euler", ba_core.j_f32_3(o.rotation_euler))
+        dtc_try_json(mut eng, sh, "rotation_quaternion", ba_core.j_f32_4(o.rotation_quaternion))
+        dtc_try_json(mut eng, sh, "scale", ba_core.j_f32_3(o.scale))
+        dtc_try_bool(mut eng, sh, "hide_viewport", o.hide_viewport || o.hide_set)
+        dtc_try_bool(mut eng, sh, "hide_render", o.hide_render)
+        dtc_try_i32(mut eng, sh, "pass_index", o.pass_index)
+        dtc_try_str(mut eng, sh, "instance_type", o.instance_type.clone())
+        dtc_try_bool(mut eng, sh, "use_fake_user", false)
+        dtc_apply_props(mut eng, sh, o.props.clone())
+        match lib_opt {
+            .Some(lib_name) => dtc_set_id_library(mut eng, sh, .Some(lib_name), refs)
+            .None => {}
+        }
+    }
+    i = 0u64
+    while i < doc.objects.len() {
+        let o = doc.objects[i].clone()
+        let obj_h = match refs.object_ids.lookup(o.id) {
+            .Some(h) => h,
+            .None => match refs.objects.lookup_str(o.name.clone()) {
+                .Some(h) => h,
+                .None => {
+                    i += 1u64
+                    continue
+                }
             }
         }
         match o.parent {
             .Some(pn) => {
-                match refs.objects.lookup_str(pn) {
+                match dtc_parent_ref(refs, pn.clone(), o.is_override) {
                     .Some(ph) => {
                         match eng.set_ptr(obj_h, "parent", .Some(ph)) {
                             .Ok(_) => {}
@@ -2677,6 +2960,26 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                         }
                     }
                     .None => {}
+                }
+                if o.is_override {
+                    let linked_handle = match refs.objects_linked.lookup_str(o.name.clone()) {
+                        .Some(h) => Option<ba_core.dom.Handle>.Some(h),
+                        .None => Option<ba_core.dom.Handle>.None,
+                    }
+                    match linked_handle {
+                        .Some(sh) => {
+                            match refs.objects_linked.lookup_str(pn.clone()) {
+                                .Some(lph) => {
+                                    match eng.set_ptr(sh, "parent", .Some(lph)) {
+                                        .Ok(_) => {}
+                                        .Err(_) => {}
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
                 }
             }
             .None => {}
@@ -2934,19 +3237,21 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
     let lci = 0u64
     while lci < doc.collections.len() {
         let c = doc.collections[lci].clone()
+        let coll_state = dtc_prop_i64(c.idprops.clone(), "light_linking.link_state".clone(), dtc_prop_i64(c.idprops.clone(), "baku_link_state".clone(), 0i64))
         match refs.collections.lookup_str(c.name.clone()) {
             .Some(ch) => {
                 let oo = 0u64
                 while oo < c.objects.len() {
                     let on = c.objects[oo].clone()
-                    match refs.objects.lookup_str(on.clone()) {
+                    let oh_opt = match refs.objects.lookup_str(on.clone()) {
+                        .Some(h) => Option<ba_core.dom.Handle>.Some(h),
+                        .None => Option<ba_core.dom.Handle>.None,
+                    }
+                    match oh_opt {
                         .Some(oh) => {
-                            match eng.link_object(ch, oh) {
-                                .Ok(_) => {
-                                    let _ = linked_names.insert(on.clone())
-                                }
-                                .Err(err) => return .Err(ba_core.dom.ShimError.format(err))
-                            }
+                            let state = if coll_state != 0i64 || dtc_object_excluded_for(doc.clone(), on.clone(), c.name.clone()) { 1i64 } else { 0i64 }
+                            dtc_link_collection_object(mut eng, ch, oh, state)?
+                            let _ = linked_names.insert(on.clone())
                         }
                         .None => {}
                     }
@@ -2967,12 +3272,13 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
             while oi < doc.objects.len() {
                 let o = doc.objects[oi].clone()
                 if !linked_names.contains_str(o.name.clone()) && !o.use_fake_user {
-                    match refs.objects.lookup_str(o.name.clone()) {
+                    let oh_opt = match refs.objects.lookup_str(o.name.clone()) {
+                        .Some(h) => Option<ba_core.dom.Handle>.Some(h),
+                        .None => Option<ba_core.dom.Handle>.None,
+                    }
+                    match oh_opt {
                         .Some(oh) => {
-                            match eng.link_object(master_h, oh) {
-                                .Ok(_) => {}
-                                .Err(err) => return .Err(ba_core.dom.ShimError.format(err))
-                            }
+                            dtc_link_collection_object(mut eng, master_h, oh, 0i64)?
                         }
                         .None => {}
                     }
@@ -3398,40 +3704,37 @@ priv fn dtc_set_id_override(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom.Ha
     }
 }
 
-priv fn dtc_object_override_target(doc: ba_commands.dom.MemDoc, refs: dtc_Refs, override_ref: Option<str>, self_name: str) -> Option<ba_core.dom.Handle> {
-    let old_opt: Option<u64> = match override_ref {
-        .Some(r) => {
-            match ba_core.str_rfind(r.clone(), ":") {
-                .Some(idx) => ba_commands.jv.parse_u64_opt(r[idx + 1u64..].trim())
-                .None => ba_commands.jv.parse_u64_opt(r.trim())
+priv fn dtc_object_override_target(doc: ba_commands.dom.MemDoc, refs: dtc_Refs, override_ref: Option<str>, self_name: str, self_h: ba_core.dom.Handle) -> Option<ba_core.dom.Handle> {
+    let parts = dtc_override_ref_parts(override_ref)
+    let old = parts.1
+    if old != 0u64 {
+        match refs.object_ids.lookup(old) {
+            .Some(h) => {
+                if h.old() != self_h.old() {
+                    return .Some(h)
+                }
             }
-        }
-        .None => Option<u64>.None
-    }
-    match old_opt {
-        .Some(old) => match refs.object_ids.lookup(old) {
-            .Some(h) => return .Some(h)
             .None => {}
+        }
+    }
+    match refs.objects_linked.lookup_str(self_name.clone()) {
+        .Some(h) => {
+            if h.old() != self_h.old() {
+                return .Some(h)
+            }
         }
         .None => {}
     }
     let oi = 0u64
     while oi < doc.objects.len() {
         let o = doc.objects[oi].clone()
-        if o.library is .Some(_) && o.name == self_name {
-            match refs.objects.lookup_str(o.name.clone()) {
-                .Some(h) => return .Some(h)
+        oi += 1u64
+        if !o.is_override && o.library is .Some(_) && o.name == self_name {
+            match refs.object_ids.lookup(o.id) {
+                .Some(h) => if h.old() != self_h.old() { return .Some(h) },
                 .None => {}
             }
         }
-        oi += 1u64
-    }
-    match old_opt {
-        .Some(old) => match refs.object_ids.lookup(old) {
-            .Some(h) => return .Some(h)
-            .None => {}
-        }
-        .None => {}
     }
     Option<ba_core.dom.Handle>.None
 }
@@ -3550,8 +3853,9 @@ priv fn dtc_apply_id_links(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.d
         let d = doc.collections[i].clone()
         match refs.collections.lookup_str(d.name.clone()) {
             .Some(h) => {
-                dtc_set_id_library(mut eng, h, d.library.clone(), refs)
-                if d.is_override {
+                if !d.is_override {
+                    dtc_set_id_library(mut eng, h, d.library.clone(), refs)
+                } else {
                     dtc_set_id_override(mut eng, h, Option<ba_core.dom.Handle>.None)
                 }
             }
@@ -3568,9 +3872,10 @@ priv fn dtc_apply_id_links(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.d
         }
         match h_opt {
             .Some(h) => {
-                dtc_set_id_library(mut eng, h, d.library.clone(), refs)
-                if d.is_override {
-                    let target = dtc_object_override_target(doc.clone(), refs, d.override_ref.clone(), d.name.clone())
+                if !d.is_override {
+                    dtc_set_id_library(mut eng, h, d.library.clone(), refs)
+                } else {
+                    let target = dtc_object_override_target(doc.clone(), refs, d.override_ref.clone(), d.name.clone(), h)
                     dtc_set_id_override(mut eng, h, target)
                 }
             }

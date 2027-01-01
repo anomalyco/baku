@@ -126,25 +126,35 @@ pub fn handle_search(mut ctx: ba_commands.state.CommandContext, params: std.json
     .Ok(result)
 }
 
+priv fn spec_describe_value(name: str) -> Option<std.json.Value> {
+    match ba_commands.spec_abi.SpecRegistry.find_describable(name) {
+        .Some(spec) => {
+            let o = ba_commands.jv.obj()
+            ba_commands.jv.set(mut o, "kind", ba_commands.jv.str_v("command"))
+            ba_commands.jv.set(mut o, "id", ba_commands.jv.str_v(name))
+            ba_commands.jv.set(mut o, "name", ba_commands.jv.str_v(spec.name))
+            ba_commands.jv.set(mut o, "category", ba_commands.jv.str_v(spec.category))
+            ba_commands.jv.set(mut o, "summary", ba_commands.jv.str_v(spec.summary))
+            ba_commands.jv.set(mut o, "description", ba_commands.jv.str_v(spec.description))
+            .Some(o)
+        }
+        .None => .None,
+    }
+}
+
 pub fn handle_describe(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let name: str = ba_commands.jv.text_req(params, "id", "Pass the schema entry id to describe, e.g. 'mesh.primitive_torus_add'.")?
     let kind_filter: Option<str> = ba_commands.jv.text_opt(params, "kind")?
-    let found: Option<std.json.Value> = ba_commands.svc.core.CoreSvc.schema_describe(name, kind_filter)
+    let found: Option<std.json.Value> = match ba_commands.svc.core.CoreSvc.schema_describe(name.clone(), kind_filter) {
+        .Ok(v) => v,
+        .Err(e) => match spec_describe_value(name.clone()) {
+            .Some(o) => .Some(o),
+            .None => return .Err(e),
+        },
+    }
     let desc_opt: Option<std.json.Value> = match found {
         .Some(d) => .Some(d),
-        .None => match ba_commands.spec_abi.SpecRegistry.find_describable(name) {
-            .Some(spec) => {
-                let o = ba_commands.jv.obj()
-                ba_commands.jv.set(mut o, "kind", ba_commands.jv.str_v("command"))
-                ba_commands.jv.set(mut o, "id", ba_commands.jv.str_v(name))
-                ba_commands.jv.set(mut o, "name", ba_commands.jv.str_v(spec.name))
-                ba_commands.jv.set(mut o, "category", ba_commands.jv.str_v(spec.category))
-                ba_commands.jv.set(mut o, "summary", ba_commands.jv.str_v(spec.summary))
-                ba_commands.jv.set(mut o, "description", ba_commands.jv.str_v(spec.description))
-                .Some(o)
-            }
-            .None => .None,
-        },
+        .None => spec_describe_value(name.clone()),
     }
     let .Some(first) = desc_opt else {
         return .Err(ba_commands.jv.err_not_found_hint("No schema entry named '$name'", "Use schema.search to look up the entry id, then describe it."))

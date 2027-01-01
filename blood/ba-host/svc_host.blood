@@ -1875,7 +1875,7 @@ priv fn sh_encode_start_frame(st: sh_RenderState, device: str) -> Vec<u8> {
 priv fn sh_encode_execute_frame(
     op: ba_commands.svc.types.RenderOp,
     params: std.json.Value,
-    exact_path: str,
+    document_path: str,
     revision: u64,
     digest: u64,
     routing: Vec<Option<str>>,
@@ -1890,7 +1890,7 @@ priv fn sh_encode_execute_frame(
     scene_inner_pairs.push(("revision", ba_core.j_u64(revision)))
     scene_inner_pairs.push(("digest", ba_core.j_u64(digest)))
     scene_inner_pairs.push(("routing", sh_routing_json(routing)))
-    scene_inner_pairs.push(("document_path", ba_core.j_str(exact_path)))
+    scene_inner_pairs.push(("document_path", ba_core.j_str(document_path)))
     let scene_inner = ba_core.j_obj(move scene_inner_pairs)
     let scene_outer_pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
     scene_outer_pairs.push(("Exact", scene_inner))
@@ -2073,6 +2073,11 @@ priv fn sh_render_dispatch(mut st: sh_RenderState, task: ba_commands.svc.types.R
     let exact_path_opt = task.exact_scene_path.clone()
     let op = task.op
     let params = task.params.clone()
+    let document_path: str = match ba_commands.jv.str_at(params.clone(), "__baku_document_path") {
+        .Some(s) => s,
+        .None => "",
+    }
+    ba_commands.jv.remove(mut params, "__baku_document_path")
     let revision = task.revision
     let digest = task.digest
     let routing = task.routing.clone()
@@ -2081,8 +2086,8 @@ priv fn sh_render_dispatch(mut st: sh_RenderState, task: ba_commands.svc.types.R
     let extensions = task.extensions.clone()
     let metal_tile_cap = task.metal_tile_cap
     let farm_job = task.farm_job.clone()
-    let exact_path = match exact_path_opt {
-        .Some(p) => p,
+    match exact_path_opt {
+        .Some(_) => {}
         .None => {
             return .Ok(ba_commands.svc.types.RenderExecOutcome {
                 rendered: false,
@@ -2102,7 +2107,7 @@ priv fn sh_render_dispatch(mut st: sh_RenderState, task: ba_commands.svc.types.R
         .Ok(()) => {}
         .Err(e) => return .Err(e),
     }
-    let frame = sh_encode_execute_frame(op, params, exact_path, revision, digest, routing, scratch, frames, extensions, metal_tile_cap, farm_job, cfg.clone())
+    let frame = sh_encode_execute_frame(op, params, document_path, revision, digest, routing, scratch, frames, extensions, metal_tile_cap, farm_job, cfg.clone())
     let monitor_stall = match op {
         .Frame => true,
         .Preview => true,

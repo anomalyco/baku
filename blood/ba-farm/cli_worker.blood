@@ -495,8 +495,20 @@ priv fn cworker_read_piped_ticket() -> str needs { FarmOs } fails { FarmError } 
         }
         line.push(byte)
     }
+    // Windows PowerShell prepends a UTF-8 BOM when piping text to a native
+    // executable; strip a leading BOM before validating the ticket line.
+    let start: u64 = 0u64
+    if line.len() >= 3u64 && line[0u64] == 239u8 && line[1u64] == 187u8 && line[2u64] == 191u8 {
+        start = 3u64
+    }
+    let cleaned = Vec.new<u8>()
+    let ci: u64 = start
+    while ci < line.len() {
+        cleaned.push(line[ci])
+        ci = ci + 1u64
+    }
     let text = try {
-        std.text.from_utf8_slice(line)?
+        std.text.from_utf8_slice(cleaned)?
     } catch {
         std.Malformed { .. } => fail cworker_valid_err(
             "the ticket on stdin is not text",

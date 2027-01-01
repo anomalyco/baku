@@ -97,9 +97,11 @@ priv struct SolvePlan {
     pub receivers: Vec<str>
     pub solids: Vec<str>
     pub volumes: Vec<str>
+    pub material: str
     pub cell: f32
     pub bounds: Option<Bounds>
     pub depth_m: f32
+    pub params: std.json.Value
     pub output_dir: str
     pub frame_start: i64
     pub frame_end: i64
@@ -149,7 +151,7 @@ pub fn handle_solve(mut ctx: ba_commands.state.CommandContext, params: std.json.
 }
 
 /// `bake.physics` with kind SNOW: the request range and object filter frame `gpu_snow`.
-pub fn bake(mut ctx: ba_commands.state.CommandContext, objects: [str], frame_start: i32, frame_end: i32, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+pub fn bake(mut ctx: ba_commands.state.CommandContext, objects: [str], frame_start: i32, frame_end: i32, frame_step: i32, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let p: std.json.Value = match params {
         .Null => ba_commands.jv.obj(),
         .Object { .. } => params.clone(),
@@ -159,7 +161,7 @@ pub fn bake(mut ctx: ba_commands.state.CommandContext, objects: [str], frame_sta
     let range = FixedRange {
         start: frame_start.to_i64(),
         end: frame_end.to_i64(),
-        step: 1i64,
+        step: frame_step.to_i64(),
         overwrite: overwrite,
     }
     let plan = plan_solve(ctx.engine, p, objects, .Some(range))?
@@ -331,7 +333,7 @@ priv fn plan_solve(engine: ba_commands.dom.NativeEngine, params: std.json.Value,
     if receivers.is_empty() && volumes.is_empty() {
         return .Err(validation("snow.solve needs at least one receiver or volume object", "Name cover-receiving mesh objects in receivers, or loose-snow mesh objects in volumes."))
     }
-    validate_material(params)?
+    let material = validate_material(params)?
     let cell = match get_non_null(params, "cell") {
         .None => 0.02f32,
         .Some(v) => positive(v, "cell")?,
@@ -369,9 +371,11 @@ priv fn plan_solve(engine: ba_commands.dom.NativeEngine, params: std.json.Value,
                 receivers: receivers,
                 solids: solids,
                 volumes: volumes,
+                material: material,
                 cell: cell,
                 bounds: bounds,
                 depth_m: depth_m,
+                params: params.clone(),
                 output_dir: output_dir,
                 frame_start: fs,
                 frame_end: fe,
@@ -407,9 +411,11 @@ priv fn plan_solve(engine: ba_commands.dom.NativeEngine, params: std.json.Value,
         receivers: receivers,
         solids: solids,
         volumes: volumes,
+        material: material,
         cell: cell,
         bounds: bounds,
         depth_m: depth_m,
+        params: params.clone(),
         output_dir: output_dir,
         frame_start: fs,
         frame_end: fe,
@@ -473,6 +479,10 @@ priv fn run_solve(mut ctx: ba_commands.state.CommandContext, plan: SolvePlan) ->
     if ctx.is_cancelled() {
         return .Err(cancelled())
     }
+    let receiver_meshes = sample_tri_meshes(mut ctx.engine, plan.receivers.view_of(), fs32)?
+    let volume_meshes = sample_tri_meshes(mut ctx.engine, plan.volumes.view_of(), fs32)?
+    let solid_meshes = sample_tri_meshes(mut ctx.engine, plan.solids.view_of(), fs32)?
+    let gravity = ba_commands.physics.scene.gravity(ctx.engine)
     let req = ba_commands.svc.types.SnowSolveReq {
         frame_start: fs32,
         frame_end: fe32,
@@ -484,6 +494,15 @@ priv fn run_solve(mut ctx: ba_commands.state.CommandContext, plan: SolvePlan) ->
         seed: 0u32,
         output_dir: out_dir.clone(),
         overwrite: plan.overwrite,
+        material: plan.material.clone(),
+        depth_m: plan.depth_m,
+        params_json: plan.params.clone(),
+        receiver_meshes: receiver_meshes,
+        volume_meshes: volume_meshes,
+        solid_meshes: solid_meshes,
+        solid_names: plan.solids.clone(),
+        gravity: gravity,
+        has_gravity: true,
     }
     let started_ns = std.sys.Clock.now()
     let resp = ba_commands.svc.gpu_sim.SnowGpuSvc.solve(req)?
@@ -751,6 +770,70 @@ priv fn sample_bounds_at(engine: ba_commands.dom.NativeEngine, names: [str]) -> 
         (.Some(a), .Some(b)) => .Ok(.Some(Bounds { min: a, max: b })),
         _ => .Ok(.None),
     }
+}
+
+priv fn snow_world_tri(engine: ba_commands.dom.NativeEngine, name: str) -> Result<ba_commands.svc.types.TriMesh, ba_protocol.CommandError> {
+    let em = match engine.evaluated_mesh_named(name) {
+        .Ok(m) => m,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("evaluating snow object", err)),
+    }
+    let world = engine.world_matrix_of(name)
+    let aff = ba_commands.math.Mat4.to_affine(world)
+    let positions = Vec.new<[f32; 3]>()
+    for p in em.positions {
+        positions.push(ba_commands.math.affine_transform_point_f32(aff, p))
+    }
+    let mirrored = ba_commands.math.Mat4.det(world) < 0.0f64
+    let triangles = Vec.new<[u32; 3]>()
+    for t in em.triangles {
+        if mirrored {
+            triangles.push([t[0], t[2], t[1]])
+        } else {
+            triangles.push(t)
+        }
+    }
+    let normals = Vec.new<[f32; 3]>()
+    let uvs = Vec.new<[f32; 2]>()
+    let material_indices = Vec.new<u32>()
+    .Ok(ba_commands.svc.types.TriMesh {
+        positions: positions,
+        triangles: triangles,
+        normals: normals,
+        uvs: uvs,
+        material_indices: material_indices,
+    })
+}
+
+priv fn sample_tri_meshes(mut engine: ba_commands.dom.NativeEngine, names: [str], frame: i32) -> Result<Vec<ba_commands.svc.types.TriMesh>, ba_protocol.CommandError> {
+    if names.len() == 0u64 {
+        return .Ok(Vec.new<ba_commands.svc.types.TriMesh>())
+    }
+    let saved = engine.frame()
+    match engine.frame_set(frame) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("setting the snow sample frame", err)),
+    }
+    let out = Vec.new<ba_commands.svc.types.TriMesh>()
+    let failure: Option<ba_protocol.CommandError> = .None
+    for i in 0..names.len() {
+        match snow_world_tri(engine, names[i]) {
+            .Ok(mesh) => out.push(mesh),
+            .Err(e) => {
+                failure = .Some(e)
+                break
+            }
+        }
+    }
+    let restore = engine.frame_set(saved)
+    match failure {
+        .Some(e) => return .Err(e),
+        .None => {}
+    }
+    match restore {
+        .Ok(_) => {},
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("restoring the frame after snow sampling", err)),
+    }
+    .Ok(out)
 }
 
 priv fn expand_point(lo_opt: Option<[f32; 3]>, hi_opt: Option<[f32; 3]>, p: [f32; 3]) -> (Option<[f32; 3]>, Option<[f32; 3]>) {
@@ -1650,7 +1733,7 @@ priv fn snow_material_validate(m: SnowMaterialValues) -> Result<(), ba_protocol.
     .Ok(())
 }
 
-priv fn validate_material(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+priv fn validate_material(params: std.json.Value) -> Result<str, ba_protocol.CommandError> {
     let mut_name = "packed"
     match get_non_null(params, "material") {
         .None => {},
@@ -1735,7 +1818,7 @@ priv fn validate_material(params: std.json.Value) -> Result<(), ba_protocol.Comm
         },
     }
     snow_material_validate(m)?
-    .Ok(())
+    .Ok(mut_name)
 }
 
 priv fn validate_cover(params: std.json.Value, depth_m: f32) -> Result<(), ba_protocol.CommandError> {

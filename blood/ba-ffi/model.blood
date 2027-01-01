@@ -396,10 +396,20 @@ priv fn model_vertex_normals(positions: [[f32; 3]], indices: [u32]) -> Vec<[f32;
         let pa = Vec3.from_arr(positions[i0])
         let pb = Vec3.from_arr(positions[i1])
         let pc = Vec3.from_arr(positions[i2])
-        let n = pb.sub(pa).cross(pc.sub(pa))
-        acc[i0] = acc[i0].add(n)
-        acc[i1] = acc[i1].add(n)
-        acc[i2] = acc[i2].add(n)
+        let n = pb.sub(pa).cross(pc.sub(pa)).try_normalize() ?? Vec3.zero()
+        if n.len_sq() <= 0.0f32 { continue }
+        let u1 = pb.sub(pa).try_normalize() ?? Vec3.zero()
+        let v1 = pc.sub(pa).try_normalize() ?? Vec3.zero()
+        let a0 = std.f32.acos(std.f32.clamp(u1.dot(v1), -1.0f32, 1.0f32))
+        let u2 = pa.sub(pb).try_normalize() ?? Vec3.zero()
+        let v2 = pc.sub(pb).try_normalize() ?? Vec3.zero()
+        let a1 = std.f32.acos(std.f32.clamp(u2.dot(v2), -1.0f32, 1.0f32))
+        let u3 = pa.sub(pc).try_normalize() ?? Vec3.zero()
+        let v3 = pb.sub(pc).try_normalize() ?? Vec3.zero()
+        let a2 = std.f32.acos(std.f32.clamp(u3.dot(v3), -1.0f32, 1.0f32))
+        acc[i0] = acc[i0].add(n.scale(a0))
+        acc[i1] = acc[i1].add(n.scale(a1))
+        acc[i2] = acc[i2].add(n.scale(a2))
     }
     let out = Vec.with_capacity<[f32; 3]>(positions.len())
     for n in acc {
@@ -2334,6 +2344,117 @@ priv fn model_merge_geom(positions_in: [[f32; 3]], indices_in: [u32], distance: 
     ModelWeldResult { positions: new_positions, indices: new_indices, kept_tris: kept_tris }
 }
 
+priv fn model_weld_mirror_geom(positions_in: [[f32; 3]], indices_in: [u32], axis_mask: u32, distance: f32) -> ModelWeldResult fails { FfiError } {
+    if !std.f32.is_finite(distance) || distance <= 0.0f32 {
+        fail err_invalid("invalid merge distance")
+    }
+    model_validate_geom(positions_in, indices_in)?
+    let n = positions_in.len()
+    let tc = indices_in.len() / 3u64
+    let radius = distance.to_f64()
+    let radius2 = radius * radius
+    let snapped = Vec.with_capacity<[f32; 3]>(n)
+    let seam = Vec.with_capacity<bool>(n)
+    for i in 0u64..n {
+        let p = positions_in[i]
+        let q = [p[0u64], p[1u64], p[2u64]]
+        let is_seam = false
+        for axis in 0u64..3u64 {
+            let bit = 1u32 << axis.to_u32()
+            if (axis_mask & bit) != 0u32 {
+                if std.f32.abs(q[axis]) <= distance {
+                    q[axis] = 0.0f32
+                    is_seam = true
+                }
+            }
+        }
+        snapped.push(q)
+        seam.push(is_seam)
+    }
+    let map = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { map.push(i.to_u32()) }
+    let cells = Map.new<u64, Vec<u32>>()
+    for i in 0u64..n {
+        if !seam[i] { continue }
+        let p = Vec3.from_arr(snapped[i])
+        let cell_x = std.f64.floor(p.x.to_f64() / radius).to_i64()
+        let cell_y = std.f64.floor(p.y.to_f64() / radius).to_i64()
+        let cell_z = std.f64.floor(p.z.to_f64() / radius).to_i64()
+        let target: i64 = i.to_i64()
+        for dx in 0u64..3u64 {
+            let ox = dx.to_i64() - 1i64
+            for dy in 0u64..3u64 {
+                let oy = dy.to_i64() - 1i64
+                for dz in 0u64..3u64 {
+                    let oz = dz.to_i64() - 1i64
+                    let key = model_cell_key(cell_x + ox, cell_y + oy, cell_z + oz)
+                    if cells.lookup(key) is .Some(list) {
+                        for j in list {
+                            let q = snapped[j.to_u64()]
+                            let ddx = p.x.to_f64() - q[0u64].to_f64()
+                            let ddy = p.y.to_f64() - q[1u64].to_f64()
+                            let ddz = p.z.to_f64() - q[2u64].to_f64()
+                            if ddx * ddx + ddy * ddy + ddz * ddz <= radius2 {
+                                let jt = j.to_i64()
+                                if jt < target { target = jt }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if target == i.to_i64() {
+            let key = model_cell_key(cell_x, cell_y, cell_z)
+            if cells.lookup(key) is .Some(list) {
+                list.push(i.to_u32())
+                cells.insert(key, move list)
+            } else {
+                let list = Vec.new<u32>()
+                list.push(i.to_u32())
+                cells.insert(key, move list)
+            }
+            map[i] = i.to_u32()
+        } else {
+            map[i] = target.to_u32()
+        }
+    }
+    let rep_new = Vec.filled<u32>(n, MODEL_U32_SENTINEL)
+    let new_positions = Vec.new<[f32; 3]>()
+    let new_indices = Vec.new<u32>()
+    let kept_tris = Vec.new<u64>()
+    for t in 0u64..tc {
+        let r0 = map[indices_in[t * 3u64].to_u64()].to_u64()
+        let r1 = map[indices_in[t * 3u64 + 1u64].to_u64()].to_u64()
+        let r2 = map[indices_in[t * 3u64 + 2u64].to_u64()].to_u64()
+        if r0 == r1 || r1 == r2 || r0 == r2 { continue }
+        let n0 = if rep_new[r0] == MODEL_U32_SENTINEL {
+            let id = new_positions.len().to_u32()
+            rep_new[r0] = id
+            new_positions.push(snapped[r0])
+            id
+        } else { rep_new[r0] }
+        let n1 = if rep_new[r1] == MODEL_U32_SENTINEL {
+            let id = new_positions.len().to_u32()
+            rep_new[r1] = id
+            new_positions.push(snapped[r1])
+            id
+        } else { rep_new[r1] }
+        let n2 = if rep_new[r2] == MODEL_U32_SENTINEL {
+            let id = new_positions.len().to_u32()
+            rep_new[r2] = id
+            new_positions.push(snapped[r2])
+            id
+        } else { rep_new[r2] }
+        model_tri(mut new_indices, n0, n1, n2)
+        kept_tris.push(t)
+    }
+    if new_indices.is_empty() {
+        fail err_invalid("bmesh operation produced empty mesh")
+    }
+    model_validate_geom(new_positions.view_of(), new_indices.view_of())?
+    ModelWeldResult { positions: new_positions, indices: new_indices, kept_tris: kept_tris }
+}
+
 priv fn model_mirror_geom(geom: ModelGeom, axis: u32, about: f32) -> ModelGeom fails { FfiError } {
     if axis > 2u32 || !std.f32.is_finite(about) {
         fail err_invalid("invalid mirror axis or position")
@@ -2676,12 +2797,19 @@ priv fn model_live_name_used(st: SceneState, name: str) -> bool {
     false
 }
 
+priv fn model_mesh_name_used(st: SceneState, name: str) -> bool {
+    for mi in 0u64..st.meshes.len() {
+        if st.meshes[mi].name == name { return true }
+    }
+    false
+}
+
 priv fn model_unique_name(st: SceneState, base: str) -> str {
-    if !model_live_name_used(st, base) { return base.clone() }
+    if !model_live_name_used(st, base) && !model_mesh_name_used(st, base) { return base.clone() }
     let n: u32 = 1u32
     while true {
         let cand = format_suffix_3(base.clone(), n)
-        if !model_live_name_used(st, cand) { return cand }
+        if !model_live_name_used(st, cand) && !model_mesh_name_used(st, cand) { return cand }
         n += 1u32
     }
     base.clone()
@@ -2693,13 +2821,17 @@ priv fn model_insert_mesh(
     move geom: ModelGeom,
     smooth: bool,
 ) -> u32 fails { FfiError } {
-    if name == "Camera" || name == "Light" {
-        fail err_invalid("invalid or duplicate mesh name")
-    }
-    if model_live_name_used(st, name) {
-        fail err_invalid("invalid or duplicate mesh name")
-    }
     let final_name = name.clone()
+    if !st.is_engine {
+        if name == "Camera" || name == "Light" {
+            fail err_invalid("invalid or duplicate mesh name")
+        }
+        if model_live_name_used(st, name) {
+            fail err_invalid("invalid or duplicate mesh name")
+        }
+    } else {
+        final_name = model_unique_name(st, name)
+    }
     model_validate_geom(geom.positions.view_of(), geom.indices.view_of())?
     let mid = st.alloc_id()?
     let oid = st.alloc_obj_id()?
@@ -3500,7 +3632,7 @@ priv fn model_scene_mesh_mirror_axes(mut st: SceneState, id: u32, axis_mask: u32
             }
         }
     }
-    let merged = model_merge_geom(positions.view_of(), indices.view_of(), 1e-4f32)?
+    let merged = model_weld_mirror_geom(positions.view_of(), indices.view_of(), axis_mask, 1e-4f32)?
     let final_mats = Vec.with_capacity<u32>(merged.kept_tris.len())
     if !old_mats.is_empty() {
         for ti in 0u64..merged.kept_tris.len() {
@@ -3591,6 +3723,9 @@ priv fn model_scene_mesh_add_modifier(
         BA_MOD_DISPLACE => {
             p1 = 0.5f32
             if count == 0u32 { count = 1u32 }
+        },
+        BA_MOD_MASK => {
+            if p0 == 0.0f32 { p0 = 0.5f32 }
         },
         _ => {},
     }

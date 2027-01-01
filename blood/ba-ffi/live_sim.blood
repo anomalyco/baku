@@ -1198,6 +1198,153 @@ priv fn ls_liquid_positions(source: LiquidSource, frame: u32) -> Vec<[f32; 3]> n
 // SimBackendLive
 // ============================================================================
 
+// ---- Lazy garment sidecar state ----
+
+priv fn ls_shot_path(root: str) -> str {
+    path_join(root.clone(), "garment_lazy.gshot".clone())
+}
+
+priv fn ls_report_path(root: str) -> str {
+    path_join(root.clone(), "garment_lazy.greport".clone())
+}
+
+priv fn ls_report_encode(stats: BaGarmentStats) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    b.push_str("GREPORT1")
+    b.push_u32_le(stats.frame)
+    b.push_u32_le(stats.vertices)
+    b.push_u32_le(stats.triangles)
+    b.push_u32_le(stats.solved)
+    b.push_u32_le(stats.loaded)
+    b.push_u32_le(stats.damaged)
+    b.push_u32_le(std.f32.to_bits(stats.solve_ms))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ls_report_decode(data: [u8]) -> Option<BaGarmentStats> {
+    if data.len() < 36u64 { return .None }
+    let magic = std.bytes.of_str("GREPORT1")
+    for i in 0u64..8u64 {
+        if data[i] != magic[i] { return .None }
+    }
+    .Some(BaGarmentStats {
+        frame: load_u32_le(data, 8u64)
+        vertices: load_u32_le(data, 12u64)
+        triangles: load_u32_le(data, 16u64)
+        solved: load_u32_le(data, 20u64)
+        loaded: load_u32_le(data, 24u64)
+        damaged: load_u32_le(data, 28u64)
+        crossings: 0u32
+        inside: 0u32
+        warp: [0.0f32, 0.0f32]
+        weft: [0.0f32, 0.0f32]
+        solve_ms: std.f32.from_bits(load_u32_le(data, 32u64))
+    })
+}
+
+priv fn ls_report_read(root: str) -> Option<BaGarmentStats> needs { std.sys.Fs } {
+    let res = try std.sys.Fs.read(ls_report_path(root))
+    match res {
+        .Ok(bytes) => ls_report_decode(bytes.view_of()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ls_report_write(root: str, stats: BaGarmentStats) needs { std.sys.Fs } fails { FfiError } {
+    let bytes = ls_report_encode(stats)
+    try {
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.Fs.write_atomic(ls_report_path(root), bytes.view_of())?
+    } catch {
+        e => fail err_io_sys(e)
+    }
+}
+
+priv fn ls_shot_sidecar_exists(root: str) -> bool needs { std.sys.Fs } {
+    let p = ls_shot_path(root)
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn ls_lazy_resolve(root: str, frame: u32) -> GarmentSolveResult needs { graphics.gpu.Gpu, std.sys.Fs } fails { FfiError } {
+    let shot_bytes: Vec<u8> = try {
+        std.sys.Fs.read(ls_shot_path(root.clone()))?
+    } catch {
+        e => fail err_io_sys(e)
+    }
+    let shot = garment_shot_decode(shot_bytes.view_of())?
+    let gcount = shot.garments.len()
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+    let session = ba_cloth_gpu.garment.cache.Session.new(shot.clone(), Option<str>.Some(root.clone())) catch {
+        e => fail ls_cloth_err(e)
+    }
+    let pts = ba_cloth_gpu.garment.cache.Session.frame(mut session, mut runner, mut cache, frame) catch {
+        e => fail ls_cloth_err(e)
+    }
+    let per = Vec.with_capacity<Vec<[f32; 3]>>(gcount)
+    let offset: u64 = 0u64
+    for gi in 0u64..gcount {
+        let n = shot.garments[gi].positions.len()
+        let inv = match shot.cloth[gi].matrix(frame) {
+            .Some(m16) => match (Mat4 { m: m16 }).inverse_affine() {
+                .Some(inv_m) => inv_m,
+                .None => Mat4.identity(),
+            },
+            .None => Mat4.identity(),
+        }
+        let row = Vec.with_capacity<[f32; 3]>(n)
+        for k in 0u64..n {
+            if offset + k < pts.len() {
+                let lp = inv.transform_point(Vec3.from_arr(pts[offset + k]))
+                row.push(lp.to_arr())
+            } else {
+                row.push([0.0f32, 0.0f32, 0.0f32])
+            }
+        }
+        per.push(row)
+        offset = offset + n
+    }
+    let rep = ba_cloth_gpu.garment.cache.Session.report(session)
+    ba_cloth_gpu.garment.cache.Session.destroy(move session, mut runner, mut cache)
+    let base = match ls_report_read(root.clone()) {
+        .Some(v) => v,
+        .None => BaGarmentStats {
+            frame: 0u32
+            vertices: 0u32
+            triangles: 0u32
+            solved: 0u32
+            loaded: 0u32
+            damaged: 0u32
+            crossings: 0u32
+            inside: 0u32
+            warp: [0.0f32, 0.0f32]
+            weft: [0.0f32, 0.0f32]
+            solve_ms: 0.0f32
+        },
+    }
+    let stats = BaGarmentStats {
+        frame: rep.frame
+        vertices: if rep.vertices > 0u32 { rep.vertices } else { base.vertices }
+        triangles: if rep.triangles > 0u32 { rep.triangles } else { base.triangles }
+        solved: base.solved + rep.solved
+        loaded: base.loaded + rep.loaded
+        damaged: base.damaged + rep.damaged
+        crossings: 0u32
+        inside: 0u32
+        warp: [0.0f32, 0.0f32]
+        weft: [0.0f32, 0.0f32]
+        solve_ms: rep.solve_ms
+    }
+    ls_report_write(root, stats)?
+    let frames = Vec.new<(u32, Vec<Vec<[f32; 3]>>)>()
+    frames.push((frame, per))
+    GarmentSolveResult { stats: stats, frames: frames }
+}
+
 pub layer SimBackendLive: SimBackend needs {
     FfiOs,
     std.Unsafe,
@@ -2940,7 +3087,24 @@ pub layer SimBackendLive: SimBackend needs {
     }
 
     fn solve_garment_system(source: GarmentSource) -> GarmentSolveResult fails { FfiError } {
+        match source.cache_dir.clone() {
+            .Some(root) => {
+                if ls_shot_sidecar_exists(root.clone()) {
+                    let frame = match ls_report_read(root.clone()) {
+                        .Some(rep) => rep.frame,
+                        .None => 0u32,
+                    }
+                    let resolved = try ls_lazy_resolve(root, frame)
+                    match resolved {
+                        .Ok(v) => return v,
+                        .Err(e) => fail e.clone(),
+                    }
+                }
+            },
+            .None => {},
+        }
         let spec_opt = source.spec
+
         let cfg = source.config
         if spec_opt is .None {
             let res = ls_run_garments(cfg, .None, Vec.new<str>(), .None, std.num.max(source.mesh_ids.len(), 1u64))?
@@ -3049,6 +3213,44 @@ pub layer SimBackendLive: SimBackend needs {
     fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError } {
         if !ba_host.gpu_available() { fail err_engine("garment simulation requires a hardware GPU") }
         let shot = req.shot
+        let cache_opt = req.cache_dir.clone()
+        if cache_opt is .Some(root) {
+            if (shot.settle & 0x80000000u32) != 0u32 {
+                let req_frame = shot.settle & 0x7FFFFFFFu32
+                let resolved = try ls_lazy_resolve(root, req_frame)
+                match resolved {
+                    .Ok(v) => return v,
+                    .Err(e) => fail e.clone(),
+                }
+            }
+            let bytes = garment_shot_encode(shot)?
+            let shot2 = garment_shot_decode(bytes.view_of())?
+            let session = ba_cloth_gpu.garment.cache.Session.new(shot2.clone(), Option<str>.Some(root.clone())) catch {
+                e => fail ls_cloth_err(e)
+            }
+            let rep = ba_cloth_gpu.garment.cache.Session.report(session)
+            try {
+                std.sys.Fs.make_dir_all(root.clone())?
+                std.sys.Fs.write_atomic(ls_shot_path(root.clone()), bytes.view_of())?
+            } catch {
+                e => fail err_io_sys(e)
+            }
+            let stats = BaGarmentStats {
+                frame: rep.frame,
+                vertices: rep.vertices,
+                triangles: rep.triangles,
+                solved: 0u32,
+                loaded: 0u32,
+                damaged: 0u32,
+                crossings: 0u32,
+                inside: 0u32,
+                warp: [0.0f32, 0.0f32],
+                weft: [0.0f32, 0.0f32],
+                solve_ms: 0.0f32,
+            }
+            ls_report_write(root, stats)?
+            return GarmentSolveResult { stats: stats, frames: Vec.new<(u32, Vec<Vec<[f32; 3]>>)>() }
+        }
         let last = ba_cloth_gpu.garment.cache.Shot.last_frame(shot.clone())
         if last == std.u32.MAX { fail err_invalid("garment last frame overflow") }
         let gcount = shot.garments.len()

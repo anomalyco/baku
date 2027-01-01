@@ -387,8 +387,8 @@ priv fn emitted_mesh_vertices(mesh: ba_commands.assets.model.Mesh) -> u64 {
             let c2 = cbase + k + 1u64
             let corners = [c0, c1, c2]
             for cpos in 0..3u64 {
-                let ci = mesh.corners[corners[cpos]].to_u64()
-                let vi = ci
+                let ci = corners[cpos]
+                let vi = mesh.corners[ci].to_u64()
                 let n0: [f32; 3] = if has_normals {
                     if normals_corner {
                         if ci < mesh.normals.len() { mesh.normals[ci] } else { [0.0f32, 0.0f32, 1.0f32] }
@@ -666,12 +666,18 @@ priv fn export_dangling(files: ba_commands.assets.files.FileAccess, path: str) -
             }
         }
     }
-    if ba_commands.path.is_symlink(logical) && !ba_commands.path.exists(logical) {
-        return .Err(export_failed("'${logical}' is a symbolic link to nothing; export to its target or remove it"))
+    if ba_commands.path.is_symlink(logical) {
+        match ba_commands.path.stat_follow(logical) {
+            .Ok(_) => {}
+            .Err(_) => return .Err(export_failed("'${logical}' is a symbolic link to nothing; export to its target or remove it")),
+        }
     }
     let given: str = files.locate(path)?
-    if ba_commands.path.is_symlink(given) && !ba_commands.path.exists(given) {
-        return .Err(export_failed("'${given}' is a symbolic link to nothing; export to its target or remove it"))
+    if ba_commands.path.is_symlink(given) {
+        match ba_commands.path.stat_follow(given) {
+            .Ok(_) => {}
+            .Err(_) => return .Err(export_failed("'${given}' is a symbolic link to nothing; export to its target or remove it")),
+        }
     }
     .Ok(())
 }
@@ -924,7 +930,7 @@ pub fn export_to_outputs(
                 return .Err(export_invalid("frame range is outside the frame range", "Pass frame_start and frame_end inside the 32-bit frame range."))
             }
             let fps = export_scene_fps(e)
-            let wrote = ba_commands.assets.animation.write_gltf(e, mut root, mut bin, mode, y_up, span.0.to_i32(), span.1.to_i32(), fps, false)?
+            let wrote = ba_commands.assets.animation.write_gltf(e, mut root, mut bin, mode, y_up, span.0.to_i32(), span.1.to_i32(), fps, false, ranged)?
             if wrote == 0u64 && (animations_opt is .Some(true) || ranged) && (mode == ba_commands.assets.animation.AnimationMode.Actions || mode == ba_commands.assets.animation.AnimationMode.Scene) {
                 warnings.push("no object moves between frames ${span.0} and ${span.1}: no animation was written")
             }

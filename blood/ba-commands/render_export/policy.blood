@@ -57,7 +57,7 @@ pub fn ExportError.denied(path: str) -> ExportError {
         code: ASSET_OUTSIDE_ROOT,
         message: "asset outside allowed root",
         path: .Some(path.clone()),
-        detail: .None,
+        detail: .Some(path.clone()),
     }
 }
 
@@ -84,7 +84,7 @@ pub fn ExportError.local_detail(e: ExportError) -> Option<str> {
     let path_c: Option<str> = e.path.clone()
     match detail_c {
         .Some(d) => match path_c {
-            .Some(p) => .Some("${p}: ${d}"),
+            .Some(p) => if p == d { .Some(d.clone()) } else { .Some("${p}: ${d}") },
             .None => .Some(d.clone()),
         },
         .None => match path_c {

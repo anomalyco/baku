@@ -2718,25 +2718,403 @@ priv fn sm_fbx_write_internal(model: ba_commands.assets.model.Model, fps: f64) -
     bytes
 }
 
+priv struct SmDracoAttr {
+    att_type: u8
+    data_type: u8
+    components: u8
+    normalized: u8
+    unique_id: u64
+    decoder_type: u8
+}
+
+priv fn sm_draco_push_u32_le(mut v: Vec<u8>, x: u32) {
+    let x64 = x.to_u64()
+    v.push((x64 & 0xFFu64).to_u8())
+    v.push(((x64 >> 8u64) & 0xFFu64).to_u8())
+    v.push(((x64 >> 16u64) & 0xFFu64).to_u8())
+    v.push(((x64 >> 24u64) & 0xFFu64).to_u8())
+}
+
+priv fn sm_draco_push_u16_le(mut v: Vec<u8>, x: u16) {
+    let x64 = x.to_u64()
+    v.push((x64 & 0xFFu64).to_u8())
+    v.push(((x64 >> 8u64) & 0xFFu64).to_u8())
+}
+
+priv fn sm_draco_push_f32_le(mut v: Vec<u8>, x: f32) {
+    let bits: u32 = if x == 0.0f32 { 0u32 } else { std.f32.to_bits(x) }
+    sm_draco_push_u32_le(mut v, bits)
+}
+
+priv fn sm_draco_push_varuint(mut v: Vec<u8>, value: u64) {
+    let x = value
+    loop {
+        let chunk = (x & 0x7fu64).to_u8()
+        let rest = x >> 7u64
+        if rest != 0u64 {
+            v.push(chunk | 0x80u8)
+            x = rest
+        } else {
+            v.push(chunk)
+            break
+        }
+    }
+}
+
+priv fn sm_draco_encode(mesh: ba_commands.svc.types.DracoMesh, opts: ba_commands.svc.types.DracoOptions) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    let _ = opts
+    let vcount = mesh.positions.len()
+    if vcount == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint("Draco encode: mesh has no positions", "Pass a mesh with at least one vertex."))
+    }
+    let flat = Vec.new<u32>()
+    if mesh.triangles.len() > 0u64 {
+        let ti = 0u64
+        while ti < mesh.triangles.len() {
+            let tri = mesh.triangles[ti]
+            flat.push(tri[0])
+            flat.push(tri[1])
+            flat.push(tri[2])
+            ti = ti + 1u64
+        }
+    } else {
+        let ii = 0u64
+        while ii < mesh.indices.len() {
+            flat.push(mesh.indices[ii])
+            ii = ii + 1u64
+        }
+    }
+    if flat.len() == 0u64 || flat.len() % 3u64 != 0u64 {
+        return .Err(ba_commands.jv.err_val_hint("Draco encode: mesh has no triangle indices", "Pass a triangle mesh with indices."))
+    }
+    let ii2 = 0u64
+    while ii2 < flat.len() {
+        if flat[ii2].to_u64() >= vcount {
+            return .Err(ba_commands.jv.err_val_hint("Draco encode: triangle index out of range", "Check the mesh indices."))
+        }
+        ii2 = ii2 + 1u64
+    }
+    let num_faces = flat.len() / 3u64
+    let out = Vec.with_capacity<u8>(64u64 + flat.len() * 2u64 + vcount * 48u64)
+    out.push(68u8)
+    out.push(82u8)
+    out.push(65u8)
+    out.push(67u8)
+    out.push(79u8)
+    out.push(2u8)
+    out.push(2u8)
+    out.push(1u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    sm_draco_push_varuint(mut out, num_faces)
+    sm_draco_push_varuint(mut out, vcount)
+    out.push(1u8)
+    let fi = 0u64
+    while fi < num_faces {
+        let jj = 0u64
+        while jj < 3u64 {
+            let idx = flat[fi * 3u64 + jj]
+            let idx64 = idx.to_u64()
+            if vcount < 256u64 {
+                out.push(idx64.to_u8())
+            } else if vcount < 65536u64 {
+                sm_draco_push_u16_le(mut out, idx64.to_u16())
+            } else if vcount < 2097152u64 {
+                sm_draco_push_varuint(mut out, idx64)
+            } else {
+                sm_draco_push_u32_le(mut out, idx)
+            }
+            jj = jj + 1u64
+        }
+        fi = fi + 1u64
+    }
+    out.push(1u8)
+    sm_draco_push_varuint(mut out, 4u64)
+    let types = [0u8, 1u8, 3u8, 2u8]
+    let comps = [3u8, 3u8, 2u8, 4u8]
+    let ai = 0u64
+    while ai < 4u64 {
+        out.push(types[ai])
+        out.push(9u8)
+        out.push(comps[ai])
+        out.push(0u8)
+        sm_draco_push_varuint(mut out, ai)
+        ai = ai + 1u64
+    }
+    let di = 0u64
+    while di < 4u64 {
+        out.push(0u8)
+        di = di + 1u64
+    }
+    let vi = 0u64
+    while vi < vcount {
+        let p = if vi < mesh.positions.len() { mesh.positions[vi] } else { [0.0f32, 0.0f32, 0.0f32] }
+        sm_draco_push_f32_le(mut out, p[0])
+        sm_draco_push_f32_le(mut out, p[1])
+        sm_draco_push_f32_le(mut out, p[2])
+        vi = vi + 1u64
+    }
+    let ni = 0u64
+    while ni < vcount {
+        let n = if ni < mesh.normals.len() { mesh.normals[ni] } else { [0.0f32, 0.0f32, 1.0f32] }
+        sm_draco_push_f32_le(mut out, n[0])
+        sm_draco_push_f32_le(mut out, n[1])
+        sm_draco_push_f32_le(mut out, n[2])
+        ni = ni + 1u64
+    }
+    let ui = 0u64
+    while ui < vcount {
+        let uv = if ui < mesh.uvs.len() { mesh.uvs[ui] } else { [0.0f32, 0.0f32] }
+        sm_draco_push_f32_le(mut out, uv[0])
+        sm_draco_push_f32_le(mut out, uv[1])
+        ui = ui + 1u64
+    }
+    let ci = 0u64
+    while ci < vcount {
+        let c = if ci < mesh.colors.len() { mesh.colors[ci] } else { [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+        sm_draco_push_f32_le(mut out, c[0])
+        sm_draco_push_f32_le(mut out, c[1])
+        sm_draco_push_f32_le(mut out, c[2])
+        sm_draco_push_f32_le(mut out, c[3])
+        ci = ci + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn sm_draco_need(data: [u8], pos: u64, n: u64) -> Result<(), ba_protocol.CommandError> {
+    if pos + n > data.len() {
+        return .Err(ba_commands.jv.err_val_hint("Draco decode: truncated bitstream", "Pass a complete Draco 2.2 mesh bitstream."))
+    }
+    .Ok(())
+}
+
+priv fn sm_draco_read_varuint(data: [u8], mut pos: u64) -> Result<(u64, u64), ba_protocol.CommandError> {
+    let value = 0u64
+    let shift = 0u64
+    loop {
+        sm_draco_need(data, pos, 1u64)?
+        let b = data[pos].to_u64()
+        pos = pos + 1u64
+        value = value | ((b & 0x7fu64) << shift)
+        if (b & 0x80u64) == 0u64 {
+            break
+        }
+        shift = shift + 7u64
+        if shift > 56u64 {
+            return .Err(ba_commands.jv.err_val_hint("Draco decode: varint overflow", "Pass a valid Draco 2.2 mesh bitstream."))
+        }
+    }
+    .Ok((value, pos))
+}
+
+priv fn sm_draco_read_f32(data: [u8], pos: u64) -> Result<f32, ba_protocol.CommandError> {
+    sm_draco_need(data, pos, 4u64)?
+    let bits = std.bytes.load_u32_le(data, pos)
+    .Ok(std.f32.from_bits(bits))
+}
+
+priv fn sm_draco_decode(data: [u8]) -> Result<ba_commands.svc.types.DracoMesh, ba_protocol.CommandError> {
+    sm_draco_need(data, 0u64, 11u64)?
+    if data[0] != 68u8 || data[1] != 82u8 || data[2] != 65u8 || data[3] != 67u8 || data[4] != 79u8 {
+        return .Err(ba_commands.jv.err_val_hint("Draco decode: missing DRACO magic", "Pass a valid Draco 2.2 mesh bitstream."))
+    }
+    if data[5] != 2u8 || data[6] != 2u8 {
+        return .Err(ba_commands.jv.err_val_hint("Draco decode: unsupported bitstream version", "Only Draco bitstream 2.2 is supported."))
+    }
+    if data[7] != 1u8 {
+        return .Err(ba_commands.jv.err_val_hint("Draco decode: only triangular mesh streams are supported", "Pass a DRACO triangular mesh stream."))
+    }
+    if data[8] != 0u8 {
+        return .Err(ba_commands.jv.err_val_hint("Draco decode: only sequential mesh encoding is supported", "Pass a sequential Draco mesh stream."))
+    }
+    let flags = data[9].to_u64() | (data[10].to_u64() << 8u64)
+    if (flags & 0x8000u64) != 0u64 {
+        return .Err(ba_commands.jv.err_val_hint("Draco decode: metadata section is not supported", "Pass a Draco mesh stream without metadata."))
+    }
+    let pos = 11u64
+    let rf = sm_draco_read_varuint(data, mut pos)?
+    let num_faces = rf.0
+    pos = rf.1
+    let rp = sm_draco_read_varuint(data, mut pos)?
+    let num_points = rp.0
+    pos = rp.1
+    sm_draco_need(data, pos, 1u64)?
+    let cmethod = data[pos]
+    pos = pos + 1u64
+    if cmethod != 1u8 {
+        return .Err(ba_commands.jv.err_val_hint("Draco decode: unsupported sequential connectivity method", "Only uncompressed sequential indices are supported."))
+    }
+    if num_faces > 4294967295u64 || num_points > 4294967295u64 {
+        return .Err(ba_commands.jv.err_val_hint("Draco decode: mesh is too large", "Pass a smaller mesh."))
+    }
+    let indices = Vec.with_capacity<u32>(num_faces * 3u64)
+    let fi = 0u64
+    while fi < num_faces {
+        let jj = 0u64
+        while jj < 3u64 {
+            let idx = 0u64
+            if num_points < 256u64 {
+                sm_draco_need(data, pos, 1u64)?
+                idx = data[pos].to_u64()
+                pos = pos + 1u64
+            } else if num_points < 65536u64 {
+                sm_draco_need(data, pos, 2u64)?
+                idx = data[pos].to_u64() | (data[pos + 1u64].to_u64() << 8u64)
+                pos = pos + 2u64
+            } else if num_points < 2097152u64 {
+                let rv = sm_draco_read_varuint(data, mut pos)?
+                idx = rv.0
+                pos = rv.1
+            } else {
+                sm_draco_need(data, pos, 4u64)?
+                idx = std.bytes.load_u32_le(data, pos).to_u64()
+                pos = pos + 4u64
+            }
+            if idx >= num_points {
+                return .Err(ba_commands.jv.err_val_hint("Draco decode: index out of range", "Pass a valid Draco mesh bitstream."))
+            }
+            indices.push(idx.to_u32())
+            jj = jj + 1u64
+        }
+        fi = fi + 1u64
+    }
+    sm_draco_need(data, pos, 1u64)?
+    let num_decoders = data[pos].to_u64()
+    pos = pos + 1u64
+    let attrs = Vec.new<SmDracoAttr>()
+    let di = 0u64
+    while di < num_decoders {
+        let ra = sm_draco_read_varuint(data, mut pos)?
+        let nattr = ra.0
+        pos = ra.1
+        if nattr > 1024u64 {
+            return .Err(ba_commands.jv.err_val_hint("Draco decode: too many attributes", "Pass a valid Draco mesh bitstream."))
+        }
+        let ai = 0u64
+        while ai < nattr {
+            sm_draco_need(data, pos, 4u64)?
+            let new_attr = SmDracoAttr {
+                att_type: data[pos]
+                data_type: data[pos + 1u64]
+                components: data[pos + 2u64]
+                normalized: data[pos + 3u64]
+                unique_id: 0u64
+                decoder_type: 0u8
+            }
+            pos = pos + 4u64
+            let ru = sm_draco_read_varuint(data, mut pos)?
+            new_attr.unique_id = ru.0
+            pos = ru.1
+            attrs.push(new_attr)
+            ai = ai + 1u64
+        }
+        let di2 = 0u64
+        while di2 < nattr {
+            sm_draco_need(data, pos, 1u64)?
+            attrs[attrs.len() - nattr + di2].decoder_type = data[pos]
+            pos = pos + 1u64
+            di2 = di2 + 1u64
+        }
+        di = di + 1u64
+    }
+    let positions = Vec.new<[f32; 3]>()
+    let normals = Vec.new<[f32; 3]>()
+    let uvs = Vec.new<[f32; 2]>()
+    let colors = Vec.new<[f32; 4]>()
+    let ak = 0u64
+    while ak < attrs.len() {
+        let attr = attrs[ak]
+        if attr.decoder_type != 0u8 {
+            return .Err(ba_commands.jv.err_val_hint("Draco decode: unsupported attribute encoder", "Only generic attribute encoding is supported."))
+        }
+        if attr.data_type != 9u8 {
+            return .Err(ba_commands.jv.err_val_hint("Draco decode: unsupported attribute data type", "Only float32 attributes are supported."))
+        }
+        let comps = attr.components.to_u64()
+        let total_values = num_points * comps
+        let vals = Vec.with_capacity<f32>(total_values)
+        let k = 0u64
+        while k < total_values {
+            let fv = sm_draco_read_f32(data, pos)?
+            pos = pos + 4u64
+            vals.push(fv)
+            k = k + 1u64
+        }
+        if attr.att_type == 0u8 && comps == 3u64 {
+            let v = 0u64
+            while v < num_points {
+                positions.push([vals[v * 3u64], vals[v * 3u64 + 1u64], vals[v * 3u64 + 2u64]])
+                v = v + 1u64
+            }
+        } else if attr.att_type == 1u8 && comps == 3u64 {
+            let v = 0u64
+            while v < num_points {
+                normals.push([vals[v * 3u64], vals[v * 3u64 + 1u64], vals[v * 3u64 + 2u64]])
+                v = v + 1u64
+            }
+        } else if attr.att_type == 3u8 && comps == 2u64 {
+            let v = 0u64
+            while v < num_points {
+                uvs.push([vals[v * 2u64], vals[v * 2u64 + 1u64]])
+                v = v + 1u64
+            }
+        } else if attr.att_type == 2u8 && comps == 4u64 {
+            let v = 0u64
+            while v < num_points {
+                colors.push([vals[v * 4u64], vals[v * 4u64 + 1u64], vals[v * 4u64 + 2u64], vals[v * 4u64 + 3u64]])
+                v = v + 1u64
+            }
+        } else if attr.att_type == 2u8 && comps == 3u64 {
+            let v = 0u64
+            while v < num_points {
+                colors.push([vals[v * 3u64], vals[v * 3u64 + 1u64], vals[v * 3u64 + 2u64], 1.0f32])
+                v = v + 1u64
+            }
+        }
+        ak = ak + 1u64
+    }
+    if positions.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint("Draco decode: stream has no POSITION attribute", "Pass a Draco mesh with positions."))
+    }
+    let triangles = Vec.with_capacity<[u32; 3]>(num_faces)
+    let ti = 0u64
+    while ti < num_faces {
+        triangles.push([indices[ti * 3u64], indices[ti * 3u64 + 1u64], indices[ti * 3u64 + 2u64]])
+        ti = ti + 1u64
+    }
+    let zero_opts = ba_commands.svc.types.DracoOptions {
+        encode_speed: 0u32
+        decode_speed: 0u32
+        pos_bits: 0u32
+        norm_bits: 0u32
+        uv_bits: 0u32
+        color_bits: 0u32
+        generic_bits: 0u32
+    }
+    .Ok(ba_commands.svc.types.DracoMesh {
+        positions: positions
+        normals: normals
+        uvs: uvs
+        colors: colors
+        triangles: triangles
+        indices: indices
+        encoded: Vec.new<u8>()
+        options: zero_opts
+    })
+}
+
 pub layer AssetCodecSvcLive: ba_commands.svc.media.AssetCodecSvc {
     fn draco_available() -> bool {
-        false
+        true
     }
 
     fn draco_encode(mesh: ba_commands.svc.types.DracoMesh, opts: ba_commands.svc.types.DracoOptions) -> Result<Vec<u8>, ba_protocol.CommandError> {
-        let vc = mesh.positions.len()
-        .Err(ba_commands.jv.err_val_hint(
-            "Draco encoding is not available in AssetCodecSvcLive (vertices=${vc}, pos_bits=${opts.pos_bits})",
-            "Use the meshopt codec for compressed mesh transport, or provide an AssetCodecSvc layer backed by a Draco encoder.",
-        ))
+        sm_draco_encode(mesh, opts)
     }
 
     fn draco_decode(bytes: [u8]) -> Result<ba_commands.svc.types.DracoMesh, ba_protocol.CommandError> {
-        let bc = bytes.len()
-        .Err(ba_commands.jv.err_val_hint(
-            "Draco decoding is not available in AssetCodecSvcLive (bytes=${bc})",
-            "Use the meshopt codec for compressed mesh transport, or provide an AssetCodecSvc layer backed by a Draco decoder.",
-        ))
+        sm_draco_decode(bytes)
     }
 
     fn fbx_read(bytes: [u8], name: str, fps: f64) -> Result<ba_commands.assets.model.Model, ba_protocol.CommandError> {

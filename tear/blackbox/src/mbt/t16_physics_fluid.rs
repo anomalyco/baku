@@ -56,7 +56,31 @@ fn digest_hex(bytes: &[u8]) -> String {
 // Independent BFLD + .ba_mseq + sequence.json writers
 // ---------------------------------------------------------------------------
 
+fn bfld_v2_f32_plane(vals: &[f32]) -> Vec<u8> {
+    let n = vals.len();
+    let mut out = vec![0u8; n * 4];
+    let mut prev = 0u32;
+    for (i, &v) in vals.iter().enumerate() {
+        let bits = v.to_bits();
+        let x = bits ^ prev;
+        prev = bits;
+        out[i] = (x & 0xFF) as u8;
+        out[n + i] = ((x >> 8) & 0xFF) as u8;
+        out[n * 2 + i] = ((x >> 16) & 0xFF) as u8;
+        out[n * 3 + i] = ((x >> 24) & 0xFF) as u8;
+    }
+    out
+}
+
+fn bfld_v2_push_chunk(out: &mut Vec<u8>, raw: &[u8]) {
+    out.push(0);
+    out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+    out.extend_from_slice(raw);
+}
+
 fn encode_bfluid(frame: u32, shift: f32) -> Vec<u8> {
+    const PREFIX_LEN: usize = 64;
+    const HEADER_LEN: usize = 96;
     let positions = [
         [-0.8 + shift, -0.55, 0.35],
         [0.2 + shift, -0.55, 0.35],
@@ -64,29 +88,40 @@ fn encode_bfluid(frame: u32, shift: f32) -> Vec<u8> {
     ];
     let mut out = Vec::new();
     out.extend_from_slice(b"BFLD");
-    put_u32(&mut out, 1);
+    put_u32(&mut out, 2);
     put_u32(&mut out, frame);
     put_u32(&mut out, 3);
     put_u32(&mut out, 3);
     put_u32(&mut out, 0);
-    for p in positions {
-        for c in p {
-            out.extend_from_slice(&c.to_le_bytes());
-        }
+    put_u32(&mut out, 0);
+    put_u32(&mut out, 0);
+    for v in [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] {
+        out.extend_from_slice(&v.to_le_bytes());
     }
-    for _ in 0..3 {
-        for c in [0.0f32, 0.0, 1.0] {
-            out.extend_from_slice(&c.to_le_bytes());
-        }
+    put_u32(&mut out, 0);
+    assert_eq!(out.len(), PREFIX_LEN);
+    out.extend_from_slice(&[0u8; 32]);
+    assert_eq!(out.len(), HEADER_LEN);
+    for axis in 0..3 {
+        let vals = [positions[0][axis], positions[1][axis], positions[2][axis]];
+        bfld_v2_push_chunk(&mut out, &bfld_v2_f32_plane(&vals));
     }
-    for _ in 0..3 {
-        for c in [0.0f32, 0.0, -0.25] {
-            out.extend_from_slice(&c.to_le_bytes());
-        }
+    for axis in 0..3 {
+        let v = if axis == 2 { 1.0 } else { 0.0 };
+        bfld_v2_push_chunk(&mut out, &bfld_v2_f32_plane(&[v; 3]));
     }
-    for idx in [0u32, 1, 2] {
-        put_u32(&mut out, idx);
+    for axis in 0..3 {
+        let v = if axis == 2 { -0.25 } else { 0.0 };
+        bfld_v2_push_chunk(&mut out, &bfld_v2_f32_plane(&[v; 3]));
     }
+    let mut meshopt = vec![0xE0u8, 0xFEu8, 0x00u8];
+    meshopt.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&(meshopt.len() as u64).to_le_bytes());
+    bfld_v2_push_chunk(&mut out, &meshopt);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&out[..PREFIX_LEN]);
+    hasher.update(&out[HEADER_LEN..]);
+    out[PREFIX_LEN..HEADER_LEN].copy_from_slice(hasher.finalize().as_bytes());
     out
 }
 

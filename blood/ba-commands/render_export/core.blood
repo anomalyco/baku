@@ -18,6 +18,7 @@ pub const LIVE_RESULT: str = "live_result"
 pub const MEDIA: str = "media"
 pub const VSE: str = "vse"
 pub const ENGINE: str = "engine"
+pub const NOT_CYCLES: str = "not_cycles"
 pub const PROCESS_STATE: str = "process_state"
 pub const RENDER_RUNNING: str = "render_running"
 pub const TOO_LARGE: str = "too_large"
@@ -44,7 +45,7 @@ pub const REASONS: [str; 25] = [
     "live_result",
     "media",
     "vse",
-    "engine",
+    "not_cycles",
     "process_state",
     "render_running",
     "too_large",
@@ -677,14 +678,14 @@ priv fn resolve_export_mode(
     match asset_root {
         .Some(root) => {
             if !narrow_root(root) {
-                return .Err(QualError.new(ASSET_OUTSIDE_ROOT))
+                return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("asset_root '${root}' is not a narrow absolute root"))
             }
             .Ok((.Some(root.clone()), false))
         }
         .None => match std.sys.Env.var(ba_commands.render_export.policy.BAKU_FARM_ASSET_ROOT) {
             .Some(env_root) => {
                 if !narrow_root(env_root) {
-                    return .Err(QualError.new(ASSET_OUTSIDE_ROOT))
+                    return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("BAKU_FARM_ASSET_ROOT '${env_root}' is not a narrow absolute root"))
                 }
                 .Ok((.Some(env_root.clone()), false))
             }
@@ -785,7 +786,7 @@ priv fn resolve_scratch(
             if narrow_root(r) {
                 return .Ok(r.clone())
             }
-            return .Err(QualError.new("asset_outside_root"))
+            return .Err(QualError.new("asset_outside_root").with_detail("asset_root '${r}' is not a narrow absolute root"))
         }
         .None => (),
     }
@@ -845,7 +846,7 @@ priv fn inspect_engine(
     match root_opt {
         .Some(r) => {
             if !narrow_root(r) {
-                return .Err(QualError.new(ASSET_OUTSIDE_ROOT))
+                return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("asset_root '${r}' is not a narrow absolute root"))
             }
         }
         .None => (),
@@ -1084,7 +1085,7 @@ priv fn record_asset(
         .Some(root) => {
             let resolved: str = match ba_commands.render_export.linked.resolve(raw, base, .Some(root.clone())) {
                 .Ok(p) => p,
-                .Err(err) => return .Err(QualError.new(err)),
+                .Err(err) => return .Err(QualError.new(err).with_detail("${owner}: asset '${raw}' is outside asset root '${root}'")),
             }
             let resolved_n: str = ba_commands.path.normalize(resolved)
             let first_new: bool = !collected.assets.contains(resolved_n)
@@ -1094,7 +1095,7 @@ priv fn record_asset(
             }
             .Ok((resolved_n, .None))
         }
-        .None => .Err(QualError.new(ASSET_OUTSIDE_ROOT)),
+        .None => .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("${owner}: asset '${raw}' resolved without an asset root")),
     }
 }
 
@@ -1116,13 +1117,13 @@ priv fn check_unsupported_path(
         .Some(root) => {
             match ba_commands.render_export.linked.resolve(raw, base, .Some(root.clone())) {
                 .Ok(_) => .Ok(()),
-                .Err(err) => .Err(QualError.new(err)),
+                .Err(err) => .Err(QualError.new(err).with_detail("${owner}: asset '${raw}' is outside asset root '${root}'")),
             }
         }
         .None => {
             match resolve_checked(raw, base, .None) {
                 .Ok(_) => .Ok(()),
-                .Err(err) => .Err(QualError.new(err)),
+                .Err(err) => .Err(QualError.new(err).with_detail("${owner}: asset '${raw}' resolved without an asset root")),
             }
         }
     }
@@ -1146,10 +1147,10 @@ priv fn resolve_one_path(
             .Some(root) => {
                 match ba_commands.render_export.linked.resolve(raw, base, .Some(root.clone())) {
                     .Ok(p) => .Ok((p, .None)),
-                    .Err(err) => .Err(QualError.new(err)),
+                    .Err(err) => .Err(QualError.new(err).with_detail("library: asset '${raw}' is outside asset root '${root}'")),
                 }
             }
-            .None => .Err(QualError.new(ASSET_OUTSIDE_ROOT)),
+            .None => .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("library: asset '${raw}' resolved without an asset root")),
         }
     }
 }
@@ -1543,7 +1544,7 @@ priv fn check_scene(
         return .Err(QualError.new("scene_action").with_detail("scene '${scene.name}' action only supports cycles.seed"))
     }
     if ba_commands.jv.upper(scene.render.engine) != "CYCLES" {
-        return .Err(QualError.new(ENGINE).with_detail("scene '${scene.name}' render engine is '${scene.render.engine}', not CYCLES"))
+        return .Err(QualError.new(NOT_CYCLES).with_detail("scene '${scene.name}' render engine is '${scene.render.engine}', not CYCLES"))
     }
     if map_truthy(scene.render.cycles_extra, "use_osl") || map_truthy(scene.render.cycles_extra, "shading_system") {
         return .Err(QualError.new(EXTERNAL_OSL).with_detail("scene '${scene.name}' enables OSL"))

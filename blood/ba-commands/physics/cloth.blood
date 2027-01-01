@@ -2,20 +2,7 @@
 namespace ba_commands.physics.cloth
 
 priv fn cloth_gpu_enabled(ctx: ba_commands.state.CommandContext) -> bool {
-    match ctx.config.gpu {
-        .Off => return false,
-        _ => {}
-    }
-    if ctx.engine.gpu_enabled() {
-        return true
-    }
-    match ctx.state.gpu_renderer_state {
-        .Some(rs) => match ba_commands.jv.bool_at(rs, "enabled") {
-            .Some(b) => b,
-            .None => false
-        },
-        .None => false
-    }
+    ba_commands.physics.host.physics_gpu_enabled(ctx)
 }
 
 pub const COLLISION_ENABLED: i64 = 2i64
@@ -119,14 +106,15 @@ pub fn present(e: ba_commands.dom.NativeEngine) -> bool {
 }
 
 /// Why the GPU solver cannot bake this scene, or empty when it can.
-pub fn unsupported(e: ba_commands.dom.NativeEngine) -> Vec<str> {
-    unsupported_for(e, [])
+pub fn unsupported(ctx: ba_commands.state.CommandContext) -> Vec<str> {
+    unsupported_for(ctx, [])
 }
 
 /// Why the GPU solver cannot bake the selected objects (empty selection = the whole scene).
-pub fn unsupported_for(e: ba_commands.dom.NativeEngine, objects: [str]) -> Vec<str> {
+pub fn unsupported_for(ctx: ba_commands.state.CommandContext, objects: [str]) -> Vec<str> {
+    let e = ctx.engine
     let reasons = Vec.new<str>()
-    if !e.gpu_enabled() {
+    if !ba_commands.physics.host.physics_gpu_enabled(ctx) {
         reasons.push("GPU disabled for this daemon")
         return reasons
     }
@@ -181,7 +169,7 @@ pub fn handle_solve(mut ctx: ba_commands.state.CommandContext, params: std.json.
     let reserved: [str; 5] = ["objects", "frames", "frame_start", "frame_end", "overwrite"]
     let (request, options_value) = ba_commands.physics.cloth.sim.solve_request(ctx.engine, params, reserved)?
     ba_commands.physics.cloth.sim.check_range(ba_commands.physics.cloth.sim.CLOTH, request)?
-    let reasons = unsupported_for(ctx.engine, request.objects.view_of())
+    let reasons = unsupported_for(ctx, request.objects.view_of())
     if reasons.len() > 0 {
         let reason = reasons[0]
         return .Err(

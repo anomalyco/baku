@@ -1882,7 +1882,17 @@ int32_t ba_fos_canonicalize(const uint8_t *path, size_t n,
         free(wres);
         return err_ret(EINVAL);
     }
-    int rc = win_wput_utf8(wres, (size_t)got, out, out_len, need_out);
+    const wchar_t *wout = wres;
+    size_t wlen = (size_t)got;
+    if (wlen >= 8u && wcsncmp(wres, L"\\\\?\\UNC\\", 8u) == 0) {
+        wres[6] = L'\\';
+        wout = wres + 6;
+        wlen -= 6u;
+    } else if (wlen >= 6u && wcsncmp(wres, L"\\\\?\\", 4u) == 0 && wres[5] == L':') {
+        wout = wres + 4;
+        wlen -= 4u;
+    }
+    int rc = win_wput_utf8(wout, wlen, out, out_len, need_out);
     free(wres);
     return rc;
 }
