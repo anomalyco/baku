@@ -5740,11 +5740,42 @@ pub fn broker_peer_cache_report(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
     }
 }
 
+pub fn broker_peer_evictions(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32) -> u64 needs {} {
+    h.with_mutex { st =>
+        match broker_meta_idx(st, peer) {
+            .Some(mi) => st.peer_meta[mi].meter_evictions,
+            .None => 0u64,
+        }
+    }
+}
+
+pub fn broker_peer_prepared_clear(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
+  peer: Hash32) -> () needs {} {
+    h.with_mutex { mut st =>
+        match broker_meta_idx(st, peer) {
+            .Some(mi) => {
+                if st.peer_meta[mi].last_prepared_sha is .Some(_) {
+                    st.peer_meta[mi].last_prepared_sha = Option<Hash32>.None
+                    st.peer_meta[mi].last_prepared_len = 0u64
+                    st.peer_meta[mi].last_prepared_evictions = 0u64
+                    broker_bump(mut st)
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
 pub fn broker_peer_prepared_set(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-  peer: Hash32, sha256: Hash32, logical_len: u64, cached_need: u64) -> () needs {} {
+  peer: Hash32, sha256: Hash32, logical_len: u64, cached_need: u64,
+  start_evictions: u64) -> () needs {} {
     h.with_mutex { mut st =>
         let mi = broker_meta_ensure(mut st, peer)
-        if cached_need == 0u64 || st.peer_meta[mi].meter_used >= cached_need {
+        // Require zero CAS evictions across staging so a scene chunk evicted by
+        // a later chunk (e.g. alongside a pinned extension) cannot be marked warm.
+        let no_evict = st.peer_meta[mi].meter_evictions == start_evictions
+        if no_evict && (cached_need == 0u64 || st.peer_meta[mi].meter_used >= cached_need) {
             st.peer_meta[mi].last_prepared_sha = Option<Hash32>.Some(sha256)
             st.peer_meta[mi].last_prepared_len = logical_len
             st.peer_meta[mi].last_prepared_evictions = st.peer_meta[mi].meter_evictions

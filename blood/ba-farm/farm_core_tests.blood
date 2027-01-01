@@ -3681,16 +3681,18 @@ test "warm origin prefers last prepared peer and invalidates on eviction idle or
         let now_ms = fos_now_ms()
         // A warm prepared peer wins over a lexicographically smaller cold peer.
         broker_peer_cache_report(h, warm_peer, unique_bytes + 64u64, unique_bytes + 4096u64, 0u64, now_ms)
-        broker_peer_prepared_set(h, warm_peer, manifest.sha256, manifest.len, unique_bytes)
+        broker_peer_prepared_set(h, warm_peer, manifest.sha256, manifest.len, unique_bytes, 0u64)
         let picked1 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), cold_peer) }
         assert hash32_eq(picked1, warm_peer)
         // Both warm: lexicographic tie break selects the smaller peer.
         broker_peer_cache_report(h, cold_peer, unique_bytes + 32u64, unique_bytes + 4096u64, 0u64, now_ms)
-        broker_peer_prepared_set(h, cold_peer, manifest.sha256, manifest.len, unique_bytes)
+        broker_peer_prepared_set(h, cold_peer, manifest.sha256, manifest.len, unique_bytes, 0u64)
         let picked2 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), cold_peer) }
         assert hash32_eq(picked2, cold_peer)
-        // Eviction bump with identical used bytes clears the smaller peer's warm match.
+        // Eviction bump with identical used bytes clears the smaller peer's warm match,
+        // and Prepared must not reinstate it when an eviction occurred during staging.
         broker_peer_cache_report(h, cold_peer, unique_bytes + 32u64, unique_bytes + 4096u64, 1u64, now_ms)
+        broker_peer_prepared_set(h, cold_peer, manifest.sha256, manifest.len, unique_bytes, 0u64)
         let picked3 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), cold_peer) }
         assert hash32_eq(picked3, warm_peer)
         // A zero-used report with unchanged eviction count also clears the warm match.
@@ -3699,15 +3701,15 @@ test "warm origin prefers last prepared peer and invalidates on eviction idle or
         assert hash32_eq(picked4, cold_peer)
         // Preparing a new scene overwrites last_prepared_sha in O(1).
         broker_peer_cache_report(h, warm_peer, unique_bytes + 64u64, unique_bytes + 4096u64, 0u64, now_ms)
-        broker_peer_prepared_set(h, warm_peer, manifest.sha256, manifest.len, unique_bytes)
+        broker_peer_prepared_set(h, warm_peer, manifest.sha256, manifest.len, unique_bytes, 0u64)
         let picked5 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), cold_peer) }
         assert hash32_eq(picked5, warm_peer)
-        broker_peer_prepared_set(h, warm_peer, ftest_seed32(0x77u8), manifest.len, unique_bytes)
+        broker_peer_prepared_set(h, warm_peer, ftest_seed32(0x77u8), manifest.len, unique_bytes, 0u64)
         let picked6 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), warm_peer) }
         assert hash32_eq(picked6, cold_peer)
         // Fencing clears prepared metadata and drops the peer from origin selection.
         broker_peer_cache_report(h, warm_peer, unique_bytes + 64u64, unique_bytes + 4096u64, 0u64, now_ms)
-        broker_peer_prepared_set(h, warm_peer, manifest.sha256, manifest.len, unique_bytes)
+        broker_peer_prepared_set(h, warm_peer, manifest.sha256, manifest.len, unique_bytes, 0u64)
         let picked7 = h.with_mutex { st => home_swarm_pick_origin(st, run_idx, participants.clone(), cold_peer) }
         assert hash32_eq(picked7, warm_peer)
         h.with_mutex { mut st => broker_fence_peer(mut st, warm_peer, now_ms, "worker_offline") }

@@ -1542,6 +1542,23 @@ priv fn worker_take_drop(mut link: WorkerLink, mut w: WorkerState, attempt: Id16
     found
 }
 
+priv fn worker_take_cancel(mut w: WorkerState, run: Id16) -> Option<WorkerMsg> {
+    let found: Option<WorkerMsg> = .None
+    let kept = Vec.new<WorkerMsg>()
+    let i: u64 = 0u64
+    while i < w.pending.len() {
+        let m = w.pending[i].clone()
+        if found is .None && m.tag == 25u8 && m.run == run {
+            found = .Some(move m)
+        } else {
+            kept.push(move m)
+        }
+        i = i + 1u64
+    }
+    w.pending = kept
+    found
+}
+
 priv fn worker_drain_link_drops(mut link: WorkerLink, mut w: WorkerState) -> () {
     if link.drop_pending.len() == 0u64 { return }
     let items = link.drop_pending.clone()
@@ -3023,6 +3040,7 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
         }
         let busy = try { launch_pool_busy(pool)? } catch { _ => false }
         if busy {
+            let _ = try { worker_send_cache_report(mut link, cache, offer)?; true } catch { FarmError { .. } => false }
             let d = WorkerMsg { tag: 12u8, offer: offer, reason: Reason.code(.LocalPriority), ..WorkerMsg.empty() }
             worker_link_send_msg(mut link, d)?
             return .None
@@ -3084,6 +3102,7 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
         }
         if !home_has_input {
             let local = hex_encode_32(trust_id(w.trust).raw)
+            let _ = try { worker_send_cache_report(mut link, cache, offer)?; true } catch { FarmError { .. } => false }
             let detail = "remote_seeder_unreachable: remote-seeded scene chunks are not available from the pinned seeder or shared CAS on worker ${local}"
             worker_stage_fail(mut link, offer, detail)?
             return .None
@@ -3110,6 +3129,7 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
                 }
                 let busy_s = try { launch_pool_busy(pool)? } catch { _ => false }
                 if busy_s {
+                    let _ = try { worker_send_cache_report(mut link, cache, offer)?; true } catch { FarmError { .. } => false }
                     let d = WorkerMsg { tag: 12u8, offer: offer, reason: Reason.code(.LocalPriority), ..WorkerMsg.empty() }
                     worker_link_send_msg(mut link, d)?
                     return .None
@@ -3158,6 +3178,7 @@ pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sy
                 }
                 if !home_has_input {
                     let local = hex_encode_32(trust_id(w.trust).raw)
+                    let _ = try { worker_send_cache_report(mut link, cache, offer)?; true } catch { FarmError { .. } => false }
                     let detail = "remote_seeder_unreachable: remote-seeded scene chunks are not available from the pinned seeder or shared CAS on worker ${local}"
                     worker_stage_fail(mut link, offer, detail)?
                     return .None
@@ -3839,6 +3860,8 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
     let deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
     loop {
         if stop_is_set(stop) { return 2 }
+        worker_drain_link_drops(mut link, mut w)
+        if worker_take_drop(mut link, mut w, attempt, ordinal) { return 3 }
         if worker_conn_closed(link.conn) { return 1 }
         worker_accept_poll(w.ep, cache, w.cloud_home, trust_id(w.trust), worker_pinned_home_id(w), mut ss, stop, w.runtime_root.clone())
         let pre = worker_now_ms()
@@ -4675,6 +4698,24 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
             let table_root = Hash32 { raw: sha256_bytes(table.view_of()) }
             let timing = worker_now_ms().saturating_sub(t0)
             let pump_ok = try { worker_pump_control(mut link, mut w, mut ss, 0i64)?; true } catch { FarmError { .. } => false }
+            worker_drain_link_drops(mut link, mut w)
+            if worker_take_drop(mut link, mut w, m.attempt, unit.ordinal) {
+                if w.leased > 0u32 { w.leased = w.leased - 1u32 }
+                worker_publish_status(mut w, cache, root.clone(), false)
+                continue
+            }
+            if worker_take_cancel(mut w, work.run) is .Some(cm) {
+                out_clear(mut w.outbox)?
+                w.outbox_frames = 0u32
+                let att = cm.opt_attempt ?? work.offer
+                let stm = WorkerMsg { tag: 26u8, attempt: att, reason: Reason.code(.Cancelled), ..WorkerMsg.empty() }
+                if !worker_conn_closed(link.conn) {
+                    let _ = try { worker_link_send_msg(mut link, stm)?; true } catch { FarmError { .. } => false }
+                }
+                w.leased = 0u32
+                worker_publish_status(mut w, cache, root.clone(), true)
+                fail farm_err(.Cancelled, "cancelled")
+            }
             let stale_link = !pump_ok || worker_conn_closed(link.conn) || worker_now_ms() > link.last_recv_ms + 9000u64
             if stale_link {
                 let key = WorkerOutKey { run: work.run, offer: work.offer, attempt: m.attempt, recipe: work.recipe }
