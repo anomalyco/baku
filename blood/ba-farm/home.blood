@@ -3406,6 +3406,10 @@ priv fn home_swarm_roster_sig(st: BrokerState, idx: u64, run_id: Id16) -> Hash32
 }
 
 priv fn home_swarm_push(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stream: u64, mut ww: HomeWire, mut push: HomeSwarmPush, peer: Hash32, metered: bool, only_run: Option<Id16>) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
+    home_swarm_push_inner(h, stream, mut ww, mut push, peer, metered, only_run, false)?
+}
+
+priv fn home_swarm_push_inner(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, stream: u64, mut ww: HomeWire, mut push: HomeSwarmPush, peer: Hash32, metered: bool, only_run: Option<Id16>, force: bool) -> () needs { FarmTransport, std.sys.Clock } fails { FarmError } {
     if !metered { return }
     let items = h.with_mutex { st => {
         let out = Vec.new<(Id16, Hash32)>()
@@ -3462,7 +3466,7 @@ priv fn home_swarm_push(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, st
             .Some(ls) => hash32_eq(ls, sig),
             .None => false,
         }
-        if same { continue }
+        if !force && same { continue }
         match broker_swarm_grant_build(h, rid, home_now_ms()) {
             .Some(token) => {
                 home_send_swarm_grant(stream, mut ww, rid, token)?
@@ -4556,7 +4560,7 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
     1u8
 }priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, move plan: HomeSelect, metered: bool, mut swarm_push: HomeSwarmPush, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>, mut dropped: Vec<(Id16, Id16, u32)>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport } fails { FarmError } {
     let expires = home_staging_ms(plan.logical_bytes)
-    home_swarm_push(h, stream, mut ww, mut swarm_push, peer, metered, .Some(plan.run))?
+    home_swarm_push_inner(h, stream, mut ww, mut swarm_push, peer, metered, .Some(plan.run), true)?
     home_send_offer(stream, mut ww, plan, expires)?
     let descriptor_sent = false
     let sent: Vec<u32> = Vec.new<u32>()

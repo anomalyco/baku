@@ -1680,6 +1680,16 @@ pub fn worker_bulk_send_single(mut link: WorkerLink, w: WorkerState, mut ss: Wor
             deadline = worker_now_ms() + TRANSFER_IDLE_MS
             continue
         }
+        if m.tag == 30u8 {
+            worker_swarm_apply_grant(w, mut ss, link.epoch, m.run, m.bytes.clone())
+            deadline = worker_now_ms() + TRANSFER_IDLE_MS
+            continue
+        }
+        if m.tag == 32u8 {
+            worker_swarm_apply_revoke(mut ss, m.run)
+            deadline = worker_now_ms() + TRANSFER_IDLE_MS
+            continue
+        }
         if m.tag == 53u8 {
             let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
             deadline = worker_now_ms() + TRANSFER_IDLE_MS
@@ -2271,6 +2281,14 @@ pub fn worker_expect_release(mut link: WorkerLink, w: WorkerState, mut ss: Worke
             continue
         }
         if m.tag == 27u8 && m.offer == offer { return }
+        if m.tag == 30u8 {
+            worker_swarm_apply_grant(w, mut ss, link.epoch, m.run, m.bytes.clone())
+            continue
+        }
+        if m.tag == 32u8 {
+            worker_swarm_apply_revoke(mut ss, m.run)
+            continue
+        }
         if m.tag == 53u8 {
             let _ = worker_seed_chunks_apply(mut link, w, mut ss, link.epoch, m)
             continue
