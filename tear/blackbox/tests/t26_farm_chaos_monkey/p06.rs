@@ -294,6 +294,7 @@ fn assert_no_sandbox_zombies(sb: &Sandbox, timeout: Duration, prop: &str) {
     .unwrap_or_else(|e| panic!("{prop}: {e:#}; zombies={last:?}"));
 }
 
+#[cfg(target_os = "linux")]
 fn worker_local_row(node: &FarmNode, wid: &str, prop: &str) -> Value {
     let status = node
         .status()
@@ -309,6 +310,7 @@ fn worker_local_row(node: &FarmNode, wid: &str, prop: &str) -> Value {
         .unwrap_or_else(|| panic!("{prop}: worker status has no worker rows: {status}"))
 }
 
+#[cfg(target_os = "linux")]
 fn home_worker_row(home: &FarmNode, wid: &str, prop: &str) -> Value {
     let status = home
         .status()
@@ -512,63 +514,217 @@ impl RelayCfg {
 const RELAY_SNDBUF_TUNER_C: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
-#include <signal.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef int (*listen_fn)(int, int);
 typedef int (*accept_fn)(int, struct sockaddr*, socklen_t*);
 typedef int (*accept4_fn)(int, struct sockaddr*, socklen_t*, int);
+typedef int (*close_fn)(int);
+typedef int (*dup2_fn)(int, int);
+typedef int (*dup3_fn)(int, int, int);
+
+typedef struct {
+    int fd;
+    dev_t dev;
+    ino_t ino;
+} TunedFd;
+
 static listen_fn real_listen_ptr;
 static accept_fn real_accept_ptr;
 static accept4_fn real_accept4_ptr;
-static int tuned_fds[256];
-static volatile sig_atomic_t tuned_count = 0;
+static close_fn real_close_ptr;
+static dup2_fn real_dup2_ptr;
+static dup3_fn real_dup3_ptr;
 
-static void release_sndbuf(int sig) {
-    (void)sig;
-    int big = 196608;
-    int i = 0;
-    while (i < tuned_count) {
-        setsockopt(tuned_fds[i], SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
-        i += 1;
+static pthread_mutex_t tuner_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tuner_cv = PTHREAD_COND_INITIALIZER;
+static TunedFd tuned_fds[256];
+static int tuned_count = 0;
+static int tuner_has_fds = 0;
+static int tuner_released = 0;
+static int tuner_stop = 0;
+static int tuner_started = 0;
+static pthread_t tuner_th;
+static char tuner_release_path[4096];
+
+static void *tuner_watch(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&tuner_mu);
+    while (!tuner_stop && !tuner_released) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_REALTIME, &ts) != 0) break;
+        ts.tv_nsec += 5000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&tuner_cv, &tuner_mu, &ts);
+        if (tuner_stop || tuner_released) break;
+        pthread_mutex_unlock(&tuner_mu);
+        int hit = (access(tuner_release_path, F_OK) == 0);
+        pthread_mutex_lock(&tuner_mu);
+        if (hit && !tuner_released) {
+            int big = 196608;
+            tuner_released = 1;
+            for (int i = 0; i < tuned_count; i++) {
+                struct stat st;
+                if (fstat(tuned_fds[i].fd, &st) == 0 &&
+                    st.st_dev == tuned_fds[i].dev &&
+                    st.st_ino == tuned_fds[i].ino) {
+                    (void)setsockopt(tuned_fds[i].fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
+                }
+            }
+            tuned_count = 0;
+            __atomic_store_n(&tuner_has_fds, 0, __ATOMIC_RELEASE);
+            break;
+        }
     }
+    pthread_mutex_unlock(&tuner_mu);
+    return NULL;
 }
 
-__attribute__((constructor)) static void tuner_init(void) {
-    signal(SIGUSR1, release_sndbuf);
+__attribute__((destructor)) static void tuner_fini(void) {
+    pthread_mutex_lock(&tuner_mu);
+    tuner_stop = 1;
+    int join = tuner_started;
+    pthread_t th = tuner_th;
+    tuner_started = 0;
+    pthread_cond_broadcast(&tuner_cv);
+    pthread_mutex_unlock(&tuner_mu);
+    if (join) (void)pthread_join(th, NULL);
+}
+
+static void untune_fd(int fd) {
+    pthread_mutex_lock(&tuner_mu);
+    for (int i = 0; i < tuned_count; i++) {
+        if (tuned_fds[i].fd == fd) {
+            tuned_fds[i] = tuned_fds[tuned_count - 1];
+            tuned_count -= 1;
+            break;
+        }
+    }
+    if (tuned_count == 0) {
+        __atomic_store_n(&tuner_has_fds, 0, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&tuner_mu);
 }
 
 static void tune_sndbuf(int fd) {
     int sz = __SNDBUF__;
-    if (fd >= 0 && sz > 0) {
-        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
-        if (tuned_count < 256) {
-            tuned_fds[tuned_count] = fd;
-            tuned_count += 1;
+    if (fd < 0 || sz <= 0) return;
+    int saved_errno = errno;
+    pthread_mutex_lock(&tuner_mu);
+    if (!tuner_released && !tuner_stop) {
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+        struct stat st;
+        if (fstat(fd, &st) == 0) {
+            int updated = 0;
+            for (int i = 0; i < tuned_count; i++) {
+                if (tuned_fds[i].fd == fd) {
+                    tuned_fds[i].dev = st.st_dev;
+                    tuned_fds[i].ino = st.st_ino;
+                    updated = 1;
+                    break;
+                }
+            }
+            if (!updated && tuned_count < 256) {
+                tuned_fds[tuned_count].fd = fd;
+                tuned_fds[tuned_count].dev = st.st_dev;
+                tuned_fds[tuned_count].ino = st.st_ino;
+                tuned_count += 1;
+            }
+            if (tuned_count > 0) {
+                __atomic_store_n(&tuner_has_fds, 1, __ATOMIC_RELEASE);
+            }
+        }
+        if (!tuner_started) {
+            const char *p = getenv("BAKU_RELAY_TUNER_RELEASE");
+            if (p && p[0] != '\0' && strlen(p) < sizeof(tuner_release_path)) {
+                memcpy(tuner_release_path, p, strlen(p) + 1);
+                if (pthread_create(&tuner_th, NULL, tuner_watch, NULL) == 0) {
+                    tuner_started = 1;
+                }
+            }
         }
     }
+    pthread_mutex_unlock(&tuner_mu);
+    errno = saved_errno;
 }
 
 int listen(int s, int backlog) {
-    if (!real_listen_ptr) real_listen_ptr = (listen_fn)dlsym(RTLD_NEXT, "listen");
-    int rc = real_listen_ptr(s, backlog);
+    listen_fn fn = __atomic_load_n(&real_listen_ptr, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (listen_fn)dlsym(RTLD_NEXT, "listen");
+        __atomic_store_n(&real_listen_ptr, fn, __ATOMIC_RELEASE);
+    }
+    int rc = fn(s, backlog);
     if (rc == 0) tune_sndbuf(s);
     return rc;
 }
 
 int accept(int s, struct sockaddr *addr, socklen_t *len) {
-    if (!real_accept_ptr) real_accept_ptr = (accept_fn)dlsym(RTLD_NEXT, "accept");
-    int fd = real_accept_ptr(s, addr, len);
+    accept_fn fn = __atomic_load_n(&real_accept_ptr, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (accept_fn)dlsym(RTLD_NEXT, "accept");
+        __atomic_store_n(&real_accept_ptr, fn, __ATOMIC_RELEASE);
+    }
+    int fd = fn(s, addr, len);
     if (fd >= 0) tune_sndbuf(fd);
     return fd;
 }
 
 int accept4(int s, struct sockaddr *addr, socklen_t *len, int flags) {
-    if (!real_accept4_ptr) real_accept4_ptr = (accept4_fn)dlsym(RTLD_NEXT, "accept4");
-    int fd = real_accept4_ptr(s, addr, len, flags);
+    accept4_fn fn = __atomic_load_n(&real_accept4_ptr, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (accept4_fn)dlsym(RTLD_NEXT, "accept4");
+        __atomic_store_n(&real_accept4_ptr, fn, __ATOMIC_RELEASE);
+    }
+    int fd = fn(s, addr, len, flags);
     if (fd >= 0) tune_sndbuf(fd);
     return fd;
+}
+
+int close(int fd) {
+    close_fn fn = __atomic_load_n(&real_close_ptr, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (close_fn)dlsym(RTLD_NEXT, "close");
+        __atomic_store_n(&real_close_ptr, fn, __ATOMIC_RELEASE);
+    }
+    if (fd >= 0 && __atomic_load_n(&tuner_has_fds, __ATOMIC_ACQUIRE)) {
+        untune_fd(fd);
+    }
+    return fn(fd);
+}
+
+int dup2(int oldfd, int newfd) {
+    dup2_fn fn = __atomic_load_n(&real_dup2_ptr, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (dup2_fn)dlsym(RTLD_NEXT, "dup2");
+        __atomic_store_n(&real_dup2_ptr, fn, __ATOMIC_RELEASE);
+    }
+    if (newfd >= 0 && newfd != oldfd && __atomic_load_n(&tuner_has_fds, __ATOMIC_ACQUIRE)) {
+        untune_fd(newfd);
+    }
+    return fn(oldfd, newfd);
+}
+
+int dup3(int oldfd, int newfd, int flags) {
+    dup3_fn fn = __atomic_load_n(&real_dup3_ptr, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (dup3_fn)dlsym(RTLD_NEXT, "dup3");
+        __atomic_store_n(&real_dup3_ptr, fn, __ATOMIC_RELEASE);
+    }
+    if (newfd >= 0 && newfd != oldfd && __atomic_load_n(&tuner_has_fds, __ATOMIC_ACQUIRE)) {
+        untune_fd(newfd);
+    }
+    return fn(oldfd, newfd, flags);
 }
 "#;
 
@@ -577,8 +733,9 @@ struct RelayServer {
     pid: u32,
     log_path: PathBuf,
     ws_addr: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     turn_port: u16,
-    tuner_active: bool,
+    tuner_release_path: Option<PathBuf>,
     _dir: tempfile::TempDir,
 }
 
@@ -601,10 +758,10 @@ impl RelayServer {
             let source = RELAY_SNDBUF_TUNER_C.replace("__SNDBUF__", &sndbuf.to_string());
             fs::write(&tuner_c, source).map_err(|e| format!("write relay tuner: {e:#}"))?;
             let out = Command::new("cc")
-                .args(["-O2", "-shared", "-fPIC", "-o"])
+                .args(["-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-o"])
                 .arg(&tuner_so)
                 .arg(&tuner_c)
-                .arg("-ldl")
+                .args(["-ldl", "-lpthread"])
                 .output()
                 .map_err(|e| format!("spawn cc for relay tuner: {e:#}"))?;
             if !out.status.success() {
@@ -620,9 +777,14 @@ impl RelayServer {
         };
         let mut cmd = Command::new(bin);
         cmd.env_clear();
-        if let Some(ref tuner) = tuner_so {
+        let tuner_release_path = if let Some(ref tuner) = tuner_so {
+            let rel = dir.path().join("release_sndbuf");
             cmd.env("LD_PRELOAD", tuner);
-        }
+            cmd.env("BAKU_RELAY_TUNER_RELEASE", &rel);
+            Some(rel)
+        } else {
+            None
+        };
         cmd.env("INFERNO_PUBLIC_IP", &cfg.public_ip)
             .env("TURN_AUTH_SECRET", &auth_secret)
             .env("TURN_NONCE_SECRET", &nonce_secret)
@@ -685,13 +847,14 @@ impl RelayServer {
             } else {
                 turn_port
             },
-            tuner_active: cfg.shrink_sndbuf.is_some(),
+            tuner_release_path,
             _dir: dir,
         };
         relay.wait_health();
         Ok(relay)
     }
 
+    #[cfg(target_os = "linux")]
     fn ws_url(&self) -> String {
         format!("http://{}", self.ws_addr)
     }
@@ -700,6 +863,7 @@ impl RelayServer {
         &self.ws_addr
     }
 
+    #[cfg(target_os = "linux")]
     fn stun_addr(&self) -> String {
         let host = self
             .ws_addr
@@ -708,6 +872,7 @@ impl RelayServer {
         format!("{host}:{}", self.turn_port)
     }
 
+    #[cfg(target_os = "linux")]
     fn turn_port(&self) -> u16 {
         self.turn_port
     }
@@ -773,13 +938,8 @@ impl RelayServer {
     }
 
     fn release_small_sndbuf(&self) {
-        if self.tuner_active
-            && let Ok(pid) = i32::try_from(self.pid)
-        {
-            // SAFETY: signaling our own spawned p2p-relay process.
-            unsafe {
-                libc::kill(pid, libc::SIGUSR1);
-            }
+        if let Some(ref path) = self.tuner_release_path {
+            let _ = fs::write(path, b"1");
         }
     }
 }
@@ -1834,6 +1994,7 @@ pub fn run(s: baku.Scene) needs {{ baku.Baku }} fails {{ baku.BaError }} {{
     bytes
 }
 
+#[cfg(target_os = "linux")]
 fn try_worker_local_row(node: &FarmNode, wid: &str) -> Option<Value> {
     let status = node.status().ok()?;
     let rows = status.pointer("/farm/workers")?.as_array()?;
@@ -1900,6 +2061,7 @@ fn discover_new_worker_id(
     .unwrap_or_else(|e| panic!("{prop}: {e:#}\n{}", home.dump_logs()))
 }
 
+#[cfg(target_os = "linux")]
 fn has_nonempty_srflx(row: &Value) -> bool {
     row["srflx"]
         .as_str()
@@ -1927,7 +2089,6 @@ fn p_bb_26_06_relay_to_direct_upgrade_and_ice_restart() {
     let _ = real_cycles;
     let ip = lan_ipv4();
     let gate = UdpGateSo::new("p06-a").unwrap_or_else(|e| panic!("{prop}: {e}"));
-    gate.enable();
     let relay = RelayServer::start(&relay_bin, &RelayCfg::new(&ip, 458_752))
         .unwrap_or_else(|e| panic!("{prop}: start p2p-relay: {e}"));
     let policy = json!({
@@ -1963,9 +2124,30 @@ fn p_bb_26_06_relay_to_direct_upgrade_and_ice_restart() {
     let frames_all: Vec<i32> = vec![0, 1, 2, 3];
     let oracle = local_oracle_scene(ANIM_CUBE_BLOOD, &frames_all, RENDER_W, RENDER_H, prop);
 
-    // The rootless UDP gate is armed from startup so direct LAN probes fail;
-    // wait until both sides report the relay path with real STUN srflx and it
-    // stays stable.
+    // Establish the real direct path first, then arm the rootless UDP gate so
+    // direct probes fail and the live session fails over to the relay path.
+    wait_until_some(
+        Duration::from_secs(90),
+        Duration::from_millis(100),
+        &format!("{prop}: initial direct path before gate"),
+        || {
+            let hst = home.status().ok()?;
+            let hr = farm_worker(&hst, &wid)?.clone();
+            let wr = try_worker_local_row(&worker, &wid)?;
+            (hr["path"] == json!("direct")
+                && wr["path"] == json!("direct")
+                && matches!(
+                    wr["path_detail"].as_str(),
+                    Some("direct-lan" | "direct-v4")
+                ))
+            .then_some(())
+        },
+    )
+    .unwrap_or_else(|e| panic!("{prop}: {e:#}\n{}", home.dump_logs()));
+    gate.enable();
+
+    // Wait until both sides report the relay path with real STUN srflx and it
+    // stays stable after the direct failure failover.
     let mut stable = 0u32;
     wait_until_some(
         Duration::from_secs(90),
@@ -2348,6 +2530,11 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
             cluster.relay.log_text()
         )
     });
+    let pause_stats = cluster.relay.stats();
+    assert_eq!(
+        pause_stats.dropped_data_tx, 0,
+        "{prop}: relay dropped data before pause: {pause_stats:?}"
+    );
     cluster.proxy.set_down_rate_bps(0);
     cluster.proxy.set_worker_rcvbuf(1_048_576);
     cluster.relay.release_small_sndbuf();
@@ -2693,28 +2880,47 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
     assert_eq_frames(&result2, frames2.len(), prop, "B2 render");
     verify_frame_dir(&out_dir2, &frames2, width, height, prop);
     verify_oracle_parity(&out_dir2, oracle.path(), &frames2, width, height, prop);
-    if observed_job2.is_none()
-        && let Ok(st) = cluster2.home.status()
-    {
-        if let Some(job) = st
-            .pointer("/farm/jobs")
-            .and_then(Value::as_array)
-            .and_then(|jobs| {
-                jobs.iter()
-                    .find(|j| {
-                        j["session"] == json!("film")
-                            && j["total"].as_u64() == Some(frames2.len() as u64)
-                            && j["stage"] == json!("complete")
-                    })
-                    .cloned()
-            })
-        {
-            observed_job2 = Some(job);
-        }
-        if observed_status2.is_none() {
-            observed_status2 = Some(st);
-        }
-    }
+    let _ = observed_status2;
+    let status2_final = wait_until_some(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        &format!("{prop}: B2 post-exit complete job and idle workers"),
+        || {
+            let st = cluster2.home.status().ok()?;
+            if let Some(job) = st
+                .pointer("/farm/jobs")
+                .and_then(Value::as_array)
+                .and_then(|jobs| {
+                    jobs.iter()
+                        .find(|j| {
+                            j["session"] == json!("film")
+                                && j["total"].as_u64() == Some(frames2.len() as u64)
+                                && j["stage"] == json!("complete")
+                        })
+                        .cloned()
+                })
+            {
+                observed_job2 = Some(job);
+            }
+            observed_job2.as_ref()?;
+            let rows = st.pointer("/farm/workers")?.as_array()?;
+            let all_idle = cluster2.worker_ids.iter().all(|wid| {
+                rows.iter().any(|r| {
+                    r["id"].as_str() == Some(wid)
+                        && r["state"] == json!("idle")
+                        && r["leased"].as_array().is_some_and(Vec::is_empty)
+                })
+            });
+            all_idle.then_some(st)
+        },
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{prop}: {e:#}; last_status={:?}\n{}",
+            cluster2.home.status().ok(),
+            cluster2.home.dump_logs()
+        )
+    });
     let job2 = observed_job2.unwrap_or_else(|| {
         panic!(
             "{prop}: never observed complete B2 job row\n{}",
@@ -2726,12 +2932,6 @@ fn p_bb_26_06_relay_backpressure_bulk_fanout() {
     assert_eq!(job2["home_frames"].as_u64(), Some(0), "{prop}: {job2}");
     assert_eq!(job2["stale_rejections"].as_u64(), Some(0), "{prop}: {job2}");
     verify_partition(&job2, frames2.len() as u64, prop);
-    let status2_final = observed_status2.unwrap_or_else(|| {
-        cluster2
-            .home
-            .status()
-            .unwrap_or_else(|e| panic!("{prop}: home status after B2: {e:#}"))
-    });
     let mut round2_max_cwnd = 0u64;
     for (idx, wid) in cluster2.worker_ids.iter().enumerate() {
         let home_row = farm_worker(&status2_final, wid)

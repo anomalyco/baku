@@ -58,19 +58,30 @@ static void cm_set_cloexec(int fd) {
     }
 }
 
-static void cm_set_nonblock(int fd) {
-    if (fd >= 0) {
-        int fl = fcntl(fd, F_GETFL, 0);
-        if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
+static int cm_set_nonblock(int fd) {
+    if (fd < 0) return -1;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return -1;
+    return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+static int cm_set_blocking(int fd) {
+    if (fd < 0) return -1;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return -1;
+    if ((fl & O_NONBLOCK) == 0) return 0;
+    return fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
 }
 
 static int cm_pipe_wake(int fds[2]) {
     if (pipe(fds) != 0) return -1;
     cm_set_cloexec(fds[0]);
     cm_set_cloexec(fds[1]);
-    cm_set_nonblock(fds[0]);
-    cm_set_nonblock(fds[1]);
+    if (cm_set_nonblock(fds[0]) != 0 || cm_set_nonblock(fds[1]) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
     return 0;
 }
 
@@ -310,8 +321,12 @@ static void *cm_proxy_accept(void *arg) {
             continue;
         }
         int cfd = accept(lfd, NULL, NULL);
-        if (cfd >= 0) cm_set_cloexec(cfd);
-        if (cfd < 0) { if (errno == EINTR) continue; break; }
+        if (cfd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) continue;
+            break;
+        }
+        cm_set_cloexec(cfd);
+        if (cm_set_blocking(cfd) != 0) { close(cfd); continue; }
         int slot = -1;
         int need_join = 0;
         pthread_t old_th;
@@ -368,8 +383,9 @@ int64_t ba_chos_tcp_throttle_start(uint32_t ip_be, uint16_t target_port, uint64_
     t->target_port = target_port;
     t->bps = bps;
     t->lfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (t->lfd >= 0) (void)fcntl(t->lfd, F_SETFD, FD_CLOEXEC);
     if (t->lfd < 0) { pthread_mutex_destroy(&t->mtx); free(t); return -1; }
+    cm_set_cloexec(t->lfd);
+    if (cm_set_nonblock(t->lfd) != 0) { close(t->lfd); pthread_mutex_destroy(&t->mtx); free(t); return -1; }
     int one = 1;
     (void)setsockopt(t->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in sa;
@@ -973,7 +989,8 @@ static void cm_handle(CloudMock *self, int fd) {
 static int cm_open_listener(CloudMock *m) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    cm_set_cloexec(fd);
+    if (cm_set_nonblock(fd) != 0) { close(fd); return -1; }
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in sa;
@@ -1065,16 +1082,28 @@ static void *cm_server_main(void *arg) {
         int pr = poll(pfds, (nfds_t)nfds, 20);
         if (pr < 0) { if (errno == EINTR) continue; break; }
         if (pr == 0) continue;
-        if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN)) cm_drain_fd(wake_fd);
+        if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN)) {
+            cm_drain_fd(wake_fd);
+            continue;
+        }
         if (lfd_idx >= 0 && lfd >= 0 && (pfds[lfd_idx].revents & POLLIN)) {
             int cfd = accept(lfd, NULL, NULL);
-            if (cfd < 0) continue;
+            if (cfd < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) continue;
+                continue;
+            }
             cm_set_cloexec(cfd);
+            if (cm_set_blocking(cfd) != 0) { close(cfd); continue; }
             struct timeval rtv;
             rtv.tv_sec = 0;
             rtv.tv_usec = 200000;
             (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
             pthread_mutex_lock(&m->mtx);
+            if (m->stop) {
+                pthread_mutex_unlock(&m->mtx);
+                close(cfd);
+                break;
+            }
             m->active_cfd = cfd;
             pthread_mutex_unlock(&m->mtx);
             cm_handle(m, cfd);
@@ -1146,6 +1175,7 @@ int64_t ba_chos_cloud_mock_start(const uint8_t *daemon, size_t daemon_len,
     m->lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (m->lfd < 0) goto fail0;
     cm_set_cloexec(m->lfd);
+    if (cm_set_nonblock(m->lfd) != 0) goto fail0;
     int one = 1;
     (void)setsockopt(m->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in sa;
