@@ -166,12 +166,17 @@ priv fn verify_frame(
     }
     let checked: Result<(), str> = match fmt {
         .Png => {
-            match ba_commands.codec.img.decode_png_rgba8(bytes) {
-                .Ok(img) => {
-                    if img.width != dims[0] || img.height != dims[1] {
-                        .Err("the farm returned a ${img.width}x${img.height} image, expected ${dims[0]}x${dims[1]}")
-                    } else {
-                        .Ok(())
+            match ba_commands.render_plan.checked_png(bytes, dims) {
+                .Ok(_) => {
+                    match ba_commands.codec.img.decode_png_rgba8(bytes) {
+                        .Ok(img) => {
+                            if img.width != dims[0] || img.height != dims[1] {
+                                .Err("the farm returned a ${img.width}x${img.height} image, expected ${dims[0]}x${dims[1]}")
+                            } else {
+                                .Ok(())
+                            }
+                        },
+                        .Err(msg) => .Err(msg),
                     }
                 },
                 .Err(msg) => .Err(msg),
@@ -561,6 +566,9 @@ priv fn ensure_worker_ready(
     worker_opt: Option<str>,
     no_wait: bool,
 ) -> Result<Option<(str, [u8; 16], bool)>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if ctx.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("farm worker wait cancelled"))
+    }
     let selector: str = match worker_opt {
         .Some(w) => w,
         .None => return .Ok(.None),
@@ -572,8 +580,10 @@ priv fn ensure_worker_ready(
     let queued = false
     let worker_id: str = selector.clone()
     loop {
-        if queued && ctx.is_cancelled() {
-            let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
+        if ctx.is_cancelled() {
+            if queued {
+                let _ = ba_commands.svc.host.FarmSvc.release_waiter(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw)
+            }
             return .Err(ba_commands.jv.err_cancelled("farm worker wait cancelled"))
         }
         let roster_waiter: Option<[u8; 16]> = if queued { .Some(waiter_raw) } else { .None }
@@ -847,6 +857,9 @@ pub fn run_farm_sequence(
     no_wait: bool,
     explicit: bool,
 ) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if ctx.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("render.sequence cancelled"))
+    }
     let skip_home = farm_skip_home(ctx)
     let forbid_local = explicit || skip_home
     let permit = farm_active_permit(ctx)
@@ -929,6 +942,10 @@ pub fn run_farm_sequence(
     let outcome_opt: Option<ba_commands.svc.types.FarmRunOutcome> = .None
     let loop_done = false
     while !loop_done {
+        if ctx.is_cancelled() {
+            release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+            return .Err(ba_commands.jv.err_cancelled("render.sequence cancelled"))
+        }
         let committed = read_resume_frames_valid(out_dir.clone(), resume_key, fmt, dims)
         let missing = Vec.new<i32>()
         let rfi: u64 = 0u64
@@ -1121,6 +1138,9 @@ pub fn run_farm_frame(
     no_wait: bool,
     explicit: bool,
 ) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if ctx.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("render.frame cancelled"))
+    }
     let skip_home = farm_skip_home(ctx)
     let forbid_local = explicit || skip_home
     let permit = farm_active_permit(ctx)
@@ -1189,6 +1209,10 @@ pub fn run_farm_frame(
     let outcome_opt: Option<ba_commands.svc.types.FarmRunOutcome> = .None
     let loop_done = false
     while !loop_done {
+        if ctx.is_cancelled() {
+            release_worker_ticket(root.clone(), session.clone(), scope, release_ticket.clone())
+            return .Err(ba_commands.jv.err_cancelled("render.frame cancelled"))
+        }
         let run_spec = spec.clone()
         match resolved_worker.clone() {
             .Some(w) => run_spec.worker = .Some(w),

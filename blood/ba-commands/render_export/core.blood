@@ -167,6 +167,7 @@ priv struct InspectCtx {
     pub doc_owner_lib: Option<str>,
     pub root_opt: Option<str>,
     pub is_home: bool,
+    pub allow_baku_state_root: bool,
     pub volumes: Vec<str>,
     pub is_root: bool,
     pub depth: u64,
@@ -201,7 +202,7 @@ pub fn check_eligibility(
         }
     }
     let vols: Vec<str> = Vec.new<str>()
-    match inspect_engine(e, mode, root_opt, is_home, vols.view_of()) {
+    match inspect_engine(e, mode, root_opt, is_home, false, vols.view_of()) {
         .Ok(collected) => {
             let mw = metal_texture_warnings(e)
             let warnings: Vec<str> = collected.warnings.clone()
@@ -260,7 +261,7 @@ priv fn export_scene_impl(
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
     let vols: Vec<str> = Vec.new<str>()
-    let collected: Collected = match inspect_engine(e, mode, root_opt, is_home, vols.view_of()) {
+    let collected: Collected = match inspect_engine(e, mode, root_opt, is_home, false, vols.view_of()) {
         .Ok(c) => c,
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
@@ -274,7 +275,8 @@ priv fn export_scene_impl(
         .Ok(f) => f,
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
-    let exact_bytes: Vec<u8> = match exact_export_bytes(e) {
+    let strict_root_opt: Option<str> = if is_home { .None } else { root_opt.clone() }
+    let exact_bytes: Vec<u8> = match exact_export_bytes(e, strict_root_opt) {
         .Ok(b) => b,
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
@@ -366,7 +368,7 @@ priv fn export_scene_impl(
 
 pub fn eligible(engine: ba_commands.dom.NativeEngine) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let vols: Vec<str> = Vec.new<str>()
-    match inspect_engine(engine, .Remote, .None, false, vols.view_of()) {
+    match inspect_engine(engine, .Remote, .None, false, false, vols.view_of()) {
         .Ok(_) => .Ok(()),
         .Err(qe) => .Err(qe.reason),
     }
@@ -378,7 +380,7 @@ pub fn eligible_in_root(engine: ba_commands.dom.NativeEngine, root: str) -> Resu
     }
     let root_opt: Option<str> = .Some(root.clone())
     let vols: Vec<str> = Vec.new<str>()
-    match inspect_engine(engine, .Remote, root_opt, false, vols.view_of()) {
+    match inspect_engine(engine, .Remote, root_opt, false, false, vols.view_of()) {
         .Ok(_) => .Ok(()),
         .Err(qe) => .Err(qe.reason),
     }
@@ -398,7 +400,7 @@ pub fn eligible_rooted(
         }
         .None => .None,
     }
-    match inspect_engine(engine, .Remote, root_opt, false, volumes) {
+    match inspect_engine(engine, .Remote, root_opt, false, true, volumes) {
         .Ok(collected) => .Ok(collected.assets.keys_cloned()),
         .Err(qe) => .Err(qe.reason),
     }
@@ -409,7 +411,7 @@ pub fn preflight_home(
     frames: [i32],
 ) -> Result<Vec<str>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let vols: Vec<str> = Vec.new<str>()
-    let collected: Collected = match inspect_engine(engine, .Remote, .None, true, vols.view_of()) {
+    let collected: Collected = match inspect_engine(engine, .Remote, .None, true, false, vols.view_of()) {
         .Ok(c) => c,
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
@@ -429,7 +431,7 @@ pub fn collect_mode(
     root_opt: Option<str>,
     is_home: bool,
 ) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
-    match inspect_engine(engine, .Remote, root_opt, is_home, volumes) {
+    match inspect_engine(engine, .Remote, root_opt, is_home, false, volumes) {
         .Ok(c) => .Ok(c),
         .Err(qe) => .Err(qual_to_export(qe)),
     }
@@ -467,7 +469,7 @@ pub fn seal_detailed(
         .Ok(f) => f,
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
-    let bytes: Vec<u8> = match exact_export_bytes(engine) {
+    let bytes: Vec<u8> = match exact_export_bytes(engine, .None) {
         .Ok(b) => b,
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
@@ -773,14 +775,19 @@ priv fn command_error_to_export(ce: ba_protocol.CommandError) -> ba_commands.ren
     }
 }
 
-priv fn exact_export_bytes(e: ba_commands.dom.NativeEngine) -> Result<Vec<u8>, QualError> needs { ba_commands.svc.core.BlendSvc } {
+priv fn exact_export_bytes(e: ba_commands.dom.NativeEngine, strict_root: Option<str>) -> Result<Vec<u8>, QualError> needs { ba_commands.svc.core.BlendSvc } {
     if e.has_raw_blend() && e.raw_blend_unmodified() {
         return .Ok(e.exact_save())
     }
     if ba_commands.svc.core.BlendSvc.has_live_sdna() {
-        match ba_commands.svc.core.BlendSvc.encode_engine_blend(e, false) {
+        match ba_commands.svc.core.BlendSvc.encode_engine_blend_rooted(e, false, strict_root) {
             .Ok(b) => return .Ok(b),
-            .Err(_) => return .Err(QualError.new("exact_save_failed")),
+            .Err(msg) => {
+                if msg == ASSET_OUTSIDE_ROOT {
+                    return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail(msg))
+                }
+                return .Err(QualError.new("exact_save_failed").with_detail(msg))
+            },
         }
     }
     .Ok(e.exact_save())
@@ -899,6 +906,7 @@ priv fn inspect_engine(
     _mode: ExportMode,
     root_opt: Option<str>,
     is_home: bool,
+    allow_baku_state_root: bool,
     volumes: [str],
 ) -> Result<Collected, QualError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     match root_opt {
@@ -929,6 +937,7 @@ priv fn inspect_engine(
         doc_owner_lib: .None,
         root_opt: root_opt.clone(),
         is_home: is_home,
+        allow_baku_state_root: allow_baku_state_root,
         volumes: vol_list,
         is_root: true,
         depth: 0u64,
@@ -956,7 +965,15 @@ priv fn inspect_linked_library_images(
         let checked_path: str = recheck_asset_for_read(
             "library", resolved.clone(), key_src, ctx)?
         let lib_strict_root: Option<str> = if ctx.is_home { .None } else { ctx.root_opt.clone() }
-        let bytes: Vec<u8> = match ba_commands.render_export.policy.read_verified_asset(checked_path.clone(), lib_strict_root, ba_farm.MAX_SCENE_BYTES) {
+        let bytes_res: Result<Vec<u8>, ba_commands.render_export.policy.ExportError> = if ctx.allow_baku_state_root {
+            match ctx.root_opt.clone() {
+                .Some(root) => ba_commands.render_export.policy.read_verified_sandbox_asset(checked_path.clone(), root, ba_farm.MAX_SCENE_BYTES),
+                .None => ba_commands.render_export.policy.read_verified_asset(checked_path.clone(), lib_strict_root, ba_farm.MAX_SCENE_BYTES),
+            }
+        } else {
+            ba_commands.render_export.policy.read_verified_asset(checked_path.clone(), lib_strict_root, ba_farm.MAX_SCENE_BYTES)
+        }
+        let bytes: Vec<u8> = match bytes_res {
             .Ok(b) => b,
             .Err(err) => {
                 if err.code == ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT {
@@ -1162,8 +1179,14 @@ priv fn rooted_check_asset(
     raw: str,
     resolved: str,
     root: str,
+    allow_baku_state_root: bool,
 ) -> Result<str, QualError> needs { std.sys.Fs, std.sys.Env } {
-    match ba_commands.render_export.policy.check_rooted_asset(resolved.clone(), root, true) {
+    let checked = if allow_baku_state_root {
+        ba_commands.render_export.policy.check_sandbox_rooted_asset(resolved.clone(), root, true)
+    } else {
+        ba_commands.render_export.policy.check_rooted_asset(resolved.clone(), root, true)
+    }
+    match checked {
         .Ok(canon) => .Ok(canon),
         .Err(err) => {
             let detail: str = ba_commands.render_export.policy.ExportError.to_str(err.clone())
@@ -1185,7 +1208,7 @@ priv fn recheck_asset_for_read(
         return home_check_asset(owner, raw, path)
     }
     match ctx.root_opt {
-        .Some(root) => rooted_check_asset(owner, raw, path, root),
+        .Some(root) => rooted_check_asset(owner, raw, path, root, ctx.allow_baku_state_root),
         .None => .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("${owner}: asset '${raw}' resolved without an asset root")),
     }
 }
@@ -1232,7 +1255,7 @@ priv fn record_asset(
                 .Ok(p) => p,
                 .Err(err) => return .Err(QualError.new(err).with_detail("${owner}: asset '${raw}' is outside asset root '${root}'")),
             }
-            let canonical: str = rooted_check_asset(owner, raw, resolved.clone(), root)?
+            let canonical: str = rooted_check_asset(owner, raw, resolved.clone(), root, ctx.allow_baku_state_root)?
             let resolved_n: str = ba_commands.path.normalize(resolved)
             let canonical_n: str = ba_commands.path.normalize(canonical)
             let first_new: bool = !collected.assets.contains(resolved_n)
@@ -1273,7 +1296,7 @@ priv fn check_unsupported_path(
         .Some(root) => {
             match ba_commands.render_export.linked.resolve(raw, base, .Some(root.clone())) {
                 .Ok(p) => {
-                    let _ = rooted_check_asset(owner, raw, p, root)?
+                    let _ = rooted_check_asset(owner, raw, p, root, ctx.allow_baku_state_root)?
                     .Ok(())
                 },
                 .Err(err) => .Err(QualError.new(err).with_detail("${owner}: asset '${raw}' is outside asset root '${root}'")),
@@ -1306,7 +1329,7 @@ priv fn resolve_one_path(
             .Some(root) => {
                 match ba_commands.render_export.linked.resolve(raw, base, .Some(root.clone())) {
                     .Ok(p) => {
-                        let canonical: str = rooted_check_asset("library", raw, p.clone(), root)?
+                        let canonical: str = rooted_check_asset("library", raw, p.clone(), root, ctx.allow_baku_state_root)?
                         .Ok((p, .Some(canonical)))
                     },
                     .Err(err) => .Err(QualError.new(err).with_detail("library: asset '${raw}' is outside asset root '${root}'")),

@@ -669,9 +669,10 @@ pub fn pack_sim_bundle_with_root(
         Vec.with_capacity<ba_commands.farm_abi.sim_bundle.SnowTrack>(local.snow.len())
     let snow_chunks0: Vec<ba_commands.farm_abi.sim_bundle.SnowChunk> =
         Vec.new<ba_commands.farm_abi.sim_bundle.SnowChunk>()
+    let chunk_raw_lens: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
     for i in 0..local.snow.len() {
         let track = local.snow[i]
-        let st = pack_local_snow_track(track, frames, mut out, mut snow_chunks0, strict_root.clone())?
+        let st = pack_local_snow_track(track, frames, mut out, mut snow_chunks0, mut chunk_raw_lens, strict_root.clone())?
         snow_tracks0.push(st)
     }
     let snow_norm = normalize_snow_chunks(snow_chunks0, snow_tracks0)
@@ -831,6 +832,7 @@ fn pack_local_snow_track(
     frames: [i32],
     mut out: Vec<u8>,
     mut snow_chunks: Vec<ba_commands.farm_abi.sim_bundle.SnowChunk>,
+    mut chunk_raw_lens: std.BTreeMap<str, u64>,
     strict_root: Option<str>,
 ) -> Result<ba_commands.farm_abi.sim_bundle.SnowTrack, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let chunk_paths: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
@@ -877,7 +879,18 @@ fn pack_local_snow_track(
             let raw_len: u64 = records[j].1.to_u64()
             let existing: Option<u32> = find_chunk_index(snow_chunks, h)
             let idx: u32 = match existing {
-                .Some(v) => v,
+                .Some(v) => {
+                    let prev_len: Option<u64> = chunk_raw_lens.get_cloned(ba_commands.jv.hex_32(h))
+                    match prev_len {
+                        .Some(prev) => {
+                            if prev != raw_len {
+                                return .Err(sim_missing_data(fpath.clone(), "BSNOW002 chunk hash reused with conflicting raw length"))
+                            }
+                        },
+                        .None => return .Err(sim_missing_data(fpath.clone(), "BSNOW002 chunk hash reused with conflicting raw length")),
+                    }
+                    v
+                },
                 .None => {
                     let chunk_path: str = match chunk_paths.get_cloned(ba_commands.jv.hex_32(h)) {
                         .Some(p) => p,
@@ -894,6 +907,7 @@ fn pack_local_snow_track(
                         hash: h,
                         span: span,
                     })
+                    chunk_raw_lens.insert(ba_commands.jv.hex_32(h), raw_len)
                     ni
                 }
             }
@@ -1907,6 +1921,7 @@ fn apply_snow_decoded(
         ti = ti + 1u64
     }
     let geom: ba_commands.dom.MeshGeometry = ba_commands.dom.MeshGeometry.from_triangles(frame.positions.clone(), tris)
+    geom.sharp_face = Vec.filled<bool>(face_count, false)
     match e.find(ba_commands.dom.Kind.Object, surface_name.clone()) {
         .Ok(obj_h) => match e.mesh_replace_dropping_attrs(obj_h, geom) {
             .Ok(_) => {},
@@ -1991,11 +2006,24 @@ fn apply_snow_decoded(
             }
         }
     }
-    let _mat = match ba_commands.physics.fluid.material.ensure_snow_material(mut e, "BA Snow") {
-        .Ok(h) => h,
-        .Err(err) => return .Err(err),
+    let snow_mat_name: str = "BA Snow".clone()
+    if !track.snow_material.is_empty() {
+        match e.find(ba_commands.dom.Kind.Material, track.snow_material.clone()) {
+            .Ok(_) => { snow_mat_name = track.snow_material.clone() }
+            .Err(_) => {
+                let _mat = match ba_commands.physics.fluid.material.ensure_snow_material(mut e, "BA Snow") {
+                    .Ok(h) => h,
+                    .Err(err) => return .Err(err),
+                }
+            },
+        }
+    } else {
+        let _mat = match ba_commands.physics.fluid.material.ensure_snow_material(mut e, "BA Snow") {
+            .Ok(h) => h,
+            .Err(err) => return .Err(err),
+        }
     }
-    bfluid01_assign_material(mut e, obj_h, "BA Snow".clone())?
+    bfluid01_assign_material(mut e, obj_h, snow_mat_name)?
     .Ok(())
 }
 
@@ -2432,6 +2460,7 @@ fn bfluid01_upload_mesh(
         ti = ti + 1u64
     }
     let geom: ba_commands.dom.MeshGeometry = ba_commands.dom.MeshGeometry.from_triangles(mesh.positions.clone(), tris)
+    geom.sharp_face = Vec.filled<bool>(face_count, false)
     match e.find(ba_commands.dom.Kind.Object, name.clone()) {
         .Ok(obj_h) => match e.mesh_replace_dropping_attrs(obj_h, geom) {
             .Ok(_) => {},
@@ -3266,6 +3295,57 @@ fn inspect_bsnow_chunks(path: str, strict_root: Option<str>) -> Result<Vec<([u8;
     match ba_commands.codec.sim.decode_bsnow002_header(bytes.view_of()) {
         .Ok(hdr) => {
             if (hdr.flags & ba_commands.codec.sim.BSNOW_V2_FLAG_DEDUP) == 0u32 {
+                let offset: u64 = 160u64
+                let total: u64 = 128u64
+                let icc: u64 = hdr.chunk_count.to_u64()
+                for ii in 0..icc {
+                    let off12: u64 = match (try std.u64.checked_add(offset, 12u64)) {
+                        .Ok(v) => v,
+                        .Err(_) => return .Err(sim_missing_data(path.clone(), "BSNOW002 inline chunk bounds overflow")),
+                    }
+                    if off12 > bytes.len() {
+                        return .Err(sim_missing_data(path.clone(), "truncated BSNOW002 inline chunk"))
+                    }
+                    let raw_chunk_len: u64 = std.bytes.load_u32_le(bytes.view_of(), offset).to_u64()
+                    let stored_len: u64 = std.bytes.load_u32_le(bytes.view_of(), offset + 4u64).to_u64()
+                    let codec_u32: u64 = std.bytes.load_u32_le(bytes.view_of(), offset + 8u64).to_u64()
+                    if codec_u32 > 1u64 {
+                        return .Err(sim_missing_data(path.clone(), "unknown BSNOW002 inline chunk codec"))
+                    }
+                    if stored_len > bytes.len() - off12 {
+                        return .Err(sim_missing_data(path.clone(), "truncated BSNOW002 inline chunk"))
+                    }
+                    if total > hdr.raw_len || raw_chunk_len > hdr.raw_len - total {
+                        return .Err(sim_missing_data(path.clone(), "BSNOW002 inline chunk length mismatch"))
+                    }
+                    if codec_u32 == 0u64 {
+                        if stored_len != raw_chunk_len {
+                            return .Err(sim_missing_data(path.clone(), "BSNOW002 inline raw chunk length mismatch"))
+                        }
+                    } else if codec_u32 == 1u64 {
+                        let max_raw: u64 = match bfluid01_zstd_max_raw(stored_len) {
+                            .Some(v) => v,
+                            .None => return .Err(sim_missing_data(path.clone(), "BSNOW002 inline chunk expansion overflow")),
+                        }
+                        if raw_chunk_len > max_raw {
+                            return .Err(sim_missing_data(path.clone(), "BSNOW002 inline chunk expands beyond zstd limits"))
+                        }
+                        let scan: Result<(std.compress.zstd.FrameHeaderInfo, u64), std.compress.zstd.Error> = try std.compress.zstd.scan_frame(bytes[off12..off12 + stored_len])
+                        match scan {
+                            .Ok(pair) => {
+                                if pair.1 != stored_len {
+                                    return .Err(sim_missing_data(path.clone(), "trailing bytes after BSNOW002 inline zstd chunk"))
+                                }
+                            },
+                            .Err(_) => return .Err(sim_missing_data(path.clone(), "invalid BSNOW002 inline zstd frame")),
+                        }
+                    }
+                    offset = off12 + stored_len
+                    total = total + raw_chunk_len
+                }
+                if offset != bytes.len() || total != hdr.raw_len {
+                    return .Err(sim_missing_data(path.clone(), "BSNOW002 inline chunk length mismatch"))
+                }
                 let empty: Vec<([u8; 32], u32)> = Vec.new<([u8; 32], u32)>()
                 return .Ok(empty)
             }

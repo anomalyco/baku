@@ -1507,7 +1507,15 @@ pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.V
         .None => ()
     }
 
+    let prev_fp = ctx.engine.file_path_val.clone()
+    let rebased_fp = remap_pair is .Some(_)
+    if rebased_fp {
+        ctx.engine.file_path_val = dest.clone()
+    }
     let encoded = encode_scene_bytes(ctx.engine, compress, compress_explicit, keep_unused)
+    if rebased_fp {
+        ctx.engine.file_path_val = prev_fp
+    }
     let bytes = match encoded {
         .Ok(b) => b,
         .Err(e) => {

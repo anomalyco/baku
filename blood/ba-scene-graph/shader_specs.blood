@@ -78,6 +78,233 @@ priv fn ssp_find_byte(s: str, from: u64, target: u8) -> u64 {
     s.len()
 }
 
+priv fn ssp_find_byte_until(s: str, from: u64, target: u8, limit: u64) -> u64 {
+    let end: u64 = s.len()
+    if limit < end {
+        end = limit
+    }
+    let i: u64 = from
+    while i < end {
+        if s.byte(i) == target {
+            return i
+        }
+        i += 1u64
+    }
+    end
+}
+
+priv fn ssp_span_eq(raw: str, lo: u64, hi: u64, lit: str) -> bool {
+    if hi < lo || hi - lo != lit.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if raw.byte(lo + i) != lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ssp_span_contains(raw: str, lo: u64, hi: u64, needle: str) -> bool {
+    let nl: u64 = needle.len()
+    if nl == 0u64 {
+        return true
+    }
+    if hi <= lo || hi - lo < nl {
+        return false
+    }
+    let i: u64 = lo
+    while i + nl <= hi {
+        if ssp_span_eq(raw, i, i + nl, needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ssp_ty_from_span(raw: str, lo: u64, hi: u64) -> ShaderTy {
+    if ssp_span_eq(raw, lo, hi, "Bool") {
+        return .Bool
+    }
+    if ssp_span_eq(raw, lo, hi, "I32") {
+        return .I32
+    }
+    if ssp_span_eq(raw, lo, hi, "U32") {
+        return .U32
+    }
+    if ssp_span_eq(raw, lo, hi, "F32") {
+        return .F32
+    }
+    if ssp_span_eq(raw, lo, hi, "F2") {
+        return .F2
+    }
+    if ssp_span_eq(raw, lo, hi, "Color") {
+        return .Color
+    }
+    if ssp_span_eq(raw, lo, hi, "Vector") {
+        return .Vector
+    }
+    if ssp_span_eq(raw, lo, hi, "Closure") {
+        return .Closure
+    }
+    if ssp_span_eq(raw, lo, hi, "Enum") {
+        return .Enum
+    }
+    if ssp_span_eq(raw, lo, hi, "Str") {
+        return .Str
+    }
+    if ssp_span_eq(raw, lo, hi, "Affine") {
+        return .Affine
+    }
+    if ssp_span_eq(raw, lo, hi, "Asset") {
+        return .Asset
+    }
+    if ssp_span_eq(raw, lo, hi, "Array") {
+        return .Array
+    }
+    if ssp_span_eq(raw, lo, hi, "U64") {
+        return .U64
+    }
+    .F32
+}
+
+/// Locate the last matching node entry span without heap allocations.
+priv fn ssp_find_node_span(raw: str, name: str) -> Option<(u64, u64)> {
+    if !raw.starts_with(ssp_HEADER) {
+        return .None
+    }
+    let raw_len: u64 = raw.len()
+    let name_len: u64 = name.len()
+    let pos: u64 = ssp_HEADER.len()
+    let found: Option<(u64, u64)> = .None
+    while pos < raw_len {
+        let end: u64 = raw_len
+        let next: u64 = raw_len
+        let i: u64 = pos
+        while i + 1u64 < raw_len {
+            if raw.byte(i) == 59u8 && raw.byte(i + 1u64) == 59u8 {
+                end = i
+                next = i + 2u64
+                break
+            }
+            i += 1u64
+        }
+        if end > pos && end - pos > name_len && raw.byte(pos + name_len) == 40u8 {
+            if ssp_span_eq(raw, pos, pos + name_len, name) {
+                found = .Some((pos, end))
+            }
+        }
+        pos = next
+    }
+    found
+}
+
+priv fn ssp_lookup_node(name: str) -> Option<(str, u64, u64)> {
+    if ssp_find_node_span(SHADER_REFLECTED_REGISTRY, name) is .Some(sp) {
+        return .Some((SHADER_REFLECTED_REGISTRY, sp.0, sp.1))
+    }
+    if ssp_find_node_span(SHADER_REGISTRY, name) is .Some(sp) {
+        return .Some((SHADER_REGISTRY, sp.0, sp.1))
+    }
+    .None
+}
+
+pub fn shader_has_spec(name: str) -> bool {
+    if ssp_find_node_span(SHADER_REFLECTED_REGISTRY, name) is .Some(_) {
+        return true
+    }
+    if ssp_find_node_span(SHADER_REGISTRY, name) is .Some(_) {
+        return true
+    }
+    false
+}
+
+pub fn shader_lookup_input_meta(node_ty: str, input_name: str) -> Option<(ShaderTy, bool, bool)> {
+    let (raw, lo, hi) = match ssp_lookup_node(node_ty) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let lp: u64 = ssp_find_byte_until(raw, lo, 40u8, hi)
+    if lp >= hi {
+        return .None
+    }
+    let rp: u64 = ssp_find_byte_until(raw, lp + 1u64, 41u8, hi)
+    if rp >= hi || rp <= lp + 1u64 {
+        return .None
+    }
+    let p: u64 = lp + 1u64
+    while p < rp {
+        let semi: u64 = ssp_find_byte_until(raw, p, 59u8, rp)
+        if semi > p {
+            let colon: u64 = ssp_find_byte_until(raw, p, 58u8, semi)
+            if colon < semi && ssp_span_eq(raw, p, colon, input_name) {
+                let after: u64 = colon + 1u64
+                let lb: u64 = ssp_find_byte_until(raw, after, 91u8, semi)
+                let eq: u64 = ssp_find_byte_until(raw, after, 61u8, semi)
+                let at: u64 = ssp_find_byte_until(raw, after, 64u8, semi)
+                let ty_end: u64 = semi
+                if lb < ty_end {
+                    ty_end = lb
+                }
+                if eq < ty_end {
+                    ty_end = eq
+                }
+                if at < ty_end {
+                    ty_end = at
+                }
+                let ty: ShaderTy = ssp_ty_from_span(raw, after, ty_end)
+                let tail_start: u64 = ty_end
+                if lb < semi {
+                    let rb: u64 = ssp_find_byte_until(raw, lb + 1u64, 93u8, semi)
+                    tail_start = rb + 1u64
+                    if tail_start > semi {
+                        tail_start = semi
+                    }
+                }
+                let required: bool = ssp_span_contains(raw, tail_start, semi, "=true")
+                let linkable: bool = !ssp_span_contains(raw, tail_start, semi, "@false")
+                return .Some((ty, required, linkable))
+            }
+        }
+        p = semi + 1u64
+    }
+    .None
+}
+
+pub fn shader_lookup_output_ty(node_ty: str, output_name: str) -> Option<ShaderTy> {
+    let (raw, lo, hi) = match ssp_lookup_node(node_ty) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let lp: u64 = ssp_find_byte_until(raw, lo, 40u8, hi)
+    if lp >= hi {
+        return .None
+    }
+    let rp: u64 = ssp_find_byte_until(raw, lp + 1u64, 41u8, hi)
+    if rp >= hi {
+        return .None
+    }
+    let out_start: u64 = rp + 3u64
+    if out_start >= hi {
+        return .None
+    }
+    let p: u64 = out_start
+    while p < hi {
+        let semi: u64 = ssp_find_byte_until(raw, p, 59u8, hi)
+        if semi > p {
+            let colon: u64 = ssp_find_byte_until(raw, p, 58u8, semi)
+            if colon < semi && ssp_span_eq(raw, p, colon, output_name) {
+                return .Some(ssp_ty_from_span(raw, colon + 1u64, semi))
+            }
+        }
+        p = semi + 1u64
+    }
+    .None
+}
+
 priv fn ssp_ty_from_name(name: str) -> ShaderTy {
     if name == "Bool" {
         return .Bool
@@ -266,9 +493,9 @@ pub fn shader_canonical_node_name(name: str) -> str {
 }
 
 pub fn shader_spec_lookup(name: str) -> Option<NodeSpec> {
-    let reg: ShaderRegistry = shader_build_registry()
-    if shader_find_spec(reg, name) is .Some(spec) {
-        return .Some(spec.to_owned())
+    let (raw, lo, hi) = match ssp_lookup_node(name) {
+        .Some(v) => v
+        .None => return .None
     }
-    .None
+    .Some(ssp_parse_node(raw[lo..hi]))
 }

@@ -6973,6 +6973,41 @@ priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
                 st.cameras[i].dof_rotation = ac.dof_rotation
                 st.cameras[i].shutter = ac.shutter
                 if ac.ex is .Some(_) { st.cameras[i].ex = ac.ex.clone() }
+                let cam_id_aux = st.cameras[i].id
+                let old_eye = st.cameras[i].cam.eye.clone()
+                let old_target = st.cameras[i].cam.target.clone()
+                let obj_tf_opt: Option<Transform> = .None
+                for oi in 0u64..st.objects.len() {
+                    if st.objects[oi].kind == BA_OBJ_CAMERA {
+                        match st.objects[oi].data_id {
+                            .Some(did) => if did == cam_id_aux {
+                                obj_tf_opt = .Some(st.objects[oi].transform)
+                                break
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+                match obj_tf_opt {
+                    .Some(otf) => {
+                        if lc_aux_cam_loc_eq(otf.location, ac.cam.eye) {
+                            let aim = lc_aim_rotation(ac.cam.eye.clone(), ac.cam.target.clone())
+                            if lc_aux_cam_rot_near(otf.rotation, aim) {
+                                st.cameras[i].cam.eye = ac.cam.eye.clone()
+                                st.cameras[i].cam.target = ac.cam.target.clone()
+                                for sj in 0u64..st.shots.len() {
+                                    if st.shots[sj].camera_id == cam_id_aux
+                                        && st.shots[sj].camera.eye == old_eye
+                                        && st.shots[sj].camera.target == old_target {
+                                        st.shots[sj].camera.eye = ac.cam.eye.clone()
+                                        st.shots[sj].camera.target = ac.cam.target.clone()
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
             },
             .None => {},
         }
@@ -7088,6 +7123,16 @@ priv fn lc_doc_object_names(doc: ba_commands.dom.MemDoc) -> Vec<str> {
 priv fn lc_unique_doc_object_name(doc: ba_commands.dom.MemDoc, want: str) -> str {
     let names = lc_doc_object_names(doc)
     lc_unique_name(names.view_of(), want)
+}
+
+priv fn lc_aux_cam_loc_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64]
+}
+
+priv fn lc_aux_cam_rot_near(a: [f32; 3], b: [f32; 3]) -> bool {
+    std.f32.abs(a[0u64] - b[0u64]) <= 1e-4f32
+        && std.f32.abs(a[1u64] - b[1u64]) <= 1e-4f32
+        && std.f32.abs(a[2u64] - b[2u64]) <= 1e-4f32
 }
 
 priv fn lc_aim_rotation(eye: [f32; 3], target: [f32; 3]) -> [f32; 3] {

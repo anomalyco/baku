@@ -67,6 +67,7 @@ pub struct SwarmHub {
     pub conn_peer: Hash32 = ZERO_HASH32,
     pub conn_epoch: u64 = 0u64,
     pub conn_ep: u64 = 0u64,
+    pub local_seed: Option<Hash32> = .None,
     priv extra: SwarmHubExtra,
 }
 
@@ -379,6 +380,7 @@ pub fn swarm_hub_new(home: Hash32, local: Hash32, local_epoch: u64, token: Vec<u
         conn_peer: ZERO_HASH32,
         conn_epoch: 0u64,
         conn_ep: 0u64,
+        local_seed: .None,
         extra: swarm_make_extra(),
     }
 }
@@ -1136,9 +1138,17 @@ priv fn swarm_write_status_quiet(stream: u64, status: u8) needs { FarmTransport 
 priv fn swarm_bind_for_peer(addr: EndpointAddr) -> (EndpointAddr, BindConfig) fails { FarmError } {
     let has_relay = false
     let has_loop = false
+    let relay_url: str = "".clone()
     for a in addr.addrs {
         match a {
-            .Relay { url: _ } => { has_relay = true },
+            .Relay { url } => {
+                if relay_url.is_empty() && url.len() > 0u64 {
+                    if std.text.starts_with(url, "https://") || std.text.starts_with(url, "http://") {
+                        relay_url = url.clone()
+                    }
+                }
+                has_relay = true
+            },
             .Ip { addr: sa } => {
                 if sa.ip.is_loopback() {
                     has_loop = true
@@ -1146,9 +1156,9 @@ priv fn swarm_bind_for_peer(addr: EndpointAddr) -> (EndpointAddr, BindConfig) fa
             },
         }
     }
-    let loopback = has_loop
-    let relay = if has_loop && !has_relay { false } else { has_relay }
-    let mdns = if loopback && !relay { false } else { true }
+    let loopback = has_loop && !has_relay
+    let relay = has_relay
+    let mdns = !loopback
     let alpns = Vec.new<str>()
     alpns.push(ALPN_SEED.clone())
     let cfg = BindConfig {
@@ -1156,7 +1166,7 @@ priv fn swarm_bind_for_peer(addr: EndpointAddr) -> (EndpointAddr, BindConfig) fa
         mdns: mdns,
         loopback: loopback,
         relay_only: false,
-        relay_url: "".clone(),
+        relay_url: relay_url,
         port: 0u16,
         alpns: alpns,
         seed: .None,
@@ -1179,6 +1189,7 @@ priv fn swarm_pull_once(mut s: SwarmHub, cache: view std.sync.Shared<std.sync.Mu
     let bound = swarm_bind_for_peer(peer.addr.clone())?
     let filtered = bound.0
     let cfg = bound.1
+    cfg.seed = s.local_seed
     let ep: u64 = 0u64
     if s.ep != 0u64 && s.ep_relay == cfg.relay && s.ep_loop == cfg.loopback && s.ep_mdns == cfg.mdns {
         ep = s.ep

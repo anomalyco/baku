@@ -480,6 +480,9 @@ priv fn lp_exec_plugin(
                         return .Err(ce)
                     },
                 }
+                if !updated.snows.is_empty() && !updated.liquids.is_empty() {
+                    let _ = sim_persist_sync_coupled_keys(mut updated)
+                }
                 let specs_encoded = sim_specs_encode_scene(updated)
                 match apply_scene_to_cmd_engine(updated, mut e) {
                     .Ok(_) => {
@@ -502,6 +505,14 @@ priv fn lp_exec_plugin(
         state_bytes: .None,
         warnings: Vec.new<str>(),
     })
+}
+
+priv fn lp_prepare_doc_has_actors(doc: ba_commands.dom.MemDoc) -> bool {
+    for i in 0u64..doc.objects.len() {
+        if doc.objects[i].idprop_bytes.contains("ba_actor".clone()) { return true }
+        if doc.objects[i].idprops.contains("ba_actor".clone()) { return true }
+    }
+    false
 }
 
 priv fn lp_prepare_has_live_aux(e: ba_commands.dom.NativeEngine) -> bool {
@@ -872,6 +883,13 @@ priv fn lp_prepare_render_frames_inner(
     SimFrameSvc,
     ExtBackend,
 } {
+    let sim_bound = match e.doc.extra_props.get_cloned("__ba_sim_bound".clone()) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    if sim_bound && !lp_prepare_doc_has_actors(e.doc) {
+        return .Ok(false)
+    }
     let specs_opt: Option<Vec<u8>> = sim_specs_read_engine(e)
     let st: SceneState = scene_from_cmd_engine(e)
     let has_any = !st.snows.is_empty() || !st.liquids.is_empty() || !st.smokes.is_empty()
@@ -882,6 +900,31 @@ priv fn lp_prepare_render_frames_inner(
     match specs_opt.clone() {
         .Some(bytes) => sim_specs_apply_scene(mut st, bytes.view_of()),
         .None => {},
+    }
+    if sim_bound {
+        match materialize_frame {
+            .Some(mf) => if !st.actors.is_empty() {
+                st.frame_current = mf.to_i32()
+                let upd = try act_update_inner(mut st, .None)
+                match upd {
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        return .Err(ba_commands.jv.err_internal("failed to update Blood actors: ${err.message}"))
+                    },
+                }
+                lp_prepare_strip_frame_caches(mut st)
+                let specs_after = sim_specs_encode_scene(st)
+                match apply_scene_to_cmd_engine(st, mut e) {
+                    .Ok(_) => sim_specs_store_engine(mut e, specs_after),
+                    .Err(err) => {
+                        return .Err(ba_commands.jv.err_internal("failed to apply Blood scene: ${err}"))
+                    },
+                }
+                return .Ok(true)
+            },
+            .None => {},
+        }
+        return .Ok(false)
     }
     if materialize_frame is .None {
         if !st.garments.is_empty() {
@@ -1073,6 +1116,13 @@ pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
         materialize_frame: Option<u32>,
         allow_solve: bool,
     ) -> Result<bool, ba_protocol.CommandError> {
+        let sim_bound = match e.doc.extra_props.get_cloned("__ba_sim_bound".clone()) {
+            .Some(.Bool { value }) => value,
+            _ => false,
+        }
+        if sim_bound && !lp_prepare_doc_has_actors(e.doc) {
+            return .Ok(false)
+        }
         if !lp_prepare_has_live_aux(e) {
             return .Ok(false)
         }

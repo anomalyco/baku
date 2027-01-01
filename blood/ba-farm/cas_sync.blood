@@ -340,8 +340,7 @@ pub fn csync_allow_all(h: view std.sync.Shared<std.sync.Mutex<CasState>>, enable
 priv fn csync_is_authorized(h: view std.sync.Shared<std.sync.Mutex<CasState>>, hash: Hash32) -> bool {
     h.with_mutex { mut st => {
         if st.allow_all { return true }
-        if cas_hash_list_has(st.allowed.view_of(), hash) { return true }
-        st.cas_pinned(hash)
+        cas_hash_list_has(st.allowed.view_of(), hash)
     } }
 }
 

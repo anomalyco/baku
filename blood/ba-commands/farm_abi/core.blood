@@ -1339,6 +1339,122 @@ priv fn ext_toml_unquote(raw: str) -> str {
     t
 }
 
+pub fn ext_package_name_allowed(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    let low = std.text.ascii_lower_str(name.clone())
+    if low == "baku" || low == "baku_client" || low == "std" || low == "ba_script" || low == "hotload" || low == "baku_hotload" || low == "core" || low == "main" {
+        return false
+    }
+    true
+}
+
+priv fn ext_pkg_rel_path_ok(rel: str) -> bool {
+    let n = rel.len()
+    if n == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < n {
+        if rel.byte(i) == 0u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    let first = rel.byte(0u64)
+    if first == 47u8 || first == 92u8 {
+        return false
+    }
+    if n >= 2u64 && rel.byte(1u64) == 58u8 {
+        if (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) {
+            return false
+        }
+    }
+    let seg_start = 0u64
+    let j = 0u64
+    while j <= n {
+        if j == n || rel.byte(j) == 47u8 || rel.byte(j) == 92u8 {
+            let seglen = j - seg_start
+            if seglen == 2u64 && rel.byte(seg_start) == 46u8 && rel.byte(seg_start + 1u64) == 46u8 {
+                return false
+            }
+            seg_start = j + 1u64
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn ext_path_strictly_inside(root_real: str, pkg_real: str) -> bool {
+    let rn = root_real.len()
+    let pn = pkg_real.len()
+    if rn == 0u64 || pn == 0u64 {
+        return false
+    }
+    let root_end = rn
+    while root_end > 1u64 {
+        let c = root_real.byte(root_end - 1u64)
+        if c == 47u8 || (std.os.windows() && c == 92u8) {
+            root_end = root_end - 1u64
+        } else {
+            break
+        }
+    }
+    if pn <= root_end {
+        return false
+    }
+    let i = 0u64
+    while i < root_end {
+        let a = root_real.byte(i)
+        let b = pkg_real.byte(i)
+        let same = if std.os.windows() {
+            let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            la == lb
+        } else {
+            a == b
+        }
+        if !same {
+            return false
+        }
+        i = i + 1u64
+    }
+    let root_ends_sep = root_real.byte(root_end - 1u64) == 47u8 || (std.os.windows() && root_real.byte(root_end - 1u64) == 92u8)
+    let start = 0u64
+    if root_ends_sep {
+        start = root_end
+    } else {
+        let c = pkg_real.byte(root_end)
+        let is_sep = c == 47u8 || (std.os.windows() && c == 92u8)
+        if !is_sep {
+            return false
+        }
+        start = root_end + 1u64
+    }
+    if start >= pn {
+        return false
+    }
+    let j = start
+    while j < pn {
+        let c = pkg_real.byte(j)
+        if !(c == 47u8 || (std.os.windows() && c == 92u8)) {
+            return true
+        }
+        j = j + 1u64
+    }
+    false
+}
+
 priv fn ext_parse_manifest_file(manifest_path: str, dir: str) -> Option<ba_commands.svc.types.ExtManifest> needs { std.sys.Fs } {
     let text = match ba_commands.path.read_text(manifest_path.clone()) {
         .Ok(t) => t,
@@ -1350,6 +1466,7 @@ priv fn ext_parse_manifest_file(manifest_path: str, dir: str) -> Option<ba_comma
     let version = ""
     let pkg_name = ""
     let pkg_path = ""
+    let pkg_path_present = false
     let pkg_version = ""
     let section = ""
     let li = 0u64
@@ -1385,6 +1502,7 @@ priv fn ext_parse_manifest_file(manifest_path: str, dir: str) -> Option<ba_comma
                         pkg_name = val.clone()
                     } else if key == "path" || key == "dir" {
                         pkg_path = val.clone()
+                        pkg_path_present = true
                     } else if key == "version" {
                         pkg_version = val.clone()
                     }
@@ -1410,21 +1528,27 @@ priv fn ext_parse_manifest_file(manifest_path: str, dir: str) -> Option<ba_comma
         version = "0.0.0".clone()
     }
     let bp: Option<ba_commands.svc.types.BloodPackageSpec> = .None
-    if pkg_name.len() > 0u64 {
-        let rel = if pkg_path.len() > 0u64 { pkg_path.clone() } else { "blood".clone() }
-        let pkg_dir: str = if ba_commands.path.is_abs(rel.clone()) {
-            rel.clone()
-        } else {
-            ba_commands.path.join(dir.clone(), rel)
-        }
-        if ba_commands.path.is_file(ba_commands.path.join(pkg_dir.clone(), "package.blood")) {
-            let pv = if pkg_version.len() > 0u64 { pkg_version.clone() } else { version.clone() }
-            bp = .Some(ba_commands.svc.types.BloodPackageSpec {
-                name: pkg_name.clone(),
-                dir: pkg_dir,
-                entry: "package.blood".clone(),
-                version: pv,
-            })
+    if pkg_name.len() > 0u64 && ext_package_name_allowed(pkg_name.clone()) {
+        let rel = if pkg_path_present { pkg_path.clone() } else { "blood".clone() }
+        if ext_pkg_rel_path_ok(rel.clone()) {
+            let joined = ba_commands.path.join(dir.clone(), rel.clone())
+            match ba_commands.path.physical(dir.clone()) {
+                .Ok(root_real) => match ba_commands.path.physical(joined) {
+                    .Ok(pkg_real) => {
+                        if ext_path_strictly_inside(root_real, pkg_real.clone()) && ba_commands.path.is_file(ba_commands.path.join(pkg_real.clone(), "package.blood")) {
+                            let pv = if pkg_version.len() > 0u64 { pkg_version.clone() } else { version.clone() }
+                            bp = .Some(ba_commands.svc.types.BloodPackageSpec {
+                                name: pkg_name.clone(),
+                                dir: pkg_real,
+                                entry: "package.blood".clone(),
+                                version: pv,
+                            })
+                        }
+                    },
+                    .Err(_) => {},
+                },
+                .Err(_) => {},
+            }
         }
     }
     .Some(ba_commands.svc.types.ExtManifest {

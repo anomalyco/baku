@@ -286,6 +286,7 @@ priv fn lr_render_preview(
     ba_farm.FarmOs,
 } fails { FfiError } {
     let core = lr_core_from_scene(scene)?
+    defer core.close()
     let settings = ba_core.preview_raster.Settings.default()
     settings.width = width.to_u64()
     settings.height = height.to_u64()
@@ -880,6 +881,7 @@ priv fn lr_bake_cycles(
         .Ok(c) => c,
         .Err(msg) => fail err_engine("converting command engine to core engine: ${msg}"),
     }
+    defer core.close()
     let snap_res: Result<ba_scene_graph.Snapshot, ba_core.dom.ShimError> = core.snapshot()
     let snapshot = match snap_res {
         .Ok(s) => s,

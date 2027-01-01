@@ -311,41 +311,25 @@ priv fn shd_encode_strings(strings: [str]) -> Result<Vec<u8>, BsgError> {
 }
 
 pub fn ShaderNode.named(name: str) -> Option<ShaderNode> {
-    match shader_spec_lookup(name) {
-        .Some(spec) => .Some(ShaderNode {
-            ty: spec.name.clone()
+    if shader_has_spec(name) {
+        return .Some(ShaderNode {
+            ty: name.clone()
             params: Map.new<str, ShaderValue>()
         })
-        .None => .None
     }
+    .None
 }
 
 pub fn ShaderNode.output_name(n: ShaderNode, name: str) -> Option<str> {
-    let spec = match shader_spec_lookup(n.ty) {
-        .Some(s) => s
-        .None => return .None
-    }
-    let i: u64 = 0u64
-    while i < spec.outputs.len() {
-        if spec.outputs[i].name == name {
-            return .Some(spec.outputs[i].name.clone())
-        }
-        i = i + 1u64
+    if shader_lookup_output_ty(n.ty, name) is .Some(_) {
+        return .Some(name.clone())
     }
     .None
 }
 
 pub fn ShaderNode.input_name(n: ShaderNode, name: str) -> Option<str> {
-    let spec = match shader_spec_lookup(n.ty) {
-        .Some(s) => s
-        .None => return .None
-    }
-    let i: u64 = 0u64
-    while i < spec.inputs.len() {
-        if spec.inputs[i].name == name {
-            return .Some(spec.inputs[i].name.clone())
-        }
-        i = i + 1u64
+    if shader_lookup_input_meta(n.ty, name) is .Some(_) {
+        return .Some(name.clone())
     }
     .None
 }
@@ -409,33 +393,21 @@ pub fn ShaderNode.constant(n: ShaderNode, name: str, mut value: ShaderValue) -> 
 }
 
 pub fn ShaderNode.input_kind(n: ShaderNode, name: str) -> Option<LinkKind> {
-    let spec = match shader_spec_lookup(n.ty) {
-        .Some(s) => s
-        .None => return .None
+    match shader_lookup_input_meta(n.ty, name) {
+        .Some(meta) => if meta.2 {
+            return shd_ty_link_kind(meta.0)
+        } else {
+            .None
+        },
+        .None => .None,
     }
-    let i: u64 = 0u64
-    while i < spec.inputs.len() {
-        if spec.inputs[i].name == name && spec.inputs[i].linkable {
-            return shd_ty_link_kind(spec.inputs[i].ty)
-        }
-        i = i + 1u64
-    }
-    .None
 }
 
 pub fn ShaderNode.output_kind(n: ShaderNode, name: str) -> Option<LinkKind> {
-    let spec = match shader_spec_lookup(n.ty) {
-        .Some(s) => s
-        .None => return .None
+    match shader_lookup_output_ty(n.ty, name) {
+        .Some(ty) => shd_ty_link_kind(ty),
+        .None => .None,
     }
-    let i: u64 = 0u64
-    while i < spec.outputs.len() {
-        if spec.outputs[i].name == name {
-            return shd_ty_link_kind(spec.outputs[i].ty)
-        }
-        i = i + 1u64
-    }
-    .None
 }
 
 pub fn ShaderNode.input_names(n: ShaderNode) -> Vec<str> {

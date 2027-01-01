@@ -879,23 +879,25 @@ priv fn fe_bind_for_unit(
     mut state: fe_ChildState,
     frame: i32,
     slice_gen: u64,
-) -> Result<Option<ba_commands.render_export.fluids.BoundFrame>, str>
+) -> Result<(Option<ba_commands.render_export.fluids.BoundFrame>, bool), str>
     needs { std.sys.Process, std.sys.Fs } {
     if slice_gen != 0u64 {
         if state.slice is .Some(slice) {
+            let has_sim: bool = slice.has_sim
             match ba_commands.render_export.fluids.Bundle.bind_frame(slice, mut state.engine, frame) {
-                .Ok(bf) => return .Ok(.Some(bf)),
+                .Ok(bf) => return .Ok((.Some(bf), has_sim)),
                 .Err(e) => return .Err(ba_protocol.CommandError.format(e)),
             }
         }
     }
     if state.base is .Some(base) {
+        let has_sim: bool = base.has_sim
         match ba_commands.render_export.fluids.Bundle.bind_frame(base, mut state.engine, frame) {
-            .Ok(bf) => return .Ok(.Some(bf)),
+            .Ok(bf) => return .Ok((.Some(bf), has_sim)),
             .Err(e) => return .Err(ba_protocol.CommandError.format(e)),
         }
     }
-    .Ok(.None)
+    .Ok((.None, false))
 }
 
 priv fn fe_render_ctx_attempt(
@@ -960,9 +962,14 @@ priv fn fe_child_render_unit_state(
     let gpu = recipe.device != .Cpu
     let probe = state.probe
     let started_us = fe_ts_us()
-    let bound_opt = match fe_bind_for_unit(mut state, unit.frame, slice_gen) {
+    let bound_pair = match fe_bind_for_unit(mut state, unit.frame, slice_gen) {
         .Ok(b) => b,
         .Err(msg) => return fe_fail(fe_REASON_FRAME_ASSETS.to_i32(), "Cannot bind or restore frame assets: ${msg}"),
+    }
+    let bound_opt = bound_pair.0
+    let sim_bound = bound_pair.1
+    if sim_bound {
+        state.engine.doc.extra_props.insert("__ba_sim_bound".clone(), ba_commands.jv.bool_v(true))
     }
     let expected_format = fe_farm_unit_format(state.engine, recipe.product)
     let scratch = state.scratch_dir.clone()
@@ -986,6 +993,9 @@ priv fn fe_child_render_unit_state(
     })
     let ba_commands.state.CommandContext { engine: eng_back, state: ctx_state, config: _ctx_cfg, registry: _ctx_reg, registered_commands: _ctx_names } = move ctx
     state.engine = move eng_back
+    if sim_bound {
+        let _ = state.engine.doc.extra_props.remove("__ba_sim_bound".clone())
+    }
     let res_pair = render_pair
     let res = res_pair.0
     let kernels = res_pair.1

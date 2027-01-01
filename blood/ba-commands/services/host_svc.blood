@@ -454,6 +454,9 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, ba_commands.svc.host.JobSvc }
     let gen_id: Option<ba_farm.Id16> = id16_opt(gen_raw)
     let waiter: Option<ba_farm.Id16> = id16_opt(waiter_raw)
     let permit_opt: Option<str> = if permit.len() > 0u64 { .Some(permit.clone()) } else { .None }
+    if ba_commands.svc.host.JobSvc.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("Render cancelled"))
+    }
     let sr: Result<ba_farm.BrokerStart, ba_farm.FarmError> = try ba_farm.ipc_client_start_scene(
         c,
         hash32_of(scope),
@@ -469,6 +472,9 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, ba_commands.svc.host.JobSvc }
         .Err(e) => return .Err(farm_stream_err("starting a farm scene", e)),
     }
     if start.kind == 0u8 {
+        if ba_commands.svc.host.JobSvc.is_cancelled() {
+            return .Err(ba_commands.jv.err_cancelled("Render cancelled"))
+        }
         let send_r: Result<(), ba_farm.FarmError> = try ba_farm.ipc_client_send_scene(c, scene_bytes)
         match send_r {
             .Ok(_) => (),

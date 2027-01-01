@@ -1682,6 +1682,7 @@ pub fn worker_swarm_install(w: WorkerState, grant: [u8], run: Id16, epoch: u64) 
     let verified = try { swarm_token_verify(grant, home_id, .Some(run), owner)? } catch { _ => return .None }
     let _ = verified
     let hub = try { swarm_hub_new(home_id, local, epoch, grant.to_vec(), worker_now_ms())? } catch { _ => return .None }
+    hub.local_seed = .Some(trust_key_seed(w.trust))
     let _ = try { swarm_session_receiving(mut hub, run, grant.to_vec(), owner, worker_now_ms())? } catch { _ => return .None }
     .Some(hub)
 }
@@ -1696,6 +1697,7 @@ pub fn worker_swarm_install_chunks(w: WorkerState, grant: [u8], run: Id16, epoch
     let verified = try { swarm_token_verify(grant, home_id, .Some(run), owner)? } catch { _ => return .None }
     let _ = verified
     let hub = try { swarm_hub_new(home_id, local, epoch, grant.to_vec(), worker_now_ms())? } catch { _ => return .None }
+    hub.local_seed = .Some(trust_key_seed(w.trust))
     if chunks.len() > 0u64 {
         let unique = Vec.new<ManChunk>()
         for ch in chunks {
@@ -1895,7 +1897,6 @@ pub fn worker_disk_free(path: str) -> (u64, u64) needs { FarmOs } fails { FarmEr
 }
 
 pub fn worker_bind(trust: TrustStore, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, spool_dir: str, device: Device, bind: BindConfig) -> WorkerState needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
-    csync_allow_all(cache, true)
     if !bind.is_valid() {
         fail farm_err(.Invalid, "invalid worker bind configuration")
     }
@@ -3507,47 +3508,6 @@ priv fn worker_accept_seed(conn: u64, peer: Hash32, cache: view std.sync.Shared<
     }
 }
 
-priv fn worker_accept_cas(conn: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Clock, std.sys.Poll, FarmTransport } {
-    let running = true
-    while running && !stop_is_set(stop) {
-        let alive = true
-        let stream: u64 = 0u64
-        let got = try {
-            let r = FarmTransport.accept_stream(conn, 0u32, 200i64)?
-            stream = r.0
-            if r.1 {
-                worker_tp_close_quiet(stream, 1u32)
-                false
-            } else {
-                true
-            }
-        } catch {
-            TransportError { kind, .. } => {
-                if kind == .Timeout || kind == .Again || kind == .Reset {
-                    false
-                } else {
-                    alive = false
-                    false
-                }
-            },
-        }
-        if !alive {
-            break
-        }
-        if !got {
-            continue
-        }
-        let req = CSyncReq { token: Vec.new<u8>(), caller_epoch: 0u64, hash: ZERO_HASH32 }
-        let _rc = try {
-            csync_serve_one(cache, stream, req, stop)?
-        } catch {
-            FarmError { .. } => 1i32
-        }
-        worker_tp_close_quiet(stream, 0u32)
-    }
-    worker_tp_close_conn_quiet(conn, 0u32, b"end")
-}
-
 priv fn worker_accept_mesh(conn: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, std.sys.Poll, FarmTransport } {
     let stream: u64 = 0u64
     let got = false
@@ -3637,7 +3597,7 @@ priv fn worker_accept_conn(conn: u64, cache: view std.sync.Shared<std.sync.Mutex
     if alpn == ALPN_SEED {
         worker_accept_seed(conn, peer, cache, mut ss, stop)
     } else if alpn == ALPN_CAS {
-        worker_accept_cas(conn, cache, stop)
+        worker_tp_close_conn_quiet(conn, 2u32, b"denied")
     } else if alpn == ALPN_MESH_RELAY {
         worker_accept_mesh(conn, stop)
     } else if alpn == ALPN_SESSION_WATCH {

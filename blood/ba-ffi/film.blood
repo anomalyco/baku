@@ -617,6 +617,25 @@ priv fn film_transform_interp(a: Transform, b: Transform, t: f32) -> Transform {
     }
 }
 
+priv fn film_preserve_camera_pose(st: SceneState, cam_id: u32, eye: [f32; 3], pose: Transform) -> Transform {
+    for i in 0u64..st.objects.len() {
+        if st.objects[i].kind == BA_OBJ_CAMERA {
+            if st.objects[i].data_id is .Some(did) {
+                if did == cam_id {
+                    let cur = st.objects[i].transform
+                    if cur.location == eye
+                        && std.f32.abs(cur.rotation[0u64] - pose.rotation[0u64]) <= 1e-4f32
+                        && std.f32.abs(cur.rotation[1u64] - pose.rotation[1u64]) <= 1e-4f32
+                        && std.f32.abs(cur.rotation[2u64] - pose.rotation[2u64]) <= 1e-4f32 {
+                        return cur
+                    }
+                }
+            }
+        }
+    }
+    pose
+}
+
 priv fn film_sync_camera_object(mut st: SceneState, cam_id: u32, pose: Transform) fails { FfiError } {
     for i in 0u64..st.objects.len() {
         if st.objects[i].kind == BA_OBJ_CAMERA {
@@ -1080,7 +1099,7 @@ priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
             if shot_sel is .Some(si) {
                 let sc = st.shots[si].camera
                 let sp = film_aim(sc.eye, sc.target)?
-                pose = sp
+                pose = film_preserve_camera_pose(st, st.cameras[ci].id, sc.eye, sp)
                 pose_ok = true
                 mut_eye = sp.location
                 mut_target = sc.target
@@ -1108,10 +1127,11 @@ priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
             let cam_id = st.cameras[ci].id
             let c0 = st.cameras[ci].cam
             let aim_res: Result<Transform, FfiError> = try film_aim(c0.eye, c0.target)
-            let sp = match aim_res {
+            let sp_raw = match aim_res {
                 .Ok(p) => p,
                 .Err(_) => Transform.identity(),
             }
+            let sp = film_preserve_camera_pose(st, cam_id, c0.eye, sp_raw)
             film_sync_camera_object(mut st, cam_id, sp)?
             if st.active_camera is .None { st.active_camera = .Some(cam_id) }
         }

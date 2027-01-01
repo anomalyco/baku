@@ -5350,7 +5350,6 @@ pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut
         let bound = home_listen(mut s, s.bind.port)?
         let _ = bound
     }
-    csync_allow_all(cache, true)
     let bag = ThreadBag.new()
     defer { ThreadBag.join_all(move bag) }
     let running = true

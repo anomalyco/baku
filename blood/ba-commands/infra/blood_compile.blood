@@ -1687,14 +1687,22 @@ priv fn ensure_workspace_staged(
         .Ok(_) => (),
         .Err(e) => return .Err(e),
     }
-    let members = Vec.with_capacity<str>(2u64 + exts.len())
+    let staged_exts = Vec.new<ExtPkgInput>()
+    let sxi: u64 = 0
+    while sxi < exts.len() {
+        if ba_commands.farm_abi.ext_package_name_allowed(exts[sxi].name.clone()) {
+            staged_exts.push(exts[sxi].clone())
+        }
+        sxi = sxi + 1u64
+    }
+    let members = Vec.with_capacity<str>(2u64 + staged_exts.len())
     members.push("baku")
     members.push("ba_script")
-    let deps = Vec.with_capacity<str>(1u64 + exts.len())
+    let deps = Vec.with_capacity<str>(1u64 + staged_exts.len())
     deps.push("baku")
     let ei: u64 = 0
-    while ei < exts.len() {
-        let ext_name = exts[ei].name.clone()
+    while ei < staged_exts.len() {
+        let ext_name = staged_exts[ei].name.clone()
         members.push(ext_name.clone())
         deps.push(ext_name)
         ei = ei + 1u64
@@ -1730,9 +1738,9 @@ priv fn ensure_workspace_staged(
         si = si + 1u64
     }
     let xi: u64 = 0
-    while xi < exts.len() {
-        let ext_name = exts[xi].name.clone()
-        let ext_dir = exts[xi].dir.clone()
+    while xi < staged_exts.len() {
+        let ext_name = staged_exts[xi].name.clone()
+        let ext_dir = staged_exts[xi].dir.clone()
         if !ba_commands.path.is_dir(ext_dir) {
             return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' directory '${ext_dir}' does not exist", MISSING_EXT_FIX_HINT))
         }
@@ -1809,6 +1817,42 @@ priv fn combined_build_failure(out: std.sys.Output) -> str {
     combined
 }
 
+priv fn blood_path_same(a: str, b: str) -> bool {
+    match ba_commands.path.strip_prefix_path(a.clone(), b.clone()) {
+        .Some(rel) => rel.len() == 0u64 || rel == ".",
+        .None => false,
+    }
+}
+
+priv fn blood_compile_skip_project_dir(entry_dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if entry_dir.len() == 0u64 {
+        return true
+    }
+    let roots = Vec.new<str>()
+    roots.push("/".clone())
+    roots.push("/tmp".clone())
+    roots.push("/var/tmp".clone())
+    roots.push("/private/tmp".clone())
+    let td = ba_protocol.temp_dir()
+    if td.len() > 0u64 {
+        roots.push(td.clone())
+    }
+    let i = 0u64
+    while i < roots.len() {
+        let cand = roots[i].clone()
+        i = i + 1u64
+        let norm = ba_commands.path.normalize(cand.clone())
+        if blood_path_same(entry_dir.clone(), norm.clone()) {
+            return true
+        }
+        let phys = physical_or(cand.clone())
+        if blood_path_same(entry_dir.clone(), phys) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn discover_ext_pkgs_for(source: str, entry_name: str, modules: [(str, str)]) -> Vec<ExtPkgInput> needs { std.sys.Fs, std.sys.Env } {
     let used = Vec.new<str>()
     let uses = scan_top_level_uses(source)
@@ -1838,22 +1882,28 @@ priv fn discover_ext_pkgs_for(source: str, entry_name: str, modules: [(str, str)
         return out
     }
     let projects = Vec.new<str>()
-    match ba_commands.path.parent(entry_name.clone()) {
-        .Some(p) => {
-            let cur = p.clone()
-            let depth = 0u64
-            while cur.len() > 1u64 && depth < 4u64 {
-                if !ba_commands.jv.contains_str(projects.view_of(), cur.clone()) {
-                    projects.push(cur.clone())
+    if entry_name != "<inline>" && entry_name.len() > 0u64 {
+        let abs_opt: Option<str> = match ba_commands.path.physical(entry_name.clone()) {
+            .Ok(p) => .Some(p),
+            .Err(_) => match ba_commands.path.absolutize(entry_name.clone()) {
+                .Ok(p) => .Some(p),
+                .Err(_) => .None,
+            },
+        }
+        match abs_opt {
+            .Some(abs_entry) => {
+                match ba_commands.path.parent(abs_entry) {
+                    .Some(raw_dir) => if raw_dir.len() > 0u64 {
+                        let entry_dir = physical_or(raw_dir.clone())
+                        if !blood_compile_skip_project_dir(entry_dir.clone()) && !ba_commands.jv.contains_str(projects.view_of(), entry_dir.clone()) {
+                            projects.push(entry_dir)
+                        }
+                    },
+                    .None => {},
                 }
-                match ba_commands.path.parent(cur.clone()) {
-                    .Some(par) => if par == cur { break } else { cur = par },
-                    .None => break,
-                }
-                depth = depth + 1u64
-            }
-        },
-        .None => {},
+            },
+            .None => {},
+        }
     }
     let manifests = ba_commands.farm_abi.discover_ext_manifests_local(projects.view_of())
     let di = 0u64
@@ -1866,6 +1916,9 @@ priv fn discover_ext_pkgs_for(source: str, entry_name: str, modules: [(str, str)
                     continue
                 }
                 if !ba_commands.jv.contains_str(used.view_of(), pkg.name.clone()) {
+                    continue
+                }
+                if !ba_commands.farm_abi.ext_package_name_allowed(pkg.name.clone()) {
                     continue
                 }
                 if !ba_commands.path.is_file(ba_commands.path.join(pkg.dir.clone(), "package.blood")) {
@@ -1903,7 +1956,9 @@ pub fn compile_or_cached(
     let eff_exts = Vec.new<ExtPkgInput>()
     let xi = 0u64
     while xi < exts.len() {
-        eff_exts.push(exts[xi].clone())
+        if ba_commands.farm_abi.ext_package_name_allowed(exts[xi].name.clone()) {
+            eff_exts.push(exts[xi].clone())
+        }
         xi = xi + 1u64
     }
     if eff_exts.len() == 0u64 {

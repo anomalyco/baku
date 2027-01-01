@@ -245,7 +245,7 @@ pub fn ba_ext_init_blood(abi_version: u32, _assets_dir: [u8], host_lookup: u64, 
     }
 }
 "##)?
-    fs_write_text(path_join2(ext_dir.clone(), "blood", "package.blood"), "Package {\n    name: \"baku_pure_ext\"\n    version: \"1.0.0\"\n    toolchain: \"0.0.30\"\n}\n")?
+    fs_write_text(path_join2(ext_dir.clone(), "blood", "package.blood"), "Package {\n    name: \"baku_pure_ext\"\n    version: \"1.0.0\"\n}\n")?
     fs_write_text(path_join3(ext_dir.clone(), "blood", "src", "lib.blood"), "namespace baku_pure_ext\n\npub fn marker_len() -> u32 {\n    11u32\n}\n")?
 }
 

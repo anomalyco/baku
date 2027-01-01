@@ -613,12 +613,50 @@ priv fn path_inside_root_any_lexical(p: str, root_norm: str, canon_root: str) ->
     false
 }
 
+/// Relative path of `p` inside either the lexical root spelling or its canonical form.
+priv fn rel_inside_root_any(p: str, root_norm: str, canon_root: str) -> Option<str> {
+    let pn = ba_commands.path.normalize(p)
+    if canon_root.len() > 0u64 {
+        match ba_commands.path.strip_prefix_path(pn.clone(), canon_root) {
+            .Some(rel) => return .Some(rel.clone()),
+            .None => {}
+        }
+    }
+    if root_norm.len() > 0u64 {
+        match ba_commands.path.strip_prefix_path(pn, root_norm) {
+            .Some(rel) => return .Some(rel.clone()),
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Protected-path predicate for rooted checks. In sandbox-root mode, Baku's own
+/// state/runtime directories above the explicit root are allowed, while the full
+/// sensitive denylist is still enforced on the relative path inside the root.
+priv fn mode_path_denied(
+    path: str,
+    root_norm: str,
+    canon_root: str,
+    allow_baku_state_root: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if allow_baku_state_root {
+        match rel_inside_root_any(path, root_norm, canon_root) {
+            .Some(rel) => is_denied_lexical(rel),
+            .None => true,
+        }
+    } else {
+        is_protected_path(path)
+    }
+}
+
 /// Root-aware symlink chain walk for explicit asset roots. Returns the first
 /// protected or out-of-root lexical target (including dangling links).
 priv fn check_symlink_confinement_root(
     raw_path: str,
     root_norm: str,
     canon_root: str,
+    allow_baku_state_root: bool,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let current: str = raw_path.clone()
     let hop: u64 = 0u64
@@ -636,14 +674,14 @@ priv fn check_symlink_confinement_root(
                     let parent = ba_commands.path.parent_or_empty(current)
                     ba_commands.path.join(parent, target)
                 }
-                if is_protected_path(next) { return .Some(next.clone()) }
-                if !path_inside_root_any(next.clone(), root_norm, canon_root) {
+                if mode_path_denied(next.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root) { return .Some(next.clone()) }
+                if !path_inside_root_any(next.clone(), root_norm.clone(), canon_root.clone()) {
                     return .Some(next.clone())
                 }
                 let canon_res: Result<str, std.sys.IoError> = ba_commands.path.physical(next)
                 match canon_res {
                     .Ok(c) => {
-                        if is_protected_path(c) { return .Some(c.clone()) }
+                        if mode_path_denied(c.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root) { return .Some(c.clone()) }
                         if !path_starts_with_dir(ba_commands.path.normalize(c.clone()), canon_root) {
                             return .Some(c.clone())
                         }
@@ -660,7 +698,7 @@ priv fn check_symlink_confinement_root(
         let k: u64 = 1u64
         while k < ancestors.len() {
             let ancestor = ancestors[k].clone()
-            if !path_inside_root_any(ancestor.clone(), root_norm, canon_root) {
+            if !path_inside_root_any(ancestor.clone(), root_norm.clone(), canon_root.clone()) {
                 break
             }
             let alink_res: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(ancestor)
@@ -677,11 +715,12 @@ priv fn check_symlink_confinement_root(
                         .None => "",
                     }
                     let next = ba_commands.path.join(resolved_anc, rest)
-                    if is_protected_path(resolved_anc) || is_protected_path(next) {
+                    if mode_path_denied(resolved_anc.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root)
+                        || mode_path_denied(next.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root) {
                         return .Some(next.clone())
                     }
-                    if !path_inside_root_any(resolved_anc.clone(), root_norm, canon_root)
-                        || !path_inside_root_any(next.clone(), root_norm, canon_root) {
+                    if !path_inside_root_any(resolved_anc.clone(), root_norm.clone(), canon_root.clone())
+                        || !path_inside_root_any(next.clone(), root_norm.clone(), canon_root.clone()) {
                         return .Some(next.clone())
                     }
                     current = next
@@ -693,15 +732,17 @@ priv fn check_symlink_confinement_root(
             let ac_res: Result<str, std.sys.IoError> = ba_commands.path.physical(ancestor)
             match ac_res {
                 .Ok(ac) => {
-                    if is_protected_path(ac) { return .Some(ac.clone()) }
                     let rest: str = match ba_commands.path.strip_prefix_path(current, ancestor) {
                         .Some(r) => r.clone(),
                         .None => "",
                     }
                     let combined = ba_commands.path.join(ac, rest)
-                    if is_protected_path(combined) { return .Some(combined.clone()) }
-                    if !path_inside_root_any(ac.clone(), root_norm, canon_root)
-                        || !path_inside_root_any(combined.clone(), root_norm, canon_root) {
+                    if mode_path_denied(ac.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root)
+                        || mode_path_denied(combined.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root) {
+                        return .Some(combined.clone())
+                    }
+                    if !path_inside_root_any(ac.clone(), root_norm.clone(), canon_root.clone())
+                        || !path_inside_root_any(combined.clone(), root_norm.clone(), canon_root.clone()) {
                         return .Some(combined.clone())
                     }
                     break
@@ -722,20 +763,45 @@ priv fn check_symlink_confinement_root(
 pub fn check_rooted_asset(raw_path: str, root_raw: str, require_file: bool) -> Result<str, ExportError>
     needs { std.sys.Fs, std.sys.Env }
 {
+    check_rooted_asset_impl(raw_path, root_raw, require_file, false)
+}
+
+/// Same strict rooted checks as `check_rooted_asset`, but permits the explicit
+/// root itself to live under Baku's own state/runtime directories (a farm
+/// worker's extracted linked sandbox). The sensitive denylist is still fully
+/// enforced on the relative path inside the root.
+pub fn check_sandbox_rooted_asset(raw_path: str, root_raw: str, require_file: bool) -> Result<str, ExportError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    check_rooted_asset_impl(raw_path, root_raw, require_file, true)
+}
+
+priv fn check_rooted_asset_impl(
+    raw_path: str,
+    root_raw: str,
+    require_file: bool,
+    allow_baku_state_root: bool,
+) -> Result<str, ExportError> needs { std.sys.Fs, std.sys.Env } {
     if !ba_commands.path.is_abs(raw_path) || !ba_commands.path.is_abs(root_raw) || !narrow_root(root_raw) {
         return .Err(ExportError.denied(raw_path))
     }
     let lexical = ba_commands.path.normalize(raw_path)
-    if is_protected_path(raw_path) || is_protected_path(lexical) {
-        return .Err(ExportError.denied(lexical))
-    }
     let root_norm = ba_commands.path.normalize(root_raw)
     let canon_root = match canonicalize_opt(root_raw) {
         .Some(c) => ba_commands.path.normalize(c),
         .None => root_norm.clone(),
     }
-    if is_protected_path(canon_root) {
-        return .Err(ExportError.denied(canon_root))
+    if allow_baku_state_root {
+        if mode_path_denied(lexical.clone(), root_norm.clone(), canon_root.clone(), true) {
+            return .Err(ExportError.denied(lexical))
+        }
+    } else {
+        if is_protected_path(raw_path) || is_protected_path(lexical) {
+            return .Err(ExportError.denied(lexical))
+        }
+        if is_protected_path(canon_root) {
+            return .Err(ExportError.denied(canon_root))
+        }
     }
     if !path_inside_root_any_lexical(lexical.clone(), root_norm.clone(), canon_root.clone()) {
         return .Err(ExportError.denied(lexical))
@@ -744,7 +810,7 @@ pub fn check_rooted_asset(raw_path: str, root_raw: str, require_file: bool) -> R
     match canon_res {
         .Ok(canonical_raw) => {
             let canonical = ba_commands.path.normalize(canonical_raw)
-            if is_protected_path(canonical) {
+            if mode_path_denied(canonical.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root) {
                 if canonical != lexical {
                     return .Err(ExportError.denied_symlink(lexical, canonical))
                 }
@@ -783,11 +849,13 @@ pub fn check_rooted_asset(raw_path: str, root_raw: str, require_file: bool) -> R
             .Ok(canonical)
         }
         .Err(err) => {
-            match check_symlink_confinement(raw_path) {
-                .Some(target) => return .Err(ExportError.denied_symlink(lexical, target)),
-                .None => {}
+            if !allow_baku_state_root {
+                match check_symlink_confinement(raw_path) {
+                    .Some(target) => return .Err(ExportError.denied_symlink(lexical, target)),
+                    .None => {}
+                }
             }
-            match check_symlink_confinement_root(raw_path, root_norm, canon_root) {
+            match check_symlink_confinement_root(raw_path, root_norm, canon_root, allow_baku_state_root) {
                 .Some(target) => return .Err(ExportError.denied_symlink(lexical, target)),
                 .None => {}
             }
@@ -1107,25 +1175,74 @@ pub fn read_verified_asset(
     strict_root: Option<str>,
     max_bytes: u64,
 ) -> Result<Vec<u8>, ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    read_verified_asset_impl(canonical, strict_root, max_bytes, false)
+}
+
+/// Same verified-fd read as `read_verified_asset`, for a farm worker's explicit
+/// sandbox root that may live under Baku's own state/runtime directories.
+pub fn read_verified_sandbox_asset(
+    canonical: str,
+    root_raw: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    read_verified_asset_impl(canonical, .Some(root_raw.clone()), max_bytes, true)
+}
+
+priv fn read_verified_asset_impl(
+    canonical: str,
+    strict_root: Option<str>,
+    max_bytes: u64,
+    allow_baku_state_root: bool,
+) -> Result<Vec<u8>, ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
     let expected = ba_commands.path.normalize(canonical)
-    if !ba_commands.path.is_abs(expected) || is_protected_path(expected) {
+    if !ba_commands.path.is_abs(expected) {
         return .Err(ExportError.denied(expected))
     }
-    let canon_root_opt: Option<str> = match strict_root {
-        .Some(root_raw) => {
-            if !ba_commands.path.is_abs(root_raw) || !narrow_root(root_raw) {
-                return .Err(ExportError.denied(expected))
-            }
-            let cr = match canonicalize_opt(root_raw) {
-                .Some(c) => ba_commands.path.normalize(c),
-                .None => ba_commands.path.normalize(root_raw),
-            }
-            if is_protected_path(cr) || !path_starts_with_dir(expected.clone(), cr.clone()) {
-                return .Err(ExportError.denied(expected))
-            }
-            .Some(cr)
-        },
-        .None => .None,
+    let root_norm: str = "".clone()
+    let canon_root: str = "".clone()
+    if allow_baku_state_root {
+        let root_raw = match strict_root.clone() {
+            .Some(r) => r.clone(),
+            .None => return .Err(ExportError.denied(expected)),
+        }
+        if !ba_commands.path.is_abs(root_raw) || !narrow_root(root_raw) {
+            return .Err(ExportError.denied(expected))
+        }
+        root_norm = ba_commands.path.normalize(root_raw)
+        canon_root = match canonicalize_opt(root_raw) {
+            .Some(c) => ba_commands.path.normalize(c),
+            .None => root_norm.clone(),
+        }
+        if !path_starts_with_dir(expected.clone(), canon_root.clone()) {
+            return .Err(ExportError.denied(expected))
+        }
+        if mode_path_denied(expected.clone(), root_norm.clone(), canon_root.clone(), true) {
+            return .Err(ExportError.denied(expected))
+        }
+    } else {
+        if is_protected_path(expected) {
+            return .Err(ExportError.denied(expected))
+        }
+    }
+    let canon_root_opt: Option<str> = if allow_baku_state_root {
+        .Some(canon_root.clone())
+    } else {
+        match strict_root {
+            .Some(root_raw) => {
+                if !ba_commands.path.is_abs(root_raw) || !narrow_root(root_raw) {
+                    return .Err(ExportError.denied(expected))
+                }
+                let cr = match canonicalize_opt(root_raw) {
+                    .Some(c) => ba_commands.path.normalize(c),
+                    .None => ba_commands.path.normalize(root_raw),
+                }
+                if is_protected_path(cr) || !path_starts_with_dir(expected.clone(), cr.clone()) {
+                    return .Err(ExportError.denied(expected))
+                }
+                .Some(cr)
+            },
+            .None => .None,
+        }
     }
     let opened: Result<(i32, str, u64), ba_farm.FosError> = try ba_farm.fos_open_verified_fd(expected.clone(), max_bytes)
     let (fd, actual_raw, size_hint) = match opened {
@@ -1142,8 +1259,17 @@ pub fn read_verified_asset(
     }
     defer { let _ = ba_farm.FarmOs.fd_close(fd) }
     let actual = ba_commands.path.normalize(actual_raw)
-    if is_protected_path(actual) || !verified_path_eq(actual.clone(), expected.clone()) {
-        return .Err(ExportError.denied_symlink(expected, actual))
+    if allow_baku_state_root {
+        if !verified_path_eq(actual.clone(), expected.clone()) {
+            return .Err(ExportError.denied_symlink(expected, actual))
+        }
+        if mode_path_denied(actual.clone(), root_norm.clone(), canon_root.clone(), true) {
+            return .Err(ExportError.denied(expected))
+        }
+    } else {
+        if is_protected_path(actual) || !verified_path_eq(actual.clone(), expected.clone()) {
+            return .Err(ExportError.denied_symlink(expected, actual))
+        }
     }
     match canon_root_opt {
         .Some(cr) => {

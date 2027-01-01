@@ -2323,7 +2323,6 @@ priv fn dentry_make_bind(policy: DentryPolicy, seed: Hash32) -> BindConfig {
     alpns.push(ALPN_RENDER_V1.clone())
     alpns.push(ALPN_RENDER_SWARM.clone())
     alpns.push(ALPN_RENDER_BSG1.clone())
-    alpns.push(ALPN_CAS.clone())
     alpns.push(ALPN_SEED.clone())
     alpns.push(ALPN_CLOUD_BROKER.clone())
     BindConfig {

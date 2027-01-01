@@ -1704,6 +1704,7 @@ pub service BlendSvc default BlendSvc.Ref {
     fn has_live_sdna() -> bool;
     fn open_engine_blend(bytes: [u8], path: str, gpu: bool) -> Result<ba_commands.dom.NativeEngine, str>;
     fn encode_engine_blend(e: ba_commands.dom.NativeEngine, compress: bool) -> Result<Vec<u8>, str>;
+    fn encode_engine_blend_rooted(e: ba_commands.dom.NativeEngine, compress: bool, strict_root: Option<str>) -> Result<Vec<u8>, str>;
 }
 
 pub service SceneGraphSvc default SceneGraphSvc.Ref {
@@ -2478,6 +2479,10 @@ pub layer BlendSvc.Ref: BlendSvc needs { std.sys.Fs } {
     }
 
     fn encode_engine_blend(_e: ba_commands.dom.NativeEngine, _compress: bool) -> Result<Vec<u8>, str> {
+        .Err("live ba_blend SDNA layer not installed")
+    }
+
+    fn encode_engine_blend_rooted(_e: ba_commands.dom.NativeEngine, _compress: bool, _strict_root: Option<str>) -> Result<Vec<u8>, str> {
         .Err("live ba_blend SDNA layer not installed")
     }
 }

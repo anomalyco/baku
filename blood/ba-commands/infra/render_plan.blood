@@ -112,10 +112,8 @@ pub fn checked_exr(exr: [u8], dims: [u32; 2], multilayer: bool) -> Result<(), st
             .Err(e) => return .Err("the farm returned an invalid EXR: ${e}"),
         }
         if !framed {
-            match ba_commands.codec.img.decode_exr(exr) {
-                .Ok(img) => {
-                    let _ = img.channels.len()
-                }
+            match ba_commands.codec.img.validate_exr(exr) {
+                .Ok(_) => {}
                 .Err(e) => {
                     return .Err("the farm returned an invalid EXR: ${e}")
                 }

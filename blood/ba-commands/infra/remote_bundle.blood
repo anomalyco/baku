@@ -2154,7 +2154,21 @@ pub fn pack_input_bundle(input: PackInput) -> Result<PackedInputSummary, ba_prot
         let mid = manifest.id.clone()
         match manifest.blood_pkg.clone() {
             .Some(package) => {
-                if ba_commands.jv.contains_str(use_packages.view_of(), package.name) && !ba_commands.jv.contains_str(have_ids.view_of(), mid) {
+                let pkg_name = package.name.clone()
+                let pkg_exact = ba_commands.jv.contains_str(use_packages.view_of(), pkg_name.clone())
+                let pkg_used = if pkg_exact { true } else {
+                    let prefix = "${pkg_name}."
+                    let found = false
+                    let ui2 = 0u64
+                    while ui2 < use_packages.len() {
+                        if ba_commands.remote_bundle.str_starts_with(use_packages[ui2].clone(), prefix.clone()) {
+                            found = true
+                        }
+                        ui2 = ui2 + 1u64
+                    }
+                    found
+                }
+                if pkg_used && !ba_commands.jv.contains_str(have_ids.view_of(), mid) {
                     let mid_push = mid.clone()
                     have_ids.push(move mid_push)
                     let req = ba_farm.ExtRequirement { id: mid.clone(), eval_ids: Vec.new<str>(), provenance: .None }

@@ -1637,6 +1637,7 @@ priv fn bin_frame_cache_key(
     mut ctx: ba_commands.state.CommandContext,
     req: BinaryRenderFrameReq,
     engine_name: str,
+    derived_preset: str,
     device_name: str,
     fmt: ba_commands.render.farm.FarmFrameFormat,
 ) -> Option<str> needs { ba_commands.svc.host.CmdEnv } {
@@ -1651,7 +1652,10 @@ priv fn bin_frame_cache_key(
         i = i + 1u64
     }
     w.put_u64_le(ctx.state.producer_generation)
+    w.put_u8(req.engine_tag)
+    w.put_u8(req.format_tag)
     w.lp_str(engine_name)
+    w.lp_str(derived_preset)
     w.lp_str(device_name)
     w.lp_str(fmt.as_str())
     w.put_i32_le(req.frame)
@@ -1663,6 +1667,7 @@ priv fn bin_frame_cache_key(
     w.put_bool(req.film_transparent)
     w.lp_str(req.camera)
     w.lp_str(req.preset)
+    w.lp_str(req.scene)
     let payload = ba_commands.jv.BinWriter.into_vec(move w)
     .Some(ba_commands.svc.core.FramesSvc.cache_key("bin-frame:v1", payload.view_of()))
 }
@@ -1728,7 +1733,7 @@ pub fn render_frame_binary(mut ctx: ba_commands.state.CommandContext, req: Binar
     let fmt: ba_commands.render.farm.FarmFrameFormat = bin_format(req.format_tag)?
     let store_root_opt: Option<str> = if !remote_pinned && req.use_cache { bin_frame_store_root() } else { .None }
     if store_root_opt is .Some(store_root) {
-        if bin_frame_cache_key(mut ctx, req.clone(), engine_name.clone(), device_name.clone(), fmt) is .Some(key) {
+        if bin_frame_cache_key(mut ctx, req.clone(), engine_name.clone(), derived_preset.clone(), device_name.clone(), fmt) is .Some(key) {
             let dest = bin_frame_cache_dest(mut ctx, req.clone(), fmt)?
             let out_dir = dest.0
             let frame_path = dest.1
@@ -2038,30 +2043,31 @@ pub fn render_sequence_binary(mut ctx: ba_commands.state.CommandContext, req: Bi
         })
         i += 1u64
     }
-    let digest_w = ba_commands.jv.BinWriter.with_capacity(160u64)
-    let seq_base: [u8; 32] = match ctx.state.cached_sequence_digest(ctx.engine) {
-        .Ok(d) => d,
-        .Err(_) => [0u8; 32],
+    let sequence_digest: str = match ctx.state.cached_sequence_digest(ctx.engine) {
+        .Ok(seq_base) => {
+            let digest_w = ba_commands.jv.BinWriter.with_capacity(160u64)
+            let sbi = 0u64
+            while sbi < 32u64 {
+                digest_w.put_u8(seq_base[sbi])
+                sbi = sbi + 1u64
+            }
+            digest_w.put_u8(1u8)
+            digest_w.put_u8(req.engine_tag)
+            digest_w.put_u8(req.format_tag)
+            digest_w.put_bool(req.denoise)
+            digest_w.lp_str(engine_used.clone())
+            digest_w.lp_str(derived_preset.clone())
+            digest_w.put_bool(req.film_transparent)
+            digest_w.put_u32_le(req.width)
+            digest_w.put_u32_le(req.height)
+            digest_w.put_u32_le(req.samples)
+            digest_w.lp_str(req.camera.clone())
+            digest_w.lp_str(req.scene.clone())
+            let digest_payload = ba_commands.jv.BinWriter.into_vec(move digest_w)
+            ba_commands.jv.blake3_hex(digest_payload.view_of())
+        },
+        .Err(_) => "".clone(),
     }
-    let sbi = 0u64
-    while sbi < 32u64 {
-        digest_w.put_u8(seq_base[sbi])
-        sbi = sbi + 1u64
-    }
-    digest_w.put_u8(1u8)
-    digest_w.put_u8(req.engine_tag)
-    digest_w.put_u8(req.format_tag)
-    digest_w.put_bool(req.denoise)
-    digest_w.lp_str(engine_used.clone())
-    digest_w.lp_str(derived_preset.clone())
-    digest_w.put_bool(req.film_transparent)
-    digest_w.put_u32_le(req.width)
-    digest_w.put_u32_le(req.height)
-    digest_w.put_u32_le(req.samples)
-    digest_w.lp_str(req.camera.clone())
-    digest_w.lp_str(req.scene.clone())
-    let digest_payload = ba_commands.jv.BinWriter.into_vec(move digest_w)
-    let sequence_digest = ba_commands.jv.blake3_hex(digest_payload.view_of())
     .Ok(BinaryRenderSequenceReply {
         out_dir: out_dir_used,
         frames_rendered: frames_rendered,

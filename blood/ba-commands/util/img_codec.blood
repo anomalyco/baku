@@ -3073,7 +3073,6 @@ priv fn img_exr_decode_payload(payload: [u8], compression: u8, expected: u64) ->
     let opts = std.compress.deflate.Options.default()
     opts.max_out = expected
     opts.max_blocks = std.u64.MAX
-    opts.size_hint = expected
     let res: Result<Vec<u8>, std.compress.deflate.Error> = try std.compress.deflate.inflate_zlib(payload, opts)
     let inflated = match res {
         .Ok(v) => v,
@@ -3092,7 +3091,17 @@ priv const IMG_EXR_MAX_PIXELS: u64 = 67_108_864u64
 priv const IMG_EXR_MAX_CHANNELS: u64 = 1024u64
 priv const IMG_EXR_MAX_CHUNK_BYTES: u64 = 268_435_456u64
 
-pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
+priv struct ImgExrParsed {
+    priv hdr: ImgExrHeader,
+    priv pixels: u64,
+    priv nch: u64,
+    priv bytes_per_pixel: u64,
+    priv lines_per_chunk: u64,
+    priv chunks: u64,
+    priv ordered_offsets: Vec<u64>,
+}
+
+priv fn img_exr_parse_checked(b: [u8]) -> Result<ImgExrParsed, str> {
     let hdr = img_exr_parse_header(b)?
     if hdr.multipart || hdr.tiled {
         return .Err("multipart or tiled EXR decoding is not supported")
@@ -3177,6 +3186,7 @@ pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
     }
     // Validate every offset and chunk header before allocating any channel storage.
     let seen: Vec<bool> = Vec.filled<bool>(chunks, false)
+    let ordered_offsets: Vec<u64> = Vec.filled<u64>(chunks, 0u64)
     let ranges: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(chunks)
     let vi: u64 = 0u64
     while vi < chunks {
@@ -3209,6 +3219,7 @@ pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
             return .Err("EXR duplicate chunk y coordinate")
         }
         seen[chunk_index] = true
+        ordered_offsets[chunk_index] = off
         let vlines = if lines_per_chunk < h64 - vy_rel { lines_per_chunk } else { h64 - vy_rel }
         let vexpected = match img_checked_mul(bytes_per_pixel, vlines) {
             .Some(v) => v,
@@ -3273,6 +3284,52 @@ pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
         has_prev = true
         ri += 1u64
     }
+    .Ok(ImgExrParsed {
+        hdr: hdr,
+        pixels: pixels,
+        nch: nch,
+        bytes_per_pixel: bytes_per_pixel,
+        lines_per_chunk: lines_per_chunk,
+        chunks: chunks,
+        ordered_offsets: ordered_offsets,
+    })
+}
+
+/// Validate an EXR fully (header, chunk table, alignment/uniqueness, non-overlap,
+/// zlib header and 1032:1 expansion limits) and inflate every chunk one at a
+/// time, discarding each payload immediately. Never allocates channel storage.
+pub fn validate_exr(b: [u8]) -> Result<(), str> {
+    let parsed = img_exr_parse_checked(b)?
+    let hdr = parsed.hdr
+    let chunks = parsed.chunks
+    let ci: u64 = 0u64
+    while ci < chunks {
+        let off = parsed.ordered_offsets[ci]
+        let y = std.bytes.load_i32_le(b, off)
+        let dsize = std.bytes.load_u32_le(b, off + 4u64).to_u64()
+        let data_at = off + 8u64
+        let y_rel_i: i64 = y.to_i64() - hdr.y_min.to_i64()
+        let y_rel = y_rel_i.to_u64()
+        let lines = if parsed.lines_per_chunk < hdr.height.to_u64() - y_rel { parsed.lines_per_chunk } else { hdr.height.to_u64() - y_rel }
+        let expected = match img_checked_mul(parsed.bytes_per_pixel, lines) {
+            .Some(v) => v,
+            .None => return .Err("EXR chunk size overflows"),
+        }
+        let payload = img_exr_decode_payload(b[data_at..data_at + dsize], hdr.compression, expected)?
+        let _ = payload.len()
+        ci += 1u64
+    }
+    .Ok(())
+}
+
+pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
+    let parsed = img_exr_parse_checked(b)?
+    let hdr = parsed.hdr
+    let nch = parsed.nch
+    let chunks = parsed.chunks
+    let lines_per_chunk = parsed.lines_per_chunk
+    let w64 = hdr.width.to_u64()
+    let h64 = hdr.height.to_u64()
     let channels = Vec.with_capacity<ExrChannel>(nch)
     let ci2: u64 = 0u64
     while ci2 < nch {
@@ -3280,38 +3337,37 @@ pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
         let cname = hdr.channels[ci2].name.clone()
         channels.push(ExrChannel {
             name: cname,
-            values: Vec.filled<f32>(pixels, 0.0f32),
+            values: Vec.new<f32>(),
             half: ptype == 1i32,
         })
         ci2 += 1u64
     }
     let chunk_i: u64 = 0u64
     while chunk_i < chunks {
-        let off = offsets[chunk_i]
-        if off > b.len() || b.len() - off < 8u64 {
-            return .Err("EXR chunk header is out of bounds")
-        }
+        let off = parsed.ordered_offsets[chunk_i]
         let y = std.bytes.load_i32_le(b, off)
         let dsize = std.bytes.load_u32_le(b, off + 4u64).to_u64()
         let data_at = off + 8u64
-        if data_at > b.len() || dsize > b.len() - data_at {
-            return .Err("EXR chunk data is truncated")
-        }
         let y_rel_i: i64 = y.to_i64() - hdr.y_min.to_i64()
-        if y_rel_i < 0i64 || y_rel_i >= hdr.height.to_i64() {
-            return .Err("EXR chunk y coordinate is out of range")
-        }
         let y_rel = y_rel_i.to_u64()
         let lines = if lines_per_chunk < h64 - y_rel { lines_per_chunk } else { h64 - y_rel }
-        let expected = match img_checked_mul(bytes_per_pixel, lines) {
+        let expected = match img_checked_mul(parsed.bytes_per_pixel, lines) {
             .Some(v) => v,
             .None => return .Err("EXR chunk size overflows"),
         }
         let payload = img_exr_decode_payload(b[data_at..data_at + dsize], hdr.compression, expected)?
+        let chunk_vals = match img_checked_mul(lines, w64) {
+            .Some(v) => v,
+            .None => return .Err("EXR chunk size overflows"),
+        }
+        let rci: u64 = 0u64
+        while rci < nch {
+            channels[rci].values.reserve(chunk_vals)
+            rci += 1u64
+        }
         let cursor: u64 = 0u64
         let l: u64 = 0u64
         while l < lines {
-            let row_index = y_rel + l
             let cidx: u64 = 0u64
             while cidx < nch {
                 let ptype = hdr.channels[cidx].ptype
@@ -3326,7 +3382,7 @@ pub fn decode_exr(b: [u8]) -> Result<ExrImage, str> {
                     }
                     let advance: u64 = if ptype == 1i32 { 2u64 } else { 4u64 }
                     cursor += advance
-                    channels[cidx].values[row_index * w64 + x] = val
+                    channels[cidx].values.push(val)
                     x += 1u64
                 }
                 cidx += 1u64

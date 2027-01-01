@@ -701,18 +701,14 @@ priv fn sc_eval_compositor(e: ba_commands.dom.NativeEngine, out: ba_commands.dom
                     }
                 },
                 .Err(err) => {
-                    if handle != 0u64 {
-                        core_slot_put(handle, move ce, dg, ar)
-                    }
+                    sc_release_core(handle, move ce, dg, ar)
                     return .Err(ba_commands.jv.err_internal(ba_core.Error.format(err)))
                 },
             }
         },
         .None => {},
     }
-    if handle != 0u64 {
-        core_slot_put(handle, move ce, dg, ar)
-    }
+    sc_release_core(handle, move ce, dg, ar)
     let now = std.perf.now_ns()
     .Ok(ba_commands.svc.types.CompositorEvalResp {
         files: files,
@@ -748,9 +744,7 @@ priv fn sc_evaluate_lasso(
             match ba_core.cam_sidecar.parse_cam_meta_value(meta, [img_w, img_h]) {
                 .Ok(sc) => { mut_sidecar = .Some(sc) },
                 .Err(msg) => {
-                    if handle != 0u64 {
-                        core_slot_put(handle, move ce, dg, ar)
-                    }
+                    sc_release_core(handle, move ce, dg, ar)
                     return .Err(ba_commands.jv.err_val(msg))
                 },
             }
@@ -759,9 +753,7 @@ priv fn sc_evaluate_lasso(
             let snap = match ba_core.dom.NativeEngine.snapshot(mut ce) {
                 .Ok(s) => s,
                 .Err(err) => {
-                    if handle != 0u64 {
-                        core_slot_put(handle, move ce, dg, ar)
-                    }
+                    sc_release_core(handle, move ce, dg, ar)
                     return .Err(ba_commands.jv.err_val(ba_core.dom.ShimError.format(err)))
                 },
             }
@@ -780,9 +772,7 @@ priv fn sc_evaluate_lasso(
                     })
                 },
                 .None => {
-                    if handle != 0u64 {
-                        core_slot_put(handle, move ce, dg, ar)
-                    }
+                    sc_release_core(handle, move ce, dg, ar)
                     return .Err(ba_commands.jv.err_val("No camera panel available for spatial.lasso"))
                 },
             }
@@ -791,24 +781,18 @@ priv fn sc_evaluate_lasso(
     let sidecar = match mut_sidecar {
         .Some(s) => s,
         .None => {
-            if handle != 0u64 {
-                core_slot_put(handle, move ce, dg, ar)
-            }
+            sc_release_core(handle, move ce, dg, ar)
             return .Err(ba_commands.jv.err_val("No camera panel available for spatial.lasso"))
         },
     }
     let surfaces = match ba_core.lasso.surfaces_from_engine(mut ce, .None, .None) {
         .Ok(s) => s,
         .Err(err) => {
-            if handle != 0u64 {
-                core_slot_put(handle, move ce, dg, ar)
-            }
+            sc_release_core(handle, move ce, dg, ar)
             return .Err(sc_core_cmd_err(err))
         },
     }
-    if handle != 0u64 {
-        core_slot_put(handle, move ce, dg, ar)
-    }
+    sc_release_core(handle, move ce, dg, ar)
     let req = ba_core.lasso.LassoRequest {
         image: "",
         reg: sc_lasso_region(reg),
@@ -2807,9 +2791,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         let cp_opt = match sc_prepare_camera(mut ce, settings.camera.clone(), settings.view_matrix, settings.proj_matrix, settings.width, settings.height) {
             .Ok(v) => v,
             .Err(err) => {
-                if handle != 0u64 {
-                    core_slot_put(handle, move ce, dg, ar)
-                }
+                sc_release_core(handle, move ce, dg, ar)
                 return .Err(sc_core_shim(err))
             },
         }
@@ -2820,9 +2802,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         if cp_opt is .Some(cp) {
             let _ = ce.restore(mut cp)
         }
-        if handle != 0u64 {
-            core_slot_put(handle, move ce, dg, ar)
-        }
+        sc_release_core(handle, move ce, dg, ar)
         match res {
             .Ok(out) => .Ok(sc_preview_output(out)),
             .Err(err) => .Err(sc_core_shim(err)),
@@ -2848,9 +2828,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
             .Ok(v) => v,
             .Err(err) => {
                 let _ = ce.restore(mut cp)
-                if handle != 0u64 {
-                    core_slot_put(handle, move ce, dg, ar)
-                }
+                sc_release_core(handle, move ce, dg, ar)
                 return .Err(sc_core_shim(err))
             },
         }
@@ -2901,9 +2879,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
             .Err(err) => .Err(err),
         }
         let _ = ce.restore(mut cp)
-        if handle != 0u64 {
-            core_slot_put(handle, move ce, dg, ar)
-        }
+        sc_release_core(handle, move ce, dg, ar)
         match result_res {
             .Ok(conv) => .Ok(conv),
             .Err(err) => .Err(sc_core_shim(err)),
@@ -2929,9 +2905,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         let handle = pair.0
         let ce = pair.1
         let res = ce.render_cycles_aov_exr(worker, width, height, samples, device, denoise, aovs)
-        if handle != 0u64 {
-            core_slot_put(handle, move ce, dg, ar)
-        }
+        sc_release_core(handle, move ce, dg, ar)
         match res {
             .Ok(b) => .Ok(b),
             .Err(err) => .Err(sc_core_shim(err)),
@@ -3023,9 +2997,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         let cp = ce.checkpoint()
         let res = sc_bake_cycles_live(mut ce, req)
         let _ = ce.restore(mut cp)
-        if handle != 0u64 {
-            core_slot_put(handle, move ce, dg, ar)
-        }
+        sc_release_core(handle, move ce, dg, ar)
         res
     }
 
@@ -3372,6 +3344,15 @@ priv fn sc_resolve_library_path(raw: str, base_file: str) -> str needs { std.sys
     ba_blend.resolve_library_path(.Some(base_file.clone()), raw)
 }
 
+priv fn sc_release_core(handle: u64, move ce: ba_core.dom.NativeEngine, dg: u64, ar: u64) needs { HostOs, ba_core.CoreOs, std.sys.Fs } {
+    if handle != 0u64 {
+        core_slot_put(handle, move ce, dg, ar)
+    } else {
+        let owned = move ce
+        ba_core.dom.NativeEngine.close(mut owned)
+    }
+}
+
 pub layer BlendSvcLive: ba_commands.svc.core.BlendSvc
     needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
     fn parse(bytes: [u8]) -> Result<ba_commands.dom.BlendDoc, str> {
@@ -3417,6 +3398,10 @@ pub layer BlendSvcLive: ba_commands.svc.core.BlendSvc
 
     fn encode_engine_blend(e: ba_commands.dom.NativeEngine, compress: bool) -> Result<Vec<u8>, str> {
         encode_cmd_engine_blend(e, compress)
+    }
+
+    fn encode_engine_blend_rooted(e: ba_commands.dom.NativeEngine, compress: bool, strict_root: Option<str>) -> Result<Vec<u8>, str> {
+        encode_cmd_engine_blend_rooted(e, compress, strict_root)
     }
 }
 

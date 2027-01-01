@@ -432,7 +432,7 @@ pub struct FosVerifiedFile {
 /// and return `(fd, actual_kernel_path, size)`. Caller must close `fd` with `FarmOs.fd_close`.
 pub fn fos_open_verified_fd(path: str, max_bytes: u64) -> (i32, str, u64) needs { FarmOs } fails { FosError } {
     let pb = std.bytes.of_str(path)
-    let fd = FarmOs.open_nofollow(pb, FOS_OPEN_RDONLY, 0u32)
+    let fd = FarmOs.open_nofollow(pb, FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
     if fd < 0i32 {
         fail FosError.from_rc("open file without following symlinks", fd)
     }

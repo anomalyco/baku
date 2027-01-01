@@ -176,6 +176,13 @@ pub fn ensure_live_sim_frame(mut ctx: ba_commands.state.CommandContext, frame: i
         }
         return .Ok(())
     }
+    let sim_bound = match ctx.engine.doc.extra_props.get_cloned("__ba_sim_bound".clone()) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    if sim_bound {
+        return .Ok(())
+    }
     let has_sim = match ctx.state.blood_scene {
         .Some(bs) => bs.overlay.has_snow() || bs.overlay.has_liquids(),
         .None => false,

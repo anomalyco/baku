@@ -787,6 +787,7 @@ priv struct dtc_Refs {
     pub objects: Map<str, ba_core.dom.Handle>
     pub objects_linked: Map<str, ba_core.dom.Handle>
     pub linked_by_lib: Map<str, ba_core.dom.Handle>
+    pub linked_by_lib_id: Map<str, ba_core.dom.Handle>
     pub linked_synth_old: Map<str, u64>
     pub object_ids: Map<u64, ba_core.dom.Handle>
 }
@@ -824,6 +825,7 @@ priv fn dtc_refs_new(scene: ba_core.dom.Handle) -> dtc_Refs {
         objects: Map.new<str, ba_core.dom.Handle>()
         objects_linked: Map.new<str, ba_core.dom.Handle>()
         linked_by_lib: Map.new<str, ba_core.dom.Handle>()
+        linked_by_lib_id: Map.new<str, ba_core.dom.Handle>()
         linked_synth_old: Map.new<str, u64>()
         object_ids: Map.new<u64, ba_core.dom.Handle>()
     }
@@ -3021,7 +3023,7 @@ priv fn dtc_override_library_filepath(doc: ba_commands.dom.MemDoc, o: ba_command
     return ba_blend.resolve_library_path(.None, raw_path)
 }
 
-priv fn dtc_load_master_object(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.ObjectData, file_path: str) -> Option<dtc_MasterObj> needs { std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
+priv fn dtc_load_master_object(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.ObjectData, file_path: str, strict_root: Option<str>) -> Result<Option<dtc_MasterObj>, str> needs { std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
     let want_base = dtc_master_base_name(o.name.clone())
     let lib_opt = dtc_override_library_name(doc, o)
     let want_lib_key = dtc_library_key(doc, lib_opt.clone())
@@ -3035,31 +3037,55 @@ priv fn dtc_load_master_object(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.O
                 .None => true,
             }
             if lib_ok {
-                return .Some(dtc_master_from_object_data(s))
+                return .Ok(.Some(dtc_master_from_object_data(s)))
             }
         }
     }
     let path = dtc_override_library_filepath(doc, o, file_path)
-    if path.len() == 0u64 { return Option<dtc_MasterObj>.None }
-    if ba_commands.render_export.policy.is_protected_path(path.clone()) {
-        return Option<dtc_MasterObj>.None
-    }
-    let canon = match ba_commands.render_export.policy.check_home_asset(path.clone(), true) {
-        .Ok(c) => c,
-        .Err(_) => return Option<dtc_MasterObj>.None,
-    }
-    let bytes_opt: Option<Vec<u8>> = match ba_commands.render_export.policy.read_verified_asset(canon, .None, ba_farm.MAX_SCENE_BYTES) {
-        .Ok(b) => .Some(b),
-        .Err(_) => .None,
+    if path.len() == 0u64 { return .Ok(Option<dtc_MasterObj>.None) }
+    let bytes_opt: Option<Vec<u8>> = match strict_root.clone() {
+        .Some(root) => {
+            let canon = match ba_commands.render_export.policy.check_rooted_asset(path.clone(), root.clone(), true) {
+                .Ok(c) => c,
+                .Err(err) => {
+                    if err.code == ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT {
+                        return .Err("asset_outside_root".clone())
+                    }
+                    return .Ok(Option<dtc_MasterObj>.None)
+                },
+            }
+            match ba_commands.render_export.policy.read_verified_asset(canon, .Some(root), ba_farm.MAX_SCENE_BYTES) {
+                .Ok(b) => .Some(b),
+                .Err(err) => {
+                    if err.code == ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT {
+                        return .Err("asset_outside_root".clone())
+                    }
+                    .None
+                },
+            }
+        },
+        .None => {
+            if ba_commands.render_export.policy.is_protected_path(path.clone()) {
+                return .Ok(Option<dtc_MasterObj>.None)
+            }
+            let canon = match ba_commands.render_export.policy.check_home_asset(path.clone(), true) {
+                .Ok(c) => c,
+                .Err(_) => return .Ok(Option<dtc_MasterObj>.None),
+            }
+            match ba_commands.render_export.policy.read_verified_asset(canon, .None, ba_farm.MAX_SCENE_BYTES) {
+                .Ok(b) => .Some(b),
+                .Err(_) => .None,
+            }
+        },
     }
     let bytes = match bytes_opt {
         .Some(b) => b
-        .None => return Option<dtc_MasterObj>.None
+        .None => return .Ok(Option<dtc_MasterObj>.None)
     }
     let owned_res = ba_blend.BlendOwned.parse(bytes.view_of())
     let owned = match owned_res {
         .Ok(v) => v
-        .Err(_) => return Option<dtc_MasterObj>.None
+        .Err(_) => return .Ok(Option<dtc_MasterObj>.None)
     }
     let blend = ba_blend.BlendOwned.as_view(owned)
     let base = dtc_master_base_name(o.name.clone())
@@ -3111,7 +3137,7 @@ priv fn dtc_load_master_object(doc: ba_commands.dom.MemDoc, o: ba_commands.dom.O
             break
         }
     }
-    return found
+    .Ok(found)
 }
 priv fn dtc_mod_prop_key(kind: str, key: str) -> str {
     if key == "renderLevels" { return "render_levels" }
@@ -3125,7 +3151,7 @@ priv fn dtc_mod_prop_key(kind: str, key: str) -> str {
     return key.clone()
 }
 
-priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, mut refs: dtc_Refs, file_path: str) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
+priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, mut refs: dtc_Refs, file_path: str, strict_root: Option<str>) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
     let seen_names = Set.new<str>()
     let multi_names = Set.new<str>()
     let ni = 0u64
@@ -3147,14 +3173,21 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
         if name_prev is .None || is_ov {
             refs.objects.insert(o.name.clone(), h)
         }
+        let linked_lib_key_for_id: str = if is_linked_entry { dtc_library_key(doc, o.library.clone()) } else { "".clone() }
         if is_linked_entry {
             refs.objects_linked.insert(o.name.clone(), h)
-            let linked_lib_key = dtc_library_key(doc, o.library.clone())
             let linked_base = dtc_master_base_name(o.name.clone())
-            let linked_tuple_key = "${linked_lib_key}|${linked_base}"
+            let linked_tuple_key = "${linked_lib_key_for_id}|${linked_base}"
             match refs.linked_by_lib.lookup_str(linked_tuple_key.clone()) {
                 .Some(_) => {}
                 .None => { let _ = refs.linked_by_lib.insert(linked_tuple_key, h) }
+            }
+            if o.id != 0u64 {
+                let id_tuple_key = "${linked_lib_key_for_id}|${o.id}"
+                match refs.linked_by_lib_id.lookup_str(id_tuple_key.clone()) {
+                    .Some(_) => {}
+                    .None => { let _ = refs.linked_by_lib_id.insert(id_tuple_key, h) }
+                }
             }
         }
         if multi_names.contains_str(o.name.clone()) {
@@ -3290,9 +3323,16 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
         match synth_stubs.lookup_str(stub_key.clone()) {
             .Some(sh_have) => {
                 if parts.1 != 0u64 {
-                    match refs.object_ids.lookup(parts.1) {
+                    let id_key = "${lib_key}|${parts.1}"
+                    match refs.linked_by_lib_id.lookup_str(id_key.clone()) {
                         .Some(_) => {}
-                        .None => { let _ = refs.object_ids.insert(parts.1, sh_have) }
+                        .None => { let _ = refs.linked_by_lib_id.insert(id_key, sh_have) }
+                    }
+                    if lib_key.len() == 0u64 {
+                        match refs.object_ids.lookup(parts.1) {
+                            .Some(_) => {}
+                            .None => { let _ = refs.object_ids.insert(parts.1, sh_have) }
+                        }
                     }
                 }
                 match refs.objects_linked.lookup_str(base_name.clone()) {
@@ -3325,9 +3365,16 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
             match existing_opt {
                 .Some(sh_have) => {
                     if parts.1 != 0u64 {
-                        match refs.object_ids.lookup(parts.1) {
+                        let id_key = "${lib_key}|${parts.1}"
+                        match refs.linked_by_lib_id.lookup_str(id_key.clone()) {
                             .Some(_) => {}
-                            .None => { let _ = refs.object_ids.insert(parts.1, sh_have) }
+                            .None => { let _ = refs.linked_by_lib_id.insert(id_key, sh_have) }
+                        }
+                        if lib_key.len() == 0u64 {
+                            match refs.object_ids.lookup(parts.1) {
+                                .Some(_) => {}
+                                .None => { let _ = refs.object_ids.insert(parts.1, sh_have) }
+                            }
                         }
                     }
                     match refs.objects_linked.lookup_str(base_name.clone()) {
@@ -3352,12 +3399,19 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
         let _ = synth_stubs.insert(stub_key.clone(), sh)
         let _ = refs.linked_synth_old.insert(link_key.clone(), parts.1)
         if parts.1 != 0u64 {
-            match refs.object_ids.lookup(parts.1) {
+            let id_key = "${lib_key}|${parts.1}"
+            match refs.linked_by_lib_id.lookup_str(id_key.clone()) {
                 .Some(_) => {}
-                .None => { let _ = refs.object_ids.insert(parts.1, sh) }
+                .None => { let _ = refs.linked_by_lib_id.insert(id_key, sh) }
+            }
+            if lib_key.len() == 0u64 {
+                match refs.object_ids.lookup(parts.1) {
+                    .Some(_) => {}
+                    .None => { let _ = refs.object_ids.insert(parts.1, sh) }
+                }
             }
         }
-        let master_opt = dtc_load_master_object(doc, o, file_path)
+        let master_opt = dtc_load_master_object(doc, o, file_path, strict_root.clone())?
         match master_opt {
             .Some(mo) => {
                 dtc_try_json(mut eng, sh, "location", ba_core.j_f32_3(mo.location))
@@ -3409,14 +3463,31 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                 }
                 if o.is_override {
                     let base_o = dtc_master_base_name(o.name.clone())
-                    let linked_handle = match refs.objects_linked.lookup_str(base_o) {
-                        .Some(h) => Option<ba_core.dom.Handle>.Some(h),
-                        .None => Option<ba_core.dom.Handle>.None,
+                    let ov_lib_key = dtc_library_key(doc, dtc_override_library_name(doc, o))
+                    let linked_handle: Option<ba_core.dom.Handle> = if ov_lib_key.len() > 0u64 {
+                        match refs.linked_by_lib.lookup_str("${ov_lib_key}|${base_o}") {
+                            .Some(h) => .Some(h),
+                            .None => {
+                                let ov_parts = dtc_override_ref_parts(o.override_ref.clone())
+                                if ov_parts.1 != 0u64 {
+                                    refs.linked_by_lib_id.lookup_str("${ov_lib_key}|${ov_parts.1}")
+                                } else {
+                                    Option<ba_core.dom.Handle>.None
+                                }
+                            },
+                        }
+                    } else {
+                        refs.objects_linked.lookup_str(base_o)
                     }
                     match linked_handle {
                         .Some(sh) => {
                             let base_p = dtc_master_base_name(pn.clone())
-                            match refs.objects_linked.lookup_str(base_p) {
+                            let parent_handle: Option<ba_core.dom.Handle> = if ov_lib_key.len() > 0u64 {
+                                refs.linked_by_lib.lookup_str("${ov_lib_key}|${base_p}")
+                            } else {
+                                refs.objects_linked.lookup_str(base_p)
+                            }
+                            match parent_handle {
                                 .Some(lph) => {
                                     match eng.set_ptr(sh, "parent", .Some(lph)) {
                                         .Ok(_) => {}
@@ -3530,7 +3601,7 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                 }
             }
             if o.is_override && !o.material_slots.is_empty() {
-                let master_loaded = dtc_load_master_object(doc, o, file_path)
+                let master_loaded = dtc_load_master_object(doc, o, file_path, strict_root.clone())?
                 let have_master = master_loaded is .Some(_)
                 let master_slots = match master_loaded {
                     .Some(mo) => mo.material_slots.clone()
@@ -4260,7 +4331,19 @@ priv fn dtc_set_id_override(mut eng: ba_core.dom.NativeEngine, h: ba_core.dom.Ha
 priv fn dtc_object_override_target(doc: ba_commands.dom.MemDoc, refs: dtc_Refs, override_ref: Option<str>, self_name: str, self_h: ba_core.dom.Handle) -> Option<ba_core.dom.Handle> {
     let parts = dtc_override_ref_parts(override_ref)
     let old = parts.1
-    if old != 0u64 {
+    let lib_key = dtc_library_key(doc, .Some(parts.0.clone()))
+    let base_name = dtc_master_base_name(self_name.clone())
+    if lib_key.len() > 0u64 && old != 0u64 {
+        match refs.linked_by_lib_id.lookup_str("${lib_key}|${old}") {
+            .Some(h) => {
+                if h.old() != self_h.old() {
+                    return .Some(h)
+                }
+            }
+            .None => {}
+        }
+    }
+    if lib_key.len() == 0u64 && old != 0u64 {
         match refs.object_ids.lookup(old) {
             .Some(h) => {
                 if h.old() != self_h.old() {
@@ -4270,8 +4353,6 @@ priv fn dtc_object_override_target(doc: ba_commands.dom.MemDoc, refs: dtc_Refs, 
             .None => {}
         }
     }
-    let lib_key = dtc_library_key(doc, .Some(parts.0.clone()))
-    let base_name = dtc_master_base_name(self_name.clone())
     if lib_key.len() > 0u64 {
         match refs.linked_by_lib.lookup_str("${lib_key}|${base_name}") {
             .Some(h) => {
@@ -4470,7 +4551,7 @@ priv fn dtc_apply_id_links(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.d
     }
 }
 
-priv fn dtc_populate(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, file_path: str) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
+priv fn dtc_populate(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.MemDoc, file_path: str, strict_root: Option<str>) -> Result<(), str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
     let scene_h = dtc_e(eng.active_scene())?
     let refs = dtc_refs_new(scene_h)
     dtc_make_images(mut eng, doc, mut refs)?
@@ -4489,7 +4570,7 @@ priv fn dtc_populate(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom.Mem
     dtc_make_volumes(mut eng, doc, mut refs)?
     dtc_make_texts(mut eng, doc, mut refs)?
     dtc_make_collections(mut eng, doc, mut refs)?
-    dtc_make_objects(mut eng, doc, mut refs, file_path)?
+    dtc_make_objects(mut eng, doc, mut refs, file_path, strict_root)?
     dtc_apply_id_links(mut eng, doc, refs)
     dtc_apply_scene(mut eng, doc, refs, scene_h)?
     dtc_make_actions(mut eng, doc, refs)?
@@ -4572,22 +4653,75 @@ priv fn dtc_raw_scene_matches(doc: ba_commands.dom.MemDoc, ce: ba_core.dom.Nativ
 }
 
 pub fn core_engine_from_cmd(e: ba_commands.dom.NativeEngine) -> Result<ba_core.dom.NativeEngine, str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
-    let ce = dtc_e(ba_core.dom.NativeEngine.init_default(e.gpu_on))?
+    core_engine_from_cmd_rooted(e, .None)
+}
+
+priv fn dtc_build_core_engine(e: ba_commands.dom.NativeEngine, strict_root: Option<str>, flush: bool) -> Result<ba_core.dom.NativeEngine, str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
     let path = e.file_path_val.clone()
+    if path.len() > 0u64 && ba_core.str_has_nul(path) {
+        return .Err("NUL in file path".clone())
+    }
+    let ce = dtc_e(ba_core.dom.NativeEngine.init_default(e.gpu_on))?
     let gpu_on = e.gpu_on
     let denoise_override = e.denoise_use_gpu_override
-    dtc_populate(mut ce, e.doc, path.clone())?
+    ce.defer_eval_depth = ba_core.sat_add_u64(ce.defer_eval_depth, 1u64)
+    let pop_res = dtc_populate(mut ce, e.doc, path.clone(), strict_root)
+    ce.defer_eval_depth = ba_core.sat_sub_u64(ce.defer_eval_depth, 1u64)
+    match pop_res {
+        .Ok(_) => {},
+        .Err(msg) => {
+            ba_core.dom.NativeEngine.close(mut ce)
+            return .Err(msg)
+        },
+    }
     ce.gpu = gpu_on
-    let _ = ce.set_denoise_use_gpu_override(denoise_override)
     if path.len() > 0u64 {
-        dtc_e(ce.file_set_filepath(.Some(path)))?
+        ce.doc.path = path
+        if flush {
+            ce.doc.dirty = true
+        }
+    }
+    let _ = ce.set_denoise_use_gpu_override(denoise_override)
+    if flush {
+        match ba_core.dom.NativeEngine.flush_deferred_eval(mut ce) {
+            .Ok(_) => {},
+            .Err(err) => {
+                ba_core.dom.NativeEngine.close(mut ce)
+                return .Err(ba_core.dom.ShimError.format(err))
+            },
+        }
     }
     .Ok(ce)
 }
 
+pub fn core_engine_from_cmd_rooted(e: ba_commands.dom.NativeEngine, strict_root: Option<str>) -> Result<ba_core.dom.NativeEngine, str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
+    dtc_build_core_engine(e, strict_root, true)
+}
+
 pub fn encode_cmd_engine_blend(e: ba_commands.dom.NativeEngine, compress: bool) -> Result<Vec<u8>, str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
+    encode_cmd_engine_blend_rooted(e, compress, .None)
+}
+
+priv fn dtc_doc_has_override_refs(doc: ba_commands.dom.MemDoc) -> bool {
+    let i = 0u64
+    while i < doc.objects.len() {
+        let o = doc.objects[i]
+        i += 1u64
+        if o.is_override {
+            return true
+        }
+        match o.override_ref {
+            .Some(_) => return true,
+            .None => {},
+        }
+    }
+    false
+}
+
+pub fn encode_cmd_engine_blend_rooted(e: ba_commands.dom.NativeEngine, compress: bool, strict_root: Option<str>) -> Result<Vec<u8>, str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, ba_farm.FarmOs } {
     let has_linked = e.doc.libraries.len() > 0u64
-    if e.doc.raw_blend is .Some(raw) && e.raw_blend_unmodified() && !has_linked {
+    let strict_override = strict_root is .Some(_) && dtc_doc_has_override_refs(e.doc)
+    if e.doc.raw_blend is .Some(raw) && e.raw_blend_unmodified() && !has_linked && !strict_override {
         let raw_opt: Option<Vec<u8>> = .Some(raw.clone())
         let loaded_res = if e.file_path_val.len() > 0u64 {
             ba_core.dom.NativeEngine.load(raw.clone(), e.file_path_val)
@@ -4596,7 +4730,9 @@ pub fn encode_cmd_engine_blend(e: ba_commands.dom.NativeEngine, compress: bool) 
         }
         match loaded_res {
             .Ok(loaded) => {
-                if dtc_raw_scene_matches(e.doc, loaded) {
+                let raw_matches = dtc_raw_scene_matches(e.doc, loaded)
+                ba_core.dom.NativeEngine.close(mut loaded)
+                if raw_matches {
                     match raw_opt {
                         .Some(raw_bytes) => {
                             let zstd = dtc_is_zstd(raw_bytes.view_of())
@@ -4627,8 +4763,10 @@ pub fn encode_cmd_engine_blend(e: ba_commands.dom.NativeEngine, compress: bool) 
             .Err(_) => {}
         }
     }
-    let ce = core_engine_from_cmd(e)?
-    let bytes = dtc_e(ba_core.dom.NativeEngine.exact_save(mut ce))?
+    let ce = dtc_build_core_engine(e, strict_root, false)?
+    let save_res = ba_core.dom.NativeEngine.exact_save(mut ce)
+    ba_core.dom.NativeEngine.close(mut ce)
+    let bytes = dtc_e(save_res)?
     if compress {
         return .Ok(std.compress.zstd.compress(bytes.view_of()))
     }
@@ -4644,21 +4782,32 @@ pub fn core_slot_take_synced(e: ba_commands.dom.NativeEngine) -> Result<(u64, ba
                 if dg == e.doc_gen && ar == e.authored_rev_val {
                     return .Ok((handle, old_ce))
                 }
-                let new_ce = core_engine_from_cmd(e)?
+                let new_ce = match core_engine_from_cmd(e) {
+                    .Ok(v) => v
+                    .Err(msg) => {
+                        core_slot_put(handle, move old_ce, dg, ar)
+                        return .Err(msg)
+                    }
+                }
                 let bytes = match ba_core.dom.NativeEngine.exact_save(mut new_ce) {
                     .Ok(v) => v
                     .Err(err) => {
                         let _ = err
+                        ba_core.dom.NativeEngine.close(mut old_ce)
                         return .Ok((handle, new_ce))
                     }
                 }
                 match ba_core.dom.NativeEngine.replace_bytes(mut old_ce, move bytes) {
                     .Ok(_) => {
+                        ba_core.dom.NativeEngine.close(mut new_ce)
                         old_ce.gpu = e.gpu_on
                         let _ = old_ce.set_denoise_use_gpu_override(e.denoise_use_gpu_override)
                         .Ok((handle, old_ce))
                     }
-                    .Err(_) => .Ok((handle, new_ce))
+                    .Err(_) => {
+                        ba_core.dom.NativeEngine.close(mut old_ce)
+                        .Ok((handle, new_ce))
+                    }
                 }
             }
             .None => {
