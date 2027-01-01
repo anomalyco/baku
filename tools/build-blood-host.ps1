@@ -1,30 +1,31 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Build the unified shared engine library `ba_ffi.dll` (from crates/ba-host-bridge),
-its `ba_ffi.dll.lib` import library, and the pure-Blood `ba.exe` and `ba-daemon.exe`
-binaries on Windows x64, staging a self-contained layout under `dist/blood-host/`.
+Build the pure-Blood shared engine library ba_ffi.dll (from blood/ba-ffi),
+its ba_ffi.dll.lib import library, and the pure-Blood ba.exe and ba-daemon.exe
+binaries on Windows x64, staging a self-contained layout under dist/blood-host/.
 
 .DESCRIPTION
-Cargo outputs `ba_host_ffi.dll` and `ba_host_ffi.dll.lib` whose import descriptors
-embed the DLL name `ba_host_ffi.dll`. This script copies the DLL to `bin\ba_ffi.dll`
-and regenerates `lib\ba_ffi.dll.lib` with `LIBRARY ba_ffi.dll` via `dumpbin.exe` and
-`lib.exe` so `ba.exe`, `ba-daemon.exe`, and direct-linked `ba run` plugins all import
-`ba_ffi.dll` directly.
+Blood builds ba_ffi.dll; this script keeps it at bin\ba_ffi.dll and generates
+lib\ba_ffi.dll.lib with LIBRARY ba_ffi.dll via dumpbin.exe and lib.exe so
+ba.exe, ba-daemon.exe, and direct-linked ba run plugins all import
+ba_ffi.dll directly.
 
 Environment overrides:
   BLOOD / BA_BLOOD_BIN  Path to blood.exe
-  CARGO_BUILD_JOBS      Parallel Rust build jobs (default: 8)
-  CARGO_TARGET_DIR      Cargo target directory (default: <repo>\target)
-  CARGO_LOCKED=true     Pass --locked to cargo
+  BLOOD_OFFLINE=1       Skip pkg fetch and pass --frozen to blood build
+  BLOOD_FROZEN=1        Pass --frozen to blood build
+  BAKU_NO_STAMP=1       Do not temporarily stamp blood\ba-spec\build_meta.blood
+  BAKU_VERSION          Version string embedded in the build identity
 #>
 [CmdletBinding()]
 param(
     [string] $Out,
     [string] $Blood,
-    [switch] $SkipRust,
-    [switch] $SkipBlood,
-    [switch] $Dev
+    [switch] $CloudMock,
+    [switch] $Dev,
+    [switch] $SkipLib,
+    [switch] $SkipBlood
 )
 
 Set-StrictMode -Version Latest
@@ -33,6 +34,11 @@ $ErrorActionPreference = 'Stop'
 function Stop-HostBuild([string] $Message) {
     [Console]::Error.WriteLine("build-blood-host: $Message")
     exit 1
+}
+
+function ConvertTo-BloodString([string] $Value) {
+    if ($null -eq $Value) { return '' }
+    return $Value.Replace('\', '\\').Replace('"', '\"')
 }
 
 trap {
@@ -47,6 +53,12 @@ if (-not ([Environment]::Is64BitOperatingSystem -and [Environment]::Is64BitProce
 }
 
 . "$PSScriptRoot\msvc.ps1"
+if (-not (Get-Command 'clang.exe' -CommandType Application -ErrorAction SilentlyContinue)) {
+    $llvmBin = 'C:\Program Files\LLVM\bin'
+    if (Test-Path -LiteralPath (Join-Path $llvmBin 'clang.exe') -PathType Leaf) {
+        $env:PATH = "$llvmBin;$env:PATH"
+    }
+}
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($Out)) {
@@ -55,82 +67,152 @@ if ([string]::IsNullOrWhiteSpace($Out)) {
 $outDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 $binDir = [IO.Path]::Combine($outDir, 'bin')
 $libDir = [IO.Path]::Combine($outDir, 'lib')
+$includeDir = [IO.Path]::Combine($outDir, 'include')
 $bindingsDir = [IO.Path]::Combine($outDir, 'bindings', 'blood')
-New-Item -ItemType Directory -Force -Path $binDir, $libDir, $bindingsDir | Out-Null
 
-$targetDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-    $env:CARGO_TARGET_DIR
-} else {
-    [IO.Path]::Combine($repoRoot, 'target')
-}
-if (-not [IO.Path]::IsPathRooted($targetDir)) {
-    $targetDir = [IO.Path]::Combine($repoRoot, $targetDir)
-}
-if ([string]::IsNullOrWhiteSpace($env:CARGO_BUILD_JOBS)) {
-    $env:CARGO_BUILD_JOBS = '8'
-}
-
-if (-not $SkipRust) {
-    Write-Output "[build-blood-host] building ba-host-bridge (release, jobs=$($env:CARGO_BUILD_JOBS))"
-    $cargoArgs = @('build', '--manifest-path', ([IO.Path]::Combine($repoRoot, 'Cargo.toml')), '--release')
-    if ($env:CARGO_LOCKED -eq 'true') {
-        $cargoArgs += '--locked'
-    }
-    $cargoArgs += @('-p', 'ba-host-bridge')
-    & cargo @cargoArgs
-    if ($LASTEXITCODE -ne 0) {
-        Stop-HostBuild "cargo build -p ba-host-bridge failed (exit $LASTEXITCODE)"
-    }
-
-}
-
-$srcDll = [IO.Path]::Combine($targetDir, 'release', 'ba_host_ffi.dll')
-$dstDll = [IO.Path]::Combine($binDir, 'ba_ffi.dll')
-if (-not (Test-Path -LiteralPath $srcDll -PathType Leaf)) {
-    Stop-HostBuild "missing built library: $srcDll"
-}
-Copy-Item -LiteralPath $srcDll -Destination $dstDll -Force
-
-# Regenerate ba_ffi.dll.lib with LIBRARY ba_ffi.dll so PE imports name ba_ffi.dll,
-# not ba_host_ffi.dll (renaming ba_host_ffi.dll.lib alone keeps the old DLL name).
-$exportsOut = & dumpbin.exe /nologo /exports $dstDll 2>&1
-if ($LASTEXITCODE -ne 0) {
-    Stop-HostBuild "dumpbin /exports failed on $dstDll (exit $LASTEXITCODE)"
-}
-$exportNames = New-Object System.Collections.Generic.List[string]
-foreach ($line in $exportsOut) {
-    $text = [string] $line
-    if ($text -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)(?:\s|$)') {
-        $sym = $Matches[1]
-        if ($sym -ne '[NONAME]') {
-            $exportNames.Add($sym)
+function Get-PinnedBloodVersion {
+    $toolchain = [IO.Path]::Combine($repoRoot, 'tools', 'blood-toolchain.toml')
+    if (Test-Path -LiteralPath $toolchain -PathType Leaf) {
+        foreach ($line in Get-Content -LiteralPath $toolchain) {
+            if ($line -match '^\s*version\s*=\s*"([^"]*)"') { return $Matches[1] }
         }
     }
-}
-if ($exportNames.Count -eq 0) {
-    Stop-HostBuild "no exported symbols found in $dstDll"
+    return '0.0.30'
 }
 
-$defPath = [IO.Path]::Combine($libDir, 'ba_ffi.def')
-$dstLib = [IO.Path]::Combine($libDir, 'ba_ffi.dll.lib')
-$expPath = [IO.Path]::Combine($libDir, 'ba_ffi.dll.exp')
-$defLines = New-Object System.Collections.Generic.List[string]
-$defLines.Add('LIBRARY ba_ffi.dll')
-$defLines.Add('EXPORTS')
-foreach ($sym in $exportNames) {
-    $defLines.Add("    $sym")
-}
-[IO.File]::WriteAllLines($defPath, $defLines, [Text.UTF8Encoding]::new($false))
-try {
-    & lib.exe /nologo /machine:x64 "/def:$defPath" "/out:$dstLib"
-    if ($LASTEXITCODE -ne 0) {
-        Stop-HostBuild "lib.exe failed generating $dstLib (exit $LASTEXITCODE)"
+function Get-PackageVersion {
+    $pkg = [IO.Path]::Combine($repoRoot, 'blood', 'ba', 'package.blood')
+    if (Test-Path -LiteralPath $pkg -PathType Leaf) {
+        foreach ($line in Get-Content -LiteralPath $pkg) {
+            if ($line -match '^\s*version\s*[:=]\s*"([^"]*)"') { return $Matches[1] }
+        }
     }
-} finally {
-    Remove-Item -LiteralPath $defPath, $expPath -Force -ErrorAction SilentlyContinue
+    return '0.7.5'
 }
 
-# Copy bindings/blood next to bin/ and lib/ (no symlinks/reparse points on Windows).
+function Resolve-Blood([string] $Explicit, [string] $Pinned) {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($Explicit)) { $candidates.Add($Explicit) }
+    if (-not [string]::IsNullOrWhiteSpace($env:BLOOD)) { $candidates.Add($env:BLOOD) }
+    if (-not [string]::IsNullOrWhiteSpace($env:BA_BLOOD_BIN)) { $candidates.Add($env:BA_BLOOD_BIN) }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $candidates.Add([IO.Path]::Combine($env:USERPROFILE, '.local', 'share', "blood-$Pinned", 'blood.exe'))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $candidates.Add([IO.Path]::Combine($env:LOCALAPPDATA, 'Programs', 'Blood', 'bin', 'blood.exe'))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $candidates.Add([IO.Path]::Combine($env:USERPROFILE, '.blood', 'toolchains', "v$Pinned", 'blood.exe'))
+    }
+    $candidates.Add('/opt/blood/blood')
+    $candidates.Add('/opt/blood/blood.exe')
+    if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+        $candidates.Add([IO.Path]::Combine($env:RUNNER_TEMP, 'blood', 'blood.exe'))
+        $candidates.Add([IO.Path]::Combine($env:RUNNER_TEMP, 'blood', 'bin', 'blood.exe'))
+    }
+    foreach ($cand in $candidates) {
+        $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cand)
+        if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+    }
+    $cmd = Get-Command 'blood.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    Stop-HostBuild 'blood.exe not found (set BLOOD or pass -Blood PATH)'
+}
+
+function Update-BuildMetaText([string] $Text, [string] $Name, [string] $Value) {
+    $escaped = (ConvertTo-BloodString $Value).Replace('$', '$$')
+    $pattern = '(?m)^(pub const ' + [regex]::Escape($Name) + ': str = ")[^"\r\n]*(")'
+    return [regex]::Replace($Text, $pattern, '${1}' + $escaped + '${2}')
+}
+
+function Test-FileContainsText([string] $Path, [string] $Needle) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+    return $text.Contains($Needle)
+}
+
+function New-FfiImportLibrary([string] $DllPath, [string] $LibDir) {
+    $exportsOut = & dumpbin.exe /nologo /exports $DllPath 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "dumpbin /exports failed on $DllPath (exit $LASTEXITCODE)"
+    }
+    $exportNames = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $exportsOut) {
+        $text = [string] $line
+        if ($text -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)(?:\s|$)') {
+            $sym = $Matches[1]
+            if ($sym -ne '[NONAME]') { $exportNames.Add($sym) }
+        }
+    }
+    if ($exportNames.Count -eq 0) {
+        throw "no exported symbols found in $DllPath"
+    }
+    $defPath = [IO.Path]::Combine($LibDir, 'ba_ffi.def')
+    $dstLib = [IO.Path]::Combine($LibDir, 'ba_ffi.dll.lib')
+    $expPath = [IO.Path]::Combine($LibDir, 'ba_ffi.dll.exp')
+    $defLines = New-Object System.Collections.Generic.List[string]
+    $defLines.Add('LIBRARY ba_ffi.dll')
+    $defLines.Add('EXPORTS')
+    foreach ($sym in $exportNames) {
+        $defLines.Add("    $sym")
+    }
+    [IO.File]::WriteAllLines($defPath, $defLines, [Text.UTF8Encoding]::new($false))
+    try {
+        & lib.exe /nologo /machine:x64 "/def:$defPath" "/out:$dstLib"
+        if ($LASTEXITCODE -ne 0) {
+            throw "lib.exe failed generating $dstLib (exit $LASTEXITCODE)"
+        }
+    } finally {
+        Remove-Item -LiteralPath $defPath, $expPath -Force -ErrorAction SilentlyContinue
+    }
+    return $dstLib
+}
+
+# Build identity is computed before any file is touched, so the git dirty check
+# sees the working tree as the caller left it (never our temporary stamp).
+$buildVersion = if (-not [string]::IsNullOrWhiteSpace($env:BAKU_VERSION)) { $env:BAKU_VERSION.Trim() } else { '' }
+if ([string]::IsNullOrWhiteSpace($buildVersion)) {
+    $buildVersion = Get-PackageVersion
+}
+$buildCommit = 'unknown'
+$buildCommitTime = ''
+try {
+    $gitShort = (& git -C $repoRoot rev-parse --short=7 HEAD 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { $gitShort = '' }
+} catch {
+    $gitShort = ''
+}
+if (-not [string]::IsNullOrWhiteSpace($gitShort)) {
+    try {
+        $gitStatus = (& git -C $repoRoot --no-optional-locks status --porcelain --untracked-files=no 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($gitStatus)) {
+            $buildCommit = "$gitShort-dirty"
+        } else {
+            $buildCommit = $gitShort
+        }
+    } catch {
+        $buildCommit = $gitShort
+    }
+    try {
+        $gitTime = (& git -C $repoRoot show -s --format=%ct HEAD 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0) { $buildCommitTime = $gitTime }
+    } catch {
+        $buildCommitTime = ''
+    }
+}
+$buildDate = [DateTime]::UtcNow.ToString('yyyy-MM-dd')
+$farmCommit = ''
+try {
+    $farmCommit = (& git -C $repoRoot rev-parse HEAD 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { $farmCommit = '' }
+} catch {
+    $farmCommit = ''
+}
+if ([string]::IsNullOrWhiteSpace($farmCommit)) { $farmCommit = 'unknown' }
+
+New-Item -ItemType Directory -Force -Path $binDir, $libDir, $includeDir, $bindingsDir | Out-Null
+
+# Stage bindings/blood next to bin/ and lib/ (no symlinks/reparse points on Windows).
 $sdkSrc = [IO.Path]::Combine($repoRoot, 'bindings', 'blood')
 Get-ChildItem -LiteralPath $sdkSrc -File -Filter '*.blood' | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $bindingsDir -Force
@@ -138,33 +220,28 @@ Get-ChildItem -LiteralPath $sdkSrc -File -Filter '*.blood' | ForEach-Object {
 Copy-Item -LiteralPath ([IO.Path]::Combine($sdkSrc, 'SKILL.md')) -Destination $bindingsDir -Force
 Copy-Item -LiteralPath ([IO.Path]::Combine($sdkSrc, 'references')) -Destination $bindingsDir -Recurse -Force
 Copy-Item -LiteralPath ([IO.Path]::Combine($sdkSrc, 'examples')) -Destination $bindingsDir -Recurse -Force
+$hotloadSrc = [IO.Path]::Combine($sdkSrc, 'hotload')
+if (Test-Path -LiteralPath $hotloadSrc -PathType Container) {
+    Copy-Item -LiteralPath $hotloadSrc -Destination ([IO.Path]::Combine($bindingsDir, 'hotload')) -Recurse -Force
+}
+Copy-Item -LiteralPath ([IO.Path]::Combine($repoRoot, 'blood', 'ba-ffi', 'include', 'baku.h')) -Destination ([IO.Path]::Combine($includeDir, 'baku.h')) -Force
 
-if (-not $SkipBlood) {
-    $bloodBin = $Blood
-    if ([string]::IsNullOrWhiteSpace($bloodBin)) {
-        $bloodBin = if ($env:BLOOD) { $env:BLOOD } else { $env:BA_BLOOD_BIN }
-    }
-    if ([string]::IsNullOrWhiteSpace($bloodBin)) {
-        $localDefault = if ($env:LOCALAPPDATA) {
-            [IO.Path]::Combine($env:LOCALAPPDATA, 'Programs', 'Blood', 'bin', 'blood.exe')
-        } else { '' }
-        if ($localDefault -and (Test-Path -LiteralPath $localDefault -PathType Leaf)) {
-            $bloodBin = $localDefault
-        } else {
-            $cmd = Get-Command 'blood.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (-not $cmd) {
-                Stop-HostBuild 'blood.exe not found (set BLOOD or pass -Blood PATH)'
-            }
-            $bloodBin = $cmd.Source
-        }
-    } else {
-        $bloodBin = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($bloodBin)
-    }
-    if (-not (Test-Path -LiteralPath $bloodBin -PathType Leaf)) {
-        Stop-HostBuild "blood compiler not found: $bloodBin"
-    }
+$dstDll = [IO.Path]::Combine($binDir, 'ba_ffi.dll')
+$dstLib = [IO.Path]::Combine($libDir, 'ba_ffi.dll.lib')
+$baOut = [IO.Path]::Combine($binDir, 'ba.exe')
+$daemonOut = [IO.Path]::Combine($binDir, 'ba-daemon.exe')
 
+if (-not $SkipBlood -or -not $SkipLib) {
+    $pinnedBlood = Get-PinnedBloodVersion
+    $bloodBin = Resolve-Blood $Blood $pinnedBlood
     $bloodMode = if ($Dev) { '--dev' } else { '--release' }
+    $offline = ($env:BLOOD_OFFLINE -eq '1' -or $env:BLOOD_OFFLINE -eq 'true')
+    $frozen = $offline -or ($env:BLOOD_FROZEN -eq '1')
+    $bloodArgs = @('--no-color')
+    if ($frozen) { $bloodArgs += '--frozen' }
+
+    $buildMetaPath = [IO.Path]::Combine($repoRoot, 'blood', 'ba-spec', 'build_meta.blood')
+    $buildMetaBackup = $null
     $savedLib = $env:LIB
     $savedLibraryPath = $env:LIBRARY_PATH
     try {
@@ -174,38 +251,111 @@ if (-not $SkipBlood) {
         Push-Location -LiteralPath $repoRoot
         try {
             $lockPath = [IO.Path]::Combine($repoRoot, 'package.lock')
-            if ((Test-Path -LiteralPath $lockPath -PathType Leaf) -and $env:BLOOD_OFFLINE -ne '1' -and $env:BLOOD_OFFLINE -ne 'true') {
+            if ((Test-Path -LiteralPath $lockPath -PathType Leaf) -and -not $offline) {
                 Write-Output '[build-blood-host] fetching locked Blood packages'
                 & $bloodBin --no-color pkg fetch
                 if ($LASTEXITCODE -ne 0) {
-                    Stop-HostBuild "blood pkg fetch failed (exit $LASTEXITCODE)"
+                    throw "blood pkg fetch failed (exit $LASTEXITCODE)"
                 }
             }
 
-            $baOut = [IO.Path]::Combine($binDir, 'ba.exe')
-            Write-Output "[build-blood-host] building blood/ba -> $baOut"
-            & $bloodBin --no-color build ba_cli.main $bloodMode -o $baOut
-            if ($LASTEXITCODE -ne 0) {
-                Stop-HostBuild "blood build ba_cli.main failed (exit $LASTEXITCODE)"
+            if ($env:BAKU_NO_STAMP -ne '1') {
+                if (-not (Test-Path -LiteralPath $buildMetaPath -PathType Leaf)) {
+                    throw "missing $buildMetaPath"
+                }
+                $metaText = [IO.File]::ReadAllText($buildMetaPath)
+                $metaText = Update-BuildMetaText $metaText 'BUILD_VERSION' $buildVersion
+                $metaText = Update-BuildMetaText $metaText 'BUILD_COMMIT' $buildCommit
+                $metaText = Update-BuildMetaText $metaText 'BUILD_DATE' $buildDate
+                $metaText = Update-BuildMetaText $metaText 'BUILD_COMMIT_TIME' $buildCommitTime
+                $metaText = Update-BuildMetaText $metaText 'FARM_COMMIT' $farmCommit
+                $buildMetaBackup = [IO.Path]::GetTempFileName()
+                Copy-Item -LiteralPath $buildMetaPath -Destination $buildMetaBackup -Force
+                [IO.File]::WriteAllText($buildMetaPath, $metaText, [Text.UTF8Encoding]::new($false))
             }
 
-            $daemonOut = [IO.Path]::Combine($binDir, 'ba-daemon.exe')
-            Write-Output "[build-blood-host] building blood/ba-daemon -> $daemonOut"
-            & $bloodBin --no-color build ba_daemon.main $bloodMode -o $daemonOut
-            if ($LASTEXITCODE -ne 0) {
-                Stop-HostBuild "blood build ba_daemon.main failed (exit $LASTEXITCODE)"
+            if (-not $SkipLib) {
+                Write-Output "[build-blood-host] building blood/ba-ffi -> $dstDll"
+                & $bloodBin @bloodArgs build blood/ba-ffi --emit cdylib $bloodMode -o $dstDll
+                if ($LASTEXITCODE -ne 0) {
+                    throw "blood build blood/ba-ffi failed (exit $LASTEXITCODE)"
+                }
+            }
+            if (-not (Test-Path -LiteralPath $dstDll -PathType Leaf)) {
+                throw "missing built library: $dstDll"
+            }
+            $dstLib = New-FfiImportLibrary $dstDll $libDir
+
+            if (-not $SkipBlood) {
+                $baEntry = if ($CloudMock) { 'ba_cloud_mock.ba_main' } else { 'ba_cli.main' }
+                $daemonEntry = if ($CloudMock) { 'ba_cloud_mock.daemon_main' } else { 'ba_daemon.main' }
+                Write-Output "[build-blood-host] building $baEntry -> $baOut"
+                & $bloodBin @bloodArgs build $baEntry $bloodMode -o $baOut
+                if ($LASTEXITCODE -ne 0) {
+                    throw "blood build $baEntry failed (exit $LASTEXITCODE)"
+                }
+                Write-Output "[build-blood-host] building $daemonEntry -> $daemonOut"
+                & $bloodBin @bloodArgs build $daemonEntry $bloodMode -o $daemonOut
+                if ($LASTEXITCODE -ne 0) {
+                    throw "blood build $daemonEntry failed (exit $LASTEXITCODE)"
+                }
             }
         } finally {
             Pop-Location
         }
     } finally {
+        if ($buildMetaBackup -and (Test-Path -LiteralPath $buildMetaBackup -PathType Leaf)) {
+            Copy-Item -LiteralPath $buildMetaBackup -Destination $buildMetaPath -Force
+            Remove-Item -LiteralPath $buildMetaBackup -Force -ErrorAction SilentlyContinue
+        }
         $env:LIB = $savedLib
         $env:LIBRARY_PATH = $savedLibraryPath
     }
 }
 
+# Fail closed: a stock build must never carry the cloud-mock loopback marker,
+# and a cloud-mock build must actually carry it in ba and ba-daemon.
+$mockMarker = 'BAKU_FARM_MOCK_HTTP'
+if ($CloudMock) {
+    $mockTargets = @()
+    if (-not $SkipBlood) {
+        $mockTargets += $baOut
+        $mockTargets += $daemonOut
+    } else {
+        foreach ($candidate in @($baOut, $daemonOut)) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $mockTargets += $candidate }
+        }
+    }
+    foreach ($target in $mockTargets) {
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+            Stop-HostBuild "missing cloud-mock artifact: $target"
+        }
+        if (-not (Test-FileContainsText $target $mockMarker)) {
+            Stop-HostBuild "cloud-mock artifact is missing $mockMarker : $target"
+        }
+    }
+} else {
+    $stockTargets = @($dstDll)
+    if (-not $SkipBlood) {
+        $stockTargets += $baOut
+        $stockTargets += $daemonOut
+    } else {
+        foreach ($candidate in @($baOut, $daemonOut)) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $stockTargets += $candidate }
+        }
+    }
+    foreach ($target in $stockTargets) {
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+            Stop-HostBuild "missing staged artifact for self-check: $target"
+        }
+        if (Test-FileContainsText $target $mockMarker) {
+            Stop-HostBuild "stock build artifact contains $mockMarker : $target"
+        }
+    }
+}
+
 Write-Output "[build-blood-host] staged in $outDir"
-foreach ($p in @($dstDll, $dstLib, ([IO.Path]::Combine($binDir, 'ba.exe')), ([IO.Path]::Combine($binDir, 'ba-daemon.exe')))) {
+foreach ($p in @($dstDll, $dstLib, $baOut, $daemonOut)) {
     if (Test-Path -LiteralPath $p -PathType Leaf) {
         $item = Get-Item -LiteralPath $p
         Write-Output ("  {0} ({1:N0} bytes)" -f $item.FullName, $item.Length)

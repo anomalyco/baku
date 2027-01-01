@@ -1762,7 +1762,7 @@ priv fn home_parse_ext_ready(body: [u8]) -> (Id16, str) fails { FarmError } {
     (req_id, id)
 }
 
-priv fn home_prepare_offer_exts(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, move plan: HomeSelect, metered: bool, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> (HomeSelect, u8, str) needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Random, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_prepare_offer_exts(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, move plan: HomeSelect, metered: bool, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> (HomeSelect, u8, str) needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Random, FarmTransport } fails { FarmError } {
     let _ = epoch
     let _ = framed
     let _ = owner
@@ -2507,7 +2507,7 @@ priv fn home_send_need_leaves(h: view std.sync.Shared<std.sync.Mutex<BrokerState
     }
 }
 
-priv fn home_accept_result_image(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, run_id: Id16, offer: Id16, attempt: Id16, ordinal: u32, receipt: HomeResultReceipt, recipe: Recipe, framed: bool) -> Vec<u8> needs { FarmTransport, std.sys.Clock, FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_accept_result_image(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, run_id: Id16, offer: Id16, attempt: Id16, ordinal: u32, receipt: HomeResultReceipt, recipe: Recipe, framed: bool) -> Vec<u8> needs { FarmTransport, std.sys.Clock, FarmOs, std.sys.Fs } fails { FarmError } {
     let _ = h
     if home_conn_closed(conn) {
         fail home_ferr(.Closed, "worker connection closed before result upload")
@@ -2632,7 +2632,7 @@ priv fn home_renew_owner_attempt(h: view std.sync.Shared<std.sync.Mutex<BrokerSt
     out
 }
 
-priv fn home_commit_result(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, run_id: Id16, owner: Owner, attempt: Id16, ordinal: u32, frame: i32, image: Vec<u8>, now_ms: u64) -> Hash32 needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_commit_result(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, run_id: Id16, owner: Owner, attempt: Id16, ordinal: u32, frame: i32, image: Vec<u8>, now_ms: u64) -> Hash32 needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     let commit = broker_commit(h, run_id, owner, attempt, ordinal, frame, image.view_of(), now_ms)?
     if commit.stale {
         fail home_ferr(.Conflict, "stale_lease_rejected")
@@ -2643,7 +2643,7 @@ priv fn home_commit_result(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     commit.sha256
 }
 
-priv fn home_commit_flush_result(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, run_id: Id16, owner: Owner, attempt: Id16, ordinal: u32, frame: i32, image: Vec<u8>, outbox_remaining: u32, now_ms: u64) -> BrokerCommit needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_commit_flush_result(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, run_id: Id16, owner: Owner, attempt: Id16, ordinal: u32, frame: i32, image: Vec<u8>, outbox_remaining: u32, now_ms: u64) -> BrokerCommit needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     broker_commit_flush(h, run_id, owner, attempt, ordinal, frame, image.view_of(), outbox_remaining, now_ms)?
 }
 
@@ -2659,7 +2659,7 @@ priv fn home_parse_failed_reason(attempt: Id16, expected: Id16, frame: HomeFrame
     (parsed.1, parsed.2, parsed.3)
 }
 
-priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, plan: HomeSelect, unit: Unit, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, plan: HomeSelect, unit: Unit, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport } fails { FarmError } {
     let idle_deadline = home_now_ms() + PROGRESS_DEADLINE_MS
     let last_rx = home_now_ms()
     let next_renew = home_now_ms() + HEARTBEAT_MS
@@ -2800,7 +2800,7 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
     1u8
 }
 
-priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, move plan: HomeSelect, metered: bool, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, move plan: HomeSelect, metered: bool, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport } fails { FarmError } {
     let expires = home_staging_ms(plan.logical_bytes)
     if metered {
         match broker_swarm_grant_build(h, plan.run, home_now_ms()) {
@@ -3178,7 +3178,7 @@ priv fn home_serve_offer(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, c
 // Direct outbox flush
 // ---------------------------------------------------------------------------
 
-priv fn home_handle_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, f: HomeFlushReceipt, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_handle_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: u64, stream: u64, mut ww: HomeWire, mut rw: HomeWire, epoch: u64, peer: Hash32, owner: Owner, f: HomeFlushReceipt, framed: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.sys.Clock, FarmOs, std.sys.Fs, FarmTransport } fails { FarmError } {
     let recipe_opt: Option<Recipe> = .None
     let unit_frame_opt: Option<i32> = .None
     let discard: Option<Reason> = .None
@@ -3861,7 +3861,7 @@ priv fn home_is_render_alpn(alpn: str) -> bool {
     alpn == ALPN_RENDER_V1 || alpn == ALPN_RENDER_SWARM || alpn == ALPN_RENDER_BSG1
 }
 
-priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, s: HomeServer, conn: u64, mut outcome: HomeConvOutcome, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+priv fn home_conversation_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, s: HomeServer, conn: u64, mut outcome: HomeConvOutcome, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, FarmTransport } fails { FarmError } {
     let info = try { FarmTransport.conn_info(conn) ? } catch {
         TransportError { kind, code, message } => fail tp_err_to_farm(TransportError { kind: kind, code: code, message: message.clone() }),
     }
@@ -4541,7 +4541,7 @@ priv fn home_unclean_disconnect(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
     broker_note_change(h)
 }
 
-pub fn home_conversation(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: HomeServer, conn: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+pub fn home_conversation(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: HomeServer, conn: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, FarmTransport } fails { FarmError } {
     let info0 = home_conn_info(conn)
     let peer_opt: Option<Hash32> = match info0 {
         .Some(info) => .Some(info.remote_id),
@@ -4773,7 +4773,7 @@ priv fn home_mesh_thread(move a: HomeMeshArg) -> () needs { std.sys.Clock, FarmO
     stop_release(move stop)
 }
 
-priv fn home_conv_thread(move a: HomeConvArg) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+priv fn home_conv_thread(move a: HomeConvArg) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, FarmTransport } {
     let HomeConvArg { h, server, conn, stop } = move a
     let _ = try { home_conversation(h, mut server, conn, stop)? } catch {
         FarmError { .. } => {
@@ -4844,7 +4844,7 @@ pub fn home_handle_mesh_upstream(mut s: HomeServer, conn: u64, stop: view std.sy
     }
 }
 
-pub fn home_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: HomeServer, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Net, FarmTransport, ba_bridge.Bridge, std.sys.Threads } fails { FarmError } {
+pub fn home_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: HomeServer, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Net, FarmTransport, std.sys.Threads } fails { FarmError } {
     if s.endpoint == 0u64 {
         let bound = home_listen(mut s, s.bind.port)?
         let _ = bound
@@ -5066,7 +5066,7 @@ priv fn home_wait_peer_close(conn: u64, stop: view std.sync.Shared<std.sync.Atom
     }
 }
 
-priv fn home_cb_thread(move a: HomeCbArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+priv fn home_cb_thread(move a: HomeCbArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport } {
     let HomeCbArg { h, cb, conn, stop } = move a
     defer std.sync.Shared.release_mutex(move h)
     defer stop_release(move stop)
@@ -5086,7 +5086,7 @@ priv fn home_cb_thread(move a: HomeCbArg) -> () needs { FarmOs, std.sys.Fs, std.
     }
 }
 
-priv fn home_watch_thread(move a: HomeWatchArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+priv fn home_watch_thread(move a: HomeWatchArg) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport } {
     let HomeWatchArg { h, hub, conn, stop } = move a
     defer watch_hub_release(move hub)
     defer std.sync.Shared.release_mutex(move h)
@@ -5120,7 +5120,7 @@ priv fn home_watch_thread(move a: HomeWatchArg) -> () needs { FarmOs, std.sys.Fs
     }
 }
 
-pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: HomeServer, stop: view std.sync.Shared<std.sync.Atomic<bool>>, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, watch: WatchHub, cb: CBBroker) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Net, FarmTransport, ba_bridge.Bridge, std.sys.Threads } fails { FarmError } {
+pub fn home_serve_full(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, mut s: HomeServer, stop: view std.sync.Shared<std.sync.Atomic<bool>>, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, watch: WatchHub, cb: CBBroker) -> () needs { std.sys.Clock, FarmOs, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Net, FarmTransport, std.sys.Threads } fails { FarmError } {
     if s.endpoint == 0u64 {
         let bound = home_listen(mut s, s.bind.port)?
         let _ = bound

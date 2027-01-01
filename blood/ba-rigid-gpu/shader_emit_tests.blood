@@ -1,0 +1,56 @@
+namespace ba_rigid_gpu
+
+priv fn gse_write_text(path: str, text: str) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    let ok = try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert ok
+}
+
+priv fn gse_run_shader_sources() needs { std.sys.Env, std.sys.Fs } {
+    let sources: Vec<(str, str, str)> = try {
+        shader_sources()?
+    } catch {
+        Error { .. } => {
+            assert false
+            Vec.new<(str, str, str)>()
+        }
+    }
+    assert sources.len() == 6u64
+    if std.sys.Env.var("BAKU_EMIT_SLANG_DIR") is .Some(dir) {
+        if dir.len() > 0u64 {
+            let made = try {
+                std.sys.Fs.make_dir_all(dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            assert made
+            let flavor = std.path.host_flavor()
+            for entry in sources {
+                let (kernel, slang, _expected) = entry
+                let base = "rigid__${kernel}"
+                gse_write_text(std.path.join_in(flavor, dir, "${base}.slang"), slang)
+                gse_write_text(std.path.join_in(flavor, dir, "${base}.hash"), blake3_hex(std.bytes.of_str(slang).view_of()))
+            }
+            return
+        }
+    }
+    for entry in sources {
+        let (kernel, slang, hash) = entry
+        assert kernel.len() > 0u64
+        assert slang.len() > 0u64
+        assert hash.len() == 64u64
+        assert blake3_hex(std.bytes.of_str(slang).view_of()) == hash
+    }
+}
+
+test "shader_sources freshness and emitter for ba_rigid_gpu" {
+    provide { std.sys.Host } {
+        gse_run_shader_sources()
+    }
+}

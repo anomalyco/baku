@@ -1,6 +1,6 @@
 // The test executable owns indirect Vulkan calls. Applications using the Git package
 // can use this same layer in their root package, with their own namespace.
-namespace ba_gpu
+namespace ba_host
 
 pub layer VulkanHost: graphics.gpu_runtime.VkDispatch needs { graphics.gpu_runtime.VkCalls } {
     // ---- Global and instance entry points -----------------------------------

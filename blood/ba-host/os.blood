@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: MIT
+// Extern service bindings to host_os.c plus clean Blood wrappers for the
+// ba_host OS runtime (global slots, atomics, TLS slots, callback trampolines,
+// UTF-8 paths, env, file locks, process spawning, dlopen, stdout capture).
+namespace ba_host
+
+pub const ATOMIC_ENGINE_READY: u32 = 0u32
+pub const ATOMIC_LAST_WORK_NS: u32 = 1u32
+pub const ATOMIC_JOB_CB: u32 = 2u32
+pub const ATOMIC_RENDER_CB: u32 = 3u32
+pub const ATOMIC_HOOK_CTX: u32 = 4u32
+pub const ATOMIC_ACTIVE_CANCEL_PTR: u32 = 5u32
+pub const ATOMIC_ACTIVE_PROGRESS_CB: u32 = 6u32
+pub const ATOMIC_ACTIVE_PROGRESS_CTX: u32 = 7u32
+pub const ATOMIC_STOP_ALL_SEQ: u32 = 8u32
+pub const ATOMIC_RENDER_CANCEL_SEQ: u32 = 9u32
+
+pub const TLS_CANCEL_PTR: u32 = 0u32
+pub const TLS_PROGRESS_CB: u32 = 1u32
+pub const TLS_PROGRESS_CTX: u32 = 2u32
+pub const TLS_PROGRESS_SEQ: u32 = 3u32
+
+pub shareable extern service HostOs {
+    fn slot_lock_get(idx: u32) -> u64 = "ba_hos_slot_lock_get";
+    fn slot_set_unlock(idx: u32, ptr: u64) -> u64 = "ba_hos_slot_set_unlock";
+    fn slot_get_atomic(idx: u32) -> u64 = "ba_hos_slot_get_atomic";
+    fn slot_set_atomic(idx: u32, ptr: u64) -> u64 = "ba_hos_slot_set_atomic";
+
+    fn read_cancel_u8(ptr: u64) -> u32 = "ba_hos_read_cancel_u8";
+    fn atomic_get(id: u32) -> u64 = "ba_hos_atomic_get";
+    fn atomic_set(id: u32, v: u64) -> u64 = "ba_hos_atomic_set";
+    fn tls_get(id: u32) -> u64 = "ba_hos_tls_get";
+    fn tls_set(id: u32, v: u64) -> u64 = "ba_hos_tls_set";
+
+    fn set_progress_cb(fn_addr: u64) = "ba_hos_set_progress_cb";
+    fn progress_tramp_addr() -> u64 = "ba_hos_progress_tramp_addr";
+    fn set_job_cb(fn_addr: u64) = "ba_hos_set_job_cb";
+    fn job_tramp_addr() -> u64 = "ba_hos_job_tramp_addr";
+    fn set_render_cb(fn_addr: u64) = "ba_hos_set_render_cb";
+    fn render_tramp_addr() -> u64 = "ba_hos_render_tramp_addr";
+    fn cb_in_len() -> u64 = "ba_hos_cb_in_len";
+    fn cb_in_copy(mut dst: [u8]) -> u64 = "ba_hos_cb_in_copy";
+    fn cb_set_out(data: [u8]) -> i32 = "ba_hos_cb_set_out";
+    fn cb_out_len() -> u64 = "ba_hos_cb_out_len";
+    fn cb_out_copy(mut dst: [u8]) -> u64 = "ba_hos_cb_out_copy";
+    fn call_hook(fn_addr: u64, ctx: u64, op: u32, data: [u8]) -> i32 = "ba_hos_call_hook";
+    fn call_progress(fn_addr: u64, ctx: u64, data: [u8]) = "ba_hos_call_progress";
+
+    fn err_len() -> u64 = "ba_hos_err_len";
+    fn err_copy(mut dst: [u8]) -> u64 = "ba_hos_err_copy";
+    fn err_clear() = "ba_hos_err_clear";
+    fn out_len() -> u64 = "ba_hos_out_len";
+    fn out_copy(mut dst: [u8]) -> u64 = "ba_hos_out_copy";
+    fn out_clear() = "ba_hos_out_clear";
+
+    fn current_exe(mut dst: [u8]) -> u64 = "ba_hos_current_exe";
+    fn current_dir(mut dst: [u8]) -> u64 = "ba_hos_current_dir";
+    fn canonicalize(path: [u8], mut dst: [u8]) -> u64 = "ba_hos_canonicalize";
+    fn file_stamp(path: [u8], mut out16: [u8]) -> i32 = "ba_hos_file_stamp";
+    fn is_executable(path: [u8]) -> u32 = "ba_hos_is_executable";
+    fn os_arch(field: u32, mut dst: [u8]) -> u64 = "ba_hos_os_arch";
+    fn monotonic_ns() -> u64 = "ba_hos_monotonic_ns";
+    fn setenv(key: [u8], val: [u8]) -> i32 = "ba_hos_setenv";
+    fn unsetenv(key: [u8]) -> i32 = "ba_hos_unsetenv";
+    fn file_lock_acquire(path: [u8]) -> i64 = "ba_hos_file_lock_acquire";
+    fn file_lock_release(handle: i64) -> i32 = "ba_hos_file_lock_release";
+    fn run_process(argv_bsl: [u8], cwd: [u8], env_bsl: [u8]) -> i32 = "ba_hos_run_process";
+
+    fn dlopen_nodelete(path: [u8]) -> u64 = "ba_hos_dlopen_nodelete";
+    fn dlsym(handle: u64, name: [u8]) -> u64 = "ba_hos_dlsym";
+    fn dlerror() -> i32 = "ba_hos_dlerror";
+    fn stdout_capture_begin() -> i32 = "ba_hos_stdout_capture_begin";
+    fn stdout_capture_end() -> i64 = "ba_hos_stdout_capture_end";
+}
+
+priv fn host_utf8(buf: Vec<u8>) -> Option<str> {
+    match (try std.text.from_utf8(buf)) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn host_arch_field(field: u32) -> str needs { HostOs } {
+    let empty = Vec.new<u8>()
+    let need = HostOs.os_arch(field, mut empty.slice_mut(0u64, 0u64))
+    if need == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled<u8>(need, 0u8)
+    let got = HostOs.os_arch(field, mut buf.slice_mut(0u64, need))
+    if got == 0u64 || got > need {
+        return ""
+    }
+    buf.truncate(got)
+    match host_utf8(buf) {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+pub fn current_exe() -> Option<str> needs { HostOs } {
+    let empty = Vec.new<u8>()
+    let need = HostOs.current_exe(mut empty.slice_mut(0u64, 0u64))
+    if need == 0u64 {
+        return .None
+    }
+    let buf = Vec.filled<u8>(need, 0u8)
+    let got = HostOs.current_exe(mut buf.slice_mut(0u64, need))
+    if got == 0u64 || got > need {
+        return .None
+    }
+    buf.truncate(got)
+    host_utf8(buf)
+}
+
+pub fn current_dir() -> Option<str> needs { HostOs } {
+    let empty = Vec.new<u8>()
+    let need = HostOs.current_dir(mut empty.slice_mut(0u64, 0u64))
+    if need == 0u64 {
+        return .None
+    }
+    let buf = Vec.filled<u8>(need, 0u8)
+    let got = HostOs.current_dir(mut buf.slice_mut(0u64, need))
+    if got == 0u64 || got > need {
+        return .None
+    }
+    buf.truncate(got)
+    host_utf8(buf)
+}
+
+pub fn canonicalize(path: str) -> Option<str> needs { HostOs } {
+    let pb = std.bytes.of_str(path)
+    let empty = Vec.new<u8>()
+    let need = HostOs.canonicalize(pb, mut empty.slice_mut(0u64, 0u64))
+    if need == 0u64 {
+        return .None
+    }
+    let buf = Vec.filled<u8>(need, 0u8)
+    let got = HostOs.canonicalize(pb, mut buf.slice_mut(0u64, need))
+    if got == 0u64 || got > need {
+        return .None
+    }
+    buf.truncate(got)
+    host_utf8(buf)
+}
+
+pub fn file_stamp(path: str) -> Option<(u64, u64)> needs { HostOs } {
+    let out = Vec.filled<u8>(16u64, 0u8)
+    if HostOs.file_stamp(std.bytes.of_str(path), mut out) != 0i32 {
+        return .None
+    }
+    let len = std.bytes.load_u64_le(out, 0u64)
+    let mtime_ns = std.bytes.load_u64_le(out, 8u64)
+    .Some((len, mtime_ns))
+}
+
+pub fn file_stamp_str(path: str) -> str needs { HostOs } {
+    match file_stamp(path) {
+        .Some(st) => {
+            let out = ""
+            std.text.push_u64(mut out, st.0)
+            out.push("|")
+            std.text.push_u64(mut out, st.1)
+            out
+        },
+        .None => "0|0",
+    }
+}
+
+pub fn is_executable(path: str) -> bool needs { HostOs } {
+    HostOs.is_executable(std.bytes.of_str(path)) != 0u32
+}
+
+pub fn os_arch() -> (str, str, str, str) needs { HostOs } {
+    (
+        host_arch_field(0u32),
+        host_arch_field(1u32),
+        host_arch_field(2u32),
+        host_arch_field(3u32),
+    )
+}
+
+pub fn os_name() -> str needs { HostOs } {
+    host_arch_field(0u32)
+}
+
+pub fn arch() -> str needs { HostOs } {
+    host_arch_field(1u32)
+}
+
+pub fn dll_extension() -> str needs { HostOs } {
+    host_arch_field(2u32)
+}
+
+pub fn exe_suffix() -> str needs { HostOs } {
+    host_arch_field(3u32)
+}
+
+pub fn monotonic_ns() -> u64 needs { HostOs } {
+    HostOs.monotonic_ns()
+}
+
+pub fn setenv(key: str, value: str) -> Result<(), str> needs { HostOs } {
+    if HostOs.setenv(std.bytes.of_str(key), std.bytes.of_str(value)) != 0i32 {
+        return .Err(err_str())
+    }
+    .Ok(())
+}
+
+pub fn unsetenv(key: str) -> Result<(), str> needs { HostOs } {
+    if HostOs.unsetenv(std.bytes.of_str(key)) != 0i32 {
+        return .Err(err_str())
+    }
+    .Ok(())
+}
+
+pub fn file_lock_acquire(path: str) -> Result<i64, str> needs { HostOs } {
+    let h = HostOs.file_lock_acquire(std.bytes.of_str(path))
+    if h < 1i64 {
+        return .Err(err_str())
+    }
+    .Ok(h)
+}
+
+pub fn file_lock_release(handle: i64) -> Result<(), str> needs { HostOs } {
+    if HostOs.file_lock_release(handle) != 0i32 {
+        return .Err(err_str())
+    }
+    .Ok(())
+}
+
+pub fn run_process_raw(argv_bsl: [u8], cwd: str, env_bsl: [u8]) -> i32 needs { HostOs } {
+    HostOs.run_process(argv_bsl, std.bytes.of_str(cwd), env_bsl)
+}
+
+pub fn run_process(argv: Vec<str>, cwd: str, env_kv: Vec<str>) -> i32 needs { HostOs } {
+    let ab = ba_host.encode_bsl(argv)
+    let eb = ba_host.encode_bsl(env_kv)
+    HostOs.run_process(ab, std.bytes.of_str(cwd), eb)
+}
+
+pub fn err_bytes() -> Vec<u8> needs { HostOs } {
+    let n = HostOs.err_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = HostOs.err_copy(mut buf)
+    buf
+}
+
+pub fn err_str() -> str needs { HostOs } {
+    std.Vec.into_str_lossy(err_bytes())
+}
+
+pub fn err_clear() needs { HostOs } {
+    HostOs.err_clear()
+}
+
+pub fn out_bytes() -> Vec<u8> needs { HostOs } {
+    let n = HostOs.out_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = HostOs.out_copy(mut buf)
+    buf
+}
+
+pub fn out_str() -> str needs { HostOs } {
+    std.Vec.into_str_lossy(out_bytes())
+}
+
+pub fn out_clear() needs { HostOs } {
+    HostOs.out_clear()
+}
+
+pub fn cb_in_bytes() -> Vec<u8> needs { HostOs } {
+    let n = HostOs.cb_in_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = HostOs.cb_in_copy(mut buf)
+    buf
+}
+
+pub fn cb_out_bytes() -> Vec<u8> needs { HostOs } {
+    let n = HostOs.cb_out_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = HostOs.cb_out_copy(mut buf)
+    buf
+}
+
+pub fn cb_set_out(data: [u8]) -> bool needs { HostOs } {
+    HostOs.cb_set_out(data) == 0i32
+}
+
+pub fn set_progress_cb(fn_addr: u64) needs { HostOs } {
+    HostOs.set_progress_cb(fn_addr)
+}
+
+pub fn progress_tramp_addr() -> u64 needs { HostOs } {
+    HostOs.progress_tramp_addr()
+}
+
+pub fn set_job_cb(fn_addr: u64) needs { HostOs } {
+    HostOs.set_job_cb(fn_addr)
+}
+
+pub fn job_tramp_addr() -> u64 needs { HostOs } {
+    HostOs.job_tramp_addr()
+}
+
+pub fn set_render_cb(fn_addr: u64) needs { HostOs } {
+    HostOs.set_render_cb(fn_addr)
+}
+
+pub fn render_tramp_addr() -> u64 needs { HostOs } {
+    HostOs.render_tramp_addr()
+}
+
+pub fn dlopen_nodelete(path: str) -> Option<u64> needs { HostOs } {
+    let h = HostOs.dlopen_nodelete(std.bytes.of_str(path))
+    if h == 0u64 { .None } else { .Some(h) }
+}
+
+pub fn dlsym(handle: u64, name: str) -> Option<u64> needs { HostOs } {
+    let a = HostOs.dlsym(handle, std.bytes.of_str(name))
+    if a == 0u64 { .None } else { .Some(a) }
+}
+
+pub fn dlerror_str() -> Option<str> needs { HostOs } {
+    if HostOs.dlerror() == 0i32 {
+        .Some(err_str())
+    } else {
+        .None
+    }
+}
+
+pub fn stdout_capture_begin() -> bool needs { HostOs } {
+    HostOs.stdout_capture_begin() == 0i32
+}
+
+pub fn stdout_capture_end() -> Option<Vec<u8>> needs { HostOs } {
+    let n = HostOs.stdout_capture_end()
+    if n < 0i64 {
+        return .None
+    }
+    .Some(out_bytes())
+}
+
+pub fn slot_lock_get(idx: u32) -> u64 needs { HostOs } {
+    HostOs.slot_lock_get(idx)
+}
+
+pub fn slot_set_unlock(idx: u32, ptr: u64) -> u64 needs { HostOs } {
+    HostOs.slot_set_unlock(idx, ptr)
+}
+
+pub fn slot_get_atomic(idx: u32) -> u64 needs { HostOs } {
+    HostOs.slot_get_atomic(idx)
+}
+
+pub fn slot_set_atomic(idx: u32, ptr: u64) -> u64 needs { HostOs } {
+    HostOs.slot_set_atomic(idx, ptr)
+}
+
+pub fn read_cancel_u8(ptr: u64) -> bool needs { HostOs } {
+    HostOs.read_cancel_u8(ptr) != 0u32
+}
+
+pub fn atomic_get(id: u32) -> u64 needs { HostOs } {
+    HostOs.atomic_get(id)
+}
+
+pub fn atomic_set(id: u32, v: u64) -> u64 needs { HostOs } {
+    HostOs.atomic_set(id, v)
+}
+
+pub fn tls_get(id: u32) -> u64 needs { HostOs } {
+    HostOs.tls_get(id)
+}
+
+pub fn tls_set(id: u32, v: u64) -> u64 needs { HostOs } {
+    HostOs.tls_set(id, v)
+}
+
+pub fn call_hook(fn_addr: u64, ctx: u64, op: u32, data: [u8]) -> (i32, Vec<u8>) needs { HostOs } {
+    let rc = HostOs.call_hook(fn_addr, ctx, op, data)
+    let out = cb_out_bytes()
+    (rc, move out)
+}
+
+pub fn call_progress(fn_addr: u64, ctx: u64, data: [u8]) needs { HostOs } {
+    HostOs.call_progress(fn_addr, ctx, data)
+}

@@ -1,7 +1,7 @@
 namespace ba_farm
 
 // Strict PNG and OpenEXR validation, canonical PNG re-encoding, EXR header
-// parsing, pixel comparison metrics and the RT_VERIFY_EXR bridge wrapper.
+// parsing, pixel comparison metrics and the ba_imaging EXR verification wrapper.
 
 pub enum ImgFormat {
     Png,
@@ -501,7 +501,7 @@ pub fn img_png_canonical(bytes: [u8], expected_w: u32, expected_h: u32)
 }
 
 pub fn img_canonical(bytes: [u8], expected_w: u32, expected_h: u32)
-    -> Vec<u8> needs { ba_bridge.Bridge } fails { FarmError }
+    -> Vec<u8> fails { FarmError }
 {
     if img_exr_is_magic(bytes) {
         let v = img_validate_exr(bytes, expected_w, expected_h, false)
@@ -718,7 +718,7 @@ priv fn img_percentile(hist: [u64; 256], max: u32, samples: u64) -> u32 {
 }
 
 pub fn img_compare(reference: [u8], candidate: [u8], expected_w: u32,
-    expected_h: u32) -> ImgMetrics needs { ba_bridge.Bridge } fails { FarmError }
+    expected_h: u32) -> ImgMetrics fails { FarmError }
 {
     let r_exr = img_exr_is_magic(reference)
     let c_exr = img_exr_is_magic(candidate)
@@ -1511,114 +1511,56 @@ priv fn img_exr_check_compressed_chunk(data: [u8], pos: u64, dlen: u64,
 // ---------------------------------- OpenEXR bridge full decode ----------------------------------
 
 pub fn img_exr_full(bytes: [u8], expected_w: u32, expected_h: u32) -> ImgExrInfo
-    needs { ba_bridge.Bridge } fails { FarmError }
+    fails { FarmError }
 {
-    let payload = Vec.with_capacity<u8>(bytes.len() + 16u64)
-    payload.push_byte(1u8)
-    payload.push_byte(1u8)
-    payload.push_u32_le(expected_w)
-    payload.push_u32_le(expected_h)
-    payload.push_u32_le(bytes.len().to_u32())
-    payload.push_bytes(bytes)
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_VERIFY_EXR, payload.view_of())
-    if rc != 0i32 {
-        let err_text = ba_bridge.take_err_str()
-        let detail = if err_text.len() == 0u64 {
-            "OpenEXR verification failed without a diagnostic"
-        } else {
-            err_text
-        }
-        if rc == 1i32 {
+    let hasher = std.hash.Blake3.new()
+    let info = try {
+        ba_imaging.verify_exr(bytes, .Some([expected_w, expected_h]), { chunk => hasher.update(chunk) })?
+    } catch {
+        ba_imaging.Error { message } => {
+            let detail = if message.len() == 0u64 {
+                "OpenEXR verification failed without a diagnostic"
+            } else {
+                message
+            }
             fail farm_err(.Corrupt, detail)
+        },
+    }
+    let digest = hasher.finish()
+    if info.channel_count > std.u32.MAX.to_u64() {
+        fail farm_err(.Protocol, "EXR channel count overflow")
+    }
+    if info.layers.len() > std.u32.MAX.to_u64() {
+        fail farm_err(.Protocol, "EXR layer count overflow")
+    }
+    let layers = Vec.with_capacity<str>(info.layers.len())
+    for name in info.layers {
+        if name.len() > std.u32.MAX.to_u64() {
+            fail farm_err(.Protocol, "EXR layer name too long")
         }
-        fail farm_err(.Protocol, detail)
+        layers.push(name.clone())
     }
-    let out = ba_bridge.take_out_bytes()
-    if out.len() < 4u64 * 4u64 + 3u64 {
-        fail farm_err(.Protocol, "RT_VERIFY_EXR returned a truncated result header")
-    }
-    let display_w = img_out_u32(out.view_of(), 0u64)?
-    let display_h = img_out_u32(out.view_of(), 4u64)?
-    let depth = out[8u64]
-    let alpha = out[9u64] != 0u8
-    let has_named_layers = out[10u64] != 0u8
-    let channel_count = img_out_u32(out.view_of(), 11u64)?
-    let layers_count = img_out_u32(out.view_of(), 15u64)?
-    let off: u64 = 19u64
-    let layer_off = off
-    let layers = Vec.with_capacity<str>(layers_count.to_u64())
-    let li: u64 = 0u64
-    while li < layers_count.to_u64() {
-        if layer_off + 4u64 > out.len() {
-            fail farm_err(.Protocol, "RT_VERIFY_EXR returned a truncated layer list")
-        }
-        let n = img_out_u32(out.view_of(), layer_off)?
-        let start = layer_off + 4u64
-        let end = start + n.to_u64()
-        if end > out.len() {
-            fail farm_err(.Protocol, "RT_VERIFY_EXR returned a truncated layer name")
-        }
-        let name = std.text.from_utf8_lossy(out.view_of()[start..end])
-        layers.push(name)
-        layer_off = end
-        li = li + 1u64
-    }
-    let soff = layer_off
-    if soff + 4u64 * 7u64 + 1u64 + 32u64 > out.len() {
-        fail farm_err(.Protocol, "RT_VERIFY_EXR returned truncated statistics or hash")
-    }
-    let stats_w = img_out_u32(out.view_of(), soff)?
-    let stats_h = img_out_u32(out.view_of(), soff + 4u64)?
-    let mean_luma = img_out_f32(out.view_of(), soff + 8u64)?
-    let min_luma = img_out_f32(out.view_of(), soff + 12u64)?
-    let max_luma = img_out_f32(out.view_of(), soff + 16u64)?
-    let std_luma = img_out_f32(out.view_of(), soff + 20u64)?
-    let clipped_pct = img_out_f32(out.view_of(), soff + 24u64)?
-    let is_blank = out[soff + 28u64] != 0u8
-    let hash_off = soff + 29u64
-    if hash_off + 32u64 != out.len() {
-        fail farm_err(.Protocol, "RT_VERIFY_EXR returned a result with an unexpected length")
-    }
-    let raw_hash: [u8; 32] = [0u8; 32]
-    let hi: u64 = 0u64
-    while hi < 32u64 {
-        raw_hash[hi] = out[hash_off + hi]
-        hi = hi + 1u64
-    }
+    let stats = info.stats
     ImgExrInfo {
-        display_w: display_w,
-        display_h: display_h,
-        depth: depth,
-        alpha: alpha,
-        has_named_layers: has_named_layers,
-        channel_count: channel_count,
+        display_w: info.display_size[0u64],
+        display_h: info.display_size[1u64],
+        depth: info.depth,
+        alpha: info.alpha,
+        has_named_layers: info.has_named_layers,
+        channel_count: info.channel_count.to_u32(),
         layers: layers,
         stats: ImgStats {
-            width: stats_w,
-            height: stats_h,
-            mean_luma: mean_luma,
-            min_luma: min_luma,
-            max_luma: max_luma,
-            std_luma: std_luma,
-            clipped_pct: clipped_pct,
-            is_blank: is_blank,
+            width: stats.width,
+            height: stats.height,
+            mean_luma: stats.mean_luma,
+            min_luma: stats.min_luma,
+            max_luma: stats.max_luma,
+            std_luma: stats.std_luma,
+            clipped_pct: stats.clipped_pct,
+            is_blank: stats.is_blank,
         },
-        pixel_blake3: Hash32 { raw: raw_hash },
+        pixel_blake3: Hash32 { raw: digest },
     }
-}
-
-priv fn img_out_u32(out: [u8], off: u64) -> u32 fails { FarmError } {
-    if off + 4u64 > out.len() {
-        fail farm_err(.Protocol, "RT_VERIFY_EXR returned a truncated result field")
-    }
-    img_read_u32_le(out, off)
-}
-
-priv fn img_out_f32(out: [u8], off: u64) -> f32 fails { FarmError } {
-    if off + 4u64 > out.len() {
-        fail farm_err(.Protocol, "RT_VERIFY_EXR returned a truncated result field")
-    }
-    std.f32.from_bits(img_read_u32_le(out, off))
 }
 
 pub fn img_extract_exr_stats(info: ImgExrInfo) -> ImgStats {
@@ -1635,7 +1577,7 @@ pub fn img_extract_exr_stats(info: ImgExrInfo) -> ImgStats {
 }
 
 pub fn img_validate_exr(bytes: [u8], expected_w: u32, expected_h: u32,
-    multilayer: bool) -> ImgVerdict needs { ba_bridge.Bridge }
+    multilayer: bool) -> ImgVerdict
 {
     let header = img_exr_header_validate(bytes, expected_w, expected_h, multilayer)
     if !header.ok {
@@ -1675,7 +1617,7 @@ pub fn img_validate_exr(bytes: [u8], expected_w: u32, expected_h: u32,
 // ---------------------------------- frame dispatch ----------------------------------
 
 pub fn img_validate_frame(bytes: [u8], format: OutputFormat, expected_w: u32,
-    expected_h: u32) -> ImgVerdict needs { ba_bridge.Bridge }
+    expected_h: u32) -> ImgVerdict
 {
     let fmt = img_format_of_output(format)
     if bytes.len() == 0u64 {

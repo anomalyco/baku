@@ -21,14 +21,101 @@ if ($Version -notmatch '^[0-9A-Za-z][0-9A-Za-z.-]*$') { throw 'Set RELEASE_VERSI
 # vcvars64 sets Platform=x64 when the CLI build runs first (env names ignore case).
 if ($env:PLATFORM -and $env:PLATFORM -notin 'windows-x64', 'x64') { throw 'Expected windows-x64' }
 . "$PSScriptRoot\msvc.ps1"
+if (-not (Get-Command 'clang.exe' -CommandType Application -ErrorAction SilentlyContinue)) {
+    $llvmBin = 'C:\Program Files\LLVM\bin'
+    if (Test-Path -LiteralPath (Join-Path $llvmBin 'clang.exe') -PathType Leaf) {
+        $env:PATH = "$llvmBin;$env:PATH"
+    }
+}
 
 $root = Split-Path -Parent $PSScriptRoot
+
+function Get-PinnedBloodVersion {
+    $toolchain = [IO.Path]::Combine($root, 'tools', 'blood-toolchain.toml')
+    if (Test-Path -LiteralPath $toolchain -PathType Leaf) {
+        foreach ($line in Get-Content -LiteralPath $toolchain) {
+            if ($line -match '^\s*version\s*=\s*"([^"]*)"') { return $Matches[1] }
+        }
+    }
+    return '0.0.30'
+}
+
+function Resolve-Blood([string] $Pinned, [string] $TempDir) {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:BLOOD)) { $candidates.Add($env:BLOOD) }
+    if (-not [string]::IsNullOrWhiteSpace($env:BA_BLOOD_BIN)) { $candidates.Add($env:BA_BLOOD_BIN) }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $candidates.Add([IO.Path]::Combine($env:USERPROFILE, '.local', 'share', "blood-$Pinned", 'blood.exe'))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $candidates.Add([IO.Path]::Combine($env:LOCALAPPDATA, 'Programs', 'Blood', 'bin', 'blood.exe'))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $candidates.Add([IO.Path]::Combine($env:USERPROFILE, '.blood', 'toolchains', "v$Pinned", 'blood.exe'))
+    }
+    $candidates.Add('/opt/blood/blood')
+    $candidates.Add('/opt/blood/blood.exe')
+    if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+        $candidates.Add([IO.Path]::Combine($env:RUNNER_TEMP, 'blood', 'blood.exe'))
+        $candidates.Add([IO.Path]::Combine($env:RUNNER_TEMP, 'blood', 'bin', 'blood.exe'))
+    }
+    foreach ($cand in $candidates) {
+        $candidatePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cand)
+        if (Test-Path -LiteralPath $candidatePath -PathType Leaf) { return $candidatePath }
+    }
+    $cmd = Get-Command 'blood.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    $installDir = [IO.Path]::Combine($TempDir, 'blood-toolchain')
+    $installed = (& ([IO.Path]::Combine($PSScriptRoot, 'ci-install-blood.ps1')) $installDir | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($installed)) {
+        throw "blood.exe not found and ci-install-blood.ps1 failed (exit $LASTEXITCODE)"
+    }
+    return $installed
+}
+
+function New-FfiImportLibrary([string] $DllPath, [string] $LibDir) {
+    $exportsOut = & dumpbin.exe /nologo /exports $DllPath 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "dumpbin /exports failed on $DllPath (exit $LASTEXITCODE)"
+    }
+    $exportNames = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $exportsOut) {
+        $text = [string] $line
+        if ($text -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)(?:\s|$)') {
+            $sym = $Matches[1]
+            if ($sym -ne '[NONAME]') { $exportNames.Add($sym) }
+        }
+    }
+    if ($exportNames.Count -eq 0) {
+        throw "no exported symbols found in $DllPath"
+    }
+    $defPath = [IO.Path]::Combine($LibDir, 'ba_ffi.def')
+    $dstLib = [IO.Path]::Combine($LibDir, 'ba_ffi.dll.lib')
+    $expPath = [IO.Path]::Combine($LibDir, 'ba_ffi.dll.exp')
+    $defLines = New-Object System.Collections.Generic.List[string]
+    $defLines.Add('LIBRARY ba_ffi.dll')
+    $defLines.Add('EXPORTS')
+    foreach ($sym in $exportNames) {
+        $defLines.Add("    $sym")
+    }
+    [IO.File]::WriteAllLines($defPath, $defLines, [Text.UTF8Encoding]::new($false))
+    try {
+        & lib.exe /nologo /machine:x64 "/def:$defPath" "/out:$dstLib"
+        if ($LASTEXITCODE -ne 0) {
+            throw "lib.exe failed generating $dstLib (exit $LASTEXITCODE)"
+        }
+    } finally {
+        Remove-Item -LiteralPath $defPath, $expPath -Force -ErrorAction SilentlyContinue
+    }
+    return $dstLib
+}
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 $name = "baku-lib-$Version-windows-x64"
 $temp = Join-Path ([IO.Path]::GetTempPath()) "baku-lib-$([guid]::NewGuid())"
 $stage = if ($StageOnly -or $Pack) { Join-Path $Out "stage\$name" } else { Join-Path $temp $name }
 $bindings = 'baku.blood', 'package.blood', 'smoke.blood'
-$files = @('bin\ba_ffi.dll', 'lib\ba_ffi.dll.lib', 'lib\pkgconfig\baku.pc', 'include\baku.h', 'LICENSE')
+$files = @('bin\ba_ffi.dll', 'lib\ba_ffi.dll.lib', 'lib\pkgconfig\baku.pc', 'include\baku.h', 'LICENSE',
+    'THIRD_PARTY_NOTICES.md', 'LICENSE-DejaVu.txt')
 $files += $bindings | ForEach-Object { "bindings\blood\$_" }
 # As tools/release-build.ps1: the CPython C API is exported undecorated, boost::python mangled.
 $PyExportPattern = '(?i)^(Py_|_Py[A-Z_]|PyObject|PyInit_|PyType_|PyLong_|PyErr_|PyGIL|BPY_)|@python@|boost.*python'
@@ -140,7 +227,7 @@ function Test-Sdk([string] $Sdk) {
         # A scene round trip, as on Unix: build runners need no GPU. With the worker in the SDK,
         # also a CPU render: nothing names the worker, so the DLL has to find the one beside its
         # directory, and the program checks every pixel it gets back.
-        & cl.exe /nologo /std:c11 "/I$Sdk\include" "$root\crates\ba-ffi\tests\sdk_smoke.c" /Fe:smoke.exe /link "/LIBPATH:$Sdk\lib" $importLib
+        & cl.exe /nologo /std:c11 "/I$Sdk\include" "$root\blood\ba-ffi\tests\sdk_smoke.c" /Fe:smoke.exe /link "/LIBPATH:$Sdk\lib" $importLib
         if ($LASTEXITCODE) { throw 'C11 SDK smoke compile failed' }
         foreach ($variable in 'BA_CORE_CYCLES_WORKER', 'BA_CYCLES_WORKER', 'BA_CCL_WORKER') {
             [Environment]::SetEnvironmentVariable($variable, $null)
@@ -173,22 +260,40 @@ try {
         if (!$cycles -and $env:BAKU_BUNDLE_CYCLES -eq '1') {
             throw 'BAKU_BUNDLE_CYCLES=1 needs lib\cycles\ or cycles\ in BAKU_NATIVE_DIR'
         }
-        $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 's'
-        $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
-        $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
-        $env:CARGO_PROFILE_RELEASE_STRIP = 'symbols'
-        & cargo build --locked --release -p ba-ffi
-        if ($LASTEXITCODE) { throw 'ba-ffi build failed' }
-        $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+        $pinnedBlood = Get-PinnedBloodVersion
+        $bloodBin = Resolve-Blood $pinnedBlood $temp
+        $bloodArgs = @('--no-color')
+        $offline = ($env:BLOOD_OFFLINE -eq '1' -or $env:BLOOD_OFFLINE -eq 'true')
+        if ($offline -or $env:BLOOD_FROZEN -eq '1') { $bloodArgs += '--frozen' }
         if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
         foreach ($dir in 'bin', 'lib\pkgconfig', 'include', 'bindings\blood') {
             New-Item -ItemType Directory -Force -Path "$stage\$dir" | Out-Null
         }
-        Copy-Item "$target\release\ba_ffi.dll" "$stage\bin\"
-        Copy-Item "$target\release\ba_ffi.dll.lib" "$stage\lib\"
-        Copy-Item 'crates\ba-ffi\include\baku.h' "$stage\include\"
+        Push-Location -LiteralPath $root
+        try {
+            $lockPath = [IO.Path]::Combine($root, 'package.lock')
+            if ((Test-Path -LiteralPath $lockPath -PathType Leaf) -and -not $offline) {
+                Write-Output '[release-build-lib] fetching locked Blood packages'
+                & $bloodBin --no-color pkg fetch
+                if ($LASTEXITCODE) { throw "blood pkg fetch failed ($LASTEXITCODE)" }
+            }
+            Write-Output "[release-build-lib] building blood/ba-ffi -> $stage\bin\ba_ffi.dll"
+            & $bloodBin @bloodArgs build blood/ba-ffi --emit cdylib --release -o "$stage\bin\ba_ffi.dll"
+            if ($LASTEXITCODE) { throw "blood build blood/ba-ffi failed ($LASTEXITCODE)" }
+        } finally {
+            Pop-Location
+        }
+        if (-not (Test-Path -LiteralPath "$stage\bin\ba_ffi.dll" -PathType Leaf)) {
+            throw 'blood build produced no bin\ba_ffi.dll'
+        }
+        Get-ChildItem -LiteralPath "$stage\bin" -File | Where-Object { $_.Name -ne 'ba_ffi.dll' } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+        $null = New-FfiImportLibrary "$stage\bin\ba_ffi.dll" "$stage\lib"
+        Copy-Item 'blood\ba-ffi\include\baku.h' "$stage\include\"
         foreach ($file in $bindings) { Copy-Item "bindings\blood\$file" "$stage\bindings\blood\" }
         Copy-Item LICENSE "$stage\"
+        Copy-Item 'THIRD_PARTY_NOTICES.md' "$stage\"
+        Copy-Item 'blood\ba-blend\LICENSE-DejaVu.txt' "$stage\"
         if ($cycles) {
             Copy-Item -LiteralPath $cycles -Destination "$stage\lib\cycles" -Recurse
             if (![string]::IsNullOrWhiteSpace($env:BAKU_BLOOD_CYCLES_WORKER)) {

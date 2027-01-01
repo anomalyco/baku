@@ -1,9 +1,10 @@
 Package {
     name: "ba_anim"
     version: "0.7.5"
-    caps: [.Fs, .Clock]
+    caps: [.Fs, .Env, .Clock]
     test_caps: [.Fs, .Env, .Clock, .Stdio]
     deps: [
+        Dep { name: "ba_blend", caps: [.Fs, .Env] }
         Dep { name: "math", source: .Blood }
         Dep { name: "image", source: .Blood }
     ]

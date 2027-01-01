@@ -1037,7 +1037,7 @@ pub fn admin_service_status(role: Role) -> bool
 }
 
 pub fn admin_service_provision_allowed(env: AdminEnv, role: Role) -> bool
-    needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
     let _ = role
     if admin_env_is_isolated(env) {
         return false
@@ -1046,7 +1046,7 @@ pub fn admin_service_provision_allowed(env: AdminEnv, role: Role) -> bool
 }
 
 pub fn admin_service_maybe_provision(env: AdminEnv, role: Role) -> ()
-    needs { FarmOs, std.sys.Fs, ba_bridge.Bridge , std.sys.Process , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
+    needs { FarmOs, std.sys.Fs , std.sys.Process , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
     let allowed = try { admin_service_provision_allowed(env, role)? } catch { FarmError { .. } => false }
     if !allowed {
         return
@@ -1103,7 +1103,7 @@ priv fn admin_revoke_after_stdout(env: AdminEnv, id: str) -> () needs { FarmOs, 
 }
 
 pub fn admin_revoke(env: AdminEnv, id: Hash32) -> ()
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random , std.sys.Env , ba_supervisor.SupOs }
     fails { FarmError } {
     let roles = admin_existing_roles(env)?
     if roles.len() == 0u64 {
@@ -1447,7 +1447,7 @@ priv fn admin_has_worker_role(env: AdminEnv) -> bool needs { FarmOs } {
     has
 }
 
-priv fn admin_do_join(env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
+priv fn admin_do_join(env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
     let ticket = admin_read_ticket()?
     let (worker_id, _paired) = admin_worker_identity(env)?
     let pairing = try { invite_parse(ticket, worker_id)? } catch { FarmError { kind, message, where_at, fix } => { fail admin_decode_worker_ticket_error(FarmError { kind, message, where_at, fix }, ticket) } }
@@ -1473,7 +1473,7 @@ priv fn admin_do_resume(env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.
     }
 }
 
-priv fn admin_dispatch(args: Vec<str>, env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
+priv fn admin_dispatch(args: Vec<str>, env: AdminEnv) -> () needs { FarmOs, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
     if args.len() == 1u64 && args[0] == "id" {
         let id = admin_id(env)?
         admin_stdout_line(id)?
@@ -1600,7 +1600,7 @@ priv fn admin_parse_u64_arg(raw: str, msg: str) -> u64 fails { FarmError } {
 }
 
 pub fn admin_run(args: Vec<str>, env: AdminEnv) -> i32
-    needs { FarmOs, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs }
+    needs { FarmOs, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random , std.sys.Env , ba_supervisor.SupOs }
     fails { FarmError } {
     admin_dispatch(args, env)?
     0i32

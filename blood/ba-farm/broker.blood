@@ -2372,7 +2372,7 @@ priv fn broker_journal_unlock(h: view std.sync.Shared<std.sync.Mutex<BrokerState
     }
 }
 
-priv fn broker_validate_image_commit(bytes: [u8], w: u32, h: u32) -> () needs { ba_bridge.Bridge } fails { FarmError } {
+priv fn broker_validate_image_commit(bytes: [u8], w: u32, h: u32) -> () needs {} fails { FarmError } {
     if bytes.len() >= 4u64 && bytes[0] == 0x76u8 && bytes[1] == 0x2fu8 && bytes[2] == 0x31u8 && bytes[3] == 0x01u8 {
         try { img_exr_full(bytes, w, h)? } catch {
             FarmError { message, .. } => fail farm_err_at(.Invalid, "invalid frame image: ${message}", "validate EXR frame", "Fix the renderer or output format and retry.")
@@ -2472,7 +2472,7 @@ priv fn broker_commit_result(accepted: bool, stale: bool, duplicate: bool, sha: 
 pub fn broker_commit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   run_id: Id16, owner: Owner, attempt: Id16, ordinal: u32, frame: i32,
   bytes: [u8], now_ms: u64) -> BrokerCommit
-  needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+  needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     if bytes.len() == 0u64 {
         fail farm_err_at(.Invalid, "invalid image length", "commit frame", "Render must produce a non-empty image.")
     }
@@ -2683,7 +2683,7 @@ priv struct BrokerCommitPrep {
 pub fn broker_commit_flush(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   run_id: Id16, owner: Owner, attempt: Id16, ordinal: u32, frame: i32,
   bytes: [u8], outbox_frames: u32, now_ms: u64) -> BrokerCommit
-  needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+  needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     // Update outbox telemetry before classification.
     let _ = h.with_mutex { mut st =>
         match broker_meta_idx(st, owner.peer) {

@@ -1166,10 +1166,22 @@ process_cloth_hair() {
 # --slang-dir was supplied).
 # ---------------------------------------------------------------------------
 if [[ -z "$slang_dir_arg" ]]; then
-  if [[ "$pkg_bake" -eq 1 || "$pkg_remesh" -eq 1 || "$pkg_rigid" -eq 1 ]]; then
+  if [[ "$pkg_bake" -eq 1 ]]; then
     (
       cd "$repo_root"
-      BAKU_EMIT_SLANG_DIR="$slang_dir" "$blood_bin" --no-color $frozen_arg test blood/ba-gpu/gpu_tests.blood -k "shader_sources"
+      BAKU_EMIT_SLANG_DIR="$slang_dir" "$blood_bin" --no-color $frozen_arg test --engine native blood/ba-bake-gpu/shader_emit_tests.blood -k "shader_sources"
+    )
+  fi
+  if [[ "$pkg_remesh" -eq 1 ]]; then
+    (
+      cd "$repo_root"
+      BAKU_EMIT_SLANG_DIR="$slang_dir" "$blood_bin" --no-color $frozen_arg test --engine native blood/ba-remesh-gpu/shader_emit_tests.blood -k "shader_sources"
+    )
+  fi
+  if [[ "$pkg_rigid" -eq 1 ]]; then
+    (
+      cd "$repo_root"
+      BAKU_EMIT_SLANG_DIR="$slang_dir" "$blood_bin" --no-color $frozen_arg test --engine native blood/ba-rigid-gpu/shader_emit_tests.blood -k "shader_sources"
     )
   fi
   if [[ "$pkg_geonodes" -eq 1 ]]; then

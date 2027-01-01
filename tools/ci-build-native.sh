@@ -23,8 +23,7 @@ libs=${BLENDER_LIBDIR:-${BLENDER_DIR:-$root/blender}/lib/$platform}
 stage=$(mktemp -d "$prefix/.native.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
-# The worker builds the same C BLAKE3 sources as the locked Rust dependency.
-(cd "$here/.." && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')")
+# BLAKE3 C sources are vendored under native/ba-cycles-worker/vendor/blake3/.
 "$here/build-cycles-sdk.sh"
 "$here/build-cycles-worker.sh" --full
 cp -R "$BA_CYCLES_WORKER_OUT/package" "$stage/cycles"

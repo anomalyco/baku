@@ -2344,7 +2344,7 @@ priv fn extb_compile_blood_inner(cache_root: str, ext_dir: str) -> str
 }
 
 pub fn extb_compile_blood(cache_root: str, ext_dir: str) -> str
-    needs { FarmOs, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Process, std.sys.Clock }
     fails { FarmError } {
     extb_compile_blood_inner(cache_root, ext_dir)?
 }priv fn extb_tar_parse_octal(block: [u8], off: u64, len: u64) -> Option<u64> {
@@ -3596,11 +3596,8 @@ priv fn extb_push_unique(mut v: Vec<str>, p: str) {
     v.push(p.clone())
 }
 
-priv fn extb_bridge_current_dir() -> str needs { ba_bridge.Bridge } {
-    if ba_bridge.rt_call_empty(ba_bridge.RT_CURRENT_DIR) != 0 {
-        return ""
-    }
-    ba_bridge.take_out_str()
+priv fn extb_current_dir() -> str needs { FarmOs } {
+    try { fos_current_dir()? } catch { FosError { .. } => "" }
 }
 
 priv fn extb_default_ext_config_path() -> str needs { FarmOs } {
@@ -3772,7 +3769,7 @@ pub fn extb_discover_installed(extra_dirs: Vec<str>, project: Option<str>) -> Ve
 }
 
 pub fn extb_caps_host(extra_dirs: Vec<str>, project: Option<str>) -> ExtCaps
-    needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
     let host_target = extb_host_target()
     let installed = extb_discover_installed(extra_dirs, project)?
     let has_blood = extb_locate_blood_binary() is .Some
@@ -4757,7 +4754,7 @@ priv fn extb_plan_one(req: ExtRequirement, target: str, has_blood: bool,
 }
 
 pub fn extb_preflight_targets(required: Vec<ExtRequirement>, sources: Vec<ExtSource>,
-    targets: Vec<ExtCaps>) -> () needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+    targets: Vec<ExtCaps>) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
     if required.len() == 0u64 || targets.len() == 0u64 {
         return
     }
@@ -4765,7 +4762,7 @@ pub fn extb_preflight_targets(required: Vec<ExtRequirement>, sources: Vec<ExtSou
     let allow_network = !extb_env_offline()
     let cfg_path = extb_default_ext_config_path()
     let configured = extb_load_ext_config(cfg_path)
-    let cwd = extb_bridge_current_dir()
+    let cwd = extb_current_dir()
     let local_manifests = extb_discover_manifests(Vec.new<str>(), .Some(cwd))?
     let fetch_cache = extb_default_fetch_cache("")
     let missing = Vec.new<ExtbMissing>()
@@ -4848,7 +4845,7 @@ priv fn extb_merge_extra_sources(extra: Vec<ExtSource>, base: Vec<ExtSource>) ->
 pub fn extb_resolve_for_targets(required: Vec<ExtRequirement>, sources: Vec<ExtSource>,
     targets: Vec<ExtCaps>, opts: ExtbResolveOptions) -> ExtbResolved
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
+        std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     let per_target = Vec.with_capacity<Vec<ExtbBundle>>(targets.len())
     let k: u64 = 0u64
     while k < targets.len() {
@@ -4863,7 +4860,7 @@ pub fn extb_resolve_for_targets(required: Vec<ExtRequirement>, sources: Vec<ExtS
     let cfg_path = if opts.config_path.trim().len() > 0u64 { opts.config_path.trim().clone() } else { extb_default_ext_config_path() }
     let configured_base = extb_load_ext_config(cfg_path)
     let configured = extb_merge_extra_sources(sources, configured_base)
-    let cwd = extb_bridge_current_dir()
+    let cwd = extb_current_dir()
     let local_manifests = extb_discover_manifests(Vec.new<str>(), .Some(cwd))?
     let fetch_cache = extb_default_fetch_cache(opts.cache_root)
     let allow_loopback = extb_env_allow_loopback()
@@ -4945,7 +4942,7 @@ pub fn extb_resolve_for_targets(required: Vec<ExtRequirement>, sources: Vec<ExtS
 pub fn extb_resolve_plan_for_targets(required: Vec<ExtRequirement>, sources: Vec<ExtSource>,
     targets: Vec<ExtCaps>, opts: ExtbResolveOptions) -> ExtbResolved
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
+        std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     extb_resolve_for_targets(required, sources, targets, opts)?
 }priv struct ExtbEnvelopeEntry {
     pub id: str,
@@ -5146,14 +5143,14 @@ priv fn extb_envelope_detect(fd: i32, file_len: u64) -> Option<(u64, Vec<ExtbEnv
 }
 
 pub fn extb_envelope_strip_install(file: str, cache_root: str, host_target: str)
-    -> Vec<str> needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge }
+    -> Vec<str> needs { FarmOs, std.sys.Fs, std.sys.Clock }
     fails { FarmError } {
     let pair = extb_envelope_strip_install_with_bundles(file, cache_root, host_target)?
     pair.0
 }
 
 pub fn extb_envelope_strip_install_with_bundles(file: str, cache_root: str, host_target: str)
-    -> (Vec<str>, Vec<ExtbBundle>) needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge }
+    -> (Vec<str>, Vec<ExtbBundle>) needs { FarmOs, std.sys.Fs, std.sys.Clock }
     fails { FarmError } {
     let fd = FarmOs.open_nofollow(std.bytes.of_str(file), 2u32, 0u32)
     if fd < 0i32 {

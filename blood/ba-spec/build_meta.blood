@@ -1,0 +1,48 @@
+namespace ba_spec
+
+// Build identity for the pure-Blood binaries and libba_ffi consumers.
+// Tracked with clean defaults; tools/build-blood-host.{sh,ps1} stamps these
+// temporarily at build time and restores the file on exit.
+
+pub const BUILD_VERSION: str = "0.7.5"
+pub const BUILD_COMMIT: str = "unknown"
+pub const BUILD_DATE: str = "1970-01-01"
+pub const BUILD_COMMIT_TIME: str = ""
+pub const FARM_COMMIT: str = "unknown"
+
+pub const HOST_ABI_VERSION: u32 = 3u32
+pub const HOST_API_STRUCT_SIZE: u32 = 2776u32
+
+pub fn version_line() -> str {
+    "ba ${BUILD_VERSION} (${BUILD_COMMIT} ${BUILD_DATE})\n"
+}
+
+pub fn build_info_list() -> Vec<str> {
+    let out = Vec.with_capacity<str>(5u64)
+    out.push(BUILD_VERSION.clone())
+    out.push(BUILD_COMMIT.clone())
+    out.push(BUILD_DATE.clone())
+    out.push(BUILD_COMMIT_TIME.clone())
+    out.push(FARM_COMMIT.clone())
+    out
+}
+
+pub fn direct_abi_tag() -> u64 {
+    let h = std.hash.Blake3.new()
+    h.update(b"baku-direct-abi/v1\0")
+    let header = std.bytes.Bytes.with_capacity(8u64)
+    header.push_u32_le(HOST_ABI_VERSION)
+    header.push_u32_le(HOST_API_STRUCT_SIZE)
+    h.update(header.view_of())
+    let version_bytes = std.bytes.of_str(BUILD_VERSION)
+    h.update(version_bytes.view_of())
+    h.update(b"\0")
+    let commit_bytes = std.bytes.of_str(BUILD_COMMIT)
+    h.update(commit_bytes.view_of())
+    h.update(b"\0")
+    let baku = baku_h_bytes()
+    h.update(baku.view_of())
+    let digest = h.finish()
+    let raw = std.bytes.load_u64_le(digest, 0u64)
+    if raw == 0u64 { 1u64 } else { raw }
+}

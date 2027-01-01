@@ -61,6 +61,7 @@ priv struct ProgramRunOutput {
     qa: std.json.Value
     stdout: str
     warnings: Vec<str>
+    state_bytes: Option<Vec<u8>>
 }
 
 pub fn set_direct_host_info(
@@ -756,7 +757,7 @@ priv fn import_input(
 ) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let ext = ba_commands.path.extension_lower(path)
     if ext == "blend" {
-        match ctx.engine.file_open(path) {
+        match ba_commands.core.session.open_engine_file(mut ctx.engine, path.clone()) {
             .Ok(_) => .Ok(()),
             .Err(e) => .Err(ba_commands.jv.err_val("failed to open blend input '$path': ${e.message}")),
         }
@@ -867,10 +868,36 @@ priv fn unwrap_post_render_obj(pr: std.json.Value, key: str) -> std.json.Value {
     sub
 }
 
+priv fn post_render_frame(pr: std.json.Value) -> Option<i32> {
+    match ba_commands.jv.i32_at(pr, "frame") {
+        .Some(f) => return .Some(f),
+        .None => (),
+    }
+    match ba_commands.jv.get(pr, "views") {
+        .Some(v) => match ba_commands.jv.i32_at(v, "frame") {
+            .Some(f) => return .Some(f),
+            .None => (),
+        },
+        .None => (),
+    }
+    match ba_commands.jv.get(pr, "still") {
+        .Some(v) => match ba_commands.jv.i32_at(v, "frame") {
+            .Some(f) => return .Some(f),
+            .None => (),
+        },
+        .None => (),
+    }
+    .None
+}
+
 priv fn run_post_render(
     mut ctx: ba_commands.state.CommandContext,
     pr: std.json.Value,
 ) -> Result<(str, std.json.Value), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    match post_render_frame(pr) {
+        .Some(target_frame) => ba_commands.render.frame.ensure_live_sim_frame(mut ctx, target_frame)?,
+        .None => (),
+    }
     let kind = ba_commands.jv.str_or(pr, "kind", "")
     let has_sequence = ba_commands.jv.has_non_null(pr, "sequence")
     let has_views = ba_commands.jv.has_non_null(pr, "views")
@@ -963,11 +990,37 @@ priv fn run_inner(
     ba_commands.jv.set(mut payload_obj, "args", ba_commands.jv.str_list_v(arg_flat.view_of()))
     ba_commands.jv.set(mut payload_obj, "denoise", ba_commands.jv.bool_v(input.denoise))
     ba_commands.jv.set(mut payload_obj, "include_qa", ba_commands.jv.bool_v(input.include_qa))
-    let has_preloaded = match preloaded {
-        .Some(_p) => true,
-        .None => false,
+    match preloaded {
+        .Some(p) => {
+            ba_commands.jv.set(mut payload_obj, "preloaded", ba_commands.jv.bool_v(true))
+            ba_commands.jv.set(mut payload_obj, "preloaded_is_direct", ba_commands.jv.bool_v(p.is_direct))
+            ba_commands.jv.set(mut payload_obj, "preloaded_entry_fn", ba_commands.jv.u64_v(p.entry_fn))
+            ba_commands.jv.set(mut payload_obj, "preloaded_thread_enter_fn", ba_commands.jv.u64_v(p.thread_enter_fn))
+            ba_commands.jv.set(mut payload_obj, "preloaded_thread_leave_fn", ba_commands.jv.u64_v(p.thread_leave_fn))
+            ba_commands.jv.set(mut payload_obj, "preloaded_cdylib_trap_fn", ba_commands.jv.u64_v(p.cdylib_trap_fn))
+            ba_commands.jv.set(mut payload_obj, "preloaded_last_trap_code_fn", ba_commands.jv.u64_v(p.last_trap_code_fn))
+            ba_commands.jv.set(mut payload_obj, "preloaded_last_trap_msg_fn", ba_commands.jv.u64_v(p.last_trap_msg_fn))
+            ba_commands.jv.set(mut payload_obj, "is_direct", ba_commands.jv.bool_v(p.is_direct))
+            ba_commands.jv.set(mut payload_obj, "entry_fn", ba_commands.jv.u64_v(p.entry_fn))
+            ba_commands.jv.set(mut payload_obj, "thread_enter_fn", ba_commands.jv.u64_v(p.thread_enter_fn))
+            ba_commands.jv.set(mut payload_obj, "thread_leave_fn", ba_commands.jv.u64_v(p.thread_leave_fn))
+            ba_commands.jv.set(mut payload_obj, "cdylib_trap_fn", ba_commands.jv.u64_v(p.cdylib_trap_fn))
+            ba_commands.jv.set(mut payload_obj, "last_trap_code_fn", ba_commands.jv.u64_v(p.last_trap_code_fn))
+            ba_commands.jv.set(mut payload_obj, "last_trap_msg_fn", ba_commands.jv.u64_v(p.last_trap_msg_fn))
+            let pobj = ba_commands.jv.obj()
+            ba_commands.jv.set(mut pobj, "is_direct", ba_commands.jv.bool_v(p.is_direct))
+            ba_commands.jv.set(mut pobj, "entry_fn", ba_commands.jv.u64_v(p.entry_fn))
+            ba_commands.jv.set(mut pobj, "thread_enter_fn", ba_commands.jv.u64_v(p.thread_enter_fn))
+            ba_commands.jv.set(mut pobj, "thread_leave_fn", ba_commands.jv.u64_v(p.thread_leave_fn))
+            ba_commands.jv.set(mut pobj, "cdylib_trap_fn", ba_commands.jv.u64_v(p.cdylib_trap_fn))
+            ba_commands.jv.set(mut pobj, "last_trap_code_fn", ba_commands.jv.u64_v(p.last_trap_code_fn))
+            ba_commands.jv.set(mut pobj, "last_trap_msg_fn", ba_commands.jv.u64_v(p.last_trap_msg_fn))
+            ba_commands.jv.set(mut payload_obj, "preloaded_plugin", pobj)
+        },
+        .None => {
+            ba_commands.jv.set(mut payload_obj, "preloaded", ba_commands.jv.bool_v(false))
+        },
     }
-    ba_commands.jv.set(mut payload_obj, "preloaded", ba_commands.jv.bool_v(has_preloaded))
     let payload_b = std.bytes.Bytes.new()
     payload_b.push_str(ba_commands.jv.encode(payload_obj))
     let payload_bytes = payload_b.view_of().to_vec()
@@ -1134,6 +1187,7 @@ priv fn run_inner(
         qa: qa,
         stdout: exec_stdout,
         warnings: exec_warnings,
+        state_bytes: exec_resp.state_bytes.clone(),
     })
 }
 
@@ -1216,6 +1270,13 @@ priv fn format_output(out: ProgramRunOutput) -> std.json.Value {
     ba_commands.jv.set(mut result, "stdout", ba_commands.jv.str_v(out.stdout))
     let warnings_slice = out.warnings.view_of()
     ba_commands.jv.set(mut result, "warnings", ba_commands.jv.str_list_v(warnings_slice))
+    match out.state_bytes {
+        .Some(sb) => {
+            let encoded = ba_commands.jv.base64_encode(sb.view_of())
+            ba_commands.jv.set(mut result, "state_bytes_b64", ba_commands.jv.str_v(encoded))
+        },
+        .None => (),
+    }
     result
 }
 

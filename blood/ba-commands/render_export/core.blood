@@ -231,7 +231,7 @@ pub fn export_scene(
     frames: [i32],
     asset_root: Option<str>,
     compress: bool,
-) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
     export_scene_with_sim(e, mode, frames, asset_root, .None, compress)
 }
 
@@ -242,7 +242,7 @@ pub fn export_scene_with_sim(
     asset_root: Option<str>,
     sim_bytes_opt: Option<Vec<u8>>,
     compress: bool,
-) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
     let root_opt: Option<str> = match asset_root {
         .Some(root) => {
             if !narrow_root(root) {
@@ -266,7 +266,10 @@ pub fn export_scene_with_sim(
         .Ok(f) => f,
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
-    let exact_bytes: Vec<u8> = e.exact_save()
+    let exact_bytes: Vec<u8> = match exact_export_bytes(e) {
+        .Ok(b) => b,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
     match check_export_size(exact_bytes.len()) {
         .Ok(_) => (),
         .Err(qe) => return .Err(qual_to_export(qe)),
@@ -396,7 +399,7 @@ pub fn preflight_home(
 pub fn seal(
     engine: ba_commands.dom.NativeEngine,
     scratch: str,
-) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
     match seal_detailed(engine, scratch) {
         .Ok(bytes) => .Ok(bytes),
         .Err(err) => .Err(ba_commands.render_export.policy.ExportError.to_str(err)),
@@ -406,7 +409,7 @@ pub fn seal(
 pub fn seal_detailed(
     engine: ba_commands.dom.NativeEngine,
     scratch: str,
-) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
     if !ba_commands.path.is_abs(scratch) {
         return .Err(ba_commands.render_export.policy.ExportError.reason(LOCAL_ONLY))
     }
@@ -418,7 +421,10 @@ pub fn seal_detailed(
         .Ok(f) => f,
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
-    let bytes: Vec<u8> = engine.exact_save()
+    let bytes: Vec<u8> = match exact_export_bytes(engine) {
+        .Ok(b) => b,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
     match check_export_size(bytes.len()) {
         .Ok(_) => (),
         .Err(qe) => return .Err(qual_to_export(qe)),
@@ -680,6 +686,19 @@ priv fn qual_to_export(e: QualError) -> ba_commands.render_export.policy.ExportE
         .Some(d) => base.with_detail(d),
         .None => base,
     }
+}
+
+priv fn exact_export_bytes(e: ba_commands.dom.NativeEngine) -> Result<Vec<u8>, QualError> needs { ba_commands.svc.core.BlendSvc } {
+    if e.has_raw_blend() && e.raw_blend_unmodified() {
+        return .Ok(e.exact_save())
+    }
+    if ba_commands.svc.core.BlendSvc.has_live_sdna() {
+        match ba_commands.svc.core.BlendSvc.encode_engine_blend(e, false) {
+            .Ok(b) => return .Ok(b),
+            .Err(_) => return .Err(QualError.new("exact_save_failed")),
+        }
+    }
+    .Ok(e.exact_save())
 }
 
 priv fn check_export_size(len: u64) -> Result<(), QualError> {

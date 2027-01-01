@@ -2446,10 +2446,10 @@ priv fn rpc_hex_byte(b: u8) -> str {
     std.enc.hex_str(raw.view_of())
 }
 
-pub fn rpc_build_commit() -> str needs { ba_bridge.Bridge } {
-    let items = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+pub fn rpc_build_commit() -> str {
+    let items = ba_spec.build_info_list()
     if items.len() > 1u64 {
-        items[1].clone()
+        items[1u64].clone()
     } else {
         "unknown".clone()
     }
@@ -2465,7 +2465,7 @@ pub fn rpc_cli_static_code(code: str) -> str {
     "INTERNAL_ERROR".clone()
 }
 
-priv fn rpc_attach_daemon_stale(mut value: std.json.Value, daemon: Option<str>, session: str) needs { ba_bridge.Bridge } {
+priv fn rpc_attach_daemon_stale(mut value: std.json.Value, daemon: Option<str>, session: str) {
     let cli = rpc_build_commit()
     let same = match daemon {
         .Some(d) => d == cli,
@@ -2487,7 +2487,7 @@ priv fn rpc_attach_daemon_stale(mut value: std.json.Value, daemon: Option<str>, 
     }
 }
 
-pub fn rpc_print_response_error(resp: ba_protocol.Response, session: str, pretty: bool) needs { std.sys.Stdio, ba_bridge.Bridge } {
+pub fn rpc_print_response_error(resp: ba_protocol.Response, session: str, pretty: bool) needs { std.sys.Stdio } {
     let value = ba_protocol.Response.to_json_value(resp.clone())
     ba_protocol.json_obj_remove(mut value, "build")
     if ba_protocol.json_obj_get(value.clone(), "error") is .Some(err) {
@@ -2706,7 +2706,7 @@ priv fn rpc_preflight_err(e: CliError) -> Vec<u8> {
 }
 
 pub fn cfarm_rpc_preflight_fields(g: CfarmGlobals, pre_pairs: Vec<str>) -> Vec<u8>
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, FarmHost } {
     let tokens = Vec.new<str>()
     let special_keys = Vec.new<str>()
     let special_vals = Vec.new<str>()
@@ -2811,7 +2811,7 @@ pub fn cfarm_rpc_render_with_id(
     tokens: Vec<str>,
     request_id: str,
     eta_warning: str,
-) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, FarmHost } {
     let wants_help = false
     for t in tokens.clone() {
         if t == "--help" || t == "-h" {
@@ -4073,7 +4073,7 @@ priv fn rpc_mint_permit(
     ext_sources: Vec<ExtSource>,
     keep_warm_override: Option<u64>,
 ) -> Result<str, CliError>
-    needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, FarmOs, ba_bridge.Bridge } {
+    needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, FarmOs, FarmHost } {
     if !has_cloud {
         return .Ok("".clone())
     }
@@ -4127,7 +4127,7 @@ priv fn rpc_remote_run_exec(
     meta_opt: Option<CloudSelection>,
 ) -> Result<std.json.Value, CliError>
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-        std.sys.Env, ba_supervisor.SupOs, ba_bridge.Bridge, FarmOs } {
+        std.sys.Env, ba_supervisor.SupOs, FarmHost, FarmOs } {
     match rsess_logical_dispatch(scoped.clone(), "session.info", ba_protocol.json_empty_obj()) {
         .Ok(_) => {}
         .Err(e) => return .Err(e),
@@ -4322,15 +4322,16 @@ priv fn rpc_remote_run_exec(
             let pack_payload = Vec.with_capacity<u8>(16u64 + pack_params.len())
             pack_payload.push_byte(1u8)
             rpc_lp_push(mut pack_payload, pack_params)
-            let rc = ba_bridge.Bridge.eng_runtime(59u32, pack_payload.view_of())
+            let pack_reply = FarmHost.remote_bundle_op(pack_payload.view_of())
+            let rc = pack_reply.0
             if rc != 0i32 {
-                let errmsg = ba_bridge.take_err_str()
+                let errmsg = pack_reply.2
                 if rc < 0i32 {
                     return .Err(cli_err_internal(errmsg))
                 }
                 return .Err(cli_err_validation(errmsg))
             }
-            let pack_out = ba_bridge.take_out_bytes()
+            let pack_out = pack_reply.1
             let pack_text = std.text.from_utf8_lossy(pack_out.view_of())
             let packed_v_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(pack_text)
             let packed_v = match packed_v_res {
@@ -4680,7 +4681,7 @@ priv fn rpc_cleanup_ephemeral(root: str, scoped: CfarmGlobals, session_name: str
 pub fn cfarm_rpc_remote_run_cmd(env: FarmEnv, globals_bsl: [u8], args: Vec<str>, meta_opt: Option<CloudSelection>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
-        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } {
+        ba_supervisor.SupOs, FarmOs, FarmHost, tls.Tls } {
     let g = cfarm_globals_from_bsl(globals_bsl, env.clone())
     let pretty = g.pretty
     let wants_help = false

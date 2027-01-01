@@ -7,11 +7,11 @@ out=${1:?usage: tools/build-edit-codecs.sh output-directory}
 mkdir -p "$out"
 tmp=$(mktemp -d "$out/.media.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-# Keep the private export list in lockstep with the Rust loader.
-sys="$(dirname "${BASH_SOURCE[0]}")/../crates/ba-edit/src/codec/sys.rs"
+# Keep the private export list in lockstep with the edit media loader.
+media="$(dirname "${BASH_SOURCE[0]}")/../blood/ba-edit/edit_media.c"
 symbols=()
 while IFS= read -r symbol; do symbols+=("$symbol"); done < <(
-  sed -n '/^api! {/,/^}/s/^  *\(av[a-z_0-9]*\)(.*/\1/p' "$sys"
+  sed -n '/^static int ed_load_symbols(/,/^}/s/^[[:space:]]*ED_SYM([a-z_0-9]*, "\(av[a-z_0-9]*\)");.*/\1/p' "$media"
 )
 [[ ${#symbols[@]} -gt 0 ]] || { echo "missing codec API" >&2; exit 1; }
 os=$(uname -s)

@@ -1,4 +1,4 @@
-# Run from the VS developer shell after tools/build-cycles-sdk.ps1 and cargo fetch --locked.
+# Run from the VS developer shell after tools/build-cycles-sdk.ps1.
 param(
     [string]$BlenderDir = $env:BLENDER_DIR,
     [string]$BuildDir = $env:BLENDER_BUILD_DIR,

@@ -1785,7 +1785,7 @@ priv fn ipc_preflight_missing_parse(msg: str) -> Vec<(str, str, str)> {
 }
 
 priv fn ipc_handle_preflight(s: view IpcStream, id: u32, body: [u8],
-    names: TrustNames) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+    names: TrustNames) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     let c = BinCur.new()
     let sraw = ipc_cur_arr32(mut c, body, "decode PREFLIGHT_EXT scope")?
     let _session = ipc_cur_str(mut c, body, "decode PREFLIGHT_EXT session")?
@@ -2559,7 +2559,7 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     root: str, s: view IpcStream, id: u32, body: [u8],
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let req_opt: Option<IpcStartReq> = try { Option.Some(ipc_decode_start_req(body)?) } catch {
         FarmError { kind, message, where_at, fix } => {
             ipc_log("start request decode failed: ${message} (${where_at})")
@@ -2740,7 +2740,7 @@ priv fn ipc_handle_bfc1_frame(h: view std.sync.Shared<std.sync.Mutex<BrokerState
     root: str, s: view IpcStream, frame: WireFrame,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let tag = frame.tag
     let id = frame.id
     let body = frame.body
@@ -2812,7 +2812,7 @@ priv fn ipc_read_magic_stop(fd: i32,
 priv fn ipc_session_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     root: str, s: IpcStream, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let magic_opt = ipc_read_magic_stop(s.fd, stop, ipc_INITIAL_MS)?
     let magic = match magic_opt {
         .Some(m) => m,
@@ -2865,7 +2865,7 @@ priv fn ipc_session_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
 
 priv fn ipc_session_thread(move arg: IpcSessionArg) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        FarmTransport, ba_bridge.Bridge } {
+        FarmTransport } {
     let IpcSessionArg { h: hh, root: rt, fd: fd, stop: st, slots: sl } = move arg
     defer std.sync.Shared.release_mutex(move hh)
     defer std.sync.Shared.release_mutex(move sl)
@@ -2879,7 +2879,7 @@ priv fn ipc_session_thread(move arg: IpcSessionArg) -> ()
 pub fn ipc_server_session(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     root: str, listener: IpcListener, stop: view std.sync.Shared<std.sync.Atomic<bool>>)
     -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        std.sys.Threads, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        std.sys.Threads, FarmTransport } fails { FarmError } {
     let slots = std.sync.Shared.new_mutex(IpcSlots { active: 0u32 })
     defer std.sync.Shared.release_mutex(move slots)
     let threads = ThreadBag.new()
@@ -3182,7 +3182,7 @@ priv fn ipc_cloud_forward_start(cache: view std.sync.Shared<std.sync.Mutex<CasSt
     mut w: WorkerState, root: str, s: view IpcStream, id: u32, body: [u8],
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let _ = cache
     let req = ipc_decode_start_req(body)?
     if req.scene_len == 0u64 || req.scene_len > MAX_SCENE_BYTES {
@@ -3377,7 +3377,7 @@ priv fn ipc_cloud_wait_published(s: view IpcStream, id: u32,
 }
 
 priv fn ipc_cloud_handle_preflight(s: view IpcStream, id: u32, body: [u8],
-    w: WorkerState) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+    w: WorkerState) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     let names_opt = ipc_cloud_worker_names(w)
     match names_opt {
         .Some(names) => ipc_handle_preflight(s, id, body, names)?,
@@ -3399,7 +3399,7 @@ priv fn ipc_cloud_handle_bfc1(cache: view std.sync.Shared<std.sync.Mutex<CasStat
     mut w: WorkerState, root: str, s: view IpcStream, frame: WireFrame,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let tag = frame.tag
     let id = frame.id
     let body = frame.body
@@ -3470,7 +3470,7 @@ priv fn ipc_cloud_serve(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
     mut w: WorkerState, root: str, s: IpcStream,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let magic_opt = ipc_read_magic_stop(s.fd, stop, ipc_INITIAL_MS)?
     let magic = match magic_opt {
         .Some(m) => m,
@@ -3523,7 +3523,7 @@ priv fn ipc_cloud_serve(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
 
 priv fn ipc_cloud_thread(move arg: IpcCloudArg) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } {
+        FarmTransport } {
     let IpcCloudArg { cache: ca, w: ww, root: rt, fd: fd, stop: st, slots: sl } = move arg
     defer std.sync.Shared.release_mutex(move ca)
     defer std.sync.Shared.release_mutex(move sl)
@@ -3538,7 +3538,7 @@ pub fn ipc_server_cloud_forward(root: str, listener: IpcListener,
     cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut w: WorkerState,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let slots = std.sync.Shared.new_mutex(IpcSlots { active: 0u32 })
     defer std.sync.Shared.release_mutex(move slots)
     let threads = ThreadBag.new()

@@ -777,11 +777,11 @@ pub fn SessionClient.start_daemon(mut c: SessionClient) -> Result<(), ClientErro
     .Ok(())
 }
 
-pub fn SessionClient.call(mut c: SessionClient, cmd: str, params: std.json.Value) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+pub fn SessionClient.call(mut c: SessionClient, cmd: str, params: std.json.Value) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     c.call_streaming(cmd, params, { ev => mcl_noop_progress(ev) })
 }
 
-pub fn SessionClient.call_streaming(mut c: SessionClient, cmd: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+pub fn SessionClient.call_streaming(mut c: SessionClient, cmd: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let can_wake = c.explicit_socket()
     let _ = can_wake
     let can_wake_now = !c.explicit_socket() && (c.can_wake || c.options.autostart)
@@ -824,7 +824,7 @@ pub fn SessionClient.drop_conn(mut c: SessionClient) needs { ba_supervisor.SupOs
     c.conn = .None
 }
 
-pub fn SessionClient.call_once(mut c: SessionClient, cmd: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+pub fn SessionClient.call_once(mut c: SessionClient, cmd: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     if c.cancelled() {
         c.drop_conn()
         return .Err(ClientError.connection("the caller disconnected; the command was not sent"))
@@ -952,16 +952,16 @@ pub fn SessionClient.close(mut c: SessionClient) needs { ba_supervisor.SupOs, st
     }
 }
 
-pub fn build_commit() -> str needs { ba_bridge.Bridge } {
-    let raw = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+pub fn build_commit() -> str {
+    let raw = ba_spec.build_info_list()
     if raw.len() > 1u64 {
         return raw[1u64].clone()
     }
     "unknown"
 }
 
-pub fn build_version() -> str needs { ba_bridge.Bridge } {
-    let raw = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+pub fn build_version() -> str {
+    let raw = ba_spec.build_info_list()
     if raw.len() > 0u64 {
         return raw[0u64].clone()
     }

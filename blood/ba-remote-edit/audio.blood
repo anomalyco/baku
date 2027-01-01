@@ -162,7 +162,7 @@ pub fn wav_valid(info: WavInfo) -> bool {
         && (info.bits == 8u32 || info.bits == 16u32 || info.bits == 24u32 || info.bits == 32u32)
 }
 
-pub fn stems(dir: str, t: Timeline) -> Vec<EditStem> needs { std.sys.Fs, ba_bridge.Bridge }  fails { RemoteEditError } {
+pub fn stems(dir: str, t: Timeline) -> Vec<EditStem> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia }  fails { RemoteEditError } {
     if t.stems.len() > 65536u64 {
         fail edit_error("too many stems")
     }
@@ -243,11 +243,9 @@ pub fn stems(dir: str, t: Timeline) -> Vec<EditStem> needs { std.sys.Fs, ba_brid
             let start_s = stem.source_in.to_f64() / 48000.0f64
             let dur_s = stem.samples.to_f64() / 48000.0f64
             let params = "{\"ext\":\"${ext}\",\"bins\":${bins},\"start_s\":${start_s},\"dur_s\":${dur_s},\"mode\":\"peaks\"}"
-            let payload = Vec.new<u8>()
-            push_lp_text(mut payload, params)
-            push_lp_bytes(mut payload, bytes.view_of())
+            let params_b = std.bytes.of_str(params)
             let out_opt: Option<Vec<u8>> = try {
-                Option<Vec<u8>>.Some(engine_media(5u8, payload)?)
+                Option<Vec<u8>>.Some(audio_preview_bytes(params_b.view_of(), bytes.view_of())?)
             } catch {
                 _ => Option<Vec<u8>>.None
             }

@@ -944,7 +944,7 @@ pub fn launch_apply_shader_cache(mut env: Vec<str>, device: Device, cache_root: 
     }
 }
 
-priv fn launch_spawn_render_child_for(p: LaunchPool, prepared: SandPrepared) -> FosChild needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+priv fn launch_spawn_render_child_for(p: LaunchPool, prepared: SandPrepared) -> FosChild needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmHost } fails { FarmError } {
     let env = p.host_env.clone()
     let rt = try {
         let info = gpu_probe_info()?
@@ -1024,7 +1024,7 @@ priv fn launch_try_write_frame(fd: i32, body: Vec<u8>) -> bool needs { FarmOs } 
     }
 }
 
-priv fn launch_exchange(child: FosChild, body: Vec<u8>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg_handle: u64, gpu: bool, runtime_root: str, max_reply: u64, mut diag: str, probe: bool, device: Device) -> Vec<u8> needs { FarmOs, std.sys.Clock, ba_bridge.Bridge, std.sys.Fs , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
+priv fn launch_exchange(child: FosChild, body: Vec<u8>, stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg_handle: u64, gpu: bool, runtime_root: str, max_reply: u64, mut diag: str, probe: bool, device: Device) -> Vec<u8> needs { FarmOs, std.sys.Clock, FarmHost, std.sys.Fs , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
     if !launch_try_write_frame(child.in_fd, body) {
         let (code, sig) = launch_reap_failure(child, 100i32)
         let detail = launch_diag_from_exit(code, sig, "")
@@ -1267,7 +1267,7 @@ priv fn launch_retry_tile_cap(has_cap: bool, cap: i32, retry: u64) -> (bool, i32
 // Warm lane start and render paths
 // ---------------------------------------------------------------------------
 
-priv fn launch_start_lane(mut p: LaunchPool, scene: Option<str>, slice: Option<str>, slice_gen: u64) needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+priv fn launch_start_lane(mut p: LaunchPool, scene: Option<str>, slice: Option<str>, slice_gen: u64) needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmHost } fails { FarmError } {
     let job = launch_make_job_dir(p.state.clone(), p.seq, "render")?
     p.seq = p.seq + 1u64
     let input = launch_job_input(job.clone())
@@ -1324,7 +1324,7 @@ priv fn launch_start_lane(mut p: LaunchPool, scene: Option<str>, slice: Option<s
     p.frames = 0u64
 }
 
-priv fn launch_render_linux_warm(mut p: LaunchPool, scene: str, task0: LaunchTask, slice: Option<str>, slice_gen: u64, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
+priv fn launch_render_linux_warm(mut p: LaunchPool, scene: str, task0: LaunchTask, slice: Option<str>, slice_gen: u64, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmHost , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
     let ext_key = launch_ext_key(p.ext_dirs.clone())
     let alive = launch_lane_alive(mut p)
     let same_scene = match p.warm_scene {
@@ -1490,7 +1490,7 @@ priv fn launch_metal_prepare_scene(work: str, scene: str) -> () needs { FarmOs, 
     let _ = linked_ok
 }
 
-priv fn launch_render_metal(mut p: LaunchPool, scene: Option<str>, task0: LaunchTask, slice: Option<str>, slice_gen: u64, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
+priv fn launch_render_metal(mut p: LaunchPool, scene: Option<str>, task0: LaunchTask, slice: Option<str>, slice_gen: u64, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmHost , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
     let ext_key = launch_ext_key(p.ext_dirs.clone())
     let task = task0
     if !task.probe && scene is .None {
@@ -1780,7 +1780,7 @@ priv fn launch_render_metal(mut p: LaunchPool, scene: Option<str>, task0: Launch
     Vec.new<u8>()
 }
 
-priv fn launch_one_shot_after_spawn(mut p: LaunchPool, child: FosChild, job: str, task: LaunchTask, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
+priv fn launch_one_shot_after_spawn(mut p: LaunchPool, child: FosChild, job: str, task: LaunchTask, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmHost , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
     let out = launch_job_output(job.clone())
     let gpu = p.device != .Cpu
     let slot_opt = try { gpu_try_acquire(cfg, gpu, child.pid.to_u32())? } catch {
@@ -1875,7 +1875,7 @@ priv fn launch_one_shot_after_spawn(mut p: LaunchPool, child: FosChild, job: str
     bytes
 }
 
-priv fn launch_render_one_shot(mut p: LaunchPool, scene: Option<str>, task: LaunchTask, slice: Option<str>, slice_gen: u64, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
+priv fn launch_render_one_shot(mut p: LaunchPool, scene: Option<str>, task: LaunchTask, slice: Option<str>, slice_gen: u64, dims: (u32, u32), stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8, cfg: u64) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmHost , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
     let job = launch_make_job_dir(p.state.clone(), p.seq, "render")?
     p.seq = p.seq + 1u64
     let result = try {
@@ -1918,14 +1918,14 @@ priv fn launch_render_one_shot(mut p: LaunchPool, scene: Option<str>, task: Laun
 // Public render pool API
 // ---------------------------------------------------------------------------
 
-pub fn launch_known_release() -> bool needs { ba_bridge.Bridge } {
+pub fn launch_known_release() -> bool needs { FarmHost } {
     let known = try { gpu_cohort(.Cpu, false)?.known_release } catch {
         FarmError { .. } => false
     }
     known
 }
 
-pub fn launch_cohort(device: Device, mixed: bool) -> GpuCohort needs { ba_bridge.Bridge } fails { FarmError } {
+pub fn launch_cohort(device: Device, mixed: bool) -> GpuCohort needs { FarmHost } fails { FarmError } {
     gpu_cohort(device, mixed)?
 }
 
@@ -1994,7 +1994,7 @@ pub fn launch_pool_take_diagnostic(mut p: LaunchPool) -> str needs {} {
     d
 }
 
-pub fn launch_pool_busy(p: LaunchPool) -> bool needs { FarmOs, std.sys.Fs, ba_bridge.Bridge , ba_supervisor.SupOs , std.sys.Stdio , std.sys.Clock } fails { FarmError } {
+pub fn launch_pool_busy(p: LaunchPool) -> bool needs { FarmOs, std.sys.Fs, FarmHost , ba_supervisor.SupOs , std.sys.Stdio , std.sys.Clock } fails { FarmError } {
     let available = sand_available(p.device)?
     if !available {
         return true
@@ -2025,7 +2025,7 @@ pub fn launch_pool_retire(mut p: LaunchPool) -> () needs { FarmOs, std.sys.Fs } 
     p.running = false
 }
 
-pub fn launch_pool_warmup(mut p: LaunchPool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
+pub fn launch_pool_warmup(mut p: LaunchPool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmHost , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
     p.diagnostic = ""
     if p.ready {
         if p.device != .Cpu && p.device != .Metal {
@@ -2068,7 +2068,7 @@ pub fn launch_pool_warmup(mut p: LaunchPool, stop: view std.sync.Shared<std.sync
     p.ready = true
 }
 
-pub fn launch_pool_render(mut p: LaunchPool, scene: str, recipe: Recipe, unit: Unit, slice: Option<str>, slice_gen: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
+pub fn launch_pool_render(mut p: LaunchPool, scene: str, recipe: Recipe, unit: Unit, slice: Option<str>, slice_gen: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmHost , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
     p.diagnostic = ""
     p.running = true
     let result = try {
@@ -2092,7 +2092,7 @@ pub fn launch_pool_render(mut p: LaunchPool, scene: str, recipe: Recipe, unit: U
     result
 }
 
-priv fn launch_pool_render_inner(mut p: LaunchPool, scene: Option<str>, task: LaunchTask, slice: Option<str>, slice_gen: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
+priv fn launch_pool_render_inner(mut p: LaunchPool, scene: Option<str>, task: LaunchTask, slice: Option<str>, slice_gen: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, pump: bool -> u8) -> Vec<u8> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmHost , ba_supervisor.SupOs , std.sys.Stdio } fails { FarmError } {
     p.slice = slice.clone()
     p.slice_gen = slice_gen
     if !task.probe && p.device != task.recipe.device {
@@ -2698,7 +2698,7 @@ priv fn launch_remote_progress_body(stage: u8, elapsed_ms: u64) -> Vec<u8> {
     w.into_vec()
 }
 
-priv fn launch_remote_spawn_lane(exe: str, state_dir: str, device: Device, session: str, key: str, ext_dirs: Vec<str>, workspace: str, project_root: str, runtime_root: str) -> LaunchRemoteLane needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+priv fn launch_remote_spawn_lane(exe: str, state_dir: str, device: Device, session: str, key: str, ext_dirs: Vec<str>, workspace: str, project_root: str, runtime_root: str) -> LaunchRemoteLane needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmHost } fails { FarmError } {
     let vars = launch_env_pairs()?
     let env = launch_host_env_list(vars.clone())
     launch_env_list_set(mut env, launch_ENV_SESSION, session.clone())
@@ -2826,7 +2826,7 @@ pub fn launch_remote_pool_retire(mut pool: LaunchRemotePool) -> () needs { FarmO
     launch_remote_run_cleanup(pool.state.clone())
 }
 
-pub fn launch_pool_remote_run(mut p: LaunchPool, bundle_path: str, ext_dirs: Vec<str>, progress: (u8, u64) -> (), stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> LaunchRemoteResult needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+pub fn launch_pool_remote_run(mut p: LaunchPool, bundle_path: str, ext_dirs: Vec<str>, progress: (u8, u64) -> (), stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> LaunchRemoteResult needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmHost } fails { FarmError } {
     launch_remote_pool_run(mut p.remote, bundle_path, ext_dirs, progress, stop)?
 }
 
@@ -2841,7 +2841,7 @@ priv fn launch_remote_update_lane_ext(mut pool: LaunchRemotePool, key: str, ext_
     }
 }
 
-pub fn launch_remote_pool_run(mut pool: LaunchRemotePool, bundle_path: str, ext_dirs: Vec<str>, progress: (u8, u64) -> (), stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> LaunchRemoteResult needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge } fails { FarmError } {
+pub fn launch_remote_pool_run(mut pool: LaunchRemotePool, bundle_path: str, ext_dirs: Vec<str>, progress: (u8, u64) -> (), stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> LaunchRemoteResult needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmHost } fails { FarmError } {
     let head = try { launch_bundle_head(bundle_path.clone())? } catch {
         FarmError { message, .. } => return LaunchRemoteResult.Failed { err: launch_internal_err("reading BRRB0001 header on worker: ${message}") }
     }
@@ -3154,18 +3154,17 @@ priv fn launch_bridge_put_unit(mut w: BinWriter, u: Unit) {
     w.put_u32_le(u.recipe_index)
 }
 
-priv fn launch_rc_free(handle: u64) needs { ba_bridge.Bridge } {
+priv fn launch_rc_free(handle: u64) needs { FarmHost } {
     let w = BinWriter.with_cap(9u64)
     w.put_u8(launch_RC_FREE)
     w.put_u64_le(handle)
     let payload = w.into_vec()
-    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RENDER_CHILD_OP, payload)
+    let _ = FarmHost.render_child_op(payload.view_of())
 }
 
-priv fn launch_bridge_msg(fallback: str) -> str needs { ba_bridge.Bridge } {
-    let msg = ba_bridge.take_err_str()
-    if msg.len() > 0u64 {
-        return msg
+priv fn launch_bridge_msg(err: str, fallback: str) -> str {
+    if err.len() > 0u64 {
+        return err.clone()
     }
     fallback.clone()
 }
@@ -3179,7 +3178,7 @@ priv fn launch_child_fail_exit(rc: i32, msg: str) -> i32 needs { std.sys.Stdio }
     }
 }
 
-priv fn launch_rc_call(sub: u8, handle: u64, reload: bool, input: str, scratch: str, slice_path: str, slice_gen: u64) -> i32 needs { ba_bridge.Bridge } {
+priv fn launch_rc_call(sub: u8, handle: u64, reload: bool, input: str, scratch: str, slice_path: str, slice_gen: u64) -> (i32, str) needs { FarmHost } {
     let w = BinWriter.with_cap(64u64 + input.len() + scratch.len() + slice_path.len())
     if sub == launch_RC_OPEN_SCENE {
         w.put_u8(sub)
@@ -3194,10 +3193,11 @@ priv fn launch_rc_call(sub: u8, handle: u64, reload: bool, input: str, scratch: 
         w.put_u64_le(handle)
     }
     let payload = w.into_vec()
-    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RENDER_CHILD_OP, payload)
+    let (rc, _out, err) = FarmHost.render_child_op(payload.view_of())
+    (rc, err)
 }
 
-priv fn launch_rc_render_call(handle: u64, task: LaunchTask) -> i32 needs { ba_bridge.Bridge } {
+priv fn launch_rc_render_call(handle: u64, task: LaunchTask) -> (i32, Vec<u8>, str) needs { FarmHost } {
     let w = BinWriter.with_cap(64u64)
     w.put_u8(launch_RC_RENDER_UNIT)
     w.put_u64_le(handle)
@@ -3209,16 +3209,15 @@ priv fn launch_rc_render_call(handle: u64, task: LaunchTask) -> i32 needs { ba_b
     launch_bridge_put_recipe(mut w, task.recipe)
     launch_bridge_put_unit(mut w, task.unit)
     let payload = w.into_vec()
-    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RENDER_CHILD_OP, payload)
+    FarmHost.render_child_op(payload.view_of())
 }
 
-priv fn launch_rc_render_out() -> (u64, u64) needs { ba_bridge.Bridge } fails { FarmError } {
-    let out = ba_bridge.take_out_bytes()
+priv fn launch_rc_render_out(out: [u8]) -> (u64, u64) fails { FarmError } {
     if out.len() != 33u64 {
         fail farm_err(.Protocol, "render child unit operation returned ${out.len()} bytes, expected 33")
     }
-    let started = std.bytes.load_u64_le(out.view_of(), 0u64)
-    let ended = std.bytes.load_u64_le(out.view_of(), 8u64)
+    let started = std.bytes.load_u64_le(out, 0u64)
+    let ended = std.bytes.load_u64_le(out, 8u64)
     if ended < started {
         fail farm_err(.Protocol, "render child unit timestamps are out of order")
     }
@@ -3248,7 +3247,7 @@ priv fn launch_render_child_env_var(vars: Vec<EnvKv>, key: str) -> Option<str> {
     .None
 }
 
-priv fn launch_render_child_serve() -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ba_bridge.Bridge } fails { FarmError } {
+priv fn launch_render_child_serve() -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, FarmHost } fails { FarmError } {
     let reply_fd = FarmOs.detach_stdout()
     if reply_fd < 0i32 {
         fail farm_err(.Io, "render child could not detach stdout for binary replies: ${fos_reason(reply_fd)}")
@@ -3291,12 +3290,11 @@ priv fn launch_render_child_serve() -> i32 needs { FarmOs, std.sys.Fs, std.sys.C
     init_w.put_u8(flags)
     init_w.put_le_str(output.clone())
     let init_payload = init_w.into_vec()
-    let init_rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_RENDER_CHILD_OP, init_payload)
+    let (init_rc, init_out, init_err) = FarmHost.render_child_op(init_payload.view_of())
     if init_rc != 0i32 {
-        let msg = launch_bridge_msg("render child engine initialization failed")
+        let msg = launch_bridge_msg(init_err, "render child engine initialization failed")
         return launch_child_fail_exit(init_rc, msg)
     }
-    let init_out = ba_bridge.take_out_bytes()
     if init_out.len() < 8u64 {
         let _ = launch_child_fail_exit(1i32, "render child engine initialization returned no handle".clone())
         return 1i32
@@ -3308,25 +3306,25 @@ priv fn launch_render_child_serve() -> i32 needs { FarmOs, std.sys.Fs, std.sys.C
     defer launch_rc_free(handle)
 
     if first.probe {
-        let rc = launch_rc_call(launch_RC_OPEN_PROBE, handle, false, "", "", "", 0u64)
-        if rc != 0i32 {
-            let msg = launch_bridge_msg("render child probe scene activation failed")
-            return launch_child_fail_exit(rc, msg)
+        let open_reply = launch_rc_call(launch_RC_OPEN_PROBE, handle, false, "", "", "", 0u64)
+        if open_reply.0 != 0i32 {
+            let msg = launch_bridge_msg(open_reply.1.clone(), "render child probe scene activation failed")
+            return launch_child_fail_exit(open_reply.0, msg)
         }
     } else {
         let slice_path = if first.slice_gen != 0u64 { launch_sim_slice_path(prepared.input.clone()) } else { "".clone() }
-        let rc = launch_rc_call(launch_RC_OPEN_SCENE, handle, first.reload, prepared.input.clone(), prepared.scratch.clone(), slice_path, first.slice_gen)
-        if rc != 0i32 {
-            let msg = launch_bridge_msg("render child scene open failed")
-            return launch_child_fail_exit(rc, msg)
+        let open_reply = launch_rc_call(launch_RC_OPEN_SCENE, handle, first.reload, prepared.input.clone(), prepared.scratch.clone(), slice_path, first.slice_gen)
+        if open_reply.0 != 0i32 {
+            let msg = launch_bridge_msg(open_reply.1.clone(), "render child scene open failed")
+            return launch_child_fail_exit(open_reply.0, msg)
         }
     }
-    let render_rc = launch_rc_render_call(handle, first)
-    if render_rc != 0i32 {
-        let msg = launch_bridge_msg("render child unit render failed")
-        return launch_child_fail_exit(render_rc, msg)
+    let render_reply = launch_rc_render_call(handle, first)
+    if render_reply.0 != 0i32 {
+        let msg = launch_bridge_msg(render_reply.2.clone(), "render child unit render failed")
+        return launch_child_fail_exit(render_reply.0, msg)
     }
-    let first_times = launch_rc_render_out()?
+    let first_times = launch_rc_render_out(render_reply.1.view_of())?
     launch_reply_done(reply_fd, first.unit, first_times.0, first_times.1)?
 
     if !first.retain {
@@ -3353,30 +3351,30 @@ priv fn launch_render_child_serve() -> i32 needs { FarmOs, std.sys.Fs, std.sys.C
             }
             if task.reload || !have_scene {
                 let slice_path = if task.slice_gen != 0u64 { launch_sim_slice_path(prepared.input.clone()) } else { "".clone() }
-                let rc = launch_rc_call(launch_RC_OPEN_SCENE, handle, task.reload, prepared.input.clone(), prepared.scratch.clone(), slice_path, task.slice_gen)
-                if rc != 0i32 {
-                    let msg = launch_bridge_msg("render child scene reopen failed")
-                    return launch_child_fail_exit(rc, msg)
+                let open_reply = launch_rc_call(launch_RC_OPEN_SCENE, handle, task.reload, prepared.input.clone(), prepared.scratch.clone(), slice_path, task.slice_gen)
+                if open_reply.0 != 0i32 {
+                    let msg = launch_bridge_msg(open_reply.1.clone(), "render child scene reopen failed")
+                    return launch_child_fail_exit(open_reply.0, msg)
                 }
                 active_slice_gen = task.slice_gen
                 have_scene = true
             }
             if task.slice_gen != active_slice_gen {
                 let slice_path = if task.slice_gen != 0u64 { launch_sim_slice_path(prepared.input.clone()) } else { "".clone() }
-                let rc = launch_rc_call(launch_RC_OPEN_SCENE, handle, false, prepared.input.clone(), prepared.scratch.clone(), slice_path, task.slice_gen)
-                if rc != 0i32 {
-                    let msg = launch_bridge_msg("render child simulation slice reload failed")
-                    return launch_child_fail_exit(rc, msg)
+                let open_reply = launch_rc_call(launch_RC_OPEN_SCENE, handle, false, prepared.input.clone(), prepared.scratch.clone(), slice_path, task.slice_gen)
+                if open_reply.0 != 0i32 {
+                    let msg = launch_bridge_msg(open_reply.1.clone(), "render child simulation slice reload failed")
+                    return launch_child_fail_exit(open_reply.0, msg)
                 }
                 active_slice_gen = task.slice_gen
             }
             launch_reset_scratch(prepared.scratch.clone())?
-            let rc = launch_rc_render_call(handle, task)
-            if rc != 0i32 {
-                let msg = launch_bridge_msg("render child unit render failed")
-                return launch_child_fail_exit(rc, msg)
+            let render_reply = launch_rc_render_call(handle, task)
+            if render_reply.0 != 0i32 {
+                let msg = launch_bridge_msg(render_reply.2.clone(), "render child unit render failed")
+                return launch_child_fail_exit(render_reply.0, msg)
             }
-            let times = launch_rc_render_out()?
+            let times = launch_rc_render_out(render_reply.1.view_of())?
             launch_reply_done(reply_fd, task.unit, times.0, times.1)?
         }
     }
@@ -3397,27 +3395,27 @@ priv fn launch_render_child_serve() -> i32 needs { FarmOs, std.sys.Fs, std.sys.C
             }
             if task.slice_gen != active_slice_gen {
                 let slice_path = if task.slice_gen != 0u64 { launch_sim_slice_path(prepared.input.clone()) } else { "".clone() }
-                let rc = launch_rc_call(launch_RC_OPEN_SCENE, handle, false, prepared.input.clone(), prepared.scratch.clone(), slice_path, task.slice_gen)
-                if rc != 0i32 {
-                    let msg = launch_bridge_msg("render child simulation slice reload failed")
-                    return launch_child_fail_exit(rc, msg)
+                let open_reply = launch_rc_call(launch_RC_OPEN_SCENE, handle, false, prepared.input.clone(), prepared.scratch.clone(), slice_path, task.slice_gen)
+                if open_reply.0 != 0i32 {
+                    let msg = launch_bridge_msg(open_reply.1.clone(), "render child simulation slice reload failed")
+                    return launch_child_fail_exit(open_reply.0, msg)
                 }
                 active_slice_gen = task.slice_gen
             }
             launch_reset_scratch(prepared.scratch.clone())?
-            let rc = launch_rc_render_call(handle, task)
-            if rc != 0i32 {
-                let msg = launch_bridge_msg("render child unit render failed")
-                return launch_child_fail_exit(rc, msg)
+            let render_reply = launch_rc_render_call(handle, task)
+            if render_reply.0 != 0i32 {
+                let msg = launch_bridge_msg(render_reply.2.clone(), "render child unit render failed")
+                return launch_child_fail_exit(render_reply.0, msg)
             }
-            let times = launch_rc_render_out()?
+            let times = launch_rc_render_out(render_reply.1.view_of())?
             launch_reply_done(reply_fd, task.unit, times.0, times.1)?
         }
     }
     fail farm_err(.Invalid, "retained render children are not supported on this platform")
 }
 
-pub fn launch_serve_render_child() -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ba_bridge.Bridge } {
+pub fn launch_serve_render_child() -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, FarmHost } {
     let code = try {
         launch_render_child_serve()?
     } catch {
@@ -3470,7 +3468,7 @@ priv fn launch_read_brrc_frame() -> Option<Vec<u8>> needs { FarmOs } fails { Far
     .Some(body)
 }
 
-priv fn launch_rr_init(session: str, workspace: str, device: Device, runtime_root: str) -> u64 needs { ba_bridge.Bridge } fails { FarmError } {
+priv fn launch_rr_init(session: str, workspace: str, device: Device, runtime_root: str) -> u64 needs { FarmHost } fails { FarmError } {
     let w = BinWriter.with_cap(64u64 + session.len() + workspace.len() + runtime_root.len())
     w.put_u8(launch_RR_INIT)
     w.put_u8(Device.to_u8(device))
@@ -3478,12 +3476,11 @@ priv fn launch_rr_init(session: str, workspace: str, device: Device, runtime_roo
     w.put_le_str(workspace.clone())
     w.put_le_str(runtime_root.clone())
     let payload = w.into_vec()
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_REMOTE_RUN_OP, payload)
+    let (rc, out, err) = FarmHost.remote_run_op(payload.view_of())
     if rc != 0i32 {
-        let msg = launch_bridge_msg("remote-run engine initialization failed")
+        let msg = launch_bridge_msg(err, "remote-run engine initialization failed")
         fail farm_err(.Unavailable, msg)
     }
-    let out = ba_bridge.take_out_bytes()
     if out.len() < 8u64 {
         fail farm_err(.Protocol, "remote-run engine initialization returned no handle")
     }
@@ -3494,7 +3491,7 @@ priv fn launch_rr_init(session: str, workspace: str, device: Device, runtime_roo
     handle
 }
 
-priv fn launch_rr_exec(handle: u64, bundle_path: str, out_scene_path: str) -> i32 needs { ba_bridge.Bridge } {
+priv fn launch_rr_exec(handle: u64, bundle_path: str, out_scene_path: str) -> (i32, Vec<u8>, str) needs { FarmHost } {
     let w = BinWriter.with_cap(32u64 + bundle_path.len() + out_scene_path.len())
     w.put_u8(launch_RR_EXEC)
     w.put_u64_le(handle)
@@ -3503,18 +3500,18 @@ priv fn launch_rr_exec(handle: u64, bundle_path: str, out_scene_path: str) -> i3
     w.put_u64_le(0u64)
     w.put_u64_le(0u64)
     let payload = w.into_vec()
-    ba_bridge.Bridge.eng_runtime(ba_bridge.RT_REMOTE_RUN_OP, payload)
+    FarmHost.remote_run_op(payload.view_of())
 }
 
-priv fn launch_rr_free(handle: u64) needs { ba_bridge.Bridge } {
+priv fn launch_rr_free(handle: u64) needs { FarmHost } {
     let w = BinWriter.with_cap(9u64)
     w.put_u8(launch_RR_FREE)
     w.put_u64_le(handle)
     let payload = w.into_vec()
-    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_REMOTE_RUN_OP, payload)
+    let _ = FarmHost.remote_run_op(payload.view_of())
 }
 
-priv fn launch_remote_child_serve(env: FarmEnv) -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ba_bridge.Bridge } fails { FarmError } {
+priv fn launch_remote_child_serve(env: FarmEnv) -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, FarmHost } fails { FarmError } {
     let reply_fd = FarmOs.detach_stdout()
     if reply_fd < 0i32 {
         fail farm_err(.Io, "remote-run child could not detach stdout for binary replies: ${fos_reason(reply_fd)}")
@@ -3580,12 +3577,12 @@ priv fn launch_remote_child_serve(env: FarmEnv) -> i32 needs { FarmOs, std.sys.F
         launch_remote_write_frame(reply_fd, launch_remote_progress_body(2u8, elapsed_compile))?
         let elapsed_exec = (std.sys.Clock.now() - start_ns) / 1000000u64
         launch_remote_write_frame(reply_fd, launch_remote_progress_body(3u8, elapsed_exec))?
-        let rc = launch_rr_exec(handle, bundle_path, out_scene_path)
-        if rc != 0i32 {
-            let msg = launch_bridge_msg("remote-run child execution failed")
-            return launch_child_fail_exit(rc, msg)
+        let exec_reply = launch_rr_exec(handle, bundle_path, out_scene_path)
+        if exec_reply.0 != 0i32 {
+            let msg = launch_bridge_msg(exec_reply.2.clone(), "remote-run child execution failed")
+            return launch_child_fail_exit(exec_reply.0, msg)
         }
-        let out = ba_bridge.take_out_bytes()
+        let out = exec_reply.1
         if out.len() < 1u64 {
             fail farm_err(.Protocol, "remote-run child execution returned an empty response")
         }
@@ -3600,7 +3597,7 @@ priv fn launch_remote_child_serve(env: FarmEnv) -> i32 needs { FarmOs, std.sys.F
     0i32
 }
 
-pub fn launch_serve_remote_child(env: FarmEnv) -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ba_bridge.Bridge } {
+pub fn launch_serve_remote_child(env: FarmEnv) -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, FarmHost } {
     let code = try {
         launch_remote_child_serve(env)?
     } catch {

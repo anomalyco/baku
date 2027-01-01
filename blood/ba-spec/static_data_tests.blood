@@ -1,0 +1,58 @@
+namespace ba_spec
+
+// Runtime tests for the generated static data and build identity helpers.
+
+test "static data blobs match repository sources" {
+    provide { std.sys.Host } {
+        assert guide_md() == std.sys.Fs.read_text("blood/ba-spec/guide.md")?
+        assert signing_pub() == std.sys.Fs.read_text(".github/release/signing.pub")?
+        assert hotload_blood() == std.sys.Fs.read_text("bindings/blood/hotload/hotload.blood")?
+        assert hotload_shim_c() == std.sys.Fs.read_text("bindings/blood/hotload/hotload_shim.c")?
+        let baku = std.text.from_utf8(baku_h_bytes())?
+        assert baku == std.sys.Fs.read_text("blood/ba-ffi/include/baku.h")?
+    }
+}
+
+test "static data changelog entries are newest first and match files" {
+    provide { std.sys.Host } {
+        let entries = changelog_entries()
+        assert entries.len() > 0u64
+        assert entries[0u64].0 == BUILD_VERSION
+        let prev = ""
+        for i in 0..entries.len() {
+            let version = entries[i].0
+            assert entries[i].1 == std.sys.Fs.read_text("changelog/${version}.md")?
+            if i > 0u64 {
+                assert std.text.cmp(prev.clone(), version.clone()) == .Greater
+            }
+            prev = version.clone()
+        }
+    }
+}
+
+test "static data sdk blood files match sources" {
+    provide { std.sys.Host } {
+        let files = sdk_blood_files()
+        assert files.len() == 16u64
+        assert files[0u64].0 == "baku.blood"
+        assert files[15u64].0 == "links.blood"
+        for i in 0..files.len() {
+            let name = files[i].0
+            assert files[i].1 == std.sys.Fs.read_text("bindings/blood/${name}")?
+        }
+    }
+}
+
+test "build identity and direct abi tag" {
+    assert HOST_ABI_VERSION == 3u32
+    assert HOST_API_STRUCT_SIZE == 2776u32
+    let info = build_info_list()
+    assert info.len() == 5u64
+    assert info[0u64] == BUILD_VERSION
+    assert info[1u64] == BUILD_COMMIT
+    assert info[2u64] == BUILD_DATE
+    assert info[3u64] == BUILD_COMMIT_TIME
+    assert info[4u64] == FARM_COMMIT
+    assert version_line() == "ba ${BUILD_VERSION} (${BUILD_COMMIT} ${BUILD_DATE})\n"
+    assert direct_abi_tag() != 0u64
+}

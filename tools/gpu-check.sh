@@ -1,79 +1,58 @@
-#!/bin/bash
-# tools/gpu-check.sh [RUNS]: the manual GPU check, the same on Linux and macOS.
-# 1. The workspace's GPU tests, chosen by their ignore reason ("needs GPU", "needs the GPU", ...;
-#    benchmarks and other ignored tests are left out), built and run with --release one at a time.
-# 2. tear's GPU render model: tear/run.sh --gpu --test render_gpu, RUNS runs (5 by default).
-# Every render of the check queues for ba's own GPU slots like any session's (stock Blender's in
-# tear's Stock step too); the check holds no slot of its own. Stock Blender of the lib's version (BA_STOCK_BLENDER, else
-# ~/opt/blender/blender) is the parity reference: without it the parity checks (the test that
-# needs stock Blender, tear's Stock and Dither steps) are left out, and the check says so.
-# Both steps run; the check fails when either does.
-set -eu
+#!/usr/bin/env bash
+# tools/gpu-check.sh: run the pure-Blood GPU package tests, the same on Linux and macOS.
+# Every render of the check queues for ba's own GPU slots like any session's; the check
+# holds no slot of its own. Stock Blender of the lib's version (BA_STOCK_BLENDER, else
+# ~/opt/blender/blender) is the parity reference when present.
+set -euo pipefail
 cd "$(dirname "$0")/.."
-runs=${1:-5}
+
+die() { echo "gpu-check: $*" >&2; exit 1; }
+
+# Blood compiler lookup matching tools/build-blood-host.sh.
+blood_bin="${BLOOD:-${BA_BLOOD_BIN:-}}"
+if [ -z "$blood_bin" ]; then
+  pinned_blood_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' tools/blood-toolchain.toml 2>/dev/null | sed -n '1p')"
+  pinned_blood_ver="${pinned_blood_ver:-0.0.30}"
+  if [ -x "$HOME/.local/share/blood-$pinned_blood_ver/blood" ]; then
+    blood_bin="$HOME/.local/share/blood-$pinned_blood_ver/blood"
+  elif [ -x "$HOME/.blood/toolchains/v$pinned_blood_ver/blood" ]; then
+    blood_bin="$HOME/.blood/toolchains/v$pinned_blood_ver/blood"
+  elif command -v blood >/dev/null 2>&1; then
+    blood_bin="$(command -v blood)"
+  elif [ -x "$HOME/.local/bin/blood" ]; then
+    blood_bin="$HOME/.local/bin/blood"
+  else
+    die "blood compiler not found (set BLOOD / BA_BLOOD_BIN)"
+  fi
+fi
+case "$blood_bin" in
+  */*) ;;
+  *) blood_bin="$(command -v "$blood_bin" 2>/dev/null || true)" ;;
+esac
+[[ -n "$blood_bin" && -x "$blood_bin" ]] || die "blood compiler is not executable: ${blood_bin:-${BLOOD:-blood}}"
 
 stock=${BA_STOCK_BLENDER:-$HOME/opt/blender/blender}
 if [ -x "$stock" ]; then
   export BA_STOCK_BLENDER=$stock
   echo "tools/gpu-check.sh: parity against $("$stock" --factory-startup -b --version 2>/dev/null | head -1)" >&2
 else
-  stock=
-  echo "tools/gpu-check.sh: no stock Blender at ${BA_STOCK_BLENDER:-$HOME/opt/blender/blender}: the parity checks are left out (set BA_STOCK_BLENDER)" >&2
+  echo "tools/gpu-check.sh: no stock Blender at ${BA_STOCK_BLENDER:-$HOME/opt/blender/blender}: parity checks are left out (set BA_STOCK_BLENDER)" >&2
 fi
 
-# The GPU tests: "<file>|<reason>|<fn>" for every #[ignore = "needs [the] GPU..."].
-gpu_tests() {
-  local line file reason want=
-  while IFS= read -r line; do
-    case "$line" in
-      *'#[ignore = "'*)
-        file=${line%%:*}
-        reason=${line#*'#[ignore = "'}
-        reason=${reason%%\"*}
-        want=1
-        ;;
-      *)
-        if [ -n "$want" ] && [[ "$line" =~ fn\ ([a-z0-9_]+)\( ]]; then
-          echo "$file|$reason|${BASH_REMATCH[1]}"
-          want=
-        fi
-        ;;
-    esac
-  done < <(git grep -n -A6 -E '^[[:space:]]*#\[ignore = "needs (the )?GPU' -- 'crates/*.rs')
-}
-
+packages=(
+  blood/ba-bake-gpu
+  blood/ba-remesh-gpu
+  blood/ba-rigid-gpu
+  blood/ba-fluid-gpu
+  blood/ba-snow-gpu
+  blood/ba-cloth-gpu
+  blood/ba-hair-gpu
+  blood/ba-geonodes-gpu
+  blood/ba-eval-gpu
+)
 status=0
-# The CLI tests run the ba built next to ba-daemon.
-cargo build --release -q --workspace
-cargo test --release -q --workspace --no-run
-passed=0 failed=0 left_out=0
-while IFS='|' read -r file reason name; do
-  if [ -z "$stock" ] && [[ "$reason" == *"stock Blender"* ]]; then
-    echo "left out (no stock Blender): $name" >&2
-    left_out=$((left_out + 1))
-    continue
-  fi
-  crate=${file#crates/}; crate=${crate%%/*}
-  case "$file" in
-    */tests/*) select=(--workspace --test "$(basename "$file" .rs)") ;;
-    *) if [ -f "crates/$crate/src/lib.rs" ]; then select=(-p "$crate" --lib); else select=(-p "$crate" --bins); fi ;;
-  esac
-  out=$(cargo test --release -q "${select[@]}" -- --ignored --test-threads=1 "$name" 2>&1) || true
-  ran=$(echo "$out" | sed -n 's/^test result: [a-zA-Z]*\. \([0-9]*\) passed; \([0-9]*\) failed.*/\1 \2/p' | awk '{p+=$1; f+=$2} END {print p+0, f+0}')
-  if [ "$ran" = "1 0" ]; then
-    echo "ok      $name" >&2
-    passed=$((passed + 1))
-  else
-    echo "FAILED  $name ($file; passed and failed: $ran)" >&2
-    echo "$out" | grep -E -A12 "^---- |panicked at" | head -40 >&2
-    failed=$((failed + 1))
-    status=1
-  fi
-done < <(gpu_tests)
-echo "tools/gpu-check.sh: GPU tests: $passed passed, $failed failed, $left_out left out" >&2
-
-weights=()
-[ -n "$stock" ] || weights=(--weight stock=0 --weight dither=0)
-# This check already holds a slot: tear runs without a second wrapper.
-BA_TEAR_GPU_WRAP= tear/run.sh --gpu --test render_gpu --runs "$runs" ${weights[@]+"${weights[@]}"} || status=1
+for package in "${packages[@]}"; do
+  echo "tools/gpu-check.sh: $package" >&2
+  "$blood_bin" test --engine native --release "$package" || status=1
+done
 exit $status

@@ -1700,6 +1700,9 @@ pub service BlendSvc default BlendSvc.Ref {
     fn resolve_library_path(raw: str, base_file: str) -> str;
     fn compress_zstd(bytes: [u8]) -> Vec<u8>;
     fn decompress_zstd(bytes: [u8]) -> Result<Vec<u8>, str>;
+    fn has_live_sdna() -> bool;
+    fn open_engine_blend(bytes: [u8], path: str, gpu: bool) -> Result<ba_commands.dom.NativeEngine, str>;
+    fn encode_engine_blend(e: ba_commands.dom.NativeEngine, compress: bool) -> Result<Vec<u8>, str>;
 }
 
 pub service SceneGraphSvc default SceneGraphSvc.Ref {
@@ -2205,6 +2208,18 @@ pub layer BlendSvc.Ref: BlendSvc needs { std.sys.Fs } {
             _ => return .Err("zstd decompress failed"),
         }
         .Ok(result)
+    }
+
+    fn has_live_sdna() -> bool {
+        false
+    }
+
+    fn open_engine_blend(_bytes: [u8], _path: str, _gpu: bool) -> Result<ba_commands.dom.NativeEngine, str> {
+        .Err("live ba_blend SDNA layer not installed")
+    }
+
+    fn encode_engine_blend(_e: ba_commands.dom.NativeEngine, _compress: bool) -> Result<Vec<u8>, str> {
+        .Err("live ba_blend SDNA layer not installed")
     }
 }
 

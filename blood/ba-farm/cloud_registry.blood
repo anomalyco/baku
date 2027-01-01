@@ -826,12 +826,12 @@ priv fn reg_bridge_trust_base() -> str
     paths[3].clone()
 }
 
-pub fn reg_config_path() -> str needs { ba_bridge.Bridge , std.sys.Env , std.sys.Fs , ba_supervisor.SupOs } fails { FarmError } {
+pub fn reg_config_path() -> str needs { std.sys.Env , std.sys.Fs , ba_supervisor.SupOs } fails { FarmError } {
     let trust = reg_bridge_trust_base()?
     "${reg_trim_slashes(trust)}/farm/providers"
 }
 
-pub fn reg_ext_config_path() -> str needs { FarmOs, ba_bridge.Bridge , std.sys.Env , std.sys.Fs , ba_supervisor.SupOs } fails { FarmError } {
+pub fn reg_ext_config_path() -> str needs { FarmOs , std.sys.Env , std.sys.Fs , ba_supervisor.SupOs } fails { FarmError } {
     let entries = try {
         fos_env_snapshot()?
     } catch {

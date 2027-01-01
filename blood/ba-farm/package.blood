@@ -4,7 +4,7 @@ Package {
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
     deps: [
-        Dep { name: "ba_bridge", allow_ffi: true }
+        Dep { name: "ba_imaging", caps: [.Fs] }
         Dep { name: "ba_protocol", caps: [.Env, .Fs, .Clock] }
         Dep { name: "ba_spec" }
         Dep { name: "ba_ui_rpc" }
@@ -21,16 +21,16 @@ Package {
         Dep { name: "p2p_relay", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "880c67b9aea52466862b127a8a0843bce7bd1628", path: "pkg/p2p_relay" }, caps: [.Fs] }
     ]
     ffi: Ffi {
-        symbols: ["ba_fos_*", "ba_sos_*", "ba_sup_*", "ba_eng_*"]
+        symbols: ["ba_fos_*", "ba_sos_*", "ba_sup_*"]
         common: Link {
             c_sources: ["farm_os.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
         }
         linux: Link {
-            libs: ["ba_ffi", "pthread", "dl", "m"]
+            libs: ["pthread", "dl", "m"]
         }
         macos: Link {
-            libs: ["ba_ffi", "objc", "pthread"]
+            libs: ["objc", "pthread"]
             frameworks: ["Security", "CoreFoundation", "SystemConfiguration", "Foundation"]
             ld_flags: [
                 "-Wl,-rpath,@executable_path/../lib"
@@ -38,7 +38,7 @@ Package {
             ]
         }
         windows: Link {
-            libs: ["ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
+            libs: ["advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
         }
     }
 }

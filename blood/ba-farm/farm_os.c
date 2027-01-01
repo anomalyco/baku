@@ -31,6 +31,16 @@ static int buf_ret(uint64_t *out_len, uint64_t need) {
     return -4;
 }
 
+#ifndef _WIN32
+static int put_mem(uint8_t *out, size_t out_len, uint64_t *need_out, const void *src, size_t n) {
+    if (!need_out) return inv_ret();
+    if (!out || out_len < n) return buf_ret(need_out, (uint64_t)n);
+    if (n > 0) memcpy(out, src, n);
+    *need_out = (uint64_t)n;
+    return 0;
+}
+#endif
+
 static void put_u32le(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v;
     p[1] = (uint8_t)(v >> 8);
@@ -154,6 +164,7 @@ static int copy_name(const uint8_t *p, size_t n, char *dst, size_t cap) {
 #elif defined(__APPLE__)
 #include <sys/mount.h>
 #include <crt_externs.h>
+#include <mach-o/dyld.h>
 #endif
 
 #if defined(__APPLE__)
@@ -268,6 +279,106 @@ int32_t ba_fos_hostname(uint8_t *out, size_t out_len, uint64_t *need_out) {
     if (n > 0) memcpy(out, tmp, n);
     *need_out = (uint64_t)n;
     return 0;
+}
+
+int32_t ba_fos_current_exe(uint8_t *out, size_t out_len, uint64_t *need_out) {
+    if (!need_out) return inv_ret();
+#if defined(__APPLE__)
+    uint32_t size = 0;
+    (void)_NSGetExecutablePath(NULL, &size);
+    if (size == 0) return err_ret(ENOENT);
+    char *buf = malloc((size_t)size + 1u);
+    if (!buf) return err_ret(ENOMEM);
+    for (;;) {
+        uint32_t got = size + 1u;
+        if (_NSGetExecutablePath(buf, &got) == 0) {
+            buf[size] = 0;
+            break;
+        }
+        size = got + 1u;
+        char *next = realloc(buf, (size_t)size + 1u);
+        if (!next) {
+            free(buf);
+            return err_ret(ENOMEM);
+        }
+        buf = next;
+    }
+    char *real = realpath(buf, NULL);
+    int rc = real
+        ? put_mem(out, out_len, need_out, real, strlen(real))
+        : put_mem(out, out_len, need_out, buf, strlen(buf));
+    free(real);
+    free(buf);
+    return rc;
+#else
+    size_t cap = 256u;
+    char *buf = malloc(cap);
+    if (!buf) return err_ret(ENOMEM);
+    for (;;) {
+        ssize_t n = readlink("/proc/self/exe", buf, cap);
+        if (n < 0) {
+            int e = errno;
+            free(buf);
+            return err_ret(e);
+        }
+        if ((size_t)n < cap) {
+            int rc = put_mem(out, out_len, need_out, buf, (size_t)n);
+            free(buf);
+            return rc;
+        }
+        cap *= 2u;
+        char *next = realloc(buf, cap);
+        if (!next) {
+            free(buf);
+            return err_ret(ENOMEM);
+        }
+        buf = next;
+    }
+#endif
+}
+
+int32_t ba_fos_current_dir(uint8_t *out, size_t out_len, uint64_t *need_out) {
+    if (!need_out) return inv_ret();
+    size_t cap = 128u;
+    char *buf = malloc(cap);
+    if (!buf) return err_ret(ENOMEM);
+    for (;;) {
+        if (getcwd(buf, cap) != NULL) {
+            int rc = put_mem(out, out_len, need_out, buf, strlen(buf));
+            free(buf);
+            return rc;
+        }
+        int e = errno;
+        if (e != ERANGE) {
+            free(buf);
+            return err_ret(e);
+        }
+        cap *= 2u;
+        char *next = realloc(buf, cap);
+        if (!next) {
+            free(buf);
+            return err_ret(ENOMEM);
+        }
+        buf = next;
+    }
+}
+
+int32_t ba_fos_canonicalize(const uint8_t *path, size_t n,
+                            uint8_t *out, size_t out_len, uint64_t *need_out) {
+    if (!need_out) return inv_ret();
+    if (!path || n == 0) return inv_ret();
+    if (memchr(path, 0, n) != NULL) return inv_ret();
+    char *p = malloc(n + 1u);
+    if (!p) return err_ret(ENOMEM);
+    memcpy(p, path, n);
+    p[n] = 0;
+    char *res = realpath(p, NULL);
+    int saved = errno;
+    free(p);
+    if (!res) return err_ret(saved);
+    int rc = put_mem(out, out_len, need_out, res, strlen(res));
+    free(res);
+    return rc;
 }
 
 static ssize_t write_nosig(int fd, const void *buf, size_t len) {
@@ -1324,6 +1435,18 @@ static int win_utf8_arg(const char *s, size_t n, wchar_t **out) {
     return 0;
 }
 
+static int win_wput_utf8(const wchar_t *w, size_t wlen,
+                         uint8_t *out, size_t out_len, uint64_t *need_out) {
+    if (!need_out) return inv_ret();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, (int)wlen, NULL, 0, NULL, NULL);
+    if (n < 0) return err_ret(EINVAL);
+    if (!out || out_len < (size_t)n) return buf_ret(need_out, (uint64_t)n);
+    if (n > 0 && WideCharToMultiByte(CP_UTF8, 0, w, (int)wlen, (char *)out, n, NULL, NULL) != n)
+        return err_ret(EINVAL);
+    *need_out = (uint64_t)n;
+    return 0;
+}
+
 static HANDLE win_fd_handle(int32_t fd) {
     if (fd < 0) return INVALID_HANDLE_VALUE;
     return (HANDLE)_get_osfhandle(fd);
@@ -1571,6 +1694,106 @@ int32_t ba_fos_hostname(uint8_t *out, size_t out_len, uint64_t *need_out) {
     if (n > 0) memcpy(out, tmp, (size_t)n);
     *need_out = (uint64_t)n;
     return 0;
+}
+
+int32_t ba_fos_current_exe(uint8_t *out, size_t out_len, uint64_t *need_out) {
+    if (!need_out) return inv_ret();
+    DWORD cap = 260u;
+    wchar_t *buf = malloc((size_t)cap * sizeof(wchar_t));
+    if (!buf) return err_ret(ENOMEM);
+    for (;;) {
+        DWORD n = GetModuleFileNameW(NULL, buf, cap);
+        if (n == 0) {
+            DWORD e = GetLastError();
+            free(buf);
+            return err_ret((int)e);
+        }
+        if (n < cap) {
+            int rc = win_wput_utf8(buf, (size_t)n, out, out_len, need_out);
+            free(buf);
+            return rc;
+        }
+        if (cap > 0x7FFFFFFFu) {
+            free(buf);
+            return err_ret(ENOMEM);
+        }
+        cap *= 2u;
+        wchar_t *next = realloc(buf, (size_t)cap * sizeof(wchar_t));
+        if (!next) {
+            free(buf);
+            return err_ret(ENOMEM);
+        }
+        buf = next;
+    }
+}
+
+int32_t ba_fos_current_dir(uint8_t *out, size_t out_len, uint64_t *need_out) {
+    if (!need_out) return inv_ret();
+    DWORD cap = 260u;
+    wchar_t *buf = malloc((size_t)cap * sizeof(wchar_t));
+    if (!buf) return err_ret(ENOMEM);
+    for (;;) {
+        DWORD n = GetCurrentDirectoryW(cap, buf);
+        if (n == 0) {
+            DWORD e = GetLastError();
+            free(buf);
+            return err_ret((int)e);
+        }
+        if (n < cap) {
+            int rc = win_wput_utf8(buf, (size_t)n, out, out_len, need_out);
+            free(buf);
+            return rc;
+        }
+        if (cap > 0x7FFFFFFEu) {
+            free(buf);
+            return err_ret(ENOMEM);
+        }
+        cap = n + 1u;
+        wchar_t *next = realloc(buf, (size_t)cap * sizeof(wchar_t));
+        if (!next) {
+            free(buf);
+            return err_ret(ENOMEM);
+        }
+        buf = next;
+    }
+}
+
+int32_t ba_fos_canonicalize(const uint8_t *path, size_t n,
+                            uint8_t *out, size_t out_len, uint64_t *need_out) {
+    if (!need_out) return inv_ret();
+    wchar_t *w = NULL;
+    int prc = win_path(path, n, &w);
+    if (prc != 0) return prc;
+    HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) return err_ret((int)GetLastError());
+    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (need == 0) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        return err_ret((int)e);
+    }
+    wchar_t *wres = malloc(((size_t)need + 1u) * sizeof(wchar_t));
+    if (!wres) {
+        CloseHandle(h);
+        return err_ret(ENOMEM);
+    }
+    DWORD got = GetFinalPathNameByHandleW(h, wres, need + 1u, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    DWORD got_err = got == 0 ? GetLastError() : 0;
+    CloseHandle(h);
+    if (got == 0) {
+        free(wres);
+        return err_ret((int)got_err);
+    }
+    if (got > need) {
+        free(wres);
+        return err_ret(EINVAL);
+    }
+    int rc = win_wput_utf8(wres, (size_t)got, out, out_len, need_out);
+    free(wres);
+    return rc;
 }
 
 int32_t ba_fos_fd_read(int32_t fd, uint8_t *buf, size_t len, int32_t timeout_ms, uint64_t *out_n) {

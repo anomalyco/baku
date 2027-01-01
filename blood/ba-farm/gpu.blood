@@ -34,23 +34,22 @@ priv const gpu_GP_COHORT: u8 = 2u8
 priv const gpu_GP_INFO: u8 = 3u8
 priv const gpu_GP_MIXED_GPU_ABI: u8 = 4u8
 
-priv fn gpu_bridge_err(what: str, rc: i32) -> FarmError needs { ba_bridge.Bridge } {
-    let msg = ba_bridge.take_err_str()
-    let detail = if msg.len() > 0u64 {
-        msg
+priv fn gpu_bridge_err(what: str, rc: i32, err: str) -> FarmError {
+    let detail = if err.len() > 0u64 {
+        err
     } else {
         "${what} failed with status ${rc}"
     }
     farm_err_at(.Unavailable, detail, what, "check the engine host bridge, GPU driver and farm configuration, then retry")
 }
 
-priv fn gpu_rt_call(op: u32, payload: [u8], what: str) -> Vec<u8>
-    needs { ba_bridge.Bridge } fails { FarmError } {
-    let rc = ba_bridge.Bridge.eng_runtime(op, payload)
+priv fn gpu_rt_call(payload: [u8], what: str) -> Vec<u8>
+    needs { FarmHost } fails { FarmError } {
+    let (rc, out, err) = FarmHost.gpu_probe(payload)
     if rc != 0i32 {
-        fail gpu_bridge_err(what, rc)
+        fail gpu_bridge_err(what, rc, err)
     }
-    ba_bridge.take_out_bytes()
+    out
 }
 
 priv fn gpu_perr(msg: str) -> FarmError {
@@ -78,9 +77,9 @@ priv fn gpu_payload_cfg_bool(sub: u8, cfg: u64, gpu: bool) -> Vec<u8> {
     BinWriter.into_vec(move w)
 }
 
-pub fn gpu_probe_devices() -> Vec<Device> needs { ba_bridge.Bridge } fails { FarmError } {
+pub fn gpu_probe_devices() -> Vec<Device> needs { FarmHost } fails { FarmError } {
     let payload = gpu_payload_sub(gpu_GP_DEVICES)
-    let out = gpu_rt_call(ba_bridge.RT_GPU_PROBE, payload, "probe farm GPU devices")?
+    let out = gpu_rt_call(payload.view_of(), "probe farm GPU devices")?
     if out.len() < 1u64 {
         fail gpu_perr("GPU device probe reply is empty")
     }
@@ -160,9 +159,9 @@ priv fn gpu_parse_probe_info(out: [u8]) -> GpuProbeInfo fails { CodecError } {
     }
 }
 
-pub fn gpu_probe_info() -> GpuProbeInfo needs { ba_bridge.Bridge } fails { FarmError } {
+pub fn gpu_probe_info() -> GpuProbeInfo needs { FarmHost } fails { FarmError } {
     let payload = gpu_payload_sub(gpu_GP_INFO)
-    let out = gpu_rt_call(ba_bridge.RT_GPU_PROBE, payload, "probe Cycles and GPU runtime info")?
+    let out = gpu_rt_call(payload.view_of(), "probe Cycles and GPU runtime info")?
     let info = try {
         gpu_parse_probe_info(out)?
     } catch {
@@ -172,13 +171,13 @@ pub fn gpu_probe_info() -> GpuProbeInfo needs { ba_bridge.Bridge } fails { FarmE
 }
 
 pub fn gpu_cohort(device: Device, mixed: bool) -> GpuCohort
-    needs { ba_bridge.Bridge } fails { FarmError } {
+    needs { FarmHost } fails { FarmError } {
     let w = BinWriter.with_cap(3u64)
     w.put_u8(gpu_GP_COHORT)
     w.put_u8(device.to_u8())
     w.put_u8(if mixed { 1u8 } else { 0u8 })
     let payload = BinWriter.into_vec(move w)
-    let out = gpu_rt_call(ba_bridge.RT_GPU_PROBE, payload, "compute farm GPU cohort")?
+    let out = gpu_rt_call(payload.view_of(), "compute farm GPU cohort")?
     if out.len() != 66u64 {
         fail gpu_perr("GPU cohort reply is ${out.len()} bytes; expected 66")
     }
@@ -204,9 +203,9 @@ pub fn gpu_cohort(device: Device, mixed: bool) -> GpuCohort
     }
 }
 
-pub fn gpu_mixed_gpu_abi() -> Hash32 needs { ba_bridge.Bridge } fails { FarmError } {
+pub fn gpu_mixed_gpu_abi() -> Hash32 needs { FarmHost } fails { FarmError } {
     let payload = gpu_payload_sub(gpu_GP_MIXED_GPU_ABI)
-    let out = gpu_rt_call(ba_bridge.RT_GPU_PROBE, payload, "compute mixed GPU ABI")?
+    let out = gpu_rt_call(payload.view_of(), "compute mixed GPU ABI")?
     if out.len() != 32u64 {
         fail gpu_perr("mixed GPU ABI reply is ${out.len()} bytes; expected 32")
     }
@@ -702,7 +701,7 @@ pub fn gpu_policy_load(path: str) -> Option<GpuPolicy>
 
 pub fn gpu_candidates(device_pin: Option<str>, config_device: str, gpu_off: bool,
     gpu_slots: u32, cpu_override: bool) -> Vec<Device>
-    needs { ba_bridge.Bridge } fails { FarmError } {
+    needs { FarmHost } fails { FarmError } {
     let policy_present = cpu_override || (device_pin is .Some)
     let requested = if cpu_override {
         "CPU".clone()

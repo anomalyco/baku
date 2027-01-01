@@ -117,7 +117,7 @@ pub struct Reply {
     pub build: Option<str>
 }
 
-pub fn Reply.local(session: str, value: std.json.Value) -> Reply needs { ba_bridge.Bridge } {
+pub fn Reply.local(session: str, value: std.json.Value) -> Reply {
     Reply { value: value.clone(), session: session.clone(), build: .Some(build_commit()) }
 }
 
@@ -188,7 +188,7 @@ pub fn mss_error_from_json(v: std.json.Value) -> Option<ClientError> {
 }
 
 /// CLI bridge. A named CLI invocation shares operation keys and pending state with MCP.
-pub fn logical_call(options: SessionClientOptions, command: str, args_in: std.json.Value, key: Option<str>) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+pub fn logical_call(options: SessionClientOptions, command: str, args_in: std.json.Value, key: Option<str>) -> Result<std.json.Value, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let registry = ba_spec.SpecRegistry.load_all()
     let spec_opt = ba_spec.SpecRegistry.get(registry, command.clone())
     if spec_opt is .None {
@@ -217,7 +217,7 @@ priv fn mss_invalid(msg: str) -> ClientError {
     ClientError.new("VALIDATION_ERROR", msg)
 }
 
-pub fn mss_call(base: SessionClientOptions, spec: ba_spec.CommandSpec, args_in: std.json.Value, meta: std.json.Value, cancel: Cancellation, progress: std.json.Value -> ()) -> Result<Reply, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+pub fn mss_call(base: SessionClientOptions, spec: ba_spec.CommandSpec, args_in: std.json.Value, meta: std.json.Value, cancel: Cancellation, progress: std.json.Value -> ()) -> Result<Reply, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let command = spec.name.clone()
     let creator = policy(command.clone()) == .CreateOrReplace
     let fixed = is_fixed_socket(base.clone())
@@ -434,7 +434,7 @@ priv fn mss_finalize(move p: Option<ba_supervisor.Pending>, move result: Result<
     }
 }
 
-priv fn mss_call_locked(root: str, session: str, base: SessionClientOptions, spec: ba_spec.CommandSpec, command: str, args: std.json.Value, canonical: std.json.Value, lazy: bool, anonymous: bool, named_start: bool, fixed: bool, strict: bool, creator: bool, move pending: Option<ba_supervisor.Pending>, cancel: Cancellation, progress: std.json.Value -> ()) -> Result<Reply, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+priv fn mss_call_locked(root: str, session: str, base: SessionClientOptions, spec: ba_spec.CommandSpec, command: str, args: std.json.Value, canonical: std.json.Value, lazy: bool, anonymous: bool, named_start: bool, fixed: bool, strict: bool, creator: bool, move pending: Option<ba_supervisor.Pending>, cancel: Cancellation, progress: std.json.Value -> ()) -> Result<Reply, ClientError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let _ = spec
     if cancel.cancelled() {
         if lazy {
@@ -470,7 +470,7 @@ priv fn mss_call_locked(root: str, session: str, base: SessionClientOptions, spe
     mss_finalize(move pending2, move result)
 }
 
-priv fn mss_route(root: str, options: SessionClientOptions, session: str, command: str, args: std.json.Value, canonical: std.json.Value, anonymous: bool, named_start: bool, fixed: bool, creator: bool, strict: bool, move pending: Option<ba_supervisor.Pending>, cancel: Cancellation, progress: std.json.Value -> ()) -> (Result<Reply, ClientError>, Option<ba_supervisor.Pending>) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+priv fn mss_route(root: str, options: SessionClientOptions, session: str, command: str, args: std.json.Value, canonical: std.json.Value, anonymous: bool, named_start: bool, fixed: bool, creator: bool, strict: bool, move pending: Option<ba_supervisor.Pending>, cancel: Cancellation, progress: std.json.Value -> ()) -> (Result<Reply, ClientError>, Option<ba_supervisor.Pending>) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let _ = strict
     let allow_wake = options.autostart && !fixed
     let restricted = creator && !options.autostart
@@ -586,7 +586,7 @@ priv fn mss_route(root: str, options: SessionClientOptions, session: str, comman
     (reply_res, pending_back)
 }
 
-priv fn mss_route_exec(mut client: SessionClient, root: str, session: str, command: str, args: std.json.Value, canonical: std.json.Value, restricted: bool, fixed: bool, pending_reset: Option<std.json.Value>, move pending: Option<ba_supervisor.Pending>, cancel: Cancellation, progress: std.json.Value -> ()) -> (Result<std.json.Value, ClientError>, Option<ba_supervisor.Pending>) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+priv fn mss_route_exec(mut client: SessionClient, root: str, session: str, command: str, args: std.json.Value, canonical: std.json.Value, restricted: bool, fixed: bool, pending_reset: Option<std.json.Value>, move pending: Option<ba_supervisor.Pending>, cancel: Cancellation, progress: std.json.Value -> ()) -> (Result<std.json.Value, ClientError>, Option<ba_supervisor.Pending>) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let _ = canonical
     let _ = fixed
     let pending2 = pending

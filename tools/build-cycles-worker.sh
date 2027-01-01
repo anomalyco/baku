@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the standalone Cycles worker and stage its relocatable package.
-# Run after tools/build-cycles-sdk.sh and cargo fetch --locked.
+# Run after tools/build-cycles-sdk.sh.
 #
 # usage: tools/build-cycles-worker.sh [--slim|--full]
 #   --slim  configure with -DBA_CYCLES_SLIM=ON (smaller CPU/OptiX package)

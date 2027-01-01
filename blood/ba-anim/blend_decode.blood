@@ -1,861 +1,554 @@
 namespace ba_anim.blend
 
-// Decoders from Blend/Value SDNA views into the typed snapshots in blend_types.
+// Typed .blend snapshots decoded through ba_blend and converted to the
+// ba_anim.blend snapshot types.
 
-priv const bd_rig_fmodifier_type_cycles: i32 = 4i32
-
-priv fn bd_rig_as_i32(v: Value, name: str) -> i32 {
-    let x = v.int(name)
-    if x < -2147483648i64 || x > 2147483647i64 {
-        return 0i32
-    }
-    return x.to_i32()
-}
-
-priv fn bd_rig_as_i16(v: Value, name: str) -> i16 {
-    let x = v.int(name)
-    if x < -32768i64 || x > 32767i64 {
-        return 0i16
-    }
-    return x.to_i16()
-}
-
-priv fn bd_rig_as_i8(v: Value, name: str) -> i8 {
-    let x = v.int(name)
-    if x < -128i64 || x > 127i64 {
-        return 0i8
-    }
-    return x.to_i8()
-}
-
-priv fn bd_rig_as_u8(v: Value, name: str) -> u8 {
-    let x = v.int(name)
-    if x < 0i64 || x > 255i64 {
-        return 0u8
-    }
-    return x.to_u8()
-}
-
-priv fn bd_rig_as_u64(v: Value, name: str) -> u64 {
-    let x = v.int(name)
-    if x < 0i64 {
-        return 0u64
-    }
-    return x.to_u64()
-}
-
-priv fn bd_rig_mat3(v: Value, name: str) -> [[f32; 3]; 3] {
-    let f = v.floats9(name)
-    let out: [[f32; 3]; 3] = [
-        [0.0f32, 0.0f32, 0.0f32],
-        [0.0f32, 0.0f32, 0.0f32],
-        [0.0f32, 0.0f32, 0.0f32]
-    ]
-    let col = 0u64
-    while col < 3u64 {
-        let row = 0u64
-        while row < 3u64 {
-            out[col][row] = f[col * 3u64 + row]
-            row = row + 1u64
-        }
-        col = col + 1u64
-    }
-    return out
-}
-
-priv fn bd_rig_field_string(v: Value, names: [str]) -> str {
-    for name in names {
-        if v.field(name) is .Some(_) {
-            return v.string(name)
-        }
-    }
-    return ""
-}
-
-priv fn bd_rig_field_i32(v: Value, names: [str]) -> i32 {
-    for name in names {
-        if v.field(name) is .Some(_) {
-            return bd_rig_as_i32(v, name)
-        }
-    }
-    return 0i32
-}
-
-priv fn bd_rig_field_f32(v: Value, names: [str]) -> f32 {
-    for name in names {
-        if v.field(name) is .Some(_) {
-            return v.float(name)
-        }
-    }
-    return 0.0f32
-}
-
-priv fn bd_rig_field_ptr(v: Value, names: [str]) -> u64 {
-    for name in names {
-        if v.field(name) is .Some(_) {
-            return v.ptr(name)
-        }
-    }
-    return 0u64
-}
-
-priv fn bd_rig_follow_typed(v: Value, field: str, ty: str) -> Option<Value> from { v } {
-    let old = v.ptr(field)
-    if old == 0u64 {
-        return .None
-    }
-    let target = match v.follow(field) {
-        .Some(t) => t,
-        .None => match v.get(old) {
-            .Some(t2) => t2,
-            .None => { return .None }
-        }
-    }
-    if target.ty_eq(ty) {
-        return .Some(target)
-    }
-    return .None
-}
-
-priv fn bd_rig_pointer_values(owner: Value, field: str, count_field: str) -> Vec<Value> from { owner } {
-    let out = Vec.new<Value>()
-    let pts = owner.pointers(field)
-    let n = bd_rig_as_u64(owner, count_field)
-    let limit = if n < pts.len() { n } else { pts.len() }
-    let i = 0u64
-    while i < limit {
-        if owner.get(pts[i]) is .Some(val) {
-            out.push(val)
-        }
-        i = i + 1u64
-    }
-    return out
-}
-
-priv fn bd_rig_layered_items(owner: Value, array_field: str, count_field: str, list_field: str) -> Vec<Value> from { owner } {
-    if owner.field(array_field) is .Some(_) {
-        return bd_rig_pointer_values(owner, array_field, count_field)
-    }
-    return owner.list(list_field)
-}
-
-priv fn bd_rig_get_raw(file: Blend, from_raw: u64, old: u64) -> Option<Value> from { file } {
-    let .Some(b) = file.resolve_raw(from_raw, old) else {
-        return .None
-    }
-    return Value.from_raw(file, b, 0u64)
-}
-
-priv fn bd_rig_follow_raw(file: Blend, field_val: Value, field_name: str) -> Option<Value> from { file } {
-    let .Some(field) = field_val.field(field_name) else {
-        return .None
-    }
-    let old = field.ptr("")
-    let gb = file.global_raw(old)
-    if gb is .Some(b) {
-        let target = Value.from_raw(file, b, 0u64)
-        if target is .Some(t) {
-            if t.ty == field.ty || field.ty == "ID" || t.ty == "ID" {
-                return .Some(t)
-            }
-        }
-    }
-    return bd_rig_get_raw(file, field_val.start, old)
-}
-
-priv fn bd_rig_list_from(file: Blend, owner: Value, name: str) -> Vec<Value> from { file } {
-    let out = Vec.new<Value>()
-    let seen = Set.new<u64>()
-    let .Some(f) = owner.field(name) else {
-        return out
-    }
-    let .Some(first) = bd_rig_follow_raw(file, f, "first") else {
-        return out
-    }
-    let next = first
-    while true {
-        if !seen.insert(next.old) {
-            break
-        }
-        out.push(next)
-        if next.data.len() < 8u64 {
-            break
-        }
-        let next_old = std.bytes.load_u64_le(next.data, 0u64)
-        let .Some(link) = bd_rig_get_raw(file, next.start, next_old) else {
-            break
-        }
-        next = link
-    }
-    return out
-}
-
-@derive(Copy)
-priv struct bd_rig_byte_field {
-    ok: bool
-    off: u64
-    signed: bool
-}
-
-@derive(Copy)
-priv struct bd_rig_f32_field {
-    ok: bool
-    off: u64
-}
-
-priv struct bd_rig_bezt_layout {
-    elem_size: u64
-    vec_off: u64
-    vec_floats: u64
-    ipo: bd_rig_byte_field
-    h1: bd_rig_byte_field
-    h2: bd_rig_byte_field
-    easing: bd_rig_byte_field
-    back: bd_rig_f32_field
-    amplitude: bd_rig_f32_field
-    period: bd_rig_f32_field
-}
-
-@derive(Copy)
-priv struct bd_rig_fpt_layout {
-    elem_size: u64
-    vec_off: u64
-    vec_floats: u64
-}
-
-priv fn bd_rig_byte_field_of(dna: Dna, sdna: u64, name: str, elem_size: u64) -> bd_rig_byte_field {
-    let missing = bd_rig_byte_field { ok: false, off: 0u64, signed: false }
-    let .Some(f) = dna.field(sdna, name) else {
-        return missing
-    }
-    if f.pointer || f.size < 1u64 || f.offset > elem_size {
-        return missing
-    }
-    if f.size > elem_size - f.offset {
-        return missing
-    }
-    let tyname = dna.type_name(f.ty)
-    let unsigned = tyname.starts_with("u") || tyname == "bool" || tyname == "char"
-    return bd_rig_byte_field { ok: true, off: f.offset, signed: !unsigned }
-}
-
-priv fn bd_rig_f32_field_of(dna: Dna, sdna: u64, name: str, elem_size: u64) -> bd_rig_f32_field {
-    let missing = bd_rig_f32_field { ok: false, off: 0u64 }
-    let .Some(f) = dna.field(sdna, name) else {
-        return missing
-    }
-    if f.pointer || f.size < 4u64 || f.offset > elem_size {
-        return missing
-    }
-    if f.size > elem_size - f.offset {
-        return missing
-    }
-    return bd_rig_f32_field { ok: true, off: f.offset }
-}
-
-priv fn bd_rig_bezt_layout_of(dna: Dna, sdna: u64) -> Option<bd_rig_bezt_layout> {
-    let .Some(st) = dna.structure(sdna) else {
-        return .None
-    }
-    if st.name != "BezTriple" {
-        return .None
-    }
-    let elem_size = st.size
-    if elem_size == 0u64 {
-        return .None
-    }
-    let vec_off: u64 = 0u64
-    let vec_floats: u64 = 0u64
-    if dna.field(sdna, "vec") is .Some(f) {
-        if !f.pointer && f.offset <= elem_size {
-            if f.size <= elem_size - f.offset {
-                vec_off = f.offset
-                let bytes = if f.size < 36u64 { f.size } else { 36u64 }
-                vec_floats = bytes / 4u64
-            }
-        }
-    }
-    return .Some(bd_rig_bezt_layout {
-        elem_size: elem_size,
-        vec_off: vec_off,
-        vec_floats: vec_floats,
-        ipo: bd_rig_byte_field_of(dna, sdna, "ipo", elem_size),
-        h1: bd_rig_byte_field_of(dna, sdna, "h1", elem_size),
-        h2: bd_rig_byte_field_of(dna, sdna, "h2", elem_size),
-        easing: bd_rig_byte_field_of(dna, sdna, "easing", elem_size),
-        back: bd_rig_f32_field_of(dna, sdna, "back", elem_size),
-        amplitude: bd_rig_f32_field_of(dna, sdna, "amplitude", elem_size),
-        period: bd_rig_f32_field_of(dna, sdna, "period", elem_size)
-    })
-}
-
-priv fn bd_rig_fpt_layout_of(dna: Dna, sdna: u64) -> Option<bd_rig_fpt_layout> {
-    let .Some(st) = dna.structure(sdna) else {
-        return .None
-    }
-    if st.name != "FPoint" {
-        return .None
-    }
-    let elem_size = st.size
-    if elem_size == 0u64 {
-        return .None
-    }
-    let vec_off: u64 = 0u64
-    let vec_floats: u64 = 0u64
-    if dna.field(sdna, "vec") is .Some(f) {
-        if !f.pointer && f.offset <= elem_size {
-            if f.size <= elem_size - f.offset {
-                vec_off = f.offset
-                let bytes = if f.size < 8u64 { f.size } else { 8u64 }
-                vec_floats = bytes / 4u64
-            }
-        }
-    }
-    return .Some(bd_rig_fpt_layout {
-        elem_size: elem_size,
-        vec_off: vec_off,
-        vec_floats: vec_floats
-    })
-}
-
-priv fn bd_rig_read_byte(payload: [u8], base: u64, f: bd_rig_byte_field) -> u8 {
-    if !f.ok {
-        return 0u8
-    }
-    let b = payload[base + f.off]
-    if f.signed && b >= 128u8 {
-        return 0u8
-    }
-    return b
-}
-
-priv fn bd_rig_read_f32(payload: [u8], base: u64, f: bd_rig_f32_field) -> f32 {
-    if !f.ok {
-        return 0.0f32
-    }
-    return bl_load_f32_le(payload, base + f.off)
-}
-
-priv fn bd_rig_vec_at(payload: [u8], base: u64, off: u64, floats: u64, idx: u64) -> f32 {
-    if idx >= floats {
-        return 0.0f32
-    }
-    return bl_load_f32_le(payload, base + off + idx * 4u64)
-}
-
-priv fn bd_rig_read_bezt_keys(v: Value, old: u64, want: u64, mut out: Vec<Keyframe>) {
-    let .Some(b) = v.file.local_data_raw(v.start, old) else {
-        return
-    }
-    if b.sdna == 0u64 {
-        return
-    }
-    let .Some(layout) = bd_rig_bezt_layout_of(v.file.dna, b.sdna) else {
-        return
-    }
-    let payload = v.file.payload_raw(b)
-    let count = if b.count < want { b.count } else { want }
-    let available = payload.len() / layout.elem_size
-    let end = if available < count { available } else { count }
-    let i = 0u64
-    while i < end {
-        let base = i * layout.elem_size
-        let fx = bd_rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 3u64)
-        let fy = bd_rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 4u64)
-        let hlx = bd_rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 0u64)
-        let hly = bd_rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 1u64)
-        let hrx = bd_rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 6u64)
-        let hry = bd_rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 7u64)
-        out.push(Keyframe {
-            frame: fx,
-            value: fy,
-            co: [fx, fy],
-            handle_left: [hlx, hly],
-            handle_right: [hrx, hry],
-            interpolation: bd_rig_read_byte(payload, base, layout.ipo),
-            handle_left_type: bd_rig_read_byte(payload, base, layout.h1),
-            handle_right_type: bd_rig_read_byte(payload, base, layout.h2),
-            easing: bd_rig_read_byte(payload, base, layout.easing),
-            back: bd_rig_read_f32(payload, base, layout.back),
-            amplitude: bd_rig_read_f32(payload, base, layout.amplitude),
-            period: bd_rig_read_f32(payload, base, layout.period),
-            sampled: false
-        })
-        i = i + 1u64
+priv fn bdc_attribute_values_from_blend(move b: ba_blend.AttributeValues) -> AttributeValues {
+    match move b {
+        .Bool{ values: p0 } => AttributeValues.Bool { values: p0 },
+        .Int{ values: p0 } => AttributeValues.Int { values: p0 },
+        .Float{ values: p0 } => AttributeValues.Float { values: p0 },
+        .Vector{ values: p0 } => AttributeValues.Vector { values: p0 },
     }
 }
 
-priv fn bd_rig_read_fpt_keys(v: Value, old: u64, want: u64, mut out: Vec<Keyframe>) {
-    let .Some(b) = v.file.local_data_raw(v.start, old) else {
-        return
-    }
-    if b.sdna == 0u64 {
-        return
-    }
-    let .Some(layout) = bd_rig_fpt_layout_of(v.file.dna, b.sdna) else {
-        return
-    }
-    let payload = v.file.payload_raw(b)
-    let count = if b.count < want { b.count } else { want }
-    let available = payload.len() / layout.elem_size
-    let end = if available < count { available } else { count }
-    let i = 0u64
-    while i < end {
-        let base = i * layout.elem_size
-        let fx = bd_rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 0u64)
-        let fy = bd_rig_vec_at(payload, base, layout.vec_off, layout.vec_floats, 1u64)
-        out.push(Keyframe {
-            frame: fx,
-            value: fy,
-            co: [fx, fy],
-            handle_left: [0.0f32, 0.0f32],
-            handle_right: [0.0f32, 0.0f32],
-            interpolation: 0u8,
-            handle_left_type: 0u8,
-            handle_right_type: 0u8,
-            easing: 0u8,
-            back: 0.0f32,
-            amplitude: 0.0f32,
-            period: 0.0f32,
-            sampled: true
-        })
-        i = i + 1u64
+priv fn bdc_custom_normals_from_blend(move b: ba_blend.CustomNormals) -> CustomNormals {
+    match move b {
+        .Float{ domain: p0, values: p1 } => CustomNormals.Float { domain: bdc_mesh_domain_from_blend(p0), values: p1 },
+        .Encoded{ domain: p0, values: p1 } => CustomNormals.Encoded { domain: bdc_mesh_domain_from_blend(p0), values: p1 },
     }
 }
 
-priv struct bd_rig_parse_state {
-    seen: Set<U64Pair>
-    seen_curves: Set<U64Pair>
-    seen_key_arrays: Set<u64>
-}
-
-priv fn bd_rig_parse_state_new() -> bd_rig_parse_state {
-    bd_rig_parse_state {
-        seen: Set.new<U64Pair>(),
-        seen_curves: Set.new<U64Pair>(),
-        seen_key_arrays: Set.new<u64>()
+priv fn bdc_light_type_from_blend(b: ba_blend.LightType) -> LightType {
+    match b {
+        .Point => LightType.Point,
+        .Sun => LightType.Sun,
+        .Spot => LightType.Spot,
+        .Area => LightType.Area,
+        .Other(x) => LightType.Other(x),
     }
 }
 
-priv fn bd_rig_state_mark(mut st: bd_rig_parse_state, v: Value) -> bool {
-    return st.seen.insert(U64Pair { a: v.old, b: v.offset })
-}
-
-priv fn bd_rig_parse_cycles(v: Value) -> Option<Cycles> {
-    let mods = v.list("modifiers")
-    if mods.len() == 0u64 {
-        return .None
-    }
-    let modifier = mods[0]
-    if !modifier.ty_eq("FModifier") || bd_rig_as_i32(modifier, "type") != bd_rig_fmodifier_type_cycles || (modifier.int("flag") & 9i64) != 0i64 {
-        return .None
-    }
-    let old = modifier.ptr("data")
-    if old == 0u64 {
-        return .None
-    }
-    let .Some(data) = modifier.get(old) else {
-        return .None
-    }
-    if !data.ty_eq("FMod_Cycles") {
-        if data.field("before_mode") is .None || data.field("after_mode") is .None {
-            return .None
-        }
-    }
-    return .Some(Cycles {
-        before_mode: bd_rig_as_i32(data, "before_mode"),
-        after_mode: bd_rig_as_i32(data, "after_mode"),
-        before_cycles: bd_rig_as_i32(data, "before_cycles"),
-        after_cycles: bd_rig_as_i32(data, "after_cycles"),
-        flag: bd_rig_as_i32(modifier, "flag"),
-        influence: modifier.float("influence"),
-        sfra: modifier.float("sfra"),
-        efra: modifier.float("efra"),
-        blendin: modifier.float("blendin"),
-        blendout: modifier.float("blendout")
-    })
-}
-
-priv fn bd_rig_parse_fcurve(v: Value, mut state: bd_rig_parse_state) -> Option<FCurve> {
-    if !v.ty_eq("FCurve") {
-        return .None
-    }
-    if !state.seen_curves.insert(U64Pair { a: v.old, b: v.offset }) {
-        return .None
-    }
-    let rna_path = bd_rig_field_string(v, ["rna_path", "rna_path_ptr"])
-    let group = match v.follow("grp") {
-        .Some(g) => g.string("name"),
-        .None => ""
-    }
-    let keyframes = Vec.new<Keyframe>()
-    let want = bd_rig_as_u64(v, "totvert")
-    if want > 0u64 {
-        let bezt_old = v.ptr("bezt")
-        if bezt_old != 0u64 {
-            if bd_rig_follow_typed(v, "bezt", "BezTriple") is .Some(_) {
-                if state.seen_key_arrays.insert(bezt_old) {
-                    bd_rig_read_bezt_keys(v, bezt_old, want, mut keyframes)
-                }
-            }
-        } else {
-            let fpt_old = v.ptr("fpt")
-            if fpt_old != 0u64 {
-                if bd_rig_follow_typed(v, "fpt", "FPoint") is .Some(_) {
-                    if state.seen_key_arrays.insert(fpt_old) {
-                        bd_rig_read_fpt_keys(v, fpt_old, want, mut keyframes)
-                    }
-                }
-            }
-        }
-    }
-    return .Some(FCurve {
-        old: v.old,
-        rna_path: rna_path,
-        array_index: bd_rig_as_i32(v, "array_index"),
-        group: group,
-        flag: bd_rig_as_i32(v, "flag"),
-        extend: bd_rig_as_i32(v, "extend"),
-        cycles: bd_rig_parse_cycles(v),
-        keyframes: keyframes
-    })
-}
-
-priv fn bd_rig_parse_slot(v: Value) -> ActionSlot {
-    return ActionSlot {
-        old: v.old,
-        name: bd_rig_field_string(v, ["identifier", "name"]),
-        idtype: bd_rig_as_i16(v, "idtype"),
-        handle: bd_rig_as_i32(v, "handle"),
-        flag: bd_rig_field_i32(v, ["slot_flags", "flag"])
+priv fn bdc_mesh_domain_from_blend(b: ba_blend.MeshDomain) -> MeshDomain {
+    match b {
+        .Point => MeshDomain.Point,
+        .Edge => MeshDomain.Edge,
+        .Face => MeshDomain.Face,
+        .Corner => MeshDomain.Corner,
+        .Other => MeshDomain.Other,
     }
 }
 
-priv fn bd_rig_parse_nla_strip(v: Value) -> Option<NlaStrip> {
-    if !v.ty_eq("NlaStrip") {
-        return .None
-    }
-    return .Some(NlaStrip {
-        action: bd_rig_field_ptr(v, ["act", "action"]),
-        slot_handle: bd_rig_field_i32(v, ["action_slot_handle", "slot_handle"]),
-        start: v.float("start"),
-        end: v.float("end"),
-        actstart: v.float("actstart"),
-        actend: v.float("actend"),
-        repeat: v.float("repeat"),
-        scale: v.float("scale"),
-        influence: v.float("influence"),
-        blend_mode: bd_rig_field_i32(v, ["blendmode", "blend_mode"]),
-        extend_mode: bd_rig_field_i32(v, ["extendmode", "extend_mode"]),
-        flags: bd_rig_field_i32(v, ["flag", "flags"]),
-        blend_in: bd_rig_field_f32(v, ["blendin", "blend_in"]),
-        blend_out: bd_rig_field_f32(v, ["blendout", "blend_out"])
-    })
-}
-
-priv fn bd_rig_parse_nla_track(v: Value) -> Option<NlaTrack> {
-    if !v.ty_eq("NlaTrack") {
-        return .None
-    }
-    let strips = Vec.new<NlaStrip>()
-    for strip in bd_rig_layered_items(v, "strip_array", "strip_array_num", "strips") {
-        if bd_rig_parse_nla_strip(strip) is .Some(s) {
-            strips.push(s)
-        }
-    }
-    return .Some(NlaTrack {
-        flags: bd_rig_field_i32(v, ["flag", "flags"]),
-        strips: strips
-    })
-}
-
-priv fn bd_rig_parse_nla_tracks(v: Value) -> Vec<NlaTrack> {
-    let tracks = Vec.new<NlaTrack>()
-    for track in bd_rig_layered_items(v, "track_array", "track_array_num", "nla_tracks") {
-        if bd_rig_parse_nla_track(track) is .Some(t) {
-            tracks.push(t)
-        }
-    }
-    return tracks
-}
-
-priv fn bd_rig_parse_anim_data(v: Value) -> AnimData {
-    return AnimData {
-        action: bd_rig_field_ptr(v, ["action"]),
-        slot_handle: bd_rig_field_i32(v, ["slot_handle", "action_slot_handle"]),
-        influence: bd_rig_field_f32(v, ["act_influence", "influence"]),
-        blend_mode: bd_rig_field_i32(v, ["act_blendmode", "blend_mode", "blendmode"]),
-        extend_mode: bd_rig_field_i32(v, ["act_extendmode", "extend_mode", "extendmode"]),
-        flags: bd_rig_field_i32(v, ["flag", "flags"]),
-        tracks: bd_rig_parse_nla_tracks(v)
+priv fn bdc_sensor_fit_from_blend(b: ba_blend.SensorFit) -> SensorFit {
+    match b {
+        .Auto => SensorFit.Auto,
+        .Horizontal => SensorFit.Horizontal,
+        .Vertical => SensorFit.Vertical,
     }
 }
 
-priv fn bd_rig_parse_group(v: Value, mut state: bd_rig_parse_state) -> Option<ActionGroup> {
-    if !bd_rig_state_mark(mut state, v) {
-        return .None
+priv fn bdc_socket_value_from_blend(move b: ba_blend.SocketValue) -> SocketValue {
+    match move b {
+        .None => SocketValue.None,
+        .Float(x) => SocketValue.Float(x),
+        .Vector(x) => SocketValue.Vector(x),
+        .Color(x) => SocketValue.Color(x),
+        .Int(x) => SocketValue.Int(x),
+        .Bool(x) => SocketValue.Bool(x),
+        .String(x) => SocketValue.String(x),
+        .Image(x) => SocketValue.Image(x),
+        .Object(x) => SocketValue.Object(x),
+        .Material(x) => SocketValue.Material(x),
+        .Texture(x) => SocketValue.Texture(x),
+        .Menu(x) => SocketValue.Menu(x),
     }
-    return .Some(ActionGroup {
-        old: v.old,
-        name: v.string("name"),
-        fcurve_range_start: bd_rig_as_i32(v, "fcurve_range_start"),
-        fcurve_range_length: bd_rig_as_i32(v, "fcurve_range_length")
-    })
 }
 
-priv fn bd_rig_slot_name(slots: [ActionSlot], handle: i32) -> str {
-    let i = 0u64
-    while i < slots.len() {
-        if slots[i].handle == handle {
-            return slots[i].name.clone()
-        }
-        i += 1u64
+priv fn bdc_action_from_blend(move b: ba_blend.Action) -> Action {
+    let xs_fcurves = Vec.with_capacity(b.fcurves.len())
+    for x in move b.fcurves {
+        xs_fcurves.push(bdc_fcurve_from_blend(x))
     }
-    ""
-}
-
-priv fn bd_rig_parse_channelbag(v: Value, slots: [ActionSlot], mut state: bd_rig_parse_state) -> Option<ActionChannelBag> {
-    if !bd_rig_state_mark(mut state, v) {
-        return .None
+    let xs_slots = Vec.with_capacity(b.slots.len())
+    for x in move b.slots {
+        xs_slots.push(bdc_action_slot_from_blend(x))
     }
-    let slot_handle = bd_rig_as_i32(v, "slot_handle")
-    let name = bd_rig_slot_name(slots, slot_handle)
-    let groups = Vec.new<ActionGroup>()
-    for group in bd_rig_layered_items(v, "group_array", "group_array_num", "groups") {
-        if bd_rig_parse_group(group, mut state) is .Some(g) {
-            groups.push(g)
-        }
-    }
-    let fcurves = Vec.new<FCurve>()
-    for fcurve in bd_rig_layered_items(v, "fcurve_array", "fcurve_array_num", "fcurves") {
-        if bd_rig_parse_fcurve(fcurve, mut state) is .Some(fc) {
-            fcurves.push(fc)
-        }
-    }
-    return .Some(ActionChannelBag {
-        old: v.old,
-        name: name.clone(),
-        slot_handle: slot_handle,
-        groups: groups,
-        fcurves: fcurves
-    })
-}
-
-priv fn bd_rig_parse_strip_data(v: Value, slots: [ActionSlot], mut state: bd_rig_parse_state) -> Vec<ActionChannelBag> {
-    let bags = Vec.new<ActionChannelBag>()
-    for bag in bd_rig_layered_items(v, "channelbag_array", "channelbag_array_num", "channelbags") {
-        if bd_rig_parse_channelbag(bag, slots, mut state) is .Some(b) {
-            bags.push(b)
-        }
-    }
-    return bags
-}
-
-priv fn bd_rig_parse_action(v: Value) -> Action {
-    let state = bd_rig_parse_state_new()
-    let slots = Vec.new<ActionSlot>()
-    for slot in bd_rig_layered_items(v, "slot_array", "slot_array_num", "slots") {
-        if bd_rig_state_mark(mut state, slot) {
-            slots.push(bd_rig_parse_slot(slot))
-        }
-    }
-
-    let strip_data = bd_rig_layered_items(v, "strip_keyframe_data_array", "strip_keyframe_data_array_num", "strip_keyframe_data")
-    let sources = Map.new<u64, U64Pair>()
-    let layers = Vec.new<ActionLayer>()
-    for layer in bd_rig_layered_items(v, "layer_array", "layer_array_num", "layers") {
-        if !bd_rig_state_mark(mut state, layer) {
-            continue
-        }
-        let strips = Vec.new<ActionStrip>()
-        for strip in bd_rig_layered_items(layer, "strip_array", "strip_array_num", "strips") {
-            if !bd_rig_state_mark(mut state, strip) {
-                continue
-            }
-            let strip_type = bd_rig_as_i8(strip, "strip_type")
-            let data_index = bd_rig_as_i32(strip, "data_index")
-            let channelbags = Vec.new<ActionChannelBag>()
-            if data_index >= 0i32 {
-                let idx = data_index.to_u64()
-                if idx < strip_data.len() {
-                    let cached = sources.lookup(idx)
-                    if cached is .Some(pair) {
-                        if pair.a == layers.len() {
-                            if pair.b < strips.len() {
-                                channelbags = strips[pair.b].channelbags.clone()
-                            }
-                        } else if pair.a < layers.len() {
-                            if pair.b < layers[pair.a].strips.len() {
-                                channelbags = layers[pair.a].strips[pair.b].channelbags.clone()
-                            }
-                        }
-                    } else {
-                        let _ = sources.insert(idx, U64Pair { a: layers.len(), b: strips.len() })
-                        channelbags = bd_rig_parse_strip_data(strip_data[idx], slots, mut state)
-                    }
-                }
-            }
-            strips.push(ActionStrip {
-                old: strip.old,
-                strip_type: strip_type,
-                data_index: data_index,
-                frame_start: strip.float("frame_start"),
-                frame_end: strip.float("frame_end"),
-                frame_offset: strip.float("frame_offset"),
-                channelbags: channelbags
-            })
-        }
-        layers.push(ActionLayer {
-            old: layer.old,
-            name: layer.string("name"),
-            influence: layer.float("influence"),
-            flags: bd_rig_as_i32(layer, "layer_flags"),
-            mix_mode: bd_rig_as_i32(layer, "layer_mix_mode"),
-            strips: strips
-        })
-    }
-
-    let fcurves = Vec.new<FCurve>()
-    for curve in v.list("curves") {
-        if bd_rig_parse_fcurve(curve, mut state) is .Some(fc) {
-            fcurves.push(fc)
-        }
+    let xs_layers = Vec.with_capacity(b.layers.len())
+    for x in move b.layers {
+        xs_layers.push(bdc_action_layer_from_blend(x))
     }
     return Action {
-        old: v.old,
-        name: v.id_name(),
-        frame_start: v.float("frame_start"),
-        frame_end: v.float("frame_end"),
-        idroot: bd_rig_as_i32(v, "idroot"),
-        fcurves: fcurves,
-        slots: slots,
-        layers: layers
+        old: b.old, name: b.name, frame_start: b.frame_start, frame_end: b.frame_end, idroot: b.idroot, fcurves: xs_fcurves, slots: xs_slots, layers: xs_layers
     }
 }
 
-priv fn bd_rig_parse_armature(v: Value) -> Armature {
-    let bonebase = v.list("bonebase")
-    let stack = Vec.new<(Value, Option<u64>)>()
-    let bi = bonebase.len()
-    while bi > 0u64 {
-        bi -= 1u64
-        stack.push((bonebase[bi], .None))
+priv fn bdc_action_channel_bag_from_blend(move b: ba_blend.ActionChannelBag) -> ActionChannelBag {
+    let xs_groups = Vec.with_capacity(b.groups.len())
+    for x in move b.groups {
+        xs_groups.push(bdc_action_group_from_blend(x))
     }
-    let bones = Vec.new<Bone>()
-    let roots = Vec.new<u64>()
-    let seen = Set.new<U64Pair>()
-    while true {
-        let item = try { stack.pop()? } catch { std.NotFound { .. } => break }
-        let bv = item.0
-        let parent = item.1
-        if !seen.insert(U64Pair { a: bv.old, b: bv.offset }) {
-            continue
-        }
-        let index = bones.len()
-        if parent is .Some(parent_index) {
-            if parent_index < bones.len() {
-                bones[parent_index].children.push(index)
-            }
-        } else {
-            roots.push(index)
-        }
-        let children = bd_rig_list_from(v.file, bv, "childbase")
-        let ci = children.len()
-        while ci > 0u64 {
-            ci -= 1u64
-            stack.push((children[ci], .Some(index)))
-        }
-        bones.push(Bone {
-            old: bv.old,
-            name: bv.string("name"),
-            parent: parent,
-            parent_old: bv.ptr("parent"),
-            children: Vec.new<u64>(),
-            head: bv.floats3("head"),
-            tail: bv.floats3("tail"),
-            roll: bv.float("roll"),
-            arm_head: bv.floats3("arm_head"),
-            arm_tail: bv.floats3("arm_tail"),
-            arm_roll: bv.float("arm_roll"),
-            rest: bv.mat4("arm_mat"),
-            bone_mat: bd_rig_mat3(bv, "bone_mat"),
-            length: bv.float("length"),
-            flag: bd_rig_as_i32(bv, "flag"),
-            segments: bd_rig_as_i16(bv, "segments"),
-            inherit_scale_mode: bd_rig_as_i32(bv, "inherit_scale_mode")
-        })
+    let xs_fcurves = Vec.with_capacity(b.fcurves.len())
+    for x in move b.fcurves {
+        xs_fcurves.push(bdc_fcurve_from_blend(x))
+    }
+    return ActionChannelBag {
+        old: b.old, name: b.name, slot_handle: b.slot_handle, groups: xs_groups, fcurves: xs_fcurves
+    }
+}
+
+priv fn bdc_action_group_from_blend(move b: ba_blend.ActionGroup) -> ActionGroup {
+    return ActionGroup {
+        old: b.old, name: b.name, fcurve_range_start: b.fcurve_range_start, fcurve_range_length: b.fcurve_range_length
+    }
+}
+
+priv fn bdc_action_layer_from_blend(move b: ba_blend.ActionLayer) -> ActionLayer {
+    let xs_strips = Vec.with_capacity(b.strips.len())
+    for x in move b.strips {
+        xs_strips.push(bdc_action_strip_from_blend(x))
+    }
+    return ActionLayer {
+        old: b.old, name: b.name, influence: b.influence, flags: b.flags, mix_mode: b.mix_mode, strips: xs_strips
+    }
+}
+
+priv fn bdc_action_slot_from_blend(move b: ba_blend.ActionSlot) -> ActionSlot {
+    return ActionSlot {
+        old: b.old, name: b.name, idtype: b.idtype, handle: b.handle, flag: b.flag
+    }
+}
+
+priv fn bdc_action_strip_from_blend(move b: ba_blend.ActionStrip) -> ActionStrip {
+    let xs_channelbags = Vec.with_capacity(b.channelbags.len())
+    for x in move b.channelbags {
+        xs_channelbags.push(bdc_action_channel_bag_from_blend(x))
+    }
+    return ActionStrip {
+        old: b.old, strip_type: b.strip_type, data_index: b.data_index, frame_start: b.frame_start, frame_end: b.frame_end, frame_offset: b.frame_offset, channelbags: xs_channelbags
+    }
+}
+
+priv fn bdc_anim_data_from_blend(move b: ba_blend.AnimData) -> AnimData {
+    let xs_tracks = Vec.with_capacity(b.tracks.len())
+    for x in move b.tracks {
+        xs_tracks.push(bdc_nla_track_from_blend(x))
+    }
+    return AnimData {
+        action: b.action, slot_handle: b.slot_handle, influence: b.influence, blend_mode: b.blend_mode, extend_mode: b.extend_mode, flags: b.flags, tracks: xs_tracks
+    }
+}
+
+priv fn bdc_armature_from_blend(move b: ba_blend.Armature) -> Armature {
+    let xs_bones = Vec.with_capacity(b.bones.len())
+    for x in move b.bones {
+        xs_bones.push(bdc_bone_from_blend(x))
     }
     return Armature {
-        old: v.old,
-        name: v.id_name(),
-        flag: bd_rig_as_i32(v, "flag"),
-        bones: bones,
-        roots: roots
+        old: b.old, name: b.name, flag: b.flag, bones: xs_bones, roots: b.roots
+    }
+}
+
+priv fn bdc_bone_from_blend(move b: ba_blend.Bone) -> Bone {
+    return Bone {
+        old: b.old, name: b.name, parent: b.parent, parent_old: b.parent_old, children: b.children, head: b.head, tail: b.tail, roll: b.roll, arm_head: b.arm_head, arm_tail: b.arm_tail, arm_roll: b.arm_roll, rest: b.rest, bone_mat: b.bone_mat, length: b.length, flag: b.flag, segments: b.segments, inherit_scale_mode: b.inherit_scale_mode
+    }
+}
+
+priv fn bdc_bump_from_blend(move b: ba_blend.Bump) -> Bump {
+    return Bump {
+        old: b.old, name: b.name, invert: b.invert, strength: b.strength, distance: b.distance, filter_width: b.filter_width, height: b.height, normal: b.normal
+    }
+}
+
+priv fn bdc_camera_from_blend(move b: ba_blend.Camera) -> Camera {
+    return Camera {
+        old: b.old, name: b.name, kind: b.kind, ty: b.ty, camera_type: b.camera_type, lens: b.lens, sensor_x: b.sensor_x, sensor_y: b.sensor_y, sensor_width: b.sensor_width, sensor_height: b.sensor_height, sensor_fit: bdc_sensor_fit_from_blend(b.sensor_fit), shift_x: b.shift_x, shift_y: b.shift_y, shiftx: b.shiftx, shifty: b.shifty, clip_start: b.clip_start, clip_end: b.clip_end, clipsta: b.clipsta, clipend: b.clipend, ortho_scale: b.ortho_scale, use_dof: b.use_dof, focus_object: b.focus_object, focus_object_name: b.focus_object_name, focus_subtarget: b.focus_subtarget, focus_distance: b.focus_distance, aperture_fstop: b.aperture_fstop, aperture_rotation: b.aperture_rotation, aperture_ratio: b.aperture_ratio, aperture_blades: b.aperture_blades, dof: bdc_dof_settings_from_blend(b.dof)
+    }
+}
+
+priv fn bdc_color_attribute_from_blend(move b: ba_blend.ColorAttribute) -> ColorAttribute {
+    return ColorAttribute {
+        name: b.name, domain: bdc_mesh_domain_from_blend(b.domain), values: b.values
+    }
+}
+
+priv fn bdc_color_ramp_from_blend(move b: ba_blend.ColorRamp) -> ColorRamp {
+    let xs_stops = Vec.with_capacity(b.stops.len())
+    for x in move b.stops {
+        xs_stops.push(bdc_ramp_stop_from_blend(x))
+    }
+    return ColorRamp {
+        old: b.old, name: b.name, storage_old: b.storage_old, interpolation: b.interpolation, hue_interpolation: b.hue_interpolation, color_mode: b.color_mode, active: b.active, stops: xs_stops
+    }
+}
+
+priv fn bdc_constraint_from_blend(move b: ba_blend.Constraint) -> Constraint {
+    return Constraint {
+        name: b.name, kind: b.kind, flags: b.flags, influence: b.influence, owner_space: b.owner_space, target_space: b.target_space, target: b.target, subtarget: b.subtarget, head_tail: b.head_tail, data_flags: b.data_flags, inverse: b.inverse, min: b.min, max: b.max, track_axis: b.track_axis, up_axis: b.up_axis, pole_target: b.pole_target, pole_subtarget: b.pole_subtarget, pole_angle: b.pole_angle, chain_length: b.chain_length, iterations: b.iterations, mix_mode: b.mix_mode, euler_order: b.euler_order, power: b.power
+    }
+}
+
+priv fn bdc_cycles_from_blend(move b: ba_blend.Cycles) -> Cycles {
+    return Cycles {
+        before_mode: b.before_mode, after_mode: b.after_mode, before_cycles: b.before_cycles, after_cycles: b.after_cycles, flag: b.flag, influence: b.influence, sfra: b.sfra, efra: b.efra, blendin: b.blendin, blendout: b.blendout
+    }
+}
+
+priv fn bdc_dof_settings_from_blend(move b: ba_blend.DofSettings) -> DofSettings {
+    return DofSettings {
+        enabled: b.enabled, focus_object: b.focus_object, focus_object_name: b.focus_object_name, focus_subtarget: b.focus_subtarget, focus_distance: b.focus_distance, aperture_fstop: b.aperture_fstop, aperture_rotation: b.aperture_rotation, aperture_ratio: b.aperture_ratio, aperture_blades: b.aperture_blades
+    }
+}
+
+priv fn bdc_fcurve_from_blend(move b: ba_blend.FCurve) -> FCurve {
+    let opt_cycles: Option<Cycles> = match b.cycles {
+        .Some(x) => .Some(bdc_cycles_from_blend(x))
+        .None => .None,
+    }
+    let xs_keyframes = Vec.with_capacity(b.keyframes.len())
+    for x in move b.keyframes {
+        xs_keyframes.push(bdc_keyframe_from_blend(x))
+    }
+    return FCurve {
+        old: b.old, rna_path: b.rna_path, array_index: b.array_index, group: b.group, flag: b.flag, extend: b.extend, cycles: opt_cycles, keyframes: xs_keyframes
+    }
+}
+
+priv fn bdc_float2_attribute_from_blend(move b: ba_blend.Float2Attribute) -> Float2Attribute {
+    return Float2Attribute {
+        name: b.name, domain: bdc_mesh_domain_from_blend(b.domain), values: b.values
+    }
+}
+
+priv fn bdc_generic_attribute_from_blend(move b: ba_blend.GenericAttribute) -> GenericAttribute {
+    return GenericAttribute {
+        name: b.name, domain: bdc_mesh_domain_from_blend(b.domain), values: bdc_attribute_values_from_blend(b.values), single: b.single
+    }
+}
+
+priv fn bdc_image_texture_from_blend(move b: ba_blend.ImageTexture) -> ImageTexture {
+    return ImageTexture {
+        old: b.old, name: b.name, image_name: b.image_name, image: b.image, image_old: b.image_old, projection: b.projection, interpolation: b.interpolation, extension: b.extension, projection_blend: b.projection_blend, color_space: b.color_space
+    }
+}
+
+priv fn bdc_key_block_from_blend(move b: ba_blend.KeyBlock) -> KeyBlock {
+    return KeyBlock {
+        name: b.name, positions: b.positions, relative: b.relative, value: b.value, slider_min: b.slider_min, slider_max: b.slider_max, position: b.position, interpolation: b.interpolation, muted: b.muted, vertex_group: b.vertex_group
+    }
+}
+
+priv fn bdc_keyframe_from_blend(move b: ba_blend.Keyframe) -> Keyframe {
+    return Keyframe {
+        frame: b.frame, value: b.value, co: b.co, handle_left: b.handle_left, handle_right: b.handle_right, interpolation: b.interpolation, handle_left_type: b.handle_left_type, handle_right_type: b.handle_right_type, easing: b.easing, back: b.back, amplitude: b.amplitude, period: b.period, sampled: b.sampled
+    }
+}
+
+priv fn bdc_light_from_blend(move b: ba_blend.Light) -> Light {
+    return Light {
+        old: b.old, name: b.name, kind: b.kind, ty: bdc_light_type_from_blend(b.ty), light_type: b.light_type, energy: b.energy, exposure: b.exposure, temperature: b.temperature, color: b.color, rgb: b.rgb, r: b.r, g: b.g, b: b.b, radius: b.radius, spot_size: b.spot_size, spot_blend: b.spot_blend, spotsize: b.spotsize, spotblend: b.spotblend, sun_angle: b.sun_angle, area_shape: b.area_shape, area_shape_id: b.area_shape_id, area_size: b.area_size, area_size_x: b.area_size_x, area_size_y: b.area_size_y, area_size_z: b.area_size_z, area_spread: b.area_spread, use_shadow: b.use_shadow, use_soft_falloff: b.use_soft_falloff, use_temperature: b.use_temperature, normalized: b.normalized, use_nodes: b.use_nodes, mode: b.mode
+    }
+}
+
+priv fn bdc_link_from_blend(move b: ba_blend.Link) -> Link {
+    return Link {
+        old: b.old, from_node: b.from_node, to_node: b.to_node, from_socket: b.from_socket, to_socket: b.to_socket, from_node_name: b.from_node_name, to_node_name: b.to_node_name, from_socket_name: b.from_socket_name, to_socket_name: b.to_socket_name, from_socket_identifier: b.from_socket_identifier, to_socket_identifier: b.to_socket_identifier, flag: b.flag, multi_input_index: b.multi_input_index, muted: b.muted
+    }
+}
+
+priv fn bdc_mapping_from_blend(move b: ba_blend.Mapping) -> Mapping {
+    return Mapping {
+        old: b.old, name: b.name, mapping_type: b.mapping_type, vector: b.vector, location: b.location, rotation: b.rotation, scale: b.scale
+    }
+}
+
+priv fn bdc_material_from_blend(move b: ba_blend.Material) -> Material {
+    let opt_node_tree: Option<NodeTree> = match b.node_tree {
+        .Some(x) => .Some(bdc_node_tree_from_blend(x))
+        .None => .None,
+    }
+    return Material {
+        old: b.old, name: b.name, r: b.r, g: b.g, b: b.b, a: b.a, base_color: b.base_color, metallic: b.metallic, roughness: b.roughness, use_nodes: b.use_nodes, node_tree: opt_node_tree
+    }
+}
+
+priv fn bdc_mesh_from_blend(move b: ba_blend.Mesh) -> Mesh {
+    let xs_uv_maps = Vec.with_capacity(b.uv_maps.len())
+    for x in move b.uv_maps {
+        xs_uv_maps.push(bdc_float2_attribute_from_blend(x))
+    }
+    let xs_float2_attributes = Vec.with_capacity(b.float2_attributes.len())
+    for x in move b.float2_attributes {
+        xs_float2_attributes.push(bdc_float2_attribute_from_blend(x))
+    }
+    let opt_custom_normals: Option<CustomNormals> = match b.custom_normals {
+        .Some(x) => .Some(bdc_custom_normals_from_blend(x))
+        .None => .None,
+    }
+    let xs_colors = Vec.with_capacity(b.colors.len())
+    for x in move b.colors {
+        xs_colors.push(bdc_color_attribute_from_blend(x))
+    }
+    return Mesh {
+        old: b.old, name: b.name, positions: b.positions, edges: b.edges, corner_verts: b.corner_verts, corner_edges: b.corner_edges, face_offsets: b.face_offsets, uvs: b.uvs, active_uv_index: b.active_uv_index, uv_maps: xs_uv_maps, float2_attributes: xs_float2_attributes, material_indices: b.material_indices, sharp_face: b.sharp_face, sharp_edge: b.sharp_edge, vertex_groups: b.vertex_groups, weights: b.weights, custom_normals: opt_custom_normals, normals: b.normals, colors: xs_colors
+    }
+}
+
+priv fn bdc_mix_from_blend(move b: ba_blend.Mix) -> Mix {
+    return Mix {
+        old: b.old, name: b.name, data_type: b.data_type, factor_mode: b.factor_mode, clamp_factor: b.clamp_factor, clamp_result: b.clamp_result, blend_type: b.blend_type, factor: b.factor, factor_vector: b.factor_vector, a_float: b.a_float, b_float: b.b_float, a_vector: b.a_vector, b_vector: b.b_vector, a_color: b.a_color, b_color: b.b_color
+    }
+}
+
+priv fn bdc_nla_strip_from_blend(move b: ba_blend.NlaStrip) -> NlaStrip {
+    return NlaStrip {
+        action: b.action, slot_handle: b.slot_handle, start: b.start, end: b.end, actstart: b.actstart, actend: b.actend, repeat: b.repeat, scale: b.scale, influence: b.influence, blend_mode: b.blend_mode, extend_mode: b.extend_mode, flags: b.flags, blend_in: b.blend_in, blend_out: b.blend_out
+    }
+}
+
+priv fn bdc_nla_track_from_blend(move b: ba_blend.NlaTrack) -> NlaTrack {
+    let xs_strips = Vec.with_capacity(b.strips.len())
+    for x in move b.strips {
+        xs_strips.push(bdc_nla_strip_from_blend(x))
+    }
+    return NlaTrack {
+        flags: b.flags, strips: xs_strips
+    }
+}
+
+priv fn bdc_node_from_blend(move b: ba_blend.Node) -> Node {
+    let xs_inputs = Vec.with_capacity(b.inputs.len())
+    for x in move b.inputs {
+        xs_inputs.push(bdc_socket_from_blend(x))
+    }
+    let xs_outputs = Vec.with_capacity(b.outputs.len())
+    for x in move b.outputs {
+        xs_outputs.push(bdc_socket_from_blend(x))
+    }
+    let opt_principled: Option<PrincipledBsdf> = match b.principled {
+        .Some(x) => .Some(bdc_principled_bsdf_from_blend(x))
+        .None => .None,
+    }
+    let opt_noise: Option<Noise> = match b.noise {
+        .Some(x) => .Some(bdc_noise_from_blend(x))
+        .None => .None,
+    }
+    let opt_wave: Option<Wave> = match b.wave {
+        .Some(x) => .Some(bdc_wave_from_blend(x))
+        .None => .None,
+    }
+    let opt_image: Option<ImageTexture> = match b.image {
+        .Some(x) => .Some(bdc_image_texture_from_blend(x))
+        .None => .None,
+    }
+    let opt_color_ramp: Option<ColorRamp> = match b.color_ramp {
+        .Some(x) => .Some(bdc_color_ramp_from_blend(x))
+        .None => .None,
+    }
+    let opt_bump: Option<Bump> = match b.bump {
+        .Some(x) => .Some(bdc_bump_from_blend(x))
+        .None => .None,
+    }
+    let opt_mix: Option<Mix> = match b.mix {
+        .Some(x) => .Some(bdc_mix_from_blend(x))
+        .None => .None,
+    }
+    let opt_mapping: Option<Mapping> = match b.mapping {
+        .Some(x) => .Some(bdc_mapping_from_blend(x))
+        .None => .None,
+    }
+    let opt_tex_coord: Option<TexCoord> = match b.tex_coord {
+        .Some(x) => .Some(bdc_tex_coord_from_blend(x))
+        .None => .None,
+    }
+    return Node {
+        old: b.old, name: b.name, idname: b.idname, label: b.label, node_type: b.node_type, identifier: b.identifier, flag: b.flag, location: b.location, width: b.width, height: b.height, custom1: b.custom1, custom2: b.custom2, custom3: b.custom3, custom4: b.custom4, id: b.id, inputs: xs_inputs, outputs: xs_outputs, principled: opt_principled, noise: opt_noise, wave: opt_wave, image: opt_image, color_ramp: opt_color_ramp, bump: opt_bump, mix: opt_mix, mapping: opt_mapping, tex_coord: opt_tex_coord
+    }
+}
+
+priv fn bdc_node_tree_from_blend(move b: ba_blend.NodeTree) -> NodeTree {
+    let xs_nodes = Vec.with_capacity(b.nodes.len())
+    for x in move b.nodes {
+        xs_nodes.push(bdc_node_from_blend(x))
+    }
+    let xs_links = Vec.with_capacity(b.links.len())
+    for x in move b.links {
+        xs_links.push(bdc_link_from_blend(x))
+    }
+    return NodeTree {
+        old: b.old, name: b.name, idname: b.idname, description: b.description, tree_type: b.tree_type, owner_id: b.owner_id, nodes: xs_nodes, links: xs_links
+    }
+}
+
+priv fn bdc_noise_from_blend(move b: ba_blend.Noise) -> Noise {
+    return Noise {
+        old: b.old, name: b.name, dimensions: b.dimensions, noise_type: b.noise_type, normalize: b.normalize, vector: b.vector, scale: b.scale, detail: b.detail, roughness: b.roughness, lacunarity: b.lacunarity, offset: b.offset, gain: b.gain, distortion: b.distortion
+    }
+}
+
+priv fn bdc_pose_from_blend(move b: ba_blend.Pose) -> Pose {
+    let xs_channels = Vec.with_capacity(b.channels.len())
+    for x in move b.channels {
+        xs_channels.push(bdc_pose_channel_from_blend(x))
+    }
+    return Pose {
+        channels: xs_channels
+    }
+}
+
+priv fn bdc_pose_channel_from_blend(move b: ba_blend.PoseChannel) -> PoseChannel {
+    let xs_constraints = Vec.with_capacity(b.constraints.len())
+    for x in move b.constraints {
+        xs_constraints.push(bdc_constraint_from_blend(x))
+    }
+    return PoseChannel {
+        name: b.name, location: b.location, rotation_euler: b.rotation_euler, rotation_quaternion: b.rotation_quaternion, axis: b.axis, angle: b.angle, rotation_mode: b.rotation_mode, scale: b.scale, constraints: xs_constraints
+    }
+}
+
+priv fn bdc_principled_bsdf_from_blend(move b: ba_blend.PrincipledBsdf) -> PrincipledBsdf {
+    let xs_inputs = Vec.with_capacity(b.inputs.len())
+    for x in move b.inputs {
+        xs_inputs.push(bdc_socket_from_blend(x))
+    }
+    return PrincipledBsdf {
+        old: b.old, name: b.name, base_color: b.base_color, metallic: b.metallic, roughness: b.roughness, ior: b.ior, alpha: b.alpha, normal: b.normal, weight: b.weight, diffuse_roughness: b.diffuse_roughness, subsurface_weight: b.subsurface_weight, subsurface_radius: b.subsurface_radius, subsurface_scale: b.subsurface_scale, subsurface_ior: b.subsurface_ior, subsurface_anisotropy: b.subsurface_anisotropy, specular_ior_level: b.specular_ior_level, specular_tint: b.specular_tint, anisotropic: b.anisotropic, anisotropic_rotation: b.anisotropic_rotation, tangent: b.tangent, transmission_weight: b.transmission_weight, transmission_dispersion: b.transmission_dispersion, transmission_dispersion_scale: b.transmission_dispersion_scale, transmission_dispersion_abbe_number: b.transmission_dispersion_abbe_number, coat_weight: b.coat_weight, coat_roughness: b.coat_roughness, coat_ior: b.coat_ior, coat_tint: b.coat_tint, coat_normal: b.coat_normal, sheen_weight: b.sheen_weight, sheen_roughness: b.sheen_roughness, sheen_tint: b.sheen_tint, emission_color: b.emission_color, emission_strength: b.emission_strength, thin_wall: b.thin_wall, thin_film_thickness: b.thin_film_thickness, thin_film_ior: b.thin_film_ior, inputs: xs_inputs
+    }
+}
+
+priv fn bdc_ramp_stop_from_blend(move b: ba_blend.RampStop) -> RampStop {
+    return RampStop {
+        position: b.position, pos: b.pos, color: b.color
+    }
+}
+
+priv fn bdc_shape_keys_from_blend(move b: ba_blend.ShapeKeys) -> ShapeKeys {
+    let xs_blocks = Vec.with_capacity(b.blocks.len())
+    for x in move b.blocks {
+        xs_blocks.push(bdc_key_block_from_blend(x))
+    }
+    return ShapeKeys {
+        old: b.old, name: b.name, relative: b.relative, time: b.time, basis: b.basis, blocks: xs_blocks
+    }
+}
+
+priv fn bdc_socket_from_blend(move b: ba_blend.Socket) -> Socket {
+    return Socket {
+        old: b.old, identifier: b.identifier, name: b.name, idname: b.idname, type_code: b.type_code, flag: b.flag, in_out: b.in_out, is_input: b.is_input, is_output: b.is_output, linked: b.linked, default: bdc_socket_value_from_blend(b.default)
+    }
+}
+
+priv fn bdc_tex_coord_from_blend(move b: ba_blend.TexCoord) -> TexCoord {
+    return TexCoord {
+        old: b.old, name: b.name, object: b.object, object_name: b.object_name, from_instancer: b.from_instancer
+    }
+}
+
+priv fn bdc_wave_from_blend(move b: ba_blend.Wave) -> Wave {
+    return Wave {
+        old: b.old, name: b.name, wave_type: b.wave_type, bands_direction: b.bands_direction, rings_direction: b.rings_direction, wave_profile: b.wave_profile, scale: b.scale, distortion: b.distortion, detail: b.detail, detail_scale: b.detail_scale, detail_roughness: b.detail_roughness, phase_offset: b.phase_offset
+    }
+}
+
+priv fn bdc_mesh_to_blend(move b: Mesh) -> ba_blend.Mesh {
+    let xs_uv_maps = Vec.with_capacity(b.uv_maps.len())
+    for x in move b.uv_maps {
+        xs_uv_maps.push(bdc_float2_attribute_to_blend(x))
+    }
+    let xs_float2_attributes = Vec.with_capacity(b.float2_attributes.len())
+    for x in move b.float2_attributes {
+        xs_float2_attributes.push(bdc_float2_attribute_to_blend(x))
+    }
+    let opt_custom_normals: Option<ba_blend.CustomNormals> = match b.custom_normals {
+        .Some(x) => .Some(bdc_custom_normals_to_blend(x))
+        .None => .None,
+    }
+    let xs_colors = Vec.with_capacity(b.colors.len())
+    for x in move b.colors {
+        xs_colors.push(bdc_color_attribute_to_blend(x))
+    }
+    return ba_blend.Mesh {
+        old: b.old, name: b.name, positions: b.positions, edges: b.edges, corner_verts: b.corner_verts, corner_edges: b.corner_edges, face_offsets: b.face_offsets, uvs: b.uvs, active_uv_index: b.active_uv_index, uv_maps: xs_uv_maps, float2_attributes: xs_float2_attributes, material_indices: b.material_indices, sharp_face: b.sharp_face, sharp_edge: b.sharp_edge, vertex_groups: b.vertex_groups, weights: b.weights, custom_normals: opt_custom_normals, normals: b.normals, colors: xs_colors
+    }
+}
+
+priv fn bdc_float2_attribute_to_blend(move b: Float2Attribute) -> ba_blend.Float2Attribute {
+    return ba_blend.Float2Attribute {
+        name: b.name, domain: bdc_mesh_domain_to_blend(b.domain), values: b.values
+    }
+}
+
+priv fn bdc_color_attribute_to_blend(move b: ColorAttribute) -> ba_blend.ColorAttribute {
+    return ba_blend.ColorAttribute {
+        name: b.name, domain: bdc_mesh_domain_to_blend(b.domain), values: b.values
+    }
+}
+
+priv fn bdc_custom_normals_to_blend(move b: CustomNormals) -> ba_blend.CustomNormals {
+    match move b {
+        .Float{ domain: p0, values: p1 } => ba_blend.CustomNormals.Float { domain: bdc_mesh_domain_to_blend(p0), values: p1 },
+        .Encoded{ domain: p0, values: p1 } => ba_blend.CustomNormals.Encoded { domain: bdc_mesh_domain_to_blend(p0), values: p1 },
+    }
+}
+
+priv fn bdc_mesh_domain_to_blend(b: MeshDomain) -> ba_blend.MeshDomain {
+    match b {
+        .Point => ba_blend.MeshDomain.Point,
+        .Edge => ba_blend.MeshDomain.Edge,
+        .Face => ba_blend.MeshDomain.Face,
+        .Corner => ba_blend.MeshDomain.Corner,
+        .Other => ba_blend.MeshDomain.Other,
     }
 }
 
 pub fn rig_driver_curve(value: Value) -> Option<FCurve> {
-    let state = bd_rig_parse_state_new()
-    let .Some(curve) = bd_rig_parse_fcurve(value, mut state) else {
-        return .None
+    match ba_blend.rig_driver_curve(value.raw) {
+        .Some(c) => .Some(bdc_fcurve_from_blend(move c)),
+        .None => .None,
     }
-    let total = value.int("totvert")
-    if total < 0i64 {
-        return .None
-    }
-    if total.to_u64() != curve.keyframes.len() {
-        return .None
-    }
-    return .Some(curve)
 }
 
-pub fn rig_action(v: Value) -> Option<Action> {
-    if v.ty_eq("bAction") {
-        return .Some(bd_rig_parse_action(v))
+pub fn rig_action(value: Value) -> Option<Action> {
+    match ba_blend.rig_action(value.raw) {
+        .Some(a) => .Some(bdc_action_from_blend(move a)),
+        .None => .None,
     }
-    return .None
 }
 
 pub fn rig_anim_data(owner: Value) -> Option<AnimData> {
-    let adt = if owner.ty_eq("AnimData") {
-        owner
-    } else {
-        let .Some(t) = bd_rig_follow_typed(owner, "adt", "AnimData") else {
-            return .None
-        }
-        t
+    match ba_blend.rig_anim_data(owner.raw) {
+        .Some(a) => .Some(bdc_anim_data_from_blend(move a)),
+        .None => .None,
     }
-    return .Some(bd_rig_parse_anim_data(adt))
 }
 
 pub fn rig_armature(v: Value) -> Armature {
-    return bd_rig_parse_armature(v)
+    let list = ba_blend.Blend.armatures(v.file.raw)
+    for a in move list {
+        if a.old == v.old {
+            return bdc_armature_from_blend(move a)
+        }
+    }
+    let out = Armature {}
+    out.old = v.old
+    out.name = v.id_name()
+    return out
 }
 
 pub fn blend_armatures(f: Blend) -> Vec<Armature> {
     let out = Vec.new<Armature>()
-    let ids = f.ids("AR")
-    let i = 0u64
-    while i < ids.len() {
-        let v = ids[i]
-        if v.ty_eq("bArmature") {
-            out.push(bd_rig_parse_armature(v))
-        }
-        i = i + 1u64
+    let list = ba_blend.Blend.armatures(f.raw)
+    for a in move list {
+        out.push(bdc_armature_from_blend(move a))
     }
     return out
 }
 
 pub fn blend_actions(f: Blend) -> Vec<Action> {
     let out = Vec.new<Action>()
-    let ids = f.ids("AC")
-    let i = 0u64
-    while i < ids.len() {
-        let v = ids[i]
-        if v.ty_eq("bAction") {
-            out.push(bd_rig_parse_action(v))
-        }
-        i = i + 1u64
+    let list = ba_blend.Blend.actions(f.raw)
+    for a in move list {
+        out.push(bdc_action_from_blend(move a))
     }
     return out
 }
@@ -868,1410 +561,47 @@ pub fn Blend.actions(f: Blend) -> Vec<Action> {
     return blend_actions(f)
 }
 
-// --------------------------------------------------------------- pose data
-
 pub fn pose_read(object: Value) -> Result<Option<Pose>, BlendError> {
-    if object.ty != "Object" {
-        return .Err(err_invalid("not an object"))
+    match ba_blend.pose_read(object.raw) {
+        .Ok(opt) => {
+            let mapped: Option<Pose> = match opt {
+                .Some(p) => .Some(bdc_pose_from_blend(move p)),
+                .None => .None,
+            }
+            return .Ok(mapped)
+        }
+        .Err(e) => return .Err(blend_err_from(e)),
     }
-    let pose_old = bd_pos_ptr_field(object, "pose", "missing object pose field")?
-    if pose_old == 0u64 {
-        let none: Option<Pose> = .None
-        return .Ok(none)
-    }
-    let pose_opt = object.get(pose_old)
-    if pose_opt is .None {
-        return .Err(err_invalid("missing pose block"))
-    }
-    let .Some(value) = pose_opt else {
-        return .Err(err_invalid("missing pose block"))
-    }
-    if value.ty != "bPose" {
-        return .Err(err_invalid("not a pose block"))
-    }
-    let items = bd_pos_list_items(value, "chanbase", "bPoseChannel", "missing pose channel list")?
-    let channels = Vec.with_capacity<PoseChannel>(items.len())
-    let names = Set.new<str>()
-    for item in items {
-        channels.push(bd_pos_parse_channel(item, mut names)?)
-    }
-    let out = Pose {}
-    out.channels = channels
-    return .Ok(.Some(out))
 }
 
 pub fn pose_constraints(owner: Value) -> Result<Vec<Constraint>, BlendError> {
-    if owner.ty == "Object" || owner.ty == "bPoseChannel" {
-        return bd_pos_parse_constraints(owner)
-    }
-    return .Err(err_invalid("not a constraint owner"))
-}
-
-priv fn bd_pos_parse_channel(value: Value, mut names: Set<str>) -> Result<PoseChannel, BlendError> {
-    if value.ty != "bPoseChannel" {
-        return .Err(err_invalid("not a pose channel"))
-    }
-    let name = bd_pos_string_field(value, "name", "", "missing pose channel name")?
-    if name.is_empty() {
-        return .Err(err_invalid("empty pose channel name"))
-    }
-    if !names.insert(name.clone()) {
-        return .Err(err_invalid("duplicate pose channel name"))
-    }
-    let location = bd_pos_float3(value, "loc", "", "missing pose location")?
-    let rotation_euler = bd_pos_float3(value, "eul", "", "missing pose euler rotation")?
-    let rotation_quaternion = bd_pos_float4(value, "quat", "", "missing pose quaternion rotation")?
-    let axis = bd_pos_float3(value, "rotAxis", "", "missing pose rotation axis")?
-    let angle = bd_pos_float1(value, "rotAngle", "", "missing pose rotation angle")?
-    let rotation_mode = bd_pos_i32_field(value, "rotmode", "", "missing pose rotation mode")?
-    if rotation_mode < -1i32 || rotation_mode > 6i32 {
-        return .Err(err_invalid("invalid pose rotation mode"))
-    }
-    let scale = bd_pos_float3(value, "scale", "size", "missing pose scale")?
-    let constraints = bd_pos_parse_constraints(value)?
-    let out = PoseChannel {}
-    out.name = name
-    out.location = location
-    out.rotation_euler = rotation_euler
-    out.rotation_quaternion = rotation_quaternion
-    out.axis = axis
-    out.angle = angle
-    out.rotation_mode = rotation_mode
-    out.scale = scale
-    out.constraints = constraints
-    return .Ok(out)
-}
-
-priv fn bd_pos_parse_constraints(owner: Value) -> Result<Vec<Constraint>, BlendError> {
-    let items = bd_pos_list_items(owner, "constraints", "bConstraint", "missing constraints list")?
-    let out = Vec.with_capacity<Constraint>(items.len())
-    for item in items {
-        out.push(bd_pos_parse_constraint(item)?)
-    }
-    return .Ok(out)
-}
-
-priv fn bd_pos_parse_constraint(value: Value) -> Result<Constraint, BlendError> {
-    if value.ty != "bConstraint" {
-        return .Err(err_invalid("not a constraint"))
-    }
-    let name = bd_pos_string_field(value, "name", "", "missing constraint name")?
-    let kind = bd_pos_i32_field(value, "type", "", "missing constraint type")?
-    let flags = bd_pos_i32_field(value, "flag", "", "missing constraint flags")?
-    let owner_space = bd_pos_i32_field(value, "ownspace", "", "missing constraint owner space")?
-    let target_space = bd_pos_i32_field(value, "tarspace", "", "missing constraint target space")?
-    bd_pos_validate_space(owner_space)?
-    bd_pos_validate_space(target_space)?
-    let influence = bd_pos_float1(value, "enforce", "", "missing constraint influence")?
-    if influence < 0.0f32 || influence > 1.0f32 {
-        return .Err(err_invalid("invalid constraint influence"))
-    }
-    let head_tail = bd_pos_float1(value, "headtail", "", "missing constraint head_tail")?
-    let data_old = bd_pos_ptr_field(value, "data", "missing constraint data pointer")?
-    let out = Constraint {}
-    out.name = name
-    out.kind = kind
-    out.flags = flags
-    out.influence = influence
-    out.owner_space = owner_space
-    out.target_space = target_space
-    out.head_tail = head_tail
-
-    let expected = bd_pos_data_type(kind)
-    if expected is .Some(expected_ty) {
-        if data_old == 0u64 {
-            return .Err(err_invalid("missing constraint data"))
-        }
-        let data_opt = value.get(data_old)
-        if data_opt is .None {
-            return .Err(err_invalid("missing constraint data"))
-        }
-        let .Some(data) = data_opt else {
-            return .Err(err_invalid("missing constraint data"))
-        }
-        if data.ty != expected_ty {
-            return .Err(err_invalid("wrong constraint data type"))
-        }
-        if !(kind == LIMIT_ROTATION || kind == LIMIT_LOCATION || kind == LIMIT_SCALE) {
-            out.target = bd_pos_ptr_field(data, "tar", "missing constraint target")?
-            out.subtarget = bd_pos_string_field(data, "subtarget", "", "missing constraint subtarget")?
-        }
-        if kind == COPY_LOCATION {
-            out.data_flags = bd_pos_i32_field(data, "flag", "", "missing copy location flags")?
-        } else if kind == COPY_ROTATION {
-            out.data_flags = bd_pos_i32_field(data, "flag", "", "missing copy rotation flags")?
-            out.mix_mode = bd_pos_i32_field(data, "mix_mode", "", "missing copy rotation mix mode")?
-            if out.mix_mode < 0i32 || out.mix_mode > 4i32 {
-                return .Err(err_invalid("invalid copy rotation mix mode"))
+    match ba_blend.pose_constraints(owner.raw) {
+        .Ok(list) => {
+            let out = Vec.with_capacity<Constraint>(list.len())
+            for c in move list {
+                out.push(bdc_constraint_from_blend(move c))
             }
-            out.euler_order = bd_pos_i32_field(data, "euler_order", "", "missing copy rotation euler order")?
-            bd_pos_validate_euler_order(out.euler_order)?
-        } else if kind == COPY_SCALE {
-            out.data_flags = bd_pos_i32_field(data, "flag", "", "missing copy scale flags")?
-            if data.field("power") is .Some(_) {
-                out.power = bd_pos_float1(data, "power", "", "invalid copy scale power")?
-            }
-        } else if kind == COPY_TRANSFORMS {
-            out.data_flags = bd_pos_i32_field(data, "flag", "", "missing copy transforms flags")?
-            out.mix_mode = bd_pos_i32_field(data, "mix_mode", "", "missing copy transforms mix mode")?
-            if out.mix_mode < 0i32 || out.mix_mode > 6i32 {
-                return .Err(err_invalid("invalid copy transforms mix mode"))
-            }
-        } else if kind == DAMPED_TRACK {
-            out.data_flags = 0i32
-            out.track_axis = bd_pos_i32_field(data, "trackflag", "reserved1", "missing damped track axis")?
-            bd_pos_validate_track_axis(out.track_axis)?
-        } else if kind == TRACK_TO {
-            out.data_flags = bd_pos_i32_field(data, "flags", "flag", "missing track to flags")?
-            out.track_axis = bd_pos_i32_field(data, "reserved1", "trackflag", "missing track to tracking axis")?
-            out.up_axis = bd_pos_i32_field(data, "reserved2", "upflag", "missing track to up axis")?
-            bd_pos_validate_track_axis(out.track_axis)?
-            if out.up_axis < 0i32 || out.up_axis > 2i32 {
-                return .Err(err_invalid("invalid track to up axis"))
-            }
-        } else if kind == LIMIT_LOCATION || kind == LIMIT_ROTATION || kind == LIMIT_SCALE {
-            out.data_flags = bd_pos_i32_field(data, "flag", "", "missing limit flags")?
-            let xmin = bd_pos_float1(data, "xmin", "", "missing limit xmin")?
-            let ymin = bd_pos_float1(data, "ymin", "", "missing limit ymin")?
-            let zmin = bd_pos_float1(data, "zmin", "", "missing limit zmin")?
-            out.min = [xmin, ymin, zmin]
-            let xmax = bd_pos_float1(data, "xmax", "", "missing limit xmax")?
-            let ymax = bd_pos_float1(data, "ymax", "", "missing limit ymax")?
-            let zmax = bd_pos_float1(data, "zmax", "", "missing limit zmax")?
-            out.max = [xmax, ymax, zmax]
-            if kind == LIMIT_ROTATION {
-                out.euler_order = bd_pos_i32_field(data, "euler_order", "", "missing limit rotation euler order")?
-                bd_pos_validate_euler_order(out.euler_order)?
-            }
-        } else if kind == CHILD_OF {
-            out.data_flags = bd_pos_i32_field(data, "flag", "", "missing child of flags")?
-            let flat = bd_pos_float16(data, "invmat", "", "missing child of inverse")?
-            out.inverse = bd_pos_matrix4_from_flat(flat)
-        } else if kind == IK {
-            out.data_flags = bd_pos_i32_field(data, "flag", "", "missing ik flags")?
-            out.pole_target = bd_pos_ptr_field(data, "poletar", "missing ik pole target")?
-            out.pole_subtarget = bd_pos_string_field(data, "polesubtarget", "", "missing ik pole subtarget")?
-            out.pole_angle = bd_pos_float1(data, "poleangle", "", "missing ik pole angle")?
-            out.chain_length = bd_pos_usize_field(data, "rootbone", "", "invalid ik chain length")?
-            out.iterations = bd_pos_usize_field(data, "iterations", "", "invalid ik iterations")?
-        } else {
-            return .Err(err_invalid("unexpected constraint kind"))
+            return .Ok(out)
         }
-        return .Ok(out)
+        .Err(e) => return .Err(blend_err_from(e)),
     }
-    if data_old != 0u64 && value.get(data_old) is .None {
-        return .Err(err_invalid("missing constraint data"))
-    }
-    return .Ok(out)
-}
-
-priv fn bd_pos_data_type(kind: i32) -> Option<str> {
-    if kind == CHILD_OF {
-        return .Some("bChildOfConstraint")
-    }
-    if kind == TRACK_TO {
-        return .Some("bTrackToConstraint")
-    }
-    if kind == IK {
-        return .Some("bKinematicConstraint")
-    }
-    if kind == LIMIT_ROTATION {
-        return .Some("bRotLimitConstraint")
-    }
-    if kind == LIMIT_LOCATION {
-        return .Some("bLocLimitConstraint")
-    }
-    if kind == LIMIT_SCALE {
-        return .Some("bSizeLimitConstraint")
-    }
-    if kind == COPY_ROTATION {
-        return .Some("bRotateLikeConstraint")
-    }
-    if kind == COPY_LOCATION {
-        return .Some("bLocateLikeConstraint")
-    }
-    if kind == COPY_SCALE {
-        return .Some("bSizeLikeConstraint")
-    }
-    if kind == DAMPED_TRACK {
-        return .Some("bDampTrackConstraint")
-    }
-    if kind == COPY_TRANSFORMS {
-        return .Some("bTransLikeConstraint")
-    }
-    return .None
-}
-
-priv fn bd_pos_validate_space(space: i32) -> Result<(), BlendError> {
-    if space == 0i32 || space == 1i32 || space == 2i32 || space == 3i32 || space == 5i32 || space == 6i32 {
-        return .Ok(())
-    }
-    return .Err(err_invalid("invalid constraint space"))
-}
-
-priv fn bd_pos_validate_euler_order(order: i32) -> Result<(), BlendError> {
-    if order >= 0i32 && order <= 6i32 {
-        return .Ok(())
-    }
-    return .Err(err_invalid("invalid constraint euler order"))
-}
-
-priv fn bd_pos_validate_track_axis(axis: i32) -> Result<(), BlendError> {
-    if axis >= 0i32 && axis <= 5i32 {
-        return .Ok(())
-    }
-    return .Err(err_invalid("invalid tracking axis"))
-}
-
-priv fn bd_pos_matrix4_from_flat(flat: [f32; 16]) -> [[f32; 4]; 4] {
-    let out: [[f32; 4]; 4] = [
-        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-    ]
-    let col = 0u64
-    while col < 4u64 {
-        let row = 0u64
-        while row < 4u64 {
-            out[col][row] = flat[col * 4u64 + row]
-            row = row + 1u64
-        }
-        col = col + 1u64
-    }
-    return out
-}
-
-priv fn bd_pos_find_field2(value: Value, n0: str, n1: str, error: str) -> Result<Value, BlendError> from { value } {
-    let first = value.field(n0)
-    if first is .Some(field) {
-        return .Ok(field)
-    }
-    if !n1.is_empty() {
-        let second = value.field(n1)
-        if second is .Some(alt) {
-            return .Ok(alt)
-        }
-    }
-    return .Err(err_invalid(error))
-}
-
-priv fn bd_pos_is_int_field(field: Value) -> bool {
-    let ty = field.ty
-    if ty == "char" || ty == "uchar" || ty == "short" || ty == "ushort" || ty == "int" || ty == "uint" || ty == "long" || ty == "ulong" || ty == "bool" || ty == "int8_t" || ty == "uint8_t" || ty == "int16_t" || ty == "uint16_t" || ty == "int32_t" || ty == "uint32_t" || ty == "int64_t" || ty == "uint64_t" || ty == "size_t" || ty == "ssize_t" {
-        return true
-    }
-    return false
-}
-
-priv fn bd_pos_int_field(value: Value, n0: str, n1: str, error: str) -> Result<i64, BlendError> {
-    let field = bd_pos_find_field2(value, n0, n1, error)?
-    if !bd_pos_is_int_field(field) {
-        return .Err(err_invalid(error))
-    }
-    let n = field.data.len()
-    if !(n == 1u64 || n == 2u64 || n == 4u64 || n == 8u64) {
-        return .Err(err_invalid(error))
-    }
-    return .Ok(field.int(""))
-}
-
-priv fn bd_pos_i32_field(value: Value, n0: str, n1: str, error: str) -> Result<i32, BlendError> {
-    let v = bd_pos_int_field(value, n0, n1, error)?
-    if v < -2147483648i64 || v > 2147483647i64 {
-        return .Err(err_invalid(error))
-    }
-    return .Ok(v.to_i32())
-}
-
-priv fn bd_pos_usize_field(value: Value, n0: str, n1: str, error: str) -> Result<u64, BlendError> {
-    let v = bd_pos_int_field(value, n0, n1, error)?
-    if v < 0i64 {
-        return .Err(err_invalid(error))
-    }
-    return .Ok(v.to_u64())
-}
-
-priv fn bd_pos_validate_float(field: Value, count: u64, error: str) -> Result<(), BlendError> {
-    if field.ty != "float" || field.data.len() != count * 4u64 {
-        return .Err(err_invalid(error))
-    }
-    let i = 0u64
-    while i < count {
-        let v = bl_load_f32_le(field.data, i * 4u64)
-        if !std.f32.is_finite(v) {
-            return .Err(err_invalid("non-finite pose float"))
-        }
-        i = i + 1u64
-    }
-    return .Ok(())
-}
-
-priv fn bd_pos_float1(value: Value, n0: str, n1: str, error: str) -> Result<f32, BlendError> {
-    let field = bd_pos_find_field2(value, n0, n1, error)?
-    bd_pos_validate_float(field, 1u64, error)?
-    return .Ok(bl_load_f32_le(field.data, 0u64))
-}
-
-priv fn bd_pos_float3(value: Value, n0: str, n1: str, error: str) -> Result<[f32; 3], BlendError> {
-    let field = bd_pos_find_field2(value, n0, n1, error)?
-    bd_pos_validate_float(field, 3u64, error)?
-    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
-    let i = 0u64
-    while i < 3u64 {
-        out[i] = bl_load_f32_le(field.data, i * 4u64)
-        i = i + 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_pos_float4(value: Value, n0: str, n1: str, error: str) -> Result<[f32; 4], BlendError> {
-    let field = bd_pos_find_field2(value, n0, n1, error)?
-    bd_pos_validate_float(field, 4u64, error)?
-    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-    let i = 0u64
-    while i < 4u64 {
-        out[i] = bl_load_f32_le(field.data, i * 4u64)
-        i = i + 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_pos_float16(value: Value, n0: str, n1: str, error: str) -> Result<[f32; 16], BlendError> {
-    let field = bd_pos_find_field2(value, n0, n1, error)?
-    bd_pos_validate_float(field, 16u64, error)?
-    let out: [f32; 16] = [
-        0.0f32, 0.0f32, 0.0f32, 0.0f32,
-        0.0f32, 0.0f32, 0.0f32, 0.0f32,
-        0.0f32, 0.0f32, 0.0f32, 0.0f32,
-        0.0f32, 0.0f32, 0.0f32, 0.0f32
-    ]
-    let i = 0u64
-    while i < 16u64 {
-        out[i] = bl_load_f32_le(field.data, i * 4u64)
-        i = i + 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_pos_string_field(value: Value, n0: str, n1: str, error: str) -> Result<str, BlendError> {
-    let field = bd_pos_find_field2(value, n0, n1, error)?
-    if field.ty != "char" {
-        return .Err(err_invalid(error))
-    }
-    let bytes = field.data
-    if bytes.len() == 0u64 {
-        return .Err(err_invalid(error))
-    }
-    let end = bytes.len()
-    let found = false
-    let i = 0u64
-    while i < bytes.len() {
-        if bytes[i] == 0u8 {
-            end = i
-            found = true
-            break
-        }
-        i = i + 1u64
-    }
-    if !found {
-        return .Err(err_invalid("unterminated pose string"))
-    }
-    let parsed = try {
-        std.text.from_utf8_slice(bytes[0u64..end])?
-    } catch {
-        std.Malformed { .. } => {
-            return .Err(err_invalid("invalid pose string"))
-        }
-    }
-    return .Ok(parsed)
-}
-
-priv fn bd_pos_ptr_field(value: Value, name: str, error: str) -> Result<u64, BlendError> {
-    let field_opt = value.field(name)
-    if field_opt is .None {
-        return .Err(err_invalid(error))
-    }
-    let .Some(field) = field_opt else {
-        return .Err(err_invalid(error))
-    }
-    if field.ty == "float" || field.ty == "double" || bd_pos_is_int_field(field) {
-        return .Err(err_invalid(error))
-    }
-    if field.data.len() != value.file.header.pointer_size {
-        return .Err(err_invalid(error))
-    }
-    return .Ok(field.ptr(""))
-}
-
-priv fn bd_pos_list_items(owner: Value, list_name: str, item_type: str, error: str) -> Result<Vec<Value>, BlendError> from { owner } {
-    let list_opt = owner.field(list_name)
-    if list_opt is .None {
-        return .Err(err_invalid(error))
-    }
-    let .Some(list) = list_opt else {
-        return .Err(err_invalid(error))
-    }
-    if list.ty != "ListBase" {
-        return .Err(err_invalid(error))
-    }
-    let first = bd_pos_ptr_field(list, "first", error)?
-    let last = bd_pos_ptr_field(list, "last", error)?
-    if first == 0u64 {
-        if last != 0u64 {
-            return .Err(err_invalid("invalid pose list tail"))
-        }
-        let empty = Vec.new<Value>()
-        return .Ok(empty)
-    }
-    if last == 0u64 {
-        return .Err(err_invalid("invalid pose list tail"))
-    }
-    let seen = Set.new<u64>()
-    let current = first
-    let items = Vec.new<Value>()
-    let tail = 0u64
-    while current != 0u64 {
-        if !seen.insert(current) {
-            return .Err(err_invalid("cyclic pose list"))
-        }
-        let item_opt = owner.get(current)
-        if item_opt is .None {
-            return .Err(err_invalid("missing pose list item"))
-        }
-        let .Some(item) = item_opt else {
-            return .Err(err_invalid("missing pose list item"))
-        }
-        if item.ty != item_type {
-            return .Err(err_invalid("wrong pose list item type"))
-        }
-        tail = current
-        items.push(item)
-        current = bd_pos_ptr_field(item, "next", "missing pose list link")?
-    }
-    if tail != last {
-        return .Err(err_invalid("invalid pose list tail"))
-    }
-    return .Ok(items)
-}
-
-// ------------------------------------------------------------- shape keys
-
-priv const bd_shp_key_relative: i64 = 1i64
-priv const bd_shp_keyblock_mute: i64 = 1i64
-priv const bd_shp_float3_size: i64 = 12i64
-
-priv fn bd_shp_first_non_pointer(value: Value, names: [str]) -> Option<Value> from { value } {
-    for name in names {
-        let o = value.field(name)
-        if o is .Some(f) {
-            if !f.pointer {
-                return .Some(f)
-            }
-        }
-    }
-    return .None
-}
-
-priv fn bd_shp_field_int(value: Value, names: [str]) -> i64 {
-    let o = bd_shp_first_non_pointer(value, names)
-    if o is .Some(f) {
-        return f.int("")
-    }
-    return 0i64
-}
-
-priv fn bd_shp_field_float(value: Value, names: [str]) -> f32 {
-    let o = bd_shp_first_non_pointer(value, names)
-    if o is .Some(f) {
-        return f.float("")
-    }
-    return 0.0f32
-}
-
-priv fn bd_shp_field_string(value: Value, names: [str]) -> str {
-    for name in names {
-        let o = value.field(name)
-        if o is .Some(f) {
-            if !f.pointer {
-                return value.string(name)
-            }
-        }
-    }
-    return ""
-}
-
-priv fn bd_shp_load_f32(e: Endian, bytes: [u8], at: u64) -> f32 {
-    if e == Endian.Little {
-        return bl_load_f32_le(bytes, at)
-    }
-    return bl_load_f32_be(bytes, at)
-}
-
-priv fn bd_shp_read_positions(block: Value, count: u64, elemsize: i64) -> Result<Vec<[f32; 3]>, BlendError> {
-    let positions = Vec.new<[f32; 3]>()
-    if count == 0u64 {
-        return .Ok(positions)
-    }
-    if elemsize != bd_shp_float3_size {
-        return .Err(err_invalid("unsupported shape key element size"))
-    }
-    let .Some(needed) = bl_checked_mul(count, 12u64) else {
-        return .Err(err_invalid("shape key data too large"))
-    }
-    if block.ptr("data") == 0u64 {
-        return .Err(err_invalid("missing shape key data"))
-    }
-    let .Some(bytes) = block.data_bytes("data") else {
-        return .Err(err_invalid("missing shape key data"))
-    }
-    if bytes.len() < needed {
-        return .Err(err_invalid("truncated shape key data"))
-    }
-    let e = block.file.header.endian
-    let i = 0u64
-    while i < count {
-        let at = i * 12u64
-        positions.push([
-            bd_shp_load_f32(e, bytes, at),
-            bd_shp_load_f32(e, bytes, at + 4u64),
-            bd_shp_load_f32(e, bytes, at + 8u64)
-        ])
-        i = i + 1u64
-    }
-    for p in positions {
-        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
-            return .Err(err_invalid("invalid shape position"))
-        }
-    }
-    return .Ok(positions)
-}
-
-priv fn bd_shp_parse_block(block: Value, elemsize: i64) -> Result<KeyBlock, BlendError> {
-    let relative: u64 = 0u64
-    let rel_opt = bd_shp_first_non_pointer(block, ["relative"])
-    if rel_opt is .Some(field) {
-        let value = field.int("")
-        if value < 0i64 {
-            return .Err(err_invalid("negative shape key relative index"))
-        }
-        relative = value.to_u64()
-    }
-    let totelem: u64 = 0u64
-    let tot_opt = bd_shp_first_non_pointer(block, ["totelem"])
-    if tot_opt is .Some(field) {
-        let value = field.int("")
-        if value < 0i64 {
-            return .Err(err_invalid("negative shape key element count"))
-        }
-        totelem = value.to_u64()
-    }
-    let positions = bd_shp_read_positions(block, totelem, elemsize)?
-    let interp_raw = bd_shp_field_int(block, ["type", "interpolation"])
-    let interpolation: i32 = 0i32
-    if interp_raw >= -2147483648i64 && interp_raw <= 2147483647i64 {
-        interpolation = interp_raw.to_i32()
-    }
-    let flag = bd_shp_field_int(block, ["flag"])
-    let muted = (flag & bd_shp_keyblock_mute) != 0i64
-    let kb = KeyBlock {
-        name: bd_shp_field_string(block, ["name"]),
-        positions: positions,
-        relative: relative,
-        value: bd_shp_field_float(block, ["curval", "value"]),
-        slider_min: bd_shp_field_float(block, ["slidermin", "slider_min"]),
-        slider_max: bd_shp_field_float(block, ["slidermax", "slider_max"]),
-        position: bd_shp_field_float(block, ["pos", "position"]),
-        interpolation: interpolation,
-        muted: muted,
-        vertex_group: bd_shp_field_string(block, ["vgroup", "vertex_group"])
-    }
-    return .Ok(kb)
 }
 
 pub fn shape_keys_read(mesh: Value) -> Result<Option<ShapeKeys>, BlendError> {
-    let key: Value = mesh
-    if mesh.ty != "Key" {
-        if mesh.ptr("key") == 0u64 {
-            return .Ok(.None)
-        }
-        let .Some(resolved) = mesh.follow("key") else {
-            return .Err(err_invalid("missing shape key data"))
-        }
-        key = resolved
-    }
-    if key.ty != "Key" {
-        return .Err(err_invalid("invalid shape key data"))
-    }
-
-    let relative = bd_shp_field_int(key, ["type", "relative"]) == bd_shp_key_relative
-    let time = bd_shp_field_float(key, ["ctime", "time"])
-    if !std.f32.is_finite(time) {
-        return .Err(err_invalid("invalid shape time"))
-    }
-    let elemsize = bd_shp_field_int(key, ["elemsize", "elem_size"])
-    if elemsize != 0i64 && elemsize != bd_shp_float3_size {
-        return .Err(err_invalid("unsupported shape key element size"))
-    }
-
-    let has_declared = false
-    let declared: u64 = 0u64
-    let declared_opt = bd_shp_first_non_pointer(key, ["totkey"])
-    if declared_opt is .Some(field) {
-        let value = field.int("")
-        if value < 0i64 {
-            return .Err(err_invalid("invalid shape key block count"))
-        }
-        declared = value.to_u64()
-        has_declared = true
-    }
-    let refkey = key.ptr("refkey")
-
-    let blocks = Vec.new<KeyBlock>()
-    let olds = Vec.new<u64>()
-    let items = key.list("block")
-    for item in items {
-        if has_declared && blocks.len() >= declared {
-            return .Err(err_invalid("shape key block count mismatch"))
-        }
-        if item.ty != "KeyBlock" {
-            return .Err(err_invalid("invalid shape key block"))
-        }
-        let block = bd_shp_parse_block(item, elemsize)?
-        olds.push(item.old)
-        blocks.push(block)
-    }
-    if has_declared && blocks.len() != declared {
-        return .Err(err_invalid("shape key block count mismatch"))
-    }
-
-    let basis: u64 = 0u64
-    if !blocks.is_empty() {
-        let i = 0u64
-        while i < olds.len() {
-            if olds[i] == refkey {
-                basis = i
-                break
+    match ba_blend.shape_keys_read(mesh.raw) {
+        .Ok(opt) => {
+            let mapped: Option<ShapeKeys> = match opt {
+                .Some(s) => .Some(bdc_shape_keys_from_blend(move s)),
+                .None => .None,
             }
-            i += 1u64
+            return .Ok(mapped)
         }
+        .Err(e) => return .Err(blend_err_from(e)),
     }
-
-    let keys = ShapeKeys {
-        old: key.old,
-        name: key.id_name(),
-        relative: relative,
-        time: time,
-        basis: basis,
-        blocks: blocks
-    }
-    return .Ok(.Some(keys))
-}
-
-// ------------------------------------------------------------- material data
-
-priv fn bd_mat_find_socket(sockets: [Socket], name: str) -> Option<view Socket> from { sockets } {
-    let i = 0u64
-    while i < sockets.len() {
-        if sockets[i].identifier == name {
-            return .Some(sockets[i])
-        }
-        i += 1u64
-    }
-    let j = 0u64
-    while j < sockets.len() {
-        if sockets[j].name == name {
-            return .Some(sockets[j])
-        }
-        j += 1u64
-    }
-    let k = 0u64
-    while k < sockets.len() {
-        if sockets[k].idname == name {
-            return .Some(sockets[k])
-        }
-        k += 1u64
-    }
-    .None
-}
-
-priv fn bd_mat_find_socket_first2(sockets: [Socket], first: str, second: str) -> Option<view Socket> from { sockets } {
-    if bd_mat_find_socket(sockets, first) is .Some(s) {
-        return .Some(s)
-    }
-    bd_mat_find_socket(sockets, second)
-}
-
-priv fn bd_mat_input_f32(sockets: [Socket], name: str) -> f32 {
-    if bd_mat_find_socket(sockets, name) is .Some(s) {
-        return Socket.float(s)
-    }
-    0.0f32
-}
-
-priv fn bd_mat_input_color(sockets: [Socket], name: str) -> [f32; 4] {
-    if bd_mat_find_socket(sockets, name) is .Some(s) {
-        return Socket.color(s)
-    }
-    [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-}
-
-priv fn bd_mat_input_vector(sockets: [Socket], name: str) -> [f32; 3] {
-    if bd_mat_find_socket(sockets, name) is .Some(s) {
-        return Socket.vector(s)
-    }
-    [0.0f32, 0.0f32, 0.0f32]
-}
-
-priv fn bd_mat_input_bool(sockets: [Socket], name: str) -> bool {
-    if bd_mat_find_socket(sockets, name) is .Some(s) {
-        return Socket.bool_value(s)
-    }
-    false
-}
-
-priv fn bd_mat_read_socket_value(value: Value) -> SocketValue {
-    let .Some(block) = value.follow("default_value") else {
-        return SocketValue.None
-    }
-    if block.ty == "bNodeSocketValueFloat" {
-        return SocketValue.Float(block.float("value"))
-    }
-    if block.ty == "bNodeSocketValueInt" {
-        return SocketValue.Int(block.int("value").to_i32())
-    }
-    if block.ty == "bNodeSocketValueBoolean" {
-        return SocketValue.Bool(block.int("value") != 0i64)
-    }
-    if block.ty == "bNodeSocketValueVector" {
-        return SocketValue.Vector(block.floats4("value"))
-    }
-    if block.ty == "bNodeSocketValueRGBA" {
-        return SocketValue.Color(block.floats4("value"))
-    }
-    if block.ty == "bNodeSocketValueString" {
-        return SocketValue.String(block.string("value"))
-    }
-    if block.ty == "bNodeSocketValueMenu" {
-        return SocketValue.Menu(block.int("value").to_i32())
-    }
-    if block.ty == "bNodeSocketValueImage" {
-        return SocketValue.Image(block.ptr("value"))
-    }
-    if block.ty == "bNodeSocketValueObject" {
-        return SocketValue.Object(block.ptr("value"))
-    }
-    if block.ty == "bNodeSocketValueMaterial" {
-        return SocketValue.Material(block.ptr("value"))
-    }
-    if block.ty == "bNodeSocketValueTexture" {
-        return SocketValue.Texture(block.ptr("value"))
-    }
-    return SocketValue.None
-}
-
-priv fn bd_mat_read_socket(value: Value) -> Socket {
-    let old = value.old
-    let identifier = value.string("identifier")
-    let name = value.string("name")
-    let idname = value.string("idname")
-    let type_code = value.int("type").to_i32()
-    let flag = value.int("flag").to_i32()
-    let in_out = value.int("in_out").to_i32()
-    let default = bd_mat_read_socket_value(value)
-    return Socket {
-        old: old,
-        identifier: identifier,
-        name: name.clone(),
-        idname: idname.clone(),
-        type_code: type_code,
-        flag: flag,
-        in_out: in_out,
-        is_input: (in_out & 1i32) != 0i32,
-        is_output: (in_out & 2i32) != 0i32,
-        linked: (flag & 4i32) != 0i32,
-        default: default
-    }
-}
-
-priv fn bd_mat_follow_string(v: Value, field_name: str, sub: str) -> str {
-    if v.follow(field_name) is .Some(x) {
-        return x.string(sub)
-    }
-    ""
-}
-
-priv fn bd_mat_read_link(value: Value) -> Link {
-    let old = value.old
-    let from_node = value.ptr("fromnode")
-    let to_node = value.ptr("tonode")
-    let from_socket = value.ptr("fromsock")
-    let to_socket = value.ptr("tosock")
-    let from_node_name = bd_mat_follow_string(value, "fromnode", "name")
-    let to_node_name = bd_mat_follow_string(value, "tonode", "name")
-    let from_socket_name = bd_mat_follow_string(value, "fromsock", "name")
-    let to_socket_name = bd_mat_follow_string(value, "tosock", "name")
-    let from_socket_identifier = bd_mat_follow_string(value, "fromsock", "identifier")
-    let to_socket_identifier = bd_mat_follow_string(value, "tosock", "identifier")
-    let flag = value.int("flag").to_i32()
-    let multi_input_index = value.int("multi_input_socket_index").to_i32()
-    return Link {
-        old: old,
-        from_node: from_node,
-        to_node: to_node,
-        from_socket: from_socket,
-        to_socket: to_socket,
-        from_node_name: from_node_name,
-        to_node_name: to_node_name,
-        from_socket_name: from_socket_name,
-        to_socket_name: to_socket_name,
-        from_socket_identifier: from_socket_identifier,
-        to_socket_identifier: to_socket_identifier,
-        flag: flag,
-        multi_input_index: multi_input_index,
-        muted: (flag & 16i32) != 0i32
-    }
-}
-
-priv fn bd_mat_read_principled(value: Value, name: str, inputs: [Socket]) -> PrincipledBsdf {
-    let base_color = bd_mat_input_color(inputs, "Base Color")
-    if base_color[0] == 0.0f32 && base_color[1] == 0.0f32 && base_color[2] == 0.0f32 && base_color[3] == 0.0f32 && bd_mat_find_socket(inputs, "Base Color") is .None {
-        base_color = [0.8f32, 0.8f32, 0.8f32, 1.0f32]
-    }
-    return PrincipledBsdf {
-        old: value.old,
-        name: name.clone(),
-        base_color: base_color,
-        metallic: bd_mat_input_f32(inputs, "Metallic"),
-        roughness: bd_mat_input_f32(inputs, "Roughness"),
-        ior: bd_mat_input_f32(inputs, "IOR"),
-        alpha: bd_mat_input_f32(inputs, "Alpha"),
-        normal: bd_mat_input_vector(inputs, "Normal"),
-        weight: bd_mat_input_f32(inputs, "Weight"),
-        diffuse_roughness: bd_mat_input_f32(inputs, "Diffuse Roughness"),
-        subsurface_weight: bd_mat_input_f32(inputs, "Subsurface Weight"),
-        subsurface_radius: bd_mat_input_vector(inputs, "Subsurface Radius"),
-        subsurface_scale: bd_mat_input_f32(inputs, "Subsurface Scale"),
-        subsurface_ior: bd_mat_input_f32(inputs, "Subsurface IOR"),
-        subsurface_anisotropy: bd_mat_input_f32(inputs, "Subsurface Anisotropy"),
-        specular_ior_level: bd_mat_input_f32(inputs, "Specular IOR Level"),
-        specular_tint: bd_mat_input_color(inputs, "Specular Tint"),
-        anisotropic: bd_mat_input_f32(inputs, "Anisotropic"),
-        anisotropic_rotation: bd_mat_input_f32(inputs, "Anisotropic Rotation"),
-        tangent: bd_mat_input_vector(inputs, "Tangent"),
-        transmission_weight: bd_mat_input_f32(inputs, "Transmission Weight"),
-        transmission_dispersion: bd_mat_input_f32(inputs, "Transmission Dispersion"),
-        transmission_dispersion_scale: bd_mat_input_f32(inputs, "Transmission Dispersion Scale"),
-        transmission_dispersion_abbe_number: bd_mat_input_f32(inputs, "Transmission Dispersion Abbe Number"),
-        coat_weight: bd_mat_input_f32(inputs, "Coat Weight"),
-        coat_roughness: bd_mat_input_f32(inputs, "Coat Roughness"),
-        coat_ior: bd_mat_input_f32(inputs, "Coat IOR"),
-        coat_tint: bd_mat_input_color(inputs, "Coat Tint"),
-        coat_normal: bd_mat_input_vector(inputs, "Coat Normal"),
-        sheen_weight: bd_mat_input_f32(inputs, "Sheen Weight"),
-        sheen_roughness: bd_mat_input_f32(inputs, "Sheen Roughness"),
-        sheen_tint: bd_mat_input_color(inputs, "Sheen Tint"),
-        emission_color: bd_mat_input_color(inputs, "Emission Color"),
-        emission_strength: bd_mat_input_f32(inputs, "Emission Strength"),
-        thin_wall: bd_mat_input_bool(inputs, "Thin Wall"),
-        thin_film_thickness: bd_mat_input_f32(inputs, "Thin Film Thickness"),
-        thin_film_ior: bd_mat_input_f32(inputs, "Thin Film IOR"),
-        inputs: inputs.to_vec()
-    }
-}
-
-priv fn bd_mat_opt_int(storage: Option<Value>, name: str) -> i64 {
-    if storage is .Some(s) {
-        return s.int(name)
-    }
-    0i64
-}
-
-priv fn bd_mat_opt_float(storage: Option<Value>, name: str) -> f32 {
-    if storage is .Some(s) {
-        return s.float(name)
-    }
-    0.0f32
-}
-
-priv fn bd_mat_clamp_u8(x: i64) -> u8 {
-    if x < 0i64 {
-        return 0u8
-    }
-    if x > 255i64 {
-        return 255u8
-    }
-    x.to_u8()
-}
-
-priv fn bd_mat_read_noise(value: Value, name: str, inputs: [Socket]) -> Noise {
-    let storage = value.follow("storage")
-    return Noise {
-        old: value.old,
-        name: name.clone(),
-        dimensions: bd_mat_opt_int(storage, "dimensions").to_i32(),
-        noise_type: bd_mat_clamp_u8(bd_mat_opt_int(storage, "type")),
-        normalize: bd_mat_opt_int(storage, "normalize") != 0i64,
-        vector: bd_mat_input_vector(inputs, "Vector"),
-        scale: bd_mat_input_f32(inputs, "Scale"),
-        detail: bd_mat_input_f32(inputs, "Detail"),
-        roughness: bd_mat_input_f32(inputs, "Roughness"),
-        lacunarity: bd_mat_input_f32(inputs, "Lacunarity"),
-        offset: bd_mat_input_f32(inputs, "Offset"),
-        gain: bd_mat_input_f32(inputs, "Gain"),
-        distortion: bd_mat_input_f32(inputs, "Distortion")
-    }
-}
-
-priv fn bd_mat_read_wave(value: Value, name: str, inputs: [Socket]) -> Wave {
-    let storage = value.follow("storage")
-    return Wave {
-        old: value.old,
-        name: name.clone(),
-        wave_type: bd_mat_opt_int(storage, "wave_type").to_i32(),
-        bands_direction: bd_mat_opt_int(storage, "bands_direction").to_i32(),
-        rings_direction: bd_mat_opt_int(storage, "rings_direction").to_i32(),
-        wave_profile: bd_mat_opt_int(storage, "wave_profile").to_i32(),
-        scale: bd_mat_input_f32(inputs, "Scale"),
-        distortion: bd_mat_input_f32(inputs, "Distortion"),
-        detail: bd_mat_input_f32(inputs, "Detail"),
-        detail_scale: bd_mat_input_f32(inputs, "Detail Scale"),
-        detail_roughness: bd_mat_input_f32(inputs, "Detail Roughness"),
-        phase_offset: bd_mat_input_f32(inputs, "Phase Offset")
-    }
-}
-
-priv fn bd_mat_read_image(value: Value, name: str) -> ImageTexture {
-    let storage = value.follow("storage")
-    let image_old = value.ptr("id")
-    let image_name: Option<str> = .None
-    if value.follow("id") is .Some(id) {
-        let nm = id.id_name()
-        if !nm.is_empty() {
-            image_name = .Some(nm)
-        }
-    }
-    return ImageTexture {
-        old: value.old,
-        name: name.clone(),
-        image_name: image_name.clone(),
-        image: image_name.clone(),
-        image_old: image_old,
-        projection: bd_mat_opt_int(storage, "projection").to_i32(),
-        interpolation: bd_mat_opt_int(storage, "interpolation").to_i32(),
-        extension: bd_mat_opt_int(storage, "extension").to_i32(),
-        projection_blend: bd_mat_opt_float(storage, "projection_blend"),
-        color_space: bd_mat_opt_int(storage, "color_space").to_i32()
-    }
-}
-
-priv fn bd_mat_read_color_ramp(value: Value, name: str) -> ColorRamp {
-    let storage_opt = value.follow("storage")
-    if storage_opt is .None {
-        return ColorRamp {
-            old: value.old,
-            name: name.clone(),
-            storage_old: 0u64,
-            interpolation: 0u8,
-            hue_interpolation: 0u8,
-            color_mode: 0u8,
-            active: 0u64,
-            stops: Vec.new<RampStop>()
-        }
-    }
-    let .Some(storage) = storage_opt else {
-        return ColorRamp {
-            old: value.old,
-            name: name.clone(),
-            storage_old: 0u64,
-            interpolation: 0u8,
-            hue_interpolation: 0u8,
-            color_mode: 0u8,
-            active: 0u64,
-            stops: Vec.new<RampStop>()
-        }
-    }
-    let total_i = storage.int("tot")
-    let total = if total_i < 0i64 { 0u64 } else if total_i > 32i64 { 32u64 } else { total_i.to_u64() }
-    let active_i = storage.int("cur")
-    let active = if active_i < 0i64 { 0u64 } else if active_i > 31i64 { 31u64 } else { active_i.to_u64() }
-    let data_opt = storage.field("data")
-    if data_opt is .Some(data) {
-        if data.count < total {
-            total = data.count
-        }
-    } else {
-        total = 0u64
-    }
-    let stops = Vec.with_capacity<RampStop>(total)
-    if data_opt is .Some(data) {
-        let index = 0u64
-        while index < total {
-            if data.at(index) is .Some(stop) {
-                let position = stop.float("pos")
-                stops.push(RampStop {
-                    position: position,
-                    pos: position,
-                    color: [
-                        stop.float("r"),
-                        stop.float("g"),
-                        stop.float("b"),
-                        stop.float("a")
-                    ]
-                })
-            } else {
-                break
-            }
-            index += 1u64
-        }
-    }
-    return ColorRamp {
-        old: value.old,
-        name: name.clone(),
-        storage_old: storage.old,
-        interpolation: bd_mat_clamp_u8(storage.int("ipotype")),
-        hue_interpolation: bd_mat_clamp_u8(storage.int("ipotype_hue")),
-        color_mode: bd_mat_clamp_u8(storage.int("color_mode")),
-        active: active,
-        stops: stops
-    }
-}
-
-priv fn bd_mat_read_bump(value: Value, name: str, inputs: [Socket]) -> Bump {
-    return Bump {
-        old: value.old,
-        name: name.clone(),
-        invert: value.int("custom1") != 0i64,
-        strength: bd_mat_input_f32(inputs, "Strength"),
-        distance: bd_mat_input_f32(inputs, "Distance"),
-        filter_width: bd_mat_input_f32(inputs, "Filter Width"),
-        height: bd_mat_input_f32(inputs, "Height"),
-        normal: bd_mat_input_vector(inputs, "Normal")
-    }
-}
-
-priv fn bd_mat_read_mix(value: Value, name: str, inputs: [Socket]) -> Mix {
-    let legacy = value.string("idname") == "ShaderNodeMixRGB"
-    let storage_opt: Option<Value> = .None
-    if value.follow("storage") is .Some(s) {
-        if s.ty == "NodeShaderMix" {
-            storage_opt = .Some(s)
-        }
-    }
-    let data_type: i32 = if storage_opt is .Some(s) {
-        s.int("data_type").to_i32()
-    } else if legacy {
-        SOCK_RGBA
-    } else {
-        SOCK_FLOAT
-    }
-    let factor_mode: i32 = if storage_opt is .Some(s) {
-        s.int("factor_mode").to_i32()
-    } else {
-        0i32
-    }
-    let clamp_factor: bool = if storage_opt is .Some(s) {
-        s.int("clamp_factor") != 0i64
-    } else {
-        false
-    }
-    let clamp_result: bool = if storage_opt is .Some(s) {
-        s.int("clamp_result") != 0i64
-    } else if legacy && (value.int("custom2") & 2i64) != 0i64 {
-        true
-    } else {
-        false
-    }
-    let blend_type: i32 = if storage_opt is .Some(s) {
-        s.int("blend_type").to_i32()
-    } else if legacy {
-        value.int("custom1").to_i32()
-    } else {
-        0i32
-    }
-    let factor: f32 = 0.0f32
-    if legacy {
-        if bd_mat_find_socket_first2(inputs, "Fac", "Factor") is .Some(s) {
-            factor = Socket.float(s)
-        }
-    } else if data_type == SOCK_VECTOR && factor_mode != 0i32 {
-        if bd_mat_find_socket(inputs, "Factor_Vector") is .Some(s) {
-            factor = Socket.float(s)
-        }
-    } else {
-        if bd_mat_find_socket(inputs, "Factor_Float") is .Some(s) {
-            factor = Socket.float(s)
-        } else if bd_mat_find_socket_first2(inputs, "Factor", "Fac") is .Some(s2) {
-            factor = Socket.float(s2)
-        }
-    }
-    let factor_vector: [f32; 3] = if bd_mat_find_socket(inputs, "Factor_Vector") is .Some(s) {
-        Socket.vector(s)
-    } else {
-        [0.0f32, 0.0f32, 0.0f32]
-    }
-    let a_float: f32 = if bd_mat_find_socket_first2(inputs, "A_Float", "A") is .Some(s) {
-        if s.type_code == SOCK_FLOAT { Socket.float(s) } else { 0.0f32 }
-    } else {
-        0.0f32
-    }
-    let b_float: f32 = if bd_mat_find_socket_first2(inputs, "B_Float", "B") is .Some(s) {
-        if s.type_code == SOCK_FLOAT { Socket.float(s) } else { 0.0f32 }
-    } else {
-        0.0f32
-    }
-    let a_vector: [f32; 3] = if bd_mat_find_socket(inputs, "A_Vector") is .Some(s) {
-        Socket.vector(s)
-    } else if bd_mat_find_socket(inputs, "A") is .Some(s2) {
-        if s2.type_code == SOCK_VECTOR { Socket.vector(s2) } else { [0.0f32, 0.0f32, 0.0f32] }
-    } else {
-        [0.0f32, 0.0f32, 0.0f32]
-    }
-    let b_vector: [f32; 3] = if bd_mat_find_socket(inputs, "B_Vector") is .Some(s) {
-        Socket.vector(s)
-    } else if bd_mat_find_socket(inputs, "B") is .Some(s2) {
-        if s2.type_code == SOCK_VECTOR { Socket.vector(s2) } else { [0.0f32, 0.0f32, 0.0f32] }
-    } else {
-        [0.0f32, 0.0f32, 0.0f32]
-    }
-    let a_color: [f32; 4] = if legacy {
-        if bd_mat_find_socket_first2(inputs, "Color1", "A") is .Some(s) {
-            Socket.color(s)
-        } else {
-            [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-        }
-    } else if bd_mat_find_socket(inputs, "A_Color") is .Some(s) {
-        Socket.color(s)
-    } else if bd_mat_find_socket(inputs, "A") is .Some(s2) {
-        if s2.type_code == SOCK_RGBA { Socket.color(s2) } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
-    } else {
-        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-    }
-    let b_color: [f32; 4] = if legacy {
-        if bd_mat_find_socket_first2(inputs, "Color2", "B") is .Some(s) {
-            Socket.color(s)
-        } else {
-            [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-        }
-    } else if bd_mat_find_socket(inputs, "B_Color") is .Some(s) {
-        Socket.color(s)
-    } else if bd_mat_find_socket(inputs, "B") is .Some(s2) {
-        if s2.type_code == SOCK_RGBA { Socket.color(s2) } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
-    } else {
-        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-    }
-    return Mix {
-        old: value.old,
-        name: name.clone(),
-        data_type: data_type,
-        factor_mode: factor_mode,
-        clamp_factor: clamp_factor,
-        clamp_result: clamp_result,
-        blend_type: blend_type,
-        factor: factor,
-        factor_vector: factor_vector,
-        a_float: a_float,
-        b_float: b_float,
-        a_vector: a_vector,
-        b_vector: b_vector,
-        a_color: a_color,
-        b_color: b_color
-    }
-}
-
-priv fn bd_mat_read_mapping(value: Value, name: str, inputs: [Socket]) -> Mapping {
-    return Mapping {
-        old: value.old,
-        name: name.clone(),
-        mapping_type: value.int("custom1").to_i32(),
-        vector: bd_mat_input_vector(inputs, "Vector"),
-        location: bd_mat_input_vector(inputs, "Location"),
-        rotation: bd_mat_input_vector(inputs, "Rotation"),
-        scale: bd_mat_input_vector(inputs, "Scale")
-    }
-}
-
-priv fn bd_mat_read_tex_coord(value: Value, name: str) -> TexCoord {
-    let object_ptr = value.ptr("id")
-    let object_name: Option<str> = .None
-    if value.follow("id") is .Some(id) {
-        let nm = id.id_name()
-        if !nm.is_empty() {
-            object_name = .Some(nm)
-        }
-    }
-    let object: Option<u64> = if object_ptr != 0u64 { .Some(object_ptr) } else { .None }
-    return TexCoord {
-        old: value.old,
-        name: name.clone(),
-        object: object,
-        object_name: object_name,
-        from_instancer: value.int("custom1") != 0i64
-    }
-}
-
-priv fn bd_mat_read_node(value: Value, mut sockets: Set<u64>) -> Node {
-    let old = value.old
-    let name = value.string("name")
-    let idname = value.string("idname")
-    let label = value.string("label")
-    let node_type = value.int("type").to_i16()
-    let identifier = value.int("identifier").to_i32()
-    let flag = value.int("flag").to_i32()
-    let location = value.floats2("location")
-    let width = value.float("width")
-    let height = value.float("height")
-    let custom1 = value.int("custom1").to_i16()
-    let custom2 = value.int("custom2").to_i16()
-    let custom3 = value.float("custom3")
-    let custom4 = value.float("custom4")
-    let id = value.ptr("id")
-    let inputs = Vec.new<Socket>()
-    let in_list = value.list("inputs")
-    let ii = 0u64
-    while ii < in_list.len() {
-        let s = in_list[ii]
-        if s.ty != "bNodeSocket" {
-            break
-        }
-        if !sockets.insert(s.old) {
-            break
-        }
-        inputs.push(bd_mat_read_socket(s))
-        ii += 1u64
-    }
-    let outputs = Vec.new<Socket>()
-    let out_list = value.list("outputs")
-    let oi = 0u64
-    while oi < out_list.len() {
-        let s = out_list[oi]
-        if s.ty != "bNodeSocket" {
-            break
-        }
-        if !sockets.insert(s.old) {
-            break
-        }
-        outputs.push(bd_mat_read_socket(s))
-        oi += 1u64
-    }
-    let node = Node {
-        old: old,
-        name: name.clone(),
-        idname: idname.clone(),
-        label: label,
-        node_type: node_type,
-        identifier: identifier,
-        flag: flag,
-        location: location,
-        width: width,
-        height: height,
-        custom1: custom1,
-        custom2: custom2,
-        custom3: custom3,
-        custom4: custom4,
-        id: id,
-        inputs: inputs,
-        outputs: outputs,
-        principled: .None,
-        noise: .None,
-        wave: .None,
-        image: .None,
-        color_ramp: .None,
-        bump: .None,
-        mix: .None,
-        mapping: .None,
-        tex_coord: .None
-    }
-    if idname == "ShaderNodeBsdfPrincipled" {
-        node.principled = .Some(bd_mat_read_principled(value, name, node.inputs.view_of()))
-    } else if idname == "ShaderNodeTexNoise" {
-        node.noise = .Some(bd_mat_read_noise(value, name, node.inputs.view_of()))
-    } else if idname == "ShaderNodeTexWave" {
-        node.wave = .Some(bd_mat_read_wave(value, name, node.inputs.view_of()))
-    } else if idname == "ShaderNodeTexImage" {
-        node.image = .Some(bd_mat_read_image(value, name))
-    } else if idname == "ShaderNodeValToRGB" {
-        node.color_ramp = .Some(bd_mat_read_color_ramp(value, name))
-    } else if idname == "ShaderNodeBump" {
-        node.bump = .Some(bd_mat_read_bump(value, name, node.inputs.view_of()))
-    } else if idname == "ShaderNodeMix" || idname == "ShaderNodeMixRGB" {
-        node.mix = .Some(bd_mat_read_mix(value, name, node.inputs.view_of()))
-    } else if idname == "ShaderNodeMapping" {
-        node.mapping = .Some(bd_mat_read_mapping(value, name, node.inputs.view_of()))
-    } else if idname == "ShaderNodeTexCoord" {
-        node.tex_coord = .Some(bd_mat_read_tex_coord(value, name))
-    }
-    return node
 }
 
 pub fn node_tree_from_value(value: Value) -> NodeTree {
-    let old = value.old
-    let name = value.id_name()
-    let idname = value.string("idname")
-    let description = value.string("description")
-    let tree_type = value.int("type").to_i32()
-    let owner_id = value.ptr("owner_id")
-    let sockets = Set.new<u64>()
-    let nodes = Vec.new<Node>()
-    let node_list = value.list("nodes")
-    let ni = 0u64
-    while ni < node_list.len() {
-        let v = node_list[ni]
-        if v.ty == "bNode" {
-            nodes.push(bd_mat_read_node(v, mut sockets))
-        }
-        ni += 1u64
-    }
-    let links = Vec.new<Link>()
-    let link_list = value.list("links")
-    let li = 0u64
-    while li < link_list.len() {
-        links.push(bd_mat_read_link(link_list[li]))
-        li += 1u64
-    }
-    if !links.is_empty() {
-        let linked = Set.new<u64>()
-        let lk = 0u64
-        while lk < links.len() {
-            if links[lk].from_socket != 0u64 {
-                linked.insert(links[lk].from_socket)
-            }
-            if links[lk].to_socket != 0u64 {
-                linked.insert(links[lk].to_socket)
-            }
-            lk += 1u64
-        }
-        let ai = 0u64
-        while ai < nodes.len() {
-            let inp_count = nodes[ai].inputs.len()
-            let pi = 0u64
-            while pi < inp_count {
-                if linked.contains(nodes[ai].inputs[pi].old) {
-                    nodes[ai].inputs[pi].linked = true
-                }
-                pi += 1u64
-            }
-            let out_count = nodes[ai].outputs.len()
-            let po = 0u64
-            while po < out_count {
-                if linked.contains(nodes[ai].outputs[po].old) {
-                    nodes[ai].outputs[po].linked = true
-                }
-                po += 1u64
-            }
-            ai += 1u64
-        }
-    }
-    return NodeTree {
-        old: old,
-        name: name.clone(),
-        idname: idname.clone(),
-        description: description,
-        tree_type: tree_type,
-        owner_id: owner_id,
-        nodes: nodes,
-        links: links
-    }
+    return bdc_node_tree_from_blend(ba_blend.NodeTree.from_value(value.raw))
 }
 
 pub fn NodeTree.from_value(value: Value) -> NodeTree {
@@ -2279,40 +609,7 @@ pub fn NodeTree.from_value(value: Value) -> NodeTree {
 }
 
 pub fn material_from_value(value: Value) -> Material {
-    let old = value.old
-    let name = value.id_name()
-    let r = value.float("r")
-    let g = value.float("g")
-    let b = value.float("b")
-    let a = value.float("a")
-    let metallic = value.float("metallic")
-    let roughness = value.float("roughness")
-    let use_nodes = value.int("use_nodes") != 0i64
-    let node_tree: Option<NodeTree> = .None
-    if value.follow("nodetree") is .Some(t) {
-        if t.ty == "bNodeTree" {
-            node_tree = .Some(node_tree_from_value(t))
-        }
-    }
-    let base_color: [f32; 4] = [r, g, b, a]
-    if node_tree is .Some(tree) {
-        if NodeTree.bsdf(tree) is .Some(bsdf) {
-            base_color = bsdf.base_color
-        }
-    }
-    return Material {
-        old: old,
-        name: name.clone(),
-        r: r,
-        g: g,
-        b: b,
-        a: a,
-        base_color: base_color,
-        metallic: metallic,
-        roughness: roughness,
-        use_nodes: use_nodes,
-        node_tree: node_tree
-    }
+    return bdc_material_from_blend(ba_blend.Material.from_value(value.raw))
 }
 
 pub fn Material.from_value(value: Value) -> Material {
@@ -2321,125 +618,15 @@ pub fn Material.from_value(value: Value) -> Material {
 
 pub fn Blend.materials(f: Blend) -> Vec<Material> {
     let out = Vec.new<Material>()
-    let ids = f.ids("MA")
-    let i = 0u64
-    while i < ids.len() {
-        out.push(material_from_value(ids[i]))
-        i += 1u64
+    let list = ba_blend.Blend.materials(f.raw)
+    for m in move list {
+        out.push(bdc_material_from_blend(move m))
     }
     return out
 }
 
-// ---------------------------------------------------------- scene data
-
-priv fn bd_scn_f32_any(v: Value, names: [str], default: f32) -> f32 {
-    let i = 0u64
-    while i < names.len() {
-        if v.field(names[i]) is .Some(_) {
-            return v.float(names[i])
-        }
-        i += 1u64
-    }
-    return default
-}
-
 pub fn camera_from_value(blend: Blend, v: Value) -> Camera {
-    let camera_type = v.int("type").to_i32()
-    let kind: str = "OTHER"
-    if camera_type == 0i32 {
-        kind = "PERSP"
-    } else if camera_type == 1i32 {
-        kind = "ORTHO"
-    } else if camera_type == 2i32 {
-        kind = "PANO"
-    } else if camera_type == 3i32 {
-        kind = "CUSTOM"
-    }
-    let sensor_x = bd_scn_f32_any(v, ["sensor_x"], 36.0f32)
-    let sensor_y = bd_scn_f32_any(v, ["sensor_y"], 24.0f32)
-    let sensor_fit = SensorFit.from_raw(v.int("sensor_fit"))
-    let shift_x = bd_scn_f32_any(v, ["shift_x", "shiftx"], 0.0f32)
-    let shift_y = bd_scn_f32_any(v, ["shift_y", "shifty"], 0.0f32)
-    let clip_start = bd_scn_f32_any(v, ["clip_start", "clipsta"], 0.1f32)
-    let clip_end = bd_scn_f32_any(v, ["clip_end", "clipend"], 100.0f32)
-    let dof_value: Option<Value> = v.field("dof")
-    let flag: i64 = 0i64
-    let focus_object_ptr: u64 = 0u64
-    let focus_subtarget: str = ""
-    let focus_distance = 10.0f32
-    let aperture_fstop = 2.8f32
-    let aperture_rotation = 0.0f32
-    let aperture_ratio = 1.0f32
-    let aperture_blades: i32 = 0i32
-    if dof_value is .Some(d) {
-        flag = d.int("flag")
-        focus_object_ptr = d.ptr("focus_object")
-        focus_subtarget = d.string("focus_subtarget")
-        focus_distance = bd_scn_f32_any(d, ["focus_distance"], 10.0f32)
-        aperture_fstop = bd_scn_f32_any(d, ["aperture_fstop"], 2.8f32)
-        aperture_rotation = bd_scn_f32_any(d, ["aperture_rotation"], 0.0f32)
-        aperture_ratio = bd_scn_f32_any(d, ["aperture_ratio"], 1.0f32)
-        aperture_blades = d.int("aperture_blades").to_i32()
-    }
-    let use_dof = (flag & 1i64) != 0i64
-    let focus_object: Option<u64> = .None
-    if focus_object_ptr != 0u64 {
-        focus_object = .Some(focus_object_ptr)
-    }
-    let focus_object_name: Option<str> = .None
-    if focus_object is .Some(fold) {
-        if blend.get(fold) is .Some(o) {
-            let on = o.id_name()
-            if !on.is_empty() {
-                focus_object_name = .Some(on)
-            }
-        }
-    }
-    let lens = bd_scn_f32_any(v, ["lens"], 50.0f32)
-    let dof = DofSettings {
-        enabled: use_dof,
-        focus_object: focus_object,
-        focus_object_name: focus_object_name.clone(),
-        focus_subtarget: focus_subtarget.clone(),
-        focus_distance: focus_distance,
-        aperture_fstop: aperture_fstop,
-        aperture_rotation: aperture_rotation,
-        aperture_ratio: aperture_ratio,
-        aperture_blades: aperture_blades
-    }
-    let kind_ty = kind.clone()
-    return Camera {
-        old: v.old,
-        name: v.id_name(),
-        kind: kind,
-        ty: kind_ty,
-        camera_type: camera_type,
-        lens: lens,
-        sensor_x: sensor_x,
-        sensor_y: sensor_y,
-        sensor_width: sensor_x,
-        sensor_height: sensor_y,
-        sensor_fit: sensor_fit,
-        shift_x: shift_x,
-        shift_y: shift_y,
-        shiftx: shift_x,
-        shifty: shift_y,
-        clip_start: clip_start,
-        clip_end: clip_end,
-        clipsta: clip_start,
-        clipend: clip_end,
-        ortho_scale: bd_scn_f32_any(v, ["ortho_scale"], 6.0f32),
-        use_dof: use_dof,
-        focus_object: focus_object,
-        focus_object_name: focus_object_name.clone(),
-        focus_subtarget: focus_subtarget.clone(),
-        focus_distance: focus_distance,
-        aperture_fstop: aperture_fstop,
-        aperture_rotation: aperture_rotation,
-        aperture_ratio: aperture_ratio,
-        aperture_blades: aperture_blades,
-        dof: dof
-    }
+    return bdc_camera_from_blend(ba_blend.Camera.from_value(blend.raw, v.raw))
 }
 
 pub fn Camera.from_value(blend: Blend, v: Value) -> Camera {
@@ -2447,1349 +634,38 @@ pub fn Camera.from_value(blend: Blend, v: Value) -> Camera {
 }
 
 pub fn light_from_value(v: Value) -> Light {
-    let light_type = v.int("type").to_i32()
-    let ty = LightType.from_raw(light_type)
-    let kind = ty.as_str()
-    let energy = v.float("energy_deprecated")
-    if v.field("energy_new") is .Some(_) {
-        energy = v.float("energy_new")
-    } else if v.field("energy") is .Some(_) {
-        energy = v.float("energy")
-    }
-    let r = bd_scn_f32_any(v, ["r"], 1.0f32)
-    let g = bd_scn_f32_any(v, ["g"], 1.0f32)
-    let b = bd_scn_f32_any(v, ["b"], 1.0f32)
-    let use_nodes = v.int("use_nodes") != 0i64
-    let mode = v.int("mode").to_u32()
-    let spot_size = bd_scn_f32_any(v, ["spot_size", "spotsize"], std.f32.PI / 4.0f32)
-    let spot_blend = bd_scn_f32_any(v, ["spot_blend", "spotblend"], 0.15f32)
-    let area_shape_id = v.int("area_shape").to_i32()
-    let area_shape: str = "OTHER"
-    if area_shape_id == 0i32 {
-        area_shape = "SQUARE"
-    } else if area_shape_id == 1i32 {
-        area_shape = "RECTANGLE"
-    } else if area_shape_id == 4i32 {
-        area_shape = "DISK"
-    } else if area_shape_id == 5i32 {
-        area_shape = "ELLIPSE"
-    }
-    let area_size = bd_scn_f32_any(v, ["area_size", "size"], 0.25f32)
-    let area_size_y = bd_scn_f32_any(v, ["area_size_y", "area_sizey", "size_y"], area_size)
-    let area_size_z = bd_scn_f32_any(v, ["area_size_z", "area_sizez", "size_z"], area_size)
-    return Light {
-        old: v.old,
-        name: v.id_name(),
-        kind: kind,
-        ty: ty,
-        light_type: light_type,
-        energy: energy,
-        exposure: bd_scn_f32_any(v, ["exposure"], 0.0f32),
-        temperature: bd_scn_f32_any(v, ["temperature"], 6500.0f32),
-        color: [r, g, b],
-        rgb: [r, g, b],
-        r: r,
-        g: g,
-        b: b,
-        radius: bd_scn_f32_any(v, ["radius"], 0.0f32),
-        spot_size: spot_size,
-        spot_blend: spot_blend,
-        spotsize: spot_size,
-        spotblend: spot_blend,
-        sun_angle: bd_scn_f32_any(v, ["sun_angle"], 0.009_180_433f32),
-        area_shape: area_shape,
-        area_shape_id: area_shape_id,
-        area_size: area_size,
-        area_size_x: area_size,
-        area_size_y: area_size_y,
-        area_size_z: area_size_z,
-        area_spread: bd_scn_f32_any(v, ["area_spread"], std.f32.PI),
-        use_shadow: (mode & 1u32) != 0u32,
-        use_soft_falloff: (mode & (1u32 << 21u32)) != 0u32,
-        use_temperature: (mode & (1u32 << 24u32)) != 0u32,
-        normalized: (mode & (1u32 << 25u32)) == 0u32,
-        use_nodes: use_nodes,
-        mode: mode
-    }
+    return bdc_light_from_blend(ba_blend.Light.from_value(v.raw))
 }
 
 pub fn Light.from_value(v: Value) -> Light {
     return light_from_value(v)
 }
 
-// ------------------------------------------------------------- mesh data
-
-priv const bd_msh_DT_BOOL: i16 = 0i16
-priv const bd_msh_DT_INT16_2D: i16 = 2i16
-priv const bd_msh_DT_INT32: i16 = 3i16
-priv const bd_msh_DT_INT32_2D: i16 = 4i16
-priv const bd_msh_DT_FLOAT: i16 = 5i16
-priv const bd_msh_DT_FLOAT2: i16 = 6i16
-priv const bd_msh_DT_FLOAT3: i16 = 7i16
-priv const bd_msh_DT_COLOR_BYTE: i16 = 9i16
-priv const bd_msh_DT_COLOR_FLOAT: i16 = 10i16
-priv const bd_msh_CD_MDEFORMVERT: i32 = 2i32
-priv const bd_msh_POINTER_SIZE: u64 = 8u64
-
-priv struct bd_msh_RawAttr {
-    name: str
-    data_type: i16
-    domain: i8
-    single: bool
-    count: u64
-    stride: u64
-    old: u64
-    data: Vec<u8>
-}
-
-priv fn bd_msh_domain_from_attr(code: i8) -> MeshDomain {
-    match code {
-        0i8 => .Point,
-        1i8 => .Edge,
-        2i8 => .Face,
-        3i8 => .Corner,
-        _ => .Other
-    }
-}
-
-priv fn bd_msh_attr_stride(data_type: i16) -> Option<u64> {
-    if data_type == 0i16 || data_type == 1i16 {
-        .Some(1u64)
-    } else if data_type == 2i16 {
-        .Some(4u64)
-    } else if data_type == 3i16 || data_type == 5i16 {
-        .Some(4u64)
-    } else if data_type == 4i16 {
-        .Some(8u64)
-    } else if data_type == 6i16 {
-        .Some(8u64)
-    } else if data_type == 7i16 {
-        .Some(12u64)
-    } else if data_type == 8i16 {
-        .Some(64u64)
-    } else if data_type == 9i16 {
-        .Some(4u64)
-    } else if data_type == 10i16 || data_type == 11i16 || data_type == 13i16 {
-        .Some(16u64)
-    } else {
-        .None
-    }
-}
-
-priv fn bd_msh_u64_at(bytes: [u8], at: u64) -> Result<u64, BlendError> {
-    let .Some(end) = bl_checked_add(at, 8u64) else {
-        return .Err(err_invalid("mesh offset overflow"))
-    }
-    if end > bytes.len() {
-        return .Err(err_invalid("truncated mesh data"))
-    }
-    return .Ok(std.bytes.load_u64_le(bytes, at))
-}
-
-priv fn bd_msh_i64_at(bytes: [u8], at: u64) -> Result<i64, BlendError> {
-    let .Some(end) = bl_checked_add(at, 8u64) else {
-        return .Err(err_invalid("mesh offset overflow"))
-    }
-    if end > bytes.len() {
-        return .Err(err_invalid("truncated mesh data"))
-    }
-    return .Ok(std.bytes.load_u64_le(bytes, at).to_i64())
-}
-
-priv fn bd_msh_i32_at(bytes: [u8], at: u64) -> Result<i32, BlendError> {
-    let .Some(end) = bl_checked_add(at, 4u64) else {
-        return .Err(err_invalid("mesh offset overflow"))
-    }
-    if end > bytes.len() {
-        return .Err(err_invalid("truncated mesh data"))
-    }
-    return .Ok(std.bytes.load_u32_le(bytes, at).to_i32())
-}
-
-priv fn bd_msh_read_storage_attrs(blend: Blend, mesh: Value) -> Result<Vec<bd_msh_RawAttr>, BlendError> {
-    let attrs = Vec.new<bd_msh_RawAttr>()
-    let storage_opt = mesh.field("attribute_storage")
-    if storage_opt is .None {
-        return .Ok(attrs)
-    }
-    let .Some(storage) = storage_opt else {
-        return .Ok(attrs)
-    }
-    let count_i = storage.int("dna_attributes_num")
-    if count_i <= 0i64 {
-        return .Ok(attrs)
-    }
-    let count = count_i.to_u64()
-    let ptr = storage.ptr("dna_attributes")
-    if ptr == 0u64 {
-        return .Err(err_invalid("missing mesh attributes"))
-    }
-    let block_opt = blend.local_data_raw(storage.start, ptr)
-    if block_opt is .None {
-        return .Err(err_invalid("missing mesh attributes"))
-    }
-    let .Some(block) = block_opt else {
-        return .Err(err_invalid("missing mesh attributes"))
-    }
-    if count > block.count {
-        return .Err(err_invalid("bad attribute count"))
-    }
-    let array = storage.array("dna_attributes")
-    let n = if array.len() < count { array.len() } else { count }
-    let ai = 0u64
-    while ai < n {
-        let attr = array[ai]
-        let data_type_i = attr.int("data_type")
-        if data_type_i < -32768i64 || data_type_i > 32767i64 {
-            return .Err(err_invalid("bad attribute data type"))
-        }
-        let data_type = data_type_i.to_i16()
-        let domain_i = attr.int("domain")
-        if domain_i < -128i64 || domain_i > 127i64 {
-            return .Err(err_invalid("bad attribute domain"))
-        }
-        let domain = domain_i.to_i8()
-        let storage_type_i = attr.int("storage_type")
-        if storage_type_i < -128i64 || storage_type_i > 127i64 {
-            return .Err(err_invalid("bad attribute storage type"))
-        }
-        let storage_type = storage_type_i.to_i8()
-        let name = attr.string("name")
-        let data_ptr = attr.ptr("data")
-        let stride_opt = bd_msh_attr_stride(data_type)
-        if stride_opt is .None {
-            ai += 1u64
-            continue
-        }
-        let .Some(stride) = stride_opt else {
-            ai += 1u64
-            continue
-        }
-        if data_ptr == 0u64 {
-            ai += 1u64
-            continue
-        }
-        let vals_ptr: u64 = 0u64
-        let size_i: i64 = 0i64
-        let single_raw: bool = false
-        if storage_type == 0i8 {
-            let array_block_opt = blend.local_data_raw(attr.start, data_ptr)
-            if array_block_opt is .None {
-                return .Err(err_invalid("missing attribute array"))
-            }
-            let .Some(array_block) = array_block_opt else {
-                return .Err(err_invalid("missing attribute array"))
-            }
-            let array_opt = attr.get(data_ptr)
-            if array_opt is .Some(array) {
-                vals_ptr = array.ptr("data")
-                size_i = array.int("size")
-                single_raw = array.int("is_single") != 0i64
-            } else {
-                let bytes = blend.payload_raw(array_block)
-                vals_ptr = bd_msh_u64_at(bytes, 0u64)?
-                size_i = bd_msh_i64_at(bytes, 16u64)?
-                single_raw = bytes.len() > 24u64 && bytes[24u64] != 0u8
-            }
-        } else if storage_type == 1i8 {
-            let single_block_opt = blend.local_data_raw(attr.start, data_ptr)
-            if single_block_opt is .None {
-                return .Err(err_invalid("missing attribute single"))
-            }
-            let .Some(single_block) = single_block_opt else {
-                return .Err(err_invalid("missing attribute single"))
-            }
-            let single_opt = attr.get(data_ptr)
-            if single_opt is .Some(single_v) {
-                vals_ptr = single_v.ptr("data")
-            } else {
-                let bytes = blend.payload_raw(single_block)
-                vals_ptr = bd_msh_u64_at(bytes, 0u64)?
-            }
-            size_i = 1i64
-            single_raw = true
-        } else {
-            ai += 1u64
-            continue
-        }
-        if size_i < 0i64 {
-            return .Err(err_invalid("negative attribute size"))
-        }
-        let size = size_i.to_u64()
-        let is_single = single_raw && size > 0u64
-        let stored = if is_single { 1u64 } else { size }
-        let owned = Vec.new<u8>()
-        if stored != 0u64 {
-            if vals_ptr == 0u64 {
-                return .Err(err_invalid("missing attribute data"))
-            }
-            let data_block_opt = blend.local_data_raw(attr.start, vals_ptr)
-            if data_block_opt is .None {
-                return .Err(err_invalid("missing attribute data"))
-            }
-            let .Some(data_block) = data_block_opt else {
-                return .Err(err_invalid("missing attribute data"))
-            }
-            let data = blend.payload_raw(data_block)
-            let .Some(need) = bl_checked_mul(stored, stride) else {
-                return .Err(err_invalid("attribute too large"))
-            }
-            if data.len() < need {
-                return .Err(err_invalid("truncated attribute data"))
-            }
-            owned = Vec.with_capacity<u8>(need)
-            owned.push_bytes(data[0u64..need])
-        }
-        attrs.push(bd_msh_RawAttr {
-            name: name.clone(),
-            data_type: data_type,
-            domain: domain,
-            single: is_single,
-            count: stored,
-            stride: stride,
-            old: vals_ptr,
-            data: owned
-        })
-        ai += 1u64
-    }
-    return .Ok(attrs)
-}
-
-priv fn bd_msh_attr_len(a: bd_msh_RawAttr, expected: Option<u64>) -> Result<u64, BlendError> {
-    let out: u64 = 0u64
-    if a.single {
-        if expected is .Some(e) {
-            out = e
-        } else {
-            out = 1u64
-        }
-    } else {
-        if expected is .Some(e) {
-            if e != a.count {
-                return .Err(err_invalid("attribute size mismatch"))
-            }
-            out = a.count
-        } else {
-            out = a.count
-        }
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_validate_count(count: u64, elem_bytes: u64) -> Result<(), BlendError> {
-    if count > 2147483647u64 {
-        return .Err(err_invalid("mesh domain count too large"))
-    }
-    let .Some(total_bytes) = bl_checked_mul(count, elem_bytes) else {
-        return .Err(err_invalid("mesh too large"))
-    }
-    if total_bytes > std.i64.MAX.to_u64() {
-        return .Err(err_invalid("mesh too large"))
-    }
-    return .Ok(())
-}
-
-priv fn bd_msh_attr_elem(a: bd_msh_RawAttr, index: u64) -> Result<u64, BlendError> {
-    let stored = if a.single { 0u64 } else { index }
-    if stored >= a.count {
-        return .Err(err_invalid("attribute element out of range"))
-    }
-    let .Some(start) = bl_checked_mul(stored, a.stride) else {
-        return .Err(err_invalid("attribute offset overflow"))
-    }
-    let .Some(end) = bl_checked_add(start, a.stride) else {
-        return .Err(err_invalid("mesh offset overflow"))
-    }
-    if end > a.data.len() {
-        return .Err(err_invalid("truncated mesh data"))
-    }
-    return .Ok(start)
-}
-
-priv fn bd_msh_decode_bool(a: bd_msh_RawAttr, expected: Option<u64>) -> Result<Vec<bool>, BlendError> {
-    let count = bd_msh_attr_len(a, expected)?
-    bd_msh_validate_count(count, 1u64)?
-    let out = Vec.with_capacity<bool>(count)
-    let index = 0u64
-    while index < count {
-        let at = bd_msh_attr_elem(a, index)?
-        out.push(a.data[at] != 0u8)
-        index += 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_decode_i32(a: bd_msh_RawAttr, expected: Option<u64>) -> Result<Vec<i32>, BlendError> {
-    let count = bd_msh_attr_len(a, expected)?
-    bd_msh_validate_count(count, 4u64)?
-    let data = a.data.view_of()
-    let out = Vec.with_capacity<i32>(count)
-    let index = 0u64
-    while index < count {
-        let at = bd_msh_attr_elem(a, index)?
-        out.push(std.bytes.load_u32_le(data, at).to_i32())
-        index += 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_decode_i32_2(a: bd_msh_RawAttr, expected: Option<u64>) -> Result<Vec<[i32; 2]>, BlendError> {
-    let count = bd_msh_attr_len(a, expected)?
-    bd_msh_validate_count(count, 8u64)?
-    let data = a.data.view_of()
-    let out = Vec.with_capacity<[i32; 2]>(count)
-    let index = 0u64
-    while index < count {
-        let at = bd_msh_attr_elem(a, index)?
-        let x = std.bytes.load_u32_le(data, at).to_i32()
-        let y = std.bytes.load_u32_le(data, at + 4u64).to_i32()
-        out.push([x, y])
-        index += 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_decode_f32(a: bd_msh_RawAttr, expected: Option<u64>) -> Result<Vec<f32>, BlendError> {
-    let count = bd_msh_attr_len(a, expected)?
-    bd_msh_validate_count(count, 4u64)?
-    let data = a.data.view_of()
-    let out = Vec.with_capacity<f32>(count)
-    let index = 0u64
-    while index < count {
-        let at = bd_msh_attr_elem(a, index)?
-        out.push(bl_load_f32_le(data, at))
-        index += 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_decode_f32_2(a: bd_msh_RawAttr, expected: Option<u64>) -> Result<Vec<[f32; 2]>, BlendError> {
-    let count = bd_msh_attr_len(a, expected)?
-    bd_msh_validate_count(count, 8u64)?
-    let data = a.data.view_of()
-    let out = Vec.with_capacity<[f32; 2]>(count)
-    let index = 0u64
-    while index < count {
-        let at = bd_msh_attr_elem(a, index)?
-        out.push([bl_load_f32_le(data, at), bl_load_f32_le(data, at + 4u64)])
-        index += 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_decode_f32_3(a: bd_msh_RawAttr, expected: Option<u64>) -> Result<Vec<[f32; 3]>, BlendError> {
-    let count = bd_msh_attr_len(a, expected)?
-    bd_msh_validate_count(count, 12u64)?
-    let data = a.data.view_of()
-    let out = Vec.with_capacity<[f32; 3]>(count)
-    let index = 0u64
-    while index < count {
-        let at = bd_msh_attr_elem(a, index)?
-        out.push([
-            bl_load_f32_le(data, at),
-            bl_load_f32_le(data, at + 4u64),
-            bl_load_f32_le(data, at + 8u64)
-        ])
-        index += 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_decode_f32_4(a: bd_msh_RawAttr, expected: Option<u64>) -> Result<Vec<[f32; 4]>, BlendError> {
-    let count = bd_msh_attr_len(a, expected)?
-    bd_msh_validate_count(count, 16u64)?
-    let data = a.data.view_of()
-    let out = Vec.with_capacity<[f32; 4]>(count)
-    let index = 0u64
-    while index < count {
-        let at = bd_msh_attr_elem(a, index)?
-        out.push([
-            bl_load_f32_le(data, at),
-            bl_load_f32_le(data, at + 4u64),
-            bl_load_f32_le(data, at + 8u64),
-            bl_load_f32_le(data, at + 12u64)
-        ])
-        index += 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_decode_i16_2(a: bd_msh_RawAttr, expected: Option<u64>) -> Result<Vec<[i16; 2]>, BlendError> {
-    let count = bd_msh_attr_len(a, expected)?
-    bd_msh_validate_count(count, 4u64)?
-    let data = a.data.view_of()
-    let out = Vec.with_capacity<[i16; 2]>(count)
-    let index = 0u64
-    while index < count {
-        let at = bd_msh_attr_elem(a, index)?
-        let x = std.bytes.load_u16_le(data, at).to_i16()
-        let y = std.bytes.load_u16_le(data, at + 2u64).to_i16()
-        out.push([x, y])
-        index += 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_srgb_to_linear(byte: u8) -> f32 {
-    let value = byte.to_f32() / 255.0f32
-    if value <= 0.04045f32 {
-        return value / 12.92f32
-    }
-    return std.f32.pow((value + 0.055f32) / 1.055f32, 2.4f32)
-}
-
-priv fn bd_msh_decode_color_byte(a: bd_msh_RawAttr, expected: Option<u64>) -> Result<Vec<[f32; 4]>, BlendError> {
-    let count = bd_msh_attr_len(a, expected)?
-    bd_msh_validate_count(count, 4u64)?
-    let data = a.data.view_of()
-    let out = Vec.with_capacity<[f32; 4]>(count)
-    let index = 0u64
-    while index < count {
-        let at = bd_msh_attr_elem(a, index)?
-        let r = bd_msh_srgb_to_linear(data[at])
-        let g = bd_msh_srgb_to_linear(data[at + 1u64])
-        let b = bd_msh_srgb_to_linear(data[at + 2u64])
-        let alpha = data[at + 3u64].to_f32() / 255.0f32
-        out.push([r, g, b, alpha])
-        index += 1u64
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_find_attr(attrs: [bd_msh_RawAttr], name: str, domain: i8, data_type: i16) -> Option<u64> {
-    let i = 0u64
-    while i < attrs.len() {
-        if attrs[i].name == name && attrs[i].domain == domain && attrs[i].data_type == data_type {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    return .None
-}
-
-priv fn bd_msh_optional_count(mesh: Value, new_name: str, old_name: str) -> Result<Option<u64>, BlendError> {
-    let f_opt = mesh.field(new_name)
-    if f_opt is .None {
-        f_opt = mesh.field(old_name)
-    }
-    if f_opt is .None {
-        return .Ok(.None)
-    }
-    let .Some(f) = f_opt else {
-        return .Ok(.None)
-    }
-    let count = f.int("")
-    if count < 0i64 {
-        return .Err(err_invalid("negative mesh count"))
-    }
-    return .Ok(.Some(count.to_u64()))
-}
-
-priv fn bd_msh_domain_count(domain: MeshDomain, position_count: u64, edge_count: u64, faces: u64, corners: u64) -> Option<u64> {
-    match domain {
-        .Point => .Some(position_count),
-        .Edge => .Some(edge_count),
-        .Face => .Some(faces),
-        .Corner => .Some(corners),
-        .Other => .None
-    }
-}
-
-priv fn bd_msh_extract_positions(attrs: [bd_msh_RawAttr], verts_n: Option<u64>) -> Result<Vec<[f32; 3]>, BlendError> {
-    let found = bd_msh_find_attr(attrs, "position", 0i8, bd_msh_DT_FLOAT3)
-    if found is .Some(idx) {
-        let values = bd_msh_decode_f32_3(attrs[idx], verts_n)?
-        if verts_n is .Some(expected) && values.len() != expected {
-            return .Err(err_invalid("position count mismatch"))
-        }
-        return .Ok(values)
-    }
-    if (verts_n ?? 0u64) == 0u64 {
-        return .Ok([])
-    }
-    return .Err(err_invalid("missing mesh positions"))
-}
-
-priv fn bd_msh_extract_edges(attrs: [bd_msh_RawAttr], edges_n: Option<u64>) -> Result<Vec<[i32; 2]>, BlendError> {
-    let found = bd_msh_find_attr(attrs, ".edge_verts", 1i8, bd_msh_DT_INT32_2D)
-    if found is .Some(idx) {
-        return bd_msh_decode_i32_2(attrs[idx], edges_n)
-    }
-    if (edges_n ?? 0u64) == 0u64 {
-        return .Ok([])
-    }
-    return .Err(err_invalid("missing mesh edges"))
-}
-
-priv fn bd_msh_extract_corner_verts(attrs: [bd_msh_RawAttr], corners_n: Option<u64>) -> Result<Vec<i32>, BlendError> {
-    let found = bd_msh_find_attr(attrs, ".corner_vert", 3i8, bd_msh_DT_INT32)
-    if found is .Some(idx) {
-        return bd_msh_decode_i32(attrs[idx], corners_n)
-    }
-    if (corners_n ?? 0u64) == 0u64 {
-        return .Ok([])
-    }
-    return .Err(err_invalid("missing mesh corners"))
-}
-
-priv fn bd_msh_extract_corner_edges(attrs: [bd_msh_RawAttr], corners_n: Option<u64>) -> Result<Vec<i32>, BlendError> {
-    let found = bd_msh_find_attr(attrs, ".corner_edge", 3i8, bd_msh_DT_INT32)
-    if found is .Some(idx) {
-        return bd_msh_decode_i32(attrs[idx], corners_n)
-    }
-    if (corners_n ?? 0u64) == 0u64 {
-        return .Ok([])
-    }
-    return .Err(err_invalid("missing mesh corner edges"))
-}
-
-priv fn bd_msh_validate_face_offsets(offsets: [i32], corners_count: u64) -> Result<(), BlendError> {
-    if offsets.len() == 0u64 {
-        return .Ok(())
-    }
-    if offsets[0] != 0i32 {
-        return .Err(err_invalid("invalid face offsets"))
-    }
-    let i = 0u64
-    while i < offsets.len() - 1u64 {
-        if offsets[i + 1u64] < offsets[i] {
-            return .Err(err_invalid("invalid face offsets"))
-        }
-        i += 1u64
-    }
-    let last_i = offsets[offsets.len() - 1u64]
-    if last_i < 0i32 {
-        return .Err(err_invalid("invalid face offsets"))
-    }
-    if last_i.to_u64() != corners_count {
-        return .Err(err_invalid("face offsets do not match corners"))
-    }
-    return .Ok(())
-}
-
-priv fn bd_msh_extract_face_offsets(blend: Blend, id: Value, attrs: [bd_msh_RawAttr], faces_n: Option<u64>, corners_count: u64) -> Result<Vec<i32>, BlendError> {
-    if faces_n == .Some(0u64) && corners_count != 0u64 {
-        return .Err(err_invalid("corners without faces"))
-    }
-    if faces_n == .Some(0u64) && corners_count == 0u64 {
-        return .Ok([])
-    }
-    let ptr: u64 = id.ptr("poly_offset_indices")
-    let ptr2 = ptr
-    if ptr2 == 0u64 {
-        ptr2 = id.ptr("face_offset_indices")
-    }
-    if ptr2 != 0u64 {
-        let block_opt = blend.local_data_raw(id.start, ptr2)
-        if block_opt is .None {
-            return .Err(err_invalid("missing face offsets"))
-        }
-        let .Some(block) = block_opt else {
-            return .Err(err_invalid("missing face offsets"))
-        }
-        let bytes = blend.payload_raw(block)
-        let faces: u64 = 0u64
-        if faces_n is .Some(count) {
-            faces = count
-        } else {
-            if bytes.len() < 4u64 || (bytes.len() % 4u64) != 0u64 {
-                return .Err(err_invalid("truncated face offsets"))
-            }
-            faces = bytes.len() / 4u64 - 1u64
-        }
-        let .Some(count_n) = bl_checked_add(faces, 1u64) else {
-            return .Err(err_invalid("mesh too large"))
-        }
-        let .Some(need) = bl_checked_mul(count_n, 4u64) else {
-            return .Err(err_invalid("mesh too large"))
-        }
-        if bytes.len() < need {
-            return .Err(err_invalid("truncated face offsets"))
-        }
-        let offsets = Vec.with_capacity<i32>(count_n)
-        let index = 0u64
-        while index < count_n {
-            offsets.push(bd_msh_i32_at(bytes, index * 4u64)?)
-            index += 1u64
-        }
-        bd_msh_validate_face_offsets(offsets, corners_count)?
-        return .Ok(offsets)
-    }
-    let found = bd_msh_find_attr(attrs, "face_offsets", 2i8, bd_msh_DT_INT32)
-    if found is .Some(idx) {
-        let expected: Option<u64> = .None
-        if faces_n is .Some(0u64) {
-            expected = .Some(0u64)
-        } else if faces_n is .Some(n) {
-            let .Some(plus) = bl_checked_add(n, 1u64) else {
-                return .Err(err_invalid("mesh too large"))
-            }
-            expected = .Some(plus)
-        }
-        let offsets = bd_msh_decode_i32(attrs[idx], expected)?
-        if offsets.len() != 0u64 {
-            bd_msh_validate_face_offsets(offsets, corners_count)?
-        }
-        return .Ok(offsets)
-    }
-    if (faces_n ?? 0u64) == 0u64 {
-        return .Ok([])
-    }
-    return .Err(err_invalid("missing mesh face offsets"))
-}
-
-priv fn bd_msh_extract_material_indices(attrs: [bd_msh_RawAttr], faces: u64) -> Result<Vec<i32>, BlendError> {
-    if faces == 0u64 {
-        return .Ok([])
-    }
-    let found = bd_msh_find_attr(attrs, "material_index", 2i8, bd_msh_DT_INT32)
-    if found is .Some(idx) {
-        return bd_msh_decode_i32(attrs[idx], .Some(faces))
-    }
-    let out = Vec.with_capacity<i32>(faces)
-    for _ in 0u64..faces {
-        out.push(0i32)
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_extract_sharp_faces(attrs: [bd_msh_RawAttr], faces: u64) -> Result<Vec<bool>, BlendError> {
-    if faces == 0u64 {
-        return .Ok([])
-    }
-    let found = bd_msh_find_attr(attrs, "sharp_face", 2i8, bd_msh_DT_BOOL)
-    if found is .Some(idx) {
-        return bd_msh_decode_bool(attrs[idx], .Some(faces))
-    }
-    let out = Vec.with_capacity<bool>(faces)
-    for _ in 0u64..faces {
-        out.push(false)
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_extract_sharp_edges(attrs: [bd_msh_RawAttr], edges: u64) -> Result<Vec<bool>, BlendError> {
-    if edges == 0u64 {
-        return .Ok([])
-    }
-    let found = bd_msh_find_attr(attrs, "sharp_edge", 1i8, bd_msh_DT_BOOL)
-    if found is .Some(idx) {
-        return bd_msh_decode_bool(attrs[idx], .Some(edges))
-    }
-    let out = Vec.with_capacity<bool>(edges)
-    for _ in 0u64..edges {
-        out.push(false)
-    }
-    return .Ok(out)
-}
-
-priv fn bd_msh_push_float2(mut list: Vec<Float2Attribute>, move value: Float2Attribute) {
-    if value.name.is_empty() {
-        return
-    }
-    for i in 0u64..list.len() {
-        if list[i].name == value.name && list[i].domain == value.domain {
-            return
-        }
-    }
-    list.push(value)
-}
-
-priv fn bd_msh_push_color(mut list: Vec<ColorAttribute>, move value: ColorAttribute) {
-    if value.name.is_empty() {
-        return
-    }
-    for i in 0u64..list.len() {
-        if list[i].name == value.name && list[i].domain == value.domain {
-            return
-        }
-    }
-    list.push(value)
-}
-
-priv fn bd_msh_extract_colors(attrs: [bd_msh_RawAttr], position_count: u64, edge_count: u64, faces: u64, corners: u64) -> Result<Vec<ColorAttribute>, BlendError> {
-    let colors = Vec.new<ColorAttribute>()
-    let ai = 0u64
-    while ai < attrs.len() {
-        let domain = bd_msh_domain_from_attr(attrs[ai].domain)
-        let expected = bd_msh_domain_count(domain, position_count, edge_count, faces, corners)
-        let dtype = attrs[ai].data_type
-        if dtype == bd_msh_DT_COLOR_BYTE {
-            let values = bd_msh_decode_color_byte(attrs[ai], expected)?
-            bd_msh_push_color(mut colors, move ColorAttribute {
-                name: attrs[ai].name.clone(),
-                domain: domain,
-                values: values
-            })
-        } else if dtype == bd_msh_DT_COLOR_FLOAT {
-            let values = bd_msh_decode_f32_4(attrs[ai], expected)?
-            bd_msh_push_color(mut colors, move ColorAttribute {
-                name: attrs[ai].name.clone(),
-                domain: domain,
-                values: values
-            })
-        }
-        ai += 1u64
-    }
-    return .Ok(colors)
-}
-
-priv fn bd_msh_custom_normals(attrs: [bd_msh_RawAttr], counts: [u64; 4]) -> Result<Option<CustomNormals>, BlendError> {
-    let domains: [MeshDomain; 4] = [.Point, .Edge, .Face, .Corner]
-    let di = 0u64
-    while di < 4u64 {
-        let domain = domains[di]
-        let n = counts[di]
-        let ai = 0u64
-        while ai < attrs.len() {
-            if attrs[ai].name == "custom_normal" && bd_msh_domain_from_attr(attrs[ai].domain) == domain {
-                if attrs[ai].data_type == bd_msh_DT_FLOAT3 {
-                    let values = bd_msh_decode_f32_3(attrs[ai], .Some(n))?
-                    return .Ok(.Some(CustomNormals.Float { domain: domain, values: values }))
-                } else if attrs[ai].data_type == bd_msh_DT_INT16_2D {
-                    let values = bd_msh_decode_i16_2(attrs[ai], .Some(n))?
-                    return .Ok(.Some(CustomNormals.Encoded { domain: domain, values: values }))
-                }
-            }
-            ai += 1u64
-        }
-        di += 1u64
-    }
-    return .Ok(.None)
-}
-
-priv fn bd_msh_find_deform_verts(blend: Blend, mesh: Value) -> Result<Option<[u8]>, BlendError> from { blend } {
-    let custom_opt = mesh.field("vert_data")
-    if custom_opt is .None {
-        custom_opt = mesh.field("vdata")
-    }
-    if custom_opt is .None {
-        return .Ok(.None)
-    }
-    let .Some(custom) = custom_opt else {
-        return .Ok(.None)
-    }
-    let count_i = custom.int("totlayer")
-    if count_i <= 0i64 {
-        return .Ok(.None)
-    }
-    let count = count_i.to_u64()
-    let ptr = custom.ptr("layers")
-    if ptr == 0u64 {
-        return .Err(err_invalid("missing custom data layers"))
-    }
-    let block_opt = blend.local_data_raw(custom.start, ptr)
-    if block_opt is .None {
-        return .Err(err_invalid("missing custom data layers"))
-    }
-    let .Some(block) = block_opt else {
-        return .Err(err_invalid("missing custom data layers"))
-    }
-    if block.sdna != 0u64 {
-        if count > block.count {
-            return .Err(err_invalid("bad custom data layer count"))
-        }
-        let layers = custom.array("layers")
-        let n = if layers.len() < count { layers.len() } else { count }
-        let i = 0u64
-        while i < n {
-            let layer = layers[i]
-            if layer.int("type") == bd_msh_CD_MDEFORMVERT.to_i64() {
-                let data_ptr = layer.ptr("data")
-                if data_ptr == 0u64 {
-                    let empty: [u8] = []
-                    return .Ok(.Some(empty))
-                }
-                let data_block_opt = blend.local_data_raw(custom.start, data_ptr)
-                if data_block_opt is .None {
-                    return .Err(err_invalid("missing custom data layer data"))
-                }
-                let .Some(data_block) = data_block_opt else {
-                    return .Err(err_invalid("missing custom data layer data"))
-                }
-                let data = blend.payload_raw(data_block)
-                return .Ok(.Some(data))
-            }
-            i += 1u64
-        }
-        return .Ok(.None)
-    }
-    let .Some(sdna) = blend.dna.find("CustomDataLayer") else {
-        return .Err(err_invalid("missing CustomDataLayer structure"))
-    }
-    let .Some(st) = blend.dna.structure(sdna) else {
-        return .Err(err_invalid("missing CustomDataLayer structure"))
-    }
-    let stride = st.size
-    let .Some(ty) = blend.dna.field(sdna, "type") else {
-        return .Err(err_invalid("invalid CustomDataLayer.type"))
-    }
-    let .Some(data_f) = blend.dna.field(sdna, "data") else {
-        return .Err(err_invalid("invalid CustomDataLayer.data"))
-    }
-    if stride == 0u64 || ty.pointer || ty.size < 4u64 || !data_f.pointer || data_f.size < bd_msh_POINTER_SIZE {
-        return .Err(err_invalid("invalid CustomDataLayer fields"))
-    }
-    let .Some(ty_end) = bl_checked_add(ty.offset, 4u64) else {
-        return .Err(err_invalid("CustomDataLayer field out of bounds"))
-    }
-    let .Some(data_end) = bl_checked_add(data_f.offset, bd_msh_POINTER_SIZE) else {
-        return .Err(err_invalid("CustomDataLayer field out of bounds"))
-    }
-    if ty_end > stride || data_end > stride {
-        return .Err(err_invalid("CustomDataLayer field out of bounds"))
-    }
-    let .Some(need) = bl_checked_mul(count, stride) else {
-        return .Err(err_invalid("custom data layers too large"))
-    }
-    let bytes = blend.payload_raw(block)
-    if bytes.len() < need {
-        return .Err(err_invalid("truncated custom data layers"))
-    }
-    let index = 0u64
-    while index < count {
-        let layer_base = index * stride
-        let ty_val = bd_msh_i32_at(bytes, layer_base + ty.offset)?
-        if ty_val == bd_msh_CD_MDEFORMVERT {
-            let data_ptr = bd_msh_u64_at(bytes, layer_base + data_f.offset)?
-            if data_ptr == 0u64 {
-                let empty: [u8] = []
-                return .Ok(.Some(empty))
-            }
-            let data_block_opt = blend.local_data_raw(custom.start, data_ptr)
-            if data_block_opt is .None {
-                return .Err(err_invalid("missing custom data layer data"))
-            }
-            let .Some(data_block) = data_block_opt else {
-                return .Err(err_invalid("missing custom data layer data"))
-            }
-            let data = blend.payload_raw(data_block)
-            return .Ok(.Some(data))
-        }
-        index += 1u64
-    }
-    return .Ok(.None)
-}
-
-priv fn bd_msh_extract_weights(blend: Blend, id: Value, vertex_count: u64, vertex_groups: [str]) -> Result<Vec<Vec<(u32, f32)>>, BlendError> {
-    let deform_opt = bd_msh_find_deform_verts(blend, id)?
-    if deform_opt is .None {
-        if vertex_groups.len() == 0u64 {
-            let empty = Vec.new<Vec<(u32, f32)>>()
-            return .Ok(empty)
-        }
-        let out = Vec.with_capacity<Vec<(u32, f32)>>(vertex_count)
-        for _ in 0u64..vertex_count {
-            out.push(Vec.new<(u32, f32)>())
-        }
-        return .Ok(out)
-    }
-    let .Some(bytes) = deform_opt else {
-        let empty = Vec.new<Vec<(u32, f32)>>()
-        return .Ok(empty)
-    }
-    let stride = bd_msh_POINTER_SIZE + 8u64
-    let .Some(need) = bl_checked_mul(vertex_count, stride) else {
-        return .Err(err_invalid("mesh too large"))
-    }
-    if bytes.len() < need {
-        return .Err(err_invalid("truncated vertex weights"))
-    }
-    let weights = Vec.with_capacity<Vec<(u32, f32)>>(vertex_count)
-    let vertex = 0u64
-    while vertex < vertex_count {
-        let base = vertex * stride
-        let dw_ptr = std.bytes.load_u64_le(bytes, base)
-        let totweight_i = std.bytes.load_u32_le(bytes, base + bd_msh_POINTER_SIZE).to_i32()
-        if totweight_i < 0i32 {
-            return .Err(err_invalid("negative vertex weight count"))
-        }
-        let totweight = totweight_i.to_u64()
-        if totweight == 0u64 {
-            weights.push(Vec.new<(u32, f32)>())
-            vertex += 1u64
-            continue
-        }
-        if dw_ptr == 0u64 {
-            return .Err(err_invalid("missing vertex weights"))
-        }
-        let dw_block_opt = blend.local_data_raw(id.start, dw_ptr)
-        if dw_block_opt is .None {
-            return .Err(err_invalid("missing vertex weights"))
-        }
-        let .Some(dw_block) = dw_block_opt else {
-            return .Err(err_invalid("missing vertex weights"))
-        }
-        let dw_bytes = blend.payload_raw(dw_block)
-        let .Some(dw_need) = bl_checked_mul(totweight, 8u64) else {
-            return .Err(err_invalid("mesh too large"))
-        }
-        if dw_bytes.len() < dw_need {
-            return .Err(err_invalid("truncated vertex weights"))
-        }
-        let group_weights = Vec.with_capacity<(u32, f32)>(totweight)
-        let index = 0u64
-        while index < totweight {
-            let at = index * 8u64
-            let group = std.bytes.load_u32_le(dw_bytes, at)
-            let weight = bl_load_f32_le(dw_bytes, at + 4u64)
-            group_weights.push((group, weight))
-            index += 1u64
-        }
-        weights.push(group_weights)
-        vertex += 1u64
-    }
-    return .Ok(weights)
-}
-
-priv fn bd_msh_find_uv(uv_maps: [Float2Attribute], name: str) -> Option<u64> {
-    let i = 0u64
-    while i < uv_maps.len() {
-        if uv_maps[i].name == name {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    return .None
-}
-
-priv fn bd_msh_vec3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-priv fn bd_msh_vec3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-priv fn bd_msh_vec3_normalize(v: [f32; 3]) -> [f32; 3] {
-    let length = std.f32.sqrt(bd_msh_vec3_dot(v, v))
-    if length > 0.0f32 {
-        [v[0] / length, v[1] / length, v[2] / length]
-    } else {
-        [0.0f32, 0.0f32, 0.0f32]
-    }
-}
-
-/// Angle approximation matching Blender's safe_acos_approx, including its
-/// subnormal crush behavior.
-priv fn bd_msh_corner_angle(dot: f32) -> f32 {
-    let m = 1.0f32 - (1.0f32 - std.f32.min(std.f32.abs(dot), 1.0f32))
-    let angle = std.f32.sqrt(1.0f32 - m) * (std.f32.HALF_PI + m * (-0.21330099f32 + m * (0.07798048f32 - m * 0.02164095f32)))
-    if dot < 0.0f32 {
-        std.f32.PI - angle
-    } else {
-        angle
-    }
-}
-
-priv fn bd_msh_position_at(positions: [[f32; 3]], index: i32) -> Result<[f32; 3], BlendError> {
-    if index < 0i32 {
-        return .Err(err_invalid("invalid corner vertex"))
-    }
-    let idx = index.to_u64()
-    if idx >= positions.len() {
-        return .Err(err_invalid("invalid corner vertex"))
-    }
-    .Ok(positions[idx])
-}
-
-priv fn bd_msh_face_normal(positions: [[f32; 3]], verts: [i32]) -> Result<[f32; 3], BlendError> {
-    let n: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
-    let a = bd_msh_position_at(positions, verts[verts.len() - 1u64])?
-    let i = 0u64
-    while i < verts.len() {
-        let b = bd_msh_position_at(positions, verts[i])?
-        n[0] = n[0] + (a[1] - b[1]) * (a[2] + b[2])
-        n[1] = n[1] + (a[2] - b[2]) * (a[0] + b[0])
-        n[2] = n[2] + (a[0] - b[0]) * (a[1] + b[1])
-        a = b
-        i += 1u64
-    }
-    let d = bd_msh_vec3_dot(n, n)
-    if d > 1e-35f32 {
-        let scale = 1.0f32 / std.f32.sqrt(d)
-        .Ok([n[0] * scale, n[1] * scale, n[2] * scale])
-    } else {
-        .Ok([0.0f32, 0.0f32, 1.0f32])
-    }
-}
-
-priv fn bd_msh_validate_topology(positions_count: u64, corner_verts: [i32], face_offsets: [i32]) -> Result<(), BlendError> {
-    if face_offsets.len() == 0u64 {
-        if corner_verts.len() != 0u64 {
-            return .Err(err_invalid("corners without faces"))
-        }
-        return .Ok(())
-    }
-    let faces = face_offsets.len() - 1u64
-    let fi = 0u64
-    while fi < faces {
-        let start_i = face_offsets[fi]
-        let end_i = face_offsets[fi + 1u64]
-        if start_i < 0i32 || end_i < 0i32 || end_i < start_i {
-            return .Err(err_invalid("invalid face offsets"))
-        }
-        let start = start_i.to_u64()
-        let end = end_i.to_u64()
-        if end > corner_verts.len() {
-            return .Err(err_invalid("face outside corners"))
-        }
-        if end - start < 3u64 {
-            return .Err(err_invalid("invalid polygon"))
-        }
-        let ci = start
-        while ci < end {
-            let v = corner_verts[ci]
-            if v < 0i32 || v.to_u64() >= positions_count {
-                return .Err(err_invalid("invalid corner vertex"))
-            }
-            ci += 1u64
-        }
-        fi += 1u64
-    }
-    .Ok(())
-}
-
-priv fn bd_msh_vertex_normals(positions: [[f32; 3]], corners: [i32], offsets: [i32], custom: Option<CustomNormals>) -> Result<Vec<[f32; 3]>, BlendError> {
-    if custom is .Some(cn) {
-        if cn is CustomNormals.Float { domain: MeshDomain.Point, values: vs } {
-            return .Ok(vs.clone())
-        }
-    }
-    let sums = Vec.filled<[f32; 3]>(positions.len(), [0.0f32, 0.0f32, 0.0f32])
-    let used = Vec.filled<bool>(positions.len(), false)
-    let face = 0u64
-    while face + 1u64 < offsets.len() {
-        let start_i = offsets[face]
-        let end_i = offsets[face + 1u64]
-        if start_i < 0i32 || end_i < 0i32 || end_i < start_i {
-            return .Err(err_invalid("face outside corners"))
-        }
-        let start = start_i.to_u64()
-        let end = end_i.to_u64()
-        if end > corners.len() {
-            return .Err(err_invalid("face outside corners"))
-        }
-        let nverts = end - start
-        if nverts < 3u64 {
-            return .Err(err_invalid("invalid polygon"))
-        }
-        let normal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
-        let has_face_custom = false
-        if custom is .Some(cn) {
-            if cn is CustomNormals.Float { domain: MeshDomain.Face, values: vs } {
-                if face >= vs.len() {
-                    return .Err(err_invalid("custom normals count mismatch"))
-                }
-                normal = vs[face]
-                has_face_custom = true
-            }
-        }
-        if !has_face_custom {
-            normal = bd_msh_face_normal(positions, corners[start..end])?
-        }
-        let i = 0u64
-        while i < nverts {
-            let v = corners[start + i]
-            if v < 0i32 || v.to_u64() >= positions.len() {
-                return .Err(err_invalid("invalid corner vertex"))
-            }
-            let p = bd_msh_position_at(positions, v)?
-            let prev_i = (i + nverts - 1u64) % nverts
-            let next_i = (i + 1u64) % nverts
-            let prev = bd_msh_position_at(positions, corners[start + prev_i])?
-            let next = bd_msh_position_at(positions, corners[start + next_i])?
-            let angle = bd_msh_corner_angle(bd_msh_vec3_dot(bd_msh_vec3_normalize(bd_msh_vec3_sub(prev, p)), bd_msh_vec3_normalize(bd_msh_vec3_sub(next, p))))
-            let n: [f32; 3] = normal
-            if custom is .Some(cn) {
-                if cn is CustomNormals.Float { domain: MeshDomain.Corner, values: vs } {
-                    if start + i >= vs.len() {
-                        return .Err(err_invalid("custom normals count mismatch"))
-                    }
-                    n = vs[start + i]
-                }
-            }
-            used[v.to_u64()] = true
-            sums[v.to_u64()][0] = sums[v.to_u64()][0] + n[0] * angle
-            sums[v.to_u64()][1] = sums[v.to_u64()][1] + n[1] * angle
-            sums[v.to_u64()][2] = sums[v.to_u64()][2] + n[2] * angle
-            i += 1u64
-        }
-        face += 1u64
-    }
-    let vi = 0u64
-    while vi < sums.len() {
-        if used[vi] {
-            sums[vi] = bd_msh_vec3_normalize(sums[vi])
-        } else {
-            sums[vi] = bd_msh_vec3_normalize(positions[vi])
-        }
-        vi += 1u64
-    }
-    .Ok(sums)
-}
-
-priv fn bd_msh_extract_mesh(blend: Blend, id: Value) -> Result<Mesh, BlendError> {
-    let old = id.old
-    let name = id.id_name()
-    let verts_n = bd_msh_optional_count(id, "verts_num", "totvert")?
-    let edges_n = bd_msh_optional_count(id, "edges_num", "totedge")?
-    let faces_n = bd_msh_optional_count(id, "faces_num", "totpoly")?
-    let corners_n = bd_msh_optional_count(id, "corners_num", "totloop")?
-
-    let attrs = bd_msh_read_storage_attrs(blend, id)?
-
-    let positions = bd_msh_extract_positions(attrs, verts_n)?
-    let edges = bd_msh_extract_edges(attrs, edges_n)?
-    let corner_verts = bd_msh_extract_corner_verts(attrs, corners_n)?
-    let raw_corners_count = corner_verts.len()
-    let corner_edges = bd_msh_extract_corner_edges(attrs, .Some(raw_corners_count))?
-    let face_offsets = bd_msh_extract_face_offsets(blend, id, attrs, faces_n, raw_corners_count)?
-
-    if raw_corners_count != 0u64 && face_offsets.len() < 2u64 {
-        return .Err(err_invalid("corners without faces"))
-    }
-    if faces_n is .Some(expected) {
-        let actual = if face_offsets.len() == 0u64 { 0u64 } else { face_offsets.len() - 1u64 }
-        if actual != expected && face_offsets.len() != 0u64 {
-            return .Err(err_invalid("face offset count mismatch"))
-        }
-    }
-    let raw_faces_count = if face_offsets.len() == 0u64 { 0u64 } else { face_offsets.len() - 1u64 }
-
-    bd_msh_validate_topology(positions.len(), corner_verts, face_offsets)?
-    let material_indices = bd_msh_extract_material_indices(attrs, raw_faces_count)?
-    let sharp_face = bd_msh_extract_sharp_faces(attrs, raw_faces_count)?
-    let sharp_edge = bd_msh_extract_sharp_edges(attrs, edges.len())?
-
-    let float2_attributes = Vec.new<Float2Attribute>()
-    let ai = 0u64
-    while ai < attrs.len() {
-        if attrs[ai].data_type == bd_msh_DT_FLOAT2 {
-            let domain = bd_msh_domain_from_attr(attrs[ai].domain)
-            let expected = bd_msh_domain_count(domain, positions.len(), edges.len(), raw_faces_count, raw_corners_count)
-            let values = bd_msh_decode_f32_2(attrs[ai], expected)?
-            bd_msh_push_float2(mut float2_attributes, move Float2Attribute {
-                name: attrs[ai].name.clone(),
-                domain: domain,
-                values: values
-            })
-        }
-        ai += 1u64
-    }
-
-    let colors = bd_msh_extract_colors(attrs, positions.len(), edges.len(), raw_faces_count, raw_corners_count)?
-    let custom_normals = bd_msh_custom_normals(attrs, [positions.len(), edges.len(), raw_faces_count, raw_corners_count])?
-
-    let uv_maps = Vec.new<Float2Attribute>()
-    let ui = 0u64
-    while ui < float2_attributes.len() {
-        if float2_attributes[ui].domain == MeshDomain.Corner {
-            uv_maps.push(float2_attributes[ui].clone())
-        }
-        ui += 1u64
-    }
-    let default_uv = id.string("default_uv_map_attribute")
-    let active_uv = id.string("active_uv_map_attribute")
-    let uv_idx: Option<u64> = .None
-    if uv_idx is .None && !default_uv.is_empty() {
-        uv_idx = bd_msh_find_uv(uv_maps, default_uv)
-    }
-    if uv_idx is .None && !active_uv.is_empty() {
-        uv_idx = bd_msh_find_uv(uv_maps, active_uv)
-    }
-    if uv_idx is .None {
-        uv_idx = bd_msh_find_uv(uv_maps, "UVMap")
-    }
-    if uv_idx is .None && uv_maps.len() > 0u64 {
-        uv_idx = .Some(0u64)
-    }
-    let uvs: Vec<[f32; 2]> = []
-    if uv_idx is .Some(idx) {
-        uvs = uv_maps[idx].values.clone()
-    }
-
-    let vertex_groups = Vec.new<str>()
-    let groups = id.list("vertex_group_names")
-    let gi = 0u64
-    while gi < groups.len() {
-        vertex_groups.push(groups[gi].string("name"))
-        gi += 1u64
-    }
-    let weights = bd_msh_extract_weights(blend, id, positions.len(), vertex_groups)?
-    let normals = bd_msh_vertex_normals(positions, corner_verts, face_offsets, custom_normals)?
-
-    let mesh = Mesh {
-        old: old,
-        name: name.clone(),
-        positions: positions,
-        edges: edges,
-        corner_verts: corner_verts,
-        corner_edges: corner_edges,
-        face_offsets: face_offsets,
-        uvs: uvs,
-        active_uv_index: uv_idx,
-        uv_maps: uv_maps,
-        float2_attributes: float2_attributes,
-        material_indices: material_indices,
-        sharp_face: sharp_face,
-        sharp_edge: sharp_edge,
-        vertex_groups: vertex_groups,
-        weights: weights,
-        custom_normals: custom_normals,
-        normals: normals,
-        colors: colors
-    }
-    if id.field("totcol") is .Some(_) {
-        let tc = id.int("totcol")
-        let last: i32 = 0i32
-        if tc > 1i64 {
-            let v = tc - 1i64
-            if v > 2147483647i64 {
-                last = 2147483647i32
-            } else {
-                last = v.to_i32()
-            }
-        }
-        let mi = 0u64
-        while mi < mesh.material_indices.len() {
-            let v = mesh.material_indices[mi]
-            if v < 0i32 {
-                mesh.material_indices[mi] = 0i32
-            } else if v > last {
-                mesh.material_indices[mi] = last
-            }
-            mi += 1u64
-        }
-    }
-    return .Ok(mesh)
-}
-
 pub fn mesh_from_value(id: Value) -> Result<Mesh, BlendError> {
     if id.ty != "Mesh" {
         return .Err(err_invalid("missing mesh ID"))
     }
-    return bd_msh_extract_mesh(id.file, id)
+    match ba_blend.Blend.mesh(id.file.raw, id.old) {
+        .Ok(m) => return .Ok(bdc_mesh_from_blend(move m)),
+        .Err(e) => return .Err(blend_err_from(e)),
+    }
 }
 
 pub fn mesh_read(f: Blend, old: u64) -> Result<Mesh, BlendError> {
-    let id_opt = f.get(old)
-    if id_opt is .None {
-        return .Err(err_invalid("missing mesh ID"))
+    match ba_blend.Blend.mesh(f.raw, old) {
+        .Ok(m) => return .Ok(bdc_mesh_from_blend(move m)),
+        .Err(e) => return .Err(blend_err_from(e)),
     }
-    let .Some(id) = id_opt else {
-        return .Err(err_invalid("missing mesh ID"))
-    }
-    return mesh_from_value(id)
 }
 
 pub fn blend_meshes(f: Blend) -> Vec<Result<Mesh, BlendError>> {
     let out = Vec.new<Result<Mesh, BlendError>>()
-    let ids = f.ids("ME")
-    let i = 0u64
-    while i < ids.len() {
-        out.push(bd_msh_extract_mesh(f, ids[i]))
-        i += 1u64
+    let list = ba_blend.Blend.meshes(f.raw)
+    for item in move list {
+        match item {
+            .Ok(m) => out.push(.Ok(bdc_mesh_from_blend(move m))),
+            .Err(e) => out.push(.Err(blend_err_from(e))),
+        }
     }
     return out
 }
@@ -3802,115 +678,32 @@ pub fn Blend.meshes(f: Blend) -> Vec<Result<Mesh, BlendError>> {
     return blend_meshes(f)
 }
 
-priv fn bd_msh_mesh_id(f: Blend, mesh: Mesh, missing: str) -> Result<Value, BlendError> {
-    let .Some(id) = Blend.get(f, mesh.old) else {
-        return .Err(err_invalid(missing))
-    }
-    if id.ty != "Mesh" {
-        return .Err(err_invalid(missing))
-    }
-    return .Ok(id)
-}
-
-/// Decode boolean, integer, float and vector attributes from AttributeStorage,
-/// excluding positions and topology. The flag is false when undecoded storage remains.
 pub fn Blend.generic_attributes(f: Blend, mesh: Mesh) -> Result<(Vec<GenericAttribute>, bool), BlendError> {
-    let id = bd_msh_mesh_id(f, mesh, "missing mesh ID")?
-    if id.field("attribute_storage") is .None {
-        let empty = Vec.new<GenericAttribute>()
-        return .Ok((empty, true))
-    }
-    let attrs = bd_msh_read_storage_attrs(f, id)?
-    let stored = id.int("dna_attributes_num")
-    let complete = if stored < 0i64 { false } else { stored.to_u64() == attrs.len() }
-    let out = Vec.new<GenericAttribute>()
-    let ai = 0u64
-    while ai < attrs.len() {
-        let attr = attrs[ai]
-        if attr.name != "position" && attr.name != ".edge_verts" && attr.name != ".corner_vert" && attr.name != ".corner_edge" {
-            let domain = bd_msh_domain_from_attr(attr.domain)
-            let count_opt = bd_msh_domain_count(domain, mesh.positions.len(), mesh.edges.len(), mesh.face_count(), mesh.corner_verts.len())
-            if count_opt is .Some(count) {
-                if attr.data_type == bd_msh_DT_BOOL {
-                    let values = bd_msh_decode_bool(attr, .Some(count))?
-                    out.push(GenericAttribute {
-                        name: attr.name.clone(),
-                        domain: domain,
-                        values: AttributeValues.Bool { values: values },
-                        single: attr.single
-                    })
-                } else if attr.data_type == bd_msh_DT_INT32 {
-                    let values = bd_msh_decode_i32(attr, .Some(count))?
-                    out.push(GenericAttribute {
-                        name: attr.name.clone(),
-                        domain: domain,
-                        values: AttributeValues.Int { values: values },
-                        single: attr.single
-                    })
-                } else if attr.data_type == bd_msh_DT_FLOAT {
-                    let values = bd_msh_decode_f32(attr, .Some(count))?
-                    out.push(GenericAttribute {
-                        name: attr.name.clone(),
-                        domain: domain,
-                        values: AttributeValues.Float { values: values },
-                        single: attr.single
-                    })
-                } else if attr.data_type == bd_msh_DT_FLOAT3 {
-                    let values = bd_msh_decode_f32_3(attr, .Some(count))?
-                    out.push(GenericAttribute {
-                        name: attr.name.clone(),
-                        domain: domain,
-                        values: AttributeValues.Vector { values: values },
-                        single: attr.single
-                    })
-                } else if attr.data_type != bd_msh_DT_FLOAT2
-                    && attr.data_type != bd_msh_DT_COLOR_BYTE
-                    && attr.data_type != bd_msh_DT_COLOR_FLOAT {
-                    complete = false
-                }
-            } else {
-                complete = false
+    let bm = bdc_mesh_to_blend(mesh.clone())
+    match ba_blend.Blend.generic_attributes(f.raw, bm) {
+        .Ok(pair) => {
+            let out = Vec.with_capacity<GenericAttribute>(pair.0.len())
+            for a in move pair.0 {
+                out.push(bdc_generic_attribute_from_blend(move a))
             }
+            return .Ok((out, pair.1))
         }
-        ai += 1u64
+        .Err(e) => return .Err(blend_err_from(e)),
     }
-    .Ok((out, complete))
 }
 
-/// Fetch an edge-domain bevel weight attribute from AttributeStorage.
 pub fn Blend.bevel_weights(f: Blend, mesh: Mesh, name: str) -> Result<Option<Vec<f32>>, BlendError> {
-    let id = bd_msh_mesh_id(f, mesh, "missing bevel cage")?
-    let count = mesh.edges.len()
-    let use_name = if name.is_empty() { "bevel_weight_edge" } else { name }
-    let attrs = bd_msh_read_storage_attrs(f, id)?
-    let found = bd_msh_find_attr(attrs, use_name, 1i8, bd_msh_DT_FLOAT)
-    if found is .Some(idx) {
-        let values = bd_msh_decode_f32(attrs[idx], .Some(count))?
-        return .Ok(.Some(values))
+    let bm = bdc_mesh_to_blend(mesh.clone())
+    match ba_blend.Blend.bevel_weights(f.raw, bm, name) {
+        .Ok(v) => return .Ok(v),
+        .Err(e) => return .Err(blend_err_from(e)),
     }
-    .Ok(.None)
 }
 
-/// Fetch face selection (.select_poly); None when no face is selected.
 pub fn Blend.selected_faces(f: Blend, mesh: Mesh) -> Result<Option<Vec<bool>>, BlendError> {
-    let id = bd_msh_mesh_id(f, mesh, "missing mesh ID")?
-    let faces = mesh.face_count()
-    let attrs = bd_msh_read_storage_attrs(f, id)?
-    let found = bd_msh_find_attr(attrs, ".select_poly", 2i8, bd_msh_DT_BOOL)
-    if found is .Some(idx) {
-        let selected = bd_msh_decode_bool(attrs[idx], .Some(faces))?
-        let any = false
-        let i = 0u64
-        while i < selected.len() {
-            if selected[i] {
-                any = true
-                break
-            }
-            i += 1u64
-        }
-        if any {
-            return .Ok(.Some(selected))
-        }
+    let bm = bdc_mesh_to_blend(mesh.clone())
+    match ba_blend.Blend.selected_faces(f.raw, bm) {
+        .Ok(v) => return .Ok(v),
+        .Err(e) => return .Err(blend_err_from(e)),
     }
-    .Ok(.None)
 }

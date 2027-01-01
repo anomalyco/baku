@@ -1,7 +1,7 @@
 namespace ba_anim.driver_noise
 
 /// SplitMix64 seed for the clean-room lattice noise tables (little-endian "bakunois").
-pub const NOISE_SEED: u64 = 0x73696f6e756b6162u64
+pub const NOISE_SEED: u64 = ba_blend.NS_SEED
 
 /// Default xorshift64 state seed for `random_next`.
 pub const DEFAULT_RNG_SEED: u64 = 0x9e3779b97f4a7c15u64
@@ -35,68 +35,10 @@ pub struct NoiseTables {
     pub gradients: Vec<[f32; 3]>,
 }
 
-/// SplitMix64 step advancing `state`.
-priv fn dn_split_mix(mut state: u64) -> u64 {
-    state = state.wrapping_add(0x9e3779b97f4a7c15u64)
-    let z0: u64 = state
-    let z1 = (z0 ^ (z0 >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
-    let z2 = (z1 ^ (z1 >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
-    z2 ^ (z2 >> 31u64)
-}
-
-/// Uniform f64 in [0, 1) from SplitMix64.
-priv fn dn_unit(mut state: u64) -> f64 {
-    let bits = dn_split_mix(mut state) >> 11u64
-    bits.to_f64() / 9007199254740992.0f64
-}
-
-/// Fisher-Yates shuffle of 0..=255 driven by SplitMix64.
-priv fn dn_shuffled(mut state: u64) -> Vec<u8> {
-    let order: Vec<u8> = Vec.with_capacity<u8>(256u64)
-    for i in 0u64..256u64 {
-        order.push(i.to_u8())
-    }
-    let i: u64 = 255u64
-    while i > 0u64 {
-        let j = dn_split_mix(mut state) % (i + 1u64)
-        let tmp = order[i]
-        order[i] = order[j]
-        order[j] = tmp
-        i -= 1u64
-    }
-    order
-}
-
 /// Build the deterministic permutation and unit-sphere gradient tables from SplitMix64.
 pub fn build_tables() -> NoiseTables {
-    let state: u64 = NOISE_SEED
-    let order = dn_shuffled(mut state)
-    let hash: Vec<u8> = Vec.with_capacity<u8>(512u64)
-    for i in 0u64..512u64 {
-        hash.push(order[i % 256u64])
-    }
-    let gradients: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(256u64)
-    while gradients.len() < 256u64 {
-        let x = 2.0f64 * dn_unit(mut state) - 1.0f64
-        let y = 2.0f64 * dn_unit(mut state) - 1.0f64
-        let z = 2.0f64 * dn_unit(mut state) - 1.0f64
-        let square = x * x + y * y + z * z
-        if square > 1.0f64 || square < 0.01f64 {
-            continue
-        }
-        let length: f64 = 1.0f64
-        let step: u64 = 0u64
-        while step < 16u64 {
-            length = 0.5f64 * (length + square / length)
-            step += 1u64
-        }
-        let gx = (x / length).to_f32()
-        let gy = (y / length).to_f32()
-        let gz = (z / length).to_f32()
-        gradients.push([gx, gy, gz])
-        gradients.push([-gx, -gy, -gz])
-    }
-    NoiseTables { hash, gradients }
+    let t = ba_blend.noise_tables()
+    return NoiseTables { hash: t.hash, gradients: t.gradients }
 }
 
 /// Proof that every baked PERM and GRAD entry comes purely from SplitMix64(NOISE_SEED).

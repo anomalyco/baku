@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Build the unified shared engine library `libba_ffi.{so,dylib}` (from
-# crates/ba-host-bridge) and the pure-Blood `ba` and `ba-daemon` binaries,
-# staging a self-contained layout under `dist/blood-host/`.
+# Build the pure-Blood shared engine library `libba_ffi.{so,dylib}` (from
+# blood/ba-ffi) and the pure-Blood `ba` and `ba-daemon` binaries, staging a
+# self-contained layout under `dist/blood-host/`.
 #
 # Usage: tools/build-blood-host.sh [--strip] [--out DIR] [--blood PATH]
-#                                  [--features LIST] [--cloud-mock]
-#                                  [--skip-rust] [--skip-blood] [--dev]
+#                                  [--cloud-mock] [--skip-lib] [--skip-blood]
+#                                  [--dev]
 #
 # Environment overrides:
 #   BLOOD / BA_BLOOD_BIN  Path to the Blood compiler executable
-#   BAKU_HOST_FEATURES    Extra Cargo features for ba-host-bridge (e.g. test-hooks)
-#   CARGO_BUILD_JOBS      Parallel Rust build jobs (default: 8)
-#   CARGO_TARGET_DIR      Cargo target directory (default: <repo>/target)
-#   CARGO_LOCKED=true     Pass --locked to cargo (cargo itself ignores this variable)
+#   BLOOD_OFFLINE=1       Skip pkg fetch and pass --frozen to blood build
+#   BLOOD_FROZEN=1        Pass --frozen to blood build
+#   BAKU_NO_STAMP=1       Do not temporarily stamp blood/ba-spec/build_meta.blood
+#   BAKU_VERSION          Version string embedded in the build identity
 set -euo pipefail
 
 die() { echo "build-blood-host: $*" >&2; exit 1; }
@@ -20,21 +20,11 @@ die() { echo "build-blood-host: $*" >&2; exit 1; }
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 out_dir="$repo_root/dist/blood-host"
 blood_bin="${BLOOD:-${BA_BLOOD_BIN:-}}"
-host_features="${BAKU_HOST_FEATURES:-}"
 do_strip=0
-skip_rust=0
+skip_lib=0
 skip_blood=0
+cloud_mock=0
 blood_mode="--release"
-
-append_feature() {
-  local feat="$1"
-  [[ -n "$feat" ]] || return 0
-  if [[ -z "$host_features" ]]; then
-    host_features="$feat"
-  else
-    host_features="$host_features,$feat"
-  fi
-}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -60,21 +50,12 @@ while [[ $# -gt 0 ]]; do
       blood_bin="${1#*=}"
       shift
       ;;
-    --features)
-      [[ $# -ge 2 ]] || die "--features requires a feature list"
-      append_feature "$2"
-      shift 2
-      ;;
-    --features=*)
-      append_feature "${1#*=}"
-      shift
-      ;;
     --cloud-mock)
-      append_feature "test-hooks"
+      cloud_mock=1
       shift
       ;;
-    --skip-rust)
-      skip_rust=1
+    --skip-lib)
+      skip_lib=1
       shift
       ;;
     --skip-blood)
@@ -98,12 +79,10 @@ done
 case "$(uname -s)" in
   Linux)
     os="linux"
-    src_lib_name="libba_host_ffi.so"
     dst_lib_name="libba_ffi.so"
     ;;
   Darwin)
     os="macos"
-    src_lib_name="libba_host_ffi.dylib"
     dst_lib_name="libba_ffi.dylib"
     export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
     ;;
@@ -112,115 +91,213 @@ case "$(uname -s)" in
     ;;
 esac
 
-target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+# Build identity is computed before any file is touched, so the git dirty check
+# sees the working tree as the caller left it (never our temporary stamp).
+package_version() {
+  local v
+  v="$(sed -nE 's/^[[:space:]]*version[[:space:]]*[:=][[:space:]]*"([^"]*)".*/\1/p' "$repo_root/blood/ba/package.blood" 2>/dev/null | head -n 1)"
+  printf '%s' "${v:-0.7.5}"
+}
 
-mkdir -p "$out_dir/bin" "$out_dir/lib" "$out_dir/bindings"
-out_dir="$(cd "$out_dir" && pwd)"
-
-if [[ "$skip_rust" -eq 0 ]]; then
-  feat_note=""
-  [[ -n "$host_features" ]] && feat_note=", features=$host_features"
-  echo "[build-blood-host] building ba-host-bridge (release, jobs=$CARGO_BUILD_JOBS$feat_note)"
-  cargo_flags=(--release)
-  [[ "${CARGO_LOCKED:-}" == true ]] && cargo_flags+=(--locked)
-  [[ -n "$host_features" ]] && cargo_flags+=(--features "$host_features")
-  cargo build --manifest-path "$repo_root/Cargo.toml" "${cargo_flags[@]}" -p ba-host-bridge
-
-fi
-
-src_lib="$target_dir/release/$src_lib_name"
-dst_lib="$out_dir/lib/$dst_lib_name"
-[[ -f "$src_lib" ]] || die "missing built library: $src_lib"
-cp -f "$src_lib" "$dst_lib"
-
-if [[ "$os" == "macos" ]]; then
-  if command -v install_name_tool >/dev/null 2>&1; then
-    install_name_tool -id "@rpath/$dst_lib_name" "$dst_lib"
+build_version="$(printf '%s' "${BAKU_VERSION:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+[[ -n "$build_version" ]] || build_version="$(package_version)"
+build_commit="unknown"
+build_commit_time=""
+if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  short_hash="$(git -C "$repo_root" rev-parse --short=7 HEAD 2>/dev/null || true)"
+  if [[ -n "$short_hash" ]]; then
+    status_out="$(git -C "$repo_root" --no-optional-locks status --porcelain --untracked-files=no 2>/dev/null || true)"
+    if [[ -n "$status_out" ]]; then
+      build_commit="${short_hash}-dirty"
+    else
+      build_commit="${short_hash}"
+    fi
+    build_commit_time="$(git -C "$repo_root" show -s --format=%ct HEAD 2>/dev/null || true)"
   fi
-  codesign --force --sign - "$dst_lib"
 fi
-
-# Stage bindings/blood next to bin/ and lib/ so <exe>/../bindings/blood resolves.
-ln -sfn "$repo_root/bindings/blood" "$out_dir/bindings/blood"
+build_date="$(date -u +%Y-%m-%d)"
+farm_commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)"
+[[ -n "$farm_commit" ]] || farm_commit="unknown"
 
 cc_wrap_dir=""
+build_meta_file="$repo_root/blood/ba-spec/build_meta.blood"
+build_meta_backup=""
 cleanup() {
+  if [[ -n "${build_meta_backup:-}" ]]; then
+    if [[ -f "$build_meta_backup" ]]; then
+      cp -f "$build_meta_backup" "$build_meta_file"
+    fi
+    rm -f "$build_meta_backup" "${build_meta_backup}.new"
+    build_meta_backup=""
+  fi
   if [[ -n "${cc_wrap_dir:-}" ]]; then
     rm -rf "$cc_wrap_dir"
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-if [[ "$skip_blood" -eq 0 ]]; then
-  pinned_blood_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/tools/blood-toolchain.toml" 2>/dev/null | head -n 1)"
-  pinned_blood_ver="${pinned_blood_ver:-0.0.30}"
-  if [[ -z "$blood_bin" ]]; then
-    if [[ -x "$HOME/.local/share/blood-$pinned_blood_ver/blood" ]]; then
-      blood_bin="$HOME/.local/share/blood-$pinned_blood_ver/blood"
-    elif [[ -x "$HOME/.blood/toolchains/v$pinned_blood_ver/blood" ]]; then
-      blood_bin="$HOME/.blood/toolchains/v$pinned_blood_ver/blood"
-    elif command -v blood >/dev/null 2>&1; then
-      blood_bin="$(command -v blood)"
-    elif [[ -x "$HOME/.local/bin/blood" ]]; then
-      blood_bin="$HOME/.local/bin/blood"
-    else
-      die "blood compiler not found (set BLOOD or pass --blood PATH)"
-    fi
+blood_quote() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+stamp_build_meta() {
+  [[ -f "$build_meta_file" ]] || die "missing $build_meta_file"
+  if [[ "${BAKU_NO_STAMP:-}" == "1" ]]; then
+    return 0
+  fi
+  local ver_q commit_q date_q time_q farm_q line tmp_file
+  ver_q="$(blood_quote "$build_version")"
+  commit_q="$(blood_quote "$build_commit")"
+  date_q="$(blood_quote "$build_date")"
+  time_q="$(blood_quote "$build_commit_time")"
+  farm_q="$(blood_quote "$farm_commit")"
+  build_meta_backup="$(mktemp "${TMPDIR:-/tmp}/baku-build-meta.XXXXXX")"
+  cp -f "$build_meta_file" "$build_meta_backup"
+  tmp_file="${build_meta_backup}.new"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      'pub const BUILD_VERSION: str = '*)
+        printf 'pub const BUILD_VERSION: str = "%s"\n' "$ver_q"
+        ;;
+      'pub const BUILD_COMMIT: str = '*)
+        printf 'pub const BUILD_COMMIT: str = "%s"\n' "$commit_q"
+        ;;
+      'pub const BUILD_DATE: str = '*)
+        printf 'pub const BUILD_DATE: str = "%s"\n' "$date_q"
+        ;;
+      'pub const BUILD_COMMIT_TIME: str = '*)
+        printf 'pub const BUILD_COMMIT_TIME: str = "%s"\n' "$time_q"
+        ;;
+      'pub const FARM_COMMIT: str = '*)
+        printf 'pub const FARM_COMMIT: str = "%s"\n' "$farm_q"
+        ;;
+      *)
+        printf '%s\n' "$line"
+        ;;
+    esac
+  done < "$build_meta_file" > "$tmp_file"
+  cat "$tmp_file" > "$build_meta_file"
+  rm -f "$tmp_file"
+}
+
+resolve_blood() {
+  local pinned cand
+  if [[ -n "$blood_bin" ]]; then
+    return 0
+  fi
+  pinned="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/tools/blood-toolchain.toml" 2>/dev/null | head -n 1)"
+  pinned="${pinned:-0.0.30}"
+  if [[ -x "$HOME/.local/share/blood-$pinned/blood" ]]; then
+    blood_bin="$HOME/.local/share/blood-$pinned/blood"
+  elif [[ -x "$HOME/.blood/toolchains/v$pinned/blood" ]]; then
+    blood_bin="$HOME/.blood/toolchains/v$pinned/blood"
+  elif [[ -x /opt/blood/blood ]]; then
+    blood_bin="/opt/blood/blood"
+  elif [[ -n "${RUNNER_TEMP:-}" && -x "$RUNNER_TEMP/blood/blood" ]]; then
+    blood_bin="$RUNNER_TEMP/blood/blood"
+  elif command -v blood >/dev/null 2>&1; then
+    blood_bin="$(command -v blood)"
+  else
+    die "blood compiler not found (set BLOOD or pass --blood PATH)"
   fi
   [[ -x "$blood_bin" ]] || die "blood compiler is not executable: $blood_bin"
+}
 
-  if [[ "$os" == "linux" ]]; then
-    real_cc="${BLOOD_CC:-}"
-    if [[ -z "$real_cc" && "$blood_mode" == "--dev" ]]; then
-      real_cc="${BLOOD_DEV_CC:-}"
-    fi
-    if [[ -z "$real_cc" ]]; then
-      for cand in clang clang-20 clang-19 clang-18 clang-17 clang-16; do
-        if command -v "$cand" >/dev/null 2>&1; then
-          real_cc="$(command -v "$cand")"
-          break
-        fi
-      done
-    fi
-    if [[ -n "$real_cc" ]]; then
-      # Blood 0.0.30 rejects $ORIGIN in package.blood ld_flags. Inject the
-      # relative DT_RUNPATH at link time so staged binaries resolve
-      # ../lib/libba_ffi.so from any working directory without requiring
-      # patchelf or LD_LIBRARY_PATH, and without post-strip ELF relocation.
-      cc_wrap_dir="$(mktemp -d "${TMPDIR:-/tmp}/baku-blood-cc.XXXXXX")"
-      cat > "$cc_wrap_dir/cc" <<'EOF'
+setup_cc_wrapper() {
+  [[ "$os" == "linux" ]] || return 0
+  local real_cc="${BLOOD_CC:-}" cand
+  if [[ -z "$real_cc" && "$blood_mode" == "--dev" ]]; then
+    real_cc="${BLOOD_DEV_CC:-}"
+  fi
+  if [[ -z "$real_cc" ]]; then
+    for cand in clang clang-21 clang-20 clang-19 clang-18 clang-17 clang-16; do
+      if command -v "$cand" >/dev/null 2>&1; then
+        real_cc="$(command -v "$cand")"
+        break
+      fi
+    done
+  fi
+  [[ -n "$real_cc" ]] || die "no clang compiler found for the BLOOD_CC wrapper"
+  # Blood 0.0.30 rejects $ORIGIN in package.blood ld_flags. Inject the relative
+  # RPATH/SONAME at link time so staged binaries resolve libba_ffi from any
+  # working directory without LD_LIBRARY_PATH and without post-strip ELF edits.
+  cc_wrap_dir="$(mktemp -d "${TMPDIR:-/tmp}/baku-blood-cc.XXXXXX")"
+  cat > "$cc_wrap_dir/cc" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 real_cc="${BAKU_BLOOD_REAL_CC:?}"
 has_out=0
 non_link=0
+is_shared=0
+out=""
+prev_out=0
 for arg in "$@"; do
+  if [[ "$prev_out" -eq 1 ]]; then
+    out="$arg"
+    prev_out=0
+    continue
+  fi
   case "$arg" in
-    -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dumpmachine|-dumpversion|-print-*|-shared)
+    -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dumpmachine|-dumpversion|-print-*)
       non_link=1
       ;;
-    -o|-o*)
+    -shared)
+      is_shared=1
+      ;;
+    -o)
       has_out=1
+      prev_out=1
+      ;;
+    -o*)
+      has_out=1
+      out="${arg#-o}"
       ;;
   esac
 done
+if [[ "$is_shared" -eq 1 ]]; then
+  soname="${BAKU_LINK_SONAME:-}"
+  if [[ -z "$soname" && "$(basename -- "$out")" == "libba_ffi.so" ]]; then
+    soname="libba_ffi.so"
+  fi
+  if [[ -n "$soname" ]]; then
+    # shellcheck disable=SC2016
+    exec "$real_cc" "-Wl,-soname,$soname" -Wl,--enable-new-dtags '-Wl,-rpath,$ORIGIN' "$@"
+  fi
+  exec "$real_cc" "$@"
+fi
 if [[ "$has_out" -eq 1 && "$non_link" -eq 0 ]]; then
   # shellcheck disable=SC2016
   exec "$real_cc" -Wl,--enable-new-dtags '-Wl,-rpath,$ORIGIN/../lib:$ORIGIN/lib:$ORIGIN' "$@"
 fi
 exec "$real_cc" "$@"
 EOF
-      chmod +x "$cc_wrap_dir/cc"
-      export BAKU_BLOOD_REAL_CC="$real_cc"
-      export BLOOD_CC="$cc_wrap_dir/cc"
-      if [[ "$blood_mode" == "--dev" ]]; then
-        export BLOOD_DEV_CC="$cc_wrap_dir/cc"
-      fi
-    fi
+  chmod +x "$cc_wrap_dir/cc"
+  export BAKU_BLOOD_REAL_CC="$real_cc"
+  export BLOOD_CC="$cc_wrap_dir/cc"
+  if [[ "$blood_mode" == "--dev" ]]; then
+    export BLOOD_DEV_CC="$cc_wrap_dir/cc"
   fi
+}
 
-  # Prefetch verified locked package dependencies before building when a lockfile is present.
+mkdir -p "$out_dir/bin" "$out_dir/lib" "$out_dir/include" "$out_dir/bindings"
+out_dir="$(cd "$out_dir" && pwd)"
+dst_lib="$out_dir/lib/$dst_lib_name"
+
+# Stage bindings/blood next to bin/ and lib/ so <exe>/../bindings/blood resolves.
+ln -sfn "$repo_root/bindings/blood" "$out_dir/bindings/blood"
+cp -f "$repo_root/blood/ba-ffi/include/baku.h" "$out_dir/include/baku.h"
+
+need_blood=0
+if [[ "$skip_lib" -eq 0 || "$skip_blood" -eq 0 ]]; then
+  need_blood=1
+fi
+
+if [[ "$need_blood" -eq 1 ]]; then
+  resolve_blood
+  setup_cc_wrapper
+
   if [[ -f "$repo_root/package.lock" && "${BLOOD_OFFLINE:-}" != "1" && "${BLOOD_OFFLINE:-}" != "true" ]]; then
     echo "[build-blood-host] fetching locked Blood packages"
     (
@@ -229,37 +306,100 @@ EOF
     ) || die "blood pkg fetch failed"
   fi
 
+  stamp_build_meta
+
+  blood_args=(--no-color)
+  if [[ "${BLOOD_OFFLINE:-}" == "1" || "${BLOOD_OFFLINE:-}" == "true" || "${BLOOD_FROZEN:-}" == "1" ]]; then
+    blood_args+=(--frozen)
+  fi
+
   export LIBRARY_PATH="$out_dir/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
-  blood_args=(--no-color build)
 
-  echo "[build-blood-host] building blood/ba -> $out_dir/bin/ba"
-  (
-    cd "$repo_root"
-    "$blood_bin" "${blood_args[@]}" ba_cli.main "$blood_mode" -o "$out_dir/bin/ba"
-  )
-
-  echo "[build-blood-host] building blood/ba-daemon -> $out_dir/bin/ba-daemon"
-  (
-    cd "$repo_root"
-    "$blood_bin" "${blood_args[@]}" ba_daemon.main "$blood_mode" -o "$out_dir/bin/ba-daemon"
-  )
-
-  if [[ "$os" == "linux" ]]; then
-    # Keep bin/lib -> ../lib for local layouts; DT_RUNPATH ($ORIGIN/../lib:$ORIGIN/lib:$ORIGIN)
-    # is injected at link time above (or via patchelf below after optional stripping).
-    if [[ -d "$out_dir/bin/lib" && ! -L "$out_dir/bin/lib" ]]; then
-      rm -rf "$out_dir/bin/lib"
-    fi
-    ln -sfn ../lib "$out_dir/bin/lib"
-    [[ -f "$out_dir/bin/lib/$dst_lib_name" ]] || die "broken symlink: $out_dir/bin/lib -> ../lib"
-  elif [[ "$os" == "macos" ]]; then
-    for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
+  if [[ "$skip_lib" -eq 0 ]]; then
+    echo "[build-blood-host] building blood/ba-ffi -> $dst_lib"
+    (
+      cd "$repo_root"
+      BAKU_LINK_SONAME=libba_ffi.so "$blood_bin" "${blood_args[@]}" build blood/ba-ffi --emit cdylib "$blood_mode" -o "$dst_lib"
+    )
+    [[ -f "$dst_lib" ]] || die "missing built library: $dst_lib"
+    if [[ "$os" == "macos" ]]; then
       if command -v install_name_tool >/dev/null 2>&1; then
-        install_name_tool -add_rpath "@executable_path/../lib" "$bin" 2>/dev/null || true
+        install_name_tool -id "@rpath/$dst_lib_name" "$dst_lib"
       fi
-      codesign --force --sign - "$bin"
+      codesign --force --sign - "$dst_lib"
+    fi
+  else
+    [[ -f "$dst_lib" ]] || die "missing staged library: $dst_lib (--skip-lib)"
+  fi
+
+  if [[ "$skip_blood" -eq 0 ]]; then
+    ba_entry="ba_cli.main"
+    daemon_entry="ba_daemon.main"
+    if [[ "$cloud_mock" -eq 1 ]]; then
+      ba_entry="ba_cloud_mock.ba_main"
+      daemon_entry="ba_cloud_mock.daemon_main"
+    fi
+
+    echo "[build-blood-host] building $ba_entry -> $out_dir/bin/ba"
+    (
+      cd "$repo_root"
+      "$blood_bin" "${blood_args[@]}" build "$ba_entry" "$blood_mode" -o "$out_dir/bin/ba"
+    )
+
+    echo "[build-blood-host] building $daemon_entry -> $out_dir/bin/ba-daemon"
+    (
+      cd "$repo_root"
+      "$blood_bin" "${blood_args[@]}" build "$daemon_entry" "$blood_mode" -o "$out_dir/bin/ba-daemon"
+    )
+
+    if [[ "$os" == "linux" ]]; then
+      if [[ -d "$out_dir/bin/lib" && ! -L "$out_dir/bin/lib" ]]; then
+        rm -rf "$out_dir/bin/lib"
+      fi
+      ln -sfn ../lib "$out_dir/bin/lib"
+      [[ -f "$out_dir/bin/lib/$dst_lib_name" ]] || die "broken symlink: $out_dir/bin/lib -> ../lib"
+    elif [[ "$os" == "macos" ]]; then
+      for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
+        if command -v install_name_tool >/dev/null 2>&1; then
+          install_name_tool -add_rpath "@executable_path/../lib" "$bin" 2>/dev/null || true
+        fi
+        codesign --force --sign - "$bin"
+      done
+    fi
+  fi
+fi
+
+# Fail closed: a stock build must never carry the cloud-mock loopback marker,
+# and a cloud-mock build must actually carry it in ba and ba-daemon.
+mock_marker='BAKU_FARM_MOCK_HTTP'
+if [[ "$cloud_mock" -eq 1 ]]; then
+  mock_targets=()
+  if [[ "$skip_blood" -eq 0 ]]; then
+    mock_targets+=("$out_dir/bin/ba" "$out_dir/bin/ba-daemon")
+  else
+    for candidate in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
+      [[ -f "$candidate" ]] && mock_targets+=("$candidate")
     done
   fi
+  for f in "${mock_targets[@]+"${mock_targets[@]}"}"; do
+    [[ -f "$f" ]] || die "missing cloud-mock artifact: $f"
+    LC_ALL=C grep -aq "$mock_marker" "$f" || die "cloud-mock artifact is missing $mock_marker: $f"
+  done
+else
+  stock_targets=("$dst_lib")
+  if [[ "$skip_blood" -eq 0 ]]; then
+    stock_targets+=("$out_dir/bin/ba" "$out_dir/bin/ba-daemon")
+  else
+    for candidate in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
+      [[ -f "$candidate" ]] && stock_targets+=("$candidate")
+    done
+  fi
+  for f in "${stock_targets[@]}"; do
+    [[ -f "$f" ]] || die "missing staged artifact for self-check: $f"
+    if LC_ALL=C grep -aq "$mock_marker" "$f"; then
+      die "stock build artifact contains $mock_marker: $f"
+    fi
+  done
 fi
 
 if [[ "$do_strip" -eq 1 ]]; then
@@ -306,7 +446,9 @@ if [[ "$os" == "linux" && "$skip_blood" -eq 0 ]]; then
 fi
 
 echo "[build-blood-host] staged in $out_dir"
-ls -lh "$out_dir/lib/$dst_lib_name"
+if [[ -f "$dst_lib" ]]; then
+  ls -lh "$dst_lib"
+fi
 for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
   if [[ -f "$bin" ]]; then
     ls -lh "$bin"

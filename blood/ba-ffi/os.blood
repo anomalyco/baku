@@ -58,6 +58,30 @@ pub shareable extern service FfiOs {
     fn host_lookup_fn_addr() -> u64 = "ba_fos_host_lookup_fn_addr"
     fn slot_addr(idx: u32) -> u64 = "ba_fos_slot_addr"
     fn lookup_slot(key: [u8]) -> u64 = "ba_fos_lookup_slot"
+
+    fn bind_host_dispatch(guard_fn: u64, err_ptr_fn: u64, host_api_fn: u64, lookup_slot_fn: u64) = "ba_fos_bind_host_dispatch"
+    fn local_dispatch_addrs(mut out: [u64]) = "ba_fos_local_dispatch_addrs"
+    fn bind_shared_lib(lib_path: [u8]) -> i32 = "ba_fos_bind_shared_lib"
+    fn plugin_dlopen_resolve(lib_path: [u8], mut out: [u64]) -> i32 = "ba_fos_plugin_dlopen_resolve"
+    fn invoke_plugin(
+        is_direct: u32,
+        entry_fn: u64,
+        thread_enter_fn: u64,
+        thread_leave_fn: u64,
+        cdylib_trap_fn: u64,
+        last_trap_code_fn: u64,
+        last_trap_msg_fn: u64,
+        scene_handle: u64,
+        out_status: u64,
+        out_trapped: u64,
+        out_trap_code: u64,
+    ) -> i32 = "ba_fos_invoke_plugin"
+    fn plugin_trap_msg_len() -> u64 = "ba_fos_plugin_trap_msg_len"
+    fn plugin_trap_msg_copy(mut dst: [u8]) -> u64 = "ba_fos_plugin_trap_msg_copy"
+    fn stdout_cap_begin() -> i32 = "ba_fos_stdout_cap_begin"
+    fn stdout_cap_end() -> i32 = "ba_fos_stdout_cap_end"
+    fn stdout_cap_len() -> u64 = "ba_fos_stdout_cap_len"
+    fn stdout_cap_copy(mut dst: [u8]) -> u64 = "ba_fos_stdout_cap_copy"
 }
 
 pub const SLOT_SCENES: u32 = 0u32

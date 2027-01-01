@@ -544,6 +544,111 @@ pub fn handle_reset(mut ctx: ba_commands.state.CommandContext, params: std.json.
     .Ok(ba_commands.spec_abi.ResetSpec.result(reset))
 }
 
+priv fn has_blender_magic(data: [u8]) -> bool {
+    if data.len() < 7u64 {
+        return false
+    }
+    ba_commands.jv.bytes_starts_with(data, b"BLENDER")
+}
+
+priv fn gunzip_bytes(data: [u8]) -> Option<Vec<u8>> {
+    let res: Result<Vec<u8>, std.compress.gzip.Error> = try std.compress.gzip.decompress(data, std.u64.MAX)
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_real_blend_bytes(data: [u8]) -> bool needs { ba_commands.svc.core.BlendSvc } {
+    if ba_commands.dom.is_memdoc_bytes(data) {
+        return false
+    }
+    if has_blender_magic(data) {
+        return true
+    }
+    if ba_commands.dom.is_zstd_bytes(data) {
+        match ba_commands.svc.core.BlendSvc.decompress_zstd(data) {
+            .Ok(plain) => {
+                let pb = plain.view_of()
+                if ba_commands.dom.is_memdoc_bytes(pb) {
+                    return false
+                }
+                if has_blender_magic(pb) {
+                    return true
+                }
+                if ba_commands.dom.is_gzip_bytes(pb) {
+                    match gunzip_bytes(pb) {
+                        .Some(inner) => {
+                            let ib = inner.view_of()
+                            return !ba_commands.dom.is_memdoc_bytes(ib) && has_blender_magic(ib)
+                        },
+                        .None => return false,
+                    }
+                }
+                return false
+            },
+            .Err(_) => return false,
+        }
+    }
+    if ba_commands.dom.is_gzip_bytes(data) {
+        match gunzip_bytes(data) {
+            .Some(plain) => {
+                let pb = plain.view_of()
+                return !ba_commands.dom.is_memdoc_bytes(pb) && has_blender_magic(pb)
+            },
+            .None => return false,
+        }
+    }
+    false
+}
+
+pub fn open_engine_file(mut e: ba_commands.dom.NativeEngine, file: str) -> Result<i32, ba_commands.dom.ShimError> needs { std.sys.Fs, ba_commands.svc.core.BlendSvc } {
+    if ba_commands.svc.core.BlendSvc.has_live_sdna() {
+        let bytes = match ba_commands.path.read_bytes(file) {
+            .Ok(b) => b,
+            .Err(ioe) => {
+                let msg: str = "cannot read '${file}': ${ba_commands.jv.io_kind_str(ioe.kind)}"
+                return .Err(ba_commands.dom.ShimError.io(msg))
+            },
+        }
+        if is_real_blend_bytes(bytes.view_of()) {
+            let next = match ba_commands.svc.core.BlendSvc.open_engine_blend(bytes.view_of(), file, e.gpu_on) {
+                .Ok(n) => n,
+                .Err(msg) => return .Err(ba_commands.dom.ShimError.invalid(msg)),
+            }
+            let next_raw_unmod: bool = next.raw_blend_unmodified()
+            let count: i32 = next.doc.objects.len().to_i32()
+            let next_file_path: str = next.file_path_val.clone()
+            let next_file_gen: u64 = next.file_gen
+            let next_doc_gen: u64 = next.doc_gen
+            let next_cycles_active: str = next.cycles_device_active.clone()
+            let next_cycles_avail: Vec<str> = next.cycles_devices_available.clone()
+            e.doc = next.doc
+            e.file_path_val = next_file_path
+            e.file_gen = next_file_gen
+            e.doc_gen = next_doc_gen
+            e.eval_dirty = true
+            e.cached_save_rev = 0u64
+            e.cached_save_bytes = Vec.new<u8>()
+            if next_cycles_active.len() > 0u64 && (e.cycles_device_active.len() == 0u64 || e.cycles_device_active == "CPU") {
+                e.cycles_device_active = next_cycles_active
+            }
+            if next_cycles_avail.len() > 0u64 && e.cycles_devices_available.len() == 0u64 {
+                e.cycles_devices_available = next_cycles_avail
+            }
+            if e.doc.raw_blend is .Some(_) {
+                if next_raw_unmod {
+                    e.doc.extra_props.insert(ba_commands.dom.RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
+                } else {
+                    e.doc.extra_props.insert(ba_commands.dom.RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
+                }
+            }
+            return .Ok(count)
+        }
+    }
+    e.file_open(file)
+}
+
 pub fn handle_open(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let path_param = ba_commands.jv.str_or(params, "path", "")
     if path_param.len() == 0u64 {
@@ -578,7 +683,7 @@ pub fn handle_open(mut ctx: ba_commands.state.CommandContext, params: std.json.V
         ba_commands.svc.media.EditSvc.acquire_lease(file, ctx.state.session_id, want_ro)?
     }
 
-    let opened_r = ctx.engine.file_open(file)
+    let opened_r = ba_commands.core.session.open_engine_file(mut ctx.engine, file.clone())
     match opened_r {
         .Ok(object_count) => {
             match prev_access.lease.clone() {
@@ -667,6 +772,20 @@ priv fn encode_scene_bytes(engine: ba_commands.dom.NativeEngine, compress: bool,
             return .Ok(compressed)
         }
         return .Ok(raw)
+    }
+    if ba_commands.svc.core.BlendSvc.has_live_sdna() {
+        let target = engine.clone()
+        if !keep_unused {
+            let _removed = ba_commands.core.session.unused.strip_unused(mut target.doc)
+            target.touch()
+        }
+        match ba_commands.svc.core.BlendSvc.encode_engine_blend(target, compress) {
+            .Ok(bytes) => return .Ok(bytes),
+            .Err(msg) => return .Err(ba_commands.jv.err_state_hint(
+                msg,
+                "Verify the scene is a valid stock .blend document and retry, or export via asset.export.",
+            )),
+        }
     }
     let out = if keep_unused {
         engine.exact_save()
@@ -859,12 +978,14 @@ pub fn handle_save(mut ctx: ba_commands.state.CommandContext, params: std.json.V
         .Some(msg) => return .Err(ba_commands.jv.err_state("scene is stale relative to its source: ${msg}")),
         .None => ()
     }
-    match ctx.engine.check_blend_save_allowed() {
-        .Ok(_) => (),
-        .Err(se) => return .Err(ba_commands.jv.err_state_hint(
-            se.message,
-            "Wire the ba_blend SDNA writer layer to save edits to a stock .blend file, or export via asset.export.",
-        ))
+    if !ba_commands.svc.core.BlendSvc.has_live_sdna() {
+        match ctx.engine.check_blend_save_allowed() {
+            .Ok(_) => (),
+            .Err(se) => return .Err(ba_commands.jv.err_state_hint(
+                se.message,
+                "Wire the ba_blend SDNA writer layer to save edits to a stock .blend file, or export via asset.export.",
+            ))
+        }
     }
 
     let dest = ba_commands.core.session.source.absolute(path_param)?

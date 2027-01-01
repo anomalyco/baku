@@ -1884,7 +1884,7 @@ priv fn worker_connect_send(mut link: WorkerLink, mut w: WorkerState, m: WorkerM
     }
 }
 
-pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> WorkerSession needs { std.sys.Clock, std.sys.Random, FarmOs, std.sys.Fs, std.sys.Poll, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> WorkerSession needs { std.sys.Clock, std.sys.Random, FarmOs, std.sys.Fs, std.sys.Poll, FarmTransport, FarmHost } fails { FarmError } {
     let local = trust_id(w.trust)
     let m0 = WorkerMsg.empty()
     let pairing: bool = false
@@ -2362,7 +2362,7 @@ pub fn worker_stage_fail(mut link: WorkerLink, offer: Id16, detail: str) -> () n
     worker_send_failed(mut link, offer, Reason.code(.Failed), detail)?
 }
 
-pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut pool: LaunchPool, mut ss: WorkerSession, msg: WorkerMsg, grant: Option<Vec<u8>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Option<WorkerWork> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, ba_bridge.Bridge , std.sys.Stdio , ba_supervisor.SupOs } fails { FarmError } {
+pub fn worker_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut pool: LaunchPool, mut ss: WorkerSession, msg: WorkerMsg, grant: Option<Vec<u8>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> Option<WorkerWork> needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, FarmHost , std.sys.Stdio , ba_supervisor.SupOs } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     let offer = msg.offer
     let run = msg.run
@@ -2643,7 +2643,7 @@ pub fn worker_chunk_offset(m: ManManifest, idx: u64) -> u64 {
     off
 }
 
-pub fn worker_fetch_manifest_file(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, manifest: ManManifest, path: str, home_has_input: bool, offer: Id16, run: Id16, grant: Option<Vec<u8>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> (u64, u64, u64) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+pub fn worker_fetch_manifest_file(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, manifest: ManManifest, path: str, home_has_input: bool, offer: Id16, run: Id16, grant: Option<Vec<u8>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> (u64, u64, u64) needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, FarmHost } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     if grant is .Some(_) {
         let g_clone = grant.clone()
@@ -2733,7 +2733,7 @@ pub fn worker_fetch_manifest_file(mut link: WorkerLink, mut w: WorkerState, cach
     (home_bytes, peer_bytes, hits)
 }
 
-pub fn worker_handle_sim_slice(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut pool: LaunchPool, mut ss: WorkerSession, msg: WorkerMsg, work_recipe: Recipe, work_offer: Id16, work_run: Id16, home_has_input: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+pub fn worker_handle_sim_slice(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut pool: LaunchPool, mut ss: WorkerSession, msg: WorkerMsg, work_recipe: Recipe, work_offer: Id16, work_run: Id16, home_has_input: bool, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, FarmHost } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     let offer = msg.offer
     let attempt = msg.attempt
@@ -2790,7 +2790,7 @@ pub fn worker_cas_store_bytes(cache: view std.sync.Shared<std.sync.Mutex<CasStat
     if cursor != data.len() { fail farm_err(.Invalid, "extension manifest length mismatch") }
 }
 
-pub fn worker_handle_ext_fetch(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, msg: WorkerMsg, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, FarmTransport, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+pub fn worker_handle_ext_fetch(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, msg: WorkerMsg, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, FarmTransport, FarmHost, tls.Tls } fails { FarmError } {
     let _ = stop
     let m0 = WorkerMsg.empty()
     let req_id = msg.req_id
@@ -2840,7 +2840,7 @@ pub fn worker_first_bundle(r: ExtbResolved) -> Option<ExtbBundle> {
     .None
 }
 
-pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, msg: WorkerMsg, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+pub fn worker_handle_ext_stage(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, msg: WorkerMsg, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, FarmTransport, FarmHost } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     let req_id = msg.req_id
     let offer = msg.offer
@@ -2969,7 +2969,7 @@ pub fn worker_outbox_prune_remove(mut w: WorkerState, ordinal: u32) needs { Farm
     w.outbox_frames = out_len(w.outbox)
 }
 
-pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, manifest: ManManifest, table_bytes: Vec<u8>, png: Vec<u8>, attempt: Id16, ordinal: u32, dims: (u32, u32), profile: Hash32, offer: Id16, run: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, manifest: ManManifest, table_bytes: Vec<u8>, png: Vec<u8>, attempt: Id16, ordinal: u32, dims: (u32, u32), profile: Hash32, offer: Id16, run: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, FarmHost } fails { FarmError } {
     let deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
     loop {
         if stop_is_set(stop) { return 2 }
@@ -3084,7 +3084,7 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
     1i32
 }
 
-priv fn worker_status_secondary(w: WorkerState, runtime_root: str) -> bool needs { ba_bridge.Bridge, FarmOs , std.sys.Fs , ba_supervisor.SupOs } {
+priv fn worker_status_secondary(w: WorkerState, runtime_root: str) -> bool needs { FarmHost, FarmOs , std.sys.Fs , ba_supervisor.SupOs } {
     try {
         let tp = trust_paths(runtime_root.clone())?
         w.trust.dir != tp.trust_base
@@ -3109,7 +3109,7 @@ priv fn worker_home_broker_live(runtime_root: str) -> bool needs { FarmOs, std.s
     }
 }
 
-pub fn worker_publish_status(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, runtime_root: str, force: bool) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge , ba_supervisor.SupOs } {
+pub fn worker_publish_status(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, runtime_root: str, force: bool) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmHost , ba_supervisor.SupOs } {
     let now = worker_now_ms()
     if !force && w.status_at_ms != 0u64 && now < w.status_at_ms + 1000u64 {
         return
@@ -3356,7 +3356,7 @@ priv fn worker_accept_mesh(conn: u64, stop: view std.sync.Shared<std.sync.Atomic
     worker_tp_close_conn_quiet(conn, 0u32, b"end")
 }
 
-priv fn worker_accept_watch(conn: u64, peer: Hash32, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+priv fn worker_accept_watch(conn: u64, peer: Hash32, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, FarmHost } {
     let paired = Vec.new<Hash32>()
     paired.push(peer)
     let hub = watch_service_new(root, WatchPeers { home: false, paired: paired, resolved: Vec.new<(Hash32, Hash32)>() })
@@ -3372,7 +3372,7 @@ priv fn worker_accept_watch(conn: u64, peer: Hash32, stop: view std.sync.Shared<
     }
 }
 
-pub fn worker_accept_poll(ep: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, cloud_home: Option<Hash32>, local_id: Hash32, home_id: Option<Hash32>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+pub fn worker_accept_poll(ep: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, cloud_home: Option<Hash32>, local_id: Hash32, home_id: Option<Hash32>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, FarmHost } {
     if ep == 0u64 {
         return
     }
@@ -3397,7 +3397,7 @@ pub fn worker_accept_poll(ep: u64, cache: view std.sync.Shared<std.sync.Mutex<Ca
     }
 }
 
-priv fn worker_accept_conn(conn: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, cloud_home: Option<Hash32>, local_id: Hash32, home_id: Option<Hash32>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+priv fn worker_accept_conn(conn: u64, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, cloud_home: Option<Hash32>, local_id: Hash32, home_id: Option<Hash32>, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>, root: str) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, FarmHost } {
     let info_opt: Option<ConnInfo> = try {
         Option.Some(FarmTransport.conn_info(conn)?)
     } catch {
@@ -3431,7 +3431,7 @@ priv fn worker_accept_conn(conn: u64, cache: view std.sync.Shared<std.sync.Mutex
     }
 }
 
-priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, ep: u64, runtime_root: str, run: Id16, attempt: Id16, ordinal: u32, started_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, child_stopped: bool) -> u8 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge , ba_supervisor.SupOs } {
+priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, ep: u64, runtime_root: str, run: Id16, attempt: Id16, ordinal: u32, started_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>, child_stopped: bool) -> u8 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, FarmHost , ba_supervisor.SupOs } {
     if worker_conn_revoked(link.conn) {
         return 1u8
     }
@@ -3507,7 +3507,7 @@ priv fn worker_render_pump(mut link: WorkerLink, mut w: WorkerState, cache: view
     0u8
 }
 
-priv fn worker_validate_frame(bytes: [u8], w: u32, h: u32) -> ImgVerdict needs { ba_bridge.Bridge } {
+priv fn worker_validate_frame(bytes: [u8], w: u32, h: u32) -> ImgVerdict needs { FarmHost } {
     if bytes.len() >= 4u64
         && bytes[0u64] == 0x76u8 && bytes[1u64] == 0x2fu8
         && bytes[2u64] == 0x31u8 && bytes[3u64] == 0x01u8
@@ -3521,7 +3521,7 @@ priv fn worker_validate_frame(bytes: [u8], w: u32, h: u32) -> ImgVerdict needs {
     img_validate_frame(bytes, .Png, w, h)
 }
 
-pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut pool: LaunchPool, work: WorkerWork, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, FarmTransport, ba_bridge.Bridge, tls.Tls , std.sys.Stdio , ba_supervisor.SupOs } fails { FarmError } {
+pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut pool: LaunchPool, work: WorkerWork, mut ss: WorkerSession, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, FarmTransport, FarmHost, tls.Tls , std.sys.Stdio , ba_supervisor.SupOs } fails { FarmError } {
     let root = pool.cfg.runtime_root.clone()
     w.runtime_root = root.clone()
     let m0 = WorkerMsg.empty()
@@ -3769,7 +3769,7 @@ pub fn worker_leases(mut link: WorkerLink, mut w: WorkerState, cache: view std.s
     1u8
 }
 
-pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, runtime_root: str, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmTransport, ba_bridge.Bridge , ba_supervisor.SupOs } fails { FarmError } {
+pub fn worker_flush_outbox(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, runtime_root: str, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmTransport, FarmHost , ba_supervisor.SupOs } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     let frames = out_frames(w.outbox)
     for fi in 0..frames.len() {
@@ -4226,7 +4226,7 @@ pub fn worker_remote_send_result(mut link: WorkerLink, mut w: WorkerState, cache
     }
 }
 
-pub fn worker_handle_pull_scene(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, msg: WorkerMsg, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+pub fn worker_handle_pull_scene(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, msg: WorkerMsg, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, FarmTransport, FarmHost } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     let run = msg.run
     let offer = msg.offer
@@ -4312,7 +4312,7 @@ pub fn worker_child_read_frame(fd: i32) -> (u8, Vec<u8>) needs { FarmOs } fails 
     (tag, body)
 }
 
-pub fn worker_handle_remote_run(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut pool: LaunchPool, mut ss: WorkerSession, msg: WorkerMsg, grant: Option<Vec<u8>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net, FarmTransport, ba_bridge.Bridge , std.sys.Stdio , ba_supervisor.SupOs } fails { FarmError } {
+pub fn worker_handle_remote_run(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut pool: LaunchPool, mut ss: WorkerSession, msg: WorkerMsg, grant: Option<Vec<u8>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net, FarmTransport, FarmHost , std.sys.Stdio , ba_supervisor.SupOs } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     let busy = try { launch_pool_busy(pool)? } catch { _ => false }
     if busy {
@@ -4359,7 +4359,7 @@ pub fn worker_env_keep(s: str) -> bool {
     true
 }
 
-pub fn worker_remote_run_inner(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut pool: LaunchPool, mut ss: WorkerSession, msg: WorkerMsg, grant: Option<Vec<u8>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+pub fn worker_remote_run_inner(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut pool: LaunchPool, mut ss: WorkerSession, msg: WorkerMsg, grant: Option<Vec<u8>>, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net, FarmTransport, FarmHost } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     w.runtime_root = pool.cfg.runtime_root.clone()
     let run = msg.run
@@ -4677,7 +4677,7 @@ pub fn worker_retire_pool_quiet(mut pool: LaunchPool) -> () needs { FarmOs, std.
     let _ = try { launch_pool_retire(mut pool)? } catch { _ => () }
 }
 
-pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, s: WorkerSession, renderer: WorkerRenderer, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, FarmTransport, ba_bridge.Bridge, tls.Tls , std.sys.Stdio , ba_supervisor.SupOs } fails { FarmError } {
+pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, s: WorkerSession, renderer: WorkerRenderer, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, FarmTransport, FarmHost, tls.Tls , std.sys.Stdio , ba_supervisor.SupOs } fails { FarmError } {
     let m0 = WorkerMsg.empty()
     let mut2 = s.clone()
     let link = worker_link_from_session(s)
@@ -4922,7 +4922,7 @@ pub fn worker_pull(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mute
     }
 }
 
-pub fn worker_serve(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, s: WorkerSession, renderer: WorkerRenderer, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, FarmTransport, ba_bridge.Bridge, tls.Tls , std.sys.Stdio , ba_supervisor.SupOs } fails { FarmError } {
+pub fn worker_serve(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, s: WorkerSession, renderer: WorkerRenderer, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, FarmTransport, FarmHost, tls.Tls , std.sys.Stdio , ba_supervisor.SupOs } fails { FarmError } {
     let res: Result<(), FarmError> = try {
         worker_pull(mut w, cache, s.clone(), renderer.clone(), stop)?
         .Ok(())

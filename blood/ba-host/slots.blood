@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT
+// Typed generic helpers for the 64 mutex-protected global pointer slots in
+// host_os.c. Values are owned shared std.hot boxes; the slot table stores the
+// opaque u64 box ids. All access is explicit and safe.
+namespace ba_host
+
+pub const SLOT_CORE_ENGINES: u32 = 0u32
+pub const SLOT_EXT_REGISTRY: u32 = 1u32
+pub const SLOT_RENDER_CHILDREN: u32 = 2u32
+pub const SLOT_REMOTE_RUN_CHILDREN: u32 = 3u32
+pub const SLOT_STUDIO_RENDERERS: u32 = 4u32
+pub const SLOT_ENGINE_BOXES: u32 = 5u32
+pub const SLOT_RENDER_EXEC: u32 = 6u32
+pub const SLOT_GPU_CACHE: u32 = 7u32
+pub const SLOT_EDIT_LEASES: u32 = 8u32
+pub const SLOT_MISC_9: u32 = 9u32
+pub const SLOT_MISC_10: u32 = 10u32
+pub const SLOT_MISC_11: u32 = 11u32
+pub const SLOT_MISC_12: u32 = 12u32
+pub const SLOT_MISC_13: u32 = 13u32
+pub const SLOT_MISC_14: u32 = 14u32
+pub const SLOT_MISC_15: u32 = 15u32
+pub const SLOT_MISC_16: u32 = 16u32
+pub const SLOT_MISC_17: u32 = 17u32
+pub const SLOT_MISC_18: u32 = 18u32
+pub const SLOT_MISC_19: u32 = 19u32
+pub const SLOT_MISC_20: u32 = 20u32
+pub const SLOT_MISC_21: u32 = 21u32
+pub const SLOT_MISC_22: u32 = 22u32
+pub const SLOT_MISC_23: u32 = 23u32
+pub const SLOT_MISC_24: u32 = 24u32
+pub const SLOT_MISC_25: u32 = 25u32
+pub const SLOT_MISC_26: u32 = 26u32
+pub const SLOT_MISC_27: u32 = 27u32
+pub const SLOT_MISC_28: u32 = 28u32
+pub const SLOT_MISC_29: u32 = 29u32
+pub const SLOT_MISC_30: u32 = 30u32
+pub const SLOT_MISC_31: u32 = 31u32
+pub const SLOT_MISC_32: u32 = 32u32
+pub const SLOT_MISC_33: u32 = 33u32
+pub const SLOT_MISC_34: u32 = 34u32
+pub const SLOT_MISC_35: u32 = 35u32
+pub const SLOT_MISC_36: u32 = 36u32
+pub const SLOT_MISC_37: u32 = 37u32
+pub const SLOT_MISC_38: u32 = 38u32
+pub const SLOT_MISC_39: u32 = 39u32
+pub const SLOT_MISC_40: u32 = 40u32
+pub const SLOT_MISC_41: u32 = 41u32
+pub const SLOT_MISC_42: u32 = 42u32
+pub const SLOT_MISC_43: u32 = 43u32
+pub const SLOT_MISC_44: u32 = 44u32
+pub const SLOT_MISC_45: u32 = 45u32
+pub const SLOT_MISC_46: u32 = 46u32
+pub const SLOT_MISC_47: u32 = 47u32
+pub const SLOT_MISC_48: u32 = 48u32
+pub const SLOT_MISC_49: u32 = 49u32
+pub const SLOT_MISC_50: u32 = 50u32
+pub const SLOT_MISC_51: u32 = 51u32
+pub const SLOT_MISC_52: u32 = 52u32
+pub const SLOT_MISC_53: u32 = 53u32
+pub const SLOT_MISC_54: u32 = 54u32
+pub const SLOT_MISC_55: u32 = 55u32
+pub const SLOT_MISC_56: u32 = 56u32
+pub const SLOT_MISC_57: u32 = 57u32
+pub const SLOT_MISC_58: u32 = 58u32
+pub const SLOT_MISC_59: u32 = 59u32
+pub const SLOT_MISC_60: u32 = 60u32
+pub const SLOT_MISC_61: u32 = 61u32
+pub const SLOT_MISC_62: u32 = 62u32
+pub const SLOT_MISC_63: u32 = 63u32
+
+pub fn slot_with<T: std.Portable + std.Storable, R: ?Discard>(
+    slot_idx: u32,
+    f: (mut T) -> R from { f },
+) -> Result<R, str> needs { HostOs } {
+    if slot_idx >= 64u32 {
+        return .Err("slot index out of range")
+    }
+    let id = HostOs.slot_get_atomic(slot_idx)
+    if id == 0u64 {
+        return .Err("slot is empty")
+    }
+    match std.hot.try_with_box_mut<T, R>(id, f) {
+        .Some(r) => .Ok(r),
+        .None => .Err("slot is busy or invalid"),
+    }
+}
+
+pub fn slot_take<T: std.Portable + std.Storable>(
+    slot_idx: u32,
+) -> Option<T> needs { HostOs } {
+    if slot_idx >= 64u32 {
+        return .None
+    }
+    let cur = HostOs.slot_lock_get(slot_idx)
+    if cur == 0u64 {
+        let _ = HostOs.slot_set_unlock(slot_idx, 0u64)
+        return .None
+    }
+    let _ = HostOs.slot_set_unlock(slot_idx, 0u64)
+    match std.hot.try_box_into_inner<T>(cur) {
+        .Some(v) => .Some(v),
+        .None => {
+            let _ = std.hot.try_box_drop<T>(cur)
+            .None
+        },
+    }
+}
+
+pub fn slot_put<T: std.Portable + std.Storable>(
+    slot_idx: u32,
+    move value: T,
+) -> Result<(), str> needs { HostOs } {
+    if slot_idx >= 64u32 {
+        return .Err("slot index out of range")
+    }
+    let cur = HostOs.slot_lock_get(slot_idx)
+    if cur != 0u64 {
+        let _ = HostOs.slot_set_unlock(slot_idx, cur)
+        return .Err("slot is already occupied")
+    }
+    let id = match std.hot.try_box_new_shared<T>(move value) {
+        .Ok(id) => id,
+        .Err(_) => {
+            let _ = HostOs.slot_set_unlock(slot_idx, 0u64)
+            return .Err("failed to allocate shared box for slot")
+        },
+    }
+    let _ = HostOs.slot_set_unlock(slot_idx, id)
+    .Ok(())
+}
+
+pub fn slot_is_occupied(slot_idx: u32) -> bool needs { HostOs } {
+    if slot_idx >= 64u32 {
+        return false
+    }
+    HostOs.slot_get_atomic(slot_idx) != 0u64
+}

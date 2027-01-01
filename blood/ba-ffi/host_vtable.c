@@ -726,7 +726,16 @@ static const BaSlotEntry g_ba_slot_table[346] = {
     { "scene_liquid_ex", 15u, BA_FP(ba_scene_liquid_ex) },
 };
 
+extern uint64_t ba_fos_dispatch_host_api_addr(void);
+extern uint64_t ba_fos_dispatch_lookup_slot_addr(void);
+
 const uint8_t *ba_fos_host_api_ptr(void) {
+    uint64_t hook = ba_fos_dispatch_host_api_addr();
+    if (hook != 0u && hook != (uint64_t)(uintptr_t)&ba_fos_host_api_ptr) {
+        typedef const void *(*BaHostApiHookFn)(void);
+        BaHostApiHookFn fn = (BaHostApiHookFn)(uintptr_t)hook;
+        return (const uint8_t *)fn();
+    }
     return (const uint8_t *)&g_ba_host_api;
 }
 
@@ -748,6 +757,12 @@ uint64_t ba_fos_slot_addr(uint32_t idx) {
 }
 
 uint64_t ba_fos_lookup_slot(const uint8_t *key, size_t len) {
+    uint64_t hook = ba_fos_dispatch_lookup_slot_addr();
+    if (hook != 0u && hook != (uint64_t)(uintptr_t)&ba_fos_lookup_slot) {
+        typedef uint64_t (*BaLookupSlotHookFn)(const uint8_t *, size_t);
+        BaLookupSlotHookFn fn = (BaLookupSlotHookFn)(uintptr_t)hook;
+        return fn(key, len);
+    }
     if (!key || len == 0u) return 0u;
     if (len == 8u && memcmp(key, "host_api", 8u) == 0) {
         return (uint64_t)(uintptr_t)&ba_host_api;

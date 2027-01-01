@@ -1936,7 +1936,7 @@ pub fn pool_new_instance_plan(ctx: CloudCtx, sel: PoolSelection) -> (u32, bool)
 priv fn pool_acquire_inner(ctx: CloudCtx, ps: PoolSelection, render: bool, allow_partial: bool, wanted: u32, watch_stdin: bool) -> PoolLease
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls,
-        ba_bridge.Bridge } fails { FarmError } {
+         } fails { FarmError } {
     let sel = ps.sel.clone()
     if wanted > 0u32 { sel.count = wanted }
     let p = pool_load_provider(ctx, sel.provider.clone())?
@@ -2040,14 +2040,14 @@ priv fn pool_acquire_inner(ctx: CloudCtx, ps: PoolSelection, render: bool, allow
 pub fn pool_acquire(ctx: CloudCtx, sel: PoolSelection, render: bool) -> PoolLease
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls,
-        ba_bridge.Bridge } fails { FarmError } {
+         } fails { FarmError } {
     pool_acquire_inner(ctx, sel, render, false, 0u32, false)?
 }
 
 pub fn pool_acquire_partial(ctx: CloudCtx, sel: PoolSelection, wanted: u32, kept: Vec<Id16>) -> PoolLease
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls,
-        ba_bridge.Bridge } fails { FarmError } {
+         } fails { FarmError } {
     let _ = kept
     pool_acquire_inner(ctx, sel, true, true, wanted, false)?
 }
@@ -2055,7 +2055,7 @@ pub fn pool_acquire_partial(ctx: CloudCtx, sel: PoolSelection, wanted: u32, kept
 pub fn pool_hold_lease(ctx: CloudCtx, sel: PoolSelection) -> ()
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, FarmOs,
-        ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+        tls.Tls } fails { FarmError } {
     let p = pool_load_provider(ctx, sel.sel.provider.clone())?
     let image = if sel.sel.image is .Some(img) { img.clone() } else { p.image.clone() }
     let key = pool_api_key(ctx, p)?
@@ -2083,7 +2083,7 @@ pub fn pool_hold_lease(ctx: CloudCtx, sel: PoolSelection) -> ()
 }
 
 pub fn pool_permit(ctx: CloudCtx, ids: str, skip_home: bool) -> str
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { FarmError } {
     if ids.len() == 0u64 || ids.len() > MAX_PEERS * 33u64 {
         fail farm_err(.Invalid, "expected public invite ID(s)")
@@ -2160,7 +2160,7 @@ priv fn pool_daemon_run(ctx: CloudCtx, args: Vec<str>, stdin_data: Vec<u8>, use_
 }
 
 pub fn pool_remote_catalog(ctx: CloudCtx) -> CBProviderCatalog
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process }
     fails { FarmError } {
     let args = Vec.new<str>()
     args.push("--farm-admin")
@@ -2177,7 +2177,7 @@ pub fn pool_remote_catalog(ctx: CloudCtx) -> CBProviderCatalog
 }
 
 pub fn pool_prepare_remote_forward(ctx: CloudCtx, sel: PoolSelection) -> str
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { FarmError } {
     let encoded = admin_sel_encode(sel.sel)
     let args = Vec.new<str>()
@@ -2235,7 +2235,7 @@ priv fn pool_read_cloud_summary(ctx: CloudCtx) -> Vec<u8> needs { FarmOs } {
 
 pub fn pool_control(ctx: CloudCtx, provider: str, verb: str) -> PoolControl
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
+        std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     let p = pool_load_provider(ctx, provider.clone())?
     let cloud_dir = pool_cloud_dir(ctx)
     if verb == "status" {
@@ -2282,7 +2282,7 @@ pub fn pool_control(ctx: CloudCtx, provider: str, verb: str) -> PoolControl
 
 pub fn pool_reconcile(ctx: CloudCtx, provider: str, live: bool) -> PoolControl
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
+        std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     let p = pool_load_provider(ctx, provider.clone())?
     let key = pool_api_key(ctx, p)?
     let cloud_dir = pool_cloud_dir(ctx)
@@ -2302,19 +2302,19 @@ pub fn pool_reconcile(ctx: CloudCtx, provider: str, live: bool) -> PoolControl
 
 pub fn pool_status(ctx: CloudCtx, provider: str) -> PoolControl
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
+        std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     pool_control(ctx, provider, "status")?
 }
 
 pub fn pool_down(ctx: CloudCtx, provider: str) -> PoolControl
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
+        std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     pool_control(ctx, provider, "down")?
 }
 
 pub fn pool_watch(ctx: CloudCtx, provider: str) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns,
-        std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge }
+        std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { FarmError } {
     let cloud_dir = pool_cloud_dir(ctx)
     let reaper_fd = led_reaper_lock(cloud_dir, provider.clone())?

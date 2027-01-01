@@ -62,8 +62,7 @@ if (!$src) { $src = "$root\blender" }
 $libs = $env:BLENDER_LIBDIR
 if (!$libs) { $libs = "$src\lib\windows_x64" }
 
-& cargo fetch --locked --manifest-path "$PSScriptRoot\..\Cargo.toml" --target x86_64-pc-windows-msvc
-if ($LASTEXITCODE) { throw 'Could not fetch locked worker dependencies' }
+# BLAKE3 C sources are vendored under native\ba-cycles-worker\vendor\blake3\.
 & "$PSScriptRoot\build-cycles-sdk.ps1" -Jobs $Jobs
 & "$PSScriptRoot\build-cycles-worker.ps1" -Jobs $Jobs -Out "$root\worker"
 $stage = Join-Path $Prefix ('.native-' + [guid]::NewGuid())

@@ -7,18 +7,19 @@ Package {
         Dep { name: "ba_protocol", caps: [.Env, .Fs, .Clock] }
         Dep { name: "ba_spec" }
         Dep { name: "ba_supervisor", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random] }
-        Dep { name: "ba_bridge", allow_ffi: true }
+        Dep { name: "ba_edit", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_imaging", caps: [.Fs] }
     ]
     ffi: Ffi {
-        symbols: ["ba_sos_*", "ba_sup_*", "ba_eng_*"]
-        linux: Link { libs: ["ba_ffi", "pthread", "dl", "m"] }
+        symbols: ["ba_sos_*", "ba_sup_*"]
+        linux: Link { libs: ["pthread", "dl", "m"] }
         macos: Link {
-            libs: ["ba_ffi", "pthread"]
+            libs: ["pthread"]
             ld_flags: [
                 "-Wl,-rpath,@executable_path/../lib"
                 "-Wl,-rpath,@loader_path/../lib"
             ]
         }
-        windows: Link { libs: ["ba_ffi.dll", "advapi32", "bcrypt", "kernel32", "ntdll", "psapi", "shell32", "userenv", "ws2_32"] }
+        windows: Link { libs: ["advapi32", "bcrypt", "kernel32", "ntdll", "psapi", "shell32", "userenv", "ws2_32"] }
     }
 }

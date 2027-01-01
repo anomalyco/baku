@@ -94,7 +94,7 @@ check_required_lib() {
   label="${rel}.${ext_}"
   path="${root}/${label}"
   case "${rel}" in
-    libba_ffi)        req='^ba_last_error$ ^ba_scene_new$ ^ba_eng_new$ ^ba_eng_install_cp_hook$' ;;
+    libba_ffi)        req='^ba_last_error$ ^ba_scene_new$ ^ba_host_api$ ^ba_host_lookup$' ;;
     edit/libba_media) req='^avcodec_version$ ^avformat_version$ ^avutil_version$' ;;
     *)                req='' ;;
   esac
@@ -513,7 +513,7 @@ fi
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 host="$stage/blood-host"
-BAKU_VERSION="$v" CARGO_LOCKED=true "$root/tools/build-blood-host.sh" --strip --out "$host"
+BAKU_VERSION="$v" BLOOD_FROZEN=1 "$root/tools/build-blood-host.sh" --strip --out "$host"
 
 pkg="$stage/$name"
 mkdir -p "$pkg/bin" "$pkg/lib"
@@ -528,10 +528,17 @@ if [ -n "${BAKU_BLOOD_CYCLES_WORKER:-}" ]; then
 fi
 cp LICENSE "$pkg/LICENSE"
 # Vendored third-party attribution ships with every tarball.
-ufbx_license="$root/crates/ufbx-write/vendor/LICENSE"
-[ -f "$ufbx_license" ] || die "vendored ufbx license missing: crates/ufbx-write/vendor/LICENSE"
+ufbx_license="$root/blood/ufbx-write/LICENSE-ufbx.txt"
+[ -f "$ufbx_license" ] || die "vendored ufbx license missing: blood/ufbx-write/LICENSE-ufbx.txt"
+dejavu_license="$root/blood/ba-blend/LICENSE-DejaVu.txt"
+[ -f "$dejavu_license" ] || die "vendored DejaVu license missing: blood/ba-blend/LICENSE-DejaVu.txt"
+notices="$root/THIRD_PARTY_NOTICES.md"
+[ -f "$notices" ] || die "third-party notices missing: THIRD_PARTY_NOTICES.md"
 mkdir -p "$pkg/lib/license"
 cp "$ufbx_license" "$pkg/lib/license/ufbx-write-LICENSE.txt"
+cp "$dejavu_license" "$pkg/lib/license/LICENSE-DejaVu.txt"
+cp "$notices" "$pkg/lib/license/THIRD_PARTY_NOTICES.md"
+cp "$notices" "$pkg/THIRD_PARTY_NOTICES.md"
 # The Blood SDK agent skill (~/.local/share/baku/skills/baku) and bundled Blood SDK files.
 mkdir -p "$pkg/skills/baku" "$pkg/bindings/blood"
 cp "$root/bindings/blood/SKILL.md" "$pkg/skills/baku/SKILL.md"
@@ -544,6 +551,10 @@ cp -R "$root/bindings/blood/examples" "$pkg/bindings/blood/examples"
 # ---- Portability gates ------------------------------------------------------------------------
 [ -s "$pkg/skills/baku/SKILL.md" ] || add_bad "no skills/baku/SKILL.md"
 [ -s "$pkg/bindings/blood/film.blood" ] || add_bad "no bindings/blood/film.blood"
+[ -s "$pkg/lib/license/ufbx-write-LICENSE.txt" ] || add_bad "no lib/license/ufbx-write-LICENSE.txt"
+[ -s "$pkg/lib/license/LICENSE-DejaVu.txt" ] || add_bad "no lib/license/LICENSE-DejaVu.txt"
+[ -s "$pkg/lib/license/THIRD_PARTY_NOTICES.md" ] || add_bad "no lib/license/THIRD_PARTY_NOTICES.md"
+[ -s "$pkg/THIRD_PARTY_NOTICES.md" ] || add_bad "no THIRD_PARTY_NOTICES.md"
 # Links stay inside the package (a repeated local install can leave absolute self-links).
 while IFS= read -r link; do
   case "$(readlink "$link")" in /* | *..*) add_bad "${link#"$pkg/"} links to $(readlink "$link")" ;; esac

@@ -144,7 +144,7 @@ pub fn msp_build_routing(opts: McpOptions) -> (str, str, SessionClientOptions) n
 }
 
 /// Run the MCP server over stdin/stdout until EOF and return the process exit code.
-pub fn mcp_serve_stdio(opts: McpOptions) -> i32 needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+pub fn mcp_serve_stdio(opts: McpOptions) -> i32 needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let debug = msp_env_flag("BAKU_MCP_DEBUG") ?? false
     let (session, root, routing) = msp_build_routing(opts.clone())
     let legacy_opts = routing.clone()
@@ -176,7 +176,7 @@ pub fn mcp_serve_stdio(opts: McpOptions) -> i32 needs { ba_supervisor.SupOs, std
     } else {
         opts2.edit_project = .None
     }
-    let guide_md = ba_bridge.rt_static_str(1u8)
+    let guide_md = ba_spec.guide_md()
     let server_res = mss_new_server(move legacy_client, opts2.clone(), routing.clone(), tasks_on, cfg.clone(), guide_md.clone(), session.clone(), tasks_root.clone())
     let server = match server_res {
         .Ok(s) => s
@@ -215,7 +215,7 @@ pub fn mcp_serve_stdio(opts: McpOptions) -> i32 needs { ba_supervisor.SupOs, std
 
 /// Serve newline-delimited JSON-RPC over `in_fd` / `out_fd` (`-1` selects
 /// process stdin/stdout), wiring stdout write failures to wake the stdin reader.
-pub fn msp_serve_io(mut server: McpServer, move config: McpConfig, in_fd: i64, out_fd: i64, session: str, debug: bool) -> Result<i32, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+pub fn msp_serve_io(mut server: McpServer, move config: McpConfig, in_fd: i64, out_fd: i64, session: str, debug: bool) -> Result<i32, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let stdin_id = match ba_supervisor.sos_stdin_open(in_fd) {
         .Ok(id) => id,
         .Err(e) => {
@@ -236,7 +236,7 @@ pub fn msp_serve_io(mut server: McpServer, move config: McpConfig, in_fd: i64, o
     res
 }
 
-pub fn msp_serve_loop(mut server: McpServer, move pool: Pool, stdin_id: i64, session: str, debug: bool) -> Result<i32, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+pub fn msp_serve_loop(mut server: McpServer, move pool: Pool, stdin_id: i64, session: str, debug: bool) -> Result<i32, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let handled: u64 = 0u64
     let line = Vec.new<u8>()
     let overlong = false
@@ -330,7 +330,7 @@ pub fn msp_serve_loop(mut server: McpServer, move pool: Pool, stdin_id: i64, ses
     .Ok(0)
 }
 
-priv fn msp_process_line(mut server: McpServer, mut pool: Pool, line: Vec<u8>, handled: u64) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+priv fn msp_process_line(mut server: McpServer, mut pool: Pool, line: Vec<u8>, handled: u64) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let _ = handled
     let text_opt: Option<str> = try { .Some(std.text.from_utf8_slice(line.clone())?) } catch { _ => .None }
     if text_opt is .None {
@@ -474,7 +474,7 @@ pub fn msp_parse_cli_options(args: Vec<str>, runtime_dir: str, session: Option<s
 }
 
 /// CLI entry for 'ba mcp' matching crates/ba-cli/src/host_bridge.rs::run_mcp.
-pub fn mcp_run_cli(args: Vec<str>, runtime_dir: str, session: Option<str>, socket: Option<str>, token: Option<str>, no_start: bool, idle_shutdown_secs: Option<u64>, pretty: bool) -> i32 needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+pub fn mcp_run_cli(args: Vec<str>, runtime_dir: str, session: Option<str>, socket: Option<str>, token: Option<str>, no_start: bool, idle_shutdown_secs: Option<u64>, pretty: bool) -> i32 needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let _ = pretty
     let opts = msp_parse_cli_options(args, runtime_dir, session, socket, token, no_start, idle_shutdown_secs)
     mcp_serve_stdio(opts)

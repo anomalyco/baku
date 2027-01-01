@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// All 349 C ABI @export entrypoints of libba_ffi (348 declared in include/baku.h
-// plus ba_host_lookup) and the single trap-isolated @c_fn dispatch boundary.
+// All 350 C ABI @export entrypoints of libba_ffi (348 declared in include/baku.h
+// plus ba_host_lookup and ba_ffi_bind_host_dispatch) and the single trap-isolated
+// @c_fn dispatch boundary.
 //
 // Every BaStatus-returning @export packs its arguments into a stack [u64; N] and
 // enters ba_ffi_dispatch_inner through FfiOs.guard_call, which inspects Blood's
@@ -397,6 +398,13 @@ pub fn ba_host_lookup(name_ptr: Option<std.ffi.Ptr<u8>>, name_len: std.ffi.CSize
     provide { std.Unsafe, FfiOs } {
         let addr = host_lookup_raw(p.raw(), n)
         if addr == 0u64 { .None } else { .Some(std.ffi.Ptr.from_raw<u8>(addr)) }
+    }
+}
+
+@export("ba_ffi_bind_host_dispatch")
+pub fn ba_ffi_bind_host_dispatch(guard_fn: u64, err_ptr_fn: u64, host_api_fn: u64, lookup_slot_fn: u64) {
+    provide { FfiOs } {
+        FfiOs.bind_host_dispatch(guard_fn, err_ptr_fn, host_api_fn, lookup_slot_fn)
     }
 }
 

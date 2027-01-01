@@ -31,6 +31,8 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #else
 #if !defined(_GNU_SOURCE) && defined(__linux__)
 #define _GNU_SOURCE
@@ -53,6 +55,7 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -63,6 +66,80 @@
 #define BA_FOS_OP_TLS_CLEANUP 1002u
 
 extern int32_t ba_ffi_dispatch_inner(uint32_t op, const uint64_t *args);
+
+/* ---- Host-dispatch forwarding hook (4 atomic pointers) ---- */
+
+typedef int32_t (*BaFfiGuardFn)(uint32_t op, const uint64_t *args, size_t nargs);
+typedef const uint8_t *(*BaFfiErrPtrFn)(void);
+typedef const void *(*BaFfiHostApiFn)(void);
+typedef uint64_t (*BaFfiLookupSlotFn)(const uint8_t *name, size_t len);
+
+int32_t ba_fos_guard_call(uint32_t op, const uint64_t *args, size_t nargs);
+const uint8_t *ba_fos_err_ptr(void);
+const uint8_t *ba_fos_host_api_ptr(void);
+uint64_t ba_fos_lookup_slot(const uint8_t *name, size_t len);
+
+#if defined(_WIN32)
+#define BA_FOS_VISIBLE __declspec(dllexport)
+static volatile LONG64 g_dispatch_fns[4];
+static uintptr_t ba_fos_dispatch_load(uint32_t idx) {
+    return (uintptr_t)InterlockedCompareExchange64(&g_dispatch_fns[idx], 0, 0);
+}
+static void ba_fos_dispatch_store(uint32_t idx, uintptr_t val) {
+    (void)InterlockedExchange64(&g_dispatch_fns[idx], (LONG64)val);
+}
+#else
+#define BA_FOS_VISIBLE __attribute__((visibility("default")))
+static _Atomic uintptr_t g_dispatch_fns[4];
+static uintptr_t ba_fos_dispatch_load(uint32_t idx) {
+    return atomic_load_explicit(&g_dispatch_fns[idx], memory_order_acquire);
+}
+static void ba_fos_dispatch_store(uint32_t idx, uintptr_t val) {
+    atomic_store_explicit(&g_dispatch_fns[idx], val, memory_order_release);
+}
+#endif
+
+uint64_t ba_fos_dispatch_host_api_addr(void) {
+    return (uint64_t)(uintptr_t)ba_fos_dispatch_load(2u);
+}
+
+uint64_t ba_fos_dispatch_lookup_slot_addr(void) {
+    return (uint64_t)(uintptr_t)ba_fos_dispatch_load(3u);
+}
+
+BA_FOS_VISIBLE void ba_fos_bind_host_dispatch(
+    uint64_t guard_fn,
+    uint64_t err_ptr_fn,
+    uint64_t host_api_fn,
+    uint64_t lookup_slot_fn) {
+    uintptr_t guard = (uintptr_t)guard_fn;
+    uintptr_t errp = (uintptr_t)err_ptr_fn;
+    uintptr_t hapi = (uintptr_t)host_api_fn;
+    uintptr_t lslt = (uintptr_t)lookup_slot_fn;
+    ba_fos_dispatch_store(0u, guard == (uintptr_t)&ba_fos_guard_call ? 0u : guard);
+    ba_fos_dispatch_store(1u, errp == (uintptr_t)&ba_fos_err_ptr ? 0u : errp);
+    ba_fos_dispatch_store(2u, hapi == (uintptr_t)&ba_fos_host_api_ptr ? 0u : hapi);
+    ba_fos_dispatch_store(3u, lslt == (uintptr_t)&ba_fos_lookup_slot ? 0u : lslt);
+}
+
+#if !defined(_WIN32)
+BA_FOS_VISIBLE __attribute__((weak))
+void ba_ffi_bind_host_dispatch(
+    uint64_t guard_fn,
+    uint64_t err_ptr_fn,
+    uint64_t host_api_fn,
+    uint64_t lookup_slot_fn) {
+    ba_fos_bind_host_dispatch(guard_fn, err_ptr_fn, host_api_fn, lookup_slot_fn);
+}
+#endif
+
+void ba_fos_local_dispatch_addrs(uint64_t *out) {
+    if (!out) return;
+    out[0] = (uint64_t)(uintptr_t)&ba_fos_guard_call;
+    out[1] = (uint64_t)(uintptr_t)&ba_fos_err_ptr;
+    out[2] = (uint64_t)(uintptr_t)&ba_fos_host_api_ptr;
+    out[3] = (uint64_t)(uintptr_t)&ba_fos_lookup_slot;
+}
 
 /* ---- Atomic singleton slots & monotonic IDs ---- */
 
@@ -158,6 +235,18 @@ typedef struct {
     BaFosClaim *held;
     size_t held_len;
     size_t held_cap;
+    uint8_t *plugin_trap_msg;
+    size_t plugin_trap_msg_len;
+    size_t plugin_trap_msg_cap;
+    uint8_t *stdout_buf;
+    size_t stdout_len;
+    size_t stdout_capacity;
+    int stdout_active;
+    int stdout_saved_fd;
+    int stdout_tmp_fd;
+#if defined(_WIN32)
+    HANDLE stdout_saved_handle;
+#endif
 } BaFosTls;
 
 static const char g_empty_err[] = "";
@@ -182,6 +271,8 @@ static void ba_fos_tls_destroy(void *raw) {
     free(t->held);
     free(t->err_buf);
     free(t->base_dir);
+    free(t->plugin_trap_msg);
+    free(t->stdout_buf);
     free(t);
 }
 
@@ -331,6 +422,11 @@ void ba_fos_err_clear(void) {
 }
 
 const uint8_t *ba_fos_err_ptr(void) {
+    uintptr_t hook = ba_fos_dispatch_load(1u);
+    if (hook != 0u && hook != (uintptr_t)&ba_fos_err_ptr) {
+        BaFfiErrPtrFn fn = (BaFfiErrPtrFn)hook;
+        return fn();
+    }
     BaFosTls *t = ba_fos_tls_get(0);
     if (!t) {
 #if !defined(_WIN32)
@@ -493,6 +589,11 @@ static const char *ba_fos_trap_msg(void) { return blood_last_trap_msg(); }
 #endif
 
 int32_t ba_fos_guard_call(uint32_t op, const uint64_t *args, size_t nargs) {
+    uintptr_t hook = ba_fos_dispatch_load(0u);
+    if (hook != 0u && hook != (uintptr_t)&ba_fos_guard_call) {
+        BaFfiGuardFn fn = (BaFfiGuardFn)hook;
+        return fn(op, args, nargs);
+    }
     (void)nargs;
     BaFosTls *t0 = ba_fos_tls_get(0);
     size_t saved_depth = t0 ? t0->held_len : 0u;
@@ -696,4 +797,576 @@ uint64_t ba_fos_pid(void) {
 #else
     return (uint64_t)getpid();
 #endif
+}
+
+/* ---- Shared libba_ffi host-dispatch binding, plugin invocation & stdout capture ---- */
+
+static void ba_fos_set_error2(const char *prefix, const char *detail) {
+    size_t plen = prefix ? strlen(prefix) : 0u;
+    size_t dlen = detail ? strlen(detail) : 0u;
+    ba_fos_err_set_raw(prefix, plen, (const uint8_t *)detail, dlen);
+}
+
+#if defined(_WIN32)
+static wchar_t *ba_fos_utf8_to_wide_path(const uint8_t *s, size_t len) {
+    if (!s || len == 0u || len > (size_t)INT_MAX) return NULL;
+    if (memchr(s, 0, len) != NULL) return NULL;
+    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                   (const char *)s, (int)len, NULL, 0);
+    if (need <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc(((size_t)need + 1u) * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                            (const char *)s, (int)len, w, need) <= 0) {
+        free(w);
+        return NULL;
+    }
+    w[need] = L'\0';
+    return w;
+}
+
+static HMODULE ba_fos_load_pinned_win(const wchar_t *wpath) {
+    HMODULE mod = LoadLibraryW(wpath);
+    if (!mod) return NULL;
+    HMODULE pinned = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, wpath, &pinned) || !pinned) {
+        pinned = NULL;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN |
+                                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                (LPCWSTR)mod, &pinned) ||
+            !pinned) {
+            (void)FreeLibrary(mod);
+            return NULL;
+        }
+    }
+    return pinned;
+}
+
+static uint64_t ba_fos_win_sym(HMODULE mod, const char *name) {
+    FARPROC p = GetProcAddress(mod, name);
+    return (uint64_t)(uintptr_t)p;
+}
+#else
+static char *ba_fos_dup_path_cstr(const uint8_t *path, size_t len) {
+    if (!path || len == 0u || len == SIZE_MAX) return NULL;
+    if (memchr(path, 0, len) != NULL) return NULL;
+    char *s = (char *)malloc(len + 1u);
+    if (!s) return NULL;
+    memcpy(s, path, len);
+    s[len] = '\0';
+    return s;
+}
+
+static void *ba_fos_dlopen_pinned(const char *path) {
+    int flags = RTLD_NOW | RTLD_LOCAL;
+#if defined(RTLD_NODELETE)
+    flags |= RTLD_NODELETE;
+#endif
+    return dlopen(path, flags);
+}
+
+static uint64_t ba_fos_posix_sym(void *h, const char *name) {
+    (void)dlerror();
+    void *p = dlsym(h, name);
+    (void)dlerror();
+    return (uint64_t)(uintptr_t)p;
+}
+#endif
+
+#if defined(_WIN32)
+static volatile LONG64 g_shared_bound = 0;
+static int ba_fos_shared_is_bound(void) {
+    return InterlockedCompareExchange64(&g_shared_bound, 0, 0) != 0;
+}
+static void ba_fos_shared_set_bound(void) {
+    (void)InterlockedExchange64(&g_shared_bound, 1);
+}
+#else
+static _Atomic int g_shared_bound = 0;
+static int ba_fos_shared_is_bound(void) {
+    return atomic_load_explicit(&g_shared_bound, memory_order_acquire) != 0;
+}
+static void ba_fos_shared_set_bound(void) {
+    atomic_store_explicit(&g_shared_bound, 1, memory_order_release);
+}
+#endif
+
+int32_t ba_fos_bind_shared_lib(const uint8_t *lib_path, size_t len) {
+    if (ba_fos_shared_is_bound()) return 0;
+    if (!lib_path || len == 0u) {
+        ba_fos_set_error2("bind_shared_lib: ", "empty library path");
+        return 1;
+    }
+#if defined(_WIN32)
+    wchar_t *wpath = ba_fos_utf8_to_wide_path(lib_path, len);
+    if (!wpath) {
+        ba_fos_set_error2("bind_shared_lib: ", "invalid library path");
+        return 1;
+    }
+    HMODULE mod = ba_fos_load_pinned_win(wpath);
+    free(wpath);
+    if (!mod) {
+        ba_fos_set_error2("bind_shared_lib: ", "LoadLibraryW failed");
+        return 1;
+    }
+    FARPROC sym = GetProcAddress(mod, "ba_ffi_bind_host_dispatch");
+    if (!sym) {
+        ba_fos_set_error2("bind_shared_lib: ", "missing ba_ffi_bind_host_dispatch");
+        return 1;
+    }
+    uint64_t addrs[4];
+    ba_fos_local_dispatch_addrs(addrs);
+    typedef void (*BaFosBindFn)(uint64_t, uint64_t, uint64_t, uint64_t);
+    BaFosBindFn bind = (BaFosBindFn)(uintptr_t)sym;
+    bind(addrs[0], addrs[1], addrs[2], addrs[3]);
+    ba_fos_shared_set_bound();
+    return 0;
+#else
+    char *cpath = ba_fos_dup_path_cstr(lib_path, len);
+    if (!cpath) {
+        ba_fos_set_error2("bind_shared_lib: ", "invalid library path");
+        return 1;
+    }
+    void *h = ba_fos_dlopen_pinned(cpath);
+    if (!h) {
+        const char *de = dlerror();
+        ba_fos_set_error2("bind_shared_lib: dlopen failed: ", de ? de : "unknown error");
+        free(cpath);
+        return 1;
+    }
+    (void)dlerror();
+    void *sym = dlsym(h, "ba_ffi_bind_host_dispatch");
+    const char *de = dlerror();
+    free(cpath);
+    if (!sym || de) {
+        ba_fos_set_error2("bind_shared_lib: ", "missing ba_ffi_bind_host_dispatch");
+        return 1;
+    }
+    uint64_t addrs[4];
+    ba_fos_local_dispatch_addrs(addrs);
+    typedef void (*BaFosBindFn)(uint64_t, uint64_t, uint64_t, uint64_t);
+    BaFosBindFn bind = (BaFosBindFn)(uintptr_t)sym;
+    bind(addrs[0], addrs[1], addrs[2], addrs[3]);
+    ba_fos_shared_set_bound();
+    return 0;
+#endif
+}
+
+int32_t ba_fos_plugin_dlopen_resolve(
+    const uint8_t *plugin_path,
+    size_t len,
+    uint64_t *out) {
+    if (!out) {
+        ba_fos_set_error2("plugin_dlopen_resolve: ", "null output array");
+        return 1;
+    }
+    for (size_t i = 0u; i < 7u; ++i) out[i] = 0u;
+    if (!plugin_path || len == 0u) {
+        ba_fos_set_error2("plugin_dlopen_resolve: ", "empty plugin path");
+        return 1;
+    }
+#if defined(_WIN32)
+    wchar_t *wpath = ba_fos_utf8_to_wide_path(plugin_path, len);
+    if (!wpath) {
+        ba_fos_set_error2("plugin_dlopen_resolve: ", "invalid plugin path");
+        return 1;
+    }
+    HMODULE mod = ba_fos_load_pinned_win(wpath);
+    free(wpath);
+    if (!mod) {
+        ba_fos_set_error2("plugin_dlopen_resolve: ", "LoadLibraryW failed");
+        return 1;
+    }
+    uint64_t direct = ba_fos_win_sym(mod, "ba_blood_entry_direct");
+    uint64_t legacy = ba_fos_win_sym(mod, "ba_blood_entry");
+    if (direct == 0u && legacy == 0u) {
+        ba_fos_set_error2("plugin_dlopen_resolve: ",
+                          "plugin exports neither ba_blood_entry_direct nor ba_blood_entry");
+        return 1;
+    }
+    out[0] = (direct != 0u) ? 1u : 0u;
+    out[1] = (direct != 0u) ? direct : legacy;
+    out[2] = ba_fos_win_sym(mod, "blood_thread_enter");
+    out[3] = ba_fos_win_sym(mod, "blood_thread_leave");
+    out[4] = ba_fos_win_sym(mod, "blood_cdylib_last_trap");
+    out[5] = ba_fos_win_sym(mod, "blood_last_trap_code");
+    out[6] = ba_fos_win_sym(mod, "blood_last_trap_msg");
+    return 0;
+#else
+    char *cpath = ba_fos_dup_path_cstr(plugin_path, len);
+    if (!cpath) {
+        ba_fos_set_error2("plugin_dlopen_resolve: ", "invalid plugin path");
+        return 1;
+    }
+    void *h = ba_fos_dlopen_pinned(cpath);
+    if (!h) {
+        const char *de = dlerror();
+        ba_fos_set_error2("plugin_dlopen_resolve: dlopen failed: ", de ? de : "unknown error");
+        free(cpath);
+        return 1;
+    }
+    free(cpath);
+    uint64_t direct = ba_fos_posix_sym(h, "ba_blood_entry_direct");
+    uint64_t legacy = ba_fos_posix_sym(h, "ba_blood_entry");
+    if (direct == 0u && legacy == 0u) {
+        ba_fos_set_error2("plugin_dlopen_resolve: ",
+                          "plugin exports neither ba_blood_entry_direct nor ba_blood_entry");
+        return 1;
+    }
+    out[0] = (direct != 0u) ? 1u : 0u;
+    out[1] = (direct != 0u) ? direct : legacy;
+    out[2] = ba_fos_posix_sym(h, "blood_thread_enter");
+    out[3] = ba_fos_posix_sym(h, "blood_thread_leave");
+    out[4] = ba_fos_posix_sym(h, "blood_cdylib_last_trap");
+    out[5] = ba_fos_posix_sym(h, "blood_last_trap_code");
+    out[6] = ba_fos_posix_sym(h, "blood_last_trap_msg");
+    return 0;
+#endif
+}
+
+static void ba_fos_plugin_trap_set(const char *msg, size_t len) {
+    BaFosTls *t = ba_fos_tls_get(1);
+    if (!t) return;
+    if (!msg || len == 0u) {
+        t->plugin_trap_msg_len = 0u;
+        return;
+    }
+    if (len > t->plugin_trap_msg_cap) {
+        uint8_t *nb = (uint8_t *)realloc(t->plugin_trap_msg, len);
+        if (!nb) {
+            t->plugin_trap_msg_len = 0u;
+            return;
+        }
+        t->plugin_trap_msg = nb;
+        t->plugin_trap_msg_cap = len;
+    }
+    memcpy(t->plugin_trap_msg, msg, len);
+    t->plugin_trap_msg_len = len;
+}
+
+uint64_t ba_fos_plugin_trap_msg_len(void) {
+    BaFosTls *t = ba_fos_tls_get(0);
+    return t ? (uint64_t)t->plugin_trap_msg_len : 0u;
+}
+
+uint64_t ba_fos_plugin_trap_msg_copy(uint8_t *dst, size_t cap) {
+    BaFosTls *t = ba_fos_tls_get(0);
+    if (!t || t->plugin_trap_msg_len == 0u) return 0u;
+    size_t n = t->plugin_trap_msg_len;
+    if (n > cap) n = cap;
+    if (n > 0u && dst) memcpy(dst, t->plugin_trap_msg, n);
+    return (uint64_t)n;
+}
+
+int32_t ba_fos_invoke_plugin(
+    uint32_t is_direct,
+    uint64_t entry_fn,
+    uint64_t thread_enter_fn,
+    uint64_t thread_leave_fn,
+    uint64_t cdylib_trap_fn,
+    uint64_t last_trap_code_fn,
+    uint64_t last_trap_msg_fn,
+    uint64_t scene_handle,
+    int32_t *out_status,
+    int32_t *out_trapped,
+    int32_t *out_trap_code) {
+    if (out_status) *out_status = 0;
+    if (out_trapped) *out_trapped = 0;
+    if (out_trap_code) *out_trap_code = 0;
+    BaFosTls *t = ba_fos_tls_get(1);
+    if (t) t->plugin_trap_msg_len = 0u;
+    ba_fos_err_clear();
+    if (entry_fn == 0u) {
+        ba_fos_set_error2("plugin: ", "null entry function");
+        if (out_status) *out_status = 1;
+        return 1;
+    }
+    if (thread_enter_fn != 0u) {
+        typedef int32_t (*BaFosEnterFn)(void);
+        BaFosEnterFn enter = (BaFosEnterFn)(uintptr_t)thread_enter_fn;
+        (void)enter();
+    }
+    int32_t status = 0;
+    if (is_direct != 0u) {
+        typedef int32_t (*BaFosDirectFn)(uint64_t);
+        BaFosDirectFn entry = (BaFosDirectFn)(uintptr_t)entry_fn;
+        status = entry(scene_handle);
+    } else {
+        typedef int32_t (*BaFosLegacyFn)(const void *, uint64_t);
+        BaFosLegacyFn entry = (BaFosLegacyFn)(uintptr_t)entry_fn;
+        status = entry((const void *)ba_fos_host_api_ptr(), scene_handle);
+    }
+    int32_t trapped = 0;
+    if (cdylib_trap_fn != 0u) {
+        typedef int32_t (*BaFosTrapFn)(void);
+        BaFosTrapFn fn = (BaFosTrapFn)(uintptr_t)cdylib_trap_fn;
+        trapped = fn();
+    }
+    int32_t trap_code = 0;
+    if (last_trap_code_fn != 0u) {
+        typedef int32_t (*BaFosTrapFn)(void);
+        BaFosTrapFn fn = (BaFosTrapFn)(uintptr_t)last_trap_code_fn;
+        trap_code = fn();
+    }
+    int32_t resolved = 0;
+    if (trapped != 0 || trap_code != 0) {
+        resolved = (trap_code != 0) ? trap_code : trapped;
+        if (last_trap_msg_fn != 0u) {
+            typedef const char *(*BaFosTrapMsgFn)(void);
+            BaFosTrapMsgFn fn = (BaFosTrapMsgFn)(uintptr_t)last_trap_msg_fn;
+            const char *msg = fn();
+            if (msg) ba_fos_plugin_trap_set(msg, strlen(msg));
+        }
+    }
+    if (thread_leave_fn != 0u) {
+        typedef void (*BaFosLeaveFn)(void);
+        BaFosLeaveFn leave = (BaFosLeaveFn)(uintptr_t)thread_leave_fn;
+        leave();
+    }
+    if (out_status) *out_status = status;
+    if (out_trapped) *out_trapped = trapped;
+    if (out_trap_code) *out_trap_code = resolved;
+    return status;
+}
+
+/* ---- Serialized stdout (fd 1) capture ---- */
+
+#if defined(_WIN32)
+static SRWLOCK g_stdout_cap_lock = SRWLOCK_INIT;
+static void ba_fos_stdout_cap_lock(void) { AcquireSRWLockExclusive(&g_stdout_cap_lock); }
+static void ba_fos_stdout_cap_unlock(void) { ReleaseSRWLockExclusive(&g_stdout_cap_lock); }
+
+static int ba_fos_stdout_cap_tmp_fd(void) {
+    DWORD need = GetTempPathW(0u, NULL);
+    if (need == 0u) return -1;
+    wchar_t *dir = (wchar_t *)malloc(((size_t)need + 1u) * sizeof(wchar_t));
+    if (!dir) return -1;
+    DWORD got = GetTempPathW(need, dir);
+    if (got == 0u || got > need) {
+        free(dir);
+        return -1;
+    }
+    wchar_t *name = (wchar_t *)malloc((size_t)MAX_PATH * sizeof(wchar_t));
+    if (!name) {
+        free(dir);
+        return -1;
+    }
+    UINT made = GetTempFileNameW(dir, L"bak", 0u, name);
+    free(dir);
+    if (made == 0u) {
+        free(name);
+        return -1;
+    }
+    HANDLE h = CreateFileW(name, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                           NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        (void)DeleteFileW(name);
+        free(name);
+        return -1;
+    }
+    (void)DeleteFileW(name);
+    free(name);
+    int fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(h);
+        return -1;
+    }
+    return fd;
+}
+#else
+static pthread_mutex_t g_stdout_cap_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void ba_fos_stdout_cap_lock(void) { (void)pthread_mutex_lock(&g_stdout_cap_mutex); }
+static void ba_fos_stdout_cap_unlock(void) { (void)pthread_mutex_unlock(&g_stdout_cap_mutex); }
+
+static int ba_fos_stdout_cap_tmp_fd(void) {
+    const char *dir = getenv("TMPDIR");
+    if (!dir || dir[0] == '\0') dir = "/tmp";
+    size_t dlen = strlen(dir);
+    int need_slash = (dir[dlen - 1u] != '/') ? 1 : 0;
+    static const char suffix[] = ".ba_fos_stdout_XXXXXX";
+    if (dlen > SIZE_MAX - sizeof(suffix) - 2u) return -1;
+    char *tmpl = (char *)malloc(dlen + (size_t)need_slash + sizeof(suffix));
+    if (!tmpl) return -1;
+    memcpy(tmpl, dir, dlen);
+    size_t pos = dlen;
+    if (need_slash) tmpl[pos++] = '/';
+    memcpy(tmpl + pos, suffix, sizeof(suffix));
+    int fd = mkstemp(tmpl);
+    if (fd >= 0) {
+        (void)unlink(tmpl);
+    }
+    free(tmpl);
+    return fd;
+}
+#endif
+
+static int ba_fos_stdout_buf_append(BaFosTls *t, const uint8_t *data, size_t n) {
+    if (n == 0u) return 1;
+    if (n > SIZE_MAX - t->stdout_len) return 0;
+    size_t need = t->stdout_len + n;
+    if (need > t->stdout_capacity) {
+        size_t ncap = t->stdout_capacity ? t->stdout_capacity : 4096u;
+        while (ncap < need) {
+            if (ncap > SIZE_MAX / 2u) {
+                ncap = need;
+                break;
+            }
+            ncap *= 2u;
+        }
+        if (ncap < need) return 0;
+        uint8_t *nb = (uint8_t *)realloc(t->stdout_buf, ncap);
+        if (!nb) return 0;
+        t->stdout_buf = nb;
+        t->stdout_capacity = ncap;
+    }
+    memcpy(t->stdout_buf + t->stdout_len, data, n);
+    t->stdout_len += n;
+    return 1;
+}
+
+int32_t ba_fos_stdout_cap_begin(void) {
+    BaFosTls *t = ba_fos_tls_get(1);
+    if (!t) {
+        ba_fos_set_error2("stdout_cap_begin: ", "thread state unavailable");
+        return 1;
+    }
+    if (t->stdout_active) {
+        ba_fos_set_error2("stdout_cap_begin: ", "stdout capture already active");
+        return 1;
+    }
+    ba_fos_stdout_cap_lock();
+    (void)fflush(NULL);
+#if defined(_WIN32)
+    HANDLE old_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+    int saved = _dup(1);
+    if (saved < 0) {
+        ba_fos_stdout_cap_unlock();
+        ba_fos_set_error2("stdout_cap_begin: ", "dup of stdout failed");
+        return 1;
+    }
+    int tmp = ba_fos_stdout_cap_tmp_fd();
+    if (tmp < 0) {
+        (void)_close(saved);
+        ba_fos_stdout_cap_unlock();
+        ba_fos_set_error2("stdout_cap_begin: ", "temporary capture file failed");
+        return 1;
+    }
+    if (_dup2(tmp, 1) < 0) {
+        (void)_close(tmp);
+        (void)_close(saved);
+        ba_fos_stdout_cap_unlock();
+        ba_fos_set_error2("stdout_cap_begin: ", "redirecting stdout failed");
+        return 1;
+    }
+    HANDLE hnew = (HANDLE)_get_osfhandle(1);
+    if (hnew != NULL && hnew != INVALID_HANDLE_VALUE) {
+        (void)SetStdHandle(STD_OUTPUT_HANDLE, hnew);
+    }
+    t->stdout_saved_handle = old_handle;
+#else
+    int saved = dup(1);
+    if (saved < 0) {
+        ba_fos_stdout_cap_unlock();
+        ba_fos_set_error2("stdout_cap_begin: ", "dup of stdout failed");
+        return 1;
+    }
+    int tmp = ba_fos_stdout_cap_tmp_fd();
+    if (tmp < 0) {
+        (void)close(saved);
+        ba_fos_stdout_cap_unlock();
+        ba_fos_set_error2("stdout_cap_begin: ", "temporary capture file failed");
+        return 1;
+    }
+    if (dup2(tmp, 1) < 0) {
+        (void)close(tmp);
+        (void)close(saved);
+        ba_fos_stdout_cap_unlock();
+        ba_fos_set_error2("stdout_cap_begin: ", "redirecting stdout failed");
+        return 1;
+    }
+#endif
+    t->stdout_saved_fd = saved;
+    t->stdout_tmp_fd = tmp;
+    t->stdout_active = 1;
+    t->stdout_len = 0u;
+    return 0;
+}
+
+int32_t ba_fos_stdout_cap_end(void) {
+    BaFosTls *t = ba_fos_tls_get(0);
+    if (!t || !t->stdout_active) {
+        ba_fos_set_error2("stdout_cap_end: ", "stdout capture is not active");
+        return 1;
+    }
+    int failed = 0;
+    (void)fflush(NULL);
+    int saved = t->stdout_saved_fd;
+    int tmp = t->stdout_tmp_fd;
+#if defined(_WIN32)
+    if (_dup2(saved, 1) < 0) failed = 1;
+    (void)SetStdHandle(STD_OUTPUT_HANDLE, t->stdout_saved_handle);
+    (void)_close(saved);
+#else
+    if (dup2(saved, 1) < 0) failed = 1;
+    (void)close(saved);
+#endif
+    (void)fflush(NULL);
+    if (!failed) {
+#if defined(_WIN32)
+        if (_lseek(tmp, 0, SEEK_SET) < 0) failed = 1;
+#else
+        if (lseek(tmp, 0, SEEK_SET) < 0) failed = 1;
+#endif
+    }
+    if (!failed) {
+        uint8_t chunk[4096];
+        for (;;) {
+#if defined(_WIN32)
+            int n = _read(tmp, chunk, (unsigned int)sizeof(chunk));
+#else
+            ssize_t n = read(tmp, chunk, sizeof(chunk));
+            if (n < 0 && errno == EINTR) continue;
+#endif
+            if (n < 0) {
+                failed = 1;
+                break;
+            }
+            if (n == 0) break;
+            if (!ba_fos_stdout_buf_append(t, chunk, (size_t)n)) {
+                failed = 1;
+                break;
+            }
+        }
+    }
+#if defined(_WIN32)
+    (void)_close(tmp);
+#else
+    (void)close(tmp);
+#endif
+    t->stdout_active = 0;
+    t->stdout_saved_fd = -1;
+    t->stdout_tmp_fd = -1;
+    ba_fos_stdout_cap_unlock();
+    if (failed) {
+        ba_fos_set_error2("stdout_cap_end: ", "stdout capture restore/read failed");
+        return 1;
+    }
+    return 0;
+}
+
+uint64_t ba_fos_stdout_cap_len(void) {
+    BaFosTls *t = ba_fos_tls_get(0);
+    return t ? (uint64_t)t->stdout_len : 0u;
+}
+
+uint64_t ba_fos_stdout_cap_copy(uint8_t *dst, size_t cap) {
+    BaFosTls *t = ba_fos_tls_get(0);
+    if (!t || t->stdout_len == 0u) return 0u;
+    size_t n = t->stdout_len;
+    if (n > cap) n = cap;
+    if (n > 0u && dst) memcpy(dst, t->stdout_buf, n);
+    return (uint64_t)n;
 }
