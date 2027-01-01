@@ -9,6 +9,7 @@
 
 use crate::{Endian, Error, Header, Result};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// SDNA table indices are signed shorts in Blender.
 const MAX_IDS: usize = i16::MAX as usize;
@@ -22,6 +23,7 @@ pub struct Dna {
     type_sizes: Vec<usize>,
     structures: Vec<Structure>,
     by_name: HashMap<String, usize>,
+    field_indices: Vec<OnceLock<HashMap<String, usize>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -179,6 +181,7 @@ impl Dna {
             type_sizes,
             structures,
             by_name,
+            field_indices: vec![OnceLock::new(); struct_count],
         })
     }
 
@@ -258,10 +261,21 @@ impl Dna {
             return None;
         }
         let structure = self.structure(sdna)?;
-        structure.fields.iter().find(|field| {
-            let full = self.member_name(field.name);
-            full == name || bare_name(full) == name
-        })
+        // Most schemas contain many types a scene never uses. Index a layout
+        // on first access, keeping the first declaration for either spelling.
+        let index = self.field_indices[sdna].get_or_init(|| {
+            let mut index = HashMap::with_capacity(structure.fields.len());
+            for (i, field) in structure.fields.iter().enumerate() {
+                let full = self.field_name(field);
+                let bare = bare_name(full);
+                index.entry(full.to_owned()).or_insert(i);
+                if bare != full && !bare.is_empty() {
+                    index.entry(bare.to_owned()).or_insert(i);
+                }
+            }
+            index
+        });
+        structure.fields.get(*index.get(name)?)
     }
 
     /// Name of type index `ty`, or the empty string when out of range.
@@ -555,6 +569,24 @@ mod tests {
             ),
             (57, 4, 4, false)
         );
+    }
+
+    #[test]
+    fn field_index_preserves_declaration_order_and_full_spellings() {
+        let mut dna = Dna::parse(&synthetic(), modern_header()).unwrap();
+        dna.names[5] = "ptr[4]".into();
+        let bytes = dna.encode().unwrap();
+        let dna = Dna::parse(&bytes, modern_header()).unwrap();
+        let sdna = dna.find("Thing").unwrap();
+        let fields = &dna.structure(sdna).unwrap().fields;
+        assert_eq!(dna.field(sdna, "ptr[4]"), Some(&fields[5]));
+        assert_eq!(dna.field(sdna, "ptr"), Some(&fields[2]));
+        assert_eq!(dna.field(sdna, "*ptr"), Some(&fields[2]));
+        assert_eq!(dna.field(sdna, "(*fn)()"), dna.field(sdna, "fn"));
+        assert_eq!(dna.field(sdna, "ptr[3]"), None);
+        assert_eq!(dna.field(sdna, ""), None);
+        assert_eq!(dna.field(usize::MAX, "ptr"), None);
+        assert_eq!(dna.encode().unwrap(), bytes);
     }
 
     #[test]
