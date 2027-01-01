@@ -32,6 +32,7 @@ priv linear struct P2ptReactorState {
     local_v4: Vec<[u8; 4]>
     bound_v4_port: u16
     bound_v6_port: u16
+    next_carrier_id: u64
     next_conn_id: u64
     next_stream_id: u64
     carriers: Vec<P2ptCarrier>
@@ -67,6 +68,16 @@ priv fn p2pt_arr12_eq(a: [u8; 12], b: [u8; 12]) -> bool {
         i += 1u64
     }
     true
+}
+
+priv fn p2pt_ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 32u64 {
+        diff = diff | (a[i] ^ b[i])
+        i += 1u64
+    }
+    diff == 0u8
 }
 
 priv fn p2pt_core_sock_eq(a: p2p_core.SocketAddr, b: p2p_core.SocketAddr) -> bool {
@@ -525,6 +536,16 @@ priv fn p2pt_carrier_index(rs: P2ptReactorState, peer_pub: [u8; 32]) -> Option<u
     let i: u64 = 0u64
     while i < rs.carriers.len() {
         if p2pt_arr32_eq(rs.carriers[i].peer_pub, peer_pub) { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn p2pt_carrier_index_by_id(rs: P2ptReactorState, carrier_id: u64) -> Option<u64> {
+    if carrier_id == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < rs.carriers.len() {
+        if rs.carriers[i].carrier_id == carrier_id { return .Some(i) }
         i += 1u64
     }
     .None

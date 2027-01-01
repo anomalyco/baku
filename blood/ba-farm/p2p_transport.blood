@@ -1055,16 +1055,17 @@ pub layer FarmTransport.P2p: FarmTransport needs {
                                         .None => (),
                                     }
                                 }
-                                if !c.closed && !live {
+                                let _ = live
+                                if !c.closed {
                                     c.closed = true
                                     c.close_kind = .LocallyClosed
                                     c.close_code = 0u64
                                     c.reason = "connection closed locally"
                                     if !c.close_req_pending {
                                         c.close_req_pending = true
-                                        c.close_req_code = 0u32
-                                        c.close_req_reason = ""
-                                        c.close_req_flush_once = true
+                                        c.close_req_code = code
+                                        c.close_req_reason = reason_str.clone()
+                                        c.close_req_flush_once = code == 0u32
                                     }
                                     close_code_now = 0u64
                                     close_reason_now = c.reason.clone()
@@ -1092,7 +1093,7 @@ pub layer FarmTransport.P2p: FarmTransport needs {
                         }
                     }
                     if ring { p2pt_ring_bell(mut g) }
-                    if kind == 2u32 || (kind == 4u32 && close_reason_now != "") {
+                    if kind == 2u32 || kind == 4u32 {
                         g.streams.for_each_mut({ k, mut st =>
                             if st.conn_id == conn_id && !st.conn_closed {
                                 st.conn_closed = true

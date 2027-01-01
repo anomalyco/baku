@@ -321,6 +321,7 @@ priv struct P2ptTestRelayCtl {
     port: std.sync.Shared<std.sync.Atomic<u64>>
     stop: std.sync.Shared<std.sync.Atomic<bool>>
     bp: std.sync.Shared<std.sync.Mutex<std.VecDeque<Vec<u8>>>>
+    max_relay_data_bytes: u64
 }
 
 priv struct P2ptTestRelayConn {
@@ -634,7 +635,7 @@ priv fn p2pt_test_relay_bp_release(move bp: std.sync.Shared<std.sync.Mutex<std.V
 }
 
 priv fn p2pt_test_relay_ws_server(move ctl: P2ptTestRelayCtl) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
-    let P2ptTestRelayCtl { port, stop, bp } = move ctl
+    let P2ptTestRelayCtl { port, stop, bp, max_relay_data_bytes } = move ctl
     let listener = try {
         std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16i32 })?
     } catch {
@@ -696,6 +697,7 @@ priv fn p2pt_test_relay_ws_server(move ctl: P2ptTestRelayCtl) -> () needs { std.
         rate_per_sec: 8192u32,
         auth_timeout_ms: 60000u64,
         idle_timeout_ms: 120000u64,
+        max_relay_data_bytes: max_relay_data_bytes,
     }
     let sig = p2p_relay.mr_sig_new(sig_cfg, p2pt_test_seed(0x19u8))
     let c0 = p2pt_test_relay_conn_new()
@@ -880,6 +882,7 @@ test "p2p_transport: self-connect, wrong-peer Ed25519 pinning, and forged signal
             alpn: "baku/render/1".clone(),
             alts: alts,
             sdp: "v=0\r\n".clone(),
+            cookie: .None,
         }
         let enc_opt = p2pt_sig_encode(ed_seed, src_pub, dst_pub, dial_id, body)
         let .Some(raw) = enc_opt else { assert false; return }
@@ -1467,13 +1470,13 @@ test "p2p_transport: relay_only end-to-end via in-process p2p_relay.SigServer We
         let stop_th = stop_share(stop)
         let port_th = std.sync.Shared.share(port_shared)
         let bp_th = std.sync.Shared.share(bp_queue)
-        let ctl = P2ptTestRelayCtl { port: move port_th, stop: move stop_th, bp: move bp_th }
+        let ctl = P2ptTestRelayCtl { port: move port_th, stop: move stop_th, bp: move bp_th, max_relay_data_bytes: 65536u64 }
         let spawn_res = std.sys.Thread.spawn(move ctl, std.sys.Thread.Options {}, p2pt_test_relay_ws_server)
         let srv_thread = match move spawn_res {
             .Ok(t) => t,
             .Err(e) => {
                 let std.sys.Thread.SpawnError { arg, .. } = move e
-                let P2ptTestRelayCtl { port: pa, stop: sa, bp: bpa } = move arg
+                let P2ptTestRelayCtl { port: pa, stop: sa, bp: bpa, .. } = move arg
                 std.sync.Shared.release_atomic(move pa)
                 stop_release(move sa)
                 p2pt_test_relay_bp_release(move bpa)
@@ -2144,5 +2147,662 @@ test "p2p_transport: carrier mux sibling independence, glare and 1500 streams" {
         let _ = g2_dial
         let _ = g1_peer
         let _ = g2_peer
+    }
+}
+
+
+priv fn p2pt_test_exchange_roundtrip(conn_c: u64, conn_s: u64, seed: u8, len: u64, timeout_ms: i64) -> bool needs { FarmTransport, std.sys.Threads } {
+    let payload = p2pt_test_pattern_chunk(0u64, len, seed)
+    let arg = P2ptTestExchangeArg { conn: conn_c, payload: payload.clone(), reply: p2pt_test_xor_reply(payload.view_of()) }
+    let th = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, p2pt_test_exchange_job)
+    let .Ok(thread_handle) = th else { return false }
+    let srv_ok = try {
+        let ar = FarmTransport.accept_stream(conn_s, 0u32, timeout_ms)?
+        let ss = ar.0
+        let req = Vec.filled<u8>(len, 0u8)
+        let got = tp_read_exact(ss, mut req, timeout_ms)?
+        let ok_read = got == len && bytes_eq(req.view_of(), payload.view_of())
+        let reply = p2pt_test_xor_reply(req.view_of())
+        let _ = tp_write_all(ss, reply.view_of(), timeout_ms)?
+        tp_finish_send(ss)?
+        let tail = tp_read_to_end(ss, 16u64, timeout_ms)?
+        tp_drop_stream(ss)?
+        ok_read && tail.len() == 0u64
+    } catch { TransportError { .. } => false }
+    let jr = std.sys.Thread.join(move thread_handle)
+    srv_ok && jr == 1u64
+}
+
+priv fn p2pt_test_udp_bind_loopback() -> Option<(std.os.Fd, u16)> needs { std.sys.Net } {
+    let sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16)
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.bind_udp(sa)?) } catch { _ => .None }
+    let .Some(fd) = move fd_opt else { return .None }
+    let port_opt: Option<u16> = try { .Some(std.sys.Net.local_port(fd)?) } catch { _ => .None }
+    let .Some(port) = move port_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let nb_ok: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some((move fd, port))
+}
+
+priv fn p2pt_test_udp_send(fd: std.os.Fd, port: u16, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let sa = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), port)
+    try { let _ = std.sys.Net.send_to(fd, sa, bytes)?; true } catch { _ => false }
+}
+
+priv fn p2pt_test_udp_recv(fd: std.os.Fd, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
+    let deadline = p2p_core.mc_sat_add(std.sys.Clock.now(), timeout_ms.saturating_mul(1000000u64))
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        buf.clear()
+        let res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { .Ok(std.sys.Net.recv_from(fd, mut buf, 65535u64)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(info) => {
+                let out = Vec.with_capacity<u8>(info.len)
+                out.push_bytes(buf.view_of()[0u64..info.len])
+                return .Some(move out)
+            },
+            .Err(_) => (),
+        }
+        if std.sys.Clock.now() >= deadline { return .None }
+        fos_sleep_ms(10u64)
+    }
+}
+
+priv fn p2pt_test_send_raw_offer_recv_challenge(
+    port_b: u16,
+    seed_a: [u8; 32],
+    pub_a: [u8; 32],
+    pub_b: [u8; 32],
+    dial_id: [u8; 16],
+    sdp: str,
+    cookie: Option<[u8; 32]>,
+) -> Option<P2ptSigBody>
+    needs { std.sys.Net, std.sys.Clock, crypto.Crypto } {
+    let raw_opt = p2pt_test_udp_bind_loopback()
+    let .Some((raw_fd, _raw_port)) = raw_opt else { return .None }
+    let dst_sa = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127u8, 0u8, 0u8, 1u8] }, port: port_b }
+    let body = P2ptSigBody.Offer {
+        dst_addr: dst_sa,
+        alpn: ALPN_RENDER_V1.clone(),
+        alts: Vec.new<str>(),
+        sdp: sdp.clone(),
+        cookie: cookie,
+    }
+    let enc_opt = p2pt_sig_encode(seed_a, pub_a, pub_b, dial_id, body)
+    let .Some(raw_offer) = move enc_opt else {
+        std.sys.Net.close_quiet(move raw_fd)
+        return .None
+    }
+    let sent = p2pt_test_udp_send(raw_fd, port_b, raw_offer.view_of())
+    if !sent {
+        std.sys.Net.close_quiet(move raw_fd)
+        return .None
+    }
+    let reply_opt = p2pt_test_udp_recv(raw_fd, 2000u64)
+    std.sys.Net.close_quiet(move raw_fd)
+    let .Some(reply) = move reply_opt else { return .None }
+    let pkt_opt = p2pt_sig_decode(reply.view_of())
+    let .Some(pkt) = move pkt_opt else { return .None }
+    if !p2pt_arr32_eq(pkt.src_pub, pub_b) || !p2pt_arr32_eq(pkt.dst_pub, pub_a) || !p2pt_arr16_eq(pkt.dial_id, dial_id) {
+        return .None
+    }
+    .Some(pkt.body)
+}
+
+priv fn p2pt_test_raw_endpoint(seed: [u8; 32]) -> Option<p2p_endpoint.Endpoint>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    let cfg = p2pt_test_loopback_cfg(p2pt_test_alpn_list_one(ALPN_RENDER_V1.clone()))
+    let ecfg = p2pt_make_endpoint_config(seed, cfg, .None)
+    match p2p_endpoint.me_bind(ecfg) {
+        .Ok(ep) => .Some(ep),
+        .Err(_) => .None,
+    }
+}
+
+priv fn p2pt_test_reactor_fixture(move ep: p2p_endpoint.Endpoint, seed: [u8; 32]) -> P2ptReactorState needs { crypto.Crypto } {
+    let policy = NetworkPolicy { relay: false, mdns: false, loopback: true, relay_only: false, relay_url: "" }
+    let local_pub = p2p_core.mc_ed25519_public(seed)
+    let bell = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let shared = P2ptEpShared {
+        policy: policy.clone(),
+        configured_relay: .None,
+        relay_canonical: "",
+        local_pub: local_pub,
+        alpns: p2pt_test_alpn_list_one(ALPN_RENDER_V1.clone()),
+        bound_v4_port: 0u16,
+        bound_v6_port: 0u16,
+        bell: move bell,
+        bell_waiters: 0u64,
+        waker: .None,
+        shutting_down: false,
+        relay_authed: false,
+        init_done: true,
+        init_failed: false,
+        init_kind: .Other,
+        init_msg: "",
+        next_req_id: 1u64,
+        conns: Map.new(),
+        streams: Map.new(),
+        accept_q: std.VecDeque.new(),
+        cmds: std.VecDeque.new(),
+        connects: Map.new(),
+        opens: Map.new(),
+    }
+    let state = std.sync.Shared.new_mutex(move shared)
+    P2ptReactorState {
+        state: state,
+        ep: ep,
+        mdns_fd: .None,
+        mdns_token: 1000u64,
+        ed_seed: seed,
+        local_pub: local_pub,
+        policy: policy,
+        configured_relay: .None,
+        relay_canonical: "",
+        alpns: p2pt_test_alpn_list_one(ALPN_RENDER_V1.clone()),
+        local_v4: Vec.new<[u8; 4]>(),
+        bound_v4_port: 0u16,
+        bound_v6_port: 0u16,
+        next_carrier_id: 1u64,
+        next_conn_id: 1u64,
+        next_stream_id: 1u64,
+        carriers: Vec.new<P2ptCarrier>(),
+        logical: Vec.new<P2ptConnRt>(),
+        pending_opens: Vec.new<P2ptPendingOpenRt>(),
+        dedup: Vec.new<P2ptDedupEntry>(),
+        mdns_entries: Vec.new<P2ptMdnsEntry>(),
+        rng: p2p_core.mc_prng(seed),
+        relay_authed: false,
+        shutting_down: false,
+        shutdown_deadline_ns: 0u64,
+        mdns_next_announce_ns: 0u64,
+        pending_fps: Vec.new<([u8; 32], str)>(),
+    }
+}
+
+priv fn p2pt_test_take_ctrl(mut rs: P2ptReactorState, ci: u64) -> Option<P2ptCarrierCtrl> {
+    let frame_opt: Option<Vec<u8>> = match rs.carriers[ci].ctrl_tx.pop_front() {
+        .Some(f) => Option.Some(f),
+        .None => Option.None,
+    }
+    let .Some(frame) = move frame_opt else { return .None }
+    p2pt_cc_decode(frame.view_of())
+}
+
+test "p2p_transport: direct offer replay requires challenge and preserves live carrier" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, FarmTransport.P2p } {
+        let alpns = p2pt_test_alpn_list_one(ALPN_RENDER_V1.clone())
+        let seed_a = p2pt_test_seed(0xA1u8)
+        let seed_b = p2pt_test_seed(0xB2u8)
+        let pub_a = p2p_core.mc_ed25519_public(seed_a)
+        let pub_b = p2p_core.mc_ed25519_public(seed_b)
+        let ep_a = FarmTransport.bind(p2pt_test_cfg(false, false, true, false, "", 0u16, alpns.clone(), .Some(Hash32 { raw: seed_a })))?
+        let ep_b = FarmTransport.bind(p2pt_test_cfg(false, false, true, false, "", 0u16, alpns.clone(), .Some(Hash32 { raw: seed_b })))?
+        let ticket_b = FarmTransport.addr_bytes(ep_b, 0u32)?
+        let port_b = tp_bound_port(ep_b)?
+        let pair = p2pt_test_connect_pair(ep_a, ep_b, ticket_b.view_of(), alpns.clone(), 5000i64)
+        let .Some((ca1, cb1)) = pair else { assert false; return }
+        assert p2pt_test_exchange_roundtrip(ca1, cb1, 0x11u8, 64u64, 5000i64)
+
+        let dial_id: [u8; 16] = [0x7Au8; 16]
+        let old_sdp = "v=0\r\na=fingerprint:sha-256 00:00:00\r\n".clone()
+        let challenge_opt = p2pt_test_send_raw_offer_recv_challenge(port_b, seed_a, pub_a, pub_b, dial_id, old_sdp.clone(), .None)
+        let .Some(challenge_body) = move challenge_opt else { assert false; return }
+        let is_challenge = match challenge_body {
+            .Challenge { .. } => true,
+            _ => false,
+        }
+        assert is_challenge
+
+        let inf_a = FarmTransport.conn_info(ca1)?
+        let inf_b = FarmTransport.conn_info(cb1)?
+        assert !inf_a.closed && !inf_b.closed
+        assert p2pt_test_exchange_roundtrip(ca1, cb1, 0x22u8, 64u64, 5000i64)
+
+        let bad_opt = p2pt_test_send_raw_offer_recv_challenge(port_b, seed_a, pub_a, pub_b, dial_id, old_sdp.clone(), .Some([0xEEu8; 32]))
+        assert bad_opt is .Some(_)
+        assert p2pt_test_exchange_roundtrip(ca1, cb1, 0x33u8, 64u64, 5000i64)
+        assert !FarmTransport.conn_info(ca1)?.closed && !FarmTransport.conn_info(cb1)?.closed
+
+        FarmTransport.shutdown(ep_a)?
+        let ep_a2 = FarmTransport.bind(p2pt_test_cfg(false, false, true, false, "", 0u16, alpns.clone(), .Some(Hash32 { raw: seed_a })))?
+        let pair2 = p2pt_test_connect_pair(ep_a2, ep_b, ticket_b.view_of(), alpns.clone(), 5000i64)
+        let .Some((ca2, cb2)) = pair2 else { assert false; return }
+        let inf2 = FarmTransport.conn_info(cb2)?
+        assert !inf2.closed
+        assert p2pt_test_exchange_roundtrip(ca2, cb2, 0x44u8, 64u64, 5000i64)
+        tp_drop_conn(ca2)?
+        tp_drop_conn(cb2)?
+        let _ = cb1
+        let _ = ca1
+        FarmTransport.shutdown(ep_a2)?
+        FarmTransport.shutdown(ep_b)?
+    }
+}
+
+test "p2p_transport: carrier control validation, reset isolation, accept caps and mdns timer predicates" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, FarmTransport.P2p } {
+        let seed = p2pt_test_seed(0xC3u8)
+        let ep_opt = p2pt_test_raw_endpoint(seed)
+        let .Some(ep) = move ep_opt else { assert false; return }
+        let rs = p2pt_test_reactor_fixture(move ep, seed)
+        let peer = p2p_core.mc_ed25519_public(p2pt_test_seed(0xD4u8))
+        let alpns = p2pt_test_alpn_list_one(ALPN_RENDER_V1.clone())
+        let ci = p2pt_new_carrier(mut rs, peer, 2u8, 2u8, false, 0u64)
+
+        let raw_bad = p2pt_cc_encode(P2ptCarrierCtrl.OpenConn { conn_seq: 1u32, alpns: alpns.clone() })
+        p2pt_handle_carrier_ctrl(mut rs, ci, raw_bad.view_of(), 10u64)
+        let msg_bad = p2pt_test_take_ctrl(mut rs, ci)
+        let bad_ok = match msg_bad {
+            .Some(.RejectConn { conn_seq, code }) => conn_seq == 1u32 && code == P2PT_REJ_INVALID,
+            _ => false,
+        }
+        assert bad_ok && rs.logical.len() == 0u64
+
+        let raw_ok = p2pt_cc_encode(P2ptCarrierCtrl.OpenConn { conn_seq: 2u32, alpns: alpns.clone() })
+        p2pt_handle_carrier_ctrl(mut rs, ci, raw_ok.view_of(), 20u64)
+        let msg_ok = p2pt_test_take_ctrl(mut rs, ci)
+        let ok_acc = match msg_ok {
+            .Some(.AcceptConn { conn_seq, alpn }) => conn_seq == 2u32 && alpn == ALPN_RENDER_V1,
+            _ => false,
+        }
+        assert ok_acc && rs.logical.len() == 1u64
+        let accept_len = std.sync.Shared.with_mutex(rs.state, { g => g.accept_q.len() })
+        assert accept_len == 1u64
+
+        p2pt_handle_carrier_ctrl(mut rs, ci, raw_ok.view_of(), 25u64)
+        let msg_dup = p2pt_test_take_ctrl(mut rs, ci)
+        let dup_ok = match msg_dup {
+            .Some(.RejectConn { conn_seq, code }) => conn_seq == 2u32 && code == P2PT_REJ_INVALID,
+            _ => false,
+        }
+        assert dup_ok && rs.logical.len() == 1u64
+
+        let raw_unoff = p2pt_cc_encode(P2ptCarrierCtrl.OpenConn { conn_seq: 4u32, alpns: p2pt_test_alpn_list_one("baku/unoffered/9".clone()) })
+        p2pt_handle_carrier_ctrl(mut rs, ci, raw_unoff.view_of(), 30u64)
+        let msg_unoff = p2pt_test_take_ctrl(mut rs, ci)
+        let unoff_ok = match msg_unoff {
+            .Some(.RejectConn { conn_seq, code }) => conn_seq == 4u32 && code == P2PT_REJ_ALPN,
+            _ => false,
+        }
+        assert unoff_ok && rs.logical.len() == 1u64
+
+        let filled = std.sync.Shared.with_mutex(rs.state, { mut g =>
+            while g.accept_q.len() < P2PT_ACCEPT_Q_CAP { g.accept_q.push_back(999999u64) }
+            g.accept_q.len()
+        })
+        assert filled == P2PT_ACCEPT_Q_CAP
+        let raw_busy = p2pt_cc_encode(P2ptCarrierCtrl.OpenConn { conn_seq: 6u32, alpns: alpns.clone() })
+        p2pt_handle_carrier_ctrl(mut rs, ci, raw_busy.view_of(), 35u64)
+        let msg_busy = p2pt_test_take_ctrl(mut rs, ci)
+        let busy_ok = match msg_busy {
+            .Some(.RejectConn { conn_seq, code }) => conn_seq == 6u32 && code == P2PT_REJ_BUSY,
+            _ => false,
+        }
+        assert busy_ok && rs.logical.len() == 1u64
+
+        let peer2 = p2p_core.mc_ed25519_public(p2pt_test_seed(0xD5u8))
+        let ci2 = p2pt_new_carrier(mut rs, peer2, 2u8, 2u8, true, 0u64)
+        rs.carriers[ci2].pending_connects.push(P2ptPendingLogical { req_id: 55u64, conn_seq: 2u32, conn_seq_set: true, alpns: alpns.clone(), deadline_ns: 0u64 })
+        let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
+            g.connects.insert(55u64, P2ptPendingConnect { req_id: 55u64, done: false, ok: false, conn_id: 0u64, kind: .Other, code: 0u64, msg: "" })
+            true
+        })
+        let raw_accbad = p2pt_cc_encode(P2ptCarrierCtrl.AcceptConn { conn_seq: 2u32, alpn: "baku/unoffered/9".clone() })
+        p2pt_handle_carrier_ctrl(mut rs, ci2, raw_accbad.view_of(), 40u64)
+        assert rs.carriers[ci2].pending_connects.len() == 0u64
+        let conn_fail = std.sync.Shared.with_mutex(rs.state, { g =>
+            match g.connects.get_cloned(55u64) {
+                .Some(p) => { let d = p.done; let ok = p.ok; let k = p.kind; let m = p.msg.clone(); (d, ok, k, m) },
+                .None => (false, false, TransportErrKind.Other, ""),
+            }
+        })
+        assert conn_fail.0 && !conn_fail.1 && conn_fail.2 == TransportErrKind.Alpn && conn_fail.3 == "peer selected unoffered alpn"
+        let acc_msg = p2pt_test_take_ctrl(mut rs, ci2)
+        let accbad_ok = match acc_msg {
+            .Some(.AppClose { conn_seq, code, reason }) => conn_seq == 2u32 && code == 0u32 && reason == "unoffered alpn",
+            _ => false,
+        }
+        assert accbad_ok && rs.logical.len() == 1u64
+
+        let conn2_id = rs.logical[0].conn_id
+        let conn4_id = p2pt_create_logical(mut rs, ci, 4u32, ALPN_RENDER_V1.clone(), 0u64, true)
+        let carrier_id = rs.carriers[ci].carrier_id
+        let stream_id = rs.next_stream_id
+        rs.next_stream_id = stream_id + 1u64
+        let view = p2pt_new_stream_view(stream_id, conn2_id, carrier_id, 0u16, 7u32, false, false, true, true, 0i32)
+        p2pt_insert_owned_stream(rs.state, conn2_id, stream_id, move view)
+        let li2_opt = p2pt_rt_index(rs, conn2_id)
+        let .Some(li2) = li2_opt else { assert false; return }
+        rs.logical[li2].stream_ids.push(stream_id)
+        rs.logical[li2].sid_to_stream.insert(0u16, stream_id)
+        rs.carriers[ci].stream_ids.push(stream_id)
+        rs.carriers[ci].sid_to_stream.insert(0u16, stream_id)
+        let streams_before = std.sync.Shared.with_mutex(rs.state, { g => g.streams.len() })
+        let raw_cross = p2pt_cc_encode(P2ptCarrierCtrl.ResetSend { conn_seq: 4u32, sid: 0u16, open_seq: 7u32, is_uni: false, code: 0x55u32 })
+        p2pt_handle_carrier_ctrl(mut rs, ci, raw_cross.view_of(), 45u64)
+        let snap_after = p2pt_stream_snap(rs, stream_id)
+        assert snap_after.found && !snap_after.remote_reset
+        let mapped0 = rs.carriers[ci].sid_to_stream.get_cloned(0u16)
+        let mapped0_ok = match mapped0 {
+            .Some(v) => v == stream_id,
+            .None => false,
+        }
+        assert mapped0_ok
+        assert std.sync.Shared.with_mutex(rs.state, { g => g.streams.len() }) == streams_before
+
+        let mut_count = 0u64
+        while mut_count < 100u64 {
+            let raw_rep = p2pt_cc_encode(P2ptCarrierCtrl.ResetSend { conn_seq: 2u32, sid: 2u16, open_seq: (mut_count + 1u64).to_u32(), is_uni: false, code: 7u32 })
+            p2pt_handle_carrier_ctrl(mut rs, ci, raw_rep.view_of(), 50u64)
+            mut_count += 1u64
+        }
+        assert rs.carriers[ci].pending_resets.len() == 1u64
+        let raw_wrongpar = p2pt_cc_encode(P2ptCarrierCtrl.ResetSend { conn_seq: 2u32, sid: 1u16, open_seq: 1u32, is_uni: false, code: 7u32 })
+        p2pt_handle_carrier_ctrl(mut rs, ci, raw_wrongpar.view_of(), 55u64)
+        assert rs.carriers[ci].pending_resets.len() == 1u64
+
+        let hdr = p2pt_dhdr_encode(P2PT_CARRIER_TAG_BIDI, 2u32, 1u32)
+        p2pt_on_first_data_frame(mut rs, ci, 2u16, hdr[0u64..9u64], 60u64)
+        assert rs.carriers[ci].pending_resets.len() == 0u64
+        let mapped2 = rs.carriers[ci].sid_to_stream.get_cloned(2u16)
+        let sid2_stream = match mapped2 {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        let snap2 = p2pt_stream_snap(rs, sid2_stream)
+        assert snap2.found && snap2.remote_reset
+
+        let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
+            match g.streams.index_of_opt(sid2_stream) {
+                .Some(si) => g.streams.with_value_mut(si, { mut st =>
+                    st.handle_dropped = true
+                    st.header_done = false
+                    st.header_sent = false
+                    st.local_fin_sent = false
+                    st.tx_fin_requested = true
+                    st.tx_pending.push_back(Vec.filled<u8>(64u64, 7u8))
+                    st.tx_queued_bytes = 64u64
+                    st.pending_reset_send = true
+                    st.pending_p2p_reset = true
+                    st.pending_stop_recv = true
+                    st.conn_closed = true
+                    st.local_recv_stopped = true
+                    st.remote_fin = true
+                }),
+                .None => (),
+            }
+            true
+        })
+        p2pt_discard_conn_tx(rs, conn2_id)
+        let cleared = std.sync.Shared.with_mutex(rs.state, { g =>
+            let ok = false
+            match g.streams.index_of_opt(sid2_stream) {
+                .Some(si) => g.streams.with_value_mut(si, { st =>
+                    ok = st.tx_pending.len() == 0u64 && st.tx_queued_bytes == 0u64 && !st.tx_fin_requested && st.header_done && st.header_sent && st.local_fin_sent && !st.pending_reset_send && !st.pending_p2p_reset && !st.pending_p2p_close_send && !st.pending_stop_recv && !st.pending_reset_silent
+                }),
+                .None => (),
+            }
+            ok
+        })
+        assert cleared
+        p2pt_gc_streams(mut rs, 60u64)
+        let gone = std.sync.Shared.with_mutex(rs.state, { g => g.streams.index_of_opt(sid2_stream) is .None })
+        assert gone
+        let cid_gone = match rs.carriers[ci].sid_to_stream.get_cloned(2u16) {
+            .None => true,
+            .Some(_) => false,
+        }
+        assert cid_gone
+        let lidx_opt = p2pt_rt_index(rs, conn2_id)
+        let .Some(lidx) = lidx_opt else { assert false; return }
+        let still_present = false
+        for idv in rs.logical[lidx].stream_ids {
+            if idv == sid2_stream { still_present = true }
+        }
+        assert !still_present
+
+        let dial_c: [u8; 16] = [0x5Au8; 16]
+        let chal_nonce: [u8; 32] = [0x44u8; 32]
+        p2pt_carrier_push_challenge(mut rs, ci, dial_c, chal_nonce, 100u64)
+        let reused_chal = p2pt_carrier_reuse_challenge(rs, ci, dial_c, 101u64)
+        let reused_ok = match reused_chal {
+            .Some(n) => p2pt_arr32_eq(n, chal_nonce),
+            .None => false,
+        }
+        assert reused_ok
+        assert p2pt_carrier_consume_challenge(mut rs, ci, dial_c, chal_nonce, 102u64)
+        assert !p2pt_carrier_consume_challenge(mut rs, ci, dial_c, chal_nonce, 103u64)
+        let wrong_nonce: [u8; 32] = [0x45u8; 32]
+        p2pt_carrier_push_challenge(mut rs, ci, dial_c, wrong_nonce, 200u64)
+        let wrong_dial: [u8; 16] = [0x5Bu8; 16]
+        assert !p2pt_carrier_consume_challenge(mut rs, ci, wrong_dial, wrong_nonce, 201u64)
+        assert p2pt_carrier_consume_challenge(mut rs, ci, dial_c, wrong_nonce, 202u64)
+        let exp_nonce: [u8; 32] = [0x46u8; 32]
+        p2pt_carrier_push_challenge(mut rs, ci, dial_c, exp_nonce, 1u64)
+        assert !p2pt_carrier_consume_challenge(mut rs, ci, dial_c, exp_nonce, 1u64 + P2PT_DEDUP_TTL_NS + 1u64)
+        let cap_i: u64 = 0u64
+        while cap_i < P2PT_CHALLENGE_CAP + 2u64 {
+            let cn: [u8; 32] = [0x50u8 + cap_i.to_u8(); 32]
+            let cd: [u8; 16] = [0x60u8 + cap_i.to_u8(); 16]
+            p2pt_carrier_push_challenge(mut rs, ci, cd, cn, 300u64)
+            cap_i += 1u64
+        }
+        assert rs.carriers[ci].challenges.len() <= P2PT_CHALLENGE_CAP
+
+        rs.carriers[ci].state = 3u8
+        rs.carriers[ci].sig_mode = 1u8
+        rs.carriers[ci].answered = true
+        rs.carriers[ci].mdns_querying = true
+        rs.carriers[ci].mdns_next_query_ns = 1u64
+        rs.carriers[ci].dial_next_rtx_ns = 1u64
+        assert !p2pt_carrier_wants_mdns_query(rs.carriers[ci])
+        assert !p2pt_carrier_wants_direct_rtx(rs.carriers[ci])
+        let wait_ns = p2pt_next_wait_ns(rs, 1000000000u64)
+        assert wait_ns > 1000000u64
+        p2pt_carrier_clear_timers(mut rs, ci)
+        assert !rs.carriers[ci].mdns_querying && rs.carriers[ci].mdns_next_query_ns == 0u64 && rs.carriers[ci].dial_next_rtx_ns == 0u64
+
+        let _ = conn4_id
+        p2pt_reactor_state_drop(move rs)
+    }
+}
+
+test "p2p_transport: old carrier stream handle drop does not disturb replacement connection" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, FarmTransport.P2p } {
+        let alpns = p2pt_test_alpn_list_one(ALPN_RENDER_V1.clone())
+        let seed_a = p2pt_test_seed(0x71u8)
+        let seed_b = p2pt_test_seed(0x72u8)
+        let cfg_a = p2pt_test_cfg(false, false, true, false, "", 0u16, alpns.clone(), .Some(Hash32 { raw: seed_a }))
+        let cfg_b = p2pt_test_cfg(false, false, true, false, "", 0u16, alpns.clone(), .Some(Hash32 { raw: seed_b }))
+        let ep_a = FarmTransport.bind(cfg_a.clone())?
+        let ep_b1 = FarmTransport.bind(cfg_b.clone())?
+        let ticket_b1 = FarmTransport.addr_bytes(ep_b1, 0u32)?
+        let pair1 = p2pt_test_connect_pair(ep_a, ep_b1, ticket_b1.view_of(), alpns.clone(), 5000i64)
+        let .Some((ca1, cb1)) = pair1 else { assert false; return }
+        let c_old = FarmTransport.open_stream(ca1, 0u32, 50i32, 5000i64)?
+        let ar_old = FarmTransport.accept_stream(cb1, 0u32, 5000i64)?
+        let s_old = ar_old.0
+        let hello: [u8; 5] = b"hello"
+        let _ = tp_write_all(c_old, hello, 5000i64)?
+        let hbuf = Vec.filled<u8>(5u64, 0u8)
+        assert tp_read_exact(s_old, mut hbuf, 5000i64)? == 5u64
+
+        FarmTransport.shutdown(ep_b1)?
+        let closed_old = p2pt_test_wait_conn_closed(ca1, 5000u64)
+        assert closed_old is .Some(_)
+        let ep_b2 = FarmTransport.bind(cfg_b.clone())?
+        let ticket_b2 = FarmTransport.addr_bytes(ep_b2, 0u32)?
+        let pair2 = p2pt_test_connect_pair(ep_a, ep_b2, ticket_b2.view_of(), alpns.clone(), 5000i64)
+        let .Some((ca2, cb2)) = pair2 else { assert false; return }
+        let inf_new = FarmTransport.conn_info(ca2)?
+        assert !inf_new.closed
+
+        tp_drop_stream(c_old)?
+        fos_sleep_ms(120u64)
+        assert p2pt_test_exchange_roundtrip(cb2, ca2, 0x61u8, 48u64, 5000i64)
+
+        tp_close_conn(ca2, 0u32, b"")?
+        tp_drop_conn(cb2)?
+        tp_drop_conn(cb1)?
+        let _ = s_old
+        FarmTransport.shutdown(ep_b2)?
+        FarmTransport.shutdown(ep_a)?
+    }
+}
+
+test "p2p_transport: close and drop conn drain queued writes; abortive close completes cleanly" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, FarmTransport.P2p } {
+        let alpns = p2pt_test_alpn_list_one(ALPN_RENDER_V1.clone())
+
+        let ep_c = FarmTransport.bind(p2pt_test_loopback_cfg(alpns.clone()))?
+        let ep_s = FarmTransport.bind(p2pt_test_loopback_cfg(alpns.clone()))?
+        let ticket = FarmTransport.addr_bytes(ep_s, 0u32)?
+        let pair = p2pt_test_connect_pair(ep_c, ep_s, ticket.view_of(), alpns.clone(), 5000i64)
+        let .Some((cc, cs)) = pair else { assert false; return }
+        let sc = FarmTransport.open_stream(cc, 0u32, 50i32, 5000i64)?
+        let ar = FarmTransport.accept_stream(cs, 0u32, 5000i64)?
+        let ss = ar.0
+        let payload = p2pt_test_pattern_chunk(0u64, 65536u64, 0x51u8)
+        assert tp_write_all(sc, payload.view_of(), 5000i64)? == 65536u64
+        tp_finish_send(sc)?
+        tp_close_conn_keep(cc, 0u32, b"")?
+        let got = tp_read_to_end(ss, 70000u64, 5000i64)?
+        assert got.len() == 65536u64
+        assert bytes_eq(got.view_of(), payload.view_of())
+        let sclosed = p2pt_test_wait_conn_closed(cs, 5000u64)
+        let .Some(si) = sclosed else { assert false; return }
+        assert si.close_kind == .ApplicationClosed && si.close_code == 0u64
+        tp_drop_stream(sc)?
+        tp_drop_stream(ss)?
+        tp_close_conn(cc, 0u32, b"")?
+        FarmTransport.shutdown(ep_s)?
+        FarmTransport.shutdown(ep_c)?
+
+        let ep_c2 = FarmTransport.bind(p2pt_test_loopback_cfg(alpns.clone()))?
+        let ep_s2 = FarmTransport.bind(p2pt_test_loopback_cfg(alpns.clone()))?
+        let ticket2 = FarmTransport.addr_bytes(ep_s2, 0u32)?
+        let pair2 = p2pt_test_connect_pair(ep_c2, ep_s2, ticket2.view_of(), alpns.clone(), 5000i64)
+        let .Some((cc2, cs2)) = pair2 else { assert false; return }
+        let sc2 = FarmTransport.open_stream(cc2, 0u32, 50i32, 5000i64)?
+        let ar2 = FarmTransport.accept_stream(cs2, 0u32, 5000i64)?
+        let ss2 = ar2.0
+        let payload2 = p2pt_test_pattern_chunk(3u64, 40000u64, 0x52u8)
+        assert tp_write_all(sc2, payload2.view_of(), 5000i64)? == 40000u64
+        tp_finish_send(sc2)?
+        tp_drop_conn(cc2)?
+        let got2 = tp_read_to_end(ss2, 50000u64, 5000i64)?
+        assert got2.len() == 40000u64
+        assert bytes_eq(got2.view_of(), payload2.view_of())
+        let sclosed2 = p2pt_test_wait_conn_closed(cs2, 5000u64)
+        assert sclosed2 is .Some(_)
+        let _ = sc2
+        tp_drop_stream(ss2)?
+        let _ = cs2
+        FarmTransport.shutdown(ep_s2)?
+        FarmTransport.shutdown(ep_c2)?
+
+        let ep_c3 = FarmTransport.bind(p2pt_test_loopback_cfg(alpns.clone()))?
+        let ep_s3 = FarmTransport.bind(p2pt_test_loopback_cfg(alpns.clone()))?
+        let ticket3 = FarmTransport.addr_bytes(ep_s3, 0u32)?
+        let pair3 = p2pt_test_connect_pair(ep_c3, ep_s3, ticket3.view_of(), alpns.clone(), 5000i64)
+        let .Some((cc3, cs3)) = pair3 else { assert false; return }
+        let sc3 = FarmTransport.open_stream(cc3, 0u32, 50i32, 5000i64)?
+        let ar3 = FarmTransport.accept_stream(cs3, 0u32, 5000i64)?
+        let ss3 = ar3.0
+        let payload3 = p2pt_test_pattern_chunk(0u64, 131072u64, 0x53u8)
+        let _ = tp_write_all(sc3, payload3.view_of(), 5000i64)?
+        tp_finish_send(sc3)?
+        FarmTransport.close(cc3, 3u32, 2u32, b"revoked")?
+        let sclosed3 = p2pt_test_wait_conn_closed(cs3, 5000u64)
+        let .Some(si3) = sclosed3 else { assert false; return }
+        assert si3.close_kind == .ApplicationClosed && si3.close_code == 2u64
+        let _ = sc3
+        let _ = ss3
+        let _ = cs3
+        FarmTransport.shutdown(ep_s3)?
+        FarmTransport.shutdown(ep_c3)?
+    }
+}
+
+test "p2p_transport: relay negotiated relay payload limit slices queued frames" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, FarmTransport.P2p } {
+        let stop = stop_new()
+        let port_shared = std.sync.Shared.new_atomic<u64>(0u64)
+        let bp_queue = std.sync.Shared.new_mutex(std.VecDeque.new())
+        let stop_th = stop_share(stop)
+        let port_th = std.sync.Shared.share(port_shared)
+        let bp_th = std.sync.Shared.share(bp_queue)
+        let ctl = P2ptTestRelayCtl { port: move port_th, stop: move stop_th, bp: move bp_th, max_relay_data_bytes: 16384u64 }
+        let spawn_res = std.sys.Thread.spawn(move ctl, std.sys.Thread.Options {}, p2pt_test_relay_ws_server)
+        let srv_thread = match move spawn_res {
+            .Ok(t) => t,
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let P2ptTestRelayCtl { port: pa, stop: sa, bp: bpa, .. } = move arg
+                std.sync.Shared.release_atomic(move pa)
+                stop_release(move sa)
+                p2pt_test_relay_bp_release(move bpa)
+                std.sync.Shared.release_atomic(move port_shared)
+                p2pt_test_relay_bp_release(move bp_queue)
+                stop_release(move stop)
+                assert false
+                return
+            },
+        }
+        defer {
+            stop_set(stop)
+            std.sys.Thread.join(move srv_thread)
+            std.sync.Shared.release_atomic(move port_shared)
+            p2pt_test_relay_bp_release(move bp_queue)
+            stop_release(move stop)
+        }
+        let relay_port: u16 = 0u16
+        let tries: u64 = 0u64
+        while relay_port == 0u16 && tries < 2000u64 {
+            let raw = port_shared.with { a => a.load(std.sync.Ordering.Acquire) }
+            if raw != 0u64 {
+                relay_port = raw.to_u16()
+            } else {
+                fos_sleep_ms(2u64)
+                tries += 1u64
+            }
+        }
+        assert relay_port != 0u16
+        let relay_url = "http://127.0.0.1:${relay_port}"
+        let alpns = p2pt_test_alpn_list_one(ALPN_RENDER_V1.clone())
+        let seed_a = p2pt_test_seed(0x81u8)
+        let seed_b = p2pt_test_seed(0x82u8)
+        let ep_a = FarmTransport.bind(p2pt_test_cfg(true, false, false, true, relay_url.clone(), 0u16, alpns.clone(), .Some(Hash32 { raw: seed_a })))?
+        let ep_b = FarmTransport.bind(p2pt_test_cfg(true, false, false, true, relay_url.clone(), 0u16, alpns.clone(), .Some(Hash32 { raw: seed_b })))?
+        let ticket_a = FarmTransport.addr_bytes(ep_a, 0u32)?
+        let pair = p2pt_test_connect_pair(ep_b, ep_a, ticket_a.view_of(), alpns.clone(), 10000i64)
+        let .Some((cb, ca)) = pair else { assert false; return }
+        let inf = FarmTransport.conn_info(ca)?
+        assert inf.path == .Relay
+        assert inf.relay_max_data_bytes == 16384u64
+
+        let total: u64 = 196608u64
+        let hash = p2pt_test_pattern_hash(total, 0x91u8)
+        let warg = P2ptTestWriterArg { conn: cb, mode: 1u32, priority: 10i32, total: total, seed: 0x91u8, timeout_ms: 20000i64 }
+        let rarg = P2ptTestReaderArg { conn: ca, mode: 1u32, total: total, expected: hash, timeout_ms: 20000i64 }
+        let wt_res = std.sys.Thread.spawn(move warg, std.sys.Thread.Options {}, p2pt_test_writer_job)
+        let rt_res = std.sys.Thread.spawn(move rarg, std.sys.Thread.Options {}, p2pt_test_reader_job)
+        let .Ok(wt) = wt_res else { assert false; return }
+        let .Ok(rt) = rt_res else { assert false; return }
+        assert std.sys.Thread.join(move wt) == 1u64
+        assert std.sys.Thread.join(move rt) == 1u64
+
+        tp_close_conn(cb, 0u32, b"")?
+        let closed_a = p2pt_test_wait_conn_closed(ca, 5000u64)
+        assert closed_a is .Some(_)
+        FarmTransport.shutdown(ep_b)?
+        FarmTransport.shutdown(ep_a)?
     }
 }

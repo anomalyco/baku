@@ -29,6 +29,7 @@ priv const P2PT_RESTART_DEADLINE_NS: u64 = 10000000000u64
 priv const P2PT_RESTART_RTX_NS: u64 = 250000000u64
 priv const P2PT_ACCEPT_Q_CAP: u64 = 256u64
 priv const P2PT_DONE_SEQ_CAP: u64 = 4096u64
+priv const P2PT_CHALLENGE_CAP: u64 = 4u64
 priv const P2PT_MAX_WAIT_NS: u64 = 5000000000u64
 priv const P2PT_WAIT_CHUNK_NS: u64 = 60000000000u64
 priv const P2PT_RX_HIGH_WATER: u64 = 4194304u64
@@ -36,6 +37,7 @@ priv const P2PT_STATS_INTERVAL_NS: u64 = 50000000u64
 
 priv struct P2ptConnView {
     conn_id: u64
+    carrier_id: u64
     remote_pub: [u8; 32]
     alpn: str
     path: PathKind
@@ -83,6 +85,7 @@ priv struct P2ptConnView {
 priv struct P2ptStreamView {
     stream_id: u64
     conn_id: u64
+    carrier_id: u64
     sid: u16
     open_seq: u32
     is_uni: bool
@@ -120,6 +123,21 @@ priv struct P2ptStreamView {
     pending_stop_recv: bool
     pending_stop_recv_code: u32
     pending_reset_silent: bool
+}
+
+priv struct P2ptChallenge {
+    dial_id: [u8; 16]
+    nonce: [u8; 32]
+    expires_ns: u64
+}
+
+priv struct P2ptPendingReset {
+    conn_id: u64
+    sid: u16
+    open_seq: u32
+    is_uni: bool
+    code: u32
+    expires_ns: u64
 }
 
 priv struct P2ptPendingConnect {
@@ -245,6 +263,7 @@ priv struct P2ptPendingLogical {
 }
 
 priv struct P2ptCarrier {
+    carrier_id: u64
     peer_pub: [u8; 32]
     state: u8
     conn: Option<p2p_endpoint.Conn>
@@ -256,6 +275,9 @@ priv struct P2ptCarrier {
     answer_sdp: str
     answered: bool
     offer_targets: Vec<P2ptOfferTarget>
+    offer_cookie: Option<[u8; 32]>
+    challenges: Vec<P2ptChallenge>
+    pending_resets: Vec<P2ptPendingReset>
     has_relay: bool
     relay_ready_set: bool
     ctrl_sid: Option<u16>
@@ -309,6 +331,7 @@ priv struct P2ptCarrier {
 
 priv struct P2ptConnRt {
     conn_id: u64
+    carrier_id: u64
     peer_pub: [u8; 32]
     conn_seq: u32
     alpn: str
@@ -324,6 +347,8 @@ priv struct P2ptConnRt {
     close_req_active: bool
     close_req_code: u32
     close_req_reason: str
+    close_req_flush_once: bool
+    drop_requested: bool
     app_close_sent: bool
     remote_closed: bool
     close_drain_deadline_ns: u64

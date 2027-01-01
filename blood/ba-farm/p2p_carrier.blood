@@ -141,14 +141,16 @@ priv fn p2pt_cc_decode(raw: [u8]) -> Option<P2ptCarrierCtrl> {
     if tag == P2PT_CC_REJECT_CONN {
         if raw.len() != 6u64 { return .None }
         let conn_seq = std.bytes.load_u32_le(raw, 1u64)
-        return .Some(P2ptCarrierCtrl.RejectConn { conn_seq: conn_seq, code: raw[5u64] })
+        let code = raw[5u64]
+        if code < P2PT_REJ_ALPN || code > P2PT_REJ_INVALID { return .None }
+        return .Some(P2ptCarrierCtrl.RejectConn { conn_seq: conn_seq, code: code })
     }
     if tag == P2PT_CC_APP_CLOSE {
         if raw.len() < 11u64 { return .None }
         let conn_seq = std.bytes.load_u32_le(raw, 1u64)
         let code = std.bytes.load_u32_le(raw, 5u64)
         let rlen: u64 = std.bytes.load_u16_le(raw, 9u64).to_u64()
-        if raw.len() != 11u64 + rlen { return .None }
+        if rlen > 16384u64 || raw.len() != 11u64 + rlen { return .None }
         let reason = std.text.from_utf8_lossy(raw[11u64..11u64 + rlen])
         return .Some(P2ptCarrierCtrl.AppClose { conn_seq: conn_seq, code: code, reason: reason })
     }

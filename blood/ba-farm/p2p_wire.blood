@@ -11,6 +11,7 @@ priv const P2PT_SIG_ANSWER: u8 = 2u8
 priv const P2PT_SIG_REJECT: u8 = 3u8
 priv const P2PT_SIG_RESTART_OFFER: u8 = 4u8
 priv const P2PT_SIG_RESTART_ANSWER: u8 = 5u8
+priv const P2PT_SIG_CHALLENGE: u8 = 6u8
 priv const P2PT_REJ_ALPN: u8 = 1u8
 priv const P2PT_REJ_WRONG_PEER: u8 = 2u8
 priv const P2PT_REJ_BUSY: u8 = 3u8
@@ -418,11 +419,12 @@ priv fn p2pt_alpn_proto_tag(alpn: str) -> str {
 // ---------------- signalling packets ----------------
 
 priv enum P2ptSigBody {
-    Offer { dst_addr: p2p_core.SocketAddr, alpn: str, alts: Vec<str>, sdp: str }
+    Offer { dst_addr: p2p_core.SocketAddr, alpn: str, alts: Vec<str>, sdp: str, cookie: Option<[u8; 32]> }
     Answer { observed_src: p2p_core.SocketAddr, alpn: str, sdp: str }
     Reject { code: u8, hint_alpn: str }
     RestartOffer { sdp: str }
     RestartAnswer { sdp: str }
+    Challenge { nonce: [u8; 32] }
 }
 
 priv struct P2ptSigPkt {
@@ -472,7 +474,7 @@ priv fn p2pt_sig_encode(ed_seed: [u8; 32], src_pub: [u8; 32], dst_pub: [u8; 32],
     let kind: u8 = 0u8
     let body_bytes = std.bytes.Bytes.new()
     match body {
-        .Offer { dst_addr, alpn, alts, sdp } => {
+        .Offer { dst_addr, alpn, alts, sdp, cookie } => {
             kind = P2PT_SIG_OFFER
             if alpn.len() == 0u64 || alpn.len() > 255u64 { return .None }
             if alts.len() > 31u64 { return .None }
@@ -486,6 +488,13 @@ priv fn p2pt_sig_encode(ed_seed: [u8; 32], src_pub: [u8; 32], dst_pub: [u8; 32],
                 i += 1u64
             }
             if !p2pt_sig_push_str16(mut body_bytes, sdp) { return .None }
+            match cookie {
+                .Some(c) => {
+                    body_bytes.push_byte(1u8)
+                    body_bytes.push_bytes(c)
+                },
+                .None => { body_bytes.push_byte(0u8) },
+            }
         }
         .Answer { observed_src, alpn, sdp } => {
             kind = P2PT_SIG_ANSWER
@@ -507,6 +516,10 @@ priv fn p2pt_sig_encode(ed_seed: [u8; 32], src_pub: [u8; 32], dst_pub: [u8; 32],
         .RestartAnswer { sdp } => {
             kind = P2PT_SIG_RESTART_ANSWER
             if !p2pt_sig_push_str16(mut body_bytes, sdp) { return .None }
+        }
+        .Challenge { nonce } => {
+            kind = P2PT_SIG_CHALLENGE
+            body_bytes.push_bytes(nonce)
         }
     }
     if body_bytes.len() > P2PT_SIG_MAX_BODY { return .None }
@@ -614,8 +627,24 @@ priv fn p2pt_sig_parse_body(kind: u8, body: [u8]) -> Option<P2ptSigBody> {
         }
         let r4 = p2pt_rd_str16(body, p)
         let (sdp, p4) = match r4 { .Some(v) => v, .None => return .None }
-        if p4 != body.len() { return .None }
-        return .Some(P2ptSigBody.Offer { dst_addr: sa, alpn: alpn, alts: alts, sdp: sdp })
+        let r5 = p2pt_rd_u8(body, p4)
+        let (has_cookie, p5) = match r5 { .Some(v) => v, .None => return .None }
+        if has_cookie != 0u8 && has_cookie != 1u8 { return .None }
+        let cookie: Option<[u8; 32]> = .None
+        let pend = p5
+        if has_cookie == 1u8 {
+            if p5 + 32u64 > body.len() { return .None }
+            let c: [u8; 32] = [0u8; 32]
+            let ci: u64 = 0u64
+            while ci < 32u64 {
+                c[ci] = body[p5 + ci]
+                ci += 1u64
+            }
+            cookie = .Some(c)
+            pend = p5 + 32u64
+        }
+        if pend != body.len() { return .None }
+        return .Some(P2ptSigBody.Offer { dst_addr: sa, alpn: alpn, alts: alts, sdp: sdp, cookie: cookie })
     }
     if kind == P2PT_SIG_ANSWER {
         let r1 = p2pt_rd_sockaddr(body, 0u64)
@@ -648,6 +677,16 @@ priv fn p2pt_sig_parse_body(kind: u8, body: [u8]) -> Option<P2ptSigBody> {
         let (sdp, p1) = match r1 { .Some(v) => v, .None => return .None }
         if p1 != body.len() { return .None }
         return .Some(P2ptSigBody.RestartAnswer { sdp: sdp })
+    }
+    if kind == P2PT_SIG_CHALLENGE {
+        if body.len() != 32u64 { return .None }
+        let nonce: [u8; 32] = [0u8; 32]
+        let i: u64 = 0u64
+        while i < 32u64 {
+            nonce[i] = body[i]
+            i += 1u64
+        }
+        return .Some(P2ptSigBody.Challenge { nonce: nonce })
     }
     .None
 }
