@@ -1,0 +1,1347 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood hard media oracles ported from crates/ba-bench/src/eval/oracle.rs
+// (lines 1-1172): PNG/EXR/GLB/Blend/MP4/WAV inspection, ba-ext v2 manifest
+// validation, and recursive file collection.
+
+@derive(Copy)
+pub struct PngStats {
+    pub width: u32
+    pub height: u32
+    pub mean_luma: f64
+    pub luma_stddev: f64
+    pub color_stddev: f64
+    pub non_black_frac: f64
+    pub active_mean_rgb: [f64; 3]
+}
+
+@derive(Copy)
+pub struct WavInfo {
+    pub channels: u16
+    pub sample_rate: u32
+    pub bits_per_sample: u16
+    pub frames: u64
+    pub duration_secs: f64
+    pub peak: f64
+    pub rms: f64
+}
+
+pub struct ExrFrame {
+    pub width: u64
+    pub height: u64
+    pub is_single_part: bool
+    pub is_zip16: bool
+    pub is_scanline: bool
+    pub all_finite: bool
+    pub alpha_in_unit: bool
+    pub max_rgb: f32
+    pub mean_luma: f64
+    pub channels: Map<str, Vec<f32>>
+}
+
+pub struct Mp4Info {
+    pub brand: str
+    pub total_bytes: u64
+    pub has_moov: bool
+    pub has_mdat: bool
+    pub mdat_payload: u64
+    pub duration_secs: Option<f64>
+    pub video_tracks: u64
+    pub audio_tracks: u64
+    pub video_samples: u64
+    pub audio_samples: u64
+}
+
+// -- small byte helpers ----------------------------------------------------------------------
+
+priv fn om_checked_add(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+priv fn om_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn om_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn om_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1u64].to_u32() << 16u32)
+        | (b[at + 2u64].to_u32() << 8u32)
+        | b[at + 3u64].to_u32()
+}
+
+priv fn om_u64_be(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v = (v << 8u64) | b[at + i].to_u64()
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn om_match_at(b: [u8], at: u64, lit: [u8]) -> bool {
+    if at > b.len() || lit.len() > b.len() - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if b[at + i] != lit[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn om_bytes4_debug(b: [u8], at: u64) -> str {
+    "[${b[at]}, ${b[at + 1u64]}, ${b[at + 2u64]}, ${b[at + 3u64]}]"
+}
+
+priv fn om_opt_str_debug(v: Option<str>) -> str {
+    match v {
+        .Some(s) => str_debug(s),
+        .None => "None"
+    }
+}
+
+priv fn om_str_in(xs: [str], want: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == want {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// -- PNG oracles -----------------------------------------------------------------------------
+
+priv fn om_open_png_rgba(path: str) -> image.Image needs { std.sys.Fs } fails { BenchError } {
+    let data = try { fs_read(path)? } catch {
+        e => fail berr("decode PNG ${path}: ${e.message}")
+    }
+    let img = try { img_decode_any(data.view_of())? } catch {
+        e => fail berr("decode PNG ${path}: ${e.message}")
+    }
+    img
+}
+
+pub fn inspect_png(path: str) -> PngStats needs { std.sys.Fs } fails { BenchError } {
+    if !fs_is_file(path) {
+        fail berr("missing PNG at ${path}")
+    }
+    let img = om_open_png_rgba(path)?
+    let width = img.w
+    let height = img.h
+    let n = width.to_u64() * height.to_u64()
+    if n == 0u64 {
+        fail berr("empty PNG ${path}")
+    }
+    let pixels = img.pixels
+    let sum_luma: f64 = 0.0f64
+    let sum_luma_sq: f64 = 0.0f64
+    let sum_rg: f64 = 0.0f64
+    let sum_rg_sq: f64 = 0.0f64
+    let sum_rb: f64 = 0.0f64
+    let sum_rb_sq: f64 = 0.0f64
+    let non_black: u64 = 0u64
+    let act_r: f64 = 0.0f64
+    let act_g: f64 = 0.0f64
+    let act_b: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 4u64
+        let r = pixels[base].to_f64() / 255.0f64
+        let g = pixels[base + 1u64].to_f64() / 255.0f64
+        let b = pixels[base + 2u64].to_f64() / 255.0f64
+        let luma = 0.2126f64 * r + 0.7152f64 * g + 0.0722f64 * b
+        sum_luma = sum_luma + luma
+        sum_luma_sq = sum_luma_sq + luma * luma
+        let rg = r - g
+        let rb = r - b
+        sum_rg = sum_rg + rg
+        sum_rg_sq = sum_rg_sq + rg * rg
+        sum_rb = sum_rb + rb
+        sum_rb_sq = sum_rb_sq + rb * rb
+        if luma > 0.02f64 {
+            non_black = non_black + 1u64
+            act_r = act_r + r
+            act_g = act_g + g
+            act_b = act_b + b
+        }
+        i = i + 1u64
+    }
+    let nf = n.to_f64()
+    let mean_luma = sum_luma / nf
+    let luma_var = (sum_luma_sq / nf - mean_luma * mean_luma).max(0.0f64)
+    let mean_rg = sum_rg / nf
+    let mean_rb = sum_rb / nf
+    let rg_var = (sum_rg_sq / nf - mean_rg * mean_rg).max(0.0f64)
+    let rb_var = (sum_rb_sq / nf - mean_rb * mean_rb).max(0.0f64)
+    let color_stddev = ((rg_var + rb_var) * 0.5f64).sqrt()
+    let active_mean_rgb: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    if non_black > 0u64 {
+        let nb = non_black.to_f64()
+        active_mean_rgb[0] = act_r / nb
+        active_mean_rgb[1] = act_g / nb
+        active_mean_rgb[2] = act_b / nb
+    }
+    PngStats {
+        width: width,
+        height: height,
+        mean_luma: mean_luma,
+        luma_stddev: luma_var.sqrt(),
+        color_stddev: color_stddev,
+        non_black_frac: non_black.to_f64() / nf,
+        active_mean_rgb: active_mean_rgb,
+    }
+}
+
+pub fn png_mae(a: str, b: str) -> f64 needs { std.sys.Fs } fails { BenchError } {
+    let ia = om_open_png_rgba(a)?
+    let ib = om_open_png_rgba(b)?
+    if ia.w != ib.w || ia.h != ib.h {
+        fail berr("PNG dimension mismatch: (${ia.w}, ${ia.h}) vs (${ib.w}, ${ib.h})")
+    }
+    let n = ia.w.to_u64() * ia.h.to_u64()
+    if n == 0u64 {
+        fail berr("empty PNG")
+    }
+    let pa = ia.pixels
+    let pb = ib.pixels
+    let sum: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 4u64
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let d = pa[base + c].to_f64() - pb[base + c].to_f64()
+            sum = sum + d.abs() / 255.0f64
+            c = c + 1u64
+        }
+        i = i + 1u64
+    }
+    sum / (n * 3u64).to_f64()
+}
+
+pub fn png_center_warm_frac(path: str) -> f64 needs { std.sys.Fs } fails { BenchError } {
+    let img = om_open_png_rgba(path)?
+    let w = img.w
+    let h = img.h
+    if w < 8u32 || h < 8u32 {
+        fail berr("PNG too small: ${w}x${h}")
+    }
+    let x0 = (w.to_f64() * 0.15f64).to_u32()
+    let x1 = (w.to_f64() * 0.85f64).to_u32()
+    let y0 = (h.to_f64() * 0.15f64).to_u32()
+    let y1 = (h.to_f64() * 0.85f64).to_u32()
+    let pixels = img.pixels
+    let total: u64 = 0u64
+    let warm: u64 = 0u64
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let base = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let r = pixels[base].to_f64() / 255.0f64
+            let g = pixels[base + 1u64].to_f64() / 255.0f64
+            let b = pixels[base + 2u64].to_f64() / 255.0f64
+            total = total + 1u64
+            if r > 0.25f64 && (r - b) > 0.15f64 && (r - g) > 0.08f64 {
+                warm = warm + 1u64
+            }
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    if total > 0u64 {
+        warm.to_f64() / total.to_f64()
+    } else {
+        0.0f64
+    }
+}
+
+pub fn check_png_non_blank(
+    name: str,
+    path: str,
+    min_dim: u32,
+    min_luma: f64,
+    min_luma_stddev: f64,
+) -> OracleCheck needs { std.sys.Fs } {
+    let s = try { inspect_png(path)? } catch {
+        e => return OracleCheck.fail(name, e.message)
+    }
+    if s.width < min_dim || s.height < min_dim {
+        return OracleCheck.fail(
+            name,
+            "${s.width}x${s.height} smaller than ${min_dim}x${min_dim}",
+        )
+    }
+    if s.mean_luma < min_luma || s.luma_stddev < min_luma_stddev || s.non_black_frac < 0.05f64 {
+        return OracleCheck.fail(
+            name,
+            "${s.width}x${s.height} mean_luma=${fmt_f64(s.mean_luma, 4u8)} (need >= ${fmt_f64(min_luma, 4u8)}), luma_std=${fmt_f64(s.luma_stddev, 4u8)} (need >= ${fmt_f64(min_luma_stddev, 4u8)}), non_black=${fmt_f64(s.non_black_frac, 3u8)}",
+        )
+    }
+    OracleCheck.pass(
+        name,
+        "${s.width}x${s.height} mean_luma=${fmt_f64(s.mean_luma, 4u8)}, luma_std=${fmt_f64(s.luma_stddev, 4u8)}, color_std=${fmt_f64(s.color_stddev, 4u8)}, non_black=${fmt_f64(s.non_black_frac, 3u8)}",
+    )
+}
+
+pub fn check_normal_map_png(name: str, path: str, min_dim: u32) -> OracleCheck needs { std.sys.Fs } {
+    let s = try { inspect_png(path)? } catch {
+        e => return OracleCheck.fail(name, e.message)
+    }
+    if s.width < min_dim || s.height < min_dim {
+        return OracleCheck.fail(
+            name,
+            "${s.width}x${s.height} smaller than ${min_dim}x${min_dim}",
+        )
+    }
+    let r = s.active_mean_rgb[0]
+    let g = s.active_mean_rgb[1]
+    let b = s.active_mean_rgb[2]
+    if s.non_black_frac < 0.05f64 || b < 0.55f64 || b < r || b < g {
+        return OracleCheck.fail(
+            name,
+            "${s.width}x${s.height} does not look like a tangent-space normal map: non_black=${fmt_f64(s.non_black_frac, 3u8)}, active_rgb=(${fmt_f64(r, 3u8)},${fmt_f64(g, 3u8)},${fmt_f64(b, 3u8)})",
+        )
+    }
+    OracleCheck.pass(
+        name,
+        "${s.width}x${s.height} tangent normal map ok: non_black=${fmt_f64(s.non_black_frac, 3u8)}, active_rgb=(${fmt_f64(r, 3u8)},${fmt_f64(g, 3u8)},${fmt_f64(b, 3u8)}), luma_std=${fmt_f64(s.luma_stddev, 4u8)}",
+    )
+}
+
+// -- Blood file / GLB / Blend oracles --------------------------------------------------------
+
+pub fn check_blood_file(name: str, path: str, required_all: [str]) -> OracleCheck needs { std.sys.Fs } {
+    let text = try { fs_read_text(path)? } catch {
+        e => return OracleCheck.fail(name, "read ${path}: ${e.message}")
+    }
+    if std.text.trim(text).len() == 0u64 {
+        return OracleCheck.fail(name, "${path} is empty")
+    }
+    if !std.text.contains(text, "pub fn run") || !std.text.contains(text, "baku") {
+        return OracleCheck.fail(name, "${path} missing `pub fn run` or `baku`")
+    }
+    let missing = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < required_all.len() {
+        let tok = required_all[i]
+        if !std.text.contains(text, tok) {
+            missing.push(tok.clone())
+        }
+        i = i + 1u64
+    }
+    if missing.len() > 0u64 {
+        return OracleCheck.fail(
+            name,
+            "${path} missing required tokens: ${str_vec_debug(missing.view_of())}",
+        )
+    }
+    OracleCheck.pass(name, "${path} valid (${text.len()} bytes)")
+}
+
+priv fn check_glb_v2(name: str, path: str) -> OracleCheck needs { std.sys.Fs } {
+    let bytes = try { fs_read(path)? } catch {
+        e => return OracleCheck.fail(name, "read ${path}: ${e.message}")
+    }
+    if bytes.len() < 20u64 {
+        return OracleCheck.fail(name, "GLB too small: ${bytes.len()} bytes")
+    }
+    if !om_match_at(bytes.view_of(), 0u64, b"glTF") {
+        return OracleCheck.fail(name, "bad GLB magic: ${om_bytes4_debug(bytes.view_of(), 0u64)}")
+    }
+    let version = om_u32_le(bytes.view_of(), 4u64)
+    if version != 2u32 {
+        return OracleCheck.fail(name, "expected GLB version 2, got ${version}")
+    }
+    let total_len = om_u32_le(bytes.view_of(), 8u64).to_u64()
+    if total_len != bytes.len() {
+        return OracleCheck.fail(
+            name,
+            "GLB header length ${total_len} != actual file length ${bytes.len()}",
+        )
+    }
+    let off: u64 = 12u64
+    let chunks: u64 = 0u64
+    while off < bytes.len() {
+        if bytes.len() - off < 8u64 {
+            return OracleCheck.fail(name, "truncated GLB chunk header at offset ${off}")
+        }
+        let chunk_len = om_u32_le(bytes.view_of(), off).to_u64()
+        let next_a = om_checked_add(off, 8u64)
+        let next_opt: Option<u64> = match next_a {
+            .Some(v) => om_checked_add(v, chunk_len),
+            .None => .None
+        }
+        let next = match next_opt {
+            .Some(v) => {
+                if v <= bytes.len() {
+                    v
+                } else {
+                    return OracleCheck.fail(
+                        name,
+                        "GLB chunk at ${off} (len ${chunk_len}) exceeds file bounds",
+                    )
+                }
+            },
+            .None => return OracleCheck.fail(
+                name,
+                "GLB chunk at ${off} (len ${chunk_len}) exceeds file bounds",
+            )
+        }
+        if chunks == 0u64 && chunk_len == 0u64 {
+            return OracleCheck.fail(name, "GLB first chunk is empty")
+        }
+        chunks = chunks + 1u64
+        off = next
+    }
+    if bytes.len() < 64u64 {
+        return OracleCheck.fail(name, "GLB unexpectedly tiny: ${bytes.len()} bytes")
+    }
+    OracleCheck.pass(name, "glTF v2, ${bytes.len()} bytes, ${chunks} chunk(s)")
+}
+
+pub fn check_glb_v2_deep(
+    name: str,
+    path: str,
+    require_uv: bool,
+    require_material: bool,
+) -> OracleCheck needs { std.sys.Fs } {
+    let bytes = try { fs_read(path)? } catch {
+        e => return OracleCheck.fail(name, "read ${path}: ${e.message}")
+    }
+    if bytes.len() < 20u64 || !om_match_at(bytes.view_of(), 0u64, b"glTF") {
+        return OracleCheck.fail(name, "invalid GLB header (${bytes.len()} bytes)")
+    }
+    let version = om_u32_le(bytes.view_of(), 4u64)
+    if version != 2u32 {
+        return OracleCheck.fail(name, "expected GLB version 2, got ${version}")
+    }
+    let total_len = om_u32_le(bytes.view_of(), 8u64).to_u64()
+    if total_len != bytes.len() {
+        return OracleCheck.fail(
+            name,
+            "GLB header length ${total_len} != file length ${bytes.len()}",
+        )
+    }
+    let off: u64 = 12u64
+    let json_range: Option<(u64, u64)> = .None
+    let bin_len: u64 = 0u64
+    let chunk_idx: u64 = 0u64
+    while off < bytes.len() {
+        if bytes.len() - off < 8u64 {
+            return OracleCheck.fail(name, "truncated GLB chunk header at ${off}")
+        }
+        let clen = om_u32_le(bytes.view_of(), off).to_u64()
+        let ctype_off = off + 4u64
+        if clen % 4u64 != 0u64 {
+            return OracleCheck.fail(
+                name,
+                "GLB chunk ${chunk_idx} length ${clen} is not 4-byte aligned",
+            )
+        }
+        let end_a = om_checked_add(off, 8u64)
+        let end_opt: Option<u64> = match end_a {
+            .Some(v) => om_checked_add(v, clen),
+            .None => .None
+        }
+        let end = match end_opt {
+            .Some(v) => v,
+            .None => return OracleCheck.fail(name, "GLB chunk length overflow")
+        }
+        if end > bytes.len() {
+            return OracleCheck.fail(name, "GLB chunk ${chunk_idx} exceeds file bounds")
+        }
+        if chunk_idx == 0u64 {
+            if !om_match_at(bytes.view_of(), ctype_off, b"JSON") || clen == 0u64 {
+                return OracleCheck.fail(
+                    name,
+                    "GLB chunk 0 must be non-empty JSON, got ${om_bytes4_debug(bytes.view_of(), ctype_off)}",
+                )
+            }
+            json_range = .Some((off + 8u64, end))
+        } else if chunk_idx == 1u64 && om_match_at(bytes.view_of(), ctype_off, b"BIN") && bytes[ctype_off + 3u64] == 0u8 {
+            bin_len = clen
+        }
+        chunk_idx = chunk_idx + 1u64
+        off = end
+    }
+    let jrange = match json_range {
+        .Some(r) => r,
+        .None => return OracleCheck.fail(name, "GLB missing JSON chunk")
+    }
+    let jstr = try { std.bytes.to_str(bytes[jrange.0..jrange.1])? } catch {
+        std.Malformed { .. } => return OracleCheck.fail(name, "GLB JSON chunk is not valid UTF-8")
+    }
+    let root = try { j_parse(jstr)? } catch {
+        e => return OracleCheck.fail(name, "GLB JSON chunk parse error: ${e.message}")
+    }
+    let asset_ver: Option<str> = .None
+    if j_get(root, "asset") is .Some(asset) {
+        asset_ver = j_str_at(asset, "version")
+    }
+    let asset_ok = match asset_ver {
+        .Some(v) => v == "2.0",
+        .None => false
+    }
+    if !asset_ok {
+        return OracleCheck.fail(
+            name,
+            "GLB asset.version = ${om_opt_str_debug(asset_ver)}, expected ${str_debug("2.0")}",
+        )
+    }
+    let meshes = match j_get(root, "meshes") {
+        .Some(m) => j_arr_items(m),
+        .None => Vec.new<std.json.Value>()
+    }
+    if meshes.len() == 0u64 {
+        return OracleCheck.fail(name, "GLB contains 0 meshes")
+    }
+    let prim_count: u64 = 0u64
+    let has_pos: bool = false
+    let has_uv: bool = false
+    for m in meshes {
+        if j_get(m, "primitives") is .Some(prims_val) {
+            let prims = j_arr_items(prims_val)
+            for p in prims {
+                prim_count = prim_count + 1u64
+                if j_get(p, "attributes") is .Some(attrs) {
+                    if j_get(attrs, "POSITION") is .Some(_) {
+                        has_pos = true
+                    }
+                    if j_get(attrs, "TEXCOORD_0") is .Some(_) {
+                        has_uv = true
+                    }
+                }
+            }
+        }
+    }
+    if prim_count == 0u64 || !has_pos {
+        return OracleCheck.fail(
+            name,
+            "GLB meshes missing POSITION primitive (prims=${prim_count})",
+        )
+    }
+    let buffers = match j_get(root, "buffers") {
+        .Some(b) => j_arr_items(b),
+        .None => Vec.new<std.json.Value>()
+    }
+    if buffers.len() > 0u64 {
+        let b0 = buffers[0]
+        if j_get(b0, "uri") is .None {
+            if j_u64_at(b0, "byteLength") is .Some(blen) {
+                if blen > bin_len {
+                    return OracleCheck.fail(
+                        name,
+                        "GLB buffer[0].byteLength (${blen}) > BIN chunk (${bin_len})",
+                    )
+                }
+            }
+        }
+    }
+    let mat_count = match j_get(root, "materials") {
+        .Some(m) => j_arr_items(m).len(),
+        .None => 0u64
+    }
+    let tex_count = match j_get(root, "textures") {
+        .Some(t) => j_arr_items(t).len(),
+        .None => 0u64
+    }
+    if require_uv && !has_uv {
+        return OracleCheck.fail(name, "GLB missing TEXCOORD_0 UV attribute on all primitives")
+    }
+    if require_material && mat_count == 0u64 {
+        return OracleCheck.fail(name, "GLB contains 0 materials")
+    }
+    OracleCheck.pass(
+        name,
+        "glTF 2.0 valid (${bytes.len()} bytes, bin=${bin_len}, meshes=${meshes.len()}, prims=${prim_count}, uv=${has_uv}, materials=${mat_count}, textures=${tex_count})",
+    )
+}
+
+pub fn check_blend_opens(
+    name: str,
+    path: str,
+    required_objects: [str],
+    forbidden_objects: [str],
+) -> OracleCheck needs { std.sys.Fs, BenchFfi } {
+    let header = try { fs_read(path)? } catch {
+        e => return OracleCheck.fail(name, "read ${path}: ${e.message}")
+    }
+    if header.len() < 12u64 {
+        return OracleCheck.fail(name, ".blend too small: ${header.len()} bytes")
+    }
+    let is_raw = om_match_at(header.view_of(), 0u64, b"BLENDER")
+    let is_zstd = header[0] == 0x28u8 && header[1] == 0xb5u8 && header[2] == 0x2fu8 && header[3] == 0xfdu8
+    let is_gzip = header[0] == 0x1fu8 && header[1] == 0x8bu8
+    if !is_raw && !is_zstd && !is_gzip {
+        return OracleCheck.fail(name, "unrecognized .blend header in ${path}")
+    }
+    let parse_err = ""
+    let parse_ok = true
+    try {
+        let _bf = BlendFile.parse(header.view_of())?
+    } catch {
+        e => {
+            parse_ok = false
+            parse_err = e.message
+        }
+    }
+    if !parse_ok {
+        return OracleCheck.fail(name, "BlendFile.parse ${path} failed: ${parse_err}")
+    }
+    let sc = try { native_scene_open(path)? } catch {
+        e => return OracleCheck.fail(name, "file_open ${path} failed: ${e.message}")
+    }
+    let names = try { native_scene_object_names(sc)? } catch {
+        e => {
+            native_scene_close(sc)
+            return OracleCheck.fail(name, "file_open ${path} failed: ${e.message}")
+        }
+    }
+    native_scene_close(sc)
+    let missing = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < required_objects.len() {
+        let obj = required_objects[i]
+        if !om_str_in(names.view_of(), obj) {
+            missing.push(obj.clone())
+        }
+        i = i + 1u64
+    }
+    if missing.len() > 0u64 {
+        return OracleCheck.fail(
+            name,
+            "missing required objects: ${str_vec_debug(missing.view_of())}",
+        )
+    }
+    let present_forbidden = Vec.new<str>()
+    let j: u64 = 0u64
+    while j < forbidden_objects.len() {
+        let obj = forbidden_objects[j]
+        if om_str_in(names.view_of(), obj) {
+            present_forbidden.push(obj.clone())
+        }
+        j = j + 1u64
+    }
+    if present_forbidden.len() > 0u64 {
+        return OracleCheck.fail(
+            name,
+            "forbidden (un-rolled-back) objects present: ${str_vec_debug(present_forbidden.view_of())}",
+        )
+    }
+    OracleCheck.pass(
+        name,
+        "opened cleanly (${header.len()} bytes, ${names.len()} objects; required=${str_vec_debug(required_objects)}, absent=${str_vec_debug(forbidden_objects)})",
+    )
+}
+
+// -- EXR oracles -----------------------------------------------------------------------------
+
+pub fn inspect_exr(path: str) -> ExrFrame needs { std.sys.Fs } fails { BenchError } {
+    if !fs_is_file(path) {
+        fail berr("missing EXR at ${path}")
+    }
+    let d = try { exr_decode_file(path)? } catch {
+        e => fail berr("read EXR ${path}: ${e.message}")
+    }
+    let width = d.width.to_u64()
+    let height = d.height.to_u64()
+    let n = width * height
+    if n == 0u64 {
+        fail berr("empty EXR ${path}")
+    }
+    let ri: Option<u64> = .None
+    let gi: Option<u64> = .None
+    let bi: Option<u64> = .None
+    let ai: Option<u64> = .None
+    let idx: u64 = 0u64
+    while idx < d.channels.len() {
+        let nm = d.channels[idx].0
+        if nm == "beauty.R" && ri is .None {
+            ri = .Some(idx)
+        } else if nm == "beauty.G" && gi is .None {
+            gi = .Some(idx)
+        } else if nm == "beauty.B" && bi is .None {
+            bi = .Some(idx)
+        } else if nm == "beauty.A" && ai is .None {
+            ai = .Some(idx)
+        }
+        idx = idx + 1u64
+    }
+    let all_finite: bool = true
+    let cidx: u64 = 0u64
+    while cidx < d.channels.len() {
+        let ch_len = d.channels[cidx].1.len()
+        if ch_len != n {
+            fail berr(
+                "EXR ${path} channel ${d.channels[cidx].0} length ${ch_len} != ${n}",
+            )
+        }
+        let j: u64 = 0u64
+        while j < ch_len {
+            if !d.channels[cidx].1[j].is_finite() {
+                all_finite = false
+            }
+            j = j + 1u64
+        }
+        cidx = cidx + 1u64
+    }
+    let max_rgb: f32 = std.f32.NEG_INFINITY
+    let mean_luma: f64 = 0.0f64
+    let have_beauty = false
+    if ri is .Some(r_i) {
+        if gi is .Some(g_i) {
+            if bi is .Some(b_i) {
+                have_beauty = true
+                let sum: f64 = 0.0f64
+                let i: u64 = 0u64
+                while i < n {
+                    let rv = d.channels[r_i].1[i]
+                    let gv = d.channels[g_i].1[i]
+                    let bv = d.channels[b_i].1[i]
+                    max_rgb = max_rgb.max(rv).max(gv).max(bv)
+                    sum = sum + 0.2126f64 * rv.to_f64() + 0.7152f64 * gv.to_f64() + 0.0722f64 * bv.to_f64()
+                    i = i + 1u64
+                }
+                mean_luma = sum / n.to_f64()
+            }
+        }
+    }
+    if !have_beauty {
+        max_rgb = 0.0f32
+    }
+    let alpha_in_unit = false
+    if ai is .Some(a_i) {
+        alpha_in_unit = true
+        let i: u64 = 0u64
+        while i < n {
+            let v = d.channels[a_i].1[i]
+            if !v.is_finite() || v < 0.0f32 || v > 1.0f32 {
+                alpha_in_unit = false
+            }
+            i = i + 1u64
+        }
+    }
+    let channels = Map.new<str, Vec<f32>>()
+    for ch in move d.channels {
+        let (nm, vv) = ch
+        channels.put(nm, vv)
+    }
+    ExrFrame {
+        width: width,
+        height: height,
+        is_single_part: d.is_single_part,
+        is_zip16: d.is_zip16,
+        is_scanline: d.is_scanline,
+        all_finite: all_finite,
+        alpha_in_unit: alpha_in_unit,
+        max_rgb: max_rgb,
+        mean_luma: mean_luma,
+        channels: channels,
+    }
+}
+
+pub fn validate_exr_alpha_transmittance(frame: ExrFrame) -> () fails { BenchError } {
+    let alpha = match frame.channels.lookup_str("alpha") {
+        .Some(a) => a,
+        .None => fail berr("missing `alpha` channel")
+    }
+    let trans = match frame.channels.lookup_str("transmittance") {
+        .Some(t) => t,
+        .None => fail berr("missing `transmittance` channel")
+    }
+    if alpha.len() != trans.len() {
+        fail berr("alpha/transmittance length mismatch")
+    }
+    let max_err: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < alpha.len() {
+        let a = alpha[i]
+        let t = trans[i]
+        if !a.is_finite() || !t.is_finite() || a < 0.0f32 || a > 1.0f32 || t < 0.0f32 || t > 1.0f32 {
+            fail berr("out-of-range alpha=${a}, transmittance=${t}")
+        }
+        max_err = max_err.max((a + t - 1.0f32).abs())
+        i = i + 1u64
+    }
+    if max_err > 1e-3f32 {
+        fail berr("max |alpha + transmittance - 1| = ${fmt_f64(max_err.to_f64(), 5u8)} > 0.001")
+    }
+}
+
+pub fn exr_rgb_mae(a: ExrFrame, b: ExrFrame) -> f64 fails { BenchError } {
+    if a.width != b.width || a.height != b.height {
+        fail berr(
+            "EXR dimension mismatch: ${a.width}x${a.height} vs ${b.width}x${b.height}",
+        )
+    }
+    let n = a.width * a.height
+    let sum: f64 = 0.0f64
+    for ch in ["beauty.R", "beauty.G", "beauty.B"] {
+        let ca = match a.channels.lookup_str(ch) {
+            .Some(v) => v,
+            .None => fail berr("missing channel ${ch}")
+        }
+        let cb = match b.channels.lookup_str(ch) {
+            .Some(v) => v,
+            .None => fail berr("missing channel ${ch}")
+        }
+        let i: u64 = 0u64
+        while i < n {
+            sum = sum + (ca[i].to_f64() - cb[i].to_f64()).abs()
+            i = i + 1u64
+        }
+    }
+    sum / (n * 3u64).to_f64()
+}
+
+// -- MP4 oracles -----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct OmMp4Box {
+    pub kind: u32
+    pub body_start: u64
+    pub body_end: u64
+}
+
+priv fn om_fourcc_debug(k: u32) -> str {
+    let b0 = ((k >> 24u32) & 255u32).to_u8()
+    let b1 = ((k >> 16u32) & 255u32).to_u8()
+    let b2 = ((k >> 8u32) & 255u32).to_u8()
+    let b3 = (k & 255u32).to_u8()
+    "[${b0}, ${b1}, ${b2}, ${b3}]"
+}
+
+priv fn om_mp4_boxes(buf: [u8], start: u64, end: u64) -> Vec<OmMp4Box> fails { BenchError } {
+    let out = Vec.new<OmMp4Box>()
+    let off: u64 = start
+    while off < end {
+        if end - off < 8u64 {
+            fail berr("truncated MP4 box header at offset ${off}")
+        }
+        let size32 = om_u32_be(buf, off)
+        let kind = om_u32_be(buf, off + 4u64)
+        let box_size: u64 = 0u64
+        let header_len: u64 = 8u64
+        if size32 == 0u32 {
+            box_size = end - off
+            header_len = 8u64
+        } else if size32 == 1u32 {
+            if end - off < 16u64 {
+                fail berr("truncated MP4 largesize at ${off}")
+            }
+            box_size = om_u64_be(buf, off + 8u64)
+            header_len = 16u64
+        } else {
+            box_size = size32.to_u64()
+            header_len = 8u64
+        }
+        if box_size < header_len || box_size > end - off {
+            fail berr("invalid MP4 box size ${box_size} at offset ${off} (len ${buf.len()})")
+        }
+        out.push(OmMp4Box {
+            kind: kind,
+            body_start: off + header_len,
+            body_end: off + box_size,
+        })
+        off = off + box_size
+    }
+    out
+}
+
+priv fn om_mvhd_duration(body: [u8], start: u64, end: u64) -> Option<f64> {
+    if start >= end {
+        return .None
+    }
+    let ver = body[start]
+    let len = end - start
+    if ver == 0u8 && len >= 20u64 {
+        let timescale = om_u32_be(body, start + 12u64).to_f64()
+        let dur = om_u32_be(body, start + 16u64).to_f64()
+        if timescale > 0.0f64 {
+            return .Some(dur / timescale)
+        }
+        .None
+    } else if ver == 1u8 && len >= 32u64 {
+        let timescale = om_u32_be(body, start + 20u64).to_f64()
+        let dur = om_u64_be(body, start + 24u64).to_f64()
+        if timescale > 0.0f64 {
+            return .Some(dur / timescale)
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+priv fn om_parse_trak(buf: [u8], start: u64, end: u64) -> (Option<u32>, u64) {
+    let handler: Option<u32> = .None
+    let samples: u64 = 0u64
+    let boxes = try { om_mp4_boxes(buf, start, end)? } catch {
+        BenchError { .. } => return (.None, 0u64)
+    }
+    for b in boxes {
+        if b.kind == 0x6d646961u32 {
+            let mdia_opt: Option<Vec<OmMp4Box>> = try {
+                .Some(om_mp4_boxes(buf, b.body_start, b.body_end)?)
+            } catch {
+                BenchError { .. } => .None
+            }
+            if mdia_opt is .Some(mdia) {
+                for mb in mdia {
+                    let mlen = mb.body_end - mb.body_start
+                    if mb.kind == 0x68646c72u32 && mlen >= 12u64 {
+                        handler = .Some(om_u32_be(buf, mb.body_start + 8u64))
+                    } else if mb.kind == 0x6d696e66u32 {
+                        let minf_opt: Option<Vec<OmMp4Box>> = try {
+                            .Some(om_mp4_boxes(buf, mb.body_start, mb.body_end)?)
+                        } catch {
+                            BenchError { .. } => .None
+                        }
+                        if minf_opt is .Some(minf) {
+                            for nb in minf {
+                                if nb.kind == 0x7374626cu32 {
+                                    let stbl_opt: Option<Vec<OmMp4Box>> = try {
+                                        .Some(om_mp4_boxes(buf, nb.body_start, nb.body_end)?)
+                                    } catch {
+                                        BenchError { .. } => .None
+                                    }
+                                    if stbl_opt is .Some(stbl) {
+                                        for sb in stbl {
+                                            let slen = sb.body_end - sb.body_start
+                                            if sb.kind == 0x7374737au32 && slen >= 12u64 {
+                                                samples = om_u32_be(buf, sb.body_start + 8u64).to_u64()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (handler, samples)
+}
+
+pub fn inspect_mp4(path: str) -> Mp4Info needs { std.sys.Fs } fails { BenchError } {
+    let bytes = try { fs_read(path)? } catch {
+        e => fail berr("read ${path}: ${e.message}")
+    }
+    if bytes.len() < 16u64 {
+        fail berr("MP4 too small: ${bytes.len()} bytes")
+    }
+    let top = om_mp4_boxes(bytes.view_of(), 0u64, bytes.len())?
+    if top.len() == 0u64 {
+        fail berr("MP4 has no boxes")
+    }
+    let first = top[0]
+    if first.kind != 0x66747970u32 {
+        fail berr("first MP4 box is ${om_fourcc_debug(first.kind)}, expected \"ftyp\"")
+    }
+    let first_body_len = first.body_end - first.body_start
+    if first_body_len < 8u64 {
+        fail berr("ftyp box too short: ${first_body_len + 8u64} bytes")
+    }
+    let bi: u64 = 0u64
+    while bi < 4u64 {
+        let c = bytes[first.body_start + bi]
+        if !((c >= 0x21u8 && c <= 0x7eu8) || c == 0x20u8) {
+            fail berr("non-ASCII ftyp major brand: ${om_bytes4_debug(bytes.view_of(), first.body_start)}")
+        }
+        bi = bi + 1u64
+    }
+    let brand = std.text.from_utf8_lossy(bytes[first.body_start..first.body_start + 4u64])
+    let has_moov: bool = false
+    let has_mdat: bool = false
+    let mdat_payload: u64 = 0u64
+    let duration_secs: Option<f64> = .None
+    let video_tracks: u64 = 0u64
+    let audio_tracks: u64 = 0u64
+    let video_samples: u64 = 0u64
+    let audio_samples: u64 = 0u64
+    let ti: u64 = 1u64
+    while ti < top.len() {
+        let bx = top[ti]
+        let blen = bx.body_end - bx.body_start
+        if bx.kind == 0x6d6f6f76u32 && blen > 0u64 {
+            has_moov = true
+            let children_opt: Option<Vec<OmMp4Box>> = try {
+                .Some(om_mp4_boxes(bytes.view_of(), bx.body_start, bx.body_end)?)
+            } catch {
+                BenchError { .. } => .None
+            }
+            if children_opt is .Some(children) {
+                for cb in children {
+                    if cb.kind == 0x6d766864u32 {
+                        duration_secs = om_mvhd_duration(bytes.view_of(), cb.body_start, cb.body_end)
+                    } else if cb.kind == 0x7472616bu32 {
+                        let res = om_parse_trak(bytes.view_of(), cb.body_start, cb.body_end)
+                        let hdlr = res.0
+                        let cnt = res.1
+                        if hdlr is .Some(h) {
+                            if h == 0x76696465u32 {
+                                video_tracks = video_tracks + 1u64
+                                video_samples = video_samples + cnt
+                            } else if h == 0x736f756eu32 {
+                                audio_tracks = audio_tracks + 1u64
+                                audio_samples = audio_samples + cnt
+                            }
+                        }
+                    }
+                }
+            }
+        } else if bx.kind == 0x6d646174u32 && blen > 0u64 {
+            has_mdat = true
+            mdat_payload = mdat_payload + blen
+        }
+        ti = ti + 1u64
+    }
+    Mp4Info {
+        brand: brand,
+        total_bytes: bytes.len(),
+        has_moov: has_moov,
+        has_mdat: has_mdat,
+        mdat_payload: mdat_payload,
+        duration_secs: duration_secs,
+        video_tracks: video_tracks,
+        audio_tracks: audio_tracks,
+        video_samples: video_samples,
+        audio_samples: audio_samples,
+    }
+}
+
+priv fn check_mp4_ftyp(name: str, path: str) -> OracleCheck needs { std.sys.Fs } {
+    let info = try { inspect_mp4(path)? } catch {
+        e => return OracleCheck.fail(name, e.message)
+    }
+    if info.has_moov && info.has_mdat {
+        return OracleCheck.pass(
+            name,
+            "ftyp=${str_debug(info.brand)}, moov+mdat valid, mdat=${info.mdat_payload} bytes, total=${info.total_bytes} bytes",
+        )
+    }
+    OracleCheck.fail(
+        name,
+        "ftyp=${str_debug(info.brand)} ok, but missing moov=${info.has_moov} or mdat=${info.has_mdat}",
+    )
+}
+
+pub fn check_mp4_deep(
+    name: str,
+    path: str,
+    min_duration_secs: f64,
+    require_video: bool,
+    require_audio: bool,
+    min_video_samples: u64,
+) -> OracleCheck needs { std.sys.Fs } {
+    let info = try { inspect_mp4(path)? } catch {
+        e => return OracleCheck.fail(name, e.message)
+    }
+    if !info.has_moov || !info.has_mdat {
+        return OracleCheck.fail(
+            name,
+            "ftyp=${str_debug(info.brand)} missing moov=${info.has_moov} or mdat=${info.has_mdat}",
+        )
+    }
+    let dur = info.duration_secs ?? 0.0f64
+    if dur < min_duration_secs {
+        return OracleCheck.fail(
+            name,
+            "MP4 duration ${fmt_f64(dur, 3u8)}s < required ${fmt_f64(min_duration_secs, 3u8)}s",
+        )
+    }
+    if require_video && (info.video_tracks == 0u64 || info.video_samples < min_video_samples) {
+        return OracleCheck.fail(
+            name,
+            "MP4 video tracks=${info.video_tracks} samples=${info.video_samples} (need >=1 track, >=${min_video_samples} samples)",
+        )
+    }
+    if require_audio && (info.audio_tracks == 0u64 || info.audio_samples == 0u64) {
+        return OracleCheck.fail(
+            name,
+            "MP4 missing audio track (audio_tracks=${info.audio_tracks}, audio_samples=${info.audio_samples})",
+        )
+    }
+    OracleCheck.pass(
+        name,
+        "ftyp=${str_debug(info.brand)}, dur=${fmt_f64(dur, 3u8)}s, video=${info.video_tracks} (${info.video_samples} samples), audio=${info.audio_tracks} (${info.audio_samples} samples), mdat=${info.mdat_payload}B",
+    )
+}
+
+// -- WAV oracles -----------------------------------------------------------------------------
+
+priv fn write_wav_pcm16_mono(
+    path: str,
+    sample_rate: u32,
+    samples: [i16],
+) -> () needs { std.sys.Fs } fails { BenchError } {
+    match path_parent(path) {
+        .Some(parent) => fs_mkdir_all(parent)?,
+        .None => {}
+    }
+    let data_bytes = (samples.len() * 2u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let byte_rate = sample_rate * 2u32
+    let buf = Vec.with_capacity<u8>(44u64 + samples.len() * 2u64)
+    buf.push_bytes(b"RIFF")
+    buf.push_u32_le(riff_size)
+    buf.push_bytes(b"WAVE")
+    buf.push_bytes(b"fmt ")
+    buf.push_u32_le(16u32)
+    buf.push_u16_le(1u16)
+    buf.push_u16_le(1u16)
+    buf.push_u32_le(sample_rate)
+    buf.push_u32_le(byte_rate)
+    buf.push_u16_le(2u16)
+    buf.push_u16_le(16u16)
+    buf.push_bytes(b"data")
+    buf.push_u32_le(data_bytes)
+    let i: u64 = 0u64
+    while i < samples.len() {
+        buf.push_u16_le(samples[i].to_u16())
+        i = i + 1u64
+    }
+    try { fs_write(path, buf.view_of())? } catch {
+        e => fail berr("write ${path}: ${e.message}")
+    }
+}
+
+pub fn inspect_wav(path: str) -> WavInfo needs { std.sys.Fs } fails { BenchError } {
+    let bytes = try { fs_read(path)? } catch {
+        e => fail berr("read ${path}: ${e.message}")
+    }
+    if bytes.len() < 44u64 || !om_match_at(bytes.view_of(), 0u64, b"RIFF") || !om_match_at(bytes.view_of(), 8u64, b"WAVE") {
+        fail berr("invalid RIFF/WAVE header in ${path}")
+    }
+    let off: u64 = 12u64
+    let fmt: Option<(u16, u16, u32, u16)> = .None
+    let data_range: Option<(u64, u64)> = .None
+    while off + 8u64 <= bytes.len() {
+        let sz = om_u32_le(bytes.view_of(), off + 4u64).to_u64()
+        let end_a = om_checked_add(off, 8u64)
+        let end_opt: Option<u64> = match end_a {
+            .Some(v) => om_checked_add(v, sz),
+            .None => .None
+        }
+        let end = match end_opt {
+            .Some(v) => v,
+            .None => fail berr("WAV chunk overflow")
+        }
+        if end > bytes.len() {
+            fail berr("truncated WAV chunk at ${off}")
+        }
+        let body_start = off + 8u64
+        let body_len = end - body_start
+        if om_match_at(bytes.view_of(), off, b"fmt ") && body_len >= 16u64 {
+            let audio_fmt = om_u16_le(bytes.view_of(), body_start)
+            let ch = om_u16_le(bytes.view_of(), body_start + 2u64)
+            let sr = om_u32_le(bytes.view_of(), body_start + 4u64)
+            let bps = om_u16_le(bytes.view_of(), body_start + 14u64)
+            fmt = .Some((audio_fmt, ch, sr, bps))
+        } else if om_match_at(bytes.view_of(), off, b"data") {
+            data_range = .Some((body_start, end))
+        }
+        off = end + (sz & 1u64)
+    }
+    let fmt_val = match fmt {
+        .Some(f) => f,
+        .None => fail berr("WAV missing fmt chunk")
+    }
+    let (audio_fmt, channels, sample_rate, bits_per_sample) = fmt_val
+    let drange = match data_range {
+        .Some(r) => r,
+        .None => fail berr("WAV missing data chunk")
+    }
+    if audio_fmt != 1u16 || bits_per_sample != 16u16 || channels == 0u16 || sample_rate == 0u32 {
+        fail berr(
+            "unsupported WAV format: fmt=${audio_fmt} ch=${channels} sr=${sample_rate} bps=${bits_per_sample}",
+        )
+    }
+    let data_start = drange.0
+    let data_len = drange.1 - drange.0
+    let total_samples = data_len / 2u64
+    let frames = total_samples / channels.to_u64()
+    let peak: f64 = 0.0f64
+    let sum_sq: f64 = 0.0f64
+    let si: u64 = 0u64
+    while si < total_samples {
+        let raw = om_u16_le(bytes.view_of(), data_start + si * 2u64).to_i16()
+        let s = raw.to_f64() / 32768.0f64
+        if s.abs() > peak {
+            peak = s.abs()
+        }
+        sum_sq = sum_sq + s * s
+        si = si + 1u64
+    }
+    let rms: f64 = if total_samples > 0u64 {
+        (sum_sq / total_samples.to_f64()).sqrt()
+    } else {
+        0.0f64
+    }
+    WavInfo {
+        channels: channels,
+        sample_rate: sample_rate,
+        bits_per_sample: bits_per_sample,
+        frames: frames,
+        duration_secs: frames.to_f64() / sample_rate.to_f64(),
+        peak: peak,
+        rms: rms,
+    }
+}
+
+pub fn check_wav_pcm(name: str, path: str, expected_sr: u32, min_dur: f64) -> OracleCheck needs { std.sys.Fs } {
+    let w = try { inspect_wav(path)? } catch {
+        e => return OracleCheck.fail(name, e.message)
+    }
+    if w.sample_rate != expected_sr || w.duration_secs < min_dur || w.rms < 0.001f64 {
+        return OracleCheck.fail(
+            name,
+            "sr=${w.sample_rate} (want ${expected_sr}), dur=${fmt_f64(w.duration_secs, 3u8)}s (want >=${fmt_f64(min_dur, 3u8)}s), rms=${fmt_f64(w.rms, 5u8)}",
+        )
+    }
+    OracleCheck.pass(
+        name,
+        "PCM16 ${w.channels}ch ${w.sample_rate}Hz ${fmt_f64(w.duration_secs, 3u8)}s peak=${fmt_f64(w.peak, 3u8)} rms=${fmt_f64(w.rms, 3u8)}",
+    )
+}
+
+// -- ba-ext v2 manifest oracle ---------------------------------------------------------------
+
+pub fn check_ext_manifest_v2(
+    name: str,
+    ext_root: str,
+    manifest_path: str,
+    expected_id: str,
+    required_slot: str,
+) -> OracleCheck needs { std.sys.Fs, std.sys.Env } {
+    let m = try { parse_manifest_toml(manifest_path)? } catch {
+        e => return OracleCheck.fail(name, "parse_manifest_toml: ${e.message}")
+    }
+    if m.id != expected_id {
+        return OracleCheck.fail(
+            name,
+            "extension.id = ${str_debug(m.id)}, expected ${str_debug(expected_id)}",
+        )
+    }
+    if m.abi_version != BA_EXT_BLOOD_ABI_VERSION {
+        return OracleCheck.fail(
+            name,
+            "abi_version = ${m.abi_version}, expected ${BA_EXT_BLOOD_ABI_VERSION}",
+        )
+    }
+    if !m.capabilities.state_slots.contains(required_slot) {
+        return OracleCheck.fail(
+            name,
+            "capabilities.state_slots ${str_vec_debug(m.capabilities.state_slots.view_of())} missing ${str_debug(required_slot)}",
+        )
+    }
+    let res = discover_manifests([ext_root.clone()], .None)
+    let found = res.0
+    let errs = res.1
+    let local_errs = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < errs.len() {
+        if std.text.contains(errs[i], ext_root) {
+            local_errs.push(errs[i].clone())
+        }
+        i = i + 1u64
+    }
+    if local_errs.len() > 0u64 {
+        return OracleCheck.fail(
+            name,
+            "discovery errors: ${str_vec_debug(local_errs.view_of())}",
+        )
+    }
+    let matched = false
+    let fi: u64 = 0u64
+    while fi < found.len() {
+        if found[fi].id == expected_id {
+            matched = true
+        }
+        fi = fi + 1u64
+    }
+    if !matched {
+        return OracleCheck.fail(name, "discover_manifests did not find ${str_debug(expected_id)}")
+    }
+    OracleCheck.pass(
+        name,
+        "ba-ext v2 TOML valid & discovered: id=${str_debug(m.id)} v${m.version} abi=${m.abi_version} lib=${str_debug(m.library_name)} slots=${str_vec_debug(m.capabilities.state_slots.view_of())}",
+    )
+}
+
+// -- recursive file collection ---------------------------------------------------------------
+
+priv fn om_ext_in(exts: [str], lower: str) -> bool {
+    let i: u64 = 0u64
+    while i < exts.len() {
+        if exts[i] == lower {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn om_collect_walk(
+    dir: str,
+    exts: [str],
+    skip_hidden_dirs: bool,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let entries = try { fs_list(dir)? } catch {
+        BenchError { .. } => return
+    }
+    for entry in entries {
+        let p = path_join(dir, entry.name)
+        if fs_is_symlink(p) {
+            continue
+        }
+        if fs_is_dir(p) {
+            if skip_hidden_dirs && entry.name.starts_with(".") {
+                continue
+            }
+            om_collect_walk(p, exts, skip_hidden_dirs, mut out)
+        } else if fs_is_file(p) {
+            if path_ext(p) is .Some(ext) {
+                let lower = std.text.ascii_lower_str(ext)
+                if om_ext_in(exts, lower) {
+                    out.push(p)
+                }
+            }
+        }
+    }
+}
+
+pub fn collect_files_by_ext(root: str, exts: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    om_collect_walk(root, exts, false, mut out)
+    sort_strings(mut out)
+    out
+}
+
+pub fn collect_visible_files_by_ext(root: str, exts: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    om_collect_walk(root, exts, true, mut out)
+    sort_strings(mut out)
+    out
+}

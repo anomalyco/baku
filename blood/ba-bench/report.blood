@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+@derive(Copy, Eq)
+pub enum Comparison {
+    AtMost
+    AtLeast
+}
+
+pub fn Comparison.symbol(c: Comparison) -> str {
+    match c {
+        .AtMost => "<=",
+        .AtLeast => ">=",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Unit {
+    Ms
+    Us
+    Bytes
+    Count
+    Bool
+}
+
+pub fn Unit.as_str(u: Unit) -> str {
+    match u {
+        .Ms => "ms",
+        .Us => "us",
+        .Bytes => "bytes",
+        .Count => "count",
+        .Bool => "bool",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Status {
+    Pass
+    Fail
+    Info
+    Skip
+}
+
+pub fn Status.label(s: Status) -> str {
+    match s {
+        .Pass => "PASS",
+        .Fail => "FAIL",
+        .Info => "-",
+        .Skip => "SKIP",
+    }
+}
+
+pub struct Metric {
+    pub scene: str
+    pub name: str
+    pub value: Option<f64>
+    pub unit: Unit
+    pub target: Option<f64>
+    pub comparison: Comparison
+    pub note: Option<str>
+}
+
+pub fn Metric.new(scene: str, name: str, value: f64, unit: Unit) -> Metric {
+    Metric {
+        scene: scene.clone(),
+        name: name.clone(),
+        value: .Some(value),
+        unit: unit,
+        target: .None,
+        comparison: .AtMost,
+        note: .None,
+    }
+}
+
+pub fn Metric.ms(scene: str, name: str, value: f64) -> Metric {
+    Metric.new(scene, name, value, .Ms)
+}
+
+pub fn Metric.us(scene: str, name: str, value: f64) -> Metric {
+    Metric.new(scene, name, value, .Us)
+}
+
+pub fn Metric.bytes(scene: str, name: str, value: f64) -> Metric {
+    Metric.new(scene, name, value, .Bytes)
+}
+
+pub fn Metric.count(scene: str, name: str, value: f64) -> Metric {
+    Metric.new(scene, name, value, .Count)
+}
+
+pub fn Metric.boolean(scene: str, name: str, value: bool) -> Metric {
+    Metric.new(scene, name, if value { 1.0f64 } else { 0.0f64 }, .Bool)
+}
+
+pub fn Metric.target(move m: Metric, target: f64, comparison: Comparison) -> Metric {
+    m.target = .Some(target)
+    m.comparison = comparison
+    m
+}
+
+pub fn Metric.at_most(move m: Metric, target: f64) -> Metric {
+    m.target(target, .AtMost)
+}
+
+pub fn Metric.at_least(move m: Metric, target: f64) -> Metric {
+    m.target(target, .AtLeast)
+}
+
+pub fn Metric.with_note(move m: Metric, note: str) -> Metric {
+    m.note = .Some(note.clone())
+    m
+}
+
+pub fn Metric.skipped(scene: str, name: str, note: str) -> Metric {
+    Metric {
+        scene: scene.clone(),
+        name: name.clone(),
+        value: .None,
+        unit: .Count,
+        target: .None,
+        comparison: .AtMost,
+        note: .Some(note.clone()),
+    }
+}
+
+pub fn Metric.status(m: Metric) -> Status {
+    if m.value is .Some(value) {
+        if m.target is .Some(target) {
+            let ok = match m.comparison {
+                .AtMost => value <= target,
+                .AtLeast => value >= target,
+            }
+            if ok { .Pass } else { .Fail }
+        } else {
+            .Info
+        }
+    } else {
+        .Skip
+    }
+}
+
+pub struct Report {
+    pub blender_version: str
+    pub gpu: std.json.Value
+    pub config: std.json.Value
+    pub metrics: Vec<Metric>
+    pub notes: Vec<str>
+}
+
+pub fn Report.new() -> Report {
+    Report {
+        blender_version: "",
+        gpu: .Null,
+        config: .Null,
+        metrics: Vec.new<Metric>(),
+        notes: Vec.new<str>(),
+    }
+}
+
+pub fn Report.default() -> Report {
+    Report.new()
+}
+
+pub fn Report.add(mut r: Report, metric: Metric) {
+    r.metrics.push(metric.clone())
+}
+
+pub fn Report.note(mut r: Report, note: str) {
+    r.notes.push(note.clone())
+}
+
+pub fn Report.failures(r: Report) -> u64 {
+    let count: u64 = 0u64
+    for m in r.metrics {
+        if m.status() == .Fail {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+pub fn Report.skipped(r: Report) -> u64 {
+    let count: u64 = 0u64
+    for m in r.metrics {
+        if m.status() == .Skip {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn rep_measured(m: Metric) -> str {
+    match m.value {
+        .Some(v) => format_value(m.unit, v),
+        .None => "-",
+    }
+}
+
+priv fn rep_target_cell(m: Metric) -> str {
+    match m.target {
+        .Some(t) => "${m.comparison.symbol()} ${format_value(m.unit, t)}",
+        .None => "-",
+    }
+}
+
+priv fn rep_pad_end(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+pub fn Report.ascii_table(r: Report) -> str {
+    let rows = Vec.new<(str, str, str, str, str)>()
+    for m in r.metrics {
+        rows.push((
+            m.scene.clone(),
+            m.name.clone(),
+            rep_measured(m),
+            rep_target_cell(m),
+            m.status().label(),
+        ))
+    }
+
+    let h0 = "scene"
+    let h1 = "metric"
+    let h2 = "measured"
+    let h3 = "target"
+    let h4 = "status"
+    let w0 = h0.len()
+    let w1 = h1.len()
+    let w2 = h2.len()
+    let w3 = h3.len()
+    let w4 = h4.len()
+    for row in rows {
+        if row.0.len() > w0 { w0 = row.0.len() }
+        if row.1.len() > w1 { w1 = row.1.len() }
+        if row.2.len() > w2 { w2 = row.2.len() }
+        if row.3.len() > w3 { w3 = row.3.len() }
+        if row.4.len() > w4 { w4 = row.4.len() }
+    }
+
+    let out = ""
+    let header = "${rep_pad_end(h0, w0)}  ${rep_pad_end(h1, w1)}  ${rep_pad_end(h2, w2)}  ${rep_pad_end(h3, w3)}  ${rep_pad_end(h4, w4)}"
+    out.push(std.text.trim_end(header))
+    out.push("\n")
+    out.push(std.text.repeat("-", w0 + w1 + w2 + w3 + w4 + 8u64))
+    out.push("\n")
+    for row in rows {
+        let line = "${rep_pad_end(row.0, w0)}  ${rep_pad_end(row.1, w1)}  ${rep_pad_end(row.2, w2)}  ${rep_pad_end(row.3, w3)}  ${rep_pad_end(row.4, w4)}"
+        out.push(std.text.trim_end(line))
+        out.push("\n")
+    }
+    if !r.notes.is_empty() {
+        out.push("\n")
+        for note in r.notes {
+            out.push("* ${note}\n")
+        }
+    }
+    out
+}
+
+pub fn Report.markdown_table(r: Report) -> str {
+    let out = "| Scene | Metric | Measured | Target | Status |\n"
+    out.push("| --- | --- | --- | ---: | --- |\n")
+    for m in r.metrics {
+        out.push("| ${m.scene} | `${m.name}` | ${rep_measured(m)} | ${rep_target_cell(m)} | ${m.status().label()} |\n")
+    }
+    out
+}
+
+pub fn Report.to_json(r: Report) -> std.json.Value {
+    let metric_items = std.buf.new<std.json.Value>()
+    for m in r.metrics {
+        let obj = std.json.object()
+        obj.push("comparison", std.json.Value.Str { value: m.comparison.symbol() })
+        obj.push("measured", rep_opt_f64(m.value))
+        obj.push("metric", std.json.Value.Str { value: m.name.clone() })
+        obj.push("note", rep_opt_str(m.note))
+        obj.push("scene", std.json.Value.Str { value: m.scene.clone() })
+        obj.push("status", std.json.Value.Str { value: std.text.ascii_lower_str(m.status().label()) })
+        obj.push("target", rep_opt_f64(m.target))
+        obj.push("unit", std.json.Value.Str { value: m.unit.as_str() })
+        std.buf.push(mut metric_items, obj.finish())
+    }
+    let note_items = std.buf.new<std.json.Value>()
+    for note in r.notes {
+        std.buf.push(mut note_items, std.json.Value.Str { value: note.clone() })
+    }
+    let top = std.json.object()
+    top.push("blender_version", std.json.Value.Str { value: r.blender_version.clone() })
+    top.push("config", r.config)
+    top.push("failures", std.json.Value.from_u64(r.failures()))
+    top.push("gpu", r.gpu)
+    top.push("metrics", std.json.Value.List { items: metric_items })
+    top.push("notes", std.json.Value.List { items: note_items })
+    top.push("skipped", std.json.Value.from_u64(r.skipped()))
+    top.push("tool", std.json.Value.Str { value: "ba-bench" })
+    top.finish()
+}
+
+priv fn rep_opt_f64(v: Option<f64>) -> std.json.Value {
+    match v {
+        .Some(x) => std.json.Value.from_f64(x),
+        .None => .Null,
+    }
+}
+
+priv fn rep_opt_str(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => std.json.Value.Str { value: s.clone() },
+        .None => .Null,
+    }
+}
+
+pub fn format_value(unit: Unit, v: f64) -> str {
+    match unit {
+        .Ms => {
+            let out = ""
+            if v < 1.0 {
+                std.text.push_f64_ties_even(mut out, v, 3u8)
+                out.push(" ms")
+            } else if v < 100.0 {
+                std.text.push_f64_ties_even(mut out, v, 2u8)
+                out.push(" ms")
+            } else {
+                std.text.push_f64_ties_even(mut out, v, 1u8)
+                out.push(" ms")
+            }
+            out
+        }
+        .Us => {
+            let out = ""
+            if v < 10.0 {
+                std.text.push_f64_ties_even(mut out, v, 2u8)
+                out.push(" us")
+            } else {
+                std.text.push_f64_ties_even(mut out, v, 1u8)
+                out.push(" us")
+            }
+            out
+        }
+        .Bytes => format_bytes(v),
+        .Count => {
+            let out = ""
+            std.text.push_i64(mut out, std.f64.round(v).to_i64())
+            out
+        }
+        .Bool => if v >= 0.5 { "yes" } else { "no" },
+    }
+}
+
+pub fn format_bytes(v: f64) -> str {
+    if v >= 1048576.0 {
+        let out = ""
+        std.text.push_f64_ties_even(mut out, v / 1048576.0, 2u8)
+        out.push(" MB")
+        out
+    } else if v >= 1024.0 {
+        let out = ""
+        std.text.push_f64_ties_even(mut out, v / 1024.0, 1u8)
+        out.push(" KB")
+        out
+    } else {
+        let out = ""
+        std.text.push_i64(mut out, std.f64.round(v).to_i64())
+        out.push(" B")
+        out
+    }
+}

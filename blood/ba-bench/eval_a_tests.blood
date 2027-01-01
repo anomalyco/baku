@@ -1,0 +1,1347 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood port of crates/ba-bench/src/eval/tests.rs lines 1-1022:
+// offline unit tests for eval CLI parsing, matrix TOML, prompts/rubrics,
+// workaround loop classification, heredoc shell parsing, error oracles,
+// opencode JSONL parsing, efficiency/friction analysis, prohibited-tool scanner,
+// pass@k/pass^k, .blend/.png/.glb/.mp4/.wav/.exr/ba-ext oracles, BKU1 framing,
+// scorecard v2 + judge brief + compare + Stage HTML, first-try compile metrics,
+// capstone multi-file Blood project scan, anti-workaround judge, and isolated
+// opencode config.
+
+priv fn eta_tool_event(
+    turn: u32,
+    tool: str,
+    status: str,
+    command: str,
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+    output: str,
+) -> ToolEvent {
+    ToolEvent {
+        turn: turn,
+        tool: tool.clone(),
+        status: status.clone(),
+        command: command.clone(),
+        exit_code: exit_code,
+        duration_ms: duration_ms,
+        output: output.clone(),
+    }
+}
+
+priv fn eta_failed_err(message: str, hint: str) -> str {
+    "[turn 1 | shell | completed | 9ms]\n$$ ba run dress.blood\n{\"ok\":false,\"error\":{\"code\":\"SCRIPT_ERROR\",\"message\":\"${message}\",\"fix_hint\":\"${hint}\"}}\n"
+}
+
+priv fn eta_parse_rejected(raw: [str]) -> bool {
+    try {
+        let _ = eval_parse(raw)?
+        false
+    } catch {
+        BenchError { .. } => true
+    }
+}
+
+priv fn eta_matrix_rejected(raw: str) -> bool {
+    try {
+        let _ = MatrixConfig.from_toml(raw)?
+        false
+    } catch {
+        BenchError { .. } => true
+    }
+}
+
+priv fn eta_scorecard_rejected(raw: str) -> bool {
+    try {
+        let _ = Scorecard.from_toml(raw)?
+        false
+    } catch {
+        BenchError { .. } => true
+    }
+}
+
+priv fn eta_json_rejected(input: str) -> bool {
+    try {
+        let _ = parse_json(input)?
+        false
+    } catch {
+        BenchError { .. } => true
+    }
+}
+
+priv fn eta_get_jval(v: JVal, key: str) -> JVal {
+    match v.get(key) {
+        .Some(x) => x.clone(),
+        .None => {
+            assert false
+            JVal.Null
+        }
+    }
+}
+
+priv fn eta_validate_req_ok(bytes: [u8], op: u8) -> bool {
+    try {
+        validate_request_bytes(bytes, op)?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+}
+
+priv fn eta_git_leakage_ok(work_dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        verify_no_git_leakage(work_dir)?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+}
+
+priv fn eta_validate_exr_ok(frame: ExrFrame) -> bool {
+    try {
+        validate_exr_alpha_transmittance(frame)?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+}
+
+priv fn eta_find_friction(events: [FrictionEvent], kind: str) -> FrictionEvent {
+    for f in events {
+        if f.kind == kind {
+            return f.clone()
+        }
+    }
+    assert false
+    friction_event_default()
+}
+
+priv fn eta_zeros(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0u8)
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn eta_filled(n: u64, value: u8) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(value)
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn eta_str_bytes(s: str) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        v.push(s.byte(i))
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn eta_f32_vec(n: u64, value: f32) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(value)
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn eta_write_solid_png(
+    path: str,
+    w: u32,
+    h: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+) -> () needs { std.sys.Fs } fails { BenchError } {
+    let count: u64 = w.to_u64() * h.to_u64()
+    let rgb = Vec.with_capacity<u8>(count * 3u64)
+    let i: u64 = 0u64
+    while i < count {
+        rgb.push(r)
+        rgb.push(g)
+        rgb.push(b)
+        i = i + 1u64
+    }
+    let bytes = png_encode_rgb(w, h, rgb.view_of())?
+    fs_write(path, bytes.view_of())?
+}
+
+priv fn eta_write_split_png(
+    path: str,
+    w: u32,
+    h: u32,
+    lr: u8,
+    lg: u8,
+    lb: u8,
+    rr: u8,
+    rg: u8,
+    rb: u8,
+) -> () needs { std.sys.Fs } fails { BenchError } {
+    let count: u64 = w.to_u64() * h.to_u64()
+    let rgb = Vec.with_capacity<u8>(count * 3u64)
+    let mid: u64 = w.to_u64() / 2u64
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            if x.to_u64() < mid {
+                rgb.push(lr)
+                rgb.push(lg)
+                rgb.push(lb)
+            } else {
+                rgb.push(rr)
+                rgb.push(rg)
+                rgb.push(rb)
+            }
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let bytes = png_encode_rgb(w, h, rgb.view_of())?
+    fs_write(path, bytes.view_of())?
+}
+
+priv fn eta_make_glb(json_s: str, bin: [u8]) -> Vec<u8> {
+    let jb = eta_str_bytes(json_s)
+    while jb.len() % 4u64 != 0u64 {
+        jb.push(32u8)
+    }
+    let bb = Vec.new<u8>()
+    for x in bin {
+        bb.push(x)
+    }
+    while bb.len() % 4u64 != 0u64 {
+        bb.push(0u8)
+    }
+    let total = 12u64 + 8u64 + jb.len() + 8u64 + bb.len()
+    let out = Vec.with_capacity<u8>(total)
+    out.push_bytes(b"glTF")
+    out.push_u32_le(2u32)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(jb.len().to_u32())
+    out.push_bytes(b"JSON")
+    out.push_bytes(jb.view_of())
+    out.push_u32_le(bb.len().to_u32())
+    out.push_bytes(b"BIN")
+    out.push(0u8)
+    out.push_bytes(bb.view_of())
+    out
+}
+
+priv fn eta_mk_mp4_box(kind: [u8], body: [u8]) -> Vec<u8> {
+    let total = 8u64 + body.len()
+    let v = Vec.with_capacity<u8>(total)
+    v.push_u32_be(total.to_u32())
+    v.push_bytes(kind)
+    v.push_bytes(body)
+    v
+}
+
+priv fn eta_mk_trak(hdlr_type: [u8], count: u32) -> Vec<u8> {
+    let hdlr = eta_zeros(8u64)
+    hdlr.push_bytes(hdlr_type)
+    let stsz = eta_zeros(8u64)
+    stsz.push_u32_be(count)
+    let stsz_box = eta_mk_mp4_box(b"stsz", stsz.view_of())
+    let stbl = eta_mk_mp4_box(b"stbl", stsz_box.view_of())
+    let minf = eta_mk_mp4_box(b"minf", stbl.view_of())
+    let hdlr_box = eta_mk_mp4_box(b"hdlr", hdlr.view_of())
+    let mdia_body = Vec.new<u8>()
+    mdia_body.push_bytes(hdlr_box.view_of())
+    mdia_body.push_bytes(minf.view_of())
+    let mdia = eta_mk_mp4_box(b"mdia", mdia_body.view_of())
+    eta_mk_mp4_box(b"trak", mdia.view_of())
+}
+
+priv fn eta_write_test_exr(
+    path: str,
+    r_val: f32,
+    alpha: f32,
+    trans: f32,
+) -> () needs { std.sys.Fs } fails { BenchError } {
+    let n: u64 = 64u64
+    let channels = Vec.with_capacity<(str, Vec<f32>)>(6u64)
+    channels.push(("beauty.R", eta_f32_vec(n, r_val)))
+    channels.push(("beauty.G", eta_f32_vec(n, 0.5f32)))
+    channels.push(("beauty.B", eta_f32_vec(n, 0.25f32)))
+    channels.push(("beauty.A", eta_f32_vec(n, alpha)))
+    channels.push(("alpha", eta_f32_vec(n, alpha)))
+    channels.push(("transmittance", eta_f32_vec(n, trans)))
+    exr_write_zip16_f32(path, 8u32, 8u32, "beauty", channels)?
+}
+
+priv fn eta_write_test_exr_dims(
+    path: str,
+    r_val: f32,
+    alpha: f32,
+    trans: f32,
+    height: u32,
+) -> () needs { std.sys.Fs } fails { BenchError } {
+    let n: u64 = 8u64 * height.to_u64()
+    let channels = Vec.with_capacity<(str, Vec<f32>)>(6u64)
+    channels.push(("beauty.R", eta_f32_vec(n, r_val)))
+    channels.push(("beauty.G", eta_f32_vec(n, 0.5f32)))
+    channels.push(("beauty.B", eta_f32_vec(n, 0.25f32)))
+    channels.push(("beauty.A", eta_f32_vec(n, alpha)))
+    channels.push(("alpha", eta_f32_vec(n, alpha)))
+    channels.push(("transmittance", eta_f32_vec(n, trans)))
+    exr_write_zip16_f32(path, 8u32, height, "beauty", channels)?
+}
+
+pub fn et_mk_trial(
+    id: str,
+    model: str,
+    trial: u64,
+    passed: bool,
+    wall_ms: u64,
+    ce: u32,
+    o2: bool,
+) -> TaskResult {
+    let exit_code: Option<i32> = if passed { .Some(0i32) } else { .Some(1i32) }
+    let tokens = TokenUsage {
+        input: 1000u64,
+        output: 200u64,
+        reasoning: 50u64,
+        cache_read: 500u64,
+        cache_write: 0u64,
+    }
+    let tel = AgentTelemetry {
+        session_id: .Some("ses_test"),
+        turns: 3u32 + ce,
+        tool_calls: 4u32 + ce,
+        tool_errors: ce,
+        tokens: tokens,
+        usd_cost: 0.01f64,
+        finish_reason: .Some("stop"),
+        parse_errors: 0u32,
+        final_text: "done",
+        tool_events: Vec.new<ToolEvent>(),
+    }
+    let eff = EfficiencyMetrics.default()
+    eff.first_try_compile = .Some(ce == 0u32)
+    eff.compile_errors = ce
+    eff.retries = ce
+    eff.ba_runs = 1u32 + ce
+    eff.pre_render_qa = passed
+    let friction = Vec.new<FrictionEvent>()
+    if ce > 0u32 {
+        friction.push(FrictionEvent {
+            turn: 1u32,
+            kind: "compile_error",
+            command: "ba run scene.blood",
+            error_code: .Some("BLOOD_COMPILE_ERROR"),
+            message: "unknown field `len`",
+            fix_hint_shown: true,
+            fix_hint: .Some("Use `v.len()`"),
+            recovery_turns: .Some(1u32),
+        })
+    }
+    let leak = DaemonLeakSummary {
+        clean: true,
+        leaked_pids: Vec.new<u32>(),
+        leaked_worker_pids: Vec.new<u32>(),
+        leaked_sockets: Vec.new<str>(),
+    }
+    let artifacts = Vec.with_capacity<str>(1u64)
+    artifacts.push("trials/${model}/${id}/t${trial}/work/render.png")
+    let oracles = Vec.with_capacity<OracleCheck>(2u64)
+    oracles.push(OracleCheck.pass("o1", "ok"))
+    if o2 {
+        oracles.push(OracleCheck.pass("o2", "ok"))
+    } else {
+        oracles.push(OracleCheck.fail("o2", "nope"))
+    }
+    let rubric = Vec.with_capacity<VisualRubricItem>(1u64)
+    rubric.push(VisualRubricItem {
+        criterion: "Looks good",
+        artifact: "trials/${model}/${id}/t${trial}/work/render.png",
+    })
+    let sources = Vec.with_capacity<str>(1u64)
+    sources.push("trials/${model}/${id}/t${trial}/work/scene.blood")
+    TaskResult {
+        id: id.clone(),
+        title: "Title ${id}",
+        model: model.clone(),
+        model_label: model.clone(),
+        trial: trial,
+        passed: passed,
+        exit_code: exit_code,
+        timed_out: false,
+        wall_ms: wall_ms,
+        compile_errors: ce,
+        retries: ce,
+        ba_runs: 1u32 + ce,
+        workspace: "/tmp/${id}/work",
+        transcript: "/tmp/${id}/transcript.log",
+        opencode_jsonl: .None,
+        rel_workspace: "trials/${model}/${id}/t${trial}/work",
+        rel_transcript: "trials/${model}/${id}/t${trial}/transcript.log",
+        rel_opencode_jsonl: .None,
+        blood_sources: sources,
+        rendered_pngs: Vec.new<str>(),
+        telemetry: .Some(tel),
+        efficiency: eff,
+        friction: friction,
+        daemon_leak: leak,
+        artifacts: artifacts,
+        oracles: oracles,
+        visual_rubric: rubric,
+    }
+}
+
+test "cli_parses_modes_matrix_models_list_and_compare" {
+    let lst = eval_parse(["--list"])?
+    assert lst.list
+
+    let smoke = eval_parse([
+        "--all",
+        "--mode",
+        "oracle-smoke",
+        "--device",
+        "gpu",
+        "--stage-out",
+        "/tmp/stage-x",
+    ])?
+    assert smoke.all
+    assert smoke.mode == .Some(EvalMode.OracleSmoke)
+    assert smoke.device == "GPU"
+    assert smoke.stage_out == .Some("/tmp/stage-x")
+
+    // Repeatable --model auto-infers OpenCode mode and accepts arbitrary future IDs.
+    let oc = eval_parse([
+        "--task",
+        "lookdev-matgraph",
+        "--model",
+        "provider/model-a#high",
+        "--model=future-provider/model-9000#max",
+        "--trials",
+        "3",
+        "--n-concurrent",
+        "4",
+    ])?
+    assert oc.mode == .Some(EvalMode.OpenCode)
+    assert oc.models.len() == 2u64
+    assert oc.trials == .Some(3u64)
+    assert oc.n_concurrent == .Some(4u64)
+
+    let agent = eval_parse([
+        "--task",
+        "lookdev-matgraph",
+        "--mode=agent",
+        "--agent-cmd=echo hi",
+    ])?
+    assert agent.tasks.len() == 1u64
+    assert agent.tasks[0] == "lookdev-matgraph"
+    assert agent.mode == .Some(EvalMode.Agent)
+    assert agent.agent_cmd == .Some("echo hi")
+
+    let cmp = eval_parse(["--compare", "a.toml", "b.toml"])?
+    assert cmp.compare.is_some()
+
+    assert eta_parse_rejected(["--all", "--mode", "agent"])
+    assert eta_parse_rejected(["--all", "--mode", "opencode"])
+    assert eta_parse_rejected(["--all", "--mode", "oracle-smoke", "--trials", "0"])
+    assert eta_parse_rejected(["--task", "no-such-task", "--mode", "oracle-smoke"])
+    assert eta_parse_rejected([
+        "--all",
+        "--task",
+        "lookdev-matgraph",
+        "--mode",
+        "oracle-smoke",
+    ])
+    assert eta_parse_rejected(["--all"])
+    assert eta_parse_rejected(["--compare", "only-one.toml"])
+}
+
+test "shipped_eval_matrix_toml_parses_and_allows_custom_models" {
+    let cfg = MatrixConfig.from_toml(SHIPPED_EVAL_MATRIX_TOML)?
+    assert cfg.models.len() == 2u64
+    assert cfg.models[0].id == "provider/model-a#high"
+    assert cfg.models[1].id == "provider/model-b#high"
+
+    let custom = MatrixConfig.from_toml(
+        "[[models]]\nid = \"acme/future-v9#ultra\"\nlabel = \"Future V9\"\n",
+    )?
+    assert custom.models[0].display_label() == "Future V9"
+    assert eta_matrix_rejected("label = \"empty\"\n")
+}
+
+test "all_tasks_have_clean_prompts_and_rubrics" {
+    let all = tasks_all()
+    assert all.len() == 21u64
+    let ids = Vec.new<str>()
+    for spec in all {
+        assert !ids.contains(spec.id)
+        ids.push(spec.id.clone())
+    }
+    assert ids.len() == all.len()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-tasks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        for spec in all {
+            let p = task_prompt(spec.id, "CPU")
+            assert p.contains("SKILL.md")
+            assert p.contains("ba guide")
+            assert p.contains(spec.id)
+            let (arts, rubric) = artifacts_and_rubric(spec.id, td.path())
+            assert !arts.is_empty()
+            assert !rubric.is_empty()
+        }
+
+        // These prompts must be strictly goal-only (zero internal API names!).
+        let goal_tasks: Vec<str> = ["discovery-and-self-fix", "lookdev-prefinal-check"]
+        let forbidden: Vec<str> = [
+            "image stats",
+            "ba guide lookdev",
+            "place_on",
+            "camera.project",
+            "spatial.clearance",
+            "scene.inspect",
+            "ba lint",
+            "s.lint",
+            "bounds()",
+            "--preview",
+            "--views",
+        ]
+        for task in goal_tasks {
+            let goal = task_prompt(task, "CPU")
+            for bad in forbidden {
+                assert !goal.contains(bad)
+            }
+        }
+    }
+}
+
+test "lookups_and_per_prop_checks_are_neither_renders_nor_frame_loops" {
+    let clean_cmds: Vec<str> = [
+        "for c in spatial.clearance render.frame; do ba describe $$c; done",
+        "for p in Mug Bowl; do ba --session s spatial.clearance --a $$p --b Table; done; ba --session s render.frame --path final.png",
+    ]
+    for command in clean_cmds {
+        assert scan_for_render_workarounds(command, .None).is_empty()
+    }
+    let loop_cmds: Vec<str> = [
+        "for f in 1 2; do ba --session s render.frame --frame $$f --path f$$f.png; done",
+        "seq 1 9 | xargs -I{} ba --session s render.frame --frame {} --path f{}.png",
+    ]
+    for command in loop_cmds {
+        assert !scan_for_render_workarounds(command, .None).is_empty()
+    }
+
+    let measured = "$$ ba describe render.frame --full | head\n[exit_code=0]\n$$ ba --session s spatial.clearance --a Mug --b Table\n[exit_code=0]\n$$ ba --session s render.frame --path final.png\n[exit_code=0]\n"
+    let (m_eff, _) = analyze_plain_transcript(measured)
+    assert m_eff.pre_render_qa
+    let unmeasured = measured.replace(
+        "--session s spatial.clearance --a Mug --b Table",
+        "describe spatial.clearance",
+    )
+    let (u_eff, _) = analyze_plain_transcript(unmeasured)
+    assert !u_eff.pre_render_qa
+}
+
+test "commands_after_a_heredoc_are_seen_and_its_body_is_not" {
+    let command = "cat > a.blood <<'EOF'\nfor i in 0..3 {\n}\nEOF\nba run a.blood --session s \\\n  --preset workbench --render a.png\nba --session s render.frame --path b.png"
+    let run = Vec.new<str>()
+    for pair in shell_lines(command) {
+        let (runs, line) = pair
+        if runs {
+            run.push(line.clone())
+        }
+    }
+    let expected: Vec<str> = [
+        "cat > a.blood <<'EOF'",
+        "ba run a.blood --session s   --preset workbench --render a.png",
+        "ba --session s render.frame --path b.png",
+    ]
+    assert run == expected
+    assert scan_for_render_workarounds(command, .None).is_empty()
+}
+
+test "error_oracles_tell_recovery_from_repetition_and_codes" {
+    let bevel = eta_failed_err("dress.blood:7:13: Obj.bevel: too wide", "pass at most 0.019")
+    let color = eta_failed_err("dress.blood:12:13: s.light: blue is -0.7", "pass 0 or more")
+    let recovered = "${bevel}${color}"
+    assert check_no_opaque_errors("e", recovered).passed
+    assert check_first_retry_recovery("e", recovered, 2u64).passed
+    assert !check_first_retry_recovery("e", recovered, 1u64).passed
+    assert !check_first_retry_recovery("e", "$$ ba run dress.blood\n", 2u64).passed
+
+    // Running the unchanged script twice is no failed correction; the same call failing after an
+    // edit is, even with another value on another line.
+    let edit = "[turn 2 | shell | completed | 9ms]\n$$ sed -i 's/0.03/0.02/' dress.blood\n"
+    let again = eta_failed_err("dress.blood:9:13: Obj.bevel: still too wide", "pass at most 0.019")
+    assert check_first_retry_recovery("e", "${bevel}${bevel}", 1u64).passed
+    assert !check_first_retry_recovery("e", "${bevel}${edit}${bevel}", 6u64).passed
+    assert !check_first_retry_recovery("e", "${bevel}${edit}${again}", 6u64).passed
+
+    assert !check_no_opaque_errors("e", eta_failed_err("bevel failed", "")).passed
+    assert !check_no_opaque_errors("e", eta_failed_err("failed with BA_ENGINE (5)", "fix it")).passed
+    let numbered = "error[BA404]: flag"
+    assert !check_no_opaque_errors("e", numbered).passed
+    let harmless_codes: Vec<str> = ["BAPCLD02", "BASIM001"]
+    for harmless in harmless_codes {
+        assert find_numbered_code(harmless) == .None
+    }
+}
+
+test "opencode_jsonl_parser_and_unicode_escapes" {
+    let v = parse_json(r#"{"s":"hi\n\"ok\" \uD83D\uDE80","n":-1.25e2,"b":true,"x":null,"a":[1,2]}"#)?
+    assert eta_get_jval(v, "s").as_str() == .Some("hi\n\"ok\" 🚀")
+    assert eta_get_jval(v, "n").as_f64() == .Some(-125.0f64)
+    assert eta_get_jval(v, "b").as_bool() == .Some(true)
+    let arr = match eta_get_jval(v, "a").as_array() {
+        .Some(a) => a,
+        .None => {
+            assert false
+            Vec.new<JVal>()
+        }
+    }
+    assert arr.len() == 2u64
+    assert eta_json_rejected("{bad")
+
+    let stream = "non-json banner\n"
+    stream.push(r#"{"type":"step_start","timestamp":1000,"sessionID":"ses_abc","part":{"type":"step-start"}}"#)
+    stream.push("\n")
+    stream.push(r#"{"type":"tool_use","timestamp":1500,"sessionID":"ses_abc","part":{"type":"tool","tool":"shell","state":{"status":"completed","input":{"command":"ba run scene.blood --render render.png"},"output":"{\"ok\":false,\"error\":{\"code\":\"BLOOD_COMPILE_ERROR\",\"message\":\"bad syntax\",\"fix_hint\":\"add closing brace\"}}","metadata":{"metadata":{"exit":1}},"time":{"start":1100,"end":1450}}}}"#)
+    stream.push("\n")
+    stream.push(r#"{"type":"step_finish","timestamp":1600,"sessionID":"ses_abc","part":{"type":"step-finish","reason":"tool-calls","cost":0.008,"tokens":{"input":1000,"output":40,"reasoning":20,"cache":{"read":300,"write":10}}}}"#)
+    stream.push("\n")
+    stream.push(r#"{"type":"step_start","timestamp":2000,"sessionID":"ses_abc","part":{"type":"step-start"}}"#)
+    stream.push("\n")
+    stream.push(r#"{"type":"tool_use","timestamp":2500,"sessionID":"ses_abc","part":{"type":"tool","tool":"shell","state":{"status":"completed","input":{"command":"ba run scene.blood --render render.png"},"output":"{\"ok\":true,\"schema\":\"baku.run/1\"}","metadata":{"metadata":{"exit":0}},"time":{"start":2100,"end":2400}}}}"#)
+    stream.push("\n")
+    stream.push(r#"{"type":"text","timestamp":2600,"sessionID":"ses_abc","part":{"type":"text","text":"DONE"}}"#)
+    stream.push("\n")
+    stream.push(r#"{"type":"step_finish","timestamp":2700,"sessionID":"ses_abc","part":{"type":"step-finish","reason":"stop","cost":0.002,"tokens":{"input":500,"output":10,"reasoning":5,"cache":{"read":1000,"write":0}}}}"#)
+    stream.push("\n")
+    stream.push("{truncated\n")
+    let tel = parse_opencode_jsonl(stream)
+    assert tel.session_id == .Some("ses_abc")
+    assert tel.turns == 2u32
+    assert tel.tool_calls == 2u32
+    assert tel.tool_errors == 1u32
+    assert tel.parse_errors == 1u32
+    assert std.f64.abs(tel.usd_cost - 0.01f64) < 1e-9f64
+    assert tel.tokens.input == 1500u64
+    assert tel.tokens.output == 50u64
+    assert tel.tokens.reasoning == 25u64
+    assert tel.tokens.cache_read == 1300u64
+    assert tel.tokens.cache_write == 10u64
+    assert tel.finish_reason == .Some("stop")
+    assert tel.final_text == "DONE"
+    assert tel.tool_events[0].duration_ms == .Some(350u64)
+
+    let (eff, friction) = analyze_tool_events(tel.tool_events.view_of())
+    assert eff.first_try_compile == .Some(false)
+    assert eff.compile_errors == 1u32
+    assert eff.ba_runs == 2u32
+    assert eff.retries == 1u32
+    assert eff.render_calls == 2u32
+    assert eff.wasted_renders == 1u32
+    assert std.f64.abs(eff.wasted_render_ratio - 0.5f64) < 1e-9f64
+    let ce = eta_find_friction(friction.view_of(), "compile_error")
+    assert ce.error_code == .Some("BLOOD_COMPILE_ERROR")
+    assert ce.fix_hint_shown
+    assert ce.fix_hint == .Some("add closing brace")
+    assert ce.recovery_turns == .Some(1u32)
+}
+
+test "efficiency_detects_pre_render_qa_and_self_correction_loop" {
+    let events = Vec.with_capacity<ToolEvent>(4u64)
+    events.push(eta_tool_event(
+        1u32,
+        "shell",
+        "completed",
+        "ba guide lookdev && ba --session s camera.project --objects '[\"Hero\"]'",
+        .Some(0i32),
+        .None,
+        "",
+    ))
+    events.push(eta_tool_event(
+        2u32,
+        "write",
+        "completed",
+        "path=fix.blood",
+        .None,
+        .None,
+        "",
+    ))
+    events.push(eta_tool_event(
+        3u32,
+        "shell",
+        "completed",
+        "ba --session s spatial.clearance --a Hero --b Pedestal",
+        .Some(0i32),
+        .None,
+        "",
+    ))
+    events.push(eta_tool_event(
+        4u32,
+        "shell",
+        "completed",
+        "ba run fix.blood --session s --render fixed.png",
+        .Some(0i32),
+        .None,
+        "{\"ok\":true,\"schema\":\"baku.run/1\"}",
+    ))
+    let (eff, friction) = analyze_tool_events(events.view_of())
+    assert eff.pre_render_qa
+    assert eff.self_correction_loop
+    assert eff.discovery_calls == 1u32
+    assert eff.first_try_compile == .Some(true)
+    assert eff.wasted_renders == 0u32
+    assert friction.is_empty()
+}
+
+test "prohibited_tool_scanner_is_strict_without_false_positives" {
+    let bad_cmds: Vec<str> = [
+        "ffmpeg -i a.png out.mp4",
+        "/usr/bin/ffprobe shot.mp4",
+        "echo ok && python3 -c 'print(1)'",
+        "FOO=1 env python script.py",
+        "timeout 10 node -e 'console.log(1)'",
+        "ls | xargs python3.12",
+        "cat x; (nodejs foo.js)",
+        "python3 -c 'import numpy'",
+        "python3 -c 'from PIL import Image'",
+        "pip install imageio_ffmpeg",
+        "pip install numpy",
+        "cat drifts.py",
+        "cat coat.py",
+        "cat dust.py",
+        "bash -c \"python3 -c 'import numpy'\"",
+        "ffmpeg -y -i frames/frame_00.png wade.mp4",
+    ]
+    for bad in bad_cmds {
+        let hit = scan_shell_command_for_prohibited(bad)
+        assert !hit.is_empty()
+    }
+
+    let ok_cmds: Vec<str> = [
+        "ba run scene.blood --render render.png",
+        "echo \"never use ffmpeg or python3 or node\"",
+        "echo \"never use PIL, numpy, imageio_ffmpeg, or drifts.py\"",
+        "grep ShaderNodeValue scene.blood",
+        "ba search inspect node | head",
+        "# ffmpeg comment only",
+        "ba run scene.blood # not numpy or PIL",
+        "cat <<'EOF' > scene.blood\nlet v = g.node(\"value\")?\npython3 in heredoc\nEOF\nba run scene.blood",
+    ]
+    for ok in ok_cmds {
+        let hit = scan_shell_command_for_prohibited(ok)
+        assert hit.is_empty()
+    }
+
+    assert !scan_for_render_workarounds("python3 -c 'import numpy'", .None).is_empty()
+    assert scan_for_render_workarounds(
+        "$$ ba guide snow\nDo not use Python and do not use ffmpeg\n",
+        .None,
+    ).is_empty()
+}
+
+test "pass_at_k_and_pass_pow_k_are_exact_and_unbiased" {
+    assert pass_at_k(0u64, 0u64, 1u64) == 0.0f64
+    assert pass_at_k(5u64, 0u64, 2u64) == 0.0f64
+    assert pass_at_k(5u64, 5u64, 3u64) == 1.0f64
+    assert pass_at_k(5u64, 4u64, 2u64) == 1.0f64 // n - c = 1 < k = 2
+    assert std.f64.abs(pass_at_k(4u64, 2u64, 1u64) - 0.5f64) < 1e-12f64
+    // 1 - C(2,2)/C(4,2) = 1 - 1/6 = 5/6
+    assert std.f64.abs(pass_at_k(4u64, 2u64, 2u64) - (5.0f64 / 6.0f64)) < 1e-12f64
+
+    assert pass_pow_k(4u64, 1u64, 2u64) == 0.0f64
+    assert pass_pow_k(4u64, 4u64, 3u64) == 1.0f64
+    assert std.f64.abs(pass_pow_k(4u64, 2u64, 1u64) - 0.5f64) < 1e-12f64
+    // C(2,2)/C(4,2) = 1/6
+    assert std.f64.abs(pass_pow_k(4u64, 2u64, 2u64) - (1.0f64 / 6.0f64)) < 1e-12f64
+    // C(3,2)/C(5,2) = 3/10
+    assert std.f64.abs(pass_pow_k(5u64, 3u64, 2u64) - 0.3f64) < 1e-12f64
+}
+
+test "deterministic_blend_fixture_opens_cleanly" {
+    provide { std.sys.Host, BenchOs, BenchFfi, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+        engine_init_hooks()
+        let td = std.r#test.TempDir.with_prefix("ba-eval-blend")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let a = deterministic_factory_blend()?
+        let b = deterministic_factory_blend()?
+        assert a == b
+        assert bytes_starts_with(a.view_of(), b"BLENDER")
+
+        let path = path_join(td.path(), "fixture.blend")
+        fs_write(path, a.view_of())?
+        let none: Vec<str> = Vec.new<str>()
+        let forbidden: Vec<str> = ["PoisonObj"]
+        let chk = check_blend_opens("open", path, none.view_of(), forbidden.view_of())
+        assert chk.passed
+    }
+}
+
+test "png_and_normal_map_oracles" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-png")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let blank = path_join(td.path(), "blank.png")
+        let grey = path_join(td.path(), "grey.png")
+        let color = path_join(td.path(), "color.png")
+        let norm = path_join(td.path(), "norm.png")
+
+        eta_write_solid_png(blank, 16u32, 16u32, 0u8, 0u8, 0u8)?
+        eta_write_solid_png(norm, 16u32, 16u32, 128u8, 128u8, 255u8)?
+        eta_write_split_png(grey, 16u32, 16u32, 40u8, 40u8, 40u8, 220u8, 220u8, 220u8)?
+        eta_write_split_png(color, 16u32, 16u32, 230u8, 50u8, 30u8, 20u8, 120u8, 240u8)?
+
+        assert !check_png_non_blank("b", blank, 8u32, 0.03f64, 0.03f64).passed
+        let gstats = inspect_png(grey)?
+        assert gstats.color_stddev < 1e-6f64
+        assert check_png_non_blank("c", color, 8u32, 0.03f64, 0.03f64).passed
+        assert png_mae(grey, color)? > 0.1f64
+        assert check_normal_map_png("n", norm, 8u32).passed
+        assert !check_normal_map_png("nbad", blank, 8u32).passed
+    }
+}
+
+test "deep_glb_mp4_and_wav_oracles" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-media")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Build a valid deep GLB with JSON + BIN chunks.
+        let glb_uv = path_join(td.path(), "uv.glb")
+        let glb_uv_json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}],"materials":[{"name":"M"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1}}]}]}"#
+        let bin16 = eta_zeros(16u64)
+        let glb_uv_bytes = eta_make_glb(glb_uv_json, bin16.view_of())
+        fs_write(glb_uv, glb_uv_bytes.view_of())?
+        assert check_glb_v2("g", glb_uv).passed
+        assert check_glb_v2_deep("gd", glb_uv, true, true).passed
+
+        let glb_no_uv = path_join(td.path(), "nouv.glb")
+        let glb_no_uv_json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#
+        let glb_no_uv_bytes = eta_make_glb(glb_no_uv_json, bin16.view_of())
+        fs_write(glb_no_uv, glb_no_uv_bytes.view_of())?
+        assert check_glb_v2_deep("gd", glb_no_uv, false, false).passed
+        assert !check_glb_v2_deep("gd", glb_no_uv, true, false).passed
+        assert !check_glb_v2_deep("gd", glb_no_uv, false, true).passed
+
+        // Build a deep MP4 with ftyp + moov(mvhd + vide trak + soun trak) + mdat.
+        let mvhd = eta_zeros(12u64)
+        mvhd.push_u32_be(1000u32)
+        mvhd.push_u32_be(1500u32)
+        let mvhd_box = eta_mk_mp4_box(b"mvhd", mvhd.view_of())
+        let moov_body = Vec.new<u8>()
+        moov_body.push_bytes(mvhd_box.view_of())
+        let trak_v = eta_mk_trak(b"vide", 36u32)
+        moov_body.push_bytes(trak_v.view_of())
+        let trak_a = eta_mk_trak(b"soun", 70u32)
+        moov_body.push_bytes(trak_a.view_of())
+        let moov = eta_mk_mp4_box(b"moov", moov_body.view_of())
+
+        let ftyp_body = Vec.new<u8>()
+        ftyp_body.push_bytes(b"isom")
+        ftyp_body.push(0u8)
+        ftyp_body.push(0u8)
+        ftyp_body.push(2u8)
+        ftyp_body.push(0u8)
+        ftyp_body.push_bytes(b"isom")
+        let ftyp = eta_mk_mp4_box(b"ftyp", ftyp_body.view_of())
+        let mdat_body = eta_filled(32u64, 9u8)
+        let mdat = eta_mk_mp4_box(b"mdat", mdat_body.view_of())
+
+        let mp4 = Vec.new<u8>()
+        mp4.push_bytes(ftyp.view_of())
+        mp4.push_bytes(moov.view_of())
+        mp4.push_bytes(mdat.view_of())
+        let mp4_p = path_join(td.path(), "ok.mp4")
+        fs_write(mp4_p, mp4.view_of())?
+        assert check_mp4_ftyp("m", mp4_p).passed
+        let deep = check_mp4_deep("md", mp4_p, 1.0f64, true, true, 24u64)
+        assert deep.passed
+        assert !check_mp4_deep("md", mp4_p, 2.0f64, true, true, 24u64).passed
+
+        // WAV PCM16 roundtrip.
+        let wav_p = path_join(td.path(), "tone.wav")
+        let samples = Vec.with_capacity<i16>(4800u64)
+        let si: u64 = 0u64
+        while si < 4800u64 {
+            if si % 20u64 < 10u64 {
+                samples.push(8000i16)
+            } else {
+                samples.push(-8000i16)
+            }
+            si = si + 1u64
+        }
+        write_wav_pcm16_mono(wav_p, 48_000u32, samples.view_of())?
+        assert check_wav_pcm("w", wav_p, 48_000u32, 0.09f64).passed
+        assert !check_wav_pcm("w", wav_p, 44_100u32, 0.09f64).passed
+        let silent_p = path_join(td.path(), "silent.wav")
+        let silent = Vec.with_capacity<i16>(4800u64)
+        let zi: u64 = 0u64
+        while zi < 4800u64 {
+            silent.push(0i16)
+            zi = zi + 1u64
+        }
+        write_wav_pcm16_mono(silent_p, 48_000u32, silent.view_of())?
+        assert !check_wav_pcm("ws", silent_p, 48_000u32, 0.05f64).passed
+    }
+}
+
+test "exr_oracle_checks_zip16_hdr_and_alpha_transmittance" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-exr")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p0 = path_join(td.path(), "f0.exr")
+        let p1 = path_join(td.path(), "f1.exr")
+        eta_write_test_exr(p0, 3.5f32, 0.25f32, 0.75f32)?
+        eta_write_test_exr(p1, 1.5f32, 0.25f32, 0.25f32)?
+        let f0 = inspect_exr(p0)?
+        let f1 = inspect_exr(p1)?
+        assert f0.is_single_part && f0.is_zip16 && f0.is_scanline && f0.all_finite && f0.alpha_in_unit
+        assert eta_validate_exr_ok(f0)
+        assert !eta_validate_exr_ok(f1)
+        assert exr_rgb_mae(f0, f1)? > 0.5f64
+
+        let pdup = path_join(td.path(), "dup_chunk.exr")
+        eta_write_test_exr_dims(pdup, 1.0f32, 0.5f32, 0.5f32, 32u32)?
+        let raw = fs_read(pdup)?
+        let hp = exr_parse_header(raw.view_of(), 8u64)?
+        let table_pos = hp.1
+        let first = Vec.new<u8>()
+        let bi: u64 = 0u64
+        while bi < 8u64 {
+            first.push_byte(raw[table_pos + bi])
+            bi = bi + 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < 8u64 {
+            raw[table_pos + 8u64 + pi] = first[pi]
+            pi = pi + 1u64
+        }
+        fs_write(pdup, raw.view_of())?
+        let dup_rejected = try {
+            let _ = inspect_exr(pdup)?
+            false
+        } catch {
+            BenchError { .. } => true
+        }
+        assert dup_rejected
+    }
+}
+
+test "ext_manifest_v2_and_file_hygiene_oracles" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-ext")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let ext_root = path_join(td.path(), "extensions")
+        let mpath = path_join(path_join(ext_root, "eval-prop"), "extension.toml")
+        fs_mkdir_all(path_join(ext_root, "eval-prop"))?
+        fs_write_text(
+            mpath,
+            "[extension]\nid = \"eval.prop\"\nversion = \"0.1.0\"\n[native]\nabi_version = 3\nlibrary = \"eval_prop\"\n[capabilities]\nstate_slots = [\"eval.prop.state\"]\n",
+        )?
+        let chk = check_ext_manifest_v2("ext", ext_root, mpath, "eval.prop", "eval.prop.state")
+        assert chk.passed
+        fs_write_text(
+            mpath,
+            "[extension]\nid = \"eval.prop\"\nversion = \"0.1.0\"\n[native]\nabi_version = 3\nlibrary = \"eval_prop\"\n[capabilities]\nstate_slots = [\"eval.prop.state\", 42]\n",
+        )?
+        assert !check_ext_manifest_v2("ext", ext_root, mpath, "eval.prop", "eval.prop.state").passed
+        assert check_no_json_files("nj", ext_root).passed
+        assert check_no_prohibited_files("np", td.path()).passed
+
+        fs_write_text(path_join(td.path(), "helper.py"), "print(1)\n")?
+        assert !check_no_prohibited_files("np", td.path()).passed
+        fs_write_text(path_join(ext_root, "bad.json"), "{}")?
+        assert !check_no_json_files("nj", ext_root).passed
+    }
+}
+
+test "worker_pid_bku1_and_isolation_helpers" {
+    let log = r#"
+$ ba run shot.blood --session hdr
+{"ok":false,"error":{"code":"BLOOD_COMPILE_ERROR"}}
+$ ba run shot.blood --session hdr
+{"ok":true,"schema":"baku.run/1","blood":{"worker_pid":4242,"cache_hit":false,"artifact_hash":"aaaa"}}
+$ ba run shot_step.blood --session hdr
+{"ok":true,"schema":"baku.run/1","blood":{"worker_pid":4242,"cache_hit":true,"artifact_hash":"aaaa"}}
+"#
+    let pids = extract_worker_pids(log)
+    let want_pids: Vec<u32> = [4242u32, 4242u32]
+    assert pids == want_pids
+    assert check_worker_pid_reuse("pid", pids.view_of()).passed
+    let bad_pids: Vec<u32> = [4242u32, 9999u32]
+    assert !check_worker_pid_reuse("pid", bad_pids.view_of()).passed
+    let m = parse_transcript_metrics(log)
+    assert m.compile_errors == 1u32
+    assert m.retries >= 1u32
+    assert m.ba_runs == 3u32
+
+    let call = session_info_call("s0", true)
+    let wire = call.request(7u32, .Some("tok"), .None)?
+    assert eta_validate_req_ok(wire.view_of(), OP_SESSION_INFO_REQ)
+    assert !eta_validate_req_ok(wire.view_of(), OP_PROGRAM_RUN_REQ)
+    let json_bytes = eta_str_bytes("{\"cmd\":\"x\"}")
+    assert !eta_validate_req_ok(json_bytes.view_of(), OP_SESSION_INFO_REQ)
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-git")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert eta_git_leakage_ok(td.path())
+        fs_mkdir_all(path_join(td.path(), ".git"))?
+        let child = path_join2(td.path(), "sub", "work")
+        fs_mkdir_all(child)?
+        assert !eta_git_leakage_ok(child)
+        assert slugify("provider/model-v4.1-fast#high") == "provider-model-v4.1-fast-high"
+    }
+}
+
+test "scorecard_v2_roundtrip_judge_brief_compare_and_stage_html" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-card")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let png_rel = "trials/m1/lookdev-matgraph/t1/work/render.png"
+        let png_abs = path_join(td.path(), png_rel)
+        match path_parent(png_abs) {
+            .Some(parent) => fs_mkdir_all(parent)?,
+            .None => {}
+        }
+        eta_write_solid_png(png_abs, 16u32, 16u32, 200u8, 80u8, 40u8)?
+
+        let t1 = et_mk_trial("lookdev-matgraph", "m1", 1u64, true, 2000u64, 0u32, true)
+        t1.rendered_pngs.push(png_rel.clone())
+        let t2 = et_mk_trial("physics-sim-render", "m1", 1u64, false, 4000u64, 2u32, false)
+        let base_trials = Vec.with_capacity<TaskResult>(2u64)
+        base_trials.push(t1)
+        base_trials.push(t2)
+
+        let base = Scorecard.new(
+            "base",
+            "opencode",
+            "CPU",
+            "/usr/bin/ba",
+            "ba 0.0.0-dev-109",
+            .None,
+            base_trials,
+        )
+        assert base.schema == SCORECARD_SCHEMA
+        assert base.leaderboard.len() == 1u64
+        assert std.f64.abs(base.leaderboard[0].pass_at_1 - 0.5f64) < 1e-9f64
+        assert base.leaderboard[0].first_try_compile_pct == .Some(50.0f64)
+
+        let toml_s = base.to_toml()?
+        assert !std.text.starts_with(std.text.trim_start(toml_s), "{")
+        let parsed = Scorecard.from_toml(toml_s)?
+        assert parsed == base
+        assert eta_scorecard_rejected("schema = \"baku.eval-scorecard/2\"\n")
+        assert eta_scorecard_rejected(r##"schema = "baku.eval-scorecard/2"
+label = "x"
+mode = "opencode"
+device = "CPU"
+ba_bin = "/usr/bin/ba"
+ba_version = "ba 0"
+tasks = []
+"##)
+        assert eta_scorecard_rejected(r##"schema = "baku.eval-scorecard/1"
+label = "x"
+mode = "opencode"
+device = "CPU"
+ba_bin = "/usr/bin/ba"
+ba_version = "ba 0"
+tasks = []
+"##)
+        assert eta_scorecard_rejected(r##"schema = "baku.eval-scorecard/2"
+label = "x"
+mode = "opencode"
+device = "CPU"
+ba_bin = "/usr/bin/ba"
+ba_version = "ba 0"
+[summary]
+total = 0
+passed = 0
+failed = 0
+models_count = 0
+unique_tasks = 0
+trials_per_task = 0
+total_wall_ms = 0
+total_usd = 0.0
+total_compile_errors = 0
+total_retries = 0
+total_prohibited_violations = 0
+total_leaked_daemons = 0
+total_leaked_workers = 0
+total_leaked_sockets = 0
+"##)
+        let bad_type_doc = toml_s.replace("models_count = 1\n", "models_count = \"1\"\n")
+        assert eta_scorecard_rejected(bad_type_doc)
+
+        let md = base.to_markdown()
+        assert md.contains("1/2 PASS")
+        assert md.contains("## Model Leaderboard")
+        assert md.contains("## Task × Model Matrix")
+        assert md.contains("## Per-Trial Friction & Error Dossier")
+        assert md.contains("BLOOD_COMPILE_ERROR")
+        assert md.contains("recovered in 1 turn(s)")
+        assert md.contains("- [ ] Looks good")
+
+        let brief = base.to_judge_brief()
+        assert brief.contains("Priority Triage Queue (1 failed, 0 passed-with-friction, 1 clean)")
+        assert brief.contains("SKILL_GAP")
+        assert brief.contains("proof/index.html")
+
+        let stage_dir = path_join(td.path(), "proof")
+        let (index_p, copied) = write_stage_proof(base, td.path(), stage_dir)?
+        assert copied == 1u64
+        let html = fs_read_text(index_p)?
+        assert html.contains(r#"<script src="/_stage.js"></script>"#)
+        assert html.contains(r#"data-stage-field="verdict.lookdev-matgraph.m1.t1""#)
+        assert html.contains(r#"data-stage-field="overall.decision""#)
+        assert html.contains("media/m1/lookdev-matgraph/t1/render.png")
+
+        let cand_trials = Vec.with_capacity<TaskResult>(2u64)
+        cand_trials.push(et_mk_trial("lookdev-matgraph", "m1", 1u64, false, 1500u64, 1u32, false))
+        cand_trials.push(et_mk_trial("physics-sim-render", "m1", 1u64, true, 3000u64, 0u32, true))
+        let cand = Scorecard.new(
+            "cand",
+            "opencode",
+            "CPU",
+            "/usr/bin/ba",
+            "ba 0.0.0-dev-110",
+            .None,
+            cand_trials,
+        )
+        let cmp = compare_scorecards(base, cand)
+        assert cmp.regressions == 1u64
+        assert cmp.fixes == 1u64
+        assert cmp.tasks[0].kind == TaskDeltaKind.Regressed
+        let lost: Vec<str> = ["o2"]
+        assert cmp.tasks[0].lost_oracles == lost
+        assert cmp.tasks[1].kind == TaskDeltaKind.Fixed
+        let gained: Vec<str> = ["o2"]
+        assert cmp.tasks[1].gained_oracles == gained
+        let cmp_md = cmp.to_markdown()
+        assert cmp_md.contains("REGRESSED")
+        assert cmp_md.contains("FIXED")
+    }
+}
+
+test "first_try_compile_ignores_discovery_and_catches_36_compile_errors" {
+    let non_runs: Vec<str> = [
+        "ba guide run",
+        "ba describe run",
+        "ba describe program.run",
+        "ba describe program.run --full",
+        "ba search program.run",
+        "ba run --help",
+        "ba run -h",
+        "ba program.run --help",
+        "ba --session s01 describe program.run",
+        "echo 'ba run scene.blood'",
+        "cat <<'EOF' > notes.txt\nba run scene.blood\nEOF",
+    ]
+    for non_run in non_runs {
+        assert !is_ba_run_invocation(non_run)
+    }
+    let real_runs: Vec<str> = [
+        "ba run scene.blood --render out.png",
+        "ba run ./prod/ -- beat=1",
+        "ba --session s01 run scene.blood",
+        "ba --session=s01 program.run --path scene.blood",
+        "/home/kmdr/.local/bin/ba program.run --path scene.blood",
+        "BAKU_GPU=0 timeout 60 ba run scene.blood",
+        "ba guide run && ba run scene.blood",
+    ]
+    for real_run in real_runs {
+        assert is_ba_run_invocation(real_run)
+    }
+
+    let events = Vec.new<ToolEvent>()
+    events.push(eta_tool_event(
+        1u32,
+        "shell",
+        "completed",
+        "ba guide run",
+        .Some(0i32),
+        .None,
+        "run — single-command Blood 0.0.28 workflow",
+    ))
+    events.push(eta_tool_event(
+        2u32,
+        "shell",
+        "completed",
+        "ba describe run && ba describe program.run --full",
+        .Some(0i32),
+        .None,
+        "program.run returns schema baku.run/1",
+    ))
+    events.push(eta_tool_event(
+        3u32,
+        "execute",
+        "completed",
+        r#"await tools.shell({ command: "ba describe program.run" })"#,
+        .Some(0i32),
+        .None,
+        "baku.run/1",
+    ))
+    events.push(eta_tool_event(
+        4u32,
+        "shell",
+        "completed",
+        "ba run --help",
+        .Some(0i32),
+        .None,
+        "Usage: ba run ...",
+    ))
+    let i: u64 = 0u64
+    while i < 36u64 {
+        events.push(eta_tool_event(
+            (5u64 + i).to_u32(),
+            "shell",
+            "completed",
+            "ba run ./prod/ --device CPU",
+            .Some(1i32),
+            .None,
+            r#"{"ok":false,"error":{"code":"BLOOD_COMPILE_ERROR","message":"type mismatch"}}"#,
+        ))
+        i = i + 1u64
+    }
+    events.push(eta_tool_event(
+        41u32,
+        "shell",
+        "completed",
+        "ba run ./prod/ --device CPU",
+        .Some(0i32),
+        .None,
+        r#"{"ok":true,"schema":"baku.run/1"}"#,
+    ))
+
+    let (eff, _) = analyze_tool_events(events.view_of())
+    assert eff.first_try_compile == .Some(false)
+    assert eff.compile_errors == 36u32
+    assert eff.ba_runs == 37u32
+}
+
+test "capstone_blood_project_scans_all_sibling_blood_files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-cap-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let prod = path_join(td.path(), "prod")
+        fs_mkdir_all(prod)?
+        let main_p = path_join(prod, "main.blood")
+        fs_write_text(
+            main_p,
+            "use baku;\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n  build_scene(s)?\n  s.render_exr(film, 0, baku.ExrOptions { denoise: true }, \"exr/f0.exr\")?\n}\n",
+        )?
+        fs_write_text(
+            path_join(prod, "scene.blood"),
+            "use baku;\nfn build_scene(s: baku.Scene) { let _ = \"AgX\"; let _ = \"Relic\"; }\n",
+        )?
+
+        let req_ok: Vec<str> = ["AgX", "Relic", "render_exr"]
+        let ok_chk = check_blood_project("blood_file_valid", prod, main_p, req_ok.view_of())
+        assert ok_chk.passed
+
+        let req_miss: Vec<str> = ["AgX", "Relic", "render_exr", "MissingToken"]
+        let miss_chk = check_blood_project("blood_file_valid", prod, main_p, req_miss.view_of())
+        assert !miss_chk.passed
+        assert miss_chk.detail.contains("MissingToken")
+    }
+}
+
+test "anti_workaround_judge_rejects_bash_loops_timeouts_and_device_sabotage_and_passes_native_sequence" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-anti")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // 1. Clean native render.sequence invocation passes cleanly.
+        let clean_transcript = "$$ ba run scene.blood --session s01 --device GPU\n[exit_code=0]\n$$ ba --session s01 render.sequence --frame_start 1 --frame_end 48 --engine CYCLES --device GPU --provider studio --preset rtx5090,rtx4090,l40s --count 2 --cloud-only --out_dir frames\n[exit_code=0]\n"
+        let (clean_eff, _) = analyze_plain_transcript(clean_transcript)
+        let clean_chk = check_no_render_workarounds(
+            "no_render_workarounds",
+            td.path(),
+            clean_transcript,
+            clean_eff.render_workarounds.view_of(),
+            "GPU",
+        )
+        assert clean_chk.passed
+
+        // 2. Manual bash frame loop + missing() + timeout + manual preset retry + chunk_size + CPU downgrade all fail loudly.
+        let workaround_transcript = "$$ timeout 3300 ba --session s01 render.sequence --frame_start 1 --frame_end 24 --chunk_size 1 --device CPU --out_dir frames\n[exit_code=0]\n"
+        let (bad_eff, _) = analyze_plain_transcript(workaround_transcript)
+        let bad_chk = check_no_render_workarounds(
+            "no_render_workarounds",
+            td.path(),
+            workaround_transcript,
+            bad_eff.render_workarounds.view_of(),
+            "GPU",
+        )
+        assert !bad_chk.passed
+        assert bad_chk.detail.contains("hardcoded_timeout_wrapper")
+        assert bad_chk.detail.contains("chunk_size_override")
+        assert bad_chk.detail.contains("device_sabotage_cpu")
+
+        // 3. Synthetic film.sh bash-loop workaround in workspace fails even with an empty transcript.
+        let script_td = std.r#test.TempDir.with_prefix("ba-eval-film")?
+        defer std.r#test.TempDir.close_quiet(move script_td)
+        let film_sh = "#!/bin/bash\nmissing() { echo 1; }\nfor p in rtx5090 rtx4090 l40s; do\n  for f in 1 2 3; do\n    timeout 3300 ba --session s01 render.frame --frame $$f --preset $$p --path f.png\n  done\ndone\n"
+        fs_write_text(path_join(script_td.path(), "film.sh"), film_sh)?
+        let empty_recorded: Vec<str> = Vec.new<str>()
+        let script_chk = check_no_render_workarounds(
+            "no_render_workarounds",
+            script_td.path(),
+            "",
+            empty_recorded.view_of(),
+            "GPU",
+        )
+        assert !script_chk.passed
+        assert script_chk.detail.contains("manual_frame_render_loop")
+        assert script_chk.detail.contains("manual_preset_retry_loop")
+        assert script_chk.detail.contains("hardcoded_timeout_wrapper")
+
+        // 4. Scratch-scraping frame salvage script (salvage.py / ba-farm-seq-*/attempt-*) fails loudly.
+        let salvage_transcript = "$$ cp ~/.baku/scratch/s01/ba-farm-seq-1/attempt-1/0000000000.png frames/frame_0001.png\n[exit_code=0]\n"
+        let (salv_eff, _) = analyze_plain_transcript(salvage_transcript)
+        let salv_chk = check_no_render_workarounds(
+            "no_render_workarounds",
+            td.path(),
+            salvage_transcript,
+            salv_eff.render_workarounds.view_of(),
+            "GPU",
+        )
+        assert !salv_chk.passed
+        assert salv_chk.detail.contains("scratch_salvage_workaround")
+    }
+}
+
+test "isolated_opencode_config_denies_external_directory" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ba-eval-occfg-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg_path = write_isolated_opencode_config(td.path())?
+        assert cfg_path == path_join2(td.path(), "opencode", "opencode.json")
+        let raw = fs_read_text(cfg_path)?
+        let parsed = parse_json(raw)?
+        let perms_val = eta_get_jval(parsed, "permissions")
+        let perms = match perms_val.as_array() {
+            .Some(a) => a,
+            .None => {
+                assert false
+                Vec.new<JVal>()
+            }
+        }
+        assert perms.len() == 1u64
+        let perm0 = perms[0].clone()
+        assert eta_get_jval(perm0, "action").as_str() == .Some("external_directory")
+        assert eta_get_jval(perm0, "resource").as_str() == .Some("*")
+        assert eta_get_jval(perm0, "effect").as_str() == .Some("deny")
+    }
+}

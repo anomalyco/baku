@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// G1 async late-join P2P swarm, G2 cloud-only cross-checked fault, and G10
+// in-DC remote run, ported from swarm_cloud.rs lines 1086-1726.
+
+priv fn swp_issue_cloud_invite(mut env: IsolatedHome) -> (str, str) needs { ChaosOs } fails { ChaosError } {
+    let raw = env.admin_ok(["invite", "chaos", "600"])?
+    let parsed = j_parse(std.text.trim(raw))?
+    let id = match j_str_at(parsed, "id") {
+        .Some(v) => v,
+        .None => fail cerr("invite missing id")
+    }
+    let token = match j_str_at(parsed, "token") {
+        .Some(v) => v,
+        .None => fail cerr("invite missing token")
+    }
+    (id, token)
+}
+
+priv fn swp_wait_invite_idle(mut env: IsolatedHome, invite_id: str) -> () needs { ChaosOs } fails { ChaosError } {
+    let add = 30_000_000_000u64
+    let start = now_mono_ns()
+    let until = if start > std.u64.MAX - add { std.u64.MAX } else { start + add }
+    loop {
+        env.check()?
+        let state = env.admin_ok(["inspect", invite_id.clone()])?
+        let trimmed = std.text.trim(state)
+        if trimmed == "idle" {
+            return
+        }
+        if now_mono_ns() >= until {
+            fail cerr("ephemeral cloud invite ${invite_id} stayed ${trimmed}")
+        }
+        env.pause(100u64)?
+    }
+}
+
+priv fn swp_close_lane_quiet(mut l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } {
+    let _ = try {
+        let _r = l.cleanup()?
+        true
+    } catch {
+        ChaosError { .. } => false
+    }
+}
+
+priv fn swp_close_workers_quiet(mut workers: Vec<EphemeralCloudWorker>) needs { ChaosOs, std.sys.Fs } {
+    for w in mut workers {
+        w.close()
+    }
+}
+
+priv fn swp_join_csv(xs: [str]) -> str {
+    let out = ""
+    for x in xs {
+        if out.len() > 0u64 {
+            out.push(",")
+        }
+        out.push(x)
+    }
+    out
+}
+
+priv fn swp_first_job(snap: std.json.Value) -> Option<std.json.Value> {
+    let jobs = match j_get(snap, "jobs") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+    if jobs.len() > 0u64 {
+        return .Some(jobs[0u64].clone())
+    }
+    .None
+}
+
+priv fn swp_first_job_metric(snap: std.json.Value, key: str) -> u64 {
+    match swp_first_job(snap) {
+        .Some(job) => j_u64_at(job, key) ?? 0u64,
+        .None => 0u64
+    }
+}
+
+priv fn swp_find_complete_job(snap: std.json.Value, frames: u32) -> Option<std.json.Value> {
+    let jobs = match j_get(snap, "jobs") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+    for job in jobs {
+        let is_session = match j_str_at(job, "session") {
+            .Some(v) => v == "chaos",
+            .None => false
+        }
+        let is_total = (j_u64_at(job, "total") ?? 0u64) == frames.to_u64()
+        let is_complete = match j_str_at(job, "stage") {
+            .Some(v) => v == "complete",
+            .None => false
+        }
+        if is_session && is_total && is_complete {
+            return .Some(job.clone())
+        }
+    }
+    .None
+}
+
+pub fn scen_async_late_join_p2p_swarm(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let env = IsolatedHome.new(h, "ba-g1-", "CPU", false, false)?
+    defer env.close()
+    let frames = 72u32
+    let width = 1024u32
+    let height = 768u32
+    let scene_dir = path_join2(env.base, "assets", "g1-scene")
+    let built = swm_build_textured_blend(mut env, "chaos", scene_dir, 5u32, 1024u32, frames)?
+    let blend_bytes = built.1
+    if blend_bytes < 12_582_912u64 {
+        fail cerr("expected multi-chunk textured scene (>= 12 MiB), got ${blend_bytes} bytes")
+    }
+    let samples = swm_calibrate_cpu_samples(mut env, "chaos", path_join(scene_dir, "probe"), width, height, 1200.0f64, 65536u32)?
+
+    let early = Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin, "g1-early"), true, env.deadline)?
+    defer swp_close_lane_quiet(mut early)
+    let late = Lane.prepare(swm_local_cpu_worker_spec(env.ba_bin, "g1-late"), true, env.deadline)?
+    defer swp_close_lane_quiet(mut late)
+
+    let empty_env = Vec.new<(str, str)>()
+    let ticket_early = env.ba_ok("chaos", ["worker", "host", early.id.clone()], empty_env)?
+    let ticket_late = env.ba_ok("chaos", ["worker", "host", late.id.clone()], empty_env)?
+    early.join(std.text.trim(ticket_early))?
+    env.wait_workers_idle([early.id.clone()], 30_000u64)?
+
+    let out_dir = path_join(h.root, "g1-out")
+    let watch = env.subscribe_watch()?
+    defer watch.close()
+    let _initial = watch.next_snapshot()?
+
+    let render_args = Vec.new<str>()
+    render_args.push("render.sequence")
+    render_args.push("--out_dir")
+    render_args.push(out_dir.clone())
+    render_args.push("--frame_start")
+    render_args.push("1")
+    render_args.push("--frame_end")
+    render_args.push("${frames}")
+    render_args.push("--width")
+    render_args.push("${width}")
+    render_args.push("--height")
+    render_args.push("${height}")
+    render_args.push("--samples")
+    render_args.push("${samples}")
+    render_args.push("--device")
+    render_args.push("CPU")
+    render_args.push("--farm_calibration")
+    render_args.push("off")
+    render_args.push("--detail")
+    let render = env.spawn_render("chaos", render_args.view_of(), Vec.new<(str, str)>())?
+    defer render.close()
+
+    let early_staged_at: Option<u64> = .None
+    let solo_home_bytes = 0u64
+    let stage_add = 45_000_000_000u64
+    let stage_start = now_mono_ns()
+    let stage_deadline = if stage_start > std.u64.MAX - stage_add { std.u64.MAX } else { stage_start + stage_add }
+    let broke = false
+    while now_mono_ns() < stage_deadline {
+        env.check()?
+        let snap_res = try env.status_snapshot()
+        match snap_res {
+            .Ok(snap) => {
+                let ws = match j_get(snap, "workers") {
+                    .Some(v) => j_arr_items(v),
+                    .None => Vec.new<std.json.Value>()
+                }
+                let sent = swp_first_job_metric(snap, "home_bytes_sent")
+                for w in ws {
+                    if j_str_at(w, "id") is .Some(wid) && wid == early.id {
+                        let state = j_str_at(w, "state") ?? ""
+                        if (state == "staging" || state == "rendering") && early_staged_at is .None {
+                            early_staged_at = .Some(now_mono_ns())
+                        }
+                        if state == "rendering" && sent >= blend_bytes / 2u64 {
+                            solo_home_bytes = sent
+                            broke = true
+                            break
+                        }
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        if broke {
+            break
+        }
+        if render.finished()? {
+            fail cerr("G1 render finished before late worker boot skew window")
+        }
+        env.pause(40u64)?
+    }
+    let staged_start = match early_staged_at {
+        .Some(v) => v,
+        .None => fail cerr("early worker never entered staging")
+    }
+    loop {
+        let now = now_mono_ns()
+        let elapsed = if now >= staged_start { now - staged_start } else { 0u64 }
+        if elapsed >= 5_300_000_000u64 {
+            break
+        }
+        if render.finished()? {
+            fail cerr("G1 render finished at ${fmt_f64(elapsed.to_f64() / 1_000_000_000.0, 2)}s before 5s staggered late-join delay (frames=${frames}, samples=${samples}, solo_home_bytes=${solo_home_bytes})")
+        }
+        env.pause(80u64)?
+    }
+    let now_skew = now_mono_ns()
+    let skew_ns = if now_skew >= staged_start { now_skew - staged_start } else { 0u64 }
+    let late_join_skew_s = skew_ns.to_f64() / 1_000_000_000.0
+    if late_join_skew_s < 5.0 || late_join_skew_s > 15.0 {
+        fail cerr("late join skew ${fmt_f64(late_join_skew_s, 3)}s outside 5-15s target window")
+    }
+
+    late.join(std.text.trim(ticket_late))?
+
+    let max_peer_bytes = 0u64
+    let max_p2p_saved = 0u64
+    let max_home_sent = solo_home_bytes
+    let max_link_seed_bytes = 0u64
+    while !render.finished()? {
+        let snap_res = try watch.next_snapshot()
+        match snap_res {
+            .Ok(snap) => {
+                for job in snap.jobs {
+                    if job.session == "chaos" && job.total == frames {
+                        if job.peer_bytes_transferred > max_peer_bytes {
+                            max_peer_bytes = job.peer_bytes_transferred
+                        }
+                        if job.p2p_saved_bytes > max_p2p_saved {
+                            max_p2p_saved = job.p2p_saved_bytes
+                        }
+                    }
+                }
+                for link in snap.links {
+                    if std.text.contains(link.kind, "p2p") || std.text.contains(link.kind, "seed") {
+                        if link.bytes_transferred > max_link_seed_bytes {
+                            max_link_seed_bytes = link.bytes_transferred
+                        }
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    let receipt = render.wait_json()?
+    env.pause(200u64)?
+    let hashes = swm_audit_png_sequence(out_dir, frames, width, height)?
+
+    let late_rendered_frames = 0u64
+    let status_res = try env.status_snapshot()
+    match status_res {
+        .Ok(final_snap) => {
+            match swp_first_job(final_snap) {
+                .Some(job) => {
+                    let v_peer = j_u64_at(job, "peer_bytes_transferred") ?? 0u64
+                    if v_peer > max_peer_bytes {
+                        max_peer_bytes = v_peer
+                    }
+                    let v_saved = j_u64_at(job, "p2p_saved_bytes") ?? 0u64
+                    if v_saved > max_p2p_saved {
+                        max_p2p_saved = v_saved
+                    }
+                    let v_home = j_u64_at(job, "home_bytes_sent") ?? 0u64
+                    if v_home > max_home_sent {
+                        max_home_sent = v_home
+                    }
+                    late_rendered_frames = swm_lane_verified_frames(job, late.id)
+                }
+                .None => {}
+            }
+        }
+        .Err(_) => {}
+    }
+
+    let r_peer = swm_receipt_metric(receipt, "peer_bytes_transferred") ?? 0u64
+    let peer_bytes = if r_peer > max_peer_bytes { r_peer } else { max_peer_bytes }
+    let r_p2p = swm_receipt_metric(receipt, "p2p_saved_bytes") ?? 0u64
+    let p2p_saved = if r_p2p > max_p2p_saved { r_p2p } else { max_p2p_saved }
+    let r_home = swm_receipt_metric(receipt, "home_bytes_sent") ?? 0u64
+    let home_sent = if r_home > max_home_sent { r_home } else { max_home_sent }
+    let baseline_payload = if solo_home_bytes > blend_bytes { solo_home_bytes } else { blend_bytes }
+    let upload_ratio = home_sent.to_f64() / baseline_payload.to_f64()
+
+    if !(peer_bytes > 0u64 && p2p_saved > 0u64) {
+        fail cerr("expected dynamic Message::Swarm P2P transfer > 0, got peer_bytes=${peer_bytes}, p2p_saved=${p2p_saved} (frames=${frames}, samples=${samples}, late_join_skew_s=${fmt_f64(late_join_skew_s, 2)}, late_worker_frames=${late_rendered_frames}, home_sent=${home_sent}, solo_home_bytes=${solo_home_bytes})")
+    }
+    if late_rendered_frames == 0u64 {
+        fail cerr("late-joining worker did not commit any verified frames")
+    }
+    if !(upload_ratio < 1.35) {
+        fail cerr("Home uploaded ${fmt_f64(upload_ratio, 3)}x scene payload (${home_sent} vs ${baseline_payload}), expected ~1.0x instead of 2.0x")
+    }
+
+    let out = j_obj()
+    j_set(mut out, "late_join_skew_s", j_f64(late_join_skew_s))
+    j_set(mut out, "scene_blend_bytes", j_u64(blend_bytes))
+    j_set(mut out, "solo_stage_home_bytes", j_u64(solo_home_bytes))
+    j_set(mut out, "home_bytes_sent", j_u64(home_sent))
+    j_set(mut out, "home_upload_multiplier", j_f64(upload_ratio))
+    j_set(mut out, "peer_bytes_transferred", j_u64(peer_bytes))
+    j_set(mut out, "p2p_saved_bytes", j_u64(p2p_saved))
+    j_set(mut out, "p2p_link_bytes", j_u64(max_link_seed_bytes))
+    j_set(mut out, "late_worker_frames", j_u64(late_rendered_frames))
+    j_set(mut out, "frames_audited", j_u64(hashes.len()))
+    j_set(mut out, "samples", j_u64(samples.to_u64()))
+    out
+}
+
+pub fn scen_cloud_only_and_crosscheck_fault(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let env = IsolatedHome.new(h, "ba-g2-", "CPU", false, false)?
+    defer env.close()
+    let frames = 20u32
+    let width = 384u32
+    let height = 256u32
+    let scene_dir = path_join2(env.base, "assets", "g2-scene")
+    let _built = swm_build_textured_blend(mut env, "chaos", scene_dir, 1u32, 256u32, frames)?
+    let samples = swm_calibrate_cpu_samples(mut env, "chaos", path_join(scene_dir, "probe"), width, height, 380.0f64, 8192u32)?
+
+    let pair1 = swp_issue_cloud_invite(mut env)?
+    let id1 = pair1.0
+    let tok1 = pair1.1
+    let cloud1 = EphemeralCloudWorker.spawn(env.daemon_bin, "CPU", id1, tok1)?
+    defer cloud1.close()
+    swp_wait_invite_idle(mut env, id1)?
+
+    let single_out = path_join(h.root, "g2-single-reject")
+    let single_args = Vec.new<str>()
+    single_args.push("render.sequence")
+    single_args.push("--invite")
+    single_args.push(id1.clone())
+    single_args.push("--cloud-only")
+    single_args.push("--farm_calibration")
+    single_args.push("strict")
+    single_args.push("--frame_start")
+    single_args.push("1")
+    single_args.push("--frame_end")
+    single_args.push("4")
+    single_args.push("--width")
+    single_args.push("${width}")
+    single_args.push("--height")
+    single_args.push("${height}")
+    single_args.push("--samples")
+    single_args.push("8")
+    single_args.push("--out_dir")
+    single_args.push(single_out)
+    let single_res = env.ba_session("chaos", single_args.view_of(), Vec.new<(str, str)>())?
+    if single_res.success {
+        fail cerr("single-worker --cloud-only --farm_calibration strict unexpectedly succeeded")
+    }
+
+    let pair2 = swp_issue_cloud_invite(mut env)?
+    let id2 = pair2.0
+    let tok2 = pair2.1
+    let cloud2 = EphemeralCloudWorker.spawn(env.daemon_bin, "CPU", id2, tok2)?
+    defer cloud2.close()
+    swp_wait_invite_idle(mut env, id2)?
+
+    let out_dir = path_join(h.root, "g2-out")
+    let watch = env.subscribe_watch()?
+    defer watch.close()
+    let _initial = watch.next_snapshot()?
+
+    let invites_csv = "${id1},${id2}"
+    let render_args = Vec.new<str>()
+    render_args.push("render.sequence")
+    render_args.push("--invite")
+    render_args.push(invites_csv)
+    render_args.push("--cloud-only")
+    render_args.push("--farm_calibration")
+    render_args.push("strict")
+    render_args.push("--out_dir")
+    render_args.push(out_dir.clone())
+    render_args.push("--frame_start")
+    render_args.push("1")
+    render_args.push("--frame_end")
+    render_args.push("${frames}")
+    render_args.push("--width")
+    render_args.push("${width}")
+    render_args.push("--height")
+    render_args.push("${height}")
+    render_args.push("--samples")
+    render_args.push("${samples}")
+    render_args.push("--detail")
+    let render = env.spawn_render("chaos", render_args.view_of(), Vec.new<(str, str)>())?
+    defer render.close()
+
+    let killed_mid_render = false
+    let killed_at_verified = 0u32
+    let home_leased_any = false
+    let max_active_cloud = 0u64
+    let final_home_owned = 0u64
+
+    while !render.finished()? {
+        let snap = watch.next_snapshot()?
+        let ni: u64 = 0u64
+        while ni < snap.nodes.len() {
+            if snap.nodes[ni].role == "home" && snap.nodes[ni].leased_frames.len() > 0u64 {
+                home_leased_any = true
+            }
+            ni = ni + 1u64
+        }
+        let active_cloud = 0u64
+        let na: u64 = 0u64
+        while na < snap.nodes.len() {
+            if snap.nodes[na].role == "cloud" && snap.nodes[na].state == "rendering" && snap.nodes[na].leased_frames.len() > 0u64 {
+                active_cloud = active_cloud + 1u64
+            }
+            na = na + 1u64
+        }
+        if active_cloud > max_active_cloud {
+            max_active_cloud = active_cloud
+        }
+        let ji: u64 = 0u64
+        while ji < snap.jobs.len() {
+            if snap.jobs[ji].session == "chaos" && snap.jobs[ji].total == frames {
+                if !killed_mid_render && snap.jobs[ji].stage == "render" && snap.jobs[ji].verified >= 3u32 && snap.jobs[ji].verified + 3u32 < snap.jobs[ji].total && active_cloud >= 1u64 {
+                    killed_at_verified = snap.jobs[ji].verified
+                    cloud1.kill_abruptly()
+                    let _ = try {
+                        let _r = env.admin_ok(["health", cloud1.invite_id.clone(), "terminated"])?
+                        true
+                    } catch {
+                        ChaosError { .. } => false
+                    }
+                    killed_mid_render = true
+                }
+                let home_owned = 0u64
+                let fi: u64 = 0u64
+                while fi < snap.jobs[ji].frames.len() {
+                    if snap.jobs[ji].frames[fi].state == 2u8 {
+                        let oi = snap.jobs[ji].frames[fi].owner.to_u64()
+                        if oi < snap.nodes.len() {
+                            if snap.nodes[oi].role == "home" {
+                                home_owned = home_owned + 1u64
+                            }
+                        }
+                    }
+                    fi = fi + 1u64
+                }
+                final_home_owned = home_owned
+            }
+            ji = ji + 1u64
+        }
+    }
+
+    let receipt = render.wait_json()?
+    let hashes = swm_audit_png_sequence(out_dir, frames, width, height)?
+    env.pause(200u64)?
+
+    let home_frames_prov = 0u64
+    let cloud_frames_prov = 0u64
+    let retries_observed = 0u64
+    let status_res = try env.status_snapshot()
+    match status_res {
+        .Ok(snap) => {
+            match swp_first_job(snap) {
+                .Some(job) => {
+                    retries_observed = j_u64_at(job, "retries") ?? 0u64
+                    home_frames_prov = j_u64_at(job, "home_frames") ?? 0u64
+                    let lanes = match j_get(job, "lanes") {
+                        .Some(v) => j_arr_items(v),
+                        .None => Vec.new<std.json.Value>()
+                    }
+                    for lane in lanes {
+                        cloud_frames_prov = cloud_frames_prov + (j_u64_at(lane, "verified") ?? 0u64)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    cloud2.kill_abruptly()
+
+    let home_frames = if home_frames_prov > final_home_owned { home_frames_prov } else { final_home_owned }
+    if home_leased_any || home_frames != 0u64 {
+        fail cerr("--cloud-only leaked work to Home (home_leased=${swm_bool_str(home_leased_any)}, home_frames=${home_frames})")
+    }
+    if !killed_mid_render {
+        fail cerr("did not trigger mid-render cloud worker kill before completion")
+    }
+    let rendered = swm_receipt_metric(receipt, "frames_rendered")
+    let rendered_ok = match rendered {
+        .Some(v) => v == frames.to_u64(),
+        .None => false
+    }
+    if !rendered_ok {
+        fail cerr("survivor did not complete 100% of frames: ${j_encode(receipt)}")
+    }
+
+    let out = j_obj()
+    j_set(mut out, "single_worker_strict_rejected", j_bool(true))
+    j_set(mut out, "home_cpu_only", j_bool(true))
+    j_set(mut out, "home_frames", j_u64(home_frames))
+    j_set(mut out, "cloud_frames_provenance", j_u64(cloud_frames_prov))
+    j_set(mut out, "max_active_cloud_workers", j_u64(max_active_cloud))
+    j_set(mut out, "killed_mid_render", j_bool(killed_mid_render))
+    j_set(mut out, "killed_at_verified", j_u64(killed_at_verified.to_u64()))
+    j_set(mut out, "retries", j_u64(retries_observed))
+    j_set(mut out, "frames_audited", j_u64(hashes.len()))
+    j_set(mut out, "samples", j_u64(samples.to_u64()))
+    out
+}
+
+pub fn scen_cloud_in_dc_remote_run(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let env = IsolatedHome.new(h, "ba-g10-", "CPU", false, false)?
+    defer env.close()
+    let frames = 3u32
+    let width = 128u32
+    let height = 96u32
+    let work = path_join2(env.base, "assets", "g10")
+    fs_mkdir_all(work)?
+    let script = path_join(work, "remote_scene.blood")
+    fs_write_text(script, synthetic_blood(frames))?
+
+    let dead_pair = swp_issue_cloud_invite(mut env)?
+    let dead_id = dead_pair.0
+    let _dead_tok = dead_pair.1
+    let _ = env.admin_ok(["health", dead_id.clone(), "terminated"])?
+    let fail_out = path_join(h.root, "g10-fail-closed")
+    let fail_args = Vec.new<str>()
+    fail_args.push("run")
+    fail_args.push(script.clone())
+    fail_args.push("--root")
+    fail_args.push(work.clone())
+    fail_args.push("--invite")
+    fail_args.push(dead_id.clone())
+    fail_args.push("--cloud-only")
+    fail_args.push("--frame_start")
+    fail_args.push("1")
+    fail_args.push("--frame_end")
+    fail_args.push("${frames}")
+    fail_args.push("--width")
+    fail_args.push("${width}")
+    fail_args.push("--height")
+    fail_args.push("${height}")
+    fail_args.push("--samples")
+    fail_args.push("2")
+    fail_args.push("--out_dir")
+    fail_args.push(fail_out.clone())
+    let failed = env.ba_session("chaos", fail_args.view_of(), Vec.new<(str, str)>())?
+    if failed.success {
+        fail cerr("cloud-only ba run without live workers unexpectedly succeeded")
+    }
+    if fs_exists(fail_out) {
+        let entries = fs_list(fail_out)?
+        for e in entries {
+            let p = path_join(fail_out, e.name)
+            if path_ext(p) is .Some(ext) {
+                if ext == "png" {
+                    fail cerr("fail-closed cloud-only ba run leaked PNG frames")
+                }
+            }
+        }
+    }
+
+    let ids = Vec.new<str>()
+    let workers = Vec.new<EphemeralCloudWorker>()
+    defer swp_close_workers_quiet(mut workers)
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let pair = swp_issue_cloud_invite(mut env)?
+        let id = pair.0
+        let token = pair.1
+        let worker = EphemeralCloudWorker.spawn(env.daemon_bin, "CPU", id, token)?
+        workers.push(worker)
+        swp_wait_invite_idle(mut env, id)?
+        ids.push(id)
+        k = k + 1u64
+    }
+
+    let out_dir = path_join(h.root, "g10-out")
+    let invites_csv = swp_join_csv(ids.view_of())
+    let run_args = Vec.new<str>()
+    run_args.push("run")
+    run_args.push(script.clone())
+    run_args.push("--root")
+    run_args.push(work.clone())
+    run_args.push("--invite")
+    run_args.push(invites_csv)
+    run_args.push("--cloud-only")
+    run_args.push("--frame_start")
+    run_args.push("1")
+    run_args.push("--frame_end")
+    run_args.push("${frames}")
+    run_args.push("--width")
+    run_args.push("${width}")
+    run_args.push("--height")
+    run_args.push("${height}")
+    run_args.push("--samples")
+    run_args.push("2")
+    run_args.push("--out_dir")
+    run_args.push(out_dir.clone())
+    let receipt = env.ba_session("chaos", run_args.view_of(), Vec.new<(str, str)>())?
+    if !receipt.success {
+        fail cerr("three-pod in-DC remote ba run failed (${swm_fmt_status(receipt.status_code)}): ${swm_redact_diagnostic(receipt.stdout, receipt.stderr)}")
+    }
+    let run_json = j_parse(receipt.stdout)?
+    let ok_v = j_bool_at(run_json, "ok") ?? false
+    let remote_v = j_bool_at(run_json, "remote") ?? false
+    if !ok_v || !remote_v {
+        fail cerr("remote ba run receipt not ok/remote: ${j_encode(run_json)}")
+    }
+    let rendered_opt: Option<u64> = match j_ptr(run_json, "/sequence/frames_rendered") {
+        .Some(v) => v.as_u64(),
+        .None => .None
+    }
+    let rendered_matches = match rendered_opt {
+        .Some(v) => v == frames.to_u64(),
+        .None => false
+    }
+    if !rendered_matches {
+        fail cerr("remote ba run did not render ${frames} frames: ${j_encode(run_json)}")
+    }
+    let hashes = swm_audit_png_sequence(out_dir, frames, width, height)?
+    let idx: u64 = 1u64
+    while idx <= frames.to_u64() {
+        let name = "frame_${fmt_u64_pad(idx, 4u64)}.png"
+        let frame_path = path_join(out_dir, name)
+        let data = fs_read(frame_path)?
+        let img = png_decode_rgba(data.view_of())?
+        let nonblack = false
+        let pi: u64 = 0u64
+        while pi + 3u64 < img.pixels.len() {
+            if img.pixels[pi] > 8u8 || img.pixels[pi + 1u64] > 8u8 || img.pixels[pi + 2u64] > 8u8 {
+                nonblack = true
+                break
+            }
+            pi = pi + 4u64
+        }
+        if !nonblack {
+            fail cerr("frame ${idx} is black")
+        }
+        idx = idx + 1u64
+    }
+
+    let home_bake_bytes_sent = match j_u64_at(run_json, "home_bake_bytes_sent") {
+        .Some(v) => v,
+        .None => fail cerr("receipt missing home_bake_bytes_sent")
+    }
+    let home_bake_bytes_recv = match j_u64_at(run_json, "home_bake_bytes_recv") {
+        .Some(v) => v,
+        .None => fail cerr("receipt missing home_bake_bytes_recv")
+    }
+    if home_bake_bytes_sent != 0u64 || home_bake_bytes_recv != 0u64 {
+        fail cerr("Home bake bytes must be zero in both directions, got sent=${home_bake_bytes_sent} recv=${home_bake_bytes_recv}")
+    }
+
+    env.pause(250u64)?
+    let snap = env.status_snapshot()?
+    let job = match swp_find_complete_job(snap, frames) {
+        .Some(j) => j,
+        .None => fail cerr("missing completed in-DC run in status snapshot: ${j_encode(snap)}")
+    }
+    let home_scene_bytes_sent = match j_u64_at(job, "home_scene_bytes_sent") {
+        .Some(v) => v,
+        .None => fail cerr("status job missing home_scene_bytes_sent")
+    }
+    let peer_bytes_transferred = match j_u64_at(job, "peer_bytes_transferred") {
+        .Some(v) => v,
+        .None => fail cerr("status job missing peer_bytes_transferred")
+    }
+    if home_scene_bytes_sent != 0u64 {
+        fail cerr("Home render scene bytes sent must be zero, got ${home_scene_bytes_sent}")
+    }
+    if peer_bytes_transferred == 0u64 {
+        fail cerr("expected pod-to-pod transfer during pinned in-DC render, got 0")
+    }
+
+    for worker in mut workers {
+        worker.kill_abruptly()
+    }
+    for id in ids {
+        let _ = try {
+            let _r = env.admin_ok(["health", id.clone(), "terminated"])?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+    }
+
+    let out = j_obj()
+    j_set(mut out, "fail_closed_without_workers", j_bool(true))
+    j_set(mut out, "workers", j_u64(ids.len()))
+    j_set(mut out, "frames_audited", j_u64(hashes.len()))
+    j_set(mut out, "width", j_u64(width.to_u64()))
+    j_set(mut out, "height", j_u64(height.to_u64()))
+    j_set(mut out, "home_bake_bytes_sent", j_u64(home_bake_bytes_sent))
+    j_set(mut out, "home_bake_bytes_recv", j_u64(home_bake_bytes_recv))
+    j_set(mut out, "home_scene_bytes_sent", j_u64(home_scene_bytes_sent))
+    j_set(mut out, "peer_bytes_transferred", j_u64(peer_bytes_transferred))
+    j_set(mut out, "logical_bytes", j_u64(j_u64_at(run_json, "logical_bytes") ?? 0u64))
+    j_set(mut out, "cas_new_bytes", j_u64(j_u64_at(run_json, "cas_new_bytes") ?? 0u64))
+    j_set(mut out, "cas_reused_bytes", j_u64(j_u64_at(run_json, "cas_reused_bytes") ?? 0u64))
+    j_set(mut out, "input_bytes_uploaded", j_u64(j_u64_at(run_json, "input_bytes_uploaded") ?? 0u64))
+    j_set(mut out, "sha256", j_str_vec(hashes.view_of()))
+    out
+}

@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+@derive(Eq)
+pub struct Args {
+    pub json: bool
+    pub markdown: bool
+    pub toy_only: bool
+    pub scene_only: bool
+    pub heavy: bool
+    pub cycles: bool
+    pub strict: bool
+    pub keep: bool
+    pub no_probe: bool
+    pub gpu: bool
+    pub repeat: u64
+    pub scene: Option<str>
+    pub out_dir: Option<str>
+    pub init_probe: Option<bool>
+    pub help: bool
+}
+
+pub fn Args.default() -> Args {
+    Args {
+        json: false,
+        markdown: false,
+        toy_only: false,
+        scene_only: false,
+        heavy: false,
+        cycles: false,
+        strict: false,
+        keep: false,
+        no_probe: false,
+        gpu: false,
+        repeat: 5u64,
+        scene: .None,
+        out_dir: .None,
+        init_probe: .None,
+        help: false,
+    }
+}
+
+pub fn cli_parse(raw: [str]) -> Args fails { BenchError } {
+    let args = Args.default()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg = raw[i]
+        if arg == "--json" {
+            args.json = true
+        } else if arg == "--md" || arg == "--markdown" {
+            args.markdown = true
+        } else if arg == "--toy-only" {
+            args.toy_only = true
+        } else if arg == "--scene-only" {
+            args.scene_only = true
+        } else if arg == "--heavy" {
+            args.heavy = true
+        } else if arg == "--cycles" {
+            args.cycles = true
+        } else if arg == "--strict" {
+            args.strict = true
+        } else if arg == "--keep" {
+            args.keep = true
+        } else if arg == "--no-probe" {
+            args.no_probe = true
+        } else if arg == "--gpu" {
+            args.gpu = true
+        } else if arg == "--no-gpu" {
+            args.gpu = false
+        } else if arg == "--help" || arg == "-h" {
+            args.help = true
+        } else if arg == "--repeat" {
+            if i + 1u64 >= raw.len() {
+                fail berr("--repeat needs a value")
+            }
+            args.repeat = cli_parse_repeat(raw[i + 1u64])?
+            i = i + 1u64
+        } else if arg == "--scene" {
+            if i + 1u64 >= raw.len() {
+                fail berr("--scene needs a path")
+            }
+            args.scene = .Some(raw[i + 1u64].clone())
+            i = i + 1u64
+        } else if arg == "--out-dir" {
+            if i + 1u64 >= raw.len() {
+                fail berr("--out-dir needs a path")
+            }
+            args.out_dir = .Some(raw[i + 1u64].clone())
+            i = i + 1u64
+        } else if arg == "--init-probe" {
+            if i + 1u64 >= raw.len() {
+                fail berr("--init-probe needs gpu or nogpu")
+            }
+            let value: str = raw[i + 1u64].clone()
+            if value == "gpu" {
+                args.init_probe = .Some(true)
+            } else if value == "nogpu" {
+                args.init_probe = .Some(false)
+            } else {
+                fail berr("--init-probe expects gpu or nogpu, got ${str_debug(value)}")
+            }
+            i = i + 1u64
+        } else if arg.starts_with("--repeat=") {
+            let value: view str = arg[9u64..arg.len()]
+            args.repeat = cli_parse_repeat(value.to_owned())?
+        } else if arg.starts_with("--scene=") {
+            let value: view str = arg[8u64..arg.len()]
+            args.scene = .Some(value.to_owned())
+        } else if arg.starts_with("--out-dir=") {
+            let value: view str = arg[10u64..arg.len()]
+            args.out_dir = .Some(value.to_owned())
+        } else if arg.starts_with("-") {
+            fail berr("unknown flag ${str_debug(arg)}; run with --help")
+        } else {
+            fail berr("unexpected positional argument ${str_debug(arg)}; run with --help")
+        }
+        i = i + 1u64
+    }
+    if args.toy_only && args.scene_only {
+        fail berr("--toy-only and --scene-only are mutually exclusive")
+    }
+    if args.json && args.markdown {
+        fail berr("--json and --md are mutually exclusive")
+    }
+    args
+}
+
+priv fn cli_parse_repeat(value: str) -> u64 fails { BenchError } {
+    let bytes = std.bytes.of_str(value)
+    let start: u64 = 0u64
+    if bytes.len() > 0u64 && bytes[0] == '+' {
+        start = 1u64
+    }
+    if start >= bytes.len() {
+        fail berr("--repeat expects an integer, got ${str_debug(value)}")
+    }
+    let n: u64 = 0u64
+    let j: u64 = start
+    while j < bytes.len() {
+        let b = bytes[j]
+        if b < '0' || b > '9' {
+            fail berr("--repeat expects an integer, got ${str_debug(value)}")
+        }
+        let d: u64 = (b - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10u64 {
+            fail berr("--repeat expects an integer, got ${str_debug(value)}")
+        }
+        n = n * 10u64 + d
+        j = j + 1u64
+    }
+    if n == 0u64 || n > 100u64 {
+        fail berr("--repeat must be between 1 and 100")
+    }
+    n
+}
+
+pub fn cli_usage() -> str {
+    r#"ba-bench - reproducible Baku benchmarks (toy scene + any .blend)
+
+USAGE:
+    ba-bench [OPTIONS]
+    ba-bench eval [EVAL OPTIONS]   (run `ba-bench eval --help`)
+
+By default the benchmark is GPU-free: no GPU context is created and no renders
+run. Pass --gpu when the GPU is free to add Workbench, EEVEE and optional Cycles
+measurements.
+
+OPTIONS:
+    --json             machine-readable report (one JSON object) and nothing else
+    --md               Markdown table instead of the ASCII table
+    --gpu              enable GPU init and render benchmarks (default: off)
+    --no-gpu           explicit GPU-free mode (the default)
+    --toy-only         skip the external scene
+    --scene-only       skip the synthetic toy scene
+    --heavy            with --gpu, add the 16-frame 1080p 12spp sequence
+    --cycles           with --gpu, also measure each available Cycles GPU backend at 320x180
+    --repeat N         timing repetitions for medians (1..100, default 5)
+    --scene PATH       any .blend to measure (default: $BA_BENCH_SCENE; skipped when unset)
+    --out-dir DIR      keep renders here (default: a temp dir removed afterwards)
+    --keep             do not remove the default output directory
+    --no-probe         skip the child-process init probes
+    --strict           exit 2 if any measured metric misses its target
+    -h, --help         show this help
+
+Each metric's target is set where it is measured. Renders are tiny (320x180, 4 samples)
+except with --heavy. GPU metrics are skipped, not failed, in GPU-free mode.
+
+"#
+}

@@ -1,0 +1,1703 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Faithful port of crates/ba-bench/src/eval/oracle.rs lines 2104-3448:
+// linked-master/continuity/blue-to-red oracle checks, PointCloud blend
+// inspection, lookdev scene check, warm-session telemetry, ustar tar builder,
+// loopback HTTP fixture server and farm extension registration check.
+
+priv fn ob_pass(name: str, detail: str) -> OracleCheck {
+    OracleCheck.pass(name, detail)
+}
+
+priv fn ob_fail(name: str, detail: str) -> OracleCheck {
+    OracleCheck.fail(name, detail)
+}
+
+priv fn ob_find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(s, needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn ob_parse_json_opt(s: str) -> Option<std.json.Value> {
+    try {
+        .Some(j_parse(s)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+}
+
+priv fn ob_canonical_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(path_canonical(p)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+}
+
+priv fn ob_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn ob_signed_f64(x: f64, dec: u8) -> str {
+    let s = fmt_f64(x, dec)
+    if s.starts_with("-") {
+        return s
+    }
+    "+${s}"
+}
+
+priv fn ob_vec3_debug(v: [f64; 3]) -> str {
+    "[${fmt_f64_shortest(v[0])}, ${fmt_f64_shortest(v[1])}, ${fmt_f64_shortest(v[2])}]"
+}
+
+priv fn ob_vec3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn ob_vec3_len(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+// -- linked master override ------------------------------------------------------------
+
+pub fn check_linked_master_override(
+    name: str,
+    master_path: str,
+    shot_path: str,
+    root_name: str,
+) -> OracleCheck needs { std.sys.Fs } {
+    let master_bytes = try {
+        fs_read(master_path)?
+    } catch {
+        e => return ob_fail(name, "read ${master_path}: ${e.message}")
+    }
+    let shot_bytes = try {
+        fs_read(shot_path)?
+    } catch {
+        e => return ob_fail(name, "read ${shot_path}: ${e.message}")
+    }
+    let master = try {
+        BlendFile.parse(master_bytes.view_of())?
+    } catch {
+        e => return ob_fail(name, "parse ${master_path}: ${e.message}")
+    }
+    let shot = try {
+        BlendFile.parse(shot_bytes.view_of())?
+    } catch {
+        e => return ob_fail(name, "parse ${shot_path}: ${e.message}")
+    }
+
+    let master_root_old: u64 = 0u64
+    let have_root = false
+    let root_ids = master.ids("OB")
+    let r_i: u64 = 0u64
+    while r_i < root_ids.len() {
+        let ob_old = root_ids[r_i]
+        if master.field_ptr(ob_old, "id.lib") == 0u64 && master.id_name(ob_old) == root_name {
+            master_root_old = ob_old
+            have_root = true
+            break
+        }
+        r_i = r_i + 1u64
+    }
+    if !have_root {
+        return ob_fail(name, "master ${master_path} has no local object ${str_debug(root_name)}")
+    }
+
+    let children_by_parent = Map.new<u64, Vec<(u64, str)>>()
+    let master_name_by_old = Map.new<u64, str>()
+    let ob_ids = master.ids("OB")
+    let oi: u64 = 0u64
+    while oi < ob_ids.len() {
+        let ob_old = ob_ids[oi]
+        oi = oi + 1u64
+        if master.field_ptr(ob_old, "id.lib") != 0u64 {
+            continue
+        }
+        let ob_name = master.id_name(ob_old)
+        master_name_by_old.put(ob_old, ob_name.clone())
+        let parent = master.field_ptr(ob_old, "parent")
+        if parent != 0u64 {
+            match children_by_parent.get_cloned(parent) {
+                .Some(kids) => {
+                    kids.push((ob_old, ob_name.clone()))
+                    children_by_parent.put(parent, kids)
+                }
+                .None => {
+                    let kids = Vec.new<(u64, str)>()
+                    kids.push((ob_old, ob_name.clone()))
+                    children_by_parent.put(parent, kids)
+                }
+            }
+        }
+    }
+
+    let expected_parent_name = Map.new<str, str>()
+    let descendants = Vec.new<str>()
+    let seen = Set.new<u64>()
+    let queue = Vec.new<u64>()
+    seen.insert(master_root_old)
+    queue.push(master_root_old)
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let p = queue[qi]
+        qi = qi + 1u64
+        let p_name: str = master_name_by_old.get_cloned(p) ?? ""
+        match children_by_parent.get_cloned(p) {
+            .Some(kids) => {
+                let ki: u64 = 0u64
+                while ki < kids.len() {
+                    let kid = kids[ki]
+                    ki = ki + 1u64
+                    if seen.insert(kid.0) {
+                        expected_parent_name.put(kid.1.clone(), p_name.clone())
+                        descendants.push(kid.1.clone())
+                        queue.push(kid.0)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if descendants.len() == 0u64 {
+        return ob_fail(name, "master ${master_path} object ${str_debug(root_name)} has no parented child objects")
+    }
+
+    let master_canon = try {
+        path_canonical(master_path)?
+    } catch {
+        e => return ob_fail(name, "canonicalize ${master_path}: ${e.message}")
+    }
+
+    let libs = shot.libraries()
+    let found_lib: Option<BlendLibrary> = .None
+    let li: u64 = 0u64
+    while li < libs.len() {
+        let lib = libs[li]
+        let resolved = resolve_library_path(.Some(shot_path.clone()), lib.path)
+        if ob_canonical_opt(resolved) is .Some(c) {
+            if c == master_canon {
+                found_lib = .Some(lib.clone())
+                break
+            }
+        }
+        li = li + 1u64
+    }
+    let lib = match found_lib {
+        .Some(l) => l,
+        .None => {
+            let found_paths = Vec.new<str>()
+            let fi: u64 = 0u64
+            while fi < libs.len() {
+                found_paths.push(libs[fi].path.clone())
+                fi = fi + 1u64
+            }
+            return ob_fail(name, "shot ${shot_path} has no Library (LI) resolving to ${master_path} (found: ${str_vec_debug(found_paths.view_of())})")
+        }
+    }
+
+    let linked_by_name = Map.new<str, u64>()
+    let override_by_ref = Map.new<u64, (u64, u64)>()
+    let shot_ob_ids = shot.ids("OB")
+    let si: u64 = 0u64
+    while si < shot_ob_ids.len() {
+        let ob_old = shot_ob_ids[si]
+        si = si + 1u64
+        let lib_ptr = shot.field_ptr(ob_old, "id.lib")
+        if lib_ptr == lib.old {
+            linked_by_name.put(shot.id_name(ob_old), ob_old)
+        } else if lib_ptr == 0u64 {
+            match shot.follow(ob_old, "id.override_library") {
+                .Some(ov_idx) => {
+                    if ov_idx < shot.blocks.len() {
+                        let ov_old = shot.blocks[ov_idx].old
+                        let ref_old = shot.field_ptr(ov_old, "reference")
+                        if ref_old != 0u64 {
+                            override_by_ref.put(ref_old, (ob_old, shot.field_ptr(ob_old, "parent")))
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let linked_root = match linked_by_name.get_cloned_str(root_name) {
+        .Some(v) => v,
+        .None => return ob_fail(name, "shot ${shot_path} has no linked reference OB ${str_debug(root_name)} from ${str_debug(lib.path)}"),
+    }
+    if !override_by_ref.contains(linked_root) {
+        return ob_fail(name, "shot ${shot_path} has linked OB ${str_debug(root_name)} without a local IDOverrideLibrary override")
+    }
+
+    let di: u64 = 0u64
+    while di < descendants.len() {
+        let child_name = descendants[di]
+        di = di + 1u64
+        let linked_child = match linked_by_name.get_cloned_str(child_name) {
+            .Some(v) => v,
+            .None => return ob_fail(name, "missing linked descendant OB ${str_debug(child_name)} in ${shot_path}"),
+        }
+        let ov_pair = match override_by_ref.get_cloned(linked_child) {
+            .Some(p) => p,
+            .None => return ob_fail(name, "descendant OB ${str_debug(child_name)} in ${shot_path} is missing a local IDOverrideLibrary override"),
+        }
+        let ov_parent = ov_pair.1
+        match expected_parent_name.get_cloned_str(child_name) {
+            .Some(parent_name) => {
+                match linked_by_name.get_cloned_str(parent_name) {
+                    .Some(linked_parent) => {
+                        match override_by_ref.get_cloned(linked_parent) {
+                            .Some(parent_pair) => {
+                                if ov_parent != parent_pair.0 {
+                                    return ob_fail(name, "descendant override ${str_debug(child_name)} is not parented to override ${str_debug(parent_name)}")
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    ob_pass(
+        name,
+        "real Library link ${str_debug(lib.path)} + local overrides for ${str_debug(root_name)} and ${descendants.len()} descendant(s) ${str_vec_debug(descendants.view_of())}",
+    )
+}
+
+// -- continuity and camera cut ---------------------------------------------------------
+
+priv fn ob_open_engine_for_shot(shot_path: str) -> BenchEngine needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+    let eng = BenchEngine.init_default(false)?
+    let open_res: Result<i32, BenchError> = try { .Ok(eng.file_open(shot_path)?) } catch { e => .Err(e) }
+    match open_res {
+        .Ok(_count) => eng,
+        .Err(e) => {
+            eng.close()
+            fail e
+        }
+    }
+}
+
+priv fn ob_continuity_eval(mut eng: BenchEngine, root_name: str, cut_frame: i32, max_jump_m: f64) -> OracleCheck needs { BenchFfi, ba_bridge.Bridge } fails { BenchError } {
+    let fm2 = cut_frame - 2i32
+    let fm1 = cut_frame - 1i32
+    let fc = cut_frame
+    let fp1 = cut_frame + 1i32
+    let p0 = eng.object_world_pos(root_name, 0i32)?
+    let p24 = eng.object_world_pos(root_name, 24i32)?
+    let pm2 = eng.object_world_pos(root_name, fm2)?
+    let pm1 = eng.object_world_pos(root_name, fm1)?
+    let pc = eng.object_world_pos(root_name, fc)?
+    let pp1 = eng.object_world_pos(root_name, fp1)?
+
+    let total = ob_vec3_len(ob_vec3_sub(p24, p0))
+    if total < 0.1f64 {
+        return ob_fail("continuity_across_cut", "${str_debug(root_name)} barely moved across frames 0..24: displacement = ${fmt_f64(total, 4u8)} m (need >= 0.10 m)")
+    }
+    let v_before = ob_vec3_sub(pm1, pm2)
+    let v_cut = ob_vec3_sub(pc, pm1)
+    let v_after = ob_vec3_sub(pp1, pc)
+    let step_cut = ob_vec3_len(v_cut)
+    if step_cut <= 0.0001f64 {
+        return ob_fail("continuity_across_cut", "${str_debug(root_name)} is stationary across cut ${fm1}->${fc}: step = ${fmt_f64(step_cut, 6u8)} m")
+    }
+    let v_expected = [
+        0.5f64 * (v_before[0] + v_after[0]),
+        0.5f64 * (v_before[1] + v_after[1]),
+        0.5f64 * (v_before[2] + v_after[2]),
+    ]
+    let jump = ob_vec3_len(ob_vec3_sub(v_cut, v_expected))
+    if jump >= max_jump_m {
+        return ob_fail(
+            "continuity_across_cut",
+            "discontinuity across cut ${fm1}->${fc}: ${fmt_f64(jump, 4u8)} m (>= ${fmt_f64(max_jump_m, 4u8)} m); p${fm2}=${ob_vec3_debug(pm2)} p${fm1}=${ob_vec3_debug(pm1)} p${fc}=${ob_vec3_debug(pc)} p${fp1}=${ob_vec3_debug(pp1)}",
+        )
+    }
+    ob_pass(
+        "continuity_across_cut",
+        "smooth motion across ${fm2}..${fp1}: total=${fmt_f64(total, 3u8)} m, cut_step=${fmt_f64(step_cut, 4u8)} m, discontinuity=${fmt_f64(jump, 5u8)} m (< ${fmt_f64(max_jump_m, 4u8)} m)",
+    )
+}
+
+priv fn ob_active_marker_camera(bf: BlendFile, frame: i32) -> Option<u64> {
+    let markers = read_scene_timeline_markers(bf)
+    let eligible = Vec.new<(i32, u64, u64)>()
+    let i: u64 = 0u64
+    while i < markers.len() {
+        let m = markers[i]
+        if m.camera_old != 0u64 {
+            match read_camera_info(bf, m.camera_old) {
+                .Some(info) => {
+                    if !info.hide_render {
+                        eligible.push((m.frame, i, m.camera_old))
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    if eligible.len() == 0u64 {
+        return .None
+    }
+    eligible.sort_by { a, b => {
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else if a.0 > b.0 {
+            std.Ordering.Greater
+        } else if a.1 < b.1 {
+            std.Ordering.Less
+        } else if a.1 > b.1 {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    } }
+    let dedup = Vec.new<(i32, u64)>()
+    let j: u64 = 0u64
+    while j < eligible.len() {
+        let f = eligible[j].0
+        let cam = eligible[j].2
+        let dup = if dedup.len() == 0u64 {
+            false
+        } else {
+            dedup[dedup.len() - 1u64].0 == f
+        }
+        if !dup {
+            dedup.push((f, cam))
+        }
+        j = j + 1u64
+    }
+    if dedup.len() == 0u64 {
+        return .None
+    }
+    let pos: u64 = 0u64
+    while pos < dedup.len() && dedup[pos].0 <= frame {
+        pos = pos + 1u64
+    }
+    if pos == 0u64 {
+        .Some(dedup[0].1)
+    } else {
+        .Some(dedup[pos - 1u64].1)
+    }
+}
+
+priv fn ob_camera_cut_check(shot_path: str, cut_frame: i32) -> OracleCheck needs { std.sys.Fs } fails { BenchError } {
+    let bytes = fs_read(shot_path)?
+    let bf = try {
+        BlendFile.parse(bytes.view_of())?
+    } catch {
+        e => fail berr("parse ${shot_path}: ${e.message}")
+    }
+    let f_a = cut_frame - 1i32
+    let f_b = cut_frame
+    let cam_a = match ob_active_marker_camera(bf, f_a) {
+        .Some(c) => c,
+        .None => return ob_fail("camera_cut_switch", "no camera-bound timeline marker active at frame ${f_a}"),
+    }
+    let cam_b = match ob_active_marker_camera(bf, f_b) {
+        .Some(c) => c,
+        .None => return ob_fail("camera_cut_switch", "no camera-bound timeline marker active at frame ${f_b}"),
+    }
+
+    let name_a: str = ""
+    let loc_a: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let rot_a: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let lens_a: f64 = 0.0f64
+    match read_camera_info(bf, cam_a) {
+        .Some(inf) => {
+            name_a = inf.name.clone()
+            loc_a = [inf.loc[0].to_f64(), inf.loc[1].to_f64(), inf.loc[2].to_f64()]
+            rot_a = [inf.rot[0].to_f64(), inf.rot[1].to_f64(), inf.rot[2].to_f64()]
+            lens_a = inf.lens.to_f64()
+        }
+        .None => {}
+    }
+    let name_b: str = ""
+    let loc_b: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let rot_b: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let lens_b: f64 = 0.0f64
+    match read_camera_info(bf, cam_b) {
+        .Some(inf) => {
+            name_b = inf.name.clone()
+            loc_b = [inf.loc[0].to_f64(), inf.loc[1].to_f64(), inf.loc[2].to_f64()]
+            rot_b = [inf.rot[0].to_f64(), inf.rot[1].to_f64(), inf.rot[2].to_f64()]
+            lens_b = inf.lens.to_f64()
+        }
+        .None => {}
+    }
+
+    if cam_a == cam_b {
+        return ob_fail("camera_cut_switch", "frames ${f_a} and ${f_b} resolve to the same camera ${str_debug(name_a)}")
+    }
+    let loc_diff = ob_vec3_len(ob_vec3_sub(loc_a, loc_b))
+    let rot_diff = ob_vec3_len(ob_vec3_sub(rot_a, rot_b))
+    let lens_diff = std.f64.abs(lens_a - lens_b)
+    if loc_diff <= 0.05f64 && rot_diff <= 0.02f64 && lens_diff <= 1.0f64 {
+        return ob_fail(
+            "camera_cut_switch",
+            "cameras ${str_debug(name_a)} and ${str_debug(name_b)} have nearly identical pose/lens (dloc=${fmt_f64(loc_diff, 3u8)}m, drot=${fmt_f64(rot_diff, 3u8)}rad, dlens=${fmt_f64(lens_diff, 2u8)}mm)",
+        )
+    }
+    ob_pass(
+        "camera_cut_switch",
+        "frame ${f_a} (${str_debug(name_a)}, ${fmt_f64(lens_a, 1u8)}mm) -> frame ${f_b} (${str_debug(name_b)}, ${fmt_f64(lens_b, 1u8)}mm), dloc=${fmt_f64(loc_diff, 2u8)}m, drot=${fmt_f64(rot_diff, 2u8)}rad",
+    )
+}
+
+pub fn check_continuity_and_camera_cut(
+    shot_path: str,
+    root_name: str,
+    cut_frame: i32,
+    max_jump_m: f64,
+) -> (OracleCheck, OracleCheck) needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_bridge.Bridge, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    let eng = try {
+        ob_open_engine_for_shot(shot_path)?
+    } catch {
+        e => {
+            let msg = "open ${shot_path}: ${e.message}"
+            return (ob_fail("continuity_across_cut", msg), ob_fail("camera_cut_switch", msg))
+        }
+    }
+    let continuity = try {
+        ob_continuity_eval(mut eng, root_name, cut_frame, max_jump_m)?
+    } catch {
+        e => ob_fail("continuity_across_cut", e.message)
+    }
+    let cam_check = try {
+        ob_camera_cut_check(shot_path, cut_frame)?
+    } catch {
+        e => ob_fail("camera_cut_switch", e.message)
+    }
+    eng.close()
+    (continuity, cam_check)
+}
+
+// -- blue to red pixel shift -----------------------------------------------------------
+
+pub fn check_png_blue_to_red_shift(name: str, before_path: str, after_path: str) -> OracleCheck needs { std.sys.Fs } {
+    let before_bytes = try {
+        fs_read(before_path)?
+    } catch {
+        e => return ob_fail(name, "open ${before_path}: ${e.message}")
+    }
+    let before = try {
+        img_decode_any(before_bytes.view_of())?
+    } catch {
+        e => return ob_fail(name, "open ${before_path}: ${e.message}")
+    }
+    let after_bytes = try {
+        fs_read(after_path)?
+    } catch {
+        e => return ob_fail(name, "open ${after_path}: ${e.message}")
+    }
+    let after = try {
+        img_decode_any(after_bytes.view_of())?
+    } catch {
+        e => return ob_fail(name, "open ${after_path}: ${e.message}")
+    }
+    if before.w != after.w || before.h != after.h {
+        return ob_fail(name, "dimension mismatch: (${before.w}, ${before.h}) vs (${after.w}, ${after.h})")
+    }
+
+    let changed: u64 = 0u64
+    let sum_rb_before: f64 = 0.0f64
+    let sum_rb_after: f64 = 0.0f64
+    let blue_before: u64 = 0u64
+    let red_before: u64 = 0u64
+    let blue_after: u64 = 0u64
+    let red_after: u64 = 0u64
+    let bp = before.pixels
+    let ap = after.pixels
+    let npx = before.w.to_u64() * before.h.to_u64()
+    let i: u64 = 0u64
+    while i < npx {
+        let o = i * 4u64
+        let rb = bp[o].to_f64() / 255.0f64
+        let gb = bp[o + 1u64].to_f64() / 255.0f64
+        let bb = bp[o + 2u64].to_f64() / 255.0f64
+        let ra = ap[o].to_f64() / 255.0f64
+        let ga = ap[o + 1u64].to_f64() / 255.0f64
+        let ba = ap[o + 2u64].to_f64() / 255.0f64
+        let delta = std.f64.abs(ra - rb) + std.f64.abs(ga - gb) + std.f64.abs(ba - bb)
+        if delta > 0.12f64 {
+            changed = changed + 1u64
+            sum_rb_before = sum_rb_before + (rb - bb)
+            sum_rb_after = sum_rb_after + (ra - ba)
+            if bb > rb + 0.08f64 && bb > gb + 0.03f64 {
+                blue_before = blue_before + 1u64
+            }
+            if rb > bb + 0.08f64 && rb > gb + 0.03f64 {
+                red_before = red_before + 1u64
+            }
+            if ba > ra + 0.08f64 && ba > ga + 0.03f64 {
+                blue_after = blue_after + 1u64
+            }
+            if ra > ba + 0.08f64 && ra > ga + 0.03f64 {
+                red_after = red_after + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+
+    if changed < 50u64 {
+        return ob_fail(name, "only ${changed} pixels changed after mutating master material (need >= 50)")
+    }
+    let mean_rb_before = sum_rb_before / changed.to_f64()
+    let mean_rb_after = sum_rb_after / changed.to_f64()
+    if mean_rb_before < -0.08f64 && mean_rb_after > 0.08f64 && blue_before > red_before && red_after > blue_after {
+        ob_pass(
+            name,
+            "${changed} changed px shifted blue->red: mean(R-B) ${ob_signed_f64(mean_rb_before, 3u8)} -> ${ob_signed_f64(mean_rb_after, 3u8)} (blue ${blue_before}->${blue_after}, red ${red_before}->${red_after})",
+        )
+    } else {
+        ob_fail(
+            name,
+            "${changed} changed px did not shift blue->red: mean(R-B) ${ob_signed_f64(mean_rb_before, 3u8)} -> ${ob_signed_f64(mean_rb_after, 3u8)} (blue ${blue_before}->${blue_after}, red ${red_before}->${red_after})",
+        )
+    }
+}
+
+// -- live master propagation -----------------------------------------------------------
+
+priv fn ob_run_ba(
+    ba_bin: str,
+    work_dir: str,
+    runtime_dir: str,
+    daemon_bin: str,
+    device: str,
+    tmp_dir: str,
+    args: [str],
+) -> () needs { BenchOs } fails { BenchError } {
+    let spec = CmdSpec.new(ba_bin)
+    spec.cwd = work_dir.clone()
+    spec.env_set.push(("BAKU_RUNTIME_DIR", runtime_dir.clone()))
+    spec.env_set.push(("BAKU_DAEMON_BIN", daemon_bin.clone()))
+    spec.env_set.push(("BA_OFFLINE", "1"))
+    spec.env_set.push(("TMPDIR", tmp_dir.clone()))
+    spec.env_set.push(("TMP", tmp_dir.clone()))
+    spec.env_set.push(("TEMP", tmp_dir.clone()))
+    if device == "CPU" {
+        spec.env_set.push(("BAKU_GPU", "0"))
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        spec.args.push(args[i].clone())
+        i = i + 1u64
+    }
+    let (code, out_b, err_b) = os_run_output(spec, .None)?
+    if code != 0i32 {
+        let stdout = std.text.from_utf8_lossy(out_b.view_of())
+        let stderr = std.text.from_utf8_lossy(err_b.view_of())
+        let joined = ""
+        let j: u64 = 0u64
+        while j < args.len() {
+            if j > 0u64 {
+                joined.push(" ")
+            }
+            joined.push(args[j])
+            j = j + 1u64
+        }
+        fail berr("ba ${joined} exited ${code}: ${stdout}${stderr}")
+    }
+}
+
+priv fn ob_live_steps(
+    work_dir: str,
+    tmp_dir: str,
+    runtime_dir: str,
+    ba_bin: str,
+    daemon_bin: str,
+    device: str,
+    shot_s: str,
+    render_s: str,
+    mutate_s: str,
+    master_s: str,
+    before_png: str,
+    after_png: str,
+) -> () needs { BenchOs } fails { BenchError } {
+    let session = "oracle-prop"
+    let before_arg = "out=${before_png}"
+    let after_arg = "out=${after_png}"
+    let master_arg = "out=${master_s}"
+
+    let a1 = Vec.new<str>()
+    a1.push("--session")
+    a1.push(session.clone())
+    a1.push("session.open")
+    a1.push("--path")
+    a1.push(shot_s.clone())
+    try {
+        ob_run_ba(ba_bin, work_dir, runtime_dir, daemon_bin, device, tmp_dir, a1.view_of())?
+    } catch {
+        e => fail berr_ctx("open shot (before)", e)
+    }
+
+    let a2 = Vec.new<str>()
+    a2.push("run")
+    a2.push("--session")
+    a2.push(session.clone())
+    a2.push(render_s.clone())
+    a2.push("--")
+    a2.push(before_arg.clone())
+    try {
+        ob_run_ba(ba_bin, work_dir, runtime_dir, daemon_bin, device, tmp_dir, a2.view_of())?
+    } catch {
+        e => fail berr_ctx("pre-mutation render", e)
+    }
+
+    let a3 = Vec.new<str>()
+    a3.push("--session")
+    a3.push(session.clone())
+    a3.push("session.open")
+    a3.push("--path")
+    a3.push(master_s.clone())
+    try {
+        ob_run_ba(ba_bin, work_dir, runtime_dir, daemon_bin, device, tmp_dir, a3.view_of())?
+    } catch {
+        e => fail berr_ctx("open master", e)
+    }
+
+    let a4 = Vec.new<str>()
+    a4.push("run")
+    a4.push("--session")
+    a4.push(session.clone())
+    a4.push(mutate_s.clone())
+    a4.push("--")
+    a4.push(master_arg.clone())
+    try {
+        ob_run_ba(ba_bin, work_dir, runtime_dir, daemon_bin, device, tmp_dir, a4.view_of())?
+    } catch {
+        e => fail berr_ctx("master mutation", e)
+    }
+
+    let a5 = Vec.new<str>()
+    a5.push("--session")
+    a5.push(session.clone())
+    a5.push("session.open")
+    a5.push("--path")
+    a5.push(shot_s.clone())
+    try {
+        ob_run_ba(ba_bin, work_dir, runtime_dir, daemon_bin, device, tmp_dir, a5.view_of())?
+    } catch {
+        e => fail berr_ctx("reopen shot (after)", e)
+    }
+
+    let a6 = Vec.new<str>()
+    a6.push("run")
+    a6.push("--session")
+    a6.push(session.clone())
+    a6.push(render_s.clone())
+    a6.push("--")
+    a6.push(after_arg.clone())
+    try {
+        ob_run_ba(ba_bin, work_dir, runtime_dir, daemon_bin, device, tmp_dir, a6.view_of())?
+    } catch {
+        e => fail berr_ctx("post-mutation render", e)
+    }
+
+    let a7 = Vec.new<str>()
+    a7.push("--session")
+    a7.push(session.clone())
+    a7.push("session.shutdown")
+    let _ = try {
+        ob_run_ba(ba_bin, work_dir, runtime_dir, daemon_bin, device, tmp_dir, a7.view_of())?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+}
+
+priv fn ob_live_impl(
+    name: str,
+    work_dir: str,
+    tmp_dir: str,
+    runtime_dir: str,
+    ba_bin: str,
+    daemon_bin: str,
+    device: str,
+    master_path: str,
+    shot_path: str,
+    shot_bytes: Vec<u8>,
+    frame: u32,
+) -> OracleCheck needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let render_dir = path_join(tmp_dir, "oracle_prop_render")
+    let mutate_dir = path_join(tmp_dir, "oracle_prop_mutate")
+    try {
+        fs_mkdir_all(render_dir)?
+        fs_mkdir_all(mutate_dir)?
+    } catch {
+        e => fail berr("create oracle temp dirs: ${e.message}")
+    }
+    let render_script = path_join(render_dir, "main.blood")
+    let mutate_script = path_join(mutate_dir, "main.blood")
+    let before_png = path_join(tmp_dir, "oracle_prop_before.png")
+    let after_png = path_join(tmp_dir, "oracle_prop_after.png")
+
+    let render_src = "use baku;\n\npub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n    let out = baku.arg_str(\"out\", \"prop.png\")\n    let film = baku.Film { width: 256u32, height: 192u32, samples: 8u32, device: \"${device}\" }\n    s.render(film, out, ${frame}u32)?\n}\n"
+    let mutate_src = r#"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let out = baku.arg_str("out", "hero.blend")
+    let mats = s.materials()?
+    for m in mats {
+        let c = m.get_base_color()?
+        if c[2] > c[0] {
+            let _ = m.set_base_color(0.95, 0.03, 0.03)?
+        }
+    }
+    s.save_blend_current(out)?
+}
+"#
+    try {
+        fs_write_text(render_script, render_src)?
+        fs_write_text(mutate_script, mutate_src)?
+    } catch {
+        e => fail berr("write oracle scripts: ${e.message}")
+    }
+
+    ob_live_steps(
+        work_dir,
+        tmp_dir,
+        runtime_dir,
+        ba_bin,
+        daemon_bin,
+        device,
+        shot_path,
+        render_script,
+        mutate_script,
+        master_path,
+        before_png,
+        after_png,
+    )?
+
+    let after_shot = try {
+        fs_read(shot_path)?
+    } catch {
+        e => return ob_fail(name, "re-read ${shot_path}: ${e.message}")
+    }
+    if !bytes_eq(after_shot.view_of(), shot_bytes.view_of()) {
+        return ob_fail(name, "shot.blend was unexpectedly modified during propagation check")
+    }
+
+    check_png_blue_to_red_shift(name, before_png, after_png)
+}
+
+pub fn check_live_master_propagation(
+    name: str,
+    work_dir: str,
+    tmp_dir: str,
+    runtime_dir: str,
+    ba_bin: str,
+    daemon_bin: str,
+    device: str,
+    master_path: str,
+    shot_path: str,
+    frame: u32,
+) -> OracleCheck needs { BenchOs, std.sys.Fs } {
+    let master_bytes = try {
+        fs_read(master_path)?
+    } catch {
+        e => return ob_fail(name, "read ${master_path}: ${e.message}")
+    }
+    let shot_bytes = try {
+        fs_read(shot_path)?
+    } catch {
+        e => return ob_fail(name, "read ${shot_path}: ${e.message}")
+    }
+    let outcome = try {
+        ob_live_impl(
+            name,
+            work_dir,
+            tmp_dir,
+            runtime_dir,
+            ba_bin,
+            daemon_bin,
+            device,
+            master_path,
+            shot_path,
+            shot_bytes,
+            frame,
+        )?
+    } catch {
+        e => ob_fail(name, e.message)
+    }
+    let _ = try {
+        fs_write(master_path, master_bytes.view_of())?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+    outcome
+}
+
+// -- point cloud blend stats -----------------------------------------------------------
+
+pub struct PointCloudBlendStats {
+    pub file_bytes: u64
+    pub total_objects: u64
+    pub total_mesh_verts: u64
+    pub pointcloud_objects: u64
+    pub instance_clouds: u64
+    pub instance_count: u64
+    pub instance_protos: Vec<str>
+    pub missing_protos: Vec<str>
+    pub native_clouds: u64
+    pub native_point_count: u64
+}
+
+priv fn ob_pointcloud_has_axis(data: BlendPointCloud, axis: str) -> bool {
+    let i: u64 = 0u64
+    while i < data.attrs.len() {
+        let attr = data.attrs[i]
+        if attr.name == axis {
+            match attr.values {
+                .Float3(v) => {
+                    if v.len() == data.count {
+                        let all_fin = true
+                        let j: u64 = 0u64
+                        while j < v.len() {
+                            let p = v[j]
+                            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                                all_fin = false
+                                break
+                            }
+                            j = j + 1u64
+                        }
+                        if all_fin {
+                            return true
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn inspect_blend_pointclouds(path: str) -> PointCloudBlendStats needs { std.sys.Fs } fails { BenchError } {
+    let bytes = try {
+        fs_read(path)?
+    } catch {
+        e => fail berr("read ${path}: ${e.message}")
+    }
+    let file_bytes = bytes.len()
+    let blend = try {
+        BlendFile.parse(bytes.view_of())?
+    } catch {
+        e => fail berr("parse ${path}: ${e.message}")
+    }
+
+    let obj_names = Set.new<str>()
+    let total_objects: u64 = 0u64
+    let ob_ids = blend.ids("OB")
+    let oi: u64 = 0u64
+    while oi < ob_ids.len() {
+        let old = ob_ids[oi]
+        oi = oi + 1u64
+        total_objects = total_objects + 1u64
+        obj_names.insert(blend.id_name(old))
+    }
+    let mesh_names = Set.new<str>()
+    let total_mesh_verts: u64 = 0u64
+    let me_ids = blend.ids("ME")
+    let mi: u64 = 0u64
+    while mi < me_ids.len() {
+        let old = me_ids[mi]
+        mi = mi + 1u64
+        mesh_names.insert(blend.id_name(old))
+        let v = read_mesh_vert_count(blend, old)
+        total_mesh_verts = ob_sat_add_u64(total_mesh_verts, v)
+    }
+
+    let stats = PointCloudBlendStats {
+        file_bytes: file_bytes,
+        total_objects: total_objects,
+        total_mesh_verts: total_mesh_verts,
+        pointcloud_objects: 0u64,
+        instance_clouds: 0u64,
+        instance_count: 0u64,
+        instance_protos: Vec.new<str>(),
+        missing_protos: Vec.new<str>(),
+        native_clouds: 0u64,
+        native_point_count: 0u64,
+    }
+
+    let objs = blend.objects()
+    let i: u64 = 0u64
+    while i < objs.len() {
+        let obj = objs[i]
+        i = i + 1u64
+        if obj.ty != "POINTCLOUD" || obj.data == 0u64 {
+            continue
+        }
+        let pt_old = obj.data
+        let pt_is_pointcloud = match blend.get(pt_old) {
+            .Some(pt_idx) => {
+                if pt_idx < blend.blocks.len() && blend.blocks[pt_idx].type_name == "PointCloud" {
+                    true
+                } else {
+                    false
+                }
+            }
+            .None => false,
+        }
+        if !pt_is_pointcloud {
+            continue
+        }
+        stats.pointcloud_objects = stats.pointcloud_objects + 1u64
+        let data = match read_pointcloud_data(blend, pt_old) {
+            .Some(d) => d,
+            .None => continue,
+        }
+        if data.count == 0u64 || data.positions.len() != data.count || data.radii.len() != data.count {
+            continue
+        }
+        let pos_ok = true
+        let pi: u64 = 0u64
+        while pi < data.positions.len() {
+            let p = data.positions[pi]
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                pos_ok = false
+                break
+            }
+            pi = pi + 1u64
+        }
+        if !pos_ok {
+            continue
+        }
+        let rad_ok = true
+        let ri: u64 = 0u64
+        while ri < data.radii.len() {
+            let r = data.radii[ri]
+            if !r.is_finite() || r < 0.0f32 {
+                rad_ok = false
+                break
+            }
+            ri = ri + 1u64
+        }
+        if !rad_ok {
+            continue
+        }
+
+        let proto_opt: Option<str> = match read_idprop_str(blend, pt_old, "baku_instance_proto") {
+            .Some(s) => {
+                if s.len() > 0u64 {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+        let proto_mesh: Option<str> = match read_idprop_str(blend, pt_old, "baku_instance_mesh") {
+            .Some(s) => {
+                if s.len() > 0u64 {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+
+        let has_pos_radius = false
+        let rj: u64 = 0u64
+        while rj < data.radii.len() {
+            if data.radii[rj] > 0.0f32 {
+                has_pos_radius = true
+                break
+            }
+            rj = rj + 1u64
+        }
+
+        match proto_opt {
+            .Some(proto_name) => {
+                if ob_pointcloud_has_axis(data, ".baku_inst_x")
+                    && ob_pointcloud_has_axis(data, ".baku_inst_y")
+                    && ob_pointcloud_has_axis(data, ".baku_inst_z")
+                {
+                    let resolved = obj_names.contains_str(proto_name)
+                    let counted = false
+                    if resolved {
+                        stats.instance_clouds = stats.instance_clouds + 1u64
+                        stats.instance_count = ob_sat_add_u64(stats.instance_count, data.count)
+                        stats.instance_protos.push(proto_name.clone())
+                        counted = true
+                    }
+                    if !counted {
+                        match proto_mesh {
+                            .Some(m) => {
+                                if mesh_names.contains_str(m) {
+                                    stats.instance_clouds = stats.instance_clouds + 1u64
+                                    stats.instance_count = ob_sat_add_u64(stats.instance_count, data.count)
+                                    stats.instance_protos.push(proto_name.clone())
+                                    counted = true
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    if !counted {
+                        stats.missing_protos.push(proto_name.clone())
+                    }
+                }
+            }
+            .None => {
+                if has_pos_radius {
+                    stats.native_clouds = stats.native_clouds + 1u64
+                    stats.native_point_count = ob_sat_add_u64(stats.native_point_count, data.count)
+                }
+            }
+        }
+    }
+
+    stats
+}
+
+// -- lookdev scene check ---------------------------------------------------------------
+
+pub fn check_blend_lookdev_scene(
+    name: str,
+    path: str,
+    required_objects: [str],
+    min_lights: u64,
+    min_materials: u64,
+) -> OracleCheck needs { std.sys.Fs } {
+    let bytes = try {
+        fs_read(path)?
+    } catch {
+        e => return ob_fail(name, "read ${path}: ${e.message}")
+    }
+    let blend = try {
+        BlendFile.parse(bytes.view_of())?
+    } catch {
+        e => return ob_fail(name, "parse ${path}: ${e.message}")
+    }
+
+    let names = Vec.new<str>()
+    let lights: u64 = 0u64
+    let cameras: u64 = 0u64
+    let objs = blend.objects()
+    let i: u64 = 0u64
+    while i < objs.len() {
+        let obj = objs[i]
+        i = i + 1u64
+        names.push(obj.name.clone())
+        if obj.ty == "LIGHT" {
+            lights = lights + 1u64
+        } else if obj.ty == "CAMERA" {
+            cameras = cameras + 1u64
+        }
+    }
+    let materials = blend.ids("MA").len()
+
+    let missing = Vec.new<str>()
+    let ri: u64 = 0u64
+    while ri < required_objects.len() {
+        let req = required_objects[ri]
+        ri = ri + 1u64
+        let found = false
+        let ni: u64 = 0u64
+        while ni < names.len() {
+            if names[ni] == req {
+                found = true
+                break
+            }
+            ni = ni + 1u64
+        }
+        if !found {
+            missing.push(req.clone())
+        }
+    }
+    if missing.len() > 0u64 {
+        return ob_fail(name, "missing required objects: ${str_vec_debug(missing.view_of())}")
+    }
+
+    let dupes = Vec.new<str>()
+    let rj: u64 = 0u64
+    while rj < required_objects.len() {
+        let req = required_objects[rj]
+        rj = rj + 1u64
+        let prefix = "${req}."
+        let nk: u64 = 0u64
+        while nk < names.len() {
+            let n = names[nk]
+            nk = nk + 1u64
+            if n.starts_with(prefix) {
+                let suffix = n[prefix.len()..n.len()]
+                if suffix.len() > 0u64 {
+                    let all_digits = true
+                    let bi: u64 = 0u64
+                    while bi < suffix.len() {
+                        if !std.text.is_ascii_digit(suffix.byte(bi)) {
+                            all_digits = false
+                            break
+                        }
+                        bi = bi + 1u64
+                    }
+                    if all_digits {
+                        dupes.push(n.clone())
+                    }
+                }
+            }
+        }
+    }
+    if dupes.len() > 0u64 {
+        return ob_fail(name, "duplicate objects detected (full rebuild into warm session instead of delta edit): ${str_vec_debug(dupes.view_of())}")
+    }
+    if cameras == 0u64 {
+        return ob_fail(name, "scene has 0 Camera objects")
+    }
+    if lights < min_lights {
+        return ob_fail(name, "expected >= ${min_lights} Light object(s), found ${lights}")
+    }
+    if materials < min_materials {
+        return ob_fail(name, "expected >= ${min_materials} Material datablock(s), found ${materials}")
+    }
+    ob_pass(
+        name,
+        "clean scene (${bytes.len()} bytes, ${names.len()} objects, ${cameras} cam, ${lights} light(s), ${materials} mat(s), 0 duplicates)",
+    )
+}
+
+// -- warm session telemetry ------------------------------------------------------------
+
+pub struct BaInvocation {
+    pub is_run: bool
+    pub is_render_frame: bool
+    pub is_shutdown: bool
+    pub session: Option<str>
+    pub is_workbench: bool
+    pub render_target: Option<str>
+}
+
+pub struct WarmSessionTelemetry {
+    pub invocations: Vec<BaInvocation>
+    pub envelope_sessions: Vec<str>
+    pub worker_pids: Vec<u32>
+}
+
+priv fn ob_extract_worker_pids(text: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let needle = "worker_pid"
+    let rest: str = text.clone()
+    loop {
+        let idx = match ob_find_opt(rest, needle) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let after = rest[idx + needle.len()..rest.len()].clone()
+        let start: u64 = 0u64
+        while start < after.len() {
+            let b = after.byte(start)
+            if b == 34u8 || b == 39u8 || b == 58u8 || b == 61u8 || std.text.is_ascii_space(b) {
+                start = start + 1u64
+            } else {
+                break
+            }
+        }
+        let d: u64 = start
+        while d < after.len() && std.text.is_ascii_digit(after.byte(d)) {
+            d = d + 1u64
+        }
+        if d > start {
+            let digits = after[start..d].clone()
+            if parse_u32_opt(digits) is .Some(pid) {
+                if pid > 0u32 {
+                    out.push(pid)
+                }
+            }
+        }
+        rest = after
+    }
+    out
+}
+
+priv fn ob_strip_cmd_prefix(line: str) -> Option<str> {
+    let t = std.text.trim(line)
+    if t.starts_with("$ ") {
+        return .Some(t[2u64..t.len()].clone())
+    }
+    if t.starts_with("cmd:") {
+        return .Some(std.text.trim_start(t[4u64..t.len()].clone()))
+    }
+    if t.starts_with("> ") {
+        return .Some(t[2u64..t.len()].clone())
+    }
+    .None
+}
+
+priv fn ob_trim_tok(t: str) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = t.len()
+    while lo < hi {
+        let b = t.byte(lo)
+        if b == 39u8 || b == 34u8 || b == 40u8 || b == 41u8 || b == 96u8 {
+            lo = lo + 1u64
+        } else {
+            break
+        }
+    }
+    while hi > lo {
+        let b = t.byte(hi - 1u64)
+        if b == 39u8 || b == 34u8 || b == 40u8 || b == 41u8 || b == 96u8 {
+            hi = hi - 1u64
+        } else {
+            break
+        }
+    }
+    t[lo..hi].clone()
+}
+
+priv fn ob_base_name(tok: str) -> str {
+    let cut: u64 = 0u64
+    let has_cut = false
+    let i: u64 = 0u64
+    while i < tok.len() {
+        let b = tok.byte(i)
+        if b == 47u8 || b == 92u8 {
+            cut = i + 1u64
+            has_cut = true
+        }
+        i = i + 1u64
+    }
+    if has_cut {
+        tok[cut..tok.len()].clone()
+    } else {
+        tok.clone()
+    }
+}
+
+priv fn ob_split_cmd_segments(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 59u8 || b == 124u8 || b == 38u8 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+priv fn ob_parse_ba_segment(seg: str) -> Option<BaInvocation> {
+    let parts = std.text.split_whitespace(seg)
+    let raw_tokens = Vec.new<str>()
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        let trimmed = ob_trim_tok(parts[pi])
+        pi = pi + 1u64
+        if trimmed.len() > 0u64 {
+            raw_tokens.push(trimmed)
+        }
+    }
+    let idx: u64 = 0u64
+    let found_ba = false
+    while idx < raw_tokens.len() {
+        let tok = raw_tokens[idx]
+        if (tok.starts_with("[") && tok.ends_with("]"))
+            || (std.text.contains(tok, "=") && !tok.starts_with("-"))
+            || tok == "env"
+            || tok == "command"
+            || tok == "time"
+        {
+            idx = idx + 1u64
+            continue
+        }
+        let base = ob_base_name(tok)
+        if base == "ba" || std.text.eq_ignore_ascii_case(base, "ba.exe") {
+            idx = idx + 1u64
+            found_ba = true
+            break
+        }
+        return .None
+    }
+    if !found_ba || idx >= raw_tokens.len() {
+        return .None
+    }
+
+    let inv = BaInvocation {
+        is_run: false,
+        is_render_frame: false,
+        is_shutdown: false,
+        session: .None,
+        is_workbench: false,
+        render_target: .None,
+    }
+    let subcmd: Option<str> = .None
+    while idx < raw_tokens.len() {
+        let tok = raw_tokens[idx]
+        if tok == "--" || tok.starts_with("<<") {
+            break
+        }
+        if tok.starts_with("--session=") {
+            let val = tok[10u64..tok.len()]
+            if val.len() > 0u64 {
+                inv.session = .Some(val.clone())
+            }
+        } else if tok == "--session" {
+            if idx + 1u64 < raw_tokens.len() {
+                let val = raw_tokens[idx + 1u64]
+                if !val.starts_with("-") {
+                    inv.session = .Some(val.clone())
+                    idx = idx + 1u64
+                }
+            }
+        } else if tok.starts_with("--preset=") {
+            let val = tok[9u64..tok.len()]
+            if std.text.eq_ignore_ascii_case(val, "workbench") {
+                inv.is_workbench = true
+            }
+        } else if tok == "--preset" {
+            if idx + 1u64 < raw_tokens.len() {
+                let val = raw_tokens[idx + 1u64]
+                if std.text.eq_ignore_ascii_case(val, "workbench") {
+                    inv.is_workbench = true
+                }
+                idx = idx + 1u64
+            }
+        } else if tok.starts_with("--engine=") {
+            let val = tok[9u64..tok.len()]
+            if std.text.eq_ignore_ascii_case(val, "workbench") {
+                inv.is_workbench = true
+            }
+        } else if tok == "--engine" {
+            if idx + 1u64 < raw_tokens.len() {
+                let val = raw_tokens[idx + 1u64]
+                if std.text.eq_ignore_ascii_case(val, "workbench") {
+                    inv.is_workbench = true
+                }
+                idx = idx + 1u64
+            }
+        } else if tok.starts_with("--render=") {
+            let val = tok[9u64..tok.len()]
+            if val.len() > 0u64 {
+                inv.render_target = .Some(val.clone())
+            }
+        } else if tok.starts_with("--path=") {
+            let val = tok[7u64..tok.len()]
+            if val.len() > 0u64 {
+                inv.render_target = .Some(val.clone())
+            }
+        } else if tok == "--render" || tok == "--path" {
+            if idx + 1u64 < raw_tokens.len() {
+                let val = raw_tokens[idx + 1u64]
+                if !val.starts_with("-") {
+                    inv.render_target = .Some(val.clone())
+                    idx = idx + 1u64
+                }
+            }
+        } else if !tok.starts_with("-") && subcmd is .None {
+            subcmd = .Some(tok.clone())
+        }
+        idx = idx + 1u64
+    }
+
+    match subcmd {
+        .Some(s) => {
+            if s == "run" || s == "program.run" {
+                inv.is_run = true
+            } else if s == "render.frame" {
+                inv.is_render_frame = true
+            } else if s == "session.shutdown" || s == "session.stop" {
+                inv.is_shutdown = true
+            } else {
+                return .None
+            }
+        }
+        .None => return .None,
+    }
+    .Some(inv)
+}
+
+pub fn inspect_warm_session_telemetry(transcript: str) -> WarmSessionTelemetry {
+    let tel = WarmSessionTelemetry {
+        invocations: Vec.new<BaInvocation>(),
+        envelope_sessions: Vec.new<str>(),
+        worker_pids: ob_extract_worker_pids(transcript),
+    }
+    let lines = std.text.lines(transcript)
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line = lines[li]
+        li = li + 1u64
+        match ob_strip_cmd_prefix(line) {
+            .Some(cmd) => {
+                let segs = ob_split_cmd_segments(cmd)
+                let si: u64 = 0u64
+                while si < segs.len() {
+                    match ob_parse_ba_segment(segs[si]) {
+                        .Some(inv) => tel.invocations.push(inv),
+                        .None => {}
+                    }
+                    si = si + 1u64
+                }
+                continue
+            }
+            .None => {}
+        }
+        let trimmed = std.text.trim(line)
+        if trimmed.starts_with("{") {
+            let parsed = ob_parse_json_opt(trimmed)
+            match parsed {
+                .Some(v) => {
+                    let schema_ok = match j_str_at(v, "schema") {
+                        .Some(s) => s == "baku.run/1",
+                        .None => false,
+                    }
+                    let ok_ok = match j_bool_at(v, "ok") {
+                        .Some(b) => b,
+                        .None => false,
+                    }
+                    if schema_ok && ok_ok {
+                        match j_str_at(v, "session") {
+                            .Some(sess) => {
+                                if sess.len() > 0u64 {
+                                    tel.envelope_sessions.push(sess)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    tel
+}
+
+// -- ustar tar builder -----------------------------------------------------------------
+
+priv fn ob_tar_octal(mut header: Vec<u8>, at: u64, width: u64, value: u64) fails { BenchError } {
+    let text = fmt_octal_pad(value, width)
+    if text.len() > width {
+        fail berr("tar octal field overflow for ${value}")
+    }
+    let k: u64 = 0u64
+    while k < text.len() {
+        header[at + k] = text.byte(k)
+        k = k + 1u64
+    }
+    header[at + width] = 0u8
+}
+
+pub fn build_ustar_tar(entries: [(str, u32, Vec<u8>)]) -> Vec<u8> fails { BenchError } {
+    let out = Vec.new<u8>()
+    for entry in entries {
+        let name = entry.0
+        let mode = entry.1
+        let data_len = entry.2.len()
+        if name.len() == 0u64 || name.len() >= 100u64 {
+            fail berr("invalid tar entry name length: ${str_debug(name)}")
+        }
+        let header = Vec.filled(512u64, 0u8)
+        let ni: u64 = 0u64
+        while ni < name.len() {
+            header[ni] = name.byte(ni)
+            ni = ni + 1u64
+        }
+        ob_tar_octal(mut header, 100u64, 7u64, mode.to_u64())?
+        ob_tar_octal(mut header, 108u64, 7u64, 0u64)?
+        ob_tar_octal(mut header, 116u64, 7u64, 0u64)?
+        ob_tar_octal(mut header, 124u64, 11u64, data_len)?
+        ob_tar_octal(mut header, 136u64, 11u64, 0u64)?
+        let sp: u64 = 0u64
+        while sp < 8u64 {
+            header[148u64 + sp] = 32u8
+            sp = sp + 1u64
+        }
+        header[156u64] = 48u8
+        header[257u64] = 117u8
+        header[258u64] = 115u8
+        header[259u64] = 116u8
+        header[260u64] = 97u8
+        header[261u64] = 114u8
+        header[262u64] = 0u8
+        header[263u64] = 48u8
+        header[264u64] = 48u8
+        let checksum: u64 = 0u64
+        for b in header {
+            checksum = checksum + b.to_u64()
+        }
+        let chk_text = fmt_octal_pad(checksum, 6u64)
+        if chk_text.len() > 6u64 {
+            fail berr("tar octal field overflow for ${checksum}")
+        }
+        let ck: u64 = 0u64
+        while ck < chk_text.len() {
+            header[148u64 + ck] = chk_text.byte(ck)
+            ck = ck + 1u64
+        }
+        header[154u64] = 0u8
+        header[155u64] = 32u8
+        out.push_bytes(header.view_of())
+        out.push_bytes(entry.2.view_of())
+        let pad = (512u64 - (data_len % 512u64)) % 512u64
+        let p: u64 = 0u64
+        while p < pad {
+            out.push(0u8)
+            p = p + 1u64
+        }
+    }
+    let z: u64 = 0u64
+    while z < 1024u64 {
+        out.push(0u8)
+        z = z + 1u64
+    }
+    out
+}
+
+// -- loopback HTTP server fixture ------------------------------------------------------
+
+pub struct LoopbackHttpServer {
+    pub url: str
+    pub route: str
+    priv handle: i64
+}
+
+pub fn LoopbackHttpServer.start(route_path: str, body: Vec<u8>, gets_file: Option<str>) -> LoopbackHttpServer needs { BenchOs } fails { BenchError } {
+    let gf = match gets_file {
+        .Some(p) => p,
+        .None => "",
+    }
+    let (handle, port) = os_http_srv_start(route_path, body.view_of(), gf)?
+    let url = "http://127.0.0.1:${port}${route_path}"
+    LoopbackHttpServer {
+        url: url,
+        route: route_path.clone(),
+        handle: handle,
+    }
+}
+
+pub fn LoopbackHttpServer.url(s: LoopbackHttpServer) -> str {
+    s.url.clone()
+}
+
+priv fn loopback_http_gets(s: LoopbackHttpServer) -> u64 needs { BenchOs } {
+    os_http_srv_gets(s.handle)
+}
+
+pub fn LoopbackHttpServer.stop(s: LoopbackHttpServer) needs { BenchOs } {
+    os_http_srv_stop(s.handle)
+}
+
+// -- farm extension registration -------------------------------------------------------
+
+priv fn ob_toml_get(v: toml.Value, key: str) -> Option<toml.Value> {
+    match v {
+        .Table { entries } => {
+            for e in entries {
+                if e.key == key {
+                    return .Some(e.value.clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn ob_toml_get_str(tv_in: toml.Value, key: str) -> Option<str> {
+    match ob_toml_get(tv_in, key) {
+        .Some(tv) => match tv {
+            .Str { v } => .Some(v),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn ob_split_hash(s: str) -> (str, str) {
+    match ob_find_opt(s, "#") {
+        .Some(i) => (s[0u64..i].clone(), s[i + 1u64..s.len()].clone()),
+        .None => (s.clone(), ""),
+    }
+}
+
+pub fn check_farm_ext_registered(
+    name: str,
+    config_path: str,
+    expected_id: str,
+    expected_url: str,
+    expected_sha256: str,
+) -> OracleCheck needs { std.sys.Fs } {
+    let raw = try {
+        fs_read_text(config_path)?
+    } catch {
+        e => return ob_fail(name, "missing ${config_path}: ${e.message}")
+    }
+    let root = try {
+        toml.parse(raw)?
+    } catch {
+        e => return ob_fail(name, "invalid TOML in ${config_path}: line ${e.line} col ${e.col}: ${e.msg}")
+    }
+    let expected_sha = std.text.ascii_lower_str(expected_sha256)
+    let entries_count: u64 = 0u64
+    match ob_toml_get(root, "source") {
+        .Some(tv) => match tv {
+            .Array { items } => {
+                let ii: u64 = 0u64
+                while ii < items.len() {
+                    let item = items[ii]
+                    ii = ii + 1u64
+                    entries_count = entries_count + 1u64
+                    let id = ob_toml_get_str(item, "id") ?? ""
+                    let src = match ob_toml_get_str(item, "source") {
+                        .Some(s) => s,
+                        .None => return ob_fail(name, "invalid TOML in ${config_path}: [[source]] entry missing string source"),
+                    }
+                    if id != expected_id {
+                        continue
+                    }
+                    let pair = ob_split_hash(src)
+                    let base = pair.0
+                    let frag = pair.1
+                    if base != expected_url {
+                        return ob_fail(name, "registered source for ${expected_id} is ${str_debug(base)}, expected ${str_debug(expected_url)}")
+                    }
+                    let has_sha = false
+                    let parts = std.text.split(frag, "&")
+                    let pi: u64 = 0u64
+                    while pi < parts.len() {
+                        let part = parts[pi]
+                        pi = pi + 1u64
+                        if part.starts_with("sha256=") {
+                            let v = part[7u64..part.len()].clone()
+                            if std.text.eq_ignore_ascii_case(v, expected_sha) {
+                                has_sha = true
+                            }
+                        }
+                    }
+                    if !has_sha {
+                        return ob_fail(name, "registered source for ${expected_id} is missing matching sha256=${expected_sha} integrity pin (got ${str_debug(src)})")
+                    }
+                    return ob_pass(name, "registered ${expected_id} -> ${base}#sha256=${expected_sha}")
+                }
+            }
+            _ => {}
+        },
+        .None => {}
+    }
+    ob_fail(name, "${config_path} has no [[source]] entry for ${str_debug(expected_id)} (found ${entries_count} entries)")
+}

@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: MIT
+Package {
+    name: "ba_chaos"
+    version: "0.7.5"
+    entry: "ba_chaos.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "ba_protocol", caps: [.Env, .Fs, .Clock] }
+        Dep { name: "ba_ui_rpc" }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["ba_cos_*"]
+        common: Link {
+            c_sources: ["chaos_os.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+        linux: Link {
+            libs: ["pthread", "dl", "m"]
+        }
+        macos: Link {
+            libs: ["pthread"]
+        }
+        windows: Link {
+            libs: ["advapi32", "bcrypt", "kernel32", "ntdll", "psapi", "shell32", "userenv", "ws2_32"]
+        }
+    }
+}

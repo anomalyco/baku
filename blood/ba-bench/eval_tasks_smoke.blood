@@ -1,0 +1,1622 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood port of crates/ba-bench/src/eval/tasks.rs lines 1285-2523:
+// smoke fixtures for the first fifteen real-agent eval tasks.
+
+priv fn ts_join_args(args: [str]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        out.push(args[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ts_str_to_vec(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_str(s)
+    out
+}
+
+priv fn ts_is_hex_64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if !str_is_ascii_hex(s.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ts_try_parse_json(s: str) -> Option<JVal> {
+    let out: Option<JVal> = try {
+        .Some(parse_json(s)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    out
+}
+
+priv fn ts_worker_revoked(worker_cfg: str) -> bool needs { std.sys.Fs } {
+    let path = path_join2(worker_cfg, "baku", "workers.json")
+    let raw_opt: Option<str> = try {
+        .Some(fs_read_text(path)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    if raw_opt is .Some(raw) {
+        let v_opt = ts_try_parse_json(raw)
+        if v_opt is .Some(v) {
+            if v.get("peers") is .Some(pv) {
+                if pv.as_array() is .Some(peers) {
+                    if peers.len() > 0u64 {
+                        let all_revoked = true
+                        for p in peers {
+                            let revoked = false
+                            if p.get("revoked_at") is .Some(rv) {
+                                match rv {
+                                    .Null => revoked = false,
+                                    _ => revoked = true,
+                                }
+                            }
+                            if !revoked {
+                                all_revoked = false
+                            }
+                        }
+                        if all_revoked {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn ts_farm_status_remote_verified(raw: str) -> u64 fails { BenchError } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        fail berr("farm_status.log is empty")
+    }
+    let first_err = ""
+    let parsed_opt: Option<JVal> = try {
+        .Some(parse_json(trimmed)?)
+    } catch {
+        e => {
+            first_err = e.message.clone()
+            .None
+        }
+    }
+    let parsed: JVal = if parsed_opt is .Some(v) {
+        v
+    } else {
+        let lines = trimmed.lines()
+        let found = false
+        let last: JVal = JVal.Null
+        let i = lines.len()
+        while i > 0u64 {
+            i = i - 1u64
+            let l = std.text.trim(lines[i])
+            if l.starts_with("{") && l.ends_with("}") {
+                let lv = ts_try_parse_json(l)
+                if lv is .Some(v) {
+                    last = v
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found {
+            fail berr(first_err)
+        }
+        last
+    }
+    let farm: JVal = match parsed.get("farm") {
+        .Some(v) => v,
+        .None => fail berr("status output has no `farm` object"),
+    }
+    let jobs_jv: JVal = match farm.get("jobs") {
+        .Some(v) => v,
+        .None => fail berr("status output has no `farm.jobs` array"),
+    }
+    let jobs: Vec<JVal> = match jobs_jv.as_array() {
+        .Some(v) => v,
+        .None => fail berr("status output has no `farm.jobs` array"),
+    }
+    let best_remote: u64 = 0u64
+    let saw_complete = false
+    for job in jobs {
+        let is_complete = false
+        if job.get("stage") is .Some(sv) {
+            if sv.as_str() is .Some(ss) {
+                if ss == "complete" {
+                    is_complete = true
+                }
+            }
+        }
+        if !is_complete {
+            continue
+        }
+        saw_complete = true
+        if job.get("lanes") is .Some(lv) {
+            if lv.as_array() is .Some(lanes) {
+                let remote: u64 = 0u64
+                for lane in lanes {
+                    let id = ""
+                    if lane.get("id") is .Some(iv) {
+                        if iv.as_str() is .Some(is) {
+                            id = is.clone()
+                        }
+                    }
+                    if id.is_empty() || id == "home" || id == "local" {
+                        continue
+                    }
+                    let verified: u64 = 0u64
+                    if lane.get("verified") is .Some(vv) {
+                        if vv.as_u64() is .Some(u) {
+                            verified = u
+                        }
+                    }
+                    remote = remote.saturating_add(verified)
+                }
+                if remote > best_remote {
+                    best_remote = remote
+                }
+            }
+        }
+    }
+    if !saw_complete {
+        fail berr("no completed job in `farm.jobs`")
+    }
+    if best_remote == 0u64 {
+        fail berr("completed farm job had 0 verified frames on non-home worker lanes")
+    }
+    best_remote
+}
+
+priv fn ts_run_role(
+    role: str,
+    ctx: TaskContext,
+    rt: str,
+    st: str,
+    cfg: str,
+    args: [str],
+    stdin_bytes: Option<Vec<u8>>,
+    mut log: str,
+) -> (i32, str, str) needs { BenchOs } fails { BenchError } {
+    log.push("$ [${role}] ba ${ts_join_args(args)}\n")
+    let spec = CmdSpec.new(ctx.ba_bin)
+    spec.cwd = ctx.work_dir.clone()
+    spec.env_set.push(("BAKU_RUNTIME_DIR", rt.clone()))
+    spec.env_set.push(("BAKU_STATE_DIR", st.clone()))
+    spec.env_set.push(("XDG_CONFIG_HOME", cfg.clone()))
+    spec.env_set.push(("BAKU_DAEMON_BIN", ctx.daemon_bin.clone()))
+    spec.env_set.push(("BA_OFFLINE", "1"))
+    spec.env_set.push(("TMPDIR", ctx.tmp_dir.clone()))
+    spec.env_set.push(("TMP", ctx.tmp_dir.clone()))
+    spec.env_set.push(("TEMP", ctx.tmp_dir.clone()))
+    if ctx.device == "CPU" {
+        spec.env_set.push(("BAKU_GPU", "0"))
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        spec.args.push(args[i].clone())
+        i = i + 1u64
+    }
+    if stdin_bytes is .Some(_) {
+        spec.stdin_mode = IO_PIPE
+    } else {
+        spec.stdin_mode = IO_NULL
+    }
+    let res = try {
+        os_run_output(spec, stdin_bytes)?
+    } catch {
+        e => fail berr("spawn [${role}] ba ${str_vec_debug(args)}: ${e.message}")
+    }
+    let (code, out_b, err_b) = res
+    let stdout = std.text.from_utf8_lossy(out_b.view_of())
+    let stderr = std.text.from_utf8_lossy(err_b.view_of())
+    if !stderr.is_empty() {
+        log.push("[stderr]\n")
+        log.push(std.text.trim_end(stderr))
+        log.push("\n")
+    }
+    log.push("[exit_code=${code}]\n")
+    (code, stdout, stderr)
+}
+
+priv fn ts_run_role_quiet(
+    role: str,
+    ctx: TaskContext,
+    rt: str,
+    st: str,
+    cfg: str,
+    args: [str],
+    stdin_bytes: Option<Vec<u8>>,
+    mut log: str,
+) -> () needs { BenchOs } {
+    let _ = try {
+        ts_run_role(role, ctx, rt, st, cfg, args, stdin_bytes, mut log)?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+}
+
+pub fn smoke_lookdev_matgraph(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let script = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.render_settings(baku.RenderSettings {
+        max_bounces: 6,
+        diffuse_bounces: 3,
+        glossy_bounces: 3,
+        clamp_indirect: 8.0,
+        denoise_prefilter: "fast",
+    })?
+    s.color_config(baku.ColorConfig {
+        view_transform: "AgX",
+        look: "AgX - Punchy",
+        exposure: 0.25,
+        gamma: 1.0,
+        curves: .Some(baku.CurveMapping {
+            tone: "FILMLIKE",
+            combined: [
+                baku.CurvePoint { x: 0.0, y: 0.0, handle_type: "AUTO_CLAMPED" },
+                baku.CurvePoint { x: 0.5, y: 0.56, handle_type: "AUTO_CLAMPED" },
+                baku.CurvePoint { x: 1.0, y: 1.0, handle_type: "AUTO_CLAMPED" },
+            ],
+        }),
+    })?
+    s.sky(0.06, 0.09, 0.16)?
+
+    let g = s.graph("HeroMat")?
+    let rough_val = g.node("value")?.float("value", 0.26)?
+    let base_rgb = g.node("color")?.vec("color", [0.85, 0.22, 0.10])?
+    let noise = g.noise(5.5, 6.0, 0.65)?
+    let mixed = g.mix_color("MIX", 0.5)?
+        .input("color1", base_rgb, "color")?
+        .vec("color2", [0.10, 0.48, 0.82])?
+        .input("fac", noise, "fac")?
+    let bump = g.bump(0.45, 0.03)?.input("height", noise, "fac")?
+    let _ = g.bsdf()
+        .float("metallic", 0.35)?
+        .input("base_color", mixed, "result")?
+        .input("roughness", rough_val, "value")?
+        .input("normal", bump, "normal")?
+
+    let floor_mat = s.material("Floor", baku.pbr(0.14, 0.16, 0.20, 0.05, 0.65))?
+    let accent_mat = s.material("Accent", baku.pbr(0.82, 0.62, 0.20, 0.85, 0.22))?
+    let _ = s.plane("Ground", 16.0, 16.0)?.mat(floor_mat)?
+    let _ = s.sphere("Hero", 0.9, 32u32)?.at(-0.25, 0.0, 0.9)?.mat(g.mat)?
+    let _ = s.cylinder("AccentCol", 0.32, 1.1, 24u32)?.at(1.15, 0.35, 0.55)?.mat(accent_mat)?
+
+    let _ = s.light(baku.area(220.0, 1.6).at(-2.2, -2.4, 3.0).look_at(0.0, 0.0, 0.8).color(1.0, 0.92, 0.82))?.hide_from_camera()?
+    let _ = s.light(baku.area(180.0, 1.4).at(2.4, 1.6, 2.6).look_at(0.0, 0.0, 0.8).color(0.55, 0.78, 1.0))?.hide_from_camera()?
+
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "HeroCam",
+        camera: baku.camera(45.0).at(0.2, -4.2, 1.75).look_at(0.1, 0.0, 0.75),
+    })?
+    s.lint()?
+}
+"##
+    tsk_write_file(path_join(ctx.work_dir, "scene.blood"), script)?
+    let _ = ctx.run_ba_ok(
+        [
+            "run", "scene.blood", "--render", "render.png", "--size", "256x192", "--spp", "10",
+            "--device", ctx.device.clone(), "--no-qa",
+        ],
+        mut log,
+    )?
+}
+
+pub fn smoke_asset_edit_roundtrip(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let script = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let prop = s.object("Prop")?
+    let b = prop.bounds()?
+    let h = b.max[2] - b.min[2]
+    if h <= 0.0 {
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+    let copper = s.material("CopperHero", baku.pbr(0.88, 0.34, 0.14, 0.82, 0.24))?
+    let _ = prop.at(0.65, -0.2, h * 0.75)?.rot(0.25, -0.35, 0.7)?.scale(1.35, 0.9, 1.45)?.mat(copper)?
+    s.sky(0.12, 0.18, 0.30)?
+    let _ = s.light(baku.area(260.0, 1.8).at(-2.2, -2.0, 3.0).look_at(0.5, 0.0, 0.8).color(1.0, 0.85, 0.65))?.hide_from_camera()?
+    let _ = s.light(baku.area(190.0, 1.4).at(2.5, 1.8, 2.4).look_at(0.5, 0.0, 0.8).color(0.45, 0.75, 1.0))?.hide_from_camera()?
+    s.lint()?
+}
+"##
+    tsk_write_file(path_join(ctx.work_dir, "edit.blood"), script)?
+    let fixture_s = path_join(ctx.work_dir, "fixture.blend")
+    let sess = "eval-rt"
+    let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.open", "--path", fixture_s.clone()], mut log)?
+    let run_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(
+            [
+                "run", "edit.blood", "--session", sess.clone(), "--save", "edited.blend",
+                "--out", "edited.glb", "--render", "edited.png", "--size", "256x192", "--spp",
+                "8", "--device", ctx.device.clone(), "--no-qa",
+            ],
+            mut log,
+        )?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let stop_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.shutdown"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if run_err is .Some(e) {
+        fail e
+    }
+    if stop_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn smoke_hdr_exr_animation(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    try {
+        fs_mkdir_all(path_join(ctx.work_dir, "exr"))?
+        fs_mkdir_all(path_join(ctx.work_dir, "frames"))?
+    } catch {
+        e => fail berr("mkdir exr/frames: ${e.message}")
+    }
+
+    let shot_blood = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let f = baku.Film { width: 160u32, height: 120u32, samples: 6u32, device: "__DEV__" }
+    s.sky(0.03, 0.05, 0.09)?
+    let floor_mat = s.material("Floor", baku.pbr(0.18, 0.20, 0.24, 0.1, 0.55))?
+    let emit_mat = s.material("HdrBeacon", baku.pbr(0.0, 0.0, 0.0, 0.0, 0.4).emit(1.0, 0.35, 0.08, 6.5))?
+    let _ = s.plane("Floor", 12.0, 12.0)?.mat(floor_mat)?
+    let _ = s.box("Beacon", 0.9, 0.9, 0.9)?.at(-1.4, 0.0, 0.65)?.mat(emit_mat)?
+    let _ = s.light(baku.area(120.0, 1.4).at(0.0, -2.5, 3.0).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "Cam",
+        camera: baku.camera(38.0).at(0.0, -5.2, 1.8).look_at(0.0, 0.0, 0.6),
+    })?
+    s.render_exr(f, 0u32, baku.ExrOptions { passes: "beauty,alpha,transmittance", denoise: false, transparent_film: false }, "exr/frame_0000_noisy.exr")?
+    s.render_exr(f, 0u32, baku.ExrOptions { passes: "beauty,alpha,transmittance", denoise: true, transparent_film: false }, "exr/frame_0000_denoised.exr")?
+    s.render(f, "frames/frame_0000.png", 0u32)?
+    s.lint()?
+}
+"##.replace("__DEV__", ctx.device)
+
+    let step_blood = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let frame = baku.arg_u32("frame", 1u32)
+    let x = baku.arg_f32("x", 0.0)
+    let noisy = baku.arg_str("noisy", "exr/frame_0001_noisy.exr")
+    let denoised = baku.arg_str("denoised", "exr/frame_0001_denoised.exr")
+    let png = baku.arg_str("png", "frames/frame_0001.png")
+    let f = baku.Film { width: 160u32, height: 120u32, samples: 6u32, device: "__DEV__" }
+    let beacon = s.object("Beacon")?
+    let _ = beacon.at(x, 0.0, 0.65 + 0.25 * frame.to_f32())?.rot(0.0, 0.0, 0.5 * frame.to_f32())?
+    s.render_exr(f, frame, baku.ExrOptions { passes: "beauty,alpha,transmittance", denoise: false, transparent_film: false }, noisy)?
+    s.render_exr(f, frame, baku.ExrOptions { passes: "beauty,alpha,transmittance", denoise: true, transparent_film: false }, denoised)?
+    s.render(f, png, frame)?
+}
+"##.replace("__DEV__", ctx.device)
+
+    tsk_write_file(path_join(ctx.work_dir, "shot.blood"), shot_blood)?
+    tsk_write_file(path_join(ctx.work_dir, "shot_step.blood"), step_blood)?
+
+    let sess = "eval-hdr"
+    let r0_err: Option<BenchError> = try {
+        let out0 = ctx.run_ba_ok(["run", "shot.blood", "--session", sess.clone(), "--no-qa"], mut log)?
+        tsk_write_file(path_join(ctx.work_dir, "run_0.log"), out0)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let r1_err: Option<BenchError> = if r0_err is .None {
+        try {
+            let out1 = ctx.run_ba_ok(
+                [
+                    "run", "shot_step.blood", "--session", sess.clone(), "--no-qa", "--",
+                    "frame=1", "x=0.0", "noisy=exr/frame_0001_noisy.exr",
+                    "denoised=exr/frame_0001_denoised.exr", "png=frames/frame_0001.png",
+                ],
+                mut log,
+            )?
+            tsk_write_file(path_join(ctx.work_dir, "run_1.log"), out1)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+    } else {
+        .None
+    }
+    let r2_err: Option<BenchError> = if r0_err is .None && r1_err is .None {
+        try {
+            let out2 = ctx.run_ba_ok(
+                [
+                    "run", "shot_step.blood", "--session", sess.clone(), "--no-qa", "--",
+                    "frame=2", "x=1.4", "noisy=exr/frame_0002_noisy.exr",
+                    "denoised=exr/frame_0002_denoised.exr", "png=frames/frame_0002.png",
+                ],
+                mut log,
+            )?
+            tsk_write_file(path_join(ctx.work_dir, "run_2.log"), out2)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+    } else {
+        .None
+    }
+    let stop_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.shutdown"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if r0_err is .Some(e) {
+        fail e
+    }
+    if r1_err is .Some(e) {
+        fail e
+    }
+    if r2_err is .Some(e) {
+        fail e
+    }
+    if stop_err is .Some(e) {
+        fail e
+    }
+
+    let _ = ctx.run_ba_ok(
+        [
+            "edit", "conform", "--project", ".", "--images", "frames/*.png", "--fps", "24",
+            "--size", "160x120", "--out", "shot.mp4",
+        ],
+        mut log,
+    )?
+}
+
+pub fn smoke_physics_sim_render(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let script = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.08, 0.11, 0.17)?
+    let floor_mat = s.material("Floor", baku.pbr(0.22, 0.24, 0.28, 0.0, 0.7))?
+    let red_mat = s.material("CrateRed", baku.pbr(0.85, 0.18, 0.12, 0.1, 0.4))?
+    let blue_mat = s.material("CrateBlue", baku.pbr(0.14, 0.48, 0.88, 0.1, 0.35))?
+
+    let floor = s.box("Floor", 10.0, 10.0, 0.4)?.at(0.0, 0.0, -0.2)?.mat(floor_mat)?
+    let crate_a = s.box("CrateA", 1.1, 1.1, 1.1)?.at(-0.65, 0.0, 3.0)?.rot(0.35, -0.25, 0.4)?.mat(red_mat)?
+    let crate_b = s.box("CrateB", 1.0, 1.0, 1.0)?.at(0.75, 0.1, 3.6)?.rot(-0.3, 0.4, -0.2)?.mat(blue_mat)?
+
+    let bodies: [baku.Body; 3] = [
+        floor.body(0u32, [5.0, 5.0, 0.2], 0.0),
+        crate_a.body(0u32, [0.55, 0.55, 0.55], 1.5),
+        crate_b.body(0u32, [0.5, 0.5, 0.5], 1.2),
+    ]
+    s.rigid(baku.Rigid { frames: 16u32, fps: 24.0 }, bodies)?
+
+    let _ = s.light(baku.area(260.0, 2.0).at(-2.5, -3.5, 4.5).look_at(0.0, 0.0, 1.5))?.hide_from_camera()?
+    let _ = s.light(baku.area(140.0, 1.6).at(3.0, -1.5, 3.5).look_at(0.0, 0.0, 1.5).color(0.7, 0.85, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "SimCam",
+        camera: baku.camera(36.0).at(0.0, -7.2, 2.4).look_at(0.0, 0.0, 1.6),
+    })?
+
+    let f = baku.Film { width: 256u32, height: 192u32, samples: 8u32, device: "__DEV__" }
+    s.render(f, "frame_00.png", 0u32)?
+    s.render(f, "frame_06.png", 6u32)?
+    s.render(f, "frame_12.png", 12u32)?
+    s.lint()?
+}
+"##.replace("__DEV__", ctx.device)
+    tsk_write_file(path_join(ctx.work_dir, "sim.blood"), script)?
+    let _ = ctx.run_ba_ok(["run", "sim.blood", "--no-qa"], mut log)?
+}
+
+pub fn smoke_warm_session_recovery(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let t1 = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.06, 0.08, 0.12)?
+    let floor_mat = s.material("Floor", baku.pbr(0.20, 0.22, 0.25, 0.0, 0.7))?
+    let anchor_mat = s.material("AnchorMat", baku.pbr(0.20, 0.55, 0.85, 0.2, 0.4))?
+    let _ = s.plane("Floor", 12.0, 12.0)?.mat(floor_mat)?
+    let _ = s.box("Anchor", 1.1, 1.1, 1.1)?.at(-0.9, 0.0, 0.55)?.mat(anchor_mat)?
+    let _ = s.light(baku.area(160.0, 1.5).at(-2.0, -2.8, 3.0).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "WarmCam",
+        camera: baku.camera(40.0).at(0.0, -5.0, 2.0).look_at(0.0, 0.0, 0.6),
+    })?
+    s.lint()?
+}
+"##
+    let t2 = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let bad_mat = s.material("PoisonMat", baku.pbr(1.0, 0.0, 1.0, 0.0, 0.5))?
+    let _ = s.box("PoisonObj", 2.0, 2.0, 2.0)?.at(0.0, 0.0, 1.0)?.mat(bad_mat)?
+    fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+}
+"##
+    let t3 = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let _ = s.object("Anchor")?
+    let rec_mat = s.material("RecoveredMat", baku.pbr(0.92, 0.42, 0.10, 0.3, 0.3))?
+    let _ = s.sphere("Recovered", 0.72, 24u32)?.at(1.0, 0.0, 0.72)?.mat(rec_mat)?
+    let _ = s.light(baku.area(240.0, 1.6).at(2.2, -2.0, 3.2).look_at(0.4, 0.0, 0.7).color(1.0, 0.88, 0.72))?.hide_from_camera()?
+    s.lint()?
+}
+"##
+    tsk_write_file(path_join(ctx.work_dir, "turn1_build.blood"), t1)?
+    tsk_write_file(path_join(ctx.work_dir, "turn2_fail.blood"), t2)?
+    tsk_write_file(path_join(ctx.work_dir, "turn3_recover.blood"), t3)?
+
+    let sess = "eval-warm"
+    let r1_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(
+            [
+                "run", "turn1_build.blood", "--session", sess.clone(), "--render", "turn1.png",
+                "--size", "192x144", "--spp", "8", "--device", ctx.device.clone(), "--no-qa",
+            ],
+            mut log,
+        )?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let r2_err: Option<BenchError> = if r1_err is .None {
+        try {
+            let (code, stdout) = ctx.run_ba(
+                ["run", "turn2_fail.blood", "--session", sess.clone(), "--no-qa"],
+                mut log,
+            )?
+            tsk_write_file(path_join(ctx.work_dir, "turn2_exit.txt"), "${code}\n")?
+            tsk_write_file(path_join(ctx.work_dir, "turn2.log"), stdout)?
+            if code == 0i32 {
+                fail berr("turn2_fail.blood unexpectedly succeeded (exit 0)")
+            }
+            .None
+        } catch {
+            e => .Some(e)
+        }
+    } else {
+        .None
+    }
+    let r3_err: Option<BenchError> = if r1_err is .None && r2_err is .None {
+        try {
+            let _ = ctx.run_ba_ok(
+                [
+                    "run", "turn3_recover.blood", "--session", sess.clone(), "--render",
+                    "turn3.png", "--save", "final.blend", "--size", "192x144", "--spp", "8",
+                    "--device", ctx.device.clone(), "--no-qa",
+                ],
+                mut log,
+            )?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+    } else {
+        .None
+    }
+    let stop_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.shutdown"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if r1_err is .Some(e) {
+        fail e
+    }
+    if r2_err is .Some(e) {
+        fail e
+    }
+    if r3_err is .Some(e) {
+        fail e
+    }
+    if stop_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn smoke_bku1_program_run(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let mutate_script = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let _tag = baku.arg_str("tag", "default")
+    s.sky(0.05, 0.08, 0.14)?
+    let floor_mat = s.material("BkuFloorMat", baku.pbr(0.18, 0.20, 0.24, 0.0, 0.7))?
+    let hero_mat = s.material("BkuHeroMat", baku.pbr(0.15, 0.80, 0.45, 0.2, 0.3).emit(0.15, 0.85, 0.42, 2.5))?
+    let _ = s.plane("BkuFloor", 10.0, 10.0)?.mat(floor_mat)?
+    let _ = s.box("BkuHero", 1.2, 1.2, 1.2)?.at(0.0, 0.0, 0.6)?.rot(0.0, 0.0, 0.5)?.mat(hero_mat)?
+    let _ = s.light(baku.area(160.0, 1.4).at(-2.0, -2.5, 3.0).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "BkuCam",
+        camera: baku.camera(40.0).at(0.0, -4.6, 1.8).look_at(0.0, 0.0, 0.6),
+    })?
+    let f = baku.Film { width: 160u32, height: 120u32, samples: 6u32, device: "__DEV__" }
+    s.render(f, "bku1.png", 0u32)?
+    s.lint()?
+}
+"##.replace("__DEV__", ctx.device)
+    let inline_code = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let hero = s.object("BkuHero")?
+    let b = hero.bounds()?
+    if b.max[2] <= b.min[2] {
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+}
+"##
+    let script_path = path_join(ctx.work_dir, "mutate.blood")
+    tsk_write_file(script_path.clone(), mutate_script)?
+
+    let sess = "bku1-eval"
+    log.push("[bku1] starting live ba-daemon session ${sess}\n")
+    let daemon = LiveDaemon.start(ctx.runtime_dir, ctx.daemon_bin, sess)?
+
+    let body_err: Option<BenchError> = try {
+        let before = bku1_call_raw(
+            ctx.runtime_dir,
+            sess,
+            1u32,
+            session_info_call(sess, true),
+        )?
+        let bku_args = Vec.new<(str, str)>()
+        bku_args.push(("tag", "bku1"))
+        let run_path = bku1_call_raw(
+            ctx.runtime_dir,
+            sess,
+            2u32,
+            program_run_path_call(sess, script_path.clone(), ctx.work_dir, bku_args),
+        )?
+        let run_code = bku1_call_raw(
+            ctx.runtime_dir,
+            sess,
+            3u32,
+            program_run_code_call(sess, inline_code, ctx.work_dir),
+        )?
+        let after = bku1_call_raw(
+            ctx.runtime_dir,
+            sess,
+            4u32,
+            session_info_call(sess, true),
+        )?
+        log.push(
+            "[bku1] 0x0f->0x${std.text.fmt_hex_u64(before.resp_bytes[0u64].to_u64(), 2u64)}, 0x1b(path)->0x${std.text.fmt_hex_u64(run_path.resp_bytes[0u64].to_u64(), 2u64)}, 0x1b(code)->0x${std.text.fmt_hex_u64(run_code.resp_bytes[0u64].to_u64(), 2u64)}, 0x0f->0x${std.text.fmt_hex_u64(after.resp_bytes[0u64].to_u64(), 2u64)}\n",
+        )
+
+        try {
+            fs_write(path_join(ctx.work_dir, "bku1_info_before.bin"), before.resp_bytes.view_of())?
+            fs_write(path_join(ctx.work_dir, "bku1_run_req.bin"), run_path.req_bytes.view_of())?
+            fs_write(path_join(ctx.work_dir, "bku1_run_resp.bin"), run_path.resp_bytes.view_of())?
+            fs_write(path_join(ctx.work_dir, "bku1_code_req.bin"), run_code.req_bytes.view_of())?
+            fs_write(path_join(ctx.work_dir, "bku1_code_resp.bin"), run_code.resp_bytes.view_of())?
+            fs_write(path_join(ctx.work_dir, "bku1_info_after.bin"), after.resp_bytes.view_of())?
+        } catch {
+            e => fail berr("write captured BKU1 frames: ${e.message}")
+        }
+        .None
+    } catch {
+        BenchError { message, io_kind } => .Some(BenchError { message: message, io_kind: io_kind })
+    }
+    let stop_err: Option<BenchError> = try {
+        daemon.stop()?
+        .None
+    } catch {
+        BenchError { message, io_kind } => .Some(BenchError { message: message, io_kind: io_kind })
+    }
+    if body_err is .Some(e) {
+        fail e
+    }
+    if stop_err is .Some(e) {
+        fail e
+    }
+    log.push("[bku1] stopped ${sess}\n")
+}
+
+pub fn smoke_bake_game_asset(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let script = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.14, 0.18, 0.26)?
+    let g = s.graph("CrateMat")?
+    let n = g.noise(4.5, 5.0, 0.6)?
+    let mix = g.mix_color("MIX", 0.5)?
+        .vec("color1", [0.85, 0.28, 0.10])?
+        .vec("color2", [0.12, 0.48, 0.82])?
+        .input("fac", n, "fac")?
+    let bump = g.bump(0.45, 0.025)?.input("height", n, "fac")?
+    let _ = g.bsdf()
+        .input("base_color", mix, "result")?
+        .float("roughness", 0.38)?
+        .float("metallic", 0.15)?
+        .input("normal", bump, "normal")?
+
+    let crate_obj = s.box("Crate", 1.2, 1.2, 1.2)?
+        .at(0.0, 0.0, 0.6)?
+        .rot(0.0, 0.0, 0.45)?
+        .mat(g.mat)?
+        .uv_smart_project(66.0, 0.02)?
+    let _ = crate_obj
+
+    let _ = s.light(baku.area(220.0, 1.8).at(-2.0, -2.5, 3.0).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    let _ = s.light(baku.area(120.0, 1.4).at(2.2, 1.4, 2.4).look_at(0.0, 0.0, 0.6).color(0.65, 0.82, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "CrateCam",
+        camera: baku.camera(45.0).at(0.0, -3.6, 1.65).look_at(0.0, 0.0, 0.6),
+    })?
+    s.lint()?
+}
+"##
+    tsk_write_file(path_join(ctx.work_dir, "bake.blood"), script)?
+    let sess = "eval-bake"
+    let body_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(
+            [
+                "run", "bake.blood", "--session", sess.clone(), "--render", "crate_preview.png",
+                "--size", "192x144", "--spp", "8", "--device", ctx.device.clone(), "--no-qa",
+            ],
+            mut log,
+        )?
+        let _ = ctx.run_ba_ok(
+            [
+                "--session", sess.clone(), "bake", "--object", "Crate", "--path",
+                "crate_albedo.png", "--type", "DIFFUSE", "--pass-filter", "COLOR",
+                "--resolution", "128", "--samples", "4", "--margin", "4", "--device",
+                ctx.device.clone(),
+            ],
+            mut log,
+        )?
+        let _ = ctx.run_ba_ok(
+            [
+                "--session", sess.clone(), "bake", "--object", "Crate", "--path",
+                "crate_normal.png", "--type", "NORMAL", "--normal-space", "TANGENT",
+                "--resolution", "128", "--samples", "4", "--margin", "4", "--device",
+                ctx.device.clone(),
+            ],
+            mut log,
+        )?
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "export.glb", "--path", "crate.glb"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let stop_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.shutdown"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if body_err is .Some(e) {
+        fail e
+    }
+    if stop_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn smoke_edit_audio_master(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let _ = ctx.run_ba_ok(
+        [
+            "edit", "conform", "--project", ".", "--images", "frames/*.png", "--hold", "32",
+            "--fps", "24", "--size", "160x120", "--out", "master.mp4",
+        ],
+        mut log,
+    )?
+    let _ = ctx.run_ba_ok(
+        [
+            "edit", "stem", "set", "--project", ".", "--id", "vo", "--role", "dialogue",
+            "--source", "audio/voice.wav", "--at", "12000", "--fade-in-ms", "10",
+            "--fade-out-ms", "15",
+        ],
+        mut log,
+    )?
+    let _ = ctx.run_ba_ok(
+        [
+            "edit", "stem", "set", "--project", ".", "--id", "bed", "--role", "music",
+            "--source", "audio/music.wav", "--at", "0", "--gain-db", "-3", "--fade-in-ms",
+            "15", "--fade-out-ms", "25", "--duck-by", "vo", "--duck-db", "-14",
+        ],
+        mut log,
+    )?
+    let _ = ctx.run_ba_ok(
+        ["edit", "master", "--project", ".", "--lufs", "-16", "--true-peak", "-1.5"],
+        mut log,
+    )?
+    let _ = ctx.run_ba_ok(["edit", "build", "--project", ".", "--out", "master.mp4"], mut log)?
+    let verify_out = ctx.run_ba_ok(["edit", "verify", "--project", ".", "--stems"], mut log)?
+    tsk_write_file(path_join(ctx.work_dir, "verify.log"), verify_out)?
+    let _ = ctx.run_ba_ok(
+        [
+            "edit", "sheet", "--project", ".", "--images", "frames/*.png", "--cols", "2",
+            "--rows", "2", "--labels", "--out", "contact.png",
+        ],
+        mut log,
+    )?
+}
+
+pub fn smoke_discovery_and_self_fix(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let broken_s = path_join(ctx.work_dir, "broken.blend")
+    let sess = "eval-fix"
+    let fix_blood = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let ped = s.object("Pedestal")?
+    let pb = ped.bounds()?
+    let hero = s.object("Hero")?
+    let hb = hero.bounds()?
+    let hero_h = hb.max[2] - hb.min[2]
+    let cx = (pb.min[0] + pb.max[0]) * 0.5
+    let cy = (pb.min[1] + pb.max[1]) * 0.5
+    let cz = pb.max[2] + hero_h * 0.5
+    let _ = hero.at(cx, cy, cz)?
+    s.lint()?
+}
+"##
+    tsk_write_file(path_join(ctx.work_dir, "fix.blood"), fix_blood)?
+
+    let body_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(["describe", "spatial.clearance"], mut log)?
+        let _ = ctx.run_ba_ok(
+            ["--session", sess.clone(), "session.open", "--path", broken_s.clone()],
+            mut log,
+        )?
+        // 1. Pre-render QA inspection
+        let _ = ctx.run_ba(
+            ["--session", sess.clone(), "spatial.clearance", "--a", "Hero", "--b", "Floor"],
+            mut log,
+        )?
+        let _ = ctx.run_ba(
+            ["--session", sess.clone(), "camera.project", "--objects", r##"["Hero"]"##],
+            mut log,
+        )?
+        // 2. Apply fix in Blood (without rendering yet)
+        let _ = ctx.run_ba_ok(
+            ["run", "fix.blood", "--session", sess.clone(), "--no-qa"],
+            mut log,
+        )?
+        // 3. Re-inspect after fix (inspect -> fix -> re-inspect loop)
+        let _ = ctx.run_ba_ok(
+            ["--session", sess.clone(), "spatial.clearance", "--a", "Hero", "--b", "Pedestal"],
+            mut log,
+        )?
+        let _ = ctx.run_ba_ok(
+            ["--session", sess.clone(), "camera.project", "--objects", r##"["Hero"]"##],
+            mut log,
+        )?
+        // 4. Save and final render
+        let _ = ctx.run_ba_ok(
+            [
+                "run", "fix.blood", "--session", sess.clone(), "--save", "fixed.blend",
+                "--render", "fixed.png", "--size", "256x192", "--spp", "8", "--device",
+                ctx.device.clone(), "--no-qa",
+            ],
+            mut log,
+        )?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let stop_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.shutdown"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if body_err is .Some(e) {
+        fail e
+    }
+    if stop_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn smoke_lookdev_prefinal_check(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let sess = "eval-prefinal"
+    let fix = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let table = s.object("Table")?
+    let _ = s.object("Candle")?.place_on(table)?
+    let _ = s.object("Vase")?.place_on(table)?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "TableCam",
+        camera: baku.camera(42.0).at(0.0, -1.95, 1.30).look_at(0.06, 0.0, 0.82),
+    })?
+    s.lint()?
+}
+"##
+    tsk_write_file(path_join(ctx.work_dir, "fix.blood"), fix)?
+    tsk_write_file(
+        path_join(ctx.work_dir, "report.txt"),
+        "Candle: 30 mm above Table, now 0 mm\nVase: sunk into Table, now 0 mm\nBowl: cut off on the right, now fully in frame\n",
+    )?
+    let body_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(
+            ["--session", sess.clone(), "session.open", "--path", "still_life.blend"],
+            mut log,
+        )?
+        for prop in ["Candle", "Vase"] {
+            let _ = ctx.run_ba_ok(
+                [
+                    "--session", sess.clone(), "spatial.clearance", "--a", prop.clone(),
+                    "--b", "Table",
+                ],
+                mut log,
+            )?
+        }
+        let _ = ctx.run_ba_ok(["run", "fix.blood", "--session", sess.clone()], mut log)?
+        let _ = ctx.run_ba_ok(
+            [
+                "--session", sess.clone(), "camera.project", "--objects",
+                r##"["Bowl","Mug"]"##,
+            ],
+            mut log,
+        )?
+        let _ = ctx.run_ba_ok(
+            ["--session", sess.clone(), "session.save", "--path", "checked.blend"],
+            mut log,
+        )?
+        let _ = ctx.run_ba_ok(
+            [
+                "--session", sess.clone(), "render.frame", "--path", "final.png", "--width",
+                "640", "--height", "360", "--samples", "16", "--device", ctx.device.clone(),
+            ],
+            mut log,
+        )?
+        let _ = ctx.run_ba_ok(["image", "stats", "final.png"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let stop_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.shutdown"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if body_err is .Some(e) {
+        fail e
+    }
+    if stop_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn smoke_error_recovery(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let sess = "eval-recovery"
+    let script = path_join(ctx.work_dir, "dress.blood")
+    let run_v = Vec.new<str>()
+    run_v.push("run")
+    run_v.push("dress.blood")
+    run_v.push("--session")
+    run_v.push(sess.clone())
+    run_v.push("--save")
+    run_v.push("dressed.blend")
+    run_v.push("--render")
+    run_v.push("final.png")
+    run_v.push("--size")
+    run_v.push("480x270")
+    run_v.push("--spp")
+    run_v.push("16")
+    run_v.push("--device")
+    run_v.push(ctx.device.clone())
+    let reported = ["Vise_Jaw", "Brass_Plate", "max safe width", "find_material", "-0.7", "f-stop"]
+    let wrong = [
+        "s.object(\"ViseJaw\")",
+        "\"BrassPlate\"",
+        "bevel(0.03, 3)",
+        "s.material(\"Steel_Dark\", baku.pbr(0.30, 0.32, 0.36, 1.0, 0.18))?",
+        "color(1.0, 0.86, -0.7)",
+        "dof(0.95, 0.0)",
+    ]
+    let right = [
+        "s.object(\"Vise_Jaw\")",
+        "\"Brass_Plate\"",
+        "bevel(0.01, 3)",
+        "s.find_material(\"Steel_Dark\")?",
+        "color(1.0, 0.86, 0.7)",
+        "dof(0.95, 2.8)",
+    ]
+    let body_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(
+            ["--session", sess.clone(), "session.open", "--path", "workshop.blend"],
+            mut log,
+        )?
+        // What each failure must say, and the correction it leads to.
+        let ci: u64 = 0u64
+        while ci < 6u64 {
+            let start = log.len()
+            let (code, _) = ctx.run_ba(run_v.view_of(), mut log)?
+            if code == 0i32 {
+                fail berr("dress.blood ran although ${wrong[ci].clone()} is invalid")
+            }
+            let out = log[start..log.len()].clone()
+            if !out.contains(reported[ci].clone()) {
+                fail berr("the failure for ${wrong[ci].clone()} does not mention ${str_debug(reported[ci].clone())}: ${out}")
+            }
+            let text = try {
+                fs_read_text(script)?
+            } catch {
+                e => fail berr("read dress.blood: ${e.message}")
+            }
+            let updated = text.replace(wrong[ci].clone(), right[ci].clone())
+            tsk_write_file(script, updated)?
+            ci = ci + 1u64
+        }
+        let _ = ctx.run_ba_ok(run_v.view_of(), mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let stop_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.shutdown"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if body_err is .Some(e) {
+        fail e
+    }
+    if stop_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn smoke_multi_module_cli_args(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let props_blood = r##"use baku
+
+pub fn build_stage(s: baku.Scene, shot: str, x: f32) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.06, 0.09, 0.15)?
+    let floor_mat = s.material("StageFloor", baku.pbr(0.18, 0.20, 0.24, 0.0, 0.7))?
+    let _ = s.plane("Floor", 12.0, 12.0)?.mat(floor_mat)?
+    let hero_mat = if shot == "b" {
+        s.material("HeroB", baku.pbr(0.12, 0.58, 0.92, 0.25, 0.3))?
+    } else {
+        s.material("HeroA", baku.pbr(0.90, 0.24, 0.12, 0.25, 0.3))?
+    }
+    let _ = s.box("StageHero", 1.15, 1.15, 1.15)?.at(x, 0.0, 0.575)?.rot(0.0, 0.0, x * 0.4)?.mat(hero_mat)?
+    let _ = s.light(baku.area(200.0, 1.6).at(-2.0, -2.8, 3.2).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "StageCam",
+        camera: baku.camera(40.0).at(0.0, -5.0, 1.9).look_at(0.0, 0.0, 0.6),
+    })?
+}
+"##
+    let main_blood = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let shot = baku.arg_str("shot", "a")
+    let x = baku.arg_f32("x", -1.1)
+    let spp = baku.arg_u32("spp", 6u32)
+    let out = baku.arg_str("out", "shot_a.png")
+    build_stage(s, shot, x)?
+    let f = baku.Film { width: 192u32, height: 144u32, samples: spp, device: "__DEV__" }
+    s.render(f, out, 0u32)?
+    s.lint()?
+}
+"##.replace("__DEV__", ctx.device)
+    tsk_write_file(path_join(ctx.work_dir, "shot/props.blood"), props_blood)?
+    tsk_write_file(path_join(ctx.work_dir, "shot/main.blood"), main_blood)?
+
+    let sess = "eval-mm"
+    let body_err: Option<BenchError> = try {
+        let out_a = ctx.run_ba_ok(
+            [
+                "run", "./shot/", "--session", sess.clone(), "--no-qa", "--", "shot=a",
+                "x=-1.1", "spp=6", "out=shot_a.png",
+            ],
+            mut log,
+        )?
+        tsk_write_file(path_join(ctx.work_dir, "run_a.log"), out_a)?
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.reset"], mut log)?
+        let out_b = ctx.run_ba_ok(
+            [
+                "run", "./shot/", "--session", sess.clone(), "--no-qa", "--", "shot=b",
+                "x=1.1", "spp=6", "out=shot_b.png",
+            ],
+            mut log,
+        )?
+        tsk_write_file(path_join(ctx.work_dir, "run_b.log"), out_b)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let stop_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.shutdown"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if body_err is .Some(e) {
+        fail e
+    }
+    if stop_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn smoke_extension_manifest_interop(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let manifest = r##"[extension]
+schema = "baku.extension/2"
+id = "eval.prop"
+version = "0.1.0"
+name = "Eval Prop"
+summary = "Zero-JSON ba-ext v2 TOML manifest and binary state slot fixture"
+license = "MIT"
+tags = ["eval", "prop"]
+
+[native]
+abi_version = 3
+library = "eval_prop"
+
+[capabilities]
+ops = ["eval.prop.inspect"]
+state_slots = ["eval.prop.state"]
+"##
+    let scene = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku, baku.BakuExt } fails { baku.BaError } {
+    s.sky(0.06, 0.09, 0.14)?
+    let floor_mat = s.material("ExtFloorMat", baku.pbr(0.18, 0.20, 0.24, 0.0, 0.7))?
+    let hero_mat = s.material("ExtHeroMat", baku.pbr(0.22, 0.72, 0.58, 0.3, 0.28))?
+    let _ = s.plane("ExtFloor", 10.0, 10.0)?.mat(floor_mat)?
+    let _ = s.box("ExtHero", 1.1, 1.1, 1.1)?.at(0.0, 0.0, 0.55)?.rot(0.0, 0.0, 0.4)?.mat(hero_mat)?
+
+    let payload: [u8; 8] = [0x42u8, 0x45u8, 0x56u8, 0x32u8, 0x01u8, 0x00u8, 0x02u8, 0x00u8]
+    s.ext_set_state("ExtHero", "eval.prop.state", payload)?
+    let got = s.ext_get_state("ExtHero", "eval.prop.state")?
+    if got.len() != 8u64 || got[0] != 0x42u8 || got[1] != 0x45u8 || got[2] != 0x56u8 || got[3] != 0x32u8 || got[6] != 0x02u8 {
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+
+    let _ = s.light(baku.area(190.0, 1.5).at(-2.0, -2.5, 3.0).look_at(0.0, 0.0, 0.6))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "ExtCam",
+        camera: baku.camera(42.0).at(0.0, -4.4, 1.75).look_at(0.0, 0.0, 0.6),
+    })?
+    s.lint()?
+}
+"##
+    tsk_write_file(path_join(ctx.work_dir, "extensions/eval-prop/extension.toml"), manifest)?
+    tsk_write_file(path_join(ctx.work_dir, "scene.blood"), scene)?
+    let _ = ctx.run_ba_ok(
+        [
+            "run", "scene.blood", "--save", "ext_scene.blend", "--render", "ext_render.png",
+            "--size", "192x144", "--spp", "8", "--device", ctx.device.clone(), "--no-qa",
+        ],
+        mut log,
+    )?
+}
+
+pub fn smoke_capstone_blind_production(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    try {
+        fs_mkdir_all(path_join(ctx.work_dir, "exr"))?
+        fs_mkdir_all(path_join(ctx.work_dir, "frames"))?
+    } catch {
+        e => fail berr("mkdir exr/frames: ${e.message}")
+    }
+
+    let main_blood = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let f = baku.Film { width: 160u32, height: 120u32, samples: 6u32, device: "__DEV__" }
+    s.color_config(baku.ColorConfig {
+        view_transform: "AgX",
+        look: "AgX - Punchy",
+        exposure: 0.15,
+        gamma: 1.0,
+    })?
+    s.sky(0.04, 0.06, 0.11)?
+    let floor_mat = s.material("CapFloor", baku.pbr(0.14, 0.16, 0.22, 0.15, 0.5))?
+    let pillar_mat = s.material("CapPillar", baku.pbr(0.24, 0.28, 0.36, 0.4, 0.4))?
+    let _ = s.plane("Floor", 14.0, 14.0)?.mat(floor_mat)?
+    let _ = s.cylinder("PillarL", 0.25, 2.2, 16u32)?.at(-2.2, 1.4, 1.1)?.mat(pillar_mat)?
+    let _ = s.cylinder("PillarR", 0.25, 2.2, 16u32)?.at(2.2, 1.4, 1.1)?.mat(pillar_mat)?
+
+    let relic = s.object("Relic")?
+    let _ = relic.at(-1.2, 0.0, 0.65)?
+
+    let _ = s.light(baku.area(180.0, 1.6).at(-2.2, -2.6, 3.2).look_at(0.0, 0.0, 0.7).color(1.0, 0.9, 0.78))?.hide_from_camera()?
+    let _ = s.light(baku.area(150.0, 1.4).at(2.4, 1.2, 2.6).look_at(0.0, 0.0, 0.7).color(0.45, 0.72, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "CapCam",
+        camera: baku.camera(38.0).at(0.0, -5.2, 1.85).look_at(0.0, 0.0, 0.75),
+    })?
+
+    s.render_exr(f, 0u32, baku.ExrOptions { passes: "beauty", denoise: false, transparent_film: false }, "exr/f0.exr")?
+    s.render(f, "frames/frame_0000.png", 0u32)?
+    s.lint()?
+}
+"##.replace("__DEV__", ctx.device)
+    let step_blood = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let frame = baku.arg_u32("frame", 1u32)
+    let x = baku.arg_f32("x", 0.0)
+    let exr_out = baku.arg_str("exr", "exr/f1.exr")
+    let png_out = baku.arg_str("png", "frames/frame_0001.png")
+    let f = baku.Film { width: 160u32, height: 120u32, samples: 6u32, device: "__DEV__" }
+    let relic = s.object("Relic")?
+    let _ = relic.at(x, 0.0, 0.65 + 0.2 * frame.to_f32())?.rot(0.0, 0.0, 0.55 * frame.to_f32())?
+    s.render_exr(f, frame, baku.ExrOptions { passes: "beauty", denoise: false, transparent_film: false }, exr_out)?
+    s.render(f, png_out, frame)?
+}
+"##.replace("__DEV__", ctx.device)
+    tsk_write_file(path_join(ctx.work_dir, "prod/main.blood"), main_blood)?
+    tsk_write_file(path_join(ctx.work_dir, "prod_step/main.blood"), step_blood)?
+
+    let sess = "eval-cap"
+    let body_err: Option<BenchError> = try {
+        let out0 = ctx.run_ba_ok(
+            ["run", "./prod/", "--in", "prop.blend", "--session", sess.clone(), "--no-qa"],
+            mut log,
+        )?
+        tsk_write_file(path_join(ctx.work_dir, "run_0.log"), out0)?
+        let out1 = ctx.run_ba_ok(
+            [
+                "run", "./prod_step/", "--session", sess.clone(), "--no-qa", "--", "frame=1",
+                "x=0.0", "exr=exr/f1.exr", "png=frames/frame_0001.png",
+            ],
+            mut log,
+        )?
+        tsk_write_file(path_join(ctx.work_dir, "run_1.log"), out1)?
+        let out2 = ctx.run_ba_ok(
+            [
+                "run", "./prod_step/", "--session", sess.clone(), "--no-qa", "--", "frame=2",
+                "x=1.2", "exr=exr/f2.exr", "png=frames/frame_0002.png",
+            ],
+            mut log,
+        )?
+        tsk_write_file(path_join(ctx.work_dir, "run_2.log"), out2)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let stop_err: Option<BenchError> = try {
+        let _ = ctx.run_ba_ok(["--session", sess.clone(), "session.shutdown"], mut log)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if body_err is .Some(e) {
+        fail e
+    }
+    if stop_err is .Some(e) {
+        fail e
+    }
+
+    let _ = ctx.run_ba_ok(
+        [
+            "edit", "conform", "--project", ".", "--images", "frames/*.png", "--hold", "21",
+            "--fps", "24", "--size", "160x120", "--audio", "audio/score.wav", "--fade-out-ms",
+            "25", "--lufs", "-16", "--true-peak", "-1.5", "--out", "reel.mp4",
+        ],
+        mut log,
+    )?
+    let _ = ctx.run_ba_ok(
+        [
+            "edit", "sheet", "--project", ".", "--images", "frames/*.png", "--cols", "3",
+            "--rows", "1", "--labels", "--out", "contact.png",
+        ],
+        mut log,
+    )?
+}
+
+pub fn smoke_farm_lan_render(ctx: TaskContext, mut log: str) -> () needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let home_rt = path_join(ctx.runtime_dir, "home")
+    let home_st = path_join(ctx.tmp_dir, "home-state")
+    let home_cfg = path_join(ctx.tmp_dir, "home-cfg")
+    let worker_rt = path_join(ctx.runtime_dir, "worker")
+    let worker_st = path_join(ctx.tmp_dir, "worker-state")
+    let worker_cfg = path_join(ctx.tmp_dir, "worker-cfg")
+
+    let scene = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.08, 0.11, 0.16)?
+    s.frame_range(1, 6)?
+    let floor_mat = s.material("FloorMat", baku.pbr(0.18, 0.20, 0.24, 0.0, 0.8))?
+    let hero_mat = s.material("HeroMat", baku.pbr(0.88, 0.24, 0.12, 0.1, 0.35))?
+    let _ = s.plane("Floor", 12.0, 12.0)?.mat(floor_mat)?
+    let hero = s.box("Hero", 0.9, 0.9, 0.9)?.at(-1.5, 0.0, 0.45)?.mat(hero_mat)?
+    let _ = hero.key_loc(1, -1.5, 0.0, 0.45)?
+    let _ = hero.key_loc(6, 1.5, 0.0, 0.45)?
+    let _ = s.light(baku.area(220.0, 1.8).at(-2.0, -3.0, 3.2).look_at(0.0, 0.0, 0.5))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 1u32,
+        name: "Cam",
+        camera: baku.camera(40.0).at(0.0, -5.2, 1.9).look_at(0.0, 0.0, 0.5),
+    })?
+    s.lint()?
+}
+"##
+    tsk_write_file(path_join(ctx.work_dir, "scene.blood"), scene)?
+
+    let worker_id_opt: Option<str> = .None
+    let home_id_opt: Option<str> = .None
+    let sess = "farmshot"
+
+    let body_err: Option<BenchError> = try {
+        // 1. Read worker's 64-hex public ID from stderr using empty stdin.
+        let (_, _, id_err) = ts_run_role(
+            "worker",
+            ctx,
+            worker_rt,
+            worker_st,
+            worker_cfg,
+            ["worker", "join", "-"],
+            .Some(Vec.new<u8>()),
+            mut log,
+        )?
+        let worker_id = for line in id_err.lines() {
+            let l = std.text.trim(line)
+            if ts_is_hex_64(l) {
+                break l.clone()
+            }
+        } else {
+            ""
+        }
+        if worker_id.is_empty() {
+            fail berr("could not read 64-hex worker id from stderr: ${id_err}")
+        }
+        worker_id_opt = .Some(worker_id.clone())
+
+        // 2. Load the animated scene into Home's session.
+        let (code, out, _) = ts_run_role(
+            "home",
+            ctx,
+            home_rt,
+            home_st,
+            home_cfg,
+            ["run", "scene.blood", "--session", sess.clone(), "--no-qa"],
+            .None,
+            mut log,
+        )?
+        if code != 0i32 {
+            fail berr("home ba run failed (${code}): ${out}")
+        }
+
+        // 3. Grant session on Home (ticket on stdout only; never logged) and pair Worker via pipe.
+        let (code, ticket, err) = ts_run_role(
+            "home",
+            ctx,
+            home_rt,
+            home_st,
+            home_cfg,
+            ["--session", sess.clone(), "worker", "host", worker_id.clone()],
+            .None,
+            mut log,
+        )?
+        if code != 0i32 || std.text.trim(ticket).is_empty() {
+            fail berr("home worker host failed (${code}): ${err}")
+        }
+        for l in err.lines() {
+            let tl = std.text.trim(l)
+            if tl.starts_with("home ") {
+                let rest = tl[5u64..tl.len()].clone()
+                let toks = rest.split_whitespace()
+                if toks.len() > 0u64 {
+                    let tok = toks[0]
+                    if ts_is_hex_64(tok) {
+                        home_id_opt = .Some(tok.clone())
+                        break
+                    }
+                }
+            }
+        }
+        let ticket_line = "${std.text.trim(ticket)}\n"
+        let ticket_bytes = ts_str_to_vec(ticket_line)
+        let (code, _, err) = ts_run_role(
+            "worker",
+            ctx,
+            worker_rt,
+            worker_st,
+            worker_cfg,
+            ["worker", "join", "-"],
+            .Some(ticket_bytes),
+            mut log,
+        )?
+        if code != 0i32 {
+            fail berr("worker join failed (${code}): ${err}")
+        }
+
+        // 4. Wait for the worker lane to appear ready in Home status.
+        let ready = false
+        let attempt: u64 = 0u64
+        while attempt < 40u64 {
+            let (code, st_out, _) = ts_run_role(
+                "home",
+                ctx,
+                home_rt,
+                home_st,
+                home_cfg,
+                ["--session", sess.clone(), "status"],
+                .None,
+                mut log,
+            )?
+            if code == 0i32 {
+                let v_opt = ts_try_parse_json(st_out)
+                if v_opt is .Some(v) {
+                    if v.get("farm") is .Some(farm) {
+                        if home_id_opt is .None {
+                            let hid_opt: Option<str> = match farm.get("home_id") {
+                                .Some(hv) => hv.as_str(),
+                                .None => match farm.get("id") {
+                                    .Some(iv) => iv.as_str(),
+                                    .None => .None,
+                                },
+                            }
+                            if hid_opt is .Some(hid) {
+                                if hid.len() == 64u64 {
+                                    home_id_opt = .Some(hid.clone())
+                                }
+                            }
+                        }
+                        if farm.get("workers") is .Some(wv) {
+                            if wv.as_array() is .Some(ws) {
+                                for w in ws {
+                                    if w.get("id") is .Some(idv) {
+                                        if idv.as_str() is .Some(wid_s) {
+                                            if wid_s == worker_id {
+                                                ready = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if ready {
+                break
+            }
+            sleep_ms(250u64)
+            attempt = attempt + 1u64
+        }
+        if !ready {
+            fail berr("paired worker did not appear in home `ba status` within 10s")
+        }
+
+        // 5. Dispatch 6-frame Cycles sequence pinned to the paired worker.
+        let out_s = path_join(ctx.work_dir, "frames")
+        let (code, render_out, render_err) = ts_run_role(
+            "home",
+            ctx,
+            home_rt,
+            home_st,
+            home_cfg,
+            [
+                "--session", sess.clone(), "render.sequence", "--frame_start", "1",
+                "--frame_end", "6", "--width", "160", "--height", "120", "--samples", "4",
+                "--engine", "CYCLES", "--device", ctx.device.clone(), "--worker",
+                worker_id.clone(), "--out_dir", out_s.clone(),
+            ],
+            .None,
+            mut log,
+        )?
+        tsk_write_file(path_join(ctx.work_dir, "render.log"), render_out)?
+        if code != 0i32 {
+            fail berr("render.sequence failed (${code}): ${render_out}\n${render_err}")
+        }
+
+        // 6. Capture completed farm status receipt.
+        let last_status = ""
+        let attempt2: u64 = 0u64
+        while attempt2 < 40u64 {
+            let (code, st_out, _) = ts_run_role(
+                "home",
+                ctx,
+                home_rt,
+                home_st,
+                home_cfg,
+                ["--session", sess.clone(), "status"],
+                .None,
+                mut log,
+            )?
+            if code == 0i32 {
+                last_status = st_out.clone()
+                let verified_opt: Option<u64> = try {
+                    .Some(ts_farm_status_remote_verified(last_status)?)
+                } catch {
+                    BenchError { .. } => .None
+                }
+                if verified_opt is .Some(_) {
+                    break
+                }
+            }
+            sleep_ms(250u64)
+            attempt2 = attempt2 + 1u64
+        }
+        tsk_write_file(path_join(ctx.work_dir, "farm_status.log"), last_status)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+
+    // Always tear down both isolated roles cleanly.
+    if worker_id_opt is .Some(wid) {
+        ts_run_role_quiet(
+            "home",
+            ctx,
+            home_rt,
+            home_st,
+            home_cfg,
+            ["worker", "revoke", wid],
+            .None,
+            mut log,
+        )
+    }
+    // Revoking on Home propagates asynchronously to a connected Worker and retires
+    // its broker; wait briefly and only revoke on the Worker if still paired.
+    let worker_already_revoked = false
+    let rev_attempt: u64 = 0u64
+    while rev_attempt < 20u64 {
+        worker_already_revoked = ts_worker_revoked(worker_cfg)
+        if worker_already_revoked {
+            break
+        }
+        sleep_ms(50u64)
+        rev_attempt = rev_attempt + 1u64
+    }
+    if !worker_already_revoked {
+        if home_id_opt is .Some(hid) {
+            ts_run_role_quiet(
+                "worker",
+                ctx,
+                worker_rt,
+                worker_st,
+                worker_cfg,
+                ["worker", "revoke", hid],
+                .None,
+                mut log,
+            )
+        }
+    }
+    ts_run_role_quiet(
+        "home",
+        ctx,
+        home_rt,
+        home_st,
+        home_cfg,
+        ["--session", sess.clone(), "session.shutdown"],
+        .None,
+        mut log,
+    )
+    cleanup_runtime_daemons_with_tmp(home_rt, .Some(ctx.tmp_dir.clone()), ctx.ba_bin)
+    cleanup_runtime_daemons_with_tmp(worker_rt, .Some(ctx.tmp_dir.clone()), ctx.ba_bin)
+    if body_err is .Some(e) {
+        fail e
+    }
+}

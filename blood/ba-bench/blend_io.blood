@@ -1,0 +1,3699 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood Blender 5.0+ .blend reader and SDNA-aware patcher.
+// Parses uncompressed, gzip, or zstd files: 17-byte BLENDER17-01v#### header,
+// 32-byte LargeBHead8 blocks, and DNA1 SDNA (NAME/TYPE/TLEN/STRC). All reads
+// are bounds-checked and all ListBase/node-graph walks detect pointer cycles.
+
+pub const OB_EMPTY: i32 = 0i32
+pub const OB_MESH: i32 = 1i32
+pub const OB_CURVE: i32 = 2i32
+pub const OB_SURFACE: i32 = 3i32
+pub const OB_FONT: i32 = 4i32
+pub const OB_METABALL: i32 = 5i32
+pub const OB_LAMP: i32 = 10i32
+pub const OB_LIGHT: i32 = 10i32
+pub const OB_CAMERA: i32 = 11i32
+pub const OB_SPEAKER: i32 = 12i32
+pub const OB_LIGHT_PROBE: i32 = 13i32
+pub const OB_LATTICE: i32 = 22i32
+pub const OB_ARMATURE: i32 = 25i32
+pub const OB_GPENCIL: i32 = 26i32
+pub const OB_CURVES: i32 = 27i32
+pub const OB_POINTCLOUD: i32 = 28i32
+pub const OB_VOLUME: i32 = 29i32
+pub const OB_GREASEPENCIL: i32 = 30i32
+
+pub const IDP_STRING: u8 = 0u8
+pub const IDP_INT: u8 = 1u8
+pub const IDP_FLOAT: u8 = 2u8
+pub const IDP_ARRAY: u8 = 5u8
+pub const IDP_GROUP: u8 = 6u8
+pub const IDP_ID: u8 = 7u8
+pub const IDP_DOUBLE: u8 = 8u8
+pub const IDP_IDPARRAY: u8 = 9u8
+pub const IDP_BOOLEAN: u8 = 10u8
+pub const IDP_STRING_SUB_UTF8: u8 = 0u8
+pub const IDP_STRING_SUB_BYTE: u8 = 1u8
+
+pub const DT_BOOL: i32 = 0i32
+pub const DT_INT8: i32 = 1i32
+pub const DT_INT32: i32 = 3i32
+pub const DT_FLOAT: i32 = 5i32
+pub const DT_FLOAT3: i32 = 7i32
+pub const DT_FLOAT_COLOR: i32 = 10i32
+pub const DOMAIN_POINT: i32 = 0i32
+pub const DOMAIN_CURVE: i32 = 4i32
+
+@derive(Copy)
+pub struct BlendField {
+    pub name_idx: u64
+    pub offset: u64
+    pub size: u64
+    pub count: u64
+    pub pointer: bool
+    pub ty: u64
+}
+
+pub struct BlendStruct {
+    pub name: str
+    pub size: u64
+    pub ty: u64
+    pub fields: Vec<BlendField>
+}
+
+pub struct BlendBlock {
+    pub code: str
+    pub old: u64
+    pub sdna: u64
+    pub count: u64
+    pub len: u64
+    pub start: u64
+    pub header_start: u64
+    pub owner_idx: u64
+    pub type_name: str
+}
+
+pub struct BlendFile {
+    pub version: u16
+    pub raw: Vec<u8>
+    pub blocks: Vec<BlendBlock>
+    pub names: Vec<str>
+    pub types: Vec<str>
+    pub type_sizes: Vec<u64>
+    pub structs: Vec<BlendStruct>
+    pub by_name: Map<str, u64>
+    priv id_olds: Map<u64, u64>
+    priv data_olds: Map<u64, u64>
+    priv dup_data_olds: Set<u64>
+}
+
+pub struct BlendLibrary {
+    pub old: u64
+    pub name: str
+    pub path: str
+    pub filepath: str
+    pub flag: u64
+    pub archive_parent: u64
+}
+
+pub struct BlendObject {
+    pub old: u64
+    pub name: str
+    pub kind: str
+    pub ty: str
+    pub object_type: i32
+    pub data: u64
+    pub data_name: str
+    pub parent: u64
+    pub lib: u64
+    pub loc: [f32; 3]
+    pub rot: [f32; 3]
+    pub scale: [f32; 3]
+    pub hide_render: bool
+    pub hide_viewport: bool
+}
+
+pub struct BlendMaterial {
+    pub old: u64
+    pub name: str
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+    pub base_color: [f32; 4]
+    pub metallic: f32
+    pub roughness: f32
+    pub use_nodes: bool
+    pub nodetree: u64
+}
+
+pub enum BlendPointAttrValue {
+    Float(Vec<f32>)
+    Float3(Vec<[f32; 3]>)
+    Float4(Vec<[f32; 4]>)
+    Int(Vec<i32>)
+}
+
+pub struct BlendPointAttr {
+    pub name: str
+    pub values: BlendPointAttrValue
+}
+
+pub struct BlendPointCloud {
+    pub count: u64
+    pub positions: Vec<[f32; 3]>
+    pub radii: Vec<f32>
+    pub attrs: Vec<BlendPointAttr>
+}
+
+pub fn BlendPointCloud.attr_index(pc: BlendPointCloud, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < pc.attrs.len() {
+        if pc.attrs[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn BlendPointCloud.attr_cloned(pc: BlendPointCloud, name: str) -> Option<BlendPointAttrValue> {
+    match pc.attr_index(name) {
+        .Some(i) => .Some(pc.attrs[i].values.clone()),
+        .None => .None,
+    }
+}
+
+pub struct BlendMarker {
+    pub frame: i32
+    pub camera_old: u64
+    pub name: str
+}
+
+pub struct BlendCameraInfo {
+    pub name: str
+    pub loc: [f32; 3]
+    pub rot: [f32; 3]
+    pub lens: f32
+    pub hide_render: bool
+}
+
+priv struct BlSpan {
+    pub offset: u64
+    pub size: u64
+    pub count: u64
+    pub pointer: bool
+    pub ty: u64
+    pub type_name: str
+}
+
+priv struct BlDnaParsed {
+    pub names: Vec<str>
+    pub types: Vec<str>
+    pub type_sizes: Vec<u64>
+    pub structs: Vec<BlendStruct>
+    pub by_name: Map<str, u64>
+}
+
+@derive(Copy)
+priv struct BlIdpLayout {
+    pub elem_size: u64
+    pub next_off: u64
+    pub prev_off: u64
+    pub type_off: u64
+    pub subtype_off: u64
+    pub flag_off: u64
+    pub name_off: u64
+    pub name_size: u64
+    pub data_off: u64
+    pub ptr_off: u64
+    pub group_first_off: u64
+    pub group_last_off: u64
+    pub val_off: u64
+    pub len_off: u64
+    pub totallen_off: u64
+    pub ui_off: u64
+    pub has_ui: bool
+}
+
+priv struct BlIdpMeta {
+    pub ty: u8
+    pub subtype: u8
+    pub flag: i32
+    pub name: str
+    pub ptr: u64
+    pub first: u64
+    pub last: u64
+    pub next: u64
+    pub prev: u64
+    pub len: i32
+    pub totallen: i32
+    pub ui: u64
+}
+
+priv struct BlPending {
+    pub code: str
+    pub sdna: u64
+    pub old: u64
+    pub count: u64
+    pub payload: Vec<u8>
+}
+
+priv struct BlDraft {
+    pub bf: BlendFile
+    pub payloads: Map<u64, Vec<u8>>
+    pub removed: Set<u64>
+    pub pending: Vec<BlPending>
+    pub after: Map<u64, Vec<u64>>
+    pub next_old: u64
+}
+
+priv struct BlNamedAttr {
+    pub name: str
+    pub domain: i32
+    pub dtype: i32
+    pub data_start: u64
+    pub data_len: u64
+    pub count: u64
+    pub single: bool
+}
+
+@derive(Copy)
+priv struct BlStreams {
+    pub name_off: u64
+    pub dtype_off: u64
+    pub domain_off: u64
+    pub storage_off: u64
+    pub data_off: u64
+}
+
+priv fn bl_is_ident(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn bl_is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn bl_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+priv fn bl_mul(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64)
+    }
+    if a > std.u64.MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+priv fn bl_has(b: [u8], at: u64, n: u64) -> bool {
+    if at > b.len() {
+        return false
+    }
+    n <= b.len() - at
+}
+
+priv fn bl_u16_at(b: [u8], at: u64) -> Option<u16> {
+    if !bl_has(b, at, 2u64) {
+        return .None
+    }
+    .Some(b[at].to_u16() | (b[at + 1u64].to_u16() << 8))
+}
+
+priv fn bl_u32_at(b: [u8], at: u64) -> Option<u32> {
+    if !bl_has(b, at, 4u64) {
+        return .None
+    }
+    .Some(
+        b[at].to_u32()
+            | (b[at + 1u64].to_u32() << 8)
+            | (b[at + 2u64].to_u32() << 16)
+            | (b[at + 3u64].to_u32() << 24),
+    )
+}
+
+priv fn bl_u64_at(b: [u8], at: u64) -> Option<u64> {
+    if !bl_has(b, at, 8u64) {
+        return .None
+    }
+    let lo = bl_u32_at(b, at)?
+    let hi = bl_u32_at(b, at + 4u64)?
+    .Some(lo.to_u64() | (hi.to_u64() << 32))
+}
+
+priv fn bl_f32_at(b: [u8], at: u64) -> Option<f32> {
+    let bits = bl_u32_at(b, at)?
+    .Some(std.f32.from_bits(bits))
+}
+
+priv fn bl_f64_at(b: [u8], at: u64) -> Option<f64> {
+    let bits = bl_u64_at(b, at)?
+    .Some(std.f64.from_bits(bits))
+}
+
+priv fn bl_bytes_str(b: [u8]) -> Option<str> {
+    let s: str = try {
+        std.bytes.to_str(b)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+priv fn bl_cstr_strict(b: [u8], start: u64, limit: u64) -> Option<(str, u64)> {
+    let n = b.len()
+    let end = if limit < n { limit } else { n }
+    if start > end {
+        return .None
+    }
+    let i = start
+    while i < end {
+        if b[i] == 0u8 {
+            let s = bl_bytes_str(b[start..i])?
+            return .Some((s, i + 1u64))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn bl_cstr_lossy(b: [u8], start: u64, end: u64) -> str {
+    let n = b.len()
+    let lo = if start < n { start } else { n }
+    let hi = if end < n { end } else { n }
+    if lo >= hi {
+        return ""
+    }
+    let i = lo
+    while i < hi {
+        if b[i] == 0u8 {
+            return std.text.from_utf8_lossy(b[lo..i])
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+
+priv fn bl_cstr_from_block(b: [u8], start: u64, len: u64) -> str {
+    let end = match bl_add(start, len) {
+        .Some(v) => v,
+        .None => b.len(),
+    }
+    bl_cstr_lossy(b, start, end)
+}
+
+priv fn bl_bare_name(full: str) -> str {
+    let n = full.len()
+    let i = 0u64
+    while i < n {
+        if bl_is_ident(full.byte(i)) {
+            let s = i
+            let j = s
+            while j < n {
+                if !bl_is_ident(full.byte(j)) {
+                    return full[s..j].clone()
+                }
+                j = j + 1u64
+            }
+            return full[s..n].clone()
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+priv fn bl_parse_member_name(name: str) -> Option<(u64, bool)> {
+    let n = name.len()
+    if n == 0u64 {
+        return .None
+    }
+    let b0 = name.byte(0u64)
+    let pointer = b0 == 42u8 || (n >= 2u64 && b0 == 40u8 && name.byte(1u64) == 42u8)
+    let count: u64 = 1u64
+    let i = 0u64
+    while i < n {
+        let c = name.byte(i)
+        if c == 91u8 {
+            let j = i + 1u64
+            let dim: u64 = 0u64
+            let digits: u64 = 0u64
+            while j < n && name.byte(j) != 93u8 {
+                let d = name.byte(j)
+                if d < 48u8 || d > 57u8 {
+                    return .None
+                }
+                let next_dim = match bl_mul(dim, 10u64) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                let next_dim2 = match bl_add(next_dim, (d - 48u8).to_u64()) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                dim = next_dim2
+                digits = digits + 1u64
+                j = j + 1u64
+            }
+            if j >= n || digits == 0u64 || dim == 0u64 {
+                return .None
+            }
+            count = match bl_mul(count, dim) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            i = j + 1u64
+        } else if c == 93u8 {
+            return .None
+        } else {
+            i = i + 1u64
+        }
+    }
+    .Some((count, pointer))
+}
+
+priv fn bl_parse_sdna(payload: [u8]) -> Option<BlDnaParsed> {
+    let n = payload.len()
+    if n < 4u64 {
+        return .None
+    }
+    if payload[0] != 83u8 || payload[1] != 68u8 || payload[2] != 78u8 || payload[3] != 65u8 {
+        return .None
+    }
+    let pos: u64 = 4u64
+    // NAME
+    if !bl_has(payload, pos, 8u64) {
+        return .None
+    }
+    if payload[pos] != 78u8 || payload[pos + 1u64] != 65u8 || payload[pos + 2u64] != 77u8 || payload[pos + 3u64] != 69u8 {
+        return .None
+    }
+    let name_count_raw = bl_u32_at(payload, pos + 4u64)?
+    if name_count_raw == 0u32 || name_count_raw > 32767u32 {
+        return .None
+    }
+    let name_count = name_count_raw.to_u64()
+    pos = pos + 8u64
+    let names = Vec.new<str>()
+    let ni: u64 = 0u64
+    while ni < name_count {
+        let pair = bl_cstr_strict(payload, pos, n)?
+        if pair.0.len() == 0u64 {
+            return .None
+        }
+        names.push(pair.0)
+        pos = pair.1
+        ni = ni + 1u64
+    }
+    pos = (pos + 3u64) / 4u64 * 4u64
+    if pos > n {
+        return .None
+    }
+    // TYPE
+    if !bl_has(payload, pos, 8u64) {
+        return .None
+    }
+    if payload[pos] != 84u8 || payload[pos + 1u64] != 89u8 || payload[pos + 2u64] != 80u8 || payload[pos + 3u64] != 69u8 {
+        return .None
+    }
+    let type_count_raw = bl_u32_at(payload, pos + 4u64)?
+    if type_count_raw == 0u32 || type_count_raw > 32767u32 {
+        return .None
+    }
+    let type_count = type_count_raw.to_u64()
+    pos = pos + 8u64
+    let types = Vec.new<str>()
+    let ti: u64 = 0u64
+    while ti < type_count {
+        let pair = bl_cstr_strict(payload, pos, n)?
+        if pair.0.len() == 0u64 {
+            return .None
+        }
+        types.push(pair.0)
+        pos = pair.1
+        ti = ti + 1u64
+    }
+    pos = (pos + 3u64) / 4u64 * 4u64
+    if pos > n {
+        return .None
+    }
+    // TLEN
+    if !bl_has(payload, pos, 4u64) {
+        return .None
+    }
+    if payload[pos] != 84u8 || payload[pos + 1u64] != 76u8 || payload[pos + 2u64] != 69u8 || payload[pos + 3u64] != 78u8 {
+        return .None
+    }
+    pos = pos + 4u64
+    let type_sizes = Vec.new<u64>()
+    let tsi: u64 = 0u64
+    while tsi < type_count {
+        let sz = bl_u16_at(payload, pos)?
+        type_sizes.push(sz.to_u64())
+        pos = pos + 2u64
+        tsi = tsi + 1u64
+    }
+    pos = (pos + 3u64) / 4u64 * 4u64
+    if pos > n {
+        return .None
+    }
+    // STRC
+    if !bl_has(payload, pos, 8u64) {
+        return .None
+    }
+    if payload[pos] != 83u8 || payload[pos + 1u64] != 84u8 || payload[pos + 2u64] != 82u8 || payload[pos + 3u64] != 67u8 {
+        return .None
+    }
+    let struct_count_raw = bl_u32_at(payload, pos + 4u64)?
+    let struct_count = struct_count_raw.to_u64()
+    if struct_count == 0u64 || struct_count > type_count {
+        return .None
+    }
+    pos = pos + 8u64
+    let structs = Vec.new<BlendStruct>()
+    let seen_types = Set.new<u64>()
+    let by_name = Map.new<str, u64>()
+    let si: u64 = 0u64
+    while si < struct_count {
+        let t_idx = bl_u16_at(payload, pos)?.to_u64()
+        let f_cnt = bl_u16_at(payload, pos + 2u64)?.to_u64()
+        pos = pos + 4u64
+        if t_idx >= type_count {
+            return .None
+        }
+        if !seen_types.insert(t_idx) {
+            return .None
+        }
+        let declared = type_sizes[t_idx]
+        let fields = Vec.new<BlendField>()
+        let off: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < f_cnt {
+            if !bl_has(payload, pos, 4u64) {
+                return .None
+            }
+            let ft = bl_u16_at(payload, pos)?.to_u64()
+            let fn_idx = bl_u16_at(payload, pos + 2u64)?.to_u64()
+            pos = pos + 4u64
+            if ft >= type_count || fn_idx >= name_count {
+                return .None
+            }
+            let meta = bl_parse_member_name(names[fn_idx])?
+            let unit = if meta.1 { 8u64 } else { type_sizes[ft] }
+            let fsize = match bl_mul(unit, meta.0) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let next_off = match bl_add(off, fsize) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if next_off > declared {
+                return .None
+            }
+            fields.push(BlendField {
+                name_idx: fn_idx,
+                offset: off,
+                size: fsize,
+                count: meta.0,
+                pointer: meta.1,
+                ty: ft,
+            })
+            off = next_off
+            fi = fi + 1u64
+        }
+        if off != declared {
+            return .None
+        }
+        let sname = types[t_idx]
+        if !by_name.contains_str(sname) {
+            by_name.insert(sname.clone(), si)
+        }
+        structs.push(BlendStruct {
+            name: sname.clone(),
+            size: declared,
+            ty: t_idx,
+            fields: fields,
+        })
+        si = si + 1u64
+    }
+    if pos != n {
+        return .None
+    }
+    .Some(BlDnaParsed {
+        names: names,
+        types: types,
+        type_sizes: type_sizes,
+        structs: structs,
+        by_name: by_name,
+    })
+}
+
+priv fn bl_decompress(bytes: [u8]) -> Vec<u8> fails { BenchError } {
+    let n = bytes.len()
+    if n >= 4u64 && bytes[0] == 0x28u8 && bytes[1] == 0xb5u8 && bytes[2] == 0x2fu8 && bytes[3] == 0xfdu8 {
+        let inflated: Vec<u8> = try {
+            std.compress.zstd.decompress(bytes, std.u64.MAX)?
+        } catch {
+            _ => fail berr("invalid zstd-compressed .blend")
+        }
+        return inflated
+    }
+    if n >= 2u64 && bytes[0] == 0x1fu8 && bytes[1] == 0x8bu8 {
+        let inflated: Vec<u8> = try {
+            std.compress.gzip.decompress(bytes, std.u64.MAX)?
+        } catch {
+            _ => fail berr("invalid gzip-compressed .blend")
+        }
+        return inflated
+    }
+    bytes.to_vec()
+}
+
+priv fn bl_check_header(raw: [u8]) -> Option<u16> {
+    if raw.len() < 17u64 {
+        return .None
+    }
+    if raw[0] != 66u8 || raw[1] != 76u8 || raw[2] != 69u8 || raw[3] != 78u8 || raw[4] != 68u8 || raw[5] != 69u8 || raw[6] != 82u8 {
+        return .None
+    }
+    if raw[7] != 49u8 || raw[8] != 55u8 || raw[9] != 45u8 || raw[10] != 48u8 || raw[11] != 49u8 || raw[12] != 118u8 {
+        return .None
+    }
+    let version: u16 = 0u16
+    let i: u64 = 13u64
+    while i < 17u64 {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let digit = (b - 48u8).to_u16()
+        let next = version.to_u64() * 10u64 + digit.to_u64()
+        if next > 65535u64 {
+            return .None
+        }
+        version = next.to_u16()
+        i = i + 1u64
+    }
+    if version < 500u16 {
+        return .None
+    }
+    .Some(version)
+}
+
+pub fn blend_is_valid_header(bytes: [u8]) -> bool {
+    let raw: Vec<u8> = try {
+        bl_decompress(bytes)?
+    } catch {
+        BenchError { .. } => return false
+    }
+    match bl_check_header(raw.view_of()) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn bl_header_version(raw: [u8]) -> u16 fails { BenchError } {
+    if raw.len() < 17u64 {
+        fail berr("truncated .blend header")
+    }
+    if raw[0] != 66u8 || raw[1] != 76u8 || raw[2] != 69u8 || raw[3] != 78u8 || raw[4] != 68u8 || raw[5] != 69u8 || raw[6] != 82u8 {
+        fail berr("invalid .blend header magic")
+    }
+    if raw[7] == 95u8 || raw[7] == 45u8 {
+        fail berr("Blender < 5.0 .blend files are unsupported; please re-save in Blender 5.0+")
+    }
+    if raw[7] != 49u8 {
+        fail berr("unsupported .blend header")
+    }
+    if raw[8] != 55u8 || raw[9] != 45u8 || raw[10] != 48u8 || raw[11] != 49u8 || raw[12] != 118u8 {
+        fail berr("malformed .blend header")
+    }
+    let version: u16 = 0u16
+    let i: u64 = 13u64
+    while i < 17u64 {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 {
+            fail berr("non-numeric .blend version")
+        }
+        let digit = (b - 48u8).to_u16()
+        let next = version.to_u64() * 10u64 + digit.to_u64()
+        if next > 65535u64 {
+            fail berr(".blend version overflow")
+        }
+        version = next.to_u16()
+        i = i + 1u64
+    }
+    if version < 500u16 {
+        fail berr("Blender < 5.0 .blend files are unsupported; please re-save in Blender 5.0+")
+    }
+    version
+}
+
+priv fn bl_code_of(raw: [u8], at: u64) -> str {
+    let n = raw.len()
+    let lim = if at + 4u64 < n { at + 4u64 } else { n }
+    let i = at
+    while i < lim {
+        if raw[i] == 0u8 {
+            return std.text.from_utf8_lossy(raw[at..i])
+        }
+        i = i + 1u64
+    }
+    if lim > at {
+        return std.text.from_utf8_lossy(raw[at..lim])
+    }
+    ""
+}
+
+pub fn BlendFile.parse(bytes: [u8]) -> BlendFile fails { BenchError } {
+    let raw = bl_decompress(bytes)?
+    let version = bl_header_version(raw.view_of())?
+    let blocks = Vec.new<BlendBlock>()
+    let dna_opt: Option<BlDnaParsed> = .None
+    let owner_idx: u64 = std.u64.MAX
+    let offset: u64 = 17u64
+    let saw_end: bool = false
+    while offset < raw.len() {
+        if raw.len() - offset < 32u64 {
+            fail berr("truncated .blend block header")
+        }
+        let header_start = offset
+        let code = bl_code_of(raw.view_of(), header_start)
+        let sdna_raw = match bl_u32_at(raw.view_of(), header_start + 4u64) {
+            .Some(v) => v.to_i32(),
+            .None => fail berr("truncated .blend block header"),
+        }
+        if sdna_raw < 0i32 {
+            fail berr("negative .blend block SDNA index")
+        }
+        let sdna = sdna_raw.to_u64()
+        let old = match bl_u64_at(raw.view_of(), header_start + 8u64) {
+            .Some(v) => v,
+            .None => fail berr("truncated .blend block header"),
+        }
+        let len_raw = match bl_u64_at(raw.view_of(), header_start + 16u64) {
+            .Some(v) => v.to_i64(),
+            .None => fail berr("truncated .blend block header"),
+        }
+        let count_raw = match bl_u64_at(raw.view_of(), header_start + 24u64) {
+            .Some(v) => v.to_i64(),
+            .None => fail berr("truncated .blend block header"),
+        }
+        if len_raw < 0i64 || count_raw < 0i64 {
+            fail berr("negative .blend block length or count")
+        }
+        let len = len_raw.to_u64()
+        let count = count_raw.to_u64()
+        let start = match bl_add(header_start, 32u64) {
+            .Some(v) => v,
+            .None => fail berr(".blend block offset overflow"),
+        }
+        if !bl_has(raw.view_of(), start, len) {
+            fail berr("truncated .blend block payload")
+        }
+        if code == "DNA1" {
+            match dna_opt {
+                .Some(_) => fail berr("duplicate DNA1 block"),
+                .None => {}
+            }
+            let parsed = match bl_parse_sdna(raw[start..start + len]) {
+                .Some(d) => d,
+                .None => fail berr("invalid SDNA in DNA1 block"),
+            }
+            dna_opt = .Some(parsed)
+        }
+        let this_owner: u64 = 0u64
+        if code == "DATA" {
+            if blocks.len() == 0u64 || owner_idx == std.u64.MAX {
+                fail berr("orphan DATA block without a preceding ID block")
+            }
+            this_owner = owner_idx
+        } else {
+            this_owner = blocks.len()
+            owner_idx = this_owner
+        }
+        blocks.push(BlendBlock {
+            code: code.clone(),
+            old: old,
+            sdna: sdna,
+            count: count,
+            len: len,
+            start: start,
+            header_start: header_start,
+            owner_idx: this_owner,
+            type_name: "",
+        })
+        let next_off = match bl_add(start, len) {
+            .Some(v) => v,
+            .None => fail berr(".blend block end overflow"),
+        }
+        offset = next_off
+        if code == "ENDB" {
+            if len != 0u64 || offset != raw.len() {
+                fail berr("bad ENDB block")
+            }
+            saw_end = true
+            break
+        }
+    }
+    if !saw_end {
+        fail berr("missing ENDB block")
+    }
+    let dna = match dna_opt {
+        .Some(d) => d,
+        .None => fail berr("missing DNA1 block"),
+    }
+    let id_olds = Map.new<u64, u64>()
+    let data_olds = Map.new<u64, u64>()
+    let dup_data_olds = Set.new<u64>()
+    let bi: u64 = 0u64
+    while bi < blocks.len() {
+        let b_sdna = blocks[bi].sdna
+        let b_old = blocks[bi].old
+        let b_code = blocks[bi].code.clone()
+        if b_sdna != 0u64 {
+            if b_sdna >= dna.structs.len() {
+                fail berr("bad .blend block SDNA index")
+            }
+            let st = dna.structs[b_sdna]
+            let b_count = blocks[bi].count
+            let b_len = blocks[bi].len
+            if st.size == 0u64 || b_count == 0u64 {
+                fail berr("inconsistent typed .blend block size")
+            }
+            let total = match bl_mul(st.size, b_count) {
+                .Some(v) => v,
+                .None => fail berr("typed .blend block size overflow"),
+            }
+            if total != b_len {
+                fail berr("inconsistent typed .blend block size")
+            }
+            blocks[bi].type_name = st.name.clone()
+        }
+        if b_code == "DATA" {
+            if b_old != 0u64 {
+                if data_olds.contains(b_old) {
+                    dup_data_olds.insert(b_old)
+                } else {
+                    data_olds.insert(b_old, bi)
+                }
+            }
+        } else {
+            let tracked = b_old != 0u64 && b_code != "REND" && b_code != "TEST" && b_code != "DNA1" && b_code != "ENDB"
+            if tracked {
+                if id_olds.contains(b_old) {
+                    fail berr("duplicate .blend ID address")
+                }
+                id_olds.insert(b_old, bi)
+            }
+        }
+        bi = bi + 1u64
+    }
+    BlendFile {
+        version: version,
+        raw: raw,
+        blocks: blocks,
+        names: dna.names,
+        types: dna.types,
+        type_sizes: dna.type_sizes,
+        structs: dna.structs,
+        by_name: dna.by_name,
+        id_olds: id_olds,
+        data_olds: data_olds,
+        dup_data_olds: dup_data_olds,
+    }
+}
+
+priv fn bl_find_struct(bf: BlendFile, name: str) -> Option<u64> {
+    bf.by_name.get_cloned_str(name)
+}
+
+priv fn bl_field_lookup(bf: BlendFile, sdna_idx: u64, seg: str) -> Option<BlendField> {
+    if sdna_idx >= bf.structs.len() {
+        return .None
+    }
+    let st = bf.structs[sdna_idx]
+    let i: u64 = 0u64
+    while i < st.fields.len() {
+        let f = st.fields[i]
+        if f.name_idx >= bf.names.len() {
+            return .None
+        }
+        let full = bf.names[f.name_idx]
+        if full == seg || bl_bare_name(full) == seg {
+            return .Some(f)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn bl_field_span_from_sdna(bf: BlendFile, sdna_idx: u64, path: str) -> Option<BlSpan> {
+    if path.len() == 0u64 {
+        return .None
+    }
+    let parts = std.text.split(path, ".")
+    if parts.len() == 0u64 {
+        return .None
+    }
+    let cur_sdna: u64 = sdna_idx
+    let cur_off: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        let seg = parts[pi]
+        if seg.len() == 0u64 {
+            return .None
+        }
+        let f = match bl_field_lookup(bf, cur_sdna, seg) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let next_off = match bl_add(cur_off, f.offset) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        cur_off = next_off
+        if pi + 1u64 == parts.len() {
+            if f.ty >= bf.types.len() {
+                return .None
+            }
+            return .Some(BlSpan {
+                offset: cur_off,
+                size: f.size,
+                count: f.count,
+                pointer: f.pointer,
+                ty: f.ty,
+                type_name: bf.types[f.ty].clone(),
+            })
+        }
+        if f.pointer {
+            return .None
+        }
+        if f.ty >= bf.types.len() {
+            return .None
+        }
+        let next_sdna = match bl_find_struct(bf, bf.types[f.ty]) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        cur_sdna = next_sdna
+        pi = pi + 1u64
+    }
+    .None
+}
+
+priv fn bl_field_span_at(bf: BlendFile, block_idx: u64, path: str) -> Option<BlSpan> {
+    if block_idx >= bf.blocks.len() {
+        return .None
+    }
+    let b = bf.blocks[block_idx]
+    if b.sdna == 0u64 || b.sdna >= bf.structs.len() {
+        return .None
+    }
+    bl_field_span_from_sdna(bf, b.sdna, path)
+}
+
+priv fn bl_payload_read_u8(bf: BlendFile, block_idx: u64, base: u64, off: u64) -> Option<u8> {
+    if block_idx >= bf.blocks.len() {
+        return .None
+    }
+    let b = bf.blocks[block_idx]
+    if base > b.len || off > b.len - base {
+        return .None
+    }
+    let rel = base + off
+    if b.len - rel < 1u64 {
+        return .None
+    }
+    let abs = match bl_add(b.start, rel) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !bl_has(bf.raw.view_of(), abs, 1u64) {
+        return .None
+    }
+    .Some(bf.raw[abs])
+}
+
+priv fn bl_payload_read_u16(bf: BlendFile, block_idx: u64, base: u64, off: u64) -> Option<u16> {
+    if block_idx >= bf.blocks.len() {
+        return .None
+    }
+    let b = bf.blocks[block_idx]
+    if base > b.len || off > b.len - base || b.len - base - off < 2u64 {
+        return .None
+    }
+    let abs = match bl_add(b.start, base + off) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    bl_u16_at(bf.raw.view_of(), abs)
+}
+
+priv fn bl_payload_read_u32(bf: BlendFile, block_idx: u64, base: u64, off: u64) -> Option<u32> {
+    if block_idx >= bf.blocks.len() {
+        return .None
+    }
+    let b = bf.blocks[block_idx]
+    if base > b.len || off > b.len - base || b.len - base - off < 4u64 {
+        return .None
+    }
+    let abs = match bl_add(b.start, base + off) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    bl_u32_at(bf.raw.view_of(), abs)
+}
+
+priv fn bl_payload_read_u64(bf: BlendFile, block_idx: u64, base: u64, off: u64) -> Option<u64> {
+    if block_idx >= bf.blocks.len() {
+        return .None
+    }
+    let b = bf.blocks[block_idx]
+    if base > b.len || off > b.len - base || b.len - base - off < 8u64 {
+        return .None
+    }
+    let abs = match bl_add(b.start, base + off) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    bl_u64_at(bf.raw.view_of(), abs)
+}
+
+priv fn bl_payload_read_f32(bf: BlendFile, block_idx: u64, base: u64, off: u64) -> Option<f32> {
+    let bits = bl_payload_read_u32(bf, block_idx, base, off)?
+    .Some(std.f32.from_bits(bits))
+}
+
+priv fn bl_payload_read_f64(bf: BlendFile, block_idx: u64, base: u64, off: u64) -> Option<f64> {
+    let bits = bl_payload_read_u64(bf, block_idx, base, off)?
+    .Some(std.f64.from_bits(bits))
+}
+
+priv fn bl_find_data_in_owner(bf: BlendFile, owner_idx: u64, old: u64) -> Option<u64> {
+    if old == 0u64 || owner_idx >= bf.blocks.len() {
+        return .None
+    }
+    let j = owner_idx + 1u64
+    while j < bf.blocks.len() {
+        let b = bf.blocks[j]
+        if b.code != "DATA" {
+            break
+        }
+        if b.owner_idx == owner_idx && b.old == old {
+            return .Some(j)
+        }
+        j = j + 1u64
+    }
+    .None
+}
+
+priv fn bl_lookup_old(bf: BlendFile, old: u64) -> Option<u64> {
+    if old == 0u64 {
+        return .None
+    }
+    match bf.id_olds.lookup(old) {
+        .Some(i) => return .Some(i),
+        .None => {}
+    }
+    if bf.dup_data_olds.contains(old) {
+        let i: u64 = 0u64
+        while i < bf.blocks.len() {
+            let b = bf.blocks[i]
+            if b.code == "DATA" && b.old == old {
+                return .Some(i)
+            }
+            i = i + 1u64
+        }
+        return .None
+    }
+    match bf.data_olds.lookup(old) {
+        .Some(i) => return .Some(i),
+        .None => {}
+    }
+    let i: u64 = 0u64
+    while i < bf.blocks.len() {
+        let b = bf.blocks[i]
+        if b.code != "DATA" && b.old == old {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn bl_resolve_ref(bf: BlendFile, ref: u64) -> Option<u64> {
+    match bl_lookup_old(bf, ref) {
+        .Some(i) => .Some(i),
+        .None => if ref < bf.blocks.len() { .Some(ref) } else { .None },
+    }
+}
+
+priv fn bl_read_field_int_at(bf: BlendFile, block_idx: u64, base: u64, path: str) -> i64 {
+    let span = match bl_field_span_at(bf, block_idx, path) {
+        .Some(s) => s,
+        .None => return 0i64,
+    }
+    if span.pointer || span.count == 0u64 {
+        return 0i64
+    }
+    let elem = span.size / span.count
+    let wide = span.type_name.starts_with("u") || span.type_name == "bool" || span.type_name == "char"
+    if elem == 1u64 {
+        let v = match bl_payload_read_u8(bf, block_idx, base, span.offset) {
+            .Some(x) => x,
+            .None => return 0i64,
+        }
+        if wide {
+            return v.to_u64().to_i64()
+        }
+        return v.to_i8().to_i64()
+    }
+    if elem == 2u64 {
+        let v = match bl_payload_read_u16(bf, block_idx, base, span.offset) {
+            .Some(x) => x,
+            .None => return 0i64,
+        }
+        if wide {
+            return v.to_i64()
+        }
+        return v.to_i16().to_i64()
+    }
+    if elem == 4u64 {
+        let v = match bl_payload_read_u32(bf, block_idx, base, span.offset) {
+            .Some(x) => x,
+            .None => return 0i64,
+        }
+        if wide {
+            return v.to_u64().to_i64()
+        }
+        return v.to_i32().to_i64()
+    }
+    if elem == 8u64 {
+        let v = match bl_payload_read_u64(bf, block_idx, base, span.offset) {
+            .Some(x) => x,
+            .None => return 0i64,
+        }
+        return v.to_i64()
+    }
+    0i64
+}
+
+priv fn bl_read_field_f64_at(bf: BlendFile, block_idx: u64, base: u64, path: str) -> f64 {
+    let span = match bl_field_span_at(bf, block_idx, path) {
+        .Some(s) => s,
+        .None => return 0.0f64,
+    }
+    if span.pointer || span.count == 0u64 {
+        return 0.0f64
+    }
+    let elem = span.size / span.count
+    if span.type_name == "double" || elem == 8u64 {
+        match bl_payload_read_f64(bf, block_idx, base, span.offset) {
+            .Some(v) => return v,
+            .None => return 0.0f64,
+        }
+    }
+    if span.type_name == "float" || elem == 4u64 {
+        match bl_payload_read_f32(bf, block_idx, base, span.offset) {
+            .Some(v) => return v.to_f64(),
+            .None => return 0.0f64,
+        }
+    }
+    0.0f64
+}
+
+priv fn bl_read_field_f32_at(bf: BlendFile, block_idx: u64, base: u64, path: str) -> f32 {
+    let span = match bl_field_span_at(bf, block_idx, path) {
+        .Some(s) => s,
+        .None => return 0.0f32,
+    }
+    if span.pointer || span.size < 4u64 {
+        return 0.0f32
+    }
+    match bl_payload_read_f32(bf, block_idx, base, span.offset) {
+        .Some(v) => v,
+        .None => 0.0f32,
+    }
+}
+
+priv fn bl_read_field_f32x3_at(bf: BlendFile, block_idx: u64, base: u64, path: str) -> [f32; 3] {
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let span = match bl_field_span_at(bf, block_idx, path) {
+        .Some(s) => s,
+        .None => return out,
+    }
+    if span.pointer || span.size < 12u64 {
+        return out
+    }
+    let x = bl_payload_read_f32(bf, block_idx, base, span.offset)
+    let y = bl_payload_read_f32(bf, block_idx, base, span.offset + 4u64)
+    let z = bl_payload_read_f32(bf, block_idx, base, span.offset + 8u64)
+    match x {
+        .Some(vx) => out[0] = vx,
+        .None => {}
+    }
+    match y {
+        .Some(vy) => out[1] = vy,
+        .None => {}
+    }
+    match z {
+        .Some(vz) => out[2] = vz,
+        .None => {}
+    }
+    out
+}
+
+priv fn bl_read_field_ptr_at(bf: BlendFile, block_idx: u64, base: u64, path: str) -> u64 {
+    let span = match bl_field_span_at(bf, block_idx, path) {
+        .Some(s) => s,
+        .None => return 0u64,
+    }
+    if !span.pointer || span.size != 8u64 {
+        return 0u64
+    }
+    match bl_payload_read_u64(bf, block_idx, base, span.offset) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+priv fn bl_read_local_cstr_by_ptr(bf: BlendFile, owner_idx: u64, ptr: u64) -> str {
+    if ptr == 0u64 {
+        return ""
+    }
+    match bl_find_data_in_owner(bf, owner_idx, ptr) {
+        .Some(idx) => {
+            let b = bf.blocks[idx]
+            bl_cstr_from_block(bf.raw.view_of(), b.start, b.len)
+        }
+        .None => "",
+    }
+}
+
+priv fn bl_read_field_str_at(bf: BlendFile, block_idx: u64, base: u64, path: str) -> str {
+    let span = match bl_field_span_at(bf, block_idx, path) {
+        .Some(s) => s,
+        .None => return "",
+    }
+    if span.pointer {
+        let ptr = match bl_payload_read_u64(bf, block_idx, base, span.offset) {
+            .Some(v) => v,
+            .None => return "",
+        }
+        if ptr == 0u64 {
+            return ""
+        }
+        let owner = bf.blocks[block_idx].owner_idx
+        return bl_read_local_cstr_by_ptr(bf, owner, ptr)
+    }
+    if span.size == 0u64 {
+        return ""
+    }
+    let b = bf.blocks[block_idx]
+    if base > b.len || span.offset > b.len - base || b.len - base - span.offset < 1u64 {
+        return ""
+    }
+    let rel = base + span.offset
+    let take = if span.size < b.len - rel { span.size } else { b.len - rel }
+    let abs = match bl_add(b.start, rel) {
+        .Some(v) => v,
+        .None => return "",
+    }
+    if !bl_has(bf.raw.view_of(), abs, take) {
+        return ""
+    }
+    bl_cstr_lossy(bf.raw.view_of(), abs, abs + take)
+}
+
+priv fn bl_follow_at(bf: BlendFile, block_idx: u64, base: u64, path: str) -> Option<u64> {
+    let ptr = bl_read_field_ptr_at(bf, block_idx, base, path)
+    if ptr == 0u64 {
+        return .None
+    }
+    let owner = bf.blocks[block_idx].owner_idx
+    match bl_find_data_in_owner(bf, owner, ptr) {
+        .Some(i) => .Some(i),
+        .None => bl_lookup_old(bf, ptr),
+    }
+}
+
+priv fn bl_walk_list_blocks(bf: BlendFile, owner_idx: u64, first_old: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let visited = Set.new<u64>()
+    let cur: u64 = first_old
+    while cur != 0u64 {
+        if visited.contains(cur) {
+            break
+        }
+        visited.insert(cur)
+        let idx = match bl_find_data_in_owner(bf, owner_idx, cur) {
+            .Some(v) => v,
+            .None => break,
+        }
+        out.push(idx)
+        let next = match bl_payload_read_u64(bf, idx, 0u64, 0u64) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        cur = next
+    }
+    out
+}
+
+priv fn bl_read_list_first(bf: BlendFile, block_idx: u64, base: u64, path: str) -> u64 {
+    let span = match bl_field_span_at(bf, block_idx, path) {
+        .Some(s) => s,
+        .None => return 0u64,
+    }
+    if span.pointer || span.size < 8u64 {
+        return 0u64
+    }
+    match bl_payload_read_u64(bf, block_idx, base, span.offset) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+priv fn bl_list_blocks_for_field(bf: BlendFile, block_idx: u64, base: u64, path: str) -> Vec<u64> {
+    let first = bl_read_list_first(bf, block_idx, base, path)
+    if first == 0u64 {
+        return Vec.new<u64>()
+    }
+    let owner = bf.blocks[block_idx].owner_idx
+    bl_walk_list_blocks(bf, owner, first)
+}
+
+pub fn BlendFile.ids(bf: BlendFile, code: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < bf.blocks.len() {
+        let b = bf.blocks[i]
+        if b.code == code && b.old != 0u64 {
+            out.push(b.old)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn BlendFile.id_indices(bf: BlendFile, code: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < bf.blocks.len() {
+        let b = bf.blocks[i]
+        if b.code == code {
+            out.push(i)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn BlendFile.get(bf: BlendFile, old: u64) -> Option<u64> {
+    bl_lookup_old(bf, old)
+}
+
+pub fn BlendFile.block_type(bf: BlendFile, block_ref: u64) -> str {
+    match bl_resolve_ref(bf, block_ref) {
+        .Some(i) => bf.blocks[i].type_name.clone(),
+        .None => "",
+    }
+}
+
+pub fn BlendFile.field_int(bf: BlendFile, block_ref: u64, path: str) -> i64 {
+    match bl_resolve_ref(bf, block_ref) {
+        .Some(i) => bl_read_field_int_at(bf, i, 0u64, path),
+        .None => 0i64,
+    }
+}
+
+pub fn BlendFile.field_f64(bf: BlendFile, block_ref: u64, path: str) -> f64 {
+    match bl_resolve_ref(bf, block_ref) {
+        .Some(i) => bl_read_field_f64_at(bf, i, 0u64, path),
+        .None => 0.0f64,
+    }
+}
+
+pub fn BlendFile.field_f32(bf: BlendFile, block_ref: u64, path: str) -> f32 {
+    match bl_resolve_ref(bf, block_ref) {
+        .Some(i) => bl_read_field_f32_at(bf, i, 0u64, path),
+        .None => 0.0f32,
+    }
+}
+
+pub fn BlendFile.field_f32x3(bf: BlendFile, block_ref: u64, path: str) -> [f32; 3] {
+    match bl_resolve_ref(bf, block_ref) {
+        .Some(i) => bl_read_field_f32x3_at(bf, i, 0u64, path),
+        .None => [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+pub fn BlendFile.field_ptr(bf: BlendFile, block_ref: u64, path: str) -> u64 {
+    match bl_resolve_ref(bf, block_ref) {
+        .Some(i) => bl_read_field_ptr_at(bf, i, 0u64, path),
+        .None => 0u64,
+    }
+}
+
+pub fn BlendFile.field_str(bf: BlendFile, block_ref: u64, path: str) -> str {
+    match bl_resolve_ref(bf, block_ref) {
+        .Some(i) => bl_read_field_str_at(bf, i, 0u64, path),
+        .None => "",
+    }
+}
+
+pub fn BlendFile.id_name(bf: BlendFile, block_ref: u64) -> str {
+    let idx = match bl_resolve_ref(bf, block_ref) {
+        .Some(i) => i,
+        .None => return "",
+    }
+    let tn = bf.blocks[idx].type_name
+    let raw_name = if tn == "ID" {
+        bl_read_field_str_at(bf, idx, 0u64, "name")
+    } else {
+        bl_read_field_str_at(bf, idx, 0u64, "id.name")
+    }
+    if raw_name.len() >= 2u64 {
+        return raw_name[2u64..raw_name.len()].clone()
+    }
+    ""
+}
+
+pub fn BlendFile.follow(bf: BlendFile, block_ref: u64, path: str) -> Option<u64> {
+    let idx = bl_resolve_ref(bf, block_ref)?
+    bl_follow_at(bf, idx, 0u64, path)
+}
+
+pub fn BlendFile.list_ptrs(bf: BlendFile, block_ref: u64, path: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let idx = match bl_resolve_ref(bf, block_ref) {
+        .Some(i) => i,
+        .None => return out,
+    }
+    let blocks = bl_list_blocks_for_field(bf, idx, 0u64, path)
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        out.push(bf.blocks[blocks[i]].old)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn BlendFile.raw_data(bf: BlendFile, old: u64) -> Option<Vec<u8>> {
+    if old == 0u64 {
+        return .None
+    }
+    let idx = match bl_lookup_old(bf, old) {
+        .Some(i) => i,
+        .None => if old < bf.blocks.len() { old } else { return .None },
+    }
+    let b = bf.blocks[idx]
+    if !bl_has(bf.raw.view_of(), b.start, b.len) {
+        return .None
+    }
+    .Some(bf.raw[b.start..b.start + b.len].to_vec())
+}
+
+pub fn BlendFile.raw_data_idx(bf: BlendFile, block_idx: u64) -> Option<Vec<u8>> {
+    if block_idx >= bf.blocks.len() {
+        return .None
+    }
+    let b = bf.blocks[block_idx]
+    if !bl_has(bf.raw.view_of(), b.start, b.len) {
+        return .None
+    }
+    .Some(bf.raw[b.start..b.start + b.len].to_vec())
+}
+
+priv fn bl_obj_kind(raw_type: i32) -> str {
+    if raw_type == OB_EMPTY { return "EMPTY" }
+    if raw_type == OB_MESH { return "MESH" }
+    if raw_type == OB_CURVE { return "CURVE" }
+    if raw_type == OB_SURFACE { return "SURFACE" }
+    if raw_type == OB_FONT { return "FONT" }
+    if raw_type == OB_METABALL { return "META" }
+    if raw_type == OB_LAMP { return "LIGHT" }
+    if raw_type == OB_CAMERA { return "CAMERA" }
+    if raw_type == OB_SPEAKER { return "SPEAKER" }
+    if raw_type == OB_LIGHT_PROBE { return "LIGHT_PROBE" }
+    if raw_type == OB_LATTICE { return "LATTICE" }
+    if raw_type == OB_ARMATURE { return "ARMATURE" }
+    if raw_type == OB_GPENCIL { return "GPENCIL" }
+    if raw_type == OB_CURVES { return "CURVES" }
+    if raw_type == OB_POINTCLOUD { return "POINTCLOUD" }
+    if raw_type == OB_VOLUME { return "VOLUME" }
+    if raw_type == OB_GREASEPENCIL { return "GREASEPENCIL" }
+    "OTHER"
+}
+
+pub fn BlendFile.libraries(bf: BlendFile) -> Vec<BlendLibrary> {
+    let out = Vec.new<BlendLibrary>()
+    let i: u64 = 0u64
+    while i < bf.blocks.len() {
+        let b = bf.blocks[i]
+        if b.code == "LI" && b.old != 0u64 {
+            let lib_path = bl_read_field_str_at(bf, i, 0u64, "name")
+            out.push(BlendLibrary {
+                old: b.old,
+                name: bf.id_name(i),
+                path: lib_path.clone(),
+                filepath: lib_path.clone(),
+                flag: bl_read_field_int_at(bf, i, 0u64, "flag").to_u64(),
+                archive_parent: bl_read_field_ptr_at(bf, i, 0u64, "archive_parent_library"),
+            })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn BlendFile.objects(bf: BlendFile) -> Vec<BlendObject> {
+    let out = Vec.new<BlendObject>()
+    let i: u64 = 0u64
+    while i < bf.blocks.len() {
+        let b = bf.blocks[i]
+        if b.code == "OB" && b.old != 0u64 {
+            let raw_type = bl_read_field_int_at(bf, i, 0u64, "type").to_i32()
+            let loc = bl_read_field_f32x3_at(bf, i, 0u64, "loc")
+            let rot = bl_read_field_f32x3_at(bf, i, 0u64, "rot")
+            let scale_span = bl_field_span_at(bf, i, "scale")
+            let scale = match scale_span {
+                .Some(_) => bl_read_field_f32x3_at(bf, i, 0u64, "scale"),
+                .None => {
+                    let size_span = bl_field_span_at(bf, i, "size")
+                    match size_span {
+                        .Some(_) => bl_read_field_f32x3_at(bf, i, 0u64, "size"),
+                        .None => [1.0f32, 1.0f32, 1.0f32],
+                    }
+                }
+            }
+            let vis_span = bl_field_span_at(bf, i, "visibility_flag")
+            let vis_raw = match vis_span {
+                .Some(_) => bl_read_field_int_at(bf, i, 0u64, "visibility_flag"),
+                .None => bl_read_field_int_at(bf, i, 0u64, "restrictflag"),
+            }
+            let data_old = bl_read_field_ptr_at(bf, i, 0u64, "data")
+            let data_name: str = ""
+            if data_old != 0u64 {
+                match bl_lookup_old(bf, data_old) {
+                    .Some(di) => data_name = bf.id_name(di),
+                    .None => {}
+                }
+            }
+            let obj_kind = bl_obj_kind(raw_type)
+            out.push(BlendObject {
+                old: b.old,
+                name: bf.id_name(i),
+                kind: obj_kind.clone(),
+                ty: obj_kind.clone(),
+                object_type: raw_type,
+                data: data_old,
+                data_name: data_name,
+                parent: bl_read_field_ptr_at(bf, i, 0u64, "parent"),
+                lib: bl_read_field_ptr_at(bf, i, 0u64, "id.lib"),
+                loc: loc,
+                rot: rot,
+                scale: scale,
+                hide_render: (vis_raw & (1i64 << 2i64)) != 0i64,
+                hide_viewport: (vis_raw & 1i64) != 0i64,
+            })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn BlendFile.materials(bf: BlendFile) -> Vec<BlendMaterial> {
+    let out = Vec.new<BlendMaterial>()
+    let i: u64 = 0u64
+    while i < bf.blocks.len() {
+        let b = bf.blocks[i]
+        if b.code == "MA" && b.old != 0u64 {
+            let r = bl_read_field_f32_at(bf, i, 0u64, "r")
+            let g = bl_read_field_f32_at(bf, i, 0u64, "g")
+            let bc = bl_read_field_f32_at(bf, i, 0u64, "b")
+            let a = bl_read_field_f32_at(bf, i, 0u64, "a")
+            out.push(BlendMaterial {
+                old: b.old,
+                name: bf.id_name(i),
+                r: r,
+                g: g,
+                b: bc,
+                a: a,
+                base_color: [r, g, bc, a],
+                metallic: bl_read_field_f32_at(bf, i, 0u64, "metallic"),
+                roughness: bl_read_field_f32_at(bf, i, 0u64, "roughness"),
+                use_nodes: bl_read_field_int_at(bf, i, 0u64, "use_nodes") != 0i64,
+                nodetree: bl_read_field_ptr_at(bf, i, 0u64, "nodetree"),
+            })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn bl_parent_dir(path: str) -> str {
+    let n = path.len()
+    let last: i64 = -1i64
+    let i = 0u64
+    while i < n {
+        let c = path.byte(i)
+        if c == 47u8 || c == 92u8 {
+            last = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last < 0i64 {
+        return ""
+    }
+    let idx = last.to_u64()
+    if idx == 0u64 {
+        return path[0u64..1u64].clone()
+    }
+    if idx == 1u64 && n >= 2u64 && path.byte(0u64) == 47u8 && path.byte(1u64) == 47u8 {
+        return path[0u64..2u64].clone()
+    }
+    if idx == 2u64 && n >= 3u64 && bl_is_alpha(path.byte(0u64)) && path.byte(1u64) == 58u8 {
+        return path[0u64..3u64].clone()
+    }
+    path[0u64..idx].clone()
+}
+
+priv fn bl_join_path(dir: str, rest: str) -> str {
+    if dir.len() == 0u64 {
+        return rest.clone()
+    }
+    let out = dir.clone()
+    let last = dir.byte(dir.len() - 1u64)
+    if last != 47u8 && last != 92u8 {
+        out.push("/")
+    }
+    out.push(rest)
+    out
+}
+
+priv fn bl_is_abs_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0u64 {
+        return false
+    }
+    let b0 = path.byte(0u64)
+    if b0 == 47u8 || b0 == 92u8 {
+        return true
+    }
+    n >= 2u64 && bl_is_alpha(b0) && path.byte(1u64) == 58u8
+}
+
+pub fn normalize_library_path(path: str) -> str {
+    if path.len() == 0u64 {
+        return ""
+    }
+    let n = path.len()
+    let windows = n >= 2u64
+        && ((path.byte(0u64) == 92u8 && path.byte(1u64) == 92u8)
+            || (bl_is_alpha(path.byte(0u64)) && path.byte(1u64) == 58u8))
+    let rest = if windows { path.replace("\\", "/") } else { path.clone() }
+    let prefix: str = ""
+    if windows && rest.len() >= 2u64 {
+        if rest.byte(0u64) == 47u8 && rest.byte(1u64) == 47u8 {
+            prefix.push("//")
+            rest = rest[2u64..rest.len()].clone()
+        } else if bl_is_alpha(rest.byte(0u64)) && rest.byte(1u64) == 58u8 {
+            let p = rest[0u64..2u64].clone()
+            p.push("/")
+            prefix = p
+            rest = rest[2u64..rest.len()].clone()
+            if rest.len() > 0u64 && rest.byte(0u64) == 47u8 {
+                rest = rest[1u64..rest.len()].clone()
+            }
+        }
+    }
+    if prefix.len() == 0u64 {
+        if rest.len() >= 2u64 && rest.byte(0u64) == 47u8 && rest.byte(1u64) == 47u8 {
+            prefix.push("//")
+            rest = rest[2u64..rest.len()].clone()
+        } else if rest.len() >= 1u64 && rest.byte(0u64) == 47u8 {
+            prefix.push("/")
+            rest = rest[1u64..rest.len()].clone()
+        }
+    }
+    let stack = Vec.new<str>()
+    let parts = std.text.split(rest.clone(), "/")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg.len() == 0u64 || seg == "." {
+            i = i + 1u64
+            continue
+        }
+        if seg == ".." {
+            let top_dotdot = stack.len() > 0u64 && stack[stack.len() - 1u64] == ".."
+            if stack.len() > 0u64 && !top_dotdot {
+                stack.truncate(stack.len() - 1u64)
+            } else if prefix.len() == 0u64 || prefix == "//" {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg)
+        }
+        i = i + 1u64
+    }
+    let joined = std.text.join(stack, "/")
+    if prefix.len() == 0u64 {
+        return joined
+    }
+    if joined.len() == 0u64 {
+        return prefix
+    }
+    let out = prefix.clone()
+    if !prefix.ends_with("/") {
+        out.push("/")
+    }
+    out.push(joined)
+    out
+}
+
+pub fn resolve_library_path(declaring: Option<str>, lib_path: str) -> str {
+    if lib_path.len() == 0u64 {
+        return ""
+    }
+    let has_base = match declaring {
+        .Some(s) => s.len() > 0u64,
+        .None => false,
+    }
+    if lib_path.starts_with("//") {
+        let rest = lib_path[2u64..lib_path.len()].clone()
+        if has_base {
+            let base = match declaring {
+                .Some(s) => s,
+                .None => "",
+            }
+            let joined = bl_join_path(bl_parent_dir(base), rest)
+            return normalize_library_path(joined)
+        }
+        let normalized = normalize_library_path(rest)
+        if normalized.len() == 0u64 {
+            return "//"
+        }
+        let out = "//"
+        out.push(normalized)
+        return out
+    }
+    if bl_is_abs_path(lib_path) {
+        return normalize_library_path(lib_path)
+    }
+    if has_base {
+        let base = match declaring {
+            .Some(s) => s,
+            .None => "",
+        }
+        let joined = bl_join_path(bl_parent_dir(base), lib_path)
+        return normalize_library_path(joined)
+    }
+    normalize_library_path(lib_path)
+}
+
+pub fn BlendFile.resolve_library_path(bf: BlendFile, declaring: Option<str>, lib_path: str) -> str {
+    resolve_library_path(declaring, lib_path)
+}
+
+priv fn bl_make_idp_layout(bf: BlendFile) -> Option<BlIdpLayout> {
+    let sdna = bl_find_struct(bf, "IDProperty")?
+    let st = bf.structs[sdna]
+    if st.size == 0u64 {
+        return .None
+    }
+    let next_s = bl_field_span_from_sdna(bf, sdna, "next")?
+    let prev_s = bl_field_span_from_sdna(bf, sdna, "prev")?
+    let type_s = bl_field_span_from_sdna(bf, sdna, "type")?
+    let subtype_s = bl_field_span_from_sdna(bf, sdna, "subtype")?
+    let name_s = bl_field_span_from_sdna(bf, sdna, "name")?
+    let ptr_s = bl_field_span_from_sdna(bf, sdna, "data.pointer")?
+    let first_s = bl_field_span_from_sdna(bf, sdna, "data.group.first")?
+    let last_s = bl_field_span_from_sdna(bf, sdna, "data.group.last")?
+    let len_s = bl_field_span_from_sdna(bf, sdna, "len")?
+    let tot_s = bl_field_span_from_sdna(bf, sdna, "totallen")?
+    let flag_span = bl_field_span_from_sdna(bf, sdna, "flag")
+    let val_span = bl_field_span_from_sdna(bf, sdna, "data.val")
+    let ui_span = bl_field_span_from_sdna(bf, sdna, "ui_data")
+    let flag_off = match flag_span {
+        .Some(s) => s.offset,
+        .None => 0u64,
+    }
+    let val_off = match val_span {
+        .Some(s) => s.offset,
+        .None => ptr_s.offset,
+    }
+    let ui_off = match ui_span {
+        .Some(s) => s.offset,
+        .None => 0u64,
+    }
+    let has_ui = match ui_span {
+        .Some(_) => true,
+        .None => false,
+    }
+    .Some(BlIdpLayout {
+        elem_size: st.size,
+        next_off: next_s.offset,
+        prev_off: prev_s.offset,
+        type_off: type_s.offset,
+        subtype_off: subtype_s.offset,
+        flag_off: flag_off,
+        name_off: name_s.offset,
+        name_size: name_s.size,
+        data_off: ptr_s.offset,
+        ptr_off: ptr_s.offset,
+        group_first_off: first_s.offset,
+        group_last_off: last_s.offset,
+        val_off: val_off,
+        len_off: len_s.offset,
+        totallen_off: tot_s.offset,
+        ui_off: ui_off,
+        has_ui: has_ui,
+    })
+}
+
+priv fn bl_idp_meta_from(layout: BlIdpLayout, p: [u8]) -> Option<BlIdpMeta> {
+    if p.len() < layout.elem_size {
+        return .None
+    }
+    if layout.type_off >= p.len() || layout.subtype_off >= p.len() {
+        return .None
+    }
+    let ty = p[layout.type_off]
+    let subtype = p[layout.subtype_off]
+    let flag_bits = bl_u16_at(p, layout.flag_off)?
+    let name_end = match bl_add(layout.name_off, layout.name_size) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if name_end > p.len() {
+        return .None
+    }
+    let name = bl_cstr_lossy(p, layout.name_off, name_end)
+    let ptr = bl_u64_at(p, layout.ptr_off)?
+    let first = bl_u64_at(p, layout.group_first_off)?
+    let last = bl_u64_at(p, layout.group_last_off)?
+    let next = bl_u64_at(p, layout.next_off)?
+    let prev = bl_u64_at(p, layout.prev_off)?
+    let len = bl_u32_at(p, layout.len_off)?.to_i32()
+    let totallen = bl_u32_at(p, layout.totallen_off)?.to_i32()
+    let ui = if layout.has_ui { bl_u64_at(p, layout.ui_off)? } else { 0u64 }
+    .Some(BlIdpMeta {
+        ty: ty,
+        subtype: subtype,
+        flag: flag_bits.to_i16().to_i32(),
+        name: name,
+        ptr: ptr,
+        first: first,
+        last: last,
+        next: next,
+        prev: prev,
+        len: len,
+        totallen: totallen,
+        ui: ui,
+    })
+}
+
+priv fn bl_copy_block_payload(bf: BlendFile, block_idx: u64) -> Vec<u8> {
+    if block_idx >= bf.blocks.len() {
+        return Vec.new<u8>()
+    }
+    let b = bf.blocks[block_idx]
+    if !bl_has(bf.raw.view_of(), b.start, b.len) {
+        return Vec.new<u8>()
+    }
+    bf.raw[b.start..b.start + b.len].to_vec()
+}
+
+priv fn bl_id_properties_path(bf: BlendFile, block_idx: u64) -> Option<BlSpan> {
+    match bl_field_span_at(bf, block_idx, "id.properties") {
+        .Some(s) => return .Some(s),
+        .None => {}
+    }
+    match bl_field_span_at(bf, block_idx, "id_properties") {
+        .Some(s) => return .Some(s),
+        .None => {}
+    }
+    match bl_field_span_at(bf, block_idx, "properties") {
+        .Some(s) => return .Some(s),
+        .None => {}
+    }
+    bl_field_span_at(bf, block_idx, "prop")
+}
+
+priv fn bl_read_props_root_old(bf: BlendFile, block_idx: u64) -> Option<u64> {
+    let span = bl_id_properties_path(bf, block_idx)?
+    if !span.pointer || span.size != 8u64 {
+        return .None
+    }
+    bl_payload_read_u64(bf, block_idx, 0u64, span.offset)
+}
+
+priv fn bl_find_child_in_root(bf: BlendFile, layout: BlIdpLayout, owner_idx: u64, root_idx: u64, key: str) -> Option<(u64, BlIdpMeta)> {
+    let root_payload = bl_copy_block_payload(bf, root_idx)
+    let root_meta = match bl_idp_meta_from(layout, root_payload.view_of()) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    if root_meta.ty != IDP_GROUP {
+        return .None
+    }
+    let visited = Set.new<u64>()
+    let cur_old = root_meta.first
+    while cur_old != 0u64 {
+        if visited.contains(cur_old) {
+            return .None
+        }
+        visited.insert(cur_old)
+        let ci = match bl_find_data_in_owner(bf, owner_idx, cur_old) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let payload = bl_copy_block_payload(bf, ci)
+        let meta = match bl_idp_meta_from(layout, payload.view_of()) {
+            .Some(m) => m,
+            .None => return .None,
+        }
+        if meta.name == key {
+            return .Some((ci, meta))
+        }
+        cur_old = meta.next
+    }
+    .None
+}
+
+pub fn read_idprop_str(bf: BlendFile, block_idx: u64, key: str) -> Option<str> {
+    let idx = bl_resolve_ref(bf, block_idx)?
+    let layout = bl_make_idp_layout(bf)?
+    let owner = bf.blocks[idx].owner_idx
+    let root_old = bl_read_props_root_old(bf, idx)?
+    let root_idx = bl_find_data_in_owner(bf, owner, root_old)?
+    let found = bl_find_child_in_root(bf, layout, owner, root_idx, key)?
+    let meta = found.1
+    if meta.ty != IDP_STRING {
+        return .None
+    }
+    if meta.subtype != IDP_STRING_SUB_UTF8 && meta.subtype != IDP_STRING_SUB_BYTE {
+        return .None
+    }
+    if meta.len <= 0i32 {
+        return .Some("")
+    }
+    if meta.ptr == 0u64 {
+        return .None
+    }
+    let data_idx = bl_find_data_in_owner(bf, owner, meta.ptr)?
+    let db = bf.blocks[data_idx]
+    let need = meta.len.to_u64()
+    if need > db.len {
+        return .None
+    }
+    if !bl_has(bf.raw.view_of(), db.start, need) {
+        return .None
+    }
+    .Some(bl_cstr_lossy(bf.raw.view_of(), db.start, db.start + need))
+}
+
+pub fn read_idprop_bytes(bf: BlendFile, block_idx: u64, key: str) -> Option<Vec<u8>> {
+    let idx = bl_resolve_ref(bf, block_idx)?
+    let layout = bl_make_idp_layout(bf)?
+    let owner = bf.blocks[idx].owner_idx
+    let root_old = bl_read_props_root_old(bf, idx)?
+    let root_idx = bl_find_data_in_owner(bf, owner, root_old)?
+    let found = bl_find_child_in_root(bf, layout, owner, root_idx, key)?
+    let meta = found.1
+    if meta.ty != IDP_STRING {
+        return .None
+    }
+    if meta.subtype != IDP_STRING_SUB_UTF8 && meta.subtype != IDP_STRING_SUB_BYTE {
+        return .None
+    }
+    if meta.len <= 0i32 {
+        return .Some(Vec.new<u8>())
+    }
+    if meta.ptr == 0u64 {
+        return .None
+    }
+    let data_idx = bl_find_data_in_owner(bf, owner, meta.ptr)?
+    let db = bf.blocks[data_idx]
+    let need = meta.len.to_u64()
+    if need > db.len {
+        return .None
+    }
+    if !bl_has(bf.raw.view_of(), db.start, need) {
+        return .None
+    }
+    if meta.subtype == IDP_STRING_SUB_BYTE {
+        return .Some(bf.raw[db.start..db.start + need].to_vec())
+    }
+    let i = 0u64
+    while i < need {
+        if bf.raw[db.start + i] == 0u8 {
+            return .Some(bf.raw[db.start..db.start + i].to_vec())
+        }
+        i = i + 1u64
+    }
+    .Some(bf.raw[db.start..db.start + need].to_vec())
+}
+
+priv fn bl_attr_spans(bf: BlendFile) -> Option<BlStreams> {
+    let sdna = bl_find_struct(bf, "Attribute")?
+    let name_s = bl_field_span_from_sdna(bf, sdna, "name")?
+    let dtype_s = bl_field_span_from_sdna(bf, sdna, "data_type")?
+    let domain_s = bl_field_span_from_sdna(bf, sdna, "domain")?
+    let storage_s = bl_field_span_from_sdna(bf, sdna, "storage_type")?
+    let data_s = bl_field_span_from_sdna(bf, sdna, "data")?
+    .Some(BlStreams {
+        name_off: name_s.offset,
+        dtype_off: dtype_s.offset,
+        domain_off: domain_s.offset,
+        storage_off: storage_s.offset,
+        data_off: data_s.offset,
+    })
+}
+
+priv fn bl_attr_elem_size(bf: BlendFile) -> Option<u64> {
+    let sdna = bl_find_struct(bf, "Attribute")?
+    .Some(bf.structs[sdna].size)
+}
+
+priv fn bl_read_attr_array_info(bf: BlendFile, idx: u64) -> Option<(u64, u64, bool)> {
+    let b = bf.blocks[idx]
+    let data_span = bl_field_span_from_sdna(bf, b.sdna, "data")
+    let size_span = bl_field_span_from_sdna(bf, b.sdna, "size")
+    let single_span = bl_field_span_from_sdna(bf, b.sdna, "is_single")
+    let d_off = match data_span {
+        .Some(s) => s.offset,
+        .None => 0u64,
+    }
+    let s_off = match size_span {
+        .Some(s) => s.offset,
+        .None => 16u64,
+    }
+    let one_off = match single_span {
+        .Some(s) => s.offset,
+        .None => 24u64,
+    }
+    let dptr = bl_payload_read_u64(bf, idx, 0u64, d_off)?
+    let size_u = bl_payload_read_u64(bf, idx, 0u64, s_off)?
+    let size_i = size_u.to_i64()
+    if size_i < 0i64 {
+        return .None
+    }
+    let single = match bl_payload_read_u8(bf, idx, 0u64, one_off) {
+        .Some(v) => v != 0u8,
+        .None => false,
+    }
+    .Some((dptr, size_i.to_u64(), single))
+}
+
+priv fn bl_read_single_info(bf: BlendFile, idx: u64) -> Option<u64> {
+    let b = bf.blocks[idx]
+    let data_span = bl_field_span_from_sdna(bf, b.sdna, "data")
+    let off = match data_span {
+        .Some(s) => s.offset,
+        .None => 0u64,
+    }
+    bl_payload_read_u64(bf, idx, 0u64, off)
+}
+
+priv fn bl_read_storage_attrs(bf: BlendFile, owner_idx: u64, prefix: str, strict: bool) -> Option<Vec<BlNamedAttr>> {
+    let out = Vec.new<BlNamedAttr>()
+    let num_path = prefix.clone()
+    num_path.push(".dna_attributes_num")
+    let ptr_path = prefix.clone()
+    ptr_path.push(".dna_attributes")
+    let num_signed = bl_read_field_int_at(bf, owner_idx, 0u64, num_path)
+    if num_signed == 0i64 {
+        return .Some(out)
+    }
+    if num_signed < 0i64 {
+        return .None
+    }
+    let attr_count = num_signed.to_u64()
+    let attr_ptr = bl_read_field_ptr_at(bf, owner_idx, 0u64, ptr_path)
+    if attr_ptr == 0u64 {
+        return .None
+    }
+    let attr_block_idx = bl_find_data_in_owner(bf, owner_idx, attr_ptr)?
+    let attr_block = bf.blocks[attr_block_idx]
+    if attr_block.sdna != 0u64 && attr_count > attr_block.count {
+        return .None
+    }
+    let spans = bl_attr_spans(bf)?
+    let elem_size = match bl_attr_elem_size(bf) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if elem_size == 0u64 {
+        return .None
+    }
+    if attr_block.sdna == 0u64 {
+        let need = match bl_mul(attr_count, elem_size) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if need > attr_block.len {
+            return .None
+        }
+    }
+    let ai: u64 = 0u64
+    while ai < attr_count {
+        let base = match bl_mul(ai, elem_size) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let name_ptr = match bl_payload_read_u64(bf, attr_block_idx, base, spans.name_off) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let name = bl_read_local_cstr_by_ptr(bf, owner_idx, name_ptr)
+        if name.len() == 0u64 {
+            ai = ai + 1u64
+            continue
+        }
+        let dtype_bits = match bl_payload_read_u16(bf, attr_block_idx, base, spans.dtype_off) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let dtype = dtype_bits.to_i16().to_i32()
+        let domain_bits = match bl_payload_read_u8(bf, attr_block_idx, base, spans.domain_off) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let domain = domain_bits.to_i8().to_i32()
+        let storage_bits = match bl_payload_read_u8(bf, attr_block_idx, base, spans.storage_off) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let storage_type = storage_bits.to_i8().to_i32()
+        let data_ptr = match bl_payload_read_u64(bf, attr_block_idx, base, spans.data_off) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if data_ptr == 0u64 {
+            ai = ai + 1u64
+            continue
+        }
+        if storage_type == 0i32 {
+            let array_idx = match bl_find_data_in_owner(bf, owner_idx, data_ptr) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let info = match bl_read_attr_array_info(bf, array_idx) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let vals_ptr = info.0
+            let size = info.1
+            let single_flag = info.2
+            if size == 0u64 {
+                out.push(BlNamedAttr {
+                    name: name,
+                    domain: domain,
+                    dtype: dtype,
+                    data_start: 0u64,
+                    data_len: 0u64,
+                    count: 0u64,
+                    single: false,
+                })
+            } else {
+                if vals_ptr == 0u64 {
+                    return .None
+                }
+                let vals_idx = match bl_find_data_in_owner(bf, owner_idx, vals_ptr) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                let vb = bf.blocks[vals_idx]
+                out.push(BlNamedAttr {
+                    name: name,
+                    domain: domain,
+                    dtype: dtype,
+                    data_start: vb.start,
+                    data_len: vb.len,
+                    count: size,
+                    single: single_flag,
+                })
+            }
+        } else if storage_type == 1i32 {
+            let single_idx = match bl_find_data_in_owner(bf, owner_idx, data_ptr) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let vals_ptr = match bl_read_single_info(bf, single_idx) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if vals_ptr == 0u64 {
+                return .None
+            }
+            let vals_idx = match bl_find_data_in_owner(bf, owner_idx, vals_ptr) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let vb = bf.blocks[vals_idx]
+            out.push(BlNamedAttr {
+                name: name,
+                domain: domain,
+                dtype: dtype,
+                data_start: vb.start,
+                data_len: vb.len,
+                count: 1u64,
+                single: true,
+            })
+        }
+        ai = ai + 1u64
+    }
+    if strict && out.len() != attr_count {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn bl_decode_f32_attr(bf: BlendFile, attr: BlNamedAttr, expected: u64, finite: bool) -> Option<Vec<f32>> {
+    if attr.dtype != DT_FLOAT {
+        return .None
+    }
+    if attr.single {
+        if attr.data_len < 4u64 || !bl_has(bf.raw.view_of(), attr.data_start, 4u64) {
+            return .None
+        }
+        let first = bl_f32_at(bf.raw.view_of(), attr.data_start)?
+        if finite && !std.f32.is_finite(first) {
+            return .None
+        }
+        let out = Vec.new<f32>()
+        let i: u64 = 0u64
+        while i < expected {
+            out.push(first)
+            i = i + 1u64
+        }
+        return .Some(out)
+    }
+    if attr.count < expected {
+        return .None
+    }
+    let need = match bl_mul(expected, 4u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if attr.data_len < need {
+        return .None
+    }
+    if !bl_has(bf.raw.view_of(), attr.data_start, need) {
+        return .None
+    }
+    let out = Vec.new<f32>()
+    let i: u64 = 0u64
+    while i < expected {
+        let v = bl_f32_at(bf.raw.view_of(), attr.data_start + i * 4u64)?
+        if finite && !std.f32.is_finite(v) {
+            return .None
+        }
+        out.push(v)
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn bl_decode_f32x3_attr(bf: BlendFile, attr: BlNamedAttr, expected: u64) -> Option<Vec<[f32; 3]>> {
+    if attr.dtype != DT_FLOAT3 {
+        return .None
+    }
+    if attr.single {
+        if attr.data_len < 12u64 || !bl_has(bf.raw.view_of(), attr.data_start, 12u64) {
+            return .None
+        }
+        let v = [
+            bl_f32_at(bf.raw.view_of(), attr.data_start)?,
+            bl_f32_at(bf.raw.view_of(), attr.data_start + 4u64)?,
+            bl_f32_at(bf.raw.view_of(), attr.data_start + 8u64)?,
+        ]
+        if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) {
+            return .None
+        }
+        let out = Vec.new<[f32; 3]>()
+        let i: u64 = 0u64
+        while i < expected {
+            out.push(v)
+            i = i + 1u64
+        }
+        return .Some(out)
+    }
+    if attr.count < expected {
+        return .None
+    }
+    let need = match bl_mul(expected, 12u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if attr.data_len < need {
+        return .None
+    }
+    if !bl_has(bf.raw.view_of(), attr.data_start, need) {
+        return .None
+    }
+    let out = Vec.new<[f32; 3]>()
+    let i: u64 = 0u64
+    while i < expected {
+        let base = attr.data_start + i * 12u64
+        let v = [
+            bl_f32_at(bf.raw.view_of(), base)?,
+            bl_f32_at(bf.raw.view_of(), base + 4u64)?,
+            bl_f32_at(bf.raw.view_of(), base + 8u64)?,
+        ]
+        if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) {
+            return .None
+        }
+        out.push(v)
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn bl_decode_f32x4_attr(bf: BlendFile, attr: BlNamedAttr, expected: u64) -> Option<Vec<[f32; 4]>> {
+    if attr.dtype != DT_FLOAT_COLOR {
+        return .None
+    }
+    if attr.single {
+        if attr.data_len < 16u64 || !bl_has(bf.raw.view_of(), attr.data_start, 16u64) {
+            return .None
+        }
+        let v = [
+            bl_f32_at(bf.raw.view_of(), attr.data_start)?,
+            bl_f32_at(bf.raw.view_of(), attr.data_start + 4u64)?,
+            bl_f32_at(bf.raw.view_of(), attr.data_start + 8u64)?,
+            bl_f32_at(bf.raw.view_of(), attr.data_start + 12u64)?,
+        ]
+        if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) || !std.f32.is_finite(v[3]) {
+            return .None
+        }
+        let out = Vec.new<[f32; 4]>()
+        let i: u64 = 0u64
+        while i < expected {
+            out.push(v)
+            i = i + 1u64
+        }
+        return .Some(out)
+    }
+    if attr.count < expected {
+        return .None
+    }
+    let need = match bl_mul(expected, 16u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if attr.data_len < need {
+        return .None
+    }
+    if !bl_has(bf.raw.view_of(), attr.data_start, need) {
+        return .None
+    }
+    let out = Vec.new<[f32; 4]>()
+    let i: u64 = 0u64
+    while i < expected {
+        let base = attr.data_start + i * 16u64
+        let v = [
+            bl_f32_at(bf.raw.view_of(), base)?,
+            bl_f32_at(bf.raw.view_of(), base + 4u64)?,
+            bl_f32_at(bf.raw.view_of(), base + 8u64)?,
+            bl_f32_at(bf.raw.view_of(), base + 12u64)?,
+        ]
+        if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) || !std.f32.is_finite(v[3]) {
+            return .None
+        }
+        out.push(v)
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn bl_decode_i32_attr(bf: BlendFile, attr: BlNamedAttr, expected: u64) -> Option<Vec<i32>> {
+    if attr.dtype != DT_INT32 {
+        return .None
+    }
+    if attr.single {
+        if attr.data_len < 4u64 || !bl_has(bf.raw.view_of(), attr.data_start, 4u64) {
+            return .None
+        }
+        let first = bl_u32_at(bf.raw.view_of(), attr.data_start)?.to_i32()
+        let out = Vec.new<i32>()
+        let i: u64 = 0u64
+        while i < expected {
+            out.push(first)
+            i = i + 1u64
+        }
+        return .Some(out)
+    }
+    if attr.count < expected {
+        return .None
+    }
+    let need = match bl_mul(expected, 4u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if attr.data_len < need {
+        return .None
+    }
+    if !bl_has(bf.raw.view_of(), attr.data_start, need) {
+        return .None
+    }
+    let out = Vec.new<i32>()
+    let i: u64 = 0u64
+    while i < expected {
+        let v = bl_u32_at(bf.raw.view_of(), attr.data_start + i * 4u64)?.to_i32()
+        out.push(v)
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn bl_point_attr_find(attrs: Vec<BlNamedAttr>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let a = attrs[i]
+        if a.name == name && (a.domain == DOMAIN_POINT || a.domain < 0i32) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn read_pointcloud_data(bf: BlendFile, old: u64) -> Option<BlendPointCloud> {
+    let idx = bl_lookup_old(bf, old)?
+    if bf.blocks[idx].type_name != "PointCloud" {
+        return .None
+    }
+    let type_span = bl_field_span_at(bf, idx, "type")
+    match type_span {
+        .Some(_) => {
+            if bl_read_field_int_at(bf, idx, 0u64, "type") != 0i64 {
+                return .None
+            }
+        }
+        .None => {}
+    }
+    let count_i = bl_read_field_int_at(bf, idx, 0u64, "totpoint")
+    if count_i <= 0i64 {
+        return .None
+    }
+    let count = count_i.to_u64()
+    let attrs_raw = bl_read_storage_attrs(bf, idx, "attribute_storage", true)?
+    let pos_i = bl_point_attr_find(attrs_raw, "position")?
+    let pos_attr = attrs_raw[pos_i]
+    if pos_attr.dtype != DT_FLOAT3 {
+        return .None
+    }
+    let positions = bl_decode_f32x3_attr(bf, pos_attr, count)?
+    let radii: Vec<f32> = Vec.new<f32>()
+    let rad_i = bl_point_attr_find(attrs_raw, "radius")
+    match rad_i {
+        .Some(ri) => {
+            let rad_attr = attrs_raw[ri]
+            if rad_attr.dtype != DT_FLOAT {
+                return .None
+            }
+            let decoded = bl_decode_f32_attr(bf, rad_attr, count, true)?
+            radii = decoded
+        }
+        .None => {
+            let k: u64 = 0u64
+            while k < count {
+                radii.push(0.01f32)
+                k = k + 1u64
+            }
+        }
+    }
+    let attrs = Vec.new<BlendPointAttr>()
+    let ai: u64 = 0u64
+    while ai < attrs_raw.len() {
+        let attr = attrs_raw[ai]
+        if attr.name != "position" && attr.name != "radius" && (attr.domain == DOMAIN_POINT || attr.domain < 0i32) {
+            if attr.dtype == DT_FLOAT {
+                let vals = bl_decode_f32_attr(bf, attr, count, true)?
+                attrs.push(BlendPointAttr {
+                    name: attr.name.clone(),
+                    values: .Float(vals),
+                })
+            } else if attr.dtype == DT_FLOAT3 {
+                let vals = bl_decode_f32x3_attr(bf, attr, count)?
+                attrs.push(BlendPointAttr {
+                    name: attr.name.clone(),
+                    values: .Float3(vals),
+                })
+            } else if attr.dtype == DT_FLOAT_COLOR {
+                let vals = bl_decode_f32x4_attr(bf, attr, count)?
+                attrs.push(BlendPointAttr {
+                    name: attr.name.clone(),
+                    values: .Float4(vals),
+                })
+            } else if attr.dtype == DT_INT32 {
+                let vals = bl_decode_i32_attr(bf, attr, count)?
+                attrs.push(BlendPointAttr {
+                    name: attr.name.clone(),
+                    values: .Int(vals),
+                })
+            }
+        }
+        ai = ai + 1u64
+    }
+    .Some(BlendPointCloud {
+        count: count,
+        positions: positions,
+        radii: radii,
+        attrs: attrs,
+    })
+}
+
+pub fn read_mesh_vert_count(bf: BlendFile, mesh_old: u64) -> u64 {
+    let idx = match bl_lookup_old(bf, mesh_old) {
+        .Some(i) => i,
+        .None => return 0u64,
+    }
+    let span = bl_field_span_at(bf, idx, "verts_num")
+    let raw = match span {
+        .Some(_) => bl_read_field_int_at(bf, idx, 0u64, "verts_num"),
+        .None => bl_read_field_int_at(bf, idx, 0u64, "totvert"),
+    }
+    if raw <= 0i64 {
+        return 0u64
+    }
+    raw.to_u64()
+}
+
+pub fn read_mesh_float_point_attr(bf: BlendFile, mesh_old: u64, attr_name: str) -> Option<Vec<f32>> {
+    let idx = bl_lookup_old(bf, mesh_old)?
+    if bf.blocks[idx].type_name != "Mesh" {
+        return .None
+    }
+    let attrs = bl_read_storage_attrs(bf, idx, "attribute_storage", false)?
+    let ai: u64 = 0u64
+    while ai < attrs.len() {
+        let attr = attrs[ai]
+        if attr.name == attr_name && (attr.domain == DOMAIN_POINT || attr.domain < 0i32) {
+            if attr.dtype != DT_FLOAT {
+                return .None
+            }
+            let verts = read_mesh_vert_count(bf, mesh_old)
+            let expected = if verts > 0u64 { verts } else if attr.single { 1u64 } else { attr.count }
+            return bl_decode_f32_attr(bf, attr, expected, false)
+        }
+        ai = ai + 1u64
+    }
+    .None
+}
+
+priv fn bl_types_has(types: Vec<str>, s: str) -> bool {
+    let i: u64 = 0u64
+    while i < types.len() {
+        if types[i] == s {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn bl_shader_node_type(idname: str) -> str {
+    if idname == "ShaderNodeBsdfPrincipled" { return "principled_bsdf" }
+    if idname == "ShaderNodeLightPath" { return "light_path" }
+    if idname == "ShaderNodeAddShader" { return "add_closure" }
+    if idname == "ShaderNodeMixShader" { return "mix_closure" }
+    ""
+}
+
+priv fn bl_sock_index(bf: BlendFile, owner_hint: u64, sock_ptr: u64) -> Option<u64> {
+    if sock_ptr == 0u64 {
+        return .None
+    }
+    match bl_find_data_in_owner(bf, owner_hint, sock_ptr) {
+        .Some(i) => .Some(i),
+        .None => bl_lookup_old(bf, sock_ptr),
+    }
+}
+
+priv fn bl_sock_keys(bf: BlendFile, owner_hint: u64, sock_ptr: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if sock_ptr == 0u64 {
+        return out
+    }
+    let idx = match bl_sock_index(bf, owner_hint, sock_ptr) {
+        .Some(i) => i,
+        .None => return out,
+    }
+    let ident = bl_read_field_str_at(bf, idx, 0u64, "identifier")
+    let name = bl_read_field_str_at(bf, idx, 0u64, "name")
+    if ident.len() > 0u64 {
+        if name.len() > 0u64 && name != ident {
+            out.push(name)
+        }
+        out.push(ident)
+    } else if name.len() > 0u64 {
+        out.push(name)
+    }
+    out
+}
+
+pub fn read_material_node_types(bf: BlendFile, mat_old: u64) -> Vec<str> {
+    let types = Vec.new<str>()
+    let mat_idx = match bl_lookup_old(bf, mat_old) {
+        .Some(i) => i,
+        .None => return types,
+    }
+    if bf.blocks[mat_idx].type_name != "Material" {
+        return types
+    }
+    let tree_root = match bl_follow_at(bf, mat_idx, 0u64, "nodetree") {
+        .Some(i) => i,
+        .None => return types,
+    }
+    if bf.blocks[tree_root].type_name != "bNodeTree" {
+        return types
+    }
+    let tree_stack = Vec.new<u64>()
+    let group_stack = Vec.new<bool>()
+    let group_ports_stack = Vec.new<Vec<str>>()
+    tree_stack.push(tree_root)
+    group_stack.push(false)
+    group_ports_stack.push(Vec.new<str>())
+    let visited_trees = Set.new<u64>()
+    let ti: u64 = 0u64
+    while ti < tree_stack.len() {
+        let tree_idx = tree_stack[ti]
+        let is_group = group_stack[ti]
+        let group_ports = group_ports_stack[ti].clone()
+        ti = ti + 1u64
+        if visited_trees.contains(tree_idx) {
+            continue
+        }
+        visited_trees.insert(tree_idx)
+        if tree_idx >= bf.blocks.len() {
+            continue
+        }
+        if bf.blocks[tree_idx].type_name != "bNodeTree" {
+            continue
+        }
+        let node_blocks = bl_list_blocks_for_field(bf, tree_idx, 0u64, "nodes")
+        let link_blocks = bl_list_blocks_for_field(bf, tree_idx, 0u64, "links")
+        let node_map = Map.new<u64, u64>()
+        let ni: u64 = 0u64
+        while ni < node_blocks.len() {
+            let nidx = node_blocks[ni]
+            node_map.insert(bf.blocks[nidx].old, nidx)
+            ni = ni + 1u64
+        }
+        let seed_old: u64 = if is_group {
+            let active_out: u64 = 0u64
+            let first_out: u64 = 0u64
+            ni = 0u64
+            while ni < node_blocks.len() {
+                let nidx = node_blocks[ni]
+                let idn = bl_read_field_str_at(bf, nidx, 0u64, "idname")
+                if idn == "NodeGroupOutput" {
+                    if first_out == 0u64 {
+                        first_out = bf.blocks[nidx].old
+                    }
+                    let fl = bl_read_field_int_at(bf, nidx, 0u64, "flag")
+                    if (fl & 0x40i64) != 0i64 && active_out == 0u64 {
+                        active_out = bf.blocks[nidx].old
+                    }
+                }
+                ni = ni + 1u64
+            }
+            if active_out != 0u64 {
+                active_out
+            } else {
+                first_out
+            }
+        } else {
+            let active_old: u64 = 0u64
+            let fallback_old: u64 = 0u64
+            let best_c1: i64 = -1i64
+            let best_active: i64 = -1i64
+            ni = 0u64
+            while ni < node_blocks.len() {
+                let nidx = node_blocks[ni]
+                let idn = bl_read_field_str_at(bf, nidx, 0u64, "idname")
+                if idn == "ShaderNodeOutputMaterial" {
+                    if fallback_old == 0u64 {
+                        fallback_old = bf.blocks[nidx].old
+                    }
+                    let c1 = bl_read_field_int_at(bf, nidx, 0u64, "custom1")
+                    let fl = bl_read_field_int_at(bf, nidx, 0u64, "flag")
+                    if c1 == 0i64 || c1 == 2i64 {
+                        let act = fl & 0x40i64
+                        if active_old == 0u64 || c1 > best_c1 || (c1 == best_c1 && act >= best_active) {
+                            active_old = bf.blocks[nidx].old
+                            best_c1 = c1
+                            best_active = act
+                        }
+                    }
+                }
+                ni = ni + 1u64
+            }
+            if active_old != 0u64 {
+                active_old
+            } else {
+                fallback_old
+            }
+        }
+        if seed_old == 0u64 {
+            continue
+        }
+        let adj = Map.new<u64, Vec<u64>>()
+        let in_links = Map.new<u64, Vec<(u64, str)>>()
+        let from_ports = Map.new<u64, Vec<str>>()
+        let li: u64 = 0u64
+        while li < link_blocks.len() {
+            let lidx = link_blocks[li]
+            let fl = bl_read_field_int_at(bf, lidx, 0u64, "flag")
+            if (fl & 16i64) == 0i64 {
+                let from = bl_read_field_ptr_at(bf, lidx, 0u64, "fromnode")
+                let to = bl_read_field_ptr_at(bf, lidx, 0u64, "tonode")
+                if from != 0u64 && to != 0u64 {
+                    let cur_list = match adj.lookup(to) {
+                        .Some(v) => v,
+                        .None => Vec.new<u64>(),
+                    }
+                    cur_list.push(from)
+                    adj.insert(to, cur_list)
+                    let link_owner = bf.blocks[lidx].owner_idx
+                    let tosock = bl_read_field_ptr_at(bf, lidx, 0u64, "tosock")
+                    let to_keys = bl_sock_keys(bf, link_owner, tosock)
+                    let in_list = match in_links.lookup(to) {
+                        .Some(v) => v,
+                        .None => Vec.new<(u64, str)>(),
+                    }
+                    for key in move to_keys {
+                        in_list.push((from, key))
+                    }
+                    in_links.insert(to, in_list)
+                    let fromsock = bl_read_field_ptr_at(bf, lidx, 0u64, "fromsock")
+                    let from_keys = bl_sock_keys(bf, link_owner, fromsock)
+                    let port_list = match from_ports.lookup(from) {
+                        .Some(v) => v,
+                        .None => Vec.new<str>(),
+                    }
+                    for key in move from_keys {
+                        port_list.push(key)
+                    }
+                    from_ports.insert(from, port_list)
+                }
+            }
+            li = li + 1u64
+        }
+        let queue = Vec.new<u64>()
+        let visited = Set.new<u64>()
+        queue.push(seed_old)
+        visited.insert(seed_old)
+        let restrict_seed = is_group && !group_ports.is_empty()
+        let qi: u64 = 0u64
+        while qi < queue.len() {
+            let cur = queue[qi]
+            qi = qi + 1u64
+            let nidx = match node_map.lookup(cur) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let idn = bl_read_field_str_at(bf, nidx, 0u64, "idname")
+            let mapped = bl_shader_node_type(idn)
+            if mapped.len() > 0u64 && !bl_types_has(types, mapped) {
+                types.push(mapped)
+            }
+            if idn == "ShaderNodeGroup" {
+                let idp = bl_read_field_ptr_at(bf, nidx, 0u64, "id")
+                if idp != 0u64 {
+                    match bl_lookup_old(bf, idp) {
+                        .Some(gidx) => {
+                            if bf.blocks[gidx].type_name == "bNodeTree" && !visited_trees.contains(gidx) {
+                                let ports = match from_ports.lookup(cur) {
+                                    .Some(v) => v,
+                                    .None => Vec.new<str>(),
+                                }
+                                tree_stack.push(gidx)
+                                group_stack.push(true)
+                                group_ports_stack.push(ports)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            if restrict_seed && cur == seed_old {
+                match in_links.lookup(cur) {
+                    .Some(pairs) => {
+                        let pi: u64 = 0u64
+                        while pi < pairs.len() {
+                            let up = pairs[pi].0
+                            let port = pairs[pi].1
+                            if group_ports.contains(port) && !visited.contains(up) {
+                                visited.insert(up)
+                                queue.push(up)
+                            }
+                            pi = pi + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            } else {
+                match adj.lookup(cur) {
+                    .Some(ups) => {
+                        let ui: u64 = 0u64
+                        while ui < ups.len() {
+                            let up = ups[ui]
+                            if !visited.contains(up) {
+                                visited.insert(up)
+                                queue.push(up)
+                            }
+                            ui = ui + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    types
+}
+
+priv fn bl_active_scene_idx(bf: BlendFile) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < bf.blocks.len() {
+        let b = bf.blocks[i]
+        if b.code == "GLOB" {
+            let ptr = bl_read_field_ptr_at(bf, i, 0u64, "curscene")
+            if ptr != 0u64 {
+                match bl_lookup_old(bf, ptr) {
+                    .Some(si) => {
+                        if bf.blocks[si].code == "SC" {
+                            return .Some(si)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < bf.blocks.len() {
+        let b = bf.blocks[i]
+        if b.code == "SC" && b.old != 0u64 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn read_scene_timeline_markers(bf: BlendFile) -> Vec<BlendMarker> {
+    let out = Vec.new<BlendMarker>()
+    let scene_idx = match bl_active_scene_idx(bf) {
+        .Some(i) => i,
+        .None => return out,
+    }
+    let marker_blocks = bl_list_blocks_for_field(bf, scene_idx, 0u64, "markers")
+    let i: u64 = 0u64
+    while i < marker_blocks.len() {
+        let mi = marker_blocks[i]
+        if bf.blocks[mi].type_name == "TimeMarker" {
+            out.push(BlendMarker {
+                frame: bl_read_field_int_at(bf, mi, 0u64, "frame").to_i32(),
+                camera_old: bl_read_field_ptr_at(bf, mi, 0u64, "camera"),
+                name: bl_read_field_str_at(bf, mi, 0u64, "name"),
+            })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn read_camera_info(bf: BlendFile, cam_obj_old: u64) -> Option<BlendCameraInfo> {
+    let obj_idx = bl_lookup_old(bf, cam_obj_old)?
+    if bf.blocks[obj_idx].type_name != "Object" {
+        return .None
+    }
+    let raw_type = bl_read_field_int_at(bf, obj_idx, 0u64, "type").to_i32()
+    if raw_type != OB_CAMERA {
+        return .None
+    }
+    let data_old = bl_read_field_ptr_at(bf, obj_idx, 0u64, "data")
+    if data_old == 0u64 {
+        return .None
+    }
+    let cam_idx = bl_lookup_old(bf, data_old)?
+    if bf.blocks[cam_idx].type_name != "Camera" {
+        return .None
+    }
+    let lens_span = bl_field_span_at(bf, cam_idx, "lens")
+    let lens = match lens_span {
+        .Some(_) => bl_read_field_f32_at(bf, cam_idx, 0u64, "lens"),
+        .None => 50.0f32,
+    }
+    let vis_span = bl_field_span_at(bf, obj_idx, "visibility_flag")
+    let vis_raw = match vis_span {
+        .Some(_) => bl_read_field_int_at(bf, obj_idx, 0u64, "visibility_flag"),
+        .None => bl_read_field_int_at(bf, obj_idx, 0u64, "restrictflag"),
+    }
+    .Some(BlendCameraInfo {
+        name: bf.id_name(obj_idx),
+        loc: bl_read_field_f32x3_at(bf, obj_idx, 0u64, "loc"),
+        rot: bl_read_field_f32x3_at(bf, obj_idx, 0u64, "rot"),
+        lens: lens,
+        hide_render: (vis_raw & (1i64 << 2i64)) != 0i64,
+    })
+}
+
+priv fn bl_last_owner_data_idx(bf: BlendFile, owner_idx: u64) -> u64 {
+    let last = owner_idx
+    let j = owner_idx + 1u64
+    while j < bf.blocks.len() {
+        let b = bf.blocks[j]
+        if b.code != "DATA" {
+            break
+        }
+        if b.owner_idx == owner_idx {
+            last = j
+        }
+        j = j + 1u64
+    }
+    last
+}
+
+priv fn BlDraft.new(move bf: BlendFile) -> BlDraft {
+    let max_old: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bf.blocks.len() {
+        let o = bf.blocks[i].old
+        if o > max_old {
+            max_old = o
+        }
+        i = i + 1u64
+    }
+    let aligned = (max_old / 8u64) * 8u64
+    let next_old = if aligned > std.u64.MAX - 8u64 { 0u64 } else { aligned + 8u64 }
+    BlDraft {
+        bf: bf,
+        payloads: Map.new<u64, Vec<u8>>(),
+        removed: Set.new<u64>(),
+        pending: Vec.new<BlPending>(),
+        after: Map.new<u64, Vec<u64>>(),
+        next_old: next_old,
+    }
+}
+
+priv fn BlDraft.alloc_old(mut d: BlDraft) -> u64 fails { BenchError } {
+    if d.next_old == 0u64 || d.next_old > std.u64.MAX - 8u64 {
+        fail berr(".blend pointer space exhausted")
+    }
+    let v = d.next_old
+    d.next_old = v + 8u64
+    v
+}
+
+priv fn BlDraft.effective_payload(d: BlDraft, block_idx: u64) -> Option<Vec<u8>> {
+    if block_idx >= d.bf.blocks.len() {
+        return .None
+    }
+    match d.payloads.lookup(block_idx) {
+        .Some(v) => .Some(v),
+        .None => {
+            let b = d.bf.blocks[block_idx]
+            if !bl_has(d.bf.raw.view_of(), b.start, b.len) {
+                return .None
+            }
+            .Some(d.bf.raw[b.start..b.start + b.len].to_vec())
+        }
+    }
+}
+
+priv fn BlDraft.set_payload(mut d: BlDraft, block_idx: u64, move payload: Vec<u8>) {
+    d.payloads.insert(block_idx, payload)
+}
+
+priv fn BlDraft.remove_block(mut d: BlDraft, block_idx: u64) {
+    let _ = d.removed.insert(block_idx)
+}
+
+priv fn BlDraft.patch_u64(mut d: BlDraft, block_idx: u64, off: u64, v: u64) fails { BenchError } {
+    let p = match d.effective_payload(block_idx) {
+        .Some(x) => x,
+        .None => fail berr("blend patch target block missing"),
+    }
+    if off > p.len() || p.len() - off < 8u64 {
+        fail berr("blend pointer patch outside block")
+    }
+    p.put_u64_le(off, v)
+    d.set_payload(block_idx, p)
+}
+
+priv fn BlDraft.patch_u32(mut d: BlDraft, block_idx: u64, off: u64, v: u32) fails { BenchError } {
+    let p = match d.effective_payload(block_idx) {
+        .Some(x) => x,
+        .None => fail berr("blend patch target block missing"),
+    }
+    if off > p.len() || p.len() - off < 4u64 {
+        fail berr("blend int patch outside block")
+    }
+    p.put_u32_le(off, v)
+    d.set_payload(block_idx, p)
+}
+
+priv fn BlDraft.add_pending(mut d: BlDraft, anchor: u64, code: str, sdna: u64, old: u64, count: u64, move payload: Vec<u8>) {
+    let pidx = d.pending.len()
+    d.pending.push(BlPending {
+        code: code.clone(),
+        sdna: sdna,
+        old: old,
+        count: count,
+        payload: payload,
+    })
+    let list = match d.after.lookup(anchor) {
+        .Some(v) => v,
+        .None => Vec.new<u64>(),
+    }
+    list.push(pidx)
+    d.after.insert(anchor, list)
+}
+
+priv fn bl_encode_header(code: str, sdna: u64, old: u64, len: u64, count: u64) -> Vec<u8> fails { BenchError } {
+    if code.len() == 0u64 || code.len() > 4u64 {
+        fail berr("invalid .blend block code")
+    }
+    if sdna > 2147483647u64 {
+        fail berr(".blend block SDNA index too large")
+    }
+    if len > 9223372036854775807u64 || count > 9223372036854775807u64 {
+        fail berr(".blend block length or count too large")
+    }
+    let h = Vec.zeroed_u8(32u64)
+    let i: u64 = 0u64
+    while i < code.len() {
+        std.bytes.set_byte(mut h, i, code.byte(i))
+        i = i + 1u64
+    }
+    h.put_u32_le(4u64, sdna.to_u32())
+    h.put_u64_le(8u64, old)
+    h.put_u64_le(16u64, len)
+    h.put_u64_le(24u64, count)
+    h
+}
+
+priv fn BlDraft.materialize(d: BlDraft) -> Vec<u8> fails { BenchError } {
+    if d.bf.raw.len() < 17u64 {
+        fail berr("truncated .blend header")
+    }
+    let out = Vec.new<u8>()
+    out.push_bytes(d.bf.raw[0u64..17u64])
+    let i: u64 = 0u64
+    while i < d.bf.blocks.len() {
+        let b = d.bf.blocks[i]
+        if !d.removed.contains(i) {
+            let hs = b.header_start
+            if !bl_has(d.bf.raw.view_of(), hs, 32u64) {
+                fail berr("truncated .blend block header during patch")
+            }
+            out.push_bytes(d.bf.raw[hs..hs + 32u64])
+            let payload = match d.effective_payload(i) {
+                .Some(v) => v,
+                .None => fail berr("missing .blend block payload during patch"),
+            }
+            if payload.len() != b.len {
+                fail berr("patched block payload length mismatch")
+            }
+            out.push_bytes(payload.view_of())
+        }
+        match d.after.lookup(i) {
+            .Some(list) => {
+                let pi: u64 = 0u64
+                while pi < list.len() {
+                    let pidx = list[pi]
+                    let p = d.pending[pidx]
+                    let hdr = bl_encode_header(p.code, p.sdna, p.old, p.payload.len(), p.count)?
+                    out.push_bytes(hdr.view_of())
+                    out.push_bytes(p.payload.view_of())
+                    pi = pi + 1u64
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn bl_build_idp_group(layout: BlIdpLayout, first: u64, last: u64, count: u64) -> Option<Vec<u8>> {
+    if count > 2147483647u64 {
+        return .None
+    }
+    if layout.elem_size == 0u64 || layout.name_size < 10u64 {
+        return .None
+    }
+    let p = Vec.zeroed_u8(layout.elem_size)
+    p[layout.type_off] = IDP_GROUP
+    p[layout.subtype_off] = 0u8
+    let nm = "__root__"
+    let k: u64 = 0u64
+    while k < nm.len() {
+        p[layout.name_off + k] = nm.byte(k)
+        k = k + 1u64
+    }
+    p.put_u64_le(layout.group_first_off, first)
+    p.put_u64_le(layout.group_last_off, last)
+    p.put_u32_le(layout.len_off, count.to_u32())
+    .Some(p)
+}
+
+priv fn bl_build_idp_string(layout: BlIdpLayout, key: str, data_old: u64, byte_len: u64, subtype: u8, prev: u64, next: u64) -> Option<Vec<u8>> {
+    if key.len() == 0u64 || key.len() >= layout.name_size || key.contains("\0") {
+        return .None
+    }
+    if byte_len > 2147483647u64 {
+        return .None
+    }
+    let p = Vec.zeroed_u8(layout.elem_size)
+    p[layout.type_off] = IDP_STRING
+    p[layout.subtype_off] = subtype
+    let k: u64 = 0u64
+    while k < key.len() {
+        p[layout.name_off + k] = key.byte(k)
+        k = k + 1u64
+    }
+    p.put_u64_le(layout.ptr_off, data_old)
+    p.put_u64_le(layout.prev_off, prev)
+    p.put_u64_le(layout.next_off, next)
+    p.put_u32_le(layout.len_off, byte_len.to_u32())
+    p.put_u32_le(layout.totallen_off, byte_len.to_u32())
+    .Some(p)
+}
+
+priv fn bl_validate_prop_key(layout: BlIdpLayout, key: str) fails { BenchError } {
+    if key.len() == 0u64 {
+        fail berr("ID property name must not be empty")
+    }
+    if key.len() >= layout.name_size {
+        fail berr("ID property name too long")
+    }
+    if key.contains("\0") {
+        fail berr("ID property name contains a NUL byte")
+    }
+}
+
+priv fn bl_find_patch_target(bf: BlendFile, code: str, target_name: str) -> Option<u64> {
+    if code == "SC" && target_name.len() == 0u64 {
+        return bl_active_scene_idx(bf)
+    }
+    let i: u64 = 0u64
+    while i < bf.blocks.len() {
+        let b = bf.blocks[i]
+        if b.code != "DATA" && b.code == code && b.old != 0u64 {
+            if target_name.len() == 0u64 || bf.id_name(i) == target_name {
+                return .Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn bl_draft_find_child(d: BlDraft, layout: BlIdpLayout, owner_idx: u64, root_idx: u64, key: str) -> Option<(u64, BlIdpMeta)> {
+    let root_payload = d.effective_payload(root_idx)?
+    let root_meta = bl_idp_meta_from(layout, root_payload.view_of())?
+    if root_meta.ty != IDP_GROUP {
+        return .None
+    }
+    let visited = Set.new<u64>()
+    let cur = root_meta.first
+    while cur != 0u64 {
+        if visited.contains(cur) {
+            return .None
+        }
+        visited.insert(cur)
+        let ci = bl_find_data_in_owner(d.bf, owner_idx, cur)?
+        let payload = d.effective_payload(ci)?
+        let meta = bl_idp_meta_from(layout, payload.view_of())?
+        if meta.name == key {
+            return .Some((ci, meta))
+        }
+        cur = meta.next
+    }
+    .None
+}
+
+priv fn blend_set_idprop_bytes(bytes: [u8], target_code: str, target_name: str, key: str, value: [u8]) -> Vec<u8> fails { BenchError } {
+    let bf = BlendFile.parse(bytes)?
+    let target_idx = match bl_find_patch_target(bf, target_code, target_name) {
+        .Some(i) => i,
+        .None => fail berr("blend target ID not found: $target_code"),
+    }
+    let layout = match bl_make_idp_layout(bf) {
+        .Some(l) => l,
+        .None => fail berr("SDNA has no IDProperty structure"),
+    }
+    bl_validate_prop_key(layout, key)?
+    let idp_sdna = match bl_find_struct(bf, "IDProperty") {
+        .Some(v) => v,
+        .None => fail berr("SDNA has no IDProperty structure"),
+    }
+    let props_span = match bl_id_properties_path(bf, target_idx) {
+        .Some(s) => s,
+        .None => fail berr("target ID has no properties field"),
+    }
+    if !props_span.pointer || props_span.size != 8u64 {
+        fail berr("target ID properties field is not a pointer")
+    }
+    let root_ptr = match bl_payload_read_u64(bf, target_idx, 0u64, props_span.offset) {
+        .Some(v) => v,
+        .None => fail berr("target ID properties field unreadable"),
+    }
+    let value_len = value.len()
+    if value_len > 2147483647u64 {
+        fail berr("ID property byte length overflow")
+    }
+    let d = BlDraft.new(move bf)
+    if root_ptr == 0u64 {
+        let root_old = d.alloc_old()?
+        let child_old = d.alloc_old()?
+        let data_old = if value_len > 0u64 {
+            d.alloc_old()?
+        } else {
+            0u64
+        }
+        let root_payload = match bl_build_idp_group(layout, child_old, child_old, 1u64) {
+            .Some(p) => p,
+            .None => fail berr("failed to build IDProperty root block"),
+        }
+        let child_payload = match bl_build_idp_string(layout, key, data_old, value_len, IDP_STRING_SUB_BYTE, 0u64, 0u64) {
+            .Some(p) => p,
+            .None => fail berr("failed to build IDProperty child block"),
+        }
+        let anchor = bl_last_owner_data_idx(d.bf, target_idx)
+        d.add_pending(anchor, "DATA", idp_sdna, root_old, 1u64, root_payload)
+        d.add_pending(anchor, "DATA", idp_sdna, child_old, 1u64, child_payload)
+        if value_len > 0u64 {
+            d.add_pending(anchor, "DATA", 0u64, data_old, 1u64, value.to_vec())
+        }
+        d.patch_u64(target_idx, props_span.offset, root_old)?
+        return d.materialize()?
+    }
+    let root_idx = match bl_find_data_in_owner(d.bf, target_idx, root_ptr) {
+        .Some(i) => i,
+        .None => fail berr("missing IDProperty root block"),
+    }
+    let root_payload = match d.effective_payload(root_idx) {
+        .Some(p) => p,
+        .None => fail berr("missing IDProperty root payload"),
+    }
+    let root_meta = match bl_idp_meta_from(layout, root_payload.view_of()) {
+        .Some(m) => m,
+        .None => fail berr("malformed IDProperty root"),
+    }
+    if root_meta.ty != IDP_GROUP {
+        fail berr("ID properties root is not a group")
+    }
+    let found: Option<(u64, BlIdpMeta)> = bl_draft_find_child(d, layout, target_idx, root_idx, key)
+    match found {
+        .Some(pair) => {
+            let child_idx = pair.0
+            let old_meta = pair.1
+            let old_data_idx: Option<u64> = if old_meta.ptr != 0u64 && (old_meta.ty == IDP_STRING || old_meta.ty == IDP_ARRAY || old_meta.ty == IDP_IDPARRAY) {
+                bl_find_data_in_owner(d.bf, target_idx, old_meta.ptr)
+            } else {
+                .None
+            }
+            let anchor = bl_last_owner_data_idx(d.bf, target_idx)
+            let data_old: u64 = 0u64
+            if value_len > 0u64 {
+                let reused = match old_data_idx {
+                    .Some(odi) => d.bf.blocks[odi].len == value_len,
+                    .None => false,
+                }
+                if reused {
+                    let ro = old_data_idx ?? 0u64
+                    d.set_payload(ro, value.to_vec())
+                    data_old = old_meta.ptr
+                } else {
+                    match old_data_idx {
+                        .Some(odi) => d.remove_block(odi),
+                        .None => {}
+                    }
+                    data_old = d.alloc_old()?
+                    d.add_pending(anchor, "DATA", 0u64, data_old, 1u64, value.to_vec())
+                }
+            } else {
+                match old_data_idx {
+                    .Some(odi) => d.remove_block(odi),
+                    .None => {}
+                }
+            }
+            let new_child = match bl_build_idp_string(layout, key, data_old, value_len, IDP_STRING_SUB_BYTE, old_meta.prev, old_meta.next) {
+                .Some(p) => p,
+                .None => fail berr("failed to build IDProperty child block"),
+            }
+            d.set_payload(child_idx, new_child)
+        }
+        .None => {
+            let child_old = d.alloc_old()?
+            let data_old = if value_len > 0u64 {
+                d.alloc_old()?
+            } else {
+                0u64
+            }
+            let new_child = match bl_build_idp_string(layout, key, data_old, value_len, IDP_STRING_SUB_BYTE, root_meta.last, 0u64) {
+                .Some(p) => p,
+                .None => fail berr("failed to build IDProperty child block"),
+            }
+            let anchor = bl_last_owner_data_idx(d.bf, target_idx)
+            d.add_pending(anchor, "DATA", idp_sdna, child_old, 1u64, new_child)
+            if value_len > 0u64 {
+                d.add_pending(anchor, "DATA", 0u64, data_old, 1u64, value.to_vec())
+            }
+            if root_meta.last != 0u64 {
+                let last_idx = match bl_find_data_in_owner(d.bf, target_idx, root_meta.last) {
+                    .Some(i) => i,
+                    .None => fail berr("dangling IDProperty group tail"),
+                }
+                d.patch_u64(last_idx, layout.next_off, child_old)?
+            }
+            let rp = match d.effective_payload(root_idx) {
+                .Some(p) => p,
+                .None => fail berr("missing IDProperty root payload"),
+            }
+            let first_new = if root_meta.first == 0u64 { child_old } else { root_meta.first }
+            let new_len: u64 = if root_meta.len < 0i32 {
+                1u64
+            } else if root_meta.len >= 2147483647i32 {
+                fail berr("IDProperty group length overflow")
+            } else {
+                (root_meta.len + 1i32).to_u64()
+            }
+            rp.put_u64_le(layout.group_first_off, first_new)
+            rp.put_u64_le(layout.group_last_off, child_old)
+            rp.put_u32_le(layout.len_off, new_len.to_u32())
+            d.set_payload(root_idx, rp)
+        }
+    }
+    d.materialize()?
+}
+
+priv fn blend_patch_idprop_str(bytes: [u8], target_code: str, key: str, new_val: str) -> Vec<u8> fails { BenchError } {
+    if key.len() == 0u64 || key.contains("\0") {
+        fail berr("invalid ID property name")
+    }
+    if new_val.contains("\0") {
+        fail berr("ID property string contains a NUL byte")
+    }
+    let bf = BlendFile.parse(bytes)?
+    let layout = match bl_make_idp_layout(bf) {
+        .Some(l) => l,
+        .None => fail berr("SDNA has no IDProperty structure"),
+    }
+    let d = BlDraft.new(move bf)
+    let matched: u64 = 0u64
+    let i: u64 = 0u64
+    while i < d.bf.blocks.len() {
+        let b = d.bf.blocks[i]
+        if b.code != "DATA" && b.code == target_code && b.old != 0u64 {
+            let props_span = bl_id_properties_path(d.bf, i)
+            match props_span {
+                .Some(span) => {
+                    let root_old = match bl_payload_read_u64(d.bf, i, 0u64, span.offset) {
+                        .Some(v) => v,
+                        .None => 0u64,
+                    }
+                    if root_old != 0u64 {
+                        let root_idx = match bl_find_data_in_owner(d.bf, i, root_old) {
+                            .Some(v) => v,
+                            .None => fail berr("missing IDProperty root block"),
+                        }
+                        let found = bl_draft_find_child(d, layout, i, root_idx, key)
+                        match found {
+                            .Some(pair) => {
+                                let child_idx = pair.0
+                                let meta = pair.1
+                                if meta.ty != IDP_STRING {
+                                    fail berr("ID property is not a string")
+                                }
+                                if meta.subtype != IDP_STRING_SUB_UTF8 && meta.subtype != IDP_STRING_SUB_BYTE {
+                                    fail berr("unsupported ID property string subtype")
+                                }
+                                let subtype = meta.subtype
+                                let data_bytes = Vec.new<u8>()
+                                let ni: u64 = 0u64
+                                while ni < new_val.len() {
+                                    data_bytes.push(new_val.byte(ni))
+                                    ni = ni + 1u64
+                                }
+                                if subtype == IDP_STRING_SUB_UTF8 {
+                                    data_bytes.push(0u8)
+                                }
+                                let new_len = data_bytes.len()
+                                if new_len > 2147483647u64 {
+                                    fail berr("ID property string length overflow")
+                                }
+                                let old_data_idx: Option<u64> = if meta.ptr != 0u64 {
+                                    bl_find_data_in_owner(d.bf, i, meta.ptr)
+                                } else {
+                                    .None
+                                }
+                                let anchor = bl_last_owner_data_idx(d.bf, i)
+                                let data_old: u64 = 0u64
+                                if new_len == 0u64 {
+                                    match old_data_idx {
+                                        .Some(odi) => d.remove_block(odi),
+                                        .None => {}
+                                    }
+                                } else {
+                                    let reused = match old_data_idx {
+                                        .Some(odi) => d.bf.blocks[odi].len == new_len,
+                                        .None => false,
+                                    }
+                                    if reused {
+                                        let ro = old_data_idx ?? 0u64
+                                        d.set_payload(ro, data_bytes)
+                                        data_old = meta.ptr
+                                    } else {
+                                        match old_data_idx {
+                                            .Some(odi) => d.remove_block(odi),
+                                            .None => {}
+                                        }
+                                        data_old = d.alloc_old()?
+                                        d.add_pending(anchor, "DATA", 0u64, data_old, 1u64, data_bytes)
+                                    }
+                                }
+                                let cp = match d.effective_payload(child_idx) {
+                                    .Some(v) => v,
+                                    .None => fail berr("missing IDProperty child payload"),
+                                }
+                                cp[layout.type_off] = IDP_STRING
+                                cp[layout.subtype_off] = subtype
+                                cp.put_u64_le(layout.ptr_off, data_old)
+                                cp.put_u32_le(layout.len_off, new_len.to_u32())
+                                cp.put_u32_le(layout.totallen_off, new_len.to_u32())
+                                d.set_payload(child_idx, cp)
+                                matched = matched + 1u64
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    if matched == 0u64 {
+        fail berr("ID property '$key' not found in $target_code")
+    }
+    d.materialize()?
+}
+
+priv fn BlDraft.remove_idprop_tree(mut d: BlDraft, layout: BlIdpLayout, owner_idx: u64, root_block: u64) fails { BenchError } {
+    let stack = Vec.new<u64>()
+    stack.push(root_block)
+    let seen = Set.new<u64>()
+    while stack.len() > 0u64 {
+        let bidx = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        if !seen.insert(bidx) {
+            continue
+        }
+        if bidx >= d.bf.blocks.len() {
+            fail berr("dangling IDProperty block")
+        }
+        let p = match d.effective_payload(bidx) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let meta = match bl_idp_meta_from(layout, p.view_of()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if meta.ty == IDP_GROUP {
+            let cvis = Set.new<u64>()
+            let cur = meta.first
+            while cur != 0u64 {
+                if cvis.contains(cur) {
+                    fail berr("cyclic IDProperty group")
+                }
+                cvis.insert(cur)
+                let ci = match bl_find_data_in_owner(d.bf, owner_idx, cur) {
+                    .Some(v) => v,
+                    .None => fail berr("dangling IDProperty group member"),
+                }
+                let cp = match d.effective_payload(ci) {
+                    .Some(v) => v,
+                    .None => fail berr("missing IDProperty group member payload"),
+                }
+                let cm = match bl_idp_meta_from(layout, cp.view_of()) {
+                    .Some(v) => v,
+                    .None => fail berr("malformed IDProperty group member"),
+                }
+                stack.push(ci)
+                cur = cm.next
+            }
+        } else if meta.ty == IDP_STRING || meta.ty == IDP_ARRAY || meta.ty == IDP_IDPARRAY {
+            if meta.ptr != 0u64 {
+                match bl_find_data_in_owner(d.bf, owner_idx, meta.ptr) {
+                    .Some(di) => d.remove_block(di),
+                    .None => {}
+                }
+            }
+        }
+        if layout.has_ui && meta.ui != 0u64 {
+            match bl_find_data_in_owner(d.bf, owner_idx, meta.ui) {
+                .Some(ui) => d.remove_block(ui),
+                .None => {}
+            }
+        }
+        d.remove_block(bidx)
+    }
+}
+
+priv fn blend_remove_idprop(bytes: [u8], target_code: str, key: str) -> Vec<u8> fails { BenchError } {
+    if key.len() == 0u64 || key.contains("\0") {
+        fail berr("invalid ID property name")
+    }
+    let bf = BlendFile.parse(bytes)?
+    let layout = match bl_make_idp_layout(bf) {
+        .Some(l) => l,
+        .None => fail berr("SDNA has no IDProperty structure"),
+    }
+    let d = BlDraft.new(move bf)
+    let matched: u64 = 0u64
+    let i: u64 = 0u64
+    while i < d.bf.blocks.len() {
+        let b = d.bf.blocks[i]
+        if b.code != "DATA" && b.code == target_code && b.old != 0u64 {
+            match bl_id_properties_path(d.bf, i) {
+                .Some(span) => {
+                    let root_old = match bl_payload_read_u64(d.bf, i, 0u64, span.offset) {
+                        .Some(v) => v,
+                        .None => 0u64,
+                    }
+                    if root_old != 0u64 {
+                        let root_idx = match bl_find_data_in_owner(d.bf, i, root_old) {
+                            .Some(v) => v,
+                            .None => fail berr("missing IDProperty root block"),
+                        }
+                        let root_payload = match d.effective_payload(root_idx) {
+                            .Some(v) => v,
+                            .None => fail berr("missing IDProperty root payload"),
+                        }
+                        let root_meta = match bl_idp_meta_from(layout, root_payload.view_of()) {
+                            .Some(v) => v,
+                            .None => fail berr("malformed IDProperty root"),
+                        }
+                        if root_meta.ty != IDP_GROUP {
+                            fail berr("ID properties root is not a group")
+                        }
+                        let found = bl_draft_find_child(d, layout, i, root_idx, key)
+                        match found {
+                            .Some(pair) => {
+                                let child_idx = pair.0
+                                let child_meta = pair.1
+                                let child_old = d.bf.blocks[child_idx].old
+                                let prev_old = child_meta.prev
+                                let next_old = child_meta.next
+                                let rp = match d.effective_payload(root_idx) {
+                                    .Some(v) => v,
+                                    .None => fail berr("missing IDProperty root payload"),
+                                }
+                                let first_new = if root_meta.first == child_old { next_old } else { root_meta.first }
+                                let last_new = if root_meta.last == child_old { prev_old } else { root_meta.last }
+                                let len_new = if root_meta.len > 0i32 { root_meta.len - 1i32 } else { 0i32 }
+                                rp.put_u64_le(layout.group_first_off, first_new)
+                                rp.put_u64_le(layout.group_last_off, last_new)
+                                rp.put_u32_le(layout.len_off, len_new.to_u32())
+                                d.set_payload(root_idx, rp)
+                                if prev_old != 0u64 {
+                                    let pi = match bl_find_data_in_owner(d.bf, i, prev_old) {
+                                        .Some(v) => v,
+                                        .None => fail berr("dangling IDProperty group prev link"),
+                                    }
+                                    d.patch_u64(pi, layout.next_off, next_old)?
+                                }
+                                if next_old != 0u64 {
+                                    let ni2 = match bl_find_data_in_owner(d.bf, i, next_old) {
+                                        .Some(v) => v,
+                                        .None => fail berr("dangling IDProperty group next link"),
+                                    }
+                                    d.patch_u64(ni2, layout.prev_off, prev_old)?
+                                }
+                                d.remove_idprop_tree(layout, i, child_idx)?
+                                matched = matched + 1u64
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    if matched == 0u64 {
+        fail berr("ID property '$key' not found in $target_code")
+    }
+    d.materialize()?
+}
+
+priv fn blend_set_all_marker_cameras(bytes: [u8], cam_obj_name: str) -> Vec<u8> fails { BenchError } {
+    let bf = BlendFile.parse(bytes)?
+    let cam_idx: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < bf.blocks.len() {
+        let b = bf.blocks[i]
+        if b.code == "OB" && b.old != 0u64 && bf.id_name(i) == cam_obj_name {
+            cam_idx = i
+            break
+        }
+        i = i + 1u64
+    }
+    if cam_idx == std.u64.MAX {
+        fail berr("camera object '$cam_obj_name' not found")
+    }
+    let cam_old = bf.blocks[cam_idx].old
+    let d = BlDraft.new(move bf)
+    i = 0u64
+    while i < d.bf.blocks.len() {
+        let b = d.bf.blocks[i]
+        if b.code == "SC" && b.old != 0u64 {
+            let markers = bl_list_blocks_for_field(d.bf, i, 0u64, "markers")
+            let mi: u64 = 0u64
+            while mi < markers.len() {
+                let midx = markers[mi]
+                if d.bf.blocks[midx].type_name == "TimeMarker" {
+                    let span = match bl_field_span_at(d.bf, midx, "camera") {
+                        .Some(s) => s,
+                        .None => fail berr("TimeMarker has no camera field"),
+                    }
+                    d.patch_u64(midx, span.offset, cam_old)?
+                }
+                mi = mi + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    d.materialize()?
+}
+
+
+
+
+
+

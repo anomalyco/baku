@@ -1,0 +1,1428 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Gated live-cloud F6 (warm reuse) and F4 (targeted pod loss) provider pool.
+// No provider is contacted until the private provider registration has hard caps
+// and a dry-run confirms those caps; cleanup reconciles and audits ownership.
+
+pub const CLOUD_TERMINATE_DROP_SLA_S: f64 = 90.0
+pub const BROKER_DROP_REACTION_SLA_S: f64 = 2.0
+
+pub struct Pod {
+    pub id: str
+    pub name: str
+}
+
+pub struct OwnedRow {
+    pub invite: str
+    pub id: Option<str>
+    pub tag: str
+}
+
+pub struct MappedPod {
+    pub id: str
+    pub tag: str
+    pub invite: str
+}
+
+pub struct Observed {
+    pub snapshots: u64
+    pub max_active_pods: u32
+    pub last_active_pods: u32
+    pub max_hourly_micro: u64
+    pub last_hourly_micro: u64
+    pub max_job_cache_hit_bytes: u64
+    pub max_job_peer_bytes: u64
+    pub max_job_p2p_saved_bytes: u64
+    pub max_link_p2p_bytes: u64
+    pub max_job_output_bytes: u64
+    pub max_job_verified: u32
+    pub max_job_total: u32
+    pub max_job_retries: u32
+    pub max_active_cloud: u64
+}
+
+pub struct PendingDrop {
+    pub node_id: str
+    pub active_pods_before: u32
+    pub hourly_micro_before: u64
+    pub started_ms: u64
+    pub confirmed_at_ms: u64
+    pub disconnected_at_ms: Option<u64>
+    pub delete_index: u64
+}
+
+pub struct Target {
+    pub node_id: str
+    pub frame: i32
+    pub job_total: u32
+    pub job_verified: u32
+}
+
+pub struct Cloud {
+    pub provider: Provider
+    pub keep_warm_s: u64
+    pub max_usd: str
+    pub known_rows: Map<str, OwnedRow>
+    pub known_id_tags: Map<str, str>
+    pub node_map: Map<str, MappedPod>
+    pub baseline: std.BTreeSet<str>
+    pub cleaned: bool
+    pub last_report: Option<std.json.Value>
+}
+
+priv fn cp_str_vec(xs: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+pub fn cp_j_arr(items: Vec<std.json.Value>) -> std.json.Value {
+    let a = j_arr()
+    let i = 0u64
+    while i < items.len() {
+        j_push(mut a, items[i].clone())
+        i = i + 1u64
+    }
+    a
+}
+
+pub fn cp_j_opt_u64(opt: Option<u64>) -> std.json.Value {
+    match opt {
+        .Some(n) => j_u64(n),
+        .None => j_null()
+    }
+}
+
+pub fn cp_j_opt_f64(opt: Option<f64>) -> std.json.Value {
+    match opt {
+        .Some(x) => j_f64(x),
+        .None => j_null()
+    }
+}
+
+pub fn cp_j_opt_val(opt: Option<std.json.Value>) -> std.json.Value {
+    match opt {
+        .Some(v) => v.clone(),
+        .None => j_null()
+    }
+}
+
+pub fn cp_join_str(xs: [str], sep: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(xs[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn cp_elapsed_s(now_ms: u64, then_ms: u64) -> f64 {
+    now_ms.saturating_sub(then_ms).to_f64() / 1000.0
+}
+
+pub fn Observed.new() -> Observed {
+    Observed {
+        snapshots: 0u64,
+        max_active_pods: 0u32,
+        last_active_pods: 0u32,
+        max_hourly_micro: 0u64,
+        last_hourly_micro: 0u64,
+        max_job_cache_hit_bytes: 0u64,
+        max_job_peer_bytes: 0u64,
+        max_job_p2p_saved_bytes: 0u64,
+        max_link_p2p_bytes: 0u64,
+        max_job_output_bytes: 0u64,
+        max_job_verified: 0u32,
+        max_job_total: 0u32,
+        max_job_retries: 0u32,
+        max_active_cloud: 0u64,
+    }
+}
+
+pub fn Observed.update(mut o: Observed, snapshot: FarmSnapshot, w: Workload, provider: str) {
+    o.snapshots = o.snapshots + 1u64
+    o.last_active_pods = snapshot.active_pods
+    o.max_active_pods = std.num.max(o.max_active_pods, snapshot.active_pods)
+    o.last_hourly_micro = snapshot.hourly_micro
+    o.max_hourly_micro = std.num.max(o.max_hourly_micro, snapshot.hourly_micro)
+    let active_cloud = 0u64
+    for n in snapshot.nodes {
+        if n.role == "cloud" && n.provider == provider && n.state == "rendering" && !n.leased_frames.is_empty() {
+            active_cloud = active_cloud + 1u64
+        }
+    }
+    o.max_active_cloud = std.num.max(o.max_active_cloud, active_cloud)
+    for job in snapshot.jobs {
+        if job.session != "chaos" || job.total != w.frames || !(job.stage == "render" || job.stage == "publishing") {
+            continue
+        }
+        o.max_job_cache_hit_bytes = std.num.max(o.max_job_cache_hit_bytes, job.cache_hit_bytes)
+        o.max_job_peer_bytes = std.num.max(o.max_job_peer_bytes, job.peer_bytes_transferred)
+        o.max_job_p2p_saved_bytes = std.num.max(o.max_job_p2p_saved_bytes, job.p2p_saved_bytes)
+        o.max_job_output_bytes = std.num.max(o.max_job_output_bytes, job.output_bytes)
+        o.max_job_verified = std.num.max(o.max_job_verified, job.verified)
+        o.max_job_total = std.num.max(o.max_job_total, job.total)
+        o.max_job_retries = std.num.max(o.max_job_retries, job.retries)
+    }
+    for link in snapshot.links {
+        let kind = std.text.ascii_lower_str(link.kind)
+        if std.text.contains(kind, "p2p") || std.text.contains(kind, "peer") {
+            o.max_link_p2p_bytes = std.num.max(o.max_link_p2p_bytes, link.bytes_transferred)
+        }
+    }
+}
+
+pub fn Observed.json(o: Observed) -> std.json.Value {
+    let obj = j_obj()
+    j_set(mut obj, "snapshots", j_u64(o.snapshots))
+    j_set(mut obj, "last_active_pods", j_u64(o.last_active_pods.to_u64()))
+    j_set(mut obj, "max_active_pods", j_u64(o.max_active_pods.to_u64()))
+    j_set(mut obj, "last_hourly_micro", j_u64(o.last_hourly_micro))
+    j_set(mut obj, "max_hourly_micro", j_u64(o.max_hourly_micro))
+    j_set(mut obj, "max_active_cloud", j_u64(o.max_active_cloud))
+    j_set(mut obj, "max_job_cache_hit_bytes", j_u64(o.max_job_cache_hit_bytes))
+    j_set(mut obj, "max_job_peer_bytes", j_u64(o.max_job_peer_bytes))
+    j_set(mut obj, "max_job_p2p_saved_bytes", j_u64(o.max_job_p2p_saved_bytes))
+    j_set(mut obj, "max_link_p2p_bytes", j_u64(o.max_link_p2p_bytes))
+    j_set(mut obj, "max_job_output_bytes", j_u64(o.max_job_output_bytes))
+    j_set(mut obj, "max_job_verified", j_u64(o.max_job_verified.to_u64()))
+    j_set(mut obj, "max_job_total", j_u64(o.max_job_total.to_u64()))
+    j_set(mut obj, "max_job_retries", j_u64(o.max_job_retries.to_u64()))
+    obj
+}
+
+priv fn cp_valid_name(s: str) -> bool {
+    if s.len() < 1u64 || s.len() > 40u64 {
+        return false
+    }
+    let first = s.byte(0u64)
+    if first < 'a' || first > 'z' {
+        return false
+    }
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn cp_validate_id(id: str) fails { ChaosError } {
+    let ok = id.len() >= 1u64 && id.len() <= 128u64
+    if ok {
+        let i = 0u64
+        while i < id.len() {
+            let b = id.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' {
+                ok = false
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    ensure_ok(ok, "invalid provider resource ID")?
+}
+
+priv fn cp_validate_tag(tag: str) fails { ChaosError } {
+    let ok = tag.len() >= 1u64 && tag.len() <= 128u64 && tag != "." && tag != ".."
+    if ok {
+        let i = 0u64
+        while i < tag.len() {
+            let b = tag.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' {
+                ok = false
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    ensure_ok(ok, "invalid provider resource tag")?
+}
+
+priv fn cp_usd(value: f64) -> str fails { ChaosError } {
+    ensure_ok(std.f64.is_finite(value) && value > 0.0, "USD cap must be positive")?
+    let scaled = std.f64.round(value * 1_000_000.0)
+    ensure_ok(scaled >= 1.0 && scaled <= 9_999_999_999.0, "USD cap out of range")?
+    let micro = scaled.to_u64()
+    "${micro / 1_000_000u64}.${fmt_u64_pad(micro % 1_000_000u64, 6u64)}"
+}
+
+priv fn cp_credential(h: Harness, p: Provider) -> str needs { std.sys.Env } fails { ChaosError } {
+    let name = p.api_key_env.clone()
+    let name_ok = std.text.starts_with(name, "BAKU_")
+        && std.text.ends_with(name, "_API_KEY")
+        && name.len() >= 14u64
+        && name.len() <= 96u64
+    let all_ok = name_ok
+    if all_ok {
+        let i = 0u64
+        while i < name.len() {
+            let b = name.byte(i)
+            if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+                all_ok = false
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    ensure_ok(all_ok, "invalid api_key_env name")?
+    let found: Option<str> = .None
+    for pair in h.cfg.home.extra_env {
+        if pair.0 == name {
+            found = .Some(pair.1.clone())
+            break
+        }
+    }
+    let value_opt: Option<str> = match found {
+        .Some(v) => Option.Some(v),
+        .None => env_var(name)
+    }
+    let value = match value_opt {
+        .Some(v) => v.clone(),
+        .None => fail cerr("missing environment variable ${name}")
+    }
+    let value_ok = value.len() >= 1u64 && value.len() <= 4096u64
+    if value_ok {
+        let i = 0u64
+        while i < value.len() {
+            let b = value.byte(i)
+            if b < 0x21u8 || b > 0x7eu8 {
+                value_ok = false
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    ensure_ok(value_ok, "invalid credential in ${name}")?
+    value
+}
+
+priv fn cp_graphql_has_errors(value: std.json.Value) -> bool {
+    if j_get(value, "errors") is .Some(e) {
+        if e.is_null() {
+            return false
+        }
+        if e.is_array() && j_arr_items(e).len() == 0u64 {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+pub fn runpod_terminate_confirmed(value: std.json.Value) -> bool {
+    if cp_graphql_has_errors(value) {
+        return false
+    }
+    if j_get(value, "data") is .Some(data) {
+        if !data.is_object() {
+            return false
+        }
+        if j_get(data, "podTerminate") is .Some(v) {
+            if v.as_bool() is .Some(false) {
+                return false
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn should_defer_first_delete(
+    deletes_completed: u64,
+    siblings_staging: bool,
+    p2p_bytes_observed: u64,
+    verified_frames: u32,
+    total_frames: u32,
+) -> bool {
+    deletes_completed == 0u64
+        && siblings_staging
+        && p2p_bytes_observed == 0u64
+        && verified_frames.saturating_mul(2u32) < total_frames
+}
+
+pub fn node_is_gone_or_dead(state: str, health_status: str) -> bool {
+    state == "offline" || state == "disconnected" || state == "terminated"
+        || state == "dead" || state == "expired"
+        || health_status == "terminated" || health_status == "unhealthy"
+        || health_status == "dead"
+}
+
+pub fn evaluate_drop_latency(
+    delete_num: u64,
+    drop_s: f64,
+    broker_reaction_s: f64,
+    p2p_bytes: u64,
+) -> Option<str> {
+    if drop_s >= CLOUD_TERMINATE_DROP_SLA_S {
+        return .Some("targeted delete ${delete_num} took ${fmt_f64(drop_s, 3u8)}s after terminate confirmation to drop pod and rate (SLA < ${fmt_f64(CLOUD_TERMINATE_DROP_SLA_S, 1u8)}s, broker_reaction_s=${fmt_f64(broker_reaction_s, 3u8)}s, p2p_bytes=${p2p_bytes})")
+    }
+    if broker_reaction_s >= BROKER_DROP_REACTION_SLA_S {
+        return .Some("targeted delete ${delete_num} broker took ${fmt_f64(broker_reaction_s, 3u8)}s after node disconnect/expiry to drop pod and rate (SLA < ${fmt_f64(BROKER_DROP_REACTION_SLA_S, 1u8)}s, drop_s=${fmt_f64(drop_s, 3u8)}s, p2p_bytes=${p2p_bytes})")
+    }
+    .None
+}
+
+priv fn cp_graphql(h: Harness, p: Provider, query: str) -> std.json.Value
+    needs { ChaosOs, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { ChaosError } {
+    let key = cp_credential(h, p)?
+    let body = j_obj()
+    j_set(mut body, "query", j_str(query))
+    let body_json = j_encode(body)
+    let bytes = try {
+        https_post_json("https://api.runpod.io/graphql", key, body_json, 12000u64)?
+    } catch {
+        e => fail cerr_ctx("RunPod GraphQL request failed", e)
+    }
+    let value = try {
+        j_parse_bytes(bytes)?
+    } catch {
+        _ => fail cerr("invalid RunPod GraphQL response")
+    }
+    ensure_ok(!cp_graphql_has_errors(value), "RunPod GraphQL returned errors")?
+    value
+}
+
+priv fn cp_parse_pods(value: std.json.Value) -> Vec<Pod> fails { ChaosError } {
+    let rows: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let have_rows = false
+    if value.is_array() {
+        rows = j_arr_items(value)
+        have_rows = true
+    } else if value.is_object() {
+        let arr_opt: Option<std.json.Value> = match j_ptr(value, "/pods") {
+            .Some(v) => Option.Some(v),
+            .None => match j_ptr(value, "/data/myself/pods") {
+                .Some(v) => Option.Some(v),
+                .None => match j_ptr(value, "/instances") {
+                    .Some(v) => Option.Some(v),
+                    .None => j_ptr(value, "/data")
+                }
+            }
+        }
+        if arr_opt is .None {
+            fail cerr("list output is missing a pods array")
+        }
+        let arr = arr_opt ?? j_null()
+        if !arr.is_array() {
+            fail cerr("list output is missing a pods array")
+        }
+        rows = j_arr_items(arr)
+        have_rows = true
+    } else {
+        fail cerr("list output must be JSON")
+    }
+    let _ = have_rows
+    ensure_ok(rows.len() <= 1024u64, "too many provider pods")?
+    let pods = Vec.new<Pod>()
+    let seen = std.BTreeSet.new<str>()
+    for row in rows {
+        let id = ""
+        let name = ""
+        if row.is_str() {
+            id = row.as_str() ?? ""
+            name = ""
+        } else if row.is_object() {
+            let id_opt: Option<str> = match j_str_at(row, "id") {
+                .Some(s) => Option.Some(s),
+                .None => match j_str_at(row, "pod_id") {
+                    .Some(s) => Option.Some(s),
+                    .None => j_str_at(row, "podId")
+                }
+            }
+            if id_opt is .None {
+                fail cerr("pod object is missing id")
+            }
+            id = id_opt ?? ""
+            let name_opt: Option<str> = match j_str_at(row, "name") {
+                .Some(s) => Option.Some(s),
+                .None => match j_str_at(row, "tag") {
+                    .Some(s) => Option.Some(s),
+                    .None => j_str_at(row, "label")
+                }
+            }
+            name = name_opt ?? ""
+        } else {
+            fail cerr("invalid pod entry")
+        }
+        cp_validate_id(id)?
+        let inserted = std.BTreeSet.insert(mut seen, id.clone())
+        ensure_ok(inserted, "duplicate provider pod ID")?
+        pods.push(Pod { id: id.clone(), name: name.clone() })
+    }
+    pods.sort_by { a, b => std.text.cmp(a.id.clone(), b.id.clone()) }
+    pods
+}
+
+priv fn cp_find_from(s: str, needle: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn cp_template_parts(template: str, id: Option<str>, tag: Option<str>) -> Vec<str> fails { ChaosError } {
+    let tokens = std.text.split_whitespace(template)
+    if tokens.len() == 0u64 {
+        fail cerr("empty command template")
+    }
+    let program = tokens[0].clone()
+    if std.text.contains(program, "{") || std.text.contains(program, "}") {
+        fail cerr("program cannot contain placeholders")
+    }
+    let parts = Vec.new<str>()
+    parts.push(program)
+    let ti = 1u64
+    while ti < tokens.len() {
+        let value = ""
+        let rest = tokens[ti].clone()
+        let more = true
+        while more {
+            match cp_find_from(rest, '{', 0u64) {
+                .Some(start) => {
+                    if start > 0u64 {
+                        value.push(rest[0u64..start].clone())
+                    }
+                    let after = rest[start + 1u64..rest.len()].clone()
+                    let end_opt = cp_find_from(after, '}', 0u64)
+                    if end_opt is .None {
+                        fail cerr("unterminated template placeholder")
+                    }
+                    let end = end_opt ?? 0u64
+                    let name = after[0u64..end].clone()
+                    if name == "id" {
+                        match id {
+                            .Some(v) => {
+                                cp_validate_id(v)?
+                                value.push(v.clone())
+                            }
+                            .None => fail cerr("template requires {id}")
+                        }
+                    } else if name == "tag" {
+                        match tag {
+                            .Some(v) => {
+                                cp_validate_tag(v)?
+                                value.push(v.clone())
+                            }
+                            .None => fail cerr("template requires {tag}")
+                        }
+                    } else {
+                        fail cerr("unknown template placeholder")
+                    }
+                    rest = after[end + 1u64..after.len()].clone()
+                }
+                .None => { more = false }
+            }
+        }
+        if std.text.contains(rest, "}") {
+            fail cerr("stray template placeholder")
+        }
+        value.push(rest.clone())
+        parts.push(value)
+        ti = ti + 1u64
+    }
+    parts
+}
+
+priv fn cp_template_command(template: str, id: Option<str>, tag: Option<str>) -> Vec<u8>
+    needs { ChaosOs } fails { ChaosError } {
+    let parts = cp_template_parts(template, id, tag)?
+    let args = Vec.new<str>()
+    let i = 1u64
+    while i < parts.len() {
+        args.push(parts[i].clone())
+        i = i + 1u64
+    }
+    let spec = CmdSpec.new(parts[0].clone()).args(args)
+    let res = try {
+        os_run_output_timeout(spec, .None, 20000u64, false)?
+    } catch {
+        e => fail cerr_ctx("running provider template command", e)
+    }
+    let (code, stdout, _stderr, timed_out) = res
+    if timed_out {
+        fail cerr("provider command timed out")
+    }
+    ensure_ok(code == 0i32, "provider template command failed")?
+    stdout
+}
+
+priv fn cp_live_pods(h: Harness, p: Provider) -> Vec<Pod>
+    needs { ChaosOs, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { ChaosError } {
+    if p.builtin == "runpod" {
+        let value = cp_graphql(h, p, "query { myself { pods { id name desiredStatus } } }")?
+        let pods_opt = j_ptr(value, "/data/myself/pods")
+        if pods_opt is .None {
+            fail cerr("RunPod GraphQL response is missing pods")
+        }
+        let pods_val = pods_opt ?? j_null()
+        if !pods_val.is_array() {
+            fail cerr("RunPod GraphQL response is missing pods")
+        }
+        let rows = j_arr_items(pods_val)
+        ensure_ok(rows.len() <= 1024u64, "too many provider pods")?
+        let pods = Vec.new<Pod>()
+        let seen = std.BTreeSet.new<str>()
+        for row in rows {
+            let id_opt = j_str_at(row, "id")
+            if id_opt is .None {
+                fail cerr("RunPod pod is missing id")
+            }
+            let id = id_opt ?? ""
+            cp_validate_id(id)?
+            let name = j_str_at(row, "name") ?? ""
+            let inserted = std.BTreeSet.insert(mut seen, id.clone())
+            ensure_ok(inserted, "duplicate provider pod ID")?
+            pods.push(Pod { id: id.clone(), name: name.clone() })
+        }
+        pods.sort_by { a, b => std.text.cmp(a.id.clone(), b.id.clone()) }
+        return pods
+    }
+    if p.builtin == "custom" {
+        let template = if p.list_cmd is .Some(t) {
+            t.clone()
+        } else {
+            fail cerr("custom provider requires list_cmd JSON template")
+        }
+        ensure_ok(!std.text.contains(template, "{"), "list_cmd cannot take resource placeholders")?
+        let stdout = cp_template_command(template, .None, .None)?
+        let value = try {
+            j_parse_bytes(stdout)?
+        } catch {
+            _ => fail cerr("list_cmd did not print valid JSON")
+        }
+        return cp_parse_pods(value)?
+    }
+    fail cerr("unsupported provider builtin ${p.builtin}")
+}
+
+priv fn cp_terminate_pod(h: Harness, p: Provider, id: str, tag: str) -> std.json.Value
+    needs { ChaosOs, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { ChaosError } {
+    cp_validate_id(id)?
+    cp_validate_tag(tag)?
+    if p.builtin == "runpod" {
+        let mutation = "mutation { podTerminate(input: { podId: \"${id}\" }) }"
+        let value = cp_graphql(h, p, mutation)?
+        ensure_ok(runpod_terminate_confirmed(value), "provider did not confirm targeted delete")?
+        let out = j_obj()
+        j_set(mut out, "pod_id", j_str(id))
+        j_set(mut out, "tag", j_str(tag))
+        j_set(mut out, "method", j_str("graphql"))
+        return out
+    }
+    if p.builtin == "custom" {
+        let template = if p.delete_cmd is .Some(t) {
+            t.clone()
+        } else if p.delete_hook is .Some(t) {
+            t.clone()
+        } else {
+            fail cerr("custom provider requires delete_cmd or delete_hook template")
+        }
+        ensure_ok(std.text.contains(template, "{id}") || std.text.contains(template, "{tag}"), "delete template must include {id} or {tag}")?
+        let _ = cp_template_command(template, .Some(id.clone()), .Some(tag.clone()))?
+        let out = j_obj()
+        j_set(mut out, "pod_id", j_str(id))
+        j_set(mut out, "tag", j_str(tag))
+        j_set(mut out, "method", j_str("template"))
+        return out
+    }
+    fail cerr("unsupported provider builtin ${p.builtin}")
+}
+
+priv fn cp_cli_text(h: Harness, args: [str]) -> str
+    needs { ChaosOs, std.sys.Env, std.sys.Fs }
+    fails { ChaosError } {
+    let argv = cp_str_vec(args)
+    let res = try {
+        h.ba(argv)?
+    } catch {
+        e0 => {
+            let check_ok = try {
+                h.check()?
+                true
+            } catch {
+                ChaosError { .. } => false
+            }
+            if !check_ok {
+                let argv2 = cp_str_vec(args)
+                let spec = proc_isolated(h, h.cfg.home.ba_bin).arg("--session").arg("chaos").args(argv2)
+                let run_res = try {
+                    os_run_output_timeout(spec, .None, 45000u64, false)?
+                } catch {
+                    _ => fail e0
+                }
+                let (code, stdout, _stderr, timed_out) = run_res
+                if timed_out {
+                    fail cerr("provider command timed out")
+                }
+                ensure_ok(code == 0i32, "cleanup command failed")?
+                let text = try {
+                    std.text.from_utf8(stdout)?
+                } catch {
+                    std.Malformed { .. } => fail cerr("cleanup command printed invalid UTF-8")
+                }
+                return text
+            }
+            fail e0
+        }
+    }
+    res
+}
+
+priv fn cp_current_cloud_nodes(h: Harness, provider: str) -> Vec<str>
+    needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let snap = watch_initial_snapshot(h.rt)?
+    let ids = std.BTreeSet.new<str>()
+    for node in snap.nodes {
+        if node.role == "cloud" && node.provider == provider {
+            let _ = std.BTreeSet.insert(mut ids, node.id.clone())
+        }
+    }
+    std.BTreeSet.to_vec_cloned(ids)
+}
+
+pub fn cp_receipt_u64(receipt: std.json.Value, key: str) -> Option<u64> {
+    if j_u64_at(receipt, key) is .Some(n) {
+        return .Some(n)
+    }
+    let pointer = "/detail/${key}"
+    if j_ptr(receipt, pointer) is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn cp_receipt_summary(receipt: std.json.Value) -> std.json.Value {
+    let o = j_obj()
+    j_set(mut o, "frames_rendered", cp_j_opt_u64(cp_receipt_u64(receipt, "frames_rendered")))
+    j_set(mut o, "cache_hit_bytes", cp_j_opt_u64(cp_receipt_u64(receipt, "cache_hit_bytes")))
+    j_set(mut o, "peer_bytes_transferred", cp_j_opt_u64(cp_receipt_u64(receipt, "peer_bytes_transferred")))
+    j_set(mut o, "p2p_saved_bytes", cp_j_opt_u64(cp_receipt_u64(receipt, "p2p_saved_bytes")))
+    j_set(mut o, "home_bytes_sent", cp_j_opt_u64(cp_receipt_u64(receipt, "home_bytes_sent")))
+    j_set(mut o, "output_bytes", cp_j_opt_u64(cp_receipt_u64(receipt, "output_bytes")))
+    j_set(mut o, "elapsed_ms", cp_j_opt_u64(cp_receipt_u64(receipt, "elapsed_ms")))
+    j_set(mut o, "cycles", cp_j_opt_val(j_get(receipt, "cycles")))
+    j_set(mut o, "device", cp_j_opt_val(j_get(receipt, "device")))
+    j_set(mut o, "out_dir", cp_j_opt_val(j_get(receipt, "out_dir")))
+    o
+}
+
+pub fn Cloud.setup(mut h: Harness, p: Provider) -> Cloud
+    needs { ChaosOs, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { ChaosError } {
+    ensure_ok(cp_valid_name(p.name), "invalid provider name")?
+    ensure_ok(p.builtin == "runpod" || p.builtin == "custom", "unsupported provider builtin")?
+    ensure_ok(p.count >= 1u32 && p.count <= 32u32, "provider count must be 1..=32")?
+    let max_usd = cp_usd(p.max_usd)?
+    let max_hourly = cp_usd(p.max_usd_per_hour)?
+    let _ = cp_credential(h, p)?
+    let baseline_pods = cp_live_pods(h, p)?
+    let baseline = std.BTreeSet.new<str>()
+    for pod in baseline_pods {
+        let _ = std.BTreeSet.insert(mut baseline, pod.id.clone())
+    }
+    let lifetime = std.num.clamp(h.cfg.run.timeout_s, 120u64, 1800u64)
+    let idle = std.num.min(lifetime, 600u64)
+    let keep_warm_s = std.num.clamp(idle, 1u64, 480u64)
+    let args = Vec.new<str>()
+    args.push("farm")
+    args.push("provider")
+    args.push("add")
+    args.push(p.name.clone())
+    args.push("--builtin")
+    args.push("runpod")
+    args.push("--api-key-env")
+    args.push(p.api_key_env.clone())
+    args.push("--image")
+    args.push(p.image.clone())
+    args.push("--funding-project")
+    args.push(p.funding_project.clone())
+    args.push("--funding-cap-usd")
+    args.push(max_usd.clone())
+    args.push("--sandbox-ready")
+    args.push("--max-instances")
+    args.push("${p.count}")
+    args.push("--max-usd-per-hour")
+    args.push(max_hourly.clone())
+    args.push("--max-total-usd")
+    args.push(max_usd.clone())
+    args.push("--idle-shutdown-s")
+    args.push("${idle}")
+    args.push("--max-lifetime-s")
+    args.push("${lifetime}")
+    if p.cloud_region is .Some(rgn) {
+        args.push("--cloud-rgn")
+        args.push(rgn.clone())
+    }
+    if p.cloud_volume is .Some(volume) {
+        args.push("--cloud-volume")
+        args.push(volume.clone())
+    }
+    if p.builtin == "custom" {
+        let provider_file = if p.provider_file is .Some(v) {
+            v.clone()
+        } else {
+            fail cerr("missing provider_file")
+        }
+        let origin = if p.origin is .Some(v) {
+            v.clone()
+        } else {
+            fail cerr("missing origin")
+        }
+        let replaced = Vec.new<str>()
+        replaced.push("farm")
+        replaced.push("provider")
+        replaced.push("add")
+        replaced.push(p.name.clone())
+        replaced.push("--file")
+        replaced.push(provider_file)
+        replaced.push("--origin")
+        replaced.push(origin)
+        let i = 6u64
+        while i < args.len() {
+            replaced.push(args[i].clone())
+            i = i + 1u64
+        }
+        args = replaced
+    }
+    let install_res = try {
+        h.ba(args)?
+    } catch {
+        e => fail cerr_ctx("installing private capped cloud provider", e)
+    }
+    let _ = install_res
+    h.cloud_pending = true
+    let cloud = Cloud {
+        provider: p.clone(),
+        keep_warm_s: keep_warm_s,
+        max_usd: max_usd.clone(),
+        known_rows: Map.new<str, OwnedRow>(),
+        known_id_tags: Map.new<str, str>(),
+        node_map: Map.new<str, MappedPod>(),
+        baseline: baseline,
+        cleaned: false,
+        last_report: .None,
+    }
+    try {
+        let dry = cloud.dry_run(h, p.count)?
+        let new_opt = j_u64_at(dry, "new")
+        if new_opt is .None {
+            fail cerr("dry-run missing new")
+        }
+        let new = new_opt ?? 0u64
+        let reusable_opt = j_u64_at(dry, "reusable_if_ready")
+        if reusable_opt is .None {
+            fail cerr("dry-run missing reusable_if_ready")
+        }
+        let reusable = reusable_opt ?? 0u64
+        if new > std.u64.MAX - reusable || new + reusable != p.count.to_u64() {
+            fail cerr("dry-run did not account for every requested machine")
+        }
+        let reservation_ok = match j_get(dry, "reservation") {
+            .Some(v) => v.is_object(),
+            .None => false
+        }
+        ensure_ok(reservation_ok, "missing dry-run reservation")?
+        cloud
+    } catch {
+        e => {
+            let _ = try {
+                cloud.cleanup(mut h)?
+                true
+            } catch {
+                ChaosError { .. } => false
+            }
+            fail e
+        }
+    }
+}
+
+pub fn Cloud.dry_run(c: Cloud, h: Harness, count: u32) -> std.json.Value
+    needs { ChaosOs, std.sys.Env, std.sys.Fs }
+    fails { ChaosError } {
+    let count_s = "${count}"
+    let keep_s = "${c.keep_warm_s}s"
+    let args = Vec.new<str>()
+    args.push("farm")
+    args.push("up")
+    args.push("--provider")
+    args.push(c.provider.name.clone())
+    args.push("--preset")
+    args.push(c.provider.preset.clone())
+    args.push("--count")
+    args.push(count_s)
+    args.push("--keep-warm")
+    args.push(keep_s)
+    args.push("--max-usd")
+    args.push(c.max_usd.clone())
+    args.push("--dry-run")
+    if c.provider.cloud_region is .Some(rgn) {
+        args.push("--cloud-rgn")
+        args.push(rgn.clone())
+    }
+    if c.provider.cloud_volume is .Some(volume) {
+        args.push("--cloud-volume")
+        args.push(volume.clone())
+    }
+    let text = h.ba(args)?
+    let value = try {
+        j_parse(text)?
+    } catch {
+        _ => fail cerr("invalid farm dry-run JSON")
+    }
+    ensure_ok(j_bool_at(value, "dry_run") is .Some(true), "expected dry-run receipt")?
+    value
+}
+
+pub fn Cloud.render_flags(c: Cloud) -> Vec<str> {
+    let flags = Vec.new<str>()
+    flags.push("--provider")
+    flags.push(c.provider.name.clone())
+    flags.push("--preset")
+    flags.push(c.provider.preset.clone())
+    flags.push("--count")
+    flags.push("${c.provider.count}")
+    flags.push("--keep-warm")
+    flags.push("${c.keep_warm_s}s")
+    flags.push("--max-usd")
+    flags.push(c.max_usd.clone())
+    if c.provider.cloud_only {
+        flags.push("--cloud-only")
+    }
+    if c.provider.cloud_region is .Some(rgn) {
+        flags.push("--cloud-rgn")
+        flags.push(rgn.clone())
+    }
+    if c.provider.cloud_volume is .Some(volume) {
+        flags.push("--cloud-volume")
+        flags.push(volume.clone())
+    }
+    flags
+}
+
+pub fn Cloud.status_rows(mut c: Cloud, h: Harness) -> Vec<OwnedRow>
+    needs { ChaosOs, std.sys.Env, std.sys.Fs }
+    fails { ChaosError } {
+    let args = Vec.new<str>()
+    args.push("farm")
+    args.push("status")
+    args.push("--provider")
+    args.push(c.provider.name.clone())
+    let text = cp_cli_text(h, args)?
+    let value = try {
+        j_parse(text)?
+    } catch {
+        _ => fail cerr("invalid farm status JSON")
+    }
+    let inst_opt = j_get(value, "instances")
+    if inst_opt is .None {
+        fail cerr("farm status is missing instances")
+    }
+    let instances_val = inst_opt ?? j_null()
+    if !instances_val.is_array() {
+        fail cerr("farm status is missing instances")
+    }
+    let instances = j_arr_items(instances_val)
+    let rows = Vec.new<OwnedRow>()
+    for row in instances {
+        let tag_opt = j_str_at(row, "tag")
+        if tag_opt is .None {
+            fail cerr("ledger row is missing tag")
+        }
+        let tag = tag_opt ?? ""
+        cp_validate_tag(tag)?
+        let invite = j_str_at(row, "invite") ?? ""
+        let id_opt: Option<str> = .None
+        match j_get(row, "id") {
+            .Some(v) => {
+                if v.is_null() {
+                    id_opt = .None
+                } else if v.as_str() is .Some(s) {
+                    cp_validate_id(s)?
+                    id_opt = .Some(s.clone())
+                } else {
+                    fail cerr("invalid ledger id")
+                }
+            }
+            .None => { id_opt = .None }
+        }
+        let entry = OwnedRow {
+            invite: invite.clone(),
+            id: id_opt.clone(),
+            tag: tag.clone(),
+        }
+        match id_opt {
+            .Some(idv) => {
+                c.known_id_tags.insert(idv.clone(), tag.clone())
+            }
+            .None => {}
+        }
+        c.known_rows.insert(entry.tag.clone(), entry.clone())
+        rows.push(entry)
+    }
+    rows
+}
+
+pub fn Cloud.refresh_owned(mut c: Cloud, h: Harness) -> ()
+    needs { ChaosOs, std.sys.Env, std.sys.Fs }
+    fails { ChaosError } {
+    let _ = c.status_rows(h)?
+}
+
+pub fn Cloud.is_owned(c: Cloud, pod: Pod) -> bool {
+    if std.BTreeSet.contains(c.baseline, pod.id.clone()) {
+        return false
+    }
+    match c.known_id_tags.get_cloned_str(pod.id) {
+        .Some(tag) => pod.name.len() == 0u64 || tag == pod.name,
+        .None => {
+            if pod.name.len() == 0u64 {
+                return false
+            }
+            match c.known_rows.get_cloned_str(pod.name) {
+                .Some(r) => r.id is .None,
+                .None => false
+            }
+        }
+    }
+}
+
+pub fn Cloud.owned_live_from(c: Cloud, live: [Pod]) -> Vec<Pod> fails { ChaosError } {
+    let owned = Vec.new<Pod>()
+    let seen = std.BTreeSet.new<str>()
+    for pod in live {
+        let owned_ok = c.is_owned(pod.clone())
+        if !owned_ok {
+            continue
+        }
+        let inserted = std.BTreeSet.insert(mut seen, pod.id.clone())
+        if !inserted {
+            continue
+        }
+        let tag = match c.known_id_tags.get_cloned_str(pod.id.clone()) {
+            .Some(expected) => {
+                if pod.name.len() > 0u64 {
+                    ensure_ok(pod.name == expected, "owned pod tag mismatch")?
+                }
+                expected
+            }
+            .None => pod.name.clone()
+        }
+        cp_validate_id(pod.id)?
+        cp_validate_tag(tag)?
+        owned.push(Pod {
+            id: pod.id.clone(),
+            name: tag,
+        })
+    }
+    owned.sort_by { a, b => std.text.cmp(a.id.clone(), b.id.clone()) }
+    owned
+}
+
+pub fn Cloud.owned_live(c: Cloud, h: Harness) -> Vec<Pod>
+    needs { ChaosOs, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { ChaosError } {
+    let live = cp_live_pods(h, c.provider)?
+    c.owned_live_from(live)?
+}
+
+pub fn Cloud.prewarm_mapped(mut c: Cloud, mut h: Harness) -> std.json.Value
+    needs { ChaosOs, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { ChaosError } {
+    let steps = Vec.new<std.json.Value>()
+    let count = 1u32
+    while count <= c.provider.count {
+        let before_tags = std.BTreeSet.new<str>()
+        for r in c.known_rows.values() {
+            let _ = std.BTreeSet.insert(mut before_tags, r.tag.clone())
+        }
+        let count_s = "${count}"
+        let keep_s = "${c.keep_warm_s}s"
+        let args = Vec.new<str>()
+        args.push("farm")
+        args.push("up")
+        args.push("--provider")
+        args.push(c.provider.name.clone())
+        args.push("--preset")
+        args.push(c.provider.preset.clone())
+        args.push("--count")
+        args.push(count_s)
+        args.push("--keep-warm")
+        args.push(keep_s)
+        args.push("--max-usd")
+        args.push(c.max_usd.clone())
+        if c.provider.cloud_region is .Some(rgn) {
+            args.push("--cloud-rgn")
+            args.push(rgn.clone())
+        }
+        if c.provider.cloud_volume is .Some(volume) {
+            args.push("--cloud-volume")
+            args.push(volume.clone())
+        }
+        let text = h.ba(args)?
+        let summary = try {
+            j_parse(text)?
+        } catch {
+            _ => fail cerr("invalid farm up JSON")
+        }
+        ensure_ok(j_u64_at(summary, "created") is .Some(1u64), "incremental farm up did not create exactly one pod")?
+        let rows = c.status_rows(h)?
+        let new_rows = Vec.new<OwnedRow>()
+        for r in rows {
+            if !std.BTreeSet.contains(before_tags, r.tag.clone()) {
+                new_rows.push(r.clone())
+            }
+        }
+        ensure_ok(new_rows.len() == 1u64, "could not uniquely identify the newly provisioned pod")?
+        let row = new_rows[0u64].clone()
+        let pod_id_opt = row.id
+        if pod_id_opt is .None {
+            fail cerr("new provider pod has no ID")
+        }
+        let pod_id = pod_id_opt ?? ""
+        cp_validate_id(pod_id)?
+        ensure_ok(row.invite.len() > 0u64, "new provider pod has no invite")?
+        let invites_opt = j_get(summary, "invites")
+        let invites_val = match invites_opt {
+            .Some(v) => {
+                if v.is_array() {
+                    v
+                } else {
+                    fail cerr("farm up receipt is missing invites")
+                }
+            }
+            .None => fail cerr("farm up receipt is missing invites")
+        }
+        let invite_ok = false
+        for v in j_arr_items(invites_val) {
+            if v.as_str() is .Some(s) {
+                if s == row.invite {
+                    invite_ok = true
+                    break
+                }
+            }
+        }
+        ensure_ok(invite_ok, "new pod invite missing from farm up receipt")?
+        let deadline = now_mono_ms() + 5000u64
+        let node_id = ""
+        loop {
+            let nodes = cp_current_cloud_nodes(h, c.provider.name)?
+            let new_nodes = Vec.new<str>()
+            for id in nodes {
+                if !c.node_map.contains_str(id) {
+                    new_nodes.push(id.clone())
+                }
+            }
+            if new_nodes.len() == 1u64 {
+                node_id = new_nodes[0u64].clone()
+                break
+            }
+            ensure_ok(new_nodes.len() <= 1u64, "ambiguous new cloud node mapping")?
+            ensure_ok(now_mono_ms() < deadline, "new cloud node did not appear in BKU1 snapshot")?
+            h.pause(200u64)?
+        }
+        let node_id_ok = node_id.len() == 64u64
+        if node_id_ok {
+            let i = 0u64
+            while i < node_id.len() {
+                let b = node_id.byte(i)
+                if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+                    node_id_ok = false
+                    break
+                }
+                i = i + 1u64
+            }
+        }
+        ensure_ok(node_id_ok, "invalid cloud node id")?
+        c.node_map.insert(node_id.clone(), MappedPod {
+            id: pod_id.clone(),
+            tag: row.tag.clone(),
+            invite: row.invite.clone(),
+        })
+        let step = j_obj()
+        j_set(mut step, "node_id", j_str(node_id))
+        j_set(mut step, "pod_id", j_str(pod_id))
+        j_set(mut step, "tag", j_str(row.tag))
+        j_set(mut step, "created", cp_j_opt_val(j_get(summary, "created")))
+        j_set(mut step, "reused", cp_j_opt_val(j_get(summary, "reused")))
+        steps.push(step)
+        count = count + 1u32
+    }
+    ensure_ok(c.node_map.len() == c.provider.count.to_u64(), "incomplete node-to-pod mapping")?
+    let live = cp_live_pods(h, c.provider)?
+    for mapped in c.node_map.values() {
+        let found = false
+        for pod in live {
+            if pod.id == mapped.id && (pod.name.len() == 0u64 || pod.name == mapped.tag) {
+                found = true
+                break
+            }
+        }
+        ensure_ok(found, "mapped pod is not live")?
+    }
+    cp_j_arr(steps)
+}
+
+pub fn Cloud.cleanup(mut c: Cloud, mut h: Harness) -> std.json.Value
+    needs { ChaosOs, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { ChaosError } {
+    if c.cleaned {
+        match c.last_report {
+            .Some(r) => return r.clone(),
+            .None => {
+                let o = j_obj()
+                j_set(mut o, "provider", j_str(c.provider.name))
+                j_set(mut o, "clean", j_bool(true))
+                return o
+            }
+        }
+    }
+    let warnings = Vec.new<str>()
+    let errors = Vec.new<str>()
+    let down_runs: u32 = 0u32
+    let reconcile_runs: u32 = 0u32
+    let direct_deletes = Vec.new<std.json.Value>()
+    let pre_ok = try {
+        c.refresh_owned(h)?
+        true
+    } catch {
+        e => {
+            warnings.push("status before cleanup: ${e.message}")
+            false
+        }
+    }
+    let _ = pre_ok
+    let clean = false
+    let final_live = Vec.new<Pod>()
+    let final_owned = Vec.new<Pod>()
+    let round = 0u64
+    while round < 3u64 {
+        let down_args = Vec.new<str>()
+        down_args.push("farm")
+        down_args.push("down")
+        down_args.push("--provider")
+        down_args.push(c.provider.name.clone())
+        let down_ok = try {
+            let _ = cp_cli_text(h, down_args)?
+            true
+        } catch {
+            e => {
+                errors.push("down: ${e.message}")
+                false
+            }
+        }
+        if down_ok {
+            down_runs = down_runs + 1u32
+        }
+        let reconcile_args = Vec.new<str>()
+        reconcile_args.push("farm")
+        reconcile_args.push("reconcile")
+        reconcile_args.push("--provider")
+        reconcile_args.push(c.provider.name.clone())
+        let reconcile_ok = try {
+            let _ = cp_cli_text(h, reconcile_args)?
+            true
+        } catch {
+            e => {
+                errors.push("reconcile: ${e.message}")
+                false
+            }
+        }
+        if reconcile_ok {
+            reconcile_runs = reconcile_runs + 1u32
+        }
+        let refresh_ok = try {
+            c.refresh_owned(h)?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+        let _ = refresh_ok
+        let live_opt: Option<Vec<Pod>> = try {
+            .Some(cp_live_pods(h, c.provider)?)
+        } catch {
+            e => {
+                errors.push("pod audit: ${e.message}")
+                .None
+            }
+        }
+        if live_opt is .None {
+            break
+        }
+        let live = match live_opt {
+            .Some(v) => v,
+            .None => Vec.new<Pod>()
+        }
+        let owned_opt: Option<Vec<Pod>> = try {
+            .Some(c.owned_live_from(live)?)
+        } catch {
+            e => {
+                errors.push("ownership audit: ${e.message}")
+                .None
+            }
+        }
+        if owned_opt is .None {
+            break
+        }
+        let owned = match owned_opt {
+            .Some(v) => v,
+            .None => Vec.new<Pod>()
+        }
+        if owned.len() > 0u64 {
+            for pod in owned {
+                let term_opt: Option<std.json.Value> = try {
+                    .Some(cp_terminate_pod(h, c.provider, pod.id.clone(), pod.name.clone())?)
+                } catch {
+                    e => {
+                        errors.push("direct delete: ${e.message}")
+                        .None
+                    }
+                }
+                match term_opt {
+                    .Some(value) => direct_deletes.push(value),
+                    .None => {}
+                }
+            }
+            let until = now_mono_ms() + 8000u64
+            loop {
+                let audit_opt: Option<Vec<Pod>> = try {
+                    .Some(cp_live_pods(h, c.provider)?)
+                } catch {
+                    e => {
+                        errors.push("pod audit: ${e.message}")
+                        .None
+                    }
+                }
+                if audit_opt is .None {
+                    break
+                }
+                let audit_live = match audit_opt {
+                    .Some(v) => v,
+                    .None => Vec.new<Pod>()
+                }
+                let remaining = c.owned_live_from(audit_live)?
+                if remaining.len() == 0u64 || now_mono_ms() >= until {
+                    break
+                }
+                sleep_ms(250u64)
+            }
+        }
+        let live2_opt: Option<Vec<Pod>> = try {
+            .Some(cp_live_pods(h, c.provider)?)
+        } catch {
+            e => {
+                errors.push("pod audit: ${e.message}")
+                .None
+            }
+        }
+        if live2_opt is .None {
+            break
+        }
+        let live2 = match live2_opt {
+            .Some(v) => v,
+            .None => Vec.new<Pod>()
+        }
+        let owned2_opt: Option<Vec<Pod>> = try {
+            .Some(c.owned_live_from(live2)?)
+        } catch {
+            e => {
+                errors.push("ownership audit: ${e.message}")
+                .None
+            }
+        }
+        if owned2_opt is .None {
+            break
+        }
+        let owned2 = match owned2_opt {
+            .Some(v) => v,
+            .None => Vec.new<Pod>()
+        }
+        let ledger_remaining: u64 = try {
+            let rows = c.status_rows(h)?
+            rows.len()
+        } catch {
+            e => {
+                errors.push("ledger audit: ${e.message}")
+                std.u64.MAX
+            }
+        }
+        final_live = live2
+        final_owned = owned2
+        if cleanup_is_clean(final_owned.len(), ledger_remaining) {
+            clean = true
+            break
+        }
+        if round == 2u64 {
+            errors.push("owned pods or ledger liability remained: pods=${final_owned.len()}, ledger=${ledger_remaining}")
+        }
+        round = round + 1u64
+    }
+    if !clean || down_runs == 0u32 || reconcile_runs == 0u32 {
+        if down_runs == 0u32 || reconcile_runs == 0u32 {
+            errors.push("down or reconcile did not complete")
+        }
+        fail cerr("cloud cleanup failed for ${c.provider.name}: ${cp_join_str(errors, "; ")}")
+    }
+    let removed = false
+    let rm_args = Vec.new<str>()
+    rm_args.push("farm")
+    rm_args.push("provider")
+    rm_args.push("rm")
+    rm_args.push(c.provider.name.clone())
+    let rm_opt: Option<str> = try {
+        .Some(cp_cli_text(h, rm_args)?)
+    } catch {
+        e => {
+            warnings.push("provider rm: ${e.message}")
+            .None
+        }
+    }
+    match rm_opt {
+        .Some(_) => { removed = true }
+        .None => {}
+    }
+    let unrelated = unrelated_live_ids(final_live.view_of(), c.baseline, { pod => c.is_owned(pod) })
+    let owned_after = Vec.new<std.json.Value>()
+    for p in final_owned {
+        let item = j_obj()
+        j_set(mut item, "id", j_str(p.id))
+        j_set(mut item, "tag", j_str(p.name))
+        owned_after.push(item)
+    }
+    let report = j_obj()
+    j_set(mut report, "provider", j_str(c.provider.name))
+    j_set(mut report, "clean", j_bool(true))
+    j_set(mut report, "success", j_bool(true))
+    j_set(mut report, "down_runs", j_u64(down_runs.to_u64()))
+    j_set(mut report, "reconcile_runs", j_u64(reconcile_runs.to_u64()))
+    j_set(mut report, "direct_deletes", cp_j_arr(direct_deletes))
+    j_set(mut report, "owned_live_after", cp_j_arr(owned_after))
+    j_set(mut report, "unrelated_live", j_str_vec(unrelated))
+    j_set(mut report, "ledger_remaining", j_u64(0u64))
+    j_set(mut report, "provider_removed", j_bool(removed))
+    j_set(mut report, "warnings", j_str_vec(warnings))
+    h.cloud_pending = false
+    c.cleaned = true
+    c.last_report = .Some(report.clone())
+    report
+}
