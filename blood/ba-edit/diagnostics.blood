@@ -1,0 +1,466 @@
+namespace ba_edit.diagnostics
+
+// Advisory WAV inspection. Average channel powers, never the waveforms:
+// an anti-phase stereo tone must not disappear from the spectrum.
+
+pub const FFT: u64 = 32768u64
+pub const WINDOW: u64 = 16384u64
+pub const HOP: u64 = 4096u64
+pub const HZ: f64 = 1.46484375f64
+
+pub struct Bands {
+    pub sub_lt_40hz: Option<f64>,
+    pub low_40_160hz: Option<f64>,
+    pub low_mid_160_300hz: Option<f64>,
+    pub speech_300_3000hz: Option<f64>,
+    pub presence_3_8khz: Option<f64>,
+    pub air_gt_8khz: Option<f64>,
+}
+
+pub struct HumPeak {
+    pub hz: f64,
+    pub level_dbfs: f64,
+    pub prominence_db: f64,
+}
+
+pub struct Report {
+    pub clipped_samples: u64,
+    pub clipped_runs: u64,
+    pub dc_offset: f64,
+    pub noise_floor_p10_dbfs: Option<f64>,
+    pub estimated_snr_db: Option<f64>,
+    pub bands_dbfs: Bands,
+    pub hum_peaks: Vec<HumPeak>,
+    pub warnings: Vec<str>,
+}
+
+priv fn dg_f64_key(x: f64) -> u64 {
+    let bits: u64 = std.f64.to_bits(x)
+    if (bits & 0x8000000000000000u64) != 0u64 {
+        bits ^ 0xffffffffffffffffu64
+    } else {
+        bits | 0x8000000000000000u64
+    }
+}
+
+priv fn dg_cmp_f64_asc(a: f64, b: f64) -> std.Ordering {
+    let ka: u64 = dg_f64_key(a)
+    let kb: u64 = dg_f64_key(b)
+    if ka < kb { return std.Ordering.Less }
+    if ka > kb { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+priv fn dg_db(power: f64) -> Option<f64> {
+    if power > 0.0f64 {
+        .Some(10.0f64 * std.f64.log10(power))
+    } else {
+        .None
+    }
+}
+
+priv fn dg_percentile(levels: [f64], p: u64) -> Option<f64> {
+    if levels.is_empty() {
+        return .None
+    }
+    let prod: u64 = levels.len() * p
+    let count: u64 = (prod + 99u64) / 100u64
+    if count == 0u64 {
+        return .None
+    }
+    dg_db(levels[count - 1u64])
+}
+
+priv fn dg_opt_json(o: Option<f64>) -> std.json.Value {
+    match o {
+        .Some(v) => ba_edit.j_f64(v),
+        .None => ba_edit.j_null(),
+    }
+}
+
+priv fn dg_welch(
+    pcm: [f32],
+    means: [f64],
+    support_start: u64,
+    support_end: u64,
+) -> Vec<f64> fails { ba_edit.Error } {
+    let frames: u64 = pcm.len() / 2u64
+    let len: u64 = if frames < WINDOW { frames } else { WINDOW }
+    let plan = ba_edit.RealFftF32.new(FFT)?
+    let data: Vec<f32> = Vec.filled(FFT, 0.0f32)
+    let spectrum_re: Vec<f32> = Vec.filled(FFT / 2u64 + 1u64, 0.0f32)
+    let spectrum_im: Vec<f32> = Vec.filled(FFT / 2u64 + 1u64, 0.0f32)
+    let window = Vec.with_capacity<f64>(len)
+    let wi: u64 = 0u64
+    while wi < len {
+        let phase: f64 = std.f64.TAU * (wi.to_f64() + 0.5f64) / len.to_f64()
+        let w: f64 = 0.35875f64
+            - 0.48829f64 * std.f64.cos(phase)
+            + 0.14128f64 * std.f64.cos(2.0f64 * phase)
+            - 0.01168f64 * std.f64.cos(3.0f64 * phase)
+        window.push(w)
+        wi += 1u64
+    }
+    let power: Vec<f64> = Vec.filled(FFT / 2u64 + 1u64, 0.0f64)
+    let span: u64 = frames - len
+    let steps: u64 = (span + HOP - 1u64) / HOP
+    let window_energy: f64 = 0.0f64
+    let wi2: u64 = 0u64
+    while wi2 < window.len() {
+        let w = window[wi2]
+        window_energy += w * w
+        wi2 += 1u64
+    }
+    let norm_weights: u64 = (steps + 1u64) * means.len()
+    let norm: f64 = window_energy * norm_weights.to_f64()
+    let padding: u64 = 0u64
+    let step: u64 = 0u64
+    while step <= steps + 1u64 {
+        let mapped: u64 = if step < steps { step } else { steps }
+        let denom: u64 = if steps > 0u64 { steps } else { 1u64 }
+        let start: u64 = span * mapped / denom
+        let silent: bool = step > steps
+        if !silent && (start + len <= support_start || start >= support_end) {
+            padding += 1u64
+            step += 1u64
+            continue
+        }
+        if silent && padding == 0u64 {
+            break
+        }
+        let weight: f64 = if silent { padding.to_f64() } else { 1.0f64 }
+        let c: u64 = 0u64
+        while c < means.len() {
+            let mean = means[c]
+            if !(silent && mean == 0.0f64) {
+                let i: u64 = 0u64
+                while i < len {
+                    let sample: f64 = if silent { 0.0f64 } else { pcm[2u64 * (start + i) + c].to_f64() }
+                    data[i] = ((sample - mean) * window[i]).to_f32()
+                    i += 1u64
+                }
+                let z: u64 = len
+                while z < FFT {
+                    data[z] = 0.0f32
+                    z += 1u64
+                }
+                plan.forward(data, mut spectrum_re, mut spectrum_im)?
+                let k: u64 = 0u64
+                while k <= FFT / 2u64 {
+                    let re: f64 = spectrum_re[k].to_f64()
+                    let im: f64 = spectrum_im[k].to_f64()
+                    power[k] = power[k] + weight * (re * re + im * im)
+                    k += 1u64
+                }
+            }
+            c += 1u64
+        }
+        step += 1u64
+    }
+    power[0] = power[0] * 0.5f64
+    power[FFT / 2u64] = power[FFT / 2u64] * 0.5f64
+    let scale: f64 = 2.0f64 / (norm * FFT.to_f64())
+    let pk: u64 = 0u64
+    while pk <= FFT / 2u64 {
+        power[pk] = power[pk] * scale
+        pk += 1u64
+    }
+    power
+}
+
+priv fn dg_peaks(power: [f64], support: u64) -> Vec<HumPeak> {
+    let out = Vec.with_capacity<HumPeak>(5u64)
+    if support == 0u64 {
+        return out
+    }
+    let radius: u64 = (4u64 * FFT + support - 1u64) / support
+    let candidates = Vec.new<HumPeak>()
+    let plen: u64 = power.len()
+    let k: u64 = 2u64
+    while k < plen - 1u64 {
+        let hz: f64 = k.to_f64() * HZ
+        let skip: bool = k + 3u64 * radius >= plen
+            || hz < 28.0f64
+            || hz > 1002.0f64
+            || power[k] <= power[k - 1u64]
+            || power[k] < power[k + 1u64]
+        if !skip {
+            let lower: u64 = if k > 3u64 * radius { k - 3u64 * radius } else { 0u64 }
+            let upper: u64 = k + 3u64 * radius
+            let side = Vec.with_capacity<f64>(6u64 * radius)
+            let j: u64 = lower
+            while j <= upper {
+                let dist: u64 = if j >= k { j - k } else { k - j }
+                if dist > radius {
+                    side.push(power[j])
+                }
+                j += 1u64
+            }
+            if !side.is_empty() {
+                side.sort_by { a, b => dg_cmp_f64_asc(a, b) }
+                let median = side[side.len() / 2u64]
+                let denom = std.f64.max(median, 1e-24f64)
+                let prominence: f64 = 10.0f64 * std.f64.log10(power[k] / denom)
+                let min_lo: u64 = if k > radius { k - radius } else { 0u64 }
+                let lo: u64 = k
+                while lo > min_lo && power[lo - 1u64] <= power[lo] {
+                    lo -= 1u64
+                }
+                let hi: u64 = k
+                while hi < k + radius && power[hi + 1u64] <= power[hi] {
+                    hi += 1u64
+                }
+                let sum: f64 = 0.0f64
+                let m: u64 = lo
+                while m <= hi {
+                    sum += power[m]
+                    m += 1u64
+                }
+                let level: f64 = 10.0f64 * std.f64.log10(sum)
+                if prominence >= 8.0f64
+                    && level >= -80.0f64
+                    && power[k] * (radius.to_f64() / 2.0f64) >= 1e-8f64
+                {
+                    let a: f64 = std.f64.ln(std.f64.max(power[k - 1u64], 1e-30f64))
+                    let b: f64 = std.f64.ln(std.f64.max(power[k], 1e-30f64))
+                    let c: f64 = std.f64.ln(std.f64.max(power[k + 1u64], 1e-30f64))
+                    let hz2: f64 = hz + HZ * 0.5f64 * (a - c) / (a - 2.0f64 * b + c)
+                    if hz2 >= 30.0f64 - 0.05f64 * HZ && hz2 <= 1000.0f64 + 0.05f64 * HZ {
+                        let clamped: f64 = std.f64.clamp(hz2, 30.0f64, 1000.0f64)
+                        candidates.push(HumPeak {
+                            hz: clamped,
+                            level_dbfs: level,
+                            prominence_db: prominence,
+                        })
+                    }
+                }
+            }
+        }
+        k += 1u64
+    }
+    candidates.sort_by { a, b => dg_cmp_f64_asc(b.level_dbfs, a.level_dbfs) }
+    let selected = Vec.new<f64>()
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        if out.len() >= 5u64 {
+            break
+        }
+        let cand = candidates[ci]
+        let near: bool = false
+        let si: u64 = 0u64
+        while si < selected.len() {
+            if std.f64.abs(selected[si] - cand.hz) < 8.0f64 {
+                near = true
+                break
+            }
+            si += 1u64
+        }
+        if !near {
+            selected.push(cand.hz)
+            out.push(HumPeak {
+                hz: cand.hz,
+                level_dbfs: cand.level_dbfs,
+                prominence_db: cand.prominence_db,
+            })
+        }
+        ci += 1u64
+    }
+    out
+}
+
+pub fn clipped(x: f32) -> bool {
+    std.f32.abs(x) >= 0.999f32
+}
+
+pub fn HumPeak.to_json(p: HumPeak) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("hz", ba_edit.j_f64(p.hz)))
+    pairs.push(("level_dbfs", ba_edit.j_f64(p.level_dbfs)))
+    pairs.push(("prominence_db", ba_edit.j_f64(p.prominence_db)))
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+pub fn Bands.to_json(b: Bands) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("sub_lt_40hz", dg_opt_json(b.sub_lt_40hz)))
+    pairs.push(("low_40_160hz", dg_opt_json(b.low_40_160hz)))
+    pairs.push(("low_mid_160_300hz", dg_opt_json(b.low_mid_160_300hz)))
+    pairs.push(("speech_300_3000hz", dg_opt_json(b.speech_300_3000hz)))
+    pairs.push(("presence_3_8khz", dg_opt_json(b.presence_3_8khz)))
+    pairs.push(("air_gt_8khz", dg_opt_json(b.air_gt_8khz)))
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+pub fn Report.to_json(r: Report) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("clipped_samples", ba_edit.j_u64(r.clipped_samples)))
+    pairs.push(("clipped_runs", ba_edit.j_u64(r.clipped_runs)))
+    pairs.push(("dc_offset", ba_edit.j_f64(r.dc_offset)))
+    pairs.push(("noise_floor_p10_dbfs", dg_opt_json(r.noise_floor_p10_dbfs)))
+    pairs.push(("estimated_snr_db", dg_opt_json(r.estimated_snr_db)))
+    pairs.push(("bands_dbfs", r.bands_dbfs.to_json()))
+    let hum_items = Vec.with_capacity<std.json.Value>(r.hum_peaks.len())
+    let hi: u64 = 0u64
+    while hi < r.hum_peaks.len() {
+        hum_items.push(r.hum_peaks[hi].to_json())
+        hi += 1u64
+    }
+    pairs.push(("hum_peaks", ba_edit.j_arr(move hum_items)))
+    let warning_items = Vec.with_capacity<std.json.Value>(r.warnings.len())
+    let wi: u64 = 0u64
+    while wi < r.warnings.len() {
+        warning_items.push(ba_edit.j_str(r.warnings[wi].clone()))
+        wi += 1u64
+    }
+    pairs.push(("warnings", ba_edit.j_arr(move warning_items)))
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+pub fn inspect_supported(
+    pcm: [f32],
+    channels: u32,
+    support_start: u64,
+    support_end: u64,
+) -> Report fails { ba_edit.Error } {
+    if channels < 1u32 || channels > 2u32 {
+        fail ba_edit.err("expected mono or stereo audio")
+    }
+    let frames: u64 = pcm.len() / 2u64
+    if support_start > support_end || support_end > frames {
+        fail ba_edit.err("invalid support range")
+    }
+    let clipped_samples: u64 = 0u64
+    let clipped_runs: u64 = 0u64
+    let dc: f64 = 0.0f64
+    let means = Vec.with_capacity<f64>(channels.to_u64())
+    let c: u64 = 0u64
+    while c < channels.to_u64() {
+        let sum: f64 = 0.0f64
+        let run: bool = false
+        let i: u64 = support_start
+        while i < support_end {
+            let x: f32 = pcm[2u64 * i + c]
+            sum += x.to_f64()
+            let hot: bool = clipped(x)
+            if hot {
+                clipped_samples += 1u64
+                if !run {
+                    clipped_runs += 1u64
+                }
+            }
+            run = hot
+            i += 1u64
+        }
+        let mean: f64 = sum / frames.to_f64()
+        means.push(mean)
+        if std.f64.abs(mean) > std.f64.abs(dc) {
+            dc = mean
+        }
+        c += 1u64
+    }
+    let levels = Vec.new<f64>()
+    let plen: u64 = pcm.len()
+    let chunk_start: u64 = 0u64
+    let chunk_index: u64 = 0u64
+    while chunk_start < plen {
+        let chunk_len: u64 = if plen - chunk_start < 4800u64 { plen - chunk_start } else { 4800u64 }
+        if plen < 4800u64 || chunk_len >= 2400u64 {
+            if chunk_index * 2400u64 >= support_end || (chunk_index + 1u64) * 2400u64 <= support_start {
+                levels.push(0.0f64)
+            } else {
+                let sum: f64 = 0.0f64
+                let j: u64 = 0u64
+                while j < chunk_len {
+                    let x = pcm[chunk_start + j].to_f64()
+                    sum += x * x
+                    j += 1u64
+                }
+                levels.push(sum / chunk_len.to_f64())
+            }
+        }
+        chunk_index += 1u64
+        chunk_start += chunk_len
+    }
+    levels.sort_by { a, b => dg_cmp_f64_asc(a, b) }
+    let floor: Option<f64> = dg_percentile(levels.view_of(), 10u64)
+    let high: Option<f64> = dg_percentile(levels.view_of(), 90u64)
+    let snr: Option<f64> = match high {
+        .Some(h) => match floor {
+            .Some(l) => .Some(h - l),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let power = dg_welch(pcm, means.view_of(), support_start, support_end)?
+    let bands = Vec.filled(6u64, 0.0f64)
+    let k: u64 = 0u64
+    while k <= FFT / 2u64 {
+        let hz: f64 = k.to_f64() * HZ
+        let band: u64 = if hz >= 8000.0f64 {
+            5u64
+        } else if hz >= 3000.0f64 {
+            4u64
+        } else if hz >= 300.0f64 {
+            3u64
+        } else if hz >= 160.0f64 {
+            2u64
+        } else if hz >= 40.0f64 {
+            1u64
+        } else {
+            0u64
+        }
+        bands[band] = bands[band] + power[k]
+        k += 1u64
+    }
+    let support_len: u64 = if frames < WINDOW { frames } else { WINDOW }
+    let hum = dg_peaks(power.view_of(), support_len)
+    let warnings = Vec.new<str>()
+    if clipped_samples > 0u64 {
+        warnings.push("hard_clipping")
+    }
+    if std.f64.abs(dc) > 0.01f64 {
+        warnings.push("dc_offset")
+    }
+    if bands[1] > bands[3] && bands[1] > 1e-6f64 {
+        warnings.push("low_end_boom_over_speech")
+    }
+    if !hum.is_empty() {
+        warnings.push("tonal_hum_spike")
+    }
+    if floor is .Some(v) {
+        if v > -40.0f64 {
+            warnings.push("high_noise_floor")
+        }
+    }
+    Report {
+        clipped_samples: clipped_samples,
+        clipped_runs: clipped_runs,
+        dc_offset: dc,
+        noise_floor_p10_dbfs: floor,
+        estimated_snr_db: snr,
+        bands_dbfs: Bands {
+            sub_lt_40hz: dg_db(bands[0]),
+            low_40_160hz: dg_db(bands[1]),
+            low_mid_160_300hz: dg_db(bands[2]),
+            speech_300_3000hz: dg_db(bands[3]),
+            presence_3_8khz: dg_db(bands[4]),
+            air_gt_8khz: dg_db(bands[5]),
+        },
+        hum_peaks: hum,
+        warnings: warnings,
+    }
+}
+
+pub fn inspect(pcm: [f32], channels: u32) -> Report fails { ba_edit.Error } {
+    inspect_supported(pcm, channels, 0u64, pcm.len() / 2u64)?
+}
+
+pub fn inspect_supported_json(
+    pcm: [f32],
+    channels: u32,
+    support_start: u64,
+    support_end: u64,
+) -> std.json.Value fails { ba_edit.Error } {
+    let r = inspect_supported(pcm, channels, support_start, support_end)?
+    r.to_json()
+}

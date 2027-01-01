@@ -1,0 +1,508 @@
+namespace ba_edit.codec
+
+// Standalone MP4s are packet remuxes. No frame duration is derived from a
+// rounded segment duration. Video advances by q on a p-Hz clock; movie and
+// AAC edit list count samples on one 48 kHz clock. Mirrors
+// crates/ba-edit/src/codec/movie.rs on the pull-based codec_sys session.
+
+priv fn cmv_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cmv_write_audio_units(
+    mux: Muxer,
+    audio: Packets,
+    rate_num: u32,
+    samples: i64,
+    until_scaled: ba_edit.I128,
+    a_pts_in: i64,
+    music_idx_in: u64,
+) -> (i64, u64) needs { EditMedia } fails { ba_edit.Error } {
+    let a_pts: i64 = a_pts_in
+    let music_idx: u64 = music_idx_in
+    let rn: i64 = rate_num.to_i64()
+    while a_pts < samples
+        && ba_edit.I128.cmp(ba_edit.I128.mul_i64(a_pts, rn), until_scaled) != std.Ordering.Greater {
+        let rem: i64 = samples - a_pts
+        let dur: i64 = if rem < 1024i64 { rem } else { 1024i64 }
+        if music_idx >= audio.units.len() {
+            fail ba_edit.err("missing audio unit")
+        }
+        let unit = audio.units[music_idx]
+        mux.write_packet(1i32, a_pts, a_pts, dur, true, unit.view_of())?
+        music_idx += 1u64
+        a_pts += dur
+    }
+    (a_pts, music_idx)
+}
+
+/// Mux one closed-GOP picture playlist and its AAC print into a faststart MP4.
+pub fn mux(
+    path: str,
+    v: Video,
+    segments: [Packets],
+    audio: Packets,
+    samples: i64,
+) -> () needs { EditMedia } fails { ba_edit.Error } {
+    let _identity = ensure_loaded()?
+    if !ba_edit.path_is_abs(path) {
+        fail ba_edit.err("movie path must be absolute")
+    }
+    if segments.len() == 0u64 {
+        fail ba_edit.err("empty picture playlist")
+    }
+    let first = segments[0]
+    let frames: i64 = 0i64
+    let si: u64 = 0u64
+    while si < segments.len() {
+        let seg = segments[si]
+        let header_ok: bool = cmv_bytes_eq(seg.header.view_of(), first.header.view_of())
+        let count: u64 = seg.units.len()
+        let seg_ok = header_ok && count >= 1u64 && count <= 48u64
+        if !seg_ok {
+            fail ba_edit.err("incompatible video headers or open GOP")
+        }
+        if !media_is_idr(seg.units[0].view_of(), v.hdr) {
+            fail ba_edit.err("incompatible video headers or open GOP")
+        }
+        frames = ba_edit.checked_add_i64(frames, count.to_i64())?
+        si += 1u64
+    }
+    let expect_samples: i64 = ba_edit.time.Rate.sample(v.rate, frames)?
+    let expected_units: u64 = 0u64
+    let audio_ok: bool = samples > 0i64 && audio.priming > 0i32
+    if audio_ok {
+        let base: i64 = ba_edit.checked_add_i64(samples, audio.priming.to_i64()) catch {
+            _ => fail ba_edit.err("incompatible audio print")
+        }
+        let top: i64 = ba_edit.checked_add_i64(base, 1023i64) catch {
+            _ => fail ba_edit.err("incompatible audio print")
+        }
+        expected_units = (top / 1024i64).to_u64()
+    }
+    if expect_samples != samples || !audio_ok || audio.units.len() != expected_units {
+        fail ba_edit.err("incompatible audio print")
+    }
+    let kind: u32 = if v.hdr { MEDIA_KIND_H265 } else { MEDIA_KIND_H264 }
+    let muxer = cmv_open_mp4(path, v.rate.num)?
+    defer Muxer.close(mut muxer)
+    muxer.add_video(kind, v.size[0], v.size[1], v.rate.num, v.rate.den, first.priming, first.header.view_of())?
+    muxer.add_audio(audio.priming, audio.header.view_of())?
+    muxer.write_header()?
+    let a_pts: i64 = -audio.priming.to_i64()
+    let music_idx: u64 = 0u64
+    let video_pts: i64 = 0i64
+    let si2: u64 = 0u64
+    while si2 < segments.len() {
+        let seg = segments[si2]
+        let ui: u64 = 0u64
+        while ui < seg.units.len() {
+            let until = ba_edit.I128.mul_i64(video_pts, 48000i64)
+            let w = cmv_write_audio_units(muxer, audio, v.rate.num, samples, until, a_pts, music_idx)?
+            a_pts = w.0
+            music_idx = w.1
+            let unit = seg.units[ui]
+            muxer.write_packet(0i32, video_pts, video_pts, v.rate.den.to_i64(), ui == 0u64, unit.view_of())?
+            video_pts += v.rate.den.to_i64()
+            ui += 1u64
+        }
+        si2 += 1u64
+    }
+    let _ = cmv_write_audio_units(muxer, audio, v.rate.num, samples, ba_edit.I128.from_i64(std.i64.MAX), a_pts, music_idx)?
+    muxer.write_trailer()?
+}
+
+priv fn cmv_open_mp4(path: str, rate_num: u32) -> Muxer needs { EditMedia } fails { ba_edit.Error } {
+    Muxer.open(path, MEDIA_CONTAINER_MP4, rate_num)?
+}
+
+/// SDR 4:2:0 take-the-codes conversion, matching movie.rs sdr_rgb.
+priv fn cmv_sdr_rgb(
+    size: [u32; 2],
+    y: [u8],
+    u: [u8],
+    v: [u8],
+    full: bool,
+    bt709: bool,
+) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    let kr: f32 = if bt709 { 0.2126f32 } else { 0.299f32 }
+    let kb: f32 = if bt709 { 0.0722f32 } else { 0.114f32 }
+    let black: f32 = if full { 0.0f32 } else { 16.0f32 }
+    let luma: f32 = if full { 1.0f32 } else { 255.0f32 / 219.0f32 }
+    let chroma: f32 = if full { 1.0f32 } else { 255.0f32 / 224.0f32 }
+    let w64: u64 = size[0].to_u64()
+    let h64: u64 = size[1].to_u64()
+    let pixels = ba_edit.checked_mul_u64(w64, h64)?
+    let out_len = ba_edit.checked_mul_u64(pixels, 3u64)?
+    let out = Vec.with_capacity<u8>(out_len)
+    let cw: u64 = w64 / 2u64
+    let row: u64 = 0u64
+    while row < h64 {
+        let x: u64 = 0u64
+        while x < w64 {
+            let yy: f32 = (y[row * w64 + x].to_f32() - black) * luma
+            let c: u64 = (row / 2u64) * cw + x / 2u64
+            let r: f32 = yy + 2.0f32 * (1.0f32 - kr) * (v[c].to_f32() - 128.0f32) * chroma
+            let b: f32 = yy + 2.0f32 * (1.0f32 - kb) * (u[c].to_f32() - 128.0f32) * chroma
+            let g: f32 = (yy - kr * r - kb * b) / (1.0f32 - kr - kb)
+            out.push(std.f32.round(r).to_u8())
+            out.push(std.f32.round(g).to_u8())
+            out.push(std.f32.round(b).to_u8())
+            x += 1u64
+        }
+        row += 1u64
+    }
+    ba_imaging.RgbImage { width: size[0], height: size[1], data: out }
+}
+
+priv fn cmv_y_black(y: [u8], hdr: bool) -> bool {
+    if hdr {
+        let i: u64 = 0u64
+        while i + 1u64 < y.len() {
+            let lo: u16 = y[i].to_u16()
+            let hi: u16 = y[i + 1u64].to_u16()
+            let v: u16 = lo | (hi << 8u16)
+            if v > 68u16 {
+                return false
+            }
+            i += 2u64
+        }
+        return true
+    }
+    let i: u64 = 0u64
+    while i < y.len() {
+        if y[i] > 17u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cmv_decode_frames(
+    path: str,
+    v: Video,
+    frames: u32,
+    samples: u64,
+    want: (u32) -> bool,
+    read: (u32, [u8], [u8], [u8]) -> Result<(), ba_edit.Error>,
+) -> Vec<f32> needs { ba_edit.EditOs, EditMedia } fails { ba_edit.Error } {
+    let _identity = ensure_loaded()?
+    let s = MediaSession.open(path, MEDIA_MODE_STRICT)?
+    defer MediaSession.close(mut s)
+    if s.stream_count() != 2u64 {
+        fail ba_edit.err("expected one video, one audio stream")
+    }
+    let sv = s.stream(0u64)?
+    let expected_id: i64 = if v.hdr { MEDIA_CODEC_ID_HEVC.to_i64() } else { MEDIA_CODEC_ID_H264.to_i64() }
+    if sv.kind != MEDIA_STREAM_KIND_VIDEO || sv.codec_id != expected_id {
+        fail ba_edit.err("unexpected codec")
+    }
+    let expected_pix: i32 = media_pix_fmt(if v.hdr { "yuv420p10le" } else { "yuv420p" })
+    let want_tags: [i64; 3] = if v.hdr { [9i64, 16i64, 9i64] } else { [1i64, 13i64, 1i64] }
+    let signal_ok: bool = (sv.primaries == want_tags[0] && sv.transfer == want_tags[1] && sv.space == want_tags[2])
+        || (!v.hdr && sv.primaries == 1i64 && sv.transfer == 1i64 && sv.space == 1i64)
+    if !(sv.w == v.size[0].to_i64()
+        && sv.h == v.size[1].to_i64()
+        && sv.format == expected_pix.to_i64()
+        && signal_ok
+        && sv.range == 1i64
+        && sv.clock_num == 1i64
+        && sv.clock_den == v.rate.num.to_i64()) {
+        fail ba_edit.err("wrong video signal, dimensions or clock")
+    }
+    let sa = s.stream(1u64)?
+    if sa.kind != MEDIA_STREAM_KIND_AUDIO || sa.codec_id != MEDIA_CODEC_ID_AAC.to_i64() {
+        fail ba_edit.err("unexpected codec")
+    }
+    if sa.sample_rate != 48000i64 || sa.channels != 2i64
+        || sa.clock_num != 1i64 || sa.clock_den != 48000i64 {
+        fail ba_edit.err("wrong audio format")
+    }
+    let pixels = v.size[0].to_u64() * v.size[1].to_u64()
+    let threads_i: i32 = std.num.min(ba_edit.parallel.workers(pixels), 10u64).to_i32()
+    s.add_decoder(sv.index, threads_i)?
+    s.add_decoder(sa.index, 1i32)?
+    let w64: u64 = v.size[0].to_u64()
+    let h64: u64 = v.size[1].to_u64()
+    let ten: u64 = if v.hdr { 2u64 } else { 1u64 }
+    let y_len = ba_edit.checked_mul_u64(ba_edit.checked_mul_u64(w64, h64)?, ten)?
+    let c_len = ba_edit.checked_mul_u64(ba_edit.checked_mul_u64(w64 / 2u64, h64 / 2u64)?, ten)?
+    let yc = ba_edit.checked_add_u64(y_len, c_len)?
+    let total = ba_edit.checked_add_u64(yc, c_len)?
+    let index: u32 = 0u32
+    let out_audio = Vec.new<f32>()
+    while true {
+        let ev_opt = s.next()?
+        let ev = match ev_opt {
+            .Some(x) => x,
+            .None => break,
+        }
+        match ev {
+            .Video(f) => {
+                let exp_pts = index.to_u64() * v.rate.den.to_u64()
+                if index >= frames
+                    || f.pts < 0i64
+                    || f.pts.to_u64() != exp_pts
+                    || f.w.to_u32() != v.size[0]
+                    || f.h.to_u32() != v.size[1]
+                    || f.format != expected_pix {
+                    fail ba_edit.err("invalid video frame ${index} or PTS ${f.pts}")
+                }
+                if f.plane0_len != y_len || f.plane1_len != c_len || f.plane2_len != c_len
+                    || f.plane0_off != 0u64 || f.plane1_off != y_len || f.plane2_off != yc
+                    || f.planes.len() != total {
+                    fail ba_edit.err("unexpected decoder plane")
+                }
+                if want(index) {
+                    let buf = f.planes.view_of()
+                    let y = buf[0u64 .. y_len]
+                    let cb = buf[y_len .. yc]
+                    let cr = buf[yc .. total]
+                    read(index, y, cb, cr)?
+                }
+                index += 1u32
+            },
+            .Audio(a) => {
+                let have: u64 = out_audio.len() / 2u64
+                if a.format != 8i32
+                    || a.sample_rate != 48000i32
+                    || a.channels != 2i32
+                    || a.samples < 1i32
+                    || a.samples > 1024i32
+                    || a.pts != have.to_i64()
+                    || have >= samples {
+                    fail ba_edit.err("invalid AAC frame or PTS ${a.pts}")
+                }
+                if a.pcm.len() != a.samples.to_u64() * a.channels.to_u64() {
+                    fail ba_edit.err("invalid AAC frame or PTS ${a.pts}")
+                }
+                let pi: u64 = 0u64
+                while pi < a.pcm.len() {
+                    out_audio.push(a.pcm[pi])
+                    pi += 1u64
+                }
+            },
+        }
+    }
+    let audio_frames: u64 = out_audio.len() / 2u64
+    let ok_count: bool = index == frames && audio_frames >= samples && (audio_frames - samples) < 1024u64
+    if !ok_count {
+        fail ba_edit.err("truncated or extra media: ${index}/${frames} frames, ${audio_frames}/${samples} samples")
+    }
+    let keep = ba_edit.checked_mul_u64(samples, 2u64)?
+    out_audio.truncate(keep)
+    out_audio
+}
+
+/// Full presentation check, including delayed decoder output. `read` gets
+/// packed YUV planes only for the lifetime of one video frame. Audio decoder
+/// padding is allowed only beyond the independently verified AAC edit.
+pub fn decode(
+    path: str,
+    v: Video,
+    frames: u32,
+    samples: u64,
+    read: (u32, ba_edit.color.Planes) -> Result<(), ba_edit.Error>,
+) -> Vec<f32> needs { ba_edit.EditOs, EditMedia } fails { ba_edit.Error } {
+    cmv_decode_frames(path, v, frames, samples, { _ => true }, { index, y, cb, cr => {
+        let py = y.to_vec()
+        let pcb = cb.to_vec()
+        let pcr = cr.to_vec()
+        let planes = ba_edit.color.Planes.from_vecs(move py, move pcb, move pcr)
+        read(index, planes)
+    } })?
+}
+
+pub fn decode_black(
+    path: str,
+    v: Video,
+    frames: u32,
+    samples: u64,
+    read: (u32, bool) -> (),
+) -> Vec<f32> needs { ba_edit.EditOs, EditMedia } fails { ba_edit.Error } {
+    cmv_decode_frames(path, v, frames, samples, { _ => true }, { index, y, _cb, _cr => {
+        read(index, cmv_y_black(y, v.hdr))
+        .Ok(())
+    } })?
+}
+
+pub fn decode_selected(
+    path: str,
+    v: Video,
+    frames: u32,
+    samples: u64,
+    want: (u32) -> bool,
+    read: (u32, ba_edit.color.Planes) -> Result<(), ba_edit.Error>,
+) -> Vec<f32> needs { ba_edit.EditOs, EditMedia } fails { ba_edit.Error } {
+    cmv_decode_frames(path, v, frames, samples, want, { index, y, cb, cr => {
+        let py = y.to_vec()
+        let pcb = cb.to_vec()
+        let pcr = cr.to_vec()
+        let planes = ba_edit.color.Planes.from_vecs(move py, move pcb, move pcr)
+        read(index, planes)
+    } })?
+}
+
+priv fn cmv_movie_frames(
+    path: str,
+    packed: bool,
+    read: (ba_imaging.RgbImage) -> Result<(), ba_edit.Error>,
+) -> u32 needs { ba_edit.EditOs, EditMedia } fails { ba_edit.Error } {
+    let s = MediaSession.open(path, MEDIA_MODE_MOVIE)?
+    defer MediaSession.close(mut s)
+    s.set_pack(packed)?
+    let stream_count = s.stream_count()
+    let found: bool = false
+    let track: i64 = 0i64
+    let declared: i64 = 0i64
+    let vw: i64 = 0i64
+    let vh: i64 = 0i64
+    let vid: i64 = 0i64
+    let i: u64 = 0u64
+    while i < stream_count {
+        let st = s.stream(i)?
+        if st.kind == MEDIA_STREAM_KIND_VIDEO && (st.disposition & 0x400i64) == 0i64 {
+            if found {
+                fail ba_edit.err("ambiguous movie: multiple video tracks")
+            }
+            if st.index != i.to_i64() || st.clock_num <= 0i64 || st.clock_den <= 0i64 {
+                fail ba_edit.err("invalid video track")
+            }
+            found = true
+            track = st.index
+            declared = st.frames
+            vw = st.w
+            vh = st.h
+            vid = st.codec_id
+        }
+        i += 1u64
+    }
+    if !found {
+        fail ba_edit.err("movie has no video track")
+    }
+    if !(vid == MEDIA_CODEC_ID_H264.to_i64() || vid == MEDIA_CODEC_ID_HEVC.to_i64()) {
+        fail ba_edit.err("expected H.264 or HEVC video")
+    }
+    if !(vw >= 2i64 && vh >= 2i64 && vw % 2i64 == 0i64 && vh % 2i64 == 0i64) {
+        fail ba_edit.err("unsupported video raster ${vw}x${vh}")
+    }
+    let size: [u32; 2] = [vw.to_u32(), vh.to_u32()]
+    let pixels = vw.to_u64() * vh.to_u64()
+    let threads_i: i32 = std.num.min(ba_edit.parallel.workers(pixels), 10u64).to_i32()
+    s.add_decoder(track, threads_i)?
+    let yuv_fmt: i32 = media_pix_fmt("yuv420p")
+    let jpeg_fmt: i32 = media_pix_fmt("yuvj420p")
+    let pq_fmt: i32 = media_pix_fmt("yuv420p10le")
+    let count: u32 = 0u32
+    let last_pts: Option<i64> = .None
+    while true {
+        let ev_opt = s.next()?
+        let ev = match ev_opt {
+            .Some(x) => x,
+            .None => break,
+        }
+        match ev {
+            .Video(f) => {
+                if f.w.to_i64() != vw || f.h.to_i64() != vh {
+                    fail ba_edit.err("video raster changed at frame ${count}")
+                }
+                if f.pts == std.i64.MIN {
+                    fail ba_edit.err("invalid presentation timestamp at frame ${count}")
+                }
+                if last_pts is .Some(prev) {
+                    if f.pts < prev {
+                        fail ba_edit.err("invalid presentation timestamp at frame ${count}")
+                    }
+                }
+                last_pts = .Some(f.pts)
+                let hdr: bool = f.format == pq_fmt
+                let fmt_ok: bool = if f.format < 0i32 {
+                    false
+                } else if hdr {
+                    f.range == 1i32 && f.primaries == 9i32 && f.transfer == 16i32 && f.space == 9i32
+                } else {
+                    (f.format == yuv_fmt || f.format == jpeg_fmt)
+                        && f.range >= 0i32 && f.range <= 2i32
+                        && (f.space == 1i32 || f.space == 2i32 || f.space == 5i32 || f.space ==6i32)
+                        && (f.transfer == 1i32 || f.transfer == 2i32
+                            || (f.transfer >= 4i32 && f.transfer <= 7i32)
+                            || f.transfer == 13i32)
+                }
+                if !fmt_ok {
+                    fail ba_edit.err("expected SDR 4:2:0 or 10-bit BT.2020 PQ video at frame ${count}")
+                }
+                let w64: u64 = size[0].to_u64()
+                let h64: u64 = size[1].to_u64()
+                let ten: u64 = if hdr { 2u64 } else { 1u64 }
+                let y_len = ba_edit.checked_mul_u64(ba_edit.checked_mul_u64(w64, h64)?, ten)?
+                let c_len = ba_edit.checked_mul_u64(ba_edit.checked_mul_u64(w64 / 2u64, h64 / 2u64)?, ten)?
+                let yc = ba_edit.checked_add_u64(y_len, c_len)?
+                let total = ba_edit.checked_add_u64(yc, c_len)?
+                if f.plane0_len != y_len || f.plane1_len != c_len || f.plane2_len != c_len {
+                    fail ba_edit.err("unexpected decoder plane")
+                }
+                if packed {
+                    if f.plane0_off != 0u64 || f.plane1_off != y_len || f.plane2_off != yc
+                        || f.planes.len() != total {
+                        fail ba_edit.err("unexpected decoder plane")
+                    }
+                }
+                if count == std.u32.MAX {
+                    fail ba_edit.err("too many video frames")
+                }
+                count += 1u32
+                if packed {
+                    let buf = f.planes.view_of()
+                    let y = buf[0u64 .. y_len]
+                    let cb = buf[y_len .. yc]
+                    let cr = buf[yc .. total]
+                    let rgb: ba_imaging.RgbImage = if hdr {
+                        ba_edit.color.to_rgb_slices(size, y, cb, cr, true)?
+                    } else {
+                        let full: bool = f.range == 2i32 || f.format == jpeg_fmt
+                        let bt709: bool = f.space == 1i32
+                        cmv_sdr_rgb(size, y, cb, cr, full, bt709)?
+                    }
+                    read(rgb)?
+                }
+            },
+            .Audio(_) => {
+                fail ba_edit.err("unexpected audio frame")
+            },
+        }
+    }
+    if count == 0u32 {
+        fail ba_edit.err("movie has no decoded video frames")
+    }
+    if declared > 0i64 && count.to_i64() < declared {
+        fail ba_edit.err("truncated movie: ${count}/${declared} video packets")
+    }
+    count
+}
+
+/// Count presented pictures, not track samples or a duration times nominal rate.
+/// Probe drains the same decoder as import, without packing or converting pixels.
+pub fn probe_movie(path: str) -> u32 needs { ba_edit.EditOs, EditMedia } fails { ba_edit.Error } {
+    cmv_movie_frames(path, false, { _img => .Ok(()) })?
+}
+
+/// Stream a single video track at its decoded resolution. Audio, timecode
+/// and cover art are not pictures. Unlike master QA this permits reordered
+/// packets, arbitrary track clocks and movies without an audio track.
+pub fn import_movie(
+    path: str,
+    read: (ba_imaging.RgbImage) -> Result<(), ba_edit.Error>,
+) -> () needs { ba_edit.EditOs, EditMedia } fails { ba_edit.Error } {
+    let _n = cmv_movie_frames(path, true, read)?
+}

@@ -1,0 +1,604 @@
+namespace ba_imaging.align
+
+// Interpret the comparison, without another solve or any image-sized scratch space.
+// All colour errors are in display RGB8. Corrections point from render to fitted reference.
+
+@derive(Copy, Eq, Show)
+pub enum Geometry {
+    Flat
+    Ambiguous
+    Aligned
+    Offset
+}
+
+@derive(Copy, Eq, Show)
+pub enum Residual {
+    Same
+    Small
+    Fine
+    Mixed
+    Coherent
+    Ambiguous
+}
+
+pub fn Geometry.to_json(g: Geometry) -> str {
+    match g {
+        .Flat => "\"flat\""
+        .Ambiguous => "\"ambiguous\""
+        .Aligned => "\"aligned\""
+        .Offset => "\"offset\""
+    }
+}
+
+pub fn Residual.to_json(r: Residual) -> str {
+    match r {
+        .Same => "\"same\""
+        .Small => "\"small\""
+        .Fine => "\"fine\""
+        .Mixed => "\"mixed\""
+        .Coherent => "\"coherent\""
+        .Ambiguous => "\"ambiguous\""
+    }
+}
+
+@derive(Copy)
+pub struct Hotspot {
+    /// [x, y, width, height] in render pixels.
+    pub crop_px: [u32; 4]
+    pub mae8: f64
+    pub to_ref_rgb8: [i16; 3]
+}
+
+pub struct Guide {
+    pub geometry: Geometry
+    pub inliers: u64
+    pub edge_overlap: Option<f64>
+    pub mae8: f64
+    pub residual: Residual
+    pub hotspot: Option<Hotspot>
+    pub ev_approx: Option<f64>
+    pub cast_rgb8: Option<[i16; 3]>
+    pub contrast_x: Option<f64>
+}
+
+priv struct alg_Cell {
+    crop: [u32; 4]
+    pixels: f64
+    rgb_sum: [[f64; 3]; 2]
+    luma: [f64; 2]
+    spread: [f64; 2]
+    textured: bool
+    strong_pixels: u32
+    absolute: f64
+    coarse: f64
+}
+
+priv fn alg_f64_key(v: f64) -> u64 {
+    let bits = std.f64.to_bits(v)
+    if (bits >> 63u64) != 0u64 {
+        bits ^ std.u64.MAX
+    } else {
+        bits ^ 0x8000000000000000u64
+    }
+}
+
+priv fn alg_f64_cmp(a: f64, b: f64) -> std.Ordering {
+    let ka = alg_f64_key(a)
+    let kb = alg_f64_key(b)
+    if ka < kb {
+        std.Ordering.Less
+    } else if ka > kb {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn alg_min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+priv fn alg_div_ceil_u32(a: u32, b: u32) -> u32 {
+    if b == 0u32 {
+        return a
+    }
+    let q = a / b
+    if (a % b) != 0u32 { q + 1u32 } else { q }
+}
+
+priv fn alg_div_ceil_u64(a: u64, b: u64) -> u64 {
+    if b == 0u64 {
+        return a
+    }
+    let q = a / b
+    if (a % b) != 0u64 { q + 1u64 } else { q }
+}
+
+priv fn alg_min_f64(a: f64, b: f64) -> f64 {
+    std.f64.min(a, b)
+}
+
+priv fn alg_max_f64(a: f64, b: f64) -> f64 {
+    std.f64.max(a, b)
+}
+
+priv fn alg_geometry(
+    matches: [BlockMatch],
+    cells: [alg_Cell],
+    t: Similarity,
+    w: u32,
+    h: u32,
+    overlap: Option<f64>
+) -> (Geometry, u64) {
+    if overlap.is_none() {
+        return (Geometry.Flat, 0u64)
+    }
+    let width = w.to_f64()
+    let height = h.to_f64()
+    let tolerance = alg_max_f64(0.005 * std.f64.hypot(width, height), 1.5)
+    let strong: u64 = 0u64
+    let inliers: u64 = 0u64
+    let lo: [f64; 2] = [width, height]
+    let hi: [f64; 2] = [0.0, 0.0]
+    let n = if matches.len() < cells.len() { matches.len() } else { cells.len() }
+    let idx: u64 = 0u64
+    while idx < n {
+        let m = matches[idx]
+        let cell = cells[idx]
+        let skip = false
+        if m.response < 0.55 || !cell.textured {
+            skip = true
+        }
+        if !skip {
+            strong += 1u64
+            let p = t.apply(m.center, w, h)
+            let dx = p[0] - m.center[0] - m.shift[0]
+            let dy = p[1] - m.center[1] - m.shift[1]
+            if p[0] >= 0.0 && p[0] < width && p[1] >= 0.0 && p[1] < height && std.f64.hypot(dx, dy) <= tolerance {
+                inliers += 1u64
+                let k: u64 = 0u64
+                while k < 2u64 {
+                    if m.center[k] < lo[k] { lo[k] = m.center[k] }
+                    if m.center[k] > hi[k] { hi[k] = m.center[k] }
+                    k += 1u64
+                }
+            }
+        }
+        idx += 1u64
+    }
+    let need = if alg_div_ceil_u64(matches.len(), 4u64) > 4u64 {
+        alg_div_ceil_u64(matches.len(), 4u64)
+    } else {
+        4u64
+    }
+    let ambiguous = false
+    if alg_min_u32(w, h) < 16u32 { ambiguous = true }
+    if cells.len() != matches.len() { ambiguous = true }
+    if inliers < need { ambiguous = true }
+    if 2u64 * inliers <= strong { ambiguous = true }
+    if hi[0] - lo[0] < width * 0.2 { ambiguous = true }
+    if hi[1] - lo[1] < height * 0.2 { ambiguous = true }
+    if ambiguous {
+        return (Geometry.Ambiguous, inliers)
+    }
+    let corners: [[f64; 2]; 4] = [
+        [0.0, 0.0],
+        [width, 0.0],
+        [0.0, height],
+        [width, height]
+    ]
+    let moved: bool = false
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let p = corners[ci]
+        let q = t.apply(p, w, h)
+        if std.f64.hypot(q[0] - p[0], q[1] - p[1]) >= 0.75 {
+            moved = true
+        }
+        ci += 1u64
+    }
+    if moved {
+        (Geometry.Offset, inliers)
+    } else {
+        (Geometry.Aligned, inliers)
+    }
+}
+
+priv fn alg_luma3(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+priv fn alg_pixel_luma(img: ba_imaging.RgbImage, x: u32, y: u32) -> f64 {
+    let p = img.get_pixel(x, y)
+    alg_luma3(p[0].to_f64(), p[1].to_f64(), p[2].to_f64())
+}
+
+/// Median absolute diagonal Haar coefficient in display levels.
+priv fn alg_detail8(img: ba_imaging.RgbImage) -> f64 {
+    let histogram: [u32; 2041] = [0u32; 2041]
+    let w = img.width
+    let h = img.height
+    let mut_y = 1u32
+    while mut_y < h {
+        let mut_x = 1u32
+        while mut_x < w {
+            let d = (alg_pixel_luma(img, mut_x, mut_y)
+                + alg_pixel_luma(img, mut_x - 1u32, mut_y - 1u32)
+                - alg_pixel_luma(img, mut_x - 1u32, mut_y)
+                - alg_pixel_luma(img, mut_x, mut_y - 1u32)) * 0.5
+            let bin = std.f64.round(8.0 * std.f64.abs(d)).to_u64()
+            histogram[bin] += 1u32
+            mut_x += 2u32
+        }
+        mut_y += 2u32
+    }
+    let hw = (w / 2u32).to_u64()
+    let hh = (h / 2u32).to_u64()
+    let area = hw * hh
+    let n = if area % 2u64 == 0u64 { area / 2u64 } else { area / 2u64 + 1u64 }
+    let i: u64 = 0u64
+    while i < 2041u64 {
+        let count = histogram[i].to_u64()
+        if count >= n {
+            return i.to_f64() / 8.0
+        }
+        n -= count
+        i += 1u64
+    }
+    0.0
+}
+
+// Compare the RGB residual with its box average.
+priv fn alg_cell(
+    render: ba_imaging.RgbImage,
+    reference: ba_imaging.RgbImage,
+    rect: [u32; 4],
+    block: u32
+) -> alg_Cell {
+    let x = rect[0]
+    let y = rect[1]
+    let right = rect[2]
+    let bottom = rect[3]
+    let c = alg_Cell {
+        crop: [x, y, right - x, bottom - y],
+        pixels: (right - x).to_f64() * (bottom - y).to_f64(),
+        rgb_sum: [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        luma: [0.0, 0.0],
+        spread: [0.0, 0.0],
+        textured: false,
+        strong_pixels: 0u32,
+        absolute: 0.0,
+        coarse: 0.0
+    }
+    let slope: [[f64; 2]; 2] = [[0.0, 0.0], [0.0, 0.0]]
+    let norm: [f64; 2] = [0.0, 0.0]
+    let by = y
+    while by < bottom {
+        let bx = x
+        while bx < right {
+            let end_x = if bx + block > right { right } else { bx + block }
+            let end_y = if by + block > bottom { bottom } else { by + block }
+            let n = ((end_x - bx) * (end_y - by)).to_f64()
+            let sums: [[u32; 3]; 2] = [[0u32, 0u32, 0u32], [0u32, 0u32, 0u32]]
+            let absolute: u32 = 0u32
+            let row = by
+            while row < end_y {
+                let col = bx
+                while col < end_x {
+                    let a = render.get_pixel(col, row)
+                    let b = reference.get_pixel(col, row)
+                    let k: u64 = 0u64
+                    while k < 3u64 {
+                        sums[0][k] += a[k].to_u32()
+                        sums[1][k] += b[k].to_u32()
+                        if a[k] >= b[k] {
+                            absolute += (a[k] - b[k]).to_u32()
+                        } else {
+                            absolute += (b[k] - a[k]).to_u32()
+                        }
+                        k += 1u64
+                    }
+                    col += 1u32
+                }
+                row += 1u32
+            }
+            c.absolute += absolute.to_f64()
+            let coarse: u32 = 0u32
+            let kc: u64 = 0u64
+            while kc < 3u64 {
+                if sums[0][kc] >= sums[1][kc] {
+                    coarse += sums[0][kc] - sums[1][kc]
+                } else {
+                    coarse += sums[1][kc] - sums[0][kc]
+                }
+                kc += 1u64
+            }
+            c.coarse += coarse.to_f64()
+            if coarse.to_f64() >= 3.0 * 32.0 * n {
+                c.strong_pixels += (end_x - bx) * (end_y - by)
+            }
+            let dx = (bx - x).to_f64() - (right - end_x).to_f64()
+            let dy = (by - y).to_f64() - (bottom - end_y).to_f64()
+            norm[0] += n * dx * dx
+            norm[1] += n * dy * dy
+            let i: u64 = 0u64
+            while i < 2u64 {
+                let rgb: [f64; 3] = [
+                    sums[i][0].to_f64(),
+                    sums[i][1].to_f64(),
+                    sums[i][2].to_f64()
+                ]
+                let kk: u64 = 0u64
+                while kk < 3u64 {
+                    c.rgb_sum[i][kk] += rgb[kk]
+                    kk += 1u64
+                }
+                let light = alg_luma3(rgb[0], rgb[1], rgb[2])
+                c.spread[i] += light * light / n
+                slope[i][0] += dx * light
+                slope[i][1] += dy * light
+                i += 1u64
+            }
+            bx += block
+        }
+        by += block
+    }
+    let i: u64 = 0u64
+    while i < 2u64 {
+        c.luma[i] = alg_luma3(c.rgb_sum[i][0], c.rgb_sum[i][1], c.rgb_sum[i][2]) / c.pixels
+        let v = c.spread[i] / c.pixels - c.luma[i] * c.luma[i]
+        c.spread[i] = std.f64.sqrt(alg_max_f64(v, 0.0))
+        i += 1u64
+    }
+    let textured: bool = true
+    let ti: u64 = 0u64
+    while ti < 2u64 {
+        let s = slope[ti]
+        let plane = s[0] * s[0] / alg_max_f64(norm[0], 1.0)
+            + s[1] * s[1] / alg_max_f64(norm[1], 1.0)
+        let spread = c.spread[ti]
+        if !(spread * spread - plane / c.pixels > 1.0) {
+            textured = false
+        }
+        ti += 1u64
+    }
+    c.textured = textured
+    c
+}
+
+priv fn alg_supported(
+    mut v: Vec<f64>,
+    total: u64,
+    neutral: f64,
+    margin: f64
+) -> Option<f64> {
+    let n = v.len()
+    if n == 0u64 || n * 2u64 < total {
+        return .None
+    }
+    v.sort_by { a, b => alg_f64_cmp(a, b) }
+    let lower = v[(n - 1u64) / 2u64]
+    let upper = v[n / 2u64]
+    if lower > neutral + margin || upper < neutral - margin {
+        .Some((lower + upper) / 2.0)
+    } else {
+        .None
+    }
+}
+
+priv fn alg_gain(c: alg_Cell) -> Option<f64> {
+    let a = c.luma[0]
+    let b = c.luma[1]
+    let lo = alg_min_f64(a, b)
+    let hi = alg_max_f64(a, b)
+    if lo >= 5.0 && hi <= 250.0 {
+        .Some(b / a)
+    } else {
+        .None
+    }
+}
+
+priv fn alg_contrast(cells: [alg_Cell]) -> Option<f64> {
+    let v = Vec.with_capacity<f64>(cells.len())
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let c = cells[i]
+        let a = c.spread[0]
+        let b = c.spread[1]
+        if alg_min_f64(a, b) >= 5.0 {
+            if alg_gain(c) is .Some(g) {
+                v.push(b / a / g)
+            }
+        }
+        i += 1u64
+    }
+    alg_supported(mut v, cells.len(), 1.0, 0.05)
+}
+
+/// Reuse the fitted pose. Only the block statistics need recomputing
+/// when contrast would otherwise measure interpolation blur.
+priv fn alg_native_contrast(
+    render: ba_imaging.RgbImage,
+    reference: ba_imaging.RgbImage,
+    grid: u32,
+    scale: f64
+) -> Option<f64> {
+    let w = render.width
+    let h = render.height
+    let bf = alg_max_f64(std.f64.round(4.0 / scale), 1.0)
+    let block = bf.to_u32()
+    let count = grid.to_u64() * grid.to_u64()
+    let cells = Vec.with_capacity<alg_Cell>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let cell = [((i % grid.to_u64()).to_u32()), ((i / grid.to_u64()).to_u32())]
+        let rect = al_cell_rect(cell, w, h, grid)
+        cells.push(alg_cell(render, reference, rect, block))
+        i += 1u64
+    }
+    alg_contrast(cells)
+}
+
+priv fn alg_photometry(cells: [alg_Cell], mut guide: Guide) {
+    let ev_vals = Vec.with_capacity<f64>(cells.len())
+    let i: u64 = 0u64
+    while i < cells.len() {
+        if alg_gain(cells[i]) is .Some(g) {
+            ev_vals.push(2.2 * std.f64.log2(g))
+        }
+        i += 1u64
+    }
+    guide.ev_approx = alg_supported(mut ev_vals, cells.len(), 0.0, 0.05)
+    let cast: [i16; 3] = [0i16, 0i16, 0i16]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let vals = Vec.with_capacity<f64>(cells.len())
+        let ci: u64 = 0u64
+        while ci < cells.len() {
+            let c = cells[ci]
+            if alg_gain(c) is .Some(g) {
+                let scaled = c.rgb_sum[0][k] * g
+                if scaled <= 255.0 * c.pixels {
+                    vals.push((c.rgb_sum[1][k] - scaled) / c.pixels)
+                }
+            }
+            ci += 1u64
+        }
+        let sup = alg_supported(mut vals, cells.len(), 0.0, 2.0)
+        let v = match sup {
+            .Some(x) => x
+            .None => 0.0
+        }
+        cast[k] = std.f64.round(v).to_i16()
+        k += 1u64
+    }
+    if cast[0] != 0i16 || cast[1] != 0i16 || cast[2] != 0i16 {
+        guide.cast_rgb8 = .Some(cast)
+    } else {
+        guide.cast_rgb8 = .None
+    }
+    if guide.residual == Residual.Fine {
+        return
+    }
+    guide.contrast_x = alg_contrast(cells)
+}
+
+priv fn alg_measure(
+    render: ba_imaging.RgbImage,
+    reference: ba_imaging.RgbImage,
+    grid: u32,
+    matches: [BlockMatch],
+    transform: Similarity,
+    edge_overlap: Option<f64>
+) -> (Guide, [[f64; 3]; 2]) {
+    let w = render.width
+    let h = render.height
+    let cells = Vec.with_capacity<alg_Cell>(matches.len())
+    let mi: u64 = 0u64
+    while mi < matches.len() {
+        let rect = al_cell_rect(matches[mi].cell, w, h, grid)
+        if rect[0] < rect[2] && rect[1] < rect[3] {
+            cells.push(alg_cell(render, reference, rect, 4u32))
+        }
+        mi += 1u64
+    }
+    let (geometry, inliers) = alg_geometry(matches, cells, transform, w, h, edge_overlap)
+    let pixels = alg_max_f64(w.to_f64() * h.to_f64(), 1.0)
+    let rgb_mean: [[f64; 3]; 2] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    let ai: u64 = 0u64
+    while ai < 2u64 {
+        let ak: u64 = 0u64
+        while ak < 3u64 {
+            let sum: f64 = 0.0
+            let ci: u64 = 0u64
+            while ci < cells.len() {
+                sum += cells[ci].rgb_sum[ai][ak]
+                ci += 1u64
+            }
+            rgb_mean[ai][ak] = sum / (255.0 * pixels)
+            ak += 1u64
+        }
+        ai += 1u64
+    }
+    let channels = 3.0 * pixels
+    let mae_sum: f64 = 0.0
+    let coarse_sum: f64 = 0.0
+    let ci: u64 = 0u64
+    while ci < cells.len() {
+        mae_sum += cells[ci].absolute
+        coarse_sum += cells[ci].coarse
+        ci += 1u64
+    }
+    let mae8 = mae_sum / channels
+    let coarse = coarse_sum / channels
+    let hotspot: Option<Hotspot> = .None
+    if cells.len() > 0u64 {
+        let best_idx: u64 = 0u64
+        let best_s = cells[0].coarse / (3.0 * cells[0].pixels)
+        let hi_idx: u64 = 1u64
+        while hi_idx < cells.len() {
+            let s = cells[hi_idx].coarse / (3.0 * cells[hi_idx].pixels)
+            if alg_f64_cmp(s, best_s) != std.Ordering.Less {
+                best_idx = hi_idx
+                best_s = s
+            }
+            hi_idx += 1u64
+        }
+        let c = cells[best_idx]
+        let s = best_s
+        if alg_min_u32(w, h) >= 16u32
+            && s > 2.0 * coarse
+            && (s > 3.0 || c.strong_pixels >= 64u32) {
+            let to_ref: [i16; 3] = [0i16, 0i16, 0i16]
+            let k: u64 = 0u64
+            while k < 3u64 {
+                to_ref[k] = std.f64.round((c.rgb_sum[1][k] - c.rgb_sum[0][k]) / c.pixels).to_i16()
+                k += 1u64
+            }
+            hotspot = .Some(Hotspot {
+                crop_px: c.crop,
+                mae8: c.absolute / (3.0 * c.pixels),
+                to_ref_rgb8: to_ref
+            })
+        }
+    }
+    let residual = if cells.len() == 0u64 {
+        Residual.Ambiguous
+    } else if mae8 == 0.0 {
+        Residual.Same
+    } else if mae8 < 1.0 && hotspot.is_none() {
+        Residual.Small
+    } else if alg_min_u32(w, h) < 16u32 {
+        Residual.Ambiguous
+    } else if coarse >= 0.7 * mae8 {
+        Residual.Coherent
+    } else if coarse <= 0.4 * mae8 && geometry != Geometry.Offset {
+        Residual.Fine
+    } else {
+        Residual.Mixed
+    }
+    let guide = Guide {
+        geometry: geometry,
+        inliers: inliers,
+        edge_overlap: edge_overlap,
+        mae8: mae8,
+        residual: residual,
+        hotspot: hotspot,
+        ev_approx: .None,
+        cast_rgb8: .None,
+        contrast_x: .None
+    }
+    let flat_spread: bool = true
+    let fi: u64 = 0u64
+    while fi < cells.len() {
+        let m = alg_max_f64(cells[fi].spread[0], cells[fi].spread[1])
+        if !(m < 1.0) {
+            flat_spread = false
+        }
+        fi += 1u64
+    }
+    if geometry == Geometry.Aligned || (geometry == Geometry.Flat && flat_spread) {
+        alg_photometry(cells, mut guide)
+    }
+    (guide, rgb_mean)
+}

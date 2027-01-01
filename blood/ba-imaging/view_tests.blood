@@ -1,0 +1,1716 @@
+// Ported from crates/ba-imaging/src/view/tests.rs, plus pure-Blood tests
+// for BAVIEW01 curves and the BAKU_ORACLE_DIR differential fixtures.
+
+namespace ba_imaging.view
+
+/// Scene-linear RGBA with associated alpha.
+priv const vt_PIXELS: [[f32; 4]; 16] = [
+    [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    [0.01f32, 0.01f32, 0.01f32, 1.0f32],
+    [0.18f32, 0.18f32, 0.18f32, 1.0f32],
+    [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+    [16.0f32, 16.0f32, 16.0f32, 1.0f32],
+    [1000.0f32, 1000.0f32, 1000.0f32, 1.0f32],
+    [0.18f32, 0.0f32, 0.0f32, 1.0f32],
+    [0.18f32, 0.09f32, 0.018f32, 1.0f32],
+    [0.0f32, 1.0f32, 0.0f32, 1.0f32],
+    [0.0f32, 0.0f32, 1.0f32, 1.0f32],
+    [0.9f32, 0.05f32, 0.6f32, 1.0f32],
+    [6.0f32, 3.0f32, 0.6f32, 1.0f32],
+    [-0.1f32, 0.2f32, 0.3f32, 1.0f32],
+    [0.4f32, 0.3f32, -0.2f32, 1.0f32],
+    [0.05f32, 0.4f32, 0.1f32, 0.5f32],
+    [0.3f32, 0.2f32, 0.1f32, 0.0f32],
+]
+
+priv struct vt_Case {
+    pub vt_view: str,
+    pub vt_look: str,
+    pub vt_exposure: f32,
+    pub vt_gamma: f32,
+    pub vt_expected: [[i32; 3]; 16],
+}
+
+priv const vt_EXPECTED: [vt_Case; 29] = [
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "None",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [4751i32, 4751i32, 4752i32],
+            [30233i32, 30232i32, 30235i32],
+            [50525i32, 50525i32, 50526i32],
+            [65440i32, 65440i32, 65440i32],
+            [65535i32, 65535i32, 65535i32],
+            [28036i32, 1007i32, 0i32],
+            [29882i32, 20353i32, 6023i32],
+            [28341i32, 50634i32, 20868i32],
+            [5183i32, 22125i32, 53836i32],
+            [51936i32, 28711i32, 45921i32],
+            [62926i32, 57481i32, 51555i32],
+            [0i32, 31905i32, 36206i32],
+            [41388i32, 36112i32, 0i32],
+            [32862i32, 48169i32, 34269i32],
+            [37529i32, 31097i32, 22746i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "None",
+        vt_exposure: 1.5f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [10388i32, 10388i32, 10389i32],
+            [43798i32, 43798i32, 43800i32],
+            [57982i32, 57981i32, 57982i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [45941i32, 5657i32, 3i32],
+            [45021i32, 33802i32, 17736i32],
+            [43233i32, 58335i32, 38768i32],
+            [28182i32, 36116i32, 61908i32],
+            [59660i32, 43445i32, 55010i32],
+            [65535i32, 62668i32, 58719i32],
+            [0i32, 44652i32, 49346i32],
+            [53061i32, 47487i32, 14914i32],
+            [46382i32, 56560i32, 47060i32],
+            [49488i32, 44397i32, 37999i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "None",
+        vt_exposure: -2.0f32,
+        vt_gamma: 0.8f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [313i32, 313i32, 313i32],
+            [9462i32, 9462i32, 9463i32],
+            [29783i32, 29783i32, 29786i32],
+            [58541i32, 58541i32, 58542i32],
+            [65535i32, 65535i32, 65535i32],
+            [8195i32, 54i32, 0i32],
+            [9117i32, 5180i32, 448i32],
+            [4720i32, 28070i32, 1i32],
+            [0i32, 6880i32, 28416i32],
+            [27514i32, 6183i32, 22164i32],
+            [53030i32, 42766i32, 30783i32],
+            [0i32, 10724i32, 12985i32],
+            [16517i32, 13388i32, 0i32],
+            [5997i32, 25135i32, 10299i32],
+            [13590i32, 9985i32, 5789i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "None",
+        vt_exposure: 0.0f32,
+        vt_gamma: 2.2f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [19881i32, 19881i32, 19883i32],
+            [46105i32, 46105i32, 46106i32],
+            [58227i32, 58227i32, 58228i32],
+            [65492i32, 65492i32, 65492i32],
+            [65535i32, 65535i32, 65535i32],
+            [44551i32, 9822i32, 0i32],
+            [45861i32, 38515i32, 22145i32],
+            [44771i32, 58284i32, 38955i32],
+            [20683i32, 40005i32, 59932i32],
+            [58961i32, 45036i32, 55752i32],
+            [64335i32, 61743i32, 58764i32],
+            [0i32, 47247i32, 50043i32],
+            [53180i32, 49983i32, 0i32],
+            [47886i32, 56977i32, 48807i32],
+            [50866i32, 46699i32, 40511i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "AgX - Punchy",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [89i32, 89i32, 89i32],
+            [657i32, 657i32, 657i32],
+            [22694i32, 22694i32, 22696i32],
+            [45372i32, 45372i32, 45374i32],
+            [64029i32, 64029i32, 64029i32],
+            [65535i32, 65535i32, 65535i32],
+            [19333i32, 0i32, 165i32],
+            [22139i32, 14190i32, 21i32],
+            [18059i32, 45004i32, 7565i32],
+            [1191i32, 17116i32, 46390i32],
+            [45840i32, 19472i32, 39469i32],
+            [60898i32, 54130i32, 46544i32],
+            [0i32, 24721i32, 28162i32],
+            [33643i32, 29019i32, 0i32],
+            [23134i32, 42289i32, 25607i32],
+            [29432i32, 23508i32, 15883i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "AgX - Greyscale",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [4751i32, 4751i32, 4752i32],
+            [30232i32, 30232i32, 30235i32],
+            [50525i32, 50525i32, 50526i32],
+            [65440i32, 65440i32, 65440i32],
+            [65535i32, 65535i32, 65535i32],
+            [13560i32, 13560i32, 13561i32],
+            [22101i32, 22101i32, 22103i32],
+            [45241i32, 45241i32, 45243i32],
+            [30662i32, 30662i32, 30664i32],
+            [39402i32, 39402i32, 39404i32],
+            [58828i32, 58828i32, 58829i32],
+            [27333i32, 27333i32, 27335i32],
+            [35754i32, 35754i32, 35756i32],
+            [44141i32, 44141i32, 44142i32],
+            [32157i32, 32156i32, 32159i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "AgX - Very High Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [626i32, 626i32, 626i32],
+            [30232i32, 30232i32, 30234i32],
+            [57626i32, 57626i32, 57627i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [20194i32, 0i32, 756i32],
+            [27034i32, 16408i32, 0i32],
+            [29464i32, 57743i32, 21961i32],
+            [16258i32, 25190i32, 57502i32],
+            [58884i32, 29534i32, 51344i32],
+            [65535i32, 64319i32, 59856i32],
+            [0i32, 31371i32, 37029i32],
+            [46269i32, 39591i32, 0i32],
+            [36524i32, 54870i32, 38467i32],
+            [40692i32, 31552i32, 19455i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "AgX - High Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [1248i32, 1248i32, 1248i32],
+            [30232i32, 30232i32, 30235i32],
+            [55775i32, 55775i32, 55776i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [22841i32, 0i32, 507i32],
+            [28164i32, 17402i32, 0i32],
+            [27244i32, 56083i32, 18745i32],
+            [14143i32, 24400i32, 57080i32],
+            [57371i32, 28791i32, 50151i32],
+            [65535i32, 62620i32, 57529i32],
+            [0i32, 31683i32, 37082i32],
+            [45098i32, 38726i32, 0i32],
+            [34894i32, 53185i32, 36756i32],
+            [39965i32, 31348i32, 20012i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "AgX - Medium High Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [2627i32, 2627i32, 2628i32],
+            [30232i32, 30232i32, 30235i32],
+            [53331i32, 53331i32, 53332i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [25806i32, 2i32, 15i32],
+            [29299i32, 18786i32, 275i32],
+            [26762i32, 53662i32, 18494i32],
+            [9413i32, 22987i32, 56237i32],
+            [55215i32, 28440i32, 48315i32],
+            [65210i32, 60227i32, 54549i32],
+            [0i32, 31945i32, 36906i32],
+            [43479i32, 37561i32, 0i32],
+            [33352i32, 50912i32, 35090i32],
+            [38923i32, 31170i32, 21019i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "AgX - Base Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [4751i32, 4751i32, 4752i32],
+            [30232i32, 30232i32, 30235i32],
+            [50525i32, 50525i32, 50526i32],
+            [65440i32, 65440i32, 65440i32],
+            [65535i32, 65535i32, 65535i32],
+            [28056i32, 971i32, 0i32],
+            [29882i32, 20352i32, 6023i32],
+            [28341i32, 50634i32, 20868i32],
+            [8596i32, 22931i32, 53513i32],
+            [51937i32, 28711i32, 45920i32],
+            [62925i32, 57481i32, 51555i32],
+            [0i32, 31904i32, 36206i32],
+            [41449i32, 36144i32, 0i32],
+            [32862i32, 48170i32, 34270i32],
+            [37529i32, 31097i32, 22746i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "AgX - Medium Low Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [16i32, 16i32, 16i32],
+            [6038i32, 6038i32, 6039i32],
+            [30232i32, 30232i32, 30235i32],
+            [48948i32, 48948i32, 48949i32],
+            [63947i32, 63947i32, 63947i32],
+            [65535i32, 65535i32, 65535i32],
+            [29965i32, 1621i32, 0i32],
+            [30407i32, 21213i32, 7584i32],
+            [27757i32, 49218i32, 20452i32],
+            [11752i32, 23459i32, 52744i32],
+            [50827i32, 28458i32, 44930i32],
+            [61424i32, 55751i32, 49487i32],
+            [0i32, 32097i32, 36242i32],
+            [40667i32, 35633i32, 0i32],
+            [32043i32, 46874i32, 33246i32],
+            [37054i32, 30977i32, 23114i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "AgX - Low Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [108i32, 108i32, 108i32],
+            [7525i32, 7524i32, 7525i32],
+            [30232i32, 30232i32, 30235i32],
+            [47313i32, 47313i32, 47315i32],
+            [62189i32, 62189i32, 62190i32],
+            [65535i32, 65535i32, 65535i32],
+            [31743i32, 3136i32, 18i32],
+            [30846i32, 22091i32, 9566i32],
+            [27372i32, 47679i32, 20347i32],
+            [13996i32, 24038i32, 51835i32],
+            [49449i32, 28306i32, 43879i32],
+            [59670i32, 53854i32, 47295i32],
+            [0i32, 32245i32, 36189i32],
+            [39921i32, 35028i32, 0i32],
+            [31253i32, 45478i32, 32395i32],
+            [36524i32, 30865i32, 23577i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "AgX - Very Low Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [386i32, 386i32, 386i32],
+            [9231i32, 9231i32, 9232i32],
+            [30232i32, 30232i32, 30235i32],
+            [45544i32, 45544i32, 45546i32],
+            [60081i32, 60081i32, 60082i32],
+            [65535i32, 65535i32, 65535i32],
+            [33056i32, 6839i32, 1723i32],
+            [31212i32, 22985i32, 11728i32],
+            [27336i32, 46028i32, 20750i32],
+            [15354i32, 24766i32, 50538i32],
+            [47919i32, 28208i32, 42762i32],
+            [57612i32, 51783i32, 45044i32],
+            [0i32, 32334i32, 36034i32],
+            [39091i32, 34424i32, 0i32],
+            [30657i32, 43944i32, 31711i32],
+            [35944i32, 30764i32, 24137i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "AgX",
+        vt_look: "AgX - Punchy",
+        vt_exposure: 1.0f32,
+        vt_gamma: 1.3f32,
+        vt_expected: [
+            [408i32, 408i32, 408i32],
+            [5459i32, 5459i32, 5460i32],
+            [38023i32, 38023i32, 38025i32],
+            [54870i32, 54870i32, 54872i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [35481i32, 3580i32, 2i32],
+            [37799i32, 28341i32, 8750i32],
+            [36292i32, 55032i32, 29779i32],
+            [19237i32, 30845i32, 57483i32],
+            [56150i32, 36886i32, 51254i32],
+            [64325i32, 60231i32, 55681i32],
+            [0i32, 39467i32, 43309i32],
+            [47812i32, 43105i32, 0i32],
+            [40502i32, 53084i32, 41588i32],
+            [44479i32, 38752i32, 30938i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Filmic",
+        vt_look: "None",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [1i32, 1i32, 1i32],
+            [6626i32, 6626i32, 6626i32],
+            [32781i32, 32781i32, 32781i32],
+            [52902i32, 52902i32, 52902i32],
+            [65518i32, 65518i32, 65518i32],
+            [65535i32, 65535i32, 65535i32],
+            [32781i32, 1i32, 1i32],
+            [32781i32, 24206i32, 9761i32],
+            [1i32, 52902i32, 1i32],
+            [1i32, 1i32, 52902i32],
+            [51891i32, 17896i32, 47630i32],
+            [63673i32, 60872i32, 47630i32],
+            [1i32, 34124i32, 39294i32],
+            [42874i32, 39294i32, 1i32],
+            [25446i32, 50712i32, 34124i32],
+            [39294i32, 34124i32, 25446i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Filmic",
+        vt_look: "None",
+        vt_exposure: 2.0f32,
+        vt_gamma: 0.7f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [8592i32, 8592i32, 8592i32],
+            [44037i32, 44037i32, 44037i32],
+            [60848i32, 60848i32, 60848i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [44037i32, 0i32, 0i32],
+            [44037i32, 34212i32, 13497i32],
+            [0i32, 60848i32, 0i32],
+            [0i32, 0i32, 60848i32],
+            [60205i32, 25798i32, 57263i32],
+            [65535i32, 65030i32, 57356i32],
+            [0i32, 45434i32, 50427i32],
+            [53541i32, 50427i32, 0i32],
+            [35746i32, 59428i32, 45434i32],
+            [50427i32, 45434i32, 35746i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Filmic",
+        vt_look: "Very High Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [1i32, 1i32, 1i32],
+            [1961i32, 1961i32, 1961i32],
+            [32789i32, 32789i32, 32789i32],
+            [58321i32, 58321i32, 58321i32],
+            [65529i32, 65529i32, 65529i32],
+            [65535i32, 65535i32, 65535i32],
+            [32789i32, 1i32, 1i32],
+            [32789i32, 19854i32, 3867i32],
+            [1i32, 58321i32, 1i32],
+            [1i32, 1i32, 58321i32],
+            [57438i32, 11569i32, 53189i32],
+            [64858i32, 63638i32, 53196i32],
+            [1i32, 34867i32, 42582i32],
+            [47476i32, 42582i32, 1i32],
+            [21651i32, 56347i32, 34867i32],
+            [42582i32, 34867i32, 21651i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Filmic",
+        vt_look: "High Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [1i32, 1i32, 1i32],
+            [3360i32, 3360i32, 3360i32],
+            [32786i32, 32786i32, 32786i32],
+            [56553i32, 56553i32, 56553i32],
+            [65529i32, 65529i32, 65529i32],
+            [65535i32, 65535i32, 65535i32],
+            [32786i32, 1i32, 1i32],
+            [32786i32, 21659i32, 5834i32],
+            [1i32, 56553i32, 1i32],
+            [1i32, 1i32, 56553i32],
+            [55582i32, 14044i32, 51162i32],
+            [64689i32, 63012i32, 51164i32],
+            [1i32, 34560i32, 41258i32],
+            [45684i32, 41258i32, 1i32],
+            [23235i32, 54410i32, 34560i32],
+            [41258i32, 34560i32, 23235i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Filmic",
+        vt_look: "Medium High Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [1i32, 1i32, 1i32],
+            [4782i32, 4782i32, 4782i32],
+            [32784i32, 32784i32, 32784i32],
+            [54651i32, 54651i32, 54651i32],
+            [65522i32, 65522i32, 65522i32],
+            [65535i32, 65535i32, 65535i32],
+            [32784i32, 1i32, 1i32],
+            [32784i32, 22982i32, 7640i32],
+            [1i32, 54651i32, 1i32],
+            [1i32, 1i32, 54651i32],
+            [53656i32, 15973i32, 49307i32],
+            [64137i32, 61893i32, 49307i32],
+            [1i32, 34330i32, 40221i32],
+            [44202i32, 40221i32, 1i32],
+            [24390i32, 52477i32, 34330i32],
+            [40221i32, 34330i32, 24390i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Filmic",
+        vt_look: "Medium Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [2i32, 2i32, 2i32],
+            [6626i32, 6626i32, 6626i32],
+            [32781i32, 32781i32, 32781i32],
+            [52902i32, 52902i32, 52902i32],
+            [65518i32, 65518i32, 65518i32],
+            [65535i32, 65535i32, 65535i32],
+            [32781i32, 2i32, 2i32],
+            [32781i32, 24206i32, 9761i32],
+            [2i32, 52902i32, 2i32],
+            [2i32, 2i32, 52902i32],
+            [51891i32, 17896i32, 47630i32],
+            [63673i32, 60872i32, 47630i32],
+            [2i32, 34124i32, 39294i32],
+            [42874i32, 39294i32, 2i32],
+            [25446i32, 50712i32, 34124i32],
+            [39294i32, 34124i32, 25446i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Filmic",
+        vt_look: "Medium Low Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [3i32, 3i32, 3i32],
+            [8196i32, 8196i32, 8196i32],
+            [32780i32, 32780i32, 32780i32],
+            [51167i32, 51167i32, 51167i32],
+            [65505i32, 65505i32, 65505i32],
+            [65535i32, 65535i32, 65535i32],
+            [32780i32, 3i32, 3i32],
+            [32780i32, 25101i32, 11467i32],
+            [3i32, 51167i32, 3i32],
+            [3i32, 3i32, 51167i32],
+            [50181i32, 19327i32, 46133i32],
+            [62854i32, 59492i32, 46133i32],
+            [3i32, 33964i32, 38549i32],
+            [41766i32, 38549i32, 3i32],
+            [26218i32, 49044i32, 33964i32],
+            [38549i32, 33964i32, 26218i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Filmic",
+        vt_look: "Low Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [4i32, 4i32, 4i32],
+            [10023i32, 10023i32, 10023i32],
+            [32778i32, 32778i32, 32778i32],
+            [49480i32, 49480i32, 49480i32],
+            [65493i32, 65493i32, 65493i32],
+            [65535i32, 65535i32, 65535i32],
+            [32778i32, 4i32, 4i32],
+            [32778i32, 25931i32, 13323i32],
+            [4i32, 49480i32, 4i32],
+            [4i32, 4i32, 49480i32],
+            [48521i32, 20726i32, 44687i32],
+            [62057i32, 58133i32, 44687i32],
+            [4i32, 33807i32, 37827i32],
+            [40696i32, 37827i32, 4i32],
+            [26929i32, 47429i32, 33807i32],
+            [37827i32, 33807i32, 26929i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Filmic",
+        vt_look: "Very Low Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [5i32, 5i32, 5i32],
+            [11758i32, 11758i32, 11758i32],
+            [32776i32, 32776i32, 32776i32],
+            [47856i32, 47856i32, 47856i32],
+            [65483i32, 65483i32, 65483i32],
+            [65535i32, 65535i32, 65535i32],
+            [32776i32, 5i32, 5i32],
+            [32776i32, 26580i32, 14985i32],
+            [5i32, 47856i32, 5i32],
+            [5i32, 5i32, 47856i32],
+            [46930i32, 21869i32, 43319i32],
+            [61272i32, 56782i32, 43319i32],
+            [5i32, 33661i32, 37152i32],
+            [39693i32, 37152i32, 5i32],
+            [27480i32, 45887i32, 33661i32],
+            [37152i32, 33661i32, 27480i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Standard",
+        vt_look: "None",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [6544i32, 6544i32, 6544i32],
+            [30235i32, 30235i32, 30235i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [30235i32, 0i32, 0i32],
+            [30235i32, 21746i32, 9360i32],
+            [0i32, 65535i32, 0i32],
+            [0i32, 0i32, 65535i32],
+            [62566i32, 16240i32, 52280i32],
+            [65535i32, 65535i32, 52280i32],
+            [0i32, 31754i32, 38262i32],
+            [43593i32, 38262i32, 0i32],
+            [22884i32, 59397i32, 31754i32],
+            [38262i32, 31754i32, 22884i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Standard",
+        vt_look: "None",
+        vt_exposure: 1.0f32,
+        vt_gamma: 1.5f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [18641i32, 18641i32, 18641i32],
+            [48378i32, 48378i32, 48378i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [48378i32, 0i32, 0i32],
+            [48378i32, 39129i32, 23085i32],
+            [0i32, 65535i32, 0i32],
+            [0i32, 0i32, 65535i32],
+            [65535i32, 32497i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [0i32, 49938i32, 56370i32],
+            [61376i32, 56370i32, 0i32],
+            [40428i32, 65535i32, 49938i32],
+            [56370i32, 49938i32, 40428i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Standard",
+        vt_look: "High Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [149i32, 149i32, 149i32],
+            [3237i32, 3237i32, 3237i32],
+            [30240i32, 30240i32, 30240i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [30240i32, 149i32, 149i32],
+            [30240i32, 19475i32, 5791i32],
+            [149i32, 65535i32, 149i32],
+            [149i32, 149i32, 65535i32],
+            [65535i32, 13001i32, 60573i32],
+            [65535i32, 65535i32, 60573i32],
+            [149i32, 32260i32, 41084i32],
+            [48452i32, 41084i32, 149i32],
+            [20871i32, 65535i32, 32260i32],
+            [41084i32, 32260i32, 20871i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Standard",
+        vt_look: "Medium Contrast",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [149i32, 149i32, 149i32],
+            [6544i32, 6544i32, 6544i32],
+            [30235i32, 30235i32, 30235i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [30235i32, 149i32, 149i32],
+            [30235i32, 21746i32, 9360i32],
+            [149i32, 65535i32, 149i32],
+            [149i32, 149i32, 65535i32],
+            [62566i32, 16240i32, 52280i32],
+            [65535i32, 65535i32, 52280i32],
+            [149i32, 31754i32, 38262i32],
+            [43593i32, 38262i32, 149i32],
+            [22884i32, 59397i32, 31754i32],
+            [38262i32, 31754i32, 22884i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Filmic Log",
+        vt_look: "None",
+        vt_exposure: 0.0f32,
+        vt_gamma: 1.0f32,
+        vt_expected: [
+            [17i32, 17i32, 17i32],
+            [23156i32, 23156i32, 23156i32],
+            [39718i32, 39718i32, 39718i32],
+            [49544i32, 49544i32, 49544i32],
+            [65432i32, 65432i32, 65432i32],
+            [65535i32, 65535i32, 65535i32],
+            [39718i32, 17i32, 17i32],
+            [39718i32, 35746i32, 26524i32],
+            [17i32, 49544i32, 17i32],
+            [17i32, 17i32, 49544i32],
+            [48940i32, 32378i32, 46617i32],
+            [59811i32, 55839i32, 46617i32],
+            [17i32, 40322i32, 42645i32],
+            [44294i32, 42645i32, 17i32],
+            [36350i32, 48266i32, 40322i32],
+            [42645i32, 40322i32, 36350i32],
+        ],
+    },
+    vt_Case {
+        vt_view: "Raw",
+        vt_look: "None",
+        vt_exposure: 0.5f32,
+        vt_gamma: 1.2f32,
+        vt_expected: [
+            [0i32, 0i32, 0i32],
+            [1885i32, 1885i32, 1885i32],
+            [20955i32, 20955i32, 20955i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [65535i32, 65535i32, 65535i32],
+            [20955i32, 0i32, 0i32],
+            [20955i32, 11761i32, 3076i32],
+            [0i32, 65535i32, 0i32],
+            [0i32, 0i32, 65535i32],
+            [65535i32, 7206i32, 57152i32],
+            [65535i32, 65535i32, 57152i32],
+            [0i32, 22878i32, 32075i32],
+            [40765i32, 32075i32, 0i32],
+            [12840i32, 65535i32, 22878i32],
+            [32075i32, 22878i32, 12840i32],
+        ],
+    },
+]
+
+/// The widest gap seen is 7 of 65535, in the Punchy look's power curve.
+priv const vt_TOLERANCE: i32 = 8i32
+
+priv const vt_ORACLE_ABS_TOL: f32 = 0.0001f32
+priv const vt_ORACLE_REL_TOL: f32 = 0.00001f32
+
+priv fn vt_sixteen_bit(v: f32) -> i32 {
+    std.f32.round(std.f32.clamp(v, 0.0f32, 1.0f32) * 65535.0f32).to_i32()
+}
+
+priv fn vt_rgb_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn vt_run_rgba(v: DisplayView, input: [f32]) -> Vec<f32> fails { ba_imaging.Error } {
+    let data = input.to_vec()
+    let slice = data.view_of_mut()
+    DisplayView.apply_rgba(v, mut slice)?
+    data
+}
+
+priv fn vt_run_straight(v: DisplayView, input: [f32]) -> Vec<f32> fails { ba_imaging.Error } {
+    let data = input.to_vec()
+    let slice = data.view_of_mut()
+    DisplayView.apply_rgba_straight(v, mut slice)?
+    data
+}
+
+priv fn vt_check_reference(case: vt_Case) -> () needs { std.sys.Stdio } fails { ba_imaging.Error } {
+    let display = DisplayView.new(case.vt_view, case.vt_look, case.vt_exposure, case.vt_gamma)?
+    let rgba = Vec.with_capacity<f32>(64u64)
+    let pi: u64 = 0u64
+    while pi < 16u64 {
+        let ch: u64 = 0u64
+        while ch < 4u64 {
+            rgba.push(vt_PIXELS[pi][ch])
+            ch += 1u64
+        }
+        pi += 1u64
+    }
+    let slice = rgba.view_of_mut()
+    DisplayView.apply_rgba(display, mut slice)?
+    let index: u64 = 0u64
+    while index < 16u64 {
+        let channel: u64 = 0u64
+        while channel < 3u64 {
+            let got = vt_sixteen_bit(rgba[index * 4u64 + channel])
+            let want = case.vt_expected[index][channel]
+            let diff = got - want
+            let abs_diff = if diff < 0i32 { -diff } else { diff }
+            if abs_diff > vt_TOLERANCE {
+                std.sys.Stdio.eprintln("${case.vt_view} / ${case.vt_look} exposure ${case.vt_exposure} gamma ${case.vt_gamma}: pixel ${index} channel ${channel} is ${got}, Blender wrote ${want}")
+                assert false
+            }
+            channel += 1u64
+        }
+        let alpha_got = rgba[index * 4u64 + 3u64]
+        let alpha_want = vt_PIXELS[index][3]
+        if alpha_got != alpha_want {
+            std.sys.Stdio.eprintln("${case.vt_view} / ${case.vt_look} exposure ${case.vt_exposure} gamma ${case.vt_gamma}: pixel ${index} alpha is ${alpha_got}, expected ${alpha_want}")
+            assert false
+        }
+        index += 1u64
+    }
+}
+
+// ---- Rust oracle differential comparison ----
+
+priv fn vt_oracle_path(root: str, name: str) -> str {
+    let view_dir = ba_imaging.path_join(root, "view")
+    ba_imaging.path_join(view_dir, name)
+}
+
+priv fn vt_read_f32s(path: str) -> Vec<f32> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() % 4u64 != 0u64 {
+        std.sys.Stdio.eprintln("oracle fixture ${path} length ${bytes.len()} is not a multiple of 4")
+        assert false
+    }
+    let count = bytes.len() / 4u64
+    let out = Vec.with_capacity<f32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(ba_imaging.read_f32_le(bytes, i * 4u64))
+        i += 1u64
+    }
+    out
+}
+
+priv fn vt_parse_matrix_json(text: str) -> [[f32; 3]; 3] needs { std.sys.Stdio } fails { std.Malformed } {
+    let cleaned = text.replace("[", " ").replace("]", " ").replace(",", " ")
+    let parts = cleaned.split(" ")
+    let vals = Vec.with_capacity<f64>(9u64)
+    for part in parts {
+        let p = part.trim()
+        if p.len() > 0u64 {
+            vals.push(std.num.parse_f64(p)?)
+        }
+    }
+    if vals.len() != 9u64 {
+        std.sys.Stdio.eprintln("oracle matrix JSON has ${vals.len()} entries, expected 9")
+        assert false
+    }
+    let out: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let row = i / 3u64
+        let col = i % 3u64
+        out[row][col] = vals[i].to_f32()
+        i += 1u64
+    }
+    out
+}
+
+priv fn vt_compare_fixture(name: str, got: [f32], want: [f32]) -> () needs { std.sys.Stdio } {
+    if got.len() != want.len() {
+        std.sys.Stdio.eprintln("oracle ${name}: got ${got.len()} floats, expected ${want.len()}")
+        assert false
+    }
+    let max_abs: f32 = 0.0f32
+    let worst: u64 = 0u64
+    let i: u64 = 0u64
+    while i < got.len() {
+        let g = got[i]
+        let w = want[i]
+        let g_nan = std.f32.is_nan(g)
+        let w_nan = std.f32.is_nan(w)
+        let ok = if w_nan {
+            g_nan
+        } else if w == std.f32.INFINITY {
+            g == std.f32.INFINITY
+        } else if w == std.f32.NEG_INFINITY {
+            g == std.f32.NEG_INFINITY
+        } else if g_nan || !std.f32.is_finite(g) {
+            false
+        } else {
+            let d = std.f32.abs(g - w)
+            let rel = d / std.f32.max(std.f32.abs(w), 1.0f32)
+            if d > max_abs {
+                max_abs = d
+                worst = i
+            }
+            d <= vt_ORACLE_ABS_TOL || rel <= vt_ORACLE_REL_TOL
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("oracle mismatch ${name} at [${i}]: got ${g}, want ${w}")
+            assert false
+        }
+        i += 1u64
+    }
+    if max_abs > vt_ORACLE_ABS_TOL {
+        let worst_rel = max_abs / std.f32.max(std.f32.abs(want[worst]), 1.0f32)
+        if worst_rel > vt_ORACLE_REL_TOL {
+            std.sys.Stdio.eprintln("oracle ${name}: max abs diff ${max_abs} at [${worst}], rel ${worst_rel}")
+            assert false
+        }
+    }
+}
+
+priv fn vt_matrix_value_ok(got: f32, want: f32, tol: f32) -> bool {
+    if std.f32.is_nan(want) {
+        return std.f32.is_nan(got)
+    }
+    if std.f32.is_infinite(want) {
+        return got == want
+    }
+    if !std.f32.is_finite(got) {
+        return false
+    }
+    let d = std.f32.abs(got - want)
+    if !(d <= tol) {
+        return false
+    }
+    true
+}
+
+priv fn vt_compare_matrix(name: str, got: [[f32; 3]; 3], want: [[f32; 3]; 3]) -> () needs { std.sys.Stdio } {
+    let r: u64 = 0u64
+    while r < 3u64 {
+        let c: u64 = 0u64
+        while c < 3u64 {
+            if !vt_matrix_value_ok(got[r][c], want[r][c], 0.000001f32) {
+                std.sys.Stdio.eprintln("oracle ${name} matrix [${r}][${c}]: got ${got[r][c]}, want ${want[r][c]}")
+                assert false
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+}
+
+test "matrix comparison rejects nonfinite values" {
+    assert vt_matrix_value_ok(1.0f32, 1.0f32, 0.000001f32)
+    assert !vt_matrix_value_ok(std.f32.NAN, 1.0f32, 0.000001f32)
+    assert !vt_matrix_value_ok(std.f32.INFINITY, 1.0f32, 0.000001f32)
+    assert !vt_matrix_value_ok(1.0f32, std.f32.NAN, 0.000001f32)
+    assert vt_matrix_value_ok(std.f32.NAN, std.f32.NAN, 0.000001f32)
+}
+
+// ---- The eight tests ported from view/tests.rs ----
+
+test "views_and_looks_match_blender" {
+    provide { std.sys.Host } {
+        let ci: u64 = 0u64
+        while ci < 29u64 {
+            vt_check_reference(vt_EXPECTED[ci])?
+            ci += 1u64
+        }
+    }
+}
+
+test "agx_middle_grey_and_white" {
+    let agx = DisplayView.new("AgX", "None", 0.0f32, 1.0f32)?
+    let grey = DisplayView.apply(agx, [0.18f32; 3])?
+    let white = DisplayView.apply(agx, [1.0f32; 3])?
+    let channel: u64 = 0u64
+    while channel < 3u64 {
+        assert std.f32.abs(grey[channel] - 0.4613f32) < 0.0002f32
+        assert std.f32.abs(white[channel] - 0.7710f32) < 0.0002f32
+        channel += 1u64
+    }
+    // One stop of exposure is a doubling of scene light.
+    let brighter = DisplayView.new("AgX", "None", 1.0f32, 1.0f32)?
+    let doubled = DisplayView.apply(agx, [0.36f32, 0.2f32, 0.1f32])?
+    let exposed = DisplayView.apply(brighter, [0.18f32, 0.1f32, 0.05f32])?
+    let c: u64 = 0u64
+    while c < 3u64 {
+        assert std.f32.abs(doubled[c] - exposed[c]) < 0.000001f32
+        c += 1u64
+    }
+}
+
+test "a_look_of_another_view_is_left_out" {
+    let plain = DisplayView.new("Filmic", "None", 0.0f32, 1.0f32)?
+    let foreign = DisplayView.new("Filmic", "AgX - Punchy", 0.0f32, 1.0f32)?
+    let colour: [f32; 3] = [0.4f32, 0.2f32, 0.05f32]
+    let plain_out = DisplayView.apply(plain, colour)?
+    let foreign_out = DisplayView.apply(foreign, colour)?
+    assert vt_rgb_eq(plain_out, foreign_out)
+    // So is every look belonging to a different view after the view was switched.
+    let looks: [str; 5] = [
+        "False Color - Punchy",
+        "False Color - Greyscale",
+        "False Color - Very Low Contrast",
+        "ACES 1.3 - Reference Gamut Compression",
+        "ACES 2.0 - Reference Gamut Compression",
+    ]
+    let vi: u64 = 0u64
+    while vi < DisplayView.VIEWS.len() {
+        let view = DisplayView.VIEWS[vi]
+        let plain_v = DisplayView.new(view, "None", 0.0f32, 1.0f32)?
+        let expected = DisplayView.apply(plain_v, colour)?
+        let li: u64 = 0u64
+        while li < looks.len() {
+            let look = looks[li]
+            let owned = match std.text.find_sub_in(look, 0u64, look.len(), " - ") {
+                .Some(pos) => look[0..pos] == view,
+                .None => false,
+            }
+            if !owned {
+                let kept = DisplayView.new(view, look, 0.0f32, 1.0f32)?
+                let got = DisplayView.apply(kept, colour)?
+                assert vt_rgb_eq(got, expected)
+            }
+            li += 1u64
+        }
+        vi += 1u64
+    }
+    // A Filmic look is not one of AgX's own; Standard has none and takes it.
+    let agx = DisplayView.new("AgX", "None", 0.0f32, 1.0f32)?
+    let stale = DisplayView.new("AgX", "High Contrast", 0.0f32, 1.0f32)?
+    let agx_out = DisplayView.apply(agx, colour)?
+    let stale_out = DisplayView.apply(stale, colour)?
+    assert vt_rgb_eq(stale_out, agx_out)
+    let standard = DisplayView.new("Standard", "None", 0.0f32, 1.0f32)?
+    let contrast = DisplayView.new("Standard", "High Contrast", 0.0f32, 1.0f32)?
+    let standard_out = DisplayView.apply(standard, colour)?
+    let contrast_out = DisplayView.apply(contrast, colour)?
+    assert !vt_rgb_eq(contrast_out, standard_out)
+    let punchy = DisplayView.new("AgX", "AgX - Punchy", 0.0f32, 1.0f32)?
+    let punchy_out = DisplayView.apply(punchy, colour)?
+    let agx_plain = DisplayView.new("AgX", "None", 0.0f32, 1.0f32)?
+    let agx_plain_out = DisplayView.apply(agx_plain, colour)?
+    assert !vt_rgb_eq(punchy_out, agx_plain_out)
+    // False Color owns its own looks and applies them.
+    let fc_plain = DisplayView.new("False Color", "None", 0.0f32, 1.0f32)?
+    let fc_punchy = DisplayView.new("False Color", "False Color - Punchy", 0.0f32, 1.0f32)?
+    let fc_plain_out = DisplayView.apply(fc_plain, colour)?
+    let fc_punchy_out = DisplayView.apply(fc_punchy, colour)?
+    assert !vt_rgb_eq(fc_plain_out, fc_punchy_out)
+    // ACES 1.3 / 2.0 own Reference Gamut Compression and apply it on out-of-gamut colors.
+    let vivid: [f32; 3] = [2.0f32, -0.3f32, 0.1f32]
+    let a13 = DisplayView.new("ACES 1.3", "None", 0.0f32, 1.0f32)?
+    let a13_rgc = DisplayView.new("ACES 1.3", "ACES 1.3 - Reference Gamut Compression", 0.0f32, 1.0f32)?
+    let a13_out = DisplayView.apply(a13, vivid)?
+    let a13_rgc_out = DisplayView.apply(a13_rgc, vivid)?
+    assert !vt_rgb_eq(a13_out, a13_rgc_out)
+    let a20 = DisplayView.new("ACES 2.0", "None", 0.0f32, 1.0f32)?
+    let a20_rgc = DisplayView.new("ACES 2.0", "ACES 2.0 - Reference Gamut Compression", 0.0f32, 1.0f32)?
+    let a20_out = DisplayView.apply(a20, vivid)?
+    let a20_rgc_out = DisplayView.apply(a20_rgc, vivid)?
+    assert !vt_rgb_eq(a20_out, a20_rgc_out)
+}
+
+test "unknown_names_are_refused" {
+    let error = try {
+        let _ = DisplayView.new("Unknown View", "None", 0.0f32, 1.0f32)?
+        ""
+    } catch {
+        ba_imaging.Error { message } => message.clone()
+    }
+    assert error.contains("Unknown View") && error.contains("AgX")
+    let disp_err = try {
+        let _ = DisplayView.with_display("CRT-9000", "Standard", "None", 0.0f32, 1.0f32)?
+        ""
+    } catch {
+        ba_imaging.Error { message } => message.clone()
+    }
+    assert disp_err.contains("CRT-9000")
+    let looks: [str; 4] = [
+        "AgX - Sepia",
+        "False Color - Sepia",
+        "ACES 1.3 - Sepia",
+        "Sepia",
+    ]
+    let li: u64 = 0u64
+    while li < looks.len() {
+        let look = looks[li]
+        let err = try {
+            let _ = DisplayView.new("AgX", look, 0.0f32, 1.0f32)?
+            ""
+        } catch {
+            ba_imaging.Error { message } => message.clone()
+        }
+        assert err.contains(look)
+        li += 1u64
+    }
+}
+
+test "straight_colour_is_not_divided" {
+    let standard = DisplayView.new("Standard", "None", 0.0f32, 1.0f32)?
+    let straight_in: [f32; 4] = [0.2f32, 0.4f32, 0.6f32, 0.5f32]
+    let associated_in: [f32; 4] = [0.2f32, 0.4f32, 0.6f32, 0.5f32]
+    let straight = vt_run_straight(standard, straight_in)?
+    let associated = vt_run_rgba(standard, associated_in)?
+    let straight_rgb = DisplayView.apply(standard, [0.2f32, 0.4f32, 0.6f32])?
+    let associated_rgb = DisplayView.apply(standard, [0.4f32, 0.8f32, 1.2f32])?
+    assert straight[0] == straight_rgb[0] && straight[1] == straight_rgb[1] && straight[2] == straight_rgb[2]
+    assert associated[0] == associated_rgb[0] && associated[1] == associated_rgb[1] && associated[2] == associated_rgb[2]
+    assert straight[3] == 0.5f32 && associated[3] == 0.5f32
+}
+
+test "an_unset_gamma_or_exposure_changes_nothing" {
+    let colour: [f32; 3] = [0.18f32, 0.4f32, 0.02f32]
+    let gammas: [f32; 5] = [0.0f32, -2.0f32, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+    let exposures: [f32; 3] = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+    let vi: u64 = 0u64
+    while vi < DisplayView.VIEWS.len() {
+        let view = DisplayView.VIEWS[vi]
+        let plain = DisplayView.new(view, "None", 0.0f32, 1.0f32)?
+        let plain_out = DisplayView.apply(plain, colour)?
+        let gi: u64 = 0u64
+        while gi < gammas.len() {
+            let gamma = gammas[gi]
+            let shown_view = DisplayView.new(view, "None", 0.0f32, gamma)?
+            let shown = DisplayView.apply(shown_view, colour)?
+            assert vt_rgb_eq(shown, plain_out)
+            gi += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < exposures.len() {
+            let exposure = exposures[ei]
+            let shown_view = DisplayView.new(view, "None", exposure, 1.0f32)?
+            let shown = DisplayView.apply(shown_view, colour)?
+            assert vt_rgb_eq(shown, plain_out)
+            ei += 1u64
+        }
+        vi += 1u64
+    }
+    // A set gamma still bends the curve.
+    let bent_view = DisplayView.new("Standard", "None", 0.0f32, 2.0f32)?
+    let bent = DisplayView.apply(bent_view, colour)?
+    let plain_view = DisplayView.new("Standard", "None", 0.0f32, 1.0f32)?
+    let plain = DisplayView.apply(plain_view, colour)?
+    assert bent[0] > plain[0]
+}
+
+priv fn vt_assert_aces_monotonic(v: DisplayView) -> () fails { ba_imaging.Error } {
+    let lo_rgb = DisplayView.apply(v, [0.01f32; 3])?
+    let mid_rgb = DisplayView.apply(v, [0.18f32; 3])?
+    let hi_rgb = DisplayView.apply(v, [1.0f32; 3])?
+    let hdr_rgb = DisplayView.apply(v, [16.0f32; 3])?
+    let lo = lo_rgb[0]
+    let mid = mid_rgb[0]
+    let hi = hi_rgb[0]
+    let hdr = hdr_rgb[0]
+    assert lo < mid && mid < hi && hi < hdr && hdr <= 1.001f32
+}
+
+test "khronos_pbr_neutral_false_color_aces_and_displays_work" {
+    // Khronos PBR Neutral: low/mid colors match linear-offset accurately, highlights compress smoothly.
+    let pbr = DisplayView.new("Khronos PBR Neutral", "None", 0.0f32, 1.0f32)?
+    let mid = DisplayView.apply(pbr, [0.18f32, 0.18f32, 0.18f32])?
+    let hi = DisplayView.apply(pbr, [10.0f32, 10.0f32, 10.0f32])?
+    assert mid[0] > 0.35f32 && mid[0] < 0.48f32
+    assert hi[0] > 0.95f32 && hi[0] <= 1.0f32
+
+    // False Color maps luminance into distinct exposure heatmap colors.
+    let fc = DisplayView.new("False Color", "None", 0.0f32, 1.0f32)?
+    let dark = DisplayView.apply(fc, [0.001f32, 0.001f32, 0.001f32])?
+    let mid_fc = DisplayView.apply(fc, [0.18f32, 0.18f32, 0.18f32])?
+    let bright = DisplayView.apply(fc, [16.0f32, 16.0f32, 16.0f32])?
+    assert !vt_rgb_eq(dark, mid_fc)
+    assert !vt_rgb_eq(mid_fc, bright)
+    assert bright[0] > 0.8f32 && bright[1] > 0.8f32 && bright[2] > 0.8f32
+
+    // ACES 1.3 and ACES 2.0 are monotonic and distinct from each other and AgX.
+    let a13 = DisplayView.new("ACES 1.3", "None", 0.0f32, 1.0f32)?
+    let a20 = DisplayView.new("ACES 2.0", "None", 0.0f32, 1.0f32)?
+    let agx = DisplayView.new("AgX", "None", 0.0f32, 1.0f32)?
+    vt_assert_aces_monotonic(a13)?
+    vt_assert_aces_monotonic(a20)?
+    let a13_colour = DisplayView.apply(a13, [0.18f32, 0.05f32, 0.02f32])?
+    let a20_colour = DisplayView.apply(a20, [0.18f32, 0.05f32, 0.02f32])?
+    let agx_colour = DisplayView.apply(agx, [0.18f32, 0.05f32, 0.02f32])?
+    assert !vt_rgb_eq(a13_colour, a20_colour)
+    assert !vt_rgb_eq(a13_colour, agx_colour)
+
+    // Non-sRGB displays (Display P3, Rec.1886, Rec.2020, Rec.2100-PQ, Rec.2100-HLG).
+    let srgb = DisplayView.with_display("sRGB", "Standard", "None", 0.0f32, 1.0f32)?
+    let p3 = DisplayView.with_display("Display P3", "Standard", "None", 0.0f32, 1.0f32)?
+    let r1886 = DisplayView.with_display("Rec.1886", "Standard", "None", 0.0f32, 1.0f32)?
+    let r2020 = DisplayView.with_display("Rec.2020", "Standard", "None", 0.0f32, 1.0f32)?
+    let pq = DisplayView.with_display("Rec.2100-PQ", "Standard", "None", 0.0f32, 1.0f32)?
+    let hlg = DisplayView.with_display("Rec.2100-HLG", "Standard", "None", 0.0f32, 1.0f32)?
+    let red: [f32; 3] = [0.8f32, 0.05f32, 0.05f32]
+    let srgb_out = DisplayView.apply(srgb, red)?
+    let p3_out = DisplayView.apply(p3, red)?
+    let r1886_out = DisplayView.apply(r1886, red)?
+    let r2020_out = DisplayView.apply(r2020, red)?
+    assert !vt_rgb_eq(srgb_out, p3_out)
+    assert !vt_rgb_eq(srgb_out, r1886_out)
+    assert !vt_rgb_eq(srgb_out, r2020_out)
+    let pq_white = DisplayView.apply(pq, [1.0f32; 3])?
+    let hlg_white = DisplayView.apply(hlg, [1.0f32; 3])?
+    assert pq_white[0] > 0.45f32 && pq_white[0] < 0.60f32
+    assert hlg_white[0] > 0.5f32 && hlg_white[0] < 0.9f32
+}
+
+test "white_balance_and_curve_mapping_transform_linear_before_view" {
+    let base = DisplayView.new("Standard", "None", 0.0f32, 1.0f32)?
+    let neutral_base = DisplayView.new("Standard", "None", 0.0f32, 1.0f32)?
+    let neutral_wb = DisplayView.with_white_balance(neutral_base, 6500.0f32, 10.0f32)
+    let base_out = DisplayView.apply(base, [0.2f32, 0.3f32, 0.4f32])?
+    let neutral_out = DisplayView.apply(neutral_wb, [0.2f32, 0.3f32, 0.4f32])?
+    assert vt_rgb_eq(base_out, neutral_out)
+
+    // Warm light temperature (3000K) cools down a neutral grey (blue > red).
+    let cool_base = DisplayView.new("Standard", "None", 0.0f32, 1.0f32)?
+    let cool = DisplayView.with_white_balance(cool_base, 3000.0f32, 10.0f32)
+    let cooled = DisplayView.apply(cool, [0.2f32, 0.2f32, 0.2f32])?
+    assert cooled[2] > cooled[0]
+
+    // Cool light temperature (10000K) warms up a neutral grey (red > blue).
+    let warm_base = DisplayView.new("Standard", "None", 0.0f32, 1.0f32)?
+    let warm = DisplayView.with_white_balance(warm_base, 10000.0f32, 10.0f32)
+    let warmed = DisplayView.apply(warm, [0.2f32, 0.2f32, 0.2f32])?
+    assert warmed[0] > warmed[2]
+
+    // Curve mapping (e.g. boosting midtones) applies in scene-linear space before view.
+    let table: [f32; 257] = [0.0f32; 257]
+    let i: u64 = 0u64
+    while i < 257u64 {
+        table[i] = std.f32.sqrt(i.to_f32() / 256.0f32)
+        i += 1u64
+    }
+    let channel = ViewCurveChannel {
+        black: 0.0f32,
+        multiplier: 1.0f32,
+        low: 0.0f32,
+        high: 1.0f32,
+        left: 1.0f32,
+        right: 1.0f32,
+        table,
+    }
+    let curves = ViewCurves {
+        film_like: false,
+        channels: [channel.clone(), channel.clone(), channel],
+    }
+    let curved_base = DisplayView.new("Standard", "None", 0.0f32, 1.0f32)?
+    let curved = DisplayView.with_curves(curved_base, curves)
+    let curved_out = DisplayView.apply(curved, [0.18f32; 3])?
+    let plain_out = DisplayView.apply(base, [0.18f32; 3])?
+    assert curved_out[0] > plain_out[0] + 0.15f32
+}
+
+// ---- All views, looks, and displays ----
+
+test "all_views_looks_and_displays_are_accepted" {
+    let colour: [f32; 3] = [0.18f32, 0.1f32, 0.05f32]
+    assert DisplayView.VIEWS.len() == 9u64
+    assert DisplayView.DISPLAYS.len() == 6u64
+    assert DisplayView.VIEWS.len() > 0u64 && DisplayView.DISPLAYS.len() > 0u64
+    let vi: u64 = 0u64
+    while vi < DisplayView.VIEWS.len() {
+        let view = DisplayView.new(DisplayView.VIEWS[vi], "None", 0.0f32, 1.0f32)?
+        let out = DisplayView.apply(view, colour)?
+        assert std.f32.is_finite(out[0]) && std.f32.is_finite(out[1]) && std.f32.is_finite(out[2])
+        vi += 1u64
+    }
+    let di: u64 = 0u64
+    while di < DisplayView.DISPLAYS.len() {
+        let display = DisplayView.with_display(DisplayView.DISPLAYS[di], "AgX", "None", 0.0f32, 1.0f32)?
+        let out = DisplayView.apply(display, colour)?
+        assert std.f32.is_finite(out[0]) && std.f32.is_finite(out[1]) && std.f32.is_finite(out[2])
+        di += 1u64
+    }
+    let look_owners: [str; 27] = [
+        "AgX", "AgX", "AgX", "AgX", "AgX", "AgX", "AgX", "AgX", "AgX",
+        "False Color", "False Color", "False Color", "False Color", "False Color",
+        "False Color", "False Color", "False Color", "False Color",
+        "Filmic", "Filmic", "Filmic", "Filmic", "Filmic", "Filmic", "Filmic",
+        "ACES 1.3", "ACES 2.0",
+    ]
+    let looks: [str; 27] = [
+        "AgX - Punchy",
+        "AgX - Greyscale",
+        "AgX - Very High Contrast",
+        "AgX - High Contrast",
+        "AgX - Medium High Contrast",
+        "AgX - Base Contrast",
+        "AgX - Medium Low Contrast",
+        "AgX - Low Contrast",
+        "AgX - Very Low Contrast",
+        "False Color - Punchy",
+        "False Color - Greyscale",
+        "False Color - Very High Contrast",
+        "False Color - High Contrast",
+        "False Color - Medium High Contrast",
+        "False Color - Base Contrast",
+        "False Color - Medium Low Contrast",
+        "False Color - Low Contrast",
+        "False Color - Very Low Contrast",
+        "Very Low Contrast",
+        "Low Contrast",
+        "Medium Low Contrast",
+        "Medium Contrast",
+        "Medium High Contrast",
+        "High Contrast",
+        "Very High Contrast",
+        "ACES 1.3 - Reference Gamut Compression",
+        "ACES 2.0 - Reference Gamut Compression",
+    ]
+    let li: u64 = 0u64
+    while li < looks.len() {
+        let view = DisplayView.new(look_owners[li], looks[li], 0.0f32, 1.0f32)?
+        let out = DisplayView.apply(view, colour)?
+        assert std.f32.is_finite(out[0]) && std.f32.is_finite(out[1]) && std.f32.is_finite(out[2])
+        li += 1u64
+    }
+}
+
+// ---- Negative, NaN, and Infinity handling ----
+
+test "negative_nan_and_infinity_inputs_are_handled" {
+    let raw = DisplayView.new("Raw", "None", 0.0f32, 1.0f32)?
+    let raw_neg = DisplayView.apply(raw, [-0.5f32, 0.25f32, 2.0f32])?
+    assert raw_neg[0] == -0.5f32 && raw_neg[1] == 0.25f32 && raw_neg[2] == 2.0f32
+    let raw_special = DisplayView.apply(raw, [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY])?
+    assert std.f32.is_nan(raw_special[0]) && raw_special[1] == std.f32.INFINITY && raw_special[2] == std.f32.NEG_INFINITY
+
+    let raw_gamma = DisplayView.new("Raw", "None", 0.0f32, 2.0f32)?
+    let raw_gamma_out = DisplayView.apply(raw_gamma, [-1.0f32, 0.25f32, 4.0f32])?
+    assert raw_gamma_out[0] == 0.0f32 && raw_gamma_out[1] == 0.5f32 && raw_gamma_out[2] == 2.0f32
+
+    let standard = DisplayView.new("Standard", "None", 0.0f32, 1.0f32)?
+    let std_neg = DisplayView.apply(standard, [-0.1f32, 0.2f32, 0.3f32])?
+    assert std_neg[0] < 0.0f32 && std.f32.is_finite(std_neg[0])
+    let std_nan = DisplayView.apply(standard, [std.f32.NAN, 0.2f32, 0.3f32])?
+    assert std.f32.is_nan(std_nan[0])
+    let std_posinf = DisplayView.apply(standard, [std.f32.INFINITY, 0.2f32, 0.3f32])?
+    assert std_posinf[0] == std.f32.INFINITY
+    let std_neginf = DisplayView.apply(standard, [std.f32.NEG_INFINITY, 0.2f32, 0.3f32])?
+    assert std_neginf[0] == std.f32.NEG_INFINITY
+
+    let zero_alpha: [f32; 4] = [0.2f32, 0.4f32, 0.6f32, 0.0f32]
+    let zero_out = vt_run_rgba(standard, zero_alpha)?
+    let zero_rgb = DisplayView.apply(standard, [0.2f32, 0.4f32, 0.6f32])?
+    assert zero_out[0] == zero_rgb[0] && zero_out[1] == zero_rgb[1] && zero_out[2] == zero_rgb[2]
+    assert zero_out[3] == 0.0f32
+    let special_alpha: [f32; 4] = [std.f32.NAN, std.f32.INFINITY, -0.5f32, 0.25f32]
+    let special_out = vt_run_rgba(standard, special_alpha)?
+    assert special_out[3] == 0.25f32
+
+    let vi: u64 = 0u64
+    while vi < DisplayView.VIEWS.len() {
+        let view = DisplayView.new(DisplayView.VIEWS[vi], "None", 0.0f32, 1.0f32)?
+        let out = DisplayView.apply(view, [-0.1f32, 0.2f32, 0.3f32])?
+        assert std.f32.is_finite(out[0]) && std.f32.is_finite(out[1]) && std.f32.is_finite(out[2])
+        let rgba: [f32; 4] = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 0.5f32]
+        let mapped = vt_run_rgba(view, rgba)?
+        assert mapped[3] == 0.5f32
+        vi += 1u64
+    }
+}
+
+// ---- BAVIEW01 curves ----
+
+priv fn vt_baview01_bytes(tone: u32, gain: f32, gamma_pow: f32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(3168u64)
+    out.push(0x42u8)
+    out.push(0x41u8)
+    out.push(0x56u8)
+    out.push(0x49u8)
+    out.push(0x45u8)
+    out.push(0x57u8)
+    out.push(0x30u8)
+    out.push(0x31u8)
+    ba_imaging.push_u32_le(mut out, tone)
+    let c: u64 = 0u64
+    while c < 3u64 {
+        let mult = gain + c.to_f32() * 0.1f32
+        ba_imaging.push_f32_le(mut out, 0.0f32)
+        ba_imaging.push_f32_le(mut out, mult)
+        ba_imaging.push_f32_le(mut out, 0.0f32)
+        ba_imaging.push_f32_le(mut out, 1.0f32)
+        ba_imaging.push_f32_le(mut out, 0.1f32)
+        ba_imaging.push_f32_le(mut out, 0.2f32)
+        let i: u64 = 0u64
+        while i < 257u64 {
+            let x = i.to_f32() / 256.0f32
+            let y = std.f32.pow(x, gamma_pow)
+            ba_imaging.push_f32_le(mut out, y)
+            i += 1u64
+        }
+        c += 1u64
+    }
+    out
+}
+
+test "baview01_curves_decode_apply_and_reject_invalid_payloads" {
+    let tones: [u32; 2] = [0u32, 1u32]
+    let ti: u64 = 0u64
+    while ti < 2u64 {
+        let tone = tones[ti]
+        let bytes = vt_baview01_bytes(tone, 1.0f32, 1.6f32)
+        assert bytes.len() == 3168u64
+        let curves = ViewCurves.from_baview01(bytes)?
+        assert curves.film_like == (tone != 0u32)
+        assert std.f32.abs(curves.channels[0].multiplier - 1.0f32) < 0.000001f32
+        assert std.f32.abs(curves.channels[1].multiplier - 1.1f32) < 0.000001f32
+        assert std.f32.abs(curves.channels[2].multiplier - 1.2f32) < 0.000001f32
+        assert curves.channels[0].table[0] == 0.0f32
+        assert std.f32.abs(curves.channels[0].table[256] - 1.0f32) < 0.000001f32
+        let ch0 = curves.channels[0]
+        let eval_low = ViewCurveChannel.evaluate(ch0, -0.5f32)
+        let eval_high = ViewCurveChannel.evaluate(ch0, 1.5f32)
+        let eval_mid = ViewCurveChannel.evaluate(ch0, 0.5f32)
+        assert std.f32.abs(eval_low - (-0.05f32)) < 0.00001f32
+        assert std.f32.abs(eval_high - 1.1f32) < 0.00001f32
+        assert std.f32.abs(eval_mid - std.f32.pow(0.5f32, 1.6f32)) < 0.00001f32
+        let black = ViewCurves.apply(curves, [0.0f32; 3])
+        assert black[0] == 0.0f32 && black[1] == 0.0f32 && black[2] == 0.0f32
+        let sample = ViewCurves.apply(curves, [0.25f32, 0.5f32, 0.75f32])
+        if curves.film_like {
+            let s0 = 0.25f32 * curves.channels[0].multiplier
+            let s1 = 0.5f32 * curves.channels[1].multiplier
+            let s2 = 0.75f32 * curves.channels[2].multiplier
+            let lo = std.f32.min(std.f32.min(s0, s1), s2)
+            let hi = std.f32.max(std.f32.max(s0, s1), s2)
+            let a = ViewCurveChannel.evaluate(curves.channels[0], lo)
+            let b = ViewCurveChannel.evaluate(curves.channels[0], hi)
+            assert std.f32.abs(sample[0] - a) < 0.00001f32
+            assert std.f32.abs(sample[2] - b) < 0.00001f32
+            assert sample[1] >= a && sample[1] <= b
+        } else {
+            let e0 = ViewCurveChannel.evaluate(curves.channels[0], 0.25f32 * curves.channels[0].multiplier)
+            let e1 = ViewCurveChannel.evaluate(curves.channels[1], 0.5f32 * curves.channels[1].multiplier)
+            let e2 = ViewCurveChannel.evaluate(curves.channels[2], 0.75f32 * curves.channels[2].multiplier)
+            assert std.f32.abs(sample[0] - e0) < 0.00001f32
+            assert std.f32.abs(sample[1] - e1) < 0.00001f32
+            assert std.f32.abs(sample[2] - e2) < 0.00001f32
+        }
+        let plain = DisplayView.new("AgX", "None", 0.0f32, 1.0f32)?
+        let curved_view = DisplayView.with_curves(plain, curves)
+        let plain_out = DisplayView.apply(plain, [0.18f32; 3])?
+        let curved_out = DisplayView.apply(curved_view, [0.18f32; 3])?
+        assert !vt_rgb_eq(plain_out, curved_out)
+        ti += 1u64
+    }
+
+    let short = Vec.filled(3167u64, 0u8)
+    let short_msg = try {
+        let _ = ViewCurves.from_baview01(short)?
+        ""
+    } catch {
+        ba_imaging.Error { message } => message.clone()
+    }
+    assert short_msg.contains("invalid BAVIEW01 view curve payload")
+    let long = Vec.filled(3169u64, 0u8)
+    let long_msg = try {
+        let _ = ViewCurves.from_baview01(long)?
+        ""
+    } catch {
+        ba_imaging.Error { message } => message.clone()
+    }
+    assert long_msg.contains("invalid BAVIEW01 view curve payload")
+    let bad_magic = vt_baview01_bytes(0u32, 1.0f32, 1.6f32)
+    bad_magic[0] = 0x58u8
+    let magic_msg = try {
+        let _ = ViewCurves.from_baview01(bad_magic)?
+        ""
+    } catch {
+        ba_imaging.Error { message } => message.clone()
+    }
+    assert magic_msg.contains("invalid BAVIEW01 view curve payload")
+    let bad_tone = vt_baview01_bytes(2u32, 1.0f32, 1.6f32)
+    let tone_msg = try {
+        let _ = ViewCurves.from_baview01(bad_tone)?
+        ""
+    } catch {
+        ba_imaging.Error { message } => message.clone()
+    }
+    assert tone_msg.contains("invalid BAVIEW01 tone mode 2")
+    let bad_bounds = vt_baview01_bytes(0u32, 1.0f32, 1.6f32)
+    bad_bounds[24] = 0u8
+    bad_bounds[25] = 0u8
+    bad_bounds[26] = 0u8
+    bad_bounds[27] = 0u8
+    let bounds_msg = try {
+        let _ = ViewCurves.from_baview01(bad_bounds)?
+        ""
+    } catch {
+        ba_imaging.Error { message } => message.clone()
+    }
+    assert bounds_msg.contains("invalid BAVIEW01 curve bounds")
+    let bad_mult = vt_baview01_bytes(0u32, 1.0f32, 1.6f32)
+    bad_mult[16] = 0u8
+    bad_mult[17] = 0u8
+    bad_mult[18] = 0u8
+    bad_mult[19] = 0u8
+    let mult_msg = try {
+        let _ = ViewCurves.from_baview01(bad_mult)?
+        ""
+    } catch {
+        ba_imaging.Error { message } => message.clone()
+    }
+    let mult_msg_ok = mult_msg.contains("invalid BAVIEW01 curve bounds")
+    assert mult_msg_ok
+}
+
+// ---- Oracle differential test ----
+
+test "view_oracle_differential_matches_rust" {
+    provide { std.sys.Host } {
+        let env_val = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(root) = env_val else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        if root.len() == 0u64 {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_some()
+            return
+        }
+        let input = vt_read_f32s(vt_oracle_path(root, "input_rgba.f32"))?
+        if input.len() != 256u64 {
+            std.sys.Stdio.eprintln("oracle input_rgba.f32 has ${input.len()} floats, expected 256")
+            assert false
+        }
+
+        // Every view transform, default look/exposure/gamma, sRGB.
+        let view_names: [str; 9] = [
+            "Standard",
+            "AgX",
+            "Filmic",
+            "Filmic Log",
+            "Raw",
+            "Khronos PBR Neutral",
+            "False Color",
+            "ACES 1.3",
+            "ACES 2.0",
+        ]
+        let view_files: [str; 9] = [
+            "view_standard.f32",
+            "view_agx.f32",
+            "view_filmic.f32",
+            "view_filmic_log.f32",
+            "view_raw.f32",
+            "view_khronos_pbr_neutral.f32",
+            "view_false_color.f32",
+            "view_aces_1_3.f32",
+            "view_aces_2_0.f32",
+        ]
+        let vi: u64 = 0u64
+        while vi < view_files.len() {
+            let view = DisplayView.new(view_names[vi], "", 0.0f32, 1.0f32)?
+            let got = vt_run_rgba(view, input)?
+            let want = vt_read_f32s(vt_oracle_path(root, view_files[vi]))?
+            vt_compare_fixture(view_files[vi], got, want)
+            vi += 1u64
+        }
+
+        // Looks.
+        let look_files: [str; 20] = [
+            "agx_none.f32",
+            "agx_punchy.f32",
+            "agx_very_high_contrast.f32",
+            "agx_high_contrast.f32",
+            "agx_medium_high_contrast.f32",
+            "agx_base_contrast.f32",
+            "agx_medium_low_contrast.f32",
+            "agx_low_contrast.f32",
+            "agx_very_low_contrast.f32",
+            "agx_greyscale.f32",
+            "false_color_punchy.f32",
+            "filmic_very_low_contrast.f32",
+            "filmic_low_contrast.f32",
+            "filmic_medium_low_contrast.f32",
+            "filmic_medium_contrast.f32",
+            "filmic_medium_high_contrast.f32",
+            "filmic_high_contrast.f32",
+            "filmic_very_high_contrast.f32",
+            "aces13_gamut_compression.f32",
+            "aces20_gamut_compression.f32",
+        ]
+        let look_views: [str; 20] = [
+            "AgX", "AgX", "AgX", "AgX", "AgX", "AgX", "AgX", "AgX", "AgX", "AgX",
+            "False Color",
+            "Filmic", "Filmic", "Filmic", "Filmic", "Filmic", "Filmic", "Filmic",
+            "ACES 1.3", "ACES 2.0",
+        ]
+        let look_names: [str; 20] = [
+            "None",
+            "AgX - Punchy",
+            "AgX - Very High Contrast",
+            "AgX - High Contrast",
+            "AgX - Medium High Contrast",
+            "AgX - Base Contrast",
+            "AgX - Medium Low Contrast",
+            "AgX - Low Contrast",
+            "AgX - Very Low Contrast",
+            "AgX - Greyscale",
+            "False Color - Punchy",
+            "Very Low Contrast",
+            "Low Contrast",
+            "Medium Low Contrast",
+            "Medium Contrast",
+            "Medium High Contrast",
+            "High Contrast",
+            "Very High Contrast",
+            "ACES 1.3 - Reference Gamut Compression",
+            "ACES 2.0 - Reference Gamut Compression",
+        ]
+        let li: u64 = 0u64
+        while li < look_files.len() {
+            let view = DisplayView.new(look_views[li], look_names[li], 0.0f32, 1.0f32)?
+            let got = vt_run_rgba(view, input)?
+            let want = vt_read_f32s(vt_oracle_path(root, look_files[li]))?
+            vt_compare_fixture(look_files[li], got, want)
+            li += 1u64
+        }
+
+        // Displays.
+        let display_names: [str; 6] = [
+            "sRGB",
+            "Display P3",
+            "Rec.1886",
+            "Rec.2020",
+            "Rec.2100-PQ",
+            "Rec.2100-HLG",
+        ]
+        let display_files: [str; 6] = [
+            "display_srgb.f32",
+            "display_display_p3.f32",
+            "display_rec_1886.f32",
+            "display_rec_2020.f32",
+            "display_rec_2100_pq.f32",
+            "display_rec_2100_hlg.f32",
+        ]
+        let di: u64 = 0u64
+        while di < display_files.len() {
+            let view = DisplayView.with_display(display_names[di], "AgX", "", 0.0f32, 1.0f32)?
+            let got = vt_run_rgba(view, input)?
+            let want = vt_read_f32s(vt_oracle_path(root, display_files[di]))?
+            vt_compare_fixture(display_files[di], got, want)
+            di += 1u64
+        }
+
+        // Exposures.
+        let exposure_values: [f32; 3] = [-2.0f32, 0.0f32, 2.5f32]
+        let exposure_files: [str; 3] = ["exposure_2.f32", "exposure_0.f32", "exposure_2_5.f32"]
+        let ei: u64 = 0u64
+        while ei < exposure_files.len() {
+            let view = DisplayView.new("AgX", "", exposure_values[ei], 1.0f32)?
+            let got = vt_run_rgba(view, input)?
+            let want = vt_read_f32s(vt_oracle_path(root, exposure_files[ei]))?
+            vt_compare_fixture(exposure_files[ei], got, want)
+            ei += 1u64
+        }
+
+        // Gamma.
+        let gamma_values: [f32; 2] = [1.0f32, 1.8f32]
+        let gamma_files: [str; 2] = ["gamma_1.f32", "gamma_1_8.f32"]
+        let gi: u64 = 0u64
+        while gi < gamma_files.len() {
+            let view = DisplayView.new("AgX", "", 0.0f32, gamma_values[gi])?
+            let got = vt_run_rgba(view, input)?
+            let want = vt_read_f32s(vt_oracle_path(root, gamma_files[gi]))?
+            vt_compare_fixture(gamma_files[gi], got, want)
+            gi += 1u64
+        }
+
+        // White balance and matrices.
+        let wb_temps: [f32; 3] = [3200.0f32, 6500.0f32, 9000.0f32]
+        let wb_tints: [f32; 3] = [0.0f32, 10.0f32, -20.0f32]
+        let wb_files: [str; 3] = ["wb_3200_0.f32", "wb_6500_10.f32", "wb_9000_-20.f32"]
+        let wb_matrix_files: [str; 3] = [
+            "wb_3200_0_matrix.json",
+            "wb_6500_10_matrix.json",
+            "wb_9000_-20_matrix.json",
+        ]
+        let wi: u64 = 0u64
+        while wi < wb_files.len() {
+            let base_view = DisplayView.new("AgX", "", 0.0f32, 1.0f32)?
+            let view = DisplayView.with_white_balance(base_view, wb_temps[wi], wb_tints[wi])
+            let got = vt_run_rgba(view, input)?
+            let want = vt_read_f32s(vt_oracle_path(root, wb_files[wi]))?
+            vt_compare_fixture(wb_files[wi], got, want)
+            let matrix = white_balance_matrix(wb_temps[wi], wb_tints[wi])
+            let mtext = std.sys.Fs.read_text(vt_oracle_path(root, wb_matrix_files[wi]))?
+            let want_matrix = vt_parse_matrix_json(mtext)?
+            vt_compare_matrix(wb_matrix_files[wi], matrix, want_matrix)
+            wi += 1u64
+        }
+
+        // BAVIEW01 curves from the oracle fixtures.
+        let curve_bin_files: [str; 2] = [
+            "baview01_film_like_false.bin",
+            "baview01_film_like_true.bin",
+        ]
+        let curve_apply_files: [str; 2] = [
+            "curves_film_like_false_apply_rgb.f32",
+            "curves_film_like_true_apply_rgb.f32",
+        ]
+        let curve_agx_files: [str; 2] = [
+            "curves_film_like_false_agx.f32",
+            "curves_film_like_true_agx.f32",
+        ]
+        let ci: u64 = 0u64
+        while ci < curve_bin_files.len() {
+            let bin_bytes = std.sys.Fs.read(vt_oracle_path(root, curve_bin_files[ci]))?
+            if bin_bytes.len() != 3168u64 {
+                std.sys.Stdio.eprintln("oracle ${curve_bin_files[ci]} length ${bin_bytes.len()}")
+                assert false
+            }
+            let curves = ViewCurves.from_baview01(bin_bytes)?
+            let applied = Vec.with_capacity<f32>(192u64)
+            let pi: u64 = 0u64
+            while pi < 64u64 {
+                let base = pi * 4u64
+                let rgb: [f32; 3] = [input[base], input[base + 1u64], input[base + 2u64]]
+                let out = ViewCurves.apply(curves, rgb)
+                applied.push(out[0])
+                applied.push(out[1])
+                applied.push(out[2])
+                pi += 1u64
+            }
+            let want_apply = vt_read_f32s(vt_oracle_path(root, curve_apply_files[ci]))?
+            vt_compare_fixture(curve_apply_files[ci], applied, want_apply)
+            let agx = DisplayView.new("AgX", "", 0.0f32, 1.0f32)?
+            let with_curves = DisplayView.with_curves(agx, curves)
+            let got_agx = vt_run_rgba(with_curves, input)?
+            let want_agx = vt_read_f32s(vt_oracle_path(root, curve_agx_files[ci]))?
+            vt_compare_fixture(curve_agx_files[ci], got_agx, want_agx)
+            ci += 1u64
+        }
+
+        // Straight alpha.
+        let straight_view = DisplayView.new("AgX", "", 0.0f32, 1.0f32)?
+        let got_straight = vt_run_straight(straight_view, input)?
+        let want_straight = vt_read_f32s(vt_oracle_path(root, "agx_straight_alpha.f32"))?
+        vt_compare_fixture("agx_straight_alpha.f32", got_straight, want_straight)
+    }
+}

@@ -1,0 +1,454 @@
+namespace ba_edit.meter
+
+// 48 kHz stereo metering: BS.1770 loudness, true peak and short decoded-lag
+// alignment. lag_samples > 0 means the decoded copy is late: decoded[i + lag]
+// lines up with reference[i], so drop that many samples from its head.
+
+/// Delivery rate and interleaved channel count.
+pub const SAMPLE_RATE: u32 = 48000u32
+pub const CHANNELS: u64 = 2u64
+
+// 42.7 ms windows (hop 512, max four), lag search +/-64, rivals within 16
+// samples are one peak. Floors: -60 dBFS mid silence, 0.5 correlation, 0.1 margin.
+priv const MTR_WINDOW: u64 = 2048u64
+priv const MTR_HOP: u64 = 512u64
+priv const MTR_WINDOWS: u64 = 4u64
+priv const MTR_MAX_LAG: u64 = 64u64
+priv const MTR_SEPARATION: i64 = 16i64
+priv const MTR_MIN_RMS: f64 = 0.001f64
+priv const MTR_MIN_CORRELATION: f64 = 0.5f64
+priv const MTR_MIN_MARGIN: f64 = 0.1f64
+
+/// One buffer's loudness and peaks.
+pub struct Meter {
+    pub sample_rate: u32
+    /// Frames measured; a frame is one left/right pair.
+    pub frames: u64
+    /// BS.1770-5 integrated LUFS; None where BS.1770 defines none, never -inf.
+    pub lufs: Option<f64>
+    /// True peak in dBTP (4x oversampled, unclamped); None for silence.
+    pub true_peak_dbtp: Option<f64>
+    /// Largest absolute sample, linear.
+    pub sample_peak: f32
+    /// Frame of the first sample reaching sample_peak (not an interleaved index).
+    pub peak_sample: u64
+    /// Channel-summed power RMS in dBFS; None for silence.
+    pub rms_dbfs: Option<f64>
+}
+
+/// Measure a 48 kHz stereo interleaved buffer; bad input is an error, never a guess.
+pub fn measure(pcm: [f32]) -> Meter fails { ba_edit.Error } {
+    measure_supported(pcm, 0u64, pcm.len() / CHANNELS)?
+}
+
+// Whole 100 ms hops of digital silence outside every 400 ms BS.1770
+// block touching the cue cannot pass the absolute gate. Keep a further
+// 100 ms for filter decay and preserve the original gating grid.
+pub fn measure_supported(pcm: [f32], support_start: u64, support_end: u64) -> Meter fails { ba_edit.Error } {
+    if pcm.is_empty() || pcm.len() % CHANNELS != 0u64 {
+        fail ba_edit.err("input must be a non-empty multiple of ${CHANNELS} samples")
+    }
+    let lo: u64 = (support_start / 4800u64).saturating_sub(5u64) * 4800u64
+    let hi_raw: u64 = ((support_end + 4799u64) / 4800u64 + 5u64) * 4800u64
+    let hi: u64 = std.num.min(hi_raw, pcm.len() / CHANNELS)
+    let levels = Levels.new(pcm.len() / CHANNELS)?
+    levels.push(pcm[lo * CHANNELS .. hi * CHANNELS], lo, CHANNELS)?
+    levels.finish(pcm.len() / CHANNELS)?
+}
+
+// Stream independent PCM24 taps on their record clock. Only the filter
+// history and a single strip block need to be resident for each worker.
+pub struct Levels {
+    priv analyser: EbuR128
+    priv peak: f32
+    priv frame: u64
+    priv sum: f64
+    pub clipped: u64
+}
+
+pub fn Levels.new(frames: u64) -> Levels fails { ba_edit.Error } {
+    // Integrated loudness is undefined before the first 400 ms gate.
+    let integrated: bool = frames >= 19200u64
+    let analyser = EbuR128.new(CHANNELS.to_u32(), SAMPLE_RATE, integrated, true) catch {
+        e => fail ba_edit.err_ctx("ebur128 analyser", e)
+    }
+    Levels {
+        analyser: analyser,
+        peak: 0.0f32,
+        frame: 0u64,
+        sum: 0.0f64,
+        clipped: 0u64
+    }
+}
+
+// Feed only the silent hops touching a possible gated block, aligned
+// as in measure_supported. No timeline-sized zero buffers.
+pub fn Levels.silence(mut l: Levels, frames: u64) -> () fails { ba_edit.Error } {
+    let zeros: Vec<f32> = Vec.filled<f32>(9600u64, 0.0f32)
+    let i: u64 = 0u64
+    while i < frames {
+        let take: u64 = std.num.min(frames - i, 4800u64)
+        let n: u64 = take * CHANNELS
+        l.analyser.add_frames_f32(zeros.view_of()[0u64 .. n])?
+        i += 4800u64
+    }
+}
+
+pub fn Levels.push(mut l: Levels, pcm: [f32], start: u64, channels: u64) -> () fails { ba_edit.Error } {
+    let index: u64 = 0u64
+    while index < pcm.len() {
+        let sample: f32 = pcm[index]
+        if !std.f32.is_finite(sample) {
+            fail ba_edit.err("non-finite sample at interleaved index ${index}")
+        }
+        let mag: f32 = std.f32.abs(sample)
+        if mag > l.peak {
+            l.peak = mag
+            l.frame = start + index / CHANNELS
+        }
+        if mag >= 0.999f32 && index % CHANNELS < channels {
+            l.clipped += 1u64
+        }
+        let value: f64 = sample.to_f64()
+        l.sum += value * value
+        index += 1u64
+    }
+    l.analyser.add_frames_f32(pcm) catch {
+        e => fail ba_edit.err_ctx("ebur128 input", e)
+    }
+}
+
+pub fn Levels.rms(l: Levels, frames: u64) -> Option<f64> {
+    if l.sum > 0.0f64 {
+        .Some(10.0f64 * std.f64.log10(l.sum / (frames * CHANNELS).to_f64()))
+    } else {
+        .None
+    }
+}
+
+pub fn Levels.finish(move l: Levels, frames: u64) -> Meter fails { ba_edit.Error } {
+    let gated: Option<f64> = if frames < 19200u64 {
+        .None
+    } else {
+        let lu = l.analyser.loudness_global() catch {
+            e => fail ba_edit.err_ctx("ebur128 loudness", e)
+        }
+        if std.f64.is_finite(lu) {
+            .Some(lu)
+        } else {
+            .None
+        }
+    }
+    // Drain the interpolation FIR without changing BS.1770 gating.
+    let drain: Vec<f32> = Vec.filled<f32>(64u64, 0.0f32)
+    l.analyser.add_frames_f32(drain)?
+    let tp0: f64 = l.analyser.true_peak(0u32)?
+    let tp1: f64 = l.analyser.true_peak(1u32)?
+    let true_peak: f64 = std.f64.max(tp0, tp1)
+    let tp_dbtp: Option<f64> = if true_peak > 0.0f64 {
+        .Some(20.0f64 * std.f64.log10(true_peak))
+    } else {
+        .None
+    }
+    let rms_dbfs: Option<f64> = l.rms(frames)
+    Meter {
+        sample_rate: SAMPLE_RATE,
+        frames: frames,
+        lufs: gated,
+        true_peak_dbtp: tp_dbtp,
+        sample_peak: l.peak,
+        peak_sample: l.frame,
+        rms_dbfs: rms_dbfs
+    }
+}
+
+pub fn Meter.report(m: Meter, start: u64, end: u64, clipped: u64) -> std.json.Value {
+    let peak: f64 = m.sample_peak.to_f64()
+    let peak_dbfs: Option<f64> = if peak > 0.0f64 {
+        .Some(20.0f64 * std.f64.log10(peak))
+    } else {
+        .None
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(10u64)
+    pairs.push(("start_sample", ba_edit.j_u64(start)))
+    pairs.push(("end_sample", ba_edit.j_u64(end)))
+    pairs.push(("start_s", ba_edit.j_f64(start.to_f64() / 48000.0f64)))
+    pairs.push(("end_s", ba_edit.j_f64(end.to_f64() / 48000.0f64)))
+    pairs.push(("peak_dbfs", mtr_opt_f64_json(peak_dbfs)))
+    pairs.push(("dbtp", mtr_opt_f64_json(m.true_peak_dbtp)))
+    pairs.push(("rms_dbfs", mtr_opt_f64_json(m.rms_dbfs)))
+    pairs.push(("lufs", mtr_opt_f64_json(m.lufs)))
+    pairs.push(("peak_sample", ba_edit.j_u64(m.peak_sample)))
+    pairs.push(("clipped_samples", ba_edit.j_u64(clipped)))
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+pub fn Meter.to_json(m: Meter) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("sample_rate", ba_edit.j_u32(m.sample_rate)))
+    pairs.push(("frames", ba_edit.j_u64(m.frames)))
+    pairs.push(("lufs", mtr_opt_f64_json(m.lufs)))
+    pairs.push(("true_peak_dbtp", mtr_opt_f64_json(m.true_peak_dbtp)))
+    pairs.push(("sample_peak", ba_edit.j_f32(m.sample_peak)))
+    pairs.push(("peak_sample", ba_edit.j_u64(m.peak_sample)))
+    pairs.push(("rms_dbfs", mtr_opt_f64_json(m.rms_dbfs)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Meter.to_value_json(m: Meter) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("sample_rate", ba_edit.j_u32(m.sample_rate)))
+    pairs.push(("frames", ba_edit.j_u64(m.frames)))
+    pairs.push(("lufs", mtr_opt_f64_json(m.lufs)))
+    pairs.push(("true_peak_dbtp", mtr_opt_f64_json(m.true_peak_dbtp)))
+    pairs.push(("sample_peak", ba_edit.j_f64(m.sample_peak.to_f64())))
+    pairs.push(("peak_sample", ba_edit.j_u64(m.peak_sample)))
+    pairs.push(("rms_dbfs", mtr_opt_f64_json(m.rms_dbfs)))
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+/// One window's decoded-vs-reference lag.
+pub struct Alignment {
+    /// Window start in reference frames.
+    pub at: u64
+    pub frames: u64
+    /// Signed delay in samples, positive when late; None if silent, weak or ambiguous.
+    pub lag_samples: Option<i32>
+    /// Pearson correlation at the reported lag; 0.0 when nothing was measured.
+    pub confidence: f32
+}
+
+pub fn Alignment.to_json(a: Alignment) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("at", ba_edit.j_u64(a.at)))
+    pairs.push(("frames", ba_edit.j_u64(a.frames)))
+    pairs.push(("lag_samples", mtr_opt_i32_json(a.lag_samples)))
+    pairs.push(("confidence", ba_edit.j_f32(a.confidence)))
+    ba_edit.j_obj(move pairs)
+}
+
+/// Align a decoded stereo buffer: the loudest 2048-frame window of each of up to
+/// four equal segments is correlated at every lag in [-64, +64] using one
+/// common overlap. A window is measured only when its correlation reaches 0.5
+/// and beats every distinct rival peak 16+ samples away by 0.1, so silence, tones, loops and
+/// unrelated audio report None instead of a confident shift.
+pub fn alignment(reference: [f32], decoded: [f32]) -> Vec<Alignment> fails { ba_edit.Error } {
+    mtr_check_pcm(reference, "reference")?
+    mtr_check_pcm(decoded, "decoded")?
+    let frames: u64 = std.num.min(reference.len(), decoded.len()) / CHANNELS
+    if frames < 256u64 {
+        let single = Vec.with_capacity<Alignment>(1u64)
+        single.push(mtr_unmeasured(0u64, frames))
+        return single
+    }
+    let spans = Vec.new<(u64, u64)>()
+    let margin: u64 = MTR_MAX_LAG
+    let usable: u64 = frames - 2u64 * margin
+    if usable <= MTR_WINDOW {
+        spans.push((margin, usable))
+    } else {
+        let tail = reference[margin * CHANNELS .. (margin + usable) * CHANNELS]
+        let energy = mtr_hop_energy(tail, usable)
+        let count: u64 = std.num.min(usable / MTR_WINDOW, MTR_WINDOWS)
+        let segment: u64 = usable / count / MTR_HOP
+        let index: u64 = 0u64
+        while index < count {
+            let first: u64 = index * segment
+            let last: u64 = (index + 1u64) * segment - MTR_WINDOW / MTR_HOP
+            let wcount: u64 = MTR_WINDOW / MTR_HOP
+            let best: u64 = first
+            let loudest: f64 = 0.0f64
+            let init: u64 = first
+            while init < first + wcount {
+                loudest += energy[init]
+                init += 1u64
+            }
+            let sum: f64 = loudest
+            let block: u64 = first + 1u64
+            while block <= last {
+                sum += energy[block + wcount - 1u64] - energy[block - 1u64]
+                if sum > loudest {
+                    best = block
+                    loudest = sum
+                }
+                block += 1u64
+            }
+            if loudest >= MTR_MIN_RMS * MTR_MIN_RMS * MTR_WINDOW.to_f64() {
+                spans.push((margin + best * MTR_HOP, MTR_WINDOW))
+            }
+            index += 1u64
+        }
+    }
+    if spans.is_empty() {
+        let single = Vec.with_capacity<Alignment>(1u64)
+        single.push(mtr_unmeasured(0u64, frames))
+        return single
+    }
+    let result = Vec.with_capacity<Alignment>(spans.len())
+    let si: u64 = 0u64
+    while si < spans.len() {
+        let span = spans[si]
+        result.push(mtr_analyse(reference, decoded, span.0, span.1))
+        si += 1u64
+    }
+    result
+}
+
+priv fn mtr_check_pcm(pcm: [f32], name: str) -> () fails { ba_edit.Error } {
+    if pcm.len() % CHANNELS != 0u64 {
+        fail ba_edit.err("${name} is not finite whole stereo frames")
+    }
+    let i: u64 = 0u64
+    while i < pcm.len() {
+        if !std.f32.is_finite(pcm[i]) {
+            fail ba_edit.err("${name} is not finite whole stereo frames")
+        }
+        i += 1u64
+    }
+}
+
+priv fn mtr_unmeasured(at: u64, frames: u64) -> Alignment {
+    Alignment {
+        at: at,
+        frames: frames,
+        lag_samples: .None,
+        confidence: 0.0f32
+    }
+}
+
+/// Mono sum of one interleaved frame.
+priv fn mtr_mid(pcm: [f32], frame: u64) -> f64 {
+    0.5f64 * (pcm[frame * CHANNELS].to_f64() + pcm[frame * CHANNELS + 1u64].to_f64())
+}
+
+priv fn mtr_hop_energy(pcm: [f32], frames: u64) -> Vec<f64> {
+    let buckets: u64 = (frames + MTR_HOP - 1u64) / MTR_HOP
+    let energy: Vec<f64> = Vec.filled<f64>(buckets, 0.0f64)
+    let frame: u64 = 0u64
+    while frame < frames {
+        let value: f64 = mtr_mid(pcm, frame)
+        energy[frame / MTR_HOP] += value * value
+        frame += 1u64
+    }
+    energy
+}
+
+priv fn mtr_correlation(reference: [f32], decoded: [f32], at: u64, shift: u64, frames: u64) -> f64 {
+    let sr: f64 = 0.0f64
+    let sd: f64 = 0.0f64
+    let srr: f64 = 0.0f64
+    let sdd: f64 = 0.0f64
+    let srd: f64 = 0.0f64
+    let offset: u64 = 0u64
+    while offset < frames {
+        let r: f64 = mtr_mid(reference, at + offset)
+        let d: f64 = mtr_mid(decoded, shift + offset)
+        sr += r
+        sd += d
+        srr += r * r
+        sdd += d * d
+        srd += r * d
+        offset += 1u64
+    }
+    let n: f64 = frames.to_f64()
+    let spread: f64 = std.f64.sqrt((srr - sr * sr / n) * (sdd - sd * sd / n))
+    if spread <= 0.0f64 {
+        return 0.0f64
+    }
+    std.f64.clamp((srd - sr * sd / n) / spread, -1.0f64, 1.0f64)
+}
+
+priv fn mtr_analyse(reference: [f32], decoded: [f32], at: u64, frames: u64) -> Alignment {
+    let values: [f64; 129] = [0.0f64; 129]
+    let i: u64 = 0u64
+    while i < 129u64 {
+        values[i] = mtr_correlation(reference, decoded, at, at + i - MTR_MAX_LAG, frames)
+        i += 1u64
+    }
+    let peak: u64 = 0u64
+    let best: f64 = values[0]
+    let p: u64 = 1u64
+    while p < 129u64 {
+        if mtr_total_cmp(values[p], best) >= 0 {
+            peak = p
+            best = values[p]
+        }
+        p += 1u64
+    }
+    // Broad transients have a broad correlation lobe. Its shoulders are
+    // not separate matches; compare other maxima and the search boundaries.
+    let rival: f64 = std.f64.NEG_INFINITY
+    let r: u64 = 0u64
+    while r < 129u64 {
+        let diff: i64 = r.to_i64() - peak.to_i64()
+        let adiff: i64 = if diff < 0i64 { -diff } else { diff }
+        if adiff >= MTR_SEPARATION {
+            let v: f64 = values[r]
+            let boundary: bool = if r == 0u64 || r + 1u64 == 129u64 {
+                true
+            } else {
+                v >= values[r - 1u64] && v >= values[r + 1u64]
+            }
+            if boundary && v > rival {
+                rival = v
+            }
+        }
+        r += 1u64
+    }
+    let lag: i64 = peak.to_i64() - MTR_MAX_LAG.to_i64()
+    let equal_count: u64 = 0u64
+    let c: u64 = 0u64
+    while c < 129u64 {
+        if values[c] == best {
+            equal_count += 1u64
+        }
+        c += 1u64
+    }
+    let measured: bool = best >= MTR_MIN_CORRELATION
+        && std.f64.is_finite(rival)
+        && best - rival >= MTR_MIN_MARGIN
+        && equal_count == 1u64
+    let lag_samples: Option<i32> = if measured { .Some(lag.to_i32()) } else { .None }
+    let confidence: f32 = if measured { best.to_f32() } else { 0.0f32 }
+    Alignment {
+        at: at,
+        frames: frames,
+        lag_samples: lag_samples,
+        confidence: confidence
+    }
+}
+
+priv fn mtr_total_key(x: f64) -> i64 {
+    let bits: u64 = std.f64.to_bits(x)
+    if (bits >> 63u64) != 0u64 {
+        (bits ^ 0x7fffffffffffffffu64).to_i64()
+    } else {
+        bits.to_i64()
+    }
+}
+
+priv fn mtr_total_cmp(a: f64, b: f64) -> i32 {
+    let ka: i64 = mtr_total_key(a)
+    let kb: i64 = mtr_total_key(b)
+    if ka < kb {
+        return -1i32
+    }
+    if ka > kb {
+        return 1i32
+    }
+    0i32
+}
+
+priv fn mtr_opt_f64_json(o: Option<f64>) -> std.json.Value {
+    match o {
+        .Some(v) => ba_edit.j_f64(v),
+        .None => ba_edit.j_null()
+    }
+}
+
+priv fn mtr_opt_i32_json(o: Option<i32>) -> std.json.Value {
+    match o {
+        .Some(v) => ba_edit.j_i32(v),
+        .None => ba_edit.j_null()
+    }
+}

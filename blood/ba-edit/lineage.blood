@@ -1,0 +1,2924 @@
+namespace ba_edit.lineage
+
+// Shot sources are working files, not timeline revisions. Keep their pins
+// beside the journal; only an author save (or the first render) can advance a
+// pin. Never elect a source by mtime, directory order or a stale scene's
+// render. Exact port of crates/ba-edit/src/lineage.rs.
+
+priv const ln_INDEX: str = ".baku-edit/lineage.json"
+priv const ln_RECIPE_SMALL: u64 = 1048576u64
+
+pub struct CheckedOut {
+    pub info: std.json.Value
+}
+
+pub fn CheckedOut.new(info: std.json.Value) -> CheckedOut {
+    CheckedOut { info: info.clone() }
+}
+
+pub fn CheckedOut.to_json(c: CheckedOut) -> std.json.Value {
+    c.info.clone()
+}
+
+pub fn CheckedOut.message(c: CheckedOut) -> str {
+    lnl_checked_out_message(c.info)
+}
+
+pub fn CheckedOut.error(c: CheckedOut) -> ba_edit.Error {
+    ba_edit.err(lnl_checked_out_message(c.info))
+}
+
+pub struct Inputs {
+    pub libraries: Vec<str>
+    pub caches: Vec<Fluid>
+}
+
+pub fn Inputs.new() -> Inputs {
+    Inputs { libraries: Vec.new<str>(), caches: Vec.new<Fluid>() }
+}
+
+pub fn Inputs.default() -> Inputs {
+    Inputs.new()
+}
+
+pub struct Fluid {
+    pub path: str
+    pub spray: bool
+    pub frames: Vec<i32>
+}
+
+pub fn Fluid.new(path: str, spray: bool, move frames: Vec<i32>) -> Fluid {
+    Fluid { path: path.clone(), spray: spray, frames: frames }
+}
+
+priv struct ln_Cache {
+    dir: str
+    through: Option<i64>
+    frames: Map<str, str>
+    expected: Vec<str>
+    recipe: Option<ln_Recipe>
+}
+
+priv struct ln_Recipe {
+    config: std.json.Value
+    blake3: str
+}
+
+priv struct ln_Dependencies {
+    libraries: Map<str, str>
+    caches: Vec<ln_Cache>
+}
+
+priv struct ln_Source {
+    path: str
+    blake3: str
+    dependencies: ln_Dependencies
+}
+
+priv struct ln_Shot {
+    current: ln_Source
+    history: Map<str, ln_Source>
+}
+
+priv enum ln_Shape {
+    Null,
+    Other,
+    Liquid
+}
+
+priv struct ln_Timing {
+    frame_start: Option<i64>
+    frame_end: Option<i64>
+    stride: Option<i64>
+}
+
+// ---- generic value helpers -------------------------------------------------
+
+priv fn ln_val_pairs(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    match v {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let out = Vec.with_capacity<(str, std.json.Value)>(ks.len())
+            let i: u64 = 0u64
+            while i < ks.len() {
+                out.push((ks[i].clone(), vs[i].clone()))
+                i += 1u64
+            }
+            out
+        },
+        _ => Vec.new<(str, std.json.Value)>()
+    }
+}
+
+priv fn ln_sort_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let out = Vec.with_capacity<std.json.Value>(xs.len())
+            let i: u64 = 0u64
+            while i < xs.len() {
+                out.push(ln_sort_value(xs[i].clone()))
+                i += 1u64
+            }
+            ba_edit.j_arr(move out)
+        },
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(ks.len())
+            let i: u64 = 0u64
+            while i < ks.len() {
+                pairs.push((ks[i].clone(), ln_sort_value(vs[i].clone())))
+                i += 1u64
+            }
+            ba_edit.j_obj_sorted(move pairs)
+        },
+        .Null => ba_edit.j_null(),
+        .Bool { value } => ba_edit.j_bool(value),
+        .Number { value } => .Number { value: value.clone() },
+        .Str { value } => ba_edit.j_str(value.clone())
+    }
+}
+
+priv fn ln_json_has_key(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { .. } => ba_edit.j_has(v, key),
+        _ => false
+    }
+}
+
+// ---- path helpers ----------------------------------------------------------
+
+priv fn ln_rel_text(path: str) -> str {
+    if std.path.host_flavor() is .Posix {
+        return path.clone()
+    }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < path.len() {
+        let c = path.byte(i)
+        if c == 0x5cu8 {
+            b.push_byte(0x2fu8)
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    let s: str = try { std.text.from_utf8_slice(b.view_of())? } catch { std.Malformed { .. } => path.clone() }
+    s
+}
+
+priv fn ln_absolute(path: str) -> str needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    if ba_edit.path_is_abs(path) {
+        return path.clone()
+    }
+    let cwd = std.sys.Fs.resolve(".") catch { e => fail ba_edit.io_err(e) }
+    std.path.anchor_in(std.path.host_flavor(), cwd, path)
+}
+
+priv fn ln_strip_prefix(base: str, path: str) -> Option<str> {
+    if base.is_empty() {
+        return .Some(path.clone())
+    }
+    if path == base {
+        return .Some("")
+    }
+    if !path.starts_with(base) {
+        return .None
+    }
+    let bl = base.len()
+    let ends_sep = ba_edit.path_is_sep(base.byte(bl - 1u64))
+    let start: u64 = 0u64
+    if ends_sep {
+        start = bl
+    } else if path.len() > bl && ba_edit.path_is_sep(path.byte(bl)) {
+        start = bl + 1u64
+    } else {
+        return .None
+    }
+    while start < path.len() && ba_edit.path_is_sep(path.byte(start)) {
+        start += 1u64
+    }
+    .Some(path[start..path.len()].clone())
+}
+
+priv fn ln_has_parent_segment(path: str) -> bool {
+    let n = path.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let sep = if at_end { true } else { ba_edit.path_is_sep(path.byte(i)) }
+        if sep {
+            if i > start {
+                if path[start..i] == ".." {
+                    return true
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ln_has_component_ci(path: str, target: str) -> bool {
+    let n = path.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let sep = if at_end { true } else { ba_edit.path_is_sep(path.byte(i)) }
+        if sep {
+            if i > start {
+                if std.text.eq_ignore_ascii_case(path[start..i], target) {
+                    return true
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ln_component_count(path: str) -> u64 {
+    let count: u64 = 0u64
+    if ba_edit.path_is_abs(path) {
+        count = 1u64
+    }
+    let n = path.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let sep = if at_end { true } else { ba_edit.path_is_sep(path.byte(i)) }
+        if sep {
+            if i > start {
+                if path[start..i] != "." {
+                    count += 1u64
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn ln_has_ext_ci(path: str, ext: str) -> bool {
+    match ba_edit.path_ext(path) {
+        .Some(e) => std.text.eq_ignore_ascii_case(e, ext),
+        .None => false
+    }
+}
+
+priv fn ln_is_sequence_manifest(path: str) -> bool {
+    match ba_edit.path_file_name(path) {
+        .Some(name) => name == "sequence.json",
+        .None => false
+    }
+}
+
+priv fn ln_exists(path: str) -> bool needs { ba_edit.EditOs } {
+    let r: Result<ba_edit.FileId, ba_edit.Error> = try ba_edit.os_stat(path)
+    match move r {
+        .Ok(_) => true,
+        .Err(_) => false
+    }
+}
+
+priv fn ln_is_file(path: str) -> bool needs { ba_edit.EditOs } {
+    let r: Result<ba_edit.FileId, ba_edit.Error> = try ba_edit.os_stat(path)
+    match move r {
+        .Ok(fid) => fid.is_file,
+        .Err(_) => false
+    }
+}
+
+priv fn ln_is_dir(path: str) -> bool needs { ba_edit.EditOs } {
+    let r: Result<ba_edit.FileId, ba_edit.Error> = try ba_edit.os_stat(path)
+    match move r {
+        .Ok(fid) => fid.is_dir,
+        .Err(_) => false
+    }
+}
+
+priv fn ln_is_control(c: u32) -> bool {
+    c <= 0x1fu32 || (c >= 0x7fu32 && c <= 0x9fu32)
+}
+
+priv fn ln_component(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > 256u64 {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == 0x2fu8 || b == 0x5cu8 || b == 0x3au8 || b == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    for c in std.text.chars(name) {
+        let u: u32 = c
+        if ln_is_control(u) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ln_ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    let start = s.len() - suffix.len()
+    if !s.is_char_boundary(start) {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(s[start..s.len()], suffix)
+}
+
+priv fn ln_checked(project: ba_edit.Project, name: str) -> str needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    if !ba_edit.scoped_check_rel(name) {
+        fail ba_edit.err("invalid lineage path: ${name}")
+    }
+    project.local(ba_edit.path_join(project.root.clone(), name))?
+}
+
+priv fn ln_checked_is_dir(project: ba_edit.Project, name: str) -> bool needs { std.sys.Fs, ba_edit.EditOs } {
+    let r: Result<bool, ba_edit.Error> = try {
+        let path = ln_checked(project, name)?
+        let fid = ba_edit.os_stat(path)?
+        fid.is_dir
+    }
+    match move r {
+        .Ok(v) => v,
+        .Err(_) => false
+    }
+}
+
+// ---- locking and environment ----------------------------------------------
+
+priv fn ln_lock(project: ba_edit.Project) -> ba_edit.OsLock needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    project.verify_root()?
+    let path = ln_checked(project, ".baku-edit/lineage.lock")?
+    ba_edit.os_lock_exclusive(path, false)?
+}
+
+priv fn ln_no_auto_bake() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BAKU_NO_AUTO_BAKE") is .Some(v) {
+        return v == "1"
+    }
+    false
+}
+
+priv fn ln_strict_env() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BAKU_STRICT_CANONICAL") is .Some(v) {
+        return v == "1"
+    }
+    false
+}
+
+// ---- JSON serialization: lineage.json -------------------------------------
+
+priv fn ln_recipe_to_json(r: ln_Recipe) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    if !ba_edit.j_is_null(r.config.clone()) {
+        pairs.push(("config", r.config.clone()))
+    }
+    pairs.push(("blake3", ba_edit.j_str(r.blake3.clone())))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn ln_str_map_to_json(m: Map<str, str>) -> std.json.Value {
+    let entries = m.entries()
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        pairs.push((entries[i].0.clone(), ba_edit.j_str(entries[i].1.clone())))
+        i += 1u64
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn ln_cache_to_json(c: ln_Cache) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+    pairs.push(("dir", ba_edit.j_str(c.dir.clone())))
+    let through_v = if c.through is .Some(v) {
+        ba_edit.j_i64(v)
+    } else {
+        ba_edit.j_null()
+    }
+    pairs.push(("through", through_v))
+    pairs.push(("frames", ln_str_map_to_json(c.frames)))
+    pairs.push(("expected", ba_edit.j_str_arr(c.expected.view_of())))
+    if c.recipe is .Some(rec) {
+        pairs.push(("recipe", ln_recipe_to_json(rec.clone())))
+    }
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn ln_dependencies_to_json(d: ln_Dependencies) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("libraries", ln_str_map_to_json(d.libraries)))
+    let caches_v = Vec.with_capacity<std.json.Value>(d.caches.len())
+    let i: u64 = 0u64
+    while i < d.caches.len() {
+        caches_v.push(ln_cache_to_json(d.caches[i].clone()))
+        i += 1u64
+    }
+    pairs.push(("caches", ba_edit.j_arr(move caches_v)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn ln_source_to_json(s: ln_Source) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("path", ba_edit.j_str(s.path.clone())))
+    pairs.push(("blake3", ba_edit.j_str(s.blake3.clone())))
+    pairs.push(("dependencies", ln_dependencies_to_json(s.dependencies)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn ln_source_map_to_json(m: Map<str, ln_Source>) -> std.json.Value {
+    let entries = m.entries()
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        pairs.push((entries[i].0.clone(), ln_source_to_json(entries[i].1.clone())))
+        i += 1u64
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn ln_shot_to_json(s: ln_Shot) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("current", ln_source_to_json(s.current)))
+    pairs.push(("history", ln_source_map_to_json(s.history)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn ln_index_to_json(index: Map<str, ln_Shot>) -> std.json.Value {
+    let entries = index.entries()
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        pairs.push((entries[i].0.clone(), ln_shot_to_json(entries[i].1.clone())))
+        i += 1u64
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+// ---- JSON parsing: lineage.json -------------------------------------------
+
+priv fn ln_str_map_from_json(v: std.json.Value) -> Map<str, str> fails { ba_edit.Error } {
+    match v {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let out = Map.new<str, str>()
+            let i: u64 = 0u64
+            while i < ks.len() {
+                let k: str = ks[i].clone()
+                let val = ba_edit.j_as_str(vs[i].clone())?
+                out.insert(k, val)
+                i += 1u64
+            }
+            out
+        },
+        _ => fail ba_edit.err("expected object")
+    }
+}
+
+priv fn ln_recipe_from_json(v: std.json.Value) -> ln_Recipe fails { ba_edit.Error } {
+    if !v.is_object() {
+        fail ba_edit.err("expected object")
+    }
+    let cfg_opt = ba_edit.j_get(v.clone(), "config")
+    let config_raw: std.json.Value = match move cfg_opt {
+        .Some(c) => c,
+        .None => ba_edit.j_null()
+    }
+    let config_v = ln_sort_value(config_raw)
+    let blake3 = ba_edit.j_req_str(v, "blake3")?
+    ln_Recipe { config: config_v, blake3: blake3 }
+}
+
+priv fn ln_cache_from_json(v: std.json.Value) -> ln_Cache fails { ba_edit.Error } {
+    if !v.is_object() {
+        fail ba_edit.err("expected object")
+    }
+    let dir = ba_edit.j_req_str(v.clone(), "dir")?
+    let through = ba_edit.j_opt_i64(v.clone(), "through")?
+    let frames = ln_str_map_from_json(ba_edit.j_req(v.clone(), "frames")?)?
+    let expected = ba_edit.j_as_str_arr(ba_edit.j_req(v.clone(), "expected")?)?
+    let recipe_opt: Option<ln_Recipe> = .None
+    let rec_opt: Option<std.json.Value> = ba_edit.j_get(v, "recipe")
+    match move rec_opt {
+        .Some(rv) => {
+            if !ba_edit.j_is_null(rv.clone()) {
+                recipe_opt = .Some(ln_recipe_from_json(rv)?)
+            }
+        },
+        .None => {}
+    }
+    ln_Cache {
+        dir: dir,
+        through: through,
+        frames: frames,
+        expected: expected,
+        recipe: recipe_opt
+    }
+}
+
+priv fn ln_dependencies_from_json(v: std.json.Value) -> ln_Dependencies fails { ba_edit.Error } {
+    if !v.is_object() {
+        fail ba_edit.err("expected object")
+    }
+    let libraries = ln_str_map_from_json(ba_edit.j_req(v.clone(), "libraries")?)?
+    let caches_v = ba_edit.j_req(v.clone(), "caches")?
+    let arr = ba_edit.j_as_arr(caches_v)?
+    let caches = Vec.with_capacity<ln_Cache>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        caches.push(ln_cache_from_json(arr[i].clone())?)
+        i += 1u64
+    }
+    ln_Dependencies { libraries: libraries, caches: caches }
+}
+
+priv fn ln_source_from_json(v: std.json.Value) -> ln_Source fails { ba_edit.Error } {
+    if !v.is_object() {
+        fail ba_edit.err("expected object")
+    }
+    let path = ba_edit.j_req_str(v.clone(), "path")?
+    let blake3 = ba_edit.j_req_str(v.clone(), "blake3")?
+    let dependencies = ln_dependencies_from_json(ba_edit.j_req(v, "dependencies")?)?
+    ln_Source { path: path, blake3: blake3, dependencies: dependencies }
+}
+
+priv fn ln_source_map_from_json(v: std.json.Value) -> Map<str, ln_Source> fails { ba_edit.Error } {
+    match v {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let out = Map.new<str, ln_Source>()
+            let i: u64 = 0u64
+            while i < ks.len() {
+                let k: str = ks[i].clone()
+                let src = ln_source_from_json(vs[i].clone())?
+                out.insert(k, src)
+                i += 1u64
+            }
+            out
+        },
+        _ => fail ba_edit.err("expected object")
+    }
+}
+
+priv fn ln_shot_from_json(v: std.json.Value) -> ln_Shot fails { ba_edit.Error } {
+    if !v.is_object() {
+        fail ba_edit.err("expected object")
+    }
+    let current = ln_source_from_json(ba_edit.j_req(v.clone(), "current")?)?
+    let history = ln_source_map_from_json(ba_edit.j_req(v, "history")?)?
+    ln_Shot { current: current, history: history }
+}
+
+priv fn ln_index_from_json(v: std.json.Value) -> Map<str, ln_Shot> fails { ba_edit.Error } {
+    match v {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let out = Map.new<str, ln_Shot>()
+            let i: u64 = 0u64
+            while i < ks.len() {
+                let k: str = ks[i].clone()
+                let shot = ln_shot_from_json(vs[i].clone())?
+                out.insert(k, shot)
+                i += 1u64
+            }
+            out
+        },
+        _ => fail ba_edit.err("expected object")
+    }
+}
+
+// ---- index ----------------------------------------------------------------
+
+priv fn ln_read(project: ba_edit.Project) -> Map<str, ln_Shot> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let file = ln_checked(project, ln_INDEX)?
+    if !ln_exists(file.clone()) {
+        return Map.new<str, ln_Shot>()
+    }
+    let bytes = project.read_local(file, std.u64.MAX)?
+    let v = ba_edit.j_parse_bytes(bytes.view_of())?
+    ln_index_from_json(v)?
+}
+
+priv fn ln_write(project: ba_edit.Project, index: Map<str, ln_Shot>) needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    project.verify_root()?
+    let path = ln_checked(project, ln_INDEX)?
+    let data = ba_edit.j_encode_bytes(ln_index_to_json(index))
+    ba_edit.os_atomic_write(path, data.view_of(), true)?
+}
+
+priv fn ln_scoped_blake3(project: ba_edit.Project, rel: str, limit: u64) -> str needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let (hash, len) = project.hash_local_blake3(rel, limit)?
+    if len == 0u64 {
+        fail ba_edit.err("empty file")
+    }
+    hash
+}
+
+priv fn ln_digest(project: ba_edit.Project, name: str) -> str needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let valid = ln_checked(project, name)?
+    let hash: str = try {
+        ln_scoped_blake3(project, valid, project.read_limit)?
+    } catch { e => fail ba_edit.err_ctx("missing or unreadable source: ${name}", e) }
+    hash
+}
+
+priv fn ln_digest_opt(project: ba_edit.Project, name: str) -> Option<str> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } {
+    let r: Result<str, ba_edit.Error> = try ln_digest(project, name)
+    match move r {
+        .Ok(h) => .Some(h),
+        .Err(_) => .None
+    }
+}
+
+// ---- recipe safety and capture --------------------------------------------
+
+priv fn ln_shape_value(v: std.json.Value) -> ln_Shape fails { ba_edit.Error } {
+    match v {
+        .Null => ln_Shape.Null,
+        .Bool { .. } => ln_Shape.Other,
+        .Number { .. } => ln_Shape.Other,
+        .Str { value } => {
+            let n = value.len()
+            let i: u64 = 0u64
+            while i < n {
+                let c = value.byte(i)
+                if c == 0x2fu8 || c == 0x5cu8 || c == 0x3au8 || c == 0u8 {
+                    fail ba_edit.err("path in recipe")
+                }
+                i += 1u64
+            }
+            if value == ".." {
+                fail ba_edit.err("path in recipe")
+            }
+            ln_Shape.Other
+        },
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let i: u64 = 0u64
+            while i < xs.len() {
+                let _ = ln_shape_value(xs[i].clone())?
+                i += 1u64
+            }
+            ln_Shape.Other
+        },
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let shape = ln_Shape.Other
+            let i: u64 = 0u64
+            while i < ks.len() {
+                let key: str = ks[i].clone()
+                let unsafe_key = key.ends_with("_dir")
+                    || key == "path"
+                    || key == "action"
+                    || key == "textures"
+                    || key == "bake_uv"
+                    || key == "playback"
+                    || key == "overwrite"
+                    || key == "gpu_fluid"
+                    || key == "wetting"
+                    || key == "shallow_water"
+                if unsafe_key {
+                    fail ba_edit.err("unsafe recipe option")
+                }
+                let child = ln_shape_value(vs[i].clone())?
+                let child_non_null = match child {
+                    .Null => false,
+                    _ => true
+                }
+                if child_non_null
+                    && (key == "scenario" || key == "scene" || key == "preset" || key == "emitters")
+                {
+                    shape = ln_Shape.Liquid
+                }
+                i += 1u64
+            }
+            shape
+        }
+    }
+}
+
+pub fn safe_recipe(config: std.json.Value) -> bool {
+    let r: Result<ln_Shape, ba_edit.Error> = try ln_shape_value(config)
+    match move r {
+        .Ok(s) => match s {
+            .Liquid => true,
+            _ => false
+        },
+        .Err(_) => false
+    }
+}
+
+priv fn ln_canonical_recipe(v: std.json.Value) -> std.json.Value {
+    let r: Result<std.json.Value, ba_edit.Error> = try ba_edit.j_canonical_serde_value(v)
+    match move r {
+        .Ok(c) => c,
+        .Err(_) => ba_edit.j_null()
+    }
+}
+
+priv fn ln_fluid_shape(bytes: [u8]) -> (ln_Shape, str) {
+    let hash = ba_edit.blake3_hex(bytes)
+    let parsed: Result<std.json.Value, ba_edit.Error> = try ba_edit.j_parse_bytes(bytes)
+    let shape: ln_Shape = match move parsed {
+        .Ok(v) => {
+            let cr: Result<std.json.Value, ba_edit.Error> = try ba_edit.j_canonical_serde_value(v)
+            match move cr {
+                .Ok(c) => {
+                    let r: Result<ln_Shape, ba_edit.Error> = try ln_shape_value(c)
+                    match move r {
+                        .Ok(s) => s,
+                        .Err(_) => ln_Shape.Null
+                    }
+                },
+                .Err(_) => ln_Shape.Null
+            }
+        },
+        .Err(_) => ln_Shape.Null
+    }
+    (shape, hash)
+}
+
+priv fn ln_timing_validate(v: std.json.Value) -> bool {
+    match ln_timing_fields(v) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn ln_output_stride(v: std.json.Value) -> Option<Option<i64>> {
+    if !v.is_object() {
+        return .None
+    }
+    let pairs = ln_val_pairs(v)
+    let seen_stride = false
+    let stride: Option<i64> = .None
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let key = pairs[i].0.clone()
+        if key == "stride" {
+            if seen_stride {
+                return .None
+            }
+            seen_stride = true
+            let val = pairs[i].1.clone()
+            if !ba_edit.j_is_null(val.clone()) {
+                let r: Result<i64, ba_edit.Error> = try ba_edit.j_as_i64(val)
+                match move r {
+                    .Ok(n) => stride = .Some(n),
+                    .Err(_) => return .None
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Some(stride)
+}
+
+priv fn ln_timing_fields(v: std.json.Value) -> Option<ln_Timing> {
+    if !v.is_object() {
+        return .None
+    }
+    let pairs = ln_val_pairs(v)
+    let seen_seq = false
+    let seen_fs = false
+    let seen_fe = false
+    let seen_out = false
+    let fs: Option<i64> = .None
+    let fe: Option<i64> = .None
+    let stride: Option<i64> = .None
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let key = pairs[i].0.clone()
+        let val = pairs[i].1.clone()
+        if key == "sequence" {
+            if seen_seq {
+                return .None
+            }
+            seen_seq = true
+            if !ba_edit.j_is_null(val.clone()) {
+                if !ln_timing_validate(val) {
+                    return .None
+                }
+            }
+        } else if key == "frame_start" {
+            if seen_fs {
+                return .None
+            }
+            seen_fs = true
+            if !ba_edit.j_is_null(val.clone()) {
+                let r: Result<i64, ba_edit.Error> = try ba_edit.j_as_i64(val)
+                match move r {
+                    .Ok(n) => fs = .Some(n),
+                    .Err(_) => return .None
+                }
+            }
+        } else if key == "frame_end" {
+            if seen_fe {
+                return .None
+            }
+            seen_fe = true
+            if !ba_edit.j_is_null(val.clone()) {
+                let r: Result<i64, ba_edit.Error> = try ba_edit.j_as_i64(val)
+                match move r {
+                    .Ok(n) => fe = .Some(n),
+                    .Err(_) => return .None
+                }
+            }
+        } else if key == "output" {
+            if seen_out {
+                return .None
+            }
+            seen_out = true
+            if !ba_edit.j_is_null(val.clone()) {
+                let sr = ln_output_stride(val)
+                match move sr {
+                    .Some(st) => stride = st,
+                    .None => return .None
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Some(ln_Timing { frame_start: fs, frame_end: fe, stride: stride })
+}
+
+priv fn ln_manifest_timing(bytes: [u8]) -> (i64, Option<i64>, i64, str) fails { ba_edit.Error } {
+    let hash = ba_edit.blake3_hex(bytes)
+    let parsed: Result<std.json.Value, ba_edit.Error> = try ba_edit.j_parse_bytes(bytes)
+    let doc: std.json.Value = match move parsed {
+        .Ok(v) => v,
+        .Err(_) => ba_edit.j_null()
+    }
+    let outer_opt = ln_timing_fields(doc.clone())
+    let chosen = ln_Timing { frame_start: .None, frame_end: .None, stride: .None }
+    match move outer_opt {
+        .Some(outer) => {
+            chosen = outer
+            if doc.is_object() {
+                let seq_opt: Option<std.json.Value> = ba_edit.j_get(doc.clone(), "sequence")
+                match move seq_opt {
+                    .Some(seqv) => {
+                        if !ba_edit.j_is_null(seqv.clone()) {
+                            let inner_opt = ln_timing_fields(seqv)
+                            match move inner_opt {
+                                .Some(t) => chosen = t,
+                                .None => {}
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        },
+        .None => {}
+    }
+    let start: i64 = chosen.frame_start ?? 1i64
+    let end_raw: i64 = chosen.frame_end ?? 0i64
+    let stride: i64 = chosen.stride ?? 1i64
+    if !(start > 0i64 && stride > 0i64) {
+        fail ba_edit.err("invalid fluid sequence timing")
+    }
+    (start, .Some(end_raw), stride, hash)
+}
+
+priv fn ln_recipe_name(blake3: str) -> str {
+    ".baku-edit/recipe-${blake3}.json"
+}
+
+priv fn ln_recipe_path(project: ba_edit.Project, dir: str) -> Option<str> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let path = ln_checked(project, "${dir}/recipe.json")?
+    if !ln_exists(path.clone()) {
+        path = ln_checked(project, "${dir}/baku.recipe.json")?
+    }
+    if !ln_exists(path.clone()) {
+        return .None
+    }
+    .Some(path)
+}
+
+priv fn ln_recipe_capture(project: ba_edit.Project, path: str, pin: bool) -> Option<ln_Recipe> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let bytes = project.read_local(path, std.u64.MAX)?
+    if bytes.len() <= ln_RECIPE_SMALL {
+        let parsed: Result<std.json.Value, ba_edit.Error> = try ba_edit.j_parse_bytes(bytes.view_of())
+        let config: std.json.Value = match move parsed {
+            .Ok(v) => ln_canonical_recipe(v),
+            .Err(_) => ba_edit.j_null()
+        }
+        if !safe_recipe(config.clone()) {
+            return .None
+        }
+        let hash = ba_edit.content_id(config.clone())
+        return .Some(ln_Recipe { config: config, blake3: hash })
+    }
+    let (shape, hash) = ln_fluid_shape(bytes.view_of())
+    let out: Option<ln_Recipe> = .None
+    match shape {
+        .Liquid => {
+            out = .Some(ln_Recipe { config: ba_edit.j_null(), blake3: hash })
+        },
+        _ => {}
+    }
+    if pin {
+        if out is .Some(rec) {
+            let name = ln_recipe_name(rec.blake3.clone())
+            let target = ln_checked(project, name.clone())?
+            let created = ba_edit.os_persist_noclobber(target.clone(), bytes.view_of(), true)?
+            if created {
+                ba_edit.os_sync_dir(project.state.clone())?
+            } else {
+                let actual = ln_digest(project, name.clone())?
+                if actual != rec.blake3 {
+                    fail ba_edit.err("recipe store conflict")
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn ln_recipe_load(project: ba_edit.Project, recipe: ln_Recipe) -> ln_Recipe needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    if ba_edit.j_is_null(recipe.config.clone()) {
+        if !ba_edit.is_hex64(recipe.blake3.clone()) {
+            fail ba_edit.err("invalid hex string")
+        }
+        let name = ln_recipe_name(recipe.blake3.clone())
+        let path = ln_checked(project, name)?
+        let bytes = project.read_local(path, std.u64.MAX)?
+        let parsed: Result<std.json.Value, ba_edit.Error> = try ba_edit.j_parse_bytes(bytes.view_of())
+        let config: std.json.Value = match move parsed {
+            .Ok(v) => ln_canonical_recipe(v),
+            .Err(_) => ba_edit.j_null()
+        }
+        let hash = ba_edit.blake3_hex(bytes.view_of())
+        if !(hash == recipe.blake3 && safe_recipe(config.clone())) {
+            fail ba_edit.err("invalid pinned fluid recipe")
+        }
+        return ln_Recipe { config: config, blake3: recipe.blake3.clone() }
+    }
+    let hash = ba_edit.content_id(recipe.config.clone())
+    if !(hash == recipe.blake3 && safe_recipe(recipe.config.clone())) {
+        fail ba_edit.err("invalid pinned fluid recipe")
+    }
+    ln_Recipe { config: recipe.config.clone(), blake3: recipe.blake3.clone() }
+}
+
+// ---- dependency capture ---------------------------------------------------
+
+priv fn ln_zero_pad_i64(v: i64, width: u64) -> str {
+    let raw: str = std.text.show(v)
+    let neg: bool = v < 0i64
+    let digits: str = if neg { raw[1u64..raw.len()].clone() } else { raw.clone() }
+    let min_len: u64 = width
+    if neg {
+        if width > 1u64 {
+            min_len = width - 1u64
+        } else {
+            min_len = 0u64
+        }
+    }
+    let out = ""
+    if neg {
+        out.push("-")
+    }
+    let pad: u64 = 0u64
+    if digits.len() < min_len {
+        pad = min_len - digits.len()
+    }
+    while pad > 0u64 {
+        out.push("0")
+        pad -= 1u64
+    }
+    out.push(digits)
+    out
+}
+
+priv fn ln_trim_frame_suffix(stem: str) -> u64 {
+    let end = stem.len()
+    while end > 0u64 {
+        let c = stem.byte(end - 1u64)
+        if (c >= 0x30u8 && c <= 0x39u8) || c == 0x23u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    end
+}
+
+priv fn ln_sort_unique_str(xs: Vec<str>) -> Vec<str> {
+    let copy = xs.clone()
+    copy.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < copy.len() {
+        if i == 0u64 || copy[i] != copy[i - 1u64] {
+            out.push(copy[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn ln_sorted_contains(xs: Vec<str>, name: str) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let ord = std.text.cmp(xs[mid], name)
+        if ord == .Equal {
+            return true
+        }
+        if ord == .Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn ln_suffix_frame_gt(name: str, end: i64) -> bool {
+    let stem: str = if name.ends_with(".bfluid") {
+        name[0u64..name.len() - 7u64].clone()
+    } else {
+        name.clone()
+    }
+    let n = stem.len()
+    let idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if stem.byte(i) == 0x5fu8 {
+            idx = .Some(i)
+        }
+        i += 1u64
+    }
+    let pos = match move idx {
+        .Some(v) => v,
+        .None => return false
+    }
+    let number: str = stem[pos + 1u64..n].clone()
+    let parsed_opt: Option<i64> = try { .Some(std.num.parse_i64(number)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    match move parsed_opt {
+        .Some(f) => f > end,
+        .None => false
+    }
+}
+
+priv fn ln_cache(project: ba_edit.Project, input: Fluid, pin: bool) -> ln_Cache needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    if ln_has_parent_segment(input.path.clone()) {
+        fail ba_edit.err("parent traversal in fluid path")
+    }
+    let direct: bool = match ba_edit.path_ext(input.path.clone()) {
+        .Some(e) => e == "bfluid",
+        .None => false
+    }
+    let dir_raw: str = if direct || ln_is_sequence_manifest(input.path.clone()) {
+        let parent_opt = ba_edit.path_parent(input.path.clone())
+        match move parent_opt {
+            .Some(par) => par,
+            .None => fail ba_edit.err("missing fluid directory")
+        }
+    } else {
+        input.path.clone()
+    }
+    let dir = project.local_name(dir_raw)?
+    let prefix_out: str = "frame_"
+    let width_out: u64 = 4u64
+    if direct {
+        let stem_opt = ba_edit.path_file_stem(input.path.clone())
+        let stem = match move stem_opt {
+            .Some(s) => s,
+            .None => fail ba_edit.err("fluid file")
+        }
+        let end = ln_trim_frame_suffix(stem.clone())
+        prefix_out = stem[0u64..end].clone()
+        width_out = stem.len() - end
+    } else if input.spray {
+        prefix_out = "spray_"
+    }
+    if !(width_out >= 1u64 && width_out <= 18u64) {
+        fail ba_edit.err("expected numbered .bfluid path")
+    }
+    let manifest = "${dir}/sequence.json"
+    let frames = Map.new<str, str>()
+    let start: i64 = 1i64
+    let stride: i64 = 1i64
+    let through: Option<i64> = .None
+    if prefix_out == "frame_" || prefix_out == "spray_" {
+        let mpath = ln_checked(project, manifest.clone())?
+        if ln_exists(mpath.clone()) {
+            let bytes = project.read_local(mpath, std.u64.MAX)?
+            let (mstart, mthrough, mstride, mhash) = ln_manifest_timing(bytes.view_of())?
+            start = mstart
+            through = mthrough
+            stride = mstride
+            frames.insert("sequence.json", mhash)
+        }
+    }
+    let expected_raw = Vec.new<str>()
+    let fi: u64 = 0u64
+    while fi < input.frames.len() {
+        let fv: i64 = input.frames[fi].to_i64()
+        let sample: i64 = if fv >= start {
+            start + ((fv - start) / stride) * stride
+        } else {
+            fv
+        }
+        let pad = ln_zero_pad_i64(sample, width_out)
+        expected_raw.push("${prefix_out}${pad}.bfluid")
+        fi += 1u64
+    }
+    let expected = ln_sort_unique_str(expected_raw)
+    if pin {
+        let k: u64 = 0u64
+        while k < expected.len() {
+            let file = expected[k].clone()
+            let dpath = "${dir}/${file}"
+            let hopt = ln_digest_opt(project, dpath)
+            match move hopt {
+                .Some(h) => {
+                    frames.insert(file, h)
+                },
+                .None => {}
+            }
+            k += 1u64
+        }
+    }
+    let recipe_opt: Option<ln_Recipe> = .None
+    if !direct {
+        let rp = ln_recipe_path(project, dir.clone())?
+        if rp is .Some(path) {
+            if pin {
+                recipe_opt = ln_recipe_capture(project, path.clone(), true)?
+            }
+        }
+    }
+    ln_Cache {
+        dir: dir,
+        through: through,
+        frames: frames,
+        expected: expected,
+        recipe: recipe_opt
+    }
+}
+
+priv fn ln_deps_capture(project: ba_edit.Project, inputs: Inputs, pin: bool) -> ln_Dependencies needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let libraries = Map.new<str, str>()
+    let caches = Vec.new<ln_Cache>()
+    let i: u64 = 0u64
+    while i < inputs.libraries.len() {
+        let file = inputs.libraries[i].clone()
+        let name = project.local_name(file)?
+        let hash: str = ""
+        if pin {
+            let hopt = ln_digest_opt(project, name.clone())
+            match move hopt {
+                .Some(h) => {
+                    hash = h
+                },
+                .None => {}
+            }
+        }
+        libraries.insert(name, hash)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < inputs.caches.len() {
+        let cache_item = ln_cache(project, inputs.caches[j].clone(), pin)?
+        caches.push(cache_item)
+        j += 1u64
+    }
+    ln_Dependencies { libraries: libraries, caches: caches }
+}
+
+priv fn ln_deps_retain_pins(mut deps: ln_Dependencies, old: ln_Dependencies) {
+    let entries = deps.libraries.entries()
+    let newlibs = Map.new<str, str>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].0.clone()
+        let h = entries[i].1.clone()
+        let old_opt = old.libraries.lookup(name.clone())
+        match move old_opt {
+            .Some(pin) => {
+                if !pin.is_empty() {
+                    h = pin
+                }
+            },
+            .None => {}
+        }
+        newlibs.insert(name, h)
+        i += 1u64
+    }
+    deps.libraries = newlibs
+    let j: u64 = 0u64
+    while j < deps.caches.len() {
+        let cache = deps.caches[j].clone()
+        let pi: u64 = 0u64
+        while pi < old.caches.len() {
+            if old.caches[pi].dir == cache.dir {
+                let prior = old.caches[pi].clone()
+                if prior.recipe is .Some(pr) {
+                    cache.recipe = .Some(pr.clone())
+                }
+                let fentries = prior.frames.entries()
+                let fi: u64 = 0u64
+                while fi < fentries.len() {
+                    let file = fentries[fi].0.clone()
+                    if ln_sorted_contains(cache.expected.clone(), file.clone()) || file == "sequence.json" {
+                        cache.frames.insert(file, fentries[fi].1.clone())
+                    }
+                    fi += 1u64
+                }
+            }
+            pi += 1u64
+        }
+        deps.caches[j] = cache
+        j += 1u64
+    }
+}
+
+priv fn ln_deps_extend_libraries(mut deps: ln_Dependencies, extra: Map<str, str>) {
+    let entries = extra.entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        deps.libraries.insert(entries[i].0.clone(), entries[i].1.clone())
+        i += 1u64
+    }
+}
+
+priv fn ln_str_map_eq(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ak = a.keys()
+    let i: u64 = 0u64
+    while i < ak.len() {
+        let k = ak[i].clone()
+        let av_opt = a.lookup(k.clone())
+        let bv_opt = b.lookup(k)
+        let same: bool = match move (av_opt, bv_opt) {
+            (.Some(av), .Some(bv)) => av == bv,
+            _ => false
+        }
+        if !same {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ln_shared_actual(project: ba_edit.Project, path: str, shared: Option<Map<str, Option<str>>>) -> Option<str> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } {
+    let sh = shared.clone()
+    let found: Option<Option<str>> = match move sh {
+        .Some(m) => m.lookup(path.clone()),
+        .None => .None
+    }
+    match move found {
+        .Some(v) => return v,
+        .None => {}
+    }
+    ln_digest_opt(project, path)
+}
+
+priv fn ln_recipe_replaced(project: ba_edit.Project, dir: str, pin_blake3: str) -> bool needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } {
+    let rp_res: Result<Option<str>, ba_edit.Error> = try ln_recipe_path(project, dir)
+    let rp_opt: Option<str> = match move rp_res {
+        .Ok(v) => v,
+        .Err(_) => return true
+    }
+    let path = match move rp_opt {
+        .Some(v) => v,
+        .None => return false
+    }
+    let cap_res: Result<Option<ln_Recipe>, ba_edit.Error> = try ln_recipe_capture(project, path, false)
+    let cap_opt: Option<ln_Recipe> = match move cap_res {
+        .Ok(v) => v,
+        .Err(_) => return true
+    }
+    match move cap_opt {
+        .Some(rec) => rec.blake3 != pin_blake3,
+        .None => true
+    }
+}
+
+priv fn ln_deps_warnings(deps: ln_Dependencies, p: ba_edit.Project, shot: str, shared: Option<Map<str, Option<str>>>) -> Vec<std.json.Value> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let issues = Vec.new<std.json.Value>()
+    let lib_keys = deps.libraries.keys()
+    lib_keys.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let li: u64 = 0u64
+    while li < lib_keys.len() {
+        let path = lib_keys[li].clone()
+        let hash: str = match deps.libraries.lookup(path.clone()) {
+            .Some(v) => v,
+            .None => ""
+        }
+        let actual = ln_shared_actual(p, path.clone(), shared)
+        let reason: str = ""
+        if actual is .None {
+            reason = "missing_library"
+        } else if actual is .Some(a) && !hash.is_empty() && a != hash {
+            reason = "changed_library"
+        }
+        if !reason.is_empty() {
+            let hint = if reason == "changed_library" {
+                "Reopen the shot and render its complete sequence with the updated master."
+            } else {
+                "Restore the linked library and reopen the shot."
+            }
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("shot", ba_edit.j_str(shot)))
+            pairs.push(("path", ba_edit.j_str(path.clone())))
+            pairs.push(("reason", ba_edit.j_str(reason)))
+            pairs.push(("fix_hint", ba_edit.j_str(hint)))
+            issues.push(ba_edit.j_obj_sorted(move pairs))
+        }
+        li += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < deps.caches.len() {
+        let cache = deps.caches[ci].clone()
+        let missing = Vec.new<str>()
+        let changed = Vec.new<str>()
+        let ei: u64 = 0u64
+        while ei < cache.expected.len() {
+            let name = cache.expected[ei].clone()
+            let skip_name = false
+            if cache.through is .Some(end) {
+                if ln_suffix_frame_gt(name.clone(), end) {
+                    missing.push(name.clone())
+                    skip_name = true
+                }
+            }
+            if !skip_name {
+                let hopt = ln_digest_opt(p, "${cache.dir}/${name}")
+                match move hopt {
+                    .None => {
+                        missing.push(name.clone())
+                    },
+                    .Some(hash) => {
+                        match cache.frames.lookup(name.clone()) {
+                            .Some(expected_hash) => {
+                                if expected_hash != hash {
+                                    changed.push(name.clone())
+                                }
+                            },
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            ei += 1u64
+        }
+        let count = cache.expected.len() - missing.len()
+        let dir_ok = ln_checked_is_dir(p, cache.dir.clone())
+        let reason: str = ""
+        let skip_cache = false
+        if !dir_ok {
+            reason = "missing_bfluid_directory"
+        } else if count == 0u64 {
+            reason = "empty_bfluid_cache"
+        } else if missing.len() > 0u64 {
+            reason = "missing_bfluid_frames"
+        } else {
+            let cache_changed = changed.len() > 0u64
+            if !cache_changed {
+                match cache.frames.lookup("sequence.json") {
+                    .Some(seq_hash) => {
+                        let seq_ok: bool = match ln_digest_opt(p, "${cache.dir}/sequence.json") {
+                            .Some(a) => a == seq_hash,
+                            .None => false
+                        }
+                        if !seq_ok {
+                            cache_changed = true
+                        }
+                    },
+                    .None => {}
+                }
+            }
+            if !cache_changed {
+                skip_cache = true
+            } else {
+                reason = "changed_bfluid_cache"
+            }
+        }
+        if !skip_cache {
+            let replaced = false
+            match cache.frames.lookup("sequence.json") {
+                .Some(seq_hash) => {
+                    match ln_digest_opt(p, "${cache.dir}/sequence.json") {
+                        .Some(v) => {
+                            if v != seq_hash {
+                                replaced = true
+                            }
+                        },
+                        .None => {}
+                    }
+                },
+                .None => {}
+            }
+            if !replaced {
+                if cache.recipe is .Some(pin_rec) {
+                    if ln_recipe_replaced(p, cache.dir.clone(), pin_rec.blake3.clone()) {
+                        replaced = true
+                    }
+                }
+            }
+            let recoverable = !replaced && cache.recipe.is_some() && !ln_no_auto_bake()
+            let hint = if replaced {
+                "New fluid take detected. Save the scene to accept its current dependencies."
+            } else if recoverable {
+                "Render normally: Baku will bake the requested frames from the pinned recipe."
+            } else {
+                "Restore the active .bfluid frames; no approved automatic bake is available."
+            }
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(9u64)
+            pairs.push(("shot", ba_edit.j_str(shot)))
+            pairs.push(("path", ba_edit.j_str(cache.dir.clone())))
+            pairs.push(("reason", ba_edit.j_str(reason)))
+            pairs.push(("frames", ba_edit.j_u64(count)))
+            pairs.push(("expected", ba_edit.j_u64(cache.expected.len())))
+            let fm_v = if missing.len() > 0u64 {
+                ba_edit.j_str(missing[0u64].clone())
+            } else {
+                ba_edit.j_null()
+            }
+            pairs.push(("first_missing", fm_v))
+            let fc_v = if changed.len() > 0u64 {
+                ba_edit.j_str(changed[0u64].clone())
+            } else {
+                ba_edit.j_null()
+            }
+            pairs.push(("first_changed", fc_v))
+            pairs.push(("auto_bake", ba_edit.j_bool(recoverable)))
+            pairs.push(("fix_hint", ba_edit.j_str(hint)))
+            issues.push(ba_edit.j_obj_sorted(move pairs))
+        }
+        ci += 1u64
+    }
+    issues
+}
+
+// ---- project and shot discovery -------------------------------------------
+
+priv fn ln_head_schema_ok(head: std.json.Value) -> bool {
+    let r: Result<str, ba_edit.Error> = try ba_edit.j_req_str(head, "schema")
+    match move r {
+        .Ok(s) => s == ba_edit.PROJECT_SCHEMA || s == ba_edit.SCHEMA,
+        .Err(_) => false
+    }
+}
+
+priv fn ln_project_root(root: str) -> Option<(ba_edit.Project, str, std.json.Value)> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let doc: str = if ln_is_file(ba_edit.path_join(root.clone(), "project.json")) {
+        "project.json"
+    } else {
+        "edit/project.json"
+    }
+    if ln_is_file(ba_edit.path_join(root.clone(), doc.clone())) {
+        let project = ba_edit.Project.open(root.clone())?
+        let _valid = ln_checked(project, doc.clone())?
+        let bytes = project.read_scoped(doc.clone(), std.u64.MAX)?
+        let parsed: Result<std.json.Value, ba_edit.Error> = try ba_edit.j_parse_bytes(bytes.view_of())
+        let head_opt: Option<std.json.Value> = match move parsed {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None
+        }
+        match move head_opt {
+            .Some(head) => {
+                if ln_head_schema_ok(head.clone()) {
+                    return .Some((project.clone(), root.clone(), head))
+                }
+            },
+            .None => {}
+        }
+        if ln_exists(ba_edit.path_join(project.state.clone(), "lineage.json")) {
+            fail ba_edit.err("invalid tracked edit project")
+        }
+    }
+    .None
+}
+
+priv fn ln_project_at(path: str) -> Option<(ba_edit.Project, str, std.json.Value)> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let cur = path.clone()
+    loop {
+        let par_opt = ba_edit.path_parent(cur.clone())
+        let par: str = match move par_opt {
+            .Some(v) => v,
+            .None => break
+        }
+        if par == cur {
+            break
+        }
+        match ba_edit.path_file_name(par.clone()) {
+            .Some(name) => {
+                if std.text.eq_ignore_ascii_case(name, "shots") {
+                    match ba_edit.path_parent(par.clone()) {
+                        .Some(root) => {
+                            let entry = ln_project_root(root)?
+                            match move entry {
+                                .Some(p) => return .Some(p),
+                                .None => {}
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+            },
+            .None => {}
+        }
+        cur = par
+    }
+    let cur2 = path.clone()
+    loop {
+        let par_opt = ba_edit.path_parent(cur2.clone())
+        let par: str = match move par_opt {
+            .Some(v) => v,
+            .None => break
+        }
+        if par == cur2 {
+            break
+        }
+        let entry = ln_project_root(par.clone())?
+        match move entry {
+            .Some(p) => return .Some(p),
+            .None => {}
+        }
+        if ln_exists(ba_edit.path_join(par.clone(), ".git")) {
+            break
+        }
+        cur2 = par
+    }
+    .None
+}
+
+priv fn ln_document_project(p: ba_edit.Project) -> ba_edit.Project needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    if ln_is_file(ba_edit.path_join(p.root.clone(), "project.json")) {
+        return p.clone()
+    }
+    let pj = ln_checked(p, "edit/project.json")?
+    ba_edit.Project.open(pj)?
+}
+
+priv fn ln_sibling_sources(p: ba_edit.Project) -> Option<ba_edit.Project> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    if p.read_limit != std.u64.MAX {
+        return .None
+    }
+    let last_ok: bool = match ba_edit.path_file_name(p.root.clone()) {
+        .Some(n) => n == "edit",
+        .None => false
+    }
+    if !last_ok {
+        return .None
+    }
+    let parent_opt = ba_edit.path_parent(p.root.clone())
+    let parent = match move parent_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    if ln_is_file(ba_edit.path_join(parent.clone(), "project.json")) {
+        return .None
+    }
+    if !ln_exists(ba_edit.path_join(parent.clone(), ".baku-edit/lineage.json")) {
+        return .None
+    }
+    let pr = ln_project_root(parent)?
+    match move pr {
+        .Some(entry) => {
+            let (p2, _r, _h) = entry
+            let doc = ln_document_project(p2.clone())?
+            if doc.root == p.root {
+                return .Some(p2)
+            }
+            .None
+        },
+        .None => .None
+    }
+}
+
+priv fn ln_shot_id(p: ba_edit.Project, head: std.json.Value, name: str) -> Option<str> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let parts = name.split("/")
+    let plen = parts.len()
+    if plen == 0u64 {
+        return .None
+    }
+    let file = parts[plen - 1u64].clone()
+    let dirs_len = plen - 1u64
+    if !ln_ends_with_ci(file, ".blend") {
+        return .None
+    }
+    if dirs_len >= 2u64 {
+        if std.text.eq_ignore_ascii_case(parts[0u64], "shots")
+            && ln_component(parts[1u64].clone())
+            && !parts[1u64].starts_with(".")
+        {
+            return .Some(parts[1u64].clone())
+        }
+    }
+    if dirs_len == 0u64 {
+        return .None
+    }
+    let candidate = parts[dirs_len - 1u64].clone()
+    if !ln_component(candidate.clone()) {
+        return .None
+    }
+    let found = false
+    match ba_edit.j_get(head.clone(), "catalog") {
+        .Some(cat) => {
+            match ba_edit.j_get(cat, "shots") {
+                .Some(shots_v) => {
+                    if ln_json_has_key(shots_v, candidate.clone()) {
+                        found = true
+                    }
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    if !found {
+        match ba_edit.j_get(head.clone(), "shots") {
+            .Some(shots_v) => {
+                if ln_json_has_key(shots_v, candidate.clone()) {
+                    found = true
+                }
+            },
+            .None => {}
+        }
+    }
+    if !found {
+        match ba_edit.j_get(head.clone(), "clips") {
+            .Some(clips_v) => {
+                let arr_res: Result<Vec<std.json.Value>, ba_edit.Error> = try ba_edit.j_as_arr(clips_v)
+                let arr: Vec<std.json.Value> = match move arr_res {
+                    .Ok(v) => v,
+                    .Err(_) => Vec.new<std.json.Value>()
+                }
+                let ci: u64 = 0u64
+                while ci < arr.len() && !found {
+                    let id_opt = ba_edit.j_get(arr[ci].clone(), "id")
+                    match move id_opt {
+                        .Some(idv) => {
+                            let id_ok: bool = try {
+                                let s = ba_edit.j_as_str(idv)?
+                                s == candidate
+                            } catch { ba_edit.Error { .. } => false }
+                            if id_ok {
+                                found = true
+                            }
+                        },
+                        .None => {}
+                    }
+                    ci += 1u64
+                }
+            },
+            .None => {}
+        }
+    }
+    if !found && ln_head_schema_ok(head.clone()) {
+        let doc = ln_document_project(p)?
+        let t = doc.inspect()?
+        let ci: u64 = 0u64
+        while ci < t.clips.len() {
+            if t.clips[ci].id == candidate {
+                found = true
+                break
+            }
+            ci += 1u64
+        }
+    }
+    if found {
+        .Some(candidate)
+    } else {
+        .None
+    }
+}
+
+priv fn ln_make_scene(
+    project: ba_edit.Project,
+    head: std.json.Value,
+    shot: str,
+    name: str,
+    by_id: bool
+) -> Scene needs { std.sys.Env } {
+    let canon_lock: bool = try {
+        let v = ba_edit.j_req(head.clone(), "canonical_lock")?
+        ba_edit.j_as_bool(v)?
+    } catch { ba_edit.Error { .. } => false }
+    Scene {
+        project: project.clone(),
+        shot: shot.clone(),
+        name: name.clone(),
+        strict: canon_lock || ln_strict_env(),
+        by_id: by_id
+    }
+}
+
+// ---- Scene -----------------------------------------------------------------
+
+pub struct Scene {
+    pub project: ba_edit.Project
+    pub shot: str
+    pub name: str
+    pub strict: bool
+    pub by_id: bool
+}
+
+pub fn Scene.path(s: Scene) -> str {
+    ba_edit.path_join(s.project.root.clone(), s.name.clone())
+}
+
+priv fn ln_at(path: str) -> Option<Scene> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let loc = ln_project_at(path.clone())?
+    let entry_opt: Option<(ba_edit.Project, str, std.json.Value)> = match move loc {
+        .Some(v) => .Some(v),
+        .None => .None
+    }
+    let entry = match move entry_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let (project, root, head) = entry
+    let tail_opt = ln_strip_prefix(root.clone(), path.clone())
+    let tail = match move tail_opt {
+        .Some(t) => t,
+        .None => fail ba_edit.err("prefix not found")
+    }
+    let name = ln_rel_text(tail)
+    let _valid = ln_checked(project, name.clone())?
+    let shot_opt = ln_shot_id(project, head.clone(), name.clone())?
+    let shot = match move shot_opt {
+        .Some(s) => s,
+        .None => return .None
+    }
+    .Some(ln_make_scene(project, head, shot, name, false))
+}
+
+pub fn Scene.find(path: str) -> Option<Scene> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    if !ln_has_ext_ci(path.clone(), "blend") {
+        return .None
+    }
+    let abs = ln_absolute(path)?
+    let direct = ln_at(abs.clone())?
+    match move direct {
+        .Some(sc) => return .Some(sc),
+        .None => {}
+    }
+    let anc_opt: Option<str> = .None
+    let real_opt: Option<str> = .None
+    let cur = abs.clone()
+    loop {
+        let c: Result<str, ba_edit.Error> = try ba_edit.os_canonicalize(cur.clone())
+        match move c {
+            .Ok(real) => {
+                anc_opt = .Some(cur.clone())
+                real_opt = .Some(real)
+                break
+            },
+            .Err(_) => {}
+        }
+        let par_opt = ba_edit.path_parent(cur.clone())
+        let par: str = match move par_opt {
+            .Some(v) => v,
+            .None => break
+        }
+        if par == cur {
+            break
+        }
+        cur = par
+    }
+    if anc_opt is .Some(anc) && real_opt is .Some(real) && anc != real {
+        if anc == abs {
+            return ln_at(real.clone())?
+        }
+        let tail_opt = ln_strip_prefix(anc.clone(), abs.clone())
+        let tail = match move tail_opt {
+            .Some(t) => t,
+            .None => fail ba_edit.err("prefix not found")
+        }
+        return ln_at(ba_edit.path_join(real.clone(), tail))?
+    }
+    .None
+}
+
+pub fn Scene.open(path: str, active: str) -> Option<Scene> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    if ln_is_file(path.clone()) || ln_has_ext_ci(path.clone(), "blend") {
+        return Scene.find(path)?
+    }
+    if ln_has_parent_segment(path.clone()) {
+        fail ba_edit.err("invalid shot path")
+    }
+    let id_opt: Option<str> = match ba_edit.path_file_name(path.clone()) {
+        .Some(name) => {
+            if ln_component(name.clone()) {
+                .Some(name)
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+    let id = match move id_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let loc0: Option<(ba_edit.Project, str, std.json.Value)> = ln_project_at(ln_absolute(path.clone())?)?
+    let loc: Option<(ba_edit.Project, str, std.json.Value)> = match move loc0 {
+        .Some(v) => .Some(v),
+        .None => {
+            if ln_component_count(path.clone()) == 1u64 && ln_is_file(active.clone()) {
+                ln_project_at(ln_absolute(active)?)?
+            } else {
+                .None
+            }
+        }
+    }
+    let entry_opt: Option<(ba_edit.Project, str, std.json.Value)> = match move loc {
+        .Some(v) => .Some(v),
+        .None => .None
+    }
+    let entry = match move entry_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let (project0, root0, head) = entry
+    let _root = root0
+    let project = project0
+    let index = ln_read(project)?
+    if !index.contains(id.clone()) {
+        let sib_opt = ln_sibling_sources(project)?
+        match move sib_opt {
+            .Some(sib) => {
+                index = ln_read(sib)?
+                project = sib
+            },
+            .None => {}
+        }
+    }
+    let slot_opt = index.lookup(id.clone())
+    let slot = match move slot_opt {
+        .Some(s) => s,
+        .None => return .None
+    }
+    let name = slot.current.path.clone()
+    let _valid = ln_checked(project, name.clone())?
+    let sid_opt = ln_shot_id(project, head.clone(), name.clone())?
+    let sid_ok = false
+    match move sid_opt {
+        .Some(sid) => {
+            if sid == id {
+                sid_ok = true
+            }
+        },
+        .None => {}
+    }
+    if !sid_ok {
+        fail ba_edit.err("invalid canonical shot path")
+    }
+    .Some(ln_make_scene(project, head, id, name, true))
+}
+
+// ---- loaded libraries -----------------------------------------------------
+
+priv fn ln_loaded_libraries(project: ba_edit.Project, live: Inputs, receipts: Map<str, Option<str>>) -> Map<str, str> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let out = Map.new<str, str>()
+    let i: u64 = 0u64
+    while i < live.libraries.len() {
+        let path = live.libraries[i].clone()
+        let name = project.local_name(path.clone())?
+        let found = receipts.lookup(path.clone())
+        let hash_opt: Option<str> = match move found {
+            .Some(v) => v,
+            .None => .None
+        }
+        let hash: str = match move hash_opt {
+            .Some(h) => h,
+            .None => fail ba_edit.err("missing or unverified linked library ${name}; restore it and reopen the shot")
+        }
+        out.insert(name, hash)
+        i += 1u64
+    }
+    out
+}
+
+// ---- inspect --------------------------------------------------------------
+
+priv fn ln_inspect(s: Scene, index: Map<str, ln_Shot>, loaded: Option<str>, live: Option<Inputs>) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    ln_inspect_with_libraries(s, index, loaded, live, .None)?
+}
+
+priv fn ln_inspect_with_libraries(
+    s: Scene,
+    index: Map<str, ln_Shot>,
+    loaded: Option<str>,
+    live: Option<Inputs>,
+    loaded_libraries: Option<Map<str, str>>
+) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let actual = ln_digest(s.project, s.name.clone())?
+    let root_pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    root_pairs.push(("shot", ba_edit.j_str(s.shot.clone())))
+    root_pairs.push(("blake3", ba_edit.j_str(actual.clone())))
+    let result = ba_edit.j_obj(move root_pairs)
+    let slot_opt = index.lookup(s.shot.clone())
+    let slot_present = false
+    let pin: Option<ln_Source> = .None
+    match move slot_opt {
+        .Some(slot) => {
+            slot_present = true
+            let pin_src = slot.current.clone()
+            let canonical = ln_checked(s.project, pin_src.path.clone())?
+            ba_edit.j_set(mut result, "canonical_path", ba_edit.j_str(canonical.clone()))
+            let reason: str = ""
+            if s.name != pin_src.path {
+                reason = "superseded_by_newer_canonical"
+            } else if actual != pin_src.blake3 {
+                reason = "canonical_hash_changed"
+            } else if loaded is .Some(h) && h != actual {
+                reason = "superseded_in_memory"
+            }
+            if !reason.is_empty() {
+                let stale_pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+                stale_pairs.push(("shot", ba_edit.j_str(s.shot.clone())))
+                stale_pairs.push(("opened", ba_edit.j_str(s.path())))
+                stale_pairs.push(("canonical", ba_edit.j_str(canonical.clone())))
+                stale_pairs.push(("reason", ba_edit.j_str(reason)))
+                stale_pairs.push(("fix_hint", ba_edit.j_str("Comparison only. Reopen ${canonical} with session.open --path ${s.shot} before editing.")))
+                ba_edit.j_set(mut result, "stale_scene", ba_edit.j_obj_sorted(move stale_pairs))
+                if s.by_id {
+                    fail ba_edit.err("canonical source changed: ${canonical}; restore the verified file")
+                }
+            }
+            if s.by_id {
+                ba_edit.j_set(mut result, "resolved_shot", ba_edit.j_str(s.shot.clone()))
+            }
+            if slot.current.path == s.name {
+                pin = .Some(slot.current.clone())
+            } else {
+                let hist_opt = slot.history.lookup(s.name.clone())
+                match move hist_opt {
+                    .Some(hsrc) => {
+                        pin = .Some(hsrc)
+                    },
+                    .None => {}
+                }
+            }
+        },
+        .None => {}
+    }
+    if s.by_id && !slot_present {
+        fail ba_edit.err("lost canonical source for ${s.shot}")
+    }
+    let warnings = Vec.new<std.json.Value>()
+    if live is .Some(inputs) {
+        let deps = ln_deps_capture(s.project, inputs.clone(), false)?
+        if pin is .Some(source) {
+            ln_deps_retain_pins(mut deps, source.dependencies.clone())
+            if loaded_libraries is .None {
+                ln_deps_extend_libraries(mut deps, source.dependencies.libraries.clone())
+            }
+        }
+        if loaded_libraries is .Some(hashes) {
+            deps.libraries = hashes.clone()
+        }
+        warnings = ln_deps_warnings(deps, s.project, s.shot.clone(), .None)?
+    } else {
+        if pin is .Some(source) {
+            warnings = ln_deps_warnings(source.dependencies.clone(), s.project, s.shot.clone(), .None)?
+        }
+    }
+    if warnings.len() > 0u64 {
+        ba_edit.j_set(mut result, "source_warnings", ba_edit.j_arr(move warnings))
+    }
+    ln_sort_value(result)
+}
+
+// ---- checkout and save ----------------------------------------------------
+
+pub fn Scene.checkout(
+    s: Scene,
+    session: str,
+    mut current: Option<EditLease>,
+    read_only: bool
+) -> (std.json.Value, Option<EditLease>) needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    s.checkout_loaded(session, mut current, read_only, .None)?
+}
+
+pub fn Scene.try_checkout(
+    s: Scene,
+    session: str,
+    mut current: Option<EditLease>,
+    read_only: bool
+) -> Result<(std.json.Value, Option<EditLease>), CheckedOut> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    s.try_checkout_loaded(session, mut current, read_only, .None)?
+}
+
+pub fn Scene.try_checkout_loaded(
+    s: Scene,
+    session: str,
+    mut current: Option<EditLease>,
+    read_only: bool,
+    loaded: Option<str>
+) -> Result<(std.json.Value, Option<EditLease>), CheckedOut> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let guard = ln_lock(s.project)?
+    defer ba_edit.os_lock_release(mut guard)
+    let index = ln_read(s.project)?
+    let historical = false
+    let slot_opt = index.lookup(s.shot.clone())
+    match move slot_opt {
+        .Some(slot) => {
+            if slot.current.path != s.name {
+                historical = true
+            }
+            if loaded is .Some(h) {
+                if h != slot.current.blake3 {
+                    historical = true
+                }
+            }
+        },
+        .None => {}
+    }
+    let reserve_ok = !read_only && !historical
+    let new_lease_slot: Option<EditLease> = .None
+    if reserve_ok {
+        let lease_res: Result<EditLease, CheckedOut> = lnl_reserve_try(s.project, s.shot, s.path(), session, mut current)?
+        match move lease_res {
+            .Ok(lease) => new_lease_slot = .Some(lease),
+            .Err(c) => return .Err(c)
+        }
+    }
+    let report_res: Result<std.json.Value, ba_edit.Error> = try ln_inspect_with_libraries(s, index, loaded, .None, .None)
+    let report: std.json.Value = match move report_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            let nl: Option<EditLease> = Option.take(mut new_lease_slot)
+            lnl_release_slot(mut nl)
+            fail e
+        }
+    }
+    let effective_read_only = read_only
+    if ba_edit.j_has(report.clone(), "stale_scene") {
+        effective_read_only = true
+    }
+    if loaded is .Some(h) {
+        let rb_ok: bool = try {
+            let rb = ba_edit.j_req_str(report.clone(), "blake3")?
+            rb == h
+        } catch { ba_edit.Error { .. } => false }
+        if !rb_ok {
+            effective_read_only = true
+        }
+    }
+    if effective_read_only {
+        ba_edit.j_set(mut report, "read_only", ba_edit.j_bool(true))
+        let nl: Option<EditLease> = Option.take(mut new_lease_slot)
+        lnl_release_slot(mut nl)
+        return .Ok((ln_sort_value(report), .None))
+    }
+    let lease_taken: Option<EditLease> = Option.take(mut new_lease_slot)
+    .Ok((report, lease_taken))
+}
+
+pub fn Scene.checkout_loaded(
+    s: Scene,
+    session: str,
+    mut current: Option<EditLease>,
+    read_only: bool,
+    loaded: Option<str>
+) -> (std.json.Value, Option<EditLease>) needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let r: Result<(std.json.Value, Option<EditLease>), CheckedOut> = s.try_checkout_loaded(session, mut current, read_only, loaded)?
+    match move r {
+        .Ok(v) => v,
+        .Err(c) => fail c.error()
+    }
+}
+
+priv fn ln_check_save(
+    s: Scene,
+    origin: str,
+    loaded: Option<str>,
+    index: Map<str, ln_Shot>
+) -> () needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let dest = ln_checked(s.project, s.name.clone())?
+    let slot_opt = index.lookup(s.shot.clone())
+    match slot_opt {
+        .Some(slot) => {
+            let canonical = ln_checked(s.project, slot.current.path.clone())?
+            let origin_name: Option<str> = .None
+            let origin_scene_opt = Scene.find(origin)?
+            match move origin_scene_opt {
+                .Some(osc) => {
+                    if osc.project.root == s.project.root {
+                        origin_name = .Some(osc.name.clone())
+                    }
+                },
+                .None => {}
+            }
+            let origin_ok: bool = match origin_name {
+                .Some(n) => n == slot.current.path,
+                .None => false
+            }
+            if !origin_ok {
+                fail ba_edit.err("stale scene: reopen ${canonical} before saving")
+            }
+            let loaded_ok = true
+            if loaded is .Some(h) {
+                if h != slot.current.blake3 {
+                    loaded_ok = false
+                }
+            }
+            if loaded_ok {
+                let disk = ln_digest(s.project, slot.current.path.clone())?
+                if disk != slot.current.blake3 {
+                    loaded_ok = false
+                }
+            }
+            if !loaded_ok {
+                fail ba_edit.err("scene superseded in another session: reopen ${canonical}")
+            }
+            let dest_ok = dest == canonical
+            if !dest_ok {
+                if !ln_exists(dest.clone()) && !slot.history.contains(s.name.clone()) {
+                    dest_ok = true
+                }
+            }
+            if !dest_ok {
+                fail ba_edit.err("refusing to promote historical scene; open ${canonical} or use ba edit resolve ${s.shot} --source PATH")
+            }
+        },
+        .None => {}
+    }
+    ()
+}
+
+pub struct Save {
+    pub checkout: Option<EditLease>
+    priv scene: Scene
+    priv index: Map<str, ln_Shot>
+    priv lease: ba_edit.OsLock
+}
+
+pub fn Scene.begin_save(move s: Scene, origin: str, loaded: Option<str>) -> Save needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let cur: Option<EditLease> = .None
+    s.begin_save_for(origin, loaded, "save", mut cur)?
+}
+
+pub fn Scene.try_begin_save(move s: Scene, origin: str, loaded: Option<str>) -> Result<Save, CheckedOut> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let cur: Option<EditLease> = .None
+    s.try_begin_save_for(origin, loaded, "save", mut cur)?
+}
+
+pub fn Scene.try_begin_save_for(
+    move s: Scene,
+    origin: str,
+    loaded: Option<str>,
+    session: str,
+    mut current: Option<EditLease>
+) -> Result<Save, CheckedOut> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let lock_slot: Option<ba_edit.OsLock> = .Some(ln_lock(s.project)?)
+    defer lnl_release_lock_slot(mut lock_slot)
+    let lease_res: Result<EditLease, CheckedOut> = lnl_reserve_try(s.project, s.shot, s.path(), session, mut current)?
+    let lease: EditLease = match move lease_res {
+        .Ok(v) => v,
+        .Err(c) => return .Err(c)
+    }
+    let checkout_slot: Option<EditLease> = .Some(lease)
+    defer lnl_release_slot(mut checkout_slot)
+    let index = ln_read(s.project)?
+    ln_check_save(s, origin, loaded, index)?
+    let lk_taken: Option<ba_edit.OsLock> = Option.take(mut lock_slot)
+    let lk: ba_edit.OsLock = match move lk_taken {
+        .Some(v) => v,
+        .None => fail ba_edit.err("missing lineage lock")
+    }
+    let ch_taken: Option<EditLease> = Option.take(mut checkout_slot)
+    let checkout: EditLease = match move ch_taken {
+        .Some(v) => v,
+        .None => fail ba_edit.err("missing edit lease")
+    }
+    .Ok(Save {
+        checkout: .Some(checkout),
+        scene: s,
+        index: index,
+        lease: lk
+    })
+}
+
+pub fn Scene.begin_save_for(
+    move s: Scene,
+    origin: str,
+    loaded: Option<str>,
+    session: str,
+    mut current: Option<EditLease>
+) -> Save needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let r: Result<Save, CheckedOut> = s.try_begin_save_for(origin, loaded, session, mut current)?
+    match move r {
+        .Ok(v) => v,
+        .Err(c) => fail c.error()
+    }
+}
+
+pub fn Save.validate(s: Save, inputs: Inputs) -> () needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let _deps = ln_deps_capture(s.scene.project, inputs, false)?
+    ()
+}
+
+pub fn Save.take_checkout(mut s: Save) -> Option<EditLease> {
+    Option.take(mut s.checkout)
+}
+
+pub fn Save.release(mut s: Save) needs { ba_edit.EditOs } {
+    let c: Option<EditLease> = Option.take(mut s.checkout)
+    lnl_release_slot(mut c)
+    ba_edit.os_lock_release(mut s.lease)
+}
+
+pub fn Save.publish(move s: Save, inputs: Inputs) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    s.publish_as(inputs, false)?
+}
+
+pub fn Save.publish_as(move s: Save, inputs: Inputs, copy: bool) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let Save { checkout, scene, index, lease } = move s
+    let checkout_slot: Option<EditLease> = checkout
+    defer lnl_release_slot(mut checkout_slot)
+    let lease_lock = lease
+    defer ba_edit.os_lock_release(mut lease_lock)
+    ln_record(scene, mut index, inputs, copy)?
+    ln_inspect(scene, index, .None, .None)?
+}
+
+priv fn ln_record(s: Scene, mut index: Map<str, ln_Shot>, inputs: Inputs, copy: bool) -> () needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let source = ln_Source {
+        path: s.name.clone(),
+        blake3: ln_digest(s.project, s.name.clone())?,
+        dependencies: ln_deps_capture(s.project, inputs, true)?
+    }
+    let slot_opt = index.lookup(s.shot.clone())
+    match move slot_opt {
+        .Some(slot_old) => {
+            let slot = slot_old
+            if copy && s.name != slot.current.path {
+                slot.history.insert(s.name.clone(), source)
+                index.insert(s.shot.clone(), slot)
+                return ln_write(s.project, index)?
+            }
+            let old_caches = slot.current.dependencies.caches.clone()
+            let ci: u64 = 0u64
+            while ci < source.dependencies.caches.len() {
+                if source.dependencies.caches[ci].recipe is .None {
+                    let oi: u64 = 0u64
+                    while oi < old_caches.len() {
+                        if old_caches[oi].dir == source.dependencies.caches[ci].dir {
+                            if old_caches[oi].recipe is .Some(rec_opt) {
+                                source.dependencies.caches[ci].recipe = .Some(rec_opt.clone())
+                            }
+                            break
+                        }
+                        oi += 1u64
+                    }
+                }
+                ci += 1u64
+            }
+            let old = slot.current
+            slot.current = source
+            if old.path != s.name {
+                let old_key = old.path.clone()
+                slot.history.insert(old_key, old)
+            }
+            index.insert(s.shot.clone(), slot)
+        },
+        .None => {
+            index.insert(s.shot.clone(), ln_Shot { current: source, history: Map.new<str, ln_Source>() })
+        }
+    }
+    ln_write(s.project, index)?
+}
+
+// ---- repair / auto-bake ----------------------------------------------------
+
+pub struct Repair {
+    priv lease: ba_edit.OsLock
+    priv path: str
+    priv recipe: ln_Recipe
+    priv source: str
+    pub end: i32
+}
+
+pub struct BakeTarget {
+    priv project: ba_edit.Project
+    priv path: str
+}
+
+pub fn BakeTarget.validate(t: BakeTarget) -> () needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    t.project.verify_root()?
+    let _ok = t.project.local(t.path.clone())?
+    ()
+}
+
+pub fn Repair.release(mut r: Repair) needs { ba_edit.EditOs } {
+    ba_edit.os_lock_release(mut r.lease)
+}
+
+pub fn Repair.target(r: Repair, scene: Scene) -> BakeTarget {
+    BakeTarget { project: scene.project.clone(), path: r.path.clone() }
+}
+
+pub fn Repair.destination(r: Repair) -> str {
+    r.path.clone()
+}
+
+pub fn Repair.config(r: Repair) -> std.json.Value {
+    r.recipe.config.clone()
+}
+
+pub fn Repair.publish(move r: Repair, scene: Scene, inputs: Inputs) -> () needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let Repair { lease, path, source, end, .. } = move r
+    let fluid_lock = lease
+    defer ba_edit.os_lock_release(mut fluid_lock)
+    let guard_holder: Option<ba_edit.OsLock> = .Some(ln_lock(scene.project)?)
+    defer lnl_release_lock_slot(mut guard_holder)
+    let p = scene.project.clone()
+    let index = ln_read(p)?
+    let slot_opt = index.lookup(scene.shot.clone())
+    let slot = match move slot_opt {
+        .Some(v) => v,
+        .None => fail ba_edit.err("lost shot")
+    }
+    if slot.current.path != scene.name || slot.current.blake3 != source {
+        fail ba_edit.err("shot changed during auto-bake")
+    }
+    let disk = ln_digest(p, scene.name.clone())?
+    if disk != source {
+        fail ba_edit.err("shot changed during auto-bake")
+    }
+    let dir = p.local_name(path)?
+    let ci: u64 = 0u64
+    while ci < slot.current.dependencies.caches.len() {
+        if slot.current.dependencies.caches[ci].dir == dir {
+            let old = slot.current.dependencies.caches[ci].clone()
+            let ii: u64 = 0u64
+            while ii < inputs.caches.len() {
+                let prefix = inputs.caches[ii].clone()
+                let frames_vec = Vec.new<i32>()
+                let f: i32 = 1i32
+                while f <= end {
+                    frames_vec.push(f)
+                    f += 1i32
+                }
+                prefix.frames = frames_vec
+                let fresh = ln_cache(p, prefix, true)?
+                if fresh.dir == dir && ln_expected_shared(old.expected.clone(), fresh.expected.clone()) {
+                    let all_present = true
+                    let pk: u64 = 0u64
+                    while pk < fresh.expected.len() {
+                        let name = fresh.expected[pk].clone()
+                        match fresh.frames.lookup(name) {
+                            .Some(_) => {}
+                            .None => {
+                                all_present = false
+                            }
+                        }
+                        pk += 1u64
+                    }
+                    if !all_present {
+                        fail ba_edit.err("incomplete auto-bake")
+                    }
+                    old.through = fresh.through
+                    let fentries = fresh.frames.entries()
+                    let fi: u64 = 0u64
+                    while fi < fentries.len() {
+                        old.frames.insert(fentries[fi].0.clone(), fentries[fi].1.clone())
+                        fi += 1u64
+                    }
+                }
+                ii += 1u64
+            }
+            slot.current.dependencies.caches[ci] = old
+        }
+        ci += 1u64
+    }
+    index.insert(scene.shot.clone(), slot)
+    ln_write(p, index)?
+}
+
+priv fn ln_expected_shared(a: Vec<str>, b: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < b.len() {
+        if ln_sorted_contains(a, b[i].clone()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn Scene.repair(s: Scene, dir: str, inputs: Inputs) -> Option<Repair> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    if ln_no_auto_bake() {
+        return .None
+    }
+    let lowered = std.text.lower(dir.clone())
+    let key = ba_edit.blake3_hex(std.bytes.of_str(lowered).view_of())
+    let lock_path = ln_checked(s.project, ".baku-edit/fluid-${key}.lock")?
+    let fluid_slot: Option<ba_edit.OsLock> = .Some(ba_edit.os_lock_exclusive(lock_path, false)?)
+    defer lnl_release_lock_slot(mut fluid_slot)
+    let index = ln_read(s.project)?
+    let slot_opt = index.lookup(s.shot.clone())
+    let slot = match move slot_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let source = slot.current
+    if source.path != s.name {
+        return .None
+    }
+    let actual = ln_digest(s.project, s.name.clone())?
+    if source.blake3 != actual {
+        return .None
+    }
+    let recipe_pin: Option<ln_Recipe> = .None
+    let ci: u64 = 0u64
+    while ci < source.dependencies.caches.len() {
+        if source.dependencies.caches[ci].dir == dir {
+            if source.dependencies.caches[ci].recipe is .Some(rec) {
+                recipe_pin = .Some(rec.clone())
+            }
+            break
+        }
+        ci += 1u64
+    }
+    let recipe = match move recipe_pin {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let path = ln_checked(s.project, dir.clone())?
+    let reserved = dir.starts_with(".")
+    if !reserved {
+        let parts = dir.split("/")
+        let first = parts[0u64].clone()
+        if first == "history" || first == "masters" {
+            reserved = true
+        }
+    }
+    if reserved {
+        fail ba_edit.err("reserved cache directory")
+    }
+    let end: i32 = 0i32
+    let ii: u64 = 0u64
+    while ii < inputs.caches.len() {
+        let input = inputs.caches[ii].clone()
+        let raw: str = if ln_is_sequence_manifest(input.path.clone()) {
+            let p_opt = ba_edit.path_parent(input.path.clone())
+            match move p_opt {
+                .Some(par) => par,
+                .None => fail ba_edit.err("cache path")
+            }
+        } else {
+            input.path.clone()
+        }
+        let raw_name = s.project.local_name(raw)?
+        if raw_name == dir {
+            let fi: u64 = 0u64
+            while fi < input.frames.len() {
+                let fv = input.frames[fi]
+                if fv > end {
+                    end = fv
+                }
+                fi += 1u64
+            }
+        }
+        ii += 1u64
+    }
+    if !(end >= 1i32 && end <= 1048574i32) {
+        fail ba_edit.err("invalid auto-bake range")
+    }
+    let report = s.check(.None, .Some(inputs.clone()))?
+    let found_bake = false
+    // source_warnings may be absent when there are none
+    let warn_opt = ba_edit.j_get(report.clone(), "source_warnings")
+    match move warn_opt {
+        .Some(wv) => {
+            let arr_res: Result<Vec<std.json.Value>, ba_edit.Error> = try ba_edit.j_as_arr(wv)
+            match move arr_res {
+                .Ok(arr) => {
+                    let wi: u64 = 0u64
+                    while wi < arr.len() {
+                        let ok_path: bool = try {
+                            let pv = ba_edit.j_req_str(arr[wi].clone(), "path")?
+                            pv == dir
+                        } catch { ba_edit.Error { .. } => false }
+                        let ok_bake: bool = try {
+                            let bv = ba_edit.j_req(arr[wi].clone(), "auto_bake")?
+                            ba_edit.j_as_bool(bv)?
+                        } catch { ba_edit.Error { .. } => false }
+                        if ok_path && ok_bake {
+                            found_bake = true
+                            break
+                        }
+                        wi += 1u64
+                    }
+                },
+                .Err(_) => {}
+            }
+        },
+        .None => {}
+    }
+    if !found_bake {
+        return .None
+    }
+    let loaded_recipe = ln_recipe_load(s.project, recipe)?
+    let taken: Option<ba_edit.OsLock> = Option.take(mut fluid_slot)
+    let lease_lock: ba_edit.OsLock = match move taken {
+        .Some(v) => v,
+        .None => fail ba_edit.err("missing fluid lock")
+    }
+    .Some(Repair {
+        lease: lease_lock,
+        path: path,
+        recipe: loaded_recipe,
+        source: source.blake3.clone(),
+        end: end
+    })
+}
+
+pub fn Scene.rendered(s: Scene, inputs: Inputs, hash: str) -> () needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let guard = ln_lock(s.project)?
+    defer ba_edit.os_lock_release(mut guard)
+    let index = ln_read(s.project)?
+    if !index.contains(s.shot.clone()) {
+        let actual = ln_digest(s.project, s.name.clone())?
+        if actual != hash {
+            fail ba_edit.err("source changed during render")
+        }
+        ln_record(s, mut index, inputs, false)?
+    }
+    ()
+}
+
+pub fn Scene.refresh_libraries(
+    s: Scene,
+    inputs: Inputs,
+    hash: str,
+    receipts: Map<str, Option<str>>
+) -> () needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let guard = ln_lock(s.project)?
+    defer ba_edit.os_lock_release(mut guard)
+    let index = ln_read(s.project)?
+    let slot_opt = index.lookup(s.shot.clone())
+    let slot = match move slot_opt {
+        .Some(v) => v,
+        .None => fail ba_edit.err("lost canonical shot")
+    }
+    if !(slot.current.path == s.name && slot.current.blake3 == hash) {
+        fail ba_edit.err("shot changed during render")
+    }
+    let disk = ln_digest(s.project, s.name.clone())?
+    if disk != hash {
+        fail ba_edit.err("shot changed during render")
+    }
+    let hashes = ln_loaded_libraries(s.project, inputs, receipts)?
+    if !ln_str_map_eq(hashes.clone(), slot.current.dependencies.libraries.clone()) {
+        let keys = hashes.keys()
+        keys.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let name = keys[ki].clone()
+            let expected: str = match hashes.lookup(name.clone()) {
+                .Some(v) => v,
+                .None => ""
+            }
+            let actual = ln_digest(s.project, name.clone())?
+            if actual != expected {
+                fail ba_edit.err("library changed during render: ${name}")
+            }
+            ki += 1u64
+        }
+        slot.current.dependencies.libraries = hashes
+        index.insert(s.shot.clone(), slot)
+        ln_write(s.project, index)?
+    }
+    ()
+}
+
+pub fn Scene.check(s: Scene, loaded: Option<str>, live: Option<Inputs>) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let guard = ln_lock(s.project)?
+    defer ba_edit.os_lock_release(mut guard)
+    let index = ln_read(s.project)?
+    ln_inspect(s, index, loaded, live)?
+}
+
+pub fn Scene.check_render(
+    s: Scene,
+    loaded: Option<str>,
+    live: Inputs,
+    receipts: Map<str, Option<str>>
+) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let guard = ln_lock(s.project)?
+    defer ba_edit.os_lock_release(mut guard)
+    let hashes = ln_loaded_libraries(s.project, live.clone(), receipts)?
+    let index = ln_read(s.project)?
+    ln_inspect_with_libraries(s, index, loaded, .Some(live.clone()), .Some(hashes))?
+}
+
+// ---- resolve and reports ---------------------------------------------------
+
+priv fn ln_resolve_local_source(p: ba_edit.Project, id: str, source: Option<str>) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let guard = ln_lock(p)?
+    defer ba_edit.os_lock_release(mut guard)
+    let index = ln_read(p)?
+    let slot_opt = index.lookup(id.clone())
+    let slot = match move slot_opt {
+        .Some(v) => v,
+        .None => fail ba_edit.err("no recorded scene for this shot")
+    }
+    let doc = ln_document_project(p)?
+    let head_bytes = doc.read_scoped("project.json", std.u64.MAX)?
+    let head = ba_edit.j_parse_bytes(head_bytes.view_of())?
+    let name: str = if source is .Some(s) {
+        s.clone()
+    } else {
+        slot.current.path.clone()
+    }
+    let _valid = ln_checked(p, name.clone())?
+    let sid_opt = ln_shot_id(p, head.clone(), name.clone())?
+    let sid_ok = false
+    match move sid_opt {
+        .Some(sid) => {
+            if sid == id {
+                sid_ok = true
+            }
+        },
+        .None => {}
+    }
+    if !sid_ok {
+        fail ba_edit.err("source outside shot")
+    }
+    let pin: ln_Source = if name == slot.current.path {
+        slot.current.clone()
+    } else {
+        let hopt = slot.history.lookup(name.clone())
+        match move hopt {
+            .Some(v) => v,
+            .None => fail ba_edit.err("not a recorded source")
+        }
+    }
+    if pin.path != name {
+        fail ba_edit.err("source changed since recording")
+    }
+    let actual = ln_digest(p, name.clone())?
+    if actual != pin.blake3 {
+        fail ba_edit.err("source changed since recording")
+    }
+    let rp = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    rp.push(("resolved_shot", ba_edit.j_str(id.clone())))
+    rp.push(("canonical_path", ba_edit.j_str(ba_edit.path_join(p.root.clone(), name.clone()))))
+    rp.push(("blake3", ba_edit.j_str(pin.blake3.clone())))
+    let receipt = ba_edit.j_obj_sorted(move rp)
+    if source is .Some(src_name) {
+        if src_name != slot.current.path {
+            let no_cur: Option<EditLease> = .None
+            let lease0 = lnl_reserve(p, id.clone(), name.clone(), "ba edit resolve", mut no_cur)?
+            let lease_slot: Option<EditLease> = .Some(lease0)
+            defer lnl_release_slot(mut lease_slot)
+            let prior_opt = slot.history.remove(name.clone())
+            let prior = match move prior_opt {
+                .Some(v) => v,
+                .None => fail ba_edit.err("unknown source")
+            }
+            let old = slot.current
+            let old_key = old.path.clone()
+            slot.current = prior
+            slot.history.insert(old_key, old)
+            index.insert(id.clone(), slot)
+            ln_write(p, index)?
+        }
+    }
+    receipt
+}
+
+pub fn resolve_source(p: ba_edit.Project, id: str, source: Option<str>) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let index = ln_read(p)?
+    if !index.contains(id.clone()) {
+        let sib_opt = ln_sibling_sources(p)?
+        match move sib_opt {
+            .Some(sib) => return ln_resolve_local_source(sib, id, source)?,
+            .None => {}
+        }
+    }
+    ln_resolve_local_source(p, id, source)?
+}
+
+pub fn source_report(p: ba_edit.Project) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let local = ln_local_report(p)?
+    let count: u64 = local.0
+    let issues: Vec<std.json.Value> = local.1
+    let total: u64 = count
+    let all = issues
+    let sib_opt = ln_sibling_sources(p)?
+    match move sib_opt {
+        .Some(sib) => {
+            let other = ln_local_report(sib)?
+            total += other.0
+            let mut_items = other.1
+            for item in move mut_items {
+                all.push(move item)
+            }
+        },
+        .None => {}
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("shots_checked", ba_edit.j_u64(total)))
+    pairs.push(("source_warnings", ba_edit.j_arr(move all)))
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn ln_local_report(p: ba_edit.Project) -> (u64, Vec<std.json.Value>) needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let index_path = ln_checked(p, ln_INDEX)?
+    let has_index = ln_exists(index_path)
+    let guard_slot: Option<ba_edit.OsLock> = .None
+    if has_index {
+        guard_slot = .Some(ln_lock(p)?)
+    }
+    defer lnl_release_lock_slot(mut guard_slot)
+    let index = ln_read(p)?
+    let shot_keys = index.keys()
+    shot_keys.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let path_set = Map.new<str, bool>()
+    let si: u64 = 0u64
+    while si < shot_keys.len() {
+        let shot_key = shot_keys[si].clone()
+        let slot_opt = index.lookup(shot_key)
+        match move slot_opt {
+            .Some(slot) => {
+                let libs = slot.current.dependencies.libraries.keys()
+                let li: u64 = 0u64
+                while li < libs.len() {
+                    path_set.insert(libs[li].clone(), true)
+                    li += 1u64
+                }
+            },
+            .None => {}
+        }
+        si += 1u64
+    }
+    let shared = Map.new<str, Option<str>>()
+    let pkeys = path_set.keys()
+    pkeys.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let pi: u64 = 0u64
+    while pi < pkeys.len() {
+        let path = pkeys[pi].clone()
+        let d = ln_digest_opt(p, path.clone())
+        shared.insert(path, d)
+        pi += 1u64
+    }
+    let issues = Vec.new<std.json.Value>()
+    let ki: u64 = 0u64
+    while ki < shot_keys.len() {
+        let shot_key = shot_keys[ki].clone()
+        let slot_opt = index.lookup(shot_key.clone())
+        let slot = match move slot_opt {
+            .Some(v) => v,
+            .None => {
+                ki += 1u64
+                continue
+            }
+        }
+        let warns = ln_deps_warnings(slot.current.dependencies.clone(), p, shot_key.clone(), .Some(shared.clone()))?
+        for item in move warns {
+            issues.push(move item)
+        }
+        let pin = slot.current
+        let actual_opt = ln_digest_opt(p, pin.path.clone())
+        let scene_ok = false
+        match move actual_opt {
+            .Some(a) => {
+                if a == pin.blake3 {
+                    scene_ok = true
+                }
+            },
+            .None => {}
+        }
+        if !scene_ok {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("shot", ba_edit.j_str(shot_key.clone())))
+            pairs.push(("reason", ba_edit.j_str("missing_or_changed_scene")))
+            pairs.push(("path", ba_edit.j_str(pin.path.clone())))
+            issues.push(ba_edit.j_obj_sorted(move pairs))
+        }
+        ki += 1u64
+    }
+    (index.len(), issues)
+}
+
+// ---- public helpers --------------------------------------------------------
+
+pub fn solve_recipe(dir: str, config: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let abs_dir = ln_absolute(dir)?
+    let path = ba_edit.path_join(abs_dir, "baku.recipe.json")
+    let loc = ln_project_at(path.clone())?
+    let entry_opt: Option<(ba_edit.Project, str, std.json.Value)> = match move loc {
+        .Some(v) => .Some(v),
+        .None => .None
+    }
+    let entry = match move entry_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let (p, root, _head) = entry
+    let tail_opt = ln_strip_prefix(root, path)
+    let tail = match move tail_opt {
+        .Some(t) => t,
+        .None => fail ba_edit.err("prefix not found")
+    }
+    let rel = ln_rel_text(tail)
+    let _valid = ln_checked(p, rel)?
+    let cfg = config.clone()
+    let _ = ba_edit.j_remove(mut cfg, "sequence_dir")
+    let _ = ba_edit.j_remove(mut cfg, "bfluid_dir")
+    let _ = ba_edit.j_remove(mut cfg, "playback")
+    let _ = ba_edit.j_remove(mut cfg, "overwrite")
+    let _ = ba_edit.j_remove(mut cfg, "action")
+    let cfg_sorted = ln_canonical_recipe(cfg)
+    if safe_recipe(cfg_sorted.clone()) {
+        .Some(cfg_sorted)
+    } else {
+        .None
+    }
+}
+
+pub fn edit_directory(root: str) -> str needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    if !ln_is_file(ba_edit.path_join(root.clone(), "project.json"))
+        && ln_is_file(ba_edit.path_join(root.clone(), "edit/project.json"))
+    {
+        let pr = ln_project_root(root.clone())?
+        match move pr {
+            .Some(entry) => {
+                let (p, _r, _h) = entry
+                let doc = ln_document_project(p)?
+                return doc.root.clone()
+            },
+            .None => {}
+        }
+    }
+    root.clone()
+}
+
+pub fn managed(path: str) -> bool needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    if ln_has_ext_ci(path.clone(), "blend") {
+        let found = Scene.find(path)?
+        match move found {
+            .Some(_) => return true,
+            .None => return false
+        }
+    }
+    let has_component = ln_has_component_ci(path.clone(), ".baku-edit")
+    let name_is_project = false
+    match ba_edit.path_file_name(path.clone()) {
+        .Some(n) => {
+            if std.text.eq_ignore_ascii_case(n, "project.json") {
+                name_is_project = true
+            }
+        },
+        .None => {}
+    }
+    if !has_component && !name_is_project {
+        return false
+    }
+    let loc = ln_project_at(ln_absolute(path)?)?
+    match move loc {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+namespace ba_edit
+
+pub fn Project.resolve_source(p: Project, id: str, source: Option<str>) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    ba_edit.lineage.resolve_source(p, id, source)?
+}
+
+pub fn Project.source_report(p: Project) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    ba_edit.lineage.source_report(p)?
+}

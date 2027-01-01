@@ -1,0 +1,241 @@
+namespace ba_edit
+
+// A held raster pins one immutable blob. Sequences pin one per source slot,
+// without an intermediate PNG conversion or a lossy trip through display RGB.
+
+pub fn raster_path(path: str, first: i32, offset: u32) -> str fails { Error } {
+    if path.is_empty() || path.len() > 4096u64 {
+        fail err("expected project-relative raster path")
+    }
+    let n = path.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = path.byte(i)
+        if c == 0x5cu8 || c == 0x3au8 || c == 0u8 {
+            fail err("expected project-relative raster path")
+        }
+        i += 1u64
+    }
+    let parts = path.split("/")
+    let j: u64 = 0u64
+    while j < parts.len() {
+        let part = parts[j]
+        if part.is_empty() || part == "." || part == ".." {
+            fail err("expected project-relative raster path")
+        }
+        j += 1u64
+    }
+    let start_opt: Option<u64> = {
+        let r = try path.find("#")
+        r.ok()
+    }
+    let start: u64 = match start_opt {
+        .Some(v) => v,
+        .None => return path.clone()
+    }
+    let after: u64 = start
+    while after < n && path.byte(after) == 0x23u8 {
+        after = after + 1u64
+    }
+    let width: u64 = after - start
+    if width > 10u64 {
+        fail err("expected one run of 1..10 hashes")
+    }
+    let scan: u64 = after
+    while scan < n {
+        if path.byte(scan) == 0x23u8 {
+            fail err("expected one run of 1..10 hashes")
+        }
+        scan = scan + 1u64
+    }
+    let suffix = path[after..].clone()
+    let frame64 = first.to_i64() + offset.to_i64()
+    if frame64 < -2147483648i64 || frame64 > 2147483647i64 {
+        fail err("raster frame overflow")
+    }
+    let frame = frame64.to_i32()
+    let sign = if frame < 0i32 { "-" } else { "" }
+    let absv: u64 = if frame < 0i32 {
+        (0i64 - frame.to_i64()).to_u64()
+    } else {
+        frame.to_i64().to_u64()
+    }
+    let digits = ""
+    std.text.push_u64(mut digits, absv)
+    let used = sign.len() + digits.len()
+    let pad: u64 = if width > used { width - used } else { 0u64 }
+    let out = ""
+    if start > 0u64 {
+        out.push(path[0u64..start])
+    }
+    out.push(sign)
+    let z: u64 = 0u64
+    while z < pad {
+        out.push("0")
+        z = z + 1u64
+    }
+    out.push(digits)
+    out.push(suffix)
+    out
+}
+
+priv fn rst_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rst_page_path(p: Project, hash: str) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    if !is_hex64(hash) {
+        fail err("invalid page digest")
+    }
+    let dir = path_join(path_join(p.root.clone(), "history"), "rasters")
+    p.local(path_join(dir, "${hash}.json"))?
+}
+
+priv fn rst_read_rasters(p: Project, id: str) -> Vec<Blob> needs { std.sys.Fs, EditOs } fails { Error } {
+    let path = rst_page_path(p, id.clone())?
+    let bytes = p.read_local(path, std.u64.MAX)?
+    if blake3_hex(bytes.view_of()) != id {
+        fail err("damaged rasters page ${id}")
+    }
+    let v = j_parse_bytes(bytes.view_of())?
+    let arr = j_as_arr(v)?
+    let out = Vec.with_capacity<Blob>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(Blob.from_json(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn rst_put_rasters(p: Project, blobs: Vec<Blob>) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    let items = Vec.with_capacity<std.json.Value>(blobs.len())
+    let i: u64 = 0u64
+    while i < blobs.len() {
+        items.push(Blob.to_json(blobs[i]))
+        i += 1u64
+    }
+    let data = j_encode_bytes(j_arr(move items))
+    let id = blake3_hex(data.view_of())
+    let path = rst_page_path(p, id.clone())?
+    let exists = std.sys.Fs.exists(path.clone()) catch {
+        e => fail io_err(e)
+    }
+    if !exists {
+        os_atomic_write(path, data.view_of(), true)?
+        return id
+    }
+    let existing = p.read_local(path, data.len())?
+    if !rst_bytes_eq(existing.view_of(), data.view_of()) {
+        fail err("damaged rasters page ${id}")
+    }
+    id
+}
+
+priv fn rst_pin(p: Project, hint: str, mut blobs: Vec<Blob>) -> () needs { std.sys.Fs, EditOs } fails { Error } {
+    let file = p.media(hint)?
+    let data = p.read_local(file, std.u64.MAX)?
+    let _size: [u32; 2] = ba_edit.raster_size(data.view_of())?
+    let blob = p.ingest_bytes(data.view_of())?
+    blobs.push(blob)
+}
+
+/// Validate all locators before they are used as file-version cache keys.
+/// A single blob holds for the entire take. Other pages cover every slot.
+pub fn Project.raster_blobs(p: Project, take: Take) -> Vec<Blob> needs { std.sys.Fs, EditOs } fails { Error } {
+    let idx_opt: Option<str> = match take.source {
+        .RasterReel { index } => .Some(index.clone()),
+        _ => .None
+    }
+    let index: str = match idx_opt {
+        .Some(v) => v,
+        .None => fail err("expected raster reel")
+    }
+    let blobs = rst_read_rasters(p, index)?
+    let a = take.available[0]
+    let b = take.available[1]
+    let diff: i64 = if b >= a {
+        b.to_i64() - a.to_i64()
+    } else {
+        a.to_i64() - b.to_i64()
+    }
+    let slots = diff.to_u64()
+    if !(a < b && (blobs.len() == 1u64 || blobs.len() == slots)) {
+        fail err("incomplete raster page")
+    }
+    let i: u64 = 0u64
+    while i < blobs.len() {
+        validate_blob_locator(blobs[i].clone())?
+        i += 1u64
+    }
+    blobs
+}
+
+/// Number only explicit templates. Discovery and conform already resolved
+/// exact file order, including signed handles, repetitions and mixed formats.
+pub fn Project.seal_raster(p: Project, mut take: Take) -> () needs { std.sys.Fs, EditOs } fails { Error } {
+    let path_opt: Option<PngImages> = .None
+    let first_v: i32 = 0i32
+    match take.source {
+        .Raster { path, first } => {
+            path_opt = .Some(path.clone())
+            first_v = first
+        },
+        _ => {}
+    }
+    let path: PngImages = match path_opt {
+        .Some(v) => v,
+        .None => return
+    }
+    let first = first_v
+    let a = take.available[0]
+    let b = take.available[1]
+    if !(a < b) {
+        fail err("invalid raster range")
+    }
+    let diff: i64 = if b >= a {
+        b.to_i64() - a.to_i64()
+    } else {
+        a.to_i64() - b.to_i64()
+    }
+    let slots = diff.to_u64()
+    let blobs = Vec.new<Blob>()
+    match path {
+        .Path(pattern) => {
+            let pat = pattern.clone()
+            let count: u64 = if pat.contains("#") { slots } else { 1u64 }
+            let i: u64 = 0u64
+            while i < count {
+                if i > std.u32.MAX.to_u64() {
+                    fail err("out of range integral type conversion attempted")
+                }
+                let rp = raster_path(pat, first, i.to_u32())?
+                rst_pin(p, rp, mut blobs)?
+                i += 1u64
+            }
+        },
+        .List(paths) => {
+            let paths_owned = paths.clone()
+            if !(first == 0i32 && (paths_owned.len() == 1u64 || paths_owned.len() == slots)) {
+                fail err("raster list must be one still or cover every source slot")
+            }
+            let i: u64 = 0u64
+            while i < paths_owned.len() {
+                rst_pin(p, paths_owned[i].clone(), mut blobs)?
+                i += 1u64
+            }
+        }
+    }
+    let index = rst_put_rasters(p, blobs)?
+    take.source = Source.RasterReel { index: index }
+}

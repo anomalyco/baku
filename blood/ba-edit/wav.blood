@@ -1,0 +1,659 @@
+namespace ba_edit
+
+// Pure-Blood WAV reader and writer matching hound 3.5 plus the sound.rs and
+// export.rs contracts: PCM16/24/32, float32, WAVE_FORMAT_EXTENSIBLE, mono to
+// stereo duplication, trailing non-data chunks, header-only probing and
+// sparse support tracking.
+
+@derive(Copy, Eq, Show)
+pub struct WavSupport {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WavHeader {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bits_per_sample: u16,
+    pub bytes_per_sample: u16,
+    pub is_float: bool,
+    pub frames: u64,
+    pub data_start: u64,
+    pub data_len: u64,
+}
+
+pub struct WavDecoded {
+    pub rate: u32,
+    pub channels: u32,
+    pub codec: str,
+    pub pcm: Vec<f32>,
+    pub support: WavSupport,
+}
+
+priv fn wav_bytes_eq(bytes: [u8], at: u64, s: str) -> bool {
+    if s.len() != 4u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if bytes[at + i] != s.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wav_push_str(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+}
+
+priv fn wav_push_guid(mut out: Vec<u8>, is_float: bool) {
+    if is_float {
+        out.push(3u8)
+    } else {
+        out.push(1u8)
+    }
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0x10u8)
+    out.push(0u8)
+    out.push(0x80u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0xaau8)
+    out.push(0u8)
+    out.push(0x38u8)
+    out.push(0x9bu8)
+    out.push(0x71u8)
+}
+
+priv fn wav_guid_is(bytes: [u8], at: u64, is_float: bool) -> bool {
+    let tag: u8 = if is_float { 3u8 } else { 1u8 }
+    if bytes[at] != tag { return false }
+    if bytes[at + 1u64] != 0u8 { return false }
+    if bytes[at + 2u64] != 0u8 { return false }
+    if bytes[at + 3u64] != 0u8 { return false }
+    if bytes[at + 4u64] != 0u8 { return false }
+    if bytes[at + 5u64] != 0u8 { return false }
+    if bytes[at + 6u64] != 0x10u8 { return false }
+    if bytes[at + 7u64] != 0u8 { return false }
+    if bytes[at + 8u64] != 0x80u8 { return false }
+    if bytes[at + 9u64] != 0u8 { return false }
+    if bytes[at + 10u64] != 0u8 { return false }
+    if bytes[at + 11u64] != 0xaau8 { return false }
+    if bytes[at + 12u64] != 0u8 { return false }
+    if bytes[at + 13u64] != 0x38u8 { return false }
+    if bytes[at + 14u64] != 0x9bu8 { return false }
+    if bytes[at + 15u64] != 0x71u8 { return false }
+    true
+}
+
+priv fn wav_channel_mask(channels: u16) -> u32 {
+    let count: u16 = if channels > 18u16 { 18u16 } else { channels }
+    let bits: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = count.to_u64()
+    while i < n {
+        bits = bits | (1u32 << i.to_u32())
+        i += 1u64
+    }
+    bits
+}
+
+priv fn wav_header_bytes(
+    channels: u16,
+    sample_rate: u32,
+    bits: u16,
+    bytes_per_sample: u16,
+    is_float: bool,
+    data_len: u64,
+) -> Vec<u8> fails { Error } {
+    if channels == 0u16 {
+        fail ba_edit.err("expected at least one channel")
+    }
+    if sample_rate == 0u32 {
+        fail ba_edit.err("invalid sample rate")
+    }
+    if bytes_per_sample == 0u16 {
+        fail ba_edit.err("invalid sample width")
+    }
+    let avg64 = sample_rate.to_u64() * bytes_per_sample.to_u64() * channels.to_u64()
+    if avg64 > std.u32.MAX.to_u64() {
+        fail ba_edit.err("WAV header overflow")
+    }
+    let block64 = (avg64 / sample_rate.to_u64())
+    if block64 > std.u16.MAX.to_u64() {
+        fail ba_edit.err("WAV header overflow")
+    }
+    let ext: bool = channels > 2u16 || bits > 16u16
+    let header_len: u64 = if ext { 68u64 } else { 44u64 }
+    let header_payload: u64 = header_len - 8u64
+    let riff64 = data_len + header_payload
+    if data_len > std.u32.MAX.to_u64() || riff64 > std.u32.MAX.to_u64() {
+        fail ba_edit.err("WAV exceeds RIFF size")
+    }
+    if bytes_per_sample.to_u32() * 8u32 > std.u16.MAX.to_u32() {
+        fail ba_edit.err("WAV header overflow")
+    }
+    let out = Vec.with_capacity<u8>(header_len)
+    wav_push_str(mut out, "RIFF")
+    out.push_u32_le(riff64.to_u32())
+    wav_push_str(mut out, "WAVE")
+    wav_push_str(mut out, "fmt ")
+    if ext {
+        out.push_u32_le(40u32)
+        out.push_u16_le(0xfffeu16)
+    } else {
+        out.push_u32_le(16u32)
+        if is_float { out.push_u16_le(3u16) } else { out.push_u16_le(1u16) }
+    }
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(avg64.to_u32())
+    out.push_u16_le(block64.to_u16())
+    if ext {
+        out.push_u16_le(bytes_per_sample.to_u32().to_u16() * 8u16)
+        out.push_u16_le(22u16)
+        out.push_u16_le(bits)
+        out.push_u32_le(wav_channel_mask(channels))
+        wav_push_guid(mut out, is_float)
+    } else {
+        out.push_u16_le(bits)
+    }
+    wav_push_str(mut out, "data")
+    out.push_u32_le(data_len.to_u32())
+    out
+}
+
+pub fn wav_probe_header(bytes: [u8]) -> WavHeader fails { Error } {
+    if bytes.len() < 4u64 {
+        fail ba_edit.err("unexpected end of file")
+    }
+    if !wav_bytes_eq(bytes, 0u64, "RIFF") {
+        fail ba_edit.err("no RIFF tag found")
+    }
+    if bytes.len() < 12u64 {
+        fail ba_edit.err("unexpected end of file")
+    }
+    if !wav_bytes_eq(bytes, 8u64, "WAVE") {
+        fail ba_edit.err("no WAVE tag found")
+    }
+    let pos: u64 = 12u64
+    let have_fmt: bool = false
+    let sample_rate: u32 = 0u32
+    let channels16: u16 = 0u16
+    let bits_final: u16 = 0u16
+    let bytes_per_sample: u16 = 0u16
+    let is_float: bool = false
+    let data_start: u64 = 0u64
+    let data_len: u64 = 0u64
+    while true {
+        if pos > bytes.len() || bytes.len() - pos < 8u64 {
+            fail ba_edit.err("unexpected end of file")
+        }
+        let is_fmt: bool = wav_bytes_eq(bytes, pos, "fmt ")
+        let is_fact: bool = wav_bytes_eq(bytes, pos, "fact")
+        let is_data: bool = wav_bytes_eq(bytes, pos, "data")
+        let chunk_len: u64 = ba_edit.read_u32_le(bytes, pos + 4u64).to_u64()
+        let body: u64 = pos + 8u64
+        if is_data {
+            if !have_fmt {
+                fail ba_edit.err("missing fmt chunk")
+            }
+            data_start = body
+            data_len = chunk_len
+            break
+        }
+        if is_fact {
+            if body > bytes.len() || bytes.len() - body < 4u64 {
+                fail ba_edit.err("unexpected end of file")
+            }
+            pos = body + 4u64
+        } else if is_fmt {
+            if chunk_len < 16u64 {
+                fail ba_edit.err("invalid fmt chunk size")
+            }
+            if body > bytes.len() || bytes.len() - body < 16u64 {
+                fail ba_edit.err("unexpected end of file")
+            }
+            let format_tag: u16 = ba_edit.read_u16_le(bytes, body)
+            let n_channels: u16 = ba_edit.read_u16_le(bytes, body + 2u64)
+            let n_rate: u32 = ba_edit.read_u32_le(bytes, body + 4u64)
+            let n_avg: u32 = ba_edit.read_u32_le(bytes, body + 8u64)
+            let block_align: u16 = ba_edit.read_u16_le(bytes, body + 12u64)
+            let bits: u16 = ba_edit.read_u16_le(bytes, body + 14u64)
+            if n_channels == 0u16 {
+                fail ba_edit.err("file contains zero channels")
+            }
+            let bps: u16 = block_align / n_channels
+            if bits.to_u64() > bps.to_u64() * 8u64 {
+                fail ba_edit.err("sample bits exceeds size of sample")
+            }
+            let avg_check: u64 = block_align.to_u64() * n_rate.to_u64()
+            if avg_check > std.u32.MAX.to_u64() || avg_check != n_avg.to_u64() {
+                fail ba_edit.err("inconsistent fmt chunk")
+            }
+            if bits % 8u16 != 0u16 {
+                fail ba_edit.err("bits per sample is not a multiple of 8")
+            }
+            if bits == 0u16 {
+                fail ba_edit.err("bits per sample is 0")
+            }
+            let consumed: u64 = 0u64
+            if format_tag == 1u16 {
+                if chunk_len == 16u64 {
+                    consumed = 16u64
+                } else if chunk_len == 18u64 {
+                    if body > bytes.len() || bytes.len() - body < 18u64 {
+                        fail ba_edit.err("unexpected end of file")
+                    }
+                    if bits != 8u16 && bits != 16u16 && bits != 24u16 {
+                        fail ba_edit.err("bits per sample is not 8 or 16")
+                    }
+                    consumed = 18u64
+                } else if chunk_len == 40u64 {
+                    if body > bytes.len() || bytes.len() - body < 18u64 {
+                        fail ba_edit.err("unexpected end of file")
+                    }
+                    if bits != 8u16 && bits != 16u16 && bits != 24u16 {
+                        fail ba_edit.err("bits per sample is not 8 or 16")
+                    }
+                    if body > bytes.len() || bytes.len() - body < 40u64 {
+                        fail ba_edit.err("unexpected end of file")
+                    }
+                    consumed = 40u64
+                } else {
+                    fail ba_edit.err("unexpected fmt chunk size")
+                }
+                is_float = false
+                bits_final = bits
+            } else if format_tag == 3u16 {
+                if chunk_len != 16u64 && chunk_len != 18u64 {
+                    fail ba_edit.err("unexpected fmt chunk size")
+                }
+                if chunk_len == 18u64 {
+                    if body > bytes.len() || bytes.len() - body < 18u64 {
+                        fail ba_edit.err("unexpected end of file")
+                    }
+                    let cb: u16 = ba_edit.read_u16_le(bytes, body + 16u64)
+                    if cb != 0u16 {
+                        fail ba_edit.err("unexpected WAVEFORMATEX size")
+                    }
+                }
+                if bits != 32u16 {
+                    fail ba_edit.err("bits per sample is not 32")
+                }
+                consumed = chunk_len
+                is_float = true
+                bits_final = bits
+            } else if format_tag == 0xfffeu16 {
+                if chunk_len < 40u64 {
+                    fail ba_edit.err("unexpected fmt chunk size")
+                }
+                if body > bytes.len() || bytes.len() - body < 40u64 {
+                    fail ba_edit.err("unexpected end of file")
+                }
+                let cb: u16 = ba_edit.read_u16_le(bytes, body + 16u64)
+                if cb != 22u16 {
+                    fail ba_edit.err("unexpected WAVEFORMATEXTENSIBLE size")
+                }
+                let valid_bits: u16 = ba_edit.read_u16_le(bytes, body + 18u64)
+                let sub_at = body + 24u64
+                if wav_guid_is(bytes, sub_at, false) {
+                    is_float = false
+                } else if wav_guid_is(bytes, sub_at, true) {
+                    is_float = true
+                } else {
+                    fail ba_edit.err("The wave format of the file is not supported.")
+                }
+                if valid_bits > 0u16 {
+                    bits_final = valid_bits
+                } else {
+                    bits_final = bits
+                }
+                consumed = 40u64
+            } else {
+                fail ba_edit.err("The wave format of the file is not supported.")
+            }
+            sample_rate = n_rate
+            channels16 = n_channels
+            bytes_per_sample = bps
+            have_fmt = true
+            pos = body + consumed
+        } else {
+            if chunk_len > bytes.len() - body {
+                fail ba_edit.err("unexpected end of file")
+            }
+            pos = body + chunk_len
+        }
+    }
+    if data_len % bytes_per_sample.to_u64() != 0u64 {
+        fail ba_edit.err("data chunk length is not a multiple of sample size")
+    }
+    let num_samples: u64 = data_len / bytes_per_sample.to_u64()
+    if num_samples % channels16.to_u64() != 0u64 {
+        fail ba_edit.err("invalid data chunk length")
+    }
+    if sample_rate < 8000u32 || sample_rate > 192000u32 {
+        fail ba_edit.err("unsupported audio rate ${sample_rate} Hz (expected 8000..192000)")
+    }
+    if channels16 < 1u16 || channels16 > 2u16 {
+        fail ba_edit.err("expected mono or stereo audio, got ${channels16} channels")
+    }
+    let frames: u64 = num_samples / channels16.to_u64()
+    if frames == 0u64 {
+        fail ba_edit.err("invalid PCM")
+    }
+    let data_end: u64 = data_start + data_len
+    if data_end > bytes.len() {
+        fail ba_edit.err("truncated WAV data")
+    }
+    let stride: u64 = data_len / frames
+    let width: u64 = stride / channels16.to_u64()
+    let depth_ok: bool = (is_float && bits_final == 32u16 && width == 4u64)
+        || (!is_float && bits_final == 16u16 && width == 2u64)
+        || (!is_float && bits_final == 24u16 && (width == 3u64 || width == 4u64))
+        || (!is_float && bits_final == 32u16 && width == 4u64)
+    if !depth_ok {
+        fail ba_edit.err("unsupported WAV depth; expected PCM16/24/32 or float32")
+    }
+    if width > std.u16.MAX.to_u64() {
+        fail ba_edit.err("invalid PCM")
+    }
+    WavHeader {
+        sample_rate: sample_rate,
+        channels: channels16.to_u32(),
+        bits_per_sample: bits_final,
+        bytes_per_sample: width.to_u16(),
+        is_float: is_float,
+        frames: frames,
+        data_start: data_start,
+        data_len: data_len,
+    }
+}
+
+priv fn wav_decode_sample(bytes: [u8], at: u64, h: WavHeader) -> f32 fails { Error } {
+    if h.is_float {
+        if h.bits_per_sample == 32u16 && h.bytes_per_sample == 4u16 {
+            let v: f32 = ba_edit.read_f32_le(bytes, at)
+            if !std.f32.is_finite(v) {
+                fail ba_edit.err("invalid PCM")
+            }
+            return v
+        }
+        fail ba_edit.err("unsupported WAV depth; expected PCM16/24/32 or float32")
+    }
+    if h.bits_per_sample == 16u16 && h.bytes_per_sample == 2u16 {
+        let u: u16 = ba_edit.read_u16_le(bytes, at)
+        let signed: i32 = if u >= 32768u16 { u.to_i32() - 65536i32 } else { u.to_i32() }
+        return signed.to_f32() / 32768.0f32
+    }
+    if h.bits_per_sample == 24u16 && (h.bytes_per_sample == 3u16 || h.bytes_per_sample == 4u16) {
+        let a: u32 = bytes[at].to_u32()
+        let b: u32 = bytes[at + 1u64].to_u32()
+        let c: u32 = bytes[at + 2u64].to_u32()
+        let raw: u32 = (c << 24u32) | (b << 16u32) | (a << 8u32)
+        let signed: i64 = if raw >= 2147483648u32 { raw.to_i64() - 4294967296i64 } else { raw.to_i64() }
+        return signed.to_f32() / 2147483648.0f32
+    }
+    if h.bits_per_sample == 32u16 && h.bytes_per_sample == 4u16 {
+        let raw: u32 = ba_edit.read_u32_le(bytes, at)
+        let signed: i64 = if raw >= 2147483648u32 { raw.to_i64() - 4294967296i64 } else { raw.to_i64() }
+        return signed.to_f32() / 2147483648.0f32
+    }
+    fail ba_edit.err("unsupported WAV depth; expected PCM16/24/32 or float32")
+}
+
+pub fn wav_decode(bytes: [u8]) -> WavDecoded fails { Error } {
+    let h = wav_probe_header(bytes)?
+    let channels: u64 = h.channels.to_u64()
+    let width: u64 = h.bytes_per_sample.to_u64()
+    let stride: u64 = ba_edit.checked_mul_u64(channels, width)?
+    let total: u64 = ba_edit.checked_mul_u64(h.frames, 2u64)?
+    let pcm: Vec<f32> = Vec.filled(total, 0.0f32)
+    let support_start: u64 = h.frames
+    let support_end: u64 = 0u64
+    let start: u64 = 0u64
+    while start < h.frames {
+        let left: u64 = h.frames - start
+        let end: u64 = if left < 8192u64 { h.frames } else { start + 8192u64 }
+        let byte_from: u64 = h.data_start + start * stride
+        let byte_to: u64 = h.data_start + end * stride
+        let acc: u8 = 0u8
+        let j: u64 = byte_from
+        while j < byte_to {
+            acc = acc | bytes[j]
+            j += 1u64
+        }
+        if acc != 0u8 {
+            if start < support_start {
+                support_start = start
+            }
+            support_end = end
+            let f: u64 = start
+            while f < end {
+                let base: u64 = h.data_start + f * stride
+                if channels == 2u64 {
+                    let left_sample = wav_decode_sample(bytes, base, h)?
+                    let right_sample = wav_decode_sample(bytes, base + width, h)?
+                    pcm[2u64 * f] = left_sample
+                    pcm[2u64 * f + 1u64] = right_sample
+                } else {
+                    let sample = wav_decode_sample(bytes, base, h)?
+                    pcm[2u64 * f] = sample
+                    pcm[2u64 * f + 1u64] = sample
+                }
+                f += 1u64
+            }
+        }
+        start = end
+    }
+    if support_start >= support_end {
+        support_start = 0u64
+        support_end = 0u64
+    }
+    let codec: str = if h.is_float {
+        "pcm_f32le"
+    } else {
+        "pcm_s${h.bits_per_sample}le"
+    }
+    WavDecoded {
+        rate: h.sample_rate,
+        channels: h.channels,
+        codec: codec,
+        pcm: pcm,
+        support: WavSupport { start: support_start, end: support_end },
+    }
+}
+
+pub fn wav_decode_streamed(path: str, h: WavHeader) -> WavDecoded needs { ba_edit.EditOs } fails { Error } {
+    let channels: u64 = h.channels.to_u64()
+    let width: u64 = h.bytes_per_sample.to_u64()
+    let stride: u64 = ba_edit.checked_mul_u64(channels, width)?
+    let total: u64 = ba_edit.checked_mul_u64(h.frames, 2u64)?
+    let pcm: Vec<f32> = Vec.filled(total, 0.0f32)
+    let support_start: u64 = h.frames
+    let support_end: u64 = 0u64
+    let start: u64 = 0u64
+    while start < h.frames {
+        let left: u64 = h.frames - start
+        let end: u64 = if left < 8192u64 { h.frames } else { start + 8192u64 }
+        let byte_from: u64 = h.data_start + start * stride
+        let span: u64 = (end - start) * stride
+        let chunk: Vec<u8> = ba_edit.os_file_read_range(path, byte_from, span)?
+        let acc: u8 = 0u8
+        let j: u64 = 0u64
+        while j < chunk.len() {
+            acc = acc | chunk[j]
+            j += 1u64
+        }
+        if acc != 0u8 {
+            if start < support_start {
+                support_start = start
+            }
+            support_end = end
+            let f: u64 = start
+            while f < end {
+                let base: u64 = (f - start) * stride
+                if channels == 2u64 {
+                    let l: f32 = wav_decode_sample(chunk.view_of(), base, h)?
+                    let r: f32 = wav_decode_sample(chunk.view_of(), base + width, h)?
+                    pcm[2u64 * f] = l
+                    pcm[2u64 * f + 1u64] = r
+                } else {
+                    let s: f32 = wav_decode_sample(chunk.view_of(), base, h)?
+                    pcm[2u64 * f] = s
+                    pcm[2u64 * f + 1u64] = s
+                }
+                f += 1u64
+            }
+        }
+        start = end
+    }
+    if support_start >= support_end {
+        support_start = 0u64
+        support_end = 0u64
+    }
+    let codec: str = if h.is_float {
+        "pcm_f32le"
+    } else {
+        "pcm_s${h.bits_per_sample}le"
+    }
+    WavDecoded {
+        rate: h.sample_rate,
+        channels: h.channels,
+        codec: codec,
+        pcm: pcm,
+        support: WavSupport { start: support_start, end: support_end }
+    }
+}
+
+pub fn wav_pcm24_header(frames: u64) -> Vec<u8> fails { Error } {
+    let data_len: u64 = ba_edit.checked_mul_u64(frames, 6u64)?
+    if data_len > std.u32.MAX.to_u64() || data_len + 60u64 > std.u32.MAX.to_u64() {
+        fail ba_edit.err("stem exceeds RIFF size")
+    }
+    wav_header_bytes(2u16, 48000u32, 24u16, 3u16, false, data_len)?
+}
+
+pub fn wav_encode_pcm16(samples: [i16], channels: u16, sample_rate: u32) -> Vec<u8> fails { Error } {
+    if channels == 0u16 {
+        fail ba_edit.err("expected at least one channel")
+    }
+    if samples.len() % channels.to_u64() != 0u64 {
+        fail ba_edit.err("the number of samples written is not a multiple of the number of channels")
+    }
+    let data_len: u64 = ba_edit.checked_mul_u64(samples.len(), 2u64)?
+    let out = wav_header_bytes(channels, sample_rate, 16u16, 2u16, false, data_len)?
+    for s in samples {
+        out.push_u16_le(s.to_u16())
+    }
+    out
+}
+
+pub fn wav_encode_pcm24_extensible(samples: [i32], channels: u16, sample_rate: u32) -> Vec<u8> fails { Error } {
+    if channels == 0u16 {
+        fail ba_edit.err("expected at least one channel")
+    }
+    if samples.len() % channels.to_u64() != 0u64 {
+        fail ba_edit.err("the number of samples written is not a multiple of the number of channels")
+    }
+    let data_len: u64 = ba_edit.checked_mul_u64(samples.len(), 3u64)?
+    let out = wav_header_bytes(channels, sample_rate, 24u16, 3u16, false, data_len)?
+    for s in samples {
+        if s < -8388608i32 || s > 8388607i32 {
+            fail ba_edit.err("the sample has more bits than the destination type")
+        }
+        let u: u32 = s.to_u32()
+        out.push((u & 0xffu32).to_u8())
+        out.push(((u >> 8u32) & 0xffu32).to_u8())
+        out.push(((u >> 16u32) & 0xffu32).to_u8())
+    }
+    out
+}
+
+pub fn wav_encode_pcm24_4byte_extensible(samples: [i32], channels: u16, sample_rate: u32) -> Vec<u8> fails { Error } {
+    if channels == 0u16 {
+        fail ba_edit.err("expected at least one channel")
+    }
+    if samples.len() % channels.to_u64() != 0u64 {
+        fail ba_edit.err("the number of samples written is not a multiple of the number of channels")
+    }
+    let data_len: u64 = ba_edit.checked_mul_u64(samples.len(), 4u64)?
+    let out = wav_header_bytes(channels, sample_rate, 24u16, 4u16, false, data_len)?
+    for s in samples {
+        if s < -8388608i32 || s > 8388607i32 {
+            fail ba_edit.err("the sample has more bits than the destination type")
+        }
+        out.push_u32_le(s.to_u32() & 0x00ffffffu32)
+    }
+    out
+}
+
+pub fn wav_encode_pcm32(samples: [i32], channels: u16, sample_rate: u32) -> Vec<u8> fails { Error } {
+    if channels == 0u16 {
+        fail ba_edit.err("expected at least one channel")
+    }
+    if samples.len() % channels.to_u64() != 0u64 {
+        fail ba_edit.err("the number of samples written is not a multiple of the number of channels")
+    }
+    let data_len: u64 = ba_edit.checked_mul_u64(samples.len(), 4u64)?
+    let out = wav_header_bytes(channels, sample_rate, 32u16, 4u16, false, data_len)?
+    for s in samples {
+        out.push_u32_le(s.to_u32())
+    }
+    out
+}
+
+pub fn wav_encode_f32(samples: [f32], channels: u16, sample_rate: u32) -> Vec<u8> fails { Error } {
+    if channels == 0u16 {
+        fail ba_edit.err("expected at least one channel")
+    }
+    if samples.len() % channels.to_u64() != 0u64 {
+        fail ba_edit.err("the number of samples written is not a multiple of the number of channels")
+    }
+    let data_len: u64 = ba_edit.checked_mul_u64(samples.len(), 4u64)?
+    let out = wav_header_bytes(channels, sample_rate, 32u16, 4u16, true, data_len)?
+    for s in samples {
+        out.push_u32_le(std.f32.to_bits(s))
+    }
+    out
+}
+
+pub fn wav_encode_pcm16_f32(samples: [f32], channels: u16, sample_rate: u32) -> Vec<u8> fails { Error } {
+    let ints = Vec.with_capacity<i16>(samples.len())
+    for s in samples {
+        if !std.f32.is_finite(s) {
+            fail ba_edit.err("invalid PCM")
+        }
+        let scaled: f64 = std.f64.round(s.to_f64() * 32768.0f64)
+        let clamped: f64 = std.f64.clamp(scaled, -32768.0f64, 32767.0f64)
+        ints.push(clamped.to_i32().to_i16())
+    }
+    wav_encode_pcm16(ints.view_of(), channels, sample_rate)?
+}
+
+pub fn wav_encode_pcm24_extensible_f32(samples: [f32], channels: u16, sample_rate: u32) -> Vec<u8> fails { Error } {
+    let ints = Vec.with_capacity<i32>(samples.len())
+    for s in samples {
+        if !std.f32.is_finite(s) || std.f32.abs(s) > 1.0f32 {
+            fail ba_edit.err("stem exceeds PCM24 full scale before mastering")
+        }
+        let scaled: f64 = std.f64.round(s.to_f64() * 8388608.0f64)
+        let v: i32 = scaled.to_i32()
+        if v > 8388607i32 {
+            v = 8388607i32
+        }
+        ints.push(v)
+    }
+    wav_encode_pcm24_extensible(ints.view_of(), channels, sample_rate)?
+}

@@ -1,0 +1,390 @@
+// Record-time overlays are live project files, unlike pinned source takes.
+// Bind each file's bytes to both the build proof and its consuming GOPs, and
+// recheck the digest when decoding a held still before caching its pixels.
+namespace ba_edit
+
+pub struct Overlay {
+    pub id: str,
+    pub path: str,
+    pub at: [u32; 2],
+    pub first: i32,
+    pub x: i32,
+    pub y: i32,
+    pub scale: f32,
+    pub opacity: f32,
+    pub fade_in: u32,
+    pub fade_out: u32,
+    pub z: i32
+}
+
+pub fn Overlay.to_json(o: Overlay) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(11u64)
+    pairs.push(("id", ba_edit.j_str(o.id)))
+    pairs.push(("path", ba_edit.j_str(o.path)))
+    pairs.push(("at", ba_edit.j_u32_pair(o.at)))
+    pairs.push(("first", ba_edit.j_i32(o.first)))
+    pairs.push(("x", ba_edit.j_i32(o.x)))
+    pairs.push(("y", ba_edit.j_i32(o.y)))
+    pairs.push(("scale", ba_edit.j_f32(o.scale)))
+    pairs.push(("opacity", ba_edit.j_f32(o.opacity)))
+    pairs.push(("fade_in", ba_edit.j_u32(o.fade_in)))
+    pairs.push(("fade_out", ba_edit.j_u32(o.fade_out)))
+    pairs.push(("z", ba_edit.j_i32(o.z)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Overlay.from_json(v: std.json.Value) -> Overlay fails { Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        [
+            "id",
+            "path",
+            "at",
+            "first",
+            "x",
+            "y",
+            "scale",
+            "opacity",
+            "fade_in",
+            "fade_out",
+            "z"
+        ],
+        "overlay"
+    )?
+    let id: str = ba_edit.j_req_str(v, "id")?
+    let path: str = ba_edit.j_req_str(v, "path")?
+    let at_val = ba_edit.j_req(v, "at")?
+    let at: [u32; 2] = ba_edit.j_as_u32_pair(at_val)?
+    let first: i32 = ov_i32_or(v, "first", 0i32)?
+    let x: i32 = ov_i32_or(v, "x", 0i32)?
+    let y: i32 = ov_i32_or(v, "y", 0i32)?
+    let scale: f32 = ov_f32_or(v, "scale", 1.0f32)?
+    let opacity: f32 = ov_f32_or(v, "opacity", 1.0f32)?
+    let fade_in: u32 = ov_u32_or(v, "fade_in", 0u32)?
+    let fade_out: u32 = ov_u32_or(v, "fade_out", 0u32)?
+    let z: i32 = ov_i32_or(v, "z", 0i32)?
+    Overlay {
+        id: move id,
+        path: move path,
+        at: at,
+        first: first,
+        x: x,
+        y: y,
+        scale: scale,
+        opacity: opacity,
+        fade_in: fade_in,
+        fade_out: fade_out,
+        z: z
+    }
+}
+
+priv fn ov_i32_or(v: std.json.Value, key: str, fallback: i32) -> i32 fails { Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_i32(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn ov_u32_or(v: std.json.Value, key: str, fallback: u32) -> u32 fails { Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_u32(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn ov_f32_or(v: std.json.Value, key: str, fallback: f32) -> f32 fails { Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_f32(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn ov_count(o: Overlay) -> u32 {
+    if std.text.contains(o.path, "#") {
+        if o.at[0] < o.at[1] {
+            o.at[1] - o.at[0]
+        } else {
+            0u32
+        }
+    } else {
+        1u32
+    }
+}
+
+priv fn ov_ramp(n: u32, len: u32) -> f32 {
+    if len == 0u32 {
+        1.0f32
+    } else {
+        std.f32.min(n.to_f32() / len.to_f32(), 1.0f32)
+    }
+}
+
+pub fn Overlay.weight(o: Overlay, f: u32) -> f32 {
+    let left: f32 = ov_ramp(f - o.at[0], o.fade_in)
+    let right: f32 = ov_ramp(o.at[1] - 1u32 - f, o.fade_out)
+    o.opacity * std.f32.min(left, right)
+}
+
+priv fn ov_bad_path(p: str) -> bool {
+    let i: u64 = 0u64
+    while i < p.len() {
+        let c: u8 = p.byte(i)
+        if c == 92u8 || c == 58u8 || c == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ov_path_parts_ok(p: str) -> bool {
+    if p.is_empty() {
+        return false
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= p.len() {
+        if i == p.len() || p.byte(i) == 47u8 {
+            if i == start {
+                return false
+            }
+            let part = p[start..i]
+            if part == "." || part == ".." {
+                return false
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn validate(t: Timeline) -> () fails { Error } {
+    let ids = Set.new<str>()
+    let i: u64 = 0u64
+    while i < t.overlays.len() {
+        let o: Overlay = t.overlays[i].clone()
+        valid_id(o.id)?
+        let a: u32 = o.at[0]
+        let b: u32 = o.at[1]
+        let fresh: bool = ids.insert(o.id.clone())
+        let ok: bool = fresh && a < b
+        if ok {
+            ok = b <= t.end()
+                && o.fade_in <= b - a
+                && o.fade_out <= b - a
+                && o.opacity >= 0.0f32
+                && o.opacity <= 1.0f32
+                && o.scale >= (1.0f32 / 4096.0f32)
+                && o.scale <= 4096.0f32
+                && o.path.len() <= 1024u64
+                && !ov_bad_path(o.path)
+                && ov_path_parts_ok(o.path)
+        }
+        if !ok {
+            fail err("invalid overlay ${o.id}")
+        }
+        let last: u32 = ov_count(o) - 1u32
+        raster_path(o.path, o.first, last)?
+        i += 1u64
+    }
+}
+
+pub fn overlay_validate(t: Timeline) -> () fails { Error } {
+    validate(t)?
+}
+
+pub fn Overlay.check_paths(o: Overlay, p: Project) -> () needs { std.sys.Fs, EditOs } fails { Error } {
+    let count: u32 = ov_count(o)
+    let i: u32 = 0u32
+    while i < count {
+        let path: str = raster_path(o.path, o.first, i)?
+        let local: str = p.local(path_join(p.root, path))?
+        let is_file: bool = match try os_lstat(local) {
+            .Ok(f) => f.is_file,
+            .Err(_) => false
+        }
+        if !is_file {
+            fail err("expected local overlay file")
+        }
+        let media: str = p.media(path)?
+        if media != local {
+            fail err("expected local overlay file")
+        }
+        i += 1u32
+    }
+}
+
+priv struct ov_Input {
+    priv hash: str,
+    priv size: [u32; 2],
+    priv pixels: Option<Vec<f32>>,
+    priv retain: bool
+}
+
+priv struct ov_Track {
+    priv spec: Overlay,
+    priv inputs: Vec<ov_Input>
+}
+
+pub struct Stack {
+    priv tracks: Vec<ov_Track>
+}
+
+pub fn Stack.empty() -> Stack {
+    Stack { tracks: Vec.new<ov_Track>() }
+}
+
+priv fn ov_track_cmp(a: ov_Track, b: ov_Track) -> std.Ordering {
+    if a.spec.z < b.spec.z {
+        return std.Ordering.Less
+    }
+    if a.spec.z > b.spec.z {
+        return std.Ordering.Greater
+    }
+    std.text.cmp(a.spec.id, b.spec.id)
+}
+
+pub fn Stack.resolve(p: Project, t: Timeline) -> Stack needs { std.sys.Fs, EditOs } fails { Error } {
+    let tracks = Vec.new<ov_Track>()
+    let si: u64 = 0u64
+    while si < t.overlays.len() {
+        let spec: Overlay = t.overlays[si].clone()
+        let count: u32 = ov_count(spec)
+        let inputs = Vec.new<ov_Input>()
+        let i: u32 = 0u32
+        while i < count {
+            let path: str = raster_path(spec.path, spec.first, i)?
+            let bytes: Vec<u8> = p.read_scoped(path, std.u64.MAX)?
+            let size: [u32; 2] = raster_size(bytes.view_of())?
+            let hash: str = blake3_hex(bytes.view_of())
+            let retain: bool = count == 1u32
+            inputs.push(ov_Input {
+                hash: move hash,
+                size: size,
+                pixels: .None,
+                retain: retain
+            })
+            i += 1u32
+        }
+        tracks.push(ov_Track { spec: move spec, inputs: move inputs })
+        si += 1u64
+    }
+    tracks.sort_by({ a, b => ov_track_cmp(a, b) })
+    Stack { tracks: move tracks }
+}
+
+pub fn Stack.fingerprint(s: Stack) -> Option<str> {
+    if s.tracks.is_empty() {
+        return .None
+    }
+    let tracks_json = Vec.with_capacity<std.json.Value>(s.tracks.len())
+    let ti: u64 = 0u64
+    while ti < s.tracks.len() {
+        let hashes = Vec.with_capacity<std.json.Value>(s.tracks[ti].inputs.len())
+        let ii: u64 = 0u64
+        while ii < s.tracks[ti].inputs.len() {
+            hashes.push(ba_edit.j_str(s.tracks[ti].inputs[ii].hash))
+            ii += 1u64
+        }
+        let pair = Vec.with_capacity<std.json.Value>(2u64)
+        pair.push(Overlay.to_json(s.tracks[ti].spec))
+        pair.push(ba_edit.j_arr(move hashes))
+        tracks_json.push(ba_edit.j_arr(move pair))
+        ti += 1u64
+    }
+    .Some(ba_edit.j_key("overlay-inputs:v1", ba_edit.j_arr(move tracks_json)))
+}
+
+pub fn Stack.overlaps(s: Stack, at: [u32; 2]) -> bool {
+    let a: u32 = at[0]
+    let b: u32 = at[1]
+    let i: u64 = 0u64
+    while i < s.tracks.len() {
+        let spec = s.tracks[i].spec
+        if spec.at[0] < b && spec.at[1] > a {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn Stack.frame_key(s: Stack, f: u32, base: str) -> str {
+    let cur: str = base.clone()
+    let i: u64 = 0u64
+    while i < s.tracks.len() {
+        let spec = s.tracks[i].spec
+        if spec.at[0] <= f && f < spec.at[1] {
+            let n_inputs: u64 = s.tracks[i].inputs.len()
+            let idx: u64 = if n_inputs == 1u64 {
+                0u64
+            } else {
+                (f - spec.at[0]).to_u64()
+            }
+            let hash = s.tracks[i].inputs[idx].hash
+            let w: f32 = Overlay.weight(spec, f)
+            let items = Vec.with_capacity<std.json.Value>(4u64)
+            items.push(ba_edit.j_str(cur))
+            items.push(Overlay.to_json(spec))
+            items.push(ba_edit.j_str(hash))
+            items.push(ba_edit.j_u32(std.f32.to_bits(w)))
+            cur = ba_edit.j_key("layer-over:v1", ba_edit.j_arr(move items))
+        }
+        i += 1u64
+    }
+    cur
+}
+
+pub fn Stack.layers(
+    mut s: Stack,
+    p: Project,
+    f: u32
+) -> Vec<ba_edit.compositor.Layer> needs { std.sys.Fs, EditOs } fails { Error } {
+    let out = Vec.new<ba_edit.compositor.Layer>()
+    let ti: u64 = 0u64
+    while ti < s.tracks.len() {
+        let active: bool = s.tracks[ti].spec.at[0] <= f && f < s.tracks[ti].spec.at[1]
+        if active {
+            let spec: Overlay = s.tracks[ti].spec.clone()
+            let n_inputs: u64 = s.tracks[ti].inputs.len()
+            let idx: u64 = if n_inputs == 1u64 {
+                0u64
+            } else {
+                (f - spec.at[0]).to_u64()
+            }
+            let size: [u32; 2] = s.tracks[ti].inputs[idx].size
+            let retain: bool = s.tracks[ti].inputs[idx].retain
+            let cached_px: Option<Vec<f32>> = s.tracks[ti].inputs[idx].pixels.clone()
+            let pixels: Vec<f32> = if cached_px is .Some(cur) {
+                cur
+            } else {
+                let path: str = raster_path(spec.path, spec.first, idx.to_u32())?
+                let bytes: Vec<u8> = p.read_scoped(path, std.u64.MAX)?
+                let hash: str = blake3_hex(bytes.view_of())
+                if hash != s.tracks[ti].inputs[idx].hash {
+                    fail err("overlay changed during build")
+                }
+                let decoded: Vec<f32> = decode_raster(bytes.view_of(), size)?
+                if retain {
+                    s.tracks[ti].inputs[idx].pixels = .Some(decoded.clone())
+                }
+                decoded
+            }
+            let opacity: f32 = Overlay.weight(spec, f)
+            out.push(ba_edit.compositor.Layer {
+                pixels: move pixels,
+                size: size,
+                x: spec.x,
+                y: spec.y,
+                scale: spec.scale,
+                opacity: opacity
+            })
+        }
+        ti += 1u64
+    }
+    out
+}

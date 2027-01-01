@@ -1,0 +1,247 @@
+namespace ba_edit.resample
+
+// Offline, zero-phase conversion onto the edit clock. Absolute integer
+// positions avoid drift and make phase independent of decoder packet sizes.
+
+priv const RSP_HZ: u64 = 48000u64
+priv const RSP_MAX_PHASES: u32 = 512u32
+
+priv fn rsp_gcd(a: u32, b: u32) -> u32 {
+    let x: u32 = a
+    let y: u32 = b
+    while y != 0u32 {
+        let t: u32 = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+// Blackman-Harris windowed sinc. Widen the kernel in source frames when
+// downsampling so the stop band starts by the destination Nyquist limit.
+priv fn rsp_kernel(radius: u64, cutoff: f64, phase: f64) -> Vec<f64> {
+    let count: u64 = 2u64 * radius
+    let taps: Vec<f64> = Vec.with_capacity<f64>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let x: f64 = std.f64.PI * (i.to_f64() + 1.0f64 - radius.to_f64() - phase)
+        let a: f64 = x / radius.to_f64()
+        let w: f64 = 0.35875f64 + 0.48829f64 * std.f64.cos(a) + 0.14128f64 * std.f64.cos(2.0f64 * a) + 0.01168f64 * std.f64.cos(3.0f64 * a)
+        if x == 0.0f64 {
+            taps.push(cutoff)
+        } else {
+            taps.push(w * std.f64.sin(cutoff * x) / x)
+        }
+        i += 1u64
+    }
+    let gain: f64 = 0.0f64
+    let g: u64 = 0u64
+    while g < taps.len() {
+        gain += taps[g]
+        g += 1u64
+    }
+    let n: u64 = 0u64
+    while n < taps.len() {
+        taps[n] = taps[n] / gain
+        n += 1u64
+    }
+    taps
+}
+
+// Tile four successive stereo outputs, not four partial sums. Each lane
+// consumes its taps left to right, exactly as in the scalar edge path.
+// Align weights to a sliding window of four consecutive input pairs:
+// near a repeated/skipped sample one column starts a tap later.
+priv struct Tile {
+    offset: u64
+    weights: Vec<[f64; 4]>
+}
+
+priv fn Tile.new(i: u64, rate: u64, bank: Vec<Vec<f64>>) -> Tile {
+    let hz: u64 = RSP_HZ
+    let phases: u64 = bank.len() - 1u64
+    let pos: u64 = i * rate
+    let shifts: [u64; 4] = [0u64; 4]
+    let j: u64 = 0u64
+    while j < 4u64 {
+        shifts[j] = (((pos % hz) + j * rate) / hz) + 3u64 - j
+        j += 1u64
+    }
+    let min_s: u64 = shifts[0]
+    let max_s: u64 = shifts[0]
+    let s: u64 = 1u64
+    while s < 4u64 {
+        if shifts[s] < min_s {
+            min_s = shifts[s]
+        }
+        if shifts[s] > max_s {
+            max_s = shifts[s]
+        }
+        s += 1u64
+    }
+    let len: u64 = bank[0].len() + max_s - min_s
+    let weights: Vec<[f64; 4]> = Vec.filled<[f64; 4]>(len, [0.0f64; 4])
+    let jj: u64 = 0u64
+    while jj < 4u64 {
+        let k: u64 = (((pos + jj * rate) % hz) * phases) / hz
+        let base: u64 = shifts[jj] - min_s
+        let t: u64 = 0u64
+        while t < bank[k].len() {
+            weights[base + t][jj] = bank[k][t]
+            t += 1u64
+        }
+        jj += 1u64
+    }
+    Tile {
+        offset: 3u64 - min_s,
+        weights: weights
+    }
+}
+
+priv fn Tile.dot(t: Tile, window: [f32]) -> [f32; 8] {
+    let sums: [f64; 8] = [0.0f64; 8]
+    let i: u64 = 0u64
+    while i < t.weights.len() {
+        let j: u64 = 0u64
+        while j < 4u64 {
+            let base: u64 = (i + j) * 2u64
+            let ww: f64 = t.weights[i][j]
+            sums[j * 2u64] += window[base].to_f64() * ww
+            sums[j * 2u64 + 1u64] += window[base + 1u64].to_f64() * ww
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let out: [f32; 8] = [0.0f32; 8]
+    let k: u64 = 0u64
+    while k < 8u64 {
+        out[k] = sums[k].to_f32()
+        k += 1u64
+    }
+    out
+}
+
+pub struct ResampleBank {
+    pub rate: u32
+    priv radius: u64
+    priv kernels: Vec<Vec<f64>>
+    priv tiles: Vec<Tile>
+}
+
+pub fn ResampleBank.new(rate: u32) -> ResampleBank {
+    let scale: f64 = std.f64.max(rate.to_f64() / 48000.0f64, 1.0f64)
+    let radius: u64 = std.f64.ceil(48.0f64 * scale).to_u64()
+    let count: u32 = 48000u32 / rsp_gcd(48000u32, rate)
+    let phases: u32 = std.num.min(count, RSP_MAX_PHASES)
+    let kernels: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(phases.to_u64() + 1u64)
+    let i: u32 = 0u32
+    while i <= phases {
+        kernels.push(rsp_kernel(radius, 0.92f64 / scale, i.to_f64() / phases.to_f64()))
+        i += 1u32
+    }
+    let tiles: Vec<Tile> = Vec.new<Tile>()
+    if count == phases {
+        let tile_count: u32 = phases / rsp_gcd(phases, 4u32)
+        let t: u32 = 0u32
+        while t < tile_count {
+            tiles.push(Tile.new(t.to_u64() * 4u64, rate.to_u64(), kernels))
+            t += 1u32
+        }
+    }
+    ResampleBank {
+        rate: rate,
+        radius: radius,
+        kernels: kernels,
+        tiles: tiles
+    }
+}
+
+pub fn ResampleBank.stereo(b: ResampleBank, input: [f32]) -> Vec<f32> fails { ba_edit.Error } {
+    let pairs: u64 = input.len() / 2u64
+    let hz: u64 = RSP_HZ
+    let rate: u64 = b.rate.to_u64()
+    let frames: u64 = std.num.max((pairs * hz + (b.rate / 2u32).to_u64()) / rate, 1u64)
+    let radius: u64 = b.radius
+    let phases: u64 = b.kernels.len() - 1u64
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames * 2u64)
+    let i: u64 = 0u64
+    while i < frames {
+        let pos: u64 = i * rate
+        let center: u64 = pos / hz
+        let fast_done: bool = false
+        if !b.tiles.is_empty() && i % 4u64 == 0u64 && i + 4u64 <= frames {
+            let tile_index: u64 = (i / 4u64) % b.tiles.len()
+            let tile = b.tiles[tile_index]
+            let rsum: u64 = radius + tile.offset
+            if center + 1u64 >= rsum {
+                let start: u64 = center + 1u64 - rsum
+                let end_pairs: u64 = start + tile.weights.len() + 3u64
+                if end_pairs <= pairs {
+                    let win = input[start * 2u64 .. end_pairs * 2u64]
+                    let res: [f32; 8] = tile.dot(win)
+                    let q: u64 = 0u64
+                    while q < 8u64 {
+                        out.push(res[q])
+                        q += 1u64
+                    }
+                    i += 4u64
+                    fast_done = true
+                }
+            }
+        }
+        if !fast_done {
+            i += 1u64
+            let phase: u64 = (pos % hz) * phases
+            let k: u64 = phase / hz
+            let frac: f64 = (phase % hz).to_f64() / hz.to_f64()
+            // Zero extension at both ends, no extra delay or filter tail.
+            let start: u64 = rsp_sat_sub(center + 1u64, radius)
+            let skip: u64 = rsp_sat_sub(radius, center + 1u64)
+            let end: u64 = std.num.min(center + radius + 1u64, pairs)
+            let sum_l: f64 = 0.0f64
+            let sum_r: f64 = 0.0f64
+            let idx: u64 = start
+            let j: u64 = 0u64
+            while idx < end {
+                let w0: f64 = b.kernels[k][skip + j]
+                let w: f64 = w0 + frac * (b.kernels[k + 1u64][skip + j] - w0)
+                let base: u64 = idx * 2u64
+                sum_l += w * input[base].to_f64()
+                sum_r += w * input[base + 1u64].to_f64()
+                idx += 1u64
+                j += 1u64
+            }
+            out.push(sum_l.to_f32())
+            out.push(sum_r.to_f32())
+        }
+    }
+    let ci: u64 = 0u64
+    while ci < out.len() {
+        if !std.f32.is_finite(out[ci]) {
+            fail ba_edit.err("invalid resampled PCM")
+        }
+        ci += 1u64
+    }
+    out
+}
+
+pub fn ResampleBank.to_48k(b: ResampleBank, pcm: [f32]) -> Vec<f32> fails { ba_edit.Error } {
+    b.stereo(pcm)?
+}
+
+pub fn stereo(input: [f32], rate: u32) -> Vec<f32> fails { ba_edit.Error } {
+    let bank = ResampleBank.new(rate)
+    bank.stereo(input)?
+}
+
+pub fn to_48k(pcm: [f32], rate: u32) -> Vec<f32> fails { ba_edit.Error } {
+    stereo(pcm, rate)?
+}
+
+priv fn rsp_sat_sub(a: u64, b: u64) -> u64 {
+    if a >= b {
+        a - b
+    } else {
+        0u64
+    }
+}

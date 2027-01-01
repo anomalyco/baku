@@ -1,0 +1,1489 @@
+namespace ba_imaging.texture
+
+// Port of crates/ba-imaging/src/texture/tests.rs and the embedded tests in
+// texture/bake.rs and texture/extract.rs, plus a Rust-oracle differential test.
+
+@derive(Copy)
+priv struct tt_ExifCase {
+    orient: u8
+    ew: u32
+    eh: u32
+    tl: [u8; 4]
+    tr: [u8; 4]
+    bl: [u8; 4]
+    br: [u8; 4]
+}
+
+priv fn tt_png_rgba(img: ba_imaging.RgbaImage) -> Vec<u8> fails { ba_imaging.Error } {
+    ba_imaging.png_encode_raw(
+        img.width,
+        img.height,
+        8u8,
+        ba_imaging.PngColorType.Rgba,
+        img.data.view_of(),
+        ba_imaging.PngFilter.Sub,
+        ba_imaging.PngCompression.Fast,
+        false,
+    )?
+}
+
+priv fn tt_push_u32_be(mut out: Vec<u8>, v: u32) {
+    ba_imaging.push_u32_be(mut out, v)
+}
+
+priv fn tt_png_with_exif(
+    img: ba_imaging.RgbaImage,
+    orientation: u8,
+    with_exif_header: bool
+) -> Vec<u8> fails { ba_imaging.Error } {
+    let raw = tt_png_rgba(img)?
+    let tiff = Vec.new<u8>()
+    if with_exif_header {
+        tiff.push_bytes(b"Exif\x00\x00")
+    }
+    tiff.push_bytes(b"II\x2a\x00")
+    ba_imaging.push_u32_le(mut tiff, 8u32)
+    ba_imaging.push_u16_le(mut tiff, 1u16)
+    ba_imaging.push_u16_le(mut tiff, 0x0112u16)
+    ba_imaging.push_u16_le(mut tiff, 3u16)
+    ba_imaging.push_u32_le(mut tiff, 1u32)
+    ba_imaging.push_u16_le(mut tiff, orientation.to_u16())
+    ba_imaging.push_u16_le(mut tiff, 0u16)
+    ba_imaging.push_u32_le(mut tiff, 0u32)
+    let out = Vec.with_capacity<u8>(raw.len() + tiff.len() + 12u64)
+    out.push_bytes(raw[0u64..33u64])
+    ba_imaging.push_u32_be(mut out, tiff.len().to_u32())
+    let start = out.len()
+    out.push_bytes(b"eXIf")
+    out.push_bytes(tiff.view_of())
+    let crc = std.hash.crc32(out[start..out.len()])
+    ba_imaging.push_u32_be(mut out, crc)
+    out.push_bytes(raw[33u64..raw.len()])
+    out
+}
+
+priv fn tt_gray_at(g: GrayImage, x: u32, y: u32) -> u8 {
+    g.data[y.to_u64() * g.width.to_u64() + x.to_u64()]
+}
+
+priv fn tt_scene_add(
+    mut p: Vec<[f32; 3]>,
+    mut uv: Vec<[f32; 2]>,
+    mut tris: Vec<[u64; 3]>,
+    x0: f32,
+    x1: f32,
+    z: f32,
+    u0: f32,
+    u1: f32,
+    reverse: bool
+) {
+    let i = p.len()
+    p.push([x0, -1.0f32, z])
+    p.push([x1, -1.0f32, z])
+    p.push([x1, 1.0f32, z])
+    p.push([x0, 1.0f32, z])
+    uv.push([u0, 0.0f32])
+    uv.push([u1, 0.0f32])
+    uv.push([u1, 1.0f32])
+    uv.push([u0, 1.0f32])
+    let f0: [u64; 3] = [i, i + 1u64, i + 2u64]
+    let f1: [u64; 3] = [i, i + 2u64, i + 3u64]
+    if reverse {
+        tris.push([f0[2], f0[1], f0[0]])
+        tris.push([f1[2], f1[1], f1[0]])
+    } else {
+        tris.push(f0)
+        tris.push(f1)
+    }
+}
+
+priv fn tt_json_vec3(mut b: std.text.Builder, a: [f32; 3]) {
+    b.push_byte(91u8)
+    b.push_str(ba_imaging.serde_f32_str(a[0]))
+    b.push_byte(44u8)
+    b.push_str(ba_imaging.serde_f32_str(a[1]))
+    b.push_byte(44u8)
+    b.push_str(ba_imaging.serde_f32_str(a[2]))
+    b.push_byte(93u8)
+}
+
+priv fn tt_json_vec2(mut b: std.text.Builder, a: [f32; 2]) {
+    b.push_byte(91u8)
+    b.push_str(ba_imaging.serde_f32_str(a[0]))
+    b.push_byte(44u8)
+    b.push_str(ba_imaging.serde_f32_str(a[1]))
+    b.push_byte(93u8)
+}
+
+priv fn tt_scene(blocker: bool, split: bool) -> Mesh fails { ba_imaging.Error } {
+    let p = Vec.new<[f32; 3]>()
+    let uv = Vec.new<[f32; 2]>()
+    let tris = Vec.new<[u64; 3]>()
+    if split {
+        tt_scene_add(mut p, mut uv, mut tris, -1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32, false)
+        tt_scene_add(mut p, mut uv, mut tris, 0.0f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32, true)
+    } else {
+        tt_scene_add(mut p, mut uv, mut tris, -1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, false)
+    }
+    if blocker {
+        tt_scene_add(mut p, mut uv, mut tris, -1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, false)
+    }
+    let b = std.text.Builder.new()
+    b.push_str("{\"positions\":[")
+    let i: u64 = 0u64
+    while i < p.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        tt_json_vec3(mut b, p[i])
+        i += 1u64
+    }
+    b.push_str("],\"uvs\":[")
+    let ui: u64 = 0u64
+    while ui < uv.len() {
+        if ui > 0u64 { b.push_byte(44u8) }
+        tt_json_vec2(mut b, uv[ui])
+        ui += 1u64
+    }
+    b.push_str("],\"triangles\":[")
+    let ti: u64 = 0u64
+    while ti < tris.len() {
+        if ti > 0u64 { b.push_byte(44u8) }
+        let t = tris[ti]
+        b.push_byte(91u8)
+        b.push_str("${t[0]}")
+        b.push_byte(44u8)
+        b.push_str("${t[1]}")
+        b.push_byte(44u8)
+        b.push_str("${t[2]}")
+        b.push_byte(93u8)
+        ti += 1u64
+    }
+    b.push_str("]}")
+    let bytes = std.bytes.of_str(b.to_str())
+    Mesh.load_with("model.json", Option.None, { _p => .Ok(bytes.clone()) })?
+}
+
+priv fn tt_manifest_one(image: str) -> Vec<u8> {
+    std.bytes.of_str("[{\"image\":\"${image}\",\"eye\":[0,0,2],\"up\":[0,1,0],\"target\":[0,0,0],\"ortho_width\":2}]")
+}
+
+priv fn tt_manifest_two(image0: str, image1: str) -> Vec<u8> {
+    std.bytes.of_str("[{\"image\":\"${image0}\",\"eye\":[0,0,2],\"up\":[0,1,0],\"target\":[0,0,0],\"ortho_width\":2},{\"image\":\"${image1}\",\"eye\":[0,0,2],\"up\":[0,1,0],\"target\":[0,0,0],\"ortho_width\":2}]")
+}
+
+priv fn tt_manifest_nonfinite(image: str) -> Vec<u8> {
+    std.bytes.of_str("[{\"image\":\"${image}\",\"eye\":[3e38,0,0],\"up\":[0,1,0],\"target\":[-3e38,0,0],\"ortho_width\":2}]")
+}
+
+priv fn tt_manifest_mask(image: str, mask: str) -> Vec<u8> {
+    std.bytes.of_str("[{\"image\":\"${image}\",\"mask\":\"${mask}\",\"eye\":[0,0,2],\"up\":[0,1,0],\"target\":[0,0,0],\"ortho_width\":2}]")
+}
+
+priv fn tt_srgb_f64(v: f64) -> u8 {
+    let c = std.f64.clamp(v, 0.0, 1.0)
+    let s = if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055
+    }
+    std.f64.round(s * 255.0).to_u8()
+}
+
+priv fn tt_linear_u8(u: u8) -> f64 {
+    let s = u.to_f64() / 255.0
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        std.f64.pow((s + 0.055) / 1.055, 2.4)
+    }
+}
+
+priv fn tt_i32_abs(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+priv fn tt_lattice_image() -> ba_imaging.RgbaImage {
+    let data = Vec.with_capacity<u8>(256u64 * 256u64 * 4u64)
+    let y: u32 = 0u32
+    while y < 256u32 {
+        let x: u32 = 0u32
+        while x < 256u32 {
+            let px = x % 40u32
+            let py = y % 32u32
+            if px < 4u32 || py < 4u32 {
+                data.push(45u8)
+                data.push(30u8)
+                data.push(25u8)
+                data.push(255u8)
+            } else {
+                let p2 = px * 2u32
+                let add = if p2 < 60u32 { p2 } else { 60u32 }
+                data.push((170u32 + add).to_u8())
+                data.push((110u32 + py * 2u32).to_u8())
+                data.push(85u8)
+                data.push(255u8)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbaImage { width: 256u32, height: 256u32, data: data }
+}
+
+priv fn tt_quad_glb() -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    let positions: [[f32; 3]; 4] = [
+        [-0.5f32, -0.5f32, 0.0f32],
+        [0.5f32, -0.5f32, 0.0f32],
+        [0.5f32, 0.5f32, 0.0f32],
+        [-0.5f32, 0.5f32, 0.0f32],
+    ]
+    let uvs: [[f32; 2]; 4] = [
+        [0.0f32, 0.0f32],
+        [1.0f32, 0.0f32],
+        [1.0f32, 1.0f32],
+        [0.0f32, 1.0f32],
+    ]
+    let indices: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+    let pi: u64 = 0u64
+    while pi < 4u64 {
+        let p = positions[pi]
+        ba_imaging.push_f32_le(mut bin, p[0])
+        ba_imaging.push_f32_le(mut bin, p[1])
+        ba_imaging.push_f32_le(mut bin, p[2])
+        pi += 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < 4u64 {
+        let q = uvs[ui]
+        ba_imaging.push_f32_le(mut bin, q[0])
+        ba_imaging.push_f32_le(mut bin, q[1])
+        ui += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < 6u64 {
+        ba_imaging.push_u16_le(mut bin, indices[ii])
+        ii += 1u64
+    }
+    while bin.len() % 4u64 != 0u64 {
+        bin.push(0u8)
+    }
+    let json_text = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},\"indices\":2,\"material\":0}]}],\"materials\":[{\"name\":\"mat\"}],\"buffers\":[{\"byteLength\":92}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48,\"target\":34962},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":32,\"target\":34962},{\"buffer\":0,\"byteOffset\":80,\"byteLength\":12,\"target\":34963}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[-0.5,-0.5,0.0],\"max\":[0.5,0.5,0.0]},{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},{\"bufferView\":2,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}]}"
+    let jb = std.bytes.of_str(json_text)
+    while jb.len() % 4u64 != 0u64 {
+        jb.push(32u8)
+    }
+    let total = 12u64 + 8u64 + jb.len() + 8u64 + bin.len()
+    let glb = Vec.with_capacity<u8>(total)
+    glb.push_bytes(b"glTF")
+    ba_imaging.push_u32_le(mut glb, 2u32)
+    ba_imaging.push_u32_le(mut glb, total.to_u32())
+    ba_imaging.push_u32_le(mut glb, jb.len().to_u32())
+    ba_imaging.push_u32_le(mut glb, 0x4e4f534au32)
+    glb.push_bytes(jb.view_of())
+    ba_imaging.push_u32_le(mut glb, bin.len().to_u32())
+    ba_imaging.push_u32_le(mut glb, 0x004e4942u32)
+    glb.push_bytes(bin.view_of())
+    glb
+}
+
+priv fn tt_glb_pack(json_text: str, mut bin: Vec<u8>) -> Vec<u8> {
+    while bin.len() % 4u64 != 0u64 {
+        bin.push(0u8)
+    }
+    let jb = std.bytes.of_str(json_text)
+    while jb.len() % 4u64 != 0u64 {
+        jb.push(32u8)
+    }
+    let total = 12u64 + 8u64 + jb.len() + 8u64 + bin.len()
+    let glb = Vec.with_capacity<u8>(total)
+    glb.push_bytes(b"glTF")
+    ba_imaging.push_u32_le(mut glb, 2u32)
+    ba_imaging.push_u32_le(mut glb, total.to_u32())
+    ba_imaging.push_u32_le(mut glb, jb.len().to_u32())
+    ba_imaging.push_u32_le(mut glb, 0x4e4f534au32)
+    glb.push_bytes(jb.view_of())
+    ba_imaging.push_u32_le(mut glb, bin.len().to_u32())
+    ba_imaging.push_u32_le(mut glb, 0x004e4942u32)
+    glb.push_bytes(bin.view_of())
+    glb
+}
+
+priv fn tt_sparse_position_glb() -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    bin.push(1u8)
+    bin.push(2u8)
+    bin.push(0u8)
+    bin.push(0u8)
+    ba_imaging.push_f32_le(mut bin, 1.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 1.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 1.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 1.0f32)
+    ba_imaging.push_u16_le(mut bin, 0u16)
+    ba_imaging.push_u16_le(mut bin, 1u16)
+    ba_imaging.push_u16_le(mut bin, 2u16)
+    let json_text = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},\"indices\":2}]}],\"buffers\":[{\"byteLength\":60}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":2},{\"buffer\":0,\"byteOffset\":4,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":28,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":52,\"byteLength\":6}],\"accessors\":[{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0],\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5121},\"values\":{\"bufferView\":1,\"byteOffset\":0}}},{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}"
+    tt_glb_pack(json_text, mut bin)
+}
+
+priv fn tt_required_ext_glb(ext: str) -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 1.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 1.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 1.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 0.0f32)
+    ba_imaging.push_f32_le(mut bin, 1.0f32)
+    ba_imaging.push_u16_le(mut bin, 0u16)
+    ba_imaging.push_u16_le(mut bin, 1u16)
+    ba_imaging.push_u16_le(mut bin, 2u16)
+    let json_text = "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"${ext}\"],\"extensionsRequired\":[\"${ext}\"],\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},\"indices\":2}]}],\"buffers\":[{\"byteLength\":68}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24,\"target\":34962},{\"buffer\":0,\"byteOffset\":60,\"byteLength\":6,\"target\":34963}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}"
+    tt_glb_pack(json_text, mut bin)
+}
+
+
+priv fn tt_check_png_rgba(png_bytes: [u8], expected: [u8], label: str) -> Option<str> fails { ba_imaging.Error } {
+    let d = ba_imaging.decode_rgba8(png_bytes)?
+    let img = ba_imaging.RgbaImage { width: d.0, height: d.1, data: d.2 }
+    tt_check_bytes(img.data.view_of(), expected, label)
+}
+
+// --------------------------------------------------------------------------- //
+// Unit tests from crates/ba-imaging/src/texture/tests.rs
+// --------------------------------------------------------------------------- //
+
+test "cubic_is_linear_and_suppresses_negative_alpha_lobes" {
+    let data = Vec.with_capacity<u8>(2u64 * 2u64 * 4u64)
+    let y: u32 = 0u32
+    while y < 2u32 {
+        let x: u32 = 0u32
+        while x < 2u32 {
+            let v = x.to_u8() * 255u8
+            data.push(v)
+            data.push(v)
+            data.push(v)
+            data.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let gray = ba_imaging.RgbaImage { width: 2u32, height: 2u32, data: data }
+    let dst = extract(gray, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], 3u32)?
+    assert dst.get_pixel(1u32, 1u32) == [188u8, 188u8, 188u8, 255u8]
+
+    let sdata = Vec.with_capacity<u8>(5u64 * 5u64 * 4u64)
+    let sy: u32 = 0u32
+    while sy < 5u32 {
+        let sx: u32 = 0u32
+        while sx < 5u32 {
+            if sx == 0u32 && sy == 0u32 {
+                sdata.push(255u8)
+                sdata.push(255u8)
+                sdata.push(255u8)
+                sdata.push(255u8)
+            } else {
+                sdata.push(255u8)
+                sdata.push(0u8)
+                sdata.push(255u8)
+                sdata.push(0u8)
+            }
+            sx += 1u32
+        }
+        sy += 1u32
+    }
+    let stripe = ba_imaging.RgbaImage { width: 5u32, height: 5u32, data: sdata }
+    let dst2 = extract(stripe, [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]], 9u32)?
+    assert dst2.get_pixel(3u32, 0u32) == [0u8, 0u8, 0u8, 0u8]
+    let total = dst2.width.to_u64() * dst2.height.to_u64()
+    let i: u64 = 0u64
+    while i < total {
+        let p = dst2.get_pixel(i.to_u32() % dst2.width, i.to_u32() / dst2.width)
+        if p[3] == 0u8 {
+            assert p == [0u8, 0u8, 0u8, 0u8]
+        }
+        i += 1u64
+    }
+}
+
+test "transparent_neighbors_and_trailing_storage_are_not_samples" {
+    let data = Vec.filled<u8>(4u64 * 6u64 * 6u64 + 24u64, 0u8)
+    let i: u64 = 0u64
+    while i < 36u64 {
+        let base = i * 4u64
+        if i % 6u64 == 0u64 {
+            data[base] = 255u8
+            data[base + 1u64] = 0u8
+            data[base + 2u64] = 0u8
+            data[base + 3u64] = 0u8
+        } else {
+            data[base] = 24u8
+            data[base + 1u64] = 120u8
+            data[base + 2u64] = 96u8
+            data[base + 3u64] = 255u8
+        }
+        i += 1u64
+    }
+    let j: u64 = 144u64
+    while j < 168u64 {
+        data[j] = 97u8
+        j += 1u64
+    }
+    let img = ba_imaging.RgbaImage { width: 6u32, height: 6u32, data: data }
+    delight(mut img, Lighting.default())
+    let dm = detail(img, false)
+    let k: u64 = 0u64
+    while k < 36u64 {
+        let b = k * 3u64
+        assert dm.normal[b] == 128u8 && dm.normal[b + 1u64] == 128u8 && dm.normal[b + 2u64] == 255u8
+        assert dm.roughness[k] == 105u8
+        k += 1u64
+    }
+    tile(mut img)
+    let t: u64 = 144u64
+    while t < 168u64 {
+        assert img.data[t] == 97u8
+        t += 1u64
+    }
+    let maps = png_maps(img, Option.None, true, true)?
+    assert maps.len() == 5u64
+}
+
+test "bilinear_footprint_cannot_cross_an_occluder" {
+    let data = Vec.with_capacity<u8>(2u64 * 2u64 * 4u64)
+    let y: u32 = 0u32
+    while y < 2u32 {
+        let x: u32 = 0u32
+        while x < 2u32 {
+            if x == 0u32 {
+                data.push(0u8)
+                data.push(255u8)
+                data.push(0u8)
+                data.push(255u8)
+            } else {
+                data.push(255u8)
+                data.push(0u8)
+                data.push(0u8)
+                data.push(255u8)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let image = tt_png_rgba(ba_imaging.RgbaImage { width: 2u32, height: 2u32, data: data })?
+    let model = tt_scene(true, false)?
+    let manifest = tt_manifest_one("photo")
+    let result = project_with(model, "views", 512u32, Option.None, Option.None, 0u32, { p =>
+        if p == "views" { .Ok(manifest.clone()) } else { .Ok(image.clone()) }
+    })?
+    assert result.albedo.get_pixel(256u32, 260u32) == [255u8, 0u8, 0u8, 255u8]
+    assert tt_gray_at(result.coverage, 255u32, 260u32) == 0u8
+    assert tt_gray_at(result.coverage, 256u32, 260u32) > 0u8
+    assert result.coverage_pct == 50.0
+}
+
+test "two_views_mix_in_linear_light_without_diagonal_self_hits" {
+    let model = tt_scene(false, false)?
+    let manifest = tt_manifest_two("black", "white")
+    let black = tt_png_rgba(ba_imaging.RgbaImage.from_pixel(16u32, 16u32, [0u8, 0u8, 0u8, 255u8])?)?
+    let white = tt_png_rgba(ba_imaging.RgbaImage.from_pixel(16u32, 16u32, [255u8, 255u8, 255u8, 255u8])?)?
+    let result = project_with(model, "views", 512u32, Option.None, Option.None, 0u32, { p =>
+        if p == "views" {
+            .Ok(manifest.clone())
+        } else if p.ends_with("white") {
+            .Ok(white.clone())
+        } else {
+            .Ok(black.clone())
+        }
+    })?
+    assert result.coverage_pct == 100.0
+    let count = result.albedo.width.to_u64() * result.albedo.height.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        let b = i * 4u64
+        assert result.albedo.data[b] == 188u8
+        assert result.albedo.data[b + 1u64] == 188u8
+        assert result.albedo.data[b + 2u64] == 188u8
+        assert result.albedo.data[b + 3u64] == 255u8
+        i += 1u64
+    }
+}
+
+test "touching_charts_do_not_connect_by_pixel_adjacency" {
+    let model = tt_scene(false, true)?
+    let image = tt_png_rgba(ba_imaging.RgbaImage.from_pixel(16u32, 16u32, [220u8, 50u8, 42u8, 255u8])?)?
+    let manifest = tt_manifest_one("photo")
+    let result = project_with(model, "views", 512u32, Option.None, Option.None, 0u32, { p =>
+        if p == "views" { .Ok(manifest.clone()) } else { .Ok(image.clone()) }
+    })?
+    assert result.albedo.get_pixel(255u32, 155u32)[3] == 255u8
+    assert result.albedo.get_pixel(256u32, 155u32)[3] == 0u8
+    assert result.coverage_pct == 50.0
+}
+
+test "nonfinite_camera_math_and_mask_size_are_rejected" {
+    let image = tt_png_rgba(ba_imaging.RgbaImage.from_pixel(2u32, 2u32, [255u8, 255u8, 255u8, 255u8])?)?
+    let model = tt_scene(false, false)?
+    let manifest = tt_manifest_nonfinite("photo")
+    let bad1: Result<Projection, ba_imaging.Error> = try project_with(model, "views", 512u32, Option.None, Option.None, 0u32, { p =>
+        if p == "views" { .Ok(manifest.clone()) } else { .Ok(image.clone()) }
+    })
+    assert bad1.is_err()
+    let model2 = tt_scene(false, false)?
+    let manifest2 = tt_manifest_mask("photo", "mask")
+    let mask = tt_png_rgba(ba_imaging.RgbaImage.new(3u32, 3u32)?)?
+    let bad2: Result<Projection, ba_imaging.Error> = try project_with(model2, "views", 512u32, Option.None, Option.None, 0u32, { p =>
+        if p == "views" {
+            .Ok(manifest2.clone())
+        } else if p.ends_with("mask") {
+            .Ok(mask.clone())
+        } else {
+            .Ok(image.clone())
+        }
+    })
+    assert bad2.is_err()
+}
+
+test "obj_lines_and_object_names_are_not_materials" {
+    let obj = std.bytes.of_str("o Skin\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nl 1 2\nf 1/1 2/2 3/3\n")
+    let model = Mesh.load_with("face.obj", Option.None, { _p => .Ok(obj.clone()) })?
+    assert model.len() == 1u64
+    let rejected: Result<Mesh, ba_imaging.Error> = try Mesh.load_with("face.obj", Option.Some("Skin"), { _p => .Ok(obj.clone()) })
+    assert rejected.is_err()
+}
+
+test "sparse_tiles_fill_a_long_sliver_without_a_dense_square" {
+    let sliver = Vec.with_capacity<u64>(4096u64)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        sliver.push(i * 4097u64)
+        i += 1u64
+    }
+    let pyramid = SparseBlend.new(sliver.view_of(), 4096u64)
+    let pixels = Vec.filled<Vec4>(sliver.len(), Vec4.zero())
+    let color = Vec3.new(0.1f32, 0.4f32, 0.9f32)
+    pixels[42u64] = Vec4 { x: 0.1f32, y: 0.4f32, z: 0.9f32, w: 1e-26f32 }
+    SparseBlend.add(mut pyramid, move pixels)
+    let out = SparseBlend.finish(move pyramid)
+    assert out.len() == 4096u64
+    let k: u64 = 0u64
+    while k < out.len() {
+        let p = out[k]
+        let d = Vec3.sub(Vec4.truncate(p), color)
+        assert Vec3.length(d) < 1e-4f32
+        k += 1u64
+    }
+}
+
+test "cubic_alpha_overshoot_preserves_constant_gray" {
+    let data = Vec.with_capacity<u8>(4u64 * 2u64 * 4u64)
+    let y: u32 = 0u32
+    while y < 2u32 {
+        let x: u32 = 0u32
+        while x < 4u32 {
+            data.push(220u8)
+            data.push(220u8)
+            data.push(220u8)
+            data.push(if x == 1u32 || x == 2u32 { 255u8 } else { 0u8 })
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let src = ba_imaging.RgbaImage { width: 4u32, height: 2u32, data: data }
+    let dst = extract(src, [[0.0, 0.0], [3.0, 0.0], [3.0, 1.0], [0.0, 1.0]], 3u32)?
+    assert dst.get_pixel(1u32, 1u32) == [220u8, 220u8, 220u8, 255u8]
+}
+
+test "exif_orientations_1_through_8_transform_before_extract" {
+    let red = [255u8, 0u8, 0u8, 255u8]
+    let green = [0u8, 255u8, 0u8, 255u8]
+    let blue = [0u8, 0u8, 255u8, 255u8]
+    let yellow = [255u8, 255u8, 0u8, 255u8]
+    let sdata = Vec.filled<u8>(4u64 * 2u64 * 4u64, 0u8)
+    let si: u64 = 0u64
+    while si < 8u64 {
+        let b = si * 4u64
+        sdata[b] = 10u8
+        sdata[b + 1u64] = 10u8
+        sdata[b + 2u64] = 10u8
+        sdata[b + 3u64] = 255u8
+        si += 1u64
+    }
+    sdata[0u64] = red[0]
+    sdata[1u64] = red[1]
+    sdata[2u64] = red[2]
+    sdata[3u64] = red[3]
+    let idx_g = (0u64 * 4u64 + 3u64) * 4u64
+    sdata[idx_g] = green[0]
+    sdata[idx_g + 1u64] = green[1]
+    sdata[idx_g + 2u64] = green[2]
+    sdata[idx_g + 3u64] = green[3]
+    let idx_b = (1u64 * 4u64 + 0u64) * 4u64
+    sdata[idx_b] = blue[0]
+    sdata[idx_b + 1u64] = blue[1]
+    sdata[idx_b + 2u64] = blue[2]
+    sdata[idx_b + 3u64] = blue[3]
+    let idx_y = (1u64 * 4u64 + 3u64) * 4u64
+    sdata[idx_y] = yellow[0]
+    sdata[idx_y + 1u64] = yellow[1]
+    sdata[idx_y + 2u64] = yellow[2]
+    sdata[idx_y + 3u64] = yellow[3]
+    let src = ba_imaging.RgbaImage { width: 4u32, height: 2u32, data: sdata }
+
+    let cases: [tt_ExifCase; 8] = [
+        tt_ExifCase { orient: 1u8, ew: 4u32, eh: 2u32, tl: red, tr: green, bl: blue, br: yellow },
+        tt_ExifCase { orient: 2u8, ew: 4u32, eh: 2u32, tl: green, tr: red, bl: yellow, br: blue },
+        tt_ExifCase { orient: 3u8, ew: 4u32, eh: 2u32, tl: yellow, tr: blue, bl: green, br: red },
+        tt_ExifCase { orient: 4u8, ew: 4u32, eh: 2u32, tl: blue, tr: yellow, bl: red, br: green },
+        tt_ExifCase { orient: 5u8, ew: 2u32, eh: 4u32, tl: red, tr: blue, bl: green, br: yellow },
+        tt_ExifCase { orient: 6u8, ew: 2u32, eh: 4u32, tl: blue, tr: red, bl: yellow, br: green },
+        tt_ExifCase { orient: 7u8, ew: 2u32, eh: 4u32, tl: yellow, tr: green, bl: blue, br: red },
+        tt_ExifCase { orient: 8u8, ew: 2u32, eh: 4u32, tl: green, tr: yellow, bl: red, br: blue },
+    ]
+    let ci: u64 = 0u64
+    while ci < 8u64 {
+        let c = cases[ci]
+        let hi: u64 = 0u64
+        while hi < 2u64 {
+            let with_header = hi == 1u64
+            let bytes = tt_png_with_exif(src, c.orient, with_header)?
+            let dims = dimensions(bytes.view_of())?
+            assert dims.0 == c.ew && dims.1 == c.eh
+            let decoded = decode_oriented(bytes.view_of())?
+            assert decoded.exif_orientation == c.orient
+            assert decoded.image.width == c.ew && decoded.image.height == c.eh
+            assert decoded.image.get_pixel(0u32, 0u32) == c.tl
+            assert decoded.image.get_pixel(c.ew - 1u32, 0u32) == c.tr
+            assert decoded.image.get_pixel(0u32, c.eh - 1u32) == c.bl
+            assert decoded.image.get_pixel(c.ew - 1u32, c.eh - 1u32) == c.br
+            hi += 1u64
+        }
+        ci += 1u64
+    }
+
+    let o6bytes = tt_png_with_exif(src, 6u8, false)?
+    let orient6 = decode_oriented(o6bytes.view_of())?
+    let ex = extract_region(orient6.image, Region.Box([0.0, 2.0, 1.0, 3.0]), (4u32, 4u32), false)?
+    let patch = ex.0
+    let metrics = ex.1
+    assert patch.width == 4u32 && patch.height == 4u32
+    assert std.f64.abs(metrics.source_span[0] - 1.0) < 1e-9
+    assert std.f64.abs(metrics.source_span[1] - 1.0) < 1e-9
+}
+
+test "out_of_range_box_and_quad_report_exact_dimensions_and_coords" {
+    let img = ba_imaging.RgbaImage.from_pixel(12u32, 8u32, [128u8, 128u8, 128u8, 255u8])?
+    let box_res: Result<(ba_imaging.RgbaImage, ExtractMetrics), ba_imaging.Error> = try extract_region(
+        img,
+        Region.Box([0.0, 0.0, 12.0, 5.0]),
+        (4u32, 4u32),
+        false,
+    )
+    let box_err = match box_res {
+        .Err(e) => e.message.clone(),
+        .Ok(_) => {
+            assert false
+            "".clone()
+        }
+    }
+    assert box_err.contains("box outside source (12x8, valid x: 0..11, y: 0..7): x1=12")
+    assert !box_err.contains("quad")
+
+    let quad_res: Result<(ba_imaging.RgbaImage, ExtractMetrics), ba_imaging.Error> = try extract_region(
+        img,
+        Region.Quad([[0.0, 0.0], [12.0, 0.0], [12.0, 5.0], [0.0, 5.0]]),
+        (4u32, 4u32),
+        false,
+    )
+    let quad_err = match quad_res {
+        .Err(e) => e.message.clone(),
+        .Ok(_) => {
+            assert false
+            "".clone()
+        }
+    }
+    assert quad_err.contains("quad outside source (12x8, valid x: 0..11, y: 0..7): p1=(12,0), p2=(12,5)")
+
+    let inv_res: Result<(ba_imaging.RgbaImage, ExtractMetrics), ba_imaging.Error> = try extract_region(
+        img,
+        Region.Box([5.0, 2.0, 3.0, 6.0]),
+        (4u32, 4u32),
+        false,
+    )
+    let inv_err = match inv_res {
+        .Err(e) => e.message.clone(),
+        .Ok(_) => {
+            assert false
+            "".clone()
+        }
+    }
+    assert inv_err.contains("invalid box")
+}
+
+test "non_square_extract_keep_aspect_tileable_delight_pbr" {
+    let sdata = Vec.with_capacity<u8>(200u64 * 80u64 * 4u64)
+    let y: u32 = 0u32
+    while y < 80u32 {
+        let x: u32 = 0u32
+        while x < 200u32 {
+            let wave = ((x % 20u32).to_u8()).to_u32() * 6u32
+            let row = ((y % 16u32).to_u8()).to_u32() * 5u32
+            sdata.push((140u32 + wave / 2u32).to_u8())
+            sdata.push((100u32 + row / 2u32).to_u8())
+            sdata.push(80u8)
+            sdata.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let src = ba_imaging.RgbaImage { width: 200u32, height: 80u32, data: sdata }
+    let ex = extract_region(src, Region.Box([10.0, 10.0, 170.0, 50.0]), (128u32, 128u32), true)?
+    let img = ex.0
+    let metrics = ex.1
+    assert img.width == 128u32 && img.height == 32u32
+    assert std.f64.abs(metrics.source_px_per_texel[0] - 160.0 / 127.0) < 1e-6
+    assert std.f64.abs(metrics.source_px_per_texel[1] - 40.0 / 31.0) < 1e-6
+
+    delight(mut img, Lighting.default())
+    let tm = tile_with(mut img, PeriodHint.Auto)
+    assert tm.seam_mae >= 0.0 && tm.seam_mae <= 1.0
+    assert tm.span_scale[0] >= 0.4 && tm.span_scale[0] <= 1.0
+    assert tm.span_scale[1] >= 0.4 && tm.span_scale[1] <= 1.0
+    let x: u32 = 0u32
+    while x < img.width {
+        assert img.get_pixel(x, 0u32) == img.get_pixel(x, img.height - 1u32)
+        x += 1u32
+    }
+    let yy: u32 = 0u32
+    while yy < img.height {
+        assert img.get_pixel(0u32, yy) == img.get_pixel(img.width - 1u32, yy)
+        yy += 1u32
+    }
+    let maps = png_maps(img, Option.None, true, true)?
+    assert maps.len() == 5u64
+    for pair in move maps {
+        let bytes = pair.1
+        let dims = dimensions(bytes.view_of())?
+        assert dims.0 == 128u32 && dims.1 == 32u32
+    }
+    let ex2 = extract_region(src, Region.Box([10.0, 10.0, 170.0, 50.0]), (96u32, 48u32), false)?
+    assert ex2.0.width == 96u32 && ex2.0.height == 48u32
+}
+
+test "delight_avoids_crevice_halos_and_preserves_chromaticity_on_structured_surface" {
+    let data = Vec.with_capacity<u8>(256u64 * 256u64 * 4u64)
+    let y: u32 = 0u32
+    while y < 256u32 {
+        let x: u32 = 0u32
+        while x < 256u32 {
+            let grad = 0.55 + 0.65 * (x.to_f64() / 255.0)
+            let in_crevice = (x % 32u32) < 5u32 || (y % 48u32) < 5u32
+            let base = if in_crevice { 0.04 } else { 0.50 }
+            let r = base * grad
+            data.push(tt_srgb_f64(r))
+            data.push(tt_srgb_f64(0.50 * r))
+            data.push(tt_srgb_f64(0.32 * r))
+            data.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let img = ba_imaging.RgbaImage { width: 256u32, height: 256u32, data: data }
+    let left_before = tt_linear_u8(img.get_pixel(16u32, 24u32)[0])
+    let right_before = tt_linear_u8(img.get_pixel(240u32, 24u32)[0])
+    let grad_before = std.f64.abs(right_before - left_before)
+    delight(mut img, Lighting.default())
+    let left_after = tt_linear_u8(img.get_pixel(16u32, 24u32)[0])
+    let right_after = tt_linear_u8(img.get_pixel(240u32, 24u32)[0])
+    assert std.f64.abs(right_after - left_after) < 0.30 * grad_before
+    let ys: [u32; 5] = [24u32, 72u32, 120u32, 168u32, 216u32]
+    let max_rim_delta = 0i32
+    let yi: u64 = 0u64
+    while yi < 5u64 {
+        let yv = ys[yi]
+        let tx: u32 = 1u32
+        while tx < 7u32 {
+            let rim = img.get_pixel(tx * 32u32 + 5u32, yv)
+            let mid = img.get_pixel(tx * 32u32 + 18u32, yv)
+            let delta = tt_i32_abs(rim[0].to_i32() - mid[0].to_i32())
+            if delta > max_rim_delta {
+                max_rim_delta = delta
+            }
+            let r = tt_linear_u8(rim[0])
+            assert std.f64.abs(tt_linear_u8(rim[1]) / r - 0.50) < 0.02
+            assert std.f64.abs(tt_linear_u8(rim[2]) / r - 0.32) < 0.02
+            tx += 1u32
+        }
+        yi += 1u64
+    }
+    assert max_rim_delta <= 4i32
+}
+
+test "period_aware_tiling_aligns_periodic_lattice" {
+    let auto_img = tt_lattice_image()
+    let auto_tm = tile_with(mut auto_img, PeriodHint.Auto)
+    assert auto_tm.seam_mae < 0.02
+    let hint_img = tt_lattice_image()
+    let hint_tm = tile_with(mut hint_img, PeriodHint.Fixed([40.0, 32.0]))
+    assert hint_tm.seam_mae < 0.02
+    assert std.f64.abs(hint_tm.span_scale[0] - 200.0 / 256.0) < 0.02
+    assert std.f64.abs(hint_tm.span_scale[1] - 192.0 / 256.0) < 0.02
+    let x: u32 = 0u32
+    while x < 256u32 {
+        assert hint_img.get_pixel(x, 0u32) == hint_img.get_pixel(x, 255u32)
+        x += 1u32
+    }
+    let y: u32 = 0u32
+    while y < 256u32 {
+        assert hint_img.get_pixel(0u32, y) == hint_img.get_pixel(255u32, y)
+        y += 1u32
+    }
+}
+
+test "mean_srgb_ignores_transparent_pixels" {
+    let data = Vec.with_capacity<u8>(4u64 * 2u64 * 4u64)
+    let y: u32 = 0u32
+    while y < 2u32 {
+        let x: u32 = 0u32
+        while x < 4u32 {
+            if x < 2u32 {
+                data.push(255u8)
+                data.push(0u8)
+                data.push(0u8)
+                data.push(0u8)
+            } else {
+                data.push(51u8)
+                data.push(102u8)
+                data.push(204u8)
+                data.push(255u8)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let img = ba_imaging.RgbaImage { width: 4u32, height: 2u32, data: data }
+    let m = mean_srgb(img)
+    assert std.f64.abs(m[0] - 0.2) < 1e-9
+    assert std.f64.abs(m[1] - 0.4) < 1e-9
+    assert std.f64.abs(m[2] - 0.8) < 1e-9
+}
+
+// --------------------------------------------------------------------------- //
+// Embedded tests from texture/extract.rs and texture/bake.rs
+// --------------------------------------------------------------------------- //
+
+test "resolve_size_accepts_large_dimensions_and_rejects_degenerate_ones" {
+    assert te_resolve_size([2.0, 1.0], (8192u32, 8192u32), false)? == (8192u32, 8192u32)
+    assert te_resolve_size([2.0, 1.0], (8192u32, 8192u32), true)? == (8192u32, 4096u32)
+    let r1: Result<(u32, u32), ba_imaging.Error> = try te_resolve_size([2.0, 1.0], (1u32, 1u32), false)
+    assert r1.is_err()
+    let r2: Result<(u32, u32), ba_imaging.Error> = try te_resolve_size([0.0, 1.0], (8192u32, 8192u32), true)
+    assert r2.is_err()
+}
+
+test "collinear_uvs_only_occlude" {
+    let json_text = "{\"positions\":[[0,0,0],[1,0,0],[0,1,0],[0,0,1],[1,0,1],[0,1,1]],\"uvs\":[[0,0],[1,0],[0,1],[0,0],[0.1,0.1],[1,1]],\"triangles\":[[0,1,2],[3,4,5]]}"
+    let data = std.bytes.of_str(json_text)
+    let mesh = Mesh.load_with("panel.json", Option.None, { _p => .Ok(data.clone()) })?
+    let tris = Vec.with_capacity<[Vec3; 3]>(mesh.faces.len())
+    let fi: u64 = 0u64
+    while fi < mesh.faces.len() {
+        tris.push(mesh.faces[fi].pos)
+        fi += 1u64
+    }
+    let bvh = Bvh.new(tris.view_of())
+    assert bvh.blocked(Vec3.new(0.25f32, 0.25f32, 0.0f32), Vec3.new(0.0f32, 0.0f32, 1.0f32), 2.0f32, 0u64)
+    let ids = tb_raster(mesh, 512u64, Option.None)
+    assert ids.contains(0u32)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if id != TB_EMPTY {
+            assert id == 0u32
+            let uvv = mesh.faces[id.to_u64()].uv
+            let b = tb_barycentric(uvv, tb_uv(i % 512u64, i / 512u64, 512u64))
+            assert std.f32.is_finite(b.x) && std.f32.is_finite(b.y) && std.f32.is_finite(b.z)
+        }
+        i += 1u64
+    }
+    assert !mesh.faces[1u64].selected
+}
+
+// --------------------------------------------------------------------------- //
+// Extra self-contained coverage: GLB, OBJ+MTL, JSON mesh, inpaint and maps
+// --------------------------------------------------------------------------- //
+
+test "glb_mesh_loads_positions_uvs_indices_and_materials" {
+    let glb = tt_quad_glb()
+    let mesh = Mesh.load_with("model.glb", Option.Some("mat"), { _p => .Ok(glb.clone()) })?
+    assert mesh.len() == 2u64
+    assert mesh.faces[0u64].selected && mesh.faces[1u64].selected
+    let rejected: Result<Mesh, ba_imaging.Error> = try Mesh.load_with("model.glb", Option.Some("other"), { _p => .Ok(glb.clone()) })
+    assert rejected.is_err()
+}
+
+test "obj_mtl_material_selection_reads_the_mtl_library" {
+    let obj_text = "mtllib quad.mtl\no Quad\nv -0.5 -0.5 0\nv 0.5 -0.5 0\nv 0.5 0.5 0\nv -0.5 0.5 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl mat\nf 1/1 2/2 3/3\nf 1/1 3/3 4/4\n"
+    let obj = std.bytes.of_str(obj_text)
+    let mtl = std.bytes.of_str("newmtl mat\nKd 0.8 0.6 0.4\n")
+    let mesh = Mesh.load_with("quad.obj", Option.Some("mat"), { p =>
+        if p.ends_with("quad.obj") {
+            .Ok(obj.clone())
+        } else if p.ends_with("quad.mtl") {
+            .Ok(mtl.clone())
+        } else {
+            .Err(ba_imaging.err("missing mtl"))
+        }
+    })?
+    assert mesh.len() == 2u64
+    let rejected: Result<Mesh, ba_imaging.Error> = try Mesh.load_with("quad.obj", Option.Some("other"), { p =>
+        if p.ends_with("quad.obj") {
+            .Ok(obj.clone())
+        } else if p.ends_with("quad.mtl") {
+            .Ok(mtl.clone())
+        } else {
+            .Err(ba_imaging.err("missing mtl"))
+        }
+    })
+    assert rejected.is_err()
+}
+
+test "json_mesh_buffers_reject_out_of_range_indices" {
+    let good = tt_scene(false, false)?
+    assert good.len() == 2u64
+    assert good.faces[0u64].selected && good.faces[1u64].selected
+    let bad_json = std.bytes.of_str("{\"positions\":[[0,0,0],[1,0,0],[0,1,0]],\"uvs\":[[0,0],[1,0],[0,1]],\"triangles\":[[0,1,3]]}")
+    let rejected: Result<Mesh, ba_imaging.Error> = try Mesh.load_with("bad.json", Option.None, { _p => .Ok(bad_json.clone()) })
+    assert rejected.is_err()
+}
+
+test "inpaint_fills_holes_from_measured_texels_and_rejects_bad_inputs" {
+    let pixels = Vec.filled<Vec4>(9u64, Vec4.zero())
+    pixels[0u64] = Vec4 { x: 0.1f32, y: 0.2f32, z: 0.3f32, w: 1.0f32 }
+    let filled = inpaint(3u64, move pixels)
+    let .Some(out) = filled else { assert false; return }
+    assert out.len() == 9u64
+    let i: u64 = 0u64
+    while i < out.len() {
+        let p = out[i]
+        assert std.f32.abs(p.x - 0.1f32) < 1e-4f32
+        assert std.f32.abs(p.y - 0.2f32) < 1e-4f32
+        assert std.f32.abs(p.z - 0.3f32) < 1e-4f32
+        i += 1u64
+    }
+    let zero = Vec.filled<Vec4>(4u64, Vec4.zero())
+    assert inpaint(2u64, move zero).is_none()
+    let odd = Vec.filled<Vec4>(5u64, Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    assert inpaint(2u64, move odd).is_none()
+    let empty = Vec.new<Vec4>()
+    assert inpaint(0u64, move empty).is_none()
+}
+
+test "png_maps_encode_coverage_pbr_and_optional_sets" {
+    let img = ba_imaging.RgbaImage.from_pixel(4u32, 4u32, [120u8, 80u8, 40u8, 255u8])?
+    let cov = GrayImage.new(4u32, 4u32)?
+    let all = png_maps(img, Option.Some(cov), true, true)?
+    assert all.len() == 6u64
+    for pair in move all {
+        let bytes = pair.1
+        let dims = dimensions(bytes.view_of())?
+        assert dims.0 == 4u32 && dims.1 == 4u32
+    }
+    let albedo_only = png_maps(img, Option.None, false, false)?
+    assert albedo_only.len() == 1u64
+    let pbr_none = png_maps(img, Option.None, true, false)?
+    assert pbr_none.len() == 5u64
+    let bad_cov = GrayImage.new(2u32, 2u32)?
+    let rejected: Result<Vec<(str, Vec<u8>)>, ba_imaging.Error> = try png_maps(img, Option.Some(bad_cov), true, false)
+    assert rejected.is_err()
+    let empty_img = ba_imaging.RgbaImage { width: 0u32, height: 0u32, data: Vec.new<u8>() }
+    let rejected_empty: Result<Vec<(str, Vec<u8>)>, ba_imaging.Error> = try png_maps(empty_img, Option.None, false, false)
+    assert rejected_empty.is_err()
+}
+
+// --------------------------------------------------------------------------- //
+// Rust-oracle differential test (runs only when BAKU_ORACLE_DIR is set)
+// --------------------------------------------------------------------------- //
+
+priv fn tt_sha(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn tt_jobj(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) {
+        return found.to_owned()
+    }
+    std.json.Value.Null
+}
+
+priv fn tt_jidx(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(found) {
+        return found.to_owned()
+    }
+    std.json.Value.Null
+}
+
+priv fn tt_jf64(v: std.json.Value, key: str) -> f64 {
+    let x = tt_jobj(v, key)
+    match x.as_f64() {
+        .Some(f) => f,
+        .None => std.f64.NAN,
+    }
+}
+
+priv fn tt_ju64(v: std.json.Value, key: str) -> u64 {
+    let x = tt_jobj(v, key)
+    match x.as_u64() {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+}
+
+priv fn tt_jstr(v: std.json.Value, key: str) -> str {
+    let x = tt_jobj(v, key)
+    match x.as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn tt_jarr_f64(v: std.json.Value, i: u64) -> f64 {
+    let x = tt_jidx(v, i)
+    match x.as_f64() {
+        .Some(f) => f,
+        .None => std.f64.NAN,
+    }
+}
+
+priv fn tt_join(cur: Option<str>, next: Option<str>) -> Option<str> {
+    if cur.is_some() { cur.clone() } else { next.clone() }
+}
+
+priv fn tt_check_f64(got: f64, want: f64, tol: f64, label: str) -> Option<str> {
+    let d = std.f64.abs(got - want)
+    if d <= tol {
+        .None
+    } else {
+        .Some("${label}: got ${got}, want ${want}, diff ${d} > ${tol}")
+    }
+}
+
+priv fn tt_check_u64(got: u64, want: u64, label: str) -> Option<str> {
+    if got == want {
+        .None
+    } else {
+        .Some("${label}: got ${got}, want ${want}")
+    }
+}
+
+priv fn tt_check_str(got: str, want: str, label: str) -> Option<str> {
+    if got == want {
+        .None
+    } else {
+        .Some("${label}: got ${got}, want ${want}")
+    }
+}
+
+priv fn tt_check_bytes(got: [u8], want: [u8], label: str) -> Option<str> {
+    if got.len() != want.len() {
+        return .Some("${label}: length ${got.len()} != ${want.len()}")
+    }
+    let max_diff: u32 = 0u32
+    let max_at: u64 = 0u64
+    let max_a: u8 = 0u8
+    let max_b: u8 = 0u8
+    let i: u64 = 0u64
+    while i < got.len() {
+        let a = got[i]
+        let b = want[i]
+        let d: u32 = if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
+        if d > max_diff {
+            max_diff = d
+            max_at = i
+            max_a = a
+            max_b = b
+        }
+        i += 1u64
+    }
+    if max_diff == 0u32 {
+        .None
+    } else {
+        .Some("${label}: max byte diff ${max_diff} at ${max_at} (got ${max_a}, want ${max_b})")
+    }
+}
+
+priv fn tt_check_opt_f64(got: Option<f64>, jv: std.json.Value, tol: f64, label: str) -> Option<str> {
+    if jv.is_null() {
+        if got.is_none() {
+            return .None
+        }
+        return .Some("${label}: expected null, got Some")
+    }
+    match jv.as_f64() {
+        .Some(want) => match got {
+            .Some(g) => tt_check_f64(g, want, tol, label),
+            .None => .Some("${label}: expected ${want}, got None"),
+        },
+        .None => .Some("${label}: manifest value is not a number"),
+    }
+}
+
+priv fn tt_check_f64_arr3(got: [f64; 3], jv: std.json.Value, tol: f64, label: str) -> Option<str> {
+    let bad: Option<str> = .None
+    let k: u64 = 0u64
+    while k < 3u64 {
+        bad = tt_join(bad, tt_check_f64(got[k], tt_jarr_f64(jv, k), tol, "${label}[${k}]"))
+        k += 1u64
+    }
+    bad
+}
+
+priv fn tt_check_f64_arr2(got: [f64; 2], jv: std.json.Value, tol: f64, label: str) -> Option<str> {
+    let bad: Option<str> = .None
+    let k: u64 = 0u64
+    while k < 2u64 {
+        bad = tt_join(bad, tt_check_f64(got[k], tt_jarr_f64(jv, k), tol, "${label}[${k}]"))
+        k += 1u64
+    }
+    bad
+}
+
+priv fn tt_check_dims(got_w: u32, got_h: u32, jv: std.json.Value, label: str) -> Option<str> {
+    let bad: Option<str> = .None
+    bad = tt_join(bad, tt_check_u64(got_w.to_u64(), tt_ju64(jv, "width"), "${label}.width"))
+    bad = tt_join(bad, tt_check_u64(got_h.to_u64(), tt_ju64(jv, "height"), "${label}.height"))
+    bad
+}
+
+priv fn tt_oracle_src() -> ba_imaging.RgbaImage {
+    let data = Vec.with_capacity<u8>(64u64 * 64u64 * 4u64)
+    let y: u32 = 0u32
+    while y < 64u32 {
+        let x: u32 = 0u32
+        while x < 64u32 {
+            let fx = x.to_f32() / 63.0f32
+            let fy = y.to_f32() / 63.0f32
+            data.push(((x * 4u32) % 256u32).to_u8())
+            data.push(((y * 4u32) % 256u32).to_u8())
+            data.push((fx * fy * 255.0f32).to_u8())
+            data.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbaImage { width: 64u32, height: 64u32, data: data }
+}
+
+priv fn tt_oracle_delight_input() -> ba_imaging.RgbaImage {
+    let data = Vec.with_capacity<u8>(48u64 * 48u64 * 4u64)
+    let y: u32 = 0u32
+    while y < 48u32 {
+        let x: u32 = 0u32
+        while x < 48u32 {
+            let fx = x.to_f32() / 47.0f32
+            let fy = y.to_f32() / 47.0f32
+            let dx = fx - 0.4f32
+            let dy = fy - 0.5f32
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let sh = 0.35f32 + 0.65f32 * (1.0f32 - d)
+            let r0 = (80.0f32 + 120.0f32 * fx) * sh
+            let g0 = (60.0f32 + 140.0f32 * fy) * sh
+            let b0 = (100.0f32 + 80.0f32 * fx * fy) * sh
+            data.push(std.f32.clamp(r0, 0.0f32, 255.0f32).to_u8())
+            data.push(std.f32.clamp(g0, 0.0f32, 255.0f32).to_u8())
+            data.push(std.f32.clamp(b0, 0.0f32, 255.0f32).to_u8())
+            data.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbaImage { width: 48u32, height: 48u32, data: data }
+}
+
+priv fn tt_oracle_pixels() -> ba_imaging.RgbaImage {
+    let data = Vec.with_capacity<u8>(32u64 * 32u64 * 4u64)
+    let y: u32 = 0u32
+    while y < 32u32 {
+        let x: u32 = 0u32
+        while x < 32u32 {
+            data.push((x * 8u32).to_u8())
+            data.push((y * 8u32).to_u8())
+            data.push(150u8)
+            data.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbaImage { width: 32u32, height: 32u32, data: data }
+}
+
+test "tt rust oracle texture fixtures match" {
+    provide { std.sys.Host } {
+        let env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(root) = env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        let odir = ba_imaging.path_join(root.clone(), "texture")
+        let tol = 1e-9
+        let mbytes = std.sys.Fs.read(ba_imaging.path_join(root.clone(), "manifest.json"))?
+        let rootv = std.json.Value.parse_bytes(mbytes) catch {
+            _ => {
+                std.sys.Stdio.eprintln("texture oracle: cannot parse manifest.json")
+                assert false
+                return
+            }
+        }
+        let sec = tt_jobj(rootv, "imaging.texture")
+        let bad: Option<str> = .None
+
+        let src = tt_oracle_src()
+        let src_fix = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "source_64x64.rgba8"))?
+        bad = tt_join(bad, tt_check_bytes(src.data.view_of(), src_fix.view_of(), "texture.source_64x64.rgba8"))
+        let src_png = ba_imaging.encode_png_rgba8(64u32, 64u32, src.data.view_of(), ba_imaging.PngChannels.Rgba)?
+        let src_png_fix = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "source_64x64.png"))?
+        bad = tt_join(bad, tt_check_png_rgba(src_png_fix.view_of(), src.data.view_of(), "texture.source_64x64.png")?)
+        bad = tt_join(bad, tt_check_png_rgba(src_png.view_of(), src.data.view_of(), "texture.source_64x64.png encode")?)
+
+        let ext_sec = tt_jobj(sec, "extract")
+        let quad: [[f64; 2]; 4] = [[2.0, 2.0], [60.0, 3.0], [61.0, 61.0], [1.0, 59.0]]
+        let extracted = extract(src, quad, 24u32)?
+        let eq = tt_jobj(ext_sec, "extract_quad")
+        bad = tt_join(bad, tt_check_dims(extracted.width, extracted.height, eq, "extract.extract_quad"))
+        bad = tt_join(bad, tt_check_str(tt_sha(extracted.data.view_of()), tt_jstr(eq, "sha256"), "extract.extract_quad.sha256"))
+        let ext_fix = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "extract_quad.rgba8"))?
+        bad = tt_join(bad, tt_check_bytes(extracted.data.view_of(), ext_fix.view_of(), "texture.extract_quad.rgba8"))
+        let ext_png = ba_imaging.encode_png_rgba8(extracted.width, extracted.height, extracted.data.view_of(), ba_imaging.PngChannels.Rgba)?
+        let ext_png_fix = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "extract_quad.png"))?
+        bad = tt_join(bad, tt_check_png_rgba(ext_png_fix.view_of(), extracted.data.view_of(), "texture.extract_quad.png")?)
+        bad = tt_join(bad, tt_check_png_rgba(ext_png.view_of(), extracted.data.view_of(), "texture.extract_quad.png encode")?)
+
+        let boxed_res = extract_region(src, Region.Box([4.0, 6.0, 52.0, 58.0]), (20u32, 16u32), true)?
+        let boxed = boxed_res.0
+        let box_m = boxed_res.1
+        let eb = tt_jobj(ext_sec, "extract_region_box")
+        bad = tt_join(bad, tt_check_dims(boxed.width, boxed.height, eb, "extract.extract_region_box"))
+        bad = tt_join(bad, tt_check_str(tt_sha(boxed.data.view_of()), tt_jstr(eb, "sha256"), "extract.extract_region_box.sha256"))
+        let eb_metrics = tt_jobj(eb, "metrics")
+        bad = tt_join(bad, tt_check_f64_arr2(box_m.source_span, tt_jobj(eb_metrics, "source_span"), tol, "extract.box.metrics.source_span"))
+        bad = tt_join(bad, tt_check_f64_arr2(box_m.source_px_per_texel, tt_jobj(eb_metrics, "source_px_per_texel"), tol, "extract.box.metrics.source_px_per_texel"))
+        let ebf = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "extract_box.rgba8"))?
+        bad = tt_join(bad, tt_check_bytes(boxed.data.view_of(), ebf.view_of(), "texture.extract_box.rgba8"))
+        let ebp = ba_imaging.encode_png_rgba8(boxed.width, boxed.height, boxed.data.view_of(), ba_imaging.PngChannels.Rgba)?
+        let ebpf = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "extract_box.png"))?
+        bad = tt_join(bad, tt_check_png_rgba(ebpf.view_of(), boxed.data.view_of(), "texture.extract_box.png")?)
+        bad = tt_join(bad, tt_check_png_rgba(ebp.view_of(), boxed.data.view_of(), "texture.extract_box.png encode")?)
+
+        let px_res = extract_pixels(src, Region.Quad(quad), (28u32, 20u32))?
+        let px_img = px_res.0
+        let px_m = px_res.1
+        let ep = tt_jobj(ext_sec, "extract_pixels")
+        bad = tt_join(bad, tt_check_dims(px_img.width, px_img.height, ep, "extract.extract_pixels"))
+        bad = tt_join(bad, tt_check_str(tt_sha(px_img.data.view_of()), tt_jstr(ep, "sha256"), "extract.extract_pixels.sha256"))
+        let ep_metrics = tt_jobj(ep, "metrics")
+        bad = tt_join(bad, tt_check_f64_arr2(px_m.source_span, tt_jobj(ep_metrics, "source_span"), tol, "extract.pixels.metrics.source_span"))
+        bad = tt_join(bad, tt_check_f64_arr2(px_m.source_px_per_texel, tt_jobj(ep_metrics, "source_px_per_texel"), tol, "extract.pixels.metrics.source_px_per_texel"))
+        let epf = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "extract_pixels.rgba8"))?
+        bad = tt_join(bad, tt_check_bytes(px_img.data.view_of(), epf.view_of(), "texture.extract_pixels.rgba8"))
+        let epp = ba_imaging.encode_png_rgba8(px_img.width, px_img.height, px_img.data.view_of(), ba_imaging.PngChannels.Rgba)?
+        let eppf = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "extract_pixels.png"))?
+        bad = tt_join(bad, tt_check_png_rgba(eppf.view_of(), px_img.data.view_of(), "texture.extract_pixels.png")?)
+        bad = tt_join(bad, tt_check_png_rgba(epp.view_of(), px_img.data.view_of(), "texture.extract_pixels.png encode")?)
+
+        let hom = Homography.new(quad)?
+        let mapped = hom.map([0.25, 0.75])
+        let mapped_inv = Homography.inverse(hom).map([0.25, 0.75])
+        let eh = tt_jobj(ext_sec, "homography")
+        bad = tt_join(bad, tt_check_f64_arr2(mapped, tt_jobj(eh, "forward"), tol, "extract.homography.forward"))
+        bad = tt_join(bad, tt_check_f64_arr2(mapped_inv, tt_jobj(eh, "inverse"), tol, "extract.homography.inverse"))
+
+        let tiled = extracted.clone()
+        let tmetrics = tile_with(mut tiled, PeriodHint.Auto)
+        validate_period(PeriodHint.Fixed([4.0, 4.0]), (24u32, 24u32))?
+        let tmj = tt_jobj(ext_sec, "tile_metrics")
+        bad = tt_join(bad, tt_check_f64(tmetrics.seam_mae, tt_jf64(tmj, "seam_mae"), tol, "extract.tile_metrics.seam_mae"))
+        bad = tt_join(bad, tt_check_f64_arr2(tmetrics.span_scale, tt_jobj(tmj, "span_scale"), tol, "extract.tile_metrics.span_scale"))
+        let tf = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "tiled.rgba8"))?
+        bad = tt_join(bad, tt_check_bytes(tiled.data.view_of(), tf.view_of(), "texture.tiled.rgba8"))
+        let tp = ba_imaging.encode_png_rgba8(tiled.width, tiled.height, tiled.data.view_of(), ba_imaging.PngChannels.Rgba)?
+        let tpf = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "tiled.png"))?
+        bad = tt_join(bad, tt_check_png_rgba(tpf.view_of(), tiled.data.view_of(), "texture.tiled.png")?)
+        bad = tt_join(bad, tt_check_png_rgba(tp.view_of(), tiled.data.view_of(), "texture.tiled.png encode")?)
+
+        let dimg = tt_oracle_delight_input()
+        let dinput_fix = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "delight_input.rgba8"))?
+        bad = tt_join(bad, tt_check_bytes(dimg.data.view_of(), dinput_fix.view_of(), "texture.delight_input.rgba8"))
+        let mean_before = mean_srgb(dimg)
+        delight(mut dimg, Lighting { strength: 0.85f32, specular_suppress: 0.6f32 })
+        let mean_after = mean_srgb(dimg)
+        let dj = tt_jobj(sec, "delight")
+        bad = tt_join(bad, tt_check_f64_arr3(mean_before, tt_jobj(dj, "mean_before"), tol, "delight.mean_before"))
+        bad = tt_join(bad, tt_check_f64_arr3(mean_after, tt_jobj(dj, "mean_after"), tol, "delight.mean_after"))
+        bad = tt_join(bad, tt_check_str(tt_sha(dimg.data.view_of()), tt_jstr(dj, "sha256"), "delight.sha256"))
+        let dof = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "delight_output.rgba8"))?
+        bad = tt_join(bad, tt_check_bytes(dimg.data.view_of(), dof.view_of(), "texture.delight_output.rgba8"))
+        let dop = ba_imaging.encode_png_rgba8(dimg.width, dimg.height, dimg.data.view_of(), ba_imaging.PngChannels.Rgba)?
+        let dopf = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "delight_output.png"))?
+        bad = tt_join(bad, tt_check_png_rgba(dopf.view_of(), dimg.data.view_of(), "texture.delight_output.png")?)
+        bad = tt_join(bad, tt_check_png_rgba(dop.view_of(), dimg.data.view_of(), "texture.delight_output.png encode")?)
+
+        let bakes = tt_jobj(sec, "bake")
+        let cameras_path = ba_imaging.path_join(odir.clone(), "cameras.json")
+        let cam_names: [str; 2] = ["cam0", "cam1"]
+        let cni: u64 = 0u64
+        while cni < 2u64 {
+            let cam = cam_names[cni]
+            let cam_png = std.sys.Fs.read(ba_imaging.path_join(odir, "${cam}.png"))?
+            let cam_raw = std.sys.Fs.read(ba_imaging.path_join(odir, "${cam}.rgba8"))?
+            let dec = ba_imaging.decode_rgba8(cam_png.view_of())?
+            bad = tt_join(bad, tt_check_bytes(dec.2.view_of(), cam_raw.view_of(), "texture.${cam}.rgba8"))
+            cni += 1u64
+        }
+        let tags: [str; 3] = ["glb", "obj", "json"]
+        let files: [str; 3] = ["quad.glb", "quad.obj", "quad.json"]
+        let bi: u64 = 0u64
+        while bi < 3u64 {
+            let tag = tags[bi]
+            let file = files[bi]
+            let mesh = Mesh.load(ba_imaging.path_join(odir, file), Option.Some("mat"))?
+            let proj = project(mesh, cameras_path, 32u32, Option.None, Option.Some(Lighting.default()), 2u32)?
+            let bj = tt_jobj(bakes, tag)
+            let alb_j = tt_jobj(bj, "albedo")
+            bad = tt_join(bad, tt_check_dims(proj.albedo.width, proj.albedo.height, alb_j, "bake.${tag}.albedo"))
+            bad = tt_join(bad, tt_check_str(tt_sha(proj.albedo.data.view_of()), tt_jstr(alb_j, "sha256"), "bake.${tag}.albedo.sha256"))
+            let cov_j = tt_jobj(bj, "coverage")
+            bad = tt_join(bad, tt_check_dims(proj.coverage.width, proj.coverage.height, cov_j, "bake.${tag}.coverage"))
+            bad = tt_join(bad, tt_check_str(tt_sha(proj.coverage.data.view_of()), tt_jstr(cov_j, "sha256"), "bake.${tag}.coverage.sha256"))
+            bad = tt_join(bad, tt_check_f64(proj.coverage_pct, tt_jf64(bj, "coverage_pct"), tol, "bake.${tag}.coverage_pct"))
+            bad = tt_join(bad, tt_check_opt_f64(proj.seam_mae, tt_jobj(bj, "seam_mae"), tol, "bake.${tag}.seam_mae"))
+            let ms = mean_srgb(proj.albedo)
+            bad = tt_join(bad, tt_check_f64_arr3(ms, tt_jobj(bj, "mean_srgb"), tol, "bake.${tag}.mean_srgb"))
+            let alb_fix = std.sys.Fs.read(ba_imaging.path_join(odir, "bake_${tag}_albedo.rgba8"))?
+            bad = tt_join(bad, tt_check_bytes(proj.albedo.data.view_of(), alb_fix.view_of(), "texture.bake_${tag}_albedo.rgba8"))
+            let alb_png = ba_imaging.encode_png_rgba8(proj.albedo.width, proj.albedo.height, proj.albedo.data.view_of(), ba_imaging.PngChannels.Rgba)?
+            let alb_png_fix = std.sys.Fs.read(ba_imaging.path_join(odir, "bake_${tag}_albedo.png"))?
+            bad = tt_join(bad, tt_check_png_rgba(alb_png_fix.view_of(), proj.albedo.data.view_of(), "texture.bake_${tag}_albedo.png")?)
+            bad = tt_join(bad, tt_check_png_rgba(alb_png.view_of(), proj.albedo.data.view_of(), "texture.bake_${tag}_albedo.png encode")?)
+            let cov_fix = std.sys.Fs.read(ba_imaging.path_join(odir, "bake_${tag}_coverage.gray8"))?
+            bad = tt_join(bad, tt_check_bytes(proj.coverage.data.view_of(), cov_fix.view_of(), "texture.bake_${tag}_coverage.gray8"))
+            bi += 1u64
+        }
+
+        let mesh_json = Mesh.load(ba_imaging.path_join(odir.clone(), "quad.json"), Option.Some("mat"))?
+        let photos = Vec.with_capacity<Photo>(1u64)
+        photos.push(Photo {
+            image: tt_oracle_pixels(),
+            eye: [0.0f32, 0.0f32, 2.0f32],
+            target: [0.0f32, 0.0f32, 0.0f32],
+            up: [0.0f32, 1.0f32, 0.0f32],
+            focal: Option.Some([16.0f32, 16.0f32]),
+            center: Option.Some([16.0f32, 16.0f32]),
+            ortho_width: Option.None,
+        })
+        let proj_px = project_pixels(mesh_json, photos, 32u32, 1u32)?
+        let ppj = tt_jobj(bakes, "project_pixels")
+        bad = tt_join(bad, tt_check_f64(proj_px.coverage_pct, tt_jf64(ppj, "coverage_pct"), tol, "bake.project_pixels.coverage_pct"))
+        bad = tt_join(bad, tt_check_opt_f64(proj_px.seam_mae, tt_jobj(ppj, "seam_mae"), tol, "bake.project_pixels.seam_mae"))
+        bad = tt_join(bad, tt_check_str(tt_sha(proj_px.albedo.data.view_of()), tt_jstr(ppj, "albedo_sha256"), "bake.project_pixels.albedo_sha256"))
+        bad = tt_join(bad, tt_check_str(tt_sha(proj_px.coverage.data.view_of()), tt_jstr(ppj, "coverage_sha256"), "bake.project_pixels.coverage_sha256"))
+
+        let ipx = Vec.filled<Vec4>(16u64, Vec4.new(0.5f32, 0.5f32, 0.5f32, 1.0f32))
+        let inpainted = inpaint(4u64, move ipx)
+        let expected_len = tt_ju64(sec, "inpaint_4x4_len")
+        match inpainted {
+            .Some(v) => {
+                bad = tt_join(bad, tt_check_u64(v.len(), expected_len, "texture.inpaint_4x4_len"))
+            }
+            .None => {
+                bad = tt_join(bad, .Some("texture.inpaint_4x4_len: got None, want ${expected_len}"))
+            }
+        }
+
+        if bad is .Some(msg) {
+            std.sys.Stdio.eprintln("texture oracle mismatch: ${msg}")
+        }
+        assert bad.is_none()
+    }
+}
+
+test "glb_sparse_positions_without_base_view_apply_overrides" {
+    let glb = tt_sparse_position_glb()
+    let mesh = Mesh.load_with("sparse.glb", Option.None, { _p => .Ok(glb.clone()) })?
+    assert mesh.len() == 1u64
+    let f = mesh.faces[0u64]
+    assert f.selected
+    assert f.pos[0u64].x == 0.0f32 && f.pos[0u64].y == 0.0f32 && f.pos[0u64].z == 0.0f32
+    assert f.pos[1u64].x == 1.0f32 && f.pos[1u64].y == 0.0f32 && f.pos[1u64].z == 0.0f32
+    assert f.pos[2u64].x == 0.0f32 && f.pos[2u64].y == 1.0f32 && f.pos[2u64].z == 0.0f32
+    assert f.uv[0u64].y == 1.0f32 && f.uv[1u64].x == 1.0f32 && f.uv[2u64].y == 0.0f32
+}
+
+test "glb_required_extension_enabled_in_command_build_is_accepted" {
+    let glb = tt_required_ext_glb("KHR_lights_punctual")
+    let mesh = Mesh.load_with("lights.glb", Option.None, { _p => .Ok(glb.clone()) })?
+    assert mesh.len() == 1u64
+    let bad = tt_required_ext_glb("KHR_materials_nonexistent_future")
+    let rejected: Result<Mesh, ba_imaging.Error> = try Mesh.load_with("bad.glb", Option.None, { _p => .Ok(bad.clone()) })
+    assert rejected.is_err()
+}
+
+test "decode_luma_matches_image_coefficients_and_rounding" {
+    let rgb8 = ba_imaging.png_encode_raw(
+        1u32,
+        1u32,
+        8u8,
+        ba_imaging.PngColorType.Rgb,
+        [0u8, 1u8, 0u8],
+        ba_imaging.PngFilter.None,
+        ba_imaging.PngCompression.Fast,
+        false,
+    )?
+    let g8 = decode_luma(rgb8.view_of(), (1u32, 1u32))?
+    assert g8.data.len() == 1u64 && g8.data[0u64] == 1u8
+    let rgb16 = ba_imaging.png_encode_raw(
+        1u32,
+        1u32,
+        16u8,
+        ba_imaging.PngColorType.Rgb,
+        [0u8, 0u8, 0u8, 180u8, 0u8, 0u8],
+        ba_imaging.PngFilter.None,
+        ba_imaging.PngCompression.Fast,
+        false,
+    )?
+    let g16 = decode_luma(rgb16.view_of(), (1u32, 1u32))?
+    assert g16.data.len() == 1u64 && g16.data[0u64] == 1u8
+}
+
+test "decode_oriented_reads_rgb_exr" {
+    let px = Vec.new<[f32; 4]>()
+    px.push([0.25f32, 0.5f32, 0.75f32, 1.0f32])
+    let opts = ba_imaging.exr_io.ExrOptions {
+        depth: ba_imaging.exr_io.ExrDepth.Half,
+        channels: ba_imaging.exr_io.ExrChannels.Rgb,
+        codec: ba_imaging.exr_io.ExrCodec.Zip,
+        window: ba_imaging.exr_io.ExrWindow.full(1u32, 1u32),
+    }
+    let bytes = ba_imaging.exr_io.encode_exr_single(px.view_of(), opts)?
+    let d = decode_oriented(bytes.view_of())?
+    assert d.exif_orientation == 1u8
+    assert d.image.width == 1u32 && d.image.height == 1u32
+    assert d.image.data[0u64] == 64u8
+    assert d.image.data[1u64] == 128u8
+    assert d.image.data[2u64] == 191u8
+    assert d.image.data[3u64] == 255u8
+}

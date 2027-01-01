@@ -1,0 +1,693 @@
+namespace ba_imaging.texture_cap
+
+// Downscaling a texture to a longest edge, by what it holds (asset.export's
+// max_texture_edge): colour in linear light with premultiplied alpha, data as
+// raw values, normal maps as raw values renormalised to unit vectors. The
+// aspect is kept and the encoding is the source's.
+
+/// What a texture's pixels mean, for how they are filtered.
+@derive(Copy, Eq, Show)
+pub enum TextureUse {
+    /// sRGB colour (base colour, emissive): filtered in linear light, alpha premultiplied.
+    Colour
+    /// Raw values (metallic-roughness, occlusion, ...): every channel filtered as it is.
+    Data
+    /// A tangent- or object-space normal map: raw values, then each texel's XYZ renormalised.
+    Normal
+}
+
+/// (width, height) scaled so the longest side is max_edge, the aspect kept
+/// (each side rounded, at least 1); None when it already fits.
+pub fn capped_size(width: u32, height: u32, max_edge: u32) -> Option<(u32, u32)> {
+    let long = if width > height { width } else { height }
+    if long <= max_edge || max_edge == 0u32 {
+        return .None
+    }
+    let scale = max_edge.to_f64() / long.to_f64()
+    let sw0 = std.f64.round(width.to_f64() * scale).to_u32()
+    let sh0 = std.f64.round(height.to_f64() * scale).to_u32()
+    let sw = tcap_clamp_u32(sw0, 1u32, max_edge)
+    let sh = tcap_clamp_u32(sh0, 1u32, max_edge)
+    .Some((sw, sh))
+}
+
+/// Width and height of an encoded PNG, JPEG or WebP (or any image the crate
+/// reads), from its header.
+pub fn encoded_dimensions(bytes: [u8]) -> (u32, u32) fails { ba_imaging.Error } {
+    ba_imaging.image_dimensions_from_bytes(bytes)?
+}
+
+// ---- Private helpers ----
+
+priv struct TcapDecoded {
+    width: u32
+    height: u32
+    kind: ba_imaging.DecodedKind
+    rgba: Vec<f32>
+}
+
+priv fn tcap_guess_format(bytes: [u8]) -> ba_imaging.ImageFormatKind {
+    let fmt = ba_imaging.guess_image_format(bytes)
+    if fmt == ba_imaging.ImageFormatKind.Tga {
+        return ba_imaging.ImageFormatKind.Unknown
+    }
+    if fmt == ba_imaging.ImageFormatKind.Jpeg {
+        if bytes.len() < 3u64 || bytes[2] != 0xffu8 {
+            return ba_imaging.ImageFormatKind.Unknown
+        }
+    }
+    if fmt == ba_imaging.ImageFormatKind.Gif {
+        if bytes.len() < 6u64 || bytes[3] != '8' ||
+            !(bytes[4] == '7' || bytes[4] == '9') || bytes[5] != 'a'
+        {
+            return ba_imaging.ImageFormatKind.Unknown
+        }
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 'P' {
+        let c = bytes[1]
+        if c == '1' || c == '2' || c == '4' || c == '5' || c == '7' {
+            return ba_imaging.ImageFormatKind.Ppm
+        }
+    }
+    fmt
+}
+
+priv fn tcap_clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn tcap_clamp01(v: f32) -> f32 {
+    if v < 0.0f32 {
+        0.0f32
+    } else if v > 1.0f32 {
+        1.0f32
+    } else {
+        v
+    }
+}
+
+priv fn tcap_srgb_to_linear(v: f32) -> f32 {
+    if v <= 0.04045f32 {
+        v / 12.92f32
+    } else {
+        std.f32.pow((v + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+priv fn tcap_linear_to_srgb(v: f32) -> f32 {
+    if v <= 0.0031308f32 {
+        v * 12.92f32
+    } else {
+        1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+priv fn tcap_luma(r: f32, g: f32, b: f32) -> f32 {
+    r * 0.2126f32 + g * 0.7152f32 + b * 0.0722f32
+}
+
+// image's FromPrimitive<f32> for integer channels: divide by the sample max.
+priv fn tcap_conv_sample(v: u16, is16: bool, luma: bool) -> f32 {
+    if is16 {
+        if luma {
+            v.to_f32() * (1.0f32 / 65535.0f32)
+        } else {
+            v.to_f32() / 65535.0f32
+        }
+    } else {
+        if luma {
+            v.to_f32() * (1.0f32 / 255.0f32)
+        } else {
+            v.to_f32() / 255.0f32
+        }
+    }
+}
+
+// image's normalize_float: NaN maps to full scale, negatives to zero, and the
+// result is rounded to the nearest integer.
+priv fn tcap_norm_u8(v: f32) -> u8 {
+    let c = if !(v < 1.0f32) {
+        1.0f32
+    } else if v > 0.0f32 {
+        v
+    } else {
+        0.0f32
+    }
+    std.f32.round(c * 255.0f32).to_u8()
+}
+
+priv fn tcap_norm_u16(v: f32) -> u16 {
+    let c = if !(v < 1.0f32) {
+        1.0f32
+    } else if v > 0.0f32 {
+        v
+    } else {
+        0.0f32
+    }
+    std.f32.round(c * 65535.0f32).to_u16()
+}
+
+// image's ColorComponentForCicp clamp_from_f32: saturating cast (NaN -> 0).
+priv fn tcap_sat_u8(v: f32) -> u8 {
+    std.f32.round(v * 255.0f32).to_u8()
+}
+
+priv fn tcap_sat_u16(v: f32) -> u16 {
+    std.f32.round(v * 65535.0f32).to_u16()
+}
+
+// Integer sample round trips performed when image promotes a channel layout
+// through RGBA32F and converts back to an integer layout.
+priv fn tcap_cicp_u8_round(v: u8) -> u8 {
+    std.f32.round(v.to_f32() * (1.0f32 / 255.0f32) * 255.0f32).to_u8()
+}
+
+priv fn tcap_cicp_u16_round(v: u16) -> u8 {
+    std.f32.round(v.to_f32() * (1.0f32 / 65535.0f32) * 255.0f32).to_u8()
+}
+
+priv fn tcap_u16_to_u8_div(v: u16) -> u8 {
+    ((v.to_u32() + 128u32) / 257u32).to_u8()
+}
+
+priv fn tcap_kind_is16(kind: ba_imaging.DecodedKind) -> bool {
+    match kind {
+        ba_imaging.DecodedKind.Luma16 => true
+        ba_imaging.DecodedKind.LumaA16 => true
+        ba_imaging.DecodedKind.Rgb16 => true
+        ba_imaging.DecodedKind.Rgba16 => true
+        _ => false
+    }
+}
+
+priv fn tcap_kind_has_alpha(kind: ba_imaging.DecodedKind) -> bool {
+    match kind {
+        ba_imaging.DecodedKind.LumaA8 => true
+        ba_imaging.DecodedKind.Rgba8 => true
+        ba_imaging.DecodedKind.LumaA16 => true
+        ba_imaging.DecodedKind.Rgba16 => true
+        ba_imaging.DecodedKind.Other => true
+        _ => false
+    }
+}
+
+priv fn tcap_kind_is_luma(kind: ba_imaging.DecodedKind) -> bool {
+    match kind {
+        ba_imaging.DecodedKind.Luma8 => true
+        ba_imaging.DecodedKind.LumaA8 => true
+        ba_imaging.DecodedKind.Luma16 => true
+        ba_imaging.DecodedKind.LumaA16 => true
+        _ => false
+    }
+}
+
+priv fn tcap_kind_is_luma_alpha(kind: ba_imaging.DecodedKind) -> bool {
+    match kind {
+        ba_imaging.DecodedKind.LumaA8 => true
+        ba_imaging.DecodedKind.LumaA16 => true
+        _ => false
+    }
+}
+
+priv fn tcap_decode_png(bytes: [u8]) -> TcapDecoded fails { ba_imaging.Error } {
+    let raw = ba_imaging.png_decode_raw(bytes)?
+    let width = raw.header.width
+    let height = raw.header.height
+    let count = ba_imaging.checked_mul_u64(width.to_u64(), height.to_u64())?
+    let ch = raw.channels.to_u64()
+    if ch < 1u64 || ch > 4u64 {
+        fail ba_imaging.err("PNG raw sample layout is invalid")
+    }
+    let bps: u64 = if raw.is_16bit { 2u64 } else { 1u64 }
+    let want = ba_imaging.checked_mul3_u64(count, ch, bps)?
+    if raw.bytes.len() != want {
+        fail ba_imaging.err("PNG raw buffer length ${raw.bytes.len()} does not match ${want}")
+    }
+    let kind = if raw.is_16bit {
+        if ch == 1u64 {
+            ba_imaging.DecodedKind.Luma16
+        } else if ch == 2u64 {
+            ba_imaging.DecodedKind.LumaA16
+        } else if ch == 3u64 {
+            ba_imaging.DecodedKind.Rgb16
+        } else {
+            ba_imaging.DecodedKind.Rgba16
+        }
+    } else {
+        if ch == 1u64 {
+            ba_imaging.DecodedKind.Luma8
+        } else if ch == 2u64 {
+            ba_imaging.DecodedKind.LumaA8
+        } else if ch == 3u64 {
+            ba_imaging.DecodedKind.Rgb8
+        } else {
+            ba_imaging.DecodedKind.Rgba8
+        }
+    }
+    let out = Vec.with_capacity<f32>(ba_imaging.checked_mul_u64(count, 4u64)?)
+    let data = raw.bytes.view_of()
+    let is16 = raw.is_16bit
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * ch * bps
+        if ch == 1u64 {
+            let v = tcap_png_sample(data, base, is16)
+            let l = tcap_conv_sample(v, is16, true)
+            out.push(l)
+            out.push(l)
+            out.push(l)
+            out.push(1.0f32)
+        } else if ch == 2u64 {
+            let l = tcap_conv_sample(tcap_png_sample(data, base, is16), is16, true)
+            let a = tcap_conv_sample(tcap_png_sample(data, base + bps, is16), is16, true)
+            out.push(l)
+            out.push(l)
+            out.push(l)
+            out.push(a)
+        } else if ch == 3u64 {
+            let r = tcap_conv_sample(tcap_png_sample(data, base, is16), is16, false)
+            let g = tcap_conv_sample(tcap_png_sample(data, base + bps, is16), is16, false)
+            let b = tcap_conv_sample(tcap_png_sample(data, base + 2u64 * bps, is16), is16, false)
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(1.0f32)
+        } else {
+            let r = tcap_conv_sample(tcap_png_sample(data, base, is16), is16, false)
+            let g = tcap_conv_sample(tcap_png_sample(data, base + bps, is16), is16, false)
+            let b = tcap_conv_sample(tcap_png_sample(data, base + 2u64 * bps, is16), is16, false)
+            let a = tcap_conv_sample(tcap_png_sample(data, base + 3u64 * bps, is16), is16, false)
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(a)
+        }
+        i += 1u64
+    }
+    TcapDecoded { width: width, height: height, kind: kind, rgba: out }
+}
+
+priv fn tcap_png_sample(data: [u8], at: u64, is16: bool) -> u16 {
+    if is16 {
+        ba_imaging.read_u16_be(data, at)
+    } else {
+        data[at].to_u16()
+    }
+}
+
+priv fn tcap_image_caps() -> image.Caps {
+    image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: std.u64.MAX }
+}
+
+priv fn tcap_decode_other(bytes: [u8], fmt: ba_imaging.ImageFormatKind) -> TcapDecoded fails { ba_imaging.Error } {
+    let img = ba_imaging.decode_image(bytes)?
+    let hdr = image.inspect(bytes, tcap_image_caps()) catch { e => fail ba_imaging.err("${e}") }
+    let kind = if fmt == ba_imaging.ImageFormatKind.Jpeg {
+        if hdr.channels <= 1u8 {
+            ba_imaging.DecodedKind.Luma8
+        } else {
+            ba_imaging.DecodedKind.Rgb8
+        }
+    } else {
+        if hdr.channels == 4u8 || hdr.has_alpha {
+            ba_imaging.DecodedKind.Rgba8
+        } else {
+            ba_imaging.DecodedKind.Rgb8
+        }
+    }
+    let width = img.width
+    let height = img.height
+    let count = ba_imaging.checked_mul_u64(width.to_u64(), height.to_u64())?
+    let want = ba_imaging.checked_mul_u64(count, 4u64)?
+    if img.rgba8.len() != want {
+        fail ba_imaging.err("RGBA buffer length ${img.rgba8.len()} does not match ${width}x${height}x4 (${want})")
+    }
+    let out = Vec.with_capacity<f32>(want)
+    let src = img.rgba8.view_of()
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        if kind == ba_imaging.DecodedKind.Luma8 {
+            let l = tcap_conv_sample(src[base].to_u16(), false, true)
+            out.push(l)
+            out.push(l)
+            out.push(l)
+            out.push(1.0f32)
+        } else if kind == ba_imaging.DecodedKind.Rgb8 {
+            out.push(src[base].to_f32() / 255.0f32)
+            out.push(src[base + 1u64].to_f32() / 255.0f32)
+            out.push(src[base + 2u64].to_f32() / 255.0f32)
+            out.push(1.0f32)
+        } else {
+            out.push(src[base].to_f32() / 255.0f32)
+            out.push(src[base + 1u64].to_f32() / 255.0f32)
+            out.push(src[base + 2u64].to_f32() / 255.0f32)
+            out.push(src[base + 3u64].to_f32() / 255.0f32)
+        }
+        i += 1u64
+    }
+    TcapDecoded { width: width, height: height, kind: kind, rgba: out }
+}
+
+priv fn tcap_decode_f32(bytes: [u8], fmt: ba_imaging.ImageFormatKind) -> TcapDecoded fails { ba_imaging.Error } {
+    if fmt == ba_imaging.ImageFormatKind.Png {
+        tcap_decode_png(bytes)?
+    } else {
+        tcap_decode_other(bytes, fmt)?
+    }
+}
+
+priv fn tcap_encode_png(
+    width: u32,
+    height: u32,
+    kind: ba_imaging.DecodedKind,
+    data: [f32]
+) -> Vec<u8> fails { ba_imaging.Error } {
+    let count = ba_imaging.checked_mul_u64(width.to_u64(), height.to_u64())?
+    let want = ba_imaging.checked_mul_u64(count, 4u64)?
+    if data.len() != want {
+        fail ba_imaging.err("RGBA32F buffer length ${data.len()} does not match ${width}x${height}x4 (${want})")
+    }
+    let is16 = tcap_kind_is16(kind)
+    let color_type = match kind {
+        ba_imaging.DecodedKind.Luma8 => ba_imaging.PngColorType.Grey
+        ba_imaging.DecodedKind.LumaA8 => ba_imaging.PngColorType.GreyAlpha
+        ba_imaging.DecodedKind.Rgb8 => ba_imaging.PngColorType.Rgb
+        ba_imaging.DecodedKind.Luma16 => ba_imaging.PngColorType.Grey
+        ba_imaging.DecodedKind.LumaA16 => ba_imaging.PngColorType.GreyAlpha
+        ba_imaging.DecodedKind.Rgb16 => ba_imaging.PngColorType.Rgb
+        _ => ba_imaging.PngColorType.Rgba
+    }
+    let bps: u64 = if is16 { 2u64 } else { 1u64 }
+    let channels: u64 = if tcap_kind_is_luma(kind) {
+        if tcap_kind_is_luma_alpha(kind) { 2u64 } else { 1u64 }
+    } else if tcap_kind_has_alpha(kind) {
+        4u64
+    } else {
+        3u64
+    }
+    let cap = ba_imaging.checked_mul3_u64(count, channels, bps)?
+    let pixels = Vec.with_capacity<u8>(cap)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        let r = data[base]
+        let g = data[base + 1u64]
+        let b = data[base + 2u64]
+        let a = data[base + 3u64]
+        if tcap_kind_is_luma(kind) {
+            let luma = tcap_luma(r, g, b)
+            if tcap_kind_is_luma_alpha(kind) {
+                if is16 {
+                    ba_imaging.push_u16_be(mut pixels, tcap_sat_u16(luma))
+                    ba_imaging.push_u16_be(mut pixels, tcap_sat_u16(a))
+                } else {
+                    pixels.push(tcap_sat_u8(luma))
+                    pixels.push(tcap_sat_u8(a))
+                }
+            } else {
+                if is16 {
+                    ba_imaging.push_u16_be(mut pixels, tcap_sat_u16(luma))
+                } else {
+                    pixels.push(tcap_sat_u8(luma))
+                }
+            }
+        } else if tcap_kind_has_alpha(kind) {
+            if is16 {
+                ba_imaging.push_u16_be(mut pixels, tcap_norm_u16(r))
+                ba_imaging.push_u16_be(mut pixels, tcap_norm_u16(g))
+                ba_imaging.push_u16_be(mut pixels, tcap_norm_u16(b))
+                ba_imaging.push_u16_be(mut pixels, tcap_norm_u16(a))
+            } else {
+                pixels.push(tcap_norm_u8(r))
+                pixels.push(tcap_norm_u8(g))
+                pixels.push(tcap_norm_u8(b))
+                pixels.push(tcap_norm_u8(a))
+            }
+        } else {
+            if is16 {
+                ba_imaging.push_u16_be(mut pixels, tcap_norm_u16(r))
+                ba_imaging.push_u16_be(mut pixels, tcap_norm_u16(g))
+                ba_imaging.push_u16_be(mut pixels, tcap_norm_u16(b))
+            } else {
+                pixels.push(tcap_norm_u8(r))
+                pixels.push(tcap_norm_u8(g))
+                pixels.push(tcap_norm_u8(b))
+            }
+        }
+        i += 1u64
+    }
+    let bit_depth: u8 = if is16 { 16u8 } else { 8u8 }
+    ba_imaging.png_encode_raw(
+        width,
+        height,
+        bit_depth,
+        color_type,
+        pixels,
+        ba_imaging.PngFilter.Adaptive,
+        ba_imaging.PngCompression.Fast,
+        false
+    )?
+}
+
+priv fn tcap_encode_jpeg(
+    width: u32,
+    height: u32,
+    kind: ba_imaging.DecodedKind,
+    data: [f32],
+    jpeg_quality: u8
+) -> Vec<u8> fails { ba_imaging.Error } {
+    let count = ba_imaging.checked_mul_u64(width.to_u64(), height.to_u64())?
+    let want = ba_imaging.checked_mul_u64(count, 4u64)?
+    if data.len() != want {
+        fail ba_imaging.err("RGBA32F buffer length ${data.len()} does not match ${width}x${height}x4 (${want})")
+    }
+    let is16 = tcap_kind_is16(kind)
+    let luma_kind = tcap_kind_is_luma(kind)
+    let q0 = jpeg_quality.to_u32()
+    let qc = if q0 < 1u32 { 1u32 } else if q0 > 100u32 { 100u32 } else { q0 }
+    let quality = qc.to_u8()
+    if luma_kind {
+        let luma = Vec.with_capacity<u8>(count)
+        let li: u64 = 0u64
+        while li < count {
+            let base = li * 4u64
+            let lf = tcap_luma(data[base], data[base + 1u64], data[base + 2u64])
+            let v = if is16 {
+                tcap_u16_to_u8_div(tcap_sat_u16(lf))
+            } else {
+                tcap_sat_u8(lf)
+            }
+            luma.push(v)
+            li += 1u64
+        }
+        return ba_imaging.encode_jpeg_luma8(width, height, luma.view_of(), quality)?
+    }
+    let rgb = Vec.with_capacity<u8>(ba_imaging.checked_mul_u64(count, 3u64)?)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        let r = data[base]
+        let g = data[base + 1u64]
+        let b = data[base + 2u64]
+        if is16 {
+            rgb.push(tcap_u16_to_u8_div(tcap_norm_u16(r)))
+            rgb.push(tcap_u16_to_u8_div(tcap_norm_u16(g)))
+            rgb.push(tcap_u16_to_u8_div(tcap_norm_u16(b)))
+        } else {
+            rgb.push(tcap_norm_u8(r))
+            rgb.push(tcap_norm_u8(g))
+            rgb.push(tcap_norm_u8(b))
+        }
+        i += 1u64
+    }
+    let img = ba_imaging.RgbImage { width: width, height: height, data: rgb }
+    ba_imaging.encode_jpeg_rgb8(img, quality)?
+}
+
+priv fn tcap_encode_webp(
+    width: u32,
+    height: u32,
+    kind: ba_imaging.DecodedKind,
+    data: [f32]
+) -> Vec<u8> fails { ba_imaging.Error } {
+    let count = ba_imaging.checked_mul_u64(width.to_u64(), height.to_u64())?
+    let want = ba_imaging.checked_mul_u64(count, 4u64)?
+    if data.len() != want {
+        fail ba_imaging.err("RGBA32F buffer length ${data.len()} does not match ${width}x${height}x4 (${want})")
+    }
+    let is16 = tcap_kind_is16(kind)
+    let has_alpha = tcap_kind_has_alpha(kind)
+    let luma_kind = tcap_kind_is_luma(kind)
+    let rgba = Vec.with_capacity<u8>(want)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        let r = data[base]
+        let g = data[base + 1u64]
+        let b = data[base + 2u64]
+        let a = data[base + 3u64]
+        if luma_kind {
+            let lf = tcap_luma(r, g, b)
+            if has_alpha {
+                let l8 = if is16 {
+                    tcap_cicp_u16_round(tcap_sat_u16(lf))
+                } else {
+                    tcap_cicp_u8_round(tcap_sat_u8(lf))
+                }
+                let a8 = if is16 {
+                    tcap_cicp_u16_round(tcap_sat_u16(a))
+                } else {
+                    tcap_cicp_u8_round(tcap_sat_u8(a))
+                }
+                rgba.push(l8)
+                rgba.push(l8)
+                rgba.push(l8)
+                rgba.push(a8)
+            } else {
+                let l8 = if is16 {
+                    tcap_cicp_u16_round(tcap_sat_u16(lf))
+                } else {
+                    tcap_cicp_u8_round(tcap_sat_u8(lf))
+                }
+                rgba.push(l8)
+                rgba.push(l8)
+                rgba.push(l8)
+                rgba.push(255u8)
+            }
+        } else if has_alpha {
+            if is16 {
+                rgba.push(tcap_u16_to_u8_div(tcap_norm_u16(r)))
+                rgba.push(tcap_u16_to_u8_div(tcap_norm_u16(g)))
+                rgba.push(tcap_u16_to_u8_div(tcap_norm_u16(b)))
+                rgba.push(tcap_u16_to_u8_div(tcap_norm_u16(a)))
+            } else {
+                rgba.push(tcap_norm_u8(r))
+                rgba.push(tcap_norm_u8(g))
+                rgba.push(tcap_norm_u8(b))
+                rgba.push(tcap_norm_u8(a))
+            }
+        } else {
+            if is16 {
+                rgba.push(tcap_u16_to_u8_div(tcap_norm_u16(r)))
+                rgba.push(tcap_u16_to_u8_div(tcap_norm_u16(g)))
+                rgba.push(tcap_u16_to_u8_div(tcap_norm_u16(b)))
+            } else {
+                rgba.push(tcap_norm_u8(r))
+                rgba.push(tcap_norm_u8(g))
+                rgba.push(tcap_norm_u8(b))
+            }
+            rgba.push(255u8)
+        }
+        i += 1u64
+    }
+    let img = ba_imaging.RgbaImage { width: width, height: height, data: rgba }
+    let encoded = ba_imaging.encode_webp_rgba8(img)?
+    if has_alpha && encoded.len() >= 25u64 && encoded[20u64] == 0x2fu8 {
+        encoded[24u64] = encoded[24u64] | 0x10u8
+    }
+    encoded
+}
+
+priv fn tcap_min_one(v: f32) -> f32 {
+    if v < 1.0f32 { v } else { 1.0f32 }
+}
+
+// An encoded PNG, JPEG or WebP texture with its longest side brought down to
+// max_edge, in the same format and channel layout; None when it already fits
+// (the bytes are kept as they are). A JPEG is re-encoded at jpeg_quality; a
+// WebP losslessly (the pure-Blood encoder's only mode).
+pub fn cap_texture(
+    bytes: [u8],
+    max_edge: u32,
+    usage: TextureUse,
+    jpeg_quality: u8
+) -> Option<Vec<u8>> fails { ba_imaging.Error } {
+    let fmt = tcap_guess_format(bytes)
+    if fmt != ba_imaging.ImageFormatKind.Png &&
+        fmt != ba_imaging.ImageFormatKind.Jpeg &&
+        fmt != ba_imaging.ImageFormatKind.Webp
+    {
+        let ext = match fmt {
+            ba_imaging.ImageFormatKind.Tiff => "tiff"
+            ba_imaging.ImageFormatKind.Tga => "unrecognised"
+            ba_imaging.ImageFormatKind.Bmp => "bmp"
+            ba_imaging.ImageFormatKind.Gif => "gif"
+            ba_imaging.ImageFormatKind.Qoi => "qoi"
+            ba_imaging.ImageFormatKind.Ppm => "pbm"
+            ba_imaging.ImageFormatKind.Exr => "exr"
+            _ => "unrecognised"
+        }
+        fail ba_imaging.err("cannot resize a ${ext} image (PNG, JPEG and WebP only)")
+    }
+    let (width, height) = ba_imaging.image_dimensions_from_bytes(bytes)?
+    let .Some((new_w, new_h)) = capped_size(width, height, max_edge) else {
+        return .None
+    }
+    let TcapDecoded { kind: src_kind, rgba: data, .. } = tcap_decode_f32(bytes, fmt)?
+    let count = ba_imaging.checked_mul_u64(width.to_u64(), height.to_u64())?
+    if usage == TextureUse.Colour {
+        let i: u64 = 0u64
+        while i < count {
+            let base = i * 4u64
+            let alpha = data[base + 3u64]
+            data[base] = tcap_srgb_to_linear(data[base]) * alpha
+            data[base + 1u64] = tcap_srgb_to_linear(data[base + 1u64]) * alpha
+            data[base + 2u64] = tcap_srgb_to_linear(data[base + 2u64]) * alpha
+            i += 1u64
+        }
+    }
+    let src = ba_imaging.Rgba32FImage { width: width, height: height, data: data }
+    let resized = ba_imaging.resize_rgba32f(src, new_w, new_h, ba_imaging.ResizeFilter.Lanczos3)?
+    let out_count = ba_imaging.checked_mul_u64(new_w.to_u64(), new_h.to_u64())?
+    let out_want = ba_imaging.checked_mul_u64(out_count, 4u64)?
+    if resized.data.len() != out_want {
+        fail ba_imaging.err("RGBA32F buffer length ${resized.data.len()} does not match ${new_w}x${new_h}x4 (${out_want})")
+    }
+    let res_data = resized.data
+    let j: u64 = 0u64
+    while j < out_count {
+        let base = j * 4u64
+        res_data[base] = tcap_clamp01(res_data[base])
+        res_data[base + 1u64] = tcap_clamp01(res_data[base + 1u64])
+        res_data[base + 2u64] = tcap_clamp01(res_data[base + 2u64])
+        res_data[base + 3u64] = tcap_clamp01(res_data[base + 3u64])
+        if usage == TextureUse.Colour {
+            let alpha = res_data[base + 3u64]
+            let c0 = res_data[base]
+            let c1 = res_data[base + 1u64]
+            let c2 = res_data[base + 2u64]
+            let s0 = if alpha > 0.0f32 { tcap_min_one(c0 / alpha) } else { 0.0f32 }
+            let s1 = if alpha > 0.0f32 { tcap_min_one(c1 / alpha) } else { 0.0f32 }
+            let s2 = if alpha > 0.0f32 { tcap_min_one(c2 / alpha) } else { 0.0f32 }
+            res_data[base] = tcap_linear_to_srgb(s0)
+            res_data[base + 1u64] = tcap_linear_to_srgb(s1)
+            res_data[base + 2u64] = tcap_linear_to_srgb(s2)
+        } else if usage == TextureUse.Normal {
+            let v0 = res_data[base] * 2.0f32 - 1.0f32
+            let v1 = res_data[base + 1u64] * 2.0f32 - 1.0f32
+            let v2 = res_data[base + 2u64] * 2.0f32 - 1.0f32
+            let len = std.f32.sqrt(v0 * v0 + v1 * v1 + v2 * v2)
+            if len > 1e-6f32 {
+                res_data[base] = (v0 / len + 1.0f32) * 0.5f32
+                res_data[base + 1u64] = (v1 / len + 1.0f32) * 0.5f32
+                res_data[base + 2u64] = (v2 / len + 1.0f32) * 0.5f32
+            }
+        }
+        j += 1u64
+    }
+    let encoded = if fmt == ba_imaging.ImageFormatKind.Png {
+        tcap_encode_png(new_w, new_h, src_kind, res_data)?
+    } else if fmt == ba_imaging.ImageFormatKind.Jpeg {
+        tcap_encode_jpeg(new_w, new_h, src_kind, res_data, jpeg_quality)?
+    } else {
+        tcap_encode_webp(new_w, new_h, src_kind, res_data)?
+    }
+    .Some(encoded)
+}

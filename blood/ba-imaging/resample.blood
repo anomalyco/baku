@@ -1,0 +1,356 @@
+namespace ba_imaging
+
+// Uncapped separable resampling matching image 0.25 (Nearest, Triangle, Lanczos3).
+
+@derive(Copy, Eq, Show)
+pub enum ResizeFilter {
+    Nearest
+    Triangle
+    Lanczos3
+}
+
+priv fn rsz_clamp_i64(a: i64, lo: i64, hi: i64) -> i64 {
+    if a < lo {
+        lo
+    } else if a > hi {
+        hi
+    } else {
+        a
+    }
+}
+
+priv fn rsz_clamp_f32(a: f32, lo: f32, hi: f32) -> f32 {
+    if a < lo {
+        lo
+    } else if a > hi {
+        hi
+    } else {
+        a
+    }
+}
+
+priv fn rsz_sinc(t: f32) -> f32 {
+    let a = t * std.f32.PI
+    if t == 0.0f32 {
+        1.0f32
+    } else {
+        std.f32.sin(a) / a
+    }
+}
+
+priv fn rsz_lanczos(x: f32, t: f32) -> f32 {
+    if std.f32.abs(x) < t {
+        rsz_sinc(x) * rsz_sinc(x / t)
+    } else {
+        0.0f32
+    }
+}
+
+priv fn rsz_lanczos3_kernel(x: f32) -> f32 {
+    rsz_lanczos(x, 3.0f32)
+}
+
+priv fn rsz_triangle_kernel(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    if a < 1.0f32 {
+        1.0f32 - a
+    } else {
+        0.0f32
+    }
+}
+
+priv fn rsz_support(filter: ResizeFilter) -> f32 {
+    match filter {
+        .Nearest => 0.0f32
+        .Triangle => 1.0f32
+        .Lanczos3 => 3.0f32
+    }
+}
+
+priv fn rsz_kernel(filter: ResizeFilter, x: f32) -> f32 {
+    match filter {
+        .Nearest => 1.0f32
+        .Triangle => rsz_triangle_kernel(x)
+        .Lanczos3 => rsz_lanczos3_kernel(x)
+    }
+}
+
+// Compute the clamped source interval [left, left + ws.len()) and normalized
+// filter weights for one output coordinate on an axis of src_len pixels.
+priv fn rsz_weights(
+    filter: ResizeFilter,
+    src_len: u32,
+    ratio: f32,
+    sratio: f32,
+    src_support: f32,
+    out_idx: u32
+) -> (u32, Vec<f32>) {
+    let input_f = (out_idx.to_f32() + 0.5f32) * ratio
+    let left_raw = std.f32.floor(input_f - src_support).to_i64()
+    let left_i = rsz_clamp_i64(left_raw, 0i64, src_len.to_i64() - 1i64)
+    let right_raw = std.f32.ceil(input_f + src_support).to_i64()
+    let right_i = rsz_clamp_i64(right_raw, left_i + 1i64, src_len.to_i64())
+    let center = input_f - 0.5f32
+
+    let ws = Vec.with_capacity<f32>((right_i - left_i).to_u64())
+    let sum = 0.0f32
+    let i = left_i
+    while i < right_i {
+        let w = rsz_kernel(filter, (i.to_f32() - center) / sratio)
+        ws.push(w)
+        sum += w
+        i += 1i64
+    }
+
+    let j: u64 = 0u64
+    while j < ws.len() {
+        ws[j] = ws[j] / sum
+        j += 1u64
+    }
+    (left_i.to_u32(), ws)
+}
+
+priv fn rsz_vertical_u8(
+    src: [u8],
+    width: u32,
+    height: u32,
+    channels: u32,
+    dst_height: u32,
+    filter: ResizeFilter
+) -> Vec<f32> fails { Error } {
+    let n = checked_mul3_u64(width.to_u64(), dst_height.to_u64(), channels.to_u64())?
+    let out = Vec.filled<f32>(n, 0.0f32)
+    let ratio = height.to_f32() / dst_height.to_f32()
+    let sratio = if ratio < 1.0f32 { 1.0f32 } else { ratio }
+    let src_support = rsz_support(filter) * sratio
+    let width64 = width.to_u64()
+    let ch64 = channels.to_u64()
+
+    let outy: u32 = 0u32
+    while outy < dst_height {
+        let (left, ws) = rsz_weights(filter, height, ratio, sratio, src_support, outy)
+        let left64 = left.to_u64()
+        let out_row = outy.to_u64() * width64 * ch64
+
+        let x: u32 = 0u32
+        while x < width {
+            let x64 = x.to_u64()
+            let c: u32 = 0u32
+            while c < channels {
+                let c64 = c.to_u64()
+                let t = 0.0f32
+                let j: u64 = 0u64
+                while j < ws.len() {
+                    let sy = left64 + j
+                    let idx = (sy * width64 + x64) * ch64 + c64
+                    t += src[idx].to_f32() * ws[j]
+                    j += 1u64
+                }
+                out[out_row + x64 * ch64 + c64] = t
+                c += 1u32
+            }
+            x += 1u32
+        }
+        outy += 1u32
+    }
+    out
+}
+
+priv fn rsz_vertical_f32(
+    src: [f32],
+    width: u32,
+    height: u32,
+    dst_height: u32,
+    filter: ResizeFilter
+) -> Vec<f32> fails { Error } {
+    let n = checked_mul3_u64(width.to_u64(), dst_height.to_u64(), 4u64)?
+    let out = Vec.filled<f32>(n, 0.0f32)
+    let ratio = height.to_f32() / dst_height.to_f32()
+    let sratio = if ratio < 1.0f32 { 1.0f32 } else { ratio }
+    let src_support = rsz_support(filter) * sratio
+    let width64 = width.to_u64()
+
+    let outy: u32 = 0u32
+    while outy < dst_height {
+        let (left, ws) = rsz_weights(filter, height, ratio, sratio, src_support, outy)
+        let left64 = left.to_u64()
+        let out_row = outy.to_u64() * width64 * 4u64
+
+        let x: u32 = 0u32
+        while x < width {
+            let x64 = x.to_u64()
+            let c: u32 = 0u32
+            while c < 4u32 {
+                let c64 = c.to_u64()
+                let t = 0.0f32
+                let j: u64 = 0u64
+                while j < ws.len() {
+                    let sy = left64 + j
+                    let idx = (sy * width64 + x64) * 4u64 + c64
+                    t += src[idx] * ws[j]
+                    j += 1u64
+                }
+                out[out_row + x64 * 4u64 + c64] = t
+                c += 1u32
+            }
+            x += 1u32
+        }
+        outy += 1u32
+    }
+    out
+}
+
+priv fn rsz_horizontal_u8(
+    tmp: [f32],
+    src_width: u32,
+    height: u32,
+    dst_width: u32,
+    channels: u32,
+    filter: ResizeFilter
+) -> Vec<u8> fails { Error } {
+    let n = checked_mul3_u64(height.to_u64(), dst_width.to_u64(), channels.to_u64())?
+    let out = Vec.filled<u8>(n, 0u8)
+    let ratio = src_width.to_f32() / dst_width.to_f32()
+    let sratio = if ratio < 1.0f32 { 1.0f32 } else { ratio }
+    let src_support = rsz_support(filter) * sratio
+    let sw64 = src_width.to_u64()
+    let dw64 = dst_width.to_u64()
+    let ch64 = channels.to_u64()
+
+    let outx: u32 = 0u32
+    while outx < dst_width {
+        let (left, ws) = rsz_weights(filter, src_width, ratio, sratio, src_support, outx)
+        let left64 = left.to_u64()
+        let outx64 = outx.to_u64()
+
+        let y: u32 = 0u32
+        while y < height {
+            let y64 = y.to_u64()
+            let c: u32 = 0u32
+            while c < channels {
+                let c64 = c.to_u64()
+                let t = 0.0f32
+                let j: u64 = 0u64
+                while j < ws.len() {
+                    let sx = left64 + j
+                    let idx = (y64 * sw64 + sx) * ch64 + c64
+                    t += tmp[idx] * ws[j]
+                    j += 1u64
+                }
+                let v = rsz_clamp_f32(t, 0.0f32, 255.0f32)
+                let oidx = (y64 * dw64 + outx64) * ch64 + c64
+                out[oidx] = std.f32.round(v).to_u8()
+                c += 1u32
+            }
+            y += 1u32
+        }
+        outx += 1u32
+    }
+    out
+}
+
+priv fn rsz_horizontal_f32(
+    tmp: [f32],
+    src_width: u32,
+    height: u32,
+    dst_width: u32,
+    filter: ResizeFilter
+) -> Vec<f32> fails { Error } {
+    let n = checked_mul3_u64(height.to_u64(), dst_width.to_u64(), 4u64)?
+    let out = Vec.filled<f32>(n, 0.0f32)
+    let ratio = src_width.to_f32() / dst_width.to_f32()
+    let sratio = if ratio < 1.0f32 { 1.0f32 } else { ratio }
+    let src_support = rsz_support(filter) * sratio
+    let sw64 = src_width.to_u64()
+    let dw64 = dst_width.to_u64()
+
+    let outx: u32 = 0u32
+    while outx < dst_width {
+        let (left, ws) = rsz_weights(filter, src_width, ratio, sratio, src_support, outx)
+        let left64 = left.to_u64()
+        let outx64 = outx.to_u64()
+
+        let y: u32 = 0u32
+        while y < height {
+            let y64 = y.to_u64()
+            let c: u32 = 0u32
+            while c < 4u32 {
+                let c64 = c.to_u64()
+                let t = 0.0f32
+                let j: u64 = 0u64
+                while j < ws.len() {
+                    let sx = left64 + j
+                    let idx = (y64 * sw64 + sx) * 4u64 + c64
+                    t += tmp[idx] * ws[j]
+                    j += 1u64
+                }
+                let oidx = (y64 * dw64 + outx64) * 4u64 + c64
+                out[oidx] = rsz_clamp_f32(t, 0.0f32, 1.0f32)
+                c += 1u32
+            }
+            y += 1u32
+        }
+        outx += 1u32
+    }
+    out
+}
+
+pub fn resize_rgb8(
+    img: RgbImage,
+    nwidth: u32,
+    nheight: u32,
+    filter: ResizeFilter
+) -> RgbImage fails { Error } {
+    if img.width == 0u32 || img.height == 0u32 {
+        return RgbImage.new(nwidth, nheight)?
+    }
+    if nwidth == img.width && nheight == img.height {
+        return RgbImage { width: img.width, height: img.height, data: img.data.clone() }
+    }
+    if nwidth == 0u32 || nheight == 0u32 {
+        return RgbImage.new(nwidth, nheight)?
+    }
+    let tmp = rsz_vertical_u8(img.data.view_of(), img.width, img.height, 3u32, nheight, filter)?
+    let data = rsz_horizontal_u8(tmp.view_of(), img.width, nheight, nwidth, 3u32, filter)?
+    RgbImage { width: nwidth, height: nheight, data }
+}
+
+pub fn resize_rgba8(
+    img: RgbaImage,
+    nwidth: u32,
+    nheight: u32,
+    filter: ResizeFilter
+) -> RgbaImage fails { Error } {
+    if img.width == 0u32 || img.height == 0u32 {
+        return RgbaImage.new(nwidth, nheight)?
+    }
+    if nwidth == img.width && nheight == img.height {
+        return RgbaImage { width: img.width, height: img.height, data: img.data.clone() }
+    }
+    if nwidth == 0u32 || nheight == 0u32 {
+        return RgbaImage.new(nwidth, nheight)?
+    }
+    let tmp = rsz_vertical_u8(img.data.view_of(), img.width, img.height, 4u32, nheight, filter)?
+    let data = rsz_horizontal_u8(tmp.view_of(), img.width, nheight, nwidth, 4u32, filter)?
+    RgbaImage { width: nwidth, height: nheight, data }
+}
+
+pub fn resize_rgba32f(
+    img: Rgba32FImage,
+    nwidth: u32,
+    nheight: u32,
+    filter: ResizeFilter
+) -> Rgba32FImage fails { Error } {
+    if img.width == 0u32 || img.height == 0u32 {
+        return Rgba32FImage.new(nwidth, nheight)?
+    }
+    if nwidth == img.width && nheight == img.height {
+        return Rgba32FImage { width: img.width, height: img.height, data: img.data.clone() }
+    }
+    if nwidth == 0u32 || nheight == 0u32 {
+        return Rgba32FImage.new(nwidth, nheight)?
+    }
+    let tmp = rsz_vertical_f32(img.data.view_of(), img.width, img.height, nheight, filter)?
+    let data = rsz_horizontal_f32(tmp.view_of(), img.width, nheight, nwidth, filter)?
+    Rgba32FImage { width: nwidth, height: nheight, data }
+}

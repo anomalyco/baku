@@ -21,6 +21,94 @@ Lock {
       allow_ffi: true
     }
     LockedDep {
+      name: "flac"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4c9b314e8453f770387106faad054e51d73149df0b3366d39b00ba5af657de97"
+      path: "pkg/flac"
+    }
+    LockedDep {
+      name: "graphics.dispatch"
+      url: "https://github.com/anomalyco/blood-graphics.git"
+      version: "0.1.0"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
+      hash: "blake3:348fbbb6bef353d17dc5ee0d8bcf13276deb50d5d1f63be2100a4d444bbb51d3"
+      path: "pkg/dispatch"
+    }
+    LockedDep {
+      name: "graphics.dispatch.cpu"
+      url: "https://github.com/anomalyco/blood-graphics.git"
+      version: "0.1.0"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
+      hash: "blake3:502cd4a57371d2bf91abcde2ed6846b091895d788fa4853cabcb6c884a99764a"
+      path: "pkg/dispatch/cpu"
+      deps: ["graphics.dispatch", "graphics.dispatch.manifest", "graphics.shaders"]
+    }
+    LockedDep {
+      name: "graphics.dispatch.gpu"
+      url: "https://github.com/anomalyco/blood-graphics.git"
+      version: "0.1.0"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
+      hash: "blake3:5e69b2671a8a9d1e15d894dc56f70aa880da8eca069a0ab712993449a668f1bc"
+      path: "pkg/dispatch/gpu"
+      deps: ["graphics.dispatch", "graphics.dispatch.manifest", "graphics.gpu", "graphics.shader_reflect", "graphics.shaders"]
+    }
+    LockedDep {
+      name: "graphics.dispatch.manifest"
+      url: "https://github.com/anomalyco/blood-graphics.git"
+      version: "0.1.0"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
+      hash: "blake3:2c9f04dc20190c36bce14b531ef95a248c7602630d262cbd8d96342ee9d9b659"
+      path: "pkg/dispatch/manifest"
+      deps: ["graphics.dispatch", "graphics.shaders"]
+    }
+    LockedDep {
+      name: "graphics.gpu"
+      url: "https://github.com/anomalyco/blood-graphics.git"
+      version: "0.1.0"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
+      hash: "blake3:f44870c38eb586fe1a6196fc1cc16935178e76131db5ef0545df8d972c86b186"
+      path: "pkg/gpu"
+    }
+    LockedDep {
+      name: "graphics.gpu_runtime"
+      url: "https://github.com/anomalyco/blood-graphics.git"
+      version: "0.1.0"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
+      hash: "blake3:0d7bf80b519bd244f8f4e2257615e8a74e34fe9af91065244a1d95a8f50031ec"
+      path: "pkg/gpu_runtime"
+      deps: ["graphics.gpu", "graphics.shader_reflect"]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "graphics.shader_reflect"
+      url: "https://github.com/anomalyco/blood-graphics.git"
+      version: "0.1.0"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
+      hash: "blake3:56ac581842b9b1d6a4ed33e735299c397f5e667e7459619834455b2d99f39067"
+      path: "pkg/shader_reflect"
+      deps: ["graphics.gpu"]
+    }
+    LockedDep {
+      name: "graphics.shaders"
+      url: "https://github.com/anomalyco/blood-graphics.git"
+      version: "0.1.0"
+      commit: "5b1a9c6b02011926914b3894344467b65dd672b5"
+      hash: "blake3:b34e965fe61262c30afa6a3f445768bdaea3f6f0a48164569488a5433f74f93b"
+      path: "pkg/shaders"
+    }
+    LockedDep {
+      name: "image"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:8aaa27cadfc5679d94e1f2318e46d7585da73fc8a3e0a0219c65487ca7d1b53b"
+      path: "pkg/image"
+    }
+    LockedDep {
       name: "p2p_conn"
       url: "https://github.com/anomalyco/blood-p2p.git"
       version: "0.1.0"
@@ -142,6 +230,15 @@ Lock {
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
+    }
+    LockedDep {
+      name: "uint"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:7e427a655118085198682a0b67a27ba5e3d167bf8d13ba95a38f94f113ab126e"
+      path: "pkg/uint"
     }
     LockedDep {
       name: "xz"

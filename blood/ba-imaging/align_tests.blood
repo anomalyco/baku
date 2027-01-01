@@ -1,0 +1,1346 @@
+namespace ba_imaging.align
+
+// Port of crates/ba-imaging/tests/align.rs plus a Rust-oracle differential test.
+// Image alignment tests run on synthetic blobs sampled exactly, so only the transform separates
+// the render from the reference.
+
+@derive(Copy)
+priv struct at_Blob {
+    x: f64
+    y: f64
+    r: f64
+    col: [f64; 3]
+}
+
+@overflow(wrap)
+priv fn at_advance_state(mut state: u64) -> f64 {
+    state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    let s = state >> 33u64
+    s.to_f64() / (1u64 << 31u64).to_f64()
+}
+
+priv fn at_blobs(w: f64, h: f64) -> Vec<at_Blob> {
+    let state = 0x9e3779b9u64
+    let out = Vec.with_capacity<at_Blob>(260u64)
+    let i: u64 = 0u64
+    while i < 260u64 {
+        let x = at_advance_state(mut state) * w * 1.4 - w * 0.2
+        let y = at_advance_state(mut state) * h * 1.4 - h * 0.2
+        let r = 3.0 + at_advance_state(mut state) * 14.0
+        let c0 = at_advance_state(mut state)
+        let c1 = at_advance_state(mut state)
+        let c2 = at_advance_state(mut state)
+        out.push(at_Blob { x: x, y: y, r: r, col: [c0, c1, c2] })
+        i += 1u64
+    }
+    out
+}
+
+priv fn at_to_u8(v: f64) -> u8 {
+    let q = std.f64.round(v * 255.0)
+    std.f64.clamp(q, 0.0, 255.0).to_u8()
+}
+
+priv fn at_shade(blobs: [at_Blob], px: f64, py: f64) -> [u8; 3] {
+    let c: [f64; 3] = [0.08, 0.08, 0.1]
+    let i: u64 = 0u64
+    while i < blobs.len() {
+        let b = blobs[i]
+        let dx = px - b.x
+        let dy = py - b.y
+        let d2 = (dx * dx + dy * dy) / (b.r * b.r)
+        if d2 < 9.0 {
+            let a = std.f64.exp(-d2)
+            let k: u64 = 0u64
+            while k < 3u64 {
+                c[k] = c[k] * (1.0 - a) + b.col[k] * a
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+    [at_to_u8(c[0]), at_to_u8(c[1]), at_to_u8(c[2])]
+}
+
+priv fn at_sample_identity(w: u32, h: u32, blobs: [at_Blob]) -> ba_imaging.RgbImage {
+    let data = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let p = at_shade(blobs, x.to_f64() + 0.5, y.to_f64() + 0.5)
+            data.push(p[0])
+            data.push(p[1])
+            data.push(p[2])
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbImage { width: w, height: h, data: data }
+}
+
+priv fn at_sample_reference(
+    w: u32,
+    h: u32,
+    blobs: [at_Blob],
+    shift_x: f64,
+    shift_y: f64,
+    scale: f64,
+    rotation_deg: f64
+) -> ba_imaging.RgbImage {
+    let cx = w.to_f64() / 2.0
+    let cy = h.to_f64() / 2.0
+    let rad = rotation_deg * (std.f64.PI / 180.0)
+    let sc = std.f64.sin_cos(rad)
+    let s = sc.0
+    let c = sc.1
+    let data = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let qx = x.to_f64() + 0.5
+            let qy = y.to_f64() + 0.5
+            let dx = qx - cx - shift_x
+            let dy = qy - cy - shift_y
+            let px = (c * dx + s * dy) / scale + cx
+            let py = (-s * dx + c * dy) / scale + cy
+            let p = at_shade(blobs, px, py)
+            data.push(p[0])
+            data.push(p[1])
+            data.push(p[2])
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbImage { width: w, height: h, data: data }
+}
+
+priv fn at_pair(
+    w: u32,
+    h: u32,
+    shift_x: f64,
+    shift_y: f64,
+    scale: f64,
+    rotation_deg: f64
+) -> (ba_imaging.RgbImage, ba_imaging.RgbImage) {
+    let blobs = at_blobs(w.to_f64(), h.to_f64())
+    let render = at_sample_identity(w, h, blobs.view_of())
+    let reference = at_sample_reference(
+        w,
+        h,
+        blobs.view_of(),
+        shift_x,
+        shift_y,
+        scale,
+        rotation_deg
+    )
+    (render, reference)
+}
+
+priv fn at_texture_128() -> ba_imaging.RgbImage {
+    let data = Vec.with_capacity<u8>(128u64 * 128u64 * 3u64)
+    let y: u32 = 0u32
+    while y < 128u32 {
+        let x: u32 = 0u32
+        while x < 128u32 {
+            let xu = x.to_u64()
+            let yu = y.to_u64()
+            let n = (xu / 8u64 * 13u64 + yu / 8u64 * 23u64 + xu * yu / 64u64) % 63u64
+            let v = (64u64 + 2u64 * n).to_u8()
+            data.push(v)
+            data.push(v)
+            data.push(v)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbImage { width: 128u32, height: 128u32, data: data }
+}
+
+priv fn at_texture_256() -> ba_imaging.RgbImage {
+    let data = Vec.with_capacity<u8>(256u64 * 256u64 * 3u64)
+    let y: u32 = 0u32
+    while y < 256u32 {
+        let x: u32 = 0u32
+        while x < 256u32 {
+            let xu = x.to_u64()
+            let yu = y.to_u64()
+            let n = (xu / 6u64 * 13u64 + yu / 6u64 * 23u64 + xu * yu / 64u64) % 63u64
+            let v = (64u64 + 2u64 * n).to_u8()
+            data.push(v)
+            data.push(v)
+            data.push(v)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbImage { width: 256u32, height: 256u32, data: data }
+}
+
+priv fn at_apply_photo(
+    render: ba_imaging.RgbImage,
+    gain: f64,
+    contrast: f64,
+    cast: [i16; 3]
+) -> ba_imaging.RgbImage {
+    let data = Vec.with_capacity<u8>(render.width.to_u64() * render.height.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < render.height {
+        let x: u32 = 0u32
+        while x < render.width {
+            let p = render.get_pixel(x, y)
+            let l = p[0].to_f64()
+            let v = (126.0 + contrast * (l - 126.0)) * gain
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let u = std.f64.round(v + cast[k].to_f64()).to_u8()
+                data.push(u)
+                k += 1u64
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbImage { width: render.width, height: render.height, data: data }
+}
+
+priv fn at_opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn at_opt_cast_eq(a: Option<[i16; 3]>, b: Option<[i16; 3]>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn at_opt_hotspot_eq(a: Option<Hotspot>, b: Option<Hotspot>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.crop_px == y.crop_px && x.mae8 == y.mae8 && x.to_ref_rgb8 == y.to_ref_rgb8,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn at_comparison_equal(a: Comparison, b: Comparison) -> bool {
+    if a.transform.shift[0] != b.transform.shift[0] ||
+        a.transform.shift[1] != b.transform.shift[1] ||
+        a.transform.scale != b.transform.scale ||
+        a.transform.rotation_deg != b.transform.rotation_deg {
+        return false
+    }
+    if !at_opt_f64_eq(a.edge_distance, b.edge_distance) {
+        return false
+    }
+    if a.luma_mean[0] != b.luma_mean[0] || a.luma_mean[1] != b.luma_mean[1] {
+        return false
+    }
+    let ai: u64 = 0u64
+    while ai < 2u64 {
+        let k: u64 = 0u64
+        while k < 3u64 {
+            if a.rgb_mean[ai][k] != b.rgb_mean[ai][k] {
+                return false
+            }
+            k += 1u64
+        }
+        ai += 1u64
+    }
+    if a.regions.len() != b.regions.len() {
+        return false
+    }
+    let ri: u64 = 0u64
+    while ri < a.regions.len() {
+        let x = a.regions[ri]
+        let y = b.regions[ri]
+        if x.cell[0] != y.cell[0] || x.cell[1] != y.cell[1] ||
+            x.shift[0] != y.shift[0] || x.shift[1] != y.shift[1] ||
+            x.luma_diff != y.luma_diff ||
+            !at_opt_f64_eq(x.edge_distance, y.edge_distance) {
+            return false
+        }
+        ri += 1u64
+    }
+    if a.guide.geometry != b.guide.geometry ||
+        a.guide.inliers != b.guide.inliers ||
+        !at_opt_f64_eq(a.guide.edge_overlap, b.guide.edge_overlap) ||
+        a.guide.mae8 != b.guide.mae8 ||
+        a.guide.residual != b.guide.residual ||
+        !at_opt_hotspot_eq(a.guide.hotspot, b.guide.hotspot) ||
+        !at_opt_f64_eq(a.guide.ev_approx, b.guide.ev_approx) ||
+        !at_opt_cast_eq(a.guide.cast_rgb8, b.guide.cast_rgb8) ||
+        !at_opt_f64_eq(a.guide.contrast_x, b.guide.contrast_x) {
+        return false
+    }
+    true
+}
+
+priv fn at_save_png(path: str, img: ba_imaging.RgbImage) -> () needs { std.sys.Fs } fails { ba_imaging.Error } {
+    let bytes = ba_imaging.encode_png_rgb8(img)?
+    std.sys.Fs.write(path, bytes) catch {
+        e => fail ba_imaging.io_err(e)
+    }
+}
+
+// ---- Oracle differential helpers ----
+
+priv fn at_sha(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn at_f64_sha(values: [f64]) -> str {
+    let bytes = Vec.with_capacity<u8>(values.len() * 8u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        ba_imaging.push_u64_le(mut bytes, std.f64.to_bits(values[i]))
+        i += 1u64
+    }
+    at_sha(bytes.view_of())
+}
+
+priv fn at_jobj(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) {
+        return found.to_owned()
+    }
+    std.json.Value.Null
+}
+
+priv fn at_jidx(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(found) {
+        return found.to_owned()
+    }
+    std.json.Value.Null
+}
+
+priv fn at_jf64(v: std.json.Value, key: str) -> f64 {
+    let x = at_jobj(v, key)
+    match x.as_f64() {
+        .Some(f) => f,
+        .None => std.f64.NAN,
+    }
+}
+
+priv fn at_ju64(v: std.json.Value, key: str) -> u64 {
+    let x = at_jobj(v, key)
+    match x.as_u64() {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+}
+
+priv fn at_jstr(v: std.json.Value, key: str) -> str {
+    let x = at_jobj(v, key)
+    match x.as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn at_jarr_f64(v: std.json.Value, i: u64) -> f64 {
+    let x = at_jidx(v, i)
+    match x.as_f64() {
+        .Some(f) => f,
+        .None => std.f64.NAN,
+    }
+}
+
+priv fn at_jarr_u64(v: std.json.Value, i: u64) -> u64 {
+    let x = at_jidx(v, i)
+    match x.as_u64() {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+}
+
+priv fn at_jarr_i64(v: std.json.Value, i: u64) -> i64 {
+    let x = at_jidx(v, i)
+    match x.as_i64() {
+        .Some(n) => n,
+        .None => 0i64,
+    }
+}
+
+priv fn at_join(cur: Option<str>, next: Option<str>) -> Option<str> {
+    if cur.is_some() { cur.clone() } else { next.clone() }
+}
+
+priv fn at_check_f64(got: f64, want: f64, tol: f64, label: str) -> Option<str> {
+    let d = std.f64.abs(got - want)
+    if d <= tol {
+        .None
+    } else {
+        .Some("${label}: got ${got}, want ${want}, diff ${d} > ${tol}")
+    }
+}
+
+priv fn at_check_u64(got: u64, want: u64, label: str) -> Option<str> {
+    if got == want {
+        .None
+    } else {
+        .Some("${label}: got ${got}, want ${want}")
+    }
+}
+
+priv fn at_check_str(got: str, want: str, label: str) -> Option<str> {
+    if got == want {
+        .None
+    } else {
+        .Some("${label}: got ${got}, want ${want}")
+    }
+}
+
+priv fn at_check_bytes(got: [u8], want: [u8], label: str) -> Option<str> {
+    if got.len() != want.len() {
+        return .Some("${label}: length ${got.len()} != ${want.len()}")
+    }
+    let max_diff: u32 = 0u32
+    let max_at: u64 = 0u64
+    let max_a: u8 = 0u8
+    let max_b: u8 = 0u8
+    let i: u64 = 0u64
+    while i < got.len() {
+        let a = got[i]
+        let b = want[i]
+        let d: u32 = if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
+        if d > max_diff {
+            max_diff = d
+            max_at = i
+            max_a = a
+            max_b = b
+        }
+        i += 1u64
+    }
+    if max_diff == 0u32 {
+        .None
+    } else {
+        .Some("${label}: max byte diff ${max_diff} at ${max_at} (got ${max_a}, want ${max_b})")
+    }
+}
+
+priv fn at_check_opt_f64(got: Option<f64>, jv: std.json.Value, tol: f64, label: str) -> Option<str> {
+    if jv.is_null() {
+        if got.is_none() {
+            return .None
+        }
+        return .Some("${label}: expected null, got Some")
+    }
+    match jv.as_f64() {
+        .Some(want) => match got {
+            .Some(g) => at_check_f64(g, want, tol, label),
+            .None => .Some("${label}: expected ${want}, got None"),
+        },
+        .None => .Some("${label}: manifest value is not a number"),
+    }
+}
+
+priv fn at_cmp_opt_cast(got: Option<[i16; 3]>, jv: std.json.Value, label: str) -> Option<str> {
+    if jv.is_null() {
+        if got.is_none() {
+            return .None
+        }
+        return .Some("${label}: expected null, got Some")
+    }
+    if !jv.is_array() || jv.len() != 3u64 {
+        return .Some("${label}: manifest cast must be a 3-element array")
+    }
+    let .Some(g) = got else { return .Some("${label}: expected array, got None") }
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let want = at_jarr_i64(jv, k)
+        let gv = g[k].to_i64()
+        if gv != want {
+            return .Some("${label}[${k}]: got ${gv}, want ${want}")
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn at_geometry_debug(g: Geometry) -> str {
+    match g {
+        .Flat => "Flat",
+        .Ambiguous => "Ambiguous",
+        .Aligned => "Aligned",
+        .Offset => "Offset",
+    }
+}
+
+priv fn at_residual_debug(r: Residual) -> str {
+    match r {
+        .Same => "Same",
+        .Small => "Small",
+        .Fine => "Fine",
+        .Mixed => "Mixed",
+        .Coherent => "Coherent",
+        .Ambiguous => "Ambiguous",
+    }
+}
+
+priv fn at_base_pattern(w: u32, h: u32) -> ba_imaging.RgbImage {
+    let data = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let fx = x.to_f32() / w.to_f32()
+            let fy = y.to_f32() / h.to_f32()
+            let dx = x.to_f32() - w.to_f32() * 0.35
+            let dy = y.to_f32() - h.to_f32() * 0.4
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            let circle: u8 = if dist < w.to_f32() * 0.12 { 1u8 } else { 0u8 }
+            let in_bar = x > w * 55u32 / 100u32 && x < w * 70u32 / 100u32 &&
+                y > h / 5u32 && y < h * 4u32 / 5u32
+            let bar: u8 = if in_bar { 1u8 } else { 0u8 }
+            let r = (fx * 180.0).to_u8() + circle * 70u8
+            let g0 = (fy * 180.0).to_u8() + bar * 70u8
+            let g = g0.saturating_add(circle * 20u8)
+            let b = ((((x / 8u32 + y / 8u32) % 2u32) * 80u32 + 40u32)).to_u8()
+            data.push(r)
+            data.push(g)
+            data.push(b)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbImage { width: w, height: h, data: data }
+}
+
+
+priv fn at_check_png_rgb(
+    png_bytes: [u8],
+    width: u32,
+    height: u32,
+    expected: [u8],
+    label: str
+) -> Option<str> fails { ba_imaging.Error } {
+    let d = ba_imaging.decode_rgba8(png_bytes)?
+    if d.0 != width || d.1 != height {
+        return .Some("${label}: dimensions ${d.0}x${d.1} != ${width}x${height}")
+    }
+    let count = width.to_u64() * height.to_u64()
+    let rgb = Vec.with_capacity<u8>(count * 3u64)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        rgb.push(d.2[base])
+        rgb.push(d.2[base + 1u64])
+        rgb.push(d.2[base + 2u64])
+        i += 1u64
+    }
+    at_check_bytes(rgb.view_of(), expected, label)
+}
+
+// --------------------------------------------------------------------------- //
+// Unit tests from crates/ba-imaging/tests/align.rs
+// --------------------------------------------------------------------------- //
+
+test "known_transforms_are_recovered" {
+    let aspects: [[u32; 2]; 2] = [[320u32, 240u32], [384u32, 216u32]]
+    let shifts: [[f64; 2]; 6] = [
+        [7.0, -4.0],
+        [2.3, 1.6],
+        [20.0, 12.0],
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [5.0, 3.0],
+    ]
+    let scales: [f64; 6] = [1.0, 1.0, 1.0, 1.05, 1.0, 0.95]
+    let rotations: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 3.0, -2.0]
+    let ai: u64 = 0u64
+    while ai < 2u64 {
+        let w = aspects[ai][0]
+        let h = aspects[ai][1]
+        let ci: u64 = 0u64
+        while ci < 6u64 {
+            let shift = shifts[ci]
+            let scale = scales[ci]
+            let rotation = rotations[ci]
+            let pair = at_pair(w, h, shift[0], shift[1], scale, rotation)
+            let comparison = compare(pair.0, pair.1, 4u32)
+            let t = comparison.transform
+            let guide = comparison.guide
+            assert guide.geometry == Geometry.Offset
+            assert guide.residual != Residual.Fine
+            let .Some(overlap) = guide.edge_overlap else { assert false; return }
+            assert overlap < 1.0
+            assert std.f64.abs(t.shift[0] - shift[0]) <= 0.1
+            assert std.f64.abs(t.shift[1] - shift[1]) <= 0.1
+            assert std.f64.abs(t.scale - scale) <= 0.001
+            assert std.f64.abs(t.rotation_deg - rotation) <= 0.05
+            ci += 1u64
+        }
+        ai += 1u64
+    }
+}
+
+test "block_matches_report_each_cells_shift" {
+    let pair = at_pair(320u32, 240u32, 6.4, -3.3, 1.0, 0.0)
+    let lr = Luma.from_rgb8(pair.0)
+    let lf = Luma.from_rgb8(pair.1)
+    let matches = block_match(lr, lf, 4u32, 4u32)
+    assert matches.len() == 16u64
+    let i: u64 = 0u64
+    while i < matches.len() {
+        let m = matches[i]
+        assert m.cell[0] == i.to_u32() % 4u32
+        assert m.cell[1] == i.to_u32() / 4u32
+        assert std.f64.abs(m.shift[0] - 6.4) <= 0.25 && std.f64.abs(m.shift[1] + 3.3) <= 0.25
+        assert m.response > 0.9
+        assert m.center[0] > 0.0 && m.center[0] < 320.0 && m.center[1] < 240.0
+        i += 1u64
+    }
+    let pair2 = at_pair(320u32, 240u32, 0.0, 0.0, 1.1, 0.0)
+    let lr2 = Luma.from_rgb8(pair2.0)
+    let lf2 = Luma.from_rgb8(pair2.1)
+    let m2 = block_match(lr2, lf2, 4u32, 4u32)
+    assert m2[0u64].shift[0] < -5.0 && m2[3u64].shift[0] > 5.0
+}
+
+test "identical_images_have_no_shift_and_no_distance" {
+    let pair = at_pair(320u32, 240u32, 0.0, 0.0, 1.0, 0.0)
+    let render = pair.0
+    let c = compare(render, render, 4u32)
+    assert c.guide.geometry == Geometry.Aligned
+    assert c.guide.residual == Residual.Same
+    let .Some(overlap) = c.guide.edge_overlap else { assert false; return }
+    assert overlap == 1.0
+    assert c.guide.mae8 == 0.0
+    assert c.guide.hotspot.is_none()
+    let t = c.transform
+    assert std.f64.abs(t.shift[0]) < 1e-9 && std.f64.abs(t.shift[1]) < 1e-9
+    assert std.f64.abs(t.scale - 1.0) < 1e-12 && std.f64.abs(t.rotation_deg) < 1e-9
+    let .Some(ed) = c.edge_distance else { assert false; return }
+    assert ed == 0.0
+    assert c.luma_mean[0] == c.luma_mean[1]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        assert c.rgb_mean[0][k] == c.rgb_mean[1][k]
+        k += 1u64
+    }
+    assert c.regions.len() == 16u64
+    let ri: u64 = 0u64
+    while ri < c.regions.len() {
+        let r = c.regions[ri]
+        assert std.f64.abs(r.shift[0]) < 1e-9 && std.f64.abs(r.shift[1]) < 1e-9
+        assert r.luma_diff == 0.0
+        if r.edge_distance is .Some(d) {
+            assert d == 0.0
+        }
+        ri += 1u64
+    }
+    let moved_pair = at_pair(320u32, 240u32, 9.0, 0.0, 1.0, 0.0)
+    let cm = compare(render, moved_pair.1, 4u32)
+    let .Some(edm) = cm.edge_distance else { assert false; return }
+    assert edm > 1.0
+}
+
+test "a_shifted_smooth_gradient_is_not_a_color_cast" {
+    let base = at_gradient_ramp(0u32)
+    let moved = at_gradient_ramp(20u32)
+    let g = compare(base, moved, 4u32).guide
+    assert g.geometry == Geometry.Ambiguous
+    assert g.ev_approx.is_none() && g.cast_rgb8.is_none() && g.contrast_x.is_none()
+}
+
+priv fn at_gradient_ramp(dx: u32) -> ba_imaging.RgbImage {
+    let data = Vec.with_capacity<u8>(256u64 * 256u64 * 3u64)
+    let y: u32 = 0u32
+    while y < 256u32 {
+        let x: u32 = 0u32
+        while x < 256u32 {
+            data.push(((x + dx) / 2u32).to_u8())
+            data.push((y / 2u32).to_u8())
+            data.push(64u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbImage { width: 256u32, height: 256u32, data: data }
+}
+
+test "fitting_a_small_target_does_not_prescribe_a_contrast_change" {
+    provide { std.sys.Host } {
+        let render = at_texture_256()
+        let td = std.r#test.TempDir.with_prefix("at-contrast")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = ba_imaging.path_join(td.path(), "ba-contrast.png")
+        let small = ba_imaging.resize_rgb8(render, 64u32, 64u32, ba_imaging.ResizeFilter.Triangle)?
+        at_save_png(path, small)?
+        let rgba = render.to_rgba()?
+        let result = compare_with_reference(256u32, 256u32, rgba.data.view_of(), false, path, false)?
+        assert result.fit.scale == 4.0
+        assert result.comparison.guide.contrast_x.is_none()
+        let count = small.width.to_u64() * small.height.to_u64()
+        let i: u64 = 0u64
+        while i < count {
+            let base = i * 3u64
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let v = small.data[base + k].to_f64()
+                small.data[base + k] = std.f64.round(127.0 + 0.6 * (v - 127.0)).to_u8()
+                k += 1u64
+            }
+            i += 1u64
+        }
+        at_save_png(path, small)?
+        let result2 = compare_with_reference(256u32, 256u32, rgba.data.view_of(), false, path, false)?
+        let gopt = result2.comparison.guide.contrast_x
+        let .Some(cx) = gopt else { assert false; return }
+        assert std.f64.abs(cx - 0.6) < 0.05
+        let wide = ba_imaging.RgbImage { width: 96u32, height: 64u32, data: Vec.filled<u8>(96u64 * 64u64 * 3u64, 0u8) }
+        let wy: u32 = 0u32
+        while wy < 64u32 {
+            let wx: u32 = 0u32
+            while wx < 64u32 {
+                let dst = (wy.to_u64() * 96u64 + (wx + 16u32).to_u64()) * 3u64
+                let src_idx = (wy.to_u64() * 64u64 + wx.to_u64()) * 3u64
+                wide.data[dst] = small.data[src_idx]
+                wide.data[dst + 1u64] = small.data[src_idx + 1u64]
+                wide.data[dst + 2u64] = small.data[src_idx + 2u64]
+                wx += 1u32
+            }
+            wy += 1u32
+        }
+        at_save_png(path, wide)?
+        let cropped = compare_with_reference(256u32, 256u32, rgba.data.view_of(), false, path, false)?
+        assert cropped.fit.crop[0] == 16u32 && cropped.fit.crop[1] == 0u32
+        assert cropped.fit.crop[2] == 64u32 && cropped.fit.crop[3] == 64u32
+        assert at_opt_f64_eq(cropped.comparison.guide.contrast_x, gopt)
+    }
+}
+
+test "a_small_missing_object_is_not_averaged_away" {
+    let a = ba_imaging.RgbImage.from_pixel(512u32, 512u32, [24u8, 24u8, 24u8])?
+    let b = a.clone()
+    let y: u32 = 126u32
+    while y < 140u32 {
+        let x: u32 = 216u32
+        while x < 230u32 {
+            let idx = (y.to_u64() * 512u64 + x.to_u64()) * 3u64
+            b.data[idx] = 230u8
+            b.data[idx + 1u64] = 120u8
+            b.data[idx + 2u64] = 48u8
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let g = compare(a, b, 4u32).guide
+    let residual = g.residual
+    let hotspot = g.hotspot
+    let .Some(h) = hotspot else { assert false; return }
+    let crop = h.crop_px
+    assert crop[0] <= 223u32 && 223u32 < crop[0] + crop[2]
+    assert crop[1] <= 133u32 && 133u32 < crop[1] + crop[3]
+    assert residual != Residual.Small
+}
+
+test "photometric_hints_point_from_render_to_reference_and_reduce_error" {
+    let render = at_texture_128()
+    let gains: [f64; 2] = [1.1, 0.85]
+    let contrasts: [f64; 2] = [1.15, 0.8]
+    let casts: [[i16; 3]; 2] = [[10, -2, -10], [-10, 2, 10]]
+    let ci: u64 = 0u64
+    while ci < 2u64 {
+        let gain = gains[ci]
+        let contrast = contrasts[ci]
+        let cast = casts[ci]
+        let reference = at_apply_photo(render, gain, contrast, cast)
+        let g = compare(render, reference, 4u32).guide
+        assert g.geometry == Geometry.Aligned
+        let .Some(ev) = g.ev_approx else { assert false; return }
+        let .Some(cx) = g.contrast_x else { assert false; return }
+        let .Some(rgb) = g.cast_rgb8 else { assert false; return }
+        assert std.f64.abs(ev - std.f64.log2(gain) * 2.2) < 0.08
+        assert std.f64.abs(cx - contrast) < 0.05
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let d = rgb[k].to_i64() - cast[k].to_i64()
+            assert d >= -2i64 && d <= 2i64
+            k += 1u64
+        }
+        let corrected = at_apply_photo(render, std.f64.pow(2.0, ev / 2.2), cx, rgb)
+        let g2 = compare(corrected, reference, 4u32).guide
+        assert g2.mae8 < g.mae8 / 3.0
+        ci += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn at_noise_u32(mut state: u32) -> i16 {
+    state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    let hi = state >> 27u32
+    hi.to_i16() - 16i16
+}
+
+test "fine_grain_and_a_local_nearly_equal_luma_color_error_are_distinct" {
+    let reference = at_texture_128()
+    let state = 719u32
+    let data = Vec.with_capacity<u8>(128u64 * 128u64 * 3u64)
+    let y: u32 = 0u32
+    while y < 128u32 {
+        let x: u32 = 0u32
+        while x < 128u32 {
+            let delta = at_noise_u32(mut state)
+            let p = reference.get_pixel(x, y)
+            let r = p[0].to_i16() + delta
+            let g = p[1].to_i16() + delta
+            let b = p[2].to_i16() + delta
+            data.push(r.to_u8())
+            data.push(g.to_u8())
+            data.push(b.to_u8())
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let noisy = ba_imaging.RgbImage { width: 128u32, height: 128u32, data: data }
+    let g = compare(noisy, reference, 4u32).guide
+    assert g.residual == Residual.Fine
+    assert g.hotspot.is_none() && g.ev_approx.is_none() && g.contrast_x.is_none()
+
+    let recolored = reference.clone()
+    let ry: u32 = 32u32
+    while ry < 64u32 {
+        let rx: u32 = 96u32
+        while rx < 128u32 {
+            let idx = (ry.to_u64() * 128u64 + rx.to_u64()) * 3u64
+            recolored.data[idx] = (recolored.data[idx].to_i16() + 60i16).to_u8()
+            recolored.data[idx + 1u64] = (recolored.data[idx + 1u64].to_i16() - 18i16).to_u8()
+            rx += 1u32
+        }
+        ry += 1u32
+    }
+    let g2 = compare(recolored, reference, 4u32).guide
+    assert g2.residual == Residual.Coherent
+    let .Some(hot) = g2.hotspot else { assert false; return }
+    assert hot.crop_px[0] == 96u32 && hot.crop_px[1] == 32u32
+    assert hot.crop_px[2] == 32u32 && hot.crop_px[3] == 32u32
+    assert hot.to_ref_rgb8[0] == -60i16 && hot.to_ref_rgb8[1] == 18i16 && hot.to_ref_rgb8[2] == 0i16
+    assert hot.mae8 == 26.0
+    assert g2.cast_rgb8.is_none() && g2.ev_approx.is_none()
+}
+
+@overflow(wrap)
+priv fn at_grain_u32(mut state: u32) -> u32 {
+    state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    state >> 26u32
+}
+
+priv fn at_sat_add(channel: u8, delta: i32) -> u8 {
+    let v = channel.to_i32() + delta
+    if v < 0i32 {
+        0u8
+    } else if v > 255i32 {
+        255u8
+    } else {
+        v.to_u8()
+    }
+}
+
+test "excess_detail_survives_a_larger_lighting_error_at_different_resolutions" {
+    provide { std.sys.Host } {
+        let target = at_texture_128()
+        let td = std.r#test.TempDir.with_prefix("at-grain")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = ba_imaging.path_join(td.path(), "ba-grain.png")
+        at_save_png(path, target)?
+        let base = ba_imaging.resize_rgb8(target, 256u32, 256u32, ba_imaging.ResizeFilter.Lanczos3)?
+        let seed = 71u32
+        let gi: u64 = 0u64
+        while gi < 2u64 {
+            let grain = gi == 1u64
+            let rgba = base.to_rgba()?
+            let count = rgba.width.to_u64() * rgba.height.to_u64()
+            let i: u64 = 0u64
+            while i < count {
+                let n = at_grain_u32(mut seed).to_i32()
+                let delta = if grain { 12i32 + (n - 32i32) } else { 12i32 }
+                let base_idx = i * 4u64
+                rgba.data[base_idx] = at_sat_add(rgba.data[base_idx], delta)
+                rgba.data[base_idx + 1u64] = at_sat_add(rgba.data[base_idx + 1u64], delta)
+                rgba.data[base_idx + 2u64] = at_sat_add(rgba.data[base_idx + 2u64], delta)
+                i += 1u64
+            }
+            let result = compare_with_reference(256u32, 256u32, rgba.data.view_of(), false, path, false)?
+            let guide = result.comparison.guide
+            assert guide.residual != Residual.Fine
+            assert result.detail8.is_some() == grain
+            assert result.composite.is_none()
+            gi += 1u64
+        }
+    }
+}
+
+test "flat_tiny_and_unrelated_frames_do_not_validate_a_pose" {
+    let empty = ba_imaging.RgbImage.new(0u32, 0u32)?
+    let g0 = compare(empty, empty, 4u32).guide
+    assert g0.residual == Residual.Ambiguous
+    assert std.f64.is_finite(g0.mae8)
+    let grey = ba_imaging.RgbImage.from_pixel(64u32, 64u32, [75u8, 75u8, 75u8])?
+    let brighter = ba_imaging.RgbImage.from_pixel(64u32, 64u32, [150u8, 150u8, 150u8])?
+    let g1 = compare(grey, brighter, 4u32).guide
+    assert g1.geometry == Geometry.Flat
+    let .Some(ev) = g1.ev_approx else { assert false; return }
+    assert std.f64.abs(ev - 2.2) < 0.01
+    assert g1.edge_overlap.is_none() && g1.contrast_x.is_none()
+    let dims: [[u32; 2]; 3] = [[1u32, 1u32], [3u32, 5u32], [65u32, 47u32]]
+    let di: u64 = 0u64
+    while di < 3u64 {
+        let w = dims[di][0]
+        let h = dims[di][1]
+        let black = ba_imaging.RgbImage.new(w, h)?
+        let white = ba_imaging.RgbImage.from_pixel(w, h, [255u8, 255u8, 255u8])?
+        let g = compare(black, white, 4u32).guide
+        assert g.geometry == Geometry.Flat
+        assert g.edge_overlap.is_none()
+        assert g.ev_approx.is_none() && g.contrast_x.is_none()
+        assert g.mae8 == 255.0
+        assert g.hotspot.is_none()
+        di += 1u64
+    }
+    let data = Vec.with_capacity<u8>(128u64 * 128u64 * 3u64)
+    let y: u32 = 0u32
+    while y < 128u32 {
+        let x: u32 = 0u32
+        while x < 128u32 {
+            let v = (((x ^ y) % 32u32) * 8u32).to_u8()
+            data.push(v)
+            data.push(v)
+            data.push(v)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let other = ba_imaging.RgbImage { width: 128u32, height: 128u32, data: data }
+    let g2 = compare(at_texture_128(), other, 4u32).guide
+    assert g2.geometry == Geometry.Ambiguous
+    assert g2.ev_approx.is_none() && g2.contrast_x.is_none() && g2.cast_rgb8.is_none()
+}
+
+test "references_of_another_size_or_aspect_are_fitted_to_the_render" {
+    let data = Vec.with_capacity<u8>(400u64 * 300u64 * 3u64)
+    let y: u32 = 0u32
+    while y < 300u32 {
+        let x: u32 = 0u32
+        while x < 400u32 {
+            data.push((x % 256u32).to_u8())
+            data.push((y % 256u32).to_u8())
+            data.push(0u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let reference = ba_imaging.RgbImage { width: 400u32, height: 300u32, data: data }
+    let same_pair = fit_reference(reference, 400u32, 300u32)?
+    assert same_pair.0 == reference
+    let same_fit = same_pair.1
+    assert same_fit.crop[0] == 0u32 && same_fit.crop[1] == 0u32
+    assert same_fit.crop[2] == 400u32 && same_fit.crop[3] == 300u32
+    assert same_fit.scale == 1.0 && !same_fit.aspect_differs
+
+    let half_pair = fit_reference(reference, 200u32, 150u32)?
+    assert half_pair.0.width == 200u32 && half_pair.0.height == 150u32
+    let half_fit = half_pair.1
+    assert half_fit.crop[0] == 0u32 && half_fit.crop[1] == 0u32
+    assert half_fit.crop[2] == 400u32 && half_fit.crop[3] == 300u32
+    assert half_fit.scale == 0.5 && !half_fit.aspect_differs
+
+    let wide_pair = fit_reference(reference, 320u32, 180u32)?
+    assert wide_pair.0.width == 320u32 && wide_pair.0.height == 180u32
+    let wide_fit = wide_pair.1
+    assert wide_fit.crop[0] == 0u32 && wide_fit.crop[1] == 37u32
+    assert wide_fit.crop[2] == 400u32 && wide_fit.crop[3] == 225u32
+    assert wide_fit.aspect_differs && std.f64.abs(wide_fit.scale - 0.8) < 1e-12
+
+    let tall_pair = fit_reference(reference, 100u32, 150u32)?
+    let tall_fit = tall_pair.1
+    assert tall_fit.crop[0] == 100u32 && tall_fit.crop[1] == 0u32
+    assert tall_fit.crop[2] == 200u32 && tall_fit.crop[3] == 300u32
+    assert tall_fit.aspect_differs
+}
+
+test "comparisons_and_composites_are_deterministic" {
+    let pair = at_pair(320u32, 240u32, 3.3, -1.7, 1.02, 1.0)
+    let c1 = compare(pair.0, pair.1, 4u32)
+    let c2 = compare(pair.0, pair.1, 4u32)
+    assert at_comparison_equal(c1, c2)
+    let a = comparison_composite(pair.0, pair.1)?
+    let b = comparison_composite(pair.0, pair.1)?
+    assert a == b
+    assert a.width >= 3u32 * 320u32 && a.height >= 240u32
+    let longest = if a.width > a.height { a.width } else { a.height }
+    assert longest <= ba_imaging.MODEL_IMAGE_MAX_EDGE
+    let wide_pair = at_pair(800u32, 200u32, 0.0, 0.0, 1.0, 0.0)
+    let c = comparison_composite(wide_pair.0, wide_pair.1)?
+    assert c.height >= 3u32 * 200u32 && c.width < 2u32 * 800u32
+}
+
+test "edges_and_distances" {
+    let data = Vec.with_capacity<u8>(64u64 * 64u64 * 3u64)
+    let y: u32 = 0u32
+    while y < 64u32 {
+        let x: u32 = 0u32
+        while x < 64u32 {
+            let v: u8 = if x >= 16u32 && x < 48u32 && y >= 16u32 && y < 48u32 { 255u8 } else { 0u8 }
+            data.push(v)
+            data.push(v)
+            data.push(v)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let img = ba_imaging.RgbImage { width: 64u32, height: 64u32, data: data }
+    let e = edges(Luma.from_rgb8(img))
+    let any = false
+    let i: u64 = 0u64
+    while i < e.len() {
+        if e[i] {
+            any = true
+        }
+        i += 1u64
+    }
+    assert any
+    assert !e[32u64 * 64u64 + 32u64] && !e[2u64 * 64u64 + 2u64]
+    let one = Vec.filled<bool>(10u64 * 5u64, false)
+    one[2u64 * 10u64 + 3u64] = true
+    let d = distance_to(one.view_of(), 10u32, 5u32)
+    assert d[2u64 * 10u64 + 3u64] == 0.0
+    assert d[2u64 * 10u64 + 7u64] == 4.0
+    assert std.f64.abs(d[0u64] - std.f64.sqrt(13.0)) < 1e-12
+    let empty_mask = Vec.filled<bool>(4u64, false)
+    let de = distance_to(empty_mask.view_of(), 2u32, 2u32)
+    let di: u64 = 0u64
+    while di < de.len() {
+        assert std.f64.is_infinite(de[di])
+        di += 1u64
+    }
+}
+
+test "guided_cells_reach_shifts_beyond_a_patch" {
+    let shift: [f64; 2] = [41.0, -27.0]
+    let pair = at_pair(256u32, 256u32, shift[0], shift[1], 1.0, 0.0)
+    let a = Luma.from_rgb8(pair.0)
+    let b = Luma.from_rgb8(pair.1)
+    let cells = Vec.with_capacity<CellPrior>(16u64)
+    let row: u64 = 0u64
+    while row < 4u64 {
+        let col: u64 = 0u64
+        while col < 4u64 {
+            cells.push(CellPrior {
+                cell: [col.to_u32(), row.to_u32()],
+                center: [32.0 + 64.0 * col.to_f64(), 32.0 + 64.0 * row.to_f64()],
+                shift: [shift[0] - 5.0, shift[1] + 4.0],
+            })
+            col += 1u64
+        }
+        row += 1u64
+    }
+    let matched = match_cells(a, b, cells.view_of(), 32u32)
+    let mi: u64 = 0u64
+    while mi < matched.len() {
+        let m = matched[mi]
+        let inside = m.center[0] + shift[0] >= 16.0 && m.center[0] + shift[0] <= 240.0 &&
+            m.center[1] + shift[1] >= 16.0 && m.center[1] + shift[1] <= 240.0
+        if inside {
+            assert std.f64.abs(m.shift[0] - shift[0]) < 0.25 && std.f64.abs(m.shift[1] - shift[1]) < 0.25
+        }
+        mi += 1u64
+    }
+    let unguided = Vec.with_capacity<CellPrior>(cells.len())
+    let ui: u64 = 0u64
+    while ui < cells.len() {
+        let c = cells[ui]
+        unguided.push(CellPrior {
+            cell: c.cell,
+            center: c.center,
+            shift: [0.0, 0.0],
+        })
+        ui += 1u64
+    }
+    let reached = match_cells(a, b, unguided.view_of(), 32u32)
+    let count: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < reached.len() {
+        let m = reached[ri]
+        if std.f64.abs(m.shift[0] - shift[0]) < 0.25 && std.f64.abs(m.shift[1] - shift[1]) < 0.25 {
+            count += 1u64
+        }
+        ri += 1u64
+    }
+    assert count == 0u64
+}
+
+// --------------------------------------------------------------------------- //
+// Rust-oracle differential test (runs only when BAKU_ORACLE_DIR is set)
+// --------------------------------------------------------------------------- //
+
+priv fn at_compare_manifest(c: Comparison, j: std.json.Value, label: str, tol: f64) -> Option<str> {
+    let tsec = at_jobj(j, "transform")
+    let t = c.transform
+    let shift_v = at_jobj(tsec, "shift")
+    let bad: Option<str> = .None
+    bad = at_join(bad, at_check_f64(t.shift[0], at_jarr_f64(shift_v, 0u64), tol, "${label}.transform.shift[0]"))
+    bad = at_join(bad, at_check_f64(t.shift[1], at_jarr_f64(shift_v, 1u64), tol, "${label}.transform.shift[1]"))
+    bad = at_join(bad, at_check_f64(t.scale, at_jf64(tsec, "scale"), tol, "${label}.transform.scale"))
+    bad = at_join(bad, at_check_f64(t.rotation_deg, at_jf64(tsec, "rotation_deg"), tol, "${label}.transform.rotation_deg"))
+    bad = at_join(bad, at_check_opt_f64(c.edge_distance, at_jobj(j, "edge_distance"), tol, "${label}.edge_distance"))
+    let lm = at_jobj(j, "luma_mean")
+    bad = at_join(bad, at_check_f64(c.luma_mean[0], at_jarr_f64(lm, 0u64), tol, "${label}.luma_mean[0]"))
+    bad = at_join(bad, at_check_f64(c.luma_mean[1], at_jarr_f64(lm, 1u64), tol, "${label}.luma_mean[1]"))
+    let rm = at_jobj(j, "rgb_mean")
+    let ai: u64 = 0u64
+    while ai < 2u64 {
+        let row = at_jidx(rm, ai)
+        let k: u64 = 0u64
+        while k < 3u64 {
+            bad = at_join(bad, at_check_f64(c.rgb_mean[ai][k], at_jarr_f64(row, k), tol, "${label}.rgb_mean[${ai}][${k}]"))
+            k += 1u64
+        }
+        ai += 1u64
+    }
+    let regs = at_jobj(j, "regions")
+    bad = at_join(bad, at_check_u64(c.regions.len(), regs.len(), "${label}.regions.len"))
+    if bad.is_none() {
+        let ri: u64 = 0u64
+        while ri < c.regions.len() {
+            let r = c.regions[ri]
+            let rj = at_jidx(regs, ri)
+            let cell = at_jobj(rj, "cell")
+            bad = at_join(bad, at_check_u64(r.cell[0].to_u64(), at_jarr_u64(cell, 0u64), "${label}.regions[${ri}].cell[0]"))
+            bad = at_join(bad, at_check_u64(r.cell[1].to_u64(), at_jarr_u64(cell, 1u64), "${label}.regions[${ri}].cell[1]"))
+            let sh = at_jobj(rj, "shift")
+            bad = at_join(bad, at_check_f64(r.shift[0], at_jarr_f64(sh, 0u64), tol, "${label}.regions[${ri}].shift[0]"))
+            bad = at_join(bad, at_check_f64(r.shift[1], at_jarr_f64(sh, 1u64), tol, "${label}.regions[${ri}].shift[1]"))
+            bad = at_join(bad, at_check_f64(r.luma_diff, at_jf64(rj, "luma_diff"), tol, "${label}.regions[${ri}].luma_diff"))
+            bad = at_join(bad, at_check_opt_f64(r.edge_distance, at_jobj(rj, "edge_distance"), tol, "${label}.regions[${ri}].edge_distance"))
+            if bad.is_some() {
+                return bad
+            }
+            ri += 1u64
+        }
+    }
+    let g = c.guide
+    let gj = at_jobj(j, "guide")
+    bad = at_join(bad, at_check_str(at_geometry_debug(g.geometry), at_jstr(gj, "geometry"), "${label}.guide.geometry"))
+    bad = at_join(bad, at_check_u64(g.inliers, at_ju64(gj, "inliers"), "${label}.guide.inliers"))
+    bad = at_join(bad, at_check_opt_f64(g.edge_overlap, at_jobj(gj, "edge_overlap"), tol, "${label}.guide.edge_overlap"))
+    bad = at_join(bad, at_check_f64(g.mae8, at_jf64(gj, "mae8"), tol, "${label}.guide.mae8"))
+    bad = at_join(bad, at_check_str(at_residual_debug(g.residual), at_jstr(gj, "residual"), "${label}.guide.residual"))
+    let hj = at_jobj(gj, "hotspot")
+    if hj.is_null() {
+        if g.hotspot.is_some() {
+            bad = at_join(bad, .Some("${label}.guide.hotspot: expected null, got Some"))
+        }
+    } else if g.hotspot is .Some(h) {
+        let crop = at_jobj(hj, "crop_px")
+        let k: u64 = 0u64
+        while k < 4u64 {
+            bad = at_join(bad, at_check_u64(h.crop_px[k].to_u64(), at_jarr_u64(crop, k), "${label}.guide.hotspot.crop_px[${k}]"))
+            k += 1u64
+        }
+        bad = at_join(bad, at_check_f64(h.mae8, at_jf64(hj, "mae8"), tol, "${label}.guide.hotspot.mae8"))
+        let tr = at_jobj(hj, "to_ref_rgb8")
+        let k2: u64 = 0u64
+        while k2 < 3u64 {
+            bad = at_join(bad, at_check_str("${h.to_ref_rgb8[k2]}", "${at_jarr_i64(tr, k2)}", "${label}.guide.hotspot.to_ref_rgb8[${k2}]"))
+            k2 += 1u64
+        }
+    } else {
+        bad = at_join(bad, .Some("${label}.guide.hotspot: expected object, got None"))
+    }
+    bad = at_join(bad, at_check_opt_f64(g.ev_approx, at_jobj(gj, "ev_approx"), tol, "${label}.guide.ev_approx"))
+    bad = at_join(bad, at_cmp_opt_cast(g.cast_rgb8, at_jobj(gj, "cast_rgb8"), "${label}.guide.cast_rgb8"))
+    bad = at_join(bad, at_check_opt_f64(g.contrast_x, at_jobj(gj, "contrast_x"), tol, "${label}.guide.contrast_x"))
+    if bad.is_some() { bad } else { .None }
+}
+
+test "at rust oracle align fixtures match" {
+    provide { std.sys.Host } {
+        let env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(root) = env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        let odir = ba_imaging.path_join(root.clone(), "align")
+        let tol = 1e-9
+
+        let base = ba_imaging.RgbImage.from_raw(
+            128u32,
+            96u32,
+            std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "base.rgb8"))?,
+        )?
+        let ref_img = ba_imaging.RgbImage.from_raw(
+            128u32,
+            96u32,
+            std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "reference_shifted.rgb8"))?,
+        )?
+        let scaled = ba_imaging.RgbImage.from_raw(
+            128u32,
+            96u32,
+            std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "scaled.rgb8"))?,
+        )?
+        let rotated = ba_imaging.RgbImage.from_raw(
+            128u32,
+            96u32,
+            std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "rotated.rgb8"))?,
+        )?
+
+        let bad: Option<str> = .None
+        let base_png = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "base.png"))?
+        bad = at_join(bad, at_check_png_rgb(base_png.view_of(), 128u32, 96u32, base.data.view_of(), "align.base.png")?)
+        let ref_png = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "reference_shifted.png"))?
+        bad = at_join(bad, at_check_png_rgb(ref_png.view_of(), 128u32, 96u32, ref_img.data.view_of(), "align.reference_shifted.png")?)
+        let scaled_png = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "scaled.png"))?
+        bad = at_join(bad, at_check_png_rgb(scaled_png.view_of(), 128u32, 96u32, scaled.data.view_of(), "align.scaled.png")?)
+        let rotated_png = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "rotated.png"))?
+        bad = at_join(bad, at_check_png_rgb(rotated_png.view_of(), 128u32, 96u32, rotated.data.view_of(), "align.rotated.png")?)
+
+        let mbytes = std.sys.Fs.read(ba_imaging.path_join(root.clone(), "manifest.json"))?
+        let rootv = std.json.Value.parse_bytes(mbytes) catch {
+            _ => {
+                std.sys.Stdio.eprintln("align oracle: cannot parse manifest.json")
+                assert false
+                return
+            }
+        }
+        let sec = at_jobj(rootv, "imaging.align")
+
+        let lsec = at_jobj(sec, "luma")
+        let l = Luma.from_rgb8(base)
+        bad = at_join(bad, at_check_u64(l.width.to_u64(), at_ju64(lsec, "width"), "align.luma.width"))
+        bad = at_join(bad, at_check_u64(l.height.to_u64(), at_ju64(lsec, "height"), "align.luma.height"))
+        bad = at_join(bad, at_check_u64(l.data.len(), at_ju64(lsec, "data_len"), "align.luma.data_len"))
+        let first8 = at_jobj(lsec, "data_first8")
+        let fi: u64 = 0u64
+        while fi < 8u64 {
+            bad = at_join(bad, at_check_f64(l.data[fi], at_jarr_f64(first8, fi), tol, "align.luma.data_first8[${fi}]"))
+            fi += 1u64
+        }
+        bad = at_join(bad, at_check_str(at_f64_sha(l.data.view_of()), at_jstr(lsec, "data_sha256"), "align.luma.data_sha256"))
+        let ldown = l.box_down(2u32)
+        let lbox = at_jobj(lsec, "box_down2")
+        bad = at_join(bad, at_check_u64(ldown.width.to_u64(), at_ju64(lbox, "width"), "align.luma.box_down2.width"))
+        bad = at_join(bad, at_check_u64(ldown.height.to_u64(), at_ju64(lbox, "height"), "align.luma.box_down2.height"))
+        bad = at_join(bad, at_check_str(at_f64_sha(ldown.data.view_of()), at_jstr(lbox, "sha256"), "align.luma.box_down2.sha256"))
+        let e = edges(l)
+        let bits = Vec.with_capacity<u8>(e.len())
+        let ec: u64 = 0u64
+        let ei: u64 = 0u64
+        while ei < e.len() {
+            if e[ei] {
+                bits.push(1u8)
+                ec += 1u64
+            } else {
+                bits.push(0u8)
+            }
+            ei += 1u64
+        }
+        let esec = at_jobj(lsec, "edges")
+        bad = at_join(bad, at_check_u64(ec, at_ju64(esec, "count"), "align.luma.edges.count"))
+        bad = at_join(bad, at_check_str(at_sha(bits.view_of()), at_jstr(esec, "bits_sha256"), "align.luma.edges.bits_sha256"))
+        let dist = distance_to(e.view_of(), l.width, l.height)
+        let finite: u64 = 0u64
+        let infs: u64 = 0u64
+        let mn = std.f64.INFINITY
+        let mx = 0.0
+        let di: u64 = 0u64
+        while di < dist.len() {
+            let v = dist[di]
+            if std.f64.is_finite(v) {
+                finite += 1u64
+                if v < mn { mn = v }
+                if v > mx { mx = v }
+            } else {
+                infs += 1u64
+            }
+            di += 1u64
+        }
+        let dsec = at_jobj(lsec, "distance")
+        bad = at_join(bad, at_check_u64(finite, at_ju64(dsec, "finite_count"), "align.luma.distance.finite_count"))
+        bad = at_join(bad, at_check_u64(infs, at_ju64(dsec, "inf_count"), "align.luma.distance.inf_count"))
+        bad = at_join(bad, at_check_f64(mn, at_jf64(dsec, "min"), tol, "align.luma.distance.min"))
+        bad = at_join(bad, at_check_f64(mx, at_jf64(dsec, "max_finite"), tol, "align.luma.distance.max_finite"))
+
+        let p160 = at_base_pattern(160u32, 100u32)
+        let fitpair = fit_reference(p160, 128u32, 96u32)?
+        let fit = fitpair.1
+        let fitted = fitpair.0
+        let fsec = at_jobj(sec, "fit_reference")
+        let fsrc = at_jobj(fsec, "source")
+        let fcrop = at_jobj(fsec, "crop")
+        bad = at_join(bad, at_check_u64(fit.source[0].to_u64(), at_jarr_u64(fsrc, 0u64), "align.fit.source[0]"))
+        bad = at_join(bad, at_check_u64(fit.source[1].to_u64(), at_jarr_u64(fsrc, 1u64), "align.fit.source[1]"))
+        let ci: u64 = 0u64
+        while ci < 4u64 {
+            bad = at_join(bad, at_check_u64(fit.crop[ci].to_u64(), at_jarr_u64(fcrop, ci), "align.fit.crop[${ci}]"))
+            ci += 1u64
+        }
+        bad = at_join(bad, at_check_f64(fit.scale, at_jf64(fsec, "scale"), tol, "align.fit.scale"))
+        let fit_ad = at_jobj(fsec, "aspect_differs").as_bool() ?? false
+        if fit.aspect_differs != fit_ad {
+            bad = at_join(bad, .Some("align.fit.aspect_differs mismatch"))
+        }
+        let fsize = at_jobj(fsec, "fitted_size")
+        bad = at_join(bad, at_check_u64(fitted.width.to_u64(), at_jarr_u64(fsize, 0u64), "align.fit.fitted_size[0]"))
+        bad = at_join(bad, at_check_u64(fitted.height.to_u64(), at_jarr_u64(fsize, 1u64), "align.fit.fitted_size[1]"))
+        bad = at_join(bad, at_check_str(at_sha(fitted.data.view_of()), at_jstr(fsec, "fitted_sha256"), "align.fit.fitted_sha256"))
+        let fitted_fix = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "fit_reference_160x100_to_128x96.rgb8"))?
+        bad = at_join(bad, at_check_bytes(fitted.data.view_of(), fitted_fix.view_of(), "align.fit_reference_160x100_to_128x96.rgb8"))
+        let fitted_png = ba_imaging.encode_png_rgb8(fitted)?
+        let fitted_png_fix = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "fit_reference_160x100_to_128x96.png"))?
+        bad = at_join(bad, at_check_png_rgb(fitted_png_fix.view_of(), fitted.width, fitted.height, fitted.data.view_of(), "align.fit_reference_160x100_to_128x96.png")?)
+        bad = at_join(bad, at_check_png_rgb(fitted_png.view_of(), fitted.width, fitted.height, fitted.data.view_of(), "align.fit_reference_160x100_to_128x96.png encode")?)
+
+        let same_pair = fit_reference(at_base_pattern(128u32, 96u32), 128u32, 96u32)?
+        let sfit = same_pair.1
+        let ssec = at_jobj(sec, "fit_reference_same")
+        let ssrc = at_jobj(ssec, "source")
+        let scrop = at_jobj(ssec, "crop")
+        bad = at_join(bad, at_check_u64(sfit.source[0].to_u64(), at_jarr_u64(ssrc, 0u64), "align.fit_same.source[0]"))
+        bad = at_join(bad, at_check_u64(sfit.source[1].to_u64(), at_jarr_u64(ssrc, 1u64), "align.fit_same.source[1]"))
+        let si: u64 = 0u64
+        while si < 4u64 {
+            bad = at_join(bad, at_check_u64(sfit.crop[si].to_u64(), at_jarr_u64(scrop, si), "align.fit_same.crop[${si}]"))
+            si += 1u64
+        }
+        bad = at_join(bad, at_check_f64(sfit.scale, at_jf64(ssec, "scale"), tol, "align.fit_same.scale"))
+        let same_ad = at_jobj(ssec, "aspect_differs").as_bool() ?? false
+        if sfit.aspect_differs != same_ad {
+            bad = at_join(bad, .Some("align.fit_same.aspect_differs mismatch"))
+        }
+        bad = at_join(bad, at_check_str(at_sha(same_pair.0.data.view_of()), at_jstr(ssec, "sha256"), "align.fit_same.sha256"))
+
+        let comps = at_jobj(sec, "comparisons")
+        bad = at_join(bad, at_compare_manifest(compare(ref_img, ref_img, 4u32), at_jobj(comps, "shifted"), "shifted", tol))
+        bad = at_join(bad, at_compare_manifest(compare(scaled, ref_img, 4u32), at_jobj(comps, "scaled"), "scaled", tol))
+        bad = at_join(bad, at_compare_manifest(compare(rotated, ref_img, 4u32), at_jobj(comps, "rotated"), "rotated", tol))
+        bad = at_join(bad, at_compare_manifest(compare(base, ref_img, 4u32), at_jobj(comps, "identical"), "identical", tol))
+
+        let dp = difference_panel(ref_img, base)
+        let dp_fix = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "difference_panel.rgb8"))?
+        bad = at_join(bad, at_check_bytes(dp.data.view_of(), dp_fix.view_of(), "align.difference_panel.rgb8"))
+        let dp_png = ba_imaging.encode_png_rgb8(dp)?
+        let dp_png_fix = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "difference_panel.png"))?
+        bad = at_join(bad, at_check_png_rgb(dp_png_fix.view_of(), dp.width, dp.height, dp.data.view_of(), "align.difference_panel.png")?)
+        bad = at_join(bad, at_check_png_rgb(dp_png.view_of(), dp.width, dp.height, dp.data.view_of(), "align.difference_panel.png encode")?)
+
+        let cc = comparison_composite(scaled, ref_img)?
+        let cc_fix = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "comparison_composite_scaled.rgb8"))?
+        bad = at_join(bad, at_check_bytes(cc.data.view_of(), cc_fix.view_of(), "align.comparison_composite_scaled.rgb8"))
+        let cc_png = ba_imaging.encode_png_rgb8(cc)?
+        let cc_png_fix = std.sys.Fs.read(ba_imaging.path_join(odir.clone(), "comparison_composite_scaled.png"))?
+        bad = at_join(bad, at_check_png_rgb(cc_png_fix.view_of(), cc.width, cc.height, cc.data.view_of(), "align.comparison_composite_scaled.png")?)
+        bad = at_join(bad, at_check_png_rgb(cc_png.view_of(), cc.width, cc.height, cc.data.view_of(), "align.comparison_composite_scaled.png encode")?)
+
+        if bad is .Some(msg) {
+            std.sys.Stdio.eprintln("align oracle mismatch: ${msg}")
+        }
+        assert bad.is_none()
+    }
+}

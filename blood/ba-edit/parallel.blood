@@ -1,0 +1,22 @@
+namespace ba_edit.parallel
+
+// Bounded work sharing for independent items. Results (including errors)
+// are consumed in input order, never in worker completion order.
+//
+// Keep at most ~32M pixels of decoder/encoder working sets in flight.
+
+priv const par_budget_pixels: u64 = 33554432u64
+priv const par_min_workers: u64 = 1u64
+priv const par_max_workers: u64 = 24u64
+
+/// Workers for an image with the given pixel count and available CPUs.
+pub fn workers_with(avail: u64, pixels: u64) -> u64 {
+    let divisor: u64 = if pixels > 0u64 { pixels } else { 1u64 }
+    let memory: u64 = std.num.clamp(par_budget_pixels / divisor, par_min_workers, par_max_workers)
+    std.num.min(avail, memory)
+}
+
+/// Workers bounded by host parallelism and a ~32M pixel working-set budget.
+pub fn workers(pixels: u64) -> u64 needs { ba_edit.EditOs } {
+    workers_with(ba_edit.os_available_parallelism(), pixels)
+}

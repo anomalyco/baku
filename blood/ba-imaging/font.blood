@@ -1,0 +1,294 @@
+namespace ba_imaging
+
+// Crisp 5x7 bitmap font used by contact-sheet labels: glyphs are seven rows of
+// five bits (most-significant bit is the leftmost pixel), plus folding of
+// typographic punctuation and Latin-1 accented letters onto ASCII glyphs.
+
+/// Return the seven rows of a 5x7 glyph, or None when the character is not part
+/// of the font.
+///
+/// Covers digits, both letter cases and the punctuation typical variant labels
+/// use ("35mm f/2.8 h=0.9m 30°").
+pub fn glyph(ch: u32) -> Option<[u8; 7]> {
+    match ch {
+        0x20u32 => .Some([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+        0x30u32 => .Some([14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8]),
+        0x31u32 => .Some([4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8]),
+        0x32u32 => .Some([14u8, 17u8, 1u8, 2u8, 4u8, 8u8, 31u8]),
+        0x33u32 => .Some([30u8, 1u8, 1u8, 14u8, 1u8, 1u8, 30u8]),
+        0x34u32 => .Some([2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8]),
+        0x35u32 => .Some([31u8, 16u8, 30u8, 1u8, 1u8, 17u8, 14u8]),
+        0x36u32 => .Some([6u8, 8u8, 16u8, 30u8, 17u8, 17u8, 14u8]),
+        0x37u32 => .Some([31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8]),
+        0x38u32 => .Some([14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8]),
+        0x39u32 => .Some([14u8, 17u8, 17u8, 15u8, 1u8, 2u8, 12u8]),
+        0x41u32 => .Some([14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8]),
+        0x42u32 => .Some([30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8]),
+        0x43u32 => .Some([14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8]),
+        0x44u32 => .Some([28u8, 18u8, 17u8, 17u8, 17u8, 18u8, 28u8]),
+        0x45u32 => .Some([31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8]),
+        0x46u32 => .Some([31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8]),
+        0x47u32 => .Some([14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 15u8]),
+        0x48u32 => .Some([17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8]),
+        0x49u32 => .Some([14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8]),
+        0x4au32 => .Some([7u8, 2u8, 2u8, 2u8, 2u8, 18u8, 12u8]),
+        0x4bu32 => .Some([17u8, 18u8, 20u8, 24u8, 20u8, 18u8, 17u8]),
+        0x4cu32 => .Some([16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8]),
+        0x4du32 => .Some([17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8]),
+        0x4eu32 => .Some([17u8, 17u8, 25u8, 21u8, 19u8, 17u8, 17u8]),
+        0x4fu32 => .Some([14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8]),
+        0x50u32 => .Some([30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8]),
+        0x51u32 => .Some([14u8, 17u8, 17u8, 17u8, 21u8, 18u8, 13u8]),
+        0x52u32 => .Some([30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8]),
+        0x53u32 => .Some([15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8]),
+        0x54u32 => .Some([31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8]),
+        0x55u32 => .Some([17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8]),
+        0x56u32 => .Some([17u8, 17u8, 17u8, 17u8, 17u8, 10u8, 4u8]),
+        0x57u32 => .Some([17u8, 17u8, 17u8, 21u8, 21u8, 21u8, 10u8]),
+        0x58u32 => .Some([17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8]),
+        0x59u32 => .Some([17u8, 17u8, 17u8, 10u8, 4u8, 4u8, 4u8]),
+        0x5au32 => .Some([31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8]),
+        0x2du32 => .Some([0u8, 0u8, 0u8, 31u8, 0u8, 0u8, 0u8]),
+        0x5fu32 => .Some([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 31u8]),
+        0x2eu32 => .Some([0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 12u8]),
+        0x3au32 => .Some([0u8, 12u8, 12u8, 0u8, 12u8, 12u8, 0u8]),
+        0x2fu32 => .Some([1u8, 2u8, 2u8, 4u8, 8u8, 8u8, 16u8]),
+        0x2bu32 => .Some([0u8, 4u8, 4u8, 31u8, 4u8, 4u8, 0u8]),
+        0x23u32 => .Some([10u8, 10u8, 31u8, 10u8, 31u8, 10u8, 10u8]),
+        0x40u32 => .Some([14u8, 17u8, 23u8, 21u8, 23u8, 16u8, 14u8]),
+        0x61u32 => .Some([0u8, 0u8, 14u8, 1u8, 15u8, 17u8, 15u8]),
+        0x62u32 => .Some([16u8, 16u8, 22u8, 25u8, 17u8, 17u8, 30u8]),
+        0x63u32 => .Some([0u8, 0u8, 14u8, 16u8, 16u8, 17u8, 14u8]),
+        0x64u32 => .Some([1u8, 1u8, 13u8, 19u8, 17u8, 17u8, 15u8]),
+        0x65u32 => .Some([0u8, 0u8, 14u8, 17u8, 31u8, 16u8, 14u8]),
+        0x66u32 => .Some([6u8, 9u8, 8u8, 28u8, 8u8, 8u8, 8u8]),
+        0x67u32 => .Some([0u8, 15u8, 17u8, 17u8, 15u8, 1u8, 14u8]),
+        0x68u32 => .Some([16u8, 16u8, 22u8, 25u8, 17u8, 17u8, 17u8]),
+        0x69u32 => .Some([4u8, 0u8, 12u8, 4u8, 4u8, 4u8, 14u8]),
+        0x6au32 => .Some([2u8, 0u8, 6u8, 2u8, 2u8, 18u8, 12u8]),
+        0x6bu32 => .Some([16u8, 16u8, 18u8, 20u8, 24u8, 20u8, 18u8]),
+        0x6cu32 => .Some([12u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8]),
+        0x6du32 => .Some([0u8, 0u8, 26u8, 21u8, 21u8, 17u8, 17u8]),
+        0x6eu32 => .Some([0u8, 0u8, 22u8, 25u8, 17u8, 17u8, 17u8]),
+        0x6fu32 => .Some([0u8, 0u8, 14u8, 17u8, 17u8, 17u8, 14u8]),
+        0x70u32 => .Some([0u8, 0u8, 30u8, 17u8, 30u8, 16u8, 16u8]),
+        0x71u32 => .Some([0u8, 0u8, 13u8, 19u8, 15u8, 1u8, 1u8]),
+        0x72u32 => .Some([0u8, 0u8, 22u8, 25u8, 16u8, 16u8, 16u8]),
+        0x73u32 => .Some([0u8, 0u8, 14u8, 16u8, 14u8, 1u8, 30u8]),
+        0x74u32 => .Some([8u8, 8u8, 28u8, 8u8, 8u8, 9u8, 6u8]),
+        0x75u32 => .Some([0u8, 0u8, 17u8, 17u8, 17u8, 19u8, 13u8]),
+        0x76u32 => .Some([0u8, 0u8, 17u8, 17u8, 17u8, 10u8, 4u8]),
+        0x77u32 => .Some([0u8, 0u8, 17u8, 17u8, 21u8, 21u8, 10u8]),
+        0x78u32 | 0xd7u32 => .Some([0u8, 0u8, 17u8, 10u8, 4u8, 10u8, 17u8]),
+        0x79u32 => .Some([0u8, 0u8, 17u8, 17u8, 15u8, 1u8, 14u8]),
+        0x7au32 => .Some([0u8, 0u8, 31u8, 2u8, 4u8, 8u8, 31u8]),
+        0x3du32 => .Some([0u8, 0u8, 31u8, 0u8, 31u8, 0u8, 0u8]),
+        0xb0u32 => .Some([12u8, 18u8, 18u8, 12u8, 0u8, 0u8, 0u8]),
+        0x28u32 => .Some([2u8, 4u8, 8u8, 8u8, 8u8, 4u8, 2u8]),
+        0x29u32 => .Some([8u8, 4u8, 2u8, 2u8, 2u8, 4u8, 8u8]),
+        0x5bu32 => .Some([14u8, 8u8, 8u8, 8u8, 8u8, 8u8, 14u8]),
+        0x5du32 => .Some([14u8, 2u8, 2u8, 2u8, 2u8, 2u8, 14u8]),
+        0x3cu32 => .Some([2u8, 4u8, 8u8, 16u8, 8u8, 4u8, 2u8]),
+        0x3eu32 => .Some([8u8, 4u8, 2u8, 1u8, 2u8, 4u8, 8u8]),
+        0x2cu32 => .Some([0u8, 0u8, 0u8, 0u8, 12u8, 4u8, 8u8]),
+        0x25u32 => .Some([24u8, 25u8, 2u8, 4u8, 8u8, 19u8, 3u8]),
+        0x27u32 => .Some([4u8, 4u8, 8u8, 0u8, 0u8, 0u8, 0u8]),
+        0x22u32 => .Some([10u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+        0x21u32 => .Some([4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 4u8]),
+        0x3fu32 => .Some([14u8, 17u8, 1u8, 2u8, 4u8, 0u8, 4u8]),
+        0x2au32 => .Some([0u8, 4u8, 21u8, 14u8, 21u8, 4u8, 0u8]),
+        0x26u32 => .Some([12u8, 18u8, 20u8, 8u8, 21u8, 18u8, 13u8]),
+        0x7cu32 => .Some([4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8]),
+        0x7eu32 => .Some([0u8, 0u8, 8u8, 21u8, 2u8, 0u8, 0u8]),
+        _ => .None
+    }
+}
+
+/// Fold characters the 5x7 font has no glyph for onto ones it does: common
+/// typographic punctuation and Latin-1 accented letters. Width calculation and
+/// drawing both use the folded string so centring and clipping stay in step
+/// with the stamped pixels. '×' and '°' already have glyphs and are left alone;
+/// anything else without one stays as is and renders as '?'.
+pub fn font_normalize(text: str) -> str {
+    let out = ""
+    for c: std.text.Char in text.chars() {
+        let u: u32 = c
+        match u {
+            0x2014u32 => out.push("--"),
+            0x2013u32 | 0x2212u32 => out.push("-"),
+            0x2018u32 | 0x2019u32 => out.push("'"),
+            0x201cu32 | 0x201du32 => out.push("\""),
+            0x2026u32 => out.push("..."),
+            0x2192u32 => out.push("->"),
+            0x2190u32 => out.push("<-"),
+            0x2194u32 => out.push("<->"),
+            0x00b7u32 | 0x2022u32 => out.push("."),
+            0x00a0u32 => out.push(" "),
+            0x00e1u32 | 0x00e0u32 | 0x00e2u32 | 0x00e4u32 | 0x00e3u32 | 0x00e5u32 => out.push("a"),
+            0x00c1u32 | 0x00c0u32 | 0x00c2u32 | 0x00c4u32 | 0x00c3u32 | 0x00c5u32 => out.push("A"),
+            0x00e9u32 | 0x00e8u32 | 0x00eau32 | 0x00ebu32 => out.push("e"),
+            0x00c9u32 | 0x00c8u32 | 0x00cau32 | 0x00cbu32 => out.push("E"),
+            0x00edu32 | 0x00ecu32 | 0x00eeu32 | 0x00efu32 => out.push("i"),
+            0x00cdu32 | 0x00ccu32 | 0x00ceu32 | 0x00cfu32 => out.push("I"),
+            0x00f3u32 | 0x00f2u32 | 0x00f4u32 | 0x00f6u32 | 0x00f5u32 => out.push("o"),
+            0x00d3u32 | 0x00d2u32 | 0x00d4u32 | 0x00d6u32 | 0x00d5u32 => out.push("O"),
+            0x00fau32 | 0x00f9u32 | 0x00fbu32 | 0x00fcu32 => out.push("u"),
+            0x00dau32 | 0x00d9u32 | 0x00dbu32 | 0x00dcu32 => out.push("U"),
+            0x00f1u32 => out.push("n"),
+            0x00d1u32 => out.push("N"),
+            0x00e7u32 => out.push("c"),
+            0x00c7u32 => out.push("C"),
+            _ => out.push_char(c),
+        }
+    }
+    out
+}
+
+priv fn fnt_char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+/// Width in pixels of text at a scale (no trailing gap), after folding.
+pub fn font_text_width(text: str, scale: u32) -> u32 {
+    let folded = font_normalize(text)
+    let chars = fnt_char_count(folded)
+    let s = scale.to_u64()
+    let total = chars * 6u64 * s
+    let w = if total > s { total - s } else { 0u64 }
+    w.to_u32()
+}
+
+priv fn fnt_stamp_glyph_rgb(mut img: RgbImage, g: [u8; 7], gx: i64, top: i64, scale: i64, color: [u8; 3]) {
+    let width = img.width.to_i64()
+    let height = img.height.to_i64()
+    let wu = img.width.to_u64()
+    let row: u64 = 0u64
+    while row < 7u64 {
+        let bits = g[row]
+        let col: i64 = 0i64
+        while col < 5i64 {
+            let shift = (4i64 - col).to_u32()
+            if (bits.to_u32() & (1u32 << shift)) != 0u32 {
+                let px = gx + col * scale
+                let py = top + row.to_i64() * scale
+                let x0 = if px < 0i64 { 0i64 } else { px }
+                let y0 = if py < 0i64 { 0i64 } else { py }
+                let ex = px + scale
+                let ey = py + scale
+                let x1 = if ex > width { width } else { ex }
+                let y1 = if ey > height { height } else { ey }
+                if x0 < x1 && y0 < y1 {
+                    let yy = y0
+                    while yy < y1 {
+                        let base = yy.to_u64() * wu
+                        let xx = x0
+                        while xx < x1 {
+                            let idx = (base + xx.to_u64()) * 3u64
+                            img.data[idx] = color[0]
+                            img.data[idx + 1u64] = color[1]
+                            img.data[idx + 2u64] = color[2]
+                            xx += 1i64
+                        }
+                        yy += 1i64
+                    }
+                }
+            }
+            col += 1i64
+        }
+        row += 1u64
+    }
+}
+
+/// Stamp folded text with its top-left corner at (x, y), clipped to img bounds.
+pub fn font_draw_text_rgb(mut img: RgbImage, x: i32, y: i32, text: str, scale: u32, color: [u8; 3]) {
+    if scale == 0u32 {
+        return
+    }
+    let folded = font_normalize(text)
+    let s64 = scale.to_i64()
+    let advance = 6i64 * s64
+    let left = x.to_i64()
+    let top = y.to_i64()
+    let ci: i64 = 0i64
+    for ch in folded.chars() {
+        let cp: u32 = ch
+        let gx = left + ci * advance
+        let rows: Option<[u8; 7]> = glyph(cp)
+        if rows is .Some(g) {
+            fnt_stamp_glyph_rgb(mut img, g, gx, top, s64, color)
+        } else if glyph(63u32) is .Some(q) {
+            fnt_stamp_glyph_rgb(mut img, q, gx, top, s64, color)
+        }
+        ci += 1i64
+    }
+}
+
+priv fn fnt_stamp_glyph_rgba(mut img: RgbaImage, g: [u8; 7], gx: i64, top: i64, scale: i64, color: [u8; 4]) {
+    let width = img.width.to_i64()
+    let height = img.height.to_i64()
+    let wu = img.width.to_u64()
+    let row: u64 = 0u64
+    while row < 7u64 {
+        let bits = g[row]
+        let col: i64 = 0i64
+        while col < 5i64 {
+            let shift = (4i64 - col).to_u32()
+            if (bits.to_u32() & (1u32 << shift)) != 0u32 {
+                let px = gx + col * scale
+                let py = top + row.to_i64() * scale
+                let x0 = if px < 0i64 { 0i64 } else { px }
+                let y0 = if py < 0i64 { 0i64 } else { py }
+                let ex = px + scale
+                let ey = py + scale
+                let x1 = if ex > width { width } else { ex }
+                let y1 = if ey > height { height } else { ey }
+                if x0 < x1 && y0 < y1 {
+                    let yy = y0
+                    while yy < y1 {
+                        let base = yy.to_u64() * wu
+                        let xx = x0
+                        while xx < x1 {
+                            let idx = (base + xx.to_u64()) * 4u64
+                            img.data[idx] = color[0]
+                            img.data[idx + 1u64] = color[1]
+                            img.data[idx + 2u64] = color[2]
+                            img.data[idx + 3u64] = color[3]
+                            xx += 1i64
+                        }
+                        yy += 1i64
+                    }
+                }
+            }
+            col += 1i64
+        }
+        row += 1u64
+    }
+}
+
+/// Stamp folded text with its top-left corner at (x, y), clipped to img bounds.
+pub fn font_draw_text_rgba(mut img: RgbaImage, x: i32, y: i32, text: str, scale: u32, color: [u8; 4]) {
+    if scale == 0u32 {
+        return
+    }
+    let folded = font_normalize(text)
+    let s64 = scale.to_i64()
+    let advance = 6i64 * s64
+    let left = x.to_i64()
+    let top = y.to_i64()
+    let ci: i64 = 0i64
+    for ch in folded.chars() {
+        let cp: u32 = ch
+        let gx = left + ci * advance
+        let rows: Option<[u8; 7]> = glyph(cp)
+        if rows is .Some(g) {
+            fnt_stamp_glyph_rgba(mut img, g, gx, top, s64, color)
+        } else if glyph(63u32) is .Some(q) {
+            fnt_stamp_glyph_rgba(mut img, q, gx, top, s64, color)
+        }
+        ci += 1i64
+    }
+}

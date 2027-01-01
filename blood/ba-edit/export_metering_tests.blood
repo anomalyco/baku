@@ -1,0 +1,520 @@
+namespace ba_edit
+
+// Runtime tests for take/audio export and metering requests.
+
+priv fn emt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn emt_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail ba_edit.err("io error") }
+}
+
+priv fn emt_write(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { Error } {
+    let v = data.to_vec()
+    std.sys.Fs.write(path, v) catch { std.sys.IoError { .. } => fail ba_edit.err("io error") }
+}
+
+priv fn emt_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail ba_edit.err("io error") }
+}
+
+priv fn emt_dir_count(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => fail ba_edit.err("io error") }
+    entries.len()
+}
+
+priv fn emt_read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    ba_edit.j_parse_bytes(emt_read(path)?.view_of())?
+}
+
+priv fn emt_err<T>(r: Result<T, Error>) -> str {
+    match r {
+        .Err(e) => e.message.clone(),
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn emt_receipt_audio(receipt: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    let audio_opt = ba_edit.j_get(receipt, "audio")
+    match audio_opt {
+        .None => {
+            assert false
+            Vec.new<std.json.Value>()
+        },
+        .Some(av) => {
+            if av.is_array() {
+                return ba_edit.j_as_arr(av)?
+            }
+            let inner = ba_edit.j_req(av, "audio")?
+            ba_edit.j_as_arr(inner)?
+        }
+    }
+}
+
+priv fn emt_media_ok() -> bool needs { std.sys.Env, ba_edit.codec.EditMedia } {
+    if ba_edit.codec.is_available() {
+        return true
+    }
+    let req = match std.sys.Env.var("BAKU_REQUIRE_MEDIA") {
+        .Some(v) => v,
+        .None => ""
+    }
+    if req == "1" {
+        assert false
+    }
+    false
+}
+
+priv fn emt_get(root: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("action", ba_edit.j_str("get")))
+    pairs.push(("args", args.clone()))
+    ba_edit.request(root, ba_edit.j_obj(move pairs)) catch {
+        Error { message } => fail ba_edit.err(message.clone())
+    }
+}
+
+priv fn emt_get_rev0(root: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("action", ba_edit.j_str("get")))
+    pairs.push(("rev", ba_edit.j_u64(0u64)))
+    pairs.push(("args", args.clone()))
+    ba_edit.request(root, ba_edit.j_obj(move pairs)) catch {
+        Error { message } => fail ba_edit.err(message.clone())
+    }
+}
+
+priv fn emt_get_with_wav(root: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let a = args.clone()
+    ba_edit.j_set(mut a, "wav", ba_edit.j_str("voice.m4a"))
+    emt_get(root, a)?
+}
+
+priv fn emt_op(text: str) -> Op fails { Error } {
+    Op.from_json(ba_edit.j_parse(text)?)?
+}
+
+priv fn emt_write_i16_wav(path: str, value: i16, count: u64) -> () needs { std.sys.Fs } fails { Error } {
+    let samples = Vec.filled<i16>(count, value)
+    let bytes = ba_edit.wav_encode_pcm16(samples.view_of(), 1u16, 48000u32)?
+    emt_write(path, bytes.view_of())?
+}
+
+priv fn emt_export_first_audio(p: Project, out: str) -> Vec<u8> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    p.export_take(out, .None)?
+    let take = emt_read_json(ba_edit.path_join(out, "take.json"))?
+    let audio = ba_edit.j_as_arr(ba_edit.j_req(take, "audio")?)?
+    assert audio.len() >= 2u64
+    assert ba_edit.j_req_str(audio[0].clone(), "id")? == "a"
+    assert ba_edit.j_req_str(audio[1].clone(), "id")? == "b"
+    assert ba_edit.j_req_str(audio[0].clone(), "sha256")? == ba_edit.j_req_str(audio[1].clone(), "sha256")?
+    let first_path = ba_edit.path_join(out.clone(), ba_edit.j_req_str(audio[0].clone(), "path")?)
+    emt_read(first_path)?
+}
+
+test "emt aligned stems and source events" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("emt-export")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        emt_write_i16_wav(ba_edit.path_join(root, "input.wav"), 8192i16, 52000u64)?
+        let fixture = r#"{"schema":"baku.edit/1","canvas":[32,24],"rate":[30000,1001],
+        "shots":{"hit":{"pick":"v2","takes":{"v2":{"available":[-2,5],
+            "source":{"kind":"solid","rgb":[255,128,0]},
+            "events":[{"id":"tap","source_frame":0,"kind":"hit","sub_frame_ppm":654321,"sample_offset":-37,
+                "world_pos_mm":[100,-200,300],"uv_ppm":[0,1000000],"intensity_ppm":1000000,"tags":["impact"]}]}}}},
+        "clips":[{"id":"a","at":[0,4],"shot":"hit","source_in":-1},
+                 {"id":"hold","at":[4,31],"shot":"hit","source_in":0,"ramp":[[0,0],[27,0]]}],
+        "stems":[{"id":"speech","source":"input.wav","role":"dialogue","at":47850,"samples":200},
+                 {"id":"bed","source":"input.wav","role":"music","at":-21,"fade_in":42,"samples":51000,"pan":-1,
+                    "automation":{"gain":[{"at":0,"value":0.5},{"at":48000,"value":1.0}]},
+                    "duck":{"key":"speech","duck_db":-12,"attack_ms":1,"release_ms":10,"hold_ms":1}}]}"#
+        p.init(Timeline.from_json(ba_edit.j_parse(fixture)?)?)?
+        let out = ba_edit.path_join(root, "handoff")
+        let stale: Result<std.json.Value, Error> = try p.export_take(out, .Some(1u64))
+        assert stale.is_err()
+        assert !emt_exists(out)?
+        let reply = p.export_take(out, .Some(0u64))?
+        let doc = emt_read_json(ba_edit.path_join(out, "sources.json"))?
+        let tree = ba_edit.j_req_str(reply, "path")?
+        let take = emt_read_json(ba_edit.path_join(tree, "take.json"))?
+        let shot = emt_read_json(ba_edit.path_join(ba_edit.path_join(tree, "shot-0"), "take.json"))?
+        assert ba_edit.j_req_i32(shot, "frame_origin")? == -2i32
+        let shot_events = ba_edit.j_as_arr(ba_edit.j_req(shot, "events")?)?
+        assert ba_edit.j_req_i32(shot_events[0].clone(), "source_frame")? == 0i32
+        let doc_clips = ba_edit.j_as_arr(ba_edit.j_req(doc, "clips")?)?
+        assert ba_edit.j_req_i32(doc_clips[0].clone(), "source_in")? == -1i32
+        let at = ba_edit.j_as_u32_pair(ba_edit.j_req(doc_clips[1].clone(), "at")?)?
+        assert at[0] == 4u32 && at[1] == 31u32
+        let exr_path = ba_edit.path_join(ba_edit.path_join(tree, "shot-0"), "0.exr")
+        let exr_bytes = emt_read(exr_path)?
+        let dec = ba_imaging.exr_io.read_exr_rgba_from_bytes(exr_bytes.view_of(), .None) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("exr read failed")
+        }
+        assert dec.pixels.len() > 0u64
+        let px = dec.pixels[0]
+        assert px[0] == 1.0f32
+        assert px[2] == 0.0f32
+        assert px[3] == 1.0f32
+        assert std.f32.abs(px[1] - 0.21586f32) < 0.0001f32
+        let meta = ba_imaging.exr_io.parse_exr_meta(exr_bytes.view_of()) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("exr meta failed")
+        }
+        assert meta.headers.len() > 0u64
+        let channels = meta.headers[0].channels
+        let ci: u64 = 0u64
+        while ci < channels.len() {
+            assert channels[ci].sample_type == .Half
+            ci += 1u64
+        }
+        let events = ba_edit.j_as_arr(ba_edit.j_req(take, "events")?)?
+        assert events.len() == 28u64
+        assert ba_edit.j_req_i32(events[27].clone(), "source_frame")? == 30i32
+        assert ba_edit.j_req_i32(events[27].clone(), "sample_offset")? == -37i32
+        let wp = ba_edit.j_as_arr(ba_edit.j_req(events[27].clone(), "world_pos_mm")?)?
+        assert ba_edit.j_as_i64(wp[0].clone())? == 100i64
+        assert ba_edit.j_as_i64(wp[1].clone())? == -200i64
+        assert ba_edit.j_as_i64(wp[2].clone())? == 300i64
+        let rate = ba_edit.j_as_u32_pair(ba_edit.j_req(take, "rate")?)?
+        assert rate[0] == 30000u32 && rate[1] == 1001u32
+        assert ba_edit.j_req_u32(events[0].clone(), "sub_frame_ppm")? == 654321u32
+
+        let t = p.snapshot()?
+        let n_i = t.samples()?
+        assert n_i >= 0i64
+        let n = n_i.to_u64()
+        let media = Map.new<str, Vec<f32>>()
+        media.insert("speech", Vec.filled<f32>(104000u64, 0.25f32))
+        media.insert("bed", Vec.filled<f32>(104000u64, 0.25f32))
+        let mix_state = ba_edit.mix.MixState.default()
+        let expected = ba_edit.mix.mix_block(
+            t.stems.view_of(),
+            media,
+            0u64,
+            n,
+            mut mix_state
+        )?
+        assert expected.max_duck_db > 10.0f32
+        let sum = Vec.filled<f32>(2u64 * n, 0.0f32)
+        let audio = ba_edit.j_as_arr(ba_edit.j_req(take, "audio")?)?
+        let ai: u64 = 0u64
+        while ai < audio.len() {
+            let row = audio[ai].clone()
+            let offset = ba_edit.j_req_i64(row, "start_offset_samples")?
+            assert offset == 0i64
+            let file = ba_edit.path_join(tree, ba_edit.j_req_str(row, "path")?)
+            assert ba_edit.j_req_str(row, "sha256")? == ba_edit.frames.file_hash(file)?
+            let wav_bytes = emt_read(file)?
+            let h = ba_edit.wav_probe_header(wav_bytes.view_of())?
+            assert h.bits_per_sample == 24u16
+            assert h.sample_rate == 48000u32
+            assert h.channels == 2u32
+            assert h.frames == ba_edit.j_req_u64(row, "samples")?
+            let id = ba_edit.j_req_str(row, "id")?
+            let total = h.frames * 2u64
+            let j: u64 = 0u64
+            while j < total {
+                let off = h.data_start + j * 3u64
+                let raw = wav_bytes[off].to_u32()
+                    | (wav_bytes[off + 1u64].to_u32() << 8u32)
+                    | (wav_bytes[off + 2u64].to_u32() << 16u32)
+                let v: i32 = if raw >= 0x800000u32 {
+                    (raw.to_i64() - 16777216i64).to_i32()
+                } else {
+                    raw.to_i32()
+                }
+                let tt = (j / 2u64).to_f64()
+                let depth = std.f64.pow(10.0f64, -12.0f64 / 20.0f64)
+                let attack = std.f64.exp(std.f64.clamp(tt - 47849.0f64, 0.0f64, 248.0f64) / -48.0f64)
+                let release = std.f64.exp(std.f64.max(tt - 48097.0f64, 0.0f64) / -480.0f64)
+                let duck = 1.0f64 - (1.0f64 - depth) * (1.0f64 - attack) * release
+                let fade = std.f64.min((tt + 21.0f64) / 42.0f64, 1.0f64)
+                let automation = 0.5f64 + 0.5f64 * std.f64.min((tt + 21.0f64) / 48000.0f64, 1.0f64)
+                let gain: f64 = if id == "bed" && j % 2u64 == 0u64 {
+                    duck * fade * automation
+                } else if id == "speech" && tt >= 47850.0f64 && tt < 48050.0f64 {
+                    1.0f64
+                } else {
+                    0.0f64
+                }
+                let want = std.f64.round(gain * 2097152.0f64).to_i32()
+                assert v == want
+                let record = j.to_i64() - 2i64 * offset
+                if record >= 0i64 && record.to_u64() < sum.len() {
+                    let idx_r = record.to_u64()
+                    sum[idx_r] += v.to_f32() / 8388608.0f32
+                }
+                j += 1u64
+            }
+            ai += 1u64
+        }
+        assert sum.len() == expected.pcm.len()
+        let si: u64 = 0u64
+        while si < sum.len() {
+            assert std.f32.abs(sum[si] - expected.pcm[si]) < 0.00000025f32
+            si += 1u64
+        }
+        let exists_bad: Result<std.json.Value, Error> = try p.export_take(out, .None)
+        assert exists_bad.is_err()
+        let doc_again = emt_read_json(ba_edit.path_join(out, "sources.json"))?
+        assert ba_edit.j_encode(doc) == ba_edit.j_encode(doc_again)
+    }
+}
+
+test "emt cached taps follow the dry dialogue bus and repair corruption" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("emt-taps")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        emt_write_i16_wav(ba_edit.path_join(root, "source.wav"), 8192i16, 48000u64)?
+        let fixture = r#"{
+            "schema":"baku.edit/1","canvas":[32,24],"rate":[24,1],
+            "shots":{"s":{"pick":"v","takes":{"v":{"available":[0,24],"source":{"kind":"solid","rgb":[45,90,125]}}}}},
+            "clips":[{"id":"a","shot":"s","at":[0,24]}],
+            "stems":[
+                {"id":"z","role":"dialogue","source":"source.wav","at":24000,"samples":12000},
+                {"id":"b","role":"music","source":"source.wav","at":73,"samples":47000,
+                 "fx":[{"kind":"denoise"}],"duck":{"duck_db":-12,"attack":0,"release":0,"hold_ms":0}},
+                {"id":"a","role":"music","source":"source.wav","at":73,"samples":47000,
+                 "fx":[{"kind":"denoise"}],"duck":{"key":"z","duck_db":-12,"attack":0,"release":0,"hold_ms":0}}
+            ]
+        }"#
+        p.init(Timeline.from_json(ba_edit.j_parse(fixture)?)?)?
+        let original = emt_export_first_audio(p, ba_edit.path_join(root, "cold"))?
+        let solo = ba_edit.path_join(root, "solo")
+        let ids = Vec.new<str>()
+        ids.push("a")
+        let receipt = p.export_audio(solo, .None, ids.view_of())?
+        let rows = emt_receipt_audio(receipt)?
+        assert rows.len() == 1u64
+        assert emt_dir_count(solo)? == 2u64
+        let solo_row = rows[0].clone()
+        let solo_path = ba_edit.path_join(solo.clone(), ba_edit.j_req_str(solo_row, "path")?)
+        assert emt_bytes_eq(emt_read(solo_path)?.view_of(), original.view_of())
+        let warm = emt_export_first_audio(p, ba_edit.path_join(root, "warm"))?
+        assert emt_bytes_eq(original.view_of(), warm.view_of())
+        let objects = ba_edit.path_join(root, ".baku-edit/objects")
+        let entries = std.sys.Fs.list(objects)?
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let obj_path = ba_edit.path_join(objects, entries[ei].name.clone())
+            emt_write(obj_path, b"damaged")?
+            ei += 1u64
+        }
+        let repair = emt_export_first_audio(p, ba_edit.path_join(root, "repair"))?
+        assert emt_bytes_eq(original.view_of(), repair.view_of())
+        let shift = Vec.new<Op>()
+        shift.push(emt_op(r#"{"op":"stem.set","stem":{
+            "id":"z","role":"dialogue","source":"source.wav","at":0,"samples":12000
+        }}"#)?)
+        p.apply(0u64, "shift", shift)?
+        let shifted = emt_export_first_audio(p, ba_edit.path_join(root, "shifted"))?
+        assert !emt_bytes_eq(original.view_of(), shifted.view_of())
+    }
+}
+
+test "emt audio only does not resolve unrendered scene handles" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("emt-audio")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let p = Project.open(root)?
+        let frozen = ba_edit.frames.Frozen.new(
+            [32u32, 24u32],
+            ba_edit.j_str("missing"),
+            ba_edit.j_str("no-renderer")
+        )?
+        let base = Timeline.from_json(ba_edit.j_parse(r#"{
+            "schema":"baku.edit/1","rate":[24,1],"canvas":[32,24],
+            "shots":{"s":{"pick":"v","takes":{"v":{"available":[0,24],"source":{"kind":"solid","rgb":[1,2,3]}}}}},
+            "clips":[{"id":"a","shot":"s","at":[0,24]}]
+        }"#)?)?
+        let shots = base.shots.clone()
+        let shot = shots.get_str("s")?
+        let takes = shot.takes.clone()
+        let take = takes.get_str("v")?
+        take.source = Source.Scene { frozen: frozen }
+        takes.insert("v", take)
+        shot.takes = takes
+        shots.insert("s", shot)
+        base.shots = shots
+        p.init(base)?
+        let out = ba_edit.path_join(root, "audio")
+        let no_ids = Vec.new<str>()
+        let stale: Result<std.json.Value, Error> = try p.export_audio(out, .Some(1u64), no_ids.view_of())
+        assert stale.is_err()
+        assert !emt_exists(out)?
+        let receipt = p.export_audio(out, .Some(0u64), no_ids.view_of())?
+        let rows = emt_receipt_audio(receipt)?
+        assert rows.is_empty()
+        assert emt_dir_count(out)? == 1u64
+        assert emt_exists(ba_edit.path_join(out, "audio.json"))?
+        assert !emt_exists(ba_edit.path_join(root, ".baku-edit/source"))?
+        let full: Result<std.json.Value, Error> = try p.export_take(ba_edit.path_join(root, "full"), .None)
+        assert full.is_err()
+    }
+}
+
+test "emt compressed windows are read only and validate clocks" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !emt_media_ok() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("emt-windows")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let b64_bytes = std.bytes.of_str(TONE_M4A_B64.clone())
+        let m4a = std.enc.base64_decode_vec(b64_bytes.view_of(), .Standard) catch {
+            std.Malformed { .. } => fail ba_edit.err("invalid tone fixture")
+        }
+        assert m4a.len() == TONE_M4A_B64_LEN
+        emt_write(ba_edit.path_join(root, "voice.m4a"), m4a.view_of())?
+        let frames = emt_get_with_wav(root.clone(), ba_edit.j_parse(r#"{"windows":[[0,1],[1,2]],"unit":"frames","rate":[30000,1001]}"#)?)?
+        let fw = ba_edit.j_as_arr(ba_edit.j_req(frames, "windows")?)?
+        assert ba_edit.j_req_u64(fw[0].clone(), "end_sample")? == 1602u64
+        assert ba_edit.j_req_u64(fw[1].clone(), "start_sample")? == 1602u64
+        assert ba_edit.j_req_u64(fw[1].clone(), "end_sample")? == 3203u64
+        let seconds = emt_get_with_wav(root.clone(), ba_edit.j_parse(r#"{"windows":[[0,0.25],[0.25,0.5],[0.5,0.6]],"unit":"seconds"}"#)?)?
+        let step = emt_get_with_wav(root.clone(), ba_edit.j_parse(r#"{"step_ms":250}"#)?)?
+        assert ba_edit.j_encode(seconds) == ba_edit.j_encode(step)
+        let sw = ba_edit.j_as_arr(ba_edit.j_req(seconds, "windows")?)?
+        assert ba_edit.j_req_u64(sw[2].clone(), "end_sample")? == 28800u64
+        let bads = [
+            r#"{"step_ms":0}"#,
+            r#"{"step_ms":1.1}"#,
+            r#"{"step_ms":18446744073709551615}"#,
+            r#"{"windows":[[0,12]],"step_ms":1}"#,
+            r#"{"windows":[[0.5,1]]}"#,
+            r#"{"windows":[[-1,2]]}"#,
+            r#"{"windows":[[1,1]]}"#,
+            r#"{"windows":[[2,1]]}"#,
+            r#"{"windows":[[0,1]],"unit":"frames"}"#,
+            r#"{"windows":[[0,1]],"unit":"ms"}"#,
+            r#"{"windows":[[0,1e100]],"unit":"seconds"}"#,
+            r#"{"windows":[[0,64000000],[0,1]]}"#
+        ]
+        let i: u64 = 0u64
+        while i < bads.len() {
+            let args = ba_edit.j_parse(bads[i].clone())?
+            let r: Result<std.json.Value, Error> = try emt_get_with_wav(root, args)
+            assert r.is_err()
+            i += 1u64
+        }
+        assert !emt_exists(ba_edit.path_join(root, ".baku-edit"))?
+    }
+}
+
+test "emt master windows use record clock and post sum gain" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("emt-master")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let samples = Vec.with_capacity<i16>(4u64)
+        samples.push(-32768i16)
+        samples.push(0i16)
+        samples.push(32767i16)
+        samples.push(0i16)
+        let wav_bytes = ba_edit.wav_encode_pcm16(samples.view_of(), 1u16, 48000u32)?
+        emt_write(ba_edit.path_join(root, "in.wav"), wav_bytes.view_of())?
+        let p = Project.open(root)?
+        let fixture = r#"{
+            "schema":"baku.edit/1","rate":[30,1],"canvas":[32,32],
+            "shots":{"a":{"pick":"v","takes":{"v":{"available":[0,4],"source":{"kind":"solid","rgb":[80,90,100]}}}}},
+            "clips":[{"id":"a","shot":"a","at":[0,4]}],
+            "stems":[{"id":"hit","source":"in.wav","at":1598}],
+            "mastering":{"gain_ratio":[1,2]}
+        }"#
+        p.init(Timeline.from_json(ba_edit.j_parse(fixture)?)?)?
+        let windows = emt_get_rev0(root.clone(), ba_edit.j_parse(r#"{"mix":true,"unit":"frames","windows":[[0,1],[1,2],[2,4]]}"#)?)?
+        let rows = ba_edit.j_as_arr(ba_edit.j_req(windows, "windows")?)?
+        assert rows.len() == 3u64
+        assert ba_edit.j_req_u64(rows[0].clone(), "peak_sample")? == 1598u64
+        assert ba_edit.j_req_u64(rows[1].clone(), "peak_sample")? == 0u64
+        assert ba_edit.j_req_u64(rows[1].clone(), "timeline_peak_sample")? == 1600u64
+        assert ba_edit.j_req_u64(rows[1].clone(), "clipped_samples")? == 0u64
+        assert ba_edit.j_is_null(ba_edit.j_req(rows[2].clone(), "dbtp")?)
+        assert ba_edit.j_is_null(ba_edit.j_req(rows[2].clone(), "rms_dbfs")?)
+        let expected = ba_edit.meter.measure([-0.5f32, -0.5f32, 0.0f32, 0.0f32])?
+        let got_tp = ba_edit.j_as_f64(ba_edit.j_req(rows[0].clone(), "dbtp")?)?
+        match expected.true_peak_dbtp {
+            .Some(v) => assert got_tp == v,
+            .None => assert false
+        }
+        let mono = emt_get(root.clone(), ba_edit.j_parse(r#"{"audio":"in.wav","windows":[[0,4],[1,2],[2,3]]}"#)?)?
+        let mrows = ba_edit.j_as_arr(ba_edit.j_req(mono, "windows")?)?
+        assert ba_edit.j_req_u64(mrows[0].clone(), "clipped_samples")? == 2u64
+        assert ba_edit.j_is_null(ba_edit.j_req(mrows[1].clone(), "dbtp")?)
+        assert ba_edit.j_req_u64(mrows[2].clone(), "clipped_samples")? == 1u64
+        let bad1 = ba_edit.j_parse(r#"{"mix":true,"meter":true,"stem_ids":["bad"]}"#)?
+        let r1: Result<std.json.Value, Error> = try emt_get_rev0(root, bad1)
+        assert r1.is_err()
+        let bad2 = ba_edit.j_parse(r#"{"mix":true,"meter":true,"stem_ids":["hit","hit"]}"#)?
+        let r2: Result<std.json.Value, Error> = try emt_get_rev0(root, bad2)
+        assert r2.is_err()
+        let bad3 = ba_edit.j_parse(r#"{"mix":true,"meter":true,"step_ms":1}"#)?
+        let r3: Result<std.json.Value, Error> = try emt_get_rev0(root, bad3)
+        assert r3.is_err()
+        assert !emt_exists(ba_edit.path_join(root, ".baku-edit/objects"))?
+    }
+}
+
+test "emt late short cue keeps full clock without printing silence" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("emt-tick")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let samples = Vec.filled<i16>(14400u64, 0i16)
+        samples[14399u64] = -32768i16
+        let wav_bytes = ba_edit.wav_encode_pcm16(samples.view_of(), 1u16, 48000u32)?
+        emt_write(ba_edit.path_join(root, "tick.wav"), wav_bytes.view_of())?
+        let p = Project.open(root)?
+        let fixture = r#"{
+            "schema":"baku.edit/1","rate":[30,1],"canvas":[32,32],
+            "shots":{"a":{"pick":"v","takes":{"v":{"available":[0,3400],"source":{"kind":"solid","rgb":[80,90,100]}}}}},
+            "clips":[{"id":"a","shot":"a","at":[0,3400]}],
+            "stems":[{"id":"tick","role":"sfx","source":"tick.wav","at":2160000}]
+        }"#
+        p.init(Timeline.from_json(ba_edit.j_parse(fixture)?)?)?
+        let reply = emt_get(root.clone(), ba_edit.j_parse(r#"{"mix":true,"meter":true}"#)?)?
+        let stems = ba_edit.j_as_arr(ba_edit.j_req(reply, "stems")?)?
+        let tick = stems[0].clone()
+        assert ba_edit.j_req_u64(tick, "start_sample")? == 2160000u64
+        assert ba_edit.j_req_u64(tick, "active_samples")? == 14400u64
+        assert ba_edit.j_req_u64(tick, "end_sample")? == 2174400u64
+        assert ba_edit.j_req_u64(tick, "peak_sample")? == 2174399u64
+        assert ba_edit.j_req_u64(tick, "clipped_samples")? == 2u64
+        let rms = ba_edit.j_as_f64(ba_edit.j_req(tick, "rms_dbfs")?)?
+        assert std.f64.abs(rms + 10.0f64 * std.f64.log10(5440000.0f64)) < 1e-10f64
+        let active_rms = ba_edit.j_as_f64(ba_edit.j_req(tick, "active_rms_dbfs")?)?
+        assert std.f64.abs(active_rms + 10.0f64 * std.f64.log10(14400.0f64)) < 1e-10f64
+        assert !emt_exists(ba_edit.path_join(root, ".baku-edit/objects"))?
+    }
+}
+
+test "emt tiny step rejects excessive window count" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let td = std.r#test.TempDir.with_prefix("emt-step")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        emt_write_i16_wav(ba_edit.path_join(root, "silence.wav"), 0i16, 196609u64)?
+        let r: Result<std.json.Value, Error> = try emt_get(root.clone(), ba_edit.j_parse(r#"{"audio":"silence.wav","step_ms":1}"#)?)
+        let msg = emt_err(r)
+        assert std.text.contains(msg, "4096")
+    }
+}

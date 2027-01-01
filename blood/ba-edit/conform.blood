@@ -1,0 +1,763 @@
+namespace ba_edit
+
+// Lower a compact conform to ordinary pinned takes, retime knots and a stem.
+// No new playback, cache or codec path.
+
+pub struct Conform {
+    pub rate: ba_edit.time.Rate
+    pub grade: Grade
+    pub canvas: Option<[u32; 2]>
+    pub clips: Vec<ConformPlacement>
+    pub audio: Option<ConformAudio>
+    pub hold_until_audio_end: bool
+    pub mastering: Option<Mastering>
+}
+
+pub struct ConformPlacement {
+    pub images: Option<PngImages>
+    pub still: Option<str>
+    pub range: Option<[u32; 2]>
+    pub frames_per_image: Option<u32>
+    pub hold_frames: Option<u32>
+    pub duration: Option<u32>
+}
+
+pub struct ConformAudio {
+    pub path: str
+    pub trim_start: f64
+    pub trim_end: Option<f64>
+    pub fade_out_ms: u32
+    pub pad_to_video: Option<bool>
+}
+
+pub fn Conform.from_json(v: std.json.Value) -> Conform fails { Error } {
+    j_deny_unknown(
+        v,
+        ["rate", "grade", "canvas", "clips", "audio", "hold_until_audio_end", "mastering"],
+        "conform"
+    )?
+    let rate: ba_edit.time.Rate = if j_get(v, "rate") is .Some(rv) {
+        ba_edit.time.Rate.from_json(rv)?
+    } else {
+        ba_edit.time.Rate.default()
+    }
+    let grade: Grade = if j_get(v, "grade") is .Some(gv) {
+        Grade.from_json(gv)?
+    } else {
+        Grade.default()
+    }
+    let canvas: Option<[u32; 2]> = if j_get(v, "canvas") is .Some(cv) {
+        if j_is_null(cv) {
+            .None
+        } else {
+            .Some(j_as_u32_pair(cv)?)
+        }
+    } else {
+        .None
+    }
+    let clips_v = j_req(v, "clips")?
+    let clip_vals = j_as_arr(clips_v)?
+    let clips = Vec.with_capacity<ConformPlacement>(clip_vals.len())
+    let ci: u64 = 0u64
+    while ci < clip_vals.len() {
+        clips.push(cnf_placement_from_json(clip_vals[ci].clone())?)
+        ci += 1u64
+    }
+    let audio: Option<ConformAudio> = if j_get(v, "audio") is .Some(av) {
+        if j_is_null(av) {
+            .None
+        } else {
+            .Some(cnf_audio_from_json(av)?)
+        }
+    } else {
+        .None
+    }
+    let hold: bool = if j_get(v, "hold_until_audio_end") is .Some(hv) {
+        j_as_bool(hv)?
+    } else {
+        false
+    }
+    let mastering: Option<Mastering> = if j_get(v, "mastering") is .Some(mv) {
+        if j_is_null(mv) {
+            .None
+        } else {
+            .Some(Mastering.from_json(mv)?)
+        }
+    } else {
+        .None
+    }
+    Conform {
+        rate: rate,
+        grade: grade,
+        canvas: canvas,
+        clips: clips,
+        audio: audio,
+        hold_until_audio_end: hold,
+        mastering: mastering
+    }
+}
+
+priv fn cnf_placement_from_json(v: std.json.Value) -> ConformPlacement fails { Error } {
+    j_deny_unknown(
+        v,
+        ["images", "still", "range", "frames_per_image", "hold_frames", "duration"],
+        "placement"
+    )?
+    let images: Option<PngImages> = if j_get(v, "images") is .Some(iv) {
+        if j_is_null(iv) {
+            .None
+        } else {
+            .Some(PngImages.from_json(iv)?)
+        }
+    } else {
+        .None
+    }
+    let still = j_opt_str(v, "still")?
+    let range: Option<[u32; 2]> = if j_get(v, "range") is .Some(rv) {
+        if j_is_null(rv) {
+            .None
+        } else {
+            .Some(j_as_u32_pair(rv)?)
+        }
+    } else {
+        .None
+    }
+    let frames_per_image = j_opt_u32(v, "frames_per_image")?
+    let hold_frames = j_opt_u32(v, "hold_frames")?
+    let duration = j_opt_u32(v, "duration")?
+    ConformPlacement {
+        images: images,
+        still: still,
+        range: range,
+        frames_per_image: frames_per_image,
+        hold_frames: hold_frames,
+        duration: duration
+    }
+}
+
+priv fn cnf_audio_from_json(v: std.json.Value) -> ConformAudio fails { Error } {
+    j_deny_unknown(
+        v,
+        ["path", "trim_start", "trim_end", "fade_out_ms", "pad_to_video"],
+        "audio"
+    )?
+    let path = j_req_str(v, "path")?
+    let trim_start: f64 = if j_get(v, "trim_start") is .Some(tv) {
+        j_as_f64(tv)?
+    } else {
+        0.0f64
+    }
+    let trim_end = j_opt_f64(v, "trim_end")?
+    let fade_out_ms: u32 = if j_get(v, "fade_out_ms") is .Some(fv) {
+        j_as_u32(fv)?
+    } else {
+        0u32
+    }
+    let pad_to_video = j_opt_bool(v, "pad_to_video")?
+    ConformAudio {
+        path: path,
+        trim_start: trim_start,
+        trim_end: trim_end,
+        fade_out_ms: fade_out_ms,
+        pad_to_video: pad_to_video
+    }
+}
+
+priv fn cnf_to_slash(path: str) -> str {
+    std.text.replace_ascii_byte(path, 92u8, 47u8)
+}
+
+priv fn cnf_split_last(path: str) -> (str, str) {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            return (path[0u64..i].clone(), path[i + 1u64..n].clone())
+        }
+    }
+    ("", path.clone())
+}
+
+priv fn cnf_has_wildcard(pattern: str) -> bool {
+    let i: u64 = 0u64
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == 42u8 || b == 63u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cnf_abs_glob(path: str) -> bool {
+    if path.len() == 0u64 {
+        return false
+    }
+    let b0 = path.byte(0u64)
+    if b0 == 47u8 || b0 == 92u8 {
+        return true
+    }
+    if path.len() >= 2u64 && path.byte(1u64) == 58u8 {
+        let c = path.byte(0u64)
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cnf_image_ext(path: str) -> Option<str> {
+    let ext_opt = path_ext(path)
+    match ext_opt {
+        .Some(ext) => {
+            if std.text.eq_ignore_ascii_case(ext.clone(), "png") {
+                return .Some("png")
+            }
+            if std.text.eq_ignore_ascii_case(ext.clone(), "jpg") {
+                return .Some("jpg")
+            }
+            if std.text.eq_ignore_ascii_case(ext.clone(), "jpeg") {
+                return .Some("jpeg")
+            }
+            if std.text.eq_ignore_ascii_case(ext.clone(), "exr") {
+                return .Some("exr")
+            }
+            if std.text.eq_ignore_ascii_case(ext.clone(), "webp") {
+                return .Some("webp")
+            }
+            .None
+        },
+        .None => .None
+    }
+}
+
+priv fn cnf_png(path: str) -> bool {
+    match cnf_image_ext(path) {
+        .Some(ext) => ext == "png",
+        .None => false
+    }
+}
+
+priv fn cnf_supported(path: str) -> bool {
+    cnf_image_ext(path).is_some()
+}
+
+priv fn cnf_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path.clone())?) } catch { std.sys.IoError { .. } => .None }
+    match st_opt {
+        .Some(st) => st.kind is .Dir,
+        .None => false
+    }
+}
+
+priv fn cnf_cmp_file(
+    a: (Option<u32>, str),
+    b: (Option<u32>, str)
+) -> std.Ordering {
+    let ao = a.0
+    let bo = b.0
+    match (ao, bo) {
+        (.Some(x), .Some(y)) => {
+            if x < y {
+                return std.Ordering.Less
+            }
+            if x > y {
+                return std.Ordering.Greater
+            }
+        },
+        (.None, .Some(_)) => {
+            return std.Ordering.Less
+        },
+        (.Some(_), .None) => {
+            return std.Ordering.Greater
+        },
+        (.None, .None) => {}
+    }
+    std.text.cmp(a.1.clone(), b.1.clone())
+}
+
+priv fn cnf_range_ok(files: Vec<(Option<u32>, str)>, a: u32, b: u32) -> bool {
+    if !(a < b) {
+        return false
+    }
+    if files.len() != b.to_u64() - a.to_u64() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < files.len() {
+        let want: u32 = a + i.to_u32()
+        match files[i].0 {
+            .Some(f) => {
+                if f != want {
+                    return false
+                }
+            },
+            .None => {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cnf_any_png(rows: Vec<(Option<u32>, bool, str)>) -> bool {
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i].1 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cnf_all_png(images: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < images.len() {
+        if !cnf_png(images[i].clone()) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cnf_scan_dir(
+    root: str,
+    dir: str,
+    pattern: str,
+    range: Option<[u32; 2]>
+) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(root.clone()) catch {
+        e => fail io_err(e)
+    }
+    let all = Vec.new<(Option<u32>, bool, str)>()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let entry = entries[ei].clone()
+        let name: str = entry.name.clone()
+        let path: str = path_join(root, name.clone())
+        if cnf_supported(path.clone()) {
+            if !(entry.kind is .Dir) {
+                if ba_imaging.sequence.wildcard_match(pattern, name.clone()) {
+                    let frame: Option<u32> = match ba_imaging.sequence.frame_from_file_name(path.clone()) {
+                        .Some(v) => .Some(v.to_u32()),
+                        .None => .None
+                    }
+                    let keep: bool = if range is .Some(r) {
+                        let a = r[0]
+                        let b = r[1]
+                        match frame.clone() {
+                            .Some(f) => f >= a && f < b,
+                            .None => false
+                        }
+                    } else {
+                        true
+                    }
+                    if keep {
+                        let out_path: str = if dir.is_empty() {
+                            name.clone()
+                        } else {
+                            "${dir}/${name}"
+                        }
+                        all.push((frame, cnf_png(path.clone()), out_path))
+                    }
+                }
+            }
+        }
+        ei += 1u64
+    }
+    // Preserve the historical PNG directory behavior while allowing non-PNG-only folders.
+    let keep_png: bool = cnf_any_png(all)
+    let files = Vec.new<(Option<u32>, str)>()
+    let fi: u64 = 0u64
+    while fi < all.len() {
+        if !keep_png || all[fi].1 {
+            files.push((all[fi].0, all[fi].2.clone()))
+        }
+        fi += 1u64
+    }
+    files.sort_by { (a: (Option<u32>, str), b: (Option<u32>, str)) -> std.Ordering => cnf_cmp_file(a, b) }
+    if range is .Some(r) {
+        let a = r[0]
+        let b = r[1]
+        if !cnf_range_ok(files, a, b) {
+            fail err("expected exactly one image per frame in [${a},${b})")
+        }
+    }
+    let out = Vec.with_capacity<str>(files.len())
+    let oi: u64 = 0u64
+    while oi < files.len() {
+        out.push(files[oi].1.clone())
+        oi += 1u64
+    }
+    out
+}
+
+priv fn cnf_scan(
+    project: Project,
+    dir: str,
+    pattern: str,
+    range: Option<[u32; 2]>
+) -> Vec<str> needs { std.sys.Fs, ba_edit.EditOs } fails { Error } {
+    if dir.is_empty() {
+        let found = cnf_scan_dir(project.root.clone(), dir.clone(), pattern.clone(), range)?
+        if found.len() == 0u64 {
+            if project.media_root is .Some(mr) {
+                let mr_copy: str = mr.clone()
+                return cnf_scan_dir(mr_copy, dir, pattern, range)?
+            }
+        }
+        return found
+    }
+    let root = project.media(dir.clone())?
+    cnf_scan_dir(root, dir, pattern, range)?
+}
+
+pub fn PngImages.paths(
+    imgs: PngImages,
+    project: Project,
+    range: Option<[u32; 2]>
+) -> Vec<str> needs { std.sys.Fs, ba_edit.EditOs } fails { Error } {
+    let was_path: bool = match imgs.clone() {
+        .Path(_) => true,
+        .List(_) => false
+    }
+    let raw_keep: str = match imgs.clone() {
+        .Path(raw) => raw,
+        .List(_) => ""
+    }
+    let paths: Vec<str> = match imgs.clone() {
+        .List(list) => {
+            if range.is_some() {
+                fail err("range requires a directory or glob")
+            }
+            list
+        },
+        .Path(raw) => {
+            let raw_slash = cnf_to_slash(raw)
+            let (dir, pattern) = cnf_split_last(raw_slash.clone())
+            if cnf_has_wildcard(pattern.clone()) {
+                if cnf_abs_glob(raw_slash.clone()) {
+                    fail err("expected project-relative glob")
+                }
+                cnf_scan(project, dir, pattern, range)?
+            } else {
+                let media_path = project.media(raw_slash.clone())?
+                if cnf_is_dir(media_path) {
+                    cnf_scan(project, raw_slash.clone(), "*", range)?
+                } else {
+                    if range.is_some() {
+                        fail err("range requires a directory or glob")
+                    }
+                    let one = Vec.new<str>()
+                    one.push(move raw_slash)
+                    one
+                }
+            }
+        }
+    }
+    if paths.len() == 0u64 {
+        if was_path {
+            let primary = path_join(project.root.clone(), raw_keep.clone())
+            if project.media_root is .Some(mr) {
+                let mr_copy: str = mr.clone()
+                let fallback = path_join(mr_copy, raw_keep.clone())
+                fail err("no matching image files for '${raw_keep}' (searched '${primary}' and '${fallback}')")
+            }
+            fail err("no matching image files for '${raw_keep}' (searched '${primary}')")
+        }
+        fail err("expected at least one image file")
+    }
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let path = paths[i].clone()
+        if !cnf_supported(path.clone()) {
+            fail err("expected image path: ${path}")
+        }
+        i += 1u64
+    }
+    paths
+}
+
+priv fn cnf_trim_sample(seconds: f64) -> u64 fails { Error } {
+    if !std.f64.is_finite(seconds) || seconds < 0.0f64 {
+        fail err("invalid trim time in seconds")
+    }
+    std.f64.round(seconds * 48000.0f64).to_u64()
+}
+
+priv fn cnf_audio_stem(
+    a: ConformAudio,
+    p: Project
+) -> ba_edit.mix.Stem needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    // Read the length from the same content that pin_stem must accept.
+    let blob = p.ingest(a.path.clone())?
+    let file = p.media(blob.path.clone())?
+    let total = ba_edit.ingest.length(p, file, blob.sha256.clone())?
+    let start = cnf_trim_sample(a.trim_start)?
+    let end: u64 = match a.trim_end {
+        .Some(v) => cnf_trim_sample(v)?,
+        .None => total
+    }
+    if !(start < end && end <= total) {
+        fail err("trim must select a nonempty interval within the audio")
+    }
+    let fade_prod: u64 = a.fade_out_ms.to_u64() * 48u64
+    if fade_prod > 4294967295u64 {
+        fail err("fade overflow")
+    }
+    let st = ba_edit.mix.Stem.default()
+    st.id = "track"
+    st.role = ba_edit.mix.Role.Music
+    st.source = a.path.clone()
+    st.sha256 = blob.sha256.clone()
+    st.source_in = start
+    st.samples = end - start
+    st.fade_out = fade_prod.to_u32()
+    st
+}
+
+pub fn Conform.timeline(
+    c: Conform,
+    project: Project
+) -> Timeline needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let rate: ba_edit.time.Rate = c.rate
+    let cut = Timeline.default()
+    cut.rate = rate
+    cut.grade = c.grade
+    let canvas: [u32; 2] = match c.canvas.clone() {
+        .Some(v) => v,
+        .None => [1920u32, 1080u32]
+    }
+    cut.canvas = canvas
+    let mastering: Mastering = match c.mastering.clone() {
+        .Some(m) => m,
+        .None => Mastering.default()
+    }
+    cut.mastering = mastering
+    cut.validate()?
+    let count = c.clips.len()
+    if count == 0u64 {
+        fail err("expected at least one clip")
+    }
+    let audio: Option<ConformAudio> = c.audio.clone()
+    let track: Option<ba_edit.mix.Stem> = match audio.clone() {
+        .Some(a) => .Some(cnf_audio_stem(a, project)?),
+        .None => .None
+    }
+    let pad_to_video: bool = match audio.clone() {
+        .Some(a) => match a.pad_to_video {
+            .Some(b) => b,
+            .None => true
+        },
+        .None => true
+    }
+    let audio_end: u32 = if c.hold_until_audio_end {
+        let samples_u64: u64 = match track.clone() {
+            .Some(s) => s.samples,
+            .None => fail err("hold_until_audio_end requires audio")
+        }
+        if samples_u64 > 9223372036854775807u64 {
+            fail err("audio too long")
+        }
+        let samples: i64 = samples_u64.to_i64()
+        let f: i64 = ba_edit.time.Rate.nearest_frame(rate, samples)?
+        let at: i64 = ba_edit.time.Rate.sample(rate, f)?
+        let extra: i64 = if at < samples { 1i64 } else { 0i64 }
+        let total: i64 = ba_edit.checked_add_i64(f, extra)?
+        if total < 0i64 || total > 4294967295i64 {
+            fail err("audio end overflows frames")
+        }
+        total.to_u32()
+    } else {
+        0u32
+    }
+    let ci: u64 = 0u64
+    while ci < count {
+        let min_end: u32 = if ci + 1u64 == count { audio_end } else { 0u32 }
+        let pl: ConformPlacement = c.clips[ci].clone()
+        cnf_placement_append(pl, project, mut cut, min_end) catch {
+            e => fail err_ctx("clip ${ci + 1u64}", e)
+        }
+        ci += 1u64
+    }
+    let stems = Vec.new<ba_edit.mix.Stem>()
+    match track.clone() {
+        .Some(st) => {
+            let video_i64: i64 = cut.samples()?
+            if video_i64 < 0i64 {
+                fail err("negative picture duration")
+            }
+            let video: u64 = video_i64.to_u64()
+            if !(st.samples >= video || pad_to_video) {
+                fail err("audio shorter than picture; enable pad_to_video")
+            }
+            let final_samples: u64 = if st.samples < video { st.samples } else { video }
+            if !(st.fade_out.to_u64() <= final_samples) {
+                fail err("fade exceeds audible interval")
+            }
+            let fixed: ba_edit.mix.Stem = st
+            fixed.samples = final_samples
+            stems.push(move fixed)
+        },
+        .None => {}
+    }
+    cut.stems = stems
+    cut
+}
+
+priv fn cnf_placement_append(
+    pl: ConformPlacement,
+    project: Project,
+    mut cut: Timeline,
+    min_end: u32
+) -> () needs { std.sys.Fs, ba_edit.EditOs } fails { Error } {
+    let still: bool = pl.still.is_some()
+    let images: Vec<str> = if pl.images.is_some() && pl.still.is_none() {
+        let imgs: PngImages = match pl.images.clone() {
+            .Some(v) => v,
+            .None => PngImages.List(Vec.new<str>())
+        }
+        PngImages.paths(imgs, project, pl.range)?
+    } else if pl.images.is_none() && pl.still.is_some() && pl.range.is_none() && pl.frames_per_image.is_none() {
+        let st: str = match pl.still.clone() {
+            .Some(v) => v,
+            .None => ""
+        }
+        if !cnf_supported(st.clone()) {
+            fail err("expected image path: ${st}")
+        }
+        let one = Vec.new<str>()
+        one.push(move st)
+        one
+    } else {
+        fail err("choose images (optional range and frames_per_image) or still")
+    }
+    let n_u64 = images.len()
+    if n_u64 > 4294967295u64 {
+        fail err("too many images")
+    }
+    let n: u32 = n_u64.to_u32()
+    if n > 2147483647u32 {
+        fail err("too many images")
+    }
+    let n_i32: i32 = n.to_i32()
+    let each: u32 = match pl.frames_per_image {
+        .Some(v) => v,
+        .None => 1u32
+    }
+    let dur_some: bool = pl.duration.is_some()
+    let hold_some: bool = pl.hold_frames.is_some()
+    if each == 0u32 || (dur_some && hold_some) {
+        fail err("use positive frames_per_image and at most one of duration or hold_frames")
+    }
+    let natural_prod: u64 = n.to_u64() * each.to_u64()
+    if natural_prod > 4294967295u64 {
+        fail err("clip duration overflow")
+    }
+    let natural: u32 = natural_prod.to_u32()
+    let duration: u32 = if still {
+        match pl.duration {
+            .Some(d) => d,
+            .None => match pl.hold_frames {
+                .Some(h) => h,
+                .None => 1u32
+            }
+        }
+    } else {
+        match pl.duration {
+            .Some(d) => d,
+            .None => {
+                let hold: u32 = match pl.hold_frames {
+                    .Some(h) => h,
+                    .None => 0u32
+                }
+                let sum: u64 = natural.to_u64() + hold.to_u64()
+                if sum > 4294967295u64 {
+                    fail err("hold overflow")
+                }
+                sum.to_u32()
+            }
+        }
+    }
+    if duration < natural {
+        fail err("duration too short; use range to trim")
+    }
+    let start: u32 = Timeline.end(cut)
+    let end_raw_prod: u64 = start.to_u64() + duration.to_u64()
+    if end_raw_prod > 4294967295u64 {
+        fail err("cut overflow")
+    }
+    let end_raw: u32 = end_raw_prod.to_u32()
+    let end: u32 = if end_raw > min_end { end_raw } else { min_end }
+    let length: u32 = end - start
+    // The last source sample owns every remaining record frame. A flat
+    // final segment works even for a single still or a hold on twos.
+    let ramp = Vec.new<[i32; 2]>()
+    if each != 1u32 || length != natural {
+        ramp.push([0i32, 0i32])
+        if n > 1u32 {
+            let last_prod: u64 = (n - 1u32).to_u64() * each.to_u64()
+            if last_prod > 4294967295u64 {
+                fail err("clip duration overflow")
+            }
+            let last: u32 = last_prod.to_u32()
+            if last > 2147483647u32 {
+                fail err("clip duration overflow")
+            }
+            if n - 1u32 > 2147483647u32 {
+                fail err("too many images")
+            }
+            ramp.push([last.to_i32(), (n - 1u32).to_i32()])
+        }
+        if length > 2147483647u32 {
+            fail err("clip duration overflow")
+        }
+        if n - 1u32 > 2147483647u32 {
+            fail err("too many images")
+        }
+        ramp.push([length.to_i32(), (n - 1u32).to_i32()])
+    }
+    let id: str = "clip${cut.clips.len() + 1u64}"
+    let all_png: bool = cnf_all_png(images)
+    let source: Source = if all_png {
+        Source.Png {
+            images: PngImages.List(images.clone()),
+            range: .None
+        }
+    } else {
+        Source.Raster {
+            path: PngImages.List(images),
+            first: 0i32
+        }
+    }
+    let take = Take {
+        available: [0i32, n_i32],
+        source: source,
+        scene: .None,
+        scene_hash: .None,
+        events: Vec.new<SourceEvent>()
+    }
+    let takes = Map.new<str, Take>()
+    takes.insert("a", move take)
+    let shot = Shot {
+        pick: "a",
+        takes: takes
+    }
+    cut.shots.insert(id.clone(), move shot)
+    let clip = Clip {
+        id: id.clone(),
+        shot: id,
+        at: [start, end],
+        source_in: 0i32,
+        ramp: ramp,
+        beat: .None,
+        transition: .None
+    }
+    cut.clips.push(move clip)
+}

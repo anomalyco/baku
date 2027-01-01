@@ -1,0 +1,498 @@
+namespace ba_imaging
+
+// Shared types, checked arithmetic, endian/f16, path, and JSON-number helpers
+// for pure-Blood ba_imaging.
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+pub fn err(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+pub fn io_err(e: std.sys.IoError) -> Error {
+    Error { message: "${e.path}: ${e.kind}" }
+}
+
+pub fn io_err_ctx(ctx: str, e: std.sys.IoError) -> Error {
+    Error { message: "${ctx}: ${e.path}: ${e.kind}" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PngChannels {
+    Grey
+    Rgb
+    Rgba
+}
+
+@derive(Copy, Show)
+pub struct ImageStats {
+    pub width: u32
+    pub height: u32
+    pub mean_luma: f32
+    pub min_luma: f32
+    pub max_luma: f32
+    pub std_luma: f32
+    pub clipped_pct: f32
+    pub is_blank: bool
+}
+
+pub fn ImageStats.eq(a: ImageStats, b: ImageStats) -> bool {
+    a.width == b.width &&
+        a.height == b.height &&
+        a.mean_luma == b.mean_luma &&
+        a.min_luma == b.min_luma &&
+        a.max_luma == b.max_luma &&
+        a.std_luma == b.std_luma &&
+        a.clipped_pct == b.clipped_pct &&
+        a.is_blank == b.is_blank
+}
+
+@derive(Eq)
+pub struct RgbImage {
+    pub width: u32
+    pub height: u32
+    pub data: Vec<u8>
+}
+
+pub fn RgbImage.new(width: u32, height: u32) -> RgbImage fails { Error } {
+    let n = checked_mul3_u64(width.to_u64(), height.to_u64(), 3)?
+    RgbImage { width, height, data: Vec.filled(n, 0u8) }
+}
+
+pub fn RgbImage.from_pixel(width: u32, height: u32, px: [u8; 3]) -> RgbImage fails { Error } {
+    let count = checked_mul_u64(width.to_u64(), height.to_u64())?
+    let n = checked_mul_u64(count, 3)?
+    let data = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < count {
+        data.push(px[0])
+        data.push(px[1])
+        data.push(px[2])
+        i += 1
+    }
+    RgbImage { width, height, data }
+}
+
+pub fn RgbImage.from_raw(width: u32, height: u32, move data: Vec<u8>) -> RgbImage fails { Error } {
+    let n = checked_mul3_u64(width.to_u64(), height.to_u64(), 3)?
+    if data.len() != n {
+        fail err("RGB buffer length ${data.len()} does not match ${width}x${height}x3 (${n})")
+    }
+    RgbImage { width, height, data }
+}
+
+pub fn RgbImage.get_pixel(img: RgbImage, x: u32, y: u32) -> [u8; 3] {
+    let idx = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 3
+    [img.data[idx], img.data[idx + 1], img.data[idx + 2]]
+}
+
+pub fn RgbImage.put_pixel(mut img: RgbImage, x: u32, y: u32, px: [u8; 3]) {
+    let idx = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 3
+    img.data[idx] = px[0]
+    img.data[idx + 1] = px[1]
+    img.data[idx + 2] = px[2]
+}
+
+@derive(Eq)
+pub struct RgbaImage {
+    pub width: u32
+    pub height: u32
+    pub data: Vec<u8>
+}
+
+pub fn RgbaImage.new(width: u32, height: u32) -> RgbaImage fails { Error } {
+    let n = checked_mul3_u64(width.to_u64(), height.to_u64(), 4)?
+    RgbaImage { width, height, data: Vec.filled(n, 0u8) }
+}
+
+pub fn RgbaImage.from_pixel(width: u32, height: u32, px: [u8; 4]) -> RgbaImage fails { Error } {
+    let count = checked_mul_u64(width.to_u64(), height.to_u64())?
+    let n = checked_mul_u64(count, 4)?
+    let data = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < count {
+        data.push(px[0])
+        data.push(px[1])
+        data.push(px[2])
+        data.push(px[3])
+        i += 1
+    }
+    RgbaImage { width, height, data }
+}
+
+pub fn RgbaImage.from_raw(width: u32, height: u32, move data: Vec<u8>) -> RgbaImage fails { Error } {
+    let n = checked_mul3_u64(width.to_u64(), height.to_u64(), 4)?
+    if data.len() != n {
+        fail err("RGBA buffer length ${data.len()} does not match ${width}x${height}x4 (${n})")
+    }
+    RgbaImage { width, height, data }
+}
+
+pub fn RgbaImage.get_pixel(img: RgbaImage, x: u32, y: u32) -> [u8; 4] {
+    let idx = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4
+    [img.data[idx], img.data[idx + 1], img.data[idx + 2], img.data[idx + 3]]
+}
+
+pub fn RgbaImage.put_pixel(mut img: RgbaImage, x: u32, y: u32, px: [u8; 4]) {
+    let idx = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4
+    img.data[idx] = px[0]
+    img.data[idx + 1] = px[1]
+    img.data[idx + 2] = px[2]
+    img.data[idx + 3] = px[3]
+}
+
+pub fn RgbaImage.to_rgb(img: RgbaImage) -> RgbImage fails { Error } {
+    let count = checked_mul_u64(img.width.to_u64(), img.height.to_u64())?
+    let n = checked_mul_u64(count, 3)?
+    let data = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < count {
+        let base = i * 4
+        data.push(img.data[base])
+        data.push(img.data[base + 1])
+        data.push(img.data[base + 2])
+        i += 1
+    }
+    RgbImage { width: img.width, height: img.height, data }
+}
+
+pub fn RgbImage.to_rgba(img: RgbImage) -> RgbaImage fails { Error } {
+    let count = checked_mul_u64(img.width.to_u64(), img.height.to_u64())?
+    let n = checked_mul_u64(count, 4)?
+    let data = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < count {
+        let base = i * 3
+        data.push(img.data[base])
+        data.push(img.data[base + 1])
+        data.push(img.data[base + 2])
+        data.push(255u8)
+        i += 1
+    }
+    RgbaImage { width: img.width, height: img.height, data }
+}
+
+pub struct Rgba32FImage {
+    pub width: u32
+    pub height: u32
+    pub data: Vec<f32>
+}
+
+pub fn Rgba32FImage.new(width: u32, height: u32) -> Rgba32FImage fails { Error } {
+    let n = checked_mul3_u64(width.to_u64(), height.to_u64(), 4)?
+    Rgba32FImage { width, height, data: Vec.filled(n, 0.0f32) }
+}
+
+pub fn Rgba32FImage.from_raw(width: u32, height: u32, move data: Vec<f32>) -> Rgba32FImage fails { Error } {
+    let n = checked_mul3_u64(width.to_u64(), height.to_u64(), 4)?
+    if data.len() != n {
+        fail err("RGBA32F buffer length ${data.len()} does not match ${width}x${height}x4 (${n})")
+    }
+    Rgba32FImage { width, height, data }
+}
+
+// ---- Checked integer arithmetic ----
+
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { Error } {
+    if a > std.u64.MAX - b {
+        fail err("integer overflow")
+    }
+    a + b
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { Error } {
+    if a != 0 && b > std.u64.MAX / a {
+        fail err("integer overflow")
+    }
+    a * b
+}
+
+pub fn checked_mul3_u64(a: u64, b: u64, c: u64) -> u64 fails { Error } {
+    let ab = checked_mul_u64(a, b)?
+    checked_mul_u64(ab, c)?
+}
+
+// ---- Endian & IEEE 754 binary16 helpers ----
+
+pub fn read_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+pub fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() |
+        (b[at + 1].to_u32() << 8) |
+        (b[at + 2].to_u32() << 16) |
+        (b[at + 3].to_u32() << 24)
+}
+
+pub fn read_i32_le(b: [u8], at: u64) -> i32 {
+    read_u32_le(b, at).to_i32()
+}
+
+pub fn read_u64_le(b: [u8], at: u64) -> u64 {
+    read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4).to_u64() << 32)
+}
+
+pub fn read_f32_le(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, at))
+}
+
+pub fn read_u16_be(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8) | b[at + 1].to_u16()
+}
+
+pub fn read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) |
+        (b[at + 1].to_u32() << 16) |
+        (b[at + 2].to_u32() << 8) |
+        b[at + 3].to_u32()
+}
+
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+}
+
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+pub fn push_i32_le(mut out: Vec<u8>, v: i32) {
+    push_u32_le(mut out, v.to_u32())
+}
+
+pub fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xffffffff).to_u32())
+    push_u32_le(mut out, ((v >> 32) & 0xffffffff).to_u32())
+}
+
+pub fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+pub fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+
+pub fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+
+pub fn f16_to_f32(bits: u16) -> f32 {
+    std.f16.to_f32(std.f16.from_bits(bits))
+}
+
+pub fn f32_to_f16(v: f32) -> u16 {
+    std.f16.to_bits(std.f32.to_f16(v))
+}
+
+// ---- Cross-platform host-flavor path helpers (never POSIX-only std.path) ----
+
+pub fn path_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+pub fn path_parent(p: str) -> Option<str> {
+    if std.path.parent_view_in(std.path.host_flavor(), p) is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn path_file_name(p: str) -> Option<str> {
+    if std.path.file_name_view_in(std.path.host_flavor(), p) is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn path_ext(p: str) -> Option<str> {
+    if std.path.extension_view_in(std.path.host_flavor(), p) is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn path_file_stem(p: str) -> Option<str> {
+    let .Some(name) = path_file_name(p) else { return .None }
+    if name == "." || name == ".." {
+        return .None
+    }
+    let .Some(ext) = path_ext(p) else { return .Some(name) }
+    let cut = name.len() - ext.len() - 1
+    if cut == 0 {
+        return .Some(name)
+    }
+    .Some(name[0..cut].clone())
+}
+
+pub fn path_is_abs(p: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), p)
+}
+
+pub fn path_normalize(p: str) -> str {
+    std.path.normalize_in(std.path.host_flavor(), p)
+}
+
+pub fn path_is_sep(c: u8) -> bool {
+    std.path.is_sep_in(std.path.host_flavor(), c)
+}
+
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    if path_parent(path) is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail io_err(e)
+            }
+        }
+    }
+}
+
+// ---- serde_json-compatible float formatting ----
+
+pub fn serde_f64_str(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        return "null"
+    }
+    if v == 0.0 {
+        if (std.f64.to_bits(v) >> 63) != 0 {
+            return "-0.0"
+        }
+        return "0.0"
+    }
+    std.json.encode(v)
+}
+
+pub fn serde_f32_str(v: f32) -> str {
+    if !std.f32.is_finite(v) {
+        return "null"
+    }
+    if v == 0.0f32 {
+        if (std.f32.to_bits(v) >> 31) != 0 {
+            return "-0.0"
+        }
+        return "0.0"
+    }
+    std.json.encode(v)
+}
+
+// ---- JSON value readers for legacy serde struct records ----
+
+pub fn bi_json_parse(text: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail err("invalid json")
+    }
+}
+
+pub fn bi_json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+pub fn bi_json_req(v: std.json.Value, key: str) -> std.json.Value fails { Error } {
+    if bi_json_get(v, key) is .Some(x) {
+        return x
+    }
+    fail err("missing field ${key}")
+}
+
+pub fn bi_json_as_str(v: std.json.Value) -> str fails { Error } {
+    if v.as_str() is .Some(s) {
+        return s
+    }
+    fail err("expected string")
+}
+
+pub fn bi_json_as_bool(v: std.json.Value) -> bool fails { Error } {
+    if v.as_bool() is .Some(b) {
+        return b
+    }
+    fail err("expected boolean")
+}
+
+pub fn bi_json_as_u64(v: std.json.Value) -> u64 fails { Error } {
+    if v.as_u64() is .Some(n) {
+        return n
+    }
+    fail err("expected unsigned integer")
+}
+
+pub fn bi_json_as_u32(v: std.json.Value) -> u32 fails { Error } {
+    let n = bi_json_as_u64(v)?
+    if n > 4294967295u64 {
+        fail err("integer out of range for u32")
+    }
+    n.to_u32()
+}
+
+pub fn bi_json_as_f64(v: std.json.Value) -> f64 fails { Error } {
+    if v.as_f64() is .Some(x) {
+        return x
+    }
+    if v.as_u64() is .Some(n) {
+        return n.to_f64()
+    }
+    if v.as_i64() is .Some(n) {
+        return n.to_f64()
+    }
+    fail err("expected number")
+}
+
+pub fn bi_json_as_f32(v: std.json.Value) -> f32 fails { Error } {
+    bi_json_as_f64(v)?.to_f32()
+}
+
+pub fn bi_json_as_array(v: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    match v {
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let out = Vec.with_capacity<std.json.Value>(xs.len())
+            let i: u64 = 0u64
+            while i < xs.len() {
+                out.push(xs[i].clone())
+                i += 1u64
+            }
+            out
+        }
+        _ => fail err("expected array")
+    }
+}
+
+pub fn bi_json_req_str(v: std.json.Value, key: str) -> str fails { Error } {
+    bi_json_as_str(bi_json_req(v, key)?)?
+}
+
+pub fn bi_json_req_bool(v: std.json.Value, key: str) -> bool fails { Error } {
+    bi_json_as_bool(bi_json_req(v, key)?)?
+}
+
+pub fn bi_json_req_u64(v: std.json.Value, key: str) -> u64 fails { Error } {
+    bi_json_as_u64(bi_json_req(v, key)?)?
+}
+
+pub fn bi_json_req_u32(v: std.json.Value, key: str) -> u32 fails { Error } {
+    bi_json_as_u32(bi_json_req(v, key)?)?
+}
+
+pub fn bi_json_req_f64(v: std.json.Value, key: str) -> f64 fails { Error } {
+    bi_json_as_f64(bi_json_req(v, key)?)?
+}
+
+pub fn bi_json_req_f32(v: std.json.Value, key: str) -> f32 fails { Error } {
+    bi_json_as_f32(bi_json_req(v, key)?)?
+}

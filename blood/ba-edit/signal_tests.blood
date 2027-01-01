@@ -1,0 +1,1043 @@
+namespace ba_edit
+
+// Ports of crates/ba-edit/tests/signal.rs, the embedded resample.rs,
+// meter.rs, diagnostics.rs, master.rs and mix.rs tests, plus EBU R128
+// BS.1770 gating, true-peak and range behaviour.
+
+// ---- Shared helpers (priv prefix est_) ----
+
+priv fn est_opt_f64(o: Option<f64>, what: str) -> f64 fails { ba_edit.Error } {
+    match o {
+        .Some(v) => v,
+        .None => fail ba_edit.err("expected ${what} to be measured")
+    }
+}
+
+priv fn est_flat(n: u64, v: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(v)
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+priv fn est_stem(n: u64) -> ba_edit.mix.Stem {
+    let s = ba_edit.mix.Stem.default()
+    s.source = "x.wav"
+    s.sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+    s.samples = n
+    s
+}
+
+priv fn est_run(
+    stems: [ba_edit.mix.Stem],
+    media: Map<str, Vec<f32>>,
+    n: u64
+) -> ba_edit.mix.MixBlock fails { ba_edit.Error } {
+    let state = ba_edit.mix.MixState.default()
+    ba_edit.mix.mix_block(stems, media, 0u64, n, mut state)?
+}
+
+@overflow(wrap)
+priv fn est_xorshift(state: u64) -> u64 {
+    let a = state ^ (state << 13u64)
+    let b = a ^ (a >> 7u64)
+    b ^ (b << 17u64)
+}
+
+priv fn est_noise(frames: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(frames * 2u64)
+    let state = seed
+    let n: u64 = frames * 2u64
+    let i: u64 = 0u64
+    while i < n {
+        state = est_xorshift(state)
+        let u: f32 = (state >> 40u64).to_f32() / 8388608.0f32 - 1.0f32
+        out.push(u)
+        i += 1u64
+    }
+    out
+}
+
+priv fn est_delayed(pcm: [f32], frames: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(frames * 2u64 + pcm.len())
+    let i: u64 = 0u64
+    while i < frames * 2u64 {
+        out.push(0.0f32)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < pcm.len() {
+        out.push(pcm[j])
+        j += 1u64
+    }
+    out
+}
+
+priv fn est_lossy(pcm: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(pcm.len())
+    let i: u64 = 0u64
+    while i < pcm.len() {
+        out.push(pcm[i])
+        i += 1u64
+    }
+    let frames: u64 = pcm.len() / 2u64
+    let frame: u64 = 1u64
+    while frame + 1u64 < frames {
+        let c: u64 = 0u64
+        while c < 2u64 {
+            let mixed: f32 = 0.25f32 * pcm[(frame - 1u64) * 2u64 + c]
+                + 0.5f32 * pcm[frame * 2u64 + c]
+                + 0.25f32 * pcm[(frame + 1u64) * 2u64 + c]
+            out[frame * 2u64 + c] = std.f32.round(mixed * 32767.0f32) / 32767.0f32
+            c += 1u64
+        }
+        frame += 1u64
+    }
+    out
+}
+
+priv fn est_tone(frames: u64, hz: f64, amp: f64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(frames * 2u64)
+    let a: f32 = amp.to_f32()
+    let i: u64 = 0u64
+    while i < frames {
+        let t: f64 = i.to_f64() / 48000.0f64
+        let v: f32 = std.f64.sin(std.f64.TAU * hz * t).to_f32() * a
+        out.push(v)
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+priv fn est_pulse(center: f64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(2000u64 * 2u64)
+    let i: u64 = 0u64
+    while i < 2000u64 {
+        let d: f64 = (i.to_f64() - center) / 45.0f64
+        let v: f32 = (0.1f64 * std.f64.exp(-(d * d))).to_f32()
+        out.push(v)
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+priv fn est_ebu(integrated: bool, true_peak: bool) -> ba_edit.meter.EbuR128 fails { ba_edit.Error } {
+    ba_edit.meter.EbuR128.new(2u32, 48000u32, integrated, true_peak)?
+}
+
+priv fn est_warn_has(warnings: [str], want: str) -> bool {
+    let i: u64 = 0u64
+    while i < warnings.len() {
+        if warnings[i] == want {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn est_diag_tone(frames: u64, hz: f64, phase: f64) -> ba_edit.diagnostics.Report fails { ba_edit.Error } {
+    let pcm = Vec.with_capacity<f32>(frames * 2u64)
+    let i: u64 = 0u64
+    while i < frames {
+        let v: f32 = (0.2f64
+            * std.f64.sin(std.f64.TAU * i.to_f64() * hz / 48000.0f64 + phase)).to_f32()
+        pcm.push(v)
+        pcm.push(v)
+        i += 1u64
+    }
+    ba_edit.diagnostics.inspect(pcm.view_of(), 1u32)?
+}
+
+priv fn est_cue_render(stems: [ba_edit.mix.Stem]) -> ba_edit.mix.MixBlock fails { ba_edit.Error } {
+    let wav = Vec.filled<f32>(2u64 * 2418u64, 1.0f32)
+    let z: u64 = 0u64
+    while z < 36u64 {
+        wav[z] = 0.0f32
+        z += 1u64
+    }
+    let media = Map.new<str, Vec<f32>>()
+    media.insert("bed", move wav)
+    ba_edit.mix.validate(stems)?
+    let state = ba_edit.mix.MixState.default()
+    ba_edit.mix.mix_block(stems, media, 0u64, 2501u64, mut state)?
+}
+
+priv fn est_level(pcm: [f32], i: u64, trim: f32) -> f32 {
+    pcm[2u64 * i] / trim
+}
+
+// ---- crates/ba-edit/tests/signal.rs (5 tests) ----
+
+test "est_signal_true_peak_includes_the_last_intersample_crest" {
+    let pcm = Vec.filled<f32>(48000u64 * 2u64, 0.0f32)
+    let vals: [f32; 4] = [-0.8f32, 0.8f32, 0.8f32, -0.8f32]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let frame: u64 = 47996u64 + k
+        pcm[2u64 * frame] = vals[k]
+        pcm[2u64 * frame + 1u64] = vals[k]
+        k += 1u64
+    }
+    let m = ba_edit.meter.measure(pcm.view_of())?
+    assert m.frames == 48000u64
+    assert m.peak_sample == 47996u64
+    let tp = est_opt_f64(m.true_peak_dbtp, "true peak")?
+    assert tp > 2.0f64
+    let padded = Vec.with_capacity<f32>(pcm.len() + 64u64)
+    let c: u64 = 0u64
+    while c < pcm.len() {
+        padded.push(pcm[c])
+        c += 1u64
+    }
+    let z: u64 = 0u64
+    while z < 64u64 {
+        padded.push(0.0f32)
+        z += 1u64
+    }
+    let padded_meter = ba_edit.meter.measure(padded.view_of())?
+    let padded_tp = est_opt_f64(padded_meter.true_peak_dbtp, "padded true peak")?
+    assert std.f64.abs(tp - padded_tp) < 1.0e-12f64
+}
+
+test "est_signal_doppler_dialogue_keys_the_bed_at_arrival_time" {
+    let voice = ba_edit.mix.Stem {
+        id: "voice",
+        samples: 48000u64,
+        doppler: .Some(ba_edit.mix.Doppler {
+            apex: 24000i64,
+            speed: 34.3f32,
+            closest: 1.0f32,
+            sound_speed: 343.0f32
+        }),
+        ..ba_edit.mix.Stem.default()
+    }
+    let bed = ba_edit.mix.Stem {
+        id: "bed",
+        role: ba_edit.mix.Role.Music,
+        samples: 48000u64,
+        duck: .Some(ba_edit.mix.Duck {
+            key: "voice",
+            attack: 0u32,
+            release: 0u32,
+            threshold_db: -30.0f32,
+            depth_db: 6.0f32,
+            ..ba_edit.mix.Duck.default()
+        }),
+        ..ba_edit.mix.Stem.default()
+    }
+    let source = Vec.with_capacity<f32>(48000u64 * 2u64)
+    let i: u64 = 0u64
+    while i < 48000u64 {
+        let l: f32 = if i >= 6000u64 && i < 6480u64 { 0.5f32 } else { 0.0f32 }
+        source.push(l)
+        source.push(0.0f32)
+        i += 1u64
+    }
+    let bed_src = Vec.with_capacity<f32>(48000u64 * 2u64)
+    let bi: u64 = 0u64
+    while bi < 48000u64 {
+        bed_src.push(0.0f32)
+        bed_src.push(0.5f32)
+        bi += 1u64
+    }
+    let media = Map.new<str, Vec<f32>>()
+    media.insert("voice", move source)
+    media.insert("bed", move bed_src)
+    let state = ba_edit.mix.MixState.default()
+    let block = ba_edit.mix.mix_block([voice, bed], media, 0u64, 48000u64, mut state)?
+    assert block.pcm[2u64 * 6100u64] == 0.0f32
+    assert block.pcm[2u64 * 7800u64] > 0.49f32
+    let down: f32 = 0.5f32 * std.f32.pow(10.0f32, -6.0f32 / 20.0f32)
+    let frame: u64 = 0u64
+    while frame < 48000u64 {
+        let spoken: f32 = block.pcm[2u64 * frame]
+        let music: f32 = block.pcm[2u64 * frame + 1u64]
+        let expected: f32 = if spoken > std.f32.pow(10.0f32, -30.0f32 / 20.0f32) {
+            down
+        } else {
+            0.5f32
+        }
+        if !(std.f32.abs(music - expected) < 1.0e-6f32) {
+            fail ba_edit.err("misaligned at sample ${frame}: voice ${spoken}, bed ${music}")
+        }
+        frame += 1u64
+    }
+}
+
+test "est_signal_short_equal_length_signals_test_competing_signed_lags" {
+    let reference = est_pulse(973.0f64)
+    let delays: [i32; 3] = [4i32, -4i32, 0i32]
+    let centers: [f64; 3] = [977.0f64, 969.0f64, 973.0f64]
+    let di: u64 = 0u64
+    while di < 3u64 {
+        let delay: i32 = delays[di]
+        let decoded = est_pulse(centers[di])
+        let result = ba_edit.meter.alignment(reference.view_of(), decoded.view_of())?
+        assert result.len() > 0u64
+        match result[0u64].lag_samples {
+            .Some(lag) => assert lag == delay,
+            .None => fail ba_edit.err("expected lag ${delay}, got none")
+        }
+        di += 1u64
+    }
+}
+
+test "est_signal_cue_trim_fades_and_dropouts_are_sample_exact" {
+    let cue = ba_edit.mix.Stem.from_json(ba_edit.j_parse(r#"{
+        "id":"bed","source":"bed.wav",
+        "sha256":"0000000000000000000000000000000000000000000000000000000000000000",
+        "role":"music","at":100,"source_in":18,"samples":2400,"gain_db":-6,
+        "fade_in_ms":12,"fade_out_ms":12,
+        "duck_ranges":[{"at":[800,1100],"duck_db":-18}],
+        "silence":[[999,1050]]
+    }"#)?)?
+    let linear = est_cue_render([cue.clone()])?
+    let trim: f32 = std.f32.pow(10.0f32, -6.0f32 / 20.0f32)
+    let t99 = est_level(linear.pcm.view_of(), 99u64, trim)
+    let t100 = est_level(linear.pcm.view_of(), 100u64, trim)
+    let t676 = est_level(linear.pcm.view_of(), 676u64, trim)
+    assert t99 == 0.0f32 && t100 == 0.0f32
+    assert std.f32.abs(t676 - 1.0f32) < 1.0e-6f32
+    let t388 = est_level(linear.pcm.view_of(), 388u64, trim)
+    assert std.f32.abs(t388 - 0.5f32) < 1.0e-6f32
+    let t800 = est_level(linear.pcm.view_of(), 800u64, trim)
+    assert std.f32.abs(t800 - std.f32.pow(10.0f32, -18.0f32 / 20.0f32)) < 1.0e-6f32
+    let t998 = est_level(linear.pcm.view_of(), 998u64, trim)
+    assert t998 > 0.0f32
+    let i: u64 = 999u64
+    while i < 1050u64 {
+        if est_level(linear.pcm.view_of(), i, trim) != 0.0f32 {
+            fail ba_edit.err("silence not exact at ${i}")
+        }
+        i += 1u64
+    }
+    assert est_level(linear.pcm.view_of(), 1050u64, trim) > 0.0f32
+    let t1100 = est_level(linear.pcm.view_of(), 1100u64, trim)
+    let t1924 = est_level(linear.pcm.view_of(), 1924u64, trim)
+    let t2499 = est_level(linear.pcm.view_of(), 2499u64, trim)
+    let t2500 = est_level(linear.pcm.view_of(), 2500u64, trim)
+    assert std.f32.abs(t1100 - 1.0f32) < 1.0e-6f32
+    assert std.f32.abs(t1924 - 1.0f32) < 1.0e-6f32
+    assert t2499 == 0.0f32 && t2500 == 0.0f32
+    let t1925 = est_level(linear.pcm.view_of(), 1925u64, trim)
+    assert std.f32.abs(t1925 - 574.0f32 / 575.0f32) < 1.0e-6f32
+    cue.fade_curve = ba_edit.mix.Fade.Exponential
+    let exponential = est_cue_render([cue.clone()])?
+    assert exponential.pcm[776u64] > 0.0f32
+    assert exponential.pcm[776u64] < linear.pcm[776u64]
+    cue.fade_out = 12u32
+    let res: Result<ba_edit.mix.MixBlock, ba_edit.Error> = try {
+        est_cue_render([cue.clone()])?
+    }
+    assert res.is_err()
+}
+
+test "est_signal_dialogue_hold_and_headroom_cross_cache_boundaries" {
+    let arr = ba_edit.j_as_arr(ba_edit.j_parse(r#"[
+        {"id":"key","role":"dialogue","source":"a.wav",
+         "sha256":"0000000000000000000000000000000000000000000000000000000000000000",
+         "at":23900,"samples":100},
+        {"id":"bed","role":"music","source":"b.wav",
+         "sha256":"1111111111111111111111111111111111111111111111111111111111111111",
+         "samples":26000,
+         "duck":{"duck_db":-18,"hold_ms":12,"attack_ms":0,"release_ms":0}},
+        {"id":"fx","role":"sfx","source":"a.wav",
+         "sha256":"0000000000000000000000000000000000000000000000000000000000000000",
+         "at":25000,"samples":100}
+    ]"#)?)?
+    let key_s = ba_edit.mix.Stem.from_json(arr[0u64].clone())?
+    let bed_s = ba_edit.mix.Stem.from_json(arr[1u64].clone())?
+    let fx_s = ba_edit.mix.Stem.from_json(arr[2u64].clone())?
+    let stems = Vec.with_capacity<ba_edit.mix.Stem>(3u64)
+    stems.push(key_s.clone())
+    stems.push(move bed_s)
+    stems.push(fx_s.clone())
+    ba_edit.mix.validate(stems.view_of())?
+    let key_buf = Vec.with_capacity<f32>(100u64 * 2u64)
+    let fx_buf = Vec.with_capacity<f32>(100u64 * 2u64)
+    let k: u64 = 0u64
+    while k < 100u64 {
+        key_buf.push(0.0f32)
+        key_buf.push(0.2f32)
+        fx_buf.push(0.0f32)
+        fx_buf.push(0.7f32)
+        k += 1u64
+    }
+    let bed_buf = Vec.with_capacity<f32>(26000u64 * 2u64)
+    let b: u64 = 0u64
+    while b < 26000u64 {
+        bed_buf.push(1.0f32)
+        bed_buf.push(0.0f32)
+        b += 1u64
+    }
+    let media = Map.new<str, Vec<f32>>()
+    media.insert("key", move key_buf)
+    media.insert("fx", move fx_buf)
+    media.insert("bed", move bed_buf)
+    let st = ba_edit.mix.MixState.default()
+    let a = ba_edit.mix.mix_block(stems.view_of(), media, 0u64, 24000u64, mut st)?
+    let bb = ba_edit.mix.mix_block(stems.view_of(), media, 24000u64, 2000u64, mut st)?
+    assert a.duck_events == 1u64 && bb.duck_events == 0u64
+    let down: f32 = std.f32.pow(10.0f32, -18.0f32 / 20.0f32)
+    let i: u64 = 0u64
+    while i < 576u64 {
+        if !(std.f32.abs(bb.pcm[2u64 * i] - down) < 1.0e-6f32) {
+            fail ba_edit.err("hold decay mismatch at ${i}")
+        }
+        i += 1u64
+    }
+    assert std.f32.abs(bb.pcm[1152u64] - 1.0f32) < 1.0e-6f32
+    assert std.f32.abs(bb.pcm[2000u64] - 1.0f32) < 1.0e-6f32
+    assert std.f32.abs(bb.pcm[2001u64] - 0.7f32) < 1.0e-6f32
+    let bed2 = ba_edit.mix.Stem.from_json(ba_edit.j_parse(r#"{
+        "id":"bed","role":"music","source":"b.wav",
+        "sha256":"1111111111111111111111111111111111111111111111111111111111111111",
+        "samples":26000,
+        "duck":{"duck_db":-18,"hold_ms":12,"attack_ms":0,"release_ms":0,"headroom_db":12}
+    }"#)?)?
+    let stems2 = Vec.with_capacity<ba_edit.mix.Stem>(3u64)
+    stems2.push(move key_s)
+    stems2.push(move bed2)
+    stems2.push(move fx_s)
+    let st2 = ba_edit.mix.MixState.default()
+    let all = ba_edit.mix.mix_block(stems2.view_of(), media, 0u64, 26000u64, mut st2)?
+    let want: f64 = 0.2f64 * std.f64.pow(10.0f64, -12.0f64 / 20.0f64)
+    assert std.f64.abs(all.pcm[48000u64].to_f64() - want) < 1.0e-6f64
+}
+
+// ---- crates/ba-edit/src/resample.rs (2 tests) ----
+
+test "est_resample_tone_and_alias_rejection" {
+    let rates: [u32; 2] = [44100u32, 96000u32]
+    let ri: u64 = 0u64
+    while ri < 2u64 {
+        let rate: u32 = rates[ri]
+        let frames_in: u64 = rate.to_u64() * 11u64 / 10u64
+        let input = Vec.with_capacity<f32>(frames_in * 2u64)
+        let i: u64 = 0u64
+        while i < frames_in {
+            let phase: f64 = 2.0f64 * std.f64.PI * i.to_f64() / rate.to_f64()
+            let tone: f64 = std.f64.sin(phase * 1000.0f64)
+            let high: f64 = if rate == 96000u32 {
+                std.f64.sin(phase * 31000.0f64)
+            } else {
+                0.0f64
+            }
+            let v: f32 = (0.45f64 * (tone + high)).to_f32()
+            input.push(v)
+            input.push(0.0f32)
+            i += 1u64
+        }
+        let pcm = ba_edit.resample.stereo(input.view_of(), rate)?
+        assert pcm.len() == 2u64 * 52800u64
+        let r: u64 = 1u64
+        while r < pcm.len() {
+            if pcm[r] != 0.0f32 {
+                fail ba_edit.err("right channel nonzero at ${r}")
+            }
+            r += 2u64
+        }
+        let re = Vec.with_capacity<f64>(48000u64)
+        let im = Vec.filled<f64>(48000u64, 0.0f64)
+        let idx: u64 = 4800u64
+        while idx < 100800u64 {
+            re.push(pcm[idx].to_f64())
+            idx += 2u64
+        }
+        ba_edit.fft_f64(mut re.view_of_mut(), mut im.view_of_mut(), false)?
+        let peak_idx: u64 = 0u64
+        let peak_power: f64 = 0.0f64
+        let k: u64 = 0u64
+        while k <= 24000u64 {
+            let p: f64 = re[k] * re[k] + im[k] * im[k]
+            if p > peak_power {
+                peak_power = p
+                peak_idx = k
+            }
+            k += 1u64
+        }
+        let spur: f64 = 0.0f64
+        let j: u64 = 0u64
+        while j <= 24000u64 {
+            if j != peak_idx {
+                let p: f64 = re[j] * re[j] + im[j] * im[j]
+                if p > spur {
+                    spur = p
+                }
+            }
+            j += 1u64
+        }
+        let db: f64 = 10.0f64 * std.f64.log10(spur / peak_power)
+        assert peak_idx == 1000u64
+        assert std.f64.abs(std.f64.sqrt(peak_power) / 24000.0f64 - 0.45f64) < 1.0e-5f64
+        assert db < -70.0f64
+        ri += 1u64
+    }
+}
+
+test "est_resample_portable_phase_bank_fingerprint" {
+    let pcm = Vec.with_capacity<f32>(8192u64)
+    let i: u64 = 0u64
+    while i < 8192u64 {
+        let raw: i64 = (i.to_i64() * 7919i64) % 65536i64 - 32768i64
+        pcm.push((raw.to_f64() / 32768.0f64).to_f32())
+        i += 1u64
+    }
+    let bytes = Vec.with_capacity<u8>(2u64 * 8192u64 * 4u64 * 6u64)
+    let rates: [u32; 6] = [8000u32, 22050u32, 44100u32, 48001u32, 96000u32, 192000u32]
+    let ri: u64 = 0u64
+    while ri < 6u64 {
+        let out = ba_edit.resample.stereo(pcm.view_of(), rates[ri])?
+        let j: u64 = 0u64
+        while j < out.len() {
+            ba_edit.push_u32_le(mut bytes, out[j].to_bits())
+            j += 1u64
+        }
+        ri += 1u64
+    }
+    let digest = ba_edit.sha256_hex(bytes.view_of())
+    assert digest == "49d088c961be97ae6c6b2aac0d3e6874d83397b3273e37ab9b0d517eba570659"
+}
+
+// ---- crates/ba-edit/src/meter.rs (4 tests) ----
+
+test "est_meter_a_stereo_tone_reads_minus_twenty_lufs" {
+    let pcm = est_tone(2u64 * 48000u64, 1000.0f64, 0.1f64)
+    let meter = ba_edit.meter.measure(pcm.view_of())?
+    assert meter.frames == 2u64 * 48000u64 && meter.peak_sample == 12u64
+    assert std.f32.abs(meter.sample_peak - 0.1f32) < 1.0e-6f32
+    let lufs = est_opt_f64(meter.lufs, "lufs")?
+    assert std.f64.abs(lufs + 19.993f64) < 0.05f64
+    let peak = est_opt_f64(meter.true_peak_dbtp, "true peak")?
+    assert std.f64.abs(peak + 20.0f64) < 0.1f64
+}
+
+test "est_meter_silence_and_pure_tones_are_inconclusive" {
+    let silence = Vec.filled<f32>(2u64 * 48000u64 * 2u64, 0.0f32)
+    let quiet = ba_edit.meter.alignment(silence.view_of(), silence.view_of())?
+    let qi: u64 = 0u64
+    while qi < quiet.len() {
+        assert quiet[qi].lag_samples.is_none()
+        qi += 1u64
+    }
+    let pcm = est_tone(2u64 * 48000u64, 1000.0f64, 0.5f64)
+    let dec = est_delayed(pcm.view_of(), 100u64)
+    let windows = ba_edit.meter.alignment(pcm.view_of(), dec.view_of())?
+    assert !windows.is_empty()
+    let wi: u64 = 0u64
+    while wi < windows.len() {
+        assert windows[wi].lag_samples.is_none()
+        wi += 1u64
+    }
+}
+
+test "est_meter_a_one_frame_slip_is_measured_exactly" {
+    let reference = est_noise(48000u64, 0xDEADBEEFu64)
+    let dec = est_delayed(reference.view_of(), 1u64)
+    let windows = ba_edit.meter.alignment(reference.view_of(), dec.view_of())?
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < windows.len() {
+        match windows[i].lag_samples {
+            .Some(lag) => {
+                assert lag == 1i32
+                assert windows[i].confidence > 0.9f32
+                hits += 1u64
+            },
+            .None => {}
+        }
+        i += 1u64
+    }
+    assert hits > 0u64
+}
+
+test "est_meter_a_lossy_copy_is_not_shifted" {
+    let reference = est_noise(48000u64, 0x5EED1234u64)
+    let lossy = est_lossy(reference.view_of())
+    let windows = ba_edit.meter.alignment(reference.view_of(), lossy.view_of())?
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < windows.len() {
+        match windows[i].lag_samples {
+            .Some(lag) => {
+                assert lag == 0i32
+                assert windows[i].confidence > 0.7f32
+                hits += 1u64
+            },
+            .None => {}
+        }
+        i += 1u64
+    }
+    assert hits > 0u64
+}
+
+// ---- crates/ba-edit/src/diagnostics.rs (7 tests) ----
+
+test "est_diag_opposite_phase_hum_has_calibrated_power" {
+    let pcm = Vec.with_capacity<f32>(96000u64 * 2u64)
+    let i: u64 = 0u64
+    while i < 96000u64 {
+        let t: f64 = i.to_f64() / 48000.0f64
+        let x: f32 = (0.2f64 * std.f64.sin(std.f64.TAU * 60.0f64 * t)
+            + 0.1f64 * std.f64.sin(std.f64.TAU * 600.0f64 * t)).to_f32()
+        pcm.push(x)
+        pcm.push(-x)
+        i += 1u64
+    }
+    let report = ba_edit.diagnostics.inspect(pcm.view_of(), 2u32)?
+    let low = est_opt_f64(report.bands_dbfs.low_40_160hz, "low_40_160hz")?
+    let speech = est_opt_f64(report.bands_dbfs.speech_300_3000hz, "speech band")?
+    assert std.f64.abs(low + 16.99f64) < 0.1f64
+    assert std.f64.abs(speech + 23.01f64) < 0.1f64
+    assert report.hum_peaks.len() >= 2u64
+    assert std.f64.abs(report.hum_peaks[0u64].hz - 60.0f64) < 0.1f64
+    assert std.f64.abs(report.hum_peaks[1u64].hz - 600.0f64) < 0.1f64
+    assert est_warn_has(report.warnings.view_of(), "tonal_hum_spike")
+}
+
+test "est_diag_clips_count_source_channels_and_silent_windows_are_null" {
+    let pcm = Vec.filled<f32>(96000u64, 0.0f32)
+    pcm[0u64] = -0.999f32
+    pcm[1u64] = -0.999f32
+    pcm[2u64] = -0.999f32
+    pcm[50u64] = -0.999f32
+    let stereo = ba_edit.diagnostics.inspect(pcm.view_of(), 2u32)?
+    assert stereo.clipped_samples == 4u64
+    assert stereo.clipped_runs == 3u64
+    assert stereo.noise_floor_p10_dbfs.is_none()
+    assert stereo.estimated_snr_db.is_none()
+    let mono_pcm = Vec.with_capacity<f32>(6u64)
+    mono_pcm.push(1.0f32)
+    mono_pcm.push(1.0f32)
+    mono_pcm.push(1.0f32)
+    mono_pcm.push(1.0f32)
+    mono_pcm.push(0.0f32)
+    mono_pcm.push(0.0f32)
+    let mono = ba_edit.diagnostics.inspect(mono_pcm.view_of(), 1u32)?
+    assert mono.clipped_samples == 2u64
+    assert mono.clipped_runs == 1u64
+    assert std.f64.abs(mono.dc_offset - 2.0f64 / 3.0f64) < 1.0e-10f64
+    let silent = Vec.filled<f32>(2u64, 0.0f32)
+    let sr = ba_edit.diagnostics.inspect(silent.view_of(), 1u32)?
+    assert sr.warnings.is_empty()
+}
+
+test "est_diag_review_hann_sidelobes_are_not_mains_hum" {
+    let result = est_diag_tone(60u64 * 48000u64, 60.0f64, 0.0f64)?
+    assert result.hum_peaks.len() == 1u64
+    assert std.f64.abs(result.hum_peaks[0u64].hz - 60.0f64) < 0.05f64
+}
+
+test "est_diag_review_short_wav_integrates_entire_main_lobe" {
+    let result = est_diag_tone(1920u64, 50.0f64, 0.0f64)?
+    assert result.hum_peaks.len() > 0u64
+    let p = result.hum_peaks[0u64]
+    assert std.f64.abs(p.level_dbfs + 16.99f64) < 0.4f64
+    assert std.f64.abs(p.hz - 50.0f64) < 1.0f64
+}
+
+test "est_diag_review_hum_limits_include_both_phases" {
+    let hzs: [f64; 2] = [30.0f64, 1000.0f64]
+    let ns: [u64; 2] = [96000u64, 4800u64]
+    let phases: [f64; 2] = [0.0f64, std.f64.TAU / 4.0f64]
+    let hi: u64 = 0u64
+    while hi < 2u64 {
+        let pi: u64 = 0u64
+        while pi < 2u64 {
+            let result = est_diag_tone(ns[hi], hzs[hi], phases[pi])?
+            assert result.hum_peaks.len() > 0u64
+            let f = result.hum_peaks[0u64].hz
+            if !(f >= 30.0f64 && f <= 1000.0f64
+                && std.f64.abs(f - hzs[hi]) < 0.1f64) {
+                fail ba_edit.err("hum limit ${hzs[hi]}: got ${f}")
+            }
+            pi += 1u64
+        }
+        hi += 1u64
+    }
+}
+
+test "est_diag_review_partial_zero_crossing_does_not_set_noise_floor" {
+    let result = est_diag_tone(2401u64, 100.0f64, 0.0f64)?
+    let floor = est_opt_f64(result.noise_floor_p10_dbfs, "noise floor")?
+    assert std.f64.abs(floor + 16.99f64) < 0.01f64
+    let snr = est_opt_f64(result.estimated_snr_db, "snr")?
+    assert std.f64.abs(snr) < 1.0e-12f64
+}
+
+test "est_diag_review_dc_is_not_low_end_boom" {
+    let pcm = Vec.filled<f32>(96000u64, 0.05f32)
+    let result = ba_edit.diagnostics.inspect(pcm.view_of(), 2u32)?
+    assert est_warn_has(result.warnings.view_of(), "dc_offset")
+    assert !est_warn_has(result.warnings.view_of(), "low_end_boom_over_speech")
+    match result.bands_dbfs.low_40_160hz {
+        .Some(p) => assert p < -100.0f64,
+        .None => {}
+    }
+}
+
+// ---- crates/ba-edit/src/master.rs (2 tests) ----
+
+test "est_master_lookahead_limits_intersample_crests_without_turning_down_the_whole_film" {
+    let pcm = Vec.with_capacity<f32>(96000u64 * 2u64)
+    let i: u64 = 0u64
+    while i < 96000u64 {
+        let x: f32 = (std.f64.cos(std.f64.TAU * i.to_f64() / 48.0f64) * 0.06f64).to_f32()
+        pcm.push(x)
+        pcm.push(x)
+        i += 1u64
+    }
+    let ats: [u64; 2] = [48000u64, 95996u64]
+    let spikes: [f32; 4] = [-0.9f32, 0.9f32, 0.9f32, -0.9f32]
+    let ai: u64 = 0u64
+    while ai < 2u64 {
+        let at: u64 = ats[ai]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            pcm[2u64 * (at + k)] = spikes[k]
+            k += 1u64
+        }
+        ai += 1u64
+    }
+    let settings = ba_edit.master.Mastering.default()
+    settings.loudness_lufs = .Some(-16.0f64)
+    settings.true_peak_dbtp = .Some(-1.5f64)
+    let print = ba_edit.master.process(mut pcm, settings, ba_edit.master.Calibration.default())?
+    let m = ba_edit.meter.measure(pcm.view_of())?
+    let lufs = est_opt_f64(m.lufs, "lufs")?
+    let tp = est_opt_f64(m.true_peak_dbtp, "true peak")?
+    assert std.f64.abs(lufs + 16.0f64) < 0.2f64
+    assert tp <= -1.5f64
+    assert print.reduction_db > 8.0f64
+    match print.gain_db {
+        .Some(g) => assert g > 5.0f64,
+        .None => fail ba_edit.err("missing gain_db")
+    }
+    let r47904 = pcm[2u64 * 47904u64 + 1u64]
+    let r24000 = pcm[2u64 * 24000u64 + 1u64]
+    let r81600 = pcm[2u64 * 81600u64 + 1u64]
+    assert r47904 < r24000 * 0.6f32
+    assert std.f32.abs(r24000 - r81600) < 0.001f32
+}
+
+test "est_master_gated_silence_does_not_claim_a_target" {
+    let silence = Vec.filled<f32>(96000u64, 0.0f32)
+    let settings = ba_edit.master.Mastering.default()
+    settings.loudness_lufs = .Some(-16.0f64)
+    let res: Result<ba_edit.master.Print, ba_edit.Error> = try {
+        ba_edit.master.process(mut silence, settings, ba_edit.master.Calibration.default())?
+    }
+    assert res.is_err()
+}
+
+// ---- crates/ba-edit/src/mix.rs (4 tests) ----
+
+test "est_mix_gain_fade_and_pan" {
+    let s = est_stem(16u64)
+    s.id = "s"
+    s.gain_ratio = [6u32, 5u32]
+    s.fade_in = 4u32
+    s.fade_out = 4u32
+    s.pan = -1.0f32
+    let m = Map.new<str, Vec<f32>>()
+    m.insert("s", est_flat(16u64, 0.8f32))
+    let b = est_run([s], m, 16u64)?
+    assert std.f64.abs(b.pcm[8u64].to_f64() - 0.96f64) < 1.0e-6f64
+    assert b.pcm[0u64] == 0.0f32 && b.pcm[30u64] == 0.0f32 && b.pcm[31u64] == 0.0f32
+    let db: f64 = 20.0f64 * std.f64.log10(b.pcm[8u64].to_f64() / 0.8f64)
+    assert std.f64.abs(db - 1.583625f64) < 1.0e-4f64
+}
+
+test "est_mix_doppler_apex_and_pitch" {
+    let s = est_stem(3000u64)
+    s.id = "d"
+    s.at = 1000i64
+    s.source_in = 1000u64
+    s.doppler = .Some(ba_edit.mix.Doppler {
+        apex: 1000i64,
+        speed: 34.3f32,
+        closest: 0.001f32,
+        sound_speed: 343.0f32
+    })
+    let mid = ba_edit.mix.source_frame_at(s, 2000u64)
+    assert std.f64.abs(mid - 2000.0f64) < 1.0e-9f64
+    let a: f64 = ba_edit.mix.source_frame_at(s, 1501u64)
+        - ba_edit.mix.source_frame_at(s, 1500u64)
+    let b: f64 = ba_edit.mix.source_frame_at(s, 2501u64)
+        - ba_edit.mix.source_frame_at(s, 2500u64)
+    assert a >= 1.05f64 && a <= 1.2f64
+    assert b >= 0.8f64 && b <= 0.95f64
+    let frames = Vec.with_capacity<f32>(8000u64 * 2u64)
+    let i: u64 = 0u64
+    while i < 8000u64 {
+        let v: f32 = i.to_f32() / 1000.0f32
+        frames.push(v)
+        frames.push(v)
+        i += 1u64
+    }
+    let m = Map.new<str, Vec<f32>>()
+    m.insert("d", move frames)
+    let block = est_run([s], m, 3000u64)?
+    assert block.pcm[4000u64] == 2.0f32
+}
+
+test "est_mix_duck_depth_alignment_and_release" {
+    let v = est_stem(48000u64)
+    v.id = "v"
+    v.at = 48000i64
+    v.source_in = 14400u64
+    v.gain_ratio = [0u32, 1u32]
+    let d = est_stem(144000u64)
+    d.id = "d"
+    d.role = ba_edit.mix.Role.Music
+    d.duck = .Some(ba_edit.mix.Duck {
+        key: "v",
+        depth_db: 6.0f32,
+        threshold_db: -20.0f32,
+        attack: 0u32,
+        release: 48u32,
+        ..ba_edit.mix.Duck.default()
+    })
+    let vb = Vec.filled<f32>(62400u64 * 2u64, 0.0f32)
+    let i: u64 = 14400u64
+    while i < 62400u64 {
+        vb[2u64 * i] = 0.5f32
+        vb[2u64 * i + 1u64] = 0.5f32
+        i += 1u64
+    }
+    let m = Map.new<str, Vec<f32>>()
+    m.insert("v", move vb)
+    m.insert("d", est_flat(144000u64, 1.0f32))
+    let stems = Vec.with_capacity<ba_edit.mix.Stem>(2u64)
+    stems.push(move v)
+    stems.push(move d)
+    let st = ba_edit.mix.MixState.default()
+    let b0 = ba_edit.mix.mix_block(stems.view_of(), m, 0u64, 48000u64, mut st)?
+    assert b0.max_duck_db == 0.0f32
+    let b1 = ba_edit.mix.mix_block(stems.view_of(), m, 48000u64, 48000u64, mut st)?
+    assert std.f64.abs(b1.max_duck_db.to_f64() - 6.0f64) < 1.0e-3f64
+    let target: f64 = std.f64.pow(10.0f64, -0.3f64)
+    assert std.f64.abs(b1.pcm[0u64].to_f64() - target) < 1.0e-6f64
+    let tail = ba_edit.mix.mix_block(stems.view_of(), m, 96000u64, 48000u64, mut st)?
+    assert std.f64.abs(tail.pcm[95998u64].to_f64() - 1.0f64) < 1.0e-9f64
+    assert (st.duck.lookup("d") ?? 0.0f64) == 1.0f64
+}
+
+test "est_mix_split_invariance" {
+    let bed = est_stem(3000u64)
+    bed.id = "bed"
+    bed.gain_ratio = [6u32, 5u32]
+    bed.pan = 0.25f32
+    bed.fade_in = 40u32
+    let bg = Vec.with_capacity<ba_edit.mix.Knot>(2u64)
+    bg.push(ba_edit.mix.Knot { at: 0u64, value: 1.0f32 })
+    bg.push(ba_edit.mix.Knot { at: 1500u64, value: 0.7f32 })
+    bed.automation.gain = bg
+    bed.duck = .Some(ba_edit.mix.Duck {
+        key: "v",
+        depth_db: 4.0f32,
+        threshold_db: -40.0f32,
+        attack: 80u32,
+        release: 600u32,
+        ..ba_edit.mix.Duck.default()
+    })
+    let v = est_stem(1000u64)
+    v.id = "v"
+    v.at = 300i64
+    v.source_in = 100u64
+    let fly = est_stem(1200u64)
+    fly.id = "fly"
+    fly.at = 400i64
+    fly.doppler = .Some(ba_edit.mix.Doppler {
+        apex: 600i64,
+        speed: 20.0f32,
+        closest: 0.5f32,
+        sound_speed: 343.0f32
+    })
+    let vb = Vec.with_capacity<f32>(1400u64 * 2u64)
+    let i: u64 = 0u64
+    while i < 1400u64 {
+        let x: f32 = ((i * 37u64) % 100u64).to_f32() / 100.0f32 - 0.5f32
+        vb.push(x)
+        vb.push(-x)
+        i += 1u64
+    }
+    let m = Map.new<str, Vec<f32>>()
+    m.insert("bed", est_flat(3000u64, 0.3f32))
+    m.insert("v", move vb)
+    m.insert("fly", est_flat(1200u64, 0.2f32))
+    let stems = Vec.with_capacity<ba_edit.mix.Stem>(3u64)
+    stems.push(move bed)
+    stems.push(move v)
+    stems.push(move fly)
+    let full = est_run(stems.view_of(), m, 3000u64)?
+    let st = ba_edit.mix.MixState.default()
+    let pcm = Vec.new<f32>()
+    let starts: [u64; 5] = [0u64, 1u64, 400u64, 1500u64, 2999u64]
+    let lens: [u64; 5] = [1u64, 399u64, 1100u64, 1499u64, 1u64]
+    let k: u64 = 0u64
+    while k < 5u64 {
+        let b = ba_edit.mix.mix_block(stems.view_of(), m, starts[k], lens[k], mut st)?
+        let j: u64 = 0u64
+        while j < b.pcm.len() {
+            pcm.push(b.pcm[j])
+            j += 1u64
+        }
+        k += 1u64
+    }
+    assert pcm.len() == full.pcm.len()
+    let ci: u64 = 0u64
+    while ci < pcm.len() {
+        if pcm[ci].to_bits() != full.pcm[ci].to_bits() {
+            fail ba_edit.err("split mismatch at ${ci}")
+        }
+        ci += 1u64
+    }
+}
+
+// ---- EBU R128 / BS.1770 analyzer (8 tests) ----
+
+test "est_ebu128_one_khz_minus_twenty_three_lufs" {
+    let amp: f64 = std.f64.pow(10.0f64, -23.0f64 / 20.0f64)
+    let pcm = est_tone(2u64 * 48000u64, 1000.0f64, amp)
+    let e = est_ebu(true, true)?
+    ba_edit.meter.EbuR128.add_frames_f32(mut e, pcm.view_of())?
+    let lufs = ba_edit.meter.EbuR128.loudness_global(e)?
+    assert std.f64.abs(lufs + 23.0f64) < 0.1f64
+    let sp = ba_edit.meter.EbuR128.sample_peak(e, 0u32)?
+    assert std.f64.abs(sp - amp) < 1.0e-6f64
+}
+
+test "est_ebu128_absolute_gate_excludes_quiet_blocks" {
+    let quiet_pcm = est_tone(4u64 * 48000u64, 1000.0f64, 1.0e-4f64)
+    let eq = est_ebu(true, true)?
+    ba_edit.meter.EbuR128.add_frames_f32(mut eq, quiet_pcm.view_of())?
+    let quiet_lufs = ba_edit.meter.EbuR128.loudness_global(eq)?
+    assert quiet_lufs == std.f64.NEG_INFINITY
+    let loud = est_tone(2u64 * 48000u64, 1000.0f64, 0.1f64)
+    let e = est_ebu(true, true)?
+    ba_edit.meter.EbuR128.add_frames_f32(mut e, loud.view_of())?
+    let before = ba_edit.meter.EbuR128.loudness_global(e)?
+    assert std.f64.abs(before + 20.0f64) < 0.3f64
+    let zeros = Vec.filled<f32>(4u64 * 48000u64 * 2u64, 0.0f32)
+    ba_edit.meter.EbuR128.add_frames_f32(mut e, zeros.view_of())?
+    let after = ba_edit.meter.EbuR128.loudness_global(e)?
+    ba_edit.meter.EbuR128.add_frames_f32(mut e, zeros.view_of())?
+    let after2 = ba_edit.meter.EbuR128.loudness_global(e)?
+    assert std.f64.abs(after2 - after) < 1.0e-12f64
+    assert std.f64.abs(after + 20.0f64) < 0.5f64
+}
+
+test "est_ebu128_relative_gate_ignores_quiet_passage" {
+    let loud_frames: u64 = 6u64 * 48000u64
+    let quiet_amp: f64 = std.f64.pow(10.0f64, -40.0f64 / 20.0f64)
+    let pcm = Vec.with_capacity<f32>((loud_frames * 2u64) * 2u64)
+    let i: u64 = 0u64
+    while i < 12u64 * 48000u64 {
+        let amp: f64 = if i < loud_frames { 0.1f64 } else { quiet_amp }
+        let t: f64 = i.to_f64() / 48000.0f64
+        let v: f32 = std.f64.sin(std.f64.TAU * 1000.0f64 * t).to_f32() * amp.to_f32()
+        pcm.push(v)
+        pcm.push(v)
+        i += 1u64
+    }
+    let e = est_ebu(true, true)?
+    ba_edit.meter.EbuR128.add_frames_f32(mut e, pcm.view_of())?
+    let lufs = ba_edit.meter.EbuR128.loudness_global(e)?
+    let rel = ba_edit.meter.EbuR128.relative_threshold(e)?
+    assert std.f64.abs(lufs + 20.0f64) < 0.5f64
+    assert std.f64.abs(rel + 33.0f64) < 1.0f64
+    assert rel > -40.0f64 && rel < -20.0f64
+}
+
+test "est_ebu128_four_x_true_peak_intersample_crest" {
+    let pat: [f32; 4] = [1.0f32, -1.0f32, -1.0f32, 1.0f32]
+    let pcm = Vec.with_capacity<f32>(4800u64 * 2u64)
+    let i: u64 = 0u64
+    while i < 4800u64 {
+        let v: f32 = pat[i % 4u64]
+        pcm.push(v)
+        pcm.push(v)
+        i += 1u64
+    }
+    let e = est_ebu(false, true)?
+    ba_edit.meter.EbuR128.add_frames_f32(mut e, pcm.view_of())?
+    let sp = ba_edit.meter.EbuR128.sample_peak(e, 0u32)?
+    let tp = ba_edit.meter.EbuR128.true_peak(e, 0u32)?
+    assert sp == 1.0f64
+    let over_db: f64 = 20.0f64 * std.f64.log10(tp / sp)
+    assert over_db > 2.8f64 && over_db < 4.2f64
+}
+
+test "est_ebu128_momentary_loudness" {
+    let pcm = est_tone(48000u64, 1000.0f64, 0.1f64)
+    let e = est_ebu(true, true)?
+    ba_edit.meter.EbuR128.add_frames_f32(mut e, pcm.view_of())?
+    let m = ba_edit.meter.EbuR128.loudness_momentary(e)?
+    assert std.f64.is_finite(m)
+    assert std.f64.abs(m + 19.993f64) < 0.15f64
+}
+
+test "est_ebu128_short_term_loudness" {
+    let pcm = est_tone(3u64 * 48000u64, 1000.0f64, 0.1f64)
+    let e = est_ebu(true, true)?
+    ba_edit.meter.EbuR128.add_frames_f32(mut e, pcm.view_of())?
+    let st = ba_edit.meter.EbuR128.loudness_shortterm(e)?
+    assert std.f64.is_finite(st)
+    assert std.f64.abs(st + 19.993f64) < 0.15f64
+}
+
+test "est_ebu128_loudness_range_two_levels" {
+    let loud_frames: u64 = 6u64 * 48000u64
+    let quiet_amp: f64 = std.f64.pow(10.0f64, -30.0f64 / 20.0f64)
+    let pcm = Vec.with_capacity<f32>((loud_frames * 2u64) * 2u64)
+    let i: u64 = 0u64
+    while i < 12u64 * 48000u64 {
+        let amp: f64 = if i < loud_frames { 0.1f64 } else { quiet_amp }
+        let t: f64 = i.to_f64() / 48000.0f64
+        let v: f32 = std.f64.sin(std.f64.TAU * 1000.0f64 * t).to_f32() * amp.to_f32()
+        pcm.push(v)
+        pcm.push(v)
+        i += 1u64
+    }
+    let e = est_ebu(true, true)?
+    ba_edit.meter.EbuR128.add_frames_f32(mut e, pcm.view_of())?
+    let lra = ba_edit.meter.EbuR128.loudness_range(e)?
+    assert std.f64.is_finite(lra)
+    assert std.f64.abs(lra - 10.0f64) < 0.5f64
+    let st = ba_edit.meter.EbuR128.loudness_shortterm(e)?
+    assert std.f64.abs(st + 29.993f64) < 0.2f64
+}
+
+test "est_ebu128_reset_clears_history_and_peaks" {
+    let pcm = est_tone(2u64 * 48000u64, 1000.0f64, 0.1f64)
+    let e = est_ebu(true, true)?
+    ba_edit.meter.EbuR128.add_frames_f32(mut e, pcm.view_of())?
+    let lufs = ba_edit.meter.EbuR128.loudness_global(e)?
+    assert std.f64.abs(lufs + 19.993f64) < 0.1f64
+    assert ba_edit.meter.EbuR128.sample_peak(e, 0u32)? > 0.09f64
+    assert ba_edit.meter.EbuR128.true_peak(e, 0u32)? > 0.09f64
+    ba_edit.meter.EbuR128.reset(mut e)
+    assert ba_edit.meter.EbuR128.channels(e) == 2u32
+    assert ba_edit.meter.EbuR128.rate(e) == 48000u32
+    assert ba_edit.meter.EbuR128.max_window(e) == 3000u64
+    assert ba_edit.meter.EbuR128.sample_peak(e, 0u32)? == 0.0f64
+    assert ba_edit.meter.EbuR128.true_peak(e, 0u32)? == 0.0f64
+    assert ba_edit.meter.EbuR128.loudness_global(e)? == std.f64.NEG_INFINITY
+    assert ba_edit.meter.EbuR128.loudness_momentary(e)? == std.f64.NEG_INFINITY
+    assert ba_edit.meter.EbuR128.loudness_shortterm(e)? == std.f64.NEG_INFINITY
+    assert ba_edit.meter.EbuR128.loudness_range(e)? == 0.0f64
+    assert ba_edit.meter.EbuR128.relative_threshold(e)? == -70.0f64
+    let again = est_tone(48000u64, 1000.0f64, 0.1f64)
+    ba_edit.meter.EbuR128.add_frames_f32(mut e, again.view_of())?
+    let lufs2 = ba_edit.meter.EbuR128.loudness_global(e)?
+    assert std.f64.abs(lufs2 + 20.0f64) < 0.3f64
+    assert ba_edit.meter.EbuR128.sample_peak(e, 0u32)? > 0.09f64
+}

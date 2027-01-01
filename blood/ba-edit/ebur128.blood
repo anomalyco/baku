@@ -1,0 +1,864 @@
+namespace ba_edit.meter
+
+// Pure-Blood port of the BS.1770-4/5 EBU R128 analyzer (ebur128 0.1.11):
+// exact K-weighting biquad, 400 ms/100 ms block gating, integrated,
+// momentary, short-term and loudness-range measurements, and exact
+// polyphase FIR true-peak scanning (4x below 96 kHz, 2x below 192 kHz).
+
+priv const EBU_TAPS: u64 = 48
+priv const EBU_MAX_RATE: u32 = 2822400
+priv const EBU_MAX_CHANNELS: u32 = 64
+priv const EBU_HIST_MIN: f64 = 0.000000117246530458229809506033624374
+
+@derive(Copy, Eq, Show)
+pub enum Channel {
+    Unused,
+    Left,
+    Right,
+    Center,
+    LeftSurround,
+    RightSurround,
+    DualMono,
+    MpSC,
+    MmSC,
+    Mp060,
+    Mm060,
+    Mp090,
+    Mm090,
+    Mp135,
+    Mm135,
+    Mp180,
+    Up000,
+    Up030,
+    Um030,
+    Up045,
+    Um045,
+    Up090,
+    Um090,
+    Up110,
+    Um110,
+    Up135,
+    Um135,
+    Up180,
+    Tp000,
+    Bp000,
+    Bp045,
+    Bm045,
+}
+
+pub struct EbuR128 {
+    priv mode_integrated: bool,
+    priv mode_true_peak: bool,
+    priv rate: u32,
+    priv channels: u32,
+    priv audio_data: Vec<f64>,
+    priv audio_data_index: u64,
+    priv needed_frames: u64,
+    priv channel_map: Vec<Channel>,
+    priv samples_in_100ms: u64,
+    priv b: [f64; 5],
+    priv a: [f64; 5],
+    priv filter_state: Vec<f64>,
+    priv filter_sample_peak: Vec<f64>,
+    priv filter_true_peak: Vec<f64>,
+    priv tp_factor: u64,
+    priv tp_active_taps: u64,
+    priv tp_filter: Vec<f32>,
+    priv tp_buf: Vec<f32>,
+    priv tp_pos: Vec<u64>,
+    priv sample_peak: Vec<f64>,
+    priv true_peak: Vec<f64>,
+    priv block_energy_history: Vec<f64>,
+    priv short_term_block_energy_history: Vec<f64>,
+    priv short_term_frame_counter: u64,
+    priv window: u64,
+}
+
+priv fn ebu_filter_coefficients(rate: f64) -> ([f64; 5], [f64; 5]) {
+    let f0: f64 = 1681.974450955533
+    let g: f64 = 3.999843853973347
+    let q: f64 = 0.7071752369554196
+    let k: f64 = std.f64.tan(std.f64.PI * f0 / rate)
+    let vh: f64 = std.f64.pow(10.0, g / 20.0)
+    let vb: f64 = std.f64.pow(vh, 0.4996667741545416)
+    let a0: f64 = 1.0 + k / q + k * k
+    let pb0: f64 = (vh + vb * k / q + k * k) / a0
+    let pb1: f64 = 2.0 * (k * k - vh) / a0
+    let pb2: f64 = (vh - vb * k / q + k * k) / a0
+    let pa1: f64 = 2.0 * (k * k - 1.0) / a0
+    let pa2: f64 = (1.0 - k / q + k * k) / a0
+
+    let f0_l: f64 = 38.13547087602444
+    let q_l: f64 = 0.5003270373238773
+    let k_l: f64 = std.f64.tan(std.f64.PI * f0_l / rate)
+    let ra1: f64 = 2.0 * (k_l * k_l - 1.0) / (1.0 + k_l / q_l + k_l * k_l)
+    let ra2: f64 = (1.0 - k_l / q_l + k_l * k_l) / (1.0 + k_l / q_l + k_l * k_l)
+
+    let b: [f64; 5] = [
+        pb0 * 1.0,
+        pb0 * (-2.0) + pb1 * 1.0,
+        pb0 * 1.0 + pb1 * (-2.0) + pb2 * 1.0,
+        pb1 * 1.0 + pb2 * (-2.0),
+        pb2 * 1.0,
+    ]
+    let a: [f64; 5] = [
+        1.0 * 1.0,
+        1.0 * ra1 + pa1 * 1.0,
+        1.0 * ra2 + pa1 * ra1 + pa2 * 1.0,
+        pa1 * ra2 + pa2 * ra1,
+        pa2 * ra2,
+    ]
+    (b, a)
+}
+
+priv fn ebu_energy_to_loudness(energy: f64) -> f64 {
+    10.0 * std.f64.log10(energy) - 0.691
+}
+
+priv fn ebu_filter_reset_peaks(mut e: EbuR128) {
+    let c: u64 = 0
+    let ch = e.channels.to_u64()
+    while c < ch {
+        e.filter_sample_peak[c] = 0.0
+        e.filter_true_peak[c] = 0.0
+        c += 1
+    }
+}
+
+priv fn ebu_filter_reset(mut e: EbuR128) {
+    ebu_filter_reset_peaks(mut e)
+    let i: u64 = 0
+    while i < e.filter_state.len() {
+        e.filter_state[i] = 0.0
+        i += 1
+    }
+    let b: u64 = 0
+    while b < e.tp_buf.len() {
+        e.tp_buf[b] = 0.0
+        b += 1
+    }
+    let p: u64 = 0
+    while p < e.tp_pos.len() {
+        e.tp_pos[p] = e.tp_active_taps
+        p += 1
+    }
+}
+
+pub fn EbuR128.new(channels: u32, rate: u32, integrated: bool, true_peak: bool) -> EbuR128 fails { ba_edit.Error } {
+    if channels == 0 || channels > EBU_MAX_CHANNELS {
+        fail ba_edit.err("NoMem")
+    }
+    if rate < 16 || rate > EBU_MAX_RATE {
+        fail ba_edit.err("NoMem")
+    }
+    if !integrated && !true_peak {
+        fail ba_edit.err("Invalid Mode")
+    }
+
+    let ch: u64 = channels.to_u64()
+    let r: u64 = rate.to_u64()
+    let samples_in_100ms: u64 = (r + 5) / 10
+    let window: u64 = if integrated { 3000 } else { 0 }
+    let audio_data: Vec<f64> = Vec.new<f64>()
+    if window > 0 {
+        if r > std.u64.MAX / window {
+            fail ba_edit.err("NoMem")
+        }
+        let frames: u64 = (r * window) / 1000
+        if frames % samples_in_100ms != 0 {
+            if frames > std.u64.MAX - samples_in_100ms {
+                fail ba_edit.err("NoMem")
+            }
+            frames = frames + samples_in_100ms - (frames % samples_in_100ms)
+        }
+        if frames > std.u64.MAX / ch {
+            fail ba_edit.err("NoMem")
+        }
+        let total: u64 = frames * ch
+        audio_data = Vec.filled<f64>(total, 0.0)
+    }
+
+    let (b, a) = ebu_filter_coefficients(rate.to_f64())
+
+    let tp_factor: u64 = if true_peak {
+        if rate < 96000 {
+            4
+        } else if rate < 192000 {
+            2
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+    let tp_active_taps: u64 = if tp_factor == 4 {
+        12
+    } else if tp_factor == 2 {
+        24
+    } else {
+        0
+    }
+    let tp_filter: Vec<f32> = Vec.new<f32>()
+    if tp_factor > 0 {
+        let factor_f: f64 = tp_factor.to_f64()
+        let j: u64 = 0
+        while j < EBU_TAPS {
+            let jf: f64 = j.to_f64()
+            let window_f: f64 = 48.0
+            let w: f64 = 0.5 * (1.0 - std.f64.cos(2.0 * std.f64.PI * jf / window_f))
+            let m: f64 = jf - window_f / 2.0
+            let arg: f64 = m * std.f64.PI / factor_f
+            let coeff: f64 = if std.f64.abs(m) > 0.000001 {
+                w * std.f64.sin(arg) / arg
+            } else {
+                w
+            }
+            tp_filter.push(coeff.to_f32())
+            j += 1
+        }
+    }
+    let tp_buf: Vec<f32> = if tp_factor > 0 {
+        Vec.filled<f32>(ch * EBU_TAPS, 0.0)
+    } else {
+        Vec.new<f32>()
+    }
+    let tp_pos: Vec<u64> = if tp_factor > 0 {
+        Vec.filled<u64>(ch, tp_active_taps)
+    } else {
+        Vec.new<u64>()
+    }
+
+    let channel_map: Vec<Channel> = Vec.new<Channel>()
+    if channels == 4 {
+        channel_map.push(Channel.Left)
+        channel_map.push(Channel.Right)
+        channel_map.push(Channel.LeftSurround)
+        channel_map.push(Channel.RightSurround)
+    } else if channels == 5 {
+        channel_map.push(Channel.Left)
+        channel_map.push(Channel.Right)
+        channel_map.push(Channel.Center)
+        channel_map.push(Channel.LeftSurround)
+        channel_map.push(Channel.RightSurround)
+    } else {
+        let c: u64 = 0
+        while c < ch {
+            let v: Channel = if c == 0 {
+                Channel.Left
+            } else if c == 1 {
+                Channel.Right
+            } else if c == 2 {
+                Channel.Center
+            } else if c == 3 {
+                Channel.Unused
+            } else if c == 4 {
+                Channel.LeftSurround
+            } else if c == 5 {
+                Channel.RightSurround
+            } else {
+                Channel.Unused
+            }
+            channel_map.push(v)
+            c += 1
+        }
+    }
+
+    EbuR128 {
+        mode_integrated: integrated,
+        mode_true_peak: true_peak,
+        rate: rate,
+        channels: channels,
+        audio_data: audio_data,
+        audio_data_index: 0,
+        needed_frames: samples_in_100ms * 4,
+        channel_map: channel_map,
+        samples_in_100ms: samples_in_100ms,
+        b: b,
+        a: a,
+        filter_state: Vec.filled<f64>(ch * 4, 0.0),
+        filter_sample_peak: Vec.filled<f64>(ch, 0.0),
+        filter_true_peak: Vec.filled<f64>(ch, 0.0),
+        tp_factor: tp_factor,
+        tp_active_taps: tp_active_taps,
+        tp_filter: tp_filter,
+        tp_buf: tp_buf,
+        tp_pos: tp_pos,
+        sample_peak: Vec.filled<f64>(ch, 0.0),
+        true_peak: Vec.filled<f64>(ch, 0.0),
+        block_energy_history: Vec.new<f64>(),
+        short_term_block_energy_history: Vec.new<f64>(),
+        short_term_frame_counter: 0,
+        window: window,
+    }
+}
+
+priv fn ebu_calc_gating_block(frames_per_block: u64, audio_data: [f64], audio_data_index: u64, channel_map: [Channel]) -> f64 {
+    let channels: u64 = channel_map.len()
+    let stride: u64 = audio_data.len() / channels
+    let sum: f64 = 0.0
+    let c: u64 = 0
+    while c < channels {
+        let channel = channel_map[c]
+        if channel != Channel.Unused {
+            let base: u64 = c * stride
+            let channel_sum: f64 = 0.0
+            if audio_data_index < frames_per_block {
+                let i: u64 = 0
+                while i < audio_data_index {
+                    let v = audio_data[base + i]
+                    channel_sum += v * v
+                    i += 1
+                }
+                let start: u64 = stride - frames_per_block + audio_data_index
+                let j: u64 = start
+                while j < stride {
+                    let v = audio_data[base + j]
+                    channel_sum += v * v
+                    j += 1
+                }
+            } else {
+                let start: u64 = audio_data_index - frames_per_block
+                let i: u64 = start
+                while i < audio_data_index {
+                    let v = audio_data[base + i]
+                    channel_sum += v * v
+                    i += 1
+                }
+            }
+            if channel == Channel.LeftSurround
+                || channel == Channel.RightSurround
+                || channel == Channel.Mp060
+                || channel == Channel.Mm060
+                || channel == Channel.Mp090
+                || channel == Channel.Mm090
+            {
+                channel_sum *= 1.41
+            } else if channel == Channel.DualMono {
+                channel_sum *= 2.0
+            }
+            sum += channel_sum
+        }
+        c += 1
+    }
+    sum / frames_per_block.to_f64()
+}
+
+priv fn ebu_energy_in_interval(e: EbuR128, interval_frames: u64) -> f64 fails { ba_edit.Error } {
+    if !e.mode_integrated {
+        fail ba_edit.err("Invalid Mode")
+    }
+    let ch: u64 = e.channels.to_u64()
+    let stride: u64 = e.audio_data.len() / ch
+    if interval_frames > stride {
+        fail ba_edit.err("Invalid Mode")
+    }
+    ebu_calc_gating_block(interval_frames, e.audio_data.view_of(), e.audio_data_index, e.channel_map.view_of())
+}
+
+priv fn ebu_history_gated_loudness(hist: [f64]) -> f64 {
+    let count: u64 = hist.len()
+    if count == 0 {
+        return std.f64.NEG_INFINITY
+    }
+    let sum: f64 = 0.0
+    for x in hist {
+        sum += x
+    }
+    if std.f64.is_nan(sum) {
+        return std.f64.NAN
+    }
+    let relative_gate_factor: f64 = std.f64.pow(10.0, -10.0 / 10.0)
+    let relative_threshold: f64 = (sum / count.to_f64()) * relative_gate_factor
+    let total_count: u64 = 0
+    let total_loudness: f64 = 0.0
+    for x in hist {
+        if x >= relative_threshold {
+            total_count += 1
+            total_loudness += x
+        }
+    }
+    if total_count == 0 {
+        return std.f64.NEG_INFINITY
+    }
+    ebu_energy_to_loudness(total_loudness / total_count.to_f64())
+}
+
+priv fn ebu_history_relative_threshold(hist: [f64]) -> f64 {
+    let count: u64 = hist.len()
+    if count == 0 {
+        return -70.0
+    }
+    let sum: f64 = 0.0
+    for x in hist {
+        sum += x
+    }
+    if std.f64.is_nan(sum) {
+        return std.f64.NAN
+    }
+    let relative_gate_factor: f64 = std.f64.pow(10.0, -10.0 / 10.0)
+    let relative_threshold: f64 = (sum / count.to_f64()) * relative_gate_factor
+    ebu_energy_to_loudness(relative_threshold)
+}
+
+priv fn ebu_history_loudness_range(hist: [f64]) -> f64 {
+    let n: u64 = hist.len()
+    if n == 0 {
+        return 0.0
+    }
+    for x in hist {
+        if std.f64.is_nan(x) {
+            return std.f64.NAN
+        }
+    }
+    let sorted: Vec<f64> = Vec.with_capacity<f64>(n)
+    for x in hist {
+        sorted.push(x)
+    }
+    sorted.sort_by { a, b =>
+        if a < b {
+            std.Ordering.Less
+        } else if a > b {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    }
+    let power: f64 = 0.0
+    for x in sorted {
+        power += x
+    }
+    power = power / n.to_f64()
+    let minus_twenty_decibels: f64 = std.f64.pow(10.0, -20.0 / 10.0)
+    let integrated: f64 = minus_twenty_decibels * power
+    let relgated: u64 = 0
+    while relgated < n && sorted[relgated] < integrated {
+        relgated += 1
+    }
+    let relgated_size: u64 = n - relgated
+    if relgated_size == 0 {
+        return 0.0
+    }
+    let rs: f64 = (relgated_size - 1).to_f64()
+    let hi_off: u64 = (rs * 0.95 + 0.5).to_u64()
+    let lo_off: u64 = (rs * 0.1 + 0.5).to_u64()
+    let h_en: f64 = sorted[relgated + hi_off]
+    let l_en: f64 = sorted[relgated + lo_off]
+    ebu_energy_to_loudness(h_en) - ebu_energy_to_loudness(l_en)
+}
+
+priv fn ebu_filter_process_f64(mut e: EbuR128, src: [f64]) {
+    let ch: u64 = e.channels.to_u64()
+    let frames: u64 = src.len() / ch
+
+    let c: u64 = 0
+    while c < ch {
+        let max: f64 = 0.0
+        let f: u64 = 0
+        while f < frames {
+            let v: f64 = std.f64.abs(src[f * ch + c])
+            if v > max {
+                max = v
+            }
+            f += 1
+        }
+        if max > e.filter_sample_peak[c] {
+            e.filter_sample_peak[c] = max
+        }
+        c += 1
+    }
+
+    if e.mode_integrated {
+        let stride: u64 = e.audio_data.len() / ch
+        let dest_index: u64 = e.audio_data_index
+        let a1: f64 = e.a[1]
+        let a2: f64 = e.a[2]
+        let a3: f64 = e.a[3]
+        let a4: f64 = e.a[4]
+        let b0: f64 = e.b[0]
+        let b1: f64 = e.b[1]
+        let b2: f64 = e.b[2]
+        let b3: f64 = e.b[3]
+        let b4: f64 = e.b[4]
+        let c2: u64 = 0
+        while c2 < ch {
+            if e.channel_map[c2] != Channel.Unused {
+                let base: u64 = c2 * stride
+                let sb: u64 = c2 * 4
+                let s1: f64 = e.filter_state[sb + 0]
+                let s2: f64 = e.filter_state[sb + 1]
+                let s3: f64 = e.filter_state[sb + 2]
+                let s4: f64 = e.filter_state[sb + 3]
+                let f: u64 = 0
+                while f < frames {
+                    let x: f64 = src[f * ch + c2]
+                    let x0: f64 = x - a1 * s1 - a2 * s2 - a3 * s3 - a4 * s4
+                    let y: f64 = b0 * x0 + b1 * s1 + b2 * s2 + b3 * s3 + b4 * s4
+                    e.audio_data[base + dest_index + f] = y
+                    s4 = s3
+                    s3 = s2
+                    s2 = s1
+                    s1 = x0
+                    f += 1
+                }
+                e.filter_state[sb + 0] = s1
+                e.filter_state[sb + 1] = s2
+                e.filter_state[sb + 2] = s3
+                e.filter_state[sb + 3] = s4
+            }
+            c2 += 1
+        }
+    }
+
+    if e.tp_factor > 0 {
+        let factor: u64 = e.tp_factor
+        let ntaps: u64 = e.tp_active_taps
+        let specialized: bool = ch == 1 || ch == 2 || ch == 4 || ch == 6 || ch == 8
+        if specialized {
+            let c2: u64 = 0
+            while c2 < ch {
+                e.filter_true_peak[c2] = e.filter_true_peak[c2].to_f32().to_f64()
+                c2 += 1
+            }
+        }
+        let f: u64 = 0
+        while f < frames {
+            let c2: u64 = 0
+            while c2 < ch {
+                let sample: f32 = src[f * ch + c2].to_f32()
+                let pos: u64 = if e.tp_pos[c2] == 0 {
+                    ntaps - 1
+                } else {
+                    e.tp_pos[c2] - 1
+                }
+                e.tp_pos[c2] = pos
+                let bbase: u64 = c2 * EBU_TAPS
+                e.tp_buf[bbase + pos] = sample
+                e.tp_buf[bbase + pos + ntaps] = sample
+                let p: u64 = 0
+                while p < factor {
+                    let acc: f32 = 0.0
+                    let t: u64 = 0
+                    while t < ntaps {
+                        let s: f32 = e.tp_buf[bbase + pos + t]
+                        let co: f32 = e.tp_filter[t * factor + p]
+                        acc = acc + s * co
+                        t += 1
+                    }
+                    let av: f64 = std.f32.abs(acc).to_f64()
+                    if av > e.filter_true_peak[c2] {
+                        e.filter_true_peak[c2] = av
+                    }
+                    p += 1
+                }
+                c2 += 1
+            }
+            f += 1
+        }
+    }
+}
+
+pub fn EbuR128.add_frames_f32(mut e: EbuR128, frames: [f32]) fails { ba_edit.Error } {
+    let ch: u64 = e.channels.to_u64()
+    if ch == 0 {
+        fail ba_edit.err("NoMem")
+    }
+    if frames.len() % ch != 0 {
+        fail ba_edit.err("NoMem")
+    }
+    let total: u64 = frames.len() / ch
+    if total == 0 {
+        return
+    }
+    ebu_filter_reset_peaks(mut e)
+    let scratch: Vec<f64> = Vec.new<f64>()
+    let cap_frames: u64 = if total < e.needed_frames { total } else { e.needed_frames }
+    scratch.reserve(cap_frames * ch)
+    let src_frame: u64 = 0
+    while src_frame < total {
+        let remaining: u64 = total - src_frame
+        if remaining >= e.needed_frames {
+            let take: u64 = e.needed_frames
+            scratch.clear()
+            let base: u64 = src_frame * ch
+            let count: u64 = take * ch
+            let i: u64 = 0
+            while i < count {
+                scratch.push(frames[base + i].to_f64())
+                i += 1
+            }
+            ebu_filter_process_f64(mut e, scratch.view_of())
+            src_frame += take
+            if e.mode_integrated {
+                e.audio_data_index += take
+                let energy: f64 = ebu_calc_gating_block(e.samples_in_100ms * 4, e.audio_data.view_of(), e.audio_data_index, e.channel_map.view_of())
+                if !(energy < EBU_HIST_MIN) {
+                    e.block_energy_history.push(energy)
+                }
+                e.short_term_frame_counter += take
+                if e.short_term_frame_counter == e.samples_in_100ms * 30 {
+                    let interval: u64 = e.samples_in_100ms * 30
+                    let stride: u64 = e.audio_data.len() / ch
+                    if interval > stride {
+                        fail ba_edit.err("Invalid Mode")
+                    }
+                    let st_energy: f64 = ebu_calc_gating_block(interval, e.audio_data.view_of(), e.audio_data_index, e.channel_map.view_of())
+                    if !(st_energy < EBU_HIST_MIN) {
+                        e.short_term_block_energy_history.push(st_energy)
+                    }
+                    e.short_term_frame_counter = e.samples_in_100ms * 20
+                }
+                if e.audio_data_index == e.audio_data.len() / ch {
+                    e.audio_data_index = 0
+                }
+            }
+            e.needed_frames = e.samples_in_100ms
+        } else {
+            let take: u64 = remaining
+            scratch.clear()
+            let base: u64 = src_frame * ch
+            let count: u64 = take * ch
+            let i: u64 = 0
+            while i < count {
+                scratch.push(frames[base + i].to_f64())
+                i += 1
+            }
+            ebu_filter_process_f64(mut e, scratch.view_of())
+            if e.mode_integrated {
+                e.audio_data_index += take
+                e.short_term_frame_counter += take
+            }
+            src_frame += take
+            e.needed_frames -= take
+        }
+    }
+    let c: u64 = 0
+    while c < ch {
+        if e.filter_sample_peak[c] > e.sample_peak[c] {
+            e.sample_peak[c] = e.filter_sample_peak[c]
+        }
+        if e.filter_true_peak[c] > e.true_peak[c] {
+            e.true_peak[c] = e.filter_true_peak[c]
+        }
+        c += 1
+    }
+}
+
+pub fn EbuR128.add_frames_f64(mut e: EbuR128, frames: [f64]) fails { ba_edit.Error } {
+    let ch: u64 = e.channels.to_u64()
+    if ch == 0 {
+        fail ba_edit.err("NoMem")
+    }
+    if frames.len() % ch != 0 {
+        fail ba_edit.err("NoMem")
+    }
+    let total: u64 = frames.len() / ch
+    if total == 0 {
+        return
+    }
+    ebu_filter_reset_peaks(mut e)
+    let src_frame: u64 = 0
+    while src_frame < total {
+        let remaining: u64 = total - src_frame
+        if remaining >= e.needed_frames {
+            let take: u64 = e.needed_frames
+            let base: u64 = src_frame * ch
+            let count: u64 = take * ch
+            ebu_filter_process_f64(mut e, frames[base..base + count])
+            src_frame += take
+            if e.mode_integrated {
+                e.audio_data_index += take
+                let energy: f64 = ebu_calc_gating_block(e.samples_in_100ms * 4, e.audio_data.view_of(), e.audio_data_index, e.channel_map.view_of())
+                if !(energy < EBU_HIST_MIN) {
+                    e.block_energy_history.push(energy)
+                }
+                e.short_term_frame_counter += take
+                if e.short_term_frame_counter == e.samples_in_100ms * 30 {
+                    let interval: u64 = e.samples_in_100ms * 30
+                    let stride: u64 = e.audio_data.len() / ch
+                    if interval > stride {
+                        fail ba_edit.err("Invalid Mode")
+                    }
+                    let st_energy: f64 = ebu_calc_gating_block(interval, e.audio_data.view_of(), e.audio_data_index, e.channel_map.view_of())
+                    if !(st_energy < EBU_HIST_MIN) {
+                        e.short_term_block_energy_history.push(st_energy)
+                    }
+                    e.short_term_frame_counter = e.samples_in_100ms * 20
+                }
+                if e.audio_data_index == e.audio_data.len() / ch {
+                    e.audio_data_index = 0
+                }
+            }
+            e.needed_frames = e.samples_in_100ms
+        } else {
+            let take: u64 = remaining
+            let base: u64 = src_frame * ch
+            let count: u64 = take * ch
+            ebu_filter_process_f64(mut e, frames[base..base + count])
+            if e.mode_integrated {
+                e.audio_data_index += take
+                e.short_term_frame_counter += take
+            }
+            src_frame += take
+            e.needed_frames -= take
+        }
+    }
+    let c: u64 = 0
+    while c < ch {
+        if e.filter_sample_peak[c] > e.sample_peak[c] {
+            e.sample_peak[c] = e.filter_sample_peak[c]
+        }
+        if e.filter_true_peak[c] > e.true_peak[c] {
+            e.true_peak[c] = e.filter_true_peak[c]
+        }
+        c += 1
+    }
+}
+
+pub fn EbuR128.reset(mut e: EbuR128) {
+    let i: u64 = 0
+    while i < e.audio_data.len() {
+        e.audio_data[i] = 0.0
+        i += 1
+    }
+    e.needed_frames = e.samples_in_100ms * 4
+    e.audio_data_index = 0
+    e.short_term_frame_counter = 0
+    let ch: u64 = e.channels.to_u64()
+    let c: u64 = 0
+    while c < ch {
+        e.true_peak[c] = 0.0
+        e.sample_peak[c] = 0.0
+        c += 1
+    }
+    ebu_filter_reset(mut e)
+    e.block_energy_history.clear()
+    e.short_term_block_energy_history.clear()
+}
+
+pub fn EbuR128.set_channel(mut e: EbuR128, channel_number: u32, value: Channel) fails { ba_edit.Error } {
+    if channel_number >= e.channels {
+        fail ba_edit.err("Invalid Channel Index")
+    }
+    if value == Channel.DualMono && (e.channels != 1 || channel_number != 0) {
+        fail ba_edit.err("Invalid Channel Index")
+    }
+    e.channel_map[channel_number.to_u64()] = value
+}
+
+pub fn EbuR128.set_channel_map(mut e: EbuR128, channel_map: [Channel]) fails { ba_edit.Error } {
+    let ch: u64 = e.channels.to_u64()
+    if channel_map.len() != ch {
+        fail ba_edit.err("Invalid Channel Index")
+    }
+    let i: u64 = 0
+    while i < ch {
+        if channel_map[i] == Channel.DualMono && (e.channels != 1 || i != 0) {
+            fail ba_edit.err("Invalid Channel Index")
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < ch {
+        e.channel_map[j] = channel_map[j]
+        j += 1
+    }
+}
+
+pub fn EbuR128.loudness_global(e: EbuR128) -> f64 fails { ba_edit.Error } {
+    if !e.mode_integrated {
+        fail ba_edit.err("Invalid Mode")
+    }
+    ebu_history_gated_loudness(e.block_energy_history.view_of())
+}
+
+pub fn EbuR128.loudness_momentary(e: EbuR128) -> f64 fails { ba_edit.Error } {
+    if !e.mode_integrated {
+        fail ba_edit.err("Invalid Mode")
+    }
+    let energy: f64 = ebu_energy_in_interval(e, e.samples_in_100ms * 4)?
+    if energy <= 0.0 {
+        return std.f64.NEG_INFINITY
+    }
+    ebu_energy_to_loudness(energy)
+}
+
+pub fn EbuR128.loudness_shortterm(e: EbuR128) -> f64 fails { ba_edit.Error } {
+    if !e.mode_integrated {
+        fail ba_edit.err("Invalid Mode")
+    }
+    let energy: f64 = ebu_energy_in_interval(e, e.samples_in_100ms * 30)?
+    if energy <= 0.0 {
+        return std.f64.NEG_INFINITY
+    }
+    ebu_energy_to_loudness(energy)
+}
+
+pub fn EbuR128.loudness_range(e: EbuR128) -> f64 fails { ba_edit.Error } {
+    if !e.mode_integrated {
+        fail ba_edit.err("Invalid Mode")
+    }
+    ebu_history_loudness_range(e.short_term_block_energy_history.view_of())
+}
+
+pub fn EbuR128.relative_threshold(e: EbuR128) -> f64 fails { ba_edit.Error } {
+    if !e.mode_integrated {
+        fail ba_edit.err("Invalid Mode")
+    }
+    ebu_history_relative_threshold(e.block_energy_history.view_of())
+}
+
+pub fn EbuR128.sample_peak(e: EbuR128, channel_number: u32) -> f64 fails { ba_edit.Error } {
+    if channel_number >= e.channels {
+        fail ba_edit.err("Invalid Channel Index")
+    }
+    e.sample_peak[channel_number.to_u64()]
+}
+
+pub fn EbuR128.prev_sample_peak(e: EbuR128, channel_number: u32) -> f64 fails { ba_edit.Error } {
+    if channel_number >= e.channels {
+        fail ba_edit.err("Invalid Channel Index")
+    }
+    e.filter_sample_peak[channel_number.to_u64()]
+}
+
+pub fn EbuR128.true_peak(e: EbuR128, channel_number: u32) -> f64 fails { ba_edit.Error } {
+    if !e.mode_true_peak {
+        fail ba_edit.err("Invalid Mode")
+    }
+    if channel_number >= e.channels {
+        fail ba_edit.err("Invalid Channel Index")
+    }
+    let idx: u64 = channel_number.to_u64()
+    if e.sample_peak[idx] > e.true_peak[idx] {
+        e.sample_peak[idx]
+    } else {
+        e.true_peak[idx]
+    }
+}
+
+pub fn EbuR128.prev_true_peak(e: EbuR128, channel_number: u32) -> f64 fails { ba_edit.Error } {
+    if !e.mode_true_peak {
+        fail ba_edit.err("Invalid Mode")
+    }
+    if channel_number >= e.channels {
+        fail ba_edit.err("Invalid Channel Index")
+    }
+    let idx: u64 = channel_number.to_u64()
+    if e.filter_sample_peak[idx] > e.filter_true_peak[idx] {
+        e.filter_sample_peak[idx]
+    } else {
+        e.filter_true_peak[idx]
+    }
+}
+
+pub fn EbuR128.channels(e: EbuR128) -> u32 {
+    e.channels
+}
+
+pub fn EbuR128.rate(e: EbuR128) -> u32 {
+    e.rate
+}
+
+pub fn EbuR128.max_window(e: EbuR128) -> u64 {
+    e.window
+}

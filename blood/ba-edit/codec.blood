@@ -1,0 +1,228 @@
+namespace ba_edit.codec
+
+// Native, CPU-only picture and AAC codecs built on the bundled FFmpeg 8 ABI
+// (codec_sys.blood). One closed picture GOP and one uninterrupted AAC encoder
+// per mix. Mirrors crates/ba-edit/src/codec/mod.rs.
+
+priv const cdc_AU: u64 = 1024u64
+
+/// Picture encoder settings. Serialized field order matches Video's serde shape:
+/// rate, size, hdr, crf.
+@derive(Copy, Eq, Show)
+pub struct Video {
+    pub rate: ba_edit.time.Rate
+    pub size: [u32; 2]
+    pub hdr: bool
+    pub crf: u8
+}
+
+pub fn Video.to_json(v: Video) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("rate", ba_edit.time.Rate.to_json(v.rate)))
+    pairs.push(("size", ba_edit.j_u32_pair(v.size)))
+    pairs.push(("hdr", ba_edit.j_bool(v.hdr)))
+    pairs.push(("crf", ba_edit.j_u32(v.crf.to_u32())))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Video.from_json(val: std.json.Value) -> Video fails { ba_edit.Error } {
+    let rate = ba_edit.time.Rate.from_json(ba_edit.j_req(val, "rate")?)?
+    let size = ba_edit.j_as_u32_pair(ba_edit.j_req(val, "size")?)?
+    let hdr = ba_edit.j_req_bool(val, "hdr")?
+    let crf_u = ba_edit.j_req_u32(val, "crf")?
+    if crf_u > 255u32 {
+        fail ba_edit.err("crf out of range")
+    }
+    Video { rate: rate, size: size, hdr: hdr, crf: crf_u.to_u8() }
+}
+
+/// Encoded packets of one closed GOP or AAC print: global header, priming
+/// samples and the compressed units in order.
+pub struct Packets {
+    pub header: Vec<u8>
+    pub priming: i32
+    pub units: Vec<Vec<u8>>
+}
+
+/// Encode one display-referred RGB8 frame to planar YUV (4:2:0, 8 or 10 bit).
+pub fn planes(v: Video, image: ba_imaging.RgbImage) -> ba_edit.color.Planes fails { ba_edit.Error } {
+    if image.width != v.size[0] || image.height != v.size[1] {
+        fail ba_edit.err("unexpected source raster")
+    }
+    ba_edit.color.to_yuv(image, v.hdr)?
+}
+
+priv fn cdc_drain_video(e: VideoEncoder, mut out: Packets) needs { EditMedia } fails { ba_edit.Error } {
+    while true {
+        match e.drain_packet()? {
+            .Some(p) => out.units.push(move p.data),
+            .None => break,
+        }
+    }
+}
+
+priv fn cdc_drain_audio(e: AacEncoder, mut out: Packets) needs { EditMedia } fails { ba_edit.Error } {
+    while true {
+        match e.drain_packet()? {
+            .Some(p) => out.units.push(move p.data),
+            .None => break,
+        }
+    }
+}
+
+priv fn cdc_finish_picture(v: Video, count: u64, e: VideoEncoder, move out: Packets) -> Packets needs { EditMedia } fails { ba_edit.Error } {
+    e.flush()?
+    cdc_drain_video(e, mut out)?
+    let ok: bool = out.units.len() == count
+    if ok && !media_is_idr(out.units[0].view_of(), v.hdr) {
+        fail ba_edit.err("incomplete or open GOP")
+    }
+    if !ok {
+        fail ba_edit.err("incomplete or open GOP")
+    }
+    out
+}
+
+/// Encode exactly one closed GOP from RGB8 frames. `read` supplies each frame;
+/// the first frame must not be skipped.
+pub fn picture(
+    v: Video,
+    count: u64,
+    read: (u64) -> Result<ba_imaging.RgbImage, ba_edit.Error>,
+) -> Packets needs { EditMedia } fails { ba_edit.Error } {
+    if count < 1u64 || count > 48u64 {
+        fail ba_edit.err("picture segment must have 1..48 frames")
+    }
+    let kind: u32 = if v.hdr { MEDIA_KIND_H265 } else { MEDIA_KIND_H264 }
+    let e = VideoEncoder.open(kind, v.size[0], v.size[1], v.rate.num, v.rate.den, v.crf)?
+    defer VideoEncoder.close(mut e)
+    let header: Vec<u8> = e.extradata()
+    let priming: i32 = e.priming()
+    let out = Packets { header: header, priming: priming, units: Vec.new<Vec<u8>>() }
+    let i: u64 = 0u64
+    while i < count {
+        let r = read(i)
+        let img: ba_imaging.RgbImage = match r {
+            .Ok(x) => x,
+            .Err(err) => fail err,
+        }
+        let yuv = planes(v, img)?
+        e.send_frame(i.to_i64(), yuv.y.view_of(), yuv.cb.view_of(), yuv.cr.view_of())?
+        cdc_drain_video(e, mut out)?
+        i += 1u64
+    }
+    cdc_finish_picture(v, count, e, move out)?
+}
+
+/// Encode one closed GOP, allowing a held frame (`.None`) after the first.
+pub fn picture_holds(
+    v: Video,
+    count: u64,
+    read: (u64) -> Result<Option<ba_imaging.RgbImage>, ba_edit.Error>,
+) -> Packets needs { EditMedia } fails { ba_edit.Error } {
+    if count < 1u64 || count > 48u64 {
+        fail ba_edit.err("picture segment must have 1..48 frames")
+    }
+    let kind: u32 = if v.hdr { MEDIA_KIND_H265 } else { MEDIA_KIND_H264 }
+    let e = VideoEncoder.open(kind, v.size[0], v.size[1], v.rate.num, v.rate.den, v.crf)?
+    defer VideoEncoder.close(mut e)
+    let header: Vec<u8> = e.extradata()
+    let priming: i32 = e.priming()
+    let out = Packets { header: header, priming: priming, units: Vec.new<Vec<u8>>() }
+    let i: u64 = 0u64
+    while i < count {
+        let r = read(i)
+        let opt: Option<ba_imaging.RgbImage> = match r {
+            .Ok(x) => x,
+            .Err(err) => fail err,
+        }
+        match opt {
+            .Some(img) => {
+                let yuv = planes(v, img)?
+                e.send_frame(i.to_i64(), yuv.y.view_of(), yuv.cb.view_of(), yuv.cr.view_of())?
+            },
+            .None => {
+                if i == 0u64 {
+                    fail ba_edit.err("GOP cannot begin with a hold")
+                }
+                e.send_hold(i.to_i64())?
+            },
+        }
+        cdc_drain_video(e, mut out)?
+        i += 1u64
+    }
+    cdc_finish_picture(v, count, e, move out)?
+}
+
+/// Encode one closed GOP from already-converted planar YUV frames.
+pub fn picture_planes(
+    v: Video,
+    count: u64,
+    read: (u64) -> Result<Option<ba_edit.color.Planes>, ba_edit.Error>,
+) -> Packets needs { EditMedia } fails { ba_edit.Error } {
+    if count < 1u64 || count > 48u64 {
+        fail ba_edit.err("picture segment must have 1..48 frames")
+    }
+    let kind: u32 = if v.hdr { MEDIA_KIND_H265 } else { MEDIA_KIND_H264 }
+    let e = VideoEncoder.open(kind, v.size[0], v.size[1], v.rate.num, v.rate.den, v.crf)?
+    defer VideoEncoder.close(mut e)
+    let header: Vec<u8> = e.extradata()
+    let priming: i32 = e.priming()
+    let out = Packets { header: header, priming: priming, units: Vec.new<Vec<u8>>() }
+    let i: u64 = 0u64
+    while i < count {
+        let r = read(i)
+        let opt: Option<ba_edit.color.Planes> = match r {
+            .Ok(x) => x,
+            .Err(err) => fail err,
+        }
+        match opt {
+            .Some(yuv) => {
+                e.send_frame(i.to_i64(), yuv.y.view_of(), yuv.cb.view_of(), yuv.cr.view_of())?
+            },
+            .None => {
+                if i == 0u64 {
+                    fail ba_edit.err("GOP cannot begin with a hold")
+                }
+                e.send_hold(i.to_i64())?
+            },
+        }
+        cdc_drain_video(e, mut out)?
+        i += 1u64
+    }
+    cdc_finish_picture(v, count, e, move out)?
+}
+
+/// Encode interleaved stereo 48 kHz float PCM with AAC-LC at 192 kbps.
+pub fn audio(pcm: [f32]) -> Packets needs { EditMedia } fails { ba_edit.Error } {
+    if pcm.len() == 0u64 || pcm.len() % 2u64 != 0u64 {
+        fail ba_edit.err("expected stereo PCM")
+    }
+    let e = AacEncoder.open()?
+    defer AacEncoder.close(mut e)
+    let header: Vec<u8> = e.extradata()
+    let priming: i32 = e.priming()
+    let out = Packets { header: header, priming: priming, units: Vec.new<Vec<u8>>() }
+    let block = cdc_AU * 2u64
+    let frames_total: u64 = pcm.len() / 2u64
+    let i: u64 = 0u64
+    let off: u64 = 0u64
+    while off < pcm.len() {
+        let rem: u64 = pcm.len() - off
+        let take: u64 = if rem < block { rem } else { block }
+        let end64: u64 = off + take
+        e.send_pcm(i.to_i64(), pcm[off .. end64])?
+        cdc_drain_audio(e, mut out)?
+        off = end64
+        i += 1u64
+    }
+    e.flush()?
+    cdc_drain_audio(e, mut out)?
+    let total = ba_edit.checked_add_u64(frames_total, priming.to_u64())?
+    let rounded = ba_edit.checked_add_u64(total, 1023u64)?
+    let expected: u64 = rounded / 1024u64
+    if out.units.len() != expected {
+        fail ba_edit.err("incomplete AAC print")
+    }
+    out
+}

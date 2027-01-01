@@ -1,0 +1,2121 @@
+namespace ba_imaging.exr_io
+
+// Standard OpenEXR DWAA/DWAB (lossy DCT) compression and decompression,
+// matching exr-1.74.3 compression/dwa wire format.
+
+@derive(Copy, Eq)
+priv enum ExrdScheme {
+    Unknown
+    LossyDct
+    Rle
+}
+
+@derive(Copy, Eq)
+priv enum ExrdAcCompression {
+    StaticHuffman
+    Deflate
+}
+
+priv struct ExrdRule {
+    priv suffix: str
+    priv scheme: ExrdScheme
+    priv sample_type: SampleType
+    priv csc_index: Option<u64>
+    priv case_insensitive: bool
+}
+
+@derive(Copy)
+priv struct ExrdChannelInfo {
+    priv scheme: ExrdScheme
+    priv width: u64
+    priv height: u64
+    priv bps: u64
+    priv sample_type: SampleType
+    priv quantize_linearly: bool
+    priv len: u64
+}
+
+priv struct ExrdPrefix {
+    priv prefix: str
+    priv slot0: Option<u64>
+    priv slot1: Option<u64>
+    priv slot2: Option<u64>
+}
+
+priv struct ExrdFlatChannels {
+    priv offsets: Vec<u64>
+    priv data: Vec<u8>
+}
+
+priv struct ExrdFloatBlock {
+    priv data: [f32; 64]
+}
+
+priv struct ExrdU16Block {
+    priv data: [u16; 64]
+}
+
+@derive(Copy)
+priv struct ExrdPackStream {
+    priv cursor: u64
+}
+
+@derive(Copy)
+priv struct ExrdQuantBest {
+    priv smallest: u32
+    priv smallbits: u32
+    priv smalldelta: f32
+}
+
+priv struct ExrdQuantTables {
+    priv y: [f32; 64]
+    priv half_y: [u16; 64]
+    priv cbcr: [f32; 64]
+    priv half_cbcr: [u16; 64]
+}
+
+priv struct ExrdDwaHeader {
+    priv version: u64
+    priv unknown_uncompressed_size: u64
+    priv unknown_compressed_size: u64
+    priv ac_compressed_size: u64
+    priv dc_compressed_size: u64
+    priv rle_compressed_size: u64
+    priv rle_uncompressed_size: u64
+    priv rle_raw_size: u64
+    priv ac_count: u64
+    priv dc_count: u64
+    priv ac_compression: ExrdAcCompression
+}
+
+priv const EXRD_FORWARD_BASIS: [f32; 64] = [
+    0.35355338f32, 0.49039266f32, 0.46193984f32, 0.41573495f32, 0.35355362f32, 0.27778545f32, 0.19134216f32, 0.097545706f32,
+    0.35355338f32, 0.41573495f32, 0.19134216f32, -0.09754446f32, -0.35355273f32, -0.49039242f32, -0.46194032f32, -0.2777866f32,
+    0.35355338f32, 0.27778545f32, -0.19134098f32, -0.49039242f32, -0.35355452f32, 0.097543105f32, 0.46193886f32, 0.4157363f32,
+    0.35355338f32, 0.097545706f32, -0.46193933f32, -0.2777866f32, 0.35355183f32, 0.4157363f32, -0.19133842f32, -0.49039343f32,
+    0.35355338f32, -0.09754446f32, -0.46194032f32, 0.27778342f32, 0.3535554f32, -0.41573277f32, -0.19134545f32, 0.4903917f32,
+    0.35355338f32, -0.27778438f32, -0.19134332f32, 0.49039316f32, -0.3535509f32, -0.09754932f32, 0.46194187f32, -0.41573134f32,
+    0.35355338f32, -0.41573423f32, 0.19133982f32, 0.097548075f32, -0.3535563f32, 0.49039367f32, -0.4619375f32, 0.27777922f32,
+    0.35355338f32, -0.49039242f32, 0.46193886f32, -0.41573277f32, 0.35355002f32, -0.27778026f32, 0.1913349f32, -0.09753735f32
+]
+
+priv const EXRD_ZIGZAG_REMAP: [u64; 64] = [
+    0u64, 1u64, 5u64, 6u64, 14u64, 15u64, 27u64, 28u64, 2u64, 4u64, 7u64, 13u64, 16u64, 26u64, 29u64, 42u64,
+    3u64, 8u64, 12u64, 17u64, 25u64, 30u64, 41u64, 43u64, 9u64, 11u64, 18u64, 24u64, 31u64, 40u64, 44u64, 53u64,
+    10u64, 19u64, 23u64, 32u64, 39u64, 45u64, 52u64, 54u64, 20u64, 22u64, 33u64, 38u64, 46u64, 51u64, 55u64, 60u64,
+    21u64, 34u64, 37u64, 47u64, 50u64, 56u64, 59u64, 61u64, 35u64, 36u64, 48u64, 49u64, 57u64, 58u64, 62u64, 63u64
+]
+
+priv const EXRD_JPEG_Y: [i32; 64] = [
+    16i32, 11i32, 10i32, 16i32, 24i32, 40i32, 51i32, 61i32, 12i32, 12i32, 14i32, 19i32, 26i32, 58i32, 60i32, 55i32,
+    14i32, 13i32, 16i32, 24i32, 40i32, 57i32, 69i32, 56i32, 14i32, 17i32, 22i32, 29i32, 51i32, 87i32, 80i32, 62i32,
+    18i32, 22i32, 37i32, 56i32, 68i32, 109i32, 103i32, 77i32, 24i32, 35i32, 55i32, 64i32, 81i32, 104i32, 113i32, 92i32,
+    49i32, 64i32, 78i32, 87i32, 103i32, 121i32, 120i32, 101i32, 72i32, 92i32, 95i32, 98i32, 112i32, 100i32, 103i32, 99i32
+]
+
+priv const EXRD_JPEG_CBCR: [i32; 64] = [
+    17i32, 18i32, 24i32, 47i32, 99i32, 99i32, 99i32, 99i32, 18i32, 21i32, 26i32, 66i32, 99i32, 99i32, 99i32, 99i32,
+    24i32, 26i32, 56i32, 99i32, 99i32, 99i32, 99i32, 99i32, 47i32, 66i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32,
+    99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32,
+    99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32
+]
+
+// ---- Transfer curve tables ----
+
+priv fn exrd_decode_transfer_table(hex: str) -> Vec<u16> fails { ba_imaging.Error } {
+    let decoded_result = try std.enc.hex_decode_vec(hex)
+    let decoded = match decoded_result {
+        .Ok(v) => v,
+        .Err(_) => fail ba_imaging.err("DWA lookup table hex decode failed")
+    }
+    let opts = std.compress.deflate.Options {
+        max_out: EXRD_TRANSFER_TABLE_BYTES,
+        max_blocks: std.u64.MAX,
+        size_hint: EXRD_TRANSFER_TABLE_BYTES
+    }
+    let inflate_result = try std.compress.deflate.inflate_zlib(decoded.view_of(), opts)
+    let inflated = match inflate_result {
+        .Ok(v) => v,
+        .Err(_) => fail ba_imaging.err("DWA lookup table zlib decode failed")
+    }
+    if inflated.len() != EXRD_TRANSFER_TABLE_BYTES {
+        fail ba_imaging.err("DWA lookup table size mismatch")
+    }
+    let table = Vec.with_capacity<u16>(65536u64)
+    let i: u64 = 0u64
+    while i < 65536u64 {
+        table.push(ba_imaging.read_u16_le(inflated.view_of(), i * 2u64))
+        i += 1u64
+    }
+    table
+}
+
+priv fn exrd_load_to_nonlinear() -> Vec<u16> fails { ba_imaging.Error } {
+    exrd_decode_transfer_table(EXRD_TO_NONLINEAR_ZLIB_HEX)?
+}
+
+priv fn exrd_load_to_linear() -> Vec<u16> fails { ba_imaging.Error } {
+    exrd_decode_transfer_table(EXRD_TO_LINEAR_ZLIB_HEX)?
+}
+
+// ---- Channel rules ----
+
+priv fn exrd_ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+priv fn exrd_eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if exrd_ascii_lower(a.byte(i)) != exrd_ascii_lower(b.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn exrd_channel_suffix_start(name: str) -> u64 {
+    let i: u64 = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 {
+            return i + 1u64
+        }
+    }
+    0u64
+}
+
+priv fn exrd_rule_matches(rule: ExrdRule, suffix: str, sample_type: SampleType) -> bool {
+    if rule.sample_type != sample_type {
+        return false
+    }
+    if rule.case_insensitive {
+        exrd_eq_ignore_ascii_case(suffix, rule.suffix)
+    } else {
+        suffix == rule.suffix
+    }
+}
+
+priv fn exrd_make_rule(suffix: str, scheme: ExrdScheme, sample_type: SampleType, csc_index: Option<u64>, case_insensitive: bool) -> ExrdRule {
+    ExrdRule {
+        suffix: suffix.clone(),
+        scheme: scheme,
+        sample_type: sample_type,
+        csc_index: csc_index,
+        case_insensitive: case_insensitive
+    }
+}
+
+priv fn exrd_default_channel_rules() -> Vec<ExrdRule> {
+    let rules = Vec.with_capacity<ExrdRule>(15u64)
+    let suffixes: [str; 6] = ["R", "G", "B", "Y", "BY", "RY"]
+    let lossy_types: [SampleType; 2] = [SampleType.Half, SampleType.Float]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let csc: Option<u64> = if i < 3u64 {
+            Option.Some(i)
+        } else {
+            Option.None
+        }
+        let j: u64 = 0u64
+        while j < 2u64 {
+            rules.push(exrd_make_rule(suffixes[i], ExrdScheme.LossyDct, lossy_types[j], csc, false))
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let all_types: [SampleType; 3] = [SampleType.Uint, SampleType.Half, SampleType.Float]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        rules.push(exrd_make_rule("A", ExrdScheme.Rle, all_types[k], Option.None, false))
+        k += 1u64
+    }
+    rules
+}
+
+priv fn exrd_legacy_channel_rules() -> Vec<ExrdRule> {
+    let rules = Vec.with_capacity<ExrdRule>(25u64)
+    let suffixes: [str; 11] = ["r", "red", "g", "grn", "green", "b", "blu", "blue", "y", "by", "ry"]
+    let cscs: [i64; 11] = [0i64, 0i64, 1i64, 1i64, 1i64, 2i64, 2i64, 2i64, -1i64, -1i64, -1i64]
+    let lossy_types: [SampleType; 2] = [SampleType.Half, SampleType.Float]
+    let i: u64 = 0u64
+    while i < 11u64 {
+        let csc: Option<u64> = if cscs[i] >= 0i64 {
+            Option.Some(cscs[i].to_u64())
+        } else {
+            Option.None
+        }
+        let j: u64 = 0u64
+        while j < 2u64 {
+            rules.push(exrd_make_rule(suffixes[i], ExrdScheme.LossyDct, lossy_types[j], csc, true))
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let all_types: [SampleType; 3] = [SampleType.Uint, SampleType.Half, SampleType.Float]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        rules.push(exrd_make_rule("a", ExrdScheme.Rle, all_types[k], Option.None, true))
+        k += 1u64
+    }
+    rules
+}
+
+priv fn exrd_write_rule(rule: ExrdRule, mut out: Vec<u8>) fails { ba_imaging.Error } {
+    let i: u64 = 0u64
+    while i < rule.suffix.len() {
+        out.push(rule.suffix.byte(i))
+        i += 1u64
+    }
+    out.push(0u8)
+    let csc_bits: u8 = if rule.csc_index is .Some(index) {
+        if index > 2u64 {
+            fail ba_imaging.err("DWA channel rule csc index out of range")
+        }
+        (index + 1u64).to_u8()
+    } else {
+        0u8
+    }
+    let scheme_bits: u8 = if rule.scheme == ExrdScheme.Unknown {
+        0u8
+    } else if rule.scheme == ExrdScheme.LossyDct {
+        1u8
+    } else {
+        2u8
+    }
+    let type_byte: u8 = if rule.sample_type == SampleType.Uint {
+        0u8
+    } else if rule.sample_type == SampleType.Half {
+        1u8
+    } else {
+        2u8
+    }
+    let flags: u8 = (csc_bits << 4u8) | (scheme_bits << 2u8) | (if rule.case_insensitive { 1u8 } else { 0u8 })
+    out.push(flags)
+    out.push(type_byte)
+}
+
+priv fn exrd_write_relevant_channel_rules(rules: [ExrdRule], channels: [ChannelDesc]) -> Vec<u8> fails { ba_imaging.Error } {
+    let payload = Vec.new<u8>()
+    let ri: u64 = 0u64
+    while ri < rules.len() {
+        let rule = rules[ri]
+        let relevant: bool = false
+        let ci: u64 = 0u64
+        while ci < channels.len() {
+            let name = channels[ci].name
+            let suffix_start = exrd_channel_suffix_start(name)
+            let suffix: str = name[suffix_start..name.len()].clone()
+            if exrd_rule_matches(rule, suffix, channels[ci].sample_type) {
+                relevant = true
+            }
+            ci += 1u64
+        }
+        if relevant {
+            exrd_write_rule(rule, mut payload)?
+        }
+        ri += 1u64
+    }
+    if payload.len() > 65533u64 {
+        fail ba_imaging.err("DWA channel rules too large")
+    }
+    let total_size: u64 = payload.len() + 2u64
+    let out = Vec.with_capacity<u8>(total_size)
+    ba_imaging.push_u16_le(mut out, total_size.to_u16())
+    let j: u64 = 0u64
+    while j < payload.len() {
+        out.push(payload[j])
+        j += 1u64
+    }
+    out
+}
+
+priv fn exrd_parse_channel_rules(input: [u8], start: u64) -> (Vec<ExrdRule>, u64) fails { ba_imaging.Error } {
+    if start > input.len() || input.len() - start < 2u64 {
+        fail ba_imaging.err("truncated DWA channel rules")
+    }
+    let total_size = ba_imaging.read_u16_le(input, start).to_u64()
+    if total_size < 2u64 {
+        fail ba_imaging.err("truncated DWA channel rules")
+    }
+    let rules_size = total_size - 2u64
+    let data_start = start + 2u64
+    if rules_size > input.len() - data_start {
+        fail ba_imaging.err("truncated DWA channel rules")
+    }
+    let end = data_start + rules_size
+    let rules = Vec.new<ExrdRule>()
+    let pos: u64 = data_start
+    while pos < end {
+        let nul: u64 = pos
+        while nul < end && input[nul] != 0u8 {
+            nul += 1u64
+        }
+        if nul >= end {
+            fail ba_imaging.err("corrupt DWA channel rule")
+        }
+        let suffix_len = nul - pos
+        if suffix_len > 128u64 {
+            fail ba_imaging.err("corrupt DWA channel rule")
+        }
+        let suffix = std.text.from_utf8_lossy(input[pos..nul])
+        let after = nul + 1u64
+        if end - after < 2u64 {
+            fail ba_imaging.err("corrupt DWA channel rule")
+        }
+        let flags = input[after]
+        let type_byte = input[after + 1u64]
+        pos = after + 2u64
+        let csc_high = (flags >> 4u8).to_u64()
+        let csc_index: Option<u64> = if csc_high == 0u64 {
+            Option.None
+        } else if csc_high <= 3u64 {
+            Option.Some(csc_high - 1u64)
+        } else {
+            fail ba_imaging.err("corrupt DWA channel rule")
+        }
+        let scheme_bits = (flags >> 2u8) & 3u8
+        let scheme: ExrdScheme = if scheme_bits == 0u8 {
+            ExrdScheme.Unknown
+        } else if scheme_bits == 1u8 {
+            ExrdScheme.LossyDct
+        } else if scheme_bits == 2u8 {
+            ExrdScheme.Rle
+        } else {
+            fail ba_imaging.err("corrupt DWA channel rule")
+        }
+        let case_insensitive = (flags & 1u8) != 0u8
+        let sample_type: SampleType = if type_byte == 0u8 {
+            SampleType.Uint
+        } else if type_byte == 1u8 {
+            SampleType.Half
+        } else if type_byte == 2u8 {
+            SampleType.Float
+        } else {
+            fail ba_imaging.err("corrupt DWA channel rule")
+        }
+        rules.push(ExrdRule {
+            suffix: suffix.clone(),
+            scheme: scheme,
+            sample_type: sample_type,
+            csc_index: csc_index,
+            case_insensitive: case_insensitive
+        })
+    }
+    (rules, end)
+}
+
+// ---- Channel classification ----
+
+priv fn exrd_sampling_max1(v: u32) -> u64 {
+    if v == 0u32 {
+        1u64
+    } else {
+        v.to_u64()
+    }
+}
+
+priv fn exrd_classify_channels(channels: [ChannelDesc], width: u32, height: u32, rules: [ExrdRule]) -> (Vec<ExrdChannelInfo>, Vec<[u64; 3]>) fails { ba_imaging.Error } {
+    let infos = Vec.with_capacity<ExrdChannelInfo>(channels.len())
+    let prefix_map = Vec.new<ExrdPrefix>()
+    let rect_w = width.to_u64()
+    let rect_h = height.to_u64()
+    let i: u64 = 0u64
+    while i < channels.len() {
+        let name = channels[i].name.clone()
+        let suffix_start = exrd_channel_suffix_start(name)
+        let suffix: str = name[suffix_start..name.len()].clone()
+        let prefix: str = name[0..suffix_start].clone()
+        let pi: u64 = 0u64
+        let found: bool = false
+        while pi < prefix_map.len() {
+            if prefix_map[pi].prefix == prefix {
+                found = true
+                break
+            }
+            pi += 1u64
+        }
+        if !found {
+            pi = prefix_map.len()
+            prefix_map.push(ExrdPrefix {
+                prefix: prefix,
+                slot0: Option.None,
+                slot1: Option.None,
+                slot2: Option.None
+            })
+        }
+        let scheme = ExrdScheme.Unknown
+        let ri: u64 = 0u64
+        while ri < rules.len() {
+            let rule = rules[ri]
+            if exrd_rule_matches(rule, suffix, channels[i].sample_type) {
+                scheme = rule.scheme
+                if rule.csc_index is .Some(csc) {
+                    if csc == 0u64 {
+                        prefix_map[pi].slot0 = Option.Some(i)
+                    } else if csc == 1u64 {
+                        prefix_map[pi].slot1 = Option.Some(i)
+                    } else if csc == 2u64 {
+                        prefix_map[pi].slot2 = Option.Some(i)
+                    }
+                }
+            }
+            ri += 1u64
+        }
+        let st = channels[i].sample_type
+        let bps = st.bytes()
+        let sx = exrd_sampling_max1(channels[i].x_sampling)
+        let sy = exrd_sampling_max1(channels[i].y_sampling)
+        let cw = (rect_w + sx - 1u64) / sx
+        let ch = (rect_h + sy - 1u64) / sy
+        let wh = ba_imaging.checked_mul_u64(cw, ch)?
+        let len = ba_imaging.checked_mul_u64(wh, bps)?
+        infos.push(ExrdChannelInfo {
+            scheme: scheme,
+            width: cw,
+            height: ch,
+            bps: bps,
+            sample_type: st,
+            quantize_linearly: channels[i].p_linear,
+            len: len
+        })
+        i += 1u64
+    }
+    let csc_groups = Vec.new<[u64; 3]>()
+    let p: u64 = 0u64
+    while p < prefix_map.len() {
+        if prefix_map[p].slot0 is .Some(r) {
+            if prefix_map[p].slot1 is .Some(g) {
+                if prefix_map[p].slot2 is .Some(b) {
+                    let all_lossy = infos[r].scheme == ExrdScheme.LossyDct && infos[g].scheme == ExrdScheme.LossyDct && infos[b].scheme == ExrdScheme.LossyDct
+                    let same_sampling = channels[r].x_sampling == channels[g].x_sampling && channels[r].y_sampling == channels[g].y_sampling && channels[r].x_sampling == channels[b].x_sampling && channels[r].y_sampling == channels[b].y_sampling
+                    if all_lossy && same_sampling {
+                        csc_groups.push([r, g, b])
+                    }
+                }
+            }
+        }
+        p += 1u64
+    }
+    (infos, csc_groups)
+}
+
+// ---- DWA header ----
+
+priv fn exrd_read_header_u64(input: [u8], pos: u64) -> (u64, u64) fails { ba_imaging.Error } {
+    if pos > input.len() || input.len() - pos < 8u64 {
+        fail ba_imaging.err("truncated DWA header")
+    }
+    let v = ba_imaging.read_u64_le(input, pos)
+    (v, pos + 8u64)
+}
+
+priv fn exrd_header_size(value: u64) -> u64 fails { ba_imaging.Error } {
+    if value > 0x7fffffffffffffffu64 {
+        fail ba_imaging.err("DWA counter out of range")
+    }
+    value
+}
+
+priv fn exrd_parse_header(input: [u8]) -> (ExrdDwaHeader, u64) fails { ba_imaging.Error } {
+    let pos: u64 = 0u64
+    let r0 = exrd_read_header_u64(input, pos)?
+    pos = r0.1
+    let version = r0.0
+    let r1 = exrd_read_header_u64(input, pos)?
+    pos = r1.1
+    let unknown_uncompressed_size = exrd_header_size(r1.0)?
+    let r2 = exrd_read_header_u64(input, pos)?
+    pos = r2.1
+    let unknown_compressed_size = exrd_header_size(r2.0)?
+    let r3 = exrd_read_header_u64(input, pos)?
+    pos = r3.1
+    let ac_compressed_size = exrd_header_size(r3.0)?
+    let r4 = exrd_read_header_u64(input, pos)?
+    pos = r4.1
+    let dc_compressed_size = exrd_header_size(r4.0)?
+    let r5 = exrd_read_header_u64(input, pos)?
+    pos = r5.1
+    let rle_compressed_size = exrd_header_size(r5.0)?
+    let r6 = exrd_read_header_u64(input, pos)?
+    pos = r6.1
+    let rle_uncompressed_size = exrd_header_size(r6.0)?
+    let r7 = exrd_read_header_u64(input, pos)?
+    pos = r7.1
+    let rle_raw_size = exrd_header_size(r7.0)?
+    let r8 = exrd_read_header_u64(input, pos)?
+    pos = r8.1
+    let ac_count = exrd_header_size(r8.0)?
+    let r9 = exrd_read_header_u64(input, pos)?
+    pos = r9.1
+    let dc_count = exrd_header_size(r9.0)?
+    let r10 = exrd_read_header_u64(input, pos)?
+    pos = r10.1
+    let ac_compression: ExrdAcCompression = if r10.0 == 0u64 {
+        ExrdAcCompression.StaticHuffman
+    } else if r10.0 == 1u64 {
+        ExrdAcCompression.Deflate
+    } else {
+        fail ba_imaging.err("unknown DWA AC compression mode")
+    }
+    (ExrdDwaHeader {
+        version: version,
+        unknown_uncompressed_size: unknown_uncompressed_size,
+        unknown_compressed_size: unknown_compressed_size,
+        ac_compressed_size: ac_compressed_size,
+        dc_compressed_size: dc_compressed_size,
+        rle_compressed_size: rle_compressed_size,
+        rle_uncompressed_size: rle_uncompressed_size,
+        rle_raw_size: rle_raw_size,
+        ac_count: ac_count,
+        dc_count: dc_count,
+        ac_compression: ac_compression
+    }, pos)
+}
+
+priv fn exrd_write_header(header: ExrdDwaHeader, mut out: Vec<u8>) {
+    ba_imaging.push_u64_le(mut out, header.version)
+    ba_imaging.push_u64_le(mut out, header.unknown_uncompressed_size)
+    ba_imaging.push_u64_le(mut out, header.unknown_compressed_size)
+    ba_imaging.push_u64_le(mut out, header.ac_compressed_size)
+    ba_imaging.push_u64_le(mut out, header.dc_compressed_size)
+    ba_imaging.push_u64_le(mut out, header.rle_compressed_size)
+    ba_imaging.push_u64_le(mut out, header.rle_uncompressed_size)
+    ba_imaging.push_u64_le(mut out, header.rle_raw_size)
+    ba_imaging.push_u64_le(mut out, header.ac_count)
+    ba_imaging.push_u64_le(mut out, header.dc_count)
+    let counter: u64 = if header.ac_compression == ExrdAcCompression.StaticHuffman {
+        0u64
+    } else {
+        1u64
+    }
+    ba_imaging.push_u64_le(mut out, counter)
+}
+
+// ---- Channel layout ----
+
+priv fn exrd_all_offsets(infos: [ExrdChannelInfo]) -> (Vec<u64>, u64) fails { ba_imaging.Error } {
+    let offsets = Vec.with_capacity<u64>(infos.len())
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < infos.len() {
+        offsets.push(total)
+        total = ba_imaging.checked_add_u64(total, infos[i].len)?
+        i += 1u64
+    }
+    (offsets, total)
+}
+
+priv fn exrd_scheme_offsets(infos: [ExrdChannelInfo], scheme: ExrdScheme) -> (Vec<u64>, u64) fails { ba_imaging.Error } {
+    let offsets = Vec.filled(infos.len(), 0u64)
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < infos.len() {
+        if infos[i].scheme == scheme {
+            offsets[i] = total
+            total = ba_imaging.checked_add_u64(total, infos[i].len)?
+        }
+        i += 1u64
+    }
+    (offsets, total)
+}
+
+priv fn exrd_split_scanline_channels(raw: [u8], channels: [ChannelDesc], infos: [ExrdChannelInfo], height: u32) -> ExrdFlatChannels fails { ba_imaging.Error } {
+    let ot = exrd_all_offsets(infos)?
+    let offsets = ot.0
+    let total = ot.1
+    let out = Vec.filled(total, 0u8)
+    let row_index = Vec.filled(channels.len(), 0u64)
+    let input_pos: u64 = 0u64
+    let y: u64 = 0u64
+    let h = height.to_u64()
+    while y < h {
+        let index: u64 = 0u64
+        while index < channels.len() {
+            let sy = exrd_sampling_max1(channels[index].y_sampling)
+            if (y % sy) == 0u64 {
+                let info = infos[index]
+                let row_length = ba_imaging.checked_mul_u64(info.width, info.bps)?
+                if input_pos > raw.len() || row_length > raw.len() - input_pos {
+                    fail ba_imaging.err("DWA input data truncated")
+                }
+                let row_off = ba_imaging.checked_mul_u64(row_index[index], row_length)?
+                let dest_start = ba_imaging.checked_add_u64(offsets[index], row_off)?
+                if dest_start > total || row_length > total - dest_start {
+                    fail ba_imaging.err("DWA input data size mismatch")
+                }
+                let j: u64 = 0u64
+                while j < row_length {
+                    out[dest_start + j] = raw[input_pos + j]
+                    j += 1u64
+                }
+                input_pos += row_length
+                row_index[index] += 1u64
+            }
+            index += 1u64
+        }
+        y += 1u64
+    }
+    if input_pos != raw.len() {
+        fail ba_imaging.err("DWA input data size mismatch")
+    }
+    ExrdFlatChannels { offsets: offsets, data: out }
+}
+
+priv fn exrd_pack_scheme_channels(infos: [ExrdChannelInfo], channel_data: ExrdFlatChannels, scheme: ExrdScheme) -> Vec<u8> {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < infos.len() {
+        if infos[i].scheme == scheme {
+            total += infos[i].len
+        }
+        i += 1u64
+    }
+    let out = Vec.with_capacity<u8>(total)
+    let index: u64 = 0u64
+    while index < infos.len() {
+        if infos[index].scheme == scheme {
+            let len = infos[index].len
+            let start = channel_data.offsets[index]
+            let j: u64 = 0u64
+            while j < len {
+                out.push(channel_data.data[start + j])
+                j += 1u64
+            }
+        }
+        index += 1u64
+    }
+    out
+}
+
+priv fn exrd_separate_byte_planes(interleaved: [u8], bps: u64) -> Vec<u8> {
+    let planar = Vec.filled(interleaved.len(), 0u8)
+    if bps == 0u64 {
+        return planar
+    }
+    let sample_count = interleaved.len() / bps
+    let byte: u64 = 0u64
+    while byte < bps {
+        let sample: u64 = 0u64
+        while sample < sample_count {
+            planar[byte * sample_count + sample] = interleaved[sample * bps + byte]
+            sample += 1u64
+        }
+        byte += 1u64
+    }
+    planar
+}
+
+priv fn exrd_pack_rle_channels(infos: [ExrdChannelInfo], channel_data: ExrdFlatChannels) -> Vec<u8> {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < infos.len() {
+        if infos[i].scheme == ExrdScheme.Rle {
+            total += infos[i].len
+        }
+        i += 1u64
+    }
+    let out = Vec.with_capacity<u8>(total)
+    let index: u64 = 0u64
+    while index < infos.len() {
+        if infos[index].scheme == ExrdScheme.Rle {
+            let len = infos[index].len
+            let start = channel_data.offsets[index]
+            let planes = exrd_separate_byte_planes(channel_data.data[start..start + len], infos[index].bps)
+            let j: u64 = 0u64
+            while j < planes.len() {
+                out.push(planes[j])
+                j += 1u64
+            }
+        }
+        index += 1u64
+    }
+    out
+}
+
+priv fn exrd_split_planar_channels(infos: [ExrdChannelInfo], scheme: ExrdScheme, planar: [u8]) -> ExrdFlatChannels fails { ba_imaging.Error } {
+    let so = exrd_scheme_offsets(infos, scheme)?
+    let offsets = so.0
+    let total = so.1
+    let data = Vec.filled(total, 0u8)
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < infos.len() {
+        if infos[i].scheme == scheme {
+            let len = infos[i].len
+            if cursor > planar.len() || len > planar.len() - cursor {
+                fail ba_imaging.err("truncated DWA channel data")
+            }
+            let dst = offsets[i]
+            let j: u64 = 0u64
+            while j < len {
+                data[dst + j] = planar[cursor + j]
+                j += 1u64
+            }
+            cursor += len
+        }
+        i += 1u64
+    }
+    ExrdFlatChannels { offsets: offsets, data: data }
+}
+
+priv fn exrd_interleave_rle_channels(infos: [ExrdChannelInfo], planar: ExrdFlatChannels) -> ExrdFlatChannels {
+    let offsets = planar.offsets.clone()
+    let total = planar.data.len()
+    let out = Vec.filled(total, 0u8)
+    let i: u64 = 0u64
+    while i < infos.len() {
+        if infos[i].scheme == ExrdScheme.Rle {
+            let bps = infos[i].bps
+            let len = infos[i].len
+            let start = offsets[i]
+            if bps != 0u64 {
+                let sample_count = len / bps
+                let byte: u64 = 0u64
+                while byte < bps {
+                    let sample: u64 = 0u64
+                    while sample < sample_count {
+                        out[start + sample * bps + byte] = planar.data[start + byte * sample_count + sample]
+                        sample += 1u64
+                    }
+                    byte += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    ExrdFlatChannels { offsets: offsets, data: out }
+}
+
+priv fn exrd_u16s_to_le_bytes(values: [u16]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < values.len() {
+        ba_imaging.push_u16_le(mut out, values[i])
+        i += 1u64
+    }
+    out
+}
+
+// ---- Raw byte RLE tokens for the DWA RLE section ----
+
+priv fn exrd_pack_rle_tokens(data: [u8]) -> Vec<u8> {
+    let n = data.len()
+    let compressed = Vec.with_capacity<u8>(n)
+    if n == 0u64 {
+        return compressed
+    }
+    let run_start: u64 = 0u64
+    let run_end: u64 = 1u64
+    while run_start < n {
+        while run_end < n && data[run_start] == data[run_end] && (run_end - run_start) <= 127u64 {
+            run_end += 1u64
+        }
+        if (run_end - run_start) >= 3u64 {
+            compressed.push((run_end - run_start - 1u64).to_u8())
+            compressed.push(data[run_start])
+            run_start = run_end
+        } else {
+            while run_end < n
+                && (run_end + 1u64 >= n
+                    || data[run_end] != data[run_end + 1u64]
+                    || run_end + 2u64 >= n
+                    || data[run_end + 1u64] != data[run_end + 2u64])
+                && (run_end - run_start) < 127u64
+            {
+                run_end += 1u64
+            }
+            compressed.push((256u64 - (run_end - run_start)).to_u8())
+            let i: u64 = run_start
+            while i < run_end {
+                compressed.push(data[i])
+                i += 1u64
+            }
+            run_start = run_end
+            run_end += 1u64
+        }
+    }
+    compressed
+}
+
+priv fn exrd_unpack_rle_tokens(comp: [u8], expected_len: u64) -> Vec<u8> fails { ba_imaging.Error } {
+    let out = Vec.new<u8>()
+    let pos: u64 = 0u64
+    let n = comp.len()
+    while pos < n && out.len() != expected_len {
+        let raw = comp[pos]
+        pos += 1u64
+        let count: i64 = if raw >= 128u8 {
+            raw.to_i64() - 256i64
+        } else {
+            raw.to_i64()
+        }
+        if count < 0i64 {
+            let take = (0i64 - count).to_u64()
+            if pos > n || take > n - pos {
+                fail ba_imaging.err("compressed data")
+            }
+            let j: u64 = 0u64
+            while j < take {
+                out.push(comp[pos + j])
+                j += 1u64
+            }
+            pos += take
+        } else {
+            if pos >= n {
+                fail ba_imaging.err("compressed data")
+            }
+            let value = comp[pos]
+            pos += 1u64
+            let run = count.to_u64() + 1u64
+            let k: u64 = 0u64
+            while k < run {
+                out.push(value)
+                k += 1u64
+            }
+        }
+    }
+    out
+}
+
+// ---- Zlib section helpers ----
+
+priv fn exrd_inflate(compressed: [u8], expected_size: u64) -> Vec<u8> fails { ba_imaging.Error } {
+    let opts = std.compress.deflate.Options {
+        max_out: expected_size,
+        max_blocks: std.u64.MAX,
+        size_hint: if expected_size < 4194304u64 { expected_size } else { 4194304u64 }
+    }
+    let inflate_result = try std.compress.deflate.inflate_zlib(compressed, opts)
+    let inflated = match inflate_result {
+        .Ok(v) => v,
+        .Err(_) => fail ba_imaging.err("DWA zlib data malformed")
+    }
+    if inflated.len() != expected_size {
+        fail ba_imaging.err("DWA zlib data size mismatch")
+    }
+    inflated
+}
+
+priv fn exrd_decode_unknown_section(section: [u8], header: ExrdDwaHeader) -> Vec<u8> fails { ba_imaging.Error } {
+    if header.unknown_uncompressed_size == 0u64 {
+        return Vec.new<u8>()
+    }
+    exrd_inflate(section, header.unknown_uncompressed_size)?
+}
+
+priv fn exrd_decode_ac_section(section: [u8], header: ExrdDwaHeader) -> Vec<u16> fails { ba_imaging.Error } {
+    if header.ac_count == 0u64 {
+        return Vec.new<u16>()
+    }
+    if header.ac_compression == ExrdAcCompression.StaticHuffman {
+        return huf_decompress(section, header.ac_count)?
+    }
+    let expected = ba_imaging.checked_mul_u64(header.ac_count, 2u64)?
+    let bytes = exrd_inflate(section, expected)?
+    let out = Vec.with_capacity<u16>(header.ac_count)
+    let i: u64 = 0u64
+    while i < header.ac_count {
+        out.push(ba_imaging.read_u16_le(bytes.view_of(), i * 2u64))
+        i += 1u64
+    }
+    out
+}
+
+priv fn exrd_decode_dc_section(section: [u8], header: ExrdDwaHeader) -> Vec<u16> fails { ba_imaging.Error } {
+    if header.dc_count == 0u64 {
+        return Vec.new<u16>()
+    }
+    let expected = ba_imaging.checked_mul_u64(header.dc_count, 2u64)?
+    let raw = zip_decompress(section, expected)?
+    let out = Vec.with_capacity<u16>(header.dc_count)
+    let i: u64 = 0u64
+    while i < header.dc_count {
+        out.push(ba_imaging.read_u16_le(raw.view_of(), i * 2u64))
+        i += 1u64
+    }
+    out
+}
+
+priv fn exrd_decode_rle_section(section: [u8], header: ExrdDwaHeader) -> Vec<u8> fails { ba_imaging.Error } {
+    if header.rle_raw_size == 0u64 {
+        return Vec.new<u8>()
+    }
+    let inflated = exrd_inflate(section, header.rle_uncompressed_size)?
+    exrd_unpack_rle_tokens(inflated.view_of(), header.rle_raw_size)?
+}
+
+// ---- Transfer curves, DCT, quantization ----
+
+priv fn exrd_csc709_inverse(comp0: f32, comp1: f32, comp2: f32) -> (f32, f32, f32) {
+    let r = comp0 + 1.5747f32 * comp2
+    let g = comp0 - 0.1873f32 * comp1 - 0.4682f32 * comp2
+    let b = comp0 + 1.8556f32 * comp1
+    (r, g, b)
+}
+
+priv fn exrd_csc709_forward(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let y = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+    let by = (b - y) / 1.8556f32
+    let ry = (r - y) / 1.5747f32
+    (y, by, ry)
+}
+
+priv fn exrd_dct_inverse_8x8(mut b: ExrdFloatBlock) {
+    let pi = 3.14159f32
+    let a = 0.5f32 * std.f32.cos(pi / 4.0f32)
+    let bb = 0.5f32 * std.f32.cos(pi / 16.0f32)
+    let c = 0.5f32 * std.f32.cos(pi / 8.0f32)
+    let d = 0.5f32 * std.f32.cos((3.0f32 * pi) / 16.0f32)
+    let e = 0.5f32 * std.f32.cos((5.0f32 * pi) / 16.0f32)
+    let f = 0.5f32 * std.f32.cos((3.0f32 * pi) / 8.0f32)
+    let g = 0.5f32 * std.f32.cos((7.0f32 * pi) / 16.0f32)
+
+    let alpha = [0.0f32; 4]
+    let beta = [0.0f32; 4]
+    let theta = [0.0f32; 4]
+    let gamma = [0.0f32; 4]
+
+    let row: u64 = 0u64
+    while row < 8u64 {
+        let base = row * 8u64
+        alpha[0] = c * b.data[base + 2u64]
+        alpha[1] = f * b.data[base + 2u64]
+        alpha[2] = c * b.data[base + 6u64]
+        alpha[3] = f * b.data[base + 6u64]
+
+        beta[0] = bb * b.data[base + 1u64] + d * b.data[base + 3u64] + e * b.data[base + 5u64] + g * b.data[base + 7u64]
+        beta[1] = d * b.data[base + 1u64] - g * b.data[base + 3u64] - bb * b.data[base + 5u64] - e * b.data[base + 7u64]
+        beta[2] = e * b.data[base + 1u64] - bb * b.data[base + 3u64] + g * b.data[base + 5u64] + d * b.data[base + 7u64]
+        beta[3] = g * b.data[base + 1u64] - e * b.data[base + 3u64] + d * b.data[base + 5u64] - bb * b.data[base + 7u64]
+
+        theta[0] = a * (b.data[base] + b.data[base + 4u64])
+        theta[3] = a * (b.data[base] - b.data[base + 4u64])
+
+        theta[1] = alpha[0] + alpha[3]
+        theta[2] = alpha[1] - alpha[2]
+
+        gamma[0] = theta[0] + theta[1]
+        gamma[1] = theta[3] + theta[2]
+        gamma[2] = theta[3] - theta[2]
+        gamma[3] = theta[0] - theta[1]
+
+        b.data[base] = gamma[0] + beta[0]
+        b.data[base + 1u64] = gamma[1] + beta[1]
+        b.data[base + 2u64] = gamma[2] + beta[2]
+        b.data[base + 3u64] = gamma[3] + beta[3]
+        b.data[base + 4u64] = gamma[3] - beta[3]
+        b.data[base + 5u64] = gamma[2] - beta[2]
+        b.data[base + 6u64] = gamma[1] - beta[1]
+        b.data[base + 7u64] = gamma[0] - beta[0]
+        row += 1u64
+    }
+
+    let column: u64 = 0u64
+    while column < 8u64 {
+        alpha[0] = c * b.data[16u64 + column]
+        alpha[1] = f * b.data[16u64 + column]
+        alpha[2] = c * b.data[48u64 + column]
+        alpha[3] = f * b.data[48u64 + column]
+
+        beta[0] = bb * b.data[8u64 + column] + d * b.data[24u64 + column] + e * b.data[40u64 + column] + g * b.data[56u64 + column]
+        beta[1] = d * b.data[8u64 + column] - g * b.data[24u64 + column] - bb * b.data[40u64 + column] - e * b.data[56u64 + column]
+        beta[2] = e * b.data[8u64 + column] - bb * b.data[24u64 + column] + g * b.data[40u64 + column] + d * b.data[56u64 + column]
+        beta[3] = g * b.data[8u64 + column] - e * b.data[24u64 + column] + d * b.data[40u64 + column] - bb * b.data[56u64 + column]
+
+        theta[0] = a * (b.data[column] + b.data[32u64 + column])
+        theta[3] = a * (b.data[column] - b.data[32u64 + column])
+
+        theta[1] = alpha[0] + alpha[3]
+        theta[2] = alpha[1] - alpha[2]
+
+        gamma[0] = theta[0] + theta[1]
+        gamma[1] = theta[3] + theta[2]
+        gamma[2] = theta[3] - theta[2]
+        gamma[3] = theta[0] - theta[1]
+
+        b.data[column] = gamma[0] + beta[0]
+        b.data[8u64 + column] = gamma[1] + beta[1]
+        b.data[16u64 + column] = gamma[2] + beta[2]
+        b.data[24u64 + column] = gamma[3] + beta[3]
+        b.data[32u64 + column] = gamma[3] - beta[3]
+        b.data[40u64 + column] = gamma[2] - beta[2]
+        b.data[48u64 + column] = gamma[1] - beta[1]
+        b.data[56u64 + column] = gamma[0] - beta[0]
+        column += 1u64
+    }
+}
+
+priv fn exrd_dct_inverse_8x8_dc_only(mut b: ExrdFloatBlock) {
+    let val = b.data[0] * 0.3535536f32 * 0.3535536f32
+    let i: u64 = 0u64
+    while i < 64u64 {
+        b.data[i] = val
+        i += 1u64
+    }
+}
+
+priv fn exrd_dct_forward_8x8(mut b: ExrdFloatBlock) {
+    let rows = [0.0f32; 64]
+    let y: u64 = 0u64
+    while y < 8u64 {
+        let out = [0.0f32; 8]
+        let x: u64 = 0u64
+        while x < 8u64 {
+            let dval = b.data[y * 8u64 + x]
+            let u: u64 = 0u64
+            while u < 8u64 {
+                out[u] += dval * EXRD_FORWARD_BASIS[x * 8u64 + u]
+                u += 1u64
+            }
+            x += 1u64
+        }
+        let u2: u64 = 0u64
+        while u2 < 8u64 {
+            rows[u2 * 8u64 + y] = out[u2]
+            u2 += 1u64
+        }
+        y += 1u64
+    }
+    let u3: u64 = 0u64
+    while u3 < 8u64 {
+        let out = [0.0f32; 8]
+        let y2: u64 = 0u64
+        while y2 < 8u64 {
+            let r = rows[u3 * 8u64 + y2]
+            let v: u64 = 0u64
+            while v < 8u64 {
+                out[v] += r * EXRD_FORWARD_BASIS[y2 * 8u64 + v]
+                v += 1u64
+            }
+            y2 += 1u64
+        }
+        let v2: u64 = 0u64
+        while v2 < 8u64 {
+            b.data[v2 * 8u64 + u3] = out[v2]
+            v2 += 1u64
+        }
+        u3 += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn exrd_shift_right(value: u32, shift: u32) -> u32 {
+    if shift >= 32u32 {
+        0u32
+    } else {
+        value >> shift
+    }
+}
+
+priv fn exrd_half_bits_to_f32(bits: u32) -> f32 {
+    ba_imaging.f16_to_f32(bits.to_u16())
+}
+
+priv fn exrd_test_quant_alternate_large(alt: u32, mut b: ExrdQuantBest, err_tol: f32, src_float: f32) {
+    let bits = std.u32.popcount(alt)
+    if bits < b.smallbits {
+        let delta = exrd_half_bits_to_f32(alt) - src_float
+        if delta < err_tol {
+            b.smallbits = bits
+            b.smalldelta = delta
+            b.smallest = alt
+        }
+    } else if bits == b.smallbits {
+        let delta = exrd_half_bits_to_f32(alt) - src_float
+        if delta < b.smalldelta {
+            b.smallest = alt
+            b.smalldelta = delta
+            b.smallbits = bits
+        }
+    }
+}
+
+priv fn exrd_test_quant_alternate_small(alt: u32, mut b: ExrdQuantBest, err_tol: f32, src_float: f32) {
+    let bits = std.u32.popcount(alt)
+    if bits < b.smallbits {
+        let delta = src_float - exrd_half_bits_to_f32(alt)
+        if delta < err_tol {
+            b.smallbits = bits
+            b.smalldelta = delta
+            b.smallest = alt
+        }
+    } else if bits == b.smallbits {
+        let delta = src_float - exrd_half_bits_to_f32(alt)
+        if delta < b.smalldelta {
+            b.smallest = alt
+            b.smalldelta = delta
+            b.smallbits = bits
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn exrd_quant_mask(tol_sig: u32) -> (u32, u32, u32, u32) {
+    let tsigshift = 32u32 - std.u32.leading_zeros(tol_sig)
+    let npow2 = 1u32 << tsigshift
+    let lowermask = npow2 - 1u32
+    let mask = 0xffffffffu32 ^ lowermask
+    let mask2 = mask ^ npow2
+    (npow2, lowermask, mask, mask2)
+}
+
+@overflow(wrap)
+priv fn exrd_handle_quantize_denorm_tol(abssrc: u32, tol_sig: u32, err_tol: f32, src_float: f32) -> u32 {
+    let qm = exrd_quant_mask(tol_sig)
+    let npow2 = qm.0
+    let mask = qm.2
+    let mask2 = qm.3
+    let b = ExrdQuantBest { smallest: abssrc, smallbits: std.u32.popcount(abssrc), smalldelta: err_tol }
+    exrd_test_quant_alternate_small(abssrc & mask2, mut b, err_tol, src_float)
+    exrd_test_quant_alternate_small(abssrc & mask, mut b, err_tol, src_float)
+    exrd_test_quant_alternate_large((abssrc + npow2) & mask, mut b, err_tol, src_float)
+    exrd_test_quant_alternate_large((abssrc + (npow2 << 1u32)) & mask, mut b, err_tol, src_float)
+    b.smallest
+}
+
+@overflow(wrap)
+priv fn exrd_handle_quantize_generic(abssrc: u32, tol_sig: u32, err_tol: f32, src_float: f32) -> u32 {
+    let qm = exrd_quant_mask(tol_sig)
+    let npow2 = qm.0
+    let lowermask = qm.1
+    let mask = qm.2
+    let mask2 = qm.3
+    let src_masked_val = abssrc & lowermask
+    let extrabit: u32 = if tol_sig > src_masked_val { 1u32 } else { 0u32 }
+    let mask3 = mask2 ^ (((npow2 << 1u32) * extrabit) | ((npow2 >> 1u32) * (1u32 - extrabit)))
+    let b = ExrdQuantBest { smallest: abssrc, smallbits: std.u32.popcount(abssrc), smalldelta: err_tol }
+    if extrabit != 0u32 {
+        exrd_test_quant_alternate_small(abssrc & mask3, mut b, err_tol, src_float)
+        exrd_test_quant_alternate_small(abssrc & mask2, mut b, err_tol, src_float)
+        exrd_test_quant_alternate_small(abssrc & mask, mut b, err_tol, src_float)
+    } else if (abssrc & npow2) != 0u32 {
+        exrd_test_quant_alternate_small(abssrc & mask2, mut b, err_tol, src_float)
+        exrd_test_quant_alternate_small(abssrc & mask3, mut b, err_tol, src_float)
+        exrd_test_quant_alternate_small(abssrc & mask, mut b, err_tol, src_float)
+    } else {
+        exrd_test_quant_alternate_small(abssrc & mask2, mut b, err_tol, src_float)
+        exrd_test_quant_alternate_small(abssrc & mask, mut b, err_tol, src_float)
+        exrd_test_quant_alternate_small(abssrc & mask3, mut b, err_tol, src_float)
+    }
+    exrd_test_quant_alternate_large((abssrc + npow2) & mask, mut b, err_tol, src_float)
+    b.smallest
+}
+
+@overflow(wrap)
+priv fn exrd_handle_quantize_equal_exp(abssrc: u32, tol_sig: u32, err_tol: f32, src_float: f32) -> u32 {
+    let npow2 = 0x0800u32
+    let lowermask = npow2 - 1u32
+    let mask = 0xffffffffu32 ^ lowermask
+    let mask2 = mask ^ npow2
+    let src_masked_val = abssrc & lowermask
+    let extrabit: u32 = if tol_sig > src_masked_val { 1u32 } else { 0u32 }
+    let mask3 = mask2 ^ (((npow2 << 1u32) * extrabit) | ((npow2 >> 1u32) * (1u32 - extrabit)))
+    let b = ExrdQuantBest { smallest: abssrc, smallbits: std.u32.popcount(abssrc), smalldelta: err_tol }
+    if src_masked_val == abssrc {
+        exrd_test_quant_alternate_small(abssrc & mask3, mut b, err_tol, src_float)
+    } else {
+        let alt0 = abssrc & mask2
+        let alt1 = abssrc & mask
+        if alt0 == alt1 {
+            alt0 = abssrc & mask3
+        }
+        exrd_test_quant_alternate_small(alt0, mut b, err_tol, src_float)
+        exrd_test_quant_alternate_small(alt1, mut b, err_tol, src_float)
+    }
+    exrd_test_quant_alternate_large((abssrc + npow2) & mask, mut b, err_tol, src_float)
+    b.smallest
+}
+
+@overflow(wrap)
+priv fn exrd_handle_quantize_close_exp(abssrc: u32, tol_sig: u32, err_tol: f32, src_float: f32) -> u32 {
+    let npow2 = 0x0400u32
+    let lowermask = npow2 - 1u32
+    let mask = 0xffffffffu32 ^ lowermask
+    let mask2 = mask ^ npow2
+    let src_masked_val = abssrc & lowermask
+    let extrabit: u32 = if tol_sig > src_masked_val { 1u32 } else { 0u32 }
+    let mask3 = mask2 ^ (((npow2 << 1u32) * extrabit) | ((npow2 >> 1u32) * (1u32 - extrabit)))
+    let alt0: u32 = 0u32
+    let alt1: u32 = 0u32
+    if (abssrc & npow2) == 0u32 {
+        if extrabit != 0u32 {
+            alt0 = abssrc & mask3
+            alt1 = abssrc & mask
+        } else {
+            alt0 = abssrc & mask
+            alt1 = abssrc & mask3
+        }
+    } else if extrabit != 0u32 {
+        alt0 = abssrc & mask3
+        alt1 = abssrc & mask2
+        let alt1delta = src_float - exrd_half_bits_to_f32(alt1)
+        if alt1delta >= err_tol {
+            alt1 = abssrc & mask
+        }
+    } else {
+        alt0 = abssrc & mask2
+        alt1 = abssrc & mask3
+        let alt0delta = src_float - exrd_half_bits_to_f32(alt0)
+        if alt0delta >= err_tol {
+            alt0 = abssrc & mask
+        }
+    }
+    let alt2 = (abssrc + npow2) & mask
+    let b = ExrdQuantBest { smallest: abssrc, smallbits: std.u32.popcount(abssrc), smalldelta: err_tol }
+    exrd_test_quant_alternate_small(alt0, mut b, err_tol, src_float)
+    exrd_test_quant_alternate_small(alt1, mut b, err_tol, src_float)
+    exrd_test_quant_alternate_large(alt2, mut b, err_tol, src_float)
+    b.smallest
+}
+
+priv fn exrd_choose_two_sided_alternate(abssrc: u32, alt0: u32, alt1: u32, err_tol: f32, src_float: f32) -> u32 {
+    let bits0 = std.u32.popcount(alt0)
+    let bits1 = std.u32.popcount(alt1)
+    if bits1 < bits0 {
+        let delta = exrd_half_bits_to_f32(alt1) - src_float
+        if delta < err_tol {
+            return alt1
+        }
+        let delta2 = src_float - exrd_half_bits_to_f32(alt0)
+        if delta2 < err_tol {
+            return alt0
+        }
+    } else if bits1 == bits0 {
+        let delta = src_float - exrd_half_bits_to_f32(alt0)
+        let delta1 = exrd_half_bits_to_f32(alt1) - src_float
+        if delta < err_tol {
+            if delta1 < delta {
+                return alt1
+            } else {
+                return alt0
+            }
+        }
+        if delta1 < err_tol {
+            return alt1
+        }
+    } else {
+        let delta = src_float - exrd_half_bits_to_f32(alt0)
+        if delta < err_tol {
+            return alt0
+        }
+        if bits1 < std.u32.popcount(abssrc) {
+            let delta2 = exrd_half_bits_to_f32(alt1) - src_float
+            if delta2 < err_tol {
+                return alt1
+            }
+        }
+    }
+    abssrc
+}
+
+@overflow(wrap)
+priv fn exrd_handle_quantize_larger_sig(abssrc: u32, npow2: u32, mask: u32, err_tol: f32, src_float: f32) -> u32 {
+    let mask2 = mask ^ (npow2 | (npow2 >> 1u32))
+    let alt0 = abssrc & mask2
+    let alt1 = (abssrc + npow2) & mask
+    exrd_choose_two_sided_alternate(abssrc, alt0, alt1, err_tol, src_float)
+}
+
+@overflow(wrap)
+priv fn exrd_handle_quantize_smaller_sig(abssrc: u32, npow2: u32, mask: u32, err_tol: f32, src_float: f32) -> u32 {
+    let alt0 = abssrc & mask
+    let alt1 = (abssrc + npow2) & mask
+    exrd_choose_two_sided_alternate(abssrc, alt0, alt1, err_tol, src_float)
+}
+
+@overflow(wrap)
+priv fn exrd_handle_quantize_equal_sig(abssrc: u32, npow2: u32, mask: u32, err_tol: f32, src_float: f32) -> u32 {
+    let alt0 = abssrc & mask
+    let alt1 = (abssrc + npow2) & mask
+    let delta0 = src_float - exrd_half_bits_to_f32(alt0)
+    if delta0 >= err_tol {
+        let mask2 = mask ^ (npow2 | (npow2 >> 1u32))
+        alt0 = abssrc & mask2
+        delta0 = src_float - exrd_half_bits_to_f32(alt0)
+        if delta0 >= err_tol {
+            let delta1 = exrd_half_bits_to_f32(alt1) - src_float
+            if delta1 < err_tol && std.u32.popcount(alt1) < std.u32.popcount(abssrc) {
+                return alt1
+            }
+            return abssrc
+        }
+    }
+    let bits0 = std.u32.popcount(alt0)
+    let bits1 = std.u32.popcount(alt1)
+    if bits1 < bits0 {
+        let delta1 = exrd_half_bits_to_f32(alt1) - src_float
+        if delta1 < err_tol {
+            return alt1
+        }
+    } else if bits1 == bits0 {
+        let delta1 = exrd_half_bits_to_f32(alt1) - src_float
+        if delta1 < delta0 {
+            return alt1
+        }
+    }
+    alt0
+}
+
+priv fn exrd_handle_quantize_default(abssrc: u32, tol_sig: u32, err_tol: f32, src_float: f32) -> u32 {
+    let qm = exrd_quant_mask(tol_sig)
+    let npow2 = qm.0
+    let lowermask = qm.1
+    let mask = qm.2
+    let src_masked_val = abssrc & lowermask
+    if src_masked_val > tol_sig {
+        exrd_handle_quantize_larger_sig(abssrc, npow2, mask, err_tol, src_float)
+    } else if src_masked_val < tol_sig {
+        exrd_handle_quantize_smaller_sig(abssrc, npow2, mask, err_tol, src_float)
+    } else {
+        exrd_handle_quantize_equal_sig(abssrc, npow2, mask, err_tol, src_float)
+    }
+}
+
+@overflow(wrap)
+priv fn exrd_algo_quantize(src: u32, herr_tol: u32, err_tol: f32, src_float: f32) -> u32 {
+    let sign = src & 0x8000u32
+    let abssrc = src & 0x7fffu32
+    let sf = std.f32.abs(src_float)
+    let src_exp_biased = src & 0x7c00u32
+    let tol_exp_biased = herr_tol & 0x7c00u32
+    if src_exp_biased == 0x7c00u32 {
+        return src
+    }
+    if sf < err_tol {
+        return 0u32
+    }
+    let exp_diff = std.u32.wrapping_sub(src_exp_biased, tol_exp_biased) >> 10u32
+    let tol_sig = exrd_shift_right((herr_tol & 0x03ffu32) | (1u32 << 10u32), exp_diff)
+    if tol_exp_biased == 0u32 {
+        if exp_diff == 0u32 || exp_diff == 1u32 {
+            tol_sig = herr_tol & 0x03ffu32
+            if tol_sig == 0u32 {
+                return src
+            }
+            return sign | exrd_handle_quantize_generic(abssrc, tol_sig, err_tol, sf)
+        }
+        tol_sig = herr_tol & 0x03ffu32
+        if tol_sig == 0u32 {
+            return src
+        }
+        tol_sig = exrd_shift_right(tol_sig, exp_diff)
+        if tol_sig == 0u32 {
+            tol_sig = 1u32
+        }
+        return sign | exrd_handle_quantize_denorm_tol(abssrc, tol_sig, err_tol, sf)
+    }
+    if tol_sig == 0u32 {
+        return src
+    }
+    if exp_diff > 1u32 || src_exp_biased == 0u32 {
+        return sign | exrd_handle_quantize_default(abssrc, tol_sig, err_tol, sf)
+    }
+    if exp_diff == 0u32 {
+        return sign | exrd_handle_quantize_equal_exp(abssrc, tol_sig, err_tol, sf)
+    }
+    sign | exrd_handle_quantize_close_exp(abssrc, tol_sig, err_tol, sf)
+}
+
+priv fn exrd_quant_tables(quant_base_error: f32) -> ExrdQuantTables {
+    let qbe = if quant_base_error > 0.0f32 { quant_base_error } else { 0.0f32 }
+    let y = [0.0f32; 64]
+    let half_y = [0u16; 64]
+    let cbcr = [0.0f32; 64]
+    let half_cbcr = [0u16; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        y[i] = qbe * EXRD_JPEG_Y[i].to_f32() / 10.0f32
+        half_y[i] = ba_imaging.f32_to_f16(y[i])
+        cbcr[i] = qbe * EXRD_JPEG_CBCR[i].to_f32() / 17.0f32
+        half_cbcr[i] = ba_imaging.f32_to_f16(cbcr[i])
+        i += 1u64
+    }
+    ExrdQuantTables { y: y, half_y: half_y, cbcr: cbcr, half_cbcr: half_cbcr }
+}
+
+priv fn exrd_quantize_coefficients_to_zigzag(dct_values: ExrdFloatBlock, tolerances: [f32; 64], half_tolerances: [u16; 64]) -> ExrdU16Block {
+    let half_zig = ExrdU16Block { data: [0u16; 64] }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let src_bits = ba_imaging.f32_to_f16(dct_values.data[i])
+        let src_f32 = ba_imaging.f16_to_f32(src_bits)
+        let quantized = exrd_algo_quantize(src_bits.to_u32(), half_tolerances[i].to_u32(), tolerances[i], src_f32)
+        half_zig.data[EXRD_ZIGZAG_REMAP[i]] = quantized.to_u16()
+        i += 1u64
+    }
+    half_zig
+}
+
+priv fn exrd_rle_ac(block: ExrdU16Block, mut ac: Vec<u16>) {
+    let dct_comp: u64 = 1u64
+    while dct_comp < 64u64 {
+        if block.data[dct_comp] != 0u16 {
+            ac.push(block.data[dct_comp])
+            dct_comp += 1u64
+        } else {
+            let run_len: u64 = 1u64
+            while dct_comp + run_len < 64u64 && block.data[dct_comp + run_len] == 0u16 {
+                run_len += 1u64
+            }
+            if run_len == 1u64 {
+                ac.push(block.data[dct_comp])
+            } else if run_len + dct_comp == 64u64 {
+                ac.push(0xff00u16)
+            } else {
+                ac.push(0xff00u16 | run_len.to_u16())
+            }
+            dct_comp += run_len
+        }
+    }
+}
+
+priv fn exrd_stream_next_ac(values: [u16], mut s: ExrdPackStream) -> u16 fails { ba_imaging.Error } {
+    if s.cursor >= values.len() {
+        fail ba_imaging.err("truncated DWA AC data")
+    }
+    let v = values[s.cursor]
+    s.cursor += 1u64
+    v
+}
+
+priv fn exrd_stream_peek_dc(values: [u16], s: ExrdPackStream, offset: u64) -> u16 fails { ba_imaging.Error } {
+    if s.cursor >= values.len() || offset >= values.len() - s.cursor {
+        fail ba_imaging.err("truncated DWA DC data")
+    }
+    values[s.cursor + offset]
+}
+
+priv fn exrd_stream_advance(mut s: ExrdPackStream, count: u64) {
+    s.cursor += count
+}
+
+priv fn exrd_un_rle_ac(ac: [u16], mut s: ExrdPackStream, mut block: ExrdU16Block) -> u64 fails { ba_imaging.Error } {
+    let last_non_zero: u64 = 0u64
+    let position: u64 = 1u64
+    while position < 64u64 {
+        let value = exrd_stream_next_ac(ac, mut s)?
+        if (value & 0xff00u16) == 0xff00u16 {
+            let count = (value & 0xffu16).to_u64()
+            if count == 0u64 {
+                position += 64u64
+            } else {
+                position += count
+            }
+        } else {
+            last_non_zero = position
+            block.data[position] = value
+            position += 1u64
+        }
+    }
+    last_non_zero
+}
+
+priv fn exrd_from_half_zigzag(zig_zag: ExrdU16Block, mut dst: ExrdFloatBlock) {
+    let i: u64 = 0u64
+    while i < 64u64 {
+        dst.data[i] = ba_imaging.f16_to_f32(zig_zag.data[EXRD_ZIGZAG_REMAP[i]])
+        i += 1u64
+    }
+}
+
+// ---- Lossy DCT encode/decode ----
+
+priv fn exrd_channel_half_samples(bytes: [u8], info: ExrdChannelInfo, apply_nonlinear: bool, to_nonlinear: [u16]) -> Vec<u16> fails { ba_imaging.Error } {
+    let samples = Vec.with_capacity<u16>(info.width * info.height)
+    if info.sample_type == SampleType.Half {
+        if (bytes.len() % 2u64) != 0u64 {
+            fail ba_imaging.err("DWA f16 channel data size")
+        }
+        let i: u64 = 0u64
+        while i + 1u64 < bytes.len() {
+            samples.push(ba_imaging.read_u16_le(bytes, i))
+            i += 2u64
+        }
+    } else if info.sample_type == SampleType.Float {
+        if (bytes.len() % 4u64) != 0u64 {
+            fail ba_imaging.err("DWA f32 channel data size")
+        }
+        let i: u64 = 0u64
+        while i + 3u64 < bytes.len() {
+            let value = ba_imaging.read_f32_le(bytes, i)
+            value = std.f32.clamp(value, -65504.0f32, 65504.0f32)
+            samples.push(ba_imaging.f32_to_f16(value))
+            i += 4u64
+        }
+    } else {
+        fail ba_imaging.err("DWA lossy DCT compression of u32 channels")
+    }
+    let expected = ba_imaging.checked_mul_u64(info.width, info.height)?
+    if samples.len() != expected {
+        fail ba_imaging.err("DWA lossy channel data size mismatch")
+    }
+    if apply_nonlinear {
+        let i2: u64 = 0u64
+        while i2 < samples.len() {
+            let bits = samples[i2]
+            samples[i2] = to_nonlinear[bits.to_u64()]
+            i2 += 1u64
+        }
+    }
+    samples
+}
+
+priv fn exrd_mirror_index(index: u64, length: u64) -> u64 {
+    let value: i64 = index.to_i64()
+    let len: i64 = length.to_i64()
+    if value >= len {
+        value = len - (value - (len - 1i64))
+    }
+    if value < 0i64 {
+        value = len - 1i64
+    }
+    value.to_u64()
+}
+
+priv fn exrd_encode_lossy_dct_group(component_data: [u16], component_count: u64, width: u64, height: u64, quant_base_error: f32, mut ac: Vec<u16>, mut dc: Vec<u16>) fails { ba_imaging.Error } {
+    if width == 0u64 || height == 0u64 {
+        return
+    }
+    if component_count != 1u64 && component_count != 3u64 {
+        fail ba_imaging.err("invalid DWA lossy component count")
+    }
+    let wh = ba_imaging.checked_mul_u64(width, height)?
+    let expected = ba_imaging.checked_mul_u64(wh, component_count)?
+    if component_data.len() != expected {
+        fail ba_imaging.err("DWA lossy component size mismatch")
+    }
+    let quant_tables = exrd_quant_tables(quant_base_error)
+    let blocks_x = (width + 7u64) / 8u64
+    let blocks_y = (height + 7u64) / 8u64
+    let block_count = ba_imaging.checked_mul_u64(blocks_x, blocks_y)?
+    let dc_total = ba_imaging.checked_mul_u64(component_count, block_count)?
+    let group_dc = Vec.filled(dc_total, 0u16)
+    let row_slots = ba_imaging.checked_mul_u64(blocks_x, component_count)?
+    let row_blocks = Vec.filled(row_slots, ExrdFloatBlock { data: [0.0f32; 64] })
+
+    let block_y: u64 = 0u64
+    while block_y < blocks_y {
+        let block_x: u64 = 0u64
+        while block_x < blocks_x {
+            let component_index: u64 = 0u64
+            while component_index < component_count {
+                let base = block_x * component_count + component_index
+                let y: u64 = 0u64
+                while y < 8u64 {
+                    let src_y = exrd_mirror_index(block_y * 8u64 + y, height)
+                    let x: u64 = 0u64
+                    while x < 8u64 {
+                        let src_x = exrd_mirror_index(block_x * 8u64 + x, width)
+                        let bits = component_data[component_index * wh + src_y * width + src_x]
+                        row_blocks[base].data[y * 8u64 + x] = ba_imaging.f16_to_f32(bits)
+                        x += 1u64
+                    }
+                    y += 1u64
+                }
+                component_index += 1u64
+            }
+            if component_count == 3u64 {
+                let rbase = block_x * 3u64
+                let i: u64 = 0u64
+                while i < 64u64 {
+                    let r = row_blocks[rbase].data[i]
+                    let g = row_blocks[rbase + 1u64].data[i]
+                    let bval = row_blocks[rbase + 2u64].data[i]
+                    let ycc = exrd_csc709_forward(r, g, bval)
+                    row_blocks[rbase].data[i] = ycc.0
+                    row_blocks[rbase + 1u64].data[i] = ycc.1
+                    row_blocks[rbase + 2u64].data[i] = ycc.2
+                    i += 1u64
+                }
+            }
+            block_x += 1u64
+        }
+        let bx: u64 = 0u64
+        while bx < blocks_x {
+            let ci: u64 = 0u64
+            while ci < component_count {
+                let idx = bx * component_count + ci
+                exrd_dct_forward_8x8(mut row_blocks[idx])
+                ci += 1u64
+            }
+            bx += 1u64
+        }
+        let bx2: u64 = 0u64
+        while bx2 < blocks_x {
+            let ci2: u64 = 0u64
+            while ci2 < component_count {
+                let block = row_blocks[bx2 * component_count + ci2]
+                let half_zig = if ci2 == 0u64 {
+                    exrd_quantize_coefficients_to_zigzag(block, quant_tables.y, quant_tables.half_y)
+                } else {
+                    exrd_quantize_coefficients_to_zigzag(block, quant_tables.cbcr, quant_tables.half_cbcr)
+                }
+                let block_index = block_y * blocks_x + bx2
+                group_dc[ci2 * block_count + block_index] = half_zig.data[0]
+                exrd_rle_ac(half_zig, mut ac)
+                ci2 += 1u64
+            }
+            bx2 += 1u64
+        }
+        block_y += 1u64
+    }
+
+    let ci3: u64 = 0u64
+    while ci3 < component_count {
+        let b: u64 = 0u64
+        while b < block_count {
+            dc.push(group_dc[ci3 * block_count + b])
+            b += 1u64
+        }
+        ci3 += 1u64
+    }
+}
+
+priv fn exrd_append_samples(mut dst: Vec<u16>, src: [u16]) {
+    let j: u64 = 0u64
+    while j < src.len() {
+        dst.push(src[j])
+        j += 1u64
+    }
+}
+
+priv fn exrd_encode_lossy_channels(infos: [ExrdChannelInfo], csc_groups: [[u64; 3]], channel_data: ExrdFlatChannels, quant_base_error: f32, to_nonlinear: [u16]) -> (Vec<u16>, Vec<u16>) fails { ba_imaging.Error } {
+    let ac = Vec.new<u16>()
+    let dc = Vec.new<u16>()
+    let grouped = Vec.filled(infos.len(), false)
+    let g: u64 = 0u64
+    while g < csc_groups.len() {
+        let group = csc_groups[g]
+        let info = infos[group[0]]
+        let wh = ba_imaging.checked_mul_u64(info.width, info.height)?
+        let comp_data = Vec.with_capacity<u16>(ba_imaging.checked_mul_u64(wh, 3u64)?)
+        let r_start = channel_data.offsets[group[0]]
+        let s0 = exrd_channel_half_samples(channel_data.data[r_start..r_start + infos[group[0]].len], infos[group[0]], true, to_nonlinear)?
+        exrd_append_samples(mut comp_data, s0.view_of())
+        let g_start = channel_data.offsets[group[1]]
+        let s1 = exrd_channel_half_samples(channel_data.data[g_start..g_start + infos[group[1]].len], infos[group[1]], true, to_nonlinear)?
+        exrd_append_samples(mut comp_data, s1.view_of())
+        let b_start = channel_data.offsets[group[2]]
+        let s2 = exrd_channel_half_samples(channel_data.data[b_start..b_start + infos[group[2]].len], infos[group[2]], true, to_nonlinear)?
+        exrd_append_samples(mut comp_data, s2.view_of())
+        exrd_encode_lossy_dct_group(comp_data.view_of(), 3u64, info.width, info.height, quant_base_error, mut ac, mut dc)?
+        grouped[group[0]] = true
+        grouped[group[1]] = true
+        grouped[group[2]] = true
+        g += 1u64
+    }
+    let index: u64 = 0u64
+    while index < infos.len() {
+        let info = infos[index]
+        if !grouped[index] && info.scheme == ExrdScheme.LossyDct {
+            let start = channel_data.offsets[index]
+            let samples = exrd_channel_half_samples(channel_data.data[start..start + info.len], info, !info.quantize_linearly, to_nonlinear)?
+            exrd_encode_lossy_dct_group(samples.view_of(), 1u64, info.width, info.height, quant_base_error, mut ac, mut dc)?
+        }
+        index += 1u64
+    }
+    (ac, dc)
+}
+
+priv fn exrd_decode_lossy_dct_group(ac_values: [u16], dc_values: [u16], mut ac: ExrdPackStream, mut dc: ExrdPackStream, width: u64, height: u64, to_linear: [u16], use_linear: bool, mut decoded: Vec<u16>, components: u64) fails { ba_imaging.Error } {
+    let blocks_x = (width + 7u64) / 8u64
+    let blocks_y = (height + 7u64) / 8u64
+    let block_count = ba_imaging.checked_mul_u64(blocks_x, blocks_y)?
+    let total_blocks = ba_imaging.checked_mul_u64(block_count, components)?
+    let wh = ba_imaging.checked_mul_u64(width, height)?
+    let expected_decoded = ba_imaging.checked_mul_u64(components, wh)?
+    if decoded.len() != expected_decoded {
+        fail ba_imaging.err("DWA lossy component size mismatch")
+    }
+    let dct_blocks = Vec.filled(total_blocks, ExrdFloatBlock { data: [0.0f32; 64] })
+    let needs_inverse = Vec.filled(total_blocks, false)
+
+    let block_y: u64 = 0u64
+    while block_y < blocks_y {
+        let block_x: u64 = 0u64
+        while block_x < blocks_x {
+            let block_index = block_y * blocks_x + block_x
+            let component: u64 = 0u64
+            while component < components {
+                let zig_block = ExrdU16Block { data: [0u16; 64] }
+                let dc_off = component * block_count + block_index
+                let dc_val = exrd_stream_peek_dc(dc_values, dc, dc_off)?
+                zig_block.data[0] = dc_val
+                let last_non_zero = exrd_un_rle_ac(ac_values, mut ac, mut zig_block)?
+                let idx = block_index * components + component
+                if last_non_zero == 0u64 {
+                    dct_blocks[idx].data[0] = ba_imaging.f16_to_f32(zig_block.data[0])
+                    exrd_dct_inverse_8x8_dc_only(mut dct_blocks[idx])
+                } else {
+                    exrd_from_half_zigzag(zig_block, mut dct_blocks[idx])
+                    needs_inverse[idx] = true
+                }
+                component += 1u64
+            }
+            block_x += 1u64
+        }
+        block_y += 1u64
+    }
+
+    let idx2: u64 = 0u64
+    while idx2 < total_blocks {
+        if needs_inverse[idx2] {
+            exrd_dct_inverse_8x8(mut dct_blocks[idx2])
+        }
+        idx2 += 1u64
+    }
+
+    let by2: u64 = 0u64
+    while by2 < blocks_y {
+        let bx2: u64 = 0u64
+        while bx2 < blocks_x {
+            let block_index = by2 * blocks_x + bx2
+            let base = block_index * components
+            if components == 3u64 {
+                let i: u64 = 0u64
+                while i < 64u64 {
+                    let yv = dct_blocks[base].data[i]
+                    let byv = dct_blocks[base + 1u64].data[i]
+                    let ryv = dct_blocks[base + 2u64].data[i]
+                    let rgb = exrd_csc709_inverse(yv, byv, ryv)
+                    dct_blocks[base].data[i] = rgb.0
+                    dct_blocks[base + 1u64].data[i] = rgb.1
+                    dct_blocks[base + 2u64].data[i] = rgb.2
+                    i += 1u64
+                }
+            }
+            let component: u64 = 0u64
+            while component < components {
+                let y0 = by2 * 8u64
+                let x0 = bx2 * 8u64
+                let y_end = if y0 + 8u64 < height { y0 + 8u64 } else { height }
+                let x_end = if x0 + 8u64 < width { x0 + 8u64 } else { width }
+                let yy: u64 = y0
+                while yy < y_end {
+                    let xx: u64 = x0
+                    while xx < x_end {
+                        let value = dct_blocks[base + component].data[(yy - y0) * 8u64 + (xx - x0)]
+                        let nonlinear_bits = ba_imaging.f32_to_f16(value)
+                        let out_bits = if use_linear {
+                            to_linear[nonlinear_bits.to_u64()]
+                        } else {
+                            nonlinear_bits
+                        }
+                        decoded[component * wh + yy * width + xx] = out_bits
+                        xx += 1u64
+                    }
+                    yy += 1u64
+                }
+                component += 1u64
+            }
+            bx2 += 1u64
+        }
+        by2 += 1u64
+    }
+    exrd_stream_advance(mut dc, components * block_count)
+}
+
+priv fn exrd_decode_lossy_channels(infos: [ExrdChannelInfo], csc_groups: [[u64; 3]], ac_packed: [u16], dc_packed: [u16]) -> (Vec<u64>, Vec<u16>) fails { ba_imaging.Error } {
+    let lossy_offsets = Vec.filled(infos.len(), 0u64)
+    let total_lossy: u64 = 0u64
+    let need_linear: bool = csc_groups.len() > 0u64
+    let i: u64 = 0u64
+    while i < infos.len() {
+        if infos[i].scheme == ExrdScheme.LossyDct {
+            lossy_offsets[i] = total_lossy
+            let wh = ba_imaging.checked_mul_u64(infos[i].width, infos[i].height)?
+            total_lossy = ba_imaging.checked_add_u64(total_lossy, wh)?
+            if !infos[i].quantize_linearly {
+                need_linear = true
+            }
+        }
+        i += 1u64
+    }
+    let samples = Vec.filled(total_lossy, 0u16)
+    let to_linear = if need_linear { exrd_load_to_linear()? } else { Vec.new<u16>() }
+    let ac_state = ExrdPackStream { cursor: 0u64 }
+    let dc_state = ExrdPackStream { cursor: 0u64 }
+    let grouped = Vec.filled(infos.len(), false)
+    let g: u64 = 0u64
+    while g < csc_groups.len() {
+        let group = csc_groups[g]
+        let info = infos[group[0]]
+        let wh = ba_imaging.checked_mul_u64(info.width, info.height)?
+        let decoded = Vec.filled(ba_imaging.checked_mul_u64(wh, 3u64)?, 0u16)
+        exrd_decode_lossy_dct_group(ac_packed, dc_packed, mut ac_state, mut dc_state, info.width, info.height, to_linear.view_of(), true, mut decoded, 3u64)?
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let chan = group[c]
+            let dest = lossy_offsets[chan]
+            let src = c * wh
+            let j: u64 = 0u64
+            while j < wh {
+                samples[dest + j] = decoded[src + j]
+                j += 1u64
+            }
+            c += 1u64
+        }
+        grouped[group[0]] = true
+        grouped[group[1]] = true
+        grouped[group[2]] = true
+        g += 1u64
+    }
+    let index: u64 = 0u64
+    while index < infos.len() {
+        let info = infos[index]
+        if !grouped[index] && info.scheme == ExrdScheme.LossyDct {
+            let wh = ba_imaging.checked_mul_u64(info.width, info.height)?
+            let decoded = Vec.filled(wh, 0u16)
+            let use_linear = !info.quantize_linearly
+            exrd_decode_lossy_dct_group(ac_packed, dc_packed, mut ac_state, mut dc_state, info.width, info.height, to_linear.view_of(), use_linear, mut decoded, 1u64)?
+            let dest = lossy_offsets[index]
+            let j: u64 = 0u64
+            while j < wh {
+                samples[dest + j] = decoded[j]
+                j += 1u64
+            }
+        }
+        index += 1u64
+    }
+    (lossy_offsets, samples)
+}
+
+// ---- Scanline output ----
+
+priv fn exrd_write_scanlines(channels: [ChannelDesc], infos: [ExrdChannelInfo], height: u32, lossy_offsets: [u64], lossy_samples: [u16], unknown: ExrdFlatChannels, rle: ExrdFlatChannels, expected_len: u64) -> Vec<u8> fails { ba_imaging.Error } {
+    let out = Vec.with_capacity<u8>(expected_len)
+    let y: u64 = 0u64
+    let h = height.to_u64()
+    while y < h {
+        let index: u64 = 0u64
+        while index < channels.len() {
+            let sy = exrd_sampling_max1(channels[index].y_sampling)
+            if (y % sy) == 0u64 {
+                let info = infos[index]
+                let row = y / sy
+                if row >= info.height {
+                    fail ba_imaging.err("DWA decoded size mismatch")
+                }
+                if info.scheme == ExrdScheme.LossyDct {
+                    let row_off = ba_imaging.checked_mul_u64(row, info.width)?
+                    let base = ba_imaging.checked_add_u64(lossy_offsets[index], row_off)?
+                    let end = ba_imaging.checked_add_u64(base, info.width)?
+                    if end > lossy_samples.len() {
+                        fail ba_imaging.err("DWA decoded size mismatch")
+                    }
+                    let x: u64 = 0u64
+                    while x < info.width {
+                        let bits = lossy_samples[base + x]
+                        if info.sample_type == SampleType.Half {
+                            ba_imaging.push_u16_le(mut out, bits)
+                        } else if info.sample_type == SampleType.Float {
+                            let value = ba_imaging.f16_to_f32(bits)
+                            ba_imaging.push_f32_le(mut out, value)
+                        } else {
+                            fail ba_imaging.err("DWA lossy DCT compression of u32 channels")
+                        }
+                        x += 1u64
+                    }
+                } else {
+                    let row_length = ba_imaging.checked_mul_u64(info.width, info.bps)?
+                    let row_off = ba_imaging.checked_mul_u64(row, row_length)?
+                    if info.scheme == ExrdScheme.Unknown {
+                        let start = ba_imaging.checked_add_u64(unknown.offsets[index], row_off)?
+                        if start > unknown.data.len() || row_length > unknown.data.len() - start {
+                            fail ba_imaging.err("DWA decoded size mismatch")
+                        }
+                        let j: u64 = 0u64
+                        while j < row_length {
+                            out.push(unknown.data[start + j])
+                            j += 1u64
+                        }
+                    } else {
+                        let start = ba_imaging.checked_add_u64(rle.offsets[index], row_off)?
+                        if start > rle.data.len() || row_length > rle.data.len() - start {
+                            fail ba_imaging.err("DWA decoded size mismatch")
+                        }
+                        let j: u64 = 0u64
+                        while j < row_length {
+                            out.push(rle.data[start + j])
+                            j += 1u64
+                        }
+                    }
+                }
+            }
+            index += 1u64
+        }
+        y += 1u64
+    }
+    if out.len() != expected_len {
+        fail ba_imaging.err("DWA decoded size mismatch")
+    }
+    out
+}
+
+// ---- Public API ----
+
+pub fn dwa_compress(channels: [ChannelDesc], raw: [u8], width: u32, height: u32, level: Option<f32>) -> Vec<u8> fails { ba_imaging.Error } {
+    if raw.is_empty() {
+        return Vec.new<u8>()
+    }
+    let rules = exrd_default_channel_rules()
+    let rule_bytes = exrd_write_relevant_channel_rules(rules.view_of(), channels)?
+    let cls = exrd_classify_channels(channels, width, height, rules.view_of())?
+    let infos = cls.0
+    let csc_groups = cls.1
+    let channel_data = exrd_split_scanline_channels(raw, channels, infos.view_of(), height)?
+    let unknown_planar = exrd_pack_scheme_channels(infos.view_of(), channel_data, ExrdScheme.Unknown)
+    let rle_raw = exrd_pack_rle_channels(infos.view_of(), channel_data)
+    let quant_base_error: f32 = if level is .Some(v) {
+        v / 100000.0f32
+    } else {
+        45.0f32 / 100000.0f32
+    }
+    let to_nonlinear = exrd_load_to_nonlinear()?
+    let acdc = exrd_encode_lossy_channels(infos.view_of(), csc_groups.view_of(), channel_data, quant_base_error, to_nonlinear.view_of())?
+    let ac_values = acdc.0
+    let dc_values = acdc.1
+
+    let unknown_compressed = if unknown_planar.is_empty() {
+        Vec.new<u8>()
+    } else {
+        std.compress.deflate.deflate_zlib_level(unknown_planar.view_of(), 9u8)
+    }
+    let ac_compressed = if ac_values.is_empty() {
+        Vec.new<u8>()
+    } else {
+        huf_compress(ac_values.view_of())?
+    }
+    let dc_compressed = if dc_values.is_empty() {
+        Vec.new<u8>()
+    } else {
+        let dc_bytes = exrd_u16s_to_le_bytes(dc_values.view_of())
+        let predicted = exr_separate_and_predict(dc_bytes.view_of())
+        std.compress.deflate.deflate_zlib_level(predicted.view_of(), 9u8)
+    }
+    let rle_uncompressed_size: u64 = 0u64
+    let rle_compressed = if rle_raw.is_empty() {
+        rle_uncompressed_size = 0u64
+        Vec.new<u8>()
+    } else {
+        let rle_tokens = exrd_pack_rle_tokens(rle_raw.view_of())
+        rle_uncompressed_size = rle_tokens.len()
+        std.compress.deflate.deflate_zlib_level(rle_tokens.view_of(), 9u8)
+    }
+
+    let header = ExrdDwaHeader {
+        version: 2u64,
+        unknown_uncompressed_size: unknown_planar.len(),
+        unknown_compressed_size: unknown_compressed.len(),
+        ac_compressed_size: ac_compressed.len(),
+        dc_compressed_size: dc_compressed.len(),
+        rle_compressed_size: rle_compressed.len(),
+        rle_uncompressed_size: rle_uncompressed_size,
+        rle_raw_size: rle_raw.len(),
+        ac_count: ac_values.len(),
+        dc_count: dc_values.len(),
+        ac_compression: ExrdAcCompression.StaticHuffman
+    }
+    let out = Vec.new<u8>()
+    exrd_write_header(header, mut out)
+    let i: u64 = 0u64
+    while i < rule_bytes.len() {
+        out.push(rule_bytes[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < unknown_compressed.len() {
+        out.push(unknown_compressed[j])
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < ac_compressed.len() {
+        out.push(ac_compressed[k])
+        k += 1u64
+    }
+    let m: u64 = 0u64
+    while m < dc_compressed.len() {
+        out.push(dc_compressed[m])
+        m += 1u64
+    }
+    let n: u64 = 0u64
+    while n < rle_compressed.len() {
+        out.push(rle_compressed[n])
+        n += 1u64
+    }
+    out
+}
+
+pub fn dwa_decompress(channels: [ChannelDesc], comp: [u8], width: u32, height: u32, expected_len: u64) -> Vec<u8> fails { ba_imaging.Error } {
+    if comp.is_empty() {
+        return Vec.filled(expected_len, 0u8)
+    }
+    if comp.len() == expected_len {
+        return comp.to_vec()
+    }
+    let hr = exrd_parse_header(comp)?
+    let header = hr.0
+    let header_end = hr.1
+    let rules_result = if header.version < 2u64 {
+        (exrd_legacy_channel_rules(), header_end)
+    } else {
+        exrd_parse_channel_rules(comp, header_end)?
+    }
+    let rules = rules_result.0
+    let after_rules = rules_result.1
+    let cls = exrd_classify_channels(channels, width, height, rules.view_of())?
+    let infos = cls.0
+    let csc_groups = cls.1
+
+    let i: u64 = 0u64
+    while i < infos.len() {
+        if infos[i].scheme == ExrdScheme.LossyDct && infos[i].sample_type == SampleType.Uint {
+            fail ba_imaging.err("DWA lossy DCT compression of u32 channels")
+        }
+        i += 1u64
+    }
+
+    if after_rules > comp.len() || header.unknown_compressed_size > comp.len() - after_rules {
+        fail ba_imaging.err("truncated DWA section")
+    }
+    let unknown_start = after_rules
+    let unknown_end = unknown_start + header.unknown_compressed_size
+    if header.ac_compressed_size > comp.len() - unknown_end {
+        fail ba_imaging.err("truncated DWA section")
+    }
+    let ac_start = unknown_end
+    let ac_end = ac_start + header.ac_compressed_size
+    if header.dc_compressed_size > comp.len() - ac_end {
+        fail ba_imaging.err("truncated DWA section")
+    }
+    let dc_start = ac_end
+    let dc_end = dc_start + header.dc_compressed_size
+    if header.rle_compressed_size > comp.len() - dc_end {
+        fail ba_imaging.err("truncated DWA section")
+    }
+    let rle_start = dc_end
+    let rle_end = rle_start + header.rle_compressed_size
+
+    let unknown_planar = exrd_decode_unknown_section(comp[unknown_start..unknown_end], header)?
+    let ac_packed = exrd_decode_ac_section(comp[ac_start..ac_end], header)?
+    let dc_packed = exrd_decode_dc_section(comp[dc_start..dc_end], header)?
+    let rle_planar = exrd_decode_rle_section(comp[rle_start..rle_end], header)?
+
+    let unknown_bytes = exrd_split_planar_channels(infos.view_of(), ExrdScheme.Unknown, unknown_planar.view_of())?
+    let rle_planar_channels = exrd_split_planar_channels(infos.view_of(), ExrdScheme.Rle, rle_planar.view_of())?
+    let rle_bytes = exrd_interleave_rle_channels(infos.view_of(), rle_planar_channels)
+    let lossy_pair = exrd_decode_lossy_channels(infos.view_of(), csc_groups.view_of(), ac_packed.view_of(), dc_packed.view_of())?
+    let lossy_offsets = lossy_pair.0
+    let lossy_samples = lossy_pair.1
+
+    exrd_write_scanlines(channels, infos.view_of(), height, lossy_offsets.view_of(), lossy_samples.view_of(), unknown_bytes, rle_bytes, expected_len)?
+}

@@ -1,0 +1,363 @@
+namespace ba_imaging.sequence
+
+// Shared filename rules for disk review and edit intake: frame numbers, glob
+// matching and cross-platform host-flavor path expansion.
+
+priv struct seq_Comp {
+    priv part: str
+    priv normal: bool
+    priv kind: u8
+}
+
+priv fn seq_trim_trailing_curdir(path: str) -> str {
+    let end: u64 = path.len()
+    loop {
+        while end > 0u64 && ba_imaging.path_is_sep(path.byte(end - 1u64)) {
+            end -= 1u64
+        }
+        if end >= 2u64 && path.byte(end - 1u64) == '.' && ba_imaging.path_is_sep(path.byte(end - 2u64)) {
+            end -= 1u64
+            continue
+        }
+        break
+    }
+    path[0u64..end].clone()
+}
+
+/// Frame number in a file name: the last run of digits in its stem
+/// (frame_0012.png -> 12).
+pub fn frame_from_file_name(path: str) -> Option<i32> {
+    let trimmed = seq_trim_trailing_curdir(path)
+    let stem_opt = ba_imaging.path_file_stem(trimmed)
+    let .Some(stem) = stem_opt else { return .None }
+    let n = stem.len()
+    let end: u64 = 0u64
+    let found: bool = false
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let b = stem.byte(i)
+        if b >= '0' && b <= '9' {
+            end = i + 1u64
+            found = true
+            break
+        }
+    }
+    if !found {
+        return .None
+    }
+    let start: u64 = 0u64
+    let j: u64 = end
+    let hit: bool = false
+    while j > 0u64 {
+        j -= 1u64
+        let b = stem.byte(j)
+        if !(b >= '0' && b <= '9') {
+            start = j + 1u64
+            hit = true
+            break
+        }
+    }
+    if !hit {
+        start = 0u64
+    }
+    let digits = stem[start..end].clone()
+    let parsed: Option<i32> = try { .Some(std.num.parse_i32(digits)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    parsed
+}
+
+/// Shell-style match of a file name against a pattern with '*' and '?'.
+pub fn wildcard_match(pattern: str, text: str) -> bool {
+    let p = Vec.with_capacity<u32>(pattern.len())
+    for c in std.text.chars(pattern) {
+        let u: u32 = c
+        p.push(u)
+    }
+    let n = Vec.with_capacity<u32>(text.len())
+    for c in std.text.chars(text) {
+        let u: u32 = c
+        n.push(u)
+    }
+    let pi: u64 = 0u64
+    let ni: u64 = 0u64
+    let has_star: bool = false
+    let star_p: u64 = 0u64
+    let star_n: u64 = 0u64
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == 0x3fu32 || (p[pi] != 0x2au32 && p[pi] == n[ni])) {
+            pi += 1u64
+            ni += 1u64
+        } else if pi < p.len() && p[pi] == 0x2au32 {
+            has_star = true
+            star_p = pi
+            star_n = ni
+            pi += 1u64
+        } else if has_star {
+            pi = star_p + 1u64
+            ni = star_n + 1u64
+            star_n = star_n + 1u64
+        } else {
+            return false
+        }
+    }
+    let k: u64 = pi
+    while k < p.len() {
+        if p[k] != 0x2au32 {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn seq_win_is_sep(b: u8, verbatim: bool) -> bool {
+    if verbatim {
+        b == 92u8
+    } else {
+        b == 92u8 || b == 47u8
+    }
+}
+
+priv fn seq_components_posix(pattern: str) -> Vec<seq_Comp> {
+    let out = Vec.new<seq_Comp>()
+    let n = pattern.len()
+    if n == 0u64 {
+        return out
+    }
+    let flavor = std.path.host_flavor()
+    let i: u64 = 0u64
+    let first: bool = true
+    if std.path.is_sep_in(flavor, pattern.byte(0u64)) {
+        out.push(seq_Comp { part: "/", normal: false, kind: 1u8 })
+        first = false
+        while i < n && std.path.is_sep_in(flavor, pattern.byte(i)) {
+            i += 1u64
+        }
+    }
+    while i < n {
+        while i < n && std.path.is_sep_in(flavor, pattern.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !std.path.is_sep_in(flavor, pattern.byte(i)) {
+            i += 1u64
+        }
+        let seg = pattern[start..i].clone()
+        if seg == "." {
+            if first {
+                out.push(seq_Comp { part: ".", normal: false, kind: 2u8 })
+                first = false
+            }
+        } else {
+            let normal = seg != ".."
+            let kind: u8 = if normal { 4u8 } else { 3u8 }
+            out.push(seq_Comp { part: seg, normal: normal, kind: kind })
+            first = false
+        }
+    }
+    out
+}
+
+priv fn seq_components_windows(pattern: str) -> Vec<seq_Comp> {
+    let out = Vec.new<seq_Comp>()
+    let n = pattern.len()
+    if n == 0u64 {
+        return out
+    }
+    let raw = std.bytes.of_str(pattern)
+    let wp = std.path.parse_win_prefix(raw)
+    let kind = wp.kind
+    let pfx_end = wp.prefix_end
+    let root_end = wp.root_end
+    if pfx_end > 0u64 {
+        out.push(seq_Comp { part: pattern[0u64..pfx_end].clone(), normal: false, kind: 0u8 })
+    }
+    if root_end > pfx_end {
+        out.push(seq_Comp { part: "\\", normal: false, kind: 1u8 })
+    }
+    let verbatim = std.path.win_kind_seps_literal(kind)
+    let first: bool = out.is_empty()
+    let i: u64 = root_end
+    while i < n {
+        while i < n && seq_win_is_sep(pattern.byte(i), verbatim) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !seq_win_is_sep(pattern.byte(i), verbatim) {
+            i += 1u64
+        }
+        let seg = pattern[start..i].clone()
+        if seg == "." {
+            if first {
+                out.push(seq_Comp { part: ".", normal: false, kind: 2u8 })
+                first = false
+            }
+        } else {
+            let normal = seg != ".."
+            let kind: u8 = if normal { 4u8 } else { 3u8 }
+            out.push(seq_Comp { part: seg, normal: normal, kind: kind })
+            first = false
+        }
+    }
+    out
+}
+
+priv fn seq_components(pattern: str) -> Vec<seq_Comp> {
+    if std.path.host_flavor() is .Windows {
+        seq_components_windows(pattern)
+    } else {
+        seq_components_posix(pattern)
+    }
+}
+
+priv fn seq_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    if st_opt is .Some(st) {
+        return st.kind is .Dir
+    }
+    false
+}
+
+priv fn seq_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    if st_opt is .Some(st) {
+        return st.kind is .File
+    }
+    false
+}
+
+priv fn seq_compare_path_components(a: str, b: str) -> std.Ordering {
+    let ca = seq_components(a)
+    let cb = seq_components(b)
+    let n = if ca.len() < cb.len() { ca.len() } else { cb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ca[i].kind != cb[i].kind {
+            if ca[i].kind < cb[i].kind {
+                return .Less
+            }
+            return .Greater
+        }
+        let c = std.text.cmp(ca[i].part, cb[i].part)
+        match c {
+            .Less => return .Less,
+            .Greater => return .Greater,
+            .Equal => {}
+        }
+        i += 1u64
+    }
+    if ca.len() < cb.len() {
+        return .Less
+    }
+    if ca.len() > cb.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn seq_compare_paths(a: str, b: str) -> std.Ordering {
+    let fa = frame_from_file_name(a)
+    let fb = frame_from_file_name(b)
+    if fa is .Some(x) && fb is .Some(y) {
+        if x < y {
+            return .Less
+        }
+        if x > y {
+            return .Greater
+        }
+        return seq_compare_path_components(a, b)
+    }
+    if fa is .None && fb is .None {
+        return seq_compare_path_components(a, b)
+    }
+    if fa is .None {
+        return .Less
+    }
+    .Greater
+}
+
+/// Expand '*' and '?' one path component at a time, using the frame-number
+/// convention as edit intake and breaking ties by path rather than read_dir
+/// order.
+pub fn expand_checked(pattern: str, check: (str) -> Result<(), ba_imaging.Error>) -> Vec<str> needs { std.sys.Fs } fails { ba_imaging.Error } {
+    if !pattern.contains("*") && !pattern.contains("?") {
+        let single = Vec.with_capacity<str>(1u64)
+        single.push(pattern.clone())
+        return single
+    }
+    let comps = seq_components(pattern)
+    let paths = Vec.with_capacity<str>(1u64)
+    paths.push("")
+    let ci: u64 = 0u64
+    while ci < comps.len() {
+        let part = comps[ci].part.clone()
+        let normal = comps[ci].normal
+        let is_glob = normal && (part.contains("*") || part.contains("?"))
+        if !is_glob {
+            let pi: u64 = 0u64
+            while pi < paths.len() {
+                let pushed = ba_imaging.path_join(paths[pi].clone(), part)
+                paths[pi] = pushed
+                pi += 1u64
+            }
+            ci += 1u64
+            continue
+        }
+        let next = Vec.new<str>()
+        let bi: u64 = 0u64
+        while bi < paths.len() {
+            let base = paths[bi].clone()
+            let dir = if base.is_empty() { "." } else { base.clone() }
+            check(dir)?
+            let entries = std.sys.Fs.list(dir) catch {
+                e => fail ba_imaging.io_err_ctx(dir, e)
+            }
+            for entry in entries {
+                let name = entry.name.clone()
+                if wildcard_match(part, name) {
+                    let path = if base.is_empty() {
+                        name.clone()
+                    } else {
+                        ba_imaging.path_join(base, name)
+                    }
+                    check(path.clone())?
+                    if ci + 1u64 == comps.len() || seq_is_dir(path) {
+                        next.push(path)
+                    }
+                }
+            }
+            bi += 1u64
+        }
+        paths = next
+        ci += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < paths.len() {
+        check(paths[pi].clone())?
+        pi += 1u64
+    }
+    let files = Vec.new<str>()
+    let fi: u64 = 0u64
+    while fi < paths.len() {
+        let path = paths[fi].clone()
+        if seq_is_file(path) {
+            files.push(path)
+        }
+        fi += 1u64
+    }
+    if files.is_empty() {
+        fail ba_imaging.err("no images matched '${pattern}'")
+    }
+    files.sort_by { (a: str, b: str) -> std.Ordering => seq_compare_paths(a, b) }
+    files
+}
+
+pub fn expand(pattern: str) -> Vec<str> needs { std.sys.Fs } fails { ba_imaging.Error } {
+    expand_checked(pattern, { _p => .Ok(()) })?
+}

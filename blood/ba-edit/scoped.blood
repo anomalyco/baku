@@ -1,0 +1,475 @@
+namespace ba_edit
+
+// Scoped reads anchored to the directory opened by Project.open. The name is
+// checked again around the read, but only the original handle supplies bytes.
+// Persistent project state must move with the project: Project.local rejects
+// links (including directory links) on every existing component.
+
+pub fn scoped_check_rel(rel: str) -> bool {
+    if rel.is_empty() {
+        return false
+    }
+    let n = rel.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = rel.byte(i)
+        if c == 0x5cu8 || c == 0x3au8 || c == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    let parts = rel.split("/")
+    let j: u64 = 0u64
+    while j < parts.len() {
+        let p = parts[j]
+        if p.is_empty() || p == "." || p == ".." {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+pub fn scoped_split_rel(rel: str) -> Vec<str> fails { Error } {
+    if !scoped_check_rel(rel) {
+        fail err("expected a project-relative file")
+    }
+    rel.split("/")
+}
+
+priv fn scp_is_sep(c: u8) -> bool {
+    ba_edit.path_is_sep(c)
+}
+
+priv fn scp_strip_prefix(base: str, path: str) -> Option<str> {
+    let b = base.len()
+    if b == 0u64 {
+        return .None
+    }
+    if !path.starts_with(base) {
+        return .None
+    }
+    let p = path.len()
+    if p == b {
+        return .Some("")
+    }
+    let base_ends_sep = scp_is_sep(base.byte(b - 1u64))
+    if base_ends_sep {
+        return .Some(path[b..].clone())
+    }
+    if !scp_is_sep(path.byte(b)) {
+        return .None
+    }
+    .Some(path[b + 1u64..].clone())
+}
+
+priv fn scp_under(base: str, path: str) -> bool {
+    scp_strip_prefix(base, path) is .Some(_)
+}
+
+// Components of a local project path relative to root. Repeated separators and
+// "." are absent from Path::components; ".." is never a valid project
+// component.
+priv fn scp_local_parts(rel: str) -> Vec<str> fails { Error } {
+    let out = Vec.new<str>()
+    let n = rel.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let is_sep = if at_end { true } else { scp_is_sep(rel.byte(i)) }
+        if is_sep {
+            if i > start {
+                let seg = rel[start..i]
+                if seg == ".." {
+                    fail err("invalid project component")
+                }
+                if seg != "." {
+                    out.push(seg.clone())
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn scp_media_hint_ok(hint: str) -> bool {
+    if hint.is_empty() {
+        return false
+    }
+    let n = hint.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = hint.byte(i)
+        if c == 0x5cu8 || c == 0x3au8 || c == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    if hint.byte(0u64) == 0x2fu8 {
+        return false
+    }
+    let parts = hint.split("/")
+    let j: u64 = 0u64
+    while j < parts.len() {
+        let seg = parts[j]
+        if seg == ".." {
+            return false
+        }
+        if j == 0u64 && seg == "." {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn scp_windows_plain_root(root: str) -> str {
+    let b = std.bytes.of_str(root)
+    if b.len() >= 8u64
+        && b[0u64] == 0x5cu8
+        && b[1u64] == 0x5cu8
+        && b[2u64] == 0x3fu8
+        && b[3u64] == 0x5cu8
+        && b[4u64] == 0x55u8
+        && b[5u64] == 0x4eu8
+        && b[6u64] == 0x43u8
+        && b[7u64] == 0x5cu8
+    {
+        let out = ""
+        out.push("\\\\")
+        out.push(root[8u64..])
+        return out
+    }
+    if b.len() >= 4u64
+        && b[0u64] == 0x5cu8
+        && b[1u64] == 0x5cu8
+        && b[2u64] == 0x3fu8
+        && b[3u64] == 0x5cu8
+    {
+        return root[4u64..].clone()
+    }
+    root.clone()
+}
+
+priv fn scp_verify_media_root(p: Project) needs { EditOs } fails { Error } {
+    let mr_opt: Option<str> = p.media_root.clone()
+    let mr: str = match mr_opt {
+        .Some(v) => v,
+        .None => fail err("media root directory moved")
+    }
+    let canon = os_canonicalize(mr.clone()) catch {
+        e => fail err_ctx("media root directory moved", e)
+    }
+    if canon != mr {
+        fail err("media root directory moved")
+    }
+    if p.media_root_dir != 0u64 {
+        if !os_dir_verify(p.media_root_dir, mr) {
+            fail err("media root directory changed")
+        }
+    }
+}
+
+pub fn Project.verify_root(p: Project) -> () needs { EditOs } fails { Error } {
+    let canon = os_canonicalize(p.root)?
+    if canon != p.root {
+        fail err("project directory moved")
+    }
+    if p.root_dir != 0u64 {
+        if !os_dir_verify(p.root_dir, p.root) {
+            fail err("project root changed")
+        }
+    }
+}
+
+pub fn Project.local(p: Project, path: str) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    let rel_opt = scp_strip_prefix(p.root, path)
+    let rel: str = match rel_opt {
+        .Some(r) => r,
+        .None => fail err("prefix not found")
+    }
+    let parts = scp_local_parts(rel)?
+    let at = p.root.clone()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let part = parts[i].clone()
+        at = path_join(at, part)
+        let exists = std.sys.Fs.exists(at.clone()) catch {
+            e => fail io_err(e)
+        }
+        if !exists {
+            break
+        }
+        let fid = os_lstat(at.clone())?
+        let linked: bool = fid.is_symlink
+        if !linked {
+            let reparse = os_is_reparse_or_symlink(at.clone())?
+            if reparse {
+                linked = true
+            }
+        }
+        if linked {
+            fail err("project state must be local: ${at}")
+        }
+        i += 1u64
+    }
+    path.clone()
+}
+
+// Project-relative portable names only. Blender libraries may be stored as
+// //../../rig.blend: resolve against the owner, never above the project.
+pub fn Project.local_name(p: Project, path: str) -> str needs { EditOs } fails { Error } {
+    let base: str = p.root.clone()
+    let tail_opt: Option<str> = scp_strip_prefix(base.clone(), path)
+    if tail_opt.is_none() && !os_is_unix() {
+        let plain = scp_windows_plain_root(p.root.clone())
+        if plain != base {
+            let got = scp_strip_prefix(plain, path)
+            if got is .Some(g) {
+                tail_opt = .Some(g.clone())
+            }
+        }
+    }
+    if tail_opt.is_none() {
+        let cur = path.clone()
+        loop {
+            let parent_opt = ba_edit.path_parent(cur.clone())
+            let parent: str = match move parent_opt {
+                .Some(v) => v,
+                .None => break
+            }
+            if parent == cur {
+                break
+            }
+            let canon_opt: Option<str> = {
+                let r = try os_canonicalize(parent.clone())
+                r.ok()
+            }
+            if canon_opt is .Some(c) {
+                if c == p.root {
+                    let got = scp_strip_prefix(parent.clone(), path)
+                    if got is .Some(g) {
+                        tail_opt = .Some(g.clone())
+                    }
+                    break
+                }
+            }
+            cur = parent
+        }
+    }
+    let tail: str = match tail_opt {
+        .Some(t) => t,
+        .None => fail err("dependency outside project")
+    }
+    let out = Vec.new<str>()
+    let n = tail.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let is_sep = if at_end { true } else { scp_is_sep(tail.byte(i)) }
+        if is_sep {
+            if i > start {
+                let seg = tail[start..i]
+                if seg == ".." {
+                    let cur_len = out.len()
+                    if cur_len == 0u64 {
+                        fail err("dependency outside project")
+                    }
+                    out.truncate(cur_len - 1u64)
+                } else if seg != "." {
+                    out.push(seg.clone())
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let name = ""
+    let k: u64 = 0u64
+    while k < out.len() {
+        if k > 0u64 {
+            name.push("/")
+        }
+        name.push(out[k])
+        k += 1u64
+    }
+    if !scoped_check_rel(name) {
+        fail err("invalid lineage path: ${name}")
+    }
+    name
+}
+
+pub fn Project.media(p: Project, hint: str) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    if !scp_media_hint_ok(hint) {
+        fail err("expected project-relative media path")
+    }
+    let primary = path_join(p.root.clone(), hint)
+    let has_primary = std.sys.Fs.exists(primary.clone()) catch {
+        e => fail io_err(e)
+    }
+    if has_primary {
+        let canon = os_canonicalize(primary.clone()) catch {
+            e => fail err_ctx("missing media ${hint} (searched '${primary}')", e)
+        }
+        if !scp_under(p.root.clone(), canon.clone()) {
+            fail err("media outside project")
+        }
+        return canon
+    }
+    if p.media_root is .Some(mr) {
+        let mr_copy: str = mr.clone()
+        let fallback = path_join(mr_copy.clone(), hint)
+        let has_fallback = std.sys.Fs.exists(fallback.clone()) catch {
+            e => fail err_ctx("missing media ${hint} (searched '${primary}' and '${fallback}')", io_err(e))
+        }
+        if has_fallback {
+            let canon = os_canonicalize(fallback.clone()) catch {
+                e => fail err_ctx("missing media ${hint} (searched '${primary}' and '${fallback}')", e)
+            }
+            if !scp_under(mr_copy, canon.clone()) {
+                fail err("media outside working directory: ${fallback}")
+            }
+            return canon
+        }
+        fail err("missing media ${hint} (searched '${primary}' and '${fallback}')")
+    }
+    fail err("missing media ${hint} (searched '${primary}')")
+}
+
+priv fn scp_target(
+    p: Project,
+    path: str,
+    limit: u64
+) -> (u64, str, Vec<str>, u64) needs { std.sys.Fs, EditOs } fails { Error } {
+    let max_bytes: u64 = if limit < p.read_limit { limit } else { p.read_limit }
+    let root_tail: Option<str> = scp_strip_prefix(p.root.clone(), path.clone())
+    if root_tail is .Some(tail) {
+        Project.verify_root(p)?
+        let parts = scp_local_parts(tail)?
+        if parts.len() == 0u64 {
+            fail err("invalid project file")
+        }
+        let dir_h: u64 = if p.root_dir != 0u64 {
+            p.root_dir
+        } else {
+            let opened = os_dir_open(p.root.clone())?
+            opened.0
+        }
+        return (dir_h, p.root.clone(), parts, max_bytes)
+    }
+    if p.media_root is .Some(mr_raw) {
+        let mr: str = mr_raw.clone()
+        let media_tail: Option<str> = scp_strip_prefix(mr.clone(), path.clone())
+        if media_tail is .Some(tail) {
+            scp_verify_media_root(p)?
+            let parts = scp_local_parts(tail)?
+            if parts.len() == 0u64 {
+                fail err("invalid project file")
+            }
+            let dir_h: u64 = if p.media_root_dir != 0u64 {
+                p.media_root_dir
+            } else {
+                let opened = os_dir_open(mr.clone())?
+                opened.0
+            }
+            return (dir_h, mr, parts, max_bytes)
+        }
+    }
+    Project.verify_root(p)?
+    fail err("prefix not found")
+}
+
+pub fn Project.open_scoped(
+    p: Project,
+    path: str,
+    limit: u64
+) -> (u64, u64, str, Vec<str>, FileId) needs { std.sys.Fs, EditOs } fails { Error } {
+    let target = scp_target(p, path, limit)?
+    let dir_h: u64 = target.0
+    let anchor: str = target.1
+    let parts: Vec<str> = target.2
+    let max_bytes: u64 = target.3
+    let (fh, fid) = os_scoped_open(dir_h, anchor.clone(), parts.view_of(), max_bytes)?
+    (fh, dir_h, anchor, parts, fid)
+}
+
+pub fn Project.read_scoped_from(p: Project, anchor: str, rel: str, limit: u64) -> Vec<u8> needs { std.sys.Fs, EditOs } fails { Error } {
+    if !scoped_check_rel(rel) {
+        fail err("expected a project-relative file")
+    }
+    let parts = scoped_split_rel(rel)?
+    let max_bytes: u64 = if limit < p.read_limit { limit } else { p.read_limit }
+    if anchor == p.root {
+        Project.verify_root(p)?
+        if p.root_dir != 0u64 {
+            return os_read_scoped_at(p.root_dir, p.root.clone(), parts.view_of(), max_bytes)?
+        }
+        let opened = os_dir_open(p.root.clone())?
+        let r: Result<Vec<u8>, Error> = try os_read_scoped_at(opened.0, p.root.clone(), parts.view_of(), max_bytes)
+        os_dir_close(opened.0)
+        return r?
+    }
+    if p.media_root is .Some(mr_raw) {
+        let mr: str = mr_raw.clone()
+        if mr == anchor {
+            scp_verify_media_root(p)?
+            if p.media_root_dir != 0u64 {
+                return os_read_scoped_at(p.media_root_dir, mr, parts.view_of(), max_bytes)?
+            }
+            let opened = os_dir_open(mr.clone())?
+            let r: Result<Vec<u8>, Error> = try os_read_scoped_at(opened.0, mr, parts.view_of(), max_bytes)
+            os_dir_close(opened.0)
+            return r?
+        }
+    }
+    let canon = os_canonicalize(anchor.clone()) catch {
+        e => fail err_ctx("media root directory moved", e)
+    }
+    if canon != anchor {
+        fail err("media root directory moved")
+    }
+    let opened = os_dir_open(anchor.clone())?
+    let r: Result<Vec<u8>, Error> = try os_read_scoped_at(opened.0, anchor, parts.view_of(), max_bytes)
+    os_dir_close(opened.0)
+    r?
+}
+
+pub fn Project.read_local(p: Project, path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs, EditOs } fails { Error } {
+    let target = scp_target(p, path, limit)?
+    let dir_h: u64 = target.0
+    let anchor: str = target.1
+    let parts: Vec<str> = target.2
+    let max_bytes: u64 = target.3
+    os_read_scoped_at(dir_h, anchor, parts.view_of(), max_bytes)?
+}
+
+pub fn Project.read_scoped(p: Project, hint: str, limit: u64) -> Vec<u8> needs { std.sys.Fs, EditOs } fails { Error } {
+    if !scoped_check_rel(hint) {
+        fail err("expected a project-relative file")
+    }
+    p.read_local(path_join(p.root.clone(), hint), limit)?
+}
+
+// Limit even streaming reads to the length witnessed on the open file. The
+// callback must consume the full stream.
+pub fn Project.with_file<T>(p: Project, path: str, limit: u64, read: ([u8]) -> T) -> T needs { std.sys.Fs, EditOs } fails { Error } {
+    let (fh, dir_h, anchor, parts, fid) = Project.open_scoped(p, path, limit)?
+    defer os_scoped_close(fh)
+    let out = std.bytes.Bytes.with_capacity(fid.len)
+    let buf = Vec.filled<u8>(131072u64, 0u8)
+    loop {
+        let n = os_scoped_read_chunk(fh, mut buf)?
+        if n == 0u64 {
+            break
+        }
+        out.push_bytes(buf.view_of()[0u64..n])
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let result = read(bytes.view_of())
+    os_scoped_finish(fh, dir_h, anchor, parts.view_of(), true)?
+    result
+}

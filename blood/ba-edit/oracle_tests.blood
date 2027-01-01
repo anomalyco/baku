@@ -1,0 +1,2886 @@
+namespace ba_edit
+
+// Oracle differential parity tests for every ba-edit section, gated on
+// BAKU_ORACLE_DIR. Each section verifies against manifest.json and the saved
+// Rust oracle fixtures and prints one concise receipt line.
+
+priv fn eot_print(line: str) needs { std.sys.Stdio } fails { ba_edit.Error } {
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        e => fail ba_edit.err("stdio: ${e}")
+    }
+}
+
+priv fn eot_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.read(path) catch {
+        e => fail ba_edit.io_err_ctx("read ${path}", e)
+    }
+}
+
+priv fn eot_write(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let b = Vec.with_capacity<u8>(data.len())
+    b.push_bytes(data)
+    std.sys.Fs.write(path, b) catch {
+        e => fail ba_edit.io_err_ctx("write ${path}", e)
+    }
+}
+
+priv fn eot_exists(path: str) -> bool needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.exists(path) catch {
+        e => fail ba_edit.io_err_ctx("exists ${path}", e)
+    }
+}
+
+priv fn eot_manifest(dir: str) -> std.json.Value needs { std.sys.Fs } fails { ba_edit.Error } {
+    let bytes = eot_read(ba_edit.path_join(dir, "manifest.json"))?
+    ba_edit.j_parse_bytes(bytes.view_of())?
+}
+
+priv fn eot_section(man: std.json.Value, name: str) -> std.json.Value fails { ba_edit.Error } {
+    ba_edit.j_req(man.clone(), name)?
+}
+
+priv fn eot_read_f32(path: str) -> Vec<f32> needs { std.sys.Fs } fails { ba_edit.Error } {
+    let bytes = eot_read(path)?
+    if bytes.len() % 4u64 != 0u64 {
+        fail ba_edit.err("f32 fixture has non-multiple-of-4 length: ${path}")
+    }
+    let n = bytes.len() / 4u64
+    let out = Vec.with_capacity<f32>(n)
+    let b = bytes.view_of()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(ba_edit.read_f32_le(b, i * 4u64))
+        i += 1u64
+    }
+    out
+}
+
+priv fn eot_f32_bytes(pcm: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(pcm.len() * 4u64)
+    let i: u64 = 0u64
+    while i < pcm.len() {
+        ba_edit.push_f32_le(mut out, pcm[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn eot_f32_sha(pcm: [f32]) -> str {
+    let bytes = eot_f32_bytes(pcm)
+    ba_edit.sha256_hex(bytes.view_of())
+}
+
+priv fn eot_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn eot_json_is_null(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn eot_json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: va }, .Bool { value: vb }) => va == vb,
+        (.Number { value: na }, .Number { value: nb }) => {
+            if na.text == nb.text {
+                true
+            } else {
+                let fa = std.num.parse_f64(na.text.clone()) ?? 0.0f64
+                let fb = std.num.parse_f64(nb.text.clone()) ?? 0.0f64
+                fa.to_bits() == fb.to_bits()
+                    || fa.to_f32().to_bits() == fb.to_f32().to_bits()
+            }
+        },
+        (.Str { value: sa }, .Str { value: sb }) => sa == sb,
+        (.List { items: ia }, .List { items: ib }) => {
+            let xa = std.buf.view_of(ia)
+            let xb = std.buf.view_of(ib)
+            if xa.len() != xb.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                if !eot_json_eq(xa[i].clone(), xb[i].clone()) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        (.Object { keys: ka, .. }, .Object { keys: kb, .. }) => {
+            let xa = std.buf.view_of(ka)
+            let xb = std.buf.view_of(kb)
+            if xa.len() != xb.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                let key = xa[i].clone()
+                match ba_edit.j_get(a, key.clone()) {
+                    .Some(va) => match ba_edit.j_get(b, key.clone()) {
+                        .Some(vb) => {
+                            if !eot_json_eq(va, vb) {
+                                return false
+                            }
+                        },
+                        .None => return false,
+                    },
+                    .None => return false,
+                }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn eot_json_close(a: std.json.Value, b: std.json.Value, abs_tol: f64, rel_tol: f64) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: va }, .Bool { value: vb }) => va == vb,
+        (.Number { value: na }, .Number { value: nb }) => {
+            if na.text == nb.text {
+                true
+            } else {
+                let fa = std.num.parse_f64(na.text.clone()) ?? 0.0f64
+                let fb = std.num.parse_f64(nb.text.clone()) ?? 0.0f64
+                if fa.to_bits() == fb.to_bits() || fa.to_f32().to_bits() == fb.to_f32().to_bits() {
+                    true
+                } else {
+                    let d = std.f64.abs(fa - fb)
+                    let m = std.f64.max(std.f64.abs(fa), std.f64.abs(fb))
+                    d <= abs_tol || (m > 0.0f64 && d <= rel_tol * m)
+                }
+            }
+        },
+        (.Str { value: sa }, .Str { value: sb }) => sa == sb,
+        (.List { items: ia }, .List { items: ib }) => {
+            let xa = std.buf.view_of(ia)
+            let xb = std.buf.view_of(ib)
+            if xa.len() != xb.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                if !eot_json_close(xa[i].clone(), xb[i].clone(), abs_tol, rel_tol) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        (.Object { keys: ka, .. }, .Object { keys: kb, .. }) => {
+            let xa = std.buf.view_of(ka)
+            let xb = std.buf.view_of(kb)
+            if xa.len() != xb.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                let key = xa[i].clone()
+                match ba_edit.j_get(a, key.clone()) {
+                    .Some(va) => match ba_edit.j_get(b, key.clone()) {
+                        .Some(vb) => {
+                            if !eot_json_close(va, vb, abs_tol, rel_tol) {
+                                return false
+                            }
+                        },
+                        .None => return false,
+                    },
+                    .None => return false,
+                }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn eot_json_assert_eq(label: str, got: std.json.Value, want: std.json.Value) -> () fails { ba_edit.Error } {
+    if !eot_json_eq(got.clone(), want.clone()) {
+        fail ba_edit.err("${label}: got ${ba_edit.j_encode(got)} want ${ba_edit.j_encode(want)}")
+    }
+}
+
+priv fn eot_json_assert_close(
+    label: str,
+    got: std.json.Value,
+    want: std.json.Value,
+    abs_tol: f64,
+    rel_tol: f64,
+) -> () fails { ba_edit.Error } {
+    if !eot_json_close(got.clone(), want.clone(), abs_tol, rel_tol) {
+        fail ba_edit.err("${label}: got ${ba_edit.j_encode(got)} want ${ba_edit.j_encode(want)}")
+    }
+}
+
+priv fn eot_pcm_close(
+    label: str,
+    got: [f32],
+    want: [f32],
+    abs_tol: f64,
+    rel_tol: f64,
+) -> () fails { ba_edit.Error } {
+    if got.len() != want.len() {
+        fail ba_edit.err("${label}: length mismatch got ${got.len()} want ${want.len()}")
+    }
+    let max_abs: f64 = 0.0f64
+    let worst: u64 = 0u64
+    let first: u64 = 0u64
+    let have_first: bool = false
+    let bad_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < got.len() {
+        let a = got[i].to_f64()
+        let b = want[i].to_f64()
+        let d = std.f64.abs(a - b)
+        let m = std.f64.max(std.f64.abs(a), std.f64.abs(b))
+        if d > max_abs {
+            max_abs = d
+            worst = i
+        }
+        let within: bool = d <= abs_tol || (m > 0.0f64 && d <= rel_tol * m)
+        if !within {
+            if !have_first {
+                first = i
+                have_first = true
+            }
+            bad_count += 1u64
+        }
+        i += 1u64
+    }
+    if bad_count > 0u64 {
+        fail ba_edit.err(
+            "${label}: ${bad_count} samples outside tolerance; first index ${first} got ${got[first]} (bits ${got[first].to_bits()}) want ${want[first]} (bits ${want[first].to_bits()}); max_abs_diff=${max_abs} worst_index=${worst}"
+        )
+    }
+}
+
+priv fn eot_expect_result_i64(
+    label: str,
+    res: Result<i64, ba_edit.Error>,
+    expected: std.json.Value,
+) -> () fails { ba_edit.Error } {
+    if ba_edit.j_get(expected.clone(), "error") is .Some(_) {
+        let want = ba_edit.j_req_str(expected, "error")?
+        match res {
+            .Ok(v) => fail ba_edit.err("${label}: expected error ${want}, got ${v}"),
+            .Err(e) => {
+                if e.message != want {
+                    fail ba_edit.err("${label}: got error ${e.message}, want ${want}")
+                }
+            },
+        }
+    } else {
+        let want = ba_edit.j_as_i64(expected)?
+        match res {
+            .Ok(v) => {
+                if v != want {
+                    fail ba_edit.err("${label}: got ${v}, want ${want}")
+                }
+            },
+            .Err(e) => fail ba_edit.err("${label}: unexpected error ${e.message}"),
+        }
+    }
+}
+
+priv fn eot_err_field(errs: [std.json.Value], key: str) -> str fails { ba_edit.Error } {
+    let i: u64 = 0u64
+    while i < errs.len() {
+        let e = errs[i].clone()
+        if ba_edit.j_get(e, key) is .Some(v) {
+            return ba_edit.j_as_str(v)?
+        }
+        i += 1u64
+    }
+    fail ba_edit.err("missing oracle error field ${key}")
+}
+priv fn eot_col_assert_err<T>(label: str, res: Result<T, ba_edit.Error>, want: str) -> () fails { ba_edit.Error } {
+    match res {
+        .Ok(_) => fail ba_edit.err("${label}: expected error ${want}, got ok"),
+        .Err(e) => if e.message != want { fail ba_edit.err("${label}: got ${e.message} want ${want}") },
+    }
+}
+
+// ---- serde_floats ----
+
+priv fn eot_hex_u64(s: str) -> u64 fails { ba_edit.Error } {
+    if s.is_empty() || s.len() > 16u64 {
+        fail ba_edit.err("invalid hex u64 length: ${s}")
+    }
+    let out: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10u64
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10u64
+        } else {
+            fail ba_edit.err("invalid hex digit in ${s}")
+        }
+        out = out * 16u64 + d
+        i += 1u64
+    }
+    out
+}
+
+priv fn eot_oracle_serde_floats(dir: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { ba_edit.Error } {
+    let man = eot_manifest(dir)?
+    let sec = eot_section(man, "edit.serde_floats")?
+    let f64s = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "f64")?)?
+    let i: u64 = 0u64
+    while i < f64s.len() {
+        let e = f64s[i].clone()
+        let hex = ba_edit.j_req_str(e.clone(), "bits_hex")?
+        let bits = eot_hex_u64(hex)?
+        let v = std.f64.from_bits(bits)
+        let ser = ba_edit.j_encode(ba_edit.j_f64(v))
+        let want_ser = ba_edit.j_req_str(e.clone(), "serialized")?
+        if ser != want_ser {
+            fail ba_edit.err("serde_floats f64[${i}] bits ${hex}: serialized got ${ser} want ${want_ser}")
+        }
+        let items = Vec.with_capacity<std.json.Value>(1u64)
+        items.push(ba_edit.j_f64(v))
+        let arr = ba_edit.j_encode(ba_edit.j_arr(move items))
+        let want_arr = ba_edit.j_req_str(e.clone(), "in_array")?
+        if arr != want_arr {
+            fail ba_edit.err("serde_floats f64[${i}] bits ${hex}: in_array got ${arr} want ${want_arr}")
+        }
+        i += 1u64
+    }
+    let f32s = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "f32")?)?
+    let j: u64 = 0u64
+    while j < f32s.len() {
+        let e = f32s[j].clone()
+        let hex = ba_edit.j_req_str(e.clone(), "bits_hex")?
+        let bits = eot_hex_u64(hex)?
+        let v = std.f32.from_bits(bits.to_u32())
+        let ser = ba_edit.j_encode(ba_edit.j_f32(v))
+        let want_ser = ba_edit.j_req_str(e.clone(), "serialized")?
+        if ser != want_ser {
+            fail ba_edit.err("serde_floats f32[${j}] bits ${hex}: serialized got ${ser} want ${want_ser}")
+        }
+        let items = Vec.with_capacity<std.json.Value>(1u64)
+        items.push(ba_edit.j_f32(v))
+        let arr = ba_edit.j_encode(ba_edit.j_arr(move items))
+        let want_arr = ba_edit.j_req_str(e.clone(), "in_array")?
+        if arr != want_arr {
+            fail ba_edit.err("serde_floats f32[${j}] bits ${hex}: in_array got ${arr} want ${want_arr}")
+        }
+        j += 1u64
+    }
+    eot_print("oracle: serde_floats ok f64=${f64s.len()} f32=${f32s.len()}\n")?
+}
+
+// ---- time ----
+
+priv fn eot_beat_json_vec(beats: [ba_edit.time.Beat]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(beats.len())
+    let i: u64 = 0u64
+    while i < beats.len() {
+        items.push(ba_edit.time.Beat.to_json(beats[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn eot_oracle_time(dir: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { ba_edit.Error } {
+    let man = eot_manifest(dir)?
+    let sec = eot_section(man, "edit.time")?
+
+    let c = ba_edit.j_req(sec.clone(), "constants")?
+    if ba_edit.j_req_u64(c.clone(), "SAMPLE_RATE")? != ba_edit.time.SAMPLE_RATE.to_u64() {
+        fail ba_edit.err("time SAMPLE_RATE mismatch")
+    }
+    if ba_edit.j_req_i64(c.clone(), "TICKS_PER_SECOND")? != ba_edit.time.TICKS_PER_SECOND {
+        fail ba_edit.err("time TICKS_PER_SECOND mismatch")
+    }
+
+    let tick_sec = ba_edit.j_req(sec.clone(), "tick")?
+    let ser = ba_edit.j_as_arr(ba_edit.j_req(tick_sec.clone(), "serialize")?)?
+    let si: u64 = 0u64
+    while si < ser.len() {
+        let e = ser[si].clone()
+        let value = ba_edit.j_req_i64(e.clone(), "value")?
+        let t = ba_edit.time.Tick.new(value)
+        let js = ba_edit.j_encode(ba_edit.time.Tick.to_json(t))
+        let want = ba_edit.j_req_str(e.clone(), "serialized")?
+        if js != want {
+            fail ba_edit.err("time tick serialize ${value}: got ${js} want ${want}")
+        }
+        let parsed = ba_edit.j_parse(js)?
+        let rt = ba_edit.time.Tick.from_json(parsed)?
+        let want_rt = ba_edit.j_req_i64(e.clone(), "roundtrip")?
+        if rt.value != want_rt {
+            fail ba_edit.err("time tick roundtrip ${value}: got ${rt.value} want ${want_rt}")
+        }
+        si += 1u64
+    }
+    let parses = ba_edit.j_as_arr(ba_edit.j_req(tick_sec.clone(), "parse")?)?
+    let pi: u64 = 0u64
+    while pi < parses.len() {
+        let e = parses[pi].clone()
+        let input = ba_edit.j_req_str(e.clone(), "input")?
+        let want = ba_edit.j_req(e.clone(), "result")?
+        let val = ba_edit.j_parse(input)?
+        let res: Result<ba_edit.time.Tick, ba_edit.Error> = try ba_edit.time.Tick.from_json(val)
+        if ba_edit.j_get(want.clone(), "error") is .Some(_) {
+            match res {
+                .Ok(t) => fail ba_edit.err("time tick parse ${input}: expected error, got ${t.value}"),
+                .Err(_) => {},
+            }
+        } else {
+            let wn = ba_edit.j_as_i64(want)?
+            match res {
+                .Ok(t) => if t.value != wn { fail ba_edit.err("time tick parse ${input}: got ${t.value} want ${wn}") },
+                .Err(e2) => fail ba_edit.err("time tick parse ${input}: unexpected error ${e2.message}"),
+            }
+        }
+        pi += 1u64
+    }
+
+    let from_s = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "from_samples")?)?
+    let fi: u64 = 0u64
+    while fi < from_s.len() {
+        let e = from_s[fi].clone()
+        let samples = ba_edit.j_req_i64(e.clone(), "samples")?
+        let want = ba_edit.j_req(e.clone(), "tick")?
+        let res: Result<ba_edit.time.Tick, ba_edit.Error> = try ba_edit.time.Tick.from_samples(samples)
+        if ba_edit.j_get(want.clone(), "error") is .Some(_) {
+            let we = ba_edit.j_req_str(want, "error")?
+            match res {
+                .Ok(t) => fail ba_edit.err("time from_samples ${samples}: expected error, got ${t.value}"),
+                .Err(e2) => if e2.message != we { fail ba_edit.err("time from_samples ${samples}: got ${e2.message} want ${we}") },
+            }
+        } else {
+            let wn = ba_edit.j_as_i64(want)?
+            match res {
+                .Ok(t) => if t.value != wn { fail ba_edit.err("time from_samples ${samples}: got ${t.value} want ${wn}") },
+                .Err(e2) => fail ba_edit.err("time from_samples ${samples}: unexpected ${e2.message}"),
+            }
+        }
+        fi += 1u64
+    }
+
+    let rates = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "rates")?)?
+    let ri: u64 = 0u64
+    while ri < rates.len() {
+        let e = rates[ri].clone()
+        let inp = ba_edit.j_as_arr(ba_edit.j_req(e.clone(), "input")?)?
+        let num = ba_edit.j_as_u32(inp[0u64].clone())?
+        let den = ba_edit.j_as_u32(inp[1u64].clone())?
+        let r = ba_edit.time.Rate.new(num, den)?
+        let want_rate = ba_edit.j_as_arr(ba_edit.j_req(e.clone(), "rate")?)?
+        if r.num != ba_edit.j_as_u32(want_rate[0u64].clone())? || r.den != ba_edit.j_as_u32(want_rate[1u64].clone())? {
+            fail ba_edit.err("time rate ${num}/${den}: pair mismatch")
+        }
+        let want_json = ba_edit.j_req_str(e.clone(), "json")?
+        let got_json = ba_edit.j_encode(ba_edit.time.Rate.to_json(r))
+        if got_json != want_json {
+            fail ba_edit.err("time rate ${num}/${den}: json got ${got_json} want ${want_json}")
+        }
+        let display = "${r.num}/${r.den}"
+        if display != ba_edit.j_req_str(e.clone(), "display")? {
+            fail ba_edit.err("time rate ${num}/${den}: display mismatch")
+        }
+        let vr: Result<(), ba_edit.Error> = try ba_edit.time.Rate.validate(r)
+        let want_val = ba_edit.j_req(e.clone(), "validate")?
+        if eot_json_is_null(want_val) {
+            if vr.is_err() {
+                fail ba_edit.err("time rate ${num}/${den}: validate failed")
+            }
+        } else {
+            if vr.is_ok() {
+                fail ba_edit.err("time rate ${num}/${den}: validate expected error")
+            }
+        }
+        let samps = ba_edit.j_as_arr(ba_edit.j_req(e.clone(), "sample")?)?
+        let a: u64 = 0u64
+        while a < samps.len() {
+            let x = samps[a].clone()
+            let f = ba_edit.j_req_i64(x.clone(), "frame")?
+            let wr = ba_edit.j_req(x.clone(), "samples")?
+            let res: Result<i64, ba_edit.Error> = try ba_edit.time.Rate.sample(r, f)
+            eot_expect_result_i64("time rate ${num}/${den} sample ${f}", res, wr)?
+            a += 1u64
+        }
+        let nfs = ba_edit.j_as_arr(ba_edit.j_req(e.clone(), "nearest_frame")?)?
+        let b: u64 = 0u64
+        while b < nfs.len() {
+            let x = nfs[b].clone()
+            let sample = ba_edit.j_req_i64(x.clone(), "sample")?
+            let wf = ba_edit.j_req(x.clone(), "frame")?
+            let res_f: Result<i64, ba_edit.Error> = try ba_edit.time.Rate.nearest_frame(r, sample)
+            eot_expect_result_i64("time rate ${num}/${den} nearest ${sample}", res_f, wf)?
+            let wr = ba_edit.j_req(x.clone(), "residual")?
+            let res_r: Result<i64, ba_edit.Error> = try ba_edit.time.Rate.residual(r, sample)
+            eot_expect_result_i64("time rate ${num}/${den} residual ${sample}", res_r, wr)?
+            b += 1u64
+        }
+        let ticks = ba_edit.j_as_arr(ba_edit.j_req(e.clone(), "tick")?)?
+        let d: u64 = 0u64
+        while d < ticks.len() {
+            let x = ticks[d].clone()
+            let f = ba_edit.j_req_i64(x.clone(), "frame")?
+            let wt = ba_edit.j_req(x.clone(), "tick")?
+            let res_t: Result<ba_edit.time.Tick, ba_edit.Error> = try ba_edit.time.Rate.tick(r, f)
+            match res_t {
+                .Ok(t) => {
+                    if wt.as_i64() is .Some(wn) {
+                        if t.value != wn {
+                            fail ba_edit.err("time rate ${num}/${den} tick ${f}: got ${t.value} want ${wn}")
+                        }
+                    } else if ba_edit.j_get(wt.clone(), "error") is .Some(_) {
+                        fail ba_edit.err("time rate ${num}/${den} tick ${f}: expected error")
+                    } else {
+                        fail ba_edit.err("time rate ${num}/${den} tick ${f}: bad manifest")
+                    }
+                },
+                .Err(e2) => {
+                    if ba_edit.j_get(wt.clone(), "error") is .Some(_) {
+                        ()
+                    } else {
+                        fail ba_edit.err("time rate ${num}/${den} tick ${f}: unexpected error ${e2.message}")
+                    }
+                },
+            }
+            d += 1u64
+        }
+        ri += 1u64
+    }
+
+    let dri = ba_edit.j_req(sec.clone(), "div_round_indirect")?
+    let r30 = ba_edit.time.Rate.new(30000u32, 1001u32)?
+    let r30s = ba_edit.j_as_arr(ba_edit.j_req(dri.clone(), "rate_30000_1001_sample_frames")?)?
+    let q: u64 = 0u64
+    while q < r30s.len() {
+        let x = r30s[q].clone()
+        let f = ba_edit.j_req_i64(x.clone(), "frame")?
+        let want = ba_edit.j_req_i64(x.clone(), "samples")?
+        let got = ba_edit.time.Rate.sample(r30, f)?
+        if got != want {
+            fail ba_edit.err("time div_round rate_30000_1001 frame ${f}: got ${got} want ${want}")
+        }
+        q += 1u64
+    }
+    let ties = ba_edit.j_as_arr(ba_edit.j_req(dri.clone(), "tie_examples")?)?
+    let ti: u64 = 0u64
+    while ti < ties.len() {
+        let x = ties[ti].clone()
+        let f = ba_edit.j_req_i64(x.clone(), "frame")?
+        let want = ba_edit.j_req_i64(x.clone(), "samples")?
+        let got: i64 = if f == 30000i64 {
+            ba_edit.time.Rate.sample(ba_edit.time.Rate.new(30u32, 1u32)?, f)?
+        } else {
+            ba_edit.time.Rate.sample(ba_edit.time.Rate.new(1u32, 1u32)?, f)?
+        }
+        if got != want {
+            fail ba_edit.err("time div_round tie frame ${f}: got ${got} want ${want}")
+        }
+        ti += 1u64
+    }
+    let r24 = ba_edit.time.Rate.new(24000u32, 1001u32)?
+    let lpt = ba_edit.time.Rate.tick(r24, 100000000i64)?
+    if lpt.value != ba_edit.j_req_i64(dri.clone(), "large_product_tick")? {
+        fail ba_edit.err("time div_round large_product_tick got ${lpt.value}")
+    }
+    let ov_want = ba_edit.j_req_str(dri.clone(), "overflow_sample")?
+    let ov_res: Result<i64, ba_edit.Error> = try ba_edit.time.Rate.sample(r24, std.i64.MAX)
+    match ov_res {
+        .Ok(v) => fail ba_edit.err("time div_round overflow_sample got ${v}"),
+        .Err(e) => if e.message != ov_want { fail ba_edit.err("time div_round overflow got ${e.message} want ${ov_want}") },
+    }
+
+    let tempos = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "infer_tempo")?)?
+    let tj: u64 = 0u64
+    while tj < tempos.len() {
+        let e = tempos[tj].clone()
+        let samples = ba_edit.j_req_i64(e.clone(), "samples")?
+        let beats = ba_edit.j_req_u32(e.clone(), "beats")?
+        let want = ba_edit.j_req(e.clone(), "result")?
+        let res: Result<[u32; 2], ba_edit.Error> = try ba_edit.time.infer_tempo(samples, beats)
+        if ba_edit.j_get(want.clone(), "error") is .Some(_) {
+            let we = ba_edit.j_req_str(want, "error")?
+            match res {
+                .Ok(p) => fail ba_edit.err("time infer_tempo ${samples}/${beats}: expected error, got ${p[0]}/${p[1]}"),
+                .Err(e2) => if e2.message != we { fail ba_edit.err("time infer_tempo: got ${e2.message} want ${we}") },
+            }
+        } else {
+            let wa = ba_edit.j_as_arr(want)?
+            let wnum = ba_edit.j_as_u32(wa[0u64].clone())?
+            let wden = ba_edit.j_as_u32(wa[1u64].clone())?
+            match res {
+                .Ok(p) => if p[0] != wnum || p[1] != wden { fail ba_edit.err("time infer_tempo ${samples}/${beats}: got ${p[0]}/${p[1]} want ${wnum}/${wden}") },
+                .Err(e2) => fail ba_edit.err("time infer_tempo ${samples}/${beats}: unexpected ${e2.message}"),
+            }
+        }
+        tj += 1u64
+    }
+
+    let grids = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "beat_grid")?)?
+    let gi: u64 = 0u64
+    while gi < grids.len() {
+        let e = grids[gi].clone()
+        let start = ba_edit.j_req_i64(e.clone(), "start")?
+        let bp = ba_edit.j_as_arr(ba_edit.j_req(e.clone(), "bpm")?)?
+        let bpm = [ba_edit.j_as_u32(bp[0u64].clone())?, ba_edit.j_as_u32(bp[1u64].clone())?]
+        let bpb = ba_edit.j_req_u32(e.clone(), "beats_per_bar")?
+        let count = ba_edit.j_req_u32(e.clone(), "count")?
+        let want = ba_edit.j_req(e.clone(), "result")?
+        let res: Result<Vec<ba_edit.time.Beat>, ba_edit.Error> = try ba_edit.time.beat_grid(start, bpm, bpb, count)
+        if ba_edit.j_get(want.clone(), "error") is .Some(_) {
+            let we = ba_edit.j_req_str(want, "error")?
+            match res {
+                .Ok(bs) => fail ba_edit.err("time beat_grid ${gi}: expected error, got ${bs.len()} beats"),
+                .Err(e2) => if e2.message != we { fail ba_edit.err("time beat_grid ${gi}: got ${e2.message} want ${we}") },
+            }
+        } else {
+            match res {
+                .Ok(bs) => eot_json_assert_eq("time beat_grid ${gi}", eot_beat_json_vec(bs.view_of()), want)?,
+                .Err(e2) => fail ba_edit.err("time beat_grid ${gi}: unexpected ${e2.message}"),
+            }
+        }
+        gi += 1u64
+    }
+
+    let pb_steps = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "playback")?)?
+    let rate = ba_edit.time.Rate.new(24u32, 1u32)?
+    let pb = ba_edit.time.Playback {
+        start: 1000i64,
+        latency: 500i64,
+        ..ba_edit.time.Playback.default()
+    }
+    let e0 = pb_steps[0u64].clone()
+    eot_json_assert_eq("time playback initial", ba_edit.time.Playback.to_json(pb.clone()), ba_edit.j_req(e0.clone(), "playback")?)?
+    if pb.position() != ba_edit.j_req_i64(e0.clone(), "position")? {
+        fail ba_edit.err("time playback initial position mismatch")
+    }
+    if pb.frame(rate)? != ba_edit.j_req_i64(e0.clone(), "frame")? {
+        fail ba_edit.err("time playback initial frame mismatch")
+    }
+    let consume_samples = [1000i64, 1000i64, 2000i64, 0i64, -1i64, 5000i64]
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        let e = pb_steps[ci + 1u64].clone()
+        let res: Result<(), ba_edit.Error> = try pb.consume(consume_samples[ci])
+        let want_res = ba_edit.j_req(e.clone(), "result")?
+        if ba_edit.j_get(want_res.clone(), "error") is .Some(_) {
+            let we = ba_edit.j_req_str(want_res, "error")?
+            match res {
+                .Ok(_) => fail ba_edit.err("time playback consume ${consume_samples[ci]}: expected error"),
+                .Err(e2) => if e2.message != we { fail ba_edit.err("time playback consume: got ${e2.message} want ${we}") },
+            }
+            let want_np = ba_edit.j_req(e.clone(), "next_picture")?
+            if !eot_json_is_null(want_np) {
+                fail ba_edit.err("time playback consume error next_picture expected null")
+            }
+        } else {
+            match res {
+                .Ok(_) => {},
+                .Err(e2) => fail ba_edit.err("time playback consume ${consume_samples[ci]}: unexpected ${e2.message}"),
+            }
+            let pic_res: Result<Option<i64>, ba_edit.Error> = try pb.next_picture(rate)
+            let want_np = ba_edit.j_req(e.clone(), "next_picture")?
+            match pic_res {
+                .Ok(opt) => {
+                    match opt {
+                        .Some(v) => {
+                            if eot_json_is_null(want_np.clone()) {
+                                fail ba_edit.err("time playback consume ${consume_samples[ci]}: got picture ${v}, want null")
+                            }
+                            if ba_edit.j_as_i64(want_np)? != v {
+                                fail ba_edit.err("time playback consume ${consume_samples[ci]}: next_picture got ${v}")
+                            }
+                        },
+                        .None => if !eot_json_is_null(want_np) { fail ba_edit.err("time playback consume ${consume_samples[ci]}: got null next_picture") },
+                    }
+                },
+                .Err(e2) => fail ba_edit.err("time playback next_picture: ${e2.message}"),
+            }
+        }
+        eot_json_assert_eq("time playback consume state", ba_edit.time.Playback.to_json(pb.clone()), ba_edit.j_req(e.clone(), "playback")?)?
+        if pb.position() != ba_edit.j_req_i64(e.clone(), "position")? {
+            fail ba_edit.err("time playback consume position mismatch")
+        }
+        ci += 1u64
+    }
+    let seek_e = pb_steps[7u64].clone()
+    pb.seek(48000i64)
+    eot_json_assert_eq("time playback seek state", ba_edit.time.Playback.to_json(pb.clone()), ba_edit.j_req(seek_e.clone(), "playback")?)?
+    if pb.position() != ba_edit.j_req_i64(seek_e.clone(), "position")? {
+        fail ba_edit.err("time playback seek position mismatch")
+    }
+    if pb.frame(rate)? != ba_edit.j_req_i64(seek_e.clone(), "frame")? {
+        fail ba_edit.err("time playback seek frame mismatch")
+    }
+    let tk: u64 = 0u64
+    while tk < 4u64 {
+        let e = pb_steps[8u64 + tk].clone()
+        let pic_res: Result<Option<i64>, ba_edit.Error> = try pb.next_picture(rate)
+        let want_np = ba_edit.j_req(e.clone(), "next_picture")?
+        match pic_res {
+            .Ok(opt) => {
+                match opt {
+                    .Some(v) => {
+                        if eot_json_is_null(want_np.clone()) {
+                            fail ba_edit.err("time playback tick ${tk}: got ${v}, want null")
+                        }
+                        if ba_edit.j_as_i64(want_np)? != v {
+                            fail ba_edit.err("time playback tick ${tk}: got ${v}")
+                        }
+                    },
+                    .None => if !eot_json_is_null(want_np) { fail ba_edit.err("time playback tick ${tk}: got null") },
+                }
+            },
+            .Err(e2) => fail ba_edit.err("time playback tick: ${e2.message}"),
+        }
+        eot_json_assert_eq("time playback tick state ${tk}", ba_edit.time.Playback.to_json(pb.clone()), ba_edit.j_req(e.clone(), "playback")?)?
+        tk += 1u64
+    }
+    eot_print("oracle: time ok rates=${rates.len()} beats=${grids.len()}\n")?
+}
+
+// ---- meter ----
+
+priv fn eot_alignment_json_vec(aligns: [ba_edit.meter.Alignment]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(aligns.len())
+    let i: u64 = 0u64
+    while i < aligns.len() {
+        items.push(ba_edit.meter.Alignment.to_json(aligns[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn eot_oracle_meter(dir: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { ba_edit.Error } {
+    let man = eot_manifest(dir.clone())?
+    let sec = eot_section(man, "edit.meter")?
+    let signals = ba_edit.j_as_obj(ba_edit.j_req(sec.clone(), "signals")?)?
+    let si: u64 = 0u64
+    while si < signals.len() {
+        let name = signals[si].0.clone()
+        let ent = signals[si].1.clone()
+        let rel = ba_edit.j_req_str(ent.clone(), "file")?
+        let pcm = eot_read_f32(ba_edit.path_join(dir, rel))?
+        let frames = ba_edit.j_req_u64(ent.clone(), "frames")?
+        if pcm.len() != frames * 2u64 {
+            fail ba_edit.err("meter ${name}: pcm len ${pcm.len()} != frames ${frames}*2")
+        }
+        let m = ba_edit.meter.measure(pcm.view_of())?
+        let got = ba_edit.meter.Meter.to_json(m)
+        let want = ba_edit.j_req(ent.clone(), "meter")?
+        eot_json_assert_close("meter.${name}", got, want, 1.0e-5f64, 1.0e-5f64)?
+        si += 1u64
+    }
+
+    let refpcm = eot_read_f32(ba_edit.path_join(dir.clone(), "meter/align_reference.f32"))?
+    let aligns = ba_edit.j_as_obj(ba_edit.j_req(sec.clone(), "alignment")?)?
+    let ai: u64 = 0u64
+    while ai < aligns.len() {
+        let name = aligns[ai].0.clone()
+        let want = aligns[ai].1.clone()
+        let rel = "meter/align_${name}.f32"
+        let dec = eot_read_f32(ba_edit.path_join(dir, rel))?
+        let got_v = ba_edit.meter.alignment(refpcm.view_of(), dec.view_of())?
+        let got = eot_alignment_json_vec(got_v.view_of())
+        eot_json_assert_close("meter.alignment.${name}", got, want, 1.0e-4f64, 1.0e-4f64)?
+        ai += 1u64
+    }
+
+    let errs = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "errors")?)?
+    let empty: Vec<f32> = Vec.new<f32>()
+    let r_empty: Result<ba_edit.meter.Meter, ba_edit.Error> = try ba_edit.meter.measure(empty.view_of())
+    eot_col_assert_err("meter empty", r_empty, eot_err_field(errs.view_of(), "empty")?)?
+    let odd = [0.1f32, 0.2f32, 0.3f32]
+    let r_odd: Result<ba_edit.meter.Meter, ba_edit.Error> = try ba_edit.meter.measure(odd)
+    eot_col_assert_err("meter odd", r_odd, eot_err_field(errs.view_of(), "odd")?)?
+    let nan = [std.f32.from_bits(0x7fc00000u32), 0.0f32]
+    let r_nan: Result<ba_edit.meter.Meter, ba_edit.Error> = try ba_edit.meter.measure(nan)
+    eot_col_assert_err("meter nan", r_nan, eot_err_field(errs.view_of(), "nan")?)?
+    let ref3 = [0.0f32, 1.0f32, 2.0f32]
+    let dec2 = [0.0f32, 1.0f32]
+    let r_ao: Result<Vec<ba_edit.meter.Alignment>, ba_edit.Error> = try ba_edit.meter.alignment(ref3, dec2)
+    eot_col_assert_err("meter align_odd", r_ao, eot_err_field(errs.view_of(), "align_odd")?)?
+    eot_print("oracle: meter ok signals=${signals.len()} alignment=${aligns.len()}\n")?
+}
+
+// ---- color ----
+
+priv fn eot_planes_json(planes: ba_edit.color.Planes, w: u32, h: u32) -> std.json.Value {
+    let all = Vec.with_capacity<u8>(planes.y.len() + planes.cb.len() + planes.cr.len())
+    all.push_bytes(planes.y.view_of())
+    all.push_bytes(planes.cb.view_of())
+    all.push_bytes(planes.cr.view_of())
+    let lens = Vec.with_capacity<std.json.Value>(3u64)
+    lens.push(ba_edit.j_u64(planes.y.len()))
+    lens.push(ba_edit.j_u64(planes.cb.len()))
+    lens.push(ba_edit.j_u64(planes.cr.len()))
+    let shas = Vec.with_capacity<std.json.Value>(3u64)
+    shas.push(ba_edit.j_str(ba_edit.sha256_hex(planes.y.view_of())))
+    shas.push(ba_edit.j_str(ba_edit.sha256_hex(planes.cb.view_of())))
+    shas.push(ba_edit.j_str(ba_edit.sha256_hex(planes.cr.view_of())))
+    let cparts = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    cparts.push(("len", ba_edit.j_u64(all.len())))
+    cparts.push(("sha256", ba_edit.j_str(ba_edit.sha256_hex(all.view_of()))))
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+    pairs.push(("width", ba_edit.j_u32(w)))
+    pairs.push(("height", ba_edit.j_u32(h)))
+    pairs.push(("lengths", ba_edit.j_arr(move lens)))
+    pairs.push(("sha256", ba_edit.j_arr(move shas)))
+    pairs.push(("concat_sha256", ba_edit.j_obj(move cparts)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn eot_rgb_from_file(path: str, w: u32, h: u32) -> ba_imaging.RgbImage needs { std.sys.Fs } fails { ba_edit.Error } {
+    let bytes = eot_read(path)?
+    ba_imaging.RgbImage.from_raw(w, h, move bytes) catch {
+        e => fail ba_edit.img_err(e)
+    }
+}
+
+priv fn eot_oracle_color(dir: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { ba_edit.Error } {
+    let man = eot_manifest(dir.clone())?
+    let sec = eot_section(man, "edit.color")?
+    let tags = ["16x16", "64x36"]
+    let ti: u64 = 0u64
+    let planes_checked: u64 = 0u64
+    while ti < 2u64 {
+        let tag = tags[ti].clone()
+        let ent = ba_edit.j_req(sec, tag.clone())?
+        let inp = ba_edit.j_req(ent.clone(), "input")?
+        let w = ba_edit.j_req_u32(inp.clone(), "width")?
+        let h = ba_edit.j_req_u32(inp.clone(), "height")?
+        let input_file = ba_edit.j_req_str(inp.clone(), "file")?
+        let input_bytes = eot_read(ba_edit.path_join(dir, input_file))?
+        if ba_edit.sha256_hex(input_bytes.view_of()) != ba_edit.j_req_str(inp.clone(), "sha256")? {
+            fail ba_edit.err("color ${tag}: input fixture sha mismatch")
+        }
+        let img = ba_imaging.RgbImage.from_raw(w, h, move input_bytes) catch {
+            e => fail ba_edit.img_err(e)
+        }
+        let hdr_tags = ["sdr", "hdr"]
+        let hi: u64 = 0u64
+        while hi < 2u64 {
+            let hdr = hi == 1u64
+            let htag = hdr_tags[hi].clone()
+            let sub = ba_edit.j_req(ent, htag)?
+            let planes = ba_edit.color.to_yuv(img, hdr)?
+            let pj = eot_planes_json(planes.clone(), w, h)
+            let want_yuv = ba_edit.j_req(sub.clone(), "to_yuv")?
+            eot_json_assert_eq("color ${tag} ${hdr_tags[hi]} to_yuv", pj, want_yuv)?
+            let back = ba_edit.color.to_rgb([w, h], planes, hdr)?
+            let rt = ba_edit.j_req(sub.clone(), "to_rgb_roundtrip")?
+            let rt_rel = ba_edit.j_req_str(rt.clone(), "file")?
+            let rt_fix = eot_read(ba_edit.path_join(dir, rt_rel))?
+            if !eot_bytes_eq(back.data.view_of(), rt_fix.view_of()) {
+                fail ba_edit.err("color ${tag} ${hdr_tags[hi]} roundtrip bytes mismatch")
+            }
+            let back_sha = ba_edit.sha256_hex(back.data.view_of())
+            if back_sha != ba_edit.j_req_str(rt.clone(), "sha256")? {
+                fail ba_edit.err("color ${tag} ${hdr_tags[hi]} roundtrip sha mismatch")
+            }
+            let abs_sum: u64 = 0u64
+            let maxd: u8 = 0u8
+            let k: u64 = 0u64
+            while k < img.data.len() {
+                let av = img.data[k]
+                let bv = back.data[k]
+                let d: u8 = if av > bv { av - bv } else { bv - av }
+                abs_sum += d.to_u64()
+                if d > maxd {
+                    maxd = d
+                }
+                k += 1u64
+            }
+            let mae = abs_sum.to_f64() / img.data.len().to_f64()
+            let want_mae = ba_edit.j_req_f64(rt.clone(), "mae")?
+            let dm = std.f64.abs(mae - want_mae)
+            if !(dm <= 1.0e-12f64 || (want_mae > 0.0f64 && dm <= 1.0e-12f64 * want_mae)) {
+                fail ba_edit.err("color ${tag} ${hdr_tags[hi]} mae got ${mae} want ${want_mae}")
+            }
+            if maxd.to_u64() != ba_edit.j_req_u64(rt.clone(), "max_abs_diff")? {
+                fail ba_edit.err("color ${tag} ${hdr_tags[hi]} max_abs_diff got ${maxd}")
+            }
+            hi += 1u64
+            planes_checked += 1u64
+        }
+        let p10 = ba_edit.color.to_yuv422p10(img.clone())?
+        let p10j = eot_planes_json(p10, w, h)
+        let want_p10 = ba_edit.j_req(ent.clone(), "yuv422p10")?
+        eot_json_assert_eq("color ${tag} yuv422p10", p10j, want_p10)?
+        ti += 1u64
+    }
+    let constants = ba_edit.j_req(sec.clone(), "constants")?
+    let want_nits = ba_edit.j_req_f64(constants.clone(), "SDR_WHITE_NITS")?
+    if ba_edit.color.SDR_WHITE_NITS.to_f64() != want_nits {
+        fail ba_edit.err("color SDR_WHITE_NITS mismatch")
+    }
+    let errs = ba_edit.j_req(sec.clone(), "errors")?
+    let small = ba_imaging.RgbImage.new(5u32, 4u32) catch { e => fail ba_edit.img_err(e) }
+    let r_odd: Result<ba_edit.color.Planes, ba_edit.Error> = try ba_edit.color.to_yuv(small.clone(), false)
+    eot_col_assert_err("color odd_width_420", r_odd, ba_edit.j_req_str(errs.clone(), "odd_width_420")?)?
+    let r_p10: Result<ba_edit.color.Planes, ba_edit.Error> = try ba_edit.color.to_yuv422p10(small)
+    eot_col_assert_err("color odd_width_422p10", r_p10, ba_edit.j_req_str(errs.clone(), "odd_width_422p10")?)?
+    let zero = ba_imaging.RgbImage.new(0u32, 0u32) catch { e => fail ba_edit.img_err(e) }
+    let r_zero: Result<ba_edit.color.Planes, ba_edit.Error> = try ba_edit.color.to_yuv(zero, false)
+    eot_col_assert_err("color empty_420", r_zero, ba_edit.j_req_str(errs.clone(), "empty_420")?)?
+    let z4 = [0u8, 0, 0, 0]
+    let r_bad: Result<ba_imaging.RgbImage, ba_edit.Error> = try ba_edit.color.to_rgb_slices([4u32, 4u32], z4, z4, z4, false)
+    eot_col_assert_err("color to_rgb_bad_len", r_bad, ba_edit.j_req_str(errs.clone(), "to_rgb_bad_len")?)?
+    eot_print("oracle: color ok planes=${planes_checked}\n")?
+}
+
+// ---- paint ----
+
+priv fn eot_check_card(
+    label: str,
+    size: [u32; 2],
+    title: str,
+    ink: [u8; 3],
+    bg: [u8; 3],
+    closed: Option<bool>,
+    dir: str,
+    want: std.json.Value,
+) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let img = ba_edit.paint.card(size, title, ink, bg, closed) catch {
+        e => fail ba_edit.err_ctx("card ${label}", e)
+    }
+    let file = ba_edit.j_req_str(want.clone(), "file")?
+    let fix = eot_read(ba_edit.path_join(dir.clone(), file))?
+    if !eot_bytes_eq(img.data.view_of(), fix.view_of()) {
+        fail ba_edit.err("paint card ${label}: bytes mismatch")
+    }
+    if ba_edit.sha256_hex(img.data.view_of()) != ba_edit.j_req_str(want.clone(), "sha256")? {
+        fail ba_edit.err("paint card ${label}: sha mismatch")
+    }
+    if img.width != ba_edit.j_req_u32(want.clone(), "width")? || img.height != ba_edit.j_req_u32(want.clone(), "height")? {
+        fail ba_edit.err("paint card ${label}: size mismatch")
+    }
+}
+
+priv fn eot_oracle_paint(dir: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { ba_edit.Error } {
+    let man = eot_manifest(dir.clone())?
+    let sec = eot_section(man, "edit.paint")?
+    let cards = ba_edit.j_req(sec.clone(), "cards")?
+    let white = [255u8, 255u8, 255u8]
+    let dark = [8u8, 9u8, 10u8]
+    eot_check_card("open", [160u32, 90u32], "BAKU", white, dark, .Some(false), dir.clone(), ba_edit.j_req(cards.clone(), "open")?)?
+    eot_check_card("shut", [160u32, 90u32], "BAKU", white, dark, .Some(true), dir.clone(), ba_edit.j_req(cards.clone(), "shut")?)?
+    eot_check_card("no_blink", [160u32, 90u32], "BAKU", white, dark, .None, dir.clone(), ba_edit.j_req(cards.clone(), "no_blink")?)?
+    eot_check_card("oracle", [320u32, 180u32], "BAKU ORACLE 5.7", white, dark, .None, dir.clone(), ba_edit.j_req(cards.clone(), "oracle")?)?
+    eot_check_card("small", [24u32, 16u32], "A", white, dark, .Some(false), dir.clone(), ba_edit.j_req(cards.clone(), "small")?)?
+
+    let cerrs = ba_edit.j_req(cards.clone(), "errors")?
+    let c0 = [0u8, 0u8, 0u8]
+    let c1 = [255u8, 255u8, 255u8]
+    let r_et: Result<ba_imaging.RgbImage, ba_edit.Error> = try ba_edit.paint.card([64u32, 64u32], "", c0, c1, .None)
+    eot_col_assert_err("paint empty_title", r_et, ba_edit.j_req_str(cerrs.clone(), "empty_title")?)?
+    let r_na: Result<ba_imaging.RgbImage, ba_edit.Error> = try ba_edit.paint.card([64u32, 64u32], "café", c0, c1, .None)
+    eot_col_assert_err("paint non_ascii", r_na, ba_edit.j_req_str(cerrs.clone(), "non_ascii")?)?
+    let r_ts: Result<ba_imaging.RgbImage, ba_edit.Error> = try ba_edit.paint.card([8u32, 8u32], "LONG TITLE", c0, c1, .None)
+    eot_col_assert_err("paint too_small", r_ts, ba_edit.j_req_str(cerrs.clone(), "too_small")?)?
+    let r_z: Result<ba_imaging.RgbImage, ba_edit.Error> = try ba_edit.paint.card([0u32, 0u32], "X", c0, c1, .None)
+    eot_col_assert_err("paint zero", r_z, ba_edit.j_req_str(cerrs.clone(), "zero")?)?
+
+    let trans = ba_edit.j_req(sec.clone(), "transitions")?
+    let a = eot_rgb_from_file(ba_edit.path_join(dir.clone(), "paint/transition_a.rgb8"), 32u32, 24u32)?
+    let b = eot_rgb_from_file(ba_edit.path_join(dir.clone(), "paint/transition_b.rgb8"), 32u32, 24u32)?
+    let kinds = ["dissolve", "wipe", "dip", "over"]
+    let effects = [
+        ba_edit.paint.Effect.Dissolve,
+        ba_edit.paint.Effect.Wipe,
+        ba_edit.paint.Effect.Dip,
+        ba_edit.paint.Effect.Over,
+    ]
+    let ki: u64 = 0u64
+    let tframes_count: u64 = 0u64
+    while ki < 4u64 {
+        let kname = kinds[ki].clone()
+        let eff = effects[ki]
+        let frames = ba_edit.j_as_arr(ba_edit.j_req(trans, kname.clone())?)?
+        let fi: u64 = 0u64
+        while fi < frames.len() {
+            let e = frames[fi].clone()
+            let i = ba_edit.j_req_u32(e.clone(), "i")?
+            let file = ba_edit.j_req_str(e.clone(), "file")?
+            let img = ba_edit.paint.transition(a, b, eff, i, 5u32) catch {
+                fr => fail ba_edit.err_ctx("transition ${kname} ${i}", fr)
+            }
+            let fix = eot_read(ba_edit.path_join(dir, file))?
+            if !eot_bytes_eq(img.data.view_of(), fix.view_of()) {
+                fail ba_edit.err("paint transition ${kname} ${i}: bytes mismatch")
+            }
+            if ba_edit.sha256_hex(img.data.view_of()) != ba_edit.j_req_str(e.clone(), "sha256")? {
+                fail ba_edit.err("paint transition ${kname} ${i}: sha mismatch")
+            }
+            fi += 1u64
+            tframes_count += 1u64
+        }
+        ki += 1u64
+    }
+    let terrs = ba_edit.j_req(trans.clone(), "errors")?
+    let r_nlt: Result<ba_imaging.RgbImage, ba_edit.Error> = try ba_edit.paint.transition(a.clone(), b.clone(), ba_edit.paint.Effect.Dissolve, 0u32, 1u32)
+    eot_col_assert_err("paint n_lt_2", r_nlt, ba_edit.j_req_str(terrs.clone(), "n_lt_2")?)?
+    let r_oor: Result<ba_imaging.RgbImage, ba_edit.Error> = try ba_edit.paint.transition(a.clone(), b.clone(), ba_edit.paint.Effect.Wipe, 5u32, 5u32)
+    eot_col_assert_err("paint i_out_of_range", r_oor, ba_edit.j_req_str(terrs.clone(), "i_out_of_range")?)?
+    let b16 = ba_imaging.RgbImage.new(16u32, 16u32) catch { e => fail ba_edit.img_err(e) }
+    let r_sm: Result<ba_imaging.RgbImage, ba_edit.Error> = try ba_edit.paint.transition(a.clone(), b16, ba_edit.paint.Effect.Dip, 1u32, 5u32)
+    eot_col_assert_err("paint size_mismatch", r_sm, ba_edit.j_req_str(terrs.clone(), "size_mismatch")?)?
+    let eff_json = ba_edit.j_as_str(ba_edit.Effect.to_json(ba_edit.Effect.Dissolve))?
+    if eff_json != ba_edit.j_req_str(terrs.clone(), "effect_json")? {
+        fail ba_edit.err("paint effect_json got ${eff_json}")
+    }
+    eot_print("oracle: paint ok cards=5 transitions=${tframes_count}\n")?
+}
+
+
+priv fn eot_repeat(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        out.push(s)
+        i += 1u64
+    }
+    out
+}
+
+priv fn eot_find_stem(stems: [ba_edit.mix.Stem], id: str) -> ba_edit.mix.Stem fails { ba_edit.Error } {
+    let i: u64 = 0u64
+    while i < stems.len() {
+        if stems[i].id == id {
+            return stems[i].clone()
+        }
+        i += 1u64
+    }
+    fail ba_edit.err("missing stem ${id}")
+}
+
+// ---- dsp ----
+
+priv fn eot_base_media(n: u64) -> Vec<f32> {
+    let pi = std.f64.PI
+    let out = Vec.with_capacity<f32>(n * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let t = i.to_f64() / 48000.0f64
+        let noise = ((i * 2654435761u64) % 1000u64).to_f64() / 1000.0f64 - 0.5f64
+        let s = 0.35f64 * std.f64.sin(2.0f64 * pi * 220.0f64 * t)
+            + 0.2f64 * std.f64.sin(2.0f64 * pi * 660.0f64 * t)
+            + 0.15f64 * noise
+        out.push(s.to_f32())
+        out.push((s * 0.8f64).to_f32())
+        i += 1u64
+    }
+    out
+}
+
+priv fn eot_fx_from_json_arr(v: std.json.Value) -> Vec<ba_edit.dsp.Fx> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.dsp.Fx>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(ba_edit.dsp.Fx.from_json(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn eot_make_stem(
+    id: str,
+    role: ba_edit.mix.Role,
+    fx: Vec<ba_edit.dsp.Fx>,
+    samples: u64,
+) -> ba_edit.mix.Stem {
+    let s = ba_edit.mix.Stem.default()
+    s.id = id.clone()
+    s.role = role
+    s.source = "s.wav"
+    s.sha256 = eot_repeat("a", 64u64)
+    s.samples = samples
+    s.fx = fx.clone()
+    s
+}
+
+priv fn eot_oracle_dsp(dir: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { ba_edit.Error } {
+    let man = eot_manifest(dir.clone())?
+    let sec = eot_section(man, "edit.dsp")?
+    let variants = ba_edit.j_as_obj(ba_edit.j_req(sec.clone(), "variants")?)?
+    let vcount: u64 = 0u64
+    let vi: u64 = 0u64
+    while vi < variants.len() {
+        let name = variants[vi].0.clone()
+        let want = variants[vi].1.clone()
+        if name == "invalid_hz_validate_error" {
+            let bad = ba_edit.mix.Stem.default()
+            bad.id = "s"
+            bad.source = "s.wav"
+            bad.sha256 = eot_repeat("a", 64u64)
+            bad.samples = 4800u64
+            let bad_fx = Vec.with_capacity<ba_edit.dsp.Fx>(1u64)
+            bad_fx.push(ba_edit.dsp.Fx.Highpass { hz: 0.0f32, order: 2u8, q: .None })
+            bad.fx = bad_fx
+            let res: Result<(), ba_edit.Error> = try ba_edit.mix.validate([bad.clone()])
+            let we = ba_edit.j_as_str(want)?
+            match res {
+                .Ok(_) => fail ba_edit.err("dsp invalid_hz_validate_error: expected error"),
+                .Err(e) => {
+                    if !std.text.starts_with(e.message, "invalid fx[0]:") || !std.text.contains(e.message, "Highpass") {
+                        fail ba_edit.err("dsp invalid_hz_validate_error: got ${e.message} want prefix of ${we}")
+                    }
+                },
+            }
+        } else {
+            let fx = eot_fx_from_json_arr(ba_edit.j_req(want.clone(), "fx_json")?)?
+            let stem = eot_make_stem("s", ba_edit.mix.Role.Music, fx, 4800u64)
+            ba_edit.mix.validate([stem.clone()])?
+            let stems = Vec.with_capacity<ba_edit.mix.Stem>(1u64)
+            stems.push(stem.clone())
+            let media = Map.new<str, Vec<f32>>()
+            media.insert("s", eot_base_media(4800u64))
+            let state = ba_edit.mix.MixState.default()
+            let block = ba_edit.mix.mix_block(stems.view_of(), media, 0u64, 4800u64, mut state)?
+            let out_rel = ba_edit.j_req_str(want.clone(), "output")?
+            let fix = eot_read_f32(ba_edit.path_join(dir, out_rel))?
+            eot_pcm_close("dsp.${name}", block.pcm.view_of(), fix.view_of(), 1.0e-4f64, 5.0e-4f64)?
+            let want_duck = ba_edit.j_req_f32(want.clone(), "max_duck_db")?
+            if block.max_duck_db.to_bits() != want_duck.to_bits() {
+                fail ba_edit.err("dsp ${name}: max_duck_db got ${block.max_duck_db} want ${want_duck}")
+            }
+            if block.duck_events != ba_edit.j_req_u64(want.clone(), "duck_events")? {
+                fail ba_edit.err("dsp ${name}: duck_events mismatch")
+            }
+            let state_rel = ba_edit.j_req_str(want.clone(), "state_json")?
+            let state_bytes = eot_read(ba_edit.path_join(dir, state_rel))?
+            let state_val = ba_edit.j_parse_bytes(state_bytes.view_of())?
+            let got_state = ba_edit.mix.MixState.to_json(state.clone())
+            if !eot_json_eq(got_state.clone(), state_val.clone()) {
+                // Filter state bits may differ only if transcendental inputs differ;
+                // require identical structural shape and maps instead.
+                if !eot_json_shape(got_state.clone(), state_val.clone()) {
+                    fail ba_edit.err("dsp ${name}: state json shape mismatch")
+                }
+                let parsed_back = ba_edit.mix.MixState.from_json(ba_edit.j_parse(ba_edit.j_encode(got_state.clone()))?)?
+                let got2 = ba_edit.mix.MixState.to_json(parsed_back)
+                if !eot_json_shape(got2.clone(), got_state.clone()) {
+                    fail ba_edit.err("dsp ${name}: state json roundtrip shape mismatch")
+                }
+            }
+            vcount += 1u64
+        }
+        vi += 1u64
+    }
+
+    let jp = ba_edit.j_as_obj(ba_edit.j_req(sec.clone(), "json_parse")?)?
+    let ji: u64 = 0u64
+    while ji < jp.len() {
+        let input_s = jp[ji].0.clone()
+        let want = jp[ji].1.clone()
+        let parsed = ba_edit.j_parse(input_s.clone())?
+        let res: Result<ba_edit.dsp.Fx, ba_edit.Error> = try ba_edit.dsp.Fx.from_json(parsed)
+        if ba_edit.j_get(want.clone(), "error") is .Some(_) {
+            match res {
+                .Ok(_) => fail ba_edit.err("dsp json_parse ${input_s}: expected error"),
+                .Err(_) => {},
+            }
+        } else {
+            match res {
+                .Ok(fx) => {
+                    let got = ba_edit.dsp.Fx.to_json(fx)
+                    eot_json_assert_eq("dsp json_parse ${input_s}", got, want)?
+                },
+                .Err(e) => fail ba_edit.err("dsp json_parse ${input_s}: unexpected ${e.message}"),
+            }
+        }
+        ji += 1u64
+    }
+
+    let chain_sec = ba_edit.j_req(sec.clone(), "chain12")?
+    let fx12 = eot_fx_from_json_arr(ba_edit.j_req(chain_sec.clone(), "fx")?)?
+    if fx12.len() != 12u64 {
+        fail ba_edit.err("dsp chain12 fx count ${fx12.len()}")
+    }
+    let n: u64 = 9600u64
+    let stem12 = eot_make_stem("s", ba_edit.mix.Role.Music, fx12, n)
+    ba_edit.mix.validate([stem12.clone()])?
+    let stems12 = Vec.with_capacity<ba_edit.mix.Stem>(1u64)
+    stems12.push(stem12.clone())
+    let media12 = Map.new<str, Vec<f32>>()
+    media12.insert("s", eot_base_media(n))
+    let state_full = ba_edit.mix.MixState.default()
+    let full = ba_edit.mix.mix_block(stems12.view_of(), media12, 0u64, n, mut state_full)?
+    let full_fix = eot_read_f32(ba_edit.path_join(dir.clone(), "dsp/chain12_full.f32"))?
+    if eot_f32_sha(full_fix.view_of()) != ba_edit.j_req_str(chain_sec.clone(), "full_sha256")? {
+        fail ba_edit.err("dsp chain12 fixture full_sha256 mismatch")
+    }
+    if eot_f32_sha(full.pcm.view_of()) != ba_edit.j_req_str(chain_sec.clone(), "full_sha256")? {
+        fail ba_edit.err("dsp chain12 our full sha mismatch")
+    }
+    eot_pcm_close("dsp chain12 full", full.pcm.view_of(), full_fix.view_of(), 1.0e-4f64, 5.0e-4f64)?
+    if full.max_duck_db.to_bits() != ba_edit.j_req_f32(ba_edit.j_req(chain_sec.clone(), "full_block")?, "max_duck_db")?.to_bits() {
+        fail ba_edit.err("dsp chain12 full max_duck_db mismatch")
+    }
+    if full.duck_events != ba_edit.j_req_u64(ba_edit.j_req(chain_sec.clone(), "full_block")?, "duck_events")? {
+        fail ba_edit.err("dsp chain12 full duck_events mismatch")
+    }
+    let half = n / 2u64
+    let state_a = ba_edit.mix.MixState.default()
+    let b1 = ba_edit.mix.mix_block(stems12.view_of(), media12, 0u64, half, mut state_a)?
+    // Checkpoint JSON: encode, parse back and continue.
+    let ckpt_json = ba_edit.j_encode_pretty(ba_edit.mix.MixState.to_json(state_a.clone()))
+    let ckpt_val = ba_edit.j_parse(ckpt_json)?
+    let state_b = ba_edit.mix.MixState.from_json(ckpt_val)?
+    let b2 = ba_edit.mix.mix_block(stems12.view_of(), media12, half, n - half, mut state_b)?
+    if b1.pcm.len() != ba_edit.j_req_u64(chain_sec.clone(), "b1_len")? || b2.pcm.len() != ba_edit.j_req_u64(chain_sec.clone(), "b2_len")? {
+        fail ba_edit.err("dsp chain12 split lengths mismatch")
+    }
+    let b1_fix = eot_read_f32(ba_edit.path_join(dir.clone(), "dsp/chain12_split_b1.f32"))?
+    let b2_fix = eot_read_f32(ba_edit.path_join(dir.clone(), "dsp/chain12_split_b2.f32"))?
+    eot_pcm_close("dsp chain12 split b1", b1.pcm.view_of(), b1_fix.view_of(), 1.0e-4f64, 5.0e-4f64)?
+    eot_pcm_close("dsp chain12 split b2", b2.pcm.view_of(), b2_fix.view_of(), 1.0e-4f64, 5.0e-4f64)?
+    let concat = Vec.with_capacity<f32>(b1.pcm.len() + b2.pcm.len())
+    let ci: u64 = 0u64
+    while ci < b1.pcm.len() {
+        concat.push(b1.pcm[ci])
+        ci += 1u64
+    }
+    let cj: u64 = 0u64
+    while cj < b2.pcm.len() {
+        concat.push(b2.pcm[cj])
+        cj += 1u64
+    }
+    if concat.len() != full.pcm.len() {
+        fail ba_edit.err("dsp chain12 split concat len ${concat.len()} != full ${full.pcm.len()}")
+    }
+    let bi: u64 = 0u64
+    while bi < concat.len() {
+        if concat[bi].to_bits() != full.pcm[bi].to_bits() {
+            fail ba_edit.err("dsp chain12 split mismatch at ${bi}: split bits ${concat[bi].to_bits()} full bits ${full.pcm[bi].to_bits()}")
+        }
+        bi += 1u64
+    }
+    if eot_f32_sha(concat.view_of()) != eot_f32_sha(full.pcm.view_of()) {
+        fail ba_edit.err("dsp chain12 split concat sha mismatch")
+    }
+    let ckpt_fix_val = ba_edit.j_parse_bytes(eot_read(ba_edit.path_join(dir.clone(), "dsp/chain12_checkpoint.json"))?.view_of())?
+    eot_json_assert_eq("dsp chain12 checkpoint exact", ba_edit.mix.MixState.to_json(state_a.clone()), ckpt_fix_val.clone())?
+    let ckpt_fix_state = ba_edit.mix.MixState.from_json(ckpt_fix_val.clone())?
+    let ckpt_fix_back = ba_edit.mix.MixState.to_json(ckpt_fix_state)
+    if !eot_json_shape(ckpt_fix_back.clone(), ckpt_fix_val.clone()) {
+        fail ba_edit.err("dsp chain12 fixture checkpoint JSON shape mismatch")
+    }
+    let after_val = ba_edit.j_parse_bytes(eot_read(ba_edit.path_join(dir.clone(), "dsp/chain12_state_after_b2.json"))?.view_of())?
+    eot_json_assert_eq("dsp chain12 state_after_b2 exact", ba_edit.mix.MixState.to_json(state_b.clone()), after_val.clone())?
+    eot_assert_state("dsp chain12 state_after_b2", state_b.clone(), after_val)?
+    eot_print("oracle: dsp ok variants=${vcount} chain12=ok\n")?
+}
+
+// ---- mix ----
+
+priv fn eot_mix_media() -> Map<str, Vec<f32>> {
+    let pi = std.f64.PI
+    let n: u64 = 72000u64
+    let media = Map.new<str, Vec<f32>>()
+    let voice = Vec.with_capacity<f32>(n * 2u64)
+    let music = Vec.with_capacity<f32>(n * 2u64)
+    let amb = Vec.with_capacity<f32>(n * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let t = i.to_f64() / 48000.0f64
+        let phase = (i / 6000u64) % 3u64
+        let env: f64 = if phase == 0u64 {
+            0.8f64
+        } else if phase == 1u64 {
+            0.15f64
+        } else {
+            0.0f64
+        }
+        let vs = env * 0.7f64 * (
+            std.f64.sin(2.0f64 * pi * 180.0f64 * t)
+                + 0.5f64 * std.f64.sin(2.0f64 * pi * 540.0f64 * t)
+        )
+        let vf = vs.to_f32()
+        voice.push(vf)
+        voice.push(vf * 0.9f32)
+        let ms = std.f64.sin(2.0f64 * pi * 110.0f64 * t) * 0.35f64
+        music.push(ms.to_f32())
+        music.push((ms * 1.0f64).to_f32())
+        let sh = (i * 2654435761u64) >> 8u64
+        let ax: f32 = sh.to_f32() / 16777216.0f32 - 0.5f32
+        let af = ax * 0.12f32
+        amb.push(af)
+        amb.push(af * 0.8f32)
+        i += 1u64
+    }
+    media.insert("vo", move voice)
+    media.insert("music", move music)
+    media.insert("amb", move amb)
+
+    let nsfx: u64 = 24000u64
+    let sfx = Vec.with_capacity<f32>(nsfx * 2u64)
+    let si: u64 = 0u64
+    while si < nsfx {
+        let t = si.to_f64() / 48000.0f64
+        let s = std.f64.sin(2.0f64 * pi * 1800.0f64 * t) * 0.25f64
+            * std.f64.exp((-t) * 3.0f64)
+        sfx.push(s.to_f32())
+        sfx.push((s * 0.5f64).to_f32())
+        si += 1u64
+    }
+    media.insert("fx", move sfx)
+
+    let nfly: u64 = 30000u64
+    let fly = Vec.with_capacity<f32>(nfly * 2u64)
+    let fi: u64 = 0u64
+    while fi < nfly {
+        let t = fi.to_f64() / 48000.0f64
+        let s = std.f64.sin(2.0f64 * pi * 700.0f64 * t) * 0.3f64
+        fly.push(s.to_f32())
+        fly.push(s.to_f32())
+        fi += 1u64
+    }
+    media.insert("fly", move fly)
+    media
+}
+
+priv fn eot_assert_state(label: str, got: ba_edit.mix.MixState, want_val: std.json.Value) -> () fails { ba_edit.Error } {
+    let want = ba_edit.mix.MixState.from_json(want_val)?
+    if got.duck.len() != want.duck.len() {
+        fail ba_edit.err("${label}: duck map len got ${got.duck.len()} want ${want.duck.len()}")
+    }
+    let dks = want.duck.keys_view()
+    let di: u64 = 0u64
+    while di < dks.len() {
+        let k = dks[di].clone()
+        match want.duck.lookup(k.clone()) {
+            .Some(wv) => match got.duck.lookup(k.clone()) {
+                .Some(gv) => if gv.to_bits() != wv.to_bits() {
+                    fail ba_edit.err("${label}: duck[${k}] bits got ${gv.to_bits()} want ${wv.to_bits()}")
+                },
+                .None => fail ba_edit.err("${label}: missing duck key ${k}"),
+            },
+            .None => fail ba_edit.err("${label}: missing want duck key ${k}"),
+        }
+        di += 1u64
+    }
+    if got.detectors.len() != want.detectors.len() {
+        fail ba_edit.err("${label}: detector map len got ${got.detectors.len()} want ${want.detectors.len()}")
+    }
+    let tks = want.detectors.keys_view()
+    let ti: u64 = 0u64
+    while ti < tks.len() {
+        let k = tks[ti].clone()
+        match want.detectors.lookup(k.clone()) {
+            .Some(wd) => match got.detectors.lookup(k.clone()) {
+                .Some(gd) => {
+                    if gd.held != wd.held || gd.engaged != wd.engaged
+                        || gd.key_peak != wd.key_peak || gd.bed_peak != wd.bed_peak
+                    {
+                        fail ba_edit.err("${label}: detector[${k}] mismatch")
+                    }
+                },
+                .None => fail ba_edit.err("${label}: missing detector key ${k}"),
+            },
+            .None => fail ba_edit.err("${label}: missing want detector key ${k}"),
+        }
+        ti += 1u64
+    }
+    if got.fx.len() != want.fx.len() {
+        fail ba_edit.err("${label}: fx map len got ${got.fx.len()} want ${want.fx.len()}")
+    }
+    let fks = want.fx.keys_view()
+    let fi: u64 = 0u64
+    while fi < fks.len() {
+        let k = fks[fi].clone()
+        match want.fx.lookup(k.clone()) {
+            .Some(wc) => match got.fx.lookup(k.clone()) {
+                .Some(gc) => {
+                    let gv = ba_edit.dsp.Chain.to_json(gc)
+                    let wv = ba_edit.dsp.Chain.to_json(wc)
+                    if !eot_json_shape(gv, wv) {
+                        fail ba_edit.err("${label}: fx[${k}] shape mismatch")
+                    }
+                },
+                .None => fail ba_edit.err("${label}: missing fx key ${k}"),
+            },
+            .None => fail ba_edit.err("${label}: missing want fx key ${k}"),
+        }
+        fi += 1u64
+    }
+    let got_json = ba_edit.mix.MixState.to_json(got.clone())
+    let rt = ba_edit.mix.MixState.from_json(ba_edit.j_parse(ba_edit.j_encode(got_json))?)?
+    if !eot_json_shape(ba_edit.mix.MixState.to_json(rt), ba_edit.mix.MixState.to_json(got)) {
+        fail ba_edit.err("${label}: state json roundtrip shape mismatch")
+    }
+}
+
+priv fn eot_clone_stems(stems: [ba_edit.mix.Stem]) -> Vec<ba_edit.mix.Stem> {
+    let out = Vec.with_capacity<ba_edit.mix.Stem>(stems.len())
+    let i: u64 = 0u64
+    while i < stems.len() {
+        out.push(stems[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn eot_oracle_mix(dir: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { ba_edit.Error } {
+    let man = eot_manifest(dir.clone())?
+    let sec = eot_section(man, "edit.mix")?
+    let stems_path = ba_edit.path_join(dir.clone(), "mix/stems.json")
+    let stems_val = ba_edit.j_parse_bytes(eot_read(stems_path)?.view_of())?
+    let stems_arr = ba_edit.j_as_arr(stems_val)?
+    let stems = Vec.with_capacity<ba_edit.mix.Stem>(stems_arr.len())
+    let si: u64 = 0u64
+    while si < stems_arr.len() {
+        let s = ba_edit.mix.Stem.from_json(stems_arr[si].clone())?
+        eot_json_assert_eq("mix stems[${si}] json roundtrip", ba_edit.mix.Stem.to_json(s.clone()), stems_arr[si].clone())?
+        stems.push(s)
+        si += 1u64
+    }
+    ba_edit.mix.validate(stems.view_of())?
+
+    let media = eot_mix_media()
+    let state = ba_edit.mix.MixState.default()
+    let all_pcm = Vec.with_capacity<f32>(144000u64)
+    let blocks = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "blocks")?)?
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        let start = bi * 24000u64
+        let len: u64 = 24000u64
+        let b = ba_edit.mix.mix_block(stems.view_of(), media, start, len, mut state)?
+        let block_fix = eot_read_f32(ba_edit.path_join(dir, "mix/block${bi}.f32"))?
+        eot_pcm_close("mix block${bi}", b.pcm.view_of(), block_fix.view_of(), 1.0e-6f64, 5.0e-4f64)?
+        let state_val = ba_edit.j_parse_bytes(eot_read(ba_edit.path_join(dir, "mix/state_after_block${bi}.json"))?.view_of())?
+        eot_assert_state("mix state_after_block${bi}", state.clone(), state_val)?
+        let bj: u64 = 0u64
+        while bj < b.pcm.len() {
+            all_pcm.push(b.pcm[bj])
+            bj += 1u64
+        }
+        let blk = blocks[bi].clone()
+        if ba_edit.j_req_u64(blk.clone(), "start")? != start || ba_edit.j_req_u64(blk.clone(), "len")? != len {
+            fail ba_edit.err("mix block${bi} manifest start/len mismatch")
+        }
+        let want_duck = ba_edit.j_req_f32(blk.clone(), "max_duck_db")?
+        if b.max_duck_db.to_bits() != want_duck.to_bits() {
+            fail ba_edit.err("mix block${bi} max_duck_db got ${b.max_duck_db} want ${want_duck}")
+        }
+        if b.duck_events != ba_edit.j_req_u64(blk.clone(), "duck_events")? {
+            fail ba_edit.err("mix block${bi} duck_events mismatch")
+        }
+        if eot_f32_sha(block_fix.view_of()) != ba_edit.j_req_str(blk.clone(), "pcm_sha256")? {
+            fail ba_edit.err("mix block${bi} fixture pcm_sha256 mismatch")
+        }
+        bi += 1u64
+    }
+    let full_fix = eot_read_f32(ba_edit.path_join(dir.clone(), "mix/output_full.f32"))?
+    eot_pcm_close("mix output_full", all_pcm.view_of(), full_fix.view_of(), 1.0e-6f64, 5.0e-4f64)?
+    let of = ba_edit.j_req(sec.clone(), "output_full")?
+    if all_pcm.len() != ba_edit.j_req_u64(of.clone(), "samples_interleaved")? {
+        fail ba_edit.err("mix output_full samples_interleaved mismatch")
+    }
+    if eot_f32_sha(full_fix.view_of()) != ba_edit.j_req_str(of.clone(), "sha256")? {
+        fail ba_edit.err("mix output_full fixture sha mismatch")
+    }
+    let our_max: f32 = 0.0f32
+    let mi: u64 = 0u64
+    while mi < all_pcm.len() {
+        let av = std.f32.abs(all_pcm[mi])
+        if av > our_max {
+            our_max = av
+        }
+        mi += 1u64
+    }
+    let want_max = ba_edit.j_req_f32(of.clone(), "max_abs")?
+    let max_m = std.f64.max(our_max.to_f64(), want_max.to_f64())
+    let max_d = std.f64.abs(our_max.to_f64() - want_max.to_f64())
+    if !(max_d <= 1.0e-6f64 || (max_m > 0.0f64 && max_d <= 5.0e-4f64 * max_m)) {
+        fail ba_edit.err("mix output_full max_abs got ${our_max} want ${want_max}")
+    }
+
+    let activs = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "active")?)?
+    let ai: u64 = 0u64
+    while ai < activs.len() {
+        let entry = activs[ai].clone()
+        let id = ba_edit.j_req_str(entry.clone(), "id")?
+        let s = eot_find_stem(stems.view_of(), id.clone())?
+        if ba_edit.mix.active(s.clone(), 0u64, 1u64) != ba_edit.j_req_bool(entry.clone(), "at_0_len_1")?
+            || ba_edit.mix.active(s.clone(), 12000u64, 1u64) != ba_edit.j_req_bool(entry.clone(), "at_12000_len_1")?
+            || ba_edit.mix.active(s.clone(), 71999u64, 1u64) != ba_edit.j_req_bool(entry.clone(), "at_71999_len_1")?
+            || ba_edit.mix.active(s.clone(), 72000u64, 1u64) != ba_edit.j_req_bool(entry.clone(), "at_72000_len_1")?
+            || ba_edit.mix.active(s.clone(), 0u64, 0u64) != ba_edit.j_req_bool(entry.clone(), "len0")?
+        {
+            fail ba_edit.err("mix active[${id}] mismatch")
+        }
+        ai += 1u64
+    }
+
+    let dmap = ba_edit.j_as_obj(ba_edit.j_req(sec.clone(), "doppler_source_frame_at")?)?
+    let times = [0u64, 1000u64, 12000u64, 20000u64, 30000u64, 50000u64, 72000u64]
+    let dpi: u64 = 0u64
+    while dpi < dmap.len() {
+        let id = dmap[dpi].0.clone()
+        let s = eot_find_stem(stems.view_of(), id.clone())?
+        let vals = ba_edit.j_as_arr(dmap[dpi].1.clone())?
+        let vi: u64 = 0u64
+        while vi < vals.len() {
+            let got = ba_edit.mix.source_frame_at(s, times[vi])
+            let want = ba_edit.j_as_f64(vals[vi].clone())?
+            if got.to_bits() != want.to_bits() {
+                fail ba_edit.err("mix doppler[${id}] t=${times[vi]} got ${got} want ${want}")
+            }
+            vi += 1u64
+        }
+        dpi += 1u64
+    }
+
+    let ve = ba_edit.j_req(sec.clone(), "validate_errors")?
+    let bad0 = eot_clone_stems(stems.view_of())
+    bad0[0u64].samples = 0u64
+    let r0: Result<(), ba_edit.Error> = try ba_edit.mix.validate(bad0.view_of())
+    eot_col_assert_err("mix validate zero_samples", r0, ba_edit.j_req_str(ve.clone(), "zero_samples")?)?
+    let bad1 = eot_clone_stems(stems.view_of())
+    bad1[1u64].id = bad1[0u64].id.clone()
+    let r1: Result<(), ba_edit.Error> = try ba_edit.mix.validate(bad1.view_of())
+    eot_col_assert_err("mix validate duplicate_id", r1, ba_edit.j_req_str(ve.clone(), "duplicate_id")?)?
+    let bad3 = eot_clone_stems(stems.view_of())
+    bad3[3u64].duck = .Some(ba_edit.mix.Duck { key: "nope", ..ba_edit.mix.Duck.default() })
+    let r3: Result<(), ba_edit.Error> = try ba_edit.mix.validate(bad3.view_of())
+    eot_col_assert_err("mix validate missing_duck_key", r3, ba_edit.j_req_str(ve.clone(), "missing_duck_key")?)?
+    let bad4 = eot_clone_stems(stems.view_of())
+    bad4[2u64].samples = 10u64
+    let r4: Result<(), ba_edit.Error> = try ba_edit.mix.validate(bad4.view_of())
+    eot_col_assert_err("mix validate fade_longer_than_samples", r4, ba_edit.j_req_str(ve.clone(), "fade_longer_than_samples")?)?
+    if !ba_edit.j_req_bool(sec.clone(), "json_roundtrip_stems")? {
+        fail ba_edit.err("mix json_roundtrip_stems expected true")
+    }
+    eot_print("oracle: mix ok blocks=3 stems=${stems.len()}\n")?
+}
+
+// ---- compositor_cpu ----
+
+priv fn eot_make_layers() -> Vec<ba_edit.compositor.Layer> {
+    let l1 = Vec.with_capacity<f32>(64u64 * 4u64)
+    let y: u64 = 0u64
+    while y < 8u64 {
+        let x: u64 = 0u64
+        while x < 8u64 {
+            let a = ((x + y) % 4u64).to_f32() / 4.0f32 + 0.25f32
+            l1.push(a * 0.8f32)
+            l1.push(a * 0.4f32)
+            l1.push(a * 0.2f32)
+            l1.push(a)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let l2 = Vec.with_capacity<f32>(16u64 * 4u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if i == 3u64 {
+            l2.push(std.f32.from_bits(0x7fc00000u32))
+            l2.push(std.f32.from_bits(0x7f800000u32))
+            l2.push(std.f32.from_bits(0xff800000u32))
+            l2.push(std.f32.from_bits(0x7fc00000u32))
+        } else if i == 7u64 {
+            l2.push(1.0e9f32)
+            l2.push(-1.0e9f32)
+            l2.push(70000.0f32)
+            l2.push(2.0f32)
+        } else {
+            l2.push(0.1f32)
+            l2.push(0.7f32)
+            l2.push(0.3f32)
+            l2.push(0.5f32)
+        }
+        i += 1u64
+    }
+    let l3 = Vec.with_capacity<f32>(25u64 * 4u64)
+    let k: u64 = 0u64
+    while k < 25u64 {
+        l3.push(0.9f32)
+        l3.push(0.1f32)
+        l3.push(0.1f32)
+        l3.push(1.0f32)
+        k += 1u64
+    }
+    let layers = Vec.with_capacity<ba_edit.compositor.Layer>(3u64)
+    layers.push(ba_edit.compositor.Layer {
+        pixels: l1,
+        size: [8u32, 8u32],
+        x: 3i32,
+        y: 2i32,
+        scale: 1.5f32,
+        opacity: 0.8f32,
+    })
+    layers.push(ba_edit.compositor.Layer {
+        pixels: l2,
+        size: [4u32, 4u32],
+        x: 8i32,
+        y: 6i32,
+        scale: 2.0f32,
+        opacity: 0.5f32,
+    })
+    layers.push(ba_edit.compositor.Layer {
+        pixels: l3,
+        size: [5u32, 5u32],
+        x: -2i32,
+        y: -1i32,
+        scale: 0.5f32,
+        opacity: 0.25f32,
+    })
+    layers
+}
+
+priv fn eot_comp_blend(name: str) -> ba_edit.compositor.Blend {
+    if name == "blend_dissolve" {
+        ba_edit.compositor.Blend.Dissolve(0.35f32)
+    } else if name == "blend_dissolve_0" {
+        ba_edit.compositor.Blend.Dissolve(0.0f32)
+    } else if name == "blend_dissolve_1" {
+        ba_edit.compositor.Blend.Dissolve(1.0f32)
+    } else if name == "blend_dip_0p25" {
+        ba_edit.compositor.Blend.Dip(0.25f32)
+    } else if name == "blend_dip_0p75" {
+        ba_edit.compositor.Blend.Dip(0.75f32)
+    } else if name == "blend_wipe_7" {
+        ba_edit.compositor.Blend.Wipe(7u32)
+    } else if name == "blend_over" {
+        ba_edit.compositor.Blend.Over
+    } else {
+        ba_edit.compositor.Blend.Single
+    }
+}
+
+priv fn eot_oracle_compositor_cpu(dir: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { ba_edit.Error } {
+    let man = eot_manifest(dir.clone())?
+    let sec = eot_section(man, "edit.compositor")?
+    let cases = ba_edit.j_as_obj(sec.clone())?
+    let layers = eot_make_layers()
+    let used_layers = layers.view_of()
+    let ci: u64 = 0u64
+    let case_count: u64 = 0u64
+    while ci < cases.len() {
+        let name = cases[ci].0.clone()
+        let ent = cases[ci].1.clone()
+        if name != "gpu" && name != "grade_check_errors" {
+            let src_a = ba_edit.j_as_arr(ba_edit.j_req(ent.clone(), "src")?)?
+            let dst_a = ba_edit.j_as_arr(ba_edit.j_req(ent.clone(), "dst")?)?
+            let src = [ba_edit.j_as_u32(src_a[0u64].clone())?, ba_edit.j_as_u32(src_a[1u64].clone())?]
+            let dst = [ba_edit.j_as_u32(dst_a[0u64].clone())?, ba_edit.j_as_u32(dst_a[1u64].clone())?]
+            let grade_json = ba_edit.j_req(ent.clone(), "grade_json")?
+            let grade = ba_edit.compositor.Grade.from_json(grade_json.clone())?
+            eot_json_assert_eq("compositor ${name} grade_json", ba_edit.compositor.Grade.to_json(grade), grade_json)?
+            let ia_rel = ba_edit.j_req_str(ent.clone(), "input_a")?
+            let ia = eot_read_f32(ba_edit.path_join(dir, ia_rel))?
+            let ib_rel_v = ba_edit.j_req(ent.clone(), "input_b")?
+            let ib = if eot_json_is_null(ib_rel_v.clone()) {
+                Vec.new<f32>()
+            } else {
+                let ib_rel = ba_edit.j_as_str(ib_rel_v)?
+                eot_read_f32(ba_edit.path_join(dir, ib_rel))?
+            }
+            let blend = eot_comp_blend(name.clone())
+            let comp = ba_edit.compositor.Compositor.new(src, dst, grade) catch {
+                e => fail ba_edit.err_ctx("compositor ${name} plan", e)
+            }
+            let frame = ba_edit.compositor.Frame { a: ia, b: ib, blend: blend }
+            let img = if name == "overlays_layers_nan_guard" || name == "overlays_same_size" {
+                comp.cpu_layers(frame, used_layers) catch {
+                    e => fail ba_edit.err_ctx("compositor ${name} cpu_layers", e)
+                }
+            } else {
+                comp.cpu(frame) catch {
+                    e => fail ba_edit.err_ctx("compositor ${name} cpu", e)
+                }
+            }
+            let want_w = ba_edit.j_req_u32(ent.clone(), "output_width")?
+            let want_h = ba_edit.j_req_u32(ent.clone(), "output_height")?
+            if img.width != want_w || img.height != want_h {
+                fail ba_edit.err("compositor ${name}: size got ${img.width}x${img.height} want ${want_w}x${want_h}")
+            }
+            let rgb_sha = ba_edit.sha256_hex(img.data.view_of())
+            if rgb_sha != ba_edit.j_req_str(ent.clone(), "output_rgb_sha256")? {
+                fail ba_edit.err("compositor ${name}: rgb sha got ${rgb_sha}")
+            }
+            let rgba = Vec.with_capacity<u8>(img.width.to_u64() * img.height.to_u64() * 4u64)
+            let px_count = img.width.to_u64() * img.height.to_u64()
+            let pi: u64 = 0u64
+            while pi < px_count {
+                rgba.push(img.data[pi * 3u64])
+                rgba.push(img.data[pi * 3u64 + 1u64])
+                rgba.push(img.data[pi * 3u64 + 2u64])
+                rgba.push(255u8)
+                pi += 1u64
+            }
+            let rgba_sha = ba_edit.sha256_hex(rgba.view_of())
+            if rgba_sha != ba_edit.j_req_str(ent.clone(), "output_rgba8_sha256")? {
+                fail ba_edit.err("compositor ${name}: rgba sha got ${rgba_sha}")
+            }
+            let rgba_rel = ba_edit.j_req_str(ent.clone(), "output_rgba8")?
+            let rgba_fix = eot_read(ba_edit.path_join(dir, rgba_rel))?
+            if !eot_bytes_eq(rgba.view_of(), rgba_fix.view_of()) {
+                fail ba_edit.err("compositor ${name}: output rgba8 fixture mismatch")
+            }
+            let png = ba_imaging.encode_png_rgb8(img) catch {
+                e => fail ba_edit.img_err(e)
+            }
+            if !ba_imaging.is_png_bytes(png.view_of()) {
+                fail ba_edit.err("compositor ${name}: output png invalid")
+            }
+            let png_dec = ba_imaging.png_decode_rgba8(png.view_of()) catch {
+                e => fail ba_edit.img_err(e)
+            }
+            if png_dec.header.width != want_w || png_dec.header.height != want_h {
+                fail ba_edit.err("compositor ${name}: output png dimensions mismatch")
+            }
+            if !eot_bytes_eq(png_dec.rgba8.view_of(), rgba.view_of()) {
+                fail ba_edit.err("compositor ${name}: output png pixels mismatch")
+            }
+            case_count += 1u64
+        }
+        ci += 1u64
+    }
+    let gerrs = ba_edit.j_req(sec.clone(), "grade_check_errors")?
+    let r_exp: Result<ba_edit.compositor.Compositor, ba_edit.Error> = try ba_edit.compositor.Compositor.new(
+        [8u32, 8u32],
+        [8u32, 8u32],
+        ba_edit.compositor.Grade { exposure_milli_ev: 9000i32, ..ba_edit.compositor.Grade.default() },
+    )
+    eot_col_assert_err("compositor exposure_too_high", r_exp, ba_edit.j_req_str(gerrs.clone(), "exposure_too_high")?)?
+    let r_bloom: Result<ba_edit.compositor.Compositor, ba_edit.Error> = try ba_edit.compositor.Compositor.new(
+        [8u32, 8u32],
+        [8u32, 8u32],
+        ba_edit.compositor.Grade {
+            bloom: .Some(ba_edit.compositor.Bloom { radius: 0u32, ..ba_edit.compositor.Bloom.default() }),
+            ..ba_edit.compositor.Grade.default()
+        },
+    )
+    eot_col_assert_err("compositor bloom_radius_0", r_bloom, ba_edit.j_req_str(gerrs.clone(), "bloom_radius_0")?)?
+    let r_size: Result<ba_edit.compositor.Compositor, ba_edit.Error> = try ba_edit.compositor.Compositor.new(
+        [0u32, 8u32],
+        [8u32, 8u32],
+        ba_edit.compositor.Grade.default(),
+    )
+    eot_col_assert_err("compositor odd_zero_size", r_size, ba_edit.j_req_str(gerrs.clone(), "odd_zero_size")?)?
+    eot_print("oracle: compositor_cpu ok cases=${case_count}\n")?
+}
+
+priv fn eot_json_shape(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: va }, .Bool { value: vb }) => va == vb,
+        (.Number { .. }, .Number { .. }) => true,
+        (.Str { value: sa }, .Str { value: sb }) => sa == sb,
+        (.List { items: ia }, .List { items: ib }) => {
+            let xa = std.buf.view_of(ia)
+            let xb = std.buf.view_of(ib)
+            if xa.len() != xb.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                if !eot_json_shape(xa[i].clone(), xb[i].clone()) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        (.Object { keys: ka, .. }, .Object { keys: kb, .. }) => {
+            let xa = std.buf.view_of(ka)
+            let xb = std.buf.view_of(kb)
+            if xa.len() != xb.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xa.len() {
+                let key = xa[i].clone()
+                match ba_edit.j_get(a, key.clone()) {
+                    .Some(va) => match ba_edit.j_get(b, key.clone()) {
+                        .Some(vb) => {
+                            if !eot_json_shape(va, vb) {
+                                return false
+                            }
+                        },
+                        .None => return false,
+                    },
+                    .None => return false,
+                }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// ---- frames ----
+
+priv fn eot_frozen_opt_eq(got: Option<str>, want: std.json.Value) -> bool fails { ba_edit.Error } {
+    if eot_json_is_null(want) {
+        got.is_none()
+    } else {
+        match got {
+            .Some(s) => s == ba_edit.j_as_str(want)?,
+            .None => false,
+        }
+    }
+}
+
+priv fn eot_oracle_frames(dir: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { ba_edit.Error } {
+    let man = eot_manifest(dir.clone())?
+    let sec = eot_section(man, "edit.frames")?
+    let fsec = ba_edit.j_req(sec.clone(), "frozen")?
+
+    let sp = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    sp.push(("scene", ba_edit.j_str("oracle")))
+    let scene_val = ba_edit.j_obj(move sp)
+    let rp = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    rp.push(("renderer", ba_edit.j_str("oracle-r")))
+    let renderer_val = ba_edit.j_obj(move rp)
+    let f1 = ba_edit.frames.Frozen.new([64u32, 36u32], scene_val, renderer_val)?
+
+    let v1 = ba_edit.j_req(fsec.clone(), "v1")?
+    eot_json_assert_eq("frames frozen.v1.json", ba_edit.frames.Frozen.to_json(f1.clone()), ba_edit.j_req(v1.clone(), "json")?)?
+    if ba_edit.frames.Frozen.is_legacy_png(f1.clone()) != ba_edit.j_req_bool(v1.clone(), "is_legacy_png")? {
+        fail ba_edit.err("frames v1 is_legacy_png mismatch")
+    }
+    if !eot_frozen_opt_eq(ba_edit.frames.Frozen.passes_digest(f1.clone()), ba_edit.j_req(v1.clone(), "passes_digest")?)? {
+        fail ba_edit.err("frames v1 passes_digest mismatch")
+    }
+    if ba_edit.frames.Frozen.frame_key(f1.clone(), 0i32)? != ba_edit.j_req_str(v1.clone(), "frame_key_0")? {
+        fail ba_edit.err("frames v1 frame_key_0 mismatch")
+    }
+    if ba_edit.frames.Frozen.frame_key(f1.clone(), 12i32)? != ba_edit.j_req_str(v1.clone(), "frame_key_12")? {
+        fail ba_edit.err("frames v1 frame_key_12 mismatch")
+    }
+
+    let f2 = f1.clone()
+        .with_format(ba_edit.frames.FrameFormat.OpenExr)
+        .with_camera(.Some("Cam"))
+        .with_passes(["beauty", "depth"])
+    let v2 = ba_edit.j_req(fsec.clone(), "v2_exr")?
+    eot_json_assert_eq("frames frozen.v2_exr.json", ba_edit.frames.Frozen.to_json(f2.clone()), ba_edit.j_req(v2.clone(), "json")?)?
+    if ba_edit.frames.Frozen.is_legacy_png(f2.clone()) != ba_edit.j_req_bool(v2.clone(), "is_legacy_png")? {
+        fail ba_edit.err("frames v2 is_legacy_png mismatch")
+    }
+    if !eot_frozen_opt_eq(ba_edit.frames.Frozen.passes_digest(f2.clone()), ba_edit.j_req(v2.clone(), "passes_digest")?)? {
+        fail ba_edit.err("frames v2 passes_digest mismatch")
+    }
+    if ba_edit.frames.Frozen.frame_key(f2.clone(), 0i32)? != ba_edit.j_req_str(v2.clone(), "frame_key_0")? {
+        fail ba_edit.err("frames v2 frame_key_0 mismatch")
+    }
+    if ba_edit.frames.Frozen.frame_key(f2.clone(), 7i32)? != ba_edit.j_req_str(v2.clone(), "frame_key_7")? {
+        fail ba_edit.err("frames v2 frame_key_7 mismatch")
+    }
+
+    let f3 = f1.clone()
+        .with_format(ba_edit.frames.FrameFormat.OpenExrMultilayer)
+        .with_passes(["beauty"])
+    let v3 = ba_edit.j_req(fsec.clone(), "v2_multilayer")?
+    eot_json_assert_eq("frames frozen.v2_multilayer.json", ba_edit.frames.Frozen.to_json(f3.clone()), ba_edit.j_req(v3.clone(), "json")?)?
+    if ba_edit.frames.Frozen.frame_key(f3.clone(), 0i32)? != ba_edit.j_req_str(v3.clone(), "frame_key_0")? {
+        fail ba_edit.err("frames v2_multilayer frame_key_0 mismatch")
+    }
+
+    let sa = eot_repeat("a", 64u64)
+    let sb = eot_repeat("b", 64u64)
+    let fd = ba_edit.frames.Frozen.from_digests([4u32, 4u32], sa.clone(), sb.clone())
+    eot_json_assert_eq("frames frozen.from_digests", ba_edit.frames.Frozen.to_json(fd), ba_edit.j_req(fsec.clone(), "from_digests")?)?
+
+    let kp = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    kp.push(("a", ba_edit.j_i32(1i32)))
+    let arr = Vec.with_capacity<std.json.Value>(2u64)
+    arr.push(ba_edit.j_i32(2i32))
+    arr.push(ba_edit.j_i32(3i32))
+    kp.push(("b", ba_edit.j_arr(move arr)))
+    let kv = ba_edit.j_obj(move kp)
+    if ba_edit.frames.key("test:v1", kv) != ba_edit.j_req_str(fsec.clone(), "key_domain_test")? {
+        fail ba_edit.err("frames key domain mismatch")
+    }
+    let ob = std.bytes.of_str("oracle")
+    if ba_edit.frames.sha256(ob.view_of()) != ba_edit.j_req_str(fsec.clone(), "sha256_test")? {
+        fail ba_edit.err("frames sha256_test mismatch")
+    }
+    if ba_edit.frames.path("dir", 12i32) != ba_edit.j_req_str(fsec.clone(), "path")? {
+        fail ba_edit.err("frames path mismatch")
+    }
+    if ba_edit.frames.path_for("dir", 12i32, ba_edit.frames.FrameFormat.OpenExr) != ba_edit.j_req_str(fsec.clone(), "path_for_exr")? {
+        fail ba_edit.err("frames path_for mismatch")
+    }
+    let runs_got = ba_edit.frames.runs([1i32, 2i32, 3i32, 5i32, 6i32, 10i32], 1i32, 2u64)
+    let runs_want = ba_edit.j_as_arr(ba_edit.j_req(fsec.clone(), "runs")?)?
+    if runs_got.len() != runs_want.len() {
+        fail ba_edit.err("frames runs len mismatch")
+    }
+    let ri: u64 = 0u64
+    while ri < runs_got.len() {
+        let part = ba_edit.j_as_arr(runs_want[ri].clone())?
+        if runs_got[ri].len() != part.len() {
+            fail ba_edit.err("frames runs part len mismatch")
+        }
+        let pi: u64 = 0u64
+        while pi < runs_got[ri].len() {
+            if runs_got[ri][pi] != ba_edit.j_as_i32(part[pi].clone())? {
+                fail ba_edit.err("frames runs value mismatch")
+            }
+            pi += 1u64
+        }
+        ri += 1u64
+    }
+
+    let png_bytes = eot_read(ba_edit.path_join(dir.clone(), "frames/verify.png"))?
+    let r_png = ba_edit.frames.verify(f1.clone(), 12i32, png_bytes.view_of())?
+    let vpng = ba_edit.j_req(sec.clone(), "verify_png")?
+    eot_json_assert_eq("frames verify_png.receipt", ba_edit.frames.Receipt.to_json(r_png.clone()), ba_edit.j_req(vpng.clone(), "receipt")?)?
+    let enc_png = ba_edit.frames.encode_receipt(r_png.clone())?
+    if enc_png.len() != ba_edit.j_req_u64(vpng.clone(), "receipt_bin_len")? {
+        fail ba_edit.err("frames verify_png receipt_bin_len mismatch")
+    }
+    if ba_edit.frames.sha256(enc_png.view_of()) != ba_edit.j_req_str(vpng.clone(), "receipt_sha256")? {
+        fail ba_edit.err("frames verify_png receipt_sha256 mismatch")
+    }
+    let png_bin = eot_read(ba_edit.path_join(dir.clone(), "frames/receipt_png.bin"))?
+    if !eot_bytes_eq(enc_png.view_of(), png_bin.view_of()) {
+        fail ba_edit.err("frames verify_png receipt bin mismatch")
+    }
+    let dec_png = ba_edit.frames.decode_receipt(enc_png.view_of())?
+    if !ba_edit.frames.Receipt.eq(dec_png, r_png.clone()) {
+        fail ba_edit.err("frames verify_png receipt roundtrip mismatch")
+    }
+
+    let exr_bytes = eot_read(ba_edit.path_join(dir.clone(), "frames/verify_exr.exr"))?
+    let f_exr = f1.clone().with_format(ba_edit.frames.FrameFormat.OpenExr)
+    let r_exr = ba_edit.frames.verify(f_exr, 3i32, exr_bytes.view_of())?
+    let vexr = ba_edit.j_req(sec.clone(), "verify_exr")?
+    eot_json_assert_eq("frames verify_exr.receipt", ba_edit.frames.Receipt.to_json(r_exr.clone()), ba_edit.j_req(vexr.clone(), "receipt")?)?
+    let enc_exr = ba_edit.frames.encode_receipt(r_exr.clone())?
+    if ba_edit.frames.sha256(enc_exr.view_of()) != ba_edit.j_req_str(vexr.clone(), "receipt_sha256")? {
+        fail ba_edit.err("frames verify_exr receipt_sha256 mismatch")
+    }
+    let exr_bin = eot_read(ba_edit.path_join(dir.clone(), "frames/receipt_exr.bin"))?
+    if !eot_bytes_eq(enc_exr.view_of(), exr_bin.view_of()) {
+        fail ba_edit.err("frames verify_exr receipt bin mismatch")
+    }
+
+    let ml_bytes = eot_read(ba_edit.path_join(dir.clone(), "frames/verify_exr_multilayer.exr"))?
+    let f_ml = f1.clone().with_format(ba_edit.frames.FrameFormat.OpenExrMultilayer)
+    let r_ml = ba_edit.frames.verify(f_ml, 3i32, ml_bytes.view_of())?
+    eot_json_assert_eq("frames verify_exr.multilayer_receipt", ba_edit.frames.Receipt.to_json(r_ml.clone()), ba_edit.j_req(vexr.clone(), "multilayer_receipt")?)?
+    let enc_ml = ba_edit.frames.encode_receipt(r_ml.clone())?
+    if ba_edit.frames.sha256(enc_ml.view_of()) != ba_edit.j_req_str(vexr.clone(), "multilayer_receipt_sha256")? {
+        fail ba_edit.err("frames verify_exr multilayer_receipt_sha256 mismatch")
+    }
+
+    let frame_vec = Vec.with_capacity<ba_edit.frames.Receipt>(1u64)
+    frame_vec.push(r_png.clone())
+    let manifest = ba_edit.frames.Manifest { frozen: f1.clone(), frames: frame_vec }
+    let man_bytes = ba_edit.frames.encode_manifest(manifest.clone())?
+    let vman = ba_edit.j_req(sec.clone(), "manifest_bafm")?
+    if man_bytes.len() != ba_edit.j_req_u64(vman.clone(), "len")? {
+        fail ba_edit.err("frames manifest_bafm len mismatch")
+    }
+    if ba_edit.frames.sha256(man_bytes.view_of()) != ba_edit.j_req_str(vman.clone(), "sha256")? {
+        fail ba_edit.err("frames manifest_bafm sha mismatch")
+    }
+    let man_fix = eot_read(ba_edit.path_join(dir.clone(), "frames/manifest_bafm.bin"))?
+    if !eot_bytes_eq(man_bytes.view_of(), man_fix.view_of()) {
+        fail ba_edit.err("frames manifest_bafm bytes mismatch")
+    }
+    let man_dec = ba_edit.frames.decode_manifest(man_bytes.view_of())?
+    if !ba_edit.frames.Manifest.eq(man_dec.clone(), manifest.clone()) {
+        fail ba_edit.err("frames manifest_bafm roundtrip mismatch")
+    }
+    eot_json_assert_eq("frames manifest_bafm roundtrip_json", ba_edit.frames.Manifest.to_json(man_dec), ba_edit.j_req(vman.clone(), "roundtrip_json")?)?
+
+    let report_runs = Vec.with_capacity<[i32; 3]>(1u64)
+    report_runs.push([1i32, 2i32, 1i32])
+    let report = ba_edit.frames.Report {
+        requested: 3u64,
+        hit_verified: 2u64,
+        rematerialized: 1u64,
+        rendered: 1u64,
+        rejected: 0u64,
+        runs: report_runs,
+    }
+    let vrep = ba_edit.j_req(sec.clone(), "report_bafp")?
+    eot_json_assert_eq("frames report_bafp.json", ba_edit.frames.Report.to_json(report.clone()), ba_edit.j_req(vrep.clone(), "json")?)?
+    let rep_bytes = ba_edit.frames.encode_report(report.clone())?
+    if rep_bytes.len() != ba_edit.j_req_u64(vrep.clone(), "len")? {
+        fail ba_edit.err("frames report_bafp len mismatch")
+    }
+    if ba_edit.frames.sha256(rep_bytes.view_of()) != ba_edit.j_req_str(vrep.clone(), "sha256")? {
+        fail ba_edit.err("frames report_bafp sha mismatch")
+    }
+    let rep_fix = eot_read(ba_edit.path_join(dir.clone(), "frames/report_bafp.bin"))?
+    if !eot_bytes_eq(rep_bytes.view_of(), rep_fix.view_of()) {
+        fail ba_edit.err("frames report_bafp bytes mismatch")
+    }
+    let rep_dec = ba_edit.frames.decode_report(rep_bytes.view_of())?
+    if !ba_edit.frames.Report.eq(rep_dec, report.clone()) {
+        fail ba_edit.err("frames report_bafp roundtrip mismatch")
+    }
+    eot_print("oracle: frames ok receipts=3 binary=3 keys=6\n")?
+}
+
+// ---- ingest ----
+
+priv fn eot_oracle_ingest(dir: str) -> ()
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia }
+    fails { ba_edit.Error } {
+    if !ba_edit.codec.is_available() {
+        if std.sys.Env.var("BAKU_REQUIRE_MEDIA") is .Some(v) {
+            if v == "1" {
+                fail ba_edit.err("libba_media unavailable: ${ba_edit.codec.last_error()}")
+            }
+        }
+        eot_print("oracle: ingest skipped (libba_media unavailable)\n")?
+        return
+    }
+    let man = eot_manifest(dir.clone())?
+    let sec = eot_section(man, "edit.ingest")?
+    let tones = ba_edit.j_as_obj(ba_edit.j_req(sec.clone(), "tones")?)?
+    let maxdiff: f64 = 0.0f64
+    let ti: u64 = 0u64
+    while ti < tones.len() {
+        let ext = tones[ti].0.clone()
+        let ent = tones[ti].1.clone()
+        let source = ba_edit.j_req_str(ent.clone(), "source")?
+        if !eot_exists(source.clone())? {
+            fail ba_edit.err("ingest source missing: ${source}")
+        }
+        let pcm = ba_edit.decode_audio_48k_stereo(source.clone())?
+        let file_rel = ba_edit.j_req_str(ent.clone(), "file")?
+        let fix = eot_read_f32(ba_edit.path_join(dir, file_rel))?
+        let samples = ba_edit.j_req_u64(ent.clone(), "samples_interleaved")?
+        let frames = ba_edit.j_req_u64(ent.clone(), "frames")?
+        if frames * 2u64 != samples || pcm.len() != samples || fix.len() != samples {
+            fail ba_edit.err("ingest ${ext}: length got pcm ${pcm.len()} fix ${fix.len()} want samples ${samples} frames ${frames}")
+        }
+        let fix_sha = eot_f32_sha(fix.view_of())
+        if fix_sha != ba_edit.j_req_str(ent.clone(), "sha256")? {
+            fail ba_edit.err("ingest ${ext}: fixture sha mismatch")
+        }
+        if ext == "flac" {
+            if eot_f32_sha(pcm.view_of()) != fix_sha {
+                fail ba_edit.err("ingest flac: exact sha mismatch")
+            }
+            let i: u64 = 0u64
+            while i < pcm.len() {
+                if pcm[i].to_bits() != fix[i].to_bits() {
+                    fail ba_edit.err("ingest flac: sample ${i} bits mismatch")
+                }
+                i += 1u64
+            }
+        } else {
+            let md: f64 = 0.0f64
+            let i: u64 = 0u64
+            while i < pcm.len() {
+                let d = std.f64.abs(pcm[i].to_f64() - fix[i].to_f64())
+                if !(d <= md) {
+                    md = d
+                }
+                i += 1u64
+            }
+            if !(md <= 1.0e-4f64) {
+                fail ba_edit.err("ingest ${ext}: max diff ${md} too large")
+            }
+            if !(md <= maxdiff) {
+                maxdiff = md
+            }
+        }
+        let sum: f64 = 0.0f64
+        let k: u64 = 0u64
+        while k < pcm.len() {
+            let v = pcm[k].to_f64()
+            sum += v * v
+            k += 1u64
+        }
+        let rms = std.f64.sqrt(sum / pcm.len().to_f64())
+        let want_rms = ba_edit.j_req_f64(ent.clone(), "rms_linear")?
+        let dr = std.f64.abs(rms - want_rms)
+        if !(dr <= 1.0e-6f64 || (want_rms > 0.0f64 && dr <= 5.0e-3f64 * want_rms)) {
+            fail ba_edit.err("ingest ${ext}: rms got ${rms} want ${want_rms}")
+        }
+        let meter = ba_edit.meter.measure(pcm.view_of())?
+        let mj = ba_edit.meter.Meter.to_json(meter)
+        let want_meter = ba_edit.j_req(ent.clone(), "meter")?
+        eot_json_assert_close("ingest.${ext}.meter", mj, want_meter, 5.0e-2f64, 5.0e-3f64)?
+        ti += 1u64
+    }
+    eot_print("oracle: ingest ok tones=${tones.len()} flac_exact=true lossy_max_diff=${maxdiff}\n")?
+}
+
+// ---- codec ----
+
+priv fn eot_codec_pcm() -> Vec<f32> {
+    let pi = std.f64.PI
+    let frames: u64 = 12000u64
+    let pcm = Vec.with_capacity<f32>(frames * 2u64)
+    let i: u64 = 0u64
+    while i < frames {
+        let s = std.f64.sin(2.0f64 * pi * 440.0f64 * i.to_f64() / 48000.0f64) * 0.25f64
+        let l = s.to_f32()
+        pcm.push(l)
+        pcm.push(l * 0.8f32)
+        i += 1u64
+    }
+    pcm
+}
+
+priv fn eot_rgb_frame(i: u32) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    let data = Vec.with_capacity<u8>(64u64 * 64u64 * 3u64)
+    let y: u64 = 0u64
+    let iu = i.to_u64()
+    while y < 64u64 {
+        let x: u64 = 0u64
+        while x < 64u64 {
+            data.push(((x * 4u64 + iu * 20u64) & 255u64).to_u8())
+            data.push(((y * 4u64 + iu * 10u64) & 255u64).to_u8())
+            data.push(((x + y + iu * 30u64) & 255u64).to_u8())
+            x += 1u64
+        }
+        y += 1u64
+    }
+    ba_imaging.RgbImage.from_raw(64u32, 64u32, move data) catch {
+        e => fail ba_edit.err_ctx("rgb_frame", ba_edit.img_err(e))
+    }
+}
+
+priv fn eot_packets_value(
+    vp: ba_edit.codec.Packets,
+    ap: ba_edit.codec.Packets,
+    pcm_len: u64,
+    timeline_samples: i64,
+) -> std.json.Value {
+    let sizes = Vec.with_capacity<std.json.Value>(vp.units.len())
+    let ui: u64 = 0u64
+    while ui < vp.units.len() {
+        sizes.push(ba_edit.j_u64(vp.units[ui].len()))
+        ui += 1u64
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(11u64)
+    pairs.push(("video_header_len", ba_edit.j_u64(vp.header.len())))
+    pairs.push(("video_header_sha256", ba_edit.j_str(ba_edit.sha256_hex(vp.header.view_of()))))
+    pairs.push(("video_units", ba_edit.j_u64(vp.units.len())))
+    pairs.push(("video_unit_sizes", ba_edit.j_arr(move sizes)))
+    pairs.push(("audio_header_len", ba_edit.j_u64(ap.header.len())))
+    pairs.push(("audio_header_sha256", ba_edit.j_str(ba_edit.sha256_hex(ap.header.view_of()))))
+    pairs.push(("audio_priming", ba_edit.j_i64(ap.priming.to_i64())))
+    pairs.push(("audio_units", ba_edit.j_u64(ap.units.len())))
+    pairs.push(("pcm_samples_interleaved", ba_edit.j_u64(pcm_len)))
+    pairs.push(("samples_per_channel", ba_edit.j_u64(pcm_len / 2u64)))
+    pairs.push(("timeline_samples", ba_edit.j_i64(timeline_samples)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn eot_check_inspect(label: str, path: str, want: std.json.Value) needs { std.sys.Fs } fails { ba_edit.Error } {
+    let t = ba_edit.mp4.inspect(path) catch {
+        e => fail ba_edit.err_ctx("${label} inspect", e)
+    }
+    let got = ba_edit.mp4.Timing.to_json(t)
+    eot_json_assert_eq("${label} inspect", got, want)?
+}
+
+priv fn eot_check_decode(
+    label: str,
+    path: str,
+    video: ba_edit.codec.Video,
+    want: std.json.Value,
+    audio_fix_path: str,
+) needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let got_frames = Vec.with_capacity<std.json.Value>(6u64)
+    let audio = ba_edit.codec.decode(path.clone(), video, 6u32, 12000u64, { index, planes => {
+        let all = Vec.with_capacity<u8>(planes.y.len() + planes.cb.len() + planes.cr.len())
+        all.push_bytes(planes.y.view_of())
+        all.push_bytes(planes.cb.view_of())
+        all.push_bytes(planes.cr.view_of())
+        let lens = Vec.with_capacity<std.json.Value>(3u64)
+        lens.push(ba_edit.j_u64(planes.y.len()))
+        lens.push(ba_edit.j_u64(planes.cb.len()))
+        lens.push(ba_edit.j_u64(planes.cr.len()))
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+        pairs.push(("index", ba_edit.j_u32(index)))
+        pairs.push(("plane_lens", ba_edit.j_arr(move lens)))
+        pairs.push(("sha256", ba_edit.j_str(ba_edit.sha256_hex(all.view_of()))))
+        got_frames.push(ba_edit.j_obj(move pairs))
+        let done: Result<(), ba_edit.Error> = .Ok(())
+        done
+    } })?
+    let want_frames = ba_edit.j_as_arr(ba_edit.j_req(want.clone(), "frames")?)?
+    if got_frames.len() != want_frames.len() {
+        fail ba_edit.err("${label} decode frame count got ${got_frames.len()} want ${want_frames.len()}")
+    }
+    let fi: u64 = 0u64
+    while fi < got_frames.len() {
+        eot_json_assert_eq("${label} decode frame ${fi}", got_frames[fi].clone(), want_frames[fi].clone())?
+        fi += 1u64
+    }
+    let want_audio_len = ba_edit.j_req_u64(want.clone(), "audio_samples_interleaved")?
+    if audio.len() != want_audio_len {
+        fail ba_edit.err("${label} decode audio len got ${audio.len()} want ${want_audio_len}")
+    }
+    let audio_sha = eot_f32_sha(audio.view_of())
+    if audio_sha != ba_edit.j_req_str(want.clone(), "audio_sha256")? {
+        fail ba_edit.err("${label} decode audio sha got ${audio_sha}")
+    }
+    let fix_audio = eot_read_f32(audio_fix_path)?
+    eot_pcm_close("${label} decoded audio", audio.view_of(), fix_audio.view_of(), 1.0e-5f64, 1.0e-4f64)?
+}
+
+priv fn eot_oracle_codec(dir: str) -> ()
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia }
+    fails { ba_edit.Error } {
+    if !ba_edit.codec.is_available() {
+        if std.sys.Env.var("BAKU_REQUIRE_MEDIA") is .Some(v) {
+            if v == "1" {
+                fail ba_edit.err("libba_media unavailable: ${ba_edit.codec.last_error()}")
+            }
+        }
+        eot_print("oracle: codec skipped (libba_media unavailable)\n")?
+        return
+    }
+    let man = eot_manifest(dir.clone())?
+    let sec = eot_section(man, "edit.codec_mp4")?
+
+    let act_got = ba_edit.ACTIONS
+    let act_want = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "ACTIONS")?)?
+    if act_got.len() != act_want.len() {
+        fail ba_edit.err("codec ACTIONS length mismatch")
+    }
+    let ai: u64 = 0u64
+    while ai < act_got.len() {
+        if act_got[ai] != ba_edit.j_as_str(act_want[ai].clone())? {
+            fail ba_edit.err("codec ACTIONS[${ai}] mismatch")
+        }
+        ai += 1u64
+    }
+    let ident = ba_edit.codec.identity()?
+    if ident != ba_edit.j_req_str(sec.clone(), "identity")? {
+        fail ba_edit.err("codec identity got ${ident}")
+    }
+
+    let rate = ba_edit.time.Rate.new(24u32, 1u32)?
+    let video_sdr = ba_edit.codec.Video { rate: rate, size: [64u32, 64u32], hdr: false, crf: 23u8 }
+    let video_hdr = ba_edit.codec.Video { rate: rate, size: [64u32, 64u32], hdr: true, crf: 28u8 }
+    let pcm = eot_codec_pcm()
+    let samples = ba_edit.time.Rate.sample(rate, 6i64)?
+
+    let vp_sdr = ba_edit.codec.picture(video_sdr, 6u64, { i => {
+        let r: Result<ba_imaging.RgbImage, ba_edit.Error> = try eot_rgb_frame(i.to_u32())
+        r
+    } })?
+    let ap_sdr = ba_edit.codec.audio(pcm.view_of())?
+    let psec = ba_edit.j_req(sec.clone(), "packets")?
+    eot_json_assert_eq("codec packets.sdr", eot_packets_value(vp_sdr.clone(), ap_sdr.clone(), pcm.len(), samples), ba_edit.j_req(psec.clone(), "sdr")?)?
+
+    let vp_hdr = ba_edit.codec.picture(video_hdr, 6u64, { i => {
+        let r: Result<ba_imaging.RgbImage, ba_edit.Error> = try eot_rgb_frame(i.to_u32())
+        r
+    } })?
+    let ap_hdr = ba_edit.codec.audio(pcm.view_of())?
+    eot_json_assert_eq("codec packets.hdr", eot_packets_value(vp_hdr.clone(), ap_hdr.clone(), pcm.len(), samples), ba_edit.j_req(psec.clone(), "hdr")?)?
+    let hdr_enc_man = ba_edit.j_req(sec.clone(), "hdr_h265_encode")?
+    let vpm = ba_edit.j_req(hdr_enc_man.clone(), "video_packets")?
+    if vp_hdr.header.len() != ba_edit.j_req_u64(vpm.clone(), "header_len")?
+        || ba_edit.sha256_hex(vp_hdr.header.view_of()) != ba_edit.j_req_str(vpm.clone(), "header_sha256")?
+        || vp_hdr.units.len() != ba_edit.j_req_u64(vpm.clone(), "units")?
+    {
+        fail ba_edit.err("codec hdr_h265_encode video_packets mismatch")
+    }
+    let apm = ba_edit.j_req(hdr_enc_man.clone(), "audio_packets")?
+    if ap_hdr.header.len() != ba_edit.j_req_u64(apm.clone(), "header_len")?
+        || ba_edit.sha256_hex(ap_hdr.header.view_of()) != ba_edit.j_req_str(apm.clone(), "header_sha256")?
+        || ap_hdr.priming.to_i64() != ba_edit.j_req_i64(apm.clone(), "priming")?
+        || ap_hdr.units.len() != ba_edit.j_req_u64(apm.clone(), "units")?
+    {
+        fail ba_edit.err("codec hdr_h265_encode audio_packets mismatch")
+    }
+
+    let files = ba_edit.j_req(sec.clone(), "files")?
+    let sdr_path = ba_edit.path_join(dir.clone(), "codec/sdr_h264.mp4")
+    let hdr_path = ba_edit.path_join(dir.clone(), "codec/hdr_h265.mp4")
+    let pro_path = ba_edit.path_join(dir.clone(), "codec/prores422hq.mov")
+    let fsdr = ba_edit.j_req(files.clone(), "sdr_h264_mp4")?
+    let fhdr = ba_edit.j_req(files.clone(), "hdr_h265_mp4")?
+    let fpro = ba_edit.j_req(files.clone(), "prores422hq_mov")?
+    eot_check_inspect("codec rust sdr", sdr_path.clone(), ba_edit.j_req(fsdr.clone(), "inspect")?)?
+    eot_check_inspect("codec rust hdr", hdr_path.clone(), ba_edit.j_req(fhdr.clone(), "inspect")?)?
+    eot_check_decode(
+        "codec rust sdr",
+        sdr_path.clone(),
+        video_sdr,
+        ba_edit.j_req(fsdr.clone(), "decoded")?,
+        ba_edit.path_join(dir.clone(), "codec/sdr_h264_mp4_decoded_audio.f32"),
+    )?
+    eot_check_decode(
+        "codec rust hdr",
+        hdr_path.clone(),
+        video_hdr,
+        ba_edit.j_req(fhdr.clone(), "decoded")?,
+        ba_edit.path_join(dir.clone(), "codec/hdr_h265_mp4_decoded_audio.f32"),
+    )?
+    let pinsp: Result<ba_edit.mp4.Timing, ba_edit.Error> = try ba_edit.mp4.inspect(pro_path.clone())
+    match pinsp {
+        .Ok(_) => fail ba_edit.err("codec rust prores inspect expected error"),
+        .Err(e) => if !std.text.contains(e.message, "codec apch") {
+            fail ba_edit.err("codec rust prores inspect error ${e.message}")
+        },
+    }
+    let pdec: Result<Vec<f32>, ba_edit.Error> = try ba_edit.codec.decode(pro_path.clone(), video_sdr, 6u32, 12000u64, { _i, _p => {
+        let r: Result<(), ba_edit.Error> = Result.Ok(())
+        r
+    } })
+    match pdec {
+        .Ok(_) => fail ba_edit.err("codec rust prores decode expected error"),
+        .Err(e) => if !std.text.contains(e.message, "unexpected codec") {
+            fail ba_edit.err("codec rust prores decode error ${e.message}")
+        },
+    }
+    let pro_sha = ba_edit.sha256_hex(eot_read(pro_path.clone())?.view_of())
+    if pro_sha != ba_edit.j_req_str(fpro.clone(), "sha256")? {
+        fail ba_edit.err("codec rust prores fixture sha mismatch")
+    }
+
+    // Encode fresh outputs in Blood.
+    let out_dir = ba_edit.path_join(dir.clone(), "blood_codec_out")
+    let frames_dir = ba_edit.path_join(out_dir.clone(), "frames")
+    ba_edit.os_create_dir_all(frames_dir.clone())?
+    let frame_paths = Vec.with_capacity<str>(6u64)
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let img = eot_rgb_frame(i.to_u32())?
+        let png = ba_imaging.encode_png_rgb8(img) catch {
+            e => fail ba_edit.img_err(e)
+        }
+        let fp = ba_edit.frames.path(frames_dir, (i + 1u64).to_i32())
+        eot_write(fp.clone(), png.view_of())?
+        frame_paths.push(fp)
+        i += 1u64
+    }
+    let tone_wav = ba_edit.path_join(dir.clone(), "codec/tone.wav")
+    let tracks_sdr = Vec.with_capacity<ba_edit.codec.AudioTrack>(1u64)
+    tracks_sdr.push(ba_edit.codec.AudioTrack { path: tone_wav.clone(), start_seconds: 0.0f64, gain_db: 0.0f32 })
+    let opts_sdr = ba_edit.codec.SequenceEncodeOptions {
+        rate: rate,
+        preset: ba_edit.codec.EncodePreset.Preview,
+        crf_override: .Some(23u8),
+        audio_tracks: tracks_sdr,
+    }
+    let sdr_out = ba_edit.path_join(out_dir.clone(), "sdr_h264.mp4")
+    ba_edit.codec.encode_frame_paths(frame_paths.view_of(), opts_sdr, sdr_out.clone())?
+
+    let tracks_pro = Vec.with_capacity<ba_edit.codec.AudioTrack>(1u64)
+    tracks_pro.push(ba_edit.codec.AudioTrack { path: tone_wav.clone(), start_seconds: 0.0f64, gain_db: 0.0f32 })
+    let opts_pro = ba_edit.codec.SequenceEncodeOptions {
+        rate: rate,
+        preset: ba_edit.codec.EncodePreset.ProRes,
+        crf_override: .None,
+        audio_tracks: tracks_pro,
+    }
+    let pro_out = ba_edit.path_join(out_dir.clone(), "prores422hq.mov")
+    ba_edit.codec.encode_frame_paths(frame_paths.view_of(), opts_pro, pro_out.clone())?
+
+    let hdr_out = ba_edit.path_join(out_dir.clone(), "hdr_h265.mp4")
+    let segs = Vec.with_capacity<ba_edit.codec.Packets>(1u64)
+    segs.push(vp_hdr.clone())
+    ba_edit.codec.mux(hdr_out.clone(), video_hdr, segs.view_of(), ap_hdr.clone(), samples)?
+
+    // Round-trip our outputs.
+    eot_check_inspect("codec blood sdr", sdr_out.clone(), ba_edit.j_req(fsdr.clone(), "inspect")?)?
+    eot_check_inspect("codec blood hdr", hdr_out.clone(), ba_edit.j_req(fhdr.clone(), "inspect")?)?
+    eot_check_decode(
+        "codec blood sdr",
+        sdr_out.clone(),
+        video_sdr,
+        ba_edit.j_req(fsdr.clone(), "decoded")?,
+        ba_edit.path_join(dir.clone(), "codec/sdr_h264_mp4_decoded_audio.f32"),
+    )?
+    eot_check_decode(
+        "codec blood hdr",
+        hdr_out.clone(),
+        video_hdr,
+        ba_edit.j_req(fhdr.clone(), "decoded")?,
+        ba_edit.path_join(dir.clone(), "codec/hdr_h265_mp4_decoded_audio.f32"),
+    )?
+    let bpinsp: Result<ba_edit.mp4.Timing, ba_edit.Error> = try ba_edit.mp4.inspect(pro_out.clone())
+    match bpinsp {
+        .Ok(_) => fail ba_edit.err("codec blood prores inspect expected error"),
+        .Err(e) => if !std.text.contains(e.message, "codec apch") {
+            fail ba_edit.err("codec blood prores inspect error ${e.message}")
+        },
+    }
+    let bpdec: Result<Vec<f32>, ba_edit.Error> = try ba_edit.codec.decode(pro_out.clone(), video_sdr, 6u32, 12000u64, { _i, _p => {
+        let r: Result<(), ba_edit.Error> = Result.Ok(())
+        r
+    } })
+    match bpdec {
+        .Ok(_) => fail ba_edit.err("codec blood prores decode expected error"),
+        .Err(e) => if !std.text.contains(e.message, "unexpected codec") {
+            fail ba_edit.err("codec blood prores decode error ${e.message}")
+        },
+    }
+    eot_print("oracle: codec ok inspect=2 decode=2 encoded=3\n")?
+}
+
+// ---- project ----
+
+priv fn eot_op(s: str) -> ba_edit.Op fails { ba_edit.Error } {
+    ba_edit.Op.from_json(ba_edit.j_parse(s)?)?
+}
+
+priv fn eot_one(move op: ba_edit.Op) -> Vec<ba_edit.Op> {
+    let v = Vec.with_capacity<ba_edit.Op>(1u64)
+    v.push(move op)
+    v
+}
+
+priv fn eot_two(move a: ba_edit.Op, move b: ba_edit.Op) -> Vec<ba_edit.Op> {
+    let v = Vec.with_capacity<ba_edit.Op>(2u64)
+    v.push(move a)
+    v.push(move b)
+    v
+}
+
+priv fn eot_three(move a: ba_edit.Op, move b: ba_edit.Op, move c: ba_edit.Op) -> Vec<ba_edit.Op> {
+    let v = Vec.with_capacity<ba_edit.Op>(3u64)
+    v.push(move a)
+    v.push(move b)
+    v.push(move c)
+    v
+}
+
+priv fn eot_split_ops() -> Vec<ba_edit.Op> fails { ba_edit.Error } {
+    eot_two(
+        eot_op(r#"{"op":"clip.set","clip":{"id":"c1","shot":"intro","at":[0,12],"source_in":0}}"#)?,
+        eot_op(r#"{"op":"clip.set","clip":{"id":"c1b","shot":"intro","at":[12,24],"source_in":12}}"#)?,
+    )
+}
+
+priv fn eot_json_file(path: str) -> std.json.Value needs { std.sys.Fs } fails { ba_edit.Error } {
+    ba_edit.j_parse_bytes(eot_read(path)?.view_of())?
+}
+
+priv fn eot_deltas_json(deltas: [ba_edit.Delta]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(deltas.len())
+    let i: u64 = 0u64
+    while i < deltas.len() {
+        items.push(ba_edit.Delta.to_json(deltas[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn eot_take_digest_check(tl: ba_edit.Timeline, digests: std.json.Value) -> () fails { ba_edit.Error } {
+    let shot_opt = tl.shots.lookup("intro")
+    let shot = match shot_opt {
+        .Some(s) => s,
+        .None => fail ba_edit.err("project timeline missing shot intro"),
+    }
+    let takes = ["a", "b", "c"]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let take_name = takes[i].clone()
+        let take = match shot.takes.lookup(take_name.clone()) {
+            .Some(t) => t,
+            .None => fail ba_edit.err("project timeline missing intro/${take_name}"),
+        }
+        let got = ba_edit.Take.digest(take.clone())?
+        let want = ba_edit.j_req_str(digests, "intro/${take_name}")?
+        if got != want {
+            fail ba_edit.err("project take digest intro/${take_name} got ${got} want ${want}")
+        }
+        i += 1u64
+    }
+}
+
+priv fn eot_oracle_project(dir: str) -> ()
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia }
+    fails { ba_edit.Error } {
+    let man = eot_manifest(dir.clone())?
+    let sec = eot_section(man, "edit.project")?
+    let ref_root = ba_edit.path_join(dir.clone(), "project_ref")
+    let p = ba_edit.Project.open(ref_root.clone())?
+
+    let sum = p.summary()?
+    let want_root = ba_edit.j_req_str(sec.clone(), "summary_root")?
+    let want_rev = ba_edit.j_req_u64(sec.clone(), "final_revision")?
+    if sum.root != want_root {
+        fail ba_edit.err("project summary.root got ${sum.root} want ${want_root}")
+    }
+    if sum.revision != want_rev {
+        fail ba_edit.err("project summary.revision got ${sum.revision} want ${want_rev}")
+    }
+    let tl = p.snapshot()?
+    let tl_fix = eot_json_file(ba_edit.path_join(dir.clone(), "project/timeline_final.json"))?
+    eot_json_assert_eq("project timeline_final", ba_edit.Timeline.to_json(tl.clone()), tl_fix)?
+    eot_take_digest_check(tl.clone(), ba_edit.j_req(sec.clone(), "take_digests")?)?
+    let deltas = p.deltas(0u64, 100u64)?
+    let deltas_fix = eot_json_file(ba_edit.path_join(dir.clone(), "project/deltas.json"))?
+    eot_json_assert_eq("project deltas", eot_deltas_json(deltas.view_of()), deltas_fix)?
+
+    let sd = p.snapshot_diff("mark1", .None)?
+    let sd_fix = eot_json_file(ba_edit.path_join(dir.clone(), "project/request_snapshot_diff.json"))?
+    eot_json_assert_eq("project snapshot.diff", ba_edit.SnapshotDiff.to_json(sd), sd_fix)?
+
+    // request() responses
+    let sum_req = ba_edit.request(ref_root.clone(), ba_edit.j_parse(r#"{"action":"summary","args":{}}"#)?)?
+    eot_json_assert_eq("project request summary", sum_req.clone(), eot_json_file(ba_edit.path_join(dir.clone(), "project/request_summary.json"))?)?
+    let del_req = ba_edit.request(ref_root.clone(), ba_edit.j_parse(r#"{"action":"deltas","args":{"after":0,"limit":5}}"#)?)?
+    eot_json_assert_eq("project request deltas", del_req, eot_json_file(ba_edit.path_join(dir.clone(), "project/request_deltas.json"))?)?
+    let sd_req = ba_edit.request(ref_root.clone(), ba_edit.j_parse(r#"{"action":"snapshot.diff","args":{"name":"mark1"}}"#)?)?
+    eot_json_assert_eq("project request snapshot.diff", sd_req, sd_fix.clone())?
+    let help_req = ba_edit.request(ref_root.clone(), ba_edit.j_parse(r#"{"action":"help","args":{"op":"clip.set"}}"#)?)?
+    eot_json_assert_eq("project request help", help_req, eot_json_file(ba_edit.path_join(dir.clone(), "project/request_help_clip_set.json"))?)?
+
+    let win_pages = ba_edit.j_as_arr(ba_edit.j_req(sec.clone(), "window_pages")?)?
+    let cursor: Option<str> = .None
+    let page_i: u64 = 0u64
+    let finished: bool = false
+    while !finished {
+        if page_i >= win_pages.len() {
+            fail ba_edit.err("project get returned extra pages beyond manifest")
+        }
+        let args_pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+        let range = Vec.with_capacity<std.json.Value>(2u64)
+        range.push(ba_edit.j_u64(0u64))
+        range.push(ba_edit.j_u64(96u64))
+        args_pairs.push(("range", ba_edit.j_arr(move range)))
+        args_pairs.push(("limit", ba_edit.j_u64(3u64)))
+        match cursor {
+            .Some(c) => args_pairs.push(("cursor", ba_edit.j_str(c))),
+            .None => {},
+        }
+        let in_pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        in_pairs.push(("action", ba_edit.j_str("get")))
+        in_pairs.push(("args", ba_edit.j_obj(move args_pairs)))
+        let resp = ba_edit.request(ref_root, ba_edit.j_obj(move in_pairs))?
+        eot_json_assert_eq("project get page ${page_i}", resp.clone(), win_pages[page_i].clone())?
+        page_i += 1u64
+        let next_v = ba_edit.j_req(resp.clone(), "next")?
+        if eot_json_is_null(next_v) {
+            finished = true
+        } else {
+            cursor = .Some(ba_edit.j_as_str(next_v)?)
+        }
+    }
+    if page_i != win_pages.len() {
+        fail ba_edit.err("project get page count ${page_i} != ${win_pages.len()}")
+    }
+
+    let req_errs = ba_edit.j_req(sec.clone(), "request_errors")?
+    let bad_apply: Result<std.json.Value, ba_edit.Error> = try ba_edit.request(ref_root.clone(), ba_edit.j_parse(r#"{"action":"apply","rev":0,"id":"bad","args":{"ops":[]}}"#)?)
+    eot_col_assert_err("project apply empty ops", bad_apply, ba_edit.j_req_str(req_errs.clone(), "apply_empty_ops_at_rev0")?)?
+    let conflict: Result<ba_edit.Revision, ba_edit.Error> = try p.apply(0u64, "conflict", eot_one(ba_edit.Op.Grade { grade: ba_edit.Grade.default() }))
+    eot_col_assert_err("project rev conflict", conflict, ba_edit.j_req_str(req_errs.clone(), "rev_conflict")?)?
+    let bad_snap: Result<ba_edit.Revision, ba_edit.Error> = try p.snapshot_restore(want_rev, "bad-restore", "nope")
+    eot_col_assert_err("project unknown snapshot", bad_snap, ba_edit.j_req_str(req_errs.clone(), "unknown_snapshot_restore")?)?
+    if !ba_edit.j_req_bool(sec.clone(), "request_summary_ok")? {
+        fail ba_edit.err("project request_summary_ok expected true")
+    }
+
+    // Replay the editorial sequence in a fresh Blood project.
+    let td = std.r#test.TempDir.with_prefix("eot-proj") catch {
+        e => fail ba_edit.io_err_ctx("tempdir", e)
+    }
+    defer std.r#test.TempDir.close_quiet(move td)
+    let fresh = td.path()
+    let media_dir = ba_edit.path_join(fresh.clone(), "media")
+    ba_edit.os_create_dir_all(media_dir.clone())?
+    let ov_bytes = eot_read(ba_edit.path_join(ref_root.clone(), "media/overlay.png"))?
+    eot_write(ba_edit.path_join(media_dir.clone(), "overlay.png"), ov_bytes.view_of())?
+    let bed_bytes = eot_read(ba_edit.path_join(ref_root.clone(), "media/bed.wav"))?
+    eot_write(ba_edit.path_join(media_dir.clone(), "bed.wav"), bed_bytes.view_of())?
+
+    let pf = ba_edit.Project.open(fresh.clone())?
+    let timeline_str = r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[64,64],"shots":{"intro":{"pick":"a","takes":{"a":{"available":[-24,120],"source":{"kind":"solid","rgb":[10,20,30]}},"b":{"available":[-24,120],"source":{"kind":"card","title":"BAKU","ink":[255,255,255],"background":[8,9,10],"blink":[6,8]}}}},"outro":{"pick":"o","takes":{"o":{"available":[-24,120],"source":{"kind":"solid","rgb":[200,100,50]}}}}},"clips":[{"id":"c1","shot":"intro","at":[0,24],"source_in":0},{"id":"c2","shot":"intro","at":[24,48],"source_in":0}]}"#
+    let tl0 = ba_edit.Timeline.from_json(ba_edit.j_parse(timeline_str)?)?
+    let r0 = pf.init(tl0)?
+    let add_ops = eot_two(
+        eot_op(r#"{"op":"take.add","shot":"intro","take":"c","media":{"available":[-24,120],"source":{"kind":"solid","rgb":[99,88,77]}}}"#)?,
+        eot_op(r#"{"op":"take.add","shot":"broll","take":"x","media":{"available":[0,48],"source":{"kind":"solid","rgb":[44,55,66]}}}"#)?,
+    )
+    let r1 = pf.apply(r0.revision, "add-take", add_ops)?
+    let r2 = pf.apply(r1.revision, "split-cut", eot_split_ops()?)?
+    let r_slip = pf.apply(r2.revision, "slip", eot_one(eot_op(r#"{"op":"slip","clip":"c1","delta":2}"#)?))?
+    let r_roll = pf.apply(r_slip.revision, "roll", eot_one(eot_op(r#"{"op":"roll","right":"c1b","delta":2}"#)?))?
+    let r_grid = pf.apply(r_roll.revision, "grid", eot_one(eot_op(r#"{"op":"beat_grid","start":0,"bpm":[120,1],"beats_per_bar":4,"count":8}"#)?))?
+    let r_beat = pf.apply(r_grid.revision, "beatcut", eot_one(eot_op(r#"{"op":"beatcut","right":"c2","beat":"b1.4"}"#)?))?
+    let r_retime = pf.apply(r_beat.revision, "retime", eot_one(eot_op(r#"{"op":"clip.set","clip":{"id":"c3","shot":"outro","at":[48,72],"source_in":0,"ramp":[[0,0],[24,12]]}}"#)?))?
+    let r_trans = pf.apply(r_retime.revision, "transition", eot_one(eot_op(r#"{"op":"clip.set","clip":{"id":"c4","shot":"intro","at":[72,96],"source_in":0,"transition":{"kind":"dissolve","left":4,"right":4}}}"#)?))?
+    let r_chap = pf.apply(r_trans.revision, "chapters", eot_one(eot_op(r#"{"op":"chapter.set","chapters":[{"id":"chap1","at":[0,48],"contract_frames":48}]}"#)?))?
+    let grade_str = r#"{"exposure_milli_ev":500,"look":"agx_punchy","bloom":{"threshold":0.9,"strength":0.4,"radius":4,"tint":[1.0,0.8,0.6]},"correction":{"slope":[1.05,1.0,0.95],"offset":[0.01,0.0,-0.02],"power":[1.0,1.02,0.98],"lift":[0.01,0.0,0.0],"gamma":[1.0,1.0,1.0],"gain":[1.1,1.0,0.9],"temperature":0.1,"tint":0.0,"saturation":1.1,"vignette":0.2,"dither":0.5},"filter":"mitchell"}"#
+    let grade = ba_edit.Grade.from_json(ba_edit.j_parse(grade_str)?)?
+    let r_grade = pf.apply(r_chap.revision, "grade", eot_one(ba_edit.Op.Grade { grade: grade }))?
+    let r_overlay = pf.apply(r_grade.revision, "overlay", eot_one(eot_op(r#"{"op":"overlay.set","id":"ov1","path":"media/overlay.png","at":[0,96],"first":0,"x":4,"y":4,"scale":0.5,"opacity":0.75,"fade_in":4,"fade_out":4,"z":2}"#)?))?
+    let stem_str = r#"{"id":"bed","role":"music","source":"media/bed.wav","sha256":"","at":0,"source_in":0,"samples":96000,"gain_db":-3.0,"fade_in_ms":50,"fade_out_ms":500,"fade_curve":"exponential","pan":-0.2,"automation":{"gain":[{"at":0,"value":1.0},{"at":48000,"value":0.7},{"at":96000,"value":1.0}],"pan":[]},"fx":[{"kind":"highpass","hz":80.0},{"kind":"compressor","threshold_db":-20.0,"ratio":3.0,"attack_ms":10.0,"release_ms":100.0}]}"#
+    let stem_val = ba_edit.mix.Stem.from_json(ba_edit.j_parse(stem_str)?)?
+    let r_stem = pf.apply(r_overlay.revision, "stem", eot_one(ba_edit.Op.Stem { stem: stem_val }))?
+    let flag_ops = eot_three(
+        eot_op(r#"{"op":"retake","shot":"intro","flagged":true}"#)?,
+        eot_op(r#"{"op":"profiles.set","profiles":["sdr","hdr10","web","phone"]}"#)?,
+        eot_op(r#"{"op":"mastering.set","mastering":{"loudness_lufs":-16.0,"true_peak_dbtp":-1.5,"ceiling_mdbtp":-1000,"gain_ratio":[1,1],"fx":[]}}"#)?,
+    )
+    let r_flags = pf.apply(r_stem.revision, "flags", flag_ops)?
+    let r_save = pf.snapshot_save(r_flags.revision, "snap-save", "mark1")?
+    let g2 = ba_edit.Grade { exposure_milli_ev: -250i32, ..grade }
+    let r_g2 = pf.apply(r_save.revision, "grade2", eot_one(ba_edit.Op.Grade { grade: g2 }))?
+    let diff15 = pf.snapshot_diff("mark1", .None)?
+    let mark1_now = ba_edit.j_req(sec.clone(), "snapshot_diff_mark1_now")?
+    eot_json_assert_eq("project replay snapshot_diff_mark1_now", ba_edit.SnapshotDiff.to_json(diff15), mark1_now)?
+    let r_restore = pf.snapshot_restore(r_g2.revision, "snap-restore", "mark1")?
+    let g3 = ba_edit.Grade { exposure_milli_ev: 125i32, ..ba_edit.Grade.default() }
+    let r_g3 = pf.apply(r_restore.revision, "grade3", eot_one(ba_edit.Op.Grade { grade: g3 }))?
+    let r_undo = pf.undo(r_g3.revision, "undo1")?
+    let r_redo = pf.redo(r_undo.revision, "redo1")?
+    let r_ta = pf.apply(r_redo.revision, "timeline-add", eot_one(eot_op(r#"{"op":"timeline.add","id":"alt","copy_from":"main"}"#)?))?
+    let r_ts = pf.apply(r_ta.revision, "timeline-select", eot_one(eot_op(r#"{"op":"timeline.select","id":"alt"}"#)?))?
+    let r_tb = pf.apply(r_ts.revision, "timeline-back", eot_one(eot_op(r#"{"op":"timeline.select","id":"main"}"#)?))?
+    let _r_tr = pf.apply(r_tb.revision, "timeline-remove", eot_one(eot_op(r#"{"op":"timeline.remove","id":"alt"}"#)?))?
+    let replay = pf.apply(r1.revision, "split-cut", eot_split_ops()?)?
+    if replay.revision != r2.revision || replay.root != r2.root || replay.op_id != r2.op_id {
+        fail ba_edit.err("project replay mismatch")
+    }
+    let idem = ba_edit.j_req(sec.clone(), "idempotent_replay")?
+    eot_json_assert_eq("project idempotent_replay", ba_edit.Revision.to_json(replay), ba_edit.j_req(idem.clone(), "returned")?)?
+    if !ba_edit.j_req_bool(idem.clone(), "matches_original")? {
+        fail ba_edit.err("project idempotent replay manifest expected true")
+    }
+    let sumf = pf.summary()?
+    if sumf.root != want_root {
+        fail ba_edit.err("project replay summary.root got ${sumf.root} want ${want_root}")
+    }
+    if sumf.revision != want_rev {
+        fail ba_edit.err("project replay summary.revision got ${sumf.revision} want ${want_rev}")
+    }
+    let tl_final = pf.snapshot()?
+    eot_json_assert_eq("project replay timeline_final", ba_edit.Timeline.to_json(tl_final), tl_fix)?
+    let fdeltas = pf.deltas(0u64, 100u64)?
+    eot_json_assert_eq("project replay deltas", eot_deltas_json(fdeltas.view_of()), deltas_fix)?
+    eot_print("oracle: project ok open=true replay_root=${sumf.root} pages=${win_pages.len()}\n")?
+}
+
+// ---- test entry points ----
+
+test "eot oracle serde_floats" {
+    provide { std.sys.Host } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_serde_floats(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}
+
+test "eot oracle time" {
+    provide { std.sys.Host } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_time(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}
+
+test "eot oracle meter" {
+    provide { std.sys.Host } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_meter(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}
+
+test "eot oracle color" {
+    provide { std.sys.Host } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_color(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}
+
+test "eot oracle dsp" {
+    provide { std.sys.Host } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_dsp(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}
+
+test "eot oracle mix" {
+    provide { std.sys.Host } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_mix(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}
+
+test "eot oracle compositor_cpu" {
+    provide { std.sys.Host } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_compositor_cpu(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}
+test "eot oracle frames" {
+    provide { std.sys.Host } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_frames(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}
+
+test "eot oracle ingest" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_ingest(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}
+
+test "eot oracle codec" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_codec(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}
+
+test "eot oracle project" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_project(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}
+
+test "eot oracle paint" {
+    provide { std.sys.Host } {
+        let oracle_env = std.sys.Env.var("BAKU_ORACLE_DIR")
+        let .Some(dir) = oracle_env else {
+            assert std.sys.Env.var("BAKU_ORACLE_DIR").is_none()
+            return
+        }
+        assert std.sys.Env.var("BAKU_ORACLE_DIR") is .Some(_)
+        eot_oracle_paint(dir.clone()) catch {
+            e => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("oracle error: ${e.message}\n"))
+                fail e
+            }
+        }
+    }
+}

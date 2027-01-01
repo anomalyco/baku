@@ -1,0 +1,99 @@
+namespace ba_imaging
+
+// Root re-exports of the OpenEXR constants and functions (matches lib.rs pub use).
+// Blood 0.0.28 has no bare type aliases, so EXR structs/enums live in
+// `ba_imaging.exr_io` and `TileLuma` lives in `ba_imaging.stats`.
+
+pub const EXR_MAGIC: [u8; 4] = [0x76u8, 0x2fu8, 0x31u8, 0x01u8]
+pub const COLOR_INTEROP_ID_ATTR: str = "colorInteropID"
+pub const LIN_REC709_SCENE: str = "lin_rec709_scene"
+pub const DEFAULT_EXR_LAYERS: [str; 3] = ["beauty", "Combined", "ViewLayer.Combined"]
+
+pub fn rec709_chromaticities() -> ba_imaging.exr_io.Chromaticities {
+    ba_imaging.exr_io.rec709_chromaticities()
+}
+
+pub fn is_exr_bytes(bytes: [u8]) -> bool {
+    ba_imaging.exr_io.is_exr_bytes(bytes)
+}
+
+pub fn encode_exr_single(
+    linear_rgba: [[f32; 4]],
+    options: ba_imaging.exr_io.ExrOptions
+) -> Vec<u8> fails { Error } {
+    ba_imaging.exr_io.encode_exr_single(linear_rgba, options)?
+}
+
+pub fn encode_exr_beauty(
+    linear_rgba: [[f32; 4]],
+    depth: ba_imaging.exr_io.ExrDepth,
+    codec: ba_imaging.exr_io.ExrCodec,
+    window: ba_imaging.exr_io.ExrWindow
+) -> Vec<u8> fails { Error } {
+    ba_imaging.exr_io.encode_exr_beauty(linear_rgba, depth, codec, window)?
+}
+
+pub fn encode_exr_multilayer(
+    passes: [ba_imaging.exr_io.ExrPass],
+    depth: ba_imaging.exr_io.ExrDepth,
+    codec: ba_imaging.exr_io.ExrCodec,
+    window: ba_imaging.exr_io.ExrWindow
+) -> Vec<u8> fails { Error } {
+    ba_imaging.exr_io.encode_exr_multilayer(passes, depth, codec, window)?
+}
+
+pub fn exr_dimensions_from_bytes(bytes: [u8], layer: Option<str>) -> [u32; 2] fails { Error } {
+    ba_imaging.exr_io.exr_dimensions_from_bytes(bytes, layer)?
+}
+
+pub fn exr_dimensions_from_reader(bytes: [u8], layer: Option<str>) -> [u32; 2] fails { Error } {
+    ba_imaging.exr_io.exr_dimensions_from_reader(bytes, layer)?
+}
+
+pub fn read_exr_rgba_from_bytes(bytes: [u8], layer: Option<str>) -> ba_imaging.exr_io.DecodedExrRgba fails { Error } {
+    ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes, layer)?
+}
+
+pub fn read_exr_rgba_from_reader(bytes: [u8], layer: Option<str>) -> ba_imaging.exr_io.DecodedExrRgba fails { Error } {
+    ba_imaging.exr_io.read_exr_rgba_from_reader(bytes, layer)?
+}
+
+pub fn exr_dimensions_from_file(path: str, layer: Option<str>) -> [u32; 2] needs { std.sys.Fs } fails { Error } {
+    ba_imaging.exr_io.exr_dimensions_from_file(path, layer)?
+}
+
+pub fn exr_dimensions_from_read_at(
+    len: u64,
+    read_at: (u64, u64) -> Result<Vec<u8>, Error>,
+    layer: Option<str>
+) -> [u32; 2] fails { Error } {
+    ba_imaging.exr_io.exr_dimensions_from_read_at(len, read_at, layer)?
+}
+
+pub fn read_exr_rgba_from_read_at(
+    len: u64,
+    read_at: (u64, u64) -> Result<Vec<u8>, Error>,
+    layer: Option<str>
+) -> ba_imaging.exr_io.DecodedExrRgba fails { Error } {
+    ba_imaging.exr_io.read_exr_rgba_from_read_at(len, read_at, layer)?
+}
+
+pub fn read_exr_rgba_from_file(path: str, layer: Option<str>) -> ba_imaging.exr_io.DecodedExrRgba needs { std.sys.Fs } fails { Error } {
+    ba_imaging.exr_io.read_exr_rgba_from_file(path, layer)?
+}
+
+pub fn verify_exr(
+    bytes: [u8],
+    expected_size: Option<[u32; 2]>,
+    on_chunk: ([u8]) -> ()
+) -> ba_imaging.exr_io.VerifiedExr fails { Error } {
+    ba_imaging.exr_io.verify_exr(bytes, expected_size, on_chunk)?
+}
+
+pub fn verify_exr_sha256(
+    bytes: [u8],
+    expected_size: Option<[u32; 2]>,
+    domain: [u8]
+) -> (ba_imaging.exr_io.VerifiedExr, str) fails { Error } {
+    ba_imaging.exr_io.verify_exr_sha256(bytes, expected_size, domain)?
+}

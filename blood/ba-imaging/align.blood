@@ -1,0 +1,2093 @@
+namespace ba_imaging.align
+
+// Image alignment between a render and a reference image of the same size: block matching by
+// FFT cross-correlation, a global similarity transform fitted to the block matches, edges and
+// the edge (chamfer) distance between them, and mean luma and colour. Classical measures only,
+// deterministic: f64 arithmetic in a fixed order.
+//
+// Conventions: pixel coordinates are x right, y down, with (0, 0) the top-left pixel's
+// corner. A shift [dx, dy] says where the reference shows what the render shows: content at
+// render pixel p appears at reference pixel p + shift. Luma is Rec. 709.
+
+/// Luma of an RGB8 image, row-major, 0..1.
+pub struct Luma {
+    pub width: u32
+    pub height: u32
+    pub data: Vec<f64>
+}
+
+/// How a reference image was made the render's size: the centred crop of the reference that
+/// has the render's aspect ratio, scaled uniformly to the render's size.
+@derive(Copy)
+pub struct ReferenceFit {
+    /// The reference file's size.
+    pub source: [u32; 2]
+    /// The crop of the reference used, [x, y, width, height] in reference pixels.
+    pub crop: [u32; 4]
+    /// Render pixels per reference pixel.
+    pub scale: f64
+    /// The aspect ratios differ, so part of the reference was cropped away.
+    pub aspect_differs: bool
+}
+
+/// One cell of a block match between a render and a reference.
+@derive(Copy)
+pub struct BlockMatch {
+    /// [column, row] of the cell in the grid, from the top-left.
+    pub cell: [u32; 2]
+    /// The cell's centre in render pixels.
+    pub center: [f64; 2]
+    /// Where the reference shows the render's content at `center`, relative to it, in pixels.
+    pub shift: [f64; 2]
+    /// Normalised cross-correlation at the match.
+    pub response: f64
+}
+
+/// A cell to match with its expected shift.
+@derive(Copy)
+pub struct CellPrior {
+    pub cell: [u32; 2]
+    pub center: [f64; 2]
+    pub shift: [f64; 2]
+}
+
+/// A similarity transform from render to reference pixels.
+@derive(Copy)
+pub struct Similarity {
+    /// Where the reference shows the render's image centre, relative to it, in pixels.
+    pub shift: [f64; 2]
+    /// Reference size over render size of the same content.
+    pub scale: f64
+    /// Rotation in degrees, positive clockwise on screen (y down).
+    pub rotation_deg: f64
+}
+
+/// One cell of the comparison grid.
+@derive(Copy)
+pub struct RegionComparison {
+    /// [column, row], from the top-left.
+    pub cell: [u32; 2]
+    /// Where the reference shows this cell's content, relative to the render, in pixels.
+    pub shift: [f64; 2]
+    /// Mean luma of the render's cell minus the reference's, -1..1.
+    pub luma_diff: f64
+    /// Edge distance in pixels within the cell; None when neither image has an edge there.
+    pub edge_distance: Option<f64>
+}
+
+/// A render compared with a reference of the same size.
+pub struct Comparison {
+    pub transform: Similarity
+    /// Edge distance in pixels over the whole image; None when neither has an edge.
+    pub edge_distance: Option<f64>
+    pub luma_mean: [f64; 2]
+    /// Mean R, G, B (0..1) of the render, then the reference.
+    pub rgb_mean: [[f64; 3]; 2]
+    /// The grid's cells in row-major order.
+    pub regions: Vec<RegionComparison>
+    /// Cues from the same block matches, edge maps and fitted pixels.
+    pub guide: Guide
+}
+
+/// A render compared with a reference image file.
+pub struct ReferenceComparison {
+    pub fit: ReferenceFit
+    pub comparison: Comparison
+    /// Render / reference fine detail at the coarser native resolution, only when significant.
+    pub detail8: Option<[f64; 2]>
+    pub composite: Option<ba_imaging.RgbImage>
+}
+
+/// How far from its expected shift a match is found, as a fraction of the patch.
+pub const MATCH_REACH: f64 = 0.25
+/// Colour of the render's edges in the difference panel.
+pub const RENDER_EDGE_COLOR: [u8; 3] = [64u8, 255u8, 64u8]
+/// Colour of the reference's edges in the difference panel.
+pub const REFERENCE_EDGE_COLOR: [u8; 3] = [255u8, 255u8, 255u8]
+/// The grid of a reference comparison: 4 x 4 cells.
+pub const REFERENCE_GRID: u32 = 4u32
+
+/// Cells and patches of the block matching are at most this many pixels on a side.
+priv const al_MATCH_CELL_MAX: u32 = 128u32
+
+priv fn al_min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+priv fn al_max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+priv fn al_min_f64(a: f64, b: f64) -> f64 {
+    std.f64.min(a, b)
+}
+
+priv fn al_max_f64(a: f64, b: f64) -> f64 {
+    std.f64.max(a, b)
+}
+
+priv fn al_clamp_i64(a: i64, lo: i64, hi: i64) -> i64 {
+    if a < lo {
+        lo
+    } else if a > hi {
+        hi
+    } else {
+        a
+    }
+}
+
+priv fn al_clamp_f64(a: f64, lo: f64, hi: f64) -> f64 {
+    std.f64.clamp(a, lo, hi)
+}
+
+priv fn al_div_ceil_u32(a: u32, b: u32) -> u32 {
+    if b == 0u32 {
+        return a
+    }
+    let q = a / b
+    if (a % b) != 0u32 { q + 1u32 } else { q }
+}
+
+priv fn al_div_ceil_u64(a: u64, b: u64) -> u64 {
+    if b == 0u64 {
+        return a
+    }
+    let q = a / b
+    if (a % b) != 0u64 { q + 1u64 } else { q }
+}
+
+priv fn al_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn al_f64_key(v: f64) -> u64 {
+    let bits = std.f64.to_bits(v)
+    if (bits >> 63u64) != 0u64 {
+        bits ^ std.u64.MAX
+    } else {
+        bits ^ 0x8000000000000000u64
+    }
+}
+
+priv fn al_f64_cmp(a: f64, b: f64) -> std.Ordering {
+    let ka = al_f64_key(a)
+    let kb = al_f64_key(b)
+    if ka < kb {
+        std.Ordering.Less
+    } else if ka > kb {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+pub fn Luma.from_rgb8(img: ba_imaging.RgbImage) -> Luma {
+    let count = img.width.to_u64() * img.height.to_u64()
+    let data = Vec.with_capacity<f64>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 3u64
+        let r = img.data[base].to_f64()
+        let g = img.data[base + 1u64].to_f64()
+        let b = img.data[base + 2u64].to_f64()
+        data.push((0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0)
+        i += 1u64
+    }
+    Luma { width: img.width, height: img.height, data: data }
+}
+
+priv fn al_luma_at(l: Luma, x: i64, y: i64) -> Option<f64> {
+    if x >= 0i64 && y >= 0i64 && x < l.width.to_i64() && y < l.height.to_i64() {
+        let idx = y.to_u64() * l.width.to_u64() + x.to_u64()
+        .Some(l.data[idx])
+    } else {
+        .None
+    }
+}
+
+priv fn al_luma_clamped(img: Luma, x: i64, y: i64) -> f64 {
+    let xx = al_clamp_i64(x, 0i64, img.width.to_i64() - 1i64)
+    let yy = al_clamp_i64(y, 0i64, img.height.to_i64() - 1i64)
+    img.data[yy.to_u64() * img.width.to_u64() + xx.to_u64()]
+}
+
+/// Mean of `factor` x `factor` blocks (the last partial blocks too).
+pub fn Luma.box_down(l: Luma, factor: u32) -> Luma {
+    if factor <= 1u32 {
+        return Luma { width: l.width, height: l.height, data: l.data.clone() }
+    }
+    let w = al_div_ceil_u32(l.width, factor)
+    let h = al_div_ceil_u32(l.height, factor)
+    let count = w.to_u64() * h.to_u64()
+    let data = Vec.with_capacity<f64>(count)
+    let y: u64 = 0u64
+    while y < h.to_u64() {
+        let x: u64 = 0u64
+        while x < w.to_u64() {
+            let sum: f64 = 0.0
+            let n: f64 = 0.0
+            let y0 = y * factor.to_u64()
+            let y1 = if (y + 1u64) * factor.to_u64() < l.height.to_u64() {
+                (y + 1u64) * factor.to_u64()
+            } else {
+                l.height.to_u64()
+            }
+            let x0 = x * factor.to_u64()
+            let x1 = if (x + 1u64) * factor.to_u64() < l.width.to_u64() {
+                (x + 1u64) * factor.to_u64()
+            } else {
+                l.width.to_u64()
+            }
+            let yy = y0
+            while yy < y1 {
+                let xx = x0
+                while xx < x1 {
+                    sum += l.data[yy * l.width.to_u64() + xx]
+                    n += 1.0
+                    xx += 1u64
+                }
+                yy += 1u64
+            }
+            data.push(sum / n)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    Luma { width: w, height: h, data: data }
+}
+
+/// The reference made the render's `width` x `height`.
+pub fn fit_reference(
+    reference: ba_imaging.RgbImage,
+    width: u32,
+    height: u32
+) -> (ba_imaging.RgbImage, ReferenceFit) fails { ba_imaging.Error } {
+    let rw = reference.width
+    let rh = reference.height
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let cw: u32 = 0u32
+    let ch: u32 = 0u32
+    if rw.to_u64() * h > w * rh.to_u64() {
+        let num = rh.to_u64() * w
+        let raw = (num.to_f64() / h.to_f64()).round().to_u32()
+        if raw < 1u32 {
+            cw = 1u32
+        } else if raw > rw {
+            cw = rw
+        } else {
+            cw = raw
+        }
+        ch = rh
+    } else {
+        let num = rw.to_u64() * h
+        let raw = (num.to_f64() / w.to_f64()).round().to_u32()
+        cw = rw
+        if raw < 1u32 {
+            ch = 1u32
+        } else if raw > rh {
+            ch = rh
+        } else {
+            ch = raw
+        }
+    }
+    let cx = (rw - cw) / 2u32
+    let cy = (rh - ch) / 2u32
+    let aspect_differs = cw != rw || ch != rh
+    let fit = ReferenceFit {
+        source: [rw, rh],
+        crop: [cx, cy, cw, ch],
+        scale: width.to_f64() / cw.to_f64(),
+        aspect_differs: aspect_differs
+    }
+    let cropped: ba_imaging.RgbImage = if aspect_differs {
+        let data = Vec.with_capacity<u8>(cw.to_u64() * ch.to_u64() * 3u64)
+        let row: u32 = 0u32
+        while row < ch {
+            let col: u32 = 0u32
+            while col < cw {
+                let sp = ((cy + row).to_u64() * rw.to_u64() + (cx + col).to_u64()) * 3u64
+                data.push(reference.data[sp])
+                data.push(reference.data[sp + 1u64])
+                data.push(reference.data[sp + 2u64])
+                col += 1u32
+            }
+            row += 1u32
+        }
+        ba_imaging.RgbImage { width: cw, height: ch, data: data }
+    } else {
+        ba_imaging.RgbImage { width: rw, height: rh, data: reference.data.clone() }
+    }
+    let fitted = if cw == width && ch == height {
+        cropped
+    } else {
+        ba_imaging.resize_rgb8(cropped, width, height, ba_imaging.ResizeFilter.Lanczos3)?
+    }
+    (fitted, fit)
+}
+
+// --------------------------------------------------------------------------- //
+// FFT and phase correlation
+// --------------------------------------------------------------------------- //
+
+priv struct al_FftPlan {
+    swaps: Vec<(u64, u64)>
+    cos: Vec<f64>
+    sin: Vec<f64>
+}
+
+priv fn al_plan_new(n: u64) -> al_FftPlan {
+    let bits = std.u64.trailing_zeros(n)
+    let swaps = Vec.with_capacity<(u64, u64)>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = if bits == 0u64 {
+            0u64
+        } else {
+            std.u64.reverse_bits(i) >> (64u64 - bits)
+        }
+        if i < j {
+            swaps.push((i, j))
+        }
+        i += 1u64
+    }
+    let half = n / 2u64
+    let cos_v = Vec.with_capacity<f64>(half)
+    let sin_v = Vec.with_capacity<f64>(half)
+    let k: u64 = 0u64
+    while k < half {
+        let angle = -2.0 * std.f64.PI * k.to_f64() / n.to_f64()
+        cos_v.push(std.f64.cos(angle))
+        sin_v.push(std.f64.sin(angle))
+        k += 1u64
+    }
+    al_FftPlan { swaps: swaps, cos: cos_v, sin: sin_v }
+}
+
+priv fn al_plan_run(
+    plan: al_FftPlan,
+    re: Vec<f64>,
+    im: Vec<f64>,
+    inverse: bool
+) -> (Vec<f64>, Vec<f64>) {
+    let r = re.clone()
+    let iv = im.clone()
+    let n = r.len()
+    let si: u64 = 0u64
+    while si < plan.swaps.len() {
+        let a = plan.swaps[si].0
+        let b = plan.swaps[si].1
+        let tr = r[a]
+        r[a] = r[b]
+        r[b] = tr
+        let ti = iv[a]
+        iv[a] = iv[b]
+        iv[b] = ti
+        si += 1u64
+    }
+    let sign: f64 = if inverse { -1.0 } else { 1.0 }
+    let len: u64 = 2u64
+    while len <= n {
+        let half = len / 2u64
+        let stride = n / len
+        let start: u64 = 0u64
+        while start < n {
+            let k: u64 = 0u64
+            while k < half {
+                let cr = plan.cos[k * stride]
+                let ci = sign * plan.sin[k * stride]
+                let a = start + k
+                let b = start + k + half
+                let tr = r[b] * cr - iv[b] * ci
+                let ti = r[b] * ci + iv[b] * cr
+                r[b] = r[a] - tr
+                iv[b] = iv[a] - ti
+                r[a] += tr
+                iv[a] += ti
+                k += 1u64
+            }
+            start += len
+        }
+        len = len << 1u64
+    }
+    if inverse {
+        let scale = 1.0 / n.to_f64()
+        let j: u64 = 0u64
+        while j < n {
+            r[j] *= scale
+            iv[j] *= scale
+            j += 1u64
+        }
+    }
+    (r, iv)
+}
+
+priv fn al_fft2(
+    re: Vec<f64>,
+    im: Vec<f64>,
+    w: u64,
+    h: u64,
+    inverse: bool
+) -> (Vec<f64>, Vec<f64>) {
+    let r = re.clone()
+    let iv = im.clone()
+    let rows = al_plan_new(w)
+    let cols = al_plan_new(h)
+    let row: u64 = 0u64
+    while row < h {
+        let rr = Vec.with_capacity<f64>(w)
+        let ii = Vec.with_capacity<f64>(w)
+        let col: u64 = 0u64
+        while col < w {
+            rr.push(r[row * w + col])
+            ii.push(iv[row * w + col])
+            col += 1u64
+        }
+        let (orr, oii) = al_plan_run(rows, rr, ii, inverse)
+        let col2: u64 = 0u64
+        while col2 < w {
+            r[row * w + col2] = orr[col2]
+            iv[row * w + col2] = oii[col2]
+            col2 += 1u64
+        }
+        row += 1u64
+    }
+    let col: u64 = 0u64
+    while col < w {
+        let cr = Vec.with_capacity<f64>(h)
+        let ci = Vec.with_capacity<f64>(h)
+        let row2: u64 = 0u64
+        while row2 < h {
+            cr.push(r[row2 * w + col])
+            ci.push(iv[row2 * w + col])
+            row2 += 1u64
+        }
+        let (ocr, oci) = al_plan_run(cols, cr, ci, inverse)
+        let row3: u64 = 0u64
+        while row3 < h {
+            r[row3 * w + col] = ocr[row3]
+            iv[row3 * w + col] = oci[row3]
+            row3 += 1u64
+        }
+        col += 1u64
+    }
+    (r, iv)
+}
+
+/// Top-left corner of a pw x ph patch centred as near (cx, cy) as the image allows.
+priv fn al_patch_origin(
+    img: Luma,
+    cx: f64,
+    cy: f64,
+    pw: u64,
+    ph: u64
+) -> (i64, i64) {
+    let ox = cx - pw.to_f64() / 2.0
+    let x = std.f64.round(ox).to_i64()
+    let max_x = img.width.to_i64() - pw.to_i64()
+    if max_x >= 0i64 {
+        if x < 0i64 { x = 0i64 }
+        if x > max_x { x = max_x }
+    }
+    let oy = cy - ph.to_f64() / 2.0
+    let y = std.f64.round(oy).to_i64()
+    let max_y = img.height.to_i64() - ph.to_i64()
+    if max_y >= 0i64 {
+        if y < 0i64 { y = 0i64 }
+        if y > max_y { y = max_y }
+    }
+    (x, y)
+}
+
+priv fn al_hann(n: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(0.5 - 0.5 * std.f64.cos(2.0 * std.f64.PI * i.to_f64() / n.to_f64()))
+        i += 1u64
+    }
+    out
+}
+
+priv fn al_windowed_patch_at(
+    img: Luma,
+    x0: f64,
+    y0: f64,
+    pw: u64,
+    ph: u64
+) -> Vec<f64> {
+    let w = img.width.to_i64()
+    let h = img.height.to_i64()
+    let fx = std.f64.floor(x0)
+    let fy = std.f64.floor(y0)
+    let ax = x0 - fx
+    let ay = y0 - fy
+    let ix = fx.to_i64()
+    let iy = fy.to_i64()
+    let patch = Vec.with_capacity<f64>(pw * ph)
+    let y: u64 = 0u64
+    while y < ph {
+        let x: u64 = 0u64
+        while x < pw {
+            let px = ix + x.to_i64()
+            let py = iy + y.to_i64()
+            let v00 = al_luma_clamped(img, px, py)
+            let v10 = al_luma_clamped(img, px + 1i64, py)
+            let v01 = al_luma_clamped(img, px, py + 1i64)
+            let v11 = al_luma_clamped(img, px + 1i64, py + 1i64)
+            patch.push(v00 * (1.0 - ax) * (1.0 - ay)
+                + v10 * ax * (1.0 - ay)
+                + v01 * (1.0 - ax) * ay
+                + v11 * ax * ay)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < patch.len() {
+        sum += patch[i]
+        i += 1u64
+    }
+    let len = if patch.len() == 0u64 { 1u64 } else { patch.len() }
+    let mean = sum / len.to_f64()
+    let hx = al_hann(pw)
+    let hy = al_hann(ph)
+    let yy: u64 = 0u64
+    while yy < ph {
+        let xx: u64 = 0u64
+        while xx < pw {
+            let idx = yy * pw + xx
+            patch[idx] = (patch[idx] - mean) * hx[xx] * hy[yy]
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+    let _unused_w = w
+    let _unused_h = h
+    patch
+}
+
+priv fn al_windowed_patch(
+    img: Luma,
+    x0: i64,
+    y0: i64,
+    pw: u64,
+    ph: u64
+) -> Vec<f64> {
+    let patch = Vec.filled<f64>(pw * ph, std.f64.NAN)
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    let y: u64 = 0u64
+    while y < ph {
+        let x: u64 = 0u64
+        while x < pw {
+            if al_luma_at(img, x0 + x.to_i64(), y0 + y.to_i64()) is .Some(v) {
+                patch[y * pw + x] = v
+                sum += v
+                n += 1.0
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let mean: f64 = if n > 0.0 { sum / n } else { 0.0 }
+    let hx = al_hann(pw)
+    let hy = al_hann(ph)
+    let yy: u64 = 0u64
+    while yy < ph {
+        let xx: u64 = 0u64
+        while xx < pw {
+            let idx = yy * pw + xx
+            let v = patch[idx]
+            let centred: f64 = if std.f64.is_nan(v) { 0.0 } else { v - mean }
+            patch[idx] = centred * hx[xx] * hy[yy]
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+    patch
+}
+
+priv struct al_Spectrum {
+    re: Vec<f64>
+    im: Vec<f64>
+    energy: f64
+    w: u64
+    h: u64
+}
+
+priv fn al_spectrum_of(patch: [f64], w: u64, h: u64) -> al_Spectrum {
+    let re = patch.to_vec()
+    let im = Vec.filled<f64>(w * h, 0.0)
+    let (fre, fim) = al_fft2(re, im, w, h, false)
+    let energy: f64 = 0.0
+    let i: u64 = 0u64
+    while i < patch.len() {
+        energy += patch[i] * patch[i]
+        i += 1u64
+    }
+    al_Spectrum { re: fre, im: fim, energy: energy, w: w, h: h }
+}
+
+priv fn al_parabolic_sub(m: f64, c: f64, p: f64) -> f64 {
+    let d = m - 2.0 * c + p
+    if d < -1e-12 {
+        al_clamp_f64(0.5 * (m - p) / d, -0.5, 0.5)
+    } else {
+        0.0
+    }
+}
+
+/// Cross-correlation with the first patch's spectrum already taken.
+priv fn al_correlate_with(a: al_Spectrum, b: [f64]) -> ([f64; 2], f64) {
+    let w = a.w
+    let h = a.h
+    let bb: f64 = 0.0
+    let i: u64 = 0u64
+    while i < b.len() {
+        bb += b[i] * b[i]
+        i += 1u64
+    }
+    let norm = std.f64.sqrt(a.energy * bb)
+    let br0 = b.to_vec()
+    let bi0 = Vec.filled<f64>(w * h, 0.0)
+    let count = w * h
+    let (br, bi) = al_fft2(br0, bi0, w, h, false)
+    let cr = Vec.with_capacity<f64>(count)
+    let ci = Vec.with_capacity<f64>(count)
+    let k: u64 = 0u64
+    while k < count {
+        cr.push(br[k] * a.re[k] + bi[k] * a.im[k])
+        ci.push(bi[k] * a.re[k] - br[k] * a.im[k])
+        k += 1u64
+    }
+    let (c_r, c_i) = al_fft2(cr, ci, w, h, true)
+    let best: u64 = 0u64
+    let k2: u64 = 1u64
+    while k2 < count {
+        if c_r[k2] > c_r[best] {
+            best = k2
+        }
+        k2 += 1u64
+    }
+    let px = best % w
+    let py = best / w
+    let cval = c_r[py * w + px]
+    let xm = if px == 0u64 { w - 1u64 } else { px - 1u64 }
+    let xp = if px + 1u64 == w { 0u64 } else { px + 1u64 }
+    let ym = if py == 0u64 { h - 1u64 } else { py - 1u64 }
+    let yp = if py + 1u64 == h { 0u64 } else { py + 1u64 }
+    let fx = al_parabolic_sub(c_r[py * w + xm], cval, c_r[py * w + xp])
+    let fy = al_parabolic_sub(c_r[ym * w + px], cval, c_r[yp * w + px])
+    let sx: f64 = if px > w / 2u64 {
+        px.to_f64() - w.to_f64()
+    } else {
+        px.to_f64()
+    }
+    let sy: f64 = if py > h / 2u64 {
+        py.to_f64() - h.to_f64()
+    } else {
+        py.to_f64()
+    }
+    let response: f64 = if norm > 1e-12 { cval / norm } else { 0.0 }
+    ([sx + fx, sy + fy], response)
+}
+
+priv fn al_correlate(a: [f64], b: [f64], w: u64, h: u64) -> ([f64; 2], f64) {
+    let spec = al_spectrum_of(a, w, h)
+    al_correlate_with(spec, b)
+}
+
+priv fn al_next_pow2_at_least(n: u32) -> u64 {
+    let v: u64 = if n < 2u32 { 2u64 } else { n.to_u64() }
+    let p: u64 = 1u64
+    while p < v {
+        p = p << 1u64
+    }
+    p
+}
+
+/// The gross shift of the whole reference against the whole render.
+pub fn coarse_shift(render: Luma, reference: Luma) -> [f64; 2] {
+    let mx = al_max_u32(render.width, render.height)
+    let factor = al_div_ceil_u32(mx, 256u32)
+    if factor < 1u32 {
+        factor = 1u32
+    }
+    let a = render.box_down(factor)
+    let b = reference.box_down(factor)
+    let pw = al_next_pow2_at_least(a.width)
+    let ph = al_next_pow2_at_least(a.height)
+    let pa = al_windowed_patch(a, 0i64, 0i64, pw, ph)
+    let pb = al_windowed_patch(b, 0i64, 0i64, pw, ph)
+    let (shift, _r) = al_correlate(pa, pb, pw, ph)
+    [shift[0] * factor.to_f64(), shift[1] * factor.to_f64()]
+}
+
+priv fn al_fit_128(extent: u32) -> u64 {
+    let p = al_MATCH_CELL_MAX.to_u64()
+    if p <= extent.to_u64() {
+        p
+    } else {
+        al_next_pow2_at_least(extent) / 2u64
+    }
+}
+
+/// Block matching of a render against a reference of the same size on a `cols` x `rows` grid.
+pub fn block_match(
+    render: Luma,
+    reference: Luma,
+    cols: u32,
+    rows: u32
+) -> Vec<BlockMatch> requires render.width == reference.width && render.height == reference.height {
+    let c = al_max_u32(cols, 1u32)
+    let r = al_max_u32(rows, 1u32)
+    let cell = al_max_u32(
+        al_div_ceil_u32(render.width, c),
+        al_div_ceil_u32(render.height, r)
+    )
+    let mut_factor = al_div_ceil_u32(cell, al_MATCH_CELL_MAX)
+    if mut_factor < 1u32 {
+        mut_factor = 1u32
+    }
+    let factor = mut_factor
+    if factor == 1u32 {
+        return al_match_level(render, reference, c, r)
+    }
+    let k = factor.to_f64()
+    let coarse = al_match_level(
+        render.box_down(factor),
+        reference.box_down(factor),
+        c,
+        r
+    )
+    let pw = al_fit_128(render.width)
+    let ph = al_fit_128(render.height)
+    let out = Vec.with_capacity<BlockMatch>(coarse.len())
+    let mi: u64 = 0u64
+    while mi < coarse.len() {
+        let m = coarse[mi]
+        let col = m.cell[0]
+        let row = m.cell[1]
+        let w64 = render.width.to_u64()
+        let h64 = render.height.to_u64()
+        let c64 = c.to_u64()
+        let r64 = r.to_u64()
+        let cx_num = col.to_u64() * w64 / c64 + (col + 1u32).to_u64() * w64 / c64
+        let cy_num = row.to_u64() * h64 / r64 + (row + 1u32).to_u64() * h64 / r64
+        let cx = cx_num.to_f64() / 2.0
+        let cy = cy_num.to_f64() / 2.0
+        let (ax, ay) = al_patch_origin(render, cx, cy, pw, ph)
+        let a = al_spectrum_of(al_windowed_patch(render, ax, ay, pw, ph), pw, ph)
+        let shift: [f64; 2] = [m.shift[0] * k, m.shift[1] * k]
+        let response: f64 = m.response
+        let limits: [f64; 2] = [k, 1.0]
+        let li: u64 = 0u64
+        while li < 2u64 {
+            let limit = limits[li]
+            let b = al_windowed_patch_at(
+                reference,
+                ax.to_f64() + shift[0],
+                ay.to_f64() + shift[1],
+                pw,
+                ph
+            )
+            let (residual, rresp) = al_correlate_with(a, b)
+            if al_clamp_f64(residual[0], -limit, limit) == residual[0]
+                && al_clamp_f64(residual[1], -limit, limit) == residual[1] {
+                shift[0] += residual[0]
+                shift[1] += residual[1]
+                response = rresp
+            }
+            li += 1u64
+        }
+        out.push(BlockMatch {
+            cell: m.cell,
+            center: [ax.to_f64() + pw.to_f64() / 2.0, ay.to_f64() + ph.to_f64() / 2.0],
+            shift: shift,
+            response: response
+        })
+        mi += 1u64
+    }
+    out
+}
+
+/// Guided block matching: per cell, a windowed `patch` x `patch` patch.
+pub fn match_cells(
+    render: Luma,
+    reference: Luma,
+    cells: [CellPrior],
+    patch: u32
+) -> Vec<BlockMatch> requires render.width == reference.width && render.height == reference.height {
+    let pbase = al_next_pow2_at_least(patch)
+    let pw = if pbase <= render.width.to_u64() {
+        pbase
+    } else {
+        al_next_pow2_at_least(render.width) / 2u64
+    }
+    let ph = if pbase <= render.height.to_u64() {
+        pbase
+    } else {
+        al_next_pow2_at_least(render.height) / 2u64
+    }
+    let out = Vec.with_capacity<BlockMatch>(cells.len())
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let c = cells[i]
+        let (ax, ay) = al_patch_origin(render, c.center[0], c.center[1], pw, ph)
+        let (shift, response) = al_match_patch(render, reference, ax, ay, pw, ph, c.shift)
+        out.push(BlockMatch {
+            cell: c.cell,
+            center: [ax.to_f64() + pw.to_f64() / 2.0, ay.to_f64() + ph.to_f64() / 2.0],
+            shift: shift,
+            response: response
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn al_match_patch(
+    render: Luma,
+    reference: Luma,
+    ax: i64,
+    ay: i64,
+    pw: u64,
+    ph: u64,
+    expected: [f64; 2]
+) -> ([f64; 2], f64) {
+    let center: [f64; 2] = [
+        ax.to_f64() + pw.to_f64() / 2.0,
+        ay.to_f64() + ph.to_f64() / 2.0
+    ]
+    let (bx, by) = al_patch_origin(
+        reference,
+        center[0] + std.f64.round(expected[0]),
+        center[1] + std.f64.round(expected[1]),
+        pw,
+        ph
+    )
+    let a = al_spectrum_of(al_windowed_patch(render, ax, ay, pw, ph), pw, ph)
+    let b = al_windowed_patch(reference, bx, by, pw, ph)
+    let (first, mut_response) = al_correlate_with(a, b)
+    let shift: [f64; 2] = [
+        (bx - ax).to_f64() + first[0],
+        (by - ay).to_f64() + first[1]
+    ]
+    if al_climb_shift(render, reference, ax, ay, pw, ph, shift) is .Some(climbed) {
+        shift = climbed
+    }
+    let iter: u64 = 0u64
+    while iter < 2u64 {
+        let b2 = al_windowed_patch_at(
+            reference,
+            ax.to_f64() + shift[0],
+            ay.to_f64() + shift[1],
+            pw,
+            ph
+        )
+        let (residual, rresp) = al_correlate_with(a, b2)
+        if al_clamp_f64(residual[0], -1.0, 1.0) == residual[0]
+            && al_clamp_f64(residual[1], -1.0, 1.0) == residual[1] {
+            shift[0] += residual[0]
+            shift[1] += residual[1]
+            mut_response = rresp
+        }
+        iter += 1u64
+    }
+    (shift, mut_response)
+}
+
+priv fn al_template(
+    render: Luma,
+    ax: i64,
+    ay: i64,
+    pw: u64,
+    ph: u64
+) -> (Vec<f64>, f64) {
+    let w = render.width.to_i64()
+    let h = render.height.to_i64()
+    let t = Vec.with_capacity<f64>(pw * ph)
+    let y: u64 = 0u64
+    while y < ph {
+        let x: u64 = 0u64
+        while x < pw {
+            let xx = al_clamp_i64(ax + x.to_i64(), 0i64, w - 1i64)
+            let yy = al_clamp_i64(ay + y.to_i64(), 0i64, h - 1i64)
+            t.push(render.data[yy.to_u64() * w.to_u64() + xx.to_u64()])
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < t.len() {
+        sum += t[i]
+        i += 1u64
+    }
+    let mean = sum / t.len().to_f64()
+    let sq: f64 = 0.0
+    let j: u64 = 0u64
+    while j < t.len() {
+        t[j] -= mean
+        sq += t[j] * t[j]
+        j += 1u64
+    }
+    (t, std.f64.sqrt(sq))
+}
+
+priv fn al_climb_score(
+    t: [f64],
+    norm: f64,
+    window: [f64],
+    ww: u64,
+    pw: u64,
+    ph: u64,
+    reach: i64,
+    dx: i64,
+    dy: i64
+) -> f64 {
+    let ox = (dx + reach).to_u64()
+    let oy = (dy + reach).to_u64()
+    let sum: f64 = 0.0
+    let y: u64 = 0u64
+    while y < ph {
+        let x: u64 = 0u64
+        while x < pw {
+            sum += window[(y + oy) * ww + x + ox]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let mean = sum / (pw * ph).to_f64()
+    let dot: f64 = 0.0
+    let bb: f64 = 0.0
+    let yy: u64 = 0u64
+    while yy < ph {
+        let xx: u64 = 0u64
+        while xx < pw {
+            let c = window[(yy + oy) * ww + xx + ox] - mean
+            dot += t[yy * pw + xx] * c
+            bb += c * c
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+    let den = norm * std.f64.sqrt(bb)
+    if den > 1e-12 { dot / den } else { 0.0 }
+}
+
+priv fn al_climb_shift(
+    render: Luma,
+    reference: Luma,
+    ax: i64,
+    ay: i64,
+    pw: u64,
+    ph: u64,
+    shift: [f64; 2]
+) -> Option<[f64; 2]> {
+    let (t, norm) = al_template(render, ax, ay, pw, ph)
+    if norm < 1e-9 {
+        return .None
+    }
+    let minp = if pw < ph { pw } else { ph }
+    let reach = std.f64.floor(minp.to_f64() * MATCH_REACH).to_i64()
+    let w = reference.width.to_i64()
+    let h = reference.height.to_i64()
+    let x0 = ax.to_f64() + shift[0]
+    let y0 = ay.to_f64() + shift[1]
+    let fx = std.f64.floor(x0)
+    let fy = std.f64.floor(y0)
+    let u = x0 - fx
+    let s = y0 - fy
+    let ix = fx.to_i64() - reach
+    let iy = fy.to_i64() - reach
+    let ww = pw + 2u64 * reach.to_u64()
+    let wh = ph + 2u64 * reach.to_u64()
+    let window = Vec.with_capacity<f64>(ww * wh)
+    let y: u64 = 0u64
+    while y < wh {
+        let x: u64 = 0u64
+        while x < ww {
+            let px = ix + x.to_i64()
+            let py = iy + y.to_i64()
+            let v00 = al_luma_clamped(reference, px, py)
+            let v10 = al_luma_clamped(reference, px + 1i64, py)
+            let v01 = al_luma_clamped(reference, px, py + 1i64)
+            let v11 = al_luma_clamped(reference, px + 1i64, py + 1i64)
+            window.push(v00 * (1.0 - u) * (1.0 - s)
+                + v10 * u * (1.0 - s)
+                + v01 * (1.0 - u) * s
+                + v11 * u * s)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let _unused = w + h
+    let atx: i64 = 0i64
+    let aty: i64 = 0i64
+    let best = al_climb_score(t, norm, window, ww, pw, ph, reach, 0i64, 0i64)
+    let dirs: [[i64; 2]; 8] = [
+        [-1i64, 0i64],
+        [1i64, 0i64],
+        [0i64, -1i64],
+        [0i64, 1i64],
+        [-1i64, -1i64],
+        [1i64, -1i64],
+        [-1i64, 1i64],
+        [1i64, 1i64]
+    ]
+    loop {
+        let has_step: bool = false
+        let step_v: f64 = 0.0
+        let step_x: i64 = 0i64
+        let step_y: i64 = 0i64
+        let di: u64 = 0u64
+        while di < 8u64 {
+            let dx = dirs[di][0]
+            let dy = dirs[di][1]
+            let nx = atx + dx
+            let ny = aty + dy
+            let try_it = true
+            if nx < -reach || nx > reach || ny < -reach || ny > reach {
+                try_it = false
+            }
+            if try_it {
+                let v = al_climb_score(t, norm, window, ww, pw, ph, reach, nx, ny)
+                if v > best && (!has_step || v > step_v) {
+                    has_step = true
+                    step_v = v
+                    step_x = nx
+                    step_y = ny
+                }
+            }
+            di += 1u64
+        }
+        if has_step {
+            best = step_v
+            atx = step_x
+            aty = step_y
+        } else {
+            break
+        }
+    }
+    .Some([shift[0] + atx.to_f64(), shift[1] + aty.to_f64()])
+}
+
+priv fn al_match_level(
+    render: Luma,
+    reference: Luma,
+    cols: u32,
+    rows: u32
+) -> Vec<BlockMatch> {
+    let coarse = coarse_shift(render, reference)
+    let offset: [f64; 2] = [
+        std.f64.round(coarse[0]),
+        std.f64.round(coarse[1])
+    ]
+    let c = al_max_u32(cols, 1u32)
+    let r = al_max_u32(rows, 1u32)
+    let cell_w = al_div_ceil_u32(render.width, c)
+    let cell_h = al_div_ceil_u32(render.height, r)
+    let p0w = al_next_pow2_at_least(cell_w)
+    let pw = if p0w <= render.width.to_u64() || p0w <= 2u64 { p0w } else { p0w / 2u64 }
+    let p0h = al_next_pow2_at_least(cell_h)
+    let ph = if p0h <= render.height.to_u64() || p0h <= 2u64 { p0h } else { p0h / 2u64 }
+    let out = Vec.with_capacity<BlockMatch>(c.to_u64() * r.to_u64())
+    let row: u32 = 0u32
+    while row < r {
+        let col: u32 = 0u32
+        while col < c {
+            let w64 = render.width.to_u64()
+            let h64 = render.height.to_u64()
+            let c64 = c.to_u64()
+            let r64 = r.to_u64()
+            let x0 = (col.to_u64() * w64 / c64).to_f64()
+            let x1 = ((col + 1u32).to_u64() * w64 / c64).to_f64()
+            let y0 = (row.to_u64() * h64 / r64).to_f64()
+            let y1 = ((row + 1u32).to_u64() * h64 / r64).to_f64()
+            let (ax, ay) = al_patch_origin(render, (x0 + x1) / 2.0, (y0 + y1) / 2.0, pw, ph)
+            let center: [f64; 2] = [
+                ax.to_f64() + pw.to_f64() / 2.0,
+                ay.to_f64() + ph.to_f64() / 2.0
+            ]
+            let (shift, response) = al_match_patch(render, reference, ax, ay, pw, ph, offset)
+            out.push(BlockMatch {
+                cell: [col, row],
+                center: center,
+                shift: shift,
+                response: response
+            })
+            col += 1u32
+        }
+        row += 1u32
+    }
+    out
+}
+
+/// The similarity transform best fitting the block matches.
+pub fn fit_similarity(matches: [BlockMatch], width: u32, height: u32) -> Similarity {
+    let cx = width.to_f64() / 2.0
+    let cy = height.to_f64() / 2.0
+    let weights = Vec.with_capacity<f64>(matches.len())
+    let wi: u64 = 0u64
+    while wi < matches.len() {
+        weights.push(al_max_f64(matches[wi].response, 0.0))
+        wi += 1u64
+    }
+    let params: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+    let iter: u64 = 0u64
+    while iter < 10u64 {
+        let ata: [[f64; 4]; 4] = [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0]
+        ]
+        let atb: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        let mi: u64 = 0u64
+        while mi < matches.len() {
+            let m = matches[mi]
+            let w = weights[mi]
+            let px = m.center[0] - cx
+            let py = m.center[1] - cy
+            let qx = px + m.shift[0]
+            let qy = py + m.shift[1]
+            let rows: [[f64; 4]; 2] = [
+                [px, -py, 1.0, 0.0],
+                [py, px, 0.0, 1.0]
+            ]
+            let qs: [f64; 2] = [qx, qy]
+            let ri: u64 = 0u64
+            while ri < 2u64 {
+                let i: u64 = 0u64
+                while i < 4u64 {
+                    atb[i] += w * rows[ri][i] * qs[ri]
+                    let j: u64 = 0u64
+                    while j < 4u64 {
+                        ata[i][j] += w * rows[ri][i] * rows[ri][j]
+                        j += 1u64
+                    }
+                    i += 1u64
+                }
+                ri += 1u64
+            }
+            mi += 1u64
+        }
+        if al_solve4(ata, atb) is .Some(solved) {
+            params[0] = solved[0]
+            params[1] = solved[1]
+            params[2] = solved[2]
+            params[3] = solved[3]
+        }
+        let residuals = Vec.with_capacity<f64>(matches.len())
+        let a = params[0]
+        let b = params[1]
+        let tx = params[2]
+        let ty = params[3]
+        let rj: u64 = 0u64
+        while rj < matches.len() {
+            let m = matches[rj]
+            let px = m.center[0] - cx
+            let py = m.center[1] - cy
+            let ex = a * px - b * py + tx - (px + m.shift[0])
+            let ey = b * px + a * py + ty - (py + m.shift[1])
+            residuals.push(std.f64.sqrt(ex * ex + ey * ey))
+            rj += 1u64
+        }
+        let sorted = residuals.clone()
+        sorted.sort_by { x, y => al_f64_cmp(x, y) }
+        let med: f64 = if sorted.len() == 0u64 {
+            0.0
+        } else {
+            sorted[sorted.len() / 2u64]
+        }
+        let scale = al_max_f64(med, 1e-3)
+        let ui: u64 = 0u64
+        while ui < matches.len() {
+            let r = residuals[ui]
+            let q = r / scale
+            weights[ui] = al_max_f64(matches[ui].response, 0.0) / (1.0 + q * q)
+            ui += 1u64
+        }
+        iter += 1u64
+    }
+    let a = params[0]
+    let b = params[1]
+    Similarity {
+        shift: [params[2], params[3]],
+        scale: std.f64.sqrt(a * a + b * b),
+        rotation_deg: std.f64.atan2(b, a) * (180.0 / std.f64.PI)
+    }
+}
+
+pub fn Similarity.apply(t: Similarity, p: [f64; 2], width: u32, height: u32) -> [f64; 2] {
+    let cx = width.to_f64() / 2.0
+    let cy = height.to_f64() / 2.0
+    let rad = t.rotation_deg * (std.f64.PI / 180.0)
+    let sc = std.f64.sin_cos(rad)
+    let s = sc.0
+    let c = sc.1
+    let dx = p[0] - cx
+    let dy = p[1] - cy
+    [
+        t.scale * (c * dx - s * dy) + cx + t.shift[0],
+        t.scale * (s * dx + c * dy) + cy + t.shift[1]
+    ]
+}
+
+priv fn al_warp(reference: Luma, t: Similarity) -> Luma {
+    let w = reference.width
+    let h = reference.height
+    let data = Vec.with_capacity<f64>(w.to_u64() * h.to_u64())
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let q = t.apply([x.to_f64() + 0.5, y.to_f64() + 0.5], w, h)
+            let fx = q[0] - 0.5
+            let fy = q[1] - 0.5
+            let x0 = std.f64.floor(fx)
+            let y0 = std.f64.floor(fy)
+            let ax = fx - x0
+            let ay = fy - y0
+            let x0i = x0.to_i64()
+            let y0i = y0.to_i64()
+            let v00 = al_luma_clamped(reference, x0i, y0i)
+            let v10 = al_luma_clamped(reference, x0i + 1i64, y0i)
+            let v01 = al_luma_clamped(reference, x0i, y0i + 1i64)
+            let v11 = al_luma_clamped(reference, x0i + 1i64, y0i + 1i64)
+            data.push(v00 * (1.0 - ax) * (1.0 - ay)
+                + v10 * ax * (1.0 - ay)
+                + v01 * (1.0 - ax) * ay
+                + v11 * ax * ay)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    Luma { width: w, height: h, data: data }
+}
+
+/// The similarity between a render and a reference of the same size.
+pub fn estimate_similarity(
+    render: Luma,
+    reference: Luma,
+    cols: u32,
+    rows: u32
+) -> Similarity {
+    let matches = block_match(render, reference, cols, rows)
+    al_refine_similarity(matches, render, reference, cols, rows)
+}
+
+priv fn al_refine_similarity(
+    matches: [BlockMatch],
+    render: Luma,
+    reference: Luma,
+    cols: u32,
+    rows: u32
+) -> Similarity {
+    let w = render.width
+    let h = render.height
+    let estimate = fit_similarity(matches, w, h)
+    let iter: u64 = 0u64
+    while iter < 2u64 {
+        let warped = al_warp(reference, estimate)
+        let raw = block_match(render, warped, cols, rows)
+        let next_matches = Vec.with_capacity<BlockMatch>(raw.len())
+        let i: u64 = 0u64
+        while i < raw.len() {
+            let m = raw[i]
+            let q = estimate.apply(
+                [m.center[0] + m.shift[0], m.center[1] + m.shift[1]],
+                w,
+                h
+            )
+            next_matches.push(BlockMatch {
+                cell: m.cell,
+                center: m.center,
+                shift: [q[0] - m.center[0], q[1] - m.center[1]],
+                response: m.response
+            })
+            i += 1u64
+        }
+        estimate = fit_similarity(next_matches, w, h)
+        iter += 1u64
+    }
+    estimate
+}
+
+/// Gaussian elimination with partial pivoting of a 4x4 system.
+priv fn al_solve4(m: [[f64; 4]; 4], v: [f64; 4]) -> Option<[f64; 4]> {
+    let a: [[f64; 4]; 4] = [
+        [m[0][0], m[0][1], m[0][2], m[0][3]],
+        [m[1][0], m[1][1], m[1][2], m[1][3]],
+        [m[2][0], m[2][1], m[2][2], m[2][3]],
+        [m[3][0], m[3][1], m[3][2], m[3][3]]
+    ]
+    let b: [f64; 4] = [v[0], v[1], v[2], v[3]]
+    let col: u64 = 0u64
+    while col < 4u64 {
+        let pivot = col
+        let best_abs = std.f64.abs(a[col][col])
+        let row: u64 = col + 1u64
+        while row < 4u64 {
+            let cand = std.f64.abs(a[row][col])
+            if al_f64_cmp(cand, best_abs) != std.Ordering.Less {
+                pivot = row
+                best_abs = cand
+            }
+            row += 1u64
+        }
+        if std.f64.abs(a[pivot][col]) < 1e-12 {
+            return .None
+        }
+        if pivot != col {
+            let j: u64 = 0u64
+            while j < 4u64 {
+                let tmp = a[col][j]
+                a[col][j] = a[pivot][j]
+                a[pivot][j] = tmp
+                j += 1u64
+            }
+            let tv = b[col]
+            b[col] = b[pivot]
+            b[pivot] = tv
+        }
+        let pivot_vals: [f64; 4] = [a[col][0], a[col][1], a[col][2], a[col][3]]
+        let rr: u64 = col + 1u64
+        while rr < 4u64 {
+            let f = a[rr][col] / a[col][col]
+            let j: u64 = col
+            while j < 4u64 {
+                a[rr][j] -= f * pivot_vals[j]
+                j += 1u64
+            }
+            b[rr] -= f * b[col]
+            rr += 1u64
+        }
+        col += 1u64
+    }
+    let x: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let ri: i64 = 3i64
+    while ri >= 0i64 {
+        let row = ri.to_u64()
+        let s: f64 = 0.0
+        let k: u64 = row + 1u64
+        while k < 4u64 {
+            s += a[row][k] * x[k]
+            k += 1u64
+        }
+        x[row] = (b[row] - s) / a[row][row]
+        ri -= 1i64
+    }
+    .Some([x[0], x[1], x[2], x[3]])
+}
+
+// --------------------------------------------------------------------------- //
+// Edges and edge distance
+// --------------------------------------------------------------------------- //
+
+priv fn al_mag_at(mag: [f64], w: i64, h: i64, x: i64, y: i64) -> f64 {
+    if x < 0i64 || y < 0i64 || x >= w || y >= h {
+        0.0
+    } else {
+        mag[(y * w + x).to_u64()]
+    }
+}
+
+/// Edge pixels: Sobel gradient magnitude thinned to one-pixel ridges.
+pub fn edges(img: Luma) -> Vec<bool> {
+    let w = img.width.to_i64()
+    let h = img.height.to_i64()
+    let count = (w * h).to_u64()
+    let gx = Vec.filled<f64>(count, 0.0)
+    let gy = Vec.filled<f64>(count, 0.0)
+    let mag = Vec.filled<f64>(count, 0.0)
+    let y: i64 = 0i64
+    while y < h {
+        let x: i64 = 0i64
+        while x < w {
+            let sx = al_luma_clamped(img, x + 1i64, y - 1i64)
+                + 2.0 * al_luma_clamped(img, x + 1i64, y)
+                + al_luma_clamped(img, x + 1i64, y + 1i64)
+                - al_luma_clamped(img, x - 1i64, y - 1i64)
+                - 2.0 * al_luma_clamped(img, x - 1i64, y)
+                - al_luma_clamped(img, x - 1i64, y + 1i64)
+            let sy = al_luma_clamped(img, x - 1i64, y + 1i64)
+                + 2.0 * al_luma_clamped(img, x, y + 1i64)
+                + al_luma_clamped(img, x + 1i64, y + 1i64)
+                - al_luma_clamped(img, x - 1i64, y - 1i64)
+                - 2.0 * al_luma_clamped(img, x, y - 1i64)
+                - al_luma_clamped(img, x + 1i64, y - 1i64)
+            let i = (y * w + x).to_u64()
+            gx[i] = sx
+            gy[i] = sy
+            mag[i] = std.f64.sqrt(sx * sx + sy * sy)
+            x += 1i64
+        }
+        y += 1i64
+    }
+    let ridge = Vec.filled<f64>(count, 0.0)
+    let y2: i64 = 0i64
+    while y2 < h {
+        let x2: i64 = 0i64
+        while x2 < w {
+            let i = (y2 * w + x2).to_u64()
+            if mag[i] > 0.0 {
+                let ax = std.f64.abs(gx[i])
+                let ay = std.f64.abs(gy[i])
+                let tan = std.f64.sqrt(2.0) - 1.0
+                let dx: i64 = 0i64
+                let dy: i64 = 0i64
+                if ay <= ax * tan {
+                    dx = 1i64
+                    dy = 0i64
+                } else if ax <= ay * tan {
+                    dx = 0i64
+                    dy = 1i64
+                } else if (gx[i] > 0.0) == (gy[i] > 0.0) {
+                    dx = 1i64
+                    dy = 1i64
+                } else {
+                    dx = -1i64
+                    dy = 1i64
+                }
+                if mag[i] >= al_mag_at(mag, w, h, x2 + dx, y2 + dy)
+                    && mag[i] > al_mag_at(mag, w, h, x2 - dx, y2 - dy) {
+                    ridge[i] = mag[i]
+                }
+            }
+            x2 += 1i64
+        }
+        y2 += 1i64
+    }
+    let max: f64 = 0.0
+    let mi: u64 = 0u64
+    while mi < count {
+        if ridge[mi] > max { max = ridge[mi] }
+        mi += 1u64
+    }
+    if max <= 0.0 {
+        return Vec.filled<bool>(count, false)
+    }
+    let hist: [u64; 256] = [0u64; 256]
+    let hi: u64 = 0u64
+    while hi < count {
+        let r = ridge[hi]
+        if r > 0.0 {
+            let bf = r / max * 255.0
+            let bin = bf.to_u64()
+            if bin > 255u64 { bin = 255u64 }
+            hist[bin] += 1u64
+        }
+        hi += 1u64
+    }
+    let total: u64 = 0u64
+    let sum_all: f64 = 0.0
+    let ti: u64 = 0u64
+    while ti < 256u64 {
+        total += hist[ti]
+        sum_all += ti.to_f64() * hist[ti].to_f64()
+        ti += 1u64
+    }
+    let w0: u64 = 0u64
+    let sum0: f64 = 0.0
+    let best: f64 = -1.0
+    let threshold: u64 = 0u64
+    let t: u64 = 0u64
+    while t < 256u64 {
+        let cnt = hist[t]
+        w0 += cnt
+        if w0 != 0u64 && w0 != total {
+            sum0 += t.to_f64() * cnt.to_f64()
+            let w1 = total - w0
+            let m0 = sum0 / w0.to_f64()
+            let m1 = (sum_all - sum0) / w1.to_f64()
+            let between = w0.to_f64() * w1.to_f64() * (m0 - m1) * (m0 - m1)
+            if between > best {
+                best = between
+                threshold = t
+            }
+        }
+        t += 1u64
+    }
+    let out = Vec.with_capacity<bool>(count)
+    let oi: u64 = 0u64
+    while oi < count {
+        let r = ridge[oi]
+        let is_edge = false
+        if r > 0.0 {
+            let bf = r / max * 255.0
+            let bin = bf.to_u64()
+            if bin > 255u64 { bin = 255u64 }
+            if bin > threshold { is_edge = true }
+        }
+        out.push(is_edge)
+        oi += 1u64
+    }
+    out
+}
+
+priv fn al_meet(f: [f64], q: u64, p: u64) -> f64 {
+    let qf = q.to_f64()
+    let pf = p.to_f64()
+    ((f[q] + (q * q).to_f64()) - (f[p] + (p * p).to_f64())) / (2.0 * (qf - pf))
+}
+
+/// 1D squared distance transform of the sampled function f.
+priv fn al_edt_1d(f: [f64]) -> Vec<f64> {
+    let n = f.len()
+    let out = Vec.filled<f64>(n, std.f64.INFINITY)
+    let first_opt: Option<u64> = .None
+    let si: u64 = 0u64
+    while si < n {
+        if std.f64.is_finite(f[si]) {
+            first_opt = .Some(si)
+            break
+        }
+        si += 1u64
+    }
+    let .Some(first) = first_opt else {
+        return out
+    }
+    let v = Vec.filled<u64>(n, 0u64)
+    let z = Vec.filled<f64>(n + 1u64, 0.0)
+    let k: u64 = 0u64
+    v[0] = first
+    z[0] = std.f64.NEG_INFINITY
+    z[1] = std.f64.INFINITY
+    let q: u64 = first + 1u64
+    while q < n {
+        if std.f64.is_finite(f[q]) {
+            let s = al_meet(f, q, v[k])
+            while s <= z[k] {
+                k -= 1u64
+                s = al_meet(f, q, v[k])
+            }
+            k += 1u64
+            v[k] = q
+            z[k] = s
+            z[k + 1u64] = std.f64.INFINITY
+        }
+        q += 1u64
+    }
+    let kk: u64 = 0u64
+    let qi: u64 = 0u64
+    while qi < n {
+        while z[kk + 1u64] < qi.to_f64() {
+            kk += 1u64
+        }
+        let p = v[kk]
+        let diff = qi.to_f64() - p.to_f64()
+        out[qi] = diff * diff + f[p]
+        qi += 1u64
+    }
+    out
+}
+
+/// Exact Euclidean distance in pixels from every pixel to the nearest `true` one.
+pub fn distance_to(mask: [bool], width: u32, height: u32) -> Vec<f64> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let count = w * h
+    let d = Vec.with_capacity<f64>(count)
+    let mi: u64 = 0u64
+    while mi < mask.len() {
+        if mask[mi] {
+            d.push(0.0)
+        } else {
+            d.push(std.f64.INFINITY)
+        }
+        mi += 1u64
+    }
+    let x: u64 = 0u64
+    while x < w {
+        let line = Vec.with_capacity<f64>(h)
+        let y: u64 = 0u64
+        while y < h {
+            line.push(d[y * w + x])
+            y += 1u64
+        }
+        let res = al_edt_1d(line)
+        let y2: u64 = 0u64
+        while y2 < h {
+            d[y2 * w + x] = res[y2]
+            y2 += 1u64
+        }
+        x += 1u64
+    }
+    let y3: u64 = 0u64
+    while y3 < h {
+        let line = Vec.with_capacity<f64>(w)
+        let x2: u64 = 0u64
+        while x2 < w {
+            line.push(d[y3 * w + x2])
+            x2 += 1u64
+        }
+        let res = al_edt_1d(line)
+        let x3: u64 = 0u64
+        while x3 < w {
+            d[y3 * w + x3] = res[x3]
+            x3 += 1u64
+        }
+        y3 += 1u64
+    }
+    let out = Vec.with_capacity<f64>(d.len())
+    let oi: u64 = 0u64
+    while oi < d.len() {
+        out.push(std.f64.sqrt(d[oi]))
+        oi += 1u64
+    }
+    out
+}
+
+priv fn al_edge_stats(
+    a: [bool],
+    b_distance: [f64],
+    width: u32,
+    rect: [u32; 4]
+) -> Option<(f64, f64)> {
+    let sum: f64 = 0.0
+    let hits: u64 = 0u64
+    let n: u64 = 0u64
+    let y: u32 = rect[1]
+    while y < rect[3] {
+        let x: u32 = rect[0]
+        while x < rect[2] {
+            let i = y.to_u64() * width.to_u64() + x.to_u64()
+            if a[i] && std.f64.is_finite(b_distance[i]) {
+                sum += b_distance[i]
+                if b_distance[i] <= 1.0 {
+                    hits += 1u64
+                }
+                n += 1u64
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    if n > 0u64 {
+        .Some((sum / n.to_f64(), hits.to_f64() / n.to_f64()))
+    } else {
+        .None
+    }
+}
+
+priv struct al_EdgeMaps {
+    render: Vec<bool>
+    reference: Vec<bool>
+    render_distance: Vec<f64>
+    reference_distance: Vec<f64>
+}
+
+priv fn al_edge_metrics(
+    maps: al_EdgeMaps,
+    width: u32,
+    rect: [u32; 4]
+) -> (Option<f64>, Option<f64>) {
+    let a = al_edge_stats(maps.render, maps.reference_distance, width, rect)
+    let b = al_edge_stats(maps.reference, maps.render_distance, width, rect)
+    match (a, b) {
+        (.Some(x), .Some(y)) => (
+            .Some((x.0 + y.0) / 2.0),
+            .Some((x.1 + y.1) / 2.0)
+        )
+        (one, other) => {
+            let d: Option<f64> = match one {
+                .Some(t) => .Some(t.0)
+                .None => match other {
+                    .Some(t2) => .Some(t2.0)
+                    .None => .None
+                }
+            }
+            (d, .None)
+        }
+    }
+}
+
+priv fn al_cell_rect(cell: [u32; 2], w: u32, h: u32, grid: u32) -> [u32; 4] {
+    let col = cell[0]
+    let row = cell[1]
+    [
+        col * w / grid,
+        row * h / grid,
+        (col + 1u32) * w / grid,
+        (row + 1u32) * h / grid
+    ]
+}
+
+priv fn al_mean_rect(l: Luma, rect: [u32; 4]) -> f64 {
+    let s: f64 = 0.0
+    let n: f64 = 0.0
+    let y: u32 = rect[1]
+    while y < rect[3] {
+        let x: u32 = rect[0]
+        while x < rect[2] {
+            s += l.data[y.to_u64() * l.width.to_u64() + x.to_u64()]
+            n += 1.0
+            x += 1u32
+        }
+        y += 1u32
+    }
+    if n > 0.0 { s / n } else { 0.0 }
+}
+
+priv fn al_luma_varies(l: Luma) -> bool {
+    let i: u64 = 1u64
+    while i < l.data.len() {
+        if std.f64.abs(l.data[i - 1u64] - l.data[i]) > 1e-9 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Compares a render with a reference of the same size on a `grid` x `grid` grid.
+pub fn compare(
+    render: ba_imaging.RgbImage,
+    reference: ba_imaging.RgbImage,
+    grid: u32
+) -> Comparison requires render.width == reference.width && render.height == reference.height {
+    let w = render.width
+    let h = render.height
+    let g = if grid < 1u32 { 1u32 } else { grid }
+    let lr = Luma.from_rgb8(render)
+    let lf = Luma.from_rgb8(reference)
+    let matches = if w == 0u32 || h == 0u32 {
+        Vec.new<BlockMatch>()
+    } else {
+        block_match(lr, lf, g, g)
+    }
+    let transform = if w == 0u32 || h == 0u32 {
+        fit_similarity(matches, w, h)
+    } else {
+        al_refine_similarity(matches, lr, lf, g, g)
+    }
+    let er = edges(lr)
+    let ef = edges(lf)
+    let render_distance = distance_to(er, w, h)
+    let reference_distance = distance_to(ef, w, h)
+    let maps = al_EdgeMaps {
+        render: er,
+        reference: ef,
+        render_distance: render_distance,
+        reference_distance: reference_distance
+    }
+    let whole: [u32; 4] = [0u32, 0u32, w, h]
+    let regions = Vec.with_capacity<RegionComparison>(matches.len())
+    let mi: u64 = 0u64
+    while mi < matches.len() {
+        let m = matches[mi]
+        let rect = al_cell_rect(m.cell, w, h, g)
+        let ed = al_edge_metrics(maps, w, rect)
+        regions.push(RegionComparison {
+            cell: m.cell,
+            shift: m.shift,
+            luma_diff: al_mean_rect(lr, rect) - al_mean_rect(lf, rect),
+            edge_distance: ed.0
+        })
+        mi += 1u64
+    }
+    let em = al_edge_metrics(maps, w, whole)
+    let edge_distance = em.0
+    let overlap = em.1
+    let overlap_use: Option<f64> = if al_luma_varies(lr) && al_luma_varies(lf) {
+        overlap
+    } else {
+        .None
+    }
+    let measured = alg_measure(render, reference, g, matches, transform, overlap_use)
+    let guide = measured.0
+    let rgb_mean = measured.1
+    Comparison {
+        transform: transform,
+        edge_distance: edge_distance,
+        luma_mean: [al_mean_rect(lr, whole), al_mean_rect(lf, whole)],
+        rgb_mean: rgb_mean,
+        regions: regions,
+        guide: guide
+    }
+}
+
+/// The difference panel.
+pub fn difference_panel(
+    render: ba_imaging.RgbImage,
+    reference: ba_imaging.RgbImage
+) -> ba_imaging.RgbImage {
+    let w = render.width
+    let h = render.height
+    let lr = Luma.from_rgb8(render)
+    let lf = Luma.from_rgb8(reference)
+    let er = edges(lr)
+    let ef = edges(lf)
+    let data = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let i = y.to_u64() * w.to_u64() + x.to_u64()
+            if er[i] {
+                data.push(64u8)
+                data.push(255u8)
+                data.push(64u8)
+            } else if ef[i] {
+                data.push(255u8)
+                data.push(255u8)
+                data.push(255u8)
+            } else {
+                let d = lr.data[i] - lf.data[i]
+                let vf = al_clamp_f64(std.f64.round(std.f64.sqrt(std.f64.abs(d)) * 255.0), 0.0, 255.0)
+                let v = vf.to_u8()
+                if d >= 0.0 {
+                    data.push(v)
+                    data.push(0u8)
+                    data.push(0u8)
+                } else {
+                    data.push(0u8)
+                    data.push(0u8)
+                    data.push(v)
+                }
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbImage { width: w, height: h, data: data }
+}
+
+priv fn al_small_rgb(
+    img: ba_imaging.RgbImage,
+    pw: u32,
+    ph: u32
+) -> ba_imaging.RgbImage fails { ba_imaging.Error } {
+    if pw == img.width && ph == img.height {
+        return ba_imaging.RgbImage { width: img.width, height: img.height, data: img.data.clone() }
+    }
+    ba_imaging.resize_rgb8(img, pw, ph, ba_imaging.ResizeFilter.Triangle)?
+}
+
+/// The composite a model looks at: render | reference | difference, labelled.
+pub fn comparison_composite(
+    render: ba_imaging.RgbImage,
+    reference: ba_imaging.RgbImage
+) -> ba_imaging.RgbImage fails { ba_imaging.Error } {
+    let w = render.width
+    let h = render.height
+    let border = 2u32
+    let edge = ba_imaging.MODEL_IMAGE_MAX_EDGE.to_f64()
+    let row_scale = al_max_f64(
+        std.f64.min(edge / (3u64 * w.to_u64() + 4u64 * border.to_u64()).to_f64(),
+            edge / (h.to_u64() + 2u64 * border.to_u64()).to_f64()),
+        0.0
+    )
+    let col_scale = al_max_f64(
+        std.f64.min(edge / (w.to_u64() + 2u64 * border.to_u64()).to_f64(),
+            edge / (3u64 * h.to_u64() + 4u64 * border.to_u64()).to_f64()),
+        0.0
+    )
+    let rs = std.f64.min(row_scale, 1.0)
+    let cs = std.f64.min(col_scale, 1.0)
+    let cols: u64 = if rs >= cs { 3u64 } else { 1u64 }
+    let scale = if rs >= cs { rs } else { cs }
+    let pwf = std.f64.floor(w.to_f64() * scale)
+    let phf = std.f64.floor(h.to_f64() * scale)
+    let pw = al_max_u32(pwf.to_u32(), 1u32)
+    let ph = al_max_u32(phf.to_u32(), 1u32)
+    let r = al_small_rgb(render, pw, ph)?
+    let f = al_small_rgb(reference, pw, ph)?
+    let diff = difference_panel(r, f)
+    let tiles = Vec.with_capacity<ba_imaging.RgbTile>(3u64)
+    tiles.push(ba_imaging.RgbTile {
+        width: r.width,
+        height: r.height,
+        rgb: r.data.clone(),
+        frame: 0i64,
+        label: .Some("render"),
+        alpha: .None
+    })
+    tiles.push(ba_imaging.RgbTile {
+        width: f.width,
+        height: f.height,
+        rgb: f.data.clone(),
+        frame: 0i64,
+        label: .Some("reference"),
+        alpha: .None
+    })
+    tiles.push(ba_imaging.RgbTile {
+        width: diff.width,
+        height: diff.height,
+        rgb: diff.data,
+        frame: 0i64,
+        label: .Some("difference"),
+        alpha: .None
+    })
+    let base = ba_imaging.ContactSheetOptions.default()
+    let options = ba_imaging.ContactSheetOptions {
+        cols: cols,
+        border: border,
+        cell: .Some((pw, ph)),
+        label_position: ba_imaging.LabelPosition.Over,
+        ..base
+    }
+    ba_imaging.compose_contact_sheet_image(move tiles, options)?
+}
+
+priv fn al_over_channel(c: u8, a: u8) -> u8 {
+    ((c.to_u16() * a.to_u16() + 127u16) / 255u16).to_u8()
+}
+
+priv fn al_over_black_rgba(width: u32, height: u32, rgba: [u8]) -> ba_imaging.RgbImage {
+    let count = width.to_u64() * height.to_u64()
+    let data = Vec.with_capacity<u8>(count * 3u64)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        let a = rgba[base + 3u64]
+        data.push(al_over_channel(rgba[base], a))
+        data.push(al_over_channel(rgba[base + 1u64], a))
+        data.push(al_over_channel(rgba[base + 2u64], a))
+        i += 1u64
+    }
+    ba_imaging.RgbImage { width: width, height: height, data: data }
+}
+
+priv fn al_strip_rgba(width: u32, height: u32, rgba: [u8]) -> ba_imaging.RgbImage {
+    let count = width.to_u64() * height.to_u64()
+    let data = Vec.with_capacity<u8>(count * 3u64)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        data.push(rgba[base])
+        data.push(rgba[base + 1u64])
+        data.push(rgba[base + 2u64])
+        i += 1u64
+    }
+    ba_imaging.RgbImage { width: width, height: height, data: data }
+}
+
+/// Reads a PNG or JPEG reference (any file name), over black where it has alpha.
+pub fn read_reference(path: str) -> ba_imaging.RgbImage needs { std.sys.Fs } fails { ba_imaging.Error } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail ba_imaging.err("cannot read ${path}: ${ba_imaging.io_err(e).message}")
+    }
+    let decoded = ba_imaging.decode_rgba8(bytes) catch {
+        e => fail ba_imaging.err("cannot decode ${path}: ${e.message}")
+    }
+    al_over_black_rgba(decoded.0, decoded.1, decoded.2)
+}
+
+priv fn al_crop_rgb(
+    source: ba_imaging.RgbImage,
+    x: u32,
+    y: u32,
+    cw: u32,
+    ch: u32
+) -> ba_imaging.RgbImage {
+    let data = Vec.with_capacity<u8>(cw.to_u64() * ch.to_u64() * 3u64)
+    let row: u32 = 0u32
+    while row < ch {
+        let col: u32 = 0u32
+        while col < cw {
+            let sp = ((y + row).to_u64() * source.width.to_u64() + (x + col).to_u64()) * 3u64
+            data.push(source.data[sp])
+            data.push(source.data[sp + 1u64])
+            data.push(source.data[sp + 2u64])
+            col += 1u32
+        }
+        row += 1u32
+    }
+    ba_imaging.RgbImage { width: cw, height: ch, data: data }
+}
+
+/// A render's top-down RGBA8 pixels compared with the reference file at `reference`.
+pub fn compare_with_reference(
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    alpha: bool,
+    reference: str,
+    composite: bool
+) -> ReferenceComparison needs { std.sys.Fs } fails { ba_imaging.Error } {
+    let expected = ba_imaging.checked_mul3_u64(width.to_u64(), height.to_u64(), 4u64)?
+    if rgba.len() < expected {
+        fail ba_imaging.err("RGBA buffer has ${rgba.len()} bytes for a ${width}x${height} image")
+    }
+    let render = if alpha {
+        al_over_black_rgba(width, height, rgba)
+    } else {
+        al_strip_rgba(width, height, rgba)
+    }
+    let source = read_reference(reference)?
+    let fit_pair = fit_reference(source, width, height)?
+    let fitted = fit_pair.0
+    let fit = fit_pair.1
+    let comparison = compare(render, fitted, REFERENCE_GRID)
+    let fine = comparison.guide.residual == Residual.Fine
+    let x = fit.crop[0]
+    let y = fit.crop[1]
+    let cw = fit.crop[2]
+    let ch = fit.crop[3]
+    let m1 = al_min_u32(al_min_u32(width, height), al_min_u32(cw, ch))
+    let enough_pixels = m1 >= 16u32
+    let geom = comparison.guide.geometry
+    let res = comparison.guide.residual
+    let check_detail = !fit.aspect_differs
+        && enough_pixels
+        && (fine
+            || (res != Residual.Same && (geom == Geometry.Aligned || geom == Geometry.Offset)))
+    let check_contrast = enough_pixels && geom == Geometry.Aligned && !fine && res != Residual.Same
+    let small: Option<ba_imaging.RgbImage> = if fit.scale > 1.0 && (check_detail || check_contrast) {
+        .Some(ba_imaging.resize_rgb8(render, cw, ch, ba_imaging.ResizeFilter.Triangle)?)
+    } else {
+        .None
+    }
+    if fit.scale > 1.0 {
+        let cv: Option<f64> = .None
+        if check_contrast {
+            if small is .Some(small_img) {
+                let crop_opt: Option<ba_imaging.RgbImage> = if fit.aspect_differs {
+                    .Some(al_crop_rgb(source, x, y, cw, ch))
+                } else {
+                    .None
+                }
+                if crop_opt is .Some(crop_img) {
+                    cv = alg_native_contrast(small_img, crop_img, REFERENCE_GRID, fit.scale)
+                } else {
+                    cv = alg_native_contrast(small_img, source, REFERENCE_GRID, fit.scale)
+                }
+            }
+        }
+        comparison.guide.contrast_x = cv
+    }
+    let detail: Option<[f64; 2]> = if check_detail {
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        if small is .Some(small_img) {
+            a = alg_detail8(small_img)
+            b = alg_detail8(source)
+        } else {
+            a = alg_detail8(render)
+            b = alg_detail8(fitted)
+        }
+        if fine || (a >= 2.0 && a * a > 2.0 * b * b) {
+            .Some([a, b])
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let comp: Option<ba_imaging.RgbImage> = if composite {
+        .Some(comparison_composite(render, fitted)?)
+    } else {
+        .None
+    }
+    ReferenceComparison {
+        fit: fit,
+        comparison: comparison,
+        detail8: detail,
+        composite: comp
+    }
+}

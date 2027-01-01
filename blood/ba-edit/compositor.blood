@@ -1,0 +1,920 @@
+namespace ba_edit.compositor
+
+// Scene-linear Rec.709, premultiplied RGBA compositor types, validation, tap
+// tables, layer packing, and JSON matching crates/ba-edit/src/compositor/mod.rs.
+
+pub const LAYER_MIN_SCALE: f32 = 0.000001f32
+pub const LAYER_MAX_SCALE: f32 = 1000000.0f32
+
+@derive(Copy, Eq, Show)
+pub enum Look {
+    Agx,
+    AgxPunchy,
+    AgxMediumHighContrast,
+    Aces
+}
+
+pub fn Look.index(l: Look) -> u64 {
+    if l is .Agx {
+        0u64
+    } else if l is .AgxPunchy {
+        1u64
+    } else if l is .AgxMediumHighContrast {
+        2u64
+    } else {
+        3u64
+    }
+}
+
+pub fn Look.to_json(l: Look) -> std.json.Value {
+    if l is .Agx {
+        ba_edit.j_str("agx")
+    } else if l is .AgxPunchy {
+        ba_edit.j_str("agx_punchy")
+    } else if l is .AgxMediumHighContrast {
+        ba_edit.j_str("agx_medium_high_contrast")
+    } else {
+        ba_edit.j_str("aces")
+    }
+}
+
+pub fn Look.from_json(v: std.json.Value) -> Look fails { ba_edit.Error } {
+    let s = ba_edit.j_as_str(v)?
+    if s == "agx" {
+        Look.Agx
+    } else if s == "agx_punchy" {
+        Look.AgxPunchy
+    } else if s == "agx_medium_high_contrast" {
+        Look.AgxMediumHighContrast
+    } else if s == "aces" {
+        Look.Aces
+    } else {
+        fail ba_edit.err("unknown look")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Filter {
+    Lanczos3,
+    Mitchell
+}
+
+pub fn Filter.default() -> Filter {
+    Filter.Lanczos3
+}
+
+pub fn Filter.to_json(f: Filter) -> std.json.Value {
+    if f is .Lanczos3 {
+        ba_edit.j_str("lanczos3")
+    } else {
+        ba_edit.j_str("mitchell")
+    }
+}
+
+pub fn Filter.from_json(v: std.json.Value) -> Filter fails { ba_edit.Error } {
+    let s = ba_edit.j_as_str(v)?
+    if s == "lanczos3" {
+        Filter.Lanczos3
+    } else if s == "mitchell" {
+        Filter.Mitchell
+    } else {
+        fail ba_edit.err("unknown filter")
+    }
+}
+
+@derive(Copy)
+pub struct Bloom {
+    pub threshold: f32,
+    pub strength: f32,
+    pub radius: u32,
+    pub tint: [f32; 3]
+}
+
+pub fn Bloom.default() -> Bloom {
+    Bloom {
+        threshold: 1.0f32,
+        strength: 0.35f32,
+        radius: 6u32,
+        tint: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+pub fn Bloom.to_json(b: Bloom) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("threshold", ba_edit.j_f32(b.threshold)))
+    pairs.push(("strength", ba_edit.j_f32(b.strength)))
+    pairs.push(("radius", ba_edit.j_u32(b.radius)))
+    pairs.push(("tint", ba_edit.j_f32_triple(b.tint)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Bloom.from_json(v: std.json.Value) -> Bloom fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["threshold", "strength", "radius", "tint"], "bloom")?
+    let d = Bloom.default()
+    Bloom {
+        threshold: cm_f32_or(v, "threshold", d.threshold)?,
+        strength: cm_f32_or(v, "strength", d.strength)?,
+        radius: cm_u32_or(v, "radius", d.radius)?,
+        tint: cm_f32_triple_or(v, "tint", d.tint)?
+    }
+}
+
+@derive(Copy)
+pub struct Correction {
+    pub slope: [f32; 3],
+    pub offset: [f32; 3],
+    pub power: [f32; 3],
+    pub lift: [f32; 3],
+    pub gamma: [f32; 3],
+    pub gain: [f32; 3],
+    pub temperature: f32,
+    pub tint: f32,
+    pub saturation: f32,
+    pub vignette: f32,
+    pub dither: f32
+}
+
+pub fn Correction.default() -> Correction {
+    Correction {
+        slope: [1.0f32, 1.0f32, 1.0f32],
+        offset: [0.0f32, 0.0f32, 0.0f32],
+        power: [1.0f32, 1.0f32, 1.0f32],
+        lift: [0.0f32, 0.0f32, 0.0f32],
+        gamma: [1.0f32, 1.0f32, 1.0f32],
+        gain: [1.0f32, 1.0f32, 1.0f32],
+        temperature: 0.0f32,
+        tint: 0.0f32,
+        saturation: 1.0f32,
+        vignette: 0.0f32,
+        dither: 0.0f32
+    }
+}
+
+pub fn Correction.to_json(c: Correction) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(11u64)
+    pairs.push(("slope", ba_edit.j_f32_triple(c.slope)))
+    pairs.push(("offset", ba_edit.j_f32_triple(c.offset)))
+    pairs.push(("power", ba_edit.j_f32_triple(c.power)))
+    pairs.push(("lift", ba_edit.j_f32_triple(c.lift)))
+    pairs.push(("gamma", ba_edit.j_f32_triple(c.gamma)))
+    pairs.push(("gain", ba_edit.j_f32_triple(c.gain)))
+    pairs.push(("temperature", ba_edit.j_f32(c.temperature)))
+    pairs.push(("tint", ba_edit.j_f32(c.tint)))
+    pairs.push(("saturation", ba_edit.j_f32(c.saturation)))
+    pairs.push(("vignette", ba_edit.j_f32(c.vignette)))
+    pairs.push(("dither", ba_edit.j_f32(c.dither)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Correction.from_json(v: std.json.Value) -> Correction fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        [
+            "slope",
+            "offset",
+            "power",
+            "lift",
+            "gamma",
+            "gain",
+            "temperature",
+            "tint",
+            "saturation",
+            "vignette",
+            "dither"
+        ],
+        "correction"
+    )?
+    let d = Correction.default()
+    Correction {
+        slope: cm_f32_triple_or(v, "slope", d.slope)?,
+        offset: cm_f32_triple_or(v, "offset", d.offset)?,
+        power: cm_f32_triple_or(v, "power", d.power)?,
+        lift: cm_f32_triple_or(v, "lift", d.lift)?,
+        gamma: cm_f32_triple_or(v, "gamma", d.gamma)?,
+        gain: cm_f32_triple_or(v, "gain", d.gain)?,
+        temperature: cm_f32_or(v, "temperature", d.temperature)?,
+        tint: cm_f32_or(v, "tint", d.tint)?,
+        saturation: cm_f32_or(v, "saturation", d.saturation)?,
+        vignette: cm_f32_or(v, "vignette", d.vignette)?,
+        dither: cm_f32_or(v, "dither", d.dither)?
+    }
+}
+
+@derive(Copy)
+pub struct Grade {
+    pub exposure_milli_ev: i32,
+    pub look: Option<Look>,
+    pub bloom: Option<Bloom>,
+    pub correction: Option<Correction>,
+    pub filter: Option<Filter>
+}
+
+pub fn Grade.default() -> Grade {
+    Grade {
+        exposure_milli_ev: 0i32,
+        look: .None,
+        bloom: .None,
+        correction: .None,
+        filter: .None
+    }
+}
+
+pub fn Grade.linear(g: Grade) -> bool {
+    g.filter.is_some() || g.bloom.is_some() || g.look.is_some() || g.correction.is_some()
+}
+
+pub fn Grade.check(g: Grade) fails { ba_edit.Error } {
+    if g.exposure_milli_ev < -8000i32 || g.exposure_milli_ev > 8000i32 {
+        fail ba_edit.err("grade must be within eight stops")
+    }
+    let c: Correction = if g.correction is .Some(v) { v } else { Correction.default() }
+    let b: Bloom = if g.bloom is .Some(v) { v } else { Bloom.default() }
+    let ok = b.radius >= 1u32 && b.radius <= 6u32 &&
+        cm_in(b.threshold, 0.0f32, 65504.0f32) &&
+        cm_in(b.strength, 0.0f32, 8.0f32) &&
+        cm_in(b.tint[0], 0.0f32, 8.0f32) &&
+        cm_in(b.tint[1], 0.0f32, 8.0f32) &&
+        cm_in(b.tint[2], 0.0f32, 8.0f32) &&
+        cm_in(c.gain[0], 0.0f32, 8.0f32) &&
+        cm_in(c.gain[1], 0.0f32, 8.0f32) &&
+        cm_in(c.gain[2], 0.0f32, 8.0f32) &&
+        cm_in(c.slope[0], 0.0f32, 8.0f32) &&
+        cm_in(c.slope[1], 0.0f32, 8.0f32) &&
+        cm_in(c.slope[2], 0.0f32, 8.0f32) &&
+        cm_in(c.saturation, 0.0f32, 8.0f32) &&
+        cm_in(c.gamma[0], 0.125f32, 8.0f32) &&
+        cm_in(c.gamma[1], 0.125f32, 8.0f32) &&
+        cm_in(c.gamma[2], 0.125f32, 8.0f32) &&
+        cm_in(c.power[0], 0.125f32, 8.0f32) &&
+        cm_in(c.power[1], 0.125f32, 8.0f32) &&
+        cm_in(c.power[2], 0.125f32, 8.0f32) &&
+        cm_in(c.offset[0], -1.0f32, 1.0f32) &&
+        cm_in(c.offset[1], -1.0f32, 1.0f32) &&
+        cm_in(c.offset[2], -1.0f32, 1.0f32) &&
+        cm_in(c.lift[0], -1.0f32, 1.0f32) &&
+        cm_in(c.lift[1], -1.0f32, 1.0f32) &&
+        cm_in(c.lift[2], -1.0f32, 1.0f32) &&
+        cm_in(c.temperature, -1.0f32, 1.0f32) &&
+        cm_in(c.tint, -1.0f32, 1.0f32) &&
+        cm_in(c.vignette, 0.0f32, 1.0f32) &&
+        cm_in(c.dither, 0.0f32, 4.0f32)
+    if !ok {
+        fail ba_edit.err("invalid linear grade")
+    }
+}
+
+pub fn Grade.to_json(g: Grade) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+    pairs.push(("exposure_milli_ev", ba_edit.j_i32(g.exposure_milli_ev)))
+    if g.look is .Some(l) {
+        pairs.push(("look", Look.to_json(l)))
+    }
+    if g.bloom is .Some(b) {
+        pairs.push(("bloom", Bloom.to_json(b)))
+    }
+    if g.correction is .Some(c) {
+        pairs.push(("correction", Correction.to_json(c)))
+    }
+    if g.filter is .Some(f) {
+        pairs.push(("filter", Filter.to_json(f)))
+    }
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Grade.from_json(v: std.json.Value) -> Grade fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        ["exposure_milli_ev", "look", "bloom", "correction", "filter"],
+        "grade"
+    )?
+    let exposure = cm_i32_or(v, "exposure_milli_ev", 0i32)?
+    let look = cm_opt_look(v, "look")?
+    let bloom = cm_opt_bloom(v, "bloom")?
+    let correction = cm_opt_correction(v, "correction")?
+    let filter = cm_opt_filter(v, "filter")?
+    Grade {
+        exposure_milli_ev: exposure,
+        look: look,
+        bloom: bloom,
+        correction: correction,
+        filter: filter
+    }
+}
+
+@derive(Copy)
+pub enum Blend {
+    Single,
+    Dissolve(f32),
+    Dip(f32),
+    Wipe(u32),
+    Over
+}
+
+pub fn Blend.weights(b: Blend) -> [f32; 4] {
+    if b is .Single {
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    } else if b is .Dissolve(t) {
+        [1.0f32 - t, t, 0.0f32, 0.0f32]
+    } else if b is .Dip(t) {
+        let wa = 1.0f32 - 2.0f32 * t
+        let wb = 2.0f32 * t - 1.0f32
+        [
+            if wa > 0.0f32 { wa } else { 0.0f32 },
+            if wb > 0.0f32 { wb } else { 0.0f32 },
+            0.0f32,
+            0.0f32
+        ]
+    } else if b is .Wipe(x) {
+        [1.0f32, 0.0f32, x.to_f32(), 0.0f32]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+pub struct Params {
+    pub size: [u32; 4],
+    pub blend: [f32; 4],
+    pub balance: [f32; 4],
+    pub slope: [f32; 4],
+    pub offset: [f32; 4],
+    pub power: [f32; 4],
+    pub lift: [f32; 4],
+    pub gain: [f32; 4],
+    pub gamma: [f32; 4],
+    pub glow: [f32; 4],
+    pub canvas: [u32; 4]
+}
+
+pub fn Params.to_words(p: Params) -> [u32; 44] {
+    [
+        p.size[0],
+        p.size[1],
+        p.size[2],
+        p.size[3],
+        std.f32.to_bits(p.blend[0]),
+        std.f32.to_bits(p.blend[1]),
+        std.f32.to_bits(p.blend[2]),
+        std.f32.to_bits(p.blend[3]),
+        std.f32.to_bits(p.balance[0]),
+        std.f32.to_bits(p.balance[1]),
+        std.f32.to_bits(p.balance[2]),
+        std.f32.to_bits(p.balance[3]),
+        std.f32.to_bits(p.slope[0]),
+        std.f32.to_bits(p.slope[1]),
+        std.f32.to_bits(p.slope[2]),
+        std.f32.to_bits(p.slope[3]),
+        std.f32.to_bits(p.offset[0]),
+        std.f32.to_bits(p.offset[1]),
+        std.f32.to_bits(p.offset[2]),
+        std.f32.to_bits(p.offset[3]),
+        std.f32.to_bits(p.power[0]),
+        std.f32.to_bits(p.power[1]),
+        std.f32.to_bits(p.power[2]),
+        std.f32.to_bits(p.power[3]),
+        std.f32.to_bits(p.lift[0]),
+        std.f32.to_bits(p.lift[1]),
+        std.f32.to_bits(p.lift[2]),
+        std.f32.to_bits(p.lift[3]),
+        std.f32.to_bits(p.gain[0]),
+        std.f32.to_bits(p.gain[1]),
+        std.f32.to_bits(p.gain[2]),
+        std.f32.to_bits(p.gain[3]),
+        std.f32.to_bits(p.gamma[0]),
+        std.f32.to_bits(p.gamma[1]),
+        std.f32.to_bits(p.gamma[2]),
+        std.f32.to_bits(p.gamma[3]),
+        std.f32.to_bits(p.glow[0]),
+        std.f32.to_bits(p.glow[1]),
+        std.f32.to_bits(p.glow[2]),
+        std.f32.to_bits(p.glow[3]),
+        p.canvas[0],
+        p.canvas[1],
+        p.canvas[2],
+        p.canvas[3]
+    ]
+}
+
+pub fn Params.to_bytes(p: Params) -> Vec<u8> {
+    let words = Params.to_words(p)
+    let out = Vec.with_capacity<u8>(176u64)
+    for w in words {
+        ba_edit.push_u32_le(mut out, w)
+    }
+    out
+}
+
+pub struct Layer {
+    pub pixels: Vec<f32>,
+    pub size: [u32; 2],
+    pub x: i32,
+    pub y: i32,
+    pub scale: f32,
+    pub opacity: f32
+}
+
+pub struct Frame {
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+    pub blend: Blend
+}
+
+pub fn Frame.single(move a: Vec<f32>) -> Frame {
+    Frame { a: move a, b: Vec.new<f32>(), blend: Blend.Single }
+}
+
+pub struct Input {
+    pub size: [u32; 2],
+    pub pixels: Vec<f32>
+}
+
+pub fn Input.new(size: [u32; 2], move pixels: Vec<f32>) -> Input fails { ba_edit.Error } {
+    if size[0] < 1u32 || size[1] < 1u32 {
+        fail ba_edit.err("invalid input dimensions")
+    }
+    let w = size[0].to_u64()
+    let h = size[1].to_u64()
+    if h > std.u64.MAX / w {
+        fail ba_edit.err("invalid input dimensions")
+    }
+    let area = w * h
+    if area > std.u64.MAX / 4u64 {
+        fail ba_edit.err("wrong source raster")
+    }
+    if pixels.len() != area * 4u64 {
+        fail ba_edit.err("wrong source raster")
+    }
+    Input { size: size, pixels: move pixels }
+}
+
+pub struct Compositor {
+    pub canvas: [u32; 2],
+    pub src: [u32; 2],
+    pub dst: [u32; 2],
+    pub exposure_milli_ev: i32,
+    pub look: Option<Look>,
+    pub bloom: Option<Bloom>,
+    pub correction: Option<Correction>,
+    pub filter: Option<Filter>,
+    pub x: Vec<[u32; 2]>,
+    pub y: Vec<[u32; 2]>,
+    pub levels: Vec<[u32; 2]>
+}
+
+pub fn Compositor.new(src: [u32; 2], dst: [u32; 2], grade: Grade) -> Compositor fails { ba_edit.Error } {
+    Grade.check(grade)?
+    cm_check_size(src)?
+    cm_check_size(dst)?
+    cm_check_size([dst[0], src[1]])?
+    let filter: Filter = if grade.filter is .Some(f) { f } else { Filter.default() }
+    let levels = Vec.new<[u32; 2]>()
+    if grade.bloom is .Some(b) {
+        if b.strength > 0.0f32 {
+            let s: [u32; 2] = dst
+            let r: u32 = 0u32
+            while r < b.radius {
+                s = cm_half(s)
+                levels.push(s)
+                if s[0] == 1u32 && s[1] == 1u32 {
+                    break
+                }
+                r = r + 1u32
+            }
+        }
+    }
+    let x = axis_taps(src[0], dst[0], filter)
+    let y = axis_taps(src[1], dst[1], filter)
+    let canvas = src
+    let look: Option<Look> = grade.look
+    let bloom: Option<Bloom> = grade.bloom
+    let correction: Option<Correction> = grade.correction
+    let filter_opt: Option<Filter> = grade.filter
+    Compositor {
+        canvas: canvas,
+        src: src,
+        dst: dst,
+        exposure_milli_ev: grade.exposure_milli_ev,
+        look: look,
+        bloom: bloom,
+        correction: correction,
+        filter: filter_opt,
+        x: move x,
+        y: move y,
+        levels: move levels
+    }
+}
+
+pub fn Compositor.params(c: Compositor, blend: Blend) -> Params {
+    let corr: Correction = if c.correction is .Some(v) { v } else { Correction.default() }
+    let bloom: Bloom = if c.bloom is .Some(v) { v } else { Bloom.default() }
+    let ev: f32 = std.f32.exp2(c.exposure_milli_ev.to_f32() / 1000.0f32)
+    let balance: [f32; 4] = [
+        std.f32.exp2(corr.temperature) * ev,
+        std.f32.exp2(corr.tint) * ev,
+        std.f32.exp2(-corr.temperature) * ev,
+        corr.saturation
+    ]
+    let slope: [f32; 4] = [corr.slope[0], corr.slope[1], corr.slope[2], corr.vignette]
+    let offset: [f32; 4] = [corr.offset[0], corr.offset[1], corr.offset[2], corr.dither]
+    let power: [f32; 4] = [
+        corr.power[0],
+        corr.power[1],
+        corr.power[2],
+        if c.correction.is_some() { 1.0f32 } else { 0.0f32 }
+    ]
+    let lift: [f32; 4] = [corr.lift[0], corr.lift[1], corr.lift[2], bloom.threshold]
+    let gain: [f32; 4] = [
+        corr.gain[0],
+        corr.gain[1],
+        corr.gain[2],
+        if c.look.is_some() { 1.0f32 } else { 0.0f32 }
+    ]
+    let gamma: [f32; 4] = [corr.gamma[0], corr.gamma[1], corr.gamma[2], 0.0f32]
+    let glow: [f32; 4] = [
+        bloom.tint[0],
+        bloom.tint[1],
+        bloom.tint[2],
+        if c.levels.is_empty() { 0.0f32 } else { bloom.strength }
+    ]
+    let canvas: [u32; 4] = [c.canvas[0], c.canvas[1], 0u32, 0u32]
+    let size: [u32; 4] = [c.src[0], c.src[1], c.dst[0], c.dst[1]]
+    Params {
+        size: size,
+        blend: Blend.weights(blend),
+        balance: balance,
+        slope: slope,
+        offset: offset,
+        power: power,
+        lift: lift,
+        gain: gain,
+        gamma: gamma,
+        glow: glow,
+        canvas: canvas
+    }
+}
+
+pub fn Compositor.validate_parts(
+    c: Compositor,
+    a: [f32],
+    b: [f32],
+    blend: Blend
+) fails { ba_edit.Error } {
+    let w = c.src[0].to_u64()
+    let h = c.src[1].to_u64()
+    if h > std.u64.MAX / w {
+        fail ba_edit.err("wrong source raster")
+    }
+    let area = w * h
+    if area > std.u64.MAX / 4u64 {
+        fail ba_edit.err("wrong source raster")
+    }
+    let want = area * 4u64
+    if a.len() != want || (!(blend is .Single) && b.len() != a.len()) {
+        fail ba_edit.err("wrong source raster")
+    }
+    if blend is .Dip(t) {
+        if !(t >= 0.0f32 && t <= 1.0f32) {
+            fail ba_edit.err("invalid blend")
+        }
+    } else if blend is .Dissolve(t) {
+        if !(t >= 0.0f32 && t <= 1.0f32) {
+            fail ba_edit.err("invalid blend")
+        }
+    } else if blend is .Wipe(x) {
+        if x > c.src[0] {
+            fail ba_edit.err("invalid wipe")
+        }
+    }
+}
+
+pub fn Compositor.validate(c: Compositor, f: Frame) fails { ba_edit.Error } {
+    Compositor.validate_parts(c, f.a, f.b, f.blend)?
+}
+
+pub fn validate_layers(layers: [Layer]) -> u64 fails { ba_edit.Error } {
+    let words = 1u64
+    for layer in layers {
+        if layer.size[0] < 1u32 || layer.size[1] < 1u32 {
+            fail ba_edit.err("invalid layer dimensions")
+        }
+        let lw = layer.size[0].to_u64()
+        let lh = layer.size[1].to_u64()
+        if lh > std.u64.MAX / lw {
+            fail ba_edit.err("too many layer pixels")
+        }
+        let area = lw * lh
+        if area > std.u64.MAX / 4u64 {
+            fail ba_edit.err("wrong layer raster")
+        }
+        if layer.pixels.len() != area * 4u64 {
+            fail ba_edit.err("wrong layer raster")
+        }
+        if !std.f32.is_finite(layer.scale) ||
+            layer.scale < LAYER_MIN_SCALE ||
+            layer.scale > LAYER_MAX_SCALE {
+            fail ba_edit.err("invalid layer scale")
+        }
+        if !std.f32.is_finite(layer.opacity) ||
+            layer.opacity < 0.0f32 ||
+            layer.opacity > 1.0f32 {
+            fail ba_edit.err("invalid layer opacity")
+        }
+        if words > std.u64.MAX - 2u64 {
+            fail ba_edit.err("too many layer pixels")
+        }
+        words = words + 2u64
+        if words > std.u64.MAX - area {
+            fail ba_edit.err("too many layer pixels")
+        }
+        words = words + area
+    }
+    words
+}
+
+pub fn pack_layers(layers: [Layer]) -> Vec<u32> fails { ba_edit.Error } {
+    let words_total = validate_layers(layers)?
+    if words_total > std.u64.MAX / 4u64 {
+        fail ba_edit.err("layer buffer overflow")
+    }
+    let out = Vec.with_capacity<u32>(words_total * 4u64)
+    let n = layers.len()
+    out.push(n.to_u32())
+    out.push(0u32)
+    out.push(0u32)
+    out.push(0u32)
+    let offset: u64 = 1u64 + 2u64 * n
+    for layer in layers {
+        out.push(layer.x.to_u32())
+        out.push(layer.y.to_u32())
+        out.push(std.f32.to_bits(layer.scale))
+        out.push(std.f32.to_bits(layer.opacity))
+        out.push(layer.size[0])
+        out.push(layer.size[1])
+        out.push(offset.to_u32())
+        out.push(0u32)
+        offset = offset + layer.pixels.len() / 4u64
+    }
+    for layer in layers {
+        let i: u64 = 0u64
+        while i < layer.pixels.len() {
+            out.push(std.f32.to_bits(layer.pixels[i]))
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn memory_budget(c: Compositor, layer_bytes: u64) -> u64 {
+    let (bytes, _over) = cm_budget(c, layer_bytes)
+    bytes
+}
+
+pub fn check_budget(c: Compositor, layer_bytes: u64, cap: u64) fails { ba_edit.Error } {
+    let (bytes, over) = cm_budget(c, layer_bytes)
+    if over || bytes > cap {
+        fail ba_edit.err("compositor GPU memory budget exceeded")
+    }
+}
+
+pub fn Compositor.check_budget(c: Compositor, layer_bytes: u64, cap: u64) fails { ba_edit.Error } {
+    check_budget(c, layer_bytes, cap)?
+}
+
+pub fn axis_taps(src: u32, dst: u32, filter: Filter) -> Vec<[u32; 2]> {
+    let pi: f64 = std.f64.PI
+    let ratio: f64 = src.to_f64() / dst.to_f64()
+    let scale: f64 = if ratio > 1.0f64 { ratio } else { 1.0f64 }
+    let base_radius: f64 = if filter is .Lanczos3 { 3.0f64 } else { 2.0f64 }
+    let radius: f64 = scale * base_radius
+    let table = Vec.filled<[u32; 2]>(dst.to_u64(), [0u32, 0u32])
+    let i: u32 = 0u32
+    while i < dst {
+        let start: u64 = table.len()
+        if src == dst {
+            table.push([i, std.f32.to_bits(1.0f32)])
+        } else {
+            let center: f64 = (i.to_f64() + 0.5f64) * ratio - 0.5f64
+            let sum: f32 = 0.0f32
+            let j0: u32 = std.f64.ceil(center - radius).to_u32()
+            let j1: u32 = std.f64.floor(center + radius).to_u32()
+            let src_max: u32 = src - 1u32
+            if j1 > src_max {
+                j1 = src_max
+            }
+            let j: u32 = j0
+            while j <= j1 {
+                let x: f64 = std.f64.abs(center - j.to_f64()) / scale
+                let wf: f32 = 0.0f32
+                if filter is .Lanczos3 {
+                    if x == 0.0f64 {
+                        wf = 1.0f32
+                    } else {
+                        let t: f64 = pi * x
+                        let w64: f64 = (std.f64.sin(t) * std.f64.sin(t / 3.0f64) * 3.0f64) / (t * t)
+                        wf = w64.to_f32()
+                    }
+                } else {
+                    if x < 1.0f64 {
+                        let w64: f64 = ((21.0f64 * x - 36.0f64) * x * x + 16.0f64) / 18.0f64
+                        wf = w64.to_f32()
+                    } else {
+                        let w64: f64 = (((-7.0f64 * x + 36.0f64) * x - 60.0f64) * x + 32.0f64) / 18.0f64
+                        wf = w64.to_f32()
+                    }
+                }
+                sum = sum + wf
+                table.push([j, std.f32.to_bits(wf)])
+                j = j + 1u32
+            }
+            let k: u64 = start
+            let end: u64 = table.len()
+            while k < end {
+                let bits: u32 = table[k][1]
+                let w: f32 = std.f32.from_bits(bits)
+                table[k][1] = std.f32.to_bits(w / sum)
+                k = k + 1u64
+            }
+        }
+        table[i.to_u64()] = [start.to_u32(), table.len().to_u32()]
+        i = i + 1u32
+    }
+    table
+}
+
+// ---- Private helpers ----
+
+priv fn cm_in(x: f32, lo: f32, hi: f32) -> bool {
+    x >= lo && x <= hi
+}
+
+priv fn cm_half(s: [u32; 2]) -> [u32; 2] {
+    let w = s[0]
+    let h = s[1]
+    [w / 2u32 + w % 2u32, h / 2u32 + h % 2u32]
+}
+
+priv fn cm_check_size(s: [u32; 2]) fails { ba_edit.Error } {
+    if s[0] < 1u32 || s[1] < 1u32 {
+        fail ba_edit.err("invalid compositor dimensions")
+    }
+    let w = s[0].to_u64()
+    let h = s[1].to_u64()
+    if h > std.u64.MAX / w {
+        fail ba_edit.err("invalid compositor dimensions")
+    }
+}
+
+priv fn cm_mul_sat(a: u64, b: u64) -> (u64, bool) {
+    if a == 0u64 || b == 0u64 {
+        (0u64, false)
+    } else if a > std.u64.MAX / b {
+        (std.u64.MAX, true)
+    } else {
+        (a * b, false)
+    }
+}
+
+priv fn cm_add_sat(a: u64, b: u64) -> (u64, bool) {
+    if a > std.u64.MAX - b {
+        (std.u64.MAX, true)
+    } else {
+        (a + b, false)
+    }
+}
+
+priv fn cm_budget(c: Compositor, layer_bytes: u64) -> (u64, bool) {
+    let sw = c.src[0].to_u64()
+    let sh = c.src[1].to_u64()
+    let dw = c.dst[0].to_u64()
+    let dh = c.dst[1].to_u64()
+    let mid_w = dw
+    let mid_h = sh
+    let (src_a, src_ov0) = cm_mul_sat(sw, sh)
+    let (dst_a, dst_ov0) = cm_mul_sat(dw, dh)
+    let (mid_a, mid_ov0) = cm_mul_sat(mid_w, mid_h)
+    let levels_a: u64 = 0u64
+    let lv_ov: bool = false
+    for lv in c.levels {
+        let (la, lo) = cm_mul_sat(lv[0].to_u64(), lv[1].to_u64())
+        let (sum, so) = cm_add_sat(levels_a, la)
+        levels_a = sum
+        lv_ov = lv_ov || lo || so
+    }
+    let taps_len = c.x.len() + c.y.len()
+    let (taps_bytes, taps_ov) = cm_mul_sat(taps_len, 8u64)
+    let lut_bytes: u64 = if c.look.is_some() { 4394000u64 } else { 16u64 }
+    let (tables, tab_ov) = cm_add_sat(taps_bytes, lut_bytes)
+    let acc: u64 = 0u64
+    let over: bool = src_ov0 || dst_ov0 || mid_ov0 || lv_ov || taps_ov || tab_ov
+    let (t_src, o1) = cm_mul_sat(src_a, 96u64)
+    let (a1, o2) = cm_add_sat(acc, t_src)
+    acc = a1
+    over = over || o1 || o2
+    let (t_mid, o3) = cm_mul_sat(mid_a, 16u64)
+    let (a2, o4) = cm_add_sat(acc, t_mid)
+    acc = a2
+    over = over || o3 || o4
+    let (t_dst, o5) = cm_mul_sat(dst_a, 28u64)
+    let (a3, o6) = cm_add_sat(acc, t_dst)
+    acc = a3
+    over = over || o5 || o6
+    let (t_lv, o7) = cm_mul_sat(levels_a, 32u64)
+    let (a4, o8) = cm_add_sat(acc, t_lv)
+    acc = a4
+    over = over || o7 || o8
+    let (t_tab, o9) = cm_mul_sat(tables, 2u64)
+    let (a5, o10) = cm_add_sat(acc, t_tab)
+    acc = a5
+    over = over || o9 || o10
+    let (t_lb, o11) = cm_mul_sat(layer_bytes, 2u64)
+    let (a6, o12) = cm_add_sat(acc, t_lb)
+    acc = a6
+    over = over || o11 || o12
+    let (a7, o13) = cm_add_sat(acc, 16384u64)
+    acc = a7
+    over = over || o13
+    (acc, over)
+}
+
+priv fn cm_f32_or(v: std.json.Value, key: str, fallback: f32) -> f32 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_f32(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn cm_u32_or(v: std.json.Value, key: str, fallback: u32) -> u32 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_u32(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn cm_i32_or(v: std.json.Value, key: str, fallback: i32) -> i32 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_i32(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn cm_f32_triple_or(
+    v: std.json.Value,
+    key: str,
+    fallback: [f32; 3]
+) -> [f32; 3] fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_f32_triple(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn cm_opt_look(v: std.json.Value, key: str) -> Option<Look> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            .None
+        } else {
+            .Some(Look.from_json(x)?)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn cm_opt_filter(v: std.json.Value, key: str) -> Option<Filter> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            .None
+        } else {
+            .Some(Filter.from_json(x)?)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn cm_opt_bloom(v: std.json.Value, key: str) -> Option<Bloom> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            .None
+        } else {
+            .Some(Bloom.from_json(x)?)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn cm_opt_correction(v: std.json.Value, key: str) -> Option<Correction> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            .None
+        } else {
+            .Some(Correction.from_json(x)?)
+        }
+    } else {
+        .None
+    }
+}
