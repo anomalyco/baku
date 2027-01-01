@@ -565,6 +565,7 @@ priv fn ensure_worker_ready(
     scope: [u8; 32],
     worker_opt: Option<str>,
     no_wait: bool,
+    mut waited_in_fifo: bool,
 ) -> Result<Option<(str, [u8; 16], bool)>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     if ctx.is_cancelled() {
         return .Err(ba_commands.jv.err_cancelled("farm worker wait cancelled"))
@@ -663,10 +664,11 @@ priv fn ensure_worker_ready(
                     return .Err(ba_commands.jv.err_cancelled("farm worker wait cancelled"))
                 }
                 match ba_commands.svc.host.FarmSvc.queue_worker(root.clone(), session.clone(), scope, worker_id.clone(), waiter_raw) {
-                    .Ok(.Some(_)) => { queued = true },
+                    .Ok(.Some(_)) => { queued = true; waited_in_fifo = true },
                     .Ok(.None) => (),
                     .Err(_) => (),
                 }
+                waited_in_fifo = true
                 ctx.emit_progress("waiting_for_worker", 0u64, 0u64, "waiting for farm worker")
                 std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
             },
@@ -932,11 +934,14 @@ pub fn run_farm_sequence(
         .None => false,
     }
     let unpinned_fallback_ok: bool = !pinned_remote && !forbid_local && !skip_home
-    let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+    let waited_in_fifo = false
+    let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait, mut waited_in_fifo) {
         .Ok(w) => w,
         .Err(e) => {
             if ctx.is_cancelled() && (explicit || pinned_remote || skip_home) {
-                record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+                if !waited_in_fifo {
+                    record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+                }
                 return .Err(e)
             }
             if forbid_local {
@@ -1062,7 +1067,8 @@ pub fn run_farm_sequence(
                     return .Ok(.None)
                 }
                 if pinned_remote && !no_wait && e.code != ba_protocol.ErrorCode.JobCancelled && should_retry_pinned_run(root.clone(), session.clone(), scope, resolved_worker.clone(), spec.worker.clone(), reason.clone()) {
-                    match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+                    let retry_waited = false
+                    match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait, mut retry_waited) {
                         .Ok(t) => {
                             match t {
                                 .Some(tv) => {
@@ -1213,11 +1219,14 @@ pub fn run_farm_frame(
         .Some(w) => !ba_commands.farm_abi.is_home(w),
         .None => false,
     }
-    let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+    let waited_in_fifo = false
+    let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait, mut waited_in_fifo) {
         .Ok(w) => w,
         .Err(e) => {
             if ctx.is_cancelled() && (explicit || pinned_wait_remote || skip_home) {
-                record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+                if !waited_in_fifo {
+                    record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+                }
                 return .Err(e)
             }
             if forbid_local {
@@ -1305,7 +1314,8 @@ pub fn run_farm_frame(
                 }
                 let reason: str = error_reason(e.clone())
                 if pinned_remote && !no_wait && e.code != ba_protocol.ErrorCode.JobCancelled && should_retry_pinned_run(root.clone(), session.clone(), scope, resolved_worker.clone(), spec.worker.clone(), reason.clone()) {
-                    match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+                    let retry_waited = false
+                    match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait, mut retry_waited) {
                         .Ok(t) => {
                             match t {
                                 .Some(tv) => {
@@ -1365,11 +1375,14 @@ pub fn run_farm_sheet(
         .Some(w) => !ba_commands.farm_abi.is_home(w),
         .None => false,
     }
-    let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
+    let waited_in_fifo = false
+    let ticket = match ensure_worker_ready(mut ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait, mut waited_in_fifo) {
         .Ok(w) => w,
         .Err(e) => {
             if ctx.is_cancelled() && (explicit || pinned_wait_remote || skip_home) {
-                record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+                if !waited_in_fifo {
+                    record_pre_dispatch_cancel(root.clone(), session.clone(), scope, spec.clone(), skip_home)
+                }
                 return .Err(e)
             }
             if forbid_local {
