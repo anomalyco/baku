@@ -511,6 +511,7 @@ pub struct RemeshReq {
     pub smooth_shade: bool
     pub preserve_volume: bool
     pub isovalue: f32
+    pub uvs_per_corner: bool = false
 }
 
 pub struct DecimateReq {
@@ -1146,6 +1147,13 @@ pub struct FarmRoster {
     pub offline: Vec<FarmOfflineWorker>
 }
 
+@derive(Copy)
+pub struct FarmPendingPub {
+    pub fd: i32
+    pub is_local: bool
+    pub is_bfi1: bool
+}
+
 pub struct FarmRunOutcome {
     pub worker: str
     pub rendered_here: bool
@@ -1156,6 +1164,7 @@ pub struct FarmRunOutcome {
     pub images: Vec<(i32, Vec<u8>)> = []
     pub published_acked: bool = false
     pub publish_refusal: Option<std.json.Value> = .None
+    pub pending_pub: Option<FarmPendingPub> = .None
 }
 
 pub struct FarmRemoteRunOutcome {

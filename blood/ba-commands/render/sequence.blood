@@ -653,7 +653,7 @@ priv fn default_run_spec() -> ba_farm.RunSpec {
 
 priv fn build_run_spec(ctx: ba_commands.state.CommandContext, params: std.json.Value, device: ba_farm.Device, width: u32, height: u32, percentage: u32, samples: u32, frames: [i32], chunk_size: u32) -> Result<ba_farm.RunSpec, ba_protocol.CommandError> {
     let worker: Option<str> = ba_commands.jv.text_opt(params, "worker")?
-    let cal_str: str = ba_commands.jv.str_or(params, "calibration", "default")
+    let cal_str: str = ba_commands.jv.str_or(params, "farm_calibration", "default")
     let calibration: ba_farm.Calibration = match ba_commands.farm_abi.calibration_from_str(cal_str) {
         .Some(c) => c,
         .None => default_calibration(),

@@ -340,10 +340,7 @@ priv fn run_transfer(mut ctx: ba_commands.state.CommandContext, mode: str, singl
 }
 
 priv fn ext_result_acceptable(r: Result<std.json.Value, ba_protocol.CommandError>) -> bool {
-    match r {
-        .Ok(v) => ba_commands.jv.encode(v).len() > 0u64,
-        .Err(e) => e.code == ba_protocol.ErrorCode.NotFound
-    }
+    is_err_code(r, ba_protocol.ErrorCode.NotFound)
 }
 
 priv fn json_fullbytes_roundtrip() -> bool {
@@ -944,6 +941,27 @@ test "swappable plugin service layers and program run rollback" {
     provide { ba_commands.tests.handlers.MockEnvOk } {
         assert ba_commands.svc.host.PluginSvc.supports_dlopen() == true
         assert ba_commands.svc.host.PluginSvc.direct_abi_tag() == "mock-plugin-ok"
+        let tmp_ok = mk_tmp("mockok")
+        let .Ok(ctx_ok) = ba_commands.make_context("mockok", tmp_ok, false) else {
+            assert false
+            cleanup(tmp_ok)
+            return
+        }
+        let cache_ok = ba_commands.path.join(tmp_ok, "blood-cache")
+        assert make_dir(cache_ok)
+        let ext_ok = ba_commands.blood_compile.plugin_extension()
+        let hex_ok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let plugin_ok = ba_commands.path.join(cache_ok, "${hex_ok}${ext_ok}")
+        assert write_text_file(plugin_ok, "mock-plugin-ok")
+        let g0 = ctx_ok.state.producer_generation
+        let p_ok = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_ok, "plugin", move ba_commands.jv.str_v(plugin_ok))
+        let reg_ok = ba_commands.HandlerRegistry.new()
+        let r_ok = ba_commands.HandlerRegistry.dispatch_ctx(reg_ok, "program.run", p_ok, mut ctx_ok)
+        assert r_ok.is_ok()
+        assert object_exists(ctx_ok, "FromPlugin") == true
+        assert ctx_ok.state.producer_generation == g0 + 1u64
+        cleanup(tmp_ok)
     }
     provide { ba_commands.tests.handlers.MockEnvFail } {
         assert ba_commands.svc.host.PluginSvc.supports_dlopen() == false

@@ -147,6 +147,17 @@ priv fn test_c1_real_blend_fixture_bytes() -> Result<(), str> needs { ba_command
         }
         assert(ba_commands.jv.bytes_eq(after.view_of(), src))
 
+        let _ = call_ok(reg, "snapshot.save", obj1("name", ba_commands.jv.str_v("mod")), mut ctx)?
+        let _ = call_ok(reg, "snapshot.restore", obj1("name", ba_commands.jv.str_v("mod")), mut ctx)?
+        let code_after_snap: ba_protocol.ErrorCode =
+            call_err_code(reg, "session.save", obj1("path", ba_commands.jv.str_v(name)), mut ctx)?
+        assert(code_after_snap == ba_protocol.ErrorCode.InvalidState)
+        let after_snap: Vec<u8> = match ba_commands.path.read_bytes(name) {
+            .Ok(b) => b.clone(),
+            .Err(_) => Vec.filled<u8>(0u64, 0u8),
+        }
+        assert(ba_commands.jv.bytes_eq(after_snap.view_of(), src))
+
         ba_commands.path.remove_tree_quiet(tmp)
         .Ok(())
     }
@@ -205,9 +216,15 @@ priv fn test_c3_failed_program_run_no_rollback() -> Result<(), str> needs { ba_c
         let _ = call_ok(reg, "snapshot.save", p_save, mut ctx)?
         journaled_write(mut ctx, a, "v2")?
 
-        let p_run: std.json.Value = obj1("plugin", ba_commands.jv.str_v("does_not_exist_baseline"))
+        let cdir: str = ba_commands.path.join(ctx.state.scratch_dir, "blood-cache")
+        let pext: str = ba_commands.blood_compile.plugin_extension()
+        let phex: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let ppath: str = ba_commands.path.join(cdir, "${phex}${pext}")
+        match ba_commands.path.ensure_parent(ppath) { .Ok(_) => (), .Err(e) => return .Err(e.message) }
+        match ba_commands.path.write_text(ppath, "stub-plugin") { .Ok(_) => (), .Err(_) => return .Err("c3 write plugin") }
+        let p_run: std.json.Value = obj1("plugin", ba_commands.jv.str_v(ppath))
         let code: ba_protocol.ErrorCode = call_err_code(reg, "program.run", p_run, mut ctx)?
-        assert(code != ba_protocol.ErrorCode.InternalError)
+        assert(code == ba_protocol.ErrorCode.InvalidState || code == ba_protocol.ErrorCode.ScriptError)
 
         let a_after: str = match ba_commands.path.read_text(a) {
             .Ok(s) => s,
@@ -622,7 +639,47 @@ priv fn test_h11_runspec_provenance_and_bsg1() -> Result<(), str> needs { ba_com
         }
         let sources: Vec<ba_farm.ExtSource> = Vec.new<ba_farm.ExtSource>()
         sources.push(src)
-        assert(sources.len() == 1u64)
+        let spec = ba_farm.RunSpec {
+            worker: .Some("node-a"),
+            calibration: ba_farm.Calibration.Default,
+            session: "h11_rt",
+            job: .None,
+            recipe: ba_farm.Recipe {
+                product: ba_farm.Product.Sequence,
+                device: ba_farm.Device.Cpu,
+                width: 64u32,
+                height: 32u32,
+                percentage: 100u32,
+                samples: 4u32,
+            },
+            frames: [3i32, 7i32],
+            chunk_size: 2u32,
+            extensions: ba_farm.ExtSpec {
+                required: Vec.new<ba_farm.ExtRequirement>(),
+                sources: sources,
+                bake_actors: false,
+            },
+        }
+        let enc = match ba_commands.farm_abi.encode_run_spec_le(spec) {
+            .Ok(b) => b,
+            .Err(m) => return .Err("h11 encode: ${m}"),
+        }
+        let cb_dec: Result<ba_farm.RunSpec, ba_farm.FarmError> = try ba_farm.cb_decode_run_spec(enc.view_of())
+        let dec1 = match cb_dec {
+            .Ok(v) => v,
+            .Err(e) => return .Err("h11 cb_decode: ${ba_farm.FarmError.format(e)}"),
+        }
+        assert(dec1.frames.len() == 2u64)
+        assert(dec1.frames[0] == 3i32 && dec1.frames[1] == 7i32)
+        assert(dec1.extensions.sources.len() == 1u64)
+        assert(dec1.extensions.sources[0].id == "ext-demo")
+        assert(dec1.extensions.sources[0].source == "prov-token")
+        assert(dec1.extensions.sources[0].target == .Some("recipe-abc"))
+        let dec2 = match ba_commands.farm_abi.decode_run_spec_le(enc.view_of()) {
+            .Ok(v) => v,
+            .Err(m) => return .Err("h11 decode: ${m}"),
+        }
+        assert(dec2.extensions.sources.len() == 1u64)
 
         // SceneGraphSvc.validate_bsg1 must reject fake short buffer, accept real encode
         let fake: [u8; 20] = [0x42u8, 0x53u8, 0x47u8, 0x31u8,
@@ -636,6 +693,20 @@ priv fn test_h11_runspec_provenance_and_bsg1() -> Result<(), str> needs { ba_com
         assert(real_bytes.len() >= 128u64)
         let rr: Result<(), str> = ba_commands.svc.core.SceneGraphSvc.validate_bsg1(real_bytes.view_of())
         assert(rr.is_ok())
+        let farm_val: Result<(), ba_farm.FarmError> = try ba_farm.man_bsg_validate(real_bytes.view_of())
+        assert(farm_val.is_ok())
+        let sa = ba_commands.dom.Snapshot.empty()
+        sa.revision = 7u64
+        sa.entities.push(ba_commands.dom.EntityRecord.new(ba_commands.dom.NULL_ID16, "Alpha", "MESH"))
+        let sb = ba_commands.dom.Snapshot.empty()
+        sb.revision = 7u64
+        sb.entities.push(ba_commands.dom.EntityRecord.new(ba_commands.dom.NULL_ID16, "Beta", "MESH"))
+        let ba_bytes = ba_commands.svc.core.SceneGraphSvc.encode_bsg1(sa)
+        let bb_bytes = ba_commands.svc.core.SceneGraphSvc.encode_bsg1(sb)
+        assert(!ba_commands.jv.bytes_eq(ba_bytes.view_of(), bb_bytes.view_of()))
+        let va: Result<(), ba_farm.FarmError> = try ba_farm.man_bsg_validate(ba_bytes.view_of())
+        let vb: Result<(), ba_farm.FarmError> = try ba_farm.man_bsg_validate(bb_bytes.view_of())
+        assert(va.is_ok() && vb.is_ok())
 
         ba_commands.path.remove_tree_quiet(tmp)
         .Ok(())
@@ -692,6 +763,63 @@ priv fn test_h12_bake_physics_fluid() -> Result<(), str> needs { ba_commands.svc
         let res2: std.json.Value = call_ok(reg, "bake.physics", p2, mut ctx)?
         let count2: u64 = ba_commands.jv.u64_or(res2, "count", 999u64)
         assert(count2 == 0u64)
+        assert(ba_commands.jv.u64_or(res2, "total_frames", 999u64) == 0u64)
+        let sk_reason: str = match ba_commands.jv.get(res2, "skipped") {
+            .Some(sv) => match sv {
+                .List { items: items } => if items.len() == 1u64 { ba_commands.jv.str_or(items[0], "reason", "") } else { "" },
+                _ => "",
+            },
+            .None => "",
+        }
+        assert(sk_reason == "already_baked")
+
+        // Different preset must NOT silently reuse the water cache when overwrite=false
+        let gu3: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut gu3, "preset", ba_commands.jv.str_v("honey"))
+        ba_commands.jv.set(mut gu3, "sequence_dir", ba_commands.jv.str_v(seq_dir))
+        let p3: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p3, "kind", ba_commands.jv.str_v("FLUID"))
+        ba_commands.jv.set(mut p3, "solver", ba_commands.jv.str_v("GPU"))
+        ba_commands.jv.set(mut p3, "frame_start", ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut p3, "frame_end", ba_commands.jv.i32_v(2i32))
+        ba_commands.jv.set(mut p3, "gpu_fluid", gu3)
+        ba_commands.jv.set(mut p3, "overwrite", ba_commands.jv.bool_v(false))
+        let c_mis = call_err_code(reg, "bake.physics", p3, mut ctx)?
+        assert(c_mis == ba_protocol.ErrorCode.ValidationError)
+
+        // Disjoint frame range with a different preset must ALSO refuse to overwrite fluid.recipe
+        let gu3b: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut gu3b, "preset", ba_commands.jv.str_v("honey"))
+        ba_commands.jv.set(mut gu3b, "sequence_dir", ba_commands.jv.str_v(seq_dir))
+        let p3b: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p3b, "kind", ba_commands.jv.str_v("FLUID"))
+        ba_commands.jv.set(mut p3b, "solver", ba_commands.jv.str_v("GPU"))
+        ba_commands.jv.set(mut p3b, "frame_start", ba_commands.jv.i32_v(3i32))
+        ba_commands.jv.set(mut p3b, "frame_end", ba_commands.jv.i32_v(4i32))
+        ba_commands.jv.set(mut p3b, "gpu_fluid", gu3b)
+        ba_commands.jv.set(mut p3b, "overwrite", ba_commands.jv.bool_v(false))
+        let c_disj = call_err_code(reg, "bake.physics", p3b, mut ctx)?
+        assert(c_disj == ba_protocol.ErrorCode.ValidationError)
+
+        // Corrupt existing cache file must NOT be treated as absent and overwritten
+        let bad_dir: str = ba_commands.path.join(tmp, "fl_bad")
+        let bad_f: str = ba_commands.path.join(bad_dir, "fluid_0001.bfluid")
+        match ba_commands.path.ensure_parent(bad_f) { .Ok(_) => (), .Err(e) => return .Err(e.message) }
+        match ba_commands.path.write_text(bad_f, "corrupt-not-bfld") { .Ok(_) => (), .Err(_) => return .Err("h12 write bad") }
+        let gu4: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut gu4, "preset", ba_commands.jv.str_v("water"))
+        ba_commands.jv.set(mut gu4, "sequence_dir", ba_commands.jv.str_v(bad_dir))
+        let p4: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p4, "kind", ba_commands.jv.str_v("FLUID"))
+        ba_commands.jv.set(mut p4, "solver", ba_commands.jv.str_v("GPU"))
+        ba_commands.jv.set(mut p4, "frame_start", ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut p4, "frame_end", ba_commands.jv.i32_v(1i32))
+        ba_commands.jv.set(mut p4, "gpu_fluid", gu4)
+        ba_commands.jv.set(mut p4, "overwrite", ba_commands.jv.bool_v(false))
+        let c_bad = call_err_code(reg, "bake.physics", p4, mut ctx)?
+        assert(c_bad == ba_protocol.ErrorCode.ValidationError)
+        let bad_after = match ba_commands.path.read_text(bad_f) { .Ok(t) => t, .Err(_) => "" }
+        assert(bad_after == "corrupt-not-bfld")
 
         ba_commands.path.remove_tree_quiet(tmp)
         .Ok(())
@@ -953,6 +1081,78 @@ priv fn test_h15_remesh_and_h16_config_guard() -> Result<(), str> needs { ba_com
             }
         assert(qresp.mesh.uvs.len() == qresp.mesh.positions.len())
         assert(qresp.mesh.material_indices.len() == qresp.mesh.triangles.len())
+        let cg2 = ba_commands.dom.MeshGeometry.make_cube(2.0f32)
+        let qt2: Vec<[u32; 3]> = ba_commands.dom.MeshGeometry.triangulate(cg2).0
+        let qu_corner: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+        for _ci in 0..(qt2.len() * 3u64) { qu_corner.push([0.5f32, 0.25f32]) }
+        let qreq2 = ba_commands.svc.types.RemeshReq {
+            mesh: ba_commands.svc.types.TriMesh {
+                positions: cg2.positions.clone(),
+                triangles: qt2,
+                normals: Vec.new<[f32; 3]>(),
+                uvs: qu_corner,
+                material_indices: Vec.new<u32>(),
+            },
+            mode: "voxel",
+            voxel_size: 0.4f32,
+            adaptivity: 0.0f32,
+            smooth_iters: 0u32,
+            fix_poles: false,
+            smooth_shade: true,
+            preserve_volume: false,
+            isovalue: 0.0f32,
+        }
+        let qresp2 = match ba_commands.svc.gpu_geom.RemeshGpuSvc.remesh(qreq2) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("h15: corner-UV remesh failed"),
+        }
+        assert(qresp2.mesh.uvs.len() == qresp2.mesh.positions.len())
+        // Equal vertex and corner counts (unshared 36-vert cube) with permuted indices [2,0,1]
+        // and distinct UVs must respect uvs_per_corner=true vs false.
+        let cg3 = ba_commands.dom.MeshGeometry.make_cube(2.0f32)
+        let base_t = ba_commands.dom.MeshGeometry.triangulate(cg3).0
+        let up3 = Vec.new<[f32; 3]>()
+        let ut3 = Vec.new<[u32; 3]>()
+        let uu3 = Vec.new<[f32; 2]>()
+        for ti in 0..base_t.len() {
+            let b = up3.len().to_u32()
+            let t = base_t[ti]
+            // Store rotated so triangle [b+2, b+0, b+1] preserves winding (t[0], t[1], t[2]).
+            up3.push(cg3.positions[t[1].to_u64()])
+            up3.push(cg3.positions[t[2].to_u64()])
+            up3.push(cg3.positions[t[0].to_u64()])
+            ut3.push([b + 2u32, b, b + 1u32])
+            uu3.push([0.1f32, 0.0f32])
+            uu3.push([0.5f32, 0.0f32])
+            uu3.push([0.9f32, 0.0f32])
+        }
+        let r_corner = match ba_commands.svc.gpu_geom.RemeshGpuSvc.remesh(ba_commands.svc.types.RemeshReq {
+            mesh: ba_commands.svc.types.TriMesh {
+                positions: up3.clone(), triangles: ut3.clone(), normals: Vec.new<[f32; 3]>(),
+                uvs: uu3.clone(), material_indices: Vec.new<u32>(),
+            },
+            mode: "voxel", voxel_size: 0.4f32, adaptivity: 0.0f32, smooth_iters: 0u32,
+            fix_poles: false, smooth_shade: true, preserve_volume: false, isovalue: 0.0f32,
+            uvs_per_corner: true,
+        }) { .Ok(r) => r, .Err(_) => return .Err("h15: perm corner failed") }
+        let r_vert = match ba_commands.svc.gpu_geom.RemeshGpuSvc.remesh(ba_commands.svc.types.RemeshReq {
+            mesh: ba_commands.svc.types.TriMesh {
+                positions: up3, triangles: ut3, normals: Vec.new<[f32; 3]>(),
+                uvs: uu3, material_indices: Vec.new<u32>(),
+            },
+            mode: "voxel", voxel_size: 0.4f32, adaptivity: 0.0f32, smooth_iters: 0u32,
+            fix_poles: false, smooth_shade: true, preserve_volume: false, isovalue: 0.0f32,
+            uvs_per_corner: false,
+        }) { .Ok(r) => r, .Err(_) => return .Err("h15: perm vert failed") }
+        assert(r_corner.mesh.uvs.len() == r_vert.mesh.uvs.len() && r_corner.mesh.uvs.len() > 0u64)
+        let uv_diff = false
+        for k in 0..r_corner.mesh.uvs.len() {
+            if std.f32.abs(r_corner.mesh.uvs[k][0] - r_vert.mesh.uvs[k][0]) > 0.01f32 {
+                uv_diff = true
+                break
+            }
+        }
+        assert(uv_diff)
 
         // h16: config.set must refuse a bad device and notify 'updated' on good
         let p_cfg_bad: std.json.Value = ba_commands.jv.obj()
@@ -1031,6 +1231,14 @@ priv fn test_m1_m3_m4_m5_combined() -> Result<(), str> needs { ba_commands.svc.h
             .Err(_) => return .Err("m3: decode_exr must succeed on multilayer EXR"),
         }
         assert(img.channels.len() > 4u64)
+        let p_bad_pass = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_bad_pass, "path", ba_commands.jv.str_v(ba_commands.path.join(tmp, "bad_pass.exr")))
+        ba_commands.jv.set(mut p_bad_pass, "file_format", ba_commands.jv.str_v("OPEN_EXR_MULTILAYER"))
+        ba_commands.jv.set(mut p_bad_pass, "width", ba_commands.jv.u32_v(8u32))
+        ba_commands.jv.set(mut p_bad_pass, "height", ba_commands.jv.u32_v(8u32))
+        ba_commands.jv.set(mut p_bad_pass, "passes", ba_commands.jv.str_list_v(["diffuse_direct"]))
+        let c_bad_pass = call_err_code(reg, "render.frame", p_bad_pass, mut ctx)?
+        assert(c_bad_pass == ba_protocol.ErrorCode.InvalidState)
 
         // m4: job.wait semantics
         let local_id: str = ba_commands.handlers.jobs.create_local_job(mut ctx.state, "render.frame", .Some("rrt"), std.sys.Clock.now())
@@ -1044,6 +1252,11 @@ priv fn test_m1_m3_m4_m5_combined() -> Result<(), str> needs { ba_commands.svc.h
         let w2: std.json.Value = call_ok(reg, "job.wait", p_wait2, mut ctx)?
         let timed_out2: bool = ba_commands.jv.bool_or(w2, "timed_out", false)
         assert(timed_out2)
+        let p_wait_pos: std.json.Value = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p_wait_pos, "job_id", ba_commands.jv.str_v(local_id))
+        ba_commands.jv.set(mut p_wait_pos, "timeout_ms", ba_commands.jv.u64_v(5000u64))
+        let c_wait_pos: ba_protocol.ErrorCode = call_err_code(reg, "job.wait", p_wait_pos, mut ctx)?
+        assert(c_wait_pos == ba_protocol.ErrorCode.InvalidState)
 
         ba_commands.handlers.jobs.finish_local_job(mut ctx.state, local_id,
             Result.Ok(obj1("answer", ba_commands.jv.i64_v(42i64))), std.sys.Clock.now())
@@ -1065,10 +1278,17 @@ priv fn test_m1_m3_m4_m5_combined() -> Result<(), str> needs { ba_commands.svc.h
         for i in 0..600u64 {
             close_tags.push("</g>")
         }
-        let svg: str = "<svg xmlns=\"http://www.w3.org/2000/svg\">${open_tags}${close_tags}</svg>"
+        let svg: str = "<svg xmlns=\"http://www.w3.org/2000/svg\">${open_tags}<rect x=\"1\" y=\"2\" width=\"10\" height=\"5\"/>${close_tags}</svg>"
         let parse_r: Result<Vec<str>, ba_protocol.CommandError> =
             ba_commands.assets.svg.import_svg_str(mut ctx.engine, svg, "deep")
-        assert(parse_r.is_ok())
+        let created_deep = match parse_r {
+            .Ok(v) => v,
+            .Err(e) => return .Err("m5 deep svg: ${e.message}"),
+        }
+        assert(created_deep.len() >= 1u64)
+        let cyc_svg: str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><g id=\"a\"><use href=\"#a\"/></g></svg>"
+        let cyc_r = ba_commands.assets.svg.import_svg_str(mut ctx.engine, cyc_svg, "cyc")
+        assert(cyc_r.is_err())
 
         ba_commands.path.remove_tree_quiet(tmp)
         .Ok(())

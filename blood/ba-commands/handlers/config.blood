@@ -219,6 +219,9 @@ pub fn apply_update(mut cfg: ba_protocol.BaConfig, mut state: ba_commands.state.
     }
     if cycles_updated {
         if !ba_commands.jv.eq_ci(staged.cycles_device, "AUTO") && !ba_commands.jv.eq_ci(staged.cycles_device, "CPU") {
+            if persist && !apply_engine {
+                return .Err(ba_commands.jv.err_val_hint("Cannot persist named Cycles device '${staged.cycles_device}' without verifying it against the active renderer (apply_engine: false)", "Set apply_engine: true to verify before persisting, pass AUTO or CPU, or set persist: false."))
+            }
             if !device_in_list(staged.cycles_device, available_devices) {
                 if persist || apply_engine {
                     return .Err(ba_commands.jv.err_val_hint("Cycles device '${staged.cycles_device}' is not available on this machine", "Available devices: ${join_list(available_devices)} — pass AUTO or CPU, or set persist: false, apply_engine: false."))
@@ -226,12 +229,13 @@ pub fn apply_update(mut cfg: ba_protocol.BaConfig, mut state: ba_commands.state.
             }
         }
     }
-    cfg = staged
     if persist {
         let path: str = config_path(state)
-        persist_keys_to(path, cfg, changed)?
+        persist_keys_to(path, staged, changed)?
+        cfg = staged
         drop_overrides(mut state, changed)
     } else {
+        cfg = staged
         if changed.len() > 0 {
             record_overrides(mut state, updates)
         }

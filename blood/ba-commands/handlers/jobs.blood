@@ -494,7 +494,11 @@ pub fn handle_wait(mut ctx: ba_commands.state.CommandContext, params: std.json.V
                 .Ok(wait_view(info, false))
             } else {
                 match timeout_ms {
-                    .Some(_) => .Ok(wait_view(info, true)),
+                    .Some(ms) => if ms == 0u64 {
+                        .Ok(wait_view(info, true))
+                    } else {
+                        .Err(ba_commands.jv.err_state_hint("Cannot wait ${ms} ms on non-terminal local job '${id}' without an external JobSvc background runner.", "Pass timeout_ms: 0 to poll, or provide a live JobSvc layer."))
+                    },
                     .None => .Err(ba_commands.jv.err_state_hint("Cannot wait indefinitely on non-terminal local job '${id}' without an external JobSvc background runner.", "Pass timeout_ms: 0 to poll, or provide a live JobSvc layer."))
                 }
             }

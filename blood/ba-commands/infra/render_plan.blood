@@ -262,6 +262,16 @@ pub fn cancel_publication(
     ba_commands.svc.host.FarmSvc.publish_ack(root, session, false)
 }
 
+/// Acknowledge or withdraw publication on the original open stream returned by `run_scene`/`start_remote_render`.
+pub fn finish_publication(
+    root: str,
+    session: str,
+    pending: ba_commands.svc.types.FarmPendingPub,
+    accepted: bool,
+) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.FarmSvc } {
+    ba_commands.svc.host.FarmSvc.finish_publish(root, session, pending, accepted)
+}
+
 /// Record that a unit of `session` stayed on the ordinary local path for `reason`.
 pub fn local_only(
     root: str,

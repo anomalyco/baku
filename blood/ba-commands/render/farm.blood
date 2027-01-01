@@ -175,15 +175,38 @@ priv fn verify_frame(
     }
 }
 
+priv fn ack_farm_publish(
+    root: str,
+    session: str,
+    pending: Option<ba_commands.svc.types.FarmPendingPub>,
+    already_acked: bool,
+    accepted: bool,
+) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.FarmSvc } {
+    let ref_opt: Option<std.json.Value> = match pending {
+        .Some(pp) => ba_commands.svc.host.FarmSvc.finish_publish(root, session, pp, accepted)?,
+        .None => {
+            if !already_acked && root.len() > 0u64 {
+                ba_commands.svc.host.FarmSvc.publish_ack(root, session, accepted)?
+            } else {
+                .None
+            }
+        },
+    }
+    if accepted {
+        if ref_opt is .Some(refu) {
+            return .Err(ba_commands.jv.err_state("Farm broker refused publication").with_details(refu))
+        }
+    }
+    .Ok(())
+}
+
 priv fn stage_sequence_frames(
     mut ctx: ba_commands.state.CommandContext,
     root: str,
-    session: str,
     out_dir: str,
     frames: Vec<(i32, Vec<u8>)>,
     dims: [u32; 2],
     fmt: FarmFrameFormat,
-    already_acked: bool,
 ) -> Result<Vec<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     ensure_dir(out_dir)?
     let stage_dir = prepare_stage_dir(mut ctx)?
@@ -199,21 +222,18 @@ priv fn stage_sequence_frames(
         write_stage_file(stage_path, frames[i].1.view_of())?
         let entry = ba_commands.jv.obj()
         ba_commands.jv.set(mut entry, "frame", move ba_commands.jv.i32_v(frame))
-        ba_commands.jv.set(mut entry, "bytes", move ba_commands.jv.u64_v(frames[i].1.len()))
         ba_commands.jv.set(mut entry, "path", move ba_commands.jv.str_v(target))
         staged.push(StagedFile { stage: stage_path, target: target })
         summaries.push(entry)
     }
-    publish_staged(mut ctx, root, session, move staged, already_acked)?
+    publish_staged(mut ctx, root, move staged)?
     .Ok(summaries)
 }
 
 priv fn publish_staged(
     mut ctx: ba_commands.state.CommandContext,
     root: str,
-    session: str,
     move outputs: Vec<StagedFile>,
-    already_acked: bool,
 ) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     if root.len() > 0u64 {
         let count = outputs.len()
@@ -221,19 +241,7 @@ priv fn publish_staged(
         for f in outputs {
             pairs.push((f.stage.clone(), f.target.clone()))
         }
-        match publish_with_retirement(root, pairs, Vec.new<str>()) {
-            .Ok(_) => {
-                if already_acked {
-                    .Ok(())
-                } else {
-                    match ba_commands.svc.host.FarmSvc.publish_ack(root, session, true) {
-                        .Ok(_) => .Ok(())
-                        .Err(e) => .Err(e)
-                    }
-                }
-            }
-            .Err(e) => .Err(e)
-        }
+        publish_with_retirement(root, pairs, Vec.new<str>())
     } else {
         for f in outputs {
             let data = match ba_commands.path.read_bytes(f.stage) {
@@ -396,15 +404,30 @@ pub fn run_farm_sequence(
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }
-    check_publish_refusal(outcome)?
+    let pending = outcome.pending_pub
+    let already_acked = outcome.published_acked
+    match check_publish_refusal(outcome) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _ = ack_farm_publish(root, session, pending, already_acked, false)
+            return .Err(e)
+        },
+    }
     let rendered_count = outcome.images.len()
     let requested_count = spec.frames.len()
     if rendered_count == 0u64 && requested_count > 0u64 {
+        let _ = ack_farm_publish(root, session, pending, already_acked, false)
         return .Err(ba_commands.jv.err_state("Farm broker returned no verified frame image bytes"))
     }
-    let already_acked = outcome.published_acked
     let device = farm_device_of(outcome, spec)
-    let summaries = stage_sequence_frames(mut ctx, root, session, out_dir, outcome.images, dims, fmt, already_acked)?
+    let summaries = match stage_sequence_frames(mut ctx, root, out_dir, outcome.images, dims, fmt) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = ack_farm_publish(root, session, pending, already_acked, false)
+            return .Err(e)
+        },
+    }
+    ack_farm_publish(root, session, pending, already_acked, true)?
     let now = std.sys.Clock.now()
     let elapsed = ba_commands.jv.elapsed_ns(started, now)
     let result = ba_commands.jv.obj()
@@ -415,8 +438,12 @@ pub fn run_farm_sequence(
     ba_commands.jv.set(mut result, "engine", move ba_commands.jv.str_v("CYCLES"))
     ba_commands.jv.set(mut result, "samples", move ba_commands.jv.i64_v(spec.recipe.samples.to_i64()))
     let res = ba_commands.jv.arr()
-    ba_commands.jv.push(mut res, move ba_commands.jv.u32_v(dims[0]))
-    ba_commands.jv.push(mut res, move ba_commands.jv.u32_v(dims[1]))
+    let rw = if spec.recipe.width > 0u32 { spec.recipe.width } else { dims[0] }
+    let rh = if spec.recipe.height > 0u32 { spec.recipe.height } else { dims[1] }
+    let rp = if spec.recipe.percentage > 0u32 { spec.recipe.percentage } else { 100u32 }
+    ba_commands.jv.push(mut res, move ba_commands.jv.u32_v(rw))
+    ba_commands.jv.push(mut res, move ba_commands.jv.u32_v(rh))
+    ba_commands.jv.push(mut res, move ba_commands.jv.u32_v(rp))
     ba_commands.jv.set(mut result, "resolution", move res)
     ba_commands.jv.set(mut result, "device", move ba_commands.jv.str_v(device))
     ba_commands.jv.set(mut result, "file_format", move ba_commands.jv.str_v(fmt.as_str()))
@@ -454,46 +481,7 @@ pub fn run_farm_frame(
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }
-    check_publish_refusal(outcome)?
-    if outcome.images.is_empty() && !spec.frames.is_empty() {
-        return .Err(ba_commands.jv.err_state("Farm broker returned no verified frame image bytes"))
-    }
-    let picked = match outcome.images.get_cloned(0u64) {
-        .Some(v) => v
-        .None => return .Err(ba_commands.jv.err_blender("The farm returned no frame for the still render").with_hint("Check the Blender console for render errors and retry."))
-    }
-    let (frame, bytes) = picked
-    verify_frame(fmt, dims, bytes.view_of())?
-    let already_acked = outcome.published_acked
-    let device = farm_device_of(outcome, spec)
-    ba_commands.path.ensure_parent(out_path)?
-    let stage_dir = prepare_stage_dir(mut ctx)?
-    let stage_name = "still.${fmt.extension()}"
-    let stage_path = ba_commands.path.join(stage_dir, stage_name)
-    write_stage_file(stage_path, bytes.view_of())?
-    let staged: Vec<StagedFile> = Vec.with_capacity<StagedFile>(1u64)
-    staged.push(StagedFile { stage: stage_path, target: out_path.clone() })
-    publish_staged(mut ctx, root, session, move staged, already_acked)?
-    let img = match ba_commands.svc.media.ImagingSvc.decode_rgba8(bytes.view_of()) {
-        .Ok(v) => v
-        .Err(msg) => return .Err(ba_commands.jv.err_state("Could not decode the farm frame: ${msg}"))
-    }
-    let stats = ba_commands.render.image.image_stats_json(img)
-    let now = std.sys.Clock.now()
-    let elapsed = ba_commands.jv.elapsed_ns(started, now)
-    let elapsed_ms = ba_commands.jv.ns_to_ms(elapsed)
-    let result = ba_commands.jv.obj()
-    ba_commands.jv.set(mut result, "path", move ba_commands.jv.str_v(out_path))
-    ba_commands.jv.set(mut result, "frame", move ba_commands.jv.i32_v(frame))
-    ba_commands.jv.set(mut result, "width", move ba_commands.jv.u32_v(dims[0]))
-    ba_commands.jv.set(mut result, "height", move ba_commands.jv.u32_v(dims[1]))
-    ba_commands.jv.set(mut result, "bytes", move ba_commands.jv.u64_v(bytes.len()))
-    ba_commands.jv.set(mut result, "render_ms", move ba_commands.jv.f64_v(elapsed_ms))
-    ba_commands.jv.set(mut result, "elapsed_ms", move ba_commands.jv.f64_v(elapsed_ms))
-    ba_commands.jv.set(mut result, "engine", move ba_commands.jv.str_v("CYCLES"))
-    ba_commands.jv.set(mut result, "device", move ba_commands.jv.str_v(device))
-    ba_commands.jv.set(mut result, "file_format", move ba_commands.jv.str_v(fmt.as_str()))
-    ba_commands.jv.set(mut result, "stats", move stats)
+    let result = finalize_still_outcome(mut ctx, root, session, spec, outcome, out_path, dims, fmt, started)?
     .Ok(.Some(result))
 }
 
@@ -524,15 +512,141 @@ pub fn run_farm_sheet(
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }
-    check_publish_refusal(outcome)?
+    let pending = outcome.pending_pub
+    let already_acked = outcome.published_acked
+    match check_publish_refusal(outcome) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _ = ack_farm_publish(root, session, pending, already_acked, false)
+            return .Err(e)
+        },
+    }
     if outcome.images.is_empty() && !spec.frames.is_empty() {
+        let _ = ack_farm_publish(root, session, pending, already_acked, false)
         return .Err(ba_commands.jv.err_state("Farm broker returned no verified frame image bytes"))
     }
     let count = outcome.images.len()
     for i in 0..count {
-        verify_frame(.Png, dims, outcome.images[i].1.view_of())?
+        match verify_frame(.Png, dims, outcome.images[i].1.view_of()) {
+            .Ok(_) => (),
+            .Err(e) => {
+                let _ = ack_farm_publish(root, session, pending, already_acked, false)
+                return .Err(e)
+            },
+        }
     }
+    ack_farm_publish(root, session, pending, already_acked, true)?
     .Ok(.Some(outcome.images))
+}
+
+priv fn stage_and_write_still(
+    mut ctx: ba_commands.state.CommandContext,
+    root: str,
+    out_path: str,
+    bytes: [u8],
+    dims: [u32; 2],
+    fmt: FarmFrameFormat,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    verify_frame(fmt, dims, bytes)?
+    let img = match ba_commands.svc.media.ImagingSvc.decode_rgba8(bytes) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(ba_commands.jv.err_state("Could not decode the farm frame: ${msg}"))
+    }
+    let stats = ba_commands.render.image.image_stats_json(img)
+    ba_commands.path.ensure_parent(out_path)?
+    let stage_dir = prepare_stage_dir(mut ctx)?
+    let stage_name = "still.${fmt.extension()}"
+    let stage_path = ba_commands.path.join(stage_dir, stage_name)
+    write_stage_file(stage_path, bytes)?
+    let staged: Vec<StagedFile> = Vec.with_capacity<StagedFile>(1u64)
+    staged.push(StagedFile { stage: stage_path, target: out_path.clone() })
+    publish_staged(mut ctx, root, move staged)?
+    .Ok(stats)
+}
+
+priv fn finalize_still_outcome(
+    mut ctx: ba_commands.state.CommandContext,
+    root: str,
+    session: str,
+    spec: ba_farm.RunSpec,
+    outcome: ba_commands.svc.types.FarmRunOutcome,
+    out_path: str,
+    dims: [u32; 2],
+    fmt: FarmFrameFormat,
+    started: u64,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let pending = outcome.pending_pub
+    let already_acked = outcome.published_acked
+    match check_publish_refusal(outcome) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _ = ack_farm_publish(root, session, pending, already_acked, false)
+            return .Err(e)
+        },
+    }
+    if outcome.images.is_empty() && !spec.frames.is_empty() {
+        let _ = ack_farm_publish(root, session, pending, already_acked, false)
+        return .Err(ba_commands.jv.err_state("Farm broker returned no verified frame image bytes"))
+    }
+    let picked = match outcome.images.get_cloned(0u64) {
+        .Some(v) => v
+        .None => {
+            let _ = ack_farm_publish(root, session, pending, already_acked, false)
+            return .Err(ba_commands.jv.err_blender("The farm returned no frame for the still render").with_hint("Check the Blender console for render errors and retry."))
+        }
+    }
+    let (frame, bytes) = picked
+    let device = farm_device_of(outcome, spec)
+    let stats = match stage_and_write_still(mut ctx, root, out_path, bytes.view_of(), dims, fmt) {
+        .Ok(st) => st,
+        .Err(e) => {
+            let _ = ack_farm_publish(root, session, pending, already_acked, false)
+            return .Err(e)
+        },
+    }
+    ack_farm_publish(root, session, pending, already_acked, true)?
+    let now = std.sys.Clock.now()
+    let elapsed = ba_commands.jv.elapsed_ns(started, now)
+    let elapsed_ms = ba_commands.jv.ns_to_ms(elapsed)
+    let result = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "path", move ba_commands.jv.str_v(out_path))
+    ba_commands.jv.set(mut result, "frame", move ba_commands.jv.i32_v(frame))
+    ba_commands.jv.set(mut result, "width", move ba_commands.jv.u32_v(dims[0]))
+    ba_commands.jv.set(mut result, "height", move ba_commands.jv.u32_v(dims[1]))
+    ba_commands.jv.set(mut result, "bytes", move ba_commands.jv.u64_v(bytes.len()))
+    ba_commands.jv.set(mut result, "render_ms", move ba_commands.jv.f64_v(elapsed_ms))
+    ba_commands.jv.set(mut result, "elapsed_ms", move ba_commands.jv.f64_v(elapsed_ms))
+    ba_commands.jv.set(mut result, "engine", move ba_commands.jv.str_v("CYCLES"))
+    ba_commands.jv.set(mut result, "device", move ba_commands.jv.str_v(device))
+    ba_commands.jv.set(mut result, "file_format", move ba_commands.jv.str_v(fmt.as_str()))
+    ba_commands.jv.set(mut result, "stats", move stats)
+    .Ok(result)
+}
+
+/// Run a pinned remote scene still render and publish it to the exact `out_path`.
+pub fn run_remote_pinned_frame(
+    mut ctx: ba_commands.state.CommandContext,
+    pin: ba_farm.RemoteScenePin,
+    spec: ba_farm.RunSpec,
+    out_path: str,
+    fmt: FarmFrameFormat,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let root = match farm_root(ctx) {
+        .Some(r) => r
+        .None => return .Err(ba_commands.jv.err_state("Farm runtime root is not configured").with_hint("Set farm rendering up and retry the remote scene render."))
+    }
+    let session = ctx.state.session_id
+    let dims = match ba_commands.farm_abi.recipe_dimensions(spec.recipe) {
+        .Some(d) => d
+        .None => return .Err(ba_commands.jv.err_val("The farm recipe is not renderable"))
+    }
+    let pin_bytes = match ba_commands.farm_abi.remote_run.encode_pin_le(pin) {
+        .Ok(b) => b
+        .Err(msg) => return .Err(ba_commands.jv.err_state("Could not encode remote scene pin: ${msg}"))
+    }
+    let started = std.sys.Clock.now()
+    let outcome = ba_commands.svc.host.FarmSvc.start_remote_render(root, session, pin_bytes.view_of(), spec)?
+    finalize_still_outcome(mut ctx, root, session, spec, outcome, out_path, dims, fmt, started)
 }
 
 /// Run a pinned remote scene render and publish its frames into `out_dir`.
@@ -562,15 +676,30 @@ pub fn run_remote_pinned(
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }
-    check_publish_refusal(outcome)?
+    let pending = outcome.pending_pub
+    let already_acked = outcome.published_acked
+    match check_publish_refusal(outcome) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _ = ack_farm_publish(root, session, pending, already_acked, false)
+            return .Err(e)
+        },
+    }
     let rendered_count = outcome.images.len()
     let requested_count = spec.frames.len()
     if rendered_count == 0u64 && requested_count > 0u64 {
+        let _ = ack_farm_publish(root, session, pending, already_acked, false)
         return .Err(ba_commands.jv.err_state("Farm broker returned no verified frame image bytes"))
     }
-    let already_acked = outcome.published_acked
     let device = farm_device_of(outcome, spec)
-    let summaries = stage_sequence_frames(mut ctx, root, session, out_dir, outcome.images, dims, fmt, already_acked)?
+    let summaries = match stage_sequence_frames(mut ctx, root, out_dir, outcome.images, dims, fmt) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = ack_farm_publish(root, session, pending, already_acked, false)
+            return .Err(e)
+        },
+    }
+    ack_farm_publish(root, session, pending, already_acked, true)?
     let now = std.sys.Clock.now()
     let elapsed = ba_commands.jv.elapsed_ns(started, now)
     let result = ba_commands.jv.obj()
@@ -581,8 +710,12 @@ pub fn run_remote_pinned(
     ba_commands.jv.set(mut result, "engine", move ba_commands.jv.str_v("CYCLES"))
     ba_commands.jv.set(mut result, "samples", move ba_commands.jv.i64_v(spec.recipe.samples.to_i64()))
     let res = ba_commands.jv.arr()
-    ba_commands.jv.push(mut res, move ba_commands.jv.u32_v(dims[0]))
-    ba_commands.jv.push(mut res, move ba_commands.jv.u32_v(dims[1]))
+    let rw = if spec.recipe.width > 0u32 { spec.recipe.width } else { dims[0] }
+    let rh = if spec.recipe.height > 0u32 { spec.recipe.height } else { dims[1] }
+    let rp = if spec.recipe.percentage > 0u32 { spec.recipe.percentage } else { 100u32 }
+    ba_commands.jv.push(mut res, move ba_commands.jv.u32_v(rw))
+    ba_commands.jv.push(mut res, move ba_commands.jv.u32_v(rh))
+    ba_commands.jv.push(mut res, move ba_commands.jv.u32_v(rp))
     ba_commands.jv.set(mut result, "resolution", move res)
     ba_commands.jv.set(mut result, "device", move ba_commands.jv.str_v(device))
     ba_commands.jv.set(mut result, "file_format", move ba_commands.jv.str_v(fmt.as_str()))

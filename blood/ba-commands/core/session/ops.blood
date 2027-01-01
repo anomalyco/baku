@@ -561,7 +561,7 @@ pub fn handle_open(mut ctx: ba_commands.state.CommandContext, params: std.json.V
 
     let lineage = ba_commands.svc.media.EditSvc.check_lineage(file)?
     let managed = lineage.managed
-    let want_ro = read_only || lineage.read_only
+    let want_ro = read_only || lineage.read_only || ctx.state.render_replica
     let stale = lineage.stale_path.clone()
     let source_path_opt = lineage.source_path.clone()
     let source_hash = lineage.source_hash.clone()

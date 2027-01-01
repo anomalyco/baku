@@ -510,6 +510,15 @@ priv fn exr_multilayer_from_output(
                 half: false,
             })
             depth_done = true
+            found = true
+        }
+        let low = ba_commands.jv.lower(canon)
+        let in_combined = low == "combined" || low == "beauty" || low == "alpha"
+        if !found && !in_combined && !(canon == "Depth" && depth_done) {
+            return .Err(ba_commands.jv.err_state_hint(
+                "Requested render pass '${passes[pi]}' was not produced by the active render backend",
+                "Omit '${passes[pi]}' or provide a live render backend that emits that AOV.",
+            ))
         }
     }
     .Ok(exr)
@@ -796,6 +805,8 @@ priv fn render_body(
                 lc.border = ov.border
                 lc.crop_to_border = ov.crop_to_border
                 lc.camera = cam_opt.clone()
+                lc.view_matrix = ov.view_matrix
+                lc.proj_matrix = ov.proj_matrix
                 lc.passes = ov.passes.clone()
                 lc.denoiser = denoiser_name
                 match ba_commands.svc.core.CoreSvc.render_cycles(ctx.engine, lc) {

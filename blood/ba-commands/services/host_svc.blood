@@ -316,6 +316,7 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock } {
     let done = false
     let out_dev: Option<str> = .None
     let published_acked = false
+    let pending_pub: Option<ba_commands.svc.types.FarmPendingPub> = .None
     let total_ms: f64 = 0.0
     while !done {
         let rr: Result<Option<ba_farm.IpcReply>, ba_farm.FarmError> = try ba_farm.ipc_client_next_reply(c, 1000u64)
@@ -362,18 +363,16 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock } {
                             .None => {
                                 for i in 0u64..images.len() {
                                     if images[i].1.len() == 0u64 {
+                                        let _: Result<Option<ba_farm.BrokerRefusal>, ba_farm.FarmError> = try ba_farm.ipc_client_send_published(c, false)
                                         return .Err(ba_commands.jv.err_state("farm broker rendered an empty frame image"))
                                     }
                                 }
-                                let pr: Result<Option<ba_farm.BrokerRefusal>, ba_farm.FarmError> = try ba_farm.ipc_client_send_published(c, true)
-                                match pr {
-                                    .Err(e) => return .Err(farm_ipc_err("sending publisher ack", ba_farm.FarmError.format(e))),
-                                    .Ok(opt) => match opt {
-                                        .Some(r) => return .Err(refusal_err(r)),
-                                        .None => (),
-                                    },
-                                }
-                                published_acked = true
+                                pending_pub = .Some(ba_commands.svc.types.FarmPendingPub {
+                                    fd: c.stream.fd,
+                                    is_local: c.stream.is_local,
+                                    is_bfi1: false,
+                                })
+                                published_acked = false
                                 out_dev = match dev {
                                     .Some(d) => .Some(ba_farm.Device.to_str(d)),
                                     .None => .None,
@@ -386,6 +385,7 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock } {
                         match refu {
                             .Some(r) => return .Err(refusal_err(r)),
                             .None => {
+                                published_acked = true
                                 out_dev = match dev {
                                     .Some(d) => .Some(ba_farm.Device.to_str(d)),
                                     .None => .None,
@@ -407,6 +407,7 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock } {
         images: images,
         published_acked: published_acked,
         publish_refusal: .None,
+        pending_pub: pending_pub,
         warnings: warnings,
     })
 }
@@ -583,6 +584,7 @@ needs { ba_farm.FarmOs, std.sys.Clock } {
     let images = Vec.new<(i32, Vec<u8>)>()
     let out_dev: Option<str> = .None
     let published_acked = false
+    let pending_pub: Option<ba_commands.svc.types.FarmPendingPub> = .None
     let total_ms: f64 = 0.0
     while !done {
         match recv_bfi1_frame(c) {
@@ -601,14 +603,17 @@ needs { ba_farm.FarmOs, std.sys.Clock } {
                     if body.len() != 32u64 {
                         return .Err(ba_commands.jv.err_state("verified frame BFI1 body must be exactly 32 bytes"))
                     }
-                    let frame_raw = body[4].to_u64() + body[5].to_u64() * 256u64 + body[6].to_u64() * 65536u64 + body[7].to_u64() * 16777216u64
-                    let frame = frame_raw.to_i32()
-                    let png_len = body[12].to_u64() + body[13].to_u64() * 256u64 + body[14].to_u64() * 65536u64 + body[15].to_u64() * 16777216u64 + body[16].to_u64() * 4294967296u64 + body[17].to_u64() * 1099511627776u64 + body[18].to_u64() * 281474976710656u64 + body[19].to_u64() * 72057594037927936u64
-                    let elapsed_ms = body[20].to_u64() + body[21].to_u64() * 256u64 + body[22].to_u64() * 65536u64 + body[23].to_u64() * 16777216u64 + body[24].to_u64() * 4294967296u64 + body[25].to_u64() * 1099511627776u64 + body[26].to_u64() * 281474976710656u64 + body[27].to_u64() * 72057594037927936u64
-                    let img_r: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.ipc_raw_read(c.stream, png_len)
-                    let img = match img_r {
-                        .Ok(v) => v,
-                        .Err(e) => return .Err(farm_ipc_err("reading a verified frame image", ba_farm.FarmError.format(e))),
+                    let frame = std.bytes.load_i32_le(body.view_of(), 4u64)
+                    let png_len = std.bytes.load_u64_le(body.view_of(), 12u64)
+                    let elapsed_ms = std.bytes.load_u64_le(body.view_of(), 20u64)
+                    let img = if png_len > 0u64 {
+                        let img_r: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.ipc_raw_read(c.stream, png_len)
+                        match img_r {
+                            .Ok(v) => v,
+                            .Err(e) => return .Err(farm_ipc_err("reading a verified frame image", ba_farm.FarmError.format(e))),
+                        }
+                    } else {
+                        Vec.new<u8>()
                     }
                     if img.len() != png_len {
                         return .Err(ba_commands.jv.err_state("farm broker closed the stream during a verified frame image"))
@@ -623,13 +628,15 @@ needs { ba_farm.FarmOs, std.sys.Clock } {
                             .None => (),
                         }
                     }
-                    let ack: [u8; 1] = [1u8]
-                    match send_bfi1_frame(c, ba_farm.ipcb_TAG_PUBLISHED, ack) {
-                        .Ok(_) => (),
-                        .Err(e) => return .Err(e),
-                    }
-                    published_acked = true
+                    pending_pub = .Some(ba_commands.svc.types.FarmPendingPub {
+                        fd: c.stream.fd,
+                        is_local: c.stream.is_local,
+                        is_bfi1: true,
+                    })
+                    published_acked = false
+                    done = true
                 } else if tag == ba_farm.ipcb_TAG_COMPLETE {
+                    published_acked = true
                     done = true
                 } else {
                     return .Err(ba_commands.jv.err_state("unexpected BFI1 frame during remote start"))
@@ -646,6 +653,7 @@ needs { ba_farm.FarmOs, std.sys.Clock } {
         images: images,
         published_acked: published_acked,
         publish_refusal: .None,
+        pending_pub: pending_pub,
         warnings: Vec.new<str>(),
     })
 }
@@ -844,6 +852,7 @@ pub service FarmSvc default FarmSvc.Off {
     fn start_remote_render(root: str, session: str, pin_bytes: [u8], spec: ba_farm.RunSpec) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>;
     fn pull_remote_scene(root: str, session: str, pin_bytes: [u8], dest_path: str) -> Result<(u64, [u8; 32]), ba_protocol.CommandError>;
     fn publish_ack(root: str, session: str, published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError>;
+    fn finish_publish(root: str, session: str, pending: ba_commands.svc.types.FarmPendingPub, published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError>;
     fn local_only(root: str, session: str, reason: str) -> ();
 }
 
@@ -876,6 +885,9 @@ pub layer FarmSvc.Off: FarmSvc {
         .Err(ba_commands.jv.err_state("farm service is disabled"))
     }
     fn publish_ack(_root: str, _session: str, _published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError> {
+        .Ok(.None)
+    }
+    fn finish_publish(_root: str, _session: str, _pending: ba_commands.svc.types.FarmPendingPub, _published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError> {
         .Ok(.None)
     }
     fn local_only(_root: str, _session: str, _reason: str) -> () {
@@ -933,7 +945,13 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.Su
         let c = farm_connect(root, session)?
         let (_, gen_raw) = resolve_scope_gen(root, session)
         let res = run_scene_live(c, scope, gen_raw, spec, scene_bytes, scene_label)
-        close_client(c)
+        let keep_open = match res {
+            .Ok(o) => o.pending_pub.is_some(),
+            .Err(_) => false,
+        }
+        if !keep_open {
+            close_client(c)
+        }
         res
     }
     fn run_remote_program(root: str, session: str, _worker: Option<str>, spec_bytes: [u8], bundle_path: str) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError> {
@@ -952,7 +970,13 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.Su
         let c = farm_connect(root, session)?
         let (rscope, gen_raw) = resolve_scope_gen(root, session)
         let res = start_remote_live(c, rscope, gen_raw, pin_bytes, spec)
-        close_client(c)
+        let keep_open = match res {
+            .Ok(o) => o.pending_pub.is_some(),
+            .Err(_) => false,
+        }
+        if !keep_open {
+            close_client(c)
+        }
         res
     }
     fn pull_remote_scene(root: str, session: str, pin_bytes: [u8], dest_path: str) -> Result<(u64, [u8; 32]), ba_protocol.CommandError> {
@@ -998,6 +1022,74 @@ needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.Su
                 .Some(r) => .Ok(.Some(refusal_json(r))),
                 .None => .Ok(.None),
             },
+        }
+    }
+    fn finish_publish(root: str, session: str, pending: ba_commands.svc.types.FarmPendingPub, published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError> {
+        let c = ba_farm.IpcClient {
+            root: root.clone(),
+            session: session.clone(),
+            stream: ba_farm.IpcStream { fd: pending.fd, is_local: pending.is_local },
+        }
+        if !pending.is_bfi1 {
+            let pr: Result<Option<ba_farm.BrokerRefusal>, ba_farm.FarmError> = try ba_farm.ipc_client_send_published(c, published)
+            close_client(c)
+            return match pr {
+                .Err(e) => .Err(farm_ipc_err("sending publisher ack", ba_farm.FarmError.format(e))),
+                .Ok(opt) => match opt {
+                    .Some(r) => .Ok(.Some(refusal_json(r))),
+                    .None => .Ok(.None),
+                },
+            }
+        }
+        let ack: [u8; 1] = [if published { 1u8 } else { 0u8 }]
+        match send_bfi1_frame(c, ba_farm.ipcb_TAG_PUBLISHED, ack) {
+            .Ok(_) => (),
+            .Err(e) => {
+                close_client(c)
+                return .Err(e)
+            },
+        }
+        let done = false
+        let refusal_msg: Option<str> = .None
+        while !done {
+            match recv_bfi1_frame(c) {
+                .Err(e) => {
+                    close_client(c)
+                    return if published { .Err(e) } else { .Ok(.None) }
+                },
+                .Ok(pair) => {
+                    let tag = pair.0
+                    let body = pair.1
+                    if tag == ba_farm.ipcb_TAG_HEARTBEAT {
+                        match send_client_alive(c) {
+                            .Ok(_) => (),
+                            .Err(e) => {
+                                close_client(c)
+                                return .Err(e)
+                            },
+                        }
+                    } else if tag == ba_farm.ipcb_TAG_COMPLETE {
+                        done = true
+                    } else if tag == ba_farm.ipcb_TAG_REFUSED {
+                        refusal_msg = .Some(refused_text(body.view_of()))
+                        done = true
+                    } else {
+                        close_client(c)
+                        return .Err(ba_commands.jv.err_state("unexpected BFI1 frame while awaiting publication completion"))
+                    }
+                },
+            }
+        }
+        close_client(c)
+        match refusal_msg {
+            .Some(msg) => if published {
+                let ro = ba_commands.jv.obj()
+                ba_commands.jv.set(mut ro, "reason", ba_commands.jv.str_v(msg))
+                .Ok(.Some(ro))
+            } else {
+                .Ok(.None)
+            },
+            .None => .Ok(.None),
         }
     }
     fn local_only(root: str, session: str, reason: str) -> () {

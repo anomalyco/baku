@@ -289,6 +289,55 @@ priv fn resolve_fps(
     }
 }
 
+// PRIVATE: binary 40-byte recipe stamp (BFR1 magic + version 1 + BLAKE3-256).
+priv fn fluid_recipe_stamp(
+    mode: str,
+    preset: str,
+    frame_start: i32,
+    frame_end: i32,
+    fps: f32,
+    cell_size: f32,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    meshing: ba_commands.svc.types.MeshingConfig,
+    seed: u64,
+    objects: [str],
+) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    w.put_raw(b"BFR1/recipe")
+    let _ = frame_start
+    let _ = frame_end
+    w.lp_str(mode)
+    w.lp_str(preset)
+    w.put_f32_le(fps)
+    w.put_f32_le(cell_size)
+    for i in 0..3u64 { w.put_f32_le(domain_min[i]) }
+    for i in 0..3u64 { w.put_f32_le(domain_max[i]) }
+    w.put_f32_le(meshing.voxel_scale)
+    w.put_u32_le(meshing.sdf_smoothing_iters)
+    match meshing.closing_iters {
+        .Some(ci) => { w.put_u8(1u8); w.put_u32_le(ci) },
+        .None => w.put_u8(0u8),
+    }
+    w.put_u8(if meshing.cull_interior_cavities { 1u8 } else { 0u8 })
+    w.put_f32_le(meshing.simplify_error_voxels)
+    w.put_f32_le(meshing.particle_radius_scale)
+    w.put_f32_le(meshing.iso_level)
+    w.put_u8(if meshing.emit_ballistic_spheres { 1u8 } else { 0u8 })
+    w.put_u64_le(seed)
+    w.put_u64_le(objects.len())
+    for i in 0..objects.len() { w.lp_str(objects[i]) }
+    let payload = ba_commands.jv.BinWriter.into_vec(move w)
+    let h = std.hash.Blake3.new()
+    h.update(payload.view_of())
+    let digest = h.finish()
+    let out = ba_commands.jv.BinWriter.new()
+    out.put_raw(b"BFR1")
+    out.put_u32_le(1u32)
+    out.put_raw(digest)
+    ba_commands.jv.BinWriter.into_vec(move out)
+}
+
 // PRIVATE: an existing cache frame is reusable only if it parses as a v2 BFLD.
 priv fn bfld_v2_cache_ready(path: str) -> bool
     needs { ba_commands.svc.host.CmdEnv } {
@@ -395,15 +444,35 @@ priv fn run_gpu_fluid_bake(
     let meshing: ba_commands.svc.types.MeshingConfig = parse_meshing_config(gpu_fluid)?
     let closing_iters: u32 = meshing.effective_closing_iters()
 
-    // Honor overwrite: never silently replace an existing fluid cache.
+    let recipe_path: str = ba_commands.path.join(output_dir, "fluid.recipe")
+    let recipe_stamp: Vec<u8> = fluid_recipe_stamp(
+        mode, preset, frame_start, frame_end, fps, cell_size,
+        domain_min, domain_max, meshing, seed.to_u64(), objects,
+    )
+
+    // Honor overwrite: never silently replace or reuse a mismatched/corrupt fluid cache.
     if !overwrite {
         let existing: u64 = 0u64
+        let stray_sidecar: bool = false
         let scan: i32 = frame_start
         while scan <= frame_end {
             let spad: str = ba_commands.jv.fmt_i32_pad(scan, 4u64)
             let spath: str = ba_commands.path.join(output_dir, "fluid_${spad}.bfluid")
-            if bfld_v2_cache_ready(spath) {
+            if ba_commands.path.exists(spath) {
+                if !bfld_v2_cache_ready(spath) {
+                    return .Err(ba_commands.jv.err_val_hint(
+                        "fluid bake: existing cache file '${spath}' is invalid or unreadable; refusing to overwrite",
+                        "Set overwrite: true to replace the existing fluid cache frames.",
+                    ))
+                }
                 existing = existing + 1u64
+            } else {
+                let sc_path: str = ba_commands.path.join(output_dir, "fluid_${spad}.scalars")
+                let sp_path: str = ba_commands.path.join(output_dir, "spray_${spad}.bfluid")
+                let sps_path: str = ba_commands.path.join(output_dir, "spray_${spad}.scalars")
+                if ba_commands.path.exists(sc_path) || ba_commands.path.exists(sp_path) || ba_commands.path.exists(sps_path) {
+                    stray_sidecar = true
+                }
             }
             scan = scan + 1i32
         }
@@ -412,13 +481,35 @@ priv fn run_gpu_fluid_bake(
         } else {
             0u64
         }
-        if existing > 0u64 && existing < wanted {
+        if stray_sidecar || (existing > 0u64 && existing < wanted) {
             return .Err(ba_commands.jv.err_val_hint(
                 "fluid bake: partial fluid cache already exists in output_dir",
                 "Set overwrite: true to replace the existing fluid cache frames.",
             ))
         }
+        if ba_commands.path.exists(recipe_path) {
+            let dir_stamp_ok: bool = match ba_commands.path.read_bytes(recipe_path) {
+                .Ok(prev) => ba_commands.jv.bytes_eq(prev.view_of(), recipe_stamp.view_of()),
+                .Err(_) => false,
+            }
+            if !dir_stamp_ok {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "fluid bake: existing fluid cache in output_dir has a different or unverified recipe",
+                    "Set overwrite: true to replace the existing fluid cache, or choose a different output_dir.",
+                ))
+            }
+        }
         if wanted > 0u64 && existing == wanted {
+            let stamp_ok: bool = match ba_commands.path.read_bytes(recipe_path) {
+                .Ok(prev) => ba_commands.jv.bytes_eq(prev.view_of(), recipe_stamp.view_of()),
+                .Err(_) => false,
+            }
+            if !stamp_ok {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "fluid bake: existing fluid cache in output_dir has a different or unverified recipe",
+                    "Set overwrite: true to replace the existing fluid cache, or choose a different output_dir.",
+                ))
+            }
             let applied_reuse: u64 =
                 ba_commands.physics.fluid.playback.apply_frame_all(mut ctx.engine, frame_start)?
             let reused = ba_commands.jv.obj()
@@ -440,7 +531,7 @@ priv fn run_gpu_fluid_bake(
             ba_commands.jv.set(mut reused, "simplify_error_voxels", move ba_commands.jv.f32_v(meshing.simplify_error_voxels))
             ba_commands.jv.set(mut reused, "backend", move ba_commands.jv.str_v("cache"))
             ba_commands.jv.set(mut reused, "elapsed_ms", move ba_commands.jv.f64_v(0.0f64))
-            ba_commands.jv.set(mut reused, "warnings", move ba_commands.jv.str_list_v(objects))
+            ba_commands.jv.set(mut reused, "warnings", move ba_commands.jv.arr())
             ba_commands.jv.set(mut reused, "skipped", move ba_commands.jv.bool_v(true))
             ba_commands.jv.set(mut reused, "reused", move ba_commands.jv.bool_v(true))
             ba_commands.jv.set(mut reused, "applied", move ba_commands.jv.u64_v(applied_reuse))
@@ -524,6 +615,7 @@ priv fn run_gpu_fluid_bake(
         sphere_total = sphere_total + fo.sphere_count
         fi = fi + 1u64
     }
+    let _n_recipe: u64 = write_cache_bytes(mut ctx, recipe_path, recipe_stamp.view_of())?
 
     let mat_name: Option<str> = if mode == "gas" {
         let gas_res = ba_commands.physics.fluid.material.ensure_gas_material(

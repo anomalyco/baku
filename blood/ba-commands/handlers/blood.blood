@@ -770,19 +770,110 @@ priv fn import_input(
     }
 }
 
+priv fn parse_size_dims(txt: str) -> Option<(i64, i64)> {
+    let bs = std.bytes.of_str(txt)
+    let n = bs.len()
+    let sep: Option<u64> = .None
+    for i in 0..n {
+        if bs[i] == 120u8 || bs[i] == 88u8 {
+            sep = .Some(i)
+            break
+        }
+    }
+    let si = match sep {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if si == 0u64 || si + 1u64 >= n {
+        return .None
+    }
+    let w: i64 = 0i64
+    for i in 0..si {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = (b - 48u8).to_i64()
+        if w > (std.i64.MAX - d) / 10i64 { return .None }
+        w = w * 10i64 + d
+    }
+    let h: i64 = 0i64
+    for i in (si + 1u64)..n {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = (b - 48u8).to_i64()
+        if h > (std.i64.MAX - d) / 10i64 { return .None }
+        h = h * 10i64 + d
+    }
+    if w > 0i64 && h > 0i64 { .Some((w, h)) } else { .None }
+}
+
+priv fn apply_size_and_spp(mut dst: std.json.Value, src: std.json.Value) {
+    if !ba_commands.jv.has_non_null(dst, "samples") {
+        if ba_commands.jv.get(src, "spp") is .Some(sp) {
+            if !sp.is_null() {
+                ba_commands.jv.set(mut dst, "samples", sp)
+            }
+        }
+    }
+    if !ba_commands.jv.has_non_null(dst, "width") && !ba_commands.jv.has_non_null(dst, "height") {
+        if ba_commands.jv.get(src, "size") is .Some(sv) {
+            match sv {
+                .Str { value: s } => {
+                    if parse_size_dims(s) is .Some((w, h)) {
+                        ba_commands.jv.set(mut dst, "width", ba_commands.jv.i64_v(w))
+                        ba_commands.jv.set(mut dst, "height", ba_commands.jv.i64_v(h))
+                    }
+                },
+                .List { items: items } => {
+                    if items.len() == 2u64 {
+                        ba_commands.jv.set(mut dst, "width", items[0].clone())
+                        ba_commands.jv.set(mut dst, "height", items[1].clone())
+                    }
+                },
+                _ => {
+                    if ba_commands.jv.i64_at(src, "size") is .Some(n) {
+                        if n > 0i64 {
+                            ba_commands.jv.set(mut dst, "width", ba_commands.jv.i64_v(n))
+                            ba_commands.jv.set(mut dst, "height", ba_commands.jv.i64_v(n))
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn unwrap_post_render_obj(pr: std.json.Value, key: str) -> std.json.Value {
+    let sub = match ba_commands.jv.get(pr, key) {
+        .Some(v) => if v.is_object() { v.clone() } else { pr.clone() },
+        .None => pr.clone(),
+    }
+    let sub_copy = sub.clone()
+    apply_size_and_spp(mut sub, sub_copy)
+    apply_size_and_spp(mut sub, pr)
+    if !ba_commands.jv.has_non_null(sub, "device") {
+        if ba_commands.jv.get(pr, "device") is .Some(dv) {
+            if !dv.is_null() {
+                ba_commands.jv.set(mut sub, "device", dv)
+            }
+        }
+    }
+    if !ba_commands.jv.has_non_null(sub, "denoise") {
+        if ba_commands.jv.get(pr, "denoise") is .Some(dn) {
+            if !dn.is_null() {
+                ba_commands.jv.set(mut sub, "denoise", dn)
+            }
+        }
+    }
+    sub
+}
+
 priv fn run_post_render(
     mut ctx: ba_commands.state.CommandContext,
     pr: std.json.Value,
 ) -> Result<(str, std.json.Value), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let kind = ba_commands.jv.str_or(pr, "kind", "")
-    let has_sequence = match ba_commands.jv.get(pr, "sequence") {
-        .Some(_) => true,
-        .None => false,
-    }
-    let has_views = match ba_commands.jv.get(pr, "views") {
-        .Some(_) => true,
-        .None => false,
-    }
+    let has_sequence = ba_commands.jv.has_non_null(pr, "sequence")
+    let has_views = ba_commands.jv.has_non_null(pr, "views")
     let eff: str = if !kind.is_empty() {
         kind.clone()
     } else if has_sequence {
@@ -793,17 +884,27 @@ priv fn run_post_render(
         "frame"
     }
     if eff == "sheet" || eff == "contact_sheet" {
-        match ba_commands.render.sheet.handle_contact_sheet(mut ctx, pr) {
+        let req = unwrap_post_render_obj(pr, "views")
+        match ba_commands.render.sheet.handle_contact_sheet(mut ctx, req) {
             .Ok(v) => .Ok(("contact_sheet", v)),
             .Err(e) => .Err(e),
         }
     } else if eff == "sequence" {
-        match ba_commands.render.sequence.handle_sequence(mut ctx, pr) {
+        let req = unwrap_post_render_obj(pr, "sequence")
+        if !ba_commands.jv.has_non_null(req, "frames") {
+            if ba_commands.jv.get(req, "frame_list") is .Some(fl) {
+                if !fl.is_null() {
+                    ba_commands.jv.set(mut req, "frames", fl)
+                }
+            }
+        }
+        match ba_commands.render.sequence.handle_sequence(mut ctx, req) {
             .Ok(v) => .Ok(("sequence", v)),
             .Err(e) => .Err(e),
         }
-    } else if eff == "frame" {
-        match ba_commands.render.frame.handle_frame(mut ctx, pr) {
+    } else if eff == "frame" || eff == "still" {
+        let req = unwrap_post_render_obj(pr, "still")
+        match ba_commands.render.frame.handle_frame(mut ctx, req) {
             .Ok(v) => .Ok(("render", v)),
             .Err(e) => .Err(e),
         }
@@ -889,12 +990,19 @@ priv fn run_inner(
         },
     }
 
-    let resp_bytes = std.bytes.Bytes.new()
-    resp_bytes.push_bytes(exec_resp.payload.view_of())
-    let resp_text: str = resp_bytes.into_str() ?? ""
-    let resp_val: std.json.Value = if resp_text.is_empty() {
+    let resp_val: std.json.Value = if exec_resp.payload.is_empty() {
         ba_commands.jv.obj()
     } else {
+        let resp_bytes = std.bytes.Bytes.new()
+        resp_bytes.push_bytes(exec_resp.payload.view_of())
+        let utf_r: Result<str, std.Malformed> = try resp_bytes.into_str()
+        let resp_text: str = match utf_r {
+            .Ok(t) => t,
+            .Err(_) => {
+                let uerr = ba_commands.jv.err_script("malformed plugin response payload: invalid UTF-8")
+                return .Err(rollback_all(mut ctx, engine_cp, overlay_cp, run_pos, prev_file_run, uerr))
+            },
+        }
         match ba_commands.jv.parse(resp_text) {
             .Ok(v) => v,
             .Err(_) => {
@@ -937,10 +1045,6 @@ priv fn run_inner(
         .Some(v) => if v is .Str { value: s } { s.clone() } else { "" },
         .None => "",
     }
-    let size_txt: str = match ba_commands.jv.get(params, "size") {
-        .Some(v) => if v is .Str { value: s } { s.clone() } else { "" },
-        .None => "",
-    }
     let device_txt: str = match ba_commands.jv.get(params, "device") {
         .Some(v) => if v is .Str { value: s } { s.clone() } else { "" },
         .None => "",
@@ -954,13 +1058,7 @@ priv fn run_inner(
         if !render_path.is_empty() {
             ba_commands.jv.set(mut sheet_params, "path", ba_commands.jv.str_v(render_path))
         }
-        if !size_txt.is_empty() {
-            ba_commands.jv.set(mut sheet_params, "size", ba_commands.jv.str_v(size_txt))
-        }
-        match ba_commands.jv.get(params, "spp") {
-            .Some(sp) => ba_commands.jv.set(mut sheet_params, "spp", sp),
-            .None => (),
-        }
+        apply_size_and_spp(mut sheet_params, params)
         if !device_txt.is_empty() {
             ba_commands.jv.set(mut sheet_params, "device", ba_commands.jv.str_v(device_txt))
         }
@@ -976,13 +1074,7 @@ priv fn run_inner(
     } else if !render_path.is_empty() {
         let frame_params = ba_commands.jv.obj()
         ba_commands.jv.set(mut frame_params, "path", ba_commands.jv.str_v(render_path))
-        if !size_txt.is_empty() {
-            ba_commands.jv.set(mut frame_params, "size", ba_commands.jv.str_v(size_txt))
-        }
-        match ba_commands.jv.get(params, "spp") {
-            .Some(sp) => ba_commands.jv.set(mut frame_params, "spp", sp),
-            .None => (),
-        }
+        apply_size_and_spp(mut frame_params, params)
         if !device_txt.is_empty() {
             ba_commands.jv.set(mut frame_params, "device", ba_commands.jv.str_v(device_txt))
         }
@@ -1024,6 +1116,7 @@ priv fn run_inner(
 
     let previews = collect_previews(artifacts)
     ctx.state.dirty = true
+    ctx.state.producer_generation = std.u64.wrapping_add(ctx.state.producer_generation, 1u64)
     ctx.state.file_run = prev_file_run
     if prev_file_run.is_none() && ctx.state.latest_file_point().is_none() {
         ctx.state.abandon_files_since(run_pos)

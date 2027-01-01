@@ -166,8 +166,6 @@ pub fn handle_call(mut ctx: ba_commands.state.CommandContext, params: std.json.V
         },
     }
     ctx.state.dirty = true
-    let payload_text = ba_commands.jv.encode(res.payload)
-    let payload_bytes = str_to_bytes(payload_text)
     let o = ba_commands.jv.obj()
     let ok_v = ba_commands.jv.bool_v(res.ok)
     ba_commands.jv.set(mut o, "ok", move ok_v)
@@ -176,55 +174,15 @@ pub fn handle_call(mut ctx: ba_commands.state.CommandContext, params: std.json.V
     let out_bytes: Vec<u8> = match res.raw_bytes {
         .Some(rb) => rb,
         .None => {
-            if ba_commands.jv.has(res.payload, "bytes_b64") {
-                decode_bytes_param(res.payload, "bytes")?
+            if ba_commands.jv.has_non_null(res.payload, "bytes_b64") {
+                decode_bytes_param(res.payload, "bytes_b64")?
             } else {
-                pack_bin_body(pack_bin_hdr("BEV2", op, ext_id), payload_bytes.view_of().to_vec())
+                return .Err(ba_commands.jv.err_state_hint("Extension '${ext_id}' call '${op}' did not return a native binary payload", "Provide a live ExtSvc layer returning raw_bytes or bytes_b64."))
             }
         },
     }
     put_bytes_fields(mut o, out_bytes.view_of())
     .Ok(o)
-}
-
-priv fn pack_bin_hdr(tag: str, id: str, ext_id: str) -> Vec<u8> {
-    let out: Vec<u8> = str_to_bytes(tag).view_of().to_vec()
-    out.push(1u8)
-    out.push(0u8)
-    out.push(0u8)
-    out.push(0u8)
-    let idb = str_to_bytes(id)
-    let idl = idb.len()
-    out.push((idl & 255u64).to_u8())
-    out.push(((idl >> 8) & 255u64).to_u8())
-    out.push(((idl >> 16) & 255u64).to_u8())
-    out.push(((idl >> 24) & 255u64).to_u8())
-    for bb in idb.view_of() {
-        out.push(bb)
-    }
-    let eb = str_to_bytes(ext_id)
-    let el = eb.len()
-    out.push((el & 255u64).to_u8())
-    out.push(((el >> 8) & 255u64).to_u8())
-    out.push(((el >> 16) & 255u64).to_u8())
-    out.push(((el >> 24) & 255u64).to_u8())
-    for bb in eb.view_of() {
-        out.push(bb)
-    }
-    out
-}
-
-priv fn pack_bin_body(out_in: Vec<u8>, body: Vec<u8>) -> Vec<u8> {
-    let out = out_in.clone()
-    let bl = body.len()
-    out.push((bl & 255u64).to_u8())
-    out.push(((bl >> 8) & 255u64).to_u8())
-    out.push(((bl >> 16) & 255u64).to_u8())
-    out.push(((bl >> 24) & 255u64).to_u8())
-    for bb in body.view_of() {
-        out.push(bb)
-    }
-    out
 }
 
 /// `ext.v2.state_get`: read a binary state slot, base64 on the JSON wire.
@@ -287,10 +245,10 @@ pub fn handle_panel(mut ctx: ba_commands.state.CommandContext, params: std.json.
     let o = ba_commands.jv.obj()
     let pid_v = ba_commands.jv.str_v(panel_id)
     ba_commands.jv.set(mut o, "panel_id", move pid_v)
-    let out_bytes: Vec<u8> = if ba_commands.jv.has(payload, "bytes_b64") {
-        decode_bytes_param(payload, "bytes")?
+    let out_bytes: Vec<u8> = if ba_commands.jv.has_non_null(payload, "bytes_b64") {
+        decode_bytes_param(payload, "bytes_b64")?
     } else {
-        pack_bin_hdr("BPN2", panel_id, ext_id)
+        return .Err(ba_commands.jv.err_state_hint("Extension '${ext_id}' panel '${panel_id}' did not return a native BPN2 binary payload", "Provide a live ExtSvc layer returning BPN2 bytes_b64."))
     }
     put_bytes_fields(mut o, out_bytes.view_of())
     .Ok(o)
@@ -310,10 +268,10 @@ pub fn handle_overlay(mut ctx: ba_commands.state.CommandContext, params: std.jso
     let o = ba_commands.jv.obj()
     let oid_v = ba_commands.jv.str_v(overlay_id)
     ba_commands.jv.set(mut o, "overlay_id", move oid_v)
-    let out_bytes: Vec<u8> = if ba_commands.jv.has(payload, "bytes_b64") {
-        decode_bytes_param(payload, "bytes")?
+    let out_bytes: Vec<u8> = if ba_commands.jv.has_non_null(payload, "bytes_b64") {
+        decode_bytes_param(payload, "bytes_b64")?
     } else {
-        pack_bin_hdr("BOV1", overlay_id, ext_id)
+        return .Err(ba_commands.jv.err_state_hint("Extension '${ext_id}' overlay '${overlay_id}' did not return a native BOV1 binary payload", "Provide a live ExtSvc layer returning BOV1 bytes_b64."))
     }
     put_bytes_fields(mut o, out_bytes.view_of())
     .Ok(o)
@@ -338,18 +296,16 @@ pub fn handle_eval(mut ctx: ba_commands.state.CommandContext, params: std.json.V
         ba_commands.jv.set(mut eval_params, "inputs_b64", move b64_v)
     }
     let res = ba_commands.svc.rig.ExtSvc.eval(ext_id, frame, slot_opt, eval_params)?
-    let payload_text = ba_commands.jv.encode(res.payload)
-    let payload_bytes = str_to_bytes(payload_text)
     let o = ba_commands.jv.obj()
     let id_v = ba_commands.jv.str_v(eval_id)
     ba_commands.jv.set(mut o, "eval_id", move id_v)
     let out_bytes: Vec<u8> = match res.raw_bytes {
         .Some(rb) => rb,
         .None => {
-            if ba_commands.jv.has(res.payload, "bytes_b64") {
-                decode_bytes_param(res.payload, "bytes")?
+            if ba_commands.jv.has_non_null(res.payload, "bytes_b64") {
+                decode_bytes_param(res.payload, "bytes_b64")?
             } else {
-                pack_bin_body(pack_bin_hdr("BEV2", eval_id, ext_id), payload_bytes.view_of().to_vec())
+                return .Err(ba_commands.jv.err_state_hint("Extension '${ext_id}' eval '${eval_id}' did not return a native BEV2 binary payload", "Provide a live ExtSvc layer returning raw_bytes or BEV2 bytes_b64."))
             }
         },
     }

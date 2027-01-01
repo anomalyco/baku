@@ -294,6 +294,54 @@ pub fn cleanup_unused_ballistic_sphere_protos(mut e: ba_commands.dom.NativeEngin
     removed
 }
 
+/// Split a BSAT v2 scalar file into per-surface-vertex columns (`mc_verts`) and
+/// per-droplet instance attributes (`sphere_cnt`), accepting surface-only,
+/// compact (`mc_verts + sphere_cnt`), and expanded 6x/42x (`mc_verts + sphere_cnt * k`) layouts.
+pub fn split_bsat_for_instances(
+    sf: ba_commands.codec.sim.BsatFile,
+    mc_verts: u64,
+    sphere_cnt: u64,
+) -> Result<(Option<ba_commands.codec.sim.BsatFile>, Vec<ba_commands.codec.sim.CloudAttr>), ba_protocol.CommandError> {
+    let sphere_reps: u64 = ba_commands.codec.sim.BALLISTIC_SPHERE_VERTICES
+    let surface_only: bool = sf.vertices == mc_verts
+    let tail: u64 = if sf.vertices >= mc_verts { sf.vertices - mc_verts } else { 0u64 }
+    let compact: bool = sphere_cnt > 0u64 && sf.vertices >= mc_verts && tail == sphere_cnt
+    let expanded: bool = sphere_cnt > 0u64 && sf.vertices >= mc_verts && (tail == sphere_cnt * 6u64 || tail == sphere_cnt * sphere_reps)
+    if !surface_only && !compact && !expanded {
+        return .Err(playback_err("BSAT vertex count ${sf.vertices} does not match BFLD surface (${mc_verts}) + spheres (${sphere_cnt})"))
+    }
+    let stride: u64 = if compact { 1u64 } else if expanded { tail / sphere_cnt } else { 0u64 }
+    let mesh_cols = Vec.new<ba_commands.codec.sim.BsatColumn>()
+    let inst_attrs = Vec.new<ba_commands.codec.sim.CloudAttr>()
+    for ci in 0..sf.columns.len() {
+        if sf.columns.get_view(ci) is .Some(col) {
+            if col.values.len() != sf.vertices {
+                return .Err(playback_err("BSAT column '${col.name}' length does not match vertex count"))
+            }
+            if mc_verts > 0u64 {
+                let mv = Vec.with_capacity<f32>(mc_verts)
+                for i in 0..mc_verts {
+                    mv.push(col.values[i])
+                }
+                mesh_cols.push(ba_commands.codec.sim.BsatColumn { name: col.name.clone(), values: mv })
+            }
+            if stride > 0u64 {
+                let iv = Vec.with_capacity<f32>(sphere_cnt)
+                for di in 0..sphere_cnt {
+                    iv.push(col.values[mc_verts + di * stride])
+                }
+                inst_attrs.push(ba_commands.codec.sim.CloudAttr { name: col.name.clone(), components: 1u32, values: iv })
+            }
+        }
+    }
+    let mesh_bsat: Option<ba_commands.codec.sim.BsatFile> = if mc_verts > 0u64 && !mesh_cols.is_empty() {
+        .Some(ba_commands.codec.sim.BsatFile { frame: sf.frame, vertices: mc_verts, columns: mesh_cols })
+    } else {
+        .None
+    }
+    .Ok((mesh_bsat, inst_attrs))
+}
+
 pub fn upload_ballistic_instances(
     mut e: ba_commands.dom.NativeEngine,
     liquid_obj: str,
@@ -929,8 +977,9 @@ pub fn load_bfld_frame_bytes(
     if bsat_file is .Some(sf) {
         let sphere_reps: u64 = ba_commands.codec.sim.BALLISTIC_SPHERE_VERTICES
         let compact_layout: bool = sphere_cnt > 0u64 && sf.vertices == mc_verts + sphere_cnt
-        let spray_stride: u64 = if sphere_cnt > 0u64 { sf.vertices / sphere_cnt } else { 0u64 }
-        let spray_layout: bool = mc_verts == 0u64 && sphere_cnt > 0u64 && (sf.vertices == sphere_cnt * 6u64 || sf.vertices == sphere_cnt * sphere_reps)
+        let exp_tail: u64 = if sf.vertices >= mc_verts { sf.vertices - mc_verts } else { 0u64 }
+        let spray_layout: bool = sphere_cnt > 0u64 && sf.vertices >= mc_verts && (exp_tail == sphere_cnt * 6u64 || exp_tail == sphere_cnt * sphere_reps)
+        let spray_stride: u64 = if spray_layout { exp_tail / sphere_cnt } else { 0u64 }
         let surface_layout: bool = sf.vertices == mc_verts
         let exact_layout: bool = sf.vertices == vertex_count
         if !compact_layout && !spray_layout && !surface_layout && !exact_layout {
@@ -977,9 +1026,16 @@ pub fn load_bfld_frame_bytes(
                     }
                 } else if spray_layout {
                     if emit_instances {
+                        if mc_verts > 0u64 {
+                            let mdata: Vec<f32> = Vec.new<f32>()
+                            for i in 0..mc_verts {
+                                mdata.push(col.values[i])
+                            }
+                            set_mesh_attr_floats(mut e, obj_h, nm.clone(), ba_commands.dom.MeshAttributeType.Float, move mdata)?
+                        }
                         let ivals: Vec<f32> = Vec.new<f32>()
                         for di in 0..sphere_cnt {
-                            let si: u64 = di * spray_stride
+                            let si: u64 = mc_verts + di * spray_stride
                             let sv: f32 = if si < sf.vertices { col.values[si] } else { 0.0f32 }
                             ivals.push(sv)
                         }
@@ -992,9 +1048,12 @@ pub fn load_bfld_frame_bytes(
                     } else {
                         if vertex_count > 0u64 {
                             let data: Vec<f32> = Vec.new<f32>()
-                            for k in 0..vertex_count {
-                                let di: u64 = k / sphere_reps
-                                let si: u64 = di * spray_stride
+                            for i in 0..mc_verts {
+                                data.push(col.values[i])
+                            }
+                            for k in mc_verts..vertex_count {
+                                let di: u64 = (k - mc_verts) / sphere_reps
+                                let si: u64 = mc_verts + di * spray_stride
                                 let sv: f32 = if si < sf.vertices { col.values[si] } else { 0.0f32 }
                                 data.push(sv)
                             }

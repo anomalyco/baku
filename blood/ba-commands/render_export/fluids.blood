@@ -1176,11 +1176,16 @@ fn upload_fluid_frame(
             }
         }
     }
-    if mesh.positions.len() > 0u64 {
-        upload_proxy_attributes(mut e, obj_h, mesh, scalars)?
+    let split_pair: (Option<ba_commands.codec.sim.BsatFile>, Vec<ba_commands.codec.sim.CloudAttr>) = match scalars {
+        .Some(sf) => ba_commands.physics.fluid.playback.split_bsat_for_instances(sf, mesh.positions.len(), mesh.spheres.len())?,
+        .None => (Option.None, Vec.new<ba_commands.codec.sim.CloudAttr>()),
     }
-    if layer_u8 == LAYER_LIQUID || layer_u8 == LAYER_SPRAY && mesh.spheres.len() > 0u64 {
-        upload_ballistic_drops_for_object(mut e, obj_name, mesh.spheres, scalars)?
+    let (mesh_scalars, inst_attrs) = split_pair
+    if mesh.positions.len() > 0u64 {
+        upload_proxy_attributes(mut e, obj_h, mesh, mesh_scalars)?
+    }
+    if layer_u8 == LAYER_LIQUID || layer_u8 == LAYER_SPRAY {
+        upload_ballistic_drops_for_object(mut e, obj_name, mesh.spheres, inst_attrs.view_of())?
     }
     if (mesh.positions.len() > 0u64 || mesh.spheres.len() > 0u64) && layer_u8 == LAYER_SPRAY {
         if mesh.positions.len() > 0u64 {
@@ -1384,23 +1389,8 @@ fn upload_ballistic_drops_for_object(
     mut e: ba_commands.dom.NativeEngine,
     obj_name: str,
     spheres: [ba_commands.codec.sim.BallisticSphere],
-    scalars: Option<ba_commands.codec.sim.BsatFile>,
+    inst_attrs: [ba_commands.codec.sim.CloudAttr],
 ) -> Result<(), ba_protocol.CommandError> {
-    if spheres.len() == 0u64 {
-        return .Ok(())
-    }
-    let inst_attrs: Vec<ba_commands.codec.sim.CloudAttr> =
-        Vec.new<ba_commands.codec.sim.CloudAttr>()
-    if scalars is .Some(bsat) {
-        for i in 0..bsat.columns.len() {
-            let col = bsat.columns[i]
-            inst_attrs.push(ba_commands.codec.sim.CloudAttr {
-                name: col.name.clone(),
-                components: 1u32,
-                values: col.values.clone(),
-            })
-        }
-    }
     let mat_opt: Option<str> = match e.object_data(obj_name) {
         .Some(od) => if !od.material_slots.is_empty() && !od.material_slots[0].is_empty() {
             .Some(od.material_slots[0].clone())
@@ -1413,7 +1403,7 @@ fn upload_ballistic_drops_for_object(
         mut e,
         obj_name,
         spheres,
-        inst_attrs.view_of(),
+        inst_attrs,
         mat_opt,
     ) {
         .Ok(_) => {}

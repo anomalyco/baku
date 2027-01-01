@@ -172,19 +172,19 @@ priv fn raycast_high(high: HighData, origin: [f32; 3], dir: [f32; 3], tmin: f64,
     let nd = [dir[0] * inv_dl, dir[1] * inv_dl, dir[2] * inv_dl]
     let o_v = ba_commands.math.Vec3.from_f32(origin)
     let d_v = ba_commands.math.Vec3.from_f32(nd)
-    
+
     let best_t: f64 = tmax
     let best_tri: u32 = 0u32
     let best_u: f64 = 0.0
     let best_v: f64 = 0.0
     let best_w: f64 = 0.0
     let found: bool = false
-    
+
     let n_tris = high.tris.len()
     let tmax_f = tmax.to_f32()
     let tmin_f = tmin.to_f32()
     let n_pos = high.positions.len()
-    
+
     let ti: u64 = 0
     while ti < n_tris {
         let aabb = high.tri_aabbs[ti]
@@ -548,7 +548,7 @@ priv fn bake_one_map(
     let buf: Vec<f32> = Vec.filled<f32>(n_px * 4u64, 0.0f32)
     let covered_count: u64 = 0u64
     let hit_count: u64 = 0u64
-    
+
     let extrude = req.extrusion
     let max_dist = req.max_ray_dist
     let is_normal = kind == "normal"
@@ -560,13 +560,13 @@ priv fn bake_one_map(
     let is_matid = kind == "material_id"
     let is_objid = kind == "object_id"
     let is_curv = kind == "curvature"
-    
+
     let n_ao = if req.ao_samples == 0u32 { 8u32 } else { req.ao_samples }
     let ao_dist = if req.ao_distance <= 0.0f32 { max_dist } else { req.ao_distance }
-    
+
     // Seed for AO hemisphere sampling
     let rng = ba_commands.jv.Rng.new(req.seed.to_u64() | 1u64)
-    
+
     let idx: u64 = 0
     while idx < n_px {
         if !covered[idx] {
@@ -580,7 +580,7 @@ priv fn bake_one_map(
         let tri_i = tri_buf[idx]
         let mat = mat_buf[idx]
         let col = col_buf[idx]
-        
+
         if is_normal {
             let origin = v3_arr_add(pos, v3_arr_scale(lnrm, extrude))
             let rmax = (extrude.to_f64() * 2.0 + max_dist.to_f64())
@@ -749,17 +749,17 @@ priv fn bake_one_map(
         }
         idx = idx + 1u64
     }
-    
+
     // Dilation into margin
     dilate_mask_rgb(mut buf, w, h, covered, req.margin)
-    
+
     let cov_pct = if n_px > 0u64 {
         (covered_count.to_f64() / n_px.to_f64()) * 100.0
     } else { 0.0 }
     let hit_pct = if covered_count > 0u64 {
         (hit_count.to_f64() / covered_count.to_f64()) * 100.0
     } else { 0.0 }
-    
+
     ba_commands.svc.types.BakedMap {
         kind: kind.clone(),
         width: w,
@@ -797,14 +797,14 @@ priv fn bake_maps_impl(req: ba_commands.svc.types.BakeMapsReq) -> Result<ba_comm
     if n_low_tris == 0u64 {
         return .Err(ba_protocol.CommandError.new(.ValidationError, "low mesh has no triangles"))
     }
-    
+
     let covered: Vec<bool> = Vec.filled<bool>(n_px, false)
     let pos_buf: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n_px, [0.0f32; 3])
     let nrm_buf: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n_px, [0.0f32, 0.0f32, 1.0f32])
     let tri_buf: Vec<u32> = Vec.filled<u32>(n_px, 0u32)
     let mat_buf: Vec<u32> = Vec.filled<u32>(n_px, 0u32)
     let col_buf: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(n_px, [1.0f32, 1.0f32, 1.0f32, 1.0f32])
-    
+
     let n_uv = req.low.tri_uvs.len()
     let n_mat = req.low.material_ids.len()
     let ti: u64 = 0
@@ -821,9 +821,9 @@ priv fn bake_maps_impl(req: ba_commands.svc.types.BakeMapsReq) -> Result<ba_comm
         }
         ti = ti + 1u64
     }
-    
+
     let tangents = compute_tri_tangents(req.low)
-    
+
     let high_data: HighData = HighData {
         positions: Vec.new(),
         tris: Vec.new(),
@@ -836,9 +836,9 @@ priv fn bake_maps_impl(req: ba_commands.svc.types.BakeMapsReq) -> Result<ba_comm
         }
         .None => {}
     }
-    
+
     let bounds_opt = compute_mesh_bounds(req.low.positions.view_of())
-    
+
     let maps_out: Vec<ba_commands.svc.types.BakedMap> = Vec.new()
     let mi: u64 = 0
     let n_maps = req.maps.len()
@@ -852,12 +852,12 @@ priv fn bake_maps_impl(req: ba_commands.svc.types.BakeMapsReq) -> Result<ba_comm
         maps_out.push(m)
         mi = mi + 1u64
     }
-    
+
     let warnings: Vec<str> = Vec.new()
     if !high_data.has_mesh {
         warnings.push("no high-poly mesh supplied; maps computed from low-poly only")
     }
-    
+
     .Ok(ba_commands.svc.types.BakeMapsResp {
         maps: maps_out,
         backend: "cpu",
@@ -901,13 +901,13 @@ priv fn build_voxel_sdf(mesh: ba_commands.svc.types.TriMesh, voxel_size: f32) ->
     let nx = std.f32.ceil(span[0] / voxel_size).to_u32() + 1u32
     let ny = std.f32.ceil(span[1] / voxel_size).to_u32() + 1u32
     let nz = std.f32.ceil(span[2] / voxel_size).to_u32() + 1u32
-    
+
     let n_total = nx.to_u64() * ny.to_u64() * nz.to_u64()
     let values: Vec<f32> = Vec.new()
     let vals: Vec<f32> = Vec.filled<f32>(n_total, 0.0f32)
-    
+
     let bvh = ba_commands.math.Bvh.build_f32(mesh.positions.view_of(), mesh.triangles.view_of())
-    
+
     let z: u32 = 0u32
     while z < nz {
         let y: u32 = 0u32
@@ -929,7 +929,7 @@ priv fn build_voxel_sdf(mesh: ba_commands.svc.types.TriMesh, voxel_size: f32) ->
         z = z + 1u32
     }
     values = vals
-    
+
     .Ok(VoxGrid {
         origin: origin,
         voxel: voxel_size,
@@ -957,7 +957,7 @@ priv fn surface_nets(grid: VoxGrid, iso: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) 
     let n_cells: u64 = cnx.to_u64() * cny.to_u64() * cnz.to_u64()
     let cell_vert: Vec<i64> = Vec.filled<i64>(n_cells, -1i64)
     let verts: Vec<[f32; 3]> = Vec.new()
-    
+
     let nxu = nx.to_u64()
     let nyu = ny.to_u64()
     let zi: u32 = 0u32
@@ -975,7 +975,7 @@ priv fn surface_nets(grid: VoxGrid, iso: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) 
                 let step_x: u64 = 1u64
                 let step_y: u64 = nxu
                 let step_z: u64 = nxu * nyu
-                
+
                 d[0] = grid.values[base_corner]
                 d[1] = grid.values[base_corner + step_x]
                 d[2] = grid.values[base_corner + step_y]
@@ -984,7 +984,7 @@ priv fn surface_nets(grid: VoxGrid, iso: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) 
                 d[5] = grid.values[base_corner + step_x + step_z]
                 d[6] = grid.values[base_corner + step_y + step_z]
                 d[7] = grid.values[base_corner + step_x + step_y + step_z]
-                
+
                 let any = false
                 if (d[0] < iso) != (d[1] < iso) { any = true }
                 if (d[2] < iso) != (d[3] < iso) { any = true }
@@ -1098,14 +1098,14 @@ priv fn surface_nets(grid: VoxGrid, iso: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) 
         }
         zi = zi + 1u32
     }
-    
+
     // Build quads from crossing edges
     let tris: Vec<[u32; 3]> = Vec.new()
     let _cell_lookup_a = 0u64
     let _cell_lookup_b = 0u64
     let _cell_lookup_c = 0u64
     let _cell_lookup_d = 0u64
-    
+
     // x-edges (cells at y-1 .. y, z-1 .. z)
     let zc: u32 = 1u32
     while zc < nz - 1u32 {
@@ -1211,7 +1211,7 @@ priv fn surface_nets(grid: VoxGrid, iso: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) 
         }
         zc2 = zc2 + 1u32
     }
-    
+
     (verts, tris)
 }
 
@@ -1442,7 +1442,7 @@ priv fn remesh_impl(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.
     let voxel_size = if req.voxel_size <= 0.0f32 { 0.1f32 } else { req.voxel_size }
     let grid_res = build_voxel_sdf(req.mesh, voxel_size)?
     let iso = req.isovalue
-    
+
     let (verts_raw, tris) = surface_nets(grid_res, iso)
     // Convert from cell-grid-local coords to world
     let verts: Vec<[f32; 3]> = Vec.new()
@@ -1453,10 +1453,10 @@ priv fn remesh_impl(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.
     for v in verts_raw {
         verts.push([gx + v[0] * vs, gy + v[1] * vs, gz + v[2] * vs])
     }
-    
+
     // Source-mesh BVH: used for dual-contour iso projection and UV/material reprojection
     let src_bvh = ba_commands.math.Bvh.build_f32(req.mesh.positions.view_of(), req.mesh.triangles.view_of())
-    
+
     // Dual contour: Newton-project dual vertices onto the SDF iso-surface, clamped to half a voxel
     let is_dual = mode_l == "dual_contour" || mode_l == "dc"
     if is_dual && verts.len() > 0u64 {
@@ -1499,14 +1499,14 @@ priv fn remesh_impl(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.
             vi = vi + 1u64
         }
     }
-    
+
     // Orient outward: check signed volume, flip if negative
     let vol = signed_volume_f32(verts.view_of(), tris.view_of())
     if vol < 0.0f32 {
         flip_tris_winding(mut tris)
     }
     let vol0 = vol.abs()
-    
+
     // Smoothing
     if req.smooth_iters > 0u32 {
         smooth_taubin(mut verts, tris.view_of(), req.smooth_iters)
@@ -1524,7 +1524,7 @@ priv fn remesh_impl(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.
             }
         }
     }
-    
+
     // Adaptivity: collapse-decimate the remeshed surface when requested
     if req.adaptivity > 0.0f32 && tris.len() > 0u64 {
         let dec_ratio = ba_commands.math.clamp_f32(1.0f32 - req.adaptivity * 0.85f32, 0.05f32, 1.0f32)
@@ -1548,15 +1548,18 @@ priv fn remesh_impl(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.
         verts = dec_mesh.positions.clone()
         tris = dec_mesh.triangles.clone()
     }
-    
+
     // Compute normals
     let normals = recompute_normals(verts.view_of(), tris.view_of())
-    
+
     // Reproject UVs and material indices from the source mesh via BVH closest-point
     let out_uvs: Vec<[f32; 2]> = Vec.new()
     let out_mats: Vec<u32> = Vec.new()
-    let src_uv_ok = req.mesh.uvs.len() == req.mesh.positions.len() && req.mesh.triangles.len() > 0u64
-    if src_uv_ok {
+    let has_corner_len = req.mesh.triangles.len() > 0u64 && req.mesh.uvs.len() == req.mesh.triangles.len() * 3u64
+    let has_vert_len = req.mesh.triangles.len() > 0u64 && req.mesh.uvs.len() == req.mesh.positions.len()
+    let src_uv_corner = has_corner_len && (req.uvs_per_corner || !has_vert_len)
+    let src_uv_vert = !src_uv_corner && has_vert_len
+    if src_uv_vert || src_uv_corner {
         let ui: u64 = 0u64
         let un = verts.len()
         while ui < un {
@@ -1587,9 +1590,9 @@ priv fn remesh_impl(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.
                 tj = tj + 1u64
             }
             let st = req.mesh.triangles[bti]
-            let uv0 = req.mesh.uvs[st[0].to_u64()]
-            let uv1 = req.mesh.uvs[st[1].to_u64()]
-            let uv2 = req.mesh.uvs[st[2].to_u64()]
+            let uv0 = if src_uv_vert { req.mesh.uvs[st[0].to_u64()] } else { req.mesh.uvs[bti * 3u64] }
+            let uv1 = if src_uv_vert { req.mesh.uvs[st[1].to_u64()] } else { req.mesh.uvs[bti * 3u64 + 1u64] }
+            let uv2 = if src_uv_vert { req.mesh.uvs[st[2].to_u64()] } else { req.mesh.uvs[bti * 3u64 + 2u64] }
             let bx = bwt[0]
             let by = bwt[1]
             let bz = bwt[2]
@@ -1635,12 +1638,12 @@ priv fn remesh_impl(req: ba_commands.svc.types.RemeshReq) -> Result<ba_commands.
             ci = ci + 1u64
         }
     }
-    
+
     let warnings: Vec<str> = Vec.new()
     if verts.len() == 0u64 {
         warnings.push("voxel remesh produced no vertices; voxel size may be too large")
     }
-    
+
     let out = ba_commands.svc.types.TriMesh {
         positions: verts,
         triangles: tris,
@@ -1798,7 +1801,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
             warnings: Vec.new(),
         })
     }
-    
+
     // Determine target triangle count
     let target: u64 = match req.target_tris {
         .Some(t) => t,
@@ -1814,7 +1817,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
             warnings: Vec.new(),
         })
     }
-    
+
     let mode = req.mode
     let is_collapse = mode == "COLLAPSE" || mode == "collapse" || mode == ""
     let is_dissolve = mode == "DISSOLVE" || mode == "PLANAR" || mode == "dissolve" || mode == "planar"
@@ -1822,9 +1825,9 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
     let _ = is_dissolve
     let _ = is_unsubdiv
     let _ = is_collapse
-    
+
     let n_v = mesh.positions.len()
-    
+
     // Build per-vertex triangle adjacency
     let v_tris_a: Vec<Vec<u32>> = Vec.new()
     let v_tris_b: Vec<Vec<u32>> = Vec.new()
@@ -1834,14 +1837,14 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
         v_tris_b.push(Vec.new())
         i = i + 1u64
     }
-    
+
     let tri_active: Vec<bool> = Vec.filled<bool>(n_t, true)
     let vert_alive: Vec<bool> = Vec.filled<bool>(n_v, true)
     let vert_pos: Vec<[f32; 3]> = Vec.new()
     for p in mesh.positions {
         vert_pos.push(p)
     }
-    
+
     let ti: u64 = 0
     while ti < n_t {
         let t = mesh.triangles[ti]
@@ -1852,7 +1855,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
         }
         ti = ti + 1u64
     }
-    
+
     // Build edges + face counts
     let edges: Vec<(u32, u32)> = Vec.new()
     let edge_keys: Set<u64> = Set.new()
@@ -1882,7 +1885,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
         }
         ti = ti + 1u64
     }
-    
+
     // Vertex boundary flag
     let boundary_vert: Vec<bool> = Vec.filled<bool>(n_v, false)
     for e in edges {
@@ -1897,7 +1900,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
             .None => {}
         }
     }
-    
+
     // Quadrics
     let quadrics: Vec<Quadric> = Vec.filled<Quadric>(n_v, quadric_zero())
     ti = 0
@@ -1922,7 +1925,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
         }
         ti = ti + 1u64
     }
-    
+
     // Edge costs
     let n_e = edges.len()
     let edge_used: Vec<bool> = Vec.filled<bool>(n_e, false)
@@ -1933,7 +1936,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
         edge_cost.push(c)
         edge_target.push(tg)
     }
-    
+
     // Trim output: use per-vertex "merged into v0" mapping
     let vert_map: Vec<u32> = Vec.new()
     i = 0
@@ -1941,7 +1944,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
         vert_map.push(i.to_u32())
         i = i + 1u64
     }
-    
+
     // Iterative collapse
     let current_tris = n_t
     let max_iters: u64 = n_e * 2u64 + 64u64
@@ -1973,7 +1976,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
         let v1 = e.1
         if !vert_alive[v0.to_u64()] || !vert_alive[v1.to_u64()] { continue }
         let target_pos = edge_target[be_idx]
-        
+
         // Validity
         let valid = collapse_valid(
             v0, v1, target_pos,
@@ -1986,12 +1989,12 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
             req.preserve_boundary,
         )
         if !valid { continue }
-        
+
         // Perform collapse: v1 → v0, move v0 to target_pos
         vert_pos[v0.to_u64()] = target_pos
         vert_alive[v1.to_u64()] = false
         vert_map[v1.to_u64()] = v0
-        
+
         // Update triangle vertex indices; mark degenerate triangles inactive
         let faces_v0: Vec<u32> = v_tris_a[v0.to_u64()].clone()
         let faces_v1: Vec<u32> = v_tris_a[v1.to_u64()].clone()
@@ -1999,7 +2002,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
         let all_faces: Vec<u32> = Vec.new()
         for f in faces_v0 { all_faces.push(f) }
         for f in faces_v1 { all_faces.push(f) }
-        
+
         for f in all_faces {
             let fidx = f.to_u64()
             if !tri_active[fidx] { continue }
@@ -2032,7 +2035,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
             // We'll apply later in compaction by reading vert_map
         }
     }
-    
+
     // Compact: build new vertex array and new triangle list
     let new_positions: Vec<[f32; 3]> = Vec.new()
     let vert_remap: Vec<i64> = Vec.filled<i64>(n_v, -1i64)
@@ -2068,9 +2071,9 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
         }
         ti = ti + 1u64
     }
-    
+
     let normals = recompute_normals(new_positions.view_of(), new_tris.view_of())
-    
+
     let out = ba_commands.svc.types.TriMesh {
         positions: new_positions,
         triangles: new_tris,
@@ -2258,7 +2261,7 @@ priv fn geo_apply_transform(mut st: GeoState, translation: [f32; 3], rotation: [
     let r20 = sy
     let r21 = -sx * cy
     let r22 = cx * cy
-    
+
     let i: u64 = 0
     let n = st.positions.len()
     while i < n {
@@ -2293,7 +2296,7 @@ priv fn geo_apply_subdivide(mut st: GeoState, levels: u32) {
         let edge_mid: Map<u64, u32> = Map.new()
         let new_faces: Vec<Vec<u32>> = Vec.new()
         let n_v = st.positions.len()
-        
+
         for t in tris {
             let a = t[0]
             let b = t[1]
@@ -2350,7 +2353,7 @@ priv fn geo_apply_extrude(mut st: GeoState, height: f32) {
     let tris = geo_tris_from_faces(st.faces.view_of())
     let edge_mid_note = Map.new<u64, u32>()
     let _ = edge_mid_note
-    
+
     // For each triangle, create "top" and "bottom" copies, plus sides
     for t in tris {
         let p0 = st.positions[t[0].to_u64()]
@@ -2561,7 +2564,7 @@ priv fn geonodes_eval_impl(req: ba_commands.svc.types.GeonodesEvalReq) -> Result
     let nodes = req.graph.nodes
     let n_nodes = nodes.len()
     let warnings: Vec<str> = Vec.new()
-    
+
     let ni: u64 = 0
     while ni < n_nodes {
         let node = nodes[ni]
@@ -2651,14 +2654,14 @@ priv fn geonodes_eval_impl(req: ba_commands.svc.types.GeonodesEvalReq) -> Result
         }
         ni = ni + 1u64
     }
-    
+
     // Compute normals
     let tris = geo_tris_from_faces(state.faces.view_of())
     let normals = recompute_normals(state.positions.view_of(), tris.view_of())
-    
+
     // Flatten faces to output shape (Vec<Vec<u32>>)
     let out_faces: Vec<Vec<u32>> = state.faces.clone()
-    
+
     .Ok(ba_commands.svc.types.GeonodesEvalResp {
         positions: state.positions,
         normals: normals,
@@ -2800,7 +2803,7 @@ priv fn eval_stack_impl(req: ba_commands.svc.types.EvalGpuReq) -> Result<ba_comm
     let faces: Vec<Vec<u32>> = req.mesh.faces.clone()
     let stack = req.stack
     let n_mod = stack.len()
-    
+
     let mi: u64 = 0
     while mi < n_mod {
         let m = stack[mi]
@@ -2832,7 +2835,7 @@ priv fn eval_stack_impl(req: ba_commands.svc.types.EvalGpuReq) -> Result<ba_comm
         }
         mi = mi + 1u64
     }
-    
+
     // Compute normals
     let tris: Vec<[u32; 3]> = Vec.new()
     for f in faces {
@@ -2847,7 +2850,7 @@ priv fn eval_stack_impl(req: ba_commands.svc.types.EvalGpuReq) -> Result<ba_comm
         }
     }
     let normals = recompute_normals(positions.view_of(), tris.view_of())
-    
+
     .Ok(ba_commands.svc.types.EvalGpuResp {
         positions: positions,
         normals: normals,

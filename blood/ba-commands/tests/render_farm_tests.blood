@@ -616,12 +616,18 @@ test "render_export_basim_pack_and_bind" {
         vel.push([0.0f32, 0.0f32, 0.0f32])
         vel.push([0.0f32, 0.0f32, 0.0f32])
         vel.push([0.0f32, 0.0f32, 0.0f32])
+        let spheres = Vec.new<ba_commands.codec.sim.BallisticSphere>()
+        spheres.push(ba_commands.codec.sim.BallisticSphere {
+            centre: [2.0f32, 0.0f32, 1.0f32],
+            radius: 0.25f32,
+            velocity: [0.5f32, 0.0f32, 0.0f32],
+        })
         let mesh = ba_commands.codec.sim.FluidMesh {
             positions: pos,
             normals: nrm,
             velocities: vel,
             indices: ind,
-            spheres: Vec.new<ba_commands.codec.sim.BallisticSphere>(),
+            spheres: spheres,
         }
         let frame = ba_commands.codec.sim.BfldFrame {
             frame: 1u32,
@@ -633,6 +639,17 @@ test "render_export_basim_pack_and_bind" {
         let blob = match enc { .Ok(b) => b, .Err(_) => { assert false; return } }
         let sample = ba_commands.path.join(dir, "frame_0001.bfluid")
         match ba_commands.path.write_bytes(sample, blob.view_of()) {
+            .Ok(_) => (),
+            .Err(_) => { assert false; return }
+        }
+        let bsat_enc = ba_commands.codec.sim.encode_bsat_v2(ba_commands.codec.sim.BsatFile {
+            frame: 1u32,
+            vertices: 4u64,
+            columns: [ba_commands.codec.sim.BsatColumn { name: "mix_roughness", values: [0.1f32, 0.2f32, 0.3f32, 0.85f32] }],
+        }, false)
+        let bsat_blob = match bsat_enc { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let scalars_path = ba_commands.path.join(dir, "frame_0001.scalars")
+        match ba_commands.path.write_bytes(scalars_path, bsat_blob.view_of()) {
             .Ok(_) => (),
             .Err(_) => { assert false; return }
         }
@@ -675,6 +692,18 @@ test "render_export_basim_pack_and_bind" {
         }
         assert mh1.geom.positions.len() == 3u64
         assert cube_verts != 3u64
+        let drops_name = ba_commands.physics.fluid.playback.ballistic_object_name("FluidObj")
+        let dh = match ctx.engine.find(.Object, drops_name) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let dblob = match ctx.engine.idprop_get_bytes(dh, "BAINST01") { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let dinst = match ba_commands.codec.sim.decode_bainst01(dblob.view_of()) { .Ok(i) => i, .Err(_) => { assert false; return } }
+        assert (dinst.flags & 8u32) != 0u32
+        let saw_raw = false
+        let saw_alias = false
+        for ai in 0..dinst.attrs.len() {
+            if dinst.attrs[ai].name == "mix_roughness" && dinst.attrs[ai].values.len() == 1u64 { saw_raw = true }
+            if dinst.attrs[ai].name == ".cycles.attr.mix_roughness" && dinst.attrs[ai].values.len() == 1u64 { saw_alias = true }
+        }
+        assert saw_raw && saw_alias
         let un_res = ba_commands.render_export.fluids.BoundFrame.unbind(bound, mut ctx.engine)
         match un_res { .Ok(_) => (), .Err(_) => { assert false; return } }
         let mh2 = match ctx.engine.mesh_data(mh) {

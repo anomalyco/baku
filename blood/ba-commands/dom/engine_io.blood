@@ -4350,6 +4350,11 @@ pub fn NativeEngine.from_bytes(bytes: [u8]) -> Result<NativeEngine, ShimError> {
         }
         e.doc = doc
         e.doc_gen = e.doc.generation
+        if e.doc.raw_blend is .Some(_) {
+            // exact_save emits raw BLENDER bytes when unmodified; a BKMDC001
+            // carrying raw_blend therefore holds modified stock-.blend edits.
+            e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
+        }
         return .Ok(e)
     }
     if is_zstd_bytes(bytes) {
@@ -4367,6 +4372,9 @@ pub fn NativeEngine.from_bytes(bytes: [u8]) -> Result<NativeEngine, ShimError> {
             }
             e.doc = doc
             e.doc_gen = e.doc.generation
+            if e.doc.raw_blend is .Some(_) {
+                e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
+            }
             return .Ok(e)
         }
         if ba_commands.jv.bytes_starts_with(pb, dio_BLENDER_MAGIC) {
@@ -4415,6 +4423,7 @@ pub fn NativeEngine.open(path: str) -> Result<NativeEngine, ShimError> needs { s
 
 pub fn NativeEngine.file_open(mut e: NativeEngine, path: str) -> Result<i32, ShimError> needs { std.sys.Fs } {
     let next: NativeEngine = NativeEngine.open(path)?
+    let next_raw_unmod: bool = next.raw_blend_unmodified()
     let count: i32 = next.doc.objects.len().to_i32()
     e.doc = next.doc
     e.file_path_val = next.file_path_val
@@ -4424,7 +4433,11 @@ pub fn NativeEngine.file_open(mut e: NativeEngine, path: str) -> Result<i32, Shi
     e.cached_save_rev = 0u64
     e.cached_save_bytes = Vec.new<u8>()
     if e.doc.raw_blend is .Some(_) {
-        e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
+        if next_raw_unmod {
+            e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
+        } else {
+            e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
+        }
     }
     .Ok(count)
 }
@@ -4436,6 +4449,7 @@ pub fn NativeEngine.file_open_exact(mut e: NativeEngine, path: str) -> Result<i3
 pub fn NativeEngine.file_open_copy_with_home(mut e: NativeEngine, path: str, document_path: Option<str>) -> Result<i32, ShimError> needs { std.sys.Fs } {
     let prev_path: str = e.file_path_val.clone()
     let next: NativeEngine = NativeEngine.open(path)?
+    let next_raw_unmod: bool = next.raw_blend_unmodified()
     let count: i32 = next.doc.objects.len().to_i32()
     let home: str = match document_path {
         .Some(p) => {
@@ -4463,7 +4477,11 @@ pub fn NativeEngine.file_open_copy_with_home(mut e: NativeEngine, path: str, doc
     e.cached_save_rev = 0u64
     e.cached_save_bytes = Vec.new<u8>()
     if e.doc.raw_blend is .Some(_) {
-        e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
+        if next_raw_unmod {
+            e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
+        } else {
+            e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.Null)
+        }
     }
     .Ok(count)
 }

@@ -1840,17 +1840,9 @@ pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock
         .None
     }
 
-    fn probe_cycles_devices(gpu_enabled: bool) -> Vec<str> {
+    fn probe_cycles_devices(_gpu_enabled: bool) -> Vec<str> {
         let out: Vec<str> = Vec.new<str>()
         out.push("CPU")
-        match std.os.target() {
-            .MacOs => out.push("METAL"),
-            _ => {},
-        }
-        if gpu_enabled && ba_protocol.nvidia_driver_present() {
-            out.push("CUDA")
-            out.push("OPTIX")
-        }
         out
     }
 
@@ -2223,15 +2215,49 @@ pub layer SceneGraphSvc.Ref: SceneGraphSvc {
         }
         let aw: ba_commands.jv.BinWriter = ba_commands.jv.BinWriter.new()
         ba_commands.jv.BinWriter.put_u64_le(mut aw, snap.revision)
+        ba_commands.jv.BinWriter.put_i32_le(mut aw, snap.frame)
+        ba_commands.jv.BinWriter.put_f32_le(mut aw, snap.subframe)
         ba_commands.jv.BinWriter.put_u64_le(mut aw, snap.entities.len())
-        let pad: u64 = 0u64
-        while pad < 6u64 {
-            ba_commands.jv.BinWriter.put_u64_le(mut aw, 0u64)
-            pad += 1u64
+        ba_commands.jv.BinWriter.put_u64_le(mut aw, snap.assets.len())
+        ba_commands.jv.BinWriter.put_u64_le(mut aw, snap.meshes.len())
+        for ei in 0..snap.entities.len() {
+            let ent = snap.entities[ei]
+            ba_commands.jv.BinWriter.put_raw(mut aw, ent.id[0u64..16u64])
+            ba_commands.jv.BinWriter.lp_str(mut aw, ent.name)
+            ba_commands.jv.BinWriter.lp_str(mut aw, ent.kind)
+            ba_commands.jv.BinWriter.put_raw(mut aw, ent.geometry[0u64..16u64])
+            ba_commands.jv.BinWriter.put_raw(mut aw, ent.material[0u64..16u64])
+            for ti in 0..12u64 {
+                ba_commands.jv.BinWriter.put_f32_le(mut aw, ent.transform[ti])
+            }
+            ba_commands.jv.BinWriter.put_u32_le(mut aw, ent.visibility)
+            ba_commands.jv.BinWriter.put_u32_le(mut aw, ent.flags)
+            ba_commands.jv.BinWriter.put_u8(mut aw, if ent.is_instance { 1u8 } else { 0u8 })
+            ba_commands.jv.BinWriter.put_u8(mut aw, if ent.is_instance_carrier { 1u8 } else { 0u8 })
+            ba_commands.jv.BinWriter.lp_str(mut aw, ent.parent_name)
         }
         let arena = ba_commands.jv.BinWriter.into_vec(move aw)
+        let rem = arena.len() % 64u64
+        if arena.len() == 0u64 || rem != 0u64 {
+            let need = if arena.len() == 0u64 { 64u64 } else { 64u64 - rem }
+            for _pi in 0..need {
+                arena.push(0u8)
+            }
+        }
+        let arena_len = arena.len()
+        let shw: ba_commands.jv.BinWriter = ba_commands.jv.BinWriter.new()
+        ba_commands.jv.BinWriter.put_u16_le(mut shw, 1u16)
+        ba_commands.jv.BinWriter.put_u16_le(mut shw, 1u16)
+        ba_commands.jv.BinWriter.put_u32_le(mut shw, 1u32)
+        ba_commands.jv.BinWriter.put_u64_le(mut shw, arena_len)
+        ba_commands.jv.BinWriter.put_u64_le(mut shw, arena_len)
+        ba_commands.jv.BinWriter.put_u64_le(mut shw, arena_len)
+        let sh_meta = ba_commands.jv.BinWriter.into_vec(move shw)
         let sh = std.hash.Blake3.new()
-        sh.update(arena[0u64..64u64])
+        sh.update(std.bytes.of_str("BSG1/slab"))
+        sh.update(ba_farm.wire_BSG1_SCHEMA_HASH[0u64..32u64])
+        sh.update(sh_meta.view_of())
+        sh.update(arena.view_of())
         let slab_hash = sh.finish()
         let bw: ba_commands.jv.BinWriter = ba_commands.jv.BinWriter.new()
         ba_commands.jv.BinWriter.put_raw(mut bw, b"BSG1")
@@ -2248,10 +2274,11 @@ pub layer SceneGraphSvc.Ref: SceneGraphSvc {
         ba_commands.jv.BinWriter.put_raw(mut bw, ba_farm.wire_BSG1_SCHEMA_HASH[0u64..32u64])
         let row: ba_commands.jv.BinWriter = ba_commands.jv.BinWriter.new()
         ba_commands.jv.BinWriter.put_raw(mut row, slab_hash)
-        ba_commands.jv.BinWriter.put_u32_le(mut row, 65537u32)
-        ba_commands.jv.BinWriter.put_u32_le(mut row, 64u32)
-        ba_commands.jv.BinWriter.put_u64_le(mut row, 1u64)
-        ba_commands.jv.BinWriter.put_u64_le(mut row, 64u64)
+        ba_commands.jv.BinWriter.put_u16_le(mut row, 1u16)
+        ba_commands.jv.BinWriter.put_u16_le(mut row, 1u16)
+        ba_commands.jv.BinWriter.put_u32_le(mut row, 1u32)
+        ba_commands.jv.BinWriter.put_u64_le(mut row, arena_len)
+        ba_commands.jv.BinWriter.put_u64_le(mut row, arena_len)
         ba_commands.jv.BinWriter.put_u64_le(mut row, 0u64)
         let row_bytes = ba_commands.jv.BinWriter.into_vec(move row)
         ba_commands.jv.BinWriter.put_raw(mut bw, row_bytes[0u64..64u64])
@@ -2265,7 +2292,12 @@ pub layer SceneGraphSvc.Ref: SceneGraphSvc {
         ba_commands.jv.BinWriter.put_raw(mut dw, body[0u64..96u64])
         ba_commands.jv.BinWriter.put_raw(mut dw, table_hash)
         ba_commands.jv.BinWriter.put_raw(mut dw, body[96u64..160u64])
-        ba_commands.jv.BinWriter.into_vec(move dw)
+        let desc = ba_commands.jv.BinWriter.into_vec(move dw)
+        let packed: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.man_bsg_pack(desc.view_of(), arena.view_of())
+        match packed {
+            .Ok(frame) => frame,
+            .Err(_) => desc,
+        }
     }
 
     fn validate_bsg1(bytes: [u8]) -> Result<(), str> {

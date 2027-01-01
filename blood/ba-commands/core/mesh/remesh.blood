@@ -44,7 +44,7 @@ needs { ba_commands.svc.host.CmdEnv } {
     }
 
     let preserve_sharp = ba_commands.core.mesh.remesh_shared.optional_bool(params, "preserve_sharp", true, CMD)?
-    let _transfer_attributes = ba_commands.core.mesh.remesh_shared.optional_bool(params, "transfer_attributes", true, CMD)?
+    let transfer_attributes = ba_commands.core.mesh.remesh_shared.optional_bool(params, "transfer_attributes", true, CMD)?
 
     let mm_per_bu = ba_commands.core.mesh.remesh_shared.scene_mm_per_bu(ctx.engine, CMD)?
     let (object, mesh) = ba_commands.core.mesh.remesh_shared.editable_target(ctx.engine, name, CMD)?
@@ -52,8 +52,13 @@ needs { ba_commands.svc.host.CmdEnv } {
 
     ba_commands.core.mesh.remesh_shared.validate_result(input.mesh, input.slots.len(), CMD)?
 
+    let req_mesh = input.mesh.clone()
+    if !transfer_attributes {
+        req_mesh.uvs = Vec.new<[f32; 2]>()
+        req_mesh.material_indices = Vec.new<u32>()
+    }
     let req = ba_commands.svc.types.RemeshReq {
-        mesh: input.mesh.clone(),
+        mesh: req_mesh,
         mode: mode_str,
         voxel_size: voxel_size,
         adaptivity: adaptivity.to_f32(),
@@ -62,6 +67,7 @@ needs { ba_commands.svc.host.CmdEnv } {
         smooth_shade: false,
         preserve_volume: false,
         isovalue: 0.0f32,
+        uvs_per_corner: true,
     }
 
     let (result, slot) = ba_commands.core.mesh.remesh_shared.on_gpu(
@@ -83,11 +89,16 @@ needs { ba_commands.svc.host.CmdEnv } {
         .None => "UVMap",
     }
 
+    let out_mesh = result.mesh
+    if !transfer_attributes {
+        out_mesh.uvs = Vec.new<[f32; 2]>()
+        out_mesh.material_indices = Vec.new<u32>()
+    }
     let (vertices, triangles) = ba_commands.core.mesh.remesh_shared.commit_result(
         mut ctx.engine,
         name,
         input,
-        result.mesh,
+        out_mesh,
         [],
         uv_name,
         CMD,

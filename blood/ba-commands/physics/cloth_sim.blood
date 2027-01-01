@@ -1427,7 +1427,7 @@ pub fn build_solve_req(
             _ => {
                 let count_opt: Option<i64> = match ba_commands.jv.i64_at(params, "frames") {
                     .Some(c) => {
-                        if c >= 1i64 && c <= 10000i64 {
+                        if c >= 1i64 {
                             .Some(c)
                         } else {
                             .None
@@ -1438,7 +1438,7 @@ pub fn build_solve_req(
                 match count_opt {
                     .Some(count) => match end_opt {
                         .Some(_) => {
-                            let msg = "Use frames: 1..10000 or frame_end, not both"
+                            let msg = "Use a positive frames count or frame_end, not both"
                             let hint = "Pass frames to bake that many frames from frame_start, or frame_end for an explicit last frame."
                             return .Err(ba_commands.physics.scene.invalid(msg, hint))
                         },
@@ -1451,7 +1451,7 @@ pub fn build_solve_req(
                         },
                     },
                     .None => {
-                        let msg = "Use frames: 1..10000 or frame_end, not both"
+                        let msg = "Use a positive frames count or frame_end, not both"
                         let hint = "Pass frames to bake that many frames from frame_start, or frame_end for an explicit last frame."
                         return .Err(ba_commands.physics.scene.invalid(msg, hint))
                     },

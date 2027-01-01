@@ -83,10 +83,16 @@ pub fn handle_contact_sheet(
         .Some(w) => !ba_commands.farm_abi.is_home(w),
         .None => false,
     }
-    if (explicit_farm || explicit_remote) && (!ba_commands.svc.host.FarmSvc.enabled() || ctx.state.farm_runtime_root.is_none()) {
+    if explicit_farm || explicit_remote {
+        if !ba_commands.svc.host.FarmSvc.enabled() || ctx.state.farm_runtime_root.is_none() {
+            return .Err(ba_commands.jv.err_state_hint(
+                "Farm rendering was explicitly requested for render.contact_sheet, but no farm broker is available (refusing local fallback).",
+                "Start the farm broker or omit worker/farm to render locally.",
+            ))
+        }
         return .Err(ba_commands.jv.err_state_hint(
-            "Farm rendering was explicitly requested for render.contact_sheet, but no farm broker is available (refusing local fallback).",
-            "Start the farm broker or omit worker/farm to render locally.",
+            "Remote farm tile rendering for render.contact_sheet is not supported without a multi-view farm recipe (refusing local fallback).",
+            "Render frames remotely via render.sequence and assemble them with render.contact_sheet images, or omit worker/farm to render locally.",
         ))
     }
     let checkpoint = ctx.engine.checkpoint()

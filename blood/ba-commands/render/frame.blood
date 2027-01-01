@@ -168,13 +168,25 @@ pub fn ensure_live_sim_frame(mut ctx: ba_commands.state.CommandContext, frame: i
                         .Ok(b) => b,
                         .Err(e) => return .Err(ba_commands.jv.err_io("read snow cache", cache_path, e)),
                     }
-                    let _ = ba_commands.physics.snow.load_bsnow_frame(mut ctx.engine, sn.object_name.clone(), cache_bytes.view_of(), sn.cache_dir.clone())?
+                    let _ = ba_commands.physics.snow.load_bsnow_frame(mut ctx.engine, sn.object_name, cache_bytes.view_of(), sn.cache_dir)?
+                    found = 1u64
                 }
+            }
+            if found == 0u64 && frame >= sn.frame_start && frame <= sn.frame_end {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "Live snow overlay '${sn.name}' has no cached frame ${frame}",
+                    "Bake the snow simulation for frame ${frame} (bake.snow or snow.solve) before rendering.",
+                ))
             }
         }
         for lq in bs.overlay.liquids {
             if !lq.cache_dir.is_empty() && ba_commands.path.is_dir(lq.cache_dir) {
-                let _ = ba_commands.physics.fluid.playback.load_sequence_frame(mut ctx.engine, lq.cache_dir.clone(), lq.object_name.clone(), frame, true)?
+                let _ = ba_commands.physics.fluid.playback.load_sequence_frame(mut ctx.engine, lq.cache_dir, lq.object_name, frame, true)?
+            } else if frame >= lq.frame_start && frame <= lq.frame_end {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "Live liquid overlay '${lq.name}' has no cache directory for frame ${frame}",
+                    "Bake the fluid simulation for frame ${frame} (bake.physics) before rendering.",
+                ))
             }
         }
     }
@@ -262,7 +274,7 @@ pub fn handle_frame_remote_pinned(mut ctx: ba_commands.state.CommandContext, pin
         .None => ctx.engine.frame(),
     }
     let dev_enum = ba_commands.farm_abi.device_from_backend(dev_eff) ?? pin.meta.device
-    let cal_str = ba_commands.jv.str_or(params, "calibration", "default")
+    let cal_str = ba_commands.jv.str_or(params, "farm_calibration", "default")
     let cal = ba_commands.farm_abi.calibration_from_str(cal_str) ?? ba_farm.Calibration.Default
     let worker_req = ba_commands.jv.text_opt(params, "worker")?
     let worker_sel: Option<str> = match worker_req {
@@ -287,8 +299,7 @@ pub fn handle_frame_remote_pinned(mut ctx: ba_commands.state.CommandContext, pin
         extensions: ba_farm.ExtSpec.empty(),
     }
     let farm_fmt = ba_commands.render.farm.FarmFrameFormat.from_str(ff.format) ?? ba_commands.render.farm.FarmFrameFormat.Png
-    let out_dir = ba_commands.path.parent_or_empty(ff.out)
-    ba_commands.render.farm.run_remote_pinned(mut ctx, pin, spec, out_dir, farm_fmt)
+    ba_commands.render.farm.run_remote_pinned_frame(mut ctx, pin, spec, ff.out, farm_fmt)
 }
 
 priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, pinned: bool) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
@@ -448,6 +459,10 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
                 if sv >= 0i32 {
                     sc.render.simplify_subdivision_render = sv
                 }
+                match ctx.engine.set_active_scene_data(move sc) {
+                    .Ok(_) => (),
+                    .Err(se) => return .Err(ba_commands.dom.ShimError.to_command_error(se, "apply simplify_subdiv")),
+                }
             },
             .Err(_) => (),
         }
@@ -496,7 +511,7 @@ priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: st
     if wants_farm {
         let farm_fmt = ba_commands.render.farm.FarmFrameFormat.from_str(ff.format) ?? ba_commands.render.farm.FarmFrameFormat.Png
         let dev_enum = ba_commands.farm_abi.device_from_backend(dev_req) ?? (ba_commands.farm_abi.device_from_backend(ctx.engine.cycles_device_active) ?? ba_farm.Device.Cpu)
-        let cal_str = ba_commands.jv.str_or(params, "calibration", "default")
+        let cal_str = ba_commands.jv.str_or(params, "farm_calibration", "default")
         let cal = ba_commands.farm_abi.calibration_from_str(cal_str) ?? ba_farm.Calibration.Default
         let farm_samples: u32 = match samples_opt {
             .Some(sv) => if sv > 0i32 { sv.to_u32() } else { 1u32 },

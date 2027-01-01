@@ -2007,15 +2007,45 @@ pub fn ellipse_points(cx: f64, cy: f64, rx: f64, ry: f64) -> [[(f64, f64); 3]; 4
     ]
 }
 
-priv fn walk_dom(dom: Dom, node_idx: u64, ctx: Context, id_map: std.BTreeMap<str, u64>, scale: f64, depth: u64) -> Result<Vec<ExtractedCurve>, str> {
+priv enum WalkItem {
+    Enter { node_idx: u64, ctx: Context },
+    Exit,
+}
+
+priv fn active_has(active: [u64], target: u64) -> bool {
+    for i in 0..active.len() {
+        if active[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn walk_dom(dom: Dom, root_idx: u64, root_ctx: Context, id_map: std.BTreeMap<str, u64>, scale: f64, _depth: u64) -> Result<Vec<ExtractedCurve>, str> {
     let out = Vec.new<ExtractedCurve>()
-    if depth > 64u64 {
-        return .Ok(out)
+    let stack = Vec.new<WalkItem>()
+    let active = Vec.new<u64>()
+    stack.push(WalkItem.Enter { node_idx: root_idx, ctx: root_ctx.clone() })
+    while stack.len() > 0u64 {
+    let pop_r: Result<WalkItem, std.NotFound> = try stack.pop()
+    let item = match pop_r {
+        .Ok(it) => it,
+        .Err(_) => break,
+    }
+    let (node_idx, ctx) = match item {
+        .Exit => {
+            let _ = active.pop() ?? 0u64
+            continue
+        },
+        .Enter { node_idx: ni, ctx: c } => (ni, c),
+    }
+    if active_has(active.view_of(), node_idx) {
+        return .Err("SVG <use> reference cycle detected")
     }
     let raw_name = dom.nodes[node_idx].name
     let tag = local_tag(raw_name)
     if tag == "defs" || tag == "style" || tag == "metadata" || tag == "title" || tag == "desc" || tag == "clippath" || tag == "mask" {
-        return .Ok(out)
+        continue
     }
     let next_ctx = ctx.clone()
     let tr_opt = node_attr(dom, node_idx, "transform")
@@ -2099,17 +2129,15 @@ priv fn walk_dom(dom: Dom, node_idx: u64, ctx: Context, id_map: std.BTreeMap<str
                 }
             }
             let child_count = dom.nodes[node_idx].children.len()
-            let ci: u64 = 0u64
-            while ci < child_count {
-                let child_idx = dom.nodes[node_idx].children[ci]
-                let child_out = walk_dom(dom, child_idx, next_ctx, id_map, scale, depth + 1u64)?
-                let cn = child_out.len()
-                let k: u64 = 0u64
-                while k < cn {
-                    out.push(child_out[k].clone())
-                    k += 1u64
+            if child_count > 0u64 {
+                active.push(node_idx)
+                stack.push(WalkItem.Exit)
+                let ci: u64 = child_count
+                while ci > 0u64 {
+                    ci -= 1u64
+                    let child_idx = dom.nodes[node_idx].children[ci]
+                    stack.push(WalkItem.Enter { node_idx: child_idx, ctx: next_ctx.clone() })
                 }
-                ci += 1u64
             }
         }
         "use" => {
@@ -2166,13 +2194,12 @@ priv fn walk_dom(dom: Dom, node_idx: u64, ctx: Context, id_map: std.BTreeMap<str
                                         mut_x, mut_y, 1.0f64
                                     ])
                                     use_ctx.transform = ba_commands.math.Mat3.mul(use_ctx.transform, trm)
-                                    let child_out = walk_dom(dom, target_idx, use_ctx, id_map, scale, depth + 1u64)?
-                                    let cn = child_out.len()
-                                    let k: u64 = 0u64
-                                    while k < cn {
-                                        out.push(child_out[k].clone())
-                                        k += 1u64
+                                    if target_idx == node_idx || active_has(active.view_of(), target_idx) {
+                                        return .Err("SVG <use> reference cycle detected")
                                     }
+                                    active.push(node_idx)
+                                    stack.push(WalkItem.Exit)
+                                    stack.push(WalkItem.Enter { node_idx: target_idx, ctx: use_ctx })
                                 }
                                 .None => {}
                             }
@@ -2403,6 +2430,7 @@ priv fn walk_dom(dom: Dom, node_idx: u64, ctx: Context, id_map: std.BTreeMap<str
             }
         }
         _ => {}
+    }
     }
     .Ok(out)
 }

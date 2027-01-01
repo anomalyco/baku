@@ -420,8 +420,12 @@ pub fn HandlerRegistry.run_ctx(r: HandlerRegistry, admitted: Admitted, mut ctx: 
         let clean_params = admitted.params_val.clone()
         expand_path_params(cmd, mut clean_params, ctx.engine.file_path())?
         let val = ba_commands.handlers.blood.handle(mut ctx, clean_params)?
-        if ctx.state.inputs.inspection_error() is .Some(ie) {
-            if ba_commands.render_executor.enabled() {
+        let prog_insp = ctx.state.inputs.imported(ctx.engine)
+        if ba_commands.render_executor.enabled() {
+            if prog_insp is .Err(pe) {
+                let prog_re_val = ba_commands.jv.str_v(pe.message.clone())
+                ba_commands.jv.set(mut val, "render_input_error", move prog_re_val)
+            } else if ctx.state.inputs.inspection_error() is .Some(ie) {
                 let prog_re_val = ba_commands.jv.str_v(ie.clone())
                 ba_commands.jv.set(mut val, "render_input_error", move prog_re_val)
             }

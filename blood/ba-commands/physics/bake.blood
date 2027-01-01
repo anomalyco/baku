@@ -1136,29 +1136,30 @@ pub fn handle_physics(
             } else {
                 "fluid"
             }
-            let entry = ba_commands.jv.obj()
-            ba_commands.jv.set(mut entry, "object", ba_commands.jv.str_v(obj_name))
-            ba_commands.jv.set(mut entry, "objects", ba_commands.jv.str_list_v(objects.view_of()))
-            ba_commands.jv.set(mut entry, "kind", ba_commands.jv.str_v("FLUID"))
-            ba_commands.jv.set(mut entry, "frame_start", ba_commands.jv.i64_v(frame_start_i32.to_i64()))
-            ba_commands.jv.set(mut entry, "frame_end", ba_commands.jv.i64_v(frame_end_i32.to_i64()))
-            ba_commands.jv.set(mut entry, "frame_count", ba_commands.jv.u64_v(total_frames))
-            ba_commands.jv.set(mut entry, "elapsed_ms", ba_commands.jv.f64_v(ms))
             let baked = ba_commands.jv.arr()
             let skipped = ba_commands.jv.arr()
             if was_skipped {
-                ba_commands.jv.push(mut skipped, entry)
+                let sk = ba_commands.jv.obj()
+                ba_commands.jv.set(mut sk, "object", ba_commands.jv.str_v(obj_name))
+                ba_commands.jv.set(mut sk, "kind", ba_commands.jv.str_v("FLUID"))
+                ba_commands.jv.set(mut sk, "reason", ba_commands.jv.str_v("already_baked"))
+                ba_commands.jv.push(mut skipped, sk)
             } else {
+                let entry = ba_commands.jv.obj()
+                ba_commands.jv.set(mut entry, "object", ba_commands.jv.str_v(obj_name))
+                ba_commands.jv.set(mut entry, "objects", ba_commands.jv.str_list_v(objects.view_of()))
+                ba_commands.jv.set(mut entry, "kind", ba_commands.jv.str_v("FLUID"))
+                ba_commands.jv.set(mut entry, "frame_start", ba_commands.jv.i64_v(frame_start_i32.to_i64()))
+                ba_commands.jv.set(mut entry, "frame_end", ba_commands.jv.i64_v(frame_end_i32.to_i64()))
+                ba_commands.jv.set(mut entry, "frame_count", ba_commands.jv.u64_v(total_frames))
+                ba_commands.jv.set(mut entry, "elapsed_ms", ba_commands.jv.f64_v(ms))
                 ba_commands.jv.push(mut baked, entry)
             }
             let errors = ba_commands.jv.arr()
             let fluid_types = Vec.new<str>()
             fluid_types.push("FLUID")
-            let baked_count = if was_skipped {
-                0u64
-            } else {
-                1u64
-            }
+            let baked_count = if was_skipped { 0u64 } else { 1u64 }
+            let baked_frames = if was_skipped { 0u64 } else { total_frames }
             let out = ba_commands.jv.obj()
             ba_commands.jv.set(mut out, "count", ba_commands.jv.u64_v(baked_count))
             ba_commands.jv.set(mut out, "baked", baked)
@@ -1167,7 +1168,7 @@ pub fn handle_physics(
             ba_commands.jv.set(mut out, "frame_start", ba_commands.jv.i64_v(frame_start_i32.to_i64()))
             ba_commands.jv.set(mut out, "frame_end", ba_commands.jv.i64_v(frame_end_i32.to_i64()))
             ba_commands.jv.set(mut out, "frame_step", ba_commands.jv.i64_v(frame_step_i32.to_i64()))
-            ba_commands.jv.set(mut out, "total_frames", ba_commands.jv.u64_v(total_frames))
+            ba_commands.jv.set(mut out, "total_frames", ba_commands.jv.u64_v(baked_frames))
             ba_commands.jv.set(mut out, "elapsed_ms", ba_commands.jv.f64_v(ms))
             ba_commands.jv.set(mut out, "types", ba_commands.jv.str_list_v(fluid_types.view_of()))
             ba_commands.jv.set(mut out, "requested_objects", ba_commands.jv.str_list_v(objects.view_of()))
