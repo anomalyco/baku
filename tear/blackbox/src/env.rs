@@ -28,6 +28,8 @@ pub struct Bins {
     pub cloud_bin_dir: Option<PathBuf>,
     /// Optional `ba-cycles-worker` executable.
     pub cycles_worker: Option<PathBuf>,
+    /// Optional real `p2p-relay` executable for relay/backpressure tests.
+    pub p2p_relay: Option<PathBuf>,
     /// Optional OCIO `config.ocio` alongside `ba-cycles-worker`.
     pub ocio_config: Option<PathBuf>,
     /// Optional directory containing `libba_media.{so,dylib}` / `ba_media.dll`.
@@ -135,6 +137,15 @@ fn discover_bins() -> Result<Bins> {
         bail!("configured Cycles worker is not executable: {}", cw.display());
     }
 
+    let p2p_relay = first_env(&["BA_TEAR_P2P_RELAY", "BAKU_P2P_RELAY_BIN"])
+        .or_else(|| find_in_path("p2p-relay", &host_path))
+        .map(|p| fs::canonicalize(&p).unwrap_or(p));
+    if let Some(ref pr) = p2p_relay
+        && !is_executable_file(pr)
+    {
+        bail!("configured p2p-relay is not executable: {}", pr.display());
+    }
+
     let ocio_config = first_env(&["BA_TEAR_OCIO", "OCIO"])
         .filter(|p| p.is_file())
         .or_else(|| {
@@ -216,6 +227,7 @@ fn discover_bins() -> Result<Bins> {
         daemon,
         cloud_bin_dir,
         cycles_worker,
+        p2p_relay,
         ocio_config,
         edit_lib_dir,
         blood,
@@ -265,6 +277,27 @@ impl Bins {
     #[must_use]
     pub fn has_cloud_mock(&self) -> bool {
         self.cloud_bin_dir.is_some()
+    }
+
+    /// Return the discovered `p2p-relay` executable, or panic with a clear message
+    /// unless `BA_TEAR_ALLOW_MISSING_OPTIONAL=1`. When `BA_TEAR_REQUIRE_P2P_RELAY=1`
+    /// is set, always panic when missing (even if `BA_TEAR_ALLOW_MISSING_OPTIONAL=1`).
+    pub fn require_p2p_relay(&self, test_id: &str) -> Option<PathBuf> {
+        if let Some(ref p) = self.p2p_relay {
+            return Some(p.clone());
+        }
+        if std::env::var("BA_TEAR_REQUIRE_P2P_RELAY").as_deref() == Ok("1") {
+            panic!(
+                "{test_id}: p2p-relay not found; set BA_TEAR_P2P_RELAY or pass --p2p-relay-bin                  (BA_TEAR_REQUIRE_P2P_RELAY=1 is set)"
+            );
+        }
+        if std::env::var("BA_TEAR_ALLOW_MISSING_OPTIONAL").as_deref() == Ok("1") {
+            eprintln!("[skip] {test_id}: no p2p-relay configured");
+            return None;
+        }
+        panic!(
+            "{test_id}: p2p-relay not found; set BA_TEAR_P2P_RELAY or pass --p2p-relay-bin              (or set BA_TEAR_ALLOW_MISSING_OPTIONAL=1 to skip optional relay tests)"
+        );
     }
 }
 
