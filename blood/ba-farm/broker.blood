@@ -5336,10 +5336,17 @@ pub fn broker_status_write_conn_telemetry(mut w: JsonWriter, t: BrokerConnTeleme
     w.field_u64("bytes_tx_relay", t.bytes_tx_relay)
     w.field_u64("bytes_rx_direct", t.bytes_rx_direct)
     w.field_u64("bytes_rx_relay", t.bytes_rx_relay)
-    w.field_u64("relay_max_data_bytes", t.relay_max_data_bytes)
-    w.field_u64("relay_max_tx_buf_bytes", t.relay_max_tx_buf_bytes)
-    w.field_u64("relay_rate_per_sec", t.relay_rate_per_sec)
-    w.field_u64("relay_rate_burst", t.relay_rate_burst)
+    w.key("relay_limits")
+    if t.relay_max_data_bytes > 0u64 {
+        w.begin_obj()
+        w.field_u64("max_relay_data_bytes", t.relay_max_data_bytes)
+        w.field_u64("max_tx_buf_bytes", t.relay_max_tx_buf_bytes)
+        w.field_u64("rate_per_sec", t.relay_rate_per_sec)
+        w.field_u64("rate_burst", t.relay_rate_burst)
+        w.end_obj()
+    } else {
+        w.null()
+    }
     w.field_bool("relay_paused", t.relay_paused)
     w.field_u64("relay_bp_pauses", t.relay_bp_pauses)
     w.field_u64("relay_bp_resumes", t.relay_bp_resumes)

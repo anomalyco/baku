@@ -1280,17 +1280,26 @@ priv fn da_track_to_quat(dir: ba_commands.math.Vec3, track_axis: u32, up_axis: u
         cur_up,
         ba_commands.math.Vec3.scale(target_dir, ba_commands.math.Vec3.dot(cur_up, target_dir)))
     let proj_cur = ba_commands.math.Vec3.norm_or(proj_cur_raw, ba_commands.math.Vec3.zero())
-    let world_up: ba_commands.math.Vec3 = if std.f64.abs(target_dir.z) > 0.999f64 {
-        ba_commands.math.Vec3.new(0.0, 1.0, 0.0)
+    let z_up = ba_commands.math.Vec3.new(0.0, 0.0, 1.0)
+    let proj_z = ba_commands.math.Vec3.sub(
+        z_up,
+        ba_commands.math.Vec3.scale(target_dir, ba_commands.math.Vec3.dot(z_up, target_dir)))
+    let proj_want_raw = if ba_commands.math.Vec3.len_sq(proj_z) > 1e-12f64 {
+        proj_z
     } else {
-        ba_commands.math.Vec3.new(0.0, 0.0, 1.0)
+        let y_up = ba_commands.math.Vec3.new(0.0, 1.0, 0.0)
+        ba_commands.math.Vec3.sub(
+            y_up,
+            ba_commands.math.Vec3.scale(target_dir, ba_commands.math.Vec3.dot(y_up, target_dir)))
     }
-    let proj_want_raw = ba_commands.math.Vec3.sub(
-        world_up,
-        ba_commands.math.Vec3.scale(target_dir, ba_commands.math.Vec3.dot(world_up, target_dir)))
     let proj_want = ba_commands.math.Vec3.norm_or(proj_want_raw, ba_commands.math.Vec3.zero())
     if ba_commands.math.Vec3.len_sq(proj_cur) > 1e-12f64 && ba_commands.math.Vec3.len_sq(proj_want) > 1e-12f64 {
-        let q_roll = ba_commands.math.Quat.from_rotation_arc(proj_cur, proj_want)
+        let d_up = ba_commands.math.Vec3.dot(proj_cur, proj_want)
+        let q_roll = if d_up < -0.999999f64 {
+            ba_commands.math.Quat.from_axis_angle(target_dir, 3.141592653589793f64)
+        } else {
+            ba_commands.math.Quat.from_rotation_arc(proj_cur, proj_want)
+        }
         return ba_commands.math.Quat.norm(ba_commands.math.Quat.mul(q_roll, q_align))
     }
     ba_commands.math.Quat.norm(q_align)
