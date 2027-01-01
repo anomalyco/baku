@@ -1,0 +1,4055 @@
+// SPDX-License-Identifier: MIT
+// Native snow sources: material presets, BSNOW002 frame cache codec, snow recipe
+// material graph, scene snow source management, contact queries, mesh export,
+// and CPU snow map baking. Clean-room Pure-Blood port of ba-ffi snow.rs,
+// snow_export.rs, and ba-snow-gpu cache.rs / bake_maps.rs.
+namespace ba_ffi
+
+// ---- Snow recipe constants (snow.rs snow_recipe) ----
+
+pub const SNOW_RECIPE_SNOW_MATERIAL: str = "Snow.Look"
+pub const SNOW_RECIPE_FLAKE_MATERIAL: str = "Snow.Flake"
+pub const SNOW_RECIPE_CLING_MATERIAL: str = "Snow.Cling"
+pub const SNOW_RECIPE_GRAIN: f32 = 1.0f32
+pub const SNOW_RECIPE_SPARKLE: f32 = 0.018f32
+pub const SNOW_RECIPE_PACKED_RANGE: [f32; 4] = [0.04f32, 0.5f32, 0.0f32, 1.0f32]
+pub const SNOW_RECIPE_TINT_POS: [f32; 3] = [0.0f32, 0.45f32, 1.0f32]
+pub const SNOW_RECIPE_TINT_COLORS: [[f32; 4]; 3] = [
+    [0.93f32, 0.95f32, 0.975f32, 1.0f32],
+    [0.86f32, 0.90f32, 0.95f32, 1.0f32],
+    [0.70f32, 0.79f32, 0.89f32, 1.0f32],
+]
+pub const SNOW_RECIPE_PATCH_NOISE: [f32; 3] = [3.0f32, 4.0f32, 0.55f32]
+pub const SNOW_RECIPE_MOTTLE_RANGE: [f32; 4] = [0.3f32, 0.7f32, 0.95f32, 1.0f32]
+pub const SNOW_RECIPE_CLOD_NOISE: [f32; 3] = [55.0f32, 3.0f32, 0.5f32]
+pub const SNOW_RECIPE_FINE_NOISE: [f32; 3] = [420.0f32, 5.0f32, 0.7f32]
+pub const SNOW_RECIPE_CLOD_BUMP: [f32; 3] = [0.35f32, 1.15f32, 0.006f32]
+pub const SNOW_RECIPE_FINE_BUMP: [f32; 3] = [0.5f32, 0.95f32, 0.0016f32]
+pub const SNOW_RECIPE_BROKEN_RANGE: [f32; 2] = [0.15f32, 0.85f32]
+pub const SNOW_RECIPE_ROUGH_RANGE: [f32; 4] = [0.0f32, 1.0f32, 0.82f32, 0.42f32]
+pub const SNOW_RECIPE_WET_STATE_RANGE: [f32; 4] = [0.10f32, 0.88f32, 0.0f32, 1.0f32]
+pub const SNOW_RECIPE_DEPTH_RANGE: [f32; 4] = [0.0f32, 1.0f32, 0.016f32, 0.0015f32]
+pub const SNOW_RECIPE_SUBSURFACE_WEIGHT: f32 = 1.0f32
+pub const SNOW_RECIPE_SUBSURFACE_RADIUS: [f32; 3] = [0.55f32, 0.76f32, 1.0f32]
+pub const SNOW_RECIPE_ICE_IOR: f32 = 1.31f32
+pub const SNOW_RECIPE_SPECULAR_RANGE: [f32; 2] = [0.32f32, 0.50f32]
+pub const SNOW_RECIPE_VORONOI_SCALE: f32 = 1250.0f32
+pub const SNOW_RECIPE_VORONOI_SCALE_MID: f32 = 220.0f32
+pub const SNOW_RECIPE_VORONOI_SCALE_FAR: f32 = 42.0f32
+pub const SNOW_RECIPE_SPARKLE_MID_DIST: [f32; 2] = [5.0f32, 9.0f32]
+pub const SNOW_RECIPE_SPARKLE_FAR_DIST: [f32; 2] = [18.0f32, 40.0f32]
+pub const SNOW_RECIPE_GRIT_COLOR: [f32; 3] = [0.065f32, 0.058f32, 0.05f32]
+pub const SNOW_RECIPE_TILT_CENTER: [f32; 3] = [0.5f32, 0.5f32, 0.5f32]
+pub const SNOW_RECIPE_FACET_SCALE: f32 = 1.5f32
+pub const SNOW_RECIPE_SPARKLE_WIDTH: f32 = 0.004f32
+pub const SNOW_RECIPE_SPARKLE_TO: [f32; 2] = [0.0f32, 0.6f32]
+pub const SNOW_RECIPE_MIRROR_COLOR: [f32; 3] = [0.95f32, 0.97f32, 1.0f32]
+pub const SNOW_RECIPE_MIRROR_ROUGHNESS: f32 = 0.13f32
+pub const SNOW_RECIPE_VEIL: [f32; 2] = [0.9f32, 0.4f32]
+pub const SNOW_RECIPE_VEIL_REACH: f32 = 1.5f32
+pub const SNOW_RECIPE_FLAKE_COLOR: [f32; 3] = [0.93f32, 0.955f32, 0.99f32]
+pub const SNOW_RECIPE_FLAKE_ROUGHNESS: f32 = 0.28f32
+pub const SNOW_RECIPE_FLAKE_TRANSMISSION: f32 = 0.35f32
+pub const SNOW_RECIPE_FLAKE_IOR: f32 = 1.31f32
+pub const SNOW_RECIPE_FLAKE_SPECULAR: f32 = 0.6f32
+pub const SNOW_RECIPE_CLING_COLOR: [f32; 3] = [0.92f32, 0.945f32, 0.975f32]
+pub const SNOW_RECIPE_CLING_ROUGHNESS: f32 = 0.80f32
+pub const SNOW_RECIPE_CLING_LUMPS: f32 = 1.6f32
+pub const SNOW_RECIPE_CLING_BUMP: [f32; 2] = [0.6f32, 0.0012f32]
+pub const SNOW_RECIPE_FROST_PATCH_NOISE: [f32; 3] = [26.0f32, 4.0f32, 0.60f32]
+pub const SNOW_RECIPE_FROST_DUST: f32 = 0.75f32
+pub const SNOW_RECIPE_FROST_SPARKLE_SCALE: f32 = 480.0f32
+pub const SNOW_RECIPE_FROST_DETAIL_DIST: [f32; 2] = [1.2f32, 3.5f32]
+
+pub fn snow_recipe_relief(bump: [f32; 3], grain: f32) -> [f32; 3] {
+    let whole = std.f32.max(bump[0u64] * grain, 0.0f32)
+    let broken = std.f32.max(bump[1u64] * grain, 0.0f32)
+    let over = std.f32.max(std.f32.max(whole, broken), 1.0f32)
+    [whole / over, broken / over, bump[2u64] * over]
+}
+
+priv fn snow_graph_f32(v: f32) -> ShaderVal { ShaderVal.F32 { v: v } }
+priv fn snow_graph_vec3(v: [f32; 3]) -> ShaderVal { ShaderVal.Vec3 { v: v } }
+
+pub fn snow_recipe_graph(kind: u32) -> MaterialGraph {
+    let color: [f32; 3] = if kind == 1u32 {
+        SNOW_RECIPE_FLAKE_COLOR
+    } else if kind == 2u32 {
+        SNOW_RECIPE_CLING_COLOR
+    } else {
+        [SNOW_RECIPE_TINT_COLORS[0u64][0u64], SNOW_RECIPE_TINT_COLORS[0u64][1u64], SNOW_RECIPE_TINT_COLORS[0u64][2u64]]
+    }
+    let rough: f32 = if kind == 1u32 {
+        SNOW_RECIPE_FLAKE_ROUGHNESS
+    } else if kind == 2u32 {
+        SNOW_RECIPE_CLING_ROUGHNESS
+    } else {
+        0.30f32
+    }
+    let params = Map.new<str, ShaderVal>()
+    params.insert("base_color", snow_graph_vec3(color))
+    params.insert("metallic", snow_graph_f32(0.0f32))
+    params.insert("roughness", snow_graph_f32(rough))
+    params.insert("ior", snow_graph_f32(SNOW_RECIPE_ICE_IOR))
+    params.insert("alpha", snow_graph_f32(1.0f32))
+    params.insert("emission_color", snow_graph_vec3([1.0f32, 1.0f32, 1.0f32]))
+    params.insert("emission_strength", snow_graph_f32(0.0f32))
+    params.insert("transmission", snow_graph_f32(if kind == 1u32 { SNOW_RECIPE_FLAKE_TRANSMISSION } else { 0.0f32 }))
+    params.insert("coat", snow_graph_f32(if kind == 1u32 { 0.0f32 } else { 0.15f32 }))
+    params.insert("subsurface_weight", snow_graph_f32(if kind == 0u32 { SNOW_RECIPE_SUBSURFACE_WEIGHT } else { 0.0f32 }))
+    params.insert("subsurface_radius", snow_graph_vec3(SNOW_RECIPE_SUBSURFACE_RADIUS))
+    params.insert("subsurface_scale", snow_graph_f32(0.01f32))
+    params.insert("specular_ior_level", snow_graph_f32(0.5f32))
+    let nodes = Vec.with_capacity<ShaderNode>(1u64)
+    nodes.push(ShaderNode {
+        id: 1u32,
+        node_type: "principled_bsdf",
+        label: "",
+        params: params,
+    })
+    MaterialGraph {
+        next_node_id: 2u32,
+        nodes: nodes,
+        links: Vec.new<ShaderLink>(),
+        surface_out: .Some((1u32, "BSDF")),
+        volume_out: .None,
+        displacement_out: .None,
+    }
+}
+
+pub fn snow_recipe() -> MaterialGraph {
+    snow_recipe_graph(0u32)
+}
+
+pub fn snow_optics_meta() -> OpticsMatMeta {
+    let stops = Vec.with_capacity<(f32, [f32; 4])>(3u64)
+    stops.push((SNOW_RECIPE_TINT_POS[0u64], SNOW_RECIPE_TINT_COLORS[0u64]))
+    stops.push((SNOW_RECIPE_TINT_POS[1u64], SNOW_RECIPE_TINT_COLORS[1u64]))
+    stops.push((SNOW_RECIPE_TINT_POS[2u64], SNOW_RECIPE_TINT_COLORS[2u64]))
+    OpticsMatMeta {
+        absorption: [0.0f32, 0.0f32, 0.0f32],
+        scatter: [0.0f32, 0.0f32, 0.0f32],
+        anisotropy: 0.0f32,
+        ramp_stops: stops,
+    }
+}
+
+// ---- Snow material presets (ba-snow-gpu config.rs) ----
+
+priv fn snow_mat_powder() -> BaSnowMaterial {
+    BaSnowMaterial {
+        density: 130.0f32, youngs: 2.4e4f32, poisson: 0.2f32, stiffening: 2.6f32,
+        crush: 700.0f32, crush_hardening: 3.4f32, tensile: 180.0f32, cohesion: 260.0f32,
+        strength_hardening: 3.0f32, friction_deg: 24.0f32, crack_opening: 0.0012f32,
+        crack_slip: 0.006f32, healing: 4.0f32, sinter_time: std.f32.INFINITY, residual: 0.08f32,
+        displacement: 0.15f32, damping: 1.0f32, variation: 0.45f32, wetness: 0.0f32,
+    }
+}
+
+priv fn snow_mat_packed() -> BaSnowMaterial {
+    BaSnowMaterial {
+        density: 260.0f32, youngs: 1.0e5f32, poisson: 0.22f32, stiffening: 3.0f32,
+        crush: 2.6e3f32, crush_hardening: 3.0f32, tensile: 1.3e3f32, cohesion: 1.9e3f32,
+        strength_hardening: 3.0f32, friction_deg: 29.0f32, crack_opening: 0.0016f32,
+        crack_slip: 0.006f32, healing: 3.0f32, sinter_time: 40.0f32, residual: 0.14f32,
+        displacement: 0.45f32, damping: 1.0f32, variation: 0.4f32, wetness: 0.05f32,
+    }
+}
+
+priv fn snow_mat_slush() -> BaSnowMaterial {
+    BaSnowMaterial {
+        density: 480.0f32, youngs: 6.0e4f32, poisson: 0.3f32, stiffening: 2.0f32,
+        crush: 1.8e3f32, crush_hardening: 5.0f32, tensile: 1.6e3f32, cohesion: 1.1e3f32,
+        strength_hardening: 1.5f32, friction_deg: 17.0f32, crack_opening: 0.012f32,
+        crack_slip: 0.05f32, healing: 10.0f32, sinter_time: 0.6f32, residual: 0.55f32,
+        displacement: 0.7f32, damping: 4.0f32, variation: 0.2f32, wetness: 0.85f32,
+    }
+}
+
+priv fn snow_mat_crust() -> BaSnowMaterial {
+    BaSnowMaterial {
+        density: 380.0f32, youngs: 2.2e5f32, poisson: 0.22f32, stiffening: 1.6f32,
+        crush: 1.6e4f32, crush_hardening: 4.0f32, tensile: 6.0e3f32, cohesion: 9.0e3f32,
+        strength_hardening: 2.0f32, friction_deg: 31.0f32, crack_opening: 0.0006f32,
+        crack_slip: 0.002f32, healing: 0.5f32, sinter_time: std.f32.INFINITY, residual: 0.04f32,
+        displacement: 0.4f32, damping: 1.0f32, variation: 0.5f32, wetness: 0.15f32,
+    }
+}
+
+priv fn snow_material_named(name: str) -> BaSnowMaterial fails { FfiError } {
+    match name {
+        "powder" => snow_mat_powder(),
+        "packed" => snow_mat_packed(),
+        "slush" => snow_mat_slush(),
+        "crust" => snow_mat_crust(),
+        _ => fail err_invalid("unknown snow '$name'; expected powder, packed, slush or crust"),
+    }
+}
+
+priv fn snow_material_validate(m: BaSnowMaterial) fails { FfiError } {
+    if std.f32.is_nan(m.density) || m.density <= 0.0f32 { fail err_invalid("density must be positive, got ${m.density}") }
+    if std.f32.is_nan(m.youngs) || m.youngs <= 0.0f32 { fail err_invalid("youngs must be positive, got ${m.youngs}") }
+    if std.f32.is_nan(m.crush) || m.crush <= 0.0f32 { fail err_invalid("crush must be positive, got ${m.crush}") }
+    if std.f32.is_nan(m.crack_opening) || m.crack_opening <= 0.0f32 { fail err_invalid("crack_opening must be positive, got ${m.crack_opening}") }
+    if std.f32.is_nan(m.crack_slip) || m.crack_slip <= 0.0f32 { fail err_invalid("crack_slip must be positive, got ${m.crack_slip}") }
+    if std.f32.is_nan(m.sinter_time) || m.sinter_time <= 0.0f32 { fail err_invalid("sinter_time must be positive, got ${m.sinter_time}") }
+    if !std.f32.is_finite(m.stiffening) || m.stiffening < 0.0f32 { fail err_invalid("stiffening must be zero or more, got ${m.stiffening}") }
+    if !std.f32.is_finite(m.crush_hardening) || m.crush_hardening < 0.0f32 { fail err_invalid("crush_hardening must be zero or more, got ${m.crush_hardening}") }
+    if !std.f32.is_finite(m.tensile) || m.tensile < 0.0f32 { fail err_invalid("tensile must be zero or more, got ${m.tensile}") }
+    if !std.f32.is_finite(m.cohesion) || m.cohesion < 0.0f32 { fail err_invalid("cohesion must be zero or more, got ${m.cohesion}") }
+    if !std.f32.is_finite(m.strength_hardening) || m.strength_hardening < 0.0f32 { fail err_invalid("strength_hardening must be zero or more, got ${m.strength_hardening}") }
+    if !std.f32.is_finite(m.healing) || m.healing < 0.0f32 { fail err_invalid("healing must be zero or more, got ${m.healing}") }
+    if !std.f32.is_finite(m.damping) || m.damping < 0.0f32 { fail err_invalid("damping must be zero or more, got ${m.damping}") }
+    if m.density >= 917.0f32 { fail err_invalid("density ${m.density} is not below ice (917)") }
+    if !(m.poisson >= 0.0f32 && m.poisson < 0.5f32) || !(m.friction_deg >= 0.0f32 && m.friction_deg < 90.0f32)
+        || !(m.variation >= 0.0f32 && m.variation <= 1.0f32)
+        || !(m.residual >= 0.0f32 && m.residual <= 1.0f32)
+        || !(m.displacement >= 0.0f32 && m.displacement < 1.0f32)
+        || !(m.wetness >= 0.0f32 && m.wetness <= 1.0f32) {
+        fail err_invalid("poisson, friction_deg, variation, residual, displacement or wetness is out of range")
+    }
+}
+
+// ---- BSNOW002 frame cache data model ----
+
+@derive(Copy)
+pub struct SnowCacheAir {
+    pub position: [f32; 3]
+    pub radius: f32
+    pub velocity: [f32; 3]
+    pub kind: u32
+    pub rotation: [f32; 4]
+    pub mass: f32
+    pub age: f32
+    pub id: u32
+    pub seed: u32
+}
+
+@derive(Copy)
+pub struct SnowCacheContactVertex {
+    pub snow_pack: f32
+    pub snow_wet: f32
+    pub snow_stain: [f32; 4]
+}
+
+pub struct SnowCacheContact {
+    pub collider_index: u32
+    pub vertices: Vec<SnowCacheContactVertex>
+}
+
+@derive(Copy)
+pub struct SnowCacheCling {
+    pub position: [f32; 3]
+    pub radius: f32
+    pub velocity: [f32; 3]
+    pub collider_index: u32
+    pub tri_index: u32
+    pub bary_u: f32
+    pub bary_v: f32
+    pub normal_offset: f32
+    pub pack: f32
+    pub wet: f32
+    pub random: f32
+    pub id: u32
+}
+
+pub struct SnowCacheMesh {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub indices: Vec<u32>
+    pub surface: Vec<[f32; 4]>
+    pub velocities: Vec<[f32; 3]>
+    pub stain: Vec<[f32; 4]>
+    pub glaze: Vec<f32>
+}
+
+pub fn SnowCacheMesh.empty() -> SnowCacheMesh {
+    SnowCacheMesh {
+        positions: Vec.new<[f32; 3]>(),
+        normals: Vec.new<[f32; 3]>(),
+        indices: Vec.new<u32>(),
+        surface: Vec.new<[f32; 4]>(),
+        velocities: Vec.new<[f32; 3]>(),
+        stain: Vec.new<[f32; 4]>(),
+        glaze: Vec.new<f32>(),
+    }
+}
+
+pub struct SnowCacheFrame {
+    pub frame: u32
+    pub mesh: SnowCacheMesh
+    pub air: Vec<SnowCacheAir>
+    pub contacts: Vec<SnowCacheContact>
+    pub cling: Vec<SnowCacheCling>
+}
+
+pub fn SnowCacheFrame.empty(frame: u32) -> SnowCacheFrame {
+    SnowCacheFrame {
+        frame: frame,
+        mesh: SnowCacheMesh.empty(),
+        air: Vec.new<SnowCacheAir>(),
+        contacts: Vec.new<SnowCacheContact>(),
+        cling: Vec.new<SnowCacheCling>(),
+    }
+}
+
+priv const snow_C_MAGIC_V1: str = "BSNOW001"
+priv const snow_C_MAGIC_V2: str = "BSNOW002"
+priv const snow_C_PAD: u8 = 0xA5u8
+priv const snow_C_POS_STRIDE: u64 = 24u64 + 16384u64 * 6u64
+priv const snow_C_GENERIC_CHUNK: u64 = 65536u64
+priv const snow_C_INDEX_CHUNK: u64 = 256u64
+priv const snow_C_AIR_RECORD: u64 = 39u64
+priv const snow_C_CONTACT_RECORD: u64 = 24u64
+priv const snow_C_CLING_RECORD: u64 = 64u64
+priv const snow_C_FLAG_DEDUP: u32 = 1u32
+
+priv fn snow_align16(v: u64) -> u64 fails { FfiError } {
+    if v > std.u64.MAX - 15u64 { fail err_invalid("snow offset overflow") }
+    (v + 15u64) & 0xFFFFFFFFFFFFFFF0u64
+}
+
+priv fn snow_ensure(data: [u8], off: u64, n: u64, what: str) fails { FfiError } {
+    if off > data.len() || n > data.len() - off {
+        fail err_invalid("truncated $what")
+    }
+}
+
+priv fn snow_magic_eq(data: [u8], magic: str) -> bool {
+    if data.len() < magic.len() { return false }
+    for i in 0u64..magic.len() {
+        if data[i] != magic.byte(i) { return false }
+    }
+    true
+}
+
+priv fn snow_f32_at(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(load_u32_le(data, at))
+}
+
+priv fn snow_sign_nz(v: f32) -> f32 {
+    if v < 0.0f32 { -1.0f32 } else { 1.0f32 }
+}
+
+priv fn snow_oct_encode(normal: [f32; 3]) -> (i16, i16) {
+    let ax = std.f32.abs(normal[0u64])
+    let ay = std.f32.abs(normal[1u64])
+    let az = std.f32.abs(normal[2u64])
+    let max = std.f32.max(ax, std.f32.max(ay, az))
+    let nx: f32 = if max > 0.0f32 && std.f32.is_finite(max) {
+        let sx = normal[0u64] / max
+        let sy = normal[1u64] / max
+        let sz = normal[2u64] / max
+        let len = std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+        sx / len
+    } else { 0.0f32 }
+    let ny: f32 = if max > 0.0f32 && std.f32.is_finite(max) {
+        let sx = normal[0u64] / max
+        let sy = normal[1u64] / max
+        let sz = normal[2u64] / max
+        let len = std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+        sy / len
+    } else { 0.0f32 }
+    let nz: f32 = if max > 0.0f32 && std.f32.is_finite(max) {
+        let sx = normal[0u64] / max
+        let sy = normal[1u64] / max
+        let sz = normal[2u64] / max
+        let len = std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+        sz / len
+    } else { 1.0f32 }
+    let l1 = std.f32.abs(nx) + std.f32.abs(ny) + std.f32.abs(nz)
+    let x0 = nx / l1
+    let y0 = ny / l1
+    let x: f32 = if nz < 0.0f32 { (1.0f32 - std.f32.abs(y0)) * snow_sign_nz(x0) } else { x0 }
+    let y: f32 = if nz < 0.0f32 { (1.0f32 - std.f32.abs(x0)) * snow_sign_nz(y0) } else { y0 }
+    let qx = std.f32.round(std.f32.clamp(x * 32767.0f32, -32767.0f32, 32767.0f32)).to_i32().to_i16()
+    let qy = std.f32.round(std.f32.clamp(y * 32767.0f32, -32767.0f32, 32767.0f32)).to_i32().to_i16()
+    (qx, qy)
+}
+
+priv fn snow_oct_decode(qx: i16, qy: i16) -> [f32; 3] {
+    let x0 = qx.to_f32() / 32767.0f32
+    let y0 = qy.to_f32() / 32767.0f32
+    let z = 1.0f32 - std.f32.abs(x0) - std.f32.abs(y0)
+    let x: f32 = if z < 0.0f32 { (1.0f32 - std.f32.abs(y0)) * snow_sign_nz(x0) } else { x0 }
+    let y: f32 = if z < 0.0f32 { (1.0f32 - std.f32.abs(x0)) * snow_sign_nz(y0) } else { y0 }
+    let len = std.f32.sqrt(x * x + y * y + z * z)
+    if len > 0.0f32 && std.f32.is_finite(len) { [x / len, y / len, z / len] } else { [0.0f32, 0.0f32, 1.0f32] }
+}
+
+priv fn snow_f32_to_f16(value: f32) -> u16 {
+    let bits = std.f32.to_bits(value)
+    let sign = ((bits >> 31u32) & 1u32).to_u16() << 15u16
+    let exp = ((bits >> 23u32) & 0xFFu32).to_i32()
+    let mantissa = bits & 0x7FFFFFu32
+    if exp == 0i32 { return sign }
+    if exp == 0xFFi32 { return sign | 0x7BFFu16 }
+    let e = exp - 112i32
+    if e >= 31i32 { return sign | 0x7BFFu16 }
+    if e <= 0i32 {
+        let shift = 14i32 - e
+        if shift > 24i32 { return sign }
+        let m = mantissa | 0x800000u32
+        let sh = shift.to_u32()
+        let h0 = (m >> sh).to_u16()
+        let rem = m & ((1u32 << sh) - 1u32)
+        let halfway = 1u32 << (sh - 1u32)
+        let h: u16 = if rem > halfway || (rem == halfway && (h0.to_u32() & 1u32) != 0u32) { h0 + 1u16 } else { h0 }
+        return sign | h
+    }
+    let h_exp = e.to_u16()
+    let h_mant = (mantissa >> 13u32).to_u16()
+    let rem = mantissa & 0x1FFFu32
+    if rem > 0x1000u32 || (rem == 0x1000u32 && (h_mant.to_u32() & 1u32) != 0u32) {
+        h_mant += 1u16
+        if h_mant == 0x400u16 {
+            h_mant = 0u16
+            h_exp += 1u16
+            if h_exp >= 31u16 { return sign | 0x7BFFu16 }
+        }
+    }
+    sign | (h_exp << 10u16) | h_mant
+}
+
+priv fn snow_quat_encode(quat: [f32; 4]) -> u32 {
+    let ax = std.f32.abs(quat[0u64])
+    let ay = std.f32.abs(quat[1u64])
+    let az = std.f32.abs(quat[2u64])
+    let aw = std.f32.abs(quat[3u64])
+    let max = std.f32.max(std.f32.max(ax, ay), std.f32.max(az, aw))
+    let q: [f32; 4] = if max > 0.0f32 && std.f32.is_finite(max) {
+        let a = quat[0u64] / max
+        let b = quat[1u64] / max
+        let c = quat[2u64] / max
+        let d = quat[3u64] / max
+        let len = std.f32.sqrt(a * a + b * b + c * c + d * d)
+        [a / len, b / len, c / len, d / len]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let q2 = q
+    let largest: u64 = 0u64
+    let best = std.f32.abs(q2[0u64])
+    for index in 1u64..4u64 {
+        let value = std.f32.abs(q2[index])
+        if value > best {
+            best = value
+            largest = index
+        }
+    }
+    if q2[largest] < 0.0f32 {
+        for index in 0u64..4u64 { q2[index] = -q2[index] }
+    }
+    let packed = largest.to_u32() << 30u32
+    let placed: u32 = 0u32
+    for index in 0u64..4u64 {
+        if index == largest { continue }
+        let shift = 20u32 - 10u32 * placed
+        placed += 1u32
+        let qv = std.f32.round(std.f32.clamp(q2[index] * 511.0f32, -511.0f32, 511.0f32)).to_i32()
+        let enc = (qv + 512i32).to_u32()
+        packed = packed | (enc << shift)
+    }
+    packed
+}
+
+priv fn snow_quat_decode(packed: u32) -> [f32; 4] {
+    let largest = (packed >> 30u32).to_u64()
+    let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let sum = 0.0f32
+    let placed: u32 = 0u32
+    for index in 0u64..4u64 {
+        if index == largest { continue }
+        let shift = 20u32 - 10u32 * placed
+        placed += 1u32
+        let raw = ((packed >> shift) & 0x3FFu32).to_i32()
+        let value = (raw - 512i32).to_f32() / 511.0f32
+        q[index] = value
+        sum += value * value
+    }
+    q[largest] = std.f32.sqrt(std.f32.max(1.0f32 - sum, 0.0f32))
+    let len = std.f32.sqrt(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64])
+    if len > 0.0f32 && std.f32.is_finite(len) {
+        [q[0u64] / len, q[1u64] / len, q[2u64] / len, q[3u64] / len]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+priv fn snow_contact_valid(v: SnowCacheContactVertex) -> bool {
+    std.f32.is_finite(v.snow_pack) && std.f32.is_finite(v.snow_wet)
+        && std.f32.is_finite(v.snow_stain[0u64]) && std.f32.is_finite(v.snow_stain[1u64])
+        && std.f32.is_finite(v.snow_stain[2u64]) && std.f32.is_finite(v.snow_stain[3u64])
+}
+
+priv fn snow_cling_valid(p: SnowCacheCling) -> bool {
+    std.f32.is_finite(p.position[0u64]) && std.f32.is_finite(p.position[1u64]) && std.f32.is_finite(p.position[2u64])
+        && std.f32.is_finite(p.radius) && p.radius > 0.0f32
+        && std.f32.is_finite(p.velocity[0u64]) && std.f32.is_finite(p.velocity[1u64]) && std.f32.is_finite(p.velocity[2u64])
+        && std.f32.is_finite(p.bary_u) && std.f32.is_finite(p.bary_v) && p.bary_u >= 0.0f32 && p.bary_v >= 0.0f32
+        && p.bary_u + p.bary_v <= 1.001f32
+        && std.f32.is_finite(p.normal_offset) && std.f32.is_finite(p.pack)
+        && std.f32.is_finite(p.wet) && std.f32.is_finite(p.random)
+}
+
+struct snow_Layout {
+    chunk_count: u64
+    index_chunks: u64
+    packed_indices: bool
+    positions: u64
+    positions_len: u64
+    normals: u64
+    normals_len: u64
+    surface: u64
+    surface_len: u64
+    velocities: u64
+    velocities_len: u64
+    indices: u64
+    indices_len: u64
+    air: u64
+    air_len: u64
+    has_stain: bool
+    stain: u64
+    stain_len: u64
+    has_glaze: bool
+    glaze: u64
+    glaze_len: u64
+    has_contacts: bool
+    has_cling: bool
+    total_len: u64
+}
+
+priv fn snow_layout_new(vertex_count: u64, index_count: u64, air_count: u64, packed_indices: bool, has_stain: bool, has_glaze: bool, has_contacts: bool, has_cling: bool) -> snow_Layout fails { FfiError } {
+    let chunk_count: u64 = if vertex_count == 0u64 { 0u64 } else { (vertex_count + 16383u64) / 16384u64 }
+    let index_chunks: u64 = if index_count == 0u64 { 0u64 } else { (index_count + 255u64) / 256u64 }
+    let positions = 128u64
+    let positions_len = chunk_count * 24u64 + vertex_count * 6u64
+    let normals_len = vertex_count * 4u64
+    let surface_len = normals_len
+    let velocities_len = vertex_count * 6u64
+    let indices_len = if packed_indices { index_chunks * 4u64 + index_count * 2u64 } else { index_count * 4u64 }
+    let air_len = air_count * 39u64
+    let normals = snow_align16(positions + positions_len)?
+    let surface = snow_align16(normals + normals_len)?
+    let velocities = snow_align16(surface + surface_len)?
+    let indices = snow_align16(velocities + velocities_len)?
+    let air = snow_align16(indices + indices_len)?
+    let air_end = air + air_len
+    let stain = air_end
+    let stain_len = 0u64
+    let stain_end = air_end
+    if has_stain {
+        stain = snow_align16(air_end)?
+        stain_len = vertex_count * 4u64
+        stain_end = stain + stain_len
+    }
+    let glaze = stain_end
+    let glaze_len = 0u64
+    let total_len = stain_end
+    if has_glaze {
+        glaze = snow_align16(stain_end)?
+        glaze_len = vertex_count
+        total_len = glaze + glaze_len
+    }
+    snow_Layout {
+        chunk_count: chunk_count, index_chunks: index_chunks, packed_indices: packed_indices,
+        positions: positions, positions_len: positions_len, normals: normals, normals_len: normals_len,
+        surface: surface, surface_len: surface_len, velocities: velocities, velocities_len: velocities_len,
+        indices: indices, indices_len: indices_len, air: air, air_len: air_len,
+        has_stain: has_stain, stain: stain, stain_len: stain_len,
+        has_glaze: has_glaze, glaze: glaze, glaze_len: glaze_len,
+        has_contacts: has_contacts, has_cling: has_cling, total_len: total_len,
+    }
+}
+
+priv fn snow_layout_flags(l: snow_Layout) -> u32 {
+    let f: u32 = 0u32
+    if l.packed_indices { f |= 1u32 }
+    if l.has_stain { f |= 2u32 }
+    if l.has_glaze { f |= 4u32 }
+    if l.has_contacts { f |= 8u32 }
+    if l.has_cling { f |= 16u32 }
+    f
+}
+
+priv fn snow_layout_has_trailing(l: snow_Layout) -> bool {
+    l.has_contacts || l.has_cling
+}
+
+struct snow_Header {
+    version: u32
+    flags: u32
+    frame: u32
+    vertex_count: u32
+    index_count: u32
+    air_count: u32
+    chunk_count: u32
+    min: [f32; 3]
+    max: [f32; 3]
+    positions: u64
+    normals: u64
+    surface: u64
+    velocities: u64
+    indices: u64
+    air: u64
+    checksum: [u8; 16]
+}
+
+priv fn snow_parse_header_meta(bytes: [u8]) -> (snow_Header, snow_Layout) fails { FfiError } {
+    if bytes.len() < 128u64 { fail err_invalid("truncated .bsnow header") }
+    if !snow_magic_eq(bytes, snow_C_MAGIC_V1) { fail err_invalid("bad .bsnow magic") }
+    let version = load_u32_le(bytes, 8u64)
+    if version != 1u32 { fail err_invalid("unsupported .bsnow version $version") }
+    let flags = load_u32_le(bytes, 12u64)
+    if flags & 0xFFFFFFE0u32 != 0u32 { fail err_invalid("unknown .bsnow flags") }
+    let frame = load_u32_le(bytes, 16u64)
+    let vertex_count = load_u32_le(bytes, 20u64)
+    let index_count = load_u32_le(bytes, 24u64)
+    let air_count = load_u32_le(bytes, 28u64)
+    let chunk_count = load_u32_le(bytes, 32u64)
+    if load_u32_le(bytes, 36u64) != frame { fail err_invalid("header frame check mismatch") }
+    let min: [f32; 3] = [snow_f32_at(bytes, 40u64), snow_f32_at(bytes, 44u64), snow_f32_at(bytes, 48u64)]
+    let max: [f32; 3] = [snow_f32_at(bytes, 52u64), snow_f32_at(bytes, 56u64), snow_f32_at(bytes, 60u64)]
+    for axis in 0u64..3u64 {
+        if !std.f32.is_finite(min[axis]) || !std.f32.is_finite(max[axis]) || min[axis] > max[axis] {
+            fail err_invalid("invalid .bsnow bounds")
+        }
+    }
+    if vertex_count == 0u32 {
+        for axis in 0u64..3u64 {
+            if std.f32.to_bits(min[axis]) != 0u32 || std.f32.to_bits(max[axis]) != 0u32 {
+                fail err_invalid("empty .bsnow mesh has bounds")
+            }
+        }
+    }
+    let positions = load_u64_le(bytes, 64u64)
+    let normals = load_u64_le(bytes, 72u64)
+    let surface = load_u64_le(bytes, 80u64)
+    let velocities = load_u64_le(bytes, 88u64)
+    let indices = load_u64_le(bytes, 96u64)
+    let air = load_u64_le(bytes, 104u64)
+    let checksum: [u8; 16] = [
+        bytes[112u64], bytes[113u64], bytes[114u64], bytes[115u64],
+        bytes[116u64], bytes[117u64], bytes[118u64], bytes[119u64],
+        bytes[120u64], bytes[121u64], bytes[122u64], bytes[123u64],
+        bytes[124u64], bytes[125u64], bytes[126u64], bytes[127u64],
+    ]
+    let packed = (flags & 1u32) != 0u32
+    let has_stain = (flags & 2u32) != 0u32
+    let has_glaze = (flags & 4u32) != 0u32
+    let has_contacts = (flags & 8u32) != 0u32
+    let has_cling = (flags & 16u32) != 0u32
+    if packed && index_count == 0u32 { fail err_invalid("packed .bsnow indices are empty") }
+    let layout = snow_layout_new(vertex_count.to_u64(), index_count.to_u64(), air_count.to_u64(), packed, has_stain, has_glaze, has_contacts, has_cling)?
+    if layout.chunk_count != chunk_count.to_u64() { fail err_invalid("header chunk count mismatch") }
+    if positions != layout.positions || normals != layout.normals || surface != layout.surface
+        || velocities != layout.velocities || indices != layout.indices || air != layout.air {
+        fail err_invalid("header section offset mismatch")
+    }
+    let header = snow_Header {
+        version: version, flags: flags, frame: frame, vertex_count: vertex_count,
+        index_count: index_count, air_count: air_count, chunk_count: chunk_count,
+        min: min, max: max, positions: positions, normals: normals, surface: surface,
+        velocities: velocities, indices: indices, air: air, checksum: checksum,
+    }
+    (header, layout)
+}
+
+priv fn snow_checksum_ok(bytes: [u8], checksum: [u8; 16]) -> bool {
+    if bytes.len() < 128u64 { return false }
+    let digest = std.hash.blake3(bytes[128u64..bytes.len()])
+    for i in 0u64..16u64 {
+        if digest[i] != checksum[i] { return false }
+    }
+    true
+}
+
+priv fn snow_check_padding(bytes: [u8], l: snow_Layout) fails { FfiError } {
+    let ranges = [
+        (l.positions + l.positions_len, l.normals),
+        (l.normals + l.normals_len, l.surface),
+        (l.surface + l.surface_len, l.velocities),
+        (l.velocities + l.velocities_len, l.indices),
+        (l.indices + l.indices_len, l.air),
+        (l.air + l.air_len, if l.has_stain { l.stain } else { l.air + l.air_len }),
+        (l.stain + l.stain_len, if l.has_glaze { l.glaze } else { l.stain + l.stain_len }),
+    ]
+    for idx in 0u64..ranges.len() {
+        let start = ranges[idx].0
+        let end = ranges[idx].1
+        snow_ensure(bytes, start, end - start, "snow padding")?
+        for j in start..end {
+            if bytes[j] != snow_C_PAD { fail err_invalid("invalid snow section padding") }
+        }
+    }
+}
+
+priv fn snow_encode_chunk(mut bytes: Vec<u8>, l: snow_Layout, chunk: u64, frame: SnowCacheFrame) fails { FfiError } {
+    let start = chunk * 16384u64
+    let count = if 16384u64 < frame.mesh.positions.len() - start { 16384u64 } else { frame.mesh.positions.len() - start }
+    let min = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let max = [-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY]
+    for idx in start..(start + count) {
+        let p = frame.mesh.positions[idx]
+        for axis in 0u64..3u64 {
+            if !std.f32.is_finite(p[axis]) { fail err_invalid("non-finite mesh position") }
+            if p[axis] < min[axis] { min[axis] = p[axis] }
+            if p[axis] > max[axis] { max[axis] = p[axis] }
+        }
+    }
+    let extent = [0.0f32, 0.0f32, 0.0f32]
+    for axis in 0u64..3u64 {
+        extent[axis] = max[axis] - min[axis]
+        if !std.f32.is_finite(extent[axis]) { fail err_invalid("mesh position extent overflows f32") }
+        snow_put_f32(mut bytes, l.positions + chunk * snow_C_POS_STRIDE + axis * 4u64, min[axis])
+        snow_put_f32(mut bytes, l.positions + chunk * snow_C_POS_STRIDE + 12u64 + axis * 4u64, max[axis])
+    }
+    let scale = [0.0f32, 0.0f32, 0.0f32]
+    for axis in 0u64..3u64 {
+        if extent[axis] > 0.0f32 { scale[axis] = 65535.0f32 / extent[axis] }
+    }
+    let pos_base = l.positions + chunk * snow_C_POS_STRIDE + 24u64
+    for idx in 0u64..count {
+        let p = frame.mesh.positions[start + idx]
+        let base = pos_base + idx * 6u64
+        for axis in 0u64..3u64 {
+            let q: u16 = if extent[axis] > 0.0f32 {
+                std.f32.round(std.f32.clamp((p[axis] - min[axis]) * scale[axis], 0.0f32, 65535.0f32)).to_i32().to_u16()
+            } else { 0u16 }
+            snow_put_u16(mut bytes, base + axis * 2u64, q)
+        }
+    }
+    for idx in 0u64..count {
+        let normal = frame.mesh.normals[start + idx]
+        if !std.f32.is_finite(normal[0u64]) || !std.f32.is_finite(normal[1u64]) || !std.f32.is_finite(normal[2u64]) {
+            fail err_invalid("non-finite mesh normal")
+        }
+        let q = snow_oct_encode(normal)
+        let base = l.normals + (start + idx) * 4u64
+        snow_put_u16(mut bytes, base, q.0.to_u16())
+        snow_put_u16(mut bytes, base + 2u64, q.1.to_u16())
+    }
+    for idx in 0u64..count {
+        let attrs = frame.mesh.surface[start + idx]
+        let base = l.surface + (start + idx) * 4u64
+        for ch in 0u64..4u64 {
+            if !std.f32.is_finite(attrs[ch]) { fail err_invalid("non-finite mesh surface value") }
+            bytes[base + ch] = std.f32.round(std.f32.clamp(attrs[ch], 0.0f32, 1.0f32) * 255.0f32).to_i32().to_u8()
+        }
+    }
+    for idx in 0u64..count {
+        let vel = frame.mesh.velocities[start + idx]
+        let base = l.velocities + (start + idx) * 6u64
+        for axis in 0u64..3u64 {
+            if !std.f32.is_finite(vel[axis]) { fail err_invalid("non-finite mesh velocity") }
+            snow_put_u16(mut bytes, base + axis * 2u64, snow_f32_to_f16(vel[axis]))
+        }
+    }
+}
+
+priv fn snow_encode_frame_v1(frame: SnowCacheFrame) -> Vec<u8> fails { FfiError } {
+    let mesh = frame.mesh.clone()
+    let has_stain = !mesh.stain.is_empty()
+    let has_glaze = !mesh.glaze.is_empty()
+    let has_contacts = !frame.contacts.is_empty()
+    let has_cling = !frame.cling.is_empty()
+    if mesh.positions.len() != mesh.normals.len() || mesh.positions.len() != mesh.surface.len()
+        || mesh.positions.len() != mesh.velocities.len()
+        || (has_stain && mesh.positions.len() != mesh.stain.len())
+        || (has_glaze && mesh.positions.len() != mesh.glaze.len()) {
+        fail err_invalid("snow mesh vertex arrays differ in length")
+    }
+    if mesh.positions.len() > 4294967295u64 { fail err_invalid("too many snow mesh vertices") }
+    if mesh.indices.len() > 4294967295u64 { fail err_invalid("too many snow mesh indices") }
+    if frame.air.len() > 4294967295u64 { fail err_invalid("too many airborne snow records") }
+    let vertex_count = mesh.positions.len()
+    let index_count = mesh.indices.len()
+    let air_count = frame.air.len()
+    if has_contacts {
+        if frame.contacts.len() > 4294967295u64 { fail err_invalid("too many solid contact frames") }
+        for contact in frame.contacts {
+            if contact.vertices.len() > 4294967295u64 { fail err_invalid("too many solid contact vertices") }
+            for v in contact.vertices {
+                if !snow_contact_valid(v) { fail err_invalid("non-finite solid contact value") }
+            }
+        }
+    }
+    if has_cling {
+        if frame.cling.len() > 4294967295u64 { fail err_invalid("too many cling points") }
+        for point in frame.cling {
+            if !snow_cling_valid(point) { fail err_invalid("invalid cling point") }
+        }
+    }
+    let index_bases = Vec.new<u32>()
+    let packed_possible = index_count > 0u64
+    if index_count > 0u64 {
+        let start = 0u64
+        while start < index_count {
+            let count = if 256u64 < index_count - start { 256u64 } else { index_count - start }
+            let min = 4294967295u32
+            let max = 0u32
+            for idx in start..(start + count) {
+                let value = mesh.indices[idx]
+                if value.to_u64() >= vertex_count { fail err_invalid("snow mesh index out of range") }
+                if value < min { min = value }
+                if value > max { max = value }
+            }
+            if max - min > 65535u32 { packed_possible = false }
+            index_bases.push(min)
+            start += count
+        }
+    }
+    let raw_indices_len = index_count * 4u64
+    let packed_indices_len = ((index_count + 255u64) / 256u64) * 4u64 + index_count * 2u64
+    let packed_indices = packed_possible && packed_indices_len < raw_indices_len
+    let layout = snow_layout_new(vertex_count, index_count, air_count, packed_indices, has_stain, has_glaze, has_contacts, has_cling)?
+    let full_len = layout.total_len
+    if has_contacts {
+        full_len = snow_align16(full_len)?
+        full_len += 4u64
+        for contact in frame.contacts {
+            full_len += 8u64 + contact.vertices.len() * snow_C_CONTACT_RECORD
+        }
+    }
+    if has_cling {
+        full_len = snow_align16(full_len)?
+        full_len += 4u64 + frame.cling.len() * snow_C_CLING_RECORD
+    }
+    let bytes = Vec.filled<u8>(full_len, snow_C_PAD)
+    if layout.chunk_count > 0u64 {
+        let chunk = 0u64
+        while chunk < layout.chunk_count {
+            snow_encode_chunk(mut bytes, layout, chunk, frame)?
+            chunk += 1u64
+        }
+    }
+    let global_min = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let global_max = [-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY]
+    if layout.chunk_count > 0u64 {
+        for chunk in 0u64..layout.chunk_count {
+            let offset = chunk * snow_C_POS_STRIDE
+            for axis in 0u64..3u64 {
+                let low = snow_f32_at(bytes, layout.positions + offset + axis * 4u64)
+                let high = snow_f32_at(bytes, layout.positions + offset + 12u64 + axis * 4u64)
+                if low < global_min[axis] { global_min[axis] = low }
+                if high > global_max[axis] { global_max[axis] = high }
+            }
+        }
+    } else {
+        global_min = [0.0f32, 0.0f32, 0.0f32]
+        global_max = [0.0f32, 0.0f32, 0.0f32]
+    }
+    if index_count > 0u64 {
+        if packed_indices {
+            let chunk_index = 0u64
+            let start = 0u64
+            while start < index_count {
+                let count = if 256u64 < index_count - start { 256u64 } else { index_count - start }
+                let base = index_bases[chunk_index]
+                let out_off = layout.indices + chunk_index * (4u64 + 256u64 * 2u64)
+                snow_put_u32(mut bytes, out_off, base)
+                for pos in 0u64..count {
+                    let value = mesh.indices[start + pos]
+                    snow_put_u16(mut bytes, out_off + 4u64 + pos * 2u64, (value - base).to_u16())
+                }
+                chunk_index += 1u64
+                start += count
+            }
+        } else {
+            for idx in 0u64..index_count {
+                snow_put_u32(mut bytes, layout.indices + idx * 4u64, mesh.indices[idx])
+            }
+        }
+    }
+    for idx in 0u64..air_count {
+        let record = frame.air[idx]
+        if !std.f32.is_finite(record.position[0u64]) || !std.f32.is_finite(record.position[1u64]) || !std.f32.is_finite(record.position[2u64])
+            || !std.f32.is_finite(record.radius)
+            || !std.f32.is_finite(record.velocity[0u64]) || !std.f32.is_finite(record.velocity[1u64]) || !std.f32.is_finite(record.velocity[2u64])
+            || !std.f32.is_finite(record.rotation[0u64]) || !std.f32.is_finite(record.rotation[1u64])
+            || !std.f32.is_finite(record.rotation[2u64]) || !std.f32.is_finite(record.rotation[3u64])
+            || !std.f32.is_finite(record.mass) || !std.f32.is_finite(record.age) {
+            fail err_invalid("non-finite airborne snow record")
+        }
+        if record.kind > 255u32 { fail err_invalid("airborne snow kind exceeds u8") }
+        let base = layout.air + idx * snow_C_AIR_RECORD
+        for axis in 0u64..3u64 { snow_put_f32(mut bytes, base + axis * 4u64, record.position[axis]) }
+        snow_put_u16(mut bytes, base + 12u64, snow_f32_to_f16(record.radius))
+        for axis in 0u64..3u64 { snow_put_u16(mut bytes, base + 14u64 + axis * 2u64, snow_f32_to_f16(record.velocity[axis])) }
+        snow_put_u32(mut bytes, base + 20u64, snow_quat_encode(record.rotation))
+        bytes[base + 24u64] = record.kind.to_u8()
+        snow_put_f32(mut bytes, base + 25u64, record.mass)
+        snow_put_u16(mut bytes, base + 29u64, snow_f32_to_f16(record.age))
+        snow_put_u32(mut bytes, base + 31u64, record.id)
+        snow_put_u32(mut bytes, base + 35u64, record.seed)
+    }
+    if has_stain {
+        for idx in 0u64..vertex_count {
+            let attrs = mesh.stain[idx]
+            let base = layout.stain + idx * 4u64
+            for ch in 0u64..4u64 {
+                if !std.f32.is_finite(attrs[ch]) { fail err_invalid("non-finite mesh stain value") }
+                bytes[base + ch] = std.f32.round(std.f32.clamp(attrs[ch], 0.0f32, 1.0f32) * 255.0f32).to_i32().to_u8()
+            }
+        }
+    }
+    if has_glaze {
+        for idx in 0u64..vertex_count {
+            let value = mesh.glaze[idx]
+            if !std.f32.is_finite(value) { fail err_invalid("non-finite mesh glaze value") }
+            bytes[layout.glaze + idx] = std.f32.round(std.f32.clamp(value, 0.0f32, 1.0f32) * 255.0f32).to_i32().to_u8()
+        }
+    }
+    let cursor = layout.total_len
+    if has_contacts {
+        cursor = snow_align16(layout.total_len)?
+        snow_put_u32(mut bytes, cursor, frame.contacts.len().to_u32())
+        cursor += 4u64
+        for contact in frame.contacts {
+            snow_put_u32(mut bytes, cursor, contact.collider_index)
+            snow_put_u32(mut bytes, cursor + 4u64, contact.vertices.len().to_u32())
+            cursor += 8u64
+            for v in contact.vertices {
+                snow_put_f32(mut bytes, cursor, v.snow_pack)
+                snow_put_f32(mut bytes, cursor + 4u64, v.snow_wet)
+                snow_put_f32(mut bytes, cursor + 8u64, v.snow_stain[0u64])
+                snow_put_f32(mut bytes, cursor + 12u64, v.snow_stain[1u64])
+                snow_put_f32(mut bytes, cursor + 16u64, v.snow_stain[2u64])
+                snow_put_f32(mut bytes, cursor + 20u64, v.snow_stain[3u64])
+                cursor += snow_C_CONTACT_RECORD
+            }
+        }
+    }
+    if has_cling {
+        cursor = snow_align16(cursor)?
+        snow_put_u32(mut bytes, cursor, frame.cling.len().to_u32())
+        cursor += 4u64
+        for point in frame.cling {
+            snow_put_f32(mut bytes, cursor, point.position[0u64])
+            snow_put_f32(mut bytes, cursor + 4u64, point.position[1u64])
+            snow_put_f32(mut bytes, cursor + 8u64, point.position[2u64])
+            snow_put_f32(mut bytes, cursor + 12u64, point.radius)
+            snow_put_f32(mut bytes, cursor + 16u64, point.velocity[0u64])
+            snow_put_f32(mut bytes, cursor + 20u64, point.velocity[1u64])
+            snow_put_f32(mut bytes, cursor + 24u64, point.velocity[2u64])
+            snow_put_u32(mut bytes, cursor + 28u64, point.collider_index)
+            snow_put_u32(mut bytes, cursor + 32u64, point.tri_index)
+            snow_put_f32(mut bytes, cursor + 36u64, point.bary_u)
+            snow_put_f32(mut bytes, cursor + 40u64, point.bary_v)
+            snow_put_f32(mut bytes, cursor + 44u64, point.normal_offset)
+            snow_put_f32(mut bytes, cursor + 48u64, point.pack)
+            snow_put_f32(mut bytes, cursor + 52u64, point.wet)
+            snow_put_f32(mut bytes, cursor + 56u64, point.random)
+            snow_put_u32(mut bytes, cursor + 60u64, point.id)
+            cursor += snow_C_CLING_RECORD
+        }
+    }
+    let payload = bytes.view_of()
+    let digest = std.hash.blake3(payload[128u64..full_len])
+    for i in 0u64..8u64 { bytes[i] = snow_C_MAGIC_V1.byte(i) }
+    snow_put_u32(mut bytes, 8u64, 1u32)
+    snow_put_u32(mut bytes, 12u64, snow_layout_flags(layout))
+    snow_put_u32(mut bytes, 16u64, frame.frame)
+    snow_put_u32(mut bytes, 20u64, vertex_count.to_u32())
+    snow_put_u32(mut bytes, 24u64, index_count.to_u32())
+    snow_put_u32(mut bytes, 28u64, air_count.to_u32())
+    snow_put_u32(mut bytes, 32u64, layout.chunk_count.to_u32())
+    snow_put_u32(mut bytes, 36u64, frame.frame)
+    for axis in 0u64..3u64 {
+        snow_put_f32(mut bytes, 40u64 + axis * 4u64, global_min[axis])
+        snow_put_f32(mut bytes, 52u64 + axis * 4u64, global_max[axis])
+    }
+    snow_put_u64(mut bytes, 64u64, layout.positions)
+    snow_put_u64(mut bytes, 72u64, layout.normals)
+    snow_put_u64(mut bytes, 80u64, layout.surface)
+    snow_put_u64(mut bytes, 88u64, layout.velocities)
+    snow_put_u64(mut bytes, 96u64, layout.indices)
+    snow_put_u64(mut bytes, 104u64, layout.air)
+    for i in 0u64..16u64 { bytes[112u64 + i] = digest[i] }
+    bytes
+}
+
+priv fn snow_decode_positions(bytes: [u8], l: snow_Layout, vertex_count: u64) -> (Vec<[f32; 3]>, [f32; 3], [f32; 3]) fails { FfiError } {
+    snow_ensure(bytes, l.positions, l.positions_len, "position section")?
+    let records_min = Vec.new<[f32; 3]>()
+    let records_max = Vec.new<[f32; 3]>()
+    let counts = Vec.new<u64>()
+    let global_min = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let global_max = [-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY]
+    let cursor = 0u64
+    for chunk in 0u64..l.chunk_count {
+        let start = chunk * 16384u64
+        let count = if 16384u64 < vertex_count - start { 16384u64 } else { vertex_count - start }
+        let record_len = 24u64 + count * 6u64
+        let base = l.positions + cursor
+        snow_ensure(bytes, base, record_len, "position chunk")?
+        let bmin = [0.0f32, 0.0f32, 0.0f32]
+        let bmax = [0.0f32, 0.0f32, 0.0f32]
+        for axis in 0u64..3u64 {
+            bmin[axis] = snow_f32_at(bytes, base + axis * 4u64)
+            bmax[axis] = snow_f32_at(bytes, base + 12u64 + axis * 4u64)
+            if !std.f32.is_finite(bmin[axis]) || !std.f32.is_finite(bmax[axis]) || bmin[axis] > bmax[axis] {
+                fail err_invalid("invalid position chunk bounds")
+            }
+            if !std.f32.is_finite(bmax[axis] - bmin[axis]) { fail err_invalid("non-finite position extent") }
+            if bmin[axis] < global_min[axis] { global_min[axis] = bmin[axis] }
+            if bmax[axis] > global_max[axis] { global_max[axis] = bmax[axis] }
+        }
+        records_min.push(bmin)
+        records_max.push(bmax)
+        counts.push(count)
+        cursor += record_len
+    }
+    if cursor != l.positions_len { fail err_invalid("position section size mismatch") }
+    let positions = Vec.filled<[f32; 3]>(vertex_count, [0.0f32, 0.0f32, 0.0f32])
+    let out_idx = 0u64
+    for chunk in 0u64..l.chunk_count {
+        let bmin = records_min[chunk]
+        let bmax = records_max[chunk]
+        let count = counts[chunk]
+        let extents = [0.0f32, 0.0f32, 0.0f32]
+        let scales = [0.0f32, 0.0f32, 0.0f32]
+        for axis in 0u64..3u64 {
+            extents[axis] = bmax[axis] - bmin[axis]
+            if extents[axis] > 0.0f32 { scales[axis] = extents[axis] / 65535.0f32 }
+        }
+        let chunk_base = l.positions + chunk * snow_C_POS_STRIDE + 24u64
+        for idx in 0u64..count {
+            let base = chunk_base + idx * 6u64
+            let p: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            for axis in 0u64..3u64 {
+                let q = load_u16_le(bytes, base + axis * 2u64).to_f32()
+                let value = if extents[axis] > 0.0f32 { bmin[axis] + q * scales[axis] } else { bmin[axis] }
+                if !std.f32.is_finite(value) { fail err_invalid("non-finite position") }
+                p[axis] = value
+            }
+            positions[out_idx] = p
+            out_idx += 1u64
+        }
+    }
+    (positions, global_min, global_max)
+}
+
+priv fn snow_decode_frame_v1(bytes: [u8]) -> SnowCacheFrame fails { FfiError } {
+    let parsed = snow_parse_header_meta(bytes)?
+    let h = parsed.0
+    let l = parsed.1
+    if snow_layout_has_trailing(l) {
+        if bytes.len() <= l.total_len { fail err_invalid("snow frame length mismatch") }
+    } else if l.total_len != bytes.len() {
+        fail err_invalid("snow frame length mismatch")
+    }
+    if !snow_checksum_ok(bytes, h.checksum) { fail err_invalid("snow frame checksum mismatch") }
+    snow_check_padding(bytes, l)?
+    let vertex_count = h.vertex_count.to_u64()
+    let index_count = h.index_count.to_u64()
+    let air_count = h.air_count.to_u64()
+    let pos_res = snow_decode_positions(bytes, l, vertex_count)?
+    let positions = pos_res.0
+    let global_min = pos_res.1
+    let global_max = pos_res.2
+    if vertex_count == 0u64 {
+        for axis in 0u64..3u64 {
+            if std.f32.to_bits(h.min[axis]) != 0u32 || std.f32.to_bits(h.max[axis]) != 0u32 {
+                fail err_invalid("header bounds mismatch")
+            }
+        }
+    } else {
+        for axis in 0u64..3u64 {
+            if std.f32.to_bits(h.min[axis]) != std.f32.to_bits(global_min[axis])
+                || std.f32.to_bits(h.max[axis]) != std.f32.to_bits(global_max[axis]) {
+                fail err_invalid("header bounds mismatch")
+            }
+        }
+    }
+    snow_ensure(bytes, l.normals, l.normals_len, "normal section")?
+    if l.normals_len != vertex_count * 4u64 { fail err_invalid("normal section size mismatch") }
+    let normals = Vec.with_capacity<[f32; 3]>(vertex_count)
+    for idx in 0u64..vertex_count {
+        let base = l.normals + idx * 4u64
+        let qx = load_u16_le(bytes, base).to_i16()
+        let qy = load_u16_le(bytes, base + 2u64).to_i16()
+        let normal = snow_oct_decode(qx, qy)
+        if !std.f32.is_finite(normal[0u64]) || !std.f32.is_finite(normal[1u64]) || !std.f32.is_finite(normal[2u64]) {
+            fail err_invalid("non-finite normal")
+        }
+        normals.push(normal)
+    }
+    snow_ensure(bytes, l.surface, l.surface_len, "surface section")?
+    if l.surface_len != vertex_count * 4u64 { fail err_invalid("surface section size mismatch") }
+    let surface = Vec.with_capacity<[f32; 4]>(vertex_count)
+    for idx in 0u64..vertex_count {
+        let base = l.surface + idx * 4u64
+        surface.push([
+            bytes[base].to_f32() / 255.0f32,
+            bytes[base + 1u64].to_f32() / 255.0f32,
+            bytes[base + 2u64].to_f32() / 255.0f32,
+            bytes[base + 3u64].to_f32() / 255.0f32,
+        ])
+    }
+    snow_ensure(bytes, l.velocities, l.velocities_len, "velocity section")?
+    if l.velocities_len != vertex_count * 6u64 { fail err_invalid("velocity section size mismatch") }
+    let velocities = Vec.with_capacity<[f32; 3]>(vertex_count)
+    for idx in 0u64..vertex_count {
+        let base = l.velocities + idx * 6u64
+        let vx = f16_to_f32(load_u16_le(bytes, base))
+        let vy = f16_to_f32(load_u16_le(bytes, base + 2u64))
+        let vz = f16_to_f32(load_u16_le(bytes, base + 4u64))
+        if !std.f32.is_finite(vx) || !std.f32.is_finite(vy) || !std.f32.is_finite(vz) {
+            fail err_invalid("non-finite velocity")
+        }
+        velocities.push([vx, vy, vz])
+    }
+    snow_ensure(bytes, l.indices, l.indices_len, "index section")?
+    let indices = Vec.with_capacity<u32>(index_count)
+    if l.packed_indices {
+        let cursor = 0u64
+        let start = 0u64
+        let chunks = 0u64
+        while start < index_count {
+            let count = if 256u64 < index_count - start { 256u64 } else { index_count - start }
+            snow_ensure(bytes, l.indices + cursor, 4u64 + count * 2u64, "index chunk")?
+            let base = load_u32_le(bytes, l.indices + cursor)
+            if base.to_u64() >= vertex_count { fail err_invalid("mesh index out of range") }
+            for pos in 0u64..count {
+                let delta = load_u16_le(bytes, l.indices + cursor + 4u64 + pos * 2u64).to_u64()
+                let value = base.to_u64() + delta
+                if value >= vertex_count { fail err_invalid("mesh index out of range") }
+                indices.push(value.to_u32())
+            }
+            cursor += 4u64 + count * 2u64
+            start += count
+            chunks += 1u64
+        }
+        if cursor != l.indices_len || chunks != l.index_chunks { fail err_invalid("index section size mismatch") }
+    } else {
+        if l.indices_len != index_count * 4u64 { fail err_invalid("index section size mismatch") }
+        for idx in 0u64..index_count {
+            let value = load_u32_le(bytes, l.indices + idx * 4u64)
+            if value.to_u64() >= vertex_count { fail err_invalid("mesh index out of range") }
+            indices.push(value)
+        }
+    }
+    snow_ensure(bytes, l.air, l.air_len, "air section")?
+    if l.air_len != air_count * snow_C_AIR_RECORD { fail err_invalid("air section size mismatch") }
+    let air = Vec.with_capacity<SnowCacheAir>(air_count)
+    for idx in 0u64..air_count {
+        let base = l.air + idx * snow_C_AIR_RECORD
+        let position = [snow_f32_at(bytes, base), snow_f32_at(bytes, base + 4u64), snow_f32_at(bytes, base + 8u64)]
+        let radius = f16_to_f32(load_u16_le(bytes, base + 12u64))
+        let velocity = [
+            f16_to_f32(load_u16_le(bytes, base + 14u64)),
+            f16_to_f32(load_u16_le(bytes, base + 16u64)),
+            f16_to_f32(load_u16_le(bytes, base + 18u64)),
+        ]
+        let rotation = snow_quat_decode(load_u32_le(bytes, base + 20u64))
+        let kind = bytes[base + 24u64].to_u32()
+        let mass = snow_f32_at(bytes, base + 25u64)
+        let age = f16_to_f32(load_u16_le(bytes, base + 29u64))
+        let id = load_u32_le(bytes, base + 31u64)
+        let seed = load_u32_le(bytes, base + 35u64)
+        if !std.f32.is_finite(position[0u64]) || !std.f32.is_finite(position[1u64]) || !std.f32.is_finite(position[2u64])
+            || !std.f32.is_finite(radius)
+            || !std.f32.is_finite(velocity[0u64]) || !std.f32.is_finite(velocity[1u64]) || !std.f32.is_finite(velocity[2u64])
+            || !std.f32.is_finite(rotation[0u64]) || !std.f32.is_finite(rotation[1u64])
+            || !std.f32.is_finite(rotation[2u64]) || !std.f32.is_finite(rotation[3u64])
+            || !std.f32.is_finite(mass) || !std.f32.is_finite(age) {
+            fail err_invalid("non-finite airborne snow record")
+        }
+        air.push(SnowCacheAir { position: position, radius: radius, velocity: velocity, kind: kind, rotation: rotation, mass: mass, age: age, id: id, seed: seed })
+    }
+    let stain = Vec.new<[f32; 4]>()
+    if l.has_stain {
+        snow_ensure(bytes, l.stain, l.stain_len, "stain section")?
+        if l.stain_len != vertex_count * 4u64 { fail err_invalid("rgba8 section size mismatch") }
+        for idx in 0u64..vertex_count {
+            let base = l.stain + idx * 4u64
+            stain.push([
+                bytes[base].to_f32() / 255.0f32,
+                bytes[base + 1u64].to_f32() / 255.0f32,
+                bytes[base + 2u64].to_f32() / 255.0f32,
+                bytes[base + 3u64].to_f32() / 255.0f32,
+            ])
+        }
+    }
+    let glaze = Vec.new<f32>()
+    if l.has_glaze {
+        snow_ensure(bytes, l.glaze, l.glaze_len, "glaze section")?
+        if l.glaze_len != vertex_count { fail err_invalid("glaze section size mismatch") }
+        for idx in 0u64..vertex_count {
+            glaze.push(bytes[l.glaze + idx].to_f32() / 255.0f32)
+        }
+    }
+    let contacts = Vec.new<SnowCacheContact>()
+    let cling = Vec.new<SnowCacheCling>()
+    let cursor = l.total_len
+    if l.has_contacts {
+        let aligned = snow_align16(cursor)?
+        snow_ensure(bytes, cursor, aligned - cursor, "snow trailing padding")?
+        for j in cursor..aligned {
+            if bytes[j] != snow_C_PAD { fail err_invalid("invalid snow section padding") }
+        }
+        cursor = aligned
+        snow_ensure(bytes, cursor, 4u64, "solid contact collider count")?
+        let collider_count = load_u32_le(bytes, cursor).to_u64()
+        cursor += 4u64
+        if collider_count == 0u64 { fail err_invalid("empty solid contact section") }
+        if collider_count > (bytes.len() - cursor) / 8u64 {
+            fail err_invalid("truncated solid contact section")
+        }
+        for _ in 0u64..collider_count {
+            snow_ensure(bytes, cursor, 8u64, "solid contact section")?
+            let collider_index = load_u32_le(bytes, cursor)
+            let vertex_count_c = load_u32_le(bytes, cursor + 4u64).to_u64()
+            cursor += 8u64
+            let rec_bytes = checked_mul_u64(vertex_count_c, snow_C_CONTACT_RECORD)?
+            if rec_bytes > bytes.len() - cursor { fail err_invalid("truncated solid contact vertices") }
+            let verts = Vec.with_capacity<SnowCacheContactVertex>(vertex_count_c)
+            for v in 0u64..vertex_count_c {
+                let base = cursor + v * snow_C_CONTACT_RECORD
+                let cv = SnowCacheContactVertex {
+                    snow_pack: snow_f32_at(bytes, base),
+                    snow_wet: snow_f32_at(bytes, base + 4u64),
+                    snow_stain: [
+                        snow_f32_at(bytes, base + 8u64),
+                        snow_f32_at(bytes, base + 12u64),
+                        snow_f32_at(bytes, base + 16u64),
+                        snow_f32_at(bytes, base + 20u64),
+                    ],
+                }
+                if !snow_contact_valid(cv) { fail err_invalid("non-finite solid contact value") }
+                verts.push(cv)
+            }
+            cursor += rec_bytes
+            contacts.push(SnowCacheContact { collider_index: collider_index, vertices: verts })
+        }
+    }
+    if l.has_cling {
+        let aligned = snow_align16(cursor)?
+        snow_ensure(bytes, cursor, aligned - cursor, "snow trailing padding")?
+        for j in cursor..aligned {
+            if bytes[j] != snow_C_PAD { fail err_invalid("invalid snow section padding") }
+        }
+        cursor = aligned
+        snow_ensure(bytes, cursor, 4u64, "cling point count")?
+        let count = load_u32_le(bytes, cursor).to_u64()
+        cursor += 4u64
+        if count == 0u64 { fail err_invalid("empty cling section") }
+        let cling_bytes = checked_mul_u64(count, snow_C_CLING_RECORD)?
+        if cling_bytes > bytes.len() - cursor { fail err_invalid("truncated cling points") }
+        for idx in 0u64..count {
+            let base = cursor + idx * snow_C_CLING_RECORD
+            let point = SnowCacheCling {
+                position: [snow_f32_at(bytes, base), snow_f32_at(bytes, base + 4u64), snow_f32_at(bytes, base + 8u64)],
+                radius: snow_f32_at(bytes, base + 12u64),
+                velocity: [snow_f32_at(bytes, base + 16u64), snow_f32_at(bytes, base + 20u64), snow_f32_at(bytes, base + 24u64)],
+                collider_index: load_u32_le(bytes, base + 28u64),
+                tri_index: load_u32_le(bytes, base + 32u64),
+                bary_u: snow_f32_at(bytes, base + 36u64),
+                bary_v: snow_f32_at(bytes, base + 40u64),
+                normal_offset: snow_f32_at(bytes, base + 44u64),
+                pack: snow_f32_at(bytes, base + 48u64),
+                wet: snow_f32_at(bytes, base + 52u64),
+                random: snow_f32_at(bytes, base + 56u64),
+                id: load_u32_le(bytes, base + 60u64),
+            }
+            if !snow_cling_valid(point) { fail err_invalid("invalid cling point") }
+            cling.push(point)
+        }
+        cursor += cling_bytes
+    }
+    if cursor != bytes.len() { fail err_invalid("trailing .bsnow data after frame") }
+    SnowCacheFrame {
+        frame: h.frame,
+        mesh: SnowCacheMesh {
+            positions: positions, normals: normals, indices: indices, surface: surface,
+            velocities: velocities, stain: stain, glaze: glaze,
+        },
+        air: air, contacts: contacts, cling: cling,
+    }
+}
+
+priv fn snow_v2_chunk_ranges(l: snow_Layout, full_len: u64) -> Vec<(u64, u64)> {
+    let starts = Vec.new<u64>()
+    let strides = Vec.new<u64>()
+    starts.push(l.positions)
+    strides.push(snow_C_POS_STRIDE)
+    starts.push(l.normals)
+    strides.push(16384u64 * 4u64)
+    starts.push(l.surface)
+    strides.push(16384u64 * 4u64)
+    starts.push(l.velocities)
+    strides.push(16384u64 * 6u64)
+    starts.push(l.indices)
+    strides.push(snow_C_GENERIC_CHUNK)
+    starts.push(l.air)
+    strides.push(snow_C_GENERIC_CHUNK)
+    if l.has_stain {
+        starts.push(l.stain)
+        strides.push(16384u64 * 4u64)
+    }
+    if l.has_glaze {
+        starts.push(l.glaze)
+        strides.push(16384u64)
+    }
+    let ranges = Vec.new<(u64, u64)>()
+    for idx in 0u64..starts.len() {
+        let start = starts[idx]
+        let stride = strides[idx]
+        let end = if idx + 1u64 < starts.len() { starts[idx + 1u64] } else { l.total_len }
+        let pos = start
+        while pos < end {
+            let next = if pos + stride < end { pos + stride } else { end }
+            ranges.push((pos, next))
+            pos = next
+        }
+    }
+    let pos = l.total_len
+    while pos < full_len {
+        let next = if pos + snow_C_GENERIC_CHUNK < full_len { pos + snow_C_GENERIC_CHUNK } else { full_len }
+        ranges.push((pos, next))
+        pos = next
+    }
+    ranges
+}
+
+priv fn snow_zstd_chunk(raw: [u8]) -> (u32, Vec<u8>) {
+    if raw.len() < 64u64 { return (0u32, raw.to_vec()) }
+    let compressed = std.compress.zstd.compress(raw)
+    if compressed.len() < raw.len() {
+        (1u32, compressed)
+    } else {
+        (0u32, raw.to_vec())
+    }
+}
+
+priv fn snow_decompress_chunk(codec: u32, stored: [u8], raw_len: u64, mut dst: Vec<u8>, dst_off: u64) fails { FfiError } {
+    if codec == 0u32 {
+        if stored.len() != raw_len { fail err_invalid("BSNOW002 raw chunk length mismatch") }
+        for i in 0u64..raw_len { dst[dst_off + i] = stored[i] }
+        return
+    }
+    if codec == 1u32 {
+        let out_res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(stored, raw_len)
+        match out_res {
+            .Ok(out) => {
+                if out.len() != raw_len { fail err_invalid("corrupt BSNOW002 zstd chunk") }
+                for i in 0u64..raw_len { dst[dst_off + i] = out[i] }
+            },
+            .Err(_) => fail err_invalid("corrupt BSNOW002 zstd chunk"),
+        }
+        return
+    }
+    fail err_invalid("unknown BSNOW002 chunk codec $codec")
+}
+
+priv fn snow_raw_chunk_overflow(total: u64, add: u64) -> bool {
+    total > std.u64.MAX - add
+}
+
+pub fn encode_bsnow002_inline(frame: SnowCacheFrame) -> Vec<u8> fails { FfiError } {
+    let v1 = snow_encode_frame_v1(frame)?
+    let parsed = snow_parse_header_meta(v1.view_of()[0u64..128u64].to_vec())?
+    let h = parsed.0
+    let l = parsed.1
+    let full_len = v1.len()
+    if snow_layout_has_trailing(l) {
+        if full_len <= l.total_len { fail err_invalid("snow frame length mismatch") }
+    } else if full_len != l.total_len {
+        fail err_invalid("snow frame length mismatch")
+    }
+    let ranges = snow_v2_chunk_ranges(l, full_len)
+    if ranges.len() > 4294967295u64 { fail err_invalid("too many BSNOW002 chunks") }
+    let raw_chunks = Vec.new<u32>()
+    let codecs = Vec.new<u32>()
+    let stored = Vec.new<Vec<u8>>()
+    let view = v1.view_of()
+    for idx in 0u64..ranges.len() {
+        let start = ranges[idx].0
+        let end = ranges[idx].1
+        let slice = view[start..end]
+        let (codec, data) = snow_zstd_chunk(slice)
+        if slice.len() > 4294967295u64 || data.len() > 4294967295u64 { fail err_invalid("BSNOW002 chunk length overflow") }
+        raw_chunks.push(slice.len().to_u32())
+        codecs.push(codec)
+        stored.push(data)
+    }
+    let out = std.bytes.Bytes.with_capacity(160u64 + ranges.len() * 12u64)
+    out.push_str(snow_C_MAGIC_V2)
+    out.push_u32_le(2u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(h.frame)
+    out.push_u32_le(ranges.len().to_u32())
+    out.push_u64_le(full_len)
+    out.push_bytes(view[0u64..128u64])
+    for idx in 0u64..ranges.len() {
+        out.push_u32_le(raw_chunks[idx])
+        out.push_u32_le(stored[idx].len().to_u32())
+        out.push_u32_le(codecs[idx])
+        out.push_bytes(stored[idx].view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn snow_parse_v2_header(bytes: [u8]) -> (u32, u64, u64, snow_Header, snow_Layout) fails { FfiError } {
+    if bytes.len() < 160u64 { fail err_invalid("truncated BSNOW002 header") }
+    let version = load_u32_le(bytes, 8u64)
+    if version != 2u32 { fail err_invalid("unsupported BSNOW002 version $version") }
+    let flags = load_u32_le(bytes, 12u64)
+    if flags & 0xFFFFFFFEu32 != 0u32 { fail err_invalid("unknown BSNOW002 flags") }
+    let frame = load_u32_le(bytes, 16u64)
+    let chunk_count = load_u32_le(bytes, 20u64).to_u64()
+    let raw_len = load_u64_le(bytes, 24u64)
+    let hdr = bytes[32u64..160u64].to_vec()
+    let parsed = snow_parse_header_meta(hdr)?
+    let h = parsed.0
+    let l = parsed.1
+    if h.frame != frame { fail err_invalid("BSNOW002 frame header mismatch") }
+    let length_ok = if snow_layout_has_trailing(l) { raw_len > l.total_len } else { l.total_len == raw_len }
+    if !length_ok || raw_len < 128u64 { fail err_invalid("BSNOW002 raw length mismatch") }
+    (flags, chunk_count, raw_len, h, l)
+}
+
+pub fn decode_bsnow002_inline(bytes: [u8]) -> SnowCacheFrame fails { FfiError } {
+    if !snow_magic_eq(bytes, snow_C_MAGIC_V2) {
+        fail err_invalid("bad .bsnow magic (expected BSNOW002)")
+    }
+    let parsed = snow_parse_v2_header(bytes)?
+    let flags = parsed.0
+    if (flags & snow_C_FLAG_DEDUP) != 0u32 {
+        fail err_invalid("deduplicated BSNOW002 frame requires a cache directory")
+    }
+    let chunk_count = parsed.1
+    let raw_len = parsed.2
+    if chunk_count > (std.u64.MAX - 160u64) / 12u64 {
+        fail err_invalid("BSNOW002 chunk table overflow")
+    }
+    if 160u64 + chunk_count * 12u64 > bytes.len() {
+        fail err_invalid("truncated BSNOW002 inline chunk")
+    }
+    let total = 128u64
+    let off = 160u64
+    for _ in 0u64..chunk_count {
+        let raw_chunk_len = load_u32_le(bytes, off).to_u64()
+        let stored_len = load_u32_le(bytes, off + 4u64).to_u64()
+        let codec_u32 = load_u32_le(bytes, off + 8u64)
+        if codec_u32 > 1u32 { fail err_invalid("unknown BSNOW002 chunk codec") }
+        let data_start = off + 12u64
+        if data_start > bytes.len() || stored_len > bytes.len() - data_start {
+            fail err_invalid("truncated BSNOW002 inline chunk")
+        }
+        if codec_u32 == 0u32 && stored_len != raw_chunk_len {
+            fail err_invalid("BSNOW002 raw chunk length mismatch")
+        }
+        if snow_raw_chunk_overflow(total, raw_chunk_len) {
+            fail err_invalid("BSNOW002 payload overflow")
+        }
+        total += raw_chunk_len
+        off = data_start + stored_len
+    }
+    if off != bytes.len() || total != raw_len {
+        fail err_invalid("BSNOW002 inline chunk length mismatch")
+    }
+    let v1 = Vec.filled<u8>(raw_len, 0u8)
+    for i in 0u64..128u64 { v1[i] = bytes[32u64 + i] }
+    let cursor = 128u64
+    let off2 = 160u64
+    for _ in 0u64..chunk_count {
+        let raw_chunk_len = load_u32_le(bytes, off2).to_u64()
+        let stored_len = load_u32_le(bytes, off2 + 4u64).to_u64()
+        let codec_u32 = load_u32_le(bytes, off2 + 8u64)
+        if cursor > raw_len || raw_chunk_len > raw_len - cursor {
+            fail err_invalid("BSNOW002 payload overflow")
+        }
+        let data_start = off2 + 12u64
+        let stored = bytes[data_start..(data_start + stored_len)]
+        snow_decompress_chunk(codec_u32, stored, raw_chunk_len, mut v1, cursor)?
+        cursor += raw_chunk_len
+        off2 = data_start + stored_len
+    }
+    snow_decode_frame_v1(v1)?
+}
+
+pub fn bsnow002_external_chunks(bytes: [u8]) -> Vec<[u8; 32]> fails { FfiError } {
+    if !snow_magic_eq(bytes, snow_C_MAGIC_V2) {
+        fail err_invalid("bad .bsnow magic (expected BSNOW002)")
+    }
+    let parsed = snow_parse_v2_header(bytes)?
+    let flags = parsed.0
+    let chunk_count = parsed.1
+    let raw_len = parsed.2
+    let out = Vec.new<[u8; 32]>()
+    if (flags & snow_C_FLAG_DEDUP) == 0u32 { return out }
+    if chunk_count > (std.u64.MAX - 160u64) / 36u64 { fail err_invalid("BSNOW002 chunk table overflow") }
+    if 160u64 + chunk_count * 36u64 != bytes.len() { fail err_invalid("BSNOW002 chunk table length mismatch") }
+    let total = 128u64
+    let off = 160u64
+    for _ in 0u64..chunk_count {
+        let hash: [u8; 32] = [
+            bytes[off], bytes[off + 1u64], bytes[off + 2u64], bytes[off + 3u64],
+            bytes[off + 4u64], bytes[off + 5u64], bytes[off + 6u64], bytes[off + 7u64],
+            bytes[off + 8u64], bytes[off + 9u64], bytes[off + 10u64], bytes[off + 11u64],
+            bytes[off + 12u64], bytes[off + 13u64], bytes[off + 14u64], bytes[off + 15u64],
+            bytes[off + 16u64], bytes[off + 17u64], bytes[off + 18u64], bytes[off + 19u64],
+            bytes[off + 20u64], bytes[off + 21u64], bytes[off + 22u64], bytes[off + 23u64],
+            bytes[off + 24u64], bytes[off + 25u64], bytes[off + 26u64], bytes[off + 27u64],
+            bytes[off + 28u64], bytes[off + 29u64], bytes[off + 30u64], bytes[off + 31u64],
+        ]
+        let len = load_u32_le(bytes, off + 32u64).to_u64()
+        if total > std.u64.MAX - len { fail err_invalid("BSNOW002 payload overflow") }
+        total += len
+        out.push(hash)
+        off += 36u64
+    }
+    if total != raw_len { fail err_invalid("BSNOW002 chunk lengths do not sum to raw_len") }
+    out
+}
+
+pub fn bsnow002_chunk_filename(hash: [u8; 32]) -> str {
+    let out = ""
+    for i in 0u64..32u64 {
+        let b = hash[i]
+        let hi = (b >> 4u8) & 0x0Fu8
+        let lo = b & 0x0Fu8
+        let hc: u8 = if hi < 10u8 { 48u8 + hi } else { 87u8 + hi }
+        let lc: u8 = if lo < 10u8 { 48u8 + lo } else { 87u8 + lo }
+        out.push_byte(hc)
+        out.push_byte(lc)
+    }
+    out.push(".bchk")
+    out
+}
+
+priv fn snow_put_u16(mut v: Vec<u8>, at: u64, x: u16) {
+    v[at] = (x & 0xFFu16).to_u8()
+    v[at + 1u64] = (x >> 8u16).to_u8()
+}
+
+priv fn snow_put_u32(mut v: Vec<u8>, at: u64, x: u32) {
+    v[at] = (x & 0xFFu32).to_u8()
+    v[at + 1u64] = ((x >> 8u32) & 0xFFu32).to_u8()
+    v[at + 2u64] = ((x >> 16u32) & 0xFFu32).to_u8()
+    v[at + 3u64] = ((x >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn snow_put_u64(mut v: Vec<u8>, at: u64, x: u64) {
+    for i in 0u64..8u64 { v[at + i] = ((x >> (i * 8u64)) & 0xFFu64).to_u8() }
+}
+
+priv fn snow_put_f32(mut v: Vec<u8>, at: u64, x: f32) {
+    snow_put_u32(mut v, at, std.f32.to_bits(x))
+}
+
+// ---- Scene snow helpers ----
+
+@derive(Copy)
+struct snow_SolidMeta {
+    id: u32
+    kind: u32
+    track: u32
+}
+
+priv fn snow_meta_build(solids: Vec<BaSnowSolid>) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + solids.len() * 12u64)
+    b.push_byte(83u8)
+    b.push_byte(78u8)
+    b.push_byte(77u8)
+    b.push_byte(49u8)
+    b.push_u32_le(solids.len().to_u32())
+    for solid in solids {
+        b.push_u32_le(solid.id)
+        b.push_u32_le(solid.kind)
+        let track: u32 = if snow_solid_tracks(solid) { 1u32 } else { 0u32 }
+        b.push_u32_le(track)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn snow_meta_decode(data: [u8]) -> Vec<snow_SolidMeta> {
+    let out = Vec.new<snow_SolidMeta>()
+    if data.len() < 8u64 { return out }
+    if data[0u64] != 83u8 || data[1u64] != 78u8 || data[2u64] != 77u8 || data[3u64] != 49u8 { return out }
+    let count = load_u32_le(data, 4u64).to_u64()
+    if data.len() != 8u64 + count * 12u64 { return out }
+    for i in 0u64..count {
+        let base = 8u64 + i * 12u64
+        out.push(snow_SolidMeta {
+            id: load_u32_le(data, base),
+            kind: load_u32_le(data, base + 4u64),
+            track: load_u32_le(data, base + 8u64),
+        })
+    }
+    out
+}
+
+priv fn snow_source_solid_meta(source: SnowSource) -> Vec<snow_SolidMeta> {
+    match source.frame_bytes.lookup(4294967295u32) {
+        .Some(bytes) => snow_meta_decode(bytes.view_of()),
+        .None => Vec.new<snow_SolidMeta>(),
+    }
+}
+
+priv fn snow_source_solid_count(source: SnowSource) -> u64 {
+    snow_source_solid_meta(source).len()
+}
+
+priv fn snow_find_mesh_index(st: SceneState, id: u32) -> Option<u64> {
+    let res: Result<(u64, u64), FfiError> = try st.resolve_mesh_obj(id)
+    match res {
+        .Ok(pair) => .Some(pair.1),
+        .Err(_) => .None,
+    }
+}
+
+priv fn snow_mesh_exists(st: SceneState, id: u32) -> bool {
+    match snow_find_mesh_index(st, id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn snow_solid_validate(solid: BaSnowSolid) fails { FfiError } {
+    if !std.f32.is_finite(solid.r) || !std.f32.is_finite(solid.h)
+        || !std.f32.is_finite(solid.friction) || !std.f32.is_finite(solid.adhesion)
+        || !std.f32.is_finite(solid.shell)
+        || !std.f32.is_finite(solid.p0[0u64]) || !std.f32.is_finite(solid.p0[1u64]) || !std.f32.is_finite(solid.p0[2u64])
+        || !std.f32.is_finite(solid.p1[0u64]) || !std.f32.is_finite(solid.p1[1u64]) || !std.f32.is_finite(solid.p1[2u64]) {
+        fail err_invalid("non-finite snow solid")
+    }
+    if (solid.kind == BA_SNOW_SOLID_MESH || solid.kind == BA_SNOW_SOLID_DEFORMING_MESH || solid.kind == BA_SNOW_SOLID_ACTOR)
+        && solid.p0[1u64] > 0.5f32 && solid.p0[0u64] < 0.0f32 {
+        fail err_invalid("negative snow solid cling")
+    }
+}
+
+priv fn snow_solid_cling(solid: BaSnowSolid) -> f32 {
+    let deformable = solid.kind == BA_SNOW_SOLID_MESH || solid.kind == BA_SNOW_SOLID_DEFORMING_MESH || solid.kind == BA_SNOW_SOLID_ACTOR
+    if !deformable { return 0.0f32 }
+    if solid.p0[1u64] > 0.5f32 { return std.f32.max(solid.p0[0u64], 0.0f32) }
+    if (solid.kind == BA_SNOW_SOLID_DEFORMING_MESH || solid.kind == BA_SNOW_SOLID_ACTOR) && solid.adhesion >= 120.0f32 {
+        return std.f32.clamp((solid.adhesion - 60.0f32) / 240.0f32, 0.25f32, 1.0f32)
+    }
+    0.0f32
+}
+
+priv fn snow_solid_tracks(solid: BaSnowSolid) -> bool {
+    if solid.kind == BA_SNOW_SOLID_DEFORMING_MESH || solid.kind == BA_SNOW_SOLID_ACTOR { return true }
+    if solid.kind == BA_SNOW_SOLID_MESH { return snow_solid_cling(solid) > 0.0f32 }
+    false
+}
+
+priv fn snow_validate_primitive(solid: BaSnowSolid) fails { FfiError } {
+    if solid.kind == BA_SNOW_SOLID_PLANE {
+        let nx = solid.p1[0u64]
+        let ny = solid.p1[1u64]
+        let nz = solid.p1[2u64]
+        let len_sq = nx * nx + ny * ny + nz * nz
+        if len_sq <= 1e-12f32 || !std.f32.is_finite(len_sq) || !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(nz) {
+            fail err_invalid("snow plane normal")
+        }
+        return
+    }
+    if solid.kind == BA_SNOW_SOLID_BOX || solid.kind == BA_SNOW_SOLID_SPHERE || solid.kind == BA_SNOW_SOLID_CAPSULE || solid.kind == BA_SNOW_SOLID_CYLINDER {
+        return
+    }
+    fail err_invalid("unknown snow solid kind")
+}
+
+priv fn snow_validate_solid_in_scene(st: SceneState, solid: BaSnowSolid, engine: bool) fails { FfiError } {
+    snow_solid_validate(solid)?
+    if solid.kind == BA_SNOW_SOLID_ACTOR {
+        if !engine { fail err_invalid("actor snow solids require an engine-backed scene") }
+        return
+    }
+    if solid.kind == BA_SNOW_SOLID_DEFORMING_MESH || solid.kind == BA_SNOW_SOLID_MESH {
+        if !snow_mesh_exists(st, solid.id) { fail err_invalid("snow solid mesh index") }
+        return
+    }
+    snow_validate_primitive(solid)?
+}
+
+priv fn snow_validate_config(c: BaSnowConfig, material_count: u64) fails { FfiError } {
+    if !std.f32.is_finite(c.cell) || c.cell <= 0.0f32 { fail err_invalid("cell must be positive") }
+    if !std.f32.is_finite(c.fps) || c.fps <= 0.0f32 { fail err_invalid("fps must be positive") }
+    if !std.f32.is_finite(c.gravity[0u64]) || !std.f32.is_finite(c.gravity[1u64]) || !std.f32.is_finite(c.gravity[2u64]) {
+        fail err_invalid("gravity must be finite")
+    }
+    if !(c.courant > 0.0f32 && c.courant <= 1.0f32) { fail err_invalid("courant must be within (0, 1]") }
+    if !std.f32.is_finite(c.rest_speed) || c.rest_speed < 0.0f32 { fail err_invalid("rest_speed must be zero or more") }
+    if material_count == 0u64 || material_count > 256u64 { fail err_invalid("between 1 and 256 materials are required") }
+    for axis in 0u64..3u64 {
+        if !std.f32.is_finite(c.min[axis]) || !std.f32.is_finite(c.max[axis]) || c.max[axis] <= c.min[axis] {
+            fail err_invalid("bounds must be finite and max must exceed min")
+        }
+    }
+}
+
+priv fn snow_validate_collider_params(solid: BaSnowSolid) fails { FfiError } {
+    if !std.f32.is_finite(solid.friction) || solid.friction < 0.0f32
+        || !std.f32.is_finite(solid.adhesion) || solid.adhesion < 0.0f32
+        || !std.f32.is_finite(solid.shell) || solid.shell < 0.0f32 {
+        fail err_invalid("collider friction, adhesion, shell and cling must be zero or more")
+    }
+}
+
+priv fn snow_material_install(mut st: SceneState, name: str, kind: u32) -> u32 fails { FfiError } {
+    match st.find_material_by_name(name) {
+        .Some(idx) => {
+            if st.materials[idx].graph.nodes.is_empty() {
+                st.materials[idx].graph = snow_recipe_graph(kind)
+            }
+            if st.materials[idx].optics_meta is .None {
+                st.materials[idx].optics_meta = .Some(snow_optics_meta())
+            }
+            st.materials[idx].id
+        },
+        .None => {
+            let id = st.alloc_mat_id()?
+            let mat = MaterialData.new(id, name)
+            mat.roughness = if kind == 1u32 { SNOW_RECIPE_FLAKE_ROUGHNESS } else if kind == 2u32 { SNOW_RECIPE_CLING_ROUGHNESS } else { 0.30f32 }
+            mat.ior = SNOW_RECIPE_ICE_IOR
+            mat.base_color = if kind == 1u32 {
+                [SNOW_RECIPE_FLAKE_COLOR[0u64], SNOW_RECIPE_FLAKE_COLOR[1u64], SNOW_RECIPE_FLAKE_COLOR[2u64], 1.0f32]
+            } else if kind == 2u32 {
+                [SNOW_RECIPE_CLING_COLOR[0u64], SNOW_RECIPE_CLING_COLOR[1u64], SNOW_RECIPE_CLING_COLOR[2u64], 1.0f32]
+            } else {
+                [SNOW_RECIPE_TINT_COLORS[0u64][0u64], SNOW_RECIPE_TINT_COLORS[0u64][1u64], SNOW_RECIPE_TINT_COLORS[0u64][2u64], 1.0f32]
+            }
+            mat.graph = snow_recipe_graph(kind)
+            mat.optics_meta = .Some(snow_optics_meta())
+            st.materials.push(move mat)
+            id
+        },
+    }
+}
+
+@derive(Copy)
+struct snow_ResolvedLook {
+    snow_material: u32
+    flake_material: u32
+    powder_material: u32
+    show_powder_mesh: bool
+    mist_density: f32
+    mist_cell: f32
+}
+
+priv fn snow_look_material_exists(st: SceneState, id: u32) -> bool {
+    if id.to_u64() < st.materials.len() { return true }
+    match st.find_material_idx(id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn snow_resolve_look(mut st: SceneState, look: BaSnowLook) -> snow_ResolvedLook fails { FfiError } {
+    if !std.f32.is_finite(look.mist_density) || look.mist_density < 0.0f32
+        || !std.f32.is_finite(look.mist_cell) || look.mist_cell < 0.0f32 {
+        fail err_invalid("invalid snow mist parameters")
+    }
+    let snow_m: u32 = if look.snow_material == 4294967295u32 {
+        snow_material_install(mut st, SNOW_RECIPE_SNOW_MATERIAL, 0u32)?
+    } else {
+        if !snow_look_material_exists(st, look.snow_material) { fail err_invalid("snow surface material index") }
+        look.snow_material
+    }
+    let flake_m: u32 = if look.flake_material == 4294967295u32 {
+        snow_material_install(mut st, SNOW_RECIPE_FLAKE_MATERIAL, 1u32)?
+    } else {
+        if !snow_look_material_exists(st, look.flake_material) { fail err_invalid("snow flake material index") }
+        look.flake_material
+    }
+    let powder_m: u32 = if look.powder_material == 4294967295u32 {
+        snow_material_install(mut st, SNOW_RECIPE_FLAKE_MATERIAL, 1u32)?
+    } else {
+        if !snow_look_material_exists(st, look.powder_material) { fail err_invalid("snow powder material index") }
+        look.powder_material
+    }
+    snow_ResolvedLook {
+        snow_material: snow_m,
+        flake_material: flake_m,
+        powder_material: powder_m,
+        show_powder_mesh: look.show_powder_mesh != 0u32,
+        mist_density: look.mist_density,
+        mist_cell: look.mist_cell,
+    }
+}
+
+priv fn snow_check_ptr_null(addr: u64, align: u64, what: str) fails { FfiError } {
+    let _ = what
+    check_ptr(addr, align)?
+}
+
+priv fn snow_hash_presence(mut h: std.hash.Blake3, present: bool) {
+    h.update([if present { 1u8 } else { 0u8 }])
+}
+
+priv fn snow_hash_config_fields(mut h: std.hash.Blake3, c: BaSnowConfig) {
+    hash_f32(mut h, c.cell)
+    hash_f32(mut h, c.fps)
+    for a in 0u64..3u64 {
+        hash_f32(mut h, c.min[a])
+        hash_f32(mut h, c.max[a])
+        hash_f32(mut h, c.gravity[a])
+    }
+    hash_u32(mut h, c.substeps)
+    hash_f32(mut h, c.courant)
+    hash_f32(mut h, c.rest_speed)
+    hash_u32(mut h, c.rest_frames)
+    hash_u32(mut h, c.measure_contact)
+    hash_u32(mut h, c.last_frame)
+}
+
+priv fn snow_hash_material_fields(mut h: std.hash.Blake3, m: BaSnowMaterial) {
+    hash_f32(mut h, m.density)
+    hash_f32(mut h, m.youngs)
+    hash_f32(mut h, m.poisson)
+    hash_f32(mut h, m.stiffening)
+    hash_f32(mut h, m.crush)
+    hash_f32(mut h, m.crush_hardening)
+    hash_f32(mut h, m.tensile)
+    hash_f32(mut h, m.cohesion)
+    hash_f32(mut h, m.strength_hardening)
+    hash_f32(mut h, m.friction_deg)
+    hash_f32(mut h, m.crack_opening)
+    hash_f32(mut h, m.crack_slip)
+    hash_f32(mut h, m.healing)
+    hash_f32(mut h, m.sinter_time)
+    hash_f32(mut h, m.residual)
+    hash_f32(mut h, m.displacement)
+    hash_f32(mut h, m.damping)
+    hash_f32(mut h, m.variation)
+    hash_f32(mut h, m.wetness)
+}
+
+priv fn snow_hash_look_fields(mut h: std.hash.Blake3, l: BaSnowLook) {
+    hash_u32(mut h, l.snow_material)
+    hash_u32(mut h, l.flake_material)
+    hash_u32(mut h, l.powder_material)
+    hash_u32(mut h, l.show_powder_mesh)
+    hash_f32(mut h, l.mist_density)
+    hash_f32(mut h, l.mist_cell)
+}
+
+priv fn snow_hash_solid_fields(mut h: std.hash.Blake3, s: BaSnowSolid) {
+    hash_u32(mut h, s.id)
+    hash_u32(mut h, s.kind)
+    for a in 0u64..3u64 { hash_f32(mut h, s.p0[a]) }
+    for a in 0u64..3u64 { hash_f32(mut h, s.p1[a]) }
+    hash_f32(mut h, s.r)
+    hash_f32(mut h, s.h)
+    hash_f32(mut h, s.friction)
+    hash_f32(mut h, s.adhesion)
+    hash_f32(mut h, s.shell)
+}
+
+priv fn snow_hash_cover_fields(mut h: std.hash.Blake3, c: BaSnowCover) {
+    hash_f32(mut h, c.depth_m)
+    hash_f32(mut h, c.min[0u64])
+    hash_f32(mut h, c.min[1u64])
+    hash_f32(mut h, c.max[0u64])
+    hash_f32(mut h, c.max[1u64])
+    hash_f32(mut h, c.max_slope_deg)
+    hash_f32(mut h, c.edge_rounding_m)
+    hash_f32(mut h, c.overhang_m)
+    hash_f32(mut h, c.undulation)
+    hash_f32(mut h, c.undulation_scale_m)
+    hash_f32(mut h, c.grain)
+    hash_f32(mut h, c.clearance_m)
+    hash_f32(mut h, c.sky_exposure)
+    hash_f32(mut h, c.wind[0u64])
+    hash_f32(mut h, c.wind[1u64])
+    hash_u32(mut h, c.material)
+    hash_u32(mut h, c.seed)
+    hash_u32(mut h, c.first_receiver)
+    hash_u32(mut h, c.receiver_count)
+    hash_f32(mut h, c.feather_m)
+}
+
+priv fn snow_hash_volume_fields(mut h: std.hash.Blake3, v: BaSnowVolume) {
+    hash_u32(mut h, v.kind)
+    hash_u32(mut h, v.id)
+    for a in 0u64..3u64 { hash_f32(mut h, v.min[a]) }
+    for a in 0u64..3u64 { hash_f32(mut h, v.max[a]) }
+    for a in 0u64..3u64 { hash_f32(mut h, v.center[a]) }
+    hash_f32(mut h, v.radius)
+    for a in 0u64..3u64 { hash_f32(mut h, v.velocity[a]) }
+    hash_u32(mut h, v.material)
+    hash_u32(mut h, v.at_rest)
+}
+
+priv fn snow_hash_wind_fields(mut h: std.hash.Blake3, w: BaSnowWind) {
+    for a in 0u64..3u64 { hash_f32(mut h, w.velocity[a]) }
+    hash_f32(mut h, w.gust)
+    hash_f32(mut h, w.turbulence)
+    hash_f32(mut h, w.eddy)
+    hash_f32(mut h, w.cell)
+    hash_u32(mut h, w.seed)
+}
+
+priv fn snow_hash_fall_fields(mut h: std.hash.Blake3, f: BaSnowFall) {
+    hash_u32(mut h, f.flakes)
+    hash_f32(mut h, f.size[0u64])
+    hash_f32(mut h, f.size[1u64])
+    for a in 0u64..4u64 { hash_f32(mut h, f.mix[a]) }
+    hash_f32(mut h, f.accumulation)
+    hash_u32(mut h, f.material)
+    hash_u32(mut h, f.seed)
+}
+
+priv fn snow_hash_powder_fields(mut h: std.hash.Blake3, p: BaSnowPowder) {
+    hash_u32(mut h, p.capacity)
+    hash_f32(mut h, p.threshold)
+    hash_f32(mut h, p.rate)
+    hash_f32(mut h, p.radius[0u64])
+    hash_f32(mut h, p.radius[1u64])
+    hash_u32(mut h, p.seed)
+}
+
+priv fn snow_hash_coupling_fields(mut h: std.hash.Blake3, c: BaSnowLiquidCoupling) {
+    hash_u32(mut h, c.enabled)
+    hash_f32(mut h, c.momentum_transfer)
+    hash_f32(mut h, c.wet_rate)
+    hash_f32(mut h, c.melt_rate)
+    hash_f32(mut h, c.porosity_drag)
+    hash_f32(mut h, c.stain_absorption)
+    hash_f32(mut h, c.stain_wicking)
+    for a in 0u64..3u64 { hash_f32(mut h, c.stain_color[a]) }
+    hash_f32(mut h, c.solid_threshold)
+    hash_f32(mut h, c.liquid_temp_c)
+    hash_f32(mut h, c.snow_temp_c)
+    hash_f32(mut h, c.thermal_conductance)
+}
+
+priv fn snow_compute_config_hash(
+    c: BaSnowConfig,
+    mats: Vec<BaSnowMaterial>,
+    solids: Vec<BaSnowSolid>,
+    covers: Vec<BaSnowCover>,
+    receivers: Vec<u32>,
+    volumes: Vec<BaSnowVolume>,
+    wind: Option<BaSnowWind>,
+    fall: Option<BaSnowFall>,
+    powder: Option<BaSnowPowder>,
+    coupling: Option<BaSnowLiquidCoupling>,
+) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("ba_scene_snow_v1"))
+    snow_hash_config_fields(mut h, c)
+    hash_u64(mut h, mats.len())
+    for i in 0u64..mats.len() { snow_hash_material_fields(mut h, mats[i].clone()) }
+    hash_u64(mut h, solids.len())
+    for i in 0u64..solids.len() { snow_hash_solid_fields(mut h, solids[i]) }
+    hash_u64(mut h, covers.len())
+    for i in 0u64..covers.len() { snow_hash_cover_fields(mut h, covers[i].clone()) }
+    hash_u64(mut h, receivers.len())
+    for i in 0u64..receivers.len() { hash_u32(mut h, receivers[i]) }
+    hash_u64(mut h, volumes.len())
+    for i in 0u64..volumes.len() { snow_hash_volume_fields(mut h, volumes[i].clone()) }
+    match wind {
+        .Some(w) => {
+            snow_hash_presence(mut h, true)
+            snow_hash_wind_fields(mut h, w)
+        },
+        .None => snow_hash_presence(mut h, false),
+    }
+    match fall {
+        .Some(f) => {
+            snow_hash_presence(mut h, true)
+            snow_hash_fall_fields(mut h, f)
+        },
+        .None => snow_hash_presence(mut h, false),
+    }
+    match powder {
+        .Some(p) => {
+            snow_hash_presence(mut h, true)
+            snow_hash_powder_fields(mut h, p)
+        },
+        .None => snow_hash_presence(mut h, false),
+    }
+    match coupling {
+        .Some(cp) => {
+            snow_hash_presence(mut h, true)
+            snow_hash_coupling_fields(mut h, cp)
+        },
+        .None => snow_hash_presence(mut h, false),
+    }
+    h.finish()
+}
+
+priv fn snow_compute_legacy_hash(c: BaSnowConfig, m: BaSnowMaterial, look: BaSnowLook) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("ba_scene_snow_v1"))
+    snow_hash_config_fields(mut h, c)
+    snow_hash_material_fields(mut h, m)
+    snow_hash_look_fields(mut h, look)
+    h.finish()
+}
+
+pub fn snow_source_config_hash(source: SnowSource) -> [u8; 32] {
+    match source.spec {
+        .Some(spec) => spec.config_hash,
+        .None => snow_compute_legacy_hash(source.config, source.material.clone(), source.look),
+    }
+}
+
+priv fn snow_key16_of(digest: [u8; 32]) -> str {
+    let hex = std.enc.hex_str(digest)
+    if hex.len() <= 16u64 { hex } else { hex[0u64..16u64].clone() }
+}
+
+priv fn snow_source_keyed_dir(source: SnowSource) -> Option<str> {
+    match source.cache_dir {
+        .Some(root) => {
+            if root.is_empty() {
+                .None
+            } else {
+                let key = snow_key16_of(snow_source_config_hash(source))
+                .Some(path_join(root, key))
+            }
+        },
+        .None => .None,
+    }
+}
+
+struct snow_SceneArgs {
+    c: BaSnowConfig
+    mats: Vec<BaSnowMaterial>
+    solids: Vec<BaSnowSolid>
+    covers: Vec<BaSnowCover>
+    receivers: Vec<u32>
+    volumes: Vec<BaSnowVolume>
+    wind: Option<BaSnowWind>
+    fall: Option<BaSnowFall>
+    powder: Option<BaSnowPowder>
+    look: BaSnowLook
+    cache: Option<str>
+}
+
+priv fn snow_scene_create(mut st: SceneState, move args: snow_SceneArgs) -> u32 needs { std.Unsafe } fails { FfiError } {
+    let engine = st.is_engine
+    let mat_count = args.mats.len()
+    snow_validate_config(args.c, mat_count)?
+    if mat_count == 0u64 || mat_count > 256u64 { fail err_invalid("between 1 and 256 materials are required") }
+    for m in args.mats {
+        snow_material_validate(m)?
+    }
+    let solid_meta = args.solids.clone()
+    for i in 0u64..args.solids.len() {
+        let solid = args.solids[i]
+        snow_validate_solid_in_scene(st, solid, engine)?
+        snow_validate_collider_params(solid)?
+    }
+    for ci in 0u64..args.covers.len() {
+        let cover = args.covers[ci]
+        let start = cover.first_receiver.to_u64()
+        let count = cover.receiver_count.to_u64()
+        if start > std.u64.MAX - count { fail err_invalid("snow cover receiver range overflow") }
+        let end = start + count
+        if end > args.receivers.len() { fail err_invalid("snow cover receiver range") }
+        if cover.holds != 0u64 && count > 0u64 {
+            let holds_addr = cover.holds
+            let _ = read_u32_slice(holds_addr, count)?
+        }
+        for offset in 0u64..count {
+            let id = args.receivers[start + offset]
+            if !snow_mesh_exists(st, id) { fail err_invalid("snow cover $ci receiver mesh $id") }
+        }
+    }
+    for i in 0u64..args.volumes.len() {
+        let v = args.volumes[i]
+        if !std.f32.is_finite(v.min[0u64]) || !std.f32.is_finite(v.min[1u64]) || !std.f32.is_finite(v.min[2u64])
+            || !std.f32.is_finite(v.max[0u64]) || !std.f32.is_finite(v.max[1u64]) || !std.f32.is_finite(v.max[2u64])
+            || !std.f32.is_finite(v.center[0u64]) || !std.f32.is_finite(v.center[1u64]) || !std.f32.is_finite(v.center[2u64])
+            || !std.f32.is_finite(v.radius)
+            || !std.f32.is_finite(v.velocity[0u64]) || !std.f32.is_finite(v.velocity[1u64]) || !std.f32.is_finite(v.velocity[2u64]) {
+            fail err_invalid("non-finite snow volume")
+        }
+        if v.kind == 2u32 {
+            if !snow_mesh_exists(st, v.id) { fail err_invalid("snow volume mesh index") }
+        } else if v.kind != 0u32 && v.kind != 1u32 {
+            fail err_invalid("snow volume $i has unknown kind")
+        }
+    }
+    let resolved_look = snow_resolve_look(mut st, args.look)?
+    let stored_look = BaSnowLook {
+        snow_material: resolved_look.snow_material,
+        flake_material: resolved_look.flake_material,
+        powder_material: resolved_look.powder_material,
+        show_powder_mesh: if resolved_look.show_powder_mesh { 1u32 } else { 0u32 },
+        mist_density: resolved_look.mist_density,
+        mist_cell: resolved_look.mist_cell,
+    }
+    let effective_cache: Option<str> = match args.cache {
+        .Some(dir) => .Some(dir),
+        .None => match st.overlay.snow_cache_dir {
+            .Some(dir) => .Some(dir.clone()),
+            .None => .None,
+        },
+    }
+    let default_mat: BaSnowMaterial = if args.mats.is_empty() { snow_mat_packed() } else { args.mats[0u64].clone() }
+    let coupling_opt: Option<BaSnowLiquidCoupling> = if st.couplings.is_empty() { .None } else { .Some(st.couplings[0u64].spec) }
+    let spec_hash = snow_compute_config_hash(
+        args.c,
+        args.mats,
+        args.solids,
+        args.covers,
+        args.receivers,
+        args.volumes,
+        args.wind,
+        args.fall,
+        args.powder,
+        coupling_opt,
+    )
+    let snow_spec = SnowSpec {
+        config_hash: spec_hash,
+        materials: args.mats.clone(),
+        solids: args.solids.clone(),
+        covers: args.covers.clone(),
+        volumes: args.volumes.clone(),
+        wind: args.wind,
+        fall: args.fall,
+        powder: args.powder,
+        coupling: coupling_opt,
+    }
+    let index = st.snows.len().to_u32()
+    let mut_source = SnowSource {
+        id: index,
+        config: args.c,
+        material: default_mat,
+        look: stored_look,
+        cache_dir: effective_cache,
+        stats: BaSnowStats {
+            frame: 0u32, substeps: 0u32, sorts: 0u32, particles: 0u32, active: 0u32,
+            blocks: 0u32, active_blocks: 0u32, grid_blocks: 0u32, escaped: 0u32, limited: 0u32, max_speed: 0.0f32,
+        },
+        contacts: Map.new<u32, [f32; 6]>(),
+        vertex_contacts: Map.new<u32, Vec<f32>>(),
+        frame_meshes: Map.new<u32, FluidMesh>(),
+        frame_bytes: Map.new<u32, Vec<u8>>(),
+        spec: .Some(snow_spec),
+    }
+    mut_source.frame_bytes.insert(4294967295u32, snow_meta_build(solid_meta))
+    st.snows.push(move mut_source)
+    st.edited = true
+    index
+}
+
+pub fn impl_ba_snow_material(name: u64, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let name_text = read_text(name)?
+    check_ptr(out, 4u64)?
+    let material = snow_material_named(name_text)?
+    write_BaSnowMaterial(out, material)?
+}
+
+pub fn impl_ba_scene_snow(scene: u64, cfg: u64, materials: u64, material_count: u64, solids: u64, solid_count: u64, covers: u64, cover_count: u64, receivers: u64, receiver_count: u64, volumes: u64, volume_count: u64, wind: u64, fall: u64, powder: u64, look: u64, cache_dir: u64, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let c = read_BaSnowConfig(cfg)?
+    let look_raw = read_BaSnowLook(look)?
+    check_ptr(out, 4u64)?
+    let materials_v = read_BaSnowMaterial_slice(materials, material_count)?
+    let solids_v = read_BaSnowSolid_slice(solids, solid_count)?
+    let covers_v = read_BaSnowCover_slice(covers, cover_count)?
+    let receivers_v = read_u32_slice(receivers, receiver_count)?
+    let volumes_v = read_BaSnowVolume_slice(volumes, volume_count)?
+    if !std.f32.is_finite(c.gravity[0u64]) || !std.f32.is_finite(c.gravity[1u64]) || !std.f32.is_finite(c.gravity[2u64])
+        || !std.f32.is_finite(c.min[0u64]) || !std.f32.is_finite(c.min[1u64]) || !std.f32.is_finite(c.min[2u64])
+        || !std.f32.is_finite(c.max[0u64]) || !std.f32.is_finite(c.max[1u64]) || !std.f32.is_finite(c.max[2u64])
+        || !std.f32.is_finite(c.cell) || !std.f32.is_finite(c.fps)
+        || !std.f32.is_finite(c.courant) || !std.f32.is_finite(c.rest_speed) {
+        fail err_invalid("non-finite snow config")
+    }
+    let mats_v = Vec.new<BaSnowMaterial>()
+    if materials_v.is_empty() {
+        mats_v.push(snow_mat_packed())
+    } else {
+        for i in 0u64..materials_v.len() { mats_v.push(materials_v[i].clone()) }
+    }
+    for m in mats_v {
+        snow_material_validate(m)?
+    }
+    let wind_opt: Option<BaSnowWind> = if wind == 0u64 {
+        .None
+    } else {
+        let w = read_BaSnowWind(wind)?
+        if !std.f32.is_finite(w.velocity[0u64]) || !std.f32.is_finite(w.velocity[1u64]) || !std.f32.is_finite(w.velocity[2u64])
+            || !std.f32.is_finite(w.gust) || !std.f32.is_finite(w.turbulence)
+            || !std.f32.is_finite(w.eddy) || !std.f32.is_finite(w.cell) {
+            fail err_invalid("non-finite snow wind")
+        }
+        .Some(w)
+    }
+    let fall_opt: Option<BaSnowFall> = if fall == 0u64 {
+        .None
+    } else {
+        let f = read_BaSnowFall(fall)?
+        if !std.f32.is_finite(f.size[0u64]) || !std.f32.is_finite(f.size[1u64])
+            || !std.f32.is_finite(f.mix[0u64]) || !std.f32.is_finite(f.mix[1u64])
+            || !std.f32.is_finite(f.mix[2u64]) || !std.f32.is_finite(f.mix[3u64])
+            || !std.f32.is_finite(f.accumulation) {
+            fail err_invalid("non-finite snow fall")
+        }
+        .Some(f)
+    }
+    let powder_opt: Option<BaSnowPowder> = if powder == 0u64 {
+        .None
+    } else {
+        let p = read_BaSnowPowder(powder)?
+        if !std.f32.is_finite(p.threshold) || !std.f32.is_finite(p.rate)
+            || !std.f32.is_finite(p.radius[0u64]) || !std.f32.is_finite(p.radius[1u64]) {
+            fail err_invalid("non-finite snow powder")
+        }
+        .Some(p)
+    }
+    let cache_opt: Option<str> = if cache_dir == 0u64 { .None } else { .Some(read_path_text(cache_dir)?) }
+    let args = snow_SceneArgs {
+        c: c, mats: mats_v, solids: solids_v, covers: covers_v, receivers: receivers_v,
+        volumes: volumes_v, wind: wind_opt, fall: fall_opt, powder: powder_opt,
+        look: look_raw, cache: cache_opt,
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try snow_scene_create(mut st, move args)
+    scene_put(s_idx, s_bid, move st)
+    let index = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out, index)?
+}
+
+pub fn impl_ba_scene_snow_stats(scene: u64, index: u32, stats: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(stats, 4u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try snow_source_stats_inner(st, index)
+    scene_put(s_idx, s_bid, move st)
+    let value = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_BaSnowStats(stats, value)?
+}
+
+priv fn snow_source_stats_inner(st: SceneState, index: u32) -> BaSnowStats fails { FfiError } {
+    if index.to_u64() >= st.snows.len() { fail err_invalid("snow index") }
+    st.snows[index.to_u64()].stats
+}
+
+pub fn impl_ba_scene_snow_contact(scene: u64, index: u32, solid: u32, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out, 4u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try snow_contact_inner(st, index, solid)
+    scene_put(s_idx, s_bid, move st)
+    let values = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    for i in 0u64..6u64 { raw_write_f32(out + i * 4u64, values[i]) }
+}
+
+priv fn snow_contact_inner(st: SceneState, index: u32, solid: u32) -> [f32; 6] fails { FfiError } {
+    if index.to_u64() >= st.snows.len() { fail err_invalid("snow index") }
+    let source = st.snows[index.to_u64()]
+    let solid_count = snow_source_solid_count(source)
+    if solid.to_u64() >= solid_count { fail err_invalid("snow solid index") }
+    match source.contacts.lookup(solid) {
+        .Some(l) => {
+            [l[0u64], l[1u64], l[2u64], l[3u64], l[4u64], l[5u64]]
+        },
+        .None => fail err_invalid("no contact load: set measure_contact and solve this frame uncached"),
+    }
+}
+
+pub fn impl_ba_scene_snow_vertex_contact(scene: u64, index: u32, solid: u32, out: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_len, 8u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try snow_vertex_contact_inner(st, index, solid)
+    scene_put(s_idx, s_bid, move st)
+    let flat = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    raw_write_u64(out_len, flat.len())
+    if flat.is_empty() { return }
+    if out == 0u64 || cap < flat.len() {
+        fail err_too_small("output buffer too small: need ${flat.len()} floats, have $cap")
+    }
+    check_ptr(out, 4u64)?
+    for i in 0u64..flat.len() { raw_write_f32(out + i * 4u64, flat[i]) }
+}
+
+priv fn snow_vertex_contact_inner(st: SceneState, index: u32, solid: u32) -> Vec<f32> fails { FfiError } {
+    if index.to_u64() >= st.snows.len() { fail err_invalid("snow index") }
+    let source = st.snows[index.to_u64()]
+    let solid_count = snow_source_solid_count(source)
+    if solid.to_u64() >= solid_count { fail err_invalid("snow solid index") }
+    match source.vertex_contacts.lookup(solid) {
+        .Some(values) => values,
+        .None => Vec.new<f32>(),
+    }
+}
+
+pub fn impl_ba_scene_snow_look(scene: u64, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out, 4u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let id = snow_material_install(mut st, SNOW_RECIPE_SNOW_MATERIAL, 0u32)?
+    st.edited = true
+    scene_put(s_idx, s_bid, move st)
+    write_out_u32(out, id)?
+}
+
+// __PART4__
+
+// ---- Snow frame loading, contact application, and mesh export ----
+
+priv fn snow_frame_filename(frame: u32) -> str {
+    let s = "$frame"
+    let out = "snow_"
+    let digits = s.len()
+    if digits < 6u64 {
+        for _ in 0u64..(6u64 - digits) { out.push_byte(48u8) }
+    }
+    out.push(s)
+    out.push(".bsnow")
+    out
+}
+
+priv fn snow_frame_from_fluid(mesh: FluidMesh, frame: u32) -> SnowCacheFrame {
+    let out = SnowCacheFrame.empty(frame)
+    out.mesh.positions = mesh.positions.clone()
+    out.mesh.normals = mesh.normals.clone()
+    out.mesh.velocities = mesh.velocities.clone()
+    out.mesh.indices = mesh.indices.clone()
+    if out.mesh.normals.len() != out.mesh.positions.len() {
+        let fixed = Vec.filled<[f32; 3]>(out.mesh.positions.len(), [0.0f32, 0.0f32, 1.0f32])
+        for i in 0u64..out.mesh.normals.len() {
+            if i < fixed.len() { fixed[i] = out.mesh.normals[i] }
+        }
+        out.mesh.normals = fixed
+    }
+    if out.mesh.velocities.len() != out.mesh.positions.len() {
+        out.mesh.velocities = Vec.filled<[f32; 3]>(out.mesh.positions.len(), [0.0f32, 0.0f32, 0.0f32])
+    }
+    out.mesh.surface = Vec.filled<[f32; 4]>(out.mesh.positions.len(), [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    out
+}
+
+priv fn snow_fluid_from_frame(frame: SnowCacheFrame) -> FluidMesh {
+    FluidMesh {
+        positions: frame.mesh.positions.clone(),
+        normals: frame.mesh.normals.clone(),
+        velocities: frame.mesh.velocities.clone(),
+        indices: frame.mesh.indices.clone(),
+    }
+}
+
+priv fn snow_decode_v2_external(bytes: [u8], dir: Option<str>) -> SnowCacheFrame needs { std.sys.Fs } fails { FfiError } {
+    if !snow_magic_eq(bytes, "BSNOW002") {
+        fail err_invalid("bad .bsnow magic (expected BSNOW002)")
+    }
+    let parsed = snow_parse_v2_header(bytes)?
+    let flags = parsed.0
+    let chunk_count = parsed.1
+    let raw_len = parsed.2
+    if (flags & snow_C_FLAG_DEDUP) == 0u32 {
+        return decode_bsnow002_inline(bytes)?
+    }
+    let .Some(base_dir) = dir else {
+        fail err_invalid("deduplicated BSNOW002 frame requires a cache directory")
+    }
+    if chunk_count > (std.u64.MAX - 160u64) / 36u64 { fail err_invalid("BSNOW002 chunk table overflow") }
+    if 160u64 + chunk_count * 36u64 != bytes.len() { fail err_invalid("BSNOW002 chunk table length mismatch") }
+    let total = 128u64
+    let off_check = 160u64
+    for _ in 0u64..chunk_count {
+        let len = load_u32_le(bytes, off_check + 32u64).to_u64()
+        if snow_raw_chunk_overflow(total, len) { fail err_invalid("BSNOW002 payload overflow") }
+        total += len
+        off_check += 36u64
+    }
+    if total != raw_len || total < 128u64 { fail err_invalid("BSNOW002 chunk lengths do not sum to raw_len") }
+    let v1 = Vec.filled<u8>(raw_len, 0u8)
+    for i in 0u64..128u64 { v1[i] = bytes[32u64 + i] }
+    let chunks_dir = path_join(base_dir, "chunks")
+    let cursor = 128u64
+    let off = 160u64
+    for _ in 0u64..chunk_count {
+        let hash: [u8; 32] = [
+            bytes[off], bytes[off + 1u64], bytes[off + 2u64], bytes[off + 3u64],
+            bytes[off + 4u64], bytes[off + 5u64], bytes[off + 6u64], bytes[off + 7u64],
+            bytes[off + 8u64], bytes[off + 9u64], bytes[off + 10u64], bytes[off + 11u64],
+            bytes[off + 12u64], bytes[off + 13u64], bytes[off + 14u64], bytes[off + 15u64],
+            bytes[off + 16u64], bytes[off + 17u64], bytes[off + 18u64], bytes[off + 19u64],
+            bytes[off + 20u64], bytes[off + 21u64], bytes[off + 22u64], bytes[off + 23u64],
+            bytes[off + 24u64], bytes[off + 25u64], bytes[off + 26u64], bytes[off + 27u64],
+            bytes[off + 28u64], bytes[off + 29u64], bytes[off + 30u64], bytes[off + 31u64],
+        ]
+        let len = load_u32_le(bytes, off + 32u64).to_u64()
+        if cursor > raw_len || len > raw_len - cursor { fail err_invalid("BSNOW002 payload overflow") }
+        let path = path_join(chunks_dir, bsnow002_chunk_filename(hash))
+        let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+        let blob = match read_res {
+            .Ok(b) => b,
+            .Err(_) => fail err_invalid("missing BSNOW002 chunk"),
+        }
+        if blob.is_empty() { fail err_invalid("empty BSNOW002 chunk blob") }
+        let codec = blob[0u64].to_u32()
+        let stored = blob.view_of()[1u64..blob.len()]
+        snow_decompress_chunk(codec, stored, len, mut v1, cursor)?
+        cursor += len
+        off += 36u64
+    }
+    if cursor != raw_len { fail err_invalid("BSNOW002 chunk lengths do not sum to raw_len") }
+    snow_decode_frame_v1(v1)?
+}
+
+priv fn snow_stat_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match res {
+        .Ok(st) => st.kind is .File || st.kind is .Symlink,
+        .Err(_) => false,
+    }
+}
+
+priv fn snow_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match res {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn snow_find_cache_file(dir: str, frame: u32) -> Option<str> needs { std.sys.Fs } {
+    let path = path_join(dir, snow_frame_filename(frame))
+    if snow_stat_exists(path) { .Some(path) } else { .None }
+}
+
+pub fn snow_decode_frame_bytes(bytes: [u8], dir: Option<str>) -> SnowCacheFrame needs { std.sys.Fs } fails { FfiError } {
+    if !snow_magic_eq(bytes, snow_C_MAGIC_V2) {
+        fail err_invalid("bad .bsnow magic (expected BSNOW002)")
+    }
+    let parsed = snow_parse_v2_header(bytes)?
+    let flags = parsed.0
+    if (flags & snow_C_FLAG_DEDUP) != 0u32 {
+        return snow_decode_v2_external(bytes, dir)?
+    }
+    decode_bsnow002_inline(bytes)?
+}
+
+priv fn snow_sync_frame_contacts(mut st: SceneState, index: u32, frame: SnowCacheFrame) {
+    if frame.contacts.is_empty() { return }
+    for ci in 0u64..frame.contacts.len() {
+        let collider_index = frame.contacts[ci].collider_index
+        let verts = frame.contacts[ci].vertices.clone()
+        let flat = Vec.with_capacity<f32>(verts.len() * 6u64)
+        for vi in 0u64..verts.len() {
+            let v = verts[vi]
+            flat.push(v.snow_pack)
+            flat.push(v.snow_wet)
+            for a in 0u64..4u64 { flat.push(v.snow_stain[a]) }
+        }
+        st.snows[index.to_u64()].vertex_contacts.insert(collider_index, flat)
+    }
+}
+
+priv fn snow_ensure_frame(mut st: SceneState, index: u32, frame: u32) -> SnowCacheFrame needs { std.sys.Fs, SimBackend } fails { FfiError } {
+    if index.to_u64() >= st.snows.len() { fail err_invalid("snow index out of range") }
+    let src = st.snows[index.to_u64()].clone()
+    if frame > src.config.last_frame {
+        fail err_engine("snow frame $frame exceeds last_frame ${src.config.last_frame}")
+    }
+    let keyed_dir_opt = snow_source_keyed_dir(src)
+    match src.frame_bytes.lookup(frame) {
+        .Some(bytes) => {
+            let decoded = snow_decode_frame_bytes(bytes.view_of(), keyed_dir_opt)?
+            if decoded.frame != frame { fail err_engine("snow session frame mismatch") }
+            snow_sync_frame_contacts(mut st, index, decoded)
+            return decoded
+        },
+        .None => {},
+    }
+    match src.frame_meshes.lookup(frame) {
+        .Some(mesh) => return snow_frame_from_fluid(mesh, frame),
+        .None => {},
+    }
+    if keyed_dir_opt is .Some(dir) {
+        match snow_find_cache_file(dir, frame) {
+            .Some(path) => {
+                let bytes_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+                let bytes = match bytes_res {
+                    .Ok(b) => b,
+                    .Err(e) => fail err_engine("reading snow cache '$path': $e"),
+                }
+                let decoded = snow_decode_frame_bytes(bytes.view_of(), .Some(dir.clone()))?
+                if decoded.frame != frame { fail err_engine("snow session frame mismatch") }
+                let enc = encode_bsnow002_inline(decoded)?
+                snow_sync_frame_contacts(mut st, index, decoded)
+                st.snows[index.to_u64()].frame_meshes.insert(frame, snow_fluid_from_frame(decoded))
+                st.snows[index.to_u64()].frame_bytes.insert(frame, enc)
+                return decoded
+            },
+            .None => {},
+        }
+    }
+    let solved = try SimBackend.solve_snow_frame(src, frame)
+    match solved {
+        .Ok(result) => {
+            let stats = result.stats
+            let bytes = result.frame_bytes.clone()
+            if bytes.is_empty() { fail err_engine("snow solver returned no frame") }
+            let decoded = snow_decode_frame_bytes(bytes.view_of(), keyed_dir_opt)?
+            if decoded.frame != frame { fail err_engine("snow session frame mismatch") }
+            let encoded = encode_bsnow002_inline(decoded)?
+            if keyed_dir_opt is .Some(dir) {
+                let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+                match mk {
+                    .Ok(_) => {},
+                    .Err(e) => fail err_engine("creating snow cache '$dir': $e"),
+                }
+                let path = path_join(dir, snow_frame_filename(frame))
+                let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, encoded)
+                match wr {
+                    .Ok(_) => {},
+                    .Err(e) => fail err_engine("writing snow cache: $e"),
+                }
+            }
+            let result_contacts = result.contacts.clone()
+            let result_vcontacts = result.vertex_contacts.clone()
+            st.snows[index.to_u64()].stats = stats
+            for ci in 0u64..result_contacts.len() {
+                let pair = result_contacts[ci]
+                st.snows[index.to_u64()].contacts.insert(pair.0, pair.1)
+            }
+            for vi in 0u64..result_vcontacts.len() {
+                let pair = result_vcontacts[vi]
+                st.snows[index.to_u64()].vertex_contacts.insert(pair.0, pair.1.clone())
+            }
+            snow_sync_frame_contacts(mut st, index, decoded)
+            st.snows[index.to_u64()].frame_meshes.insert(frame, snow_fluid_from_frame(decoded))
+            st.snows[index.to_u64()].frame_bytes.insert(frame, encoded)
+            decoded
+        },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn snow_validate_export_mesh(mesh: SnowCacheMesh) fails { FfiError } {
+    let vertices = mesh.positions.len()
+    if mesh.normals.len() != vertices || mesh.surface.len() != vertices || mesh.indices.len() % 3u64 != 0u64 {
+        fail err_invalid("snow mesh arrays are inconsistent")
+    }
+    if !mesh.stain.is_empty() && mesh.stain.len() != vertices {
+        fail err_invalid("snow mesh stain length does not match vertices")
+    }
+    if !mesh.glaze.is_empty() && mesh.glaze.len() != vertices {
+        fail err_invalid("snow mesh glaze length does not match vertices")
+    }
+    for idx in mesh.indices {
+        if idx.to_u64() >= vertices {
+            fail err_invalid("snow mesh index $idx is outside $vertices vertices")
+        }
+    }
+    for p in mesh.positions {
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail err_invalid("snow mesh has a non-finite value")
+        }
+    }
+    for n in mesh.normals {
+        if !std.f32.is_finite(n[0u64]) || !std.f32.is_finite(n[1u64]) || !std.f32.is_finite(n[2u64]) {
+            fail err_invalid("snow mesh has a non-finite value")
+        }
+    }
+    for s in mesh.surface {
+        if !std.f32.is_finite(s[0u64]) || !std.f32.is_finite(s[1u64]) || !std.f32.is_finite(s[2u64]) || !std.f32.is_finite(s[3u64]) {
+            fail err_invalid("snow mesh has a non-finite value")
+        }
+    }
+    for s in mesh.stain {
+        if !std.f32.is_finite(s[0u64]) || !std.f32.is_finite(s[1u64]) || !std.f32.is_finite(s[2u64]) || !std.f32.is_finite(s[3u64]) {
+            fail err_invalid("snow mesh has a non-finite value")
+        }
+    }
+    for g in mesh.glaze {
+        if !std.f32.is_finite(g) { fail err_invalid("snow mesh has a non-finite value") }
+    }
+}
+
+priv fn snow_apply_contact_inner(mut st: SceneState, index: u32, frame: u32) needs { std.sys.Fs, SimBackend } fails { FfiError } {
+    let _ = snow_ensure_frame(mut st, index, frame)?
+    let src = st.snows[index.to_u64()].clone()
+    let solids = snow_source_solid_meta(src)
+    let frame_bytes = match src.frame_bytes.lookup(frame) {
+        .Some(b) => b,
+        .None => Vec.new<u8>(),
+    }
+    let snow_frame = if frame_bytes.is_empty() {
+        match src.frame_meshes.lookup(frame) {
+            .Some(m) => snow_frame_from_fluid(m, frame),
+            .None => SnowCacheFrame.empty(frame),
+        }
+    } else {
+        decode_bsnow002_inline(frame_bytes)?
+    }
+    let slot: u64 = 0u64
+    while slot < solids.len() {
+        let solid_meta = solids[slot]
+        if solid_meta.track != 0u32 {
+            match snow_find_mesh_index(st, solid_meta.id) {
+                .Some(mi) => {
+                    let vertex_count = st.meshes[mi].positions.len()
+                    let contacts = Vec.new<SnowCacheContactVertex>()
+                    let have = false
+                    if !snow_frame.contacts.is_empty() {
+                        for ci in 0u64..snow_frame.contacts.len() {
+                            if snow_frame.contacts[ci].collider_index.to_u64() == slot {
+                                for v in snow_frame.contacts[ci].vertices { contacts.push(v) }
+                                have = true
+                                break
+                            }
+                        }
+                    } else {
+                        for _ in 0u64..vertex_count {
+                            contacts.push(SnowCacheContactVertex { snow_pack: 0.0f32, snow_wet: 0.0f32, snow_stain: [0.0f32, 0.0f32, 0.0f32, 0.0f32] })
+                        }
+                        have = true
+                    }
+                    if have && contacts.len() == vertex_count {
+                        let pack = Vec.with_capacity<f32>(vertex_count)
+                        let wet = Vec.with_capacity<f32>(vertex_count)
+                        let stain = Vec.with_capacity<f32>(vertex_count * 4u64)
+                        let rest = Vec.with_capacity<f32>(vertex_count * 4u64)
+                        for v in contacts {
+                            pack.push(v.snow_pack)
+                            wet.push(v.snow_wet)
+                            stain.push(v.snow_stain[0u64])
+                            stain.push(v.snow_stain[1u64])
+                            stain.push(v.snow_stain[2u64])
+                            stain.push(v.snow_stain[3u64])
+                            rest.push(0.0f32)
+                            rest.push(0.0f32)
+                            rest.push(0.0f32)
+                            rest.push(0.0f32)
+                        }
+                        let m = st.meshes[mi].clone()
+                        m.set_attr_floats("snow_pack", BA_POINT_DOMAIN, 1u32, 0u32, pack)
+                        m.set_attr_floats("snow_wet", BA_POINT_DOMAIN, 1u32, 0u32, wet)
+                        m.set_attr_floats("snow_stain", BA_POINT_DOMAIN, 4u32, 3u32, stain)
+                        m.set_attr_floats("snow_rest", BA_POINT_DOMAIN, 4u32, 3u32, rest)
+                        st.meshes[mi] = move m
+                        st.edited = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        slot += 1u64
+    }
+}
+
+pub fn impl_ba_scene_snow_apply_contact(scene: u64, index: u32, frame: u32) needs { std.sys.Fs, SimBackend, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try snow_apply_contact_inner(mut st, index, frame)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn snow_flatten_surface(surface: Vec<[f32; 4]>, count: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(count * 4u64)
+    for i in 0u64..count {
+        let v = if i < surface.len() { surface[i] } else { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+        out.push(v[0u64])
+        out.push(v[1u64])
+        out.push(v[2u64])
+        out.push(v[3u64])
+    }
+    out
+}
+
+priv fn snow_materialize_inner(mut st: SceneState, snow_index: u32, frame: u32, name: str) -> u32 needs { std.sys.Fs, SimBackend } fails { FfiError } {
+    for i in 0u64..st.objects.len() {
+        if st.objects[i].name == name { fail err_invalid("object '$name' already exists") }
+    }
+    for i in 0u64..st.meshes.len() {
+        if st.meshes[i].name == name { fail err_invalid("object '$name' already exists") }
+    }
+    if snow_index.to_u64() >= st.snows.len() { fail err_invalid("snow index out of range") }
+    let snow_frame = snow_ensure_frame(mut st, snow_index, frame)?
+    let mesh_data = snow_frame.mesh
+    snow_validate_export_mesh(mesh_data)?
+    let vertex_count = mesh_data.positions.len()
+    let material_id = snow_material_install(mut st, "BA Snow", 0u32)?
+    let mesh_id_new = st.alloc_id()?
+    let mut_mesh = MeshData.new(mesh_id_new, name)
+    mut_mesh.positions = mesh_data.positions.clone()
+    mut_mesh.normals = mesh_data.normals.clone()
+    mut_mesh.velocities = mesh_data.velocities.clone()
+    mut_mesh.indices = mesh_data.indices.clone()
+    let faces = mesh_data.indices.len() / 3u64
+    mut_mesh.material_indices = Vec.filled<u32>(faces, 0u32)
+    mut_mesh.sharp_faces = Vec.filled<bool>(faces, false)
+    mut_mesh.users = 1u32
+    if vertex_count > 0u64 {
+        let state_flat = snow_flatten_surface(mesh_data.surface, vertex_count)
+        mut_mesh.set_attr_floats("snow_state", BA_POINT_DOMAIN, 4u32, 3u32, state_flat)
+        let stain_flat = snow_flatten_surface(mesh_data.stain, vertex_count)
+        mut_mesh.set_attr_floats("snow_stain", BA_POINT_DOMAIN, 4u32, 3u32, stain_flat)
+        let glaze4 = Vec.with_capacity<[f32; 4]>(vertex_count)
+        for i in 0u64..vertex_count {
+            let g = if i < mesh_data.glaze.len() { mesh_data.glaze[i] } else { 0.0f32 }
+            glaze4.push([g, g, g, g])
+        }
+        let glaze_flat = snow_flatten_surface(glaze4, vertex_count)
+        mut_mesh.set_attr_floats("snow_glaze", BA_POINT_DOMAIN, 4u32, 3u32, glaze_flat)
+        let normals_flat = Vec.with_capacity<f32>(vertex_count * 3u64)
+        for n in mesh_data.normals {
+            normals_flat.push(n[0u64])
+            normals_flat.push(n[1u64])
+            normals_flat.push(n[2u64])
+        }
+        mut_mesh.set_attr_floats("custom_normal", BA_POINT_DOMAIN, 3u32, 0u32, normals_flat)
+    }
+    let mesh_id = mut_mesh.id
+    st.meshes.push(move mut_mesh)
+    let obj_id = st.alloc_obj_id()?
+    let obj = SceneObject.new(obj_id, name, BA_OBJ_MESH, .Some(mesh_id))
+    obj.materials.push(material_id)
+    st.objects.push(move obj)
+    st.edited = true
+    obj_id
+}
+
+pub fn impl_ba_scene_snow_materialize(scene: u64, snow_index: u32, frame: u32, name: u64, out_id: u64) needs { std.Unsafe, std.sys.Fs, SimBackend, FfiOs } fails { FfiError } {
+    let raw_name = read_text(name)?
+    let name_text = raw_name.trim()
+    if name_text.is_empty() { fail err_invalid("empty object name") }
+    check_ptr(out_id, 4u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try snow_materialize_inner(mut st, snow_index, frame, name_text.clone())
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, id)?
+}
+
+// ---- Snow map baking (ba-snow-gpu bake_maps.rs) ----
+
+struct snow_BakeOptions {
+    output_dir: str
+    maps: Vec<str>
+    format: u32
+    width: u32
+    height: u32
+    initial_frame: u32
+    normal_space: u32
+    bake_region: Option<([f32; 3], [f32; 3])>
+    target: Option<str>
+    uv_map: Option<str>
+    margin_px: u32
+}
+
+pub struct SnowUvTargetTri {
+    pub pos: [[f32; 3]; 3]
+    pub normal: [[f32; 3]; 3]
+    pub uv: [[f32; 2]; 3]
+}
+
+@derive(Copy)
+struct snow_Sample {
+    hit: bool
+    height: f32
+    normal: [f32; 3]
+    surface: [f32; 4]
+    stain: [f32; 4]
+    glaze: f32
+}
+
+pub struct SnowBakedMaps {
+    pub width: u32
+    pub height: u32
+    pub covered: Vec<bool>
+    pub covered_count: u64
+    pub height_m: Vec<f32>
+    pub height_min: f32
+    pub height_max: f32
+    pub normal: Vec<[f32; 3]>
+    pub delta: Vec<[f32; 4]>
+    pub delta_max_abs: f32
+    pub stain: Vec<[f32; 4]>
+    pub soak: Vec<[f32; 4]>
+    pub melt_max: f32
+}
+
+@derive(Copy)
+struct snow_TriData {
+    idx: [u64; 3]
+    denom: f32
+    tmin: [f32; 2]
+    tmax: [f32; 2]
+}
+
+struct snow_Accel {
+    tris: Vec<snow_TriData>
+    min: [f32; 2]
+    max: [f32; 2]
+    side: u64
+    cells: Vec<Vec<u32>>
+}
+
+priv fn snow_json_u32_option(node: std.json.DocNode, key: str) -> Option<u32> fails { FfiError } {
+    match node.get(key) {
+        .Some(value) => {
+            if value.is_null() { return .None }
+            match value.as_u64() {
+                .Some(v) => {
+                    if v > 4294967295u64 { fail err_invalid("snow bake option '$key' is out of range") }
+                    .Some(v.to_u32())
+                },
+                .None => fail err_invalid("snow bake option '$key' must be a non-negative integer"),
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn snow_json_vec3_option(node: std.json.DocNode, key: str) -> Option<[f32; 3]> fails { FfiError } {
+    match node.get(key) {
+        .Some(value) => {
+            if value.is_null() { return .None }
+            if !value.is_array() { fail err_invalid("snow bake option '$key' must be an array of 3 numbers") }
+            if value.len() != 3u64 {
+                fail err_invalid("snow bake option '$key' must have 3 numbers, got ${value.len()}")
+            }
+            let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            for i in 0u64..3u64 {
+                let item = value.at(i)
+                match item {
+                    .Some(it) => {
+                        match it.as_f64() {
+                            .Some(n) => {
+                                let v = n.to_f32()
+                                if !std.f32.is_finite(v) { fail err_invalid("snow bake option '$key' must be finite") }
+                                out[i] = v
+                            },
+                            .None => fail err_invalid("snow bake option '$key' must contain numbers"),
+                        }
+                    },
+                    .None => fail err_invalid("snow bake option '$key' must contain numbers"),
+                }
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+}
+
+priv fn snow_parse_bake_options(opts_json: str) -> snow_BakeOptions fails { FfiError } {
+    let text = opts_json.trim()
+    if text.is_empty() {
+        fail err_invalid("snow bake options require a non-empty 'output_dir'")
+    }
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
+    let doc = match parsed {
+        .Ok(d) => d,
+        .Err(_) => fail err_invalid("invalid snow bake options JSON"),
+    }
+    let root = doc.root()
+    if root.is_null() { fail err_invalid("snow bake options require a non-empty 'output_dir'") }
+    if !root.is_object() { fail err_invalid("snow bake options must be a JSON object") }
+    let output_dir = match root.get("output_dir") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                let trimmed = s.trim()
+                if trimmed.is_empty() { fail err_invalid("snow bake options require a non-empty 'output_dir'") }
+                trimmed.clone()
+            },
+            .None => fail err_invalid("snow bake options require a non-empty 'output_dir'"),
+        },
+        .None => fail err_invalid("snow bake options require a non-empty 'output_dir'"),
+    }
+    let maps = Vec.new<str>()
+    let use_all = match root.get("maps") {
+        .Some(v) => v.is_null(),
+        .None => true,
+    }
+    if use_all {
+        maps.push("height")
+        maps.push("normal")
+        maps.push("delta")
+        maps.push("stain")
+        maps.push("soak")
+    } else {
+        let v = root.get("maps") ?? root
+        if !v.is_array() { fail err_invalid("snow bake option 'maps' must be an array of map names") }
+        if v.len() == 0u64 { fail err_invalid("snow bake option 'maps' must not be empty") }
+        for i in 0u64..v.len() {
+            let item = v.at(i)
+            let .Some(it) = item else { fail err_invalid("snow bake 'maps' entries must be strings") }
+            let .Some(raw) = it.as_str() else { fail err_invalid("snow bake 'maps' entries must be strings") }
+            let name = ascii_lower(raw.trim())
+            if !(name == "height" || name == "normal" || name == "delta" || name == "stain" || name == "soak") {
+                fail err_invalid("unknown snow bake map '$raw'; expected height, normal, delta, stain or soak")
+            }
+            let dup = false
+            for existing in maps {
+                if existing == name { dup = true }
+            }
+            if dup { fail err_invalid("duplicate snow bake map '$name'") }
+            maps.push(name)
+        }
+    }
+    let format: u32 = 0u32
+    match root.get("format") {
+        .Some(v) => {
+            if !v.is_null() {
+                let .Some(raw) = v.as_str() else { fail err_invalid("snow bake option 'format' must be a string") }
+                match ascii_lower(raw.trim()) {
+                    "exr32" => format = 0u32,
+                    "png16" => format = 1u32,
+                    "png8" => format = 2u32,
+                    _ => fail err_invalid("unknown snow bake format '$raw'; expected exr32, png16 or png8"),
+                }
+            }
+        },
+        .None => {},
+    }
+    let resolution: u32 = match snow_json_u32_option(root, "resolution")? {
+        .Some(v) => v,
+        .None => 512u32,
+    }
+    let width: u32 = match snow_json_u32_option(root, "width")? {
+        .Some(v) => v,
+        .None => resolution,
+    }
+    let height: u32 = match snow_json_u32_option(root, "height")? {
+        .Some(v) => v,
+        .None => resolution,
+    }
+    if width == 0u32 || height == 0u32 {
+        fail err_invalid("snow bake dimensions must be non-zero, got ${width}x${height}")
+    }
+    let initial_frame: u32 = match snow_json_u32_option(root, "initial_frame")? {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+    let normal_space: u32 = match root.get("normal_space") {
+        .Some(v) => {
+            if v.is_null() { 0u32 } else {
+                let .Some(raw) = v.as_str() else { fail err_invalid("snow bake option 'normal_space' must be a string") }
+                match ascii_lower(raw.trim()) {
+                    "tangent" => 0u32,
+                    "world" => 1u32,
+                    _ => fail err_invalid("unknown snow bake normal_space '$raw'; expected tangent or world"),
+                }
+            }
+        },
+        .None => 0u32,
+    }
+    let margin_px: u32 = match snow_json_u32_option(root, "margin_px")? {
+        .Some(v) => v,
+        .None => 4u32,
+    }
+    let rmin = snow_json_vec3_option(root, "region_min")?
+    let rmax = snow_json_vec3_option(root, "region_max")?
+    let bake_region: Option<([f32; 3], [f32; 3])> = match (rmin, rmax) {
+        (.None, .None) => .None,
+        (.Some(a), .Some(b)) => .Some((a, b)),
+        _ => fail err_invalid("snow bake region_min and region_max must be provided together"),
+    }
+    let target: Option<str> = match root.get("target") {
+        .Some(v) => {
+            if v.is_null() { .None } else {
+                let .Some(raw) = v.as_str() else { fail err_invalid("snow bake option 'target' must be a string") }
+                let trimmed = raw.trim()
+                if trimmed.is_empty() { fail err_invalid("snow bake option 'target' must not be empty") }
+                .Some(trimmed.clone())
+            }
+        },
+        .None => .None,
+    }
+    let uv_map: Option<str> = match root.get("uv_map") {
+        .Some(v) => {
+            if v.is_null() { .None } else {
+                let .Some(raw) = v.as_str() else { fail err_invalid("snow bake option 'uv_map' must be a string") }
+                let trimmed = raw.trim()
+                if trimmed.is_empty() { fail err_invalid("snow bake option 'uv_map' must not be empty") }
+                .Some(trimmed.clone())
+            }
+        },
+        .None => .None,
+    }
+    snow_BakeOptions {
+        output_dir: output_dir, maps: maps, format: format, width: width, height: height,
+        initial_frame: initial_frame, normal_space: normal_space, bake_region: bake_region,
+        target: target, uv_map: uv_map, margin_px: margin_px,
+    }
+}
+
+priv fn snow_v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]] }
+priv fn snow_v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]] }
+priv fn snow_v3_scale(a: [f32; 3], s: f32) -> [f32; 3] { [a[0u64] * s, a[1u64] * s, a[2u64] * s] }
+priv fn snow_v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64] }
+priv fn snow_v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+priv fn snow_v3_norm(a: [f32; 3]) -> Option<[f32; 3]> {
+    let len_sq = snow_v3_dot(a, a)
+    if !std.f32.is_finite(len_sq) || len_sq <= 1e-20f32 { return .None }
+    let inv = 1.0f32 / std.f32.sqrt(len_sq)
+    let n = snow_v3_scale(a, inv)
+    if std.f32.is_finite(n[0u64]) && std.f32.is_finite(n[1u64]) && std.f32.is_finite(n[2u64]) { .Some(n) } else { .None }
+}
+
+priv fn snow_geometric_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    match snow_v3_norm(snow_v3_cross(snow_v3_sub(b, a), snow_v3_sub(c, a))) {
+        .Some(n) => n,
+        .None => [0.0f32, 0.0f32, 1.0f32],
+    }
+}
+
+priv fn snow_encode_normal(n: [f32; 3]) -> [f32; 3] {
+    let nn = match snow_v3_norm(n) {
+        .Some(v) => v,
+        .None => [0.0f32, 0.0f32, 1.0f32],
+    }
+    [
+        std.f32.clamp(nn[0u64] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32),
+        std.f32.clamp(nn[1u64] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32),
+        std.f32.clamp(nn[2u64] * 0.5f32 + 0.5f32, 0.0f32, 1.0f32),
+    ]
+}
+
+priv fn snow_sample_none() -> snow_Sample {
+    snow_Sample {
+        hit: false, height: 0.0f32, normal: [0.0f32, 0.0f32, 0.0f32],
+        surface: [0.0f32, 0.0f32, 0.0f32, 0.0f32], stain: [0.0f32, 0.0f32, 0.0f32, 0.0f32], glaze: 0.0f32,
+    }
+}
+
+priv fn snow_bake_validate_mesh(mesh: SnowCacheMesh, label: str) fails { FfiError } {
+    let vertices = mesh.positions.len()
+    if mesh.normals.len() != vertices {
+        fail err_engine("$label snow mesh has ${mesh.normals.len()} normals for $vertices vertices")
+    }
+    if mesh.surface.len() != vertices {
+        fail err_engine("$label snow mesh has ${mesh.surface.len()} surface values for $vertices vertices")
+    }
+    if !mesh.stain.is_empty() && mesh.stain.len() != vertices {
+        fail err_engine("$label snow mesh has ${mesh.stain.len()} stain values for $vertices vertices")
+    }
+    if !mesh.glaze.is_empty() && mesh.glaze.len() != vertices {
+        fail err_engine("$label snow mesh has ${mesh.glaze.len()} glaze values for $vertices vertices")
+    }
+    if mesh.indices.len() % 3u64 != 0u64 {
+        fail err_engine("$label snow mesh index count ${mesh.indices.len()} is not a multiple of 3")
+    }
+    for idx in mesh.indices {
+        if idx.to_u64() >= vertices {
+            fail err_engine("$label snow mesh index $idx is outside $vertices vertices")
+        }
+    }
+    for p in mesh.positions {
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail err_engine("$label snow mesh has a non-finite position")
+        }
+    }
+    for n in mesh.normals {
+        if !std.f32.is_finite(n[0u64]) || !std.f32.is_finite(n[1u64]) || !std.f32.is_finite(n[2u64]) {
+            fail err_engine("$label snow mesh has a non-finite normal")
+        }
+    }
+    for s in mesh.surface {
+        if !std.f32.is_finite(s[0u64]) || !std.f32.is_finite(s[1u64]) || !std.f32.is_finite(s[2u64]) || !std.f32.is_finite(s[3u64]) {
+            fail err_engine("$label snow mesh has a non-finite surface value")
+        }
+    }
+    for s in mesh.stain {
+        if !std.f32.is_finite(s[0u64]) || !std.f32.is_finite(s[1u64]) || !std.f32.is_finite(s[2u64]) || !std.f32.is_finite(s[3u64]) {
+            fail err_engine("$label snow mesh has a non-finite stain value")
+        }
+    }
+    for g in mesh.glaze {
+        if !std.f32.is_finite(g) { fail err_engine("$label snow mesh has a non-finite glaze value") }
+    }
+}
+
+priv fn snow_interpolate(mesh: SnowCacheMesh, idx: [u64; 3], bary: [f32; 3], height: f32) -> snow_Sample {
+    let p0 = mesh.positions[idx[0u64]]
+    let p1 = mesh.positions[idx[1u64]]
+    let p2 = mesh.positions[idx[2u64]]
+    let nsum: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let surface: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let stain: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let glaze = 0.0f32
+    let has_stain = mesh.stain.len() == mesh.positions.len()
+    let has_glaze = mesh.glaze.len() == mesh.positions.len()
+    for k in 0u64..3u64 {
+        let weight = bary[k]
+        let vi = idx[k]
+        let n = mesh.normals[vi]
+        nsum[0u64] += n[0u64] * weight
+        nsum[1u64] += n[1u64] * weight
+        nsum[2u64] += n[2u64] * weight
+        let s = mesh.surface[vi]
+        for ch in 0u64..4u64 { surface[ch] += s[ch] * weight }
+        if has_stain {
+            let st = mesh.stain[vi]
+            for ch in 0u64..4u64 { stain[ch] += st[ch] * weight }
+        }
+        if has_glaze { glaze += mesh.glaze[vi] * weight }
+    }
+    let normal = match snow_v3_norm(nsum) {
+        .Some(v) => v,
+        .None => snow_geometric_normal(p0, p1, p2),
+    }
+    snow_Sample { hit: true, height: height, normal: normal, surface: surface, stain: stain, glaze: glaze }
+}
+
+priv fn snow_raster_world(mesh: SnowCacheMesh, width: u64, height: u64, min: [f32; 3], max: [f32; 3], mut out: Vec<snow_Sample>) {
+    let dx = max[0u64] - min[0u64]
+    let dy = max[1u64] - min[1u64]
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let tri_count = mesh.indices.len() / 3u64
+    for t in 0u64..tri_count {
+        let idx: [u64; 3] = [mesh.indices[t * 3u64].to_u64(), mesh.indices[t * 3u64 + 1u64].to_u64(), mesh.indices[t * 3u64 + 2u64].to_u64()]
+        let p0 = mesh.positions[idx[0u64]]
+        let p1 = mesh.positions[idx[1u64]]
+        let p2 = mesh.positions[idx[2u64]]
+        let x0 = p0[0u64]
+        let y0 = p0[1u64]
+        let x1 = p1[0u64]
+        let y1 = p1[1u64]
+        let x2 = p2[0u64]
+        let y2 = p2[1u64]
+        let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if !std.f32.is_finite(denom) || std.f32.abs(denom) <= 1e-20f32 { continue }
+        let px0 = (x0 - min[0u64]) / dx * wf - 0.5f32
+        let px1 = (x1 - min[0u64]) / dx * wf - 0.5f32
+        let px2 = (x2 - min[0u64]) / dx * wf - 0.5f32
+        let py0 = (max[1u64] - y0) / dy * hf - 0.5f32
+        let py1 = (max[1u64] - y1) / dy * hf - 0.5f32
+        let py2 = (max[1u64] - y2) / dy * hf - 0.5f32
+        let px_min = std.f32.min(px0, std.f32.min(px1, px2))
+        let px_max = std.f32.max(px0, std.f32.max(px1, px2))
+        let py_min = std.f32.min(py0, std.f32.min(py1, py2))
+        let py_max = std.f32.max(py0, std.f32.max(py1, py2))
+        if px_max < 0.0f32 || py_max < 0.0f32 || px_min > (width - 1u64).to_f32() || py_min > (height - 1u64).to_f32() {
+            continue
+        }
+        let col_lo = std.f32.max(std.f32.ceil(px_min), 0.0f32).to_u64()
+        let col_hi = std.f32.min(std.f32.floor(px_max), (width - 1u64).to_f32()).to_u64()
+        let row_lo = std.f32.max(std.f32.ceil(py_min), 0.0f32).to_u64()
+        let row_hi = std.f32.min(std.f32.floor(py_max), (height - 1u64).to_f32()).to_u64()
+        if col_lo > col_hi || row_lo > row_hi { continue }
+        for row in row_lo..(row_hi + 1u64) {
+            let y = max[1u64] - (row.to_f32() + 0.5f32) / hf * dy
+            for col in col_lo..(col_hi + 1u64) {
+                let x = min[0u64] + (col.to_f32() + 0.5f32) / wf * dx
+                let l0 = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) / denom
+                let l1 = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) / denom
+                let l2 = 1.0f32 - l0 - l1
+                if l0 < -1e-5f32 || l1 < -1e-5f32 || l2 < -1e-5f32 { continue }
+                let sum = std.f32.max(std.f32.max(l0, 0.0f32) + std.f32.max(l1, 0.0f32) + std.f32.max(l2, 0.0f32), 1e-20f32)
+                let bary: [f32; 3] = [std.f32.max(l0, 0.0f32) / sum, std.f32.max(l1, 0.0f32) / sum, std.f32.max(l2, 0.0f32) / sum]
+                let z = bary[0u64] * p0[2u64] + bary[1u64] * p1[2u64] + bary[2u64] * p2[2u64]
+                let index = row * width + col
+                if !out[index].hit || z > out[index].height {
+                    out[index] = snow_interpolate(mesh, idx, bary, z)
+                }
+            }
+        }
+    }
+}
+
+priv fn snow_accel_build(mesh: SnowCacheMesh) -> snow_Accel {
+    let min = [std.f32.INFINITY, std.f32.INFINITY]
+    let max = [-std.f32.INFINITY, -std.f32.INFINITY]
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        if p[0u64] < min[0u64] { min[0u64] = p[0u64] }
+        if p[1u64] < min[1u64] { min[1u64] = p[1u64] }
+        if p[0u64] > max[0u64] { max[0u64] = p[0u64] }
+        if p[1u64] > max[1u64] { max[1u64] = p[1u64] }
+    }
+    let tris = Vec.new<snow_TriData>()
+    let tri_count = mesh.indices.len() / 3u64
+    for t in 0u64..tri_count {
+        let idx: [u64; 3] = [mesh.indices[t * 3u64].to_u64(), mesh.indices[t * 3u64 + 1u64].to_u64(), mesh.indices[t * 3u64 + 2u64].to_u64()]
+        let p0 = mesh.positions[idx[0u64]]
+        let p1 = mesh.positions[idx[1u64]]
+        let p2 = mesh.positions[idx[2u64]]
+        let denom = (p1[1u64] - p2[1u64]) * (p0[0u64] - p2[0u64]) + (p2[0u64] - p1[0u64]) * (p0[1u64] - p2[1u64])
+        if !std.f32.is_finite(denom) || std.f32.abs(denom) <= 1e-20f32 { continue }
+        tris.push(snow_TriData {
+            idx: idx, denom: denom,
+            tmin: [std.f32.min(p0[0u64], std.f32.min(p1[0u64], p2[0u64])), std.f32.min(p0[1u64], std.f32.min(p1[1u64], p2[1u64]))],
+            tmax: [std.f32.max(p0[0u64], std.f32.max(p1[0u64], p2[0u64])), std.f32.max(p0[1u64], std.f32.max(p1[1u64], p2[1u64]))],
+        })
+    }
+    let cells = Vec.new<Vec<u32>>()
+    if tris.is_empty() || max[0u64] <= min[0u64] || max[1u64] <= min[1u64] {
+        return snow_Accel { tris: tris, min: min, max: max, side: 0u64, cells: cells }
+    }
+    let side: u64 = 1u64
+    while side * side < tris.len() { side += 1u64 }
+    for _ in 0u64..(side * side) { cells.push(Vec.new<u32>()) }
+    let wspan = max[0u64] - min[0u64]
+    let hspan = max[1u64] - min[1u64]
+    for i in 0u64..tris.len() {
+        let tri = tris[i]
+        let cx0 = std.f32.clamp(std.f32.floor((tri.tmin[0u64] - min[0u64]) / wspan * side.to_f32()), 0.0f32, (side - 1u64).to_f32()).to_u64()
+        let cx1 = std.f32.clamp(std.f32.floor((tri.tmax[0u64] - min[0u64]) / wspan * side.to_f32()), 0.0f32, (side - 1u64).to_f32()).to_u64()
+        let cy0 = std.f32.clamp(std.f32.floor((tri.tmin[1u64] - min[1u64]) / hspan * side.to_f32()), 0.0f32, (side - 1u64).to_f32()).to_u64()
+        let cy1 = std.f32.clamp(std.f32.floor((tri.tmax[1u64] - min[1u64]) / hspan * side.to_f32()), 0.0f32, (side - 1u64).to_f32()).to_u64()
+        for cy in cy0..(cy1 + 1u64) {
+            for cx in cx0..(cx1 + 1u64) {
+                cells[cy * side + cx].push(i.to_u32())
+            }
+        }
+    }
+    snow_Accel { tris: tris, min: min, max: max, side: side, cells: cells }
+}
+
+priv fn snow_accel_query(mesh: SnowCacheMesh, accel: snow_Accel, x: f32, y: f32) -> Option<snow_Sample> {
+    if accel.tris.is_empty() || x < accel.min[0u64] || x > accel.max[0u64] || y < accel.min[1u64] || y > accel.max[1u64] {
+        return .None
+    }
+    let wspan = accel.max[0u64] - accel.min[0u64]
+    let hspan = accel.max[1u64] - accel.min[1u64]
+    let cx = std.f32.clamp(std.f32.floor((x - accel.min[0u64]) / wspan * accel.side.to_f32()), 0.0f32, (accel.side - 1u64).to_f32()).to_u64()
+    let cy = std.f32.clamp(std.f32.floor((y - accel.min[1u64]) / hspan * accel.side.to_f32()), 0.0f32, (accel.side - 1u64).to_f32()).to_u64()
+    let best_z = -std.f32.INFINITY
+    let best_sample = snow_sample_none()
+    let any = false
+    let cell = accel.cells[cy * accel.side + cx]
+    for ci in 0u64..cell.len() {
+        let tri = accel.tris[cell[ci].to_u64()]
+        if x < tri.tmin[0u64] || x > tri.tmax[0u64] || y < tri.tmin[1u64] || y > tri.tmax[1u64] { continue }
+        let p0 = mesh.positions[tri.idx[0u64]]
+        let p1 = mesh.positions[tri.idx[1u64]]
+        let p2 = mesh.positions[tri.idx[2u64]]
+        let x0 = p0[0u64]
+        let y0 = p0[1u64]
+        let x1 = p1[0u64]
+        let y1 = p1[1u64]
+        let x2 = p2[0u64]
+        let y2 = p2[1u64]
+        let l0 = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) / tri.denom
+        let l1 = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) / tri.denom
+        let l2 = 1.0f32 - l0 - l1
+        if l0 < -1e-5f32 || l1 < -1e-5f32 || l2 < -1e-5f32 { continue }
+        let sum = std.f32.max(std.f32.max(l0, 0.0f32) + std.f32.max(l1, 0.0f32) + std.f32.max(l2, 0.0f32), 1e-20f32)
+        let bary: [f32; 3] = [std.f32.max(l0, 0.0f32) / sum, std.f32.max(l1, 0.0f32) / sum, std.f32.max(l2, 0.0f32) / sum]
+        let z = bary[0u64] * p0[2u64] + bary[1u64] * p1[2u64] + bary[2u64] * p2[2u64]
+        if !any || z > best_z {
+            any = true
+            best_z = z
+            best_sample = snow_interpolate(mesh, tri.idx, bary, z)
+        }
+    }
+    if any { .Some(best_sample) } else { .None }
+}
+
+priv fn snow_uv_frame(tri: SnowUvTargetTri) -> ([f32; 3], [f32; 3]) {
+    let p0 = tri.pos[0u64]
+    let p1 = tri.pos[1u64]
+    let p2 = tri.pos[2u64]
+    let e1 = snow_v3_sub(p1, p0)
+    let e2 = snow_v3_sub(p2, p0)
+    let du1 = tri.uv[1u64][0u64] - tri.uv[0u64][0u64]
+    let dv1 = tri.uv[1u64][1u64] - tri.uv[0u64][1u64]
+    let du2 = tri.uv[2u64][0u64] - tri.uv[0u64][0u64]
+    let dv2 = tri.uv[2u64][1u64] - tri.uv[0u64][1u64]
+    let det = du1 * dv2 - du2 * dv1
+    if std.f32.abs(det) <= 1e-12f32 || !std.f32.is_finite(det) {
+        let a = match snow_v3_norm(e1) { .Some(v) => v, .None => [1.0f32, 0.0f32, 0.0f32] }
+        let b = match snow_v3_norm(e2) { .Some(v) => v, .None => [0.0f32, 1.0f32, 0.0f32] }
+        return (a, b)
+    }
+    let inv = 1.0f32 / det
+    let dpdu = snow_v3_scale(snow_v3_sub(snow_v3_scale(e1, dv2), snow_v3_scale(e2, dv1)), inv)
+    let dpdv = snow_v3_scale(snow_v3_sub(snow_v3_scale(e2, du1), snow_v3_scale(e1, du2)), inv)
+    (dpdu, dpdv)
+}
+
+priv fn snow_tangent_basis(normal: [f32; 3], dpdu: [f32; 3], dpdv: [f32; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let n = match snow_v3_norm(normal) { .Some(v) => v, .None => [0.0f32, 0.0f32, 1.0f32] }
+    let t_raw = snow_v3_sub(dpdu, snow_v3_scale(n, snow_v3_dot(dpdu, n)))
+    let t = match snow_v3_norm(t_raw) {
+        .Some(v) => v,
+        .None => {
+            let axis = if std.f32.abs(n[0u64]) < 0.9f32 { [1.0f32, 0.0f32, 0.0f32] } else { [0.0f32, 1.0f32, 0.0f32] }
+            match snow_v3_norm(snow_v3_cross(n, axis)) { .Some(v) => v, .None => [1.0f32, 0.0f32, 0.0f32] }
+        },
+    }
+    let b_raw = snow_v3_sub(snow_v3_sub(dpdv, snow_v3_scale(n, snow_v3_dot(dpdv, n))), snow_v3_scale(t, snow_v3_dot(dpdv, t)))
+    let b = match snow_v3_norm(b_raw) {
+        .Some(v) => v,
+        .None => match snow_v3_norm(snow_v3_cross(n, t)) { .Some(v) => v, .None => [0.0f32, 1.0f32, 0.0f32] }
+    }
+    (t, b, n)
+}
+
+priv fn snow_world_to_tangent(n: [f32; 3], t: [f32; 3], b: [f32; 3], n_axis: [f32; 3]) -> [f32; 3] {
+    let tangent: [f32; 3] = [snow_v3_dot(n, t), snow_v3_dot(n, b), snow_v3_dot(n, n_axis)]
+    match snow_v3_norm(tangent) { .Some(v) => v, .None => [0.0f32, 0.0f32, 1.0f32] }
+}
+
+priv fn snow_write_coverage(mut out: SnowBakedMaps, idx: u64, cur: Option<snow_Sample>, init: Option<snow_Sample>, has_initial: bool, base_z: f32, normal: [f32; 3]) {
+    match cur {
+        .None => {
+            let .Some(i) = init else { return }
+            let height = base_z
+            let delta = base_z - i.height
+            let melt = std.f32.max(i.height - base_z, 0.0f32)
+            out.covered[idx] = true
+            out.height_m[idx] = height
+            out.normal[idx] = snow_encode_normal([0.0f32, 0.0f32, 1.0f32])
+            out.stain[idx] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            out.delta[idx] = [delta, std.f32.max(-delta, 0.0f32), std.f32.max(delta, 0.0f32), 1.0f32]
+            out.soak[idx] = [0.0f32, 0.0f32, melt, 0.0f32]
+        },
+        .Some(c) => {
+            let wet = c.surface[2u64]
+            let melt_prog = std.f32.max(c.surface[1u64], 0.0f32)
+            let stain_amt = c.stain[3u64]
+            let delta = 0.0f32
+            let melt = 0.0f32
+            match init {
+                .Some(i) => {
+                    delta = c.height - i.height
+                    let gate = std.f32.max(melt_prog, if stain_amt > 0.0f32 || wet > 0.05f32 { 1.0f32 } else { 0.0f32 })
+                    melt = std.f32.max(i.height - c.height, 0.0f32) * gate
+                },
+                .None => {
+                    if has_initial {
+                        delta = c.height - base_z
+                        melt = 0.0f32
+                    } else {
+                        delta = 0.0f32
+                        melt = melt_prog
+                    }
+                },
+            }
+            out.covered[idx] = true
+            out.height_m[idx] = c.height
+            out.normal[idx] = snow_encode_normal(normal)
+            out.stain[idx] = c.stain
+            if has_initial {
+                out.delta[idx] = [delta, std.f32.max(-delta, 0.0f32), std.f32.max(delta, 0.0f32), 1.0f32]
+            } else {
+                out.delta[idx] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            }
+            out.soak[idx] = [stain_amt, wet, melt, c.glaze]
+        },
+    }
+}
+
+priv fn snow_finalize_metrics(mut out: SnowBakedMaps) {
+    let count: u64 = 0u64
+    let height_min = std.f32.INFINITY
+    let height_max = -std.f32.INFINITY
+    let delta_max_abs = 0.0f32
+    let melt_max = 0.0f32
+    for idx in 0u64..out.covered.len() {
+        if !out.covered[idx] { continue }
+        count += 1u64
+        let height = out.height_m[idx]
+        height_min = std.f32.min(height_min, height)
+        height_max = std.f32.max(height_max, height)
+        delta_max_abs = std.f32.max(delta_max_abs, std.f32.abs(out.delta[idx][0u64]))
+        melt_max = std.f32.max(melt_max, std.f32.max(out.soak[idx][2u64], 0.0f32))
+    }
+    out.covered_count = count
+    out.height_min = if count == 0u64 { 0.0f32 } else { height_min }
+    out.height_max = if count == 0u64 { 0.0f32 } else { height_max }
+    out.delta_max_abs = delta_max_abs
+    out.melt_max = melt_max
+}
+
+priv fn snow_dilate_margin(mut out: SnowBakedMaps, margin_px: u32) {
+    let width = out.width.to_u64()
+    let height = out.height.to_u64()
+    let filled = out.covered.clone()
+    let frontier = Vec.new<u64>()
+    for idx in 0u64..out.covered.len() {
+        if out.covered[idx] { frontier.push(idx) }
+    }
+    for _ in 0u64..margin_px.to_u64() {
+        if frontier.is_empty() { break }
+        let next = Vec.new<u64>()
+        for fi in 0u64..frontier.len() {
+            let src = frontier[fi]
+            let row = src / width
+            let col = src % width
+            let height_val = out.height_m[src]
+            let normal_val = out.normal[src]
+            let delta_val = [out.delta[src][0u64], out.delta[src][1u64], out.delta[src][2u64]]
+            let stain_val = out.stain[src]
+            let soak_val = out.soak[src]
+            for dr in -1i32..=1i32 {
+                for dc in -1i32..=1i32 {
+                    if dr == 0i32 && dc == 0i32 { continue }
+                    let nr = row.to_i64() + dr.to_i64()
+                    let nc = col.to_i64() + dc.to_i64()
+                    if nr < 0i64 || nc < 0i64 || nr >= height.to_i64() || nc >= width.to_i64() { continue }
+                    let dst = nr.to_u64() * width + nc.to_u64()
+                    if filled[dst] { continue }
+                    filled[dst] = true
+                    out.height_m[dst] = height_val
+                    out.normal[dst] = normal_val
+                    out.delta[dst][0u64] = delta_val[0u64]
+                    out.delta[dst][1u64] = delta_val[1u64]
+                    out.delta[dst][2u64] = delta_val[2u64]
+                    out.stain[dst] = stain_val
+                    out.soak[dst] = soak_val
+                    next.push(dst)
+                }
+            }
+        }
+        frontier = next
+    }
+}
+
+priv fn snow_mesh_min_z(current: SnowCacheMesh, initial: Option<SnowCacheMesh>) -> f32 {
+    let mn = std.f32.INFINITY
+    for p in current.positions {
+        mn = std.f32.min(mn, p[2u64])
+    }
+    if initial is .Some(m) {
+        for p in m.positions {
+            mn = std.f32.min(mn, p[2u64])
+        }
+    }
+    if std.f32.is_finite(mn) { mn } else { 0.0f32 }
+}
+
+priv fn snow_mesh_bounds(current: SnowCacheMesh, initial: Option<SnowCacheMesh>) -> ([f32; 3], [f32; 3]) fails { FfiError } {
+    let min = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let max = [-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY]
+    let any = false
+    for p in current.positions {
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail err_engine("snow mesh has a non-finite position; pass region_min and region_max")
+        }
+        any = true
+        for axis in 0u64..3u64 {
+            min[axis] = std.f32.min(min[axis], p[axis])
+            max[axis] = std.f32.max(max[axis], p[axis])
+        }
+    }
+    if initial is .Some(m) {
+        for p in m.positions {
+            if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+                fail err_engine("snow mesh has a non-finite position; pass region_min and region_max")
+            }
+            any = true
+            for axis in 0u64..3u64 {
+                min[axis] = std.f32.min(min[axis], p[axis])
+                max[axis] = std.f32.max(max[axis], p[axis])
+            }
+        }
+    }
+    if !any {
+        fail err_engine("cannot derive snow bake region from an empty mesh; pass region_min and region_max")
+    }
+    if max[0u64] <= min[0u64] || max[1u64] <= min[1u64] {
+        fail err_engine("snow bake region derived from the mesh has zero XY area; pass region_min and region_max")
+    }
+    (min, max)
+}
+
+priv fn snow_bake_finish(mut out: SnowBakedMaps, margin_px: u32) {
+    snow_finalize_metrics(mut out)
+    if margin_px > 0u32 && out.covered_count > 0u64 {
+        snow_dilate_margin(mut out, margin_px)
+    }
+}
+
+priv fn snow_bake_world(current: SnowCacheMesh, initial: Option<SnowCacheMesh>, min: [f32; 3], max: [f32; 3], width: u32, height: u32, normal_space: u32, margin_px: u32) -> SnowBakedMaps fails { FfiError } {
+    let _ = normal_space
+    if width == 0u32 || height == 0u32 { fail err_engine("snow bake dimensions must be non-zero") }
+    snow_bake_validate_mesh(current, "current")?
+    if initial is .Some(m) { snow_bake_validate_mesh(m, "initial")? }
+    for axis in 0u64..3u64 {
+        if !std.f32.is_finite(min[axis]) || !std.f32.is_finite(max[axis]) { fail err_engine("snow bake region bounds must be finite") }
+    }
+    if max[0u64] <= min[0u64] || max[1u64] <= min[1u64] || max[2u64] < min[2u64] {
+        fail err_engine("snow bake region needs max.x > min.x, max.y > min.y and max.z >= min.z")
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let texels = w * h
+    let covered = Vec.filled<bool>(texels, false)
+    let height_m = Vec.filled<f32>(texels, 0.0f32)
+    let normal = Vec.filled<[f32; 3]>(texels, [0.5f32, 0.5f32, 1.0f32])
+    let delta = Vec.filled<[f32; 4]>(texels, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let stain = Vec.filled<[f32; 4]>(texels, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let soak = Vec.filled<[f32; 4]>(texels, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let out = SnowBakedMaps {
+        width: width, height: height, covered: covered, covered_count: 0u64,
+        height_m: height_m, height_min: 0.0f32, height_max: 0.0f32,
+        normal: normal, delta: delta, delta_max_abs: 0.0f32,
+        stain: stain, soak: soak, melt_max: 0.0f32,
+    }
+    let has_initial = initial is .Some(_)
+    let cur_buf = Vec.filled<snow_Sample>(texels, snow_sample_none())
+    let init_buf = Vec.filled<snow_Sample>(texels, snow_sample_none())
+    snow_raster_world(current, w, h, min, max, mut cur_buf)
+    if initial is .Some(m) { snow_raster_world(m, w, h, min, max, mut init_buf) }
+    for idx in 0u64..texels {
+        let cur: Option<snow_Sample> = if cur_buf[idx].hit { .Some(cur_buf[idx]) } else { .None }
+        let init: Option<snow_Sample> = if init_buf[idx].hit { .Some(init_buf[idx]) } else { .None }
+        if cur is .None && init is .None { continue }
+        let norm: [f32; 3] = match cur {
+            .Some(s) => s.normal,
+            .None => [0.0f32, 0.0f32, 1.0f32],
+        }
+        snow_write_coverage(mut out, idx, cur, init, has_initial, min[2u64], norm)
+    }
+    snow_bake_finish(mut out, margin_px)
+    out
+}
+
+priv fn snow_bake_target(current: SnowCacheMesh, initial: Option<SnowCacheMesh>, tris: Vec<SnowUvTargetTri>, width: u32, height: u32, normal_space: u32, margin_px: u32) -> SnowBakedMaps fails { FfiError } {
+    if width == 0u32 || height == 0u32 { fail err_engine("snow bake dimensions must be non-zero") }
+    snow_bake_validate_mesh(current, "current")?
+    if initial is .Some(m) { snow_bake_validate_mesh(m, "initial")? }
+    if tris.is_empty() { fail err_engine("snow bake target UV projection has no triangles") }
+    for t in 0u64..tris.len() {
+        let tri = tris[t]
+        for k in 0u64..3u64 {
+            for axis in 0u64..3u64 {
+                if !std.f32.is_finite(tri.pos[k][axis]) || !std.f32.is_finite(tri.normal[k][axis]) {
+                    fail err_engine("snow bake target UV triangle has a non-finite value")
+                }
+            }
+            if !std.f32.is_finite(tri.uv[k][0u64]) || !std.f32.is_finite(tri.uv[k][1u64]) {
+                fail err_engine("snow bake target UV triangle has a non-finite value")
+            }
+        }
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let texels = w * h
+    let out = SnowBakedMaps {
+        width: width, height: height,
+        covered: Vec.filled<bool>(texels, false), covered_count: 0u64,
+        height_m: Vec.filled<f32>(texels, 0.0f32), height_min: 0.0f32, height_max: 0.0f32,
+        normal: Vec.filled<[f32; 3]>(texels, [0.5f32, 0.5f32, 1.0f32]),
+        delta: Vec.filled<[f32; 4]>(texels, [0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        delta_max_abs: 0.0f32,
+        stain: Vec.filled<[f32; 4]>(texels, [0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        soak: Vec.filled<[f32; 4]>(texels, [0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        melt_max: 0.0f32,
+    }
+    let has_initial = initial is .Some(_)
+    let cur_accel = snow_accel_build(current)
+    let init_accel_val = snow_Accel { tris: Vec.new<snow_TriData>(), min: [0.0f32, 0.0f32], max: [0.0f32, 0.0f32], side: 0u64, cells: Vec.new<Vec<u32>>() }
+    let has_accel = false
+    if initial is .Some(m) {
+        init_accel_val = snow_accel_build(m)
+        has_accel = true
+    }
+    let base_z = snow_mesh_min_z(current, initial)
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    for ti in 0u64..tris.len() {
+        let tri = tris[ti]
+        let u0 = tri.uv[0u64][0u64]
+        let v0 = tri.uv[0u64][1u64]
+        let u1 = tri.uv[1u64][0u64]
+        let v1 = tri.uv[1u64][1u64]
+        let u2 = tri.uv[2u64][0u64]
+        let v2 = tri.uv[2u64][1u64]
+        let denom = (v1 - v2) * (u0 - u2) + (u2 - u1) * (v0 - v2)
+        if !std.f32.is_finite(denom) || std.f32.abs(denom) <= 1e-20f32 { continue }
+        let px0 = u0 * wf - 0.5f32
+        let px1 = u1 * wf - 0.5f32
+        let px2 = u2 * wf - 0.5f32
+        let py0 = (1.0f32 - v0) * hf - 0.5f32
+        let py1 = (1.0f32 - v1) * hf - 0.5f32
+        let py2 = (1.0f32 - v2) * hf - 0.5f32
+        let px_min = std.f32.min(px0, std.f32.min(px1, px2))
+        let px_max = std.f32.max(px0, std.f32.max(px1, px2))
+        let py_min = std.f32.min(py0, std.f32.min(py1, py2))
+        let py_max = std.f32.max(py0, std.f32.max(py1, py2))
+        if px_max < 0.0f32 || py_max < 0.0f32 || px_min > (w - 1u64).to_f32() || py_min > (h - 1u64).to_f32() { continue }
+        let col_lo = std.f32.max(std.f32.ceil(px_min), 0.0f32).to_u64()
+        let col_hi = std.f32.min(std.f32.floor(px_max), (w - 1u64).to_f32()).to_u64()
+        let row_lo = std.f32.max(std.f32.ceil(py_min), 0.0f32).to_u64()
+        let row_hi = std.f32.min(std.f32.floor(py_max), (h - 1u64).to_f32()).to_u64()
+        if col_lo > col_hi || row_lo > row_hi { continue }
+        let frame_uv = snow_uv_frame(tri)
+        let dpdu = frame_uv.0
+        let dpdv = frame_uv.1
+        let face_normal = snow_geometric_normal(tri.pos[0u64], tri.pos[1u64], tri.pos[2u64])
+        for row in row_lo..(row_hi + 1u64) {
+            let v = 1.0f32 - (row.to_f32() + 0.5f32) / hf
+            for col in col_lo..(col_hi + 1u64) {
+                let u = (col.to_f32() + 0.5f32) / wf
+                let l0 = ((v1 - v2) * (u - u2) + (u2 - u1) * (v - v2)) / denom
+                let l1 = ((v2 - v0) * (u - u2) + (u0 - u2) * (v - v2)) / denom
+                let l2 = 1.0f32 - l0 - l1
+                if l0 < -1e-5f32 || l1 < -1e-5f32 || l2 < -1e-5f32 { continue }
+                let sum = std.f32.max(std.f32.max(l0, 0.0f32) + std.f32.max(l1, 0.0f32) + std.f32.max(l2, 0.0f32), 1e-20f32)
+                let bary: [f32; 3] = [std.f32.max(l0, 0.0f32) / sum, std.f32.max(l1, 0.0f32) / sum, std.f32.max(l2, 0.0f32) / sum]
+                let p: [f32; 3] = [
+                    bary[0u64] * tri.pos[0u64][0u64] + bary[1u64] * tri.pos[1u64][0u64] + bary[2u64] * tri.pos[2u64][0u64],
+                    bary[0u64] * tri.pos[0u64][1u64] + bary[1u64] * tri.pos[1u64][1u64] + bary[2u64] * tri.pos[2u64][1u64],
+                    bary[0u64] * tri.pos[0u64][2u64] + bary[1u64] * tri.pos[1u64][2u64] + bary[2u64] * tri.pos[2u64][2u64],
+                ]
+                let cur = snow_accel_query(current, cur_accel, p[0u64], p[1u64])
+                let init: Option<snow_Sample> = if has_accel {
+                    match initial {
+                        .Some(m) => snow_accel_query(m, init_accel_val, p[0u64], p[1u64]),
+                        .None => .None,
+                    }
+                } else { .None }
+                if cur is .None && init is .None { continue }
+                let norm: [f32; 3] = match cur {
+                    .Some(s) => {
+                        if normal_space == 1u32 {
+                            s.normal
+                        } else {
+                            let tn_sum: [f32; 3] = [
+                                bary[0u64] * tri.normal[0u64][0u64] + bary[1u64] * tri.normal[1u64][0u64] + bary[2u64] * tri.normal[2u64][0u64],
+                                bary[0u64] * tri.normal[0u64][1u64] + bary[1u64] * tri.normal[1u64][1u64] + bary[2u64] * tri.normal[2u64][1u64],
+                                bary[0u64] * tri.normal[0u64][2u64] + bary[1u64] * tri.normal[1u64][2u64] + bary[2u64] * tri.normal[2u64][2u64],
+                            ]
+                            let target_normal = match snow_v3_norm(tn_sum) { .Some(x) => x, .None => face_normal }
+                            let basis = snow_tangent_basis(target_normal, dpdu, dpdv)
+                            snow_world_to_tangent(s.normal, basis.0, basis.1, basis.2)
+                        }
+                    },
+                    .None => [0.0f32, 0.0f32, 1.0f32],
+                }
+                let idx = row * w + col
+                snow_write_coverage(mut out, idx, cur, init, has_initial, base_z, norm)
+            }
+        }
+    }
+    snow_bake_finish(mut out, margin_px)
+    out
+}
+
+// ---- Snow bake map encoders and target extraction ----
+
+priv fn snow_png_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_str(kind)
+    out.push_bytes(data)
+    let tmp = std.bytes.Bytes.with_capacity(kind.len() + data.len())
+    tmp.push_str(kind)
+    tmp.push_bytes(data)
+    out.push_u32_be(std.hash.crc32(tmp.view_of()))
+}
+
+priv fn snow_png_push_value(mut raw: std.bytes.Bytes, depth: u32, value: f32) {
+    let clamped = std.f32.clamp(value, 0.0f32, 1.0f32)
+    if depth == 16u32 {
+        let sample = std.f32.round(clamped * 65535.0f32).to_i32().to_u16()
+        raw.push_u16_be(sample)
+    } else {
+        let sample = std.f32.round(clamped * 255.0f32).to_i32().to_u8()
+        raw.push_byte(sample)
+    }
+}
+
+priv fn snow_encode_png(baked: SnowBakedMaps, map: str, depth: u32) -> Vec<u8> fails { FfiError } {
+    let width = baked.width.to_u64()
+    let height = baked.height.to_u64()
+    let raw = std.bytes.Bytes.with_capacity(width * height * 4u64)
+    for row in 0u64..height {
+        raw.push_byte(0u8)
+        for col in 0u64..width {
+            let idx = row * width + col
+            if map == "height" {
+                snow_png_push_value(mut raw, depth, baked.height_m[idx])
+            } else if map == "normal" {
+                snow_png_push_value(mut raw, depth, baked.normal[idx][0u64])
+                snow_png_push_value(mut raw, depth, baked.normal[idx][1u64])
+                snow_png_push_value(mut raw, depth, baked.normal[idx][2u64])
+                snow_png_push_value(mut raw, depth, 1.0f32)
+            } else if map == "delta" {
+                for c in 0u64..4u64 { snow_png_push_value(mut raw, depth, baked.delta[idx][c]) }
+            } else if map == "stain" {
+                for c in 0u64..4u64 { snow_png_push_value(mut raw, depth, baked.stain[idx][c]) }
+            } else if map == "soak" {
+                for c in 0u64..4u64 { snow_png_push_value(mut raw, depth, baked.soak[idx][c]) }
+            } else {
+                fail err_engine("unknown snow bake map '$map'")
+            }
+        }
+    }
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+    let out = std.bytes.Bytes.with_capacity(1024u64 + compressed.len())
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out.push_bytes(sig)
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(baked.width)
+    ihdr.push_u32_be(baked.height)
+    ihdr.push_byte(depth.to_u8())
+    ihdr.push_byte(if map == "height" { 0u8 } else { 6u8 })
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    snow_png_chunk(mut out, "IHDR", ihdr.view_of())
+    snow_png_chunk(mut out, "IDAT", compressed.view_of())
+    let empty = Vec.new<u8>()
+    snow_png_chunk(mut out, "IEND", empty.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn snow_exr_attr(mut out: std.bytes.Bytes, name: str, ty: str, data: [u8]) {
+    out.push_str(name)
+    out.push_byte(0u8)
+    out.push_str(ty)
+    out.push_byte(0u8)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn snow_encode_exr(baked: SnowBakedMaps, map: str) -> Vec<u8> fails { FfiError } {
+    let width = baked.width.to_u64()
+    let height = baked.height.to_u64()
+    let grey = map == "height"
+    let channels: [u8; 4] = [if grey { 1u8 } else { 4u8 }, 0u8, 0u8, 0u8]
+    let out = std.bytes.Bytes.with_capacity(4096u64 + width * height * 16u64)
+    let magic: [u8; 4] = [0x76u8, 0x2Fu8, 0x31u8, 0x01u8]
+    out.push_bytes(magic)
+    let version: [u8; 4] = [2u8, 0u8, 0u8, 0u8]
+    out.push_bytes(version)
+    let ch = std.bytes.Bytes.with_capacity(64u64)
+    if grey {
+        ch.push_str("Y")
+        ch.push_byte(0u8)
+        ch.push_u32_le(2u32)
+        ch.push_byte(0u8)
+        ch.push_byte(0u8)
+        ch.push_byte(0u8)
+        ch.push_byte(0u8)
+        ch.push_u32_le(1u32)
+        ch.push_u32_le(1u32)
+    } else {
+        let names: [str; 4] = ["A", "B", "G", "R"]
+        for i in 0u64..4u64 {
+            ch.push_str(names[i])
+            ch.push_byte(0u8)
+            ch.push_u32_le(2u32)
+            ch.push_byte(0u8)
+            ch.push_byte(0u8)
+            ch.push_byte(0u8)
+            ch.push_byte(0u8)
+            ch.push_u32_le(1u32)
+            ch.push_u32_le(1u32)
+        }
+    }
+    ch.push_byte(0u8)
+    snow_exr_attr(mut out, "channels", "chlist", ch.view_of())
+    let one = std.bytes.Bytes.with_capacity(1u64)
+    one.push_byte(0u8)
+    snow_exr_attr(mut out, "compression", "compression", one.view_of())
+    let win = std.bytes.Bytes.with_capacity(16u64)
+    win.push_u32_le(0u32)
+    win.push_u32_le(0u32)
+    win.push_u32_le((baked.width - 1u32))
+    win.push_u32_le((baked.height - 1u32))
+    snow_exr_attr(mut out, "dataWindow", "box2i", win.view_of())
+    snow_exr_attr(mut out, "displayWindow", "box2i", win.view_of())
+    let order = std.bytes.Bytes.with_capacity(1u64)
+    order.push_byte(0u8)
+    snow_exr_attr(mut out, "lineOrder", "lineOrder", order.view_of())
+    let aspect = std.bytes.Bytes.with_capacity(4u64)
+    aspect.push_u32_le(std.f32.to_bits(1.0f32))
+    snow_exr_attr(mut out, "pixelAspectRatio", "float", aspect.view_of())
+    let center = std.bytes.Bytes.with_capacity(8u64)
+    center.push_u32_le(0u32)
+    center.push_u32_le(0u32)
+    snow_exr_attr(mut out, "screenWindowCenter", "v2f", center.view_of())
+    let swidth = std.bytes.Bytes.with_capacity(4u64)
+    swidth.push_u32_le(std.f32.to_bits(1.0f32))
+    snow_exr_attr(mut out, "screenWindowWidth", "float", swidth.view_of())
+    out.push_byte(0u8)
+    let header_len = out.len()
+    let channel_count: u64 = if grey { 1u64 } else { 4u64 }
+    let data_size = width * channel_count * 4u64
+    let block_size = 8u64 + data_size
+    let base = header_len + height * 8u64
+    for row in 0u64..height {
+        out.push_u64_le(base + row * block_size)
+    }
+    for row in 0u64..height {
+        out.push_u32_le(row.to_u32())
+        out.push_u32_le(data_size.to_u32())
+        if grey {
+            for col in 0u64..width {
+                let idx = row * width + col
+                out.push_u32_le(std.f32.to_bits(baked.height_m[idx]))
+            }
+        } else {
+            for ch_i in 0u64..4u64 {
+                let comp = 3u64 - ch_i
+                for col in 0u64..width {
+                    let idx = row * width + col
+                    let value: f32 = if map == "normal" {
+                        if comp == 3u64 { 1.0f32 } else { baked.normal[idx][comp] }
+                    } else if map == "delta" {
+                        baked.delta[idx][comp]
+                    } else if map == "stain" {
+                        baked.stain[idx][comp]
+                    } else if map == "soak" {
+                        baked.soak[idx][comp]
+                    } else {
+                        fail err_engine("unknown snow bake map '$map'")
+                    }
+                    out.push_u32_le(std.f32.to_bits(value))
+                }
+            }
+        }
+    }
+    let _ = channels
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn snow_write_baked_maps(baked: SnowBakedMaps, opts: snow_BakeOptions, output_dir: str) needs { std.sys.Fs } fails { FfiError } {
+    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(output_dir)
+    match mk {
+        .Ok(_) => {},
+        .Err(_) => fail err_engine("creating snow bake output directory '$output_dir'"),
+    }
+    for mi in 0u64..opts.maps.len() {
+        let map = opts.maps[mi]
+        let ext = if opts.format == 0u32 { "exr" } else { "png" }
+        let path = path_join(output_dir, "$map.$ext")
+        let bytes: Vec<u8> = if opts.format == 0u32 {
+            snow_encode_exr(baked, map)?
+        } else {
+            let depth: u32 = if opts.format == 1u32 { 16u32 } else { 8u32 }
+            snow_encode_png(baked, map, depth)?
+        }
+        let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(path.clone(), bytes)
+        match wr {
+            .Ok(_) => {},
+            .Err(_) => fail err_engine("writing snow map '$path'"),
+        }
+    }
+}
+
+priv fn snow_geometry_vertex_normals(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> Vec<[f32; 3]> {
+    let accum = Vec.filled<[f32; 3]>(positions.len(), [0.0f32, 0.0f32, 0.0f32])
+    let tri_count = indices.len() / 3u64
+    for t in 0u64..tri_count {
+        let ia = indices[t * 3u64]
+        let ib = indices[t * 3u64 + 1u64]
+        let ic = indices[t * 3u64 + 2u64]
+        if ia.to_u64() >= positions.len() || ib.to_u64() >= positions.len() || ic.to_u64() >= positions.len() { continue }
+        let p0 = positions[ia.to_u64()]
+        let p1 = positions[ib.to_u64()]
+        let p2 = positions[ic.to_u64()]
+        let n = snow_v3_cross(snow_v3_sub(p1, p0), snow_v3_sub(p2, p0))
+        accum[ia.to_u64()] = snow_v3_add(accum[ia.to_u64()], n)
+        accum[ib.to_u64()] = snow_v3_add(accum[ib.to_u64()], n)
+        accum[ic.to_u64()] = snow_v3_add(accum[ic.to_u64()], n)
+    }
+    let out = Vec.with_capacity<[f32; 3]>(positions.len())
+    for i in 0u64..positions.len() {
+        match snow_v3_norm(accum[i]) {
+            .Some(n) => out.push(n),
+            .None => out.push([0.0f32, 0.0f32, 1.0f32]),
+        }
+    }
+    out
+}
+
+priv fn snow_build_target_tris(positions: Vec<[f32; 3]>, indices: Vec<u32>, uvs: Vec<[f32; 2]>, vertex_normals: Vec<[f32; 3]>, world: Mat4, label: str) -> Vec<SnowUvTargetTri> fails { FfiError } {
+    if uvs.len() != indices.len() {
+        fail err_engine("target mesh '$label' has ${uvs.len()} UVs for ${indices.len()} corners")
+    }
+    let inv = match Mat4.inverse_affine(world) {
+        .Some(m) => m,
+        .None => fail err_engine("target mesh '$label' has a singular world matrix"),
+    }
+    let tris = Vec.new<SnowUvTargetTri>()
+    let tri_count = indices.len() / 3u64
+    for t in 0u64..tri_count {
+        let base = t * 3u64
+        let pos: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+        let normal: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+        let uv: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]]
+        for k in 0u64..3u64 {
+            let vi = indices[base + k]
+            if vi.to_u64() >= positions.len() {
+                fail err_engine("target mesh '$label' corner index $vi is outside ${positions.len()} vertices")
+            }
+            let p = positions[vi.to_u64()]
+            if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+                fail err_engine("target mesh '$label' has a non-finite position")
+            }
+            let wp = Mat4.transform_point(world, Vec3.from_arr(p))
+            let wa: [f32; 3] = [wp.x, wp.y, wp.z]
+            if !std.f32.is_finite(wa[0u64]) || !std.f32.is_finite(wa[1u64]) || !std.f32.is_finite(wa[2u64]) {
+                fail err_engine("target mesh '$label' has a non-finite position")
+            }
+            pos[k] = wa
+            let cuv = uvs[base + k]
+            if !std.f32.is_finite(cuv[0u64]) || !std.f32.is_finite(cuv[1u64]) {
+                fail err_engine("target mesh '$label' has a non-finite UV")
+            }
+            uv[k] = cuv
+        }
+        let face_normal = snow_geometric_normal(pos[0u64], pos[1u64], pos[2u64])
+        for k in 0u64..3u64 {
+            let vi = indices[base + k].to_u64()
+            let nn = face_normal
+            if vi < vertex_normals.len() {
+                let raw = vertex_normals[vi]
+                if std.f32.is_finite(raw[0u64]) && std.f32.is_finite(raw[1u64]) && std.f32.is_finite(raw[2u64]) {
+                    let tn: [f32; 3] = [
+                        inv.m[0u64] * raw[0u64] + inv.m[1u64] * raw[1u64] + inv.m[2u64] * raw[2u64],
+                        inv.m[4u64] * raw[0u64] + inv.m[5u64] * raw[1u64] + inv.m[6u64] * raw[2u64],
+                        inv.m[8u64] * raw[0u64] + inv.m[9u64] * raw[1u64] + inv.m[10u64] * raw[2u64],
+                    ]
+                    match snow_v3_norm(tn) {
+                        .Some(x) => nn = x,
+                        .None => {},
+                    }
+                }
+            }
+            normal[k] = nn
+        }
+        tris.push(SnowUvTargetTri { pos: pos, normal: normal, uv: uv })
+    }
+    if tris.is_empty() { fail err_engine("target mesh '$label' has no triangles") }
+    tris
+}
+
+priv fn snow_extract_target(st: SceneState, target: str, uv_map: Option<str>) -> Vec<SnowUvTargetTri> fails { FfiError } {
+    let .Some(mi) = st.find_mesh_by_name(target) else {
+        fail err_engine("target object '$target' not found")
+    }
+    let mesh = st.meshes[mi].clone()
+    let uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    let found_uv = if uv_map is .Some(wanted) {
+        let layer: Option<u64> = .None
+        for li in 0u64..mesh.uv_layers.len() {
+            if mesh.uv_layers[li].name == wanted {
+                layer = .Some(li)
+                break
+            }
+        }
+        match layer {
+            .Some(li) => {
+                for i in 0u64..mesh.uv_layers[li].uvs.len() { uvs.push(mesh.uv_layers[li].uvs[i]) }
+                true
+            },
+            .None => {
+                fail err_engine("target mesh '$target' has no UV map '$wanted'")
+            },
+        }
+    } else {
+        if mesh.uv_layers.is_empty() { fail err_engine("target mesh '$target' has no UV map") }
+        let li: u64 = if mesh.active_uv.to_u64() < mesh.uv_layers.len() { mesh.active_uv.to_u64() } else { 0u64 }
+        for i in 0u64..mesh.uv_layers[li].uvs.len() { uvs.push(mesh.uv_layers[li].uvs[i]) }
+        true
+    }
+    let _ = found_uv
+    let world = Mat4.identity()
+    for oi in 0u64..st.objects.len() {
+        if st.objects[oi].data_id is .Some(did) {
+            if did == mesh.id {
+                let wm_res: Result<Mat4, FfiError> = try st.world_matrix(st.objects[oi].id)
+                match wm_res {
+                    .Ok(w) => world = w,
+                    .Err(e) => fail err_engine("reading world matrix of target '$target': ${e.message}"),
+                }
+                break
+            }
+        }
+    }
+    let normals = snow_geometry_vertex_normals(mesh.positions, mesh.indices)
+    snow_build_target_tris(mesh.positions, mesh.indices, uvs, normals, world, target)?
+}
+
+priv fn snow_bake_scene_with_options(mut st: SceneState, snow_index: u32, frame: u32, opts: snow_BakeOptions) -> SnowBakedMaps needs { std.sys.Fs, SimBackend } fails { FfiError } {
+    if snow_index.to_u64() >= st.snows.len() {
+        fail err_engine("snow index $snow_index is out of range")
+    }
+    let bounds: ([f32; 3], [f32; 3]) = (st.snows[snow_index.to_u64()].config.min, st.snows[snow_index.to_u64()].config.max)
+    let current = snow_ensure_frame(mut st, snow_index, frame)?
+    let initial: SnowCacheFrame = if opts.initial_frame == frame {
+        current.clone()
+    } else {
+        snow_ensure_frame(mut st, snow_index, opts.initial_frame)?
+    }
+    let target_tris: Option<Vec<SnowUvTargetTri>> = match opts.target {
+        .Some(name) => .Some(snow_extract_target(st, name, opts.uv_map)?),
+        .None => .None,
+    }
+    let baked = match target_tris {
+        .Some(tris) => snow_bake_target(current.mesh, .Some(initial.mesh.clone()), tris, opts.width, opts.height, opts.normal_space, opts.margin_px)?,
+        .None => {
+            let bake_region = match opts.bake_region {
+                .Some(r) => r,
+                .None => bounds,
+            }
+            snow_bake_world(current.mesh, .Some(initial.mesh.clone()), bake_region.0, bake_region.1, opts.width, opts.height, opts.normal_space, opts.margin_px)?
+        },
+    }
+    snow_write_baked_maps(baked, opts, opts.output_dir)?
+    baked
+}
+
+pub fn bake_snow_maps_from_meshes(current: SnowCacheMesh, initial: Option<SnowCacheMesh>, default_bounds: Option<([f32; 3], [f32; 3])>, opts_json: str, target_tris: Option<Vec<SnowUvTargetTri>>) -> SnowBakedMaps needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let opts = snow_parse_bake_options(opts_json)?
+    let resolved = resolve_host_path(opts.output_dir)
+    let mut_opts = opts
+    mut_opts.output_dir = resolved
+    if mut_opts.target is .Some(name) && target_tris is .None {
+        fail err_engine("snow bake target '$name' needs a scene engine to read its UV layout")
+    }
+    let baked = match target_tris {
+        .Some(tris) => snow_bake_target(current, initial, tris, mut_opts.width, mut_opts.height, mut_opts.normal_space, mut_opts.margin_px)?,
+        .None => {
+            let bake_region: ([f32; 3], [f32; 3]) = match mut_opts.bake_region {
+                .Some(r) => r,
+                .None => match default_bounds {
+                    .Some(r) => r,
+                    .None => snow_mesh_bounds(current, initial)?,
+                },
+            }
+            snow_bake_world(current, initial, bake_region.0, bake_region.1, mut_opts.width, mut_opts.height, mut_opts.normal_space, mut_opts.margin_px)?
+        },
+    }
+    snow_write_baked_maps(baked, mut_opts, mut_opts.output_dir)?
+    baked
+}
+
+pub fn bake_overlay_snow_maps(mut st: SceneState, snow_index: u32, frame: u32, opts_json: str) -> SnowBakedMaps needs { std.sys.Fs, SimBackend, FfiOs } fails { FfiError } {
+    let opts = snow_parse_bake_options(opts_json)?
+    let resolved = resolve_host_path(opts.output_dir)
+    let mut_opts = opts
+    mut_opts.output_dir = resolved
+    snow_bake_scene_with_options(mut st, snow_index, frame, mut_opts)?
+}
+
+pub fn impl_ba_scene_snow_bake_maps(scene: u64, snow_index: u32, frame: u32, opts_json: u64) needs { std.sys.Fs, SimBackend, FfiOs } fails { FfiError } {
+    let raw = if opts_json == 0u64 { "" } else { read_cstr(opts_json)? }
+    let opts = snow_parse_bake_options(raw)?
+    let resolved = resolve_host_path(opts.output_dir)
+    let mut_opts = opts
+    mut_opts.output_dir = resolved
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try snow_bake_scene_with_options(mut st, snow_index, frame, mut_opts)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}

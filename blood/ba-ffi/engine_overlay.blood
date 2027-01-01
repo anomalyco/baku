@@ -1,0 +1,1502 @@
+// SPDX-License-Identifier: MIT
+// Pure-Blood overlay engine and #764 smooth ballistic sphere implementation.
+// Mirrors crates/ba-ffi/src/engine/overlay.rs and ba-fluid-gpu mesher droplets.
+namespace ba_ffi
+
+priv const engine_overlay_MESH_OWNER_PROP: str = "baku_fluid_mesh_owner"
+
+// ---- #764 smooth ballistic sphere template ----
+
+@derive(Copy)
+priv struct engine_overlay_dvec3 {
+    priv x: f64
+    priv y: f64
+    priv z: f64
+}
+
+priv struct engine_overlay_base_sphere {
+    priv normals: Vec<Vec3>
+    priv indices: Vec<u32>
+    priv unit_volume: f64
+}
+
+pub struct SmoothBallisticSphereTemplate {
+    pub positions: Vec<[f32; 3]>
+    pub edges: Vec<[i32; 2]>
+    pub indices: Vec<u32>
+    pub unit_volume: f64
+}
+
+priv fn engine_overlay_abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 { -v } else { v }
+}
+
+priv fn engine_overlay_dnormalize(v: engine_overlay_dvec3) -> engine_overlay_dvec3 {
+    let len2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if len2 <= 1e-300f64 { return engine_overlay_dvec3 { x: 0.0f64, y: 0.0f64, z: 0.0f64 } }
+    let inv = 1.0f64 / std.f64.sqrt(len2)
+    engine_overlay_dvec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv }
+}
+
+priv fn engine_overlay_dfrom_arr(p: [f32; 3]) -> engine_overlay_dvec3 {
+    engine_overlay_dvec3 { x: p[0u64].to_f64(), y: p[1u64].to_f64(), z: p[2u64].to_f64() }
+}
+
+priv fn engine_overlay_build_base_sphere() -> engine_overlay_base_sphere {
+    let t = (1.0f32 + std.f32.sqrt(5.0f32)) * 0.5f32
+    let normals = Vec.new<Vec3>()
+    let a_vals: [f32; 2] = [-1.0f32, 1.0f32]
+    let b_vals: [f32; 2] = [-t, t]
+    for a in a_vals {
+        for b in b_vals {
+            normals.push(Vec3.new(0.0f32, a, b).normalize_or(Vec3.unit_z()))
+            normals.push(Vec3.new(b, 0.0f32, a).normalize_or(Vec3.unit_z()))
+            normals.push(Vec3.new(a, b, 0.0f32).normalize_or(Vec3.unit_z()))
+        }
+    }
+    let mid: [u32; 144] = [0u32; 144]
+    for i in 0u64..12u64 {
+        for j in 0u64..i {
+            if normals[i].dot(normals[j]) > 0.0f32 {
+                mid[i * 12u64 + j] = normals.len().to_u32()
+                let sum = Vec3.new(
+                    normals[i].x + normals[j].x,
+                    normals[i].y + normals[j].y,
+                    normals[i].z + normals[j].z,
+                )
+                normals.push(sum.normalize_or(Vec3.unit_z()))
+            }
+        }
+    }
+    let indices = Vec.new<u32>()
+    let unit_volume: f64 = 0.0f64
+    for i in 0u64..12u64 {
+        for j in 0u64..i {
+            for k in 0u64..j {
+                let a: u32 = mid[i * 12u64 + j]
+                let b: u32 = mid[j * 12u64 + k]
+                let c: u32 = mid[i * 12u64 + k]
+                if a == 0u32 || b == 0u32 || c == 0u32 { continue }
+                let triples = [
+                    [i.to_u32(), a, c],
+                    [j.to_u32(), b, a],
+                    [k.to_u32(), c, b],
+                    [a, b, c],
+                ]
+                for tri in triples {
+                    let p = tri[0u64]
+                    let q = tri[1u64]
+                    let r = tri[2u64]
+                    let volume = normals[p.to_u64()].dot(normals[q.to_u64()].cross(normals[r.to_u64()])) / 6.0f32
+                    unit_volume += engine_overlay_abs_f32(volume).to_f64()
+                    if volume > 0.0f32 {
+                        indices.push(p)
+                        indices.push(q)
+                        indices.push(r)
+                    } else {
+                        indices.push(p)
+                        indices.push(r)
+                        indices.push(q)
+                    }
+                }
+            }
+        }
+    }
+    engine_overlay_base_sphere {
+        normals: normals,
+        indices: indices,
+        unit_volume: unit_volume,
+    }
+}
+
+priv fn engine_overlay_midpoint(
+    mut verts: Vec<engine_overlay_dvec3>,
+    mut midpoints: Vec<(u64, u32)>,
+    u: u32,
+    v: u32,
+) -> u32 {
+    let lo = if u < v { u } else { v }
+    let hi = if u < v { v } else { u }
+    let key = (lo.to_u64() << 32u64) | hi.to_u64()
+    for i in 0u64..midpoints.len() {
+        if midpoints[i].0 == key {
+            return midpoints[i].1
+        }
+    }
+    let idx = verts.len().to_u32()
+    let a = verts[u.to_u64()]
+    let b = verts[v.to_u64()]
+    let m = engine_overlay_dnormalize(engine_overlay_dvec3 {
+        x: a.x + b.x,
+        y: a.y + b.y,
+        z: a.z + b.z,
+    })
+    verts.push(m)
+    midpoints.push((key, idx))
+    idx
+}
+
+pub fn smooth_ballistic_sphere_template() -> SmoothBallisticSphereTemplate {
+    let base = engine_overlay_build_base_sphere()
+    let verts = Vec.new<engine_overlay_dvec3>()
+    for i in 0u64..base.normals.len() {
+        let n = base.normals[i]
+        verts.push(engine_overlay_dnormalize(engine_overlay_dfrom_arr([n.x, n.y, n.z])))
+    }
+    let tris = base.indices.clone()
+    let round: u64 = 0u64
+    while round < 2u64 {
+        let midpoints = Vec.new<(u64, u32)>()
+        let next = Vec.new<u32>()
+        let tri_count = tris.len() / 3u64
+        for ti in 0u64..tri_count {
+            let i = tris[ti * 3u64]
+            let j = tris[ti * 3u64 + 1u64]
+            let k = tris[ti * 3u64 + 2u64]
+            let a = engine_overlay_midpoint(mut verts, mut midpoints, i, j)
+            let b = engine_overlay_midpoint(mut verts, mut midpoints, j, k)
+            let c = engine_overlay_midpoint(mut verts, mut midpoints, k, i)
+            let out_tris = [i, a, c, j, b, a, k, c, b, a, b, c]
+            for t in out_tris {
+                next.push(t)
+            }
+        }
+        tris = next
+        round += 1u64
+    }
+    let positions = Vec.new<[f32; 3]>()
+    for i in 0u64..verts.len() {
+        let v = verts[i]
+        let p = Vec3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32()).normalize_or(Vec3.unit_z())
+        positions.push([p.x, p.y, p.z])
+    }
+    let indices = Vec.new<u32>()
+    let raw_edges = Vec.new<[i32; 2]>()
+    let unit_volume: f64 = 0.0f64
+    let tri_count = tris.len() / 3u64
+    for ti in 0u64..tri_count {
+        let p = tris[ti * 3u64]
+        let q = tris[ti * 3u64 + 1u64]
+        let r = tris[ti * 3u64 + 2u64]
+        let pa = engine_overlay_dfrom_arr(positions[p.to_u64()])
+        let pb = engine_overlay_dfrom_arr(positions[q.to_u64()])
+        let pc = engine_overlay_dfrom_arr(positions[r.to_u64()])
+        let cx = pb.y * pc.z - pb.z * pc.y
+        let cy = pb.z * pc.x - pb.x * pc.z
+        let cz = pb.x * pc.y - pb.y * pc.x
+        let vol = (pa.x * cx + pa.y * cy + pa.z * cz) / 6.0f64
+        if vol < 0.0f64 {
+            unit_volume += -vol
+        } else {
+            unit_volume += vol
+        }
+        let t0 = p
+        let t1 = if vol > 0.0f64 { q } else { r }
+        let t2 = if vol > 0.0f64 { r } else { q }
+        indices.push(t0)
+        indices.push(t1)
+        indices.push(t2)
+        let e0lo = if t0 < t1 { t0 } else { t1 }
+        let e0hi = if t0 < t1 { t1 } else { t0 }
+        raw_edges.push([e0lo.to_i32(), e0hi.to_i32()])
+        let e1lo = if t1 < t2 { t1 } else { t2 }
+        let e1hi = if t1 < t2 { t2 } else { t1 }
+        raw_edges.push([e1lo.to_i32(), e1hi.to_i32()])
+        let e2lo = if t2 < t0 { t2 } else { t0 }
+        let e2hi = if t2 < t0 { t0 } else { t2 }
+        raw_edges.push([e2lo.to_i32(), e2hi.to_i32()])
+    }
+    raw_edges.sort_by { a, b =>
+        if a[0u64] < b[0u64] { .Less }
+        else if a[0u64] > b[0u64] { .Greater }
+        else if a[1u64] < b[1u64] { .Less }
+        else if a[1u64] > b[1u64] { .Greater }
+        else { .Equal }
+    }
+    let edges = Vec.new<[i32; 2]>()
+    for i in 0u64..raw_edges.len() {
+        let e = raw_edges[i]
+        let same = false
+        if !edges.is_empty() {
+            let last = edges[edges.len() - 1u64]
+            if last[0u64] == e[0u64] && last[1u64] == e[1u64] {
+                same = true
+            }
+        }
+        if !same {
+            edges.push(e)
+        }
+    }
+    SmoothBallisticSphereTemplate {
+        positions: positions,
+        edges: edges,
+        indices: indices,
+        unit_volume: unit_volume,
+    }
+}
+
+pub fn ballistic_sphere_true_radius_scale() -> f32 {
+    let base = engine_overlay_build_base_sphere()
+    let smooth_unit = (4.0f64 / 3.0f64) * 3.14159265358979323846f64
+    let ratio = base.unit_volume / smooth_unit
+    let cbrt = std.f64.pow(ratio, 1.0f64 / 3.0f64)
+    cbrt.to_f32()
+}
+
+pub fn ballistic_sphere_smooth_radius_scale() -> f32 {
+    let base = engine_overlay_build_base_sphere()
+    let smooth = smooth_ballistic_sphere_template()
+    let ratio = base.unit_volume / smooth.unit_volume
+    let cbrt = std.f64.pow(ratio, 1.0f64 / 3.0f64)
+    cbrt.to_f32()
+}
+
+pub fn BallisticSphere.true_radius(s: BallisticSphere) -> f32 {
+    s.radius * ballistic_sphere_true_radius_scale()
+}
+
+pub fn BallisticSphere.smooth_instance_radius(s: BallisticSphere) -> f32 {
+    s.radius * ballistic_sphere_smooth_radius_scale()
+}
+
+// ---- Shared IDProperty / attribute helpers ----
+
+priv fn engine_overlay_idprop_i64_eq(props: Map<str, IdProp>, key: str, want: i64) -> bool {
+    match props.get_cloned(key) {
+        .Some(.Int { value }) => value == want,
+        _ => false,
+    }
+}
+
+priv fn engine_overlay_idprop_text_eq(props: Map<str, IdProp>, key: str, want: str) -> bool {
+    match props.get_cloned(key) {
+        .Some(.Text { value }) => value == want,
+        _ => false,
+    }
+}
+
+priv fn engine_overlay_object_owned(o: SceneObject) -> bool {
+    engine_overlay_idprop_text_eq(o.idprops, engine_overlay_MESH_OWNER_PROP, OVERLAY_DROPS_OWNER_TAG)
+        || engine_overlay_idprop_text_eq(o.idprops, OVERLAY_DROPS_OWNER_PROP, OVERLAY_DROPS_OWNER_TAG)
+}
+
+priv fn engine_overlay_remove_if_owned(mut s: SceneState, name: str) {
+    match s.find_object_by_name(name) {
+        .Some(oi) => {
+            let obj = s.objects[oi].clone()
+            if engine_overlay_object_owned(obj) {
+                remove_object_and_orphan_data(mut s, name)
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn engine_overlay_mesh_is_proto(m: MeshData) -> bool {
+    engine_overlay_idprop_i64_eq(m.idprops, BALLISTIC_SPHERE_PROTO_PROP, 1i64)
+}
+
+priv fn engine_overlay_contains_str(list: [str], needle: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+priv fn engine_overlay_push_unique_str(mut list: Vec<str>, value: str) {
+    if value.is_empty() { return }
+    for i in 0u64..list.len() {
+        if list[i] == value { return }
+    }
+    list.push(value.clone())
+}
+
+priv fn engine_overlay_push_unique_u32(mut list: Vec<u32>, value: u32) {
+    for i in 0u64..list.len() {
+        if list[i] == value { return }
+    }
+    list.push(value)
+}
+
+priv fn engine_overlay_floats_finite(vals: [f32]) -> bool {
+    for i in 0u64..vals.len() {
+        if !std.f32.is_finite(vals[i]) { return false }
+    }
+    true
+}
+
+priv fn engine_overlay_vec3_finite(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
+}
+
+priv fn engine_overlay_bytes_of_str(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn engine_overlay_idprop_name_bytes(props: Map<str, IdProp>, key: str) -> Option<str> {
+    match props.get_cloned(key) {
+        .Some(.Text { value }) => {
+            if value.is_empty() { .None } else { .Some(value.clone()) }
+        },
+        .Some(.Bytes { value }) => {
+            let cut: u64 = value.len()
+            for i in 0u64..value.len() {
+                if value[i] == 0u8 {
+                    cut = i
+                    break
+                }
+            }
+            if cut == 0u64 { return .None }
+            match (try std.text.from_utf8(value[0u64..cut].to_vec())) {
+                .Ok(s) => {
+                    if s.is_empty() { .None } else { .Some(s.clone()) }
+                },
+                .Err(_) => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+// ---- #764 ballistic sphere prototype lifecycle ----
+
+pub fn ensure_ballistic_sphere_proto(mut s: SceneState) -> str fails { FfiError } {
+    let suffix: u32 = 0u32
+    while true {
+        let candidate = if suffix == 0u32 {
+            BALLISTIC_SPHERE_PROTO_MESH.clone()
+        } else {
+            format_suffix_3(BALLISTIC_SPHERE_PROTO_MESH, suffix)
+        }
+        let skip = match s.find_object_by_name(candidate) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if skip {
+            if suffix == std.u32.MAX {
+                fail err_invalid("could not allocate a unique ballistic sphere prototype mesh name")
+            }
+            suffix += 1u32
+            continue
+        }
+        match s.find_mesh_by_name(candidate) {
+            .Some(mi) => {
+                let m = s.meshes[mi].clone()
+                let owned = engine_overlay_idprop_i64_eq(m.idprops, BALLISTIC_SPHERE_PROTO_PROP, 1i64)
+                if owned && !m.is_linked {
+                    return candidate
+                }
+                if suffix == std.u32.MAX {
+                    fail err_invalid("could not allocate a unique ballistic sphere prototype mesh name")
+                }
+                suffix += 1u32
+                continue
+            },
+            .None => {},
+        }
+        let tpl = smooth_ballistic_sphere_template()
+        let mesh_id = s.alloc_id()?
+        let mesh = MeshData.new(mesh_id, candidate.clone())
+        let face_count = tpl.indices.len() / 3u64
+        let positions = tpl.positions.clone()
+        let flat_positions = Vec.new<f32>()
+        for i in 0u64..positions.len() {
+            let p = positions[i]
+            flat_positions.push(p[0u64])
+            flat_positions.push(p[1u64])
+            flat_positions.push(p[2u64])
+        }
+        mesh.positions = positions
+        mesh.edges = tpl.edges.clone()
+        mesh.indices = tpl.indices.clone()
+        mesh.material_indices = Vec.filled<u32>(face_count, 0u32)
+        mesh.sharp_faces = Vec.filled<bool>(face_count, false)
+        mesh.sharp_edges = Vec.filled<bool>(tpl.edges.len(), false)
+        mesh.set_attr_floats("custom_normal", BA_POINT_DOMAIN, 3u32, 0u32, flat_positions)
+        mesh.use_fake_user = true
+        mesh.idprops.insert(BALLISTIC_SPHERE_PROTO_PROP.clone(), IdProp.Int { value: 1i64 })
+        s.meshes.push(mesh)
+        return candidate
+    }
+    fail err_invalid("could not allocate a unique ballistic sphere prototype mesh name")
+}
+
+pub fn cleanup_unused_ballistic_sphere_protos(mut s: SceneState) {
+    let referenced = Vec.new<str>()
+    for i in 0u64..s.pointclouds.len() {
+        let pc = s.pointclouds[i].clone()
+        match pc.instance_mesh {
+            .Some(nm) => {
+                if !nm.is_empty() {
+                    engine_overlay_push_unique_str(mut referenced, nm)
+                }
+            },
+            .None => {},
+        }
+        match engine_overlay_idprop_name_bytes(pc.idprops, INSTANCE_MESH_PROP) {
+            .Some(nm) => engine_overlay_push_unique_str(mut referenced, nm),
+            .None => {},
+        }
+    }
+    let kept = Vec.new<MeshData>()
+    for i in 0u64..s.meshes.len() {
+        let mesh = s.meshes[i].clone()
+        if !engine_overlay_mesh_is_proto(mesh) {
+            kept.push(mesh)
+            continue
+        }
+        if mesh.is_linked {
+            kept.push(mesh)
+            continue
+        }
+        if engine_overlay_contains_str(referenced, mesh.name) {
+            kept.push(mesh)
+            continue
+        }
+        let attached = false
+        for oi in 0u64..s.objects.len() {
+            let obj = s.objects[oi].clone()
+            match obj.data_id {
+                .Some(did) => {
+                    if did == mesh.id {
+                        attached = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        if attached {
+            kept.push(mesh)
+            continue
+        }
+    }
+    s.meshes = kept
+}
+
+pub fn remove_object_and_orphan_data(mut s: SceneState, name: str) {
+    let .Some(oi) = s.find_object_by_name(name) else { return }
+    let obj_id = s.objects[oi].id
+    let data_id = s.objects[oi].data_id
+    let obj_kind = s.objects[oi].kind
+    let kept_objs = Vec.new<SceneObject>()
+    for i in 0u64..s.objects.len() {
+        if i == oi {
+            continue
+        }
+        let obj = s.objects[i].clone()
+        match obj.parent {
+            .Some(pid) => {
+                if pid == obj_id {
+                    obj.parent = .None
+                    obj.parent_bone = .None
+                }
+            },
+            .None => {},
+        }
+        kept_objs.push(obj)
+    }
+    s.objects = kept_objs
+    for ci in 0u64..s.collections.len() {
+        let old = s.collections[ci].objects.clone()
+        let next = Vec.new<u32>()
+        for i in 0u64..old.len() {
+            if old[i] != obj_id {
+                next.push(old[i])
+            }
+        }
+        s.collections[ci].objects = next
+    }
+    let had_pc = false
+    match data_id {
+        .Some(did) => {
+            match s.find_mesh_idx(did) {
+                .Some(mi) => {
+                    if s.meshes[mi].users > 0u32 {
+                        s.meshes[mi].users -= 1u32
+                    }
+                    if s.meshes[mi].users == 0u32 {
+                        let kept = Vec.new<MeshData>()
+                        for i in 0u64..s.meshes.len() {
+                            if s.meshes[i].id != did {
+                                kept.push(s.meshes[i].clone())
+                            }
+                        }
+                        s.meshes = kept
+                    }
+                },
+                .None => {},
+            }
+            match s.find_pointcloud_idx(did) {
+                .Some(pi) => {
+                    had_pc = true
+                    if s.pointclouds[pi].users > 0u32 {
+                        s.pointclouds[pi].users -= 1u32
+                    }
+                    if s.pointclouds[pi].users == 0u32 {
+                        let kept = Vec.new<PointCloudData>()
+                        for i in 0u64..s.pointclouds.len() {
+                            if s.pointclouds[i].id != did {
+                                kept.push(s.pointclouds[i].clone())
+                            }
+                        }
+                        s.pointclouds = kept
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    if obj_kind == BA_OBJ_POINTCLOUD || had_pc {
+        cleanup_unused_ballistic_sphere_protos(mut s)
+    }
+}
+
+// ---- Ballistic cloud materialization ----
+
+priv fn engine_overlay_is_mix_channel(name: str) -> bool {
+    name == "mix_color_r" || name == "mix_color_g" || name == "mix_color_b"
+        || name == "mix_absorption_r" || name == "mix_absorption_g" || name == "mix_absorption_b"
+}
+
+priv fn engine_overlay_has_column(columns: [(str, Vec<f32>)], key: str) -> bool {
+    for i in 0u64..columns.len() {
+        if columns[i].0 == key { return true }
+    }
+    false
+}
+
+priv fn engine_overlay_find_column(columns: [(str, Vec<f32>)], key: str) -> Option<u64> {
+    for i in 0u64..columns.len() {
+        if columns[i].0 == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn engine_overlay_has_written(written: [str], key: str) -> bool {
+    for i in 0u64..written.len() {
+        if written[i] == key { return true }
+    }
+    false
+}
+
+priv fn engine_overlay_stale_ballistic_cleanup(mut s: SceneState, wanted: [str]) {
+    let stale = Vec.new<str>()
+    for i in 0u64..s.objects.len() {
+        let obj = s.objects[i].clone()
+        if engine_overlay_object_owned(obj) {
+            if !engine_overlay_contains_str(wanted, obj.name) {
+                stale.push(obj.name.clone())
+            }
+        }
+    }
+    for i in 0u64..stale.len() {
+        engine_overlay_remove_if_owned(mut s, stale[i].clone())
+    }
+}
+
+pub fn materialize_ballistic_clouds(mut s: SceneState, clouds: [BallisticCloud]) fails { FfiError } {
+    let wanted = Vec.new<str>()
+    for ci in 0u64..clouds.len() {
+        let cloud = clouds[ci].clone()
+        let count = cloud.spheres.len()
+        if count == 0u64 { continue }
+        if count > I32_MAX_U64 {
+            fail err_invalid("fluid point cloud '${cloud.name}' exceeds Blender point limit")
+        }
+        let .Some(mat_idx) = s.find_material_idx(cloud.material) else {
+            fail err_invalid("missing fluid material")
+        }
+        let mat_name = s.materials[mat_idx].name.clone()
+
+        let existing_oi = s.find_object_by_name(cloud.name)
+        let existing_pi_opt = Vec.new<u64>()
+        match existing_oi {
+            .Some(oi) => {
+                let obj = s.objects[oi].clone()
+                if obj.kind != BA_OBJ_POINTCLOUD {
+                    fail err_invalid("fluid object '${cloud.name}' already exists and is not a point cloud")
+                }
+                if !engine_overlay_idprop_text_eq(obj.idprops, OVERLAY_DROPS_OWNER_PROP, OVERLAY_DROPS_OWNER_TAG) {
+                    fail err_invalid("fluid object '${cloud.name}' already exists and is not owned by the fluid overlay")
+                }
+                let .Some(did) = obj.data_id else {
+                    fail err_invalid("fluid object '${cloud.name}' has no point cloud data")
+                }
+                let .Some(pi) = s.find_pointcloud_idx(did) else {
+                    fail err_invalid("fluid object '${cloud.name}' has no point cloud data")
+                }
+                if s.pointclouds[pi].users > 1u32 {
+                    fail err_invalid("fluid object '${cloud.name}' shares point cloud data with another object")
+                }
+                for oi2 in 0u64..s.objects.len() {
+                    if oi2 == oi { continue }
+                    let other = s.objects[oi2].clone()
+                    match other.data_id {
+                        .Some(other_did) => {
+                            if other_did == did {
+                                fail err_invalid("fluid object '${cloud.name}' shares point cloud data with another object")
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                existing_pi_opt.push(pi)
+            },
+            .None => {},
+        }
+
+        let positions = Vec.new<[f32; 3]>()
+        let velocities = Vec.new<[f32; 3]>()
+        let radii = Vec.new<f32>()
+        let transforms = Vec.new<[f32; 12]>()
+        for si in 0u64..count {
+            let sp = cloud.spheres[si]
+            if !engine_overlay_vec3_finite(sp.centre) || !engine_overlay_vec3_finite(sp.velocity)
+                || !std.f32.is_finite(sp.radius) || sp.radius < 0.0f32 {
+                fail err_invalid("invalid ballistic sphere in '${cloud.name}'")
+            }
+            positions.push(sp.centre)
+            velocities.push(sp.velocity)
+            radii.push(sp.true_radius())
+            let r = sp.smooth_instance_radius()
+            let x = sp.centre[0u64]
+            let y = sp.centre[1u64]
+            let z = sp.centre[2u64]
+            transforms.push([r, 0.0f32, 0.0f32, x, 0.0f32, r, 0.0f32, y, 0.0f32, 0.0f32, r, z])
+        }
+        let zeros = Vec.filled<f32>(count, 0.0f32)
+
+        let columns = Vec.new<(str, Vec<f32>)>()
+        let scalars_in = cloud.scalars.clone()
+        for entry in scalars_in {
+            let nm = entry.0.clone()
+            let vals = entry.1.clone()
+            if vals.len() != count { continue }
+            if engine_overlay_has_column(columns, nm) { continue }
+            columns.push((nm, vals))
+        }
+        columns.sort_by { a, b =>
+            if a.0 < b.0 { .Less }
+            else if a.0 > b.0 { .Greater }
+            else { .Equal }
+        }
+
+        let written = Vec.new<str>()
+        let scalar_refs = Vec.new<(str, Vec<f32>)>()
+        written.push("radius")
+        scalar_refs.push(("radius", radii.clone()))
+        written.push("ripple")
+        scalar_refs.push(("ripple", zeros.clone()))
+        written.push("flow_mix")
+        scalar_refs.push(("flow_mix", zeros.clone()))
+        for keyi in 0u64..columns.len() {
+            let key = columns[keyi].0.clone()
+            if engine_overlay_is_mix_channel(key) { continue }
+            if !cloud.mixed && key.starts_with("mix_") { continue }
+            if !cloud.foam && (key == "foam_density" || key == "foam_edge" || key == "foam_age") { continue }
+            if engine_overlay_has_written(written, key) { continue }
+            let vals = columns[keyi].1.clone()
+            if !engine_overlay_floats_finite(vals) {
+                fail err_invalid("non-finite fluid scalar channel '$key'")
+            }
+            written.push(key.clone())
+            scalar_refs.push((key, vals))
+        }
+        if cloud.foam {
+            let sources = ["foam_density", "foam_edge"]
+            let aliases = ["foam", "edge_foam"]
+            for ai in 0u64..2u64 {
+                let alias = aliases[ai]
+                if engine_overlay_has_column(columns, alias) || engine_overlay_has_written(written, alias) { continue }
+                match engine_overlay_find_column(columns, sources[ai]) {
+                    .Some(ci2) => {
+                        let vals = columns[ci2].1.clone()
+                        if !engine_overlay_floats_finite(vals) {
+                            fail err_invalid("non-finite fluid scalar channel '$alias'")
+                        }
+                        written.push(alias.clone())
+                        scalar_refs.push((alias.clone(), vals))
+                    },
+                    .None => {},
+                }
+            }
+        }
+        let mixed_attrs = Vec.new<(str, Vec<f32>)>()
+        if cloud.mixed {
+            let targets = ["mix_color", "mix_absorption"]
+            let channels_r = [["mix_color_r", "mix_color_g", "mix_color_b"], ["mix_absorption_r", "mix_absorption_g", "mix_absorption_b"]]
+            for ti in 0u64..2u64 {
+                let ch = channels_r[ti]
+                let present: u64 = (if engine_overlay_has_column(columns, ch[0u64]) { 1u64 } else { 0u64 })
+                    + (if engine_overlay_has_column(columns, ch[1u64]) { 1u64 } else { 0u64 })
+                    + (if engine_overlay_has_column(columns, ch[2u64]) { 1u64 } else { 0u64 })
+                if present == 0u64 { continue }
+                if present != 3u64 {
+                    fail err_invalid("incomplete scalar channels for '${targets[ti]}'")
+                }
+                let .Some(ri) = engine_overlay_find_column(columns, ch[0u64]) else { fail err_invalid("incomplete scalar channels for '${targets[ti]}'") }
+                let .Some(gi) = engine_overlay_find_column(columns, ch[1u64]) else { fail err_invalid("incomplete scalar channels for '${targets[ti]}'") }
+                let .Some(bi) = engine_overlay_find_column(columns, ch[2u64]) else { fail err_invalid("incomplete scalar channels for '${targets[ti]}'") }
+                let red = columns[ri].1.clone()
+                let green = columns[gi].1.clone()
+                let blue = columns[bi].1.clone()
+                let rgb = Vec.new<f32>()
+                for k in 0u64..count {
+                    rgb.push(red[k])
+                    rgb.push(green[k])
+                    rgb.push(blue[k])
+                }
+                if !engine_overlay_floats_finite(rgb) {
+                    fail err_invalid("non-finite fluid scalar channel '${targets[ti]}'")
+                }
+                mixed_attrs.push((targets[ti].clone(), rgb))
+            }
+        }
+        let flat_positions = Vec.new<f32>()
+        for i in 0u64..positions.len() {
+            let p = positions[i]
+            flat_positions.push(p[0u64])
+            flat_positions.push(p[1u64])
+            flat_positions.push(p[2u64])
+        }
+        let flat_velocities = Vec.new<f32>()
+        for i in 0u64..velocities.len() {
+            let v = velocities[i]
+            flat_velocities.push(v[0u64])
+            flat_velocities.push(v[1u64])
+            flat_velocities.push(v[2u64])
+        }
+        if !engine_overlay_floats_finite(flat_positions) || !engine_overlay_floats_finite(flat_velocities) {
+            fail err_invalid("non-finite ballistic cloud data")
+        }
+
+        let proto = ensure_ballistic_sphere_proto(mut s)?
+        let parent_id_opt = Vec.new<u32>()
+        let parent_cols = Vec.new<u32>()
+        let parent_opt = cloud.parent_name.clone()
+        match parent_opt {
+            .Some(pname) => {
+                if pname != cloud.name {
+                    match s.find_object_by_name(pname) {
+                        .Some(pi2) => {
+                            let po = s.objects[pi2].clone()
+                            parent_id_opt.push(po.id)
+                            for c in po.collections {
+                                engine_overlay_push_unique_u32(mut parent_cols, c)
+                            }
+                            for ci in 0u64..s.collections.len() {
+                                let cid = s.collections[ci].id
+                                if cid == 0u32 { continue }
+                                let members = s.collections[ci].objects.clone()
+                                for mi3 in 0u64..members.len() {
+                                    if members[mi3] == po.id {
+                                        engine_overlay_push_unique_u32(mut parent_cols, cid)
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+
+        let pi_final: u64 = 0u64
+        let oi_final: u64 = 0u64
+        let existing_done = match existing_oi {
+            .Some(_) => true,
+            .None => false,
+        }
+        if existing_done {
+            pi_final = existing_pi_opt[0u64]
+            oi_final = match existing_oi { .Some(v) => v, .None => 0u64 }
+        } else {
+            let pc_id = s.alloc_id()?
+            let obj_id = s.alloc_obj_id()?
+            let pc = PointCloudData.new(pc_id, cloud.name)
+            pc.users = 1u32
+            pc.materials.push(cloud.material)
+            pc.positions = positions.clone()
+            pc.radii = radii.clone()
+            pc.instance_transforms = transforms.clone()
+            pc.instance_proto = .Some(proto.clone())
+            pc.instance_mesh = .Some(proto.clone())
+            pc.idprops.insert(INSTANCE_PROTO_PROP.clone(), IdProp.Bytes { value: engine_overlay_bytes_of_str(proto.clone()) })
+            pc.idprops.insert(INSTANCE_MESH_PROP.clone(), IdProp.Bytes { value: engine_overlay_bytes_of_str(proto.clone()) })
+            pc.attrs = Vec.new<MeshAttr>()
+            pc.set_attr_floats("velocity", 3u32, 0u32, flat_velocities.clone())
+            for si2 in 0u64..scalar_refs.len() {
+                pc.set_attr_floats(scalar_refs[si2].0.clone(), 1u32, 0u32, scalar_refs[si2].1.clone())
+            }
+            pc.set_attr_floats("flow_a", 3u32, 0u32, flat_positions.clone())
+            pc.set_attr_floats("flow_b", 3u32, 0u32, flat_positions.clone())
+            for mi2 in 0u64..mixed_attrs.len() {
+                pc.set_attr_floats(mixed_attrs[mi2].0.clone(), 3u32, 0u32, mixed_attrs[mi2].1.clone())
+            }
+            let obj = SceneObject.new(obj_id, cloud.name, BA_OBJ_POINTCLOUD, .Some(pc_id))
+            obj.transform = Transform.identity()
+            obj.materials.push(cloud.material)
+            obj.idprops.insert(OVERLAY_DROPS_OWNER_PROP.clone(), IdProp.Text { value: OVERLAY_DROPS_OWNER_TAG })
+            s.pointclouds.push(pc)
+            s.objects.push(obj)
+            pi_final = s.pointclouds.len() - 1u64
+            oi_final = s.objects.len() - 1u64
+        }
+
+        let pc2 = s.pointclouds[pi_final].clone()
+        pc2.materials = Vec.new<u32>()
+        pc2.materials.push(cloud.material)
+        pc2.users = 1u32
+        pc2.positions = positions
+        pc2.radii = radii
+        pc2.instance_transforms = transforms
+        pc2.instance_ids = Vec.new<u32>()
+        pc2.instance_proto = .Some(proto.clone())
+        pc2.instance_mesh = .Some(proto.clone())
+        pc2.idprops.insert(INSTANCE_PROTO_PROP.clone(), IdProp.Bytes { value: engine_overlay_bytes_of_str(proto.clone()) })
+        pc2.idprops.insert(INSTANCE_MESH_PROP.clone(), IdProp.Bytes { value: engine_overlay_bytes_of_str(proto.clone()) })
+        pc2.attrs = Vec.new<MeshAttr>()
+        pc2.set_attr_floats("velocity", 3u32, 0u32, flat_velocities)
+        for si2 in 0u64..scalar_refs.len() {
+            pc2.set_attr_floats(scalar_refs[si2].0.clone(), 1u32, 0u32, scalar_refs[si2].1.clone())
+        }
+        pc2.set_attr_floats("flow_a", 3u32, 0u32, flat_positions.clone())
+        pc2.set_attr_floats("flow_b", 3u32, 0u32, flat_positions)
+        for mi2 in 0u64..mixed_attrs.len() {
+            pc2.set_attr_floats(mixed_attrs[mi2].0.clone(), 3u32, 0u32, mixed_attrs[mi2].1.clone())
+        }
+        s.pointclouds[pi_final] = pc2
+
+        let obj2 = s.objects[oi_final].clone()
+        obj2.transform = Transform.identity()
+        obj2.materials = Vec.new<u32>()
+        obj2.materials.push(cloud.material)
+        obj2.idprops.insert(OVERLAY_DROPS_OWNER_PROP.clone(), IdProp.Text { value: OVERLAY_DROPS_OWNER_TAG })
+        obj2.parent = .None
+        obj2.parent_bone = .None
+        obj2.collections = Vec.new<u32>()
+        if parent_id_opt.len() > 0u64 {
+            obj2.parent = .Some(parent_id_opt[0u64])
+            obj2.collections = parent_cols.clone()
+        }
+        s.objects[oi_final] = obj2
+        let final_obj = s.objects[oi_final].clone()
+        for ci in 0u64..s.collections.len() {
+            let cid = s.collections[ci].id
+            let want_member = false
+            for k in 0u64..final_obj.collections.len() {
+                if final_obj.collections[k] == cid { want_member = true }
+            }
+            let col = s.collections[ci].clone()
+            let next = Vec.new<u32>()
+            let present = false
+            for k in 0u64..col.objects.len() {
+                let oid2 = col.objects[k]
+                if oid2 == final_obj.id {
+                    if want_member {
+                        present = true
+                        next.push(oid2)
+                    }
+                } else {
+                    next.push(oid2)
+                }
+            }
+            if want_member && !present {
+                next.push(final_obj.id)
+            }
+            col.objects = next
+            s.collections[ci] = col
+        }
+
+        wanted.push(cloud.name.clone())
+        let _ = mat_name
+    }
+    engine_overlay_stale_ballistic_cleanup(mut s, wanted)
+}
+
+// ---- Overlay frame materialization ----
+
+priv fn engine_overlay_materialize_liquid_mesh(
+    mut s: SceneState,
+    name: str,
+    material_id: u32,
+    mesh: FluidMesh,
+    wet_mask: Option<Vec<f32>>,
+) fails { FfiError } {
+    let face_count = mesh.indices.len() / 3u64
+    if face_count == 0u64 || mesh.positions.is_empty() || mesh.indices.len() % 3u64 != 0u64 {
+        fail err_invalid("fluid mesh is empty")
+    }
+    let .Some(mat_idx) = s.find_material_idx(material_id) else {
+        fail err_invalid("missing fluid material")
+    }
+    let flat_positions = Vec.new<f32>()
+    for i in 0u64..mesh.positions.len() {
+        if !engine_overlay_vec3_finite(mesh.positions[i]) {
+            fail err_invalid("non-finite fluid mesh position")
+        }
+        flat_positions.push(mesh.positions[i][0u64])
+        flat_positions.push(mesh.positions[i][1u64])
+        flat_positions.push(mesh.positions[i][2u64])
+    }
+    for i in 0u64..mesh.indices.len() {
+        if mesh.indices[i].to_u64() >= mesh.positions.len() {
+            fail err_invalid("fluid mesh index out of range")
+        }
+    }
+    let existing_oi = s.find_object_by_name(name)
+    let has_existing = match existing_oi { .Some(_) => true, .None => false }
+    if has_existing {
+        let oi = match existing_oi { .Some(v) => v, .None => 0u64 }
+        let obj = s.objects[oi].clone()
+        if obj.kind != BA_OBJ_MESH {
+            fail err_invalid("fluid object '$name' already exists and is not a mesh")
+        }
+        if !engine_overlay_idprop_text_eq(obj.idprops, engine_overlay_MESH_OWNER_PROP, OVERLAY_DROPS_OWNER_TAG) {
+            fail err_invalid("fluid object '$name' already exists and is not owned by the fluid overlay")
+        }
+        let .Some(did) = obj.data_id else {
+            fail err_invalid("fluid object '$name' has no mesh data")
+        }
+        let .Some(mi) = s.find_mesh_idx(did) else {
+            fail err_invalid("fluid object '$name' has no mesh data")
+        }
+        if s.meshes[mi].users > 1u32 {
+            fail err_invalid("fluid object '$name' shares mesh data with another object")
+        }
+        for oi2 in 0u64..s.objects.len() {
+            if oi2 == oi { continue }
+            let other = s.objects[oi2].clone()
+            match other.data_id {
+                .Some(other_did) => {
+                    if other_did == did {
+                        fail err_invalid("fluid object '$name' shares mesh data with another object")
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let oi_final: u64 = 0u64
+    let mi_final: u64 = 0u64
+    if has_existing {
+        let oi = match existing_oi { .Some(v) => v, .None => 0u64 }
+        oi_final = oi
+        let obj = s.objects[oi].clone()
+        let did = match obj.data_id { .Some(v) => v, .None => 0u32 }
+        mi_final = match s.find_mesh_idx(did) { .Some(v) => v, .None => 0u64 }
+    } else {
+        let mesh_id = s.alloc_id()?
+        let obj_id = s.alloc_obj_id()?
+        let m = MeshData.new(mesh_id, name)
+        m.users = 1u32
+        let o = SceneObject.new(obj_id, name, BA_OBJ_MESH, .Some(mesh_id))
+        o.idprops.insert(engine_overlay_MESH_OWNER_PROP.clone(), IdProp.Text { value: OVERLAY_DROPS_OWNER_TAG })
+        s.meshes.push(m)
+        s.objects.push(o)
+        mi_final = s.meshes.len() - 1u64
+        oi_final = s.objects.len() - 1u64
+    }
+    let m2 = s.meshes[mi_final].clone()
+    m2.positions = mesh.positions.clone()
+    m2.indices = mesh.indices.clone()
+    m2.edges = Vec.new<[i32; 2]>()
+    m2.material_indices = Vec.filled<u32>(face_count, 0u32)
+    m2.sharp_faces = Vec.filled<bool>(face_count, false)
+    m2.sharp_edges = Vec.new<bool>()
+    m2.attrs = Vec.new<MeshAttr>()
+    if mesh.normals.len() == mesh.positions.len() && !mesh.normals.is_empty() {
+        let flat_normals = Vec.new<f32>()
+        for i in 0u64..mesh.normals.len() {
+            if !engine_overlay_vec3_finite(mesh.normals[i]) {
+                fail err_invalid("non-finite fluid mesh normal")
+            }
+            flat_normals.push(mesh.normals[i][0u64])
+            flat_normals.push(mesh.normals[i][1u64])
+            flat_normals.push(mesh.normals[i][2u64])
+        }
+        m2.normals = mesh.normals.clone()
+        m2.set_attr_floats("custom_normal", BA_POINT_DOMAIN, 3u32, 0u32, flat_normals)
+    } else {
+        m2.normals = Vec.new<[f32; 3]>()
+    }
+    if mesh.velocities.len() == mesh.positions.len() && !mesh.velocities.is_empty() {
+        let flat_vel = Vec.new<f32>()
+        for i in 0u64..mesh.velocities.len() {
+            if !engine_overlay_vec3_finite(mesh.velocities[i]) {
+                fail err_invalid("non-finite fluid mesh velocity")
+            }
+            flat_vel.push(mesh.velocities[i][0u64])
+            flat_vel.push(mesh.velocities[i][1u64])
+            flat_vel.push(mesh.velocities[i][2u64])
+        }
+        m2.velocities = mesh.velocities.clone()
+    } else {
+        m2.velocities = Vec.new<[f32; 3]>()
+    }
+    let wet_disabled = false
+    match wet_mask {
+        .Some(mask) => {
+            if mask.len() != mesh.positions.len() || !engine_overlay_floats_finite(mask) {
+                fail err_invalid("fluid mesh '$name' has invalid precipitation weights")
+            }
+            let mask_copy = Vec.new<f32>()
+            for mi3 in 0u64..mask.len() {
+                mask_copy.push(mask[mi3])
+            }
+            m2.set_attr_floats("wet_mask", BA_POINT_DOMAIN, 1u32, 0u32, move mask_copy)
+            wet_disabled = true
+        },
+        .None => {},
+    }
+    s.meshes[mi_final] = m2
+
+    let o2 = s.objects[oi_final].clone()
+    o2.transform = Transform.identity()
+    o2.materials = Vec.new<u32>()
+    o2.materials.push(material_id)
+    o2.idprops.insert(engine_overlay_MESH_OWNER_PROP.clone(), IdProp.Text { value: OVERLAY_DROPS_OWNER_TAG })
+    if wet_disabled {
+        o2.ray_visibility = o2.ray_visibility & 4294967263u32
+    }
+    s.objects[oi_final] = o2
+    let _ = mat_idx
+    let _ = flat_positions
+}
+
+priv fn engine_overlay_find_overlay_stale(s: SceneState, wanted: [str]) -> Vec<str> {
+    let stale = Vec.new<str>()
+    for i in 0u64..s.overlay.materialized_objects.len() {
+        let nm = s.overlay.materialized_objects[i].clone()
+        if !engine_overlay_contains_str(wanted, nm) {
+            stale.push(nm)
+        }
+    }
+    stale
+}
+
+pub fn engine_materialize_overlay(mut s: SceneState, frame: u32) -> bool fails { FfiError } {
+    if s.liquids.is_empty() {
+        if !s.overlay.materialized_objects.is_empty() {
+            let stale = s.overlay.materialized_objects.clone()
+            for i in 0u64..stale.len() {
+                engine_overlay_remove_if_owned(mut s, stale[i].clone())
+            }
+            s.overlay.materialized_objects = Vec.new<str>()
+            let empty_mm = Map.new<str, Vec<str>>()
+            s.overlay.materialized_mesh_materials = empty_mm
+            s.overlay.last_frame = .None
+        }
+        s.overlay.dirty = false
+        return false
+    }
+    let same_frame = match s.overlay.last_frame {
+        .Some(lf) => lf == frame,
+        .None => false,
+    }
+    if same_frame && !s.overlay.dirty {
+        let all_present = true
+        for i in 0u64..s.overlay.materialized_objects.len() {
+            let nm = s.overlay.materialized_objects[i].clone()
+            match s.find_object_by_name(nm) {
+                .Some(_) => {},
+                .None => all_present = false,
+            }
+        }
+        if all_present {
+            return false
+        }
+    }
+
+    let wanted = Vec.new<str>()
+    let mesh_materials = Vec.new<(str, Vec<str>)>()
+    let clouds = Vec.new<BallisticCloud>()
+    let source_count = s.liquids.len()
+    for li in 0u64..source_count {
+        let src = s.liquids[li].clone()
+        let surface_opt = src.frames.get_cloned(frame)
+        match surface_opt {
+            .Some(surface) => {
+                if !surface.liquid.indices.is_empty() {
+                    let name = "Fluid.$li.Liquid"
+                    engine_overlay_materialize_liquid_mesh(mut s, name, src.material, surface.liquid, .None)?
+                    wanted.push(name.clone())
+                    let .Some(mi) = s.find_material_idx(src.material) else { fail err_invalid("missing fluid material") }
+                    let slot_names = Vec.new<str>()
+                    slot_names.push(s.materials[mi].name.clone())
+                    mesh_materials.push((name, slot_names))
+                }
+                match surface.spray {
+                    .Some(spray) => {
+                        if !spray.indices.is_empty() {
+                            let name = "Fluid.$li.Spray"
+                            engine_overlay_materialize_liquid_mesh(mut s, name, src.spray_material, spray, .None)?
+                            wanted.push(name.clone())
+                            let .Some(mi) = s.find_material_idx(src.spray_material) else { fail err_invalid("missing fluid material") }
+                            let slot_names = Vec.new<str>()
+                            slot_names.push(s.materials[mi].name.clone())
+                            mesh_materials.push((name, slot_names))
+                        }
+                    },
+                    .None => {},
+                }
+                if !surface.wetting_mesh.is_none() {
+                    match surface.wetting_mesh {
+                        .Some(wet) => {
+                            if !wet.indices.is_empty() {
+                                let name = "Fluid.$li.Wetting.0"
+                                engine_overlay_materialize_liquid_mesh(mut s, name, src.material, wet, .Some(surface.wetting_mask.clone()))?
+                                wanted.push(name.clone())
+                                let .Some(mi) = s.find_material_idx(src.material) else { fail err_invalid("missing fluid material") }
+                                let slot_names = Vec.new<str>()
+                                slot_names.push(s.materials[mi].name.clone())
+                                mesh_materials.push((name, slot_names))
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                if !surface.spheres.is_empty() {
+                    let cname = "Fluid.$li.liquid.drops"
+                    clouds.push(BallisticCloud {
+                        name: cname.clone(),
+                        parent_name: .None,
+                        material: src.material,
+                        spheres: surface.spheres.clone(),
+                        scalars: Vec.new<(str, Vec<f32>)>(),
+                        mixed: src.mixed,
+                        foam: src.has_foam,
+                    })
+                    wanted.push(cname)
+                    let .Some(mi) = s.find_material_idx(src.material) else { fail err_invalid("missing fluid material") }
+                    let slot_names = Vec.new<str>()
+                    slot_names.push(s.materials[mi].name.clone())
+                    mesh_materials.push(("Fluid.$li.liquid.drops".clone(), slot_names))
+                }
+            },
+            .None => {},
+        }
+    }
+    materialize_ballistic_clouds(mut s, clouds)?
+
+    let stale = engine_overlay_find_overlay_stale(s, wanted)
+    for i in 0u64..stale.len() {
+        engine_overlay_remove_if_owned(mut s, stale[i].clone())
+    }
+    let mm = Map.new<str, Vec<str>>()
+    for i in 0u64..mesh_materials.len() {
+        mm.insert(mesh_materials[i].0.clone(), mesh_materials[i].1.clone())
+    }
+    s.overlay.materialized_objects = wanted
+    s.overlay.materialized_mesh_materials = mm
+    s.overlay.last_frame = .Some(frame)
+    s.overlay.dirty = false
+    true
+}
+
+pub fn engine_materialize_overlay_classified(
+    mut s: SceneState,
+    frame: u32,
+) -> Result<bool, (OverlayErrorKind, str)> {
+    match (try engine_materialize_overlay(mut s, frame)) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => {
+            let kind: OverlayErrorKind = match e.status {
+                .InvalidArgument => OverlayErrorKind.InvalidState,
+                .Io => OverlayErrorKind.InvalidState,
+                _ => OverlayErrorKind.Internal,
+            }
+            .Err((kind, e.message.clone()))
+        },
+    }
+}
+
+pub fn engine_dress_garments(mut s: SceneState, frame: u32) -> bool fails { FfiError } {
+    if s.garments.is_empty() {
+        return false
+    }
+    let gcount = s.garments.len()
+    for gi in 0u64..gcount {
+        let g = s.garments[gi].clone()
+        let frame_opt = g.frames.get_cloned(frame)
+        match frame_opt {
+            .Some(per_mesh) => {
+                let n = if per_mesh.len() < g.mesh_ids.len() { per_mesh.len() } else { g.mesh_ids.len() }
+                for k in 0u64..n {
+                    let mesh_id = g.mesh_ids[k]
+                    let (_, mi) = s.resolve_mesh_obj(mesh_id)?
+                    let positions = per_mesh[k].clone()
+                    let old_len = s.meshes[mi].positions.len()
+                    if positions.len() != old_len {
+                        fail err_invalid("garment mesh '$mesh_id' frame vertex count mismatch")
+                    }
+                    for pi in 0u64..positions.len() {
+                        if !engine_overlay_vec3_finite(positions[pi]) {
+                            fail err_invalid("non-finite garment mesh vertex")
+                        }
+                    }
+                    let m = s.meshes[mi].clone()
+                    m.positions = positions
+                    s.meshes[mi] = m
+                }
+            },
+            .None => {},
+        }
+    }
+    true
+}
+
+// ---- Packed QA summary ----
+
+pub fn engine_qa_summary_with_overlay(s: SceneState) -> Vec<u8> {
+    let objects: u64 = s.objects.len()
+    let meshes: u64 = 0u64
+    let vertices: u64 = 0u64
+    let faces: u64 = 0u64
+    let loops: u64 = 0u64
+    let lights_obj: u64 = 0u64
+    let cameras_obj: u64 = 0u64
+    for oi in 0u64..s.objects.len() {
+        let o = s.objects[oi].clone()
+        if o.kind == BA_OBJ_MESH {
+            meshes += 1u64
+            match o.data_id {
+                .Some(did) => {
+                    match s.find_mesh_idx(did) {
+                        .Some(mi) => {
+                            let m = s.meshes[mi].clone()
+                            vertices += m.positions.len()
+                            let lp = m.indices.len()
+                            let fc = lp / 3u64
+                            loops += lp
+                            faces += fc
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        } else if o.kind == BA_OBJ_LIGHT {
+            lights_obj += 1u64
+        } else if o.kind == BA_OBJ_CAMERA {
+            cameras_obj += 1u64
+        }
+    }
+    let lights = if lights_obj > s.lights.len() { lights_obj } else { s.lights.len() }
+    let cameras = if cameras_obj > s.cameras.len() { cameras_obj } else { s.cameras.len() }
+    let triangles = if loops > faces * 2u64 { loops - faces * 2u64 } else { 0u64 }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(s.frame_current.to_i64().to_u64())
+    b.push_u64_le(objects)
+    b.push_u64_le(meshes)
+    b.push_u64_le(vertices)
+    b.push_u64_le(faces)
+    b.push_u64_le(triangles)
+    b.push_u64_le(s.materials.len())
+    b.push_u64_le(lights)
+    b.push_u64_le(cameras)
+    b.push_u64_le(s.collections.len())
+    b.push_u64_le(s.shots.len())
+    b.push_u64_le(s.liquids.len())
+    b.push_u64_le(s.snows.len())
+    b.push_u64_le(s.garments.len())
+    b.push_u64_le(s.smokes.len())
+    b.push_u64_le(s.assets.len())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---- BAINST01 / BAPCLD02 binary slab encoders ----
+
+priv fn engine_overlay_canonical_f32(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+priv fn engine_overlay_push_canonical_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(engine_overlay_canonical_f32(v)))
+}
+
+priv fn engine_overlay_name_has_nul(name: str) -> bool {
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+pub fn encode_bainst01(
+    entity: [u8],
+    geometry: [u8],
+    transforms: [[f32; 12]],
+    random_ids: Option<Vec<u32>>,
+    colors: Option<Vec<[f32; 4]>>,
+    velocities: Option<Vec<[f32; 3]>>,
+    attrs: [(str, u32, Vec<f32>)],
+) -> Option<Vec<u8>> {
+    if entity.len() != 16u64 || geometry.len() != 16u64 { return .None }
+    let count = transforms.len()
+    if count == 0u64 || count > I32_MAX_U64 { return .None }
+    let random_vec = match random_ids {
+        .Some(v) => {
+            if v.len() != count { return .None }
+            v
+        },
+        .None => Vec.new<u32>(),
+    }
+    let colors_vec = match colors {
+        .Some(v) => {
+            if v.len() != count { return .None }
+            v
+        },
+        .None => Vec.new<[f32; 4]>(),
+    }
+    let velocities_vec = match velocities {
+        .Some(v) => {
+            if v.len() != count { return .None }
+            v
+        },
+        .None => Vec.new<[f32; 3]>(),
+    }
+    let has_random = random_vec.len() > 0u64
+    let has_colors = colors_vec.len() > 0u64
+    let has_vel = velocities_vec.len() > 0u64
+    let has_attrs = attrs.len() > 0u64
+    let flags: u32 = 0u32
+    if has_random { flags = flags | 1u32 }
+    if has_colors { flags = flags | 2u32 }
+    if has_vel { flags = flags | 4u32 }
+    if has_attrs { flags = flags | 8u32 }
+    for i in 0u64..count {
+        let t = transforms[i]
+        for k in 0u64..12u64 {
+            if !std.f32.is_finite(t[k]) { return .None }
+        }
+    }
+    for i in 0u64..colors_vec.len() {
+        let c = colors_vec[i]
+        if !std.f32.is_finite(c[0u64]) || !std.f32.is_finite(c[1u64])
+            || !std.f32.is_finite(c[2u64]) || !std.f32.is_finite(c[3u64]) {
+            return .None
+        }
+    }
+    for i in 0u64..velocities_vec.len() {
+        if !engine_overlay_vec3_finite(velocities_vec[i]) { return .None }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("BAINST01")
+    b.push_bytes(entity)
+    b.push_bytes(geometry)
+    b.push_u32_le(flags)
+    b.push_u32_le(count.to_u32())
+    for i in 0u64..count {
+        let t = transforms[i]
+        for k in 0u64..12u64 {
+            bin_push_f32(mut b, t[k])
+        }
+    }
+    for i in 0u64..random_vec.len() {
+        b.push_u32_le(random_vec[i])
+    }
+    for i in 0u64..colors_vec.len() {
+        let c = colors_vec[i]
+        for k in 0u64..4u64 {
+            bin_push_f32(mut b, c[k])
+        }
+    }
+    for i in 0u64..velocities_vec.len() {
+        let v = velocities_vec[i]
+        for k in 0u64..3u64 {
+            bin_push_f32(mut b, v[k])
+        }
+    }
+    if has_attrs {
+        if attrs.len() > std.u32.MAX.to_u64() { return .None }
+        b.push_u32_le(attrs.len().to_u32())
+        for i in 0u64..attrs.len() {
+            let name = attrs[i].0.clone()
+            let comps = attrs[i].1
+            let vals = attrs[i].2.clone()
+            if name.is_empty() || engine_overlay_name_has_nul(name) { return .None }
+            if comps != 1u32 && comps != 3u32 && comps != 4u32 { return .None }
+            if name.len() > std.u32.MAX.to_u64() { return .None }
+            let expected = count * comps.to_u64()
+            if vals.len() != expected { return .None }
+            if !engine_overlay_floats_finite(vals) { return .None }
+            b.push_u32_le(name.len().to_u32())
+            b.push_str(name)
+            b.push_u32_le(comps)
+            for k in 0u64..vals.len() {
+                bin_push_f32(mut b, vals[k])
+            }
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+pub fn encode_bapcld02(
+    entity: [u8],
+    material: [u8],
+    positions: [[f32; 3]],
+    radii: [f32],
+    random: [f32],
+    velocities: [[f32; 3]],
+    attrs: [(str, u32, Vec<f32>)],
+) -> Option<Vec<u8>> {
+    if entity.len() != 16u64 || material.len() != 16u64 { return .None }
+    let count = positions.len()
+    if count == 0u64 || count > I32_MAX_U64 { return .None }
+    if radii.len() != count || random.len() != count || velocities.len() != count { return .None }
+    for i in 0u64..count {
+        if !engine_overlay_vec3_finite(positions[i]) { return .None }
+        if !std.f32.is_finite(radii[i]) || radii[i] < 0.0f32 { return .None }
+        if !std.f32.is_finite(random[i]) { return .None }
+        if !engine_overlay_vec3_finite(velocities[i]) { return .None }
+    }
+    for i in 0u64..attrs.len() {
+        let name = attrs[i].0.clone()
+        let comps = attrs[i].1
+        let vals = attrs[i].2.clone()
+        if name.is_empty() || engine_overlay_name_has_nul(name) { return .None }
+        if comps != 1u32 && comps != 3u32 && comps != 4u32 { return .None }
+        if vals.len() != count * comps.to_u64() { return .None }
+        if !engine_overlay_floats_finite(vals) { return .None }
+    }
+    let flags: u32 = 2u32 | 4u32
+    let b = std.bytes.Bytes.new()
+    b.push_str("BAPCLD02")
+    b.push_bytes(entity)
+    b.push_bytes(material)
+    b.push_u32_le(flags)
+    b.push_u32_le(count.to_u32())
+    for i in 0u64..count {
+        let p = positions[i]
+        engine_overlay_push_canonical_f32(mut b, p[0u64])
+        engine_overlay_push_canonical_f32(mut b, p[1u64])
+        engine_overlay_push_canonical_f32(mut b, p[2u64])
+        engine_overlay_push_canonical_f32(mut b, radii[i])
+    }
+    for i in 0u64..count {
+        engine_overlay_push_canonical_f32(mut b, random[i])
+    }
+    for i in 0u64..count {
+        let v = velocities[i]
+        engine_overlay_push_canonical_f32(mut b, v[0u64])
+        engine_overlay_push_canonical_f32(mut b, v[1u64])
+        engine_overlay_push_canonical_f32(mut b, v[2u64])
+    }
+    if attrs.len() > std.u32.MAX.to_u64() { return .None }
+    b.push_u32_le(attrs.len().to_u32())
+    for i in 0u64..attrs.len() {
+        let name = attrs[i].0.clone()
+        let comps = attrs[i].1
+        let vals = attrs[i].2.clone()
+        if name.len() > std.u32.MAX.to_u64() { return .None }
+        b.push_u32_le(name.len().to_u32())
+        b.push_str(name)
+        b.push_u32_le(comps)
+        for k in 0u64..vals.len() {
+            engine_overlay_push_canonical_f32(mut b, vals[k])
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}

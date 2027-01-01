@@ -1,0 +1,4040 @@
+// SPDX-License-Identifier: MIT
+namespace ba_ffi
+
+// Runtime-behavior tests for shader.blood, optics.blood, passes.blood,
+// texture.blood, spatial.blood and asset.blood.
+
+// ---------------------------------------------------------------------------
+// Shared test helpers (all prefixed shader_optics_media_tests_)
+// ---------------------------------------------------------------------------
+
+priv fn shader_optics_media_tests_cstr(s: str) -> u64 needs { FfiOs } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    let addr = FfiOs.alloc(b.len())
+    FfiOs.copy_to_raw(addr, b.view_of())
+    addr
+}
+
+priv fn shader_optics_media_tests_write_bytes(addr: u64, data: [u8]) needs { FfiOs } {
+    FfiOs.copy_to_raw(addr, data)
+}
+
+priv fn shader_optics_media_tests_write_f32s(addr: u64, vals: [f32]) needs { std.Unsafe } {
+    let i = 0u64
+    while i < vals.len() {
+        raw_write_f32(addr + i * 4u64, vals[i])
+        i += 1u64
+    }
+}
+
+priv fn shader_optics_media_tests_write_f64s(addr: u64, vals: [f64]) needs { std.Unsafe } {
+    let i = 0u64
+    while i < vals.len() {
+        raw_write_f64(addr + i * 8u64, vals[i])
+        i += 1u64
+    }
+}
+
+priv fn shader_optics_media_tests_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn shader_optics_media_tests_scene(mode: SceneMode) -> u64 needs { FfiOs } fails { FfiError } {
+    let tag = match mode {
+        .Document => SCENE_TAG_DOCUMENT,
+        .EngineOwned => SCENE_TAG_ENGINE_OWNED,
+        .EngineBorrowed => SCENE_TAG_ENGINE_BORROWED,
+    }
+    scene_insert(SceneState.new(mode), tag)?
+}
+
+priv fn shader_optics_media_tests_drop_scene(handle: u64) needs { FfiOs } {
+    let _ = try { table_remove<SceneState>(SLOT_SCENES, handle)?; 0u8 } catch { FfiError { .. } => 0u8 }
+}
+
+priv fn shader_optics_media_tests_valid_pbr() -> BaPbr {
+    BaPbr {
+        base_color: [0.8f32, 0.8f32, 0.8f32],
+        metallic: 0.0f32,
+        roughness: 0.5f32,
+        ior: 1.5f32,
+        specular: 0.5f32,
+        coat: 0.0f32,
+        coat_roughness: 0.03f32,
+        transmission: 0.0f32,
+        sss: 0.0f32,
+        aniso: 0.0f32,
+        emission: [0.0f32, 0.0f32, 0.0f32],
+        emission_strength: 0.0f32,
+        volume_absorption_color: [1.0f32, 1.0f32, 1.0f32],
+        volume_absorption_density: 0.0f32,
+        volume_scatter_color: [1.0f32, 1.0f32, 1.0f32],
+        volume_scatter_density: 0.0f32,
+        volume_anisotropy: 0.0f32,
+        thin_wall: 0u32,
+        bump: 0.0f32,
+        noise_scale: 1.0f32,
+    }
+}
+
+priv fn shader_optics_media_tests_pbr_status(p: BaPbr) -> BaStatus {
+    try {
+        validate_pbr(p)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_alloc_pbr(p: BaPbr) -> u64 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let addr = FfiOs.alloc(112u64)
+    write_BaPbr(addr, p)?
+    addr
+}
+
+priv fn shader_optics_media_tests_node_index(g: MaterialGraph, id: u32) -> Option<u64> {
+    let i = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn shader_optics_media_tests_node_id(g: MaterialGraph, ty: str) -> Option<u32> {
+    let i = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].node_type == ty {
+            return .Some(g.nodes[i].id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn shader_optics_media_tests_count_type(g: MaterialGraph, ty: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].node_type == ty {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn shader_optics_media_tests_param_f32(g: MaterialGraph, id: u32, key: str) -> Option<f32> {
+    let .Some(idx) = shader_optics_media_tests_node_index(g, id) else { return .None }
+    match g.nodes[idx].params.lookup(key) {
+        .Some(v) => match v {
+            .F32 { v: x } => .Some(x),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn shader_optics_media_tests_param_i32(g: MaterialGraph, id: u32, key: str) -> Option<i32> {
+    let .Some(idx) = shader_optics_media_tests_node_index(g, id) else { return .None }
+    match g.nodes[idx].params.lookup(key) {
+        .Some(v) => match v {
+            .I32 { v: x } => .Some(x),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn shader_optics_media_tests_param_str(g: MaterialGraph, id: u32, key: str) -> Option<str> {
+    let .Some(idx) = shader_optics_media_tests_node_index(g, id) else { return .None }
+    match g.nodes[idx].params.lookup(key) {
+        .Some(v) => match v {
+            .Str { v: x } => .Some(x),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn shader_optics_media_tests_param_bool(g: MaterialGraph, id: u32, key: str) -> Option<bool> {
+    let .Some(idx) = shader_optics_media_tests_node_index(g, id) else { return .None }
+    match g.nodes[idx].params.lookup(key) {
+        .Some(v) => match v {
+            .Bool { v: x } => .Some(x),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn shader_optics_media_tests_param_vec3(g: MaterialGraph, id: u32, key: str) -> Option<[f32; 3]> {
+    let .Some(idx) = shader_optics_media_tests_node_index(g, id) else { return .None }
+    match g.nodes[idx].params.lookup(key) {
+        .Some(v) => match v {
+            .Vec3 { v: x } => .Some(x),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn shader_optics_media_tests_param_ramp(g: MaterialGraph, id: u32, key: str) -> Option<Vec<(f32, [f32; 4])>> {
+    let .Some(idx) = shader_optics_media_tests_node_index(g, id) else { return .None }
+    match g.nodes[idx].params.lookup(key) {
+        .Some(v) => match v {
+            .Ramp { stops } => .Some(stops.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn shader_optics_media_tests_has_any_link_to(g: MaterialGraph, dst: u32, in_name: str) -> bool {
+    let i = 0u64
+    while i < g.links.len() {
+        let l = g.links[i]
+        if l.dst_node == dst && l.dst_input == in_name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn shader_optics_media_tests_has_link(g: MaterialGraph, src: u32, out_name: str, dst: u32, in_name: str) -> bool {
+    let i = 0u64
+    while i < g.links.len() {
+        let l = g.links[i]
+        if l.src_node == src && l.src_output == out_name && l.dst_node == dst && l.dst_input == in_name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn shader_optics_media_tests_graph_valid(g: MaterialGraph) -> bool {
+    if g.nodes.is_empty() {
+        return false
+    }
+    let max_id = 0u32
+    let i = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].node_type.is_empty() {
+            return false
+        }
+        if i == 0u64 || g.nodes[i].id > max_id {
+            max_id = g.nodes[i].id
+        }
+        let j = i + 1u64
+        while j < g.nodes.len() {
+            if g.nodes[j].id == g.nodes[i].id {
+                return false
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if g.next_node_id <= max_id {
+        return false
+    }
+    let .Some(slot) = g.surface_out else { return false }
+    if shader_optics_media_tests_node_index(g, slot.0).is_none() || slot.1.is_empty() {
+        return false
+    }
+    let li = 0u64
+    while li < g.links.len() {
+        let l = g.links[li]
+        if shader_optics_media_tests_node_index(g, l.src_node).is_none() {
+            return false
+        }
+        if shader_optics_media_tests_node_index(g, l.dst_node).is_none() {
+            return false
+        }
+        if l.src_output.is_empty() || l.dst_input.is_empty() {
+            return false
+        }
+        li += 1u64
+    }
+    true
+}
+
+priv fn shader_optics_media_tests_cube_mesh(id: u32, name: str, half: f32) -> MeshData {
+    let m = MeshData.new(id, name)
+    let h = half
+    let nh = -half
+    m.positions.push([nh, nh, nh])
+    m.positions.push([h, nh, nh])
+    m.positions.push([h, h, nh])
+    m.positions.push([nh, h, nh])
+    m.positions.push([nh, nh, h])
+    m.positions.push([h, nh, h])
+    m.positions.push([h, h, h])
+    m.positions.push([nh, h, h])
+    m.indices.push(4u32)
+    m.indices.push(5u32)
+    m.indices.push(6u32)
+    m.indices.push(4u32)
+    m.indices.push(6u32)
+    m.indices.push(7u32)
+    m.indices.push(0u32)
+    m.indices.push(3u32)
+    m.indices.push(2u32)
+    m.indices.push(0u32)
+    m.indices.push(2u32)
+    m.indices.push(1u32)
+    m.indices.push(1u32)
+    m.indices.push(2u32)
+    m.indices.push(6u32)
+    m.indices.push(1u32)
+    m.indices.push(6u32)
+    m.indices.push(5u32)
+    m.indices.push(0u32)
+    m.indices.push(4u32)
+    m.indices.push(7u32)
+    m.indices.push(0u32)
+    m.indices.push(7u32)
+    m.indices.push(3u32)
+    m.indices.push(3u32)
+    m.indices.push(7u32)
+    m.indices.push(6u32)
+    m.indices.push(3u32)
+    m.indices.push(6u32)
+    m.indices.push(2u32)
+    m.indices.push(0u32)
+    m.indices.push(1u32)
+    m.indices.push(5u32)
+    m.indices.push(0u32)
+    m.indices.push(5u32)
+    m.indices.push(4u32)
+    m
+}
+
+priv fn shader_optics_media_tests_add_cube(mut st: SceneState, name: str, center: [f32; 3], half: f32) -> u32 fails { FfiError } {
+    let mesh_id = st.alloc_id()?
+    let obj_id = st.alloc_id()?
+    st.meshes.push(shader_optics_media_tests_cube_mesh(mesh_id, name, half))
+    let obj = SceneObject.new(obj_id, name, BA_OBJ_MESH, .Some(mesh_id))
+    obj.transform.location = center
+    st.objects.push(move obj)
+    obj_id
+}
+
+priv fn shader_optics_media_tests_rs_eq(a: BaRenderSettings, b: BaRenderSettings) -> bool {
+    a.struct_size == b.struct_size
+        && a.max_bounces == b.max_bounces
+        && a.diffuse_bounces == b.diffuse_bounces
+        && a.glossy_bounces == b.glossy_bounces
+        && a.transmission_bounces == b.transmission_bounces
+        && a.transparent_max_bounces == b.transparent_max_bounces
+        && a.clamp_direct == b.clamp_direct
+        && a.clamp_indirect == b.clamp_indirect
+        && a.adaptive_threshold == b.adaptive_threshold
+        && a.denoise_prefilter == b.denoise_prefilter
+}
+
+priv fn shader_optics_media_tests_set_render_status(scene: u64, saddr: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_scene_set_render_settings(scene, saddr)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_set_glare_status(scene: u64, caddr: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_scene_set_glare(scene, caddr)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_set_curves_status(scene: u64, caddr: u64, paddr: u64, count: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_scene_set_view_curves(scene, caddr, paddr, count)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_set_color_status(scene: u64, caddr: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_scene_set_color_config(scene, caddr)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_resolve_look_status(look: BaLiquidLook, preset: LiquidPreset) -> BaStatus {
+    try {
+        let _ = resolve_liquid_look(look, preset)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_decode_status(bytes: [u8]) -> BaStatus {
+    try {
+        let _ = decode_png_rgba8(bytes)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_encode_status(w: u32, h: u32, data: [u8]) -> BaStatus {
+    try {
+        let _ = encode_png_rgba8(w, h, data)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_project_status(cam: u64, w: u32, h: u32, inp: u64, inv: u32, out: u64) -> BaStatus needs { std.Unsafe } {
+    try {
+        impl_ba_camera_project(cam, w, h, inp, inv, out)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_extract_status(scene: u64, image: u32, quad: u64, w: u32, h: u32, out: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_texture_extract(scene, image, quad, w, h, out)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+// ---------------------------------------------------------------------------
+// shader.blood tests
+// ---------------------------------------------------------------------------
+
+test "shader validate_pbr accepts valid and rejects physical bounds" {
+    let valid = shader_optics_media_tests_valid_pbr()
+    assert shader_optics_media_tests_pbr_status(valid) == .Ok
+
+    let boundary = shader_optics_media_tests_valid_pbr()
+    boundary.ior = 1.0f32
+    boundary.thin_wall = 1u32
+    boundary.volume_anisotropy = -1.0f32
+    boundary.roughness = 1.0f32
+    boundary.metallic = 1.0f32
+    boundary.specular = 0.0f32
+    boundary.coat = 1.0f32
+    boundary.coat_roughness = 0.0f32
+    boundary.transmission = 1.0f32
+    boundary.sss = 0.0f32
+    boundary.aniso = 1.0f32
+    boundary.base_color = [0.0f32, 0.0f32, 0.0f32]
+    boundary.emission = [0.0f32, 0.0f32, 0.0f32]
+    boundary.emission_strength = 0.0f32
+    boundary.noise_scale = 0.0f32
+    boundary.volume_absorption_density = 0.0f32
+    boundary.volume_scatter_density = 0.0f32
+    assert shader_optics_media_tests_pbr_status(boundary) == .Ok
+
+    let low_ior = shader_optics_media_tests_valid_pbr()
+    low_ior.ior = 0.999f32
+    assert shader_optics_media_tests_pbr_status(low_ior) == .InvalidArgument
+
+    let nan_ior = shader_optics_media_tests_valid_pbr()
+    nan_ior.ior = std.f32.NAN
+    assert shader_optics_media_tests_pbr_status(nan_ior) == .InvalidArgument
+
+    let inf_ior = shader_optics_media_tests_valid_pbr()
+    inf_ior.ior = std.f32.INFINITY
+    assert shader_optics_media_tests_pbr_status(inf_ior) == .InvalidArgument
+
+    let thin = shader_optics_media_tests_valid_pbr()
+    thin.thin_wall = 2u32
+    assert shader_optics_media_tests_pbr_status(thin) == .InvalidArgument
+
+    let aniso_hi = shader_optics_media_tests_valid_pbr()
+    aniso_hi.volume_anisotropy = 1.01f32
+    assert shader_optics_media_tests_pbr_status(aniso_hi) == .InvalidArgument
+
+    let aniso_lo = shader_optics_media_tests_valid_pbr()
+    aniso_lo.volume_anisotropy = -1.01f32
+    assert shader_optics_media_tests_pbr_status(aniso_lo) == .InvalidArgument
+
+    let aniso_nan = shader_optics_media_tests_valid_pbr()
+    aniso_nan.volume_anisotropy = std.f32.NAN
+    assert shader_optics_media_tests_pbr_status(aniso_nan) == .InvalidArgument
+
+    let rough = shader_optics_media_tests_valid_pbr()
+    rough.roughness = 1.01f32
+    assert shader_optics_media_tests_pbr_status(rough) == .InvalidArgument
+
+    let rough_neg = shader_optics_media_tests_valid_pbr()
+    rough_neg.roughness = -0.01f32
+    assert shader_optics_media_tests_pbr_status(rough_neg) == .InvalidArgument
+
+    let rough_nan = shader_optics_media_tests_valid_pbr()
+    rough_nan.roughness = std.f32.NAN
+    assert shader_optics_media_tests_pbr_status(rough_nan) == .InvalidArgument
+
+    let metal = shader_optics_media_tests_valid_pbr()
+    metal.metallic = -0.1f32
+    assert shader_optics_media_tests_pbr_status(metal) == .InvalidArgument
+
+    let spec = shader_optics_media_tests_valid_pbr()
+    spec.specular = 1.1f32
+    assert shader_optics_media_tests_pbr_status(spec) == .InvalidArgument
+
+    let coat = shader_optics_media_tests_valid_pbr()
+    coat.coat = 1.1f32
+    assert shader_optics_media_tests_pbr_status(coat) == .InvalidArgument
+
+    let trans = shader_optics_media_tests_valid_pbr()
+    trans.transmission = -0.01f32
+    assert shader_optics_media_tests_pbr_status(trans) == .InvalidArgument
+
+    let sss = shader_optics_media_tests_valid_pbr()
+    sss.sss = 1.5f32
+    assert shader_optics_media_tests_pbr_status(sss) == .InvalidArgument
+
+    let pbr_aniso = shader_optics_media_tests_valid_pbr()
+    pbr_aniso.aniso = -0.2f32
+    assert shader_optics_media_tests_pbr_status(pbr_aniso) == .InvalidArgument
+
+    let bump = shader_optics_media_tests_valid_pbr()
+    bump.bump = 1.2f32
+    assert shader_optics_media_tests_pbr_status(bump) == .InvalidArgument
+
+    let neg_emission = shader_optics_media_tests_valid_pbr()
+    neg_emission.emission = [-0.1f32, 0.0f32, 0.0f32]
+    assert shader_optics_media_tests_pbr_status(neg_emission) == .InvalidArgument
+
+    let nan_emission = shader_optics_media_tests_valid_pbr()
+    nan_emission.emission = [0.0f32, std.f32.NAN, 0.0f32]
+    assert shader_optics_media_tests_pbr_status(nan_emission) == .InvalidArgument
+
+    let neg_strength = shader_optics_media_tests_valid_pbr()
+    neg_strength.emission_strength = -1.0f32
+    assert shader_optics_media_tests_pbr_status(neg_strength) == .InvalidArgument
+
+    let nan_strength = shader_optics_media_tests_valid_pbr()
+    nan_strength.emission_strength = std.f32.NAN
+    assert shader_optics_media_tests_pbr_status(nan_strength) == .InvalidArgument
+
+    let neg_base = shader_optics_media_tests_valid_pbr()
+    neg_base.base_color = [0.0f32, -0.01f32, 0.0f32]
+    assert shader_optics_media_tests_pbr_status(neg_base) == .InvalidArgument
+
+    let bad_abs = shader_optics_media_tests_valid_pbr()
+    bad_abs.volume_absorption_color = [0.0f32, 1.2f32, 0.0f32]
+    assert shader_optics_media_tests_pbr_status(bad_abs) == .InvalidArgument
+
+    let bad_scat = shader_optics_media_tests_valid_pbr()
+    bad_scat.volume_scatter_color = [-0.1f32, 0.0f32, 0.0f32]
+    assert shader_optics_media_tests_pbr_status(bad_scat) == .InvalidArgument
+
+    let bad_density = shader_optics_media_tests_valid_pbr()
+    bad_density.volume_scatter_density = -1.0f32
+    assert shader_optics_media_tests_pbr_status(bad_density) == .InvalidArgument
+
+    let nan_noise = shader_optics_media_tests_valid_pbr()
+    nan_noise.noise_scale = std.f32.NAN
+    assert shader_optics_media_tests_pbr_status(nan_noise) == .InvalidArgument
+}
+
+test "shader apply_pbr_to_material populates fields graph and rejects invalid" {
+    let p = shader_optics_media_tests_valid_pbr()
+    p.base_color = [0.25f32, 0.5f32, 0.75f32]
+    p.metallic = 0.3f32
+    p.roughness = 0.4f32
+    p.ior = 1.45f32
+    p.specular = 0.6f32
+    p.coat = 0.2f32
+    p.coat_roughness = 0.05f32
+    p.transmission = 0.1f32
+    p.sss = 0.15f32
+    p.aniso = 0.25f32
+    p.emission = [0.1f32, 0.2f32, 0.3f32]
+    p.emission_strength = 2.0f32
+    p.volume_absorption_color = [0.5f32, 0.5f32, 0.5f32]
+    p.volume_absorption_density = 2.0f32
+    p.volume_scatter_color = [0.5f32, 0.5f32, 0.5f32]
+    p.volume_scatter_density = 2.0f32
+    p.volume_anisotropy = 0.5f32
+    p.thin_wall = 1u32
+    p.bump = 0.0f32
+    p.noise_scale = 4.0f32
+    let m = MaterialData.new(9u32, "Test")
+    apply_pbr_to_material(mut m, p)?
+    assert m.base_color[0u64] == 0.25f32 && m.base_color[3u64] == 1.0f32
+    assert m.metallic == 0.3f32 && m.roughness == 0.4f32 && m.ior == 1.45f32
+    assert m.specular == 0.6f32 && m.coat == 0.2f32 && m.coat_roughness == 0.05f32
+    assert m.transmission == 0.1f32 && m.sss == 0.15f32 && m.aniso == 0.25f32
+    assert m.emission[0u64] == 0.1f32 && m.emission_strength == 2.0f32
+    assert m.volume_absorption_density == 2.0f32 && m.volume_scatter_density == 2.0f32
+    assert m.volume_anisotropy == 0.5f32 && m.thin_wall == 1u32
+    assert m.graph.nodes.len() == 3u64
+    assert m.graph.nodes[0u64].node_type == "principled_bsdf"
+    assert m.graph.nodes[1u64].node_type == "principled_volume"
+    assert m.graph.nodes[2u64].node_type == "add_closure"
+    let .Some(slot) = m.graph.surface_out else { assert false; return }
+    assert slot.0 == 3u32 && slot.1 == "closure"
+    assert m.graph.links.len() == 2u64
+    assert shader_optics_media_tests_has_link(m.graph, 1u32, "BSDF", 3u32, "closure1")
+    assert shader_optics_media_tests_has_link(m.graph, 2u32, "volume", 3u32, "closure2")
+    assert shader_optics_media_tests_param_f32(m.graph, 1u32, "roughness") == .Some(0.4f32)
+    assert shader_optics_media_tests_param_i32(m.graph, 1u32, "thin_wall") == .Some(1i32)
+    assert shader_optics_media_tests_param_f32(m.graph, 2u32, "density") == .Some(2.0f32)
+    let vcol = shader_optics_media_tests_param_vec3(m.graph, 2u32, "color") ?? [0.0f32, 0.0f32, 0.0f32]
+    assert vcol[0u64] == 0.5f32 && vcol[1u64] == 0.5f32 && vcol[2u64] == 0.5f32
+    let atint = shader_optics_media_tests_param_vec3(m.graph, 2u32, "absorption_color") ?? [9.0f32, 9.0f32, 9.0f32]
+    assert atint[0u64] == 0.0f32 && atint[1u64] == 0.0f32 && atint[2u64] == 0.0f32
+
+    let bump_p = shader_optics_media_tests_valid_pbr()
+    bump_p.bump = 0.5f32
+    bump_p.noise_scale = 7.0f32
+    let bm = MaterialData.new(10u32, "Bump")
+    apply_pbr_to_material(mut bm, bump_p)?
+    assert bm.graph.nodes.len() == 3u64
+    assert bm.graph.nodes[0u64].node_type == "principled_bsdf"
+    assert bm.graph.nodes[1u64].node_type == "noise_texture"
+    assert bm.graph.nodes[2u64].node_type == "bump"
+    assert shader_optics_media_tests_has_link(bm.graph, 2u32, "fac", 3u32, "height")
+    assert shader_optics_media_tests_has_link(bm.graph, 3u32, "normal", 1u32, "normal")
+    assert shader_optics_media_tests_param_f32(bm.graph, 2u32, "scale") == .Some(7.0f32)
+    assert shader_optics_media_tests_param_f32(bm.graph, 3u32, "strength") == .Some(0.5f32)
+
+    let bad = shader_optics_media_tests_valid_pbr()
+    bad.roughness = 2.0f32
+    let kept = MaterialData.new(11u32, "Kept")
+    let status = try {
+        apply_pbr_to_material(mut kept, bad)?
+        BaStatus.Ok
+    } catch { e => e.status }
+    assert status == .InvalidArgument
+    assert kept.base_color[0u64] == 0.8f32 && kept.roughness == 0.5f32 && kept.ior == 1.5f32
+    assert kept.graph.nodes.is_empty() && kept.graph.surface_out is .None
+}
+
+test "shader scene_pbr creates material and rejects duplicates and invalid" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let p = shader_optics_media_tests_alloc_pbr(shader_optics_media_tests_valid_pbr())?
+        defer FfiOs.free(p)
+        let name = shader_optics_media_tests_cstr("Paint")
+        defer FfiOs.free(name)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        raw_write_u32(out, 99u32)
+        impl_ba_scene_pbr(scene, name, p, out)?
+        let paint_id = raw_read_u32(out)
+        assert paint_id == 0u32
+        let (si, sb, st) = scene_take(scene)?
+        assert st.edited
+        assert st.materials.len() == 1u64
+        assert st.materials[0u64].id == paint_id && st.materials[0u64].name == "Paint"
+        assert st.materials[0u64].base_color[0u64] == 0.8f32
+        assert st.materials[0u64].graph.nodes.len() == 1u64
+        assert st.materials[0u64].graph.surface_out is .Some(_)
+        scene_put(si, sb, move st)
+
+        raw_write_u32(out, 77u32)
+        let dup_status = try {
+            impl_ba_scene_pbr(scene, name, p, out)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert dup_status == .InvalidArgument
+        assert raw_read_u32(out) == 77u32
+        let (si2, sb2, st2) = scene_take(scene)?
+        assert st2.materials.len() == 1u64
+        scene_put(si2, sb2, move st2)
+
+        let badp = shader_optics_media_tests_valid_pbr()
+        badp.ior = 0.5f32
+        let bad_addr = shader_optics_media_tests_alloc_pbr(badp)?
+        defer FfiOs.free(bad_addr)
+        let name2 = shader_optics_media_tests_cstr("Bad")
+        defer FfiOs.free(name2)
+        let bad_status = try {
+            impl_ba_scene_pbr(scene, name2, bad_addr, out)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_status == .InvalidArgument
+        let empty = shader_optics_media_tests_cstr("")
+        defer FfiOs.free(empty)
+        let empty_status = try {
+            impl_ba_scene_pbr(scene, empty, p, out)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert empty_status == .InvalidArgument
+        let (si3, sb3, st3) = scene_take(scene)?
+        assert st3.materials.len() == 1u64
+        scene_put(si3, sb3, move st3)
+    }
+}
+
+test "shader node add set parameters roundtrip and reject bad values" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let p = shader_optics_media_tests_alloc_pbr(shader_optics_media_tests_valid_pbr())?
+        defer FfiOs.free(p)
+        let mname = shader_optics_media_tests_cstr("Mat")
+        defer FfiOs.free(mname)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        impl_ba_scene_pbr(scene, mname, p, out)?
+        let noise_ty = shader_optics_media_tests_cstr("noise_texture")
+        defer FfiOs.free(noise_ty)
+        impl_ba_shader_node_add(scene, 0u32, noise_ty, out)?
+        assert raw_read_u32(out) == 2u32
+        let ramp_ty = shader_optics_media_tests_cstr("rgb_ramp")
+        defer FfiOs.free(ramp_ty)
+        impl_ba_shader_node_add(scene, 0u32, ramp_ty, out)?
+        assert raw_read_u32(out) == 3u32
+        let range_ty = shader_optics_media_tests_cstr("map_range")
+        defer FfiOs.free(range_ty)
+        impl_ba_shader_node_add(scene, 0u32, range_ty, out)?
+        assert raw_read_u32(out) == 4u32
+
+        let rough_key = shader_optics_media_tests_cstr("roughness")
+        defer FfiOs.free(rough_key)
+        impl_ba_shader_set_float(scene, 0u32, 1u32, rough_key, 0.25f32)?
+        let bad_nan = try {
+            impl_ba_shader_set_float(scene, 0u32, 1u32, rough_key, std.f32.NAN)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_nan == .InvalidArgument
+        let thin_key = shader_optics_media_tests_cstr("thin_wall")
+        defer FfiOs.free(thin_key)
+        impl_ba_shader_set_int(scene, 0u32, 1u32, thin_key, 1i32)?
+        let base_key = shader_optics_media_tests_cstr("base_color")
+        defer FfiOs.free(base_key)
+        let vec = FfiOs.alloc(16u64)
+        defer FfiOs.free(vec)
+        shader_optics_media_tests_write_f32s(vec, [0.1f32, 0.2f32, 0.3f32])
+        impl_ba_shader_set_vec(scene, 0u32, 1u32, base_key, vec)?
+        shader_optics_media_tests_write_f32s(vec, [std.f32.NAN, 0.0f32, 0.0f32])
+        let vec_bad = try {
+            impl_ba_shader_set_vec(scene, 0u32, 1u32, base_key, vec)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert vec_bad == .InvalidArgument
+
+        let dim_key = shader_optics_media_tests_cstr("dimensions")
+        defer FfiOs.free(dim_key)
+        let d3 = shader_optics_media_tests_cstr("3D")
+        defer FfiOs.free(d3)
+        let bogus = shader_optics_media_tests_cstr("bogus")
+        defer FfiOs.free(bogus)
+        impl_ba_shader_set_str(scene, 0u32, 2u32, dim_key, d3)?
+        let str_bad = try {
+            impl_ba_shader_set_str(scene, 0u32, 2u32, dim_key, bogus)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert str_bad == .InvalidArgument
+        let clamp_key = shader_optics_media_tests_cstr("clamp")
+        defer FfiOs.free(clamp_key)
+        impl_ba_shader_set_bool(scene, 0u32, 4u32, clamp_key, 1u32)?
+        let bool_bad = try {
+            impl_ba_shader_set_bool(scene, 0u32, 4u32, clamp_key, 2u32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bool_bad == .InvalidArgument
+
+        let (si, sb, st) = scene_take(scene)?
+        let g = st.materials[0u64].graph
+        assert g.nodes.len() == 4u64
+        assert g.nodes[1u64].node_type == "noise_texture"
+        assert g.nodes[2u64].node_type == "rgb_ramp"
+        assert g.nodes[3u64].node_type == "map_range"
+        assert shader_optics_media_tests_param_f32(g, 1u32, "roughness") == .Some(0.25f32)
+        assert shader_optics_media_tests_param_i32(g, 1u32, "thin_wall") == .Some(1i32)
+        let bc = shader_optics_media_tests_param_vec3(g, 1u32, "base_color") ?? [9.0f32, 9.0f32, 9.0f32]
+        assert bc[0u64] == 0.1f32 && bc[1u64] == 0.2f32 && bc[2u64] == 0.3f32
+        assert shader_optics_media_tests_param_str(g, 2u32, "dimensions") == .Some("3D")
+        assert shader_optics_media_tests_param_bool(g, 4u32, "clamp") == .Some(true)
+        scene_put(si, sb, move st)
+    }
+}
+
+test "shader ramp validation accepts sorted stops and rejects malformed ramps" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let p = shader_optics_media_tests_alloc_pbr(shader_optics_media_tests_valid_pbr())?
+        defer FfiOs.free(p)
+        let mname = shader_optics_media_tests_cstr("RampMat")
+        defer FfiOs.free(mname)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        impl_ba_scene_pbr(scene, mname, p, out)?
+        let ramp_ty = shader_optics_media_tests_cstr("rgb_ramp")
+        defer FfiOs.free(ramp_ty)
+        impl_ba_shader_node_add(scene, 0u32, ramp_ty, out)?
+        assert raw_read_u32(out) == 2u32
+
+        let pos = FfiOs.alloc(16u64)
+        defer FfiOs.free(pos)
+        let rgba = FfiOs.alloc(64u64)
+        defer FfiOs.free(rgba)
+        shader_optics_media_tests_write_f32s(pos, [0.0f32, 0.5f32, 1.0f32])
+        shader_optics_media_tests_write_f32s(rgba, [
+            1.0f32, 0.0f32, 0.0f32, 1.0f32,
+            0.0f32, 1.0f32, 0.0f32, 1.0f32,
+            0.0f32, 0.0f32, 1.0f32, 1.0f32,
+        ])
+        impl_ba_shader_set_ramp(scene, 0u32, 2u32, pos, rgba, 3u64)?
+
+        shader_optics_media_tests_write_f32s(pos, [0.0f32, 0.8f32, 0.5f32])
+        let nonmono = try {
+            impl_ba_shader_set_ramp(scene, 0u32, 2u32, pos, rgba, 3u64)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert nonmono == .InvalidArgument
+
+        shader_optics_media_tests_write_f32s(pos, [-0.1f32, 0.5f32, 1.0f32])
+        let neg_pos = try {
+            impl_ba_shader_set_ramp(scene, 0u32, 2u32, pos, rgba, 3u64)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert neg_pos == .InvalidArgument
+
+        shader_optics_media_tests_write_f32s(pos, [0.0f32, 0.5f32, 1.2f32])
+        let hi_pos = try {
+            impl_ba_shader_set_ramp(scene, 0u32, 2u32, pos, rgba, 3u64)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert hi_pos == .InvalidArgument
+
+        shader_optics_media_tests_write_f32s(pos, [0.0f32, std.f32.NAN, 1.0f32])
+        let nan_pos = try {
+            impl_ba_shader_set_ramp(scene, 0u32, 2u32, pos, rgba, 3u64)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert nan_pos == .InvalidArgument
+
+        shader_optics_media_tests_write_f32s(pos, [0.0f32, 0.5f32, 1.0f32])
+        shader_optics_media_tests_write_f32s(rgba, [
+            1.0f32, 0.0f32, 0.0f32, 1.0f32,
+            0.0f32, std.f32.NAN, 0.0f32, 1.0f32,
+            0.0f32, 0.0f32, 1.0f32, 1.0f32,
+        ])
+        let nan_rgba = try {
+            impl_ba_shader_set_ramp(scene, 0u32, 2u32, pos, rgba, 3u64)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert nan_rgba == .InvalidArgument
+
+        let empty_ramp = try {
+            impl_ba_shader_set_ramp(scene, 0u32, 2u32, 0u64, 0u64, 0u64)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert empty_ramp == .InvalidArgument
+
+        let bad_node = try {
+            impl_ba_shader_set_ramp(scene, 0u32, 99u32, pos, rgba, 3u64)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_node == .InvalidArgument
+
+        let (si, sb, st) = scene_take(scene)?
+        let g = st.materials[0u64].graph
+        let stops = shader_optics_media_tests_param_ramp(g, 2u32, "color_ramp") ?? Vec.new<(f32, [f32; 4])>()
+        assert stops.len() == 3u64
+        assert stops[0u64].0 == 0.0f32 && stops[1u64].0 == 0.5f32 && stops[2u64].0 == 1.0f32
+        assert stops[0u64].1[0u64] == 1.0f32 && stops[1u64].1[1u64] == 1.0f32
+        assert stops[2u64].1[2u64] == 1.0f32 && stops[1u64].1[2u64] == 0.0f32
+        scene_put(si, sb, move st)
+    }
+}
+
+test "shader link rejects self loops cycles and incompatible sockets" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let p = shader_optics_media_tests_alloc_pbr(shader_optics_media_tests_valid_pbr())?
+        defer FfiOs.free(p)
+        let mname = shader_optics_media_tests_cstr("LinkMat")
+        defer FfiOs.free(mname)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        impl_ba_scene_pbr(scene, mname, p, out)?
+        let add_ty = shader_optics_media_tests_cstr("add_closure")
+        defer FfiOs.free(add_ty)
+        impl_ba_shader_node_add(scene, 0u32, add_ty, out)?
+        assert raw_read_u32(out) == 2u32
+        impl_ba_shader_node_add(scene, 0u32, add_ty, out)?
+        assert raw_read_u32(out) == 3u32
+        let math_ty = shader_optics_media_tests_cstr("math")
+        defer FfiOs.free(math_ty)
+        impl_ba_shader_node_add(scene, 0u32, math_ty, out)?
+        assert raw_read_u32(out) == 4u32
+
+        let o_bsdf = shader_optics_media_tests_cstr("BSDF")
+        defer FfiOs.free(o_bsdf)
+        let o_closure = shader_optics_media_tests_cstr("closure")
+        defer FfiOs.free(o_closure)
+        let o_value = shader_optics_media_tests_cstr("value")
+        defer FfiOs.free(o_value)
+        let i_c1 = shader_optics_media_tests_cstr("closure1")
+        defer FfiOs.free(i_c1)
+        let i_c2 = shader_optics_media_tests_cstr("closure2")
+        defer FfiOs.free(i_c2)
+        let i_v1 = shader_optics_media_tests_cstr("value1")
+        defer FfiOs.free(i_v1)
+        let i_bad = shader_optics_media_tests_cstr("nope")
+        defer FfiOs.free(i_bad)
+        let o_bad = shader_optics_media_tests_cstr("NOPE")
+        defer FfiOs.free(o_bad)
+
+        impl_ba_shader_link(scene, 0u32, 1u32, o_bsdf, 2u32, i_c1)?
+        impl_ba_shader_link(scene, 0u32, 2u32, o_closure, 3u32, i_c1)?
+
+        let self_loop = try {
+            impl_ba_shader_link(scene, 0u32, 2u32, o_closure, 2u32, i_c2)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert self_loop == .InvalidArgument
+
+        let cycle = try {
+            impl_ba_shader_link(scene, 0u32, 3u32, o_closure, 2u32, i_c2)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert cycle == .InvalidArgument
+
+        let bad_sockets = try {
+            impl_ba_shader_link(scene, 0u32, 4u32, o_value, 2u32, i_c2)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_sockets == .InvalidArgument
+        let bad_sockets2 = try {
+            impl_ba_shader_link(scene, 0u32, 1u32, o_bsdf, 4u32, i_v1)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_sockets2 == .InvalidArgument
+        let bad_out = try {
+            impl_ba_shader_link(scene, 0u32, 1u32, o_bad, 2u32, i_c2)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_out == .InvalidArgument
+        let bad_in = try {
+            impl_ba_shader_link(scene, 0u32, 1u32, o_bsdf, 2u32, i_bad)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_in == .InvalidArgument
+        let bad_src = try {
+            impl_ba_shader_link(scene, 0u32, 99u32, o_bsdf, 2u32, i_c2)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_src == .InvalidArgument
+        let bad_dst = try {
+            impl_ba_shader_link(scene, 0u32, 1u32, o_bsdf, 99u32, i_c2)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_dst == .InvalidArgument
+
+        let (si, sb, st) = scene_take(scene)?
+        let g = st.materials[0u64].graph
+        assert g.links.len() == 2u64
+        assert shader_optics_media_tests_has_link(g, 1u32, "BSDF", 2u32, "closure1")
+        assert shader_optics_media_tests_has_link(g, 2u32, "closure", 3u32, "closure1")
+        scene_put(si, sb, move st)
+    }
+}
+
+test "shader output routes surface volume displacement and rejects unknown slots" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let p = shader_optics_media_tests_alloc_pbr(shader_optics_media_tests_valid_pbr())?
+        defer FfiOs.free(p)
+        let mname = shader_optics_media_tests_cstr("OutMat")
+        defer FfiOs.free(mname)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        impl_ba_scene_pbr(scene, mname, p, out)?
+        let noise_ty = shader_optics_media_tests_cstr("noise_texture")
+        defer FfiOs.free(noise_ty)
+        impl_ba_shader_node_add(scene, 0u32, noise_ty, out)?
+        assert raw_read_u32(out) == 2u32
+        let vol_ty = shader_optics_media_tests_cstr("principled_volume")
+        defer FfiOs.free(vol_ty)
+        impl_ba_shader_node_add(scene, 0u32, vol_ty, out)?
+        assert raw_read_u32(out) == 3u32
+        let em_ty = shader_optics_media_tests_cstr("emission")
+        defer FfiOs.free(em_ty)
+        impl_ba_shader_node_add(scene, 0u32, em_ty, out)?
+        assert raw_read_u32(out) == 4u32
+
+        let slot_surface = shader_optics_media_tests_cstr("surface")
+        defer FfiOs.free(slot_surface)
+        let slot_volume = shader_optics_media_tests_cstr("volume")
+        defer FfiOs.free(slot_volume)
+        let slot_disp = shader_optics_media_tests_cstr("displacement")
+        defer FfiOs.free(slot_disp)
+        let slot_bad = shader_optics_media_tests_cstr("bogus")
+        defer FfiOs.free(slot_bad)
+        let o_bsdf = shader_optics_media_tests_cstr("BSDF")
+        defer FfiOs.free(o_bsdf)
+        let o_volume = shader_optics_media_tests_cstr("volume")
+        defer FfiOs.free(o_volume)
+        let o_fac = shader_optics_media_tests_cstr("fac")
+        defer FfiOs.free(o_fac)
+        let o_emission = shader_optics_media_tests_cstr("emission")
+        defer FfiOs.free(o_emission)
+
+        impl_ba_shader_output(scene, 0u32, slot_surface, 1u32, o_bsdf)?
+        impl_ba_shader_output(scene, 0u32, slot_volume, 3u32, o_volume)?
+        impl_ba_shader_output(scene, 0u32, slot_disp, 2u32, o_fac)?
+        let (si, sb, st) = scene_take(scene)?
+        let g0 = st.materials[0u64].graph
+        let .Some(s0) = g0.surface_out else { assert false; scene_put(si, sb, move st); return }
+        assert s0.0 == 1u32 && s0.1 == "BSDF"
+        let .Some(v0) = g0.volume_out else { assert false; scene_put(si, sb, move st); return }
+        assert v0.0 == 3u32 && v0.1 == "volume"
+        let .Some(d0) = g0.displacement_out else { assert false; scene_put(si, sb, move st); return }
+        assert d0.0 == 2u32 && d0.1 == "fac"
+        scene_put(si, sb, move st)
+
+        let bad_slot = try {
+            impl_ba_shader_output(scene, 0u32, slot_bad, 1u32, o_bsdf)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_slot == .InvalidArgument
+        let surface_data = try {
+            impl_ba_shader_output(scene, 0u32, slot_surface, 2u32, o_fac)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert surface_data == .InvalidArgument
+        let disp_closure = try {
+            impl_ba_shader_output(scene, 0u32, slot_disp, 4u32, o_emission)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert disp_closure == .InvalidArgument
+        let vol_data = try {
+            impl_ba_shader_output(scene, 0u32, slot_volume, 2u32, o_fac)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert vol_data == .InvalidArgument
+        let bad_node = try {
+            impl_ba_shader_output(scene, 0u32, slot_surface, 99u32, o_bsdf)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_node == .InvalidArgument
+        let (si2, sb2, st2) = scene_take(scene)?
+        let g1 = st2.materials[0u64].graph
+        let .Some(s1) = g1.surface_out else { assert false; scene_put(si2, sb2, move st2); return }
+        assert s1.0 == 1u32 && s1.1 == "BSDF"
+        let .Some(v1) = g1.volume_out else { assert false; scene_put(si2, sb2, move st2); return }
+        assert v1.0 == 3u32 && v1.1 == "volume"
+        let .Some(d1) = g1.displacement_out else { assert false; scene_put(si2, sb2, move st2); return }
+        assert d1.0 == 2u32 && d1.1 == "fac"
+        scene_put(si2, sb2, move st2)
+    }
+}
+
+test "shader scene map uv_scale hdri mutate scene and validate inputs" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs } {
+        let td = std.test.TempDir.with_prefix("shader-optics-map")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let tex_path = "${root}/tex.png"
+        let missing_path = "${root}/missing.png"
+        let file_bytes = std.bytes.of_str("x")
+        std.sys.Fs.write(tex_path, file_bytes)?
+
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let p = shader_optics_media_tests_alloc_pbr(shader_optics_media_tests_valid_pbr())?
+        defer FfiOs.free(p)
+        let mname = shader_optics_media_tests_cstr("MapMat")
+        defer FfiOs.free(mname)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        impl_ba_scene_pbr(scene, mname, p, out)?
+
+        let tex_c = shader_optics_media_tests_cstr(tex_path)
+        defer FfiOs.free(tex_c)
+        let missing_c = shader_optics_media_tests_cstr(missing_path)
+        defer FfiOs.free(missing_c)
+
+        let missing_status = try {
+            impl_ba_scene_map(scene, 0u32, 0u32, missing_c, 1.0f32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert missing_status == .Io
+        let (si0, sb0, st0) = scene_take(scene)?
+        assert st0.materials[0u64].maps.is_empty()
+        assert st0.materials[0u64].graph.nodes.len() == 1u64
+        scene_put(si0, sb0, move st0)
+
+        impl_ba_scene_map(scene, 0u32, 0u32, tex_c, 2.5f32)?
+        let dup_status = try {
+            impl_ba_scene_map(scene, 0u32, 0u32, tex_c, 1.0f32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert dup_status == .Engine
+        let bad_channel = try {
+            impl_ba_scene_map(scene, 0u32, 5u32, tex_c, 1.0f32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_channel == .InvalidArgument
+        let bad_strength = try {
+            impl_ba_scene_map(scene, 0u32, 2u32, tex_c, -0.5f32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_strength == .InvalidArgument
+        let nan_strength = try {
+            impl_ba_scene_map(scene, 0u32, 2u32, tex_c, std.f32.NAN)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert nan_strength == .InvalidArgument
+        let bad_mat = try {
+            impl_ba_scene_map(scene, 99u32, 0u32, tex_c, 1.0f32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_mat == .InvalidArgument
+
+        impl_ba_scene_map(scene, 0u32, 2u32, tex_c, 1.0f32)?
+        let (si, sb, st) = scene_take(scene)?
+        assert st.materials[0u64].maps.len() == 2u64
+        assert st.materials[0u64].maps[0u64].channel == 0u32
+        let .Some(p0) = st.materials[0u64].maps[0u64].path else { assert false; scene_put(si, sb, move st); return }
+        assert p0 == tex_path
+        assert st.materials[0u64].maps[0u64].strength == 2.5f32
+        assert st.materials[0u64].maps[1u64].channel == 2u32
+        assert st.materials[0u64].maps[1u64].strength == 1.0f32
+        let g = st.materials[0u64].graph
+        assert g.nodes.len() == 3u64
+        assert shader_optics_media_tests_count_type(g, "image_texture") == 2u64
+        let .Some(img_idx) = shader_optics_media_tests_node_index(g, 2u32) else { assert false; scene_put(si, sb, move st); return }
+        assert g.nodes[img_idx].node_type == "image_texture"
+        match g.nodes[img_idx].params.lookup("filename") {
+            .Some(v) => match v {
+                .ImagePath { path: fp } => assert fp == tex_path,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        assert shader_optics_media_tests_param_str(g, 2u32, "colorspace") == .Some("sRGB")
+        let .Some(img2_idx) = shader_optics_media_tests_node_index(g, 3u32) else { assert false; scene_put(si, sb, move st); return }
+        assert g.nodes[img2_idx].node_type == "image_texture"
+        assert shader_optics_media_tests_param_str(g, 3u32, "colorspace") == .Some("Non-Color")
+        scene_put(si, sb, move st)
+
+        impl_ba_scene_uv_scale(scene, 0u32, 2.5f32, -3.25f32)?
+        let uv_nan = try {
+            impl_ba_scene_uv_scale(scene, 0u32, std.f32.NAN, 1.0f32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert uv_nan == .InvalidArgument
+        let uv_inf = try {
+            impl_ba_scene_uv_scale(scene, 0u32, 1.0f32, std.f32.INFINITY)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert uv_inf == .InvalidArgument
+        let uv_bad_mat = try {
+            impl_ba_scene_uv_scale(scene, 99u32, 1.0f32, 1.0f32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert uv_bad_mat == .InvalidArgument
+        let (si2, sb2, st2) = scene_take(scene)?
+        assert st2.materials[0u64].uv_scale[0u64] == 2.5f32 && st2.materials[0u64].uv_scale[1u64] == -3.25f32
+        scene_put(si2, sb2, move st2)
+
+        let hdri_missing = try {
+            impl_ba_scene_hdri(scene, missing_c, 1.0f32, 0.0f32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert hdri_missing == .Io
+        let (si3, sb3, st3) = scene_take(scene)?
+        assert st3.world.hdri_path is .None
+        assert st3.world.hdri_strength == 1.0f32 && st3.world.hdri_rotation == 0.0f32
+        st3.world.atmosphere = .Some([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])
+        scene_put(si3, sb3, move st3)
+
+        impl_ba_scene_hdri(scene, tex_c, 0.5f32, -1.25f32)?
+        let (si4, sb4, st4) = scene_take(scene)?
+        let .Some(hp) = st4.world.hdri_path else { assert false; scene_put(si4, sb4, move st4); return }
+        assert hp == tex_path
+        assert st4.world.hdri_strength == 0.5f32 && st4.world.hdri_rotation == -1.25f32
+        assert st4.world.atmosphere is .None
+        scene_put(si4, sb4, move st4)
+
+        let hdri_neg = try {
+            impl_ba_scene_hdri(scene, tex_c, -0.5f32, 0.0f32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert hdri_neg == .InvalidArgument
+        let hdri_nan_rot = try {
+            impl_ba_scene_hdri(scene, tex_c, 1.0f32, std.f32.NAN)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert hdri_nan_rot == .InvalidArgument
+        let hdri_nan_str = try {
+            impl_ba_scene_hdri(scene, tex_c, std.f32.NAN, 0.0f32)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert hdri_nan_str == .InvalidArgument
+        let (si5, sb5, st5) = scene_take(scene)?
+        assert st5.world.hdri_strength == 0.5f32 && st5.world.hdri_rotation == -1.25f32
+        scene_put(si5, sb5, move st5)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// optics.blood tests
+// ---------------------------------------------------------------------------
+
+priv fn shader_optics_media_tests_parse_preset_status(name: str) -> BaStatus {
+    try {
+        let _ = parse_liquid_preset(name)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_custom_look() -> BaLiquidLook {
+    BaLiquidLook {
+        custom: 1u32,
+        ior: 1.42f32,
+        roughness: 0.2f32,
+        transmission: 0.7f32,
+        sss: 0.3f32,
+        base_color: [0.2f32, 0.4f32, 0.6f32],
+        absorption_color: [0.8f32, 0.5f32, 0.2f32],
+        absorption_density: 3.5f32,
+        scatter_color: [0.1f32, 0.3f32, 0.5f32],
+        scatter_density: 1.5f32,
+        anisotropy: 0.4f32,
+        coat: 0.25f32,
+        coat_roughness: 0.09f32,
+    }
+}
+
+priv fn shader_optics_media_tests_arr3_close(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+    std.f32.abs(a[0u64] - b[0u64]) <= tol
+        && std.f32.abs(a[1u64] - b[1u64]) <= tol
+        && std.f32.abs(a[2u64] - b[2u64]) <= tol
+}
+
+test "optics parse_liquid_preset normalizes names and rejects unknown" {
+    assert parse_liquid_preset("water")? == .Water
+    assert parse_liquid_preset(" WATER ")? == .Water
+    assert parse_liquid_preset("arterial_blood")? == .ArterialBlood
+    assert parse_liquid_preset("Arterial Blood")? == .ArterialBlood
+    assert parse_liquid_preset("ARTERIAL-BLOOD")? == .ArterialBlood
+    assert parse_liquid_preset("blood")? == .ArterialBlood
+    assert parse_liquid_preset("thick_blood")? == .ThickBlood
+    assert parse_liquid_preset("goo")? == .Ooze
+    assert parse_liquid_preset("ooze")? == .Ooze
+    assert parse_liquid_preset("slime")? == .Slime
+    assert parse_liquid_preset("honey")? == .Honey
+    assert parse_liquid_preset("oil")? == .Oil
+    assert parse_liquid_preset("milk")? == .Milk
+    assert parse_liquid_preset("mercury")? == .Mercury
+    assert parse_liquid_preset("custom")? == .Custom
+    assert shader_optics_media_tests_parse_preset_status("unknown") == .InvalidArgument
+    assert shader_optics_media_tests_parse_preset_status("") == .InvalidArgument
+    assert shader_optics_media_tests_parse_preset_status("lava") == .InvalidArgument
+}
+
+test "optics liquid presets provide blood red optics distinct from water" {
+    let water = liquid_material_preset(.Water)
+    let arterial = liquid_material_preset(.ArterialBlood)
+    let thick = liquid_material_preset(.ThickBlood)
+    assert water.name == "water" && arterial.name == "arterial_blood" && thick.name == "thick_blood"
+    assert water.ior == 1.333f32 && arterial.ior == 1.38f32 && thick.ior == 1.38f32
+    assert water.coat_weight == 0.0f32 && arterial.coat_weight == 0.55f32 && thick.coat_weight == 0.60f32
+    assert water.clear_fraction == 1.0f32 && arterial.clear_fraction == 0.55f32 && thick.clear_fraction == 0.42f32
+    assert water.subsurface == 0.0f32 && arterial.subsurface == 0.45f32 && thick.subsurface == 0.55f32
+    assert water.volume_scatter_density == 0.02f32 && arterial.volume_scatter_density == 14.0f32
+    assert arterial.volume_absorption_density == 180.0f32 && thick.volume_absorption_density == 210.0f32
+    assert std.f32.abs(arterial.volume_absorption_color[0u64] - (1.0f32 - 22.0f32 / 180.0f32)) < 1e-6f32
+    assert arterial.volume_absorption_color[1u64] == 0.0f32 && arterial.volume_absorption_color[2u64] == 0.0f32
+    assert std.f32.abs(thick.volume_absorption_color[0u64] - (1.0f32 - 28.0f32 / 210.0f32)) < 1e-6f32
+    assert thick.volume_absorption_color[1u64] == 0.0f32
+    assert arterial.base_color[0u64] > arterial.base_color[1u64] * 20.0f32
+    assert arterial.color_thin[0u64] > arterial.color_thin[1u64] * 20.0f32
+    assert arterial.volume_scatter_color[0u64] > arterial.volume_scatter_color[1u64] * 20.0f32
+    assert thick.heterogeneity_strength > arterial.heterogeneity_strength
+    assert thick.volume_absorption_density > arterial.volume_absorption_density
+
+    let presets = [
+        LiquidPreset.Water,
+        LiquidPreset.ArterialBlood,
+        LiquidPreset.ThickBlood,
+        LiquidPreset.Slime,
+        LiquidPreset.Ooze,
+        LiquidPreset.Honey,
+        LiquidPreset.Oil,
+        LiquidPreset.Milk,
+        LiquidPreset.Mercury,
+        LiquidPreset.Custom,
+    ]
+    for preset in presets {
+        let l = liquid_material_preset(preset)
+        l.validate()?
+    }
+
+    let f0_manual = ((1.333f32 - 1.0f32) / (1.333f32 + 1.0f32))
+    let f0_expect = f0_manual * f0_manual
+    assert std.f32.abs(water.f0() - f0_expect) < 1e-6f32
+    let scatter = water.scattering_coefficient()
+    assert std.f32.abs(scatter[0u64] - 0.02f32 * 0.70f32) < 1e-6f32
+    assert std.f32.abs(scatter[1u64] - 0.02f32 * 0.86f32) < 1e-6f32
+    assert std.f32.abs(scatter[2u64] - 0.02f32 * 1.0f32) < 1e-6f32
+    let ext = water.extinction_coefficient()
+    assert std.f32.abs(ext[0u64] - (scatter[0u64] + 0.35f32 * (1.0f32 - 0.84f32))) < 1e-6f32
+    assert std.f32.abs(ext[2u64] - (scatter[2u64] + 0.35f32 * (1.0f32 - 1.0f32))) < 1e-6f32
+    let t0 = water.transmittance(0.0f32)
+    assert t0[0u64] == 1.0f32 && t0[1u64] == 1.0f32 && t0[2u64] == 1.0f32
+    let tneg = water.transmittance(-5.0f32)
+    assert tneg[0u64] == 1.0f32 && tneg[2u64] == 1.0f32
+    let t10 = water.transmittance(10.0f32)
+    assert t10[0u64] > 0.0f32 && t10[0u64] < 1.0f32
+    let blood_t = arterial.transmittance(0.01f32)
+    assert blood_t[0u64] > blood_t[1u64] && blood_t[0u64] > blood_t[2u64]
+    let water_t = water.transmittance(0.01f32)
+    assert water_t[0u64] > blood_t[0u64] && water_t[1u64] > blood_t[1u64]
+}
+
+test "optics resolve_liquid_look applies custom overrides and rejects invalid" {
+    let look = shader_optics_media_tests_custom_look()
+    let preset = liquid_material_preset(.Water)
+    let resolved = resolve_liquid_look(look, .Water)?
+    resolved.validate()?
+    assert resolved.name == "water"
+    assert resolved.base_color[0u64] == 0.2f32 && resolved.base_color[1u64] == 0.4f32
+    assert resolved.base_color[2u64] == 0.6f32 && resolved.base_color[3u64] == 1.0f32
+    assert resolved.color_thin[0u64] == 0.2f32 && resolved.color_thin[2u64] == 0.6f32
+    assert resolved.ior == 1.42f32 && resolved.roughness == 0.2f32
+    assert resolved.transmission_weight == 0.7f32 && resolved.clear_fraction == 0.7f32
+    assert resolved.subsurface == 0.3f32
+    assert resolved.volume_absorption_color[0u64] == 0.8f32
+    assert resolved.volume_absorption_color[1u64] == 0.5f32
+    assert resolved.volume_absorption_color[2u64] == 0.2f32
+    assert resolved.volume_absorption_density == 3.5f32
+    assert resolved.volume_scatter_color[0u64] == 0.1f32
+    assert resolved.volume_scatter_color[2u64] == 0.5f32
+    assert resolved.volume_scatter_density == 1.5f32
+    assert resolved.volume_anisotropy == 0.4f32
+    assert resolved.coat_weight == 0.25f32 && resolved.coat_roughness == 0.09f32
+    assert resolved.metallic == preset.metallic
+
+    let ignored = shader_optics_media_tests_custom_look()
+    ignored.custom = 0u32
+    ignored.ior = 0.1f32
+    ignored.roughness = 2.0f32
+    ignored.base_color = [-5.0f32, -5.0f32, -5.0f32]
+    let kept = resolve_liquid_look(ignored, .Water)?
+    assert kept.ior == preset.ior && kept.roughness == preset.roughness
+    assert kept.base_color[0u64] == preset.base_color[0u64]
+
+    let bad_ior = shader_optics_media_tests_custom_look()
+    bad_ior.ior = 0.5f32
+    assert shader_optics_media_tests_resolve_look_status(bad_ior, .Water) == .InvalidArgument
+    let bad_rough = shader_optics_media_tests_custom_look()
+    bad_rough.roughness = 1.5f32
+    assert shader_optics_media_tests_resolve_look_status(bad_rough, .Water) == .InvalidArgument
+    let bad_trans = shader_optics_media_tests_custom_look()
+    bad_trans.transmission = 1.2f32
+    assert shader_optics_media_tests_resolve_look_status(bad_trans, .Water) == .InvalidArgument
+    let bad_base = shader_optics_media_tests_custom_look()
+    bad_base.base_color = [1.5f32, 0.2f32, 0.3f32]
+    assert shader_optics_media_tests_resolve_look_status(bad_base, .Water) == .InvalidArgument
+    let bad_abs = shader_optics_media_tests_custom_look()
+    bad_abs.absorption_color = [0.5f32, 0.5f32, -0.1f32]
+    assert shader_optics_media_tests_resolve_look_status(bad_abs, .Water) == .InvalidArgument
+    let bad_scat_density = shader_optics_media_tests_custom_look()
+    bad_scat_density.scatter_density = -1.0f32
+    assert shader_optics_media_tests_resolve_look_status(bad_scat_density, .Water) == .InvalidArgument
+    let bad_aniso = shader_optics_media_tests_custom_look()
+    bad_aniso.anisotropy = 2.0f32
+    assert shader_optics_media_tests_resolve_look_status(bad_aniso, .Water) == .InvalidArgument
+    let bad_coat = shader_optics_media_tests_custom_look()
+    bad_coat.coat = 2.0f32
+    assert shader_optics_media_tests_resolve_look_status(bad_coat, .Water) == .InvalidArgument
+    let bad_coat_rough = shader_optics_media_tests_custom_look()
+    bad_coat_rough.coat_roughness = -0.5f32
+    assert shader_optics_media_tests_resolve_look_status(bad_coat_rough, .Water) == .InvalidArgument
+    let bad_sss = shader_optics_media_tests_custom_look()
+    bad_sss.sss = -0.1f32
+    assert shader_optics_media_tests_resolve_look_status(bad_sss, .Water) == .InvalidArgument
+    let nan_ior = shader_optics_media_tests_custom_look()
+    nan_ior.ior = std.f32.NAN
+    assert shader_optics_media_tests_resolve_look_status(nan_ior, .Water) == .InvalidArgument
+}
+
+test "optics resolve_body_optics matches default blood and generic material rules" {
+    let arterial = liquid_material_preset(.ArterialBlood)
+    let bo = resolve_body_optics(arterial)
+    assert shader_optics_media_tests_arr3_close(bo.base_rgb, [0.105f32, 0.0020f32, 0.0018f32], 1e-7f32)
+    assert shader_optics_media_tests_arr3_close(bo.color_deep, [0.042f32, 0.0009f32, 0.0009f32], 1e-7f32)
+    assert shader_optics_media_tests_arr3_close(bo.color_thin, [0.240f32, 0.0055f32, 0.0045f32], 1e-7f32)
+    assert bo.ior == 1.38f32
+    assert bo.clear_fraction == 0.34f32
+    assert bo.coat_weight == arterial.coat_weight && bo.coat_roughness == 0.014f32
+    assert bo.coat_ior >= 1.38f32 && bo.coat_ior <= 1.40f32
+    assert bo.sss_weight == 0.48f32
+    assert shader_optics_media_tests_arr3_close(bo.sss_radius, [1.0f32, 0.06f32, 0.03f32], 1e-7f32)
+    assert bo.sss_scale_m == 0.007f32 && bo.sss_anisotropy == 0.58f32
+    assert shader_optics_media_tests_arr3_close(bo.absorption, [22.0f32, 180.0f32, 180.0f32], 1e-4f32)
+    assert shader_optics_media_tests_arr3_close(bo.scatter, [26.32f32, 0.28f32, 0.336f32], 1e-4f32)
+    assert bo.anisotropy == 0.50f32
+    assert bo.absorption[0u64] < bo.absorption[1u64]
+    assert bo.scatter[0u64] > bo.scatter[1u64] * 50.0f32
+    assert bo.base_rgb[0u64] > bo.base_rgb[1u64] * 20.0f32
+
+    let thick_look = liquid_material_preset(.ThickBlood)
+    let bot = resolve_body_optics(thick_look)
+    assert shader_optics_media_tests_arr3_close(bot.base_rgb, [0.072f32, 0.0015f32, 0.0014f32], 1e-7f32)
+    assert bot.ior == 1.39f32 && bot.clear_fraction == 0.26f32
+    assert bot.coat_ior >= 1.38f32 && bot.coat_ior <= 1.40f32
+    assert bot.sss_weight == 0.52f32 && bot.sss_scale_m == 0.006f32
+    assert shader_optics_media_tests_arr3_close(bot.sss_radius, [1.0f32, 0.05f32, 0.025f32], 1e-7f32)
+    assert shader_optics_media_tests_arr3_close(bot.absorption, [28.0f32, 210.0f32, 210.0f32], 1e-4f32)
+    assert shader_optics_media_tests_arr3_close(bot.scatter, [28.8f32, 0.288f32, 0.32f32], 1e-4f32)
+    assert bot.ior != bo.ior && bot.clear_fraction != bo.clear_fraction
+    assert bot.absorption[1u64] > bo.absorption[1u64]
+
+    let water = liquid_material_preset(.Water)
+    let bow = resolve_body_optics(water)
+    assert shader_optics_media_tests_arr3_close(bow.base_rgb, [1.0f32, 1.0f32, 1.0f32], 1e-7f32)
+    assert bow.ior == 1.333f32 && bow.clear_fraction == 1.0f32
+    assert bow.sss_weight == 0.0f32 && bow.coat_weight == 0.0f32
+    assert bow.coat_ior == 1.45f32 && bow.anisotropy == 0.30f32
+    assert shader_optics_media_tests_arr3_close(bow.absorption, [0.056f32, 0.014f32, 0.0f32], 1e-5f32)
+    assert shader_optics_media_tests_arr3_close(bow.scatter, [0.014f32, 0.0172f32, 0.02f32], 1e-5f32)
+    assert bow.ior != bo.ior && bow.absorption[0u64] > bow.absorption[1u64]
+    assert bow.absorption[1u64] > bow.absorption[2u64]
+    assert bow.absorption[0u64] > 0.0f32 && bo.absorption[0u64] != bow.absorption[0u64]
+
+    let custom_blood = liquid_material_preset(.ArterialBlood)
+    custom_blood.clear_fraction = 0.8f32
+    custom_blood.coat_roughness = 0.05f32
+    custom_blood.subsurface = 0.05f32
+    custom_blood.volume_scatter_density = 5.0f32
+    let boc = resolve_body_optics(custom_blood)
+    assert shader_optics_media_tests_arr3_close(boc.base_rgb, [0.062f32, 0.0018f32, 0.0022f32], 1e-7f32)
+    assert boc.clear_fraction == 0.8f32
+    assert boc.coat_roughness == 0.022f32
+    assert boc.coat_ior == custom_blood.coat_ior
+    assert boc.sss_weight == 0.18f32
+    assert boc.sss_scale_m == custom_blood.subsurface_scale_m
+    assert shader_optics_media_tests_arr3_close(boc.scatter, [0.94f32 * 5.0f32, 0.014f32 * 5.0f32, 0.03f32 * 5.0f32], 1e-5f32)
+    assert boc.anisotropy == custom_blood.volume_anisotropy
+}
+
+test "optics build_liquid_graphs produce valid surfaces volumes and wetting mask" {
+    let arterial = liquid_material_preset(.ArterialBlood)
+    let bo = resolve_body_optics(arterial)
+    let built = build_liquid_body_graph(arterial)
+    let g = built.0
+    let meta = built.1
+    assert shader_optics_media_tests_graph_valid(g)
+    assert shader_optics_media_tests_count_type(g, "principled_bsdf") == 1u64
+    assert shader_optics_media_tests_count_type(g, "principled_volume") == 1u64
+    assert shader_optics_media_tests_count_type(g, "add_closure") == 1u64
+    assert shader_optics_media_tests_count_type(g, "rgb_ramp") == 1u64
+    let .Some(slot) = g.surface_out else { assert false; return }
+    assert slot.1 == "closure"
+    let root = slot.0
+    let .Some(pr_id) = shader_optics_media_tests_node_id(g, "principled_bsdf") else { assert false; return }
+    let .Some(vol_id) = shader_optics_media_tests_node_id(g, "principled_volume") else { assert false; return }
+    let .Some(add_id) = shader_optics_media_tests_node_id(g, "add_closure") else { assert false; return }
+    assert root == add_id
+    assert shader_optics_media_tests_has_link(g, pr_id, "BSDF", root, "closure1")
+    assert shader_optics_media_tests_has_link(g, vol_id, "volume", root, "closure2")
+    assert shader_optics_media_tests_param_f32(g, pr_id, "ior") == .Some(1.38f32)
+    assert shader_optics_media_tests_param_f32(g, pr_id, "roughness") is .None
+    assert shader_optics_media_tests_has_any_link_to(g, pr_id, "roughness")
+    assert shader_optics_media_tests_has_any_link_to(g, pr_id, "transmission")
+    assert shader_optics_media_tests_has_any_link_to(g, pr_id, "base_color")
+    assert shader_optics_media_tests_has_any_link_to(g, pr_id, "subsurface_scale")
+    assert shader_optics_media_tests_param_f32(g, pr_id, "metallic") == .Some(0.0f32)
+    assert shader_optics_media_tests_param_f32(g, pr_id, "coat") == .Some(0.55f32)
+    assert shader_optics_media_tests_param_f32(g, pr_id, "coat_roughness") == .Some(0.014f32)
+    assert shader_optics_media_tests_param_f32(g, pr_id, "coat_ior") == .Some(1.38f32)
+    assert shader_optics_media_tests_param_i32(g, pr_id, "thin_wall") == .Some(0i32)
+    assert shader_optics_media_tests_param_str(g, pr_id, "subsurface_method") == .Some("random_walk")
+    assert shader_optics_media_tests_param_f32(g, pr_id, "subsurface_weight") is .None
+    let pr_radius = shader_optics_media_tests_param_vec3(g, pr_id, "subsurface_radius") ?? [9.0f32, 9.0f32, 9.0f32]
+    assert shader_optics_media_tests_arr3_close(pr_radius, bo.sss_radius, 1e-6f32)
+    assert shader_optics_media_tests_param_f32(g, pr_id, "subsurface_scale") is .None
+    assert shader_optics_media_tests_param_f32(g, pr_id, "subsurface_anisotropy") == .Some(0.58f32)
+    let dens_expect = std.f32.max(bo.scatter[0u64] + bo.absorption[0u64], std.f32.max(bo.scatter[1u64] + bo.absorption[1u64], bo.scatter[2u64] + bo.absorption[2u64]))
+    let dens_got = shader_optics_media_tests_param_f32(g, vol_id, "density") ?? -1.0f32
+    assert std.f32.abs(dens_got - dens_expect) < 1e-3f32
+    let vcol = shader_optics_media_tests_param_vec3(g, vol_id, "color") ?? [9.0f32, 9.0f32, 9.0f32]
+    assert shader_optics_media_tests_arr3_close(vcol, [bo.scatter[0u64] / dens_expect, bo.scatter[1u64] / dens_expect, bo.scatter[2u64] / dens_expect], 1e-4f32)
+    assert shader_optics_media_tests_arr3_close(meta.absorption, bo.absorption, 1e-4f32)
+    assert shader_optics_media_tests_arr3_close(meta.scatter, bo.scatter, 1e-4f32)
+    assert meta.anisotropy == bo.anisotropy
+    assert meta.ramp_stops.len() == 3u64
+    assert meta.ramp_stops[0u64].0 == 0.0f32 && meta.ramp_stops[1u64].0 == 0.5f32 && meta.ramp_stops[2u64].0 == 1.0f32
+    assert meta.ramp_stops[0u64].1[0u64] == bo.color_deep[0u64]
+    assert meta.ramp_stops[1u64].1[1u64] == bo.base_rgb[1u64]
+    assert meta.ramp_stops[2u64].1[0u64] == bo.color_thin[0u64]
+
+    let water = liquid_material_preset(.Water)
+    let bow = resolve_body_optics(water)
+    let wbuilt = build_liquid_body_graph(water)
+    let wg = wbuilt.0
+    let wmeta = wbuilt.1
+    assert shader_optics_media_tests_graph_valid(wg)
+    assert shader_optics_media_tests_count_type(wg, "principled_bsdf") == 1u64
+    assert shader_optics_media_tests_count_type(wg, "principled_volume") == 1u64
+    assert shader_optics_media_tests_count_type(wg, "rgb_ramp") == 0u64
+    let .Some(wpr_id) = shader_optics_media_tests_node_id(wg, "principled_bsdf") else { assert false; return }
+    assert shader_optics_media_tests_param_f32(wg, wpr_id, "ior") == .Some(1.333f32)
+    assert shader_optics_media_tests_param_f32(wg, wpr_id, "transmission") == .Some(1.0f32)
+    assert shader_optics_media_tests_param_f32(wg, wpr_id, "subsurface_weight") == .Some(0.0f32)
+    assert shader_optics_media_tests_param_f32(wg, wpr_id, "coat") == .Some(0.0f32)
+    assert shader_optics_media_tests_arr3_close(wmeta.absorption, bow.absorption, 1e-5f32)
+    assert shader_optics_media_tests_arr3_close(wmeta.scatter, bow.scatter, 1e-5f32)
+    assert wmeta.anisotropy == bow.anisotropy
+    assert wmeta.ramp_stops.len() == 0u64
+
+    let sg = build_liquid_spray_graph(arterial)
+    assert shader_optics_media_tests_graph_valid(sg)
+    let .Some(spr_slot) = sg.surface_out else { assert false; return }
+    assert spr_slot.0 == 1u32 && spr_slot.1 == "BSDF"
+    let sbc = shader_optics_media_tests_param_vec3(sg, 1u32, "base_color") ?? [9.0f32, 9.0f32, 9.0f32]
+    assert shader_optics_media_tests_arr3_close(sbc, [0.64f32, 0.016f32, 0.012f32], 1e-6f32)
+    assert shader_optics_media_tests_param_i32(sg, 1u32, "thin_wall") == .Some(1i32)
+    assert shader_optics_media_tests_param_f32(sg, 1u32, "transmission") == .Some(0.92f32)
+    assert shader_optics_media_tests_param_f32(sg, 1u32, "coat") == .Some(1.0f32)
+    assert shader_optics_media_tests_param_f32(sg, 1u32, "roughness") == .Some(0.02f32)
+    assert shader_optics_media_tests_param_f32(sg, 1u32, "ior") == .Some(1.38f32)
+    let t_sg = build_liquid_spray_graph(liquid_material_preset(.ThickBlood))
+    let tbc = shader_optics_media_tests_param_vec3(t_sg, 1u32, "base_color") ?? [9.0f32, 9.0f32, 9.0f32]
+    assert shader_optics_media_tests_arr3_close(tbc, [0.46f32, 0.011f32, 0.009f32], 1e-6f32)
+    let wsg = build_liquid_spray_graph(water)
+    assert shader_optics_media_tests_graph_valid(wsg)
+    let wbc = shader_optics_media_tests_param_vec3(wsg, 1u32, "base_color") ?? [9.0f32, 9.0f32, 9.0f32]
+    assert shader_optics_media_tests_arr3_close(wbc, [1.0f32, 1.0f32, 1.0f32], 1e-5f32)
+    assert shader_optics_media_tests_param_i32(wsg, 1u32, "thin_wall") == .Some(0i32)
+    assert shader_optics_media_tests_param_f32(wsg, 1u32, "roughness") == .Some(0.032f32)
+    assert shader_optics_media_tests_param_f32(wsg, 1u32, "coat") == .Some(0.32f32)
+    assert shader_optics_media_tests_param_f32(wsg, 1u32, "transmission") == .Some(0.995f32)
+    let msg = build_liquid_spray_graph(liquid_material_preset(.Milk))
+    assert shader_optics_media_tests_graph_valid(msg)
+    assert shader_optics_media_tests_param_i32(msg, 1u32, "thin_wall") == .Some(1i32)
+    let mbc = shader_optics_media_tests_param_vec3(msg, 1u32, "base_color") ?? [-1.0f32, -1.0f32, -1.0f32]
+    assert mbc[0u64] >= 0.0f32 && mbc[0u64] <= 1.0f32 && mbc[1u64] >= 0.0f32 && mbc[2u64] >= 0.0f32
+
+    let wgt = build_liquid_wetting_graph(arterial)
+    assert shader_optics_media_tests_graph_valid(wgt)
+    let .Some(attr_id) = shader_optics_media_tests_node_id(wgt, "attribute") else { assert false; return }
+    assert shader_optics_media_tests_param_str(wgt, attr_id, "attribute") == .Some(".cycles.attr.wet_mask")
+    assert shader_optics_media_tests_has_link(wgt, attr_id, "fac", 1u32, "alpha")
+    let wet_bc = shader_optics_media_tests_param_vec3(wgt, 1u32, "base_color") ?? [9.0f32, 9.0f32, 9.0f32]
+    assert shader_optics_media_tests_arr3_close(wet_bc, [0.10f32, 0.0028f32, 0.003f32], 1e-6f32)
+    assert shader_optics_media_tests_param_f32(wgt, 1u32, "roughness") == .Some(0.22f32)
+    assert shader_optics_media_tests_param_f32(wgt, 1u32, "coat") == .Some(0.30f32)
+    assert shader_optics_media_tests_param_f32(wgt, 1u32, "coat_roughness") == .Some(0.15f32)
+    assert shader_optics_media_tests_param_f32(wgt, 1u32, "transmission") == .Some(0.18f32)
+    assert shader_optics_media_tests_param_i32(wgt, 1u32, "thin_wall") == .Some(1i32)
+    let twgt = build_liquid_wetting_graph(liquid_material_preset(.ThickBlood))
+    let t_wet_bc = shader_optics_media_tests_param_vec3(twgt, 1u32, "base_color") ?? [9.0f32, 9.0f32, 9.0f32]
+    assert shader_optics_media_tests_arr3_close(t_wet_bc, [0.065f32, 0.0018f32, 0.0022f32], 1e-6f32)
+    let wwgt = build_liquid_wetting_graph(water)
+    assert shader_optics_media_tests_graph_valid(wwgt)
+    let .Some(wattr_id) = shader_optics_media_tests_node_id(wwgt, "attribute") else { assert false; return }
+    assert shader_optics_media_tests_has_link(wwgt, wattr_id, "fac", 1u32, "alpha")
+    assert shader_optics_media_tests_param_f32(wwgt, 1u32, "roughness") == .Some(0.04f32)
+    assert shader_optics_media_tests_param_f32(wwgt, 1u32, "coat") == .Some(0.35f32)
+    assert shader_optics_media_tests_param_f32(wwgt, 1u32, "coat_roughness") == .Some(0.08f32)
+    assert shader_optics_media_tests_param_f32(wwgt, 1u32, "transmission") == .Some(0.85f32)
+}
+
+test "optics install_liquid_materials native and explicit material paths" {
+    let st = SceneState.new(.Document)
+    let pair = install_liquid_materials(mut st, .ArterialBlood, .None, BA_NATIVE_OPTICS)?
+    assert pair.0 == 0u32 && pair.1 == 1u32
+    assert st.materials.len() == 3u64 && st.next_id == 1u32
+    assert st.materials[0u64].id == 0u32 && st.materials[0u64].name == "Liquid.0.Body"
+    assert st.materials[1u64].id == 1u32 && st.materials[1u64].name == "Liquid.1.Spray"
+    assert st.materials[2u64].id == 2u32 && st.materials[2u64].name == "Liquid.2.Receiver"
+    let arterial = liquid_material_preset(.ArterialBlood)
+    let bo = resolve_body_optics(arterial)
+    let body = st.materials[0u64]
+    assert shader_optics_media_tests_arr3_close([body.base_color[0u64], body.base_color[1u64], body.base_color[2u64]], bo.base_rgb, 1e-6f32)
+    assert body.base_color[3u64] == 1.0f32
+    assert body.metallic == 0.0f32 && body.roughness == 0.025f32 && body.ior == 1.38f32
+    assert body.specular == 0.5f32 && body.coat == 0.55f32 && body.coat_roughness == 0.014f32
+    assert body.transmission == 0.34f32 && body.sss == 0.48f32 && body.sss_scale == 0.007f32
+    assert shader_optics_media_tests_arr3_close(body.sss_radius, bo.sss_radius, 1e-6f32)
+    assert shader_optics_media_tests_arr3_close(body.volume_absorption_color, arterial.volume_absorption_color, 1e-6f32)
+    assert body.volume_absorption_density == 180.0f32 && body.volume_scatter_density == 14.0f32
+    assert body.volume_anisotropy == 0.65f32
+    assert shader_optics_media_tests_graph_valid(body.graph)
+    let meta_opt = body.optics_meta.clone()
+    let .Some(meta) = meta_opt else { assert false; return }
+    assert shader_optics_media_tests_arr3_close(meta.absorption, bo.absorption, 1e-4f32)
+    assert meta.ramp_stops.len() == 3u64
+    let spray = st.materials[1u64]
+    assert spray.thin_wall == 1u32 && spray.coat == 1.0f32 && spray.transmission == 0.92f32
+    assert shader_optics_media_tests_arr3_close([spray.base_color[0u64], spray.base_color[1u64], spray.base_color[2u64]], [0.64f32, 0.016f32, 0.012f32], 1e-6f32)
+    assert shader_optics_media_tests_graph_valid(spray.graph)
+    let wet = st.materials[2u64]
+    assert wet.thin_wall == 1u32 && wet.roughness == 0.22f32 && wet.coat == 0.30f32
+    assert shader_optics_media_tests_graph_valid(wet.graph)
+
+    let st2 = SceneState.new(.Document)
+    let existing = MaterialData.new(7u32, "Existing")
+    st2.materials.push(move existing)
+    let pair2 = install_liquid_materials(mut st2, .Water, .None, 7u32)?
+    assert pair2.0 == 7u32 && pair2.1 == 7u32
+    assert st2.materials.len() == 1u64 && st2.next_id == 1u32
+    assert st2.materials[0u64].name == "Existing"
+    let bad_explicit = try {
+        let _ = install_liquid_materials(mut st2, .Water, .None, 99u32)?
+        BaStatus.Ok
+    } catch { e => e.status }
+    assert bad_explicit == .InvalidArgument
+    assert st2.materials.len() == 1u64 && st2.next_id == 1u32
+
+    let st3 = SceneState.new(.Document)
+    let look = shader_optics_media_tests_custom_look()
+    let pair3 = install_liquid_materials(mut st3, .Water, .Some(look), BA_NATIVE_OPTICS)?
+    assert pair3.0 == 0u32 && pair3.1 == 1u32 && st3.materials.len() == 3u64 && st3.next_id == 1u32
+    let cbody = st3.materials[0u64]
+    assert shader_optics_media_tests_arr3_close([cbody.base_color[0u64], cbody.base_color[1u64], cbody.base_color[2u64]], [0.2f32, 0.4f32, 0.6f32], 1e-6f32)
+    assert cbody.ior == 1.42f32 && cbody.roughness == 0.2f32 && cbody.transmission == 0.7f32
+    assert cbody.sss == 0.3f32
+    assert shader_optics_media_tests_arr3_close(cbody.volume_absorption_color, [0.8f32, 0.5f32, 0.2f32], 1e-6f32)
+    assert cbody.volume_absorption_density == 3.5f32
+    assert shader_optics_media_tests_arr3_close(cbody.volume_scatter_color, [0.1f32, 0.3f32, 0.5f32], 1e-6f32)
+    assert cbody.volume_scatter_density == 1.5f32 && cbody.volume_anisotropy == 0.4f32
+    assert shader_optics_media_tests_graph_valid(cbody.graph)
+    let cmeta_opt = cbody.optics_meta.clone()
+    let .Some(cmeta) = cmeta_opt else { assert false; return }
+    assert shader_optics_media_tests_arr3_close(cmeta.absorption, [(1.0f32 - 0.8f32) * 3.5f32, (1.0f32 - 0.5f32) * 3.5f32, (1.0f32 - 0.2f32) * 3.5f32], 1e-5f32)
+    assert shader_optics_media_tests_graph_valid(st3.materials[1u64].graph)
+    assert shader_optics_media_tests_graph_valid(st3.materials[2u64].graph)
+
+    let st4 = SceneState.new(.Document)
+    let bad_look = shader_optics_media_tests_custom_look()
+    bad_look.ior = 0.5f32
+    let bad_custom = try {
+        let _ = install_liquid_materials(mut st4, .Water, .Some(bad_look), BA_NATIVE_OPTICS)?
+        BaStatus.Ok
+    } catch { e => e.status }
+    assert bad_custom == .InvalidArgument
+    assert st4.materials.is_empty() && st4.next_id == 1u32
+
+    let st5 = SceneState.new(.Document)
+    let pair5 = install_liquid_materials(mut st5, .ThickBlood, .None, BA_NATIVE_OPTICS)?
+    assert pair5.0 == 0u32 && pair5.1 == 1u32 && st5.materials.len() == 3u64
+    assert st5.materials[0u64].ior == 1.39f32
+    assert st5.materials[0u64].volume_absorption_density == 210.0f32
+}
+
+
+// ---------------------------------------------------------------------------
+// passes.blood tests
+// ---------------------------------------------------------------------------
+
+priv fn shader_optics_media_tests_get_render_status(scene: u64, saddr: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_scene_get_render_settings(scene, saddr)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+test "passes render settings get set validate and rollback" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.EngineOwned)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let saddr = FfiOs.alloc(48u64)
+        defer FfiOs.free(saddr)
+        let def = default_render_settings()
+        assert def.struct_size == 40u32 && def.max_bounces == 12u32
+        assert def.diffuse_bounces == 4u32 && def.glossy_bounces == 4u32
+        assert def.transmission_bounces == 12u32 && def.transparent_max_bounces == 8u32
+        assert def.clamp_direct == 0.0f32 && def.clamp_indirect == 10.0f32
+        assert def.adaptive_threshold == 0.01f32 && def.denoise_prefilter == 1u32
+
+        let garbage = def
+        garbage.max_bounces = 999u32
+        garbage.clamp_direct = 42.0f32
+        write_BaRenderSettings(saddr, garbage)?
+        impl_ba_scene_get_render_settings(scene, saddr)?
+        let got = read_BaRenderSettings(saddr)?
+        assert shader_optics_media_tests_rs_eq(got, def)
+
+        let bad_size = def
+        bad_size.struct_size = 44u32
+        write_BaRenderSettings(saddr, bad_size)?
+        assert shader_optics_media_tests_get_render_status(scene, saddr) == .InvalidArgument
+        write_BaRenderSettings(saddr, bad_size)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        write_BaRenderSettings(saddr, def)?
+        impl_ba_scene_get_render_settings(scene, saddr)?
+        assert shader_optics_media_tests_rs_eq(read_BaRenderSettings(saddr)?, def)
+
+        let good = def
+        good.max_bounces = 64u32
+        good.diffuse_bounces = 8u32
+        good.glossy_bounces = 5u32
+        good.transmission_bounces = 20u32
+        good.transparent_max_bounces = 4u32
+        good.clamp_direct = 5.5f32
+        good.clamp_indirect = 3.25f32
+        good.adaptive_threshold = 0.05f32
+        good.denoise_prefilter = 2u32
+        write_BaRenderSettings(saddr, good)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .Ok
+        write_BaRenderSettings(saddr, def)?
+        impl_ba_scene_get_render_settings(scene, saddr)?
+        assert shader_optics_media_tests_rs_eq(read_BaRenderSettings(saddr)?, good)
+        let (si0, sb0, st0) = scene_take(scene)?
+        assert st0.edited && shader_optics_media_tests_rs_eq(st0.render_settings, good)
+        scene_put(si0, sb0, move st0)
+
+        let bound = def
+        bound.max_bounces = 1024u32
+        bound.diffuse_bounces = 0u32
+        bound.glossy_bounces = 1024u32
+        bound.transmission_bounces = 1024u32
+        bound.transparent_max_bounces = 1024u32
+        bound.clamp_direct = 0.0f32
+        bound.clamp_indirect = 0.0f32
+        bound.adaptive_threshold = 0.0f32
+        bound.denoise_prefilter = 3u32
+        write_BaRenderSettings(saddr, bound)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .Ok
+        write_BaRenderSettings(saddr, def)?
+        impl_ba_scene_get_render_settings(scene, saddr)?
+        let base = read_BaRenderSettings(saddr)?
+        assert shader_optics_media_tests_rs_eq(base, bound)
+
+        let c1 = base
+        c1.max_bounces = 1025u32
+        write_BaRenderSettings(saddr, c1)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c2 = base
+        c2.diffuse_bounces = 1025u32
+        write_BaRenderSettings(saddr, c2)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c3 = base
+        c3.glossy_bounces = 1025u32
+        write_BaRenderSettings(saddr, c3)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c4 = base
+        c4.transmission_bounces = 1025u32
+        write_BaRenderSettings(saddr, c4)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c5 = base
+        c5.transparent_max_bounces = 1025u32
+        write_BaRenderSettings(saddr, c5)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c6 = base
+        c6.clamp_direct = -0.1f32
+        write_BaRenderSettings(saddr, c6)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c7 = base
+        c7.clamp_direct = std.f32.NAN
+        write_BaRenderSettings(saddr, c7)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c8 = base
+        c8.clamp_indirect = -0.01f32
+        write_BaRenderSettings(saddr, c8)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c9 = base
+        c9.clamp_indirect = std.f32.NAN
+        write_BaRenderSettings(saddr, c9)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c10 = base
+        c10.adaptive_threshold = -0.01f32
+        write_BaRenderSettings(saddr, c10)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c11 = base
+        c11.adaptive_threshold = 1.01f32
+        write_BaRenderSettings(saddr, c11)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c12 = base
+        c12.adaptive_threshold = std.f32.NAN
+        write_BaRenderSettings(saddr, c12)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c13 = base
+        c13.denoise_prefilter = 0u32
+        write_BaRenderSettings(saddr, c13)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+        let c14 = base
+        c14.denoise_prefilter = 4u32
+        write_BaRenderSettings(saddr, c14)?
+        assert shader_optics_media_tests_set_render_status(scene, saddr) == .InvalidArgument
+
+        write_BaRenderSettings(saddr, def)?
+        impl_ba_scene_get_render_settings(scene, saddr)?
+        assert shader_optics_media_tests_rs_eq(read_BaRenderSettings(saddr)?, base)
+
+        let doc = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(doc)
+        write_BaRenderSettings(saddr, def)?
+        assert shader_optics_media_tests_get_render_status(doc, saddr) == .InvalidArgument
+        assert shader_optics_media_tests_set_render_status(doc, saddr) == .InvalidArgument
+    }
+}
+
+test "passes color config sets view transform look exposure gamma" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let caddr = FfiOs.alloc(32u64)
+        defer FfiOs.free(caddr)
+        let v_filmic = shader_optics_media_tests_cstr("Filmic")
+        defer FfiOs.free(v_filmic)
+        let v_agx = shader_optics_media_tests_cstr("AgX")
+        defer FfiOs.free(v_agx)
+        let v_bogus = shader_optics_media_tests_cstr("Bogus")
+        defer FfiOs.free(v_bogus)
+        let look = shader_optics_media_tests_cstr("Medium High Contrast")
+        defer FfiOs.free(look)
+
+        write_BaColorConfig(caddr, BaColorConfig { view_transform: v_filmic, look: look, exposure: 1.5f32, gamma: 2.2f32 })?
+        assert shader_optics_media_tests_set_color_status(scene, caddr) == .Ok
+        let (si, sb, st) = scene_take(scene)?
+        assert st.edited
+        assert st.color.view_transform == "Filmic" && st.color.look == "Medium High Contrast"
+        assert st.color.exposure == 1.5f32 && st.color.gamma == 2.2f32
+        scene_put(si, sb, move st)
+
+        write_BaColorConfig(caddr, BaColorConfig { view_transform: v_agx, look: 0u64, exposure: -1.25f32, gamma: 0.5f32 })?
+        assert shader_optics_media_tests_set_color_status(scene, caddr) == .Ok
+        let (si2, sb2, st2) = scene_take(scene)?
+        assert st2.color.view_transform == "AgX" && st2.color.look == ""
+        assert st2.color.exposure == -1.25f32 && st2.color.gamma == 0.5f32
+        scene_put(si2, sb2, move st2)
+
+        write_BaColorConfig(caddr, BaColorConfig { view_transform: v_bogus, look: look, exposure: 0.0f32, gamma: 1.0f32 })?
+        assert shader_optics_media_tests_set_color_status(scene, caddr) == .InvalidArgument
+        write_BaColorConfig(caddr, BaColorConfig { view_transform: v_agx, look: look, exposure: 0.0f32, gamma: 0.0f32 })?
+        assert shader_optics_media_tests_set_color_status(scene, caddr) == .InvalidArgument
+        write_BaColorConfig(caddr, BaColorConfig { view_transform: v_agx, look: look, exposure: 0.0f32, gamma: -1.0f32 })?
+        assert shader_optics_media_tests_set_color_status(scene, caddr) == .InvalidArgument
+        write_BaColorConfig(caddr, BaColorConfig { view_transform: v_agx, look: look, exposure: 0.0f32, gamma: std.f32.NAN })?
+        assert shader_optics_media_tests_set_color_status(scene, caddr) == .InvalidArgument
+        write_BaColorConfig(caddr, BaColorConfig { view_transform: v_agx, look: look, exposure: std.f32.NAN, gamma: 1.0f32 })?
+        assert shader_optics_media_tests_set_color_status(scene, caddr) == .InvalidArgument
+        write_BaColorConfig(caddr, BaColorConfig { view_transform: v_agx, look: look, exposure: std.f32.INFINITY, gamma: 1.0f32 })?
+        assert shader_optics_media_tests_set_color_status(scene, caddr) == .InvalidArgument
+        write_BaColorConfig(caddr, BaColorConfig { view_transform: 0u64, look: 0u64, exposure: 0.0f32, gamma: 1.0f32 })?
+        assert shader_optics_media_tests_set_color_status(scene, caddr) == .InvalidArgument
+
+        let (si3, sb3, st3) = scene_take(scene)?
+        assert st3.color.view_transform == "AgX" && st3.color.look == ""
+        assert st3.color.exposure == -1.25f32 && st3.color.gamma == 0.5f32
+        scene_put(si3, sb3, move st3)
+    }
+}
+
+test "passes view curves validate points and evaluate stored curve" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let caddr = FfiOs.alloc(64u64)
+        defer FfiOs.free(caddr)
+        let paddr = FfiOs.alloc(64u64)
+        defer FfiOs.free(paddr)
+        let cfg = BaViewCurves {
+            struct_size: 52u32,
+            tone: BA_TONE_STANDARD,
+            extend: BA_CURVE_EXTRAPOLATED,
+            counts: [0u32, 0u32, 0u32, 2u32],
+            black_level: [0.0f32, 0.0f32, 0.0f32],
+            white_level: [1.0f32, 1.0f32, 1.0f32],
+        }
+        let p0 = BaCurvePoint { x: 0.0f32, y: 0.0f32, handle: BA_CURVE_AUTO }
+        let p1 = BaCurvePoint { x: 1.0f32, y: 1.0f32, handle: BA_CURVE_AUTO }
+        write_BaViewCurves(caddr, cfg)?
+        write_BaCurvePoint(paddr, p0)?
+        write_BaCurvePoint(paddr + 12u64, p1)?
+        impl_ba_scene_set_view_curves(scene, caddr, paddr, 2u64)?
+        let (si, sb, st) = scene_take(scene)?
+        assert st.edited
+        let vc_opt = st.color.view_curves
+        let .Some(vc) = vc_opt else { assert false; scene_put(si, sb, move st); return }
+        assert vc.struct_size == 52u32 && vc.tone == BA_TONE_STANDARD && vc.extend == BA_CURVE_EXTRAPOLATED
+        assert vc.counts[3u64] == 2u32 && vc.black_level[0u64] == 0.0f32 && vc.white_level[0u64] == 1.0f32
+        assert st.color.curve_points.len() == 2u64
+        assert st.color.curve_points[0u64].x == 0.0f32 && st.color.curve_points[1u64].y == 1.0f32
+        scene_put(si, sb, move st)
+
+        let bad_size = cfg
+        bad_size.struct_size = 51u32
+        write_BaViewCurves(caddr, bad_size)?
+        assert shader_optics_media_tests_set_curves_status(scene, caddr, paddr, 2u64) == .InvalidArgument
+        let bad_tone = cfg
+        bad_tone.tone = 2u32
+        write_BaViewCurves(caddr, bad_tone)?
+        assert shader_optics_media_tests_set_curves_status(scene, caddr, paddr, 2u64) == .InvalidArgument
+        let bad_extend = cfg
+        bad_extend.extend = 2u32
+        write_BaViewCurves(caddr, bad_extend)?
+        assert shader_optics_media_tests_set_curves_status(scene, caddr, paddr, 2u64) == .InvalidArgument
+        let bad_counts = cfg
+        bad_counts.counts = [0u32, 0u32, 0u32, 3u32]
+        write_BaViewCurves(caddr, bad_counts)?
+        assert shader_optics_media_tests_set_curves_status(scene, caddr, paddr, 2u64) == .InvalidArgument
+        let one_count = cfg
+        one_count.counts = [0u32, 0u32, 0u32, 1u32]
+        write_BaViewCurves(caddr, one_count)?
+        assert shader_optics_media_tests_set_curves_status(scene, caddr, paddr, 1u64) == .InvalidArgument
+        let bad_black = cfg
+        bad_black.black_level = [0.0f32, 0.5f32, 0.0f32]
+        bad_black.white_level = [1.0f32, 0.5f32, 1.0f32]
+        write_BaViewCurves(caddr, bad_black)?
+        assert shader_optics_media_tests_set_curves_status(scene, caddr, paddr, 2u64) == .InvalidArgument
+
+        write_BaViewCurves(caddr, cfg)?
+        let dup = BaCurvePoint { x: 0.5f32, y: 0.25f32, handle: BA_CURVE_AUTO }
+        let dup2 = BaCurvePoint { x: 0.5f32, y: 0.75f32, handle: BA_CURVE_AUTO }
+        write_BaCurvePoint(paddr, dup)?
+        write_BaCurvePoint(paddr + 12u64, dup2)?
+        assert shader_optics_media_tests_set_curves_status(scene, caddr, paddr, 2u64) == .InvalidArgument
+        let rev0 = BaCurvePoint { x: 0.8f32, y: 0.0f32, handle: BA_CURVE_AUTO }
+        let rev1 = BaCurvePoint { x: 0.2f32, y: 1.0f32, handle: BA_CURVE_AUTO }
+        write_BaCurvePoint(paddr, rev0)?
+        write_BaCurvePoint(paddr + 12u64, rev1)?
+        assert shader_optics_media_tests_set_curves_status(scene, caddr, paddr, 2u64) == .InvalidArgument
+        let nanp = BaCurvePoint { x: std.f32.NAN, y: 0.0f32, handle: BA_CURVE_AUTO }
+        write_BaCurvePoint(paddr, nanp)?
+        write_BaCurvePoint(paddr + 12u64, p1)?
+        assert shader_optics_media_tests_set_curves_status(scene, caddr, paddr, 2u64) == .InvalidArgument
+        let bad_handle = BaCurvePoint { x: 0.0f32, y: 0.0f32, handle: 3u32 }
+        write_BaCurvePoint(paddr, bad_handle)?
+        write_BaCurvePoint(paddr + 12u64, p1)?
+        assert shader_optics_media_tests_set_curves_status(scene, caddr, paddr, 2u64) == .InvalidArgument
+
+        let (si2, sb2, st2) = scene_take(scene)?
+        let vc2_opt = st2.color.view_curves
+        let .Some(vc2) = vc2_opt else { assert false; scene_put(si2, sb2, move st2); return }
+        assert vc2.struct_size == 52u32 && vc2.counts[3u64] == 2u32
+        assert st2.color.curve_points.len() == 2u64
+        assert st2.color.curve_points[0u64].x == 0.0f32 && st2.color.curve_points[1u64].y == 1.0f32
+        scene_put(si2, sb2, move st2)
+
+        impl_ba_scene_set_view_curves(scene, 0u64, 0u64, 0u64)?
+        let (si3, sb3, st3) = scene_take(scene)?
+        assert st3.color.view_curves is .None && st3.color.curve_points.is_empty()
+        scene_put(si3, sb3, move st3)
+
+        let pts = Vec.new<BaCurvePoint>()
+        pts.push(BaCurvePoint { x: 0.0f32, y: 0.0f32, handle: BA_CURVE_VECTOR })
+        pts.push(BaCurvePoint { x: 1.0f32, y: 1.0f32, handle: BA_CURVE_VECTOR })
+        let stored = passes_stored_curve(pts.view_of(), cfg, 3u64, 0.0f32, 1.0f32)
+        let baked = passes_bake_channel(stored, false)
+        let .Some(chan) = baked else { assert false; return }
+        assert chan.lut.len() == 257u64
+        let y0 = passes_eval_curve(chan.lo, chan.hi, chan.left, chan.right, chan.lut.view_of(), 0.0f32)
+        let yq = passes_eval_curve(chan.lo, chan.hi, chan.left, chan.right, chan.lut.view_of(), 0.25f32)
+        let yh = passes_eval_curve(chan.lo, chan.hi, chan.left, chan.right, chan.lut.view_of(), 0.5f32)
+        let ylo = passes_eval_curve(chan.lo, chan.hi, chan.left, chan.right, chan.lut.view_of(), -0.5f32)
+        let yhi = passes_eval_curve(chan.lo, chan.hi, chan.left, chan.right, chan.lut.view_of(), 1.5f32)
+        assert std.f32.abs(y0 - 0.0f32) < 2e-3f32
+        assert std.f32.abs(yq - 0.25f32) < 2e-3f32
+        assert std.f32.abs(yh - 0.5f32) < 2e-3f32
+        assert std.f32.abs(ylo) < 1e-4f32
+        assert std.f32.abs(yhi - 1.0f32) < 1e-4f32
+
+        let pts_bad = Vec.new<BaCurvePoint>()
+        pts_bad.push(BaCurvePoint { x: 0.8f32, y: 0.0f32, handle: BA_CURVE_AUTO })
+        pts_bad.push(BaCurvePoint { x: 0.2f32, y: 1.0f32, handle: BA_CURVE_AUTO })
+        let stored_bad = passes_stored_curve(pts_bad.view_of(), cfg, 3u64, 0.0f32, 1.0f32)
+        assert passes_bake_channel(stored_bad, false) is .None
+
+        let cfg_ext = cfg
+        cfg_ext.extend = BA_CURVE_EXTRAPOLATED
+        let pts_ext = Vec.new<BaCurvePoint>()
+        pts_ext.push(BaCurvePoint { x: 0.0f32, y: 0.0f32, handle: BA_CURVE_VECTOR })
+        pts_ext.push(BaCurvePoint { x: 1.0f32, y: 2.0f32, handle: BA_CURVE_VECTOR })
+        let stored_ext = passes_stored_curve(pts_ext.view_of(), cfg_ext, 3u64, 0.0f32, 1.0f32)
+        let baked_ext = passes_bake_channel(stored_ext, true)
+        let .Some(chan_ext) = baked_ext else { assert false; return }
+        let yext = passes_eval_curve(chan_ext.lo, chan_ext.hi, chan_ext.left, chan_ext.right, chan_ext.lut.view_of(), 1.5f32)
+        assert std.f32.abs(yext - 3.0f32) < 5e-2f32
+    }
+}
+test "passes glare config apply_glare_rgba spreads bright and preserves dark" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let caddr = FfiOs.alloc(48u64)
+        defer FfiOs.free(caddr)
+        let good = BaGlareConfig {
+            enabled: 1u32,
+            threshold: 1.5f32,
+            mix: 0.25f32,
+            size: 4u32,
+            intensity: 2.0f32,
+            tint: [1.0f32, 0.8f32, 0.5f32],
+        }
+        write_BaGlareConfig(caddr, good)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .Ok
+        let (si, sb, st) = scene_take(scene)?
+        let glare_opt = st.color.glare
+        let .Some(gl) = glare_opt else { assert false; scene_put(si, sb, move st); return }
+        assert gl.enabled == 1u32 && gl.threshold == 1.5f32 && gl.mix == 0.25f32
+        assert gl.size == 4u32 && gl.intensity == 2.0f32 && gl.tint[1u64] == 0.8f32
+        scene_put(si, sb, move st)
+
+        let b1 = good
+        b1.enabled = 2u32
+        write_BaGlareConfig(caddr, b1)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .InvalidArgument
+        let b2 = good
+        b2.mix = 1.5f32
+        write_BaGlareConfig(caddr, b2)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .InvalidArgument
+        let b3 = good
+        b3.mix = -1.5f32
+        write_BaGlareConfig(caddr, b3)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .InvalidArgument
+        let b4 = good
+        b4.threshold = -0.1f32
+        write_BaGlareConfig(caddr, b4)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .InvalidArgument
+        let b5 = good
+        b5.threshold = std.f32.NAN
+        write_BaGlareConfig(caddr, b5)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .InvalidArgument
+        let b6 = good
+        b6.intensity = -1.0f32
+        write_BaGlareConfig(caddr, b6)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .InvalidArgument
+        let b7 = good
+        b7.intensity = std.f32.NAN
+        write_BaGlareConfig(caddr, b7)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .InvalidArgument
+        let b8 = good
+        b8.tint = [-0.1f32, 0.0f32, 0.0f32]
+        write_BaGlareConfig(caddr, b8)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .InvalidArgument
+        let b9 = good
+        b9.tint = [1.0f32, std.f32.NAN, 0.0f32]
+        write_BaGlareConfig(caddr, b9)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .InvalidArgument
+
+        let (si2, sb2, st2) = scene_take(scene)?
+        let gl2_opt = st2.color.glare
+        let .Some(gl2) = gl2_opt else { assert false; scene_put(si2, sb2, move st2); return }
+        assert gl2.enabled == 1u32 && gl2.threshold == 1.5f32 && gl2.mix == 0.25f32
+        scene_put(si2, sb2, move st2)
+
+        let off = BaGlareConfig { enabled: 0u32, threshold: 0.0f32, mix: 0.0f32, size: 0u32, intensity: 0.0f32, tint: [0.0f32, 0.0f32, 0.0f32] }
+        write_BaGlareConfig(caddr, off)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .Ok
+        let (si3, sb3, st3) = scene_take(scene)?
+        assert st3.color.glare is .None
+        scene_put(si3, sb3, move st3)
+        let off_bad = off
+        off_bad.mix = 2.0f32
+        write_BaGlareConfig(caddr, off_bad)?
+        assert shader_optics_media_tests_set_glare_status(scene, caddr) == .InvalidArgument
+
+        let dark = Vec.filled<[f32; 4]>(25u64, [0.1f32, 0.2f32, 0.3f32, 0.8f32])
+        let cfg_dark = BaGlareConfig { enabled: 1u32, threshold: 1.0f32, mix: 0.0f32, size: 2u32, intensity: 1.0f32, tint: [1.0f32, 0.5f32, 0.25f32] }
+        let dark_out = passes_apply_glare_rgba(move dark, 5u32, 5u32, cfg_dark)
+        assert dark_out.len() == 25u64
+        let di = 0u64
+        while di < 25u64 {
+            assert dark_out[di][0u64] == 0.1f32 && dark_out[di][1u64] == 0.2f32
+            assert dark_out[di][2u64] == 0.3f32 && dark_out[di][3u64] == 0.8f32
+            di += 1u64
+        }
+
+        let bright = Vec.filled<[f32; 4]>(49u64, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        bright[24u64] = [10.0f32, 10.0f32, 10.0f32, 1.0f32]
+        let cfg_bright = BaGlareConfig { enabled: 1u32, threshold: 1.0f32, mix: 0.0f32, size: 2u32, intensity: 1.0f32, tint: [1.0f32, 0.5f32, 0.25f32] }
+        let out = passes_apply_glare_rgba(move bright, 7u32, 7u32, cfg_bright)
+        assert out.len() == 49u64
+        let bi = 0u64
+        while bi < 49u64 {
+            assert std.f32.is_finite(out[bi][0u64]) && std.f32.is_finite(out[bi][1u64])
+            assert std.f32.is_finite(out[bi][2u64]) && std.f32.is_finite(out[bi][3u64])
+            assert out[bi][3u64] == 1.0f32
+            bi += 1u64
+        }
+        assert out[0u64][0u64] == 0.0f32 && out[0u64][1u64] == 0.0f32 && out[0u64][2u64] == 0.0f32
+        assert out[48u64][0u64] == 0.0f32
+        let nr = out[25u64][0u64]
+        let ng = out[25u64][1u64]
+        let nb = out[25u64][2u64]
+        assert nr > 0.0f32 && ng > 0.0f32 && nb > 0.0f32
+        assert std.f32.abs(nr - 2.0f32 * ng) < 1e-4f32
+        assert std.f32.abs(nr - 4.0f32 * nb) < 1e-4f32
+        assert out[24u64][0u64] > 10.0f32
+        assert std.f32.abs(out[23u64][0u64] - nr) < 1e-4f32
+
+        let bright2 = Vec.filled<[f32; 4]>(49u64, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        bright2[24u64] = [10.0f32, 10.0f32, 10.0f32, 1.0f32]
+        let cfg_minus = cfg_bright
+        cfg_minus.mix = -1.0f32
+        let out_minus = passes_apply_glare_rgba(move bright2, 7u32, 7u32, cfg_minus)
+        assert out_minus[25u64][0u64] == 0.0f32
+        assert out_minus[24u64][0u64] == 10.0f32
+        let bright3 = Vec.filled<[f32; 4]>(49u64, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        bright3[24u64] = [10.0f32, 10.0f32, 10.0f32, 1.0f32]
+        let cfg_off = cfg_bright
+        cfg_off.enabled = 0u32
+        let out_off = passes_apply_glare_rgba(move bright3, 7u32, 7u32, cfg_off)
+        assert out_off[25u64][0u64] == 0.0f32 && out_off[24u64][0u64] == 10.0f32
+    }
+}
+
+test "passes image_apply_glare writes bloomed png end to end" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, DefaultBackends } {
+        let td = std.test.TempDir.with_prefix("shader-optics-glare")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let in_path = "${root}/in.png"
+        let out_path = "${root}/out.png"
+        let data = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0u8)
+        let p: u64 = 0u64
+        while p < 64u64 {
+            let b = p * 4u64
+            data[b] = 10u8
+            data[b + 1u64] = 10u8
+            data[b + 2u64] = 10u8
+            data[b + 3u64] = 255u8
+            p += 1u64
+        }
+        let cidx = (4u64 * 8u64 + 4u64) * 4u64
+        data[cidx] = 255u8
+        data[cidx + 1u64] = 255u8
+        data[cidx + 2u64] = 255u8
+        let png = encode_png_rgba8(8u32, 8u32, data.view_of())?
+        std.sys.Fs.write(in_path, png)?
+        let caddr = FfiOs.alloc(48u64)
+        defer FfiOs.free(caddr)
+        let cfg = BaGlareConfig { enabled: 1u32, threshold: 0.2f32, mix: 0.0f32, size: 2u32, intensity: 1.0f32, tint: [1.0f32, 1.0f32, 1.0f32] }
+        write_BaGlareConfig(caddr, cfg)?
+        let in_c = shader_optics_media_tests_cstr(in_path)
+        defer FfiOs.free(in_c)
+        let out_c = shader_optics_media_tests_cstr(out_path)
+        defer FfiOs.free(out_c)
+        impl_ba_image_apply_glare(in_c, caddr, out_c)?
+        let out_bytes = std.sys.Fs.read(out_path)?
+        let decoded = decode_png_rgba8(out_bytes.view_of())?
+        assert decoded.0 == 8u32 && decoded.1 == 8u32 && decoded.2.len() == 256u64
+        let out_data = decoded.2
+        let nb = (5u64 * 8u64 + 4u64) * 4u64
+        assert out_data[nb] > 10u8 || out_data[nb + 1u64] > 10u8 || out_data[nb + 2u64] > 10u8
+        let cb = (4u64 * 8u64 + 4u64) * 4u64
+        assert out_data[cb] == 255u8 && out_data[cb + 3u64] == 255u8
+        let fb = 0u64
+        assert out_data[fb] <= 12u8 && out_data[fb + 1u64] <= 12u8 && out_data[fb + 2u64] <= 12u8
+        let ai = 0u64
+        while ai < 64u64 {
+            assert out_data[ai * 4u64 + 3u64] == 255u8
+            ai += 1u64
+        }
+
+        let bad = cfg
+        bad.enabled = 2u32
+        write_BaGlareConfig(caddr, bad)?
+        let bad_status = try {
+            impl_ba_image_apply_glare(in_c, caddr, out_c)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_status == .InvalidArgument
+        let missing_c = shader_optics_media_tests_cstr("${root}/missing.png")
+        defer FfiOs.free(missing_c)
+        write_BaGlareConfig(caddr, cfg)?
+        let missing_status = try {
+            impl_ba_image_apply_glare(missing_c, caddr, out_c)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert missing_status == .Io
+    }
+}
+// ---------------------------------------------------------------------------
+// texture.blood tests
+// ---------------------------------------------------------------------------
+
+priv fn shader_optics_media_tests_pattern(n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n {
+        let v = ((i * 37u64 + 13u64) % 256u64).to_u8()
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+priv fn shader_optics_media_tests_png_roundtrip(w: u32, h: u32) fails { FfiError } {
+    let data = shader_optics_media_tests_pattern(w.to_u64() * h.to_u64() * 4u64)
+    let png = encode_png_rgba8(w, h, data.view_of())?
+    assert png.len() > 33u64
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let i = 0u64
+    while i < 8u64 {
+        assert png[i] == sig[i]
+        i += 1u64
+    }
+    let bw = (png[16u64].to_u32() << 24u32) | (png[17u64].to_u32() << 16u32) | (png[18u64].to_u32() << 8u32) | png[19u64].to_u32()
+    let bh = (png[20u64].to_u32() << 24u32) | (png[21u64].to_u32() << 16u32) | (png[22u64].to_u32() << 8u32) | png[23u64].to_u32()
+    assert bw == w && bh == h
+    assert png[24u64] == 8u8 && png[25u64] == 6u8
+    let dec = decode_png_rgba8(png.view_of())?
+    assert dec.0 == w && dec.1 == h
+    assert dec.2.len() == data.len()
+    assert shader_optics_media_tests_bytes_eq(dec.2.view_of(), data.view_of())
+}
+
+priv fn shader_optics_media_tests_image_rgba8_status(scene: u64, name: u64, w: u32, h: u32, rgba: u64, space: u64, alpha: u64, out: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_image_from_rgba8(scene, name, w, h, rgba, space, alpha, out)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_image_rgba32f_status(scene: u64, name: u64, w: u32, h: u32, rgba: u64, space: u64, alpha: u64, out: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_image_from_rgba32f(scene, name, w, h, rgba, space, alpha, out)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_delight_status(scene: u64, image: u32, strength: f32, suppress: f32, out: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_texture_delight(scene, image, strength, suppress, out)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+test "texture png codec exact lossless roundtrip and corrupt rejection" {
+    shader_optics_media_tests_png_roundtrip(1u32, 1u32)?
+    shader_optics_media_tests_png_roundtrip(7u32, 5u32)?
+    shader_optics_media_tests_png_roundtrip(32u32, 16u32)?
+
+    let zero = Vec.new<u8>()
+    assert shader_optics_media_tests_encode_status(0u32, 1u32, zero.view_of()) == .InvalidArgument
+    assert shader_optics_media_tests_encode_status(1u32, 0u32, zero.view_of()) == .InvalidArgument
+    let short = Vec.new<u8>()
+    short.push_byte(1u8)
+    short.push_byte(2u8)
+    short.push_byte(3u8)
+    assert shader_optics_media_tests_encode_status(1u32, 1u32, short.view_of()) == .InvalidArgument
+    assert shader_optics_media_tests_encode_status(4294967295u32, 4294967295u32, zero.view_of()) == .InvalidArgument
+
+    let data = shader_optics_media_tests_pattern(7u64 * 5u64 * 4u64)
+    let png = encode_png_rgba8(7u32, 5u32, data.view_of())?
+    let bad_magic = png.clone()
+    bad_magic[0u64] = 0u8
+    assert shader_optics_media_tests_decode_status(bad_magic.view_of()) == .InvalidArgument
+    let short_sig = Vec.new<u8>()
+    short_sig.push_bytes(png.view_of()[0u64..4u64])
+    assert shader_optics_media_tests_decode_status(short_sig.view_of()) == .InvalidArgument
+    let bad_crc = png.clone()
+    bad_crc[23u64] = 6u8
+    assert shader_optics_media_tests_decode_status(bad_crc.view_of()) == .InvalidArgument
+    let bad_crc2 = png.clone()
+    bad_crc2[24u64] = 7u8
+    assert shader_optics_media_tests_decode_status(bad_crc2.view_of()) == .InvalidArgument
+    let bad_tail = png.clone()
+    bad_tail[png.len() - 1u64] = 0u8
+    assert shader_optics_media_tests_decode_status(bad_tail.view_of()) == .InvalidArgument
+    let trunc = Vec.new<u8>()
+    trunc.push_bytes(png.view_of()[0u64..40u64])
+    assert shader_optics_media_tests_decode_status(trunc.view_of()) == .InvalidArgument
+    let no_end = Vec.new<u8>()
+    no_end.push_bytes(png.view_of()[0u64..(png.len() - 12u64)])
+    assert shader_optics_media_tests_decode_status(no_end.view_of()) == .InvalidArgument
+}
+
+test "texture standalone save load png via temp dir roundtrip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.test.TempDir.with_prefix("shader-optics-tex")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let path = "${root}/nested/dir/img.png"
+        let data = shader_optics_media_tests_pattern(7u64 * 5u64 * 4u64)
+        let img = ImageData {
+            id: 0u32,
+            name: "Src",
+            width: 7u32,
+            height: 5u32,
+            color_space: "sRGB",
+            alpha_mode: "straight",
+            source_path: .None,
+            packed: false,
+            pixels: ImagePixels.Rgba8 { data: data.clone() },
+        }
+        standalone_save_png(img, path)?
+        let loaded = standalone_load_image(path, "sRGB", "premul")?
+        assert loaded.id == 0u32 && loaded.width == 7u32 && loaded.height == 5u32
+        assert loaded.color_space == "sRGB" && loaded.alpha_mode == "premul"
+        assert !loaded.packed
+        let sp = loaded.source_path
+        let .Some(spath) = sp else { assert false; return }
+        assert spath == path
+        let pixels = loaded.pixels
+        match pixels {
+            .Rgba8 { data: ld } => assert shader_optics_media_tests_bytes_eq(ld.view_of(), data.view_of()),
+            _ => assert false,
+        }
+
+        let bad_alpha = try {
+            let _ = standalone_load_image(path, "sRGB", "bogus")?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_alpha == .InvalidArgument
+        let missing = "${root}/nope.png"
+        let missing_status = try {
+            let _ = standalone_load_image(missing, "sRGB", "straight")?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert missing_status == .Io
+        let text_path = "${root}/plain.txt"
+        std.sys.Fs.write(text_path, std.bytes.of_str("not a png"))?
+        let text_status = try {
+            let _ = standalone_load_image(text_path, "sRGB", "straight")?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert text_status == .InvalidArgument
+        let png = encode_png_rgba8(2u32, 2u32, shader_optics_media_tests_pattern(16u64).view_of())?
+        let bad = png.clone()
+        bad[0u64] = 1u8
+        let bad_path = "${root}/bad.png"
+        std.sys.Fs.write(bad_path, bad)?
+        let bad_status = try {
+            let _ = standalone_load_image(bad_path, "sRGB", "straight")?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_status == .InvalidArgument
+
+        let float_img = ImageData {
+            id: 0u32,
+            name: "F",
+            width: 1u32,
+            height: 1u32,
+            color_space: "Linear",
+            alpha_mode: "straight",
+            source_path: .None,
+            packed: false,
+            pixels: ImagePixels.Rgba32f { data: [1.0f32, 0.0f32, 0.0f32, 1.0f32] },
+        }
+        let float_save = try {
+            standalone_save_png(float_img, "${root}/float.png")?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert float_save == .InvalidArgument
+        let bad_len = ImageData {
+            id: 0u32,
+            name: "Bad",
+            width: 2u32,
+            height: 2u32,
+            color_space: "sRGB",
+            alpha_mode: "straight",
+            source_path: .None,
+            packed: false,
+            pixels: ImagePixels.Rgba8 { data: shader_optics_media_tests_pattern(15u64) },
+        }
+        let bad_len_save = try {
+            standalone_save_png(bad_len, "${root}/badlen.png")?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert bad_len_save == .InvalidArgument
+    }
+}
+
+test "texture images from rgba8 and rgba32f validate and roundtrip" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        let name8 = shader_optics_media_tests_cstr("Img8")
+        defer FfiOs.free(name8)
+        let space8 = shader_optics_media_tests_cstr("sRGB")
+        defer FfiOs.free(space8)
+        let alpha8 = shader_optics_media_tests_cstr("straight")
+        defer FfiOs.free(alpha8)
+        let alpha_bad = shader_optics_media_tests_cstr("bogus")
+        defer FfiOs.free(alpha_bad)
+        let data8 = shader_optics_media_tests_pattern(16u64)
+        let addr8 = FfiOs.alloc(16u64)
+        defer FfiOs.free(addr8)
+        FfiOs.copy_to_raw(addr8, data8.view_of())
+        impl_ba_image_from_rgba8(scene, name8, 2u32, 2u32, addr8, space8, alpha8, out)?
+        let img8_id = raw_read_u32(out)
+        assert img8_id == 0u32
+        let (si, sb, st) = scene_take(scene)?
+        assert st.edited && st.images.len() == 1u64
+        assert st.images[0u64].id == img8_id && st.images[0u64].name == "Img8"
+        assert st.images[0u64].width == 2u32 && st.images[0u64].height == 2u32
+        assert st.images[0u64].color_space == "sRGB" && st.images[0u64].alpha_mode == "straight"
+        assert st.images[0u64].source_path is .None && !st.images[0u64].packed
+        let pix8 = st.images[0u64].pixels.clone()
+        match pix8 {
+            .Rgba8 { data: stored } => assert shader_optics_media_tests_bytes_eq(stored.view_of(), data8.view_of()),
+            _ => assert false,
+        }
+        scene_put(si, sb, move st)
+
+        assert shader_optics_media_tests_image_rgba8_status(scene, name8, 0u32, 2u32, addr8, space8, alpha8, out) == .InvalidArgument
+        assert shader_optics_media_tests_image_rgba8_status(scene, name8, 2u32, 0u32, addr8, space8, alpha8, out) == .InvalidArgument
+        assert shader_optics_media_tests_image_rgba8_status(scene, name8, 4294967295u32, 4294967295u32, addr8, space8, alpha8, out) == .InvalidArgument
+        assert shader_optics_media_tests_image_rgba8_status(scene, name8, 2u32, 2u32, addr8, space8, alpha_bad, out) == .InvalidArgument
+        assert shader_optics_media_tests_image_rgba8_status(scene, name8, 2u32, 2u32, 0u64, space8, alpha8, out) == .InvalidArgument
+        assert shader_optics_media_tests_image_rgba8_status(scene, name8, 2u32, 2u32, addr8, space8, alpha8, 0u64) == .InvalidArgument
+
+        let namef = shader_optics_media_tests_cstr("ImgF")
+        defer FfiOs.free(namef)
+        let spacef = shader_optics_media_tests_cstr("Linear")
+        defer FfiOs.free(spacef)
+        let alphaf = shader_optics_media_tests_cstr("premul")
+        defer FfiOs.free(alphaf)
+        let addr32 = FfiOs.alloc(64u64)
+        defer FfiOs.free(addr32)
+        let vals: [f32; 8] = [0.0f32, 0.5f32, 1.0f32, 1.0f32, 0.25f32, 0.75f32, 0.0f32, 0.0f32]
+        shader_optics_media_tests_write_f32s(addr32, vals)
+        impl_ba_image_from_rgba32f(scene, namef, 2u32, 1u32, addr32, spacef, alphaf, out)?
+        let imgf_id = raw_read_u32(out)
+        assert imgf_id == 1u32 && imgf_id != img8_id
+        let (si2, sb2, st2) = scene_take(scene)?
+        assert st2.images.len() == 2u64
+        assert st2.images[1u64].id == imgf_id && st2.images[1u64].name == "ImgF"
+        assert st2.images[1u64].width == 2u32 && st2.images[1u64].height == 1u32
+        assert st2.images[1u64].color_space == "Linear" && st2.images[1u64].alpha_mode == "premul"
+        let img_copy = st2.images[1u64].clone()
+        let rgba8 = image_to_rgba8(img_copy)?
+        assert rgba8.len() == 8u64
+        let expected8: [u8; 8] = [0u8, 128u8, 255u8, 255u8, 64u8, 191u8, 0u8, 0u8]
+        let ei = 0u64
+        while ei < 8u64 {
+            assert rgba8[ei] == expected8[ei]
+            ei += 1u64
+        }
+        let pixf = st2.images[1u64].pixels.clone()
+        match pixf {
+            .Rgba32f { data: stored } => {
+                assert stored.len() == 8u64
+                let fi = 0u64
+                while fi < 8u64 {
+                    assert stored[fi] == vals[fi]
+                    fi += 1u64
+                }
+            },
+            _ => assert false,
+        }
+        scene_put(si2, sb2, move st2)
+
+        let badf = FfiOs.alloc(64u64)
+        defer FfiOs.free(badf)
+        shader_optics_media_tests_write_f32s(badf, [std.f32.NAN, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        assert shader_optics_media_tests_image_rgba32f_status(scene, namef, 2u32, 1u32, badf, spacef, alphaf, out) == .InvalidArgument
+        shader_optics_media_tests_write_f32s(badf, [std.f32.INFINITY, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        assert shader_optics_media_tests_image_rgba32f_status(scene, namef, 2u32, 1u32, badf, spacef, alphaf, out) == .InvalidArgument
+        assert shader_optics_media_tests_image_rgba32f_status(scene, namef, 0u32, 1u32, addr32, spacef, alphaf, out) == .InvalidArgument
+        assert shader_optics_media_tests_image_rgba32f_status(scene, namef, 4294967295u32, 4294967295u32, addr32, spacef, alphaf, out) == .InvalidArgument
+        assert shader_optics_media_tests_image_rgba32f_status(scene, namef, 2u32, 1u32, addr32, spacef, alpha_bad, out) == .InvalidArgument
+        assert shader_optics_media_tests_image_rgba32f_status(scene, namef, 2u32, 1u32, addr32, spacef, alphaf, 0u64) == .InvalidArgument
+        let (si3, sb3, st3) = scene_take(scene)?
+        assert st3.images.len() == 2u64
+        scene_put(si3, sb3, move st3)
+    }
+}
+
+test "texture extract rectifies convex quad and rejects invalid quads" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        let name = shader_optics_media_tests_cstr("Photo")
+        defer FfiOs.free(name)
+        let space = shader_optics_media_tests_cstr("sRGB")
+        defer FfiOs.free(space)
+        let alpha = shader_optics_media_tests_cstr("straight")
+        defer FfiOs.free(alpha)
+        let data = Vec.with_capacity<u8>(64u64)
+        let i = 0u64
+        while i < 16u64 {
+            data.push(0u8)
+            data.push(255u8)
+            data.push(0u8)
+            data.push(255u8)
+            i += 1u64
+        }
+        let addr = FfiOs.alloc(64u64)
+        defer FfiOs.free(addr)
+        FfiOs.copy_to_raw(addr, data.view_of())
+        impl_ba_image_from_rgba8(scene, name, 4u32, 4u32, addr, space, alpha, out)?
+        let src_id = raw_read_u32(out)
+        assert src_id == 0u32
+
+        let quad = FfiOs.alloc(64u64)
+        defer FfiOs.free(quad)
+        shader_optics_media_tests_write_f64s(quad, [0.0f64, 0.0f64, 3.0f64, 0.0f64, 3.0f64, 3.0f64, 0.0f64, 3.0f64])
+        impl_ba_texture_extract(scene, src_id, quad, 3u32, 2u32, out)?
+        let ext_id = raw_read_u32(out)
+        assert ext_id == 1u32 && ext_id != src_id
+        let (si, sb, st) = scene_take(scene)?
+        assert st.images.len() == 2u64
+        assert st.images[1u64].id == ext_id && st.images[1u64].name == "Albedo.1"
+        assert st.images[1u64].width == 3u32 && st.images[1u64].height == 2u32
+        assert st.images[1u64].color_space == "sRGB" && st.images[1u64].alpha_mode == "straight"
+        let pix = st.images[1u64].pixels.clone()
+        match pix {
+            .Rgba8 { data: d } => {
+                assert d.len() == 24u64
+                let k = 0u64
+                while k < 6u64 {
+                    let b = k * 4u64
+                    assert d[b] == 0u8 && d[b + 1u64] >= 254u8 && d[b + 2u64] == 0u8 && d[b + 3u64] == 255u8
+                    k += 1u64
+                }
+            },
+            _ => assert false,
+        }
+        scene_put(si, sb, move st)
+
+        assert shader_optics_media_tests_extract_status(scene, src_id, quad, 1u32, 2u32, out) == .InvalidArgument
+        assert shader_optics_media_tests_extract_status(scene, src_id, quad, 3u32, 1u32, out) == .InvalidArgument
+        assert shader_optics_media_tests_extract_status(scene, src_id, quad, 3u32, 2u32, 0u64) == .InvalidArgument
+        assert shader_optics_media_tests_extract_status(scene, 99u32, quad, 3u32, 2u32, out) == .InvalidArgument
+        shader_optics_media_tests_write_f64s(quad, [4.0f64, 0.0f64, 3.0f64, 0.0f64, 3.0f64, 3.0f64, 0.0f64, 3.0f64])
+        assert shader_optics_media_tests_extract_status(scene, src_id, quad, 3u32, 2u32, out) == .InvalidArgument
+        shader_optics_media_tests_write_f64s(quad, [0.0f64, 0.0f64, 0.0f64, 3.0f64, 3.0f64, 3.0f64, 3.0f64, 0.0f64])
+        assert shader_optics_media_tests_extract_status(scene, src_id, quad, 3u32, 2u32, out) == .InvalidArgument
+        shader_optics_media_tests_write_f64s(quad, [std.f64.NAN, 0.0f64, 3.0f64, 0.0f64, 3.0f64, 3.0f64, 0.0f64, 3.0f64])
+        assert shader_optics_media_tests_extract_status(scene, src_id, quad, 3u32, 2u32, out) == .InvalidArgument
+
+        shader_optics_media_tests_write_f64s(quad, [0.0f64, 0.0f64, 1.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 1.0f64])
+        let namef = shader_optics_media_tests_cstr("FloatPhoto")
+        defer FfiOs.free(namef)
+        let spacef = shader_optics_media_tests_cstr("Linear")
+        defer FfiOs.free(spacef)
+        let float_data = FfiOs.alloc(64u64)
+        defer FfiOs.free(float_data)
+        let zeros: [f32; 16] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        shader_optics_media_tests_write_f32s(float_data, zeros)
+        impl_ba_image_from_rgba32f(scene, namef, 2u32, 2u32, float_data, spacef, alpha, out)?
+        let float_id = raw_read_u32(out)
+        assert float_id == 2u32 && float_id != src_id && float_id != ext_id
+        assert shader_optics_media_tests_extract_status(scene, float_id, quad, 2u32, 2u32, out) == .InvalidArgument
+
+        let engine = shader_optics_media_tests_scene(.EngineOwned)?
+        defer shader_optics_media_tests_drop_scene(engine)
+        assert shader_optics_media_tests_extract_status(engine, 0u32, quad, 2u32, 2u32, out) == .Engine
+    }
+}
+
+test "texture delight reduces highlight and validates settings" {
+    provide { std.Unsafe, FfiOs } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        let name = shader_optics_media_tests_cstr("Photo")
+        defer FfiOs.free(name)
+        let space = shader_optics_media_tests_cstr("sRGB")
+        defer FfiOs.free(space)
+        let alpha = shader_optics_media_tests_cstr("straight")
+        defer FfiOs.free(alpha)
+        let data = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0u8)
+        let p = 0u64
+        while p < 64u64 {
+            let b = p * 4u64
+            data[b] = 128u8
+            data[b + 1u64] = 128u8
+            data[b + 2u64] = 128u8
+            data[b + 3u64] = 255u8
+            p += 1u64
+        }
+        let highs: [u64; 4] = [3u64 * 8u64 + 3u64, 3u64 * 8u64 + 4u64, 4u64 * 8u64 + 3u64, 4u64 * 8u64 + 4u64]
+        for hp in highs {
+            let b = hp * 4u64
+            data[b] = 255u8
+            data[b + 1u64] = 255u8
+            data[b + 2u64] = 255u8
+        }
+        let addr = FfiOs.alloc(256u64)
+        defer FfiOs.free(addr)
+        FfiOs.copy_to_raw(addr, data.view_of())
+        impl_ba_image_from_rgba8(scene, name, 8u32, 8u32, addr, space, alpha, out)?
+        let src_id = raw_read_u32(out)
+        assert src_id == 0u32
+
+        assert shader_optics_media_tests_delight_status(scene, src_id, 1.5f32, 0.0f32, out) == .InvalidArgument
+        assert shader_optics_media_tests_delight_status(scene, src_id, -0.1f32, 0.0f32, out) == .InvalidArgument
+        assert shader_optics_media_tests_delight_status(scene, src_id, std.f32.NAN, 0.0f32, out) == .InvalidArgument
+        assert shader_optics_media_tests_delight_status(scene, src_id, 1.0f32, 1.1f32, out) == .InvalidArgument
+        assert shader_optics_media_tests_delight_status(scene, src_id, 1.0f32, -0.1f32, out) == .InvalidArgument
+        assert shader_optics_media_tests_delight_status(scene, src_id, 1.0f32, std.f32.NAN, out) == .InvalidArgument
+        assert shader_optics_media_tests_delight_status(scene, 99u32, 1.0f32, 0.0f32, out) == .InvalidArgument
+        assert shader_optics_media_tests_delight_status(scene, src_id, 1.0f32, 0.0f32, 0u64) == .InvalidArgument
+
+        impl_ba_texture_delight(scene, src_id, 1.0f32, 0.0f32, out)?
+        let dl0_id = raw_read_u32(out)
+        assert dl0_id == 1u32 && dl0_id != src_id
+        impl_ba_texture_delight(scene, src_id, 1.0f32, 1.0f32, out)?
+        let dl1_id = raw_read_u32(out)
+        assert dl1_id == 2u32 && dl1_id != src_id && dl1_id != dl0_id
+
+        let engine = shader_optics_media_tests_scene(.EngineOwned)?
+        defer shader_optics_media_tests_drop_scene(engine)
+        assert shader_optics_media_tests_delight_status(engine, 0u32, 1.0f32, 0.0f32, out) == .Engine
+
+        let (si, sb, st) = scene_take(scene)?
+        assert st.images.len() == 3u64
+        assert st.images[1u64].id == dl0_id && st.images[1u64].name == "Albedo.1"
+        assert st.images[2u64].id == dl1_id && st.images[2u64].name == "Albedo.2"
+        assert st.images[1u64].width == 8u32 && st.images[1u64].height == 8u32
+        assert st.images[2u64].color_space == "sRGB" && st.images[2u64].alpha_mode == "straight"
+        let p0 = st.images[1u64].pixels.clone()
+        let p1 = st.images[2u64].pixels.clone()
+        let d0 = match p0 {
+            .Rgba8 { data: x } => x,
+            _ => Vec.new<u8>(),
+        }
+        let d1 = match p1 {
+            .Rgba8 { data: x } => x,
+            _ => Vec.new<u8>(),
+        }
+        assert d0.len() == 256u64 && d1.len() == 256u64
+        let k = 0u64
+        while k < 64u64 {
+            assert d0[k * 4u64 + 3u64] == 255u8 && d1[k * 4u64 + 3u64] == 255u8
+            k += 1u64
+        }
+        let hi = (3u64 * 8u64 + 3u64) * 4u64
+        let lum0 = 0.2126f32 * d0[hi].to_f32() + 0.7152f32 * d0[hi + 1u64].to_f32() + 0.0722f32 * d0[hi + 2u64].to_f32()
+        let lum1 = 0.2126f32 * d1[hi].to_f32() + 0.7152f32 * d1[hi + 1u64].to_f32() + 0.0722f32 * d1[hi + 2u64].to_f32()
+        assert lum1 < lum0
+        let bg = 0u64
+        let bg0 = 0.2126f32 * d0[bg].to_f32() + 0.7152f32 * d0[bg + 1u64].to_f32() + 0.0722f32 * d0[bg + 2u64].to_f32()
+        let bg1 = 0.2126f32 * d1[bg].to_f32() + 0.7152f32 * d1[bg + 1u64].to_f32() + 0.0722f32 * d1[bg + 2u64].to_f32()
+        assert bg0 > 0.0f32 && bg1 > 0.0f32
+        scene_put(si, sb, move st)
+    }
+}
+// ---------------------------------------------------------------------------
+// spatial.blood tests
+// ---------------------------------------------------------------------------
+
+priv fn shader_optics_media_tests_fit_status(scene: u64, ids: u64, count: u64, w: u32, h: u32, az: f32, el: f32, fill: f32, lens: f32, out: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_camera_fit(scene, ids, count, w, h, az, el, fill, lens, out)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_fit_corners_inside(cam_addr: u64, in_addr: u64, out_addr: u64) -> bool needs { std.Unsafe } fails { FfiError } {
+    let centers: [[f32; 3]; 2] = [[1.0f32, -2.0f32, 0.5f32], [-1.0f32, 1.0f32, 2.0f32]]
+    let halves: [f32; 2] = [1.5f32, 0.5f32]
+    let ci = 0u64
+    while ci < 2u64 {
+        let h = halves[ci]
+        let offsets: [f32; 2] = [-h, h]
+        let xi = 0u64
+        while xi < 2u64 {
+            let yi = 0u64
+            while yi < 2u64 {
+                let zi = 0u64
+                while zi < 2u64 {
+                    let px = centers[ci][0u64] + offsets[xi]
+                    let py = centers[ci][1u64] + offsets[yi]
+                    let pz = centers[ci][2u64] + offsets[zi]
+                    raw_write_f32(in_addr, px)
+                    raw_write_f32(in_addr + 4u64, py)
+                    raw_write_f32(in_addr + 8u64, pz)
+                    impl_ba_camera_project(cam_addr, 640u32, 480u32, in_addr, 0u32, out_addr)?
+                    let sx = raw_read_f32(out_addr)
+                    let sy = raw_read_f32(out_addr + 4u64)
+                    let sz = raw_read_f32(out_addr + 8u64)
+                    if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) || !std.f32.is_finite(sz) {
+                        return false
+                    }
+                    if !(sz > 0.0f32) {
+                        return false
+                    }
+                    if sx < 0.0f32 || sx > 640.0f32 || sy < 0.0f32 || sy > 480.0f32 {
+                        return false
+                    }
+                    zi += 1u64
+                }
+                yi += 1u64
+            }
+            xi += 1u64
+        }
+        ci += 1u64
+    }
+    true
+}
+
+priv fn shader_optics_media_tests_clearance_status(scene: u64, a: u32, b: u32, out: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_spatial_clearance_exact(scene, a, b, out)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_overlaps_status(scene: u64, ids: u64, count: u64, out: u64, cap: u64, req: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_spatial_overlaps(scene, ids, count, out, cap, req)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_section_status(scene: u64, mesh: u32, origin: u64, normal: u64, out: u64, cap: u64, req: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_spatial_section(scene, mesh, origin, normal, out, cap, req)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+test "spatial find_mesh resolves visible mesh and rejects missing" {
+    provide { std.Unsafe, FfiOs } {
+        let st = SceneState.new(.Document)
+        let cube_id = shader_optics_media_tests_add_cube(mut st, "Cube", [0.0f32, 0.0f32, 0.0f32], 0.5f32)?
+        let hidden_id = shader_optics_media_tests_add_cube(mut st, "Hidden", [5.0f32, 0.0f32, 0.0f32], 0.5f32)?
+        let hi = 0u64
+        while hi < st.objects.len() {
+            if st.objects[hi].id == hidden_id {
+                st.objects[hi].hidden_viewport = true
+            }
+            hi += 1u64
+        }
+        let cam_id = st.alloc_id()?
+        st.objects.push(SceneObject.new(cam_id, "Cam", BA_OBJ_CAMERA, .None))
+        let scene = scene_insert(move st, SCENE_TAG_DOCUMENT)?
+        defer shader_optics_media_tests_drop_scene(scene)
+
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        let cube_c = shader_optics_media_tests_cstr("Cube")
+        defer FfiOs.free(cube_c)
+        let hidden_c = shader_optics_media_tests_cstr("Hidden")
+        defer FfiOs.free(hidden_c)
+        let cam_c = shader_optics_media_tests_cstr("Cam")
+        defer FfiOs.free(cam_c)
+        let nope_c = shader_optics_media_tests_cstr("Nope")
+        defer FfiOs.free(nope_c)
+
+        raw_write_u32(out, 99u32)
+        impl_ba_scene_find_mesh(scene, cube_c, out)?
+        assert raw_read_u32(out) == cube_id
+
+        raw_write_u32(out, 77u32)
+        let hidden_status = try {
+            impl_ba_scene_find_mesh(scene, hidden_c, out)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert hidden_status == .InvalidArgument
+        assert raw_read_u32(out) == 77u32
+        let cam_status = try {
+            impl_ba_scene_find_mesh(scene, cam_c, out)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert cam_status == .InvalidArgument
+        let nope_status = try {
+            impl_ba_scene_find_mesh(scene, nope_c, out)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert nope_status == .InvalidArgument
+        assert raw_read_u32(out) == 77u32
+        let null_name = try {
+            impl_ba_scene_find_mesh(scene, 0u64, out)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert null_name == .InvalidArgument
+        let null_out = try {
+            impl_ba_scene_find_mesh(scene, cube_c, 0u64)?
+            BaStatus.Ok
+        } catch { e => e.status }
+        assert null_out == .InvalidArgument
+    }
+}
+
+test "spatial camera project forward inverse roundtrip and exact target" {
+    provide { std.Unsafe, FfiOs } {
+        let cam_addr = FfiOs.alloc(64u64)
+        defer FfiOs.free(cam_addr)
+        let cam = BaCamera {
+            eye: [0.0f32, 0.0f32, 5.0f32],
+            target: [0.0f32, 0.0f32, 0.0f32],
+            lens_mm: 50.0f32,
+            focus_m: 0.0f32,
+            fstop: 0.0f32,
+            shutter: 0.0f32,
+            shutter_open: 0.0f32,
+            shutter_close: 0.0f32,
+            continuous: 0u32,
+        }
+        write_BaCamera(cam_addr, cam)?
+        let in_addr = FfiOs.alloc(16u64)
+        defer FfiOs.free(in_addr)
+        let out_addr = FfiOs.alloc(16u64)
+        defer FfiOs.free(out_addr)
+        let points: [[f32; 3]; 3] = [
+            [1.0f32, -2.0f32, 2.0f32],
+            [-0.75f32, 0.5f32, 3.5f32],
+            [0.0f32, 0.0f32, 0.0f32],
+        ]
+        let pi = 0u64
+        while pi < 3u64 {
+            let pt = points[pi]
+            shader_optics_media_tests_write_f32s(in_addr, pt)
+            impl_ba_camera_project(cam_addr, 800u32, 600u32, in_addr, 0u32, out_addr)?
+            let sx = raw_read_f32(out_addr)
+            let sy = raw_read_f32(out_addr + 4u64)
+            let sz = raw_read_f32(out_addr + 8u64)
+            assert std.f32.is_finite(sx) && std.f32.is_finite(sy) && std.f32.is_finite(sz)
+            assert sz > 0.0f32
+            if pi == 2u64 {
+                assert std.f32.abs(sx - 400.0f32) < 1e-3f32
+                assert std.f32.abs(sy - 300.0f32) < 1e-3f32
+                assert std.f32.abs(sz - 5.0f32) < 1e-3f32
+            }
+            raw_write_f32(in_addr, sx)
+            raw_write_f32(in_addr + 4u64, sy)
+            raw_write_f32(in_addr + 8u64, sz)
+            impl_ba_camera_project(cam_addr, 800u32, 600u32, in_addr, 1u32, out_addr)?
+            let rx = raw_read_f32(out_addr)
+            let ry = raw_read_f32(out_addr + 4u64)
+            let rz = raw_read_f32(out_addr + 8u64)
+            assert std.f32.abs(rx - pt[0u64]) < 1e-3f32
+            assert std.f32.abs(ry - pt[1u64]) < 1e-3f32
+            assert std.f32.abs(rz - pt[2u64]) < 1e-3f32
+            pi += 1u64
+        }
+
+        let bad_dir = cam
+        bad_dir.eye = [1.0f32, 1.0f32, 1.0f32]
+        bad_dir.target = [1.0f32, 1.0f32, 1.0f32]
+        write_BaCamera(cam_addr, bad_dir)?
+        shader_optics_media_tests_write_f32s(in_addr, [0.5f32, 0.5f32, 0.5f32])
+        assert shader_optics_media_tests_project_status(cam_addr, 800u32, 600u32, in_addr, 0u32, out_addr) == .InvalidArgument
+        write_BaCamera(cam_addr, cam)?
+        assert shader_optics_media_tests_project_status(cam_addr, 0u32, 600u32, in_addr, 0u32, out_addr) == .InvalidArgument
+        assert shader_optics_media_tests_project_status(cam_addr, 800u32, 0u32, in_addr, 0u32, out_addr) == .InvalidArgument
+        assert shader_optics_media_tests_project_status(cam_addr, 800u32, 600u32, in_addr, 2u32, out_addr) == .InvalidArgument
+        assert shader_optics_media_tests_project_status(cam_addr, 800u32, 600u32, in_addr, 0u32, 0u64) == .InvalidArgument
+        assert shader_optics_media_tests_project_status(cam_addr, 800u32, 600u32, 0u64, 0u32, out_addr) == .InvalidArgument
+        let bad_lens = cam
+        bad_lens.lens_mm = 0.0f32
+        write_BaCamera(cam_addr, bad_lens)?
+        assert shader_optics_media_tests_project_status(cam_addr, 800u32, 600u32, in_addr, 0u32, out_addr) == .InvalidArgument
+    }
+}
+
+test "spatial camera fit frames all mesh corners inside viewport" {
+    provide { std.Unsafe, FfiOs } {
+        let st = SceneState.new(.Document)
+        let id1 = shader_optics_media_tests_add_cube(mut st, "A", [1.0f32, -2.0f32, 0.5f32], 1.5f32)?
+        let id2 = shader_optics_media_tests_add_cube(mut st, "B", [-1.0f32, 1.0f32, 2.0f32], 0.5f32)?
+        let scene = scene_insert(move st, SCENE_TAG_DOCUMENT)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let cam_addr = FfiOs.alloc(64u64)
+        defer FfiOs.free(cam_addr)
+        let ids_addr = FfiOs.alloc(16u64)
+        defer FfiOs.free(ids_addr)
+        let in_addr = FfiOs.alloc(16u64)
+        defer FfiOs.free(in_addr)
+        let out_addr = FfiOs.alloc(16u64)
+        defer FfiOs.free(out_addr)
+        raw_write_u32(ids_addr, id1)
+        raw_write_u32(ids_addr + 4u64, id2)
+        impl_ba_camera_fit(scene, ids_addr, 2u64, 640u32, 480u32, 0.6f32, 0.4f32, 0.8f32, 50.0f32, cam_addr)?
+        let cam = read_BaCamera(cam_addr)?
+        assert cam.lens_mm == 50.0f32
+        assert std.f32.is_finite(cam.eye[0u64]) && std.f32.is_finite(cam.eye[1u64]) && std.f32.is_finite(cam.eye[2u64])
+        assert std.f32.is_finite(cam.target[0u64]) && std.f32.is_finite(cam.target[1u64]) && std.f32.is_finite(cam.target[2u64])
+        assert shader_optics_media_tests_fit_corners_inside(cam_addr, in_addr, out_addr)?
+
+        impl_ba_camera_fit(scene, 0u64, 0u64, 640u32, 480u32, 0.6f32, 0.4f32, 0.8f32, 50.0f32, cam_addr)?
+        assert shader_optics_media_tests_fit_corners_inside(cam_addr, in_addr, out_addr)?
+
+        assert shader_optics_media_tests_fit_status(scene, ids_addr, 2u64, 640u32, 480u32, 0.6f32, 0.4f32, 0.0f32, 50.0f32, cam_addr) == .InvalidArgument
+        assert shader_optics_media_tests_fit_status(scene, ids_addr, 2u64, 640u32, 480u32, 0.6f32, 0.4f32, 1.5f32, 50.0f32, cam_addr) == .InvalidArgument
+        assert shader_optics_media_tests_fit_status(scene, ids_addr, 2u64, 640u32, 480u32, 0.6f32, 0.4f32, 0.8f32, 0.0f32, cam_addr) == .InvalidArgument
+        assert shader_optics_media_tests_fit_status(scene, ids_addr, 2u64, 0u32, 480u32, 0.6f32, 0.4f32, 0.8f32, 50.0f32, cam_addr) == .InvalidArgument
+        raw_write_u32(ids_addr, 99u32)
+        assert shader_optics_media_tests_fit_status(scene, ids_addr, 1u64, 640u32, 480u32, 0.6f32, 0.4f32, 0.8f32, 50.0f32, cam_addr) == .InvalidArgument
+        raw_write_u32(ids_addr, id1)
+        assert shader_optics_media_tests_fit_status(scene, ids_addr, 2u64, 640u32, 480u32, 0.6f32, 0.4f32, 0.8f32, 50.0f32, 0u64) == .InvalidArgument
+        let empty_scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(empty_scene)
+        assert shader_optics_media_tests_fit_status(empty_scene, 0u64, 0u64, 640u32, 480u32, 0.6f32, 0.4f32, 0.8f32, 50.0f32, cam_addr) == .InvalidArgument
+    }
+}
+
+test "spatial clearance exact measures gaps and overlaps" {
+    provide { std.Unsafe, FfiOs } {
+        let st = SceneState.new(.Document)
+        let a = shader_optics_media_tests_add_cube(mut st, "A", [0.0f32, 0.0f32, 0.0f32], 0.5f32)?
+        let b = shader_optics_media_tests_add_cube(mut st, "B", [3.0f32, 0.0f32, 0.0f32], 0.5f32)?
+        let c = shader_optics_media_tests_add_cube(mut st, "C", [0.5f32, 0.0f32, 0.0f32], 0.5f32)?
+        let scene = scene_insert(move st, SCENE_TAG_DOCUMENT)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let out = FfiOs.alloc(80u64)
+        defer FfiOs.free(out)
+
+        impl_ba_spatial_clearance_exact(scene, a, b, out)?
+        let cab = read_BaClearance(out)?
+        assert std.f64.abs(cab.signed_distance - 2.0f64) < 1e-4f64
+        assert std.f64.abs(cab.surface_distance - 2.0f64) < 1e-4f64
+        assert cab.intersects == 0u32
+        let dx = cab.p_b[0u64] - cab.p_a[0u64]
+        let dy = cab.p_b[1u64] - cab.p_a[1u64]
+        let dz = cab.p_b[2u64] - cab.p_a[2u64]
+        let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        assert std.f64.abs(dist - 2.0f64) < 1e-4f64
+        assert dx > 0.0f64
+
+        impl_ba_spatial_clearance_exact(scene, a, c, out)?
+        let cac = read_BaClearance(out)?
+        assert std.f64.abs(cac.signed_distance + 0.5f64) < 1e-4f64
+        assert cac.signed_distance < 0.0f64
+        assert cac.intersects == 1u32
+        assert std.f64.is_finite(cac.surface_distance) && cac.surface_distance >= 0.0f64
+
+        impl_ba_spatial_clearance_exact(scene, b, c, out)?
+        let cbc = read_BaClearance(out)?
+        assert std.f64.abs(cbc.signed_distance - 1.5f64) < 1e-4f64
+        assert cbc.intersects == 0u32
+
+        assert shader_optics_media_tests_clearance_status(scene, 99u32, a, out) == .InvalidArgument
+        assert shader_optics_media_tests_clearance_status(scene, a, 99u32, out) == .InvalidArgument
+        assert shader_optics_media_tests_clearance_status(scene, a, b, 0u64) == .InvalidArgument
+    }
+}
+
+test "spatial overlaps reports pair and BufferTooSmall required" {
+    provide { std.Unsafe, FfiOs } {
+        let st = SceneState.new(.Document)
+        let a = shader_optics_media_tests_add_cube(mut st, "A", [0.0f32, 0.0f32, 0.0f32], 0.5f32)?
+        let b = shader_optics_media_tests_add_cube(mut st, "B", [0.5f32, 0.0f32, 0.0f32], 0.5f32)?
+        let c = shader_optics_media_tests_add_cube(mut st, "C", [10.0f32, 0.0f32, 0.0f32], 0.5f32)?
+        let scene = scene_insert(move st, SCENE_TAG_DOCUMENT)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let ids = FfiOs.alloc(16u64)
+        defer FfiOs.free(ids)
+        let req = FfiOs.alloc(8u64)
+        defer FfiOs.free(req)
+        let out = FfiOs.alloc(160u64)
+        defer FfiOs.free(out)
+        raw_write_u32(ids, a)
+        raw_write_u32(ids + 4u64, b)
+        raw_write_u32(ids + 8u64, c)
+        raw_write_u64(req, 77u64)
+        impl_ba_spatial_overlaps(scene, ids, 3u64, 0u64, 0u64, req)?
+        assert raw_read_u64(req) == 1u64
+
+        raw_write_u64(req, 55u64)
+        assert shader_optics_media_tests_overlaps_status(scene, ids, 3u64, out, 0u64, req) == .BufferTooSmall
+        assert raw_read_u64(req) == 1u64
+
+        raw_write_u64(req, 0u64)
+        impl_ba_spatial_overlaps(scene, ids, 3u64, out, 1u64, req)?
+        assert raw_read_u64(req) == 1u64
+        let ov = read_BaOverlap(out)?
+        assert ov.a == a && ov.b == b
+        assert ov.contact.intersects == 1u32
+        assert std.f64.abs(ov.contact.signed_distance + 0.5f64) < 1e-4f64
+
+        raw_write_u32(ids + 4u64, c)
+        raw_write_u64(req, 66u64)
+        impl_ba_spatial_overlaps(scene, ids, 2u64, 0u64, 0u64, req)?
+        assert raw_read_u64(req) == 0u64
+        impl_ba_spatial_overlaps(scene, ids, 2u64, out, 0u64, req)?
+        assert raw_read_u64(req) == 0u64
+
+        raw_write_u32(ids + 4u64, a)
+        assert shader_optics_media_tests_overlaps_status(scene, ids, 2u64, 0u64, 0u64, req) == .InvalidArgument
+        raw_write_u32(ids + 4u64, 99u32)
+        assert shader_optics_media_tests_overlaps_status(scene, ids, 2u64, 0u64, 0u64, req) == .InvalidArgument
+        raw_write_u32(ids + 4u64, b)
+        assert shader_optics_media_tests_overlaps_status(scene, ids, 3u64, 0u64, 0u64, 0u64) == .InvalidArgument
+        assert shader_optics_media_tests_overlaps_status(scene, 0u64, 3u64, 0u64, 0u64, req) == .InvalidArgument
+    }
+}
+
+test "spatial section slices cube plane and enforces BufferTooSmall" {
+    provide { std.Unsafe, FfiOs } {
+        let st = SceneState.new(.Document)
+        let cube = shader_optics_media_tests_add_cube(mut st, "Cube", [0.0f32, 0.0f32, 0.0f32], 0.5f32)?
+        let scene = scene_insert(move st, SCENE_TAG_DOCUMENT)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let origin = FfiOs.alloc(32u64)
+        defer FfiOs.free(origin)
+        let normal = FfiOs.alloc(32u64)
+        defer FfiOs.free(normal)
+        let req = FfiOs.alloc(8u64)
+        defer FfiOs.free(req)
+        shader_optics_media_tests_write_f64s(origin, [0.0f64, 0.0f64, 0.0f64])
+        shader_optics_media_tests_write_f64s(normal, [0.0f64, 0.0f64, 1.0f64])
+        impl_ba_spatial_section(scene, cube, origin, normal, 0u64, 0u64, req)?
+        let required = raw_read_u64(req)
+        assert required >= 4u64
+        let segs_addr = FfiOs.alloc(required * 48u64)
+        defer FfiOs.free(segs_addr)
+        raw_write_u64(req, 88u64)
+        assert shader_optics_media_tests_section_status(scene, cube, origin, normal, segs_addr, required - 1u64, req) == .BufferTooSmall
+        assert raw_read_u64(req) == required
+        impl_ba_spatial_section(scene, cube, origin, normal, segs_addr, required, req)?
+        assert raw_read_u64(req) == required
+        let segs = read_BaSegment_slice(segs_addr, required)?
+        assert segs.len() == required
+        let i = 0u64
+        let max_coord = 0.0f64
+        while i < segs.len() {
+            let s = segs[i]
+            assert std.f64.is_finite(s.a[0u64]) && std.f64.is_finite(s.a[1u64]) && std.f64.is_finite(s.a[2u64])
+            assert std.f64.is_finite(s.b[0u64]) && std.f64.is_finite(s.b[1u64]) && std.f64.is_finite(s.b[2u64])
+            assert std.f64.abs(s.a[2u64]) < 1e-6f64 && std.f64.abs(s.b[2u64]) < 1e-6f64
+            assert std.f64.abs(s.a[0u64]) <= 0.5f64 + 1e-5f64 && std.f64.abs(s.a[1u64]) <= 0.5f64 + 1e-5f64
+            assert std.f64.abs(s.b[0u64]) <= 0.5f64 + 1e-5f64 && std.f64.abs(s.b[1u64]) <= 0.5f64 + 1e-5f64
+            let dx = s.b[0u64] - s.a[0u64]
+            let dy = s.b[1u64] - s.a[1u64]
+            let dz = s.b[2u64] - s.a[2u64]
+            let len = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            assert len > 1e-9f64
+            let ma = std.f64.max(std.f64.abs(s.a[0u64]), std.f64.abs(s.a[1u64]))
+            let mb = std.f64.max(std.f64.abs(s.b[0u64]), std.f64.abs(s.b[1u64]))
+            if ma > max_coord { max_coord = ma }
+            if mb > max_coord { max_coord = mb }
+            i += 1u64
+        }
+        assert std.f64.abs(max_coord - 0.5f64) < 1e-5f64
+
+        shader_optics_media_tests_write_f64s(origin, [0.0f64, 0.0f64, 2.0f64])
+        raw_write_u64(req, 99u64)
+        impl_ba_spatial_section(scene, cube, origin, normal, 0u64, 0u64, req)?
+        assert raw_read_u64(req) == 0u64
+
+        shader_optics_media_tests_write_f64s(origin, [0.0f64, 0.0f64, 0.0f64])
+        shader_optics_media_tests_write_f64s(normal, [0.0f64, 0.0f64, 0.0f64])
+        assert shader_optics_media_tests_section_status(scene, cube, origin, normal, 0u64, 0u64, req) == .InvalidArgument
+        shader_optics_media_tests_write_f64s(normal, [0.0f64, 0.0f64, 1.0f64])
+        shader_optics_media_tests_write_f64s(origin, [std.f64.NAN, 0.0f64, 0.0f64])
+        assert shader_optics_media_tests_section_status(scene, cube, origin, normal, 0u64, 0u64, req) == .InvalidArgument
+        shader_optics_media_tests_write_f64s(origin, [0.0f64, 0.0f64, 0.0f64])
+        assert shader_optics_media_tests_section_status(scene, 99u32, origin, normal, 0u64, 0u64, req) == .InvalidArgument
+        assert shader_optics_media_tests_section_status(scene, cube, 0u64, normal, 0u64, 0u64, req) == .InvalidArgument
+        assert shader_optics_media_tests_section_status(scene, cube, origin, 0u64, 0u64, 0u64, req) == .InvalidArgument
+    }
+}
+// ---------------------------------------------------------------------------
+// asset.blood tests
+// ---------------------------------------------------------------------------
+
+priv fn shader_optics_media_tests_import_status(scene: u64, path: u64, kind: u32, out: u64) -> BaStatus needs { std.Unsafe, std.sys.Fs, FfiOs, CoreBackend } {
+    try {
+        impl_ba_scene_import(scene, path, kind, out)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_import_asset_status(scene: u64, path: u64, out: u64) -> BaStatus needs { std.Unsafe, std.sys.Fs, FfiOs, CoreBackend } {
+    try {
+        impl_ba_scene_import_asset(scene, path, out)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_part_status(scene: u64, asset: u32, name: u64, out: u64) -> BaStatus needs { std.Unsafe, FfiOs } {
+    try {
+        impl_ba_scene_part(scene, asset, name, out)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_motion_status(scene: u64, asset: u32, bmot: u64, start: u32) -> BaStatus needs { std.sys.Fs, FfiOs, CoreBackend } {
+    try {
+        impl_ba_scene_motion(scene, asset, bmot, start)?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_bmot_single(joint: str) -> Vec<u8> {
+    let payload = Vec.new<u8>()
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    let fi = 0u64
+    while fi < 12u64 {
+        payload.push_byte(0u8)
+        fi += 1u64
+    }
+    let len = joint.len()
+    payload.push_byte((len & 255u64).to_u8())
+    payload.push_byte(((len >> 8u64) & 255u64).to_u8())
+    payload.push_str(joint)
+    let out = Vec.filled<u8>(128u64, 0u8)
+    out[0u64] = 66u8
+    out[1u64] = 77u8
+    out[2u64] = 79u8
+    out[3u64] = 84u8
+    out[4u64] = 1u8
+    out[12u64] = 0u8
+    out[13u64] = 0u8
+    out[14u64] = 192u8
+    out[15u64] = 65u8
+    out[16u64] = 1u8
+    out[20u64] = 1u8
+    let digest = std.hash.blake3(payload.view_of())
+    let d = 0u64
+    while d < 32u64 {
+        out[96u64 + d] = digest[d]
+        d += 1u64
+    }
+    out.push_bytes(payload.view_of())
+    out
+}
+
+test "asset scene_import rejects missing file with BA_IO and bad kind" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, DefaultBackends } {
+        let td = std.test.TempDir.with_prefix("shader-optics-import")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let missing_path = "${root}/missing.obj"
+        let missing_c = shader_optics_media_tests_cstr(missing_path)
+        defer FfiOs.free(missing_c)
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        raw_write_u32(out, 33u32)
+        assert shader_optics_media_tests_import_status(scene, missing_c, 0u32, out) == .Io
+        assert raw_read_u32(out) == 33u32
+        assert shader_optics_media_tests_import_status(scene, missing_c, 4u32, out) == .InvalidArgument
+        assert shader_optics_media_tests_import_status(scene, missing_c, 0u32, 0u64) == .InvalidArgument
+        assert shader_optics_media_tests_import_status(scene, 0u64, 0u32, out) == .InvalidArgument
+        assert raw_read_u32(out) == 33u32
+
+        let existing_path = "${root}/empty.obj"
+        std.sys.Fs.write(existing_path, std.bytes.of_str(""))?
+        let existing_c = shader_optics_media_tests_cstr(existing_path)
+        defer FfiOs.free(existing_c)
+        assert shader_optics_media_tests_import_status(scene, existing_c, 0u32, out) == .Engine
+        assert shader_optics_media_tests_import_status(scene, missing_c, 0u32, out) == .Io
+        assert shader_optics_media_tests_import_asset_status(scene, missing_c, out) == .Io
+        assert raw_read_u32(out) == 33u32
+    }
+}
+
+test "asset scene_part resolves named obj parts and rejects unknown" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, DefaultBackends } {
+        let td = std.test.TempDir.with_prefix("shader-optics-part")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let obj_path = "${root}/mesh.obj"
+        let obj_text = "o First\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no Second\nv 0 0 1\nv 1 0 1\nv 0 1 1\nf 4 5 6\n"
+        std.sys.Fs.write(obj_path, std.bytes.of_str(obj_text))?
+        let obj_c = shader_optics_media_tests_cstr(obj_path)
+        defer FfiOs.free(obj_c)
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        impl_ba_scene_import_asset(scene, obj_c, out)?
+        assert raw_read_u32(out) == 0u32
+        let (si, sb, st) = scene_take(scene)?
+        assert st.assets.len() == 1u64 && st.assets[0u64].id == 0u32
+        assert st.assets[0u64].object_ids.len() == 2u64
+        assert st.meshes.len() == 2u64 && st.objects.len() == 2u64
+        let o0 = st.assets[0u64].object_ids[0u64]
+        let o1 = st.assets[0u64].object_ids[1u64]
+        assert o0 != o1
+        scene_put(si, sb, move st)
+
+        let first_c = shader_optics_media_tests_cstr("First")
+        defer FfiOs.free(first_c)
+        let second_c = shader_optics_media_tests_cstr("Second")
+        defer FfiOs.free(second_c)
+        let missing_c = shader_optics_media_tests_cstr("Third")
+        defer FfiOs.free(missing_c)
+        let mesh_out = FfiOs.alloc(8u64)
+        defer FfiOs.free(mesh_out)
+        raw_write_u32(mesh_out, 55u32)
+        impl_ba_scene_part(scene, 0u32, first_c, mesh_out)?
+        assert raw_read_u32(mesh_out) == o0
+        impl_ba_scene_part(scene, 0u32, second_c, mesh_out)?
+        assert raw_read_u32(mesh_out) == o1
+        raw_write_u32(mesh_out, 44u32)
+        assert shader_optics_media_tests_part_status(scene, 0u32, missing_c, mesh_out) == .InvalidArgument
+        assert raw_read_u32(mesh_out) == 44u32
+        assert shader_optics_media_tests_part_status(scene, 7u32, first_c, mesh_out) == .InvalidArgument
+        assert shader_optics_media_tests_part_status(scene, 0u32, 0u64, mesh_out) == .InvalidArgument
+        assert shader_optics_media_tests_part_status(scene, 0u32, first_c, 0u64) == .InvalidArgument
+
+        let (si2, sb2, st2) = scene_take(scene)?
+        let (oi0, mi0) = st2.resolve_mesh_obj(o0)?
+        let (oi1, mi1) = st2.resolve_mesh_obj(o1)?
+        assert st2.objects[oi0].id == o0 && st2.objects[oi1].id == o1
+        assert st2.meshes[mi0].positions.len() == 3u64 && st2.meshes[mi0].indices.len() == 3u64
+        assert st2.meshes[mi1].positions.len() == 3u64 && st2.meshes[mi1].indices.len() == 3u64
+        scene_put(si2, sb2, move st2)
+    }
+}
+
+test "asset scene_motion validates bmot header joints and backend" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, DefaultBackends } {
+        let td = std.test.TempDir.with_prefix("shader-optics-motion")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let missing_path = "${root}/missing.bmot"
+        let short_path = "${root}/short.bmot"
+        let bad_path = "${root}/bad.bmot"
+        let root_path = "${root}/root.bmot"
+        let other_path = "${root}/other.bmot"
+        std.sys.Fs.write(short_path, std.bytes.of_str("BMOT"))?
+        let good = shader_optics_media_tests_bmot_single("Root")
+        std.sys.Fs.write(root_path, good)?
+        let other = shader_optics_media_tests_bmot_single("Other")
+        std.sys.Fs.write(other_path, other)?
+
+        let missing_c = shader_optics_media_tests_cstr(missing_path)
+        defer FfiOs.free(missing_c)
+        let short_c = shader_optics_media_tests_cstr(short_path)
+        defer FfiOs.free(short_c)
+        let bad_c = shader_optics_media_tests_cstr(bad_path)
+        defer FfiOs.free(bad_c)
+        let root_c = shader_optics_media_tests_cstr(root_path)
+        defer FfiOs.free(root_c)
+        let other_c = shader_optics_media_tests_cstr(other_path)
+        defer FfiOs.free(other_c)
+
+        let st1 = SceneState.new(.Document)
+        st1.assets.push(ImportedAsset {
+            id: 0u32,
+            name: "Rig",
+            path: "rig.obj",
+            kind: 2u32,
+            object_ids: Vec.new<u32>(),
+            motion_path: .None,
+            motion_start: 0u32,
+        })
+        let scene1 = scene_insert(move st1, SCENE_TAG_DOCUMENT)?
+        defer shader_optics_media_tests_drop_scene(scene1)
+
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, missing_c, 0u32) == .Io
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, short_c, 0u32) == .Engine
+
+        let bmagic = good.clone()
+        bmagic[0u64] = 88u8
+        std.sys.Fs.write(bad_path, bmagic)?
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, bad_c, 0u32) == .Engine
+
+        let bdigest = good.clone()
+        bdigest[96u64] = if bdigest[96u64] == 0u8 { 1u8 } else { 0u8 }
+        std.sys.Fs.write(bad_path, bdigest)?
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, bad_c, 0u32) == .Engine
+
+        let bver = good.clone()
+        bver[4u64] = 2u8
+        std.sys.Fs.write(bad_path, bver)?
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, bad_c, 0u32) == .Engine
+
+        let bflags = good.clone()
+        bflags[8u64] = 8u8
+        std.sys.Fs.write(bad_path, bflags)?
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, bad_c, 0u32) == .Engine
+
+        let bfps = good.clone()
+        bfps[14u64] = 0u8
+        bfps[15u64] = 0u8
+        std.sys.Fs.write(bad_path, bfps)?
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, bad_c, 0u32) == .Engine
+
+        let bframes = good.clone()
+        bframes[16u64] = 0u8
+        std.sys.Fs.write(bad_path, bframes)?
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, bad_c, 0u32) == .Engine
+
+        let bjoints = good.clone()
+        bjoints[20u64] = 0u8
+        std.sys.Fs.write(bad_path, bjoints)?
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, bad_c, 0u32) == .Engine
+
+        let brig = good.clone()
+        brig[28u64] = 5u8
+        std.sys.Fs.write(bad_path, brig)?
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, bad_c, 0u32) == .Engine
+
+        let breserved = good.clone()
+        breserved[40u64] = 1u8
+        std.sys.Fs.write(bad_path, breserved)?
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, bad_c, 0u32) == .Engine
+
+        assert shader_optics_media_tests_motion_status(scene1, 0u32, root_c, 0u32) == .InvalidArgument
+        let (s1i, s1b, s1st) = scene_take(scene1)?
+        assert s1st.assets[0u64].motion_path is .None
+        assert s1st.assets[0u64].motion_start == 0u32
+        assert s1st.custom_props.lookup(asset_key_bmot(0u32)) is .None
+        scene_put(s1i, s1b, move s1st)
+
+        let st2 = SceneState.new(.Document)
+        st2.assets.push(ImportedAsset {
+            id: 0u32,
+            name: "Rig",
+            path: "rig.obj",
+            kind: 2u32,
+            object_ids: Vec.new<u32>(),
+            motion_path: .None,
+            motion_start: 0u32,
+        })
+        let joints = Vec.new<str>()
+        joints.push("Root")
+        st2.custom_props.insert(asset_key_joints(0u32), asset_encode_strings(joints))
+        let scene2 = scene_insert(move st2, SCENE_TAG_DOCUMENT)?
+        defer shader_optics_media_tests_drop_scene(scene2)
+
+        assert shader_optics_media_tests_motion_status(scene2, 0u32, root_c, 5u32) == .Engine
+        assert shader_optics_media_tests_motion_status(scene2, 0u32, other_c, 0u32) == .InvalidArgument
+        assert shader_optics_media_tests_motion_status(scene2, 7u32, root_c, 0u32) == .InvalidArgument
+        assert shader_optics_media_tests_motion_status(scene2, 0u32, missing_c, 0u32) == .Io
+        let (s2i, s2b, s2st) = scene_take(scene2)?
+        assert s2st.assets[0u64].motion_path is .None
+        assert s2st.assets[0u64].motion_start == 0u32
+        assert s2st.custom_props.lookup(asset_key_bmot(0u32)) is .None
+        scene_put(s2i, s2b, move s2st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests: bake forwarding, texture projection, PNG tRNS/chunks,
+// binary PLY validation/precision, animated OBJ export at explicit frame.
+// ---------------------------------------------------------------------------
+
+priv fn shader_optics_media_tests_capture_store(move b: std.bytes.Bytes) needs { FfiOs } {
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let len = raw.len()
+    let addr = FfiOs.alloc(len)
+    FfiOs.copy_to_raw(addr, raw.view_of())
+    let _ = FfiOs.tls_slot_swap(6u32, addr)
+    let _ = FfiOs.tls_slot_swap(7u32, len)
+}
+
+priv fn shader_optics_media_tests_cap_u32(base: u64, off: u64) -> (u32, u64) needs { std.Unsafe } {
+    (raw_read_u32(base + off), off + 4u64)
+}
+
+priv fn shader_optics_media_tests_cap_u64(base: u64, off: u64) -> (u64, u64) needs { std.Unsafe } {
+    (raw_read_u64(base + off), off + 8u64)
+}
+
+priv fn shader_optics_media_tests_cap_str(base: u64, off: u64) -> (str, u64) needs { std.Unsafe } fails { FfiError } {
+    let head = shader_optics_media_tests_cap_u32(base, off)
+    let n = head.0.to_u64()
+    let at = head.1
+    let b = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n {
+        b.push(raw_read_u8(base + at + i))
+        i += 1u64
+    }
+    let s = match (try std.text.from_utf8(b)) {
+        .Ok(v) => v,
+        .Err(_) => fail err_invalid("corrupt capture utf8"),
+    }
+    (s, at + n)
+}
+
+priv layer shader_optics_media_tests_mock_render: RenderBackend needs { FfiOs } {
+    fn warm_spawn(binary: str, device: str) -> u64 fails { FfiError } {
+        let _ = binary
+        let _ = device
+        fail err_backend_unwired("shader_optics_media_tests", "warm_spawn")
+    }
+    fn warm_submit(
+        worker_id: u64,
+        desc: [u8],
+        arena: [u8],
+        width: u32,
+        height: u32,
+        samples: u32,
+        denoise: bool,
+    ) -> u64 fails { FfiError } {
+        let _ = worker_id
+        let _ = desc
+        let _ = arena
+        let _ = width
+        let _ = height
+        let _ = samples
+        let _ = denoise
+        fail err_backend_unwired("shader_optics_media_tests", "warm_submit")
+    }
+    fn warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame fails { FfiError } {
+        let _ = worker_id
+        let _ = request_id
+        fail err_backend_unwired("shader_optics_media_tests", "warm_recv_request")
+    }
+    fn warm_close(worker_id: u64) -> () {
+        let _ = worker_id
+    }
+    fn render_preview(
+        scene: SceneState,
+        preset: PreviewPreset,
+        width: u32,
+        height: u32,
+        device: PreviewDevice,
+        flags: PreviewFlags,
+    ) -> RenderedFrame fails { FfiError } {
+        let _ = scene
+        let _ = preset
+        let _ = width
+        let _ = height
+        let _ = device
+        let _ = flags
+        fail err_backend_unwired("shader_optics_media_tests", "render_preview")
+    }
+    fn bake_map(
+        scene: SceneState,
+        target_id: u32,
+        sources: [u32],
+        config: BaBakeConfig,
+        out_path: str,
+    ) -> () fails { FfiError } {
+        let _ = scene
+        let _ = target_id
+        let _ = sources
+        let _ = config
+        let _ = out_path
+        fail err_backend_unwired("shader_optics_media_tests", "bake_map")
+    }
+    fn bake_cycles(scene: SceneState, req: CyclesBakeRequest) -> Option<ImageData> fails { FfiError } {
+        let b = std.bytes.Bytes.with_capacity(256u64)
+        let pt = req.pass_type.clone()
+        let dev = req.device.clone()
+        b.push_u32_le(pt.len().to_u32())
+        b.push_str(pt)
+        b.push_u32_le(dev.len().to_u32())
+        b.push_str(dev)
+        b.push_u32_le(req.width)
+        b.push_u32_le(req.height)
+        b.push_u32_le(req.samples)
+        b.push_u32_le(req.margin)
+        let fr = req.frame
+        match fr {
+            .Some(f) => {
+                b.push_u32_le(1u32)
+                b.push_u32_le(f)
+            },
+            .None => {
+                b.push_u32_le(0u32)
+                b.push_u32_le(0u32)
+            },
+        }
+        b.push_u32_le(scene.frame_current.to_u32())
+        shader_optics_media_tests_capture_store(move b)
+        let prev = FfiOs.tls_slot_get(5u32)
+        let _ = FfiOs.tls_slot_swap(5u32, prev + 1u64)
+        .None
+    }
+    fn bake_selected(scene: SceneState, req: SelectedBakeRequest) -> () fails { FfiError } {
+        let b = std.bytes.Bytes.with_capacity(192u64)
+        b.push_u32_le(req.frame)
+        b.push_u32_le(scene.frame_current.to_u32())
+        b.push_u32_le(req.target_id)
+        b.push_u32_le(req.config.resolution)
+        b.push_u32_le(req.sources.len().to_u32())
+        let op = req.out_path.clone()
+        b.push_u32_le(op.len().to_u32())
+        b.push_str(op)
+        shader_optics_media_tests_capture_store(move b)
+        let prev = FfiOs.tls_slot_get(5u32)
+        let _ = FfiOs.tls_slot_swap(5u32, prev + 1u64)
+    }
+}
+
+priv layer shader_optics_media_tests_mock_media: MediaBackend needs { FfiOs } {
+    fn load_image(path: str, space: str, alpha: str) -> ImageData fails { FfiError } {
+        let _ = path
+        let _ = space
+        let _ = alpha
+        fail err_backend_unwired("shader_optics_media_tests", "load_image")
+    }
+    fn save_png(img: ImageData, path: str) -> () fails { FfiError } {
+        let _ = img
+        let _ = path
+        fail err_backend_unwired("shader_optics_media_tests", "save_png")
+    }
+    fn save_exr(width: u32, height: u32, linear_rgba: [[f32; 4]], path: str) -> () fails { FfiError } {
+        let _ = width
+        let _ = height
+        let _ = linear_rgba
+        let _ = path
+        fail err_backend_unwired("shader_optics_media_tests", "save_exr")
+    }
+    fn save_image_ex(img: ImageData, path: str, format: str, quality: u32) -> () fails { FfiError } {
+        let _ = img
+        let _ = path
+        let _ = format
+        let _ = quality
+        fail err_backend_unwired("shader_optics_media_tests", "save_image_ex")
+    }
+    fn encode_video(frame_paths: [str], audio: [BaAudioTrack], opts: BaVideoOptions, out_path: str) -> () fails { FfiError } {
+        let _ = frame_paths
+        let _ = audio
+        let _ = opts
+        let _ = out_path
+        fail err_backend_unwired("shader_optics_media_tests", "encode_video")
+    }
+    fn encode_sequence(pattern: str, start: u32, end_frame: u32, opts: BaVideoOptions, out_path: str) -> () fails { FfiError } {
+        let _ = pattern
+        let _ = start
+        let _ = end_frame
+        let _ = opts
+        let _ = out_path
+        fail err_backend_unwired("shader_optics_media_tests", "encode_sequence")
+    }
+    fn texture_project(mesh: MeshData, uv_name: str, photos: [BaPhoto], width: u32, height: u32) -> ImageData fails { FfiError } {
+        let _ = mesh
+        let _ = uv_name
+        let _ = photos
+        let _ = width
+        let _ = height
+        fail err_backend_unwired("shader_optics_media_tests", "texture_project")
+    }
+    fn texture_project_ex(req: TextureProjectRequest) -> ImageData fails { FfiError } {
+        let b = std.bytes.Bytes.with_capacity(512u64)
+        b.push_u32_le(req.photos.len().to_u32())
+        b.push_u32_le(req.photo_images.len().to_u32())
+        let ii = 0u64
+        while ii < req.photo_images.len() {
+            let im = req.photo_images[ii].clone()
+            let nm = im.name.clone()
+            let cs = im.color_space.clone()
+            let am = im.alpha_mode.clone()
+            b.push_u32_le(im.id)
+            b.push_u32_le(im.width)
+            b.push_u32_le(im.height)
+            b.push_u32_le(nm.len().to_u32())
+            b.push_str(nm)
+            b.push_u32_le(cs.len().to_u32())
+            b.push_str(cs)
+            b.push_u32_le(am.len().to_u32())
+            b.push_str(am)
+            let pix = im.pixels
+            match pix {
+                .Rgba8 { data } => {
+                    b.push_u64_le(data.len())
+                    b.push_bytes(data.view_of())
+                },
+                _ => fail err_engine("texture_project_ex mock expected RGBA8"),
+            }
+            ii += 1u64
+        }
+        let uv = req.uv_name.clone()
+        b.push_u32_le(uv.len().to_u32())
+        b.push_str(uv)
+        b.push_u32_le(req.width)
+        b.push_u32_le(req.height)
+        b.push_u32_le(req.gutter)
+        b.push_u32_le(req.mesh.positions.len().to_u32())
+        b.push_u32_le(req.mesh.indices.len().to_u32())
+        shader_optics_media_tests_capture_store(move b)
+        let w = req.width
+        let h = req.height
+        let n = checked_mul_u64(w.to_u64(), h.to_u64())?
+        let need = checked_mul_u64(n, 4u64)?
+        let data = Vec.filled<u8>(need, 0u8)
+        let k = 0u64
+        while k < n {
+            data[k * 4u64 + 3u64] = 255u8
+            k += 1u64
+        }
+        ImageData {
+            id: 0u32,
+            name: "MockAtlas",
+            width: w,
+            height: h,
+            color_space: "sRGB",
+            alpha_mode: "straight",
+            source_path: .None,
+            packed: false,
+            pixels: ImagePixels.Rgba8 { data: data },
+        }
+    }
+}
+
+priv fn shader_optics_media_tests_add_uv_tri(mut st: SceneState) -> u32 fails { FfiError } {
+    let obj_id = st.alloc_obj_id()?
+    let mesh_id = st.alloc_id()?
+    let mesh = MeshData.new(mesh_id, "Tri")
+    mesh.positions.push([0.0f32, 0.0f32, 0.0f32])
+    mesh.positions.push([1.0f32, 0.0f32, 0.0f32])
+    mesh.positions.push([0.0f32, 1.0f32, 0.0f32])
+    mesh.indices.push(0u32)
+    mesh.indices.push(1u32)
+    mesh.indices.push(2u32)
+    let uvs = Vec.with_capacity<[f32; 2]>(3u64)
+    uvs.push([0.0f32, 0.0f32])
+    uvs.push([1.0f32, 0.0f32])
+    uvs.push([0.0f32, 1.0f32])
+    mesh.uv_layers.push(UvLayer { name: "UVMap", uvs: uvs })
+    mesh.active_uv = 0u32
+    mesh.render_uv = 0u32
+    st.meshes.push(move mesh)
+    let obj = SceneObject.new(obj_id, "Tri", BA_OBJ_MESH, .Some(mesh_id))
+    st.objects.push(move obj)
+    obj_id
+}
+
+priv fn shader_optics_media_tests_scene_with_uv_mesh(scene: u64) -> u32 needs { FfiOs } fails { FfiError } {
+    let (si, sb, st) = scene_take(scene)?
+    let res = try shader_optics_media_tests_add_uv_tri(mut st)
+    scene_put(si, sb, move st)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+test "passes scene bake forwards cycles bake request fields" {
+    provide { std.Unsafe, FfiOs, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, RenderBackend = shader_optics_media_tests_mock_render } {
+        let td = std.test.TempDir.with_prefix("shader-optics-bake")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let out_path = "${root}/bake.png"
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let obj_id = shader_optics_media_tests_scene_with_uv_mesh(scene)?
+        let film = FfiOs.alloc(20u64)
+        defer FfiOs.free(film)
+        write_BaFilm(film, BaFilm { width: 96u32, height: 48u32, samples: 7u32, columns: 0u32, shutter: 0.5f32 })?
+        let dev_c = shader_optics_media_tests_cstr("CPU")
+        defer FfiOs.free(dev_c)
+        let kind_c = shader_optics_media_tests_cstr("NORMAL")
+        defer FfiOs.free(kind_c)
+        let out_c = shader_optics_media_tests_cstr(out_path)
+        defer FfiOs.free(out_c)
+        let prev_preview = FfiOs.preview_swap(0u32)
+        defer { let _ = FfiOs.preview_swap(prev_preview) }
+        let _ = FfiOs.tls_slot_swap(5u32, 0u64)
+        let _ = FfiOs.tls_slot_swap(6u32, 0u64)
+        let _ = FfiOs.tls_slot_swap(7u32, 0u64)
+        impl_ba_scene_bake(scene, film, dev_c, 10u32, obj_id, kind_c, 8u32, 0u64, out_c)?
+        assert FfiOs.tls_slot_get(5u32) == 1u64
+        let base = FfiOs.tls_slot_get(6u32)
+        let blen = FfiOs.tls_slot_get(7u32)
+        assert base != 0u64 && blen > 0u64
+        defer {
+            FfiOs.free(base)
+            let _ = FfiOs.tls_slot_swap(6u32, 0u64)
+            let _ = FfiOs.tls_slot_swap(7u32, 0u64)
+        }
+        let off = 0u64
+        let pt = shader_optics_media_tests_cap_str(base, off)?
+        off = pt.1
+        let dv = shader_optics_media_tests_cap_str(base, off)?
+        off = dv.1
+        let wres = shader_optics_media_tests_cap_u32(base, off)
+        off = wres.1
+        let hres = shader_optics_media_tests_cap_u32(base, off)
+        off = hres.1
+        let sres = shader_optics_media_tests_cap_u32(base, off)
+        off = sres.1
+        let mres = shader_optics_media_tests_cap_u32(base, off)
+        off = mres.1
+        let fres = shader_optics_media_tests_cap_u32(base, off)
+        off = fres.1
+        let frv = shader_optics_media_tests_cap_u32(base, off)
+        off = frv.1
+        let sf = shader_optics_media_tests_cap_u32(base, off)
+        assert pt.0 == "NORMAL"
+        assert dv.0 == "CPU"
+        assert wres.0 == 96u32 && hres.0 == 48u32 && wres.0 != hres.0
+        assert sres.0 == 7u32
+        assert mres.0 == 8u32
+        assert fres.0 == 1u32 && frv.0 == 10u32
+        assert sf.0 == 10u32
+        let (si, sb, st) = scene_take(scene)?
+        assert st.frame_current == 1i32
+        scene_put(si, sb, move st)
+    }
+}
+
+test "passes scene bake selected forwards frame and restores scene" {
+    provide { std.Unsafe, FfiOs, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, RenderBackend = shader_optics_media_tests_mock_render } {
+        let td = std.test.TempDir.with_prefix("shader-optics-bakesel")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let out_path = "${root}/selected.png"
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let obj_id = shader_optics_media_tests_scene_with_uv_mesh(scene)?
+        let cfg = FfiOs.alloc(52u64)
+        defer FfiOs.free(cfg)
+        write_BaBakeConfig(cfg, BaBakeConfig {
+            target_id: obj_id,
+            high_id: BA_INVALID_ID,
+            cage_id: BA_INVALID_ID,
+            resolution: 64u32,
+            map_kind: 0u32,
+            directx: 0u32,
+            aa: 1u32,
+            ao_samples: 4u32,
+            ao_distance: 1.0f32,
+            cage_extrusion: 0.0f32,
+            max_ray_distance: 0.1f32,
+            margin_px: 2u32,
+            format: 0u32,
+        })?
+        let out_c = shader_optics_media_tests_cstr(out_path)
+        defer FfiOs.free(out_c)
+        let _ = FfiOs.tls_slot_swap(5u32, 0u64)
+        let _ = FfiOs.tls_slot_swap(6u32, 0u64)
+        let _ = FfiOs.tls_slot_swap(7u32, 0u64)
+        impl_ba_scene_bake_selected(scene, 10u32, cfg, out_c)?
+        assert FfiOs.tls_slot_get(5u32) == 1u64
+        let base = FfiOs.tls_slot_get(6u32)
+        let blen = FfiOs.tls_slot_get(7u32)
+        assert base != 0u64 && blen > 0u64
+        defer {
+            FfiOs.free(base)
+            let _ = FfiOs.tls_slot_swap(6u32, 0u64)
+            let _ = FfiOs.tls_slot_swap(7u32, 0u64)
+        }
+        let off = 0u64
+        let fr = shader_optics_media_tests_cap_u32(base, off)
+        off = fr.1
+        let sf = shader_optics_media_tests_cap_u32(base, off)
+        off = sf.1
+        let tg = shader_optics_media_tests_cap_u32(base, off)
+        off = tg.1
+        let rs = shader_optics_media_tests_cap_u32(base, off)
+        off = rs.1
+        let sc = shader_optics_media_tests_cap_u32(base, off)
+        off = sc.1
+        let op = shader_optics_media_tests_cap_str(base, off)?
+        assert fr.0 == 10u32
+        assert sf.0 == 10u32
+        assert tg.0 == obj_id && rs.0 == 64u32 && sc.0 == 0u32
+        assert op.0 == out_path
+        let (si, sb, st) = scene_take(scene)?
+        assert st.frame_current == 1i32
+        scene_put(si, sb, move st)
+    }
+}
+
+test "texture project forwards photo pixel buffers and gutter to media backend" {
+    provide { std.Unsafe, FfiOs, MediaBackend = shader_optics_media_tests_mock_media } {
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let obj_id = shader_optics_media_tests_scene_with_uv_mesh(scene)?
+        let name_c = shader_optics_media_tests_cstr("Photo")
+        defer FfiOs.free(name_c)
+        let space_c = shader_optics_media_tests_cstr("sRGB")
+        defer FfiOs.free(space_c)
+        let alpha_c = shader_optics_media_tests_cstr("straight")
+        defer FfiOs.free(alpha_c)
+        let img_data: [u8; 16] = [
+            1u8, 2u8, 3u8, 255u8,
+            4u8, 5u8, 6u8, 255u8,
+            7u8, 8u8, 9u8, 255u8,
+            10u8, 11u8, 12u8, 255u8,
+        ]
+        let img_addr = FfiOs.alloc(16u64)
+        defer FfiOs.free(img_addr)
+        FfiOs.copy_to_raw(img_addr, img_data)
+        let out_id = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_id)
+        raw_write_u32(out_id, 99u32)
+        impl_ba_image_from_rgba8(scene, name_c, 2u32, 2u32, img_addr, space_c, alpha_c, out_id)?
+        assert raw_read_u32(out_id) == 0u32
+        raw_write_u32(out_id, 88u32)
+        let cov = FfiOs.alloc(8u64)
+        defer FfiOs.free(cov)
+        raw_write_f64(cov, -1.0f64)
+        let photo = FfiOs.alloc(64u64)
+        defer FfiOs.free(photo)
+        write_BaPhoto(photo, BaPhoto {
+            image: 0u32,
+            eye: [0.0f32, 0.0f32, 5.0f32],
+            target: [0.0f32, 0.0f32, 0.0f32],
+            up: [0.0f32, 1.0f32, 0.0f32],
+            focal: [50.0f32, 50.0f32],
+            center: [0.5f32, 0.5f32],
+            ortho_width: 1.0f32,
+            custom_center: 0u32,
+        })?
+        let uv_c = shader_optics_media_tests_cstr("UVMap")
+        defer FfiOs.free(uv_c)
+        let _ = FfiOs.tls_slot_swap(6u32, 0u64)
+        let _ = FfiOs.tls_slot_swap(7u32, 0u64)
+        impl_ba_texture_project(scene, obj_id, uv_c, photo, 1u64, 4u32, 3u32, out_id, cov)?
+        assert raw_read_u32(out_id) == 1u32
+        assert raw_read_f64(cov) == 100.0f64
+        let base = FfiOs.tls_slot_get(6u32)
+        let blen = FfiOs.tls_slot_get(7u32)
+        assert base != 0u64 && blen > 0u64
+        defer {
+            FfiOs.free(base)
+            let _ = FfiOs.tls_slot_swap(6u32, 0u64)
+            let _ = FfiOs.tls_slot_swap(7u32, 0u64)
+        }
+        let off = 0u64
+        let pc = shader_optics_media_tests_cap_u32(base, off)
+        off = pc.1
+        assert pc.0 == 1u32
+        let ic = shader_optics_media_tests_cap_u32(base, off)
+        off = ic.1
+        assert ic.0 == 1u32
+        let iid = shader_optics_media_tests_cap_u32(base, off)
+        off = iid.1
+        let iw = shader_optics_media_tests_cap_u32(base, off)
+        off = iw.1
+        let ih = shader_optics_media_tests_cap_u32(base, off)
+        off = ih.1
+        let inm = shader_optics_media_tests_cap_str(base, off)?
+        off = inm.1
+        let ics = shader_optics_media_tests_cap_str(base, off)?
+        off = ics.1
+        let iam = shader_optics_media_tests_cap_str(base, off)?
+        off = iam.1
+        let plen = shader_optics_media_tests_cap_u64(base, off)
+        off = plen.1
+        assert iid.0 == 0u32 && iw.0 == 2u32 && ih.0 == 2u32
+        assert inm.0 == "Photo" && ics.0 == "sRGB" && iam.0 == "straight"
+        assert plen.0 == 16u64
+        let pi = 0u64
+        while pi < 16u64 {
+            assert raw_read_u8(base + off + pi) == img_data[pi]
+            pi += 1u64
+        }
+        off += 16u64
+        let uv = shader_optics_media_tests_cap_str(base, off)?
+        off = uv.1
+        let aw = shader_optics_media_tests_cap_u32(base, off)
+        off = aw.1
+        let ah = shader_optics_media_tests_cap_u32(base, off)
+        off = ah.1
+        let gu = shader_optics_media_tests_cap_u32(base, off)
+        off = gu.1
+        let mp = shader_optics_media_tests_cap_u32(base, off)
+        off = mp.1
+        let mi = shader_optics_media_tests_cap_u32(base, off)
+        assert uv.0 == "UVMap"
+        assert aw.0 == 4u32 && ah.0 == 4u32 && gu.0 == 3u32
+        assert mp.0 == 3u32 && mi.0 == 3u32
+        let (si, sb, st) = scene_take(scene)?
+        assert st.images.len() == 2u64
+        assert st.images[1u64].id == 1u32 && st.images[1u64].name == "Albedo.1"
+        assert st.images[1u64].width == 4u32 && st.images[1u64].height == 4u32
+        scene_put(si, sb, move st)
+    }
+}
+
+priv fn shader_optics_media_tests_png_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) fails { FfiError } {
+    if data.len() > 4294967295u64 {
+        fail err_invalid("PNG chunk too large")
+    }
+    out.push_u32_be(data.len().to_u32())
+    out.push_str(kind)
+    out.push_bytes(data)
+    let tmp = std.bytes.Bytes.with_capacity(kind.len() + data.len())
+    tmp.push_str(kind)
+    tmp.push_bytes(data)
+    out.push_u32_be(std.hash.crc32(tmp.view_of()))
+}
+
+priv fn shader_optics_media_tests_png_build(w: u32, h: u32, color_type: u8, raw: [u8], trns: [u8]) -> Vec<u8> fails { FfiError } {
+    let compressed = std.compress.deflate.deflate(raw)
+    let adler = std.compress.deflate.adler32(raw)
+    let z = std.bytes.Bytes.with_capacity(compressed.len() + 6u64)
+    z.push_byte(120u8)
+    z.push_byte(156u8)
+    z.push_bytes(compressed.view_of())
+    z.push_u32_be(adler)
+    let out = std.bytes.Bytes.with_capacity(128u64 + z.len() + trns.len())
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out.push_bytes(sig)
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    shader_optics_media_tests_png_chunk(mut out, "IHDR", ihdr.view_of())?
+    if trns.len() > 0u64 {
+        shader_optics_media_tests_png_chunk(mut out, "tRNS", trns)?
+    }
+    shader_optics_media_tests_png_chunk(mut out, "IDAT", z.view_of())?
+    let empty: [u8; 0] = []
+    shader_optics_media_tests_png_chunk(mut out, "IEND", empty)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "texture png decoder handles rgb and gray tRNS and rejects bad chunks" {
+    let rgb_raw: [u8; 7] = [0u8, 10u8, 20u8, 30u8, 10u8, 20u8, 31u8]
+    let rgb_trns: [u8; 6] = [0u8, 10u8, 0u8, 20u8, 0u8, 30u8]
+    let rgb_png = shader_optics_media_tests_png_build(2u32, 1u32, 2u8, rgb_raw, rgb_trns)?
+    let dec = decode_png_rgba8(rgb_png.view_of())?
+    assert dec.0 == 2u32 && dec.1 == 1u32 && dec.2.len() == 8u64
+    assert dec.2[0u64] == 10u8 && dec.2[1u64] == 20u8 && dec.2[2u64] == 30u8 && dec.2[3u64] == 0u8
+    assert dec.2[4u64] == 10u8 && dec.2[5u64] == 20u8 && dec.2[6u64] == 31u8 && dec.2[7u64] == 255u8
+
+    let gray_raw: [u8; 3] = [0u8, 128u8, 129u8]
+    let gray_trns: [u8; 2] = [0u8, 128u8]
+    let gray_png = shader_optics_media_tests_png_build(2u32, 1u32, 0u8, gray_raw, gray_trns)?
+    let gdec = decode_png_rgba8(gray_png.view_of())?
+    assert gdec.0 == 2u32 && gdec.1 == 1u32 && gdec.2.len() == 8u64
+    assert gdec.2[0u64] == 128u8 && gdec.2[1u64] == 128u8 && gdec.2[2u64] == 128u8 && gdec.2[3u64] == 0u8
+    assert gdec.2[4u64] == 129u8 && gdec.2[5u64] == 129u8 && gdec.2[6u64] == 129u8 && gdec.2[7u64] == 255u8
+
+    let iend_off = rgb_png.len() - 12u64
+    let cb = std.bytes.Bytes.with_capacity(rgb_png.len() + 40u64)
+    cb.push_bytes(rgb_png.view_of()[0u64..iend_off])
+    let empty: [u8; 0] = []
+    shader_optics_media_tests_png_chunk(mut cb, "ABCD", empty)?
+    cb.push_bytes(rgb_png.view_of()[iend_off..rgb_png.len()])
+    let bad_crit = std.bytes.Bytes.into_vec(move cb)
+    assert shader_optics_media_tests_decode_status(bad_crit.view_of()) == .InvalidArgument
+
+    let ib = std.bytes.Bytes.with_capacity(rgb_png.len() + 8u64)
+    ib.push_bytes(rgb_png.view_of()[0u64..iend_off])
+    let one: [u8; 1] = [0u8]
+    shader_optics_media_tests_png_chunk(mut ib, "IEND", one)?
+    let bad_iend = std.bytes.Bytes.into_vec(move ib)
+    assert shader_optics_media_tests_decode_status(bad_iend.view_of()) == .InvalidArgument
+
+    let tb = std.bytes.Bytes.with_capacity(rgb_png.len() + 4u64)
+    tb.push_bytes(rgb_png.view_of())
+    tb.push_byte(0u8)
+    let trailing = std.bytes.Bytes.into_vec(move tb)
+    assert shader_optics_media_tests_decode_status(trailing.view_of()) == .InvalidArgument
+}
+
+priv fn shader_optics_media_tests_ply_status(bytes: [u8]) -> BaStatus {
+    try {
+        let _ = asset_import_ply(bytes, "Ply")?
+        BaStatus.Ok
+    } catch { e => e.status }
+}
+
+priv fn shader_optics_media_tests_ply_binary_tri(index_bits: [u32; 3]) -> Vec<u8> {
+    let header = "ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str(header)
+    let vals: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    for v in vals {
+        b.push_u32_le(std.f32.to_bits(v))
+    }
+    b.push_byte(3u8)
+    b.push_u32_le(index_bits[0u64])
+    b.push_u32_le(index_bits[1u64])
+    b.push_u32_le(index_bits[2u64])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "asset binary ply rejects huge no-property headers negative indices and preserves index precision" {
+    let huge_header = "ply\nformat binary_little_endian 1.0\nelement vertex 4294967295\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
+    let huge = std.bytes.of_str(huge_header)
+    assert shader_optics_media_tests_ply_status(huge.view_of()) == .Engine
+
+    let good_bytes = shader_optics_media_tests_ply_binary_tri([0u32, 1u32, 2u32])
+    let good = asset_import_ply(good_bytes.view_of(), "Ply")?
+    assert good.len() == 1u64
+    assert good[0u64].positions.len() == 3u64 && good[0u64].indices.len() == 3u64
+    assert good[0u64].indices[0u64] == 0u32 && good[0u64].indices[1u64] == 1u32 && good[0u64].indices[2u64] == 2u32
+
+    let neg_bytes = shader_optics_media_tests_ply_binary_tri([0u32, 4294967295u32, 2u32])
+    assert shader_optics_media_tests_ply_status(neg_bytes.view_of()) == .Engine
+
+    let vcnt: u64 = 16777218u64
+    let precision_header = "ply\nformat binary_little_endian 1.0\nelement vertex 16777218\nproperty char x\nproperty char y\nproperty char z\nelement face 1\nproperty list uchar uint vertex_indices\nend_header\n"
+    let hb = std.bytes.of_str(precision_header)
+    let hv = hb.view_of()
+    let hlen = hv.len()
+    let total = hlen + vcnt * 3u64 + 13u64
+    let data = Vec.filled<u8>(total, 0u8)
+    let k = 0u64
+    while k < hlen {
+        data[k] = hv[k]
+        k += 1u64
+    }
+    let fo = hlen + vcnt * 3u64
+    data[fo] = 3u8
+    let idx1: u32 = 16777217u32
+    let idx2: u32 = 16777216u32
+    data[fo + 5u64] = (idx1 & 255u32).to_u8()
+    data[fo + 6u64] = ((idx1 >> 8u32) & 255u32).to_u8()
+    data[fo + 7u64] = ((idx1 >> 16u32) & 255u32).to_u8()
+    data[fo + 8u64] = ((idx1 >> 24u32) & 255u32).to_u8()
+    data[fo + 9u64] = (idx2 & 255u32).to_u8()
+    data[fo + 10u64] = ((idx2 >> 8u32) & 255u32).to_u8()
+    data[fo + 11u64] = ((idx2 >> 16u32) & 255u32).to_u8()
+    data[fo + 12u64] = ((idx2 >> 24u32) & 255u32).to_u8()
+    let prec = asset_import_ply(data.view_of(), "Ply")?
+    assert prec.len() == 1u64
+    assert prec[0u64].positions.len() == vcnt
+    assert prec[0u64].indices.len() == 3u64
+    assert prec[0u64].indices[0u64] == 0u32
+    assert prec[0u64].indices[1u64] == 16777217u32
+    assert prec[0u64].indices[2u64] == 16777216u32
+}
+
+priv fn shader_optics_media_tests_obj_first_vx(text: str) -> f32 fails { FfiError } {
+    for raw in text.split("\n") {
+        let line = std.text.trim(raw)
+        if line.starts_with("v ") {
+            let rest = std.text.trim(line[2u64..line.len()].clone())
+            let parts = rest.split(" ")
+            if parts.is_empty() {
+                fail err_invalid("empty OBJ vertex line")
+            }
+            let rr: Result<f32, std.Malformed> = try std.num.parse_f32(parts[0u64])
+            match rr {
+                .Ok(v) => return v,
+                .Err(_) => fail err_invalid("invalid OBJ vertex x"),
+            }
+        }
+    }
+    fail err_invalid("no OBJ vertex line")
+}
+
+test "asset obj export evaluates animated frame without mutating scene frame" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, DefaultBackends } {
+        let td = std.test.TempDir.with_prefix("shader-optics-objanim")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.test.TempDir.path(td)
+        let obj_path = "${root}/anim.obj"
+        let scene = shader_optics_media_tests_scene(.Document)?
+        defer shader_optics_media_tests_drop_scene(scene)
+        let obj_id = shader_optics_media_tests_scene_with_uv_mesh(scene)?
+        let (si, sb, st) = scene_take(scene)?
+        st.frame_current = 1i32
+        let oi = st.find_object_idx(obj_id) ?? 0u64
+        st.objects[oi].transform.location = [1.0f32, 0.0f32, 0.0f32]
+        st.objects[oi].keys_loc.push(Keyframe3 { frame: 1u32, value: [1.0f32, 0.0f32, 0.0f32], interp: 1u32 })
+        st.objects[oi].keys_loc.push(Keyframe3 { frame: 10u32, value: [10.0f32, 0.0f32, 0.0f32], interp: 1u32 })
+        scene_put(si, sb, move st)
+        let path_c = shader_optics_media_tests_cstr(obj_path)
+        defer FfiOs.free(path_c)
+        impl_ba_scene_export_asset(scene, 10u32, path_c)?
+        let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(obj_path)
+        let bytes = match read_res {
+            .Ok(v) => v,
+            .Err(e) => fail err_io_sys(e),
+        }
+        let text = match (try std.text.from_utf8(bytes)) {
+            .Ok(s) => s,
+            .Err(_) => fail err_invalid("invalid exported OBJ utf8"),
+        }
+        let vx = shader_optics_media_tests_obj_first_vx(text)?
+        assert std.f32.abs(vx - 10.0f32) < 1e-5f32
+        let (si2, sb2, st2) = scene_take(scene)?
+        assert st2.frame_current == 1i32
+        assert st2.objects[oi].transform.location[0u64] == 1.0f32
+        scene_put(si2, sb2, move st2)
+    }
+}

@@ -1,0 +1,2703 @@
+// SPDX-License-Identifier: MIT
+// Game-asset primitives: UV layers and packing, mesh attributes and colours,
+// material slots, image save/pack, save/export options, orphan purge, polygon
+// counts, image lookup, studio baking options and the box UV unwrap hook.
+namespace ba_ffi
+
+// ===========================================================================
+// JSON option parsing helpers (external C API options only; internal state is
+// always typed Blood structs / packed binary, never JSON).
+// ===========================================================================
+
+priv fn game_ops_json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn game_ops_read_opts_text(opts_json: u64, what: str) -> str needs { FfiOs } fails { FfiError } {
+    let _ = what
+    if opts_json == 0u64 { return "{}" }
+    let raw = read_cstr(opts_json)?
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "{}" }
+    trimmed.clone()
+}
+
+priv fn game_ops_read_opts_raw(opts_json: u64) -> str needs { FfiOs } fails { FfiError } {
+    if opts_json == 0u64 { return "" }
+    let raw = read_cstr(opts_json)?
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    trimmed.clone()
+}
+
+priv fn game_ops_parse_opts_object(opts_json: u64, what: str) -> std.json.Value needs { FfiOs } fails { FfiError } {
+    let text = game_ops_read_opts_text(opts_json, what)?
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let value = match parsed {
+        .Some(v) => v,
+        .None => fail err_invalid("invalid $what JSON"),
+    }
+    if !value.is_object() {
+        fail err_invalid("$what JSON must be an object")
+    }
+    value
+}
+
+// ---------------------------------------------------------------------------
+// Bake option parsing (matches bake_ex.rs strict key and range validation)
+// ---------------------------------------------------------------------------
+
+priv fn game_ops_is_bake_pass(s: str) -> bool {
+    match s {
+        "COMBINED" | "DIFFUSE" | "GLOSSY" | "TRANSMISSION" | "EMIT" | "NORMAL" | "AO" | "ROUGHNESS" | "SHADOW" | "UV" | "ENVIRONMENT" | "POSITION" => true,
+        _ => false,
+    }
+}
+
+priv fn game_ops_is_pass_filter(s: str) -> bool {
+    match s {
+        "DIRECT" | "INDIRECT" | "COLOR" | "DIFFUSE" | "GLOSSY" | "TRANSMISSION" | "SUBSURFACE" | "AO" | "EMIT" | "NONE" => true,
+        _ => false,
+    }
+}
+
+priv fn game_ops_is_margin_type(s: str) -> bool {
+    match s {
+        "EXTEND" | "ADJACENT_FACES" => true,
+        _ => false,
+    }
+}
+
+priv fn game_ops_is_normal_space(s: str) -> bool {
+    match s {
+        "TANGENT" | "OBJECT" | "WORLD" => true,
+        _ => false,
+    }
+}
+
+priv fn game_ops_is_swizzle_axis(s: str) -> bool {
+    match s {
+        "POS_X" | "POS_Y" | "POS_Z" | "NEG_X" | "NEG_Y" | "NEG_Z" => true,
+        _ => false,
+    }
+}
+
+priv fn game_ops_is_bake_device(s: str) -> bool {
+    match s {
+        "AUTO" | "GPU" | "CPU" | "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI" => true,
+        _ => false,
+    }
+}
+
+priv fn game_ops_is_bake_key(key: str) -> bool {
+    match key {
+        "type" | "pass_filter" | "uv_layer" | "uv_map" | "width" | "height" | "samples" | "margin" | "margin_type" | "normal_space" | "normal_r" | "normal_g" | "normal_b" | "normal_swizzle" | "material_slots" | "use_selected_to_active" | "use_cage" | "cage_object" | "cage_extrusion" | "max_ray_distance" | "device" | "format" | "path" | "image_name" | "frame" | "clear_image" | "unwrap" => true,
+        _ => false,
+    }
+}
+
+priv fn game_ops_bake_opt_u32(map: std.json.Value, key: str, default: u32) -> u32 fails { FfiError } {
+    match game_ops_json_get(map, key) {
+        .None => default,
+        .Some(v) => match v.as_u64() {
+            .Some(n) => {
+                if n > 4294967295u64 { fail err_invalid("$key is out of range") }
+                n.to_u32()
+            },
+            .None => fail err_invalid("$key must be a non-negative integer"),
+        },
+    }
+}
+
+priv fn game_ops_bake_opt_positive_u32(map: std.json.Value, key: str, default: u32) -> u32 fails { FfiError } {
+    let value = game_ops_bake_opt_u32(map, key, default)?
+    if value == 0u32 { fail err_invalid("$key must be positive") }
+    value
+}
+
+priv fn game_ops_bake_opt_bool(map: std.json.Value, key: str, default: bool) -> bool fails { FfiError } {
+    match game_ops_json_get(map, key) {
+        .None => default,
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => fail err_invalid("$key must be a boolean"),
+        },
+    }
+}
+
+priv fn game_ops_bake_opt_nonneg_f32(map: std.json.Value, key: str, default: f32) -> f32 fails { FfiError } {
+    match game_ops_json_get(map, key) {
+        .None => default,
+        .Some(v) => match v.as_f64() {
+            .Some(n) => {
+                if !std.f64.is_finite(n) || n < 0.0f64 { fail err_invalid("$key must be finite and non-negative") }
+                let value = n.to_f32()
+                if !std.f32.is_finite(value) { fail err_invalid("$key is out of range") }
+                value
+            },
+            .None => fail err_invalid("$key must be a number"),
+        },
+    }
+}
+
+priv fn game_ops_bake_opt_text(map: std.json.Value, key: str) -> Option<str> fails { FfiError } {
+    match game_ops_json_get(map, key) {
+        .None => .None,
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                if s.is_empty() { fail err_invalid("$key must not be empty") }
+                .Some(s.clone())
+            },
+            .None => fail err_invalid("$key must be a string"),
+        },
+    }
+}
+
+priv fn game_ops_bake_opt_enum(map: std.json.Value, key: str, default: str, kind: u32, label: str) -> str fails { FfiError } {
+    match game_ops_json_get(map, key) {
+        .None => default.clone(),
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                let ok = match kind {
+                    0u32 => game_ops_is_bake_pass(s),
+                    1u32 => game_ops_is_margin_type(s),
+                    2u32 => game_ops_is_normal_space(s),
+                    _ => false,
+                }
+                if !ok { fail err_invalid("invalid $label") }
+                s.clone()
+            },
+            .None => fail err_invalid("$key must be a string"),
+        },
+    }
+}
+
+priv fn game_ops_parse_pass_filter(map: std.json.Value) -> str fails { FfiError } {
+    let raw = Vec.new<str>()
+    match game_ops_json_get(map, "pass_filter") {
+        .None => {},
+        .Some(v) => {
+            if v.is_str() {
+                let s = v.as_str() ?? ""
+                raw.push(s.clone())
+            } else if v.is_array() {
+                let n = v.len()
+                for i in 0u64..n {
+                    let item = v.at_view(i) ?? std.json.Value.Null
+                    match item.as_str() {
+                        .Some(s) => raw.push(s.clone()),
+                        .None => fail err_invalid("pass_filter entries must be strings"),
+                    }
+                }
+            } else {
+                fail err_invalid("pass_filter must be a string or array of strings")
+            }
+        },
+    }
+    let tokens = Vec.new<str>()
+    let seen = Map.new<str, u8>()
+    for i in 0u64..raw.len() {
+        for piece in raw[i].split(",") {
+            let token = piece.trim()
+            if token.is_empty() { continue }
+            if !game_ops_is_pass_filter(token) {
+                fail err_invalid("invalid pass_filter token '$token'; expected one of DIRECT, INDIRECT, COLOR, DIFFUSE, GLOSSY, TRANSMISSION, SUBSURFACE, AO, EMIT, NONE")
+            }
+            if !seen.contains(token.clone()) {
+                seen.insert(token.clone(), 1u8)
+                tokens.push(token.clone())
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..tokens.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(tokens[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn game_ops_parse_normal_swizzle(map: std.json.Value) -> Option<(str, str, str)> fails { FfiError } {
+    match game_ops_json_get(map, "normal_swizzle") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_str() {
+                let text = v.as_str() ?? ""
+                let parts = text.split(",")
+                if parts.len() != 3u64 {
+                    fail err_invalid("invalid normal_swizzle: expected three comma-separated axes")
+                }
+                let r = parts[0u64].trim()
+                let g = parts[1u64].trim()
+                let b = parts[2u64].trim()
+                if !game_ops_is_swizzle_axis(r) { fail err_invalid("invalid normal_swizzle axis '$r'; expected one of POS_X, POS_Y, POS_Z, NEG_X, NEG_Y, NEG_Z") }
+                if !game_ops_is_swizzle_axis(g) { fail err_invalid("invalid normal_swizzle axis '$g'; expected one of POS_X, POS_Y, POS_Z, NEG_X, NEG_Y, NEG_Z") }
+                if !game_ops_is_swizzle_axis(b) { fail err_invalid("invalid normal_swizzle axis '$b'; expected one of POS_X, POS_Y, POS_Z, NEG_X, NEG_Y, NEG_Z") }
+                .Some((r.clone(), g.clone(), b.clone()))
+            } else if v.is_array() {
+                if v.len() != 3u64 { fail err_invalid("invalid normal_swizzle: expected three axes") }
+                let r0 = v.at_view(0u64) ?? std.json.Value.Null
+                let g0 = v.at_view(1u64) ?? std.json.Value.Null
+                let b0 = v.at_view(2u64) ?? std.json.Value.Null
+                let r = match r0.as_str() { .Some(s) => s.clone(), .None => fail err_invalid("normal_swizzle entries must be strings") }
+                let g = match g0.as_str() { .Some(s) => s.clone(), .None => fail err_invalid("normal_swizzle entries must be strings") }
+                let b = match b0.as_str() { .Some(s) => s.clone(), .None => fail err_invalid("normal_swizzle entries must be strings") }
+                if !game_ops_is_swizzle_axis(r) { fail err_invalid("invalid normal_swizzle axis '$r'; expected one of POS_X, POS_Y, POS_Z, NEG_X, NEG_Y, NEG_Z") }
+                if !game_ops_is_swizzle_axis(g) { fail err_invalid("invalid normal_swizzle axis '$g'; expected one of POS_X, POS_Y, POS_Z, NEG_X, NEG_Y, NEG_Z") }
+                if !game_ops_is_swizzle_axis(b) { fail err_invalid("invalid normal_swizzle axis '$b'; expected one of POS_X, POS_Y, POS_Z, NEG_X, NEG_Y, NEG_Z") }
+                .Some((r, g, b))
+            } else {
+                fail err_invalid("normal_swizzle must be a string or array of three strings")
+            }
+        },
+    }
+}
+
+priv fn game_ops_parse_material_slots(map: std.json.Value) -> Vec<u32> fails { FfiError } {
+    let slots = Vec.new<u32>()
+    match game_ops_json_get(map, "material_slots") {
+        .None => {},
+        .Some(v) => {
+            if !v.is_array() { fail err_invalid("material_slots must be an array") }
+            let n = v.len()
+            for i in 0u64..n {
+                let item = v.at_view(i) ?? std.json.Value.Null
+                match item.as_u64() {
+                    .Some(n0) => {
+                        if n0 > 4294967295u64 { fail err_invalid("material slot index out of range") }
+                        slots.push(n0.to_u32())
+                    },
+                    .None => fail err_invalid("material_slots entries must be non-negative integers"),
+                }
+            }
+        },
+    }
+    slots
+}
+
+priv fn game_ops_parse_bake_frame(map: std.json.Value) -> Option<u32> fails { FfiError } {
+    match game_ops_json_get(map, "frame") {
+        .None => .None,
+        .Some(v) => match v.as_u64() {
+            .Some(n) => {
+                if n > 4294967295u64 { fail err_invalid("frame outside scene range") }
+                let frame = n.to_u32()
+                if frame > 2147483647u32 { fail err_invalid("frame outside scene range") }
+                .Some(frame)
+            },
+            .None => fail err_invalid("frame must be a non-negative integer"),
+        },
+    }
+}
+
+priv fn game_ops_path_ext_lower(path: str) -> str {
+    match path_extension(path) {
+        .Some(e) => ascii_lower(e),
+        .None => "",
+    }
+}
+
+priv struct game_ops_bake_opts {
+    priv pass: str
+    priv pass_filter: str
+    priv width: u32
+    priv height: u32
+    priv samples: u32
+    priv margin: u32
+    priv frame: Option<u32>
+    priv device: str
+    priv uv_layer: Option<str>
+    priv normal_swizzle: Option<(str, str, str)>
+    priv cage_object: Option<str>
+    priv cage_extrusion: f32
+    priv max_ray_distance: f32
+    priv clear_image: bool
+    priv material_slots: Vec<u32>
+    priv path: Option<str>
+    priv image_name: Option<str>
+}
+
+priv fn game_ops_parse_bake_opts(opts_json: u64, source_count: u64) -> game_ops_bake_opts needs { FfiOs } fails { FfiError } {
+    let root = game_ops_parse_opts_object(opts_json, "bake options")?
+    match root.clone() {
+        std.json.Value.Object { keys, values } => {
+            let _ = values
+            for i in 0u64..keys.len() {
+                let key = keys[i]
+                if !game_ops_is_bake_key(key) {
+                    fail err_invalid("unknown bake option '$key'")
+                }
+            }
+        },
+        _ => {},
+    }
+    let pass = game_ops_bake_opt_enum(root, "type", "COMBINED", 0u32, "bake type")?
+    let pass_filter = game_ops_parse_pass_filter(root)?
+    let uv_layer_a = game_ops_bake_opt_text(root, "uv_layer")?
+    let uv_layer_b = game_ops_bake_opt_text(root, "uv_map")?
+    let uv_layer: Option<str> = match (uv_layer_a, uv_layer_b) {
+        (.Some(a), .Some(b)) => {
+            if a != b { fail err_invalid("uv_layer and uv_map name different UV maps") }
+            .Some(a)
+        },
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => .None,
+    }
+    let width = game_ops_bake_opt_positive_u32(root, "width", 1024u32)?
+    let height = game_ops_bake_opt_positive_u32(root, "height", 1024u32)?
+    let pixels = checked_mul_u64(width.to_u64(), height.to_u64())?
+    if pixels > 2147483647u64 { fail err_invalid("render dimensions are too large") }
+    let samples = game_ops_bake_opt_positive_u32(root, "samples", 16u32)?
+    if samples > 2147483647u32 { fail err_invalid("sample count exceeds BSG1 limit") }
+    let margin = game_ops_bake_opt_u32(root, "margin", 16u32)?
+    let _margin_type = game_ops_bake_opt_enum(root, "margin_type", "ADJACENT_FACES", 1u32, "margin_type")?
+    let _normal_space = game_ops_bake_opt_enum(root, "normal_space", "TANGENT", 2u32, "normal_space")?
+    let mut_r = game_ops_bake_opt_text(root, "normal_r")?
+    let mut_g = game_ops_bake_opt_text(root, "normal_g")?
+    let mut_b = game_ops_bake_opt_text(root, "normal_b")?
+    if mut_r is .Some(axis) { if !game_ops_is_swizzle_axis(axis) { fail err_invalid("invalid normal_r") } }
+    if mut_g is .Some(axis) { if !game_ops_is_swizzle_axis(axis) { fail err_invalid("invalid normal_g") } }
+    if mut_b is .Some(axis) { if !game_ops_is_swizzle_axis(axis) { fail err_invalid("invalid normal_b") } }
+    match game_ops_parse_normal_swizzle(root)? {
+        .Some(sw) => {
+            if mut_r is .Some(s0) {
+                if s0 != sw.0 { fail err_invalid("normal_swizzle disagrees with normal_r ('$s0' vs '${sw.0}')") }
+            }
+            if mut_g is .Some(s1) {
+                if s1 != sw.1 { fail err_invalid("normal_swizzle disagrees with normal_g ('$s1' vs '${sw.1}')") }
+            }
+            if mut_b is .Some(s2) {
+                if s2 != sw.2 { fail err_invalid("normal_swizzle disagrees with normal_b ('$s2' vs '${sw.2}')") }
+            }
+            mut_r = .Some(sw.0.clone())
+            mut_g = .Some(sw.1.clone())
+            mut_b = .Some(sw.2.clone())
+        },
+        .None => {},
+    }
+    let any_swizzle = mut_r.is_some() || mut_g.is_some() || mut_b.is_some()
+    let normal_r = match mut_r { .Some(s) => s, .None => "POS_X" }
+    let normal_g = match mut_g { .Some(s) => s, .None => "POS_Y" }
+    let normal_b = match mut_b { .Some(s) => s, .None => "POS_Z" }
+    let normal_swizzle: Option<(str, str, str)> = if any_swizzle {
+        .Some((normal_r.clone(), normal_g.clone(), normal_b.clone()))
+    } else {
+        .None
+    }
+    let material_slots = game_ops_parse_material_slots(root)?
+    let use_sats = game_ops_bake_opt_bool(root, "use_selected_to_active", source_count > 0u64)?
+    if use_sats && source_count == 0u64 {
+        fail err_invalid("use_selected_to_active requires at least one source_id")
+    }
+    let _use_cage = game_ops_bake_opt_bool(root, "use_cage", false)?
+    let cage_object = game_ops_bake_opt_text(root, "cage_object")?
+    let cage_extrusion = game_ops_bake_opt_nonneg_f32(root, "cage_extrusion", 0.0f32)?
+    let max_ray_distance = game_ops_bake_opt_nonneg_f32(root, "max_ray_distance", 0.0f32)?
+    let device_raw = match game_ops_bake_opt_text(root, "device")? { .Some(s) => s, .None => "AUTO" }
+    let device = ascii_upper(device_raw.trim())
+    if !game_ops_is_bake_device(device) { fail err_invalid("invalid device") }
+    let format_raw: str = match game_ops_json_get(root, "format") {
+        .None => "auto",
+        .Some(v) => match v.as_str() {
+            .Some(s) => match s {
+                "auto" | "exr32" | "png16" | "png8" => s.clone(),
+                _ => fail err_invalid("invalid bake format"),
+            },
+            .None => fail err_invalid("format must be a string"),
+        },
+    }
+    let path_raw = game_ops_bake_opt_text(root, "path")?
+    let path: Option<str> = match path_raw {
+        .Some(p) => .Some(resolve_host_path(p)),
+        .None => .None,
+    }
+    let image_name = game_ops_bake_opt_text(root, "image_name")?
+    if path.is_none() && image_name.is_none() {
+        fail err_invalid("missing bake path or image_name")
+    }
+    let frame = game_ops_parse_bake_frame(root)?
+    let clear_image = game_ops_bake_opt_bool(root, "clear_image", false)?
+    let unwrap = game_ops_bake_opt_bool(root, "unwrap", false)?
+    match uv_layer {
+        .Some(_) => {
+            if unwrap { fail err_invalid("cannot combine uv_layer with unwrap") }
+        },
+        .None => {},
+    }
+    let ext = match path {
+        .Some(p) => game_ops_path_ext_lower(p),
+        .None => "",
+    }
+    let _resolved_format: u32 = match format_raw {
+        "auto" => {
+            if path.is_none() || ext == "exr" {
+                0u32
+            } else if ext == "png" {
+                1u32
+            } else {
+                fail err_invalid("expected .png or .exr output")
+            }
+        },
+        "exr32" => {
+            if path.is_some() && ext != "exr" { fail err_invalid("expected .exr output for format exr32") }
+            0u32
+        },
+        "png16" => {
+            if path.is_some() && ext != "png" { fail err_invalid("expected .png output for format png16") }
+            1u32
+        },
+        _ => {
+            if path.is_some() && ext != "png" { fail err_invalid("expected .png output for format png8") }
+            2u32
+        },
+    }
+    game_ops_bake_opts {
+        pass: pass,
+        pass_filter: pass_filter,
+        width: width,
+        height: height,
+        samples: samples,
+        margin: margin,
+        frame: frame,
+        device: device,
+        uv_layer: uv_layer,
+        normal_swizzle: normal_swizzle,
+        cage_object: cage_object,
+        cage_extrusion: cage_extrusion,
+        max_ray_distance: max_ray_distance,
+        clear_image: clear_image,
+        material_slots: material_slots,
+        path: path,
+        image_name: image_name,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export option parsing (matches game_ops.rs parse_export_options)
+// ---------------------------------------------------------------------------
+
+priv fn game_ops_export_opt_bool(map: std.json.Value, key: str, default: bool) -> bool fails { FfiError } {
+    match game_ops_json_get(map, key) {
+        .None => default,
+        .Some(v) => {
+            if v.is_null() { return default }
+            match v.as_bool() {
+                .Some(b) => b,
+                .None => fail err_invalid("export option '$key' must be a boolean"),
+            }
+        },
+    }
+}
+
+priv fn game_ops_export_opt_string(map: std.json.Value, key: str, default: str) -> str fails { FfiError } {
+    match game_ops_json_get(map, key) {
+        .None => default.clone(),
+        .Some(v) => {
+            if v.is_null() { return default.clone() }
+            match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => fail err_invalid("export option '$key' must be a string"),
+            }
+        },
+    }
+}
+
+priv fn game_ops_export_opt_u32(map: std.json.Value, key: str, default: u32) -> u32 fails { FfiError } {
+    match game_ops_json_get(map, key) {
+        .None => default,
+        .Some(v) => {
+            if v.is_null() { return default }
+            match v.as_u64() {
+                .Some(n) => {
+                    if n > 4294967295u64 { fail err_invalid("export option '$key' is out of range") }
+                    n.to_u32()
+                },
+                .None => fail err_invalid("export option '$key' must be a non-negative integer"),
+            }
+        },
+    }
+}
+
+priv fn game_ops_export_opt_frame(map: std.json.Value, key: str) -> Option<u32> fails { FfiError } {
+    match game_ops_json_get(map, key) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() { return .None }
+            match v.as_u64() {
+                .Some(n) => {
+                    if n > 4294967295u64 { fail err_invalid("export option '$key' is out of range") }
+                    .Some(n.to_u32())
+                },
+                .None => fail err_invalid("export option '$key' must be a non-negative integer"),
+            }
+        },
+    }
+}
+
+priv fn game_ops_export_opt_i64(map: std.json.Value, key: str) -> Option<i64> fails { FfiError } {
+    match game_ops_json_get(map, key) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() { return .None }
+            match v.as_i64() {
+                .Some(n) => .Some(n),
+                .None => fail err_invalid("export option '$key' must be an integer"),
+            }
+        },
+    }
+}
+
+priv fn game_ops_export_opt_objects(map: std.json.Value) -> Vec<str> fails { FfiError } {
+    let out = Vec.new<str>()
+    match game_ops_json_get(map, "objects") {
+        .None => {},
+        .Some(v) => {
+            if v.is_null() { return out }
+            if !v.is_array() { fail err_invalid("export option 'objects' must be an array of strings") }
+            let n = v.len()
+            for i in 0u64..n {
+                let item = v.at_view(i) ?? std.json.Value.Null
+                match item.as_str() {
+                    .Some(s) => {
+                        let trimmed = s.trim()
+                        if trimmed.is_empty() { fail err_invalid("export option 'objects' must contain non-empty strings") }
+                        out.push(trimmed.clone())
+                    },
+                    .None => fail err_invalid("export option 'objects' must contain non-empty strings"),
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn game_ops_parse_export_options(opts_json: u64, format: str) -> ExportAssetOptions needs { FfiOs } fails { FfiError } {
+    let raw_options = game_ops_read_opts_raw(opts_json)?
+    let root = game_ops_parse_opts_object(opts_json, "export options")?
+    let animation_mode = ascii_upper(game_ops_export_opt_string(root, "animation_mode", "ACTIONS")?.trim())
+    match animation_mode {
+        "ACTIONS" | "NLA_TRACKS" | "ACTIVE_ACTIONS" | "SCENE" => {},
+        _ => fail err_invalid("export option 'animation_mode' must be ACTIONS, NLA_TRACKS, ACTIVE_ACTIONS or SCENE"),
+    }
+    let vertex_colors = ascii_upper(game_ops_export_opt_string(root, "vertex_colors", "MATERIAL")?.trim())
+    match vertex_colors {
+        "MATERIAL" | "ACTIVE" | "NAME" | "NONE" => {},
+        _ => fail err_invalid("export option 'vertex_colors' must be MATERIAL, ACTIVE, NAME or NONE"),
+    }
+    let draco = game_ops_export_opt_bool(root, "draco", false)?
+    let meshopt = game_ops_export_opt_bool(root, "meshopt", false)?
+    if draco && meshopt {
+        fail err_invalid("export options 'draco' and 'meshopt' cannot both be enabled")
+    }
+    let export_anim = match game_ops_json_get(root, "export_anim") {
+        .Some(_) => game_ops_export_opt_bool(root, "export_anim", true)?,
+        .None => game_ops_export_opt_bool(root, "animations", true)?,
+    }
+    let _vertex_color_name = game_ops_export_opt_string(root, "vertex_color_name", "")?
+    let _all_vertex_colors = game_ops_export_opt_bool(root, "all_vertex_colors", true)?
+    let selected_only = game_ops_export_opt_bool(root, "selected_only", false)?
+    let apply_modifiers = game_ops_export_opt_bool(root, "apply_modifiers", true)?
+    let frame = game_ops_export_opt_frame(root, "frame")?
+    let frame_start = game_ops_export_opt_i64(root, "frame_start")?
+    let frame_end = game_ops_export_opt_i64(root, "frame_end")?
+    let _max_texture_edge = game_ops_export_opt_u32(root, "max_texture_edge", 0u32)?
+    let _tangents = game_ops_export_opt_bool(root, "tangents", false)?
+    let _cameras = game_ops_export_opt_bool(root, "cameras", true)?
+    let _lights = game_ops_export_opt_bool(root, "lights", true)?
+    let _y_up = game_ops_export_opt_bool(root, "y_up", true)?
+    let objects = game_ops_export_opt_objects(root)?
+    let compress = game_ops_export_opt_bool(root, "compress", false)?
+    let embed_textures = game_ops_export_opt_bool(root, "embed_textures", true)?
+    if !objects.is_empty() && selected_only {
+        fail err_invalid("export options 'objects' and 'selected_only' cannot be combined")
+    }
+    match frame_start {
+        .Some(s0) => match frame_end {
+            .Some(e0) => {
+                if s0 > e0 { fail err_invalid("export frame_start must not be after frame_end") }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    ExportAssetOptions {
+        format: format.clone(),
+        selected_only: selected_only,
+        objects: objects,
+        export_anim: export_anim,
+        frame: frame,
+        frame_start: frame_start,
+        frame_end: frame_end,
+        apply_modifiers: apply_modifiers,
+        compress: compress,
+        embed_textures: embed_textures,
+        flags: 0u32,
+        raw_options: raw_options,
+    }
+}
+
+// ===========================================================================
+// Mesh geometry / UV helpers (triangle mesh model)
+// ===========================================================================
+
+@derive(Copy)
+priv struct game_ops_face {
+    priv start: u64
+    priv end: u64
+    priv normal: Vec3
+    priv area: f32
+}
+
+priv fn game_ops_point_at(positions: [[f32; 3]], corner_verts: [u32], corner: u64) -> Vec3 fails { FfiError } {
+    if corner >= corner_verts.len() { fail err_invalid("corner vertex out of range") }
+    let vi = corner_verts[corner].to_u64()
+    if vi >= positions.len() { fail err_invalid("corner vertex out of range") }
+    Vec3.from_arr(positions[vi])
+}
+
+priv fn game_ops_build_faces(mesh: MeshData) -> Vec<game_ops_face> fails { FfiError } {
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail err_invalid("non-finite vertex position")
+        }
+    }
+    if (mesh.indices.len() % 3u64) != 0u64 {
+        fail err_invalid("malformed face topology")
+    }
+    let faces = Vec.with_capacity<game_ops_face>(mesh.indices.len() / 3u64)
+    let face_count = mesh.indices.len() / 3u64
+    for f in 0u64..face_count {
+        let start = f * 3u64
+        let a_end = start + 3u64
+        let p0 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start)?
+        let p1 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start + 1u64)?
+        let p2 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start + 2u64)?
+        let sum = Vec3.cross(Vec3.sub(p1, p0), Vec3.sub(p2, p0))
+        let area = Vec3.length(sum) * 0.5f32
+        let normal = match Vec3.try_normalize(sum) {
+            .Some(n) => n,
+            .None => Vec3.unit_z(),
+        }
+        faces.push(game_ops_face { start: start, end: a_end, normal: normal, area: area })
+    }
+    faces
+}
+
+priv fn game_ops_fallback_face_coords(positions: [[f32; 3]], corner_verts: [u32], start: u64, a_end: u64) -> Vec<[f32; 2]> fails { FfiError } {
+    let mut_lo = Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let mut_hi = Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+    for corner in start..a_end {
+        let point = game_ops_point_at(positions, corner_verts, corner)?
+        mut_lo = Vec3.min(mut_lo, point)
+        mut_hi = Vec3.max(mut_hi, point)
+    }
+    let diagonal = Vec3.length(Vec3.sub(mut_hi, mut_lo))
+    let radius = if std.f32.is_finite(diagonal) && diagonal > 0.0f32 { diagonal * 0.5f32 } else { 1.0f32 }
+    let count = a_end - start
+    let coords = Vec.with_capacity<[f32; 2]>(count)
+    for index in 0u64..count {
+        let angle = std.f32.TAU * index.to_f32() / count.to_f32()
+        coords.push([radius * std.f32.cos(angle), radius * std.f32.sin(angle)])
+    }
+    coords
+}
+
+priv fn game_ops_tangent_basis(normal_in: Vec3) -> (Vec3, Vec3) {
+    let normal = match Vec3.try_normalize(normal_in) {
+        .Some(n) => n,
+        .None => Vec3.unit_z(),
+    }
+    let ax = std.f32.abs(normal.x)
+    let ay = std.f32.abs(normal.y)
+    let az = std.f32.abs(normal.z)
+    let helper = if ax <= ay && ax <= az {
+        Vec3.unit_x()
+    } else if ay <= az {
+        Vec3.unit_y()
+    } else {
+        Vec3.unit_z()
+    }
+    let tangent_raw = Vec3.cross(helper, normal)
+    let tangent = match Vec3.try_normalize(tangent_raw) {
+        .Some(v) => v,
+        .None => Vec3.zero(),
+    }
+    let bitangent_raw = Vec3.cross(normal, tangent)
+    let bitangent = match Vec3.try_normalize(bitangent_raw) {
+        .Some(v) => v,
+        .None => Vec3.zero(),
+    }
+    if Vec3.len_sq(tangent) > 0.5f32 && Vec3.len_sq(bitangent) > 0.5f32 {
+        (tangent, bitangent)
+    } else {
+        (Vec3.unit_x(), Vec3.unit_y())
+    }
+}
+
+priv fn game_ops_cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn game_ops_cmp_f32(a: f32, b: f32) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn game_ops_pack_at_scale(dims: Vec<(f64, f64)>, order: Vec<u64>, side: f64, margin: f64, scale: f64) -> Option<Vec<(f64, f64)>> {
+    let placements = Vec.filled<(f64, f64)>(dims.len(), (0.0f64, 0.0f64))
+    let shelves = Vec.new<(f64, f64, f64)>()
+    for oi in 0u64..order.len() {
+        let index = order[oi]
+        let width = dims[index].0 * scale
+        let height = dims[index].1 * scale
+        if width > side || height > side { return .None }
+        let placed = for si in 0u64..shelves.len() {
+            let shelf_y = shelves[si].0
+            let shelf_height = shelves[si].1
+            let next_x = shelves[si].2
+            if height <= shelf_height && next_x + width <= side {
+                placements[index] = (next_x, shelf_y)
+                shelves[si] = (shelf_y, shelf_height, next_x + width + margin)
+                break true
+            }
+        } else { false }
+        if !placed {
+            let y = if shelves.is_empty() {
+                0.0f64
+            } else {
+                let last = shelves.len() - 1u64
+                shelves[last].0 + shelves[last].1 + margin
+            }
+            if y + height > side { return .None }
+            placements[index] = (0.0f64, y)
+            shelves.push((y, height, width + margin))
+        }
+    }
+    .Some(placements)
+}
+
+priv fn game_ops_pack_rects(sizes: Vec<(f32, f32)>, margin: f32) -> (Vec<(f64, f64)>, f64) fails { FfiError } {
+    if sizes.is_empty() { return (Vec.new<(f64, f64)>(), 1.0f64) }
+    if !std.f32.is_finite(margin) || margin < 0.0f32 || margin >= 0.5f32 {
+        fail err_invalid("UV margin must be finite in [0, 0.5)")
+    }
+    let margin_f = margin.to_f64()
+    let side = 1.0f64 - 2.0f64 * margin_f
+    let dims = Vec.with_capacity<(f64, f64)>(sizes.len())
+    let max_dim: f64 = 0.0f64
+    for i in 0u64..sizes.len() {
+        let w = sizes[i].0
+        let h = sizes[i].1
+        if !std.f32.is_finite(w) || !std.f32.is_finite(h) || w < 0.0f32 || h < 0.0f32 {
+            fail err_invalid("invalid UV chart dimensions")
+        }
+        let fw = w.to_f64()
+        let fh = h.to_f64()
+        if fw > max_dim { max_dim = fw }
+        if fh > max_dim { max_dim = fh }
+        dims.push((fw, fh))
+    }
+    let tiny_extent = if max_dim > 0.0f64 { max_dim * 1e-9f64 } else { 1.0f64 }
+    let dims2 = Vec.with_capacity<(f64, f64)>(dims.len())
+    for i in 0u64..dims.len() {
+        let w = if dims[i].0 > 0.0f64 { dims[i].0 } else { tiny_extent }
+        let h = if dims[i].1 > 0.0f64 { dims[i].1 } else { tiny_extent }
+        dims2.push((w, h))
+    }
+    let order = Vec.with_capacity<u64>(dims2.len())
+    for i in 0u64..dims2.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let hb = game_ops_cmp_f64(dims2[b].1, dims2[a].1)
+        if hb is .Equal {
+            let wb = game_ops_cmp_f64(dims2[b].0, dims2[a].0)
+            if wb is .Equal {
+                if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            } else {
+                wb
+            }
+        } else {
+            hb
+        }
+    }
+    let max_extent: f64 = 0.0f64
+    for i in 0u64..dims2.len() {
+        let m = if dims2[i].0 > dims2[i].1 { dims2[i].0 } else { dims2[i].1 }
+        if m > max_extent { max_extent = m }
+    }
+    let high = side / max_extent
+    let chosen = match game_ops_pack_at_scale(dims2, order, side, margin_f, 0.0f64) {
+        .Some(p) => p,
+        .None => fail err_invalid("UV margin is too large to pack charts without overlap"),
+    }
+    let low: f64 = 0.0f64
+    for _iter in 0u64..80u64 {
+        let mid = (low + high) * 0.5f64
+        match game_ops_pack_at_scale(dims2, order, side, margin_f, mid) {
+            .Some(p) => {
+                low = mid
+                chosen = p
+            },
+            .None => {
+                high = mid
+            },
+        }
+    }
+    let shifted = Vec.with_capacity<(f64, f64)>(chosen.len())
+    for i in 0u64..chosen.len() {
+        shifted.push((margin_f + chosen[i].0, margin_f + chosen[i].1))
+    }
+    (shifted, low)
+}
+
+priv fn game_ops_edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+priv fn game_ops_edge_count(mesh: MeshData) -> u64 {
+    if !mesh.edges.is_empty() { return mesh.edges.len() }
+    let seen = Map.new<u64, u8>()
+    if (mesh.indices.len() % 3u64) != 0u64 { return 0u64 }
+    let face_count = mesh.indices.len() / 3u64
+    for f in 0u64..face_count {
+        let a = mesh.indices[f * 3u64]
+        let b = mesh.indices[f * 3u64 + 1u64]
+        let c = mesh.indices[f * 3u64 + 2u64]
+        if a != b {
+            let key = game_ops_edge_key(a, b)
+            if !seen.contains(key) { seen.insert(key, 1u8) }
+        }
+        if b != c {
+            let key = game_ops_edge_key(b, c)
+            if !seen.contains(key) { seen.insert(key, 1u8) }
+        }
+        if c != a {
+            let key = game_ops_edge_key(c, a)
+            if !seen.contains(key) { seen.insert(key, 1u8) }
+        }
+    }
+    seen.len()
+}
+
+priv fn game_ops_domain_from_code(code: u32) -> u32 fails { FfiError } {
+    match code {
+        0u32 | 1u32 | 2u32 | 3u32 => code,
+        _ => fail err_invalid("attribute domain must be 0 point, 1 corner, 2 face or 3 edge"),
+    }
+}
+
+priv fn game_ops_kind_from_code(code: u32) -> u32 fails { FfiError } {
+    match code {
+        0u32 | 1u32 | 2u32 | 3u32 | 4u32 | 5u32 | 6u32 => code,
+        _ => fail err_invalid("attribute kind must be 0 float, 1 int, 2 bool, 3 float2, 4 float vector, 5 float color or 6 byte color"),
+    }
+}
+
+priv fn game_ops_kind_width(kind: u32) -> u64 {
+    match kind {
+        0u32 => 1u64,
+        1u32 => 1u64,
+        2u32 => 1u64,
+        3u32 => 2u64,
+        4u32 => 3u64,
+        5u32 => 4u64,
+        6u32 => 4u64,
+        _ => 0u64,
+    }
+}
+
+priv fn game_ops_domain_count(mesh: MeshData, domain: u32) -> u64 {
+    match domain {
+        0u32 => mesh.positions.len(),
+        1u32 => mesh.indices.len(),
+        2u32 => mesh.indices.len() / 3u64,
+        3u32 => game_ops_edge_count(mesh),
+        _ => 0u64,
+    }
+}
+
+priv fn game_ops_smart_project_uv(mesh: MeshData, angle_deg: f32, margin: f32) -> Vec<[f32; 2]> fails { FfiError } {
+    let faces = game_ops_build_faces(mesh)?
+    let corner_count = mesh.indices.len()
+    if faces.is_empty() {
+        return Vec.filled<[f32; 2]>(corner_count, [0.0f32, 0.0f32])
+    }
+    let edge_faces = Vec.new<Vec<u64>>()
+    let edge_index = Map.new<u64, u64>()
+    for fi in 0u64..faces.len() {
+        let face = faces[fi]
+        let len = face.end - face.start
+        for k in 0u64..len {
+            let a = mesh.indices[face.start + k]
+            let b = mesh.indices[face.start + ((k + 1u64) % len)]
+            if a == b { continue }
+            let key = game_ops_edge_key(a, b)
+            match edge_index.lookup(key) {
+                .Some(eidx) => {
+                    let ei = eidx
+                    let list = edge_faces[ei].clone()
+                    list.push(fi)
+                    edge_faces[ei] = list
+                },
+                .None => {
+                    let ei = edge_faces.len()
+                    let list = Vec.new<u64>()
+                    list.push(fi)
+                    edge_faces.push(list)
+                    edge_index.insert(key, ei)
+                },
+            }
+        }
+    }
+    let cos_threshold = std.f32.clamp(std.f32.cos(angle_deg * (std.f32.PI / 180.0f32)), -1.0f32, 1.0f32)
+    let order = Vec.with_capacity<u64>(faces.len())
+    for i in 0u64..faces.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let c = game_ops_cmp_f32(faces[b].area, faces[a].area)
+        if c is .Equal {
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        } else {
+            c
+        }
+    }
+    let island_of = Vec.filled<u64>(faces.len(), std.u64.MAX)
+    let islands = Vec.new<Vec<u64>>()
+    let stack = Vec.new<u64>()
+    for oi in 0u64..order.len() {
+        let seed = order[oi]
+        if island_of[seed] != std.u64.MAX { continue }
+        let island_id = islands.len()
+        let seed_weight = if faces[seed].area > 0.0f32 { faces[seed].area } else { 1.0f32 }
+        let mut_normal_sum = Vec3.scale(faces[seed].normal, seed_weight)
+        let members = Vec.new<u64>()
+        members.push(seed)
+        island_of[seed] = island_id
+        stack.clear()
+        stack.push(seed)
+        while !stack.is_empty() {
+            let current = stack.pop() ?? 0u64
+            let average = match Vec3.try_normalize(mut_normal_sum) {
+                .Some(v) => v,
+                .None => faces[seed].normal,
+            }
+            let face = faces[current]
+            if face.area <= 1e-20f32 { continue }
+            let len = face.end - face.start
+            for k in 0u64..len {
+                let a = mesh.indices[face.start + k]
+                let b = mesh.indices[face.start + ((k + 1u64) % len)]
+                if a == b { continue }
+                let key = game_ops_edge_key(a, b)
+                match edge_index.lookup(key) {
+                    .Some(eidx) => {
+                        let neighbors_len = edge_faces[eidx].len()
+                        for ni in 0u64..neighbors_len {
+                            let neighbor = edge_faces[eidx][ni]
+                            if island_of[neighbor] != std.u64.MAX { continue }
+                            let candidate = faces[neighbor]
+                            if candidate.area > 1e-20f32 && Vec3.dot(candidate.normal, average) >= cos_threshold - 1e-6f32 {
+                                island_of[neighbor] = island_id
+                                members.push(neighbor)
+                                stack.push(neighbor)
+                                mut_normal_sum = Vec3.add(mut_normal_sum, Vec3.scale(candidate.normal, candidate.area))
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        islands.push(members)
+    }
+    let local = Vec.filled<[f32; 2]>(corner_count, [0.0f32, 0.0f32])
+    let island_corners = Vec.with_capacity<Vec<u64>>(islands.len())
+    let island_origin = Vec.with_capacity<[f32; 2]>(islands.len())
+    let sizes = Vec.with_capacity<(f32, f32)>(islands.len())
+    for ii in 0u64..islands.len() {
+        let members = islands[ii]
+        let mut_normal_sum = Vec3.zero()
+        for mi in 0u64..members.len() {
+            let face = faces[members[mi]]
+            let weight = if face.area > 0.0f32 { face.area } else { 1.0f32 }
+            mut_normal_sum = Vec3.add(mut_normal_sum, Vec3.scale(face.normal, weight))
+        }
+        let normal = match Vec3.try_normalize(mut_normal_sum) {
+            .Some(v) => v,
+            .None => faces[members[0u64]].normal,
+        }
+        let basis = game_ops_tangent_basis(normal)
+        let tangent = basis.0
+        let bitangent = basis.1
+        let mut_lo = [std.f32.INFINITY, std.f32.INFINITY]
+        let mut_hi = [-std.f32.INFINITY, -std.f32.INFINITY]
+        let corners = Vec.new<u64>()
+        for mi in 0u64..members.len() {
+            let face = faces[members[mi]]
+            if face.area <= 1e-12f32 {
+                let fallback = game_ops_fallback_face_coords(mesh.positions.view_of(), mesh.indices.view_of(), face.start, face.end)?
+                for offset in 0u64..(face.end - face.start) {
+                    let corner = face.start + offset
+                    let projected = fallback[offset]
+                    if !std.f32.is_finite(projected[0u64]) || !std.f32.is_finite(projected[1u64]) {
+                        fail err_invalid("non-finite UV projection")
+                    }
+                    local[corner] = projected
+                    if projected[0u64] < mut_lo[0u64] { mut_lo[0u64] = projected[0u64] }
+                    if projected[1u64] < mut_lo[1u64] { mut_lo[1u64] = projected[1u64] }
+                    if projected[0u64] > mut_hi[0u64] { mut_hi[0u64] = projected[0u64] }
+                    if projected[1u64] > mut_hi[1u64] { mut_hi[1u64] = projected[1u64] }
+                    corners.push(corner)
+                }
+                continue
+            }
+            for corner in face.start..face.end {
+                let point = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), corner)?
+                let projected = [Vec3.dot(tangent, point), Vec3.dot(bitangent, point)]
+                if !std.f32.is_finite(projected[0u64]) || !std.f32.is_finite(projected[1u64]) {
+                    fail err_invalid("non-finite UV projection")
+                }
+                local[corner] = projected
+                if projected[0u64] < mut_lo[0u64] { mut_lo[0u64] = projected[0u64] }
+                if projected[1u64] < mut_lo[1u64] { mut_lo[1u64] = projected[1u64] }
+                if projected[0u64] > mut_hi[0u64] { mut_hi[0u64] = projected[0u64] }
+                if projected[1u64] > mut_hi[1u64] { mut_hi[1u64] = projected[1u64] }
+                corners.push(corner)
+            }
+        }
+        let sx = if mut_hi[0u64] - mut_lo[0u64] > 0.0f32 { mut_hi[0u64] - mut_lo[0u64] } else { 0.0f32 }
+        let sy = if mut_hi[1u64] - mut_lo[1u64] > 0.0f32 { mut_hi[1u64] - mut_lo[1u64] } else { 0.0f32 }
+        sizes.push((sx, sy))
+        island_origin.push(mut_lo)
+        island_corners.push(corners)
+    }
+    let packed = game_ops_pack_rects(sizes, margin)?
+    let placements = packed.0
+    let scale = packed.1
+    let uv = Vec.filled<[f32; 2]>(corner_count, [0.0f32, 0.0f32])
+    if placements.len() >= islands.len() {
+        for index in 0u64..islands.len() {
+            let px = placements[index].0
+            let py = placements[index].1
+            let origin = island_origin[index]
+            let corners = island_corners[index]
+            for ci in 0u64..corners.len() {
+                let corner = corners[ci]
+                let ox = (local[corner][0u64] - origin[0u64]).to_f64()
+                let oy = (local[corner][1u64] - origin[1u64]).to_f64()
+                let u = px + ox * scale
+                let v = py + oy * scale
+                if !std.f64.is_finite(u) || !std.f64.is_finite(v) {
+                    fail err_invalid("non-finite UV coordinate")
+                }
+                uv[corner] = [u.to_f32(), v.to_f32()]
+            }
+        }
+    }
+    uv
+}
+
+priv fn game_ops_lightmap_pack_uv(mesh: MeshData, margin: f32) -> Vec<[f32; 2]> fails { FfiError } {
+    let faces = game_ops_build_faces(mesh)?
+    let corner_count = mesh.indices.len()
+    if faces.is_empty() {
+        return Vec.filled<[f32; 2]>(corner_count, [0.0f32, 0.0f32])
+    }
+    let local = Vec.filled<[f32; 2]>(corner_count, [0.0f32, 0.0f32])
+    let corner_lists = Vec.with_capacity<Vec<u64>>(faces.len())
+    let origins = Vec.with_capacity<[f32; 2]>(faces.len())
+    let sizes = Vec.with_capacity<(f32, f32)>(faces.len())
+    for fi in 0u64..faces.len() {
+        let face = faces[fi]
+        let basis = game_ops_tangent_basis(face.normal)
+        let tangent = basis.0
+        let bitangent = basis.1
+        let mut_lo = [std.f32.INFINITY, std.f32.INFINITY]
+        let mut_hi = [-std.f32.INFINITY, -std.f32.INFINITY]
+        let corners = Vec.new<u64>()
+        let has_fallback = face.area <= 1e-12f32
+        let fallback = if has_fallback {
+            game_ops_fallback_face_coords(mesh.positions.view_of(), mesh.indices.view_of(), face.start, face.end)?
+        } else {
+            Vec.new<[f32; 2]>()
+        }
+        for offset in 0u64..(face.end - face.start) {
+            let corner = face.start + offset
+            let projected = if has_fallback {
+                fallback[offset]
+            } else {
+                let point = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), corner)?
+                [Vec3.dot(tangent, point), Vec3.dot(bitangent, point)]
+            }
+            if !std.f32.is_finite(projected[0u64]) || !std.f32.is_finite(projected[1u64]) {
+                fail err_invalid("non-finite UV projection")
+            }
+            local[corner] = projected
+            if projected[0u64] < mut_lo[0u64] { mut_lo[0u64] = projected[0u64] }
+            if projected[1u64] < mut_lo[1u64] { mut_lo[1u64] = projected[1u64] }
+            if projected[0u64] > mut_hi[0u64] { mut_hi[0u64] = projected[0u64] }
+            if projected[1u64] > mut_hi[1u64] { mut_hi[1u64] = projected[1u64] }
+            corners.push(corner)
+        }
+        let width = mut_hi[0u64] - mut_lo[0u64]
+        let height = mut_hi[1u64] - mut_lo[1u64]
+        if height > width {
+            let new_lo = [-mut_hi[1u64], mut_lo[0u64]]
+            let new_hi = [-mut_lo[1u64], mut_hi[0u64]]
+            for ci in 0u64..corners.len() {
+                let corner = corners[ci]
+                let p = local[corner]
+                local[corner] = [-p[1u64], p[0u64]]
+            }
+            origins.push(new_lo)
+            let sx = if new_hi[0u64] - new_lo[0u64] > 0.0f32 { new_hi[0u64] - new_lo[0u64] } else { 0.0f32 }
+            let sy = if new_hi[1u64] - new_lo[1u64] > 0.0f32 { new_hi[1u64] - new_lo[1u64] } else { 0.0f32 }
+            sizes.push((sx, sy))
+        } else {
+            origins.push(mut_lo)
+            sizes.push((if width > 0.0f32 { width } else { 0.0f32 }, if height > 0.0f32 { height } else { 0.0f32 }))
+        }
+        corner_lists.push(corners)
+    }
+    let packed = game_ops_pack_rects(sizes, margin)?
+    let placements = packed.0
+    let scale = packed.1
+    let uv = Vec.filled<[f32; 2]>(corner_count, [0.0f32, 0.0f32])
+    if placements.len() >= faces.len() {
+        for index in 0u64..faces.len() {
+            let px = placements[index].0
+            let py = placements[index].1
+            let origin = origins[index]
+            let corners = corner_lists[index]
+            for ci in 0u64..corners.len() {
+                let corner = corners[ci]
+                let ox = (local[corner][0u64] - origin[0u64]).to_f64()
+                let oy = (local[corner][1u64] - origin[1u64]).to_f64()
+                let u = px + ox * scale
+                let v = py + oy * scale
+                if !std.f64.is_finite(u) || !std.f64.is_finite(v) {
+                    fail err_invalid("non-finite UV coordinate")
+                }
+                uv[corner] = [u.to_f32(), v.to_f32()]
+            }
+        }
+    }
+    uv
+}
+
+// Required CoreBackend backend hook: unwrap a triangle mesh into UVs by method.
+pub fn box_project_uvs(mesh: MeshData, method: str, margin: f32) -> Vec<[f32; 2]> fails { FfiError } {
+    if !std.f32.is_finite(margin) || margin < 0.0f32 || margin >= 0.5f32 || (method != "smart" && method != "angle" && method != "box") {
+        fail err_invalid("UV unwrap got method \"$method\" and margin $margin | fix: pass \"smart\", \"angle\" or \"box\" and a margin from 0 to below 0.5")
+    }
+    if (mesh.indices.len() % 3u64) != 0u64 {
+        fail err_invalid("malformed face topology")
+    }
+    let face_count = mesh.indices.len() / 3u64
+    if face_count == 0u64 { return Vec.new<[f32; 2]>() }
+    let projected = Vec.new<(u64, [f32; 2])>()
+    let bounds_keys = Vec.new<u64>()
+    let bounds_lo = Vec.new<[f32; 2]>()
+    let bounds_hi = Vec.new<[f32; 2]>()
+    for fi in 0u64..face_count {
+        let start = fi * 3u64
+        let p0 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start)?
+        let p1 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start + 1u64)?
+        let p2 = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start + 2u64)?
+        let sum = Vec3.cross(Vec3.sub(p1, p0), Vec3.sub(p2, p0))
+        let normal = match Vec3.try_normalize(sum) {
+            .Some(n) => n,
+            .None => fail err_invalid("a face has zero area, so it cannot be unwrapped | fix: call .merge_by_distance(0.0001) first"),
+        }
+        let ax = std.f32.abs(normal.x)
+        let ay = std.f32.abs(normal.y)
+        let az = std.f32.abs(normal.z)
+        let axis: u64 = if ax >= ay && ax >= az {
+            0u64
+        } else if ay >= az {
+            1u64
+        } else {
+            2u64
+        }
+        let ncomp = if axis == 0u64 { normal.x } else if axis == 1u64 { normal.y } else { normal.z }
+        let sign = if ncomp >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let mut_u = Vec3.zero()
+        let mut_v = Vec3.zero()
+        let chart: u64 = 0u64
+        if method == "angle" {
+            let u_raw = Vec3.sub(p1, p0)
+            mut_u = match Vec3.try_normalize(u_raw) { .Some(v) => v, .None => Vec3.unit_x() }
+            mut_v = Vec3.cross(normal, mut_u)
+            chart = fi
+        } else {
+            if axis == 0u64 {
+                mut_u = Vec3.unit_y()
+                mut_v = Vec3.unit_z()
+            } else if axis == 1u64 {
+                mut_u = Vec3.unit_x()
+                mut_v = Vec3.unit_z()
+            } else {
+                mut_u = Vec3.unit_x()
+                mut_v = Vec3.unit_y()
+            }
+            let flip = if axis == 1u64 { -1.0f32 } else { 1.0f32 }
+            mut_u = Vec3.scale(mut_u, sign * flip)
+            chart = 2u64 * axis + (if sign < 0.0f32 { 1u64 } else { 0u64 })
+        }
+        for corner in 0u64..3u64 {
+            let point = game_ops_point_at(mesh.positions.view_of(), mesh.indices.view_of(), start + corner)?
+            let p = [Vec3.dot(mut_u, point), Vec3.dot(mut_v, point)]
+            let found = for bi in 0u64..bounds_keys.len() {
+                if bounds_keys[bi] == chart {
+                    if p[0u64] < bounds_lo[bi][0u64] { bounds_lo[bi][0u64] = p[0u64] }
+                    if p[1u64] < bounds_lo[bi][1u64] { bounds_lo[bi][1u64] = p[1u64] }
+                    if p[0u64] > bounds_hi[bi][0u64] { bounds_hi[bi][0u64] = p[0u64] }
+                    if p[1u64] > bounds_hi[bi][1u64] { bounds_hi[bi][1u64] = p[1u64] }
+                    break true
+                }
+            } else { false }
+            if !found {
+                bounds_keys.push(chart)
+                bounds_lo.push(p)
+                bounds_hi.push(p)
+            }
+            projected.push((chart, p))
+        }
+    }
+    let order = Vec.with_capacity<u64>(bounds_keys.len())
+    for i in 0u64..bounds_keys.len() { order.push(i) }
+    order.sort_by { a, b =>
+        if bounds_keys[a] < bounds_keys[b] { .Less } else if bounds_keys[a] > bounds_keys[b] { .Greater } else { .Equal }
+    }
+    let n = if method == "box" { 1u64 } else { bounds_keys.len() }
+    let root = std.f32.sqrt(n.to_f32())
+    let cols = std.f64.ceil(root.to_f64()).to_u64()
+    if cols == 0u64 { fail err_invalid("malformed face topology") }
+    let rows = (n + cols - 1u64) / cols
+    let grid_x = cols.to_f32()
+    let grid_y = rows.to_f32()
+    let chart_center_x = Map.new<u64, f32>()
+    let chart_center_y = Map.new<u64, f32>()
+    let chart_mid_x = Map.new<u64, f32>()
+    let chart_mid_y = Map.new<u64, f32>()
+    let chart_scale = Map.new<u64, f32>()
+    for oi in 0u64..order.len() {
+        let bi = order[oi]
+        let chart_key = bounds_keys[bi]
+        let index = if method == "box" { 0u64 } else { oi }
+        let cx = ((index % cols).to_f32() + 0.5f32) / grid_x
+        let cy = ((index / cols).to_f32() + 0.5f32) / grid_y
+        let mx = (bounds_lo[bi][0u64] + bounds_hi[bi][0u64]) * 0.5f32
+        let my = (bounds_lo[bi][1u64] + bounds_hi[bi][1u64]) * 0.5f32
+        let ex = (bounds_hi[bi][0u64] - bounds_lo[bi][0u64]) * grid_x
+        let ey = (bounds_hi[bi][1u64] - bounds_lo[bi][1u64]) * grid_y
+        let max_e = if ex > ey { ex } else { ey }
+        let sc = (1.0f32 - 2.0f32 * margin) / max_e
+        chart_center_x.insert(chart_key, cx)
+        chart_center_y.insert(chart_key, cy)
+        chart_mid_x.insert(chart_key, mx)
+        chart_mid_y.insert(chart_key, my)
+        chart_scale.insert(chart_key, sc)
+    }
+    let uv = Vec.with_capacity<[f32; 2]>(projected.len())
+    for pi in 0u64..projected.len() {
+        let chart = projected[pi].0
+        let p = projected[pi].1
+        let cx = chart_center_x.lookup(chart) ?? 0.0f32
+        let cy = chart_center_y.lookup(chart) ?? 0.0f32
+        let mx = chart_mid_x.lookup(chart) ?? 0.0f32
+        let my = chart_mid_y.lookup(chart) ?? 0.0f32
+        let sc = chart_scale.lookup(chart) ?? 0.0f32
+        uv.push([cx + (p[0u64] - mx) * sc, cy + (p[1u64] - my) * sc])
+    }
+    uv
+}
+
+// ===========================================================================
+// Scene mutation helpers
+// ===========================================================================
+
+priv fn game_ops_resolve_obj_index(st: SceneState, id: u32) -> u64 fails { FfiError } {
+    let .Some(oi) = st.find_object_idx(id) else {
+        fail err_invalid("unknown object id $id")
+    }
+    oi
+}
+
+priv fn game_ops_uv_write(mut mesh: MeshData, name: str, uv: Vec<[f32; 2]>) fails { FfiError } {
+    let corner_count = mesh.indices.len()
+    if uv.len() != corner_count {
+        fail err_invalid("expected one UV per corner")
+    }
+    for i in 0u64..uv.len() {
+        if !std.f32.is_finite(uv[i][0u64]) || !std.f32.is_finite(uv[i][1u64]) {
+            fail err_invalid("expected one finite UV per corner")
+        }
+    }
+    let found = for li in 0u64..mesh.uv_layers.len() {
+        if mesh.uv_layers[li].name == name {
+            mesh.uv_layers[li] = UvLayer { name: name.clone(), uvs: uv.clone() }
+            break true
+        }
+    } else { false }
+    if !found {
+        mesh.uv_layers.push(UvLayer { name: name.clone(), uvs: uv.clone() })
+    }
+}
+
+priv fn game_ops_uv_layer_index(mesh: MeshData, name: str) -> Option<u64> {
+    for i in 0u64..mesh.uv_layers.len() {
+        if mesh.uv_layers[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn game_ops_active_uv_name(mesh: MeshData) -> Option<str> {
+    let idx = mesh.active_uv.to_u64()
+    if idx < mesh.uv_layers.len() {
+        return .Some(mesh.uv_layers[idx].name.clone())
+    }
+    .None
+}
+
+priv fn game_ops_mesh_uv_layers(st: SceneState, id: u32) -> Vec<str> fails { FfiError } {
+    let pair = st.resolve_mesh_obj(id)?
+    let mesh = st.meshes[pair.1]
+    let names = Vec.new<str>()
+    for i in 0u64..mesh.uv_layers.len() {
+        let name = mesh.uv_layers[i].name.clone()
+        if !name.starts_with(".") { names.push(name) }
+    }
+    names
+}
+
+priv fn game_ops_inner_uv_add(mut st: SceneState, id: u32, name: str) -> () fails { FfiError } {
+    let pair = st.resolve_mesh_obj(id)?
+    let mi = pair.1
+    for i in 0u64..st.meshes[mi].uv_layers.len() {
+        if st.meshes[mi].uv_layers[i].name == name {
+            fail err_invalid("UV layer '$name' already exists")
+        }
+    }
+    for i in 0u64..st.meshes[mi].attrs.len() {
+        if st.meshes[mi].attrs[i].name == name {
+            fail err_invalid("UV layer '$name' already exists")
+        }
+    }
+    let corners = st.meshes[mi].indices.len()
+    st.meshes[mi].uv_layers.push(UvLayer {
+        name: name.clone(),
+        uvs: Vec.filled<[f32; 2]>(corners, [0.0f32, 0.0f32]),
+    })
+    st.edited = true
+}
+
+priv fn game_ops_inner_uv_remove(mut st: SceneState, id: u32, name: str) -> () fails { FfiError } {
+    let pair = st.resolve_mesh_obj(id)?
+    let mi = pair.1
+    let .Some(li) = game_ops_uv_layer_index(st.meshes[mi], name) else {
+        fail err_invalid("UV layer '$name' not found")
+    }
+    if name == "UVMap" {
+        fail err_invalid("cannot remove the active or base UV layer")
+    }
+    if li == st.meshes[mi].active_uv.to_u64() || li == st.meshes[mi].render_uv.to_u64() {
+        fail err_invalid("cannot remove the active or base UV layer")
+    }
+    let next = Vec.with_capacity<UvLayer>(st.meshes[mi].uv_layers.len() - 1u64)
+    for i in 0u64..st.meshes[mi].uv_layers.len() {
+        if i != li { next.push(st.meshes[mi].uv_layers[i].clone()) }
+    }
+    st.meshes[mi].uv_layers = next
+    if st.meshes[mi].active_uv.to_u64() > li {
+        st.meshes[mi].active_uv = st.meshes[mi].active_uv - 1u32
+    }
+    if st.meshes[mi].render_uv.to_u64() > li {
+        st.meshes[mi].render_uv = st.meshes[mi].render_uv - 1u32
+    }
+    st.edited = true
+}
+
+priv fn game_ops_inner_uv_set_active(mut st: SceneState, id: u32, name: str, set_render: bool) -> () fails { FfiError } {
+    let pair = st.resolve_mesh_obj(id)?
+    let mi = pair.1
+    let .Some(li) = game_ops_uv_layer_index(st.meshes[mi], name) else {
+        fail err_invalid("UV layer '$name' not found")
+    }
+    st.meshes[mi].active_uv = li.to_u32()
+    if set_render {
+        st.meshes[mi].render_uv = li.to_u32()
+    }
+    st.edited = true
+}
+
+priv fn game_ops_inner_uv_project(mut st: SceneState, id: u32, layer: str, use_smart: bool, angle_deg: f32, margin: f32) -> () fails { FfiError } {
+    let pair = st.resolve_mesh_obj(id)?
+    let mi = pair.1
+    let uv = if use_smart {
+        game_ops_smart_project_uv(st.meshes[mi].clone(), angle_deg, margin)?
+    } else {
+        game_ops_lightmap_pack_uv(st.meshes[mi].clone(), margin)?
+    }
+    let updated = st.meshes[mi].clone()
+    game_ops_uv_write(mut updated, layer, uv)?
+    st.meshes[mi] = updated
+    st.edited = true
+}
+
+priv fn game_ops_mesh_attr_names(st: SceneState, id: u32) -> Vec<str> fails { FfiError } {
+    let pair = st.resolve_mesh_obj(id)?
+    let mesh = st.meshes[pair.1]
+    let names = Vec.new<str>()
+    for i in 0u64..mesh.uv_layers.len() {
+        let name = mesh.uv_layers[i].name.clone()
+        if !name.starts_with(".") && !names.contains(name.clone()) { names.push(name) }
+    }
+    for i in 0u64..mesh.attrs.len() {
+        let name = mesh.attrs[i].name.clone()
+        if !name.starts_with(".") && !names.contains(name.clone()) { names.push(name) }
+    }
+    names
+}
+
+priv fn game_ops_inner_attr_add(mut st: SceneState, id: u32, name: str, domain: u32, kind: u32) -> () fails { FfiError } {
+    let pair = st.resolve_mesh_obj(id)?
+    let mi = pair.1
+    for i in 0u64..st.meshes[mi].uv_layers.len() {
+        if st.meshes[mi].uv_layers[i].name == name {
+            fail err_invalid("attribute '$name' already exists")
+        }
+    }
+    for i in 0u64..st.meshes[mi].attrs.len() {
+        if st.meshes[mi].attrs[i].name == name {
+            fail err_invalid("attribute '$name' already exists")
+        }
+    }
+    let count = game_ops_domain_count(st.meshes[mi].clone(), domain)
+    let total = checked_mul_u64(count, game_ops_kind_width(kind))?
+    match kind {
+        1u32 | 2u32 => {
+            st.meshes[mi].attrs.push(MeshAttr {
+                name: name.clone(),
+                domain: domain,
+                width: 0u32,
+                data_type: kind,
+                floats: Vec.new<f32>(),
+                ints: Vec.filled<i32>(count, 0i32),
+            })
+        },
+        6u32 => {
+            st.meshes[mi].attrs.push(MeshAttr {
+                name: name.clone(),
+                domain: domain,
+                width: 4u32,
+                data_type: 4u32,
+                floats: Vec.new<f32>(),
+                ints: Vec.filled<i32>(total, 0i32),
+            })
+        },
+        5u32 => {
+            st.meshes[mi].attrs.push(MeshAttr {
+                name: name.clone(),
+                domain: domain,
+                width: 4u32,
+                data_type: 3u32,
+                floats: Vec.filled<f32>(total, 0.0f32),
+                ints: Vec.new<i32>(),
+            })
+        },
+        _ => {
+            let width = game_ops_kind_width(kind).to_u32()
+            st.meshes[mi].attrs.push(MeshAttr {
+                name: name.clone(),
+                domain: domain,
+                width: width,
+                data_type: 0u32,
+                floats: Vec.filled<f32>(total, 0.0f32),
+                ints: Vec.new<i32>(),
+            })
+        },
+    }
+    st.edited = true
+}
+
+priv fn game_ops_inner_attr_remove(mut st: SceneState, id: u32, name: str) -> () fails { FfiError } {
+    let pair = st.resolve_mesh_obj(id)?
+    let mi = pair.1
+    let next = Vec.with_capacity<MeshAttr>(st.meshes[mi].attrs.len())
+    let removed = false
+    for i in 0u64..st.meshes[mi].attrs.len() {
+        if st.meshes[mi].attrs[i].name == name {
+            removed = true
+        } else {
+            next.push(st.meshes[mi].attrs[i].clone())
+        }
+    }
+    if !removed {
+        fail err_invalid("attribute '$name' not found")
+    }
+    st.meshes[mi].attrs = next
+    st.edited = true
+}
+
+priv fn game_ops_inner_attr_set_colors(mut st: SceneState, id: u32, name: str, domain: u32, move rgba: Vec<f32>, count: u64) -> () fails { FfiError } {
+    let pair = st.resolve_mesh_obj(id)?
+    let mi = pair.1
+    let expected = game_ops_domain_count(st.meshes[mi].clone(), domain)
+    if count != expected {
+        fail err_invalid("expected $expected color elements for this domain, got $count")
+    }
+    if rgba.len() != count * 4u64 {
+        fail err_invalid("color buffer size overflow")
+    }
+    for i in 0u64..rgba.len() {
+        if !std.f32.is_finite(rgba[i]) {
+            fail err_invalid("color values must be finite")
+        }
+    }
+    let found = for i in 0u64..st.meshes[mi].attrs.len() {
+        if st.meshes[mi].attrs[i].name == name {
+            st.meshes[mi].attrs[i] = MeshAttr {
+                name: name.clone(),
+                domain: domain,
+                width: 4u32,
+                data_type: 3u32,
+                floats: rgba.clone(),
+                ints: Vec.new<i32>(),
+            }
+            break true
+        }
+    } else { false }
+    if !found {
+        st.meshes[mi].attrs.push(MeshAttr {
+            name: name.clone(),
+            domain: domain,
+            width: 4u32,
+            data_type: 3u32,
+            floats: rgba.clone(),
+            ints: Vec.new<i32>(),
+        })
+    }
+    st.edited = true
+}
+
+priv fn game_ops_color_values(mesh: MeshData, name: str) -> Vec<f32> fails { FfiError } {
+    let .Some(ai) = mesh.find_attr(name) else {
+        fail err_invalid("color attribute '$name' not found")
+    }
+    let attr = mesh.attrs[ai]
+    if attr.data_type == 3u32 || attr.data_type == 5u32 {
+        return attr.floats.clone()
+    }
+    if attr.data_type == 4u32 || attr.data_type == 6u32 {
+        if (attr.ints.len() % 4u64) != 0u64 {
+            fail err_invalid("attribute '$name' is not a color attribute")
+        }
+        let values = Vec.with_capacity<f32>(attr.ints.len())
+        let chunks = attr.ints.len() / 4u64
+        for ci in 0u64..chunks {
+            let base = ci * 4u64
+            let r = attr.ints[base].to_u8()
+            let g = attr.ints[base + 1u64].to_u8()
+            let b = attr.ints[base + 2u64].to_u8()
+            let a = attr.ints[base + 3u64].to_u8()
+            values.push(srgb_to_linear_u8(r))
+            values.push(srgb_to_linear_u8(g))
+            values.push(srgb_to_linear_u8(b))
+            values.push(a.to_f32() / 255.0f32)
+        }
+        return values
+    }
+    fail err_invalid("attribute '$name' is not a color attribute")
+}
+
+priv fn game_ops_inner_attr_read_colors(st: SceneState, id: u32, name: str) -> Vec<f32> fails { FfiError } {
+    let pair = st.resolve_mesh_obj(id)?
+    let mesh = st.meshes[pair.1]
+    game_ops_color_values(mesh, name)?
+}
+
+priv fn game_ops_inner_set_material_slot(mut st: SceneState, id: u32, slot: u32, mat_id: u32) -> () fails { FfiError } {
+    let oi = game_ops_resolve_obj_index(st, id)?
+    if mat_id != BA_INVALID_ID {
+        let .Some(_) = st.find_material_idx(mat_id) else {
+            fail err_invalid("unknown material id")
+        }
+    }
+    let len = st.objects[oi].materials.len()
+    let s = slot.to_u64()
+    if s < len {
+        st.objects[oi].materials[s] = mat_id
+    } else if s == len {
+        st.objects[oi].materials.push(mat_id)
+    } else {
+        fail err_invalid("material slot $slot is past the end of $len slots")
+    }
+    st.edited = true
+}
+
+priv fn game_ops_inner_clear_materials(mut st: SceneState, id: u32) -> () fails { FfiError } {
+    let oi = game_ops_resolve_obj_index(st, id)?
+    st.objects[oi].materials = Vec.new<u32>()
+    st.edited = true
+}
+
+priv fn game_ops_resolve_image_file(st: SceneState, raw: str) -> str needs { FfiOs } {
+    if raw.starts_with("//") {
+        let rel = raw[2u64..raw.len()].clone()
+        match st.source_path {
+            .Some(scene_path) => match path_parent(scene_path) {
+                .Some(parent) => {
+                    if !parent.is_empty() { return path_join(parent, rel) }
+                    return resolve_host_path(rel)
+                },
+                .None => return resolve_host_path(rel),
+            },
+            .None => return resolve_host_path(rel),
+        }
+    }
+    if path_is_abs(raw) { return raw.clone() }
+    resolve_host_path(raw)
+}
+
+priv fn game_ops_pack_image_mut(mut st: SceneState, id: u32) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let .Some(ii) = st.find_image_idx(id) else {
+        fail err_invalid("unknown image")
+    }
+    if st.images[ii].packed { return }
+    let source = match st.images[ii].source_path {
+        .Some(p) => p,
+        .None => "",
+    }
+    if !source.is_empty() {
+        let resolved = game_ops_resolve_image_file(st, source)
+        let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(resolved.clone())
+        match read_res {
+            .Ok(_) => {},
+            .Err(e) => fail err_io_at(resolved, e),
+        }
+    } else {
+        let is_external = match st.images[ii].pixels {
+            .External => true,
+            _ => false,
+        }
+        if is_external {
+            fail err_invalid("image has no pixel data or file path")
+        }
+        st.images[ii].packed = true
+        st.edited = true
+        return
+    }
+    st.images[ii].packed = true
+    st.edited = true
+}
+
+priv fn game_ops_inner_image_save(st: SceneState, id: u32, path: str, fmt: str) needs { MediaBackend } fails { FfiError } {
+    let .Some(ii) = st.find_image_idx(id) else {
+        fail err_invalid("unknown image")
+    }
+    let img = st.images[ii].clone()
+    let is_udim = match img.pixels {
+        .Udim { tiles } => {
+            let _ = tiles
+            true
+        },
+        _ => false,
+    }
+    if is_udim {
+        fail err_invalid("cannot save a tiled image directly")
+    }
+    MediaBackend.save_image_ex(img, path, fmt, 0u32)?
+}
+
+priv fn game_ops_remap_image_paths(mut st: SceneState, from_dir: Option<str>, to_dir: str) -> () {
+    for i in 0u64..st.images.len() {
+        let src = match st.images[i].source_path {
+            .Some(p) => p,
+            .None => continue,
+        }
+        if !src.starts_with("//") { continue }
+        let rel = src[2u64..src.len()].clone()
+        let from_base = match from_dir {
+            .Some(d) => d,
+            .None => "",
+        }
+        let abs = if from_base.is_empty() { rel.clone() } else { path_join(from_base, rel) }
+        let new_rel = if to_dir.is_empty() {
+            path_normalize(abs)
+        } else {
+            path_relative(to_dir, abs)
+        }
+        let mut_path = "//"
+        mut_path.push(new_rel)
+        st.images[i].source_path = .Some(mut_path)
+    }
+}
+
+priv fn game_ops_inner_save_blend(mut st: SceneState, path: str, flags: u32) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend } fails { FfiError } {
+    let relative_remap = (flags & 1u32) != 0u32
+    let autopack = (flags & 2u32) != 0u32
+    let compress = (flags & 4u32) != 0u32
+    let do_copy = (flags & 8u32) != 0u32
+    if st.is_engine {
+        engine_persist_sim_sources_for_save(mut st, path, do_copy)?
+    }
+    if autopack {
+        for i in 0u64..st.images.len() {
+            if !st.images[i].packed {
+                let iid = st.images[i].id
+                game_ops_pack_image_mut(mut st, iid)?
+            }
+        }
+    }
+    let to_dir = match path_parent(path) {
+        .Some(d) => {
+            if d.is_empty() { "" } else { d }
+        },
+        .None => "",
+    }
+    let from_dir: Option<str> = match st.source_path {
+        .Some(old) => match path_parent(old) {
+            .Some(d) => {
+                if d.is_empty() { .None } else { .Some(d) }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let snapshot = st.clone()
+    if relative_remap {
+        let differs = match from_dir {
+            .Some(d) => d != to_dir,
+            .None => !to_dir.is_empty(),
+        }
+        if differs {
+            game_ops_remap_image_paths(mut snapshot, from_dir, to_dir)
+        }
+    }
+    let bytes = CoreBackend.save_blend_bytes(snapshot, compress)?
+    let wr_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, bytes)
+    match wr_res {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_at(path, e),
+    }
+    if !do_copy {
+        if relative_remap {
+            st = snapshot.clone()
+        }
+        st.source_path = .Some(path.clone())
+        st.source_bytes = .Some(bytes.clone())
+        st.edited = false
+    }
+}
+
+priv fn game_ops_inner_export(st: SceneState, path: str, opts: ExportAssetOptions) needs { CoreBackend } fails { FfiError } {
+    CoreBackend.export_asset_ex(st, path, opts)?
+}
+
+priv fn game_ops_purge_pass(mut st: SceneState) -> u64 {
+    let used_mesh = Map.new<u32, u8>()
+    let used_mat = Map.new<u32, u8>()
+    let used_img = Map.new<u32, u8>()
+    let used_curve = Map.new<u32, u8>()
+    let used_pc = Map.new<u32, u8>()
+    let used_light = Map.new<u32, u8>()
+    let used_cam = Map.new<u32, u8>()
+    let used_arm = Map.new<u32, u8>()
+    for oi in 0u64..st.objects.len() {
+        let kind = st.objects[oi].kind
+        if st.objects[oi].data_id is .Some(did) {
+            if kind == BA_OBJ_MESH {
+                used_mesh.insert(did, 1u8)
+            } else if kind == BA_OBJ_CURVE {
+                used_curve.insert(did, 1u8)
+            } else if kind == BA_OBJ_POINTCLOUD {
+                used_pc.insert(did, 1u8)
+            } else if kind == BA_OBJ_LIGHT {
+                used_light.insert(did, 1u8)
+            } else if kind == BA_OBJ_CAMERA {
+                used_cam.insert(did, 1u8)
+            } else if kind == BA_OBJ_ARMATURE {
+                used_arm.insert(did, 1u8)
+            }
+        }
+        for mi in 0u64..st.objects[oi].materials.len() {
+            used_mat.insert(st.objects[oi].materials[mi], 1u8)
+        }
+    }
+    if st.active_camera is .Some(cid) {
+        used_cam.insert(cid, 1u8)
+    }
+    for si in 0u64..st.shots.len() {
+        let cid = st.shots[si].camera_id
+        if cid != 0u32 && cid != BA_INVALID_ID { used_cam.insert(cid, 1u8) }
+    }
+    for ci in 0u64..st.curves.len() {
+        let mid = st.curves[ci].material
+        if mid != 0u32 && mid != BA_INVALID_ID { used_mat.insert(mid, 1u8) }
+    }
+    for pi in 0u64..st.pointclouds.len() {
+        for mi in 0u64..st.pointclouds[pi].materials.len() {
+            used_mat.insert(st.pointclouds[pi].materials[mi], 1u8)
+        }
+        if st.pointclouds[pi].instance_mesh is .Some(name) {
+            for mi in 0u64..st.meshes.len() {
+                if st.meshes[mi].name == name {
+                    used_mesh.insert(st.meshes[mi].id, 1u8)
+                }
+            }
+        }
+    }
+    for mi in 0u64..st.materials.len() {
+        for si in 0u64..st.materials[mi].maps.len() {
+            if st.materials[mi].maps[si].image_id is .Some(img_id) {
+                used_img.insert(img_id, 1u8)
+            }
+        }
+        for ni in 0u64..st.materials[mi].graph.nodes.len() {
+            let keys = st.materials[mi].graph.nodes[ni].params.keys_view()
+            for ki in 0u64..keys.len() {
+                let key = keys[ki].clone()
+                if st.materials[mi].graph.nodes[ni].params.lookup(key) is .Some(val) {
+                    match val {
+                        .ImageId { id } => {
+                            used_img.insert(id, 1u8)
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    let removed: u64 = 0u64
+    let next_meshes = Vec.with_capacity<MeshData>(st.meshes.len())
+    for i in 0u64..st.meshes.len() {
+        let keep = st.meshes[i].use_fake_user || st.meshes[i].users > 0u32 || used_mesh.contains(st.meshes[i].id)
+        if keep {
+            next_meshes.push(st.meshes[i].clone())
+        } else {
+            removed += 1u64
+        }
+    }
+    if st.meshes.len() != next_meshes.len() { st.meshes = next_meshes }
+    let next_mats = Vec.with_capacity<MaterialData>(st.materials.len())
+    for i in 0u64..st.materials.len() {
+        let keep = used_mat.contains(st.materials[i].id) || st.materials[i].users > 0u32
+        if keep {
+            next_mats.push(st.materials[i].clone())
+        } else {
+            removed += 1u64
+        }
+    }
+    if st.materials.len() != next_mats.len() { st.materials = next_mats }
+    let next_imgs = Vec.with_capacity<ImageData>(st.images.len())
+    for i in 0u64..st.images.len() {
+        if used_img.contains(st.images[i].id) {
+            next_imgs.push(st.images[i].clone())
+        } else {
+            removed += 1u64
+        }
+    }
+    if st.images.len() != next_imgs.len() { st.images = next_imgs }
+    let next_curves = Vec.with_capacity<CurveData>(st.curves.len())
+    for i in 0u64..st.curves.len() {
+        if used_curve.contains(st.curves[i].id) {
+            next_curves.push(st.curves[i].clone())
+        } else {
+            removed += 1u64
+        }
+    }
+    if st.curves.len() != next_curves.len() { st.curves = next_curves }
+    let next_pcs = Vec.with_capacity<PointCloudData>(st.pointclouds.len())
+    for i in 0u64..st.pointclouds.len() {
+        let keep = used_pc.contains(st.pointclouds[i].id) || st.pointclouds[i].users > 0u32
+        if keep {
+            next_pcs.push(st.pointclouds[i].clone())
+        } else {
+            removed += 1u64
+        }
+    }
+    if st.pointclouds.len() != next_pcs.len() { st.pointclouds = next_pcs }
+    let next_lights = Vec.with_capacity<LightData>(st.lights.len())
+    for i in 0u64..st.lights.len() {
+        let keep = !st.is_engine || used_light.contains(st.lights[i].id)
+        if keep {
+            next_lights.push(st.lights[i].clone())
+        } else {
+            removed += 1u64
+        }
+    }
+    if st.lights.len() != next_lights.len() { st.lights = next_lights }
+    let next_cams = Vec.with_capacity<CameraData>(st.cameras.len())
+    for i in 0u64..st.cameras.len() {
+        if used_cam.contains(st.cameras[i].id) {
+            next_cams.push(st.cameras[i].clone())
+        } else {
+            removed += 1u64
+        }
+    }
+    if st.cameras.len() != next_cams.len() { st.cameras = next_cams }
+    let next_arms = Vec.with_capacity<ArmatureData>(st.armatures.len())
+    for i in 0u64..st.armatures.len() {
+        if used_arm.contains(st.armatures[i].id) {
+            next_arms.push(st.armatures[i].clone())
+        } else {
+            removed += 1u64
+        }
+    }
+    if st.armatures.len() != next_arms.len() { st.armatures = next_arms }
+    removed
+}
+
+priv fn game_ops_purge_orphans_all(mut st: SceneState) -> u64 {
+    let total: u64 = 0u64
+    while true {
+        let n = game_ops_purge_pass(mut st)
+        if n == 0u64 { break }
+        total += n
+    }
+    if total > 0u64 { st.edited = true }
+    total
+}
+
+priv struct game_ops_mesh_read_plan {
+    priv found: BaMeshInfo
+    priv positions: Vec<f32>
+    priv uvs: Vec<f32>
+    priv face_offsets: Vec<u32>
+    priv corner_points: Vec<u32>
+    priv face_materials: Vec<u32>
+    priv face_flat: Vec<u8>
+    priv triangles: Vec<u32>
+    priv triangle_faces: Vec<u32>
+    priv sharp_edges: Vec<u32>
+}
+
+priv fn game_ops_mesh_removed(mesh: MeshData) -> bool {
+    match mesh.idprops.lookup("baku_removed") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn game_ops_material_slot_index(slots: [u32], raw: u32) -> u32 {
+    if raw == BA_INVALID_ID { return 0u32 }
+    for i in 0u64..slots.len() {
+        if slots[i] == raw { return i.to_u32() }
+    }
+    if raw.to_u64() < slots.len() { return raw }
+    0u32
+}
+
+priv fn game_ops_mesh_topology(mesh: MeshData) -> (u64, u64, u64) fails { FfiError } {
+    let faces = mesh.face_count()
+    let corners = mesh.corner_count()
+    let tris: u64 = 0u64
+    if mesh.face_offsets.len() >= 2u64 {
+        if mesh.face_offsets[0u64] != 0u32 {
+            fail err_invalid("malformed face topology")
+        }
+        if mesh.corner_verts.len() != corners {
+            fail err_invalid("malformed face topology")
+        }
+        for f in 0u64..faces {
+            let start = mesh.face_offsets[f].to_u64()
+            let end = mesh.face_offsets[f + 1u64].to_u64()
+            if end < start || end > corners {
+                fail err_invalid("malformed face topology")
+            }
+            if (end - start) >= 3u64 {
+                tris += end - start - 2u64
+            }
+        }
+    } else {
+        if (mesh.indices.len() % 3u64) != 0u64 {
+            fail err_invalid("malformed face topology")
+        }
+        tris = mesh.indices.len() / 3u64
+    }
+    (faces, corners, tris)
+}
+
+priv fn game_ops_build_mesh_read(st: SceneState, id: u32, room: BaMeshInfo, evaluated: u32) -> game_ops_mesh_read_plan needs { CoreBackend } fails { FfiError } {
+    if !st.is_engine {
+        fail err_invalid("reading a mesh needs an engine-backed scene: use `ba run` or ba_scene_open_native")
+    }
+    let pair = st.resolve_mesh_obj(id)?
+    if game_ops_mesh_removed(st.meshes[pair.1]) {
+        fail err_invalid("mesh has been removed")
+    }
+    let slots = st.objects[pair.0].materials.clone()
+    let world = st.world_matrix(id)?
+    let mesh = if evaluated != 0u32 {
+        CoreBackend.eval_mesh(st, id)?
+    } else {
+        st.meshes[pair.1].clone()
+    }
+    if game_ops_mesh_removed(mesh) {
+        fail err_invalid("mesh has been removed")
+    }
+    let topology = game_ops_mesh_topology(mesh)?
+    let faces = topology.0
+    let corners = topology.1
+    let tri_count = topology.2
+    let points = mesh.positions.len()
+    let sharp_pairs = Vec.new<u32>()
+    if !mesh.edges.is_empty() {
+        for i in 0u64..mesh.edges.len() {
+            if i < mesh.sharp_edges.len() && mesh.sharp_edges[i] {
+                let edge = mesh.edges[i]
+                sharp_pairs.push(edge[0u64].to_u32())
+                sharp_pairs.push(edge[1u64].to_u32())
+            }
+        }
+    }
+    let sharp_count = sharp_pairs.len() / 2u64
+    let uv_pairs = Vec.new<[f32; 2]>()
+    let active = mesh.active_uv.to_u64()
+    if active < mesh.uv_layers.len() {
+        let layer = mesh.uv_layers[active]
+        for i in 0u64..layer.uvs.len() { uv_pairs.push(layer.uvs[i]) }
+    }
+    let uv_count = uv_pairs.len()
+    let found = BaMeshInfo {
+        struct_size: room.struct_size,
+        reserved: 0u32,
+        points: points,
+        corners: corners,
+        faces: faces,
+        triangles: tri_count,
+        sharp_edges: sharp_count,
+        uvs: uv_count,
+        matrix_world: world.m,
+    }
+    let positions = Vec.with_capacity<f32>(points * 3u64)
+    for i in 0u64..points {
+        let p = mesh.positions[i]
+        positions.push(p[0u64])
+        positions.push(p[1u64])
+        positions.push(p[2u64])
+    }
+    let uvs = Vec.with_capacity<f32>(uv_count * 2u64)
+    for i in 0u64..uv_count {
+        uvs.push(uv_pairs[i][0u64])
+        uvs.push(uv_pairs[i][1u64])
+    }
+    let face_offsets = Vec.with_capacity<u32>(faces + 1u64)
+    let corner_points = Vec.with_capacity<u32>(corners)
+    if mesh.face_offsets.len() >= 2u64 {
+        for f in 0u64..=faces {
+            face_offsets.push(mesh.face_offsets[f])
+        }
+        for i in 0u64..corners {
+            corner_points.push(mesh.corner_verts[i])
+        }
+    } else {
+        for f in 0u64..=faces {
+            face_offsets.push((f * 3u64).to_u32())
+        }
+        for i in 0u64..corners {
+            corner_points.push(mesh.indices[i])
+        }
+    }
+    let face_materials = Vec.with_capacity<u32>(faces)
+    for f in 0u64..faces {
+        let raw = if f < mesh.material_indices.len() { mesh.material_indices[f] } else { 0u32 }
+        face_materials.push(game_ops_material_slot_index(slots.view_of(), raw))
+    }
+    let face_flat = Vec.with_capacity<u8>(faces)
+    for f in 0u64..faces {
+        if f < mesh.sharp_faces.len() && mesh.sharp_faces[f] {
+            face_flat.push(1u8)
+        } else {
+            face_flat.push(0u8)
+        }
+    }
+    let triangles = Vec.with_capacity<u32>(tri_count * 3u64)
+    let triangle_faces = Vec.with_capacity<u32>(tri_count)
+    if mesh.face_offsets.len() >= 2u64 {
+        for f in 0u64..faces {
+            let start = mesh.face_offsets[f]
+            let end = mesh.face_offsets[f + 1u64]
+            let span = end - start
+            if span >= 3u32 {
+                let k = 1u32
+                while k + 1u32 < span {
+                    triangles.push(start)
+                    triangles.push(start + k)
+                    triangles.push(start + k + 1u32)
+                    triangle_faces.push(f.to_u32())
+                    k += 1u32
+                }
+            }
+        }
+    } else {
+        for f in 0u64..faces {
+            let base = (f * 3u64).to_u32()
+            triangles.push(base)
+            triangles.push(base + 1u32)
+            triangles.push(base + 2u32)
+            triangle_faces.push(f.to_u32())
+        }
+    }
+    game_ops_mesh_read_plan {
+        found: found,
+        positions: positions,
+        uvs: uvs,
+        face_offsets: face_offsets,
+        corner_points: corner_points,
+        face_materials: face_materials,
+        face_flat: face_flat,
+        triangles: triangles,
+        triangle_faces: triangle_faces,
+        sharp_edges: sharp_pairs,
+    }
+}
+
+priv fn game_ops_inner_bake(mut st: SceneState, target_id: u32, sources: Vec<u32>, move opts: game_ops_bake_opts) needs { RenderBackend } fails { FfiError } {
+    let target_pair = st.resolve_mesh_obj(target_id)?
+    if st.meshes[target_pair.1].face_count() == 0u64 {
+        fail err_invalid("bake target has no faces")
+    }
+    let seen = Map.new<u32, u8>()
+    for i in 0u64..sources.len() {
+        let sid = sources[i]
+        if sid == target_id { fail err_invalid("bake source cannot be the target") }
+        if seen.contains(sid) { fail err_invalid("bake sources must be distinct") }
+        let _ = st.resolve_mesh_obj(sid)?
+        seen.insert(sid, 1u8)
+    }
+    match opts.cage_object {
+        .Some(name) => match st.find_object_by_name(name) {
+            .Some(_) => {},
+            .None => fail err_invalid("unknown bake cage object '$name'"),
+        },
+        .None => {},
+    }
+    let requested_image_name = opts.image_name.clone()
+    let req = CyclesBakeRequest {
+        target_id: target_id,
+        sources: sources.clone(),
+        pass_type: opts.pass,
+        pass_filter: opts.pass_filter,
+        width: opts.width,
+        height: opts.height,
+        samples: opts.samples,
+        margin: opts.margin,
+        frame: opts.frame,
+        device: opts.device,
+        uv_layer: opts.uv_layer,
+        normal_swizzle: opts.normal_swizzle,
+        cage_extrusion: opts.cage_extrusion,
+        max_ray_distance: opts.max_ray_distance,
+        clear_image: opts.clear_image,
+        material_slots: opts.material_slots,
+        out_path: opts.path,
+        image_name: opts.image_name,
+    }
+    let baked = RenderBackend.bake_cycles(st, req)?
+    match baked {
+        .Some(img) => {
+            let id = st.alloc_img_id()?
+            let stored = img
+            stored.id = id
+            if stored.name.is_empty() {
+                match requested_image_name {
+                    .Some(name) => {
+                        stored.name = name.clone()
+                    },
+                    .None => {},
+                }
+            }
+            st.images.push(stored)
+            st.edited = true
+        },
+        .None => {},
+    }
+}
+
+// ===========================================================================
+// C ABI impls (22)
+// ===========================================================================
+
+pub fn impl_ba_mesh_uv_layers(scene: u64, id: u32, out: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_mesh_uv_layers(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let names = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_nul_list_buf(names.view_of(), out, cap, out_len)?
+}
+
+pub fn impl_ba_mesh_uv_add(scene: u64, id: u32, name: u64) needs { FfiOs } fails { FfiError } {
+    let layer = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_uv_add(mut st, id, layer)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_mesh_uv_remove(scene: u64, id: u32, name: u64) needs { FfiOs } fails { FfiError } {
+    let layer = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_uv_remove(mut st, id, layer)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_mesh_uv_set_active(scene: u64, id: u32, name: u64, set_render: u32) needs { FfiOs } fails { FfiError } {
+    let layer = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_uv_set_active(mut st, id, layer, set_render != 0u32)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn game_ops_smart_project_locked(mut st: SceneState, id: u32, requested: Option<str>, angle_deg: f32, margin: f32) -> () fails { FfiError } {
+    let layer = match requested {
+        .Some(n) => n,
+        .None => {
+            let pair = st.resolve_mesh_obj(id)?
+            match game_ops_active_uv_name(st.meshes[pair.1].clone()) {
+                .Some(n) => n,
+                .None => "UVMap",
+            }
+        },
+    }
+    game_ops_inner_uv_project(mut st, id, layer, true, angle_deg, margin)?
+}
+
+pub fn impl_ba_mesh_uv_smart_project(scene: u64, id: u32, name: u64, angle_deg: f32, island_margin: f32) needs { FfiOs } fails { FfiError } {
+    if !std.f32.is_finite(angle_deg) || angle_deg <= 0.0f32 || angle_deg > 180.0f32 {
+        fail err_invalid("smart project angle must be finite in (0, 180]")
+    }
+    if !std.f32.is_finite(island_margin) || island_margin < 0.0f32 || island_margin >= 0.5f32 {
+        fail err_invalid("island margin must be finite in [0, 0.5)")
+    }
+    let requested = read_text_opt(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_smart_project_locked(mut st, id, requested, angle_deg, island_margin)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn game_ops_lightmap_locked(mut st: SceneState, id: u32, requested: Option<str>, margin: f32) -> () fails { FfiError } {
+    let layer = match requested {
+        .Some(n) => n,
+        .None => {
+            let pair = st.resolve_mesh_obj(id)?
+            match game_ops_active_uv_name(st.meshes[pair.1].clone()) {
+                .Some(n) => n,
+                .None => "Lightmap",
+            }
+        },
+    }
+    game_ops_inner_uv_project(mut st, id, layer, false, 0.0f32, margin)?
+}
+
+pub fn impl_ba_mesh_uv_lightmap_pack(scene: u64, id: u32, name: u64, margin: f32) needs { FfiOs } fails { FfiError } {
+    if !std.f32.is_finite(margin) || margin < 0.0f32 || margin >= 0.5f32 {
+        fail err_invalid("lightmap margin must be finite in [0, 0.5)")
+    }
+    let requested = read_text_opt(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_lightmap_locked(mut st, id, requested, margin)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_mesh_attr_names(scene: u64, id: u32, out: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_mesh_attr_names(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let names = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_nul_list_buf(names.view_of(), out, cap, out_len)?
+}
+
+pub fn impl_ba_mesh_attr_add(scene: u64, id: u32, name: u64, domain: u32, kind: u32) needs { FfiOs } fails { FfiError } {
+    let attr_name = read_text(name)?
+    let domain_code = game_ops_domain_from_code(domain)?
+    let kind_code = game_ops_kind_from_code(kind)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_attr_add(mut st, id, attr_name, domain_code, kind_code)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_mesh_attr_remove(scene: u64, id: u32, name: u64) needs { FfiOs } fails { FfiError } {
+    let attr_name = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_attr_remove(mut st, id, attr_name)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_mesh_attr_set_colors(scene: u64, id: u32, name: u64, domain: u32, rgba: u64, count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let attr_name = read_text(name)?
+    let domain_code = game_ops_domain_from_code(domain)?
+    let len = checked_mul_u64(count, 4u64)?
+    let data = read_f32_slice(rgba, len)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_attr_set_colors(mut st, id, attr_name, domain_code, data, count)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_mesh_attr_read_colors(scene: u64, id: u32, name: u64, out_rgba: u64, cap_floats: u64, out_floats: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let attr_name = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_attr_read_colors(st, id, attr_name)
+    scene_put(s_idx, s_bid, move st)
+    let values = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    let needed = values.len()
+    write_out_u64(out_floats, needed)?
+    if needed == 0u64 { return }
+    if out_rgba == 0u64 || cap_floats < needed {
+        fail err_too_small("output buffer too small: need $needed floats, have $cap_floats")
+    }
+    write_f32_slice(out_rgba, values.view_of())?
+}
+
+pub fn impl_ba_mesh_read(
+    scene: u64,
+    id: u32,
+    evaluated: u32,
+    info: u64,
+    positions: u64,
+    uvs: u64,
+    face_offsets: u64,
+    corner_points: u64,
+    face_materials: u64,
+    face_flat: u64,
+    triangles: u64,
+    triangle_faces: u64,
+    sharp_edges: u64,
+) needs { std.Unsafe, FfiOs, CoreBackend } fails { FfiError } {
+    let room = read_BaMeshInfo(info)?
+    if room.struct_size != 120u32 {
+        fail err_invalid("BaMeshInfo has an unknown size")
+    }
+    if evaluated > 1u32 || room.reserved != 0u32 {
+        fail err_invalid("expected evaluated 0 or 1 and reserved 0")
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_build_mesh_read(st, id, room, evaluated)
+    scene_put(s_idx, s_bid, move st)
+    let plan = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_BaMeshInfo(info, plan.found)?
+    if positions != 0u64 && room.points < plan.found.points {
+        fail err_too_small("the mesh has ${plan.found.points} points, there is room for ${room.points}")
+    }
+    if uvs != 0u64 && room.uvs < plan.found.uvs {
+        fail err_too_small("the mesh has ${plan.found.uvs} uvs, there is room for ${room.uvs}")
+    }
+    if corner_points != 0u64 && room.corners < plan.found.corners {
+        fail err_too_small("the mesh has ${plan.found.corners} corners, there is room for ${room.corners}")
+    }
+    if (face_offsets != 0u64 || face_materials != 0u64 || face_flat != 0u64) && room.faces < plan.found.faces {
+        fail err_too_small("the mesh has ${plan.found.faces} faces, there is room for ${room.faces}")
+    }
+    if (triangles != 0u64 || triangle_faces != 0u64) && room.triangles < plan.found.triangles {
+        fail err_too_small("the mesh has ${plan.found.triangles} triangles, there is room for ${room.triangles}")
+    }
+    if sharp_edges != 0u64 && room.sharp_edges < plan.found.sharp_edges {
+        fail err_too_small("the mesh has ${plan.found.sharp_edges} sharp_edges, there is room for ${room.sharp_edges}")
+    }
+    if positions != 0u64 { write_f32_slice(positions, plan.positions.view_of())? }
+    if uvs != 0u64 { write_f32_slice(uvs, plan.uvs.view_of())? }
+    if face_offsets != 0u64 { write_u32_slice(face_offsets, plan.face_offsets.view_of())? }
+    if corner_points != 0u64 { write_u32_slice(corner_points, plan.corner_points.view_of())? }
+    if face_materials != 0u64 { write_u32_slice(face_materials, plan.face_materials.view_of())? }
+    if face_flat != 0u64 {
+        check_slice(face_flat, plan.face_flat.len(), 1u64, 1u64)?
+        for i in 0u64..plan.face_flat.len() { raw_write_u8(face_flat + i, plan.face_flat[i]) }
+    }
+    if triangles != 0u64 { write_u32_slice(triangles, plan.triangles.view_of())? }
+    if triangle_faces != 0u64 { write_u32_slice(triangle_faces, plan.triangle_faces.view_of())? }
+    if sharp_edges != 0u64 { write_u32_slice(sharp_edges, plan.sharp_edges.view_of())? }
+}
+
+pub fn impl_ba_object_set_material_slot(scene: u64, id: u32, slot: u32, mat_id: u32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_set_material_slot(mut st, id, slot, mat_id)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_object_clear_materials(scene: u64, id: u32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_clear_materials(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_image_save_ex(scene: u64, id: u32, path: u64) needs { FfiOs, MediaBackend } fails { FfiError } {
+    let resolved = read_path_text(path)?
+    let ext = game_ops_path_ext_lower(resolved)
+    if ext.is_empty() { fail err_invalid("image path has no extension") }
+    let fmt: str = match ext {
+        "png" => "PNG",
+        "jpg" | "jpeg" => "JPEG",
+        "webp" => "WEBP",
+        "exr" => "EXR",
+        "tif" | "tiff" => "TIFF",
+        _ => fail err_invalid("unsupported image extension '.$ext'"),
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_image_save(st, id, resolved, fmt)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_image_pack(scene: u64, id: u32) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_pack_image_mut(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_save_blend_ex(scene: u64, path: u64, relative_remap: u32, autopack: u32, compress: u32, a_copy: u32) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend } fails { FfiError } {
+    let resolved = read_path_text(path)?
+    if resolved.is_empty() { fail err_invalid("save path must not be empty") }
+    let flags: u32 = (if relative_remap != 0u32 { 1u32 } else { 0u32 })
+        | (if autopack != 0u32 { 2u32 } else { 0u32 })
+        | (if compress != 0u32 { 4u32 } else { 0u32 })
+        | (if a_copy != 0u32 { 8u32 } else { 0u32 })
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_save_blend(mut st, resolved, flags)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_export_asset_ex(scene: u64, path: u64, opts_json: u64) needs { FfiOs, CoreBackend } fails { FfiError } {
+    let resolved = read_path_text(path)?
+    let format = match path_extension(resolved) {
+        .Some(e) => ascii_lower(e),
+        .None => "",
+    }
+    let opts = game_ops_parse_export_options(opts_json, format)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_export(st, resolved, opts)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_purge_orphans(scene: u64, out_removed: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if out_removed != 0u64 { check_ptr(out_removed, 4u64)? }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_purge_orphans(mut st)
+    scene_put(s_idx, s_bid, move st)
+    let removed = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    if removed > 4294967295u64 {
+        fail err_invalid("orphan count exceeds u32")
+    }
+    if out_removed != 0u64 {
+        write_out_u32(out_removed, removed.to_u32())?
+    }
+}
+
+priv fn game_ops_inner_purge_orphans(mut st: SceneState) -> u64 fails { FfiError } {
+    if !st.is_engine {
+        fail err_invalid("orphan purge requires a direct engine scene")
+    }
+    game_ops_purge_orphans_all(mut st)
+}
+
+pub fn impl_ba_object_poly_count(scene: u64, id: u32, out_verts: u64, out_faces: u64, out_tris: u64) needs { std.Unsafe, FfiOs, CoreBackend } fails { FfiError } {
+    if out_verts != 0u64 { check_ptr(out_verts, 8u64)? }
+    if out_faces != 0u64 { check_ptr(out_faces, 8u64)? }
+    if out_tris != 0u64 { check_ptr(out_tris, 8u64)? }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_poly_count(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let counts = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    if out_verts != 0u64 { write_out_u64(out_verts, counts.0)? }
+    if out_faces != 0u64 { write_out_u64(out_faces, counts.1)? }
+    if out_tris != 0u64 { write_out_u64(out_tris, counts.2)? }
+}
+
+priv fn game_ops_poly_count(st: SceneState, id: u32) -> (u64, u64, u64) needs { CoreBackend } fails { FfiError } {
+    let pair = st.resolve_mesh_obj(id)?
+    if game_ops_mesh_removed(st.meshes[pair.1]) {
+        fail err_invalid("mesh has been removed")
+    }
+    let mesh = CoreBackend.eval_mesh(st, id)?
+    if game_ops_mesh_removed(mesh) {
+        fail err_invalid("mesh has been removed")
+    }
+    let topology = game_ops_mesh_topology(mesh)?
+    (mesh.positions.len(), topology.0, topology.2)
+}
+
+pub fn impl_ba_scene_find_image(scene: u64, name: u64, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let image_name = read_text(name)?
+    check_ptr(out_id, 4u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_find_image_id(st, image_name)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(id) => {
+            write_out_u32(out_id, id)?
+        },
+        .Err(e) => {
+            match (try write_out_u32(out_id, BA_INVALID_ID)) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            fail e.clone()
+        },
+    }
+}
+
+priv fn game_ops_find_image_id(st: SceneState, name: str) -> (u32) fails { FfiError } {
+    for i in 0u64..st.images.len() {
+        if st.images[i].name == name {
+            return st.images[i].id
+        }
+    }
+    fail err_invalid("unknown image name")
+}
+
+pub fn impl_ba_scene_bake_ex(scene: u64, target_id: u32, source_ids: u64, source_count: u64, opts_json: u64) needs { std.Unsafe, FfiOs, RenderBackend } fails { FfiError } {
+    let sources = read_u32_slice(source_ids, source_count)?
+    let opts = game_ops_parse_bake_opts(opts_json, source_count)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try game_ops_inner_bake(mut st, target_id, sources, move opts)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+/// Evaluate a mesh object's shape keys and enabled modifiers for `evaluated = 1` reads.
+pub fn standalone_eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { FfiError } {
+    let (oi, mi) = scene.resolve_mesh_obj(obj_id)?
+    let out = scene.meshes[mi].clone()
+    let nv = out.positions.len()
+    let has_basis = out.shape_keys.len() > 0u64 && out.shape_keys[0u64].name == "Basis"
+    let base_pos = if has_basis {
+        let basis = out.shape_keys[0u64].positions.clone()
+        if basis.len() != nv {
+            fail err_invalid("shape key 'Basis' vertex count does not match mesh")
+        }
+        for vi in 0u64..nv {
+            let p = basis[vi]
+            if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+                fail err_invalid("shape key 'Basis' has a non-finite position")
+            }
+        }
+        basis
+    } else {
+        out.positions.clone()
+    }
+    out.positions = base_pos.clone()
+    let start_key: u64 = if has_basis { 1u64 } else { 0u64 }
+    for ki in start_key..out.shape_keys.len() {
+        let sk = out.shape_keys[ki]
+        if sk.positions.len() != nv {
+            fail err_invalid("shape key '${sk.name}' vertex count does not match mesh")
+        }
+        for vi in 0u64..nv {
+            let kp = sk.positions[vi]
+            if !std.f32.is_finite(kp[0u64]) || !std.f32.is_finite(kp[1u64]) || !std.f32.is_finite(kp[2u64]) {
+                fail err_invalid("shape key '${sk.name}' has a non-finite position")
+            }
+        }
+        if sk.weight == 0.0f32 { continue }
+        for vi in 0u64..nv {
+            let bp = base_pos[vi]
+            let kp = sk.positions[vi]
+            let cp = out.positions[vi]
+            let nx = cp[0u64] + (kp[0u64] - bp[0u64]) * sk.weight
+            let ny = cp[1u64] + (kp[1u64] - bp[1u64]) * sk.weight
+            let nz = cp[2u64] + (kp[2u64] - bp[2u64]) * sk.weight
+            if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(nz) {
+                fail err_invalid("evaluated shape key produced non-finite position")
+            }
+            out.positions[vi] = [nx, ny, nz]
+        }
+    }
+    let mods = scene.objects[oi].modifiers
+    for k in 0u64..mods.len() {
+        let entry = mods[k]
+        if !entry.enabled { continue }
+        match entry.kind {
+            BA_MOD_SOLIDIFY => {
+                let spec = entry.spec
+                let thickness = if spec.param0 != 0.0f32 { spec.param0 } else { 0.02f32 }
+                let offset = spec.param1
+                let rim = (spec.flags & 1u32) == 0u32
+                out = CpuSolidify {}.solidify_mesh(out, thickness, offset, rim)?
+            },
+            _ => fail err_backend_unwired("ba_core", "eval_mesh(modifier)"),
+        }
+    }
+    out
+}

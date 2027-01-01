@@ -1,0 +1,2282 @@
+// SPDX-License-Identifier: MIT
+// Runtime-behavior tests for vision_workbench.blood and PNG I/O via texture.blood.
+namespace ba_ffi
+
+// ---------------------------------------------------------------------------
+// Shared helpers (all prefixed vwt_)
+// ---------------------------------------------------------------------------
+
+priv fn vwt_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn vwt_luma(r: u8, g: u8, b: u8, a: u8) -> f64 {
+    (0.2126f64 * r.to_f64() + 0.7152f64 * g.to_f64() + 0.0722f64 * b.to_f64())
+        * a.to_f64() / (255.0f64 * 255.0f64)
+}
+
+priv fn vwt_expect_status<T>(res: Result<T, FfiError>, want: BaStatus) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.status == want,
+    }
+}
+
+priv fn vwt_cstr(s: str) -> u64 needs { FfiOs } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    let addr = FfiOs.alloc(s.len() + 1u64)
+    FfiOs.copy_to_raw(addr, b.view_of())
+    addr
+}
+
+priv fn vwt_image_rgba8(w: u32, h: u32, move data: Vec<u8>) -> ImageData {
+    ImageData {
+        id: 0u32,
+        name: "",
+        width: w,
+        height: h,
+        color_space: "sRGB",
+        alpha_mode: "straight",
+        source_path: .None,
+        packed: false,
+        pixels: ImagePixels.Rgba8 { data: data },
+    }
+}
+
+priv fn vwt_image_rgba32f(w: u32, h: u32, move data: Vec<f32>) -> ImageData {
+    ImageData {
+        id: 0u32,
+        name: "",
+        width: w,
+        height: h,
+        color_space: "linear",
+        alpha_mode: "straight",
+        source_path: .None,
+        packed: false,
+        pixels: ImagePixels.Rgba32f { data: data },
+    }
+}
+
+priv fn vwt_uniform(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> ImageData {
+    let n = w.to_u64() * h.to_u64()
+    let data = Vec.with_capacity<u8>(n * 4u64)
+    let i = 0u64
+    while i < n {
+        data.push(r)
+        data.push(g)
+        data.push(b)
+        data.push(a)
+        i += 1u64
+    }
+    vwt_image_rgba8(w, h, move data)
+}
+
+priv fn vwt_checker(w: u32, h: u32, on: [u8; 3], off: [u8; 3]) -> ImageData {
+    let data = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    let y = 0u32
+    while y < h {
+        let x = 0u32
+        while x < w {
+            let even = ((x + y) % 2u32) == 0u32
+            if even {
+                data.push(on[0u64])
+                data.push(on[1u64])
+                data.push(on[2u64])
+            } else {
+                data.push(off[0u64])
+                data.push(off[1u64])
+                data.push(off[2u64])
+            }
+            data.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    vwt_image_rgba8(w, h, move data)
+}
+
+priv fn vwt_alloc_film(film: BaFilm) -> u64 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let addr = FfiOs.alloc(20u64)
+    write_BaFilm(addr, film)?
+    addr
+}
+
+priv fn vwt_alloc_seq_opts(opts: BaSequenceOptions) -> u64 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let addr = FfiOs.alloc(28u64)
+    write_BaSequenceOptions(addr, opts)?
+    addr
+}
+
+priv fn vwt_alloc_video_opts(opts: BaVideoOptions) -> u64 needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let addr = FfiOs.alloc(16u64)
+    write_BaVideoOptions(addr, opts)?
+    addr
+}
+
+priv fn vwt_new_scene() -> u64 needs { FfiOs } fails { FfiError } {
+    scene_insert(SceneState.new(.Document), SCENE_TAG_DOCUMENT)?
+}
+
+priv fn vwt_drop_scene(handle: u64) needs { FfiOs } {
+    let _ = try { table_remove<SceneState>(SLOT_SCENES, handle)?; 0u8 } catch { FfiError { .. } => 0u8 }
+}
+
+priv fn vwt_add_triangle(mut st: SceneState) -> u32 fails { FfiError } {
+    let mid = st.alloc_id()?
+    let mesh = MeshData.new(mid, "Tri")
+    mesh.positions.push([-1.0f32, 0.0f32, -1.0f32])
+    mesh.positions.push([1.0f32, 0.0f32, -1.0f32])
+    mesh.positions.push([0.0f32, 2.0f32, 1.0f32])
+    mesh.indices.push(0u32)
+    mesh.indices.push(1u32)
+    mesh.indices.push(2u32)
+    st.meshes.push(move mesh)
+    let oid = st.alloc_id()?
+    let obj = SceneObject.new(oid, "TriObj", BA_OBJ_MESH, .Some(mid))
+    st.objects.push(move obj)
+    oid
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-layout capture buffer in TLS slot 6 for mock layers
+// ---------------------------------------------------------------------------
+
+priv fn vwt_cap_begin() -> u64 needs { std.Unsafe, FfiOs } {
+    let base = FfiOs.alloc(16384u64)
+    let i = 0u64
+    while i < 16384u64 {
+        raw_write_u8(base + i, 0u8)
+        i += 1u64
+    }
+    let _ = FfiOs.tls_slot_swap(6u32, base)
+    base
+}
+
+priv fn vwt_cap_end(base: u64) needs { FfiOs } {
+    let _ = FfiOs.tls_slot_swap(6u32, 0u64)
+    FfiOs.free(base)
+}
+
+priv fn vwt_cap_clear(base: u64) needs { std.Unsafe } {
+    raw_write_u32(base, 0u32)
+}
+
+priv fn vwt_cap_used(base: u64) -> u32 needs { std.Unsafe } {
+    raw_read_u32(base)
+}
+
+priv fn vwt_cap_u32(base: u64, v: u32) needs { std.Unsafe } {
+    let cur = raw_read_u32(base)
+    raw_write_u32(base + 8u64 + cur.to_u64(), v)
+    raw_write_u32(base, cur + 4u32)
+}
+
+priv fn vwt_cap_u64(base: u64, v: u64) needs { std.Unsafe } {
+    let cur = raw_read_u32(base)
+    raw_write_u64(base + 8u64 + cur.to_u64(), v)
+    raw_write_u32(base, cur + 8u32)
+}
+
+priv fn vwt_cap_f32(base: u64, v: f32) needs { std.Unsafe } {
+    let cur = raw_read_u32(base)
+    raw_write_f32(base + 8u64 + cur.to_u64(), v)
+    raw_write_u32(base, cur + 4u32)
+}
+
+priv fn vwt_cap_f64(base: u64, v: f64) needs { std.Unsafe } {
+    let cur = raw_read_u32(base)
+    raw_write_f64(base + 8u64 + cur.to_u64(), v)
+    raw_write_u32(base, cur + 8u32)
+}
+
+priv fn vwt_cap_str(base: u64, s: str) needs { std.Unsafe } {
+    vwt_cap_u32(base, s.len().to_u32())
+    let b = std.bytes.of_str(s)
+    let cur = raw_read_u32(base)
+    let i = 0u64
+    while i < b.len() {
+        raw_write_u8(base + 8u64 + cur.to_u64() + i, b[i])
+        i += 1u64
+    }
+    raw_write_u32(base, cur + b.len().to_u32())
+}
+
+priv fn vwt_cap_take_u32(base: u64, off: u64) -> (u32, u64) needs { std.Unsafe } {
+    (raw_read_u32(base + 8u64 + off), off + 4u64)
+}
+
+priv fn vwt_cap_take_u64(base: u64, off: u64) -> (u64, u64) needs { std.Unsafe } {
+    (raw_read_u64(base + 8u64 + off), off + 8u64)
+}
+
+priv fn vwt_cap_take_f32(base: u64, off: u64) -> (f32, u64) needs { std.Unsafe } {
+    (raw_read_f32(base + 8u64 + off), off + 4u64)
+}
+
+priv fn vwt_cap_take_f64(base: u64, off: u64) -> (f64, u64) needs { std.Unsafe } {
+    (raw_read_f64(base + 8u64 + off), off + 8u64)
+}
+
+priv fn vwt_cap_take_str(base: u64, off: u64) -> (str, u64) needs { std.Unsafe } fails { FfiError } {
+    let head = vwt_cap_take_u32(base, off)
+    let n = head.0.to_u64()
+    let at = head.1
+    let b = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n {
+        b.push(raw_read_u8(base + 8u64 + at + i))
+        i += 1u64
+    }
+    let s = match (try std.text.from_utf8(b)) {
+        .Ok(v) => v,
+        .Err(_) => fail err_invalid("corrupt capture utf8"),
+    }
+    (s, at + n)
+}
+
+// ---------------------------------------------------------------------------
+// Mock MediaBackend / RenderBackend layers and progress callbacks
+// ---------------------------------------------------------------------------
+
+pub extern service VwtProgressSyms {
+    @c_symbol("ba_vwt_progress_record")
+    fn record_sym() -> std.ffi.CFn<fn(u32, u32, u32, f64, Option<std.ffi.Ptr<u8>>, Option<std.ffi.MutPtr<u8>>) -> i32>;
+    @c_symbol("ba_vwt_progress_cancel_at2")
+    fn cancel_sym() -> std.ffi.CFn<fn(u32, u32, u32, f64, Option<std.ffi.Ptr<u8>>, Option<std.ffi.MutPtr<u8>>) -> i32>;
+}
+
+@c_fn("ba_vwt_progress_record")
+pub fn vwt_progress_record_cb(
+    frame_index: u32,
+    total_frames: u32,
+    frame_number: u32,
+    elapsed_ms: f64,
+    path: Option<std.ffi.Ptr<u8>>,
+    user_data: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    provide { std.Unsafe } {
+        if user_data is .Some(u) {
+            let addr = u.raw()
+            let n = raw_read_u32(addr)
+            if n == 0u32 {
+                raw_write_u32(addr + 32u64, frame_index)
+            }
+            raw_write_u32(addr + 4u64, frame_index)
+            raw_write_u32(addr + 8u64, total_frames)
+            raw_write_u32(addr + 12u64, frame_number)
+            raw_write_f64(addr + 16u64, elapsed_ms)
+            if !std.f64.is_finite(elapsed_ms) || elapsed_ms < 0.0f64 {
+                raw_write_u32(addr + 36u64, raw_read_u32(addr + 36u64) + 1u32)
+            }
+            if path is .Some(p) {
+                raw_write_u32(addr + 28u64, 1u32)
+                raw_write_u8(addr + 24u64, raw_read_u8(p.raw()))
+            } else {
+                raw_write_u32(addr + 28u64, 0u32)
+                raw_write_u8(addr + 24u64, 0u8)
+            }
+            raw_write_u32(addr, n + 1u32)
+        }
+    }
+    0i32
+}
+
+@c_fn("ba_vwt_progress_cancel_at2")
+pub fn vwt_progress_cancel_at2_cb(
+    frame_index: u32,
+    total_frames: u32,
+    frame_number: u32,
+    elapsed_ms: f64,
+    path: Option<std.ffi.Ptr<u8>>,
+    user_data: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    let _ = total_frames
+    let _ = frame_number
+    let _ = elapsed_ms
+    let _ = path
+    let _ = user_data
+    if frame_index >= 1u32 { 1i32 } else { 0i32 }
+}
+
+priv layer vwt_mock_media: MediaBackend needs { std.sys.Fs, FfiOs, std.Unsafe } {
+    fn load_image(path: str, space: str, alpha: str) -> ImageData fails { FfiError } {
+        standalone_load_image(path, space, alpha)?
+    }
+    fn save_png(img: ImageData, path: str) -> () fails { FfiError } {
+        let base = FfiOs.tls_slot_get(6u32)
+        if base != 0u64 {
+            vwt_cap_str(base, "save_png")
+            vwt_cap_str(base, path)
+            vwt_cap_u32(base, img.width)
+            vwt_cap_u32(base, img.height)
+        }
+        standalone_save_png(img, path)?
+    }
+    fn save_exr(width: u32, height: u32, linear_rgba: [[f32; 4]], path: str) -> () fails { FfiError } {
+        let base = FfiOs.tls_slot_get(6u32)
+        if base != 0u64 {
+            vwt_cap_str(base, "save_exr")
+            vwt_cap_u32(base, width)
+            vwt_cap_u32(base, height)
+            vwt_cap_u32(base, linear_rgba.len().to_u32())
+            vwt_cap_str(base, path)
+            if linear_rgba.len() > 0u64 {
+                let p = linear_rgba[0u64]
+                vwt_cap_f32(base, p[0u64])
+                vwt_cap_f32(base, p[1u64])
+                vwt_cap_f32(base, p[2u64])
+                vwt_cap_f32(base, p[3u64])
+            } else {
+                vwt_cap_f32(base, 0.0f32)
+                vwt_cap_f32(base, 0.0f32)
+                vwt_cap_f32(base, 0.0f32)
+                vwt_cap_f32(base, 0.0f32)
+            }
+        }
+    }
+    fn save_image_ex(img: ImageData, path: str, format: str, quality: u32) -> () fails { FfiError } {
+        let _ = quality
+        let up = ascii_upper(format)
+        if up == "PNG" || (up.is_empty() && ascii_lower(path).ends_with(".png")) {
+            return standalone_save_png(img, path)?
+        }
+        fail err_backend_unwired("ba_imaging", "save_image_ex")
+    }
+    fn encode_video(frame_paths: [str], audio: [BaAudioTrack], opts: BaVideoOptions, out_path: str) -> () fails { FfiError } {
+        let base = FfiOs.tls_slot_get(6u32)
+        if base != 0u64 {
+            vwt_cap_str(base, "encode_video")
+            vwt_cap_u32(base, frame_paths.len().to_u32())
+            let i = 0u64
+            while i < frame_paths.len() {
+                vwt_cap_str(base, frame_paths[i])
+                i += 1u64
+            }
+            vwt_cap_u32(base, audio.len().to_u32())
+            i = 0u64
+            while i < audio.len() {
+                vwt_cap_u64(base, audio[i].path)
+                vwt_cap_f64(base, audio[i].start_seconds)
+                vwt_cap_f32(base, audio[i].gain_db)
+                i += 1u64
+            }
+            vwt_cap_u32(base, opts.fps_num)
+            vwt_cap_u32(base, opts.fps_den)
+            vwt_cap_u32(base, opts.preset)
+            vwt_cap_u32(base, opts.crf)
+            vwt_cap_str(base, out_path)
+        }
+    }
+    fn encode_sequence(pattern: str, start: u32, end_frame: u32, opts: BaVideoOptions, out_path: str) -> () fails { FfiError } {
+        let _ = pattern
+        let _ = start
+        let _ = end_frame
+        let _ = opts
+        let _ = out_path
+        fail err_backend_unwired("ba_edit", "encode_sequence")
+    }
+    fn texture_project(mesh: MeshData, uv_name: str, photos: [BaPhoto], width: u32, height: u32) -> ImageData fails { FfiError } {
+        let _ = mesh
+        let _ = uv_name
+        let _ = photos
+        let _ = width
+        let _ = height
+        fail err_backend_unwired("ba_imaging", "texture_project")
+    }
+    fn texture_project_ex(req: TextureProjectRequest) -> ImageData fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("mock", "texture_project_ex")
+    }
+}
+
+priv layer vwt_mock_render: RenderBackend needs { FfiOs, std.Unsafe } {
+    fn warm_spawn(binary: str, device: str) -> u64 fails { FfiError } {
+        let _ = binary
+        let _ = device
+        fail err_backend_unwired("vwt", "warm_spawn")
+    }
+    fn warm_submit(
+        worker_id: u64,
+        desc: [u8],
+        arena: [u8],
+        width: u32,
+        height: u32,
+        samples: u32,
+        denoise: bool,
+    ) -> u64 fails { FfiError } {
+        let _ = worker_id
+        let _ = desc
+        let _ = arena
+        let _ = width
+        let _ = height
+        let _ = samples
+        let _ = denoise
+        fail err_backend_unwired("vwt", "warm_submit")
+    }
+    fn warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame fails { FfiError } {
+        let _ = worker_id
+        let _ = request_id
+        fail err_backend_unwired("vwt", "warm_recv_request")
+    }
+    fn warm_close(worker_id: u64) -> () {
+        let _ = worker_id
+    }
+    fn render_preview(
+        scene: SceneState,
+        preset: PreviewPreset,
+        width: u32,
+        height: u32,
+        device: PreviewDevice,
+        flags: PreviewFlags,
+    ) -> RenderedFrame fails { FfiError } {
+        let _ = preset
+        let _ = device
+        let _ = flags
+        let base = FfiOs.tls_slot_get(6u32)
+        if base != 0u64 {
+            vwt_cap_str(base, "render_preview")
+            vwt_cap_u32(base, scene.frame_current.to_u32())
+            vwt_cap_u32(base, width)
+            vwt_cap_u32(base, height)
+        }
+        let pixels = checked_mul_u64(width.to_u64(), height.to_u64())?
+        let need = checked_mul_u64(pixels, 4u64)?
+        let rgba = Vec.filled<u8>(need, 0u8)
+        let fr = scene.frame_current
+        let red: u8 = if fr < 0i32 { 0u8 } else if fr > 255i32 { 255u8 } else { fr.to_u8() }
+        let i = 0u64
+        while i < pixels {
+            let p = i * 4u64
+            rgba[p] = red
+            rgba[p + 1u64] = 77u8
+            rgba[p + 2u64] = 33u8
+            rgba[p + 3u64] = 255u8
+            i += 1u64
+        }
+        RenderedFrame {
+            width: width,
+            height: height,
+            samples_done: 1u32,
+            rgba8: rgba,
+            linear_rgba: Vec.new<[f32; 4]>(),
+            depth: Vec.new<f32>(),
+        }
+    }
+    fn bake_map(
+        scene: SceneState,
+        target_id: u32,
+        sources: [u32],
+        config: BaBakeConfig,
+        out_path: str,
+    ) -> () fails { FfiError } {
+        let _ = scene
+        let _ = target_id
+        let _ = sources
+        let _ = config
+        let _ = out_path
+        fail err_backend_unwired("vwt", "bake_map")
+    }
+    fn bake_cycles(scene: SceneState, req: CyclesBakeRequest) -> Option<ImageData> fails { FfiError } {
+        let _ = scene
+        let _ = req
+        fail err_backend_unwired("mock", "bake_cycles")
+    }
+    fn bake_selected(scene: SceneState, req: SelectedBakeRequest) -> () fails { FfiError } {
+        let _ = scene
+        let _ = req
+        fail err_backend_unwired("mock", "bake_selected")
+    }
+}
+
+priv layer vwt_backends = {
+    CoreBackend.Standalone,
+    vwt_mock_media,
+    vwt_mock_render,
+}
+
+// ---------------------------------------------------------------------------
+// compute_image_stats tests
+// ---------------------------------------------------------------------------
+
+test "vwt compute_image_stats uniform primaries checkerboard and clipping" {
+    let black = compute_image_stats(vwt_uniform(3u32, 2u32, 0u8, 0u8, 0u8, 255u8))?
+    assert black.width == 3u32 && black.height == 2u32
+    assert black.mean_luma == 0.0f64
+    assert black.min_luma == 0.0f64
+    assert black.max_luma == 0.0f64
+    assert black.std_luma == 0.0f64
+    assert black.clipped_pct == 0.0f64
+    assert black.is_blank == 1u32
+
+    let white = compute_image_stats(vwt_uniform(2u32, 3u32, 255u8, 255u8, 255u8, 255u8))?
+    assert white.width == 2u32 && white.height == 3u32
+    assert white.mean_luma == white.min_luma && white.mean_luma == white.max_luma
+    assert vwt_approx(white.mean_luma, 1.0f64, 1e-12f64)
+    assert white.std_luma == 0.0f64
+    assert white.clipped_pct == 100.0f64
+    assert white.is_blank == 1u32
+
+    let red = compute_image_stats(vwt_uniform(2u32, 2u32, 255u8, 0u8, 0u8, 255u8))?
+    assert red.mean_luma == red.min_luma && red.mean_luma == red.max_luma
+    assert vwt_approx(red.mean_luma, 0.2126f64, 1e-12f64)
+    assert red.std_luma == 0.0f64
+    assert red.clipped_pct == 0.0f64
+    assert red.is_blank == 1u32
+
+    let green = compute_image_stats(vwt_uniform(2u32, 2u32, 0u8, 255u8, 0u8, 255u8))?
+    assert vwt_approx(green.mean_luma, 0.7152f64, 1e-12f64)
+    let blue = compute_image_stats(vwt_uniform(2u32, 2u32, 0u8, 0u8, 255u8, 255u8))?
+    assert vwt_approx(blue.mean_luma, 0.0722f64, 1e-12f64)
+    let gray = compute_image_stats(vwt_uniform(2u32, 2u32, 128u8, 128u8, 128u8, 255u8))?
+    assert gray.mean_luma == gray.min_luma && gray.mean_luma == gray.max_luma
+    assert vwt_approx(gray.mean_luma, 128.0f64 / 255.0f64, 1e-12f64)
+    assert gray.std_luma == 0.0f64
+    assert gray.is_blank == 1u32
+
+    let board = compute_image_stats(vwt_checker(4u32, 4u32, [255u8, 255u8, 255u8], [0u8, 0u8, 0u8]))?
+    assert board.width == 4u32 && board.height == 4u32
+    assert board.min_luma == 0.0f64
+    assert vwt_approx(board.mean_luma, 0.5f64, 1e-12f64)
+    assert vwt_approx(board.max_luma, 1.0f64, 1e-12f64)
+    assert vwt_approx(board.std_luma, 0.5f64, 1e-12f64)
+    assert vwt_approx(board.clipped_pct, 50.0f64, 1e-12f64)
+    assert board.is_blank == 0u32
+
+    let c254 = compute_image_stats(vwt_uniform(1u32, 1u32, 254u8, 254u8, 254u8, 255u8))?
+    assert c254.clipped_pct == 100.0f64
+    assert vwt_approx(c254.mean_luma, 254.0f64 / 255.0f64, 1e-12f64)
+    let c253 = compute_image_stats(vwt_uniform(1u32, 1u32, 253u8, 253u8, 253u8, 255u8))?
+    assert c253.clipped_pct == 0.0f64
+    assert c253.is_blank == 1u32
+}
+
+test "vwt compute_image_stats odd checkerboard alpha and blank rules" {
+    let odd = compute_image_stats(vwt_checker(3u32, 3u32, [255u8, 255u8, 255u8], [0u8, 0u8, 0u8]))?
+    assert odd.width == 3u32 && odd.height == 3u32
+    let mean_exp = 5.0f64 / 9.0f64
+    assert vwt_approx(odd.mean_luma, mean_exp, 1e-12f64)
+    assert vwt_approx(odd.std_luma, std.f64.sqrt(mean_exp * (1.0f64 - mean_exp)), 1e-12f64)
+    assert vwt_approx(odd.clipped_pct, 500.0f64 / 9.0f64, 1e-12f64)
+    assert odd.is_blank == 0u32
+
+    let data = Vec.with_capacity<u8>(8u64)
+    data.push(255u8)
+    data.push(255u8)
+    data.push(255u8)
+    data.push(255u8)
+    data.push(255u8)
+    data.push(255u8)
+    data.push(255u8)
+    data.push(0u8)
+    let alpha_ramp = compute_image_stats(vwt_image_rgba8(2u32, 1u32, move data))?
+    assert alpha_ramp.min_luma == 0.0f64
+    assert vwt_approx(alpha_ramp.mean_luma, 0.5f64, 1e-12f64)
+    assert vwt_approx(alpha_ramp.max_luma, 1.0f64, 1e-12f64)
+    assert vwt_approx(alpha_ramp.std_luma, 0.5f64, 1e-12f64)
+    assert vwt_approx(alpha_ramp.clipped_pct, 50.0f64, 1e-12f64)
+    assert alpha_ramp.is_blank == 0u32
+
+    let half_alpha = compute_image_stats(vwt_uniform(2u32, 2u32, 255u8, 255u8, 255u8, 128u8))?
+    assert half_alpha.mean_luma == half_alpha.min_luma && half_alpha.mean_luma == half_alpha.max_luma
+    assert vwt_approx(half_alpha.mean_luma, 128.0f64 / 255.0f64, 1e-12f64)
+    assert half_alpha.std_luma == 0.0f64
+    assert half_alpha.clipped_pct == 0.0f64
+    assert half_alpha.is_blank == 1u32
+
+    let clear_black = compute_image_stats(vwt_uniform(2u32, 2u32, 0u8, 0u8, 0u8, 0u8))?
+    assert clear_black.mean_luma == 0.0f64
+    assert clear_black.is_blank == 1u32
+}
+
+test "vwt compute_image_stats rgba32f linear conversion and validation" {
+    let of: Vec<f32> = Vec.with_capacity<f32>(4u64)
+    of.push(0.5f32)
+    of.push(0.25f32)
+    of.push(0.75f32)
+    of.push(0.8f32)
+    let one = compute_image_stats(vwt_image_rgba32f(1u32, 1u32, move of))?
+    let er = linear_to_srgb_u8(0.5f32)
+    let eg = linear_to_srgb_u8(0.25f32)
+    let eb = linear_to_srgb_u8(0.75f32)
+    let ea = std.f32.round(std.f32.clamp(0.8f32, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+    let el = vwt_luma(er, eg, eb, ea)
+    assert one.width == 1u32 && one.height == 1u32
+    assert one.mean_luma == one.min_luma && one.mean_luma == one.max_luma
+    assert vwt_approx(one.mean_luma, el, 1e-12f64)
+    assert one.std_luma == 0.0f64
+    assert one.is_blank == 1u32
+
+    let of2: Vec<f32> = Vec.with_capacity<f32>(8u64)
+    of2.push(-1.0f32)
+    of2.push(-1.0f32)
+    of2.push(-1.0f32)
+    of2.push(0.0f32)
+    of2.push(2.0f32)
+    of2.push(2.0f32)
+    of2.push(2.0f32)
+    of2.push(2.0f32)
+    let clamp2 = compute_image_stats(vwt_image_rgba32f(2u32, 1u32, move of2))?
+    assert clamp2.min_luma == 0.0f64
+    assert vwt_approx(clamp2.mean_luma, 0.5f64, 1e-12f64)
+    assert vwt_approx(clamp2.max_luma, 1.0f64, 1e-12f64)
+    assert vwt_approx(clamp2.std_luma, 0.5f64, 1e-12f64)
+    assert vwt_approx(clamp2.clipped_pct, 50.0f64, 1e-12f64)
+    assert clamp2.is_blank == 0u32
+
+    let short8: Vec<u8> = Vec.with_capacity<u8>(3u64)
+    short8.push(1u8)
+    short8.push(2u8)
+    short8.push(3u8)
+    vwt_expect_status(try compute_image_stats(vwt_image_rgba8(1u32, 1u32, move short8)), .InvalidArgument)
+
+    let shortf: Vec<f32> = Vec.with_capacity<f32>(3u64)
+    shortf.push(0.0f32)
+    shortf.push(0.0f32)
+    shortf.push(0.0f32)
+    vwt_expect_status(try compute_image_stats(vwt_image_rgba32f(1u32, 1u32, move shortf)), .InvalidArgument)
+
+    let empty = Vec.new<u8>()
+    vwt_expect_status(try compute_image_stats(vwt_image_rgba8(0u32, 0u32, move empty)), .InvalidArgument)
+    let empty_h = Vec.new<u8>()
+    vwt_expect_status(try compute_image_stats(vwt_image_rgba8(2u32, 0u32, move empty_h)), .InvalidArgument)
+    let empty_w = Vec.new<u8>()
+    vwt_expect_status(try compute_image_stats(vwt_image_rgba8(0u32, 2u32, move empty_w)), .InvalidArgument)
+
+    let ext = ImageData {
+        id: 0u32,
+        name: "",
+        width: 2u32,
+        height: 2u32,
+        color_space: "sRGB",
+        alpha_mode: "straight",
+        source_path: .None,
+        packed: false,
+        pixels: ImagePixels.External,
+    }
+    vwt_expect_status(try compute_image_stats(ext), .InvalidArgument)
+
+    let ud = ImageData {
+        id: 0u32,
+        name: "",
+        width: 2u32,
+        height: 2u32,
+        color_space: "sRGB",
+        alpha_mode: "straight",
+        source_path: .None,
+        packed: false,
+        pixels: ImagePixels.Udim { tiles: Vec.new<(u32, u32)>() },
+    }
+    vwt_expect_status(try compute_image_stats(ud), .InvalidArgument)
+}
+
+
+
+priv fn vwt_check_pixel(data: [u8], w: u32, x: u64, y: u64, want: [u8; 4]) {
+    let off = (y * w.to_u64() + x) * 4u64
+    assert off + 3u64 < data.len()
+    assert data[off] == want[0u64]
+    assert data[off + 1u64] == want[1u64]
+    assert data[off + 2u64] == want[2u64]
+    assert data[off + 3u64] == want[3u64]
+}
+
+priv fn vwt_diff_after_image() -> ImageData {
+    let adata = Vec.with_capacity<u8>(8u64 * 8u64 * 4u64)
+    let y = 0u32
+    while y < 8u32 {
+        let x = 0u32
+        while x < 8u32 {
+            if x == 2u32 && y == 1u32 {
+                adata.push(90u8)
+                adata.push(70u8)
+                adata.push(90u8)
+            } else if x == 5u32 && y == 4u32 {
+                adata.push(40u8)
+                adata.push(100u8)
+                adata.push(80u8)
+            } else {
+                adata.push(50u8)
+                adata.push(70u8)
+                adata.push(90u8)
+            }
+            adata.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    vwt_image_rgba8(8u32, 8u32, move adata)
+}
+
+// ---------------------------------------------------------------------------
+// compute_image_diff tests
+// ---------------------------------------------------------------------------
+
+priv fn vwt_varied_2x2() -> ImageData {
+    let data = Vec.with_capacity<u8>(16u64)
+    data.push(10u8)
+    data.push(20u8)
+    data.push(30u8)
+    data.push(255u8)
+    data.push(40u8)
+    data.push(50u8)
+    data.push(60u8)
+    data.push(255u8)
+    data.push(70u8)
+    data.push(80u8)
+    data.push(90u8)
+    data.push(255u8)
+    data.push(100u8)
+    data.push(110u8)
+    data.push(120u8)
+    data.push(255u8)
+    vwt_image_rgba8(2u32, 2u32, move data)
+}
+
+priv fn vwt_heat_expect(delta: u8) -> [u8; 4] {
+    let t = std.f32.sqrt(delta.to_f32() / 255.0f32)
+    let r = std.f32.clamp(12.0f32 + 450.0f32 * t, 0.0f32, 255.0f32).to_u8()
+    let gm0 = t - 0.37f32
+    let gm = if gm0 > 0.0f32 { gm0 } else { 0.0f32 }
+    let g = std.f32.clamp(18.0f32 + gm * 370.0f32, 0.0f32, 255.0f32).to_u8()
+    let bm0 = std.f32.abs(t * 3.0f32 - 1.0f32)
+    let bm1 = 1.0f32 - bm0
+    let bm = if bm1 > 0.0f32 { bm1 } else { 0.0f32 }
+    let b = std.f32.clamp(32.0f32 + 110.0f32 * bm, 0.0f32, 255.0f32).to_u8()
+    [r, g, b, 255u8]
+}
+
+test "vwt compute_image_diff identical returns zero error infinite psnr and unity ssim" {
+    let d = compute_image_diff(vwt_varied_2x2(), vwt_varied_2x2(), 0.5f32)?
+    assert d.psnr_db == std.f64.INFINITY
+    assert d.psnr_db > 1e300f64
+    assert d.ssim == 1.0f64
+    assert d.mse == 0.0f64
+    assert d.mean_abs_diff == 0.0f64
+    assert d.max_abs_diff == 0.0f64
+    assert d.changed_pct == 0.0f64
+    assert d.bbox_2d[0u64] == 0u32 && d.bbox_2d[1u64] == 0u32
+    assert d.bbox_2d[2u64] == 0u32 && d.bbox_2d[3u64] == 0u32
+    assert d.has_2d == 0u32 && d.has_3d == 0u32
+    let k = 0u64
+    while k < 6u64 {
+        assert d.bbox_3d[k] == 0.0f32
+        k += 1u64
+    }
+
+    let td = compute_image_diff(
+        vwt_uniform(2u32, 1u32, 30u8, 40u8, 50u8, 160u8),
+        vwt_uniform(2u32, 1u32, 30u8, 40u8, 50u8, 160u8),
+        1.0f32,
+    )?
+    assert td.psnr_db == std.f64.INFINITY
+    assert td.ssim == 1.0f64
+    assert td.mse == 0.0f64
+    assert td.changed_pct == 0.0f64
+    assert td.has_2d == 0u32
+}
+
+test "vwt compute_image_diff constant offset and partial changes" {
+    let d = compute_image_diff(
+        vwt_uniform(4u32, 2u32, 50u8, 50u8, 50u8, 255u8),
+        vwt_uniform(4u32, 2u32, 80u8, 80u8, 80u8, 255u8),
+        0.1f32,
+    )?
+    let mse_exp = (30.0f64 * 30.0f64) / (255.0f64 * 255.0f64)
+    assert vwt_approx(d.mse, mse_exp, 1e-15f64)
+    assert vwt_approx(d.mean_abs_diff, 30.0f64 / 255.0f64, 1e-15f64)
+    assert vwt_approx(d.max_abs_diff, 30.0f64 / 255.0f64, 1e-15f64)
+    assert vwt_approx(d.changed_pct, 100.0f64, 1e-15f64)
+    assert vwt_approx(d.psnr_db, -10.0f64 * std.f64.log10(mse_exp), 1e-9f64)
+    let u = vwt_luma(50u8, 50u8, 50u8, 255u8)
+    let v = vwt_luma(80u8, 80u8, 80u8, 255u8)
+    let ssim_exp = (2.0f64 * u * v + 0.0001f64) / (u * u + v * v + 0.0001f64)
+    assert vwt_approx(d.ssim, ssim_exp, 1e-12f64)
+    assert d.bbox_2d[0u64] == 0u32 && d.bbox_2d[1u64] == 0u32
+    assert d.bbox_2d[2u64] == 3u32 && d.bbox_2d[3u64] == 1u32
+    assert d.has_2d == 1u32 && d.has_3d == 0u32
+
+    let d0 = Vec.filled<u8>(4u64 * 4u64 * 4u64, 10u8)
+    let p = 0u64
+    while p < 16u64 {
+        d0[p * 4u64 + 3u64] = 255u8
+        p += 1u64
+    }
+    let changed = d0.clone()
+    let idx1 = (1u64 * 4u64 + 2u64) * 4u64
+    changed[idx1] = 50u8
+    changed[idx1 + 1u64] = 50u8
+    changed[idx1 + 2u64] = 50u8
+    let idx2 = (3u64 * 4u64 + 0u64) * 4u64
+    changed[idx2] = 15u8
+    changed[idx2 + 1u64] = 15u8
+    changed[idx2 + 2u64] = 15u8
+    let pd = compute_image_diff(
+        vwt_image_rgba8(4u32, 4u32, move d0),
+        vwt_image_rgba8(4u32, 4u32, move changed),
+        0.01f32,
+    )?
+    let pn = 16.0f64 * 3.0f64
+    let pabs = 3.0f64 * 40.0f64 + 3.0f64 * 5.0f64
+    let psquare = 3.0f64 * 40.0f64 * 40.0f64 + 3.0f64 * 5.0f64 * 5.0f64
+    let pmse = psquare / (pn * 255.0f64 * 255.0f64)
+    assert vwt_approx(pd.mse, pmse, 1e-15f64)
+    assert vwt_approx(pd.mean_abs_diff, pabs / (pn * 255.0f64), 1e-15f64)
+    assert vwt_approx(pd.max_abs_diff, 40.0f64 / 255.0f64, 1e-15f64)
+    assert vwt_approx(pd.changed_pct, 12.5f64, 1e-15f64)
+    assert vwt_approx(pd.psnr_db, -10.0f64 * std.f64.log10(pmse), 1e-9f64)
+    assert pd.bbox_2d[0u64] == 0u32 && pd.bbox_2d[1u64] == 1u32
+    assert pd.bbox_2d[2u64] == 2u32 && pd.bbox_2d[3u64] == 3u32
+    assert pd.has_2d == 1u32 && pd.has_3d == 0u32
+}
+
+test "vwt compute_image_diff alpha channel threshold and mismatched dimensions" {
+    let ad = Vec.with_capacity<u8>(8u64)
+    ad.push(10u8)
+    ad.push(20u8)
+    ad.push(30u8)
+    ad.push(255u8)
+    ad.push(40u8)
+    ad.push(50u8)
+    ad.push(60u8)
+    ad.push(255u8)
+    let bd = Vec.with_capacity<u8>(8u64)
+    bd.push(10u8)
+    bd.push(20u8)
+    bd.push(30u8)
+    bd.push(255u8)
+    bd.push(40u8)
+    bd.push(50u8)
+    bd.push(60u8)
+    bd.push(254u8)
+    let d = compute_image_diff(
+        vwt_image_rgba8(2u32, 1u32, move ad),
+        vwt_image_rgba8(2u32, 1u32, move bd),
+        0.0f32,
+    )?
+    assert vwt_approx(d.max_abs_diff, 1.0f64 / 255.0f64, 1e-15f64)
+    assert vwt_approx(d.mean_abs_diff, 1.0f64 / (8.0f64 * 255.0f64), 1e-15f64)
+    assert vwt_approx(d.mse, 1.0f64 / (8.0f64 * 255.0f64 * 255.0f64), 1e-18f64)
+    assert vwt_approx(d.changed_pct, 50.0f64, 1e-15f64)
+    assert vwt_approx(d.psnr_db, -10.0f64 * std.f64.log10(1.0f64 / (8.0f64 * 255.0f64 * 255.0f64)), 1e-9f64)
+    assert d.bbox_2d[0u64] == 1u32 && d.bbox_2d[1u64] == 0u32
+    assert d.bbox_2d[2u64] == 1u32 && d.bbox_2d[3u64] == 0u32
+    assert d.has_2d == 1u32
+
+    let same_a = compute_image_diff(
+        vwt_uniform(2u32, 1u32, 30u8, 40u8, 50u8, 160u8),
+        vwt_uniform(2u32, 1u32, 30u8, 40u8, 50u8, 160u8),
+        0.0f32,
+    )?
+    assert same_a.psnr_db == std.f64.INFINITY
+    assert same_a.ssim == 1.0f64
+
+    let t0 = compute_image_diff(vwt_varied_2x2(), vwt_uniform(2u32, 2u32, 20u8, 20u8, 20u8, 255u8), 0.0f32)?
+    let t1 = compute_image_diff(vwt_varied_2x2(), vwt_uniform(2u32, 2u32, 20u8, 20u8, 20u8, 255u8), 0.5f32)?
+    let t2 = compute_image_diff(vwt_varied_2x2(), vwt_uniform(2u32, 2u32, 20u8, 20u8, 20u8, 255u8), 100.0f32)?
+    assert t0.mse == t1.mse && t1.mse == t2.mse
+    assert t0.psnr_db == t1.psnr_db && t1.psnr_db == t2.psnr_db
+    assert t0.max_abs_diff == t1.max_abs_diff && t1.max_abs_diff == t2.max_abs_diff
+    assert vwt_approx(t0.changed_pct, 100.0f64, 1e-15f64)
+    assert t0.has_2d == 1u32
+    assert vwt_approx(t1.changed_pct, 0.0f64, 1e-15f64)
+    assert t1.has_2d == 0u32
+    assert t1.ssim == 1.0f64
+    assert t1.bbox_2d[0u64] == 0u32 && t1.bbox_2d[1u64] == 0u32
+    assert t1.bbox_2d[2u64] == 0u32 && t1.bbox_2d[3u64] == 0u32
+    assert vwt_approx(t2.changed_pct, 0.0f64, 1e-15f64)
+    assert t2.has_2d == 0u32
+    assert t2.ssim == 1.0f64
+
+    vwt_expect_status(
+        try compute_image_diff(vwt_uniform(2u32, 2u32, 1u8, 1u8, 1u8, 255u8), vwt_uniform(2u32, 3u32, 1u8, 1u8, 1u8, 255u8), 0.5f32),
+        .InvalidArgument,
+    )
+    vwt_expect_status(
+        try compute_image_diff(vwt_uniform(2u32, 3u32, 1u8, 1u8, 1u8, 255u8), vwt_uniform(2u32, 2u32, 1u8, 1u8, 1u8, 255u8), 0.5f32),
+        .InvalidArgument,
+    )
+    vwt_expect_status(
+        try compute_image_diff(vwt_uniform(0u32, 2u32, 0u8, 0u8, 0u8, 0u8), vwt_uniform(0u32, 2u32, 0u8, 0u8, 0u8, 0u8), 0.5f32),
+        .InvalidArgument,
+    )
+}
+
+priv fn vwt_thresh_before() -> ImageData {
+    let data = Vec.with_capacity<u8>(16u64)
+    let i = 0u64
+    while i < 4u64 {
+        data.push(0u8)
+        data.push(0u8)
+        data.push(0u8)
+        data.push(255u8)
+        i += 1u64
+    }
+    vwt_image_rgba8(2u32, 2u32, move data)
+}
+
+priv fn vwt_thresh_after() -> ImageData {
+    let data = Vec.with_capacity<u8>(16u64)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(255u8)
+    data.push(5u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(255u8)
+    data.push(20u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(255u8)
+    data.push(200u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(255u8)
+    vwt_image_rgba8(2u32, 2u32, move data)
+}
+
+priv fn vwt_fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { FfiError } {
+    let rr: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match rr {
+        .Ok(v) => v,
+        .Err(e) => fail err_io_sys(e),
+    }
+}
+
+priv fn vwt_fs_mkdir_exclusive(path: str) -> () needs { std.sys.Fs } fails { FfiError } {
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(path, 448u32)
+    match made {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_sys(e),
+    }
+}
+
+priv fn vwt_fs_list_len(path: str) -> u64 needs { std.sys.Fs } fails { FfiError } {
+    let listed = try std.sys.Fs.list(path)
+    match listed {
+        .Ok(entries) => entries.len(),
+        .Err(e) => fail err_io_sys(e),
+    }
+}
+
+test "vwt compute_image_diff honors threshold boundaries and rejects invalid" {
+    let d000 = compute_image_diff(vwt_thresh_before(), vwt_thresh_after(), 0.0f32)?
+    let d005 = compute_image_diff(vwt_thresh_before(), vwt_thresh_after(), 0.05f32)?
+    let d050 = compute_image_diff(vwt_thresh_before(), vwt_thresh_after(), 0.5f32)?
+    let mse_exp = (25.0f64 + 400.0f64 + 40000.0f64) / (12.0f64 * 255.0f64 * 255.0f64)
+    let ma_exp = 225.0f64 / (12.0f64 * 255.0f64)
+    let max_exp = 200.0f64 / 255.0f64
+    assert vwt_approx(d000.mse, mse_exp, 1e-15f64)
+    assert vwt_approx(d005.mse, mse_exp, 1e-15f64)
+    assert vwt_approx(d050.mse, mse_exp, 1e-15f64)
+    assert d000.psnr_db == d050.psnr_db
+    assert vwt_approx(d000.mean_abs_diff, ma_exp, 1e-15f64)
+    assert vwt_approx(d005.mean_abs_diff, ma_exp, 1e-15f64)
+    assert vwt_approx(d050.mean_abs_diff, ma_exp, 1e-15f64)
+    assert vwt_approx(d000.max_abs_diff, max_exp, 1e-15f64)
+    assert vwt_approx(d005.max_abs_diff, max_exp, 1e-15f64)
+    assert vwt_approx(d050.max_abs_diff, max_exp, 1e-15f64)
+
+    assert vwt_approx(d000.changed_pct, 75.0f64, 1e-15f64)
+    assert d000.has_2d == 1u32
+    assert d000.bbox_2d[0u64] == 0u32 && d000.bbox_2d[1u64] == 0u32
+    assert d000.bbox_2d[2u64] == 1u32 && d000.bbox_2d[3u64] == 1u32
+    assert vwt_approx(d005.changed_pct, 50.0f64, 1e-15f64)
+    assert d005.has_2d == 1u32
+    assert d005.bbox_2d[0u64] == 0u32 && d005.bbox_2d[1u64] == 1u32
+    assert d005.bbox_2d[2u64] == 1u32 && d005.bbox_2d[3u64] == 1u32
+    assert vwt_approx(d050.changed_pct, 25.0f64, 1e-15f64)
+    assert d050.has_2d == 1u32
+    assert d050.bbox_2d[0u64] == 1u32 && d050.bbox_2d[1u64] == 1u32
+    assert d050.bbox_2d[2u64] == 1u32 && d050.bbox_2d[3u64] == 1u32
+
+    vwt_expect_status(try compute_image_diff(vwt_thresh_before(), vwt_thresh_after(), -0.0001f32), .InvalidArgument)
+    vwt_expect_status(try compute_image_diff(vwt_thresh_before(), vwt_thresh_after(), -1.0f32), .InvalidArgument)
+    vwt_expect_status(try compute_image_diff(vwt_thresh_before(), vwt_thresh_after(), std.f32.NAN), .InvalidArgument)
+    vwt_expect_status(try compute_image_diff(vwt_thresh_before(), vwt_thresh_after(), std.f32.INFINITY), .InvalidArgument)
+    vwt_expect_status(try compute_image_diff(vwt_thresh_before(), vwt_thresh_after(), -std.f32.INFINITY), .InvalidArgument)
+}
+
+test "vwt scratch dir exclusive creation preserves existing contents" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs } {
+        let base = host_temp_dir()
+        let pid = FfiOs.pid()
+        let first = FfiOs.next_id()
+        let dirs = Vec.new<str>()
+        let i = 0u64
+        while i < 4u64 {
+            let id = first + 1u64 + i
+            let d = path_join(base, "baku-vw-$pid-$id")
+            vwt_fs_mkdir_exclusive(d.clone())?
+            let payload = std.bytes.of_str("keep-$id")
+            std.sys.Fs.write(path_join(d.clone(), "sentinel.txt"), payload)?
+            dirs.push(d.clone())
+            i += 1u64
+        }
+        let created = vw_make_scratch_dir()?
+        let c = 0u64
+        while c < dirs.len() {
+            assert created != dirs[c]
+            let got = vwt_fs_read(path_join(dirs[c].clone(), "sentinel.txt"))?
+            let exp = std.bytes.of_str("keep-${first + 1u64 + c}")
+            assert got.len() == exp.len()
+            let k = 0u64
+            while k < got.len() {
+                assert got[k] == exp[k]
+                k += 1u64
+            }
+            c += 1u64
+        }
+        assert vwt_fs_list_len(created)? == 0u64
+        vw_cleanup_dir(created)
+        let j = 0u64
+        while j < dirs.len() {
+            vw_cleanup_dir(dirs[j].clone())
+            j += 1u64
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// FFI PNG image stats / diff / visual diff tests
+// ---------------------------------------------------------------------------
+
+test "vwt ffi image stats reads png files and reports io and invalid args" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, DefaultBackends } {
+        let td = std.r#test.TempDir.with_prefix("vwt-stats")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let checker_path = "${root}/checker.png"
+        let black_path = "${root}/black.png"
+        let bad_path = "${root}/bad.png"
+        let missing_path = "${root}/missing.png"
+        standalone_save_png(vwt_checker(8u32, 8u32, [255u8, 255u8, 255u8], [0u8, 0u8, 0u8]), checker_path)?
+        standalone_save_png(vwt_uniform(2u32, 2u32, 0u8, 0u8, 0u8, 255u8), black_path)?
+        let bad_bytes = std.bytes.of_str("not a png")
+        std.sys.Fs.write(bad_path, bad_bytes)?
+
+        let out = FfiOs.alloc(56u64)
+        defer FfiOs.free(out)
+        let c_checker = vwt_cstr(checker_path)
+        defer FfiOs.free(c_checker)
+        impl_ba_image_stats(c_checker, out)?
+        let got = read_BaImageStats(out)?
+        let exp = compute_image_stats(vwt_checker(8u32, 8u32, [255u8, 255u8, 255u8], [0u8, 0u8, 0u8]))?
+        assert got.width == 8u32 && got.height == 8u32
+        assert got.mean_luma == exp.mean_luma
+        assert got.min_luma == exp.min_luma
+        assert got.max_luma == exp.max_luma
+        assert got.std_luma == exp.std_luma
+        assert got.clipped_pct == exp.clipped_pct
+        assert got.is_blank == exp.is_blank
+        assert vwt_approx(got.mean_luma, 0.5f64, 1e-12f64)
+        assert got.min_luma == 0.0f64
+        assert vwt_approx(got.clipped_pct, 50.0f64, 1e-12f64)
+        assert got.is_blank == 0u32
+
+        let c_black = vwt_cstr(black_path)
+        defer FfiOs.free(c_black)
+        impl_ba_image_stats(c_black, out)?
+        let gb = read_BaImageStats(out)?
+        assert gb.width == 2u32 && gb.height == 2u32
+        assert gb.mean_luma == 0.0f64 && gb.min_luma == 0.0f64 && gb.max_luma == 0.0f64
+        assert gb.std_luma == 0.0f64 && gb.clipped_pct == 0.0f64 && gb.is_blank == 1u32
+
+        let c_missing = vwt_cstr(missing_path)
+        defer FfiOs.free(c_missing)
+        let c_bad = vwt_cstr(bad_path)
+        defer FfiOs.free(c_bad)
+        let c_empty = vwt_cstr("")
+        defer FfiOs.free(c_empty)
+        vwt_expect_status(try impl_ba_image_stats(c_missing, out), .Io)
+        vwt_expect_status(try impl_ba_image_stats(c_bad, out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_image_stats(0u64, out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_image_stats(c_checker, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_image_stats(c_empty, out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_image_stats(c_checker, out + 1u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_image_stats(0u64, 0u64), .InvalidArgument)
+    }
+}
+
+test "vwt ffi image diff visual diff heatmap and sheet png artifacts" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, DefaultBackends } {
+        let td = std.r#test.TempDir.with_prefix("vwt-diff")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let before_path = "${root}/before.png"
+        let after_path = "${root}/after.png"
+        let heat_path = "${root}/nested/heat.png"
+        let sheet_path = "${root}/sheet.png"
+
+        let before = vwt_uniform(8u32, 8u32, 40u8, 60u8, 80u8, 255u8)
+        let after = vwt_diff_after_image()
+        standalone_save_png(vwt_uniform(8u32, 8u32, 40u8, 60u8, 80u8, 255u8), before_path)?
+        standalone_save_png(vwt_diff_after_image(), after_path)?
+
+        let c_before = vwt_cstr(before_path)
+        defer FfiOs.free(c_before)
+        let c_after = vwt_cstr(after_path)
+        defer FfiOs.free(c_after)
+        let c_heat = vwt_cstr(heat_path)
+        defer FfiOs.free(c_heat)
+        let c_sheet = vwt_cstr(sheet_path)
+        defer FfiOs.free(c_sheet)
+        let out = FfiOs.alloc(96u64)
+        defer FfiOs.free(out)
+        let out2 = FfiOs.alloc(96u64)
+        defer FfiOs.free(out2)
+
+        impl_ba_image_diff(c_before, c_after, c_heat, out)?
+        let d = read_BaDiff(out)?
+        let abs_sum = 62.0f64 * 30.0f64 + 70.0f64 + 40.0f64
+        let sq_sum = 62.0f64 * 300.0f64 + 2700.0f64 + 1600.0f64
+        let n = 64.0f64 * 3.0f64
+        let mse_exp = sq_sum / (n * 255.0f64 * 255.0f64)
+        assert vwt_approx(d.mse, mse_exp, 1e-15f64)
+        assert vwt_approx(d.mean_abs_diff, abs_sum / (n * 255.0f64), 1e-15f64)
+        assert vwt_approx(d.max_abs_diff, 50.0f64 / 255.0f64, 1e-15f64)
+        assert vwt_approx(d.changed_pct, 100.0f64, 1e-15f64)
+        assert vwt_approx(d.psnr_db, -10.0f64 * std.f64.log10(mse_exp), 1e-9f64)
+        assert d.ssim >= -1.0f64 && d.ssim <= 1.0f64 && d.ssim < 1.0f64
+        assert d.bbox_2d[0u64] == 0u32 && d.bbox_2d[1u64] == 0u32
+        assert d.bbox_2d[2u64] == 7u32 && d.bbox_2d[3u64] == 7u32
+        assert d.has_2d == 1u32 && d.has_3d == 0u32
+        let oracle = compute_image_diff(before, after, 0.0f32)?
+        assert d.mse == oracle.mse && d.mean_abs_diff == oracle.mean_abs_diff
+        assert d.psnr_db == oracle.psnr_db && d.ssim == oracle.ssim
+
+        let heat_bytes = std.sys.Fs.read(heat_path)?
+        let heat_dec = decode_png_rgba8(heat_bytes.view_of())?
+        assert heat_dec.0 == 8u32 && heat_dec.1 == 8u32 && heat_dec.2.len() == 256u64
+        let hdata = heat_dec.2
+        let h10 = vwt_heat_expect(10u8)
+        let h40 = vwt_heat_expect(40u8)
+        let h50 = vwt_heat_expect(50u8)
+        vwt_check_pixel(hdata, 8u32, 0u64, 0u64, h10)
+        vwt_check_pixel(hdata, 8u32, 2u64, 1u64, h50)
+        vwt_check_pixel(hdata, 8u32, 5u64, 4u64, h40)
+        vwt_check_pixel(hdata, 8u32, 7u64, 7u64, h10)
+
+        impl_ba_visual_diff(c_before, c_after, c_sheet, out2)?
+        let d2 = read_BaDiff(out2)?
+        assert d2.mse == d.mse && d2.mean_abs_diff == d.mean_abs_diff
+        assert d2.max_abs_diff == d.max_abs_diff && d2.changed_pct == d.changed_pct
+        assert d2.psnr_db == d.psnr_db && d2.ssim == d.ssim
+        assert d2.has_2d == 1u32 && d2.has_3d == 0u32
+        assert d2.bbox_2d[2u64] == 7u32 && d2.bbox_2d[3u64] == 7u32
+
+        let sheet_bytes = std.sys.Fs.read(sheet_path)?
+        let sheet = decode_png_rgba8(sheet_bytes.view_of())?
+        assert sheet.0 == 44u32 && sheet.1 == 29u32 && sheet.2.len() == 44u64 * 29u64 * 4u64
+        let sdata = sheet.2
+        vwt_check_pixel(sdata, 44u32, 0u64, 0u64, [12u8, 12u8, 14u8, 255u8])
+        let before_px: [u8; 4] = [40u8, 60u8, 80u8, 255u8]
+        let after_px: [u8; 4] = [90u8, 70u8, 90u8, 255u8]
+        let after_px_base: [u8; 4] = [50u8, 70u8, 90u8, 255u8]
+        vwt_check_pixel(sdata, 44u32, 5u64, 16u64, before_px)
+        vwt_check_pixel(sdata, 44u32, 18u64, 16u64, after_px_base)
+        vwt_check_pixel(sdata, 44u32, 18u64 + 2u64, 16u64 + 1u64, after_px)
+        vwt_check_pixel(sdata, 44u32, 31u64, 16u64, h10)
+        vwt_check_pixel(sdata, 44u32, 31u64 + 2u64, 16u64 + 1u64, h50)
+
+        // Identical image visual diff produces one-hot heatmap.
+        let same_path = "${root}/same.png"
+        let same_sheet = "${root}/same_sheet.png"
+        standalone_save_png(vwt_uniform(4u32, 4u32, 10u8, 20u8, 30u8, 255u8), same_path)?
+        let c_same = vwt_cstr(same_path)
+        defer FfiOs.free(c_same)
+        let c_same_sheet = vwt_cstr(same_sheet)
+        defer FfiOs.free(c_same_sheet)
+        impl_ba_visual_diff(c_same, c_same, c_same_sheet, out2)?
+        let ds = read_BaDiff(out2)?
+        assert ds.psnr_db == std.f64.INFINITY && ds.ssim == 1.0f64
+        assert ds.mse == 0.0f64 && ds.changed_pct == 0.0f64 && ds.has_2d == 0u32
+        let same_bytes = std.sys.Fs.read(same_sheet)?
+        let ss_sheet = decode_png_rgba8(same_bytes.view_of())?
+        assert ss_sheet.0 == 32u32 && ss_sheet.1 == 25u32
+        let hs0 = vwt_heat_expect(0u8)
+        vwt_check_pixel(ss_sheet.2, 32u32, 5u64, 16u64, [10u8, 20u8, 30u8, 255u8])
+        vwt_check_pixel(ss_sheet.2, 32u32, 23u64, 16u64, hs0)
+
+        // Missing files, mismatched sizes and null pointers.
+        let missing_before = vwt_cstr("${root}/missing_before.png")
+        defer FfiOs.free(missing_before)
+        let missing_after = vwt_cstr("${root}/missing_after.png")
+        defer FfiOs.free(missing_after)
+        vwt_expect_status(try impl_ba_image_diff(missing_before, c_after, c_heat, out), .Io)
+        vwt_expect_status(try impl_ba_image_diff(c_before, missing_after, c_heat, out), .Io)
+        vwt_expect_status(try impl_ba_visual_diff(missing_before, c_after, c_sheet, out), .Io)
+        vwt_expect_status(try impl_ba_image_diff(0u64, c_after, c_heat, out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_image_diff(c_before, 0u64, c_heat, out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_image_diff(c_before, c_after, 0u64, out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_image_diff(c_before, c_after, c_heat, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_visual_diff(0u64, c_after, c_sheet, out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_visual_diff(c_before, 0u64, c_sheet, out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_visual_diff(c_before, c_after, 0u64, out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_visual_diff(c_before, c_after, c_sheet, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_image_diff(missing_before, missing_after, c_heat, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_image_diff(c_before, c_after, c_heat, out + 1u64), .InvalidArgument)
+
+        let small_path = "${root}/small.png"
+        standalone_save_png(vwt_uniform(2u32, 2u32, 1u8, 2u8, 3u8, 255u8), small_path)?
+        let c_small = vwt_cstr(small_path)
+        defer FfiOs.free(c_small)
+        vwt_expect_status(try impl_ba_image_diff(c_before, c_small, c_heat, out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_visual_diff(c_before, c_small, c_sheet, out), .InvalidArgument)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// impl_ba_edit_encode_video / encode_sequence tests with mock MediaBackend
+// ---------------------------------------------------------------------------
+
+test "vwt edit encode video validation rejects empty null and bad options" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, VwtProgressSyms, MediaBackend = vwt_mock_media } {
+        let cap = vwt_cap_begin()
+        defer vwt_cap_end(cap)
+        let c_out = vwt_cstr("/tmp/vwt-encode-invalid.mp4")
+        defer FfiOs.free(c_out)
+        let c_empty = vwt_cstr("")
+        defer FfiOs.free(c_empty)
+        let c_f1 = vwt_cstr("/tmp/vwt-e1.png")
+        defer FfiOs.free(c_f1)
+        let c_f2 = vwt_cstr("/tmp/vwt-e2.png")
+        defer FfiOs.free(c_f2)
+        let paths = FfiOs.alloc(16u64)
+        defer FfiOs.free(paths)
+        raw_write_u64(paths, c_f1)
+        raw_write_u64(paths + 8u64, c_f2)
+        let paths_bad = FfiOs.alloc(8u64)
+        defer FfiOs.free(paths_bad)
+        raw_write_u64(paths_bad, 0u64)
+        let paths_empty = FfiOs.alloc(8u64)
+        defer FfiOs.free(paths_empty)
+        raw_write_u64(paths_empty, c_empty)
+
+        vwt_expect_status(try impl_ba_edit_encode_video(0u64, 0u64, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 0u64, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_video(0u64, 1u64, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_video(paths_bad, 1u64, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_video(paths_empty, 1u64, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, 0u64, 0u64, 0u64, c_empty), .InvalidArgument)
+
+        let bad_preset = vwt_alloc_video_opts(BaVideoOptions { fps_num: 0u32, fps_den: 0u32, preset: 4u32, crf: 0u32 })?
+        defer FfiOs.free(bad_preset)
+        let bad_crf = vwt_alloc_video_opts(BaVideoOptions { fps_num: 24u32, fps_den: 1u32, preset: 0u32, crf: 52u32 })?
+        defer FfiOs.free(bad_crf)
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, 0u64, 0u64, bad_preset, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, 0u64, 0u64, bad_crf, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, 0u64, 0u64, bad_preset + 1u64, c_out), .InvalidArgument)
+
+        let track = FfiOs.alloc(24u64)
+        defer FfiOs.free(track)
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, 0u64, 1u64, 0u64, c_out), .InvalidArgument)
+        write_BaAudioTrack(track, BaAudioTrack { path: 0u64, start_seconds: 0.0f64, gain_db: 0.0f32 })?
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, track, 1u64, 0u64, c_out), .InvalidArgument)
+        write_BaAudioTrack(track, BaAudioTrack { path: c_empty, start_seconds: 0.0f64, gain_db: 0.0f32 })?
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, track, 1u64, 0u64, c_out), .InvalidArgument)
+        write_BaAudioTrack(track, BaAudioTrack { path: c_f1, start_seconds: std.f64.NAN, gain_db: 0.0f32 })?
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, track, 1u64, 0u64, c_out), .InvalidArgument)
+        write_BaAudioTrack(track, BaAudioTrack { path: c_f1, start_seconds: std.f64.INFINITY, gain_db: 0.0f32 })?
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, track, 1u64, 0u64, c_out), .InvalidArgument)
+        write_BaAudioTrack(track, BaAudioTrack { path: c_f1, start_seconds: 0.0f64, gain_db: std.f32.NAN })?
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, track, 1u64, 0u64, c_out), .InvalidArgument)
+        write_BaAudioTrack(track, BaAudioTrack { path: c_f1, start_seconds: 0.0f64, gain_db: std.f32.INFINITY })?
+        vwt_expect_status(try impl_ba_edit_encode_video(paths, 1u64, track, 1u64, 0u64, c_out), .InvalidArgument)
+        assert vwt_cap_used(cap) == 0u32
+    }
+}
+
+test "vwt edit encode video forwards frames audio and option defaults" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, VwtProgressSyms, MediaBackend = vwt_mock_media } {
+        let cap = vwt_cap_begin()
+        defer vwt_cap_end(cap)
+        let p1 = vwt_cstr("/tmp/vwt-v1.png")
+        defer FfiOs.free(p1)
+        let p2 = vwt_cstr("/tmp/vwt-v2.png")
+        defer FfiOs.free(p2)
+        let out_path = vwt_cstr("/tmp/vwt-video.mp4")
+        defer FfiOs.free(out_path)
+        let audio1 = vwt_cstr("/tmp/vwt-a1.wav")
+        defer FfiOs.free(audio1)
+        let paths = FfiOs.alloc(16u64)
+        defer FfiOs.free(paths)
+        raw_write_u64(paths, p1)
+        raw_write_u64(paths + 8u64, p2)
+        let tracks = FfiOs.alloc(48u64)
+        defer FfiOs.free(tracks)
+        write_BaAudioTrack(tracks, BaAudioTrack { path: audio1, start_seconds: 1.25f64, gain_db: -3.5f32 })?
+
+        impl_ba_edit_encode_video(paths, 2u64, 0u64, 0u64, 0u64, out_path)?
+        let base = cap
+        assert vwt_cap_used(base) > 0u32
+        let off = 0u64
+        let r_tag = vwt_cap_take_str(base, off)?
+        let tag = r_tag.0
+        off = r_tag.1
+        assert tag == "encode_video"
+        let r_fc = vwt_cap_take_u32(base, off)
+        assert r_fc.0 == 2u32
+        off = r_fc.1
+        let r_s1 = vwt_cap_take_str(base, off)?
+        assert r_s1.0 == "/tmp/vwt-v1.png"
+        off = r_s1.1
+        let r_s2 = vwt_cap_take_str(base, off)?
+        assert r_s2.0 == "/tmp/vwt-v2.png"
+        off = r_s2.1
+        let r_ac = vwt_cap_take_u32(base, off)
+        assert r_ac.0 == 0u32
+        off = r_ac.1
+        let r_fn = vwt_cap_take_u32(base, off)
+        let r_fd = vwt_cap_take_u32(base, r_fn.1)
+        let r_pre = vwt_cap_take_u32(base, r_fd.1)
+        let r_crf = vwt_cap_take_u32(base, r_pre.1)
+        assert r_fn.0 == 24u32 && r_fd.0 == 1u32 && r_pre.0 == 0u32 && r_crf.0 == 0u32
+        off = r_crf.1
+        let r_op = vwt_cap_take_str(base, off)?
+        assert r_op.0 == "/tmp/vwt-video.mp4"
+        off = r_op.1
+        assert off == vwt_cap_used(base).to_u64()
+
+        // Explicit options with zero fps fields normalize to 24/1 and audio passes through.
+        vwt_cap_clear(base)
+        let opts2 = vwt_alloc_video_opts(BaVideoOptions { fps_num: 0u32, fps_den: 0u32, preset: 2u32, crf: 23u32 })?
+        defer FfiOs.free(opts2)
+        impl_ba_edit_encode_video(paths, 1u64, tracks, 1u64, opts2, out_path)?
+        let o2 = 0u64
+        let t2 = vwt_cap_take_str(base, o2)?
+        assert t2.0 == "encode_video"
+        let fc2 = vwt_cap_take_u32(base, t2.1)
+        assert fc2.0 == 1u32
+        let s1b = vwt_cap_take_str(base, fc2.1)?
+        assert s1b.0 == "/tmp/vwt-v1.png"
+        let ac2 = vwt_cap_take_u32(base, s1b.1)
+        assert ac2.0 == 1u32
+        let tr_path = vwt_cap_take_u64(base, ac2.1)
+        assert tr_path.0 == audio1
+        let tr_start = vwt_cap_take_f64(base, tr_path.1)
+        assert tr_start.0 == 1.25f64
+        let tr_gain = vwt_cap_take_f32(base, tr_start.1)
+        assert tr_gain.0 == -3.5f32
+        let fn2 = vwt_cap_take_u32(base, tr_gain.1)
+        let fd2 = vwt_cap_take_u32(base, fn2.1)
+        let pr2 = vwt_cap_take_u32(base, fd2.1)
+        let cr2 = vwt_cap_take_u32(base, pr2.1)
+        assert fn2.0 == 24u32 && fd2.0 == 1u32 && pr2.0 == 2u32 && cr2.0 == 23u32
+        let op2 = vwt_cap_take_str(base, cr2.1)?
+        assert op2.0 == "/tmp/vwt-video.mp4"
+        assert op2.1 == vwt_cap_used(base).to_u64()
+
+        // Non-zero fps and max valid preset/crf pass through unchanged.
+        vwt_cap_clear(base)
+        let opts3 = vwt_alloc_video_opts(BaVideoOptions { fps_num: 30000u32, fps_den: 1001u32, preset: 3u32, crf: 51u32 })?
+        defer FfiOs.free(opts3)
+        impl_ba_edit_encode_video(paths, 2u64, tracks, 1u64, opts3, out_path)?
+        let t3 = vwt_cap_take_str(base, 0u64)?
+        assert t3.0 == "encode_video"
+        let fc3 = vwt_cap_take_u32(base, t3.1)
+        assert fc3.0 == 2u32
+        let s1c = vwt_cap_take_str(base, fc3.1)?
+        let s2c = vwt_cap_take_str(base, s1c.1)?
+        assert s1c.0 == "/tmp/vwt-v1.png" && s2c.0 == "/tmp/vwt-v2.png"
+        let ac3 = vwt_cap_take_u32(base, s2c.1)
+        assert ac3.0 == 1u32
+        let tr3 = vwt_cap_take_u64(base, ac3.1)
+        let st3 = vwt_cap_take_f64(base, tr3.1)
+        let gn3 = vwt_cap_take_f32(base, st3.1)
+        assert tr3.0 == audio1 && st3.0 == 1.25f64 && gn3.0 == -3.5f32
+        let fn3 = vwt_cap_take_u32(base, gn3.1)
+        let fd3 = vwt_cap_take_u32(base, fn3.1)
+        let pr3 = vwt_cap_take_u32(base, fd3.1)
+        let cr3 = vwt_cap_take_u32(base, pr3.1)
+        assert fn3.0 == 30000u32 && fd3.0 == 1001u32 && pr3.0 == 3u32 && cr3.0 == 51u32
+        let op3 = vwt_cap_take_str(base, cr3.1)?
+        assert op3.0 == "/tmp/vwt-video.mp4"
+        assert op3.1 == vwt_cap_used(base).to_u64()
+    }
+}
+
+test "vwt edit encode sequence validates and expands frame paths" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, VwtProgressSyms, MediaBackend = vwt_mock_media } {
+        let cap = vwt_cap_begin()
+        defer vwt_cap_end(cap)
+        let c_dir = vwt_cstr("/tmp/vwt-frames")
+        defer FfiOs.free(c_dir)
+        let c_dir2 = vwt_cstr("/tmp/vwt-frames2")
+        defer FfiOs.free(c_dir2)
+        let c_out = vwt_cstr("/tmp/vwt-seq.mp4")
+        defer FfiOs.free(c_out)
+        let c_empty = vwt_cstr("")
+        defer FfiOs.free(c_empty)
+        let c_pat_bad_dir = vwt_cstr("sub/frame_%04d.png")
+        defer FfiOs.free(c_pat_bad_dir)
+        let c_pat_bad_spec = vwt_cstr("frame_%x.png")
+        defer FfiOs.free(c_pat_bad_spec)
+        let c_pat_unclosed = vwt_cstr("frame_{frame.png")
+        defer FfiOs.free(c_pat_unclosed)
+        let c_pat_bad_width = vwt_cstr("frame_{frame:0x}.png")
+        defer FfiOs.free(c_pat_bad_width)
+        let c_pat_two = vwt_cstr("a_%d_%d.png")
+        defer FfiOs.free(c_pat_two)
+        let c_pat_ok = vwt_cstr("shot_%02d.png")
+        defer FfiOs.free(c_pat_ok)
+
+        vwt_expect_status(try impl_ba_edit_encode_sequence(0u64, 0u64, 1u32, 3u32, 1u32, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_empty, 0u64, 1u32, 3u32, 1u32, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, 0u64, 1u32, 3u32, 1u32, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, 0u64, 1u32, 3u32, 1u32, 0u64, 0u64, 0u64, c_empty), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, 0u64, 5u32, 3u32, 1u32, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        let bad_preset = vwt_alloc_video_opts(BaVideoOptions { fps_num: 24u32, fps_den: 1u32, preset: 4u32, crf: 0u32 })?
+        defer FfiOs.free(bad_preset)
+        let bad_crf = vwt_alloc_video_opts(BaVideoOptions { fps_num: 24u32, fps_den: 1u32, preset: 0u32, crf: 52u32 })?
+        defer FfiOs.free(bad_crf)
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, 0u64, 1u32, 3u32, 1u32, 0u64, 0u64, bad_preset, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, 0u64, 1u32, 3u32, 1u32, 0u64, 0u64, bad_crf, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, c_pat_bad_dir, 1u32, 3u32, 1u32, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, c_pat_bad_spec, 1u32, 3u32, 1u32, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, c_pat_unclosed, 1u32, 3u32, 1u32, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, c_pat_bad_width, 1u32, 3u32, 1u32, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, c_pat_two, 1u32, 3u32, 1u32, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        let track = FfiOs.alloc(24u64)
+        defer FfiOs.free(track)
+        let c_audio = vwt_cstr("/tmp/vwt-a.wav")
+        defer FfiOs.free(c_audio)
+        write_BaAudioTrack(track, BaAudioTrack { path: c_audio, start_seconds: 0.0f64, gain_db: std.f32.NAN })?
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, 0u64, 1u32, 3u32, 1u32, track, 1u64, 0u64, c_out), .InvalidArgument)
+        assert vwt_cap_used(cap) == 0u32
+
+        // Default pattern, step 0 treated as step 1, default video options.
+        impl_ba_edit_encode_sequence(c_dir, 0u64, 2u32, 4u32, 0u32, 0u64, 0u64, 0u64, c_out)?
+        let r1 = vwt_cap_take_str(cap, 0u64)?
+        assert r1.0 == "encode_video"
+        let fc = vwt_cap_take_u32(cap, r1.1)
+        assert fc.0 == 3u32
+        let p1 = vwt_cap_take_str(cap, fc.1)?
+        let p2 = vwt_cap_take_str(cap, p1.1)?
+        let p3 = vwt_cap_take_str(cap, p2.1)?
+        assert p1.0 == path_join("/tmp/vwt-frames", "frame_0002.png")
+        assert p2.0 == path_join("/tmp/vwt-frames", "frame_0003.png")
+        assert p3.0 == path_join("/tmp/vwt-frames", "frame_0004.png")
+        let ac = vwt_cap_take_u32(cap, p3.1)
+        assert ac.0 == 0u32
+        let fn1 = vwt_cap_take_u32(cap, ac.1)
+        let fd1 = vwt_cap_take_u32(cap, fn1.1)
+        let pr1 = vwt_cap_take_u32(cap, fd1.1)
+        let cr1 = vwt_cap_take_u32(cap, pr1.1)
+        assert fn1.0 == 24u32 && fd1.0 == 1u32 && pr1.0 == 0u32 && cr1.0 == 0u32
+        let op1 = vwt_cap_take_str(cap, cr1.1)?
+        assert op1.0 == "/tmp/vwt-seq.mp4"
+        assert op1.1 == vwt_cap_used(cap).to_u64()
+
+        // Custom pattern, step 3, explicit options and one audio track.
+        vwt_cap_clear(cap)
+        let opts2 = vwt_alloc_video_opts(BaVideoOptions { fps_num: 30u32, fps_den: 1u32, preset: 2u32, crf: 20u32 })?
+        defer FfiOs.free(opts2)
+        write_BaAudioTrack(track, BaAudioTrack { path: c_audio, start_seconds: 0.5f64, gain_db: -12.0f32 })?
+        impl_ba_edit_encode_sequence(c_dir2, c_pat_ok, 5u32, 8u32, 3u32, track, 1u64, opts2, c_out)?
+        let r2 = vwt_cap_take_str(cap, 0u64)?
+        assert r2.0 == "encode_video"
+        let fc2 = vwt_cap_take_u32(cap, r2.1)
+        assert fc2.0 == 2u32
+        let q1 = vwt_cap_take_str(cap, fc2.1)?
+        let q2 = vwt_cap_take_str(cap, q1.1)?
+        assert q1.0 == path_join("/tmp/vwt-frames2", "shot_05.png")
+        assert q2.0 == path_join("/tmp/vwt-frames2", "shot_08.png")
+        let ac2 = vwt_cap_take_u32(cap, q2.1)
+        assert ac2.0 == 1u32
+        let tp2 = vwt_cap_take_u64(cap, ac2.1)
+        assert tp2.0 == c_audio
+        let ts2 = vwt_cap_take_f64(cap, tp2.1)
+        assert ts2.0 == 0.5f64
+        let tg2 = vwt_cap_take_f32(cap, ts2.1)
+        assert tg2.0 == -12.0f32
+        let fn2 = vwt_cap_take_u32(cap, tg2.1)
+        let fd2 = vwt_cap_take_u32(cap, fn2.1)
+        let pr2 = vwt_cap_take_u32(cap, fd2.1)
+        let cr2 = vwt_cap_take_u32(cap, pr2.1)
+        assert fn2.0 == 30u32 && fd2.0 == 1u32 && pr2.0 == 2u32 && cr2.0 == 20u32
+        let op2 = vwt_cap_take_str(cap, cr2.1)?
+        assert op2.0 == "/tmp/vwt-seq.mp4"
+        assert op2.1 == vwt_cap_used(cap).to_u64()
+    }
+}
+
+
+
+test "vwt edit encode sequence rejects multi-frame pattern without placeholder" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, VwtProgressSyms, MediaBackend = vwt_mock_media } {
+        let cap = vwt_cap_begin()
+        defer vwt_cap_end(cap)
+        let c_dir = vwt_cstr("/tmp/vwt-ph")
+        defer FfiOs.free(c_dir)
+        let c_out = vwt_cstr("/tmp/vwt-ph.mp4")
+        defer FfiOs.free(c_out)
+        let c_plain = vwt_cstr("still.png")
+        defer FfiOs.free(c_plain)
+        let c_brace = vwt_cstr("{frame}.png")
+        defer FfiOs.free(c_brace)
+        let c_pct = vwt_cstr("frame_%03d.png")
+        defer FfiOs.free(c_pct)
+
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, c_plain, 1u32, 3u32, 1u32, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        assert vwt_cap_used(cap) == 0u32
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, c_plain, 2u32, 3u32, 1u32, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        assert vwt_cap_used(cap) == 0u32
+        vwt_expect_status(try impl_ba_edit_encode_sequence(c_dir, c_plain, 1u32, 10u32, 100u32, 0u64, 0u64, 0u64, c_out), .InvalidArgument)
+        assert vwt_cap_used(cap) == 0u32
+
+        // Single frame without placeholder is accepted and keeps its plain filename.
+        impl_ba_edit_encode_sequence(c_dir, c_plain, 5u32, 5u32, 1u32, 0u64, 0u64, 0u64, c_out)?
+        let r1 = vwt_cap_take_str(cap, 0u64)?
+        assert r1.0 == "encode_video"
+        let fc1 = vwt_cap_take_u32(cap, r1.1)
+        assert fc1.0 == 1u32
+        let pp1 = vwt_cap_take_str(cap, fc1.1)?
+        assert pp1.0 == path_join("/tmp/vwt-ph", "still.png")
+        let ac1 = vwt_cap_take_u32(cap, pp1.1)
+        assert ac1.0 == 0u32
+        let fn1 = vwt_cap_take_u32(cap, ac1.1)
+        let fd1 = vwt_cap_take_u32(cap, fn1.1)
+        let pr1 = vwt_cap_take_u32(cap, fd1.1)
+        let cr1 = vwt_cap_take_u32(cap, pr1.1)
+        assert fn1.0 == 24u32 && fd1.0 == 1u32 && pr1.0 == 0u32 && cr1.0 == 0u32
+        let op1 = vwt_cap_take_str(cap, cr1.1)?
+        assert op1.0 == "/tmp/vwt-ph.mp4"
+        assert op1.1 == vwt_cap_used(cap).to_u64()
+
+        // Brace placeholder multi-frame expansion is accepted.
+        vwt_cap_clear(cap)
+        impl_ba_edit_encode_sequence(c_dir, c_brace, 1u32, 3u32, 2u32, 0u64, 0u64, 0u64, c_out)?
+        let r2 = vwt_cap_take_str(cap, 0u64)?
+        assert r2.0 == "encode_video"
+        let fc2 = vwt_cap_take_u32(cap, r2.1)
+        assert fc2.0 == 2u32
+        let pp2a = vwt_cap_take_str(cap, fc2.1)?
+        let pp2b = vwt_cap_take_str(cap, pp2a.1)?
+        assert pp2a.0 == path_join("/tmp/vwt-ph", "1.png")
+        assert pp2b.0 == path_join("/tmp/vwt-ph", "3.png")
+        let ac2 = vwt_cap_take_u32(cap, pp2b.1)
+        assert ac2.0 == 0u32
+        let fn2 = vwt_cap_take_u32(cap, ac2.1)
+        let fd2 = vwt_cap_take_u32(cap, fn2.1)
+        let pr2 = vwt_cap_take_u32(cap, fd2.1)
+        let cr2 = vwt_cap_take_u32(cap, pr2.1)
+        assert fn2.0 == 24u32 && fd2.0 == 1u32 && pr2.0 == 0u32 && cr2.0 == 0u32
+        let op2 = vwt_cap_take_str(cap, cr2.1)?
+        assert op2.0 == "/tmp/vwt-ph.mp4"
+        assert op2.1 == vwt_cap_used(cap).to_u64()
+
+        // Percent placeholder multi-frame expansion is accepted.
+        vwt_cap_clear(cap)
+        impl_ba_edit_encode_sequence(c_dir, c_pct, 2u32, 4u32, 1u32, 0u64, 0u64, 0u64, c_out)?
+        let r3 = vwt_cap_take_str(cap, 0u64)?
+        assert r3.0 == "encode_video"
+        let fc3 = vwt_cap_take_u32(cap, r3.1)
+        assert fc3.0 == 3u32
+        let pp3a = vwt_cap_take_str(cap, fc3.1)?
+        let pp3b = vwt_cap_take_str(cap, pp3a.1)?
+        let pp3c = vwt_cap_take_str(cap, pp3b.1)?
+        assert pp3a.0 == path_join("/tmp/vwt-ph", "frame_002.png")
+        assert pp3b.0 == path_join("/tmp/vwt-ph", "frame_003.png")
+        assert pp3c.0 == path_join("/tmp/vwt-ph", "frame_004.png")
+        let ac3 = vwt_cap_take_u32(cap, pp3c.1)
+        assert ac3.0 == 0u32
+        let fn3 = vwt_cap_take_u32(cap, ac3.1)
+        let fd3 = vwt_cap_take_u32(cap, fn3.1)
+        let pr3 = vwt_cap_take_u32(cap, fd3.1)
+        let cr3 = vwt_cap_take_u32(cap, pr3.1)
+        assert fn3.0 == 24u32 && fd3.0 == 1u32 && pr3.0 == 0u32 && cr3.0 == 0u32
+        let op3 = vwt_cap_take_str(cap, cr3.1)?
+        assert op3.0 == "/tmp/vwt-ph.mp4"
+        assert op3.1 == vwt_cap_used(cap).to_u64()
+    }
+}
+// ---------------------------------------------------------------------------
+// impl_ba_scene_render_sequence tests with mock Render + Media layers
+// ---------------------------------------------------------------------------
+
+priv fn vwt_seq_name(frame: u32) -> str {
+    let raw = "$frame"
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("frame_")
+    let z = if raw.len() < 4u64 { 4u64 - raw.len() } else { 0u64 }
+    let i = 0u64
+    while i < z {
+        out.push_byte(48u8)
+        i += 1u64
+    }
+    out.push_str(raw)
+    out.push_str(".png")
+    out.to_str() ?? ""
+}
+
+priv fn vwt_assert_seq_capture(
+    base: u64,
+    out_dir: str,
+    first_frame: u32,
+    count: u32,
+    width: u32,
+    height: u32,
+) -> () needs { std.Unsafe } fails { FfiError } {
+    let off = 0u64
+    let i = 0u32
+    while i < count {
+        let frame = first_frame + i
+        let rt = vwt_cap_take_str(base, off)?
+        assert rt.0 == "render_preview"
+        off = rt.1
+        let rf = vwt_cap_take_u32(base, off)
+        assert rf.0 == frame
+        off = rf.1
+        let rw = vwt_cap_take_u32(base, off)
+        assert rw.0 == width
+        off = rw.1
+        let rh = vwt_cap_take_u32(base, off)
+        assert rh.0 == height
+        off = rh.1
+        let st = vwt_cap_take_str(base, off)?
+        assert st.0 == "save_png"
+        off = st.1
+        let sp = vwt_cap_take_str(base, off)?
+        assert sp.0 == path_join(out_dir, vwt_seq_name(frame))
+        off = sp.1
+        let sw = vwt_cap_take_u32(base, off)
+        assert sw.0 == width
+        off = sw.1
+        let sh = vwt_cap_take_u32(base, off)
+        assert sh.0 == height
+        off = sh.1
+        i += 1u32
+    }
+    assert off == vwt_cap_used(base).to_u64()
+}
+
+priv fn vwt_check_png_rgb(path: str, w: u32, h: u32, r: u8, g: u8, b: u8) -> () needs { std.sys.Fs } fails { FfiError } {
+    let rr: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let bytes = match rr {
+        .Ok(v) => v,
+        .Err(e) => fail err_io_sys(e),
+    }
+    let dec = decode_png_rgba8(bytes.view_of())?
+    assert dec.0 == w && dec.1 == h && dec.2.len() == w.to_u64() * h.to_u64() * 4u64
+    vwt_check_pixel(dec.2, w, 0u64, 0u64, [r, g, b, 255u8])
+    vwt_check_pixel(dec.2, w, w.to_u64() - 1u64, h.to_u64() - 1u64, [r, g, b, 255u8])
+}
+
+test "vwt scene render sequence validation rejects bad film range options handles" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, FfiOs, VwtProgressSyms, vwt_backends } {
+        let cap = vwt_cap_begin()
+        defer vwt_cap_end(cap)
+        let td = std.r#test.TempDir.with_prefix("vwt-seq-val")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let scene = vwt_new_scene()?
+        defer vwt_drop_scene(scene)
+        let film = vwt_alloc_film(BaFilm { width: 8u32, height: 6u32, samples: 2u32, columns: 2u32, shutter: 0.5f32 })?
+        defer FfiOs.free(film)
+        let opts = vwt_alloc_seq_opts(BaSequenceOptions { start_frame: 1u32, end_frame: 2u32, step: 1u32, format: 0u32, overwrite: 0u32, denoise: 0u32, log_progress: 0u32 })?
+        defer FfiOs.free(opts)
+        let c_dev = vwt_cstr("CPU")
+        defer FfiOs.free(c_dev)
+        let c_dir = vwt_cstr("${root}/out")
+        defer FfiOs.free(c_dir)
+        let c_empty = vwt_cstr("")
+        defer FfiOs.free(c_empty)
+        let c_pat = vwt_cstr("still.png")
+        defer FfiOs.free(c_pat)
+        let c_pat_slash = vwt_cstr("sub/frame_%04d.png")
+        defer FfiOs.free(c_pat_slash)
+
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, 0u64, c_dev, c_dir, 0u64, 0u64, 0u64, opts, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, 0u64, c_dir, 0u64, 0u64, 0u64, opts, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_empty, c_dir, 0u64, 0u64, 0u64, opts, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, 0u64, 0u64, 0u64, 0u64, opts, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_empty, 0u64, 0u64, 0u64, opts, 0u64, 0u64), .InvalidArgument)
+
+        let bad_fmt = vwt_alloc_seq_opts(BaSequenceOptions { start_frame: 1u32, end_frame: 2u32, step: 1u32, format: 2u32, overwrite: 0u32, denoise: 0u32, log_progress: 0u32 })?
+        defer FfiOs.free(bad_fmt)
+        let bad_ow = vwt_alloc_seq_opts(BaSequenceOptions { start_frame: 1u32, end_frame: 2u32, step: 1u32, format: 0u32, overwrite: 2u32, denoise: 0u32, log_progress: 0u32 })?
+        defer FfiOs.free(bad_ow)
+        let bad_dn = vwt_alloc_seq_opts(BaSequenceOptions { start_frame: 1u32, end_frame: 2u32, step: 1u32, format: 0u32, overwrite: 0u32, denoise: 2u32, log_progress: 0u32 })?
+        defer FfiOs.free(bad_dn)
+        let bad_log = vwt_alloc_seq_opts(BaSequenceOptions { start_frame: 1u32, end_frame: 2u32, step: 1u32, format: 0u32, overwrite: 0u32, denoise: 0u32, log_progress: 2u32 })?
+        defer FfiOs.free(bad_log)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, bad_fmt, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, bad_ow, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, bad_dn, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, bad_log, 0u64, 0u64), .InvalidArgument)
+
+        let bad_range = vwt_alloc_seq_opts(BaSequenceOptions { start_frame: 5u32, end_frame: 4u32, step: 1u32, format: 0u32, overwrite: 0u32, denoise: 0u32, log_progress: 0u32 })?
+        defer FfiOs.free(bad_range)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, bad_range, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 2u64, opts, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, opts + 1u64, 0u64, 0u64), .InvalidArgument)
+        let sparse_bad = FfiOs.alloc(8u64)
+        defer FfiOs.free(sparse_bad)
+        raw_write_u32(sparse_bad, 2u32)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, sparse_bad + 1u64, 1u64, opts, 0u64, 0u64), .InvalidArgument)
+
+        let c_vulkan = vwt_cstr("VULKAN")
+        defer FfiOs.free(c_vulkan)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_vulkan, c_dir, 0u64, 0u64, 0u64, opts, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(0xabcdefu64, film, c_dev, c_dir, 0u64, 0u64, 0u64, opts, 0u64, 0u64), .InvalidHandle)
+
+        let zf_w = vwt_alloc_film(BaFilm { width: 0u32, height: 6u32, samples: 2u32, columns: 2u32, shutter: 0.5f32 })?
+        defer FfiOs.free(zf_w)
+        let zf_h = vwt_alloc_film(BaFilm { width: 8u32, height: 0u32, samples: 2u32, columns: 2u32, shutter: 0.5f32 })?
+        defer FfiOs.free(zf_h)
+        let zf_s = vwt_alloc_film(BaFilm { width: 8u32, height: 6u32, samples: 0u32, columns: 2u32, shutter: 0.5f32 })?
+        defer FfiOs.free(zf_s)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, zf_w, c_dev, c_dir, 0u64, 0u64, 0u64, opts, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, zf_h, c_dev, c_dir, 0u64, 0u64, 0u64, opts, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, zf_s, c_dev, c_dir, 0u64, 0u64, 0u64, opts, 0u64, 0u64), .InvalidArgument)
+        let (si, sb, st) = scene_take(scene)?
+        assert st.objects.len() == 0u64
+        scene_put(si, sb, move st)
+
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, c_pat, 0u64, 0u64, opts, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, c_pat_slash, 0u64, 0u64, opts, 0u64, 0u64), .InvalidArgument)
+        assert vwt_cap_used(cap) == 0u32
+    }
+}
+
+test "vwt scene render sequence preview renders png resumes overwrites sparse and exr" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, FfiOs, VwtProgressSyms, vwt_backends } {
+        let cap = vwt_cap_begin()
+        defer vwt_cap_end(cap)
+        let td = std.r#test.TempDir.with_prefix("vwt-seq-ok")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let scene = vwt_new_scene()?
+        defer vwt_drop_scene(scene)
+        let prev_preset = FfiOs.preview_swap(preview_preset_tag(.Some(.Workbench)))
+        defer { let _ = FfiOs.preview_swap(prev_preset) }
+
+        let film = vwt_alloc_film(BaFilm { width: 8u32, height: 6u32, samples: 3u32, columns: 2u32, shutter: 0.5f32 })?
+        defer FfiOs.free(film)
+        let opts = vwt_alloc_seq_opts(BaSequenceOptions { start_frame: 1u32, end_frame: 3u32, step: 1u32, format: 0u32, overwrite: 0u32, denoise: 0u32, log_progress: 0u32 })?
+        defer FfiOs.free(opts)
+        let c_dev = vwt_cstr("CPU")
+        defer FfiOs.free(c_dev)
+        let out_dir = "${root}/seq"
+        let c_dir = vwt_cstr(out_dir)
+        defer FfiOs.free(c_dir)
+        let pbuf = FfiOs.alloc(48u64)
+        defer FfiOs.free(pbuf)
+        raw_write_u32(pbuf, 0u32)
+        raw_write_u32(pbuf + 36u64, 0u32)
+        let cb = std.ffi.CFn.raw(VwtProgressSyms.record_sym())
+
+        impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, opts, cb, pbuf)?
+        vwt_assert_seq_capture(cap, out_dir, 1u32, 3u32, 8u32, 6u32)?
+        vwt_check_png_rgb(path_join(out_dir, "frame_0001.png"), 8u32, 6u32, 1u8, 77u8, 33u8)?
+        vwt_check_png_rgb(path_join(out_dir, "frame_0002.png"), 8u32, 6u32, 2u8, 77u8, 33u8)?
+        vwt_check_png_rgb(path_join(out_dir, "frame_0003.png"), 8u32, 6u32, 3u8, 77u8, 33u8)?
+        assert raw_read_u32(pbuf) == 3u32
+        assert raw_read_u32(pbuf + 32u64) == 0u32
+        assert raw_read_u32(pbuf + 4u64) == 2u32
+        assert raw_read_u32(pbuf + 8u64) == 3u32
+        assert raw_read_u32(pbuf + 12u64) == 3u32
+        assert raw_read_f64(pbuf + 16u64) >= 0.0f64
+        assert std.f64.is_finite(raw_read_f64(pbuf + 16u64))
+        assert raw_read_u32(pbuf + 36u64) == 0u32
+        assert raw_read_u32(pbuf + 28u64) == 1u32
+        assert raw_read_u8(pbuf + 24u64) == 47u8
+
+        // Resume skips all file writes and renders but still reports progress.
+        vwt_cap_clear(cap)
+        raw_write_u32(pbuf, 0u32)
+        impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, opts, cb, pbuf)?
+        assert vwt_cap_used(cap) == 0u32
+        assert raw_read_u32(pbuf) == 3u32
+        assert raw_read_u32(pbuf + 4u64) == 2u32
+        assert raw_read_u32(pbuf + 12u64) == 3u32
+
+        // Overwrite forces rendering all frames again.
+        vwt_cap_clear(cap)
+        write_BaSequenceOptions(opts, BaSequenceOptions { start_frame: 1u32, end_frame: 3u32, step: 1u32, format: 0u32, overwrite: 1u32, denoise: 0u32, log_progress: 0u32 })?
+        impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, opts, cb, pbuf)?
+        vwt_assert_seq_capture(cap, out_dir, 1u32, 3u32, 8u32, 6u32)?
+
+        // Step 0 is treated as step 1.
+        vwt_cap_clear(cap)
+        write_BaSequenceOptions(opts, BaSequenceOptions { start_frame: 1u32, end_frame: 3u32, step: 0u32, format: 0u32, overwrite: 1u32, denoise: 0u32, log_progress: 0u32 })?
+        impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, opts, cb, pbuf)?
+        vwt_assert_seq_capture(cap, out_dir, 1u32, 3u32, 8u32, 6u32)?
+
+        // Single sparse frame with explicit {frame:03} pattern and null progress callback.
+        vwt_cap_clear(cap)
+        let s_frame = FfiOs.alloc(4u64)
+        defer FfiOs.free(s_frame)
+        raw_write_u32(s_frame, 7u32)
+        let s_dir = "${root}/sparse"
+        let c_sdir = vwt_cstr(s_dir)
+        defer FfiOs.free(c_sdir)
+        let c_pat_brace = vwt_cstr("{frame:03}.png")
+        defer FfiOs.free(c_pat_brace)
+        let s_opts = vwt_alloc_seq_opts(BaSequenceOptions { start_frame: 0u32, end_frame: 0u32, step: 0u32, format: 0u32, overwrite: 1u32, denoise: 0u32, log_progress: 0u32 })?
+        defer FfiOs.free(s_opts)
+        impl_ba_scene_render_sequence(scene, film, c_dev, c_sdir, c_pat_brace, s_frame, 1u64, s_opts, 0u64, 0u64)?
+        let sp0 = vwt_cap_take_str(cap, 0u64)?
+        assert sp0.0 == "render_preview"
+        let spf = vwt_cap_take_u32(cap, sp0.1)
+        assert spf.0 == 7u32
+        let spw = vwt_cap_take_u32(cap, spf.1)
+        let sph = vwt_cap_take_u32(cap, spw.1)
+        assert spw.0 == 8u32 && sph.0 == 6u32
+        let ssp = vwt_cap_take_str(cap, sph.1)?
+        assert ssp.0 == "save_png"
+        let spp = vwt_cap_take_str(cap, ssp.1)?
+        assert spp.0 == path_join(s_dir, "007.png")
+        let ssw = vwt_cap_take_u32(cap, spp.1)
+        let ssh = vwt_cap_take_u32(cap, ssw.1)
+        assert ssw.0 == 8u32 && ssh.0 == 6u32
+        assert ssh.1 == vwt_cap_used(cap).to_u64()
+        vwt_check_png_rgb(path_join(s_dir, "007.png"), 8u32, 6u32, 7u8, 77u8, 33u8)?
+
+        // Single frame without placeholder is allowed and uses its plain name.
+        vwt_cap_clear(cap)
+        let plain_dir = "${root}/plain"
+        let c_pdir = vwt_cstr(plain_dir)
+        defer FfiOs.free(c_pdir)
+        let c_plain = vwt_cstr("still.png")
+        defer FfiOs.free(c_plain)
+        impl_ba_scene_render_sequence(scene, film, c_dev, c_pdir, c_plain, s_frame, 1u64, s_opts, 0u64, 0u64)?
+        assert vwt_cap_used(cap) > 0u32
+        vwt_check_png_rgb(path_join(plain_dir, "still.png"), 8u32, 6u32, 7u8, 77u8, 33u8)?
+
+        // EXR format routes linear pixels to MediaBackend.save_exr.
+        vwt_cap_clear(cap)
+        let exr_dir = "${root}/exr"
+        let c_edir = vwt_cstr(exr_dir)
+        defer FfiOs.free(c_edir)
+        let e_opts = vwt_alloc_seq_opts(BaSequenceOptions { start_frame: 9u32, end_frame: 9u32, step: 1u32, format: 1u32, overwrite: 1u32, denoise: 0u32, log_progress: 0u32 })?
+        defer FfiOs.free(e_opts)
+        impl_ba_scene_render_sequence(scene, film, c_dev, c_edir, 0u64, 0u64, 0u64, e_opts, 0u64, 0u64)?
+        let er0 = vwt_cap_take_str(cap, 0u64)?
+        assert er0.0 == "render_preview"
+        let erf = vwt_cap_take_u32(cap, er0.1)
+        assert erf.0 == 9u32
+        let erw = vwt_cap_take_u32(cap, erf.1)
+        let erh = vwt_cap_take_u32(cap, erw.1)
+        assert erw.0 == 8u32 && erh.0 == 6u32
+        let ex = vwt_cap_take_str(cap, erh.1)?
+        assert ex.0 == "save_exr"
+        let exw = vwt_cap_take_u32(cap, ex.1)
+        let exh = vwt_cap_take_u32(cap, exw.1)
+        let exlen = vwt_cap_take_u32(cap, exh.1)
+        assert exw.0 == 8u32 && exh.0 == 6u32 && exlen.0 == 48u32
+        let expath = vwt_cap_take_str(cap, exlen.1)?
+        assert expath.0 == path_join(exr_dir, "frame_0009.exr")
+        let ep0 = vwt_cap_take_f32(cap, expath.1)
+        let ep1 = vwt_cap_take_f32(cap, ep0.1)
+        let ep2 = vwt_cap_take_f32(cap, ep1.1)
+        let ep3 = vwt_cap_take_f32(cap, ep2.1)
+        assert vwt_approx(ep0.0.to_f64(), srgb_to_linear_u8(9u8).to_f64(), 1e-5f64)
+        assert vwt_approx(ep1.0.to_f64(), srgb_to_linear_u8(77u8).to_f64(), 1e-5f64)
+        assert vwt_approx(ep2.0.to_f64(), srgb_to_linear_u8(33u8).to_f64(), 1e-5f64)
+        assert vwt_approx(ep3.0.to_f64(), 1.0f64, 1e-6f64)
+        assert ep3.1 == vwt_cap_used(cap).to_u64()
+    }
+}
+
+test "vwt scene render sequence progress cancellation restores scene and stops" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, FfiOs, VwtProgressSyms, vwt_backends } {
+        let cap = vwt_cap_begin()
+        defer vwt_cap_end(cap)
+        let td = std.r#test.TempDir.with_prefix("vwt-seq-cancel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let scene = vwt_new_scene()?
+        defer vwt_drop_scene(scene)
+        let prev_preset = FfiOs.preview_swap(preview_preset_tag(.Some(.Workbench)))
+        defer { let _ = FfiOs.preview_swap(prev_preset) }
+        let film = vwt_alloc_film(BaFilm { width: 4u32, height: 4u32, samples: 1u32, columns: 2u32, shutter: 0.0f32 })?
+        defer FfiOs.free(film)
+        let opts = vwt_alloc_seq_opts(BaSequenceOptions { start_frame: 1u32, end_frame: 3u32, step: 1u32, format: 0u32, overwrite: 1u32, denoise: 0u32, log_progress: 0u32 })?
+        defer FfiOs.free(opts)
+        let c_dev = vwt_cstr("CPU")
+        defer FfiOs.free(c_dev)
+        let out_dir = "${root}/cancel"
+        let c_dir = vwt_cstr(out_dir)
+        defer FfiOs.free(c_dir)
+        let cb = std.ffi.CFn.raw(VwtProgressSyms.cancel_sym())
+        let res = try impl_ba_scene_render_sequence(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, opts, cb, 0u64)
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.status == .Engine,
+        }
+        vwt_assert_seq_capture(cap, out_dir, 1u32, 2u32, 4u32, 4u32)?
+        vwt_check_png_rgb(path_join(out_dir, "frame_0001.png"), 4u32, 4u32, 1u8, 77u8, 33u8)?
+        vwt_check_png_rgb(path_join(out_dir, "frame_0002.png"), 4u32, 4u32, 2u8, 77u8, 33u8)?
+        let third: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path_join(out_dir, "frame_0003.png"))
+        match third {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind is .NotFound,
+        }
+        let (si, sb, st) = scene_take(scene)?
+        assert st.objects.len() == 0u64
+        scene_put(si, sb, move st)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// impl_ba_scene_render_beats / impl_ba_scene_views validation and rendering
+// ---------------------------------------------------------------------------
+
+test "vwt scene render beats validation rejects bad film options marks handles" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, FfiOs, VwtProgressSyms, vwt_backends } {
+        let td = std.r#test.TempDir.with_prefix("vwt-beats-val")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let scene = vwt_new_scene()?
+        defer vwt_drop_scene(scene)
+        let film = vwt_alloc_film(BaFilm { width: 4u32, height: 3u32, samples: 1u32, columns: 2u32, shutter: 0.0f32 })?
+        defer FfiOs.free(film)
+        let c_dev = vwt_cstr("CPU")
+        defer FfiOs.free(c_dev)
+        let out_dir = "${root}/beats_val"
+        let c_dir = vwt_cstr(out_dir)
+        defer FfiOs.free(c_dir)
+        let c_empty = vwt_cstr("")
+        defer FfiOs.free(c_empty)
+
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, 0u64, c_dev, c_dir, 0u64, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        let zf_w = vwt_alloc_film(BaFilm { width: 0u32, height: 3u32, samples: 1u32, columns: 2u32, shutter: 0.0f32 })?
+        defer FfiOs.free(zf_w)
+        let zf_h = vwt_alloc_film(BaFilm { width: 4u32, height: 0u32, samples: 1u32, columns: 2u32, shutter: 0.0f32 })?
+        defer FfiOs.free(zf_h)
+        let zf_s = vwt_alloc_film(BaFilm { width: 4u32, height: 3u32, samples: 0u32, columns: 2u32, shutter: 0.0f32 })?
+        defer FfiOs.free(zf_s)
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, zf_w, c_dev, c_dir, 0u64, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, zf_h, c_dev, c_dir, 0u64, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, zf_s, c_dev, c_dir, 0u64, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+
+        let b_layout = FfiOs.alloc(24u64)
+        defer FfiOs.free(b_layout)
+        write_BaBeatsOptions(b_layout, BaBeatsOptions { layout: 2u32, columns: 0u32, denoise: 0u32, log_progress: 0u32, title: 0u64 })?
+        let b_dn = FfiOs.alloc(24u64)
+        defer FfiOs.free(b_dn)
+        write_BaBeatsOptions(b_dn, BaBeatsOptions { layout: 0u32, columns: 0u32, denoise: 2u32, log_progress: 0u32, title: 0u64 })?
+        let b_log = FfiOs.alloc(24u64)
+        defer FfiOs.free(b_log)
+        write_BaBeatsOptions(b_log, BaBeatsOptions { layout: 0u32, columns: 0u32, denoise: 0u32, log_progress: 2u32, title: 0u64 })?
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, film, c_dev, c_dir, 0u64, 0u64, b_layout, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, film, c_dev, c_dir, 0u64, 0u64, b_dn, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, film, c_dev, c_dir, 0u64, 0u64, b_log, 0u64, 0u64), .InvalidArgument)
+
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, film, 0u64, c_dir, 0u64, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, film, c_empty, c_dir, 0u64, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, film, c_dev, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, film, c_dev, c_empty, 0u64, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, film, c_dev, c_dir, 0u64, 1u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_render_beats(0xabcdefu64, film, c_dev, c_dir, 0u64, 0u64, 0u64, 0u64, 0u64), .InvalidHandle)
+        vwt_expect_status(try impl_ba_scene_render_beats(scene, film, c_dev, c_dir, 0u64, 0u64, 0u64, 0u64, 0u64), .InvalidArgument)
+        let (si, sb, st) = scene_take(scene)?
+        assert st.beats.len() == 0u64
+        scene_put(si, sb, move st)
+    }
+}
+
+test "vwt scene render beats preview writes stills and contact sheets" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, FfiOs, VwtProgressSyms, vwt_backends } {
+        let cap = vwt_cap_begin()
+        defer vwt_cap_end(cap)
+        let td = std.r#test.TempDir.with_prefix("vwt-beats-ok")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let scene = vwt_new_scene()?
+        defer vwt_drop_scene(scene)
+        let prev_preset = FfiOs.preview_swap(preview_preset_tag(.Some(.Workbench)))
+        defer { let _ = FfiOs.preview_swap(prev_preset) }
+        {
+            let (si, sb, st) = scene_take(scene)?
+            st.beats.push(BeatMarker { frame: 2u32, name: "Hero Pose" })
+            st.beats.push(BeatMarker { frame: 5u32, name: "" })
+            scene_put(si, sb, move st)
+        }
+        let film = vwt_alloc_film(BaFilm { width: 4u32, height: 3u32, samples: 1u32, columns: 2u32, shutter: 0.0f32 })?
+        defer FfiOs.free(film)
+        let c_dev = vwt_cstr("CPU")
+        defer FfiOs.free(c_dev)
+        let out1 = "${root}/out1"
+        let c_out1 = vwt_cstr(out1)
+        defer FfiOs.free(c_out1)
+        let c_title = vwt_cstr("My Title")
+        defer FfiOs.free(c_title)
+        let opts1 = FfiOs.alloc(24u64)
+        defer FfiOs.free(opts1)
+        write_BaBeatsOptions(opts1, BaBeatsOptions { layout: 0u32, columns: 0u32, denoise: 0u32, log_progress: 0u32, title: c_title })?
+        let pbuf = FfiOs.alloc(48u64)
+        defer FfiOs.free(pbuf)
+        raw_write_u32(pbuf, 0u32)
+        raw_write_u32(pbuf + 36u64, 0u32)
+        let cb = std.ffi.CFn.raw(VwtProgressSyms.record_sym())
+        impl_ba_scene_render_beats(scene, film, c_dev, c_out1, 0u64, 0u64, opts1, cb, pbuf)?
+        let off = 0u64
+        let names: [str; 2] = ["01_hero_pose.png", "02_f005.png"]
+        let frames: [u32; 2] = [2u32, 5u32]
+        let i = 0u64
+        while i < 2u64 {
+            let rt = vwt_cap_take_str(cap, off)?
+            assert rt.0 == "render_preview"
+            off = rt.1
+            let rf = vwt_cap_take_u32(cap, off)
+            assert rf.0 == frames[i]
+            off = rf.1
+            let rw = vwt_cap_take_u32(cap, off)
+            let rh = vwt_cap_take_u32(cap, rw.1)
+            assert rw.0 == 4u32 && rh.0 == 3u32
+            off = rh.1
+            let st = vwt_cap_take_str(cap, off)?
+            assert st.0 == "save_png"
+            off = st.1
+            let sp = vwt_cap_take_str(cap, off)?
+            assert sp.0 == path_join(path_join(out1, "beats"), names[i])
+            off = sp.1
+            let sw = vwt_cap_take_u32(cap, off)
+            let sh = vwt_cap_take_u32(cap, sw.1)
+            assert sw.0 == 4u32 && sh.0 == 3u32
+            off = sh.1
+            i += 1u64
+        }
+        let sh_tag = vwt_cap_take_str(cap, off)?
+        assert sh_tag.0 == "save_png"
+        let sh_path = vwt_cap_take_str(cap, sh_tag.1)?
+        assert sh_path.0 == path_join(out1, "contact_sheet.png")
+        let sh_w = vwt_cap_take_u32(cap, sh_path.1)
+        let sh_h = vwt_cap_take_u32(cap, sh_w.1)
+        assert sh_w.0 == 26u32 && sh_h.0 == 37u32
+        assert sh_h.1 == vwt_cap_used(cap).to_u64()
+        vwt_check_png_rgb(path_join(path_join(out1, "beats"), "01_hero_pose.png"), 4u32, 3u32, 2u8, 77u8, 33u8)?
+        vwt_check_png_rgb(path_join(path_join(out1, "beats"), "02_f005.png"), 4u32, 3u32, 5u8, 77u8, 33u8)?
+        let sheet_bytes = std.sys.Fs.read(path_join(out1, "contact_sheet.png"))?
+        let sheet = decode_png_rgba8(sheet_bytes.view_of())?
+        assert sheet.0 == 26u32 && sheet.1 == 37u32
+        assert raw_read_u32(pbuf) == 2u32
+        assert raw_read_u32(pbuf + 4u64) == 1u32
+        assert raw_read_u32(pbuf + 8u64) == 2u32
+        assert raw_read_u32(pbuf + 12u64) == 5u32
+        assert raw_read_f64(pbuf + 16u64) >= 0.0f64
+        assert std.f64.is_finite(raw_read_f64(pbuf + 16u64))
+        assert raw_read_u32(pbuf + 36u64) == 0u32
+        assert raw_read_u32(pbuf + 28u64) == 1u32
+
+        // Explicit marks with hero layout, custom label and default label.
+        vwt_cap_clear(cap)
+        let out2 = "${root}/out2"
+        let c_out2 = vwt_cstr(out2)
+        defer FfiOs.free(c_out2)
+        let c_lbl = vwt_cstr("Chorus Hit!")
+        defer FfiOs.free(c_lbl)
+        let marks = FfiOs.alloc(32u64)
+        defer FfiOs.free(marks)
+        write_BaBeatMark(marks, BaBeatMark { frame: 10u32, label: c_lbl })?
+        write_BaBeatMark(marks + 16u64, BaBeatMark { frame: 7u32, label: 0u64 })?
+        let opts2 = FfiOs.alloc(24u64)
+        defer FfiOs.free(opts2)
+        write_BaBeatsOptions(opts2, BaBeatsOptions { layout: 1u32, columns: 0u32, denoise: 0u32, log_progress: 0u32, title: 0u64 })?
+        impl_ba_scene_render_beats(scene, film, c_dev, c_out2, marks, 2u64, opts2, 0u64, 0u64)?
+        let off2 = 0u64
+        let names2: [str; 2] = ["01_chorus_hit.png", "02_f007.png"]
+        let frames2: [u32; 2] = [10u32, 7u32]
+        let j = 0u64
+        while j < 2u64 {
+            let rt2 = vwt_cap_take_str(cap, off2)?
+            assert rt2.0 == "render_preview"
+            off2 = rt2.1
+            let rf2 = vwt_cap_take_u32(cap, off2)
+            assert rf2.0 == frames2[j]
+            off2 = rf2.1
+            let rw2 = vwt_cap_take_u32(cap, off2)
+            let rh2 = vwt_cap_take_u32(cap, rw2.1)
+            assert rw2.0 == 4u32 && rh2.0 == 3u32
+            off2 = rh2.1
+            let st2 = vwt_cap_take_str(cap, off2)?
+            assert st2.0 == "save_png"
+            off2 = st2.1
+            let sp2 = vwt_cap_take_str(cap, off2)?
+            assert sp2.0 == path_join(path_join(out2, "beats"), names2[j])
+            off2 = sp2.1
+            let sw2 = vwt_cap_take_u32(cap, off2)
+            let sh2 = vwt_cap_take_u32(cap, sw2.1)
+            assert sw2.0 == 4u32 && sh2.0 == 3u32
+            off2 = sh2.1
+            j += 1u64
+        }
+        let hsh = vwt_cap_take_str(cap, off2)?
+        assert hsh.0 == "save_png"
+        let hsp = vwt_cap_take_str(cap, hsh.1)?
+        assert hsp.0 == path_join(out2, "contact_sheet.png")
+        let hw = vwt_cap_take_u32(cap, hsp.1)
+        let hh = vwt_cap_take_u32(cap, hw.1)
+        assert hw.0 == 16u32 && hh.0 == 46u32
+        assert hh.1 == vwt_cap_used(cap).to_u64()
+        vwt_check_png_rgb(path_join(path_join(out2, "beats"), "01_chorus_hit.png"), 4u32, 3u32, 10u8, 77u8, 33u8)?
+        vwt_check_png_rgb(path_join(path_join(out2, "beats"), "02_f007.png"), 4u32, 3u32, 7u8, 77u8, 33u8)?
+    }
+}
+
+test "vwt scene views validation rejects bad film preset targets handles" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, FfiOs, VwtProgressSyms, vwt_backends } {
+        let td = std.r#test.TempDir.with_prefix("vwt-views-val")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let scene = vwt_new_scene()?
+        defer vwt_drop_scene(scene)
+        let film = vwt_alloc_film(BaFilm { width: 8u32, height: 8u32, samples: 1u32, columns: 2u32, shutter: 0.0f32 })?
+        defer FfiOs.free(film)
+        let c_dev = vwt_cstr("CPU")
+        defer FfiOs.free(c_dev)
+        let c_png = vwt_cstr("${root}/view.png")
+        defer FfiOs.free(c_png)
+        let c_four = vwt_cstr("four_angles")
+        defer FfiOs.free(c_four)
+        let c_empty = vwt_cstr("")
+        defer FfiOs.free(c_empty)
+        let c_vulkan = vwt_cstr("VULKAN")
+        defer FfiOs.free(c_vulkan)
+
+        vwt_expect_status(try impl_ba_scene_views(scene, 0u64, c_dev, 0u32, c_four, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        let zf_w = vwt_alloc_film(BaFilm { width: 0u32, height: 8u32, samples: 1u32, columns: 2u32, shutter: 0.0f32 })?
+        defer FfiOs.free(zf_w)
+        let zf_h = vwt_alloc_film(BaFilm { width: 8u32, height: 0u32, samples: 1u32, columns: 2u32, shutter: 0.0f32 })?
+        defer FfiOs.free(zf_h)
+        vwt_expect_status(try impl_ba_scene_views(scene, zf_w, c_dev, 0u32, c_four, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_views(scene, zf_h, c_dev, 0u32, c_four, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_dev, 0u32, c_four, 0u64, 0u64, 2u32, 0u32, c_png), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, 0u64, 0u32, c_four, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_empty, 0u32, c_four, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_dev, 0u32, c_four, 0u64, 0u64, 0u32, 0u32, 0u64), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_dev, 0u32, 0u64, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_dev, 0u32, c_empty, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_dev, 0u32, c_four, 0u64, 1u64, 0u32, 0u32, c_png), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_vulkan, 0u32, c_four, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        vwt_expect_status(try impl_ba_scene_views(0xabcdefu64, film, c_dev, 0u32, c_four, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidHandle)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_dev, 0u32, c_four, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        let (si, sb, st) = scene_take(scene)?
+        assert st.meshes.len() == 0u64
+        scene_put(si, sb, move st)
+
+        let mut_oid = 0u32
+        {
+            let (si2, sb2, st2) = scene_take(scene)?
+            mut_oid = vwt_add_triangle(mut st2)?
+            scene_put(si2, sb2, move st2)
+        }
+        let prev_preset = FfiOs.preview_swap(preview_preset_tag(.Some(.Workbench)))
+        defer { let _ = FfiOs.preview_swap(prev_preset) }
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_vulkan, 0u32, c_four, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        let c_banana = vwt_cstr("banana")
+        defer FfiOs.free(c_banana)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_dev, 0u32, c_banana, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        let c_turn = vwt_cstr("turntable")
+        defer FfiOs.free(c_turn)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_dev, 0u32, c_turn, 0u64, 0u64, 0u32, 0u32, c_png), .InvalidArgument)
+        let ids_bad = FfiOs.alloc(4u64)
+        defer FfiOs.free(ids_bad)
+        raw_write_u32(ids_bad, 999u32)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_dev, 0u32, c_four, ids_bad, 1u64, 0u32, 0u32, c_png), .InvalidArgument)
+        let ids_dup = FfiOs.alloc(8u64)
+        defer FfiOs.free(ids_dup)
+        raw_write_u32(ids_dup, mut_oid)
+        raw_write_u32(ids_dup + 4u64, mut_oid)
+        vwt_expect_status(try impl_ba_scene_views(scene, film, c_dev, 0u32, c_four, ids_dup, 2u64, 0u32, 0u32, c_png), .InvalidArgument)
+    }
+}
+
+test "vwt scene views preview renders four angles and turntable sheets" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, FfiOs, VwtProgressSyms, vwt_backends } {
+        let cap = vwt_cap_begin()
+        defer vwt_cap_end(cap)
+        let td = std.r#test.TempDir.with_prefix("vwt-views-ok")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let scene = vwt_new_scene()?
+        defer vwt_drop_scene(scene)
+        {
+            let (si, sb, st) = scene_take(scene)?
+            let _ = vwt_add_triangle(mut st)?
+            scene_put(si, sb, move st)
+        }
+        let prev_preset = FfiOs.preview_swap(preview_preset_tag(.Some(.Workbench)))
+        defer { let _ = FfiOs.preview_swap(prev_preset) }
+        let film = vwt_alloc_film(BaFilm { width: 8u32, height: 8u32, samples: 1u32, columns: 2u32, shutter: 0.0f32 })?
+        defer FfiOs.free(film)
+        let c_dev = vwt_cstr("CPU")
+        defer FfiOs.free(c_dev)
+        let c_four = vwt_cstr("four_angles")
+        defer FfiOs.free(c_four)
+        let png4 = "${root}/views4.png"
+        let c_png4 = vwt_cstr(png4)
+        defer FfiOs.free(c_png4)
+        impl_ba_scene_views(scene, film, c_dev, 3u32, c_four, 0u64, 0u64, 1u32, 0u32, c_png4)?
+        let off = 0u64
+        let i = 0u64
+        while i < 4u64 {
+            let rt = vwt_cap_take_str(cap, off)?
+            assert rt.0 == "render_preview"
+            off = rt.1
+            let rf = vwt_cap_take_u32(cap, off)
+            assert rf.0 == 3u32
+            off = rf.1
+            let rw = vwt_cap_take_u32(cap, off)
+            let rh = vwt_cap_take_u32(cap, rw.1)
+            assert rw.0 == 8u32 && rh.0 == 8u32
+            off = rh.1
+            i += 1u64
+        }
+        let sp = vwt_cap_take_str(cap, off)?
+        assert sp.0 == "save_png"
+        let spp = vwt_cap_take_str(cap, sp.1)?
+        assert spp.0 == png4
+        let sw = vwt_cap_take_u32(cap, spp.1)
+        let sh = vwt_cap_take_u32(cap, sw.1)
+        assert sw.0 == 31u32 && sh.0 == 53u32
+        assert sh.1 == vwt_cap_used(cap).to_u64()
+        let bytes4 = std.sys.Fs.read(png4)?
+        let dec4 = decode_png_rgba8(bytes4.view_of())?
+        assert dec4.0 == 31u32 && dec4.1 == 53u32
+        vwt_check_pixel(dec4.2, 31u32, 18u64, 40u64, [3u8, 77u8, 33u8, 255u8])
+
+        vwt_cap_clear(cap)
+        let c_turn = vwt_cstr("turntable")
+        defer FfiOs.free(c_turn)
+        let png_t = "${root}/turn.png"
+        let c_png_t = vwt_cstr(png_t)
+        defer FfiOs.free(c_png_t)
+        impl_ba_scene_views(scene, film, c_dev, 3u32, c_turn, 0u64, 0u64, 0u32, 3u32, c_png_t)?
+        let off2 = 0u64
+        let j = 0u64
+        while j < 3u64 {
+            let rt2 = vwt_cap_take_str(cap, off2)?
+            assert rt2.0 == "render_preview"
+            off2 = rt2.1
+            let rf2 = vwt_cap_take_u32(cap, off2)
+            assert rf2.0 == 3u32
+            off2 = rf2.1
+            let rw2 = vwt_cap_take_u32(cap, off2)
+            let rh2 = vwt_cap_take_u32(cap, rw2.1)
+            assert rw2.0 == 8u32 && rh2.0 == 8u32
+            off2 = rh2.1
+            j += 1u64
+        }
+        let sp2 = vwt_cap_take_str(cap, off2)?
+        assert sp2.0 == "save_png"
+        let spp2 = vwt_cap_take_str(cap, sp2.1)?
+        assert spp2.0 == png_t
+        let sw2 = vwt_cap_take_u32(cap, spp2.1)
+        let sh2 = vwt_cap_take_u32(cap, sw2.1)
+        assert sw2.0 == 31u32 && sh2.0 == 53u32
+        assert sh2.1 == vwt_cap_used(cap).to_u64()
+        let bytest = std.sys.Fs.read(png_t)?
+        let dect = decode_png_rgba8(bytest.view_of())?
+        assert dect.0 == 31u32 && dect.1 == 53u32
+        vwt_check_pixel(dect.2, 31u32, 5u64, 16u64, [3u8, 77u8, 33u8, 255u8])
+    }
+}

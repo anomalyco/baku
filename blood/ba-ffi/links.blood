@@ -1,0 +1,1479 @@
+// SPDX-License-Identifier: MIT
+// C ABI for ba-links: generic rods/chains/straps, attached light rigid bodies,
+// joints, and layered animated mesh colliders. Pure-Blood port of
+// crates/ba-ffi/src/links.rs and crates/ba-links/src/.
+namespace ba_ffi
+
+// Rust defaults preserved verbatim from ba-links.
+priv const LINKS_DEFAULT_SUBSTEPS: u32 = 12u32
+priv const LINKS_DEFAULT_SETTLE_STEPS: u32 = 120u32
+priv const LINKS_SETTLE_SUBSTEP_REF: u32 = 8u32
+priv const LINKS_MAX_SOLVE_ITERS: u32 = 8u32
+priv const LINKS_SETTLE_SOLVE_ITERS: u32 = 6u32
+priv const LINKS_AIR_DENSITY: f32 = 1.225f32
+
+// ---- Raw C buffer readers (alignment/overflow checked like ba-ffi slice()) ----
+
+priv fn links_read_vec3(addr: u64, count: u64) -> Vec<[f32; 3]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 12u64, 4u64)?
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        let base = addr + i * 12u64
+        out.push([
+            raw_read_f32(base),
+            raw_read_f32(base + 4u64),
+            raw_read_f32(base + 8u64),
+        ])
+    }
+    out
+}
+
+priv fn links_read_vec6(addr: u64, count: u64) -> Vec<[f32; 6]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 24u64, 4u64)?
+    let out = Vec.with_capacity<[f32; 6]>(count)
+    for i in 0u64..count {
+        let base = addr + i * 24u64
+        out.push([
+            raw_read_f32(base),
+            raw_read_f32(base + 4u64),
+            raw_read_f32(base + 8u64),
+            raw_read_f32(base + 12u64),
+            raw_read_f32(base + 16u64),
+            raw_read_f32(base + 20u64),
+        ])
+    }
+    out
+}
+
+priv fn links_read_vec7(addr: u64, count: u64) -> Vec<[f32; 7]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 28u64, 4u64)?
+    let out = Vec.with_capacity<[f32; 7]>(count)
+    for i in 0u64..count {
+        let base = addr + i * 28u64
+        out.push([
+            raw_read_f32(base),
+            raw_read_f32(base + 4u64),
+            raw_read_f32(base + 8u64),
+            raw_read_f32(base + 12u64),
+            raw_read_f32(base + 16u64),
+            raw_read_f32(base + 20u64),
+            raw_read_f32(base + 24u64),
+        ])
+    }
+    out
+}
+
+priv fn links_read_vec12(addr: u64, count: u64) -> Vec<[f32; 12]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 48u64, 4u64)?
+    let out = Vec.with_capacity<[f32; 12]>(count)
+    for i in 0u64..count {
+        let base = addr + i * 48u64
+        out.push([
+            raw_read_f32(base),
+            raw_read_f32(base + 4u64),
+            raw_read_f32(base + 8u64),
+            raw_read_f32(base + 12u64),
+            raw_read_f32(base + 16u64),
+            raw_read_f32(base + 20u64),
+            raw_read_f32(base + 24u64),
+            raw_read_f32(base + 28u64),
+            raw_read_f32(base + 32u64),
+            raw_read_f32(base + 36u64),
+            raw_read_f32(base + 40u64),
+            raw_read_f32(base + 44u64),
+        ])
+    }
+    out
+}
+
+priv fn links_read_triangles(addr: u64, count: u64) -> Vec<[u32; 3]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 12u64, 4u64)?
+    let out = Vec.with_capacity<[u32; 3]>(count)
+    for i in 0u64..count {
+        let base = addr + i * 12u64
+        out.push([
+            raw_read_u32(base),
+            raw_read_u32(base + 4u64),
+            raw_read_u32(base + 8u64),
+        ])
+    }
+    out
+}
+
+priv fn links_write_vec3_at(addr: u64, index: u64, v: [f32; 3]) needs { std.Unsafe } {
+    let base = addr + index * 12u64
+    raw_write_f32(base, v[0u64])
+    raw_write_f32(base + 4u64, v[1u64])
+    raw_write_f32(base + 8u64, v[2u64])
+}
+
+priv fn links_write_vec4_at(addr: u64, index: u64, v: [f32; 4]) needs { std.Unsafe } {
+    let base = addr + index * 16u64
+    raw_write_f32(base, v[0u64])
+    raw_write_f32(base + 4u64, v[1u64])
+    raw_write_f32(base + 8u64, v[2u64])
+    raw_write_f32(base + 12u64, v[3u64])
+}
+
+priv fn links_write_vec7_at(addr: u64, index: u64, v: [f32; 7]) needs { std.Unsafe } {
+    let base = addr + index * 28u64
+    raw_write_f32(base, v[0u64])
+    raw_write_f32(base + 4u64, v[1u64])
+    raw_write_f32(base + 8u64, v[2u64])
+    raw_write_f32(base + 12u64, v[3u64])
+    raw_write_f32(base + 16u64, v[4u64])
+    raw_write_f32(base + 20u64, v[5u64])
+    raw_write_f32(base + 24u64, v[6u64])
+}
+
+// Rust slice_mut_opt: NULL with non-zero count is invalid, NULL/count-0 skips.
+priv fn links_check_mut_out(addr: u64, count: u64, elem_size: u64) -> bool fails { FfiError } {
+    if addr == 0u64 {
+        if count != 0u64 {
+            fail err_invalid("null output buffer with non-zero count")
+        }
+        return false
+    }
+    if count == 0u64 {
+        return false
+    }
+    if count > ISIZE_MAX / elem_size {
+        fail err_invalid("slice size overflow")
+    }
+    check_ptr(addr, 4u64)?
+    true
+}
+
+// ---- Small pure math helpers ----
+
+priv fn links_vec3_finite(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
+}
+
+priv fn links_body_dynamic(bodies: [BaLinksBody], i: u64) -> bool {
+    if i >= bodies.len() { return false }
+    bodies[i].kinematic == 0u32 && bodies[i].mass > 0.0f32
+}
+
+priv fn links_any_perp(u: Vec3) -> Vec3 {
+    let c = if std.f32.abs(u.x) < 0.8f32 { Vec3.unit_x() } else { Vec3.unit_y() }
+    u.cross(c).normalize_or(Vec3.unit_z())
+}
+
+priv fn links_tangent_at(pos: [[f32; 3]], first: u64, count: u64, closed: bool, k: u64) -> Vec3 {
+    let pair = if closed {
+        ((k + count - 1u64) % count, (k + 1u64) % count)
+    } else if k == 0u64 {
+        (0u64, 1u64)
+    } else if k + 1u64 == count {
+        (count - 2u64, count - 1u64)
+    } else {
+        (k - 1u64, k + 1u64)
+    }
+    let p0 = Vec3.from_arr(pos[first + pair.0])
+    let p1 = Vec3.from_arr(pos[first + pair.1])
+    p1.sub(p0).normalize_or(Vec3.unit_z())
+}
+
+priv fn links_compute_frames(pos: [[f32; 3]], rods: [BaLinksRod]) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(pos.len())
+    for i in 0u64..pos.len() {
+        let _ = i
+        out.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    for ri in 0u64..rods.len() {
+        let first = rods[ri].first.to_u64()
+        let count = rods[ri].count.to_u64()
+        let closed = rods[ri].closed != 0u32
+        if count < 2u64 || first + count > pos.len() { continue }
+        let prev_t0 = links_tangent_at(pos, first, count, closed, 0u64)
+        let prev_n0 = links_any_perp(prev_t0)
+        let prev_t = prev_t0
+        let prev_n = prev_n0
+        for k in 0u64..count {
+            let t = links_tangent_at(pos, first, count, closed, k)
+            let rot = Quat.from_rotation_arc(prev_t, t)
+            let rot_n = rot.rotate(prev_n)
+            let n_proj = rot_n.sub(t.scale(rot_n.dot(t)))
+            let n = n_proj.normalize_or(links_any_perp(t))
+            let x_axis = n.cross(t).normalize_or(Vec3.unit_x())
+            let mat = Mat4.from_cols(
+                [x_axis.x, x_axis.y, x_axis.z, 0.0f32],
+                [n.x, n.y, n.z, 0.0f32],
+                [t.x, t.y, t.z, 0.0f32],
+                [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            )
+            let q = Mat4.to_quat(mat).normalize()
+            out[first + k] = Quat.to_xyzw(q)
+            prev_t = t
+            prev_n = n
+        }
+    }
+    out
+}
+
+priv fn links_target_transform(targets: [f32], idx: u32) -> (Vec3, Quat) {
+    let base = idx.to_u64() * 12u64
+    if idx == std.u32.MAX || base + 12u64 > targets.len() {
+        return (Vec3.zero(), Quat.identity())
+    }
+    let mat = Mat4.from_cols(
+        [targets[base], targets[base + 4u64], targets[base + 8u64], 0.0f32],
+        [targets[base + 1u64], targets[base + 5u64], targets[base + 9u64], 0.0f32],
+        [targets[base + 2u64], targets[base + 6u64], targets[base + 10u64], 0.0f32],
+        [targets[base + 3u64], targets[base + 7u64], targets[base + 11u64], 1.0f32],
+    )
+    let t = Vec3.new(targets[base + 3u64], targets[base + 7u64], targets[base + 11u64])
+    let q = Mat4.to_quat(mat)
+    if Quat.is_finite(q) { (t, q) } else { (t, Quat.identity()) }
+}
+
+priv fn links_update_frames(mut sim: LinksSim) {
+    let n = sim.rod_points.len()
+    if sim.rod_quats.len() != n {
+        sim.rod_quats = links_compute_frames(sim.rod_points.view_of(), sim.rods.view_of())
+        return
+    }
+    for ri in 0u64..sim.rods.len() {
+        let first = sim.rods[ri].first.to_u64()
+        let count = sim.rods[ri].count.to_u64()
+        let closed = sim.rods[ri].closed != 0u32
+        if count < 2u64 || first + count > n { continue }
+        let q0 = Quat.from_xyzw(sim.rod_quats[first])
+        let prev_t = q0.rotate(Vec3.unit_z()).normalize_or(links_tangent_at(sim.rod_points.view_of(), first, count, closed, 0u64))
+        let prev_n = q0.rotate(Vec3.unit_y()).normalize_or(links_any_perp(prev_t))
+        for k in 0u64..count {
+            let t = links_tangent_at(sim.rod_points.view_of(), first, count, closed, k)
+            let rot = Quat.from_rotation_arc(prev_t, t)
+            let rot_n = rot.rotate(prev_n)
+            let n_proj = rot_n.sub(t.scale(rot_n.dot(t)))
+            let n = n_proj.normalize_or(links_any_perp(t))
+            let x_axis = n.cross(t).normalize_or(Vec3.unit_x())
+            let mat = Mat4.from_cols(
+                [x_axis.x, x_axis.y, x_axis.z, 0.0f32],
+                [n.x, n.y, n.z, 0.0f32],
+                [t.x, t.y, t.z, 0.0f32],
+                [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            )
+            let q = Mat4.to_quat(mat).normalize()
+            sim.rod_quats[first + k] = Quat.to_xyzw(q)
+            prev_t = t
+            prev_n = n
+        }
+    }
+}
+
+priv fn links_quat_exp(rotvec: Vec3) -> Quat {
+    let l = rotvec.length()
+    if !std.f32.is_finite(l) || l <= 1e-12f32 {
+        return Quat.identity()
+    }
+    Quat.from_axis_angle(rotvec.scale(1.0f32 / l), l)
+}
+
+// ---- Construction validation + sim setup ----
+
+priv fn links_validate_joint_endpoint(
+    ji: u64,
+    kind: u32,
+    idx: u32,
+    node_count: u64,
+    body_count: u64,
+    triangles: [[u32; 3]],
+) -> u64 fails { FfiError } {
+    if kind == BA_LINK_WORLD {
+        return 0u64
+    }
+    if kind == BA_LINK_NODE {
+        if idx.to_u64() >= node_count {
+            fail err_invalid("joint $ji node $idx out of bounds")
+        }
+        return 0u64
+    }
+    if kind == BA_LINK_BODY {
+        if idx.to_u64() >= body_count {
+            fail err_invalid("joint $ji body $idx out of bounds")
+        }
+        return 0u64
+    }
+    if kind == BA_LINK_SURFACE {
+        if idx.to_u64() >= triangles.len() {
+            fail err_invalid("joint $ji triangle $idx out of bounds")
+        }
+        let tri = triangles[idx.to_u64()]
+        let v0 = tri[0u64].to_u64()
+        let v1 = tri[1u64].to_u64()
+        let v2 = tri[2u64].to_u64()
+        let mut_max = v0
+        if v1 > mut_max { mut_max = v1 }
+        if v2 > mut_max { mut_max = v2 }
+        return mut_max + 1u64
+    }
+    fail err_invalid("joint $ji has unknown endpoint kind $kind")
+}
+
+priv fn links_build_sim(
+    nodes: [[f32; 3]],
+    rods: Vec<BaLinksRod>,
+    bodies: Vec<BaLinksBody>,
+    body_points: [[f32; 3]],
+    joints: Vec<BaLinksJoint>,
+    colliders: Vec<BaLinksCollider>,
+    triangles: Vec<[u32; 3]>,
+    face_groups: [u32],
+) -> LinksSim fails { FfiError } {
+    let node_count = nodes.len()
+    let body_point_count = body_points.len()
+    for i in 0u64..node_count {
+        if !links_vec3_finite(nodes[i]) {
+            fail err_invalid("node $i is not finite")
+        }
+    }
+    for i in 0u64..body_point_count {
+        if !links_vec3_finite(body_points[i]) {
+            fail err_invalid("body_point $i is not finite")
+        }
+    }
+    let points = Vec.with_capacity<[f32; 3]>(node_count)
+    for i in 0u64..node_count {
+        points.push(nodes[i])
+    }
+
+    // Validate rods and collect rest edge lengths in deterministic rod order.
+    let node_owner = Vec.filled<u64>(node_count, std.u64.MAX)
+    let edge_rest = Vec.new<f32>()
+    for ri in 0u64..rods.len() {
+        let first = rods[ri].first.to_u64()
+        let count = rods[ri].count.to_u64()
+        if first > std.u64.MAX - count {
+            fail err_invalid("rod $ri range overflow")
+        }
+        let end = first + count
+        if end > node_count {
+            fail err_invalid("rod $ri node range $first..$end out of bounds")
+        }
+        let closed = rods[ri].closed != 0u32
+        let min_count: u64 = if closed { 3u64 } else { 2u64 }
+        if count < min_count {
+            fail err_invalid("rod $ri needs at least $min_count nodes")
+        }
+        let radius = rods[ri].radius
+        let half_width = rods[ri].half_width
+        let bridge = rods[ri].bridge
+        let kg_m = rods[ri].kg_m
+        let stretch_n = rods[ri].stretch_n
+        let bend = rods[ri].bend
+        let bend_flat = rods[ri].bend_flat
+        let twist = rods[ri].twist
+        let damping = rods[ri].damping
+        let f0 = rods[ri].friction[0u64]
+        let f1 = rods[ri].friction[1u64]
+        let _layer = rods[ri].r#layer
+        if !std.f32.is_finite(radius) || radius < 0.0f32
+            || !std.f32.is_finite(half_width) || half_width < 0.0f32
+            || !std.f32.is_finite(bridge) || bridge < 0.0f32
+            || !std.f32.is_finite(kg_m) || kg_m <= 0.0f32
+            || !std.f32.is_finite(stretch_n) || stretch_n <= 0.0f32
+            || !std.f32.is_finite(bend) || bend < 0.0f32
+            || !std.f32.is_finite(bend_flat) || bend_flat < 0.0f32
+            || !std.f32.is_finite(twist) || twist < 0.0f32
+            || !std.f32.is_finite(damping) || damping < 0.0f32
+            || !std.f32.is_finite(f0) || f0 < 0.0f32
+            || !std.f32.is_finite(f1) || f1 < 0.0f32
+        {
+            fail err_invalid("rod $ri has invalid physical parameters")
+        }
+        for ni in first..end {
+            if node_owner[ni] != std.u64.MAX {
+                fail err_invalid("node $ni belongs to two rods")
+            }
+            node_owner[ni] = ri
+        }
+        let edge_count: u64 = if closed { count } else { count - 1u64 }
+        for k in 0u64..edge_count {
+            let a = first + k
+            let b = if closed { first + ((k + 1u64) % count) } else { first + k + 1u64 }
+            let pa = Vec3.from_arr(nodes[a])
+            let pb = Vec3.from_arr(nodes[b])
+            let rest = pb.sub(pa).length()
+            if !std.f32.is_finite(rest) || rest <= 1e-12f32 {
+                fail err_invalid("rod $ri segment $k has zero length")
+            }
+            edge_rest.push(rest)
+        }
+    }
+    for i in 0u64..node_count {
+        if node_owner[i] == std.u64.MAX {
+            fail err_invalid("node $i does not belong to any rod")
+        }
+    }
+
+    // Validate bodies; body_pos stores the world COM position (origin at rest is (0,0,0)).
+    let body_pos = Vec.with_capacity<[f32; 3]>(bodies.len())
+    let body_quat = Vec.with_capacity<[f32; 4]>(bodies.len())
+    let body_vel = Vec.with_capacity<[f32; 3]>(bodies.len())
+    let body_ang_vel = Vec.with_capacity<[f32; 3]>(bodies.len())
+    for bi in 0u64..bodies.len() {
+        let fp = bodies[bi].first_point.to_u64()
+        let pc = bodies[bi].point_count.to_u64()
+        if fp > std.u64.MAX - pc || fp + pc > body_point_count {
+            fail err_invalid("body $bi point range out of bounds")
+        }
+        let mass = bodies[bi].mass
+        let radius = bodies[bi].radius
+        let com0 = bodies[bi].com[0u64]
+        let com1 = bodies[bi].com[1u64]
+        let com2 = bodies[bi].com[2u64]
+        let _layer = bodies[bi].r#layer
+        if !std.f32.is_finite(mass) || mass < 0.0f32
+            || !std.f32.is_finite(radius) || radius < 0.0f32
+            || !links_vec3_finite(bodies[bi].com)
+            || !std.f32.is_finite(bodies[bi].inertia[0u64])
+            || !std.f32.is_finite(bodies[bi].inertia[1u64])
+            || !std.f32.is_finite(bodies[bi].inertia[2u64])
+            || !std.f32.is_finite(bodies[bi].inertia[3u64])
+            || !std.f32.is_finite(bodies[bi].inertia[4u64])
+            || !std.f32.is_finite(bodies[bi].inertia[5u64])
+            || !std.f32.is_finite(bodies[bi].friction[0u64])
+            || bodies[bi].friction[0u64] < 0.0f32
+            || !std.f32.is_finite(bodies[bi].friction[1u64])
+            || bodies[bi].friction[1u64] < 0.0f32
+            || !std.f32.is_finite(bodies[bi].damping[0u64])
+            || bodies[bi].damping[0u64] < 0.0f32
+            || !std.f32.is_finite(bodies[bi].damping[1u64])
+            || bodies[bi].damping[1u64] < 0.0f32
+        {
+            fail err_invalid("body $bi has invalid parameters")
+        }
+        let kinematic = bodies[bi].kinematic != 0u32 || mass == 0.0f32
+        if !kinematic {
+            let ixx = bodies[bi].inertia[0u64].to_f64()
+            let iyy = bodies[bi].inertia[1u64].to_f64()
+            let izz = bodies[bi].inertia[2u64].to_f64()
+            let ixy = bodies[bi].inertia[3u64].to_f64()
+            let ixz = bodies[bi].inertia[4u64].to_f64()
+            let iyz = bodies[bi].inertia[5u64].to_f64()
+            let det = ixx * (iyy * izz - iyz * iyz)
+                - ixy * (ixy * izz - iyz * ixz)
+                + ixz * (ixy * iyz - iyy * ixz)
+            if ixx <= 0.0f64 || iyy <= 0.0f64 || izz <= 0.0f64 || !std.f64.is_finite(det) || det <= 0.0f64 {
+                let all_zero = bodies[bi].inertia[0u64] == 0.0f32
+                    && bodies[bi].inertia[1u64] == 0.0f32
+                    && bodies[bi].inertia[2u64] == 0.0f32
+                    && bodies[bi].inertia[3u64] == 0.0f32
+                    && bodies[bi].inertia[4u64] == 0.0f32
+                    && bodies[bi].inertia[5u64] == 0.0f32
+                if !all_zero {
+                    fail err_invalid("body $bi inertia tensor must be positive-definite")
+                }
+            }
+        }
+        body_pos.push([com0, com1, com2])
+        body_quat.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        body_vel.push([0.0f32, 0.0f32, 0.0f32])
+        body_ang_vel.push([0.0f32, 0.0f32, 0.0f32])
+    }
+
+    // Validate colliders and topology; collect required vertex count.
+    let required_verts: u64 = 0u64
+    for ci in 0u64..colliders.len() {
+        let c = colliders[ci]
+        let fv = c.first_vertex.to_u64()
+        let vc = c.vertex_count.to_u64()
+        if fv > std.u64.MAX - vc {
+            fail err_invalid("collider $ci vertex range overflow")
+        }
+        let ve = fv + vc
+        let ft = c.first_triangle.to_u64()
+        let tc = c.triangle_count.to_u64()
+        if ft > std.u64.MAX - tc {
+            fail err_invalid("collider $ci triangle range overflow")
+        }
+        let te = ft + tc
+        if te > triangles.len() {
+            fail err_invalid("collider $ci triangle range out of bounds")
+        }
+        if c.face_groups != std.u32.MAX {
+            let fs = c.face_groups.to_u64()
+            if fs > std.u64.MAX - tc {
+                fail err_invalid("collider $ci face_groups overflow")
+            }
+            let fe = fs + tc
+            if fe > face_groups.len() {
+                fail err_invalid("collider $ci face_groups out of bounds")
+            }
+        }
+        if !std.f32.is_finite(c.thickness) || c.thickness < 0.0f32
+            || !std.f32.is_finite(c.friction) || c.friction < 0.0f32
+            || !std.f32.is_finite(c.depth) || c.depth < 0.0f32
+        {
+            fail err_invalid("collider $ci has invalid parameters")
+        }
+        let _layer = c.r#layer
+        for ti in 0u64..tc {
+            let tri = triangles[ft + ti]
+            for lane in 0u64..3u64 {
+                let vi = tri[lane].to_u64()
+                if vi < fv || vi >= ve {
+                    fail err_invalid("collider $ci triangle $ti vertex $vi outside $fv..$ve")
+                }
+            }
+        }
+        if ve > required_verts {
+            required_verts = ve
+        }
+    }
+
+    // Validate joints and their endpoint ranges.
+    for ji in 0u64..joints.len() {
+        let kind = joints[ji].kind
+        if kind > BA_JOINT_CONE {
+            fail err_invalid("joint $ji has unknown kind $kind")
+        }
+        if kind == BA_JOINT_CONE && (joints[ji].limit[0u64] < 0.0f32 || joints[ji].limit[1u64] < 0.0f32) {
+            fail err_invalid("joint $ji cone limits must be non-negative")
+        }
+        let compliance = joints[ji].compliance
+        let damping = joints[ji].damping
+        if !std.f32.is_finite(compliance) || compliance < 0.0f32
+            || !std.f32.is_finite(damping) || damping < 0.0f32
+            || !links_vec3_finite(joints[ji].a_at)
+            || !links_vec3_finite(joints[ji].b_at)
+            || !links_vec3_finite(joints[ji].a_axis)
+            || !links_vec3_finite(joints[ji].b_axis)
+            || !std.f32.is_finite(joints[ji].limit[0u64])
+            || !std.f32.is_finite(joints[ji].limit[1u64])
+        {
+            fail err_invalid("joint $ji has invalid parameters")
+        }
+        let need_a = links_validate_joint_endpoint(
+            ji,
+            joints[ji].a_kind,
+            joints[ji].a,
+            node_count,
+            bodies.len(),
+            triangles.view_of(),
+        )?
+        if need_a > required_verts { required_verts = need_a }
+        let need_b = links_validate_joint_endpoint(
+            ji,
+            joints[ji].b_kind,
+            joints[ji].b,
+            node_count,
+            bodies.len(),
+            triangles.view_of(),
+        )?
+        if need_b > required_verts { required_verts = need_b }
+    }
+
+    // Store fixed rest lengths in trailing rod_vels slots (3 per [f32;3]);
+    // backend_id carries the required collider/joint vertex count.
+    let chunks = (edge_rest.len() + 2u64) / 3u64
+    let total_vel_slots = node_count + chunks
+    let rod_vels = Vec.with_capacity<[f32; 3]>(total_vel_slots)
+    for _i in 0u64..node_count {
+        rod_vels.push([0.0f32, 0.0f32, 0.0f32])
+    }
+    for c in 0u64..chunks {
+        let i0 = c * 3u64
+        let l0 = if i0 < edge_rest.len() { edge_rest[i0] } else { 0.0f32 }
+        let l1 = if i0 + 1u64 < edge_rest.len() { edge_rest[i0 + 1u64] } else { 0.0f32 }
+        let l2 = if i0 + 2u64 < edge_rest.len() { edge_rest[i0 + 2u64] } else { 0.0f32 }
+        rod_vels.push([l0, l1, l2])
+    }
+
+    let body_points_flat = Vec.with_capacity<f32>(body_points.len() * 3u64)
+    for i in 0u64..body_points.len() {
+        body_points_flat.push(body_points[i][0u64])
+        body_points_flat.push(body_points[i][1u64])
+        body_points_flat.push(body_points[i][2u64])
+    }
+    let collider_tris = Vec.with_capacity<u32>(triangles.len() * 3u64)
+    for i in 0u64..triangles.len() {
+        collider_tris.push(triangles[i][0u64])
+        collider_tris.push(triangles[i][1u64])
+        collider_tris.push(triangles[i][2u64])
+    }
+    let collider_groups = face_groups.to_vec()
+    let rod_quats = links_compute_frames(nodes, rods.view_of())
+    LinksSim {
+        rods: rods.clone(),
+        bodies: bodies.clone(),
+        joints: joints.clone(),
+        pairs: Vec.new<BaLinksPair>(),
+        colliders: colliders.clone(),
+        rod_points: move points,
+        rod_vels: move rod_vels,
+        body_pos: move body_pos,
+        body_quat: move body_quat,
+        body_vel: move body_vel,
+        body_ang_vel: move body_ang_vel,
+        backend_id: required_verts,
+        body_points: move body_points_flat,
+        collider_tris: move collider_tris,
+        collider_groups: move collider_groups,
+        collider_verts: Vec.new<f32>(),
+        rod_quats: move rod_quats,
+        last_targets: Vec.new<f32>(),
+    }
+}
+
+// ---- Solver: clean deterministic semi-implicit Euler + edge/joint constraints ----
+
+priv fn links_encoded_rest(vels: [[f32; 3]], base: u64, edge_index: u64) -> f32 {
+    let chunk = base + edge_index / 3u64
+    let lane = edge_index % 3u64
+    if chunk < vels.len() {
+        let v = vels[chunk][lane]
+        if std.f32.is_finite(v) && v > 0.0f32 {
+            return v
+        }
+    }
+    0.0f32
+}
+
+priv fn links_endpoint_inv_mass(kind: u32, idx: u64, bodies: [BaLinksBody], node_mass: [f32]) -> f32 {
+    if kind == BA_LINK_NODE {
+        if idx < node_mass.len() && node_mass[idx] > 0.0f32 {
+            return 1.0f32 / node_mass[idx]
+        }
+        return 0.0f32
+    }
+    if kind == BA_LINK_BODY {
+        if links_body_dynamic(bodies, idx) {
+            return 1.0f32 / bodies[idx].mass
+        }
+        return 0.0f32
+    }
+    0.0f32
+}
+
+priv fn links_joint_anchor(
+    kind: u32,
+    idx: u64,
+    at: [f32; 3],
+    points: [[f32; 3]],
+    bodies: [BaLinksBody],
+    body_pos: [[f32; 3]],
+    body_quat: [[f32; 4]],
+    targets: [f32],
+    collider_verts: [f32],
+    collider_tris: [u32],
+) -> Vec3 {
+    let at_v = Vec3.from_arr(at)
+    if kind == BA_LINK_NODE {
+        if idx < points.len() {
+            return Vec3.from_arr(points[idx])
+        }
+        return Vec3.zero()
+    }
+    if kind == BA_LINK_BODY {
+        if idx < bodies.len() && idx < body_pos.len() && idx < body_quat.len() {
+            let q = Quat.from_xyzw(body_quat[idx])
+            let local_com = Vec3.from_arr(bodies[idx].com)
+            let r = q.rotate(at_v.sub(local_com))
+            return Vec3.from_arr(body_pos[idx]).add(r)
+        }
+        return Vec3.zero()
+    }
+    if kind == BA_LINK_WORLD {
+        let (t, q) = links_target_transform(targets, idx.to_u32())
+        return t.add(q.rotate(at_v))
+    }
+    if kind == BA_LINK_SURFACE {
+        let base = idx * 3u64
+        if base + 3u64 <= collider_tris.len() {
+            let v0i = collider_tris[base].to_u64()
+            let v1i = collider_tris[base + 1u64].to_u64()
+            let v2i = collider_tris[base + 2u64].to_u64()
+            let nverts = collider_verts.len() / 3u64
+            if v0i < nverts && v1i < nverts && v2i < nverts {
+                let v0 = Vec3.new(collider_verts[v0i * 3u64], collider_verts[v0i * 3u64 + 1u64], collider_verts[v0i * 3u64 + 2u64])
+                let v1 = Vec3.new(collider_verts[v1i * 3u64], collider_verts[v1i * 3u64 + 1u64], collider_verts[v1i * 3u64 + 2u64])
+                let v2 = Vec3.new(collider_verts[v2i * 3u64], collider_verts[v2i * 3u64 + 1u64], collider_verts[v2i * 3u64 + 2u64])
+                return v0.scale(at[0u64]).add(v1.scale(at[1u64])).add(v2.scale(at[2u64]))
+            }
+        }
+        return Vec3.zero()
+    }
+    // Unknown endpoint kind: use the anchor.
+    at_v
+}
+
+priv fn links_move_endpoint(mut sim: LinksSim, kind: u32, idx: u64, delta: Vec3) {
+    if delta.x == 0.0f32 && delta.y == 0.0f32 && delta.z == 0.0f32 {
+        return
+    }
+    if kind == BA_LINK_NODE {
+        if idx < sim.rod_points.len() {
+            let p = Vec3.from_arr(sim.rod_points[idx]).add(delta)
+            sim.rod_points[idx] = [p.x, p.y, p.z]
+        }
+        return
+    }
+    if kind == BA_LINK_BODY {
+        if idx < sim.bodies.len() && idx < sim.body_pos.len() && links_body_dynamic(sim.bodies.view_of(), idx) {
+            let p = Vec3.from_arr(sim.body_pos[idx]).add(delta)
+            sim.body_pos[idx] = [p.x, p.y, p.z]
+        }
+    }
+}
+
+pub fn step_links_cpu(sim: LinksSim, step: BaLinksStep) -> (LinksSim, BaLinksStats) fails { FfiError } {
+    if !std.f32.is_finite(step.dt) || step.dt <= 0.0f32 {
+        fail err_invalid("step dt must be finite and positive")
+    }
+    if !links_vec3_finite(step.gravity) || !links_vec3_finite(step.wind) {
+        fail err_invalid("step gravity/wind must be finite")
+    }
+    let s = sim.clone()
+    let node_count = s.rod_points.len()
+    let body_count = s.bodies.len()
+    let gravity = Vec3.from_arr(step.gravity)
+    let wind = Vec3.from_arr(step.wind)
+    let has_wind = wind.len_sq() > 0.0f32
+
+    // Build deterministic edge table + per-node mass/length/damping/width.
+    let node_mass = Vec.filled<f32>(node_count, 0.0f32)
+    let node_len = Vec.filled<f32>(node_count, 0.0f32)
+    let node_damp = Vec.filled<f32>(node_count, 0.0f32)
+    let node_width = Vec.filled<f32>(node_count, 1e-4f32)
+    let edges_a = Vec.new<u64>()
+    let edges_b = Vec.new<u64>()
+    let edges_rest = Vec.new<f32>()
+    let edge_index: u64 = 0u64
+    for ri in 0u64..s.rods.len() {
+        let r = s.rods[ri]
+        let first = r.first.to_u64()
+        let count = r.count.to_u64()
+        let closed = r.closed != 0u32
+        if count < 2u64 || first >= node_count || first + count > node_count {
+            continue
+        }
+        let edge_count: u64 = if closed { count } else { count - 1u64 }
+        let radius = r.radius
+        let half_width = r.half_width
+        let max_dim = std.f32.max(radius, half_width)
+        let width = std.f32.max(2.0f32 * max_dim, 1e-4f32)
+        for k in 0u64..edge_count {
+            let a = first + k
+            let b = if closed { first + ((k + 1u64) % count) } else { first + k + 1u64 }
+            if a >= node_count || b >= node_count {
+                continue
+            }
+            let enc = links_encoded_rest(s.rod_vels.view_of(), node_count, edge_index)
+            let fallback = Vec3.from_arr(s.rod_points[b]).sub(Vec3.from_arr(s.rod_points[a])).length()
+            let rest = if enc > 0.0f32 { enc } else { fallback }
+            edges_a.push(a)
+            edges_b.push(b)
+            edges_rest.push(rest)
+            let half_m = 0.5f32 * r.kg_m * rest
+            let half_l = 0.5f32 * rest
+            let ma = node_mass[a]
+            let mb = node_mass[b]
+            node_mass[a] = ma + half_m
+            node_mass[b] = mb + half_m
+            let la = node_len[a]
+            let lb = node_len[b]
+            node_len[a] = la + half_l
+            node_len[b] = lb + half_l
+            node_damp[a] = r.damping
+            node_damp[b] = r.damping
+            node_width[a] = width
+            node_width[b] = width
+            edge_index += 1u64
+        }
+    }
+
+    let substeps_in = step.substeps
+    let substeps = if substeps_in == 0u32 { LINKS_DEFAULT_SUBSTEPS } else { substeps_in }
+    let settling = step.settle != 0u32
+    let total_substeps = if settling {
+        if step.settle == 1u32 { LINKS_DEFAULT_SETTLE_STEPS } else { step.settle }
+    } else {
+        substeps
+    }
+    let dt_sub = if settling {
+        let denom_u32 = if substeps < LINKS_SETTLE_SUBSTEP_REF { substeps } else { LINKS_SETTLE_SUBSTEP_REF }
+        std.f32.clamp(step.dt / denom_u32.to_f32(), 0.002f32, 0.015f32)
+    } else {
+        step.dt / substeps.to_f32()
+    }
+    let extra_damping = if settling { 6.0f32 } else { 0.0f32 }
+    let inv_h = 1.0f32 / dt_sub
+    let iters = if settling { LINKS_SETTLE_SOLVE_ITERS } else { LINKS_MAX_SOLVE_ITERS }
+
+    if settling {
+        for i in 0u64..node_count {
+            s.rod_vels[i] = [0.0f32, 0.0f32, 0.0f32]
+        }
+        for i in 0u64..body_count {
+            if i < s.body_vel.len() { s.body_vel[i] = [0.0f32, 0.0f32, 0.0f32] }
+            if i < s.body_ang_vel.len() { s.body_ang_vel[i] = [0.0f32, 0.0f32, 0.0f32] }
+        }
+    }
+
+    let has_work = node_count > 0u64 || body_count > 0u64
+    let prev_node = Vec.filled<[f32; 3]>(node_count, [0.0f32, 0.0f32, 0.0f32])
+    let prev_com = Vec.filled<[f32; 3]>(body_count, [0.0f32, 0.0f32, 0.0f32])
+    let ran_substeps: u32 = 0u32
+    let solves: u32 = 0u32
+
+    if has_work {
+        let si: u64 = 0u64
+        while si < total_substeps.to_u64() {
+            // Save start-of-substep positions.
+            for i in 0u64..node_count {
+                prev_node[i] = s.rod_points[i]
+            }
+            for i in 0u64..body_count {
+                prev_com[i] = s.body_pos[i]
+            }
+
+            // Semi-implicit Euler: nodes.
+            for i in 0u64..node_count {
+                let p0 = Vec3.from_arr(s.rod_points[i])
+                let v0 = Vec3.from_arr(s.rod_vels[i])
+                let mass = node_mass[i]
+                let inv_m = if mass > 0.0f32 && std.f32.is_finite(mass) { 1.0f32 / mass } else { 0.0f32 }
+                let mut_f = gravity.scale(mass)
+                if has_wind {
+                    let v_rel = wind.sub(v0)
+                    let speed_rel = v_rel.length()
+                    let area_term = 0.5f32 * LINKS_AIR_DENSITY * node_width[i] * node_len[i] * speed_rel
+                    mut_f = mut_f.add(v_rel.scale(area_term))
+                }
+                let damp = node_damp[i] + extra_damping
+                let decay = 1.0f32 / (1.0f32 + damp * dt_sub)
+                let v_pred = v0.add(mut_f.scale(inv_m * dt_sub)).scale(decay)
+                let p1 = p0.add(v_pred.scale(dt_sub))
+                s.rod_vels[i] = [v_pred.x, v_pred.y, v_pred.z]
+                s.rod_points[i] = [p1.x, p1.y, p1.z]
+            }
+
+            // Semi-implicit Euler: rigid bodies (COM position + orientation).
+            for i in 0u64..body_count {
+                if !links_body_dynamic(s.bodies.view_of(), i) {
+                    continue
+                }
+                if i >= s.body_pos.len() || i >= s.body_quat.len() || i >= s.body_vel.len() || i >= s.body_ang_vel.len() {
+                    continue
+                }
+                let v0 = Vec3.from_arr(s.body_vel[i])
+                let w0 = Vec3.from_arr(s.body_ang_vel[i])
+                let dl = s.bodies[i].damping[0u64] + extra_damping
+                let da = s.bodies[i].damping[1u64] + extra_damping
+                let v_pred = v0.add(gravity.scale(dt_sub)).scale(1.0f32 / (1.0f32 + dl * dt_sub))
+                let w_pred = w0.scale(1.0f32 / (1.0f32 + da * dt_sub))
+                let q0 = Quat.from_xyzw(s.body_quat[i])
+                let q1 = links_quat_exp(w_pred.scale(dt_sub)).mul(q0).normalize()
+                let com1 = Vec3.from_arr(s.body_pos[i]).add(v_pred.scale(dt_sub))
+                s.body_vel[i] = [v_pred.x, v_pred.y, v_pred.z]
+                s.body_ang_vel[i] = [w_pred.x, w_pred.y, w_pred.z]
+                s.body_quat[i] = Quat.to_xyzw(q1)
+                s.body_pos[i] = [com1.x, com1.y, com1.z]
+            }
+
+            // Sequential constraint projection: rod distance edges + joint anchors.
+            let iter: u32 = 0u32
+            while iter < iters {
+                for e in 0u64..edges_a.len() {
+                    let a = edges_a[e]
+                    let b = edges_b[e]
+                    let rest = edges_rest[e]
+                    let pa = Vec3.from_arr(s.rod_points[a])
+                    let pb = Vec3.from_arr(s.rod_points[b])
+                    let d = pb.sub(pa)
+                    let len = d.length()
+                    if len <= 1e-12f32 || rest <= 0.0f32 {
+                        continue
+                    }
+                    let wa = if node_mass[a] > 0.0f32 { 1.0f32 / node_mass[a] } else { 0.0f32 }
+                    let wb = if node_mass[b] > 0.0f32 { 1.0f32 / node_mass[b] } else { 0.0f32 }
+                    let wsum = wa + wb
+                    if wsum <= 0.0f32 {
+                        continue
+                    }
+                    let corr = d.scale((len - rest) / (len * wsum))
+                    let pa2 = pa.add(corr.scale(wa))
+                    let pb2 = pb.sub(corr.scale(wb))
+                    s.rod_points[a] = [pa2.x, pa2.y, pa2.z]
+                    s.rod_points[b] = [pb2.x, pb2.y, pb2.z]
+                }
+                for ji in 0u64..s.joints.len() {
+                    let a_kind = s.joints[ji].a_kind
+                    let a_idx = s.joints[ji].a.to_u64()
+                    let b_kind = s.joints[ji].b_kind
+                    let b_idx = s.joints[ji].b.to_u64()
+                    let a_at = s.joints[ji].a_at
+                    let b_at = s.joints[ji].b_at
+                    let pa = links_joint_anchor(
+                        a_kind,
+                        a_idx,
+                        a_at,
+                        s.rod_points.view_of(),
+                        s.bodies.view_of(),
+                        s.body_pos.view_of(),
+                        s.body_quat.view_of(),
+                        s.last_targets.view_of(),
+                        s.collider_verts.view_of(),
+                        s.collider_tris.view_of(),
+                    )
+                    let pb = links_joint_anchor(
+                        b_kind,
+                        b_idx,
+                        b_at,
+                        s.rod_points.view_of(),
+                        s.bodies.view_of(),
+                        s.body_pos.view_of(),
+                        s.body_quat.view_of(),
+                        s.last_targets.view_of(),
+                        s.collider_verts.view_of(),
+                        s.collider_tris.view_of(),
+                    )
+                    let err = pa.sub(pb)
+                    if err.len_sq() <= 1e-24f32 {
+                        continue
+                    }
+                    let wa = links_endpoint_inv_mass(a_kind, a_idx, s.bodies.view_of(), node_mass.view_of())
+                    let wb = links_endpoint_inv_mass(b_kind, b_idx, s.bodies.view_of(), node_mass.view_of())
+                    let wsum = wa + wb
+                    if wsum <= 0.0f32 {
+                        continue
+                    }
+                    let corr = err.scale(1.0f32 / wsum)
+                    links_move_endpoint(mut s, a_kind, a_idx, corr.scale(-wa))
+                    links_move_endpoint(mut s, b_kind, b_idx, corr.scale(wb))
+                }
+                iter += 1u32
+            }
+
+            // PBD velocity update from realized displacement.
+            let mut_max_disp: f32 = 0.0f32
+            for i in 0u64..node_count {
+                let p1 = Vec3.from_arr(s.rod_points[i])
+                let p0 = Vec3.from_arr(prev_node[i])
+                let disp = p1.sub(p0)
+                let v = disp.scale(inv_h)
+                s.rod_vels[i] = [v.x, v.y, v.z]
+                let dlen = disp.length()
+                if dlen > mut_max_disp { mut_max_disp = dlen }
+            }
+            for i in 0u64..body_count {
+                if !links_body_dynamic(s.bodies.view_of(), i) {
+                    continue
+                }
+                if i >= s.body_pos.len() || i >= s.body_vel.len() {
+                    continue
+                }
+                let p1 = Vec3.from_arr(s.body_pos[i])
+                let p0 = Vec3.from_arr(prev_com[i])
+                let disp = p1.sub(p0)
+                let v = disp.scale(inv_h)
+                s.body_vel[i] = [v.x, v.y, v.z]
+                let dlen = disp.length()
+                if dlen > mut_max_disp { mut_max_disp = dlen }
+            }
+
+            ran_substeps += 1u32
+            if solves <= std.u32.MAX - iters {
+                solves += iters
+            } else {
+                solves = std.u32.MAX
+            }
+            if settling && si >= 4u64 && mut_max_disp < 1e-7f32 {
+                break
+            }
+            si += 1u64
+        }
+    }
+
+    if settling {
+        for i in 0u64..node_count {
+            s.rod_vels[i] = [0.0f32, 0.0f32, 0.0f32]
+        }
+        for i in 0u64..body_count {
+            if i < s.body_vel.len() { s.body_vel[i] = [0.0f32, 0.0f32, 0.0f32] }
+            if i < s.body_ang_vel.len() { s.body_ang_vel[i] = [0.0f32, 0.0f32, 0.0f32] }
+        }
+    }
+
+    links_update_frames(mut s)
+
+    // Finite safety check over final dynamic state.
+    for i in 0u64..node_count {
+        if !links_vec3_finite(s.rod_points[i]) || !links_vec3_finite(s.rod_vels[i]) {
+            fail err_invalid("links step produced a non-finite state")
+        }
+    }
+    for i in 0u64..body_count {
+        if i < s.body_pos.len() && !links_vec3_finite(s.body_pos[i]) {
+            fail err_invalid("links step produced a non-finite state")
+        }
+        if i < s.body_vel.len() && !links_vec3_finite(s.body_vel[i]) {
+            fail err_invalid("links step produced a non-finite state")
+        }
+        if i < s.body_ang_vel.len() && !links_vec3_finite(s.body_ang_vel[i]) {
+            fail err_invalid("links step produced a non-finite state")
+        }
+        if i < s.body_quat.len() {
+            let q = s.body_quat[i]
+            if !std.f32.is_finite(q[0u64]) || !std.f32.is_finite(q[1u64]) || !std.f32.is_finite(q[2u64]) || !std.f32.is_finite(q[3u64]) {
+                fail err_invalid("links step produced a non-finite state")
+            }
+        }
+    }
+
+    let mut_max_stretch: f32 = 0.0f32
+    for e in 0u64..edges_a.len() {
+        let rest = edges_rest[e]
+        if rest <= 0.0f32 { continue }
+        let pa = Vec3.from_arr(s.rod_points[edges_a[e]])
+        let pb = Vec3.from_arr(s.rod_points[edges_b[e]])
+        let len = pb.sub(pa).length()
+        let sr = (len - rest) / rest
+        if sr > mut_max_stretch { mut_max_stretch = sr }
+    }
+    let mut_max_speed: f32 = 0.0f32
+    for i in 0u64..node_count {
+        let sp = Vec3.from_arr(s.rod_vels[i]).length()
+        if sp > mut_max_speed { mut_max_speed = sp }
+    }
+    for i in 0u64..body_count {
+        if i >= s.body_vel.len() { continue }
+        let sp = Vec3.from_arr(s.body_vel[i]).length()
+        if sp > mut_max_speed { mut_max_speed = sp }
+    }
+
+    let stats = BaLinksStats {
+        struct_size: 32u32,
+        substeps: ran_substeps,
+        solves: solves,
+        contacts: 0u32,
+        stretch: mut_max_stretch,
+        penetration: 0.0f32,
+        speed: mut_max_speed,
+        ms: 0.0f32,
+    }
+    (s, stats)
+}
+
+// ---- Sim mutation helpers (called under table_with) ----
+
+priv fn links_pose_apply(mut sim: LinksSim, nodes: [[f32; 3]], poses: [[f32; 7]]) -> () fails { FfiError } {
+    let n = sim.rod_points.len()
+    if nodes.len() != n {
+        fail err_invalid("expected $n nodes, got ${nodes.len()}")
+    }
+    let nb = sim.bodies.len()
+    if poses.len() != nb {
+        fail err_invalid("expected $nb body poses, got ${poses.len()}")
+    }
+    for i in 0u64..nodes.len() {
+        if !links_vec3_finite(nodes[i]) {
+            fail err_invalid("pose node $i is not finite")
+        }
+    }
+    for i in 0u64..poses.len() {
+        let p = poses[i]
+        for c in 0u64..7u64 {
+            if !std.f32.is_finite(p[c]) {
+                fail err_invalid("pose body $i is not finite")
+            }
+        }
+        let l2 = p[3u64] * p[3u64] + p[4u64] * p[4u64] + p[5u64] * p[5u64] + p[6u64] * p[6u64]
+        if l2 < 1e-20f32 {
+            fail err_invalid("pose body $i has zero quaternion")
+        }
+    }
+    for i in 0u64..n {
+        sim.rod_points[i] = nodes[i]
+        sim.rod_vels[i] = [0.0f32, 0.0f32, 0.0f32]
+    }
+    sim.rod_quats = links_compute_frames(sim.rod_points.view_of(), sim.rods.view_of())
+    for i in 0u64..nb {
+        let p = poses[i]
+        let origin = Vec3.new(p[0u64], p[1u64], p[2u64])
+        let q = Quat { x: p[3u64], y: p[4u64], z: p[5u64], w: p[6u64] }.normalize()
+        let local_com = Vec3.from_arr(sim.bodies[i].com)
+        let com = origin.add(q.rotate(local_com))
+        sim.body_pos[i] = [com.x, com.y, com.z]
+        sim.body_quat[i] = Quat.to_xyzw(q)
+        sim.body_vel[i] = [0.0f32, 0.0f32, 0.0f32]
+        sim.body_ang_vel[i] = [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn links_speed_apply(mut sim: LinksSim, speeds: [[f32; 6]]) -> () fails { FfiError } {
+    let nb = sim.bodies.len()
+    if speeds.len() != nb {
+        fail err_invalid("expected $nb body speeds, got ${speeds.len()}")
+    }
+    for i in 0u64..speeds.len() {
+        for c in 0u64..6u64 {
+            if !std.f32.is_finite(speeds[i][c]) {
+                fail err_invalid("speed body $i is not finite")
+            }
+        }
+    }
+    for i in 0u64..nb {
+        if !links_body_dynamic(sim.bodies.view_of(), i) {
+            continue
+        }
+        let s = speeds[i]
+        sim.body_vel[i] = [s[0u64], s[1u64], s[2u64]]
+        sim.body_ang_vel[i] = [s[3u64], s[4u64], s[5u64]]
+    }
+}
+
+priv fn links_pairs_apply(mut sim: LinksSim, pairs: [BaLinksPair]) -> () fails { FfiError } {
+    let nb = sim.bodies.len()
+    let seen = Vec.new<(u32, u32)>()
+    for i in 0u64..pairs.len() {
+        let p = pairs[i]
+        if p.a.to_u64() >= nb || p.b.to_u64() >= nb {
+            fail err_invalid("pair $i body index out of bounds")
+        }
+        if p.a == p.b {
+            fail err_invalid("pair $i references body ${p.a} twice")
+        }
+        let f0 = p.friction[0u64]
+        let f1 = p.friction[1u64]
+        if !std.f32.is_finite(f0) || f0 < 0.0f32 || !std.f32.is_finite(f1) || f1 < 0.0f32 {
+            fail err_invalid("pair $i has invalid friction")
+        }
+        let key = if p.a < p.b { (p.a, p.b) } else { (p.b, p.a) }
+        for j in 0u64..seen.len() {
+            let prev = seen[j]
+            if prev.0 == key.0 && prev.1 == key.1 {
+                fail err_invalid("pair $i duplicates bodies ${key.0}-${key.1}")
+            }
+        }
+        seen.push(key)
+    }
+    sim.pairs = pairs.to_vec()
+}
+
+priv fn links_read_apply(
+    mut sim: LinksSim,
+    nodes: u64,
+    node_count: u64,
+    write_nodes: bool,
+    node_quats: u64,
+    quat_count: u64,
+    write_quats: bool,
+    poses: u64,
+    pose_count: u64,
+    write_poses: bool,
+) needs { std.Unsafe } fails { FfiError } {
+    if write_nodes {
+        if node_count != sim.rod_points.len() {
+            fail err_invalid("expected ${sim.rod_points.len()} nodes, got $node_count")
+        }
+        for i in 0u64..node_count {
+            links_write_vec3_at(nodes, i, sim.rod_points[i])
+        }
+    }
+    if write_quats {
+        if quat_count != sim.rod_points.len() {
+            fail err_invalid("expected ${sim.rod_points.len()} node_quats, got $quat_count")
+        }
+        let frames: Vec<[f32; 4]> = if sim.rod_quats.len() == sim.rod_points.len() {
+            sim.rod_quats.clone()
+        } else {
+            links_compute_frames(sim.rod_points.view_of(), sim.rods.view_of())
+        }
+        for i in 0u64..quat_count {
+            links_write_vec4_at(node_quats, i, frames[i])
+        }
+    }
+    if write_poses {
+        if pose_count != sim.bodies.len() {
+            fail err_invalid("expected ${sim.bodies.len()} poses, got $pose_count")
+        }
+        for i in 0u64..pose_count {
+            let q = Quat.from_xyzw(sim.body_quat[i])
+            let local_com = Vec3.from_arr(sim.bodies[i].com)
+            let world_com = Vec3.from_arr(sim.body_pos[i])
+            let origin = world_com.sub(q.rotate(local_com))
+            let pose: [f32; 7] = [
+                origin.x,
+                origin.y,
+                origin.z,
+                q.x,
+                q.y,
+                q.z,
+                q.w,
+            ]
+            links_write_vec7_at(poses, i, pose)
+        }
+    }
+}
+
+priv fn links_step_validate(
+    required_verts: u64,
+    joints: [BaLinksJoint],
+    step: BaLinksStep,
+    verts: [[f32; 3]],
+    tgts: [[f32; 12]],
+) -> () fails { FfiError } {
+    if !std.f32.is_finite(step.dt) || step.dt <= 0.0f32 {
+        fail err_invalid("step dt must be finite and positive")
+    }
+    if !links_vec3_finite(step.gravity) || !links_vec3_finite(step.wind) {
+        fail err_invalid("step gravity/wind must be finite")
+    }
+    if verts.len() < required_verts {
+        fail err_invalid("expected at least $required_verts collider vertices, got ${verts.len()}")
+    }
+    if required_verts > 0u64 {
+        for i in 0u64..required_verts {
+            if !links_vec3_finite(verts[i]) {
+                fail err_invalid("collider vertex $i is not finite")
+            }
+        }
+    }
+    for i in 0u64..tgts.len() {
+        let t = tgts[i]
+        for c in 0u64..12u64 {
+            if !std.f32.is_finite(t[c]) {
+                fail err_invalid("target $i is not finite")
+            }
+        }
+    }
+    if !tgts.is_empty() {
+        for ji in 0u64..joints.len() {
+            if joints[ji].a_kind == BA_LINK_WORLD && joints[ji].a != std.u32.MAX {
+                if joints[ji].a.to_u64() >= tgts.len() {
+                    fail err_invalid("joint $ji world target ${joints[ji].a} out of bounds (${tgts.len()})")
+                }
+            }
+            if joints[ji].b_kind == BA_LINK_WORLD && joints[ji].b != std.u32.MAX {
+                if joints[ji].b.to_u64() >= tgts.len() {
+                    fail err_invalid("joint $ji world target ${joints[ji].b} out of bounds (${tgts.len()})")
+                }
+            }
+        }
+    }
+}
+
+priv fn links_step_run(
+    mut sim: LinksSim,
+    step: BaLinksStep,
+    verts: [[f32; 3]],
+    tgts: [[f32; 12]],
+) -> BaLinksStats needs { SimBackend } fails { FfiError } {
+    links_step_validate(sim.backend_id, sim.joints.view_of(), step, verts, tgts)?
+    let verts_flat = Vec.with_capacity<f32>(verts.len() * 3u64)
+    for i in 0u64..verts.len() {
+        verts_flat.push(verts[i][0u64])
+        verts_flat.push(verts[i][1u64])
+        verts_flat.push(verts[i][2u64])
+    }
+    let tgts_flat = Vec.with_capacity<f32>(tgts.len() * 12u64)
+    for i in 0u64..tgts.len() {
+        for k in 0u64..12u64 {
+            tgts_flat.push(tgts[i][k])
+        }
+    }
+    let input = sim.clone()
+    input.collider_verts = verts_flat.clone()
+    input.last_targets = tgts_flat.clone()
+    let (next_sim, out_stats) = SimBackend.step_links_ex(input, step, verts_flat.view_of(), tgts_flat.view_of())?
+    sim.rods = next_sim.rods.clone()
+    sim.bodies = next_sim.bodies.clone()
+    sim.joints = next_sim.joints.clone()
+    sim.pairs = next_sim.pairs.clone()
+    sim.colliders = next_sim.colliders.clone()
+    sim.rod_points = next_sim.rod_points.clone()
+    sim.rod_vels = next_sim.rod_vels.clone()
+    sim.body_pos = next_sim.body_pos.clone()
+    sim.body_quat = next_sim.body_quat.clone()
+    sim.body_vel = next_sim.body_vel.clone()
+    sim.body_ang_vel = next_sim.body_ang_vel.clone()
+    sim.backend_id = next_sim.backend_id
+    sim.body_points = next_sim.body_points.clone()
+    sim.collider_tris = next_sim.collider_tris.clone()
+    sim.collider_groups = next_sim.collider_groups.clone()
+    sim.collider_verts = next_sim.collider_verts.clone()
+    sim.rod_quats = next_sim.rod_quats.clone()
+    sim.last_targets = next_sim.last_targets.clone()
+    out_stats
+}
+
+// ---- C ABI exports ----
+
+pub fn impl_ba_links_new(
+    nodes: u64,
+    node_count: u64,
+    rods: u64,
+    rod_count: u64,
+    bodies: u64,
+    body_count: u64,
+    body_points: u64,
+    body_point_count: u64,
+    joints: u64,
+    joint_count: u64,
+    colliders: u64,
+    collider_count: u64,
+    triangles: u64,
+    triangle_count: u64,
+    face_groups: u64,
+    face_group_count: u64,
+    out: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out, 8u64)?
+    let nodes_v = links_read_vec3(nodes, node_count)?
+    let rods_v = read_BaLinksRod_slice(rods, rod_count)?
+    let bodies_v = read_BaLinksBody_slice(bodies, body_count)?
+    let bpts_v = links_read_vec3(body_points, body_point_count)?
+    let joints_v = read_BaLinksJoint_slice(joints, joint_count)?
+    let colliders_v = read_BaLinksCollider_slice(colliders, collider_count)?
+    let tris_v = links_read_triangles(triangles, triangle_count)?
+    let fgroups_v = read_u32_slice(face_groups, face_group_count)?
+    let sim = links_build_sim(
+        nodes_v.view_of(),
+        rods_v,
+        bodies_v,
+        bpts_v.view_of(),
+        joints_v,
+        colliders_v,
+        tris_v,
+        fgroups_v.view_of(),
+    )?
+    let id = table_insert<LinksSim>(SLOT_LINKS, move sim)?
+    write_out_u64(out, id)?
+}
+
+pub fn impl_ba_links_pose(
+    links: u64,
+    nodes: u64,
+    node_count: u64,
+    poses: u64,
+    pose_count: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let nodes_v = links_read_vec3(nodes, node_count)?
+    let poses_v = links_read_vec7(poses, pose_count)?
+    let res = try table_with<LinksSim, ()>(SLOT_LINKS, links, |mut sim| {
+        let inner: Result<(), FfiError> = try links_pose_apply(mut sim, nodes_v.view_of(), poses_v.view_of())
+        match inner {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(e.clone()),
+        }
+    })
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_links_speed(links: u64, speeds: u64, body_count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let speeds_v = links_read_vec6(speeds, body_count)?
+    let res = try table_with<LinksSim, ()>(SLOT_LINKS, links, |mut sim| {
+        let inner: Result<(), FfiError> = try links_speed_apply(mut sim, speeds_v.view_of())
+        match inner {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(e.clone()),
+        }
+    })
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_links_pairs(links: u64, pairs: u64, pair_count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let pairs_v = read_BaLinksPair_slice(pairs, pair_count)?
+    let res = try table_with<LinksSim, ()>(SLOT_LINKS, links, |mut sim| {
+        let inner: Result<(), FfiError> = try links_pairs_apply(mut sim, pairs_v.view_of())
+        match inner {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(e.clone()),
+        }
+    })
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_links_step(
+    links: u64,
+    step: u64,
+    vertices: u64,
+    vertex_count: u64,
+    targets: u64,
+    target_count: u64,
+    stats: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    check_ptr(step, 4u64)?
+    let step_size = raw_read_u32(step).to_u64()
+    if step_size < 40u64 {
+        fail err_invalid("BaLinksStep.struct_size is too small")
+    }
+    let step_val = read_BaLinksStep_unchecked(step)
+    let write_stats = stats != 0u64
+    if write_stats {
+        check_ptr(stats, 4u64)?
+        let sz = raw_read_u32(stats).to_u64()
+        if sz != 0u64 && sz < 32u64 {
+            fail err_invalid("BaLinksStats.struct_size is too small")
+        }
+    }
+    let verts_v = links_read_vec3(vertices, vertex_count)?
+    let tgts_v = links_read_vec12(targets, target_count)?
+    let res = try table_with<LinksSim, BaLinksStats>(SLOT_LINKS, links, |mut sim| {
+        let inner: Result<BaLinksStats, FfiError> = try links_step_run(mut sim, step_val, verts_v.view_of(), tgts_v.view_of())
+        match inner {
+            .Ok(st) => .Ok(st),
+            .Err(e) => .Err(e.clone()),
+        }
+    })
+    let out_stats = match res {
+        .Ok(st) => st,
+        .Err(e) => fail e.clone(),
+    }
+    if write_stats {
+        write_BaLinksStats(stats, out_stats)?
+    }
+}
+
+pub fn impl_ba_links_read(
+    links: u64,
+    nodes: u64,
+    node_count: u64,
+    node_quats: u64,
+    quat_count: u64,
+    poses: u64,
+    pose_count: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let write_nodes = links_check_mut_out(nodes, node_count, 12u64)?
+    let write_quats = links_check_mut_out(node_quats, quat_count, 16u64)?
+    let write_poses = links_check_mut_out(poses, pose_count, 28u64)?
+    let res = try table_with<LinksSim, ()>(SLOT_LINKS, links, |mut sim| {
+        let inner: Result<(), FfiError> = try links_read_apply(
+            mut sim,
+            nodes,
+            node_count,
+            write_nodes,
+            node_quats,
+            quat_count,
+            write_quats,
+            poses,
+            pose_count,
+            write_poses,
+        )
+        match inner {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(e.clone()),
+        }
+    })
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_links_free(links: u64) needs { FfiOs } fails { FfiError } {
+    table_remove<LinksSim>(SLOT_LINKS, links)?
+}

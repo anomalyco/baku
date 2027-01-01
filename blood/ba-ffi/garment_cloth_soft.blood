@@ -1,0 +1,3005 @@
+// SPDX-License-Identifier: MIT
+// Garments, raw cloth settle/folds, and soft-body raw entry points.
+// Pure-Blood port of crates/ba-ffi/src/{garment,cloth_raw,soft}.rs.
+namespace ba_ffi
+
+// ---- Fabric preset table (SI units, from ba-cloth-gpu/src/garment/fabrics.rs) ----
+
+priv fn garment_cloth_soft_material_named(name: str) -> BaGarmentMaterial fails { FfiError } {
+    let canonical = match name {
+        "silk" => "silk_charmeuse",
+        "poplin" => "cotton_poplin",
+        "jersey" => "knit_jersey",
+        "fleece" => "heavy_fleece",
+        "wool" => "wool_suiting",
+        "suiting" => "wool_suiting",
+        "coating" => "wool_coating",
+        "denim" => "heavy_denim",
+        _ => name,
+    }
+    match canonical {
+        "silk_charmeuse" => BaGarmentMaterial {
+            kg_m2: 0.082f32,
+            stretch: [6000.0f32, 5000.0f32],
+            shear: 12.0f32,
+            poisson: 0.1f32,
+            max_stretch: [0.03f32, 0.03f32],
+            bend: [3.2e-6f32, 1.4e-6f32, 1.6e-6f32],
+            bend_hardening: 1.3e-7f32,
+            crease_angle: 3.2f32,
+            crease_rate: 0.4f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.00018f32,
+            friction: [0.26f32, 0.2f32],
+            body_friction: [0.22f32, 0.18f32],
+            drag: 1.1f32,
+            skin_drag: 0.04f32,
+            lift: 0.6f32,
+        },
+        "chiffon" => BaGarmentMaterial {
+            kg_m2: 0.038f32,
+            stretch: [4000.0f32, 3000.0f32],
+            shear: 14.0f32,
+            poisson: 0.1f32,
+            max_stretch: [0.04f32, 0.05f32],
+            bend: [2.1e-6f32, 1.6e-6f32, 1.7e-6f32],
+            bend_hardening: 6e-8f32,
+            crease_angle: 3.8f32,
+            crease_rate: 0.3f32,
+            damping: [0.0f32, 0.0004f32],
+            thickness: 0.00012f32,
+            friction: [0.38f32, 0.3f32],
+            body_friction: [0.28f32, 0.22f32],
+            drag: 0.8f32,
+            skin_drag: 0.06f32,
+            lift: 0.4f32,
+        },
+        "cotton_poplin" => BaGarmentMaterial {
+            kg_m2: 0.118f32,
+            stretch: [4000.0f32, 3000.0f32],
+            shear: 40.0f32,
+            poisson: 0.1f32,
+            max_stretch: [0.025f32, 0.03f32],
+            bend: [9.5e-6f32, 4.8e-6f32, 5.4e-6f32],
+            bend_hardening: 2.5e-7f32,
+            crease_angle: 2.9f32,
+            crease_rate: 1.0f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.00025f32,
+            friction: [0.7f32, 0.45f32],
+            body_friction: [0.42f32, 0.35f32],
+            drag: 1.1f32,
+            skin_drag: 0.05f32,
+            lift: 0.6f32,
+        },
+        "knit_jersey" => BaGarmentMaterial {
+            kg_m2: 0.16f32,
+            stretch: [800.0f32, 390.0f32],
+            shear: 27.0f32,
+            poisson: 0.3f32,
+            max_stretch: [0.2f32, 0.35f32],
+            bend: [3e-6f32, 1.7e-6f32, 1.9e-6f32],
+            bend_hardening: 1.4e-6f32,
+            crease_angle: 4.0f32,
+            crease_rate: 0.3f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0006f32,
+            friction: [0.75f32, 0.6f32],
+            body_friction: [0.4f32, 0.32f32],
+            drag: 1.1f32,
+            skin_drag: 0.07f32,
+            lift: 0.6f32,
+        },
+        "heavy_fleece" => BaGarmentMaterial {
+            kg_m2: 0.34f32,
+            stretch: [1600.0f32, 900.0f32],
+            shear: 60.0f32,
+            poisson: 0.25f32,
+            max_stretch: [0.12f32, 0.2f32],
+            bend: [2.2e-5f32, 1.7e-5f32, 1.8e-5f32],
+            bend_hardening: 6e-6f32,
+            crease_angle: 5.0f32,
+            crease_rate: 0.2f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0022f32,
+            friction: [0.85f32, 0.7f32],
+            body_friction: [0.45f32, 0.38f32],
+            drag: 1.2f32,
+            skin_drag: 0.1f32,
+            lift: 0.6f32,
+        },
+        "linen" => BaGarmentMaterial {
+            kg_m2: 0.165f32,
+            stretch: [7000.0f32, 6000.0f32],
+            shear: 30.0f32,
+            poisson: 0.1f32,
+            max_stretch: [0.015f32, 0.02f32],
+            bend: [4.2e-5f32, 3.1e-5f32, 2.9e-5f32],
+            bend_hardening: 6e-7f32,
+            crease_angle: 2.7f32,
+            crease_rate: 1.2f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0004f32,
+            friction: [0.8f32, 0.65f32],
+            body_friction: [0.36f32, 0.3f32],
+            drag: 1.1f32,
+            skin_drag: 0.05f32,
+            lift: 0.6f32,
+        },
+        "wool_suiting" => BaGarmentMaterial {
+            kg_m2: 0.25f32,
+            stretch: [4000.0f32, 2800.0f32],
+            shear: 38.0f32,
+            poisson: 0.1f32,
+            max_stretch: [0.035f32, 0.05f32],
+            bend: [1.4e-5f32, 9.5e-6f32, 9.5e-6f32],
+            bend_hardening: 1e-6f32,
+            crease_angle: 4.2f32,
+            crease_rate: 0.3f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0005f32,
+            friction: [0.85f32, 0.7f32],
+            body_friction: [0.45f32, 0.4f32],
+            drag: 1.1f32,
+            skin_drag: 0.07f32,
+            lift: 0.6f32,
+        },
+        "heavy_denim" => BaGarmentMaterial {
+            kg_m2: 0.475f32,
+            stretch: [9000.0f32, 6000.0f32],
+            shear: 190.0f32,
+            poisson: 0.1f32,
+            max_stretch: [0.015f32, 0.02f32],
+            bend: [1.5e-4f32, 7e-5f32, 8.2e-5f32],
+            bend_hardening: 4e-6f32,
+            crease_angle: 2.2f32,
+            crease_rate: 0.6f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.001f32,
+            friction: [0.75f32, 0.55f32],
+            body_friction: [0.4f32, 0.33f32],
+            drag: 1.1f32,
+            skin_drag: 0.05f32,
+            lift: 0.6f32,
+        },
+        "leather" => BaGarmentMaterial {
+            kg_m2: 0.75f32,
+            stretch: [9000.0f32, 8000.0f32],
+            shear: 3200.0f32,
+            poisson: 0.35f32,
+            max_stretch: [0.05f32, 0.06f32],
+            bend: [2.4e-4f32, 2.2e-4f32, 2.3e-4f32],
+            bend_hardening: 3e-6f32,
+            crease_angle: 3.5f32,
+            crease_rate: 0.4f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0011f32,
+            friction: [0.7f32, 0.6f32],
+            body_friction: [0.55f32, 0.48f32],
+            drag: 1.1f32,
+            skin_drag: 0.03f32,
+            lift: 0.6f32,
+        },
+        "satin" => BaGarmentMaterial {
+            kg_m2: 0.125f32,
+            stretch: [5000.0f32, 4200.0f32],
+            shear: 16.0f32,
+            poisson: 0.12f32,
+            max_stretch: [0.03f32, 0.03f32],
+            bend: [5.5e-6f32, 3.2e-6f32, 3.5e-6f32],
+            bend_hardening: 2e-7f32,
+            crease_angle: 3.0f32,
+            crease_rate: 0.45f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.00022f32,
+            friction: [0.3f32, 0.24f32],
+            body_friction: [0.24f32, 0.2f32],
+            drag: 1.1f32,
+            skin_drag: 0.04f32,
+            lift: 0.55f32,
+        },
+        "crepe" => BaGarmentMaterial {
+            kg_m2: 0.19f32,
+            stretch: [900.0f32, 650.0f32],
+            shear: 20.0f32,
+            poisson: 0.2f32,
+            max_stretch: [0.1f32, 0.14f32],
+            bend: [3.6e-6f32, 2.9e-6f32, 3.0e-6f32],
+            bend_hardening: 2e-7f32,
+            crease_angle: 3.4f32,
+            crease_rate: 0.5f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.00055f32,
+            friction: [0.6f32, 0.45f32],
+            body_friction: [0.36f32, 0.3f32],
+            drag: 1.1f32,
+            skin_drag: 0.06f32,
+            lift: 0.55f32,
+        },
+        "rib" => BaGarmentMaterial {
+            kg_m2: 0.21f32,
+            stretch: [300.0f32, 100.0f32],
+            shear: 20.0f32,
+            poisson: 0.3f32,
+            max_stretch: [0.25f32, 0.4f32],
+            bend: [4.5e-6f32, 2.8e-6f32, 3.0e-6f32],
+            bend_hardening: 6e-7f32,
+            crease_angle: 3.8f32,
+            crease_rate: 0.25f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.001f32,
+            friction: [0.8f32, 0.65f32],
+            body_friction: [0.45f32, 0.38f32],
+            drag: 1.15f32,
+            skin_drag: 0.08f32,
+            lift: 0.6f32,
+        },
+        "twill" => BaGarmentMaterial {
+            kg_m2: 0.26f32,
+            stretch: [1500.0f32, 1200.0f32],
+            shear: 28.0f32,
+            poisson: 0.12f32,
+            max_stretch: [0.03f32, 0.04f32],
+            bend: [2.0e-5f32, 1.6e-5f32, 1.7e-5f32],
+            bend_hardening: 1.2e-6f32,
+            crease_angle: 3.2f32,
+            crease_rate: 0.6f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.00065f32,
+            friction: [0.8f32, 0.65f32],
+            body_friction: [0.42f32, 0.35f32],
+            drag: 1.1f32,
+            skin_drag: 0.06f32,
+            lift: 0.6f32,
+        },
+        "gabardine" => BaGarmentMaterial {
+            kg_m2: 0.24f32,
+            stretch: [2600.0f32, 1800.0f32],
+            shear: 85.0f32,
+            poisson: 0.1f32,
+            max_stretch: [0.025f32, 0.035f32],
+            bend: [1.6e-5f32, 1.1e-5f32, 1.1e-5f32],
+            bend_hardening: 1e-6f32,
+            crease_angle: 3.0f32,
+            crease_rate: 0.5f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.00055f32,
+            friction: [0.7f32, 0.55f32],
+            body_friction: [0.4f32, 0.33f32],
+            drag: 1.1f32,
+            skin_drag: 0.05f32,
+            lift: 0.6f32,
+        },
+        "corduroy" => BaGarmentMaterial {
+            kg_m2: 0.3f32,
+            stretch: [2200.0f32, 1500.0f32],
+            shear: 55.0f32,
+            poisson: 0.1f32,
+            max_stretch: [0.025f32, 0.035f32],
+            bend: [3.0e-5f32, 1.2e-5f32, 1.6e-5f32],
+            bend_hardening: 2e-6f32,
+            crease_angle: 2.5f32,
+            crease_rate: 0.8f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0015f32,
+            friction: [0.85f32, 0.7f32],
+            body_friction: [0.45f32, 0.38f32],
+            drag: 1.15f32,
+            skin_drag: 0.07f32,
+            lift: 0.6f32,
+        },
+        "tweed" => BaGarmentMaterial {
+            kg_m2: 0.34f32,
+            stretch: [1800.0f32, 1500.0f32],
+            shear: 60.0f32,
+            poisson: 0.12f32,
+            max_stretch: [0.03f32, 0.04f32],
+            bend: [3.4e-5f32, 2.8e-5f32, 2.7e-5f32],
+            bend_hardening: 2.5e-6f32,
+            crease_angle: 3.6f32,
+            crease_rate: 0.4f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0012f32,
+            friction: [0.9f32, 0.75f32],
+            body_friction: [0.5f32, 0.42f32],
+            drag: 1.2f32,
+            skin_drag: 0.08f32,
+            lift: 0.6f32,
+        },
+        "flannel" => BaGarmentMaterial {
+            kg_m2: 0.28f32,
+            stretch: [1200.0f32, 900.0f32],
+            shear: 30.0f32,
+            poisson: 0.12f32,
+            max_stretch: [0.04f32, 0.05f32],
+            bend: [2.2e-5f32, 1.8e-5f32, 1.6e-5f32],
+            bend_hardening: 1.5e-6f32,
+            crease_angle: 3.5f32,
+            crease_rate: 0.25f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0014f32,
+            friction: [0.9f32, 0.75f32],
+            body_friction: [0.48f32, 0.4f32],
+            drag: 1.2f32,
+            skin_drag: 0.08f32,
+            lift: 0.6f32,
+        },
+        "canvas" => BaGarmentMaterial {
+            kg_m2: 0.46f32,
+            stretch: [6000.0f32, 4500.0f32],
+            shear: 130.0f32,
+            poisson: 0.12f32,
+            max_stretch: [0.015f32, 0.02f32],
+            bend: [1.3e-4f32, 9e-5f32, 9e-5f32],
+            bend_hardening: 3e-6f32,
+            crease_angle: 2.4f32,
+            crease_rate: 0.8f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0011f32,
+            friction: [0.85f32, 0.7f32],
+            body_friction: [0.45f32, 0.38f32],
+            drag: 1.15f32,
+            skin_drag: 0.05f32,
+            lift: 0.6f32,
+        },
+        "wool_coating" => BaGarmentMaterial {
+            kg_m2: 0.46f32,
+            stretch: [1300.0f32, 1000.0f32],
+            shear: 30.0f32,
+            poisson: 0.1f32,
+            max_stretch: [0.04f32, 0.05f32],
+            bend: [4.0e-5f32, 3.2e-5f32, 3.1e-5f32],
+            bend_hardening: 2e-6f32,
+            crease_angle: 4.0f32,
+            crease_rate: 0.2f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0018f32,
+            friction: [0.9f32, 0.75f32],
+            body_friction: [0.5f32, 0.42f32],
+            drag: 1.2f32,
+            skin_drag: 0.09f32,
+            lift: 0.6f32,
+        },
+        "knit" => BaGarmentMaterial {
+            kg_m2: 0.34f32,
+            stretch: [45.0f32, 28.0f32],
+            shear: 9.0f32,
+            poisson: 0.3f32,
+            max_stretch: [0.45f32, 0.6f32],
+            bend: [1.6e-5f32, 1.1e-5f32, 1.2e-5f32],
+            bend_hardening: 4e-6f32,
+            crease_angle: 4.2f32,
+            crease_rate: 0.15f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0028f32,
+            friction: [0.85f32, 0.7f32],
+            body_friction: [0.48f32, 0.4f32],
+            drag: 1.2f32,
+            skin_drag: 0.1f32,
+            lift: 0.6f32,
+        },
+        "lambswool" => BaGarmentMaterial {
+            kg_m2: 0.23f32,
+            stretch: [260.0f32, 200.0f32],
+            shear: 7.0f32,
+            poisson: 0.2f32,
+            max_stretch: [0.18f32, 0.25f32],
+            bend: [7.0e-6f32, 5.5e-6f32, 6.0e-6f32],
+            bend_hardening: 8e-7f32,
+            crease_angle: 3.8f32,
+            crease_rate: 0.15f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0035f32,
+            friction: [0.85f32, 0.7f32],
+            body_friction: [0.5f32, 0.42f32],
+            drag: 1.2f32,
+            skin_drag: 0.09f32,
+            lift: 0.6f32,
+        },
+        "velvet" => BaGarmentMaterial {
+            kg_m2: 0.28f32,
+            stretch: [500.0f32, 350.0f32],
+            shear: 12.0f32,
+            poisson: 0.2f32,
+            max_stretch: [0.06f32, 0.08f32],
+            bend: [7.0e-6f32, 5.0e-6f32, 5.2e-6f32],
+            bend_hardening: 4e-7f32,
+            crease_angle: 3.6f32,
+            crease_rate: 0.3f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0013f32,
+            friction: [0.65f32, 0.5f32],
+            body_friction: [0.4f32, 0.32f32],
+            drag: 1.15f32,
+            skin_drag: 0.07f32,
+            lift: 0.65f32,
+        },
+        "suede" => BaGarmentMaterial {
+            kg_m2: 0.55f32,
+            stretch: [1800.0f32, 1600.0f32],
+            shear: 120.0f32,
+            poisson: 0.3f32,
+            max_stretch: [0.05f32, 0.06f32],
+            bend: [9e-5f32, 8e-5f32, 8.2e-5f32],
+            bend_hardening: 2e-6f32,
+            crease_angle: 3.6f32,
+            crease_rate: 0.4f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0012f32,
+            friction: [0.8f32, 0.65f32],
+            body_friction: [0.55f32, 0.48f32],
+            drag: 1.15f32,
+            skin_drag: 0.05f32,
+            lift: 0.6f32,
+        },
+        "nylon" => BaGarmentMaterial {
+            kg_m2: 0.075f32,
+            stretch: [1600.0f32, 1500.0f32],
+            shear: 60.0f32,
+            poisson: 0.15f32,
+            max_stretch: [0.12f32, 0.12f32],
+            bend: [1e-5f32, 8e-6f32, 8.5e-6f32],
+            bend_hardening: 3e-6f32,
+            crease_angle: 3.2f32,
+            crease_rate: 0.7f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.00015f32,
+            friction: [0.3f32, 0.24f32],
+            body_friction: [0.24f32, 0.2f32],
+            drag: 0.9f32,
+            skin_drag: 0.03f32,
+            lift: 0.45f32,
+        },
+        "tulle" => BaGarmentMaterial {
+            kg_m2: 0.022f32,
+            stretch: [300.0f32, 250.0f32],
+            shear: 30.0f32,
+            poisson: 0.2f32,
+            max_stretch: [0.12f32, 0.15f32],
+            bend: [8e-6f32, 6.4e-6f32, 6.6e-6f32],
+            bend_hardening: 2e-7f32,
+            crease_angle: 4.5f32,
+            crease_rate: 0.25f32,
+            damping: [0.0f32, 0.0004f32],
+            thickness: 0.0002f32,
+            friction: [0.5f32, 0.38f32],
+            body_friction: [0.3f32, 0.24f32],
+            drag: 0.85f32,
+            skin_drag: 0.05f32,
+            lift: 0.45f32,
+        },
+        "washed_denim" => BaGarmentMaterial {
+            kg_m2: 0.4f32,
+            stretch: [2200.0f32, 1600.0f32],
+            shear: 45.0f32,
+            poisson: 0.12f32,
+            max_stretch: [0.02f32, 0.025f32],
+            bend: [2e-5f32, 1.5e-5f32, 1.6e-5f32],
+            bend_hardening: 1.5e-6f32,
+            crease_angle: 2.6f32,
+            crease_rate: 0.7f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.00095f32,
+            friction: [0.72f32, 0.55f32],
+            body_friction: [0.4f32, 0.33f32],
+            drag: 1.1f32,
+            skin_drag: 0.05f32,
+            lift: 0.6f32,
+        },
+        "raw_denim" => BaGarmentMaterial {
+            kg_m2: 0.45f32,
+            stretch: [3000.0f32, 2200.0f32],
+            shear: 70.0f32,
+            poisson: 0.12f32,
+            max_stretch: [0.015f32, 0.02f32],
+            bend: [3.4e-5f32, 2.4e-5f32, 2.6e-5f32],
+            bend_hardening: 3e-6f32,
+            crease_angle: 2.2f32,
+            crease_rate: 0.7f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0011f32,
+            friction: [0.8f32, 0.6f32],
+            body_friction: [0.42f32, 0.35f32],
+            drag: 1.15f32,
+            skin_drag: 0.05f32,
+            lift: 0.6f32,
+        },
+        "worn_denim" => BaGarmentMaterial {
+            kg_m2: 0.37f32,
+            stretch: [1800.0f32, 1300.0f32],
+            shear: 38.0f32,
+            poisson: 0.12f32,
+            max_stretch: [0.025f32, 0.03f32],
+            bend: [1.5e-5f32, 1.1e-5f32, 1.2e-5f32],
+            bend_hardening: 1e-6f32,
+            crease_angle: 2.8f32,
+            crease_rate: 0.7f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.00085f32,
+            friction: [0.68f32, 0.52f32],
+            body_friction: [0.38f32, 0.32f32],
+            drag: 1.1f32,
+            skin_drag: 0.05f32,
+            lift: 0.6f32,
+        },
+        "hide" => BaGarmentMaterial {
+            kg_m2: 0.65f32,
+            stretch: [2500.0f32, 2200.0f32],
+            shear: 160.0f32,
+            poisson: 0.32f32,
+            max_stretch: [0.05f32, 0.06f32],
+            bend: [1.6e-4f32, 1.4e-4f32, 1.45e-4f32],
+            bend_hardening: 3e-6f32,
+            crease_angle: 3.4f32,
+            crease_rate: 0.4f32,
+            damping: [0.0001f32, 0.0004f32],
+            thickness: 0.0012f32,
+            friction: [0.7f32, 0.6f32],
+            body_friction: [0.55f32, 0.48f32],
+            drag: 1.1f32,
+            skin_drag: 0.03f32,
+            lift: 0.6f32,
+        },
+        _ => fail err_invalid("unknown fabric '$name', use one of silk_charmeuse, chiffon, cotton_poplin, knit_jersey, heavy_fleece, linen, wool_suiting, heavy_denim, leather, satin, crepe, rib, twill, gabardine, corduroy, tweed, flannel, canvas, wool_coating, knit, lambswool, velvet, suede, nylon, tulle, washed_denim, raw_denim, worn_denim, hide, silk, poplin, jersey, fleece, wool, suiting, coating, denim"),
+    }
+}
+
+priv fn garment_cloth_soft_call_material(name_addr: u64, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let name = read_text(name_addr)?
+    check_ptr(out, 4u64)?
+    let m = garment_cloth_soft_material_named(name)?
+    write_BaGarmentMaterial(out, m)?
+}
+
+pub fn impl_ba_garment_material(name: u64, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    garment_cloth_soft_call_material(name, out)?
+}
+
+priv fn garment_cloth_soft_validate_material(name: str, m: BaGarmentMaterial) fails { FfiError } {
+    let positive = [m.kg_m2, m.stretch[0u64], m.stretch[1u64], m.shear, m.thickness]
+    for v in positive {
+        if !(std.f32.is_finite(v) && v > 0.0f32) {
+            fail err_invalid("fabric '$name' has an invalid value")
+        }
+    }
+    let nonneg = [
+        m.bend[0u64], m.bend[1u64], m.bend[2u64],
+        m.damping[0u64], m.damping[1u64],
+        m.max_stretch[0u64], m.max_stretch[1u64],
+        m.friction[0u64], m.friction[1u64],
+        m.body_friction[0u64], m.body_friction[1u64],
+        m.bend_hardening, m.crease_rate, m.drag, m.skin_drag, m.lift,
+    ]
+    for v in nonneg {
+        if !(std.f32.is_finite(v) && v >= 0.0f32) {
+            fail err_invalid("fabric '$name' has an invalid value")
+        }
+    }
+    if !(m.crease_angle >= 0.0f32) {
+        fail err_invalid("fabric '$name' has an invalid value")
+    }
+    if !(m.poisson >= 0.0f32 && m.poisson < 0.5f32) {
+        fail err_invalid("fabric '$name' has an invalid value")
+    }
+    if m.bend[2u64] < 0.2499f32 * (m.bend[0u64] + m.bend[1u64]) {
+        fail err_invalid("fabric '$name' bends more easily along the bias than its threads allow")
+    }
+}
+
+// ---- Shared numeric and fold helpers ----
+
+priv fn garment_cloth_soft_smootherstep(t_in: f32) -> f32 {
+    let t = std.f32.clamp(t_in, 0.0f32, 1.0f32)
+    t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+priv fn garment_cloth_soft_fold_angle(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> f32 {
+    let e = b.sub(a)
+    let l = e.cross(c.sub(a))
+    let r = d.sub(a).cross(e)
+    let en = e.normalize_or(Vec3.zero())
+    std.f32.atan2(en.dot(l.cross(r)), l.dot(r))
+}
+
+priv fn garment_cloth_soft_vertex_normals(positions: Vec<[f32; 3]>, tris: Vec<[u32; 3]>) -> Vec<Vec3> {
+    let n = positions.len()
+    let normals = Vec.filled<Vec3>(n, Vec3.zero())
+    for t in 0u64..tris.len() {
+        let tri = tris[t]
+        let ia = tri[0u64].to_u64()
+        let ib = tri[1u64].to_u64()
+        let ic = tri[2u64].to_u64()
+        let pa = Vec3.from_arr(positions[ia])
+        let pb = Vec3.from_arr(positions[ib])
+        let pc = Vec3.from_arr(positions[ic])
+        let nn = pb.sub(pa).cross(pc.sub(pa))
+        let va = normals[ia]
+        let vb = normals[ib]
+        let vc = normals[ic]
+        normals[ia] = va.add(nn)
+        normals[ib] = vb.add(nn)
+        normals[ic] = vc.add(nn)
+    }
+    for i in 0u64..n {
+        let v = normals[i]
+        let len = v.length()
+        if len > 1e-12f32 {
+            normals[i] = v.scale(1.0f32 / len)
+        } else {
+            normals[i] = Vec3.unit_z()
+        }
+    }
+    normals
+}
+
+priv fn garment_cloth_soft_bend_folds(
+    rest: Vec<[f32; 3]>,
+    posed: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    hinges: Vec<BaClothBendHinge>,
+) -> (Vec<[f32; 3]>, Vec<f32>) fails { FfiError } {
+    let n = posed.len()
+    let out_pos = posed.clone()
+    let out_slack = Vec.filled<f32>(n, 0.0f32)
+    if hinges.is_empty() {
+        return (out_pos, out_slack)
+    }
+    let posed_normals = garment_cloth_soft_vertex_normals(posed, tris)
+    let rest_normals = garment_cloth_soft_vertex_normals(rest, tris)
+    let normals = Vec.with_capacity<Vec3>(n)
+    for i in 0u64..n {
+        let p = posed_normals[i]
+        let r = rest_normals[i]
+        if p.len_sq() < 0.25f32 {
+            normals.push(r)
+        } else if p.dot(r) < 0.0f32 {
+            normals.push(p.neg())
+        } else {
+            normals.push(p)
+        }
+    }
+    for h in 0u64..hinges.len() {
+        let hinge = hinges[h]
+        let axis_v = Vec3.from_arr(hinge.axis)
+        let limb_v = Vec3.from_arr(hinge.limb_dir)
+        let axis = axis_v.normalize_or(Vec3.unit_z())
+        let limb = limb_v.normalize_or(Vec3.unit_z())
+        let bend = std.f32.max(hinge.bend_rad, 0.0f32)
+        let t = std.f32.clamp((bend - 0.105f32) / 0.5f32, 0.0f32, 1.0f32)
+        let gate = garment_cloth_soft_smootherstep(t)
+        if gate <= 0.0f32 { continue }
+        let sharp = std.f32.clamp(hinge.sharpness, 0.25f32, 8.0f32)
+        let sat = bend / (bend + 0.25f32)
+        let amp = std.f32.abs(hinge.amplitude)
+        let amp_gate = amp / (amp + 0.01f32)
+        let origin = Vec3.from_arr(hinge.origin)
+        for i in 0u64..n {
+            let p = Vec3.from_arr(posed[i])
+            let d = p.sub(origin)
+            let along = d.dot(limb)
+            let u = std.f32.abs(along) / hinge.span
+            if u >= 1.0f32 { continue }
+            let along_axis = d.dot(axis)
+            if std.f32.abs(along_axis) >= 2.0f32 * hinge.radius { continue }
+            let perp_limb = d.sub(limb.scale(along))
+            let r_limb = perp_limb.length() / hinge.radius
+            let radial = 1.0f32 - garment_cloth_soft_smootherstep((r_limb - 0.8f32) / 1.2f32)
+            if radial <= 0.0f32 { continue }
+            let env = garment_cloth_soft_smootherstep(std.f32.clamp(1.0f32 - u, 0.0f32, 1.0f32))
+            if env <= 0.0f32 { continue }
+            let wave = if hinge.frequency > 0.0f32 {
+                0.5f32 - 0.5f32 * std.f32.cos(std.f32.TAU * hinge.frequency * along)
+            } else {
+                1.0f32
+            }
+            let shaped = std.f32.pow(wave, std.f32.max(sharp, 1.0f32))
+            let slack = std.f32.clamp(0.72f32 * gate * sat * radial * env * amp_gate * (0.4f32 + 0.6f32 * shaped), 0.0f32, 1.0f32)
+            if slack > out_slack[i] {
+                out_slack[i] = slack
+            }
+            let disp = hinge.amplitude * gate * sat * radial * env * shaped
+            let nrm = normals[i]
+            let cur = Vec3.from_arr(out_pos[i])
+            let next = cur.add(nrm.scale(disp))
+            out_pos[i] = next.to_arr()
+        }
+    }
+    for i in 0u64..n {
+        let p = out_pos[i]
+        if !(std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])) {
+            fail err_invalid("bend folds produced a non-finite position")
+        }
+        if !std.f32.is_finite(out_slack[i]) {
+            fail err_invalid("bend folds produced a non-finite slack")
+        }
+    }
+    (out_pos, out_slack)
+}
+
+priv fn garment_cloth_soft_vertex_fold_delta(
+    rest: Vec<[f32; 3]>,
+    posed: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+) -> Vec<f32> {
+    let n = posed.len()
+    let up: u32 = 0xFFFFFFFFu32
+    let edges = Map.new<u64, [u32; 2]>()
+    let keys = Vec.new<u64>()
+    for t in 0u64..tris.len() {
+        let tri = tris[t]
+        for k in 0u64..3u64 {
+            let x = tri[k]
+            let y = tri[(k + 1u64) % 3u64]
+            let z = tri[(k + 2u64) % 3u64]
+            let lo = if x < y { x } else { y }
+            let hi = if x < y { y } else { x }
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            if edges.get_cloned(key) is .Some(slot) {
+                if slot[1u64] == up && slot[0u64] != z {
+                    edges.insert(key, [slot[0u64], z])
+                }
+            } else {
+                edges.insert(key, [z, up])
+                keys.push(key)
+            }
+        }
+    }
+    let out = Vec.filled<f32>(n, 0.0f32)
+    for ki in 0u64..keys.len() {
+        let key = keys[ki]
+        let val = match edges.get_cloned(key) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let c = val[0u64]
+        let d = val[1u64]
+        if d == up { continue }
+        let a = (key >> 32u64).to_u32()
+        let b = (key & 0xFFFFFFFFu64).to_u32()
+        let ra = garment_cloth_soft_fold_angle(
+            Vec3.from_arr(rest[a.to_u64()]),
+            Vec3.from_arr(rest[b.to_u64()]),
+            Vec3.from_arr(rest[c.to_u64()]),
+            Vec3.from_arr(rest[d.to_u64()]),
+        )
+        let pa = garment_cloth_soft_fold_angle(
+            Vec3.from_arr(posed[a.to_u64()]),
+            Vec3.from_arr(posed[b.to_u64()]),
+            Vec3.from_arr(posed[c.to_u64()]),
+            Vec3.from_arr(posed[d.to_u64()]),
+        )
+        let delta = std.f32.abs(pa - ra)
+        if !std.f32.is_finite(delta) { continue }
+        for v in [a, b, c, d] {
+            let vi = v.to_u64()
+            if delta > out[vi] { out[vi] = delta }
+        }
+    }
+    out
+}
+
+// ---- Point and face readers shared by raw cloth entry points ----
+
+priv fn garment_cloth_soft_read_points(addr: u64, count: u64, what: str) -> Vec<[f32; 3]> needs { std.Unsafe } fails { FfiError } {
+    if count == 0u64 {
+        fail err_invalid("$what count must be positive")
+    }
+    let len = garment_cloth_soft_checked_mul(count, 3u64, "$what count overflow")?
+    check_slice(addr, len, 4u64, 4u64)?
+    let raw = read_f32_slice(addr, len)?
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        let base = i * 3u64
+        let p: [f32; 3] = [raw[base], raw[base + 1u64], raw[base + 2u64]]
+        if !(std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])) {
+            fail err_invalid("$what has a non-finite value")
+        }
+        out.push(p)
+    }
+    out
+}
+
+priv fn garment_cloth_soft_read_faces(addr: u64, count: u64, vert_count: u64, what: str) -> Vec<[u32; 3]> needs { std.Unsafe } fails { FfiError } {
+    if count == 0u64 {
+        fail err_invalid("$what count must be positive")
+    }
+    let len = garment_cloth_soft_checked_mul(count, 3u64, "$what count overflow")?
+    check_slice(addr, len, 4u64, 4u64)?
+    let raw = read_u32_slice(addr, len)?
+    let out = Vec.with_capacity<[u32; 3]>(count)
+    for i in 0u64..count {
+        let base = i * 3u64
+        let f: [u32; 3] = [raw[base], raw[base + 1u64], raw[base + 2u64]]
+        if f[0u64].to_u64() >= vert_count || f[1u64].to_u64() >= vert_count || f[2u64].to_u64() >= vert_count {
+            fail err_invalid("$what has an out-of-range index")
+        }
+        out.push(f)
+    }
+    out
+}
+
+priv fn garment_cloth_soft_checked_mul(a: u64, b: u64, msg: str) -> u64 fails { FfiError } {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { fail err_invalid(msg) }
+    a * b
+}
+
+priv fn garment_cloth_soft_flatten_points(pts: Vec<[f32; 3]>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(pts.len() * 3u64)
+    for i in 0u64..pts.len() {
+        let p = pts[i]
+        out.push(p[0u64])
+        out.push(p[1u64])
+        out.push(p[2u64])
+    }
+    out
+}
+
+priv fn garment_cloth_soft_cloth_settle_inner(input: u64, out_positions: u64, out_folds: u64) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    check_ptr(input, 8u64)?
+    let size = raw_read_u32(input)
+    if size != 0u32 && size.to_u64() != 168u64 {
+        fail err_invalid("BaClothRawInput struct_size mismatch")
+    }
+    let c = read_BaClothRawInput(input)?
+    let allowed_flags = BA_CLOTH_RAW_SELF_COLLIDE | BA_CLOTH_RAW_FLAT_BEND
+    if (c.flags & (0xFFFFFFFFu32 ^ allowed_flags)) != 0u32 {
+        fail err_invalid("unknown cloth raw flags")
+    }
+    if c.vert_count == 0u64 || c.tri_count == 0u64 {
+        fail err_invalid("cloth needs vertices and triangles")
+    }
+    let scalars = [
+        c.stiffness, c.bend_stiffness, c.damping,
+        c.gravity[0u64], c.gravity[1u64], c.gravity[2u64],
+        c.thickness, c.friction, c.mass, c.settle_tol, c.dt,
+    ]
+    for v in scalars {
+        if !std.f32.is_finite(v) {
+            fail err_invalid("cloth raw input has a non-finite scalar")
+        }
+    }
+    if c.dt <= 0.0f32 || c.settle_tol < 0.0f32 || c.damping < 0.0f32 {
+        fail err_invalid("cloth raw dt and tolerances are invalid")
+    }
+    if c.settle_steps == 0u32 {
+        fail err_invalid("cloth raw settle_steps must be positive")
+    }
+    let rest = garment_cloth_soft_read_points(c.rest_positions, c.vert_count, "rest positions")?
+    let initial = if c.initial_positions == 0u64 {
+        rest.clone()
+    } else {
+        garment_cloth_soft_read_points(c.initial_positions, c.vert_count, "initial positions")?
+    }
+    let all_tris = garment_cloth_soft_read_faces(c.tris, c.tri_count, c.vert_count, "cloth triangles")?
+    if c.pins != 0u64 {
+        check_slice(c.pins, c.vert_count, 4u64, 4u64)?
+        for i in 0u64..c.vert_count {
+            let p = raw_read_f32(c.pins + i * 4u64)
+            if !(std.f32.is_finite(p) && p >= 0.0f32 && p <= 1.0f32) {
+                fail err_invalid("cloth pins must be finite and in 0..1")
+            }
+        }
+    }
+    let targets = if c.target_positions == 0u64 {
+        initial.clone()
+    } else {
+        garment_cloth_soft_read_points(c.target_positions, c.vert_count, "target positions")?
+    }
+    let layer_ids_present = c.layer_ids != 0u64
+    if layer_ids_present {
+        check_slice(c.layer_ids, c.tri_count, 4u64, 4u64)?
+    }
+    let kept_tris = Vec.with_capacity<[u32; 3]>(all_tris.len())
+    for t in 0u64..all_tris.len() {
+        let tri = all_tris[t]
+        let a = tri[0u64]
+        let b = tri[1u64]
+        let cc = tri[2u64]
+        if a == b || b == cc || a == cc { continue }
+        let pa = rest[a.to_u64()]
+        let pb = rest[b.to_u64()]
+        let pc = rest[cc.to_u64()]
+        let ab = [pb[0u64] - pa[0u64], pb[1u64] - pa[1u64], pb[2u64] - pa[2u64]]
+        let ac = [pc[0u64] - pa[0u64], pc[1u64] - pa[1u64], pc[2u64] - pa[2u64]]
+        let cross = [
+            ab[1u64] * ac[2u64] - ab[2u64] * ac[1u64],
+            ab[2u64] * ac[0u64] - ab[0u64] * ac[2u64],
+            ab[0u64] * ac[1u64] - ab[1u64] * ac[0u64],
+        ]
+        let area2 = cross[0u64] * cross[0u64] + cross[1u64] * cross[1u64] + cross[2u64] * cross[2u64]
+        let bc = [pc[0u64] - pb[0u64], pc[1u64] - pb[1u64], pc[2u64] - pb[2u64]]
+        let l_ab = ab[0u64] * ab[0u64] + ab[1u64] * ab[1u64] + ab[2u64] * ab[2u64]
+        let l_ac = ac[0u64] * ac[0u64] + ac[1u64] * ac[1u64] + ac[2u64] * ac[2u64]
+        let l_bc = bc[0u64] * bc[0u64] + bc[1u64] * bc[1u64] + bc[2u64] * bc[2u64]
+        let longest2 = std.f32.max(l_ab, std.f32.max(l_ac, l_bc))
+        if !std.f32.is_finite(area2) || area2 <= 1e-24f32 * longest2 * longest2 {
+            continue
+        }
+        kept_tris.push(tri)
+    }
+    if kept_tris.is_empty() {
+        fail err_invalid("cloth has no non-degenerate triangles")
+    }
+    let mat_name: str = if c.material_name == 0u64 {
+        "raw"
+    } else {
+        let .Ok(nm) = (try read_cstr(c.material_name)) else {
+            fail err_invalid("invalid material_name")
+        }
+        if nm.is_empty() { "raw" } else { nm }
+    }
+    let mat = if c.material_name == 0u64 {
+        garment_cloth_soft_material_named("cotton_poplin")?
+    } else {
+        let .Ok(nm0) = (try read_cstr(c.material_name)) else {
+            fail err_invalid("invalid material_name")
+        }
+        if nm0.is_empty() {
+            garment_cloth_soft_material_named("cotton_poplin")?
+        } else {
+            garment_cloth_soft_material_named(nm0)?
+        }
+    }
+    if c.mass > 0.0f32 { mat.kg_m2 = c.mass }
+    if c.thickness > 0.0f32 { mat.thickness = c.thickness }
+    if c.friction > 0.0f32 {
+        let f = c.friction
+        mat.friction = [f, f * 0.85f32]
+        mat.body_friction = [f * 0.8f32, f * 0.7f32]
+    }
+    if c.stiffness > 0.0f32 {
+        let s = c.stiffness
+        let ratio = if mat.stretch[0u64] > 0.0f32 {
+            std.f32.clamp(mat.shear / mat.stretch[0u64], 0.005f32, 0.5f32)
+        } else {
+            0.03f32
+        }
+        mat.stretch = [s, s * 0.85f32]
+        mat.shear = std.f32.max(s * ratio, 1e-6f32)
+    }
+    if c.bend_stiffness > 0.0f32 {
+        let b = c.bend_stiffness
+        mat.bend = [b, b * 0.85f32, b * 0.62f32]
+    }
+    garment_cloth_soft_validate_material(mat_name, mat)?
+    if c.collider_vert_count == 0u64 && c.collider_tri_count == 0u64 {
+        // No body in this cloth solve.
+    } else if c.collider_vert_count > 0u64 && c.collider_tri_count > 0u64 {
+        let _ = garment_cloth_soft_read_points(c.collider_verts, c.collider_vert_count, "collider vertices")?
+        let _ = garment_cloth_soft_read_faces(c.collider_tris, c.collider_tri_count, c.collider_vert_count, "collider triangles")?
+    } else {
+        fail err_invalid("collider vertices and triangles must both be present")
+    }
+    // Validate the output pointers before dispatching the solver.
+    let dst_len = garment_cloth_soft_checked_mul(c.vert_count, 3u64, "out_positions size overflow")?
+    check_slice(out_positions, dst_len, 4u64, 4u64)?
+    if out_folds != 0u64 {
+        check_slice(out_folds, c.vert_count, 4u64, 4u64)?
+    }
+    let points_flat = SimBackend.solve_cloth_raw(c, c.flags)?
+    if points_flat.len() != dst_len {
+        fail err_engine("cloth solver returned an invalid result")
+    }
+    for i in 0u64..points_flat.len() {
+        if !std.f32.is_finite(points_flat[i]) {
+            fail err_engine("cloth solver returned an invalid result")
+        }
+    }
+    write_f32_slice(out_positions, points_flat.view_of())?
+    if out_folds != 0u64 {
+        let posed = Vec.with_capacity<[f32; 3]>(c.vert_count)
+        for i in 0u64..c.vert_count {
+            let base = i * 3u64
+            posed.push([points_flat[base], points_flat[base + 1u64], points_flat[base + 2u64]])
+        }
+        let folds = garment_cloth_soft_vertex_fold_delta(rest, posed, kept_tris)
+        write_f32_slice(out_folds, folds.view_of())?
+    }
+    let _ = targets
+    let _ = initial
+    let _ = layer_ids_present
+}
+
+pub fn impl_ba_cloth_settle_raw(input: u64, out_positions: u64, out_folds: u64) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    garment_cloth_soft_cloth_settle_inner(input, out_positions, out_folds)?
+}
+
+priv fn garment_cloth_soft_validate_hinges(raw: Vec<BaClothBendHinge>) fails { FfiError } {
+    for i in 0u64..raw.len() {
+        let h = raw[i]
+        let all = [
+            h.origin[0u64], h.origin[1u64], h.origin[2u64],
+            h.axis[0u64], h.axis[1u64], h.axis[2u64],
+            h.limb_dir[0u64], h.limb_dir[1u64], h.limb_dir[2u64],
+            h.bend_rad, h.radius, h.span, h.amplitude, h.frequency, h.sharpness,
+        ]
+        for v in all {
+            if !std.f32.is_finite(v) {
+                fail err_invalid("hinge $i: bend hinge has a non-finite value")
+            }
+        }
+        let ax = Vec3.from_arr(h.axis)
+        let ld = Vec3.from_arr(h.limb_dir)
+        if ax.length() <= 1e-8f32 || ld.length() <= 1e-8f32 {
+            fail err_invalid("hinge $i: bend hinge axis and limb_dir must be non-zero")
+        }
+        if !(h.radius > 0.0f32 && h.span > 0.0f32) {
+            fail err_invalid("hinge $i: bend hinge radius and span must be positive")
+        }
+        if h.frequency < 0.0f32 {
+            fail err_invalid("hinge $i: bend hinge frequency must be non-negative")
+        }
+        if !(h.sharpness > 0.0f32) {
+            fail err_invalid("hinge $i: bend hinge sharpness must be positive")
+        }
+    }
+}
+
+priv fn garment_cloth_soft_cloth_folds_inner(
+    rest_pos: u64,
+    posed_pos: u64,
+    vert_count: u64,
+    tris: u64,
+    tri_count: u64,
+    hinges: u64,
+    hinge_count: u64,
+    out_pos: u64,
+    out_slack: u64,
+) needs { std.Unsafe } fails { FfiError } {
+    if vert_count == 0u64 || tri_count == 0u64 {
+        fail err_invalid("fold mesh needs vertices and triangles")
+    }
+    let rest = garment_cloth_soft_read_points(rest_pos, vert_count, "rest positions")?
+    let posed = garment_cloth_soft_read_points(posed_pos, vert_count, "posed positions")?
+    let faces = garment_cloth_soft_read_faces(tris, tri_count, vert_count, "fold triangles")?
+    check_slice(hinges, hinge_count, 60u64, 4u64)?
+    let raw_hinges = read_BaClothBendHinge_slice(hinges, hinge_count)?
+    garment_cloth_soft_validate_hinges(raw_hinges)?
+    if out_pos != 0u64 {
+        let dst_len = garment_cloth_soft_checked_mul(vert_count, 3u64, "out_pos size overflow")?
+        check_slice(out_pos, dst_len, 4u64, 4u64)?
+    }
+    if out_slack != 0u64 {
+        check_slice(out_slack, vert_count, 4u64, 4u64)?
+    }
+    let (positions, slack) = garment_cloth_soft_bend_folds(rest, posed, faces, raw_hinges)?
+    if out_pos != 0u64 {
+        let flat = garment_cloth_soft_flatten_points(positions)
+        write_f32_slice(out_pos, flat.view_of())?
+    }
+    if out_slack != 0u64 {
+        write_f32_slice(out_slack, slack.view_of())?
+    }
+}
+
+pub fn impl_ba_cloth_folds_raw(
+    rest_pos: u64,
+    posed_pos: u64,
+    vert_count: u64,
+    tris: u64,
+    tri_count: u64,
+    hinges: u64,
+    hinge_count: u64,
+    out_pos: u64,
+    out_slack: u64,
+) needs { std.Unsafe } fails { FfiError } {
+    garment_cloth_soft_cloth_folds_inner(rest_pos, posed_pos, vert_count, tris, tri_count, hinges, hinge_count, out_pos, out_slack)?
+}
+
+// ---- Reduced soft layer (CPU path plus GPU backend delegation) ----
+
+priv fn garment_cloth_soft_layer_root_done(x: f32, normal: bool) -> f32 {
+    let min_strain = -1.0f32 + std.f32.EPSILON * 0.5f32
+    if normal && x <= -1.0f32 { min_strain } else { x }
+}
+
+priv fn garment_cloth_soft_layer_root(rhs: f32, linear: f32, shear: f32, cubic: f32, normal: bool) -> f32 {
+    if rhs == 0.0f32 { return 0.0f32 }
+    let bound = rhs / linear
+    if !std.f32.is_finite(bound) {
+        if normal && bound == std.f32.NEG_INFINITY {
+            return -1.0f32 + std.f32.EPSILON * 0.5f32
+        }
+        return bound
+    }
+    if !normal && cubic == 0.0f32 { return bound }
+    let lo = std.f32.min(bound, 0.0f32)
+    if normal { lo = std.f32.max(lo, -1.0f32) }
+    let hi = std.f32.max(bound, 0.0f32)
+    let x = rhs / (linear + if normal { 2.0f32 * shear } else { 0.0f32 })
+    if !(x > lo && x < hi) {
+        x = lo + (hi - lo) * 0.5f32
+        if !(x > lo && x < hi) { return garment_cloth_soft_layer_root_done(x, normal) }
+    }
+    for _ in 0u64..64u64 {
+        let l = 1.0f32 + x
+        let n = if normal { shear / (l * l) } else { 0.0f32 }
+        let k = cubic * x * x
+        let error = (linear + k + if normal { n * (l + 1.0f32) } else { 0.0f32 }) * x - rhs
+        if !std.f32.is_finite(error) {
+            let mid = lo + (hi - lo) * 0.5f32
+            if !(mid > lo && mid < hi) { return garment_cloth_soft_layer_root_done(x, normal) }
+            x = mid
+            continue
+        }
+        if std.f32.abs(error) <= 2.0f32 * std.f32.EPSILON * std.f32.abs(rhs) {
+            return garment_cloth_soft_layer_root_done(x, normal)
+        }
+        if error < 0.0f32 { lo = x } else { hi = x }
+        let derivative = linear + 3.0f32 * k + if normal { 2.0f32 * n / l } else { 0.0f32 }
+        let next = x - error / derivative
+        if next > lo && next < hi { x = next } else { x = lo + (hi - lo) * 0.5f32 }
+        if !(x > lo && x < hi) { return garment_cloth_soft_layer_root_done(x, normal) }
+    }
+    let mid = lo + (hi - lo) * 0.5f32
+    let fallback = if mid > lo && mid < hi && std.f32.is_finite(mid) {
+        mid
+    } else if std.f32.is_finite(x) {
+        x
+    } else {
+        lo
+    }
+    garment_cloth_soft_layer_root_done(fallback, normal)
+}
+
+priv fn garment_cloth_soft_layer_cubic(p: BaSoftLayer, g: f32, axis: u64, rhs: f32) -> f32 {
+    let sym = g * p.envelope[2u64]
+    let neg = g * (p.envelope[2u64] + p.envelope[3u64])
+    if axis == 1u64 && rhs < 0.0f32 { neg } else { sym }
+}
+
+priv fn garment_cloth_soft_layer_stiffness(x: f32, normal: bool, g: f32, eff: f32, p: BaSoftLayer, axis: u64) -> f32 {
+    if !std.f32.is_finite(x) || std.f32.abs(x) > 8.0f32 || (normal && 1.0f32 + x <= 0.05f32) {
+        return std.f32.INFINITY
+    }
+    let l = 1.0f32 + x
+    let cub = garment_cloth_soft_layer_cubic(p, g, axis, x)
+    let k = 3.0f32 * cub * x * x
+    let n = if normal { 2.0f32 * g / (l * l * l) } else { 0.0f32 }
+    let small = eff + if normal { 2.0f32 * g } else { 0.0f32 }
+    (eff + k + n) / small
+}
+
+priv fn garment_cloth_soft_layer_solve_axis(
+    mut out: BaSoftResponse,
+    p: BaSoftLayer,
+    h: f32,
+    g: f32,
+    zeta: f32,
+    loads: [f32],
+    base: u64,
+    samples: u64,
+    axis: u64,
+    normal: bool,
+) -> BaSoftResponse {
+    let linear = if normal { g } else { g * (1.0f32 + p.envelope[axis]) }
+    let tangent = if normal { 3.0f32 * g } else { linear }
+    let ref_load = p.reference[axis] / h
+    let measured = garment_cloth_soft_layer_root(ref_load, linear, g, garment_cloth_soft_layer_cubic(p, g, axis, ref_load), normal)
+    let support = tangent * p.reference[3u64]
+    let bias = support * (measured + p.support[axis] / h)
+    let damping = 2.0f32 * zeta * std.f32.sqrt(tangent + support)
+    let eff = linear + support
+    let limit = if normal {
+        let m = -1.0f32 + std.f32.EPSILON * 0.5f32
+        std.f32.max(measured + p.support[3u64] / h, m)
+    } else {
+        std.f32.INFINITY
+    }
+    let first = loads[base + axis]
+    let strain = 0.0f32
+    let speed = 0.0f32
+    let acceleration = 0.0f32
+    let settled = true
+    for row in 0u64..samples {
+        let li = base + row * 4u64
+        let load_axis = loads[li + axis]
+        let dt = loads[li + 3u64]
+        settled = settled && load_axis == first
+        if settled && dt > 0.0f32 { continue }
+        let predicted_normal = strain + dt * (speed + 0.25f32 * dt * acceleration)
+        let v_normal = speed + 0.5f32 * dt * acceleration
+        let stiff_strain = garment_cloth_soft_layer_stiffness(strain, normal, g, eff, p, axis)
+        let stiff_pred = garment_cloth_soft_layer_stiffness(predicted_normal, normal, g, eff, p, axis)
+        let use_be = dt > 0.0f32
+            && (stiff_strain > 4096.0f32
+                || stiff_pred > 4096.0f32
+                || (std.f32.abs(predicted_normal - strain) > 1.0f32
+                    && (stiff_strain > 16.0f32 || stiff_pred > 16.0f32)))
+        let rate = if dt > 0.0f32 {
+            if use_be { 1.0f32 / dt } else { 2.0f32 / dt }
+        } else {
+            0.0f32
+        }
+        let predicted = if use_be { strain + dt * speed } else { predicted_normal }
+        let v = if use_be { speed } else { v_normal }
+        let k = rate * (rate + damping)
+        let rhs = load_axis / h + bias + k * predicted - damping * v
+        let next = garment_cloth_soft_layer_root(rhs, eff + k, g, garment_cloth_soft_layer_cubic(p, g, axis, rhs), normal)
+        if normal { next = std.f32.min(next, limit) }
+        acceleration = rate * rate * (next - predicted)
+        speed = v + rate * (next - predicted)
+        if normal && next >= limit && speed > 0.0f32 {
+            speed = 0.0f32
+            acceleration = 0.0f32
+        }
+        strain = next
+    }
+    out.motion[axis] = h * (strain - measured)
+    out.unload[axis] = -h * measured
+    out.velocity[axis] = h * speed
+    if normal {
+        out.motion[3u64] = std.f32.sqrt((1.0f32 + measured) / (1.0f32 + strain))
+        out.unload[3u64] = std.f32.sqrt(1.0f32 + measured)
+        out.velocity[3u64] = 1.0f32 + strain
+    }
+    out
+}
+
+priv fn garment_cloth_soft_layer_cpu_cell(p: BaSoftLayer, loads: [f32], base: u64, samples: u64) -> BaSoftResponse {
+    let h = p.material[0u64]
+    let mu = p.material[1u64]
+    let rho = p.material[2u64]
+    let zeta = p.material[3u64]
+    let g = mu / (rho * h * h)
+    let out = BaSoftResponse {
+        motion: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        unload: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        velocity: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+    out = garment_cloth_soft_layer_solve_axis(mut out, p, h, g, zeta, loads, base, samples, 0u64, false)
+    out = garment_cloth_soft_layer_solve_axis(mut out, p, h, g, zeta, loads, base, samples, 1u64, false)
+    out = garment_cloth_soft_layer_solve_axis(mut out, p, h, g, zeta, loads, base, samples, 2u64, true)
+    out
+}
+
+priv fn garment_cloth_soft_layer_cell_valid(c: BaSoftLayer, loads: [f32], base: u64, samples: u64) -> bool {
+    let h = c.material[0u64]
+    let mu = c.material[1u64]
+    let rho = c.material[2u64]
+    let zeta = c.material[3u64]
+    if !(std.f32.is_finite(h) && std.f32.is_finite(mu) && std.f32.is_finite(rho) && std.f32.is_finite(zeta)
+        && h > 0.0f32 && mu > 0.0f32 && rho > 0.0f32 && zeta >= 0.0f32) {
+        return false
+    }
+    let g = mu / (rho * h * h)
+    if !(std.f32.is_finite(g) && g > 0.0f32) { return false }
+    for i in 0u64..4u64 {
+        if !(std.f32.is_finite(c.envelope[i]) && c.envelope[i] >= 0.0f32) { return false }
+    }
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(c.reference[i]) { return false }
+    }
+    if !(c.reference[3u64] >= 0.0f32) { return false }
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(c.support[i]) { return false }
+    }
+    if samples == 0u64 { return false }
+    let f0 = loads[base]
+    let f1 = loads[base + 1u64]
+    let f2 = loads[base + 2u64]
+    let f3 = loads[base + 3u64]
+    if !(std.f32.is_finite(f0) && std.f32.is_finite(f1) && std.f32.is_finite(f2) && f3 == 0.0f32) {
+        return false
+    }
+    for row in 1u64..samples {
+        let li = base + row * 4u64
+        let v0 = loads[li]
+        let v1 = loads[li + 1u64]
+        let v2 = loads[li + 2u64]
+        let dt = loads[li + 3u64]
+        if !(std.f32.is_finite(v0) && std.f32.is_finite(v1) && std.f32.is_finite(v2)
+            && std.f32.is_finite(dt) && dt > 0.0f32) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn garment_cloth_soft_layer_response_valid(r: BaSoftResponse) -> bool {
+    if !(r.velocity[3u64] > 0.0f32 && r.unload[3u64] > 0.0f32) { return false }
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(r.motion[i]) { return false }
+        if !std.f32.is_finite(r.unload[i]) { return false }
+        if !std.f32.is_finite(r.velocity[i]) { return false }
+    }
+    true
+}
+
+priv fn garment_cloth_soft_layer_payload(cells: Vec<BaSoftLayer>, loads: [f32], count: u64, samples: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(count)
+    b.push_u64_le(samples)
+    for i in 0u64..count {
+        let c = cells[i]
+        for k in 0u64..4u64 { b.push_u32_le(std.f32.to_bits(c.material[k])) }
+        for k in 0u64..4u64 { b.push_u32_le(std.f32.to_bits(c.envelope[k])) }
+        for k in 0u64..4u64 { b.push_u32_le(std.f32.to_bits(c.reference[k])) }
+        for k in 0u64..4u64 { b.push_u32_le(std.f32.to_bits(c.support[k])) }
+    }
+    for i in 0u64..loads.len() {
+        b.push_u32_le(std.f32.to_bits(loads[i]))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn garment_cloth_soft_layer_decode(flat: Vec<f32>, count: u64) -> Vec<BaSoftResponse> fails { FfiError } {
+    let need = garment_cloth_soft_checked_mul(count, 12u64, "soft layer response overflow")?
+    if flat.len() != need {
+        fail err_invalid("layer collapsed or load outside numeric range")
+    }
+    let out = Vec.with_capacity<BaSoftResponse>(count)
+    for i in 0u64..count {
+        let base = i * 12u64
+        let r = BaSoftResponse {
+            motion: [flat[base], flat[base + 1u64], flat[base + 2u64], flat[base + 3u64]],
+            unload: [flat[base + 4u64], flat[base + 5u64], flat[base + 6u64], flat[base + 7u64]],
+            velocity: [flat[base + 8u64], flat[base + 9u64], flat[base + 10u64], flat[base + 11u64]],
+        }
+        if !garment_cloth_soft_layer_response_valid(r) {
+            fail err_invalid("layer collapsed or load outside numeric range")
+        }
+        out.push(r)
+    }
+    out
+}
+
+priv fn garment_cloth_soft_layer_cpu_all(cells: Vec<BaSoftLayer>, loads_flat: Vec<f32>, samples: u64) -> Vec<BaSoftResponse> fails { FfiError } {
+    let out = Vec.with_capacity<BaSoftResponse>(cells.len())
+    let stride = samples * 4u64
+    for i in 0u64..cells.len() {
+        let r = garment_cloth_soft_layer_cpu_cell(cells[i], loads_flat.view_of(), i * stride, samples)
+        if !garment_cloth_soft_layer_response_valid(r) {
+            fail err_invalid("layer collapsed or load outside numeric range")
+        }
+        out.push(r)
+    }
+    out
+}
+
+priv fn garment_cloth_soft_layer_inner(
+    cells_addr: u64,
+    count: u64,
+    loads_addr: u64,
+    samples: u64,
+    force_cpu: u32,
+    out: u64,
+) needs { std.Unsafe, SimBackend } fails { FfiError } {
+    check_ptr(out, 4u64)?
+    if force_cpu > BA_SOFT_REQUIRE_GPU {
+        fail err_invalid("soft backend")
+    }
+    let cells = read_BaSoftLayer_slice(cells_addr, count)?
+    let load_rows = garment_cloth_soft_checked_mul(count, samples, "soft loads overflow")?
+    check_slice(loads_addr, load_rows, 16u64, 4u64)?
+    let loads_flat = if load_rows == 0u64 {
+        Vec.new<f32>()
+    } else {
+        let load_floats = garment_cloth_soft_checked_mul(load_rows, 4u64, "soft loads overflow")?
+        read_f32_slice(loads_addr, load_floats)?
+    }
+    if count == 0u64 || samples == 0u64 || load_rows == 0u64 {
+        fail err_invalid("expected a nonempty rectangular layer history")
+    }
+    let stride = samples * 4u64
+    for i in 0u64..count {
+        if !garment_cloth_soft_layer_cell_valid(cells[i], loads_flat.view_of(), i * stride, samples) {
+            fail err_invalid("invalid layer material or load history")
+        }
+    }
+    let responses: Vec<BaSoftResponse> = if force_cpu == BA_SOFT_LAYER_API {
+        garment_cloth_soft_layer_cpu_all(cells, loads_flat, samples)?
+    } else if force_cpu == 0u32 {
+        if SimBackend.gpu_available() {
+            let payload = garment_cloth_soft_layer_payload(cells, loads_flat.view_of(), count, samples)
+            let gpu_res = try SimBackend.solve_soft_layer_raw(cells[0u64], payload.view_of())
+            match gpu_res {
+                .Ok(flat) => garment_cloth_soft_layer_decode(flat, count)?,
+                .Err(_) => garment_cloth_soft_layer_cpu_all(cells, loads_flat, samples)?,
+            }
+        } else {
+            garment_cloth_soft_layer_cpu_all(cells, loads_flat, samples)?
+        }
+    } else {
+        if !SimBackend.gpu_available() {
+            fail err_engine("GPU layer backend required but unavailable")
+        }
+        let payload = garment_cloth_soft_layer_payload(cells, loads_flat.view_of(), count, samples)
+        let gpu_res = try SimBackend.solve_soft_layer_raw(cells[0u64], payload.view_of())
+        let flat = match gpu_res {
+            .Ok(v) => v,
+            .Err(e) => fail err_engine("GPU layer backend failed: ${e.message}"),
+        }
+        garment_cloth_soft_layer_decode(flat, count)?
+    }
+    for i in 0u64..count {
+        write_BaSoftResponse(out + i * 48u64, responses[i])?
+    }
+}
+
+pub fn impl_ba_soft_layer_raw(
+    cells: u64,
+    count: u64,
+    loads: u64,
+    samples: u64,
+    force_cpu: u32,
+    out: u64,
+) needs { std.Unsafe, SimBackend } fails { FfiError } {
+    garment_cloth_soft_layer_inner(cells, count, loads, samples, force_cpu, out)?
+}
+
+// ---- In-place soft skin projection (pure CPU port of softbody/skin.rs) ----
+
+@derive(Copy)
+priv struct garment_cloth_soft_cap {
+    priv a: Vec3
+    priv ab: Vec3
+    priv min: Vec3
+    priv max: Vec3
+    priv ab_len2: f32
+    priv r2: f32
+    priv radius: f32
+    priv reg: u32
+}
+
+@derive(Copy)
+priv struct garment_cloth_soft_face {
+    priv x: Vec3
+    priv y: Vec3
+    priv xy: Vec3
+    priv i: u32
+    priv j: u32
+    priv k: u32
+    priv reg: u32
+}
+
+@derive(Copy)
+priv struct garment_cloth_soft_free {
+    priv n: Vec3
+    priv w: f32
+    priv len2: f32
+    priv mobility: f32
+    priv idx: u32
+    priv reg: u32
+}
+
+priv fn garment_cloth_soft_ortho(v: Vec3) -> Vec3 {
+    let sign = if v.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let a = -1.0f32 / (sign + v.z)
+    let b = v.x * v.y * a
+    Vec3 {
+        x: 1.0f32 + sign * v.x * v.x * a,
+        y: sign * b,
+        z: -sign * v.y,
+    }
+}
+
+priv fn garment_cloth_soft_prepare_plane(plane_n: Vec3, plane_w: f32) -> (Vec3, f32, f32) {
+    let len2 = plane_n.len_sq()
+    if len2 > 0.0f32 && std.f32.is_finite(len2) {
+        return (plane_n, plane_w, len2)
+    }
+    if !plane_n.is_finite() || (plane_n.x == 0.0f32 && plane_n.y == 0.0f32 && plane_n.z == 0.0f32) {
+        return (plane_n, plane_w, len2)
+    }
+    let nx = plane_n.x.to_f64()
+    let ny = plane_n.y.to_f64()
+    let nz = plane_n.z.to_f64()
+    let l2 = nx * nx + ny * ny + nz * nz
+    if !(l2 > 0.0f64 && std.f64.is_finite(l2)) {
+        return (plane_n, plane_w, len2)
+    }
+    let l = std.f64.sqrt(l2)
+    let u = Vec3 { x: (nx / l).to_f32(), y: (ny / l).to_f32(), z: (nz / l).to_f32() }
+    let w = (plane_w.to_f64() / l).to_f32()
+    if u.is_finite() && !(u.x == 0.0f32 && u.y == 0.0f32 && u.z == 0.0f32) && std.f32.is_finite(w) {
+        (u, w, u.len_sq())
+    } else {
+        (plane_n, plane_w, len2)
+    }
+}
+
+priv fn garment_cloth_soft_contact(
+    p_in: Vec3,
+    plane_n: Vec3,
+    plane_w: f32,
+    plane_len2: f32,
+    caps: [garment_cloth_soft_cap],
+    reg: u64,
+) -> Vec3 fails { FfiError } {
+    let p = p_in
+    if !p.is_finite() {
+        fail err_invalid("nonfinite embedded skin")
+    }
+    if plane_len2 > 0.0f32 && std.f32.is_finite(plane_len2) {
+        let pen = plane_w - plane_n.dot(p)
+        if pen > 0.0f32 {
+            let corr = pen / plane_len2
+            let q = p.add(plane_n.scale(corr))
+            if std.f32.is_finite(corr) && q.is_finite() {
+                p = q
+            } else {
+                let nx = plane_n.x.to_f64()
+                let ny = plane_n.y.to_f64()
+                let nz = plane_n.z.to_f64()
+                let px = p.x.to_f64()
+                let py = p.y.to_f64()
+                let pz = p.z.to_f64()
+                let len2 = nx * nx + ny * ny + nz * nz
+                let gap = plane_w.to_f64() - (nx * px + ny * py + nz * pz)
+                if !(len2 > 0.0f64 && std.f64.is_finite(len2) && gap > 0.0f64 && std.f64.is_finite(gap)) {
+                    fail err_invalid("nonfinite skin contact")
+                }
+                let scale = gap / len2
+                let q2 = Vec3 {
+                    x: (px + nx * scale).to_f32(),
+                    y: (py + ny * scale).to_f32(),
+                    z: (pz + nz * scale).to_f32(),
+                }
+                if !q2.is_finite() {
+                    fail err_invalid("nonfinite skin contact")
+                }
+                p = q2
+            }
+        }
+    }
+    for ci in 0u64..caps.len() {
+        let cap = caps[ci]
+        if cap.reg != 0u32 && cap.reg.to_u64() != reg { continue }
+        if p.x < cap.min.x || p.y < cap.min.y || p.z < cap.min.z
+            || p.x > cap.max.x || p.y > cap.max.y || p.z > cap.max.z {
+            continue
+        }
+        let t = if cap.ab_len2 > 0.0f32 {
+            let tv = p.sub(cap.a).dot(cap.ab) / cap.ab_len2
+            if std.f32.is_finite(tv) { std.f32.clamp(tv, 0.0f32, 1.0f32) } else { 0.0f32 }
+        } else {
+            0.0f32
+        }
+        let origin = cap.a.add(cap.ab.scale(t))
+        if !origin.is_finite() {
+            fail err_invalid("nonfinite skin contact")
+        }
+        let d = p.sub(origin)
+        if !d.is_finite() {
+            fail err_invalid("nonfinite skin contact")
+        }
+        if d.len_sq() < cap.r2 {
+            let dir = match d.try_normalize() {
+                .Some(u) => u,
+                .None => match cap.ab.try_normalize() {
+                    .Some(u) => garment_cloth_soft_ortho(u),
+                    .None => Vec3.unit_x(),
+                },
+            }
+            if !dir.is_finite() {
+                fail err_invalid("nonfinite skin contact")
+            }
+            let q = origin.add(dir.scale(cap.radius))
+            if !q.is_finite() {
+                fail err_invalid("nonfinite skin contact")
+            }
+            p = q
+        }
+    }
+    p
+}
+
+priv fn garment_cloth_soft_skin_run(
+    points_flat: Vec<f32>,
+    faces: Vec<[u32; 3]>,
+    constraints: Vec<BaSoftConstraint>,
+    capsules: Vec<BaSoftCapsule>,
+) -> Vec<f32> fails { FfiError } {
+    let count = constraints.len()
+    if count >= std.u32.MAX.to_u64() || capsules.len() > std.u32.MAX.to_u64() {
+        fail err_invalid("invalid embedded skin")
+    }
+    if points_flat.len() != count * 3u64 {
+        fail err_invalid("invalid embedded skin")
+    }
+    let caps = Vec.with_capacity<garment_cloth_soft_cap>(capsules.len())
+    for ci in 0u64..capsules.len() {
+        let c = capsules[ci]
+        let a = Vec3.from_arr(c.a)
+        let b = Vec3.from_arr(c.b)
+        let radius = c.radius
+        if !(a.is_finite() && b.is_finite() && std.f32.is_finite(radius) && radius >= 0.0f32) {
+            fail err_invalid("invalid embedded skin")
+        }
+        let ab = b.sub(a)
+        let ab_len2 = ab.len_sq()
+        let r2 = radius * radius
+        let padv = radius * (1.0f32 + 8.0f32 * std.f32.EPSILON) + 1e-6f32
+        let pad = Vec3.new(padv, padv, padv)
+        let min = a.min(b).sub(pad)
+        let max = a.max(b).add(pad)
+        if !(ab.is_finite() && std.f32.is_finite(ab_len2) && std.f32.is_finite(r2)
+            && std.f32.is_finite(padv) && min.is_finite() && max.is_finite()) {
+            fail err_invalid("invalid embedded skin")
+        }
+        caps.push(garment_cloth_soft_cap {
+            a: a,
+            ab: ab,
+            min: min,
+            max: max,
+            ab_len2: ab_len2,
+            r2: r2,
+            radius: radius,
+            reg: c.r#region,
+        })
+    }
+    let rest = Vec.with_capacity<Vec3>(count)
+    let moved = Vec.with_capacity<Vec3>(count)
+    let disp = Vec.filled<Vec3>(count, Vec3.zero())
+    let grad = Vec.filled<Vec3>(count, Vec3.zero())
+    let regions = Vec.with_capacity<u32>(count)
+    let free = Vec.new<garment_cloth_soft_free>()
+    let max_region: u64 = 0u64
+    for i in 0u64..count {
+        let base = i * 3u64
+        let pt = Vec3.new(points_flat[base], points_flat[base + 1u64], points_flat[base + 2u64])
+        let c = constraints[i]
+        if !(pt.is_finite()
+            && std.f32.is_finite(c.delta[0u64]) && std.f32.is_finite(c.delta[1u64]) && std.f32.is_finite(c.delta[2u64])
+            && c.delta[3u64] >= 0.0f32 && c.delta[3u64] <= 1.0f32
+            && std.f32.is_finite(c.plane[0u64]) && std.f32.is_finite(c.plane[1u64])
+            && std.f32.is_finite(c.plane[2u64]) && std.f32.is_finite(c.plane[3u64])
+            && c.r#region.to_u64() <= count) {
+            fail err_invalid("invalid embedded skin")
+        }
+        rest.push(pt)
+        moved.push(pt)
+        regions.push(c.r#region)
+        let reg = c.r#region.to_u64()
+        if reg > max_region { max_region = reg }
+        if c.r#region != 0u32 && c.delta[3u64] > 0.0f32 {
+            let (pn, pw, pl) = garment_cloth_soft_prepare_plane(
+                Vec3.new(c.plane[0u64], c.plane[1u64], c.plane[2u64]),
+                c.plane[3u64],
+            )
+            free.push(garment_cloth_soft_free {
+                n: pn,
+                w: pw,
+                len2: pl,
+                mobility: c.delta[3u64],
+                idx: i.to_u32(),
+                reg: c.r#region,
+            })
+        }
+    }
+    let active = Vec.with_capacity<garment_cloth_soft_face>(faces.len())
+    for fi in 0u64..faces.len() {
+        let tri = faces[fi]
+        let iu = tri[0u64].to_u64()
+        let ju = tri[1u64].to_u64()
+        let ku = tri[2u64].to_u64()
+        if iu >= count || ju >= count || ku >= count {
+            fail err_invalid("skin face index")
+        }
+        let mi = constraints[iu].r#region != 0u32 && constraints[iu].delta[3u64] > 0.0f32
+        let mj = constraints[ju].r#region != 0u32 && constraints[ju].delta[3u64] > 0.0f32
+        let mk = constraints[ku].r#region != 0u32 && constraints[ku].delta[3u64] > 0.0f32
+        if mi || mj || mk {
+            let a0 = rest[iu]
+            let x = rest[ju].sub(a0)
+            let y = rest[ku].sub(a0)
+            let xy = x.cross(y)
+            if !(x.is_finite() && y.is_finite() && xy.is_finite()) {
+                fail err_invalid("invalid embedded skin")
+            }
+            let ri = regions[iu]
+            let reg = if ri == regions[ju] && ri == regions[ku] { ri } else { 0xFFFFFFFFu32 }
+            active.push(garment_cloth_soft_face {
+                x: x,
+                y: y,
+                xy: xy,
+                i: tri[0u64],
+                j: tri[1u64],
+                k: tri[2u64],
+                reg: reg,
+            })
+        }
+    }
+    for fi in 0u64..free.len() {
+        let fv = free[fi]
+        let i = fv.idx.to_u64()
+        let c = constraints[i]
+        let p = rest[i].add(Vec3.new(c.delta[0u64], c.delta[1u64], c.delta[2u64]))
+        if !p.is_finite() {
+            fail err_invalid("nonfinite embedded skin")
+        }
+        let m = garment_cloth_soft_contact(p, fv.n, fv.w, fv.len2, caps.view_of(), fv.reg.to_u64())?
+        moved[i] = m
+        disp[i] = m.sub(rest[i])
+    }
+    let num_groups = max_region + 1u64
+    let group_a = Vec.filled<f64>(num_groups, 0.0f64)
+    let group_b = Vec.filled<f64>(num_groups, 0.0f64)
+    let best = Vec.with_capacity<Vec3>(free.len())
+    let previous = std.f64.INFINITY
+    let iterations = 0u64
+    loop {
+        for r in 0u64..num_groups {
+            group_a[r] = 0.0f64
+            group_b[r] = 0.0f64
+        }
+        for fi in 0u64..active.len() {
+            let f = active[fi]
+            let i = f.i.to_u64()
+            let j = f.j.to_u64()
+            let k = f.k.to_u64()
+            let b0 = moved[i]
+            let u = moved[j].sub(b0)
+            let v = moved[k].sub(b0)
+            let uv = u.cross(v)
+            let area = f.xy.add(f.x.add(u).cross(f.y.add(v))).add(uv).scale(1.0f32 / 36.0f32)
+            let normal = uv.scale(1.0f32 / 6.0f32)
+            if !(u.is_finite() && v.is_finite() && uv.is_finite() && area.is_finite() && normal.is_finite()) {
+                fail err_invalid("nonfinite surface flux")
+            }
+            if f.reg != 0xFFFFFFFFu32 {
+                let sum = disp[i].add(disp[j]).add(disp[k])
+                group_a[f.reg.to_u64()] += area.dot(sum).to_f64()
+            } else {
+                group_a[regions[i].to_u64()] += area.dot(disp[i]).to_f64()
+                group_a[regions[j].to_u64()] += area.dot(disp[j]).to_f64()
+                group_a[regions[k].to_u64()] += area.dot(disp[k]).to_f64()
+            }
+            grad[i] = grad[i].add(normal)
+            grad[j] = grad[j].add(normal)
+            grad[k] = grad[k].add(normal)
+        }
+        let residual = 0.0f64
+        for r in 0u64..num_groups {
+            residual += std.f64.abs(group_a[r])
+        }
+        if !std.f64.is_finite(residual) {
+            fail err_invalid("nonfinite surface flux")
+        }
+        if residual >= previous {
+            for fi in 0u64..free.len() {
+                if fi < best.len() {
+                    moved[free[fi].idx.to_u64()] = best[fi]
+                }
+            }
+            break
+        }
+        if residual == 0.0f64 { break }
+        if iterations >= 256u64 { break }
+        previous = residual
+        iterations += 1u64
+        for fi in 0u64..free.len() {
+            let fv = free[fi]
+            let i = fv.idx.to_u64()
+            let r = fv.reg.to_u64()
+            let g0 = group_a[r]
+            let gi = grad[i]
+            if !gi.is_finite() || !std.f32.is_finite(gi.len_sq()) {
+                fail err_invalid("nonfinite surface flux")
+            }
+            let length = gi.length()
+            if !std.f32.is_finite(length) {
+                fail err_invalid("nonfinite surface flux")
+            }
+            let area = length
+            if length > 0.0f32 && fv.len2 > 0.0f32 {
+                let dot = gi.dot(fv.n)
+                let sgn = if g0 >= 0.0f64 { 1.0f64 } else { -1.0f64 }
+                if dot.to_f64() * sgn > 0.0f64 && fv.n.dot(moved[i]) <= fv.w + std.f32.EPSILON {
+                    let tangent = dot * dot / (fv.len2 * length)
+                    area = if std.f32.is_finite(tangent) {
+                        std.f32.max(length - tangent, 0.0f32)
+                    } else {
+                        0.0f32
+                    }
+                }
+            }
+            group_b[r] += (fv.mobility * area).to_f64()
+        }
+        let largest = 0.0f64
+        for r in 0u64..num_groups {
+            group_a[r] = if group_b[r] > 0.0f64 { group_a[r] / group_b[r] } else { 0.0f64 }
+            if !group_a[r].to_f32().is_finite() {
+                fail err_invalid("nonfinite surface flux")
+            }
+            largest = std.f64.max(largest, std.f64.abs(group_a[r]))
+        }
+        if largest == 0.0f64 || (largest <= 1e-5f64 && residual < 1e-6f64) {
+            break
+        }
+        best.clear()
+        for fi in 0u64..free.len() {
+            let fv = free[fi]
+            let i = fv.idx.to_u64()
+            let cur = moved[i]
+            best.push(cur)
+            let r = fv.reg.to_u64()
+            let offset = fv.mobility * group_a[r].to_f32()
+            let gi = grad[i]
+            let dir = gi.try_normalize() ?? Vec3.zero()
+            let p = cur.sub(dir.scale(offset))
+            if !std.f32.is_finite(offset) || !p.is_finite() {
+                fail err_invalid("nonfinite surface flux")
+            }
+            let m = garment_cloth_soft_contact(p, fv.n, fv.w, fv.len2, caps.view_of(), r)?
+            moved[i] = m
+            disp[i] = m.sub(rest[i])
+            grad[i] = Vec3.zero()
+        }
+    }
+    let result = Vec.with_capacity<f32>(count * 3u64)
+    for i in 0u64..count {
+        let v = moved[i]
+        result.push(v.x)
+        result.push(v.y)
+        result.push(v.z)
+    }
+    result
+}
+
+pub fn impl_ba_soft_skin_raw(
+    points: u64,
+    count: u64,
+    faces: u64,
+    triangles: u64,
+    constraints: u64,
+    capsules: u64,
+    obstacles: u64,
+) needs { std.Unsafe } fails { FfiError } {
+    check_slice(faces, triangles, 12u64, 4u64)?
+    let constraints_vec = read_BaSoftConstraint_slice(constraints, count)?
+    let capsules_vec = read_BaSoftCapsule_slice(capsules, obstacles)?
+    let points_flat = if count == 0u64 {
+        Vec.new<f32>()
+    } else {
+        if count > ISIZE_MAX / 12u64 {
+            fail err_invalid("slice size overflow")
+        }
+        check_ptr(points, 4u64)?
+        let float_count = garment_cloth_soft_checked_mul(count, 3u64, "slice size overflow")?
+        read_f32_slice(points, float_count)?
+    }
+    let faces_flat = if triangles == 0u64 {
+        Vec.new<u32>()
+    } else {
+        let idx_count = garment_cloth_soft_checked_mul(triangles, 3u64, "slice size overflow")?
+        read_u32_slice(faces, idx_count)?
+    }
+    let face_vec = Vec.with_capacity<[u32; 3]>(triangles)
+    for i in 0u64..triangles {
+        let base = i * 3u64
+        face_vec.push([faces_flat[base], faces_flat[base + 1u64], faces_flat[base + 2u64]])
+    }
+    let result = garment_cloth_soft_skin_run(points_flat, face_vec, constraints_vec, capsules_vec)?
+    if count > 0u64 {
+        write_f32_slice(points, result.view_of())?
+    }
+}
+
+// ---- Raw tetrahedral soft solver validation and backend delegation ----
+
+priv fn garment_cloth_soft_read_soft_points(addr: u64, count: u64) -> Vec<[f32; 3]> needs { std.Unsafe } fails { FfiError } {
+    let float_count = garment_cloth_soft_checked_mul(count, 3u64, "soft points overflow")?
+    let flat = read_f32_slice(addr, float_count)?
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        let base = i * 3u64
+        let p: [f32; 3] = [flat[base], flat[base + 1u64], flat[base + 2u64]]
+        if !(std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])
+            && std.f32.abs(p[0u64]) <= 1e6f32 && std.f32.abs(p[1u64]) <= 1e6f32 && std.f32.abs(p[2u64]) <= 1e6f32) {
+            fail err_invalid("invalid positions or changing topology")
+        }
+        out.push(p)
+    }
+    out
+}
+
+priv fn garment_cloth_soft_soft_step_inner(input: u64, out: u64) needs { std.Unsafe, SimBackend } fails { FfiError } {
+    check_ptr(input, 8u64)?
+    let size = raw_read_u32(input)
+    if size.to_u64() != 160u64 {
+        fail err_invalid("BaSoftRawInput size")
+    }
+    let c = read_BaSoftRawInput(input)?
+    check_ptr(out, 4u64)?
+    if c.frames == 0u64 || c.nodes == 0u64 || c.force_cpu > BA_SOFT_REQUIRE_GPU {
+        fail err_invalid("soft frame dimensions or backend")
+    }
+    let require_gpu = c.force_cpu == BA_SOFT_REQUIRE_GPU
+    if require_gpu && !SimBackend.gpu_available() {
+        fail err_engine("soft GPU backend required but unavailable")
+    }
+    check_slice(c.rest, c.nodes, 12u64, 4u64)?
+    if c.initial != 0u64 {
+        check_slice(c.initial, c.nodes, 12u64, 4u64)?
+    }
+    check_slice(c.pins, c.nodes, 4u64, 4u64)?
+    check_slice(c.tets, c.tetrahedra, 16u64, 4u64)?
+    if c.reinforcement != 0u64 {
+        check_slice(c.reinforcement, c.tetrahedra, 32u64, 4u64)?
+    }
+    let goals_count = garment_cloth_soft_checked_mul(c.nodes, c.frames, "soft goals overflow")?
+    check_slice(c.goals, goals_count, 12u64, 4u64)?
+    if c.frames == std.u64.MAX {
+        fail err_invalid("soft frames overflow")
+    }
+    let frames_plus_one = c.frames + 1u64
+    let body_count = garment_cloth_soft_checked_mul(c.collider_points, frames_plus_one, "soft colliders overflow")?
+    check_slice(c.collider, body_count, 12u64, 4u64)?
+    check_slice(c.triangles, c.collider_faces, 12u64, 4u64)?
+    // Build-time dimension checks.
+    if c.nodes < 4u64 || c.nodes > std.u32.MAX.to_u64()
+        || c.tetrahedra == 0u64 || c.tetrahedra > std.u32.MAX.to_u64() {
+        fail err_invalid("invalid soft-body mesh or goal weights")
+    }
+    let pins_flat = read_f32_slice(c.pins, c.nodes)?
+    for i in 0u64..c.nodes {
+        let w = pins_flat[i]
+        if !(w >= 0.0f32 && w <= 1.0f32) {
+            fail err_invalid("invalid soft-body mesh or goal weights")
+        }
+    }
+    let rest = garment_cloth_soft_read_soft_points(c.rest, c.nodes)?
+    let initial = if c.initial == 0u64 {
+        rest.clone()
+    } else {
+        garment_cloth_soft_read_soft_points(c.initial, c.nodes)?
+    }
+    // Settings::validate(true): substeps 8..=20, iterations 1..=8, SI limits.
+    let settings_ok = c.substeps >= 8u32 && c.substeps <= 20u32
+        && c.iterations >= 1u32 && c.iterations <= 8u32
+        && c.fps >= 1.0f32 && c.fps <= 1000.0f32
+        && c.thickness >= 0.00001f32 && c.thickness <= 10.0f32
+        && c.damping >= 0.0f32 && c.damping <= 1e6f32
+        && std.f32.abs(c.gravity[0u64]) <= 1e4f32
+        && std.f32.abs(c.gravity[1u64]) <= 1e4f32
+        && std.f32.abs(c.gravity[2u64]) <= 1e4f32
+    if !settings_ok {
+        fail err_invalid("invalid XPBD settings (8-20 substeps, 1-8 iterations, SI units)")
+    }
+    // Material::lame validation.
+    if !(c.poisson >= 0.0f32 && c.poisson < 0.5f32
+        && c.young >= 1.0f32 && c.young <= 1e10f32
+        && c.density >= 0.001f32 && c.density <= 1e6f32
+        && c.damping >= 0.0f32 && c.damping <= 1e4f32
+        && c.friction >= 0.0f32 && c.friction <= 10.0f32) {
+        fail err_invalid("invalid soft-body material (Poisson ratio must be in [0, 0.5))")
+    }
+    let mu = c.young / (2.0f32 * (1.0f32 + c.poisson))
+    let lambda = 2.0f32 * mu * c.poisson / (1.0f32 - 2.0f32 * c.poisson)
+    if !std.f32.is_finite(mu) || !std.f32.is_finite(lambda) || !std.f32.is_finite(lambda + mu) {
+        fail err_invalid("invalid soft-body material (Lame modulus overflow)")
+    }
+    let tets_flat = read_u32_slice(c.tets, c.tetrahedra * 4u64)?
+    let used = Vec.filled<bool>(c.nodes, false)
+    for t in 0u64..c.tetrahedra {
+        let base = t * 4u64
+        let i0 = tets_flat[base].to_u64()
+        let i1 = tets_flat[base + 1u64].to_u64()
+        let i2 = tets_flat[base + 2u64].to_u64()
+        let i3 = tets_flat[base + 3u64].to_u64()
+        if i0 >= c.nodes || i1 >= c.nodes || i2 >= c.nodes || i3 >= c.nodes {
+            fail err_invalid("tetrahedron index out of bounds")
+        }
+        used[i0] = true
+        used[i1] = true
+        used[i2] = true
+        used[i3] = true
+        let a = Vec3.from_arr(rest[i0])
+        let b = Vec3.from_arr(rest[i1])
+        let cc = Vec3.from_arr(rest[i2])
+        let d = Vec3.from_arr(rest[i3])
+        let e0 = b.sub(a)
+        let e1 = cc.sub(a)
+        let e2 = d.sub(a)
+        let det = e0.x * (e1.y * e2.z - e1.z * e2.y)
+            - e0.y * (e1.x * e2.z - e1.z * e2.x)
+            + e0.z * (e1.x * e2.y - e1.y * e2.x)
+        let volume = std.f32.abs(det) / 6.0f32
+        let scale = std.f32.max(
+            std.f32.max(std.f32.abs(e0.x), std.f32.max(std.f32.abs(e0.y), std.f32.abs(e0.z))),
+            std.f32.max(
+                std.f32.max(std.f32.abs(e1.x), std.f32.max(std.f32.abs(e1.y), std.f32.abs(e1.z))),
+                std.f32.max(std.f32.abs(e2.x), std.f32.max(std.f32.abs(e2.y), std.f32.abs(e2.z))),
+            ),
+        )
+        if !std.f32.is_finite(det) || !std.f32.is_finite(volume)
+            || volume <= 1e-8f32 * scale * scale * scale || volume < 1e-18f32 {
+            fail err_invalid("degenerate rest tetrahedron")
+        }
+        if c.reinforcement != 0u64 {
+            let rbase = t * 8u64
+            for k in 0u64..8u64 {
+                let v = raw_read_f32(c.reinforcement + (rbase + k) * 4u64)
+                if !std.f32.is_finite(v) || (k == 3u64 || k == 7u64) && v < 0.0f32 {
+                    fail err_invalid("invalid fibre")
+                }
+            }
+            let w0 = raw_read_f32(c.reinforcement + (rbase + 3u64) * 4u64)
+            let w1 = raw_read_f32(c.reinforcement + (rbase + 7u64) * 4u64)
+            if w0 > 0.0f32 {
+                let dir = Vec3.new(
+                    raw_read_f32(c.reinforcement + rbase * 4u64),
+                    raw_read_f32(c.reinforcement + (rbase + 1u64) * 4u64),
+                    raw_read_f32(c.reinforcement + (rbase + 2u64) * 4u64),
+                )
+                if dir.normalize_or(Vec3.zero()).len_sq() <= 0.0f32 {
+                    fail err_invalid("zero fibre direction")
+                }
+                let rate = c.fps * c.substeps.to_f32()
+                let alpha = rate * rate / volume
+                let comp = alpha / w0
+                if !std.f32.is_finite(alpha) || !std.f32.is_finite(comp) || comp == 0.0f32 {
+                    fail err_invalid("fibre compliance outside numeric range")
+                }
+            }
+            if w1 > 0.0f32 {
+                let dir = Vec3.new(
+                    raw_read_f32(c.reinforcement + (rbase + 4u64) * 4u64),
+                    raw_read_f32(c.reinforcement + (rbase + 5u64) * 4u64),
+                    raw_read_f32(c.reinforcement + (rbase + 6u64) * 4u64),
+                )
+                if dir.normalize_or(Vec3.zero()).len_sq() <= 0.0f32 {
+                    fail err_invalid("zero fibre direction")
+                }
+                let rate = c.fps * c.substeps.to_f32()
+                let alpha = rate * rate / volume
+                let comp = alpha / w1
+                if !std.f32.is_finite(alpha) || !std.f32.is_finite(comp) || comp == 0.0f32 {
+                    fail err_invalid("fibre compliance outside numeric range")
+                }
+            }
+        }
+    }
+    for i in 0u64..c.nodes {
+        if !used[i] {
+            fail err_invalid("orphan or invalid cage vertex")
+        }
+    }
+    let flat = SimBackend.solve_soft_step_raw(c)?
+    let out_count = garment_cloth_soft_checked_mul(c.nodes, 3u64, "soft output overflow")?
+    if flat.len() != out_count {
+        fail err_engine("invalid solid response")
+    }
+    for i in 0u64..flat.len() {
+        if !std.f32.is_finite(flat[i]) {
+            fail err_engine("invalid solid response")
+        }
+    }
+    write_f32_slice(out, flat.view_of())?
+    let _ = initial
+}
+
+pub fn impl_ba_soft_step_raw(input: u64, out: u64) needs { std.Unsafe, SimBackend } fails { FfiError } {
+    garment_cloth_soft_soft_step_inner(input, out)?
+}
+
+// ---- Scene garments ----
+
+priv struct garment_cloth_soft_args {
+    priv cfg: BaGarmentConfig
+    priv garments: Vec<BaGarment>
+    priv materials: Vec<BaGarmentMaterial>
+    priv zones: Vec<BaGarmentZone>
+    priv seams: Vec<BaGarmentSeam>
+    priv creases: Vec<BaGarmentCrease>
+    priv chambers: Vec<BaGarmentChamber>
+    priv bodies: Vec<BaGarmentBody>
+    priv attachments: Vec<BaGarmentAttachment>
+    priv ties: Vec<BaGarmentTie>
+    priv disabled: Vec<BaGarmentCollisionPair>
+    priv wind: BaGarmentWind
+    priv weights: Vec<f32>
+    priv indices: Vec<u32>
+    priv names: Vec<str>
+    priv cache_dir: Option<str>
+}
+
+priv struct garment_cloth_soft_built {
+    priv name: str
+    priv verts: u64
+    priv tris: u64
+}
+
+priv fn garment_cloth_soft_find_object_idx(st: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..st.objects.len() {
+        if st.objects[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn garment_cloth_soft_find_mesh_idx(st: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..st.meshes.len() {
+        if st.meshes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn garment_cloth_soft_mesh_for(st: SceneState, id: u32) -> Option<u64> {
+    match garment_cloth_soft_find_object_idx(st, id) {
+        .Some(oi) => {
+            let obj = st.objects[oi].clone()
+            match obj.data_id {
+                .Some(did) => garment_cloth_soft_find_mesh_idx(st, did),
+                .None => garment_cloth_soft_find_mesh_idx(st, id),
+            }
+        },
+        .None => garment_cloth_soft_find_mesh_idx(st, id),
+    }
+}
+
+priv fn garment_cloth_soft_canonical_object_id(st: SceneState, id: u32) -> u32 {
+    if garment_cloth_soft_find_object_idx(st, id) is .Some(oi) {
+        return st.objects[oi].id
+    }
+    for i in 0u64..st.objects.len() {
+        if st.objects[i].kind != BA_OBJ_MESH { continue }
+        if st.objects[i].data_id is .Some(did) {
+            if did == id { return st.objects[i].id }
+        }
+    }
+    id
+}
+
+priv fn garment_cloth_soft_object_mat(st: SceneState, id: u32) -> Mat4 {
+    match garment_cloth_soft_find_object_idx(st, id) {
+        .Some(oi) => st.objects[oi].transform.to_mat4(),
+        .None => Mat4.identity(),
+    }
+}
+
+priv fn garment_cloth_soft_mesh_world_positions(mesh: MeshData, mat: Mat4) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    for i in 0u64..mesh.positions.len() {
+        let p = Vec3.from_arr(mesh.positions[i])
+        out.push(mat.transform_point(p).to_arr())
+    }
+    out
+}
+
+priv fn garment_cloth_soft_edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+priv fn garment_cloth_soft_span_check(pool_len: u64, first: u32, count: u64, what: str) fails { FfiError } {
+    let first_u = first.to_u64()
+    if first_u > pool_len || count > pool_len - first_u {
+        fail err_invalid("$what reach past the end of their pool")
+    }
+}
+
+priv fn garment_cloth_soft_mesh_triangles(mesh: MeshData, gname: str, verts: u64) -> Vec<[u32; 3]> fails { FfiError } {
+    if (mesh.indices.len() % 3u64) != 0u64 {
+        fail err_invalid("garment '$gname': invalid positions or changing topology")
+    }
+    let tri_count = mesh.indices.len() / 3u64
+    let out = Vec.with_capacity<[u32; 3]>(tri_count)
+    for t in 0u64..tri_count {
+        let base = t * 3u64
+        let a = mesh.indices[base]
+        let b = mesh.indices[base + 1u64]
+        let c = mesh.indices[base + 2u64]
+        if a.to_u64() >= verts || b.to_u64() >= verts || c.to_u64() >= verts {
+            fail err_invalid("garment '$gname': triangle index out of range")
+        }
+        out.push([a, b, c])
+    }
+    out
+}
+
+priv fn garment_cloth_soft_mesh_threads(mesh: MeshData, tris: Vec<[u32; 3]>, verts: u64) -> Vec<[u32; 2]> {
+    let sides = Map.new<u64, u8>()
+    for t in 0u64..tris.len() {
+        let f = tris[t]
+        sides.insert(garment_cloth_soft_edge_key(f[0u64], f[1u64]), 1u8)
+        sides.insert(garment_cloth_soft_edge_key(f[1u64], f[2u64]), 1u8)
+        sides.insert(garment_cloth_soft_edge_key(f[2u64], f[0u64]), 1u8)
+    }
+    let out = Vec.new<[u32; 2]>()
+    for ei in 0u64..mesh.edges.len() {
+        let e = mesh.edges[ei]
+        if e[0u64] < 0i32 || e[1u64] < 0i32 { continue }
+        let a = e[0u64].to_u32()
+        let b = e[1u64].to_u32()
+        if a.to_u64() >= verts || b.to_u64() >= verts { continue }
+        if !sides.contains(garment_cloth_soft_edge_key(a, b)) {
+            out.push([a, b])
+        }
+    }
+    out
+}
+
+priv fn garment_cloth_soft_mesh_folds(positions: Vec<[f32; 3]>, tris: Vec<[u32; 3]>) -> Vec<([u32; 2], f32)> {
+    let open = Map.new<u64, (u32, u32)>()
+    let out = Vec.new<([u32; 2], f32)>()
+    for t in 0u64..tris.len() {
+        let face = tris[t]
+        let owner = t.to_u32()
+        for k in 0u64..3u64 {
+            let a = face[k]
+            let b = face[(k + 1u64) % 3u64]
+            let c = face[(k + 2u64) % 3u64]
+            let key = garment_cloth_soft_edge_key(a, b)
+            match open.get_cloned(key) {
+                .Some(prev) => {
+                    let other = prev.0
+                    let first = prev.1
+                    if first != owner {
+                        let angle = garment_cloth_soft_fold_angle(
+                            Vec3.from_arr(positions[b.to_u64()]),
+                            Vec3.from_arr(positions[a.to_u64()]),
+                            Vec3.from_arr(positions[other.to_u64()]),
+                            Vec3.from_arr(positions[c.to_u64()]),
+                        )
+                        out.push(([a, b], angle))
+                    }
+                },
+                .None => {},
+            }
+            open.insert(key, (c, owner))
+        }
+    }
+    out
+}
+
+priv fn garment_cloth_soft_table_material(materials: [BaGarmentMaterial], idx: u32, gname: str) -> BaGarmentMaterial fails { FfiError } {
+    if idx.to_u64() >= materials.len() {
+        fail err_invalid("garment '$gname': there is no material $idx")
+    }
+    let m = materials[idx.to_u64()].clone()
+    garment_cloth_soft_validate_material("material $idx", m.clone())?
+    m
+}
+
+priv fn garment_cloth_soft_scene_garments_inner(mut st: SceneState, args: garment_cloth_soft_args) -> u32 needs { SimBackend } fails { FfiError } {
+    let garment_count = args.garments.len()
+    let built = Vec.with_capacity<garment_cloth_soft_built>(garment_count)
+    for gi in 0u64..garment_count {
+        let g = args.garments[gi]
+        let .Some(mi) = garment_cloth_soft_mesh_for(st, g.id) else {
+            fail err_invalid("garment mesh index")
+        }
+        let mesh = st.meshes[mi].clone()
+        let mat = garment_cloth_soft_object_mat(st, g.id)
+        let gname = mesh.name.clone()
+        for si in 0u64..st.garments.len() {
+            for mi2 in 0u64..st.garments[si].mesh_ids.len() {
+                if st.garments[si].mesh_ids[mi2] == g.id {
+                    fail err_invalid("garment '$gname': is already part of another solve")
+                }
+            }
+        }
+        if garment_cloth_soft_find_object_idx(st, g.id) is .Some(oi) {
+            let obj = st.objects[oi].clone()
+            if obj.kind == BA_OBJ_CURVES {
+                fail err_invalid("garment '$gname': already has cloth or strands")
+            }
+            for mm in 0u64..obj.modifiers.len() {
+                if obj.modifiers[mm].kind == BA_MOD_MESH_SEQUENCE_CACHE {
+                    fail err_invalid("garment '$gname': is replaced by its mesh sequence")
+                }
+            }
+        }
+        let world_pos = garment_cloth_soft_mesh_world_positions(mesh, mat)
+        let n = world_pos.len()
+        if n == 0u64 || mesh.indices.is_empty() {
+            fail err_invalid("garment '$gname': needs vertices and triangles")
+        }
+        for i in 0u64..n {
+            let p = world_pos[i]
+            if !(std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])
+                && std.f32.abs(p[0u64]) <= 1e6f32 && std.f32.abs(p[1u64]) <= 1e6f32 && std.f32.abs(p[2u64]) <= 1e6f32) {
+                fail err_invalid("garment '$gname': invalid positions or changing topology")
+            }
+        }
+        let tris = garment_cloth_soft_mesh_triangles(mesh, gname, n)?
+        let tri_count = tris.len()
+        if tri_count == 0u64 {
+            fail err_invalid("garment '$gname': needs vertices and triangles")
+        }
+        if !(g.rest == BA_GARMENT_REST_MESH || g.rest == BA_GARMENT_REST_POSE || g.rest == BA_GARMENT_REST_UV) {
+            fail err_invalid("garment '$gname': unknown rest shape")
+        }
+        if g.rest == BA_GARMENT_REST_UV {
+            let uv_idx = if mesh.active_uv < mesh.uv_layers.len().to_u32() { mesh.active_uv.to_u64() } else { 0u64 }
+            if mesh.uv_layers.is_empty() || mesh.uv_layers[uv_idx].uvs.is_empty() {
+                fail err_invalid("garment '$gname': has no UV map to use as its pattern")
+            }
+            let uv_count = mesh.uv_layers[uv_idx].uvs.len()
+            if uv_count < tri_count * 3u64 {
+                fail err_invalid("garment '$gname': its UV map has no area")
+            }
+            let u = g.uv_scale[0u64]
+            let v = g.uv_scale[1u64]
+            let uv_finite = true
+            for ci2 in 0u64..tri_count * 3u64 {
+                let uv = mesh.uv_layers[uv_idx].uvs[ci2]
+                if !(std.f32.is_finite(uv[0u64]) && std.f32.is_finite(uv[1u64])) { uv_finite = false }
+            }
+            if u == 0.0f32 && v == 0.0f32 {
+                let area2 = 0.0f32
+                for t in 0u64..tri_count {
+                    let tri = tris[t]
+                    let pa = Vec3.from_arr(world_pos[tri[0u64].to_u64()])
+                    let pb = Vec3.from_arr(world_pos[tri[1u64].to_u64()])
+                    let pc = Vec3.from_arr(world_pos[tri[2u64].to_u64()])
+                    area2 += pb.sub(pa).cross(pc.sub(pa)).length()
+                }
+                let area = 0.5f32 * area2
+                let flat = 0.0f32
+                for t in 0u64..tri_count {
+                    let base = t * 3u64
+                    let a0 = mesh.uv_layers[uv_idx].uvs[base]
+                    let a1 = mesh.uv_layers[uv_idx].uvs[base + 1u64]
+                    let a2 = mesh.uv_layers[uv_idx].uvs[base + 2u64]
+                    flat += 0.5f32 * std.f32.abs((a1[0u64] - a0[0u64]) * (a2[1u64] - a0[1u64]) - (a1[1u64] - a0[1u64]) * (a2[0u64] - a0[0u64]))
+                }
+                let scale = std.f32.sqrt(area / flat)
+                if !std.f32.is_finite(scale) {
+                    fail err_invalid("garment '$gname': its UV map has no area")
+                }
+            } else if u > 0.0f32 && v > 0.0f32 {
+                if !std.f32.is_finite(u) || !std.f32.is_finite(v) {
+                    fail err_invalid("garment '$gname': its UV map has no area")
+                }
+            } else {
+                fail err_invalid("garment '$gname': a UV scale needs both directions")
+            }
+            if !uv_finite {
+                fail err_invalid("garment '$gname': the pattern does not match its triangles")
+            }
+        }
+        let folds_ok = ((g.folds == BA_GARMENT_FOLDS_AUTO && g.rest == BA_GARMENT_REST_UV) || g.folds == BA_GARMENT_FOLDS_FLAT || g.folds == BA_GARMENT_FOLDS_AUTO || g.folds == BA_GARMENT_FOLDS_SHAPE)
+        if !folds_ok {
+            fail err_invalid("garment '$gname': unknown rest folds")
+        }
+        // Materials for this garment.
+        if g.face_material_count == 0u32 {
+            let _ = garment_cloth_soft_table_material(args.materials.view_of(), g.material, gname)?
+        } else {
+            let count = g.face_material_count.to_u64()
+            if count != tri_count {
+                fail err_invalid("garment '$gname': face materials need one entry per face")
+            }
+            garment_cloth_soft_span_check(args.indices.len(), g.first_face_material, count, "face materials")?
+            let seen = Map.new<u32, u8>()
+            for k in 0u64..count {
+                let mid = args.indices[g.first_face_material.to_u64() + k]
+                if !seen.contains(mid) {
+                    seen.insert(mid, 1u8)
+                    let _ = garment_cloth_soft_table_material(args.materials.view_of(), mid, gname)?
+                }
+            }
+        }
+        if g.face_layer_count != 0u32 {
+            let count = g.face_layer_count.to_u64()
+            if count != tri_count {
+                fail err_invalid("garment '$gname': face layers need one entry per face")
+            }
+            garment_cloth_soft_span_check(args.indices.len(), g.first_face_layer, count, "face layers")?
+        }
+        if g.face_part_count != 0u32 {
+            let count = g.face_part_count.to_u64()
+            if count != tri_count {
+                fail err_invalid("garment '$gname': face parts need one entry per face")
+            }
+            garment_cloth_soft_span_check(args.indices.len(), g.first_face_part, count, "face parts")?
+        }
+        // Zones.
+        let pins = Vec.new<f32>()
+        let pin_stiff = Vec.new<f32>()
+        let elastic = Vec.new<[f32; 2]>()
+        let stiff = Vec.new<f32>()
+        for zi in 0u64..args.zones.len() {
+            let z = args.zones[zi]
+            if z.garment.to_u64() != gi { continue }
+            let wts = Vec.new<f32>()
+            if z.group != 0xFFFFFFFFu32 {
+                if z.group.to_u64() >= args.names.len() {
+                    fail err_invalid("garment '$gname': a zone names no vertex group")
+                }
+                let group_name = args.names[z.group.to_u64()].clone()
+                let found = false
+                for vi in 0u64..mesh.vertex_groups.len() {
+                    if mesh.vertex_groups[vi].name == group_name {
+                        found = true
+                        for k in 0u64..n { wts.push(0.0f32) }
+                        let vg = mesh.vertex_groups[vi].clone()
+                        for wi in 0u64..vg.weights.len() {
+                            let entry = vg.weights[wi]
+                            let idx_v = entry.0.to_u64()
+                            if idx_v < n { wts[idx_v] = entry.1 }
+                        }
+                        break
+                    }
+                }
+                if !found {
+                    fail err_invalid("garment '$gname': has no vertex group '$group_name'")
+                }
+            } else if z.count > 0u32 {
+                let cnt = z.count.to_u64()
+                garment_cloth_soft_span_check(args.weights.len(), z.first, cnt, "zone weights")?
+                for k in 0u64..cnt { wts.push(args.weights[z.first.to_u64() + k]) }
+            } else {
+                for k in 0u64..n { wts.push(1.0f32) }
+            }
+            if wts.len() != n {
+                fail err_invalid("garment '$gname': a zone needs one weight from 0 to 1 per vertex")
+            }
+            for wi in 0u64..wts.len() {
+                let w = wts[wi]
+                if !(std.f32.is_finite(w) && w >= 0.0f32 && w <= 1.0f32) {
+                    fail err_invalid("garment '$gname': a zone needs one weight from 0 to 1 per vertex")
+                }
+            }
+            let first_val = z.value[0u64]
+            let second_val = z.value[1u64]
+            if z.kind == BA_GARMENT_ZONE_PIN {
+                if pins.is_empty() {
+                    for k in 0u64..n { pins.push(0.0f32) }
+                }
+                for wi in 0u64..n {
+                    let cur = pins[wi]
+                    pins[wi] = std.f32.max(cur, wts[wi] * first_val)
+                }
+            } else if z.kind == BA_GARMENT_ZONE_ELASTIC {
+                if elastic.is_empty() {
+                    for k in 0u64..n { elastic.push([1.0f32, 1.0f32]) }
+                }
+                for wi in 0u64..n {
+                    let w = wts[wi]
+                    let e = elastic[wi]
+                    elastic[wi] = [
+                        e[0u64] * (1.0f32 + (first_val - 1.0f32) * w),
+                        e[1u64] * (1.0f32 + (second_val - 1.0f32) * w),
+                    ]
+                }
+            } else if z.kind == BA_GARMENT_ZONE_STIFFEN {
+                if stiff.is_empty() {
+                    for k in 0u64..n { stiff.push(1.0f32) }
+                }
+                for wi in 0u64..n {
+                    stiff[wi] = stiff[wi] * (1.0f32 + (first_val - 1.0f32) * wts[wi])
+                }
+            } else if z.kind == BA_GARMENT_ZONE_PIN_STIFFNESS {
+                if std.f32.is_nan(first_val) || first_val < 0.0f32 {
+                    fail err_invalid("garment '$gname': pin stiffness must be non-negative")
+                }
+                if pin_stiff.is_empty() {
+                    for k in 0u64..n { pin_stiff.push(0.0f32) }
+                }
+                for wi in 0u64..n {
+                    if wts[wi] > 0.0f32 {
+                        pin_stiff[wi] = pin_stiff[wi] + wts[wi] * first_val
+                    }
+                }
+            } else {
+                fail err_invalid("garment '$gname': unknown kind of zone")
+            }
+        }
+        if !pins.is_empty() {
+            for pi in 0u64..pins.len() {
+                let p = pins[pi]
+                if !(p >= 0.0f32 && p <= 1.0f32) {
+                    fail err_invalid("garment '$gname': pin weights go from 0 to 1")
+                }
+            }
+        }
+        if !pin_stiff.is_empty() {
+            for pi in 0u64..pin_stiff.len() {
+                if !(pin_stiff[pi] >= 0.0f32) {
+                    fail err_invalid("garment '$gname': pin stiffness must be non-negative")
+                }
+            }
+        }
+        if !elastic.is_empty() {
+            for ei in 0u64..elastic.len() {
+                let e = elastic[ei]
+                if !(std.f32.is_finite(e[0u64]) && e[0u64] > 0.0f32 && std.f32.is_finite(e[1u64]) && e[1u64] > 0.0f32) {
+                    fail err_invalid("garment '$gname': elastic and stiffness must be positive")
+                }
+            }
+        }
+        if !stiff.is_empty() {
+            for si2 in 0u64..stiff.len() {
+                let s = stiff[si2]
+                if !(std.f32.is_finite(s) && s > 0.0f32) {
+                    fail err_invalid("garment '$gname': elastic and stiffness must be positive")
+                }
+            }
+        }
+        // Seams.
+        let threads = garment_cloth_soft_mesh_threads(mesh, tris, n)
+        for si in 0u64..args.seams.len() {
+            let s = args.seams[si]
+            if s.garment.to_u64() != gi { continue }
+            let pairs = Vec.new<[u32; 2]>()
+            if s.count == 0u32 {
+                for ti in 0u64..threads.len() { pairs.push(threads[ti]) }
+            } else {
+                let needed = s.count.to_u64() * 2u64
+                garment_cloth_soft_span_check(args.indices.len(), s.first, needed, "seams")?
+                for pi in 0u64..s.count.to_u64() {
+                    let base = s.first.to_u64() + pi * 2u64
+                    pairs.push([args.indices[base], args.indices[base + 1u64]])
+                }
+            }
+            if pairs.is_empty() {
+                fail err_invalid("garment '$gname': a seam without pairs needs edges without faces")
+            }
+            for pi in 0u64..pairs.len() {
+                let pair = pairs[pi]
+                let a = pair[0u64].to_u64()
+                let b = pair[1u64].to_u64()
+                if a == b || a >= n || b >= n {
+                    fail err_invalid("garment '$gname': invalid seam ${pair[0u64]}-${pair[1u64]}")
+                }
+            }
+        }
+        // Creases.
+        let known_folds = Vec.new<([u32; 2], f32)>()
+        let folds_computed = false
+        for ci2 in 0u64..args.creases.len() {
+            let c = args.creases[ci2]
+            if c.garment.to_u64() != gi { continue }
+            if !folds_computed {
+                let fetched = garment_cloth_soft_mesh_folds(world_pos, tris)
+                for fi in 0u64..fetched.len() { known_folds.push(fetched[fi]) }
+                folds_computed = true
+            }
+            if c.count == 0u32 {
+                for fi in 0u64..known_folds.len() {
+                    let ent = known_folds[fi]
+                    let edge = ent.0
+                    let angle = ent.1
+                    if std.f32.abs(angle) >= c.min_angle {
+                        if !std.f32.is_finite(angle) || !(c.stiffness > 0.0f32) {
+                            fail err_invalid("garment '$gname': invalid crease ${edge[0u64]}-${edge[1u64]}")
+                        }
+                    }
+                }
+            } else {
+                let angles = Map.new<u64, f32>()
+                for fi in 0u64..known_folds.len() {
+                    let ent = known_folds[fi]
+                    let edge = ent.0
+                    angles.insert(garment_cloth_soft_edge_key(edge[0u64], edge[1u64]), ent.1)
+                }
+                let needed = c.count.to_u64() * 2u64
+                garment_cloth_soft_span_check(args.indices.len(), c.first, needed, "creases")?
+                for pi in 0u64..c.count.to_u64() {
+                    let base = c.first.to_u64() + pi * 2u64
+                    let a = args.indices[base]
+                    let b = args.indices[base + 1u64]
+                    match angles.get_cloned(garment_cloth_soft_edge_key(a, b)) {
+                        .Some(own_angle) => {
+                            let angle = if c.keep_angle != 0u32 { own_angle } else { c.angle }
+                            if !std.f32.is_finite(angle) || !(c.stiffness > 0.0f32) {
+                                fail err_invalid("garment '$gname': invalid crease $a-$b")
+                            }
+                        },
+                        .None => {
+                            fail err_invalid("garment '$gname': a crease needs an edge between two faces, $a-$b is none")
+                        },
+                    }
+                }
+            }
+        }
+        // Chambers.
+        for chi in 0u64..args.chambers.len() {
+            let c = args.chambers[chi]
+            if c.garment.to_u64() != gi { continue }
+            let cnt = c.count.to_u64()
+            garment_cloth_soft_span_check(args.indices.len(), c.first, cnt, "chamber faces")?
+            for k in 0u64..cnt {
+                let f = args.indices[c.first.to_u64() + k]
+                if f.to_u64() >= tri_count {
+                    fail err_invalid("garment '$gname': there is no face $f")
+                }
+            }
+            if !std.f32.is_finite(c.pressure) {
+                fail err_invalid("garment '$gname': invalid air chamber")
+            }
+        }
+        // Warp direction and rest shape.
+        let warp_world = mat.transform_vec(Vec3.from_arr(g.warp))
+        if !warp_world.is_finite() || (warp_world.x == 0.0f32 && warp_world.y == 0.0f32 && warp_world.z == 0.0f32) {
+            fail err_invalid("garment '$gname': the warp direction is empty")
+        }
+        built.push(garment_cloth_soft_built { name: gname.clone(), verts: n, tris: tri_count })
+    }
+    // Body meshes.
+    let body_tri_counts = Vec.with_capacity<u64>(args.bodies.len())
+    let body_names = Vec.with_capacity<str>(args.bodies.len())
+    for bi in 0u64..args.bodies.len() {
+        let b = args.bodies[bi]
+        let .Some(bmi) = garment_cloth_soft_mesh_for(st, b.id) else {
+            fail err_invalid("garment body mesh index")
+        }
+        let bmesh = st.meshes[bmi].clone()
+        let bmat = garment_cloth_soft_object_mat(st, b.id)
+        let bname = bmesh.name.clone()
+        let bpos = garment_cloth_soft_mesh_world_positions(bmesh, bmat)
+        for pi in 0u64..bpos.len() {
+            let p = bpos[pi]
+            if !(std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])
+                && std.f32.abs(p[0u64]) <= 1e6f32 && std.f32.abs(p[1u64]) <= 1e6f32 && std.f32.abs(p[2u64]) <= 1e6f32) {
+                fail err_invalid("invalid positions or changing topology")
+            }
+        }
+        if (bmesh.indices.len() % 3u64) != 0u64 {
+            fail err_invalid("triangle index out of range")
+        }
+        let btris = bmesh.indices.len() / 3u64
+        for ti in 0u64..bmesh.indices.len() {
+            if bmesh.indices[ti].to_u64() >= bpos.len() {
+                fail err_invalid("triangle index out of range")
+            }
+        }
+        body_tri_counts.push(btris)
+        body_names.push(bname)
+    }
+    // Config, wind, ties, attachments and bodies validation.
+    let w = args.wind
+    let wind_ok = std.f32.is_finite(w.velocity[0u64]) && std.f32.is_finite(w.velocity[1u64]) && std.f32.is_finite(w.velocity[2u64])
+        && std.f32.is_finite(w.gust) && w.gust >= 0.0f32
+        && std.f32.is_finite(w.turbulence) && w.turbulence >= 0.0f32
+        && std.f32.is_finite(w.eddy) && w.eddy > 0.0f32
+    if !wind_ok {
+        fail err_invalid("invalid wind")
+    }
+    let cfg = args.cfg
+    let cfg_ok = std.f32.is_finite(cfg.fps) && cfg.fps > 0.0f32
+        && std.f32.is_finite(cfg.gravity[0u64]) && std.f32.is_finite(cfg.gravity[1u64]) && std.f32.is_finite(cfg.gravity[2u64])
+        && cfg.damping >= 0.0f32 && cfg.air_density >= 0.0f32
+    if !cfg_ok {
+        fail err_invalid("invalid cloth settings")
+    }
+    for ti in 0u64..args.ties.len() {
+        let t = args.ties[ti]
+        if !(t.t >= 0.0f32 && t.t <= 1.0f32)
+            || !(std.f32.is_finite(t.rest_length) && t.rest_length >= 0.0f32)
+            || !(t.stiffness >= 0.0f32) {
+            fail err_invalid("invalid garment tie")
+        }
+    }
+    for ti in 0u64..args.ties.len() {
+        let t = args.ties[ti]
+        let ga = built[t.garment_a.to_u64()]
+        let gb = built[t.garment_b.to_u64()]
+        if t.vertex_a.to_u64() >= ga.verts
+            || t.vertex_b[0u64].to_u64() >= gb.verts
+            || t.vertex_b[1u64].to_u64() >= gb.verts {
+            fail err_invalid("garment tie names an unknown vertex")
+        }
+    }
+    for ai in 0u64..args.attachments.len() {
+        let a = args.attachments[ai]
+        let g = built[a.garment.to_u64()]
+        if a.body.to_u64() >= body_tri_counts.len() {
+            fail err_invalid("garment '${g.name}': attachment names an unknown body")
+        }
+        if a.triangle.to_u64() >= body_tri_counts[a.body.to_u64()] {
+            fail err_invalid("garment '${g.name}': attachment names an unknown body triangle")
+        }
+    }
+    for bi in 0u64..args.bodies.len() {
+        let b = args.bodies[bi]
+        if !(b.friction >= 0.0f32) || !(b.gap >= 0.0f32) {
+            fail err_invalid("body '${body_names[bi]}' has an invalid value")
+        }
+    }
+    for ai in 0u64..args.attachments.len() {
+        let a = args.attachments[ai]
+        let g = built[a.garment.to_u64()]
+        let sum = a.barycentric[0u64] + a.barycentric[1u64] + a.barycentric[2u64]
+        let ok = a.vertex.to_u64() < g.verts
+            && std.f32.is_finite(a.barycentric[0u64]) && std.f32.is_finite(a.barycentric[1u64]) && std.f32.is_finite(a.barycentric[2u64])
+            && std.f32.abs(sum - 1.0f32) <= 1e-2f32
+            && std.f32.is_finite(a.offset)
+            && std.f32.is_finite(a.normal_stiffness) && a.normal_stiffness >= 0.0f32
+            && std.f32.is_finite(a.tangent_stiffness) && a.tangent_stiffness >= 0.0f32
+        if !ok {
+            fail err_invalid("garment '${g.name}': invalid attachment on vertex ${a.vertex}")
+        }
+    }
+    let idx = st.garments.len()
+    if idx > std.u32.MAX.to_u64() {
+        fail err_invalid("garment count")
+    }
+    let total_v: u64 = 0u64
+    let total_t: u64 = 0u64
+    let mesh_ids = Vec.with_capacity<u32>(garment_count)
+    for gi in 0u64..garment_count {
+        total_v += built[gi].verts
+        total_t += built[gi].tris
+        mesh_ids.push(garment_cloth_soft_canonical_object_id(st, args.garments[gi].id))
+    }
+    let stats = BaGarmentStats {
+        frame: 0u32,
+        vertices: total_v.to_u32(),
+        triangles: total_t.to_u32(),
+        solved: 0u32,
+        loaded: 0u32,
+        damaged: 0u32,
+        crossings: 0u32,
+        inside: 0u32,
+        warp: [0.0f32, 0.0f32],
+        weft: [0.0f32, 0.0f32],
+        solve_ms: 0.0f32,
+    }
+    let source_id = st.alloc_id()?
+    let cache = match args.cache_dir { .Some(s) => Option<str>.Some(s.clone()), .None => Option<str>.None }
+    let spec = GarmentSpec {
+        garments: args.garments.clone(),
+        materials: args.materials.clone(),
+        zones: args.zones.clone(),
+        seams: args.seams.clone(),
+        creases: args.creases.clone(),
+        chambers: args.chambers.clone(),
+        bodies: args.bodies.clone(),
+        attachments: args.attachments.clone(),
+        ties: args.ties.clone(),
+        collision_pairs: args.disabled.clone(),
+        wind: Option<BaGarmentWind>.Some(args.wind),
+        pins: args.weights.clone(),
+        face_materials: args.indices.clone(),
+        resume_dir: cache.clone(),
+    }
+    let src = GarmentSource {
+        id: source_id,
+        config: cfg,
+        stats: stats,
+        mesh_ids: mesh_ids,
+        cache_dir: cache,
+        frames: Map.new<u32, Vec<Vec<[f32; 3]>>>(),
+        spec: Option<GarmentSpec>.Some(spec),
+    }
+    solve_garment_source(mut src)?
+    st.garments.push(src)
+    st.edited = true
+    idx.to_u32()
+}
+
+/// Solve a registered garment source's complete GarmentSpec into stats and frames.
+pub fn solve_garment_source(mut src: GarmentSource) needs { SimBackend } fails { FfiError } {
+    let solved = try SimBackend.solve_garment_system(src)
+    match solved {
+        .Ok(res) => {
+            src.stats = res.stats
+            let frames = Map.new<u32, Vec<Vec<[f32; 3]>>>()
+            for i in 0u64..res.frames.len() {
+                let frame = res.frames[i].0
+                let poses = res.frames[i].1.clone()
+                frames.insert(frame, poses)
+            }
+            src.frames = frames
+        },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_garments_ex(
+    scene: u64,
+    cfg: u64,
+    garments: u64,
+    garment_count: u64,
+    materials: u64,
+    material_count: u64,
+    zones: u64,
+    zone_count: u64,
+    seams: u64,
+    seam_count: u64,
+    creases: u64,
+    crease_count: u64,
+    chambers: u64,
+    chamber_count: u64,
+    bodies: u64,
+    body_count: u64,
+    attachments: u64,
+    attachment_count: u64,
+    ties: u64,
+    tie_count: u64,
+    disabled_collisions: u64,
+    disabled_collision_count: u64,
+    wind: u64,
+    weights: u64,
+    weight_count: u64,
+    indices: u64,
+    index_count: u64,
+    names: u64,
+    cache_dir: u64,
+    out: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    check_ptr(out, 4u64)?
+    check_ptr(cfg, 4u64)?
+    let cfg_size = raw_read_u32(cfg)
+    if cfg_size.to_u64() != 48u64 {
+        fail err_invalid("BaGarmentConfig has an unknown size")
+    }
+    let cfg_val = read_BaGarmentConfig(cfg)?
+    let materials_vec = read_BaGarmentMaterial_slice(materials, material_count)?
+    let wind_val = if wind == 0u64 {
+        BaGarmentWind {
+            velocity: [0.0f32, 0.0f32, 0.0f32],
+            gust: 0.0f32,
+            turbulence: 0.0f32,
+            eddy: 0.5f32,
+            seed: 1u32,
+        }
+    } else {
+        read_BaGarmentWind(wind)?
+    }
+    let garments_vec = read_BaGarment_slice(garments, garment_count)?
+    let zones_vec = read_BaGarmentZone_slice(zones, zone_count)?
+    let seams_vec = read_BaGarmentSeam_slice(seams, seam_count)?
+    let creases_vec = read_BaGarmentCrease_slice(creases, crease_count)?
+    let chambers_vec = read_BaGarmentChamber_slice(chambers, chamber_count)?
+    let bodies_vec = read_BaGarmentBody_slice(bodies, body_count)?
+    let attachments_vec = read_BaGarmentAttachment_slice(attachments, attachment_count)?
+    let ties_vec = read_BaGarmentTie_slice(ties, tie_count)?
+    let disabled_vec = read_BaGarmentCollisionPair_slice(disabled_collisions, disabled_collision_count)?
+    let weights_vec = read_f32_slice(weights, weight_count)?
+    let indices_vec = read_u32_slice(indices, index_count)?
+    let names_vec = Vec.new<str>()
+    if names != 0u64 {
+        let names_text = read_text(names)?
+        for line in names_text.lines() {
+            names_vec.push(line.clone())
+        }
+    }
+    let cache_opt = if cache_dir == 0u64 {
+        Option<str>.None
+    } else {
+        Option<str>.Some(read_path_text(cache_dir)?)
+    }
+    if garments_vec.is_empty() {
+        fail err_invalid("no garment given")
+    }
+    let gcount = garments_vec.len()
+    for i in 0u64..gcount {
+        if garments_vec[i].struct_size.to_u64() != 72u64 {
+            fail err_invalid("BaGarment has an unknown size")
+        }
+    }
+    for i in 0u64..attachments_vec.len() {
+        if attachments_vec[i].struct_size.to_u64() != 44u64 {
+            fail err_invalid("BaGarmentAttachment has an unknown size")
+        }
+    }
+    for i in 0u64..ties_vec.len() {
+        if ties_vec[i].struct_size.to_u64() != 36u64 {
+            fail err_invalid("BaGarmentTie has an unknown size")
+        }
+    }
+    for i in 0u64..disabled_vec.len() {
+        if disabled_vec[i].struct_size.to_u64() != 12u64 {
+            fail err_invalid("BaGarmentCollisionPair has an unknown size")
+        }
+    }
+    for i in 0u64..zones_vec.len() {
+        let owner = zones_vec[i].garment
+        if owner.to_u64() >= gcount { fail err_invalid("there is no garment $owner") }
+    }
+    for i in 0u64..seams_vec.len() {
+        let owner = seams_vec[i].garment
+        if owner.to_u64() >= gcount { fail err_invalid("there is no garment $owner") }
+    }
+    for i in 0u64..creases_vec.len() {
+        let owner = creases_vec[i].garment
+        if owner.to_u64() >= gcount { fail err_invalid("there is no garment $owner") }
+    }
+    for i in 0u64..chambers_vec.len() {
+        let owner = chambers_vec[i].garment
+        if owner.to_u64() >= gcount { fail err_invalid("there is no garment $owner") }
+    }
+    for i in 0u64..attachments_vec.len() {
+        let owner = attachments_vec[i].garment
+        if owner.to_u64() >= gcount { fail err_invalid("there is no garment $owner") }
+    }
+    for i in 0u64..ties_vec.len() {
+        let ta = ties_vec[i].garment_a
+        if ta.to_u64() >= gcount { fail err_invalid("there is no garment $ta") }
+        let tb = ties_vec[i].garment_b
+        if tb.to_u64() >= gcount { fail err_invalid("there is no garment $tb") }
+    }
+    let seen = Map.new<u32, u8>()
+    for i in 0u64..gcount {
+        let id = garments_vec[i].id
+        if seen.contains(id) {
+            fail err_invalid("a mesh can be only one garment")
+        }
+        seen.insert(id, 1u8)
+    }
+    for i in 0u64..bodies_vec.len() {
+        let id = bodies_vec[i].id
+        if seen.contains(id) {
+            fail err_invalid("a body is given twice or is a garment of the same solve")
+        }
+        seen.insert(id, 1u8)
+    }
+    if cfg_val.last_frame >= 2147483646u32 {
+        fail err_invalid("last_frame is outside the scene limits")
+    }
+    let args = garment_cloth_soft_args {
+        cfg: cfg_val,
+        garments: garments_vec,
+        materials: materials_vec,
+        zones: zones_vec,
+        seams: seams_vec,
+        creases: creases_vec,
+        chambers: chambers_vec,
+        bodies: bodies_vec,
+        attachments: attachments_vec,
+        ties: ties_vec,
+        disabled: disabled_vec,
+        wind: wind_val,
+        weights: weights_vec,
+        indices: indices_vec,
+        names: names_vec,
+        cache_dir: cache_opt,
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try garment_cloth_soft_scene_garments_inner(mut st, args)
+    scene_put(s_idx, s_bid, move st)
+    let index = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out, index)?
+}
+
+pub fn impl_ba_scene_garments(
+    scene: u64,
+    cfg: u64,
+    garments: u64,
+    garment_count: u64,
+    materials: u64,
+    material_count: u64,
+    zones: u64,
+    zone_count: u64,
+    seams: u64,
+    seam_count: u64,
+    creases: u64,
+    crease_count: u64,
+    chambers: u64,
+    chamber_count: u64,
+    bodies: u64,
+    body_count: u64,
+    wind: u64,
+    weights: u64,
+    weight_count: u64,
+    indices: u64,
+    index_count: u64,
+    names: u64,
+    cache_dir: u64,
+    out: u64,
+) needs { std.Unsafe, FfiOs, SimBackend } fails { FfiError } {
+    impl_ba_scene_garments_ex(
+        scene, cfg, garments, garment_count, materials, material_count,
+        zones, zone_count, seams, seam_count, creases, crease_count,
+        chambers, chamber_count, bodies, body_count,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        wind, weights, weight_count, indices, index_count, names, cache_dir, out,
+    )?
+}
+
+pub fn impl_ba_scene_garment_stats(scene: u64, index: u32, stats: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(stats, 4u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res: Result<BaGarmentStats, FfiError> = if index.to_u64() < st.garments.len() {
+        .Ok(st.garments[index.to_u64()].stats)
+    } else {
+        .Err(err_invalid("garment index"))
+    }
+    scene_put(s_idx, s_bid, move st)
+    let found = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_BaGarmentStats(stats, found)?
+}

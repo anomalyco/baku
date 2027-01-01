@@ -1,0 +1,4014 @@
+// SPDX-License-Identifier: MIT
+namespace ba_ffi
+
+// ---- Shared test helpers ----
+
+priv fn actor_armature_sim_tests_cstr(s: str) -> u64 needs { FfiOs } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    let p = FfiOs.alloc(s.len() + 1u64)
+    FfiOs.copy_to_raw(p, b.view_of())
+    p
+}
+
+priv fn actor_armature_sim_tests_put_f32s(addr: u64, vals: [f32]) needs { std.Unsafe } {
+    let i = 0u64
+    while i < vals.len() {
+        raw_write_f32(addr + i * 4u64, vals[i])
+        i += 1u64
+    }
+}
+
+priv fn actor_armature_sim_tests_put_u32s(addr: u64, vals: [u32]) needs { std.Unsafe } {
+    let i = 0u64
+    while i < vals.len() {
+        raw_write_u32(addr + i * 4u64, vals[i])
+        i += 1u64
+    }
+}
+
+priv fn actor_armature_sim_tests_put_vec3s(addr: u64, vals: [[f32; 3]]) needs { std.Unsafe } {
+    let i = 0u64
+    while i < vals.len() {
+        let base = addr + i * 12u64
+        raw_write_f32(base, vals[i][0u64])
+        raw_write_f32(base + 4u64, vals[i][1u64])
+        raw_write_f32(base + 8u64, vals[i][2u64])
+        i += 1u64
+    }
+}
+
+priv fn actor_armature_sim_tests_put_vec6s(addr: u64, vals: [[f32; 6]]) needs { std.Unsafe } {
+    let i = 0u64
+    while i < vals.len() {
+        let base = addr + i * 24u64
+        let j = 0u64
+        while j < 6u64 {
+            raw_write_f32(base + j * 4u64, vals[i][j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn actor_armature_sim_tests_put_vec7s(addr: u64, vals: [[f32; 7]]) needs { std.Unsafe } {
+    let i = 0u64
+    while i < vals.len() {
+        let base = addr + i * 28u64
+        let j = 0u64
+        while j < 7u64 {
+            raw_write_f32(base + j * 4u64, vals[i][j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn actor_armature_sim_tests_vu32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32) | (b[off + 2u64].to_u32() << 16u32) | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn actor_armature_sim_tests_vu64(b: [u8], off: u64) -> u64 {
+    let acc: u64 = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        acc = acc | (b[off + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    acc
+}
+
+priv fn actor_armature_sim_tests_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn actor_armature_sim_tests_binding(entity: str, ext_id: str, ext_version: str, kind: str) -> ActorBinding {
+    ActorBinding {
+        entity: entity.clone(),
+        ext_id: ext_id.clone(),
+        ext_version: ext_version.clone(),
+        kind: kind.clone(),
+        flags: 0u32,
+        state: Vec.new<u8>(),
+        parts: Vec.new<(str, u32)>(),
+        hidden_parts: Vec.new<str>(),
+        deleted_parts: Vec.new<str>(),
+        look_overrides: Vec.new<(str, Vec<u8>)>(),
+        actor_hidden: false,
+        channels: Vec.new<ActorChannel>(),
+        bake_path: .None,
+        bake_info: .None,
+        last_eval: Vec.new<u8>(),
+    }
+}
+
+priv fn actor_armature_sim_tests_add_obj(mut st: SceneState, name: str, kind: u32) -> u32 fails { FfiError } {
+    let id = st.alloc_id()?
+    st.objects.push(SceneObject.new(id, name, kind, .None))
+    id
+}
+
+priv fn actor_armature_sim_tests_scene_drop(handle: u64) needs { FfiOs } {
+    match (try table_remove<SceneState>(SLOT_SCENES, handle)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn actor_armature_sim_tests_put_bones(
+    handle: u64,
+    object: u32,
+    names: [str],
+    parents: [i32],
+    heads: [[f32; 3]],
+    tails: [[f32; 3]],
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let n = names.len()
+    let names_len: u64 = 0u64
+    for i in 0u64..n {
+        names_len += names[i].len() + 1u64
+    }
+    let names_ptr = FfiOs.alloc(names_len)
+    defer FfiOs.free(names_ptr)
+    let b = std.bytes.Bytes.with_capacity(names_len)
+    let offs = Vec.with_capacity<u32>(n)
+    let lens = Vec.with_capacity<u32>(n)
+    let off: u64 = 0u64
+    for i in 0u64..n {
+        offs.push(off.to_u32())
+        lens.push(names[i].len().to_u32())
+        b.push_str(names[i])
+        b.push_byte(0u8)
+        off += names[i].len() + 1u64
+    }
+    FfiOs.copy_to_raw(names_ptr, b.view_of())
+    let defs_ptr = FfiOs.alloc(n * 40u64)
+    defer FfiOs.free(defs_ptr)
+    let i = 0u64
+    while i < n {
+        let def = BaBoneDef {
+            name_off: offs[i],
+            name_len: lens[i],
+            parent: parents[i],
+            head: heads[i],
+            tail: tails[i],
+            roll: 0.0f32,
+        }
+        write_BaBoneDef(defs_ptr + i * 40u64, def)?
+        i += 1u64
+    }
+    impl_ba_armature_put(handle, object, defs_ptr, n, names_ptr, names_len)?
+}
+
+priv fn actor_armature_sim_tests_eval_local(handle: u64, armature: str, frame: f32) -> Vec<(str, [f32; 16])> needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(handle)?
+    let res = try eval_armature_local(st, armature, frame)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn actor_armature_sim_tests_find_matrix(entries: [(str, [f32; 16])], name: str) -> [f32; 16] fails { FfiError } {
+    for i in 0u64..entries.len() {
+        if entries[i].0 == name {
+            return entries[i].1
+        }
+    }
+    fail err_invalid("missing bone matrix '$name'")
+}
+
+priv fn actor_armature_sim_tests_mat_point(m: [f32; 16], x: f32, y: f32, z: f32) -> [f32; 3] {
+    [
+        m[0u64] * x + m[4u64] * y + m[8u64] * z + m[12u64],
+        m[1u64] * x + m[5u64] * y + m[9u64] * z + m[13u64],
+        m[2u64] * x + m[6u64] * y + m[10u64] * z + m[14u64],
+    ]
+}
+
+priv fn actor_armature_sim_tests_mat_translation(m: [f32; 16]) -> [f32; 3] {
+    [m[12u64], m[13u64], m[14u64]]
+}
+
+priv fn actor_armature_sim_tests_dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    Vec3.from_arr(a).sub(Vec3.from_arr(b)).length()
+}
+
+priv fn actor_armature_sim_tests_solve_fullbody(
+    handle: u64,
+    object: u32,
+    frame: u32,
+    end_bone: str,
+    chain_len: u32,
+    target: [f32; 3],
+    pole: Option<[f32; 3]>,
+    iterations: u32,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let bone_ptr = actor_armature_sim_tests_cstr(end_bone)
+    defer FfiOs.free(bone_ptr)
+    let target_ptr = FfiOs.alloc(12u64)
+    defer FfiOs.free(target_ptr)
+    actor_armature_sim_tests_put_f32s(target_ptr, [target[0u64], target[1u64], target[2u64]])
+    let pole_ptr = FfiOs.alloc(12u64)
+    defer FfiOs.free(pole_ptr)
+    let pole_arg: u64 = if pole is .Some(p) {
+        actor_armature_sim_tests_put_f32s(pole_ptr, [p[0u64], p[1u64], p[2u64]])
+        pole_ptr
+    } else {
+        0u64
+    }
+    impl_ba_anim_solve_fullbody_ik(handle, object, frame, bone_ptr, chain_len, target_ptr, pole_arg, iterations)?
+}
+
+priv fn actor_armature_sim_tests_material(name: str) -> BaGarmentMaterial needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let name_ptr = actor_armature_sim_tests_cstr(name)
+    defer FfiOs.free(name_ptr)
+    let out = FfiOs.alloc(128u64)
+    defer FfiOs.free(out)
+    impl_ba_garment_material(name_ptr, out)?
+    read_BaGarmentMaterial(out)?
+}
+
+priv fn actor_armature_sim_tests_mat_eq(a: BaGarmentMaterial, b: BaGarmentMaterial) -> bool {
+    a.kg_m2 == b.kg_m2
+        && a.stretch[0u64] == b.stretch[0u64]
+        && a.stretch[1u64] == b.stretch[1u64]
+        && a.shear == b.shear
+        && a.poisson == b.poisson
+        && a.max_stretch[0u64] == b.max_stretch[0u64]
+        && a.max_stretch[1u64] == b.max_stretch[1u64]
+        && a.bend[0u64] == b.bend[0u64]
+        && a.bend[1u64] == b.bend[1u64]
+        && a.bend[2u64] == b.bend[2u64]
+        && a.bend_hardening == b.bend_hardening
+        && a.crease_angle == b.crease_angle
+        && a.crease_rate == b.crease_rate
+        && a.damping[0u64] == b.damping[0u64]
+        && a.damping[1u64] == b.damping[1u64]
+        && a.thickness == b.thickness
+        && a.friction[0u64] == b.friction[0u64]
+        && a.friction[1u64] == b.friction[1u64]
+        && a.body_friction[0u64] == b.body_friction[0u64]
+        && a.body_friction[1u64] == b.body_friction[1u64]
+        && a.drag == b.drag
+        && a.skin_drag == b.skin_drag
+        && a.lift == b.lift
+}
+
+priv fn actor_armature_sim_tests_mock_counter_get() -> u64 needs { FfiOs } {
+    FfiOs.slot_get(15u32)
+}
+
+priv fn actor_armature_sim_tests_mock_reset() needs { FfiOs } {
+    let cur = FfiOs.slot_get(15u32)
+    let _ = FfiOs.slot_cas(15u32, cur, 0u64)
+}
+
+priv fn actor_armature_sim_tests_mock_bump() -> u64 needs { FfiOs } {
+    let cur = FfiOs.slot_get(15u32)
+    let _ = FfiOs.slot_cas(15u32, cur, cur + 1u64)
+    cur + 1u64
+}
+
+priv layer actor_armature_sim_tests_extmock: ExtBackend needs { FfiOs } {
+    fn discover(root: str) -> Vec<ExtInfo> fails { FfiError } {
+        let out = Vec.new<ExtInfo>()
+        out.push(ExtInfo {
+            id: "disc_ext",
+            version: "1.0",
+            path: root.clone(),
+            abi_version: 1u32,
+            flags: 0u32,
+            loaded: true,
+        })
+        out
+    }
+    fn load(path: str) -> ExtInfo fails { FfiError } {
+        ExtInfo {
+            id: "mock_ext",
+            version: "2.0",
+            path: path.clone(),
+            abi_version: 3u32,
+            flags: 1u32,
+            loaded: true,
+        }
+    }
+    fn call(ext_id: str, op: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = op
+        let _ = scene_handle
+        let _ = payload
+        let _ = actor_armature_sim_tests_mock_bump()
+        let b = std.bytes.Bytes.with_capacity(6u64)
+        b.push_byte(7u8)
+        b.push_byte(8u8)
+        b.push_byte(9u8)
+        b.push_byte(10u8)
+        b.push_byte(11u8)
+        b.push_byte(12u8)
+        std.bytes.Bytes.into_vec(move b)
+    }
+    fn library(ext_id: str, query: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = query
+        fail err_backend_unwired("ba_ext", "library")
+    }
+    fn actor_eval_v3(ext_id: str, binding: ActorBinding, frame: f32, flags: u32) -> Vec<u8> fails { FfiError } {
+        let _ = frame
+        let marker: u8 = if ext_id == "rig.eval" {
+            1u8
+        } else if ext_id == "rig.eval2" {
+            2u8
+        } else {
+            3u8
+        }
+        let b = std.bytes.Bytes.with_capacity(4u64)
+        b.push_byte(0xA1u8)
+        b.push_byte(marker)
+        b.push_byte((flags & 255u32).to_u8())
+        b.push_byte(binding.state.len().to_u8())
+        std.bytes.Bytes.into_vec(move b)
+    }
+    fn actor_apply(ext_id: str, binding: ActorBinding, payload: [u8], flags: u32) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = binding
+        let _ = payload
+        let _ = flags
+        fail err_backend_unwired("ba_ext", "actor_apply")
+    }
+    fn eval(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = scene_handle
+        payload.to_vec()
+    }
+    fn panel(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = scene_handle
+        payload.to_vec()
+    }
+    fn overlay(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = scene_handle
+        payload.to_vec()
+    }
+    fn validate_slot(slot_id: str, bytes: [u8]) -> () fails { FfiError } {
+        let _ = bytes
+        let _ = actor_armature_sim_tests_mock_bump()
+        if slot_id == "bad_slot" {
+            fail err_invalid("slot '$slot_id' was rejected by the mock ExtBackend")
+        }
+    }
+    fn describe_evaluator(eval_id: str) -> EvaluatorDesc fails { FfiError } {
+        if eval_id == "rig.eval" {
+            let d = Vec.new<u8>()
+            d.push(4u8)
+            d.push(5u8)
+            return EvaluatorDesc {
+                eval_id: eval_id.clone(),
+                ext_id: "rig.ext",
+                ext_version: "1.2",
+                slot_id: "slotA",
+                default_state: d,
+                flags: 0x80u32,
+            }
+        }
+        if eval_id == "rig.eval2" {
+            let d = Vec.new<u8>()
+            d.push(9u8)
+            d.push(10u8)
+            return EvaluatorDesc {
+                eval_id: eval_id.clone(),
+                ext_id: "rig2.ext",
+                ext_version: "2.0",
+                slot_id: "slotB",
+                default_state: d,
+                flags: 4u32,
+            }
+        }
+        fail err_invalid("evaluator '$eval_id' is not registered")
+    }
+}
+
+priv layer actor_armature_sim_tests_simmock: SimBackend {
+    fn gpu_available() -> bool { false }
+    fn wake_step(config: BaWakeConfig, props: [BaProp], t_ns: u64) -> WakeFrame fails { FfiError } {
+        let _ = config
+        let _ = props
+        let _ = t_ns
+        fail err_backend_unwired("mock_sim", "wake_step")
+    }
+    fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("mock_sim", "solve_liquid_frame")
+    }
+    fn export_smoke_vdb(source: SmokeSource, frame: u32) -> Vec<u8> fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("mock_sim", "export_smoke_vdb")
+    }
+    fn solve_snow(config: BaSnowConfig, mat: BaSnowMaterial, cache_dir: Option<str>) -> (BaSnowStats, Vec<u8>) fails { FfiError } {
+        let _ = config
+        let _ = mat
+        let _ = cache_dir
+        fail err_backend_unwired("mock_sim", "solve_snow")
+    }
+    fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("mock_sim", "solve_snow_frame")
+    }
+    fn solve_cloth_raw(input: BaClothRawInput, flags: u32) -> Vec<f32> fails { FfiError } {
+        let _ = input
+        let _ = flags
+        fail err_backend_unwired("mock_sim", "solve_cloth_raw")
+    }
+    fn solve_cloth_folds_raw(input: BaClothRawInput, hinges: [BaClothBendHinge]) -> Vec<f32> fails { FfiError } {
+        let _ = input
+        let _ = hinges
+        fail err_backend_unwired("mock_sim", "solve_cloth_folds_raw")
+    }
+    fn solve_scene_cloth(req: SceneClothRequest) -> Vec<(u32, Vec<[f32; 3]>)> fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("mock_sim", "solve_scene_cloth")
+    }
+    fn solve_scene_soft(req: SceneSoftRequest) -> Vec<(u32, Vec<[f32; 3]>)> fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("mock_sim", "solve_scene_soft")
+    }
+    fn solve_soft_step_raw(input: BaSoftRawInput) -> Vec<f32> fails { FfiError } {
+        let _ = input
+        fail err_backend_unwired("mock_sim", "solve_soft_step_raw")
+    }
+    fn solve_soft_layer_raw(layer_cfg: BaSoftLayer, payload: [u8]) -> Vec<f32> fails { FfiError } {
+        let _ = layer_cfg
+        let _ = payload
+        fail err_backend_unwired("mock_sim", "solve_soft_layer_raw")
+    }
+    fn solve_soft_skin_raw(points: [f32], faces: [u32], constraints: [BaSoftConstraint], capsules: [BaSoftCapsule]) -> Vec<f32> fails { FfiError } {
+        let _ = points
+        let _ = faces
+        let _ = constraints
+        let _ = capsules
+        fail err_backend_unwired("mock_sim", "solve_soft_skin_raw")
+    }
+    fn solve_hair_raw(input: BaHairRawInput) -> (Vec<f32>, BaHairSettleStats) fails { FfiError } {
+        let _ = input
+        fail err_backend_unwired("mock_sim", "solve_hair_raw")
+    }
+    fn solve_hair_op(req: HairSolveRequest) -> HairSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("mock_sim", "solve_hair_op")
+    }
+    fn solve_garments(config: BaGarmentConfig, count: u64, cache_dir: Option<str>) -> BaGarmentStats fails { FfiError } {
+        let _ = config
+        let _ = count
+        let _ = cache_dir
+        fail err_backend_unwired("mock_sim", "solve_garments")
+    }
+    fn solve_garment_system(source: GarmentSource) -> GarmentSolveResult fails { FfiError } {
+        match source.spec {
+            .Some(spec) => {
+                if spec.garments.is_empty() {
+                    fail err_invalid("mock solve_garment_system: GarmentSpec has no garments")
+                }
+                if spec.materials.is_empty() {
+                    fail err_invalid("mock solve_garment_system: GarmentSpec has no materials")
+                }
+            },
+            .None => fail err_invalid("mock solve_garment_system: GarmentSource lost its spec"),
+        }
+        let stats = BaGarmentStats {
+            frame: 5u32,
+            vertices: 4u32,
+            triangles: 2u32,
+            solved: 42u32,
+            loaded: 0u32,
+            damaged: 0u32,
+            crossings: 0u32,
+            inside: 0u32,
+            warp: [0.5f32, 0.0f32],
+            weft: [0.0f32, 0.5f32],
+            solve_ms: 1.25f32,
+        }
+        let frames = Vec.new<(u32, Vec<Vec<[f32; 3]>>)>()
+        let poses = Vec.new<Vec<[f32; 3]>>()
+        let verts = Vec.new<[f32; 3]>()
+        verts.push([1.0f32, 2.0f32, 3.0f32])
+        poses.push(verts)
+        frames.push((5u32, poses))
+        GarmentSolveResult { stats: stats, frames: frames }
+    }
+    fn solve_rigid(config: BaRigid, bodies: [BaBody]) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError } {
+        let _ = config
+        let _ = bodies
+        fail err_backend_unwired("mock_sim", "solve_rigid")
+    }
+    fn step_links(sim: LinksSim, step: BaLinksStep) -> (LinksSim, BaLinksStats) fails { FfiError } {
+        let _ = sim
+        let _ = step
+        fail err_backend_unwired("mock_sim", "step_links")
+    }
+    fn step_links_ex(sim: LinksSim, step: BaLinksStep, collider_verts: [f32], targets: [f32]) -> (LinksSim, BaLinksStats) fails { FfiError } {
+        if sim.body_points.is_empty() || sim.collider_tris.is_empty() {
+            fail err_invalid("mock step_links_ex: LinksSim lost body_points or collider_tris")
+        }
+        if collider_verts.len() != 6u64 {
+            fail err_invalid("mock step_links_ex: expected 6 collider floats, got ${collider_verts.len()}")
+        }
+        if targets.len() != 12u64 {
+            fail err_invalid("mock step_links_ex: expected 12 target floats, got ${targets.len()}")
+        }
+        let next = sim.clone()
+        next.collider_verts = collider_verts.to_vec()
+        next.last_targets = targets.to_vec()
+        let stats = BaLinksStats {
+            struct_size: 32u32,
+            substeps: step.substeps,
+            solves: 3u32,
+            contacts: 0u32,
+            stretch: 0.0f32,
+            penetration: 0.0f32,
+            speed: 0.0f32,
+            ms: 0.0f32,
+        }
+        (next, stats)
+    }
+    fn bake_actor(req: ActorBakeRequest) -> (BaActorBakeInfo, ActorBakeRecord) fails { FfiError } {
+        let rec = ActorBakeRecord {
+            path: "mock.bake.bsc",
+            key: 0x1122334455667788u64,
+            inputs: req.inputs_digest,
+            first: req.config.first,
+            last: req.config.last,
+        }
+        let info = BaActorBakeInfo {
+            baked: 1u32,
+            current: 1u32,
+            first: req.config.first,
+            last: req.config.last,
+            parts: 3u32,
+            reserved: 0u32,
+            bytes: 456u64,
+        }
+        (info, rec)
+    }
+}
+
+// ---- actor_codecs ----
+
+test "actor codecs BACT v2 round-trip corrupt magic and version" {
+    let b = actor_armature_sim_tests_binding("Hero", "rig.eval", "1.2", "legacy_slot")
+    b.flags = 0x80u32
+    b.slot_id = "slotA"
+    b.applied = 0x0102030405060708u64
+    b.state.push(1u8)
+    b.state.push(2u8)
+    b.state.push(3u8)
+    b.part_records.push(ActorPartRecord {
+        name: "Body",
+        object: "BodyObj",
+        kind: 0u32,
+        points: 3u32,
+        topology: 0x1122334455667788u64,
+        extras: 0x99aabbccddeeff00u64,
+        hidden: .Some(false),
+        look: .Some(0x12345678u64),
+    })
+    b.part_records.push(ActorPartRecord {
+        name: "Hair",
+        object: "HairCurves",
+        kind: 1u32,
+        points: 5u32,
+        topology: 0xa1b2c3d4e5f60718u64,
+        extras: 0x0102030405060708u64,
+        hidden: .Some(true),
+        look: .None,
+    })
+    b.deleted_records.push(("OldMesh", 0u32))
+    b.deleted_records.push(("OldCurves", 1u32))
+    b.actor_hidden_records.push(("Body", 0u32))
+    b.actor_hidden_records.push(("Hair", 1u32))
+    b.bake_record = .Some(ActorBakeRecord {
+        path: "/tmp/x.bsc",
+        key: 0x1122334455667788u64,
+        inputs: 0x8877665544332211u64,
+        first: 3i32,
+        last: 5i32,
+    })
+    let ch = ActorChannel {
+        name: "flex",
+        kind: 0u32,
+        value: Vec.new<f32>(),
+        text: "t",
+        keys: Vec.new<ActorChannelKey>(),
+    }
+    ch.value.push(0.5f32)
+    let key = ActorChannelKey { frame: 1.0f32, value: Vec.new<f32>(), interp: 1u32 }
+    key.value.push(0.25f32)
+    ch.keys.push(key)
+    b.channels.push(ch)
+    b.last_eval.push(9u8)
+    let enc = encode_bact_v2(b)?
+    let dec = decode_bact(enc.view_of())?
+    assert dec.entity == ""
+    assert dec.ext_id == "rig.eval"
+    assert dec.ext_version == ""
+    assert dec.slot_id == "slotA" && dec.kind == "slotA"
+    assert dec.applied == 0x0102030405060708u64
+    assert dec.state.is_empty() && dec.last_eval.is_empty()
+    assert dec.part_records.len() == 2u64
+    let r0 = dec.part_records[0u64].clone()
+    assert r0.name == "Body" && r0.object == "BodyObj" && r0.kind == 0u32
+    assert r0.points == 3u32 && r0.topology == 0x1122334455667788u64 && r0.extras == 0x99aabbccddeeff00u64
+    let .Some(r0_hidden) = r0.hidden else {
+        assert false
+        return
+    }
+    assert !r0_hidden
+    let .Some(r0_look) = r0.look else {
+        assert false
+        return
+    }
+    assert r0_look == 0x12345678u64
+    let r1 = dec.part_records[1u64].clone()
+    assert r1.name == "Hair" && r1.object == "HairCurves" && r1.kind == 1u32
+    assert r1.points == 5u32 && r1.topology == 0xa1b2c3d4e5f60718u64 && r1.extras == 0x0102030405060708u64
+    let .Some(r1_hidden) = r1.hidden else {
+        assert false
+        return
+    }
+    assert r1_hidden
+    assert r1.look.is_none()
+    assert dec.hidden_parts.len() == 1u64 && dec.hidden_parts[0u64] == "Hair"
+    assert dec.look_overrides.len() == 1u64 && dec.look_overrides[0u64].0 == "Body"
+    assert dec.look_overrides[0u64].1.len() == 8u64 && dec.look_overrides[0u64].1[0u64] == 0x78u8
+    assert dec.deleted_records.len() == 2u64
+    assert dec.deleted_records[0u64].0 == "OldMesh" && dec.deleted_records[0u64].1 == 0u32
+    assert dec.deleted_records[1u64].0 == "OldCurves" && dec.deleted_records[1u64].1 == 1u32
+    assert dec.deleted_parts.len() == 2u64 && dec.deleted_parts[0u64] == "OldMesh" && dec.deleted_parts[1u64] == "OldCurves"
+    assert dec.actor_hidden_records.len() == 2u64
+    assert dec.actor_hidden_records[0u64].0 == "Body" && dec.actor_hidden_records[0u64].1 == 0u32
+    assert dec.actor_hidden_records[1u64].0 == "Hair" && dec.actor_hidden_records[1u64].1 == 1u32
+    assert dec.actor_hidden
+    let .Some(dec_rec) = dec.bake_record else {
+        assert false
+        return
+    }
+    assert dec_rec.path == "/tmp/x.bsc"
+    assert dec_rec.key == 0x1122334455667788u64 && dec_rec.inputs == 0x8877665544332211u64
+    assert dec_rec.first == 3i32 && dec_rec.last == 5i32
+    let .Some(dec_path) = dec.bake_path else {
+        assert false
+        return
+    }
+    assert dec_path == "/tmp/x.bsc"
+    assert dec.channels.len() == 1u64 && dec.channels[0u64].name == "flex"
+    assert dec.channels[0u64].kind == 0u32
+    let b2 = actor_armature_sim_tests_binding("", "rig.eval", "", "slotB")
+    b2.slot_id = "slotB"
+    b2.applied = 77u64
+    b2.part_records.push(ActorPartRecord {
+        name: "Body",
+        object: "BodyObj",
+        kind: 0u32,
+        points: 0u32,
+        topology: 0u64,
+        extras: 0u64,
+        hidden: .None,
+        look: .Some(7u64),
+    })
+    b2.part_records.push(ActorPartRecord {
+        name: "Cape",
+        object: "CapeObj",
+        kind: 1u32,
+        points: 2u32,
+        topology: 0x44u64,
+        extras: 0x55u64,
+        hidden: .Some(true),
+        look: .None,
+    })
+    b2.deleted_records.push(("Gone", 1u32))
+    b2.actor_hidden_records.push(("Cape", 1u32))
+    let ch2 = ActorChannel {
+        name: "toggle",
+        kind: 3u32,
+        value: Vec.new<f32>(),
+        text: "",
+        keys: Vec.new<ActorChannelKey>(),
+    }
+    b2.channels.push(ch2)
+    let enc2 = encode_bact_v2(b2)?
+    let dec2 = decode_bact(enc2.view_of())?
+    assert dec2.entity == ""
+    assert dec2.ext_id == "rig.eval" && dec2.slot_id == "slotB" && dec2.kind == "slotB"
+    assert dec2.applied == 77u64
+    assert dec2.part_records.len() == 2u64
+    assert dec2.part_records[0u64].name == "Body" && dec2.part_records[0u64].kind == 0u32
+    assert dec2.part_records[1u64].name == "Cape" && dec2.part_records[1u64].object == "CapeObj" && dec2.part_records[1u64].kind == 1u32
+    assert dec2.hidden_parts.len() == 1u64 && dec2.hidden_parts[0u64] == "Cape"
+    assert dec2.deleted_records.len() == 1u64 && dec2.deleted_records[0u64].0 == "Gone" && dec2.deleted_records[0u64].1 == 1u32
+    assert dec2.actor_hidden_records.len() == 1u64 && dec2.actor_hidden_records[0u64].0 == "Cape"
+    assert dec2.actor_hidden
+    assert dec2.channels.len() == 1u64 && dec2.channels[0u64].name == "toggle" && dec2.channels[0u64].kind == 3u32
+    let bad_magic = enc2.clone()
+    bad_magic[0u64] = 0u8
+    let .Err(magic_err) = try decode_bact(bad_magic.view_of()) else {
+        assert false
+        return
+    }
+    assert magic_err.status == .InvalidArgument
+    let bad_ver = enc2.clone()
+    bad_ver[4u64] = 3u8
+    let .Err(ver_err) = try decode_bact(bad_ver.view_of()) else {
+        assert false
+        return
+    }
+    assert ver_err.status == .InvalidArgument
+    let bad_ver0 = enc2.clone()
+    bad_ver0[4u64] = 0u8
+    let .Err(ver0_err) = try decode_bact(bad_ver0.view_of()) else {
+        assert false
+        return
+    }
+    assert ver0_err.status == .InvalidArgument
+}
+
+test "actor codecs BAAF0001 round-trip and bad magic" {
+    let payload = Vec.new<u8>()
+    payload.push(0u8)
+    payload.push(1u8)
+    payload.push(2u8)
+    payload.push(255u8)
+    let p0 = Vec.new<[f32; 3]>()
+    p0.push([0.0f32, 0.0f32, 0.0f32])
+    p0.push([1.0f32, 2.0f32, 3.0f32])
+    p0.push([-4.5f32, 6.25f32, 7.5f32])
+    let p1 = Vec.new<[f32; 3]>()
+    p1.push([0.5f32, 0.5f32, 0.5f32])
+    let parts = Vec.new<BaafPart>()
+    parts.push(BaafPart { kind: 0u8, name: "HeroMesh", points: p0 })
+    parts.push(BaafPart { kind: 1u8, name: "HairCurves", points: p1 })
+    let enc = encode_baaf0001_canonical(payload.view_of(), parts.view_of())?
+    let (raw, decoded_parts) = decode_baaf0001_canonical(enc.view_of())?
+    assert raw.len() == 4u64
+    assert raw[0u64] == 0u8 && raw[1u64] == 1u8 && raw[2u64] == 2u8 && raw[3u64] == 255u8
+    assert decoded_parts.len() == 2u64
+    assert decoded_parts[0u64].kind == 0u8 && decoded_parts[0u64].name == "HeroMesh"
+    assert decoded_parts[0u64].points.len() == 3u64
+    assert decoded_parts[0u64].points[0u64][0u64] == 0.0f32 && decoded_parts[0u64].points[0u64][1u64] == 0.0f32
+    assert decoded_parts[0u64].points[0u64][2u64] == 0.0f32
+    assert decoded_parts[0u64].points[1u64][0u64] == 1.0f32 && decoded_parts[0u64].points[1u64][1u64] == 2.0f32
+    assert decoded_parts[0u64].points[1u64][2u64] == 3.0f32
+    assert decoded_parts[0u64].points[2u64][0u64] == -4.5f32 && decoded_parts[0u64].points[2u64][1u64] == 6.25f32
+    assert decoded_parts[0u64].points[2u64][2u64] == 7.5f32
+    assert decoded_parts[1u64].kind == 1u8 && decoded_parts[1u64].name == "HairCurves"
+    assert decoded_parts[1u64].points.len() == 1u64 && decoded_parts[1u64].points[0u64][0u64] == 0.5f32
+    let bad = enc.clone()
+    bad[0u64] = 88u8
+    let .Err(magic_err) = try decode_baaf0001_canonical(bad.view_of()) else {
+        assert false
+        return
+    }
+    assert magic_err.status == .InvalidArgument
+    let trailing = enc.clone()
+    trailing.push(0u8)
+    let .Err(trail_err) = try decode_baaf0001_canonical(trailing.view_of()) else {
+        assert false
+        return
+    }
+    assert trail_err.status == .InvalidArgument
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let nan_pts = Vec.new<[f32; 3]>()
+    nan_pts.push([nan, 0.0f32, 0.0f32])
+    let nan_parts = Vec.new<BaafPart>()
+    nan_parts.push(BaafPart { kind: 0u8, name: "Bad", points: nan_pts })
+    let .Err(nan_err) = try encode_baaf0001_canonical(payload.view_of(), nan_parts.view_of()) else {
+        assert false
+        return
+    }
+    assert nan_err.status == .InvalidArgument
+    let ok_pts = Vec.new<[f32; 3]>()
+    ok_pts.push([0.0f32, 0.0f32, 0.0f32])
+    let kind_parts = Vec.new<BaafPart>()
+    kind_parts.push(BaafPart { kind: 2u8, name: "BadKind", points: ok_pts })
+    let .Err(kind_err) = try encode_baaf0001_canonical(payload.view_of(), kind_parts.view_of()) else {
+        assert false
+        return
+    }
+    assert kind_err.status == .InvalidArgument
+}
+
+test "actor codecs BAEXTM01 codec round-trip and scene provenance helpers" {
+    let d1: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        d1[i] = (i + 1u64).to_u8()
+        i += 1u64
+    }
+    let zero: [u8; 32] = [0u8; 32]
+    let z_evals = Vec.new<str>()
+    z_evals.push("zeta.eval.b")
+    z_evals.push("zeta.eval.a")
+    z_evals.push("zeta.eval.b")
+    let z_rels = Vec.new<(str, str)>()
+    z_rels.push(("channel", "beta"))
+    z_rels.push(("build", "17"))
+    let a_evals = Vec.new<str>()
+    a_evals.push("alpha.single")
+    let a_rels = Vec.new<(str, str)>()
+    a_rels.push(("tag", "v0"))
+    let items = Vec.new<ExtensionProvenance>()
+    items.push(ExtensionProvenance {
+        ext_id: "zeta",
+        version: "2.0",
+        abi_version: 3u32,
+        digest: d1,
+        has_digest: true,
+        eval_ids: z_evals,
+        source: "https://src/zeta",
+        repository: "https://repo/zeta",
+        commit: "abc123",
+        releases: z_rels,
+    })
+    items.push(ExtensionProvenance {
+        ext_id: "alpha",
+        version: "1.0",
+        abi_version: 0u32,
+        digest: zero,
+        has_digest: false,
+        eval_ids: a_evals,
+        source: "src-alpha",
+        repository: "repo-alpha",
+        commit: "deadbeef",
+        releases: a_rels,
+    })
+    let codec = Baextm01Codec {}
+    let bytes = codec.encode_provenance(items.view_of())?
+    let decoded = codec.decode_provenance(bytes.view_of())?
+    assert decoded.len() == 2u64
+    assert decoded[0u64].ext_id == "alpha" && decoded[0u64].version == "1.0" && decoded[0u64].abi_version == 0u32
+    assert !decoded[0u64].has_digest
+    let zi = 0u64
+    while zi < 32u64 {
+        assert decoded[0u64].digest[zi] == 0u8
+        zi += 1u64
+    }
+    assert decoded[0u64].eval_ids.len() == 1u64 && decoded[0u64].eval_ids[0u64] == "alpha.single"
+    assert decoded[0u64].source == "src-alpha" && decoded[0u64].repository == "repo-alpha" && decoded[0u64].commit == "deadbeef"
+    assert decoded[0u64].releases.len() == 1u64
+    assert decoded[0u64].releases[0u64].0 == "tag" && decoded[0u64].releases[0u64].1 == "v0"
+    assert decoded[1u64].ext_id == "zeta" && decoded[1u64].version == "2.0" && decoded[1u64].abi_version == 3u32
+    assert decoded[1u64].has_digest
+    let k = 0u64
+    while k < 32u64 {
+        assert decoded[1u64].digest[k] == d1[k]
+        k += 1u64
+    }
+    assert decoded[1u64].eval_ids.len() == 2u64
+    assert decoded[1u64].eval_ids[0u64] == "zeta.eval.a" && decoded[1u64].eval_ids[1u64] == "zeta.eval.b"
+    assert decoded[1u64].source == "https://src/zeta" && decoded[1u64].repository == "https://repo/zeta"
+    assert decoded[1u64].commit == "abc123"
+    assert decoded[1u64].releases.len() == 2u64
+    assert decoded[1u64].releases[0u64].0 == "build" && decoded[1u64].releases[0u64].1 == "17"
+    assert decoded[1u64].releases[1u64].0 == "channel" && decoded[1u64].releases[1u64].1 == "beta"
+    let bad = bytes.clone()
+    bad[0u64] = 88u8
+    let .Err(codec_err) = try codec.decode_provenance(bad.view_of()) else {
+        assert false
+        return
+    }
+    assert codec_err.status == .InvalidArgument
+    let s = SceneState.new(.Document)
+    s.actors.push(actor_armature_sim_tests_binding("HeroA", "alpha.ext", "1.0", "slot"))
+    s.actors.push(actor_armature_sim_tests_binding("HeroB", "beta.ext", "2.0", "slot"))
+    s.actors.push(actor_armature_sim_tests_binding("HeroC", "alpha.ext", "9.9", "slot"))
+    let ed: [u8; 32] = [0u8; 32]
+    let di = 0u64
+    while di < 32u64 {
+        ed[di] = 5u8
+        di += 1u64
+    }
+    let ed_evals = Vec.new<str>()
+    ed_evals.push("alpha.eval")
+    let ed_rels = Vec.new<(str, str)>()
+    ed_rels.push(("channel", "stable"))
+    s.extensions.push(ExtensionProvenance {
+        ext_id: "alpha.ext",
+        version: "1.0",
+        abi_version: 7u32,
+        digest: ed,
+        has_digest: true,
+        eval_ids: ed_evals,
+        source: "src-alpha-ext",
+        repository: "repo-alpha-ext",
+        commit: "cafe",
+        releases: ed_rels,
+    })
+    let reqs = required_extensions(s)?
+    assert reqs.len() == 2u64
+    assert reqs[0u64].ext_id == "alpha.ext" && reqs[0u64].version == "1.0" && reqs[0u64].abi_version == 7u32
+    assert reqs[0u64].has_digest && reqs[0u64].source == "src-alpha-ext" && reqs[0u64].commit == "cafe"
+    assert reqs[1u64].ext_id == "beta.ext" && reqs[1u64].version == "2.0" && reqs[1u64].abi_version == BA_HOST_ABI_VERSION
+    assert !reqs[1u64].has_digest
+    assert reqs[1u64].digest[0u64] == 0u8 && reqs[1u64].digest[31u64] == 0u8
+    assert reqs[0u64].digest[0u64] == 5u8
+    let entities = bound_entities(s)
+    assert entities.len() == 3u64 && entities[0u64] == "HeroA" && entities[1u64] == "HeroB" && entities[2u64] == "HeroC"
+    record_scene_extensions(mut s)?
+    assert s.edited
+    assert s.extensions.len() == 2u64 && s.extensions[1u64].ext_id == "beta.ext"
+    assert s.extensions[0u64].has_digest && !s.extensions[1u64].has_digest
+    s.edited = false
+    record_scene_extensions(mut s)?
+    assert !s.edited
+    s.actors.push(actor_armature_sim_tests_binding("HeroD", "gamma.ext", "4.0", "slot"))
+    record_scene_extensions(mut s)?
+    assert s.edited
+    assert s.extensions.len() == 3u64
+    assert s.extensions[2u64].ext_id == "gamma.ext" && s.extensions[2u64].version == "4.0"
+    assert !s.extensions[2u64].has_digest
+    let loaded = Vec.new<ExtInfo>()
+    loaded.push(ExtInfo { id: "alpha.ext", version: "1.0", path: "", abi_version: 7u32, flags: 0u32, loaded: true })
+    loaded.push(ExtInfo { id: "beta.ext", version: "2.0", path: "", abi_version: 3u32, flags: 0u32, loaded: true })
+    loaded.push(ExtInfo { id: "gamma.ext", version: "4.0", path: "", abi_version: 3u32, flags: 0u32, loaded: true })
+    verify_bound_evaluators(s, loaded.view_of())?
+    loaded[1u64].loaded = false
+    let .Err(loaded_err) = try verify_bound_evaluators(s, loaded.view_of()) else {
+        assert false
+        return
+    }
+    assert loaded_err.status == .InvalidArgument
+    loaded[1u64].loaded = true
+    loaded[1u64].id = "other.ext"
+    let .Err(missing_err) = try verify_bound_evaluators(s, loaded.view_of()) else {
+        assert false
+        return
+    }
+    assert missing_err.status == .InvalidArgument
+}
+
+test "actor codecs BSC1 v2 header round-trip corrupt and sampling" {
+    let part0 = Bsc1Part { name: "cloth", points: 2u32, topology: 0u64, kind: Bsc1PartKind.Mesh }
+    let part1 = Bsc1Part { name: "body", points: 1u32, topology: 0xABu64, kind: Bsc1PartKind.Body }
+    let parts = Vec.new<Bsc1Part>()
+    parts.push(part0)
+    parts.push(part1)
+    let data = Vec.new<f32>()
+    // frame 0: mesh verts (0,0,0),(1,0,0); body pos (0,0,0) quat identity
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(1.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(1.0f32)
+    // frame 1: mesh verts (2,0,0),(3,0,0); body pos (2,0,0) quat 90deg about z
+    data.push(2.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(3.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(2.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.70710678f32)
+    data.push(0.70710678f32)
+    // frame 2: mesh verts (4,0,0),(5,0,0); body pos (4,0,0) quat 180deg about z
+    data.push(4.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(5.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(4.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(0.0f32)
+    data.push(1.0f32)
+    data.push(0.0f32)
+    let cache = Bsc1Cache {
+        header: Bsc1Header.new(0x1122334455667788u64, 10i32, 3u32, 13u32, 2u32),
+        parts: parts,
+        data: data,
+    }
+    let enc = encode_bsc1_v2(cache)?
+    assert enc.len() >= 40u64
+    assert actor_armature_sim_tests_vu32(enc.view_of(), 0u64) == 0x31435342u32
+    assert actor_armature_sim_tests_vu32(enc.view_of(), 4u64) == 2u32
+    assert actor_armature_sim_tests_vu64(enc.view_of(), 8u64) == 0x1122334455667788u64
+    assert actor_armature_sim_tests_vu32(enc.view_of(), 16u64) == 10u32
+    assert actor_armature_sim_tests_vu32(enc.view_of(), 20u64) == 3u32
+    assert actor_armature_sim_tests_vu32(enc.view_of(), 24u64) == 13u32
+    assert actor_armature_sim_tests_vu32(enc.view_of(), 28u64) == 2u32
+    let data_start = actor_armature_sim_tests_vu64(enc.view_of(), 32u64)
+    assert data_start >= 40u64
+    assert enc.len() == data_start + 3u64 * 13u64 * 4u64
+    let dec = decode_bsc1_v2(enc.view_of())?
+    assert dec.header.key == 0x1122334455667788u64
+    assert dec.header.first == 10i32 && dec.header.frames == 3u32
+    assert dec.header.frame_floats == 13u32 && dec.header.parts == 2u32
+    assert dec.header.data_start == data_start
+    assert dec.parts.len() == 2u64 && dec.parts[0u64].name == "cloth" && dec.parts[1u64].name == "body"
+    assert dec.data.len() == 39u64
+    assert dec.data[0u64] == 0.0f32 && dec.data[6u64] == 0.0f32 && dec.data[19u64] == 2.0f32 && dec.data[32u64] == 4.0f32
+    let f0 = sample_bsc1_v2_frame(dec, 10.0f32)
+    assert f0.len() == 13u64
+    assert f0[0u64] == 0.0f32 && f0[3u64] == 1.0f32 && f0[6u64] == 0.0f32
+    assert f0[9u64] == 0.0f32 && f0[10u64] == 0.0f32 && f0[11u64] == 0.0f32 && f0[12u64] == 1.0f32
+    let f1 = sample_bsc1_v2_frame(dec, 11.0f32)
+    assert f1[0u64] == 2.0f32 && f1[3u64] == 3.0f32 && f1[6u64] == 2.0f32
+    assert actor_armature_sim_tests_near(f1[11u64], 0.70710678f32, 1e-5f32)
+    assert actor_armature_sim_tests_near(f1[12u64], 0.70710678f32, 1e-5f32)
+    let f_mid = sample_bsc1_v2_frame(dec, 10.5f32)
+    assert actor_armature_sim_tests_near(f_mid[0u64], 1.0f32, 1e-5f32)
+    assert actor_armature_sim_tests_near(f_mid[3u64], 2.0f32, 1e-5f32)
+    assert actor_armature_sim_tests_near(f_mid[6u64], 1.0f32, 1e-5f32)
+    assert actor_armature_sim_tests_near(f_mid[11u64], 0.38268343f32, 1e-4f32)
+    assert actor_armature_sim_tests_near(f_mid[12u64], 0.92387953f32, 1e-4f32)
+    let qlen = std.f32.sqrt(f_mid[9u64] * f_mid[9u64] + f_mid[10u64] * f_mid[10u64] + f_mid[11u64] * f_mid[11u64] + f_mid[12u64] * f_mid[12u64])
+    assert actor_armature_sim_tests_near(qlen, 1.0f32, 1e-5f32)
+    let f_end = sample_bsc1_v2_frame(dec, 12.0f32)
+    assert f_end[0u64] == 4.0f32 && f_end[6u64] == 4.0f32 && f_end[11u64] == 1.0f32 && f_end[12u64] == 0.0f32
+    let f_after = sample_bsc1_v2_frame(dec, 50.0f32)
+    assert f_after[0u64] == 4.0f32 && f_after[6u64] == 4.0f32 && f_after[11u64] == 1.0f32
+    let f_before = sample_bsc1_v2_frame(dec, -50.0f32)
+    assert f_before[0u64] == 0.0f32 && f_before[6u64] == 0.0f32 && f_before[12u64] == 1.0f32
+    let short = enc.slice(0u64, enc.len() - 1u64)
+    let .Err(short_err) = try decode_bsc1_v2(short.view_of()) else {
+        assert false
+        return
+    }
+    assert short_err.status == .InvalidArgument
+    let long = enc.clone()
+    long.push(0u8)
+    let .Err(long_err) = try decode_bsc1_v2(long.view_of()) else {
+        assert false
+        return
+    }
+    assert long_err.status == .InvalidArgument
+    let bad = enc.clone()
+    bad[0u64] = 0u8
+    let .Err(bad_magic_err) = try decode_bsc1_v2(bad.view_of()) else {
+        assert false
+        return
+    }
+    assert bad_magic_err.status == .InvalidArgument
+    let bad_ver = enc.clone()
+    bad_ver[4u64] = 3u8
+    let .Err(bad_ver_err) = try decode_bsc1_v2(bad_ver.view_of()) else {
+        assert false
+        return
+    }
+    assert bad_ver_err.status == .InvalidArgument
+    let bad_float = enc.clone()
+    bad_float[data_start] = 0u8
+    bad_float[data_start + 1u64] = 0u8
+    bad_float[data_start + 2u64] = 0xc0u8
+    bad_float[data_start + 3u64] = 0x7fu8
+    let .Err(nan_dec_err) = try decode_bsc1_v2(bad_float.view_of()) else {
+        assert false
+        return
+    }
+    assert nan_dec_err.status == .InvalidArgument
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let nan_data = Vec.new<f32>()
+    for v in cache.data {
+        nan_data.push(v)
+    }
+    nan_data[0u64] = nan
+    let nan_cache = Bsc1Cache {
+        header: Bsc1Header.new(1u64, 10i32, 3u32, 13u32, 2u32),
+        parts: cache.parts.clone(),
+        data: nan_data,
+    }
+    let .Err(nan_enc_err) = try encode_bsc1_v2(nan_cache) else {
+        assert false
+        return
+    }
+    assert nan_enc_err.status == .InvalidArgument
+}
+
+test "actor codecs BSC1 v2 rejects huge part table" {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    b.push_u32_le(0x31435342u32)
+    b.push_u32_le(2u32)
+    b.push_u64_le(55u64)
+    bin_push_i32(mut b, 10i32)
+    b.push_u32_le(3u32)
+    b.push_u32_le(3u32)
+    b.push_u32_le(4294967295u32)
+    b.push_u64_le(40u64)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    assert raw.len() == 40u64
+    let .Err(err) = try decode_bsc1_v2(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert err.status == .InvalidArgument
+}
+
+priv fn actor_armature_sim_tests_bind(handle: u64, entity: str, eval_id: str) -> u32 needs { std.Unsafe, FfiOs, ExtBackend } fails { FfiError } {
+    let e = actor_armature_sim_tests_cstr(entity)
+    defer FfiOs.free(e)
+    let ev = actor_armature_sim_tests_cstr(eval_id)
+    defer FfiOs.free(ev)
+    let out = FfiOs.alloc(8u64)
+    defer FfiOs.free(out)
+    impl_ba_actor_bind(handle, e, ev, 0u64, 0u64, out)?
+    raw_read_u32(out)
+}
+
+priv fn actor_armature_sim_tests_channel_get(handle: u64, entity: str, name: str, frame: f32) -> BaChannelValue needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let e = actor_armature_sim_tests_cstr(entity)
+    defer FfiOs.free(e)
+    let n = actor_armature_sim_tests_cstr(name)
+    defer FfiOs.free(n)
+    let out = FfiOs.alloc(40u64)
+    defer FfiOs.free(out)
+    impl_ba_actor_channel_get(handle, e, n, frame, out)?
+    read_BaChannelValue(out)?
+}
+
+// ---- actor ----
+
+test "actor bind update parts and part lookup" {
+    provide { std.Unsafe, FfiOs, actor_armature_sim_tests_extmock } {
+        let st0 = SceneState.new(.EngineOwned)
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let e = actor_armature_sim_tests_cstr("Hero")
+        defer FfiOs.free(e)
+        let ev = actor_armature_sim_tests_cstr("rig.eval")
+        defer FfiOs.free(ev)
+        let state_ptr = FfiOs.alloc(3u64)
+        defer FfiOs.free(state_ptr)
+        raw_write_u8(state_ptr, 1u8)
+        raw_write_u8(state_ptr + 1u64, 2u8)
+        raw_write_u8(state_ptr + 2u64, 3u8)
+        let out = FfiOs.alloc(8u64)
+        defer FfiOs.free(out)
+        impl_ba_actor_bind(handle, e, ev, state_ptr, 3u64, out)?
+        assert raw_read_u32(out) == 1u32
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        let actor_count = st.actors.len()
+        let a_entity = st.actors[0u64].entity.clone()
+        let a_ext = st.actors[0u64].ext_id.clone()
+        let a_version = st.actors[0u64].ext_version.clone()
+        let a_kind = st.actors[0u64].kind.clone()
+        let a_slot = st.actors[0u64].slot_id.clone()
+        let a_flags = st.actors[0u64].flags
+        let a_state = st.actors[0u64].state.clone()
+        let a_last = st.actors[0u64].last_eval.clone()
+        let obj_count = st.objects.len()
+        let obj_id = st.objects[0u64].id
+        let obj_name = st.objects[0u64].name.clone()
+        let obj_kind = st.objects[0u64].kind
+        let slot_a_key = ext_state_idprop_key("slotA")
+        let slot_a_prop = st.objects[0u64].idprops.get_cloned(slot_a_key)
+        let stale_state = Vec.new<u8>()
+        stale_state.push(6u8)
+        stale_state.push(6u8)
+        st.objects[0u64].idprops.insert("ba_ext:rig.eval2", IdProp.Bytes { value: stale_state })
+        scene_put(s_idx, s_bid, move st)
+        assert actor_count == 1u64
+        assert a_entity == "Hero" && a_ext == "rig.eval"
+        assert a_version == "1.2" && a_slot == "slotA" && a_kind == "slotA"
+        assert a_slot != a_ext
+        assert a_flags == 0x80u32
+        assert a_state.len() == 3u64 && a_state[0u64] == 1u8 && a_state[1u64] == 2u8 && a_state[2u64] == 3u8
+        assert a_last.len() == 4u64 && a_last[0u64] == 0xA1u8 && a_last[1u64] == 1u8
+        assert a_last[2u64] == 0x80u8 && a_last[3u64] == 3u8
+        assert obj_count == 1u64 && obj_id == 1u32 && obj_name == "Hero" && obj_kind == BA_OBJ_EMPTY
+        let .Some(prop_a) = slot_a_prop else {
+            assert false
+            return
+        }
+        let .Some(prop_a_bytes) = prop_a.as_bytes() else {
+            assert false
+            return
+        }
+        assert prop_a_bytes.len() == 3u64 && prop_a_bytes[0u64] == 1u8
+        let ev2 = actor_armature_sim_tests_cstr("rig.eval2")
+        defer FfiOs.free(ev2)
+        impl_ba_actor_bind(handle, e, ev2, 0u64, 0u64, out)?
+        assert raw_read_u32(out) == 1u32
+        let (s_idx2, s_bid2, st2) = scene_take(handle)?
+        let a_ext2 = st2.actors[0u64].ext_id.clone()
+        let a_version2 = st2.actors[0u64].ext_version.clone()
+        let a_kind2 = st2.actors[0u64].kind.clone()
+        let a_slot2 = st2.actors[0u64].slot_id.clone()
+        let a_flags2 = st2.actors[0u64].flags
+        let a_state2 = st2.actors[0u64].state.clone()
+        let a_last2 = st2.actors[0u64].last_eval.clone()
+        let obj_count2 = st2.objects.len()
+        let stale_key_still = st2.objects[0u64].idprops.contains("ba_ext:rig.eval2")
+        let slot_a_still = st2.objects[0u64].idprops.contains("ba_ext:slotA")
+        let slot_b_key = ext_state_idprop_key("slotB")
+        let slot_b_prop = st2.objects[0u64].idprops.get_cloned(slot_b_key)
+        scene_put(s_idx2, s_bid2, move st2)
+        assert a_ext2 == "rig.eval2" && a_version2 == "2.0"
+        assert a_slot2 == "slotB" && a_kind2 == "slotB" && a_slot2 != a_ext2
+        assert a_flags2 == 4u32
+        assert a_state2.len() == 2u64 && a_state2[0u64] == 9u8 && a_state2[1u64] == 10u8
+        assert a_last2.len() == 4u64 && a_last2[0u64] == 0xA1u8 && a_last2[1u64] == 2u8
+        assert a_last2[2u64] == 4u8 && a_last2[3u64] == 2u8
+        assert obj_count2 == 1u64
+        assert stale_key_still && slot_a_still
+        let .Some(prop_b) = slot_b_prop else {
+            assert false
+            return
+        }
+        let .Some(prop_b_bytes) = prop_b.as_bytes() else {
+            assert false
+            return
+        }
+        assert prop_b_bytes.len() == 2u64 && prop_b_bytes[0u64] == 9u8 && prop_b_bytes[1u64] == 10u8
+        let ev_bad = actor_armature_sim_tests_cstr("missing.eval")
+        defer FfiOs.free(ev_bad)
+        let .Err(bad_eval_err) = try impl_ba_actor_bind(handle, e, ev_bad, 0u64, 0u64, out) else {
+            assert false
+            return
+        }
+        assert bad_eval_err.status == .InvalidArgument
+        let (s_idx_bad, s_bid_bad, st_bad) = scene_take(handle)?
+        let bad_ext = st_bad.actors[0u64].ext_id.clone()
+        let bad_slot = st_bad.actors[0u64].slot_id.clone()
+        scene_put(s_idx_bad, s_bid_bad, move st_bad)
+        assert bad_ext == "rig.eval2" && bad_slot == "slotB"
+        let (s_idx3, s_bid3, st3) = scene_take(handle)?
+        let new_state = Vec.new<u8>()
+        new_state.push(7u8)
+        new_state.push(8u8)
+        let slot_b_key3 = ext_state_idprop_key("slotB")
+        st3.objects[0u64].idprops.insert(slot_b_key3, IdProp.Bytes { value: new_state })
+        st3.actors[0u64].bake_info = .Some(BaActorBakeInfo {
+            baked: 1u32,
+            current: 1u32,
+            first: 1i32,
+            last: 5i32,
+            parts: 2u32,
+            reserved: 0u32,
+            bytes: 88u64,
+        })
+        st3.actors[0u64].last_eval.push(4u8)
+        st3.edited = false
+        scene_put(s_idx3, s_bid3, move st3)
+        impl_ba_actor_update(handle, e)?
+        let (s_idx4, s_bid4, st4) = scene_take(handle)?
+        let upd_state = st4.actors[0u64].state.clone()
+        let upd_bake = st4.actors[0u64].bake_info
+        let upd_last = st4.actors[0u64].last_eval.clone()
+        let upd_edited = st4.edited
+        let prop_bytes = st4.objects[0u64].idprops.get_cloned("ba_ext:slotB")
+        scene_put(s_idx4, s_bid4, move st4)
+        assert upd_state.len() == 2u64 && upd_state[0u64] == 7u8 && upd_state[1u64] == 8u8
+        let .Some(upd_info) = upd_bake else {
+            assert false
+            return
+        }
+        assert upd_info.baked == 1u32 && upd_info.current == 0u32
+        assert upd_info.first == 1i32 && upd_info.last == 5i32 && upd_info.parts == 2u32 && upd_info.bytes == 88u64
+        assert upd_last.len() == 4u64 && upd_last[0u64] == 0xA1u8 && upd_last[1u64] == 2u8
+        assert upd_edited
+        let .Some(prop) = prop_bytes else {
+            assert false
+            return
+        }
+        let .Some(pb) = prop.as_bytes() else {
+            assert false
+            return
+        }
+        assert pb.len() == 2u64 && pb[0u64] == 7u8 && pb[1u64] == 8u8
+        let (s_idx5, s_bid5, st5) = scene_take(handle)?
+        st5.actors[0u64].last_eval.push(5u8)
+        st5.edited = false
+        scene_put(s_idx5, s_bid5, move st5)
+        impl_ba_actor_update(handle, 0u64)?
+        let (s_idx6, s_bid6, st6) = scene_take(handle)?
+        let null_last = st6.actors[0u64].last_eval.clone()
+        let null_edited = st6.edited
+        let body_id = actor_armature_sim_tests_add_obj(mut st6, "BodyPart", BA_OBJ_EMPTY)?
+        let hair_id = actor_armature_sim_tests_add_obj(mut st6, "HairPart", BA_OBJ_EMPTY)?
+        st6.actors[0u64].parts.push(("Body", body_id))
+        st6.actors[0u64].parts.push(("Hair", hair_id))
+        scene_put(s_idx6, s_bid6, move st6)
+        assert null_last.len() == 4u64 && null_last[0u64] == 0xA1u8 && null_last[1u64] == 2u8
+        assert null_edited
+        assert body_id == 2u32 && hair_id == 3u32
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let ids = FfiOs.alloc(8u64)
+        defer FfiOs.free(ids)
+        impl_ba_actor_parts(handle, e, ids, 2u64, out_len)?
+        assert raw_read_u64(out_len) == 2u64
+        assert raw_read_u32(ids) == 2u32
+        assert raw_read_u32(ids + 4u64) == 3u32
+        let .Err(part_small_err) = try impl_ba_actor_parts(handle, e, ids, 1u64, out_len) else {
+            assert false
+            return
+        }
+        assert part_small_err.status == .BufferTooSmall
+        assert raw_read_u64(out_len) == 2u64
+        let body_name = actor_armature_sim_tests_cstr("Body")
+        defer FfiOs.free(body_name)
+        let hair_name = actor_armature_sim_tests_cstr("Hair")
+        defer FfiOs.free(hair_name)
+        let arm_name = actor_armature_sim_tests_cstr("Arm")
+        defer FfiOs.free(arm_name)
+        let id_out = FfiOs.alloc(4u64)
+        defer FfiOs.free(id_out)
+        impl_ba_actor_part(handle, e, body_name, id_out)?
+        assert raw_read_u32(id_out) == 2u32
+        impl_ba_actor_part(handle, e, hair_name, id_out)?
+        assert raw_read_u32(id_out) == 3u32
+        let .Err(part_missing_err) = try impl_ba_actor_part(handle, e, arm_name, id_out) else {
+            assert false
+            return
+        }
+        assert part_missing_err.status == .InvalidArgument
+    }
+}
+
+test "actor unbind keep_parts and zero part cleanup" {
+    provide { std.Unsafe, FfiOs, actor_armature_sim_tests_extmock } {
+        let st0 = SceneState.new(.EngineOwned)
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let e = actor_armature_sim_tests_cstr("Hero")
+        defer FfiOs.free(e)
+        let _ = actor_armature_sim_tests_bind(handle, "Hero", "rig.eval")?
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        let body_id = actor_armature_sim_tests_add_obj(mut st, "BodyPart", BA_OBJ_EMPTY)?
+        let hair_id = actor_armature_sim_tests_add_obj(mut st, "HairPart", BA_OBJ_EMPTY)?
+        st.actors[0u64].parts.push(("Body", body_id))
+        st.actors[0u64].parts.push(("Hair", hair_id))
+        st.objects[0u64].idprops.insert("ba_actor", IdProp.Float { value: 1.0f64 })
+        st.objects[1u64].idprops.insert("ba_actor_part", IdProp.Float { value: 1.0f64 })
+        scene_put(s_idx, s_bid, move st)
+        impl_ba_actor_unbind(handle, e, 1u32)?
+        let (s_idx2, s_bid2, st2) = scene_take(handle)?
+        let actors_after_keep = st2.actors.len()
+        let objs_after_keep = st2.objects.len()
+        let hero_has_binding = st2.objects[0u64].idprops.contains("ba_actor")
+        let body_has_part_prop = st2.objects[1u64].idprops.contains("ba_actor_part")
+        let hair_name = st2.objects[2u64].name.clone()
+        scene_put(s_idx2, s_bid2, move st2)
+        assert actors_after_keep == 0u64
+        assert objs_after_keep == 3u64
+        assert !hero_has_binding && !body_has_part_prop
+        assert hair_name == "HairPart"
+        let _ = actor_armature_sim_tests_bind(handle, "Hero", "rig.eval")?
+        let (s_idx3, s_bid3, st3) = scene_take(handle)?
+        st3.actors[0u64].parts.push(("Body", 2u32))
+        st3.actors[0u64].parts.push(("Hair", 3u32))
+        scene_put(s_idx3, s_bid3, move st3)
+        impl_ba_actor_unbind(handle, e, 0u32)?
+        let (s_idx4, s_bid4, st4) = scene_take(handle)?
+        let actors_after_zero = st4.actors.len()
+        let objs_after_zero = st4.objects.len()
+        let only_name = st4.objects[0u64].name.clone()
+        scene_put(s_idx4, s_bid4, move st4)
+        assert actors_after_zero == 0u64
+        assert objs_after_zero == 1u64 && only_name == "Hero"
+        let .Err(unbind_err) = try impl_ba_actor_unbind(handle, e, 1u32) else {
+            assert false
+            return
+        }
+        assert unbind_err.status == .InvalidArgument
+    }
+}
+
+test "actor channels set keys get clear and errors" {
+    provide { std.Unsafe, FfiOs, actor_armature_sim_tests_extmock } {
+        let st0 = SceneState.new(.EngineOwned)
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let e = actor_armature_sim_tests_cstr("Hero")
+        defer FfiOs.free(e)
+        let _ = actor_armature_sim_tests_bind(handle, "Hero", "rig.eval")?
+        let flex = actor_armature_sim_tests_cstr("flex")
+        defer FfiOs.free(flex)
+        let v4 = FfiOs.alloc(16u64)
+        defer FfiOs.free(v4)
+        actor_armature_sim_tests_put_f32s(v4, [0.25f32, 0.0f32, 0.0f32, 0.0f32])
+        impl_ba_actor_channel_set(handle, e, flex, 0u32, v4, 0u32)?
+        let cv = actor_armature_sim_tests_channel_get(handle, "Hero", "flex", 1.0f32)?
+        assert cv.kind == 0u32 && cv.reserved == 0u32
+        assert cv.v[0u64] == 0.25f32 && cv.v[1u64] == 0.0f32 && cv.v[2u64] == 0.0f32 && cv.v[3u64] == 0.0f32
+        assert cv.id == 0u32 && cv.previous_id == 4294967295u32
+        assert cv.name_hash != 0u64
+        let frames = FfiOs.alloc(8u64)
+        defer FfiOs.free(frames)
+        actor_armature_sim_tests_put_f32s(frames, [1.0f32, 3.0f32])
+        let values = FfiOs.alloc(32u64)
+        defer FfiOs.free(values)
+        actor_armature_sim_tests_put_f32s(values, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32])
+        impl_ba_actor_channel_keys(handle, e, flex, 0u32, frames, values, 0u64, 2u64, 0u32)?
+        let mid = actor_armature_sim_tests_channel_get(handle, "Hero", "flex", 2.0f32)?
+        assert actor_armature_sim_tests_near(mid.v[0u64], 1.0f32, 1e-6f32)
+        let before = actor_armature_sim_tests_channel_get(handle, "Hero", "flex", 0.0f32)?
+        assert before.v[0u64] == 0.0f32
+        let after = actor_armature_sim_tests_channel_get(handle, "Hero", "flex", 9.0f32)?
+        assert after.v[0u64] == 2.0f32
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        let key_count = st.actors[0u64].channels[0u64].keys.len()
+        let key0_frame = st.actors[0u64].channels[0u64].keys[0u64].frame
+        let key1_frame = st.actors[0u64].channels[0u64].keys[1u64].frame
+        let key_interp = st.actors[0u64].channels[0u64].keys[0u64].interp
+        scene_put(s_idx, s_bid, move st)
+        assert key_count == 2u64 && key0_frame == 1.0f32 && key1_frame == 3.0f32 && key_interp == 1u32
+        impl_ba_actor_channel_clear(handle, e, flex)?
+        let (s_idx2, s_bid2, st2) = scene_take(handle)?
+        let cleared_keys = st2.actors[0u64].channels[0u64].keys.len()
+        let cleared_vals = st2.actors[0u64].channels[0u64].value.len()
+        let prop_after = st2.objects[0u64].idprops.contains("flex")
+        scene_put(s_idx2, s_bid2, move st2)
+        assert cleared_keys == 0u64 && cleared_vals == 0u64 && !prop_after
+        let cleared = actor_armature_sim_tests_channel_get(handle, "Hero", "flex", 2.0f32)?
+        assert cleared.v[0u64] == 0.0f32
+        let step_name = actor_armature_sim_tests_cstr("step")
+        defer FfiOs.free(step_name)
+        actor_armature_sim_tests_put_f32s(v4, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        impl_ba_actor_channel_set(handle, e, step_name, 3u32, v4, 5u32)?
+        let int_val = actor_armature_sim_tests_channel_get(handle, "Hero", "step", 1.0f32)?
+        assert int_val.kind == 3u32 && int_val.v[0u64] == 5.0f32 && int_val.id == 5u32
+        let weighted = actor_armature_sim_tests_channel_get(handle, "Hero", "flex", 1.0f32)?
+        assert weighted.kind == 0u32
+        let .Err(kind_err) = try impl_ba_actor_channel_set(handle, e, flex, 5u32, v4, 0u32) else {
+            assert false
+            return
+        }
+        assert kind_err.status == .InvalidArgument
+        let reserved = actor_armature_sim_tests_cstr("ba_actor")
+        defer FfiOs.free(reserved)
+        let .Err(reserved_err) = try impl_ba_actor_channel_set(handle, e, reserved, 0u32, v4, 0u32) else {
+            assert false
+            return
+        }
+        assert reserved_err.status == .InvalidArgument
+        let reserved2 = actor_armature_sim_tests_cstr("ba_ext_x")
+        defer FfiOs.free(reserved2)
+        let .Err(reserved2_err) = try impl_ba_actor_channel_set(handle, e, reserved2, 0u32, v4, 0u32) else {
+            assert false
+            return
+        }
+        assert reserved2_err.status == .InvalidArgument
+        let nf = actor_armature_sim_tests_cstr("nf")
+        defer FfiOs.free(nf)
+        actor_armature_sim_tests_put_f32s(v4, [std.f32.from_bits(0x7fc00000u32), 0.0f32, 0.0f32, 0.0f32])
+        let .Err(nf_err) = try impl_ba_actor_channel_set(handle, e, nf, 0u32, v4, 0u32) else {
+            assert false
+            return
+        }
+        assert nf_err.status == .InvalidArgument
+        let qname = actor_armature_sim_tests_cstr("q")
+        defer FfiOs.free(qname)
+        actor_armature_sim_tests_put_f32s(v4, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        let .Err(q_err) = try impl_ba_actor_channel_set(handle, e, qname, 2u32, v4, 0u32) else {
+            assert false
+            return
+        }
+        assert q_err.status == .InvalidArgument
+        actor_armature_sim_tests_put_f32s(v4, [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+        let .Err(wrong_kind_err) = try impl_ba_actor_channel_set(handle, e, flex, 1u32, v4, 0u32) else {
+            assert false
+            return
+        }
+        assert wrong_kind_err.status == .InvalidArgument
+        actor_armature_sim_tests_put_f32s(frames, [3.0f32, 1.0f32])
+        actor_armature_sim_tests_put_f32s(values, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32])
+        let .Err(rise_err) = try impl_ba_actor_channel_keys(handle, e, flex, 0u32, frames, values, 0u64, 2u64, 0u32) else {
+            assert false
+            return
+        }
+        assert rise_err.status == .InvalidArgument
+        actor_armature_sim_tests_put_f32s(frames, [1.0f32, 2.0f32])
+        let .Err(interp_err) = try impl_ba_actor_channel_keys(handle, e, flex, 0u32, frames, values, 0u64, 2u64, 3u32) else {
+            assert false
+            return
+        }
+        assert interp_err.status == .InvalidArgument
+        let .Err(empty_keys_err) = try impl_ba_actor_channel_keys(handle, e, flex, 0u32, 0u64, 0u64, 0u64, 0u64, 0u32) else {
+            assert false
+            return
+        }
+        assert empty_keys_err.status == .InvalidArgument
+        let missing = actor_armature_sim_tests_cstr("missing")
+        defer FfiOs.free(missing)
+        let .Err(get_missing_err) = try impl_ba_actor_channel_get(handle, e, missing, 1.0f32, 0u64) else {
+            assert false
+            return
+        }
+        assert get_missing_err.status == .InvalidArgument
+        let .Err(clear_missing_err) = try impl_ba_actor_channel_clear(handle, e, missing) else {
+            assert false
+            return
+        }
+        assert clear_missing_err.status == .InvalidArgument
+        let out40 = FfiOs.alloc(40u64)
+        defer FfiOs.free(out40)
+        let .Err(nan_frame_err) = try impl_ba_actor_channel_get(handle, e, flex, std.f32.from_bits(0x7fc00000u32), out40) else {
+            assert false
+            return
+        }
+        assert nan_frame_err.status == .InvalidArgument
+    }
+}
+
+test "actor bake rejects bad options and restores state on failure" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, SimBackend.Standalone, actor_armature_sim_tests_extmock } {
+        let st0 = SceneState.new(.EngineOwned)
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let e = actor_armature_sim_tests_cstr("Hero")
+        defer FfiOs.free(e)
+        let _ = actor_armature_sim_tests_bind(handle, "Hero", "rig.eval")?
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        st.actors[0u64].bake_path = .Some("prior.bsc")
+        st.actors[0u64].bake_info = .Some(BaActorBakeInfo {
+            baked: 1u32,
+            current: 1u32,
+            first: 1i32,
+            last: 2i32,
+            parts: 1u32,
+            reserved: 0u32,
+            bytes: 99u64,
+        })
+        st.actors[0u64].bake_record = .Some(ActorBakeRecord {
+            path: "prior.bsc",
+            key: 33u64,
+            inputs: 44u64,
+            first: 1i32,
+            last: 2i32,
+        })
+        st.actors[0u64].applied = 9u64
+        st.frame_current = 71i32
+        st.edited = false
+        scene_put(s_idx, s_bid, move st)
+        let opt = FfiOs.alloc(32u64)
+        defer FfiOs.free(opt)
+        write_BaActorBake(opt, BaActorBake {
+            struct_size: 31u32,
+            first: 1i32,
+            last: 2i32,
+            settle: 1u32,
+            guides: 1u32,
+            wind: [0.0f32, 0.0f32, 0.0f32],
+        })?
+        let .Err(size_err) = try impl_ba_actor_bake(handle, e, opt, 0u64) else {
+            assert false
+            return
+        }
+        assert size_err.status == .InvalidArgument
+        write_BaActorBake(opt, BaActorBake {
+            struct_size: 32u32,
+            first: 5i32,
+            last: 2i32,
+            settle: 1u32,
+            guides: 1u32,
+            wind: [0.0f32, 0.0f32, 0.0f32],
+        })?
+        let .Err(range_err) = try impl_ba_actor_bake(handle, e, opt, 0u64) else {
+            assert false
+            return
+        }
+        assert range_err.status == .InvalidArgument
+        write_BaActorBake(opt, BaActorBake {
+            struct_size: 32u32,
+            first: 1i32,
+            last: 2i32,
+            settle: 1u32,
+            guides: 1u32,
+            wind: [0.0f32, std.f32.from_bits(0x7fc00000u32), 0.0f32],
+        })?
+        let .Err(wind_err) = try impl_ba_actor_bake(handle, e, opt, 0u64) else {
+            assert false
+            return
+        }
+        assert wind_err.status == .InvalidArgument
+        write_BaActorBake(opt, BaActorBake {
+            struct_size: 32u32,
+            first: 1i32,
+            last: 2i32,
+            settle: 1u32,
+            guides: 1u32,
+            wind: [0.0f32, 0.0f32, 0.0f32],
+        })?
+        let .Err(run_err) = try impl_ba_actor_bake(handle, e, opt, 0u64) else {
+            assert false
+            return
+        }
+        assert run_err.status == .Engine
+        let (s_idx2, s_bid2, st2) = scene_take(handle)?
+        let frame_now = st2.frame_current
+        let path_now = st2.actors[0u64].bake_path.clone()
+        let info_now = st2.actors[0u64].bake_info
+        let rec_now = st2.actors[0u64].bake_record.clone()
+        let applied_now = st2.actors[0u64].applied
+        let edited_now = st2.edited
+        scene_put(s_idx2, s_bid2, move st2)
+        assert frame_now == 71i32
+        assert edited_now
+        let .Some(p) = path_now else {
+            assert false
+            return
+        }
+        assert p == "prior.bsc"
+        let .Some(info) = info_now else {
+            assert false
+            return
+        }
+        assert info.baked == 1u32 && info.current == 1u32
+        assert info.first == 1i32 && info.last == 2i32 && info.parts == 1u32 && info.bytes == 99u64
+        let .Some(rec) = rec_now else {
+            assert false
+            return
+        }
+        assert rec.path == "prior.bsc" && rec.key == 33u64 && rec.inputs == 44u64
+        assert rec.first == 1i32 && rec.last == 2i32
+        assert applied_now == 9u64
+    }
+}
+
+test "actor bake info reads BSC1 v2 file and bake clear" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, actor_armature_sim_tests_extmock } {
+        let td = std.r#test.TempDir.with_prefix("ba-actor-bake")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${td.path()}/actor.bsc"
+        let part = Bsc1Part { name: "p", points: 1u32, topology: 0u64, kind: Bsc1PartKind.Mesh }
+        let parts = Vec.new<Bsc1Part>()
+        parts.push(part)
+        let data = Vec.new<f32>()
+        let i = 0u64
+        while i < 9u64 {
+            data.push((i + 1u64).to_f32())
+            i += 1u64
+        }
+        let cache = Bsc1Cache {
+            header: Bsc1Header.new(55u64, 10i32, 3u32, 3u32, 1u32),
+            parts: parts,
+            data: data,
+        }
+        let bytes = encode_bsc1_v2(cache)?
+        let file_len = bytes.len()
+        std.sys.Fs.write(path, bytes)?
+        let bad_path = "${td.path()}/bad.bsc"
+        let bad = std.bytes.Bytes.with_capacity(40u64)
+        bad.push_u32_le(0x31435342u32)
+        bad.push_u32_le(2u32)
+        bad.push_u64_le(55u64)
+        bin_push_i32(mut bad, 10i32)
+        bad.push_u32_le(3u32)
+        bad.push_u32_le(3u32)
+        bad.push_u32_le(4294967295u32)
+        bad.push_u64_le(40u64)
+        std.sys.Fs.write(bad_path, std.bytes.Bytes.into_vec(move bad))?
+        let st0 = SceneState.new(.EngineOwned)
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let e = actor_armature_sim_tests_cstr("Hero")
+        defer FfiOs.free(e)
+        let _ = actor_armature_sim_tests_bind(handle, "Hero", "rig.eval")?
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        let digest = actor_inputs_digest(st.actors[0u64].clone())
+        st.actors[0u64].bake_path = .Some(path.clone())
+        st.actors[0u64].bake_info = .None
+        st.actors[0u64].bake_record = .Some(ActorBakeRecord {
+            path: path.clone(),
+            key: 55u64,
+            inputs: digest,
+            first: 10i32,
+            last: 12i32,
+        })
+        scene_put(s_idx, s_bid, move st)
+        let out = FfiOs.alloc(32u64)
+        defer FfiOs.free(out)
+        impl_ba_actor_bake_info(handle, e, out)?
+        let info = read_BaActorBakeInfo(out)?
+        assert info.baked == 1u32 && info.current == 1u32
+        assert info.first == 10i32 && info.last == 12i32
+        assert info.parts == 1u32 && info.reserved == 0u32 && info.bytes == file_len
+        let (s_idx_bad, s_bid_bad, st_bad) = scene_take(handle)?
+        st_bad.actors[0u64].bake_record = .Some(ActorBakeRecord {
+            path: path.clone(),
+            key: 56u64,
+            inputs: digest,
+            first: 10i32,
+            last: 12i32,
+        })
+        scene_put(s_idx_bad, s_bid_bad, move st_bad)
+        impl_ba_actor_bake_info(handle, e, out)?
+        let info2 = read_BaActorBakeInfo(out)?
+        assert info2.baked == 1u32 && info2.current == 0u32
+        assert info2.first == 10i32 && info2.last == 12i32
+        assert info2.parts == 1u32 && info2.reserved == 0u32 && info2.bytes == file_len
+        let (s_idx_stale, s_bid_stale, st_stale) = scene_take(handle)?
+        st_stale.actors[0u64].bake_record = .Some(ActorBakeRecord {
+            path: path.clone(),
+            key: 55u64,
+            inputs: digest,
+            first: 10i32,
+            last: 12i32,
+        })
+        st_stale.actors[0u64].state.push(77u8)
+        scene_put(s_idx_stale, s_bid_stale, move st_stale)
+        impl_ba_actor_bake_info(handle, e, out)?
+        let info3 = read_BaActorBakeInfo(out)?
+        assert info3.baked == 1u32 && info3.current == 0u32
+        assert info3.first == 10i32 && info3.last == 12i32
+        assert info3.parts == 1u32 && info3.bytes == file_len
+        let (s_idx_bh, s_bid_bh, st_bh) = scene_take(handle)?
+        let stale_digest = actor_inputs_digest(st_bh.actors[0u64].clone())
+        st_bh.actors[0u64].bake_path = .Some(bad_path.clone())
+        st_bh.actors[0u64].bake_record = .Some(ActorBakeRecord {
+            path: bad_path.clone(),
+            key: 55u64,
+            inputs: stale_digest,
+            first: 10i32,
+            last: 12i32,
+        })
+        scene_put(s_idx_bh, s_bid_bh, move st_bh)
+        let .Err(bad_file_err) = try impl_ba_actor_bake_info(handle, e, out) else {
+            assert false
+            return
+        }
+        assert bad_file_err.status == .InvalidArgument
+        let (s_idx2, s_bid2, st2) = scene_take(handle)?
+        st2.actors[0u64].bake_path = .None
+        st2.actors[0u64].bake_info = .None
+        st2.actors[0u64].bake_record = .None
+        scene_put(s_idx2, s_bid2, move st2)
+        impl_ba_actor_bake_info(handle, e, out)?
+        let info4 = read_BaActorBakeInfo(out)?
+        assert info4.baked == 0u32 && info4.current == 0u32
+        assert info4.first == 0i32 && info4.last == 0i32
+        assert info4.parts == 0u32 && info4.reserved == 0u32 && info4.bytes == 0u64
+        let (s_idx4, s_bid4, st4) = scene_take(handle)?
+        st4.actors[0u64].bake_path = .Some(path.clone())
+        st4.actors[0u64].bake_info = .Some(BaActorBakeInfo {
+            baked: 1u32,
+            current: 1u32,
+            first: 10i32,
+            last: 12i32,
+            parts: 1u32,
+            reserved: 0u32,
+            bytes: file_len,
+        })
+        st4.actors[0u64].bake_record = .Some(ActorBakeRecord {
+            path: path.clone(),
+            key: 55u64,
+            inputs: stale_digest,
+            first: 10i32,
+            last: 12i32,
+        })
+        st4.edited = false
+        scene_put(s_idx4, s_bid4, move st4)
+        impl_ba_actor_bake_clear(handle, e)?
+        let (s_idx5, s_bid5, st5) = scene_take(handle)?
+        let cleared_path = st5.actors[0u64].bake_path.is_none()
+        let cleared_info = st5.actors[0u64].bake_info.is_none()
+        let cleared_record = st5.actors[0u64].bake_record.is_none()
+        let cleared_edited = st5.edited
+        scene_put(s_idx5, s_bid5, move st5)
+        assert cleared_path && cleared_info && cleared_record && cleared_edited
+        let (s_idx6, s_bid6, st6) = scene_take(handle)?
+        st6.edited = false
+        scene_put(s_idx6, s_bid6, move st6)
+        impl_ba_actor_bake_clear(handle, e)?
+        let (s_idx7, s_bid7, st7) = scene_take(handle)?
+        let second_edited = st7.edited
+        scene_put(s_idx7, s_bid7, move st7)
+        assert !second_edited
+    }
+}
+
+test "actor bake standalone rejection leaves no fabricated cache" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, FfiOs, SimBackend.Standalone, actor_armature_sim_tests_extmock } {
+        let st0 = SceneState.new(.EngineOwned)
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let e = actor_armature_sim_tests_cstr("Hero")
+        defer FfiOs.free(e)
+        let _ = actor_armature_sim_tests_bind(handle, "Hero", "rig.eval")?
+        let opt = FfiOs.alloc(32u64)
+        defer FfiOs.free(opt)
+        write_BaActorBake(opt, BaActorBake {
+            struct_size: 32u32,
+            first: 1i32,
+            last: 3i32,
+            settle: 1u32,
+            guides: 1u32,
+            wind: [0.0f32, 0.0f32, 0.0f32],
+        })?
+        let (s_idx0, s_bid0, st_init) = scene_take(handle)?
+        let before_path = st_init.actors[0u64].bake_path.is_none()
+        let before_info = st_init.actors[0u64].bake_info.is_none()
+        let before_rec = st_init.actors[0u64].bake_record.is_none()
+        let before_applied = st_init.actors[0u64].applied
+        scene_put(s_idx0, s_bid0, move st_init)
+        assert before_path && before_info && before_rec && before_applied == 0u64
+        let .Err(standalone_err) = try impl_ba_actor_bake(handle, e, opt, 0u64) else {
+            assert false
+            return
+        }
+        assert standalone_err.status == .Engine
+        let (s_idx1, s_bid1, st1) = scene_take(handle)?
+        let after_path = st1.actors[0u64].bake_path.is_none()
+        let after_info = st1.actors[0u64].bake_info.is_none()
+        let after_rec = st1.actors[0u64].bake_record.is_none()
+        let after_applied = st1.actors[0u64].applied
+        scene_put(s_idx1, s_bid1, move st1)
+        assert after_path && after_info && after_rec
+        assert after_applied == 0u64
+    }
+}
+
+test "actor apply captured eval rejects non BEV2 and keeps binding" {
+    provide { std.Unsafe, FfiOs, actor_armature_sim_tests_extmock } {
+        let st0 = SceneState.new(.EngineOwned)
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let _ = actor_armature_sim_tests_bind(handle, "Hero", "rig.eval")?
+        let (s_idx0, s_bid0, st0t) = scene_take(handle)?
+        let binding_marker = Vec.new<u8>()
+        binding_marker.push(0xB1u8)
+        st0t.objects[0u64].idprops.insert("ba_actor", IdProp.Bytes { value: binding_marker })
+        st0t.edited = false
+        let before_ext = st0t.actors[0u64].ext_id.clone()
+        let before_slot = st0t.actors[0u64].slot_id.clone()
+        let before_state = st0t.actors[0u64].state.clone()
+        let before_last = st0t.actors[0u64].last_eval.clone()
+        scene_put(s_idx0, s_bid0, move st0t)
+        let bad = Vec.new<u8>()
+        bad.push(0x42u8)
+        bad.push(0x51u8)
+        bad.push(0x99u8)
+        let (s_idx1, s_bid1, st1) = scene_take(handle)?
+        let res = try apply_captured_eval(mut st1, "Hero", bad.view_of())
+        scene_put(s_idx1, s_bid1, move st1)
+        match res {
+            .Ok(_) => {
+                assert false
+                return
+            },
+            .Err(e) => {
+                assert e.status == .InvalidArgument
+            },
+        }
+        let (s_idx2, s_bid2, st2) = scene_take(handle)?
+        let actors_after = st2.actors.len()
+        let after_ext = st2.actors[0u64].ext_id.clone()
+        let after_slot = st2.actors[0u64].slot_id.clone()
+        let after_state = st2.actors[0u64].state.clone()
+        let after_last = st2.actors[0u64].last_eval.clone()
+        let marker_still = st2.objects[0u64].idprops.contains("ba_actor")
+        let edited_after = st2.edited
+        scene_put(s_idx2, s_bid2, move st2)
+        assert actors_after == 1u64
+        assert after_ext == before_ext && after_slot == before_slot
+        assert after_state.len() == before_state.len() && after_state[0u64] == before_state[0u64]
+        assert after_last.len() == before_last.len() && after_last[0u64] == before_last[0u64]
+        assert marker_still && !edited_after
+    }
+}
+
+// ---- armature ----
+
+test "armature engine-only enforcement for six exports" {
+    provide { std.Unsafe, FfiOs } {
+        let st0 = SceneState.new(.Document)
+        let handle = scene_insert(move st0, SCENE_TAG_DOCUMENT)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let out12 = FfiOs.alloc(48u64)
+        defer FfiOs.free(out12)
+        let defs = FfiOs.alloc(40u64)
+        defer FfiOs.free(defs)
+        let names = FfiOs.alloc(4u64)
+        defer FfiOs.free(names)
+        let nb = std.bytes.Bytes.with_capacity(4u64)
+        nb.push_str("Root")
+        FfiOs.copy_to_raw(names, nb.view_of())
+        write_BaBoneDef(defs, BaBoneDef {
+            name_off: 0u32,
+            name_len: 4u32,
+            parent: -1i32,
+            head: [0.0f32, 0.0f32, 0.0f32],
+            tail: [0.0f32, 1.0f32, 0.0f32],
+            roll: 0.0f32,
+        })?
+        let bone = actor_armature_sim_tests_cstr("Root")
+        defer FfiOs.free(bone)
+        let frames = FfiOs.alloc(4u64)
+        defer FfiOs.free(frames)
+        actor_armature_sim_tests_put_f32s(frames, [1.0f32])
+        let quats = FfiOs.alloc(16u64)
+        defer FfiOs.free(quats)
+        actor_armature_sim_tests_put_f32s(quats, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let .Err(e1) = try impl_ba_armature_bones(handle, 1u32, 0u64, 0u64, out_len) else {
+            assert false
+            return
+        }
+        assert e1.status == .Engine
+        let .Err(e2) = try impl_ba_armature_bone_matrix(handle, 1u32, bone, 1.0f32, out12) else {
+            assert false
+            return
+        }
+        assert e2.status == .Engine
+        let .Err(e3) = try impl_ba_object_parent_bone(handle, 1u32, 2u32, bone) else {
+            assert false
+            return
+        }
+        assert e3.status == .Engine
+        let .Err(e4) = try impl_ba_armature_put(handle, 1u32, defs, 1u64, names, 4u64) else {
+            assert false
+            return
+        }
+        assert e4.status == .Engine
+        let .Err(e5) = try impl_ba_armature_key_bones(handle, 1u32, 0u64, 0u32, frames, 1u64, names, 4u64, 1u64, quats, 0u64) else {
+            assert false
+            return
+        }
+        assert e5.status == .Engine
+        let .Err(e6) = try impl_ba_armature_add_ik(handle, 1u32, bone, 2u32, 0u64, 0u32, 0u64, 0.0f32, 1u32, 2u32) else {
+            assert false
+            return
+        }
+        assert e6.status == .Engine
+    }
+}
+
+test "armature put bones matrix parent bone and rejection cases" {
+    provide { std.Unsafe, FfiOs } {
+        let st0 = SceneState.new(.EngineOwned)
+        let rig = actor_armature_sim_tests_add_obj(mut st0, "Rig", BA_OBJ_EMPTY)?
+        let arm2 = actor_armature_sim_tests_add_obj(mut st0, "Arm2", BA_OBJ_EMPTY)?
+        let attach = actor_armature_sim_tests_add_obj(mut st0, "Attach", BA_OBJ_EMPTY)?
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        assert rig == 1u32 && arm2 == 2u32 && attach == 3u32
+        let names = Vec.new<str>()
+        names.push("Root")
+        names.push("Mid")
+        names.push("Tip")
+        let parents = Vec.new<i32>()
+        parents.push(-1i32)
+        parents.push(0i32)
+        parents.push(1i32)
+        let heads = Vec.new<[f32; 3]>()
+        heads.push([0.0f32, 0.0f32, 0.0f32])
+        heads.push([0.0f32, 1.0f32, 0.0f32])
+        heads.push([0.0f32, 2.0f32, 0.0f32])
+        let tails = Vec.new<[f32; 3]>()
+        tails.push([0.0f32, 1.0f32, 0.0f32])
+        tails.push([0.0f32, 2.0f32, 0.0f32])
+        tails.push([0.0f32, 3.0f32, 0.0f32])
+        actor_armature_sim_tests_put_bones(handle, rig, names.view_of(), parents.view_of(), heads.view_of(), tails.view_of())?
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let outbuf = FfiOs.alloc(32u64)
+        defer FfiOs.free(outbuf)
+        impl_ba_armature_bones(handle, rig, outbuf, 32u64, out_len)?
+        assert raw_read_u64(out_len) == 13u64
+        let got = read_u8_slice(outbuf, 13u64)?
+        let expected = std.bytes.Bytes.with_capacity(13u64)
+        expected.push_str("Root")
+        expected.push_byte(0u8)
+        expected.push_str("Mid")
+        expected.push_byte(0u8)
+        expected.push_str("Tip")
+        expected.push_byte(0u8)
+        assert got.len() == expected.len()
+        let bi = 0u64
+        while bi < 13u64 {
+            assert got[bi] == expected.byte(bi)
+            bi += 1u64
+        }
+        let mat = FfiOs.alloc(48u64)
+        defer FfiOs.free(mat)
+        let root_name = actor_armature_sim_tests_cstr("Root")
+        defer FfiOs.free(root_name)
+        let mid_name = actor_armature_sim_tests_cstr("Mid")
+        defer FfiOs.free(mid_name)
+        let tip_name = actor_armature_sim_tests_cstr("Tip")
+        defer FfiOs.free(tip_name)
+        let nope_name = actor_armature_sim_tests_cstr("Nope")
+        defer FfiOs.free(nope_name)
+        impl_ba_armature_bone_matrix(handle, rig, mid_name, 1.0f32, mat)?
+        assert raw_read_f32(mat + 12u64) == 0.0f32
+        assert raw_read_f32(mat + 28u64) == 1.0f32
+        assert raw_read_f32(mat + 44u64) == 0.0f32
+        impl_ba_armature_bone_matrix(handle, rig, tip_name, 1.0f32, mat)?
+        assert raw_read_f32(mat + 28u64) == 2.0f32
+        impl_ba_armature_bone_matrix(handle, rig, root_name, 1.0f32, mat)?
+        assert raw_read_f32(mat + 28u64) == 0.0f32
+        let .Err(missing_bone_err) = try impl_ba_armature_bone_matrix(handle, rig, nope_name, 1.0f32, mat) else {
+            assert false
+            return
+        }
+        assert missing_bone_err.status == .InvalidArgument
+        let entries = actor_armature_sim_tests_eval_local(handle, "Rig", 1.0f32)?
+        assert entries.len() == 3u64
+        assert entries[0u64].0 == "Root" && entries[1u64].0 == "Mid" && entries[2u64].0 == "Tip"
+        let m_root = actor_armature_sim_tests_find_matrix(entries.view_of(), "Root")?
+        let m_mid = actor_armature_sim_tests_find_matrix(entries.view_of(), "Mid")?
+        let m_tip = actor_armature_sim_tests_find_matrix(entries.view_of(), "Tip")?
+        let t_root = actor_armature_sim_tests_mat_translation(m_root)
+        let t_mid = actor_armature_sim_tests_mat_translation(m_mid)
+        let t_tip = actor_armature_sim_tests_mat_translation(m_tip)
+        assert t_root[0u64] == 0.0f32 && t_root[1u64] == 0.0f32 && t_root[2u64] == 0.0f32
+        assert t_mid[0u64] == 0.0f32 && t_mid[1u64] == 1.0f32 && t_mid[2u64] == 0.0f32
+        assert t_tip[0u64] == 0.0f32 && t_tip[1u64] == 2.0f32 && t_tip[2u64] == 0.0f32
+        let .Err(missing_arm_err) = try actor_armature_sim_tests_eval_local(handle, "MissingRig", 1.0f32) else {
+            assert false
+            return
+        }
+        assert missing_arm_err.status == .Engine
+        impl_ba_object_parent_bone(handle, attach, rig, tip_name)?
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        let attach_parent = st.objects[2u64].parent
+        let attach_bone = st.objects[2u64].parent_bone.clone()
+        let rig_parent0 = st.objects[0u64].parent
+        scene_put(s_idx, s_bid, move st)
+        let .Some(pid) = attach_parent else {
+            assert false
+            return
+        }
+        assert pid == rig
+        let .Some(pb) = attach_bone else {
+            assert false
+            return
+        }
+        assert pb == "Tip"
+        assert rig_parent0.is_none()
+        let n2 = Vec.new<str>()
+        n2.push("Root")
+        let p2 = Vec.new<i32>()
+        p2.push(-1i32)
+        let h2 = Vec.new<[f32; 3]>()
+        h2.push([0.0f32, 0.0f32, 0.0f32])
+        let t2 = Vec.new<[f32; 3]>()
+        t2.push([0.0f32, 0.0f32, 1.0f32])
+        actor_armature_sim_tests_put_bones(handle, arm2, n2.view_of(), p2.view_of(), h2.view_of(), t2.view_of())?
+        impl_ba_object_parent_bone(handle, rig, arm2, root_name)?
+        let .Err(cycle_err) = try impl_ba_object_parent_bone(handle, arm2, rig, root_name) else {
+            assert false
+            return
+        }
+        assert cycle_err.status == .InvalidArgument
+        let .Err(self_err) = try impl_ba_object_parent_bone(handle, rig, rig, root_name) else {
+            assert false
+            return
+        }
+        assert self_err.status == .InvalidArgument
+        let .Err(target_err) = try impl_ba_object_parent_bone(handle, attach, 99u32, root_name) else {
+            assert false
+            return
+        }
+        assert target_err.status == .InvalidArgument
+        let .Err(kind_err) = try impl_ba_object_parent_bone(handle, attach, attach, root_name) else {
+            assert false
+            return
+        }
+        assert kind_err.status == .InvalidArgument
+        let defs = FfiOs.alloc(80u64)
+        defer FfiOs.free(defs)
+        let nbuf = FfiOs.alloc(8u64)
+        defer FfiOs.free(nbuf)
+        let nb = std.bytes.Bytes.with_capacity(4u64)
+        nb.push_str("Solo")
+        FfiOs.copy_to_raw(nbuf, nb.view_of())
+        write_BaBoneDef(defs, BaBoneDef {
+            name_off: 0u32,
+            name_len: 4u32,
+            parent: -1i32,
+            head: [0.0f32, 0.0f32, 0.0f32],
+            tail: [0.0f32, 0.0f32, 0.0f32],
+            roll: 0.0f32,
+        })?
+        let .Err(zero_len_err) = try impl_ba_armature_put(handle, rig, defs, 1u64, nbuf, 4u64) else {
+            assert false
+            return
+        }
+        assert zero_len_err.status == .InvalidArgument
+        write_BaBoneDef(defs, BaBoneDef {
+            name_off: 0u32,
+            name_len: 4u32,
+            parent: -1i32,
+            head: [std.f32.from_bits(0x7fc00000u32), 0.0f32, 0.0f32],
+            tail: [0.0f32, 1.0f32, 0.0f32],
+            roll: 0.0f32,
+        })?
+        let .Err(nan_err) = try impl_ba_armature_put(handle, rig, defs, 1u64, nbuf, 4u64) else {
+            assert false
+            return
+        }
+        assert nan_err.status == .InvalidArgument
+        write_BaBoneDef(defs, BaBoneDef {
+            name_off: 0u32,
+            name_len: 4u32,
+            parent: 2i32,
+            head: [0.0f32, 0.0f32, 0.0f32],
+            tail: [0.0f32, 1.0f32, 0.0f32],
+            roll: 0.0f32,
+        })?
+        let .Err(oor_err) = try impl_ba_armature_put(handle, rig, defs, 1u64, nbuf, 4u64) else {
+            assert false
+            return
+        }
+        assert oor_err.status == .InvalidArgument
+        write_BaBoneDef(defs, BaBoneDef {
+            name_off: 0u32,
+            name_len: 4u32,
+            parent: 0i32,
+            head: [0.0f32, 0.0f32, 0.0f32],
+            tail: [0.0f32, 1.0f32, 0.0f32],
+            roll: 0.0f32,
+        })?
+        let .Err(selfp_err) = try impl_ba_armature_put(handle, rig, defs, 1u64, nbuf, 4u64) else {
+            assert false
+            return
+        }
+        assert selfp_err.status == .InvalidArgument
+        let cb = std.bytes.Bytes.with_capacity(4u64)
+        cb.push_str("A")
+        cb.push_byte(0u8)
+        cb.push_str("B")
+        cb.push_byte(0u8)
+        FfiOs.copy_to_raw(nbuf, cb.view_of())
+        write_BaBoneDef(defs, BaBoneDef {
+            name_off: 0u32,
+            name_len: 1u32,
+            parent: 1i32,
+            head: [0.0f32, 0.0f32, 0.0f32],
+            tail: [0.0f32, 1.0f32, 0.0f32],
+            roll: 0.0f32,
+        })?
+        write_BaBoneDef(defs + 40u64, BaBoneDef {
+            name_off: 2u32,
+            name_len: 1u32,
+            parent: 0i32,
+            head: [0.0f32, 1.0f32, 0.0f32],
+            tail: [0.0f32, 2.0f32, 0.0f32],
+            roll: 0.0f32,
+        })?
+        let .Err(cycle_bone_err) = try impl_ba_armature_put(handle, rig, defs, 2u64, nbuf, 4u64) else {
+            assert false
+            return
+        }
+        assert cycle_bone_err.status == .InvalidArgument
+        write_BaBoneDef(defs, BaBoneDef {
+            name_off: 0u32,
+            name_len: 0u32,
+            parent: -1i32,
+            head: [0.0f32, 0.0f32, 0.0f32],
+            tail: [0.0f32, 1.0f32, 0.0f32],
+            roll: 0.0f32,
+        })?
+        let .Err(empty_name_err) = try impl_ba_armature_put(handle, rig, defs, 1u64, nbuf, 4u64) else {
+            assert false
+            return
+        }
+        assert empty_name_err.status == .InvalidArgument
+    }
+}
+
+test "armature add IK validation and evaluated local pose" {
+    provide { std.Unsafe, FfiOs } {
+        let st0 = SceneState.new(.EngineOwned)
+        let rig = actor_armature_sim_tests_add_obj(mut st0, "Rig", BA_OBJ_EMPTY)?
+        let target = actor_armature_sim_tests_add_obj(mut st0, "Target", BA_OBJ_EMPTY)?
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let names = Vec.new<str>()
+        names.push("Root")
+        names.push("Mid")
+        names.push("Tip")
+        let parents = Vec.new<i32>()
+        parents.push(-1i32)
+        parents.push(0i32)
+        parents.push(1i32)
+        let heads = Vec.new<[f32; 3]>()
+        heads.push([0.0f32, 0.0f32, 0.0f32])
+        heads.push([0.0f32, 1.0f32, 0.0f32])
+        heads.push([0.0f32, 2.0f32, 0.0f32])
+        let tails = Vec.new<[f32; 3]>()
+        tails.push([0.0f32, 1.0f32, 0.0f32])
+        tails.push([0.0f32, 2.0f32, 0.0f32])
+        tails.push([0.0f32, 3.0f32, 0.0f32])
+        actor_armature_sim_tests_put_bones(handle, rig, names.view_of(), parents.view_of(), heads.view_of(), tails.view_of())?
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        st.objects[1u64].transform.location = [1.0f32, 1.0f32, 0.0f32]
+        scene_put(s_idx, s_bid, move st)
+        let rest = actor_armature_sim_tests_eval_local(handle, "Rig", 2.0f32)?
+        let m_rest_tip = actor_armature_sim_tests_find_matrix(rest.view_of(), "Tip")?
+        let rest_end = actor_armature_sim_tests_mat_point(m_rest_tip, 0.0f32, 1.0f32, 0.0f32)
+        assert rest_end[0u64] == 0.0f32 && rest_end[1u64] == 3.0f32 && rest_end[2u64] == 0.0f32
+        let tip_name = actor_armature_sim_tests_cstr("Tip")
+        defer FfiOs.free(tip_name)
+        let nope = actor_armature_sim_tests_cstr("Nope")
+        defer FfiOs.free(nope)
+        let root_name = actor_armature_sim_tests_cstr("Root")
+        defer FfiOs.free(root_name)
+        let .Err(chain_err) = try impl_ba_armature_add_ik(handle, rig, tip_name, target, 0u64, 0u32, 0u64, 0.0f32, 256u32, 10u32) else {
+            assert false
+            return
+        }
+        assert chain_err.status == .InvalidArgument
+        let .Err(iter_err) = try impl_ba_armature_add_ik(handle, rig, tip_name, target, 0u64, 0u32, 0u64, 0.0f32, 3u32, 10001u32) else {
+            assert false
+            return
+        }
+        assert iter_err.status == .InvalidArgument
+        let .Err(pole_err) = try impl_ba_armature_add_ik(handle, rig, tip_name, target, 0u64, 0u32, root_name, 0.0f32, 3u32, 10u32) else {
+            assert false
+            return
+        }
+        assert pole_err.status == .InvalidArgument
+        let .Err(missing_bone_err) = try impl_ba_armature_add_ik(handle, rig, nope, target, 0u64, 0u32, 0u64, 0.0f32, 3u32, 10u32) else {
+            assert false
+            return
+        }
+        assert missing_bone_err.status == .InvalidArgument
+        let .Err(missing_target_err) = try impl_ba_armature_add_ik(handle, rig, tip_name, 99u32, 0u64, 0u32, 0u64, 0.0f32, 3u32, 10u32) else {
+            assert false
+            return
+        }
+        assert missing_target_err.status == .InvalidArgument
+        let .Err(subtarget_err) = try impl_ba_armature_add_ik(handle, rig, tip_name, target, root_name, 0u32, 0u64, 0.0f32, 3u32, 10u32) else {
+            assert false
+            return
+        }
+        assert subtarget_err.status == .InvalidArgument
+        impl_ba_armature_add_ik(handle, rig, tip_name, target, 0u64, 0u32, 0u64, 0.0f32, 3u32, 20u32)?
+        let (s_idx2, s_bid2, st2) = scene_take(handle)?
+        let arm_idx = st2.find_armature_idx(44u32)
+        let ik_len = st2.armatures[0u64].ik.len()
+        let ik_bone = st2.armatures[0u64].ik[0u64].bone.clone()
+        let ik_target = st2.armatures[0u64].ik[0u64].target_obj
+        let ik_chain = st2.armatures[0u64].ik[0u64].chain_len
+        let ik_iters = st2.armatures[0u64].ik[0u64].iterations
+        let ik_inf = st2.armatures[0u64].ik[0u64].influence
+        let ik_pole_none = st2.armatures[0u64].ik[0u64].pole_obj.is_none()
+        let edited = st2.edited
+        scene_put(s_idx2, s_bid2, move st2)
+        assert arm_idx.is_none()
+        assert ik_len == 1u64 && ik_bone == "Tip" && ik_target == target
+        assert ik_chain == 3u32 && ik_iters == 20u32 && ik_inf == 1.0f32 && ik_pole_none && edited
+        let posed = actor_armature_sim_tests_eval_local(handle, "Rig", 1.0f32)?
+        let m_tip = actor_armature_sim_tests_find_matrix(posed.view_of(), "Tip")?
+        let end = actor_armature_sim_tests_mat_point(m_tip, 0.0f32, 1.0f32, 0.0f32)
+        assert actor_armature_sim_tests_dist3(end, [1.0f32, 1.0f32, 0.0f32]) < 0.05f32
+    }
+}
+
+test "armature solve two bone IK reachable unreachable and pole" {
+    provide { std.Unsafe, FfiOs } {
+        let st0 = SceneState.new(.EngineOwned)
+        let rig = actor_armature_sim_tests_add_obj(mut st0, "Rig", BA_OBJ_EMPTY)?
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let names = Vec.new<str>()
+        names.push("Root")
+        names.push("Lower")
+        let parents = Vec.new<i32>()
+        parents.push(-1i32)
+        parents.push(0i32)
+        let heads = Vec.new<[f32; 3]>()
+        heads.push([0.0f32, 0.0f32, 0.0f32])
+        heads.push([0.0f32, 1.0f32, 0.0f32])
+        let tails = Vec.new<[f32; 3]>()
+        tails.push([0.0f32, 1.0f32, 0.0f32])
+        tails.push([0.0f32, 2.0f32, 0.0f32])
+        actor_armature_sim_tests_put_bones(handle, rig, names.view_of(), parents.view_of(), heads.view_of(), tails.view_of())?
+        actor_armature_sim_tests_solve_fullbody(handle, rig, 1u32, "Lower", 2u32, [0.5f32, 1.0f32, 0.0f32], .None, 16u32)?
+        let e1 = actor_armature_sim_tests_eval_local(handle, "Rig", 1.0f32)?
+        let m1_lower = actor_armature_sim_tests_find_matrix(e1.view_of(), "Lower")?
+        let end1 = actor_armature_sim_tests_mat_point(m1_lower, 0.0f32, 1.0f32, 0.0f32)
+        assert actor_armature_sim_tests_dist3(end1, [0.5f32, 1.0f32, 0.0f32]) <= 1e-4f32
+        let m1_root = actor_armature_sim_tests_find_matrix(e1.view_of(), "Root")?
+        let root1 = actor_armature_sim_tests_mat_translation(m1_root)
+        assert root1[0u64] == 0.0f32 && root1[1u64] == 0.0f32 && root1[2u64] == 0.0f32
+        actor_armature_sim_tests_solve_fullbody(handle, rig, 2u32, "Lower", 2u32, [10.0f32, 0.0f32, 0.0f32], .None, 16u32)?
+        let e2 = actor_armature_sim_tests_eval_local(handle, "Rig", 2.0f32)?
+        let m2_lower = actor_armature_sim_tests_find_matrix(e2.view_of(), "Lower")?
+        let end2 = actor_armature_sim_tests_mat_point(m2_lower, 0.0f32, 1.0f32, 0.0f32)
+        let reach2 = Vec3.from_arr(end2).length()
+        assert reach2 <= 2.0f32 * 0.9995f32 + 1e-4f32
+        assert reach2 > 1.9f32
+        assert std.f32.is_finite(end2[0u64]) && std.f32.is_finite(end2[1u64]) && std.f32.is_finite(end2[2u64])
+        actor_armature_sim_tests_solve_fullbody(handle, rig, 3u32, "Lower", 2u32, [0.0f32, 1.0f32, 0.0f32], .Some([2.0f32, 0.0f32, 0.0f32]), 16u32)?
+        let e3 = actor_armature_sim_tests_eval_local(handle, "Rig", 3.0f32)?
+        let m3_lower = actor_armature_sim_tests_find_matrix(e3.view_of(), "Lower")?
+        let elbow3 = actor_armature_sim_tests_mat_translation(m3_lower)
+        let end3 = actor_armature_sim_tests_mat_point(m3_lower, 0.0f32, 1.0f32, 0.0f32)
+        assert elbow3[0u64] > 0.5f32
+        assert actor_armature_sim_tests_dist3(end3, [0.0f32, 1.0f32, 0.0f32]) <= 1e-4f32
+        actor_armature_sim_tests_solve_fullbody(handle, rig, 4u32, "Lower", 2u32, [0.0f32, 1.0f32, 0.0f32], .Some([-2.0f32, 0.0f32, 0.0f32]), 16u32)?
+        let e4 = actor_armature_sim_tests_eval_local(handle, "Rig", 4.0f32)?
+        let m4_lower = actor_armature_sim_tests_find_matrix(e4.view_of(), "Lower")?
+        let elbow4 = actor_armature_sim_tests_mat_translation(m4_lower)
+        let end4 = actor_armature_sim_tests_mat_point(m4_lower, 0.0f32, 1.0f32, 0.0f32)
+        assert elbow4[0u64] < -0.5f32
+        assert actor_armature_sim_tests_dist3(end4, [0.0f32, 1.0f32, 0.0f32]) <= 1e-4f32
+    }
+}
+
+test "armature solve FABRIK IK convergence and bone lengths" {
+    provide { std.Unsafe, FfiOs } {
+        let st0 = SceneState.new(.EngineOwned)
+        let rig = actor_armature_sim_tests_add_obj(mut st0, "Rig", BA_OBJ_EMPTY)?
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let names = Vec.new<str>()
+        names.push("Root")
+        names.push("B1")
+        names.push("B2")
+        names.push("B3")
+        let parents = Vec.new<i32>()
+        parents.push(-1i32)
+        parents.push(0i32)
+        parents.push(1i32)
+        parents.push(2i32)
+        let heads = Vec.new<[f32; 3]>()
+        heads.push([0.0f32, 0.0f32, 0.0f32])
+        heads.push([0.0f32, 1.0f32, 0.0f32])
+        heads.push([0.0f32, 2.0f32, 0.0f32])
+        heads.push([0.0f32, 3.0f32, 0.0f32])
+        let tails = Vec.new<[f32; 3]>()
+        tails.push([0.0f32, 1.0f32, 0.0f32])
+        tails.push([0.0f32, 2.0f32, 0.0f32])
+        tails.push([0.0f32, 3.0f32, 0.0f32])
+        tails.push([0.0f32, 4.0f32, 0.0f32])
+        actor_armature_sim_tests_put_bones(handle, rig, names.view_of(), parents.view_of(), heads.view_of(), tails.view_of())?
+        let target: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+        actor_armature_sim_tests_solve_fullbody(handle, rig, 1u32, "B3", 4u32, target, .None, 64u32)?
+        let entries = actor_armature_sim_tests_eval_local(handle, "Rig", 1.0f32)?
+        let m0 = actor_armature_sim_tests_find_matrix(entries.view_of(), "Root")?
+        let m1 = actor_armature_sim_tests_find_matrix(entries.view_of(), "B1")?
+        let m2 = actor_armature_sim_tests_find_matrix(entries.view_of(), "B2")?
+        let m3 = actor_armature_sim_tests_find_matrix(entries.view_of(), "B3")?
+        let h0 = actor_armature_sim_tests_mat_translation(m0)
+        let h1 = actor_armature_sim_tests_mat_translation(m1)
+        let h2 = actor_armature_sim_tests_mat_translation(m2)
+        let h3 = actor_armature_sim_tests_mat_translation(m3)
+        let end = actor_armature_sim_tests_mat_point(m3, 0.0f32, 1.0f32, 0.0f32)
+        assert actor_armature_sim_tests_near(actor_armature_sim_tests_dist3(h0, h1), 1.0f32, 1e-4f32)
+        assert actor_armature_sim_tests_near(actor_armature_sim_tests_dist3(h1, h2), 1.0f32, 1e-4f32)
+        assert actor_armature_sim_tests_near(actor_armature_sim_tests_dist3(h2, h3), 1.0f32, 1e-4f32)
+        assert actor_armature_sim_tests_near(actor_armature_sim_tests_dist3(h3, end), 1.0f32, 1e-4f32)
+        assert actor_armature_sim_tests_dist3(end, target) <= 1e-3f32
+        assert std.f32.is_finite(end[0u64]) && std.f32.is_finite(end[1u64]) && std.f32.is_finite(end[2u64])
+    }
+}
+
+test "armature motion interval validation and transform interpolation" {
+    let centered = motion_interval(10.0f32, 0.5f32, 0.0f32, 0.0f32)?
+    assert actor_armature_sim_tests_near(centered[0u64], 9.75f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(centered[1u64], 10.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(centered[2u64], 10.25f32, 1e-6f32)
+    let leading = motion_interval(10.0f32, 0.5f32, -0.5f32, 0.0f32)?
+    assert actor_armature_sim_tests_near(leading[0u64], 9.5f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(leading[1u64], 9.75f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(leading[2u64], 10.0f32, 1e-6f32)
+    let trailing = motion_interval(10.0f32, 0.5f32, 0.0f32, 0.5f32)?
+    assert actor_armature_sim_tests_near(trailing[0u64], 10.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(trailing[1u64], 10.25f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(trailing[2u64], 10.5f32, 1e-6f32)
+    let asym = motion_interval(10.0f32, 0.5f32, -0.3f32, 0.3f32)?
+    assert actor_armature_sim_tests_near(asym[0u64], 9.7f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(asym[1u64], 10.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(asym[2u64], 10.3f32, 1e-6f32)
+    let clamped = motion_interval(0.1f32, 0.5f32, 0.0f32, 0.0f32)?
+    assert clamped[0u64] == 0.0f32
+    assert actor_armature_sim_tests_near(clamped[1u64], 0.1f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(clamped[2u64], 0.35f32, 1e-6f32)
+    let .Err(e_nan) = try motion_interval(std.f32.from_bits(0x7fc00000u32), 0.5f32, 0.0f32, 0.0f32) else {
+        assert false
+        return
+    }
+    assert e_nan.status == .InvalidArgument
+    let .Err(e_shutter) = try motion_interval(10.0f32, -0.1f32, 0.0f32, 0.0f32) else {
+        assert false
+        return
+    }
+    assert e_shutter.status == .InvalidArgument
+    let .Err(e_open) = try motion_interval(10.0f32, 0.5f32, 0.25f32, 0.25f32) else {
+        assert false
+        return
+    }
+    assert e_open.status == .InvalidArgument
+    let .Err(e_close) = try motion_interval(10.0f32, 0.5f32, 0.0f32, -0.25f32) else {
+        assert false
+        return
+    }
+    assert e_close.status == .InvalidArgument
+    let .Err(e_asym) = try motion_interval(10.0f32, 0.5f32, -0.2f32, 0.5f32) else {
+        assert false
+        return
+    }
+    assert e_asym.status == .InvalidArgument
+    let a = Transform {
+        location: [0.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+    let b = Transform {
+        location: [2.0f32, 4.0f32, 6.0f32],
+        rotation: [0.0f32, 0.0f32, 1.5707963f32],
+        scale: [3.0f32, 5.0f32, 7.0f32],
+    }
+    let mid = motion_interpolate_transform(a, b, 0.5f32)
+    assert actor_armature_sim_tests_near(mid.location[0u64], 1.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(mid.location[1u64], 2.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(mid.location[2u64], 3.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(mid.scale[0u64], 2.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(mid.scale[1u64], 3.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(mid.scale[2u64], 4.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(mid.rotation[0u64], 0.0f32, 1e-4f32)
+    assert actor_armature_sim_tests_near(mid.rotation[1u64], 0.0f32, 1e-4f32)
+    assert actor_armature_sim_tests_near(mid.rotation[2u64], 0.78539816f32, 1e-4f32)
+    let at0 = motion_interpolate_transform(a, b, 0.0f32)
+    assert actor_armature_sim_tests_near(at0.location[0u64], 0.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(at0.rotation[2u64], 0.0f32, 1e-4f32)
+    let at1 = motion_interpolate_transform(a, b, 1.0f32)
+    assert actor_armature_sim_tests_near(at1.location[2u64], 6.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(at1.scale[2u64], 7.0f32, 1e-6f32)
+    assert actor_armature_sim_tests_near(at1.rotation[2u64], 1.5707963f32, 1e-4f32)
+    let same = Transform {
+        location: [1.5f32, -2.5f32, 3.25f32],
+        rotation: [0.2f32, 0.3f32, 0.4f32],
+        scale: [2.0f32, 2.5f32, 3.0f32],
+    }
+    let same2 = motion_interpolate_transform(same, same, 0.5f32)
+    assert same2.location[0u64] == same.location[0u64]
+    assert same2.location[1u64] == same.location[1u64]
+    assert same2.location[2u64] == same.location[2u64]
+    assert same2.rotation[0u64] == same.rotation[0u64]
+    assert same2.rotation[1u64] == same.rotation[1u64]
+    assert same2.rotation[2u64] == same.rotation[2u64]
+    assert same2.scale[0u64] == same.scale[0u64]
+    assert same2.scale[1u64] == same.scale[1u64]
+    assert same2.scale[2u64] == same.scale[2u64]
+}
+
+test "armature key bones layers and IK pole angle" {
+    provide { std.Unsafe, FfiOs } {
+        let st0 = SceneState.new(.EngineOwned)
+        let rig = actor_armature_sim_tests_add_obj(mut st0, "Rig", BA_OBJ_EMPTY)?
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let names = Vec.new<str>()
+        names.push("Root")
+        let parents = Vec.new<i32>()
+        parents.push(-1i32)
+        let heads = Vec.new<[f32; 3]>()
+        heads.push([0.0f32, 0.0f32, 0.0f32])
+        let tails = Vec.new<[f32; 3]>()
+        tails.push([0.0f32, 1.0f32, 0.0f32])
+        actor_armature_sim_tests_put_bones(handle, rig, names.view_of(), parents.view_of(), heads.view_of(), tails.view_of())?
+        let frames = FfiOs.alloc(8u64)
+        defer FfiOs.free(frames)
+        actor_armature_sim_tests_put_f32s(frames, [1.0f32, 2.0f32])
+        let name_ptr = FfiOs.alloc(8u64)
+        defer FfiOs.free(name_ptr)
+        let nb = std.bytes.Bytes.with_capacity(8u64)
+        nb.push_str("Root")
+        nb.push_byte(0u8)
+        FfiOs.copy_to_raw(name_ptr, nb.view_of())
+        let quats = FfiOs.alloc(32u64)
+        defer FfiOs.free(quats)
+        actor_armature_sim_tests_put_f32s(quats, [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let locs = FfiOs.alloc(24u64)
+        defer FfiOs.free(locs)
+        actor_armature_sim_tests_put_f32s(locs, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        let base_layer = actor_armature_sim_tests_cstr("base")
+        defer FfiOs.free(base_layer)
+        impl_ba_armature_key_bones(handle, rig, base_layer, 0u32, frames, 2u64, name_ptr, 5u64, 1u64, quats, locs)?
+        let spin_q = std.f32.sqrt(0.5f32)
+        actor_armature_sim_tests_put_f32s(quats, [0.0f32, 0.0f32, spin_q, spin_q, 0.0f32, 0.0f32, spin_q, spin_q])
+        let spin_layer = actor_armature_sim_tests_cstr("spin")
+        defer FfiOs.free(spin_layer)
+        impl_ba_armature_key_bones(handle, rig, spin_layer, 1u32, frames, 2u64, name_ptr, 5u64, 1u64, quats, 0u64)?
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        let keys_len = st.armatures[0u64].bones[0u64].keys.len()
+        let lk_len = st.armatures[0u64].bones[0u64].layer_keys.len()
+        let lk0 = st.armatures[0u64].bones[0u64].layer_keys[0u64].clone()
+        let lk1 = st.armatures[0u64].bones[0u64].layer_keys[1u64].clone()
+        let lk2 = st.armatures[0u64].bones[0u64].layer_keys[2u64].clone()
+        let lk3 = st.armatures[0u64].bones[0u64].layer_keys[3u64].clone()
+        scene_put(s_idx, s_bid, move st)
+        assert keys_len == 0u64
+        assert lk_len == 4u64
+        assert lk0.layer_name == "base" && lk0.blend_mode == 0u32 && lk0.frame == 1u32
+        assert lk0.quat[0u64] == 0.0f32 && lk0.quat[1u64] == 0.0f32 && lk0.quat[2u64] == 0.0f32 && lk0.quat[3u64] == 1.0f32
+        assert lk0.loc.is_some()
+        assert lk1.layer_name == "base" && lk1.blend_mode == 0u32 && lk1.frame == 2u32
+        assert lk1.quat[3u64] == 1.0f32 && lk1.loc.is_some()
+        assert lk2.layer_name == "spin" && lk2.blend_mode == 1u32 && lk2.frame == 1u32
+        assert actor_armature_sim_tests_near(lk2.quat[2u64], 0.70710678f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(lk2.quat[3u64], 0.70710678f32, 1e-5f32)
+        assert lk2.loc.is_none()
+        assert lk3.layer_name == "spin" && lk3.blend_mode == 1u32 && lk3.frame == 2u32
+        assert lk3.loc.is_none()
+        let layered = actor_armature_sim_tests_eval_local(handle, "Rig", 1.0f32)?
+        let m_layered = actor_armature_sim_tests_find_matrix(layered.view_of(), "Root")?
+        let tip = actor_armature_sim_tests_mat_point(m_layered, 0.0f32, 1.0f32, 0.0f32)
+        assert actor_armature_sim_tests_near(tip[0u64], -1.0f32, 1e-4f32)
+        assert actor_armature_sim_tests_near(tip[1u64], 0.0f32, 1e-4f32)
+        assert actor_armature_sim_tests_near(tip[2u64], 0.0f32, 1e-4f32)
+        let st1 = SceneState.new(.EngineOwned)
+        let ik_rig = actor_armature_sim_tests_add_obj(mut st1, "IKRig", BA_OBJ_EMPTY)?
+        let target_obj = actor_armature_sim_tests_add_obj(mut st1, "Target", BA_OBJ_EMPTY)?
+        let pole_obj = actor_armature_sim_tests_add_obj(mut st1, "Pole", BA_OBJ_EMPTY)?
+        st1.objects[1u64].transform.location = [0.0f32, 1.5f32, 0.0f32]
+        st1.objects[2u64].transform.location = [2.0f32, 0.0f32, 0.0f32]
+        let handle2 = scene_insert(move st1, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle2)
+        let ik_names = Vec.new<str>()
+        ik_names.push("Root")
+        ik_names.push("Lower")
+        let ik_parents = Vec.new<i32>()
+        ik_parents.push(-1i32)
+        ik_parents.push(0i32)
+        let ik_heads = Vec.new<[f32; 3]>()
+        ik_heads.push([0.0f32, 0.0f32, 0.0f32])
+        ik_heads.push([0.0f32, 1.0f32, 0.0f32])
+        let ik_tails = Vec.new<[f32; 3]>()
+        ik_tails.push([0.0f32, 1.0f32, 0.0f32])
+        ik_tails.push([0.0f32, 2.0f32, 0.0f32])
+        actor_armature_sim_tests_put_bones(handle2, ik_rig, ik_names.view_of(), ik_parents.view_of(), ik_heads.view_of(), ik_tails.view_of())?
+        let lower_name = actor_armature_sim_tests_cstr("Lower")
+        defer FfiOs.free(lower_name)
+        impl_ba_armature_add_ik(handle2, ik_rig, lower_name, target_obj, 0u64, pole_obj, 0u64, 0.0f32, 2u32, 16u32)?
+        let pose0 = actor_armature_sim_tests_eval_local(handle2, "IKRig", 1.0f32)?
+        let m_lower0 = actor_armature_sim_tests_find_matrix(pose0.view_of(), "Lower")?
+        let elbow0 = actor_armature_sim_tests_mat_translation(m_lower0)
+        let end0 = actor_armature_sim_tests_mat_point(m_lower0, 0.0f32, 1.0f32, 0.0f32)
+        assert actor_armature_sim_tests_dist3(end0, [0.0f32, 1.5f32, 0.0f32]) <= 1e-4f32
+        let (s_idx2, s_bid2, st2) = scene_take(handle2)?
+        let ik_count = st2.armatures[0u64].ik.len()
+        let stored_angle = st2.armatures[0u64].ik[0u64].pole_angle
+        st2.armatures[0u64].ik[0u64].pole_angle = 1.5707963f32
+        scene_put(s_idx2, s_bid2, move st2)
+        assert ik_count == 1u64 && stored_angle == 0.0f32
+        let pose1 = actor_armature_sim_tests_eval_local(handle2, "IKRig", 1.0f32)?
+        let m_lower1 = actor_armature_sim_tests_find_matrix(pose1.view_of(), "Lower")?
+        let elbow1 = actor_armature_sim_tests_mat_translation(m_lower1)
+        let end1 = actor_armature_sim_tests_mat_point(m_lower1, 0.0f32, 1.0f32, 0.0f32)
+        assert actor_armature_sim_tests_dist3(end1, [0.0f32, 1.5f32, 0.0f32]) <= 1e-4f32
+        assert actor_armature_sim_tests_dist3(elbow0, elbow1) > 0.2f32
+        assert std.f32.is_finite(elbow0[0u64]) && std.f32.is_finite(elbow1[0u64])
+    }
+}
+
+// ---- ext ----
+
+test "ext state set get buffer too small and long slot id" {
+    provide { std.Unsafe, FfiOs, actor_armature_sim_tests_extmock } {
+        let st0 = SceneState.new(.EngineOwned)
+        let ent = actor_armature_sim_tests_add_obj(mut st0, "Ent", BA_OBJ_EMPTY)?
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        assert ent == 1u32
+        let e = actor_armature_sim_tests_cstr("Ent")
+        defer FfiOs.free(e)
+        let slot = actor_armature_sim_tests_cstr("slotA")
+        defer FfiOs.free(slot)
+        let data = FfiOs.alloc(4u64)
+        defer FfiOs.free(data)
+        raw_write_u8(data, 1u8)
+        raw_write_u8(data + 1u64, 2u8)
+        raw_write_u8(data + 2u64, 3u8)
+        raw_write_u8(data + 3u64, 4u8)
+        impl_ba_ext_state_set(handle, e, slot, data, 4u64)?
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let outbuf = FfiOs.alloc(4u64)
+        defer FfiOs.free(outbuf)
+        impl_ba_ext_state_get(handle, e, slot, outbuf, 4u64, out_len)?
+        assert raw_read_u64(out_len) == 4u64
+        let got = read_u8_slice(outbuf, 4u64)?
+        assert got[0u64] == 1u8 && got[1u64] == 2u8 && got[2u64] == 3u8 && got[3u64] == 4u8
+        let .Err(small_err) = try impl_ba_ext_state_get(handle, e, slot, outbuf, 2u64, out_len) else {
+            assert false
+            return
+        }
+        assert small_err.status == .BufferTooSmall
+        assert raw_read_u64(out_len) == 4u64
+        let long_slot_text = "slot_id_exceeding_sixty_three_bytes_0123456789_abcdefghijklmnopqrstuvwxyz"
+        assert long_slot_text.len() > 63u64
+        let long_slot = actor_armature_sim_tests_cstr(long_slot_text)
+        defer FfiOs.free(long_slot)
+        raw_write_u8(data, 5u8)
+        raw_write_u8(data + 1u64, 6u8)
+        impl_ba_ext_state_set(handle, e, long_slot, data, 2u64)?
+        impl_ba_ext_state_get(handle, e, long_slot, outbuf, 4u64, out_len)?
+        assert raw_read_u64(out_len) == 2u64
+        assert raw_read_u8(outbuf) == 5u8
+        assert raw_read_u8(outbuf + 1u64) == 6u8
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        let direct = st.objects[0u64].idprops.get_cloned("ba_ext:slotA")
+        let entries = st.objects[0u64].idprops.clone().into_entries()
+        let hashed_count: u64 = 0u64
+        for pair in entries {
+            if pair.0.starts_with("ba_ext_h:") {
+                hashed_count += 1u64
+            }
+        }
+        scene_put(s_idx, s_bid, move st)
+        let .Some(prop) = direct else {
+            assert false
+            return
+        }
+        let .Some(pb) = prop.as_bytes() else {
+            assert false
+            return
+        }
+        assert pb.len() == 4u64 && pb[0u64] == 1u8 && pb[3u64] == 4u8
+        assert hashed_count >= 1u64
+        let missing = actor_armature_sim_tests_cstr("missing")
+        defer FfiOs.free(missing)
+        let .Err(missing_err) = try impl_ba_ext_state_get(handle, e, missing, outbuf, 4u64, out_len) else {
+            assert false
+            return
+        }
+        assert missing_err.status == .InvalidArgument
+    }
+}
+
+test "ext registry root list load discover and root export" {
+    provide { std.Unsafe, FfiOs, actor_armature_sim_tests_extmock } {
+        ext_registry_set_root(.Some("/opt/ba-exts"))
+        let count_ptr = FfiOs.alloc(4u64)
+        defer FfiOs.free(count_ptr)
+        impl_ba_ext_discover(0u64, count_ptr)?
+        assert raw_read_u32(count_ptr) >= 1u32
+        let list = ext_registry_list()
+        let found_root: u64 = 0u64
+        for info in list {
+            if info.id == "disc_ext" && info.path == "/opt/ba-exts" && info.loaded {
+                found_root += 1u64
+            }
+        }
+        assert found_root == 1u64
+        ext_registry_set_root(.None)
+        impl_ba_ext_discover(0u64, count_ptr)?
+        let list2 = ext_registry_list()
+        let found_cleared: u64 = 0u64
+        for info in list2 {
+            if info.id == "disc_ext" && info.path.is_empty() {
+                found_cleared += 1u64
+            }
+        }
+        assert found_cleared == 1u64
+        let paths = Vec.new<str>()
+        paths.push("mock-lib.so")
+        load_extension_paths(paths.view_of())?
+        load_extension_paths(paths.view_of())?
+        let loaded_paths = loaded_extension_paths()
+        let path_hits: u64 = 0u64
+        for p in loaded_paths {
+            if p == "mock-lib.so" {
+                path_hits += 1u64
+            }
+        }
+        assert path_hits == 1u64
+        let list3 = ext_registry_list()
+        let mock_hits: u64 = 0u64
+        for info in list3 {
+            if info.id == "mock_ext" {
+                mock_hits += 1u64
+                assert info.version == "2.0" && info.path == "mock-lib.so"
+                assert info.abi_version == 3u32 && info.loaded
+            }
+        }
+        assert mock_hits == 1u64
+        let ext_name = actor_armature_sim_tests_cstr("mock_ext")
+        defer FfiOs.free(ext_name)
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let outbuf = FfiOs.alloc(32u64)
+        defer FfiOs.free(outbuf)
+        impl_ba_ext_root(ext_name, outbuf, 32u64, out_len)?
+        assert raw_read_u64(out_len) == 11u64
+        let got = read_u8_slice(outbuf, 11u64)?
+        let expected = std.bytes.of_str("mock-lib.so")
+        let bi = 0u64
+        while bi < 11u64 {
+            assert got[bi] == expected[bi]
+            bi += 1u64
+        }
+        let .Err(small_err) = try impl_ba_ext_root(ext_name, outbuf, 2u64, out_len) else {
+            assert false
+            return
+        }
+        assert small_err.status == .BufferTooSmall
+        assert raw_read_u64(out_len) == 11u64
+        let unknown = actor_armature_sim_tests_cstr("nope_ext")
+        defer FfiOs.free(unknown)
+        let .Err(unknown_err) = try impl_ba_ext_root(unknown, outbuf, 32u64, out_len) else {
+            assert false
+            return
+        }
+        assert unknown_err.status == .InvalidArgument
+    }
+}
+
+test "ext call retry cache avoids duplicate backend calls" {
+    provide { std.Unsafe, FfiOs, actor_armature_sim_tests_extmock } {
+        actor_armature_sim_tests_mock_reset()
+        let paths = Vec.new<str>()
+        paths.push("retry-lib.so")
+        load_extension_paths(paths.view_of())?
+        let op = actor_armature_sim_tests_cstr("ping")
+        defer FfiOs.free(op)
+        let req = FfiOs.alloc(3u64)
+        defer FfiOs.free(req)
+        raw_write_u8(req, 1u8)
+        raw_write_u8(req + 1u64, 2u8)
+        raw_write_u8(req + 2u64, 3u8)
+        let req2 = FfiOs.alloc(2u64)
+        defer FfiOs.free(req2)
+        raw_write_u8(req2, 9u8)
+        raw_write_u8(req2 + 1u64, 9u8)
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let outbuf = FfiOs.alloc(16u64)
+        defer FfiOs.free(outbuf)
+        let .Err(small_err) = try impl_ba_ext_call(0u64, op, req, 3u64, outbuf, 2u64, out_len) else {
+            assert false
+            return
+        }
+        assert small_err.status == .BufferTooSmall
+        assert raw_read_u64(out_len) == 6u64
+        assert actor_armature_sim_tests_mock_counter_get() == 1u64
+        impl_ba_ext_call(0u64, op, req, 3u64, outbuf, 16u64, out_len)?
+        assert raw_read_u64(out_len) == 6u64
+        assert actor_armature_sim_tests_mock_counter_get() == 1u64
+        let got = read_u8_slice(outbuf, 6u64)?
+        assert got[0u64] == 7u8 && got[1u64] == 8u8 && got[2u64] == 9u8
+        assert got[3u64] == 10u8 && got[4u64] == 11u8 && got[5u64] == 12u8
+        impl_ba_ext_call(0u64, op, req2, 2u64, outbuf, 16u64, out_len)?
+        assert actor_armature_sim_tests_mock_counter_get() == 2u64
+        assert raw_read_u64(out_len) == 6u64
+        impl_ba_ext_call(0u64, op, req, 3u64, outbuf, 16u64, out_len)?
+        assert actor_armature_sim_tests_mock_counter_get() == 3u64
+        assert raw_read_u64(out_len) == 6u64
+    }
+}
+
+test "ext eval panel overlay route through mock and state set validates slot" {
+    provide { std.Unsafe, FfiOs, actor_armature_sim_tests_extmock } {
+        let eval_id = actor_armature_sim_tests_cstr("sample.eval")
+        defer FfiOs.free(eval_id)
+        let slot_ptr = FfiOs.alloc(3u64)
+        defer FfiOs.free(slot_ptr)
+        raw_write_u8(slot_ptr, 5u8)
+        raw_write_u8(slot_ptr + 1u64, 6u8)
+        raw_write_u8(slot_ptr + 2u64, 7u8)
+        let inputs_ptr = FfiOs.alloc(2u64)
+        defer FfiOs.free(inputs_ptr)
+        raw_write_u8(inputs_ptr, 8u8)
+        raw_write_u8(inputs_ptr + 1u64, 9u8)
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let outbuf = FfiOs.alloc(128u64)
+        defer FfiOs.free(outbuf)
+        let frame: f32 = 1.5f32
+        let eval_expect = std.bytes.Bytes.with_capacity(25u64)
+        eval_expect.push_u64_le(3u64)
+        eval_expect.push_byte(5u8)
+        eval_expect.push_byte(6u8)
+        eval_expect.push_byte(7u8)
+        eval_expect.push_u32_le(std.f32.to_bits(frame))
+        eval_expect.push_u64_le(2u64)
+        eval_expect.push_byte(8u8)
+        eval_expect.push_byte(9u8)
+        let eval_expected = std.bytes.Bytes.into_vec(move eval_expect)
+        impl_ba_ext_eval(eval_id, slot_ptr, 3u64, frame, inputs_ptr, 2u64, outbuf, 128u64, out_len)?
+        assert raw_read_u64(out_len) == eval_expected.len()
+        let got_eval = read_u8_slice(outbuf, eval_expected.len())?
+        let ei = 0u64
+        while ei < eval_expected.len() {
+            assert got_eval[ei] == eval_expected[ei]
+            ei += 1u64
+        }
+        let panel_expect = std.bytes.Bytes.with_capacity(11u64)
+        panel_expect.push_u64_le(3u64)
+        panel_expect.push_byte(5u8)
+        panel_expect.push_byte(6u8)
+        panel_expect.push_byte(7u8)
+        let panel_expected = std.bytes.Bytes.into_vec(move panel_expect)
+        impl_ba_ext_panel(eval_id, slot_ptr, 3u64, outbuf, 128u64, out_len)?
+        assert raw_read_u64(out_len) == panel_expected.len()
+        let got_panel = read_u8_slice(outbuf, panel_expected.len())?
+        let pi = 0u64
+        while pi < panel_expected.len() {
+            assert got_panel[pi] == panel_expected[pi]
+            pi += 1u64
+        }
+        let overlay_expect = std.bytes.Bytes.with_capacity(15u64)
+        overlay_expect.push_u64_le(3u64)
+        overlay_expect.push_byte(5u8)
+        overlay_expect.push_byte(6u8)
+        overlay_expect.push_byte(7u8)
+        overlay_expect.push_u32_le(std.f32.to_bits(frame))
+        let overlay_expected = std.bytes.Bytes.into_vec(move overlay_expect)
+        impl_ba_ext_overlay(eval_id, slot_ptr, 3u64, frame, outbuf, 128u64, out_len)?
+        assert raw_read_u64(out_len) == overlay_expected.len()
+        let got_overlay = read_u8_slice(outbuf, overlay_expected.len())?
+        let oi = 0u64
+        while oi < overlay_expected.len() {
+            assert got_overlay[oi] == overlay_expected[oi]
+            oi += 1u64
+        }
+        let st0 = SceneState.new(.EngineOwned)
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let bad_slot = actor_armature_sim_tests_cstr("bad_slot")
+        defer FfiOs.free(bad_slot)
+        let good_slot = actor_armature_sim_tests_cstr("good_slot")
+        defer FfiOs.free(good_slot)
+        let state_ptr = FfiOs.alloc(2u64)
+        defer FfiOs.free(state_ptr)
+        raw_write_u8(state_ptr, 10u8)
+        raw_write_u8(state_ptr + 1u64, 11u8)
+        actor_armature_sim_tests_mock_reset()
+        let .Err(bad_slot_err) = try impl_ba_ext_state_set(handle, 0u64, bad_slot, state_ptr, 2u64) else {
+            assert false
+            return
+        }
+        assert bad_slot_err.status == .InvalidArgument
+        assert actor_armature_sim_tests_mock_counter_get() == 1u64
+        impl_ba_ext_state_set(handle, 0u64, good_slot, state_ptr, 2u64)?
+        assert actor_armature_sim_tests_mock_counter_get() == 2u64
+        impl_ba_ext_state_get(handle, 0u64, good_slot, outbuf, 128u64, out_len)?
+        assert raw_read_u64(out_len) == 2u64
+        assert raw_read_u8(outbuf) == 10u8 && raw_read_u8(outbuf + 1u64) == 11u8
+    }
+}
+
+// ---- garment_cloth_soft ----
+
+test "garment material presets aliases and unknown fabric" {
+    provide { std.Unsafe, FfiOs } {
+        let cotton = actor_armature_sim_tests_material("cotton_poplin")?
+        assert cotton.kg_m2 == 0.118f32
+        assert cotton.stretch[0u64] == 4000.0f32 && cotton.stretch[1u64] == 3000.0f32
+        assert cotton.shear == 40.0f32 && cotton.poisson == 0.1f32
+        assert cotton.max_stretch[0u64] == 0.025f32 && cotton.max_stretch[1u64] == 0.03f32
+        assert cotton.thickness == 0.00025f32
+        assert cotton.friction[0u64] == 0.7f32 && cotton.friction[1u64] == 0.45f32
+        assert cotton.body_friction[0u64] == 0.42f32 && cotton.body_friction[1u64] == 0.35f32
+        assert cotton.drag == 1.1f32 && cotton.skin_drag == 0.05f32 && cotton.lift == 0.6f32
+        let poplin = actor_armature_sim_tests_material("poplin")?
+        assert actor_armature_sim_tests_mat_eq(poplin, cotton)
+        let silk = actor_armature_sim_tests_material("silk")?
+        let silk_canon = actor_armature_sim_tests_material("silk_charmeuse")?
+        assert actor_armature_sim_tests_mat_eq(silk, silk_canon)
+        assert silk.kg_m2 == 0.082f32
+        assert silk.stretch[0u64] == 6000.0f32 && silk.stretch[1u64] == 5000.0f32
+        assert silk.shear == 12.0f32 && silk.poisson == 0.1f32
+        assert silk.thickness == 0.00018f32
+        assert silk.friction[0u64] == 0.26f32 && silk.friction[1u64] == 0.2f32
+        assert silk.body_friction[0u64] == 0.22f32 && silk.body_friction[1u64] == 0.18f32
+        assert silk.drag == 1.1f32 && silk.skin_drag == 0.04f32 && silk.lift == 0.6f32
+        let denim = actor_armature_sim_tests_material("denim")?
+        let denim_canon = actor_armature_sim_tests_material("heavy_denim")?
+        assert actor_armature_sim_tests_mat_eq(denim, denim_canon)
+        assert denim.kg_m2 == 0.475f32
+        assert denim.stretch[0u64] == 9000.0f32 && denim.stretch[1u64] == 6000.0f32
+        assert denim.shear == 190.0f32
+        assert denim.max_stretch[0u64] == 0.015f32 && denim.max_stretch[1u64] == 0.02f32
+        assert denim.thickness == 0.001f32
+        assert denim.friction[0u64] == 0.75f32 && denim.friction[1u64] == 0.55f32
+        assert denim.body_friction[0u64] == 0.4f32 && denim.body_friction[1u64] == 0.33f32
+        let leather = actor_armature_sim_tests_material("leather")?
+        assert leather.kg_m2 == 0.75f32
+        assert leather.stretch[0u64] == 9000.0f32 && leather.stretch[1u64] == 8000.0f32
+        assert leather.shear == 3200.0f32 && leather.poisson == 0.35f32
+        assert leather.max_stretch[0u64] == 0.05f32 && leather.max_stretch[1u64] == 0.06f32
+        assert leather.thickness == 0.0011f32
+        assert leather.friction[0u64] == 0.7f32 && leather.friction[1u64] == 0.6f32
+        assert leather.body_friction[0u64] == 0.55f32 && leather.body_friction[1u64] == 0.48f32
+        assert leather.drag == 1.1f32 && leather.skin_drag == 0.03f32 && leather.lift == 0.6f32
+        let jersey = actor_armature_sim_tests_material("jersey")?
+        let knit = actor_armature_sim_tests_material("knit_jersey")?
+        assert actor_armature_sim_tests_mat_eq(jersey, knit)
+        assert jersey.kg_m2 == 0.16f32 && jersey.shear == 27.0f32 && jersey.poisson == 0.3f32
+        let fleece = actor_armature_sim_tests_material("fleece")?
+        let fleece_canon = actor_armature_sim_tests_material("heavy_fleece")?
+        assert actor_armature_sim_tests_mat_eq(fleece, fleece_canon)
+        let wool = actor_armature_sim_tests_material("wool")?
+        let suiting = actor_armature_sim_tests_material("suiting")?
+        let wool_canon = actor_armature_sim_tests_material("wool_suiting")?
+        assert actor_armature_sim_tests_mat_eq(wool, wool_canon)
+        assert actor_armature_sim_tests_mat_eq(suiting, wool_canon)
+        let coating = actor_armature_sim_tests_material("coating")?
+        let coating_canon = actor_armature_sim_tests_material("wool_coating")?
+        assert actor_armature_sim_tests_mat_eq(coating, coating_canon)
+        let bad_name = actor_armature_sim_tests_cstr("unobtanium")
+        defer FfiOs.free(bad_name)
+        let out = FfiOs.alloc(128u64)
+        defer FfiOs.free(out)
+        let .Err(bad_err) = try impl_ba_garment_material(bad_name, out) else {
+            assert false
+            return
+        }
+        assert bad_err.status == .InvalidArgument
+    }
+}
+
+test "garment source spec retains full inputs" {
+    provide { std.Unsafe, FfiOs, actor_armature_sim_tests_simmock } {
+        let st0 = SceneState.new(.EngineOwned)
+        let cloth_id = actor_armature_sim_tests_add_obj(mut st0, "Cloth", BA_OBJ_MESH)?
+        let body_id = actor_armature_sim_tests_add_obj(mut st0, "Body", BA_OBJ_MESH)?
+        assert cloth_id == 1u32 && body_id == 2u32
+        let cloth_mesh = MeshData.new(cloth_id, "Cloth")
+        cloth_mesh.positions.push([0.0f32, 0.0f32, 0.0f32])
+        cloth_mesh.positions.push([1.0f32, 0.0f32, 0.0f32])
+        cloth_mesh.positions.push([1.0f32, 1.0f32, 0.0f32])
+        cloth_mesh.positions.push([0.0f32, 1.0f32, 0.0f32])
+        cloth_mesh.indices.push(0u32)
+        cloth_mesh.indices.push(1u32)
+        cloth_mesh.indices.push(2u32)
+        cloth_mesh.indices.push(0u32)
+        cloth_mesh.indices.push(2u32)
+        cloth_mesh.indices.push(3u32)
+        st0.meshes.push(move cloth_mesh)
+        let body_mesh = MeshData.new(body_id, "Body")
+        body_mesh.positions.push([0.0f32, 0.0f32, 0.0f32])
+        body_mesh.positions.push([1.0f32, 0.0f32, 0.0f32])
+        body_mesh.positions.push([0.0f32, 1.0f32, 0.0f32])
+        body_mesh.indices.push(0u32)
+        body_mesh.indices.push(1u32)
+        body_mesh.indices.push(2u32)
+        st0.meshes.push(move body_mesh)
+        st0.objects[0u64].data_id = .Some(cloth_id)
+        st0.objects[1u64].data_id = .Some(body_id)
+        let handle = scene_insert(move st0, SCENE_TAG_ENGINE_OWNED)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let cfg_ptr = FfiOs.alloc(64u64)
+        defer FfiOs.free(cfg_ptr)
+        write_BaGarmentConfig(cfg_ptr, BaGarmentConfig {
+            struct_size: 48u32,
+            fps: 24.0f32,
+            gravity: [0.0f32, -9.81f32, 0.0f32],
+            air_density: 1.2f32,
+            damping: 0.05f32,
+            substeps: 4u32,
+            self_collision: 1u32,
+            settle_frames: 2u32,
+            last_frame: 10u32,
+            timeout_ms: 0u32,
+        })?
+        let garment_ptr = FfiOs.alloc(80u64)
+        defer FfiOs.free(garment_ptr)
+        write_BaGarment(garment_ptr, BaGarment {
+            struct_size: 72u32,
+            id: cloth_id,
+            material: 0u32,
+            r#layer: 0u32,
+            rest: BA_GARMENT_REST_MESH,
+            folds: BA_GARMENT_FOLDS_FLAT,
+            warp: [1.0f32, 0.0f32, 0.0f32],
+            uv_scale: [1.0f32, 1.0f32],
+            smooth: 0u32,
+            first_face_material: 0u32,
+            face_material_count: 0u32,
+            first_face_layer: 0u32,
+            face_layer_count: 0u32,
+            first_face_part: 0u32,
+            face_part_count: 0u32,
+        })?
+        let material_ptr = FfiOs.alloc(128u64)
+        defer FfiOs.free(material_ptr)
+        let cotton = actor_armature_sim_tests_material("cotton_poplin")?
+        write_BaGarmentMaterial(material_ptr, cotton)?
+        let zone_ptr = FfiOs.alloc(32u64)
+        defer FfiOs.free(zone_ptr)
+        write_BaGarmentZone(zone_ptr, BaGarmentZone {
+            garment: 0u32,
+            kind: BA_GARMENT_ZONE_PIN,
+            group: 0xFFFFFFFFu32,
+            first: 0u32,
+            count: 4u32,
+            value: [0.75f32, 0.0f32],
+        })?
+        let seam_ptr = FfiOs.alloc(24u64)
+        defer FfiOs.free(seam_ptr)
+        write_BaGarmentSeam(seam_ptr, BaGarmentSeam {
+            garment: 0u32,
+            first: 3u32,
+            count: 1u32,
+            start_frame: 1u32,
+            frames: 2u32,
+        })?
+        let crease_ptr = FfiOs.alloc(32u64)
+        defer FfiOs.free(crease_ptr)
+        write_BaGarmentCrease(crease_ptr, BaGarmentCrease {
+            garment: 0u32,
+            first: 0u32,
+            count: 1u32,
+            keep_angle: 0u32,
+            angle: 0.5f32,
+            min_angle: 0.0f32,
+            stiffness: 2.0f32,
+        })?
+        let chamber_ptr = FfiOs.alloc(24u64)
+        defer FfiOs.free(chamber_ptr)
+        write_BaGarmentChamber(chamber_ptr, BaGarmentChamber {
+            garment: 0u32,
+            first: 2u32,
+            count: 1u32,
+            pressure: 1.5f32,
+            r#sealed: 1u32,
+        })?
+        let body_ptr = FfiOs.alloc(16u64)
+        defer FfiOs.free(body_ptr)
+        write_BaGarmentBody(body_ptr, BaGarmentBody {
+            id: body_id,
+            friction: 0.4f32,
+            gap: 0.01f32,
+        })?
+        let attach_ptr = FfiOs.alloc(48u64)
+        defer FfiOs.free(attach_ptr)
+        write_BaGarmentAttachment(attach_ptr, BaGarmentAttachment {
+            struct_size: 44u32,
+            garment: 0u32,
+            vertex: 1u32,
+            body: 0u32,
+            triangle: 0u32,
+            barycentric: [0.25f32, 0.35f32, 0.4f32],
+            offset: 0.02f32,
+            normal_stiffness: 50.0f32,
+            tangent_stiffness: 25.0f32,
+        })?
+        let tie_ptr = FfiOs.alloc(40u64)
+        defer FfiOs.free(tie_ptr)
+        write_BaGarmentTie(tie_ptr, BaGarmentTie {
+            struct_size: 36u32,
+            garment_a: 0u32,
+            vertex_a: 0u32,
+            garment_b: 0u32,
+            vertex_b: [1u32, 2u32],
+            t: 0.5f32,
+            rest_length: 0.25f32,
+            stiffness: 100.0f32,
+        })?
+        let pair_ptr = FfiOs.alloc(16u64)
+        defer FfiOs.free(pair_ptr)
+        write_BaGarmentCollisionPair(pair_ptr, BaGarmentCollisionPair {
+            struct_size: 12u32,
+            part_a: 0u32,
+            part_b: 1u32,
+        })?
+        let wind_ptr = FfiOs.alloc(32u64)
+        defer FfiOs.free(wind_ptr)
+        write_BaGarmentWind(wind_ptr, BaGarmentWind {
+            velocity: [0.0f32, 0.0f32, 2.0f32],
+            gust: 0.1f32,
+            turbulence: 0.2f32,
+            eddy: 0.5f32,
+            seed: 7u32,
+        })?
+        let weights_ptr = FfiOs.alloc(16u64)
+        defer FfiOs.free(weights_ptr)
+        actor_armature_sim_tests_put_f32s(weights_ptr, [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+        let indices_ptr = FfiOs.alloc(20u64)
+        defer FfiOs.free(indices_ptr)
+        actor_armature_sim_tests_put_u32s(indices_ptr, [0u32, 2u32, 0u32, 0u32, 1u32])
+        let cache_ptr = actor_armature_sim_tests_cstr("/tmp/ba-garment-cache-spec")
+        defer FfiOs.free(cache_ptr)
+        let out = FfiOs.alloc(4u64)
+        defer FfiOs.free(out)
+        impl_ba_scene_garments_ex(
+            handle, cfg_ptr, garment_ptr, 1u64, material_ptr, 1u64,
+            zone_ptr, 1u64, seam_ptr, 1u64, crease_ptr, 1u64,
+            chamber_ptr, 1u64, body_ptr, 1u64, attach_ptr, 1u64,
+            tie_ptr, 1u64, pair_ptr, 1u64, wind_ptr,
+            weights_ptr, 4u64, indices_ptr, 5u64, 0u64, cache_ptr, out,
+        )?
+        assert raw_read_u32(out) == 0u32
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        let garment_count = st.garments.len()
+        let src_stats = st.garments[0u64].stats
+        let src_cache = st.garments[0u64].cache_dir.clone()
+        let spec_opt = st.garments[0u64].spec.clone()
+        let src_mesh_ids = st.garments[0u64].mesh_ids.clone()
+        let frame5 = st.garments[0u64].frames.get_cloned(5u32)
+        scene_put(s_idx, s_bid, move st)
+        assert garment_count == 1u64
+        assert src_mesh_ids.len() == 1u64 && src_mesh_ids[0u64] == cloth_id
+        assert src_stats.solved == 42u32 && src_stats.frame == 5u32
+        assert src_stats.vertices == 4u32 && src_stats.triangles == 2u32
+        let .Some(cache_text) = src_cache else {
+            assert false
+            return
+        }
+        assert cache_text == "/tmp/ba-garment-cache-spec"
+        let .Some(frames5) = frame5 else {
+            assert false
+            return
+        }
+        assert frames5.len() == 1u64 && frames5[0u64].len() == 1u64
+        assert frames5[0u64][0u64][0u64] == 1.0f32
+        let .Some(spec) = spec_opt else {
+            assert false
+            return
+        }
+        assert spec.garments.len() == 1u64 && spec.garments[0u64].id == cloth_id
+        assert spec.garments[0u64].rest == BA_GARMENT_REST_MESH && spec.garments[0u64].folds == BA_GARMENT_FOLDS_FLAT
+        assert spec.garments[0u64].warp[0u64] == 1.0f32 && spec.garments[0u64].warp[1u64] == 0.0f32
+        assert spec.garments[0u64].warp[2u64] == 0.0f32
+        assert spec.materials.len() == 1u64
+        assert spec.materials[0u64].kg_m2 == 0.118f32
+        assert spec.materials[0u64].stretch[0u64] == 4000.0f32 && spec.materials[0u64].thickness == 0.00025f32
+        assert spec.zones.len() == 1u64
+        assert spec.zones[0u64].kind == BA_GARMENT_ZONE_PIN && spec.zones[0u64].group == 0xFFFFFFFFu32
+        assert spec.zones[0u64].first == 0u32 && spec.zones[0u64].count == 4u32
+        assert spec.zones[0u64].value[0u64] == 0.75f32
+        assert spec.seams.len() == 1u64
+        assert spec.seams[0u64].garment == 0u32 && spec.seams[0u64].first == 3u32 && spec.seams[0u64].count == 1u32
+        assert spec.seams[0u64].start_frame == 1u32 && spec.seams[0u64].frames == 2u32
+        assert spec.creases.len() == 1u64
+        assert spec.creases[0u64].angle == 0.5f32 && spec.creases[0u64].stiffness == 2.0f32
+        assert spec.chambers.len() == 1u64
+        assert spec.chambers[0u64].pressure == 1.5f32 && spec.chambers[0u64].r#sealed == 1u32
+        assert spec.bodies.len() == 1u64
+        assert spec.bodies[0u64].id == body_id && spec.bodies[0u64].friction == 0.4f32 && spec.bodies[0u64].gap == 0.01f32
+        assert spec.attachments.len() == 1u64
+        assert spec.attachments[0u64].vertex == 1u32 && spec.attachments[0u64].body == 0u32
+        assert spec.attachments[0u64].triangle == 0u32
+        assert spec.attachments[0u64].barycentric[0u64] == 0.25f32 && spec.attachments[0u64].barycentric[1u64] == 0.35f32
+        assert spec.attachments[0u64].barycentric[2u64] == 0.4f32
+        assert spec.attachments[0u64].offset == 0.02f32
+        assert spec.attachments[0u64].normal_stiffness == 50.0f32 && spec.attachments[0u64].tangent_stiffness == 25.0f32
+        assert spec.ties.len() == 1u64
+        assert spec.ties[0u64].garment_a == 0u32 && spec.ties[0u64].vertex_a == 0u32
+        assert spec.ties[0u64].garment_b == 0u32 && spec.ties[0u64].vertex_b[0u64] == 1u32
+        assert spec.ties[0u64].vertex_b[1u64] == 2u32 && spec.ties[0u64].t == 0.5f32
+        assert spec.ties[0u64].rest_length == 0.25f32 && spec.ties[0u64].stiffness == 100.0f32
+        assert spec.collision_pairs.len() == 1u64
+        assert spec.collision_pairs[0u64].part_a == 0u32 && spec.collision_pairs[0u64].part_b == 1u32
+        let .Some(wind) = spec.wind else {
+            assert false
+            return
+        }
+        assert wind.velocity[2u64] == 2.0f32 && wind.gust == 0.1f32
+        assert wind.turbulence == 0.2f32 && wind.eddy == 0.5f32 && wind.seed == 7u32
+        assert spec.pins.len() == 4u64 && spec.pins[0u64] == 1.0f32 && spec.pins[1u64] == 0.0f32
+        assert spec.face_materials.len() == 5u64
+        assert spec.face_materials[0u64] == 0u32 && spec.face_materials[1u64] == 2u32
+        assert spec.face_materials[2u64] == 0u32 && spec.face_materials[3u64] == 0u32 && spec.face_materials[4u64] == 1u32
+        let .Some(resume) = spec.resume_dir else {
+            assert false
+            return
+        }
+        assert resume == "/tmp/ba-garment-cache-spec"
+    }
+}
+
+test "soft raw input require GPU failure and invalid backend" {
+    provide { std.Unsafe, FfiOs, SimBackend.Standalone } {
+        let input = FfiOs.alloc(160u64)
+        defer FfiOs.free(input)
+        let out = FfiOs.alloc(16u64)
+        defer FfiOs.free(out)
+        write_BaSoftRawInput(input, BaSoftRawInput {
+            struct_size: 160u32,
+            force_cpu: BA_SOFT_REQUIRE_GPU,
+            nodes: 4u64,
+            tetrahedra: 1u64,
+            frames: 1u64,
+            collider_points: 0u64,
+            collider_faces: 0u64,
+            rest: 0u64,
+            initial: 0u64,
+            pins: 0u64,
+            tets: 0u64,
+            reinforcement: 0u64,
+            goals: 0u64,
+            collider: 0u64,
+            triangles: 0u64,
+            gravity: [0.0f32, 0.0f32, 0.0f32],
+            fps: 24.0f32,
+            density: 1000.0f32,
+            young: 1000.0f32,
+            poisson: 0.3f32,
+            damping: 0.0f32,
+            friction: 0.0f32,
+            thickness: 0.01f32,
+            substeps: 8u32,
+            iterations: 4u32,
+        })?
+        let .Err(gpu_err) = try impl_ba_soft_step_raw(input, out) else {
+            assert false
+            return
+        }
+        assert gpu_err.status == .Engine
+        write_BaSoftRawInput(input, BaSoftRawInput {
+            struct_size: 160u32,
+            force_cpu: 3u32,
+            nodes: 4u64,
+            tetrahedra: 1u64,
+            frames: 1u64,
+            collider_points: 0u64,
+            collider_faces: 0u64,
+            rest: 0u64,
+            initial: 0u64,
+            pins: 0u64,
+            tets: 0u64,
+            reinforcement: 0u64,
+            goals: 0u64,
+            collider: 0u64,
+            triangles: 0u64,
+            gravity: [0.0f32, 0.0f32, 0.0f32],
+            fps: 24.0f32,
+            density: 1000.0f32,
+            young: 1000.0f32,
+            poisson: 0.3f32,
+            damping: 0.0f32,
+            friction: 0.0f32,
+            thickness: 0.01f32,
+            substeps: 8u32,
+            iterations: 4u32,
+        })?
+        let .Err(backend_err) = try impl_ba_soft_step_raw(input, out) else {
+            assert false
+            return
+        }
+        assert backend_err.status == .InvalidArgument
+        write_BaSoftRawInput(input, BaSoftRawInput {
+            struct_size: 159u32,
+            force_cpu: 0u32,
+            nodes: 4u64,
+            tetrahedra: 1u64,
+            frames: 1u64,
+            collider_points: 0u64,
+            collider_faces: 0u64,
+            rest: 0u64,
+            initial: 0u64,
+            pins: 0u64,
+            tets: 0u64,
+            reinforcement: 0u64,
+            goals: 0u64,
+            collider: 0u64,
+            triangles: 0u64,
+            gravity: [0.0f32, 0.0f32, 0.0f32],
+            fps: 24.0f32,
+            density: 1000.0f32,
+            young: 1000.0f32,
+            poisson: 0.3f32,
+            damping: 0.0f32,
+            friction: 0.0f32,
+            thickness: 0.01f32,
+            substeps: 8u32,
+            iterations: 4u32,
+        })?
+        let .Err(size_err) = try impl_ba_soft_step_raw(input, out) else {
+            assert false
+            return
+        }
+        assert size_err.status == .InvalidArgument
+    }
+}
+
+test "cloth raw input unknown flag rejection" {
+    provide { std.Unsafe, FfiOs, SimBackend.Standalone } {
+        let input = FfiOs.alloc(168u64)
+        defer FfiOs.free(input)
+        write_BaClothRawInput(input, BaClothRawInput {
+            struct_size: 168u32,
+            flags: 4u32,
+            rest_positions: 0u64,
+            initial_positions: 0u64,
+            vert_count: 0u64,
+            tris: 0u64,
+            tri_count: 0u64,
+            pins: 0u64,
+            target_positions: 0u64,
+            collider_verts: 0u64,
+            collider_vert_count: 0u64,
+            collider_tris: 0u64,
+            collider_tri_count: 0u64,
+            layer_ids: 0u64,
+            stiffness: 0.0f32,
+            bend_stiffness: 0.0f32,
+            damping: 0.0f32,
+            gravity: [0.0f32, 0.0f32, 0.0f32],
+            thickness: 0.0f32,
+            friction: 0.0f32,
+            mass: 0.0f32,
+            substeps: 1u32,
+            settle_steps: 1u32,
+            settle_tol: 0.0f32,
+            dt: 0.01f32,
+            material_name: 0u64,
+        })?
+        let .Err(flag_err) = try impl_ba_cloth_settle_raw(input, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert flag_err.status == .InvalidArgument
+        write_BaClothRawInput(input, BaClothRawInput {
+            struct_size: 167u32,
+            flags: 0u32,
+            rest_positions: 0u64,
+            initial_positions: 0u64,
+            vert_count: 0u64,
+            tris: 0u64,
+            tri_count: 0u64,
+            pins: 0u64,
+            target_positions: 0u64,
+            collider_verts: 0u64,
+            collider_vert_count: 0u64,
+            collider_tris: 0u64,
+            collider_tri_count: 0u64,
+            layer_ids: 0u64,
+            stiffness: 0.0f32,
+            bend_stiffness: 0.0f32,
+            damping: 0.0f32,
+            gravity: [0.0f32, 0.0f32, 0.0f32],
+            thickness: 0.0f32,
+            friction: 0.0f32,
+            mass: 0.0f32,
+            substeps: 1u32,
+            settle_steps: 1u32,
+            settle_tol: 0.0f32,
+            dt: 0.01f32,
+            material_name: 0u64,
+        })?
+        let .Err(size_err) = try impl_ba_cloth_settle_raw(input, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert size_err.status == .InvalidArgument
+    }
+}
+
+// ---- links ----
+
+test "links new pose speed pairs step read free and validation" {
+    provide { std.Unsafe, FfiOs, SimBackend.Standalone } {
+        let bodies = FfiOs.alloc(160u64)
+        defer FfiOs.free(bodies)
+        write_BaLinksBody(bodies, BaLinksBody {
+            mass: 1.0f32,
+            com: [0.5f32, 0.0f32, 0.0f32],
+            inertia: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            first_point: 0u32,
+            point_count: 0u32,
+            collide: 0u32,
+            r#layer: 0i32,
+            friction: [0.0f32, 0.0f32],
+            damping: [0.0f32, 0.0f32],
+            radius: 0.1f32,
+            kinematic: 0u32,
+        })?
+        write_BaLinksBody(bodies + 80u64, BaLinksBody {
+            mass: 2.0f32,
+            com: [0.0f32, 0.0f32, 0.0f32],
+            inertia: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            first_point: 0u32,
+            point_count: 0u32,
+            collide: 0u32,
+            r#layer: 0i32,
+            friction: [0.0f32, 0.0f32],
+            damping: [0.0f32, 0.0f32],
+            radius: 0.1f32,
+            kinematic: 0u32,
+        })?
+        let out_id = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_id)
+        impl_ba_links_new(0u64, 0u64, 0u64, 0u64, bodies, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, out_id)?
+        let links = raw_read_u64(out_id)
+        assert links != 0u64
+        let poses = FfiOs.alloc(56u64)
+        defer FfiOs.free(poses)
+        let pose_in = Vec.new<[f32; 7]>()
+        pose_in.push([1.0f32, 2.0f32, 3.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        pose_in.push([-1.0f32, 0.0f32, 0.5f32, 0.0f32, 0.0f32, 0.70710678f32, 0.70710678f32])
+        actor_armature_sim_tests_put_vec7s(poses, pose_in.view_of())
+        impl_ba_links_pose(links, 0u64, 0u64, poses, 2u64)?
+        let poses_out = FfiOs.alloc(56u64)
+        defer FfiOs.free(poses_out)
+        impl_ba_links_read(links, 0u64, 0u64, 0u64, 0u64, poses_out, 2u64)?
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out), 1.0f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 4u64), 2.0f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 8u64), 3.0f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 12u64), 0.0f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 16u64), 0.0f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 20u64), 0.0f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 24u64), 1.0f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 28u64), -1.0f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 32u64), 0.0f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 36u64), 0.5f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 48u64), 0.70710678f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 52u64), 0.70710678f32, 1e-5f32)
+        let speeds = FfiOs.alloc(48u64)
+        defer FfiOs.free(speeds)
+        let speed_in = Vec.new<[f32; 6]>()
+        speed_in.push([1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        speed_in.push([0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        actor_armature_sim_tests_put_vec6s(speeds, speed_in.view_of())
+        impl_ba_links_speed(links, speeds, 2u64)?
+        let pair = FfiOs.alloc(16u64)
+        defer FfiOs.free(pair)
+        write_BaLinksPair(pair, BaLinksPair { a: 0u32, b: 1u32, friction: [0.5f32, 0.3f32] })?
+        impl_ba_links_pairs(links, pair, 1u64)?
+        write_BaLinksPair(pair, BaLinksPair { a: 0u32, b: 0u32, friction: [0.5f32, 0.3f32] })?
+        let .Err(pair_self_err) = try impl_ba_links_pairs(links, pair, 1u64) else {
+            assert false
+            return
+        }
+        assert pair_self_err.status == .InvalidArgument
+        write_BaLinksPair(pair, BaLinksPair { a: 0u32, b: 2u32, friction: [0.5f32, 0.3f32] })?
+        let .Err(pair_oor_err) = try impl_ba_links_pairs(links, pair, 1u64) else {
+            assert false
+            return
+        }
+        assert pair_oor_err.status == .InvalidArgument
+        write_BaLinksPair(pair, BaLinksPair { a: 0u32, b: 1u32, friction: [-0.1f32, 0.3f32] })?
+        let .Err(pair_fric_err) = try impl_ba_links_pairs(links, pair, 1u64) else {
+            assert false
+            return
+        }
+        assert pair_fric_err.status == .InvalidArgument
+        let dup = FfiOs.alloc(32u64)
+        defer FfiOs.free(dup)
+        write_BaLinksPair(dup, BaLinksPair { a: 0u32, b: 1u32, friction: [0.5f32, 0.3f32] })?
+        write_BaLinksPair(dup + 16u64, BaLinksPair { a: 1u32, b: 0u32, friction: [0.5f32, 0.3f32] })?
+        let .Err(pair_dup_err) = try impl_ba_links_pairs(links, dup, 2u64) else {
+            assert false
+            return
+        }
+        assert pair_dup_err.status == .InvalidArgument
+        let step = FfiOs.alloc(40u64)
+        defer FfiOs.free(step)
+        let stats = FfiOs.alloc(32u64)
+        defer FfiOs.free(stats)
+        write_BaLinksStep(step, BaLinksStep {
+            struct_size: 40u32,
+            substeps: 1u32,
+            settle: 0u32,
+            dt: 0.25f32,
+            gravity: [0.0f32, 0.0f32, 0.0f32],
+            wind: [0.0f32, 0.0f32, 0.0f32],
+        })?
+        write_BaLinksStats(stats, BaLinksStats {
+            struct_size: 32u32,
+            substeps: 0u32,
+            solves: 0u32,
+            contacts: 0u32,
+            stretch: 0.0f32,
+            penetration: 0.0f32,
+            speed: 0.0f32,
+            ms: 0.0f32,
+        })?
+        impl_ba_links_step(links, step, 0u64, 0u64, 0u64, 0u64, stats)?
+        let stats_out = read_BaLinksStats(stats)?
+        assert stats_out.struct_size == 32u32
+        assert stats_out.substeps == 1u32 && stats_out.solves == 8u32 && stats_out.contacts == 0u32
+        impl_ba_links_read(links, 0u64, 0u64, 0u64, 0u64, poses_out, 2u64)?
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 28u64), -1.0f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 32u64), 0.25f32, 1e-4f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 36u64), 0.5f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 48u64), 0.70710678f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 52u64), 0.70710678f32, 1e-5f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 20u64), 0.12467473f32, 1e-4f32)
+        assert actor_armature_sim_tests_near(raw_read_f32(poses_out + 24u64), 0.99219768f32, 1e-4f32)
+        write_BaLinksStep(step, BaLinksStep {
+            struct_size: 39u32,
+            substeps: 1u32,
+            settle: 0u32,
+            dt: 0.01f32,
+            gravity: [0.0f32, -9.81f32, 0.0f32],
+            wind: [0.0f32, 0.0f32, 0.0f32],
+        })?
+        let .Err(step_size_err) = try impl_ba_links_step(links, step, 0u64, 0u64, 0u64, 0u64, stats) else {
+            assert false
+            return
+        }
+        assert step_size_err.status == .InvalidArgument
+        write_BaLinksStep(step, BaLinksStep {
+            struct_size: 40u32,
+            substeps: 1u32,
+            settle: 0u32,
+            dt: 0.01f32,
+            gravity: [0.0f32, -9.81f32, 0.0f32],
+            wind: [0.0f32, 0.0f32, 0.0f32],
+        })?
+        write_BaLinksStats(stats, BaLinksStats {
+            struct_size: 31u32,
+            substeps: 0u32,
+            solves: 0u32,
+            contacts: 0u32,
+            stretch: 0.0f32,
+            penetration: 0.0f32,
+            speed: 0.0f32,
+            ms: 0.0f32,
+        })?
+        let .Err(stats_size_err) = try impl_ba_links_step(links, step, 0u64, 0u64, 0u64, 0u64, stats) else {
+            assert false
+            return
+        }
+        assert stats_size_err.status == .InvalidArgument
+        write_BaLinksStep(step, BaLinksStep {
+            struct_size: 40u32,
+            substeps: 1u32,
+            settle: 0u32,
+            dt: 0.0f32,
+            gravity: [0.0f32, -9.81f32, 0.0f32],
+            wind: [0.0f32, 0.0f32, 0.0f32],
+        })?
+        write_BaLinksStats(stats, BaLinksStats {
+            struct_size: 32u32,
+            substeps: 0u32,
+            solves: 0u32,
+            contacts: 0u32,
+            stretch: 0.0f32,
+            penetration: 0.0f32,
+            speed: 0.0f32,
+            ms: 0.0f32,
+        })?
+        let .Err(dt_err) = try impl_ba_links_step(links, step, 0u64, 0u64, 0u64, 0u64, stats) else {
+            assert false
+            return
+        }
+        assert dt_err.status == .InvalidArgument
+        let .Err(read_null_err) = try impl_ba_links_read(links, 0u64, 1u64, 0u64, 0u64, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert read_null_err.status == .InvalidArgument
+        impl_ba_links_free(links)?
+        let .Err(double_free_err) = try impl_ba_links_free(links) else {
+            assert false
+            return
+        }
+        assert double_free_err.status == .InvalidHandle
+        let .Err(freed_pose_err) = try impl_ba_links_pose(links, 0u64, 0u64, poses, 2u64) else {
+            assert false
+            return
+        }
+        assert freed_pose_err.status == .InvalidHandle
+    }
+}
+
+test "links step CPU moves free body under gravity" {
+    let sim = LinksSim {
+        rods: Vec.new<BaLinksRod>(),
+        bodies: Vec.new<BaLinksBody>(),
+        joints: Vec.new<BaLinksJoint>(),
+        pairs: Vec.new<BaLinksPair>(),
+        colliders: Vec.new<BaLinksCollider>(),
+        rod_points: Vec.new<[f32; 3]>(),
+        rod_vels: Vec.new<[f32; 3]>(),
+        body_pos: Vec.new<[f32; 3]>(),
+        body_quat: Vec.new<[f32; 4]>(),
+        body_vel: Vec.new<[f32; 3]>(),
+        body_ang_vel: Vec.new<[f32; 3]>(),
+        backend_id: 0u64,
+    }
+    sim.bodies.push(BaLinksBody {
+        mass: 2.0f32,
+        com: [0.0f32, 0.0f32, 0.0f32],
+        inertia: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        first_point: 0u32,
+        point_count: 0u32,
+        collide: 0u32,
+        r#layer: 0i32,
+        friction: [0.0f32, 0.0f32],
+        damping: [0.0f32, 0.0f32],
+        radius: 0.1f32,
+        kinematic: 0u32,
+    })
+    sim.body_pos.push([0.0f32, 1.0f32, 0.0f32])
+    sim.body_quat.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    sim.body_vel.push([0.0f32, 0.0f32, 0.0f32])
+    sim.body_ang_vel.push([0.0f32, 0.0f32, 0.0f32])
+    let step = BaLinksStep {
+        struct_size: 40u32,
+        substeps: 4u32,
+        settle: 0u32,
+        dt: 0.01f32,
+        gravity: [0.0f32, -9.81f32, 0.0f32],
+        wind: [0.0f32, 0.0f32, 0.0f32],
+    }
+    let (next, stats) = step_links_cpu(sim, step)?
+    assert next.body_pos[0u64][1u64] < 1.0f32
+    assert next.body_pos[0u64][1u64] > 0.99f32
+    assert next.body_vel[0u64][1u64] < -0.09f32
+    assert next.body_vel[0u64][1u64] > -0.11f32
+    assert std.f32.is_finite(next.body_pos[0u64][0u64])
+    assert std.f32.is_finite(next.body_pos[0u64][1u64])
+    assert std.f32.is_finite(next.body_pos[0u64][2u64])
+    assert std.f32.is_finite(next.body_vel[0u64][0u64])
+    assert std.f32.is_finite(next.body_vel[0u64][1u64])
+    assert std.f32.is_finite(next.body_vel[0u64][2u64])
+    assert next.body_quat[0u64][0u64] == 0.0f32
+    assert next.body_quat[0u64][1u64] == 0.0f32
+    assert next.body_quat[0u64][2u64] == 0.0f32
+    assert next.body_quat[0u64][3u64] == 1.0f32
+    assert stats.struct_size == 32u32
+    assert stats.substeps == 4u32 && stats.solves == 32u32 && stats.contacts == 0u32
+    assert stats.stretch == 0.0f32 && stats.penetration == 0.0f32
+    assert stats.speed > 0.09f32
+    let bad_dt = BaLinksStep {
+        struct_size: 40u32,
+        substeps: 4u32,
+        settle: 0u32,
+        dt: 0.0f32,
+        gravity: [0.0f32, -9.81f32, 0.0f32],
+        wind: [0.0f32, 0.0f32, 0.0f32],
+    }
+    let .Err(dt_err) = try step_links_cpu(sim, bad_dt) else {
+        assert false
+        return
+    }
+    assert dt_err.status == .InvalidArgument
+    let bad_grav = BaLinksStep {
+        struct_size: 40u32,
+        substeps: 4u32,
+        settle: 0u32,
+        dt: 0.01f32,
+        gravity: [std.f32.from_bits(0x7fc00000u32), 0.0f32, 0.0f32],
+        wind: [0.0f32, 0.0f32, 0.0f32],
+    }
+    let .Err(grav_err) = try step_links_cpu(sim, bad_grav) else {
+        assert false
+        return
+    }
+    assert grav_err.status == .InvalidArgument
+}
+
+test "links sim retains body points triangles and forwards targets" {
+    provide { std.Unsafe, FfiOs, actor_armature_sim_tests_simmock } {
+        let bodies = FfiOs.alloc(80u64)
+        defer FfiOs.free(bodies)
+        write_BaLinksBody(bodies, BaLinksBody {
+            mass: 1.0f32,
+            com: [0.0f32, 0.0f32, 0.0f32],
+            inertia: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            first_point: 0u32,
+            point_count: 0u32,
+            collide: 0u32,
+            r#layer: 0i32,
+            friction: [0.0f32, 0.0f32],
+            damping: [0.0f32, 0.0f32],
+            radius: 0.1f32,
+            kinematic: 0u32,
+        })?
+        let bpts = FfiOs.alloc(12u64)
+        defer FfiOs.free(bpts)
+        let bp = Vec.new<[f32; 3]>()
+        bp.push([0.5f32, 0.25f32, 0.125f32])
+        actor_armature_sim_tests_put_vec3s(bpts, bp.view_of())
+        let tris = FfiOs.alloc(12u64)
+        defer FfiOs.free(tris)
+        actor_armature_sim_tests_put_u32s(tris, [0u32, 1u32, 2u32])
+        let out_id = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_id)
+        impl_ba_links_new(0u64, 0u64, 0u64, 0u64, bodies, 1u64, bpts, 1u64, 0u64, 0u64, 0u64, 0u64, tris, 1u64, 0u64, 0u64, out_id)?
+        let links = raw_read_u64(out_id)
+        assert links != 0u64
+        let _ = table_with<LinksSim, ()>(SLOT_LINKS, links, |mut sim| {
+            assert sim.body_points.len() == 3u64
+            assert sim.body_points[0u64] == 0.5f32 && sim.body_points[1u64] == 0.25f32 && sim.body_points[2u64] == 0.125f32
+            assert sim.collider_tris.len() == 3u64
+            assert sim.collider_tris[0u64] == 0u32 && sim.collider_tris[1u64] == 1u32 && sim.collider_tris[2u64] == 2u32
+            .Ok(())
+        })?
+        let verts = FfiOs.alloc(24u64)
+        defer FfiOs.free(verts)
+        let vv = Vec.new<[f32; 3]>()
+        vv.push([1.0f32, 0.0f32, 0.0f32])
+        vv.push([0.0f32, 1.0f32, 0.0f32])
+        actor_armature_sim_tests_put_vec3s(verts, vv.view_of())
+        let targets = FfiOs.alloc(48u64)
+        defer FfiOs.free(targets)
+        actor_armature_sim_tests_put_f32s(targets, [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32])
+        let step = FfiOs.alloc(40u64)
+        defer FfiOs.free(step)
+        write_BaLinksStep(step, BaLinksStep {
+            struct_size: 40u32,
+            substeps: 2u32,
+            settle: 0u32,
+            dt: 0.01f32,
+            gravity: [0.0f32, 0.0f32, 0.0f32],
+            wind: [0.0f32, 0.0f32, 0.0f32],
+        })?
+        let stats = FfiOs.alloc(32u64)
+        defer FfiOs.free(stats)
+        write_BaLinksStats(stats, BaLinksStats {
+            struct_size: 32u32,
+            substeps: 0u32,
+            solves: 0u32,
+            contacts: 0u32,
+            stretch: 0.0f32,
+            penetration: 0.0f32,
+            speed: 0.0f32,
+            ms: 0.0f32,
+        })?
+        impl_ba_links_step(links, step, verts, 2u64, targets, 1u64, stats)?
+        let stats_out = read_BaLinksStats(stats)?
+        assert stats_out.struct_size == 32u32 && stats_out.substeps == 2u32 && stats_out.solves == 3u32
+        let _ = table_with<LinksSim, ()>(SLOT_LINKS, links, |mut sim| {
+            assert sim.body_points.len() == 3u64 && sim.body_points[0u64] == 0.5f32 && sim.body_points[2u64] == 0.125f32
+            assert sim.collider_tris.len() == 3u64 && sim.collider_tris[0u64] == 0u32 && sim.collider_tris[2u64] == 2u32
+            assert sim.collider_verts.len() == 6u64 && sim.collider_verts[0u64] == 1.0f32 && sim.collider_verts[4u64] == 1.0f32
+            assert sim.last_targets.len() == 12u64
+            assert sim.last_targets[0u64] == 1.0f32 && sim.last_targets[11u64] == 12.0f32
+            .Ok(())
+        })?
+        impl_ba_links_free(links)?
+    }
+}
+
+// ---- dynamics ----
+
+test "dynamics force fields add clear and validation" {
+    provide { std.Unsafe, FfiOs } {
+        let st0 = SceneState.new(.Document)
+        let handle = scene_insert(move st0, SCENE_TAG_DOCUMENT)?
+        defer actor_armature_sim_tests_scene_drop(handle)
+        let cfg = FfiOs.alloc(40u64)
+        defer FfiOs.free(cfg)
+        write_BaForceField(cfg, BaForceField {
+            kind: BA_FORCE_WIND,
+            strength: 2.5f32,
+            direction: [1.0f32, 0.0f32, 0.0f32],
+            origin: [0.0f32, 0.0f32, 0.0f32],
+            noise_scale: 0.5f32,
+            falloff: 2.0f32,
+        })?
+        impl_ba_scene_add_force_field(handle, cfg)?
+        let (s_idx, s_bid, st) = scene_take(handle)?
+        let len1 = st.force_fields.len()
+        let kind1 = st.force_fields[0u64].kind
+        let str1 = st.force_fields[0u64].strength
+        let dir1 = st.force_fields[0u64].direction
+        let fall1 = st.force_fields[0u64].falloff
+        let edited1 = st.edited
+        scene_put(s_idx, s_bid, move st)
+        assert len1 == 1u64 && kind1 == BA_FORCE_WIND && str1 == 2.5f32
+        assert dir1[0u64] == 1.0f32 && dir1[1u64] == 0.0f32 && dir1[2u64] == 0.0f32
+        assert fall1 == 2.0f32 && edited1
+        write_BaForceField(cfg, BaForceField {
+            kind: BA_FORCE_GRAVITY,
+            strength: -9.81f32,
+            direction: [0.0f32, -1.0f32, 0.0f32],
+            origin: [0.0f32, 0.0f32, 0.0f32],
+            noise_scale: 0.0f32,
+            falloff: 0.0f32,
+        })?
+        impl_ba_scene_add_force_field(handle, cfg)?
+        write_BaForceField(cfg, BaForceField {
+            kind: 4u32,
+            strength: 1.0f32,
+            direction: [0.0f32, 0.0f32, 1.0f32],
+            origin: [0.0f32, 0.0f32, 0.0f32],
+            noise_scale: 0.0f32,
+            falloff: 0.0f32,
+        })?
+        let .Err(kind_err) = try impl_ba_scene_add_force_field(handle, cfg) else {
+            assert false
+            return
+        }
+        assert kind_err.status == .InvalidArgument
+        write_BaForceField(cfg, BaForceField {
+            kind: BA_FORCE_VORTEX,
+            strength: std.f32.from_bits(0x7fc00000u32),
+            direction: [0.0f32, 0.0f32, 1.0f32],
+            origin: [0.0f32, 0.0f32, 0.0f32],
+            noise_scale: 0.0f32,
+            falloff: 0.0f32,
+        })?
+        let .Err(str_err) = try impl_ba_scene_add_force_field(handle, cfg) else {
+            assert false
+            return
+        }
+        assert str_err.status == .InvalidArgument
+        write_BaForceField(cfg, BaForceField {
+            kind: BA_FORCE_TURBULENCE,
+            strength: 1.0f32,
+            direction: [std.f32.from_bits(0x7fc00000u32), 0.0f32, 1.0f32],
+            origin: [0.0f32, 0.0f32, 0.0f32],
+            noise_scale: 0.0f32,
+            falloff: 0.0f32,
+        })?
+        let .Err(dir_err) = try impl_ba_scene_add_force_field(handle, cfg) else {
+            assert false
+            return
+        }
+        assert dir_err.status == .InvalidArgument
+        let (s_idx2, s_bid2, st2) = scene_take(handle)?
+        let len2 = st2.force_fields.len()
+        let kind2 = st2.force_fields[1u64].kind
+        let str2 = st2.force_fields[1u64].strength
+        scene_put(s_idx2, s_bid2, move st2)
+        assert len2 == 2u64 && kind2 == BA_FORCE_GRAVITY && str2 == -9.81f32
+        impl_ba_scene_clear_force_fields(handle)?
+        let (s_idx3, s_bid3, st3) = scene_take(handle)?
+        let len3 = st3.force_fields.len()
+        let edited3 = st3.edited
+        scene_put(s_idx3, s_bid3, move st3)
+        assert len3 == 0u64 && edited3
+    }
+}
+
+test "dynamics hair clamp raw and invalid flags" {
+    provide { std.Unsafe, FfiOs } {
+        let offsets = FfiOs.alloc(8u64)
+        defer FfiOs.free(offsets)
+        actor_armature_sim_tests_put_u32s(offsets, [0u32, 2u32])
+        let positions = FfiOs.alloc(24u64)
+        defer FfiOs.free(positions)
+        let pos_in = Vec.new<[f32; 3]>()
+        pos_in.push([0.0f32, 0.0f32, 2.0f32])
+        pos_in.push([0.0f32, 0.0f32, 1.5f32])
+        actor_armature_sim_tests_put_vec3s(positions, pos_in.view_of())
+        let radii = FfiOs.alloc(8u64)
+        defer FfiOs.free(radii)
+        actor_armature_sim_tests_put_f32s(radii, [0.01f32, 0.01f32])
+        let skin_verts = FfiOs.alloc(36u64)
+        defer FfiOs.free(skin_verts)
+        let sv = Vec.new<[f32; 3]>()
+        sv.push([0.0f32, 0.0f32, 0.0f32])
+        sv.push([1.0f32, 0.0f32, 0.0f32])
+        sv.push([0.0f32, 1.0f32, 0.0f32])
+        actor_armature_sim_tests_put_vec3s(skin_verts, sv.view_of())
+        let skin_tris = FfiOs.alloc(12u64)
+        defer FfiOs.free(skin_tris)
+        actor_armature_sim_tests_put_u32s(skin_tris, [0u32, 1u32, 2u32])
+        let out_pos = FfiOs.alloc(24u64)
+        defer FfiOs.free(out_pos)
+        let out_lifted = FfiOs.alloc(4u64)
+        defer FfiOs.free(out_lifted)
+        impl_ba_hair_clamp_raw(offsets, 1u64, positions, radii, 2u64, skin_verts, 3u64, skin_tris, 1u64, 0.05f32, 0.1f32, 0u32, out_pos, out_lifted)?
+        assert raw_read_u32(out_lifted) == 0u32
+        let outv = read_f32_slice(out_pos, 6u64)?
+        assert outv[0u64] == 0.0f32 && outv[1u64] == 0.0f32 && outv[2u64] == 2.0f32
+        assert outv[3u64] == 0.0f32 && outv[4u64] == 0.0f32 && outv[5u64] == 1.5f32
+        let .Err(flag_err) = try impl_ba_hair_clamp_raw(offsets, 1u64, positions, radii, 2u64, skin_verts, 3u64, skin_tris, 1u64, 0.05f32, 0.1f32, 8u32, out_pos, out_lifted) else {
+            assert false
+            return
+        }
+        assert flag_err.status == .InvalidArgument
+        let .Err(strand_err) = try impl_ba_hair_clamp_raw(offsets, 0u64, positions, radii, 2u64, skin_verts, 3u64, skin_tris, 1u64, 0.05f32, 0.1f32, 0u32, out_pos, out_lifted) else {
+            assert false
+            return
+        }
+        assert strand_err.status == .InvalidArgument
+        let .Err(clear_err) = try impl_ba_hair_clamp_raw(offsets, 1u64, positions, radii, 2u64, skin_verts, 3u64, skin_tris, 1u64, -0.05f32, 0.1f32, 0u32, out_pos, out_lifted) else {
+            assert false
+            return
+        }
+        assert clear_err.status == .InvalidArgument
+    }
+}
+
+test "dynamics fur children raw free zeroing and null safety" {
+    provide { std.Unsafe, FfiOs } {
+        let out = FfiOs.alloc(64u64)
+        defer FfiOs.free(out)
+        let offs = FfiOs.alloc(8u64)
+        let pts = FfiOs.alloc(24u64)
+        let rad = FfiOs.alloc(4u64)
+        write_BaFurChildrenRaw(out, BaFurChildrenRaw {
+            offsets: offs,
+            points: pts,
+            radii: rad,
+            surface_uv: 0u64,
+            layer_ids: 0u64,
+            random: 0u64,
+            strand_count: 2u64,
+            point_count: 3u64,
+        })?
+        impl_ba_fur_children_raw_free(out)?
+        let cleared = read_BaFurChildrenRaw(out)?
+        assert cleared.offsets == 0u64 && cleared.points == 0u64 && cleared.radii == 0u64
+        assert cleared.surface_uv == 0u64 && cleared.layer_ids == 0u64 && cleared.random == 0u64
+        assert cleared.strand_count == 0u64 && cleared.point_count == 0u64
+        impl_ba_fur_children_raw_free(0u64)?
+        write_BaFurChildrenRaw(out, BaFurChildrenRaw {
+            offsets: 0u64,
+            points: 0u64,
+            radii: 0u64,
+            surface_uv: 0u64,
+            layer_ids: 0u64,
+            random: 0u64,
+            strand_count: 0u64,
+            point_count: 0u64,
+        })?
+        impl_ba_fur_children_raw_free(out)?
+        let cleared2 = read_BaFurChildrenRaw(out)?
+        assert cleared2.offsets == 0u64 && cleared2.strand_count == 0u64 && cleared2.point_count == 0u64
+    }
+}
+
+test "dynamics hair raw input unknown flag rejection" {
+    provide { std.Unsafe, FfiOs } {
+        let input = FfiOs.alloc(256u64)
+        defer FfiOs.free(input)
+        let out = FfiOs.alloc(64u64)
+        defer FfiOs.free(out)
+        write_BaHairRawInput(input, BaHairRawInput {
+            struct_size: 256u32,
+            flags: 16u32,
+            offsets: 0u64,
+            strand_count: 0u64,
+            rest_positions: 0u64,
+            initial_positions: 0u64,
+            initial_velocities: 0u64,
+            radii: 0u64,
+            point_count: 0u64,
+            clump_ids: 0u64,
+            part_ids: 0u64,
+            stiffness_scale: 0u64,
+            prev_rigid: 0u64,
+            curr_rigid: 0u64,
+            skin_verts: 0u64,
+            skin_prev_verts: 0u64,
+            skin_vert_count: 0u64,
+            skin_tris: 0u64,
+            skin_tri_count: 0u64,
+            spheres: 0u64,
+            sphere_count: 0u64,
+            capsules: 0u64,
+            capsule_count: 0u64,
+            collider_verts: 0u64,
+            collider_prev_verts: 0u64,
+            collider_vert_count: 0u64,
+            collider_tris: 0u64,
+            collider_tri_count: 0u64,
+            collider_tri_flags: 0u64,
+            rest_darboux: 0u64,
+            initial_orientations: 0u64,
+            out_orientations: 0u64,
+            out_rest_darboux: 0u64,
+        })?
+        let .Err(flag_err) = try impl_ba_fur_children_raw(input, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, out) else {
+            assert false
+            return
+        }
+        assert flag_err.status == .InvalidArgument
+        write_BaHairRawInput(input, BaHairRawInput {
+            struct_size: 123u32,
+            flags: 0u32,
+            offsets: 0u64,
+            strand_count: 0u64,
+            rest_positions: 0u64,
+            initial_positions: 0u64,
+            initial_velocities: 0u64,
+            radii: 0u64,
+            point_count: 0u64,
+            clump_ids: 0u64,
+            part_ids: 0u64,
+            stiffness_scale: 0u64,
+            prev_rigid: 0u64,
+            curr_rigid: 0u64,
+            skin_verts: 0u64,
+            skin_prev_verts: 0u64,
+            skin_vert_count: 0u64,
+            skin_tris: 0u64,
+            skin_tri_count: 0u64,
+            spheres: 0u64,
+            sphere_count: 0u64,
+            capsules: 0u64,
+            capsule_count: 0u64,
+            collider_verts: 0u64,
+            collider_prev_verts: 0u64,
+            collider_vert_count: 0u64,
+            collider_tris: 0u64,
+            collider_tri_count: 0u64,
+            collider_tri_flags: 0u64,
+            rest_darboux: 0u64,
+            initial_orientations: 0u64,
+            out_orientations: 0u64,
+            out_rest_darboux: 0u64,
+        })?
+        let .Err(size_err) = try impl_ba_fur_children_raw(input, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, out) else {
+            assert false
+            return
+        }
+        assert size_err.status == .InvalidArgument
+    }
+}

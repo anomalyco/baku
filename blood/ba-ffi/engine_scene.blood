@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: MIT
+// Direct native-engine scene query/in-place mutation ABI and document fallback
+// for scene metadata, selection, collections, materials, lights, cameras and
+// library linking.
+namespace ba_ffi
+
+priv const ENGINE_SCENE_LINK_ASSET_TAG: u32 = 186u32
+
+priv fn engine_scene_object_removed(st: SceneState, oi: u64) -> bool {
+    if st.objects[oi].idprops.get_cloned("baku_removed") is .Some(prop) {
+        match prop {
+            .Bool { value } => return value,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn engine_scene_pattern_has_wildcard(pattern: str) -> bool {
+    for i in 0u64..pattern.len() {
+        let b = pattern.byte(i)
+        if b == 42u8 || b == 63u8 { return true }
+    }
+    false
+}
+
+priv fn engine_scene_pattern_match(pattern: str, name: str) -> bool {
+    if pattern.is_empty() { return true }
+    if !engine_scene_pattern_has_wildcard(pattern) { return name.starts_with(pattern) }
+    glob_match(pattern, name)
+}
+
+priv fn engine_scene_collect_objects(st: SceneState, kind_filter: u32, pattern: Option<str>) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for i in 0u64..st.objects.len() {
+        if engine_scene_object_removed(st, i) { continue }
+        if kind_filter != 0u32 && st.objects[i].kind != kind_filter { continue }
+        if pattern is .Some(p) {
+            if !engine_scene_pattern_match(p, st.objects[i].name) { continue }
+        }
+        out.push(st.objects[i].id)
+    }
+    out
+}
+
+priv fn engine_scene_push_unique(mut out: Vec<u32>, id: u32) {
+    for i in 0u64..out.len() {
+        if out[i] == id { return }
+    }
+    out.push(id)
+}
+
+priv fn engine_scene_u32_count(n: u64, what: str) -> u32 fails { FfiError } {
+    if n > std.u32.MAX.to_u64() { fail err_invalid("$what overflow") }
+    n.to_u32()
+}
+
+priv fn engine_scene_add_u64(acc: u64, add: u64, what: str) -> u64 fails { FfiError } {
+    if acc > std.u64.MAX - add { fail err_invalid("$what overflow") }
+    acc + add
+}
+
+priv fn engine_scene_fps_to_u32(st: SceneState) -> u32 fails { FfiError } {
+    let f = st.fps
+    if !std.f32.is_finite(f) || f < 0.0f32 || f >= 4294967296.0f32 {
+        fail err_invalid("scene frame rate out of range")
+    }
+    f.to_u32()
+}
+
+priv fn engine_scene_finite_vec3(v: Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+priv fn engine_scene_include_object_bounds(st: SceneState, oi: u64, mut bounds: Aabb) fails { FfiError } {
+    let .Some(did) = st.objects[oi].data_id else { return }
+    let .Some(mi) = st.find_mesh_idx(did) else { return }
+    let obj_id = st.objects[oi].id
+    let wm = st.world_matrix(obj_id)?
+    if st.meshes[mi].positions.is_empty() {
+        if st.is_engine {
+            let p = wm.transform_point(Vec3.zero())
+            if !engine_scene_finite_vec3(p) { fail err_invalid("non-finite object bounds") }
+            bounds.include(p)
+        }
+        return
+    }
+    let local = Aabb.empty()
+    for j in 0u64..st.meshes[mi].positions.len() {
+        let p = wm.transform_point(Vec3.from_arr(st.meshes[mi].positions[j]))
+        if !engine_scene_finite_vec3(p) { fail err_invalid("non-finite object bounds") }
+        local.include(p)
+    }
+    if local.valid { bounds.merge(local) }
+}
+
+priv fn engine_scene_active_camera(st: SceneState) -> Option<u32> {
+    if st.active_camera is .Some(raw) {
+        if st.find_camera_idx(raw) is .Some(_) { return .Some(raw) }
+        if st.find_object_idx(raw) is .Some(oi) {
+            if !engine_scene_object_removed(st, oi) && st.objects[oi].kind == BA_OBJ_CAMERA {
+                if st.objects[oi].data_id is .Some(did) { return .Some(did) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn engine_scene_build_info(st: SceneState) -> BaSceneInfo fails { FfiError } {
+    let object_count = engine_scene_u32_count(st.objects.len(), "scene object count")?
+    let material_count = engine_scene_u32_count(st.materials.len(), "scene material count")?
+    let mesh_count: u32 = 0u32
+    let light_count: u32 = 0u32
+    let camera_count: u32 = 0u32
+    let total_vertices: u64 = 0u64
+    let total_faces: u64 = 0u64
+    let bounds = Aabb.empty()
+    for i in 0u64..st.objects.len() {
+        if engine_scene_object_removed(st, i) { continue }
+        let kind = st.objects[i].kind
+        if kind == BA_OBJ_MESH {
+            if mesh_count == std.u32.MAX { fail err_invalid("scene mesh count overflow") }
+            mesh_count += 1u32
+            if st.objects[i].data_id is .Some(did) {
+                if st.find_mesh_idx(did) is .Some(mi) {
+                    total_vertices = engine_scene_add_u64(total_vertices, st.meshes[mi].positions.len(), "scene vertex count")?
+                    total_faces = engine_scene_add_u64(total_faces, st.meshes[mi].indices.len() / 3u64, "scene face count")?
+                }
+            }
+            let hidden = st.objects[i].hidden_viewport || st.objects[i].hidden_render
+            if !hidden {
+                engine_scene_include_object_bounds(st, i, mut bounds)?
+            }
+        } else if kind == BA_OBJ_LIGHT {
+            if light_count == std.u32.MAX { fail err_invalid("scene light count overflow") }
+            light_count += 1u32
+        } else if kind == BA_OBJ_CAMERA {
+            if camera_count == std.u32.MAX { fail err_invalid("scene camera count overflow") }
+            camera_count += 1u32
+        }
+    }
+    let collection_count: u32 = if st.is_engine {
+        let colls = engine_scene_collection_ids(st)
+        engine_scene_u32_count(colls.len(), "scene collection count")?
+    } else {
+        1u32
+    }
+    let fps = engine_scene_fps_to_u32(st)?
+    let has_active_camera: u32 = 0u32
+    let active_camera_id: u32 = BA_INVALID_ID
+    if engine_scene_active_camera(st) is .Some(cid) {
+        has_active_camera = 1u32
+        active_camera_id = cid
+    }
+    let has_bounds: u32 = 0u32
+    let bounds_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let bounds_max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    if bounds.valid {
+        has_bounds = 1u32
+        bounds_min = [bounds.min.x, bounds.min.y, bounds.min.z]
+        bounds_max = [bounds.max.x, bounds.max.y, bounds.max.z]
+    }
+    let is_engine_backed: u32 = if st.is_engine { 1u32 } else { 0u32 }
+    BaSceneInfo {
+        object_count: object_count,
+        mesh_count: mesh_count,
+        material_count: material_count,
+        light_count: light_count,
+        camera_count: camera_count,
+        collection_count: collection_count,
+        frame_current: st.frame_current,
+        frame_start: st.frame_start,
+        frame_end: st.frame_end,
+        fps: fps,
+        fps_base: st.fps_base,
+        has_active_camera: has_active_camera,
+        active_camera_id: active_camera_id,
+        has_bounds: has_bounds,
+        bounds_min: bounds_min,
+        bounds_max: bounds_max,
+        total_vertices: total_vertices,
+        total_faces: total_faces,
+        is_engine_backed: is_engine_backed,
+        _pad: 0u32,
+    }
+}
+
+priv fn engine_scene_find_object_id(st: SceneState, name: str) -> u32 fails { FfiError } {
+    for i in 0u64..st.objects.len() {
+        if engine_scene_object_removed(st, i) { continue }
+        if st.objects[i].name == name { return st.objects[i].id }
+    }
+    if st.is_engine {
+        let names = Vec.new<str>()
+        for i in 0u64..st.objects.len() {
+            if engine_scene_object_removed(st, i) { continue }
+            names.push(st.objects[i].name.clone())
+        }
+        fail unknown_name("object", name, names.view_of())
+    }
+    fail err_invalid("unknown object name")
+}
+
+priv fn engine_scene_selected_ids(st: SceneState) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for i in 0u64..st.objects.len() {
+        if engine_scene_object_removed(st, i) { continue }
+        if st.objects[i].selected { out.push(st.objects[i].id) }
+    }
+    out
+}
+
+priv fn engine_scene_apply_selection(mut st: SceneState, ids: [u32], active_id: u32) fails { FfiError } {
+    let seen = Vec.new<u32>()
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        for j in 0u64..seen.len() {
+            if seen[j] == id { fail err_invalid("duplicate selected object id") }
+        }
+        seen.push(id)
+        if st.find_object_idx(id) is .None {
+            fail err_invalid("unknown object id $id")
+        }
+    }
+    if active_id != BA_INVALID_ID {
+        if st.find_object_idx(active_id) is .None {
+            fail err_invalid("unknown object id $active_id")
+        }
+    }
+    for i in 0u64..st.objects.len() {
+        let oid = st.objects[i].id
+        let sel = for j in 0u64..ids.len() {
+            if ids[j] == oid { break true }
+        } else { false }
+        st.objects[i].selected = sel
+    }
+    if active_id == BA_INVALID_ID {
+        st.active_object = .None
+    } else {
+        st.active_object = .Some(active_id)
+    }
+    st.edited = true
+}
+
+priv fn engine_scene_find_collection_idx(st: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..st.collections.len() {
+        if st.collections[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn engine_scene_collection_ids(st: SceneState) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for i in 0u64..st.collections.len() {
+        let cid = st.collections[i].id
+        if cid != 0u32 { out.push(cid) }
+    }
+    out
+}
+
+priv fn engine_scene_find_collection_id(st: SceneState, name: str) -> u32 fails { FfiError } {
+    if name == "Scene Collection" { return 0u32 }
+    if !st.is_engine { fail err_invalid("unknown collection name") }
+    for i in 0u64..st.collections.len() {
+        if st.collections[i].id != 0u32 && st.collections[i].name == name {
+            return st.collections[i].id
+        }
+    }
+    let names = Vec.new<str>()
+    for i in 0u64..st.collections.len() {
+        if st.collections[i].id != 0u32 { names.push(st.collections[i].name.clone()) }
+    }
+    fail unknown_name("collection", name, names.view_of())
+}
+
+priv fn engine_scene_collection_name(st: SceneState, id: u32) -> str fails { FfiError } {
+    if !st.is_engine {
+        if id != 0u32 { fail err_invalid("unknown collection id") }
+        return "Scene Collection"
+    }
+    if id == 0u32 { return "Scene Collection" }
+    let .Some(ci) = engine_scene_find_collection_idx(st, id) else {
+        fail err_invalid("unknown collection id")
+    }
+    st.collections[ci].name.clone()
+}
+
+priv fn engine_scene_gather_collection(st: SceneState, root_idx: u64, recursive: bool, mut out: Vec<u32>) {
+    let visited = Vec.new<u64>()
+    let queue = Vec.new<u64>()
+    queue.push(root_idx)
+    let cursor: u64 = 0u64
+    while cursor < queue.len() {
+        let ci = queue[cursor]
+        cursor += 1u64
+        let already = for v in visited {
+            if v == ci { break true }
+        } else { false }
+        if already { continue }
+        visited.push(ci)
+        let cid = st.collections[ci].id
+        for j in 0u64..st.collections[ci].objects.len() {
+            let oid = st.collections[ci].objects[j]
+            if st.find_object_idx(oid) is .Some(oi) {
+                if !engine_scene_object_removed(st, oi) {
+                    engine_scene_push_unique(mut out, oid)
+                }
+            }
+        }
+        for i in 0u64..st.objects.len() {
+            if engine_scene_object_removed(st, i) { continue }
+            let oid = st.objects[i].id
+            let member = for k in 0u64..st.objects[i].collections.len() {
+                if st.objects[i].collections[k] == cid { break true }
+            } else { false }
+            if member { engine_scene_push_unique(mut out, oid) }
+        }
+        if recursive {
+            for ch in 0u64..st.collections.len() {
+                let child_id = st.collections[ch].id
+                if child_id == 0u32 { continue }
+                if st.collections[ch].parent is .Some(pid) {
+                    if pid == cid { queue.push(ch) }
+                }
+            }
+        }
+    }
+}
+
+priv fn engine_scene_collection_objects_ids(st: SceneState, id: u32, recursive: bool) -> Vec<u32> fails { FfiError } {
+    let out = Vec.new<u32>()
+    if !st.is_engine {
+        if id != 0u32 { fail err_invalid("unknown collection id") }
+        for i in 0u64..st.objects.len() {
+            if engine_scene_object_removed(st, i) { continue }
+            out.push(st.objects[i].id)
+        }
+        return out
+    }
+    if id == 0u32 {
+        if engine_scene_find_collection_idx(st, 0u32) is .Some(ci) {
+            engine_scene_gather_collection(st, ci, recursive, mut out)
+            return out
+        }
+        if recursive {
+            for i in 0u64..st.objects.len() {
+                if engine_scene_object_removed(st, i) { continue }
+                out.push(st.objects[i].id)
+            }
+            return out
+        }
+        let in_child = Vec.new<u32>()
+        for c in 0u64..st.collections.len() {
+            if st.collections[c].id == 0u32 { continue }
+            for j in 0u64..st.collections[c].objects.len() {
+                engine_scene_push_unique(mut in_child, st.collections[c].objects[j])
+            }
+        }
+        for i in 0u64..st.objects.len() {
+            if engine_scene_object_removed(st, i) { continue }
+            let oid = st.objects[i].id
+            let child = for k in 0u64..in_child.len() {
+                if in_child[k] == oid { break true }
+            } else { false }
+            if !child && !st.objects[i].collections.is_empty() { child = true }
+            if !child { out.push(oid) }
+        }
+        return out
+    }
+    let .Some(ci) = engine_scene_find_collection_idx(st, id) else {
+        fail err_invalid("unknown collection id")
+    }
+    engine_scene_gather_collection(st, ci, recursive, mut out)
+    out
+}
+
+priv fn engine_scene_collections_list(st: SceneState) -> Vec<u32> {
+    if !st.is_engine {
+        let v = Vec.new<u32>()
+        v.push(0u32)
+        return v
+    }
+    engine_scene_collection_ids(st)
+}
+
+priv fn engine_scene_material_ids(st: SceneState) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for i in 0u64..st.materials.len() { out.push(st.materials[i].id) }
+    out
+}
+
+priv fn engine_scene_light_ids(st: SceneState) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if !st.is_engine {
+        for i in 0u64..st.lights.len() { out.push(st.lights[i].id) }
+        return out
+    }
+    for i in 0u64..st.objects.len() {
+        if engine_scene_object_removed(st, i) { continue }
+        if st.objects[i].kind == BA_OBJ_LIGHT {
+            if st.objects[i].data_id is .Some(did) {
+                if st.find_light_idx(did) is .Some(_) {
+                    engine_scene_push_unique(mut out, did)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn engine_scene_camera_ids(st: SceneState) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if !st.is_engine {
+        for i in 0u64..st.cameras.len() { out.push(st.cameras[i].id) }
+        return out
+    }
+    for i in 0u64..st.objects.len() {
+        if engine_scene_object_removed(st, i) { continue }
+        if st.objects[i].kind == BA_OBJ_CAMERA {
+            if st.objects[i].data_id is .Some(did) {
+                if st.find_camera_idx(did) is .Some(_) {
+                    engine_scene_push_unique(mut out, did)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn engine_scene_apply_fps(mut st: SceneState, fps: u32, fps_base: f32) fails { FfiError } {
+    if st.is_engine && fps > 2147483647u32 {
+        fail err_invalid("the frame rate is $fps | fix: pass a rate such as 24")
+    }
+    st.fps = fps.to_f32()
+    st.fps_base = fps_base
+    st.edited = true
+}
+
+priv fn engine_scene_deliver_u32_reply(
+    tag: u32,
+    move key: Vec<u8>,
+    move payload: Vec<u8>,
+    out_buf: u64,
+    cap: u64,
+    out_len: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_len, 8u64)?
+    let n = payload.len() / 4u64
+    raw_write_u64(out_len, n)
+    if n == 0u64 { return }
+    if out_buf == 0u64 || cap < n {
+        reply_put(KeptReply { key: move key, tag: tag, payload: move payload })
+        fail err_too_small("buffer too small: need $n entries, got $cap")
+    }
+    check_ptr(out_buf, 4u64)?
+    for i in 0u64..n {
+        raw_write_u32(out_buf + i * 4u64, load_u32_le(payload.view_of(), i * 4u64))
+    }
+}
+
+priv fn engine_scene_u32_le(v: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out
+}
+
+/// Open a native Blender file as an owned engine-backed scene.
+pub fn impl_ba_scene_open_native(path: u64, out: u64) needs { std.Unsafe, std.sys.Fs, FfiOs, CoreBackend } fails { FfiError } {
+    check_ptr(out, 8u64)?
+    let resolved = read_path_text(path)?
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(resolved)
+    let bytes = match read_res {
+        .Ok(b) => b,
+        .Err(e) => fail err_io_at(resolved, e),
+    }
+    let st = CoreBackend.open_blend_bytes(bytes.view_of(), true)?
+    st.is_engine = true
+    st.live_borrowed = false
+    st.source_path = .Some(resolved.clone())
+    st.source_bytes = .Some(bytes)
+    let handle = scene_insert(move st, SCENE_TAG_ENGINE_OWNED)?
+    write_out_u64(out, handle)?
+}
+
+/// Fill BaSceneInfo for a scene handle.
+pub fn impl_ba_scene_info(scene: u64, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out, 8u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_scene_build_info(st)
+    scene_put(s_idx, s_bid, move st)
+    let info = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_BaSceneInfo(out, info)?
+}
+
+/// Read the current frame of a scene.
+pub fn impl_ba_scene_get_frame(scene: u64, out_frame: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_frame, 4u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let frame = st.frame_current
+    scene_put(s_idx, s_bid, move st)
+    write_out_i32(out_frame, frame)?
+}
+
+/// Set the inclusive frame range of a scene.
+pub fn impl_ba_scene_set_frame_range(scene: u64, start: i32, a_end: i32) needs { FfiOs } fails { FfiError } {
+    if start < 0i32 || a_end < start {
+        fail err_invalid("the frame range is $start to $a_end | fix: pass a first frame of 0 or more, then a last frame at or after it")
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    st.frame_start = start
+    st.frame_end = a_end
+    st.edited = true
+    scene_put(s_idx, s_bid, move st)
+}
+
+/// Set the integer frames-per-second and its base of a scene.
+pub fn impl_ba_scene_set_fps(scene: u64, fps: u32, fps_base: f32) needs { FfiOs } fails { FfiError } {
+    if fps == 0u32 {
+        fail err_invalid("the frame rate is 0 | fix: pass 1 or more frames per second, such as 24")
+    }
+    check_above_zero("fps_base", fps_base)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_scene_apply_fps(mut st, fps, fps_base)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Find an object by exact name.
+pub fn impl_ba_scene_find_object(scene: u64, name: u64, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_id, 4u64)?
+    let text = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_scene_find_object_id(st, text)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, id)?
+}
+
+/// List object ids, optionally filtered by an optional prefix/glob pattern.
+pub fn impl_ba_scene_objects(scene: u64, pattern: u64, out_ids: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let pattern_opt = read_cstr_opt(pattern)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let ids = engine_scene_collect_objects(st, 0u32, pattern_opt)
+    scene_put(s_idx, s_bid, move st)
+    write_u32_buf(ids.view_of(), out_ids, cap, out_len)?
+}
+
+/// List currently selected object ids.
+pub fn impl_ba_scene_selected(scene: u64, out_ids: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let ids = engine_scene_selected_ids(st)
+    scene_put(s_idx, s_bid, move st)
+    write_u32_buf(ids.view_of(), out_ids, cap, out_len)?
+}
+
+/// Replace the selection set and validate the active object id.
+pub fn impl_ba_scene_set_selected(scene: u64, ids: u64, count: u64, active_id: u32) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let selected = read_u32_slice(ids, count)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_scene_apply_selection(mut st, selected.view_of(), active_id)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Find a collection by name.
+pub fn impl_ba_scene_find_collection(scene: u64, name: u64, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_id, 4u64)?
+    let text = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_scene_find_collection_id(st, text)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, id)?
+}
+
+/// List collection ids (document scenes expose only the implicit Scene Collection id 0).
+pub fn impl_ba_scene_collections(scene: u64, out_ids: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let ids = engine_scene_collections_list(st)
+    scene_put(s_idx, s_bid, move st)
+    write_u32_buf(ids.view_of(), out_ids, cap, out_len)?
+}
+
+/// Write the name of a collection as raw UTF-8 bytes.
+pub fn impl_ba_collection_name(scene: u64, id: u32, out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_scene_collection_name(st, id)
+    scene_put(s_idx, s_bid, move st)
+    let name = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_str_buf(name, out_buf, cap, out_len)?
+}
+
+/// List object ids belonging to a collection (optionally recursive).
+pub fn impl_ba_collection_objects(scene: u64, id: u32, recursive: u32, out_ids: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_scene_collection_objects_ids(st, id, recursive != 0u32)
+    scene_put(s_idx, s_bid, move st)
+    let ids = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_u32_buf(ids.view_of(), out_ids, cap, out_len)?
+}
+
+/// List material ids in the scene.
+pub fn impl_ba_scene_materials(scene: u64, out_ids: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let ids = engine_scene_material_ids(st)
+    scene_put(s_idx, s_bid, move st)
+    write_u32_buf(ids.view_of(), out_ids, cap, out_len)?
+}
+
+/// List light data ids in the scene.
+pub fn impl_ba_scene_lights(scene: u64, out_ids: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let ids = engine_scene_light_ids(st)
+    scene_put(s_idx, s_bid, move st)
+    write_u32_buf(ids.view_of(), out_ids, cap, out_len)?
+}
+
+/// List camera data ids in the scene.
+pub fn impl_ba_scene_cameras(scene: u64, out_ids: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let ids = engine_scene_camera_ids(st)
+    scene_put(s_idx, s_bid, move st)
+    write_u32_buf(ids.view_of(), out_ids, cap, out_len)?
+}
+
+/// Link objects/collections from another blend file into an engine-backed scene
+/// (or apply overrides). Retrying after BA_BUFFER_TOO_SMALL returns the cached
+/// link result without running the side effect twice.
+pub fn impl_ba_scene_link_asset(scene: u64, blend_path: u64, name: u64, make_override: u32, out_ids: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs, CoreBackend } fails { FfiError } {
+    let path = read_path_text(blend_path)?
+    let asset_name = read_text(name)?
+    if !is_engine_scene(scene) {
+        fail err_engine("library linking with overrides requires an engine-backed scene (ba run or ba_scene_open_native)")
+    }
+    check_ptr(out_len, 8u64)?
+    let parts = Vec.new<Vec<u8>>()
+    parts.push(std.bytes.of_str(path).view_of().to_vec())
+    parts.push(std.bytes.of_str(asset_name).view_of().to_vec())
+    parts.push(engine_scene_u32_le(make_override))
+    let key = reply_key("ba_scene_link_asset", scene, parts.view_of())
+    let cached = reply_take_matching(ENGINE_SCENE_LINK_ASSET_TAG, key.view_of())
+    match cached {
+        .Some(payload) => {
+            engine_scene_deliver_u32_reply(ENGINE_SCENE_LINK_ASSET_TAG, move key, move payload, out_ids, cap, out_len)?
+        },
+        .None => {
+            let kind = if make_override != 0u32 { "override" } else { "link" }
+            let raw = CoreBackend.link_asset(scene, path, kind, asset_name)?
+            if (raw.len() % 4u64) != 0u64 {
+                fail err_engine("link_asset returned malformed id payload")
+            }
+            engine_scene_deliver_u32_reply(ENGINE_SCENE_LINK_ASSET_TAG, move key, move raw, out_ids, cap, out_len)?
+        },
+    }
+}

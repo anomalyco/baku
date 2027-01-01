@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT
+// Thread-local per-operation-family retry cache for mutating calls that return
+// `BA_BUFFER_TOO_SMALL`. Keeps one pending reply per `tag` so interleaving e.g.
+// `ba_scene_link_asset` and `ba_ext_call` does not discard the other's reply.
+namespace ba_ffi
+
+pub struct KeptReply {
+    pub key: Vec<u8>
+    pub tag: u32
+    pub payload: Vec<u8>
+}
+
+pub struct ReplyCache {
+    pub entries: Vec<KeptReply>
+}
+
+pub fn reply_drop_box(bid: u64) {
+    if bid != 0u64 {
+        let _ = std.hot.try_box_drop<ReplyCache>(bid)
+    }
+}
+
+/// Build a canonical binary key identifying `(scene, name, parts)`.
+pub fn reply_key(name: str, scene: u64, parts: [Vec<u8>]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(scene)
+    b.push_u64_le(name.len())
+    b.push_str(name)
+    for part in parts {
+        b.push_u64_le(part.len())
+        b.push_bytes(part.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn reply_cache_take() -> ReplyCache needs { FfiOs } {
+    let bid = FfiOs.tls_slot_swap(TLS_REPLY_CACHE, 0u64)
+    if bid == 0u64 { return ReplyCache { entries: Vec.new<KeptReply>() } }
+    match std.hot.try_box_into_inner<ReplyCache>(bid) {
+        .Some(c) => c,
+        .None => ReplyCache { entries: Vec.new<KeptReply>() },
+    }
+}
+
+priv fn reply_cache_store(move c: ReplyCache) needs { FfiOs } {
+    let prev = FfiOs.tls_slot_swap(TLS_REPLY_CACHE, 0u64)
+    reply_drop_box(prev)
+    if c.entries.is_empty() { return }
+    if std.hot.try_box_new<ReplyCache>(move c) is .Ok(bid) {
+        let _ = FfiOs.tls_slot_swap(TLS_REPLY_CACHE, bid)
+    }
+}
+
+/// Take and clear the most recent kept reply (for compatibility with unit tests).
+pub fn reply_take() -> Option<KeptReply> needs { FfiOs } {
+    let c = reply_cache_take()
+    if c.entries.is_empty() { return .None }
+    let last = try c.entries.pop()
+    reply_cache_store(move c)
+    match last {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Store a kept reply for its `tag`, replacing only any prior entry of the same `tag`.
+pub fn reply_put(move kept: KeptReply) needs { FfiOs } {
+    let c = reply_cache_take()
+    let next = Vec.with_capacity<KeptReply>(c.entries.len() + 1u64)
+    let tag = kept.tag
+    for e in move c.entries {
+        if e.tag != tag {
+            next.push(move e)
+        }
+    }
+    next.push(move kept)
+    reply_cache_store(ReplyCache { entries: move next })
+}
+
+pub fn reply_clear() needs { FfiOs } {
+    let prev = FfiOs.tls_slot_swap(TLS_REPLY_CACHE, 0u64)
+    reply_drop_box(prev)
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Take a matching kept reply for `tag` and `key`, clearing any non-matching
+/// entry of the SAME `tag` while leaving other operation families intact.
+pub fn reply_take_matching(tag: u32, key: [u8]) -> Option<Vec<u8>> needs { FfiOs } {
+    let c = reply_cache_take()
+    let next = Vec.with_capacity<KeptReply>(c.entries.len())
+    let found: Option<Vec<u8>> = .None
+    for e in move c.entries {
+        if e.tag == tag {
+            if bytes_eq(e.key.view_of(), key) {
+                found = .Some(e.payload)
+            }
+        } else {
+            next.push(move e)
+        }
+    }
+    reply_cache_store(ReplyCache { entries: move next })
+    found
+}
+
+/// Deliver `payload` into `(out_buf, cap, out_len)`, caching it for retry on `BA_BUFFER_TOO_SMALL`.
+pub fn reply_deliver_bytes(
+    tag: u32,
+    move key: Vec<u8>,
+    move payload: Vec<u8>,
+    out_buf: u64,
+    cap: u64,
+    out_len: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let r = try write_bytes_buf(payload.view_of(), out_buf, cap, out_len)
+    match move r {
+        .Ok(_) => {},
+        .Err(e) => {
+            if e.status == .BufferTooSmall {
+                reply_put(KeptReply { key: move key, tag: tag, payload: move payload })
+            }
+            fail e.clone()
+        },
+    }
+}

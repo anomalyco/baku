@@ -1,0 +1,2159 @@
+// SPDX-License-Identifier: MIT
+// Exact C ABI types and constants mirroring include/baku.h (BaHostApi ABI v3).
+// Layout, sizes, alignments, and field offsets are verified against clang -std=c11
+// in abi_layout_tests.blood and the C11 cdylib smoke test.
+namespace ba_ffi
+
+
+/// Typed status enum matching `BA_OK..=BA_PANIC` in `baku.h`.
+@repr(i32) @derive(Copy, Eq, Show)
+pub enum BaStatus {
+    Ok,
+    InvalidArgument,
+    InvalidHandle,
+    BufferTooSmall,
+    Io,
+    Engine,
+    Panic,
+}
+
+pub fn BaStatus.code(s: BaStatus) -> i32 {
+    match s {
+        .Ok => 0i32,
+        .InvalidArgument => 1i32,
+        .InvalidHandle => 2i32,
+        .BufferTooSmall => 3i32,
+        .Io => 4i32,
+        .Engine => 5i32,
+        .Panic => 6i32,
+    }
+}
+
+pub fn BaStatus.from_code(c: i32) -> BaStatus {
+    match c {
+        0i32 => .Ok,
+        1i32 => .InvalidArgument,
+        2i32 => .InvalidHandle,
+        3i32 => .BufferTooSmall,
+        4i32 => .Io,
+        5i32 => .Engine,
+        _ => .Panic,
+    }
+}
+
+// --- Preprocessor #define constants from baku.h ---
+pub const BA_CUSTOM_FABRIC: u32 = 4294967295u32
+pub const BA_NATIVE_OPTICS: u32 = 4294967295u32
+pub const BA_INVALID_ID: u32 = 4294967295u32
+pub const BA_LIQUID_HAS_TRANSFORM: u32 = 1u32
+pub const BA_LIQUID_HAS_BOUNDARIES: u32 = 2u32
+pub const BA_LIQUID_SPARSE_ENABLED: u32 = 4u32
+pub const BA_LIQUID_SPARSE_HOST_PAGING: u32 = 8u32
+pub const BA_LIQUID_WINDOW_ENABLED: u32 = 16u32
+pub const BA_LIQUID_WINDOW_OUTFLOW_ONLY: u32 = 32u32
+pub const BA_LIQUID_NESTED_ENABLED: u32 = 64u32
+pub const BA_LIQUID_HAS_CLOSING_ITERS: u32 = 128u32
+pub const BA_LIQUID_CULL_INTERIOR_CAVITIES: u32 = 256u32
+pub const BA_HAIR_RAW_FORCE_CPU: u32 = 1u32
+pub const BA_HAIR_RAW_REST_ONLY: u32 = 2u32
+pub const BA_HAIR_RAW_SKIN_COLLIDE: u32 = 4u32
+pub const BA_HAIR_RAW_REQUIRE_GPU: u32 = 8u32
+pub const BA_SOFT_LAYER_API: u32 = 1u32
+pub const BA_SOFT_REQUIRE_GPU: u32 = 2u32
+pub const BA_CLOTH_RAW_SELF_COLLIDE: u32 = 1u32
+pub const BA_CLOTH_RAW_FLAT_BEND: u32 = 2u32
+pub const BA_HOST_ABI_VERSION: u32 = 3u32
+pub const BA_EXT_ACTOR_PLACED: u32 = 2u32
+pub const BA_EXT_ACTOR_RIG: u32 = 4u32
+pub const BA_EXT_ACTOR_HEARS_HIDDEN: u32 = 8u32
+pub const BA_INPUTS_PLACED: u32 = 1u32
+
+/// Number of function-pointer slots in `BaHostApi` (excluding the 8-byte header).
+pub const BA_HOST_API_SLOT_COUNT: u64 = 346u64
+/// Exact byte size of `BaHostApi` on 64-bit targets: 8 + 346 * 8 = 2776.
+pub const BA_HOST_API_SIZE: u64 = 2776u64
+/// Bitmask of all valid `BaLiquidOptions.flags` bits (through bit 8).
+pub const BA_LIQUID_KNOWN_FLAGS: u32 = 511u32
+
+// --- Anonymous enum constants from baku.h ---
+pub const BA_OK: i32 = 0i32
+pub const BA_INVALID_ARGUMENT: i32 = 1i32
+pub const BA_INVALID_HANDLE: i32 = 2i32
+pub const BA_BUFFER_TOO_SMALL: i32 = 3i32
+pub const BA_IO: i32 = 4i32
+pub const BA_ENGINE: i32 = 5i32
+pub const BA_PANIC: i32 = 6i32
+pub const BA_COVERAGE: u32 = 0u32
+pub const BA_BUBBLE_OPACITY: u32 = 1u32
+pub const BA_SPRAY: u32 = 2u32
+pub const BA_HEIGHT: u32 = 3u32
+pub const BA_NORMAL: u32 = 4u32
+pub const BA_BOX: u32 = 0u32
+pub const BA_PLANE: u32 = 1u32
+pub const BA_SPHERE: u32 = 2u32
+pub const BA_CYLINDER: u32 = 3u32
+pub const BA_CONE: u32 = 4u32
+pub const BA_TUBE: u32 = 5u32
+pub const BA_LOCATION: u32 = 0u32
+pub const BA_ROTATION: u32 = 1u32
+pub const BA_SCALE: u32 = 2u32
+pub const BA_KEY_LOCATION: u32 = 3u32
+pub const BA_KEY_ROTATION: u32 = 4u32
+pub const BA_ALBEDO: u32 = 0u32
+pub const BA_TANGENT_NORMAL: u32 = 1u32
+pub const BA_ROUGHNESS: u32 = 2u32
+pub const BA_METALLIC: u32 = 3u32
+pub const BA_EMISSION: u32 = 4u32
+pub const BA_FRONT: u32 = 0u32
+pub const BA_BACK: u32 = 1u32
+pub const BA_LEFT: u32 = 2u32
+pub const BA_RIGHT: u32 = 3u32
+pub const BA_TOP: u32 = 4u32
+pub const BA_BOTTOM: u32 = 5u32
+pub const BA_FACE_INDEX: u32 = 6u32
+pub const BA_POINT_DOMAIN: u32 = 0u32
+pub const BA_CORNER_DOMAIN: u32 = 1u32
+pub const BA_FACE_DOMAIN: u32 = 2u32
+pub const BA_RAY_CAMERA: u32 = 1u32
+pub const BA_RAY_DIFFUSE: u32 = 2u32
+pub const BA_RAY_GLOSSY: u32 = 4u32
+pub const BA_RAY_TRANSMISSION: u32 = 8u32
+pub const BA_RAY_VOLUME: u32 = 16u32
+pub const BA_RAY_SHADOW: u32 = 32u32
+pub const BA_RAY_ALL: u32 = 63u32
+pub const BA_COTTON_TWILL: u32 = 0u32
+pub const BA_DENIM: u32 = 1u32
+pub const BA_WOOL_COAT: u32 = 2u32
+pub const BA_SILK: u32 = 3u32
+pub const BA_LEATHER: u32 = 4u32
+pub const BA_JERSEY: u32 = 5u32
+pub const BA_LINEN: u32 = 6u32
+pub const BA_BODY_BOX: u32 = 0u32
+pub const BA_BODY_SPHERE: u32 = 1u32
+pub const BA_BODY_CAPSULE: u32 = 2u32
+pub const BA_BODY_HULL: u32 = 3u32
+pub const BA_BODY_MESH: u32 = 4u32
+pub const BA_POINT: u32 = 1u32
+pub const BA_SUN: u32 = 2u32
+pub const BA_SPOT: u32 = 3u32
+pub const BA_AREA: u32 = 4u32
+pub const BA_OBSTACLE_STICKY: u32 = 1u32
+pub const BA_OBSTACLE_KIND_MASK: u32 = 65280u32
+pub const BA_OBSTACLE_STATIC: u32 = 0u32
+pub const BA_OBSTACLE_DEFORMING_MESH: u32 = 256u32
+pub const BA_OBSTACLE_ACTOR: u32 = 512u32
+pub const BA_SEQ_PNG: u32 = 0u32
+pub const BA_SEQ_EXR: u32 = 1u32
+pub const BA_VIDEO_PREVIEW: u32 = 0u32
+pub const BA_VIDEO_MASTER: u32 = 1u32
+pub const BA_VIDEO_SOCIAL: u32 = 2u32
+pub const BA_VIDEO_PRORES: u32 = 3u32
+pub const BA_SHEET_GRID: u32 = 0u32
+pub const BA_SHEET_HERO_TOP: u32 = 1u32
+pub const BA_MOD_SUBSURF: u32 = 0u32
+pub const BA_MOD_BEVEL: u32 = 1u32
+pub const BA_MOD_SOLIDIFY: u32 = 2u32
+pub const BA_MOD_DISPLACE: u32 = 3u32
+pub const BA_MOD_SHRINKWRAP: u32 = 4u32
+pub const BA_MOD_DATA_TRANSFER: u32 = 5u32
+pub const BA_MOD_ARMATURE: u32 = 6u32
+pub const BA_MOD_MASK: u32 = 7u32
+pub const BA_MOD_MESH_SEQUENCE_CACHE: u32 = 8u32
+pub const BA_INTERP_LINEAR: u32 = 0u32
+pub const BA_INTERP_BEZIER: u32 = 1u32
+pub const BA_INTERP_STEP: u32 = 2u32
+pub const BA_CONSTRAINT_TRACK_TO: u32 = 0u32
+pub const BA_CONSTRAINT_COPY_TRANSFORMS: u32 = 1u32
+pub const BA_CONSTRAINT_CHILD_OF: u32 = 2u32
+pub const BA_FORCE_WIND: u32 = 0u32
+pub const BA_FORCE_GRAVITY: u32 = 1u32
+pub const BA_FORCE_TURBULENCE: u32 = 2u32
+pub const BA_FORCE_VORTEX: u32 = 3u32
+pub const BA_LINK_LIGHT: u32 = 1u32
+pub const BA_LINK_SHADOW: u32 = 2u32
+pub const BA_TONE_STANDARD: u32 = 0u32
+pub const BA_TONE_FILMLIKE: u32 = 1u32
+pub const BA_CURVE_EXTRAPOLATED: u32 = 0u32
+pub const BA_CURVE_HORIZONTAL: u32 = 1u32
+pub const BA_CURVE_AUTO: u32 = 0u32
+pub const BA_CURVE_AUTO_CLAMPED: u32 = 1u32
+pub const BA_CURVE_VECTOR: u32 = 2u32
+pub const BA_PREFILTER_NONE: u32 = 1u32
+pub const BA_PREFILTER_FAST: u32 = 2u32
+pub const BA_PREFILTER_ACCURATE: u32 = 3u32
+pub const BA_OBJ_UNKNOWN: u32 = 0u32
+pub const BA_OBJ_MESH: u32 = 1u32
+pub const BA_OBJ_CURVE: u32 = 2u32
+pub const BA_OBJ_LIGHT: u32 = 3u32
+pub const BA_OBJ_CAMERA: u32 = 4u32
+pub const BA_OBJ_EMPTY: u32 = 5u32
+pub const BA_OBJ_ARMATURE: u32 = 6u32
+pub const BA_OBJ_TEXT: u32 = 7u32
+pub const BA_OBJ_VOLUME: u32 = 8u32
+pub const BA_OBJ_CURVES: u32 = 9u32
+pub const BA_OBJ_POINTCLOUD: u32 = 10u32
+pub const BA_OBJ_LATTICE: u32 = 11u32
+pub const BA_OBJ_SPEAKER: u32 = 12u32
+pub const BA_OBJ_LIGHTPROBE: u32 = 13u32
+pub const BA_ALIGN_CENTER: u32 = 0u32
+pub const BA_ALIGN_MIN: u32 = 1u32
+pub const BA_ALIGN_MAX: u32 = 2u32
+pub const BA_ALIGN_MIN_TO_MAX: u32 = 3u32
+pub const BA_ALIGN_MAX_TO_MIN: u32 = 4u32
+pub const BA_MAT_METALLIC: u32 = 0u32
+pub const BA_MAT_ROUGHNESS: u32 = 1u32
+pub const BA_MAT_IOR: u32 = 2u32
+pub const BA_MAT_ALPHA: u32 = 3u32
+pub const BA_MAT_SUBSURFACE: u32 = 4u32
+pub const BA_MAT_SUBSURFACE_SCALE: u32 = 5u32
+pub const BA_MAT_SPECULAR: u32 = 6u32
+pub const BA_MAT_ANISOTROPIC: u32 = 7u32
+pub const BA_MAT_TRANSMISSION: u32 = 8u32
+pub const BA_MAT_COAT: u32 = 9u32
+pub const BA_MAT_COAT_ROUGHNESS: u32 = 10u32
+pub const BA_MAT_COAT_IOR: u32 = 11u32
+pub const BA_MAT_SHEEN: u32 = 12u32
+pub const BA_MAT_SHEEN_ROUGHNESS: u32 = 13u32
+pub const BA_MAT_EMISSION_STRENGTH: u32 = 14u32
+pub const BA_MAT_THIN_FILM_THICKNESS: u32 = 15u32
+pub const BA_MAT_THIN_FILM_IOR: u32 = 16u32
+pub const BA_MAT_DIFFUSE_ROUGHNESS: u32 = 17u32
+pub const BA_MAT_BASE_COLOR: u32 = 100u32
+pub const BA_MAT_EMISSION_COLOR: u32 = 101u32
+pub const BA_MAT_SPECULAR_TINT: u32 = 102u32
+pub const BA_MAT_COAT_TINT: u32 = 103u32
+pub const BA_MAT_SHEEN_TINT: u32 = 104u32
+pub const BA_MAT_SUBSURFACE_RADIUS: u32 = 105u32
+pub const BA_SNOW_SOLID_MESH: u32 = 0u32
+pub const BA_SNOW_SOLID_PLANE: u32 = 1u32
+pub const BA_SNOW_SOLID_BOX: u32 = 2u32
+pub const BA_SNOW_SOLID_SPHERE: u32 = 3u32
+pub const BA_SNOW_SOLID_CAPSULE: u32 = 4u32
+pub const BA_SNOW_SOLID_CYLINDER: u32 = 5u32
+pub const BA_SNOW_SOLID_DEFORMING_MESH: u32 = 6u32
+pub const BA_SNOW_SOLID_ACTOR: u32 = 7u32
+pub const BA_GARMENT_REST_MESH: u32 = 0u32
+pub const BA_GARMENT_REST_POSE: u32 = 1u32
+pub const BA_GARMENT_REST_UV: u32 = 2u32
+pub const BA_GARMENT_FOLDS_AUTO: u32 = 0u32
+pub const BA_GARMENT_FOLDS_FLAT: u32 = 1u32
+pub const BA_GARMENT_FOLDS_SHAPE: u32 = 2u32
+pub const BA_GARMENT_ZONE_PIN: u32 = 0u32
+pub const BA_GARMENT_ZONE_ELASTIC: u32 = 1u32
+pub const BA_GARMENT_ZONE_STIFFEN: u32 = 2u32
+pub const BA_GARMENT_ZONE_PIN_STIFFNESS: u32 = 3u32
+pub const BA_CURVE_POINT_DOMAIN: u32 = 0u32
+pub const BA_CURVE_STRAND_DOMAIN: u32 = 1u32
+pub const BA_CHANNEL_KIND_FLOAT: u32 = 0u32
+pub const BA_CHANNEL_KIND_VEC3: u32 = 1u32
+pub const BA_CHANNEL_KIND_QUAT: u32 = 2u32
+pub const BA_CHANNEL_KIND_INT: u32 = 3u32
+pub const BA_CHANNEL_KIND_CLIP: u32 = 4u32
+pub const BA_APPLY_KEY: u32 = 1u32
+pub const BA_LINK_WORLD: u32 = 0u32
+pub const BA_LINK_NODE: u32 = 1u32
+pub const BA_LINK_BODY: u32 = 2u32
+pub const BA_LINK_SURFACE: u32 = 3u32
+pub const BA_JOINT_POINT: u32 = 0u32
+pub const BA_JOINT_HINGE: u32 = 1u32
+pub const BA_JOINT_WELD: u32 = 2u32
+pub const BA_JOINT_CONE: u32 = 3u32
+
+// --- @repr(C) structs matching baku.h (102 total, including BaHostApi) ---
+
+/// Mirrors `BaBytes` in `baku.h` (24 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaBytes {
+    pub data: u64
+    pub len: u64
+    pub capacity: u64
+}
+
+/// Mirrors `BaMaterial` in `baku.h` (48 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaMaterial {
+    pub rgb: [f32; 3]
+    pub metallic: f32
+    pub roughness: f32
+    pub emission: [f32; 3]
+    pub strength: f32
+    pub transmission: f32
+    pub bump: f32
+    pub noise_scale: f32
+}
+
+/// Mirrors `BaPbr` in `baku.h` (112 bytes, align 4).
+@repr(C)
+pub struct BaPbr {
+    pub base_color: [f32; 3]
+    pub metallic: f32
+    pub roughness: f32
+    pub ior: f32
+    pub specular: f32
+    pub coat: f32
+    pub coat_roughness: f32
+    pub transmission: f32
+    pub sss: f32
+    pub aniso: f32
+    pub emission: [f32; 3]
+    pub emission_strength: f32
+    pub volume_absorption_color: [f32; 3]
+    pub volume_absorption_density: f32
+    pub volume_scatter_color: [f32; 3]
+    pub volume_scatter_density: f32
+    pub volume_anisotropy: f32
+    pub thin_wall: u32
+    pub bump: f32
+    pub noise_scale: f32
+}
+
+/// Mirrors `BaDecal` in `baku.h` (24 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaDecal {
+    pub face: u32
+    pub at_u: f32
+    pub at_v: f32
+    pub size_x: f32
+    pub size_y: f32
+    pub rotation: f32
+}
+
+/// Mirrors `BaCloth` in `baku.h` (100 bytes, align 4).
+@repr(C)
+pub struct BaCloth {
+    pub frames: u32
+    pub fps: f32
+    pub gravity: [f32; 3]
+    pub wind: [f32; 3]
+    pub damping: f32
+    pub substeps: u32
+    pub iterations: u32
+    pub thickness: f32
+    pub self_distance: f32
+    pub pin_compliance: f32
+    pub speed_limit: f32
+    pub budget_mb: u32
+    pub relax_pins: u32
+    pub fabric: u32
+    pub kg_m2: f32
+    pub stretch: f32
+    pub shear: f32
+    pub bend: f32
+    pub drag: f32
+    pub lift: f32
+    pub friction: f32
+}
+
+/// Mirrors `BaSoftBody` in `baku.h` (28 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSoftBody {
+    pub resolution: u32
+    pub material: u32
+    pub density: f32
+    pub young: f32
+    pub poisson: f32
+    pub damping: f32
+    pub friction: f32
+}
+
+/// Mirrors `BaHair` in `baku.h` (120 bytes, align 4).
+@repr(C)
+pub struct BaHair {
+    pub frames: u32
+    pub fps: f32
+    pub substeps: u32
+    pub iterations: u32
+    pub diameter: f32
+    pub young: f32
+    pub density: f32
+    pub poisson: f32
+    pub gravity: [f32; 3]
+    pub wind: [f32; 3]
+    pub tip_force: [f32; 3]
+    pub end_torque: f32
+    pub viscosity: f32
+    pub air_density: f32
+    pub cross_drag: f32
+    pub axial_drag: f32
+    pub exposure: f32
+    pub friction: f32
+    pub kinetic: f32
+    pub margin: f32
+    pub elastic: u32
+    pub coupling: f32
+    pub pressure: f32
+    pub pitch: f32
+}
+
+/// Mirrors `BaRigid` in `baku.h` (40 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaRigid {
+    pub frames: u32
+    pub fps: f32
+    pub gravity: [f32; 3]
+    pub substeps: u32
+    pub iterations: u32
+    pub budget_bytes: u64
+}
+
+/// Mirrors `BaBody` in `baku.h` (72 bytes, align 8).
+@repr(C)
+pub struct BaBody {
+    pub scene: u64
+    pub id: u32
+    pub shape: u32
+    pub half: [f32; 3]
+    pub mass: f32
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub friction: f32
+    pub restitution: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+}
+
+/// Mirrors `BaCamera` in `baku.h` (52 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaCamera {
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub lens_mm: f32
+    pub focus_m: f32
+    pub fstop: f32
+    pub shutter: f32
+    pub shutter_open: f32
+    pub shutter_close: f32
+    pub continuous: u32
+}
+
+/// Mirrors `BaLight` in `baku.h` (60 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaLight {
+    pub kind: u32
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub rgb: [f32; 3]
+    pub energy: f32
+    pub size: f32
+    pub kelvin: f32
+    pub angle: f32
+    pub blend: f32
+}
+
+/// Mirrors `BaJet` in `baku.h` (96 bytes, align 4).
+@repr(C)
+pub struct BaJet {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub grid: [u32; 3]
+    pub fps: f32
+    pub origin: [f32; 3]
+    pub velocity: [f32; 3]
+    pub radius: f32
+    pub first: u32
+    pub last: u32
+    pub rate: f32
+    pub weber: f32
+    pub eject: f32
+    pub spread: f32
+    pub turbulence: f32
+}
+
+/// Mirrors `BaRain` in `baku.h` (68 bytes, align 4).
+@repr(C)
+pub struct BaRain {
+    pub drops: u32
+    pub seed: u32
+    pub fps: f32
+    pub rate_mm_hr: f32
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub wind: [f32; 2]
+    pub center: [f32; 2]
+    pub radius: [f32; 2]
+    pub road_z: f32
+}
+
+/// Mirrors `BaLiquidLook` in `baku.h` (76 bytes, align 4).
+@repr(C)
+pub struct BaLiquidLook {
+    pub custom: u32
+    pub ior: f32
+    pub roughness: f32
+    pub transmission: f32
+    pub sss: f32
+    pub base_color: [f32; 3]
+    pub absorption_color: [f32; 3]
+    pub absorption_density: f32
+    pub scatter_color: [f32; 3]
+    pub scatter_density: f32
+    pub anisotropy: f32
+    pub coat: f32
+    pub coat_roughness: f32
+}
+
+/// Mirrors `BaCollider` in `baku.h` (40 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaCollider {
+    pub scene: u64
+    pub id: u32
+    pub sticky: u32
+    pub center: [f32; 3]
+    pub half_extents: [f32; 3]
+}
+
+/// Mirrors `BaObstacle` in `baku.h` (48 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaObstacle {
+    pub scene: u64
+    pub id: u32
+    pub sticky: u32
+    pub center: [f32; 3]
+    pub half_extents: [f32; 3]
+    pub adhesion: f32
+    pub friction: f32
+}
+
+/// Mirrors `BaEmitter` in `baku.h` (88 bytes, align 8).
+@repr(C)
+pub struct BaEmitter {
+    pub scene: u64
+    pub kind: u32
+    pub id: u32
+    pub continuous: u32
+    pub start_frame: u32
+    pub end_frame: u32
+    pub particles_per_cell: u32
+    pub p0: [f32; 3]
+    pub p1: [f32; 3]
+    pub velocity: [f32; 3]
+    pub r0: f32
+    pub r1: f32
+    pub spread: f32
+    pub turbulence: f32
+    pub jitter: f32
+}
+
+/// Mirrors `BaLiquidDomain` in `baku.h` (140 bytes, align 4).
+@repr(C)
+pub struct BaLiquidDomain {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub grid: [u32; 3]
+    pub fps: f32
+    pub particles_per_cell: u32
+    pub jitter: f32
+    pub rate: f32
+    pub weber: f32
+    pub eject: f32
+    pub custom_adhesion: u32
+    pub adhesion_strength: f32
+    pub contact_angle_deg: f32
+    pub wall_friction: f32
+    pub yield_stress: f32
+    pub detach_velocity: f32
+    pub band_voxels: f32
+    pub pin_noise: f32
+    pub custom_splash: u32
+    pub splash_enabled: u32
+    pub velocity_threshold: f32
+    pub crest_threshold: f32
+    pub radius_min_m: f32
+    pub radius_max_m: f32
+    pub lifetime_s: f32
+    pub air_drag: f32
+    pub max_particles: u32
+    pub max_whitewater: u32
+    pub viscosity: f32
+    pub surface_tension: f32
+}
+
+/// Mirrors `BaWeather` in `baku.h` (232 bytes, align 4).
+@repr(C)
+pub struct BaWeather {
+    pub tint: [f32; 3]
+    pub width: f32
+    pub opacity: f32
+    pub roughness: f32
+    pub glint: f32
+    pub show_streaks: u32
+    pub override_optics: u32
+    pub shutter_angle: f32
+    pub min_mm: f32
+    pub max_mm: f32
+    pub gust: f32
+    pub shear: f32
+    pub splash: f32
+    pub depth_mm: f32
+    pub resolution: u32
+    pub shape_noise: f32
+    pub wet_rim_m: f32
+    pub preroll: u32
+    pub water_grid: [u32; 2]
+    pub water_origin: [f32; 2]
+    pub water_size: [f32; 2]
+    pub water_depth: f32
+    pub water_z: f32
+    pub drag: f32
+    pub film_grid: [u32; 2]
+    pub film_origin: [f32; 3]
+    pub film_u: [f32; 3]
+    pub film_v: [f32; 3]
+    pub film_size: [f32; 2]
+    pub viscosity: f32
+    pub tension: f32
+    pub surface_origin: [f32; 3]
+    pub surface_u: [f32; 3]
+    pub surface_v: [f32; 3]
+    pub surface_size: [f32; 2]
+    pub count: u32
+    pub sliding: u32
+    pub mist: f32
+}
+
+/// Mirrors `BaSmoke` in `baku.h` (104 bytes, align 4).
+@repr(C)
+pub struct BaSmoke {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub grid: [u32; 3]
+    pub fps: f32
+    pub center: [f32; 3]
+    pub radius: f32
+    pub first: u32
+    pub last: u32
+    pub density: f32
+    pub temperature_k: f32
+    pub speed: f32
+    pub emission_rate: f32
+    pub color: [f32; 3]
+    pub density_scale: f32
+    pub anisotropy: f32
+    pub threshold: f32
+}
+
+/// Mirrors `BaFilm` in `baku.h` (20 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaFilm {
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub columns: u32
+    pub shutter: f32
+}
+
+/// Mirrors `BaProp` in `baku.h` (16 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaProp {
+    pub x_offset_m: f32
+    pub aft_m: f32
+    pub radius_m: f32
+    pub immersion: f32
+}
+
+/// Mirrors `BaWakeConfig` in `baku.h` (68 bytes, align 4).
+@repr(C)
+pub struct BaWakeConfig {
+    pub width: u32
+    pub height: u32
+    pub v_boat_m_s: f32
+    pub beam_m: f32
+    pub length_m: f32
+    pub meters_per_px: f32
+    pub transom_px: [f32; 2]
+    pub prop_count: u32
+    pub props: [BaProp; 2]
+}
+
+/// Mirrors `BaRenderOptions` in `baku.h` (16 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaRenderOptions {
+    pub transparent_film: u32
+    pub holdout_object_id: u64
+}
+
+/// Mirrors `BaPhoto` in `baku.h` (64 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaPhoto {
+    pub image: u32
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub up: [f32; 3]
+    pub focal: [f32; 2]
+    pub center: [f32; 2]
+    pub ortho_width: f32
+    pub custom_center: u32
+}
+
+/// Mirrors `BaClearance` in `baku.h` (72 bytes, align 8).
+@repr(C)
+pub struct BaClearance {
+    pub signed_distance: f64
+    pub surface_distance: f64
+    pub p_a: [f64; 3]
+    pub p_b: [f64; 3]
+    pub intersects: u32
+}
+
+/// Mirrors `BaOverlap` in `baku.h` (80 bytes, align 8).
+@repr(C)
+pub struct BaOverlap {
+    pub a: u32
+    pub b: u32
+    pub contact: BaClearance
+}
+
+/// Mirrors `BaSegment` in `baku.h` (48 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaSegment {
+    pub a: [f64; 3]
+    pub b: [f64; 3]
+}
+
+/// Mirrors `BaImageStats` in `baku.h` (56 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaImageStats {
+    pub width: u32
+    pub height: u32
+    pub mean_luma: f64
+    pub min_luma: f64
+    pub max_luma: f64
+    pub std_luma: f64
+    pub clipped_pct: f64
+    pub is_blank: u32
+}
+
+/// Mirrors `BaDiff` in `baku.h` (96 bytes, align 8).
+@repr(C)
+pub struct BaDiff {
+    pub psnr_db: f64
+    pub ssim: f64
+    pub mse: f64
+    pub mean_abs_diff: f64
+    pub max_abs_diff: f64
+    pub changed_pct: f64
+    pub bbox_2d: [u32; 4]
+    pub bbox_3d: [f32; 6]
+    pub has_2d: u32
+    pub has_3d: u32
+}
+
+/// Mirrors `BaSequenceOptions` in `baku.h` (28 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSequenceOptions {
+    pub start_frame: u32
+    pub end_frame: u32
+    pub step: u32
+    pub format: u32
+    pub overwrite: u32
+    pub denoise: u32
+    pub log_progress: u32
+}
+
+/// Mirrors `BaAudioTrack` in `baku.h` (24 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaAudioTrack {
+    pub path: u64
+    pub start_seconds: f64
+    pub gain_db: f32
+}
+
+/// Mirrors `BaVideoOptions` in `baku.h` (16 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaVideoOptions {
+    pub fps_num: u32
+    pub fps_den: u32
+    pub preset: u32
+    pub crf: u32
+}
+
+/// Mirrors `BaBeatMark` in `baku.h` (16 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaBeatMark {
+    pub frame: u32
+    pub label: u64
+}
+
+/// Mirrors `BaBeatsOptions` in `baku.h` (24 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaBeatsOptions {
+    pub layout: u32
+    pub columns: u32
+    pub denoise: u32
+    pub log_progress: u32
+    pub title: u64
+}
+
+/// Mirrors `BaModifierSpec` in `baku.h` (40 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaModifierSpec {
+    pub kind: u32
+    pub param0: f32
+    pub param1: f32
+    pub param2: f32
+    pub param3: f32
+    pub count: u32
+    pub flags: u32
+    pub target_id: u32
+    pub text: u64
+}
+
+/// Mirrors `BaWorldFog` in `baku.h` (44 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaWorldFog {
+    pub density: f32
+    pub anisotropy: f32
+    pub tint: [f32; 3]
+    pub emission_color: [f32; 3]
+    pub emission_strength: f32
+    pub start_m: f32
+    pub falloff_m: f32
+}
+
+/// Mirrors `BaWorldSky` in `baku.h` (40 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaWorldSky {
+    pub elevation: f32
+    pub rotation: f32
+    pub altitude: f32
+    pub air_density: f32
+    pub aerosol_density: f32
+    pub ozone_density: f32
+    pub sun_size: f32
+    pub sun_intensity: f32
+    pub sun_disc: u32
+    pub strength: f32
+}
+
+/// Mirrors `BaCameraEx` in `baku.h` (48 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaCameraEx {
+    pub projection: u32
+    pub sensor_fit: u32
+    pub sensor_x_mm: f32
+    pub sensor_y_mm: f32
+    pub shift_x: f32
+    pub shift_y: f32
+    pub ortho_scale: f32
+    pub near: f32
+    pub far: f32
+    pub blades: u32
+    pub blade_rotation: f32
+    pub aperture_ratio: f32
+}
+
+/// Mirrors `BaForceField` in `baku.h` (40 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaForceField {
+    pub kind: u32
+    pub strength: f32
+    pub direction: [f32; 3]
+    pub origin: [f32; 3]
+    pub noise_scale: f32
+    pub falloff: f32
+}
+
+/// Mirrors `BaColliderConfig` in `baku.h` (16 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaColliderConfig {
+    pub mesh_id: u32
+    pub friction: f32
+    pub sticky: f32
+    pub thickness: f32
+}
+
+/// Mirrors `BaGasEmitter` in `baku.h` (56 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGasEmitter {
+    pub shape: u32
+    pub center: [f32; 3]
+    pub size: [f32; 3]
+    pub density: f32
+    pub temperature_k: f32
+    pub fuel: f32
+    pub speed: f32
+    pub emission_rate: f32
+    pub start_frame: u32
+    pub end_frame: u32
+}
+
+/// Mirrors `BaSmokeEx` in `baku.h` (172 bytes, align 4).
+@repr(C)
+pub struct BaSmokeEx {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub grid: [u32; 3]
+    pub fps: f32
+    pub preset: u32
+    pub open_boundaries: u32
+    pub gravity: [f32; 3]
+    pub wind: [f32; 3]
+    pub vortex_strength: f32
+    pub buoyancy_alpha: f32
+    pub buoyancy_beta: f32
+    pub vorticity: f32
+    pub density_dissipation: f32
+    pub temp_cooling: f32
+    pub burn_rate: f32
+    pub heat_release_k: f32
+    pub soot_rate: f32
+    pub expansion_rate: f32
+    pub color: [f32; 3]
+    pub density_scale: f32
+    pub anisotropy: f32
+    pub threshold: f32
+    pub emission_strength: f32
+    pub emission_color: [f32; 3]
+    pub blackbody_intensity: f32
+    pub blackbody_tint: [f32; 3]
+    pub temperature_scale: f32
+}
+
+/// Mirrors `BaColorConfig` in `baku.h` (24 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaColorConfig {
+    pub view_transform: u64
+    pub look: u64
+    pub exposure: f32
+    pub gamma: f32
+}
+
+/// Mirrors `BaGlareConfig` in `baku.h` (32 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGlareConfig {
+    pub enabled: u32
+    pub threshold: f32
+    pub mix: f32
+    pub size: u32
+    pub intensity: f32
+    pub tint: [f32; 3]
+}
+
+/// Mirrors `BaBakeConfig` in `baku.h` (52 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaBakeConfig {
+    pub target_id: u32
+    pub high_id: u32
+    pub cage_id: u32
+    pub resolution: u32
+    pub map_kind: u32
+    pub directx: u32
+    pub aa: u32
+    pub ao_samples: u32
+    pub ao_distance: f32
+    pub cage_extrusion: f32
+    pub max_ray_distance: f32
+    pub margin_px: u32
+    pub format: u32
+}
+
+/// Mirrors `BaCurvePoint` in `baku.h` (12 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaCurvePoint {
+    pub x: f32
+    pub y: f32
+    pub handle: u32
+}
+
+/// Mirrors `BaViewCurves` in `baku.h` (52 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaViewCurves {
+    pub struct_size: u32
+    pub tone: u32
+    pub extend: u32
+    pub counts: [u32; 4]
+    pub black_level: [f32; 3]
+    pub white_level: [f32; 3]
+}
+
+/// Mirrors `BaRenderSettings` in `baku.h` (40 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaRenderSettings {
+    pub struct_size: u32
+    pub max_bounces: u32
+    pub diffuse_bounces: u32
+    pub glossy_bounces: u32
+    pub transmission_bounces: u32
+    pub transparent_max_bounces: u32
+    pub clamp_direct: f32
+    pub clamp_indirect: f32
+    pub adaptive_threshold: f32
+    pub denoise_prefilter: u32
+}
+
+/// Mirrors `BaSceneInfo` in `baku.h` (104 bytes, align 8).
+@repr(C)
+pub struct BaSceneInfo {
+    pub object_count: u32
+    pub mesh_count: u32
+    pub material_count: u32
+    pub light_count: u32
+    pub camera_count: u32
+    pub collection_count: u32
+    pub frame_current: i32
+    pub frame_start: i32
+    pub frame_end: i32
+    pub fps: u32
+    pub fps_base: f32
+    pub has_active_camera: u32
+    pub active_camera_id: u32
+    pub has_bounds: u32
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+    pub total_vertices: u64
+    pub total_faces: u64
+    pub is_engine_backed: u32
+    pub _pad: u32
+}
+
+/// Mirrors `BaBounds` in `baku.h` (24 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaBounds {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+}
+
+/// Mirrors `BaSnowMaterial` in `baku.h` (76 bytes, align 4).
+@repr(C)
+pub struct BaSnowMaterial {
+    pub density: f32
+    pub youngs: f32
+    pub poisson: f32
+    pub stiffening: f32
+    pub crush: f32
+    pub crush_hardening: f32
+    pub tensile: f32
+    pub cohesion: f32
+    pub strength_hardening: f32
+    pub friction_deg: f32
+    pub crack_opening: f32
+    pub crack_slip: f32
+    pub healing: f32
+    pub sinter_time: f32
+    pub residual: f32
+    pub displacement: f32
+    pub damping: f32
+    pub variation: f32
+    pub wetness: f32
+}
+
+/// Mirrors `BaSnowConfig` in `baku.h` (68 bytes, align 4).
+@repr(C)
+pub struct BaSnowConfig {
+    pub cell: f32
+    pub fps: f32
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub gravity: [f32; 3]
+    pub substeps: u32
+    pub courant: f32
+    pub rest_speed: f32
+    pub rest_frames: u32
+    pub measure_contact: u32
+    pub last_frame: u32
+}
+
+/// Mirrors `BaSnowSolid` in `baku.h` (52 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSnowSolid {
+    pub id: u32
+    pub kind: u32
+    pub p0: [f32; 3]
+    pub p1: [f32; 3]
+    pub r: f32
+    pub h: f32
+    pub friction: f32
+    pub adhesion: f32
+    pub shell: f32
+}
+
+/// Mirrors `BaSnowCover` in `baku.h` (88 bytes, align 8).
+@repr(C)
+pub struct BaSnowCover {
+    pub depth_m: f32
+    pub min: [f32; 2]
+    pub max: [f32; 2]
+    pub max_slope_deg: f32
+    pub edge_rounding_m: f32
+    pub overhang_m: f32
+    pub undulation: f32
+    pub undulation_scale_m: f32
+    pub grain: f32
+    pub clearance_m: f32
+    pub sky_exposure: f32
+    pub wind: [f32; 2]
+    pub material: u32
+    pub seed: u32
+    pub first_receiver: u32
+    pub receiver_count: u32
+    pub feather_m: f32
+    pub holds: u64
+}
+
+/// Mirrors `BaSnowVolume` in `baku.h` (68 bytes, align 4).
+@repr(C)
+pub struct BaSnowVolume {
+    pub kind: u32
+    pub id: u32
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub center: [f32; 3]
+    pub radius: f32
+    pub velocity: [f32; 3]
+    pub material: u32
+    pub at_rest: u32
+}
+
+/// Mirrors `BaSnowWind` in `baku.h` (32 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSnowWind {
+    pub velocity: [f32; 3]
+    pub gust: f32
+    pub turbulence: f32
+    pub eddy: f32
+    pub cell: f32
+    pub seed: u32
+}
+
+/// Mirrors `BaSnowFall` in `baku.h` (40 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSnowFall {
+    pub flakes: u32
+    pub size: [f32; 2]
+    pub mix: [f32; 4]
+    pub accumulation: f32
+    pub material: u32
+    pub seed: u32
+}
+
+/// Mirrors `BaSnowPowder` in `baku.h` (24 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSnowPowder {
+    pub capacity: u32
+    pub threshold: f32
+    pub rate: f32
+    pub radius: [f32; 2]
+    pub seed: u32
+}
+
+/// Mirrors `BaSnowLook` in `baku.h` (24 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSnowLook {
+    pub snow_material: u32
+    pub flake_material: u32
+    pub powder_material: u32
+    pub show_powder_mesh: u32
+    pub mist_density: f32
+    pub mist_cell: f32
+}
+
+/// Mirrors `BaSnowStats` in `baku.h` (44 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSnowStats {
+    pub frame: u32
+    pub substeps: u32
+    pub sorts: u32
+    pub particles: u32
+    pub active: u32
+    pub blocks: u32
+    pub active_blocks: u32
+    pub grid_blocks: u32
+    pub escaped: u32
+    pub limited: u32
+    pub max_speed: f32
+}
+
+/// Mirrors `BaSnowLiquidCoupling` in `baku.h` (56 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSnowLiquidCoupling {
+    pub enabled: u32
+    pub momentum_transfer: f32
+    pub wet_rate: f32
+    pub melt_rate: f32
+    pub porosity_drag: f32
+    pub stain_absorption: f32
+    pub stain_wicking: f32
+    pub stain_color: [f32; 3]
+    pub solid_threshold: f32
+    pub liquid_temp_c: f32
+    pub snow_temp_c: f32
+    pub thermal_conductance: f32
+}
+
+/// Mirrors `BaWindowKey` in `baku.h` (16 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaWindowKey {
+    pub frame: i32
+    pub center: [f32; 3]
+}
+
+/// Mirrors `BaLiquidOptions` in `baku.h` (92 bytes, align 4).
+@repr(C)
+pub struct BaLiquidOptions {
+    pub abi_size: u32
+    pub version: u32
+    pub flags: u32
+    pub boundary_closed_mask: u32
+    pub origin: [f32; 3]
+    pub rotation_xyzw: [f32; 4]
+    pub sparse_ghost_bricks: u32
+    pub sparse_sleep_frames: u32
+    pub sparse_sleep_speed: f32
+    pub window_anchor_offset: [f32; 3]
+    pub window_sponge_cells: u32
+    pub window_sponge_strength: f32
+    pub nested_band_cells: u32
+    pub nested_relax_rate: f32
+    pub nested_ppc: u32
+    pub reserved: u32
+}
+
+/// Mirrors `BaMeshInfo` in `baku.h` (120 bytes, align 8).
+@repr(C)
+pub struct BaMeshInfo {
+    pub struct_size: u32
+    pub reserved: u32
+    pub points: u64
+    pub corners: u64
+    pub faces: u64
+    pub triangles: u64
+    pub sharp_edges: u64
+    pub uvs: u64
+    pub matrix_world: [f32; 16]
+}
+
+/// Mirrors `BaGarmentMaterial` in `baku.h` (92 bytes, align 4).
+@repr(C)
+pub struct BaGarmentMaterial {
+    pub kg_m2: f32
+    pub stretch: [f32; 2]
+    pub shear: f32
+    pub poisson: f32
+    pub max_stretch: [f32; 2]
+    pub bend: [f32; 3]
+    pub bend_hardening: f32
+    pub crease_angle: f32
+    pub crease_rate: f32
+    pub damping: [f32; 2]
+    pub thickness: f32
+    pub friction: [f32; 2]
+    pub body_friction: [f32; 2]
+    pub drag: f32
+    pub skin_drag: f32
+    pub lift: f32
+}
+
+/// Mirrors `BaGarmentConfig` in `baku.h` (48 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGarmentConfig {
+    pub struct_size: u32
+    pub fps: f32
+    pub gravity: [f32; 3]
+    pub air_density: f32
+    pub damping: f32
+    pub substeps: u32
+    pub self_collision: u32
+    pub settle_frames: u32
+    pub last_frame: u32
+    pub timeout_ms: u32
+}
+
+/// Mirrors `BaGarment` in `baku.h` (72 bytes, align 4).
+@repr(C)
+pub struct BaGarment {
+    pub struct_size: u32
+    pub id: u32
+    pub material: u32
+    pub r#layer: u32
+    pub rest: u32
+    pub folds: u32
+    pub warp: [f32; 3]
+    pub uv_scale: [f32; 2]
+    pub smooth: u32
+    pub first_face_material: u32
+    pub face_material_count: u32
+    pub first_face_layer: u32
+    pub face_layer_count: u32
+    pub first_face_part: u32
+    pub face_part_count: u32
+}
+
+/// Mirrors `BaGarmentAttachment` in `baku.h` (44 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGarmentAttachment {
+    pub struct_size: u32
+    pub garment: u32
+    pub vertex: u32
+    pub body: u32
+    pub triangle: u32
+    pub barycentric: [f32; 3]
+    pub offset: f32
+    pub normal_stiffness: f32
+    pub tangent_stiffness: f32
+}
+
+/// Mirrors `BaGarmentTie` in `baku.h` (36 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGarmentTie {
+    pub struct_size: u32
+    pub garment_a: u32
+    pub vertex_a: u32
+    pub garment_b: u32
+    pub vertex_b: [u32; 2]
+    pub t: f32
+    pub rest_length: f32
+    pub stiffness: f32
+}
+
+/// Mirrors `BaGarmentCollisionPair` in `baku.h` (12 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGarmentCollisionPair {
+    pub struct_size: u32
+    pub part_a: u32
+    pub part_b: u32
+}
+
+/// Mirrors `BaGarmentZone` in `baku.h` (28 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGarmentZone {
+    pub garment: u32
+    pub kind: u32
+    pub group: u32
+    pub first: u32
+    pub count: u32
+    pub value: [f32; 2]
+}
+
+/// Mirrors `BaGarmentSeam` in `baku.h` (20 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGarmentSeam {
+    pub garment: u32
+    pub first: u32
+    pub count: u32
+    pub start_frame: u32
+    pub frames: u32
+}
+
+/// Mirrors `BaGarmentCrease` in `baku.h` (28 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGarmentCrease {
+    pub garment: u32
+    pub first: u32
+    pub count: u32
+    pub keep_angle: u32
+    pub angle: f32
+    pub min_angle: f32
+    pub stiffness: f32
+}
+
+/// Mirrors `BaGarmentChamber` in `baku.h` (20 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGarmentChamber {
+    pub garment: u32
+    pub first: u32
+    pub count: u32
+    pub pressure: f32
+    pub r#sealed: u32
+}
+
+/// Mirrors `BaGarmentBody` in `baku.h` (12 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGarmentBody {
+    pub id: u32
+    pub friction: f32
+    pub gap: f32
+}
+
+/// Mirrors `BaGarmentWind` in `baku.h` (28 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGarmentWind {
+    pub velocity: [f32; 3]
+    pub gust: f32
+    pub turbulence: f32
+    pub eddy: f32
+    pub seed: u32
+}
+
+/// Mirrors `BaGarmentStats` in `baku.h` (52 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaGarmentStats {
+    pub frame: u32
+    pub vertices: u32
+    pub triangles: u32
+    pub solved: u32
+    pub loaded: u32
+    pub damaged: u32
+    pub crossings: u32
+    pub inside: u32
+    pub warp: [f32; 2]
+    pub weft: [f32; 2]
+    pub solve_ms: f32
+}
+
+/// Mirrors `BaHairGroom` in `baku.h` (176 bytes, align 4).
+@repr(C)
+pub struct BaHairGroom {
+    pub struct_size: u32
+    pub frames: u32
+    pub fps: f32
+    pub substeps: u32
+    pub iterations: u32
+    pub gravity: [f32; 3]
+    pub wind: [f32; 3]
+    pub wind_turbulence: f32
+    pub wind_frequency: f32
+    pub wind_speed: f32
+    pub bend_compliance: f32
+    pub twist_compliance: f32
+    pub root_stiffness: f32
+    pub stiffness_taper: f32
+    pub damping: f32
+    pub angular_damping: f32
+    pub air_density: f32
+    pub normal_drag: f32
+    pub tangent_drag: f32
+    pub density: f32
+    pub margin: f32
+    pub static_friction: f32
+    pub kinetic_friction: f32
+    pub cell_size: f32
+    pub repulsion: f32
+    pub target_density: f32
+    pub inter_friction: f32
+    pub clump: f32
+    pub cohesion: f32
+    pub settle_steps: u32
+    pub settle_tol: f32
+    pub double_sided: u32
+    pub young_modulus: f32
+    pub poisson: f32
+    pub gravity_compensation: u32
+    pub self_contact: u32
+    pub contact_radius: f32
+    pub styled_gravity: [f32; 3]
+}
+
+/// Mirrors `BaSoftRawInput` in `baku.h` (160 bytes, align 8).
+@repr(C)
+pub struct BaSoftRawInput {
+    pub struct_size: u32
+    pub force_cpu: u32
+    pub nodes: u64
+    pub tetrahedra: u64
+    pub frames: u64
+    pub collider_points: u64
+    pub collider_faces: u64
+    pub rest: u64
+    pub initial: u64
+    pub pins: u64
+    pub tets: u64
+    pub reinforcement: u64
+    pub goals: u64
+    pub collider: u64
+    pub triangles: u64
+    pub gravity: [f32; 3]
+    pub fps: f32
+    pub density: f32
+    pub young: f32
+    pub poisson: f32
+    pub damping: f32
+    pub friction: f32
+    pub thickness: f32
+    pub substeps: u32
+    pub iterations: u32
+}
+
+/// Mirrors `BaSoftLayer` in `baku.h` (64 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSoftLayer {
+    pub material: [f32; 4]
+    pub envelope: [f32; 4]
+    pub reference: [f32; 4]
+    pub support: [f32; 4]
+}
+
+/// Mirrors `BaSoftResponse` in `baku.h` (48 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSoftResponse {
+    pub motion: [f32; 4]
+    pub unload: [f32; 4]
+    pub velocity: [f32; 4]
+}
+
+/// Mirrors `BaSoftConstraint` in `baku.h` (36 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSoftConstraint {
+    pub delta: [f32; 4]
+    pub plane: [f32; 4]
+    pub r#region: u32
+}
+
+/// Mirrors `BaSoftCapsule` in `baku.h` (32 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaSoftCapsule {
+    pub a: [f32; 3]
+    pub radius: f32
+    pub b: [f32; 3]
+    pub r#region: u32
+}
+
+/// Mirrors `BaHairRawInput` in `baku.h` (256 bytes, align 8).
+@repr(C)
+pub struct BaHairRawInput {
+    pub struct_size: u32
+    pub flags: u32
+    pub offsets: u64
+    pub strand_count: u64
+    pub rest_positions: u64
+    pub initial_positions: u64
+    pub initial_velocities: u64
+    pub radii: u64
+    pub point_count: u64
+    pub clump_ids: u64
+    pub part_ids: u64
+    pub stiffness_scale: u64
+    pub prev_rigid: u64
+    pub curr_rigid: u64
+    pub skin_verts: u64
+    pub skin_prev_verts: u64
+    pub skin_vert_count: u64
+    pub skin_tris: u64
+    pub skin_tri_count: u64
+    pub spheres: u64
+    pub sphere_count: u64
+    pub capsules: u64
+    pub capsule_count: u64
+    pub collider_verts: u64
+    pub collider_prev_verts: u64
+    pub collider_vert_count: u64
+    pub collider_tris: u64
+    pub collider_tri_count: u64
+    pub collider_tri_flags: u64
+    pub rest_darboux: u64
+    pub initial_orientations: u64
+    pub out_orientations: u64
+    pub out_rest_darboux: u64
+}
+
+/// Mirrors `BaFurChildrenRaw` in `baku.h` (64 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaFurChildrenRaw {
+    pub offsets: u64
+    pub points: u64
+    pub radii: u64
+    pub surface_uv: u64
+    pub layer_ids: u64
+    pub random: u64
+    pub strand_count: u64
+    pub point_count: u64
+}
+
+/// Mirrors `BaHairSettleStats` in `baku.h` (24 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaHairSettleStats {
+    pub steps: u32
+    pub converged: u32
+    pub max_disp: f32
+    pub peak_strain: f32
+    pub max_penetration: f32
+    pub elapsed_ms: f32
+}
+
+/// Mirrors `BaFurLayer` in `baku.h` (72 bytes, align 8).
+@repr(C)
+pub struct BaFurLayer {
+    pub kind: u32
+    pub count: u32
+    pub segments: u32
+    pub max_guides: u32
+    pub length_scale: f32
+    pub length_jitter: f32
+    pub root_radius: f32
+    pub tip_radius: f32
+    pub taper_power: f32
+    pub clump: f32
+    pub clump_power: f32
+    pub curl_amplitude: f32
+    pub curl_frequency: f32
+    pub kink_amplitude: f32
+    pub kink_frequency: f32
+    pub frizz: f32
+    pub seed: u64
+}
+
+/// Mirrors `BaClothRawInput` in `baku.h` (168 bytes, align 8).
+@repr(C)
+pub struct BaClothRawInput {
+    pub struct_size: u32
+    pub flags: u32
+    pub rest_positions: u64
+    pub initial_positions: u64
+    pub vert_count: u64
+    pub tris: u64
+    pub tri_count: u64
+    pub pins: u64
+    pub target_positions: u64
+    pub collider_verts: u64
+    pub collider_vert_count: u64
+    pub collider_tris: u64
+    pub collider_tri_count: u64
+    pub layer_ids: u64
+    pub stiffness: f32
+    pub bend_stiffness: f32
+    pub damping: f32
+    pub gravity: [f32; 3]
+    pub thickness: f32
+    pub friction: f32
+    pub mass: f32
+    pub substeps: u32
+    pub settle_steps: u32
+    pub settle_tol: f32
+    pub dt: f32
+    pub material_name: u64
+}
+
+/// Mirrors `BaClothBendHinge` in `baku.h` (60 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaClothBendHinge {
+    pub origin: [f32; 3]
+    pub axis: [f32; 3]
+    pub limb_dir: [f32; 3]
+    pub bend_rad: f32
+    pub radius: f32
+    pub span: f32
+    pub amplitude: f32
+    pub frequency: f32
+    pub sharpness: f32
+}
+
+/// Mirrors `BaChannelValue` in `baku.h` (40 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaChannelValue {
+    pub name_hash: u64
+    pub kind: u32
+    pub reserved: u32
+    pub v: [f32; 4]
+    pub id: u32
+    pub previous_id: u32
+}
+
+/// Mirrors `BaActorBake` in `baku.h` (32 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaActorBake {
+    pub struct_size: u32
+    pub first: i32
+    pub last: i32
+    pub settle: u32
+    pub guides: u32
+    pub wind: [f32; 3]
+}
+
+/// Mirrors `BaActorBakeInfo` in `baku.h` (32 bytes, align 8).
+@repr(C) @derive(Copy)
+pub struct BaActorBakeInfo {
+    pub baked: u32
+    pub current: u32
+    pub first: i32
+    pub last: i32
+    pub parts: u32
+    pub reserved: u32
+    pub bytes: u64
+}
+
+/// Mirrors `BaLinksRod` in `baku.h` (64 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaLinksRod {
+    pub first: u32
+    pub count: u32
+    pub closed: u32
+    pub collide: u32
+    pub radius: f32
+    pub half_width: f32
+    pub bridge: f32
+    pub kg_m: f32
+    pub stretch_n: f32
+    pub bend: f32
+    pub bend_flat: f32
+    pub twist: f32
+    pub friction: [f32; 2]
+    pub damping: f32
+    pub r#layer: i32
+}
+
+/// Mirrors `BaLinksBody` in `baku.h` (80 bytes, align 4).
+@repr(C)
+pub struct BaLinksBody {
+    pub mass: f32
+    pub com: [f32; 3]
+    pub inertia: [f32; 6]
+    pub first_point: u32
+    pub point_count: u32
+    pub collide: u32
+    pub r#layer: i32
+    pub friction: [f32; 2]
+    pub damping: [f32; 2]
+    pub radius: f32
+    pub kinematic: u32
+}
+
+/// Mirrors `BaLinksJoint` in `baku.h` (84 bytes, align 4).
+@repr(C)
+pub struct BaLinksJoint {
+    pub kind: u32
+    pub a_kind: u32
+    pub a: u32
+    pub b_kind: u32
+    pub b: u32
+    pub a_at: [f32; 3]
+    pub b_at: [f32; 3]
+    pub a_axis: [f32; 3]
+    pub b_axis: [f32; 3]
+    pub limit: [f32; 2]
+    pub compliance: f32
+    pub damping: f32
+}
+
+/// Mirrors `BaLinksPair` in `baku.h` (16 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaLinksPair {
+    pub a: u32
+    pub b: u32
+    pub friction: [f32; 2]
+}
+
+/// Mirrors `BaLinksCollider` in `baku.h` (40 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaLinksCollider {
+    pub first_vertex: u32
+    pub vertex_count: u32
+    pub first_triangle: u32
+    pub triangle_count: u32
+    pub group: u32
+    pub r#layer: i32
+    pub thickness: f32
+    pub friction: f32
+    pub depth: f32
+    pub face_groups: u32
+}
+
+/// Mirrors `BaLinksStep` in `baku.h` (40 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaLinksStep {
+    pub struct_size: u32
+    pub substeps: u32
+    pub settle: u32
+    pub dt: f32
+    pub gravity: [f32; 3]
+    pub wind: [f32; 3]
+}
+
+/// Mirrors `BaLinksStats` in `baku.h` (32 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaLinksStats {
+    pub struct_size: u32
+    pub substeps: u32
+    pub solves: u32
+    pub contacts: u32
+    pub stretch: f32
+    pub penetration: f32
+    pub speed: f32
+    pub ms: f32
+}
+
+/// Mirrors `BaBoneDef` in `baku.h` (40 bytes, align 4).
+@repr(C) @derive(Copy)
+pub struct BaBoneDef {
+    pub name_off: u32
+    pub name_len: u32
+    pub parent: i32
+    pub head: [f32; 3]
+    pub tail: [f32; 3]
+    pub roll: f32
+}
+
+/// Exact `BaHostApi` v3 layout: 8-byte header + 346 function-pointer slots (2776 bytes, align 8).
+@repr(C)
+pub struct BaHostApi {
+    pub abi_version: u32
+    pub struct_size: u32
+    pub last_error: u64
+    pub scene_new: u64
+    pub scene_open_blend: u64
+    pub scene_save_blend: u64
+    pub scene_free: u64
+    pub scene_add_mesh: u64
+    pub scene_set_transform: u64
+    pub scene_export_bsg1: u64
+    pub geonodes_eval: u64
+    pub anim_eval_frame: u64
+    pub scene_primitive: u64
+    pub scene_rounded_box: u64
+    pub scene_shading: u64
+    pub scene_profile: u64
+    pub scene_modify: u64
+    pub scene_boolean: u64
+    pub scene_clearance: u64
+    pub scene_lint: u64
+    pub scene_blank: u64
+    pub scene_import: u64
+    pub scene_part: u64
+    pub scene_asset_pose: u64
+    pub scene_motion: u64
+    pub scene_uv: u64
+    pub scene_pose: u64
+    pub scene_parent: u64
+    pub scene_material: u64
+    pub scene_assign: u64
+    pub scene_texture: u64
+    pub scene_pbr: u64
+    pub scene_map: u64
+    pub scene_uv_scale: u64
+    pub shader_node_add: u64
+    pub shader_set_float: u64
+    pub shader_set_int: u64
+    pub shader_set_vec: u64
+    pub shader_set_str: u64
+    pub shader_set_bool: u64
+    pub shader_set_image: u64
+    pub shader_set_ramp: u64
+    pub shader_link: u64
+    pub shader_output: u64
+    pub scene_decal: u64
+    pub mesh_set_attribute: u64
+    pub mesh_add_shape_key: u64
+    pub mesh_set_shape_key: u64
+    pub mesh_key_shape_key: u64
+    pub object_set_visibility: u64
+    pub scene_curves: u64
+    pub scene_cloth: u64
+    pub scene_soft_body: u64
+    pub scene_hair: u64
+    pub scene_rigid: u64
+    pub scene_hdri: u64
+    pub scene_sky: u64
+    pub scene_atmosphere: u64
+    pub scene_shot: u64
+    pub scene_beat: u64
+    pub scene_light: u64
+    pub scene_jet: u64
+    pub scene_rain: u64
+    pub scene_fluid: u64
+    pub scene_weather: u64
+    pub scene_smoke: u64
+    pub scene_vdb: u64
+    pub scene_sequence: u64
+    pub scene_frame: u64
+    pub scene_render: u64
+    pub scene_bake: u64
+    pub scene_render_aovs: u64
+    pub fluid_create: u64
+    pub fluid_step_ns: u64
+    pub fluid_read_mask: u64
+    pub fluid_free: u64
+    pub render_bsg1: u64
+    pub render_bsg1_with_options: u64
+    pub image_from_rgba8: u64
+    pub image_from_rgba32f: u64
+    pub image_load: u64
+    pub image_save_png: u64
+    pub image_udim: u64
+    pub shader_set_image_id: u64
+    pub scene_map_image: u64
+    pub mesh_set_uv_named: u64
+    pub mesh_uv_unwrap: u64
+    pub texture_extract: u64
+    pub texture_delight: u64
+    pub texture_project: u64
+    pub scene_find_mesh: u64
+    pub scene_views: u64
+    pub camera_fit: u64
+    pub camera_project: u64
+    pub spatial_clearance_exact: u64
+    pub spatial_overlaps: u64
+    pub spatial_section: u64
+    pub image_stats: u64
+    pub image_diff: u64
+    pub visual_diff: u64
+    pub visual_diff_scenes: u64
+    pub scene_find_material: u64
+    pub scene_set_pbr: u64
+    pub scene_clear_lights: u64
+    pub scene_set_light: u64
+    pub scene_light_count: u64
+    pub scene_remove_mesh: u64
+    pub ext_discover: u64
+    pub ext_load: u64
+    pub ext_call: u64
+    pub ext_state_get: u64
+    pub ext_state_set: u64
+    pub ext_eval: u64
+    pub ext_panel: u64
+    pub ext_overlay: u64
+    pub armature_set_bone_pose: u64
+    pub anim_solve_fullbody_ik: u64
+    pub scene_render_sequence: u64
+    pub edit_encode_video: u64
+    pub edit_encode_sequence: u64
+    pub scene_render_video: u64
+    pub scene_render_beats: u64
+    pub scene_liquid: u64
+    pub scene_update_mesh: u64
+    pub mesh_bevel: u64
+    pub mesh_subdivide: u64
+    pub mesh_extrude: u64
+    pub mesh_solidify: u64
+    pub mesh_smooth_verts: u64
+    pub mesh_recalc_normals: u64
+    pub mesh_merge_by_distance: u64
+    pub mesh_remesh: u64
+    pub mesh_decimate: u64
+    pub mesh_shrinkwrap: u64
+    pub mesh_array: u64
+    pub mesh_mirror_axes: u64
+    pub mesh_add_modifier: u64
+    pub mesh_clear_modifiers: u64
+    pub mesh_set_vertex_group: u64
+    pub mesh_set_creases: u64
+    pub mesh_set_sharp_edges: u64
+    pub scene_add_light: u64
+    pub light_key_energy: u64
+    pub light_key_color: u64
+    pub light_key_temperature: u64
+    pub light_set_spread: u64
+    pub light_set_visibility: u64
+    pub scene_world_fog: u64
+    pub scene_world_sky: u64
+    pub scene_world_hdri_ex: u64
+    pub scene_camera_set_ex: u64
+    pub camera_key_loc: u64
+    pub camera_key_target: u64
+    pub camera_key_lens: u64
+    pub camera_key_dof: u64
+    pub camera_set_shutter: u64
+    pub anim_set_interpolation: u64
+    pub object_add_constraint: u64
+    pub object_clear_constraints: u64
+    pub scene_add_force_field: u64
+    pub scene_clear_force_fields: u64
+    pub scene_cloth_vgroup: u64
+    pub scene_cloth_ex: u64
+    pub scene_soft_body_vgroup: u64
+    pub scene_hair_ex: u64
+    pub scene_smoke_ex: u64
+    pub scene_set_color_config: u64
+    pub scene_set_glare: u64
+    pub image_apply_glare: u64
+    pub scene_render_exr: u64
+    pub scene_bake_selected: u64
+    pub scene_import_asset: u64
+    pub scene_export_asset: u64
+    pub scene_open_native: u64
+    pub scene_info: u64
+    pub scene_get_frame: u64
+    pub scene_set_frame_range: u64
+    pub scene_set_fps: u64
+    pub scene_find_object: u64
+    pub scene_objects: u64
+    pub scene_selected: u64
+    pub scene_set_selected: u64
+    pub scene_find_collection: u64
+    pub scene_collections: u64
+    pub collection_name: u64
+    pub collection_objects: u64
+    pub scene_materials: u64
+    pub scene_lights: u64
+    pub scene_cameras: u64
+    pub scene_link_asset: u64
+    pub object_name: u64
+    pub object_kind: u64
+    pub object_bounds: u64
+    pub object_get_pos: u64
+    pub object_get_rot: u64
+    pub object_get_scale: u64
+    pub object_move_by: u64
+    pub object_rotate_by: u64
+    pub object_get_parent: u64
+    pub object_unparent: u64
+    pub object_children: u64
+    pub object_duplicate: u64
+    pub object_delete: u64
+    pub object_set_hidden: u64
+    pub object_is_hidden: u64
+    pub object_place_on: u64
+    pub object_align_to: u64
+    pub object_material_slots: u64
+    pub object_modifiers: u64
+    pub object_shape_keys: u64
+    pub object_attributes: u64
+    pub mesh_join: u64
+    pub mesh_set_modifier_param: u64
+    pub mesh_remove_modifier: u64
+    pub mesh_apply_modifiers: u64
+    pub mesh_set_shape_key_name: u64
+    pub mesh_key_shape_key_name: u64
+    pub material_name: u64
+    pub material_set_float: u64
+    pub material_get_float: u64
+    pub material_set_color: u64
+    pub material_get_color: u64
+    pub light_find: u64
+    pub light_name: u64
+    pub light_as_object: u64
+    pub light_get_pos: u64
+    pub light_set_pos: u64
+    pub light_look_at: u64
+    pub light_set_energy: u64
+    pub light_get_energy: u64
+    pub light_set_color: u64
+    pub light_get_color: u64
+    pub light_set_temperature: u64
+    pub light_set_shadow: u64
+    pub camera_find: u64
+    pub camera_active: u64
+    pub camera_set_active: u64
+    pub camera_add: u64
+    pub camera_name: u64
+    pub camera_as_object: u64
+    pub camera_get_pos: u64
+    pub camera_set_pos: u64
+    pub camera_look_at: u64
+    pub camera_set_lens: u64
+    pub camera_get_lens: u64
+    pub camera_set_dof: u64
+    pub camera_set_shift: u64
+    pub camera_frame_object: u64
+    pub scene_snow: u64
+    pub scene_snow_stats: u64
+    pub scene_snow_contact: u64
+    pub snow_material: u64
+    pub scene_curves_uv: u64
+    pub curves_update: u64
+    pub curves_set_attribute: u64
+    pub scene_curves_shape: u64
+    pub ext_root: u64
+    pub ext_library: u64
+    pub actor_bind: u64
+    pub actor_unbind: u64
+    pub actor_update: u64
+    pub actor_parts: u64
+    pub actor_part: u64
+    pub actor_eval: u64
+    pub actor_channel_set: u64
+    pub actor_channel_keys: u64
+    pub actor_channel_get: u64
+    pub actor_channel_clear: u64
+    pub actor_apply: u64
+    pub actor_bake: u64
+    pub actor_bake_clear: u64
+    pub actor_bake_info: u64
+    pub scene_render_ex: u64
+    pub scene_couple_snow_liquid: u64
+    pub scene_bake_ex: u64
+    pub mesh_uv_layers: u64
+    pub mesh_uv_add: u64
+    pub mesh_uv_remove: u64
+    pub mesh_uv_set_active: u64
+    pub mesh_uv_smart_project: u64
+    pub mesh_uv_lightmap_pack: u64
+    pub mesh_attr_names: u64
+    pub mesh_attr_add: u64
+    pub mesh_attr_remove: u64
+    pub mesh_attr_set_colors: u64
+    pub mesh_attr_read_colors: u64
+    pub object_set_material_slot: u64
+    pub object_clear_materials: u64
+    pub image_save_ex: u64
+    pub image_pack: u64
+    pub scene_save_blend_ex: u64
+    pub scene_export_asset_ex: u64
+    pub scene_purge_orphans: u64
+    pub object_poly_count: u64
+    pub scene_snow_materialize: u64
+    pub scene_snow_bake_maps: u64
+    pub scene_find_image: u64
+    pub host_arg_count: u64
+    pub host_arg_get: u64
+    pub host_arg_at: u64
+    pub scene_set_render_engine: u64
+    pub scene_garments: u64
+    pub scene_garment_stats: u64
+    pub garment_material: u64
+    pub scene_get_render_settings: u64
+    pub scene_set_render_settings: u64
+    pub light_link: u64
+    pub mesh_read: u64
+    pub scene_set_view_curves: u64
+    pub links_new: u64
+    pub links_pose: u64
+    pub links_step: u64
+    pub links_read: u64
+    pub links_free: u64
+    pub scene_set_film_engine: u64
+    pub scene_garments_ex: u64
+    pub scene_hair_groom: u64
+    pub scene_hair_settle: u64
+    pub scene_fur_children: u64
+    pub scene_hair_groom_ex: u64
+    pub scene_hair_settle_ex: u64
+    pub hair_settle_raw: u64
+    pub hair_step_raw: u64
+    pub fur_children_raw: u64
+    pub fur_children_raw_free: u64
+    pub soft_step_raw: u64
+    pub soft_layer_raw: u64
+    pub soft_skin_raw: u64
+    pub scene_snow_look: u64
+    pub set_last_error: u64
+    pub scene_snow_vertex_contact: u64
+    pub scene_snow_apply_contact: u64
+    pub cloth_settle_raw: u64
+    pub cloth_folds_raw: u64
+    pub hair_clamp_raw: u64
+    pub links_speed: u64
+    pub links_pairs: u64
+    pub armature_bones: u64
+    pub armature_bone_matrix: u64
+    pub object_parent_bone: u64
+    pub armature_put: u64
+    pub armature_key_bones: u64
+    pub armature_add_ik: u64
+    pub scene_instances: u64
+    pub scene_instances_trs: u64
+    pub scene_point_cloud: u64
+    pub object_set_instance_ids: u64
+    pub scene_liquid_ex: u64
+}
+
+pub fn BaBytes.empty() -> BaBytes {
+    BaBytes { data: 0u64, len: 0u64, capacity: 0u64 }
+}
+
+pub fn BaProp.zero() -> BaProp {
+    BaProp { x_offset_m: 0.0f32, aft_m: 0.0f32, radius_m: 0.0f32, immersion: 0.0f32 }
+}
+
+pub fn BaLiquidOptions.standard() -> BaLiquidOptions {
+    BaLiquidOptions {
+        abi_size: 92u32,
+        version: 1u32,
+        flags: 0u32,
+        boundary_closed_mask: 0u32,
+        origin: [0.0f32, 0.0f32, 0.0f32],
+        rotation_xyzw: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        sparse_ghost_bricks: 1u32,
+        sparse_sleep_frames: 0u32,
+        sparse_sleep_speed: 0.02f32,
+        window_anchor_offset: [0.0f32, 0.0f32, 0.0f32],
+        window_sponge_cells: 4u32,
+        window_sponge_strength: 0.35f32,
+        nested_band_cells: 4u32,
+        nested_relax_rate: 0.65f32,
+        nested_ppc: 8u32,
+        reserved: 0u32,
+    }
+}
+
+pub fn BaBounds.zero() -> BaBounds {
+    BaBounds { min: [0.0f32, 0.0f32, 0.0f32], max: [0.0f32, 0.0f32, 0.0f32] }
+}
+

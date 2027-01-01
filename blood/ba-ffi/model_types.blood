@@ -1,0 +1,1549 @@
+// SPDX-License-Identifier: MIT
+// Shared in-memory scene, document, engine-overlay, simulation, shader-graph,
+// armature, actor, and image data model for pure-Blood ba_ffi.
+//
+// Zero JSON: all internal state, IDProperties, caches, and extension slots use
+// typed Blood structs and packed little-endian binary payloads.
+namespace ba_ffi
+
+/// Scene handle directory tag distinguishing Document scenes vs Engine scenes.
+pub const SCENE_TAG_DOCUMENT: u32 = 0u32
+pub const SCENE_TAG_ENGINE_OWNED: u32 = 1u32
+pub const SCENE_TAG_ENGINE_BORROWED: u32 = 2u32
+
+/// Shared ballistic-sphere prototype constants (#764, matches `ba-fluid-gpu` & `ba-core`).
+pub const BALLISTIC_SPHERE_PROTO_MESH: str = ".baku_fluid_drop_sphere"
+pub const BALLISTIC_SPHERE_PROTO_PROP: str = "baku_fluid_drop_proto"
+pub const SMOOTH_BALLISTIC_SPHERE_VERTICES: u64 = 642u64
+pub const SMOOTH_BALLISTIC_SPHERE_EDGES: u64 = 1920u64
+pub const SMOOTH_BALLISTIC_SPHERE_TRIANGLES: u64 = 1280u64
+pub const OVERLAY_DROPS_OWNER_PROP: str = "baku_fluid_ballistic_owner"
+pub const OVERLAY_DROPS_OWNER_TAG: str = "baku_overlay"
+pub const INSTANCE_PROTO_PROP: str = "baku_instance_proto"
+pub const INSTANCE_MESH_PROP: str = "baku_instance_mesh"
+
+// ---- Typed IDProperty values (zero JSON) ----
+
+@derive(Eq, Show)
+pub enum IdProp {
+    Bool { value: bool },
+    Int { value: i64 },
+    Float { value: f64 },
+    Text { value: str },
+    Bytes { value: Vec<u8> },
+    Vec3 { value: [f32; 3] },
+    Vec4 { value: [f32; 4] },
+}
+
+pub fn IdProp.as_i64(p: IdProp) -> Option<i64> {
+    match p {
+        .Int { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn IdProp.as_str(p: IdProp) -> Option<str> {
+    match p {
+        .Text { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn IdProp.as_bytes(p: IdProp) -> Option<Vec<u8>> {
+    match p {
+        .Bytes { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+// ---- Mesh & Geometry ----
+
+pub struct UvLayer {
+    pub name: str
+    /// Flat `[u, v, ...]` per corner (`2 * corner_count`).
+    pub uvs: Vec<[f32; 2]>
+}
+
+pub struct MeshAttr {
+    pub name: str
+    /// `BA_POINT_DOMAIN` (0), `BA_CORNER_DOMAIN` (1), `BA_FACE_DOMAIN` (2).
+    pub domain: u32
+    /// Number of float components per element (1, 2, 3, or 4), or 0 for int/bool.
+    pub width: u32
+    /// 0 = float, 1 = int32, 2 = bool/byte, 3 = color (rgba f32), 4 = byte_color.
+    pub data_type: u32
+    pub floats: Vec<f32>
+    pub ints: Vec<i32>
+}
+
+pub struct ShapeKey {
+    pub name: str
+    pub positions: Vec<[f32; 3]>
+    pub weight: f32
+    pub keys: Vec<(u32, f32)>
+}
+
+pub struct VertexGroup {
+    pub name: str
+    pub weights: Vec<(u32, f32)>
+}
+
+pub struct ModifierEntry {
+    pub name: str
+    pub kind: u32
+    pub spec: BaModifierSpec
+    pub target_name: str
+    pub params: Vec<f32>
+    pub enabled: bool
+}
+
+pub struct MeshData {
+    pub id: u32
+    pub name: str
+    pub positions: Vec<[f32; 3]>
+    pub indices: Vec<u32>
+    pub edges: Vec<[i32; 2]>
+    pub normals: Vec<[f32; 3]>
+    pub velocities: Vec<[f32; 3]>
+    pub uv_layers: Vec<UvLayer>
+    pub active_uv: u32
+    pub render_uv: u32
+    pub material_indices: Vec<u32>
+    pub sharp_faces: Vec<bool>
+    pub sharp_edges: Vec<bool>
+    pub edge_creases: Vec<f32>
+    pub smooth_angle_deg: f32
+    pub attrs: Vec<MeshAttr>
+    pub shape_keys: Vec<ShapeKey>
+    pub vertex_groups: Vec<VertexGroup>
+    pub use_fake_user: bool
+    pub is_linked: bool
+    pub idprops: Map<str, IdProp>
+    pub users: u32
+    /// Optional pre-triangulation polygon face offsets (len = face_count + 1; empty = triangle-only).
+    pub face_offsets: Vec<u32> = Vec.new<u32>()
+    /// Optional pre-triangulation polygon corner vertex indices (empty = triangle-only).
+    pub corner_verts: Vec<u32> = Vec.new<u32>()
+}
+
+pub fn MeshData.new(id: u32, name: str) -> MeshData {
+    MeshData {
+        id: id,
+        name: name.clone(),
+        positions: Vec.new<[f32; 3]>(),
+        indices: Vec.new<u32>(),
+        edges: Vec.new<[i32; 2]>(),
+        normals: Vec.new<[f32; 3]>(),
+        velocities: Vec.new<[f32; 3]>(),
+        uv_layers: Vec.new<UvLayer>(),
+        active_uv: 0u32,
+        render_uv: 0u32,
+        material_indices: Vec.new<u32>(),
+        sharp_faces: Vec.new<bool>(),
+        sharp_edges: Vec.new<bool>(),
+        edge_creases: Vec.new<f32>(),
+        smooth_angle_deg: 60.0f32,
+        attrs: Vec.new<MeshAttr>(),
+        shape_keys: Vec.new<ShapeKey>(),
+        vertex_groups: Vec.new<VertexGroup>(),
+        use_fake_user: false,
+        is_linked: false,
+        idprops: Map.new<str, IdProp>(),
+        users: 0u32,
+    }
+}
+
+pub fn MeshData.tri_count(m: MeshData) -> u64 {
+    m.indices.len() / 3u64
+}
+
+pub fn MeshData.face_count(m: MeshData) -> u64 {
+    if m.face_offsets.len() >= 2u64 { m.face_offsets.len() - 1u64 } else { m.indices.len() / 3u64 }
+}
+
+pub fn MeshData.corner_count(m: MeshData) -> u64 {
+    if m.face_offsets.len() >= 2u64 { m.corner_verts.len() } else { m.indices.len() }
+}
+
+pub fn MeshData.local_aabb(m: MeshData) -> Aabb {
+    let b = Aabb.empty()
+    for p in m.positions {
+        b.include(Vec3.from_arr(p))
+    }
+    b
+}
+
+pub fn MeshData.set_attr_floats(mut m: MeshData, name: str, domain: u32, width: u32, data_type: u32, move vals: Vec<f32>) {
+    for i in 0u64..m.attrs.len() {
+        if m.attrs[i].name == name {
+            m.attrs[i] = MeshAttr {
+                name: name.clone(),
+                domain: domain,
+                width: width,
+                data_type: data_type,
+                floats: move vals,
+                ints: Vec.new<i32>(),
+            }
+            return
+        }
+    }
+    m.attrs.push(MeshAttr {
+        name: name.clone(),
+        domain: domain,
+        width: width,
+        data_type: data_type,
+        floats: move vals,
+        ints: Vec.new<i32>(),
+    })
+}
+
+pub fn MeshData.remove_attr(mut m: MeshData, name: str) -> bool {
+    for i in 0u64..m.attrs.len() {
+        if m.attrs[i].name == name {
+            let next = Vec.with_capacity<MeshAttr>(m.attrs.len() - 1u64)
+            for j in 0u64..m.attrs.len() {
+                if j != i { next.push(m.attrs[j].clone()) }
+            }
+            m.attrs = next
+            return true
+        }
+    }
+    false
+}
+
+pub fn MeshData.find_attr(m: MeshData, name: str) -> Option<u64> {
+    for i in 0u64..m.attrs.len() {
+        if m.attrs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+// ---- Curves & PointCloud / BAINST01 ----
+
+pub struct CurveData {
+    pub id: u32
+    pub name: str
+    pub points: Vec<[f32; 3]>
+    pub radii: Vec<f32>
+    pub offsets: Vec<u32>
+    pub material: u32
+    pub kind: u32
+    pub cyclic: bool
+    pub bevel_depth: f32
+    pub bevel_resolution: u32
+    pub attrs: Vec<MeshAttr>
+    pub frames: Map<u32, Vec<[f32; 3]>>
+    pub idprops: Map<str, IdProp>
+}
+
+pub struct PointCloudData {
+    pub id: u32
+    pub name: str
+    pub positions: Vec<[f32; 3]>
+    pub radii: Vec<f32>
+    /// Row-major 3x4 affine transforms for `BAINST01` instance clouds.
+    pub instance_transforms: Vec<[f32; 12]>
+    pub instance_ids: Vec<u32>
+    pub instance_proto: Option<str>
+    pub instance_mesh: Option<str>
+    pub materials: Vec<u32>
+    pub attrs: Vec<MeshAttr>
+    pub idprops: Map<str, IdProp>
+    pub users: u32
+}
+
+pub fn PointCloudData.new(id: u32, name: str) -> PointCloudData {
+    PointCloudData {
+        id: id,
+        name: name.clone(),
+        positions: Vec.new<[f32; 3]>(),
+        radii: Vec.new<f32>(),
+        instance_transforms: Vec.new<[f32; 12]>(),
+        instance_ids: Vec.new<u32>(),
+        instance_proto: .None,
+        instance_mesh: .None,
+        materials: Vec.new<u32>(),
+        attrs: Vec.new<MeshAttr>(),
+        idprops: Map.new<str, IdProp>(),
+        users: 0u32,
+    }
+}
+
+pub fn PointCloudData.set_attr_floats(mut pc: PointCloudData, name: str, width: u32, data_type: u32, move vals: Vec<f32>) {
+    for i in 0u64..pc.attrs.len() {
+        if pc.attrs[i].name == name {
+            pc.attrs[i] = MeshAttr {
+                name: name.clone(),
+                domain: 0u32,
+                width: width,
+                data_type: data_type,
+                floats: move vals,
+                ints: Vec.new<i32>(),
+            }
+            return
+        }
+    }
+    pc.attrs.push(MeshAttr {
+        name: name.clone(),
+        domain: 0u32,
+        width: width,
+        data_type: data_type,
+        floats: move vals,
+        ints: Vec.new<i32>(),
+    })
+}
+
+// ---- Shader Graph & Materials ----
+
+@derive(Eq)
+pub enum ShaderVal {
+    F32 { v: f32 },
+    I32 { v: i32 },
+    Bool { v: bool },
+    Vec3 { v: [f32; 3] },
+    Vec4 { v: [f32; 4] },
+    Str { v: str },
+    ImagePath { path: str },
+    ImageId { id: u32 },
+    Ramp { stops: Vec<(f32, [f32; 4])> },
+}
+
+pub struct ShaderNode {
+    pub id: u32
+    pub node_type: str
+    pub label: str
+    pub params: Map<str, ShaderVal>
+}
+
+@derive(Eq, Show)
+pub struct ShaderLink {
+    pub src_node: u32
+    pub src_output: str
+    pub dst_node: u32
+    pub dst_input: str
+}
+
+pub struct MaterialGraph {
+    pub next_node_id: u32
+    pub nodes: Vec<ShaderNode>
+    pub links: Vec<ShaderLink>
+    pub surface_out: Option<(u32, str)>
+    pub volume_out: Option<(u32, str)>
+    pub displacement_out: Option<(u32, str)>
+}
+
+pub fn MaterialGraph.new() -> MaterialGraph {
+    MaterialGraph {
+        next_node_id: 1u32,
+        nodes: Vec.new<ShaderNode>(),
+        links: Vec.new<ShaderLink>(),
+        surface_out: .None,
+        volume_out: .None,
+        displacement_out: .None,
+    }
+}
+
+pub struct OpticsMatMeta {
+    pub absorption: [f32; 3]
+    pub scatter: [f32; 3]
+    pub anisotropy: f32
+    pub ramp_stops: Vec<(f32, [f32; 4])>
+}
+
+pub struct MaterialMapSlot {
+    pub channel: u32
+    pub path: Option<str>
+    pub image_id: Option<u32>
+    pub strength: f32
+}
+
+pub struct MaterialData {
+    pub id: u32
+    pub name: str
+    pub base_color: [f32; 4]
+    pub metallic: f32
+    pub roughness: f32
+    pub ior: f32
+    pub specular: f32
+    pub coat: f32
+    pub coat_roughness: f32
+    pub transmission: f32
+    pub sss: f32
+    pub sss_scale: f32
+    pub sss_radius: [f32; 3]
+    pub aniso: f32
+    pub alpha: f32
+    pub sheen: f32
+    pub sheen_roughness: f32
+    pub emission: [f32; 3]
+    pub emission_strength: f32
+    pub volume_absorption_color: [f32; 3]
+    pub volume_absorption_density: f32
+    pub volume_scatter_color: [f32; 3]
+    pub volume_scatter_density: f32
+    pub volume_anisotropy: f32
+    pub thin_wall: u32
+    pub bump: f32
+    pub noise_scale: f32
+    pub uv_scale: [f32; 2]
+    pub maps: Vec<MaterialMapSlot>
+    pub extra_floats: Map<u32, f32>
+    pub extra_colors: Map<u32, [f32; 4]>
+    pub graph: MaterialGraph
+    pub optics_meta: Option<OpticsMatMeta>
+    pub idprops: Map<str, IdProp>
+    pub users: u32
+}
+
+pub fn MaterialData.new(id: u32, name: str) -> MaterialData {
+    MaterialData {
+        id: id,
+        name: name.clone(),
+        base_color: [0.8f32, 0.8f32, 0.8f32, 1.0f32],
+        metallic: 0.0f32,
+        roughness: 0.5f32,
+        ior: 1.5f32,
+        specular: 0.5f32,
+        coat: 0.0f32,
+        coat_roughness: 0.03f32,
+        transmission: 0.0f32,
+        sss: 0.0f32,
+        sss_scale: 0.05f32,
+        sss_radius: [1.0f32, 0.2f32, 0.1f32],
+        aniso: 0.0f32,
+        alpha: 1.0f32,
+        sheen: 0.0f32,
+        sheen_roughness: 0.5f32,
+        emission: [0.0f32, 0.0f32, 0.0f32],
+        emission_strength: 0.0f32,
+        volume_absorption_color: [1.0f32, 1.0f32, 1.0f32],
+        volume_absorption_density: 0.0f32,
+        volume_scatter_color: [1.0f32, 1.0f32, 1.0f32],
+        volume_scatter_density: 0.0f32,
+        volume_anisotropy: 0.0f32,
+        thin_wall: 0u32,
+        bump: 0.0f32,
+        noise_scale: 1.0f32,
+        uv_scale: [1.0f32, 1.0f32],
+        maps: Vec.new<MaterialMapSlot>(),
+        extra_floats: Map.new<u32, f32>(),
+        extra_colors: Map.new<u32, [f32; 4]>(),
+        graph: MaterialGraph.new(),
+        optics_meta: .None,
+        idprops: Map.new<str, IdProp>(),
+        users: 0u32,
+    }
+}
+
+// ---- Images ----
+
+pub enum ImagePixels {
+    Rgba8 { data: Vec<u8> },
+    Rgba32f { data: Vec<f32> },
+    Udim { tiles: Vec<(u32, u32)> },
+    External,
+}
+
+pub struct ImageData {
+    pub id: u32
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub color_space: str
+    pub alpha_mode: str
+    pub source_path: Option<str>
+    pub packed: bool
+    pub pixels: ImagePixels
+}
+
+// ---- Lights, Cameras, Armatures, Objects, Collections ----
+
+pub struct LightData {
+    pub id: u32
+    pub name: str
+    pub kind: u32
+    pub position: [f32; 3]
+    pub target: [f32; 3]
+    pub rotation: [f32; 3]
+    pub color: [f32; 3]
+    pub energy: f32
+    pub size: f32
+    pub size_y: f32
+    pub spot_size: f32
+    pub spot_blend: f32
+    pub spread: f32
+    pub angle: f32
+    pub shape: u32
+    pub shadow: bool
+    pub ray_visibility: u32
+    pub ies_path: Option<str>
+    pub ies_strength: f32
+    pub temperature: Option<f32>
+    pub links: Vec<(u32, u32)>
+    pub keys_loc: Vec<(u32, [f32; 3])>
+    pub keys_target: Vec<(u32, [f32; 3])>
+    pub keys_energy: Vec<(u32, f32)>
+    pub keys_color: Vec<(u32, [f32; 3])>
+}
+
+pub struct CameraData {
+    pub id: u32
+    pub name: str
+    pub cam: BaCamera
+    pub ex: Option<BaCameraEx>
+    pub clip_start: f32
+    pub clip_end: f32
+    pub sensor_width: f32
+    pub shift_x: f32
+    pub shift_y: f32
+    pub ortho: bool
+    pub ortho_scale: f32
+    pub dof_enabled: bool
+    pub dof_distance: f32
+    pub dof_fstop: f32
+    pub dof_blades: u32
+    pub dof_ratio: f32
+    pub dof_rotation: f32
+    pub dof_target: Option<u32>
+    pub shutter: f32
+    pub keys_loc: Vec<(u32, [f32; 3])>
+    pub keys_target: Vec<(u32, [f32; 3])>
+    pub keys_lens: Vec<(u32, f32)>
+    pub keys_focus: Vec<(u32, f32)>
+    pub keys_fstop: Vec<(u32, f32)>
+}
+
+pub struct BoneData {
+    pub name: str
+    pub parent: i32
+    pub head: [f32; 3]
+    pub tail: [f32; 3]
+    pub roll: f32
+    pub flags: u32
+    pub pose_quat: [f32; 4]
+    pub pose_loc: [f32; 3]
+    pub pose_scale: [f32; 3]
+    pub keys: Vec<(u32, [f32; 4], Option<[f32; 3]>)>
+    pub layer_keys: Vec<BoneLayerKey> = Vec.new<BoneLayerKey>()
+}
+
+pub struct BoneLayerKey {
+    pub layer_name: str
+    pub blend_mode: u32
+    pub frame: u32
+    pub quat: [f32; 4]
+    pub loc: Option<[f32; 3]>
+}
+
+pub struct IkConstraint {
+    pub bone: str
+    pub target_obj: u32
+    pub target_bone: str
+    pub pole_obj: Option<u32>
+    pub pole_bone: str
+    pub pole_angle: f32
+    pub chain_len: u32
+    pub iterations: u32
+    pub influence: f32
+}
+
+pub struct ArmatureData {
+    pub id: u32
+    pub name: str
+    pub bones: Vec<BoneData>
+    pub ik: Vec<IkConstraint>
+}
+
+pub struct ConstraintSpec {
+    pub kind: u32
+    pub target: u32
+    pub subtarget: str
+    pub influence: f32
+    pub params: [f32; 4]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Keyframe3 {
+    pub frame: u32
+    pub value: [f32; 3]
+    pub interp: u32
+}
+
+pub struct SceneObject {
+    pub id: u32
+    pub name: str
+    /// `BA_OBJ_*` kind code (0=mesh, 1=light, 2=camera, 3=empty, 4=curve, 5=armature, 6=pointcloud, ...).
+    pub kind: u32
+    pub data_id: Option<u32>
+    pub transform: Transform
+    pub parent: Option<u32>
+    pub parent_bone: Option<str>
+    pub materials: Vec<u32>
+    pub hidden_viewport: bool
+    pub hidden_render: bool
+    pub ray_visibility: u32
+    pub holdout: bool
+    pub shadow_catcher: bool
+    pub selected: bool
+    pub modifiers: Vec<ModifierEntry>
+    pub constraints: Vec<ConstraintSpec>
+    pub keys_loc: Vec<Keyframe3>
+    pub keys_rot: Vec<Keyframe3>
+    pub keys_scale: Vec<Keyframe3>
+    pub default_interp: u32
+    pub idprops: Map<str, IdProp>
+    pub collections: Vec<u32>
+    pub collider: Option<BaColliderConfig>
+    pub rigid_body: Option<BaBody>
+}
+
+pub fn SceneObject.new(id: u32, name: str, kind: u32, data_id: Option<u32>) -> SceneObject {
+    SceneObject {
+        id: id,
+        name: name.clone(),
+        kind: kind,
+        data_id: data_id,
+        transform: Transform.identity(),
+        parent: .None,
+        parent_bone: .None,
+        materials: Vec.new<u32>(),
+        hidden_viewport: false,
+        hidden_render: false,
+        ray_visibility: 63u32,
+        holdout: false,
+        shadow_catcher: false,
+        selected: false,
+        modifiers: Vec.new<ModifierEntry>(),
+        constraints: Vec.new<ConstraintSpec>(),
+        keys_loc: Vec.new<Keyframe3>(),
+        keys_rot: Vec.new<Keyframe3>(),
+        keys_scale: Vec.new<Keyframe3>(),
+        default_interp: 1u32,
+        idprops: Map.new<str, IdProp>(),
+        collections: Vec.new<u32>(),
+        collider: .None,
+        rigid_body: .None,
+    }
+}
+
+pub struct CollectionData {
+    pub id: u32
+    pub name: str
+    pub parent: Option<u32>
+    pub objects: Vec<u32>
+    pub hidden_viewport: bool
+    pub hidden_render: bool
+}
+
+// ---- Simulation records (fluid, snow, garment, smoke, force fields) ----
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct BallisticSphere {
+    pub centre: [f32; 3]
+    pub radius: f32
+    pub velocity: [f32; 3]
+}
+
+pub struct FluidMesh {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub velocities: Vec<[f32; 3]>
+    pub indices: Vec<u32>
+}
+
+pub fn FluidMesh.empty() -> FluidMesh {
+    FluidMesh {
+        positions: Vec.new<[f32; 3]>(),
+        normals: Vec.new<[f32; 3]>(),
+        velocities: Vec.new<[f32; 3]>(),
+        indices: Vec.new<u32>(),
+    }
+}
+
+pub struct BallisticCloud {
+    pub name: str
+    pub parent_name: Option<str>
+    pub material: u32
+    pub spheres: Vec<BallisticSphere>
+    pub scalars: Vec<(str, Vec<f32>)>
+    pub mixed: bool
+    pub foam: bool
+}
+
+pub struct CachedJetSurface {
+    pub liquid: FluidMesh
+    pub spray: Option<FluidMesh>
+    pub wetting_mesh: Option<FluidMesh>
+    pub wetting_mask: Vec<f32>
+    pub spheres: Vec<BallisticSphere>
+}
+
+pub struct LiquidSource {
+    pub id: u32
+    pub kind: str
+    pub preset: str
+    pub material: u32
+    pub spray_material: u32
+    pub fps: f32
+    pub fps_base: f32
+    pub cache_dir: Option<str>
+    pub config_hash: [u8; 32]
+    pub options: BaLiquidOptions
+    pub closing_iters: Option<u32>
+    pub cull_interior_cavities: bool
+    pub frames: Map<u32, CachedJetSurface>
+    pub mixed: bool
+    pub has_foam: bool
+    pub spec: Option<LiquidSpec> = .None
+}
+
+pub struct LiquidSpec {
+    pub domain: Option<BaLiquidDomain>
+    pub jet: Option<BaJet>
+    pub rain: Option<BaRain>
+    pub weather: Option<BaWeather>
+    pub look: Option<BaLiquidLook>
+    pub emitters: Vec<BaEmitter>
+    pub obstacles: Vec<BaObstacle>
+    pub window_keys: Vec<BaWindowKey>
+    pub nested_parent_dir: Option<str>
+    pub nested_export_dir: Option<str>
+    pub coupling: Option<BaSnowLiquidCoupling>
+}
+
+pub struct SnowSource {
+    pub id: u32
+    pub config: BaSnowConfig
+    pub material: BaSnowMaterial
+    pub look: BaSnowLook
+    pub cache_dir: Option<str>
+    pub stats: BaSnowStats
+    pub contacts: Map<u32, [f32; 6]>
+    pub vertex_contacts: Map<u32, Vec<f32>>
+    pub frame_meshes: Map<u32, FluidMesh>
+    pub frame_bytes: Map<u32, Vec<u8>>
+    pub spec: Option<SnowSpec> = .None
+}
+
+pub struct SnowSpec {
+    pub config_hash: [u8; 32]
+    pub materials: Vec<BaSnowMaterial>
+    pub solids: Vec<BaSnowSolid>
+    pub covers: Vec<BaSnowCover>
+    pub volumes: Vec<BaSnowVolume>
+    pub wind: Option<BaSnowWind>
+    pub fall: Option<BaSnowFall>
+    pub powder: Option<BaSnowPowder>
+    pub coupling: Option<BaSnowLiquidCoupling>
+}
+
+pub struct SnowSolveResult {
+    pub stats: BaSnowStats
+    pub frame_bytes: Vec<u8>
+    pub contacts: Vec<(u32, [f32; 6])>
+    pub vertex_contacts: Vec<(u32, Vec<f32>)>
+}
+
+pub struct GarmentSource {
+    pub id: u32
+    pub config: BaGarmentConfig
+    pub stats: BaGarmentStats
+    pub mesh_ids: Vec<u32>
+    pub cache_dir: Option<str>
+    pub frames: Map<u32, Vec<Vec<[f32; 3]>>>
+    pub spec: Option<GarmentSpec> = .None
+}
+
+pub struct GarmentSpec {
+    pub garments: Vec<BaGarment>
+    pub materials: Vec<BaGarmentMaterial>
+    pub zones: Vec<BaGarmentZone>
+    pub seams: Vec<BaGarmentSeam>
+    pub creases: Vec<BaGarmentCrease>
+    pub chambers: Vec<BaGarmentChamber>
+    pub bodies: Vec<BaGarmentBody>
+    pub attachments: Vec<BaGarmentAttachment>
+    pub ties: Vec<BaGarmentTie>
+    pub collision_pairs: Vec<BaGarmentCollisionPair>
+    pub wind: Option<BaGarmentWind>
+    pub pins: Vec<f32>
+    pub face_materials: Vec<u32>
+    pub resume_dir: Option<str>
+}
+
+pub struct GarmentSolveResult {
+    pub stats: BaGarmentStats
+    pub frames: Vec<(u32, Vec<Vec<[f32; 3]>>)>
+}
+
+pub struct SmokeSource {
+    pub id: u32
+    pub name: str
+    pub config: BaSmoke
+    pub vdb_frames: Map<u32, str>
+    pub emitters: Vec<BaGasEmitter>
+}
+
+@derive(Copy)
+pub struct SnowLiquidCoupling {
+    pub spec: BaSnowLiquidCoupling
+}
+
+// ---- Actors & Provenance ----
+
+pub struct ActorChannelKey {
+    pub frame: f32
+    pub value: Vec<f32>
+    pub interp: u32
+}
+
+pub struct ActorChannel {
+    pub name: str
+    pub kind: u32
+    pub value: Vec<f32>
+    pub text: str
+    pub keys: Vec<ActorChannelKey>
+}
+
+pub struct ActorBinding {
+    pub entity: str
+    pub ext_id: str
+    pub ext_version: str
+    pub kind: str
+    pub flags: u32
+    pub state: Vec<u8>
+    pub parts: Vec<(str, u32)>
+    pub hidden_parts: Vec<str>
+    pub deleted_parts: Vec<str>
+    pub look_overrides: Vec<(str, Vec<u8>)>
+    pub actor_hidden: bool
+    pub channels: Vec<ActorChannel>
+    pub bake_path: Option<str>
+    pub bake_info: Option<BaActorBakeInfo>
+    pub last_eval: Vec<u8>
+    pub slot_id: str = ""
+    pub applied: u64 = 0u64
+    pub part_records: Vec<ActorPartRecord> = Vec.new<ActorPartRecord>()
+    pub deleted_records: Vec<(str, u32)> = Vec.new<(str, u32)>()
+    pub actor_hidden_records: Vec<(str, u32)> = Vec.new<(str, u32)>()
+    pub bake_record: Option<ActorBakeRecord> = .None
+}
+
+@derive(Eq, Show)
+pub struct ActorPartRecord {
+    pub name: str
+    pub object: str
+    /// 0 = Mesh, 1 = Curves.
+    pub kind: u32
+    pub points: u32
+    pub topology: u64
+    pub extras: u64
+    pub hidden: Option<bool>
+    pub look: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct ActorBakeRecord {
+    pub path: str
+    pub key: u64
+    pub inputs: u64
+    pub first: i32
+    pub last: i32
+}
+
+pub struct ExtensionProvenance {
+    pub ext_id: str
+    pub version: str
+    pub abi_version: u32
+    pub digest: [u8; 32]
+    pub has_digest: bool = false
+    pub eval_ids: Vec<str> = Vec.new<str>()
+    pub source: str = ""
+    pub repository: str = ""
+    pub commit: str = ""
+    pub releases: Vec<(str, str)> = Vec.new<(str, str)>()
+}
+
+// ---- World, Timeline, Color, Render Settings ----
+
+pub struct ShotMarker {
+    pub frame: u32
+    pub name: str
+    pub camera_id: u32
+    pub camera: BaCamera
+}
+
+pub struct BeatMarker {
+    pub frame: u32
+    pub name: str
+}
+
+pub struct WorldSettings {
+    pub sky_rgb: [f32; 3]
+    pub hdri_path: Option<str>
+    pub hdri_strength: f32
+    pub hdri_rotation: f32
+    pub atmosphere: Option<[f32; 6]>
+    pub fog: Option<BaWorldFog>
+    pub sky: Option<BaWorldSky>
+}
+
+pub fn WorldSettings.standard() -> WorldSettings {
+    WorldSettings {
+        sky_rgb: [0.05f32, 0.05f32, 0.05f32],
+        hdri_path: .None,
+        hdri_strength: 1.0f32,
+        hdri_rotation: 0.0f32,
+        atmosphere: .None,
+        fog: .None,
+        sky: .None,
+    }
+}
+
+pub struct ColorSettings {
+    pub view_transform: str
+    pub look: str
+    pub exposure: f32
+    pub gamma: f32
+    pub glare: Option<BaGlareConfig>
+    pub view_curves: Option<BaViewCurves>
+    pub curve_points: Vec<BaCurvePoint>
+}
+
+pub fn ColorSettings.standard() -> ColorSettings {
+    ColorSettings {
+        view_transform: "AgX",
+        look: "None",
+        exposure: 0.0f32,
+        gamma: 1.0f32,
+        glare: .None,
+        view_curves: .None,
+        curve_points: Vec.new<BaCurvePoint>(),
+    }
+}
+
+pub struct ImportedAsset {
+    pub id: u32
+    pub name: str
+    pub path: str
+    pub kind: u32
+    pub object_ids: Vec<u32>
+    pub motion_path: Option<str>
+    pub motion_start: u32
+    pub joints: Vec<HostJoint> = Vec.new<HostJoint>()
+    pub bone_poses: Vec<(str, u32, [f32; 3])> = Vec.new<(str, u32, [f32; 3])>()
+    pub motion_bytes: Vec<u8> = Vec.new<u8>()
+}
+
+// ---- Overlay ----
+
+@derive(Copy, Eq, Show)
+pub enum OverlayErrorKind {
+    InvalidState,
+    Internal,
+}
+
+pub struct EngineOverlay {
+    pub materialized_objects: Vec<str>
+    pub materialized_mesh_materials: Map<str, Vec<str>>
+    pub last_frame: Option<u32>
+    pub snow_cache_dir: Option<str>
+    pub liquid_cache_dir: Option<str>
+    pub dirty: bool
+}
+
+pub fn EngineOverlay.new() -> EngineOverlay {
+    EngineOverlay {
+        materialized_objects: Vec.new<str>(),
+        materialized_mesh_materials: Map.new<str, Vec<str>>(),
+        last_frame: .None,
+        snow_cache_dir: .None,
+        liquid_cache_dir: .None,
+        dirty: false,
+    }
+}
+
+// ---- Unified SceneState (used by both Document scenes and Engine scenes) ----
+
+pub struct SceneState {
+    pub is_engine: bool
+    pub live_borrowed: bool
+    pub edited: bool
+    pub next_id: u32
+    pub frame_current: i32
+    pub frame_start: i32
+    pub frame_end: i32
+    pub fps: f32
+    pub fps_base: f32
+    pub render_engine: str
+    pub render_settings: BaRenderSettings
+    pub color: ColorSettings
+    pub world: WorldSettings
+    pub active_camera: Option<u32>
+    pub source_path: Option<str>
+    pub source_bytes: Option<Vec<u8>>
+    pub objects: Vec<SceneObject>
+    pub meshes: Vec<MeshData>
+    pub curves: Vec<CurveData>
+    pub pointclouds: Vec<PointCloudData>
+    pub materials: Vec<MaterialData>
+    pub images: Vec<ImageData>
+    pub lights: Vec<LightData>
+    pub cameras: Vec<CameraData>
+    pub armatures: Vec<ArmatureData>
+    pub collections: Vec<CollectionData>
+    pub assets: Vec<ImportedAsset>
+    pub shots: Vec<ShotMarker>
+    pub beats: Vec<BeatMarker>
+    pub force_fields: Vec<BaForceField>
+    pub liquids: Vec<LiquidSource>
+    pub snows: Vec<SnowSource>
+    pub garments: Vec<GarmentSource>
+    pub smokes: Vec<SmokeSource>
+    pub couplings: Vec<SnowLiquidCoupling>
+    pub actors: Vec<ActorBinding>
+    pub extensions: Vec<ExtensionProvenance>
+    /// Keyed by `"<entity>\0<slot_id>"`.
+    pub ext_states: Map<str, Vec<u8>>
+    pub idprops: Map<str, IdProp>
+    pub overlay: EngineOverlay
+    /// Optional opaque handle into the Wave 3 `CoreBackend` (`NativeEngine`) when wired.
+    pub backend_engine_id: u64
+    /// Optional warm Cycles worker session ID (managed in `worker.blood`).
+    pub warm_worker_id: u64
+    pub custom_props: Map<str, Vec<u8>>
+    pub active_object: Option<u32> = .None
+    pub next_obj_id: u32 = 0u32
+    pub next_mat_id: u32 = 0u32
+    pub next_img_id: u32 = 0u32
+}
+
+pub fn default_render_settings() -> BaRenderSettings {
+    BaRenderSettings {
+        struct_size: 40u32,
+        max_bounces: 12u32,
+        diffuse_bounces: 4u32,
+        glossy_bounces: 4u32,
+        transmission_bounces: 12u32,
+        transparent_max_bounces: 8u32,
+        clamp_direct: 0.0f32,
+        clamp_indirect: 10.0f32,
+        adaptive_threshold: 0.01f32,
+        denoise_prefilter: 1u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SceneMode {
+    Document,
+    EngineOwned,
+    EngineBorrowed,
+}
+
+pub fn SceneState.new(mode: SceneMode) -> SceneState {
+    let is_engine = mode is .EngineOwned | .EngineBorrowed
+    let live_borrowed = mode is .EngineBorrowed
+    SceneState {
+        is_engine: is_engine,
+        live_borrowed: live_borrowed,
+        edited: false,
+        next_id: 1u32,
+        frame_current: 1i32,
+        frame_start: 1i32,
+        frame_end: 250i32,
+        fps: 24.0f32,
+        fps_base: 1.0f32,
+        render_engine: "CYCLES",
+        render_settings: default_render_settings(),
+        color: ColorSettings.standard(),
+        world: WorldSettings.standard(),
+        active_camera: .None,
+        source_path: .None,
+        source_bytes: .None,
+        objects: Vec.new<SceneObject>(),
+        meshes: Vec.new<MeshData>(),
+        curves: Vec.new<CurveData>(),
+        pointclouds: Vec.new<PointCloudData>(),
+        materials: Vec.new<MaterialData>(),
+        images: Vec.new<ImageData>(),
+        lights: Vec.new<LightData>(),
+        cameras: Vec.new<CameraData>(),
+        armatures: Vec.new<ArmatureData>(),
+        collections: Vec.new<CollectionData>(),
+        assets: Vec.new<ImportedAsset>(),
+        shots: Vec.new<ShotMarker>(),
+        beats: Vec.new<BeatMarker>(),
+        force_fields: Vec.new<BaForceField>(),
+        liquids: Vec.new<LiquidSource>(),
+        snows: Vec.new<SnowSource>(),
+        garments: Vec.new<GarmentSource>(),
+        smokes: Vec.new<SmokeSource>(),
+        couplings: Vec.new<SnowLiquidCoupling>(),
+        actors: Vec.new<ActorBinding>(),
+        extensions: Vec.new<ExtensionProvenance>(),
+        ext_states: Map.new<str, Vec<u8>>(),
+        idprops: Map.new<str, IdProp>(),
+        overlay: EngineOverlay.new(),
+        backend_engine_id: 0u64,
+        warm_worker_id: 0u64,
+        custom_props: Map.new<str, Vec<u8>>(),
+    }
+}
+
+pub fn SceneState.alloc_id(mut s: SceneState) -> u32 fails { FfiError } {
+    if s.next_id == BA_INVALID_ID {
+        fail err_engine("scene ID space exhausted")
+    }
+    let id = s.next_id
+    s.next_id += 1u32
+    id
+}
+
+/// Allocate a public object ID: zero-based ordinal for Document scenes (`baku.h:44-60`),
+/// monotonic non-zero `alloc_id()` for engine-backed scenes.
+pub fn SceneState.alloc_obj_id(mut s: SceneState) -> u32 fails { FfiError } {
+    if s.is_engine { return s.alloc_id()? }
+    while s.find_object_idx(s.next_obj_id) is .Some(_) {
+        if s.next_obj_id == BA_INVALID_ID { fail err_engine("scene object ID space exhausted") }
+        s.next_obj_id += 1u32
+    }
+    if s.next_obj_id == BA_INVALID_ID { fail err_engine("scene object ID space exhausted") }
+    let id = s.next_obj_id
+    s.next_obj_id += 1u32
+    id
+}
+
+/// Allocate a public material ID: zero-based ordinal for Document scenes,
+/// monotonic non-zero `alloc_id()` for engine-backed scenes.
+pub fn SceneState.alloc_mat_id(mut s: SceneState) -> u32 fails { FfiError } {
+    if s.is_engine { return s.alloc_id()? }
+    while s.find_material_idx(s.next_mat_id) is .Some(_) {
+        if s.next_mat_id == BA_INVALID_ID { fail err_engine("scene material ID space exhausted") }
+        s.next_mat_id += 1u32
+    }
+    if s.next_mat_id == BA_INVALID_ID { fail err_engine("scene material ID space exhausted") }
+    let id = s.next_mat_id
+    s.next_mat_id += 1u32
+    id
+}
+
+/// Allocate a public image ID: zero-based ordinal for Document scenes,
+/// monotonic non-zero `alloc_id()` for engine-backed scenes.
+pub fn SceneState.alloc_img_id(mut s: SceneState) -> u32 fails { FfiError } {
+    if s.is_engine { return s.alloc_id()? }
+    while s.find_image_idx(s.next_img_id) is .Some(_) {
+        if s.next_img_id == BA_INVALID_ID { fail err_engine("scene image ID space exhausted") }
+        s.next_img_id += 1u32
+    }
+    if s.next_img_id == BA_INVALID_ID { fail err_engine("scene image ID space exhausted") }
+    let id = s.next_img_id
+    s.next_img_id += 1u32
+    id
+}
+
+pub fn SceneState.find_object_idx(s: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..s.objects.len() {
+        if s.objects[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_object_by_name(s: SceneState, name: str) -> Option<u64> {
+    for i in 0u64..s.objects.len() {
+        if s.objects[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_mesh_idx(s: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..s.meshes.len() {
+        if s.meshes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_mesh_by_name(s: SceneState, name: str) -> Option<u64> {
+    for i in 0u64..s.meshes.len() {
+        if s.meshes[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_pointcloud_idx(s: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..s.pointclouds.len() {
+        if s.pointclouds[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_curve_idx(s: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..s.curves.len() {
+        if s.curves[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_material_idx(s: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..s.materials.len() {
+        if s.materials[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_material_by_name(s: SceneState, name: str) -> Option<u64> {
+    for i in 0u64..s.materials.len() {
+        if s.materials[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_image_idx(s: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..s.images.len() {
+        if s.images[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_image_by_name(s: SceneState, name: str) -> Option<u64> {
+    for i in 0u64..s.images.len() {
+        if s.images[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_light_idx(s: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..s.lights.len() {
+        if s.lights[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_camera_idx(s: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..s.cameras.len() {
+        if s.cameras[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_armature_idx(s: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..s.armatures.len() {
+        if s.armatures[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_collection_idx(s: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..s.collections.len() {
+        if s.collections[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SceneState.find_collection_by_name(s: SceneState, name: str) -> Option<u64> {
+    for i in 0u64..s.collections.len() {
+        if s.collections[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Resolve an object ID to `(object_idx, mesh_idx)`, failing with `InvalidArgument` if missing/not a mesh.
+pub fn SceneState.resolve_mesh_obj(s: SceneState, obj_id: u32) -> (u64, u64) fails { FfiError } {
+    let .Some(oi) = s.find_object_idx(obj_id) else {
+        fail err_invalid("unknown mesh object id $obj_id")
+    }
+    if s.objects[oi].kind != BA_OBJ_MESH {
+        fail err_invalid("object '${s.objects[oi].name}' (id $obj_id) is not a mesh")
+    }
+    let .Some(did) = s.objects[oi].data_id else {
+        fail err_invalid("mesh object '${s.objects[oi].name}' has no mesh datablock")
+    }
+    let .Some(mi) = s.find_mesh_idx(did) else {
+        fail err_invalid("mesh object '${s.objects[oi].name}' references missing mesh datablock $did")
+    }
+    (oi, mi)
+}
+
+/// Compute world-space `Mat4` for an object, guarding against parent cycles.
+pub fn SceneState.world_matrix(s: SceneState, obj_id: u32) -> Mat4 fails { FfiError } {
+    let cur = obj_id
+    let acc = Mat4.identity()
+    let visited = Vec.new<u32>()
+    while true {
+        for v in visited {
+            if v == cur { fail err_invalid("parent cycle detected at object $cur") }
+        }
+        visited.push(cur)
+        let .Some(oi) = s.find_object_idx(cur) else {
+            fail err_invalid("unknown object id $cur")
+        }
+        let local = s.objects[oi].transform.to_mat4()
+        acc = local.mul(acc)
+        let .Some(pid) = s.objects[oi].parent else { break }
+        cur = pid
+    }
+    acc
+}
+
+/// Compute world-space AABB for a mesh/pointcloud/curve/empty object.
+pub fn SceneState.object_world_aabb(s: SceneState, obj_id: u32) -> Aabb fails { FfiError } {
+    let .Some(oi) = s.find_object_idx(obj_id) else {
+        fail err_invalid("unknown object id $obj_id")
+    }
+    let wm = s.world_matrix(obj_id)?
+    let b = Aabb.empty()
+    let obj = s.objects[oi]
+    if obj.kind == BA_OBJ_MESH {
+        if obj.data_id is .Some(did) {
+            if s.find_mesh_idx(did) is .Some(mi) {
+                for p in s.meshes[mi].positions {
+                    b.include(wm.transform_point(Vec3.from_arr(p)))
+                }
+            }
+        }
+    } else if obj.kind == BA_OBJ_POINTCLOUD {
+        if obj.data_id is .Some(did) {
+            if s.find_pointcloud_idx(did) is .Some(pi) {
+                let pc = s.pointclouds[pi]
+                for i in 0u64..pc.positions.len() {
+                    let c = wm.transform_point(Vec3.from_arr(pc.positions[i]))
+                    let r = if i < pc.radii.len() { pc.radii[i] } else { 0.0f32 }
+                    b.include(Vec3.new(c.x - r, c.y - r, c.z - r))
+                    b.include(Vec3.new(c.x + r, c.y + r, c.z + r))
+                }
+            }
+        }
+    } else {
+        b.include(wm.transform_point(Vec3.zero()))
+    }
+    b
+}
+
+/// Create a unique object name by appending `.001`, `.002`, ... on collision.
+pub fn SceneState.unique_object_name(s: SceneState, base: str) -> str {
+    if s.find_object_by_name(base).is_none() {
+        return base.clone()
+    }
+    let n: u32 = 1u32
+    while true {
+        let cand = format_suffix_3(base, n)
+        if s.find_object_by_name(cand).is_none() {
+            return cand
+        }
+        n += 1u32
+    }
+    base.clone()
+}
+
+pub fn format_suffix_3(base: str, n: u32) -> str {
+    if n < 10u32 {
+        "$base.00$n"
+    } else if n < 100u32 {
+        "$base.0$n"
+    } else {
+        "$base.$n"
+    }
+}
+
+pub fn ext_state_map_key(entity: str, slot_id: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(entity.len() + 1u64 + slot_id.len())
+    b.push_str(entity)
+    b.push_byte(0u8)
+    b.push_str(slot_id)
+    b.to_str() ?? "$entity:$slot_id"
+}
+
+// ---- Scene handle-table helpers ----
+
+pub fn is_engine_scene(handle: u64) -> bool needs { FfiOs } {
+    match table_tag(SLOT_SCENES, handle) {
+        .Some(t) => t == SCENE_TAG_ENGINE_OWNED || t == SCENE_TAG_ENGINE_BORROWED,
+        .None => false,
+    }
+}
+
+pub fn is_borrowed_scene(handle: u64) -> bool needs { FfiOs } {
+    match table_tag(SLOT_SCENES, handle) {
+        .Some(t) => t == SCENE_TAG_ENGINE_BORROWED,
+        .None => false,
+    }
+}
+
+pub fn scene_insert(move s: SceneState, tag: u32) -> u64 needs { FfiOs } fails { FfiError } {
+    table_insert_tagged<SceneState>(SLOT_SCENES, move s, tag)?
+}
+
+pub fn scene_take(handle: u64) -> (u32, u64, SceneState) needs { FfiOs } fails { FfiError } {
+    let (idx, bid, _tag) = table_acquire(SLOT_SCENES, handle)?
+    let st = match (try claim_box_tracked<SceneState>(SLOT_SCENES, idx, bid)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            table_release_ref<SceneState>(SLOT_SCENES, idx)
+            fail e.clone()
+        },
+    }
+    (idx, bid, st)
+}
+
+pub fn scene_put(idx: u32, bid: u64, move st: SceneState) needs { FfiOs } {
+    release_box_tracked<SceneState>(bid, move st)
+    table_release_ref<SceneState>(SLOT_SCENES, idx)
+}
+
+/// Centralized warm-worker ownership outside clonable `SceneState` snapshots.
+/// Ensures checkpoints never duplicate worker IDs and close happens at most once.
+pub struct WarmWorkerEntry {
+    pub worker_id: u64
+    pub binary: str
+    pub device: str
+}
+
+pub struct WarmWorkerMap {
+    pub entries: Map<u64, WarmWorkerEntry>
+}
+
+pub fn warm_worker_get(scene_handle: u64) -> Option<WarmWorkerEntry> needs { FfiOs } {
+    let r = try with_singleton<WarmWorkerMap, Option<WarmWorkerEntry>>(
+        SLOT_WARM_WORKERS,
+        { => WarmWorkerMap { entries: Map.new<u64, WarmWorkerEntry>() } },
+    ) { mut m =>
+        .Ok(m.entries.lookup(scene_handle))
+    }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+/// Replace the warm worker for `scene_handle`, returning any previous worker ID to close.
+pub fn warm_worker_replace(scene_handle: u64, move entry: WarmWorkerEntry) -> u64 needs { FfiOs } {
+    let r = try with_singleton<WarmWorkerMap, u64>(
+        SLOT_WARM_WORKERS,
+        { => WarmWorkerMap { entries: Map.new<u64, WarmWorkerEntry>() } },
+    ) { mut m =>
+        let prev = match m.entries.lookup(scene_handle) {
+            .Some(e) => e.worker_id,
+            .None => 0u64,
+        }
+        m.entries.insert(scene_handle, entry.clone())
+        .Ok(prev)
+    }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+}
+
+/// Atomically detach and return the warm worker ID for `scene_handle` (0 if none).
+pub fn warm_worker_take(scene_handle: u64) -> u64 needs { FfiOs } {
+    if FfiOs.slot_get(SLOT_WARM_WORKERS) == 0u64 { return 0u64 }
+    let r = try with_singleton<WarmWorkerMap, u64>(
+        SLOT_WARM_WORKERS,
+        { => WarmWorkerMap { entries: Map.new<u64, WarmWorkerEntry>() } },
+    ) { mut m =>
+        let prev = match m.entries.remove(scene_handle) {
+            .Some(e) => e.worker_id,
+            .None => 0u64,
+        }
+        .Ok(prev)
+    }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+}
+
+pub fn require_engine_scene(handle: u64, op_name: str) needs { FfiOs } fails { FfiError } {
+    let .Some(tag) = table_tag(SLOT_SCENES, handle) else {
+        fail err_handle()
+    }
+    if tag != SCENE_TAG_ENGINE_OWNED && tag != SCENE_TAG_ENGINE_BORROWED {
+        fail err_engine("$op_name requires an engine-backed scene (ba_scene_open_native or live ba run session)")
+    }
+}
+
+// ---- Wake fluid & Links handle types ----
+
+pub struct WakeFrame {
+    pub width: u32
+    pub height: u32
+    pub coverage: Vec<f32>
+    pub bubble_opacity: Vec<f32>
+    pub spray: Vec<f32>
+    pub height_map: Vec<f32>
+    pub normal: Vec<f32>
+}
+
+pub struct WakeSim {
+    pub config: BaWakeConfig
+    pub props: Vec<BaProp>
+    pub frame: Option<WakeFrame>
+    pub backend_id: u64
+}
+
+pub struct LinksSim {
+    pub rods: Vec<BaLinksRod>
+    pub bodies: Vec<BaLinksBody>
+    pub joints: Vec<BaLinksJoint>
+    pub pairs: Vec<BaLinksPair>
+    pub colliders: Vec<BaLinksCollider>
+    pub rod_points: Vec<[f32; 3]>
+    pub rod_vels: Vec<[f32; 3]>
+    pub body_pos: Vec<[f32; 3]>
+    pub body_quat: Vec<[f32; 4]>
+    pub body_vel: Vec<[f32; 3]>
+    pub body_ang_vel: Vec<[f32; 3]>
+    pub backend_id: u64
+    pub body_points: Vec<f32> = Vec.new<f32>()
+    pub collider_tris: Vec<u32> = Vec.new<u32>()
+    pub collider_groups: Vec<u32> = Vec.new<u32>()
+    pub collider_verts: Vec<f32> = Vec.new<f32>()
+    pub rod_quats: Vec<[f32; 4]> = Vec.new<[f32; 4]>()
+    pub last_targets: Vec<f32> = Vec.new<f32>()
+}
+
+// ---- Rendered frame & host pipeline types ----
+
+pub struct RenderedFrame {
+    pub width: u32
+    pub height: u32
+    pub samples_done: u32
+    pub rgba8: Vec<u8>
+    pub linear_rgba: Vec<[f32; 4]>
+    pub depth: Vec<f32>
+}
+
+pub struct HostJoint {
+    pub name: str
+    pub parent: i32
+    pub matrix: [f32; 16]
+}
+
+pub struct HostImport {
+    pub name: str
+    pub meshes: Vec<MeshData>
+    pub materials: Vec<MaterialData>
+    pub joints: Vec<HostJoint>
+}
+
+pub struct ExtInfo {
+    pub id: str
+    pub version: str
+    pub path: str
+    pub abi_version: u32
+    pub flags: u32
+    pub loaded: bool
+}
+
+pub struct ExtRegistry {
+    pub root: Option<str>
+    pub entries: Vec<ExtInfo>
+    pub loaded_paths: Vec<str>
+}
+
+pub fn ExtRegistry.new() -> ExtRegistry {
+    ExtRegistry {
+        root: .None,
+        entries: Vec.new<ExtInfo>(),
+        loaded_paths: Vec.new<str>(),
+    }
+}
