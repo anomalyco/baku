@@ -6995,13 +6995,17 @@ priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
     st.custom_props = aux.custom_props.clone()
     st.ext_states = aux.ext_states.clone()
     if !aux.libraries.is_empty() { st.libraries = aux.libraries.clone() }
-    if !aux.actors.is_empty() { st.actors = aux.actors.clone() }
+    let actors_from_aux = !aux.actors.is_empty()
+    let dom_actors = if actors_from_aux { [] } else { st.actors.clone() }
+    if actors_from_aux { st.actors = aux.actors.clone() }
     if !aux.extensions.is_empty() { st.extensions = aux.extensions.clone() }
     st.warm_worker_id = aux.warm_worker_id
     if aux.next_obj_id > 0u32 { st.next_obj_id = aux.next_obj_id }
     if aux.next_mat_id > 0u32 { st.next_mat_id = aux.next_mat_id }
     if aux.next_img_id > 0u32 { st.next_img_id = aux.next_img_id }
-    if aux.active_object is .Some(_) && st.active_object is .None { st.active_object = aux.active_object }
+    let dom_active = st.active_object
+    let active_from_aux = aux.active_object is .Some(_) && dom_active is .None
+    if active_from_aux { st.active_object = aux.active_object }
     if aux.color.glare is .Some(_) { st.color.glare = aux.color.glare.clone() }
     if aux.color.view_curves is .Some(_) { st.color.view_curves = aux.color.view_curves.clone() }
     if !aux.color.curve_points.is_empty() { st.color.curve_points = aux.color.curve_points.clone() }
@@ -7063,6 +7067,8 @@ priv fn lc_merge_aux(mut st: SceneState, doc: ba_commands.dom.MemDoc) {
     let _ = curve_id_map
     let _ = arm_id_map
     lc_aux_remap_refs(mut st, obj_id_map, mesh_id_map, mat_id_map, light_id_map, cam_id_map)
+    if !active_from_aux { st.active_object = dom_active }
+    if !actors_from_aux { st.actors = dom_actors }
     for i in 0u64..st.objects.len() {
         let matched_obj: Option<u64> = if obj_st_aux[i] >= 0i64 { .Some(obj_st_aux[i].to_u64()) } else { .None }
         match matched_obj {

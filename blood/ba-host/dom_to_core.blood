@@ -3541,7 +3541,38 @@ priv fn dtc_make_objects(mut eng: ba_core.dom.NativeEngine, doc: ba_commands.dom
                         .Some(sh) => {
                             let base_p = dtc_master_base_name(pn.clone())
                             let parent_handle: Option<ba_core.dom.Handle> = if ov_lib_key.len() > 0u64 {
-                                refs.linked_by_lib.lookup_str(dtc_lib_scoped_key(ov_lib_key.clone(), base_p))
+                                let p_by_id: Option<ba_core.dom.Handle> = Option<ba_core.dom.Handle>.None
+                                let pi: u64 = 0u64
+                                while pi < doc.objects.len() {
+                                    let po = doc.objects[pi]
+                                    pi += 1u64
+                                    if po.name != pn { continue }
+                                    if po.is_override {
+                                        let p_lib = dtc_library_key(doc, dtc_override_library_name(doc, po))
+                                        let p_parts = dtc_override_ref_parts(po.override_ref.clone())
+                                        if p_parts.1 != 0u64 {
+                                            let use_lib = if p_lib.len() > 0u64 { p_lib } else { ov_lib_key.clone() }
+                                            if use_lib == ov_lib_key {
+                                                match refs.linked_by_lib_id.lookup_str(dtc_lib_id_key(use_lib, p_parts.1)) {
+                                                    .Some(h) => { p_by_id = .Some(h); break },
+                                                    .None => {},
+                                                }
+                                            }
+                                        }
+                                    } else if po.id != 0u64 {
+                                        let p_lib = dtc_library_key(doc, po.library.clone())
+                                        if p_lib == ov_lib_key {
+                                            match refs.linked_by_lib_id.lookup_str(dtc_lib_id_key(p_lib, po.id)) {
+                                                .Some(h) => { p_by_id = .Some(h); break },
+                                                .None => {},
+                                            }
+                                        }
+                                    }
+                                }
+                                match p_by_id {
+                                    .Some(h) => .Some(h),
+                                    .None => refs.linked_by_lib.lookup_str(dtc_lib_scoped_key(ov_lib_key.clone(), base_p)),
+                                }
                             } else {
                                 refs.objects_linked.lookup_str(base_p)
                             }

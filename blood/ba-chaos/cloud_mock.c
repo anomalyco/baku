@@ -142,6 +142,7 @@ typedef struct TProxyConn {
     int cfd;
     int sfd;
     int active;
+    int joinable;
     int worker;
     pthread_t th;
 } TProxyConn;
@@ -170,9 +171,14 @@ static void *cm_proxy_conn(void *arg) {
     if (sfd < 0 || connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
         if (sfd >= 0) close(sfd);
         pthread_mutex_lock(&t->mtx);
+        int cfd = c->cfd;
+        c->cfd = -1;
+        c->sfd = -1;
+        pthread_mutex_unlock(&t->mtx);
+        if (cfd >= 0) close(cfd);
+        pthread_mutex_lock(&t->mtx);
         c->active = 0;
         pthread_mutex_unlock(&t->mtx);
-        close(c->cfd);
         return NULL;
     }
     pthread_mutex_lock(&t->mtx);
@@ -208,12 +214,16 @@ static void *cm_proxy_conn(void *arg) {
             if (ms > 0u && ms < 2000u) cm_msleep(ms);
         }
     }
-    close(sfd);
-    close(c->cfd);
     pthread_mutex_lock(&t->mtx);
-    c->active = 0;
+    int cfd = c->cfd;
+    int csfd = c->sfd;
     c->sfd = -1;
     c->cfd = -1;
+    pthread_mutex_unlock(&t->mtx);
+    if (csfd >= 0) close(csfd);
+    if (cfd >= 0) close(cfd);
+    pthread_mutex_lock(&t->mtx);
+    c->active = 0;
     pthread_mutex_unlock(&t->mtx);
     return NULL;
 }
@@ -237,10 +247,18 @@ static void *cm_proxy_accept(void *arg) {
         int cfd = accept(t->lfd, NULL, NULL);
         if (cfd < 0) { if (errno == EINTR) continue; break; }
         int slot = -1;
+        int need_join = 0;
+        pthread_t old_th;
+        memset(&old_th, 0, sizeof(old_th));
         pthread_mutex_lock(&t->mtx);
         for (int i = 0; i < 64; i++) if (!t->conns[i].active) { slot = i; break; }
         if (slot >= 0) {
             TProxyConn *c = &t->conns[slot];
+            if (c->joinable) {
+                need_join = 1;
+                old_th = c->th;
+                c->joinable = 0;
+            }
             c->owner = t;
             c->cfd = cfd;
             c->sfd = -1;
@@ -250,11 +268,21 @@ static void *cm_proxy_accept(void *arg) {
         }
         pthread_mutex_unlock(&t->mtx);
         if (slot < 0) { close(cfd); continue; }
+        if (need_join) pthread_join(old_th, NULL);
         if (pthread_create(&t->conns[slot].th, NULL, cm_proxy_conn, &t->conns[slot]) != 0) {
             pthread_mutex_lock(&t->mtx);
-            t->conns[slot].active = 0;
+            t->conns[slot].cfd = -1;
+            t->conns[slot].sfd = -1;
             pthread_mutex_unlock(&t->mtx);
             close(cfd);
+            pthread_mutex_lock(&t->mtx);
+            t->conns[slot].active = 0;
+            t->conns[slot].joinable = 0;
+            pthread_mutex_unlock(&t->mtx);
+        } else {
+            pthread_mutex_lock(&t->mtx);
+            t->conns[slot].joinable = 1;
+            pthread_mutex_unlock(&t->mtx);
         }
     }
     return NULL;
@@ -265,6 +293,10 @@ int64_t ba_chos_tcp_throttle_start(uint32_t ip_be, uint16_t target_port, uint64_
     TProxy *t = (TProxy *)calloc(1, sizeof(TProxy));
     if (!t) return -1;
     pthread_mutex_init(&t->mtx, NULL);
+    for (int i = 0; i < 64; i++) {
+        t->conns[i].cfd = -1;
+        t->conns[i].sfd = -1;
+    }
     t->ip_be = ip_be;
     t->target_port = target_port;
     t->bps = bps;
@@ -300,18 +332,18 @@ void ba_chos_tcp_throttle_stop(int64_t h) {
     t->stop = 1;
     pthread_mutex_unlock(&t->mtx);
     shutdown(t->lfd, SHUT_RDWR);
-    close(t->lfd);
     pthread_join(t->accept_th, NULL);
+    close(t->lfd);
     for (int i = 0; i < 64; i++) {
         pthread_mutex_lock(&t->mtx);
-        int active = t->conns[i].active;
-        int cfd = t->conns[i].cfd;
-        int sfd = t->conns[i].sfd;
+        int joinable = t->conns[i].joinable;
+        pthread_t th = t->conns[i].th;
+        t->conns[i].joinable = 0;
+        if (t->conns[i].cfd >= 0) shutdown(t->conns[i].cfd, SHUT_RDWR);
+        if (t->conns[i].sfd >= 0) shutdown(t->conns[i].sfd, SHUT_RDWR);
         pthread_mutex_unlock(&t->mtx);
-        if (active) {
-            if (cfd >= 0) shutdown(cfd, SHUT_RDWR);
-            if (sfd >= 0) shutdown(sfd, SHUT_RDWR);
-            pthread_join(t->conns[i].th, NULL);
+        if (joinable) {
+            pthread_join(th, NULL);
         }
     }
     pthread_mutex_destroy(&t->mtx);
@@ -578,9 +610,17 @@ static int cm_pop_fault_locked(CloudMock *m, int target, CmFault *out) {
 typedef struct CmResp {
     int drop;
     int status;
-    char body[8192];
+    char body[CM_MAX_LEASES * 512 + 64];
     size_t len;
 } CmResp;
+
+static int cm_append_str(char *dst, size_t cap, size_t *off, const char *src, size_t slen) {
+    if (*off >= cap || slen >= cap - *off) return -1;
+    if (slen > 0u) memcpy(dst + *off, src, slen);
+    *off += slen;
+    dst[*off] = '\0';
+    return 0;
+}
 
 static void cm_resp(CmResp *r, int status, const char *body) {
     r->status = status;
@@ -599,13 +639,14 @@ static void cm_resp_row(CmResp *r, CmLease *l) {
 }
 
 static int cm_read_req(int fd, char *method, size_t msz, char *path, size_t psz, char *body, size_t bcap, size_t *blen) {
-    (void)msz; (void)psz;
+    if (msz < 16u || psz < 512u) return -1;
     char buf[65536];
     size_t used = 0, hdr_end = 0;
-    while (used < sizeof(buf)) {
-        ssize_t n = recv(fd, buf + used, sizeof(buf) - used, 0);
+    while (used + 1u < sizeof(buf)) {
+        ssize_t n = recv(fd, buf + used, sizeof(buf) - 1u - used, 0);
         if (n <= 0) return -1;
         used += (size_t)n;
+        buf[used] = '\0';
         for (size_t i = 0; i + 3u < used; i++) {
             if (buf[i] == '\r' && buf[i+1] == '\n' && buf[i+2] == '\r' && buf[i+3] == '\n') { hdr_end = i + 4u; break; }
         }
@@ -728,18 +769,24 @@ static void cm_handle(CloudMock *self, int fd) {
             } else if (is_list) {
                 self->list_calls++;
                 size_t off = 0;
-                off += (size_t)snprintf(r.body + off, sizeof(r.body) - off, "[");
+                int ok = (cm_append_str(r.body, sizeof(r.body), &off, "[", 1u) == 0);
                 int first = 1;
-                for (int i = 0; i < self->lease_count; i++) {
+                for (int i = 0; ok && i < self->lease_count; i++) {
                     CmLease *l = &self->leases[i];
                     if (l->deleted) continue;
-                    if (!first) off += (size_t)snprintf(r.body + off, sizeof(r.body) - off, ",");
+                    char row[512];
+                    int rn = snprintf(row, sizeof(row), "{\"id\":\"%s\",\"tag\":\"%s\",\"sku\":\"%s\",\"status\":\"active\"}", l->id, l->tag, l->sku);
+                    if (rn < 0 || (size_t)rn >= sizeof(row)) { ok = 0; break; }
+                    if (!first && cm_append_str(r.body, sizeof(r.body), &off, ",", 1u) != 0) { ok = 0; break; }
                     first = 0;
-                    off += (size_t)snprintf(r.body + off, sizeof(r.body) - off, "{\"id\":\"%s\",\"tag\":\"%s\",\"sku\":\"%s\",\"status\":\"active\"}", l->id, l->tag, l->sku);
-                    if (off >= sizeof(r.body) - 8u) break;
+                    if (cm_append_str(r.body, sizeof(r.body), &off, row, (size_t)rn) != 0) { ok = 0; break; }
                 }
-                off += (size_t)snprintf(r.body + off, sizeof(r.body) - off, "]");
-                r.status = 200; r.len = off;
+                if (ok && cm_append_str(r.body, sizeof(r.body), &off, "]", 1u) == 0) {
+                    r.status = 200;
+                    r.len = off;
+                } else {
+                    cm_resp(&r, 500, "{\"detail\":\"mock lease list overflow\"}");
+                }
             } else if (is_status) {
                 self->status_calls++;
                 CmLease *found = NULL;
@@ -774,6 +821,7 @@ static void cm_handle(CloudMock *self, int fd) {
     else if (r.status == 503) reason = "Service Unavailable";
     else if (r.status >= 500) reason = "Internal Server Error";
     int hl = snprintf(hdr, sizeof(hdr), "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", r.status, reason, r.len);
+    if (hl <= 0 || (size_t)hl >= sizeof(hdr)) return;
     (void)cm_write_all(fd, hdr, (size_t)hl);
     if (r.len > 0u) (void)cm_write_all(fd, r.body, r.len);
 }

@@ -503,6 +503,7 @@ priv fn armature_parse_actor_bones(bytes: [u8]) -> Option<Map<str, Mat4>> {
             [a[2u64], a[6u64], a[10u64], 0.0f32],
             [a[3u64], a[7u64], a[11u64], 1.0f32],
         )
+        if out.contains(name.clone()) { return .None }
         out.insert(name, m)
         i += 1u64
     }

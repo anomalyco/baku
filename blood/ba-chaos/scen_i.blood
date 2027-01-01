@@ -513,7 +513,7 @@ pub fn scen_i_straggler(mut h: Harness) -> std.json.Value needs { ChaosOs, std.s
     ensure_ok((j_u64_at(job.clone(), "retries") ?? 0u64) == 0u64, "I3 benign stealing incremented retries")?
     ensure_ok((j_u64_at(job.clone(), "stale_rejections") ?? 0u64) == 0u64, "I3 benign stealing incremented stale_rejections")?
     let verified = j_u64_at(job.clone(), "verified") ?? 0u64
-    ensure_ok(verified == frames.to_u64() || verified == 0u64, "I3 job verified count ${verified} != ${frames}")?
+    ensure_ok(frames > 0u32 && verified == frames.to_u64(), "I3 job verified count ${verified} != ${frames}")?
     ensure_ok((j_u64_at(job.clone(), "in_flight") ?? 0u64) == 0u64, "I3 job still has in-flight leases")?
     ensure_ok(i_all_workers_idle(hs.clone()), "I3 workers not idle with empty leases after completion")?
 

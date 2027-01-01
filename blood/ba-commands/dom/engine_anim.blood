@@ -3929,6 +3929,11 @@ priv fn da_actor_bone_overrides(doc: MemDoc, oi: u64) -> Vec<(str, [f32; 16])> {
         }
         m[15] = 1.0f32
         at += 48u64
+        let di = 0u64
+        while di < out.len() {
+            if out[di].0 == name { return Vec.new<(str, [f32; 16])>() }
+            di += 1u64
+        }
         out.push((name, m))
         i += 1u64
     }
