@@ -924,6 +924,8 @@ priv fn bmo_face_mask(m: BmMesh, op: std.json.Value) -> Vec<bool> {
 priv fn bmo_op_subdivide(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
     let cuts = bmo_u64_alias(op, "cuts", "number_cuts", 1u64)
     let cut_count = if cuts < 1u64 { 1u64 } else { cuts }
+    let grid_n = cut_count + 1u64
+    let use_grid_fill = bmo_bool_alias(op, "use_grid_fill", "grid_fill", true)
     let raw_sel = bmo_selection_raw(op)
     let selected_faces = Vec.filled<bool>(m.faces.len(), false)
     let selected_edges_direct = Vec.filled<bool>(m.edges.len(), false)
@@ -1008,7 +1010,7 @@ priv fn bmo_op_subdivide(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
             m.positions.push(p)
             mids.push(idx)
         }
-        edge_cuts.insert(move key, move mids)
+        edge_cuts.insert(move key, mids)
     }
     let new_faces = Vec.new<Vec<u32>>()
     let new_uvs = Vec.new<Vec<[f32; 2]>>()
@@ -1020,6 +1022,7 @@ priv fn bmo_op_subdivide(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
         let ring = Vec.new<u32>()
         let ring_uv = Vec.new<[f32; 2]>()
         let any_cut = false
+        let all_cut = n > 0u64
         let fuv = if fi < m.face_uvs.len() { m.face_uvs[fi].clone() } else { Vec.new<[f32; 2]>() }
         let has_fuv = fuv.len() == n
         for j in 0..n {
@@ -1039,6 +1042,8 @@ priv fn bmo_op_subdivide(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
                 .Some(mids) => {
                     if mids.len() > 0u64 {
                         any_cut = true
+                    } else {
+                        all_cut = false
                     }
                     if a == lo {
                         for q in 0..mids.len() {
@@ -1071,7 +1076,9 @@ priv fn bmo_op_subdivide(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
                         }
                     }
                 }
-                .None => {}
+                .None => {
+                    all_cut = false
+                }
             }
         }
         if !any_cut {
@@ -1083,6 +1090,102 @@ priv fn bmo_op_subdivide(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
         }
         let mat = m.face_mats[fi]
         let sharp = m.face_sharp[fi]
+        let ring_len = ring.len()
+        if all_cut && n <= 4u64 && use_grid_fill && ring_len == n * grid_n {
+            let tri = n == 3u64
+            let last_v = Vec.new<u32>()
+            let last_uv = Vec.new<[f32; 2]>()
+            let init = 0u64
+            while init <= grid_n {
+                last_v.push(ring[init])
+                last_uv.push(ring_uv[init])
+                init += 1u64
+            }
+            let jrow = 1u64
+            while jrow <= grid_n {
+                let width = if tri { grid_n - jrow } else { grid_n }
+                let left_idx = ring_len - jrow
+                let right_idx = grid_n + jrow
+                let left_v = ring[left_idx]
+                let right_v = ring[right_idx]
+                let left_uv = ring_uv[left_idx]
+                let right_uv = ring_uv[right_idx]
+                let row_v = Vec.with_capacity<u32>(width + 1u64)
+                let row_uv = Vec.with_capacity<[f32; 2]>(width + 1u64)
+                row_v.push(left_v)
+                row_uv.push(left_uv)
+                let i = 1u64
+                while i < width {
+                    if jrow == grid_n {
+                        let rc = ring[3u64 * grid_n - i]
+                        row_v.push(rc)
+                        row_uv.push(ring_uv[3u64 * grid_n - i])
+                        i += 1u64
+                        continue
+                    }
+                    let t = i.to_f32() / width.to_f32()
+                    let p = bmo_v3_lerp(m.positions[left_v.to_u64()], m.positions[right_v.to_u64()], t.to_f64())
+                    let vi = m.positions.len().to_u32()
+                    m.positions.push(p)
+                    row_v.push(vi)
+                    let u0 = left_uv[0].to_f64()
+                    let v0 = left_uv[1].to_f64()
+                    let u1 = right_uv[0].to_f64()
+                    let v1 = right_uv[1].to_f64()
+                    row_uv.push([(u0 + (u1 - u0) * t.to_f64()).to_f32(), (v0 + (v1 - v0) * t.to_f64()).to_f32()])
+                    i += 1u64
+                }
+                if width > 0u64 {
+                    row_v.push(right_v)
+                    row_uv.push(right_uv)
+                }
+                let i2 = 0u64
+                while i2 < width {
+                    if tri {
+                        new_faces.push([last_v[i2], last_v[i2 + 1u64], row_v[i2]])
+                        if has_fuv {
+                            new_uvs.push([last_uv[i2], last_uv[i2 + 1u64], row_uv[i2]])
+                        } else {
+                            new_uvs.push(Vec.new<[f32; 2]>())
+                        }
+                        new_mats.push(mat)
+                        new_sharp.push(sharp)
+                        new_faces.push([row_v[i2], last_v[i2 + 1u64], row_v[i2 + 1u64]])
+                        if has_fuv {
+                            new_uvs.push([row_uv[i2], last_uv[i2 + 1u64], row_uv[i2 + 1u64]])
+                        } else {
+                            new_uvs.push(Vec.new<[f32; 2]>())
+                        }
+                        new_mats.push(mat)
+                        new_sharp.push(sharp)
+                    } else {
+                        new_faces.push([last_v[i2], last_v[i2 + 1u64], row_v[i2 + 1u64], row_v[i2]])
+                        if has_fuv {
+                            new_uvs.push([last_uv[i2], last_uv[i2 + 1u64], row_uv[i2 + 1u64], row_uv[i2]])
+                        } else {
+                            new_uvs.push(Vec.new<[f32; 2]>())
+                        }
+                        new_mats.push(mat)
+                        new_sharp.push(sharp)
+                    }
+                    i2 += 1u64
+                }
+                if tri {
+                    new_faces.push([last_v[width], last_v[width + 1u64], row_v[width]])
+                    if has_fuv {
+                        new_uvs.push([last_uv[width], last_uv[width + 1u64], row_uv[width]])
+                    } else {
+                        new_uvs.push(Vec.new<[f32; 2]>())
+                    }
+                    new_mats.push(mat)
+                    new_sharp.push(sharp)
+                }
+                last_v = move row_v
+                last_uv = move row_uv
+                jrow += 1u64
+            }
+            continue
+        }
         let center = bmo_face_center(m, face)
         let center_idx = m.positions.len().to_u32()
         m.positions.push(center)
@@ -1096,77 +1199,6 @@ priv fn bmo_op_subdivide(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
             }
             center_uv = [(su / n.to_f64()).to_f32(), (sv / n.to_f64()).to_f32()]
         }
-        if n == 3u64 && cut_count == 1u64 {
-            let m01 = ring[1]
-            let m12 = ring[3]
-            let m20 = ring[5]
-            let v0 = ring[0]
-            let v1 = ring[2]
-            let v2 = ring[4]
-            let uv0 = ring_uv[0]
-            let uv01 = ring_uv[1]
-            let uv1 = ring_uv[2]
-            let uv12 = ring_uv[3]
-            let uv2 = ring_uv[4]
-            let uv20 = ring_uv[5]
-            new_faces.push([v0, m01, m20])
-            new_uvs.push([uv0, uv01, uv20])
-            new_mats.push(mat)
-            new_sharp.push(sharp)
-            new_faces.push([v1, m12, m01])
-            new_uvs.push([uv1, uv12, uv01])
-            new_mats.push(mat)
-            new_sharp.push(sharp)
-            new_faces.push([v2, m20, m12])
-            new_uvs.push([uv2, uv20, uv12])
-            new_mats.push(mat)
-            new_sharp.push(sharp)
-            new_faces.push([m01, m12, m20])
-            new_uvs.push([uv01, uv12, uv20])
-            new_mats.push(mat)
-            new_sharp.push(sharp)
-            continue
-        }
-        if n == 4u64 && cut_count == 1u64 {
-            let m01 = ring[1]
-            let m12 = ring[3]
-            let m23 = ring[5]
-            let m30 = ring[7]
-            let v0 = ring[0]
-            let v1 = ring[2]
-            let v2 = ring[4]
-            let v3 = ring[6]
-            let uv0 = ring_uv[0]
-            let uv01 = ring_uv[1]
-            let uv1 = ring_uv[2]
-            let uv12 = ring_uv[3]
-            let uv2 = ring_uv[4]
-            let uv23 = ring_uv[5]
-            let uv3 = ring_uv[6]
-            let uv30 = ring_uv[7]
-            new_faces.push([v0, m01, m30])
-            new_uvs.push([uv0, uv01, uv30])
-            new_mats.push(mat)
-            new_sharp.push(sharp)
-            new_faces.push([v1, m12, m01])
-            new_uvs.push([uv1, uv12, uv01])
-            new_mats.push(mat)
-            new_sharp.push(sharp)
-            new_faces.push([v2, m23, m12])
-            new_uvs.push([uv2, uv23, uv12])
-            new_mats.push(mat)
-            new_sharp.push(sharp)
-            new_faces.push([v3, m30, m23])
-            new_uvs.push([uv3, uv30, uv23])
-            new_mats.push(mat)
-            new_sharp.push(sharp)
-            new_faces.push([m01, m12, m23, m30])
-            new_uvs.push([uv01, uv12, uv23, uv30])
-            new_mats.push(mat)
-            new_sharp.push(sharp)
-            continue
-        }
-        let ring_len = ring.len()
         for i in 0..ring_len {
             let a = ring[i]
             let b = ring[(i + 1u64) % ring_len]
@@ -1188,7 +1220,12 @@ priv fn bmo_op_subdivide(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
 }
 
 priv fn bmo_op_extrude(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
-    let offset = bmo_num_alias3(op, "offset", "distance", "height", 0.0f32)
+    let offset_vec_opt = bmo_arr3_at(op, "offset")
+    let scalar_off: f32 = match ba_commands.jv.f64_at(op, "offset") {
+        .Some(v) => v.to_f32()
+        .None => bmo_num_alias3(op, "offset", "distance", "height", 0.0f32)
+    }
+    let scale = bmo_num_alias(op, "scale", "scale_factor", 1.0f32)
     let axis_opt = bmo_arr3_at(op, "axis")
     let individual = bmo_bool_alias(op, "individual", "each", false)
     let raw_sel = bmo_selection_raw(op)
@@ -1246,12 +1283,8 @@ priv fn bmo_op_extrude(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
                         let has_a = false
                         let has_b = false
                         for j in 0..face.len() {
-                            if face[j] == a {
-                                has_a = true
-                            }
-                            if face[j] == b {
-                                has_b = true
-                            }
+                            if face[j] == a { has_a = true }
+                            if face[j] == b { has_b = true }
                         }
                         if has_a && has_b {
                             let fnorm = bmo_face_normal(m, face)
@@ -1268,7 +1301,10 @@ priv fn bmo_op_extrude(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
                     }
                 }
             }
-            let disp = bmo_v3_scale(dir, offset)
+            let disp = match offset_vec_opt {
+                .Some(v) => v
+                .None => bmo_v3_scale(dir, scalar_off)
+            }
             let na = m.positions.len().to_u32()
             m.positions.push(bmo_v3_add(pa, disp))
             let nb = m.positions.len().to_u32()
@@ -1297,22 +1333,17 @@ priv fn bmo_op_extrude(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
     if !got_any {
         selected_faces = Vec.filled<bool>(m.faces.len(), true)
     }
-    let vnormals = bmo_vertex_normals(m)
-    let old_to_new = std.BTreeMap.new<u32, u32>()
-    let new_faces = Vec.new<Vec<u32>>()
-    let new_uvs = Vec.new<Vec<[f32; 2]>>()
-    let new_mats = Vec.new<i32>()
-    let new_sharp = Vec.new<bool>()
     if individual {
+        let new_faces = Vec.new<Vec<u32>>()
+        let new_uvs = Vec.new<Vec<[f32; 2]>>()
+        let new_mats = Vec.new<i32>()
+        let new_sharp = Vec.new<bool>()
         for fi in 0..m.faces.len() {
             let face = m.faces[fi].clone()
+            let fuv = if fi < m.face_uvs.len() { m.face_uvs[fi].clone() } else { Vec.new<[f32; 2]>() }
             if !selected_faces[fi] {
                 new_faces.push(face)
-                if fi < m.face_uvs.len() {
-                    new_uvs.push(m.face_uvs[fi].clone())
-                } else {
-                    new_uvs.push(Vec.new<[f32; 2]>())
-                }
+                new_uvs.push(fuv)
                 new_mats.push(m.face_mats[fi])
                 new_sharp.push(m.face_sharp[fi])
                 continue
@@ -1322,15 +1353,19 @@ priv fn bmo_op_extrude(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
                 .Some(ax) => bmo_v3_norm_or(ax, [0.0f32, 0.0f32, 1.0f32])
                 .None => fnorm
             }
-            let disp = bmo_v3_scale(dir, offset)
+            let disp = match offset_vec_opt {
+                .Some(v) => v
+                .None => bmo_v3_scale(dir, scalar_off)
+            }
+            let center = bmo_face_center(m, face)
             let dup = Vec.with_capacity<u32>(face.len())
             let dup_uv = Vec.new<[f32; 2]>()
-            let fuv = if fi < m.face_uvs.len() { m.face_uvs[fi].clone() } else { Vec.new<[f32; 2]>() }
             for j in 0..face.len() {
                 let v = face[j]
                 let p = m.positions[v.to_u64()]
+                let q = bmo_v3_add(bmo_v3_add(center, bmo_v3_scale(bmo_v3_sub(p, center), scale)), disp)
                 let nv = m.positions.len().to_u32()
-                m.positions.push(bmo_v3_add(p, disp))
+                m.positions.push(q)
                 dup.push(nv)
                 if fuv.len() == face.len() {
                     dup_uv.push(fuv[j])
@@ -1362,105 +1397,231 @@ priv fn bmo_op_extrude(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
                 new_sharp.push(m.face_sharp[fi])
             }
         }
-    } else {
-        let edge_use = std.BTreeMap.new<u64, u64>()
-        for fi in 0..m.faces.len() {
-            if !selected_faces[fi] {
+        m.faces = new_faces
+        m.face_uvs = new_uvs
+        m.face_mats = new_mats
+        m.face_sharp = new_sharp
+        return .Ok(())
+    }
+    let old_n = m.positions.len()
+    let in_region = Vec.filled<bool>(old_n, false)
+    let normals = Vec.filled<[f32; 3]>(old_n, [0.0f32, 0.0f32, 0.0f32])
+    let inward = Vec.filled<[f32; 3]>(old_n, [0.0f32, 0.0f32, 0.0f32])
+    let has_inward = Vec.filled<bool>(old_n, false)
+    let uses = std.BTreeMap.new<u64, u64>()
+    for fi in 0..m.faces.len() {
+        if !selected_faces[fi] {
+            continue
+        }
+        let face = m.faces[fi].clone()
+        let fnorm = bmo_face_normal(m, face)
+        let n = face.len()
+        for j in 0..n {
+            let v = face[j].to_u64()
+            in_region[v] = true
+            let old = normals[v]
+            normals[v] = bmo_v3_add(old, fnorm)
+            let a = face[j]
+            let b = face[(j + 1u64) % n]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let k = (lo.to_u64() << 32u64) | hi.to_u64()
+            let cnt = match uses.get_cloned(k) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            uses.insert(move k, move (cnt + 1u64))
+        }
+    }
+    let global_uses = std.BTreeMap.new<u64, u64>()
+    for fi in 0..m.faces.len() {
+        let face = m.faces[fi].clone()
+        let n = face.len()
+        for j in 0..n {
+            let a = face[j]
+            let b = face[(j + 1u64) % n]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let k = (lo.to_u64() << 32u64) | hi.to_u64()
+            let cnt = match global_uses.get_cloned(k) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            global_uses.insert(move k, move (cnt + 1u64))
+        }
+    }
+    let border = Vec.new<(u64, u64, u32, u32)>()
+    for fi in 0..m.faces.len() {
+        if !selected_faces[fi] {
+            continue
+        }
+        let face = m.faces[fi].clone()
+        let fnorm = bmo_face_normal(m, face)
+        let n = face.len()
+        for j in 0..n {
+            let a = face[j]
+            let b = face[(j + 1u64) % n]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let k = (lo.to_u64() << 32u64) | hi.to_u64()
+            let cnt = match uses.get_cloned(k) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            if cnt != 1u64 {
                 continue
             }
-            let face = m.faces[fi].clone()
-            let n = face.len()
-            if n >= 2u64 {
-                for j in 0..n {
-                    let a = face[j]
-                    let b = face[(j + 1u64) % n]
-                    let lo = if a < b { a } else { b }
-                    let hi = if a < b { b } else { a }
-                    let k = (lo.to_u64() << 32u64) | hi.to_u64()
-                    let cnt = match edge_use.get_cloned(k) {
-                        .Some(v) => v
-                        .None => 0u64
-                    }
-                    edge_use.insert(move k, move (cnt + 1u64))
+            let pa = m.positions[a.to_u64()]
+            let pb = m.positions[b.to_u64()]
+            let side = bmo_v3_norm_or(bmo_v3_cross(fnorm, bmo_v3_sub(pb, pa)), [0.0f32, 0.0f32, 0.0f32])
+            let half = bmo_v3_scale(side, 0.5f32)
+            let au = a.to_u64()
+            let bu = b.to_u64()
+            inward[au] = bmo_v3_add(inward[au], half)
+            has_inward[au] = true
+            inward[bu] = bmo_v3_add(inward[bu], half)
+            has_inward[bu] = true
+            border.push((fi, j, a, b))
+        }
+    }
+    let cap = !border.is_empty() && {
+        let all_open = true
+        for bi in 0..border.len() {
+            let a = border[bi].2
+            let b = border[bi].3
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let k = (lo.to_u64() << 32u64) | hi.to_u64()
+            match global_uses.get_cloned(k) {
+                .Some(v) => {
+                    if v != 1u64 { all_open = false }
                 }
+                .None => { all_open = false }
             }
         }
+        all_open
+    }
+    let cx = 0.0f64
+    let cy = 0.0f64
+    let cz = 0.0f64
+    let cc = 0u64
+    for v in 0..old_n {
+        if in_region[v] {
+            let p = m.positions[v]
+            cx += p[0].to_f64()
+            cy += p[1].to_f64()
+            cz += p[2].to_f64()
+            cc += 1u64
+        }
+    }
+    let center = if cc > 0u64 {
+        [(cx / cc.to_f64()).to_f32(), (cy / cc.to_f64()).to_f32(), (cz / cc.to_f64()).to_f32()]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    let delta = match offset_vec_opt {
+        .Some(v) => v
+        .None => {
+            let avg = [0.0f32, 0.0f32, 0.0f32]
+            for v in 0..old_n {
+                if in_region[v] {
+                    avg[0] += normals[v][0]
+                    avg[1] += normals[v][1]
+                    avg[2] += normals[v][2]
+                }
+            }
+            bmo_v3_scale(bmo_v3_norm_or(avg, [0.0f32, 0.0f32, 1.0f32]), scalar_off)
+        }
+    }
+    let copy = std.BTreeMap.new<u32, u32>()
+    for v in 0..old_n {
+        if !in_region[v] {
+            continue
+        }
+        let p = m.positions[v]
+        let rel = bmo_v3_sub(p, center)
+        let q = bmo_v3_add(bmo_v3_add(center, bmo_v3_scale(rel, scale)), delta)
+        if cap || has_inward[v] {
+            let idx = m.positions.len().to_u32()
+            m.positions.push(q)
+            copy.insert(v.to_u32(), idx)
+        } else {
+            m.positions[v] = q
+            copy.insert(v.to_u32(), v.to_u32())
+        }
+    }
+    let new_faces = Vec.new<Vec<u32>>()
+    let new_uvs = Vec.new<Vec<[f32; 2]>>()
+    let new_mats = Vec.new<i32>()
+    let new_sharp = Vec.new<bool>()
+    if cap {
         for fi in 0..m.faces.len() {
             if !selected_faces[fi] {
-                new_faces.push(m.faces[fi].clone())
-                if fi < m.face_uvs.len() {
-                    new_uvs.push(m.face_uvs[fi].clone())
-                } else {
-                    new_uvs.push(Vec.new<[f32; 2]>())
-                }
-                new_mats.push(m.face_mats[fi])
-                new_sharp.push(m.face_sharp[fi])
                 continue
             }
             let face = m.faces[fi].clone()
-            let fnorm = bmo_face_normal(m, face)
-            let dir = match axis_opt {
-                .Some(ax) => bmo_v3_norm_or(ax, [0.0f32, 0.0f32, 1.0f32])
-                .None => fnorm
-            }
-            let dup = Vec.with_capacity<u32>(face.len())
-            for j in 0..face.len() {
-                let v = face[j]
-                let nv = match old_to_new.get_cloned(v) {
-                    .Some(x) => x
-                    .None => {
-                        let p = m.positions[v.to_u64()]
-                        let vn = match axis_opt {
-                            .Some(_) => dir
-                            .None => vnormals[v.to_u64()]
-                        }
-                        let dd = bmo_v3_scale(vn, offset)
-                        let idx = m.positions.len().to_u32()
-                        m.positions.push(bmo_v3_add(p, dd))
-                        old_to_new.insert(move v, move idx)
-                        idx
-                    }
-                }
-                dup.push(nv)
-            }
             let fuv = if fi < m.face_uvs.len() { m.face_uvs[fi].clone() } else { Vec.new<[f32; 2]>() }
-            new_faces.push(dup.clone())
-            if m.has_uvs {
-                if fuv.len() == face.len() {
-                    new_uvs.push(fuv)
+            let n = face.len()
+            let rev = Vec.with_capacity<u32>(n)
+            let ruv = Vec.new<[f32; 2]>()
+            let k = n
+            while k > 0u64 {
+                k -= 1u64
+                rev.push(face[k])
+                if fuv.len() == n {
+                    ruv.push(fuv[k])
                 } else {
-                    new_uvs.push(Vec.new<[f32; 2]>())
+                    ruv.push([0.0f32, 0.0f32])
                 }
-            } else {
-                new_uvs.push(Vec.new<[f32; 2]>())
             }
+            new_faces.push(rev)
+            if m.has_uvs { new_uvs.push(ruv) } else { new_uvs.push(Vec.new<[f32; 2]>()) }
             new_mats.push(m.face_mats[fi])
             new_sharp.push(m.face_sharp[fi])
-            let n = face.len()
-            for j in 0..n {
-                let a = face[j]
-                let b = face[(j + 1u64) % n]
-                let lo = if a < b { a } else { b }
-                let hi = if a < b { b } else { a }
-                let k = (lo.to_u64() << 32u64) | hi.to_u64()
-                let cnt = match edge_use.get_cloned(k) {
-                    .Some(v) => v
-                    .None => 0u64
-                }
-                if cnt == 1u64 {
-                    let da = old_to_new.get_cloned(a).unwrap_or(a)
-                    let db = old_to_new.get_cloned(b).unwrap_or(b)
-                    new_faces.push([a, b, db, da])
-                    if m.has_uvs {
-                        new_uvs.push([[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]])
-                    } else {
-                        new_uvs.push(Vec.new<[f32; 2]>())
-                    }
-                    new_mats.push(m.face_mats[fi])
-                    new_sharp.push(m.face_sharp[fi])
-                }
-            }
         }
+    }
+    for fi in 0..m.faces.len() {
+        let face = m.faces[fi].clone()
+        let fuv = if fi < m.face_uvs.len() { m.face_uvs[fi].clone() } else { Vec.new<[f32; 2]>() }
+        if !selected_faces[fi] {
+            new_faces.push(face)
+            new_uvs.push(fuv)
+            new_mats.push(m.face_mats[fi])
+            new_sharp.push(m.face_sharp[fi])
+            continue
+        }
+        let nf = Vec.with_capacity<u32>(face.len())
+        for j in 0..face.len() {
+            let v = face[j]
+            let nv = match copy.get_cloned(v) {
+                .Some(x) => x
+                .None => v
+            }
+            nf.push(nv)
+        }
+        new_faces.push(nf)
+        if m.has_uvs && fuv.len() == face.len() {
+            new_uvs.push(fuv)
+        } else {
+            new_uvs.push(Vec.new<[f32; 2]>())
+        }
+        new_mats.push(m.face_mats[fi])
+        new_sharp.push(m.face_sharp[fi])
+    }
+    for bi in 0..border.len() {
+        let fi = border[bi].0
+        let a = border[bi].2
+        let b = border[bi].3
+        let na = match copy.get_cloned(a) { .Some(x)=>x, .None=>a }
+        let nb = match copy.get_cloned(b) { .Some(x)=>x, .None=>b }
+        new_faces.push([a, b, nb, na])
+        if m.has_uvs {
+            new_uvs.push([[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]])
+        } else {
+            new_uvs.push(Vec.new<[f32; 2]>())
+        }
+        new_mats.push(m.face_mats[fi])
+        new_sharp.push(m.face_sharp[fi])
     }
     m.faces = new_faces
     m.face_uvs = new_uvs
@@ -1513,6 +1674,20 @@ priv fn bmo_op_smooth(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
 }
 
 priv fn bmo_op_triangulate(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
+    let quad_method: str = match ba_commands.jv.str_at(op, "quad_method") {
+        .Some(v) => v
+        .None => "BEAUTY"
+    }
+    if !(quad_method == "BEAUTY" || quad_method == "FIXED" || quad_method == "ALTERNATE" || quad_method == "SHORT_EDGE" || quad_method == "LONG_EDGE") {
+        return .Err("invalid quad_method '${quad_method}'")
+    }
+    let ngon_method: str = match ba_commands.jv.str_at(op, "ngon_method") {
+        .Some(v) => v
+        .None => "BEAUTY"
+    }
+    if !(ngon_method == "BEAUTY" || ngon_method == "EAR_CLIP") {
+        return .Err("invalid ngon_method '${ngon_method}'")
+    }
     let mask = bmo_face_mask(m, op)
     let new_faces = Vec.new<Vec<u32>>()
     let new_uvs = Vec.new<Vec<[f32; 2]>>()
@@ -1529,10 +1704,96 @@ priv fn bmo_op_triangulate(mut m: BmMesh, op: std.json.Value) -> Result<(), str>
             new_sharp.push(m.face_sharp[fi])
             continue
         }
-        for j in 1u64..(n - 1u64) {
-            new_faces.push([face[0], face[j], face[j + 1u64]])
+        if n == 4u64 {
+            let p0 = m.positions[face[0].to_u64()]
+            let p1 = m.positions[face[1].to_u64()]
+            let p2 = m.positions[face[2].to_u64()]
+            let p3 = m.positions[face[3].to_u64()]
+            let d13 = bmo_v3_dist_sq(p1, p3) < bmo_v3_dist_sq(p0, p2)
+            let fnorm = bmo_face_normal(m, face)
+            let convex = true
+            let quad = [face[0], face[1], face[2], face[3]]
+            for j in 0..4u64 {
+                let a = m.positions[quad[j].to_u64()]
+                let b = m.positions[quad[(j + 1u64) % 4u64].to_u64()]
+                let c = m.positions[quad[(j + 2u64) % 4u64].to_u64()]
+                let cr = bmo_v3_cross(bmo_v3_sub(b, a), bmo_v3_sub(c, a))
+                if bmo_v3_dot(cr, fnorm) <= 0.0f64 {
+                    convex = false
+                    break
+                }
+            }
+            let alternate = if quad_method == "FIXED" {
+                false
+            } else if quad_method == "ALTERNATE" {
+                true
+            } else if quad_method == "SHORT_EDGE" {
+                d13
+            } else if quad_method == "LONG_EDGE" {
+                !d13
+            } else {
+                if convex {
+                    d13
+                } else {
+                    let tri_pts = Vec.with_capacity<ba_commands.math.Vec3>(4u64)
+                    for q in 0..4u64 {
+                        tri_pts.push(ba_commands.math.Vec3.from_f32(m.positions[quad[q].to_u64()]))
+                    }
+                    let tris = ba_commands.math.triangulate_polygon_3d(tri_pts.view_of())
+                    let use_alt = tris.len() > 0u64 && tris[0][2] == 3u32
+                    use_alt
+                }
+            }
+            if alternate {
+                new_faces.push([face[0], face[1], face[3]])
+                if m.has_uvs && fuv.len() == n {
+                    new_uvs.push([fuv[0], fuv[1], fuv[3]])
+                } else {
+                    new_uvs.push(Vec.new<[f32; 2]>())
+                }
+                new_mats.push(m.face_mats[fi])
+                new_sharp.push(m.face_sharp[fi])
+                new_faces.push([face[1], face[2], face[3]])
+                if m.has_uvs && fuv.len() == n {
+                    new_uvs.push([fuv[1], fuv[2], fuv[3]])
+                } else {
+                    new_uvs.push(Vec.new<[f32; 2]>())
+                }
+                new_mats.push(m.face_mats[fi])
+                new_sharp.push(m.face_sharp[fi])
+            } else {
+                new_faces.push([face[0], face[1], face[2]])
+                if m.has_uvs && fuv.len() == n {
+                    new_uvs.push([fuv[0], fuv[1], fuv[2]])
+                } else {
+                    new_uvs.push(Vec.new<[f32; 2]>())
+                }
+                new_mats.push(m.face_mats[fi])
+                new_sharp.push(m.face_sharp[fi])
+                new_faces.push([face[0], face[2], face[3]])
+                if m.has_uvs && fuv.len() == n {
+                    new_uvs.push([fuv[0], fuv[2], fuv[3]])
+                } else {
+                    new_uvs.push(Vec.new<[f32; 2]>())
+                }
+                new_mats.push(m.face_mats[fi])
+                new_sharp.push(m.face_sharp[fi])
+            }
+            continue
+        }
+        let pts = Vec.with_capacity<ba_commands.math.Vec3>(n)
+        for j in 0..n {
+            pts.push(ba_commands.math.Vec3.from_f32(m.positions[face[j].to_u64()]))
+        }
+        let tris = ba_commands.math.triangulate_polygon_3d(pts.view_of())
+        for ti in 0..tris.len() {
+            let t = tris[ti]
+            let a = t[0].to_u64()
+            let b = t[1].to_u64()
+            let c = t[2].to_u64()
+            new_faces.push([face[a], face[b], face[c]])
             if m.has_uvs && fuv.len() == n {
-                new_uvs.push([fuv[0], fuv[j], fuv[j + 1u64]])
+                new_uvs.push([fuv[a], fuv[b], fuv[c]])
             } else {
                 new_uvs.push(Vec.new<[f32; 2]>())
             }
@@ -2099,195 +2360,1044 @@ priv fn bmo_op_set_smooth_shading(mut m: BmMesh, op: std.json.Value) -> Result<(
     .Ok(())
 }
 
-priv fn bmo_vertex_bevel(mut m: BmMesh, selected: Vec<bool>, width: f32) -> Result<(), str> {
-    let w = if width < 0.0f32 { -width } else { width }
-    if w == 0.0f32 {
-        return .Ok(())
+@derive(Copy)
+priv struct BV3 {
+    x: f32
+    y: f32
+    z: f32
+}
+
+priv fn BV3.new(x: f32, y: f32, z: f32) -> BV3 {
+    BV3 { x: x, y: y, z: z }
+}
+
+priv fn BV3.zero() -> BV3 { BV3.new(0.0f32, 0.0f32, 0.0f32) }
+
+priv fn BV3.from_arr(a: [f32; 3]) -> BV3 { BV3.new(a[0], a[1], a[2]) }
+
+priv fn BV3.to_arr(v: BV3) -> [f32; 3] { [v.x, v.y, v.z] }
+
+priv fn BV3.add(a: BV3, b: BV3) -> BV3 { BV3.new(a.x + b.x, a.y + b.y, a.z + b.z) }
+
+priv fn BV3.sub(a: BV3, b: BV3) -> BV3 { BV3.new(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+priv fn BV3.scale(a: BV3, s: f32) -> BV3 { BV3.new(a.x * s, a.y * s, a.z * s) }
+
+priv fn BV3.dot(a: BV3, b: BV3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+priv fn BV3.cross(a: BV3, b: BV3) -> BV3 {
+    BV3.new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+priv fn BV3.length_sq(a: BV3) -> f32 { a.x * a.x + a.y * a.y + a.z * a.z }
+
+priv fn BV3.length(a: BV3) -> f32 { std.f32.sqrt(a.length_sq()) }
+
+priv fn BV3.distance(a: BV3, b: BV3) -> f32 { a.sub(b).length() }
+
+priv fn BV3.lerp(a: BV3, b: BV3, t: f32) -> BV3 {
+    BV3.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+}
+
+priv fn BV3.normalize_or_zero(a: BV3) -> BV3 {
+    let l = a.length()
+    if l <= 1e-12f32 {
+        return BV3.zero()
     }
-    let n = m.positions.len()
-    let adj = bmo_build_adjacency(m)
-    let cuts = std.BTreeMap.new<u64, u32>()
-    for v in 0..n {
-        if !selected[v] {
+    BV3.new(a.x / l, a.y / l, a.z / l)
+}
+
+priv fn bm_uv_lerp(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+priv fn bm_uv_add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0] + b[0], a[1] + b[1]]
+}
+
+priv fn bm_uv_sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+priv fn bm_uv_scale(a: [f32; 2], s: f32) -> [f32; 2] {
+    [a[0] * s, a[1] * s]
+}
+
+priv fn bm_pair_key(a: u64, b: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo << 32u64) | (hi & 0xffffffffu64)
+}
+
+priv fn bm_dir_key(a: u64, b: u64) -> u64 {
+    (a << 32u64) | (b & 0xffffffffu64)
+}
+
+priv struct BmbProfile {
+    arcs: std.BTreeMap<(u64, u64, u64), Vec<u64>>
+    width: f32
+    segments: u64
+    clamp: bool
+    curve: f32
+}
+
+@derive(Copy)
+priv struct BmbCorner {
+    vertex: u64
+    uv: [f32; 2]
+}
+
+priv struct BmbFace {
+    corners: Vec<BmbCorner>
+    material: i32
+    sharp: bool
+}
+
+priv struct BmbMesh {
+    positions: Vec<BV3>
+    faces: Vec<BmbFace>
+}
+
+priv fn BmbProfile.cut(prof: BmbProfile, from: BV3, to: BV3) -> f32 {
+    let distance = from.distance(to)
+    if distance == 0.0f32 {
+        return 0.0f32
+    }
+    let limit: f32 = if prof.clamp { 0.49f32 } else { std.f32.MAX }
+    std.f32.min(prof.width / distance, limit)
+}
+
+priv fn BmbProfile.arc(
+    mut prof: BmbProfile,
+    mut mesh: BmbMesh,
+    a: BmbCorner,
+    b: BmbCorner,
+    v: u64,
+    mut owner: Vec<u64>,
+) -> Vec<BmbCorner> {
+    let lo: u64 = if a.vertex <= b.vertex { a.vertex } else { b.vertex }
+    let hi: u64 = if a.vertex <= b.vertex { b.vertex } else { a.vertex }
+    let akey = (lo, hi, v)
+    let cached = prof.arcs.get_cloned(akey)
+    let arc: Vec<u64> = match cached {
+        .Some(x) => x
+        .None => {
+            let built = Vec.new<u64>()
+            let start_p: BV3 = mesh.positions[lo]
+            let end_p: BV3 = mesh.positions[hi]
+            let corner_p: BV3 = mesh.positions[v]
+            let j: u64 = 1u64
+            while j < prof.segments {
+                let t = j.to_f32() / prof.segments.to_f32()
+                let p = bmb_superellipse_pos(start_p, end_p, corner_p, t, prof.curve)
+                owner.push(v)
+                let idx = mesh.positions.len()
+                mesh.positions.push(p)
+                built.push(idx)
+                j += 1u64
+            }
+            prof.arcs.insert(akey, move built)
+            match prof.arcs.get_cloned(akey) {
+                .Some(x) => x
+                .None => Vec.new<u64>()
+            }
+        }
+    }
+    let row = Vec.new<BmbCorner>()
+    row.push(a)
+    let j: u64 = 1u64
+    while j < prof.segments {
+        let t = j.to_f32() / prof.segments.to_f32()
+        let at: u64 = if a.vertex < b.vertex { j - 1u64 } else { prof.segments - j - 1u64 }
+        row.push(BmbCorner { vertex: arc[at], uv: bm_uv_lerp(a.uv, b.uv, t) })
+        j += 1u64
+    }
+    row.push(b)
+    row
+}
+
+priv fn bmb_superellipse_xy(t: f32, profile: f32) -> (f32, f32) {
+    let p = std.f32.clamp(profile, 0.0f32, 1.0f32)
+    if t <= 0.0f32 {
+        return (0.0f32, 1.0f32)
+    }
+    if t >= 1.0f32 {
+        return (1.0f32, 0.0f32)
+    }
+    if p >= 0.9999f32 {
+        if t < 0.5f32 {
+            return (2.0f32 * t, 1.0f32)
+        } else if t > 0.5f32 {
+            return (1.0f32, 2.0f32 * (1.0f32 - t))
+        } else {
+            return (1.0f32, 1.0f32)
+        }
+    }
+    if p <= 0.0001f32 {
+        if t < 0.5f32 {
+            return (0.0f32, 1.0f32 - 2.0f32 * t)
+        } else if t > 0.5f32 {
+            return (2.0f32 * (t - 0.5f32), 0.0f32)
+        } else {
+            return (0.0f32, 0.0f32)
+        }
+    }
+    let r: f32 = if p <= 0.5f32 { 4.0f32 * p } else { 1.0f32 / (1.0f32 - p) }
+    let theta = t * std.f32.HALF_PI
+    let exp = 2.0f32 / r
+    (std.f32.pow(std.f32.sin(theta), exp), std.f32.pow(std.f32.cos(theta), exp))
+}
+
+priv fn bmb_superellipse_pos(
+    start: BV3,
+    end: BV3,
+    corner: BV3,
+    t: f32,
+    profile: f32,
+) -> BV3 {
+    let st = bmb_superellipse_xy(t, profile)
+    let x = st.0
+    let y = st.1
+    corner
+        .add(start.sub(corner).scale(1.0f32 - x))
+        .add(end.sub(corner).scale(1.0f32 - y))
+}
+
+priv fn bmb_corner_dome_height(profile: f32) -> f32 {
+    let xy = bmb_superellipse_xy(0.5f32, profile)
+    std.f32.clamp((xy.0 + xy.1) - 1.0f32, -1.0f32, 1.0f32)
+}
+
+priv fn bmb_clamp_offset(step: BV3, axis: BV3, fraction: f32, offset: f32) -> f32 {
+    let projected = step.dot(axis)
+    if projected > 0.0f32 {
+        return std.f32.min(offset, fraction * axis.length_sq() / projected)
+    }
+    offset
+}
+
+priv fn bmb_face_area(face: BmbFace, p: [BV3]) -> BV3 {
+    let origin: BV3 = p[face.corners[0].vertex]
+    let n = face.corners.len()
+    let acc: BV3 = BV3.zero()
+    let i: u64 = 0u64
+    while i < n {
+        let a: BmbCorner = face.corners[i]
+        let b: BmbCorner = face.corners[(i + 1u64) % n]
+        acc = acc.add(p[a.vertex].sub(origin).cross(p[b.vertex].sub(origin)))
+        i += 1u64
+    }
+    acc
+}
+
+priv fn bmb_cut_with(
+    prof: BmbProfile,
+    cuts: std.BTreeMap<u64, u64>,
+    positions: [BV3],
+    v: u64,
+    b: BmbCorner,
+    u: BmbCorner,
+) -> Option<BmbCorner> {
+    let key = bm_dir_key(v, u.vertex)
+    match cuts.get_cloned(key) {
+        .Some(vx) => {
+            let p: BV3 = positions[v]
+            let t = prof.cut(p, positions[u.vertex])
+            .Some(BmbCorner { vertex: vx, uv: bm_uv_lerp(b.uv, u.uv, t) })
+        }
+        .None => .None
+    }
+}
+
+priv fn bmb_miter(
+    mut mesh: BmbMesh,
+    prof: BmbProfile,
+    a: BmbCorner,
+    b: BmbCorner,
+    c: BmbCorner,
+    p: BV3,
+    normal: BV3,
+    center: BV3,
+    v: u64,
+    mut owner: Vec<u64>,
+) -> BmbCorner {
+    let l = mesh.positions[a.vertex].sub(p)
+    let r = mesh.positions[c.vertex].sub(p)
+    let bisector = normal
+        .cross(r.normalize_or_zero().sub(l.normalize_or_zero()))
+        .scale(0.5f32)
+    let step = bisector.scale(1.0f32 / std.f32.max(bisector.length_sq(), 1e-8f32))
+    let offset = prof.width
+    if prof.clamp {
+        offset = bmb_clamp_offset(step, l, 0.49f32, offset)
+        offset = bmb_clamp_offset(step, r, 0.49f32, offset)
+        offset = bmb_clamp_offset(step, center.sub(p), 0.9f32, offset)
+        offset = std.f32.min(offset, 0.49f32 * std.f32.min(l.length(), r.length()))
+    }
+    let delta = step.scale(offset)
+    let l_len = l.length()
+    let r_len = r.length()
+    let tl = if l_len > 1e-8f32 {
+        std.f32.clamp(delta.dot(l) / (l_len * l_len), 0.0f32, 0.5f32)
+    } else {
+        0.0f32
+    }
+    let tr = if r_len > 1e-8f32 {
+        std.f32.clamp(delta.dot(r) / (r_len * r_len), 0.0f32, 0.5f32)
+    } else {
+        0.0f32
+    }
+    let miter_uv = bm_uv_add(
+        bm_uv_add(b.uv, bm_uv_scale(bm_uv_sub(a.uv, b.uv), tl)),
+        bm_uv_scale(bm_uv_sub(c.uv, b.uv), tr))
+    let vx = mesh.positions.len()
+    mesh.positions.push(p.add(delta))
+    owner.push(v)
+    BmbCorner { vertex: vx, uv: miter_uv }
+}
+
+priv fn bmb_phase_score(
+    positions: [BV3],
+    ring: [BmbCorner],
+    k: u64,
+    segments: u64,
+    total: u64,
+    ph: u64,
+) -> f32 {
+    let s: f32 = 0.0f32
+    let sec: u64 = 0u64
+    while sec < k {
+        let idx = (ph + sec * segments) % total
+        let prev = (idx + total - 1u64) % total
+        let nxt = (idx + 1u64) % total
+        let d1 = positions[ring[idx].vertex]
+            .sub(positions[ring[prev].vertex])
+            .normalize_or_zero()
+        let d2 = positions[ring[nxt].vertex]
+            .sub(positions[ring[idx].vertex])
+            .normalize_or_zero()
+        s = s + (1.0f32 - d1.dot(d2))
+        sec += 1u64
+    }
+    s
+}
+
+priv fn bmb_rotated_corners(move v: Vec<BmbCorner>, n: u64) -> Vec<BmbCorner> {
+    let len = v.len()
+    if len == 0u64 {
+        return v
+    }
+    let shift = n % len
+    if shift == 0u64 {
+        return v
+    }
+    let out = Vec.with_capacity<BmbCorner>(len)
+    let i: u64 = shift
+    while i < len {
+        out.push(v[i])
+        i += 1u64
+    }
+    let i: u64 = 0u64
+    while i < shift {
+        out.push(v[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn bmb_cap_corners(
+    mut mesh: BmbMesh,
+    owner: [u64],
+    segments: u64,
+    curve: f32,
+) -> Result<(), str> {
+    let boundary = std.BTreeMap.new<u64, (BmbCorner, u64)>()
+    let fi0: u64 = 0u64
+    while fi0 < mesh.faces.len() {
+        let f = mesh.faces[fi0].clone()
+        let n = f.corners.len()
+        let ci: u64 = 0u64
+        while ci < n {
+            let ni = (ci + 1u64) % n
+            let a: BmbCorner = f.corners[ci]
+            let b: BmbCorner = f.corners[ni]
+            if owner[a.vertex] == owner[b.vertex] {
+                let rev = bm_dir_key(b.vertex, a.vertex)
+                match boundary.remove(rev) {
+                    .None => {
+                        boundary.insert(bm_dir_key(a.vertex, b.vertex), (a, fi0))
+                    }
+                    .Some(_) => {}
+                }
+            }
+            ci += 1u64
+        }
+        fi0 += 1u64
+    }
+    let next = std.BTreeMap.new<u64, (u64, BmbCorner, u64)>()
+    for ent in boundary.entries_cloned() {
+        let key = ent.0
+        let from = key >> 32u64
+        let to = key & 0xffffffffu64
+        let c = ent.1.0
+        let i = ent.1.1
+        match next.get_cloned(from) {
+            .Some(_) => return .Err("branched bevel corner"),
+            .None => {}
+        }
+        next.insert(from, (to, c, i))
+    }
+    while !next.is_empty() {
+        let ks = next.keys_cloned()
+        if ks.len() == 0u64 {
+            break
+        }
+        let v = ks[0]
+        let firstv = match next.get_cloned(v) {
+            .Some(x) => x,
+            .None => { next.remove(v); continue }
+        }
+        let face_idx = firstv.2
+        let at = v
+        let ring = Vec.new<BmbCorner>()
+        let done = false
+        while !done {
+            match next.remove(at) {
+                .Some(item) => {
+                    let to = item.0
+                    let c = item.1
+                    ring.push(c)
+                    at = to
+                    if at == v {
+                        done = true
+                    }
+                }
+                .None => {
+                    done = true
+                }
+            }
+        }
+        if at != v || ring.len() < 3u64 {
             continue
         }
-        let nbrs = adj[v].clone()
-        for j in 0..nbrs.len() {
-            let wv = nbrs[j]
-            let key = (v << 32u64) | wv.to_u64()
-            if cuts.contains(key) {
-                continue
+        ring.reverse()
+        let orig_v = owner[ring[0].vertex]
+        let template_face: BmbFace = mesh.faces[face_idx].clone()
+        let total = ring.len()
+        if segments < 2u64 || total < 3u64 * segments || (total % segments) != 0u64 {
+            mesh.faces.push(BmbFace { corners: ring, material: template_face.material, sharp: template_face.sharp })
+            continue
+        }
+        let k = total / segments
+        let best_phase: u64 = 0u64
+        let mut_phase = best_phase
+        let best_score = bmb_phase_score(mesh.positions.view_of(), ring.view_of(), k, segments, total, 0u64)
+        let mut_score = best_score
+        let ph: u64 = 1u64
+        while ph < segments {
+            let sc = bmb_phase_score(mesh.positions.view_of(), ring.view_of(), k, segments, total, ph)
+            if !(sc < mut_score) {
+                mut_score = sc
+                mut_phase = ph
             }
-            let pv = m.positions[v]
-            let pw = m.positions[wv.to_u64()]
-            let dir = bmo_v3_norm_or(bmo_v3_sub(pw, pv), [0.0f32, 0.0f32, 0.0f32])
-            let np = bmo_v3_add(pv, bmo_v3_scale(dir, w))
-            let idx = m.positions.len().to_u32()
-            m.positions.push(np)
-            cuts.insert(move key, move idx)
+            ph += 1u64
+        }
+        let rr = bmb_rotated_corners(move ring, mut_phase)
+        ring = move rr
+        let orig_pos: BV3 = mesh.positions[orig_v]
+        let dome_h = bmb_corner_dome_height(curve)
+        let inv_total = 1.0f32 / total.to_f32()
+        let mut_ring_center = BV3.zero()
+        for c in ring {
+            mut_ring_center = mut_ring_center.add(mesh.positions[c.vertex])
+        }
+        let ring_center = mut_ring_center.scale(inv_total)
+        let mut_corner_mean = BV3.zero()
+        let si: u64 = 0u64
+        while si < k {
+            mut_corner_mean = mut_corner_mean.add(mesh.positions[ring[si * segments].vertex])
+            si += 1u64
+        }
+        let corner_mean = mut_corner_mean.scale(1.0f32 / k.to_f32())
+        let apex_linear = corner_mean.lerp(orig_pos, std.f32.clamp(dome_h, 0.0f32, 1.0f32))
+        let apex_pos = if dome_h < 0.0f32 {
+            ring_center.lerp(corner_mean, 1.0f32 + dome_h)
+        } else {
+            apex_linear
+        }
+        let mut_uv_sum = [0.0f32, 0.0f32]
+        for c in ring {
+            mut_uv_sum = bm_uv_add(mut_uv_sum, c.uv)
+        }
+        let ring_uv = bm_uv_scale(mut_uv_sum, inv_total)
+        let ring_v_sources = Vec.with_capacity<(u64, f32)>(ring.len())
+        let rvi: u64 = 0u64
+        while rvi < ring.len() {
+            ring_v_sources.push((ring[rvi].vertex, inv_total))
+            rvi += 1u64
+        }
+        if (segments % 2u64) == 0u64 {
+            let h = segments / 2u64
+            let apex_v = mesh.positions.len()
+            mesh.positions.push(apex_pos)
+            let apex = BmbCorner { vertex: apex_v, uv: ring_uv }
+            let spokes = Vec.with_capacity<Vec<BmbCorner>>(k)
+            let s: u64 = 0u64
+            while s < k {
+                let mid_idx = s * segments + h
+                let mid_c: BmbCorner = ring[mid_idx]
+                let mid_p: BV3 = mesh.positions[mid_c.vertex]
+                let spoke = Vec.with_capacity<BmbCorner>(h + 1u64)
+                spoke.push(mid_c)
+                let j: u64 = 1u64
+                while j < h {
+                    let t = j.to_f32() / h.to_f32()
+                    let linear = mid_p.lerp(apex_pos, t)
+                    let bulge = std.f32.sin(t * std.f32.PI)
+                        * 0.25f32
+                        * std.f32.max(dome_h, 0.0f32)
+                    let p = linear.lerp(orig_pos, bulge)
+                    let vx = mesh.positions.len()
+                    mesh.positions.push(p)
+                    let uv = bm_uv_lerp(mid_c.uv, apex.uv, t)
+                    spoke.push(BmbCorner { vertex: vx, uv: uv })
+                    j += 1u64
+                }
+                spoke.push(apex)
+                spokes.push(spoke)
+                s += 1u64
+            }
+            let s: u64 = 0u64
+            while s < k {
+                let prev_s = (s + k - 1u64) % k
+                let c_idx = s * segments
+                let grid = Vec.with_capacity<Vec<BmbCorner>>(h + 1u64)
+                let z: u64 = 0u64
+                while z <= h {
+                    let inner = Vec.with_capacity<BmbCorner>(h + 1u64)
+                    grid.push(move inner)
+                    z += 1u64
+                }
+                let u: u64 = 0u64
+                while u <= h {
+                    let vv: u64 = 0u64
+                    while vv <= h {
+                        let cell: BmbCorner = if vv == 0u64 {
+                            let idx = (c_idx + u) % total
+                            ring[idx]
+                        } else if u == 0u64 {
+                            let idx = (c_idx + total - vv) % total
+                            ring[idx]
+                        } else if u == h {
+                            spokes[s][vv]
+                        } else if vv == h {
+                            spokes[prev_s][u]
+                        } else {
+                            let fu = u.to_f32() / h.to_f32()
+                            let fv = vv.to_f32() / h.to_f32()
+                            let p00: BV3 = mesh.positions[ring[c_idx].vertex]
+                            let p10: BV3 = mesh.positions[spokes[s][0].vertex]
+                            let p01: BV3 = mesh.positions[spokes[prev_s][0].vertex]
+                            let p11 = apex_pos
+                            let pu0: BV3 = mesh.positions[ring[(c_idx + u) % total].vertex]
+                            let pu1: BV3 = mesh.positions[spokes[prev_s][u].vertex]
+                            let p0v: BV3 = mesh.positions[ring[(c_idx + total - vv) % total].vertex]
+                            let p1v: BV3 = mesh.positions[spokes[s][vv].vertex]
+                            let coons = pu0
+                                .scale(1.0f32 - fv)
+                                .add(pu1.scale(fv))
+                                .add(p0v.scale(1.0f32 - fu))
+                                .add(p1v.scale(fu))
+                                .sub(
+                                    p00.scale((1.0f32 - fu) * (1.0f32 - fv))
+                                        .add(p10.scale(fu * (1.0f32 - fv)))
+                                        .add(p01.scale((1.0f32 - fu) * fv))
+                                        .add(p11.scale(fu * fv)),
+                                )
+                            let uv00: [f32; 2] = ring[c_idx].uv
+                            let uv10: [f32; 2] = spokes[s][0].uv
+                            let uv01: [f32; 2] = spokes[prev_s][0].uv
+                            let uv11: [f32; 2] = apex.uv
+                            let uvu0: [f32; 2] = ring[(c_idx + u) % total].uv
+                            let uvu1: [f32; 2] = spokes[prev_s][u].uv
+                            let uv0v: [f32; 2] = ring[(c_idx + total - vv) % total].uv
+                            let uv1v: [f32; 2] = spokes[s][vv].uv
+                            let coons_uv = bm_uv_sub(
+                                bm_uv_add(
+                                    bm_uv_add(
+                                        bm_uv_scale(uvu0, 1.0f32 - fv),
+                                        bm_uv_scale(uvu1, fv)),
+                                    bm_uv_add(
+                                        bm_uv_scale(uv0v, 1.0f32 - fu),
+                                        bm_uv_scale(uv1v, fu))),
+                                bm_uv_add(
+                                    bm_uv_add(
+                                        bm_uv_scale(uv00, (1.0f32 - fu) * (1.0f32 - fv)),
+                                        bm_uv_scale(uv10, fu * (1.0f32 - fv))),
+                                    bm_uv_add(
+                                        bm_uv_scale(uv01, (1.0f32 - fu) * fv),
+                                        bm_uv_scale(uv11, fu * fv))))
+                            let vx = mesh.positions.len()
+                            mesh.positions.push(coons)
+                            BmbCorner { vertex: vx, uv: coons_uv }
+                        }
+                        grid[u].push(cell)
+                        vv += 1u64
+                    }
+                    u += 1u64
+                }
+                let u2: u64 = 0u64
+                while u2 < h {
+                    let vv2: u64 = 0u64
+                    while vv2 < h {
+                        let cs = Vec.with_capacity<BmbCorner>(4u64)
+                        cs.push(grid[u2][vv2])
+                        cs.push(grid[u2 + 1u64][vv2])
+                        cs.push(grid[u2 + 1u64][vv2 + 1u64])
+                        cs.push(grid[u2][vv2 + 1u64])
+                        mesh.faces.push(BmbFace { corners: cs, material: template_face.material, sharp: template_face.sharp })
+                        vv2 += 1u64
+                    }
+                    u2 += 1u64
+                }
+                s += 1u64
+            }
+        } else {
+            let rings = segments / 2u64
+            let prev_ring = ring.clone()
+            let r: u64 = 1u64
+            while r <= rings {
+                let t = r.to_f32() / (rings.to_f32() + 0.5f32)
+                let next_ring = Vec.with_capacity<BmbCorner>(prev_ring.len())
+                let m = prev_ring.len()
+                let idx: u64 = 0u64
+                while idx < m {
+                    let c_prev: BmbCorner = prev_ring[idx]
+                    let p_prev: BV3 = mesh.positions[c_prev.vertex]
+                    let denom = 1.0f32 - (r - 1u64).to_f32() / (rings.to_f32() + 0.5f32)
+                    let ratio = std.f32.clamp(denom, 1e-4f32, 1.0f32)
+                    let p_lin = p_prev.lerp(apex_pos, t / ratio)
+                    let bulge = std.f32.sin(t * std.f32.PI)
+                        * 0.2f32
+                        * std.f32.max(dome_h, 0.0f32)
+                    let p_cur = p_lin.lerp(orig_pos, bulge)
+                    let vx = mesh.positions.len()
+                    mesh.positions.push(p_cur)
+                    let uv = bm_uv_lerp(c_prev.uv, ring_uv, t)
+                    next_ring.push(BmbCorner { vertex: vx, uv: uv })
+                    idx += 1u64
+                }
+                let idx2: u64 = 0u64
+                while idx2 < m {
+                    let ni = (idx2 + 1u64) % m
+                    let cs = Vec.with_capacity<BmbCorner>(4u64)
+                    cs.push(prev_ring[idx2])
+                    cs.push(prev_ring[ni])
+                    cs.push(next_ring[ni])
+                    cs.push(next_ring[idx2])
+                    mesh.faces.push(BmbFace { corners: cs, material: template_face.material, sharp: template_face.sharp })
+                    idx2 += 1u64
+                }
+                prev_ring = move next_ring
+                r += 1u64
+            }
+            mesh.faces.push(BmbFace { corners: prev_ring, material: template_face.material, sharp: template_face.sharp })
         }
     }
-    let new_faces = Vec.new<Vec<u32>>()
-    let new_uvs = Vec.new<Vec<[f32; 2]>>()
-    let new_mats = Vec.new<i32>()
-    let new_sharp = Vec.new<bool>()
-    let hole_edges = std.BTreeMap.new<u32, Vec<(u32, u32)>>()
+    .Ok(())
+}
+
+priv fn bmb_bevel(
+    mut m: BmMesh,
+    width_in: f32,
+    segments_in: u64,
+    profile_in: f32,
+    clamp: bool,
+    vertex_mode: bool,
+    edge_keys: Vec<u64>,
+    selected_verts: Vec<bool>,
+) -> Result<(), str> {
+    let width = if width_in < 0.0f32 { -width_in } else { width_in }
+    if !std.f32.is_finite(width) || !std.f32.is_finite(profile_in) || segments_in < 1u64 || segments_in > 32u64 {
+        return .Err("invalid bevel parameters")
+    }
+    if profile_in < 0.0f32 || profile_in > 1.0f32 {
+        return .Err("invalid bevel profile")
+    }
+    if width == 0.0f32 {
+        return .Ok(())
+    }
+    let profile = BmbProfile {
+        arcs: std.BTreeMap.new<(u64, u64, u64), Vec<u64>>()
+        width: width
+        segments: segments_in
+        clamp: clamp
+        curve: profile_in
+    }
+    let bm_has_uvs = m.has_uvs
+    let bm = BmbMesh { positions: Vec.new<BV3>(), faces: Vec.new<BmbFace>() }
+    for p in m.positions {
+        bm.positions.push(BV3.from_arr(p))
+    }
     for fi in 0..m.faces.len() {
         let face = m.faces[fi].clone()
         let fuv = if fi < m.face_uvs.len() { m.face_uvs[fi].clone() } else { Vec.new<[f32; 2]>() }
-        let has_fuv = fuv.len() == face.len()
-        let flen = face.len()
-        if flen < 3u64 {
-            continue
+        let cs = Vec.with_capacity<BmbCorner>(face.len())
+        for j in 0..face.len() {
+            let uv = if fuv.len() == face.len() { fuv[j] } else { [0.0f32, 0.0f32] }
+            cs.push(BmbCorner { vertex: face[j].to_u64(), uv: uv })
         }
-        let nf = Vec.new<u32>()
-        let nuv = Vec.new<[f32; 2]>()
-        for j in 0..flen {
-            let v = face[j]
-            let prev = face[(j + flen - 1u64) % flen]
-            let next = face[(j + 1u64) % flen]
-            let vi = v.to_u64()
-            if vi < selected.len() && selected[vi] {
-                let kp = (vi << 32u64) | prev.to_u64()
-                let kn = (vi << 32u64) | next.to_u64()
-                let cp = match cuts.get_cloned(kp) {
-                    .Some(x) => x
-                    .None => prev
-                }
-                let cn = match cuts.get_cloned(kn) {
-                    .Some(x) => x
-                    .None => next
-                }
-                nf.push(cp)
-                nf.push(cn)
-                if has_fuv {
-                    nuv.push(fuv[j])
-                    nuv.push(fuv[j])
-                }
-                match hole_edges.get_view(v) {
-                    .Some(list) => {
-                        let nl = list.to_owned()
-                        nl.push((cp, cn))
-                        hole_edges.insert(move v, move nl)
+        bm.faces.push(BmbFace { corners: cs, material: m.face_mats[fi], sharp: m.face_sharp[fi] })
+    }
+    let selected = std.BTreeMap.new<u64, bool>()
+    let boundary_selected = std.BTreeMap.new<u64, bool>()
+    let incidence = std.BTreeMap.new<u64, u64>()
+    let fi0: u64 = 0u64
+    while fi0 < bm.faces.len() {
+        let f = bm.faces[fi0].clone()
+        let n = f.corners.len()
+        let ci: u64 = 0u64
+        while ci < n {
+            let a: BmbCorner = f.corners[ci]
+            let b: BmbCorner = f.corners[(ci + 1u64) % n]
+            let k = bm_pair_key(a.vertex, b.vertex)
+            let prev = match incidence.get_cloned(k) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            incidence.insert(k, prev + 1u64)
+            ci += 1u64
+        }
+        fi0 += 1u64
+    }
+    if !vertex_mode {
+        for i in 0..edge_keys.len() {
+            let k = edge_keys[i]
+            match incidence.get_cloned(k) {
+                .Some(cnt) => {
+                    if cnt == 2u64 {
+                        selected.insert(k, true)
+                    } else if cnt == 1u64 {
+                        selected.insert(k, true)
+                        boundary_selected.insert(k, true)
                     }
-                    .None => {
-                        let nl = Vec.new<(u32, u32)>()
-                        nl.push((cp, cn))
-                        hole_edges.insert(move v, move nl)
-                    }
                 }
-            } else {
-                nf.push(v)
-                if has_fuv {
-                    nuv.push(fuv[j])
-                }
+                .None => {}
             }
         }
-        if nf.len() >= 3u64 {
-            new_faces.push(nf)
-            if m.has_uvs {
-                new_uvs.push(nuv)
-            } else {
-                new_uvs.push(Vec.new<[f32; 2]>())
+        if selected.len() == 0u64 {
+            return .Ok(())
+        }
+    }
+    let degree = Vec.filled<u64>(bm.positions.len(), 0u64)
+    let sel_keys = selected.keys_cloned()
+    for ki in 0..sel_keys.len() {
+        let k = sel_keys[ki]
+        let a = k >> 32u64
+        let b = k & 0xffffffffu64
+        degree[a] += 1u64
+        degree[b] += 1u64
+    }
+    let cuts = std.BTreeMap.new<u64, u64>()
+    let fi1: u64 = 0u64
+    while fi1 < bm.faces.len() {
+        let f = bm.faces[fi1].clone()
+        let n = f.corners.len()
+        let i: u64 = 0u64
+        while i < n {
+            let a: BmbCorner = f.corners[(i + n - 1u64) % n]
+            let b: BmbCorner = f.corners[i]
+            let c: BmbCorner = f.corners[(i + 1u64) % n]
+            let prev = selected.contains(bm_pair_key(a.vertex, b.vertex))
+            let next = selected.contains(bm_pair_key(b.vertex, c.vertex))
+            let b_sel = vertex_mode && selected_verts[b.vertex]
+            if (!prev && next) || b_sel {
+                cuts.insert(bm_dir_key(b.vertex, a.vertex), 0u64)
             }
-            new_mats.push(m.face_mats[fi])
-            new_sharp.push(m.face_sharp[fi])
+            if (prev && !next) || b_sel {
+                cuts.insert(bm_dir_key(b.vertex, c.vertex), 0u64)
+            }
+            i += 1u64
         }
+        fi1 += 1u64
     }
-    let hkeys = Vec.new<u32>()
-    for v in 0..n {
-        if selected[v] {
-            hkeys.push(v.to_u32())
-        }
+    let owner = Vec.with_capacity<u64>(bm.positions.len())
+    let oi: u64 = 0u64
+    while oi < bm.positions.len() {
+        owner.push(oi)
+        oi += 1u64
     }
-    for ki in 0..hkeys.len() {
-        let v = hkeys[ki]
-        let edges_opt = hole_edges.get_view(v)
-        let edges = match edges_opt {
-            .Some(e) => e.clone()
-            .None => continue
+    let cut_keys = cuts.keys_cloned()
+    for ki in 0..cut_keys.len() {
+        let k = cut_keys[ki]
+        let v = k >> 32u64
+        let u = k & 0xffffffffu64
+        let p: BV3 = bm.positions[v]
+        let q: BV3 = bm.positions[u]
+        let t = profile.cut(p, q)
+        let point = bm.positions.len()
+        bm.positions.push(p.lerp(q, t))
+        cuts.insert(k, point)
+        owner.push(v)
+    }
+    let old_faces: Vec<BmbFace> = bm.faces.clone()
+    bm.faces = Vec.new<BmbFace>()
+    let rails = std.BTreeMap.new<u64, (BmbCorner, BmbCorner)>()
+    let generated = Vec.new<BmbFace>()
+    let boundary_orig_corners = std.BTreeMap.new<u64, (BmbCorner, BmbCorner)>()
+    let face_idx: u64 = 0u64
+    for face in old_faces {
+        let n = face.corners.len()
+        let mut_center = BV3.zero()
+        let ci0: u64 = 0u64
+        while ci0 < n {
+            mut_center = mut_center.add(bm.positions[face.corners[ci0].vertex])
+            ci0 += 1u64
         }
-        if edges.len() == 0u64 {
-            continue
+        let center = mut_center.scale(1.0f32 / n.to_f32())
+        let normal = bmb_face_area(face, bm.positions.view_of()).normalize_or_zero()
+        let ci1: u64 = 0u64
+        while ci1 < n {
+            let ni = (ci1 + 1u64) % n
+            let a: BmbCorner = face.corners[ci1]
+            let b: BmbCorner = face.corners[ni]
+            if boundary_selected.contains(bm_pair_key(a.vertex, b.vertex)) {
+                boundary_orig_corners.insert(bm_dir_key(a.vertex, b.vertex), (a, b))
+            }
+            ci1 += 1u64
         }
-        let next_map = std.BTreeMap.new<u32, u32>()
-        for j in 0..edges.len() {
-            next_map.insert(move edges[j].0, move edges[j].1)
+        let ring = Vec.new<BmbCorner>()
+        let ci: u64 = 0u64
+        while ci < n {
+            let pi = (ci + n - 1u64) % n
+            let ni = (ci + 1u64) % n
+            let a: BmbCorner = face.corners[pi]
+            let b: BmbCorner = face.corners[ci]
+            let c: BmbCorner = face.corners[ni]
+            let v = b.vertex
+            let p: BV3 = bm.positions[v]
+            let prev = selected.contains(bm_pair_key(v, a.vertex))
+            let next = selected.contains(bm_pair_key(v, c.vertex))
+            let left = bmb_cut_with(profile, cuts, bm.positions.view_of(), v, b, a)
+            let right = bmb_cut_with(profile, cuts, bm.positions.view_of(), v, b, c)
+            let arc_cond = (vertex_mode && selected_verts[v]) || (!prev && !next && degree[v] == 1u64)
+            match left {
+                .Some(l_entry) => {
+                    match right {
+                        .Some(r_entry) => {
+                            if arc_cond {
+                                let l = l_entry
+                                let r = r_entry
+                                let arc_c = profile.arc(mut bm, l, r, v, mut owner)
+                                for cc in arc_c {
+                                    ring.push(cc)
+                                }
+                            } else if prev && next {
+                                let mc = bmb_miter(mut bm, profile, a, b, c, p, normal, center, v, mut owner)
+                                ring.push(mc)
+                            } else {
+                                ring.push(l_entry)
+                                ring.push(r_entry)
+                            }
+                        }
+                        .None => {
+                            if prev && next {
+                                let mc = bmb_miter(mut bm, profile, a, b, c, p, normal, center, v, mut owner)
+                                ring.push(mc)
+                            } else {
+                                ring.push(l_entry)
+                                if !prev && !next {
+                                    ring.push(b)
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    match right {
+                        .Some(r_entry) => {
+                            if prev && next {
+                                let mc = bmb_miter(mut bm, profile, a, b, c, p, normal, center, v, mut owner)
+                                ring.push(mc)
+                            } else {
+                                if !prev && !next {
+                                    ring.push(b)
+                                }
+                                ring.push(r_entry)
+                            }
+                        }
+                        .None => {
+                            if prev && next {
+                                let mc = bmb_miter(mut bm, profile, a, b, c, p, normal, center, v, mut owner)
+                                ring.push(mc)
+                            } else {
+                                if !prev && !next {
+                                    ring.push(b)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ci += 1u64
         }
-        let used = std.BTreeMap.new<u32, bool>()
-        for j in 0..edges.len() {
-            let start = edges[j].0
-            if used.contains(start) {
+        let clipped = BmbFace { corners: ring, material: face.material, sharp: face.sharp }
+        let rlen = clipped.corners.len()
+        let ci2: u64 = 0u64
+        while ci2 < rlen {
+            let ni = (ci2 + 1u64) % rlen
+            let a: BmbCorner = clipped.corners[ci2]
+            let b: BmbCorner = clipped.corners[ni]
+            let v = owner[a.vertex]
+            let u = owner[b.vertex]
+            if !selected.contains(bm_pair_key(v, u)) {
+                ci2 += 1u64
                 continue
             }
-            let poly = Vec.new<u32>()
-            let cur = start
-            let guard = 0u64
-            loop {
-                if used.contains(cur) || guard > edges.len() + 4u64 {
-                    break
-                }
-                used.insert(move cur, move true)
-                poly.push(cur)
-                match next_map.get_cloned(cur) {
-                    .Some(nx) => cur = nx
-                    .None => break
-                }
-                guard += 1u64
-                if cur == start {
-                    break
-                }
-            }
-            if poly.len() >= 3u64 {
-                let rev_poly = Vec.with_capacity<u32>(poly.len())
-                let rq: u64 = poly.len()
-                while rq > 0u64 {
-                    rq = rq - 1u64
-                    rev_poly.push(poly[rq])
-                }
-                new_faces.push(rev_poly)
-                if m.has_uvs {
-                    let zuv = Vec.with_capacity<[f32; 2]>(poly.len())
-                    for q in 0..poly.len() {
-                        zuv.push([0.0f32, 0.0f32])
+            if boundary_selected.contains(bm_pair_key(v, u)) {
+                match boundary_orig_corners.get_cloned(bm_dir_key(v, u)) {
+                    .Some(oe) => {
+                        let orig_v = oe.0
+                        let orig_u = oe.1
+                        let side_a = profile.arc(mut bm, a, orig_v, v, mut owner)
+                        let side_b = profile.arc(mut bm, b, orig_u, u, mut owner)
+                        let j: u64 = 0u64
+                        while j < profile.segments {
+                            let cs = Vec.with_capacity<BmbCorner>(4u64)
+                            cs.push(side_b[j])
+                            cs.push(side_a[j])
+                            cs.push(side_a[j + 1u64])
+                            cs.push(side_b[j + 1u64])
+                            generated.push(BmbFace { corners: cs, material: face.material, sharp: face.sharp })
+                            j += 1u64
+                        }
                     }
-                    new_uvs.push(zuv)
-                } else {
-                    new_uvs.push(Vec.new<[f32; 2]>())
+                    .None => {}
                 }
-                new_mats.push(0i32)
-                new_sharp.push(false)
+                ci2 += 1u64
+                continue
             }
+            match rails.remove(bm_dir_key(u, v)) {
+                .Some(rail) => {
+                    let d: BmbCorner = rail.0
+                    let c: BmbCorner = rail.1
+                    let side_a = profile.arc(mut bm, a, c, v, mut owner)
+                    let side_b = profile.arc(mut bm, b, d, u, mut owner)
+                    let j: u64 = 0u64
+                    while j < profile.segments {
+                        let cs = Vec.with_capacity<BmbCorner>(4u64)
+                        cs.push(side_b[j])
+                        cs.push(side_a[j])
+                        cs.push(side_a[j + 1u64])
+                        cs.push(side_b[j + 1u64])
+                        generated.push(BmbFace { corners: cs, material: face.material, sharp: face.sharp })
+                        j += 1u64
+                    }
+                }
+                .None => {
+                    match rails.get_cloned(bm_dir_key(v, u)) {
+                        .Some(_) => return .Err("inconsistent bevel winding"),
+                        .None => {}
+                    }
+                    rails.insert(bm_dir_key(v, u), (a, b))
+                }
+            }
+            ci2 += 1u64
         }
+        bm.faces.push(clipped)
+        face_idx += 1u64
     }
-    m.faces = new_faces
-    m.face_uvs = new_uvs
-    m.face_mats = new_mats
-    m.face_sharp = new_sharp
+    if !rails.is_empty() {
+        return .Err("unpaired bevel rail")
+    }
+    for gf in generated {
+        bm.faces.push(gf.clone())
+    }
+    bmb_cap_corners(mut bm, owner.view_of(), profile.segments, profile.curve)?
+
+    let used = Vec.filled<bool>(bm.positions.len(), false)
+    let ufi: u64 = 0u64
+    while ufi < bm.faces.len() {
+        let fc = bm.faces[ufi].corners.len()
+        let uci: u64 = 0u64
+        while uci < fc {
+            used[bm.faces[ufi].corners[uci].vertex] = true
+            uci += 1u64
+        }
+        ufi += 1u64
+    }
+    let remap = Vec.filled<u32>(bm.positions.len(), 0u32)
+    let out_pos = Vec.with_capacity<[f32; 3]>(bm.positions.len())
+    let ci_remap: u64 = 0u64
+    while ci_remap < bm.positions.len() {
+        if used[ci_remap] {
+            remap[ci_remap] = out_pos.len().to_u32()
+            out_pos.push(bm.positions[ci_remap].to_arr())
+        }
+        ci_remap += 1u64
+    }
+    let rfi: u64 = 0u64
+    while rfi < bm.faces.len() {
+        let rci: u64 = 0u64
+        while rci < bm.faces[rfi].corners.len() {
+            let old_v = bm.faces[rfi].corners[rci].vertex
+            bm.faces[rfi].corners[rci].vertex = remap[old_v].to_u64()
+            rci += 1u64
+        }
+        rfi += 1u64
+    }
+    let out_faces = Vec.new<Vec<u32>>()
+    let out_uvs = Vec.new<Vec<[f32; 2]>>()
+    let out_mats = Vec.new<i32>()
+    let out_sharp = Vec.new<bool>()
+    for f in bm.faces {
+        if f.corners.len() < 3u64 {
+            continue
+        }
+        let fv = Vec.with_capacity<u32>(f.corners.len())
+        let uv = Vec.with_capacity<[f32; 2]>(f.corners.len())
+        for c in f.corners {
+            fv.push(c.vertex.to_u32())
+            uv.push(c.uv)
+        }
+        out_faces.push(fv)
+        if bm_has_uvs {
+            out_uvs.push(uv)
+        } else {
+            out_uvs.push(Vec.new<[f32; 2]>())
+        }
+        out_mats.push(f.material)
+        out_sharp.push(f.sharp)
+    }
+    m.positions = out_pos
+    m.faces = out_faces
+    m.face_uvs = out_uvs
+    m.face_mats = out_mats
+    m.face_sharp = out_sharp
     .Ok(())
 }
 
 priv fn bmo_op_bevel(mut m: BmMesh, op: std.json.Value) -> Result<(), str> {
-    let width = bmo_num_alias3(op, "width", "offset", "amount", 0.1f32)
+    let width = bmo_num_alias3(op, "width", "offset", "amount", 0.05f32)
+    let segments = bmo_u64_alias(op, "segments", "count", 2u64)
+    let profile = bmo_num_alias(op, "profile", "curve", 0.5f32)
+    let clamp = bmo_bool_alias(op, "clamp_overlap", "clamp", true)
     let affect_verts = ba_commands.jv.str_at(op, "affect") == .Some("VERTICES")
-    let selected = Vec.filled<bool>(m.positions.len(), false)
-    let raw_sel = bmo_selection_raw(op)
     if affect_verts {
-        selected = bmo_vertex_mask(m, op)
-    } else {
-        let em = bmo_edge_mask(m, op)
-        for ei in 0..m.edges.len() {
-            if em[ei] {
-                let e = m.edges[ei]
-                selected[e[0].to_u64()] = true
-                selected[e[1].to_u64()] = true
-            }
-        }
-        if raw_sel.is_none() {
-            selected = Vec.filled<bool>(m.positions.len(), true)
+        let vm = bmo_vertex_mask(m, op)
+        let no_edges = Vec.new<u64>()
+        return bmb_bevel(mut m, width, segments, profile, clamp, true, no_edges, vm)
+    }
+    let em = bmo_edge_mask(m, op)
+    let keys = Vec.new<u64>()
+    for ei in 0..m.edges.len() {
+        if em[ei] {
+            let e = m.edges[ei]
+            keys.push(bm_pair_key(e[0].to_u64(), e[1].to_u64()))
         }
     }
-    bmo_vertex_bevel(mut m, selected, width)
+    let no_verts = Vec.filled<bool>(m.positions.len(), false)
+    bmb_bevel(mut m, width, segments, profile, clamp, false, keys, no_verts)
 }
 
 priv fn bmo_apply_op(mut m: BmMesh, name: str, op: std.json.Value) -> Result<(), str> {
@@ -2393,16 +3503,84 @@ priv fn bmo_bbox(m: BmMesh) -> std.json.Value {
     out
 }
 
-pub fn bevel_modifier_geometry(g: ba_commands.dom.MeshGeometry, width: f32, _affect_verts: bool) -> ba_commands.dom.MeshGeometry {
+pub fn bevel_modifier_geometry_full(
+    g: ba_commands.dom.MeshGeometry,
+    width: f32,
+    segments: u32,
+    profile: f32,
+    angle_limit: f32,
+    affect_verts: bool,
+    clamp_overlap: bool,
+    _harden_normals: bool,
+) -> ba_commands.dom.MeshGeometry {
     let m = bmo_from_geometry(g.clone())
     bmo_recompute_edges(mut m)
-    let selected = Vec.filled<bool>(m.positions.len(), true)
-    match bmo_vertex_bevel(mut m, selected, width) {
+    if affect_verts {
+        let vm = Vec.filled<bool>(m.positions.len(), true)
+        let no_edges = Vec.new<u64>()
+        match bmb_bevel(mut m, width, segments.to_u64(), profile, clamp_overlap, true, no_edges, vm) {
+            .Ok(_) => {}
+            .Err(_) => { return g.clone() }
+        }
+        bmo_recompute_edges(mut m)
+        return bmo_to_geometry(m)
+    }
+    let keys = Vec.new<u64>()
+    for ei in 0..m.edges.len() {
+        let e = m.edges[ei]
+        let a = e[0]
+        let b = e[1]
+        let n0 = [0.0f32, 0.0f32, 0.0f32]
+        let n1 = [0.0f32, 0.0f32, 0.0f32]
+        let cnt = 0u64
+        for fi in 0..m.faces.len() {
+            let face = m.faces[fi].clone()
+            let n = face.len()
+            let has_a = false
+            let has_b = false
+            let mut_adjacent = false
+            for j in 0..n {
+                if face[j] == a { has_a = true }
+                if face[j] == b { has_b = true }
+                let c = face[(j + 1u64) % n]
+                if (face[j] == a && c == b) || (face[j] == b && c == a) {
+                    mut_adjacent = true
+                }
+            }
+            if has_a && has_b && mut_adjacent {
+                let fnorm = bmo_face_normal(m, face)
+                if cnt == 0u64 {
+                    n0 = fnorm
+                } else {
+                    n1 = fnorm
+                }
+                cnt += 1u64
+            }
+        }
+        let pick = if cnt != 2u64 {
+            true
+        } else if angle_limit <= 0.0f32 {
+            true
+        } else {
+            let d = bmo_v3_dot(n0, n1)
+            let dc = std.f64.clamp(d, -1.0f64, 1.0f64)
+            std.f64.acos(dc) > angle_limit.to_f64()
+        }
+        if pick {
+            keys.push(bm_pair_key(a.to_u64(), b.to_u64()))
+        }
+    }
+    let no_verts = Vec.filled<bool>(m.positions.len(), false)
+    match bmb_bevel(mut m, width, segments.to_u64(), profile, clamp_overlap, false, keys, no_verts) {
         .Ok(_) => {}
         .Err(_) => { return g.clone() }
     }
     bmo_recompute_edges(mut m)
     bmo_to_geometry(m)
+}
+
+pub fn bevel_modifier_geometry(g: ba_commands.dom.MeshGeometry, width: f32, affect_verts: bool) -> ba_commands.dom.MeshGeometry {
+    bevel_modifier_geometry_full(g, width, 2u32, 0.5f32, 0.5235987755982988f32, affect_verts, true, false)
 }
 
 pub fn handle_bmesh_ops(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {

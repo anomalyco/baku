@@ -27,7 +27,11 @@ priv fn engine_object_bounds_inner(mut st: SceneState, id: u32, evaluated: u32) 
         let .Some(mi) = st.find_mesh_idx(did) else {
             fail err_invalid("object '${obj.name}' references missing mesh datablock $did")
         }
-        let positions = st.meshes[mi].positions.clone()
+        let positions = if evaluated != 0u32 {
+            standalone_eval_mesh(st.clone(), id)?
+        } else {
+            st.meshes[mi].clone()
+        }.positions
         if positions.is_empty() {
             fail err_invalid("object '${obj.name}' has no vertices")
         }
@@ -555,6 +559,12 @@ priv fn engine_object_attributes_inner(mut st: SceneState, id: u32) -> Vec<str> 
             if st.find_mesh_idx(did) is .Some(mi) {
                 let mesh = st.meshes[mi].clone()
                 for attr in mesh.attrs {
+                    if attr.name == "position" || attr.name == ".edge_verts"
+                        || attr.name == ".corner_vert" || attr.name == ".corner_edge" {
+                        continue
+                    }
+                    if attr.data_type > 2u32 { continue }
+                    if !(attr.width == 0u32 || attr.width == 1u32 || attr.width == 3u32) { continue }
                     names.push(attr.name.clone())
                 }
             }

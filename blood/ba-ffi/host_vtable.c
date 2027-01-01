@@ -732,9 +732,9 @@ extern uint64_t ba_fos_dispatch_lookup_slot_addr(void);
 const uint8_t *ba_fos_host_api_ptr(void) {
     uint64_t hook = ba_fos_dispatch_host_api_addr();
     if (hook != 0u && hook != (uint64_t)(uintptr_t)&ba_fos_host_api_ptr) {
-        typedef const void *(*BaHostApiHookFn)(void);
+        typedef const uint8_t *(*BaHostApiHookFn)(void);
         BaHostApiHookFn fn = (BaHostApiHookFn)(uintptr_t)hook;
-        return (const uint8_t *)fn();
+        return fn();
     }
     return (const uint8_t *)&g_ba_host_api;
 }

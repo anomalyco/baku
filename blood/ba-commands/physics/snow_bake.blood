@@ -123,6 +123,176 @@ pub fn handle_with_overlay(mut ctx: ba_commands.state.CommandContext, params: st
     }
 }
 
+priv struct SnowTarget {
+    priv verts: Vec<[f32; 3]>,
+    priv uvs: Vec<[f32; 2]>,
+    priv tris: Vec<[u32; 3]>,
+    priv uv_tris: Vec<[u32; 3]>
+}
+
+priv fn extract_snow_target(engine: ba_commands.dom.NativeEngine, target: str, uv_map: Option<str>) -> Result<SnowTarget, ba_protocol.CommandError> {
+    let handle = match ba_commands.physics.scene.object(engine, target.clone()) {
+        .Ok(h) => h,
+        .Err(_) => return .Err(ba_commands.jv.err_internal("target object '${target}' not found"))
+    }
+    let md: ba_commands.dom.MeshData = match ba_commands.dom.mesh_data(engine, handle) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(ba_commands.jv.err_internal("reading target mesh '${target}': ${ba_commands.dom.ShimError.to_str(e)}"))
+    }
+    let wm = match ba_commands.physics.scene.world_matrix(engine, handle) {
+        .Ok(m) => m,
+        .Err(_) => return .Err(ba_commands.jv.err_internal("reading world matrix of target '${target}'"))
+    }
+    let world_m = ba_commands.physics.xform.mat4_to_math(wm)
+    let det = ba_commands.math.Mat4.det(world_m)
+    if !std.f64.is_finite(det) || std.f64.abs(det) <= 1.0e-20f64 {
+        return .Err(ba_commands.jv.err_internal("target mesh '${target}' has a singular world matrix"))
+    }
+    let pos = md.geom.positions
+    let fo = md.geom.face_offsets
+    let cv = md.geom.corner_verts
+    let selected_uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    match uv_map {
+        .Some(wanted) => {
+            let found = false
+            for li in 0..md.uv_layers.len() {
+                if md.uv_layers[li].name == wanted {
+                    found = true
+                    let layer_uvs = md.uv_layers[li].uvs.clone()
+                    for ui in 0..layer_uvs.len() {
+                        selected_uvs.push(layer_uvs[ui])
+                    }
+                    break
+                }
+            }
+            if !found {
+                if md.uv_layers.len() == 0u64 {
+                    return .Err(ba_commands.jv.err_internal("target mesh '${target}' has no UV maps (wanted '${wanted}')"))
+                }
+                let available: str = ""
+                for ai in 0..md.uv_layers.len() {
+                    if ai > 0u64 {
+                        available = "${available}, "
+                    }
+                    available = "${available}${md.uv_layers[ai].name}"
+                }
+                return .Err(ba_commands.jv.err_internal("target mesh '${target}' has no UV map '${wanted}' (available: ${available})"))
+            }
+        },
+        .None => {
+            if md.uv_layers.len() == 0u64 {
+                if md.geom.uvs.len() > 0u64 && md.geom.uvs.len() == cv.len() {
+                    let geom_uvs = md.geom.uvs.clone()
+                    for ui in 0..geom_uvs.len() {
+                        selected_uvs.push(geom_uvs[ui])
+                    }
+                } else {
+                    return .Err(ba_commands.jv.err_internal("target mesh '${target}' has no UV map"))
+                }
+            } else {
+                let pick = 0u64
+                let has_render = false
+                for li in 0..md.uv_layers.len() {
+                    if md.uv_layers[li].active_render {
+                        pick = li
+                        has_render = true
+                        break
+                    }
+                }
+                if !has_render {
+                    let has_active = false
+                    for li in 0..md.uv_layers.len() {
+                        if md.uv_layers[li].active {
+                            pick = li
+                            has_active = true
+                            break
+                        }
+                    }
+                    let _ = has_active
+                }
+                let layer_uvs = md.uv_layers[pick].uvs.clone()
+                for ui in 0..layer_uvs.len() {
+                    selected_uvs.push(layer_uvs[ui])
+                }
+            }
+        }
+    }
+    if selected_uvs.len() != cv.len() {
+        return .Err(ba_commands.jv.err_internal("target mesh '${target}' has ${selected_uvs.len()} UVs for ${cv.len()} corners"))
+    }
+    if fo.len() < 2u64 {
+        return .Err(ba_commands.jv.err_internal("target mesh '${target}' has invalid face offsets"))
+    }
+    if fo[0u64] != 0i32 {
+        return .Err(ba_commands.jv.err_internal("target mesh '${target}' has invalid face offsets"))
+    }
+    let last_raw = fo[fo.len() - 1u64]
+    if last_raw < 0i32 || last_raw.to_u64() != cv.len() {
+        return .Err(ba_commands.jv.err_internal("target mesh '${target}' has invalid face offsets"))
+    }
+    let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(pos.len())
+    for vi in 0..pos.len() {
+        let p = pos[vi]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            return .Err(ba_commands.jv.err_internal("target mesh '${target}' has a non-finite position"))
+        }
+        let wp = ba_commands.math.Mat4.transform_point(world_m, ba_commands.math.Vec3.from_arr([p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()]))
+        let wa = [wp.x.to_f32(), wp.y.to_f32(), wp.z.to_f32()]
+        if !std.f32.is_finite(wa[0u64]) || !std.f32.is_finite(wa[1u64]) || !std.f32.is_finite(wa[2u64]) {
+            return .Err(ba_commands.jv.err_internal("target mesh '${target}' has a non-finite position"))
+        }
+        verts.push(wa)
+    }
+    let tris = Vec.new<[u32; 3]>()
+    let uv_tris = Vec.new<[u32; 3]>()
+    let face_count = fo.len() - 1u64
+    for fi in 0..face_count {
+        let start_raw = fo[fi]
+        let end_raw = fo[fi + 1u64]
+        if start_raw < 0i32 || end_raw < 0i32 {
+            return .Err(ba_commands.jv.err_internal("target mesh '${target}' has a negative face offset"))
+        }
+        let start = start_raw.to_u64()
+        let end = end_raw.to_u64()
+        if end < start || end - start < 3u64 || end > cv.len() {
+            return .Err(ba_commands.jv.err_internal("target mesh '${target}' has invalid face ${fi + 1u64}"))
+        }
+        let ci = start + 1u64
+        while ci + 1u64 < end {
+            let corners: [u64; 3] = [start, ci, ci + 1u64]
+            let tri: [u32; 3] = [0u32, 0u32, 0u32]
+            let uv_tri: [u32; 3] = [0u32, 0u32, 0u32]
+            for k in 0..3u64 {
+                let corner = corners[k]
+                let vraw = cv[corner]
+                if vraw < 0i32 {
+                    return .Err(ba_commands.jv.err_internal("target mesh '${target}' has a negative corner index"))
+                }
+                let vi = vraw.to_u64()
+                if vi >= verts.len() {
+                    return .Err(ba_commands.jv.err_internal("target mesh '${target}' corner index ${vi} is outside ${verts.len()} vertices"))
+                }
+                if vi > 4294967295u64 || corner > 4294967295u64 {
+                    return .Err(ba_commands.jv.err_internal("target mesh '${target}' has too many vertices or corners"))
+                }
+                let uv = selected_uvs[corner]
+                if !std.f32.is_finite(uv[0u64]) || !std.f32.is_finite(uv[1u64]) {
+                    return .Err(ba_commands.jv.err_internal("target mesh '${target}' has a non-finite UV"))
+                }
+                tri[k] = vi.to_u32()
+                uv_tri[k] = corner.to_u32()
+            }
+            tris.push(tri)
+            uv_tris.push(uv_tri)
+            ci = ci + 1u64
+        }
+    }
+    if tris.len() == 0u64 {
+        return .Err(ba_commands.jv.err_internal("target mesh '${target}' has no triangles"))
+    }
+    .Ok(SnowTarget { verts: move verts, uvs: move selected_uvs, tris: move tris, uv_tris: move uv_tris })
+}
+
 priv fn bake_and_publish(
     mut ctx: ba_commands.state.CommandContext,
     validated: ValidatedBake,
@@ -143,6 +313,20 @@ priv fn bake_and_publish(
     } else {
         Option.None
     }
+    let target_verts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let target_uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    let target_tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let target_uv_tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    match validated.target.clone() {
+        .Some(tname) => {
+            let ex = extract_snow_target(ctx.engine, tname, validated.uv_map.clone())?
+            target_verts = ex.verts
+            target_uvs = ex.uvs
+            target_tris = ex.tris
+            target_uv_tris = ex.uv_tris
+        },
+        .None => {}
+    }
     let req = ba_commands.svc.types.SnowMapsReq {
         frame_start: frame_i32,
         frame_end: frame_i32,
@@ -158,6 +342,10 @@ priv fn bake_and_publish(
         target: validated.target.clone(),
         uv_map: validated.uv_map.clone(),
         output_dir: cache_dir.clone(),
+        target_verts: move target_verts,
+        target_uvs: move target_uvs,
+        target_tris: move target_tris,
+        target_uv_tris: move target_uv_tris,
     }
     let resp = ba_commands.svc.gpu_sim.SnowGpuSvc.bake_maps(req)?
     let maps_view = validated.maps.view_of()
@@ -1012,13 +1200,56 @@ priv fn find_frame_file(cache_dir: str, frame: u32) -> Option<str> needs { std.s
     .None
 }
 
+priv fn snow_decode_cache_bytes(cache_dir: str, bytes: [u8]) -> Result<ba_commands.codec.sim.BsnowFrame, str> needs { std.sys.Fs } {
+    let hdr = match ba_commands.codec.sim.decode_bsnow002_header(bytes) {
+        .Ok(h) => h,
+        .Err(msg) => return .Err(msg)
+    }
+    if (hdr.flags & ba_commands.codec.sim.BSNOW_V2_FLAG_DEDUP) == 0u32 {
+        return match ba_commands.codec.sim.decode_bsnow002_inline(bytes) {
+            .Ok(f) => .Ok(f),
+            .Err(msg) => .Err(msg)
+        }
+    }
+    let cc: u64 = hdr.chunk_count.to_u64()
+    let table_end: u64 = ba_commands.codec.sim.BSNOW_V2_HEADER_SIZE + cc * 36u64
+    if bytes.len() < table_end {
+        return .Err("truncated BSNOW002 chunk table")
+    }
+    let chunks: Vec<ba_commands.codec.sim.BsnowChunkRef> = Vec.with_capacity<ba_commands.codec.sim.BsnowChunkRef>(cc)
+    let chunks_dir = ba_commands.path.join(cache_dir.clone(), "chunks")
+    let off: u64 = ba_commands.codec.sim.BSNOW_V2_HEADER_SIZE
+    for i in 0..cc {
+        let h: [u8; 32] = [0u8; 32]
+        for j in 0..32u64 {
+            h[j] = bytes[off + j]
+        }
+        let len_u32: u32 = (bytes[off + 32u64].to_u32())
+            | (bytes[off + 33u64].to_u32() << 8u32)
+            | (bytes[off + 34u64].to_u32() << 16u32)
+            | (bytes[off + 35u64].to_u32() << 24u32)
+        off = off + 36u64
+        let chunk_name = "${ba_commands.jv.hex_32(h)}.bchk"
+        let chunk_path = ba_commands.path.join(chunks_dir.clone(), chunk_name.clone())
+        let data = match ba_commands.path.read_bytes(chunk_path.clone()) {
+            .Ok(b) => b,
+            .Err(e) => return .Err("reading snow chunk '${chunk_name}': ${ba_commands.jv.io_kind_str(e.kind)}")
+        }
+        chunks.push(ba_commands.codec.sim.BsnowChunkRef { hash: h, len: len_u32, data: data })
+    }
+    match ba_commands.codec.sim.decode_bsnow002_with_chunks(bytes, chunks.view_of()) {
+        .Ok(f) => .Ok(f),
+        .Err(msg) => .Err(msg)
+    }
+}
+
 priv fn check_cached_frame(
     cache_dir: str,
     frame: u32,
     label: str,
     optional_if_missing: bool,
 ) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
-    match find_frame_file(cache_dir, frame) {
+    match find_frame_file(cache_dir.clone(), frame) {
         .None => {
             if optional_if_missing {
                 return .Ok(())
@@ -1028,28 +1259,16 @@ priv fn check_cached_frame(
         .Some(path) => {
             let bytes = match ba_commands.path.read_bytes(path) {
                 .Ok(b) => b,
-                .Err(e) => return .Err(ba_commands.jv.err_io("read snow ${label}", path, e)),
+                .Err(e) => return .Err(ba_commands.jv.err_internal("Reading snow ${label} ${frame}: ${ba_commands.jv.io_kind_str(e.kind)}")),
             }
-            let ok_magic = bytes.len() >= 8u64 && bytes[0] == 66u8 && bytes[1] == 83u8 && bytes[2] == 78u8 && bytes[3] == 79u8 && bytes[4] == 87u8 && bytes[5] == 48u8 && bytes[6] == 48u8 && bytes[7] == 50u8
-            if !ok_magic {
-                return .Err(ba_commands.jv.err_internal("Reading snow ${label} ${frame}: not a BSNOW002 frame file"))
+            let decoded = match snow_decode_cache_bytes(cache_dir.clone(), bytes.view_of()) {
+                .Ok(f) => f,
+                .Err(msg) => return .Err(ba_commands.jv.err_internal("Reading snow ${label} ${frame}: ${msg}")),
             }
-            if bytes.len() < 20u64 {
-                return .Err(ba_commands.jv.err_internal("Reading snow ${label} ${frame}: frame header is truncated"))
-            }
-            let stored = read_u32_le(bytes.view_of(), 16u64)
-            if stored != frame {
-                return .Err(ba_commands.jv.err_state("Snow frame file for frame ${frame} holds frame ${stored}"))
+            if decoded.frame != frame {
+                return .Err(ba_commands.jv.err_state("Snow frame file for frame ${frame} holds frame ${decoded.frame}"))
             }
             .Ok(())
         }
     }
-}
-
-priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
-    let b0 = bytes[at].to_u32()
-    let b1 = bytes[at + 1u64].to_u32()
-    let b2 = bytes[at + 2u64].to_u32()
-    let b3 = bytes[at + 3u64].to_u32()
-    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
 }

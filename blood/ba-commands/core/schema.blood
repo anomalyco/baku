@@ -101,10 +101,10 @@ pub fn handle_search(mut ctx: ba_commands.state.CommandContext, params: std.json
     let limit: Option<u64> = parse_limit(params)?
     let headless_only: bool = ba_commands.jv.bool_or(params, "headless_only", false)
     let result: std.json.Value = if headless_only {
-        let raw: std.json.Value = ba_commands.svc.core.CoreSvc.schema_search(query, kind_filter, .Some(100u64))
+        let raw: std.json.Value = ba_commands.svc.core.CoreSvc.schema_search(query, kind_filter, .Some(100u64))?
         filter_headless_search(raw, limit)
     } else {
-        ba_commands.svc.core.CoreSvc.schema_search(query, kind_filter, limit)
+        ba_commands.svc.core.CoreSvc.schema_search(query, kind_filter, limit)?
     }
     let uncached: bool = match ctx.state.oracle_cache {
         .None => true,

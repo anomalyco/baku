@@ -57,6 +57,185 @@ priv fn model_tri_count(indices: [u32]) -> u64 {
     indices.len() / 3u64
 }
 
+priv fn model_shape_fail(e: ba_shape.ShapeError) -> FfiError {
+    err_invalid(ba_shape.ShapeError.message(e))
+}
+
+priv fn model_geom_to_shape(geom: ModelGeom) -> ba_shape.Geometry {
+    let g = ba_shape.Geometry.new()
+    for p in geom.positions { g.positions.push(p) }
+    let tc = geom.indices.len() / 3u64
+    for t in 0u64..tc {
+        g.indices.push([
+            geom.indices[t * 3u64],
+            geom.indices[t * 3u64 + 1u64],
+            geom.indices[t * 3u64 + 2u64],
+        ])
+    }
+    g
+}
+
+priv fn model_shape_to_geom(move g: ba_shape.Geometry, has_mats: bool, first_mat: u32) -> ModelGeom {
+    let positions = g.positions
+    let indices = Vec.with_capacity<u32>(g.indices.len() * 3u64)
+    let materials = Vec.new<u32>()
+    for t in g.indices {
+        model_tri(mut indices, t[0u64], t[1u64], t[2u64])
+        if has_mats { materials.push(first_mat) }
+    }
+    ModelGeom { positions: positions, indices: indices, materials: materials }
+}
+
+priv struct ModelBmeshFace {
+    priv corners: Vec<u64>
+    priv uvs: Vec<[f32; 2]>
+    priv material: u32
+}
+
+priv fn model_bmesh_from_faces(
+    positions: [[f32; 3]],
+    move faces: Vec<ModelBmeshFace>,
+) -> ba_core.bmesh.Mesh {
+    let bm = ba_core.bmesh.Mesh {}
+    for p in positions {
+        bm.positions.push(math.Vec3.new(p[0u64], p[1u64], p[2u64]))
+    }
+    for f in faces {
+        let face = ba_core.bmesh.Face {
+            corners: Vec.with_capacity<ba_core.bmesh.Corner>(f.corners.len()),
+            material: f.material,
+            smooth: false,
+        }
+        for i in 0u64..f.corners.len() {
+            let uv = if i < f.uvs.len() { f.uvs[i] } else { [0.0f32, 0.0f32] }
+            face.corners.push(ba_core.bmesh.Corner {
+                vertex: f.corners[i],
+                uv: math.Vec2.new(uv[0u64], uv[1u64]),
+            })
+        }
+        bm.faces.push(move face)
+    }
+    bm
+}
+
+priv fn model_bmesh_bevel_op(
+    width: f32,
+    segments: u32,
+    profile: f32,
+    affect_verts: bool,
+    clamp: bool,
+) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("op".clone(), ba_core.j_str("bevel".clone())))
+    pairs.push(("offset".clone(), ba_core.j_f32(width)))
+    pairs.push(("segments".clone(), ba_core.j_u32(segments)))
+    pairs.push(("profile".clone(), ba_core.j_f32(profile)))
+    pairs.push(("clamp_overlap".clone(), ba_core.j_bool(clamp)))
+    if affect_verts {
+        pairs.push(("affect".clone(), ba_core.j_str("VERTICES".clone())))
+    } else {
+        pairs.push(("affect".clone(), ba_core.j_str("EDGES".clone())))
+    }
+    ba_core.j_obj(move pairs)
+}
+
+priv fn model_bmesh_to_shape_faces(mesh: ba_core.bmesh.Mesh) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<u32>) {
+    let positions = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    for p in mesh.positions {
+        positions.push([p.x, p.y, p.z])
+    }
+    let indices = Vec.new<[u32; 3]>()
+    let mats = Vec.new<u32>()
+    for f in mesh.faces {
+        let n = f.corners.len()
+        if n < 3u64 { continue }
+        let a = f.corners[0u64].vertex.to_u32()
+        for k in 1u64..(n - 1u64) {
+            let b = f.corners[k].vertex.to_u32()
+            let c = f.corners[k + 1u64].vertex.to_u32()
+            indices.push([a, b, c])
+            mats.push(f.material)
+        }
+    }
+    (positions, indices, mats)
+}
+
+priv fn model_bevel_bmesh_geom(
+    geom: ModelGeom,
+    width: f32,
+    segments: u32,
+    profile: f32,
+    affect_verts: bool,
+    clamp: bool,
+) -> ModelGeom fails { FfiError } {
+    let has_mats = !geom.materials.is_empty()
+    let faces = Vec.new<ModelBmeshFace>()
+    if model_is_box(geom.positions.view_of(), geom.indices.view_of()) {
+        let b = model_aabb(geom.positions.view_of())
+        let corner_idx = Vec.filled<i64>(8u64, -1i64)
+        for vi in 0u64..geom.positions.len() {
+            let p = geom.positions[vi]
+            let mask = 0u64
+            if p[0u64] == b.max.x { mask = mask | 1u64 } else if p[0u64] != b.min.x { mask = mask | 64u64 }
+            if p[1u64] == b.max.y { mask = mask | 2u64 } else if p[1u64] != b.min.y { mask = mask | 64u64 }
+            if p[2u64] == b.max.z { mask = mask | 4u64 } else if p[2u64] != b.min.z { mask = mask | 64u64 }
+            if mask < 8u64 { corner_idx[mask] = vi.to_i64() }
+        }
+        let quads = [
+            [0u64, 2u64, 3u64, 1u64],
+            [4u64, 5u64, 7u64, 6u64],
+            [0u64, 1u64, 5u64, 4u64],
+            [2u64, 6u64, 7u64, 3u64],
+            [0u64, 4u64, 6u64, 2u64],
+            [1u64, 3u64, 7u64, 5u64],
+        ]
+        let box_mat = model_mat_at(geom.materials.view_of(), 0u64)
+        for qi in 0u64..6u64 {
+            let q = quads[qi]
+            let ok = corner_idx[q[0u64]].to_u64() >= 0u64
+                && corner_idx[q[1u64]].to_u64() >= 0u64
+                && corner_idx[q[2u64]].to_u64() >= 0u64
+                && corner_idx[q[3u64]].to_u64() >= 0u64
+            if ok {
+                let f = ModelBmeshFace { corners: Vec.new<u64>(), uvs: Vec.new<[f32; 2]>(), material: box_mat }
+                for ci in 0u64..4u64 {
+                    f.corners.push(corner_idx[q[ci]].to_u64())
+                }
+                faces.push(move f)
+            }
+        }
+    }
+    if faces.is_empty() {
+        let tc = geom.indices.len() / 3u64
+        for t in 0u64..tc {
+            let f = ModelBmeshFace { corners: Vec.new<u64>(), uvs: Vec.new<[f32; 2]>(), material: model_mat_at(geom.materials.view_of(), t) }
+            f.corners.push(geom.indices[t * 3u64].to_u64())
+            f.corners.push(geom.indices[t * 3u64 + 1u64].to_u64())
+            f.corners.push(geom.indices[t * 3u64 + 2u64].to_u64())
+            faces.push(move f)
+        }
+    }
+    let bm = model_bmesh_from_faces(geom.positions.view_of(), move faces)
+    let ops = Vec.with_capacity<std.json.Value>(1u64)
+    ops.push(model_bmesh_bevel_op(width, segments, profile, affect_verts, clamp))
+    let res = ba_core.bmesh.Mesh.apply(bm, ops.view_of())
+    let out_bm = match res {
+        .Ok(v) => v,
+        .Err(e) => fail err_invalid("bevel failed: ${ba_core.Error.format(e)}"),
+    }
+    let (positions, tri_idx, tri_mats) = model_bmesh_to_shape_faces(out_bm)
+    let indices = Vec.with_capacity<u32>(tri_idx.len() * 3u64)
+    let materials = Vec.new<u32>()
+    for t in tri_idx {
+        model_tri(mut indices, t[0u64], t[1u64], t[2u64])
+    }
+    if has_mats {
+        for i in 0u64..tri_mats.len() { materials.push(tri_mats[i]) }
+    }
+    model_validate_geom(positions.view_of(), indices.view_of())?
+    ModelGeom { positions: positions, indices: indices, materials: materials }
+}
+
 priv fn model_aabb(positions: [[f32; 3]]) -> Aabb {
     let b = Aabb.empty()
     for p in positions {
@@ -225,6 +404,35 @@ priv fn model_vertex_normals(positions: [[f32; 3]], indices: [u32]) -> Vec<[f32;
     let out = Vec.with_capacity<[f32; 3]>(positions.len())
     for n in acc {
         out.push(Vec3.to_arr(n.try_normalize() ?? Vec3.zero()))
+    }
+    out
+}
+
+priv fn model_compute_poly_edges(face_offsets: [u32], corner_verts: [u32]) -> Vec<[i32; 2]> {
+    let out = Vec.new<[i32; 2]>()
+    if face_offsets.len() < 2u64 { return out }
+    let seen = Map.new<u64, u8>()
+    let faces = face_offsets.len() - 1u64
+    for f in 0u64..faces {
+        let start = face_offsets[f].to_u64()
+        let end = face_offsets[f + 1u64].to_u64()
+        if end <= start || end > corner_verts.len() { continue }
+        let span = end - start
+        let i = 0u64
+        while i < span {
+            let u = corner_verts[start + i]
+            let v = corner_verts[start + ((i + 1u64) % span)]
+            if u != v {
+                let lo = if u < v { u } else { v }
+                let hi = if u < v { v } else { u }
+                let key = (lo.to_u64() << 32u64) | hi.to_u64()
+                if seen.lookup(key) is .None {
+                    seen.insert(key, 1u8)
+                    out.push([u.to_i32(), v.to_i32()])
+                }
+            }
+            i += 1u64
+        }
     }
     out
 }
@@ -1004,26 +1212,107 @@ priv fn model_solidify_geom_ex(mesh: MeshData, thickness: f32, offset: f32, rim:
     model_validate_geom(positions.view_of(), indices.view_of())?
     let new_tris = indices.len() / 3u64
     let rim_tris = new_tris - old_tris * 2u64
+    let poly_ready = mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() > 0u64
     let new_uv_layers = Vec.new<UvLayer>()
-    for layer in mesh.uv_layers {
-        if layer.uvs.len() == old_indices.len() {
-            let uvs = Vec.with_capacity<[f32; 2]>(indices.len())
-            for t in 0u64..old_tris {
-                uvs.push(layer.uvs[t * 3u64])
-                uvs.push(layer.uvs[t * 3u64 + 1u64])
-                uvs.push(layer.uvs[t * 3u64 + 2u64])
+    if poly_ready {
+        for li in 0u64..mesh.uv_layers.len() {
+            let layer = mesh.uv_layers[li]
+            if layer.uvs.len() == mesh.corner_verts.len() {
+                let uvs = Vec.new<[f32; 2]>()
+                let source_faces = mesh.face_offsets.len() - 1u64
+                for f in 0u64..source_faces {
+                    let start = mesh.face_offsets[f].to_u64()
+                    let end = mesh.face_offsets[f + 1u64].to_u64()
+                    if end <= start || end > layer.uvs.len() { continue }
+                    if !flip_normals {
+                        let k = start
+                        while k < end {
+                            uvs.push(layer.uvs[k])
+                            k += 1u64
+                        }
+                    } else {
+                        let k = end
+                        while k > start {
+                            k -= 1u64
+                            uvs.push(layer.uvs[k])
+                        }
+                    }
+                }
+                for f in 0u64..source_faces {
+                    let start = mesh.face_offsets[f].to_u64()
+                    let end = mesh.face_offsets[f + 1u64].to_u64()
+                    if end <= start || end > layer.uvs.len() { continue }
+                    if !flip_normals {
+                        let k = end
+                        while k > start {
+                            k -= 1u64
+                            uvs.push(layer.uvs[k])
+                        }
+                    } else {
+                        let k = start
+                        while k < end {
+                            uvs.push(layer.uvs[k])
+                            k += 1u64
+                        }
+                    }
+                }
+                if rim {
+                    let edges = Map.new<u64, ModelEdgeRec>()
+                    let keys = Vec.new<u64>()
+                    for f in 0u64..source_faces {
+                        let start = mesh.face_offsets[f].to_u64()
+                        let end = mesh.face_offsets[f + 1u64].to_u64()
+                        if end <= start { continue }
+                        let span = end - start
+                        let mut_i = 0u64
+                        while mut_i < span {
+                            let u = mesh.corner_verts[start + mut_i]
+                            let v = mesh.corner_verts[start + ((mut_i + 1u64) % span)]
+                            let lo = if u < v { u } else { v }
+                            let hi = if u < v { v } else { u }
+                            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+                            if edges.lookup(key) is .Some(rec) {
+                                edges.insert(key, ModelEdgeRec { count: rec.count + 1u32, u: rec.u, v: rec.v, mat: rec.mat })
+                            } else {
+                                edges.insert(key, ModelEdgeRec { count: 1u32, u: u, v: v, mat: 0u32 })
+                                keys.push(key)
+                            }
+                            mut_i += 1u64
+                        }
+                    }
+                    for key in keys {
+                        if edges.lookup(key) is .Some(rec) {
+                            if rec.count == 1u32 {
+                                for _ in 0u64..4u64 { uvs.push([0.0f32, 0.0f32]) }
+                            }
+                        }
+                    }
+                }
+                new_uv_layers.push(UvLayer { name: layer.name.clone(), uvs: uvs })
             }
-            for t in 0u64..old_tris {
-                uvs.push(layer.uvs[t * 3u64])
-                uvs.push(layer.uvs[t * 3u64 + 2u64])
-                uvs.push(layer.uvs[t * 3u64 + 1u64])
+        }
+    } else {
+        for li in 0u64..mesh.uv_layers.len() {
+            let layer = mesh.uv_layers[li]
+            if layer.uvs.len() == old_indices.len() {
+                let uvs = Vec.with_capacity<[f32; 2]>(indices.len())
+                for t in 0u64..old_tris {
+                    uvs.push(layer.uvs[t * 3u64])
+                    uvs.push(layer.uvs[t * 3u64 + 1u64])
+                    uvs.push(layer.uvs[t * 3u64 + 2u64])
+                }
+                for t in 0u64..old_tris {
+                    uvs.push(layer.uvs[t * 3u64])
+                    uvs.push(layer.uvs[t * 3u64 + 2u64])
+                    uvs.push(layer.uvs[t * 3u64 + 1u64])
+                }
+                for r in 0u64..rim_tris {
+                    uvs.push([0.0f32, 0.0f32])
+                    uvs.push([0.0f32, 0.0f32])
+                    uvs.push([0.0f32, 0.0f32])
+                }
+                new_uv_layers.push(UvLayer { name: layer.name.clone(), uvs: uvs })
             }
-            for r in 0u64..rim_tris {
-                uvs.push([0.0f32, 0.0f32])
-                uvs.push([0.0f32, 0.0f32])
-                uvs.push([0.0f32, 0.0f32])
-            }
-            new_uv_layers.push(UvLayer { name: layer.name.clone(), uvs: uvs })
         }
     }
     let material = if has_mats { out_mats } else { Vec.new<u32>() }
@@ -1041,6 +1330,119 @@ priv fn model_solidify_geom_ex(mesh: MeshData, thickness: f32, offset: f32, rim:
     out.edge_creases = Vec.new<f32>()
     out.face_offsets = Vec.new<u32>()
     out.corner_verts = Vec.new<u32>()
+    if poly_ready {
+        let source_faces = mesh.face_offsets.len() - 1u64
+        let face_mats = Vec.new<u32>()
+        let source_mats = mesh.material_indices.clone()
+        let tri_cursor = 0u64
+        for f in 0u64..source_faces {
+            let start = mesh.face_offsets[f].to_u64()
+            let end = mesh.face_offsets[f + 1u64].to_u64()
+            let span = if end > start { end - start } else { 0u64 }
+            let tri_n = if span >= 3u64 { span - 2u64 } else { 0u64 }
+            if has_mats && source_mats.len() == source_faces {
+                face_mats.push(source_mats[f])
+            } else if has_mats {
+                face_mats.push(model_mat_at(source_mats.view_of(), tri_cursor))
+            }
+            tri_cursor += tri_n
+        }
+        let poly_offsets = Vec.new<u32>()
+        let poly_corners = Vec.new<u32>()
+        let poly_mats = Vec.new<u32>()
+        poly_offsets.push(0u32)
+        for f in 0u64..source_faces {
+            let start = mesh.face_offsets[f].to_u64()
+            let end = mesh.face_offsets[f + 1u64].to_u64()
+            if end <= start || end > mesh.corner_verts.len() { continue }
+            if !flip_normals {
+                let k = start
+                while k < end {
+                    poly_corners.push(mesh.corner_verts[k])
+                    k += 1u64
+                }
+            } else {
+                let k = end
+                while k > start {
+                    k -= 1u64
+                    poly_corners.push(mesh.corner_verts[k])
+                }
+            }
+            poly_offsets.push(poly_corners.len().to_u32())
+            if has_mats { poly_mats.push(face_mats[f]) }
+        }
+        for f in 0u64..source_faces {
+            let start = mesh.face_offsets[f].to_u64()
+            let end = mesh.face_offsets[f + 1u64].to_u64()
+            if end <= start || end > mesh.corner_verts.len() { continue }
+            if !flip_normals {
+                let k = end
+                while k > start {
+                    k -= 1u64
+                    poly_corners.push(mesh.corner_verts[k] + nu)
+                }
+            } else {
+                let k = start
+                while k < end {
+                    poly_corners.push(mesh.corner_verts[k] + nu)
+                    k += 1u64
+                }
+            }
+            poly_offsets.push(poly_corners.len().to_u32())
+            if has_mats { poly_mats.push(face_mats[f]) }
+        }
+        if rim {
+            let edges = Map.new<u64, ModelEdgeRec>()
+            let keys = Vec.new<u64>()
+            for f in 0u64..source_faces {
+                let start = mesh.face_offsets[f].to_u64()
+                let end = mesh.face_offsets[f + 1u64].to_u64()
+                if end <= start || end > mesh.corner_verts.len() { continue }
+                let span = end - start
+                let mi = 0u64
+                while mi < span {
+                    let u = mesh.corner_verts[start + mi]
+                    let v = mesh.corner_verts[start + ((mi + 1u64) % span)]
+                    let lo = if u < v { u } else { v }
+                    let hi = if u < v { v } else { u }
+                    let key = (lo.to_u64() << 32u64) | hi.to_u64()
+                    if edges.lookup(key) is .Some(rec) {
+                        edges.insert(key, ModelEdgeRec { count: rec.count + 1u32, u: rec.u, v: rec.v, mat: rec.mat })
+                    } else {
+                        let fm = if has_mats { face_mats[f] } else { 0u32 }
+                        edges.insert(key, ModelEdgeRec { count: 1u32, u: u, v: v, mat: fm })
+                        keys.push(key)
+                    }
+                    mi += 1u64
+                }
+            }
+            for key in keys {
+                if edges.lookup(key) is .Some(rec) {
+                    if rec.count == 1u32 {
+                        let a = rec.u
+                        let b = rec.v
+                        if !flip_normals {
+                            poly_corners.push(a)
+                            poly_corners.push(a + nu)
+                            poly_corners.push(b + nu)
+                            poly_corners.push(b)
+                        } else {
+                            poly_corners.push(b)
+                            poly_corners.push(b + nu)
+                            poly_corners.push(a + nu)
+                            poly_corners.push(a)
+                        }
+                        poly_offsets.push(poly_corners.len().to_u32())
+                        if has_mats { poly_mats.push(rec.mat) }
+                    }
+                }
+            }
+        }
+        out.face_offsets = poly_offsets
+        out.corner_verts = poly_corners
+        out.edges = model_compute_poly_edges(out.face_offsets.view_of(), out.corner_verts.view_of())
+        if has_mats { out.material_indices = poly_mats }
+    }
     let _ = out.remove_attr("custom_normal")
     out
 }
@@ -1093,8 +1495,8 @@ priv fn model_solidify_internal_ex(move mesh: MeshData, thickness: f32, offset: 
     mesh.sharp_edges = base_next.sharp_edges
     mesh.edge_creases = base_next.edge_creases
     mesh.shape_keys = new_keys
-    mesh.face_offsets = Vec.new<u32>()
-    mesh.corner_verts = Vec.new<u32>()
+    mesh.face_offsets = base_next.face_offsets.clone()
+    mesh.corner_verts = base_next.corner_verts.clone()
     let _ = mesh.remove_attr("custom_normal")
     mesh
 }
@@ -1116,8 +1518,8 @@ pub fn solidify_mesh_preserving_shape_keys_options(mut mesh: MeshData, thickness
     mesh.sharp_edges = next.sharp_edges
     mesh.edge_creases = next.edge_creases
     mesh.shape_keys = next.shape_keys
-    mesh.face_offsets = Vec.new<u32>()
-    mesh.corner_verts = Vec.new<u32>()
+    mesh.face_offsets = next.face_offsets.clone()
+    mesh.corner_verts = next.corner_verts.clone()
     let _ = mesh.remove_attr("custom_normal")
 }
 
@@ -1282,13 +1684,16 @@ priv fn model_subdivide_geom(geom: ModelGeom, cuts: u32, smoothness: f32) -> Mod
 }
 
 priv fn model_subsurf_geom(geom: ModelGeom, levels: u32) -> ModelGeom fails { FfiError } {
-    let current = geom.clone()
-    if levels == 0u32 { return current }
-    for l in 0u32..levels {
-        let next = model_subdivide_geom(current, 1u32, 0.5f32)?
-        current = next
+    if levels == 0u32 { return geom.clone() }
+    let has_mats = !geom.materials.is_empty()
+    let first_mat = model_mat_at(geom.materials.view_of(), 0u64)
+    let shape = model_geom_to_shape(geom.clone())
+    let res = try ba_shape.model.subsurf(shape, levels)
+    let out = match res {
+        .Ok(v) => v,
+        .Err(e) => fail err_invalid("subsurf failed: ${ba_shape.ShapeError.message(e)}"),
     }
-    current
+    model_shape_to_geom(out, has_mats, first_mat)
 }
 
 priv fn model_noise_hash(x: i64, y: i64, z: i64) -> f32 {
@@ -1586,211 +1991,23 @@ priv fn model_bevel_vertex_geom(geom: ModelGeom, width: f32, profile: f32) -> Mo
     out
 }
 
+priv fn model_bevel_destructive_geom(geom: ModelGeom, width: f32, segments: u32, profile: f32, affect_verts: bool) -> ModelGeom fails { FfiError } {
+    if !std.f32.is_finite(width) || width <= 0.0f32 || segments == 0u32 || !std.f32.is_finite(profile) || !(profile >= 0.0f32 && profile <= 1.0f32) {
+        fail err_invalid("the bevel has width $width and $segments segments | fix: pass a width above 0 and 1 or more segments")
+    }
+    model_validate_geom(geom.positions.view_of(), geom.indices.view_of())?
+    if !affect_verts && profile == 0.5f32 && model_is_box(geom.positions.view_of(), geom.indices.view_of()) {
+        return model_rounded_box_geom(geom, width, segments, profile)?
+    }
+    model_bevel_bmesh_geom(geom, width, segments, profile, affect_verts, true)?
+}
+
 priv fn model_bevel_geom(geom: ModelGeom, width: f32, segments: u32, profile: f32, affect_verts: bool) -> ModelGeom fails { FfiError } {
     if !std.f32.is_finite(width) || width <= 0.0f32 || segments == 0u32 || !std.f32.is_finite(profile) || !(profile >= 0.0f32 && profile <= 1.0f32) {
         fail err_invalid("the bevel has width $width and $segments segments | fix: pass a width above 0 and 1 or more segments")
     }
     model_validate_geom(geom.positions.view_of(), geom.indices.view_of())?
-    if affect_verts {
-        return model_bevel_vertex_geom(geom, width, profile)?
-    }
-    if model_is_box(geom.positions.view_of(), geom.indices.view_of()) {
-        return model_rounded_box_geom(geom, width, segments, profile)?
-    }
-    let old_tris = geom.indices.len() / 3u64
-    let edge_counts = Map.new<u64, u32>()
-    let edge_keys = Vec.new<u64>()
-    for t in 0u64..old_tris {
-        let a = geom.indices[t * 3u64]
-        let b = geom.indices[t * 3u64 + 1u64]
-        let c = geom.indices[t * 3u64 + 2u64]
-        let all = [[a, b], [b, c], [c, a]]
-        for ei in 0u64..3u64 {
-            let u = all[ei][0u64]
-            let v = all[ei][1u64]
-            let lo = if u < v { u } else { v }
-            let hi = if u < v { v } else { u }
-            let key = (lo.to_u64() << 32u64) | hi.to_u64()
-            if edge_counts.lookup(key) is .Some(cnt) {
-                edge_counts.insert(key, cnt + 1u32)
-            } else {
-                edge_counts.insert(key, 1u32)
-                edge_keys.push(key)
-            }
-        }
-    }
-    for key in edge_keys {
-        if edge_counts.lookup(key) is .Some(cnt) {
-            if cnt != 2u32 {
-                fail err_invalid("the mesh is open, so its edges cannot be rounded | fix: call .solidify(...) before .bevel(...)")
-            }
-        }
-    }
-    let out = ModelGeom { positions: Vec.new<[f32; 3]>(), indices: Vec.new<u32>() }
-    let mats = geom.materials.clone()
-    let has_mats = !mats.is_empty()
-    let out_mats = Vec.new<u32>()
-    let pfactor = model_bevel_profile_factor(profile)
-    let vertex_mats = Vec.filled<u32>(geom.positions.len(), 0u32)
-    let vertex_mat_set = Vec.filled<bool>(geom.positions.len(), false)
-    let corner_owner = Vec.new<u32>()
-    let link_pairs = Vec.new<(u32, u32)>()
-    let vertex_normals = Vec.filled<Vec3>(geom.positions.len(), Vec3.zero())
-    let uses = Map.new<u64, ModelEdgeUse>()
-    let use_keys = Vec.new<u64>()
-    for t in 0u64..old_tris {
-        let tri = [
-            geom.indices[t * 3u64],
-            geom.indices[t * 3u64 + 1u64],
-            geom.indices[t * 3u64 + 2u64],
-        ]
-        let normal = model_face_normal(geom.positions.view_of(), tri[0u64], tri[1u64], tri[2u64])
-        if normal.len_sq() <= 0.0f32 {
-            fail err_invalid("the mesh has faces with no area, so its edges cannot be rounded | fix: remove those faces first")
-        }
-        let pa = Vec3.from_arr(geom.positions[tri[0u64].to_u64()])
-        let pb = Vec3.from_arr(geom.positions[tri[1u64].to_u64()])
-        let pc = Vec3.from_arr(geom.positions[tri[2u64].to_u64()])
-        let centroid = pa.add(pb).add(pc).scale(1.0f32 / 3.0f32)
-        let face_mat = model_mat_at(mats.view_of(), t)
-        let nid = [0u32, 0u32, 0u32]
-        for k in 0u64..3u64 {
-            let v = tri[k]
-            let p = Vec3.from_arr(geom.positions[v.to_u64()])
-            let to_c = centroid.sub(p)
-            let len_c = to_c.length()
-            if len_c <= 1e-9f32 {
-                fail err_invalid("the mesh has faces with no area, so its edges cannot be rounded | fix: remove those faces first")
-            }
-            let base_t = std.f32.min(0.9f32, width / len_c)
-            let t_inset = if profile == 0.5f32 { base_t } else { std.f32.min(0.9f32, base_t * pfactor) }
-            let np = p.add(to_c.scale(t_inset))
-            let cid = out.positions.len().to_u32()
-            out.positions.push([np.x, np.y, np.z])
-            nid[k] = cid
-            corner_owner.push(v)
-            vertex_normals[v.to_u64()] = vertex_normals[v.to_u64()].add(normal)
-            if has_mats && !vertex_mat_set[v.to_u64()] {
-                vertex_mat_set[v.to_u64()] = true
-                vertex_mats[v.to_u64()] = face_mat
-            }
-        }
-        for k in 0u64..3u64 {
-            let nk = (k + 1u64) % 3u64
-            let u = tri[k]
-            let v = tri[nk]
-            let nu = nid[k]
-            let nv = nid[nk]
-            let lo = if u < v { u } else { v }
-            let hi = if u < v { v } else { u }
-            let key = (lo.to_u64() << 32u64) | hi.to_u64()
-            if uses.lookup(key) is .Some(rec) {
-                if rec.used {
-                    fail err_invalid("the mesh has a nonmanifold edge")
-                }
-                if !(u == rec.v && v == rec.u) {
-                    fail err_invalid("the mesh has inconsistent winding, so its edges cannot be rounded")
-                }
-                model_tri(mut out.indices, rec.nu, nu, rec.nv)
-                if has_mats { out_mats.push(face_mat) }
-                model_tri(mut out.indices, rec.nu, nv, nu)
-                if has_mats { out_mats.push(face_mat) }
-                link_pairs.push((rec.nu, nv))
-                link_pairs.push((rec.nv, nu))
-                uses.insert(key, ModelEdgeUse { used: true, u: rec.u, v: rec.v, nu: rec.nu, nv: rec.nv })
-            } else {
-                uses.insert(key, ModelEdgeUse { used: false, u: u, v: v, nu: nu, nv: nv })
-                use_keys.push(key)
-            }
-        }
-    }
-    for key in use_keys {
-        if uses.lookup(key) is .Some(rec) {
-            if !rec.used {
-                fail err_invalid("the mesh is open, so its edges cannot be rounded | fix: call .solidify(...) before .bevel(...)")
-            }
-        }
-    }
-    let corner_count = out.positions.len()
-    let adj1 = Vec.filled<u32>(corner_count, MODEL_U32_SENTINEL)
-    let adj2 = Vec.filled<u32>(corner_count, MODEL_U32_SENTINEL)
-    for pair in link_pairs {
-        let x = pair.0.to_u64()
-        let y = pair.1.to_u64()
-        let xa = adj1[x]
-        let xb = adj2[x]
-        if xa == MODEL_U32_SENTINEL {
-            adj1[x] = pair.1
-        } else if xb == MODEL_U32_SENTINEL {
-            adj2[x] = pair.1
-        } else {
-            fail err_invalid("the mesh is open, so its edges cannot be rounded | fix: call .solidify(...) before .bevel(...)")
-        }
-        let ya = adj1[y]
-        let yb = adj2[y]
-        if ya == MODEL_U32_SENTINEL {
-            adj1[y] = pair.0
-        } else if yb == MODEL_U32_SENTINEL {
-            adj2[y] = pair.0
-        } else {
-            fail err_invalid("the mesh is open, so its edges cannot be rounded | fix: call .solidify(...) before .bevel(...)")
-        }
-    }
-    for cid in 0u64..corner_count {
-        if adj1[cid] == MODEL_U32_SENTINEL || adj2[cid] == MODEL_U32_SENTINEL {
-            fail err_invalid("the mesh is open, so its edges cannot be rounded | fix: call .solidify(...) before .bevel(...)")
-        }
-    }
-    let visited = Vec.filled<bool>(corner_count, false)
-    for cid in 0u64..corner_count {
-        if visited[cid] { continue }
-        let owner_v = corner_owner[cid].to_u64()
-        let nodes = Vec.new<u32>()
-        let prev = MODEL_U32_SENTINEL
-        let cur = cid.to_u32()
-        while true {
-            visited[cur.to_u64()] = true
-            nodes.push(cur)
-            let n1 = adj1[cur.to_u64()]
-            let n2 = adj2[cur.to_u64()]
-            let next = if n1 != prev { n1 } else { n2 }
-            if next == cid.to_u32() { break }
-            if next == MODEL_U32_SENTINEL || next == prev || visited[next.to_u64()] {
-                fail err_invalid("the mesh is open, so its edges cannot be rounded | fix: call .solidify(...) before .bevel(...)")
-            }
-            if nodes.len() > corner_count {
-                fail err_invalid("the mesh is open, so its edges cannot be rounded | fix: call .solidify(...) before .bevel(...)")
-            }
-            prev = cur
-            cur = next
-        }
-        let apex_p = geom.positions[owner_v]
-        let apex = out.positions.len().to_u32()
-        out.positions.push(apex_p)
-        let avg_n = vertex_normals[owner_v]
-        let fan_mat = if has_mats { vertex_mats[owner_v] } else { 0u32 }
-        let k = nodes.len()
-        for i in 0u64..k {
-            let ni = nodes[i]
-            let nj = nodes[(i + 1u64) % k]
-            if corner_owner[ni.to_u64()] != corner_owner[nj.to_u64()] {
-                fail err_invalid("the mesh is open, so its edges cannot be rounded | fix: call .solidify(...) before .bevel(...)")
-            }
-            let p0 = Vec3.from_arr(out.positions[apex.to_u64()])
-            let p1 = Vec3.from_arr(out.positions[ni.to_u64()])
-            let p2 = Vec3.from_arr(out.positions[nj.to_u64()])
-            if p1.sub(p0).cross(p2.sub(p0)).dot(avg_n) >= 0.0f32 {
-                model_tri(mut out.indices, apex, ni, nj)
-            } else {
-                model_tri(mut out.indices, apex, nj, ni)
-            }
-            if has_mats { out_mats.push(fan_mat) }
-        }
-    }
-    if has_mats { out.materials = out_mats }
-    model_orient_indices(out.positions.view_of(), mut out.indices)
-    model_validate_geom(out.positions.view_of(), out.indices.view_of())?
-    out
+    model_bevel_bmesh_geom(geom, width, segments, profile, affect_verts, true)?
 }
 
 priv fn model_extrude_geom(geom: ModelGeom, ox: f32, oy: f32, oz: f32, scale: f32) -> ModelGeom fails { FfiError } {
@@ -2126,6 +2343,28 @@ priv fn model_mirror_geom(geom: ModelGeom, axis: u32, about: f32) -> ModelGeom f
     let tc = geom.indices.len() / 3u64
     let mats = geom.materials.clone()
     let has_mats = !mats.is_empty()
+    let first_mat = model_mat_at(mats.view_of(), 0u64)
+    let b = model_aabb(geom.positions.view_of())
+    let lo = [b.min.x, b.min.y, b.min.z]
+    let hi = [b.max.x, b.max.y, b.max.z]
+    let lo2 = [lo[0u64], lo[1u64], lo[2u64]]
+    let hi2 = [hi[0u64], hi[1u64], hi[2u64]]
+    lo2[axis.to_u64()] = 2.0f32 * about - hi[axis.to_u64()]
+    hi2[axis.to_u64()] = 2.0f32 * about - lo[axis.to_u64()]
+    let overlap = lo[0u64] <= hi2[0u64] + 1e-4f32 && lo2[0u64] <= hi[0u64] + 1e-4f32
+        && lo[1u64] <= hi2[1u64] + 1e-4f32 && lo2[1u64] <= hi[1u64] + 1e-4f32
+        && lo[2u64] <= hi2[2u64] + 1e-4f32 && lo2[2u64] <= hi[2u64] + 1e-4f32
+    if overlap {
+        let shape = model_geom_to_shape(geom.clone())
+        let axis_name = if axis == 0u32 { "x" } else if axis == 1u32 { "y" } else { "z" }
+        let res = try ba_shape.model.mirror(shape, axis_name, about)
+        match res {
+            .Ok(out) => {
+                return model_shape_to_geom(out, has_mats, first_mat)
+            },
+            .Err(_) => {},
+        }
+    }
     let out_mats = Vec.new<u32>()
     let new_verts = checked_mul_u64(n, 2u64)?
     let new_tris = checked_mul_u64(tc, 2u64)?
@@ -2145,9 +2384,9 @@ priv fn model_mirror_geom(geom: ModelGeom, axis: u32, about: f32) -> ModelGeom f
     let nu = n.to_u32()
     for t in 0u64..tc {
         let a = geom.indices[t * 3u64] + nu
-        let b = geom.indices[t * 3u64 + 1u64] + nu
+        let b2 = geom.indices[t * 3u64 + 1u64] + nu
         let c = geom.indices[t * 3u64 + 2u64] + nu
-        model_tri(mut indices, a, c, b)
+        model_tri(mut indices, a, c, b2)
         if has_mats { out_mats.push(model_mat_at(mats.view_of(), t)) }
     }
     model_validate_geom(positions.view_of(), indices.view_of())?
@@ -2276,28 +2515,152 @@ priv fn model_commit_geom(
     let _ = st.meshes[mi].remove_attr("custom_normal")
 }
 
-pub fn model_bevel_mesh_pub(mesh: MeshData, width: f32, segments: u32, profile: f32, affect_verts: bool) -> MeshData fails { FfiError } {
-    let mats = model_expand_triangle_materials(mesh)
-    let base = ModelGeom {
-        positions: mesh.positions.clone(),
-        indices: mesh.indices.clone(),
-        materials: mats,
+pub fn model_bevel_mesh_options(mut mesh: MeshData, width: f32, segments: u32, profile: f32, affect_verts: bool, clamp: bool, harden: bool) -> MeshData fails { FfiError } {
+    let _ = harden
+    if !std.f32.is_finite(width) || width <= 0.0f32 || segments == 0u32 || !std.f32.is_finite(profile) || !(profile >= 0.0f32 && profile <= 1.0f32) {
+        fail err_invalid("the bevel has width $width and $segments segments | fix: pass a width above 0 and 1 or more segments")
     }
-    let geom = model_bevel_geom(base, width, segments, profile, affect_verts)?
-    let new_faces = geom.indices.len() / 3u64
+    model_validate_geom(mesh.positions.view_of(), mesh.indices.view_of())?
+    let faces = Vec.new<ModelBmeshFace>()
+    let source_tri_box = mesh.positions.len() == 8u64 && mesh.indices.len() == 36u64
+        && (mesh.face_offsets.len() < 2u64 || mesh.face_offsets.len() == 13u64)
+    if source_tri_box {
+        let b = model_aabb(mesh.positions.view_of())
+        let corner_idx = Vec.filled<i64>(8u64, -1i64)
+        for vi in 0u64..mesh.positions.len() {
+            let p = mesh.positions[vi]
+            let mask = 0u64
+            if p[0u64] == b.max.x { mask = mask | 1u64 } else if p[0u64] != b.min.x { mask = mask | 64u64 }
+            if p[1u64] == b.max.y { mask = mask | 2u64 } else if p[1u64] != b.min.y { mask = mask | 64u64 }
+            if p[2u64] == b.max.z { mask = mask | 4u64 } else if p[2u64] != b.min.z { mask = mask | 64u64 }
+            if mask < 8u64 { corner_idx[mask] = vi.to_i64() }
+        }
+        let quads = [
+            [0u64, 2u64, 3u64, 1u64],
+            [4u64, 5u64, 7u64, 6u64],
+            [0u64, 1u64, 5u64, 4u64],
+            [2u64, 6u64, 7u64, 3u64],
+            [0u64, 4u64, 6u64, 2u64],
+            [1u64, 3u64, 7u64, 5u64],
+        ]
+        let bm_mat = if !mesh.material_indices.is_empty() { mesh.material_indices[0u64] } else { 0u32 }
+        for qi in 0u64..6u64 {
+            let q = quads[qi]
+            let ok = corner_idx[q[0u64]].to_u64() >= 0u64
+                && corner_idx[q[1u64]].to_u64() >= 0u64
+                && corner_idx[q[2u64]].to_u64() >= 0u64
+                && corner_idx[q[3u64]].to_u64() >= 0u64
+            if ok {
+                let f = ModelBmeshFace { corners: Vec.new<u64>(), uvs: Vec.new<[f32; 2]>(), material: bm_mat }
+                for ci in 0u64..4u64 { f.corners.push(corner_idx[q[ci]].to_u64()) }
+                faces.push(move f)
+            }
+        }
+    } else if mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() > 0u64 {
+        let source_faces = mesh.face_offsets.len() - 1u64
+        let has_uv = mesh.uv_layers.len() > 0u64 && mesh.uv_layers[0u64].uvs.len() == mesh.corner_verts.len()
+        for f in 0u64..source_faces {
+            let start = mesh.face_offsets[f].to_u64()
+            let end = mesh.face_offsets[f + 1u64].to_u64()
+            if end <= start || end - start < 3u64 || end > mesh.corner_verts.len() { continue }
+            let fmat = if f < mesh.material_indices.len() { mesh.material_indices[f] } else { 0u32 }
+            let mf = ModelBmeshFace { corners: Vec.new<u64>(), uvs: Vec.new<[f32; 2]>(), material: fmat }
+            let ci = start
+            while ci < end {
+                mf.corners.push(mesh.corner_verts[ci].to_u64())
+                if has_uv { mf.uvs.push(mesh.uv_layers[0u64].uvs[ci]) } else { mf.uvs.push([0.0f32, 0.0f32]) }
+                ci += 1u64
+            }
+            faces.push(move mf)
+        }
+    } else {
+        let tc = mesh.indices.len() / 3u64
+        let has_uv = mesh.uv_layers.len() > 0u64 && mesh.uv_layers[0u64].uvs.len() == mesh.indices.len()
+        for t in 0u64..tc {
+            let fmat = if t < mesh.material_indices.len() { mesh.material_indices[t] } else { 0u32 }
+            let mf = ModelBmeshFace { corners: Vec.new<u64>(), uvs: Vec.new<[f32; 2]>(), material: fmat }
+            mf.corners.push(mesh.indices[t * 3u64].to_u64())
+            mf.corners.push(mesh.indices[t * 3u64 + 1u64].to_u64())
+            mf.corners.push(mesh.indices[t * 3u64 + 2u64].to_u64())
+            for ci in 0u64..3u64 {
+                if has_uv { mf.uvs.push(mesh.uv_layers[0u64].uvs[t * 3u64 + ci]) } else { mf.uvs.push([0.0f32, 0.0f32]) }
+            }
+            faces.push(move mf)
+        }
+    }
+    let bm = model_bmesh_from_faces(mesh.positions.view_of(), move faces)
+    let ops = Vec.with_capacity<std.json.Value>(1u64)
+    ops.push(model_bmesh_bevel_op(width, segments, profile, affect_verts, clamp))
+    let res = ba_core.bmesh.Mesh.apply(bm, ops.view_of())
+    let out_bm = match res {
+        .Ok(v) => v,
+        .Err(e) => fail err_invalid("bevel failed: ${ba_core.Error.format(e)}"),
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(out_bm.positions.len())
+    for p in out_bm.positions { positions.push([p.x, p.y, p.z]) }
+    let poly_offsets = Vec.new<u32>()
+    let poly_corners = Vec.new<u32>()
+    let poly_mats = Vec.new<u32>()
+    let poly_sharp = Vec.new<bool>()
+    let indices = Vec.new<u32>()
+    let has_uv = mesh.uv_layers.len() > 0u64
+    let uv_layers = Vec.with_capacity<UvLayer>(mesh.uv_layers.len())
+    for li in 0u64..mesh.uv_layers.len() {
+        uv_layers.push(UvLayer { name: mesh.uv_layers[li].name.clone(), uvs: Vec.new<[f32; 2]>() })
+    }
+    poly_offsets.push(0u32)
+    for face in out_bm.faces {
+        let n = face.corners.len()
+        if n < 3u64 { continue }
+        let first_v = face.corners[0u64].vertex.to_u32()
+        let k = 0u64
+        while k < n {
+            let c = face.corners[k]
+            poly_corners.push(c.vertex.to_u32())
+            if has_uv {
+                for li in 0u64..uv_layers.len() {
+                    if li == 0u64 {
+                        uv_layers[li].uvs.push([c.uv.x, c.uv.y])
+                    } else {
+                        uv_layers[li].uvs.push([0.0f32, 0.0f32])
+                    }
+                }
+            }
+            k += 1u64
+        }
+        poly_offsets.push(poly_corners.len().to_u32())
+        poly_mats.push(face.material)
+        poly_sharp.push(!face.smooth)
+        let j = 1u64
+        while j + 1u64 < n {
+            model_tri(mut indices, first_v, face.corners[j].vertex.to_u32(), face.corners[j + 1u64].vertex.to_u32())
+            j += 1u64
+        }
+    }
+    model_validate_geom(positions.view_of(), indices.view_of())?
     let out = mesh.clone()
-    out.positions = geom.positions
-    out.indices = geom.indices
-    out.edges = model_compute_edges(out.indices.view_of())
+    out.positions = positions
+    out.indices = indices
+    out.edges = model_compute_poly_edges(poly_offsets.view_of(), poly_corners.view_of())
     out.normals = model_vertex_normals(out.positions.view_of(), out.indices.view_of())
-    out.material_indices = geom.materials
-    out.sharp_faces = if mesh.sharp_faces.len() == new_faces && new_faces > 0u64 { mesh.sharp_faces } else { Vec.new<bool>() }
+    out.uv_layers = uv_layers
+    if out.uv_layers.len() > 0u64 {
+        if out.active_uv.to_u64() >= out.uv_layers.len() { out.active_uv = 0u32 }
+        if out.render_uv.to_u64() >= out.uv_layers.len() { out.render_uv = 0u32 }
+    }
+    out.material_indices = poly_mats
+    out.sharp_faces = poly_sharp
     out.sharp_edges = Vec.new<bool>()
     out.edge_creases = Vec.new<f32>()
-    out.face_offsets = Vec.new<u32>()
-    out.corner_verts = Vec.new<u32>()
+    out.face_offsets = poly_offsets
+    out.corner_verts = poly_corners
     let _ = out.remove_attr("custom_normal")
     out
+}
+
+pub fn model_bevel_mesh_pub(mesh: MeshData, width: f32, segments: u32, profile: f32, affect_verts: bool) -> MeshData fails { FfiError } {
+    let tmp = mesh.clone()
+    model_bevel_mesh_options(mut tmp, width, segments, profile, affect_verts, true, false)?
 }
 
 priv fn model_live_name_used(st: SceneState, name: str) -> bool {
@@ -2333,14 +2696,10 @@ priv fn model_insert_mesh(
     if name == "Camera" || name == "Light" {
         fail err_invalid("invalid or duplicate mesh name")
     }
-    let final_name = name.clone()
     if model_live_name_used(st, name) {
-        if st.is_engine {
-            final_name = model_unique_name(st, name)
-        } else {
-            fail err_invalid("invalid or duplicate mesh name")
-        }
+        fail err_invalid("invalid or duplicate mesh name")
     }
+    let final_name = name.clone()
     model_validate_geom(geom.positions.view_of(), geom.indices.view_of())?
     let mid = st.alloc_id()?
     let oid = st.alloc_obj_id()?
@@ -2468,7 +2827,7 @@ priv fn model_scene_rounded_box(
         fail err_invalid("bevel segments is 0 | fix: pass 1 for a flat chamfer or 3 or more for a rounded edge")
     }
     let base = model_box_geom(x, y, z)
-    let geo = model_bevel_geom(base, radius, segments, 0.5f32, false)?
+    let geo = model_rounded_box_geom(base, radius, segments, 0.5f32)?
     model_insert_mesh(mut st, name, move geo, true)?
 }
 
@@ -2535,7 +2894,7 @@ priv fn model_scene_modify(
     let mesh_name = st.meshes[mi].name.clone()
     let result = match op {
         "bevel" => {
-            let bevel_res: Result<ModelGeom, FfiError> = try model_bevel_geom(base, x, n, 0.5f32, false)
+            let bevel_res: Result<ModelGeom, FfiError> = try model_bevel_destructive_geom(base, x, n, 0.5f32, false)
             match bevel_res {
                 .Ok(v) => v,
                 .Err(e) => fail FfiError { status: e.status, message: "bevel on object '${mesh_name}': ${e.message}" },

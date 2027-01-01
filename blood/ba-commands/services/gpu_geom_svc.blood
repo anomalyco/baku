@@ -1733,6 +1733,16 @@ priv fn eval_edge(v0p: [f32; 3], v1p: [f32; 3], q0: Quadric, q1: Quadric) -> (f6
     }
 }
 
+priv fn decim_corner_uv(uvs: [[f32; 2]], n_t: u64, n_v: u64, ti: u64, ci: u64) -> [f32; 2] {
+    if uvs.len() == n_t * 3u64 {
+        return uvs[ti * 3u64 + ci]
+    }
+    if uvs.len() == n_v {
+        return [0.0f32, 0.0f32]
+    }
+    [0.0f32, 0.0f32]
+}
+
 priv fn collapse_valid(
     v0: u32, v1: u32, target: [f32; 3],
     positions: [ [f32; 3] ],
@@ -1740,10 +1750,9 @@ priv fn collapse_valid(
     tris: [[u32; 3]],
     tris_a: [Vec<u32>],
     tris_b: [Vec<u32>],
-    boundary_vert: [bool],
-    preserve_boundary: bool,
+    locked_vert: [bool],
 ) -> bool {
-    if preserve_boundary && (boundary_vert[v0.to_u64()] || boundary_vert[v1.to_u64()]) {
+    if locked_vert[v0.to_u64()] || locked_vert[v1.to_u64()] {
         return false
     }
     // Collect affected faces from both vertex adjacency lists
@@ -1810,12 +1819,25 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
             (n_t.to_f32() * r).to_u64()
         }
     }
-    if target >= n_t {
+    if target == 0u64 {
+        return .Err(ba_protocol.CommandError.new(.InvalidState, "target_tris must be at least 1"))
+    }
+    if target == n_t {
         return .Ok(ba_commands.svc.types.RemeshResp {
             mesh: mesh,
             backend: "cpu",
             warnings: Vec.new(),
         })
+    }
+    if target > n_t {
+        if req.best_effort {
+            return .Ok(ba_commands.svc.types.RemeshResp {
+                mesh: mesh,
+                backend: "cpu",
+                warnings: Vec.new(),
+            })
+        }
+        return .Err(ba_protocol.CommandError.new(.InvalidState, "target_tris ${target} exceeds input triangle count ${n_t}"))
     }
 
     let mode = req.mode
@@ -1886,15 +1908,92 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
         ti = ti + 1u64
     }
 
-    // Vertex boundary flag
-    let boundary_vert: Vec<bool> = Vec.filled<bool>(n_v, false)
+    // Vertex boundary / constraint locks
+    let locked_vert: Vec<bool> = Vec.filled<bool>(n_v, false)
+    let closed: bool = true
     for e in edges {
         let key = e.0.to_u64() * n_v + e.1.to_u64()
         match edge_face_count.get_cloned(key) {
             .Some(c) => {
-                if c == 1u32 {
-                    boundary_vert[e.0.to_u64()] = true
-                    boundary_vert[e.1.to_u64()] = true
+                if c != 2u32 {
+                    closed = false
+                    break
+                }
+            }
+            .None => { closed = false; break }
+        }
+    }
+    if !req.best_effort && closed && (target % 2u64) != 0u64 {
+        return .Err(ba_protocol.CommandError.new(.InvalidState, "a closed mesh requires an even triangle target"))
+    }
+    let has_uvs_dec: bool = mesh.uvs.len() == n_t * 3u64 || mesh.uvs.len() == n_v
+    let edge_first_face: std.BTreeMap<u64, (u64, u64)> = std.BTreeMap.new<u64, (u64, u64)>()
+    let has_mats_dec: bool = mesh.material_indices.len() == n_t
+    ti = 0u64
+    while ti < n_t {
+        let t = mesh.triangles[ti]
+        let pairs: [[u32; 2]; 3] = [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]]
+        let ci = 0u64
+        while ci < 3u64 {
+            let uv = pairs[ci]
+            let lo = if uv[0] < uv[1] { uv[0] } else { uv[1] }
+            let hi = if uv[0] < uv[1] { uv[1] } else { uv[0] }
+            let key = lo.to_u64() * n_v + hi.to_u64()
+            match edge_first_face.get_cloned(key) {
+                .Some(prev) => {
+                    if edge_face_count.get_cloned(key) == .Some(2u32) {
+                        let protect = false
+                        if has_mats_dec && mesh.material_indices[prev.0] != mesh.material_indices[ti] {
+                            protect = true
+                        }
+                        if req.preserve_sharp && !protect {
+                            let t0 = mesh.triangles[prev.0]
+                            let t1 = t
+                            match tri_normal_f64(mesh.positions[t0[0].to_u64()], mesh.positions[t0[1].to_u64()], mesh.positions[t0[2].to_u64()]) {
+                                .Some(n0) => {
+                                    match tri_normal_f64(mesh.positions[t1[0].to_u64()], mesh.positions[t1[1].to_u64()], mesh.positions[t1[2].to_u64()]) {
+                                        .Some(n1) => {
+                                            let d = n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]
+                                            if d < 0.8660254f32 {
+                                                protect = true
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        if req.preserve_seams && has_uvs_dec && !protect {
+                            let u_prev = decim_corner_uv(mesh.uvs.view_of(), n_t, n_v, prev.0, prev.1)
+                            let u_cur = decim_corner_uv(mesh.uvs.view_of(), n_t, n_v, ti, ci)
+                            let v_prev = decim_corner_uv(mesh.uvs.view_of(), n_t, n_v, prev.0, (prev.1 + 1u64) % 3u64)
+                            let v_cur = decim_corner_uv(mesh.uvs.view_of(), n_t, n_v, ti, (ci + 1u64) % 3u64)
+                            if u_prev[0] != u_cur[0] || u_prev[1] != u_cur[1] || v_prev[0] != v_cur[0] || v_prev[1] != v_cur[1] {
+                                protect = true
+                            }
+                        }
+                        if protect {
+                            locked_vert[lo.to_u64()] = true
+                            locked_vert[hi.to_u64()] = true
+                        }
+                    }
+                }
+                .None => {
+                    edge_first_face.insert(key, (ti, ci))
+                }
+            }
+            ci = ci + 1u64
+        }
+        ti = ti + 1u64
+    }
+    for e in edges {
+        let key = e.0.to_u64() * n_v + e.1.to_u64()
+        match edge_face_count.get_cloned(key) {
+            .Some(c) => {
+                if c != 2u32 && req.preserve_boundary {
+                    locked_vert[e.0.to_u64()] = true
+                    locked_vert[e.1.to_u64()] = true
                 }
             }
             .None => {}
@@ -1947,10 +2046,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
 
     // Iterative collapse
     let current_tris = n_t
-    let max_iters: u64 = n_e * 2u64 + 64u64
-    let iter: u64 = 0u64
-    while current_tris > target && iter < max_iters {
-        iter = iter + 1u64
+    while current_tris > target {
         // Find cheapest alive edge
         let best_i: i64 = -1i64
         let best_c: f64 = 1e30f64
@@ -1985,8 +2081,7 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
             mesh.triangles.view_of(),
             v_tris_a.view_of(),
             v_tris_b.view_of(),
-            boundary_vert.view_of(),
-            req.preserve_boundary,
+            locked_vert.view_of(),
         )
         if !valid { continue }
 
@@ -2070,6 +2165,10 @@ priv fn decimate_impl(req: ba_commands.svc.types.DecimateReq) -> Result<ba_comma
             new_tris.push([r0.to_u32(), r1.to_u32(), r2.to_u32()])
         }
         ti = ti + 1u64
+    }
+
+    if !req.best_effort && current_tris != target {
+        return .Err(ba_protocol.CommandError.new(.InvalidState, "cannot decimate to exact target_tris ${target}: stopped at ${current_tris} triangles"))
     }
 
     let normals = recompute_normals(new_positions.view_of(), new_tris.view_of())

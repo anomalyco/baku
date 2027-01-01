@@ -4941,8 +4941,8 @@ test "film camera keys pose parent interpolation and shots" {
         assert shots.len() == 1u64
         assert shots[0u64].frame == 1u32
         assert shots[0u64].name == "Shot"
-        assert shots[0u64].camera_id == 0u32
-        assert active_cam == .Some(0u32)
+        assert shots[0u64].camera_id != 0u32 && shots[0u64].camera_id != BA_INVALID_ID
+        assert active_cam == .Some(shots[0u64].camera_id)
         let bad_cam = cam_cfg
         bad_cam.lens_mm = 0.0f32
         write_BaCamera(shake_addr, bad_cam)?

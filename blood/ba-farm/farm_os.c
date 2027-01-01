@@ -148,6 +148,7 @@ static int copy_name(const uint8_t *p, size_t n, char *dst, size_t cap) {
 #include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -160,7 +161,15 @@ static int copy_name(const uint8_t *p, size_t n, char *dst, size_t cap) {
 
 #if defined(__linux__)
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
+#ifndef SYS_close_range
+#ifdef __NR_close_range
+#define SYS_close_range __NR_close_range
+#else
+#define SYS_close_range 436
+#endif
+#endif
 #elif defined(__APPLE__)
 #include <sys/mount.h>
 #include <crt_externs.h>
@@ -234,6 +243,90 @@ static int make_pipe(int fds[2]) {
         return -1;
     }
     return 0;
+}
+
+/* Post-fork child helper: close every fd >= 3 except keep_fd. Async-signal-safe:
+   raw syscalls only, no malloc/opendir, no glibc close_range() wrapper (Rocky 8 has glibc 2.28). */
+static void close_fds_except(int keep_fd) {
+#if defined(__linux__)
+    {
+        unsigned int start = 3u;
+        int cr_ok = 1;
+        if (keep_fd >= 3) {
+            if ((unsigned int)keep_fd > start) {
+                if (syscall(SYS_close_range, start, (unsigned int)keep_fd - 1u, 0u) != 0) cr_ok = 0;
+            }
+            start = (unsigned int)keep_fd + 1u;
+        }
+        if (cr_ok && syscall(SYS_close_range, start, ~0u, 0u) == 0) return;
+    }
+#endif
+#if defined(__linux__) && defined(SYS_getdents64)
+    {
+        struct ba_linux_dirent64 {
+            uint64_t d_ino;
+            int64_t d_off;
+            unsigned short d_reclen;
+            unsigned char d_type;
+            char d_name[];
+        };
+        int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+            union {
+                char b[4096];
+                uint64_t align;
+            } du;
+            int saw = 0;
+            for (;;) {
+                long n = syscall(SYS_getdents64, dfd, du.b, sizeof(du.b));
+                if (n > 0) saw = 1;
+                if (n <= 0) break;
+                long off = 0;
+                size_t hdr = offsetof(struct ba_linux_dirent64, d_name);
+                while (off + (long)hdr < n) {
+                    const struct ba_linux_dirent64 *de =
+                        (const struct ba_linux_dirent64 *)(const void *)(du.b + off);
+                    if (de->d_reclen < (unsigned short)(hdr + 1u) ||
+                        off + (long)de->d_reclen > n) break;
+                    size_t name_cap = (size_t)de->d_reclen - hdr;
+                    unsigned int fd = 0u;
+                    int numeric = 1, any = 0;
+                    size_t si;
+                    for (si = 0u; si < name_cap; si++) {
+                        char ch = de->d_name[si];
+                        if (ch == '\0') break;
+                        if (ch < '0' || ch > '9') { numeric = 0; break; }
+                        any = 1;
+                        if (fd > 0x0fffffffu) { numeric = 0; break; }
+                        fd = fd * 10u + (unsigned int)(ch - '0');
+                    }
+                    if (si == name_cap) numeric = 0;
+                    if (numeric && any && fd >= 3u && fd <= 0x7fffffffu &&
+                        (int)fd != keep_fd && (int)fd != dfd) {
+                        (void)close((int)fd);
+                    }
+                    off += (long)de->d_reclen;
+                }
+            }
+            (void)close(dfd);
+            if (saw) return;
+        }
+    }
+#endif
+    long limit = -1;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        if (rl.rlim_cur > (rlim_t)0x7fffffff) limit = 0x7fffffffL;
+        else limit = (long)rl.rlim_cur;
+    }
+    if (limit <= 0) {
+        long sc = sysconf(_SC_OPEN_MAX);
+        if (sc > 0) limit = sc;
+    }
+    if (limit <= 0 || limit > 0x7fffffffL) limit = 1048576L;
+    for (long fd = 3; fd < limit; fd++) {
+        if (fd != (long)keep_fd) (void)close((int)fd);
+    }
 }
 
 static int open_cloexec(const char *path, int flags, mode_t mode) {
@@ -1073,8 +1166,6 @@ int32_t ba_fos_spawn(const uint8_t *argv_bsl, size_t argv_len,
         }
         exe_path = exe_buf;
     }
-    long maxfd = sysconf(_SC_OPEN_MAX);
-    if (maxfd <= 0 || maxfd > 65536) maxfd = 65536;
     int p_in[2] = {-1, -1}, p_out[2] = {-1, -1}, p_err[2] = {-1, -1};
     int null_in = -1, null_out = -1, null_err = -1;
     int ep[2] = {-1, -1};
@@ -1131,7 +1222,7 @@ int32_t ba_fos_spawn(const uint8_t *argv_bsl, size_t argv_len,
             if (dup2(null_err, 2) < 0) { write_err_code(ep[1], errno); _exit(127); }
         }
         if (flags & 1024u) {
-            for (int x = 3; x < (int)maxfd; x++) if (x != ep[1]) (void)close(x);
+            close_fds_except(ep[1]);
         } else {
             int known[] = {p_in[0], p_in[1], p_out[0], p_out[1], p_err[0], p_err[1],
                            null_in, null_out, null_err, ep[0]};
@@ -2429,19 +2520,87 @@ int32_t ba_fos_spawn(const uint8_t *argv_bsl, size_t argv_len,
                                 &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (child_err == INVALID_HANDLE_VALUE) { fail_err = (int)GetLastError(); goto wcleanup; }
     }
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = (DWORD)sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = child_in != INVALID_HANDLE_VALUE ? child_in : GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = child_out != INVALID_HANDLE_VALUE ? child_out : GetStdHandle(STD_OUTPUT_HANDLE);
-    si.hStdError = child_err != INVALID_HANDLE_VALUE ? child_err : GetStdHandle(STD_ERROR_HANDLE);
+    HANDLE si_in = child_in != INVALID_HANDLE_VALUE ? child_in : GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE si_out = child_out != INVALID_HANDLE_VALUE ? child_out : GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE si_err = child_err != INVALID_HANDLE_VALUE ? child_err : GetStdHandle(STD_ERROR_HANDLE);
     DWORD creation = 0;
     if (envw) creation |= CREATE_UNICODE_ENVIRONMENT;
     if (flags & 2u) creation |= CREATE_NO_WINDOW;
     if (flags & 4u) creation |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-    BOOL ok = CreateProcessW(app, cmd, NULL, NULL, TRUE, creation, envw, cwdw, &si, &pi);
-    if (!ok) { fail_err = (int)GetLastError(); goto wcleanup; }
+    BOOL ok = FALSE;
+    int spawn_err = 0;
+    if (flags & 1024u) {
+        HANDLE cand[3] = {si_in, si_out, si_err};
+        HANDLE inherit_list[3];
+        DWORD n_inherit = 0;
+        for (int i = 0; i < 3; i++) {
+            HANDLE h = cand[i];
+            if (h == NULL || h == INVALID_HANDLE_VALUE) continue;
+            DWORD hflags = 0;
+            if (!GetHandleInformation(h, &hflags) || (hflags & HANDLE_FLAG_INHERIT) == 0) continue;
+            int dup = 0;
+            for (DWORD k = 0; k < n_inherit; k++) {
+                if (inherit_list[k] == h) { dup = 1; break; }
+            }
+            if (!dup && n_inherit < 3) inherit_list[n_inherit++] = h;
+        }
+        if (n_inherit == 0) {
+            STARTUPINFOW si;
+            memset(&si, 0, sizeof(si));
+            si.cb = (DWORD)sizeof(si);
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = si_in;
+            si.hStdOutput = si_out;
+            si.hStdError = si_err;
+            ok = CreateProcessW(app, cmd, NULL, NULL, FALSE, creation, envw, cwdw, &si, &pi);
+            if (!ok) spawn_err = (int)GetLastError();
+        } else {
+            STARTUPINFOEXW six;
+            memset(&six, 0, sizeof(six));
+            six.StartupInfo.cb = (DWORD)sizeof(STARTUPINFOEXW);
+            six.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            six.StartupInfo.hStdInput = si_in;
+            six.StartupInfo.hStdOutput = si_out;
+            six.StartupInfo.hStdError = si_err;
+            SIZE_T attr_size = 0;
+            (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+            LPPROC_THREAD_ATTRIBUTE_LIST attrs =
+                (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size ? attr_size : 1);
+            if (!attrs) {
+                spawn_err = ERROR_NOT_ENOUGH_MEMORY;
+            } else {
+                if (!InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size)) {
+                    spawn_err = (int)GetLastError();
+                } else {
+                    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                   inherit_list,
+                                                   (SIZE_T)n_inherit * sizeof(HANDLE),
+                                                   NULL, NULL)) {
+                        spawn_err = (int)GetLastError();
+                    } else {
+                        six.lpAttributeList = attrs;
+                        ok = CreateProcessW(app, cmd, NULL, NULL, TRUE,
+                                            creation | EXTENDED_STARTUPINFO_PRESENT,
+                                            envw, cwdw, &six.StartupInfo, &pi);
+                        if (!ok) spawn_err = (int)GetLastError();
+                    }
+                    DeleteProcThreadAttributeList(attrs);
+                }
+                free(attrs);
+            }
+        }
+    } else {
+        STARTUPINFOW si;
+        memset(&si, 0, sizeof(si));
+        si.cb = (DWORD)sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = si_in;
+        si.hStdOutput = si_out;
+        si.hStdError = si_err;
+        ok = CreateProcessW(app, cmd, NULL, NULL, TRUE, creation, envw, cwdw, &si, &pi);
+        if (!ok) spawn_err = (int)GetLastError();
+    }
+    if (!ok) { fail_err = spawn_err ? spawn_err : (int)GetLastError(); goto wcleanup; }
     started = 1;
     if (child_in != INVALID_HANDLE_VALUE) { CloseHandle(child_in); child_in = INVALID_HANDLE_VALUE; }
     if (child_out != INVALID_HANDLE_VALUE) { CloseHandle(child_out); child_out = INVALID_HANDLE_VALUE; }

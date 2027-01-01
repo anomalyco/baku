@@ -153,11 +153,27 @@ fn triangles_to_faces(tris: Vec<[u32; 3]>) -> Vec<Vec<u32>> {
 }
 
 fn has_custom_normals(g: ba_commands.dom.MeshGeometry) -> bool {
-    if g.corner_normals.is_empty() {
-        return false
-    }
     for i in 0..g.corner_normals.len() {
         let n: [f32; 3] = g.corner_normals[i]
+        if n[0] != 0.0f32 || n[1] != 0.0f32 || n[2] != 0.0f32 {
+            return true
+        }
+    }
+    for i in 0..g.point_normals.len() {
+        let n: [f32; 3] = g.point_normals[i]
+        if n[0] != 0.0f32 || n[1] != 0.0f32 || n[2] != 0.0f32 {
+            return true
+        }
+    }
+    false
+}
+
+fn has_custom_point_normals(g: ba_commands.dom.MeshGeometry) -> bool {
+    if g.point_normals.is_empty() {
+        return false
+    }
+    for i in 0..g.point_normals.len() {
+        let n: [f32; 3] = g.point_normals[i]
         if n[0] != 0.0f32 || n[1] != 0.0f32 || n[2] != 0.0f32 {
             return true
         }
@@ -183,7 +199,7 @@ fn mesh_object(
     .Ok(handle)
 }
 
-fn scene_meshes(
+pub fn scene_meshes(
     engine: ba_commands.dom.NativeEngine,
     names: Vec<str>,
 ) -> Result<(), ba_protocol.CommandError> {
@@ -357,7 +373,16 @@ fn reference(
             _ => triangles_to_faces(eval_triangles),
         },
     }
-    let normals: Vec<[f32; 3]> = if eval_normals.len() == positions_len && positions_len > 0u64 {
+    let use_authored_point_normals: bool = custom_normals && keeps_faces && match base_opt {
+        .Some(b) => has_custom_point_normals(b) && b.point_normals.len() == positions_len,
+        .None => false,
+    }
+    let normals: Vec<[f32; 3]> = if use_authored_point_normals && positions_len > 0u64 {
+        match base_opt {
+            .Some(b) => b.point_normals,
+            .None => eval_normals
+        }
+    } else if eval_normals.len() == positions_len && positions_len > 0u64 {
         eval_normals
     } else {
         compute_vertex_normals(positions.view_of(), faces.view_of())
@@ -378,7 +403,16 @@ fn reference(
                     .None
                 }
             }
-            _ => .None,
+            _ => match base_opt {
+                .Some(b) => {
+                    if b.corner_normals.len() == corner_count && !b.corner_normals.is_empty() {
+                        .Some(b.corner_normals)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            },
         }
     } else {
         .None
@@ -506,6 +540,32 @@ fn create_snapshot(
     .Ok(created)
 }
 
+fn gpu_refusal_reason(engine: ba_commands.dom.NativeEngine, name: str) -> str {
+    let handle_opt = mesh_object(engine, name)
+    match handle_opt {
+        .Ok(handle) => {
+            match engine.shape_key_names(handle) {
+                .Ok(keys) => {
+                    if keys.len() > 0u64 {
+                        return "shape keys require Blender"
+                    }
+                }
+                .Err(_) => {}
+            }
+            match ba_commands.core.geom.author.read_mesh(engine, name) {
+                .Ok(g) => {
+                    if has_custom_normals(g) {
+                        return "existing custom normals require Blender"
+                    }
+                }
+                .Err(_) => {}
+            }
+            "GPU stack evaluation is not available in this build"
+        }
+        .Err(_) => "GPU stack evaluation is not available in this build"
+    }
+}
+
 fn evaluate(
     mut engine: ba_commands.dom.NativeEngine,
     names: Vec<str>,
@@ -514,9 +574,11 @@ fn evaluate(
     solver: str,
 ) -> Result<Vec<Row>, ba_protocol.CommandError> {
     if solver != "BLENDER" && solver != "AUTO" {
+        let first: str = if names.len() > 0u64 { names[0] } else { "" }
+        let reason = gpu_refusal_reason(engine, first)
         return .Err(ba_commands.jv.err_state_hint(
-            "mesh.evaluate: GPU stack evaluation is not available in this build",
-            "Pass solver AUTO or BLENDER to evaluate the stack with the engine's evaluator."))
+            "${first}: ${reason}",
+            "Pass solver AUTO to fall back to the BLENDER solver, or solver BLENDER."))
     }
     let rows: Vec<Row> = Vec.new<Row>()
     let elements: u64 = 0u64
@@ -524,6 +586,7 @@ fn evaluate(
     let failed: Option<ba_protocol.CommandError> = .None
     for ni in 0..names.len() {
         let name: str = names[ni]
+        let auto_reason: str = if solver == "AUTO" { gpu_refusal_reason(engine, name) } else { "" }
         for fi in 0..frames.len() {
             let frame: i32 = frames[fi]
             if explicit {
@@ -537,6 +600,9 @@ fn evaluate(
             }
             match reference(engine, name) {
                 .Ok(row) => {
+                    if solver == "AUTO" && row.fallback is .None {
+                        row.fallback = .Some(auto_reason.clone())
+                    }
                     let add: u64 = row_elements(row)
                     if elements > std.u64.MAX - add {
                         failed = .Some(ba_commands.jv.err_hint(

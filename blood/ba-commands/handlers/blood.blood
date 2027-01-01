@@ -99,6 +99,21 @@ pub fn take_preloaded_plugin(
     }
 }
 
+priv fn bytes_are_basimsrc_v1(bytes: [u8]) -> bool {
+    if bytes.len() < 20u64 {
+        return false
+    }
+    let magic: [u8; 8] = [66u8, 65u8, 83u8, 73u8, 77u8, 83u8, 82u8, 67u8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if bytes[i] != magic[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    std.bytes.load_u32_le(bytes, 8u64) == 1u32
+}
+
 pub fn persist_sim_sources(
     mut e: ba_commands.dom.NativeEngine,
     mut state: ba_commands.state.SessionState,
@@ -113,6 +128,16 @@ pub fn persist_sim_sources(
             let h = match e.active_scene() {
                 .Ok(v) => v,
                 .Err(_) => return .Ok(false),
+            }
+            if !bytes_are_basimsrc_v1(bytes) {
+                match e.idprop_get_bytes(h, "baku_sim_sources") {
+                    .Ok(existing) => {
+                        if bytes_are_basimsrc_v1(existing.view_of()) {
+                            return .Ok(false)
+                        }
+                    },
+                    .Err(_) => {}
+                }
             }
             e.idprop_set_bytes(h, "baku_sim_sources", bytes)
             .Ok(true)
@@ -150,6 +175,16 @@ pub fn persist_sim_sources_relocating(
             let h = match e.active_scene() {
                 .Ok(v) => v,
                 .Err(_) => return .Ok(false),
+            }
+            if !bytes_are_basimsrc_v1(bytes) {
+                match e.idprop_get_bytes(h, "baku_sim_sources") {
+                    .Ok(existing) => {
+                        if bytes_are_basimsrc_v1(existing.view_of()) {
+                            return .Ok(false)
+                        }
+                    },
+                    .Err(_) => {}
+                }
             }
             e.idprop_set_bytes(h, "baku_sim_sources", bytes)
             .Ok(true)
@@ -1462,8 +1497,12 @@ priv fn run_inner(
     input: ProgramRunInput,
     params: std.json.Value,
 ) -> Result<ProgramRunOutput, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
-    if !ctx.state.ext_discovered {
-        match ba_commands.handlers.ext_v2.ensure_discovered(mut ctx, .None) {
+    if ctx.state.ext_manifests.len() == 0u64 {
+        let project: Option<str> = match ctx.state.extensions_project.clone() {
+            .Some(p) => .Some(p),
+            .None => input.cwd.clone(),
+        }
+        match ba_commands.handlers.ext_v2.ensure_discovered(mut ctx, project) {
             .Ok(_) => (),
             .Err(_) => (),
         }

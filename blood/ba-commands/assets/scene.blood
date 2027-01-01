@@ -391,7 +391,20 @@ priv fn object_world_matrix_depth(e: ba_commands.dom.NativeEngine, obj: ba_comma
                 .Some(pi) => {
                     let pobj = e.doc.objects[pi].clone()
                     let pw = object_world_matrix_depth(e, pobj, depth + 1u64)
-                    let pinv = ba_commands.math.Mat4.from_cols_f32(obj.matrix_parent_inverse)
+                    let vals: [f32; 16] = obj.matrix_parent_inverse
+                    let all_zero: bool = true
+                    let i: u64 = 0u64
+                    while i < 16u64 {
+                        if vals[i] != 0.0f32 {
+                            all_zero = false
+                        }
+                        i += 1u64
+                    }
+                    let pinv: ba_commands.math.Mat4 = if all_zero {
+                        ba_commands.math.Mat4.identity()
+                    } else {
+                        ba_commands.math.Mat4.from_rows_f32(vals)
+                    }
                     let a = ba_commands.math.Mat4.mul(pw, pinv)
                     return ba_commands.math.Mat4.mul(a, local)
                 }
@@ -529,12 +542,27 @@ priv fn find_node_idx_by_id(tree: ba_commands.dom.NodeTreeData, id: u64) -> Opti
     .None
 }
 
+priv fn socket_norm_name(s: str) -> str {
+    let lower = ba_commands.jv.lower(s)
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push(lower[i..i + 1u64])
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv fn socket_default_in_node(tree: ba_commands.dom.NodeTreeData, nidx: u64, name: str) -> Option<std.json.Value> {
+    let want = socket_norm_name(name)
     let n = tree.nodes[nidx].inputs.len()
     let i: u64 = 0
     while i < n {
         let s = tree.nodes[nidx].inputs[i]
-        if s.name == name || s.identifier == name {
+        if s.name == name || s.identifier == name || socket_norm_name(s.name) == want || socket_norm_name(s.identifier) == want {
             return .Some(s.default_value.clone())
         }
         i = i + 1
@@ -543,11 +571,12 @@ priv fn socket_default_in_node(tree: ba_commands.dom.NodeTreeData, nidx: u64, na
 }
 
 priv fn input_socket_index(node: ba_commands.dom.ShaderNode, name: str) -> Option<u64> {
+    let want = socket_norm_name(name)
     let n = node.inputs.len()
     let i: u64 = 0
     while i < n {
         let s = node.inputs[i]
-        if s.name == name || s.identifier == name {
+        if s.name == name || s.identifier == name || socket_norm_name(s.name) == want || socket_norm_name(s.identifier) == want {
             return .Some(i)
         }
         i = i + 1
@@ -556,11 +585,12 @@ priv fn input_socket_index(node: ba_commands.dom.ShaderNode, name: str) -> Optio
 }
 
 priv fn output_socket_identifier(node: ba_commands.dom.ShaderNode, src_socket: str, src_index: u32) -> Option<str> {
+    let want = socket_norm_name(src_socket)
     let n = node.outputs.len()
     let i: u64 = 0
     while i < n {
         let s = node.outputs[i]
-        if s.name == src_socket || s.identifier == src_socket || i.to_u32() == src_index {
+        if s.name == src_socket || s.identifier == src_socket || socket_norm_name(s.name) == want || socket_norm_name(s.identifier) == want || i.to_u32() == src_index {
             return .Some(s.identifier.clone())
         }
         i = i + 1
@@ -583,11 +613,12 @@ priv fn source_of(tree: ba_commands.dom.NodeTreeData, node_id: u64, input_name: 
         .None => {}
     }
     let ln = tree.links.len()
+    let want_dst = socket_norm_name(input_name)
     let li: u64 = 0
     while li < ln {
         let l = tree.links[li]
         if l.dst_node == node_id && !l.muted {
-            let matched = l.dst_socket == input_name || l.dst_socket == input_ident
+            let matched = l.dst_socket == input_name || l.dst_socket == input_ident || socket_norm_name(l.dst_socket) == want_dst
             match input_idx {
                 .Some(ii) => {
                     if l.dst_index == ii.to_u32() {
@@ -629,7 +660,7 @@ priv fn linked_image_name(tree: ba_commands.dom.NodeTreeData, node_id: u64, inpu
     if node.bl_idname != "ShaderNodeTexImage" {
         return .None
     }
-    if out_id != "Color" && out_id != "Color" {
+    if socket_norm_name(out_id) != "color" {
         return .None
     }
     match node.image.clone() {
@@ -650,7 +681,7 @@ priv fn separated_image_name(tree: ba_commands.dom.NodeTreeData, node_id: u64, i
         .None => return .None,
     }
     let node = tree.nodes[si]
-    if node.bl_idname != "ShaderNodeSeparateColor" || out_id != channel {
+    if node.bl_idname != "ShaderNodeSeparateColor" || socket_norm_name(out_id) != socket_norm_name(channel) {
         return .None
     }
     linked_image_name(tree, sep_id, "Color")
@@ -1861,49 +1892,42 @@ pub fn collect_motions(mut e: ba_commands.dom.NativeEngine, mut model: ba_comman
         }
         si = 0
         while si < model.skins.len() {
-            let arm_world_opt: Option<ba_commands.math.Mat4> = .None
+            let pose_bones = Vec.new<ba_commands.dom.EvaluatedBone>()
+            let pose_world: [f32; 16] = [0.0f32; 16]
+            let have_pose = false
             match skin_arm_idx[si] {
                 .Some(oi) => {
                     let aobj = e.doc.objects[oi].clone()
-                    arm_world_opt = .Some(object_world_matrix(e, aobj))
-                }
+                    match e.find(ba_commands.dom.Kind.Object, aobj.name.clone()) {
+                        .Ok(h) => match e.evaluated_bone_matrices(h) {
+                            .Ok(p) => {
+                                pose_bones = p.bones
+                                pose_world = p.world
+                                have_pose = true
+                            },
+                            .Err(_) => {}
+                        },
+                        .Err(_) => {}
+                    }
+                },
                 .None => {}
             }
+            let world_m = ba_commands.math.Mat4.from_rows_f32(pose_world)
             let ji: u64 = 0
             while ji < model.skins[si].joints.len() {
                 let jt = model.skins[si].joints[ji]
                 let rest_world = bone_rest_matrix(jt.head, jt.tail)
                 let sampled = rest_world
-                match skin_arm_idx[si] {
-                    .Some(oi) => {
-                        let aobj = e.doc.objects[oi].clone()
-                        let pb_found = false
-                        let pb_matrix: [f32; 16] = [0.0f32; 16]
-                        let pj: u64 = 0
-                        while pj < aobj.pose_bones.len() {
-                            if aobj.pose_bones[pj].name == jt.name {
-                                pb_matrix = aobj.pose_bones[pj].matrix
-                                pb_found = true
-                                break
-                            }
-                            pj = pj + 1u64
+                if have_pose {
+                    let pj: u64 = 0
+                    while pj < pose_bones.len() {
+                        if pose_bones[pj].name == jt.name {
+                            let local_m = ba_commands.math.Mat4.from_rows_f32(pose_bones[pj].matrix)
+                            sampled = ba_commands.math.Mat4.mul(world_m, local_m)
+                            break
                         }
-                        let valid = pb_found
-                        if valid {
-                            if pb_matrix[0u64] == 0.0f32 && pb_matrix[5u64] == 0.0f32 && pb_matrix[10u64] == 0.0f32 {
-                                valid = false
-                            }
-                        }
-                        if valid {
-                            let aw = match arm_world_opt {
-                                .Some(v) => v,
-                                .None => ba_commands.math.Mat4.identity(),
-                            }
-                            let local_m = ba_commands.math.Mat4.from_cols_f32(pb_matrix)
-                            sampled = ba_commands.math.Mat4.mul(aw, local_m)
-                        }
+                        pj = pj + 1u64
                     }
-                    .None => {}
                 }
                 bone_series[si][ji].push(ba_commands.math.Mat4.to_affine(sampled))
                 ji = ji + 1u64

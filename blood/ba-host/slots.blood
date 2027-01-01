@@ -92,12 +92,13 @@ pub fn slot_take<T: std.Portable + std.Storable>(
     if slot_idx >= 64u32 {
         return .None
     }
-    let cur = HostOs.slot_lock_get(slot_idx)
+    // Takes ownership while keeping the slot mutex held until slot_put (or
+    // slot_abandon) so concurrent take/put pairs serialize instead of losing
+    // updates or allocating duplicate boxes.
+    let cur = HostOs.slot_take_locked(slot_idx)
     if cur == 0u64 {
-        let _ = HostOs.slot_set_unlock(slot_idx, 0u64)
         return .None
     }
-    let _ = HostOs.slot_set_unlock(slot_idx, 0u64)
     match std.hot.try_box_into_inner<T>(cur) {
         .Some(v) => .Some(v),
         .None => {
@@ -114,6 +115,17 @@ pub fn slot_put<T: std.Portable + std.Storable>(
     if slot_idx >= 64u32 {
         return .Err("slot index out of range")
     }
+    if HostOs.slot_is_held(slot_idx) != 0u32 {
+        let id = match std.hot.try_box_new_shared<T>(move value) {
+            .Ok(id) => id,
+            .Err(_) => {
+                let _ = HostOs.slot_abandon_held(slot_idx)
+                return .Err("failed to allocate shared box for slot")
+            },
+        }
+        let _ = HostOs.slot_set_unlock_held(slot_idx, id)
+        return .Ok(())
+    }
     let cur = HostOs.slot_lock_get(slot_idx)
     if cur != 0u64 {
         let _ = HostOs.slot_set_unlock(slot_idx, cur)
@@ -128,6 +140,15 @@ pub fn slot_put<T: std.Portable + std.Storable>(
     }
     let _ = HostOs.slot_set_unlock(slot_idx, id)
     .Ok(())
+}
+
+/// Releases a slot mutex acquired by slot_take without storing a new value.
+/// Used when state is intentionally retired rather than updated.
+pub fn slot_abandon(slot_idx: u32) needs { HostOs } {
+    if slot_idx >= 64u32 {
+        return
+    }
+    let _ = HostOs.slot_abandon_held(slot_idx)
 }
 
 pub fn slot_is_occupied(slot_idx: u32) -> bool needs { HostOs } {

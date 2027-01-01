@@ -512,7 +512,7 @@ test "scene_core BASCENE1 round-trip preserves full scene state uncompressed and
             angle: 0.7f32,
             blend: 0.2f32,
         })?
-        assert light_id == 0u32
+        assert light_id != 0u32
         let cam_id = scene_engine_tests_add_camera(scene, "CamMain", BaCamera {
             eye: [0.0f32, -5.0f32, 2.0f32],
             target: [0.0f32, 0.0f32, 0.0f32],
@@ -3335,6 +3335,7 @@ test "film ba_scene_shot and ba_scene_beat upsert markers and cameras" {
         let s_n1: str = ""
         let s_l0: f32 = 0.0f32
         let s_l1: f32 = 0.0f32
+        let s_cam1: u32 = 0u32
         let (si3, sb3, st3) = scene_take(scene)?
         s_len3 = st3.shots.len()
         if st3.shots.len() >= 2u64 {
@@ -3344,12 +3345,14 @@ test "film ba_scene_shot and ba_scene_beat upsert markers and cameras" {
             s_n1 = st3.shots[1u64].name.clone()
             s_l0 = st3.shots[0u64].camera.lens_mm
             s_l1 = st3.shots[1u64].camera.lens_mm
+            s_cam1 = st3.shots[1u64].camera_id
         }
         scene_put(si3, sb3, move st3)
         assert s_len3 == 2u64
         assert s_f0 == 10u32 && s_f1 == 20u32
         assert s_n0 == "Wide2" && s_n1 == "Close"
         assert s_l0 == 42.0f32 && s_l1 == 85.0f32
+        assert s_cam1 != cam_id && s_cam1 != 0u32
         impl_ba_camera_set_lens(scene, cam_id, 70.0f32)?
         assert scene_engine_tests_camera_lens(scene, cam_id)? == 70.0f32
         impl_ba_scene_frame(scene, 10u32)?
@@ -3358,8 +3361,8 @@ test "film ba_scene_shot and ba_scene_beat upsert markers and cameras" {
         assert scene_engine_tests_approx(fpos10[0u64], 1.0f32, 1e-5f32)
         assert scene_engine_tests_approx(fpos10[1u64], -7.0f32, 1e-5f32)
         impl_ba_scene_frame(scene, 20u32)?
-        assert scene_engine_tests_camera_lens(scene, cam_id)? == 85.0f32
-        let fpos20 = scene_engine_tests_camera_pos(scene, cam_id)?
+        assert scene_engine_tests_camera_lens(scene, s_cam1)? == 85.0f32
+        let fpos20 = scene_engine_tests_camera_pos(scene, s_cam1)?
         assert scene_engine_tests_approx(fpos20[0u64], 2.0f32, 1e-5f32)
         assert scene_engine_tests_approx(fpos20[1u64], -8.0f32, 1e-5f32)
         write_BaCamera(shot_cam, BaCamera {
@@ -3426,7 +3429,8 @@ test "film ba_scene_shot and ba_scene_beat upsert markers and cameras" {
         let shots_after_bad = st4.shots.len()
         scene_put(si4, sb4, move st4)
         assert shots_after_bad == 2u64
-        assert scene_engine_tests_camera_lens(scene, cam_id)? == 85.0f32
+        assert scene_engine_tests_camera_lens(scene, cam_id)? == 42.0f32
+        assert scene_engine_tests_camera_lens(scene, s_cam1)? == 85.0f32
         let n_start = scene_engine_tests_cstr("Start")
         defer FfiOs.free(n_start)
         let n_start2 = scene_engine_tests_cstr("Start2")

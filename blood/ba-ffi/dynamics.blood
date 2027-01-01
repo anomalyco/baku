@@ -829,152 +829,6 @@ priv fn dynamics_raw_cull_aabb(
 
 // ---- Triangle-mesh clamping geometry ----
 
-priv fn dynamics_closest_point_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32, f32, f32) {
-    let ab = b.sub(a)
-    let ac = c.sub(a)
-    let ap = p.sub(a)
-    let d1 = ab.dot(ap)
-    let d2 = ac.dot(ap)
-    if d1 <= 0.0f32 && d2 <= 0.0f32 {
-        return (a, 1.0f32, 0.0f32, 0.0f32)
-    }
-    let bp = p.sub(b)
-    let d3 = ab.dot(bp)
-    let d4 = ac.dot(bp)
-    if d3 >= 0.0f32 && d4 <= d3 {
-        return (b, 0.0f32, 1.0f32, 0.0f32)
-    }
-    let vc = d1 * d4 - d3 * d2
-    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
-        let v = d1 / std.f32.max(d1 - d3, 1e-20f32)
-        return (a.add(ab.scale(v)), 1.0f32 - v, v, 0.0f32)
-    }
-    let cp = p.sub(c)
-    let d5 = ab.dot(cp)
-    let d6 = ac.dot(cp)
-    if d6 >= 0.0f32 && d5 <= d6 {
-        return (c, 0.0f32, 0.0f32, 1.0f32)
-    }
-    let vb = d5 * d2 - d1 * d6
-    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
-        let w = d2 / std.f32.max(d2 - d6, 1e-20f32)
-        return (a.add(ac.scale(w)), 1.0f32 - w, 0.0f32, w)
-    }
-    let va = d3 * d6 - d5 * d4
-    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
-        let w = (d4 - d3) / std.f32.max((d4 - d3) + (d5 - d6), 1e-20f32)
-        return (b.add(c.sub(b).scale(w)), 0.0f32, 1.0f32 - w, w)
-    }
-    let denom = 1.0f32 / std.f32.max(va + vb + vc, 1e-30f32)
-    let u = vb * denom
-    let v = vc * denom
-    let w = 1.0f32 - u - v
-    (a.add(ab.scale(u)).add(ac.scale(v)), w, u, v)
-}
-
-priv fn dynamics_query_mesh_closest(
-    mesh: dynamics_MeshCollider,
-    p: Vec3,
-    max_search: f32,
-) -> Option<(Vec3, Vec3, f32)> {
-    if mesh.curr.is_empty() || mesh.tris.is_empty() || !Vec3.is_finite(p)
-        || !std.f32.is_finite(max_search) || max_search < 0.0f32
-    {
-        return .None
-    }
-    let best_dist2 = max_search * max_search
-    let found = false
-    let best_ti: u64 = 0u64
-    let best_q = Vec3.zero()
-    let best_w: f32 = 0.0f32
-    let best_u: f32 = 0.0f32
-    let best_v: f32 = 0.0f32
-    let best_face_n = Vec3.zero()
-    for ti in 0u64..mesh.tris.len() {
-        let t = mesh.tris[ti]
-        let i0 = t[0u64].to_u64()
-        let i1 = t[1u64].to_u64()
-        let i2 = t[2u64].to_u64()
-        if i0 >= mesh.curr.len() || i1 >= mesh.curr.len() || i2 >= mesh.curr.len() { continue }
-        let a = dynamics_vec3(mesh.curr[i0])
-        let b = dynamics_vec3(mesh.curr[i1])
-        let c = dynamics_vec3(mesh.curr[i2])
-        let raw_n = b.sub(a).cross(c.sub(a))
-        let n2 = raw_n.len_sq()
-        if n2 < 1e-24f32 { continue }
-        let face_n = raw_n.scale(1.0f32 / std.f32.sqrt(n2))
-        let (q, w, u, v) = dynamics_closest_point_triangle(p, a, b, c)
-        let dist2 = p.sub(q).len_sq()
-        let take = if !found {
-            dist2 <= best_dist2
-        } else {
-            dist2 < best_dist2 || (dist2 == best_dist2 && ti < best_ti)
-        }
-        if take {
-            best_dist2 = dist2
-            found = true
-            best_ti = ti
-            best_q = q
-            best_w = w
-            best_u = u
-            best_v = v
-            best_face_n = face_n
-        }
-    }
-    if !found { return .None }
-    let t = mesh.tris[best_ti]
-    let i0 = t[0u64].to_u64()
-    let i1 = t[1u64].to_u64()
-    let i2 = t[2u64].to_u64()
-    let n0 = if i0 < mesh.normals.len() { dynamics_vec3(mesh.normals[i0]) } else { best_face_n }
-    let n1 = if i1 < mesh.normals.len() { dynamics_vec3(mesh.normals[i1]) } else { best_face_n }
-    let n2v = if i2 < mesh.normals.len() { dynamics_vec3(mesh.normals[i2]) } else { best_face_n }
-    let smooth_raw = n0.scale(best_w).add(n1.scale(best_u)).add(n2v.scale(best_v))
-    let sl2 = smooth_raw.len_sq()
-    let smooth = if sl2 > 1e-12f32 {
-        let s = smooth_raw.scale(1.0f32 / std.f32.sqrt(sl2))
-        if s.dot(best_face_n) < 0.0f32 { Vec3.neg(s) } else { s }
-    } else {
-        best_face_n
-    }
-    let diff = p.sub(best_q)
-    let dist = diff.length()
-    let signed = if diff.dot(best_face_n) < 0.0f32 { -dist } else { dist }
-    .Some((best_q, smooth, signed))
-}
-
-priv fn dynamics_lift_point(
-    mesh: dynamics_MeshCollider,
-    point: [f32; 3],
-    radius: f32,
-    clearance: f32,
-    max_depth: f32,
-) -> ([f32; 3], bool) {
-    let p = dynamics_vec3(point)
-    let need = std.f32.max(radius + clearance, 0.0f32)
-    let search = max_depth + need
-    let hit_opt = dynamics_query_mesh_closest(mesh, p, search)
-    if hit_opt is .Some(hit) {
-        let signed = hit.2
-        if signed < need && signed > -max_depth {
-            let target = hit.0.add(hit.1.scale(need))
-            if Vec3.is_finite(target) && target.sub(p).len_sq() > 1e-24f32 {
-                return (target.to_arr(), true)
-            }
-        }
-    }
-    (point, false)
-}
-
-priv fn dynamics_radius_at(radii: [f32], index: u64) -> f32 {
-    if index < radii.len() {
-        let r = radii[index]
-        if std.f32.is_finite(r) && r >= 0.0f32 { r } else { dynamics_DEFAULT_HAIR_RADIUS }
-    } else {
-        dynamics_DEFAULT_HAIR_RADIUS
-    }
-}
-
 priv fn dynamics_clamp_points(
     offsets: [u32],
     move points: Vec<[f32; 3]>,
@@ -1007,96 +861,25 @@ priv fn dynamics_clamp_points(
     }
     let keep_roots = (flags & 1u32) != 0u32
     let preserve = (flags & 2u32) != 0u32
-    let strand_count = offsets.len() - 1u64
-    let lifted_total: u64 = 0u64
-    for s in 0u64..strand_count {
-        let start = offsets[s].to_u64()
-        let end = offsets[s + 1u64].to_u64()
-        let n = end - start
-        if n == 0u64 { continue }
-        let first: u64 = if keep_roots && n > 1u64 { 1u64 } else { 0u64 }
-        let orig_len = Vec.with_capacity<f32>(n)
-        let orig_dir = Vec.with_capacity<Vec3>(n)
-        if preserve {
-            for j in 1u64..n {
-                let d = dynamics_vec3(points[start + j]).sub(dynamics_vec3(points[start + j - 1u64]))
-                let len = d.length()
-                orig_len.push(if std.f32.is_finite(len) { len } else { 0.0f32 })
-                orig_dir.push(dynamics_safe_unit(d, Vec3.unit_y()))
-            }
-        }
-        let lifted_flags = Vec.filled<bool>(n, false)
-        let lifted: u64 = 0u64
-        for j in first..n {
-            let res = dynamics_lift_point(
-                mesh,
-                points[start + j],
-                dynamics_radius_at(radii, start + j),
-                clearance,
-                max_depth,
-            )
-            if res.1 {
-                points[start + j] = res.0
-                if preserve {
-                    if !lifted_flags[j] {
-                        lifted_flags[j] = true
-                        lifted += 1u64
-                    }
-                } else {
-                    lifted += 1u64
-                }
-            }
-        }
-        if preserve {
-            let prev_dir = Vec3.zero()
-            let have_prev = false
-            let prev_clamped = dynamics_vec3(points[start])
-            for j in 1u64..n {
-                let cur_clamped = dynamics_vec3(points[start + j])
-                let raw = cur_clamped.sub(prev_clamped)
-                prev_clamped = cur_clamped
-                let prev_p = dynamics_vec3(points[start + j - 1u64])
-                let raw_len = raw.length()
-                let dir = if raw_len > 1e-9f32 {
-                    raw.scale(1.0f32 / raw_len)
-                } else if have_prev {
-                    prev_dir
-                } else {
-                    orig_dir[j - 1u64]
-                }
-                if !Vec3.is_finite(dir) || dir.len_sq() < 1e-18f32 {
-                    dir = orig_dir[j - 1u64]
-                }
-                if !Vec3.is_finite(dir) || dir.len_sq() < 1e-18f32 {
-                    dir = Vec3.unit_y()
-                }
-                prev_dir = dir
-                have_prev = true
-                let target_len = orig_len[j - 1u64]
-                if std.f32.is_finite(target_len) && target_len >= 0.0f32 {
-                    points[start + j] = prev_p.add(dir.scale(target_len)).to_arr()
-                }
-            }
-            for j in first..n {
-                let res = dynamics_lift_point(
-                    mesh,
-                    points[start + j],
-                    dynamics_radius_at(radii, start + j),
-                    clearance,
-                    max_depth,
-                )
-                if res.1 {
-                    points[start + j] = res.0
-                    if !lifted_flags[j] {
-                        lifted_flags[j] = true
-                        lifted += 1u64
-                    }
-                }
-            }
-        }
-        lifted_total += lifted
+    let bvh = ba_hair_gpu.MeshCollider.with_flags(
+        mesh.prev.clone(),
+        mesh.curr.clone(),
+        mesh.tris.clone(),
+        mesh.flags.clone(),
+    ) catch {
+        _ => return (move points, 0u64),
     }
-    (move points, lifted_total)
+    let lifted = ba_hair_gpu.clamp_strands_outside_mesh(
+        offsets,
+        mut points,
+        radii,
+        bvh,
+        clearance,
+        max_depth,
+        keep_roots,
+        preserve,
+    )
+    (points, lifted)
 }
 
 priv fn dynamics_mesh_collider_merge(a: dynamics_MeshCollider, b: dynamics_MeshCollider) -> dynamics_MeshCollider fails { FfiError } {
@@ -2938,7 +2721,7 @@ priv fn dynamics_cloth_solve_backend(
     pins: [f32],
     colliders: [u32],
     solid_opt: Option<BaSoftBody>,
-) -> Vec<[f32; 3]> needs { SimBackend } fails { FfiError } {
+) -> Vec<(u32, Vec<[f32; 3]>)> needs { SimBackend } fails { FfiError } {
     let n = st.meshes[mi].positions.len()
     let mesh = st.meshes[mi].clone()
     let cloth_world = Mat4.identity()
@@ -2983,15 +2766,43 @@ priv fn dynamics_cloth_solve_backend(
             }
         }
     }
-    let best_idx = 0u64
-    let best_frame = frames[0u64].0
-    for i in 1u64..frames.len() {
-        if frames[i].0 >= best_frame {
-            best_frame = frames[i].0
-            best_idx = i
+    frames
+}
+
+priv fn dynamics_store_baked_frames(mut st: SceneState, mi: u64, move frames: Vec<(u32, Vec<[f32; 3]>)>) {
+    if frames.is_empty() { return }
+    let sorted = frames
+    sorted.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else { .Equal }
+    }
+    let old = st.meshes[mi].clone()
+    let kept = Vec.new<ShapeKey>()
+    for ki in 0u64..old.shape_keys.len() {
+        let sk = old.shape_keys[ki].clone()
+        if !sk.name.starts_with("BA_BAKE_") { kept.push(sk) }
+    }
+    st.meshes[mi].shape_keys = kept
+    st.meshes[mi].positions = sorted[0u64].1.clone()
+    if sorted.len() > 1u64 {
+        for fi in 1u64..sorted.len() {
+            let fid = sorted[fi].0
+            let keys = Vec.new<(u32, f32)>()
+            for kj in 0u64..sorted.len() {
+                let kf = sorted[kj].0
+                let val: f32 = if kf == fid { 1.0f32 } else { 0.0f32 }
+                keys.push((kf, val))
+            }
+            let sk = ShapeKey {
+                name: "BA_BAKE_${fid}",
+                positions: sorted[fi].1.clone(),
+                weight: 0.0f32,
+                keys: keys,
+            }
+            st.meshes[mi].shape_keys.push(sk)
         }
     }
-    frames[best_idx].1.clone()
 }
 
 priv fn dynamics_cloth_apply(
@@ -3015,8 +2826,8 @@ priv fn dynamics_cloth_apply(
     if solid_opt is .Some(solid) {
         dynamics_validate_soft_solid(st, mi, solid)?
     }
-    let pts = dynamics_cloth_solve_backend(st, oi, mi, scene_handle, cfg, pins.view_of(), colliders, solid_opt)?
-    st.meshes[mi].positions = pts
+    let frames = dynamics_cloth_solve_backend(st, oi, mi, scene_handle, cfg, pins.view_of(), colliders, solid_opt)?
+    dynamics_store_baked_frames(mut st, mi, frames)
     st.edited = true
 }
 
@@ -3276,7 +3087,7 @@ priv fn dynamics_validate_hair_curve(curve: CurveData) fails { FfiError } {
         let b = curve.offsets[s + 1u64].to_u64()
         if b < a { fail err_invalid("invalid arc table, roll, intrinsic shape, population or velocity") }
         let count = b - a
-        if !(count == 17u64 || count == 33u64 || count == 65u64 || count == 129u64) {
+        if count < 2u64 {
             fail err_invalid("invalid arc table, roll, intrinsic shape, population or velocity")
         }
         for j in a..b {

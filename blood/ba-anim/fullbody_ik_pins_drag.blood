@@ -127,7 +127,7 @@ priv fn build_pin_plans(
             let desired_rot = match target_rot {
                 .Some(rot) => rot,
                 .None => {
-                    if pin.mode == PinMode.Floor {
+                    if pin.mode == PinMode.Floor || joint_target.z <= floor_z + 1.0e-4f32 {
                         flat_foot_rot(rig, ankle, toe)
                     } else {
                         rig.rest_world_rot[ankle]
@@ -161,7 +161,7 @@ priv fn build_pin_plans(
             let desired_rot = match target_rot {
                 .Some(rot) => rot,
                 .None => {
-                    if pin.mode == PinMode.Floor {
+                    if pin.mode == PinMode.Floor || joint_target.z <= floor_z + 1.0e-4f32 {
                         flat_foot_rot(rig, ankle, .Some(toe_idx))
                     } else {
                         rig.rest_world_rot[ankle]

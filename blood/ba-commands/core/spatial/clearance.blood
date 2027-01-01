@@ -37,6 +37,7 @@ priv struct Welder {
 priv struct Solid {
     priv mesh: Welded,
     priv bvh: ba_commands.math.Bvh,
+    priv compared: ba_commands.core.mesh.compare_helpers.Solid,
     priv id: u64
 }
 
@@ -593,69 +594,32 @@ priv fn solid_new(move welded: Welded, id: u64) -> Option<Solid> {
     if welded.positions.len() < 3 || welded.triangles.len() == 0 {
         return .None
     }
+    let compared = match ba_commands.core.mesh.compare_helpers.Solid.new(welded.positions.view_of(), welded.triangles.view_of()) {
+        .Some(c) => c,
+        .None => return .None
+    }
     let bvh = {
         let pv = welded.positions.view_of()
         let tv = welded.triangles.view_of()
         ba_commands.math.Bvh.build(pv, tv)
     }
-    .Some(Solid { mesh: welded, bvh: bvh, id: id })
+    .Some(Solid { mesh: welded, bvh: bvh, compared: compared, id: id })
 }
 
 priv fn solid_measure(a: Solid, b: Solid) -> (f64, ba_commands.math.Vec3, ba_commands.math.Vec3, bool) {
-    let hit = false
-    let pairs = ba_commands.math.Bvh.overlaps_bvh(a.bvh, b.bvh)
-    for i in 0..pairs.len() {
-        let pair: (u32, u32) = match pairs.get_cloned(i) {
-            .Some(p) => p,
-            .None => continue
-        }
-        let ta: u64 = pair.0.to_u64()
-        let tb: u64 = pair.1.to_u64()
-        if ta >= a.mesh.triangles.len() || tb >= b.mesh.triangles.len() {
-            continue
-        }
-        let tris_a: [u32; 3] = match a.mesh.triangles.get_cloned(ta) {
-            .Some(t) => t,
-            .None => continue
-        }
-        let tris_b: [u32; 3] = match b.mesh.triangles.get_cloned(tb) {
-            .Some(t) => t,
-            .None => continue
-        }
-        let a0 = a.mesh.positions[tris_a[0].to_u64()]
-        let a1 = a.mesh.positions[tris_a[1].to_u64()]
-        let a2 = a.mesh.positions[tris_a[2].to_u64()]
-        let b0 = b.mesh.positions[tris_b[0].to_u64()]
-        let b1 = b.mesh.positions[tris_b[1].to_u64()]
-        let b2 = b.mesh.positions[tris_b[2].to_u64()]
-        if ba_commands.math.tri_tri_intersect(a0, a1, a2, b0, b1, b2) {
-            hit = true
-            break
-        }
-    }
-    let d: f64 = 0.0
+    let measured = ba_commands.core.mesh.compare_helpers.measure(a.compared, b.compared)
+    let signed_measured: f64 = measured.0
+    let hit: bool = measured.1
     let p: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
     let q: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
     match ba_commands.math.Bvh.min_distance_bvh(a.bvh, b.bvh, std.f64.INFINITY) {
         .Some(res) => {
-            d = res.0
             p = res.1
             q = res.2
         },
         .None => {}
     }
-    d = std.f64.abs(d)
-    if hit && d > 0.0 {
-        d = 0.0
-    }
-    let inside = false
-    if !hit {
-        if ba_commands.math.Bvh.contains_point(b.bvh, p) || ba_commands.math.Bvh.contains_point(a.bvh, q) {
-            inside = true
-        }
-    }
-    let signed: f64 = if hit || inside { -d } else { d }
-    let signed_out: f64 = if signed == 0.0 { 0.0 } else { signed }
+    let signed_out: f64 = if signed_measured == 0.0 { 0.0 } else { signed_measured }
     (signed_out, p, q, hit)
 }
 

@@ -340,9 +340,9 @@ pub fn prog_refine_compute_cot_weights() -> graphics.shaders.ComputeProgram fail
             let jb = j.mul(ku(4u32))
             let nj = kv3(nrm_in.f(jb), nrm_in.f(jb.add(ku(1u32))), nrm_in.f(jb.add(ku(2u32))))
             let nd = ni.dot(nj).max(kf(0.0f32))
-            let w = adj_w.f(wk).mul(nd).mul(nd)
-            adj_w.set_f(wk, w)
-            sum.set(sum.get().add(w))
+            let w = graphics.shaders.local_f32(adj_w.f(wk).mul(nd).mul(nd))
+            adj_w.set_f(wk, w.get())
+            sum.set(sum.get().add(w.get()))
         graphics.shaders.end_for()
         w_total.set_f(i, sum.get())
         kc_finish(256u32, 1u32, 1u32)?

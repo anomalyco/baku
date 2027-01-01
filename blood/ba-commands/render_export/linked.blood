@@ -74,11 +74,18 @@ priv fn export_size(size: u64) -> Result<u64, str> {
     .Ok(size)
 }
 
-priv fn eligible_with_mode(engine: ba_commands.dom.NativeEngine, volumes: [str]) -> Result<Collected, ba_commands.render_export.policy.ExportError> {
+priv fn eligible_with_mode(engine: ba_commands.dom.NativeEngine, volumes: [str]) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+    let core_c = match ba_commands.render_export.collect_home(engine, volumes) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    };
+    let refs: Vec<ExternalRef> = core_c.refs.clone();
+    let absent: Vec<str> = core_c.absent_ies.keys_cloned();
+    let warnings: Vec<str> = core_c.warnings.clone();
     .Ok(Collected {
-        refs: Vec.new<ExternalRef>(),
-        absent_ies: Vec.new<str>(),
-        warnings: engine.warnings_list.clone(),
+        refs: refs,
+        absent_ies: absent,
+        warnings: warnings,
     })
 }
 

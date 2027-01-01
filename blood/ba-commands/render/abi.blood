@@ -3,6 +3,7 @@ namespace ba_commands.render.abi
 
 pub const ALLOWED_FORMATS: [str; 5] = ["PNG", "OPEN_EXR", "OPEN_EXR_MULTILAYER", "TIFF", "TGA"]
 pub const SUPPORTED_EXR_PASSES: str = "beauty, alpha, depth, normal, albedo, emission, diffuse_direct, glossy_direct, transmittance, holdout"
+priv const GPU_OPT_IN_HINT: str = "This session runs GPU-free (session.info gpu.reason says why) and never takes VRAM. Restart it with the GPU when the card is free: BAKU_GPU=1 ba --session <name> daemon restart (ba-daemon --gpu when launching the daemon directly). GPU-free sessions can still render with Cycles on the CPU (engine CYCLES)."
 
 pub struct RenderOverrides {
     pub preset: str
@@ -112,17 +113,47 @@ pub fn resolve_camera(e: ba_commands.dom.NativeEngine, requested: Option<str>) -
         .None => {
             match first_scene_camera(e) {
                 .Some(cam) => .Ok((.Some(cam), "first", true)),
-                .None => .Ok((.None, "auto", true)),
+                .None => .Err(ba_commands.jv.err_state_hint(
+                    "The scene has no camera",
+                    "Add a camera or pass view:{location:[0,-5,2],target:[0,0,0]}.",
+                )),
             }
         }
     }
 }
 
-pub fn apply_overrides(mut e: ba_commands.dom.NativeEngine, ov: RenderOverrides) -> Result<(), ba_protocol.CommandError> {
+pub fn apply_overrides(mut e: ba_commands.dom.NativeEngine, ov: RenderOverrides, lazy_gpu_allowed: bool) -> Result<(), ba_protocol.CommandError> {
     let eng_name = if ov.engine == "EEVEE" {
         "BLENDER_EEVEE"
     } else {
         ov.engine
+    }
+    let dev_up = ba_commands.jv.upper(ov.device)
+    if dev_up != "" && dev_up != "AUTO" {
+        let is_cpu = dev_up == "CPU"
+        let is_gpu = dev_up == "GPU" || dev_up == "OPTIX" || dev_up == "CUDA" || dev_up == "HIP" || dev_up == "METAL"
+        if !is_cpu && !is_gpu {
+            return .Err(ba_commands.jv.err_val_hint(
+                "Unknown device '${ov.device}'",
+                "Use AUTO (the scene's device), CPU, GPU, OPTIX, CUDA, HIP, or METAL.",
+            ))
+        }
+        if is_gpu && !e.gpu_enabled() {
+            if lazy_gpu_allowed {
+                e.set_gpu_enabled(true)
+            } else {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "device ${ov.device} needs the GPU, but this daemon was started without GPU init (gpu = false)",
+                    GPU_OPT_IN_HINT,
+                ))
+            }
+        }
+    }
+    if eng_name == "BLENDER_EEVEE" && !e.gpu_enabled() && !lazy_gpu_allowed {
+        return .Err(ba_commands.jv.err_state_hint(
+            "BLENDER_EEVEE renders need the GPU, but this daemon was started without GPU init (gpu = false)",
+            GPU_OPT_IN_HINT,
+        ))
     }
     if eng_name != "" {
         shim_res(move e.rna_set_str("scene.render.engine", eng_name), "scene.render.engine")?
@@ -166,19 +197,11 @@ pub fn apply_overrides(mut e: ba_commands.dom.NativeEngine, ov: RenderOverrides)
             shim_res(move e.rna_set_str("scene.cycles.denoiser", dn), "denoiser")?
         }
     }
-    let dev_up = ba_commands.jv.upper(ov.device)
     if dev_up != "" && dev_up != "AUTO" {
-        if !(dev_up == "CPU" || dev_up == "GPU" || dev_up == "OPTIX" || dev_up == "METAL") {
-            return .Err(ba_commands.jv.err_val_hint(
-                "Unknown device '${ov.device}'",
-                "Use AUTO (the scene's device), CPU, GPU, OPTIX, or METAL.",
-            ))
-        }
         if eng_name == "CYCLES" || eng_name == "BLENDER_EEVEE" {
             if dev_up == "CPU" {
                 shim_res(move e.rna_set_str("scene.cycles.device", "CPU"), "scene.cycles.device")?
             } else {
-                e.set_gpu_enabled(true)
                 shim_res(move e.rna_set_str("scene.cycles.device", "GPU"), "scene.cycles.device")?
             }
         }
@@ -206,12 +229,26 @@ pub fn apply_overrides(mut e: ba_commands.dom.NativeEngine, ov: RenderOverrides)
     .Ok(())
 }
 
+priv fn abi_gpu_lazy_allowed(ctx: ba_commands.state.CommandContext) -> bool needs { ba_commands.svc.host.CmdEnv } {
+    if ba_commands.render_executor.enabled() {
+        return true
+    }
+    if ctx.config.gpu == ba_protocol.GpuMode.Off {
+        return false
+    }
+    match ctx.state.gpu_renderer_state.clone() {
+        .Some(rsv) => ba_commands.jv.bool_or(rsv, "enabled", false),
+        .None => false,
+    }
+}
+
 pub fn native_render_one(mut ctx: ba_commands.state.CommandContext, ov: RenderOverrides, out_dir_for_comp: str) -> Result<RenderedFrame, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     if ctx.is_cancelled() {
         return .Err(ba_commands.render.denoise.cancelled_render())
     }
     let cp = ctx.engine.checkpoint()
-    match apply_overrides(mut ctx.engine, ov) {
+    let lazy_gpu = abi_gpu_lazy_allowed(ctx)
+    match apply_overrides(mut ctx.engine, ov, lazy_gpu) {
         .Ok(_) => (),
         .Err(e) => {
             let _r = ctx.engine.restore(cp)
@@ -747,13 +784,13 @@ priv fn render_body(
         }
     } else {
         match ba_commands.svc.core.CoreSvc.discover_cycles_worker() {
-            .None => {
+            .Err(detail) => {
                 return .Err(ba_commands.jv.err_state_hint(
-                    "No Cycles worker available",
-                    "Install the Cycles worker or render with WORKBENCH preview.",
+                    "No Cycles worker available: ${detail}",
+                    "Set BA_CYCLES_WORKER=/path/to/ba-cycles-worker (or BA_CORE_CYCLES_WORKER / BA_CCL_WORKER) or install it at <prefix>/lib/cycles/ba-cycles-worker.",
                 ))
             }
-            .Some(worker) => {
+            .Ok(worker) => {
                 let spp = if ov.samples > 0u32 {
                     ov.samples
                 } else if effective == "BLENDER_EEVEE" {

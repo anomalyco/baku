@@ -699,7 +699,11 @@ priv fn sgb_snow_solve_impl(req: ba_commands.svc.types.SnowSolveReq) -> ba_comma
         frame.frame = frame_u32
         let vert_count = frame.mesh.positions.len()
         let tri_count = frame.mesh.indices.len() / 3u64
-        let air_count = frame.air.len()
+        let air_count: u64 = if stats.particles.to_u64() > frame.air.len() {
+            stats.particles.to_u64()
+        } else {
+            frame.air.len()
+        }
         let bsnow_bytes = ba_snow_gpu.cache_encode_v2(frame) catch {
             e => fail sgb_snow_err("encoding BSNOW002 frame ${frame_i32}", e)
         }
@@ -960,6 +964,30 @@ priv fn sgb_encode_snow_map(baked: ba_snow_gpu.BakedSnowMaps, map: str, fmt: str
     fail ba_commands.jv.err_val("Unknown snow bake format '${fmt}'")
 }
 
+priv fn sgb_v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn sgb_v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+priv fn sgb_v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64]
+    ]
+}
+
+priv fn sgb_v3_norm_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = std.f32.sqrt(v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64])
+    if std.f32.is_finite(len) && len > 1.0e-20f32 {
+        return [v[0u64] / len, v[1u64] / len, v[2u64] / len]
+    }
+    fallback
+}
+
 priv fn sgb_maps_has_name(names: Vec<str>, want: str) -> bool {
     let i = 0u64
     while i < names.len() {
@@ -1001,41 +1029,114 @@ priv fn sgb_snow_bake_single_impl(req: ba_commands.svc.types.SnowMapsReq) -> ba_
             .None => {}
         }
     }
-    let region_opt: Option<([f32; 3], [f32; 3])> = match req.region_min.clone() {
-        .Some(mn) => {
-            match req.region_max.clone() {
-                .Some(mx) => Option.Some((mn, mx))
-                .None => fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' must be provided together", "Pass both region_min and region_max as [x, y, z] arrays, or omit both.")
+    let projection: ba_snow_gpu.SnowProjection = match req.target.clone() {
+        .Some(tname) => {
+            let ntri = req.target_tris.len()
+            if ntri == 0u64 {
+                fail ba_commands.jv.err_internal("snow bake target '${tname}' has no triangles")
             }
-        }
+            if req.target_uv_tris.len() != ntri {
+                fail ba_commands.jv.err_internal("snow bake target '${tname}' has mismatched UV triangle count")
+            }
+            let vert_count = req.target_verts.len()
+            if vert_count == 0u64 {
+                fail ba_commands.jv.err_internal("snow bake target '${tname}' has no vertices")
+            }
+            let accum = Vec.filled<[f32; 3]>(vert_count, [0.0f32, 0.0f32, 0.0f32])
+            for ti in 0..ntri {
+                let t = req.target_tris[ti]
+                for k in 0..3u64 {
+                    let vi = t[k].to_u64()
+                    if vi >= vert_count {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' corner index ${vi} is outside ${vert_count} vertices")
+                    }
+                    let p = req.target_verts[vi]
+                    if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' has a non-finite position")
+                    }
+                }
+                let p0 = req.target_verts[t[0u64].to_u64()]
+                let p1 = req.target_verts[t[1u64].to_u64()]
+                let p2 = req.target_verts[t[2u64].to_u64()]
+                let n = sgb_v3_cross(sgb_v3_sub(p1, p0), sgb_v3_sub(p2, p0))
+                accum[t[0u64].to_u64()] = sgb_v3_add(accum[t[0u64].to_u64()], n)
+                accum[t[1u64].to_u64()] = sgb_v3_add(accum[t[1u64].to_u64()], n)
+                accum[t[2u64].to_u64()] = sgb_v3_add(accum[t[2u64].to_u64()], n)
+            }
+            let vnormals = Vec.with_capacity<[f32; 3]>(vert_count)
+            for vi in 0..vert_count {
+                vnormals.push(sgb_v3_norm_or(accum[vi], [0.0f32, 0.0f32, 1.0f32]))
+            }
+            let triangles = Vec.with_capacity<ba_snow_gpu.UvTargetTri>(ntri)
+            for ti in 0..ntri {
+                let t = req.target_tris[ti]
+                let ut = req.target_uv_tris[ti]
+                let pos: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+                let normal: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+                let uv: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]]
+                for k in 0..3u64 {
+                    let vi = t[k].to_u64()
+                    if vi >= vert_count {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' corner index ${vi} is outside ${vert_count} vertices")
+                    }
+                    let ui = ut[k].to_u64()
+                    if ui >= req.target_uvs.len() {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' UV corner index ${ui} is outside ${req.target_uvs.len()} UVs")
+                    }
+                    let p = req.target_verts[vi]
+                    if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' has a non-finite position")
+                    }
+                    let cuv = req.target_uvs[ui]
+                    if !std.f32.is_finite(cuv[0u64]) || !std.f32.is_finite(cuv[1u64]) {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' has a non-finite UV")
+                    }
+                    pos[k] = p
+                    normal[k] = vnormals[vi]
+                    uv[k] = cuv
+                }
+                triangles.push(ba_snow_gpu.UvTargetTri { pos: pos, normal: normal, uv: uv })
+            }
+            ba_snow_gpu.SnowProjection.TargetUv { triangles: move triangles }
+        },
         .None => {
-            match req.region_max.clone() {
-                .Some(_) => fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' must be provided together", "Pass both region_min and region_max as [x, y, z] arrays, or omit both.")
-                .None => Option.None
+            let region_opt: Option<([f32; 3], [f32; 3])> = match req.region_min.clone() {
+                .Some(mn) => {
+                    match req.region_max.clone() {
+                        .Some(mx) => Option.Some((mn, mx))
+                        .None => fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' must be provided together", "Pass both region_min and region_max as [x, y, z] arrays, or omit both.")
+                    }
+                }
+                .None => {
+                    match req.region_max.clone() {
+                        .Some(_) => fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' must be provided together", "Pass both region_min and region_max as [x, y, z] arrays, or omit both.")
+                        .None => Option.None
+                    }
+                }
             }
-        }
-    }
-    let projection: ba_snow_gpu.SnowProjection = match region_opt {
-        .Some(pair) => {
-            let mn = pair.0
-            let mx = pair.1
-            if !std.f32.is_finite(mn[0]) || !std.f32.is_finite(mn[1]) || !std.f32.is_finite(mn[2]) || !std.f32.is_finite(mx[0]) || !std.f32.is_finite(mx[1]) || !std.f32.is_finite(mx[2]) {
-                fail ba_commands.jv.err_val("snow bake region bounds must be finite")
+            match region_opt {
+                .Some(pair) => {
+                    let mn = pair.0
+                    let mx = pair.1
+                    if !std.f32.is_finite(mn[0]) || !std.f32.is_finite(mn[1]) || !std.f32.is_finite(mn[2]) || !std.f32.is_finite(mx[0]) || !std.f32.is_finite(mx[1]) || !std.f32.is_finite(mx[2]) {
+                        fail ba_commands.jv.err_val("snow bake region bounds must be finite")
+                    }
+                    if !(mx[0] > mn[0] && mx[1] > mn[1]) {
+                        fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' need max.x > min.x and max.y > min.y", "Pass region_min and region_max with max.x > min.x and max.y > min.y.")
+                    }
+                    if mx[2] < mn[2] {
+                        fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' need max.z >= min.z", "Pass region_min and region_max with max.z >= min.z (equal Z is allowed for flat snow).")
+                    }
+                    ba_snow_gpu.SnowProjection.WorldRegion { min: mn, max: mx }
+                },
+                .None => {
+                    let bb = match sgb_bake_mesh_bounds(sgb_clone_snow_mesh(current_mesh), initial_mesh_opt) {
+                        .Ok(v) => v
+                        .Err(e) => fail e
+                    }
+                    ba_snow_gpu.SnowProjection.WorldRegion { min: bb.0, max: bb.1 }
+                }
             }
-            if !(mx[0] > mn[0] && mx[1] > mn[1]) {
-                fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' need max.x > min.x and max.y > min.y", "Pass region_min and region_max with max.x > min.x and max.y > min.y.")
-            }
-            if mx[2] < mn[2] {
-                fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' need max.z >= min.z", "Pass region_min and region_max with max.z >= min.z (equal Z is allowed for flat snow).")
-            }
-            ba_snow_gpu.SnowProjection.WorldRegion { min: mn, max: mx }
-        }
-        .None => {
-            let bb = match sgb_bake_mesh_bounds(sgb_clone_snow_mesh(current_mesh), initial_mesh_opt) {
-                .Ok(v) => v
-                .Err(e) => fail e
-            }
-            ba_snow_gpu.SnowProjection.WorldRegion { min: bb.0, max: bb.1 }
         }
     }
     let ns_key = std.text.ascii_lower_str(req.normal_space.trim())

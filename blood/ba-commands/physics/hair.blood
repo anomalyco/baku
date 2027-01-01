@@ -23,6 +23,23 @@ priv struct FramePose {
     pub rotation: [f32; 4],
 }
 
+priv fn hair_gpu_enabled(ctx: ba_commands.state.CommandContext) -> bool {
+    match ctx.config.gpu {
+        .Off => return false,
+        _ => {}
+    }
+    if ctx.engine.gpu_enabled() {
+        return true
+    }
+    match ctx.state.gpu_renderer_state {
+        .Some(rs) => match ba_commands.jv.bool_at(rs, "enabled") {
+            .Some(b) => b,
+            .None => false
+        },
+        .None => false
+    }
+}
+
 priv fn failed(detail: str) -> ba_protocol.CommandError {
     ba_commands.physics.scene.state(
         "Hair bake: $detail",
@@ -573,7 +590,7 @@ needs { ba_commands.svc.host.CmdEnv } {
     }
     validate_settings_basic(fps_f32, gravity, substeps, iterations)?
 
-    if !ctx.engine.gpu_enabled() {
+    if !hair_gpu_enabled(ctx) {
         return .Err(failed("GPU disabled"))
     }
 

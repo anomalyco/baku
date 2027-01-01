@@ -681,40 +681,6 @@ priv fn simulation_zone_objects(
     .Ok(out)
 }
 
-priv fn rigid_body_objects(
-    e: ba_commands.dom.NativeEngine,
-    filter: Vec<str>,
-    active_only: bool,
-) -> Result<Vec<str>, ba_protocol.CommandError> {
-    let objs = ba_commands.physics.scene.scene_objects(e)?
-    let out = Vec.new<str>()
-    for i in 0..objs.len() {
-        let name = objs[i].0.clone()
-        if filter.len() > 0u64 && !ba_commands.jv.contains_str(filter.view_of(), name) {
-            continue
-        }
-        let include = false
-        if e.object_data(name) is .Some(objd) {
-            let rb_opt = objd.rigid_body.clone()
-            if rb_opt is .Some(rb) {
-                if rb.enabled {
-                    if active_only {
-                        if ba_commands.jv.upper(rb.body_type) == "ACTIVE" {
-                            include = true
-                        }
-                    } else {
-                        include = true
-                    }
-                }
-            }
-        }
-        if include {
-            out.push(name)
-        }
-    }
-    .Ok(out)
-}
-
 priv fn wants(types: Vec<str>, family: str) -> bool {
     ba_commands.jv.contains_str(types.view_of(), family)
         || ba_commands.jv.contains_str(types.view_of(), "point_cache")
@@ -761,7 +727,7 @@ priv fn bake_rigid(
     params: std.json.Value,
     to_keyframes: bool,
 ) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
-    let preset = ba_commands.jv.str_or(params, "rigid_preset", "default")
+    let preset = ba_commands.physics.rigid.parse_preset(params)?
     let solver = parse_rigid_solver(params)?
     if solver == RigidSolver.Bullet {
         return .Err(ba_commands.physics.scene.state(
@@ -775,9 +741,9 @@ priv fn bake_rigid(
             "Pass to_keyframes: true, or use rigid.solve.",
         ).with_details(fix_bool_details("to_keyframes", true)))
     }
-    let keyed = rigid_body_objects(ctx.engine, request.objects, true)?
+    let keyed = ba_commands.physics.rigid.active_bodies(ctx.engine, request.objects.view_of())
     if keyed.len() == 0u64 {
-        let world = rigid_body_objects(ctx.engine, Vec.new<str>(), false)?
+        let world = ba_commands.physics.rigid.world_objects(ctx.engine)
         return .Err(ba_commands.physics.scene.state(
             "to_keyframes found no ACTIVE rigid body to key",
             "Add the objects to the scene's rigid-body world with an ACTIVE body (a PASSIVE body keeps its own animation), or omit objects to key every ACTIVE body.",
@@ -902,7 +868,7 @@ priv fn bake_selected(
         }
     }
     if wants(types, "rigidbody") && ba_commands.physics.rigid.present(ctx.engine) {
-        let owners = rigid_body_objects(ctx.engine, Vec.new<str>(), false)?
+        let owners = ba_commands.physics.rigid.world_objects(ctx.engine)
         let any = request.objects.len() == 0u64
             || _any_owner_selected(owners, request.objects)
         if any {
@@ -1178,7 +1144,11 @@ pub fn handle_physics(
             out
         } else if types_is(types, "snow") {
             let objs = request.objects.view_of()
-            ba_commands.physics.snow.bake(mut ctx, objs, request.frame_start.to_i32(), request.frame_end.to_i32(), params)?
+            let gpu_snow: std.json.Value = match ba_commands.jv.get(params, "gpu_snow") {
+                .Some(v) => v.clone(),
+                .None => ba_commands.jv.obj()
+            }
+            ba_commands.physics.snow.bake(mut ctx, objs, request.frame_start.to_i32(), request.frame_end.to_i32(), gpu_snow)?
         } else if solver == "GPU" {
             return .Err(ba_commands.physics.scene.invalid(
                 "solver=GPU requires a single supported simulation family: this request selects ${join_strs(types)}",

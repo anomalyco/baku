@@ -3212,6 +3212,8 @@ priv fn bd_canon_doc(doc: ba_commands.dom.MemDoc) -> ba_commands.dom.MemDoc {
     i = 0u64
     while i < out.scenes.len() {
         let sc = out.scenes[i].clone()
+        sc.idprop_bytes.remove("__ba_ffi_live_core_aux".clone())
+        sc.idprops.remove("__ba_ffi_live_core_aux".clone())
         match sc.action {
             .Some(ba) => {
                 sc.action = .Some(bd_canon_bound_action(ba, refs.clone()))

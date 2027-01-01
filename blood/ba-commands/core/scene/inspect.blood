@@ -592,13 +592,17 @@ priv fn object_fcurves(engine: ba_commands.dom.NativeEngine, obj: ba_commands.do
             continue
         }
         let f = ba_commands.jv.obj()
+        let array_index = engine.doc.actions[idx].fcurves[fi].array_index
         put_str(mut f, "data_path", engine.doc.actions[idx].fcurves[fi].data_path)
-        put_i32(mut f, "array_index", engine.doc.actions[idx].fcurves[fi].array_index)
+        put_i32(mut f, "index", array_index)
+        put_i32(mut f, "array_index", array_index)
         put_str(mut f, "group", engine.doc.actions[idx].fcurves[fi].group)
         put_i32(mut f, "slot", slot)
         put_bool(mut f, "mute", engine.doc.actions[idx].fcurves[fi].mute)
         put_str(mut f, "extrapolation", engine.doc.actions[idx].fcurves[fi].extrapolation)
         let kf_count = engine.doc.actions[idx].fcurves[fi].keyframes.len()
+        put_u64(mut f, "keyframe_count", kf_count)
+        put_list(mut f, "modifiers", Vec.new<std.json.Value>())
         let kfs = Vec.new<std.json.Value>()
         for ki in 0..kf_count {
             let ko = ba_commands.jv.obj()
@@ -991,15 +995,6 @@ priv fn overview_result(engine: ba_commands.dom.NativeEngine, params: std.json.V
                 },
                 .None => {}
             }
-        }
-    }
-    if !ba_commands.jv.has(out, "objects") {
-        let objs_opt = ba_commands.jv.get(base, "objects")
-        match objs_opt {
-            .Some(objs) => {
-                ba_commands.jv.set(mut out, "objects", move objs)
-            },
-            .None => {}
         }
     }
     let engine_id = ba_commands.jv.str_or(out, "engine", "")

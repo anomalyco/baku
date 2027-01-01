@@ -19,6 +19,9 @@ The standalone render worker in `native/ba-cycles-worker` and the spectral
 tables in `blood/ba-core/blend_bridge/spectral.blood` (from Blender's
 `intern/cycles/kernel/tables.h`) are derived from Blender/Cycles 5.3,
 Copyright Blender Foundation, licensed under the Apache License, Version 2.0.
+`native/ba-cycles-worker/CMakeLists.txt` also links Blender's `bf_intern_sky`
+(`intern/sky/source/sky_math.h`, GPL-2.0-or-later) and, on Linux,
+`bf_intern_libc_compat` (GPL-2.0-or-later) from the same Blender 5.3 SDK.
 
 ## MikkTSpace
 
@@ -36,9 +39,10 @@ archives together with the codec libraries it names (`openjp2`, `avformat`,
 `ogg`, `vpx`, `x264`, `x265`, `aom`) into a separate dynamically loaded
 `libba_media` shared library. FFmpeg is licensed under the GNU Lesser General
 Public License, version 2.1 or later (`LGPL-2.1-or-later`); the bundled
-libraries retain their respective upstream licenses, including the
-GPL-2.0-or-later `x264` and `x265` encoders, and are loaded only through the
-`libba_media` runtime boundary.
+libraries retain their respective upstream licenses. Statically linking the
+GPL-2.0-or-later `x264` and `x265` encoders into `libba_media` makes the
+combined `libba_media` shared library subject to GPL-2.0-or-later
+redistribution terms, as described in FFmpeg 8's `LICENSE.md`.
 
 ## BLAKE3 1.8.9
 

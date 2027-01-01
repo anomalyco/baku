@@ -1508,19 +1508,34 @@ void ba_cos_sleep_ms(uint64_t ms) {
 #endif
 }
 
+#ifdef _WIN32
+static INIT_ONCE g_cos_qpc_once = INIT_ONCE_STATIC_INIT;
+static uint64_t g_cos_qpc_freq = 0;
+
+static BOOL CALLBACK cos_qpc_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    LARGE_INTEGER freq;
+    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+        g_cos_qpc_freq = (uint64_t)freq.QuadPart;
+    }
+    return TRUE;
+}
+#endif
+
 uint64_t ba_cos_monotonic_ns(void) {
 #ifdef _WIN32
-    static LARGE_INTEGER freq;
-    if (freq.QuadPart == 0) {
-        QueryPerformanceFrequency(&freq);
-    }
-    LARGE_INTEGER counter;
-    QueryPerformanceCounter(&counter);
-    uint64_t c = (uint64_t)counter.QuadPart;
-    uint64_t f = (uint64_t)freq.QuadPart;
+    (void)InitOnceExecuteOnce(&g_cos_qpc_once, cos_qpc_init_cb, NULL, NULL);
+    uint64_t f = g_cos_qpc_freq;
     if (f == 0u) {
         return 0u;
     }
+    LARGE_INTEGER counter;
+    if (!QueryPerformanceCounter(&counter)) {
+        return 0u;
+    }
+    uint64_t c = (uint64_t)counter.QuadPart;
     uint64_t whole = c / f;
     uint64_t rem = c % f;
     return whole * 1000000000ULL + (rem * 1000000000ULL) / f;

@@ -35,7 +35,10 @@ pub fn read_engine_state_slot(e: ba_commands.dom.NativeEngine, entity: str, slot
     } else {
         match e.find(ba_commands.dom.Kind.Object, entity) {
             .Ok(h) => h,
-            .Err(_) => return .None,
+            .Err(_) => match e.active_scene() {
+                .Ok(h) => h,
+                .Err(_) => return .None,
+            },
         }
     };
     let key = state_idprop_key(slot)

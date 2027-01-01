@@ -42,10 +42,20 @@
 #endif
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <spawn.h>
 #include <stdatomic.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#define BA_FOS_ENVIRON (_NSGetEnviron())
+#else
+extern char **environ;
+#define BA_FOS_ENVIRON environ
+#endif
 #if defined(__APPLE__) || defined(__GLIBC__)
 #include <execinfo.h>
 #define BA_FOS_HAS_BACKTRACE 1
@@ -133,8 +143,8 @@ void ba_ffi_bind_host_dispatch(
 }
 #endif
 
-void ba_fos_local_dispatch_addrs(uint64_t *out) {
-    if (!out) return;
+void ba_fos_local_dispatch_addrs(uint64_t *out, size_t out_cap) {
+    if (!out || out_cap < 4u) return;
     out[0] = (uint64_t)(uintptr_t)&ba_fos_guard_call;
     out[1] = (uint64_t)(uintptr_t)&ba_fos_err_ptr;
     out[2] = (uint64_t)(uintptr_t)&ba_fos_host_api_ptr;
@@ -769,6 +779,315 @@ uint64_t ba_fos_backtrace(uint64_t *out, size_t cap) {
 #endif
 }
 
+/* ---- Failure-site address symbolization (dladdr + addr2line/llvm-symbolizer/atos) ---- */
+
+#if !defined(_WIN32)
+static int ba_fos_run_capture(char *const argv[], uint8_t **out, size_t *out_len) {
+    *out = NULL;
+    *out_len = 0u;
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return 0;
+    posix_spawn_file_actions_t acts;
+    if (posix_spawn_file_actions_init(&acts) != 0) {
+        (void)close(pipefd[0]);
+        (void)close(pipefd[1]);
+        return 0;
+    }
+    int ok = 1;
+    if (posix_spawn_file_actions_adddup2(&acts, pipefd[1], 1) != 0) ok = 0;
+    if (ok && posix_spawn_file_actions_addopen(&acts, 2, "/dev/null", O_WRONLY, 0) != 0) ok = 0;
+    pid_t pid = 0;
+    int rc = -1;
+    if (ok) {
+        rc = posix_spawnp(&pid, argv[0], &acts, NULL, argv, BA_FOS_ENVIRON);
+    }
+    posix_spawn_file_actions_destroy(&acts);
+    (void)close(pipefd[1]);
+    if (!ok || rc != 0) {
+        (void)close(pipefd[0]);
+        return 0;
+    }
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    size_t cap = 0u;
+    for (;;) {
+        uint8_t chunk[4096];
+        ssize_t n = read(pipefd[0], chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        size_t un = (size_t)n;
+        if (un > SIZE_MAX - len - 1u) break;
+        size_t need = len + un + 1u;
+        if (need > cap) {
+            size_t ncap = cap == 0u ? 4096u : cap;
+            while (ncap < need) {
+                if (ncap > SIZE_MAX / 2u) { ncap = need; break; }
+                ncap *= 2u;
+            }
+            uint8_t *nb = (uint8_t *)realloc(buf, ncap);
+            if (!nb) break;
+            buf = nb;
+            cap = ncap;
+        }
+        memcpy(buf + len, chunk, un);
+        len += un;
+    }
+    (void)close(pipefd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!buf) {
+        buf = (uint8_t *)malloc(1u);
+        if (!buf) return 0;
+        cap = 1u;
+    }
+    buf[len] = '\0';
+    (void)cap;
+    *out = buf;
+    *out_len = len;
+    return 1;
+}
+
+static char *ba_fos_trim_span(char *s, size_t *out_len) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t n = strlen(s);
+    while (n > 0u && (s[n - 1u] == ' ' || s[n - 1u] == '\t' || s[n - 1u] == '\r' || s[n - 1u] == '\n')) {
+        s[n - 1u] = '\0';
+        n--;
+    }
+    *out_len = n;
+    return s;
+}
+
+static char *ba_fos_next_line(char **cursor) {
+    char *start = *cursor;
+    if (!start || *start == '\0') return NULL;
+    char *nl = strchr(start, '\n');
+    if (nl) {
+        *nl = '\0';
+        *cursor = nl + 1;
+    } else {
+        *cursor = start + strlen(start);
+    }
+    return start;
+}
+
+static int ba_fos_parse_u32_digits(const char *s, uint32_t *out) {
+    if (!s || *s == '\0') return 0;
+    uint64_t v = 0u;
+    for (const char *p = s; *p; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10u + (uint64_t)(*p - '0');
+        if (v > 4294967295ull) return 0;
+    }
+    *out = (uint32_t)v;
+    return 1;
+}
+
+static void ba_fos_parse_location(char *locline, char **path_out, uint32_t *line_out, uint32_t *col_out) {
+    size_t n = 0u;
+    char *s = ba_fos_trim_span(locline, &n);
+    *path_out = NULL;
+    *line_out = 0u;
+    *col_out = 0u;
+    if (n == 0u || strcmp(s, "??") == 0 || strcmp(s, "??:0") == 0) return;
+    char *last = strrchr(s, ':');
+    if (!last) return;
+    uint32_t n1 = 0u;
+    if (!ba_fos_parse_u32_digits(last + 1, &n1)) return;
+    *last = '\0';
+    uint32_t line = n1;
+    uint32_t col = 0u;
+    char *prev = strrchr(s, ':');
+    if (prev) {
+        uint32_t n2 = 0u;
+        if (ba_fos_parse_u32_digits(prev + 1, &n2) && prev != s) {
+            line = n2;
+            col = n1;
+            *prev = '\0';
+        }
+    }
+    *path_out = s;
+    *line_out = line;
+    *col_out = col;
+}
+
+static int ba_fos_try_symbolizer_tool(
+    const char *tool,
+    const char *module,
+    uintptr_t base,
+    uintptr_t query,
+    char **func_out,
+    char **path_out,
+    uint32_t *line_out,
+    uint32_t *col_out
+) {
+    char hex_addr[64];
+    char hex_base[64];
+    (void)snprintf(hex_addr, sizeof(hex_addr), "0x%llx", (unsigned long long)(query - base));
+    (void)snprintf(hex_base, sizeof(hex_base), "0x%llx", (unsigned long long)base);
+    uint8_t *captured = NULL;
+    size_t captured_len = 0u;
+    int ran = 0;
+#if defined(__APPLE__)
+    if (strcmp(tool, "atos") == 0) {
+        char *argv[8];
+        argv[0] = (char *)"atos";
+        argv[1] = (char *)"-o";
+        argv[2] = (char *)module;
+        argv[3] = (char *)"-l";
+        argv[4] = hex_base;
+        argv[5] = (char *)"-f";
+        argv[6] = hex_addr;
+        argv[7] = NULL;
+        ran = ba_fos_run_capture(argv, &captured, &captured_len);
+    } else
+#endif
+    if (strcmp(tool, "addr2line") == 0) {
+        char *argv[8];
+        argv[0] = (char *)"addr2line";
+        argv[1] = (char *)"-f";
+        argv[2] = (char *)"-C";
+        argv[3] = (char *)"-e";
+        argv[4] = (char *)module;
+        argv[5] = hex_addr;
+        argv[6] = NULL;
+        ran = ba_fos_run_capture(argv, &captured, &captured_len);
+    } else {
+        size_t mlen = strlen(module);
+        char *objarg = (char *)malloc(mlen + 8u);
+        if (!objarg) return 0;
+        memcpy(objarg, "--obj=", 6u);
+        memcpy(objarg + 6u, module, mlen + 1u);
+        char *argv[8];
+        argv[0] = (char *)"llvm-symbolizer";
+        argv[1] = objarg;
+        argv[2] = (char *)"-f";
+        argv[3] = (char *)"-C";
+        argv[4] = hex_addr;
+        argv[5] = NULL;
+        ran = ba_fos_run_capture(argv, &captured, &captured_len);
+        free(objarg);
+    }
+    (void)captured_len;
+    if (!ran || !captured) {
+        free(captured);
+        return 0;
+    }
+    char *cursor = (char *)captured;
+    char *func_line = NULL;
+    char *loc_line = NULL;
+    for (;;) {
+        char *ln = ba_fos_next_line(&cursor);
+        if (!ln) break;
+        size_t ln_len = 0u;
+        char *t = ba_fos_trim_span(ln, &ln_len);
+        if (ln_len == 0u) continue;
+        if (!func_line) {
+            func_line = t;
+        } else {
+            loc_line = t;
+            break;
+        }
+    }
+    int ok = 0;
+    if (loc_line) {
+        char *path = NULL;
+        uint32_t line = 0u;
+        uint32_t col = 0u;
+        ba_fos_parse_location(loc_line, &path, &line, &col);
+        if (path && line > 0u) {
+            if (func_line && strcmp(func_line, "??") != 0) {
+                *func_out = strdup(func_line);
+            }
+            *path_out = strdup(path);
+            *line_out = line;
+            *col_out = col > 0u ? col : 0u;
+            ok = (*path_out != NULL);
+        }
+    }
+    free(captured);
+    return ok;
+}
+#endif
+
+uint64_t ba_fos_symbolize_addr(uint64_t addr, uint8_t *dst, size_t cap) {
+#if defined(_WIN32)
+    (void)addr; (void)dst; (void)cap;
+    return 0u;
+#else
+    if (addr == 0u) return 0u;
+    uintptr_t raw = (uintptr_t)addr;
+    uintptr_t query = raw > 0u ? raw - 1u : raw;
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    if (dladdr((const void *)query, &info) == 0 || !info.dli_fname) {
+        memset(&info, 0, sizeof(info));
+        if (dladdr((const void *)raw, &info) == 0 || !info.dli_fname) {
+            return 0u;
+        }
+        query = raw;
+    }
+    const char *module = info.dli_fname;
+    uintptr_t base = (uintptr_t)info.dli_fbase;
+    char *func = NULL;
+    char *path = NULL;
+    uint32_t line = 0u;
+    uint32_t col = 0u;
+    Dl_info own_info;
+    memset(&own_info, 0, sizeof(own_info));
+    int skip_tool = 0;
+    if (dladdr((const void *)(uintptr_t)&ba_fos_symbolize_addr, &own_info) != 0 &&
+        own_info.dli_fbase && (uintptr_t)own_info.dli_fbase == base) {
+        skip_tool = 1;
+    }
+    if (!skip_tool && base != 0u && query >= base) {
+        if (!ba_fos_try_symbolizer_tool("addr2line", module, base, query, &func, &path, &line, &col)) {
+            if (!ba_fos_try_symbolizer_tool("llvm-symbolizer", module, base, query, &func, &path, &line, &col)) {
+#if defined(__APPLE__)
+                (void)ba_fos_try_symbolizer_tool("atos", module, base, query, &func, &path, &line, &col);
+#endif
+            }
+        }
+    }
+    if (!func && info.dli_sname && info.dli_sname[0] != '\0') {
+        func = strdup(info.dli_sname);
+    }
+    const char *path_src = path ? path : module;
+    size_t fn_len = func ? strlen(func) : 0u;
+    size_t path_len = path_src ? strlen(path_src) : 0u;
+    if (fn_len > 4294967295ull || path_len > 4294967295ull) {
+        free(func); free(path);
+        return 0u;
+    }
+    if (fn_len > SIZE_MAX - 16u || path_len > SIZE_MAX - 16u - fn_len) {
+        free(func); free(path);
+        return 0u;
+    }
+    uint64_t total64 = 16u + (uint64_t)fn_len + (uint64_t)path_len;
+    if (total64 > (uint64_t)SIZE_MAX) {
+        free(func); free(path);
+        return 0u;
+    }
+    size_t total = (size_t)total64;
+    if (dst && cap >= total) {
+        uint32_t hdr[4];
+        hdr[0] = line;
+        hdr[1] = col;
+        hdr[2] = (uint32_t)fn_len;
+        hdr[3] = (uint32_t)path_len;
+        memcpy(dst, hdr, 16u);
+        if (fn_len > 0u && func) memcpy(dst + 16u, func, fn_len);
+        if (path_len > 0u && path_src) memcpy(dst + 16u + fn_len, path_src, path_len);
+    }
+    free(func);
+    free(path);
+    return (uint64_t)total;
+#endif
+}
+
 uint32_t ba_fos_is_executable(const uint8_t *path_nul, size_t len) {
     if (!path_nul || len == 0u) return 0u;
 #if defined(_WIN32)
@@ -915,7 +1234,7 @@ int32_t ba_fos_bind_shared_lib(const uint8_t *lib_path, size_t len) {
         return 1;
     }
     uint64_t addrs[4];
-    ba_fos_local_dispatch_addrs(addrs);
+    ba_fos_local_dispatch_addrs(addrs, 4u);
     typedef void (*BaFosBindFn)(uint64_t, uint64_t, uint64_t, uint64_t);
     BaFosBindFn bind = (BaFosBindFn)(uintptr_t)sym;
     bind(addrs[0], addrs[1], addrs[2], addrs[3]);
@@ -943,7 +1262,7 @@ int32_t ba_fos_bind_shared_lib(const uint8_t *lib_path, size_t len) {
         return 1;
     }
     uint64_t addrs[4];
-    ba_fos_local_dispatch_addrs(addrs);
+    ba_fos_local_dispatch_addrs(addrs, 4u);
     typedef void (*BaFosBindFn)(uint64_t, uint64_t, uint64_t, uint64_t);
     BaFosBindFn bind = (BaFosBindFn)(uintptr_t)sym;
     bind(addrs[0], addrs[1], addrs[2], addrs[3]);
@@ -955,12 +1274,13 @@ int32_t ba_fos_bind_shared_lib(const uint8_t *lib_path, size_t len) {
 int32_t ba_fos_plugin_dlopen_resolve(
     const uint8_t *plugin_path,
     size_t len,
-    uint64_t *out) {
-    if (!out) {
-        ba_fos_set_error2("plugin_dlopen_resolve: ", "null output array");
+    uint64_t *out,
+    size_t out_cap) {
+    if (!out || out_cap < 8u) {
+        ba_fos_set_error2("plugin_dlopen_resolve: ", "output array too small");
         return 1;
     }
-    for (size_t i = 0u; i < 7u; ++i) out[i] = 0u;
+    for (size_t i = 0u; i < 8u; ++i) out[i] = 0u;
     if (!plugin_path || len == 0u) {
         ba_fos_set_error2("plugin_dlopen_resolve: ", "empty plugin path");
         return 1;
@@ -991,6 +1311,13 @@ int32_t ba_fos_plugin_dlopen_resolve(
     out[4] = ba_fos_win_sym(mod, "blood_cdylib_last_trap");
     out[5] = ba_fos_win_sym(mod, "blood_last_trap_code");
     out[6] = ba_fos_win_sym(mod, "blood_last_trap_msg");
+    if (direct != 0u) {
+        uint64_t tag_sym = ba_fos_win_sym(mod, "ba_blood_direct_abi_tag");
+        if (tag_sym != 0u) {
+            typedef uint64_t (*BaAbiTagFn)(void);
+            out[7] = ((BaAbiTagFn)(uintptr_t)tag_sym)();
+        }
+    }
     return 0;
 #else
     char *cpath = ba_fos_dup_path_cstr(plugin_path, len);
@@ -1020,6 +1347,13 @@ int32_t ba_fos_plugin_dlopen_resolve(
     out[4] = ba_fos_posix_sym(h, "blood_cdylib_last_trap");
     out[5] = ba_fos_posix_sym(h, "blood_last_trap_code");
     out[6] = ba_fos_posix_sym(h, "blood_last_trap_msg");
+    if (direct != 0u) {
+        uint64_t tag_sym = ba_fos_posix_sym(h, "ba_blood_direct_abi_tag");
+        if (tag_sym != 0u) {
+            typedef uint64_t (*BaAbiTagFn)(void);
+            out[7] = ((BaAbiTagFn)(uintptr_t)tag_sym)();
+        }
+    }
     return 0;
 #endif
 }

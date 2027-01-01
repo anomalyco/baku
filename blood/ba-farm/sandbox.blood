@@ -87,51 +87,53 @@ priv fn sand_remove_path(path: str) -> () needs { FarmOs, std.sys.Fs } fails { F
 }
 
 priv fn sand_strip_key(key: str) -> bool {
-    if key == "BAKU_JOIN_TOKEN" || key == "BAKU_TOKEN" || key == "BAKU_REQUIRE_CHECKPOINT" || key == "BLOOD_DB" {
+    let up = std.text.ascii_upper_str(key.clone())
+    if up == "BAKU_JOIN_TOKEN" || up == "BAKU_TOKEN" || up == "BAKU_REQUIRE_CHECKPOINT" || up == "BLOOD_DB" {
         return true
     }
-    let up = std.text.ascii_upper_str(key)
     std.text.starts_with(up, "BAKU_") && std.text.ends_with(up, "_API_KEY")
 }
 
 priv fn sand_key_overridden(key: str, device: Device) -> bool {
-    if key == "BA_RENDER_INPUT" || key == "BA_RENDER_OUTPUT" || key == "BA_RENDER_SCRATCH" {
+    let up = std.text.ascii_upper_str(key.clone())
+    if up == "BA_RENDER_INPUT" || up == "BA_RENDER_OUTPUT" || up == "BA_RENDER_SCRATCH" {
         return true
     }
-    if key == "BA_CYCLES_WORKER" || key == "OCIO" || key == "BA_CYCLES_PRIVATE_SLOTS" {
+    if up == "BA_CYCLES_WORKER" || up == "OCIO" || up == "BA_CYCLES_PRIVATE_SLOTS" {
         return true
     }
-    if key == "HOME" || key == "TMPDIR" || key == "TMP" || key == "TEMP" {
+    if up == "HOME" || up == "TMPDIR" || up == "TMP" || up == "TEMP" {
         return true
     }
-    if key == "XDG_CONFIG_HOME" || key == "XDG_CACHE_HOME" || key == "XDG_DATA_HOME" || key == "XDG_RUNTIME_DIR" {
+    if up == "XDG_CONFIG_HOME" || up == "XDG_CACHE_HOME" || up == "XDG_DATA_HOME" || up == "XDG_RUNTIME_DIR" {
         return true
     }
-    if key == "RUST_BACKTRACE" || key == "BA_EXTENSIONS_DIR" {
+    if up == "RUST_BACKTRACE" || up == "BA_EXTENSIONS_DIR" {
         return true
     }
     if device is .Cpu {
-        if key == "CUDA_VISIBLE_DEVICES" || key == "HIP_VISIBLE_DEVICES" || key == "ROCR_VISIBLE_DEVICES" {
+        if up == "CUDA_VISIBLE_DEVICES" || up == "HIP_VISIBLE_DEVICES" || up == "ROCR_VISIBLE_DEVICES" {
             return true
         }
     }
     if std.os.linux() {
-        if key == "LD_LIBRARY_PATH" {
+        if up == "LD_LIBRARY_PATH" {
             return true
         }
-        if !(device is .Cpu) && (key == "OPTIX_CACHE_PATH" || key == "CUDA_CACHE_PATH") {
+        if !(device is .Cpu) && (up == "OPTIX_CACHE_PATH" || up == "CUDA_CACHE_PATH") {
             return true
         }
     }
-    if std.os.macos() && key == "CFFIXED_USER_HOME" {
+    if std.os.macos() && up == "CFFIXED_USER_HOME" {
         return true
     }
     false
 }
 
 priv fn sand_env_find(host_env: Vec<EnvKv>, key: str) -> Option<str> {
+    let want = std.text.ascii_upper_str(key.clone())
     for kv in host_env {
-        if kv.key == key {
+        if std.text.ascii_upper_str(kv.key.clone()) == want {
             return .Some(kv.value.clone())
         }
     }

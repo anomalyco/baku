@@ -1552,12 +1552,39 @@ pub fn hex_32(data: [u8; 32]) -> str {
     std.enc.hex_32(data)
 }
 
-pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
-    let r: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(s)
-    match r {
-        .Ok(v) => .Ok(v),
-        .Err(_) => .Err("invalid hex string")
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        return .Some(c - 48u8)
     }
+    if c >= 97u8 && c <= 102u8 {
+        return .Some(c - 97u8 + 10u8)
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return .Some(c - 65u8 + 10u8)
+    }
+    .None
+}
+
+pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
+    let n = s.len()
+    if n % 2u64 != 0u64 {
+        return .Err("hex string must have even length")
+    }
+    let out = Vec.with_capacity<u8>(n / 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let hi = match hex_nibble(s.byte(i)) {
+            .Some(v) => v,
+            .None => return .Err("invalid hex digit"),
+        }
+        let lo = match hex_nibble(s.byte(i + 1u64)) {
+            .Some(v) => v,
+            .None => return .Err("invalid hex digit"),
+        }
+        out.push(hi * 16u8 + lo)
+        i = i + 2u64
+    }
+    .Ok(out)
 }
 
 pub fn base64_encode(data: [u8]) -> str {

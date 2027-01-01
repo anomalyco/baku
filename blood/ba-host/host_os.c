@@ -339,6 +339,16 @@ static ba_hos_tls *ba_hos_tls_state(int create) {
 static ba_hos_mutex g_slot_mtx[BA_HOS_SLOT_COUNT];
 static uint64_t g_slot_ptr[BA_HOS_SLOT_COUNT];
 
+#if defined(_MSC_VER)
+#define BA_HOS_THREAD_LOCAL __declspec(thread)
+#else
+#define BA_HOS_THREAD_LOCAL _Thread_local
+#endif
+
+/* Per-thread bitmask of slots whose mutex this thread holds between
+ * ba_hos_slot_take_locked and ba_hos_slot_set_unlock_held/abandon_held. */
+static BA_HOS_THREAD_LOCAL uint64_t g_slot_held_mask = 0u;
+
 #if defined(_WIN32)
 static INIT_ONCE g_slots_once = INIT_ONCE_STATIC_INIT;
 
@@ -401,6 +411,45 @@ uint64_t ba_hos_slot_set_atomic(uint32_t idx, uint64_t ptr) {
     g_slot_ptr[idx] = ptr;
     ba_hos_mutex_unlock(&g_slot_mtx[idx]);
     return prev;
+}
+
+/* Transactional slot access: take_locked clears the slot while keeping the
+ * slot mutex held until set_unlock_held/abandon_held, so concurrent
+ * take/put pairs cannot lose updates or duplicate box allocation. */
+uint64_t ba_hos_slot_take_locked(uint32_t idx) {
+    if (idx >= BA_HOS_SLOT_COUNT) return 0u;
+    ba_hos_slots_init();
+    ba_hos_mutex_lock(&g_slot_mtx[idx]);
+    uint64_t cur = g_slot_ptr[idx];
+    g_slot_ptr[idx] = 0u;
+    g_slot_held_mask |= ((uint64_t)1u << idx);
+    return cur;
+}
+
+uint64_t ba_hos_slot_set_unlock_held(uint32_t idx, uint64_t ptr) {
+    if (idx >= BA_HOS_SLOT_COUNT) return 0u;
+    uint64_t bit = (uint64_t)1u << idx;
+    if ((g_slot_held_mask & bit) == 0u) return 0u;
+    uint64_t prev = g_slot_ptr[idx];
+    g_slot_ptr[idx] = ptr;
+    g_slot_held_mask &= ~bit;
+    ba_hos_mutex_unlock(&g_slot_mtx[idx]);
+    return prev;
+}
+
+uint64_t ba_hos_slot_abandon_held(uint32_t idx) {
+    if (idx >= BA_HOS_SLOT_COUNT) return 0u;
+    uint64_t bit = (uint64_t)1u << idx;
+    if ((g_slot_held_mask & bit) == 0u) return 0u;
+    uint64_t prev = g_slot_ptr[idx];
+    g_slot_held_mask &= ~bit;
+    ba_hos_mutex_unlock(&g_slot_mtx[idx]);
+    return prev;
+}
+
+uint32_t ba_hos_slot_is_held(uint32_t idx) {
+    if (idx >= BA_HOS_SLOT_COUNT) return 0u;
+    return ((g_slot_held_mask & ((uint64_t)1u << idx)) != 0u) ? 1u : 0u;
 }
 
 /* ---- 32 atomic u64 slots + 32 TLS u64 slots ---- */

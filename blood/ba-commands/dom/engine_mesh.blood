@@ -721,7 +721,7 @@ priv fn dm_group_request(collection: str, attribute: str) -> Result<Option<str>,
 }
 
 priv fn dm_modifier_supported(kind: str) -> bool {
-    if kind == "SUBSURF" || kind == "ARRAY" || kind == "BEVEL" || kind == "SOLIDIFY" || kind == "MIRROR" || kind == "SKIN" || kind == "WELD" || kind == "EDGE_SPLIT" || kind == "TRIANGULATE" || kind == "DISPLACE" || kind == "DECIMATE" || kind == "CAST" || kind == "SMOOTH" || kind == "CURVE" || kind == "LATTICE" {
+    if kind == "SUBSURF" || kind == "ARRAY" || kind == "BEVEL" || kind == "SOLIDIFY" || kind == "MIRROR" || kind == "SKIN" || kind == "WELD" || kind == "EDGE_SPLIT" || kind == "TRIANGULATE" || kind == "DISPLACE" || kind == "DECIMATE" || kind == "CAST" || kind == "SMOOTH" || kind == "CURVE" || kind == "LATTICE" || kind == "ARMATURE" || kind == "SHRINKWRAP" || kind == "DATA_TRANSFER" || kind == "MASK" {
         return true
     }
     false

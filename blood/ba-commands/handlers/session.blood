@@ -381,10 +381,17 @@ pub fn scene_guard(e: ba_commands.dom.NativeEngine, params: std.json.Value) -> R
 
     let scene_opt: Option<str> = ba_commands.jv.str_at(params, "scene")
     if scene_opt is .Some(scene_name) {
-        let scene_found = e.find(ba_commands.dom.Kind.Scene, scene_name)
-        if scene_found is .Err(_) {
-            let msg = "scene '${scene_name}' does not exist"
-            return .Err(ba_commands.jv.err_not_found_hint(msg, "List scenes with scene.list or omit 'scene' to use the active scene."))
+        let matches = match active_scene_name(e) {
+            .Some(active) => active == scene_name,
+            .None => false,
+        }
+        if !matches {
+            let active_text: str = match active_scene_name(e) {
+                .Some(active) => active,
+                .None => "<none>",
+            }
+            let msg = "Active scene is '${active_text}', expected '${scene_name}'"
+            return .Err(ba_commands.jv.err_state_hint(msg, "Switch the session to the requested scene or open the matching .blend."))
         }
     }
 

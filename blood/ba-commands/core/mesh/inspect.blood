@@ -449,6 +449,10 @@ pub fn handle(
         return .Err(ba_commands.core.support.validation("mesh.inspect requires 'object'"))
     }
 
+    let names: Vec<str> = Vec.new<str>()
+    names.push(object.clone())
+    ba_commands.core.mesh.evaluate.scene_meshes(ctx.engine, names)?
+
     let flags = ba_commands.core.camera.project_helpers.object_flags(ctx.engine, object)
     let restore_hv = false
     let restore_hr = false

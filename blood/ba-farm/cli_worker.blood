@@ -402,12 +402,22 @@ priv fn cworker_ticket_too_long() -> FarmError {
     )
 }
 
-priv fn cworker_ticket_text(raw: str) -> str fails { FarmError } {
-    let ticket = if raw.ends_with("\r") {
-        raw[0u64..raw.len() - 1u64].clone()
-    } else {
-        raw.clone()
+priv fn cworker_strip_line_end(raw: str) -> str {
+    let n = raw.len()
+    if n >= 2u64 && raw.byte(n - 2u64) == 13u8 && raw.byte(n - 1u64) == 10u8 {
+        return raw[0u64..n - 2u64].clone()
     }
+    if n >= 1u64 {
+        let last = raw.byte(n - 1u64)
+        if last == 10u8 || last == 13u8 {
+            return raw[0u64..n - 1u64].clone()
+        }
+    }
+    raw.clone()
+}
+
+priv fn cworker_ticket_text(raw: str) -> str fails { FarmError } {
+    let ticket = cworker_strip_line_end(raw)
     if ticket.len() > cworker_MAX_TICKET_BYTES {
         fail cworker_ticket_too_long()
     }
@@ -438,6 +448,7 @@ pub fn cworker_validate_ticket(s: str) -> () fails { FarmError } {
 priv fn cworker_read_piped_ticket() -> str needs { FarmOs } fails { FarmError } {
     let line = Vec.new<u8>()
     let done = false
+    let pending_cr = false
     while !done {
         let buf = Vec.filled(1u64, 0u8)
         let n: u64 = 0u64
@@ -446,13 +457,38 @@ priv fn cworker_read_piped_ticket() -> str needs { FarmOs } fails { FarmError } 
             continue
         }
         if rc != 0i32 || n == 0u64 {
+            if pending_cr {
+                if line.len() == cworker_MAX_TICKET_BYTES {
+                    fail cworker_ticket_too_long()
+                }
+                line.push(13u8)
+                pending_cr = false
+            }
             done = true
             continue
         }
         let byte = buf[0u64]
         if byte == 10u8 {
+            pending_cr = false
             done = true
             continue
+        }
+        if byte == 13u8 {
+            if pending_cr {
+                if line.len() == cworker_MAX_TICKET_BYTES {
+                    fail cworker_ticket_too_long()
+                }
+                line.push(13u8)
+            }
+            pending_cr = true
+            continue
+        }
+        if pending_cr {
+            if line.len() == cworker_MAX_TICKET_BYTES {
+                fail cworker_ticket_too_long()
+            }
+            line.push(13u8)
+            pending_cr = false
         }
         if line.len() == cworker_MAX_TICKET_BYTES {
             fail cworker_ticket_too_long()
@@ -977,7 +1013,7 @@ pub fn cworker_join(
 priv fn cworker_disposable_allowed(name: str) -> bool {
     name == "BAKU_RUNTIME_DIR" || name == "BAKU_STATE_DIR" || name == "BAKU_CONFIG"
         || name == "BAKU_GPU" || name == "BAKU_GPU_SLOT_PREFIX" || name == "BAKU_CYCLES_DEVICE"
-        || name == "BAKU_FARM_CACHE_GB" || name == "BAKU_SHARED_CACHE_DIR" || name == "BA_CYCLES_WORKER"
+        || name == "BAKU_FARM_CACHE_GB" || name == "BAKU_SHARED_CACHE_DIR" || name == "BAKU_CACHE_DIR" || name == "BA_CACHE_DIR" || name == "BA_CYCLES_WORKER"
         || name == "BLOOD" || name == "BLOOD_CACHE_DIR" || name == "LIBRARY_PATH" || name == "PATH"
         || name == "XDG_CONFIG_HOME" || name == "XDG_STATE_HOME" || name == "XDG_CACHE_HOME"
         || name == "HOME" || name == "TMPDIR" || name == "USERPROFILE" || name == "LOCALAPPDATA"
@@ -1045,7 +1081,7 @@ priv fn cworker_ephemeral(globals: CworkerGlobals, env: CworkerEnv) -> i32
     let have_ticket = false
     if env.farm_env.get("BAKU_JOIN_TOKEN") is .Some(v) {
         let _ = FarmOs.unsetenv(std.bytes.of_str("BAKU_JOIN_TOKEN"))
-        ticket = v.clone()
+        ticket = cworker_strip_line_end(v.clone())
         have_ticket = true
     }
     if !have_ticket {

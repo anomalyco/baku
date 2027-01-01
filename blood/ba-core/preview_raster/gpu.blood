@@ -1387,12 +1387,40 @@ pub fn gpu_available() -> bool needs { graphics.gpu.Gpu } {
     }
 }
 
+priv fn prgpu_frame_unrendered(frame: Frame, settings: Settings) -> bool {
+    if frame.rgba.len() == 0u64 {
+        return true
+    }
+    let bg_zero = settings.background[0] == 0u8 && settings.background[1] == 0u8 && settings.background[2] == 0u8 && settings.background[3] == 0u8
+    if !bg_zero {
+        let all_zero = true
+        let i = 0u64
+        while i < frame.rgba.len() {
+            let px = frame.rgba[i]
+            if px[0] != 0u8 || px[1] != 0u8 || px[2] != 0u8 || px[3] != 0u8 {
+                all_zero = false
+                break
+            }
+            i += 1u64
+        }
+        if all_zero {
+            return true
+        }
+    }
+    false
+}
+
 pub fn render_scene_auto(scene: PreparedScene, camera: Camera, settings: Settings) -> Result<Frame, ba_core.Error> needs { graphics.gpu.Gpu } {
     if !gpu_available() {
         return render_scene_cpu(scene, camera, settings)
     }
     match render_scene_gpu(scene, camera, settings) {
-        .Ok(frame) => .Ok(frame)
+        .Ok(frame) => {
+            if prgpu_frame_unrendered(frame, settings) {
+                return render_scene_cpu(scene, camera, settings)
+            }
+            .Ok(frame)
+        }
         .Err(_e) => render_scene_cpu(scene, camera, settings)
     }
 }

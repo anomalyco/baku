@@ -690,19 +690,27 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             ipcb_write_refused(s, "foreign_broker", "request scope does not match this Home broker", "Use the broker that owns this runtime, state and config root.")?
             return
         }
-        let named = trust_names_lookup(names, req.session)?
-        if !ipc_opt_id_eq(named, req.generation) {
-            ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
-            return
-        }
         let permit_opt: Option<BrokerPermit> = .None
+        let skip_gen_check = false
         if req.permit_raw.len() > 0u64 {
             match ipcb_permits_parse(req.permit_raw.clone(), req.scope) {
-                .Some(v) => permit_opt = .Some(v),
+                .Some(v) => {
+                    if v.skip_home && req.generation is .None {
+                        skip_gen_check = true
+                    }
+                    permit_opt = .Some(v)
+                },
                 .None => {
                     ipcb_write_refused(s, "invalid_permit", "invalid cloud operation ID", "Pass cloud:, cloud-only: or cloud-forward: followed by 32 lowercase hex characters.")?
                     return
                 },
+            }
+        }
+        if !skip_gen_check {
+            let named = trust_names_lookup(names, req.session)?
+            if !ipc_opt_id_eq(named, req.generation) {
+                ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
+                return
             }
         }
         ipcb_write_frame(s, ipcb_TAG_UPLOAD_READY, Vec.new<u8>())?
@@ -802,19 +810,27 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         let .Some(spec0) = spec else {
             return
         }
-        let named = trust_names_lookup(names, spec0.session)?
-        if !ipc_opt_id_eq(named, req.generation) {
-            ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
-            return
-        }
         let permit_opt: Option<BrokerPermit> = .None
+        let skip_gen_check = false
         if req.permit_raw.len() > 0u64 {
             match ipcb_permits_parse(req.permit_raw.clone(), req.scope) {
-                .Some(v) => permit_opt = .Some(v),
+                .Some(v) => {
+                    if v.skip_home && req.generation is .None {
+                        skip_gen_check = true
+                    }
+                    permit_opt = .Some(v)
+                },
                 .None => {
                     ipcb_write_refused(s, "invalid_permit", "invalid cloud operation ID", "Pass cloud:, cloud-only: or cloud-forward: followed by 32 lowercase hex characters.")?
                     return
                 },
+            }
+        }
+        if !skip_gen_check {
+            let named = trust_names_lookup(names, spec0.session)?
+            if !ipc_opt_id_eq(named, req.generation) {
+                ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
+                return
             }
         }
         let pin_opt = try { Option.Some(wire_remote_scene_pin_decode(req.pin_bytes.clone())?) } catch {
@@ -889,19 +905,27 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             ipcb_write_refused(s, "foreign_broker", "request scope does not match this Home broker", "Use the broker that owns this runtime, state and config root.")?
             return
         }
-        let named = trust_names_lookup(names, req.session)?
-        if !ipc_opt_id_eq(named, req.generation) {
-            ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
-            return
-        }
         let permit_opt: Option<BrokerPermit> = .None
+        let skip_gen_check = false
         if req.permit_raw.len() > 0u64 {
             match ipcb_permits_parse(req.permit_raw.clone(), req.scope) {
-                .Some(v) => permit_opt = .Some(v),
+                .Some(v) => {
+                    if v.skip_home && req.generation is .None {
+                        skip_gen_check = true
+                    }
+                    permit_opt = .Some(v)
+                },
                 .None => {
                     ipcb_write_refused(s, "invalid_permit", "invalid cloud operation ID", "Pass cloud:, cloud-only: or cloud-forward: followed by 32 lowercase hex characters.")?
                     return
                 },
+            }
+        }
+        if !skip_gen_check {
+            let named = trust_names_lookup(names, req.session)?
+            if !ipc_opt_id_eq(named, req.generation) {
+                ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
+                return
             }
         }
         let start_res = try { Option.Some(broker_pull_scene(h, req.session.clone(), req.generation, permit_opt, req.pin_bytes.clone(), fos_now_ms())?) } catch {

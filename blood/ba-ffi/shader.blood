@@ -187,30 +187,55 @@ priv fn shader_item_type(item: str) -> str {
     item[start..end].clone()
 }
 
+priv fn shader_norm_key(s: str) -> str {
+    let out = ""
+    let low = std.text.ascii_lower_str(s.clone())
+    let i = 0u64
+    while i < low.len() {
+        let b = low.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv fn shader_input_alias(ty: str, key: str) -> str {
+    let k = shader_norm_key(key.clone())
     if ty == "combine_color" || ty == "separate_color" {
-        if key == "mode" { return "color_type".clone() }
-        if key == "red" { return "r".clone() }
-        if key == "green" { return "g".clone() }
-        if key == "blue" { return "b".clone() }
-        if key == "color1" { return "color".clone() }
+        if k == "mode" { return "color_type".clone() }
+        if k == "red" { return "r".clone() }
+        if k == "green" { return "g".clone() }
+        if k == "blue" { return "b".clone() }
+        if k == "color1" { return "color".clone() }
     }
     if ty == "mix_color" {
-        if key == "clamp_factor" { return "use_clamp".clone() }
-        if key == "clamp_result" { return "use_clamp_result".clone() }
-        if key == "factor" { return "fac".clone() }
+        if k == "clampfactor" || k == "clamp" { return "use_clamp".clone() }
+        if k == "clampresult" { return "use_clamp_result".clone() }
+        if k == "factor" { return "fac".clone() }
     }
     if ty == "mix_closure" || ty == "add_closure" {
-        if key == "shader1" { return "closure1".clone() }
-        if key == "shader2" { return "closure2".clone() }
-        if key == "factor" { return "fac".clone() }
+        if k == "shader" || k == "shader1" || k == "closure" { return "closure1".clone() }
+        if k == "shader001" || k == "shader2" { return "closure2".clone() }
+        if k == "factor" { return "fac".clone() }
     }
     if ty == "math" || ty == "vector_math" {
-        if key == "operation" { return "math_type".clone() }
+        if k == "operation" { return "math_type".clone() }
+    }
+    if ty == "vector_math" {
+        if k == "vector" { return "vector1".clone() }
+        if k == "vector001" { return "vector2".clone() }
+        if k == "vector002" { return "vector3".clone() }
+    }
+    if ty == "math" {
+        if k == "value" { return "value1".clone() }
+        if k == "value001" { return "value2".clone() }
+        if k == "value002" { return "value3".clone() }
     }
     if ty == "image_texture" || ty == "environment_texture" {
-        if key == "alpha" { return "alpha_type".clone() }
-        if key == "path" { return "filename".clone() }
+        if k == "alpha" { return "alpha_type".clone() }
+        if k == "path" { return "filename".clone() }
     }
     key.clone()
 }
@@ -220,7 +245,7 @@ priv fn shader_input_item(ty: str, key: str) -> Option<str> {
     let .Some(bar) = shader_find_byte(spec, 94u8, 0u64, spec.len()) else { return .None }
     let inputs = spec[0u64..bar].clone()
     let want = shader_input_alias(ty, key)
-    let want_l = std.text.ascii_lower_str(want.clone())
+    let want_l = shader_norm_key(want.clone())
     let ci: Option<str> = .None
     for item in inputs.split(",") {
         if item.is_empty() {
@@ -231,7 +256,7 @@ priv fn shader_input_item(ty: str, key: str) -> Option<str> {
         if k == want {
             return .Some(item.clone())
         }
-        if std.text.ascii_lower_str(k.clone()) == want_l {
+        if shader_norm_key(k.clone()) == want_l {
             ci = .Some(item.clone())
         }
     }
@@ -240,9 +265,10 @@ priv fn shader_input_item(ty: str, key: str) -> Option<str> {
 
 priv fn shader_output_alias(ty: str, name: str) -> str {
     if ty == "separate_color" {
-        if name == "red" { return "r".clone() }
-        if name == "green" { return "g".clone() }
-        if name == "blue" { return "b".clone() }
+        let k = shader_norm_key(name.clone())
+        if k == "red" { return "r".clone() }
+        if k == "green" { return "g".clone() }
+        if k == "blue" { return "b".clone() }
     }
     name.clone()
 }
@@ -252,7 +278,7 @@ priv fn shader_output_item(ty: str, name: str) -> Option<str> {
     let .Some(bar) = shader_find_byte(spec, 94u8, 0u64, spec.len()) else { return .None }
     let outputs = spec[(bar + 1u64)..spec.len()].clone()
     let want = shader_output_alias(ty, name)
-    let want_l = std.text.ascii_lower_str(want.clone())
+    let want_l = shader_norm_key(want.clone())
     let ci: Option<str> = .None
     let closure_item: Option<str> = .None
     for item in outputs.split(",") {
@@ -264,7 +290,7 @@ priv fn shader_output_item(ty: str, name: str) -> Option<str> {
         if k == want {
             return .Some(item.clone())
         }
-        if std.text.ascii_lower_str(k.clone()) == want_l {
+        if shader_norm_key(k.clone()) == want_l {
             ci = .Some(item.clone())
         }
         if shader_output_is_closure(item.clone()) && closure_item.is_none() {
@@ -1076,6 +1102,7 @@ priv fn shader_map_node(
     channel: u32,
     path: str,
     strength: f32,
+    image_id: u32,
 ) fails { FfiError } {
     let inlet = match channel {
         0u32 => "base_color",
@@ -1154,7 +1181,7 @@ priv fn shader_map_node(
             st.materials[mi].maps[si2] = MaterialMapSlot {
                 channel: channel,
                 path: .Some(path.clone()),
-                image_id: .None,
+                image_id: .Some(image_id),
                 strength: strength,
             }
         },
@@ -1162,7 +1189,7 @@ priv fn shader_map_node(
             st.materials[mi].maps.push(MaterialMapSlot {
                 channel: channel,
                 path: .Some(path.clone()),
-                image_id: .None,
+                image_id: .Some(image_id),
                 strength: strength,
             })
         },
@@ -1438,12 +1465,60 @@ priv fn shader_scene_map_inner(
         fail err_invalid("map channel or strength")
     }
     let path = read_path_text(path_addr)?
-    match (try std.sys.Fs.read(path)) {
-        .Ok(_) => {},
+    let data = match (try std.sys.Fs.read(path.clone())) {
+        .Ok(v) => v,
         .Err(e) => fail err_io_at(path, e),
     }
+    let img_name = match path_file_name(path.clone()) {
+        .Some(n) => {
+            if n.is_empty() { path.clone() } else { n }
+        },
+        .None => path.clone(),
+    }
+    let color = channel == 0u32 || channel == 4u32
+    let space = if color { "sRGB".clone() } else { "Non-Color".clone() }
+    let px_opt: Option<Vec<u8>> = .None
+    let img_w: u32 = 0u32
+    let img_h: u32 = 0u32
+    match (try decode_png_rgba8(data.view_of())) {
+        .Ok(t) => {
+            img_w = t.0
+            img_h = t.1
+            px_opt = .Some(t.2)
+        },
+        .Err(_) => {},
+    }
+    let iid = st.alloc_img_id()?
+    match px_opt {
+        .Some(px) => {
+            st.images.push(ImageData {
+                id: iid,
+                name: img_name.clone(),
+                width: img_w,
+                height: img_h,
+                color_space: space.clone(),
+                alpha_mode: "auto".clone(),
+                source_path: .Some(path.clone()),
+                packed: true,
+                pixels: ImagePixels.Rgba8 { data: px },
+            })
+        },
+        .None => {
+            st.images.push(ImageData {
+                id: iid,
+                name: img_name.clone(),
+                width: 0u32,
+                height: 0u32,
+                color_space: space.clone(),
+                alpha_mode: "auto".clone(),
+                source_path: .Some(path.clone()),
+                packed: false,
+                pixels: ImagePixels.External,
+            })
+        },
+    }
     shader_ensure_graph(mut st, mi)?
-    shader_map_node(mut st, mi, channel, path, strength)?
+    shader_map_node(mut st, mi, channel, path, strength, iid)?
 }
 
 priv fn shader_scene_uv_scale_inner(mut st: SceneState, mat: u32, u: f32, v: f32) fails { FfiError } {

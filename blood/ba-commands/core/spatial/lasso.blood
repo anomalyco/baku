@@ -87,6 +87,7 @@ pub fn handle_lasso(
     let (reg, poly_px) = parse_region(params, img_w, img_h)?
 
     let meta = resolve_meta_basic(cam_meta_param, image_path)?
+    let meta_value: Option<std.json.Value> = meta.meta_value.clone()
     let meta_has_explicit: bool = meta.has_explicit_frame
     let meta_frame: i32 = meta.frame
     let meta_scene_path: Option<str> = meta.scene_path.clone()
@@ -120,12 +121,12 @@ pub fn handle_lasso(
                 .Err(shim) => return .Err(ba_commands.core.support.shim(shim)),
             }
             let target_frame: i32 = resolve_target_frame(frame_param, meta_has_explicit, meta_frame, temp_engine.frame())
-            evaluate_on_engine(mut temp_engine, reg, cam_meta_param, img_w, img_h, margin, target_frame, objects_opt, exclude_opt)?
+            evaluate_on_engine(mut temp_engine, reg, meta_value.clone(), img_w, img_h, margin, target_frame, objects_opt, exclude_opt)?
         },
         .None => {
             if engine_has_geometry(ctx.engine) || meta_scene_none {
                 let target_frame: i32 = resolve_target_frame(frame_param, meta_has_explicit, meta_frame, ctx.engine.frame())
-                evaluate_on_engine(mut ctx.engine, reg, cam_meta_param, img_w, img_h, margin, target_frame, objects_opt, exclude_opt)?
+                evaluate_on_engine(mut ctx.engine, reg, meta_value.clone(), img_w, img_h, margin, target_frame, objects_opt, exclude_opt)?
             } else {
                 let meta_scene: str = match meta_scene_file {
                     .Some(p) => p,
@@ -136,7 +137,7 @@ pub fn handle_lasso(
                     .Err(shim) => return .Err(ba_commands.core.support.shim(shim)),
                 }
                 let target_frame: i32 = resolve_target_frame(frame_param, true, meta_frame, temp_engine.frame())
-                evaluate_on_engine(mut temp_engine, reg, cam_meta_param, img_w, img_h, margin, target_frame, objects_opt, exclude_opt)?
+                evaluate_on_engine(mut temp_engine, reg, meta_value.clone(), img_w, img_h, margin, target_frame, objects_opt, exclude_opt)?
             }
         },
     }
@@ -268,6 +269,7 @@ priv struct MetaInfo {
     priv has_explicit_frame: bool,
     priv frame: i32,
     priv scene_path: Option<str>,
+    priv meta_value: Option<std.json.Value>,
 }
 
 priv fn put_val(
@@ -412,6 +414,7 @@ priv fn resolve_meta_basic(
             }
         },
     }
+    let meta_value: Option<std.json.Value> = meta_obj_opt.clone()
     let meta_pair: (i32, Option<str>) = match meta_obj_opt {
         .Some(v) => {
             let fr: i32 = match ba_commands.jv.i32_at(v, "frame") {
@@ -443,7 +446,7 @@ priv fn resolve_meta_basic(
     }
     let meta_frame: i32 = meta_pair.0
     let meta_scene: Option<str> = meta_pair.1
-    .Ok(MetaInfo { has_explicit_frame: has_explicit, frame: meta_frame, scene_path: meta_scene })
+    .Ok(MetaInfo { has_explicit_frame: has_explicit, frame: meta_frame, scene_path: meta_scene, meta_value: meta_value })
 }
 
 priv fn parse_point(v: std.json.Value) -> Result<[f64; 2], ba_protocol.CommandError> {

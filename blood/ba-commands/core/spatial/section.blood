@@ -30,11 +30,13 @@ priv fn unknown_object_error(object: str) -> ba_protocol.CommandError {
 }
 
 priv fn Welded.from_eval(m: ba_commands.dom.EvaluatedMesh) -> Welded {
+    let mw = ba_commands.math.Mat4.from_affine(m.transform)
     let pts: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(m.positions.len())
     let i: u64 = 0
     while i < m.positions.len() {
         let p = m.positions[i]
-        pts.push(ba_commands.math.Vec3.from_f32(p))
+        let lp = ba_commands.math.Vec3.from_f32(p)
+        pts.push(ba_commands.math.Mat4.transform_point(mw, lp))
         i += 1
     }
     let faces: Vec<[u64; 3]> = Vec.with_capacity<[u64; 3]>(m.triangles.len())

@@ -96,8 +96,8 @@ priv fn sc_bg_u8(x: f32) -> u8 {
 
 priv fn sc_backend_label(b: ba_core.preview_raster.Backend) -> str {
     match b {
-        .Cpu => "Cpu",
-        .Gpu => "Gpu",
+        .Cpu => "CPU",
+        .Gpu => "GPU",
     }
 }
 
@@ -210,12 +210,6 @@ priv fn sc_preview_settings(s: ba_commands.dom.PreviewSettings) -> ba_core.previ
     out.width = s.width.to_u64()
     out.height = s.height.to_u64()
     out.preset = sc_preview_preset(s.preset)
-    out.background = [
-        sc_bg_u8(s.background[0]),
-        sc_bg_u8(s.background[1]),
-        sc_bg_u8(s.background[2]),
-        sc_bg_u8(s.background[3]),
-    ]
     if s.film_transparent {
         out.background = [0u8, 0u8, 0u8, 0u8]
     }
@@ -325,7 +319,7 @@ priv fn sc_apply_cycles_cfg(mut ce: ba_core.dom.NativeEngine, cfg: ba_commands.d
 // CoreSvc schemas, sidecar, lasso, compositor
 // ---------------------------------------------------------------------------
 
-priv fn sc_schema_search(query: str, kind_filter: Option<str>, limit: Option<u64>) -> std.json.Value
+priv fn sc_schema_search(query: str, kind_filter: Option<str>, limit: Option<u64>) -> Result<std.json.Value, ba_protocol.CommandError>
     needs { ba_core.CoreOs } {
     let params = ba_commands.jv.obj()
     sc_jset(mut params, "query", ba_commands.jv.str_v(query))
@@ -342,15 +336,8 @@ priv fn sc_schema_search(query: str, kind_filter: Option<str>, limit: Option<u64
         .None => {},
     }
     match ba_core.schema_oracle.search(params) {
-        .Ok(v) => v,
-        .Err(_) => {
-            let o = ba_commands.jv.obj()
-            sc_jset(mut o, "query", ba_commands.jv.str_v(query))
-            sc_jset(mut o, "total_matches", ba_commands.jv.u64_v(0u64))
-            let items = ba_commands.jv.arr()
-            sc_jset(mut o, "items", items)
-            o
-        },
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(sc_core_cmd_err(e)),
     }
 }
 
@@ -1026,7 +1013,8 @@ priv fn sc_prepare_camera(
     }
     let has_camera = sc_scene_has_camera(mut ce)
     let need_auto = !has_camera
-    if !need_cam && !has_view && !has_proj && !need_auto {
+    let use_matrix = need_auto || has_view || has_proj
+    if !need_cam && !use_matrix {
         return .Ok(.None)
     }
     let cp = ce.checkpoint()
@@ -1038,7 +1026,10 @@ priv fn sc_prepare_camera(
         },
         .None => {}
     }
-    let auto_opt: Option<([f32; 16], [f32; 16])> = if need_auto || !has_view || !has_proj {
+    if !use_matrix {
+        return .Ok(.Some(cp))
+    }
+    let auto_opt: Option<([f32; 16], [f32; 16])> = if need_auto || (has_view != has_proj) {
         .Some(sc_auto_camera_rows(mut ce, width, height))
     } else {
         .None
@@ -1290,10 +1281,10 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         }
     }
 
-    fn discover_cycles_worker() -> Option<str> {
+    fn discover_cycles_worker() -> Result<str, str> {
         match ba_core.cycles_live.discover_worker(Vec.new<str>()) {
-            .Ok(p) => .Some(p),
-            .Err(_) => .None,
+            .Ok(p) => .Ok(p),
+            .Err(e) => .Err(e.message.clone()),
         }
     }
 
@@ -1345,7 +1336,7 @@ pub layer CoreSvcLive: ba_commands.svc.core.CoreSvc
         sc_eval_compositor(e, out, base_dir)
     }
 
-    fn schema_search(query: str, kind_filter: Option<str>, limit: Option<u64>) -> std.json.Value {
+    fn schema_search(query: str, kind_filter: Option<str>, limit: Option<u64>) -> Result<std.json.Value, ba_protocol.CommandError> {
         sc_schema_search(query, kind_filter, limit)
     }
 

@@ -887,6 +887,7 @@ pub fn parse_bmot_header(data: [u8]) -> Result<BmotHeader, str> {
         }
         ri = ri + 1u64
     }
+    let _ = c.skip(data, 64u64)?
     let payload_hash = c.arr32(data)?
     let tail = data[BMOT_HEADER_BYTES..data.len()]
     let actual_hash = ba_commands.jv.blake3_bytes(tail)

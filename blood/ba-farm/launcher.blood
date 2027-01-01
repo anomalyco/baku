@@ -516,8 +516,9 @@ priv fn launch_env_pairs() -> Vec<EnvKv> needs { FarmOs } fails { FarmError } {
 }
 
 priv fn launch_env_get(vars: Vec<EnvKv>, key: str) -> Option<str> {
+    let want = std.text.ascii_upper_str(key.clone())
     for kv in vars {
-        if kv.key == key {
+        if std.text.ascii_upper_str(kv.key.clone()) == want {
             return .Some(kv.value.clone())
         }
     }
@@ -525,8 +526,9 @@ priv fn launch_env_get(vars: Vec<EnvKv>, key: str) -> Option<str> {
 }
 
 priv fn launch_env_get_nonempty(vars: Vec<EnvKv>, key: str) -> Option<str> {
+    let want = std.text.ascii_upper_str(key.clone())
     for kv in vars {
-        if kv.key == key && kv.value.len() > 0u64 {
+        if std.text.ascii_upper_str(kv.key.clone()) == want && kv.value.len() > 0u64 {
             return .Some(kv.value.clone())
         }
     }
@@ -534,9 +536,10 @@ priv fn launch_env_get_nonempty(vars: Vec<EnvKv>, key: str) -> Option<str> {
 }
 
 priv fn launch_env_set(mut vars: Vec<EnvKv>, key: str, value: str) {
+    let want = std.text.ascii_upper_str(key.clone())
     let i: u64 = 0u64
     while i < vars.len() {
-        if vars[i].key == key {
+        if std.text.ascii_upper_str(vars[i].key.clone()) == want {
             vars[i].value = value.clone()
             return
         }
@@ -546,11 +549,21 @@ priv fn launch_env_set(mut vars: Vec<EnvKv>, key: str, value: str) {
 }
 
 priv fn launch_env_list_set(mut list: Vec<str>, key: str, value: str) {
-    let prefix = "${key}="
+    let want = std.text.ascii_upper_str(key.clone())
     let entry = "${key}=${value}"
     let i: u64 = 0u64
     while i < list.len() {
-        if std.text.starts_with(list[i], prefix) {
+        let line = list[i].clone()
+        let eq = std.u64.MAX
+        let j: u64 = 0u64
+        while j < line.len() {
+            if std.text.byte(line, j) == 61u8 {
+                eq = j
+                break
+            }
+            j = j + 1u64
+        }
+        if eq != std.u64.MAX && std.text.ascii_upper_str(line[0u64..eq].clone()) == want {
             list[i] = entry.clone()
             return
         }
@@ -2346,7 +2359,7 @@ priv fn launch_host_env_list(vars: Vec<EnvKv>) -> Vec<str> {
     let out = Vec.new<str>()
     for kv in vars {
         let up = std.text.ascii_upper_str(kv.key.clone())
-        let secret_key = up == "BAKU_JOIN_TOKEN" || up == "BAKU_TOKEN" || up == "BAKU_REQUIRE_CHECKPOINT"
+        let secret_key = up == "BAKU_JOIN_TOKEN" || up == "BAKU_TOKEN" || up == "BAKU_REQUIRE_CHECKPOINT" || up == "BLOOD_DB"
         let api_key = std.text.starts_with(up, "BAKU_") && std.text.ends_with(up, "_API_KEY")
         if !secret_key && !api_key {
             out.push("${kv.key}=${kv.value}")

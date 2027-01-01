@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: MIT
 namespace ba_commands.physics.cloth
 
+priv fn cloth_gpu_enabled(ctx: ba_commands.state.CommandContext) -> bool {
+    match ctx.config.gpu {
+        .Off => return false,
+        _ => {}
+    }
+    if ctx.engine.gpu_enabled() {
+        return true
+    }
+    match ctx.state.gpu_renderer_state {
+        .Some(rs) => match ba_commands.jv.bool_at(rs, "enabled") {
+            .Some(b) => b,
+            .None => false
+        },
+        .None => false
+    }
+}
+
 pub const COLLISION_ENABLED: i64 = 2i64
 pub const COLLISION_SELF: i64 = 4i64
 
@@ -179,7 +196,7 @@ pub fn handle_solve(mut ctx: ba_commands.state.CommandContext, params: std.json.
 /// (null -> defaults); GARMENT and LAYERS both go through the GPU cloth service.
 pub fn bake(mut ctx: ba_commands.state.CommandContext, objects: [str], frame_start: i32, frame_end: i32, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
     let opts = parse_options(params)?
-    if !ctx.engine.gpu_enabled() {
+    if !cloth_gpu_enabled(ctx) {
         return .Err(
             ba_commands.physics.cloth.sim.failed("GPU disabled for this daemon")
                 .with_hint("GPU cloth needs a session with the GPU enabled.")

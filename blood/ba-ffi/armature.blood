@@ -95,19 +95,43 @@ priv fn armature_frame_u32(frame: f32) -> u32 {
     r.to_u32()
 }
 
+priv fn armature_effective_keys(b: BoneData) -> Vec<(f32, [f32; 4], Option<[f32; 3]>)> {
+    let out = Vec.new<(f32, [f32; 4], Option<[f32; 3]>)>()
+    for i in 0u64..b.keys.len() {
+        let k = b.keys[i]
+        out.push((k.0.to_f32(), k.1, k.2))
+    }
+    for i in 0u64..b.frac_keys.len() {
+        let k = b.frac_keys[i]
+        let found = false
+        for j in 0u64..out.len() {
+            if out[j].0 == k.0 {
+                out[j] = k
+                found = true
+                break
+            }
+        }
+        if !found { out.push(k) }
+    }
+    out.sort_by { x, y =>
+        if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal }
+    }
+    out
+}
+
 priv fn armature_bone_sample(b: BoneData, frame: f32) -> (Quat, [f32; 3], [f32; 3]) {
     let q = Quat.from_xyzw(b.pose_quat).normalize()
     let loc: [f32; 3] = b.pose_loc
     let scale: [f32; 3] = b.pose_scale
-    let keys = b.keys
+    let keys = armature_effective_keys(b.clone())
     if !keys.is_empty() {
-        if frame <= keys[0u64].0.to_f32() {
+        if frame <= keys[0u64].0 {
             q = Quat.from_xyzw(keys[0u64].1).normalize()
             match keys[0u64].2 {
                 .Some(l) => { loc = l },
                 .None => {},
             }
-        } else if frame >= keys[keys.len() - 1u64].0.to_f32() {
+        } else if frame >= keys[keys.len() - 1u64].0 {
             let last = keys[keys.len() - 1u64]
             q = Quat.from_xyzw(last.1).normalize()
             match last.2 {
@@ -117,8 +141,8 @@ priv fn armature_bone_sample(b: BoneData, frame: f32) -> (Quat, [f32; 3], [f32; 
         } else {
             let idx: u64 = 0u64
             while idx + 1u64 < keys.len() {
-                let f0 = keys[idx].0.to_f32()
-                let f1 = keys[idx + 1u64].0.to_f32()
+                let f0 = keys[idx].0
+                let f1 = keys[idx + 1u64].0
                 if frame >= f0 && frame <= f1 {
                     let span = f1 - f0
                     let t = if span <= 0.0f32 { 0.0f32 } else { (frame - f0) / span }
@@ -296,6 +320,44 @@ priv fn armature_upsert_key(
         else { .Equal }
     }
     out
+}
+
+priv fn armature_upsert_frac_key(
+    keys: Vec<(f32, [f32; 4], Option<[f32; 3]>)>,
+    frame: f32,
+    q: [f32; 4],
+    loc: Option<[f32; 3]>,
+) -> Vec<(f32, [f32; 4], Option<[f32; 3]>)> {
+    let out = keys.clone()
+    let found: u64 = for i in 0u64..out.len() {
+        if out[i].0 == frame { break i }
+    } else { out.len() }
+    if found < out.len() {
+        let old_loc = out[found].2
+        let chosen: Option<[f32; 3]> = match loc {
+            .Some(l) => .Some(l),
+            .None => old_loc,
+        }
+        out[found] = (frame, q, chosen)
+    } else {
+        out.push((frame, q, loc))
+    }
+    out.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+pub fn armature_rest_matrix_arr(b: BoneData) -> [f32; 16] {
+    let m = armature_rest_matrix(b)
+    [
+        m.m[0u64], m.m[4u64], m.m[8u64], m.m[12u64],
+        m.m[1u64], m.m[5u64], m.m[9u64], m.m[13u64],
+        m.m[2u64], m.m[6u64], m.m[10u64], m.m[14u64],
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
 }
 
 priv fn armature_rest_matrix(b: BoneData) -> Mat4 {
@@ -703,12 +765,13 @@ priv fn armature_specs_to_bones(specs: [armature_bone_spec], old_bones: [BoneDat
             head: sp.head,
             tail: sp.tail,
             roll: sp.roll,
-            flags: 0u32,
+            flags: 1u32,
             pose_quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
             pose_loc: [0.0f32, 0.0f32, 0.0f32],
             pose_scale: [1.0f32, 1.0f32, 1.0f32],
             keys: Vec.new<(u32, [f32; 4], Option<[f32; 3]>)>(),
             layer_keys: Vec.new<BoneLayerKey>(),
+            frac_keys: Vec.new<(f32, [f32; 4], Option<[f32; 3]>)>(),
         }
         for j in 0u64..old_bones.len() {
             if old_bones[j].name == sp.name {
@@ -718,6 +781,7 @@ priv fn armature_specs_to_bones(specs: [armature_bone_spec], old_bones: [BoneDat
                 bone.pose_scale = old_bones[j].pose_scale
                 bone.keys = old_bones[j].keys.clone()
                 bone.layer_keys = old_bones[j].layer_keys.clone()
+                bone.frac_keys = old_bones[j].frac_keys.clone()
                 break
             }
         }
@@ -856,9 +920,10 @@ priv fn armature_key_bones_inner(
         }
         let bone = next_bones[bi].clone()
         let keys = bone.keys.clone()
+        let frac_keys = bone.frac_keys.clone()
         let layer_keys = bone.layer_keys.clone()
         for fi in 0u64..frame_count {
-            let key_frame = armature_frame_u32(frame_vals[fi])
+            let key_frame_f = frame_vals[fi]
             let qbase = ((fi * bone_count) + bi_name) * 4u64
             let raw = Quat.from_xyzw([quat_vals[qbase], quat_vals[qbase + 1u64], quat_vals[qbase + 2u64], quat_vals[qbase + 3u64]])
             let q = if raw.dot(raw) > 1e-12f32 { raw.normalize() } else { Quat.identity() }
@@ -869,12 +934,18 @@ priv fn armature_key_bones_inner(
                 .None
             }
             if layer.is_empty() {
-                keys = armature_upsert_key(keys, key_frame, [q.x, q.y, q.z, q.w], loc)
+                let integral = std.f32.is_finite(key_frame_f) && key_frame_f == std.f32.trunc(key_frame_f) && key_frame_f >= 0.0f32 && key_frame_f <= 4294967295.0f32
+                if integral {
+                    keys = armature_upsert_key(keys, key_frame_f.to_u32(), [q.x, q.y, q.z, q.w], loc)
+                } else {
+                    frac_keys = armature_upsert_frac_key(frac_keys, key_frame_f, [q.x, q.y, q.z, q.w], loc)
+                }
             } else {
-                layer_keys = armature_upsert_layer_key(layer_keys, layer, mode, key_frame, [q.x, q.y, q.z, q.w], loc)
+                layer_keys = armature_upsert_layer_key(layer_keys, layer, mode, armature_frame_u32(key_frame_f), [q.x, q.y, q.z, q.w], loc)
             }
         }
         bone.keys = keys
+        bone.frac_keys = frac_keys
         bone.layer_keys = layer_keys
         next_bones[bi] = bone
     }

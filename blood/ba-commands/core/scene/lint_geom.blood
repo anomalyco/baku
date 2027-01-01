@@ -18,11 +18,17 @@ pub const RULE_CLEARANCE: str = "clearance"
 pub const RULE_VISIBILITY: str = "visibility"
 pub const RULE_SELF_INTERSECTION: str = "self_intersection"
 pub const RULE_UV_MISSING: str = "uv_missing"
+pub const RULE_CLIPPING: str = "clipping"
+pub const RULE_CONTAINMENT: str = "containment"
+pub const RULE_SEAM: str = "seam"
+pub const RULE_FITTED_ATTACHMENT: str = "fitted_attachment"
+pub const RULE_NEAR_GAP: str = "near_gap"
 pub const SEV_ERROR: str = "error"
 pub const SEV_WARNING: str = "warning"
 pub const SEV_INFO: str = "info"
 
-pub const SEAM_MM: f64 = 0.05
+pub const SEAM_MM: f64 = 0.5
+pub const DEFAULT_NEAR_GAP_MM: f64 = 10.0
 pub const CLEARANCE_MM: f64 = 0.5
 pub const CONTACT_MM: f64 = 0.05
 pub const INTERPENETRATION_DEPTH_MM: f64 = 0.5
@@ -2645,89 +2651,92 @@ pub fn check_pair(a: Mesh, b: Mesh, mm_per_unit: f64, frame: i32) -> Vec<GeomFin
     let mm = mm_per_unit
     let scratch = Scratch.new()
     let meas_opt = Surface.measure(a.surface, b.surface, crossings, mm, mut scratch)
-    let meas = match meas_opt { .Some(m) => m, .None => return out }
-    let depth_units = match meas.max {
-        .Some(v) => v / mm,
-        .None => 0.0
-    }
-    let is_fitted_pair = direct_pair(a, b)
-    if is_fitted_pair {
-        let seated = fitted_seated(a, b, depth_units)
-        if !seated && (crossings > 0 || meas.a_in_b || meas.b_in_a) {
+    match meas_opt {
+        .Some(meas) => {
+            let kind0 = if crossings == 0u64 && (meas.a_in_b != meas.b_in_a) {
+                RULE_CONTAINMENT
+            } else if meas.max is .Some(d) && d <= SEAM_MM + 8.0 * f32_eps() {
+                RULE_SEAM
+            } else {
+                RULE_CLIPPING
+            }
             let details = ba_commands.jv.obj()
-            ba_commands.jv.set(mut details, "crossings", ba_commands.jv.u64_v(crossings))
+            ba_commands.jv.set(mut details, "intersecting_tris", ba_commands.jv.u64_v(crossings))
+            let depth = ba_commands.jv.obj()
+            match meas.max {
+                .Some(m) => ba_commands.jv.set(mut depth, "max", ba_commands.jv.f64_v(m)),
+                .None => ba_commands.jv.set(mut depth, "max", ba_commands.jv.null_v()),
+            }
+            match meas.p95 {
+                .Some(p) => ba_commands.jv.set(mut depth, "p95", ba_commands.jv.f64_v(p)),
+                .None => ba_commands.jv.set(mut depth, "p95", ba_commands.jv.null_v()),
+            }
+            ba_commands.jv.set(mut details, "depth_mm", move depth)
+            ba_commands.jv.set(mut details, "outline_mm", ba_commands.jv.f64_v(meas.outline_mm))
             ba_commands.jv.set(mut details, "a_in_b", ba_commands.jv.bool_v(meas.a_in_b))
             ba_commands.jv.set(mut details, "b_in_a", ba_commands.jv.bool_v(meas.b_in_a))
-            if meas.max is .Some(m) { ba_commands.jv.set(mut details, "max_mm", ba_commands.jv.f64_v(m)) }
-            let msg = "fitted detail ${b.name} is not seated on ${a.name}"
+            let depth_units = match meas.max {
+                .Some(v) => v / mm,
+                .None => 0.0,
+            }
+            let fitted = meas.contacts.len() > 0u64 && match meas.max {
+                .Some(_) => fitted_seated(a, b, depth_units),
+                .None => false,
+            }
+            let kind = if fitted {
+                ba_commands.jv.set(mut details, "contact_kind", ba_commands.jv.str_v(kind0))
+                RULE_FITTED_ATTACHMENT
+            } else {
+                kind0
+            }
+            let value = match meas.max { .Some(v) => v, .None => 0.0 }
+            let error = !fitted && kind != RULE_SEAM
+            let sev = if error {
+                SEV_ERROR
+            } else if kind == RULE_FITTED_ATTACHMENT || (kind == RULE_SEAM && value == 0.0) {
+                SEV_INFO
+            } else {
+                SEV_WARNING
+            }
+            let msg = if kind == RULE_CONTAINMENT {
+                "containment between ${a.name} and ${b.name}"
+            } else if kind == RULE_SEAM {
+                "seam between ${a.name} and ${b.name} (depth ${value} mm)"
+            } else if kind == RULE_FITTED_ATTACHMENT {
+                "fitted attachment between ${a.name} and ${b.name}"
+            } else {
+                "clipping between ${a.name} and ${b.name} (depth ${value} mm)"
+            }
+            let cat = if kind == RULE_FITTED_ATTACHMENT { "fitted" } else { "geometry" }
             out.push(GeomFinding.new(
-                RULE_FITTED_GARMENT, "fitted", SEV_WARNING, msg, a.name, .Some(b.name.clone()), frame,
-                first_cross_loc, meas.max, .Some(0.02 * 1000.0), move details,
+                kind, cat, sev, msg, a.name, .Some(b.name.clone()), frame,
+                first_cross_loc, .Some(value), .Some(SEAM_MM), move details,
             ))
         }
+        .None => {}
     }
-    if crossings > 0 {
-        let details = ba_commands.jv.obj()
-        ba_commands.jv.set(mut details, "crossings", ba_commands.jv.u64_v(crossings))
-        ba_commands.jv.set(mut details, "outline_mm", ba_commands.jv.f64_v(meas.outline_mm))
-        ba_commands.jv.set(mut details, "a_in_b", ba_commands.jv.bool_v(meas.a_in_b))
-        ba_commands.jv.set(mut details, "b_in_a", ba_commands.jv.bool_v(meas.b_in_a))
-        if meas.max is .Some(m) { ba_commands.jv.set(mut details, "max_mm", ba_commands.jv.f64_v(m)) }
-        if meas.p95 is .Some(p) { ba_commands.jv.set(mut details, "p95_mm", ba_commands.jv.f64_v(p)) }
-        ba_commands.jv.set(mut details, "contacts", ba_commands.jv.u64_v(meas.contacts.len()))
-        let val = if meas.outline_mm > 0.0 { meas.outline_mm } else { meas.max.unwrap_or(0.0) }
-        let msg = "interpenetration between ${a.name} and ${b.name} (${crossings} crossings)"
-        out.push(GeomFinding.new(
-            RULE_INTERPENETRATION, "geometry", SEV_ERROR, msg, a.name, .Some(b.name.clone()), frame,
-            first_cross_loc, .Some(val), .Some(INTERPENETRATION_DEPTH_MM), move details,
-        ))
-    } else if meas.a_in_b || meas.b_in_a {
-        let details = ba_commands.jv.obj()
-        ba_commands.jv.set(mut details, "a_in_b", ba_commands.jv.bool_v(meas.a_in_b))
-        ba_commands.jv.set(mut details, "b_in_a", ba_commands.jv.bool_v(meas.b_in_a))
-        if meas.max is .Some(m) { ba_commands.jv.set(mut details, "max_mm", ba_commands.jv.f64_v(m)) }
-        let msg = "containment between ${a.name} and ${b.name}"
-        out.push(GeomFinding.new(
-            RULE_INTERPENETRATION, "geometry", SEV_ERROR, msg, a.name, .Some(b.name.clone()), frame,
-            .None, meas.max, .Some(INTERPENETRATION_DEPTH_MM), move details,
-        ))
-    } else if meas.max is .Some(m) && m > 0.0 {
-        let details = ba_commands.jv.obj()
-        ba_commands.jv.set(mut details, "max_mm", ba_commands.jv.f64_v(m))
-        if m <= CONTACT_MM {
-            let msg = "contact between ${a.name} and ${b.name}"
-            out.push(GeomFinding.new(
-                RULE_CONTACT, "geometry", SEV_INFO, msg, a.name, .Some(b.name.clone()), frame,
-                .None, .Some(m), .Some(CONTACT_MM), move details,
-            ))
-        } else if m < INTERPENETRATION_DEPTH_MM {
-            let msg = "near contact between ${a.name} and ${b.name}"
-            out.push(GeomFinding.new(
-                RULE_CONTACT, "geometry", SEV_WARNING, msg, a.name, .Some(b.name.clone()), frame,
-                .None, .Some(m), .Some(INTERPENETRATION_DEPTH_MM), move details,
-            ))
-        }
-    } else {
-        let radius = CLEARANCE_MM / mm
+    if a.surface.closed && b.surface.closed {
+        let radius = (DEFAULT_NEAR_GAP_MM + 1e-9) / mm
         match near_gap(a.surface, b.surface, radius) {
             .Some((gap, pa, pb)) => {
                 let gap_mm = gap * mm
-                let mid = vscale(vadd(pa, pb), 0.5)
-                let details = ba_commands.jv.obj()
-                ba_commands.jv.set(mut details, "gap_mm", ba_commands.jv.f64_v(gap_mm))
-                ba_commands.jv.set(mut details, "point_a", ba_commands.jv.f64_3_v([pa.x, pa.y, pa.z]))
-                ba_commands.jv.set(mut details, "point_b", ba_commands.jv.f64_3_v([pb.x, pb.y, pb.z]))
-                let rule = if gap_mm <= CONTACT_MM { RULE_CONTACT } else { RULE_CLEARANCE }
-                let sev = if gap_mm <= CONTACT_MM { SEV_WARNING } else { SEV_INFO }
-                let msg = if gap_mm <= CONTACT_MM {
-                    "surfaces nearly touch (${gap_mm} mm)"
-                } else {
-                    "clearance between ${a.name} and ${b.name} is ${gap_mm} mm"
+                if gap_mm > 0.0 && gap_mm <= DEFAULT_NEAR_GAP_MM + 1e-9 && std.f64.is_finite(gap_mm) {
+                    let mid = vscale(vadd(pa, pb), 0.5)
+                    let details = ba_commands.jv.obj()
+                    ba_commands.jv.set(mut details, "a", ba_commands.jv.str_v(a.name.clone()))
+                    ba_commands.jv.set(mut details, "b", ba_commands.jv.str_v(b.name.clone()))
+                    ba_commands.jv.set(mut details, "gap_mm", ba_commands.jv.f64_v(gap_mm))
+                    ba_commands.jv.set(mut details, "closest_a", ba_commands.jv.f64_3_v([pa.x, pa.y, pa.z]))
+                    ba_commands.jv.set(mut details, "closest_b", ba_commands.jv.f64_3_v([pb.x, pb.y, pb.z]))
+                    let msg = "Objects ${a.name} and ${b.name} almost touch (gap ${gap_mm} mm); join with boolean union or move one."
+                    let hint = "Move ${a.name} and ${b.name} into contact or more than ${DEFAULT_NEAR_GAP_MM} mm apart, or allowlist this pair with a reason."
+                    ba_commands.jv.set(mut details, "message", ba_commands.jv.str_v(msg))
+                    ba_commands.jv.set(mut details, "fix_hint", ba_commands.jv.str_v(hint))
+                    out.push(GeomFinding.new(
+                        RULE_NEAR_GAP, "geometry", SEV_WARNING, msg, a.name, .Some(b.name.clone()), frame,
+                        .Some([mid.x, mid.y, mid.z]), .Some(gap_mm), .Some(DEFAULT_NEAR_GAP_MM), move details,
+                    ))
                 }
-                out.push(GeomFinding.new(
-                    rule, "geometry", sev, msg, a.name, .Some(b.name.clone()), frame,
-                    .Some([mid.x, mid.y, mid.z]), .Some(gap_mm), .Some(CLEARANCE_MM), move details,
-                ))
             }
             .None => {}
         }
@@ -3367,11 +3376,6 @@ pub fn lint_all(
     mm_per_unit: f64,
 ) -> Vec<GeomFinding> {
     let out: Vec<GeomFinding> = Vec.new<GeomFinding>()
-    for i in 0..meshes.len() {
-        let m = meshes[i].clone()
-        let mesh_findings = check_mesh_geometry(m, frame)
-        for j in 0..mesh_findings.len() { out.push(mesh_findings[j].clone()) }
-    }
     for i in 0..meshes.len() {
         for j in i + 1..meshes.len() {
             let pair_findings = check_pair(meshes[i], meshes[j], mm_per_unit, frame)

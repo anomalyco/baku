@@ -102,25 +102,8 @@ priv fn ext_mark_scene_edited(scene: u64) needs { FfiOs } {
 
 priv fn ext_call_backend(op: str, scene: u64, req: [u8]) -> Vec<u8> needs { FfiOs, ExtBackend } fails { FfiError } {
     let entries = ext_registry_entry_list()
-    if entries.is_empty() {
-        return ExtBackend.call("", op, scene, req)?
-    }
-    let first_err: Option<FfiError> = .None
-    for i in 0u64..entries.len() {
-        let ext_id = entries[i].id.clone()
-        match (try ExtBackend.call(ext_id, op, scene, req)) {
-            .Ok(resp) => return resp,
-            .Err(e) => {
-                if first_err is .None {
-                    first_err = .Some(e.clone())
-                }
-            },
-        }
-    }
-    match first_err {
-        .Some(e) => fail e.clone(),
-        .None => fail err_engine("op '$op' not found"),
-    }
+    let ext_id = if entries.is_empty() { "" } else { entries[0u64].id.clone() }
+    return ExtBackend.call(ext_id, op, scene, req)?
 }
 
 /// Paths that load this process's extensions again in another one.

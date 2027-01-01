@@ -373,7 +373,22 @@ priv fn merge_missing_key(
 priv fn merge_gpu_fluid_params(params: std.json.Value) -> std.json.Value {
     let base: std.json.Value = match ba_commands.jv.get(params, "gpu_fluid") {
         .Some(g) => g,
-        .None => return params.clone(),
+        .None => {
+            let flat: std.json.Value = params.clone()
+            ba_commands.jv.remove(mut flat, "kind")
+            ba_commands.jv.remove(mut flat, "objects")
+            ba_commands.jv.remove(mut flat, "frame_start")
+            ba_commands.jv.remove(mut flat, "frame_end")
+            ba_commands.jv.remove(mut flat, "frame_step")
+            ba_commands.jv.remove(mut flat, "solver")
+            ba_commands.jv.remove(mut flat, "to_keyframes")
+            ba_commands.jv.remove(mut flat, "gpu_cloth")
+            ba_commands.jv.remove(mut flat, "gpu_softbody")
+            ba_commands.jv.remove(mut flat, "gpu_snow")
+            ba_commands.jv.remove(mut flat, "rigid_preset")
+            ba_commands.jv.remove(mut flat, "gpu_fluid")
+            return flat
+        },
     }
     let merged = ba_commands.jv.obj()
     let keys: Vec<str> = ba_commands.jv.keys(base)
@@ -395,6 +410,335 @@ priv fn merge_gpu_fluid_params(params: std.json.Value) -> std.json.Value {
     merged
 }
 
+priv fn vf_fluid_f64(v: std.json.Value) -> Option<f64> {
+    let o = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.f64_at(o, "v")
+}
+
+priv fn vf_fluid_u32(v: std.json.Value) -> Option<u32> {
+    let o = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.u32_at(o, "v")
+}
+
+priv fn vf_fluid_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None
+    }
+}
+
+priv fn vf_fluid_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None
+    }
+}
+
+priv fn fluid_top_key_allowed(k: str) -> bool {
+    if k == "mode" || k == "preset" || k == "output_object" || k == "output_dir" || k == "sequence_dir" || k == "cache_dir" || k == "cell_size" || k == "domain_min" || k == "domain_max" || k == "seed" || k == "fps" || k == "overwrite" || k == "meshing" {
+        return true
+    }
+    fluid_meshing_key_allowed(k)
+}
+
+priv fn fluid_meshing_key_allowed(k: str) -> bool {
+    if k == "voxel_scale" || k == "sdf_smoothing_iters" || k == "closing_iters" || k == "cull_interior_cavities" || k == "simplify_error_voxels" || k == "particle_radius_scale" || k == "iso_level" || k == "emit_ballistic_spheres" {
+        return true
+    }
+    false
+}
+
+priv fn fluid_validation_failure(errors: Vec<str>) -> ba_protocol.CommandError {
+    let joined: str = ""
+    for i in 0..errors.len() {
+        if i > 0u64 {
+            joined = "${joined}; "
+        }
+        joined = "${joined}${errors[i]}"
+    }
+    let det = ba_commands.jv.obj()
+    ba_commands.jv.set(mut det, "source", ba_commands.jv.str_v("ba-fluid-gpu"))
+    ba_commands.jv.set(mut det, "errors", ba_commands.jv.str_list_v(errors.view_of()))
+    ba_commands.jv.err_val_hint(joined, "Correct all listed fields and retry.").with_details(det)
+}
+
+priv fn validate_fluid_vec3(mut errors: Vec<str>, key: str, v: std.json.Value, mut out: Vec<f64>) -> bool {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 {
+                errors.push("gpu_fluid.${key} must be an array of 3 finite numbers")
+                return false
+            }
+            for ai in 0..3u64 {
+                match vf_fluid_f64(items[ai]) {
+                    .Some(n) => {
+                        if !std.f64.is_finite(n) {
+                            errors.push("gpu_fluid.${key} must be an array of 3 finite numbers")
+                            return false
+                        }
+                        out.push(n)
+                    },
+                    .None => {
+                        errors.push("gpu_fluid.${key} must be an array of 3 finite numbers")
+                        return false
+                    }
+                }
+            }
+            true
+        },
+        _ => {
+            errors.push("gpu_fluid.${key} must be an array of 3 finite numbers")
+            false
+        }
+    }
+}
+
+priv fn validate_fluid_meshing_fields(mut errors: Vec<str>, src: std.json.Value, prefix: str) {
+    match ba_commands.jv.get(src, "voxel_scale") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n <= 0.0f64 {
+                        errors.push("gpu_fluid.${prefix}voxel_scale must be a positive number")
+                    },
+                    .None => errors.push("gpu_fluid.${prefix}voxel_scale must be a positive number")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "sdf_smoothing_iters") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_u32(v.clone()) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.${prefix}sdf_smoothing_iters must be an integer in 0..=4294967295")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "closing_iters") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_u32(v.clone()) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.${prefix}closing_iters must be an integer in 0..=4294967295")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "cull_interior_cavities") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_bool(v.clone()) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.${prefix}cull_interior_cavities must be a boolean")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "simplify_error_voxels") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n < 0.0f64 {
+                        errors.push("gpu_fluid.${prefix}simplify_error_voxels must be a finite number >= 0")
+                    },
+                    .None => errors.push("gpu_fluid.${prefix}simplify_error_voxels must be a finite number >= 0")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "particle_radius_scale") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n <= 0.0f64 {
+                        errors.push("gpu_fluid.${prefix}particle_radius_scale must be a positive number")
+                    },
+                    .None => errors.push("gpu_fluid.${prefix}particle_radius_scale must be a positive number")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "iso_level") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n < 0.0f64 {
+                        errors.push("gpu_fluid.${prefix}iso_level must be a finite number >= 0")
+                    },
+                    .None => errors.push("gpu_fluid.${prefix}iso_level must be a finite number >= 0")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "emit_ballistic_spheres") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_bool(v.clone()) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.${prefix}emit_ballistic_spheres must be a boolean")
+                }
+            }
+        },
+        .None => {}
+    }
+}
+
+priv fn validate_gpu_fluid_cfg(gpu_fluid: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    let errors = Vec.new<str>()
+    if is_null_val(gpu_fluid) {
+        return .Ok(())
+    }
+    if !is_object_val(gpu_fluid) {
+        errors.push("'gpu_fluid' must be an object")
+        return .Err(fluid_validation_failure(errors))
+    }
+    let keys = ba_commands.jv.keys(gpu_fluid.clone())
+    for ki in 0..keys.len() {
+        let k = keys[ki]
+        if !fluid_top_key_allowed(k.clone()) {
+            errors.push("Unknown gpu_fluid.${k}")
+        }
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "meshing") {
+        .Some(mv) => {
+            if !is_null_val(mv.clone()) {
+                if !is_object_val(mv.clone()) {
+                    errors.push("gpu_fluid.meshing must be an object")
+                } else {
+                    let mkeys = ba_commands.jv.keys(mv.clone())
+                    for mi in 0..mkeys.len() {
+                        let mk = mkeys[mi]
+                        if !fluid_meshing_key_allowed(mk.clone()) {
+                            errors.push("Unknown gpu_fluid.meshing.${mk}")
+                        }
+                    }
+                    validate_fluid_meshing_fields(mut errors, mv, "meshing.")
+                }
+            }
+        },
+        .None => validate_fluid_meshing_fields(mut errors, gpu_fluid.clone(), "")
+    }
+    for key in ["mode", "preset", "output_object", "output_dir", "sequence_dir", "cache_dir"] {
+        match ba_commands.jv.get(gpu_fluid.clone(), key) {
+            .Some(v) => {
+                if !is_null_val(v.clone()) {
+                    match vf_fluid_str(v.clone()) {
+                        .Some(s) => {
+                            let trimmed = std.text.trim(s.clone())
+                            if key == "mode" {
+                                let low = std.text.lower(trimmed)
+                                if low != "liquid" && low != "gas" && low != "coupled" {
+                                    errors.push("gpu_fluid.mode must be liquid, gas or coupled")
+                                }
+                            } else if key == "preset" {
+                                let low = std.text.lower(trimmed)
+                                match canonicalize_material(low) {
+                                    .Some(_) => {},
+                                    .None => errors.push("Unknown gpu_fluid.preset '${s}'")
+                                }
+                            } else if trimmed.len() == 0u64 {
+                                errors.push("gpu_fluid.${key} must be a non-empty string")
+                            }
+                        },
+                        .None => errors.push("gpu_fluid.${key} must be a string")
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "cell_size") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n <= 0.0f64 {
+                        errors.push("gpu_fluid.cell_size must be a positive number")
+                    },
+                    .None => errors.push("gpu_fluid.cell_size must be a positive number")
+                }
+            }
+        },
+        .None => {}
+    }
+    let min_ok = false
+    let max_ok = false
+    let min_arr = Vec.new<f64>()
+    let max_arr = Vec.new<f64>()
+    match ba_commands.jv.get(gpu_fluid.clone(), "domain_min") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                min_ok = validate_fluid_vec3(mut errors, "domain_min", v, mut min_arr)
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "domain_max") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                max_ok = validate_fluid_vec3(mut errors, "domain_max", v, mut max_arr)
+            }
+        },
+        .None => {}
+    }
+    if min_ok && max_ok {
+        if !(max_arr[0] > min_arr[0] && max_arr[1] > min_arr[1] && max_arr[2] > min_arr[2]) {
+            errors.push("gpu_fluid.domain_max must be greater than domain_min on every axis")
+        }
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "seed") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                match vf_fluid_u32(v) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.seed must be an integer in 0..=4294967295")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "fps") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n < 1.0f64 || n > 1000.0f64 {
+                        errors.push("gpu_fluid.fps must be a number in 1..=1000")
+                    },
+                    .None => errors.push("gpu_fluid.fps must be a number in 1..=1000")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "overwrite") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                match vf_fluid_bool(v) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.overwrite must be a boolean")
+                }
+            }
+        },
+        .None => {}
+    }
+    if errors.len() > 0u64 {
+        return .Err(fluid_validation_failure(errors))
+    }
+    .Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // The fluid bake / solve core
 // ---------------------------------------------------------------------------
@@ -408,6 +752,7 @@ priv fn run_gpu_fluid_bake(
     overwrite: bool,
 ) -> Result<std.json.Value, ba_protocol.CommandError>
     needs { ba_commands.svc.host.CmdEnv } {
+    validate_gpu_fluid_cfg(gpu_fluid.clone())?
 
     let mode: str = match ba_commands.jv.str_at(gpu_fluid, "mode") {
         .Some(m) => m,

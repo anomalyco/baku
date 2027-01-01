@@ -1093,10 +1093,15 @@ pub fn load_source_surfaces(mut ctx: ba_commands.state.CommandContext, source: s
         let snap_opt = ctx.state.snapshots.get_view(source.clone())
         match snap_opt {
             .Some(meta) => {
-                let e = match ba_commands.dom.NativeEngine.open(meta.path.clone()) {
+                let e = match ba_commands.dom.NativeEngine.new() {
                     .Ok(v) => v,
                     .Err(er) => return .Err(er.to_command_error("open scene")),
                 };
+                e.gpu_on = ctx.engine.gpu_on
+                match ba_commands.core.session.open_engine_file(mut e, meta.path.clone()) {
+                    .Ok(_) => {},
+                    .Err(er) => return .Err(er.to_command_error("open scene")),
+                }
                 let caps = ba_commands.core.geom.capture.capture_surfaces(e, false)?
                 return .Ok(sd_filter_studio_ground(caps))
             },
@@ -1112,10 +1117,15 @@ pub fn load_source_surfaces(mut ctx: ba_commands.state.CommandContext, source: s
     }
     let ext = ba_commands.path.extension_lower(source.clone())
     if ext == "blend" {
-        let e = match ba_commands.dom.NativeEngine.open(source.clone()) {
+        let e = match ba_commands.dom.NativeEngine.new() {
             .Ok(v) => v,
             .Err(er) => return .Err(er.to_command_error("open scene")),
         };
+        e.gpu_on = ctx.engine.gpu_on
+        match ba_commands.core.session.open_engine_file(mut e, source.clone()) {
+            .Ok(_) => {},
+            .Err(er) => return .Err(er.to_command_error("open scene")),
+        }
         let caps = ba_commands.core.geom.capture.capture_surfaces(e, false)?
         return .Ok(sd_filter_studio_ground(caps))
     }

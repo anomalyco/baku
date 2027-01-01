@@ -3024,15 +3024,7 @@ priv fn add_u32_accessor(mut bw: ba_commands.jv.BinWriter, mut views: Vec<std.js
 }
 
 priv fn add_anim_channel_json(mut bw: ba_commands.jv.BinWriter, mut views: Vec<std.json.Value>, mut accessors: Vec<std.json.Value>, mut channels: std.json.Value, mut samplers: std.json.Value, node_idx: u64, path: str, times: [f32], values: [f32], ty: str, count: u64) -> Result<(), ba_protocol.CommandError> {
-    let ch = Vec.new<std.json.Value>()
-    let sm = Vec.new<std.json.Value>()
-    add_anim_channel(mut bw, mut views, mut accessors, mut ch, mut sm, node_idx, path, times, values, ty, count)?
-    for ci in 0..ch.len() {
-        ba_commands.jv.push(mut channels, move ch[ci].clone())
-    }
-    for si in 0..sm.len() {
-        ba_commands.jv.push(mut samplers, move sm[si].clone())
-    }
+    add_anim_channel(mut bw, mut views, mut accessors, mut channels, mut samplers, node_idx, path, times, values, ty, count)?
     .Ok(())
 }
 
@@ -3092,22 +3084,22 @@ priv fn image_mime_type(data: [u8]) -> str {
     "application/octet-stream"
 }
 
-priv fn add_anim_channel(mut bw: ba_commands.jv.BinWriter, mut views: Vec<std.json.Value>, mut accessors: Vec<std.json.Value>, mut channels: Vec<std.json.Value>, mut samplers: Vec<std.json.Value>, node_idx: u64, path: str, times: [f32], out_vals: [f32], out_ty: str, out_count: u64) -> Result<(), ba_protocol.CommandError> {
+priv fn add_anim_channel(mut bw: ba_commands.jv.BinWriter, mut views: Vec<std.json.Value>, mut accessors: Vec<std.json.Value>, mut channels: std.json.Value, mut samplers: std.json.Value, node_idx: u64, path: str, times: [f32], out_vals: [f32], out_ty: str, out_count: u64) -> Result<(), ba_protocol.CommandError> {
     let in_acc = add_f32_accessor(mut bw, mut views, mut accessors, times, "SCALAR", times.len(), .None)?
     let out_acc = add_f32_accessor(mut bw, mut views, mut accessors, out_vals, out_ty, out_count, .None)?
     let sampler = ba_commands.jv.obj()
     oset_u64(mut sampler, "input", in_acc)
     oset_u64(mut sampler, "output", out_acc)
     oset_str(mut sampler, "interpolation", "LINEAR")
-    let sidx = samplers.len()
-    samplers.push(sampler)
+    let sidx = ba_commands.jv.items(samplers.clone()).len()
+    ba_commands.jv.push(mut samplers, move sampler)
     let target = ba_commands.jv.obj()
     oset_u64(mut target, "node", node_idx)
     oset_str(mut target, "path", path)
     let channel = ba_commands.jv.obj()
     oset_u64(mut channel, "sampler", sidx)
     oset(mut channel, "target", move target)
-    channels.push(channel)
+    ba_commands.jv.push(mut channels, move channel)
     .Ok(())
 }
 

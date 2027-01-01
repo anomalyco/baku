@@ -1681,11 +1681,11 @@ pub service CoreSvc default CoreSvc.Memory {
     fn render_preview(e: ba_commands.dom.NativeEngine, settings: ba_commands.dom.PreviewSettings, device: ba_commands.dom.PreviewDevice, need_depth: bool) -> Result<ba_commands.dom.RenderOutput, ba_commands.dom.ShimError>;
     fn render_cycles(e: ba_commands.dom.NativeEngine, cfg: ba_commands.dom.LiveConfig) -> Result<ba_commands.dom.RenderOutput, ba_commands.dom.ShimError>;
     fn render_cycles_aov_exr(e: ba_commands.dom.NativeEngine, worker: str, width: u32, height: u32, samples: u32, device: str, denoise: bool, aovs: [str]) -> Result<Vec<u8>, ba_commands.dom.ShimError>;
-    fn discover_cycles_worker() -> Option<str>;
+    fn discover_cycles_worker() -> Result<str, str>;
     fn probe_cycles_devices(gpu_enabled: bool) -> Vec<str>;
     fn release_preview_idle() -> ();
     fn eval_compositor(e: ba_commands.dom.NativeEngine, out: ba_commands.dom.RenderOutput, base_dir: str) -> Result<ba_commands.svc.types.CompositorEvalResp, ba_protocol.CommandError>;
-    fn schema_search(query: str, kind_filter: Option<str>, limit: Option<u64>) -> std.json.Value;
+    fn schema_search(query: str, kind_filter: Option<str>, limit: Option<u64>) -> Result<std.json.Value, ba_protocol.CommandError>;
     fn schema_describe(name: str, kind_filter: Option<str>) -> Option<std.json.Value>;
     fn schema_struct_count() -> u64;
     fn write_cam_sidecar(image_path: str, sidecar: ba_commands.svc.types.CamSidecar) -> Result<str, ba_protocol.CommandError>;
@@ -1720,6 +1720,34 @@ pub service FramesSvc default FramesSvc.Ref {
     fn sweep_temp(dir: str) -> u64;
     fn delivery_sidecars(dir: str) -> Vec<str>;
     fn verify_frame(path: str, expected_w: u32, expected_h: u32, fmt: ba_commands.dom.FrameFormat) -> Result<(u32, u32, u64), str>;
+}
+
+priv fn schema_search_validate(query: str, limit: Option<u64>) -> Result<(), ba_protocol.CommandError> {
+    let has_alnum = false
+    for c in std.text.chars(query) {
+        if std.text.is_alphanumeric(c) {
+            has_alnum = true
+            break
+        }
+    }
+    if !has_alnum {
+        return .Err(ba_commands.jv.err_val_hint(
+            "query must contain at least one letter or digit",
+            "Example: {\"query\": \"Principled\"} or {\"query\": \"displace\", \"category\": \"modifier\"}.",
+        ))
+    }
+    match limit {
+        .Some(l) => {
+            if l < 1u64 || l > 100u64 {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "limit must be an integer between 1 and 100",
+                    "Start with the default 20; raise it only when you need a broader survey.",
+                ))
+            }
+        },
+        .None => {},
+    }
+    .Ok(())
 }
 
 pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
@@ -1801,11 +1829,11 @@ pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock
         }
     }
 
-    fn discover_cycles_worker() -> Option<str> {
+    fn discover_cycles_worker() -> Result<str, str> {
         match std.sys.Env.var("BAKU_CYCLES_WORKER") {
             .Some(raw) => {
                 if raw.len() > 0u64 && ba_commands.path.is_file(raw) {
-                    return .Some(raw.clone())
+                    return .Ok(raw.clone())
                 }
             },
             .None => {},
@@ -1816,7 +1844,7 @@ pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock
                     .Some(parent) => {
                         let cand = ba_commands.path.join(parent, "ba-cycles-worker")
                         if ba_commands.path.is_file(cand) {
-                            return .Some(cand)
+                            return .Ok(cand)
                         }
                     },
                     .None => {},
@@ -1835,12 +1863,12 @@ pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock
             .Some(home) => {
                 let cand = ba_commands.path.join(home, ".local/share/baku/current/lib/cycles/ba-cycles-worker")
                 if ba_commands.path.is_file(cand) {
-                    return .Some(cand)
+                    return .Ok(cand)
                 }
             },
             .None => {},
         }
-        .None
+        .Err("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path")
     }
 
     fn probe_cycles_devices(_gpu_enabled: bool) -> Vec<str> {
@@ -1856,7 +1884,8 @@ pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock
         eval_compositor_impl(e, out, base_dir)
     }
 
-    fn schema_search(query: str, kind_filter: Option<str>, limit: Option<u64>) -> std.json.Value {
+    fn schema_search(query: str, kind_filter: Option<str>, limit: Option<u64>) -> Result<std.json.Value, ba_protocol.CommandError> {
+        schema_search_validate(query, limit)?
         let q = ba_commands.jv.lower(query)
         let catalog = schema_catalog()
         let matched: Vec<SchemaEntry> = Vec.new<SchemaEntry>()
@@ -1908,7 +1937,7 @@ pub layer CoreSvc.Memory: CoreSvc needs { std.sys.Fs, std.sys.Env, std.sys.Clock
             i = i + 1u64
         }
         jset(mut o, "items", items)
-        o
+        .Ok(o)
     }
 
     fn schema_describe(name: str, kind_filter: Option<str>) -> Option<std.json.Value> {
@@ -2088,7 +2117,21 @@ pub layer BlendSvc.Ref: BlendSvc needs { std.sys.Fs } {
                 jpush(mut a, ba_commands.jv.str_v(x.name))
             }
             jset(mut cats, "actions", a)
-            jset(mut o, "categories", cats)
+            jset(mut o, "categories", cats.clone())
+            let db = ba_commands.jv.obj()
+            let db_keys: [str; 15] = ["scenes", "objects", "meshes", "materials", "cameras", "lights", "worlds", "collections", "images", "texts", "volumes", "pointclouds", "curves", "armatures", "actions"]
+            let total: u64 = 0u64
+            for k in db_keys {
+                let arrv = ba_commands.jv.get_or_null(cats, k)
+                let items = ba_commands.jv.items(arrv.clone())
+                total = total + items.len()
+                jset(mut db, k, arrv)
+            }
+            jset(mut o, "datablocks", db)
+            jset(mut o, "datablock_count", ba_commands.jv.u64_v(total))
+            jset(mut o, "asset_count", ba_commands.jv.u64_v(0u64))
+            jset(mut o, "assets", ba_commands.jv.arr())
+            jset(mut o, "version", ba_commands.jv.u32_list_v([5u32, 3u32, 0u32]))
             return .Ok(o)
         }
         if ba_commands.dom.is_blend_bytes(data) {

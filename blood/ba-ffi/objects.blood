@@ -743,11 +743,22 @@ priv fn objects_add_shape_key_inner(
             fail err_invalid("duplicate shape key")
         }
     }
-    let index = mesh_copy.shape_keys.len()
+    if mesh_copy.shape_keys.is_empty() && name == "Basis" {
+        fail err_invalid("duplicate shape key")
+    }
+    let mesh2 = mesh_copy.clone()
+    if mesh2.shape_keys.is_empty() {
+        mesh2.shape_keys.push(ShapeKey {
+            name: "Basis".clone(),
+            positions: mesh2.positions.clone(),
+            weight: 0.0f32,
+            keys: Vec.new<(u32, f32)>(),
+        })
+    }
+    let index = mesh2.shape_keys.len()
     if index > std.u32.MAX.to_u64() {
         fail err_invalid("shape key id overflow")
     }
-    let mesh2 = mesh_copy.clone()
     mesh2.shape_keys.push(ShapeKey {
         name: name.clone(),
         positions: positions,

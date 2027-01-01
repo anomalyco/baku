@@ -13,12 +13,12 @@ priv fn sr_ext_reg_dispose(move r: ba_ext.NativeExtRegistry) {
 }
 
 pub fn ext_reg_take() -> ba_ext.NativeExtRegistry needs { HostOs } {
-    let cur = HostOs.slot_lock_get(SLOT_EXT_REGISTRY)
+    // Keeps SLOT_EXT_REGISTRY locked until ext_reg_put so concurrent load /
+    // query / erase sequences cannot lose registry updates.
+    let cur = HostOs.slot_take_locked(SLOT_EXT_REGISTRY)
     if cur == 0u64 {
-        let _ = HostOs.slot_set_unlock(SLOT_EXT_REGISTRY, 0u64)
         return ba_ext.NativeExtRegistry.new()
     }
-    let _ = HostOs.slot_set_unlock(SLOT_EXT_REGISTRY, 0u64)
     match std.hot.try_box_into_inner<ba_ext.NativeExtRegistry>(cur) {
         .Some(reg) => reg,
         .None => ba_ext.NativeExtRegistry.new(),
@@ -26,6 +26,18 @@ pub fn ext_reg_take() -> ba_ext.NativeExtRegistry needs { HostOs } {
 }
 
 pub fn ext_reg_put(move r: ba_ext.NativeExtRegistry) needs { HostOs } {
+    if HostOs.slot_is_held(SLOT_EXT_REGISTRY) != 0u32 {
+        match std.hot.try_box_new_shared<ba_ext.NativeExtRegistry>(move r) {
+            .Ok(id) => {
+                let _ = HostOs.slot_set_unlock_held(SLOT_EXT_REGISTRY, id)
+            },
+            .Err(back) => {
+                let _ = HostOs.slot_abandon_held(SLOT_EXT_REGISTRY)
+                sr_ext_reg_dispose(move back)
+            },
+        }
+        return
+    }
     let cur = HostOs.slot_lock_get(SLOT_EXT_REGISTRY)
     if cur != 0u64 {
         let _ = HostOs.slot_set_unlock(SLOT_EXT_REGISTRY, cur)

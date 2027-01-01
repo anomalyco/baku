@@ -815,6 +815,18 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
                     if value == 0.0f32 { flags = flags & 4294967294u32 } else { flags = flags | 1u32 }
                     known = true
                 },
+                "use_clamp_overlap" | "clamp_overlap" => {
+                    if value != 0.0f32 { flags = flags & 4294963199u32 } else { flags = flags | 8192u32 }
+                    known = true
+                },
+                "loop_slide" | "use_loop_slide" => {
+                    if value != 0.0f32 { flags = flags & 4294950911u32 } else { flags = flags | 16384u32 }
+                    known = true
+                },
+                "harden_normals" | "use_harden_normals" => {
+                    if value != 0.0f32 { flags = flags | 32768u32 } else { flags = flags & 4294934527u32 }
+                    known = true
+                },
                 "flags" => {
                     flags = engine_mesh_mat_checked_flags(value)?
                     known = true
@@ -905,6 +917,10 @@ priv fn engine_mesh_mat_set_modifier_param_inner(mut st: SceneState, id: u32, mo
         },
         BA_MOD_ARMATURE => {
             match param_name {
+                "use_deform_preserve_volume" | "preserve_volume" => {
+                    if value != 0.0f32 { flags = flags | 2u32 } else { flags = flags & 4294967293u32 }
+                    known = true
+                },
                 "flags" => {
                     flags = engine_mesh_mat_checked_flags(value)?
                     known = true
@@ -1173,8 +1189,6 @@ priv fn engine_mesh_mat_solidify(mut mesh: MeshData, thickness: f32, offset: f32
     for i in 0u64..mesh.shape_keys.len() {
         engine_mesh_mat_positions_finite(mesh.shape_keys[i].positions.view_of(), "solidify shape key")?
     }
-    mesh.face_offsets = Vec.new<u32>()
-    mesh.corner_verts = Vec.new<u32>()
     let _ = mesh.remove_attr("custom_normal")
 }
 
@@ -1368,7 +1382,13 @@ priv fn engine_mesh_mat_apply_mesh_modifier(mut mesh: MeshData, entry: ModifierE
             engine_mesh_mat_subdivide(mut mesh, levels)?
         },
         BA_MOD_BEVEL => {
-            fail err_backend_unwired("ba_core", "apply_modifier(BEVEL)")
+            let width = if spec.param0 > 0.0f32 { spec.param0 } else { 0.05f32 }
+            let segments = if spec.count == 0u32 { 1u32 } else { spec.count }
+            let profile = spec.param1
+            let affect_verts = (spec.flags & 1u32) != 0u32
+            let clamp = (spec.flags & 8192u32) == 0u32
+            let harden = (spec.flags & 32768u32) != 0u32
+            mesh = model_bevel_mesh_options(mut mesh, width, segments, profile, affect_verts, clamp, harden)?
         },
         BA_MOD_SOLIDIFY => {
             let thickness = if spec.param0 != 0.0f32 { spec.param0 } else { 0.02f32 }

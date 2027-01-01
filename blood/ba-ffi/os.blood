@@ -49,6 +49,7 @@ pub shareable extern service FfiOs {
     fn self_lib_path(mut dst: [u8]) -> u64 = "ba_fos_self_lib_path"
     fn getcwd(mut dst: [u8]) -> u64 = "ba_fos_getcwd"
     fn backtrace(mut out: [u64]) -> u64 = "ba_fos_backtrace"
+    fn symbolize_addr(addr: u64, mut dst: [u8]) -> u64 = "ba_fos_symbolize_addr"
     fn is_executable(path_nul: [u8]) -> u32 = "ba_fos_is_executable"
     fn pid() -> u64 = "ba_fos_pid"
 

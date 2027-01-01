@@ -107,6 +107,49 @@ priv fn dfc_library_of(blend: ba_blend.Blend, v: ba_blend.Value) -> Option<str> 
     }
 }
 
+priv fn dfc_override_of(blend: ba_blend.Blend, v: ba_blend.Value) -> (bool, Option<str>) {
+    match v.follow("id.override_library") {
+        .Some(ov) => {
+            if ov.ty != "IDOverrideLibrary" {
+                return (false, Option<str>.None)
+            }
+            let ref_old = ov.ptr("reference")
+            if ref_old == 0u64 {
+                return (true, Option<str>.None)
+            }
+            let lib_path = "${ref_old}"
+            match blend.get(ref_old) {
+                .Some(rv) => {
+                    let lib_ptr = rv.ptr("id.lib")
+                    if lib_ptr != 0u64 {
+                        match blend.get(lib_ptr) {
+                            .Some(lv) => {
+                                let p = if lv.field("filepath") is .Some(_) {
+                                    lv.string("filepath")
+                                } else if lv.field("name") is .Some(_) {
+                                    lv.string("name")
+                                } else {
+                                    ""
+                                }
+                                if p.len() > 0u64 {
+                                    lib_path = p
+                                } else {
+                                    let ln = lv.id_name()
+                                    if ln.len() > 0u64 { lib_path = ln }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            return (true, Option<str>.Some("${lib_path}:${ref_old}"))
+        }
+        .None => return (false, Option<str>.None)
+    }
+}
+
 priv fn dfc_fake_user(v: ba_blend.Value) -> bool {
     return (v.int("id.flag") & dfc_FAKE_USER_BIT) != 0i64
 }
@@ -997,7 +1040,7 @@ priv fn dfc_action_data(blend: ba_blend.Blend, raw: ba_blend.Value, act: ba_blen
     }
     let fi = 0u64
     while fi < act.fcurves.len() {
-        out.fcurves.push(dfc_fcurve_data(act.fcurves[fi].clone(), 0i32, mut doc))
+        out.fcurves.push(dfc_fcurve_data(act.fcurves[fi].clone(), 1i32, mut doc))
         fi = fi + 1u64
     }
     let li = 0u64
@@ -2392,11 +2435,47 @@ priv fn dfc_collection_data(blend: ba_blend.Blend, raw: ba_blend.Value) -> ba_co
         out.instance_offset = raw.floats3("dupli_ofs")
     }
     out.library = dfc_library_of(blend, raw)
-    out.is_override = false
+    let ov = dfc_override_of(blend, raw)
+    out.is_override = ov.0
     out.use_fake_user = dfc_fake_user(raw)
     let ip = dfc_idprops_of(raw)
     out.idprops = ip.props
     return out
+}
+
+priv fn dfc_collection_tree_push(blend: ba_blend.Blend, raw: ba_blend.Value, mut doc: ba_commands.dom.MemDoc, mut seen: Set<u64>) {
+    if raw.ty != "Collection" {
+        return
+    }
+    if !seen.insert(raw.old) {
+        return
+    }
+    let duplicate = false
+    let ci = 0u64
+    while ci < doc.collections.len() {
+        if doc.collections[ci].id == raw.old {
+            duplicate = true
+            break
+        }
+        ci += 1u64
+    }
+    if !duplicate {
+        doc.collections.push(dfc_collection_data(blend, raw.clone()))
+    }
+    let children = raw.list("children")
+    ci = 0u64
+    while ci < children.len() {
+        let link = children[ci]
+        ci += 1u64
+        let child_old = link.ptr("collection")
+        if child_old == 0u64 {
+            continue
+        }
+        match blend.get(child_old) {
+            .Some(cv) => dfc_collection_tree_push(blend, cv, mut doc, mut seen)
+            .None => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3039,8 +3118,9 @@ priv fn dfc_object_data(blend: ba_blend.Blend, raw: ba_blend.Value, obj: ba_blen
     }
     out.use_fake_user = dfc_fake_user(raw)
     out.library = dfc_library_of(blend, raw)
-    out.is_override = false
-    out.override_ref = .None
+    let ov = dfc_override_of(blend, raw)
+    out.is_override = ov.0
+    out.override_ref = ov.1
     let ip = dfc_idprops_of(raw)
     out.idprops = ip.props
     out.idprop_bytes = ip.bytes
@@ -3189,6 +3269,20 @@ pub fn cmd_engine_from_core(
     while gi < gr_ids.len() {
         doc.collections.push(dfc_collection_data(blend, gr_ids[gi]))
         gi = gi + 1u64
+    }
+    let coll_seen = Set.new<u64>()
+    let gi2 = 0u64
+    while gi2 < doc.collections.len() {
+        let _ = coll_seen.insert(doc.collections[gi2].id)
+        gi2 = gi2 + 1u64
+    }
+    let msi = 0u64
+    while msi < scn_ids.len() {
+        match scn_ids[msi].follow("master_collection") {
+            .Some(mc) => dfc_collection_tree_push(blend, mc, mut doc, mut coll_seen)
+            .None => {}
+        }
+        msi = msi + 1u64
     }
     let me_ids = blend.ids("ME")
     let mi = 0u64

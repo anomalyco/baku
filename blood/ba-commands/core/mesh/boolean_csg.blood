@@ -860,9 +860,9 @@ priv fn compute_metrics(mesh: ba_commands.svc.types.TriMesh) -> MetricsData {
         && non_manifold == 0u64
         && orientation_ok
         && !invalid_tri
-    let genus: Option<u64> = if watertight && comps == 1u64 && vcount > 0u64 {
+    let genus: Option<u64> = if watertight && vcount > 0u64 {
         let chi = vcount.to_i64() - edge_count.to_i64() + fcount.to_i64()
-        let g2 = 2i64 - chi
+        let g2 = 2i64 * comps.to_i64() - chi
         if g2 >= 0i64 && g2 % 2i64 == 0i64 {
             .Some((g2 / 2i64).to_u64())
         } else {
@@ -1320,14 +1320,10 @@ priv fn metrics_to_json(m: MetricsData, obj_name: Option<str>) -> std.json.Value
     let v_bbox = match m.bbox_min {
         .Some(mn) => match m.bbox_max {
             .Some(mx) => {
-                let arr = ba_commands.jv.arr()
-                push_f64(mut arr, mn[0])
-                push_f64(mut arr, mn[1])
-                push_f64(mut arr, mn[2])
-                push_f64(mut arr, mx[0])
-                push_f64(mut arr, mx[1])
-                push_f64(mut arr, mx[2])
-                arr
+                let bb = ba_commands.jv.obj()
+                ba_commands.jv.set(mut bb, "min", move ba_commands.jv.f64_3_v(mn))
+                ba_commands.jv.set(mut bb, "max", move ba_commands.jv.f64_3_v(mx))
+                bb
             },
             .None => ba_commands.jv.null_v(),
         },

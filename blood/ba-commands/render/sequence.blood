@@ -768,7 +768,14 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
     let is_preview: bool = engine_name == "BLENDER_WORKBENCH"
     let farm_choice: (bool, Option<str>) = ba_commands.render.farm.should_use_farm(ctx, params, engine_name, is_preview, frames.len())
     let explicit_farm: bool = ba_commands.jv.flag(params, "farm", false)?
-    let cloud_only: bool = ba_commands.jv.flag(params, "cloud_only", false)? || ba_commands.jv.bool_or(params, "_cloud_only", false)
+    let cloud_only_param: bool = ba_commands.jv.flag(params, "cloud_only", false)? || ba_commands.jv.bool_or(params, "_cloud_only", false)
+    let active_permit: Option<str> = ctx.state.active_cloud_permit.clone()
+    let permit_present: bool = active_permit is .Some(_)
+    let permit_skip_home: bool = ctx.state.active_cloud_skip_home || match active_permit.clone() {
+        .Some(p) => std.text.starts_with(p.clone(), "cloud-only:") || std.text.starts_with(p.clone(), "cloud-forward:"),
+        .None => false,
+    }
+    let cloud_only: bool = cloud_only_param || permit_skip_home
     let worker_opt: Option<str> = ba_commands.jv.text_opt(params, "worker")?
     let home_worker: bool = match worker_opt.clone() {
         .Some(w) => ba_commands.farm_abi.is_home(w),
@@ -778,8 +785,15 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
         .Some(w) => !ba_commands.farm_abi.is_home(w),
         .None => false,
     }
-    if !home_worker && (farm_choice.0 || explicit_farm || explicit_remote || cloud_only) {
-        let asset_root: Option<str> = ba_commands.jv.text_opt(params, "asset_root")?
+    if !home_worker && (farm_choice.0 || explicit_farm || explicit_remote || cloud_only || permit_present) {
+        let asset_root_param: Option<str> = ba_commands.jv.text_opt(params, "asset_root")?
+        let asset_root: Option<str> = match asset_root_param {
+            .Some(r) => if r.len() > 0u64 { .Some(r.clone()) } else { .None },
+            .None => match std.sys.Env.var("BAKU_FARM_ASSET_ROOT") {
+                .Some(v) => if v.len() > 0u64 { .Some(v.clone()) } else { .None },
+                .None => .None,
+            },
+        }
         let no_wait: bool = ba_commands.jv.flag(params, "no_wait", false)?
         let explicit = explicit_farm || explicit_remote || cloud_only
         let farm_dev: ba_farm.Device = ba_commands.farm_abi.device_from_backend(local_device_for_preflight(ctx.engine, requested_device, engine_name)) ?? ba_farm.Device.Cpu

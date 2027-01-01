@@ -344,6 +344,132 @@ priv fn edge_key(a: u64, b: u64) -> (u64, u64) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
+priv fn em_push_u32_le(mut v: Vec<u8>, x: u32) {
+    let x64 = x.to_u64()
+    v.push((x64 & 0xFFu64).to_u8())
+    v.push(((x64 >> 8u64) & 0xFFu64).to_u8())
+    v.push(((x64 >> 16u64) & 0xFFu64).to_u8())
+    v.push(((x64 >> 24u64) & 0xFFu64).to_u8())
+}
+
+priv fn em_push_f32_bits(mut v: Vec<u8>, x: f32) {
+    let b: u32 = if x == 0.0f32 { 0u32 } else { std.f32.to_bits(x) }
+    em_push_u32_le(mut v, b)
+}
+
+priv fn emitted_mesh_vertices(mesh: ba_commands.assets.model.Mesh) -> u64 {
+    let face_count = mesh.face_count()
+    let slot_count = if mesh.slots.len() > 0u64 { mesh.slots.len() } else { 1u64 }
+    let seen = Vec.new<std.BTreeMap<str, u64>>()
+    let zi: u64 = 0u64
+    while zi < slot_count {
+        seen.push(std.BTreeMap.new<str, u64>())
+        zi += 1u64
+    }
+    let has_normals = mesh.normals.len() > 0u64
+    let normals_corner = mesh.normals.len() == mesh.corners.len()
+    let has_uvs = mesh.uvs.len() > 0u64
+    let fi: u64 = 0u64
+    while fi < face_count {
+        let start = mesh.face_offsets[fi].to_u64()
+        let end = mesh.face_offsets[fi + 1u64].to_u64()
+        if end <= start + 2u64 {
+            fi += 1u64
+            continue
+        }
+        let slot0 = if fi < mesh.face_slots.len() { mesh.face_slots[fi].to_u64() } else { 0u64 }
+        let slot = if slot0 < slot_count { slot0 } else { 0u64 }
+        let k: u64 = 1u64
+        while k + 1u64 < end - start {
+            let cbase = start
+            let c0 = cbase
+            let c1 = cbase + k
+            let c2 = cbase + k + 1u64
+            let corners = [c0, c1, c2]
+            for cpos in 0..3u64 {
+                let ci = mesh.corners[corners[cpos]].to_u64()
+                let vi = ci
+                let n0: [f32; 3] = if has_normals {
+                    if normals_corner {
+                        if ci < mesh.normals.len() { mesh.normals[ci] } else { [0.0f32, 0.0f32, 1.0f32] }
+                    } else if vi < mesh.normals.len() {
+                        mesh.normals[vi]
+                    } else { [0.0f32, 0.0f32, 1.0f32] }
+                } else {
+                    [0.0f32, 0.0f32, 0.0f32]
+                }
+                let key_bytes = Vec.with_capacity<u8>(64u64)
+                em_push_u32_le(mut key_bytes, vi.to_u32())
+                if has_normals {
+                    em_push_f32_bits(mut key_bytes, n0[0])
+                    em_push_f32_bits(mut key_bytes, n0[1])
+                    em_push_f32_bits(mut key_bytes, n0[2])
+                }
+                if has_uvs {
+                    if ci < mesh.uvs.len() {
+                        em_push_f32_bits(mut key_bytes, mesh.uvs[ci][0])
+                        em_push_f32_bits(mut key_bytes, mesh.uvs[ci][1])
+                    } else {
+                        em_push_f32_bits(mut key_bytes, 0.0f32)
+                        em_push_f32_bits(mut key_bytes, 0.0f32)
+                    }
+                }
+                for ei in 0..mesh.extra_uvs.len() {
+                    let layer = mesh.extra_uvs[ei].1
+                    if ci < layer.len() {
+                        em_push_f32_bits(mut key_bytes, layer[ci][0])
+                        em_push_f32_bits(mut key_bytes, layer[ci][1])
+                    } else {
+                        em_push_f32_bits(mut key_bytes, 0.0f32)
+                        em_push_f32_bits(mut key_bytes, 0.0f32)
+                    }
+                }
+                for cii in 0..mesh.colors.len() {
+                    let layer = mesh.colors[cii].1
+                    if ci < layer.len() {
+                        let c = layer[ci]
+                        em_push_f32_bits(mut key_bytes, c[0])
+                        em_push_f32_bits(mut key_bytes, c[1])
+                        em_push_f32_bits(mut key_bytes, c[2])
+                        em_push_f32_bits(mut key_bytes, c[3])
+                    } else {
+                        em_push_f32_bits(mut key_bytes, 1.0f32)
+                        em_push_f32_bits(mut key_bytes, 1.0f32)
+                        em_push_f32_bits(mut key_bytes, 1.0f32)
+                        em_push_f32_bits(mut key_bytes, 1.0f32)
+                    }
+                }
+                for ai in 0..mesh.custom_attrs.len() {
+                    let width = mesh.custom_attrs[ai].1
+                    let data = mesh.custom_attrs[ai].2
+                    let base = ci * width
+                    for kk in 0..width {
+                        if base + kk < data.len() {
+                            em_push_f32_bits(mut key_bytes, data[base + kk])
+                        } else {
+                            em_push_f32_bits(mut key_bytes, 0.0f32)
+                        }
+                    }
+                }
+                let kb = key_bytes.view_of()
+                let key_full = ba_commands.jv.hex_lower(kb)
+                if !seen[slot].contains(key_full.clone()) {
+                    seen[slot].insert(key_full, 1u64)
+                }
+            }
+            k += 1u64
+        }
+        fi += 1u64
+    }
+    let total: u64 = 0u64
+    let si: u64 = 0u64
+    while si < seen.len() {
+        total += seen[si].len()
+        si += 1u64
+    }
+    total
+}
+
 priv fn glb_qa_stats(model: ba_commands.assets.model.Model, y_up: bool) -> std.json.Value {
     let up = if y_up { ba_commands.assets.model.z_up_to_y_up() } else { ba_commands.math.Mat4.identity() }
     let objects: u64 = model.meshes.len()
@@ -361,6 +487,7 @@ priv fn glb_qa_stats(model: ba_commands.assets.model.Model, y_up: bool) -> std.j
     let mi: u64 = 0u64
     while mi < model.meshes.len() {
         let mesh = model.meshes[mi]
+        vertices += emitted_mesh_vertices(mesh)
         let world_m = ba_commands.math.Mat4.mul(up, mesh.matrix())
         let wpos = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
         let pi: u64 = 0u64
@@ -389,7 +516,6 @@ priv fn glb_qa_stats(model: ba_commands.assets.model.Model, y_up: bool) -> std.j
                 let ib = mesh.corners[cb].to_u64()
                 let ic = mesh.corners[cc].to_u64()
                 if ia < wpos.len() && ib < wpos.len() && ic < wpos.len() {
-                    vertices += 3u64
                     triangles += 1u64
                     let pa = wpos[ia]
                     let pb = wpos[ib]
@@ -515,10 +641,34 @@ priv fn export_invalid(msg: str, hint: str) -> ba_protocol.CommandError {
 }
 
 priv fn export_failed(msg: str) -> ba_protocol.CommandError {
-    ba_commands.jv.err_internal(msg)
+    ba_commands.jv.err_blender(msg)
 }
 
 priv fn export_dangling(files: ba_commands.assets.files.FileAccess, path: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let logical: str = match files.root.clone() {
+        .None => match ba_commands.assets.files.absolute(path) {
+            .Ok(p) => p,
+            .Err(_) => path.clone(),
+        },
+        .Some(root) => {
+            let base: str = if ba_commands.path.is_abs(root) {
+                root.clone()
+            } else {
+                match ba_commands.path.cwd() {
+                    .Ok(c) => ba_commands.path.join(c, root),
+                    .Err(_) => root.clone(),
+                }
+            }
+            if ba_commands.path.is_abs(path) {
+                path.clone()
+            } else {
+                ba_commands.path.join(base, path)
+            }
+        }
+    }
+    if ba_commands.path.is_symlink(logical) && !ba_commands.path.exists(logical) {
+        return .Err(export_failed("'${logical}' is a symbolic link to nothing; export to its target or remove it"))
+    }
     let given: str = files.locate(path)?
     if ba_commands.path.is_symlink(given) && !ba_commands.path.exists(given) {
         return .Err(export_failed("'${given}' is a symbolic link to nothing; export to its target or remove it"))
@@ -561,6 +711,25 @@ priv fn export_scene_fps(e: ba_commands.dom.NativeEngine) -> f64 {
             }
         },
         .Err(_) => 24.0f64,
+    }
+}
+
+priv fn parse_animation_mode(params: std.json.Value) -> Result<(ba_commands.assets.animation.AnimationMode, bool), ba_protocol.CommandError> {
+    let explicit = ba_commands.jv.has_non_null(params, "export_animation_mode")
+    let raw_opt = ba_commands.jv.text_opt(params, "export_animation_mode")?
+    match raw_opt {
+        .Some(raw) => match ba_commands.assets.animation.AnimationMode.parse(raw.clone()) {
+            .Some(mode) => .Ok((mode, explicit)),
+            .None => {
+                let shown = ba_commands.jv.upper(raw)
+                .Err(export_invalid("Invalid export_animation_mode '${shown}'", "Use ACTIONS, NLA_TRACKS, ACTIVE_ACTIONS or SCENE."))
+            }
+        },
+        .None => if explicit {
+            .Err(export_invalid("Invalid export_animation_mode ''", "Use ACTIONS, NLA_TRACKS, ACTIVE_ACTIONS or SCENE."))
+        } else {
+            .Ok((ba_commands.assets.animation.AnimationMode.Actions, false))
+        }
     }
 }
 
@@ -730,23 +899,35 @@ pub fn export_to_outputs(
     }
     let warnings = Vec.new<str>()
     if is_gltf {
+        let mode_pair = parse_animation_mode(params)?
+        let anim_mode = mode_pair.0
+        let anim_mode_explicit = mode_pair.1
         let y_up = ba_commands.jv.flag(params, "y_up", true)?
         let embed = ba_commands.jv.flag(params, "embed_images", true)?
         let model0 = ba_commands.assets.scene.collect(e, sel)?
         let model = model0
         let _ = ba_commands.assets.scene.collect_optics(e, sel, mut model)?
         let obj_names = model_object_names(model)
-        if animate {
-            let moving = ba_commands.assets.scene.collect_motions(mut e, mut model, span)?
-            if !moving && (animations_opt is .Some(true) || ranged) {
-                warnings.push("no object moves between frames ${span.0} and ${span.1}: no animation was written")
-            }
-        }
         let (root, bin, images) = ba_commands.assets.gltf.write_model_gltf(model, y_up, embed)?
         let want_rig = ba_commands.jv.flag(params, "skins", true)?
         let want_morphs = ba_commands.jv.flag(params, "morphs", true)?
         if want_rig || want_morphs {
             let _ = ba_commands.assets.gltf_rig.attach(e, mut root, mut bin, y_up)?
+        }
+        if animate {
+            let mode = if !anim_mode_explicit && ranged {
+                ba_commands.assets.animation.AnimationMode.Scene
+            } else {
+                anim_mode
+            }
+            if span.0 < -2147483648i64 || span.0 > 2147483647i64 || span.1 < -2147483648i64 || span.1 > 2147483647i64 {
+                return .Err(export_invalid("frame range is outside the frame range", "Pass frame_start and frame_end inside the 32-bit frame range."))
+            }
+            let fps = export_scene_fps(e)
+            let wrote = ba_commands.assets.animation.write_gltf(e, mut root, mut bin, mode, y_up, span.0.to_i32(), span.1.to_i32(), fps, false)?
+            if wrote == 0u64 && (animations_opt is .Some(true) || ranged) && (mode == ba_commands.assets.animation.AnimationMode.Actions || mode == ba_commands.assets.animation.AnimationMode.Scene) {
+                warnings.push("no object moves between frames ${span.0} and ${span.1}: no animation was written")
+            }
         }
         if pol.max_texture_edge is .Some(limit) {
             let limit_u32: u32 = if limit > 4294967295u64 { 4294967295u32 } else { limit.to_u32() }

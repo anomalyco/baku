@@ -126,6 +126,10 @@ pub struct MeshData {
     pub face_offsets: Vec<u32> = Vec.new<u32>()
     /// Optional pre-triangulation polygon corner vertex indices (empty = triangle-only).
     pub corner_verts: Vec<u32> = Vec.new<u32>()
+    /// Source library name when this mesh comes from a linked .blend library.
+    pub library: Option<str> = .None
+    pub is_override: bool = false
+    pub override_ref: str = ""
 }
 
 pub fn MeshData.new(id: u32, name: str) -> MeshData {
@@ -395,6 +399,9 @@ pub struct MaterialData {
     pub optics_meta: Option<OpticsMatMeta>
     pub idprops: Map<str, IdProp>
     pub users: u32
+    pub library: Option<str> = .None
+    pub is_override: bool = false
+    pub override_ref: str = ""
 }
 
 pub fn MaterialData.new(id: u32, name: str) -> MaterialData {
@@ -527,6 +534,8 @@ pub struct BoneData {
     pub pose_scale: [f32; 3]
     pub keys: Vec<(u32, [f32; 4], Option<[f32; 3]>)>
     pub layer_keys: Vec<BoneLayerKey> = Vec.new<BoneLayerKey>()
+    /// Fractional-frame bone keys preserved with exact f32 frames.
+    pub frac_keys: Vec<(f32, [f32; 4], Option<[f32; 3]>)> = Vec.new<(f32, [f32; 4], Option<[f32; 3]>)>()
 }
 
 pub struct BoneLayerKey {
@@ -597,6 +606,9 @@ pub struct SceneObject {
     pub collections: Vec<u32>
     pub collider: Option<BaColliderConfig>
     pub rigid_body: Option<BaBody>
+    pub library: Option<str> = .None
+    pub is_override: bool = false
+    pub override_ref: str = ""
 }
 
 pub fn SceneObject.new(id: u32, name: str, kind: u32, data_id: Option<u32>) -> SceneObject {
@@ -1024,6 +1036,8 @@ pub struct SceneState {
     pub resolution_percentage: u32 = 100u32
     pub render_samples: u32 = 16u32
     pub render_format: str = "PNG"
+    /// Linked libraries as (library name, stored filepath), preserving LI provenance.
+    pub libraries: Vec<(str, str)> = Vec.new<(str, str)>()
 }
 
 pub fn default_render_settings() -> BaRenderSettings {

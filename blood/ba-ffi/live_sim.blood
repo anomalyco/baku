@@ -1914,10 +1914,50 @@ pub layer SimBackendLive: SimBackend needs {
             },
             .None => {},
         }
+        let cache_dir_opt: Option<str> = match source.cache_dir {
+            .Some(root) => if root.is_empty() {
+                .None
+            } else {
+                let digest = snow_source_config_hash(source)
+                let hex = std.enc.hex_str(digest)
+                let key: str = if hex.len() <= 16u64 { hex } else { hex[0u64..16u64].clone() }
+                .Some(path_join(root, key))
+            },
+            .None => .None,
+        }
+        if frame > 0u32 {
+            match cache_dir_opt.clone() {
+                .Some(dir) => {
+                    let fr0 = session.frame() catch {
+                        e => fail ls_snow_err(e)
+                    }
+                    fr0.frame = 0u32
+                    let _ = ba_snow_gpu.cache_write_frame(dir, fr0) catch {
+                        e => fail ls_snow_err(e)
+                    }
+                },
+                .None => {},
+            }
+        }
         let st = ba_snow_gpu.SnowStats.default()
         while session.current_frame() < frame {
             st = session.step() catch {
                 e => fail ls_snow_err(e)
+            }
+            let cur = session.current_frame()
+            if cur < frame {
+                match cache_dir_opt.clone() {
+                    .Some(dir) => {
+                        let frc = session.frame() catch {
+                            e => fail ls_snow_err(e)
+                        }
+                        frc.frame = cur
+                        let _ = ba_snow_gpu.cache_write_frame(dir, frc) catch {
+                            e => fail ls_snow_err(e)
+                        }
+                    },
+                    .None => {},
+                }
             }
         }
         if couple_active {
@@ -1963,6 +2003,14 @@ pub layer SimBackendLive: SimBackend needs {
             e => fail ls_snow_err(e)
         }
         fr.frame = frame
+        match cache_dir_opt.clone() {
+            .Some(dir) => {
+                let _ = ba_snow_gpu.cache_write_frame(dir, fr) catch {
+                    e => fail ls_snow_err(e)
+                }
+            },
+            .None => {},
+        }
         let bytes = ba_snow_gpu.cache_encode_v2(fr) catch {
             e => fail ls_snow_err(e)
         }

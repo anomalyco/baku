@@ -3061,6 +3061,10 @@ priv fn cfarm_render_inner(
         }
     }
     let p = cfarm_scan_render_tokens(tokens.clone())?
+    let _validated_ext_sources = cfarm_parse_ext_sources(p.ext_sources.clone())?
+    if p.bake_actors && p.require_extensions {
+        fail farm_err(.Invalid, "--bake-actors cannot be combined with --require-extensions")
+    }
     cfarm_render_validate_params(p, cloud_only, has_manual, selection)?
     let cal = cfarm_params_calibration(p)
     if cloud_only && cal == "strict" && has_manual {

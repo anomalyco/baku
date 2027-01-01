@@ -4214,6 +4214,45 @@ priv fn dio_is_placeholder_code(code: str) -> bool {
         code == "LI"
 }
 
+priv fn dio_gr_data_name(payload: [u8]) -> Option<str> {
+    if payload.len() < 3u64 { return .None }
+    if payload[0u64] != 71u8 || payload[1u64] != 82u8 { return .None }
+    let raw = Vec.new<u8>()
+    let i: u64 = 2u64
+    while i < payload.len() {
+        let b: u8 = payload[i]
+        if b == 0u8 { break }
+        raw.push(b)
+        i = i + 1u64
+    }
+    if raw.len() == 0u64 { return .None }
+    let parsed: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw.view_of())
+    match parsed {
+        .Ok(name) => .Some(name),
+        .Err(_) => .None
+    }
+}
+
+priv fn dio_blend_has_gr_old(blend: BlendDoc, old: u64) -> bool {
+    let i: u64 = 0u64
+    while i < blend.blocks.len() {
+        if blend.blocks[i].code == "GR" && blend.blocks[i].old == old {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn dio_doc_has_collection_id(doc: MemDoc, id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < doc.collections.len() {
+        if doc.collections[i].id == id { return true }
+        i = i + 1u64
+    }
+    false
+}
+
 priv fn dio_doc_from_blend(raw: [u8], blend: BlendDoc) -> MemDoc {
     let spec = ResetSpec { width: 1920i32, height: 1080i32, samples: 16i32, fps: 24i32, factory: false }
     let doc = make_factory_doc(spec)
@@ -4260,6 +4299,18 @@ priv fn dio_doc_from_blend(raw: [u8], blend: BlendDoc) -> MemDoc {
                 doc.curves.push(CurvesData.new(id, name))
             } else if blend.blocks[i].code == "LI" {
                 doc.libraries.push(LibraryData.new(id, name, ""))
+            }
+        } else if blend.blocks[i].code == "DATA" {
+            match dio_gr_data_name(blend.blocks[i].payload) {
+                .Some(gname) => {
+                    if !dio_blend_has_gr_old(blend, old) && !dio_doc_has_collection_id(doc, old) {
+                        let cid: u64 = if old != 0u64 { old } else { doc.next_id }
+                        let nxt: u64 = std.u64.saturating_add(cid, 1u64)
+                        if nxt > doc.next_id { doc.next_id = nxt }
+                        doc.collections.push(CollectionData.new(cid, gname))
+                    }
+                },
+                .None => {}
             }
         }
         i = i + 1u64
@@ -4340,6 +4391,10 @@ pub fn NativeEngine.exact_save_eq(e: NativeEngine, cp: Checkpoint) -> bool {
     ba_commands.jv.bytes_eq(a.view_of(), b.view_of())
 }
 
+priv fn dio_blender_open_err(msg: str) -> ShimError {
+    ShimError.new(BA_ERR_BLENDER, RNA_ERROR, msg)
+}
+
 pub fn NativeEngine.from_bytes(bytes: [u8]) -> Result<NativeEngine, ShimError> {
     let e = NativeEngine.empty()
     if is_memdoc_bytes(bytes) {
@@ -4361,7 +4416,7 @@ pub fn NativeEngine.from_bytes(bytes: [u8]) -> Result<NativeEngine, ShimError> {
         let pres: Result<Vec<u8>, str> = dio_zstd_decode(bytes)
         let plain: Vec<u8> = match pres {
             .Ok(p) => p,
-            .Err(msg) => return .Err(ShimError.invalid(msg))
+            .Err(msg) => return .Err(dio_blender_open_err(msg))
         }
         let pb = plain.view_of()
         if is_memdoc_bytes(pb) {
@@ -4381,7 +4436,7 @@ pub fn NativeEngine.from_bytes(bytes: [u8]) -> Result<NativeEngine, ShimError> {
             let bres: Result<BlendDoc, str> = parse_blend_bytes(pb)
             let blend: BlendDoc = match bres {
                 .Ok(b) => b,
-                .Err(msg) => return .Err(ShimError.invalid(msg))
+                .Err(msg) => return .Err(dio_blender_open_err(msg))
             }
             let doc: MemDoc = dio_doc_from_blend(bytes, blend)
             e.doc = doc
@@ -4389,13 +4444,13 @@ pub fn NativeEngine.from_bytes(bytes: [u8]) -> Result<NativeEngine, ShimError> {
             e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
             return .Ok(e)
         }
-        return .Err(ShimError.invalid("zstd payload is not a recognized document"))
+        return .Err(dio_blender_open_err("zstd payload is not a recognized document"))
     }
     if ba_commands.jv.bytes_starts_with(bytes, dio_BLENDER_MAGIC) {
         let bres: Result<BlendDoc, str> = parse_blend_bytes(bytes)
         let blend: BlendDoc = match bres {
             .Ok(b) => b,
-            .Err(msg) => return .Err(ShimError.invalid(msg))
+            .Err(msg) => return .Err(dio_blender_open_err(msg))
         }
         let doc: MemDoc = dio_doc_from_blend(bytes, blend)
         e.doc = doc
@@ -4403,7 +4458,7 @@ pub fn NativeEngine.from_bytes(bytes: [u8]) -> Result<NativeEngine, ShimError> {
         e.doc.extra_props.insert(RAW_BLEND_REV_KEY.clone(), std.json.Value.from_u64(e.authored_rev_val))
         return .Ok(e)
     }
-    .Err(ShimError.invalid("unrecognized document bytes"))
+    .Err(dio_blender_open_err("unrecognized document bytes"))
 }
 pub fn NativeEngine.open(path: str) -> Result<NativeEngine, ShimError> needs { std.sys.Fs } {
     let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)

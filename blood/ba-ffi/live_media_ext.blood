@@ -905,27 +905,93 @@ pub layer MediaBackendLive: MediaBackend needs {
         }
         let fmt = ba_imaging.guess_image_format(data.view_of())
         if fmt is .Exr {
-            let dec = ba_imaging.exr_io.read_exr_rgba_from_bytes(data.view_of(), .None) catch {
+            let meta = ba_imaging.exr_io.parse_exr_meta(data.view_of()) catch {
                 e => fail lm_img_err(e)
             }
-            let w = dec.width
-            let h = dec.height
-            let need = lm_image_count(w, h)?
-            if dec.pixels.len() != need / 4u64 {
-                fail err_invalid("malformed EXR pixel buffer")
+            let headers = meta.headers
+            if headers.len() == 0u64 {
+                fail err_invalid("failed to decode image: EXR contains no headers")
             }
-            let flat = Vec.with_capacity<f32>(need)
-            for p in dec.pixels {
-                flat.push(p[0u64])
-                flat.push(p[1u64])
-                flat.push(p[2u64])
-                flat.push(p[3u64])
+            let sel: u64 = headers.len()
+            let hi: u64 = 0u64
+            while hi < headers.len() {
+                let hdr = headers[hi].clone()
+                let deep = match hdr.part_type {
+                    .Some(t) => t == "deepscanline" || t == "deeptile",
+                    .None => false,
+                }
+                if !deep {
+                    let has_r = false
+                    let has_g = false
+                    let has_b = false
+                    let c: u64 = 0u64
+                    while c < hdr.channels.len() {
+                        let nm = hdr.channels[c].name
+                        if nm == "R" { has_r = true }
+                        if nm == "G" { has_g = true }
+                        if nm == "B" { has_b = true }
+                        c += 1u64
+                    }
+                    if has_r && has_g && has_b {
+                        sel = hi
+                        break
+                    }
+                }
+                hi += 1u64
+            }
+            if sel == headers.len() { sel = 0u64 }
+            let hdr = headers[sel].clone()
+            let disp = hdr.display_window
+            let dwin = hdr.data_window
+            if disp.max_x < disp.min_x || disp.max_y < disp.min_y
+                || dwin.max_x < dwin.min_x || dwin.max_y < dwin.min_y {
+                fail err_invalid("failed to decode image: invalid EXR window")
+            }
+            let disp_w64 = disp.max_x.to_i64() - disp.min_x.to_i64() + 1i64
+            let disp_h64 = disp.max_y.to_i64() - disp.min_y.to_i64() + 1i64
+            let data_w64 = dwin.max_x.to_i64() - dwin.min_x.to_i64() + 1i64
+            let data_h64 = dwin.max_y.to_i64() - dwin.min_y.to_i64() + 1i64
+            if disp_w64 <= 0i64 || disp_h64 <= 0i64
+                || disp_w64 > 4294967295i64 || disp_h64 > 4294967295i64
+                || data_w64 <= 0i64 || data_h64 <= 0i64
+                || data_w64 > 4294967295i64 || data_h64 > 4294967295i64 {
+                fail err_invalid("failed to decode image: invalid EXR window")
+            }
+            let disp_w = disp_w64.to_u32()
+            let disp_h = disp_h64.to_u32()
+            let dec = ba_imaging.exr_io.read_exr_rgba_from_bytes(data.view_of(), hdr.name.clone()) catch {
+                e => fail lm_img_err(e)
+            }
+            if dec.width.to_i64() != data_w64 || dec.height.to_i64() != data_h64 {
+                fail err_invalid("failed to decode image: EXR layer dimensions mismatch")
+            }
+            let need = lm_image_count(disp_w, disp_h)?
+            let flat = Vec.filled<f32>(need, 0.0f32)
+            let off_x = dwin.min_x.to_i64() - disp.min_x.to_i64()
+            let off_y = dwin.min_y.to_i64() - disp.min_y.to_i64()
+            let src = dec.pixels
+            let src_w = data_w64.to_u32().to_u64()
+            let si: u64 = 0u64
+            while si < src.len() {
+                let dx = (si % src_w).to_i64()
+                let dy = (si / src_w).to_i64()
+                let tx = dx + off_x
+                let ty = dy + off_y
+                if tx >= 0i64 && ty >= 0i64 && tx < disp_w.to_i64() && ty < disp_h.to_i64() {
+                    let px = src[si]
+                    let di = (ty.to_u64() * disp_w.to_u64() + tx.to_u64()) * 4u64
+                    flat[di] = px[0u64]
+                    flat[di + 1u64] = px[1u64]
+                    flat[di + 2u64] = px[2u64]
+                    flat[di + 3u64] = px[3u64]
+                }
+                si += 1u64
             }
             return ImageData {
                 id: 0u32
                 name: path.clone()
-                width: w
-                height: h
+                width: disp_w
+                height: disp_h
                 color_space: space.clone()
                 alpha_mode: alpha.clone()
                 source_path: .Some(path.clone())

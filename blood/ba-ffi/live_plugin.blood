@@ -39,11 +39,6 @@ priv fn lp_add_dir_candidates(mut out: Vec<str>, dir: str, name: str) {
     lp_add_candidate(mut out, path_join(path_join(dir.clone(), "lib"), name.clone()))
     if path_parent(dir.clone()) is .Some(prefix) {
         lp_add_candidate(mut out, path_join(path_join(prefix.clone(), "lib"), name.clone()))
-        lp_add_candidate(mut out, path_join(prefix.clone(), name.clone()))
-        if path_parent(prefix.clone()) is .Some(root) {
-            lp_add_candidate(mut out, path_join(path_join(path_join(root.clone(), "target"), "release"), name.clone()))
-            lp_add_candidate(mut out, path_join(path_join(path_join(root.clone(), "target"), "debug"), name.clone()))
-        }
     }
 }
 
@@ -96,12 +91,6 @@ pub fn ensure_shared_ffi_bound() -> Result<(), str> needs { FfiOs, ba_host.HostO
                     }
                 }
             }
-        }
-        .None => {}
-    }
-    match ba_host.current_dir() {
-        .Some(cwd) => {
-            lp_add_dir_candidates(mut candidates, cwd, name.clone())
         }
         .None => {}
     }
@@ -305,8 +294,8 @@ priv fn lp_exec_plugin(
             return .Ok(lp_fail_resp("preloaded Blood plugin entry_fn is null", "", false, BA_INVALID_ARGUMENT))
         }
     } else {
-        let out = Vec.filled<u64>(7u64, 0u64)
-        let rc = FfiOs.plugin_dlopen_resolve(std.bytes.of_str(plugin_path.clone()), mut out.slice_mut(0u64, 7u64))
+        let out = Vec.filled<u64>(8u64, 0u64)
+        let rc = FfiOs.plugin_dlopen_resolve(std.bytes.of_str(plugin_path.clone()), mut out.slice_mut(0u64, 8u64))
         if rc != 0i32 {
             let detail = last_error_string()
             let msg = if detail.is_empty() {
@@ -325,6 +314,15 @@ priv fn lp_exec_plugin(
         last_trap_msg_fn = out[6u64]
         if entry_fn == 0u64 {
             return .Ok(lp_fail_resp("compiled Blood library '${plugin_path}' exports neither ba_blood_entry_direct nor ba_blood_entry", "", false, BA_INVALID_ARGUMENT))
+        }
+        if is_direct {
+            let expected_tag = ba_spec.direct_abi_tag()
+            if expected_tag == 0u64 {
+                return .Ok(lp_fail_resp("direct Blood plugin requires a shared libba_ffi host", "", false, BA_INVALID_ARGUMENT))
+            }
+            if out[7u64] == 0u64 || out[7u64] != expected_tag {
+                return .Ok(lp_fail_resp("direct Blood plugin was compiled for a different Baku build/ABI", "", false, BA_INVALID_ARGUMENT))
+            }
         }
     }
 
@@ -459,11 +457,28 @@ priv fn lp_exec_plugin(
 
     match out_scene {
         .Some(updated) => {
-            match apply_scene_to_cmd_engine(updated, mut e) {
-                .Ok(_) => {},
-                .Err(err) => {
-                    return .Ok(lp_fail_resp("program.run: failed to apply scene edits: ${err}", stdout_text, false, BA_ENGINE))
-                },
+            if updated.edited {
+                let mf: u32 = if updated.frame_current < 0i32 { 0u32 } else { updated.frame_current.to_u32() }
+                match engine_materialize_overlay_classified(mut updated, mf) {
+                    .Ok(_) => {},
+                    .Err((kind, err)) => {
+                        let msg = "failed to materialize Blood fluid overlay at frame ${mf}: ${err}"
+                        let ce = match kind {
+                            .InvalidState => ba_commands.jv.err_state_hint(
+                                msg,
+                                "Check that the fluid cache files are intact and that the requested frame is inside the cached sequence range.",
+                            ),
+                            .Internal => ba_commands.jv.err_internal(msg),
+                        }
+                        return .Err(ce)
+                    },
+                }
+                match apply_scene_to_cmd_engine(updated, mut e) {
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        return .Ok(lp_fail_resp("program.run: failed to apply scene edits: ${err}", stdout_text, false, BA_ENGINE))
+                    },
+                }
             }
         }
         .None => {

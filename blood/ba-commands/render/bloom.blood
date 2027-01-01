@@ -369,50 +369,23 @@ priv fn resample(src: [[f32; 3]], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<[f3
     dst
 }
 
-priv fn is_srgb_name(s: str) -> bool {
-    match s {
-        "sRGB" | "srgb" | "SRGB" | "linear-srgb" | "standard" => true,
-        _ => false,
-    }
-}
-
-priv fn linear_to_srgb_f32(x: f32) -> f32 {
-    let c = ba_commands.math.clamp_f32(x, 0.0f32, 1.0f32)
-    if c <= 0.0031308f32 {
-        c * 12.92f32
-    } else {
-        1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32
-    }
-}
-
-priv fn apply_rgba(view: ba_commands.svc.types.DisplayView, mut linear: Vec<f32>, has_linear: bool) {
-    let exp_val = view.exposure.to_f32()
-    let gain = if exp_val > 0.0f32 { exp_val } else { 1.0f32 }
-    let gamma = view.gamma.to_f32()
-    let srgb = is_srgb_name(view.display) || is_srgb_name(view.view_transform)
-    let use_srgb = if has_linear { srgb } else { srgb }
+priv fn apply_rgba(view: ba_commands.svc.types.DisplayView, linear: [f32], has_linear: bool) -> Vec<u8> needs { ba_commands.svc.media.ImagingSvc } {
+    let _ = has_linear
     let pixel_count = linear.len() / 4u64
+    let img = ba_commands.codec.img.RgbaF32.new(pixel_count.to_u32(), 1u32)
     let i = 0u64
-    while i < pixel_count {
-        let base = i * 4u64
-        let ch = 0u64
-        while ch < 3u64 {
-            let idx = base + ch
-            let v = ba_commands.math.clamp_f32(linear[idx] * gain, 0.0f32, 1.0f32)
-            if use_srgb {
-                linear[idx] = linear_to_srgb_f32(v)
-            } else if gamma > 0.0f32 && gamma != 1.0f32 {
-                linear[idx] = std.f32.pow(v, 1.0f32 / gamma)
-            } else {
-                linear[idx] = v
-            }
-            ch = ch + 1u64
-        }
-        i = i + 1u64
+    while i + 3u64 < linear.len() {
+        img.data[i] = linear[i]
+        img.data[i + 1u64] = linear[i + 1u64]
+        img.data[i + 2u64] = linear[i + 2u64]
+        img.data[i + 3u64] = linear[i + 3u64]
+        i += 4u64
     }
+    let mapped = ba_commands.svc.media.ImagingSvc.apply_display_view(img, view)
+    mapped.data
 }
 
-pub fn process_with_settings(mut out: ba_commands.dom.RenderOutput, settings: BloomSettings, display_view: ba_commands.svc.types.DisplayView) {
+pub fn process_with_settings(mut out: ba_commands.dom.RenderOutput, settings: BloomSettings, display_view: ba_commands.svc.types.DisplayView) needs { ba_commands.svc.media.ImagingSvc } {
     if settings.strength <= 0.0f32 || out.width == 0u32 || out.height == 0u32 {
         return
     }
@@ -577,23 +550,17 @@ pub fn process_with_settings(mut out: ba_commands.dom.RenderOutput, settings: Bl
         linear_flat.push(alpha)
     }
 
-    apply_rgba(display_view, mut linear_flat, has_linear)
-    let i = 0u64
-    while i < count {
-        let base = std.u64.saturating_mul(i, 4u64)
-        out.rgba[base] = f32_to_u8(linear_flat[base])
-        out.rgba[base + 1u64] = f32_to_u8(linear_flat[base + 1u64])
-        out.rgba[base + 2u64] = f32_to_u8(linear_flat[base + 2u64])
-        out.rgba[base + 3u64] = f32_to_u8(linear_flat[base + 3u64])
-        i = i + 1u64
+    let mapped = apply_rgba(display_view, linear_flat.view_of(), has_linear)
+    if mapped.len() >= std.u64.saturating_mul(count, 4u64) {
+        out.rgba = mapped
     }
 }
 
-pub fn process(mut out: ba_commands.dom.RenderOutput, settings: BloomSettings, display_view: ba_commands.svc.types.DisplayView) {
+pub fn process(mut out: ba_commands.dom.RenderOutput, settings: BloomSettings, display_view: ba_commands.svc.types.DisplayView) needs { ba_commands.svc.media.ImagingSvc } {
     process_with_settings(mut out, settings, display_view)
 }
 
-pub fn process_opt(mut out: ba_commands.dom.RenderOutput, settings_opt: Option<BloomSettings>, display_view: ba_commands.svc.types.DisplayView) {
+pub fn process_opt(mut out: ba_commands.dom.RenderOutput, settings_opt: Option<BloomSettings>, display_view: ba_commands.svc.types.DisplayView) needs { ba_commands.svc.media.ImagingSvc } {
     if settings_opt is .Some(s) {
         process_with_settings(mut out, s, display_view)
     }

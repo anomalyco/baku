@@ -666,6 +666,9 @@ pub fn note_written(mut i: Inputs, path: str) needs { std.sys.Fs } {
 }
 
 pub fn library_receipts_encode(i: Inputs) -> Vec<u8> {
+    if i.libraries.len() == 0u64 {
+        return Vec.new<u8>()
+    }
     let w = ba_commands.jv.BinWriter.new()
     w.put_u8(LIBRARIES_MAGIC_B0)
     w.put_u8(LIBRARIES_MAGIC_B1)
@@ -684,23 +687,48 @@ pub fn library_receipts_encode(i: Inputs) -> Vec<u8> {
     w.into_vec()
 }
 
+priv fn library_receipts_err(e: str) -> str {
+    if e == "unexpected end of binary data" {
+        return "truncated library receipts"
+    }
+    e.clone()
+}
+
 pub fn library_receipts_decode(data: [u8]) -> Result<Vec<(str, Option<str>)>, str> {
+    if data.len() < 4u64 {
+        return .Err("truncated library receipts")
+    }
     let c = ba_commands.jv.BinCursor.new()
     let magic: Vec<u8> = Vec.new<u8>()
     magic.push(LIBRARIES_MAGIC_B0)
     magic.push(LIBRARIES_MAGIC_B1)
     magic.push(LIBRARIES_MAGIC_B2)
     magic.push(LIBRARIES_MAGIC_B3)
-    c.expect_magic(data, magic.view_of())?
-    let ver = c.read_u32_le(data)?
+    match c.expect_magic(data, magic.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => return .Err("unsupported library receipts"),
+    }
+    let ver = match c.read_u32_le(data) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(library_receipts_err(e)),
+    }
     if ver != LIBRARIES_VERSION {
         return .Err("unsupported library receipts")
     }
-    let count = c.read_u32_le(data)?
+    let count = match c.read_u32_le(data) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(library_receipts_err(e)),
+    }
     let out: Vec<(str, Option<str>)> = Vec.new<(str, Option<str>)>()
     for _ in 0..count {
-        let path = c.lp_str(data)?
-        let hash = c.lp_str(data)?
+        let path = match c.lp_str(data) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(library_receipts_err(e)),
+        }
+        let hash = match c.lp_str(data) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(library_receipts_err(e)),
+        }
         let hopt: Option<str> = if hash.len() == 0 {
             .None
         } else {

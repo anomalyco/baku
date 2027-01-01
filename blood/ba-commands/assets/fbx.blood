@@ -480,10 +480,28 @@ pub fn p70_set_f64(n: FbxNode, key: str, fallback: f64) -> f64 {
 }
 
 pub fn strip_fbx_name(raw: str) -> str {
-    match ba_commands.jv.split_once(raw, "::") {
+    let base: str = match ba_commands.jv.split_once(raw, "::") {
         .Some(pair) => pair.1.clone(),
         .None => raw.clone()
     }
+    let n = base.len()
+    let cut: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let b = base.byte(i)
+        if b == 0u8 || b == 1u8 {
+            cut = i
+            break
+        }
+        i += 1u64
+    }
+    if cut == n {
+        return base
+    }
+    if cut == 0u64 {
+        return ""
+    }
+    base[0u64..cut].clone()
 }
 
 pub fn basename_path(s: str) -> str {
@@ -3160,6 +3178,97 @@ priv fn read_fbx_geometry(
     .Some(mesh)
 }
 
+priv fn child_f64_16(n: FbxNode, key: str) -> Option<[f64; 16]> {
+    match find_child_index(n, key) {
+        .Some(ci) => {
+            let vals = node_f64s(n.children[ci])
+            if vals.len() < 16u64 {
+                return .None
+            }
+            let out: [f64; 16] = [0.0f64; 16]
+            for i in 0..16u64 {
+                out[i] = vals[i]
+            }
+            .Some(out)
+        },
+        .None => .None
+    }
+}
+
+priv fn is_identity_raw16(v: [f64; 16]) -> bool {
+    for r in 0..4u64 {
+        for c in 0..4u64 {
+            let want: f64 = if r == c { 1.0f64 } else { 0.0f64 }
+            if std.f64.abs(v[c * 4u64 + r] - want) > 1e-12f64 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn fbx_to_zup_world(raw: [f64; 16], c_mat: ba_commands.math.Mat4, scale_m: f64) -> ba_commands.math.Mat4 {
+    let m_fbx = ba_commands.math.Mat4.from_cols_arr(raw)
+    let m = ba_commands.math.Mat4.mul(c_mat, m_fbx)
+    if scale_m != 0.0f64 && scale_m != 1.0f64 {
+        let s = 1.0f64 / scale_m
+        let cols = ba_commands.math.Mat4.to_cols(m)
+        cols[0] = cols[0] * s
+        cols[1] = cols[1] * s
+        cols[2] = cols[2] * s
+        cols[4] = cols[4] * s
+        cols[5] = cols[5] * s
+        cols[6] = cols[6] * s
+        cols[8] = cols[8] * s
+        cols[9] = cols[9] * s
+        cols[10] = cols[10] * s
+        return ba_commands.math.Mat4.from_cols_arr(cols)
+    }
+    m
+}
+
+priv fn fbx_to_zup_relative(raw: [f64; 16], c_mat: ba_commands.math.Mat4, c_inv: ba_commands.math.Mat4) -> ba_commands.math.Mat4 {
+    if is_identity_raw16(raw) {
+        return ba_commands.math.Mat4.identity()
+    }
+    let m_fbx = ba_commands.math.Mat4.from_cols_arr(raw)
+    ba_commands.math.Mat4.mul(ba_commands.math.Mat4.mul(c_mat, m_fbx), c_inv)
+}
+
+priv fn curve_track_sample(opt: Option<CurveTrack>, frame: f64, fallback: f64) -> f64 {
+    match opt {
+        .Some(c) => {
+            let n = if c.times.len() < c.values.len() { c.times.len() } else { c.values.len() }
+            if n == 0u64 {
+                return fallback
+            }
+            if frame <= c.times[0u64] {
+                return c.values[0u64]
+            }
+            if frame >= c.times[n - 1u64] {
+                return c.values[n - 1u64]
+            }
+            let i: u64 = 1u64
+            while i < n {
+                if frame <= c.times[i] {
+                    let t0 = c.times[i - 1u64]
+                    let t1 = c.times[i]
+                    let v0 = c.values[i - 1u64]
+                    let v1 = c.values[i]
+                    if t1 == t0 {
+                        return v1
+                    }
+                    let alpha = (frame - t0) / (t1 - t0)
+                    return v0 + (v1 - v0) * alpha
+                }
+                i += 1u64
+            }
+            c.values[n - 1u64]
+        },
+        .None => fallback
+    }
+}
+
 pub fn build_model_tree(roots: Vec<FbxNode>, name: str, fps: f64) -> Result<ba_commands.assets.model.Model, str> {
     let _ = name
     let model = ba_commands.assets.model.Model.new()
@@ -3204,7 +3313,7 @@ pub fn build_model_tree(roots: Vec<FbxNode>, name: str, fps: f64) -> Result<ba_c
         cols[i] = cols[i] * scale_m
     }
     let c_mat = ba_commands.math.Mat4.from_cols_arr(cols)
-    let _c_inv = match ba_commands.math.Mat4.inv(c_mat) {
+    let c_inv = match ba_commands.math.Mat4.inv(c_mat) {
         .Some(v) => v,
         .None => { return .Err("invalid FBX axis conversion") }
     }
@@ -3408,6 +3517,14 @@ pub fn build_model_tree(roots: Vec<FbxNode>, name: str, fps: f64) -> Result<ba_c
         material_ids.push(meta.id)
         material_id_to_index.insert(meta.id, idx)
     }
+    let skin_dedupe = Vec.new<(Vec<u64>, u64)>()
+    let mesh_model_ids = Vec.new<(u64, u64)>()
+    let identity16: [f64; 16] = [
+        1.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 1.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 1.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 1.0f64
+    ]
     for gi in 0..metas.len() {
         let gmeta = metas[gi]
         if gmeta.kind != "Geometry" || gmeta.subtype == "Shape" {
@@ -3430,8 +3547,555 @@ pub fn build_model_tree(roots: Vec<FbxNode>, name: str, fps: f64) -> Result<ba_c
             gmeta.name.clone()
         }
         match read_fbx_geometry(gnode, mesh_name, parent_id, c_mat, conns, metas, id_to_meta, material_id_to_index) {
-            .Some(mesh) => model.meshes.push(move mesh),
+            .Some(mesh) => {
+                let skin_def_id: u64 = 0u64
+                let skin_found = false
+                for di in 0..metas.len() {
+                    let dmeta = metas[di]
+                    if dmeta.kind != "Deformer" || dmeta.subtype != "Skin" {
+                        continue
+                    }
+                    let connected = collect_connected_objects(dmeta.id, "Geometry", "", conns, metas, id_to_meta)
+                    let matches = false
+                    for ci2 in 0..connected.len() {
+                        if connected[ci2] == gmeta.id {
+                            matches = true
+                        }
+                    }
+                    if matches {
+                        skin_def_id = dmeta.id
+                        skin_found = true
+                        break
+                    }
+                }
+                if skin_found {
+                    let cluster_ids = collect_connected_objects(skin_def_id, "Deformer", "Cluster", conns, metas, id_to_meta)
+                    let clusters = Vec.new<ClusterInfo>()
+                    for ci3 in 0..cluster_ids.len() {
+                        let cid = cluster_ids[ci3]
+                        let bone_id: u64 = match find_connected_object(cid, "Model", "", conns, metas, id_to_meta) {
+                            .Some(v) => v,
+                            .None => 0u64,
+                        }
+                        if bone_id == 0u64 {
+                            continue
+                        }
+                        let cnode = match meta_idx_of(cid, id_to_meta) {
+                            .Some(cmi) => objects_node.children[metas[cmi].node_index],
+                            .None => { continue }
+                        }
+                        let bmeta_idx = meta_idx_of(bone_id, id_to_meta)
+                        let bone_name: str = match bmeta_idx {
+                            .Some(bmi) => {
+                                let bn = metas[bmi].name.clone()
+                                if bn.len() > 0u64 { bn } else { "Bone_${clusters.len()}" }
+                            },
+                            .None => "Bone_${clusters.len()}"
+                        }
+                        let indices = Vec.new<i64>()
+                        if find_child_index(cnode, "Indexes") is .Some(ii0) {
+                            indices = node_i64s(cnode.children[ii0])
+                        }
+                        let weights = Vec.new<f64>()
+                        if find_child_index(cnode, "Weights") is .Some(wi0) {
+                            weights = node_f64s(cnode.children[wi0])
+                        }
+                        let link_raw = match child_f64_16(cnode, "TransformLink") {
+                            .Some(v) => v,
+                            .None => identity16,
+                        }
+                        let geom_raw = match child_f64_16(cnode, "Transform") {
+                            .Some(v) => v,
+                            .None => identity16,
+                        }
+                        let bind = fbx_to_zup_world(link_raw, c_mat, scale_m)
+                        let geom_to_bone = fbx_to_zup_relative(geom_raw, c_mat, c_inv)
+                        clusters.push(ClusterInfo {
+                            bone_model_idx: bmeta_idx,
+                            bone_id: bone_id,
+                            bone_name: bone_name,
+                            indices: indices,
+                            weights: weights,
+                            bind: bind,
+                            geom_to_bone: geom_to_bone
+                        })
+                    }
+                    if clusters.len() > 0u64 {
+                        let parent_slots = Vec.new<Option<u64>>()
+                        for si2 in 0..clusters.len() {
+                            let bid = clusters[si2].bone_id
+                            let mut_pid = find_parent_model_id(bid, conns, metas, id_to_meta)
+                            let found: Option<u64> = .None
+                            let hops: u64 = 0u64
+                            loop {
+                                if hops > 128u64 {
+                                    break
+                                }
+                                hops = hops + 1u64
+                                match mut_pid {
+                                    .Some(pid) => {
+                                        let slot_opt: Option<u64> = .None
+                                        for sj in 0..clusters.len() {
+                                            if clusters[sj].bone_id == pid {
+                                                slot_opt = .Some(sj)
+                                                break
+                                            }
+                                        }
+                                        match slot_opt {
+                                            .Some(sv) => {
+                                                found = .Some(sv)
+                                                break
+                                            },
+                                            .None => {
+                                                match meta_idx_of(pid, id_to_meta) {
+                                                    .Some(pmi) => {
+                                                        if metas[pmi].kind != "Model" {
+                                                            break
+                                                        }
+                                                        mut_pid = find_parent_model_id(pid, conns, metas, id_to_meta)
+                                                    },
+                                                    .None => break
+                                                }
+                                            }
+                                        }
+                                    },
+                                    .None => break
+                                }
+                            }
+                            parent_slots.push(found)
+                        }
+                        let heads = Vec.new<ba_commands.math.Vec3>()
+                        for si2 in 0..clusters.len() {
+                            heads.push(ba_commands.math.Mat4.translation(clusters[si2].bind))
+                        }
+                        let joints = Vec.new<ba_commands.assets.model.Joint>()
+                        for slot in 0..clusters.len() {
+                            let start = heads[slot]
+                            let child_count: u64 = 0u64
+                            let only_child: u64 = 0u64
+                            for other in 0..clusters.len() {
+                                match parent_slots[other] {
+                                    .Some(p) => {
+                                        if p == slot {
+                                            child_count = child_count + 1u64
+                                            only_child = other
+                                        }
+                                    },
+                                    .None => {}
+                                }
+                            }
+                            let tail = start
+                            let done_tail = false
+                            if child_count == 1u64 {
+                                let dist_child = ba_commands.math.Vec3.dist(start, heads[only_child])
+                                if dist_child > 1e-4f64 {
+                                    tail = heads[only_child]
+                                    done_tail = true
+                                }
+                            }
+                            if !done_tail {
+                                let reach: f64 = match parent_slots[slot] {
+                                    .Some(p) => {
+                                        let d = ba_commands.math.Vec3.dist(start, heads[p])
+                                        if d > 1e-4f64 { d } else { 0.1f64 }
+                                    },
+                                    .None => 0.1f64
+                                }
+                                let bcols = ba_commands.math.Mat4.to_cols(clusters[slot].bind)
+                                let along_raw = ba_commands.math.Vec3.new(bcols[4], bcols[5], bcols[6])
+                                let along = if ba_commands.math.Vec3.len(along_raw) > 1e-12f64 {
+                                    ba_commands.math.Vec3.norm_or(along_raw, ba_commands.math.Vec3.new(0.0, 0.0, 1.0))
+                                } else {
+                                    ba_commands.math.Vec3.new(0.0, 0.0, 1.0)
+                                }
+                                tail = ba_commands.math.Vec3.add(start, ba_commands.math.Vec3.scale(along, reach))
+                            }
+                            if !(start.x.is_finite() && start.y.is_finite() && start.z.is_finite() && tail.x.is_finite() && tail.y.is_finite() && tail.z.is_finite()) {
+                                return .Err("the skin of '${mesh.name}' has a non-finite bone")
+                            }
+                            let jname = clusters[slot].bone_name.clone()
+                            joints.push(ba_commands.assets.model.Joint {
+                                name: jname,
+                                head: ba_commands.math.Vec3.to_f32(start),
+                                tail: ba_commands.math.Vec3.to_f32(tail),
+                                parent: parent_slots[slot],
+                                axes: .None
+                            })
+                        }
+                        let vcount = mesh.positions.len()
+                        let weights = Vec.new<Vec<(u32, f32)>>()
+                        for _ in 0..vcount {
+                            weights.push(Vec.new<(u32, f32)>())
+                        }
+                        for slot in 0..clusters.len() {
+                            let cl = clusters[slot]
+                            let nw = if cl.indices.len() < cl.weights.len() { cl.indices.len() } else { cl.weights.len() }
+                            for wi in 0..nw {
+                                let vi_i = cl.indices[wi]
+                                if vi_i < 0i64 {
+                                    continue
+                                }
+                                let vi = vi_i.to_u64()
+                                if vi >= vcount {
+                                    return .Err("the skin of '${mesh.name}' weights a vertex it has not got")
+                                }
+                                let wv = cl.weights[wi]
+                                if std.f64.is_finite(wv) && wv > 0.0f64 {
+                                    let capped: f64 = if wv > 1.0f64 { 1.0f64 } else { wv }
+                                    weights[vi].push((slot.to_u32(), capped.to_f32()))
+                                }
+                            }
+                        }
+                        let bound = Vec.new<ba_commands.math.Mat4>()
+                        for slot in 0..clusters.len() {
+                            bound.push(ba_commands.math.Mat4.mul(clusters[slot].bind, clusters[slot].geom_to_bone))
+                        }
+                        let unheld = mesh.matrix()
+                        let blends = Vec.new<ba_commands.math.Mat4>()
+                        for vi in 0..vcount {
+                            let held = weights[vi]
+                            let total: f64 = 0.0f64
+                            for k in 0..held.len() {
+                                total = total + held[k].1.to_f64()
+                            }
+                            let blend = if total > 0.0f64 {
+                                mat4_zero()
+                            } else {
+                                unheld
+                            }
+                            if total > 0.0f64 {
+                                for k in 0..held.len() {
+                                    let j = held[k].0.to_u64()
+                                    if j < bound.len() {
+                                        let weighted = mat4_scale(bound[j], held[k].1.to_f64() / total)
+                                        blend = mat4_add(blend, weighted)
+                                    }
+                                }
+                            }
+                            let cols_b = ba_commands.math.Mat4.to_cols(blend)
+                            for bi in 0..16u64 {
+                                if !cols_b[bi].is_finite() {
+                                    return .Err("the skin of '${mesh.name}' has a non-finite bind matrix")
+                                }
+                            }
+                            blends.push(blend)
+                        }
+                        for vi in 0..vcount {
+                            let p = ba_commands.math.Vec3.from_f32(mesh.positions[vi])
+                            mesh.positions[vi] = ba_commands.math.Vec3.to_f32(ba_commands.math.Mat4.transform_point(blends[vi], p))
+                        }
+                        if mesh.normals.len() == mesh.corners.len() && mesh.normals.len() > 0u64 {
+                            for ci4 in 0..mesh.corners.len() {
+                                let vi = mesh.corners[ci4].to_u64()
+                                if vi < blends.len() {
+                                    let n = ba_commands.math.Vec3.from_f32(mesh.normals[ci4])
+                                    let turned = ba_commands.math.Mat4.transform_vec(blends[vi], n)
+                                    mesh.normals[ci4] = ba_commands.math.Vec3.to_f32(ba_commands.math.Vec3.norm_or(turned, ba_commands.math.Vec3.zero()))
+                                }
+                            }
+                        }
+                        mesh.transform = ba_commands.assets.model.IDENTITY
+                        let bone_ids = Vec.new<u64>()
+                        for slot in 0..clusters.len() {
+                            bone_ids.push(clusters[slot].bone_id)
+                        }
+                        let existing: Option<u64> = .None
+                        for di2 in 0..skin_dedupe.len() {
+                            let known = skin_dedupe[di2].0
+                            let same = known.len() == bone_ids.len()
+                            if same {
+                                for ki in 0..known.len() {
+                                    if known[ki] != bone_ids[ki] {
+                                        same = false
+                                        break
+                                    }
+                                }
+                            }
+                            if same {
+                                existing = .Some(skin_dedupe[di2].1)
+                                break
+                            }
+                        }
+                        let skin_idx = match existing {
+                            .Some(v) => v,
+                            .None => {
+                                let idx = model.skins.len()
+                                let mname = mesh.name.clone()
+                                model.skins.push(ba_commands.assets.model.Skin {
+                                    name: "${mname}_Armature",
+                                    joints: joints
+                                })
+                                skin_dedupe.push((bone_ids, idx))
+                                idx
+                            }
+                        }
+                        mesh.skin = .Some(skin_idx)
+                        mesh.weights = weights
+                    }
+                }
+                let mesh_idx = model.meshes.len()
+                model.meshes.push(move mesh)
+                if parent_id != 0u64 {
+                    mesh_model_ids.push((parent_id, mesh_idx))
+                }
+            },
             .None => {}
+        }
+    }
+
+    for ami in 0..metas.len() {
+        let ameta = metas[ami]
+        if ameta.kind != "AnimationStack" {
+            continue
+        }
+        let stack_node = objects_node.children[ameta.node_index]
+        let layer_ids = collect_connected_objects(ameta.id, "AnimationLayer", "", conns, metas, id_to_meta)
+        let curve_node_ids = Vec.new<u64>()
+        for li in 0..layer_ids.len() {
+            let cn = collect_connected_objects(layer_ids[li], "AnimationCurveNode", "", conns, metas, id_to_meta)
+            for ci in 0..cn.len() {
+                if !curve_node_ids.contains(cn[ci]) {
+                    curve_node_ids.push(cn[ci])
+                }
+            }
+        }
+        let direct_cn = collect_connected_objects(ameta.id, "AnimationCurveNode", "", conns, metas, id_to_meta)
+        for ci in 0..direct_cn.len() {
+            if !curve_node_ids.contains(direct_cn[ci]) {
+                curve_node_ids.push(direct_cn[ci])
+            }
+        }
+        let tracks = Vec.new<PropTrack>()
+        for ci in 0..curve_node_ids.len() {
+            let cnid = curve_node_ids[ci]
+            let target_id: u64 = 0u64
+            let target_prop: str = ""
+            for k in 0..conns.len() {
+                let c = conns[k]
+                if c.kind != "OP" {
+                    continue
+                }
+                if c.child == cnid {
+                    let other_kind = object_kind(c.parent, metas, id_to_meta)
+                    if other_kind != "AnimationLayer" && other_kind != "AnimationCurve" && other_kind != "AnimationCurveNode" {
+                        target_id = c.parent
+                        target_prop = c.prop.clone()
+                        break
+                    }
+                }
+            }
+            if target_id == 0u64 || target_prop.len() == 0u64 {
+                continue
+            }
+            if target_prop != "Lcl Translation" && target_prop != "Lcl Rotation" && target_prop != "Lcl Scaling" {
+                continue
+            }
+            let mut_track_idx: u64 = 0u64
+            let have_track = false
+            for ti in 0..tracks.len() {
+                if tracks[ti].obj_idx == target_id && tracks[ti].prop == target_prop {
+                    mut_track_idx = ti
+                    have_track = true
+                    break
+                }
+            }
+            if !have_track {
+                mut_track_idx = tracks.len()
+                tracks.push(PropTrack {
+                    obj_idx: target_id,
+                    prop: target_prop.clone(),
+                    x: .None,
+                    y: .None,
+                    z: .None
+                })
+            }
+            for k in 0..conns.len() {
+                let c = conns[k]
+                if c.kind != "OP" || c.parent != cnid {
+                    continue
+                }
+                if object_kind(c.child, metas, id_to_meta) != "AnimationCurve" {
+                    continue
+                }
+                let curve_meta = match meta_idx_of(c.child, id_to_meta) {
+                    .Some(v) => v,
+                    .None => { continue }
+                }
+                let cnode = objects_node.children[metas[curve_meta].node_index]
+                let times_raw = match find_child_index(cnode, "KeyTime") {
+                    .Some(ki) => node_f64s(cnode.children[ki]),
+                    .None => Vec.new<f64>()
+                }
+                let vals = match find_child_index(cnode, "KeyValueFloat") {
+                    .Some(vi) => node_f64s(cnode.children[vi]),
+                    .None => Vec.new<f64>()
+                }
+                let count = if times_raw.len() < vals.len() { times_raw.len() } else { vals.len() }
+                let times = Vec.with_capacity<f64>(count)
+                let values = Vec.with_capacity<f64>(count)
+                for j in 0..count {
+                    times.push(times_raw[j] / KTIME_SECOND * fps)
+                    values.push(vals[j])
+                }
+                let track = CurveTrack { times: times, values: values }
+                let comp = c.prop.clone()
+                if comp == "d|X" || comp == "X" || comp == "x" {
+                    tracks[mut_track_idx].x = .Some(track)
+                } else if comp == "d|Y" || comp == "Y" || comp == "y" {
+                    tracks[mut_track_idx].y = .Some(track)
+                } else if comp == "d|Z" || comp == "Z" || comp == "z" {
+                    tracks[mut_track_idx].z = .Some(track)
+                }
+            }
+        }
+        if tracks.len() == 0u64 {
+            continue
+        }
+        let start_opt: Option<f64> = .None
+        if p70_f64(stack_node, "LocalStart") is .Some(v) {
+            start_opt = .Some(v)
+        } else if p70_f64(stack_node, "ReferenceStart") is .Some(v) {
+            start_opt = .Some(v)
+        }
+        let stop_opt: Option<f64> = .None
+        if p70_f64(stack_node, "LocalStop") is .Some(v) {
+            stop_opt = .Some(v)
+        } else if p70_f64(stack_node, "ReferenceStop") is .Some(v) {
+            stop_opt = .Some(v)
+        }
+        let first_f64: f64 = match start_opt {
+            .Some(ticks) => std.f64.floor(ticks / KTIME_SECOND * fps + 1e-3f64),
+            .None => {
+                let min_t = 1e300f64
+                for ti in 0..tracks.len() {
+                    let tr = tracks[ti]
+                    let lists = [tr.x.clone(), tr.y.clone(), tr.z.clone()]
+                    for li2 in 0..3u64 {
+                        match lists[li2] {
+                            .Some(ct) => {
+                                for j in 0..ct.times.len() {
+                                    if ct.times[j] < min_t { min_t = ct.times[j] }
+                                }
+                            },
+                            .None => {}
+                        }
+                    }
+                }
+                if min_t >= 1e299f64 { 0.0f64 } else { std.f64.floor(min_t) }
+            }
+        }
+        let last_f64: f64 = match stop_opt {
+            .Some(ticks) => {
+                let a = std.f64.ceil(ticks / KTIME_SECOND * fps - 1e-3f64)
+                if a < first_f64 { first_f64 } else { a }
+            },
+            .None => {
+                let max_t = -1e300f64
+                for ti in 0..tracks.len() {
+                    let tr = tracks[ti]
+                    let lists = [tr.x.clone(), tr.y.clone(), tr.z.clone()]
+                    for li2 in 0..3u64 {
+                        match lists[li2] {
+                            .Some(ct) => {
+                                for j in 0..ct.times.len() {
+                                    if ct.times[j] > max_t { max_t = ct.times[j] }
+                                }
+                            },
+                            .None => {}
+                        }
+                    }
+                }
+                if max_t <= -1e299f64 { first_f64 } else { std.f64.ceil(max_t) }
+            }
+        }
+        if first_f64 < -2147483648.0f64 || first_f64 > 2147483647.0f64 || last_f64 < -2147483648.0f64 || last_f64 > 2147483647.0f64 {
+            continue
+        }
+        let first_frame = first_f64.to_i64()
+        let last_frame = last_f64.to_i64()
+        let anim_index = model.animations.len()
+        let mut_moved = false
+        for mi_map in 0..mesh_model_ids.len() {
+            let target_model_id = mesh_model_ids[mi_map].0
+            let mesh_idx = mesh_model_ids[mi_map].1
+            let has_any = false
+            for ti in 0..tracks.len() {
+                if tracks[ti].obj_idx == target_model_id {
+                    has_any = true
+                    break
+                }
+            }
+            if !has_any {
+                continue
+            }
+            let transforms = Vec.new<[f32; 12]>()
+            let f = first_frame
+            while f <= last_frame {
+                let ff = f.to_f64()
+                let tr = [0.0f64, 0.0f64, 0.0f64]
+                let rr = [0.0f64, 0.0f64, 0.0f64]
+                let ss = [1.0f64, 1.0f64, 1.0f64]
+                for ti in 0..tracks.len() {
+                    if tracks[ti].obj_idx != target_model_id {
+                        continue
+                    }
+                    let track = tracks[ti]
+                    if track.prop == "Lcl Translation" {
+                        tr[0] = curve_track_sample(track.x.clone(), ff, 0.0f64)
+                        tr[1] = curve_track_sample(track.y.clone(), ff, 0.0f64)
+                        tr[2] = curve_track_sample(track.z.clone(), ff, 0.0f64)
+                    } else if track.prop == "Lcl Rotation" {
+                        rr[0] = curve_track_sample(track.x.clone(), ff, 0.0f64)
+                        rr[1] = curve_track_sample(track.y.clone(), ff, 0.0f64)
+                        rr[2] = curve_track_sample(track.z.clone(), ff, 0.0f64)
+                    } else if track.prop == "Lcl Scaling" {
+                        ss[0] = curve_track_sample(track.x.clone(), ff, 1.0f64)
+                        ss[1] = curve_track_sample(track.y.clone(), ff, 1.0f64)
+                        ss[2] = curve_track_sample(track.z.clone(), ff, 1.0f64)
+                    }
+                }
+                let tvec = ba_commands.math.Vec3.new(tr[0], tr[1], tr[2])
+                let svec = ba_commands.math.Vec3.new(ss[0], ss[1], ss[2])
+                let rq = euler_quat(rr, "XYZ")
+                let local_fbx = ba_commands.math.Mat4.from_trs(tvec, rq, svec)
+                let local_cols = ba_commands.math.Mat4.to_cols(local_fbx)
+                let zup = fbx_to_zup_world(local_cols, c_mat, scale_m)
+                transforms.push(ba_commands.assets.model.rows(zup))
+                f = f + 1i64
+            }
+            let all_same = transforms.len() < 2u64
+            if !all_same {
+                let mut_changed = false
+                for fi in 1..transforms.len() {
+                    let a = transforms[fi - 1u64]
+                    let b = transforms[fi]
+                    for ci in 0..12u64 {
+                        let da = a[ci].to_f64()
+                        let db = b[ci].to_f64()
+                        let scale = std.f64.max(std.f64.abs(da), 1.0f64)
+                        if std.f64.abs(da - db) > 1e-6f64 * scale {
+                            mut_changed = true
+                            break
+                        }
+                    }
+                    if mut_changed {
+                        break
+                    }
+                }
+                if mut_changed {
+                    mut_moved = true
+                    model.motions.push(ba_commands.assets.model.Motion {
+                        animation: anim_index,
+                        target: ba_commands.assets.model.Target.Mesh { index: mesh_idx },
+                        first_frame: first_frame.to_i32(),
+                        transforms: transforms
+                    })
+                }
+            }
+        }
+        if mut_moved {
+            let aname = if ameta.name.len() > 0u64 { ameta.name.clone() } else { "Animation_${anim_index}" }
+            model.animations.push(aname)
         }
     }
     .Ok(model)

@@ -120,6 +120,10 @@ farm_commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)"
 [[ -n "$farm_commit" ]] || farm_commit="unknown"
 
 cc_wrap_dir=""
+stage_dir=""
+build_lock_dir=""
+build_lock_owned=0
+mock_marker='BAKU_FARM_MOCK_HTTP'
 build_meta_file="$repo_root/blood/ba-spec/build_meta.blood"
 build_meta_backup=""
 cloud_mock_file="$repo_root/blood/ba-farm/cloud_mock.blood"
@@ -142,6 +146,17 @@ cleanup() {
   if [[ -n "${cc_wrap_dir:-}" ]]; then
     rm -rf "$cc_wrap_dir"
   fi
+  if [[ -n "${stage_dir:-}" ]]; then
+    rm -rf "$stage_dir"
+    stage_dir=""
+  fi
+  if [[ "${build_lock_owned:-0}" -eq 1 && -n "${build_lock_dir:-}" ]]; then
+    if [[ "$(cat "$build_lock_dir/pid" 2>/dev/null || true)" == "$$" ]]; then
+      rm -rf "$build_lock_dir"
+    fi
+    build_lock_owned=0
+    build_lock_dir=""
+  fi
 }
 trap cleanup EXIT INT TERM
 trap 'exit 130' INT
@@ -149,6 +164,57 @@ trap 'exit 143' TERM
 
 blood_quote() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+build_lock_root() {
+  if [[ -d "$repo_root/.git" ]]; then
+    printf '%s' "$repo_root/.git"
+    return 0
+  fi
+  local git_dir
+  git_dir="$(git -C "$repo_root" rev-parse --absolute-git-dir 2>/dev/null || true)"
+  if [[ -n "$git_dir" && -d "$git_dir" ]]; then
+    printf '%s' "$git_dir"
+    return 0
+  fi
+  printf '%s' "${TMPDIR:-/tmp}"
+}
+
+acquire_build_lock() {
+  local root lock_path waited holder
+  root="$(build_lock_root)"
+  lock_path="$root/baku-blood-host-build.lock"
+  waited=0
+  while ! mkdir "$lock_path" 2>/dev/null; do
+    holder=""
+    if [[ -f "$lock_path/pid" ]]; then
+      holder="$(cat "$lock_path/pid" 2>/dev/null || true)"
+    fi
+    if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
+      echo "[build-blood-host] removing stale build lock held by PID $holder" >&2
+      rm -rf "$lock_path" 2>/dev/null || true
+      continue
+    fi
+    if [[ -z "$holder" && "$waited" -ge 5 ]]; then
+      echo "[build-blood-host] removing stale build lock with no owner PID" >&2
+      rm -rf "$lock_path" 2>/dev/null || true
+      continue
+    fi
+    if [[ $((waited % 30)) -eq 0 ]]; then
+      echo "[build-blood-host] waiting for build lock: $lock_path (holder PID ${holder:-unknown}, ${waited}s)" >&2
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  printf '%s\n' "$$" > "$lock_path/pid"
+  build_lock_dir="$lock_path"
+  build_lock_owned=1
+}
+
+assert_cloud_mock_clean() {
+  if [[ -f "$cloud_mock_file" ]] && LC_ALL=C grep -aq "$mock_marker" "$cloud_mock_file"; then
+    die "$cloud_mock_file already contains $mock_marker (left behind by an interrupted --cloud-mock build); restore blood/ba-farm/cloud_mock.blood before building"
+  fi
 }
 
 stamp_build_meta() {
@@ -293,6 +359,9 @@ EOF
 mkdir -p "$out_dir/bin" "$out_dir/lib" "$out_dir/include" "$out_dir/bindings"
 out_dir="$(cd "$out_dir" && pwd)"
 dst_lib="$out_dir/lib/$dst_lib_name"
+work_lib="$dst_lib"
+work_ba="$out_dir/bin/ba"
+work_daemon="$out_dir/bin/ba-daemon"
 
 # Stage bindings/blood next to bin/ and lib/ so <exe>/../bindings/blood resolves.
 ln -sfn "$repo_root/bindings/blood" "$out_dir/bindings/blood"
@@ -315,6 +384,12 @@ if [[ "$need_blood" -eq 1 ]]; then
     ) || die "blood pkg fetch failed"
   fi
 
+  # Hold the lock from the first temporary stamping until the exit trap has
+  # restored build_meta.blood and cloud_mock.blood, so overlapping stock and
+  # --cloud-mock builds cannot see or leave each other's stamped files.
+  acquire_build_lock
+  assert_cloud_mock_clean
+
   stamp_build_meta
 
   blood_args=(--no-color)
@@ -322,26 +397,33 @@ if [[ "$need_blood" -eq 1 ]]; then
     blood_args+=(--frozen)
   fi
 
-  export LIBRARY_PATH="$out_dir/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+  stage_dir="$out_dir/.stage-$$"
+  rm -rf "$stage_dir"
+  mkdir -p "$stage_dir/bin" "$stage_dir/lib"
+
+  export LIBRARY_PATH="$stage_dir/lib:$out_dir/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
   if [[ "$skip_lib" -eq 0 ]]; then
+    work_lib="$stage_dir/lib/$dst_lib_name"
     echo "[build-blood-host] building blood/ba-ffi -> $dst_lib"
     (
       cd "$repo_root"
-      BAKU_LINK_SONAME=libba_ffi.so "$blood_bin" "${blood_args[@]}" build blood/ba-ffi --emit cdylib "$blood_mode" -o "$dst_lib"
+      BAKU_LINK_SONAME=libba_ffi.so "$blood_bin" "${blood_args[@]}" build blood/ba-ffi --emit cdylib "$blood_mode" -o "$work_lib"
     )
-    [[ -f "$dst_lib" ]] || die "missing built library: $dst_lib"
+    [[ -f "$work_lib" ]] || die "missing built library: $dst_lib"
     if [[ "$os" == "macos" ]]; then
       if command -v install_name_tool >/dev/null 2>&1; then
-        install_name_tool -id "@rpath/$dst_lib_name" "$dst_lib"
+        install_name_tool -id "@rpath/$dst_lib_name" "$work_lib"
       fi
-      codesign --force --sign - "$dst_lib"
+      codesign --force --sign - "$work_lib"
     fi
   else
     [[ -f "$dst_lib" ]] || die "missing staged library: $dst_lib (--skip-lib)"
   fi
 
   if [[ "$skip_blood" -eq 0 ]]; then
+    work_ba="$stage_dir/bin/ba"
+    work_daemon="$stage_dir/bin/ba-daemon"
     ba_entry="ba_cli.main"
     daemon_entry="ba_daemon.main"
     if [[ "$cloud_mock" -eq 1 ]]; then
@@ -366,23 +448,17 @@ CMEOF
     echo "[build-blood-host] building $ba_entry -> $out_dir/bin/ba"
     (
       cd "$repo_root"
-      "$blood_bin" "${blood_args[@]}" build "$ba_entry" "$blood_mode" -o "$out_dir/bin/ba"
+      "$blood_bin" "${blood_args[@]}" build "$ba_entry" "$blood_mode" -o "$work_ba"
     )
 
     echo "[build-blood-host] building $daemon_entry -> $out_dir/bin/ba-daemon"
     (
       cd "$repo_root"
-      "$blood_bin" "${blood_args[@]}" build "$daemon_entry" "$blood_mode" -o "$out_dir/bin/ba-daemon"
+      "$blood_bin" "${blood_args[@]}" build "$daemon_entry" "$blood_mode" -o "$work_daemon"
     )
 
-    if [[ "$os" == "linux" ]]; then
-      if [[ -d "$out_dir/bin/lib" && ! -L "$out_dir/bin/lib" ]]; then
-        rm -rf "$out_dir/bin/lib"
-      fi
-      ln -sfn ../lib "$out_dir/bin/lib"
-      [[ -f "$out_dir/bin/lib/$dst_lib_name" ]] || die "broken symlink: $out_dir/bin/lib -> ../lib"
-    elif [[ "$os" == "macos" ]]; then
-      for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
+    if [[ "$os" == "macos" ]]; then
+      for bin in "$work_ba" "$work_daemon"; do
         if command -v install_name_tool >/dev/null 2>&1; then
           install_name_tool -add_rpath "@executable_path/../lib" "$bin" 2>/dev/null || true
         fi
@@ -394,11 +470,10 @@ fi
 
 # Fail closed: a stock build must never carry the cloud-mock loopback marker,
 # and a cloud-mock build must actually carry it in ba and ba-daemon.
-mock_marker='BAKU_FARM_MOCK_HTTP'
 if [[ "$cloud_mock" -eq 1 ]]; then
   mock_targets=()
   if [[ "$skip_blood" -eq 0 ]]; then
-    mock_targets+=("$out_dir/bin/ba" "$out_dir/bin/ba-daemon")
+    mock_targets+=("$work_ba" "$work_daemon")
   else
     for candidate in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
       [[ -f "$candidate" ]] && mock_targets+=("$candidate")
@@ -409,9 +484,9 @@ if [[ "$cloud_mock" -eq 1 ]]; then
     LC_ALL=C grep -aq "$mock_marker" "$f" || die "cloud-mock artifact is missing $mock_marker: $f"
   done
 else
-  stock_targets=("$dst_lib")
+  stock_targets=("$work_lib")
   if [[ "$skip_blood" -eq 0 ]]; then
-    stock_targets+=("$out_dir/bin/ba" "$out_dir/bin/ba-daemon")
+    stock_targets+=("$work_ba" "$work_daemon")
   else
     for candidate in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
       [[ -f "$candidate" ]] && stock_targets+=("$candidate")
@@ -428,20 +503,20 @@ fi
 if [[ "$do_strip" -eq 1 ]]; then
   echo "[build-blood-host] stripping staged artifacts"
   if [[ "$os" == "linux" ]]; then
-    strip --strip-unneeded "$dst_lib"
+    strip --strip-unneeded "$work_lib"
     # Only strip freshly built Blood binaries so --skip-blood --strip never runs
     # GNU strip on a binary already rewritten by patchelf.
     if [[ "$skip_blood" -eq 0 ]]; then
-      for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
+      for bin in "$work_ba" "$work_daemon"; do
         if [[ -f "$bin" ]]; then
           strip "$bin"
         fi
       done
     fi
   else
-    strip -x "$dst_lib"
-    codesign --force --sign - "$dst_lib"
-    for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
+    strip -x "$work_lib"
+    codesign --force --sign - "$work_lib"
+    for bin in "$work_ba" "$work_daemon"; do
       if [[ -f "$bin" ]]; then
         strip -x "$bin"
         codesign --force --sign - "$bin"
@@ -453,7 +528,7 @@ fi
 if [[ "$os" == "linux" && "$skip_blood" -eq 0 ]]; then
   # shellcheck disable=SC2016
   want_rpath='$ORIGIN/../lib:$ORIGIN/lib:$ORIGIN'
-  for bin in "$out_dir/bin/ba" "$out_dir/bin/ba-daemon"; do
+  for bin in "$work_ba" "$work_daemon"; do
     have_rpath=""
     if command -v readelf >/dev/null 2>&1; then
       have_rpath="$(readelf -d "$bin" 2>/dev/null | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p' | head -n 1)"
@@ -466,6 +541,25 @@ if [[ "$os" == "linux" && "$skip_blood" -eq 0 ]]; then
       patchelf --set-rpath "$want_rpath" "$bin"
     fi
   done
+fi
+
+# Only verified, stripped artifacts are installed at the final output paths.
+if [[ "$need_blood" -eq 1 ]]; then
+  if [[ "$skip_lib" -eq 0 ]]; then
+    mv -f "$work_lib" "$dst_lib"
+  fi
+  if [[ "$skip_blood" -eq 0 ]]; then
+    mv -f "$work_ba" "$out_dir/bin/ba"
+    mv -f "$work_daemon" "$out_dir/bin/ba-daemon"
+  fi
+fi
+
+if [[ "$os" == "linux" && "$skip_blood" -eq 0 ]]; then
+  if [[ -d "$out_dir/bin/lib" && ! -L "$out_dir/bin/lib" ]]; then
+    rm -rf "$out_dir/bin/lib"
+  fi
+  ln -sfn ../lib "$out_dir/bin/lib"
+  [[ -f "$out_dir/bin/lib/$dst_lib_name" ]] || die "broken symlink: $out_dir/bin/lib -> ../lib"
 fi
 
 echo "[build-blood-host] staged in $out_dir"

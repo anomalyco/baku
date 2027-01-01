@@ -17,8 +17,9 @@ pub fn Bounds.measure(eng: ba_commands.dom.NativeEngine, name: str, _simplify: i
     let min: ba_commands.math.Vec3 = ba_commands.math.Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
     let max: ba_commands.math.Vec3 = ba_commands.math.Vec3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
     let triangles: u64 = 0u64
+    let whole_scene = name.len() == 0u64
     for mesh in meshes {
-        let skip: bool = mesh.name != name || mesh.visibility == 0u32 || mesh.triangles.len() == 0u64
+        let skip: bool = (!whole_scene && mesh.name != name) || mesh.visibility == 0u32 || mesh.triangles.len() == 0u64
         if !skip {
             let world: ba_commands.math.Mat4 = ba_commands.math.Mat4.from_affine(mesh.transform)
             for p in mesh.positions {

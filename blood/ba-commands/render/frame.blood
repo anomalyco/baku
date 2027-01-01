@@ -104,6 +104,7 @@ priv fn frame_files(mut ctx: ba_commands.state.CommandContext, params: std.json.
         },
     }
     ba_commands.render.core.check_still_path(out, format)?
+    ba_commands.path.ensure_parent(out)?
     let reference: Option<str> = match ba_commands.jv.text_opt(params, "reference")? {
         .Some(raw_ref) => {
             let rp = ba_commands.path.expand_path(raw_ref, "")?

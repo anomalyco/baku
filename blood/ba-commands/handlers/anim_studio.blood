@@ -1344,12 +1344,35 @@ priv fn parse_ik_joint_parent(v: std.json.Value, names: [str]) -> Result<i32, ba
     }
 }
 
+priv fn ik_role_known(role: str) -> bool {
+    match role {
+        "pelvis" | "spine" | "spine1" | "chest" | "neck" | "head"
+        | "l_shoulder" | "l_upper_arm" | "l_forearm" | "l_hand"
+        | "r_shoulder" | "r_upper_arm" | "r_forearm" | "r_hand"
+        | "l_thigh" | "l_shin" | "l_foot" | "l_toe"
+        | "r_thigh" | "r_shin" | "r_foot" | "r_toe" => true,
+        _ => false,
+    }
+}
+
 priv fn parse_ik_joint(
     v: std.json.Value,
     names: [str],
     world_pos: [f32; 3],
 ) -> Result<ba_commands.svc.types.IkJoint, ba_protocol.CommandError> {
     let name = ik_req_joint_name(v)?
+    match ba_commands.jv.get(v, "role") {
+        .None => {}
+        .Some(rv) => match rv {
+            .Null => {}
+            .Str { value } => {
+                if !ik_role_known(value.clone()) {
+                    return .Err(invalid("unknown humanoid role '${value}'"))
+                }
+            }
+            _ => return .Err(invalid("joint 'role' must be a humanoid role name")),
+        },
+    }
     let parent = parse_ik_joint_parent(v, names)?
     let rot = match parse_f32_4_opt(v, "local_rot")? {
         .Some(q) => [q[3], q[0], q[1], q[2]],
@@ -1377,24 +1400,42 @@ priv fn parse_ik_target(v: std.json.Value) -> Result<ba_commands.svc.types.IkTar
         .Some(s) => if s.len() > 0u64 { s } else { require_str_param(v, "joint")? },
         .None => require_str_param(v, "joint")?,
     }
-    let pos = match ba_commands.jv.opt_f32_3(v, "target_pos")? {
-        .Some(a) => a,
-        .None => match ba_commands.jv.opt_f32_3(v, "position")? {
-            .Some(a) => a,
-            .None => [0.0f32, 0.0f32, 0.0f32],
-        },
-    }
-    let rot = match parse_f32_4_opt(v, "target_rot")? {
-        .Some(q) => Option.Some([q[3], q[0], q[1], q[2]]),
-        .None => parse_f32_4_opt(v, "rotation")?,
+    let mode = match ba_commands.jv.str_at(v, "mode") {
+        .Some(m) => m,
+        .None => return .Err(invalid("drag requires 'mode' ('pull' or 'rotate')")),
     }
     let weight = opt_f32_param(v, "weight", 1.0f32)?
-    .Ok(ba_commands.svc.types.IkTarget {
-        joint: joint,
-        position: pos,
-        rotation: rot,
-        weight: weight,
-    })
+    if mode == "pull" {
+        let pos = match ba_commands.jv.opt_f32_3(v, "target_pos")? {
+            .Some(a) => a,
+            .None => match ba_commands.jv.opt_f32_3(v, "position")? {
+                .Some(a) => a,
+                .None => return .Err(invalid("pull drag requires target_pos")),
+            },
+        }
+        return .Ok(ba_commands.svc.types.IkTarget {
+            joint: joint,
+            position: pos,
+            rotation: Option.None,
+            weight: weight,
+        })
+    }
+    if mode == "rotate" {
+        let rot = match parse_f32_4_opt(v, "target_rot")? {
+            .Some(q) => Option.Some([q[3], q[0], q[1], q[2]]),
+            .None => match parse_f32_4_opt(v, "rotation")? {
+                .Some(q) => Option.Some(q),
+                .None => return .Err(invalid("rotate drag requires target_rot")),
+            },
+        }
+        return .Ok(ba_commands.svc.types.IkTarget {
+            joint: joint,
+            position: [0.0f32, 0.0f32, 0.0f32],
+            rotation: rot,
+            weight: weight,
+        })
+    }
+    .Err(invalid("unknown drag mode '${mode}'"))
 }
 
 priv fn parse_ik_pin(v: std.json.Value) -> Result<ba_commands.svc.types.IkPin, ba_protocol.CommandError> {
@@ -1402,11 +1443,18 @@ priv fn parse_ik_pin(v: std.json.Value) -> Result<ba_commands.svc.types.IkPin, b
         .Some(s) => if s.len() > 0u64 { s } else { require_str_param(v, "joint")? },
         .None => require_str_param(v, "joint")?,
     }
+    let mode = match ba_commands.jv.str_at(v, "mode") {
+        .Some(m) => m,
+        .None => "floor".clone(),
+    }
+    if mode != "floor" && mode != "world" {
+        return .Err(invalid("unknown pin mode '${mode}'"))
+    }
     let pos = match ba_commands.jv.opt_f32_3(v, "target_pos")? {
         .Some(a) => a,
         .None => match ba_commands.jv.opt_f32_3(v, "position")? {
             .Some(a) => a,
-            .None => [0.0f32, 0.0f32, 0.0f32],
+            .None => return .Err(invalid("pin requires target_pos")),
         },
     }
     let rot = match parse_f32_4_opt(v, "target_rot")? {

@@ -3757,54 +3757,25 @@ priv fn liquid_do_sequence(
 ) needs { FfiOs, std.sys.Fs } fails { FfiError } {
     let _ = scene
     let path = read_path_text(directory)?
-    let entries = match (try std.sys.Fs.list(path)) {
-        .Ok(v) => v,
-        .Err(e) => fail err_io_at(path, e),
+    let seq = ba_fluid_gpu.sequence.Sequence.open(path.clone()) catch {
+        e => fail err_invalid(e.message()),
     }
-    let frames = Vec.new<(u32, CachedJetSurface)>()
-    for entry in entries {
-        if !(entry.kind is .File) { continue }
-        let lower = ascii_lower(entry.name)
-        if !lower.ends_with(".bfluid") { continue }
-        if lower.len() < 8u64 { continue }
-        let stem_end = lower.len() - 7u64
-        let ds = stem_end
-        while ds > 0u64 {
-            let c = lower.byte(ds - 1u64)
-            if c < 48u8 || c > 57u8 { break }
-            ds -= 1u64
-        }
-        if ds == stem_end { continue }
-        let val: u64 = 0u64
-        for i in ds..stem_end {
-            let digit = (lower.byte(i) - 48u8).to_u64()
-            if val > (std.u32.MAX.to_u64() - digit) / 10u64 {
-                fail err_invalid("sequence frame overflow")
-            }
-            val = val * 10u64 + digit
-        }
-        let frame = val.to_u32()
-        let full = path_join(path, entry.name.clone())
-        let bytes = match (try std.sys.Fs.read(full)) {
-            .Ok(v) => v,
-            .Err(e) => fail err_io_at(full, e),
-        }
-        let decoded = decode_bfluid_v2(bytes.view_of(), frame)?
-        let is_spray = lower.starts_with("spray")
-        liquid_seq_merge(mut frames, frame, move decoded, is_spray)
+    let has_liquid = false
+    let has_spray = false
+    for i in 0u64..seq.layers.len() {
+        let ly = seq.layers[i].0
+        if ly == ba_fluid_gpu.sequence.Layer.Liquid { has_liquid = true }
+        if ly == ba_fluid_gpu.sequence.Layer.Spray { has_spray = true }
     }
-    if frames.is_empty() {
+    if !has_liquid && !has_spray {
         fail err_invalid("no liquid or spray in sequence")
-    }
-    let map = Map.new<u32, CachedJetSurface>()
-    let count = frames.len()
-    for item in frames {
-        map.insert(item.0, item.1.clone())
     }
     let hb = std.bytes.Bytes.new()
     hb.push_str("ba_scene_sequence_v2")
-    hb.push_str(path)
-    hb.push_u64_le(count)
+    hb.push_str(path.clone())
+    hb.push_u32_le(seq.frame_start)
+    hb.push_u32_le(seq.frame_end)
+    hb.push_u32_le(seq.output.stride)
     let digest = std.hash.blake3(hb.view_of())
     let resolved_mat = install_liquid_materials(mut st, .Water, Option<BaLiquidLook>.None, material)?
     let body_mat = resolved_mat.0
@@ -3829,16 +3800,16 @@ priv fn liquid_do_sequence(
         preset: "water",
         material: body_mat,
         spray_material: spray_mat,
-        fps: 24.0f32,
+        fps: seq.fps,
         fps_base: 1.0f32,
         cache_dir: Option<str>.Some(path),
         config_hash: digest,
         options: BaLiquidOptions.standard(),
         closing_iters: Option<u32>.None,
         cull_interior_cavities: false,
-        frames: map,
-        mixed: false,
-        has_foam: false,
+        frames: Map.new<u32, CachedJetSurface>(),
+        mixed: seq.mixed,
+        has_foam: seq.foam is .Some(_),
         spec: Option<LiquidSpec>.Some(spec),
     }
     st.liquids.push(src)

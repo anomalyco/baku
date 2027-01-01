@@ -2317,9 +2317,16 @@ priv fn snow_vertex_contact_inner(st: SceneState, index: u32, solid: u32) -> Vec
 pub fn impl_ba_scene_snow_look(scene: u64, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
     check_ptr(out, 4u64)?
     let (s_idx, s_bid, st) = scene_take(scene)?
-    let id = snow_material_install(mut st, SNOW_RECIPE_SNOW_MATERIAL, 0u32)?
-    st.edited = true
+    let res: Result<u32, FfiError> = try snow_material_install(mut st, SNOW_RECIPE_SNOW_MATERIAL, 0u32)
+    match res.clone() {
+        .Ok(_) => { st.edited = true },
+        .Err(_) => {},
+    }
     scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
     write_out_u32(out, id)?
 }
 

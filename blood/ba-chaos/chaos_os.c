@@ -382,20 +382,34 @@ static void cos_sleep_ns(uint64_t ns) {
 #endif
 }
 
+#ifdef _WIN32
+static INIT_ONCE g_qpc_once = INIT_ONCE_STATIC_INIT;
+static uint64_t g_qpc_freq = 0;
+
+static BOOL CALLBACK cos_qpc_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    LARGE_INTEGER f;
+    if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
+        g_qpc_freq = (uint64_t)f.QuadPart;
+    } else {
+        g_qpc_freq = 10000000ULL;
+    }
+    return TRUE;
+}
+#endif
+
 static uint64_t cos_mono_ns(void) {
 #ifdef _WIN32
-    static uint64_t g_freq = 0;
-    if (g_freq == 0) {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        g_freq = f.QuadPart > 0 ? (uint64_t)f.QuadPart : 10000000ULL;
-    }
+    (void)InitOnceExecuteOnce(&g_qpc_once, cos_qpc_init, NULL, NULL);
+    uint64_t freq = g_qpc_freq ? g_qpc_freq : 10000000ULL;
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
     uint64_t t = (uint64_t)c.QuadPart;
-    uint64_t sec = t / g_freq;
-    uint64_t rem = t % g_freq;
-    return sec * 1000000000ULL + (rem * 1000000000ULL) / g_freq;
+    uint64_t sec = t / freq;
+    uint64_t rem = t % freq;
+    return sec * 1000000000ULL + (rem * 1000000000ULL) / freq;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

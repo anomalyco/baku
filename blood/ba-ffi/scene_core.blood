@@ -3832,6 +3832,11 @@ priv fn scene_core_add_mesh_inner(mut st: SceneState, name: str, move positions:
     mut_mesh.sharp_faces = Vec.filled<bool>(mut_mesh.indices.len() / 3u64, false)
     mut_mesh.users = 1u32
     let obj = SceneObject.new(obj_id, final_name, BA_OBJ_MESH, .Some(mesh_data_id))
+    if st.collections.len() > 0u64 {
+        let cid = st.collections[0u64].id
+        obj.collections.push(cid)
+        st.collections[0u64].objects.push(obj_id)
+    }
     st.meshes.push(mut_mesh)
     st.objects.push(obj)
     st.edited = true
@@ -3894,6 +3899,8 @@ priv fn scene_core_update_mesh_inner(
             }
             next.indices = tris
             next.edges = Vec.new<[i32; 2]>()
+            next.face_offsets = Vec.new<u32>()
+            next.corner_verts = Vec.new<u32>()
         },
         .None => {},
     }
@@ -4346,16 +4353,6 @@ priv fn scene_core_save_blend_inner(mut st: SceneState, path: str) needs { std.s
                 return
             },
             .None => {},
-        }
-    }
-    for i in 0u64..st.meshes.len() {
-        if st.meshes[i].name.len() > 63u64 {
-            fail err_invalid("snapshot names must fit the writer's 63-byte ID field")
-        }
-    }
-    for i in 0u64..st.materials.len() {
-        if st.materials[i].name.len() > 63u64 {
-            fail err_invalid("snapshot names must fit the writer's 63-byte ID field")
         }
     }
     let bytes = CoreBackend.save_blend_bytes(st, false)?

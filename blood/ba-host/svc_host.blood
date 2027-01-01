@@ -582,7 +582,9 @@ pub fn install_hooks(job_cb: u64, render_cb: u64, ctx: u64) needs { HostOs } {
     let job_is_tramp = job_cb != 0u64 && job_cb == job_tramp
     let render_is_tramp = render_cb != 0u64 && render_cb == render_tramp
     if render_cb == 0u64 && HostOs.atomic_get(ba_host.ATOMIC_RENDER_CB) != 0u64 {
-        match ba_host.slot_take<sh_RenderState>(ba_host.SLOT_RENDER_EXEC) {
+        let retired = ba_host.slot_take<sh_RenderState>(ba_host.SLOT_RENDER_EXEC)
+        ba_host.slot_abandon(ba_host.SLOT_RENDER_EXEC)
+        match retired {
             .Some(st) => {
                 sh_retire_impl(mut st)
             },

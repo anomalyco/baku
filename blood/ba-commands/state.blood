@@ -372,6 +372,9 @@ pub struct SessionState {
     pub metal_kernel_compile_ms: f64
     pub farm_publication_pending: bool
     pub farm_runtime_root: Option<str>
+    pub active_cloud_permit: Option<str> = .None
+    pub active_cloud_skip_home: bool = false
+    pub raw_basimsrc: Option<Vec<u8>> = .None
 }
 
 pub fn session_dir(scratch: str, session_id: str) -> str needs { std.sys.Process } {

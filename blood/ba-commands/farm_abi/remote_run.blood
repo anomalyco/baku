@@ -851,7 +851,7 @@ pub fn default_scene_meta() -> ba_farm.RemoteSceneMeta {
         device: ba_farm.Device.Cpu,
         frame_start: 0i32,
         frame_end: 0i32,
-        fps: 0.0f32,
+        fps: 24.0f32,
         engine: "",
         file_format: "",
         color_mode: "",

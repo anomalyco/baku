@@ -631,6 +631,45 @@ priv fn driver_id_exists(e: ba_commands.dom.NativeEngine, code: str, id: u64) ->
     false
 }
 
+priv fn driver_target_kind_from_code(code: str) -> Option<ba_commands.dom.Kind> {
+    let up = ba_commands.jv.upper(code)
+    match up {
+        "OBJECT" | "OB" => .Some(ba_commands.dom.Kind.Object),
+        "MESH" | "ME" => .Some(ba_commands.dom.Kind.Mesh),
+        "CURVE" | "CU" => .Some(ba_commands.dom.Kind.Curve),
+        "CURVES" | "CV" => .Some(ba_commands.dom.Kind.Curves),
+        "MATERIAL" | "MA" => .Some(ba_commands.dom.Kind.Material),
+        "IMAGE" | "IM" => .Some(ba_commands.dom.Kind.Image),
+        "LIGHT" | "LA" => .Some(ba_commands.dom.Kind.Light),
+        "CAMERA" | "CA" => .Some(ba_commands.dom.Kind.Camera),
+        "WORLD" | "WO" => .Some(ba_commands.dom.Kind.World),
+        "SCENE" | "SC" => .Some(ba_commands.dom.Kind.Scene),
+        "ARMATURE" | "AR" => .Some(ba_commands.dom.Kind.Armature),
+        "ACTION" | "AC" => .Some(ba_commands.dom.Kind.Action),
+        "COLLECTION" | "GR" => .Some(ba_commands.dom.Kind.Collection),
+        "TEXT" | "TX" => .Some(ba_commands.dom.Kind.Text),
+        "VOLUME" | "VO" | "VS" => .Some(ba_commands.dom.Kind.Volume),
+        "POINTCLOUD" | "PT" => .Some(ba_commands.dom.Kind.PointCloud),
+        "LIBRARY" | "LI" => .Some(ba_commands.dom.Kind.Library),
+        "NODETREE" | "NT" | "NODEGROUP" => .Some(ba_commands.dom.Kind.NodeGroup),
+        _ => .None,
+    }
+}
+
+priv fn driver_named_target_exists(
+    e: ba_commands.dom.NativeEngine,
+    code: str,
+    name: str,
+) -> bool {
+    match driver_target_kind_from_code(code) {
+        .Some(k) => match e.find(k, name) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        },
+        .None => true,
+    }
+}
+
 pub fn push_invalid_drivers(
     e: ba_commands.dom.NativeEngine,
     mut issues: Vec<std.json.Value>,
@@ -674,20 +713,19 @@ pub fn push_invalid_drivers(
                 } else if var.target_id.is_empty() {
                     false
                 } else {
-                    match ba_commands.jv.parse_u64_opt(var.target_id) {
-                        .Some(id) => {
-                            if driver_id_exists(e, var.target_kind, id) {
-                                if vt == "SINGLE_PROP" {
-                                    !var.data_path.is_empty()
-                                } else {
-                                    let tk = ba_commands.jv.upper(var.target_kind)
-                                    tk == "OB" || tk == "OBJECT"
-                                }
-                            } else {
-                                false
-                            }
-                        },
-                        .None => false
+                    let exists = match ba_commands.jv.parse_u64_opt(var.target_id) {
+                        .Some(id) => driver_id_exists(e, var.target_kind, id),
+                        .None => driver_named_target_exists(e, var.target_kind, var.target_id),
+                    }
+                    if exists {
+                        if vt == "SINGLE_PROP" {
+                            !var.data_path.is_empty()
+                        } else {
+                            let tk = ba_commands.jv.upper(var.target_kind)
+                            tk == "OB" || tk == "OBJECT" || tk == ""
+                        }
+                    } else {
+                        false
                     }
                 }
                 if !target_ok {
@@ -1977,13 +2015,13 @@ pub fn closed_hits(hits: Vec<Hit>) -> bool {
 
 pub fn Mesh.hits(mesh: Mesh, o: [f64; 3], d: [f64; 3], t_max: f64) -> Vec<Hit> {
     let out = Vec.new<Hit>()
-    let o3 = ba_commands.math.Vec3.from_arr(o)
-    let d3 = ba_commands.math.Vec3.from_arr(d)
+    let lo = affine_inv_point(mesh.world, o)
+    let ld = affine_inv_dir(mesh.world, d)
+    let o3 = ba_commands.math.Vec3.from_arr(lo)
+    let d3 = ba_commands.math.Vec3.from_arr(ld)
     if !ba_commands.math.Bvh.ray_any(mesh.bvh, o3, d3, 0.0f64, t_max) {
         return out
     }
-    let lo = affine_inv_point(mesh.world, o)
-    let ld = affine_inv_dir(mesh.world, d)
     for ti in 0..mesh.tris.len() {
         let tri = mesh.tris[ti]
         let a = mesh_vert(mesh, tri[0])

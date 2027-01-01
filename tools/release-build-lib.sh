@@ -131,9 +131,9 @@ EOF
   export BLOOD_CC="$cc_wrap_dir/cc"
 fi
 
-frozen_args=()
+blood_args=(--no-color)
 if [ "${BLOOD_OFFLINE:-}" = "1" ] || [ "${BLOOD_OFFLINE:-}" = "true" ] || [ "${BLOOD_FROZEN:-}" = "1" ]; then
-  frozen_args=(--frozen)
+  blood_args+=(--frozen)
 fi
 if [ -f "$root/package.lock" ] && [ "${BLOOD_OFFLINE:-}" != "1" ] && [ "${BLOOD_OFFLINE:-}" != "true" ]; then
   echo "[release-build-lib] fetching locked Blood packages"
@@ -147,7 +147,7 @@ mkdir -p "$pkg/lib/pkgconfig" "$pkg/include" "$pkg/bindings/blood"
 echo "[release-build-lib] building blood/ba-ffi -> $pkg/lib/$lib"
 (
   cd "$root"
-  BAKU_LINK_SONAME=libba_ffi.so "$blood_bin" --no-color "${frozen_args[@]}" build blood/ba-ffi --emit cdylib --release -o "$pkg/lib/$lib"
+  BAKU_LINK_SONAME=libba_ffi.so "$blood_bin" "${blood_args[@]}" build blood/ba-ffi --emit cdylib --release -o "$pkg/lib/$lib"
 )
 [ -f "$pkg/lib/$lib" ] || die "missing built library: $pkg/lib/$lib"
 if [ "$PLATFORM" = darwin-arm64 ]; then

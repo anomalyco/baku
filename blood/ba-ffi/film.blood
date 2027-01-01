@@ -65,7 +65,8 @@ priv fn film_key3_eval(keys: [Keyframe3], frame: u32, mode: u32) -> [f32; 3] {
     let lo = keys[lo_i].value
     let hi = keys[hi_i].value
     let raw = (frame - lo_f).to_f32() / (hi_f - lo_f).to_f32()
-    let u = match mode {
+    let kmode = if keys[lo_i].interp <= BA_INTERP_STEP { keys[lo_i].interp } else { mode }
+    let u = match kmode {
         BA_INTERP_STEP => 0.0f32,
         BA_INTERP_BEZIER => film_hermite(raw),
         _ => raw,
@@ -155,34 +156,52 @@ priv fn film_pairs3_eval(keys: [(u32, [f32; 3])], frame: u32, mode: u32) -> [f32
     Vec3.lerp(Vec3.from_arr(lo), Vec3.from_arr(hi), u).to_arr()
 }
 
-priv fn film_key3_set(mut keys: Vec<Keyframe3>, frame: u32, value: [f32; 3], interp: u32) {
+priv fn film_key3_set(mut keys: Vec<Keyframe3>, frame: u32, value: [f32; 3]) {
+    let ins: u64 = keys.len()
+    let placed = false
     for i in 0u64..keys.len() {
         if keys[i].frame == frame {
-            keys[i] = Keyframe3 { frame: frame, value: value, interp: interp }
+            keys[i] = Keyframe3 { frame: frame, value: value, interp: BA_INTERP_LINEAR }
             return
         }
+        if keys[i].frame > frame && !placed {
+            ins = i
+            placed = true
+        }
     }
-    keys.push(Keyframe3 { frame: frame, value: value, interp: interp })
+    let _ = keys.insert(ins, Keyframe3 { frame: frame, value: value, interp: BA_INTERP_LINEAR }) ?? ()
 }
 
 priv fn film_pair1_set(mut keys: Vec<(u32, f32)>, frame: u32, value: f32) {
+    let ins: u64 = keys.len()
+    let placed = false
     for i in 0u64..keys.len() {
         if keys[i].0 == frame {
             keys[i] = (frame, value)
             return
         }
+        if keys[i].0 > frame && !placed {
+            ins = i
+            placed = true
+        }
     }
-    keys.push((frame, value))
+    let _ = keys.insert(ins, (frame, value)) ?? ()
 }
 
 priv fn film_pair3_set(mut keys: Vec<(u32, [f32; 3])>, frame: u32, value: [f32; 3]) {
+    let ins: u64 = keys.len()
+    let placed = false
     for i in 0u64..keys.len() {
         if keys[i].0 == frame {
             keys[i] = (frame, value)
             return
         }
+        if keys[i].0 > frame && !placed {
+            ins = i
+            placed = true
+        }
     }
-    keys.push((frame, value))
+    let _ = keys.insert(ins, (frame, value)) ?? ()
 }
 
 priv fn film_prop_get_u32(st: SceneState, key: str) -> Option<u32> {
@@ -380,12 +399,18 @@ priv fn film_active_camera_idx(st: SceneState) -> Option<u64> {
     .None
 }
 
-priv fn film_main_camera_idx(mut st: SceneState) -> u64 {
+priv fn film_main_camera_idx(mut st: SceneState) -> u64 fails { FfiError } {
     if film_active_camera_idx(st) is .Some(ci) { return ci }
-    if !st.cameras.is_empty() { return 0u64 }
-    let data = film_make_camera_data(0u32, "Camera", film_default_cam())
+    if !st.cameras.is_empty() {
+        if st.active_camera is .None {
+            st.active_camera = .Some(st.cameras[0u64].id)
+        }
+        return 0u64
+    }
+    let cid = st.alloc_id()?
+    let data = film_make_camera_data(cid, "Camera", film_default_cam())
     st.cameras.push(move data)
-    st.active_camera = .Some(0u32)
+    st.active_camera = .Some(cid)
     st.edited = true
     0u64
 }
@@ -514,7 +539,7 @@ priv fn film_push_light(mut st: SceneState, raw: BaLight) -> u32 fails { FfiErro
     let n = st.lights.len()
     if n > std.u32.MAX.to_u64() { fail err_invalid("light count overflow") }
     let ordinal = n.to_u32()
-    let id = if st.is_engine { st.alloc_id()? } else { ordinal }
+    let id = st.alloc_id()?
     let name = if ordinal == 0u32 { "Light" } else { "Light.$ordinal" }
     let data = film_light_from_raw(id, name, pose, l)
     st.lights.push(move data)
@@ -939,12 +964,6 @@ priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
         locals.push(local)
         st.objects[oi].transform = local
     }
-    for oi in 0u64..st.objects.len() {
-        if st.objects[oi].parent is .Some(_) {
-            let wm = film_world_matrix_from_locals(st, locals.view_of(), oi)?
-            st.objects[oi].transform = film_transform_from_mat4(wm)
-        }
-    }
     let cids = Vec.new<u32>()
     for oi in 0u64..st.objects.len() {
         if !st.objects[oi].constraints.is_empty() {
@@ -1010,10 +1029,35 @@ priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
         }
     }
     if !st.shots.is_empty() || !st.cameras.is_empty() {
-        let ci = film_main_camera_idx(mut st)
         let shot_opt = film_shot_latest_idx(st, frame)
+        let shot_sel: Option<u64> = match shot_opt {
+            .Some(si) => .Some(si),
+            .None => {
+                let found = false
+                let first_f: u32 = 0u32
+                let first_i: u64 = 0u64
+                for i in 0u64..st.shots.len() {
+                    if !found || st.shots[i].frame < first_f {
+                        found = true
+                        first_f = st.shots[i].frame
+                        first_i = i
+                    }
+                }
+                if found { .Some(first_i) } else { .None }
+            },
+        }
+        let ci = match shot_sel {
+            .Some(si) => match st.find_camera_idx(st.shots[si].camera_id) {
+                .Some(ci_x) => ci_x,
+                .None => film_main_camera_idx(mut st)?,
+            },
+            .None => film_main_camera_idx(mut st)?,
+        }
+        if shot_sel is .Some(_) {
+            st.active_camera = .Some(st.cameras[ci].id)
+        }
         let cur = st.cameras[ci].cam
-        let base = if shot_opt is .Some(si) { st.shots[si].camera } else { cur }
+        let base = if shot_sel is .Some(si) { st.shots[si].camera } else { cur }
         let mode = film_cam_interp(st)
         let kl = st.cameras[ci].keys_loc.clone()
         let kt = st.cameras[ci].keys_target.clone()
@@ -1036,7 +1080,7 @@ priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
             }
         }
         if !pose_ok {
-            if shot_opt is .Some(si) {
+            if shot_sel is .Some(si) {
                 let sc = st.shots[si].camera
                 let sp = film_aim(sc.eye, sc.target)?
                 pose = sp
@@ -1077,14 +1121,14 @@ priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
         let klen = st.cameras[ci].keys_lens.clone()
         if !klen.is_empty() {
             st.cameras[ci].cam.lens_mm = film_pairs1_eval(klen.view_of(), frame, mode)
-        } else if shot_opt is .Some(si) {
+        } else if shot_sel is .Some(si) {
             st.cameras[ci].cam.lens_mm = st.shots[si].camera.lens_mm
         }
         let kfoc = st.cameras[ci].keys_focus.clone()
         let kfst = st.cameras[ci].keys_fstop.clone()
         if !kfoc.is_empty() || !kfst.is_empty() {
-            let base_focus = if shot_opt is .Some(si) { st.shots[si].camera.focus_m } else { st.cameras[ci].cam.focus_m }
-            let base_fstop = if shot_opt is .Some(si) { st.shots[si].camera.fstop } else { st.cameras[ci].cam.fstop }
+            let base_focus = if shot_sel is .Some(si) { st.shots[si].camera.focus_m } else { st.cameras[ci].cam.focus_m }
+            let base_fstop = if shot_sel is .Some(si) { st.shots[si].camera.fstop } else { st.cameras[ci].cam.fstop }
             let focus = if !kfoc.is_empty() { film_pairs1_eval(kfoc.view_of(), frame, mode) } else { base_focus }
             let fstop = if !kfst.is_empty() { film_pairs1_eval(kfst.view_of(), frame, mode) } else { base_fstop }
             st.cameras[ci].cam.focus_m = focus
@@ -1092,7 +1136,7 @@ priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
             st.cameras[ci].dof_enabled = focus != 0.0f32
             st.cameras[ci].dof_distance = focus
             st.cameras[ci].dof_fstop = fstop
-        } else if shot_opt is .Some(si) {
+        } else if shot_sel is .Some(si) {
             let sc = st.shots[si].camera
             st.cameras[ci].cam.focus_m = sc.focus_m
             st.cameras[ci].cam.fstop = sc.fstop
@@ -1102,7 +1146,7 @@ priv fn film_eval_scene_at(mut st: SceneState, frame: u32) fails { FfiError } {
         }
         if film_cam_shutter_get(st) is .Some(sh) {
             if sh > 0.0f32 { st.cameras[ci].cam.shutter = sh }
-        } else if shot_opt is .Some(si) {
+        } else if shot_sel is .Some(si) {
             st.cameras[ci].cam.shutter = st.shots[si].camera.shutter
         }
     }
@@ -1200,37 +1244,25 @@ priv fn film_geo_box(a: f32, b: f32, c: f32) -> film_geo {
     let hx = a * 0.5f32
     let hy = b * 0.5f32
     let hz = c * 0.5f32
-    g.positions.push([-hx, -hy, -hz])
-    g.positions.push([hx, -hy, -hz])
-    g.positions.push([hx, hy, -hz])
-    g.positions.push([-hx, hy, -hz])
-    g.positions.push([-hx, -hy, hz])
-    g.positions.push([hx, -hy, hz])
-    g.positions.push([hx, hy, hz])
-    g.positions.push([-hx, hy, hz])
-    g.face_offsets.push(0u32)
-    let tris: [u32; 36] = [
-        0u32, 3u32, 2u32, 0u32, 2u32, 1u32,
-        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
-        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
-        3u32, 7u32, 6u32, 3u32, 6u32, 2u32,
-        0u32, 4u32, 7u32, 0u32, 7u32, 3u32,
-        1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
-    ]
-    let ti: u64 = 0u64
-    while ti < 12u64 {
-        let a0 = tris[ti * 3u64]
-        let b0 = tris[ti * 3u64 + 1u64]
-        let c0 = tris[ti * 3u64 + 2u64]
-        g.indices.push(a0)
-        g.indices.push(b0)
-        g.indices.push(c0)
-        g.corner_verts.push(a0)
-        g.corner_verts.push(b0)
-        g.corner_verts.push(c0)
-        g.face_offsets.push(((ti + 1u64) * 3u64).to_u32())
-        ti += 1u64
-    }
+    let inv = 1.0f32 / std.f32.sqrt(3.0f32)
+    let v0 = film_geo_vertex(mut g, [-hx, -hy, -hz], [-inv, -inv, -inv])
+    let v1 = film_geo_vertex(mut g, [hx, -hy, -hz], [inv, -inv, -inv])
+    let v2 = film_geo_vertex(mut g, [hx, hy, -hz], [inv, inv, -inv])
+    let v3 = film_geo_vertex(mut g, [-hx, hy, -hz], [-inv, inv, -inv])
+    let v4 = film_geo_vertex(mut g, [-hx, -hy, hz], [-inv, -inv, inv])
+    let v5 = film_geo_vertex(mut g, [hx, -hy, hz], [inv, -inv, inv])
+    let v6 = film_geo_vertex(mut g, [hx, hy, hz], [inv, inv, inv])
+    let v7 = film_geo_vertex(mut g, [-hx, hy, hz], [-inv, inv, inv])
+    let u0: [f32; 2] = [0.0f32, 0.0f32]
+    let u1: [f32; 2] = [1.0f32, 0.0f32]
+    let u2: [f32; 2] = [1.0f32, 1.0f32]
+    let u3: [f32; 2] = [0.0f32, 1.0f32]
+    film_geo_quad_poly(mut g, v1, v2, v6, v5, u0, u1, u2, u3)
+    film_geo_quad_poly(mut g, v4, v7, v3, v0, u0, u1, u2, u3)
+    film_geo_quad_poly(mut g, v2, v3, v7, v6, u0, u1, u2, u3)
+    film_geo_quad_poly(mut g, v0, v1, v5, v4, u0, u1, u2, u3)
+    film_geo_quad_poly(mut g, v4, v5, v6, v7, u0, u1, u2, u3)
+    film_geo_quad_poly(mut g, v3, v2, v1, v0, u0, u1, u2, u3)
     g
 }
 
@@ -1338,9 +1370,7 @@ priv fn film_geo_cylinder(r: f32, h: f32, segments: u32) -> film_geo {
     let g = film_geo_new()
     let hz = h * 0.5f32
     let segs = segments
-    let tc = film_geo_vertex(mut g, [0.0f32, 0.0f32, hz], [0.0f32, 0.0f32, 1.0f32])
-    let bc = film_geo_vertex(mut g, [0.0f32, 0.0f32, -hz], [0.0f32, 0.0f32, -1.0f32])
-    let top_start = 2u32
+    let top_start = 0u32
     let j: u32 = 0u32
     while j < segs {
         let ang = 2.0f32 * film_PI * j.to_f32() / segs.to_f32()
@@ -1364,14 +1394,6 @@ priv fn film_geo_cylinder(r: f32, h: f32, segments: u32) -> film_geo {
     while j2 < segs {
         let jn = j2 + 1u32
         let jm = if jn == segs { 0u32 } else { jn }
-        let a0 = 2.0f32 * film_PI * j2.to_f32() / segs.to_f32()
-        let a1 = 2.0f32 * film_PI * jn.to_f32() / segs.to_f32()
-        let s0 = std.f32.sin_cos(a0)
-        let s1 = std.f32.sin_cos(a1)
-        let c0 = s0.1
-        let sn0 = s0.0
-        let c1 = s1.1
-        let sn1 = s1.0
         let u0 = j2.to_f32() / segs.to_f32()
         let u1 = jn.to_f32() / segs.to_f32()
         let t0 = top_start + j2
@@ -1380,12 +1402,26 @@ priv fn film_geo_cylinder(r: f32, h: f32, segments: u32) -> film_geo {
         let b1 = bot_start + jm
         film_geo_tri_uv(mut g, b0, b1, t1, [u0, 0.0f32], [u1, 0.0f32], [u1, 1.0f32])
         film_geo_tri_uv(mut g, b0, t1, t0, [u0, 0.0f32], [u1, 1.0f32], [u0, 1.0f32])
-        let p0: [f32; 2] = [0.5f32 + 0.5f32 * c0, 0.5f32 + 0.5f32 * sn0]
-        let p1: [f32; 2] = [0.5f32 + 0.5f32 * c1, 0.5f32 + 0.5f32 * sn1]
-        let center: [f32; 2] = [0.5f32, 0.5f32]
-        film_geo_tri_uv(mut g, tc, t0, t1, center, p0, p1)
-        film_geo_tri_uv(mut g, bc, b1, b0, center, p1, p0)
         j2 += 1u32
+    }
+    let k: u32 = 1u32
+    while k + 1u32 < segs {
+        let a0 = 2.0f32 * film_PI * k.to_f32() / segs.to_f32()
+        let a1 = 2.0f32 * film_PI * (k + 1u32).to_f32() / segs.to_f32()
+        let s0 = std.f32.sin_cos(a0)
+        let s1 = std.f32.sin_cos(a1)
+        let p0: [f32; 2] = [0.5f32 + 0.5f32 * s0.1, 0.5f32 + 0.5f32 * s0.0]
+        let p1: [f32; 2] = [0.5f32 + 0.5f32 * s1.1, 0.5f32 + 0.5f32 * s1.0]
+        let pfirst: [f32; 2] = [1.0f32, 0.5f32]
+        let tfirst = top_start
+        let bfirst = bot_start
+        let tk = top_start + k
+        let tk1 = top_start + k + 1u32
+        let bk = bot_start + k
+        let bk1 = bot_start + k + 1u32
+        film_geo_tri_uv(mut g, tfirst, tk, tk1, pfirst, p0, p1)
+        film_geo_tri_uv(mut g, bfirst, bk1, bk, pfirst, p1, p0)
+        k += 1u32
     }
     g
 }
@@ -1395,8 +1431,7 @@ priv fn film_geo_cone(r: f32, h: f32, segments: u32) -> film_geo {
     let hz = h * 0.5f32
     let segs = segments
     let apex = film_geo_vertex(mut g, [0.0f32, 0.0f32, hz], [0.0f32, 0.0f32, 1.0f32])
-    let bc = film_geo_vertex(mut g, [0.0f32, 0.0f32, -hz], [0.0f32, 0.0f32, -1.0f32])
-    let ring_start = 2u32
+    let ring_start = 1u32
     let j: u32 = 0u32
     while j < segs {
         let ang = 2.0f32 * film_PI * j.to_f32() / segs.to_f32()
@@ -1411,25 +1446,28 @@ priv fn film_geo_cone(r: f32, h: f32, segments: u32) -> film_geo {
     while j2 < segs {
         let jn = j2 + 1u32
         let jm = if jn == segs { 0u32 } else { jn }
-        let a0 = 2.0f32 * film_PI * j2.to_f32() / segs.to_f32()
-        let a1 = 2.0f32 * film_PI * jn.to_f32() / segs.to_f32()
-        let s0 = std.f32.sin_cos(a0)
-        let s1 = std.f32.sin_cos(a1)
-        let c0 = s0.1
-        let sn0 = s0.0
-        let c1 = s1.1
-        let sn1 = s1.0
         let u0 = j2.to_f32() / segs.to_f32()
         let u1 = jn.to_f32() / segs.to_f32()
         let um = (j2.to_f32() + 0.5f32) / segs.to_f32()
         let b0 = ring_start + j2
         let b1 = ring_start + jm
         film_geo_tri_uv(mut g, b0, b1, apex, [u0, 0.0f32], [u1, 0.0f32], [um, 1.0f32])
-        let p0: [f32; 2] = [0.5f32 + 0.5f32 * c0, 0.5f32 + 0.5f32 * sn0]
-        let p1: [f32; 2] = [0.5f32 + 0.5f32 * c1, 0.5f32 + 0.5f32 * sn1]
-        let center: [f32; 2] = [0.5f32, 0.5f32]
-        film_geo_tri_uv(mut g, bc, b1, b0, center, p1, p0)
         j2 += 1u32
+    }
+    let k: u32 = 1u32
+    while k + 1u32 < segs {
+        let a0 = 2.0f32 * film_PI * k.to_f32() / segs.to_f32()
+        let a1 = 2.0f32 * film_PI * (k + 1u32).to_f32() / segs.to_f32()
+        let s0 = std.f32.sin_cos(a0)
+        let s1 = std.f32.sin_cos(a1)
+        let p0: [f32; 2] = [0.5f32 + 0.5f32 * s0.1, 0.5f32 + 0.5f32 * s0.0]
+        let p1: [f32; 2] = [0.5f32 + 0.5f32 * s1.1, 0.5f32 + 0.5f32 * s1.0]
+        let pfirst: [f32; 2] = [1.0f32, 0.5f32]
+        let bfirst = ring_start
+        let bk = ring_start + k
+        let bk1 = ring_start + k + 1u32
+        film_geo_tri_uv(mut g, bfirst, bk1, bk, pfirst, p1, p0)
+        k += 1u32
     }
     g
 }
@@ -2034,7 +2072,7 @@ priv fn film_scene_render_inner(
         snap.frame_current = frame.to_i32()
         if cfg.shutter > 0.0f32 {
             film_cam_shutter_set(mut snap, cfg.shutter)
-            let ci = film_main_camera_idx(mut snap)
+            let ci = film_main_camera_idx(mut snap)?
             snap.cameras[ci].cam.shutter = cfg.shutter
             snap.cameras[ci].shutter = cfg.shutter
         }
@@ -2139,11 +2177,7 @@ priv fn film_scene_primitive_inner(mut st: SceneState, name: str, kind: u32, a: 
     }
     let final_name = name.clone()
     if film_live_name_used(st, name) {
-        if st.is_engine {
-            final_name = film_unique_name(st, name)
-        } else {
-            fail err_invalid("invalid or duplicate mesh name")
-        }
+        fail err_invalid("invalid or duplicate mesh name")
     }
     let geo = film_primitive_geometry(kind, a, b, c, segments)?
     let oid = st.alloc_obj_id()?
@@ -2223,21 +2257,18 @@ priv fn film_scene_pose_inner(mut st: SceneState, mesh_id: u32, channel: u32, fr
         },
         BA_KEY_LOCATION => {
             let keys = st.objects[oi].keys_loc.clone()
-            let interp = film_obj_interp_channel(st, oi, 1u32)
-            film_key3_set(mut keys, frame, v, interp)
+            film_key3_set(mut keys, frame, v)
             st.objects[oi].keys_loc = keys
         },
         BA_KEY_ROTATION => {
             let keys = st.objects[oi].keys_rot.clone()
-            let interp = film_obj_interp_channel(st, oi, 2u32)
-            film_key3_set(mut keys, frame, v, interp)
+            film_key3_set(mut keys, frame, v)
             st.objects[oi].keys_rot = keys
         },
         5u32 => {
             if film_zero_scale_reject(v) { fail err_invalid("unknown pose channel or zero scale") }
             let keys = st.objects[oi].keys_scale.clone()
-            let interp = film_obj_interp_channel(st, oi, 3u32)
-            film_key3_set(mut keys, frame, v, interp)
+            film_key3_set(mut keys, frame, v)
             st.objects[oi].keys_scale = keys
         },
         _ => fail err_invalid("unknown pose channel or zero scale"),
@@ -2307,6 +2338,28 @@ priv fn film_anim_set_interpolation_inner(mut st: SceneState, id: u32, channel: 
     } else {
         let mi = film_mesh_index(st, id)?
         let mid = st.meshes[mi].id
+        let .Some(oi) = st.find_object_idx(id) else { fail err_invalid("unknown object id $id") }
+        if channel == 0u32 || channel == 1u32 {
+            let keys = st.objects[oi].keys_loc.clone()
+            for i in 0u64..keys.len() {
+                keys[i].interp = mode
+            }
+            st.objects[oi].keys_loc = keys
+        }
+        if channel == 0u32 || channel == 2u32 {
+            let keys = st.objects[oi].keys_rot.clone()
+            for i in 0u64..keys.len() {
+                keys[i].interp = mode
+            }
+            st.objects[oi].keys_rot = keys
+        }
+        if channel == 0u32 || channel == 3u32 {
+            let keys = st.objects[oi].keys_scale.clone()
+            for i in 0u64..keys.len() {
+                keys[i].interp = mode
+            }
+            st.objects[oi].keys_scale = keys
+        }
         let k = "film.interp.$mid.$channel"
         film_prop_set_u8(mut st, k, mode.to_u8())
     }
@@ -2696,32 +2749,305 @@ pub fn impl_ba_scene_world_hdri_ex(scene: u64, path: u64, strength: f32, rotatio
     }
 }
 
+priv fn film_live_camera_name_used(st: SceneState, name: str) -> bool {
+    for i in 0u64..st.cameras.len() {
+        if st.cameras[i].name == name { return true }
+    }
+    false
+}
+
+priv fn film_unique_camera_name(st: SceneState, base: str) -> str {
+    if !film_live_camera_name_used(st, base) { return base.clone() }
+    let n: u32 = 1u32
+    while true {
+        let cand = format_suffix_3(base.clone(), n)
+        if !film_live_camera_name_used(st, cand) { return cand }
+        n += 1u32
+    }
+    base.clone()
+}
+
+priv fn film_remove_shots_at_frame(mut st: SceneState, frame: u32) {
+    let out = Vec.new<ShotMarker>()
+    for i in 0u64..st.shots.len() {
+        if st.shots[i].frame != frame { out.push(st.shots[i].clone()) }
+    }
+    st.shots = out
+}
+
+priv fn film_remove_beats_at_frame(mut st: SceneState, frame: u32) {
+    let out = Vec.new<BeatMarker>()
+    for i in 0u64..st.beats.len() {
+        if st.beats[i].frame != frame { out.push(st.beats[i].clone()) }
+    }
+    st.beats = out
+}
+
+priv fn film_remove_camera_key_at(mut st: SceneState, cam_id: u32, frame: u32) {
+    let .Some(ci) = st.find_camera_idx(cam_id) else { return }
+    let kl = st.cameras[ci].keys_loc.clone()
+    let ol = Vec.new<(u32, [f32; 3])>()
+    for k in kl { if k.0 != frame { ol.push(k) } }
+    st.cameras[ci].keys_loc = ol
+    let kt = st.cameras[ci].keys_target.clone()
+    let ot = Vec.new<(u32, [f32; 3])>()
+    for k in kt { if k.0 != frame { ot.push(k) } }
+    st.cameras[ci].keys_target = ot
+    let klens = st.cameras[ci].keys_lens.clone()
+    let olens = Vec.new<(u32, f32)>()
+    for k in klens { if k.0 != frame { olens.push(k) } }
+    st.cameras[ci].keys_lens = olens
+    let kfoc = st.cameras[ci].keys_focus.clone()
+    let ofoc = Vec.new<(u32, f32)>()
+    for k in kfoc { if k.0 != frame { ofoc.push(k) } }
+    st.cameras[ci].keys_focus = ofoc
+    let kfst = st.cameras[ci].keys_fstop.clone()
+    let ofst = Vec.new<(u32, f32)>()
+    for k in kfst { if k.0 != frame { ofst.push(k) } }
+    st.cameras[ci].keys_fstop = ofst
+}
+
+priv fn film_camera_has_keys(st: SceneState, ci: u64) -> bool {
+    !st.cameras[ci].keys_loc.is_empty() || !st.cameras[ci].keys_target.is_empty()
+        || !st.cameras[ci].keys_lens.is_empty() || !st.cameras[ci].keys_focus.is_empty()
+        || !st.cameras[ci].keys_fstop.is_empty()
+}
+
+priv fn film_apply_camera_spec(mut st: SceneState, ci: u64, c: BaCamera, pose: Transform) fails { FfiError } {
+    let effective = if c.shutter_open != 0.0f32 || c.shutter_close != 0.0f32 {
+        c.shutter_close - c.shutter_open
+    } else {
+        c.shutter
+    }
+    st.cameras[ci].cam = c
+    st.cameras[ci].dof_enabled = c.focus_m != 0.0f32
+    st.cameras[ci].dof_distance = c.focus_m
+    st.cameras[ci].dof_fstop = c.fstop
+    st.cameras[ci].shutter = effective
+    let cam_id = st.cameras[ci].id
+    film_sync_camera_object(mut st, cam_id, pose)?
+    st.edited = true
+}
+
+priv fn film_create_shot_camera(mut st: SceneState, frame: u32, name: str) -> (u64, u32) fails { FfiError } {
+    let base_name = if name.is_empty() {
+        "ShotCamera_${frame}".clone()
+    } else if film_live_name_used(st, name) {
+        "Camera_${name}".clone()
+    } else {
+        name.clone()
+    }
+    let cname = film_unique_camera_name(st, base_name)
+    let cid = st.alloc_id()?
+    let data = film_make_camera_data(cid, cname, film_default_cam())
+    st.cameras.push(move data)
+    let ci = st.cameras.len() - 1u64
+    (ci, cid)
+}
+
+priv fn film_marker_camera_id_at(st: SceneState, frame_i: i32) -> Option<u32> {
+    let has_any = false
+    let first_f: u32 = 0u32
+    let first_cid: u32 = BA_INVALID_ID
+    let found = false
+    let best_f: u32 = 0u32
+    let best_cid: u32 = BA_INVALID_ID
+    for i in 0u64..st.shots.len() {
+        let cid = st.shots[i].camera_id
+        if st.find_camera_idx(cid) is .None { continue }
+        let hidden = false
+        let has_obj = false
+        for oi in 0u64..st.objects.len() {
+            if st.objects[oi].kind == BA_OBJ_CAMERA {
+                if st.objects[oi].data_id is .Some(did) {
+                    if did == cid {
+                        has_obj = true
+                        if st.objects[oi].hidden_render { hidden = true }
+                    }
+                }
+            }
+        }
+        if hidden || !has_obj { continue }
+        let f = st.shots[i].frame
+        if !has_any || f < first_f {
+            first_f = f
+            first_cid = cid
+        }
+        has_any = true
+        if f.to_i64() <= frame_i.to_i64() {
+            if !found || f > best_f {
+                found = true
+                best_f = f
+                best_cid = cid
+            }
+        }
+    }
+    if !has_any { return .None }
+    if found { return .Some(best_cid) }
+    .Some(first_cid)
+}
+
 priv fn film_scene_shot_inner(mut st: SceneState, frame: u32, name: str, c: BaCamera) fails { FfiError } {
+    if frame > 1048574u32 { fail err_invalid("frame outside scene limits") }
     film_interval_check(c.shutter, c.shutter_open, c.shutter_close)?
+    if !film_finite3(c.eye) || !film_finite3(c.target) {
+        fail err_invalid("nonfinite camera position or target")
+    }
     if c.continuous > 1u32 || !film_nonneg1(c.lens_mm) || !film_nonneg1(c.focus_m) || !film_nonneg1(c.fstop)
         || c.lens_mm == 0.0f32 || (c.focus_m == 0.0f32) != (c.fstop == 0.0f32) {
         fail err_invalid("invalid lens or DOF")
     }
     let pose = film_aim(c.eye, c.target)?
-    let ci = film_main_camera_idx(mut st)
-    let cam_id = st.cameras[ci].id
-    st.cameras[ci].cam = c
-    st.cameras[ci].dof_enabled = c.focus_m != 0.0f32
-    st.cameras[ci].dof_distance = c.focus_m
-    st.cameras[ci].dof_fstop = c.fstop
-    film_sync_camera_object(mut st, cam_id, pose)?
-    let found = for i in 0u64..st.shots.len() {
-        if st.shots[i].frame == frame {
-            st.shots[i].name = name.clone()
-            st.shots[i].camera_id = cam_id
-            st.shots[i].camera = c
-            break true
+    let mut_cam_id: u32 = BA_INVALID_ID
+    let mut_ci: u64 = 0u64
+    if c.continuous == 1u32 {
+        let prev_found_le = false
+        let prev_le_f: u32 = 0u32
+        let prev_le_idx: u64 = 0u64
+        let min_found = false
+        let min_f: u32 = 0u32
+        let min_idx: u64 = 0u64
+        for i in 0u64..st.shots.len() {
+            if st.shots[i].frame == frame { continue }
+            let cid = st.shots[i].camera_id
+            if st.find_camera_idx(cid) is .None { continue }
+            let f = st.shots[i].frame
+            if !min_found || f < min_f {
+                min_found = true
+                min_f = f
+                min_idx = i
+            }
+            if f < frame {
+                if !prev_found_le || f > prev_le_f {
+                    prev_found_le = true
+                    prev_le_f = f
+                    prev_le_idx = i
+                }
+            }
         }
-    } else { false }
-    if !found {
-        st.shots.push(ShotMarker { frame: frame, name: name.clone(), camera_id: cam_id, camera: c })
+        let prev_opt: Option<u64> = if prev_found_le {
+            .Some(prev_le_idx)
+        } else if min_found {
+            .Some(min_idx)
+        } else {
+            .None
+        }
+        if prev_opt is .Some(pi) {
+            let prev_cam = st.shots[pi].camera_id
+            let prev_f = st.shots[pi].frame
+            let .Some(pci) = st.find_camera_idx(prev_cam) else {
+                fail err_invalid("camera object has no data")
+            }
+            if !film_camera_has_keys(st, pci) {
+                let oldc = st.cameras[pci].cam
+                let kl = st.cameras[pci].keys_loc.clone()
+                film_pair3_set(mut kl, prev_f, oldc.eye)
+                st.cameras[pci].keys_loc = kl
+                let kt = st.cameras[pci].keys_target.clone()
+                film_pair3_set(mut kt, prev_f, oldc.target)
+                st.cameras[pci].keys_target = kt
+                let klens = st.cameras[pci].keys_lens.clone()
+                film_pair1_set(mut klens, prev_f, oldc.lens_mm)
+                st.cameras[pci].keys_lens = klens
+                let kfoc = st.cameras[pci].keys_focus.clone()
+                film_pair1_set(mut kfoc, prev_f, oldc.focus_m)
+                st.cameras[pci].keys_focus = kfoc
+                let kfst = st.cameras[pci].keys_fstop.clone()
+                film_pair1_set(mut kfst, prev_f, oldc.fstop)
+                st.cameras[pci].keys_fstop = kfst
+            }
+            mut_ci = pci
+            mut_cam_id = prev_cam
+        } else {
+            mut_ci = film_main_camera_idx(mut st)?
+            mut_cam_id = st.cameras[mut_ci].id
+        }
+        film_apply_camera_spec(mut st, mut_ci, c, pose)?
+        let kl = st.cameras[mut_ci].keys_loc.clone()
+        film_pair3_set(mut kl, frame, c.eye)
+        st.cameras[mut_ci].keys_loc = kl
+        let kt = st.cameras[mut_ci].keys_target.clone()
+        film_pair3_set(mut kt, frame, c.target)
+        st.cameras[mut_ci].keys_target = kt
+        let klens = st.cameras[mut_ci].keys_lens.clone()
+        film_pair1_set(mut klens, frame, c.lens_mm)
+        st.cameras[mut_ci].keys_lens = klens
+        let kfoc = st.cameras[mut_ci].keys_focus.clone()
+        film_pair1_set(mut kfoc, frame, c.focus_m)
+        st.cameras[mut_ci].keys_focus = kfoc
+        let kfst = st.cameras[mut_ci].keys_fstop.clone()
+        film_pair1_set(mut kfst, frame, c.fstop)
+        st.cameras[mut_ci].keys_fstop = kfst
+    } else {
+        let same_cam_excl: Option<u32> = .None
+        let has_other = false
+        for i in 0u64..st.shots.len() {
+            if st.shots[i].frame == frame {
+                let cid = st.shots[i].camera_id
+                if st.find_camera_idx(cid) is .Some(_) {
+                    let used_other = false
+                    for j in 0u64..st.shots.len() {
+                        if st.shots[j].frame != frame && st.shots[j].camera_id == cid {
+                            used_other = true
+                        }
+                    }
+                    if !used_other && same_cam_excl is .None {
+                        same_cam_excl = .Some(cid)
+                    }
+                }
+            } else if st.find_camera_idx(st.shots[i].camera_id) is .Some(_) {
+                has_other = true
+            }
+        }
+        if same_cam_excl is .Some(cid) {
+            let .Some(ci_x) = st.find_camera_idx(cid) else {
+                fail err_invalid("camera object has no data")
+            }
+            mut_ci = ci_x
+            mut_cam_id = cid
+        } else if !has_other {
+            mut_ci = film_main_camera_idx(mut st)?
+            mut_cam_id = st.cameras[mut_ci].id
+        } else {
+            let pair = film_create_shot_camera(mut st, frame, name)?
+            mut_ci = pair.0
+            mut_cam_id = pair.1
+        }
+        film_apply_camera_spec(mut st, mut_ci, c, pose)?
     }
-    st.active_camera = .Some(cam_id)
+    let effective = if c.shutter_open != 0.0f32 || c.shutter_close != 0.0f32 {
+        c.shutter_close - c.shutter_open
+    } else {
+        c.shutter
+    }
+    if effective > 0.0f32 {
+        film_cam_shutter_set(mut st, effective)
+    }
+    let old_cam_id: u32 = BA_INVALID_ID
+    for i in 0u64..st.shots.len() {
+        if st.shots[i].frame == frame && old_cam_id == BA_INVALID_ID {
+            old_cam_id = st.shots[i].camera_id
+        }
+    }
+    if old_cam_id != BA_INVALID_ID && old_cam_id != mut_cam_id {
+        film_remove_camera_key_at(mut st, old_cam_id, frame)
+    }
+    film_remove_shots_at_frame(mut st, frame)
+    film_remove_beats_at_frame(mut st, frame)
+    let ins = st.shots.len()
+    let placed = false
+    for i in 0u64..st.shots.len() {
+        if !placed && st.shots[i].frame > frame {
+            ins = i
+            placed = true
+        }
+    }
+    let _ = st.shots.insert(ins, ShotMarker { frame: frame, name: name.clone(), camera_id: mut_cam_id, camera: c }) ?? ()
+    if film_marker_camera_id_at(st, st.frame_current) is .Some(mcid) {
+        st.active_camera = .Some(mcid)
+    } else {
+        st.active_camera = .Some(mut_cam_id)
+    }
     st.edited = true
 }
 
@@ -2737,22 +3063,42 @@ pub fn impl_ba_scene_shot(scene: u64, frame: u32, name: u64, camera: u64) needs 
     }
 }
 
-priv fn film_scene_beat_inner(mut st: SceneState, frame: u32, name: str) {
-    let found = for i in 0u64..st.beats.len() {
-        if st.beats[i].frame == frame {
-            st.beats[i].name = name.clone()
-            break true
+priv fn film_scene_beat_inner(mut st: SceneState, frame: u32, name: str) fails { FfiError } {
+    if frame > 2147483647u32 { fail err_invalid("frame outside scene limits") }
+    if name.is_empty() { fail err_invalid("invalid beat name") }
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0u8 { fail err_invalid("invalid beat name") }
+    }
+    let out_name: str = if name.len() < 64u64 {
+        name.clone()
+    } else {
+        let end = name.floor_char_boundary(63u64)
+        if end == 0u64 { fail err_invalid("invalid beat name") }
+        name[0u64..end].clone()
+    }
+    film_remove_shots_at_frame(mut st, frame)
+    film_remove_beats_at_frame(mut st, frame)
+    let ins = st.beats.len()
+    let placed = false
+    for i in 0u64..st.beats.len() {
+        if !placed && st.beats[i].frame > frame {
+            ins = i
+            placed = true
         }
-    } else { false }
-    if !found { st.beats.push(BeatMarker { frame: frame, name: name.clone() }) }
+    }
+    let _ = st.beats.insert(ins, BeatMarker { frame: frame, name: out_name }) ?? ()
     st.edited = true
 }
 
 pub fn impl_ba_scene_beat(scene: u64, frame: u32, name: u64) needs { FfiOs } fails { FfiError } {
     let beat_name = read_text(name)?
     let (s_idx, s_bid, st) = scene_take(scene)?
-    film_scene_beat_inner(mut st, frame, beat_name)
+    let res = try film_scene_beat_inner(mut st, frame, beat_name)
     scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
 }
 
 priv fn film_scene_light_inner(mut st: SceneState, raw: BaLight) fails { FfiError } {
@@ -2771,7 +3117,7 @@ pub fn impl_ba_scene_light(scene: u64, light: u64) needs { std.Unsafe, FfiOs } f
 }
 
 priv fn film_scene_frame_inner(mut st: SceneState, frame: u32) fails { FfiError } {
-    if frame > 2147483647u32 { fail err_invalid("frame outside scene limits") }
+    if frame > 1048574u32 { fail err_invalid("frame outside scene limits") }
     film_eval_scene_at(mut st, frame)?
     st.frame_current = frame.to_i32()
     st.edited = true
@@ -3200,7 +3546,7 @@ priv fn film_scene_camera_set_ex_inner(mut st: SceneState, c: BaCameraEx) fails 
         || c.near < 0.0f32 || c.far < 0.0f32 || c.aperture_ratio < 0.0f32 {
         fail err_invalid("invalid extended camera optics")
     }
-    let ci = film_main_camera_idx(mut st)
+    let ci = film_main_camera_idx(mut st)?
     st.cameras[ci].ex = .Some(c)
     st.edited = true
 }
@@ -3219,7 +3565,7 @@ pub fn impl_ba_scene_camera_set_ex(scene: u64, cfg: u64) needs { std.Unsafe, Ffi
 priv fn film_camera_key_loc_inner(mut st: SceneState, frame: u32, x: f32, y: f32, z: f32) fails { FfiError } {
     let v = [x, y, z]
     if !film_finite3(v) { fail err_invalid("nonfinite camera location") }
-    let ci = film_main_camera_idx(mut st)
+    let ci = film_main_camera_idx(mut st)?
     let keys = st.cameras[ci].keys_loc.clone()
     film_pair3_set(mut keys, frame, v)
     st.cameras[ci].keys_loc = keys
@@ -3239,7 +3585,7 @@ pub fn impl_ba_camera_key_loc(scene: u64, frame: u32, x: f32, y: f32, z: f32) ne
 priv fn film_camera_key_target_inner(mut st: SceneState, frame: u32, x: f32, y: f32, z: f32) fails { FfiError } {
     let v = [x, y, z]
     if !film_finite3(v) { fail err_invalid("nonfinite camera target") }
-    let ci = film_main_camera_idx(mut st)
+    let ci = film_main_camera_idx(mut st)?
     let keys = st.cameras[ci].keys_target.clone()
     film_pair3_set(mut keys, frame, v)
     st.cameras[ci].keys_target = keys
@@ -3258,7 +3604,7 @@ pub fn impl_ba_camera_key_target(scene: u64, frame: u32, x: f32, y: f32, z: f32)
 
 priv fn film_camera_key_lens_inner(mut st: SceneState, frame: u32, lens_mm: f32) fails { FfiError } {
     if !std.f32.is_finite(lens_mm) || lens_mm <= 0.0f32 { fail err_invalid("camera lens_mm must be positive") }
-    let ci = film_main_camera_idx(mut st)
+    let ci = film_main_camera_idx(mut st)?
     let keys = st.cameras[ci].keys_lens.clone()
     film_pair1_set(mut keys, frame, lens_mm)
     st.cameras[ci].keys_lens = keys
@@ -3279,7 +3625,7 @@ priv fn film_camera_key_dof_inner(mut st: SceneState, frame: u32, focus_m: f32, 
     if !film_nonneg1(focus_m) || !film_nonneg1(fstop) || (focus_m == 0.0f32) != (fstop == 0.0f32) {
         fail err_invalid("invalid camera DOF keyframe")
     }
-    let ci = film_main_camera_idx(mut st)
+    let ci = film_main_camera_idx(mut st)?
     let kf = st.cameras[ci].keys_focus.clone()
     let ks = st.cameras[ci].keys_fstop.clone()
     film_pair1_set(mut kf, frame, focus_m)
@@ -3304,7 +3650,7 @@ priv fn film_camera_set_shutter_inner(mut st: SceneState, shutter: f32) fails { 
         fail err_invalid("camera shutter must be non-negative")
     }
     film_cam_shutter_set(mut st, shutter)
-    let ci = film_main_camera_idx(mut st)
+    let ci = film_main_camera_idx(mut st)?
     st.cameras[ci].cam.shutter = if shutter > 0.0f32 { shutter } else { 0.0f32 }
     st.edited = true
 }

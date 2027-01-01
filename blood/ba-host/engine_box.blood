@@ -1266,7 +1266,21 @@ priv fn eb_update_cmd_response(mut eb: eb_Box, req: ba_protocol.Request, parsed:
                     let b_doc = eb.engine.doc_generation()
                     let b_rev = eb.engine.snapshot().revision
                     let b_touch = eb.state.script_touch_epoch
+                    let permit_opt: Option<str> = if parsed.work_kind == 0u8 {
+                        eb_cloud_permit_for_request(req.clone(), admitted.cmd_name.clone(), admitted.params_val.clone())
+                    } else {
+                        .None
+                    }
+                    let prev_permit = eb.state.active_cloud_permit.clone()
+                    let prev_skip = eb.state.active_cloud_skip_home
+                    eb.state.active_cloud_permit = permit_opt.clone()
+                    eb.state.active_cloud_skip_home = match permit_opt {
+                        .Some(p) => eb_cloud_permit_is_skip_home(p),
+                        .None => false,
+                    }
                     let response = eb_dispatch(mut eb, req, admitted)
+                    eb.state.active_cloud_permit = prev_permit
+                    eb.state.active_cloud_skip_home = prev_skip
                     if eb.engine.doc_generation() != b_doc || eb.engine.snapshot().revision != b_rev || eb.state.script_touch_epoch != b_touch {
                         eb.playback.invalidate()
                     }
@@ -1669,6 +1683,66 @@ priv fn eb_bku1_err_value(id: u32, move e: ba_protocol.CommandError) -> std.json
     hdr
 }
 
+priv fn eb_cloud_permit_hex32(raw: str) -> bool {
+    if raw.len() != 32u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = raw.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn eb_cloud_permit_for_request(
+    req: ba_protocol.Request,
+    admitted_cmd: str,
+    admitted_params: std.json.Value,
+) -> Option<str> {
+    let is_seq = req.cmd == "render.sequence"
+    let is_frame_farm = req.cmd == "render.frame" && ba_commands.jv.bool_or(admitted_params.clone(), "farm", false)
+    if (!is_seq && !is_frame_farm) || admitted_cmd != req.cmd {
+        return .None
+    }
+    if ba_commands.jv.has_non_null(admitted_params, "worker") {
+        return .None
+    }
+    let req_id: str = match req.id.clone() {
+        .Some(v) => v.clone(),
+        .None => return .None,
+    }
+    if std.text.starts_with(req_id.clone(), "cloud-forward:") {
+        let id = req_id[14u64..req_id.len()].clone()
+        if !eb_cloud_permit_hex32(id) {
+            return .None
+        }
+        return .Some("cloud-forward:${id}")
+    }
+    if std.text.starts_with(req_id.clone(), "cloud-only:") {
+        let id = req_id[11u64..req_id.len()].clone()
+        if !eb_cloud_permit_hex32(id) {
+            return .None
+        }
+        return .Some("cloud-only:${id}")
+    }
+    if std.text.starts_with(req_id.clone(), "cloud:") {
+        let id = req_id[6u64..req_id.len()].clone()
+        if !eb_cloud_permit_hex32(id) {
+            return .None
+        }
+        return .Some("cloud:${id}")
+    }
+    .None
+}
+
+priv fn eb_cloud_permit_is_skip_home(raw: str) -> bool {
+    std.text.starts_with(raw.clone(), "cloud-only:") || std.text.starts_with(raw.clone(), "cloud-forward:")
+}
+
 priv fn eb_parse_cloud_permit_ok(raw: str) -> bool {
     if raw.len() == 0u64 {
         return true
@@ -1771,7 +1845,10 @@ priv fn eb_bku1_remote_call(mut eb: eb_Box, call: ba_ui_rpc.Call, id: u32) -> Re
                 .Ok(o) => o
                 .Err(e) => return .Ok(eb_bku1_err_from_command(id, move e)),
             }
-            let pin = eb_minimal_pin(outcome.worker.clone(), outcome.scene_path.clone())
+            let pin = match outcome.pin.clone() {
+                .Some(p) => p,
+                .None => eb_minimal_pin(outcome.worker.clone(), outcome.scene_path.clone()),
+            }
             let result = ba_commands.farm_abi.remote_run.RemoteRunResult.Ok {
                 ok: ba_farm.RemoteRunOk {
                     pin: pin.clone(),

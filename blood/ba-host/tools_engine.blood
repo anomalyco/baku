@@ -1612,11 +1612,6 @@ priv fn te_run_solve(options: te_SolveOptions) -> std.json.Value needs { graphic
         }
     }
     let session = ba_fluid_gpu.session.FluidSession.new()
-    if !ba_host.gpu_available() {
-        fail te_ferr_fluid(ba_fluid_gpu.err_gpu_unavailable("no GPU adapter available (max_buffer_size == 0)"))
-    }
-    let ctx = try { ba_fluid_gpu.GpuContext.new()? } catch { e => fail te_ferr_fluid(e) }
-    defer ctx.destroy()
     try { session.init_domain(plan.domain.clone())? } catch { e => fail te_ferr_fluid(e) }
     let liquid = std.mem.replace(mut plan.liquid, Vec.new<ba_fluid_gpu.emitter.LiquidEmitter>())
     for e in move liquid {
@@ -1646,6 +1641,11 @@ priv fn te_run_solve(options: te_SolveOptions) -> std.json.Value needs { graphic
     let report = try { session.validate_scene()? } catch { e => fail te_ferr_fluid(e) }
     let overlap_warnings = report.issues
     let seq = try { ba_fluid_gpu.sequence.Sequence.from_session(mut session, options.frame_start, end, options.output.clone())? } catch { e => fail te_ferr_fluid(e) }
+    if !ba_host.gpu_available() {
+        fail te_ferr_fluid(ba_fluid_gpu.err_gpu_unavailable("no GPU adapter available (max_buffer_size == 0)"))
+    }
+    let ctx = try { ba_fluid_gpu.GpuContext.new()? } catch { e => fail te_ferr_fluid(e) }
+    defer ctx.destroy()
     let layers = Vec.with_capacity<ba_fluid_gpu.sequence.Layer>(seq.layers.len())
     let li = 0u64
     while li < seq.layers.len() {

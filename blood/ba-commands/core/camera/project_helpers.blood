@@ -263,8 +263,7 @@ pub fn with_translation(m: ba_commands.math.Mat4, location: ba_commands.math.Vec
 
 pub fn mat4_column(m: ba_commands.math.Mat4, col: u64) -> ba_commands.math.Vec3 {
     let r = ba_commands.math.Mat4.to_rows(m)
-    let c = col * 4u64
-    ba_commands.math.Vec3.new(r[c], r[c + 1u64], r[c + 2u64])
+    ba_commands.math.Vec3.new(r[col], r[4u64 + col], r[8u64 + col])
 }
 
 pub fn box_corners(lo: ba_commands.math.Vec3, hi: ba_commands.math.Vec3) -> Vec<ba_commands.math.Vec3> {

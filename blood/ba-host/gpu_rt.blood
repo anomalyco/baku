@@ -15,9 +15,9 @@ pub fn gpu_backend_label(kind: graphics.gpu.BackendKind) -> str {
 
 pub fn gpu_disabled_by_env() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("BAKU_GPU") {
-        .Some(raw) => {
-            let low = std.text.ascii_lower_str(raw.trim())
-            low == "0" || low == "false" || low == "off"
+        .Some(raw) => match ba_protocol.GpuMode.parse(raw) {
+            .Some(mode) => mode == ba_protocol.GpuMode.Off,
+            .None => false,
         },
         .None => false,
     }
@@ -26,7 +26,7 @@ pub fn gpu_disabled_by_env() -> bool needs { std.sys.Env } {
 /// Probe whether a usable hardware GPU is present inside an active
 /// `graphics.gpu.Gpu` scope (Metal on macOS, Vulkan 1.3 on Linux/Windows).
 /// Safe on headless / CPU-only hosts: returns false for `.Sim`, zero-sized
-/// adapters, or when `BAKU_GPU=0|false|off`.
+/// adapters, or when `BAKU_GPU=0|false|no|off`.
 pub fn gpu_available() -> bool needs { graphics.gpu.Gpu, std.sys.Env } {
     if gpu_disabled_by_env() {
         return false

@@ -285,15 +285,27 @@ priv fn scene_digest(mut ctx: ba_commands.state.CommandContext) -> Result<std.js
 }
 
 priv fn producer_gpu_value(ctx: ba_commands.state.CommandContext) -> std.json.Value {
+    let gpu_enabled = ctx.engine.gpu_enabled()
     match ctx.state.gpu_renderer_state.clone() {
-        .Some(v) => v,
-        .None => {
-            if ctx.engine.gpu_enabled() {
-                ba_commands.jv.str_v("gpu session, nothing rendered on a GPU yet")
-            } else {
-                ba_commands.jv.str_v("cpu session")
+        .Some(v) => {
+            match ba_commands.jv.bool_at(v.clone(), "enabled") {
+                .Some(on) => gpu_enabled = on,
+                .None => {}
             }
-        }
+            match ba_commands.jv.get(v.clone(), "identity") {
+                .Some(idv) => match idv {
+                    .Null => {}
+                    _ => return idv.clone(),
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    if gpu_enabled {
+        ba_commands.jv.str_v("gpu session, nothing rendered on a GPU yet")
+    } else {
+        ba_commands.jv.str_v("cpu session")
     }
 }
 

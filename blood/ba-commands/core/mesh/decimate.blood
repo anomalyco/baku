@@ -50,11 +50,9 @@ pub fn handle_decimate(
             return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "'ratio' must be in (0, 1]"))
         }
     }
-    // These two constraints are validated for type/shape parity; the collapse
-    // service currently honours only `preserve_boundary`.
-    let _seams = ba_commands.core.mesh.remesh_shared.optional_bool(params, "preserve_uv_seams", true, CMD)?
+    let preserve_uv_seams = ba_commands.core.mesh.remesh_shared.optional_bool(params, "preserve_uv_seams", true, CMD)?
     let preserve_boundaries = ba_commands.core.mesh.remesh_shared.optional_bool(params, "preserve_boundaries", true, CMD)?
-    let _sharp = ba_commands.core.mesh.remesh_shared.optional_bool(params, "preserve_sharp", true, CMD)?
+    let preserve_sharp = ba_commands.core.mesh.remesh_shared.optional_bool(params, "preserve_sharp", true, CMD)?
 
     let mm_per_bu = ba_commands.core.mesh.remesh_shared.scene_mm_per_bu(ctx.engine, CMD)?
     let (object, mesh_handle) = ba_commands.core.mesh.remesh_shared.editable_target(ctx.engine, name, CMD)?
@@ -103,10 +101,15 @@ pub fn handle_decimate(
         mode: "collapse",
         angle_limit: 0.0f32,
         iterations: 0u32,
+        best_effort: has_ratio,
+        preserve_sharp: preserve_sharp,
+        preserve_uv: preserve_uv_seams,
+        preserve_seams: preserve_uv_seams,
+        sharp_angle_deg: 0.0f32,
     }
     let resp = match ba_commands.svc.gpu_geom.RemeshGpuSvc.decimate(req) {
         .Ok(r) => r
-        .Err(_) => return .Err(ba_commands.core.mesh.remesh_shared.state_error(CMD, "mesh decimation failed"))
+        .Err(e) => return .Err(ba_commands.core.mesh.remesh_shared.state_error(CMD, "mesh decimation failed: ${e.message}"))
     }
     let result = resp.mesh
     if result.triangles.is_empty() {

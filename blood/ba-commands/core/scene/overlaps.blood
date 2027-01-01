@@ -301,7 +301,7 @@ priv fn expand_lists(
     move against: Option<Vec<str>>,
 ) -> (Option<Vec<str>>, Option<Vec<str>>, Option<Vec<str>>) {
     if !include_children {
-        return (.None, objects, against)
+        return (objects, against, .None)
     }
     match hierarchy {
         .Some(h) => {
@@ -716,76 +716,116 @@ priv fn mesh_inside(me: MeshData, other: MeshData) -> bool {
     box_in && ba_commands.math.Bvh.contains_point(other.bvh, me.first)
 }
 
-priv fn tri_intersection_points(
-    t1: [ba_commands.math.Vec3; 3],
-    t2: [ba_commands.math.Vec3; 3],
-) -> Vec<ba_commands.math.Vec3> {
-    let out: Vec<ba_commands.math.Vec3> = Vec.new<ba_commands.math.Vec3>()
-    let n2 = ba_commands.math.tri_normal(t2[0], t2[1], t2[2])
-    let n1 = ba_commands.math.tri_normal(t1[0], t1[1], t1[2])
-    let cr = ba_commands.math.Vec3.cross(n1, n2)
-    if ba_commands.math.Vec3.len_sq(cr) <= 0.000000000000000001f64 {
-        out.push(t1[0])
-        out.push(t1[1])
-        out.push(t1[2])
-        out.push(t2[0])
-        out.push(t2[1])
-        out.push(t2[2])
-        return out
-    }
-    let s1_opt = ba_commands.math.tri_plane_clip(t1[0], t1[1], t1[2], t2[0], n2)
-    let s2_opt = ba_commands.math.tri_plane_clip(t2[0], t2[1], t2[2], t1[0], n1)
-    let s1: (ba_commands.math.Vec3, ba_commands.math.Vec3) = match s1_opt {
-        .Some(s) => s,
-        .None => {
-            out.push(t1[0])
-            out.push(t1[1])
-            out.push(t1[2])
-            out.push(t2[0])
-            out.push(t2[1])
-            out.push(t2[2])
-            return out
+priv fn vec3_eq(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+priv fn cross_plane_cut(
+    tri: [ba_commands.math.Vec3; 3],
+    other: [ba_commands.math.Vec3; 3],
+    n: ba_commands.math.Vec3,
+) -> Option<([ba_commands.math.Vec3; 2], bool)> {
+    let d: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    for i in 0..3 {
+        let p = tri[i]
+        let shared = vec3_eq(p, other[0]) || vec3_eq(p, other[1]) || vec3_eq(p, other[2])
+        if shared {
+            d[i] = 0.0f64
+        } else {
+            d[i] = ba_commands.math.Vec3.dot(n, ba_commands.math.Vec3.sub(p, other[0]))
         }
     }
-    let s2: (ba_commands.math.Vec3, ba_commands.math.Vec3) = match s2_opt {
-        .Some(s) => s,
-        .None => {
-            out.push(t1[0])
-            out.push(t1[1])
-            out.push(t1[2])
-            out.push(t2[0])
-            out.push(t2[1])
-            out.push(t2[2])
-            return out
-        }
+    let above = d[0] > 0.0f64 || d[1] > 0.0f64 || d[2] > 0.0f64
+    let below = d[0] < 0.0f64 || d[1] < 0.0f64 || d[2] < 0.0f64
+    let on: u64 = (if d[0] == 0.0f64 { 1u64 } else { 0u64 })
+        + (if d[1] == 0.0f64 { 1u64 } else { 0u64 })
+        + (if d[2] == 0.0f64 { 1u64 } else { 0u64 })
+    if on == 3u64 || (on == 0u64 && !(above && below)) {
+        return .None
     }
-    let a0: f64 = ba_commands.math.Vec3.dot(s1.0, cr)
-    let a1: f64 = ba_commands.math.Vec3.dot(s1.1, cr)
-    let b0: f64 = ba_commands.math.Vec3.dot(s2.0, cr)
-    let b1: f64 = ba_commands.math.Vec3.dot(s2.1, cr)
-    let alo: f64 = std.f64.min(a0, a1)
-    let ahi: f64 = std.f64.max(a0, a1)
-    let blo: f64 = std.f64.min(b0, b1)
-    let bhi: f64 = std.f64.max(b0, b1)
-    let lo_t: f64 = std.f64.max(alo, blo)
-    let hi_t: f64 = std.f64.min(ahi, bhi)
-    let eps: f64 = 0.000000001f64
-    if lo_t <= hi_t + eps {
-        let pts: [ba_commands.math.Vec3; 4] = [s1.0, s1.1, s2.0, s2.1]
-        let i: u64 = 0u64
-        while i < 4u64 {
-            let p = pts[i]
-            let tp: f64 = ba_commands.math.Vec3.dot(p, cr)
-            if tp >= lo_t - eps && tp <= hi_t + eps {
-                out.push(p)
+    let points: [ba_commands.math.Vec3; 2] = [tri[0], tri[0]]
+    let count = 0u64
+    for i in 0..3 {
+        let j = (i + 1u64) % 3u64
+        let has_point = d[i] == 0.0f64 || (d[j] != 0.0f64 && ((d[i] > 0.0f64) != (d[j] > 0.0f64)))
+        if has_point {
+            let p = if d[i] == 0.0f64 {
+                tri[i]
+            } else {
+                let t = d[i] / (d[i] - d[j])
+                ba_commands.math.Vec3.add(tri[i], ba_commands.math.Vec3.scale(ba_commands.math.Vec3.sub(tri[j], tri[i]), t))
             }
-            i += 1u64
-        }
-        if out.len() == 0u64 {
-            out.push(s1.0)
+            if count < 2u64 {
+                points[count] = p
+                count += 1u64
+            }
         }
     }
-    out
+    if count == 0u64 {
+        return .None
+    }
+    if count == 1u64 {
+        return .Some(([points[0], points[0]], false))
+    }
+    .Some((points, above && below))
+}
+
+priv fn tri_crossing_segment(
+    a: [ba_commands.math.Vec3; 3],
+    b: [ba_commands.math.Vec3; 3],
+) -> Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> {
+    let na = ba_commands.math.Vec3.cross(
+        ba_commands.math.Vec3.sub(a[1], a[0]),
+        ba_commands.math.Vec3.sub(a[2], a[0]),
+    )
+    let nb = ba_commands.math.Vec3.cross(
+        ba_commands.math.Vec3.sub(b[1], b[0]),
+        ba_commands.math.Vec3.sub(b[2], b[0]),
+    )
+    let cut_a = match cross_plane_cut(a, b, nb) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let cut_b = match cross_plane_cut(b, a, na) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let in_b = cut_a.0
+    let a_straddles = cut_a.1
+    let in_a = cut_b.0
+    let b_straddles = cut_b.1
+    let line = ba_commands.math.Vec3.cross(na, nb)
+    if line.x == 0.0f64 && line.y == 0.0f64 && line.z == 0.0f64 {
+        return .None
+    }
+    let base = in_b[0]
+    let a0 = in_b[0]
+    let a1 = in_b[1]
+    let b0 = in_a[0]
+    let b1 = in_a[1]
+    let fa0 = ba_commands.math.Vec3.dot(line, ba_commands.math.Vec3.sub(a0, base))
+    let fa1 = ba_commands.math.Vec3.dot(line, ba_commands.math.Vec3.sub(a1, base))
+    let la0 = if fa0 <= fa1 { a0 } else { a1 }
+    let la1 = if fa0 <= fa1 { a1 } else { a0 }
+    let fb0 = ba_commands.math.Vec3.dot(line, ba_commands.math.Vec3.sub(b0, base))
+    let fb1 = ba_commands.math.Vec3.dot(line, ba_commands.math.Vec3.sub(b1, base))
+    let lb0 = if fb0 <= fb1 { b0 } else { b1 }
+    let lb1 = if fb0 <= fb1 { b1 } else { b0 }
+    let along_a0 = ba_commands.math.Vec3.dot(line, ba_commands.math.Vec3.sub(la0, base))
+    let along_a1 = ba_commands.math.Vec3.dot(line, ba_commands.math.Vec3.sub(la1, base))
+    let along_b0 = ba_commands.math.Vec3.dot(line, ba_commands.math.Vec3.sub(lb0, base))
+    let along_b1 = ba_commands.math.Vec3.dot(line, ba_commands.math.Vec3.sub(lb1, base))
+    let lo = if along_a0 >= along_b0 { la0 } else { lb0 }
+    let hi = if along_a1 <= along_b1 { la1 } else { lb1 }
+    let t0 = ba_commands.math.Vec3.dot(line, ba_commands.math.Vec3.sub(lo, base))
+    let t1 = ba_commands.math.Vec3.dot(line, ba_commands.math.Vec3.sub(hi, base))
+    if t0 > t1 || std.f64.is_nan(t0) || std.f64.is_nan(t1) {
+        return .None
+    }
+    if !(a_straddles && b_straddles && t1 > t0) {
+        return .None
+    }
+    .Some((lo, hi))
 }
 
 priv fn exact_overlap(a: Option<MeshData>, b: Option<MeshData>) -> Option<ExactResult> {
@@ -812,8 +852,7 @@ priv fn exact_overlap(a: Option<MeshData>, b: Option<MeshData>) -> Option<ExactR
                         contained: .Some(contained),
                     })
                 }
-                let tris_count: u64 = pairs.len()
-                let have: bool = false
+                let tris_count = 0u64
                 let lo: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
                 let hi: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
                 for pair in pairs {
@@ -821,45 +860,50 @@ priv fn exact_overlap(a: Option<MeshData>, b: Option<MeshData>) -> Option<ExactR
                     let ib: u64 = pair.1.to_u64()
                     let t1 = am.surface.tri(ia)
                     let t2 = bm.surface.tri(ib)
-                    let pts = tri_intersection_points(t1, t2)
-                    let k: u64 = 0u64
-                    while k < pts.len() {
-                        let pa: [f64; 3] = ba_commands.math.Vec3.to_arr(pts[k])
-                        if !have {
-                            lo = pa
-                            hi = pa
-                            have = true
-                        } else {
-                            lo = [
-                                std.f64.min(lo[0], pa[0]),
-                                std.f64.min(lo[1], pa[1]),
-                                std.f64.min(lo[2], pa[2]),
-                            ]
-                            hi = [
-                                std.f64.max(hi[0], pa[0]),
-                                std.f64.max(hi[1], pa[1]),
-                                std.f64.max(hi[2], pa[2]),
-                            ]
+                    match tri_crossing_segment(t1, t2) {
+                        .Some(seg) => {
+                            tris_count += 1u64
+                            let pts: [ba_commands.math.Vec3; 2] = [seg.0, seg.1]
+                            for k in 0..2u64 {
+                                let pa: [f64; 3] = ba_commands.math.Vec3.to_arr(pts[k])
+                                if tris_count == 1u64 && k == 0u64 {
+                                    lo = pa
+                                    hi = pa
+                                } else {
+                                    lo = [
+                                        std.f64.min(lo[0], pa[0]),
+                                        std.f64.min(lo[1], pa[1]),
+                                        std.f64.min(lo[2], pa[2]),
+                                    ]
+                                    hi = [
+                                        std.f64.max(hi[0], pa[0]),
+                                        std.f64.max(hi[1], pa[1]),
+                                        std.f64.max(hi[2], pa[2]),
+                                    ]
+                                }
+                            }
                         }
-                        k += 1u64
+                        .None => {}
                     }
                 }
-                if !have {
-                    let amin = ba_commands.math.Vec3.to_arr(am.min)
-                    let amax = ba_commands.math.Vec3.to_arr(am.max)
-                    let bmin = ba_commands.math.Vec3.to_arr(bm.min)
-                    let bmax = ba_commands.math.Vec3.to_arr(bm.max)
-                    lo = [
-                        std.f64.max(amin[0], bmin[0]),
-                        std.f64.max(amin[1], bmin[1]),
-                        std.f64.max(amin[2], bmin[2]),
-                    ]
-                    hi = [
-                        std.f64.min(amax[0], bmax[0]),
-                        std.f64.min(amax[1], bmax[1]),
-                        std.f64.min(amax[2], bmax[2]),
-                    ]
-                    have = true
+                if tris_count == 0u64 {
+                    let contained: str = ""
+                    let has_cont: bool = false
+                    if mesh_inside(am, bm) {
+                        contained = "a_in_b"
+                        has_cont = true
+                    } else if mesh_inside(bm, am) {
+                        contained = "b_in_a"
+                        has_cont = true
+                    }
+                    if !has_cont {
+                        return .None
+                    }
+                    return .Some(ExactResult {
+                        tris: 0u64,
+                        intersection: ba_commands.jv.null_v(),
+                        contained: .Some(contained),
+                    })
                 }
                 let inter = ba_commands.jv.obj()
                 let lo_r: [f64; 3] = [round5(lo[0]), round5(lo[1]), round5(lo[2])]

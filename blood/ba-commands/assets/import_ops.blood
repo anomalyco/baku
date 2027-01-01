@@ -60,7 +60,7 @@ priv fn import_file_ex(
             }
             let msg: str = "$label import is not available: this build has no native reader for .${ext}"
             let hint: str = "Convert the file to ${EXTENSIONS} first."
-            return .Err(ba_commands.jv.err_val_hint(msg, hint))
+            return .Err(ba_commands.jv.err_state_hint(msg, hint))
         }
         let msg: str = "Cannot import '$src_path': the path must end in ${EXTENSIONS}"
         let hint: str = "For a .blend library use asset.load with datablocks."

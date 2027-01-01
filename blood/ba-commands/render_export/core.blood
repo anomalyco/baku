@@ -124,8 +124,9 @@ priv enum PackedState {
     Present,
 }
 
-priv struct Collected {
+pub struct Collected {
     pub assets: std.BTreeMap<str, bool>,
+    pub refs: Vec<ba_commands.render_export.linked.ExternalRef>,
     pub root_aliases: std.BTreeMap<str, bool>,
     pub absent_ies: std.BTreeMap<str, bool>,
     pub warnings: Vec<str>,
@@ -140,6 +141,7 @@ priv struct Collected {
 pub fn Collected.new() -> Collected {
     Collected {
         assets: std.BTreeMap.new<str, bool>(),
+        refs: Vec.new<ba_commands.render_export.linked.ExternalRef>(),
         root_aliases: std.BTreeMap.new<str, bool>(),
         absent_ies: std.BTreeMap.new<str, bool>(),
         warnings: Vec.new<str>(),
@@ -185,23 +187,20 @@ pub fn check_eligibility(
     mode: ExportMode,
     asset_root: Option<str>,
 ) -> Eligibility needs { std.sys.Fs, std.sys.Env } {
-    let root_opt: Option<str> = match asset_root {
-        .Some(root) => {
-            if !narrow_root(root) {
-                let mw = metal_texture_warnings(e)
-                return Eligibility {
-                    ok: false,
-                    reason: .Some(ASSET_OUTSIDE_ROOT),
-                    detail: .None,
-                    warnings: mw,
-                }
+    let (root_opt, is_home) = match resolve_export_mode(asset_root) {
+        .Ok(v) => v,
+        .Err(qe) => {
+            let mw = metal_texture_warnings(e)
+            return Eligibility {
+                ok: false,
+                reason: .Some(qe.reason),
+                detail: qe.detail,
+                warnings: mw,
             }
-            .Some(root.clone())
         }
-        .None => .None,
     }
     let vols: Vec<str> = Vec.new<str>()
-    match inspect_engine(e, mode, root_opt, false, vols.view_of()) {
+    match inspect_engine(e, mode, root_opt, is_home, vols.view_of()) {
         .Ok(collected) => {
             let mw = metal_texture_warnings(e)
             let warnings: Vec<str> = collected.warnings.clone()
@@ -243,17 +242,12 @@ pub fn export_scene_with_sim(
     sim_bytes_opt: Option<Vec<u8>>,
     compress: bool,
 ) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc } {
-    let root_opt: Option<str> = match asset_root {
-        .Some(root) => {
-            if !narrow_root(root) {
-                return .Err(ba_commands.render_export.policy.ExportError.reason(ASSET_OUTSIDE_ROOT))
-            }
-            .Some(root.clone())
-        }
-        .None => .None,
+    let (root_opt, is_home) = match resolve_export_mode(asset_root) {
+        .Ok(v) => v,
+        .Err(qe) => return .Err(qual_to_export(qe)),
     }
     let vols: Vec<str> = Vec.new<str>()
-    let collected: Collected = match inspect_engine(e, mode, root_opt, false, vols.view_of()) {
+    let collected: Collected = match inspect_engine(e, mode, root_opt, is_home, vols.view_of()) {
         .Ok(c) => c,
         .Err(qe) => return .Err(qual_to_export(qe)),
     }
@@ -392,6 +386,16 @@ pub fn preflight_home(
             warnings.append_move(mw)
             .Ok(warnings)
         }
+        .Err(qe) => .Err(qual_to_export(qe)),
+    }
+}
+
+pub fn collect_home(
+    engine: ba_commands.dom.NativeEngine,
+    volumes: [str],
+) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env } {
+    match inspect_engine(engine, .Remote, .None, true, volumes) {
+        .Ok(c) => .Ok(c),
         .Err(qe) => .Err(qual_to_export(qe)),
     }
 }
@@ -665,6 +669,28 @@ priv fn starts_with_blender(raw: [u8]) -> bool {
         return false
     }
     raw[6] == 0x52u8
+}
+
+priv fn resolve_export_mode(
+    asset_root: Option<str>,
+) -> Result<(Option<str>, bool), QualError> needs { std.sys.Fs, std.sys.Env } {
+    match asset_root {
+        .Some(root) => {
+            if !narrow_root(root) {
+                return .Err(QualError.new(ASSET_OUTSIDE_ROOT))
+            }
+            .Ok((.Some(root.clone()), false))
+        }
+        .None => match std.sys.Env.var(ba_commands.render_export.policy.BAKU_FARM_ASSET_ROOT) {
+            .Some(env_root) => {
+                if !narrow_root(env_root) {
+                    return .Err(QualError.new(ASSET_OUTSIDE_ROOT))
+                }
+                .Ok((.Some(env_root.clone()), false))
+            }
+            .None => .Ok((.None, true)),
+        },
+    }
 }
 
 priv fn narrow_root(root: str) -> bool {
@@ -1024,7 +1050,7 @@ priv fn record_asset(
     base: str,
     owner_lib: Option<str>,
     ctx: InspectCtx,
-    _is_library: bool,
+    is_library: bool,
     mut collected: Collected,
 ) -> Result<(str, Option<str>), QualError> needs { std.sys.Fs, std.sys.Env } {
     if raw.is_empty() {
@@ -1044,6 +1070,14 @@ priv fn record_asset(
         if first_new {
             collected.asset_count = std.u64.saturating_add(collected.asset_count, 1u64)
         }
+        collected.refs.push(ba_commands.render_export.linked.ExternalRef {
+            raw: raw.clone(),
+            resolved: resolved_n.clone(),
+            canonical: canonical_n.clone(),
+            owner_base: base.clone(),
+            owner_library: owner_lib.clone(),
+            is_library: is_library,
+        })
         return .Ok((resolved_n, .Some(canonical_n)))
     }
     match ctx.root_opt {

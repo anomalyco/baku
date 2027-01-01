@@ -313,12 +313,40 @@ priv fn export_error_to_command(err: ba_commands.render_export.policy.ExportErro
     ba_commands.jv.err_state_hint(msg, "Resolve the ineligible scene dependency before sealing a farm scene.").with_details(d)
 }
 
+priv fn farm_skip_home(ctx: ba_commands.state.CommandContext) -> bool {
+    if ctx.state.active_cloud_skip_home {
+        return true
+    }
+    match ctx.state.active_cloud_permit.clone() {
+        .Some(p) => std.text.starts_with(p.clone(), "cloud-only:") || std.text.starts_with(p.clone(), "cloud-forward:"),
+        .None => false,
+    }
+}
+
+priv fn farm_active_permit(ctx: ba_commands.state.CommandContext) -> str {
+    match ctx.state.active_cloud_permit.clone() {
+        .Some(p) => p.clone(),
+        .None => "",
+    }
+}
+
+priv fn resolve_asset_root_opt(asset_root: Option<str>) -> Option<str> needs { std.sys.Env } {
+    match asset_root {
+        .Some(r) => if r.len() > 0u64 { .Some(r.clone()) } else { .None },
+        .None => match std.sys.Env.var("BAKU_FARM_ASSET_ROOT") {
+            .Some(v) => if v.len() > 0u64 { .Some(v.clone()) } else { .None },
+            .None => .None,
+        },
+    }
+}
+
 priv fn export_for_farm(
     ctx: ba_commands.state.CommandContext,
     frames: [i32],
     asset_root: Option<str>,
 ) -> Result<ba_commands.render_export.ExportedScene, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
-    match ba_commands.render_export.export_scene(ctx.engine, .Sequence, frames, asset_root, false) {
+    let root_opt = resolve_asset_root_opt(asset_root)
+    match ba_commands.render_export.export_scene(ctx.engine, .Sequence, frames, root_opt, false) {
         .Ok(exp) => .Ok(exp),
         .Err(err) => .Err(export_error_to_command(err)),
     }
@@ -465,9 +493,17 @@ pub fn run_farm_sequence(
     no_wait: bool,
     explicit: bool,
 ) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let skip_home = farm_skip_home(ctx)
+    let forbid_local = explicit || skip_home
+    let permit = farm_active_permit(ctx)
     let root = match farm_root(ctx) {
         .Some(r) => r
-        .None => return .Ok(.None)
+        .None => {
+            if forbid_local {
+                return .Err(ba_commands.jv.err_state_hint("Farm rendering was explicitly requested for render.sequence, but no farm broker is available (refusing local fallback).", "Start the farm broker or omit worker/farm to render locally."))
+            }
+            return .Ok(.None)
+        }
     }
     let session = ctx.state.session_id
     let dims = match ba_commands.farm_abi.recipe_dimensions(spec.recipe) {
@@ -478,7 +514,7 @@ pub fn run_farm_sequence(
     let waiter = match ensure_worker_ready(ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
-            if explicit {
+            if forbid_local {
                 return .Err(e)
             }
             return .Ok(.None)
@@ -487,7 +523,7 @@ pub fn run_farm_sequence(
     let exp = match export_for_farm(ctx, spec.frames.view_of(), asset_root) {
         .Ok(v) => v,
         .Err(e) => {
-            if explicit {
+            if forbid_local {
                 return .Err(e)
             }
             let reason = match e.details.clone() {
@@ -501,11 +537,11 @@ pub fn run_farm_sequence(
     let started = std.sys.Clock.now()
     let fg = acquire_foreground(root)
     defer release_foreground(fg)
-    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting(root, session, scope, waiter, spec, exp.bytes.view_of(), .Some(exp.scene_label))
+    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting_with_permit(root, session, scope, permit, skip_home, waiter, spec, exp.bytes.view_of(), .Some(exp.scene_label))
     let outcome = match run {
         .Ok(v) => v,
         .Err(e) => {
-            if explicit {
+            if forbid_local {
                 return .Err(e)
             }
             return .Ok(.None)
@@ -586,9 +622,17 @@ pub fn run_farm_frame(
     no_wait: bool,
     explicit: bool,
 ) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let skip_home = farm_skip_home(ctx)
+    let forbid_local = explicit || skip_home
+    let permit = farm_active_permit(ctx)
     let root = match farm_root(ctx) {
         .Some(r) => r
-        .None => return .Ok(.None)
+        .None => {
+            if forbid_local {
+                return .Err(ba_commands.jv.err_state_hint("Farm rendering was explicitly requested for render.frame, but no farm broker is available (refusing local fallback).", "Start the farm broker or omit worker/farm to render locally."))
+            }
+            return .Ok(.None)
+        }
     }
     let session = ctx.state.session_id
     let dims = match ba_commands.farm_abi.recipe_dimensions(spec.recipe) {
@@ -599,7 +643,7 @@ pub fn run_farm_frame(
     let waiter = match ensure_worker_ready(ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
-            if explicit {
+            if forbid_local {
                 return .Err(e)
             }
             return .Ok(.None)
@@ -608,7 +652,7 @@ pub fn run_farm_frame(
     let exp = match export_for_farm(ctx, spec.frames.view_of(), asset_root) {
         .Ok(v) => v,
         .Err(e) => {
-            if explicit {
+            if forbid_local {
                 return .Err(e)
             }
             let reason = match e.details.clone() {
@@ -622,11 +666,11 @@ pub fn run_farm_frame(
     let started = std.sys.Clock.now()
     let fg = acquire_foreground(root)
     defer release_foreground(fg)
-    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting(root, session, scope, waiter, spec, exp.bytes.view_of(), .Some(exp.scene_label))
+    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting_with_permit(root, session, scope, permit, skip_home, waiter, spec, exp.bytes.view_of(), .Some(exp.scene_label))
     let outcome = match run {
         .Ok(v) => v,
         .Err(e) => {
-            if explicit {
+            if forbid_local {
                 return .Err(e)
             }
             return .Ok(.None)
@@ -644,9 +688,17 @@ pub fn run_farm_sheet(
     no_wait: bool,
     explicit: bool,
 ) -> Result<Option<Vec<(i32, Vec<u8>)>>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let skip_home = farm_skip_home(ctx)
+    let forbid_local = explicit || skip_home
+    let permit = farm_active_permit(ctx)
     let root = match farm_root(ctx) {
         .Some(r) => r
-        .None => return .Ok(.None)
+        .None => {
+            if forbid_local {
+                return .Err(ba_commands.jv.err_state_hint("Farm rendering was explicitly requested for render.contact_sheet, but no farm broker is available (refusing local fallback).", "Start the farm broker or omit worker/farm to render locally."))
+            }
+            return .Ok(.None)
+        }
     }
     let session = ctx.state.session_id
     let dims = match ba_commands.farm_abi.recipe_dimensions(spec.recipe) {
@@ -657,7 +709,7 @@ pub fn run_farm_sheet(
     let waiter = match ensure_worker_ready(ctx, root.clone(), session.clone(), scope, spec.worker.clone(), no_wait) {
         .Ok(w) => w,
         .Err(e) => {
-            if explicit {
+            if forbid_local {
                 return .Err(e)
             }
             return .Ok(.None)
@@ -666,7 +718,7 @@ pub fn run_farm_sheet(
     let exp = match export_for_farm(ctx, spec.frames.view_of(), asset_root) {
         .Ok(v) => v,
         .Err(e) => {
-            if explicit {
+            if forbid_local {
                 return .Err(e)
             }
             let reason = match e.details.clone() {
@@ -679,11 +731,11 @@ pub fn run_farm_sheet(
     }
     let fg = acquire_foreground(root)
     defer release_foreground(fg)
-    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting(root, session, scope, waiter, spec, exp.bytes.view_of(), .Some(exp.scene_label))
+    let run = ba_commands.svc.host.FarmSvc.run_scene_waiting_with_permit(root, session, scope, permit, skip_home, waiter, spec, exp.bytes.view_of(), .Some(exp.scene_label))
     let outcome = match run {
         .Ok(v) => v,
         .Err(e) => {
-            if explicit {
+            if forbid_local {
                 return .Err(e)
             }
             return .Ok(.None)

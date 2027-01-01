@@ -1046,15 +1046,36 @@ pub fn Bounds.measure(
     name: str,
     _simplify: i32,
 ) -> Result<Bounds, str> {
+    let acc = GeomAcc.new()
+    let visited_objs = Set.new<u64>()
+    let visited_colls = Set.new<u64>()
+    let extra = ba_commands.math.Mat4.identity()
+    if name.len() == 0u64 {
+        let count = eng.doc.objects.len()
+        for i in 0..count {
+            accumulate_object_bounds(
+                eng,
+                i,
+                extra,
+                mut acc,
+                mut visited_objs,
+                mut visited_colls,
+            )
+        }
+        if !acc.any {
+            return .Err("scene has no render-visible geometry")
+        }
+        return .Ok(Bounds {
+            min: acc.min,
+            max: acc.max,
+            triangles: acc.triangles,
+        })
+    }
     let idx_opt = find_object_index(eng, name)
     let idx = match idx_opt {
         .Some(i) => i,
         .None => return .Err("no scene object named '${name}'"),
     }
-    let acc = GeomAcc.new()
-    let visited_objs = Set.new<u64>()
-    let visited_colls = Set.new<u64>()
-    let extra = ba_commands.math.Mat4.identity()
     accumulate_object_bounds(
         eng,
         idx,

@@ -23,6 +23,23 @@ priv fn invalid(msg: str, hint: str) -> ba_protocol.CommandError {
     ba_commands.jv.err_val_hint(msg, hint)
 }
 
+priv fn bake_maps_gpu_enabled(ctx: ba_commands.state.CommandContext) -> bool {
+    match ctx.config.gpu {
+        .Off => return false,
+        _ => {}
+    }
+    if ctx.engine.gpu_enabled() {
+        return true
+    }
+    match ctx.state.gpu_renderer_state {
+        .Some(rs) => match ba_commands.jv.bool_at(rs, "enabled") {
+            .Some(b) => b,
+            .None => false
+        },
+        .None => false
+    }
+}
+
 priv fn is_blank(s: str) -> bool {
     let parts = ba_commands.jv.split_ws(s)
     parts.len() == 0
@@ -589,7 +606,7 @@ pub fn handle(mut ctx: ba_commands.state.CommandContext, params: std.json.Value)
 
     let (low_mesh, high_mesh, cage_mesh) = ba_commands.physics.bake_geometry.geometry(mut ctx.engine, low, high, cage)?
 
-    if !ctx.engine.gpu_enabled() {
+    if !bake_maps_gpu_enabled(ctx) {
         return .Err(ba_commands.jv.err_state_hint("bake.maps needs a GPU and this session runs without one", "Run the command in a session that has GPU access."))
     }
 

@@ -1077,6 +1077,56 @@ priv fn engine_overlay_find_overlay_stale(s: SceneState, wanted: [str]) -> Vec<s
     stale
 }
 
+priv fn engine_overlay_gpu_fluid_mesh(m: ba_fluid_gpu.FluidMesh) -> FluidMesh {
+    FluidMesh {
+        positions: m.positions.clone(),
+        normals: m.normals.clone(),
+        velocities: m.velocities.clone(),
+        indices: m.indices.clone(),
+    }
+}
+
+priv fn engine_overlay_load_sequence_frame(src: LiquidSource, frame: u32) -> CachedJetSurface needs { std.sys.Fs } fails { FfiError } {
+    let path = match src.cache_dir.clone() {
+        .Some(p) => p,
+        .None => fail err_invalid("fluid sequence source has no cache directory"),
+    }
+    let seq = ba_fluid_gpu.sequence.Sequence.open(path.clone()) catch {
+        e => fail err_invalid(e.message()),
+    }
+    if frame < seq.frame_start || frame > seq.frame_end {
+        fail err_invalid("fluid sequence frame ${frame} is outside cached range ${seq.frame_start}..=${seq.frame_end}")
+    }
+    let has_liquid = false
+    let has_spray = false
+    for i in 0u64..seq.layers.len() {
+        let ly = seq.layers[i].0
+        if ly == ba_fluid_gpu.sequence.Layer.Liquid { has_liquid = true }
+        if ly == ba_fluid_gpu.sequence.Layer.Spray { has_spray = true }
+    }
+    let liquid_mesh = FluidMesh.empty()
+    let spray_mesh: Option<FluidMesh> = .None
+    if has_liquid {
+        let surf = ba_fluid_gpu.sequence.Sequence.load_surface(seq, path.clone(), ba_fluid_gpu.sequence.Layer.Liquid, frame) catch {
+            e => fail err_invalid(e.message()),
+        }
+        liquid_mesh = engine_overlay_gpu_fluid_mesh(surf.mesh)
+    }
+    if has_spray {
+        let surf = ba_fluid_gpu.sequence.Sequence.load_surface(seq, path.clone(), ba_fluid_gpu.sequence.Layer.Spray, frame) catch {
+            e => fail err_invalid(e.message()),
+        }
+        spray_mesh = .Some(engine_overlay_gpu_fluid_mesh(surf.mesh))
+    }
+    CachedJetSurface {
+        liquid: liquid_mesh,
+        spray: spray_mesh,
+        wetting_mesh: Option<FluidMesh>.None,
+        wetting_mask: Vec.new<f32>(),
+        spheres: Vec.new<BallisticSphere>(),
+    }
+}
+
 pub fn engine_materialize_overlay(mut s: SceneState, frame: u32) -> bool fails { FfiError } {
     if s.liquids.is_empty() {
         if !s.overlay.materialized_objects.is_empty() {
@@ -1196,10 +1246,31 @@ pub fn engine_materialize_overlay(mut s: SceneState, frame: u32) -> bool fails {
     true
 }
 
+priv fn engine_overlay_attach_sequence_frames(mut s: SceneState, frame: u32) needs { std.sys.Fs } fails { FfiError } {
+    for li in 0u64..s.liquids.len() {
+        let src = s.liquids[li].clone()
+        if src.kind == "sequence" && src.cache_dir is .Some(_) {
+            let loaded = engine_overlay_load_sequence_frame(src, frame)?
+            s.liquids[li].frames.insert(frame, loaded)
+        }
+    }
+}
+
 pub fn engine_materialize_overlay_classified(
     mut s: SceneState,
     frame: u32,
-) -> Result<bool, (OverlayErrorKind, str)> {
+) -> Result<bool, (OverlayErrorKind, str)> needs { std.sys.Fs } {
+    match (try engine_overlay_attach_sequence_frames(mut s, frame)) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let kind: OverlayErrorKind = match e.status {
+                .InvalidArgument => OverlayErrorKind.InvalidState,
+                .Io => OverlayErrorKind.InvalidState,
+                _ => OverlayErrorKind.Internal,
+            }
+            return .Err((kind, e.message.clone()))
+        },
+    }
     match (try engine_materialize_overlay(mut s, frame)) {
         .Ok(v) => .Ok(v),
         .Err(e) => {

@@ -132,6 +132,90 @@ function Test-FileContainsText([string] $Path, [string] $Needle) {
     return $text.Contains($Needle)
 }
 
+function Get-BuildLockPath {
+    $repoGit = [IO.Path]::Combine($repoRoot, '.git')
+    if (Test-Path -LiteralPath $repoGit -PathType Container) {
+        return [IO.Path]::Combine($repoGit, 'baku-blood-host-build.lock')
+    }
+    try {
+        $gitOut = (& git -C $repoRoot rev-parse --absolute-git-dir 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($gitOut)) {
+            if (Test-Path -LiteralPath $gitOut -PathType Container) {
+                return [IO.Path]::Combine($gitOut, 'baku-blood-host-build.lock')
+            }
+        }
+    } catch {
+    }
+    return [IO.Path]::Combine([IO.Path]::GetTempPath(), 'baku-blood-host-build.lock')
+}
+
+function Enter-BuildLock([string] $Path) {
+    $waitedMs = 0
+    while ($true) {
+        $stream = $null
+        try {
+            $stream = [IO.FileStream]::new($Path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Delete, 4096, [IO.FileOptions]::DeleteOnClose)
+        } catch [System.IO.IOException] {
+            if (($waitedMs % 30000) -eq 0) {
+                [Console]::Error.WriteLine("[build-blood-host] waiting for build lock: $Path")
+            }
+            Start-Sleep -Milliseconds 500
+            $waitedMs += 500
+            continue
+        }
+        try {
+            $bytes = [Text.Encoding]::ASCII.GetBytes([string] $PID)
+            $stream.SetLength(0)
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush()
+        } catch {
+            $stream.Dispose()
+            throw
+        }
+        return $stream
+    }
+}
+
+function Assert-HostArtifacts([string] $Dll, [string] $Ba, [string] $Daemon, [bool] $IsCloudMock, [bool] $BloodSkipped, [string] $Marker) {
+    if ($IsCloudMock) {
+        $targets = @()
+        if (-not $BloodSkipped) {
+            $targets += $Ba
+            $targets += $Daemon
+        } else {
+            foreach ($candidate in @($Ba, $Daemon)) {
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { $targets += $candidate }
+            }
+        }
+        foreach ($target in $targets) {
+            if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+                throw "missing cloud-mock artifact: $target"
+            }
+            if (-not (Test-FileContainsText $target $Marker)) {
+                throw "cloud-mock artifact is missing $Marker : $target"
+            }
+        }
+    } else {
+        $targets = @($Dll)
+        if (-not $BloodSkipped) {
+            $targets += $Ba
+            $targets += $Daemon
+        } else {
+            foreach ($candidate in @($Ba, $Daemon)) {
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { $targets += $candidate }
+            }
+        }
+        foreach ($target in $targets) {
+            if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+                throw "missing staged artifact for self-check: $target"
+            }
+            if (Test-FileContainsText $target $Marker) {
+                throw "stock build artifact contains $Marker : $target"
+            }
+        }
+    }
+}
+
 function New-FfiImportLibrary([string] $DllPath, [string] $LibDir) {
     $exportsOut = & dumpbin.exe /nologo /exports $DllPath 2>&1
     if ($LASTEXITCODE -ne 0) {
@@ -231,6 +315,7 @@ $dstDll = [IO.Path]::Combine($binDir, 'ba_ffi.dll')
 $dstLib = [IO.Path]::Combine($libDir, 'ba_ffi.dll.lib')
 $baOut = [IO.Path]::Combine($binDir, 'ba.exe')
 $daemonOut = [IO.Path]::Combine($binDir, 'ba-daemon.exe')
+$mockMarker = 'BAKU_FARM_MOCK_HTTP'
 
 if (-not $SkipBlood -or -not $SkipLib) {
     $pinnedBlood = Get-PinnedBloodVersion
@@ -247,19 +332,35 @@ if (-not $SkipBlood -or -not $SkipLib) {
     $cloudMockBackup = $null
     $savedLib = $env:LIB
     $savedLibraryPath = $env:LIBRARY_PATH
+    $stageDir = [IO.Path]::Combine($outDir, ".stage-$PID")
+    $stageBinDir = [IO.Path]::Combine($stageDir, 'bin')
+    $stageLibDir = [IO.Path]::Combine($stageDir, 'lib')
+    $workDll = $dstDll
+    $workBa = $baOut
+    $workDaemon = $daemonOut
+    $stageImportLib = $null
+    $lockPath = $null
+    $lockStream = $null
     try {
-        $env:LIB = if ($savedLib) { "$libDir;$savedLib" } else { $libDir }
-        $env:LIBRARY_PATH = if ($savedLibraryPath) { "$libDir;$savedLibraryPath" } else { $libDir }
+        $env:LIB = if ($savedLib) { "$stageLibDir;$libDir;$savedLib" } else { "$stageLibDir;$libDir" }
+        $env:LIBRARY_PATH = if ($savedLibraryPath) { "$stageLibDir;$libDir;$savedLibraryPath" } else { "$stageLibDir;$libDir" }
 
         Push-Location -LiteralPath $repoRoot
         try {
-            $lockPath = [IO.Path]::Combine($repoRoot, 'package.lock')
-            if ((Test-Path -LiteralPath $lockPath -PathType Leaf) -and -not $offline) {
+            $lockFile = [IO.Path]::Combine($repoRoot, 'package.lock')
+            if ((Test-Path -LiteralPath $lockFile -PathType Leaf) -and -not $offline) {
                 Write-Output '[build-blood-host] fetching locked Blood packages'
                 & $bloodBin --no-color pkg fetch
                 if ($LASTEXITCODE -ne 0) {
                     throw "blood pkg fetch failed (exit $LASTEXITCODE)"
                 }
+            }
+
+            $lockPath = Get-BuildLockPath
+            $lockStream = Enter-BuildLock $lockPath
+
+            if ((Test-Path -LiteralPath $cloudMockPath -PathType Leaf) -and (Test-FileContainsText $cloudMockPath $mockMarker)) {
+                throw "$cloudMockPath already contains $mockMarker (left behind by an interrupted --cloud-mock build); restore blood/ba-farm/cloud_mock.blood before building"
             }
 
             if ($env:BAKU_NO_STAMP -ne '1') {
@@ -277,19 +378,27 @@ if (-not $SkipBlood -or -not $SkipLib) {
                 [IO.File]::WriteAllText($buildMetaPath, $metaText, [Text.UTF8Encoding]::new($false))
             }
 
+            if (Test-Path -LiteralPath $stageDir) {
+                Remove-Item -LiteralPath $stageDir -Recurse -Force
+            }
+            New-Item -ItemType Directory -Force -Path $stageBinDir, $stageLibDir | Out-Null
+
             if (-not $SkipLib) {
+                $workDll = [IO.Path]::Combine($stageBinDir, 'ba_ffi.dll')
                 Write-Output "[build-blood-host] building blood/ba-ffi -> $dstDll"
-                & $bloodBin @bloodArgs build blood/ba-ffi --emit cdylib $bloodMode -o $dstDll
+                & $bloodBin @bloodArgs build blood/ba-ffi --emit cdylib $bloodMode -o $workDll
                 if ($LASTEXITCODE -ne 0) {
                     throw "blood build blood/ba-ffi failed (exit $LASTEXITCODE)"
                 }
             }
-            if (-not (Test-Path -LiteralPath $dstDll -PathType Leaf)) {
+            if (-not (Test-Path -LiteralPath $workDll -PathType Leaf)) {
                 throw "missing built library: $dstDll"
             }
-            $dstLib = New-FfiImportLibrary $dstDll $libDir
+            $stageImportLib = New-FfiImportLibrary $workDll $stageLibDir
 
             if (-not $SkipBlood) {
+                $workBa = [IO.Path]::Combine($stageBinDir, 'ba.exe')
+                $workDaemon = [IO.Path]::Combine($stageBinDir, 'ba-daemon.exe')
                 $baEntry = 'ba_cli.main'
                 $daemonEntry = 'ba_daemon.main'
                 if ($CloudMock) {
@@ -312,12 +421,12 @@ if (-not $SkipBlood -or -not $SkipLib) {
                     [IO.File]::WriteAllText($cloudMockPath, $cmBody + "`n", [Text.UTF8Encoding]::new($false))
                 }
                 Write-Output "[build-blood-host] building $baEntry -> $baOut"
-                & $bloodBin @bloodArgs build $baEntry $bloodMode -o $baOut
+                & $bloodBin @bloodArgs build $baEntry $bloodMode -o $workBa
                 if ($LASTEXITCODE -ne 0) {
                     throw "blood build $baEntry failed (exit $LASTEXITCODE)"
                 }
                 Write-Output "[build-blood-host] building $daemonEntry -> $daemonOut"
-                & $bloodBin @bloodArgs build $daemonEntry $bloodMode -o $daemonOut
+                & $bloodBin @bloodArgs build $daemonEntry $bloodMode -o $workDaemon
                 if ($LASTEXITCODE -ne 0) {
                     throw "blood build $daemonEntry failed (exit $LASTEXITCODE)"
                 }
@@ -325,59 +434,46 @@ if (-not $SkipBlood -or -not $SkipLib) {
         } finally {
             Pop-Location
         }
-    } finally {
-        if ($buildMetaBackup -and (Test-Path -LiteralPath $buildMetaBackup -PathType Leaf)) {
-            Copy-Item -LiteralPath $buildMetaBackup -Destination $buildMetaPath -Force
-            Remove-Item -LiteralPath $buildMetaBackup -Force -ErrorAction SilentlyContinue
-        }
-        $env:LIB = $savedLib
-        if ($null -ne $cloudMockBackup -and (Test-Path -LiteralPath $cloudMockBackup -PathType Leaf)) {
-            Copy-Item -LiteralPath $cloudMockBackup -Destination $cloudMockPath -Force
-            Remove-Item -LiteralPath $cloudMockBackup -Force -ErrorAction SilentlyContinue
-        }
-        $env:LIBRARY_PATH = $savedLibraryPath
-    }
-}
 
-# Fail closed: a stock build must never carry the cloud-mock loopback marker,
-# and a cloud-mock build must actually carry it in ba and ba-daemon.
-$mockMarker = 'BAKU_FARM_MOCK_HTTP'
-if ($CloudMock) {
-    $mockTargets = @()
-    if (-not $SkipBlood) {
-        $mockTargets += $baOut
-        $mockTargets += $daemonOut
-    } else {
-        foreach ($candidate in @($baOut, $daemonOut)) {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $mockTargets += $candidate }
+        # Fail closed marker checks run on staged artifacts before they are installed.
+        Assert-HostArtifacts $workDll $workBa $workDaemon $CloudMock.IsPresent $SkipBlood.IsPresent $mockMarker
+
+        if (-not $SkipLib) {
+            Move-Item -LiteralPath $workDll -Destination $dstDll -Force
+        }
+        if ($null -eq $stageImportLib -or -not (Test-Path -LiteralPath $stageImportLib -PathType Leaf)) {
+            throw "missing generated import library for $dstDll"
+        }
+        Move-Item -LiteralPath $stageImportLib -Destination $dstLib -Force
+        if (-not $SkipBlood) {
+            Move-Item -LiteralPath $workBa -Destination $baOut -Force
+            Move-Item -LiteralPath $workDaemon -Destination $daemonOut -Force
+        }
+    } finally {
+        try {
+            if ($buildMetaBackup -and (Test-Path -LiteralPath $buildMetaBackup -PathType Leaf)) {
+                Copy-Item -LiteralPath $buildMetaBackup -Destination $buildMetaPath -Force
+                Remove-Item -LiteralPath $buildMetaBackup -Force -ErrorAction SilentlyContinue
+            }
+            $env:LIB = $savedLib
+            if ($null -ne $cloudMockBackup -and (Test-Path -LiteralPath $cloudMockBackup -PathType Leaf)) {
+                Copy-Item -LiteralPath $cloudMockBackup -Destination $cloudMockPath -Force
+                Remove-Item -LiteralPath $cloudMockBackup -Force -ErrorAction SilentlyContinue
+            }
+            $env:LIBRARY_PATH = $savedLibraryPath
+        } finally {
+            if (Test-Path -LiteralPath $stageDir) {
+                Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if ($null -ne $lockStream) {
+                $lockStream.Dispose()
+                $lockStream = $null
+            }
         }
     }
-    foreach ($target in $mockTargets) {
-        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
-            Stop-HostBuild "missing cloud-mock artifact: $target"
-        }
-        if (-not (Test-FileContainsText $target $mockMarker)) {
-            Stop-HostBuild "cloud-mock artifact is missing $mockMarker : $target"
-        }
-    }
-} else {
-    $stockTargets = @($dstDll)
-    if (-not $SkipBlood) {
-        $stockTargets += $baOut
-        $stockTargets += $daemonOut
-    } else {
-        foreach ($candidate in @($baOut, $daemonOut)) {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $stockTargets += $candidate }
-        }
-    }
-    foreach ($target in $stockTargets) {
-        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
-            Stop-HostBuild "missing staged artifact for self-check: $target"
-        }
-        if (Test-FileContainsText $target $mockMarker) {
-            Stop-HostBuild "stock build artifact contains $mockMarker : $target"
-        }
-    }
+} elseif ($SkipBlood -and $SkipLib) {
+    # Nothing is rebuilt, but still fail closed on the existing staged artifacts.
+    Assert-HostArtifacts $dstDll $baOut $daemonOut $CloudMock.IsPresent $SkipBlood.IsPresent $mockMarker
 }
 
 Write-Output "[build-blood-host] staged in $outDir"

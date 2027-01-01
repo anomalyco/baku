@@ -6763,7 +6763,7 @@ pub fn NativeEngine.object_inspect_at(e: NativeEngine, name: str, frame: Option<
     }
     ba_commands.jv.set(mut out, "modifiers", dp_modifiers_json_list(orig.clone()))
     ba_commands.jv.set(mut out, "constraints", dp_constraints_json_list(orig.clone()))
-    ba_commands.jv.set(mut out, "materials", dp_str_vec_v(orig.material_slots.clone()))
+    ba_commands.jv.set(mut out, "materials", dp_str_vec_v(dp_effective_materials(e, orig.clone())))
     ba_commands.jv.set(mut out, "custom_props", dp_idprops_json(orig.idprops.clone()))
     ba_commands.jv.set(mut out, "drivers", dp_drivers_for(e, orig.id, "object"))
     ba_commands.jv.set(mut out, "fcurves", dp_fcurves_json(e, orig.clone()))
@@ -6801,6 +6801,349 @@ pub fn NativeEngine.scene_inspect_json(e: NativeEngine) -> Result<str, ShimError
     }
     ba_commands.jv.set(mut out, "objects", ba_commands.jv.list_v(move rows))
     .Ok(ba_commands.jv.encode(out))
+}
+
+priv fn dp_effective_materials(e: NativeEngine, o: ObjectData) -> Vec<str> {
+    let out = Vec.new<str>()
+    let mesh_opt: Option<MeshData> = if o.obj_type == "MESH" && o.data_id != 0u64 {
+        match dp_find_idx_by_id(e.doc, Kind.Mesh, o.data_id) {
+            .Some(mi) => .Some(e.doc.meshes[mi].clone()),
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    match mesh_opt {
+        .Some(m) => {
+            if o.material_slots.len() == 0u64 {
+                let i: u64 = 0u64
+                while i < m.materials.len() {
+                    out.push(m.materials[i].clone())
+                    i = i + 1u64
+                }
+            } else {
+                let i: u64 = 0u64
+                while i < o.material_slots.len() {
+                    let s: str = o.material_slots[i].clone()
+                    if s.len() > 0u64 {
+                        out.push(s)
+                    } else if i < m.materials.len() {
+                        out.push(m.materials[i].clone())
+                    } else {
+                        out.push(s)
+                    }
+                    i = i + 1u64
+                }
+            }
+        },
+        .None => {
+            let i: u64 = 0u64
+            while i < o.material_slots.len() {
+                out.push(o.material_slots[i].clone())
+                i = i + 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn dp_bone_order_names(a: ArmatureData) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n: u64 = a.bones.len()
+    if n == 0u64 { return out }
+    let parent_idx = Vec.filled<i64>(n, -1i64)
+    let i: u64 = 0u64
+    while i < n {
+        match a.bones[i].parent.clone() {
+            .Some(pname) => {
+                let j: u64 = 0u64
+                while j < n {
+                    if a.bones[j].name == pname {
+                        parent_idx[i] = j.to_i64()
+                        break
+                    }
+                    j = j + 1u64
+                }
+            },
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    let visited = Vec.filled<bool>(n, false)
+    let roots = Vec.new<u64>()
+    let i2: u64 = 0u64
+    while i2 < n {
+        if parent_idx[i2] < 0i64 { roots.push(i2) }
+        i2 = i2 + 1u64
+    }
+    let stack = Vec.new<u64>()
+    let r: u64 = roots.len()
+    while r > 0u64 {
+        let rp = r - 1u64
+        stack.push(roots[rp])
+        r = r - 1u64
+    }
+    let scan: u64 = 0u64
+    while stack.len() > 0u64 || scan < n {
+        if stack.len() == 0u64 {
+            while scan < n && visited[scan] { scan = scan + 1u64 }
+            if scan >= n { break }
+            stack.push(scan)
+            scan = scan + 1u64
+        }
+        let idx: u64 = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        if visited[idx] { continue }
+        visited[idx] = true
+        out.push(a.bones[idx].name.clone())
+        let children = Vec.new<u64>()
+        let c: u64 = 0u64
+        while c < n {
+            if parent_idx[c] == idx.to_i64() && !visited[c] {
+                children.push(c)
+            }
+            c = c + 1u64
+        }
+        let cc: u64 = children.len()
+        while cc > 0u64 {
+            let cp = cc - 1u64
+            stack.push(children[cp])
+            cc = cc - 1u64
+        }
+    }
+    out
+}
+
+priv fn dp_ov_socket_index(node: ShaderNode, name: str) -> i64 {
+    let i: u64 = 0u64
+    while i < node.inputs.len() {
+        let s = node.inputs[i]
+        if s.name == name || s.identifier == name { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn dp_ov_find_node(tree: NodeTreeData, id: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].id == id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn dp_ov_input_default(tree: NodeTreeData, node_index: u64, name: str) -> Option<std.json.Value> {
+    let node = tree.nodes[node_index].clone()
+    let si = dp_ov_socket_index(node.clone(), name)
+    if si < 0i64 { return .None }
+    let sock_idx = si.to_u64()
+    let sock = node.inputs[sock_idx].clone()
+    let li: u64 = 0u64
+    while li < tree.links.len() {
+        let lk = tree.links[li]
+        if !lk.muted && lk.dst_node == node.id {
+            if lk.dst_index.to_u64() == sock_idx || lk.dst_socket == sock.name || lk.dst_socket == sock.identifier {
+                let sni = dp_ov_find_node(tree.clone(), lk.src_node)
+                if sni >= 0i64 {
+                    let snode = tree.nodes[sni.to_u64()].clone()
+                    let src_i: u64 = if lk.src_index.to_u64() < snode.outputs.len() {
+                        lk.src_index.to_u64()
+                    } else { 0u64 }
+                    if src_i < snode.outputs.len() {
+                        let dv = snode.outputs[src_i].default_value.clone()
+                        match dv {
+                            .Null => {}
+                            _ => return .Some(dv)
+                        }
+                    }
+                }
+            }
+        }
+        li = li + 1u64
+    }
+    let dv2 = sock.default_value.clone()
+    match dv2 {
+        .Null => .None,
+        _ => .Some(dv2)
+    }
+}
+
+priv fn dp_overview_world(e: NativeEngine, s: SceneData) -> std.json.Value {
+    let wname: str = match s.world {
+        .Some(n) => n.clone(),
+        .None => return .Null
+    }
+    let wid_opt = dp_find_id_by_name(e.doc, Kind.World, wname.clone())
+    let wid: u64 = match wid_opt { .Some(id) => id, .None => return .Null }
+    let wi: u64 = match dp_find_idx_by_id(e.doc, Kind.World, wid) { .Some(i) => i, .None => return .Null }
+    let w = e.doc.worlds[wi].clone()
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "name", ba_commands.jv.str_v(w.name.clone()))
+    let has_bg: bool = false
+    if w.use_nodes {
+        let tree = w.node_tree.clone()
+        let ti: u64 = 0u64
+        while ti < tree.nodes.len() {
+            let n = tree.nodes[ti].clone()
+            if n.bl_idname == "ShaderNodeBackground" || n.name == "Background" || n.name == "World Background" {
+                match dp_ov_input_default(tree.clone(), ti, "Color") {
+                    .Some(cv) => { ba_commands.jv.set(mut out, "color", cv) },
+                    .None => {}
+                }
+                let sf: f64 = match dp_ov_input_default(tree.clone(), ti, "Strength") {
+                    .Some(sv) => match sv.as_f64() { .Some(x) => x, .None => 1.0 },
+                    .None => 1.0
+                }
+                ba_commands.jv.set(mut out, "strength", ba_commands.jv.f64_v(sf))
+                has_bg = true
+                break
+            }
+            ti = ti + 1u64
+        }
+    }
+    if !has_bg {
+        match w.props.get_cloned("baku_hdri_strength") {
+            .Some(sv) => {
+                match sv.as_f64() {
+                    .Some(x) => ba_commands.jv.set(mut out, "strength", ba_commands.jv.f64_v(x)),
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn dp_overview_view_settings(s: SceneData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "view_transform", ba_commands.jv.str_v(s.color.view_transform.clone()))
+    ba_commands.jv.set(mut out, "look", ba_commands.jv.str_v(s.color.look.clone()))
+    ba_commands.jv.set(mut out, "exposure", ba_commands.jv.f32_v(s.color.exposure))
+    ba_commands.jv.set(mut out, "gamma", ba_commands.jv.f32_v(s.color.gamma))
+    out
+}
+
+priv fn dp_overview_armature_row(e: NativeEngine, o: ObjectData) -> Option<std.json.Value> {
+    let ai_opt: Option<u64> = if o.data_id != 0u64 {
+        dp_find_idx_by_id(e.doc, Kind.Armature, o.data_id)
+    } else {
+        match dp_find_id_by_name(e.doc, Kind.Armature, o.name.clone()) {
+            .Some(aid) => dp_find_idx_by_id(e.doc, Kind.Armature, aid),
+            .None => .None
+        }
+    }
+    let ai: u64 = match ai_opt { .Some(i) => i, .None => {
+        match dp_find_id_by_name(e.doc, Kind.Armature, o.name.clone()) {
+            .Some(aid) => match dp_find_idx_by_id(e.doc, Kind.Armature, aid) { .Some(i) => i, .None => return .None },
+            .None => return .None
+        }
+    } }
+    let a = e.doc.armatures[ai].clone()
+    let bone_names = dp_bone_order_names(a.clone())
+    let row = ba_commands.jv.obj()
+    ba_commands.jv.set(mut row, "name", ba_commands.jv.str_v(o.name.clone()))
+    ba_commands.jv.set(mut row, "bones", ba_commands.jv.i64_v(bone_names.len().to_i64()))
+    ba_commands.jv.set(mut row, "bone_names", dp_str_vec_v(bone_names))
+    let controls = Vec.new<std.json.Value>()
+    let pi: u64 = 0u64
+    while pi < o.pose_bones.len() {
+        let pb = o.pose_bones[pi].clone()
+        if pb.idprops.len() > 0u64 {
+            let co = ba_commands.jv.obj()
+            ba_commands.jv.set(mut co, "bone", ba_commands.jv.str_v(pb.name.clone()))
+            ba_commands.jv.set(mut co, "props", dp_idprops_json(pb.idprops.clone()))
+            controls.push(co)
+        }
+        pi = pi + 1u64
+    }
+    if controls.len() > 0u64 {
+        ba_commands.jv.set(mut row, "controls", ba_commands.jv.list_v(move controls))
+    }
+    match o.action {
+        .Some(ba) => {
+            match dp_find_idx_by_id(e.doc, Kind.Action, ba.action.id) {
+                .Some(acti) => {
+                    ba_commands.jv.set(mut row, "action", ba_commands.jv.str_v(e.doc.actions[acti].name.clone()))
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    let dc: u64 = 0u64
+    let di: u64 = 0u64
+    while di < e.doc.drivers.len() {
+        if e.doc.drivers[di].owner_id == o.id { dc = dc + 1u64 }
+        di = di + 1u64
+    }
+    if dc > 0u64 {
+        ba_commands.jv.set(mut row, "drivers", ba_commands.jv.i64_v(dc.to_i64()))
+    }
+    .Some(row)
+}
+
+priv fn dp_overview_actions(e: NativeEngine, s: SceneData) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let users = std.BTreeMap.new<u64, Vec<str>>()
+    match s.action {
+        .Some(ba) => {
+            let list_opt = users.get_cloned(ba.action.id)
+            let list = match list_opt { .Some(l) => l, .None => Vec.new<str>() }
+            list.push(s.name.clone())
+            users.insert(ba.action.id, list)
+        },
+        .None => {}
+    }
+    let oi: u64 = 0u64
+    while oi < e.doc.objects.len() {
+        let o = e.doc.objects[oi].clone()
+        match o.action {
+            .Some(ba) => {
+                let list_opt = users.get_cloned(ba.action.id)
+                let list = match list_opt { .Some(l) => l, .None => Vec.new<str>() }
+                list.push(o.name.clone())
+                users.insert(ba.action.id, list)
+            },
+            .None => {}
+        }
+        oi = oi + 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < e.doc.actions.len() {
+        let a = e.doc.actions[ai].clone()
+        let row = ba_commands.jv.obj()
+        ba_commands.jv.set(mut row, "name", ba_commands.jv.str_v(a.name.clone()))
+        let any: bool = false
+        let min_frame: f64 = std.f64.INFINITY
+        let max_frame: f64 = std.f64.NEG_INFINITY
+        let fi: u64 = 0u64
+        while fi < a.fcurves.len() {
+            let keys = a.fcurves[fi].keyframes
+            let ki: u64 = 0u64
+            while ki < keys.len() {
+                any = true
+                let f = keys[ki].frame.to_f64()
+                min_frame = std.f64.min(min_frame, f)
+                max_frame = std.f64.max(max_frame, f)
+                ki = ki + 1u64
+            }
+            fi = fi + 1u64
+        }
+        let frame_start: f64 = if a.use_frame_range || !any { a.frame_start.to_f64() } else { min_frame }
+        let frame_end: f64 = if a.use_frame_range || !any { a.frame_end.to_f64() } else { max_frame }
+        ba_commands.jv.set(mut row, "frame_start", ba_commands.jv.f64_v(frame_start))
+        ba_commands.jv.set(mut row, "frame_end", ba_commands.jv.f64_v(frame_end))
+        ba_commands.jv.set(mut row, "fcurves", ba_commands.jv.i64_v(a.fcurves.len().to_i64()))
+        match users.get_cloned(a.id) {
+            .Some(ul) => ba_commands.jv.set(mut row, "users", dp_str_vec_v(ul)),
+            .None => {}
+        }
+        out.push(row)
+        ai = ai + 1u64
+    }
+    out
 }
 
 pub fn NativeEngine.inspect_overview(e: NativeEngine) -> Result<std.json.Value, ShimError> {
@@ -6851,9 +7194,10 @@ pub fn NativeEngine.inspect_overview(e: NativeEngine) -> Result<std.json.Value, 
     let soi: u64 = 0u64
     while soi < e.doc.objects.len() {
         let o = e.doc.objects[soi].clone()
+        let emats = dp_effective_materials(e, o.clone())
         let osi: u64 = 0u64
-        while osi < o.material_slots.len() {
-            let mn = o.material_slots[osi].clone()
+        while osi < emats.len() {
+            let mn = emats[osi].clone()
             if mn.len() > 0u64 {
                 let prev: i64 = match slot_counts.get_cloned(mn.clone()) { .Some(v) => v, .None => 0i64 }
                 slot_counts.insert(mn, prev + 1i64)
@@ -6925,6 +7269,179 @@ pub fn NativeEngine.inspect_overview(e: NativeEngine) -> Result<std.json.Value, 
         k = k + 1u64
     }
     ba_commands.jv.set(mut out, "collections", ba_commands.jv.list_v(move cols))
+
+    // parents: object and bone-parent forest
+    let children_of = std.BTreeMap.new<str, Vec<str>>()
+    let bone_children_of = std.BTreeMap.new<str, std.BTreeMap<str, Vec<str>>>()
+    let parent_names = std.BTreeMap.new<str, bool>()
+    let poi: u64 = 0u64
+    while poi < e.doc.objects.len() {
+        let o = e.doc.objects[poi].clone()
+        match o.parent.clone() {
+            .Some(pname) => {
+                if o.parent_type == "BONE" && o.parent_bone.len() > 0u64 {
+                    let bones_opt = bone_children_of.get_cloned(pname.clone())
+                    let bones = match bones_opt { .Some(b) => b, .None => std.BTreeMap.new<str, Vec<str>>() }
+                    let list_opt = bones.get_cloned(o.parent_bone.clone())
+                    let blist = match list_opt { .Some(l) => l, .None => Vec.new<str>() }
+                    blist.push(o.name.clone())
+                    bones.insert(o.parent_bone.clone(), blist)
+                    bone_children_of.insert(pname.clone(), bones)
+                } else {
+                    let list_opt = children_of.get_cloned(pname.clone())
+                    let clist = match list_opt { .Some(l) => l, .None => Vec.new<str>() }
+                    clist.push(o.name.clone())
+                    children_of.insert(pname.clone(), clist)
+                }
+                parent_names.insert(pname, true)
+            },
+            .None => {}
+        }
+        poi = poi + 1u64
+    }
+    if parent_names.len() > 0u64 {
+        let parr = Vec.new<std.json.Value>()
+        let pks = parent_names.keys_cloned()
+        let pki: u64 = 0u64
+        while pki < pks.len() {
+            let p = pks[pki].clone()
+            let pd = ba_commands.jv.obj()
+            ba_commands.jv.set(mut pd, "name", ba_commands.jv.str_v(p.clone()))
+            match children_of.get_cloned(p.clone()) {
+                .Some(ch) => { ba_commands.jv.set(mut pd, "children", dp_str_vec_v(ch)) },
+                .None => {}
+            }
+            match bone_children_of.get_cloned(p.clone()) {
+                .Some(bones) => {
+                    let bo = ba_commands.jv.obj()
+                    let bks2 = bones.keys_cloned()
+                    let bki2: u64 = 0u64
+                    while bki2 < bks2.len() {
+                        match bones.get_cloned(bks2[bki2].clone()) {
+                            .Some(bl) => { ba_commands.jv.set(mut bo, bks2[bki2].clone(), dp_str_vec_v(bl)) },
+                            .None => {}
+                        }
+                        bki2 = bki2 + 1u64
+                    }
+                    ba_commands.jv.set(mut pd, "bones", bo)
+                },
+                .None => {}
+            }
+            parr.push(pd)
+            pki = pki + 1u64
+        }
+        ba_commands.jv.set(mut out, "parents", ba_commands.jv.list_v(move parr))
+    }
+
+    // armatures, cameras and lights
+    let arms = Vec.new<std.json.Value>()
+    let cam_rows = Vec.new<std.json.Value>()
+    let light_rows = Vec.new<std.json.Value>()
+    let coi: u64 = 0u64
+    while coi < e.doc.objects.len() {
+        let o = e.doc.objects[coi].clone()
+        if o.obj_type == "ARMATURE" {
+            match dp_overview_armature_row(e, o.clone()) {
+                .Some(row) => arms.push(row),
+                .None => {}
+            }
+        } else if o.obj_type == "CAMERA" {
+            if o.data_id != 0u64 {
+                match dp_find_idx_by_id(e.doc, Kind.Camera, o.data_id) {
+                    .Some(_) => {
+                        let row = ba_commands.jv.obj()
+                        ba_commands.jv.set(mut row, "name", ba_commands.jv.str_v(o.name.clone()))
+                        ba_commands.jv.deep_merge(mut row, dp_camera_detail(e, o.data_id))
+                        if o.parent is .Some(_) || o.constraints.len() > 0u64 || o.matrix_world_override is .Some(_) {
+                            let wm = dp_world_matrix_of(e, o.clone())
+                            let wm_rows = ba_commands.math.Mat4.to_rows_f32(wm)
+                            ba_commands.jv.set(mut row, "matrix_world", dp_mat4_rows_v(wm_rows))
+                        }
+                        cam_rows.push(row)
+                    },
+                    .None => {}
+                }
+            }
+        } else if o.obj_type == "LIGHT" || o.obj_type == "LAMP" {
+            if o.data_id != 0u64 {
+                match dp_find_idx_by_id(e.doc, Kind.Light, o.data_id) {
+                    .Some(_) => {
+                        let row = ba_commands.jv.obj()
+                        ba_commands.jv.set(mut row, "name", ba_commands.jv.str_v(o.name.clone()))
+                        ba_commands.jv.deep_merge(mut row, dp_light_detail(e, o.data_id))
+                        light_rows.push(row)
+                    },
+                    .None => {}
+                }
+            }
+        }
+        coi = coi + 1u64
+    }
+    if arms.len() > 0u64 {
+        ba_commands.jv.set(mut out, "armatures", ba_commands.jv.list_v(move arms))
+    }
+    if cam_rows.len() > 0u64 {
+        ba_commands.jv.set(mut out, "cameras", ba_commands.jv.list_v(move cam_rows))
+    }
+    if light_rows.len() > 0u64 {
+        ba_commands.jv.set(mut out, "lights", ba_commands.jv.list_v(move light_rows))
+    }
+
+    // actions
+    let acts = dp_overview_actions(e, s.clone())
+    if acts.len() > 0u64 {
+        ba_commands.jv.set(mut out, "actions", ba_commands.jv.list_v(move acts))
+    }
+
+    // world and view settings
+    ba_commands.jv.set(mut out, "world", dp_overview_world(e, s.clone()))
+    ba_commands.jv.set(mut out, "view_settings", dp_overview_view_settings(s.clone()))
+
+    // custom properties and anchors
+    let custom_props = Vec.new<std.json.Value>()
+    let anchors = Vec.new<std.json.Value>()
+    let cpoi: u64 = 0u64
+    while cpoi < e.doc.objects.len() {
+        let o = e.doc.objects[cpoi].clone()
+        if o.idprops.len() > 0u64 {
+            let entry = ba_commands.jv.obj()
+            ba_commands.jv.set(mut entry, "object", ba_commands.jv.str_v(o.name.clone()))
+            ba_commands.jv.set(mut entry, "props", dp_idprops_json(o.idprops.clone()))
+            custom_props.push(entry)
+        }
+        if o.obj_type == "EMPTY" {
+            match o.idprops.get_cloned("anchor") {
+                .Some(av) => {
+                    let entry = ba_commands.jv.obj()
+                    ba_commands.jv.set(mut entry, "name", ba_commands.jv.str_v(o.name.clone()))
+                    ba_commands.jv.set(mut entry, "anchor", av)
+                    anchors.push(entry)
+                },
+                .None => {}
+            }
+        }
+        cpoi = cpoi + 1u64
+    }
+    if custom_props.len() > 0u64 {
+        ba_commands.jv.set(mut out, "custom_props", ba_commands.jv.list_v(move custom_props))
+    }
+    if anchors.len() > 0u64 {
+        ba_commands.jv.set(mut out, "anchors", ba_commands.jv.list_v(move anchors))
+    }
+
+    // libraries
+    let libs = Vec.new<std.json.Value>()
+    let cli: u64 = 0u64
+    while cli < e.doc.libraries.len() {
+        let fp = e.doc.libraries[cli].filepath.clone()
+        if fp.len() > 0u64 {
+            libs.push(ba_commands.jv.str_v(fp))
+        }
+        cli = cli + 1u64
+    }
+    if libs.len() > 0u64 {
+        ba_commands.jv.set(mut out, "libraries", ba_commands.jv.list_v(move libs))
+    }
     .Ok(out)
 }
 

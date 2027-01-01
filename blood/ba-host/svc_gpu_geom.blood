@@ -676,7 +676,7 @@ priv fn sgg_remesh_live(req: ba_commands.svc.types.RemeshReq) -> Result<ba_comma
     if !is_voxel {
         return .Err(ba_protocol.CommandError.new(.ValidationError, "remesh: unsupported mode (use VOXEL)"))
     }
-    let pkg_mode = if mode_l == "dual_contour" {
+    let pkg_mode = if mode_l == "dual_contour" && req.fix_poles {
         ba_remesh_gpu.Mode.DualContour
     } else {
         ba_remesh_gpu.Mode.SurfaceNets
@@ -694,14 +694,9 @@ priv fn sgg_remesh_live(req: ba_commands.svc.types.RemeshReq) -> Result<ba_comma
     let adaptivity = req.adaptivity
     let use_gpu = ba_host.gpu_available()
     let res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = if use_gpu {
-        if adaptivity > 0.0f32 {
-            let ad = adaptivity.to_f64()
-            let r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_adaptive(pkg_in, settings, ad, req.fix_poles)
-            r
-        } else {
-            let r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh(pkg_in, settings)
-            r
-        }
+        let ad = adaptivity.to_f64()
+        let r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_adaptive(pkg_in, settings, ad, req.fix_poles)
+        r
     } else {
         let r: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.remesh_cpu(pkg_in, settings)
         match r {
@@ -742,22 +737,18 @@ priv fn sgg_decimate_live(req: ba_commands.svc.types.DecimateReq) -> Result<ba_c
             (n_t.to_f32() * r).to_u64()
         }
     }
-    if target >= n_t {
-        return .Ok(ba_commands.svc.types.RemeshResp {
-            mesh: req.mesh.clone(),
-            backend: "cpu",
-            warnings: Vec.new(),
-        })
-    }
     let pkg_in = sgg_remesh_mesh_in(req.mesh.clone(), true)
-    let has_uvs = pkg_in.uvs.len() > 0u64
     let cfg = ba_remesh_gpu.Decimate {
         target_tris: target,
-        preserve_uv_seams: has_uvs,
+        preserve_uv_seams: req.preserve_seams || req.preserve_uv,
         preserve_boundaries: req.preserve_boundary,
-        preserve_sharp: true,
+        preserve_sharp: req.preserve_sharp,
     }
-    let dec_res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = try ba_remesh_gpu.decimate(pkg_in, cfg)
+    let dec_res: Result<ba_remesh_gpu.Mesh, ba_remesh_gpu.Error> = if req.best_effort {
+        try ba_remesh_gpu.decimate_best_effort(pkg_in, cfg)
+    } else {
+        try ba_remesh_gpu.decimate(pkg_in, cfg)
+    }
     let pkg_out = match dec_res {
         .Ok(m) => m,
         .Err(e) => return .Err(sgg_remesh_err(e)),

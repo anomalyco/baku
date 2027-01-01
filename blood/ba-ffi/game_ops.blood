@@ -1696,20 +1696,34 @@ priv fn game_ops_inner_set_material_slot(mut st: SceneState, id: u32, slot: u32,
     }
     let len = st.objects[oi].materials.len()
     let s = slot.to_u64()
+    let updated = st.objects[oi].materials.clone()
     if s < len {
-        st.objects[oi].materials[s] = mat_id
+        updated[s] = mat_id
     } else if s == len {
-        st.objects[oi].materials.push(mat_id)
+        updated.push(mat_id)
     } else {
         fail err_invalid("material slot $slot is past the end of $len slots")
+    }
+    let linked_data = st.objects[oi].data_id
+    for j in 0u64..st.objects.len() {
+        let same = j == oi || (linked_data is .Some(did) && st.objects[j].data_id is .Some(d2) && did == d2)
+        if same {
+            st.objects[j].materials = updated.clone()
+        }
     }
     st.edited = true
 }
 
 priv fn game_ops_inner_clear_materials(mut st: SceneState, id: u32) -> () fails { FfiError } {
     let oi = game_ops_resolve_obj_index(st, id)?
-    st.objects[oi].materials = Vec.new<u32>()
-    if st.objects[oi].data_id is .Some(did) {
+    let linked_data = st.objects[oi].data_id
+    for j in 0u64..st.objects.len() {
+        let same = j == oi || (linked_data is .Some(did) && st.objects[j].data_id is .Some(d2) && did == d2)
+        if same {
+            st.objects[j].materials = Vec.new<u32>()
+        }
+    }
+    if linked_data is .Some(did) {
         if st.find_mesh_idx(did) is .Some(mi) {
             let n = st.meshes[mi].material_indices.len()
             for k in 0u64..n {
@@ -1812,13 +1826,69 @@ priv fn game_ops_remap_image_paths(mut st: SceneState, from_dir: Option<str>, to
     }
 }
 
+priv fn game_ops_save_blend_snapshot(
+    mut snapshot: SceneState,
+    path: str,
+    relative_remap: bool,
+    autopack: bool,
+    compress: bool,
+    copy_persist: bool,
+) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend } fails { FfiError } {
+    if snapshot.is_engine {
+        engine_persist_sim_sources_for_save(mut snapshot, path, copy_persist)?
+    }
+    if autopack {
+        for i in 0u64..snapshot.images.len() {
+            if !snapshot.images[i].packed {
+                let iid = snapshot.images[i].id
+                game_ops_pack_image_mut(mut snapshot, iid)?
+            }
+        }
+    }
+    let to_dir = match path_parent(path) {
+        .Some(d) => {
+            if d.is_empty() { "" } else { d }
+        },
+        .None => "",
+    }
+    let from_dir: Option<str> = match snapshot.source_path {
+        .Some(old) => match path_parent(old) {
+            .Some(d) => {
+                if d.is_empty() { .None } else { .Some(d) }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if relative_remap {
+        let differs = match from_dir {
+            .Some(d) => d != to_dir,
+            .None => !to_dir.is_empty(),
+        }
+        if differs {
+            game_ops_remap_image_paths(mut snapshot, from_dir, to_dir)
+        }
+    }
+    let bytes = CoreBackend.save_blend_bytes(snapshot, compress)?
+    let wr_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, bytes)
+    match wr_res {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_at(path, e),
+    }
+}
+
 priv fn game_ops_inner_save_blend(mut st: SceneState, path: str, flags: u32) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend } fails { FfiError } {
     let relative_remap = (flags & 1u32) != 0u32
     let autopack = (flags & 2u32) != 0u32
     let compress = (flags & 4u32) != 0u32
     let do_copy = (flags & 8u32) != 0u32
+    if do_copy {
+        let snapshot = st.clone()
+        game_ops_save_blend_snapshot(mut snapshot, path, relative_remap, autopack, compress, true)?
+        return
+    }
     if st.is_engine {
-        engine_persist_sim_sources_for_save(mut st, path, do_copy)?
+        engine_persist_sim_sources_for_save(mut st, path, false)?
     }
     if autopack {
         for i in 0u64..st.images.len() {
@@ -1859,14 +1929,12 @@ priv fn game_ops_inner_save_blend(mut st: SceneState, path: str, flags: u32) nee
         .Ok(_) => {},
         .Err(e) => fail err_io_at(path, e),
     }
-    if !do_copy {
-        if relative_remap {
-            st = snapshot.clone()
-        }
-        st.source_path = .Some(path.clone())
-        st.source_bytes = .Some(bytes.clone())
-        st.edited = false
+    if relative_remap {
+        st = snapshot.clone()
     }
+    st.source_path = .Some(path.clone())
+    st.source_bytes = .Some(bytes.clone())
+    st.edited = false
 }
 
 priv fn game_ops_inner_export(st: SceneState, path: str, opts: ExportAssetOptions) needs { CoreBackend } fails { FfiError } {
@@ -2132,7 +2200,13 @@ priv fn game_ops_build_mesh_read(st: SceneState, id: u32, room: BaMeshInfo, eval
     }
     let sharp_count = sharp_pairs.len() / 2u64
     let uv_pairs = Vec.new<[f32; 2]>()
-    let active = mesh.active_uv.to_u64()
+    let active = if mesh.render_uv.to_u64() < mesh.uv_layers.len() {
+        mesh.render_uv.to_u64()
+    } else if mesh.active_uv.to_u64() < mesh.uv_layers.len() {
+        mesh.active_uv.to_u64()
+    } else {
+        0u64
+    }
     if active < mesh.uv_layers.len() {
         let layer = mesh.uv_layers[active]
         for i in 0u64..layer.uvs.len() { uv_pairs.push(layer.uvs[i]) }
@@ -2706,6 +2780,153 @@ pub fn impl_ba_scene_bake_ex(scene: u64, target_id: u32, source_ids: u64, source
         .Err(e) => fail e.clone(),
     }
 }
+priv fn game_ops_eval_subsurf_mesh(mesh: MeshData, levels: u32) -> MeshData fails { FfiError } {
+    if levels == 0u32 { return mesh.clone() }
+    let topo = ba_shape.gn.Topology.default()
+    let has_poly = mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() >= 3u64
+    if has_poly {
+        let faces = mesh.face_offsets.len() - 1u64
+        for f in 0u64..faces {
+            let start = mesh.face_offsets[f].to_u64()
+            let end = mesh.face_offsets[f + 1u64].to_u64()
+            if end <= start || end - start < 3u64 || end > mesh.corner_verts.len() { continue }
+            let face = Vec.with_capacity<u32>(end - start)
+            let ci = start
+            while ci < end {
+                face.push(mesh.corner_verts[ci])
+                ci += 1u64
+            }
+            topo.push_vec(face)
+        }
+    } else {
+        let tc = mesh.indices.len() / 3u64
+        for t in 0u64..tc {
+            topo.push_tri(mesh.indices[t * 3u64], mesh.indices[t * 3u64 + 1u64], mesh.indices[t * 3u64 + 2u64])
+        }
+    }
+    let face_count = ba_shape.gn.Topology.face_count(topo)
+    let corner_count = topo.indices.len()
+    let positions = Vec.with_capacity<math.Vec3>(mesh.positions.len())
+    for p in mesh.positions {
+        positions.push(math.Vec3.new(p[0u64], p[1u64], p[2u64]))
+    }
+    let has_uv = mesh.uv_layers.len() > 0u64
+    let uv_index = if mesh.render_uv.to_u64() < mesh.uv_layers.len() { mesh.render_uv.to_u64() } else { 0u64 }
+    let uvs = Vec.filled<math.Vec2>(mesh.positions.len(), math.Vec2.ZERO)
+    if has_uv {
+        let layer = mesh.uv_layers[uv_index]
+        if layer.uvs.len() >= corner_count {
+            let assigned = Vec.filled<bool>(mesh.positions.len(), false)
+            let ci = 0u64
+            while ci < corner_count {
+                let v = topo.indices[ci].to_u64()
+                if v < uvs.len() && !assigned[v] {
+                    uvs[v] = math.Vec2.new(layer.uvs[ci][0u64], layer.uvs[ci][1u64])
+                    assigned[v] = true
+                }
+                ci += 1u64
+            }
+        }
+    }
+    let empty_uvs = Vec.new<math.Vec2>()
+    let uv_arg = if has_uv { uvs.view_of() } else { empty_uvs.view_of() }
+    let mesh_res = try ba_shape.gn.Mesh.new(positions.view_of(), topo, uv_arg)
+    let gn_mesh = match mesh_res {
+        .Ok(v) => v,
+        .Err(e) => fail err_invalid("subsurf failed: ${e.message}"),
+    }
+    let face_mats = Vec.with_capacity<u32>(face_count)
+    let face_smooth = Vec.with_capacity<u32>(face_count)
+    for f in 0u64..face_count {
+        let m = if f < mesh.material_indices.len() { mesh.material_indices[f] } else { 0u32 }
+        face_mats.push(m)
+        let sharp = if f < mesh.sharp_faces.len() { mesh.sharp_faces[f] } else { false }
+        if sharp { face_smooth.push(0u32) } else { face_smooth.push(1u32) }
+    }
+    gn_mesh.materials = face_mats
+    gn_mesh.smooth = face_smooth
+    let creases = Vec.new<ba_shape.gn.EdgeCrease>()
+    if !mesh.edge_creases.is_empty() && mesh.edges.len() == mesh.edge_creases.len() {
+        for ei in 0u64..mesh.edges.len() {
+            let s = mesh.edge_creases[ei]
+            let e = mesh.edges[ei]
+            if s > 0.0f32 && e[0u64] >= 0i32 && e[1u64] >= 0i32 {
+                creases.push(ba_shape.gn.EdgeCrease.new(e[0u64].to_u32(), e[1u64].to_u32(), s))
+            }
+        }
+    }
+    let op = ba_shape.gn.Subsurf { levels: levels, simple: false }
+    let sub_res = try ba_shape.gn.apply_subsurf_with_creases(op, gn_mesh, creases.view_of())
+    let sub_pair = match sub_res {
+        .Ok(v) => v,
+        .Err(e) => fail err_invalid("subsurf failed: ${e.message}"),
+    }
+    let out_gn = sub_pair.0
+    let out_positions = Vec.with_capacity<[f32; 3]>(out_gn.positions.len())
+    for p in out_gn.positions {
+        out_positions.push([p.x, p.y, p.z])
+    }
+    let poly_offsets = out_gn.topology.face_offsets.clone()
+    let poly_corners = out_gn.topology.indices.clone()
+    let out_faces = if poly_offsets.len() >= 2u64 { poly_offsets.len() - 1u64 } else { 0u64 }
+    let tri_indices = Vec.new<u32>()
+    for f in 0u64..out_faces {
+        let start = poly_offsets[f].to_u64()
+        let end = poly_offsets[f + 1u64].to_u64()
+        if end <= start || end - start < 3u64 || end > poly_corners.len() { continue }
+        let a = poly_corners[start]
+        let k = start + 1u64
+        while k + 1u64 < end {
+            tri_indices.push(a)
+            tri_indices.push(poly_corners[k])
+            tri_indices.push(poly_corners[k + 1u64])
+            k += 1u64
+        }
+    }
+    let out_mats = Vec.with_capacity<u32>(out_faces)
+    let out_sharp = Vec.with_capacity<bool>(out_faces)
+    for f in 0u64..out_faces {
+        if f < out_gn.materials.len() { out_mats.push(out_gn.materials[f]) } else { out_mats.push(0u32) }
+        let sm = if f < out_gn.smooth.len() { out_gn.smooth[f] != 0u32 } else { true }
+        out_sharp.push(!sm)
+    }
+    let out_uv_layers = Vec.new<UvLayer>()
+    if has_uv {
+        let layer_name = mesh.uv_layers[uv_index].name.clone()
+        let out_uvs = Vec.with_capacity<[f32; 2]>(poly_corners.len())
+        let ci = 0u64
+        while ci < poly_corners.len() {
+            let v = poly_corners[ci].to_u64()
+            if v < out_gn.uvs.len() {
+                let uv = out_gn.uvs[v]
+                out_uvs.push([uv.x, uv.y])
+            } else {
+                out_uvs.push([0.0f32, 0.0f32])
+            }
+            ci += 1u64
+        }
+        out_uv_layers.push(UvLayer { name: layer_name, uvs: out_uvs })
+    }
+    let out = mesh.clone()
+    out.positions = out_positions
+    out.indices = tri_indices
+    out.edges = model_compute_poly_edges(poly_offsets.view_of(), poly_corners.view_of())
+    out.normals = model_vertex_normals(out.positions.view_of(), out.indices.view_of())
+    out.uv_layers = out_uv_layers
+    if out.uv_layers.len() > 0u64 {
+        out.active_uv = 0u32
+        out.render_uv = 0u32
+    }
+    out.material_indices = out_mats
+    out.sharp_faces = out_sharp
+    out.sharp_edges = Vec.new<bool>()
+    out.edge_creases = Vec.new<f32>()
+    out.face_offsets = poly_offsets
+    out.corner_verts = poly_corners
+    let _ = out.remove_attr("custom_normal")
+    out
+}
+
 /// Evaluate a mesh object's shape keys and enabled modifiers for `evaluated = 1` reads.
 pub fn standalone_eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { FfiError } {
     let (oi, mi) = scene.resolve_mesh_obj(obj_id)?
@@ -2759,15 +2980,35 @@ pub fn standalone_eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { 
     for k in 0u64..mods.len() {
         let entry = mods[k]
         if !entry.enabled { continue }
-        match entry.kind {
-            BA_MOD_SOLIDIFY => {
-                let spec = entry.spec
-                let thickness = if spec.param0 != 0.0f32 { spec.param0 } else { 0.02f32 }
-                let offset = spec.param1
-                let rim = (spec.flags & 1u32) == 0u32
-                out = CpuSolidify {}.solidify_mesh(out, thickness, offset, rim)?
-            },
-            _ => fail err_backend_unwired("ba_core", "eval_mesh(modifier)"),
+        if entry.kind == BA_MOD_SUBSURF {
+            let levels = if entry.spec.count == 0u32 { 1u32 } else { entry.spec.count }
+            out = game_ops_eval_subsurf_mesh(out, levels)?
+        } else if entry.kind == BA_MOD_SHRINKWRAP {
+            let target_id = engine_mesh_mat_modifier_target_id(scene, entry)
+            if target_id is .Some(tid) {
+                let targets = engine_mesh_mat_world_positions(scene, tid)?
+                let src_world = scene.world_matrix(obj_id)?
+                let src_inv = engine_mesh_mat_invert_checked(src_world, "source transform")?
+                engine_mesh_mat_shrinkwrap(mut out, src_world, src_inv, targets.view_of(), entry.spec.param0)?
+            }
+        } else if entry.kind == BA_MOD_DATA_TRANSFER {
+            let target_id = engine_mesh_mat_modifier_target_id(scene, entry)
+            if target_id is .Some(tid) {
+                let toi_tmi = scene.resolve_mesh_obj(tid)?
+                let tmi = toi_tmi.1
+                let target_world = scene.world_matrix(tid)?
+                let target_positions = scene.meshes[tmi].positions.clone()
+                let target_indices = scene.meshes[tmi].indices.clone()
+                let target_uvs = if scene.meshes[tmi].uv_layers.len() > 0u64 {
+                    scene.meshes[tmi].uv_layers[0u64].uvs.clone()
+                } else {
+                    Vec.new<[f32; 2]>()
+                }
+                let src_world = scene.world_matrix(obj_id)?
+                engine_mesh_mat_data_transfer(mut out, src_world, target_world, target_positions.view_of(), target_indices.view_of(), target_uvs.view_of())
+            }
+        } else {
+            engine_mesh_mat_apply_mesh_modifier(mut out, entry)?
         }
     }
     out
