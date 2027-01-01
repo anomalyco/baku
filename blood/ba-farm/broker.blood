@@ -267,6 +267,7 @@ priv struct BrokerRunExtra {
     swarm_producer: Option<Hash32>,
     swarm_ready: bool,
     swarm_producer_sent: bool,
+    swarm_last_issued: u64,
 }
 
 priv struct BrokerPinnedWaiter {
@@ -3242,6 +3243,7 @@ priv fn broker_start_inner(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             swarm_producer: if is_pinned { seeder_opt } else { Option.None },
             swarm_ready: false,
             swarm_producer_sent: false,
+            swarm_last_issued: 0u64,
         })
         match plan.direct {
             .Some(_owner) => match plan.worker_peer {
@@ -5259,7 +5261,7 @@ pub fn broker_swarm_set_ready(h: view std.sync.Shared<std.sync.Mutex<BrokerState
 
 pub fn broker_swarm_grant_build(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   run_id: Id16, now_ms: u64) -> Option<Vec<u8>> needs { std.sys.Clock } {
-    let built = h.with_mutex { st =>
+    let built = h.with_mutex { mut st =>
         let Some(ri) = broker_run_idx(st, run_id) else { return Option.None }
         let Some(ei) = broker_extra_idx(st, run_id) else { return Option.None }
         let producer = match st.run_extra[ei].swarm_producer {
@@ -5305,11 +5307,15 @@ pub fn broker_swarm_grant_build(h: view std.sync.Shared<std.sync.Mutex<BrokerSta
         let has_prod = false
         for sp in peers { if hash32_eq(sp.id, producer) { has_prod = true } }
         if !has_prod { return Option.None }
-        Option.Some((peers, clusters, producer))
+        let base_issued = now_ms / 1000u64
+        let prev_issued = st.run_extra[ei].swarm_last_issued
+        let issued = if base_issued > prev_issued { base_issued } else { prev_issued.saturating_add(1u64) }
+        st.run_extra[ei].swarm_last_issued = issued
+        Option.Some((peers, clusters, producer, issued, st.trust.seed))
     }
     let Some(pair) = built else { return Option.None }
-    let (peers, clusters, producer) = pair
-    let signed = try { swarm_token_sign(h.with_mutex { st => st.trust.seed }, run_id, now_ms / 1000u64, peers, .Some(producer), clusters, false)? } catch { _ => return Option.None }
+    let (peers, clusters, producer, issued, seed) = pair
+    let signed = try { swarm_token_sign(seed, run_id, issued, peers, .Some(producer), clusters, false)? } catch { _ => return Option.None }
     Option.Some(signed)
 }
 
@@ -7244,7 +7250,7 @@ priv fn broker_extra_blank(id: Id16) -> BrokerRunExtra {
         digest: ZERO_HASH32, recipe_hash: ZERO_HASH32, receipts: Vec.new<BrokerPendingReceipt>(),
         local_queue: Vec.new<(Id16, Unit)>(), local_attempt: .None, delivered: 0u32, local_count: 0u32,
         input: 0u64, home_scene_bytes_sent: 0u64, hits: 0u64, relay_bytes: 0u64,
-        peer_bytes: 0u64, sample_bytes: 0u64, output: 0u64, p2p_attempted: 0u64, p2p_succeeded: 0u64, last_committed: .None, swarm_producer: Option.None, swarm_ready: false, swarm_producer_sent: false,
+        peer_bytes: 0u64, sample_bytes: 0u64, output: 0u64, p2p_attempted: 0u64, p2p_succeeded: 0u64, last_committed: .None, swarm_producer: Option.None, swarm_ready: false, swarm_producer_sent: false, swarm_last_issued: 0u64,
         mixed: .None, rendered_sent: false, publication_deadline_ms: 0u64, complete_sent: false, terminal: false, journal_cleaned: false,
         stale_in_run: 0u64, issued_attempts: Vec.new<(Id16, u32, Hash32, Unit)>(),
         declined: Vec.new<Hash32>(), contributors: Vec.new<(Hash32, u32)>(), trace: Vec.new<(i32, Device, Hash32, u64, u64)>(),

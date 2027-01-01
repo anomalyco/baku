@@ -504,6 +504,19 @@ priv fn swarm_token_install(mut s: SwarmHub, run: Id16, token: Vec<u8>, owner: O
     s.failed.clear()
 }
 
+pub fn swarm_hub_refresh_token(mut s: SwarmHub, run: Id16, token: Vec<u8>, owner: Owner, now_ms: u64) -> bool {
+    if !id16_eq(s.active.run, run) { return false }
+    let leaves = s.extra.leaves.clone()
+    let expected = s.extra.expected.clone()
+    let aux = s.active.aux
+    try {
+        swarm_token_install(mut s, run, token, owner, now_ms, aux, leaves, expected)?
+        true
+    } catch {
+        FarmError { .. } => false,
+    }
+}
+
 pub fn swarm_session_receiving(mut s: SwarmHub, run: Id16, token: Vec<u8>, owner: Owner, now_ms: u64) -> () fails { FarmError } {
     swarm_token_install(mut s, run, token, owner, now_ms, false, Vec.new<ManChunk>(), Vec.new<ManChunk>())?
 }
@@ -1362,8 +1375,7 @@ pub fn swarm_home_keepalive_tick(mut link: WorkerLink, prev_home_rx: u64) -> (u6
 }
 
 pub struct SwarmServeGuard {
-    pub entry_home_rx: u64,
-    pub rx_seen_at_ms: u64,
+    pub action_seen_at_ms: u64,
     pub preempt_mid_stream: bool,
 }
 
@@ -1381,16 +1393,23 @@ priv fn swarm_serve_tick(mut link: WorkerLink, mut guard: SwarmServeGuard,
     if stop_is_set(stop) {
         fail farm_err_at(.Cancelled, "worker stopping while serving a swarm stream", "swarm serve", "Retry another peer.")
     }
+    // Drain periodic Home PING/PONG/RENEW/PROGRESS frames in place so normal
+    // heartbeats never preempt a healthy slow seed transfer; stop at the first
+    // actionable control frame (stored in link.peeked for the caller loop).
+    let ctl = worker_link_poll_actionable(mut link)
+    if ctl == 2u8 {
+        fail farm_err_at(.Closed, "home control stream failed while serving a swarm stream", "swarm serve", "Reconnect to Home.")
+    }
     let now = fos_now_ms()
     if swarm_home_silent(link, now) {
         fail farm_err_at(.Cancelled, "home heartbeat overdue while serving a swarm stream", "swarm serve", "Yield to Home control loop.")
     }
     let wait_ms = HEARTBEAT_MS
-    if guard.preempt_mid_stream && tk.0 > guard.entry_home_rx {
-        if guard.rx_seen_at_ms == 0u64 {
-            guard.rx_seen_at_ms = now
+    if guard.preempt_mid_stream && ctl == 1u8 {
+        if guard.action_seen_at_ms == 0u64 {
+            guard.action_seen_at_ms = now
         }
-        let elapsed = now.saturating_sub(guard.rx_seen_at_ms)
+        let elapsed = now.saturating_sub(guard.action_seen_at_ms)
         if elapsed >= HEARTBEAT_MS {
             fail farm_err_at(.Cancelled, "yielding swarm stream to pending Home control frame", "swarm serve", "Retry on a fresh seed connection.")
         }
