@@ -947,7 +947,6 @@ priv fn pool_reconcile_store(ctx: CloudCtx, p: PoolProviderCfg, key: str, cloud_
     for row in rows {
         let now = pool_now_unix()
         let remove = all || row.retiring || (row.id is .None) || now < row.last_active
-        let gate_hold = false
         if !remove {
             let inv_id = pool_parse_invite_zero(row.invite.clone())
             let inspect_res: Result<str, FarmError> = try { Result.Ok(admin_inspect(env, inv_id)?) } catch { e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix }) }
@@ -982,12 +981,6 @@ priv fn pool_reconcile_store(ctx: CloudCtx, p: PoolProviderCfg, key: str, cloud_
                         let claim_free = !pool_use_lock_held(cloud_dir, row.tag.clone())
                         let pending_stale = row.last_active == row.started_at && now.saturating_sub(row.started_at) >= pool_BOOT_S
                         remove = claim_free && (pending_stale || led_instance_due(row.clone(), now))
-                    } else if state == "gone" {
-                        let claim_free = !pool_use_lock_held(cloud_dir, row.tag.clone())
-                        if !claim_free {
-                            gate_hold = true
-                        }
-                        remove = claim_free
                     } else {
                         remove = true
                     }
@@ -999,7 +992,7 @@ priv fn pool_reconcile_store(ctx: CloudCtx, p: PoolProviderCfg, key: str, cloud_
                 },
             }
         }
-        if live && !remove && !gate_hold && row.id is .Some(id) {
+        if live && !remove && row.id is .Some(id) {
             let id_v = row.id ?? ""
             let st_res: Result<AdpPresence, FarmError> = try { Result.Ok(pool_provider_status(ctx, p, key, id_v.clone(), row.tag.clone(), stop)?) } catch { e => Result.Err(FarmError { kind: e.kind, message: e.message, where_at: e.where_at, fix: e.fix }) }
             match st_res {

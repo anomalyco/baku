@@ -3405,7 +3405,7 @@ pub fn trust_policy_load(dir: str) -> TrustPolicy needs { FarmOs } fails { FarmE
                 match p2pt_parse_relay_url(t) {
                     .Ok(u) => { p.relay_url = u.canonical.clone() },
                     .Err(_) => {
-                        let e = trust_policy_fail(path, "relay_url must be a valid relay URL")
+                        let e = trust_policy_fail(path, "invalid route policy: relay_url must be a valid relay URL")
                         fail e
                     },
                 }
@@ -3424,7 +3424,7 @@ pub fn trust_policy_load(dir: str) -> TrustPolicy needs { FarmOs } fails { FarmE
                 match p2p_endpoint.me_parse_host_port(t) {
                     .Ok(_) => { p.stun_addr = t.clone() },
                     .Err(_) => {
-                        let e = trust_policy_fail(path, "stun_addr must be a valid host:port")
+                        let e = trust_policy_fail(path, "invalid route policy: stun_addr must be a valid host:port")
                         fail e
                     },
                 }
@@ -3611,11 +3611,11 @@ pub fn trust_policy_load(dir: str) -> TrustPolicy needs { FarmOs } fails { FarmE
         }
     }
     if p.loopback && (p.relay || p.mdns || p.relay_only) {
-        let e = trust_policy_fail(path, "loopback cannot be combined with relay, mdns, or relay_only")
+        let e = trust_policy_fail(path, "invalid route policy: loopback cannot be combined with relay, mdns, or relay_only")
         fail e
     }
     if p.relay_only && !p.relay {
-        let e = trust_policy_fail(path, "relay_only requires relay")
+        let e = trust_policy_fail(path, "invalid route policy: relay_only requires relay")
         fail e
     }
     p

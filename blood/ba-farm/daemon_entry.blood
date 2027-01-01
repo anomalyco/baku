@@ -1529,8 +1529,17 @@ priv fn dentry_home_admin_handle(mut b: CBBroker, h: view std.sync.Shared<std.sy
             while i < st.cloud.grants.len() {
                 let g = st.cloud.grants[i].clone()
                 if id16_eq(g.id, target) {
+                    let draining_busy = false
+                    if g.draining {
+                        match g.peer {
+                            .Some(ph) => if broker_active_peers(st.clone()).contains(ph) { draining_busy = true },
+                            .None => {},
+                        }
+                    }
                     if g.reject_reason.len() > 0u64 {
                         out = "gone".clone()
+                    } else if draining_busy {
+                        out = "busy".clone()
                     } else if !g.registered {
                         out = "pending".clone()
                     } else {
@@ -2285,6 +2294,10 @@ priv fn dentry_worker_loop_entry(move ctx: DentryWorkerLoopCtx) -> () needs { st
                     running = false
                 }
             } else {
+                if session.control != 0u64 {
+                    worker_tp_close_quiet(session.control, 7u32)
+                }
+                worker_tp_close_conn_quiet(session.conn, 0u32, b"end")
                 ctl.with_mutex { mut c => c.connected = false }
             }
             next_retry = fos_now_ms() + 250u64

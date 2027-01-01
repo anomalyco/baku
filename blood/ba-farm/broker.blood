@@ -4589,6 +4589,21 @@ priv fn broker_fence_peer(mut st: BrokerState, peer: Hash32, now_ms: u64,
                 }
             }
         }
+        let exi: u64 = 0u64
+        while exi < st.run_extra.len() {
+            if id16_eq(st.run_extra[exi].run_id, rr.id) {
+                match st.run_extra[exi].swarm_producer {
+                    .Some(prod) => if hash32_eq(prod, peer) && !st.run_extra[exi].swarm_ready {
+                        st.run_extra[exi].swarm_producer = Option.None
+                        st.run_extra[exi].swarm_ready = false
+                        st.run_extra[exi].swarm_producer_sent = false
+                    },
+                    .None => {},
+                }
+                break
+            }
+            exi = exi + 1u64
+        }
         st.runs.push(rr)
     }
     let kept_epochs = Vec.new<(Hash32, u64)>()
@@ -4969,10 +4984,19 @@ pub fn broker_revoke(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
 pub fn broker_disconnect(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   peer: Hash32, now_ms: u64) -> ()
   needs { std.sys.Clock } fails { FarmError } {
-    let _ = h.with_mutex { mut st =>
+    let _ = h.with_mutex { mut st => broker_disconnect_locked(mut st, peer, now_ms, Option.None) }
+}
+
+priv fn broker_disconnect_locked(mut st: BrokerState, peer: Hash32, now_ms: u64,
+  match_owner: Option<Owner>) -> bool needs { std.sys.Clock } {
         let Some(pi) = broker_peer_idx(st, peer) else { return false }
         let p = st.peers[pi].clone()
         let owner = p.owner
+        if match_owner is .Some(required) {
+            if !hash32_eq(p.owner.peer, required.peer) || p.owner.epoch != required.epoch {
+                return false
+            }
+        }
         let admitted = trust_admitted(st.trust, peer)
         if !admitted {
             let gi: u64 = 0u64
@@ -5052,20 +5076,12 @@ pub fn broker_disconnect(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         broker_fence_peer(mut st, peer, now_ms, "worker_offline")
         broker_bump(mut st)
         true
-    }
 }
 
 pub fn broker_disconnect_owner(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   peer: Hash32, owner: Owner, now_ms: u64) -> ()
   needs { std.sys.Clock } fails { FarmError } {
-    let match_owner = h.with_mutex { st => {
-        match broker_peer_idx(st, peer) {
-            .Some(pi) => hash32_eq(st.peers[pi].owner.peer, owner.peer) && st.peers[pi].owner.epoch == owner.epoch,
-            .None => false,
-        }
-    } }
-    if !match_owner { return }
-    broker_disconnect(h, peer, now_ms)?
+    let _ = h.with_mutex { mut st => broker_disconnect_locked(mut st, peer, now_ms, .Some(owner)) }
 }
 
 pub fn broker_tick_grace(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,

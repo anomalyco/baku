@@ -1391,7 +1391,7 @@ priv fn home_wait_data_acks(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>
             next_beat = now + HEARTBEAT_MS
         }
         if now >= next_renew {
-            let rs = home_renew_owner_attempt(h, run_id, owner, attempt, .None, now, true)?
+            let rs = home_renew_owner_attempt(h, run_id, owner, attempt, .None, now, false)?
             if rs == home_RENEW_STALE {
                 if home_run_is_cancelled(h, run_id) { fail home_ferr(.Cancelled, "run was cancelled") }
                 if home_attempt_has_units(h, run_id, owner, attempt) { fail home_ferr(.Conflict, "stale lease") }
@@ -3105,6 +3105,7 @@ priv fn home_recipe_dims(r: Recipe, w: u32, h: u32) -> bool {
 }
 
 pub fn home_diag_is_inner_worker_sigkill(diag: Diagnostic, has_diag: bool) -> bool {
+    if !has_diag { return false }
     if diag.signal is .Some(sig) {
         if sig == 9u8 { return true }
     }
@@ -3114,7 +3115,6 @@ pub fn home_diag_is_inner_worker_sigkill(diag: Diagnostic, has_diag: bool) -> bo
             return true
         }
     }
-    let _ = has_diag
     false
 }
 
@@ -3853,6 +3853,7 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
                 }
                 descriptor_sent = true
                 home_send_need_leaves(h, conn, stream, mut ww, mut rw, epoch, owner, plan, home_KIND_MANIFEST, need.2, frame.seq, framed)?
+                home_report_conn_path(h, peer, conn)
                 activity = home_now_ms()
                 last_rx_ms = activity
                 home_mark_peer_alive(h, owner, activity)
@@ -3879,6 +3880,7 @@ priv fn home_serve_unit(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, co
                     k = k + 1u64
                 }
                 home_send_need_leaves(h, conn, stream, mut ww, mut rw, epoch, owner, plan, home_KIND_INPUT, need.2, frame.seq, framed)?
+                home_report_conn_path(h, peer, conn)
                 activity = home_now_ms()
                 last_rx_ms = activity
                 home_mark_peer_alive(h, owner, activity)

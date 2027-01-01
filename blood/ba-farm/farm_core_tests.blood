@@ -2894,5 +2894,44 @@ test "broker pixels accepts benign superseded local hedge without overwrite or s
                 .None => assert false,
             }
         }
+        // A stale disconnect callback must not wipe a peer that re-registered on a new epoch.
+        h.with_mutex { mut st =>
+            match broker_peer_idx(st.clone(), worker_id) {
+                .Some(pi) => st.peers[pi].owner = Owner { peer: worker_id, epoch: 2u64 },
+                .None => {},
+            }
+        }
+        broker_disconnect_owner(h, worker_id, owner, fos_now_ms())?
+        h.with_mutex { st =>
+            match broker_peer_idx(st.clone(), worker_id) {
+                .Some(pi) => {
+                    assert st.peers[pi].owner.epoch == 2u64
+                    assert st.peers[pi].state == .Rendering
+                },
+                .None => assert false,
+            }
+        }
+    }
+}
+test "scheduler staging steal requires heartbeat-scale progress stall" {
+    provide { std.sys.Host } {
+        let s = sched_owner_new(ftest_seed32(0x81u8), 1u64)
+        let h = sched_owner_new(ftest_seed32(0x82u8), 1u64)
+        let st = cde_warmed(7u64, s, h, 350u32, 1000u32)?
+        let .Some(lease) = sched_pull(mut st, h, 1u32, 2000u64) else { fail farm_err(.Other, "hold pull failed") }
+        assert sched_pending(st) == 0u32
+        let hs = Vec.new<SchedHolder>()
+        hs.push(SchedHolder { owner: h, state: 1u8 })
+        // A fresh staging progress report keeps the holder protected even if a fast stealer would fit in elapsed wall time.
+        assert sched_note_progress(mut st, h, lease.attempt, 2100u64)
+        sched_mark_alive(mut st, h, 4000u64)
+        assert sched_try_rebalance(mut st, s, 4000u64, hs.clone()) is .None
+        // A short stall below HEARTBEAT_MS is not enough to steal from an alive staging worker.
+        sched_mark_alive(mut st, h, 5000u64)
+        assert sched_try_rebalance(mut st, s, 5000u64, hs.clone()) is .None
+        // Once no progress arrives for at least max(HEARTBEAT_MS, stealer_ms), stealing proceeds.
+        sched_mark_alive(mut st, h, 5200u64)
+        let .Some(reb) = sched_try_rebalance(mut st, s, 5200u64, hs) else { fail farm_err(.Other, "stalled staging steal did not trigger") }
+        assert reb.kind == 1u8
     }
 }

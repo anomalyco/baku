@@ -83,6 +83,7 @@ priv struct SchedLive {
     grace_ceiling: Option<u64>,
     units: Vec<u32>,
     last_alive_ms: u64,
+    last_progress_ms: u64,
     stage_started_ms: u64,
     in_progress: Option<u32>,
     in_progress_started_ms: u64,
@@ -521,6 +522,7 @@ pub fn sched_note_progress(mut s: SchedState, owner: Owner, attempt: Id16,
         if s.live[ix].progress_deadline <= now_ms { return false }
         s.live[ix].progress_deadline = now_ms + PROGRESS_DEADLINE_MS
         s.live[ix].deadline = now_ms + LEASE_MS
+        s.live[ix].last_progress_ms = now_ms
         return true
     }
     let hi = sched_hedge_index(s, attempt)
@@ -1151,6 +1153,7 @@ priv fn sched_promote_hedge(mut s: SchedState, ordinal: u32) -> bool {
         grace_ceiling: .None,
         units: units,
         last_alive_ms: hg.last_alive_ms,
+        last_progress_ms: hg.started_ms,
         stage_started_ms: hg.started_ms,
         in_progress: .Some(ordinal),
         in_progress_started_ms: hg.started_ms,
@@ -1217,6 +1220,7 @@ priv fn sched_steal_suffix(mut s: SchedState, holder: Owner, holder_attempt: Id1
         grace_ceiling: .None,
         units: stolen_ords,
         last_alive_ms: now_ms,
+        last_progress_ms: now_ms,
         stage_started_ms: now_ms,
         in_progress: .None,
         in_progress_started_ms: now_ms,
@@ -1260,9 +1264,10 @@ pub fn sched_try_rebalance(mut s: SchedState, stealer: Owner, now_ms: u64,
         if live.in_progress is .Some(_) { continue }
         if now_ms < live.last_alive_ms { continue }
         if now_ms - live.last_alive_ms > HEARTBEAT_MS { continue }
-        if !(live.last_alive_ms > live.stage_started_ms) { continue }
-        let elapsed_f = (live.last_alive_ms - live.stage_started_ms).to_f64()
-        if elapsed_f < stealer_ms { continue }
+        if !(live.last_alive_ms > live.last_progress_ms) { continue }
+        let stall_ms = live.last_alive_ms - live.last_progress_ms
+        if stall_ms < HEARTBEAT_MS { continue }
+        if stall_ms.to_f64() < stealer_ms { continue }
         let max_take = sched_slice(s, stealer, live.units.len().to_u32(), 1u64)
         let take = if max_take < 1u32 { 1u32 } else { max_take }
         let got = sched_steal_suffix(mut s, live.owner, live.attempt, take, stealer, now_ms, 1u8)
@@ -1576,6 +1581,7 @@ priv fn sched_issue(mut s: SchedState, owner: Owner, ready_lanes: u32,
         grace_ceiling: .None,
         units: ordinals,
         last_alive_ms: now_ms,
+        last_progress_ms: now_ms,
         stage_started_ms: now_ms,
         in_progress: .None,
         in_progress_started_ms: now_ms,

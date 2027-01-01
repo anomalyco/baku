@@ -1422,6 +1422,17 @@ pub fn worker_tp_close_conn_quiet(conn: u64, code: u32, reason: [u8]) -> () need
     let _ = try { tp_close_conn(conn, code, reason)? } catch { TransportError { .. } => () }
 }
 
+priv fn worker_connect_cleanup(stream: u64, conn: u64, w: WorkerState) needs { FarmTransport } {
+    if stream != 0u64 {
+        worker_tp_close_quiet(stream, 7u32)
+    }
+    if w.revoked || worker_conn_revoked(conn) {
+        worker_tp_close_conn_quiet(conn, 2u32, b"revoked")
+    } else {
+        worker_tp_close_conn_quiet(conn, 1u32, b"handshake")
+    }
+}
+
 pub fn worker_link_send(mut link: WorkerLink, tag: u8, body: [u8]) -> () needs { FarmTransport } fails { FarmError } {
     let flen = 18u64 + body.len()
     if flen > worker_MAX_CONTROL {
@@ -2202,11 +2213,13 @@ priv fn worker_connect_send(mut link: WorkerLink, mut w: WorkerState, m: WorkerM
             if !pairing && denied {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                 stop_set(stop)
+                worker_connect_cleanup(link.stream, conn, w.clone())
                 fail farm_err(.Revoked, "revoked")
             }
             if ephemeral && (pairing || denied) {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
             }
+            worker_connect_cleanup(link.stream, conn, w.clone())
             fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
         }
     }
@@ -2337,11 +2350,13 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
             if !pairing && denied {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                 stop_set(stop)
+                worker_connect_cleanup(0u64, conn, w.clone())
                 fail farm_err(.Revoked, "revoked")
             }
             if ephemeral && pairing {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
             }
+            worker_connect_cleanup(0u64, conn, w.clone())
             fail fe
         }
     }
@@ -2352,11 +2367,13 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
             if !pairing && denied {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                 stop_set(stop)
+                worker_connect_cleanup(stream, conn, w.clone())
                 fail farm_err(.Revoked, "revoked")
             }
             if ephemeral && (pairing || denied) {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
             }
+            worker_connect_cleanup(stream, conn, w.clone())
             fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
         }
     }
@@ -2367,11 +2384,13 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
             if !pairing && denied {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                 stop_set(stop)
+                worker_connect_cleanup(stream, conn, w.clone())
                 fail farm_err(.Revoked, "revoked")
             }
             if ephemeral && (pairing || denied) {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
             }
+            worker_connect_cleanup(stream, conn, w.clone())
             fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
         }
     }
@@ -2380,11 +2399,13 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
         if !pairing && denied {
             let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
             stop_set(stop)
+            worker_connect_cleanup(stream, conn, w.clone())
             fail farm_err(.Revoked, "revoked")
         }
         if ephemeral && (pairing || denied) {
             let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
         }
+        worker_connect_cleanup(stream, conn, w.clone())
         fail farm_err(.Timeout, "pairing refused")
     }
     let want_tag: u8 = if pairing { 3u8 } else { 4u8 }
@@ -2393,18 +2414,24 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
         if !pairing && denied {
             let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
             stop_set(stop)
+            worker_connect_cleanup(stream, conn, w.clone())
             fail farm_err(.Revoked, "revoked")
         }
         if ephemeral && (pairing || denied) {
             let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
         }
+        worker_connect_cleanup(stream, conn, w.clone())
         fail farm_err(.Auth, "pairing refused")
     }
     let hints_opt: Option<EndpointAddr> = if reply.bytes.len() > 0u64 {
         let ha = try { decode_endpoint_ticket(reply.bytes.view_of())? } catch {
-            _ => fail farm_err(.Protocol, "invalid home hints")
+            _ => {
+                worker_connect_cleanup(stream, conn, w.clone())
+                fail farm_err(.Protocol, "invalid home hints")
+            }
         }
         if ha.id != peer || ha.addrs.len() > 16u64 {
+            worker_connect_cleanup(stream, conn, w.clone())
             fail farm_err(.Protocol, "invalid home hints")
         }
         let filtered = w.bind.to_policy().filter_addr(ha)
@@ -2412,7 +2439,12 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
     } else {
         Option.None
     }
-    let cohort = gpu_cohort(w.device, w.mixed)?
+    let cohort = try { gpu_cohort(w.device, w.mixed)? } catch {
+        FarmError { kind, message, where_at, fix } => {
+            worker_connect_cleanup(stream, conn, w.clone())
+            fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+        }
+    }
     let ext_caps = try { extb_caps_host(Vec.new<str>(), .None)? } catch {
         _ => ExtCaps { target: "", has_blood: false, installed: Vec.new<InstalledExt>() }
     }
@@ -2421,12 +2453,20 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
     let caps_msg = WorkerMsg { tag: 5u8, h1: cohort.abi, h2: cohort.profile, device: Device.to_u8(w.device), n3: 1u64, credit: 0u8, has_names: names, s1: worker_hostname(), s2: worker_os_label(), has_ext: true, bytes: ecbytes, ..WorkerMsg.empty() }
     worker_connect_send(mut link, mut w, caps_msg, conn, pairing, ephemeral, peer, stop)?
     if w.native {
-        let info = gpu_probe_info()?
+        let info = try { gpu_probe_info()? } catch {
+            FarmError { kind, message, where_at, fix } => {
+                worker_connect_cleanup(stream, conn, w.clone())
+                fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+            }
+        }
         let gpu = match w.device {
             .Optix => "OPTIX",
             .Metal => "METAL",
             .Cpu => "CPU",
-            _ => fail farm_err(.Invalid, "native rendering requires OPTIX, METAL or CPU device"),
+            _ => {
+                worker_connect_cleanup(stream, conn, w.clone())
+                fail farm_err(.Invalid, "native rendering requires OPTIX, METAL or CPU device")
+            },
         }
         let schema = Hash32 { raw: worker_SCHEMA_HASH }
         let bsg = WorkerMsg { tag: 38u8, h1: schema, num: 1u32, h2: info.ocio_hash, s1: gpu, ..WorkerMsg.empty() }
@@ -2454,11 +2494,13 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
             if !pairing && denied {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                 stop_set(stop)
+                worker_connect_cleanup(stream, conn, w.clone())
                 fail farm_err(.Revoked, "revoked")
             }
             if ephemeral && denied {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
             }
+            worker_connect_cleanup(stream, conn, w.clone())
             fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
         }
     }
@@ -2471,11 +2513,13 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
             if !pairing && denied {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                 stop_set(stop)
+                worker_connect_cleanup(stream, conn, w.clone())
                 fail farm_err(.Revoked, "revoked")
             }
             if ephemeral && denied {
                 let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
             }
+            worker_connect_cleanup(stream, conn, w.clone())
             fail farm_err(.Timeout, "home did not acknowledge worker capabilities")
         }
         let next_opt = try {
@@ -2486,11 +2530,13 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
                 if !pairing && denied {
                     let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                     stop_set(stop)
+                    worker_connect_cleanup(stream, conn, w.clone())
                     fail farm_err(.Revoked, "revoked")
                 }
                 if ephemeral && denied {
                     let _ = try { worker_revoke(mut w, peer)? } catch { _ => () }
                 }
+                worker_connect_cleanup(stream, conn, w.clone())
                 fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
             }
         }
@@ -2506,12 +2552,20 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
             if m.reason == Reason.code(.AbiMismatch) {
                 w.reason = "abi_mismatch"
                 w.state = "unavailable"
+                worker_connect_cleanup(stream, conn, w.clone())
                 fail farm_err(.Protocol, "abi_mismatch")
             }
+            worker_connect_cleanup(stream, conn, w.clone())
             fail farm_err(.Auth, "home rejected worker capabilities")
         }
         if m.tag == 6u8 {
-            worker_link_reply_ping(mut link, m)?
+            let replied = try { worker_link_reply_ping(mut link, m)?; true } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    worker_connect_cleanup(stream, conn, w.clone())
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                }
+            }
+            let _ = replied
             confirmed = true
             continue
         }
@@ -2528,13 +2582,24 @@ pub fn worker_connect(mut w: WorkerState, ticket: Option<str>, stop: view std.sy
     }
     if !ephemeral {
         if pairing {
-            trust_pin_addr(mut w.trust, addr.clone())?
-            trust_paired(mut w.trust, peer)?
+            let pinned = try { trust_pin_addr(mut w.trust, addr.clone())?; trust_paired(mut w.trust, peer)?; true } catch {
+                FarmError { kind, message, where_at, fix } => {
+                    worker_connect_cleanup(stream, conn, w.clone())
+                    fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                }
+            }
+            let _ = pinned
             w.home_addr = .Some(addr.clone())
         }
         match hints_opt {
             .Some(filtered) => {
-                trust_pin_addr(mut w.trust, filtered.clone())?
+                let pinned = try { trust_pin_addr(mut w.trust, filtered.clone())?; true } catch {
+                    FarmError { kind, message, where_at, fix } => {
+                        worker_connect_cleanup(stream, conn, w.clone())
+                        fail FarmError { kind: kind, message: message, where_at: where_at, fix: fix }
+                    }
+                }
+                let _ = pinned
                 w.home_addr = .Some(filtered)
             },
             .None => (),
@@ -3568,7 +3633,7 @@ pub fn worker_outbox_prune_remove(mut w: WorkerState, ordinal: u32) needs { Farm
     w.outbox_frames = out_len(w.outbox)
 }
 
-pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, manifest: ManManifest, table_bytes: Vec<u8>, png: Vec<u8>, attempt: Id16, ordinal: u32, dims: (u32, u32), profile: Hash32, offer: Id16, run: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost } fails { FarmError } {
+pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut ss: WorkerSession, manifest: ManManifest, table_bytes: Vec<u8>, png: Vec<u8>, attempt: Id16, ordinal: u32, dims: (u32, u32), profile: Hash32, offer: Id16, run: Id16, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> i32 needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport, FarmHost, ba_supervisor.SupOs } fails { FarmError } {
     let deadline = worker_now_ms() + PROGRESS_DEADLINE_MS
     loop {
         if stop_is_set(stop) { return 2 }
@@ -3700,6 +3765,7 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
             if m.attempt == attempt && m.num == ordinal {
                 if m.reason == Reason.code(.StaleLease) {
                     w.stale_rejections = w.stale_rejections.saturating_add(1u64)
+                    worker_publish_status(mut w, cache, w.runtime_root.clone(), true)
                 }
                 return 2
             }
@@ -3708,6 +3774,7 @@ pub fn worker_upload_result(mut link: WorkerLink, mut w: WorkerState, cache: vie
         if m.tag == 28u8 {
             if m.reason == Reason.code(.StaleLease) {
                 w.stale_rejections = w.stale_rejections.saturating_add(1u64)
+                worker_publish_status(mut w, cache, w.runtime_root.clone(), true)
                 return 2
             }
             fail farm_err(.Protocol, "upload rejected by home")
@@ -5622,6 +5689,14 @@ pub fn worker_serve(mut w: WorkerState, cache: view std.sync.Shared<std.sync.Mut
     if worker_conn_revoked(s.conn) {
         let _ = try { worker_revoke(mut w, s.home)? } catch { _ => () }
         let _ = try { worker_shutdown(mut w, cache, true)? } catch { _ => () }
+    }
+    if s.control != 0u64 {
+        worker_tp_close_quiet(s.control, 7u32)
+    }
+    if res is .Ok || stop_is_set(stop) || w.revoked {
+        worker_tp_close_conn_quiet(s.conn, 0u32, b"end")
+    } else {
+        worker_tp_close_conn_quiet(s.conn, 1u32, b"control")
     }
     w.connected = false
     w.leased = 0u32
