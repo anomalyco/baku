@@ -536,7 +536,7 @@ priv fn p2pt_apply_stream_syncs(mut rs: P2ptReactorState, syncs: Vec<P2ptStreamS
                 p2pt_carrier_ctrl_queue(mut rs, ci, move f2)
             }
             if sy.pending_p2p_reset {
-                if sy.pending_reset_send && sy.reset_send_code > 0xffffu32 {
+                if sy.pending_reset_send {
                     let dup = false
                     for it in rs.logical[li].deferred_reset_sids {
                         if it.0 == sy.sid { dup = true }
@@ -613,7 +613,7 @@ priv fn p2pt_apply_rx_credits(mut rs: P2ptReactorState, credits: Vec<P2ptRxCredi
     }
 }
 
-priv fn p2pt_shutdown_done(rs: P2ptReactorState) -> bool {
+priv fn p2pt_shutdown_done(mut rs: P2ptReactorState) -> bool {
     let i: u64 = 0u64
     while i < rs.logical.len() {
         if !rs.logical[i].app_close_sent && !rs.logical[i].remote_closed { return false }
@@ -622,6 +622,9 @@ priv fn p2pt_shutdown_done(rs: P2ptReactorState) -> bool {
     let j: u64 = 0u64
     while j < rs.carriers.len() {
         if rs.carriers[j].ctrl_tx.len() > 0u64 { return false }
+        if rs.carriers[j].ep_id is .Some(cid) {
+            if p2pt_ep_path_unacked(mut rs, cid) > 0u64 { return false }
+        }
         j += 1u64
     }
     true

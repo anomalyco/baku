@@ -78,6 +78,7 @@ priv fn p2pt_new_carrier(
         dial_rto_ms: 0u64,
         close_drain_deadline_ns: 0u64,
         close_sent: false,
+        app_close_flushed: false,
         mdns_querying: false,
         mdns_next_query_ns: 0u64,
         metrics_next_ns: 0u64,

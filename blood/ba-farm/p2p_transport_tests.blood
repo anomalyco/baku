@@ -2970,7 +2970,7 @@ test "p2p_transport: immediate reconnect drains graceful close and aborts dead c
         assert p2pt_test_exchange_roundtrip(cb, sb, 0x63u8, 48u64, 5000i64)
         let sa_inf = p2pt_test_wait_conn_closed(sa, 5000u64)
         let .Some(sa_closed_info) = sa_inf else { assert false; return }
-        assert sa_closed_info.close_kind != .ApplicationClosed
+        assert sa_closed_info.close_kind != .ApplicationClosed || (sa_closed_info.close_code == 1u64 && sa_closed_info.reason == "control")
         tp_close_conn(cb, 0u32, b"")?
         tp_drop_conn(sb)?
         tp_drop_conn(sa)?
@@ -2991,12 +2991,23 @@ test "p2p_transport: immediate reconnect drains graceful close and aborts dead c
         rsf.logical[li_f].close_req_flush_once = true
         rsf.logical[li_f].drop_requested = true
         rsf.logical[li_f].close_drain_deadline_ns = 1000000u64
+        let _ = std.sync.Shared.with_mutex(rsf.state, { mut g =>
+            match g.conns.index_of_opt(conn_f) {
+                .Some(cix) => g.conns.with_value_mut(cix, { mut c =>
+                    c.closed = true
+                    c.close_kind = .LocallyClosed
+                    c.close_req_pending = false
+                }),
+                .None => (),
+            }
+            true
+        })
         let carrier_id_f = rsf.carriers[ci_f].carrier_id
-        assert p2pt_carrier_has_draining_logical(rsf, carrier_id_f, 500u64)
-        assert !p2pt_carrier_has_draining_logical(rsf, carrier_id_f, 2000000u64)
+        assert p2pt_carrier_has_active_or_draining(rsf, ci_f, 500u64)
+        assert !p2pt_carrier_has_active_or_draining(rsf, ci_f, 2000000u64)
         rsf.logical[li_f].close_req_code = 1u32
         rsf.logical[li_f].close_drain_deadline_ns = 1000000u64
-        assert !p2pt_carrier_has_draining_logical(rsf, carrier_id_f, 500u64)
+        assert !p2pt_carrier_has_active_or_draining(rsf, ci_f, 500u64)
         p2pt_reactor_state_drop(move rsf)
     }
 }
@@ -3042,8 +3053,8 @@ test "p2p_transport: challenge replay does not grow offer targets or amplify sen
         let ci = p2pt_new_carrier(mut rs, pub_b, 2u8, 1u8, true, 10000000u64)
         rs.carriers[ci].dial_id = dial_id
         rs.carriers[ci].offer_sdp = sdp.clone()
-        rs.carriers[ci].offer_targets.push(P2ptOfferTarget { addr: addr1, bytes: offer1.clone(), wrong_peer: false, last_challenge_nonce: .None })
-        rs.carriers[ci].offer_targets.push(P2ptOfferTarget { addr: addr2, bytes: offer2.clone(), wrong_peer: false, last_challenge_nonce: .None })
+        rs.carriers[ci].offer_targets.push(P2ptOfferTarget { addr: addr1, bytes: offer1.clone(), wrong_peer: false, seen_challenge_nonces: Vec.new<[u8; 32]>() })
+        rs.carriers[ci].offer_targets.push(P2ptOfferTarget { addr: addr2, bytes: offer2.clone(), wrong_peer: false, seen_challenge_nonces: Vec.new<[u8; 32]>() })
 
         let nonce_un: [u8; 32] = [0x99u8; 32]
         let chal_un = p2pt_test_sig_challenge(seed_b, pub_b, pub_a, dial_id, nonce_un)
@@ -3065,12 +3076,9 @@ test "p2p_transport: challenge replay does not grow offer targets or amplify sen
         let t1_got = match t1_first { .Some(_) => true, .None => false }
         assert t1_got
         assert rs.carriers[ci].offer_targets.len() == 2u64
-        let t1_last = rs.carriers[ci].offer_targets[0].last_challenge_nonce
-        let t1_last_ok = match t1_last { .Some(v) => p2pt_arr32_eq(v, nonce1), .None => false }
-        assert t1_last_ok
-        let t2_last = rs.carriers[ci].offer_targets[1].last_challenge_nonce
-        let t2_last_none = match t2_last { .None => true, .Some(_) => false }
-        assert t2_last_none
+        assert rs.carriers[ci].offer_targets[0].seen_challenge_nonces.len() == 1u64
+        assert p2pt_arr32_eq(rs.carriers[ci].offer_targets[0].seen_challenge_nonces[0], nonce1)
+        assert rs.carriers[ci].offer_targets[1].seen_challenge_nonces.len() == 0u64
         assert bytes_eq(rs.carriers[ci].offer_targets[1].bytes.view_of(), offer2.view_of())
         let t1_extra = p2pt_test_udp_recv(t1_fd, 40u64)
         let t1_extra_none = match t1_extra { .None => true, .Some(_) => false }
@@ -3098,20 +3106,176 @@ test "p2p_transport: challenge replay does not grow offer targets or amplify sen
         let t1_second = p2pt_test_udp_recv(t1_fd, 500u64)
         let t1_second_got = match t1_second { .Some(_) => true, .None => false }
         assert t1_second_got
-        let t1_last2 = rs.carriers[ci].offer_targets[0].last_challenge_nonce
-        let t1_last2_ok = match t1_last2 { .Some(v) => p2pt_arr32_eq(v, nonce2), .None => false }
-        assert t1_last2_ok
+        assert rs.carriers[ci].offer_targets[0].seen_challenge_nonces.len() == 2u64
+        assert p2pt_arr32_eq(rs.carriers[ci].offer_targets[0].seen_challenge_nonces[1], nonce2)
         let t2_second_none = p2pt_test_udp_recv(t2_fd, 40u64)
         let t2_second_ok = match t2_second_none { .None => true, .Some(_) => false }
         assert t2_second_ok
         let t1_second_extra = p2pt_test_udp_recv(t1_fd, 40u64)
         let t1_second_extra_none = match t1_second_extra { .None => true, .Some(_) => false }
         assert t1_second_extra_none
+        let alt_i: u64 = 0u64
+        while alt_i < 4u64 {
+            if (alt_i % 2u64) == 0u64 {
+                p2pt_direct_handle_packet(mut rs, addr1, chal1.view_of(), 500u64 + alt_i)
+            } else {
+                p2pt_direct_handle_packet(mut rs, addr1, chal2.view_of(), 500u64 + alt_i)
+            }
+            alt_i += 1u64
+        }
+        let t1_alt_extra = p2pt_test_udp_recv(t1_fd, 40u64)
+        let t1_alt_ok = match t1_alt_extra { .None => true, .Some(_) => false }
+        assert t1_alt_ok
+        let t2_alt_extra = p2pt_test_udp_recv(t2_fd, 40u64)
+        let t2_alt_ok = match t2_alt_extra { .None => true, .Some(_) => false }
+        assert t2_alt_ok
         assert rs.carriers[ci].offer_targets.len() == 2u64
 
         std.sys.Net.close_quiet(move un_fd)
         std.sys.Net.close_quiet(move t2_fd)
         std.sys.Net.close_quiet(move t1_fd)
         p2pt_reactor_state_drop(move rs)
+    }
+}
+
+test "p2p_transport: unbound transport reset before header is dropped and pending reset cleaned" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, FarmTransport.P2p } {
+        let seed = p2pt_test_seed(0xE7u8)
+        let ep_opt = p2pt_test_raw_endpoint(seed)
+        let .Some(ep) = move ep_opt else { assert false; return }
+        let rs = p2pt_test_reactor_fixture(move ep, seed)
+        let peer = p2p_core.mc_ed25519_public(p2pt_test_seed(0xE8u8))
+        let ci = p2pt_new_carrier(mut rs, peer, 3u8, 1u8, false, 0u64)
+        let cid_opt: Option<p2p_core.ConnId> = match p2pt_direct_create_entry(mut rs.ep, peer, false, P2PT_CARRIER_PROTOCOL, 10u64) {
+            .Ok(cid) => .Some(cid),
+            .Err(_) => .None,
+        }
+        let .Some(dummy_cid) = cid_opt else { assert false; return }
+        rs.carriers[ci].ep_id = .Some(dummy_cid)
+        let conn_a = p2pt_create_logical(mut rs, ci, 2u32, ALPN_RENDER_V1.clone(), 0u64, true)
+        let sid: u16 = 2u16
+        let raw_reset = p2pt_cc_encode(P2ptCarrierCtrl.ResetSend { conn_seq: 2u32, sid: sid, open_seq: 1u32, is_uni: false, code: 0x44u32 })
+        p2pt_handle_carrier_ctrl(mut rs, ci, raw_reset.view_of(), 10u64)
+        assert rs.carriers[ci].pending_resets.len() == 1u64
+        let taken = p2p_endpoint.me_store_take(mut rs.ep.store, dummy_cid)
+        let .Some(entry) = move taken else { assert false; return }
+        entry.streams.push(p2p_endpoint.StreamState {
+            id: sid,
+            rx: std.VecDeque.new(),
+            rx_bytes: 0u64,
+            pending_credit: 0u64,
+            remote_fin: false,
+            local_fin: false,
+            reset_code: .Some(0x44u16),
+            announced: true,
+            incoming: true,
+        })
+        p2p_endpoint.me_store_restore(mut rs.ep.store, move entry)
+        rs.carriers[ci].incoming_sids.push(sid)
+        assert rs.carriers[ci].incoming_sids.len() == 1u64
+
+        p2pt_carrier_drain_streams(mut rs, ci, 20u64)
+        assert rs.carriers[ci].incoming_sids.len() == 0u64
+        assert rs.carriers[ci].pending_resets.len() == 0u64
+        let mapped = rs.carriers[ci].sid_to_stream.get_cloned(sid)
+        let unmapped = match mapped { .None => true, .Some(_) => false }
+        assert unmapped
+        let li_opt = p2pt_rt_index(rs, conn_a)
+        let .Some(li) = li_opt else { assert false; return }
+        assert rs.logical[li].stream_ids.len() == 0u64
+        let no_accept = std.sync.Shared.with_mutex(rs.state, { g =>
+            let ok = true
+            for c in g.conns.values_view() {
+                if c.accept_bi_q.len() > 0u64 || c.accept_uni_q.len() > 0u64 { ok = false }
+            }
+            if g.streams.len() != 0u64 { ok = false }
+            ok
+        })
+        assert no_accept
+        p2pt_reactor_state_drop(move rs)
+    }
+}
+
+test "p2p_transport: connect treats unpublished graceful close as draining and abortive close as idle" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, FarmTransport.P2p } {
+        let seed = p2pt_test_seed(0xF7u8)
+        let ep_opt = p2pt_test_raw_endpoint(seed)
+        let .Some(ep) = move ep_opt else { assert false; return }
+        let rs = p2pt_test_reactor_fixture(move ep, seed)
+        let peer = p2p_core.mc_ed25519_public(p2pt_test_seed(0xF8u8))
+        let ci = p2pt_new_carrier(mut rs, peer, 3u8, 1u8, true, 0u64)
+        let old_carrier_id = rs.carriers[ci].carrier_id
+        let conn_a = p2pt_create_logical(mut rs, ci, 2u32, ALPN_RENDER_V1.clone(), 0u64, true)
+        let stream_id = rs.next_stream_id
+        rs.next_stream_id = stream_id + 1u64
+        let view = p2pt_new_stream_view(stream_id, conn_a, old_carrier_id, 0u16, 1u32, false, true, true, true, 10i32)
+        view.tx_pending.push_back(Vec.filled<u8>(8u64, 0xABu8))
+        view.tx_queued_bytes = 8u64
+        p2pt_insert_owned_stream(rs.state, conn_a, stream_id, move view)
+        let li_opt = p2pt_rt_index(rs, conn_a)
+        let .Some(li) = li_opt else { assert false; return }
+        rs.logical[li].stream_ids.push(stream_id)
+        rs.logical[li].sid_to_stream.insert(0u16, stream_id)
+        rs.carriers[ci].stream_ids.push(stream_id)
+        rs.carriers[ci].sid_to_stream.insert(0u16, stream_id)
+        let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
+            match g.conns.index_of_opt(conn_a) {
+                .Some(cix) => g.conns.with_value_mut(cix, { mut c =>
+                    c.closed = true
+                    c.close_kind = .LocallyClosed
+                    c.close_code = 0u64
+                    c.reason = "connection closed locally"
+                    c.close_req_pending = true
+                    c.close_req_code = 0u32
+                    c.close_req_reason = "end"
+                    c.close_req_flush_once = true
+                    c.drop_requested = true
+                }),
+                .None => (),
+            }
+            true
+        })
+        rs.logical[li].close_req_active = false
+        assert p2pt_carrier_has_active_or_draining(rs, ci, 1000u64)
+        p2pt_start_connect_cmd(mut rs, 0u64, peer, Vec.new<p2p_core.SocketAddr>(), false, p2pt_test_alpn_list_one(ALPN_RENDER_V1.clone()), 0u64, 1000u64)
+        assert rs.carriers.len() == 1u64
+        assert rs.carriers[0].carrier_id == old_carrier_id && rs.carriers[0].state == 3u8
+        assert rs.carriers[0].pending_connects.len() == 1u64
+        assert rs.carriers[0].ctrl_tx.len() == 1u64
+        let snap = p2pt_stream_snap(rs, stream_id)
+        assert snap.found && snap.tx_pending_len == 1u64 && snap.tx_queued_bytes == 8u64
+        p2pt_reactor_state_drop(move rs)
+
+        let seed2 = p2pt_test_seed(0xF9u8)
+        let ep_opt2 = p2pt_test_raw_endpoint(seed2)
+        let .Some(ep2) = move ep_opt2 else { assert false; return }
+        let rs2 = p2pt_test_reactor_fixture(move ep2, seed2)
+        let peer2 = p2p_core.mc_ed25519_public(p2pt_test_seed(0xFAu8))
+        let ci2 = p2pt_new_carrier(mut rs2, peer2, 3u8, 1u8, true, 0u64)
+        let old_id2 = rs2.carriers[ci2].carrier_id
+        let conn2 = p2pt_create_logical(mut rs2, ci2, 2u32, ALPN_RENDER_V1.clone(), 0u64, true)
+        let _ = std.sync.Shared.with_mutex(rs2.state, { mut g =>
+            match g.conns.index_of_opt(conn2) {
+                .Some(cix) => g.conns.with_value_mut(cix, { mut c =>
+                    c.closed = true
+                    c.close_kind = .LocallyClosed
+                    c.close_code = 0u64
+                    c.reason = "connection closed locally"
+                    c.close_req_pending = true
+                    c.close_req_code = 1u32
+                    c.close_req_reason = "control"
+                    c.close_req_flush_once = false
+                    c.drop_requested = true
+                }),
+                .None => (),
+            }
+            true
+        })
+        assert !p2pt_carrier_has_active_or_draining(rs2, ci2, 1000u64)
+        p2pt_start_connect_cmd(mut rs2, 0u64, peer2, Vec.new<p2p_core.SocketAddr>(), false, p2pt_test_alpn_list_one(ALPN_RENDER_V1.clone()), 0u64, 1000u64)
+        let old_opt = p2pt_carrier_index_by_id(rs2, old_id2)
+        let old_gone = match old_opt { .None => true, .Some(_) => false }
+        assert old_gone && rs2.carriers.len() == 0u64
+        p2pt_reactor_state_drop(move rs2)
     }
 }

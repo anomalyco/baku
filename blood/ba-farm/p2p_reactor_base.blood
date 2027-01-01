@@ -199,7 +199,7 @@ priv struct P2ptOfferTarget {
     addr: p2p_core.SocketAddr
     bytes: Vec<u8>
     wrong_peer: bool
-    last_challenge_nonce: Option<[u8; 32]>
+    seen_challenge_nonces: Vec<[u8; 32]>
 }
 
 priv struct P2ptDedupEntry {
@@ -299,6 +299,7 @@ priv struct P2ptCarrier {
     dial_rto_ms: u64
     close_drain_deadline_ns: u64
     close_sent: bool
+    app_close_flushed: bool
     mdns_querying: bool
     mdns_next_query_ns: u64
     metrics_next_ns: u64

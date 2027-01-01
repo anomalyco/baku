@@ -75,7 +75,7 @@ priv fn p2pt_carrier_start_direct(mut rs: P2ptReactorState, ci: u64, ip_addrs: V
         let enc = p2pt_sig_encode(rs.ed_seed, rs.local_pub, peer, dial_id, body)
         if enc is .Some(bt) {
             let _ = p2pt_send_direct_bytes(mut rs, addr, bt.view_of())
-            targets.push(P2ptOfferTarget { addr: addr, bytes: bt, wrong_peer: false, last_challenge_nonce: .None })
+            targets.push(P2ptOfferTarget { addr: addr, bytes: bt, wrong_peer: false, seen_challenge_nonces: Vec.new<[u8; 32]>() })
         }
     }
     rs.carriers[ci].offer_targets = targets
@@ -103,8 +103,8 @@ priv fn p2pt_start_connect_cmd(
     let ci_final: u64 = 0xFFFF_FFFFu64
     if existing is .Some(ci0) {
         let st = rs.carriers[ci0].state
-        let draining = p2pt_carrier_has_draining_logical(rs, rs.carriers[ci0].carrier_id, now)
-        let idle_dead = st == 3u8 && rs.carriers[ci0].pending_connects.len() == 0u64 && !p2pt_carrier_has_active_views(rs, ci0) && !draining
+        let active_or_draining = p2pt_carrier_has_active_or_draining(rs, ci0, now)
+        let idle_dead = st == 3u8 && rs.carriers[ci0].pending_connects.len() == 0u64 && !active_or_draining
         if st == 4u8 || st == 5u8 || idle_dead {
             p2pt_carrier_abort_entry(mut rs, ci0)
             p2pt_carrier_remove_at(mut rs, ci0)
@@ -304,81 +304,9 @@ priv fn p2pt_apply_remote_reset_stream(rs: P2ptReactorState, stream_id: u64, cod
     })
 }
 
-priv fn p2pt_materialize_pending_reset(mut rs: P2ptReactorState, ci: u64, sid: u16, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
-    p2pt_carrier_prune_pending_resets(mut rs, ci, now)
-    if rs.carriers[ci].sid_to_stream.get_cloned(sid) is .Some(_) { return false }
-    let pending_opt = p2pt_carrier_take_pending_reset(mut rs, ci, sid)
-    let .Some(pending) = move pending_opt else { return false }
-    let carrier_id = rs.carriers[ci].carrier_id
-    let max_streams = p2pt_carrier_max_streams(rs)
-    let li_opt = p2pt_rt_index(rs, pending.conn_id)
-    let .Some(li) = li_opt else { return false }
-    if rs.logical[li].carrier_id != carrier_id { return false }
-    if rs.logical[li].remote_closed { return false }
-    let stream_id = rs.next_stream_id
-    rs.next_stream_id = stream_id + 1u64
-    let is_uni = pending.is_uni
-    let code = pending.code
-    let view = p2pt_new_stream_view(stream_id, pending.conn_id, carrier_id, sid, pending.open_seq, is_uni, false, !is_uni, true, 0i32)
-    view.header_done = true
-    view.header_sent = true
-    view.remote_reset = .Some(code.to_u64())
-    if is_uni { view.local_fin_sent = true }
-    let failed = false
-    let dropped = false
-    let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
-        let total: u64 = 0u64
-        for st in g.streams.values_view() {
-            if st.carrier_id == carrier_id { total += 1u64 }
-        }
-        if total >= max_streams { failed = true }
-        match g.conns.index_of_opt(pending.conn_id) {
-            .Some(cix) => {
-                if failed {
-                    let _ = cix
-                } else {
-                    g.conns.with_value_mut(cix, { mut c =>
-                        if c.accept_bi_q.len() + c.accept_uni_q.len() >= max_streams {
-                            failed = true
-                        } else {
-                            if c.handle_dropped {
-                                dropped = true
-                            }
-                        }
-                    })
-                    if !failed {
-                        g.streams.insert(stream_id, move view)
-                        g.conns.with_value_mut(cix, { mut c =>
-                            c.stream_ids.push(stream_id)
-                            if !c.handle_dropped {
-                                if is_uni { c.accept_uni_q.push_back(stream_id) } else { c.accept_bi_q.push_back(stream_id) }
-                            }
-                        })
-                    }
-                }
-            },
-            .None => { failed = true },
-        }
-        if dropped && !failed {
-            match g.streams.index_of_opt(stream_id) {
-                .Some(si) => g.streams.with_value_mut(si, { mut st =>
-                    st.handle_dropped = true
-                    st.local_recv_stopped = true
-                    st.local_fin_sent = true
-                }),
-                .None => (),
-            }
-        }
-        if !failed { p2pt_ring_bell(mut g) }
-        true
-    })
-    if failed { return false }
-    rs.logical[li].stream_ids.push(stream_id)
-    rs.logical[li].sid_to_stream.insert(sid, stream_id)
-    rs.carriers[ci].stream_ids.push(stream_id)
-    rs.carriers[ci].sid_to_stream.insert(sid, stream_id)
-    if is_uni { p2pt_carrier_close_sid(mut rs, ci, sid) }
-    true
+priv fn p2pt_drop_unbound_incoming(mut rs: P2ptReactorState, ci: u64, sid: u16) {
+    p2pt_carrier_remove_incoming(mut rs, ci, sid)
+    let _ = p2pt_carrier_take_pending_reset(mut rs, ci, sid)
 }
 
 priv fn p2pt_carrier_peer_seq_parity_ok(is_initiator: bool, conn_seq: u32) -> bool {
@@ -862,14 +790,9 @@ priv fn p2pt_carrier_drain_streams(mut rs: P2ptReactorState, ci: u64, now: u64) 
                 p2pt_on_first_data_frame(mut rs, ci, sid, bytes.view_of(), now)
             },
             .Empty => (),
-            .Eof => { p2pt_carrier_remove_incoming(mut rs, ci, sid) },
-            .Reset { .. } => {
-                p2pt_carrier_remove_incoming(mut rs, ci, sid)
-                if p2pt_carrier_has_pending_reset(rs, ci, sid) {
-                    let _ = p2pt_materialize_pending_reset(mut rs, ci, sid, now)
-                }
-            },
-            .Closed { .. } => { p2pt_carrier_remove_incoming(mut rs, ci, sid) },
+            .Eof => { p2pt_drop_unbound_incoming(mut rs, ci, sid) },
+            .Reset { .. } => { p2pt_drop_unbound_incoming(mut rs, ci, sid) },
+            .Closed { .. } => { p2pt_drop_unbound_incoming(mut rs, ci, sid) },
         }
     }
 }
@@ -1247,7 +1170,7 @@ priv fn p2pt_handle_mdns_pkt(mut rs: P2ptReactorState, remote: p2p_core.SocketAd
                                     let enc = p2pt_sig_encode(rs.ed_seed, rs.local_pub, rs.carriers[i].peer_pub, rs.carriers[i].dial_id, body)
                                     if enc is .Some(bt) {
                                         let _ = p2pt_send_direct_bytes(mut rs, dst, bt.view_of())
-                                        rs.carriers[i].offer_targets.push(P2ptOfferTarget { addr: dst, bytes: bt, wrong_peer: false, last_challenge_nonce: .None })
+                                        rs.carriers[i].offer_targets.push(P2ptOfferTarget { addr: dst, bytes: bt, wrong_peer: false, seen_challenge_nonces: Vec.new<[u8; 32]>() })
                                     }
                                 }
                             }
@@ -1335,16 +1258,6 @@ priv fn p2pt_restart_conn(mut rs: P2ptReactorState, cid: p2p_core.ConnId, now: u
         }
     }
 }
-priv fn p2pt_carrier_has_active_views(rs: P2ptReactorState, ci: u64) -> bool {
-    let carrier_id = rs.carriers[ci].carrier_id
-    std.sync.Shared.with_mutex(rs.state, { g =>
-        let any = false
-        for c in g.conns.values_view() {
-            if c.carrier_id == carrier_id && !c.closed { any = true }
-        }
-        any
-    })
-}
 
 priv fn p2pt_view_is_closed(rs: P2ptReactorState, conn_id: u64) -> bool {
     std.sync.Shared.with_mutex(rs.state, { g =>
@@ -1389,6 +1302,7 @@ priv fn p2pt_cleanup_logicals(mut rs: P2ptReactorState, now: u64) needs { std.sy
                     let f = p2pt_cc_encode(P2ptCarrierCtrl.AppClose { conn_seq: seq, code: code, reason: reason })
                     p2pt_carrier_ctrl_queue(mut rs, ci, move f)
                     p2pt_carrier_flush_ctrl(mut rs, ci)
+                    rs.carriers[ci].app_close_flushed = true
                 }
             }
             rs.logical[li].close_req_active = false
@@ -1427,7 +1341,8 @@ priv fn p2pt_cleanup_views(mut rs: P2ptReactorState) {
     })
 }
 
-priv fn p2pt_carrier_has_draining_logical(rs: P2ptReactorState, carrier_id: u64, now: u64) -> bool {
+priv fn p2pt_carrier_has_active_or_draining(rs: P2ptReactorState, ci: u64, now: u64) -> bool {
+    let carrier_id = rs.carriers[ci].carrier_id
     let i: u64 = 0u64
     while i < rs.logical.len() {
         let lg = rs.logical[i].close_req_code == 0u32 && (rs.logical[i].close_req_flush_once || rs.logical[i].drop_requested)
@@ -1439,7 +1354,19 @@ priv fn p2pt_carrier_has_draining_logical(rs: P2ptReactorState, carrier_id: u64,
         }
         i += 1u64
     }
-    false
+    std.sync.Shared.with_mutex(rs.state, { g =>
+        let has = false
+        for c in g.conns.values_view() {
+            if c.carrier_id == carrier_id {
+                if !c.closed {
+                    has = true
+                } else if c.close_req_pending && c.close_req_code == 0u32 && (c.close_req_flush_once || c.drop_requested) {
+                    has = true
+                }
+            }
+        }
+        has
+    })
 }
 
 priv fn p2pt_maybe_close_carriers(mut rs: P2ptReactorState, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
@@ -1447,7 +1374,7 @@ priv fn p2pt_maybe_close_carriers(mut rs: P2ptReactorState, now: u64) needs { st
     while i < rs.carriers.len() {
         let st = rs.carriers[i].state
         let pending = rs.carriers[i].pending_connects.len()
-        let active = p2pt_carrier_has_active_views(rs, i) || p2pt_carrier_has_draining_logical(rs, rs.carriers[i].carrier_id, now)
+        let active = p2pt_carrier_has_active_or_draining(rs, i, now)
         let had = rs.carriers[i].had_activity
         let deadline = rs.carriers[i].connect_deadline_ns
         if st == 1u8 {
@@ -1872,7 +1799,7 @@ priv fn p2pt_reactor_init_release(move init: P2ptReactorInit) {
 }
 
 priv fn p2pt_reactor_state_drop(move rs: P2ptReactorState) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
-    let P2ptReactorState { state, ep, mdns_fd, ed_seed, rng, .. } = move rs
+    let P2ptReactorState { state, ep, mdns_fd, ed_seed, rng, carriers, logical, .. } = move rs
     match move mdns_fd {
         .Some(fd) => p2pt_mdns_close(move fd),
         .None => (),
@@ -1880,6 +1807,35 @@ priv fn p2pt_reactor_state_drop(move rs: P2ptReactorState) needs { std.sys.Net, 
     let ed = ed_seed
     p2p_core.mc_wipe(mut ed)
     p2p_core.McPrng.wipe(mut rng)
+    let skip_cids = Vec.new<p2p_core.ConnId>()
+    let ci_i: u64 = 0u64
+    while ci_i < carriers.len() {
+        if carriers[ci_i].app_close_flushed && carriers[ci_i].ctrl_tx.len() == 0u64 && carriers[ci_i].pending_connects.len() == 0u64 {
+            let cid_carrier = carriers[ci_i].carrier_id
+            let has_open_logical = false
+            let li_i: u64 = 0u64
+            while li_i < logical.len() {
+                if logical[li_i].carrier_id == cid_carrier && !logical[li_i].app_close_sent && !logical[li_i].remote_closed {
+                    has_open_logical = true
+                }
+                li_i += 1u64
+            }
+            if !has_open_logical {
+                if carriers[ci_i].ep_id is .Some(cid) { skip_cids.push(cid) }
+            }
+        }
+        ci_i += 1u64
+    }
+    for cid in skip_cids {
+        let taken = p2p_endpoint.me_store_take(mut ep.store, cid)
+        match move taken {
+            .Some(entry) => {
+                p2p_conn.mn_wipe(mut entry.conn)
+                p2p_endpoint.me_entry_wipe_streams(mut entry)
+            },
+            .None => (),
+        }
+    }
     p2p_endpoint.me_close(move ep, .Some(.Shutdown), 0u64)
     p2pt_drop_state(move state)
 }
@@ -2057,7 +2013,7 @@ priv fn p2pt_reactor_thread_entry(move init: P2ptReactorInit) -> () needs {
             let nows = std.sys.Clock.now()
             if nows >= rs.shutdown_deadline_ns {
                 exit = true
-            } else if p2pt_shutdown_done(rs) {
+            } else if p2pt_shutdown_done(mut rs) {
                 exit = true
             }
         }

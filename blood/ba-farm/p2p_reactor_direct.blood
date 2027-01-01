@@ -48,6 +48,7 @@ priv fn p2pt_direct_make_responder(
             rs.carriers[ci].dial_rto_ms = 0u64
             rs.carriers[ci].close_drain_deadline_ns = 0u64
             rs.carriers[ci].close_sent = false
+            rs.carriers[ci].app_close_flushed = false
             rs.carriers[ci].mdns_querying = false
             rs.carriers[ci].last_remote = .Some(remote)
             rs.carriers[ci].had_activity = false
@@ -230,6 +231,12 @@ priv fn p2pt_direct_handle_answer(
         p2p_endpoint.me_store_restore(mut rs.ep.store, move entry)
     }
     rs.carriers[ci].answered = true
+    let tn = rs.carriers[ci].offer_targets.len()
+    let ti: u64 = 0u64
+    while ti < tn {
+        rs.carriers[ci].offer_targets[ti].seen_challenge_nonces = Vec.new<[u8; 32]>()
+        ti += 1u64
+    }
     p2pt_carrier_clear_timers(mut rs, ci)
     rs.carriers[ci].last_remote = .Some(remote)
     if rs.carriers[ci].remote_fp.len() == 0u64 {
@@ -321,11 +328,14 @@ priv fn p2pt_direct_handle_challenge(
         i += 1u64
     }
     let .Some(idx) = target_idx else { return }
-    let prev_opt = rs.carriers[ci].offer_targets[idx].last_challenge_nonce
-    match prev_opt {
-        .Some(prev) => { if p2p_core.mc_ct_eq(prev, nonce) { return } },
-        .None => (),
+    let seen = false
+    let sn = rs.carriers[ci].offer_targets[idx].seen_challenge_nonces.len()
+    let si: u64 = 0u64
+    while si < sn {
+        if p2pt_ct_eq_32(rs.carriers[ci].offer_targets[idx].seen_challenge_nonces[si], nonce) { seen = true }
+        si += 1u64
     }
+    if seen { return }
     let sdp = rs.carriers[ci].offer_sdp.clone()
     let peer = rs.carriers[ci].peer_pub
     let taddr = rs.carriers[ci].offer_targets[idx].addr
@@ -334,7 +344,11 @@ priv fn p2pt_direct_handle_challenge(
     if enc is .Some(bt) {
         let _ = p2pt_send_direct_bytes(mut rs, taddr, bt.view_of())
         rs.carriers[ci].offer_targets[idx].bytes = bt
-        rs.carriers[ci].offer_targets[idx].last_challenge_nonce = .Some(nonce)
+        while rs.carriers[ci].offer_targets[idx].seen_challenge_nonces.len() >= P2PT_CHALLENGE_CAP {
+            let removed = try { let _ = rs.carriers[ci].offer_targets[idx].seen_challenge_nonces.remove(0u64)?; true } catch { _ => false }
+            if !removed { break }
+        }
+        rs.carriers[ci].offer_targets[idx].seen_challenge_nonces.push(nonce)
         rs.carriers[ci].offer_cookie = .Some(nonce)
         rs.carriers[ci].last_remote = .Some(remote)
     }
