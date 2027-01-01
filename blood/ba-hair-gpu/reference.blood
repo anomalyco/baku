@@ -1,0 +1,180 @@
+namespace ba_hair_gpu.reference
+
+// Independent static elastica in angle coordinates. No time integration,
+// GPU or shader constants. Midpoint quadrature, damped Newton in f64.
+
+pub struct Equilibrium {
+    pub angles: Vec<f64>
+    pub lengths: Vec<f64>
+    pub tip: [f64; 2]
+    pub force: [f64; 2]
+    pub moment: f64
+    pub residual: f64
+}
+
+pub fn Equilibrium.sample(eq: Equilibrium, s: f64) -> [f64; 2] {
+    let a: f64 = s
+    let out: [f64; 2] = [0.0f64, 0.0f64]
+    let n = std.num.min(eq.angles.len(), eq.lengths.len())
+    for i in 0u64..n {
+        let theta = eq.angles[i]
+        let l = eq.lengths[i]
+        let step = std.f64.min(l, a)
+        out[0] += step * std.f64.sin(theta)
+        out[1] += step * std.f64.cos(theta)
+        a -= step
+        if a <= 0.0f64 {
+            break
+        }
+    }
+    out
+}
+
+pub fn Equilibrium.angle(eq: Equilibrium, s: f64) -> f64 {
+    let left = eq.sample(s - 0.005f64)
+    let a = left[0]
+    let b = left[1]
+    let right = eq.sample(s + 0.005f64)
+    let x = right[0]
+    let y = right[1]
+    std.f64.atan2(x - a, y - b)
+}
+
+pub fn settle(
+    lengths: [f64],
+    f: ba_hair_gpu.Fibre,
+    gravity: f64,
+    tangent: f64,
+    boundary: ba_hair_gpu.Binding,
+    load: [f64; 2],
+) -> Equilibrium fails { ba_hair_gpu.Error } {
+    ba_hair_gpu.Fibre.validate(f)?
+    let n = lengths.len()
+    let bad = n < 2u64
+    if !bad {
+        for i in 0u64..lengths.len() {
+            let li = lengths[i]
+            if !(li >= 1.0e-6f64 && li <= 0.25f64) {
+                bad = true
+            }
+        }
+    }
+    if bad {
+        fail ba_hair_gpu.err_invalid("invalid elastica quadrature")
+    }
+    let l: f64 = 0.0f64
+    for i in 0u64..lengths.len() {
+        l += lengths[i]
+    }
+    let w = gravity * ba_hair_gpu.Fibre.mass_per_metre(f)
+    let k0 = ba_hair_gpu.Binding.rotational_stiffness(boundary, f, lengths[0u64])
+    let theta: Vec<f64> = Vec.filled(n, 0.0f64)
+    let a: Vec<f64> = Vec.filled(n, 0.0f64)
+    let b: Vec<f64> = Vec.filled(n, 0.0f64)
+    let r: Vec<f64> = Vec.filled(n, 0.0f64)
+    let residual: f64 = 0.0f64
+    let iteration: u64 = 0u64
+    while iteration < 80u64 {
+        iteration += 1u64
+        let s: f64 = 0.0f64
+        residual = 0.0f64
+        for i in 0u64..n {
+            let li = lengths[i]
+            let behind = l - s - li * 0.5f64
+            s += li
+            let force = w * behind + load[1]
+            let (si, co) = std.f64.sin_cos(theta[i])
+            let left: f64 = if i == 0u64 {
+                k0
+            } else {
+                2.0f64 * ba_hair_gpu.Fibre.ei(f) / (li + lengths[i - 1u64])
+            }
+            let right: f64 = if i + 1u64 == n {
+                0.0f64
+            } else {
+                2.0f64 * ba_hair_gpu.Fibre.ei(f) / (li + lengths[i + 1u64])
+            }
+            let prev: f64 = if i == 0u64 { tangent } else { theta[i - 1u64] }
+            let next_t: f64 = if i + 1u64 < n { theta[i + 1u64] } else { 0.0f64 }
+            r[i] = li * (load[0] * co - force * si)
+                + left * (prev - theta[i])
+                + right * (next_t - theta[i])
+            residual = std.f64.max(residual, std.f64.abs(r[i]))
+            a[i] = li * (load[0] * si + force * co) + left + right
+            b[i] = -right
+            if i > 0u64 {
+                let mult = -left / a[i - 1u64]
+                a[i] -= mult * b[i - 1u64]
+                r[i] -= mult * r[i - 1u64]
+            }
+            if a[i] <= 0.0f64 {
+                fail ba_hair_gpu.err_invalid("unsupported buckling branch")
+            }
+        }
+        if residual < 1.0e-17f64 {
+            break
+        }
+        let ii = n
+        while ii > 0u64 {
+            ii -= 1u64
+            let next_r: f64 = if ii + 1u64 < n { r[ii + 1u64] } else { 0.0f64 }
+            r[ii] = (r[ii] - b[ii] * next_r) / a[ii]
+            theta[ii] += std.f64.clamp(r[ii], -0.45f64, 0.45f64)
+        }
+    }
+    if !std.f64.is_finite(residual) || residual > 1.0e-13f64 {
+        fail ba_hair_gpu.err_invalid("equilibrium did not converge")
+    }
+    let out_lengths: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out_lengths.push(lengths[i])
+    }
+    let result = Equilibrium {
+        moment: k0 * (tangent - theta[0u64])
+        angles: theta
+        lengths: out_lengths
+        tip: [0.0f64, 0.0f64]
+        force: [-load[0], -load[1] - l * w]
+        residual: residual
+    }
+    let tip = result.sample(l)
+    result.tip = tip
+    result
+}
+
+/// Connected visible interval about a labelled centre. Missing or clipped
+/// sidebanks are an invalid measurement, not a zero-width part.
+pub fn part_width(visibility: [f64], center: u64, pitch_mm: f64) -> f64 fails { ba_hair_gpu.Error } {
+    let n = visibility.len()
+    let invalid = center == 0u64
+        || center >= n
+        || (center < n && n - center < 2u64)
+        || !std.f64.is_finite(pitch_mm)
+        || pitch_mm <= 0.0f64
+    if !invalid {
+        for i in 0u64..visibility.len() {
+            let x = visibility[i]
+            if !(x >= 0.0f64 && x <= 1.0f64) {
+                invalid = true
+            }
+        }
+    }
+    if invalid {
+        fail ba_hair_gpu.err_invalid("invalid coverage scan")
+    }
+    if visibility[center] <= 0.5f64 {
+        return 0.0f64
+    }
+    let a: u64 = center
+    let b: u64 = center
+    while a > 0u64 && visibility[a - 1u64] > 0.5f64 {
+        a -= 1u64
+    }
+    while b + 1u64 < visibility.len() && visibility[b + 1u64] > 0.5f64 {
+        b += 1u64
+    }
+    if a == 0u64 || b + 1u64 == visibility.len() {
+        fail ba_hair_gpu.err_invalid("open part; missing bank")
+    }
+    (b - a + 1u64).to_f64() * pitch_mm
+}

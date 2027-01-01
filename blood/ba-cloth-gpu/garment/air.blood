@@ -1,0 +1,700 @@
+namespace ba_cloth_gpu.garment
+
+// Air: pressure, friction and lift of every triangle against the wind.
+
+/// Eddies of half the size each, down to an eighth of the largest.
+priv const air_OCTAVES: u32 = 4u32
+/// Longest time between gusts, s. The wind spectrum near the ground has most of
+/// what cloth can follow between one and four seconds.
+priv const air_GUST: f64 = 4.0f64
+/// Radius of cloth that shares one look upwind, m. Wakes are not finer than that.
+priv const air_PATCH: f32 = 0.015f32
+
+/// How far the wind has come. In double precision, so that hours of wind stay smooth.
+priv struct air_Travel {
+    /// In sizes of the largest eddy.
+    priv way: [f64; 3]
+    priv gust: f64
+    priv turn: [f64; 4]
+}
+
+/// Compact pieces of the surface.
+priv struct air_Patches {
+    /// Triangle in the middle of each patch.
+    priv middle: Vec<u32>
+    priv patch_of: Vec<u32>
+}
+
+/// What the lee is built from, once there is wind.
+priv struct air_Scene {
+    priv triangles: Vec<[u32; 3]>
+    priv rest: Vec<[f32; 3]>
+    priv body_faces: Vec<[u32; 3]>
+    priv body: Vec<[f32; 4]>
+    priv surface: GpuBuf
+    priv body_points: GpuBuf
+    priv body_speeds: GpuBuf
+}
+
+/// Search for what stands upwind. Once per frame is enough: wakes are slow.
+priv struct air_Lee {
+    priv hide: graphics.dispatch.Kernel
+    priv cloth: Bvh
+    priv body: Bvh
+    priv body_faces: GpuBuf
+    priv patches: GpuBuf
+}
+
+/// Air pressure, friction and lift of every triangle against the wind.
+pub struct Air {
+    priv press: graphics.dispatch.Kernel
+    priv push: graphics.dispatch.Kernel
+    priv params: Vec<u32>
+    priv wind: Wind
+    priv density: f32
+    priv damping: f32
+    priv fps: f32
+    priv travel: air_Travel
+    priv scene: air_Scene
+    priv saved_wind: Wind
+    priv saved_travel: air_Travel
+    priv saved_body: Vec<[f32; 4]>
+    priv lee: Option<air_Lee>
+    priv patches: air_Patches
+    /// Air that each patch finds instead of the wind, at both ends of the frame.
+    priv shelter: GpuBuf
+    priv panels: GpuBuf
+    priv start: GpuBuf
+    priv list: GpuBuf
+    priv scope: str
+    priv cache: ba_cloth_gpu.KernelCache
+}
+
+priv fn air_buf_copy(b: GpuBuf) -> GpuBuf {
+    GpuBuf {
+        name: b.name.clone()
+        bytes: b.bytes
+        gen: b.gen
+    }
+}
+
+priv fn air_wind_copy(w: Wind) -> Wind {
+    Wind {
+        velocity: [w.velocity[0u64], w.velocity[1u64], w.velocity[2u64]]
+        gust: w.gust
+        turbulence: w.turbulence
+        eddy: w.eddy
+        seed: w.seed
+    }
+}
+
+priv fn air_travel_copy(t: air_Travel) -> air_Travel {
+    air_Travel {
+        way: [t.way[0u64], t.way[1u64], t.way[2u64]]
+        gust: t.gust
+        turn: [t.turn[0u64], t.turn[1u64], t.turn[2u64], t.turn[3u64]]
+    }
+}
+
+/// Triangles around every vertex: where its list starts, then the lists.
+priv fn air_around(faces: [[u32; 3]], vertices: u64) -> (Vec<u32>, Vec<u32>) {
+    let start: Vec<u32> = Vec.filled(vertices + 1u64, 0u32)
+    for fi in 0u64..faces.len() {
+        let face = faces[fi]
+        for k in 0u64..3u64 {
+            let i = face[k].to_u64()
+            start[i + 1u64] = start[i + 1u64] + 1u32
+        }
+    }
+    let i = 0u64
+    while i < vertices {
+        start[i + 1u64] = start[i + 1u64] + start[i]
+        i = i + 1u64
+    }
+    let next = start.clone()
+    let list: Vec<u32> = Vec.filled(3u64 * faces.len(), 0u32)
+    for t in 0u64..faces.len() {
+        let face = faces[t]
+        for k in 0u64..3u64 {
+            let v = face[k].to_u64()
+            list[next[v].to_u64()] = t.to_u32()
+            next[v] = next[v] + 1u32
+        }
+    }
+    (start, list)
+}
+
+priv fn air_center(cloth: Assembly, t: u32) -> [f32; 3] {
+    let face = cloth.triangles[t.to_u64()]
+    let a = cloth.positions[face[0u64].to_u64()]
+    let b = cloth.positions[face[1u64].to_u64()]
+    let c = cloth.positions[face[2u64].to_u64()]
+    let sum = ba_cloth_gpu.v3_add(ba_cloth_gpu.v3_add(a, b), c)
+    ba_cloth_gpu.v3_div_s(sum, 3.0f32)
+}
+
+priv fn air_patches_new(cloth: Assembly, start: [u32], list: [u32]) -> air_Patches {
+    let patch_of: Vec<u32> = Vec.filled(cloth.triangles.len(), std.u32.MAX)
+    let middle: Vec<u32> = Vec.new<u32>()
+    let open: Vec<u32> = Vec.new<u32>()
+    for first in 0u64..cloth.triangles.len() {
+        if patch_of[first] != std.u32.MAX {
+            continue
+        }
+        let patch = middle.len().to_u32()
+        let from = air_center(cloth, first.to_u32())
+        middle.push(first.to_u32())
+        patch_of[first] = patch
+        open.push(first.to_u32())
+        while open.len() > 0u64 {
+            let t = open.pop() ?? 0u32
+            let face = cloth.triangles[t.to_u64()]
+            for vi in 0u64..3u64 {
+                let i = face[vi].to_u64()
+                let a = start[i].to_u64()
+                let b = start[i + 1u64].to_u64()
+                let li = a
+                while li < b {
+                    let next = list[li]
+                    if patch_of[next.to_u64()] == std.u32.MAX {
+                        if ba_cloth_gpu.v3_dist(air_center(cloth, next), from) < air_PATCH {
+                            patch_of[next.to_u64()] = patch
+                            open.push(next)
+                        }
+                    }
+                    li = li + 1u64
+                }
+            }
+        }
+    }
+    air_Patches {
+        middle: middle
+        patch_of: patch_of
+    }
+}
+
+priv fn air_v_words(vs: [[f32; 4]]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(vs.len() * 4u64)
+    for i in 0u64..vs.len() {
+        let v = vs[i]
+        out.push(std.f32.to_bits(v[0u64]))
+        out.push(std.f32.to_bits(v[1u64]))
+        out.push(std.f32.to_bits(v[2u64]))
+        out.push(std.f32.to_bits(v[3u64]))
+    }
+    out
+}
+
+priv fn air_faces_words(faces: [[u32; 3]]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(faces.len() * 3u64)
+    for i in 0u64..faces.len() {
+        let f = faces[i]
+        out.push(f[0u64])
+        out.push(f[1u64])
+        out.push(f[2u64])
+    }
+    out
+}
+
+priv fn air_share(k: u32) -> f32 {
+    std.f32.pow(2.0f32, -(k.to_f32()) / 3.0f32)
+}
+
+priv fn air_ensure_press(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.air.press"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_air_press(),
+        ba_cloth_gpu.garment.PW_AIR_PRESS,
+        ba_cloth_gpu.MSL_AIR_PRESS,
+        ba_cloth_gpu.SPV_AIR_PRESS_B64,
+    )?
+}
+
+priv fn air_ensure_push(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.air.push"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_air_push(),
+        ba_cloth_gpu.garment.PW_AIR_PUSH,
+        ba_cloth_gpu.MSL_AIR_PUSH,
+        ba_cloth_gpu.SPV_AIR_PUSH_B64,
+    )?
+}
+
+priv fn air_ensure_lee_hide(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.lee.hide"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_lee_hide(),
+        ba_cloth_gpu.garment.PW_LEE_HIDE,
+        ba_cloth_gpu.MSL_LEE_HIDE,
+        ba_cloth_gpu.SPV_LEE_HIDE_B64,
+    )?
+}
+
+priv fn air_ensure_bvh_cloth(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.bvh_refit.cloth"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_bvh_refit_cloth(),
+        ba_cloth_gpu.garment.PW_BVH_REFIT_CLOTH,
+        ba_cloth_gpu.MSL_BVH_REFIT_CLOTH,
+        ba_cloth_gpu.SPV_BVH_REFIT_CLOTH_B64,
+    )?
+}
+
+priv fn air_ensure_bvh_frame(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.bvh_refit.frame"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_bvh_refit_frame(),
+        ba_cloth_gpu.garment.PW_BVH_REFIT_FRAME,
+        ba_cloth_gpu.MSL_BVH_REFIT_FRAME,
+        ba_cloth_gpu.SPV_BVH_REFIT_FRAME_B64,
+    )?
+}
+
+priv fn air_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    config: Config,
+    cloth: Assembly,
+    bodies: [Body],
+) -> Air needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let (start, list) = air_around(cloth.triangles.view_of(), core.vertices)
+    let patches = air_patches_new(cloth, start.view_of(), list.view_of())
+    let tri_count = std.num.min(
+        cloth.triangles.len(),
+        std.num.min(cloth.triangle_material.len(), patches.patch_of.len()),
+    )
+    let surface_words = Vec.with_capacity<u32>(tri_count * 7u64)
+    for t in 0u64..tri_count {
+        let ids = cloth.triangles[t]
+        let mat_idx = cloth.triangle_material[t].to_u64()
+        let m = cloth.materials[mat_idx]
+        surface_words.push(ids[0u64])
+        surface_words.push(ids[1u64])
+        surface_words.push(ids[2u64])
+        surface_words.push(std.f32.to_bits(m.drag))
+        surface_words.push(std.f32.to_bits(m.skin_drag))
+        surface_words.push(std.f32.to_bits(m.lift))
+        surface_words.push(patches.patch_of[t])
+    }
+    let body_faces: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let body: Vec<[f32; 4]> = Vec.new<[f32; 4]>()
+    for b in bodies {
+        let first = body.len().to_u32()
+        for f in b.triangles {
+            body_faces.push([first + f[0u64], first + f[1u64], first + f[2u64]])
+        }
+        for p in b.positions {
+            body.push([p[0u64], p[1u64], p[2u64], 0.0f32])
+        }
+    }
+    let press = air_ensure_press(mut cache, mut runner)?
+    let push = air_ensure_push(mut cache, mut runner)?
+    let _ = air_ensure_lee_hide(mut cache, mut runner)?
+    let _ = air_ensure_bvh_cloth(mut cache, mut runner)?
+    let _ = air_ensure_bvh_frame(mut cache, mut runner)?
+    let cache_copy = cache.clone()
+    let scope = cache.alloc_scope("garment.air")
+    let panels_count = if core.triangles == 0u64 { 1u64 } else { core.triangles }
+    let panels = gb_zero(mut runner, scope, "panels", panels_count * 48u64)
+    let shelter_count = if patches.middle.len() == 0u64 { 1u64 } else { patches.middle.len() }
+    let shelter = gb_zero(mut runner, scope, "shelter", shelter_count * 32u64)
+    let surface = if surface_words.len() == 0u64 {
+        gb_zero(mut runner, scope, "surface", 28u64)
+    } else {
+        gb_upload(mut runner, scope, "surface", surface_words.view_of())
+    }
+    let body_words = air_v_words(body.view_of())
+    let body_slots = if body.len() == 0u64 { 1u64 } else { body.len() }
+    let body_points = if body_words.len() == 0u64 {
+        gb_zero(mut runner, scope, "body_points", 16u64)
+    } else {
+        gb_upload(mut runner, scope, "body_points", body_words.view_of())
+    }
+    let body_speeds = gb_zero(mut runner, scope, "body_speeds", body_slots * 16u64)
+    let start_buf = gb_upload(mut runner, scope, "start", start.view_of())
+    let list_buf = gb_upload(mut runner, scope, "list", list.view_of())
+    let saved_body = body.clone()
+    let scene = air_Scene {
+        triangles: cloth.triangles.clone()
+        rest: cloth.positions.clone()
+        body_faces: body_faces
+        body: body
+        surface: surface
+        body_points: body_points
+        body_speeds: body_speeds
+    }
+    let params: Vec<u32> = Vec.filled(60u64, 0u32)
+    Air {
+        press: press
+        push: push
+        params: params
+        wind: air_wind_copy(config.wind)
+        density: config.air_density
+        damping: config.damping
+        fps: config.fps
+        travel: air_Travel {
+            way: [0.0f64, 0.0f64, 0.0f64]
+            gust: 0.0f64
+            turn: [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+        }
+        scene: scene
+        saved_wind: air_wind_copy(config.wind)
+        saved_travel: air_Travel {
+            way: [0.0f64, 0.0f64, 0.0f64]
+            gust: 0.0f64
+            turn: [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+        }
+        saved_body: saved_body
+        lee: .None
+        patches: patches
+        shelter: shelter
+        panels: panels
+        start: start_buf
+        list: list_buf
+        scope: scope
+        cache: cache_copy
+    }
+}
+
+priv fn air_find_lee(
+    mut runner: graphics.dispatch.gpu.Runner,
+    s: Air,
+    core: Core,
+) -> air_Lee needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let triangles = s.scene.triangles.clone()
+    let rest = s.scene.rest.clone()
+    let body_faces = s.scene.body_faces.clone()
+    let points = Vec.with_capacity<[f32; 3]>(s.scene.body.len())
+    for i in 0u64..s.scene.body.len() {
+        let p = s.scene.body[i]
+        points.push([p[0u64], p[1u64], p[2u64]])
+    }
+    let scope = s.scope.clone()
+    let middle_words = s.patches.middle.clone()
+    let lcache = s.cache.clone()
+    let cloth_tree = bvh_new(
+        mut runner,
+        mut lcache,
+        core,
+        "${scope}cloth lee",
+        triangles.view_of(),
+        rest.view_of(),
+        BvhMotion.Cloth,
+        0.0f32,
+        0.0f32,
+    )?
+    let pose = BvhMotion.Frame {
+        start: air_buf_copy(s.scene.body_points)
+        end: air_buf_copy(s.scene.body_points)
+    }
+    let body_tree = bvh_new(
+        mut runner,
+        mut lcache,
+        core,
+        "${scope}body lee",
+        body_faces.view_of(),
+        points.view_of(),
+        pose,
+        0.0f32,
+        0.0f32,
+    )?
+    let hide = air_ensure_lee_hide(mut lcache, mut runner)?
+    let body_face_words = air_faces_words(body_faces.view_of())
+    let body_faces_buf = if body_faces.len() == 0u64 {
+        gb_zero(mut runner, scope, "lee.faces", 12u64)
+    } else {
+        gb_upload(mut runner, scope, "lee.faces", body_face_words.view_of())
+    }
+    let patch_buf = gb_upload(mut runner, scope, "lee.patches", middle_words.view_of())
+    air_Lee {
+        hide: hide
+        cloth: cloth_tree
+        body: body_tree
+        body_faces: body_faces_buf
+        patches: patch_buf
+    }
+}
+
+priv fn air_begin_frame(
+    mut s: Air,
+    mut runner: graphics.dispatch.gpu.Runner,
+    core: Core,
+    frame: Frame,
+    _dt: f32,
+    _seconds: f32,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    s.saved_wind = air_wind_copy(s.wind)
+    s.saved_travel = air_travel_copy(s.travel)
+    s.saved_body = s.scene.body.clone()
+    if frame.wind is .Some(w) {
+        w.validate()?
+        s.wind = air_wind_copy(w)
+    }
+    let wind = air_wind_copy(s.wind)
+    let velocity: [f32; 3] = [wind.velocity[0u64], wind.velocity[1u64], wind.velocity[2u64]]
+    let speed = ba_cloth_gpu.v3_len(velocity)
+    let seconds = 1.0f64 / s.fps.to_f64()
+    let total_sq = 0.0f32
+    for k in 0u32..air_OCTAVES {
+        let sk = air_share(k)
+        total_sq = total_sq + sk * sk
+    }
+    let total = std.f32.sqrt(total_sq)
+    let params: Vec<u32> = Vec.filled(60u64, 0u32)
+    params[0u64] = std.f32.to_bits(velocity[0u64])
+    params[1u64] = std.f32.to_bits(velocity[1u64])
+    params[2u64] = std.f32.to_bits(velocity[2u64])
+    params[3u64] = std.f32.to_bits(speed)
+    params[4u64] = std.f32.to_bits(s.density)
+    params[5u64] = std.f32.to_bits(s.damping)
+    params[6u64] = std.f32.to_bits(seconds.to_f32())
+    params[7u64] = wind.seed
+    params[8u64] = std.f32.to_bits(wind.gust)
+    let gust = std.f64.floor(s.travel.gust)
+    params[9u64] = std.f32.to_bits((s.travel.gust - gust).to_f32())
+    let gust_cell = gust.to_i64().to_i32()
+    params[10u64] = gust_cell.to_u32()
+    params[11u64] = std.f32.to_bits((1.0f64 / air_GUST).to_f32())
+    let turn_rates: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for k in 0u32..air_OCTAVES {
+        let finer = (1u32 << k).to_f32()
+        let scale = finer / wind.eddy
+        let share = air_share(k)
+        let eddy = wind.turbulence * speed * share / total
+        let way_x = s.travel.way[0u64] * finer.to_f64()
+        let way_y = s.travel.way[1u64] * finer.to_f64()
+        let way_z = s.travel.way[2u64] * finer.to_f64()
+        let cell_x = std.f64.floor(way_x)
+        let cell_y = std.f64.floor(way_y)
+        let cell_z = std.f64.floor(way_z)
+        let turn_rate = eddy * scale
+        turn_rates[k.to_u64()] = turn_rate
+        let base = 12u64 + k.to_u64() * 12u64
+        params[base] = cell_x.to_i64().to_i32().to_u32()
+        params[base + 1u64] = cell_y.to_i64().to_i32().to_u32()
+        params[base + 2u64] = cell_z.to_i64().to_i32().to_u32()
+        params[base + 3u64] = std.f32.to_bits(scale)
+        params[base + 4u64] = std.f32.to_bits((way_x - cell_x).to_f32())
+        params[base + 5u64] = std.f32.to_bits((way_y - cell_y).to_f32())
+        params[base + 6u64] = std.f32.to_bits((way_z - cell_z).to_f32())
+        params[base + 7u64] = std.f32.to_bits(eddy)
+        params[base + 8u64] = std.f32.to_bits(s.travel.turn[k.to_u64()].to_f32())
+        params[base + 9u64] = std.f32.to_bits(turn_rate)
+    }
+    s.params = params
+    let speeds: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(s.scene.body.len())
+    for _ in 0u64..s.scene.body.len() {
+        speeds.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    let pairs = std.num.min(s.scene.body.len(), frame.bodies.len())
+    for i in 0u64..pairs {
+        let own = s.scene.body[i]
+        let p = frame.bodies[i]
+        let v = speeds[i]
+        for k in 0u64..3u64 {
+            v[k] = (p[k] - own[k]) * s.fps
+            own[k] = p[k]
+        }
+        s.scene.body[i] = own
+        speeds[i] = v
+    }
+    if speed > 0.0f32 {
+        if s.lee is .None {
+            let lee = air_find_lee(mut runner, s, core)?
+            s.lee = .Some(lee)
+        }
+        if s.scene.body.len() > 0u64 {
+            let body_words = air_v_words(s.scene.body.view_of())
+            gb_write(mut runner, s.scene.body_points, body_words.view_of())
+            let speed_words = air_v_words(speeds.view_of())
+            gb_write(mut runner, s.scene.body_speeds, speed_words.view_of())
+        }
+    }
+    let factor = seconds / wind.eddy.to_f64()
+    s.travel.way[0u64] = s.travel.way[0u64] + velocity[0u64].to_f64() * factor
+    s.travel.way[1u64] = s.travel.way[1u64] + velocity[1u64].to_f64() * factor
+    s.travel.way[2u64] = s.travel.way[2u64] + velocity[2u64].to_f64() * factor
+    s.travel.gust = s.travel.gust + seconds / air_GUST
+    for k in 0u64..4u64 {
+        let next_turn = s.travel.turn[k] + turn_rates[k].to_f64() * seconds
+        s.travel.turn[k] = std.f64.rem_euclid(next_turn, std.f64.TAU)
+    }
+}
+
+priv fn air_rollback(mut s: Air) {
+    s.wind = air_wind_copy(s.saved_wind)
+    s.travel = air_travel_copy(s.saved_travel)
+    s.scene.body = s.saved_body.clone()
+}
+
+priv fn air_press_slots(
+    s: Air,
+    mut list: graphics.dispatch.List,
+    core: Core,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let surface_id = gb_id(mut list, s.scene.surface)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, surface_id))
+    let panels_id = gb_id(mut list, s.panels)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, panels_id))
+    let shelter_id = gb_id(mut list, s.shelter)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, shelter_id))
+    slots
+}
+
+priv fn air_push_slots(
+    s: Air,
+    mut list: graphics.dispatch.List,
+    core: Core,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let start_id = gb_id(mut list, s.start)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, start_id))
+    let list_id = gb_id(mut list, s.list)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, list_id))
+    let panels_id = gb_id(mut list, s.panels)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, panels_id))
+    slots
+}
+
+priv fn air_lee_slots(
+    s: Air,
+    lee: air_Lee,
+    mut list: graphics.dispatch.List,
+    core: Core,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let surface_id = gb_id(mut list, s.scene.surface)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, surface_id))
+    let shelter_id = gb_id(mut list, s.shelter)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, shelter_id))
+    let cloth_nodes_id = gb_id(mut list, lee.cloth.nodes)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, cloth_nodes_id))
+    let body_nodes_id = gb_id(mut list, lee.body.nodes)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, body_nodes_id))
+    let body_faces_id = gb_id(mut list, lee.body_faces)
+    slots.push(ba_cloth_gpu.sb_ro_u(3u32, body_faces_id))
+    let body_points_id = gb_id(mut list, s.scene.body_points)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, body_points_id))
+    let body_speeds_id = gb_id(mut list, s.scene.body_speeds)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, body_speeds_id))
+    let patches_id = gb_id(mut list, lee.patches)
+    slots.push(ba_cloth_gpu.sb_ro_u(4u32, patches_id))
+    slots
+}
+
+priv fn air_encode(
+    s: Air,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+) fails { ba_cloth_gpu.Error } {
+    if s.density == 0.0f32 && s.damping == 0.0f32 {
+        return
+    }
+    let calm = s.wind.velocity[0u64] == 0.0f32
+        && s.wind.velocity[1u64] == 0.0f32
+        && s.wind.velocity[2u64] == 0.0f32
+    if s.lee is .Some(lee) {
+        if tick.index == 0u32 && !calm {
+            bvh_encode(lee.cloth, mut list, core, tick)?
+            bvh_encode(lee.body, mut list, core, tick)?
+            let extra: Vec<u32> = [
+                s.params[0u64],
+                s.params[1u64],
+                s.params[2u64],
+                s.params[3u64],
+                s.patches.middle.len().to_u32(),
+                0u32,
+                0u32,
+                0u32,
+            ]
+            let lparams = tick_params(tick, extra.view_of())
+            let lslots = air_lee_slots(s, lee, mut list, core)
+            g_dispatch(mut list, lee.hide, s.patches.middle.len(), 64u32, lparams.view_of(), lslots.view_of())?
+        }
+    }
+    let params = tick_params(tick, s.params.view_of())
+    let press_slots = air_press_slots(s, mut list, core)
+    g_dispatch(mut list, s.press, core.triangles, 64u32, params.view_of(), press_slots.view_of())?
+    let push_slots = air_push_slots(s, mut list, core)
+    g_dispatch(mut list, s.push, core.vertices, 64u32, params.view_of(), push_slots.view_of())?
+}
+
+priv fn air_state(s: Air) -> Vec<GpuBuf> {
+    let out: Vec<GpuBuf> = Vec.with_capacity<GpuBuf>(1u64)
+    out.push(air_buf_copy(s.shelter))
+    out
+}
+
+priv fn air_resume(
+    mut s: Air,
+    mut runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+    old_s: Air,
+    _old_cloth: Assembly,
+    _new_cloth: Assembly,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    s.wind = air_wind_copy(old_s.wind)
+    s.travel.way[0u64] = old_s.travel.way[0u64]
+    s.travel.way[1u64] = old_s.travel.way[1u64]
+    s.travel.way[2u64] = old_s.travel.way[2u64]
+    s.travel.gust = old_s.travel.gust
+    for k in 0u64..4u64 {
+        s.travel.turn[k] = old_s.travel.turn[k]
+    }
+    let list = graphics.dispatch.List {}
+    let size = 32u64
+    for to in 0u64..s.patches.middle.len() {
+        let t = s.patches.middle[to]
+        let from = old_s.patches.patch_of[t.to_u64()].to_u64()
+        g_copy(mut list, old_s.shelter, from * size, s.shelter, to * size, size)
+    }
+    ba_cloth_gpu.runner_run(mut runner, list)?
+}

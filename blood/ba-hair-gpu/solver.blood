@@ -1,0 +1,1104 @@
+namespace ba_hair_gpu
+
+// Host orchestration for the immutable-layout guide rod solver. Persistent
+// device buffers and per-substep RodsStep records mirror src/solver.rs under
+// the shared Runner/KernelCache model: element/material tables, particle
+// state, curvature response, 32^3 fixed-point grid, wardrobe contact atlas
+// double buffer, collider spheres and the assembled output rows.
+
+priv const slv_UNIT_MASS: f32 = 1.0e-7f32
+priv const slv_STEP_WORDS: u64 = 72u64
+priv const slv_GRID_BYTES: u64 = 1048576u64
+priv const slv_SCATTER_WG: u32 = 128u32
+
+pub struct Diagnostics {
+    /// Sum of actual nonlinear iterations over every group and substep.
+    pub projections: u64
+    /// Sequential, non-overlapping CPU wall intervals. Includes scheduling.
+    pub prepare_ms: f64
+    pub submit_ms: f64
+    pub wait_ms: f64
+    pub decode_ms: f64
+    pub peak_strain: f32
+    pub peak_residual: f32
+    pub penetration: f32
+    pub max_speed: f32
+    pub contacts: u32
+    pub iterations: u32
+    pub substeps: u32
+}
+
+pub fn Diagnostics.default() -> Diagnostics {
+    Diagnostics {
+        projections: 0u64
+        prepare_ms: 0.0f64
+        submit_ms: 0.0f64
+        wait_ms: 0.0f64
+        decode_ms: 0.0f64
+        peak_strain: 0.0f32
+        peak_residual: 0.0f32
+        penetration: 0.0f32
+        max_speed: 0.0f32
+        contacts: 0u32
+        iterations: 0u32
+        substeps: 0u32
+    }
+}
+
+pub struct Frame {
+    /// World XYZ plus unwrapped roll. Use relative for high-precision offsets.
+    pub vertices: Vec<[f32; 4]>
+    pub relative: Vec<[f32; 3]>
+    pub reactions: Vec<[f32; 3]>
+    pub diagnostics: Diagnostics
+    pub gpu_ms: Option<f64>
+    pub segments: u64
+}
+
+priv fn slv_bounded3(p: [f32; 3], limit: f32) -> bool {
+    std.f32.is_finite(p[0u64]) && std.f32.abs(p[0u64]) <= limit
+        && std.f32.is_finite(p[1u64]) && std.f32.abs(p[1u64]) <= limit
+        && std.f32.is_finite(p[2u64]) && std.f32.abs(p[2u64]) <= limit
+}
+
+priv fn slv_fmt_fixed4(v: f64) -> str {
+    let neg = v < 0.0f64
+    let a = std.f64.abs(v)
+    let rounded = std.f64.round(a * 10000.0f64)
+    let whole = (rounded / 10000.0f64).to_u64()
+    let frac = (rounded - whole.to_f64() * 10000.0f64).to_u64()
+    let frac_s = "${frac}"
+    let out = ""
+    if neg {
+        out.push("-")
+    }
+    out.push("${whole}.")
+    let pad = if frac_s.len() < 4u64 { 4u64 - frac_s.len() } else { 0u64 }
+    let z = 0u64
+    while z < pad {
+        out.push("0")
+        z += 1u64
+    }
+    out.push(frac_s)
+    out
+}
+
+priv fn slv_fmt_vec3(v: [f32; 3]) -> str {
+    let x = v[0u64]
+    let y = v[1u64]
+    let z = v[2u64]
+    "Vec3(${x}, ${y}, ${z})"
+}
+
+priv fn slv_fmt_sample(sample: Option<(f32, [f32; 3])>) -> str {
+    if sample is .Some(pair) {
+        let gap = pair.0
+        let p = pair.1
+        let x = p[0u64]
+        let y = p[1u64]
+        let z = p[2u64]
+        return "Some((${gap}, Vec3(${x}, ${y}, ${z})))"
+    }
+    "None"
+}
+
+priv fn slv_diag_debug(d: Diagnostics) -> str {
+    "Diagnostics { projections: ${d.projections}, prepare_ms: ${d.prepare_ms}, submit_ms: ${d.submit_ms}, wait_ms: ${d.wait_ms}, decode_ms: ${d.decode_ms}, peak_strain: ${d.peak_strain}, peak_residual: ${d.peak_residual}, penetration: ${d.penetration}, max_speed: ${d.max_speed}, contacts: ${d.contacts}, iterations: ${d.iterations}, substeps: ${d.substeps} }"
+}
+
+priv fn slv_validate_surface(s: Surface) -> () fails { Error } {
+    if checked_mul_u64(s.width, s.height) != .Some(s.field.len()) {
+        fail err_invalid("invalid surface samples")
+    }
+    let i = 0u64
+    while i < s.field.len() {
+        let c = s.field[i]
+        if !std.f32.is_finite(c[0u64])
+            || !std.f32.is_finite(c[1u64])
+            || !std.f32.is_finite(c[2u64])
+            || !std.f32.is_finite(c[3u64])
+        {
+            fail err_invalid("invalid surface samples")
+        }
+        i += 1u64
+    }
+}
+
+priv fn slv_clone_surface(v: Option<Surface>) -> Option<Surface> {
+    match v {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+pub fn Frame.qualify(f: Frame, elastic: bool) -> () fails { Error } {
+    if f.diagnostics.penetration > 0.00005f32 {
+        let mm = (1000.0f32 * f.diagnostics.penetration).to_f64()
+        fail err_gpu("infeasible or unverified swept contact (${slv_fmt_fixed4(mm)} mm)")
+    }
+    if f.diagnostics.peak_residual >= 0.001f32 || (!elastic && f.diagnostics.peak_strain >= 0.001f32) {
+        fail err_gpu("unconverged substep: ${slv_diag_debug(f.diagnostics)}")
+    }
+}
+
+pub fn Frame.local_offsets(
+    f: Frame,
+    guides: [Guide],
+    pose: Pose,
+    scale: f32,
+) -> Vec<[f32; 3]> fails { Error } {
+    let rods: Vec<Rod> = Vec.with_capacity<Rod>(guides.len())
+    let i = 0u64
+    while i < guides.len() {
+        rods.push(Rod.from_guide(guides[i]))
+        i += 1u64
+    }
+    f.offsets(rods, pose, scale)?
+}
+
+pub fn Frame.offsets(
+    f: Frame,
+    rods: [Rod],
+    pose: Pose,
+    scale: f32,
+) -> Vec<[f32; 3]> fails { Error } {
+    let plen = checked_add_u64(f.segments, 1u64) ?? fail err_invalid("incompatible frame, guide count or scale")
+    let expected = checked_mul_u64(rods.len(), plen) ?? std.u64.MAX
+    if !std.f32.is_finite(scale)
+        || scale <= 0.0f32
+        || f.relative.len() != expected
+    {
+        fail err_invalid("incompatible frame, guide count or scale")
+    }
+    pose.validate()?
+    let q = q_conj(q_norm(pose.rotation))
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(f.relative.len())
+    let gi = 0u64
+    while gi < rods.len() {
+        let g = rods[gi]
+        if plen != g.points.len() {
+            fail err_invalid("changed material discretization")
+        }
+        let start = gi * plen
+        out.push([0.0f32, 0.0f32, 0.0f32])
+        let k = 1u64
+        while k < plen {
+            let x = f.relative[start + k]
+            let y = g.points[k]
+            let rx = q_mul_v3(q, x)
+            let v = [
+                (rx[0u64] - y[0u64]) / scale,
+                (rx[1u64] - y[1u64]) / scale,
+                (rx[2u64] - y[2u64]) / scale,
+            ]
+            if !v3_is_finite(v) {
+                fail err_invalid("nonfinite offset")
+            }
+            out.push(v)
+            k += 1u64
+        }
+        gi += 1u64
+    }
+    out
+}
+
+pub fn Frame.transforms(
+    f: Frame,
+    rods: [Rod],
+    pose: Pose,
+) -> Vec<[f32; 3]> fails { Error } {
+    let plen = checked_add_u64(f.segments, 1u64) ?? fail err_invalid("wrong director count")
+    let expected = checked_mul_u64(rods.len(), plen) ?? std.u64.MAX
+    if f.relative.len() != expected {
+        fail err_invalid("wrong director count")
+    }
+    let q = q_conj(q_norm(pose.rotation))
+    let in_bind: Vec<f64> = Vec.new<f64>()
+    let out_phase: Vec<f64> = Vec.new<f64>()
+    let row_triples = checked_mul_u64(rods.len(), f.segments) ?? fail err_invalid("wrong director count")
+    let row_cap = checked_mul_u64(row_triples, 3u64) ?? fail err_invalid("wrong director count")
+    let rows: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(row_cap)
+    let i = 0u64
+    while i < rods.len() {
+        let g = rods[i]
+        let k = i * plen
+        let p: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(plen)
+        let j = 0u64
+        while j <= f.segments {
+            p.push(q_mul_v3(q, f.relative[k + j]))
+            j += 1u64
+        }
+        in_bind.clear()
+        out_phase.clear()
+        let phi = 0.0f64
+        let j2 = 0u64
+        while j2 < f.segments {
+            let roll = if j2 < g.roll.len() { g.roll[j2] } else { 0.0f32 }
+            phi += roll.to_f64()
+            in_bind.push(phi)
+            out_phase.push(f.vertices[k + j2 + 1u64][3u64].to_f64())
+            j2 += 1u64
+        }
+        let bind = directors(g.points, q_identity(), in_bind)?
+        let anchor = q_mul(bind[0u64], q_from_rot_z(-(in_bind[0u64].to_f32())))
+        let current = directors(p, anchor, out_phase)?
+        let count = std.num.min(bind.len(), current.len())
+        let j3 = 0u64
+        while j3 < count {
+            let a = bind[j3]
+            let b = current[j3]
+            let r = q_norm(q_mul(b, q_conj(a)))
+            rows.push(q_mul_v3(r, [1.0f32, 0.0f32, 0.0f32]))
+            rows.push(q_mul_v3(r, [0.0f32, 1.0f32, 0.0f32]))
+            rows.push(q_mul_v3(r, [0.0f32, 0.0f32, 1.0f32]))
+            j3 += 1u64
+        }
+        i += 1u64
+    }
+    rows
+}
+
+pub struct Solver {
+    priv scope: str
+    priv sig_scatter: graphics.dispatch.Kernel
+    priv sig_solve: graphics.dispatch.Kernel
+    priv last: Pose
+    priv settings: Settings
+    priv anchors: Vec<[f32; 3]>
+    priv phase: Vec<f32>
+    priv n: u64
+    priv grid_params: [f32; 4]
+    priv plane: Option<Plane>
+    priv surface: Option<Surface>
+    priv field_bytes: u64
+    priv sphere_bytes: u64
+    priv output_bytes: u64
+    priv failed: bool
+}
+
+priv fn slv_pick_prog(which: u32, n: u64) -> graphics.shaders.ComputeProgram {
+    if which == 0u32 {
+        if n == 16u64 { return prog_rods_scatter_16() }
+        if n == 64u64 { return prog_rods_scatter_64() }
+        if n == 128u64 { return prog_rods_scatter_128() }
+        return prog_rods_scatter()
+    }
+    if n == 16u64 { return prog_rods_solve_16() }
+    if n == 64u64 { return prog_rods_solve_64() }
+    if n == 128u64 { return prog_rods_solve_128() }
+    prog_rods_solve()
+}
+
+priv fn slv_pick_words(which: u32, n: u64) -> u32 {
+    if which == 0u32 {
+        if n == 16u64 { return PW_RODS_SCATTER_16 }
+        if n == 64u64 { return PW_RODS_SCATTER_64 }
+        if n == 128u64 { return PW_RODS_SCATTER_128 }
+        return PW_RODS_SCATTER
+    }
+    if n == 16u64 { return PW_RODS_SOLVE_16 }
+    if n == 64u64 { return PW_RODS_SOLVE_64 }
+    if n == 128u64 { return PW_RODS_SOLVE_128 }
+    PW_RODS_SOLVE
+}
+
+priv fn slv_pick_msl(which: u32, n: u64) -> str {
+    if which == 0u32 {
+        if n == 16u64 { return MSL_RODS_SCATTER_16.clone() }
+        if n == 64u64 { return MSL_RODS_SCATTER_64.clone() }
+        if n == 128u64 { return MSL_RODS_SCATTER_128.clone() }
+        return MSL_RODS_SCATTER.clone()
+    }
+    if n == 16u64 { return MSL_RODS_SOLVE_16.clone() }
+    if n == 64u64 { return MSL_RODS_SOLVE_64.clone() }
+    if n == 128u64 { return MSL_RODS_SOLVE_128.clone() }
+    MSL_RODS_SOLVE.clone()
+}
+
+priv fn slv_pick_spv(which: u32, n: u64) -> str {
+    if which == 0u32 {
+        if n == 16u64 { return SPV_RODS_SCATTER_16_B64.clone() }
+        if n == 64u64 { return SPV_RODS_SCATTER_64_B64.clone() }
+        if n == 128u64 { return SPV_RODS_SCATTER_128_B64.clone() }
+        return SPV_RODS_SCATTER_B64.clone()
+    }
+    if n == 16u64 { return SPV_RODS_SOLVE_16_B64.clone() }
+    if n == 64u64 { return SPV_RODS_SOLVE_64_B64.clone() }
+    if n == 128u64 { return SPV_RODS_SOLVE_128_B64.clone() }
+    SPV_RODS_SOLVE_B64.clone()
+}
+
+priv fn slv_ensure(
+    mut cache: KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    which: u32,
+    n: u64,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { Error } {
+    if !(n == 16u64 || n == 32u64 || n == 64u64 || n == 128u64) {
+        fail err_invalid("unsupported rod resolution")
+    }
+    if !(which == 0u32 || which == 1u32) {
+        fail err_invalid("unsupported rod kernel role")
+    }
+    if cache.get(name) is .Some(sig) {
+        return sig
+    }
+    let prog = slv_pick_prog(which, n)
+    let pw = slv_pick_words(which, n)
+    let msl = slv_pick_msl(which, n)
+    let spv = slv_pick_spv(which, n)
+    let manifest = make_manifest(prog, pw)?
+    let backend = graphics.gpu.Gpu.capabilities().backend
+    let module = make_kernel_module(backend, msl, spv)?
+    let sig = try {
+        runner.set_compiled_kernel(name, manifest, module)?
+    } catch {
+        e => fail err_gpu("failed to register gpu kernel ${name}: ${e}")
+    }
+    cache.sigs.insert(name.clone(), sig.clone())
+    sig
+}
+
+priv fn slv_declare(
+    mut list: graphics.dispatch.List,
+    name: str,
+    size: u64,
+    zero_seed: bool,
+) -> graphics.dispatch.ResourceId {
+    if list.find(name) is .Some(id) {
+        return id
+    }
+    if zero_seed {
+        return push_persistent_zero(mut list, name, size)
+    }
+    return push_persistent(mut list, name, size)
+}
+
+priv fn slv_scatter_binds(
+    element_id: graphics.dispatch.ResourceId,
+    state_id: graphics.dispatch.ResourceId,
+    grid_id: graphics.dispatch.ResourceId,
+) -> Vec<SlotBind> {
+    let out: Vec<SlotBind> = Vec.with_capacity<SlotBind>(3u64)
+    out.push(sb_ro_f(0u32, element_id))
+    out.push(sb_rw_f(0u32, state_id))
+    out.push(sb_rw_u(0u32, grid_id))
+    out
+}
+
+priv fn slv_solve_binds(
+    element_id: graphics.dispatch.ResourceId,
+    response_id: graphics.dispatch.ResourceId,
+    field_id: graphics.dispatch.ResourceId,
+    spheres_id: graphics.dispatch.ResourceId,
+    state_id: graphics.dispatch.ResourceId,
+    result_id: graphics.dispatch.ResourceId,
+    grid_id: graphics.dispatch.ResourceId,
+) -> Vec<SlotBind> {
+    let out: Vec<SlotBind> = Vec.with_capacity<SlotBind>(7u64)
+    out.push(sb_ro_f(0u32, element_id))
+    out.push(sb_ro_f(1u32, response_id))
+    out.push(sb_ro_f(2u32, field_id))
+    out.push(sb_ro_f(3u32, spheres_id))
+    out.push(sb_rw_f(0u32, state_id))
+    out.push(sb_rw_f_out(1u32, result_id))
+    out.push(sb_rw_u(0u32, grid_id))
+    out
+}
+
+priv fn slv_validate_pins(
+    anchors: [[f32; 3]],
+    margin: f32,
+    plane: Option<Plane>,
+    p: Pose,
+    surf: Option<Surface>,
+) -> () fails { Error } {
+    let i = 0u64
+    while i < anchors.len() {
+        let v = anchors[i]
+        let x = p.world_point(v)
+        let bad = false
+        let j = 0u64
+        while j < p.spheres.len() {
+            let sp = p.spheres[j]
+            let center = [sp[0u64], sp[1u64], sp[2u64]]
+            let dist = v3_len(v3_sub(x, center))
+            if dist < sp[3u64] + margin - 1.0e-6f32 {
+                bad = true
+            }
+            j += 1u64
+        }
+        if plane is .Some(w) {
+            if v3_dot(x, w.normal) - w.height < margin - 1.0e-6f32 {
+                bad = true
+            }
+        }
+        if surf is .Some(f) {
+            let sampled = Surface.sample(f, x)
+            if sampled is .Some(pair) {
+                if pair.0 < margin - 1.0e-5f32 {
+                    bad = true
+                }
+            }
+        }
+        if bad {
+            let detail: Option<(f32, [f32; 3])> = if surf is .Some(f) { Surface.sample(f, x) } else { .None }
+            fail err_gpu("infeasible anchor ${slv_fmt_vec3(v)}, world ${slv_fmt_vec3(x)}: ${slv_fmt_sample(detail)}")
+        }
+        i += 1u64
+    }
+}
+
+priv fn slv_dispatch_x(groups_in: u64, max_dim: u32) -> u32 {
+    let limit = std.num.max(max_dim.to_u64(), 1u64)
+    if groups_in <= limit {
+        return std.num.max(groups_in, 1u64).to_u32()
+    }
+    limit.to_u32()
+}
+
+priv fn slv_step_words(base: [u32], k: u32, substeps: u32, fps: f32) -> Vec<u32> {
+    let words: Vec<u32> = Vec.with_capacity<u32>(slv_STEP_WORDS)
+    let i = 0u64
+    while i < slv_STEP_WORDS {
+        words.push(base[i])
+        i += 1u64
+    }
+    let fk = k.to_f32()
+    let fs = substeps.to_f32()
+    words[44u64] = std.f32.to_bits(fk / fs)
+    words[45u64] = std.f32.to_bits((k + 1u32).to_f32() / fs)
+    words[46u64] = std.f32.to_bits(fps)
+    words[47u64] = std.f32.to_bits(0.0f32)
+    words[63u64] = k
+    words
+}
+
+pub fn Solver.new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    guides: [Guide],
+    pose: Pose,
+    s: Settings,
+) -> Solver needs { graphics.gpu.Gpu } fails { Error } {
+    let rods: Vec<Rod> = Vec.with_capacity<Rod>(guides.len())
+    let i = 0u64
+    while i < guides.len() {
+        rods.push(Rod.from_guide(guides[i]))
+        i += 1u64
+    }
+    Solver.new_rods(mut runner, mut cache, rods, pose, s, .None, .None)?
+}
+
+pub fn Solver.new_rods(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    rods: [Rod],
+    pose: Pose,
+    s: Settings,
+    plane: Option<Plane>,
+    surface: Option<Surface>,
+) -> Solver needs { graphics.gpu.Gpu } fails { Error } {
+    s.validate()?
+    pose.validate()?
+    if rods.len() == 0u64 || rods.len() > std.u32.MAX.to_u64() {
+        fail err_invalid("guide count out of range")
+    }
+    let n0 = rods[0u64].points.len()
+    let n = if n0 > 0u64 { n0 - 1u64 } else { 0u64 }
+    let bad_n = !(n == 16u64 || n == 32u64 || n == 64u64 || n == 128u64)
+    let ri = 0u64
+    while ri < rods.len() {
+        if rods[ri].points.len() != n + 1u64 {
+            bad_n = true
+        }
+        ri += 1u64
+    }
+    if bad_n {
+        fail err_invalid("uniform 16, 32, 64 or 128 intervals per batch required")
+    }
+    if plane is .Some(w) {
+        let normal = w.normal
+        let normal_ok = std.f32.abs(v3_len_sq(normal) - 1.0f32) <= 2.0e-4f32
+        let vel = w.velocity
+        if !normal_ok
+            || !std.f32.is_finite(w.height)
+            || !slv_bounded3(vel, 100.0f32)
+        {
+            fail err_invalid("invalid contact plane")
+        }
+    }
+    if surface is .Some(surf) {
+        slv_validate_surface(surf)?
+    }
+    let caps = graphics.gpu.Gpu.capabilities()
+    let rod_particles = checked_mul_u64(rods.len(), n + 1u64) ?? fail err_invalid("rod state size overflow")
+    let rod_edges = checked_mul_u64(rods.len(), n) ?? fail err_invalid("edge count overflow")
+    let element_word_len = checked_mul_u64(rod_edges, 16u64) ?? fail err_invalid("rod element size overflow")
+    let state_word_len = checked_mul_u64(rod_particles, 12u64) ?? fail err_invalid("rod state size overflow")
+    let response_pairs0 = checked_mul_u64(n, n) ?? fail err_invalid("rod operator size overflow")
+    let response_pairs = checked_mul_u64(response_pairs0, rods.len()) ?? fail err_invalid("rod operator size overflow")
+    let response_word_len = checked_mul_u64(response_pairs, 2u64) ?? fail err_invalid("rod operator size overflow")
+    let output_rows = checked_mul_u64(rods.len(), n + 3u64) ?? fail err_invalid("rod output size overflow")
+    let output_word_len = checked_mul_u64(output_rows, 4u64) ?? fail err_invalid("rod output size overflow")
+    let op_bytes = checked_mul_u64(response_pairs, 8u64) ?? fail err_invalid("rod operator size overflow")
+    let output_bytes = checked_mul_u64(output_rows, 16u64) ?? fail err_invalid("rod output size overflow")
+    let grid_bytes = slv_GRID_BYTES
+    let field_bytes = if surface is .Some(surf) {
+        checked_mul_u64(surf.field.len(), 32u64) ?? fail err_invalid("contact atlas size overflow")
+    } else {
+        32u64
+    }
+    let sphere_bytes = checked_mul_u64(std.num.max(pose.spheres.len(), 1u64), 32u64) ?? fail err_invalid("collider sphere size overflow")
+    let word_limit = std.u32.MAX.to_u64() + 1u64
+    if element_word_len > word_limit
+        || state_word_len > word_limit
+        || response_word_len > word_limit
+        || output_word_len > word_limit
+        || field_bytes / 4u64 > word_limit
+        || sphere_bytes / 4u64 > word_limit
+    {
+        fail err_invalid("rod GPU buffers exceed u32 word addressing")
+    }
+    let max_size = std.num.max(
+        std.num.max(op_bytes, grid_bytes),
+        std.num.max(field_bytes, sphere_bytes),
+    )
+    let edge_raw = rod_edges
+    if edge_raw > std.u32.MAX.to_u64() {
+        fail err_invalid("edge count overflow")
+    }
+    let max_dim_raw = caps.max_compute_workgroups_per_dim
+    let max_dim = std.num.max(max_dim_raw.to_u64(), 1u64)
+    let rod_gy = if rods.len() <= max_dim { 1u64 } else { div_ceil_u64(rods.len(), max_dim) }
+    let scat_groups = div_ceil_u64(edge_raw, slv_SCATTER_WG.to_u64())
+    let scat_gy = if scat_groups <= max_dim { 1u64 } else { div_ceil_u64(scat_groups, max_dim) }
+    let binding_limit = if caps.max_storage_buffer_binding_size == 0u64 {
+        caps.max_buffer_size
+    } else {
+        caps.max_storage_buffer_binding_size
+    }
+    if caps.max_storage_buffers_per_stage < 7u32
+        || caps.max_compute_workgroup_invocations < 128u32
+        || caps.max_workgroup_storage_bytes.to_u64() < 96u64 * n
+        || rod_gy > max_dim_raw.to_u64()
+        || scat_gy > max_dim_raw.to_u64()
+        || max_size > binding_limit
+        || max_size > caps.max_buffer_size
+    {
+        fail err_invalid("adapter cannot hold this rod batch; partition by resolution")
+    }
+
+    let fibre = s.fibre
+    let q = q_norm(pose.rotation)
+    let state_words: Vec<u32> = Vec.with_capacity<u32>(state_word_len)
+    let element_words: Vec<u32> = Vec.with_capacity<u32>(element_word_len)
+    let response_words: Vec<u32> = Vec.with_capacity<u32>(response_word_len)
+    let anchors: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(rods.len())
+    let phase: Vec<f32> = Vec.with_capacity<f32>(rod_particles)
+    let h = 1.0f32 / (s.fps * s.substeps.to_f32())
+    let total = 0.0f32
+    let bound = 0.0f32
+    let ri2 = 0u64
+    while ri2 < rods.len() {
+        let rod = rods[ri2]
+        let b = Bending.new(rod, s)?
+        let len_sum = 0.0f64
+        let li = 0u64
+        while li < b.lengths.len() {
+            len_sum += b.lengths[li]
+            li += 1u64
+        }
+        let length = len_sum.to_f32()
+        total += length * rod.population
+        let root = rod.points[0u64]
+        bound = std.f32.max(bound, length + v3_len(root))
+        anchors.push(root)
+        let binding = rod.binding
+        let angles = axial_phase(rod, fibre, s.end_torque)
+        let basis = directors(rod.points, q_identity(), angles)?
+        let rest: Option<Vec<[f32; 4]>> = .None
+        if !rod.rest.is_empty() {
+            let z = [0.0f32, 0.0f32, 0.0f32]
+            let pts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(rod.rest.len() + 1u64)
+            pts.push(z)
+            let rj = 0u64
+            while rj < rod.rest.len() {
+                let t = rod.rest[rj]
+                z = v3_add(z, t)
+                pts.push(z)
+                rj += 1u64
+            }
+            let rangles = axial_phase(rod, fibre, 0.0f64)
+            let rd = directors(pts, q_identity(), rangles)?
+            rest = .Some(rd)
+        }
+        let rot_root = q_mul_v3(q, root)
+        push_point_w(mut state_words, rot_root, 0.0f32)
+        push_point_w(mut state_words, rod.velocity, 0.0f32)
+        push_f32x4(mut state_words, q)
+        phase.push(0.0f32)
+        let i = 0u64
+        while i < n {
+            let p_local = rod.points[i + 1u64]
+            let p_world = q_mul_v3(q, p_local)
+            push_point_w(mut state_words, p_world, 0.0f32)
+            push_point_w(mut state_words, rod.velocity, 0.0f32)
+            push_f32x4(mut state_words, q_mul(q, basis[i]))
+            phase.push(angles[i].to_f32())
+            let diff = [0.0f32, 0.0f32, 0.0f32]
+            if rest is .Some(rd) {
+                if i > 0u64 {
+                    let rel = v3_sub(rod.rest[i], rod.rest[i - 1u64])
+                    diff = q_mul_v3(q_conj(rd[i - 1u64]), rel)
+                }
+            }
+            let alpha = if s.elastic {
+                ((b.lengths[i] / fibre.ea()).to_f32() * slv_UNIT_MASS) / (h * h)
+            } else {
+                0.0f32
+            }
+            push_point_w(mut element_words, root, b.lengths[i].to_f32())
+            push_point_w(mut element_words, binding.axis(), b.hinge.to_f32())
+            push_point_w(mut element_words, diff, 0.0f32)
+            push_f32(mut element_words, slv_UNIT_MASS / b.mass[i].to_f32())
+            push_f32(mut element_words, 1.0f32 / b.mass[i].to_f32())
+            push_f32(mut element_words, rod.population)
+            push_f32(mut element_words, alpha)
+            i += 1u64
+        }
+        let k = 0u64
+        while k < n {
+            let i2 = 0u64
+            while i2 < n {
+                let idx = i2 * n + k
+                push_f32(mut response_words, b.inverse[idx].to_f32())
+                push_f32(mut response_words, b.influence[idx].to_f32())
+                i2 += 1u64
+            }
+            k += 1u64
+        }
+        ri2 += 1u64
+    }
+    let pitch = std.f32.max(s.pitch, bound / 14.0f32)
+    let fixed = 32000000.0f32 / total
+    let coupling_term = 1.0f32 - std.f32.exp(-(s.coupling * h))
+    let diameter = fibre.diameter.to_f32()
+    let grid_params: [f32; 4] = [
+        pitch,
+        fixed,
+        coupling_term,
+        diameter / (pitch * pitch * fixed),
+    ]
+    slv_validate_pins(anchors.view_of(), s.margin, plane, pose, surface)?
+    let stored_surface = slv_clone_surface(surface)
+    let res_tag = if n == 16u64 { "16" } else if n == 32u64 { "32" } else if n == 64u64 { "64" } else { "128" }
+    let sig_scatter = slv_ensure(mut cache, mut runner, "hair.rods.scatter.${res_tag}", 0u32, n)?
+    let sig_solve = slv_ensure(mut cache, mut runner, "hair.rods.solve.${res_tag}", 1u32, n)?
+    let scope = cache.alloc_scope("hair.rods")
+    let field_words_count = field_bytes / 4u64
+    let field_words: Vec<u32> = Vec.filled<u32>(field_words_count, 0u32)
+    if surface is .Some(surf) {
+        let ci = 0u64
+        while ci < surf.field.len() {
+            let cell = surf.field[ci]
+            let base = ci * 4u64
+            field_words[base] = std.f32.to_bits(cell[0u64])
+            field_words[base + 1u64] = std.f32.to_bits(cell[1u64])
+            field_words[base + 2u64] = std.f32.to_bits(cell[2u64])
+            field_words[base + 3u64] = std.f32.to_bits(cell[3u64])
+            ci += 1u64
+        }
+    }
+    runner_write(mut runner, "${scope}element", element_words.view_of(), .None)
+    runner_write(mut runner, "${scope}state", state_words.view_of(), .None)
+    runner_write(mut runner, "${scope}response", response_words.view_of(), .None)
+    runner_write(mut runner, "${scope}field", field_words.view_of(), .None)
+    Solver {
+        scope: scope
+        sig_scatter: sig_scatter
+        sig_solve: sig_solve
+        last: pose.clone()
+        settings: s.clone()
+        anchors: anchors
+        phase: phase
+        n: n
+        grid_params: grid_params
+        plane: plane
+        surface: stored_surface
+        field_bytes: field_bytes
+        sphere_bytes: sphere_bytes
+        output_bytes: output_bytes
+        failed: false
+    }
+}
+
+pub fn Solver.advance(
+    mut s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    p: Pose,
+) -> Frame needs { graphics.gpu.Gpu } fails { Error } {
+    let frame = s.advance_with_surface(mut runner, p, .None)?
+    frame
+}
+
+pub fn Solver.advance_with_surface(
+    mut s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    p: Pose,
+    surface: Option<Surface>,
+) -> Frame needs { graphics.gpu.Gpu } fails { Error } {
+    let frame = s.measure(mut runner, p, surface)?
+    try {
+        frame.qualify(s.settings.elastic)?
+    } catch {
+        e => {
+            s.failed = true
+            fail e
+        }
+    }
+    frame
+}
+
+pub fn Solver.measure(
+    mut s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    p: Pose,
+    surface: Option<Surface>,
+) -> Frame needs { graphics.gpu.Gpu } fails { Error } {
+    s.measure_reusing(mut runner, p, surface, .None)?
+}
+
+pub fn Solver.measure_reusing(
+    mut s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    p: Pose,
+    surface: Option<Surface>,
+    move recycle: Option<Frame>,
+) -> Frame needs { graphics.gpu.Gpu } fails { Error } {
+    let entered = std.perf.now_ns()
+    if s.failed {
+        fail err_invalid("discard failed take; construct a fresh solver")
+    }
+    p.validate()?
+    let prev = s.last.clone()
+    if p.spheres.len() != prev.spheres.len() {
+        fail err_invalid("moving collider set changed")
+    }
+    let spi = 0u64
+    while spi < p.spheres.len() {
+        let a = p.spheres[spi]
+        let b = prev.spheres[spi]
+        if a[3u64] != b[3u64] {
+            fail err_invalid("moving collider set changed")
+        }
+        spi += 1u64
+    }
+    if s.surface is .Some(cfg) {
+        if surface is .Some(cur) {
+            if cfg.width != cur.width
+                || cfg.height != cur.height
+                || cfg.pitch != cur.pitch
+                || cfg.min_x != cur.min_x
+                || cfg.min_z != cur.min_z
+            {
+                fail err_invalid("contact atlas changed layout")
+            }
+            slv_validate_surface(cur)?
+        } else {
+            fail err_invalid("contact atlas changed layout")
+        }
+    } else if surface is .Some(_) {
+        fail err_invalid("contact atlas changed layout")
+    }
+    slv_validate_pins(s.anchors.view_of(), s.settings.margin, s.plane, p, surface)?
+
+    let o = s.settings.clone()
+    let first = q_norm(prev.rotation)
+    let next_raw = q_norm(p.rotation)
+    let next = if q_dot(first, next_raw) < 0.0f32 { q_neg(next_raw) } else { next_raw }
+    let old_origin = prev.origin
+    let shift = [
+        p.origin[0u64] - old_origin[0u64],
+        p.origin[1u64] - old_origin[1u64],
+        p.origin[2u64] - old_origin[2u64],
+    ]
+    let h = 1.0f32 / (o.fps * o.substeps.to_f32())
+    let beta = 0.5f32 * o.air_density * o.fibre.diameter.to_f32() / o.fibre.mass_per_metre().to_f32()
+    let coupled = o.coupling > 0.0f32
+        || o.pressure > 0.0f32
+        || (s.anchors.len() > 1u64 && o.air_density * o.exposure > 0.0f32)
+
+    let u: Vec<u32> = Vec.with_capacity<u32>(slv_STEP_WORDS)
+    push_f32x4(mut u, first)
+    push_f32x4(mut u, next)
+    push_point_w(mut u, old_origin, 0.0f32)
+    push_point_w(mut u, shift, 0.0f32)
+    push_point_w(mut u, p.wind, h)
+    push_point_w(mut u, o.gravity, slv_UNIT_MASS)
+    push_point_w(mut u, o.tip_force, o.pressure)
+    push_f32(mut u, beta * o.cross_drag)
+    push_f32(mut u, beta * o.axial_drag)
+    push_f32(mut u, o.exposure)
+    push_f32(mut u, std.f32.exp(-h * o.viscosity))
+    let surf_row = [0.0f32, 0.0f32, 0.0f32, 8.0f32]
+    let surf_w = 0u32
+    let surf_h = 0u32
+    if s.surface is .Some(a) {
+        surf_row = [a.min_x, a.min_z, 1.0f32 / a.pitch, 8.0f32]
+        surf_w = a.width.to_u32()
+        surf_h = a.height.to_u32()
+    }
+    push_f32x4(mut u, surf_row)
+    push_f32x4(mut u, [o.margin, o.friction, o.kinetic, o.fibre.diameter.to_f32() * 0.5f32])
+
+    let grid0 = s.grid_params[0u64] + std.f32.min(v3_len(shift) / 14.0f32, 1.0f32)
+    let grid_ratio = s.grid_params[0u64] / grid0
+    let grid = [
+        grid0,
+        s.grid_params[1u64],
+        s.grid_params[2u64],
+        s.grid_params[3u64] * (grid_ratio * grid_ratio),
+    ]
+    push_f32x4(mut u, grid)
+    push_f32x4(mut u, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let wall_row = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let wall_v_row = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let plane_flag = 0u32
+    if s.plane is .Some(plane) {
+        plane_flag = 1u32
+        wall_row[0u64] = plane.normal[0u64]
+        wall_row[1u64] = plane.normal[1u64]
+        wall_row[2u64] = plane.normal[2u64]
+        wall_row[3u64] = plane.height - v3_dot(old_origin, plane.normal)
+        wall_v_row[0u64] = plane.velocity[0u64]
+        wall_v_row[1u64] = plane.velocity[1u64]
+        wall_v_row[2u64] = plane.velocity[2u64]
+    }
+    push_f32x4(mut u, wall_row)
+    push_f32x4(mut u, wall_v_row)
+    push_f32x4(mut u, [0.5f32 * o.fibre.mass_per_metre().to_f32(), 0.0f32, 0.0f32, 0.0f32])
+    push_u32(mut u, s.anchors.len().to_u32())
+    push_u32(mut u, o.iterations)
+    push_u32(mut u, p.spheres.len().to_u32())
+    push_u32(mut u, 0u32)
+    push_u32(mut u, surf_w)
+    push_u32(mut u, surf_h)
+    push_u32(mut u, plane_flag)
+    push_u32(mut u, if coupled { 1u32 } else { 0u32 })
+    let caps = graphics.gpu.Gpu.capabilities()
+    let max_dim = caps.max_compute_workgroups_per_dim
+    let rods_count = s.anchors.len()
+    let total_edges = rods_count * s.n
+    let rod_gx = slv_dispatch_x(rods_count, max_dim)
+    let scat_gx = slv_dispatch_x(div_ceil_u64(total_edges, slv_SCATTER_WG.to_u64()), max_dim)
+    push_u32(mut u, rod_gx)
+    push_u32(mut u, scat_gx)
+    push_u32(mut u, 0u32)
+    push_u32(mut u, 0u32)
+
+    let field_bytes = s.field_bytes
+    if surface is .Some(cur) {
+        let new_words: Vec<u32> = Vec.with_capacity<u32>(cur.field.len() * 4u64)
+        let fi = 0u64
+        while fi < cur.field.len() {
+            let c = cur.field[fi]
+            push_f32(mut new_words, c[0u64])
+            push_f32(mut new_words, c[1u64])
+            push_f32(mut new_words, c[2u64])
+            push_f32(mut new_words, c[3u64])
+            fi += 1u64
+        }
+        runner_write_range(mut runner, "${s.scope}field", field_bytes / 2u64, new_words.view_of())?
+    }
+    if !p.spheres.is_empty() {
+        let packed: Vec<u32> = Vec.with_capacity<u32>(p.spheres.len() * 8u64)
+        let si = 0u64
+        while si < p.spheres.len() {
+            let a = prev.spheres[si]
+            let b = p.spheres[si]
+            push_f32(mut packed, a[0u64] - old_origin[0u64])
+            push_f32(mut packed, a[1u64] - old_origin[1u64])
+            push_f32(mut packed, a[2u64] - old_origin[2u64])
+            push_f32(mut packed, a[3u64])
+            push_f32(mut packed, b[0u64] - old_origin[0u64])
+            push_f32(mut packed, b[1u64] - old_origin[1u64])
+            push_f32(mut packed, b[2u64] - old_origin[2u64])
+            push_f32(mut packed, b[3u64])
+            si += 1u64
+        }
+        runner_write(mut runner, "${s.scope}spheres", packed.view_of(), .None)
+    }
+
+    let list = graphics.dispatch.List {}
+    let element_bytes = rods_count * s.n * 64u64
+    let state_bytes = rods_count * (s.n + 1u64) * 48u64
+    let response_bytes = rods_count * s.n * s.n * 8u64
+    let grid_bytes = slv_GRID_BYTES
+    let element_id = slv_declare(mut list, "${s.scope}element", element_bytes, false)
+    let state_id = slv_declare(mut list, "${s.scope}state", state_bytes, false)
+    let response_id = slv_declare(mut list, "${s.scope}response", response_bytes, false)
+    let grid_id = slv_declare(mut list, "${s.scope}grid", grid_bytes, true)
+    let field_id = slv_declare(mut list, "${s.scope}field", field_bytes, false)
+    let spheres_id = slv_declare(mut list, "${s.scope}spheres", s.sphere_bytes, true)
+    let result_id = push_output(mut list, "${s.scope}result", s.output_bytes)
+    let scat_extent = extent_1d(total_edges, slv_SCATTER_WG)?
+    let solve_extent = extent_groups(rods_count)?
+    let k = 0u32
+    while k < o.substeps {
+        if coupled {
+            list.fill(graphics.dispatch.Fill {
+                resource: grid_id
+                offset: 0u64
+                size: .Some(grid_bytes)
+                value: 0u32
+            })
+        }
+        if coupled {
+            let scatter_words = slv_step_words(u.view_of(), k, o.substeps, o.fps)
+            push_dispatch(
+                mut list,
+                s.sig_scatter,
+                scat_extent,
+                slv_scatter_binds(element_id, state_id, grid_id),
+                scatter_words,
+            )?
+        }
+        let solve_words = slv_step_words(u.view_of(), k, o.substeps, o.fps)
+        push_dispatch(
+            mut list,
+            s.sig_solve,
+            solve_extent,
+            slv_solve_binds(
+                element_id,
+                response_id,
+                field_id,
+                spheres_id,
+                state_id,
+                result_id,
+                grid_id,
+            ),
+            solve_words,
+        )?
+        k += 1u32
+    }
+    if s.surface is .Some(_) {
+        let history_id = push_scratch(mut list, "${s.scope}history", field_bytes / 2u64)
+        list.copy_range(graphics.dispatch.BufferCopy {
+            source: field_id
+            source_offset: field_bytes / 2u64
+            target: history_id
+            target_offset: 0u64
+            size: field_bytes / 2u64
+        })
+        list.copy_range(graphics.dispatch.BufferCopy {
+            source: history_id
+            source_offset: 0u64
+            target: field_id
+            target_offset: 0u64
+            size: field_bytes / 2u64
+        })
+    }
+    let prepared = std.perf.now_ns()
+    s.failed = true
+    runner_run(mut runner, list)?
+    let gpu_ms: Option<f64> = match graphics.dispatch.gpu.Runner.last_gpu_time_ns(runner) {
+        .Some(ns) => .Some(ns.to_f64() * 1.0e-6f64)
+        .None => .None
+    }
+    let ran = std.perf.now_ns()
+    let words = runner_read(runner, "${s.scope}result")?
+    let read_done = std.perf.now_ns()
+
+    let diag = Diagnostics.default()
+    diag.iterations = o.iterations
+    diag.substeps = o.substeps
+    let (vertices, relative, reactions) = match move recycle {
+        .Some(old) => {
+            old.vertices.clear()
+            old.relative.clear()
+            old.reactions.clear()
+            (old.vertices, old.relative, old.reactions)
+        }
+        .None => (
+            Vec.with_capacity<[f32; 4]>(s.phase.len()),
+            Vec.with_capacity<[f32; 3]>(s.phase.len()),
+            Vec.with_capacity<[f32; 3]>(s.anchors.len()),
+        ),
+    }
+    let finite = true
+    let row_words = (s.n + 3u64) * 4u64
+    let gid = 0u64
+    while gid < rods_count {
+        let base = gid * row_words
+        let pidx = 0u64
+        while pidx <= s.n {
+            let wb = base + pidx * 4u64
+            let x = std.f32.from_bits(words[wb])
+            let y = std.f32.from_bits(words[wb + 1u64])
+            let z = std.f32.from_bits(words[wb + 2u64])
+            if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+                finite = false
+            }
+            relative.push([x, y, z])
+            let ph = s.phase[vertices.len()]
+            vertices.push([p.origin[0u64] + x, p.origin[1u64] + y, p.origin[2u64] + z, ph])
+            pidx += 1u64
+        }
+        let b2 = base + (s.n + 1u64) * 4u64
+        let a = std.f32.from_bits(words[b2])
+        let b = std.f32.from_bits(words[b2 + 1u64])
+        let c = std.f32.from_bits(words[b2 + 2u64])
+        let v = std.f32.from_bits(words[b2 + 3u64])
+        let b3 = base + (s.n + 2u64) * 4u64
+        let rx = std.f32.from_bits(words[b3])
+        let ry = std.f32.from_bits(words[b3 + 1u64])
+        let rz = std.f32.from_bits(words[b3 + 2u64])
+        let row0w = std.f32.from_bits(words[base + 3u64])
+        if !std.f32.is_finite(rx)
+            || !std.f32.is_finite(ry)
+            || !std.f32.is_finite(rz)
+            || !std.f32.is_finite(a)
+            || !std.f32.is_finite(b)
+            || !std.f32.is_finite(c)
+            || !std.f32.is_finite(v)
+            || !std.f32.is_finite(row0w)
+        {
+            finite = false
+        }
+        reactions.push([rx, ry, rz])
+        diag.peak_strain = std.f32.max(diag.peak_strain, a)
+        diag.peak_residual = std.f32.max(diag.peak_residual, b)
+        diag.penetration = std.f32.max(diag.penetration, c)
+        diag.max_speed = std.f32.max(diag.max_speed, v)
+        diag.contacts += row0w.to_u32_sat()
+        diag.projections += o.substeps.to_u64() * o.iterations.to_u64()
+        gid += 1u64
+    }
+    if !finite {
+        fail err_gpu("non-finite dynamics or diagnostics")
+    }
+    let decoded = std.perf.now_ns()
+    diag.prepare_ms = (prepared - entered).to_f64() / 1000000.0f64
+    diag.submit_ms = (ran - prepared).to_f64() / 1000000.0f64
+    diag.wait_ms = (read_done - ran).to_f64() / 1000000.0f64
+    diag.decode_ms = (decoded - read_done).to_f64() / 1000000.0f64
+    s.last = p.clone()
+    s.failed = false
+    Frame {
+        vertices: vertices
+        relative: relative
+        reactions: reactions
+        diagnostics: diag
+        gpu_ms: gpu_ms
+        segments: s.n
+    }
+}
+
+pub fn Solver.destroy(
+    move s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+) needs { graphics.gpu.Gpu } {
+    let _ = runner.remove_prefix(s.scope.clone())
+}

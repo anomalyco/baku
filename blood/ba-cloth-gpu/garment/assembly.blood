@@ -1,0 +1,1674 @@
+namespace ba_cloth_gpu.garment
+
+// Garments joined into one indexed mesh, with everything stages need about
+// the cloth at rest. Vertex and triangle ids are global.
+
+// Cloth folded under on each side of a seam, m. It doubles the cloth there.
+priv const asm_SEAM_ALLOWANCE: f32 = 0.01f32
+priv const asm_SQRT_2: f64 = 1.4142135623730951f64
+
+/// Two triangles sharing an edge, with opposite corners.
+@derive(Copy, Show)
+pub struct Hinge {
+    pub ids: [u32; 4],
+    pub triangles: [u32; 2],
+    /// Signed fold angle at rest, radians.
+    pub angle: f32,
+    /// Bending rigidity relative to the fabric.
+    pub stiffness: f32,
+    /// Torque per radian where the cloth around bends alike, N*m, with
+    /// stiffness applied.
+    pub rigidity: f32,
+    /// Width of cloth that bends in this fold, m: angle / width is a curvature.
+    pub width: f32,
+    /// Pressed by a Crease, so wear does not move its rest angle.
+    pub pressed: bool,
+}
+
+/// Share of a fold in the moment around a vertex.
+@derive(Copy, Show)
+pub struct Spoke {
+    pub hinge: u32,
+    pub moment: [f32; 3],
+}
+
+/// Cloth around a vertex that bends as one.
+@derive(Copy, Show)
+pub struct Node {
+    pub vertex: u32,
+    pub spokes: [u64; 2],
+    /// Relative growth of the moment M with |M|^2.
+    pub hardening: f32,
+    /// Damping time, s.
+    pub damping: f32,
+}
+
+@derive(Copy, Show)
+pub struct SeamPair {
+    pub ids: [u32; 2],
+    /// Index over the seam pairs of all garments.
+    pub index: u32,
+    pub start_frame: u32,
+    pub frames: u32,
+    /// Gap that counts as closed, m.
+    pub reach: f32,
+}
+
+/// A triangle along the longer edge of an open seam, and the rest shape that it
+/// takes on while the seam closes.
+@derive(Copy, Show)
+pub struct Ease {
+    pub triangle: u32,
+    pub corners: [[f32; 2]; 3],
+    pub start_frame: u32,
+    pub frames: u32,
+}
+
+/// One side of an edge: a triangle of a garment and its opposite corner.
+@derive(Copy)
+priv struct asm_Side {
+    priv edge: [u32; 2],
+    priv corner: u32,
+    priv triangle: u32,
+}
+
+/// One side of a hinge in the grain of its triangle.
+@derive(Copy)
+priv struct asm_Flank {
+    priv along: [f64; 2],
+    /// Towards the first triangle on both sides.
+    priv across: [f64; 2],
+    priv length: f64,
+    priv height: f64,
+}
+
+/// An edge key with its side index for sorting.
+@derive(Copy)
+priv struct asm_Order {
+    priv edge: [u32; 2],
+    priv side: u32,
+}
+
+/// A closed seam is not a constraint: its vertices are one vertex here, with
+/// their joint mass, and the cloth is continuous across it. seams holds the
+/// pairs that are still apart.
+pub struct Assembly {
+    pub positions: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub ranges: Vec<[u64; 2]>,
+    /// Vertex here of every vertex of the garments as given.
+    pub vertex_of: Vec<u32>,
+    /// Given vertex whose target each vertex follows where it is held.
+    pub target_of: Vec<u32>,
+    /// Start index in vertex_of of each garment as given.
+    pub given_starts: Vec<u64>,
+    /// Worn order of each vertex (max of its incident triangles' layers).
+    pub layers: Vec<u32>,
+    /// Worn order of each triangle.
+    pub triangle_layer: Vec<u32>,
+    /// Generic collision-filter part ID of each triangle.
+    pub triangle_part: Vec<u32>,
+    pub pins: Vec<f32>,
+    /// Physical soft-pin stiffness per vertex, N/m (0 when free or hard-pinned).
+    pub pin_stiffness: Vec<f32>,
+    /// Of the free vertex, also where a pin holds it.
+    pub inverse_mass: Vec<f32>,
+    pub materials: Vec<ba_cloth_gpu.garment.Material>,
+    pub triangle_material: Vec<u32>,
+    /// Flat rest shape of every triangle in metres, x weft, y warp, elastic applied.
+    pub corners: Vec<[[f32; 2]; 3]>,
+    /// True for sliver triangles (tiny altitude) left out of the thread stages.
+    pub thread_tri: Vec<bool>,
+    /// Vertices excluded from the thread stages only because every incident
+    /// triangle is a sliver, and not pinned by the caller.
+    pub sliver_only: Vec<bool>,
+    pub hinges: Vec<Hinge>,
+    /// In order of their vertices. Most have one, borders without folds none.
+    pub nodes: Vec<Node>,
+    pub spokes: Vec<Spoke>,
+    pub seams: Vec<SeamPair>,
+    pub eases: Vec<Ease>,
+    pub chambers: Vec<ba_cloth_gpu.garment.Chamber>,
+    pub attachments: Vec<ba_cloth_gpu.garment.Attachment>,
+}
+
+/// Signed dihedral angle over the edge a-b, with c left of it and d right of it
+/// seen from the front of the cloth. 0 is flat. Positive bends away from the
+/// front; negative is a valley; at +/-pi the cloth is doubled over.
+pub fn fold_angle(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> f32 {
+    let e = ba_cloth_gpu.v3_sub(b, a)
+    let l = ba_cloth_gpu.v3_cross(e, ba_cloth_gpu.v3_sub(c, a))
+    let r = ba_cloth_gpu.v3_cross(ba_cloth_gpu.v3_sub(d, a), e)
+    let n = ba_cloth_gpu.v3_norm_or(e, [0.0f32, 0.0f32, 0.0f32])
+    let y = ba_cloth_gpu.v3_dot(n, ba_cloth_gpu.v3_cross(l, r))
+    let x = ba_cloth_gpu.v3_dot(l, r)
+    std.f32.atan2(y, x)
+}
+
+/// Seam pairs that need no closing, over all garments.
+priv fn assembly_closed_from_start(garments: [ba_cloth_gpu.garment.Garment]) -> Vec<bool> {
+    let out = Vec.new<bool>()
+    for g in garments {
+        for s in g.seams {
+            let closed = s.start_frame.to_u64() + s.frames.to_u64() == 0u64
+            for pi in 0u64..s.pairs.len() {
+                out.push(closed)
+            }
+        }
+    }
+    out
+}
+
+/// Numbers vertices joined by pairs alike, in input order.
+priv fn asm_join(n: u64, pairs: [[u32; 2]]) -> (Vec<u32>, u64) {
+    let parent = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        parent.push(i.to_u32())
+    }
+    for pi in 0u64..pairs.len() {
+        let p = pairs[pi]
+        let a = asm_parent_first(mut parent, p[0u64])
+        let b = asm_parent_first(mut parent, p[1u64])
+        let lo = if a < b { a } else { b }
+        let hi = if a > b { a } else { b }
+        parent[hi.to_u64()] = lo
+    }
+    let ids = Vec.with_capacity<u32>(n)
+    let count = 0u64
+    for i in 0u64..n {
+        let k = asm_parent_first(mut parent, i.to_u32()).to_u64()
+        if k == i {
+            ids.push(count.to_u32())
+            count = count + 1u64
+        } else {
+            let inherited = ids[k]
+            ids.push(inherited)
+        }
+    }
+    (ids, count)
+}
+
+priv fn asm_parent_first(mut parent: Vec<u32>, i0: u32) -> u32 {
+    let i = i0
+    while parent[i.to_u64()] != i {
+        let pi = parent[i.to_u64()]
+        parent[i.to_u64()] = parent[pi.to_u64()]
+        i = parent[i.to_u64()]
+    }
+    i
+}
+
+priv fn assembly_join(n: u64, pairs: [[u32; 2]]) -> (Vec<u32>, u64) {
+    asm_join(n, pairs)
+}
+
+priv fn join(n: u64, pairs: [[u32; 2]]) -> (Vec<u32>, u64) {
+    asm_join(n, pairs)
+}
+
+priv fn closed_from_start(garments: [ba_cloth_gpu.garment.Garment]) -> Vec<bool> {
+    assembly_closed_from_start(garments)
+}
+
+priv fn assembly_new(
+    garments: [ba_cloth_gpu.garment.Garment],
+) -> Assembly fails { ba_cloth_gpu.Error } {
+    let closed = assembly_closed_from_start(garments)
+    assembly_sewn(garments, closed)?
+}
+
+pub fn Assembly.new(
+    garments: [ba_cloth_gpu.garment.Garment],
+) -> Assembly fails { ba_cloth_gpu.Error } {
+    assembly_new(garments)?
+}
+
+pub fn Assembly.sewn(
+    garments: [ba_cloth_gpu.garment.Garment],
+    closed: [bool],
+) -> Assembly fails { ba_cloth_gpu.Error } {
+    assembly_sewn(garments, closed)?
+}
+
+priv fn assembly_sewn(
+    garments: [ba_cloth_gpu.garment.Garment],
+    closed: [bool],
+) -> Assembly fails { ba_cloth_gpu.Error } {
+    if garments.len() == 0u64 {
+        fail ba_cloth_gpu.err("cloth needs a garment")
+    }
+    let total_pairs = 0u64
+    for g in garments {
+        for s in g.seams {
+            total_pairs = total_pairs + s.pairs.len()
+        }
+    }
+    if closed.len() != total_pairs {
+        fail ba_cloth_gpu.err("closed seam list has ${closed.len()} entries, expected ${total_pairs}")
+    }
+    let out = Assembly {
+        positions: Vec.new<[f32; 3]>(),
+        triangles: Vec.new<[u32; 3]>(),
+        ranges: Vec.new<[u64; 2]>(),
+        vertex_of: Vec.new<u32>(),
+        target_of: Vec.new<u32>(),
+        given_starts: Vec.new<u64>(),
+        layers: Vec.new<u32>(),
+        triangle_layer: Vec.new<u32>(),
+        triangle_part: Vec.new<u32>(),
+        pins: Vec.new<f32>(),
+        pin_stiffness: Vec.new<f32>(),
+        inverse_mass: Vec.new<f32>(),
+        materials: Vec.new<ba_cloth_gpu.garment.Material>(),
+        triangle_material: Vec.new<u32>(),
+        corners: Vec.new<[[f32; 2]; 3]>(),
+        thread_tri: Vec.new<bool>(),
+        sliver_only: Vec.new<bool>(),
+        hinges: Vec.new<Hinge>(),
+        nodes: Vec.new<Node>(),
+        spokes: Vec.new<Spoke>(),
+        seams: Vec.new<SeamPair>(),
+        eases: Vec.new<Ease>(),
+        chambers: Vec.new<ba_cloth_gpu.garment.Chamber>(),
+        attachments: Vec.new<ba_cloth_gpu.garment.Attachment>(),
+    }
+    let first = 0u64
+    let joints = Vec.new<Hinge>()
+    let plates = Vec.new<[f64; 3]>()
+    for g in garments {
+        g.validate()?
+        let pairs = 0u64
+        for si in 0u64..g.seams.len() {
+            pairs = pairs + g.seams[si].pairs.len()
+        }
+        let added = asm_add(mut out, g, first, closed)?
+        for j in 0u64..added.len() {
+            joints.push(added[j])
+        }
+        first = first + pairs
+        let start = plates.len()
+        let end = out.corners.len()
+        let new_plates = asm_plates_of(g, out.corners.view_of()[start..end])
+        for j in 0u64..new_plates.len() {
+            plates.push(new_plates[j])
+        }
+    }
+    for j in 0u64..joints.len() {
+        out.hinges.push(joints[j])
+    }
+    asm_add_nodes(mut out, plates.view_of())
+    out
+}
+
+priv fn asm_bad(g: ba_cloth_gpu.garment.Garment, what: str) -> ba_cloth_gpu.Error {
+    ba_cloth_gpu.err("garment '${g.name}': ${what}")
+}
+
+priv fn asm_or_one(values: [f32], i: u64) -> f32 {
+    if i < values.len() {
+        values[i]
+    } else {
+        1.0f32
+    }
+}
+
+priv fn asm_key_t(a: u32, b: u32) -> (u32, u32) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+priv fn asm_key_arr(a: u32, b: u32) -> [u32; 2] {
+    if a <= b {
+        [a, b]
+    } else {
+        [b, a]
+    }
+}
+
+priv fn asm_u64_cmp(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn asm_order_cmp(a: asm_Order, b: asm_Order) -> std.Ordering {
+    if a.edge[0u64] < b.edge[0u64] {
+        return std.Ordering.Less
+    }
+    if a.edge[0u64] > b.edge[0u64] {
+        return std.Ordering.Greater
+    }
+    if a.edge[1u64] < b.edge[1u64] {
+        return std.Ordering.Less
+    }
+    if a.edge[1u64] > b.edge[1u64] {
+        return std.Ordering.Greater
+    }
+    if a.side < b.side {
+        return std.Ordering.Less
+    }
+    if a.side > b.side {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn asm_v2_perp_dot(a: [f32; 2], b: [f32; 2]) -> f32 {
+    a[0u64] * b[1u64] - a[1u64] * b[0u64]
+}
+
+priv fn asm_d2_perp_dot(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0u64] * b[1u64] - a[1u64] * b[0u64]
+}
+
+priv fn asm_dvec2_from(p: [f32; 2]) -> [f64; 2] {
+    [p[0u64].to_f64(), p[1u64].to_f64()]
+}
+
+priv fn asm_dm2_from_cols(c0: [f64; 2], c1: [f64; 2]) -> [f64; 4] {
+    [c0[0u64], c0[1u64], c1[0u64], c1[1u64]]
+}
+
+priv fn asm_dm2_transpose(m: [f64; 4]) -> [f64; 4] {
+    [m[0u64], m[2u64], m[1u64], m[3u64]]
+}
+
+priv fn asm_dm2_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0u64] * b[0u64] + a[2u64] * b[1u64],
+        a[1u64] * b[0u64] + a[3u64] * b[1u64],
+        a[0u64] * b[2u64] + a[2u64] * b[3u64],
+        a[1u64] * b[2u64] + a[3u64] * b[3u64],
+    ]
+}
+
+priv fn asm_dm2_mul_v2(m: [f64; 4], v: [f64; 2]) -> [f64; 2] {
+    [
+        m[0u64] * v[0u64] + m[2u64] * v[1u64],
+        m[1u64] * v[0u64] + m[3u64] * v[1u64],
+    ]
+}
+
+priv fn asm_dm3_from_cols(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> [f64; 9] {
+    [
+        c0[0u64], c0[1u64], c0[2u64],
+        c1[0u64], c1[1u64], c1[2u64],
+        c2[0u64], c2[1u64], c2[2u64],
+    ]
+}
+
+priv fn asm_dm3_add(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    [
+        a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64],
+        a[3u64] + b[3u64], a[4u64] + b[4u64], a[5u64] + b[5u64],
+        a[6u64] + b[6u64], a[7u64] + b[7u64], a[8u64] + b[8u64],
+    ]
+}
+
+priv fn asm_dm3_scale(m: [f64; 9], s: f64) -> [f64; 9] {
+    [
+        m[0u64] * s, m[1u64] * s, m[2u64] * s,
+        m[3u64] * s, m[4u64] * s, m[5u64] * s,
+        m[6u64] * s, m[7u64] * s, m[8u64] * s,
+    ]
+}
+
+priv fn asm_dm3_mul_v3(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0u64] * v[0u64] + m[3u64] * v[1u64] + m[6u64] * v[2u64],
+        m[1u64] * v[0u64] + m[4u64] * v[1u64] + m[7u64] * v[2u64],
+        m[2u64] * v[0u64] + m[5u64] * v[1u64] + m[8u64] * v[2u64],
+    ]
+}
+
+priv fn asm_square(n: [f64; 2]) -> [f64; 3] {
+    [n[0u64] * n[0u64], n[1u64] * n[1u64], asm_SQRT_2 * n[0u64] * n[1u64]]
+}
+
+priv fn asm_project_vec(v: [f32; 3], normal: [f32; 3]) -> [f32; 3] {
+    let d = ba_cloth_gpu.v3_dot(normal, v)
+    ba_cloth_gpu.v3_sub(v, ba_cloth_gpu.v3_scale(normal, d))
+}
+
+priv fn asm_shape_point(g: ba_cloth_gpu.garment.Garment, i: u32) -> [f32; 3] {
+    match g.rest {
+        .Shape { positions, .. } => {
+            let p = positions[i.to_u64()]
+            [p[0u64], p[1u64], p[2u64]]
+        }
+        .Pattern { .. } => {
+            let p = g.positions[i.to_u64()]
+            [p[0u64], p[1u64], p[2u64]]
+        }
+    }
+}
+
+priv fn asm_near(
+    g: ba_cloth_gpu.garment.Garment,
+    i: u32,
+    j: u32,
+    a: u32,
+    b: u32,
+) -> bool {
+    let pi = asm_shape_point(g, i)
+    let pj = asm_shape_point(g, j)
+    let pa = asm_shape_point(g, a)
+    let pb = asm_shape_point(g, b)
+    ba_cloth_gpu.v3_dist2(pi, pj) <= 1e-6f32 * ba_cloth_gpu.v3_dist2(pa, pb)
+}
+
+priv fn asm_edges(face: [u32; 3], triangle: u32) -> [asm_Side; 3] {
+    [
+        asm_Side {
+            edge: [face[0u64], face[1u64]],
+            corner: face[2u64],
+            triangle: triangle,
+        },
+        asm_Side {
+            edge: [face[1u64], face[2u64]],
+            corner: face[0u64],
+            triangle: triangle,
+        },
+        asm_Side {
+            edge: [face[2u64], face[0u64]],
+            corner: face[1u64],
+            triangle: triangle,
+        },
+    ]
+}
+
+priv fn asm_hinge_of(
+    g: ba_cloth_gpu.garment.Garment,
+    creases: Map<(u32, u32), u64>,
+    own: [u32],
+    base: u32,
+    first: asm_Side,
+    second: asm_Side,
+) -> Hinge {
+    let a = second.edge[0u64]
+    let b = second.edge[1u64]
+    let p = first.edge[0u64]
+    let q = first.edge[1u64]
+    let has_crease = false
+    let crease_angle = 0.0f32
+    let crease_stiffness = 1.0f32
+    if creases.lookup(asm_key_t(a, b)) is .Some(ci) {
+        let c: ba_cloth_gpu.garment.Crease = g.creases[ci]
+        has_crease = true
+        crease_angle = c.angle
+        crease_stiffness = c.stiffness
+    } else if creases.lookup(asm_key_t(p, q)) is .Some(ci) {
+        let c: ba_cloth_gpu.garment.Crease = g.creases[ci]
+        has_crease = true
+        crease_angle = c.angle
+        crease_stiffness = c.stiffness
+    }
+    let whole = (asm_near(g, p, a, a, b) && asm_near(g, q, b, a, b))
+        || (asm_near(g, p, b, a, b) && asm_near(g, q, a, a, b))
+    let angle = if has_crease {
+        crease_angle
+    } else {
+        match g.folds {
+            .FromShape => {
+                if whole {
+                    fold_angle(
+                        asm_shape_point(g, b),
+                        asm_shape_point(g, a),
+                        asm_shape_point(g, first.corner),
+                        asm_shape_point(g, second.corner),
+                    )
+                } else {
+                    0.0f32
+                }
+            }
+            .Flat => 0.0f32,
+        }
+    }
+    let own_stiff = 0.5f32
+        * (asm_or_one(g.stiffness, a.to_u64()) + asm_or_one(g.stiffness, b.to_u64()))
+    let ids = [
+        base + own[b.to_u64()],
+        base + own[a.to_u64()],
+        base + own[first.corner.to_u64()],
+        base + own[second.corner.to_u64()],
+    ]
+    Hinge {
+        ids: ids,
+        triangles: [first.triangle, second.triangle],
+        angle: angle,
+        stiffness: own_stiff * crease_stiffness,
+        rigidity: 0.0f32,
+        width: 0.0f32,
+        pressed: has_crease,
+    }
+}
+
+priv fn asm_rows(sides: [asm_Side], mates: [u32], ids: [u32]) -> Vec<Vec<asm_Side>> {
+    let rows = Vec.new<Vec<asm_Side>>()
+    let row_of: Map<(u32, u32), u64> = Map.new()
+    for k in 0u64..sides.len() {
+        if mates[k] == std.u32.MAX {
+            let side: asm_Side = sides[k]
+            let a = ids[side.edge[0u64].to_u64()]
+            let b = ids[side.edge[1u64].to_u64()]
+            let key = asm_key_t(a, b)
+            let row = 0u64
+            if row_of.lookup(key) is .Some(at) {
+                row = at
+            } else {
+                row = rows.len()
+                row_of.insert(key, row)
+                rows.push(Vec.new<asm_Side>())
+            }
+            rows[row].push(side)
+        }
+    }
+    let kept = Vec.new<Vec<asm_Side>>()
+    for ri in 0u64..rows.len() {
+        if rows[ri].len() > 1u64 {
+            let copy = Vec.new<asm_Side>()
+            for ei in 0u64..rows[ri].len() {
+                let item: asm_Side = rows[ri][ei]
+                copy.push(item)
+            }
+            kept.push(copy)
+        }
+    }
+    kept
+}
+
+priv fn asm_ease_at(
+    g: ba_cloth_gpu.garment.Garment,
+    first_triangle: u32,
+    side: asm_Side,
+) -> (u64, u64) {
+    let t = (side.triangle - first_triangle).to_u64()
+    let face = g.triangles[t]
+    let k = if face[0u64] == side.edge[0u64] {
+        0u64
+    } else if face[1u64] == side.edge[0u64] {
+        1u64
+    } else {
+        2u64
+    }
+    (t, k)
+}
+
+priv fn asm_side_ends(own: [u32], edge: [u32; 2]) -> [u32; 2] {
+    let a = own[edge[0u64].to_u64()]
+    let b = own[edge[1u64].to_u64()]
+    asm_key_arr(a, b)
+}
+
+priv fn asm_ease(
+    mut out: Assembly,
+    g: ba_cloth_gpu.garment.Garment,
+    first_triangle: u32,
+    rows: [Vec<asm_Side>],
+    lengths: [[f32; 3]],
+    own: [u32],
+) {
+    let time = Vec.filled<[u32; 2]>(g.positions.len(), [0u32, 0u32])
+    for si in 0u64..g.seams.len() {
+        let sf = g.seams[si].start_frame
+        let fr = g.seams[si].frames
+        for pi in 0u64..g.seams[si].pairs.len() {
+            let pair = g.seams[si].pairs[pi]
+            for q in 0u64..2u64 {
+                let vid = pair[q].to_u64()
+                let t0 = time[vid][0u64]
+                let t1 = time[vid][1u64]
+                if sf.to_u64() + fr.to_u64() > t0.to_u64() + t1.to_u64() {
+                    time[vid] = [sf, fr]
+                }
+            }
+        }
+    }
+    let eased = Vec.new<Ease>()
+    let eased_at: Map<u64, u64> = Map.new()
+    let ease_keys = Vec.new<u64>()
+    for ri in 0u64..rows.len() {
+        let row = rows[ri]
+        let first_side: asm_Side = row[0u64]
+        let first_ends = asm_side_ends(own, first_side.edge)
+        let shortest = std.f32.INFINITY
+        let met = true
+        for si in 0u64..row.len() {
+            let side: asm_Side = row[si]
+            let at = asm_ease_at(g, first_triangle, side)
+            let l = lengths[at.0][at.1]
+            shortest = std.f32.min(shortest, l)
+            let ends = asm_side_ends(own, side.edge)
+            if ends[0u64] != first_ends[0u64] || ends[1u64] != first_ends[1u64] {
+                met = false
+            }
+        }
+        for si in 0u64..row.len() {
+            let side: asm_Side = row[si]
+            let at = asm_ease_at(g, first_triangle, side)
+            let t = at.0
+            let k = at.1
+            let side_len = lengths[t][k]
+            if side_len <= shortest {
+                continue
+            }
+            let triangle = first_triangle.to_u64() + t
+            let ei = 0u64
+            if eased_at.lookup(triangle) is .Some(existing) {
+                ei = existing
+            } else {
+                ei = eased.len()
+                let cs = out.corners[triangle]
+                eased.push(Ease {
+                    triangle: triangle.to_u32(),
+                    corners: [cs[0u64], cs[1u64], cs[2u64]],
+                    start_frame: 0u32,
+                    frames: 0u32,
+                })
+                eased_at.insert(triangle, ei)
+                ease_keys.push(triangle)
+            }
+            if !met {
+                let st = time[side.edge[0u64].to_u64()]
+                let start = st[0u64]
+                let frames = st[1u64]
+                let es = eased[ei].start_frame
+                let ef = eased[ei].frames
+                if start.to_u64() + frames.to_u64() >= es.to_u64() + ef.to_u64() {
+                    let keep_frames = if frames > 1u32 { frames } else { 1u32 }
+                    eased[ei].start_frame = start
+                    eased[ei].frames = keep_frames
+                }
+            }
+            let flat = [
+                eased[ei].corners[0u64],
+                eased[ei].corners[1u64],
+                eased[ei].corners[2u64],
+            ]
+            let k1 = (k + 1u64) % 3u64
+            let k2 = (k + 2u64) % 3u64
+            let along = ba_cloth_gpu.v2_norm(ba_cloth_gpu.v2_sub(flat[k1], flat[k]))
+            let tip = flat[k2]
+            let factor = shortest / side_len - 1.0f32
+            for q in 0u64..2u64 {
+                let i = if q == 0u64 { k } else { k1 }
+                let to = ba_cloth_gpu.v2_sub(flat[i], tip)
+                let past = ba_cloth_gpu.v2_dot(to, along)
+                let delta = ba_cloth_gpu.v2_scale(
+                    ba_cloth_gpu.v2_scale(along, past),
+                    factor,
+                )
+                flat[i] = ba_cloth_gpu.v2_add(flat[i], delta)
+            }
+            eased[ei].corners = [flat[0u64], flat[1u64], flat[2u64]]
+        }
+    }
+    ease_keys.sort_by { a, b => asm_u64_cmp(a, b) }
+    for ki in 0u64..ease_keys.len() {
+        let key = ease_keys[ki]
+        if eased_at.lookup(key) is .Some(ei) {
+            let ease: Ease = eased[ei]
+            if ease.frames == 0u32 {
+                out.corners[key] = [ease.corners[0u64], ease.corners[1u64], ease.corners[2u64]]
+            } else {
+                out.eases.push(ease)
+            }
+        }
+    }
+}
+
+priv fn asm_plate(m: ba_cloth_gpu.garment.Material) -> [f64; 3] {
+    let warp = m.bend[0u64].to_f64()
+    let weft = m.bend[1u64].to_f64()
+    let bias = m.bend[2u64].to_f64()
+    [weft, warp, 2.0f64 * bias - 0.5f64 * (warp + weft)]
+}
+
+priv fn asm_plates_of(
+    g: ba_cloth_gpu.garment.Garment,
+    corners: [[[f32; 2]; 3]],
+) -> Vec<[f64; 3]> {
+    let plates = Vec.with_capacity<[f64; 3]>(g.materials.len())
+    for mi in 0u64..g.materials.len() {
+        plates.push(asm_plate(g.materials[mi]))
+    }
+    let out = Vec.with_capacity<[f64; 3]>(g.triangles.len())
+    if g.seams.len() == 0u64 {
+        for t in 0u64..g.triangles.len() {
+            let local = if t < g.triangle_material.len() {
+                g.triangle_material[t].to_u64()
+            } else {
+                0u64
+            }
+            out.push(plates[local])
+        }
+        return out
+    }
+    let distance = Vec.filled<f32>(g.positions.len(), std.f32.INFINITY)
+    for si in 0u64..g.seams.len() {
+        for pi in 0u64..g.seams[si].pairs.len() {
+            let pair = g.seams[si].pairs[pi]
+            distance[pair[0u64].to_u64()] = 0.0f32
+            distance[pair[1u64].to_u64()] = 0.0f32
+        }
+    }
+    let again = true
+    while again {
+        again = false
+        for t in 0u64..g.triangles.len() {
+            let face = g.triangles[t]
+            let flat = corners[t]
+            for k in 0u64..3u64 {
+                let i = k
+                let j = (k + 1u64) % 3u64
+                let a = face[i].to_u64()
+                let b = face[j].to_u64()
+                let l = ba_cloth_gpu.v2_dist(flat[i], flat[j])
+                let d1 = distance[a] + l
+                if distance[a] < asm_SEAM_ALLOWANCE && d1 < distance[b] {
+                    distance[b] = d1
+                    again = true
+                }
+                let d2 = distance[b] + l
+                if distance[b] < asm_SEAM_ALLOWANCE && d2 < distance[a] {
+                    distance[a] = d2
+                    again = true
+                }
+            }
+        }
+    }
+    for t in 0u64..g.triangles.len() {
+        let face = g.triangles[t]
+        let d0 = distance[face[0u64].to_u64()]
+        let d1 = distance[face[1u64].to_u64()]
+        let d2 = distance[face[2u64].to_u64()]
+        let near = std.f32.min(std.f32.min(std.f32.min(std.f32.INFINITY, d0), d1), d2)
+        let far = std.f32.max(std.f32.max(std.f32.max(0.0f32, d0), d1), d2)
+        let share = 0.0f64
+        if near >= asm_SEAM_ALLOWANCE {
+            share = 0.0f64
+        } else if far <= asm_SEAM_ALLOWANCE {
+            share = 1.0f64
+        } else {
+            let r: f32 = (asm_SEAM_ALLOWANCE - near) / (far - near)
+            share = r.to_f64()
+        }
+        let local = if t < g.triangle_material.len() {
+            g.triangle_material[t].to_u64()
+        } else {
+            0u64
+        }
+        out.push(ba_cloth_gpu.d3_scale(plates[local], 1.0f64 + share))
+    }
+    out
+}
+
+priv fn asm_add(
+    mut out: Assembly,
+    g: ba_cloth_gpu.garment.Garment,
+    first_pair: u64,
+    closed: [bool],
+) -> Vec<Hinge> fails { ba_cloth_gpu.Error } {
+    let n = g.positions.len()
+    let base = out.positions.len().to_u32()
+    let given = out.vertex_of.len().to_u32()
+    let first_triangle = out.triangles.len().to_u32()
+    let first_material = out.materials.len().to_u32()
+    let all_pairs = Vec.new<[u32; 2]>()
+    for si in 0u64..g.seams.len() {
+        for pi in 0u64..g.seams[si].pairs.len() {
+            let pr = g.seams[si].pairs[pi]
+            all_pairs.push([pr[0u64], pr[1u64]])
+        }
+    }
+    let sewn_pairs = Vec.new<[u32; 2]>()
+    for k in 0u64..all_pairs.len() {
+        if closed[first_pair + k] {
+            let pr = all_pairs[k]
+            sewn_pairs.push([pr[0u64], pr[1u64]])
+        }
+    }
+    let (own, count) = asm_join(n, sewn_pairs.view_of())
+    let mass = Vec.filled<f32>(n, 0.0f32)
+    let sides = Vec.with_capacity<asm_Side>(g.triangles.len() * 3u64)
+    for t in 0u64..g.triangles.len() {
+        let face = g.triangles[t]
+        let tri: u32 = first_triangle + t.to_u32()
+        let es = asm_edges(face, tri)
+        sides.push(es[0u64])
+        sides.push(es[1u64])
+        sides.push(es[2u64])
+    }
+    let order = Vec.with_capacity<asm_Order>(sides.len())
+    for k in 0u64..sides.len() {
+        let side: asm_Side = sides[k]
+        let key = asm_key_arr(side.edge[0u64], side.edge[1u64])
+        order.push(asm_Order { edge: key, side: k.to_u32() })
+    }
+    order.sort_by { a, b => asm_order_cmp(a, b) }
+    let mates = Vec.filled<u32>(sides.len(), std.u32.MAX)
+    let oi = 0u64
+    while oi < order.len() {
+        let start = oi
+        let e0 = order[oi].edge[0u64]
+        let e1 = order[oi].edge[1u64]
+        while oi < order.len()
+            && order[oi].edge[0u64] == e0
+            && order[oi].edge[1u64] == e1
+        {
+            oi = oi + 1u64
+        }
+        let run = oi - start
+        if run == 2u64 {
+            let first_k = order[start].side
+            let second_k = order[start + 1u64].side
+            mates[first_k.to_u64()] = second_k
+            mates[second_k.to_u64()] = first_k
+        } else if run > 2u64 {
+            let k2 = order[start + 2u64].side
+            let edge: [u32; 2] = sides[k2.to_u64()].edge
+            let a = edge[0u64]
+            let b = edge[1u64]
+            fail asm_bad(g, "edge ${a}-${b} joins more than two triangles")
+        }
+    }
+    let creases: Map<(u32, u32), u64> = Map.new()
+    for ci in 0u64..g.creases.len() {
+        let c: ba_cloth_gpu.garment.Crease = g.creases[ci]
+        creases.insert(asm_key_t(c.edge[0u64], c.edge[1u64]), ci)
+    }
+    let lengths = Vec.with_capacity<[f32; 3]>(g.triangles.len())
+    let tri_areas = Vec.with_capacity<f32>(g.triangles.len())
+    let vertex_layer = Vec.filled<u32>(count, 0u32)
+    let has_layer = Vec.filled<bool>(count, false)
+    for t in 0u64..g.triangles.len() {
+        let face = g.triangles[t]
+        let flat: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]]
+        match g.rest {
+            .Pattern { corners } => {
+                let p = corners[t]
+                flat[0u64] = [p[0u64][0u64], p[0u64][1u64]]
+                flat[1u64] = [p[1u64][0u64], p[1u64][1u64]]
+                flat[2u64] = [p[2u64][0u64], p[2u64][1u64]]
+            }
+            .Shape { warp, .. } => {
+                let pa = asm_shape_point(g, face[0u64])
+                let pb = asm_shape_point(g, face[1u64])
+                let pc = asm_shape_point(g, face[2u64])
+                let normal = ba_cloth_gpu.v3_norm_or(
+                    ba_cloth_gpu.v3_cross(
+                        ba_cloth_gpu.v3_sub(pb, pa),
+                        ba_cloth_gpu.v3_sub(pc, pa),
+                    ),
+                    [0.0f32, 0.0f32, 0.0f32],
+                )
+                let along = [warp[0u64], warp[1u64], warp[2u64]]
+                let along_len2 = ba_cloth_gpu.v3_len2(along)
+                let y = asm_project_vec(along, normal)
+                if ba_cloth_gpu.v3_len2(y) < 1e-6f32 * along_len2 {
+                    let alt = [along[1u64], along[2u64], along[0u64]]
+                    y = asm_project_vec(alt, normal)
+                    if ba_cloth_gpu.v3_len2(y) < 1e-6f32 * along_len2 {
+                        let alt2 = [-along[1u64], along[0u64], along[2u64]]
+                        y = asm_project_vec(alt2, normal)
+                    }
+                }
+                let yn = ba_cloth_gpu.v3_norm_or(y, [0.0f32, 0.0f32, 0.0f32])
+                let xn = ba_cloth_gpu.v3_cross(yn, normal)
+                let d0 = ba_cloth_gpu.v3_sub(pa, pa)
+                let d1 = ba_cloth_gpu.v3_sub(pb, pa)
+                let d2 = ba_cloth_gpu.v3_sub(pc, pa)
+                flat[0u64] = [ba_cloth_gpu.v3_dot(d0, xn), ba_cloth_gpu.v3_dot(d0, yn)]
+                flat[1u64] = [ba_cloth_gpu.v3_dot(d1, xn), ba_cloth_gpu.v3_dot(d1, yn)]
+                flat[2u64] = [ba_cloth_gpu.v3_dot(d2, xn), ba_cloth_gpu.v3_dot(d2, yn)]
+            }
+        }
+        let area = 0.5f32
+            * std.f32.abs(asm_v2_perp_dot(
+                ba_cloth_gpu.v2_sub(flat[1u64], flat[0u64]),
+                ba_cloth_gpu.v2_sub(flat[2u64], flat[0u64]),
+            ))
+        if !(area > 1e-12f32) {
+            fail asm_bad(g, "triangle ${t} has no area at rest")
+        }
+        let e0 = ba_cloth_gpu.v2_dist(flat[0u64], flat[1u64])
+        let e1 = ba_cloth_gpu.v2_dist(flat[1u64], flat[2u64])
+        let e2 = ba_cloth_gpu.v2_dist(flat[2u64], flat[0u64])
+        lengths.push([e0, e1, e2])
+        tri_areas.push(area)
+        let local: u32 = if t < g.triangle_material.len() {
+            g.triangle_material[t]
+        } else {
+            0u32
+        }
+        let density = g.materials[local.to_u64()].kg_m2
+        for fi in 0u64..3u64 {
+            let v = face[fi].to_u64()
+            mass[v] = mass[v] + area * density / 3.0f32
+        }
+        if g.elastic.len() != 0u64 {
+            let sx = 0.0f32
+            let sy = 0.0f32
+            for fi in 0u64..3u64 {
+                let i = face[fi].to_u64()
+                let el = g.elastic[i]
+                let warp = el[0u64]
+                let weft = el[1u64]
+                sx = sx + weft
+                sy = sy + warp
+            }
+            let scale_x = sx / 3.0f32
+            let scale_y = sy / 3.0f32
+            flat[0u64] = [flat[0u64][0u64] * scale_x, flat[0u64][1u64] * scale_y]
+            flat[1u64] = [flat[1u64][0u64] * scale_x, flat[1u64][1u64] * scale_y]
+            flat[2u64] = [flat[2u64][0u64] * scale_x, flat[2u64][1u64] * scale_y]
+        }
+        out.corners.push([flat[0u64], flat[1u64], flat[2u64]])
+        let ids = [
+            base + own[face[0u64].to_u64()],
+            base + own[face[1u64].to_u64()],
+            base + own[face[2u64].to_u64()],
+        ]
+        if ids[0u64] == ids[1u64] || ids[1u64] == ids[2u64] || ids[2u64] == ids[0u64] {
+            fail asm_bad(g, "a seam closes triangle ${t} onto itself")
+        }
+        out.triangles.push(ids)
+        out.triangle_material.push(first_material + local)
+        let tl: u32 = if t < g.triangle_layer.len() {
+            g.triangle_layer[t]
+        } else {
+            g.layer
+        }
+        out.triangle_layer.push(tl)
+        let tp: u32 = if t < g.triangle_part.len() {
+            g.triangle_part[t]
+        } else {
+            0u32
+        }
+        out.triangle_part.push(tp)
+        for fi in 0u64..3u64 {
+            let v = face[fi].to_u64()
+            let k = own[v].to_u64()
+            if has_layer[k] {
+                if vertex_layer[k] < tl {
+                    vertex_layer[k] = tl
+                }
+            } else {
+                vertex_layer[k] = tl
+                has_layer[k] = true
+            }
+        }
+        for kf in 0u64..3u64 {
+            let k = 3u64 * t + kf
+            let mate = mates[k].to_u64()
+            if mate < k {
+                let h = asm_hinge_of(
+                    g,
+                    creases,
+                    own.view_of(),
+                    base,
+                    sides[mate],
+                    sides[k],
+                )
+                out.hinges.push(h)
+            }
+        }
+    }
+    let all_lens = Vec.new<f32>()
+    for t in 0u64..lengths.len() {
+        for k in 0u64..3u64 {
+            let l = lengths[t][k]
+            if std.f32.is_finite(l) && l > 0.0f32 {
+                all_lens.push(l)
+            }
+        }
+    }
+    all_lens.sort_by { a, b => ba_cloth_gpu.f32_cmp(a, b) }
+    let mid = all_lens.len() / 2u64
+    let median_edge = if mid < all_lens.len() {
+        all_lens[mid]
+    } else {
+        0.0f32
+    }
+    let sliver = Vec.with_capacity<bool>(g.triangles.len())
+    for t in 0u64..lengths.len() {
+        let lens = lengths[t]
+        let longest = std.f32.max(std.f32.max(lens[0u64], lens[1u64]), lens[2u64])
+        let h = if longest > 0.0f32 {
+            2.0f32 * tri_areas[t] / longest
+        } else {
+            0.0f32
+        }
+        let is_sliver = !(h >= 0.05f32 * longest) || h < 0.05f32 * median_edge
+        sliver.push(is_sliver)
+    }
+    for t in 0u64..sliver.len() {
+        out.thread_tri.push(sliver[t])
+    }
+    let k_thread = Vec.filled<bool>(count, false)
+    for t in 0u64..g.triangles.len() {
+        if !sliver[t] {
+            let face = g.triangles[t]
+            for fi in 0u64..3u64 {
+                let v = face[fi].to_u64()
+                k_thread[own[v].to_u64()] = true
+            }
+        }
+    }
+    let sewn_vertex = Vec.filled<bool>(n, false)
+    for si in 0u64..g.seams.len() {
+        for pi in 0u64..g.seams[si].pairs.len() {
+            let pair = g.seams[si].pairs[pi]
+            sewn_vertex[pair[0u64].to_u64()] = true
+            sewn_vertex[pair[1u64].to_u64()] = true
+        }
+    }
+    for ci in 0u64..g.creases.len() {
+        let c: ba_cloth_gpu.garment.Crease = g.creases[ci]
+        let a = c.edge[0u64]
+        let b = c.edge[1u64]
+        let seam = sewn_vertex[a.to_u64()] && sewn_vertex[b.to_u64()]
+        let key = asm_key_arr(a, b)
+        let lo = 0u64
+        let hi = order.len()
+        while lo < hi {
+            let mid_i = (lo + hi) / 2u64
+            let less = order[mid_i].edge[0u64] < key[0u64]
+                || (order[mid_i].edge[0u64] == key[0u64]
+                    && order[mid_i].edge[1u64] < key[1u64])
+            if less {
+                lo = mid_i + 1u64
+            } else {
+                hi = mid_i
+            }
+        }
+        let found = lo < order.len()
+            && order[lo].edge[0u64] == key[0u64]
+            && order[lo].edge[1u64] == key[1u64]
+        let ok = false
+        if found {
+            let k_side = order[lo].side.to_u64()
+            if seam || mates[k_side] != std.u32.MAX {
+                ok = true
+            }
+        }
+        if !ok {
+            fail asm_bad(g, "crease ${a}-${b} is not between two triangles")
+        }
+    }
+    if g.seams.len() != 0u64 {
+        let (rows_ids, _row_count) = asm_join(n, all_pairs.view_of())
+        let rows_all = asm_rows(sides.view_of(), mates.view_of(), rows_ids.view_of())
+        asm_ease(
+            mut out,
+            g,
+            first_triangle,
+            rows_all.view_of(),
+            lengths.view_of(),
+            own.view_of(),
+        )
+    }
+    let joints = Vec.new<Hinge>()
+    if count < n {
+        let joint_rows = asm_rows(sides.view_of(), mates.view_of(), own.view_of())
+        for ri in 0u64..joint_rows.len() {
+            let row = joint_rows[ri]
+            if row.len() == 2u64 {
+                let first: asm_Side = row[0u64]
+                let second: asm_Side = row[1u64]
+                let id1 = base + own[first.corner.to_u64()]
+                let id2 = base + own[second.corner.to_u64()]
+                if id1 != id2 {
+                    let h = asm_hinge_of(
+                        g,
+                        creases,
+                        own.view_of(),
+                        base,
+                        first,
+                        second,
+                    )
+                    joints.push(h)
+                }
+            }
+        }
+    }
+    for i in 0u64..n {
+        if !(mass[i] > 0.0f32) {
+            fail asm_bad(g, "vertex ${i} belongs to no triangle")
+        }
+    }
+    let needs_default_k = false
+    for i in 0u64..n {
+        if !asm_is_hard(g, i)
+            && asm_raw_k(g, i) == 0.0f32
+            && asm_raw_pin(g, i) > 0.0f32
+        {
+            needs_default_k = true
+            break
+        }
+    }
+    let pinned_area = Vec.filled<f32>(n, 0.0f32)
+    let pinned_len = Vec.filled<f32>(n, 0.0f32)
+    if needs_default_k {
+        let seen_edges: Map<(u32, u32), u32> = Map.new()
+        for t in 0u64..g.triangles.len() {
+            let face = g.triangles[t]
+            let all_pinned = true
+            for fi in 0u64..3u64 {
+                if !(asm_raw_pin(g, face[fi].to_u64()) > 0.0f32) {
+                    all_pinned = false
+                }
+            }
+            if all_pinned {
+                let share = tri_areas[t] / 3.0f32
+                for fi in 0u64..3u64 {
+                    let v = face[fi].to_u64()
+                    pinned_area[v] = pinned_area[v] + share
+                }
+            }
+            for e in 0u64..3u64 {
+                let au = face[e]
+                let bu = face[(e + 1u64) % 3u64]
+                if asm_raw_pin(g, au.to_u64()) > 0.0f32
+                    && asm_raw_pin(g, bu.to_u64()) > 0.0f32
+                {
+                    let key = asm_key_t(au, bu)
+                    if !seen_edges.contains(key) {
+                        seen_edges.insert(key, 0u32)
+                        let half = 0.5f32 * lengths[t][e]
+                        pinned_len[au.to_u64()] = pinned_len[au.to_u64()] + half
+                        pinned_len[bu.to_u64()] = pinned_len[bu.to_u64()] + half
+                    }
+                }
+            }
+        }
+    }
+    let total = Vec.filled<f32>(count, 0.0f32)
+    let center = Vec.filled<[f32; 3]>(count, [0.0f32, 0.0f32, 0.0f32])
+    let holder = Vec.filled<u32>(count, std.u32.MAX)
+    let merged_pin = Vec.filled<f32>(count, 0.0f32)
+    let merged_k = Vec.filled<f32>(count, 0.0f32)
+    for i in 0u64..n {
+        let k = own[i].to_u64()
+        let ki = asm_vertex_k(g, pinned_area.view_of(), pinned_len.view_of(), i)
+        let pi = asm_raw_pin(g, i)
+        if asm_is_hard(g, i) {
+            pi = 1.0f32
+        } else if ki > 0.0f32 && asm_raw_pin(g, i) == 0.0f32 {
+            pi = 0.5f32
+        }
+        if holder[k] == std.u32.MAX {
+            holder[k] = i.to_u32()
+            let gp = g.positions[i]
+            center[k] = [gp[0u64], gp[1u64], gp[2u64]]
+        } else {
+            let h = holder[k].to_u64()
+            let ih = asm_is_hard(g, i)
+            let hh = asm_is_hard(g, h)
+            let better = false
+            if ih && !hh {
+                better = true
+            } else if ih == hh {
+                let kh = asm_vertex_k(g, pinned_area.view_of(), pinned_len.view_of(), h)
+                if ki > kh
+                    || (ki == kh && asm_raw_pin(g, i) > asm_raw_pin(g, h))
+                {
+                    better = true
+                }
+            }
+            if better {
+                holder[k] = i.to_u32()
+            }
+        }
+        let mp = merged_pin[k]
+        merged_pin[k] = std.f32.max(mp, pi)
+        merged_k[k] = merged_k[k] + ki
+        total[k] = total[k] + mass[i]
+        let gp = g.positions[i]
+        let away = ba_cloth_gpu.v3_sub(
+            [gp[0u64], gp[1u64], gp[2u64]],
+            center[k],
+        )
+        let share = mass[i] / total[k]
+        center[k] = ba_cloth_gpu.v3_add(
+            [center[k][0u64], center[k][1u64], center[k][2u64]],
+            ba_cloth_gpu.v3_scale(away, share),
+        )
+    }
+    for k in 0u64..count {
+        if merged_pin[k] == 1.0f32 {
+            merged_k[k] = 0.0f32
+        }
+    }
+    let caller_pinned = Vec.filled<bool>(count, false)
+    for k in 0u64..count {
+        caller_pinned[k] = merged_pin[k] > 0.0f32
+    }
+    for i in 0u64..count {
+        if !k_thread[i] {
+            merged_pin[i] = 1.0f32
+            merged_k[i] = 0.0f32
+        }
+    }
+    for i in 0u64..count {
+        out.sliver_only.push(!k_thread[i] && !caller_pinned[i])
+    }
+    out.given_starts.push(given.to_u64())
+    for i in 0u64..count {
+        out.inverse_mass.push(1.0f32 / total[i])
+    }
+    for i in 0u64..count {
+        let p = center[i]
+        out.positions.push([p[0u64], p[1u64], p[2u64]])
+    }
+    for i in 0u64..count {
+        out.pins.push(merged_pin[i])
+    }
+    for i in 0u64..count {
+        out.pin_stiffness.push(merged_k[i])
+    }
+    for k in 0u64..count {
+        out.target_of.push(given + holder[k])
+    }
+    for v in 0u64..n {
+        out.vertex_of.push(base + own[v])
+    }
+    let range_end = out.positions.len()
+    out.ranges.push([base.to_u64(), range_end])
+    for i in 0u64..count {
+        out.layers.push(vertex_layer[i])
+    }
+    for ai in 0u64..g.attachments.len() {
+        let a: ba_cloth_gpu.garment.Attachment = g.attachments[ai]
+        let vid = base + own[a.vertex.to_u64()]
+        out.attachments.push(ba_cloth_gpu.garment.Attachment {
+            vertex: vid,
+            body: a.body,
+            triangle: a.triangle,
+            barycentric: a.barycentric,
+            offset: a.offset,
+            normal_stiffness: a.normal_stiffness,
+            tangent_stiffness: a.tangent_stiffness,
+        })
+    }
+    for mi in 0u64..g.materials.len() {
+        let copy = ba_cloth_gpu.garment.Material.duplicate(g.materials[mi])
+        out.materials.push(copy)
+    }
+    let thickest = 0.0f32
+    for mi in 0u64..g.materials.len() {
+        thickest = std.f32.max(thickest, g.materials[mi].thickness)
+    }
+    let pair_idx = 0u64
+    for si in 0u64..g.seams.len() {
+        let start_frame = g.seams[si].start_frame
+        let frames = g.seams[si].frames
+        for pi in 0u64..g.seams[si].pairs.len() {
+            let pr = g.seams[si].pairs[pi]
+            let global = first_pair + pair_idx
+            let is_closed = closed[global]
+            let ids = [
+                base + own[pr[0u64].to_u64()],
+                base + own[pr[1u64].to_u64()],
+            ]
+            if !is_closed && ids[0u64] != ids[1u64] {
+                out.seams.push(SeamPair {
+                    ids: ids,
+                    index: global.to_u32(),
+                    start_frame: start_frame,
+                    frames: frames,
+                    reach: 0.5f32 * thickest,
+                })
+            }
+            pair_idx = pair_idx + 1u64
+        }
+    }
+    for chi in 0u64..g.chambers.len() {
+        let ch = g.chambers[chi]
+        let tris = Vec.with_capacity<u32>(ch.triangles.len())
+        for ti in 0u64..ch.triangles.len() {
+            tris.push(first_triangle + ch.triangles[ti])
+        }
+        out.chambers.push(ba_cloth_gpu.garment.Chamber {
+            triangles: tris,
+            pressure: ch.pressure,
+            sealed: ch.sealed,
+        })
+    }
+    joints
+}
+
+priv fn asm_raw_pin(g: ba_cloth_gpu.garment.Garment, i: u64) -> f32 {
+    if i < g.pins.len() {
+        g.pins[i]
+    } else {
+        0.0f32
+    }
+}
+
+priv fn asm_raw_k(g: ba_cloth_gpu.garment.Garment, i: u64) -> f32 {
+    if i < g.pin_stiffness.len() {
+        g.pin_stiffness[i]
+    } else {
+        0.0f32
+    }
+}
+
+priv fn asm_is_hard(g: ba_cloth_gpu.garment.Garment, i: u64) -> bool {
+    asm_raw_pin(g, i) == 1.0f32 || std.f32.is_infinite(asm_raw_k(g, i))
+}
+
+priv fn asm_vertex_k(
+    g: ba_cloth_gpu.garment.Garment,
+    pinned_area: [f32],
+    pinned_len: [f32],
+    i: u64,
+) -> f32 {
+    if asm_is_hard(g, i) {
+        return 0.0f32
+    }
+    let explicit = asm_raw_k(g, i)
+    if explicit > 0.0f32 {
+        return explicit
+    }
+    let w = asm_raw_pin(g, i)
+    if !(w > 0.0f32) {
+        return 0.0f32
+    }
+    let s = w / (1.0f32 - w)
+    if pinned_area[i] > 0.0f32 {
+        ba_cloth_gpu.garment.DEFAULT_PIN_AREA_STIFFNESS * s * pinned_area[i]
+    } else if pinned_len[i] > 0.0f32 {
+        ba_cloth_gpu.garment.DEFAULT_PIN_STIFFNESS * s * pinned_len[i]
+    } else {
+        ba_cloth_gpu.garment.DEFAULT_PIN_STIFFNESS * s
+    }
+}
+
+priv fn asm_face_vertex_index(face: [u32; 3], id: u32) -> u64 {
+    if face[0u64] == id {
+        return 0u64
+    }
+    if face[1u64] == id {
+        return 1u64
+    }
+    if face[2u64] == id {
+        return 2u64
+    }
+    0u64
+}
+
+priv fn asm_flank_new(cloth: Assembly, hinge: Hinge, second: bool) -> asm_Flank {
+    let second_idx = if second { 1u64 } else { 0u64 }
+    let t = hinge.triangles[second_idx].to_u64()
+    let face = cloth.triangles[t]
+    let id_a = hinge.ids[0u64]
+    let id_b = hinge.ids[1u64]
+    let id_c = hinge.ids[2u64 + second_idx]
+    let ka = asm_face_vertex_index(face, id_a)
+    let kb = asm_face_vertex_index(face, id_b)
+    let kc = asm_face_vertex_index(face, id_c)
+    let ca = cloth.corners[t][ka]
+    let cb = cloth.corners[t][kb]
+    let cc = cloth.corners[t][kc]
+    let a = asm_dvec2_from(ca)
+    let b = asm_dvec2_from(cb)
+    let c = asm_dvec2_from(cc)
+    let diff = ba_cloth_gpu.d2_sub(b, a)
+    let length = ba_cloth_gpu.d2_len(diff)
+    let along = ba_cloth_gpu.d2_div_s(diff, length)
+    let to = ba_cloth_gpu.d2_sub(c, a)
+    let proj = ba_cloth_gpu.d2_scale(along, ba_cloth_gpu.d2_dot(along, to))
+    let up = ba_cloth_gpu.d2_sub(to, proj)
+    let height = ba_cloth_gpu.d2_len(up)
+    let across_den = if second { -height } else { height }
+    let across = ba_cloth_gpu.d2_div_s(up, across_den)
+    asm_Flank {
+        along: along,
+        across: across,
+        length: length,
+        height: height,
+    }
+}
+
+priv fn asm_fan_known(fan: [(u32, [f64; 4])], t: u32) -> Option<[f64; 4]> {
+    for i in 0u64..fan.len() {
+        let entry = fan[i]
+        if entry.0 == t {
+            let m = entry.1
+            return .Some([m[0u64], m[1u64], m[2u64], m[3u64]])
+        }
+    }
+    .None
+}
+
+priv fn asm_root(m: [f64; 9]) -> [f64; 9] {
+    let l = [0.0f64; 9]
+    let least = 1e-12f64 * (m[0u64] + m[4u64] + m[8u64])
+    for k in 0u64..3u64 {
+        let column = [0.0f64, 0.0f64, 0.0f64]
+        for i in 0u64..3u64 {
+            let done = 0.0f64
+            for j in 0u64..k {
+                done = done + l[i * 3u64 + j] * l[k * 3u64 + j]
+            }
+            column[i] = m[k * 3u64 + i] - done
+        }
+        if column[k] > least {
+            let root_k = std.f64.sqrt(column[k])
+            for i in k..3u64 {
+                l[i * 3u64 + k] = column[i] / root_k
+            }
+        }
+    }
+    l
+}
+
+priv fn asm_add_nodes(mut out: Assembly, plates: [[f64; 3]]) {
+    let count = out.hinges.len()
+    let flanks = Vec.with_capacity<[asm_Flank; 2]>(count)
+    let scales = Vec.with_capacity<f64>(count)
+    for hid in 0u64..count {
+        let h: Hinge = out.hinges[hid]
+        let s = asm_flank_new(out, h, false)
+        let r = asm_flank_new(out, h, true)
+        let pair = [s, r]
+        let l = 0.5f64 * (s.length + r.length)
+        let ks = asm_square(s.across)
+        let kr = asm_square(r.across)
+        let ptri = h.triangles[0u64].to_u64()
+        let qtri = h.triangles[1u64].to_u64()
+        let p = ba_cloth_gpu.d3_dot(
+            ba_cloth_gpu.d3_mul(plates[ptri], ks),
+            ks,
+        )
+        let q = ba_cloth_gpu.d3_dot(
+            ba_cloth_gpu.d3_mul(plates[qtri], kr),
+            kr,
+        )
+        let sum_pq = p + q
+        let denom = std.f64.max(sum_pq * sum_pq, std.f64.MIN_POSITIVE)
+        let series = 4.0f64 * p * q / denom
+        let scale = series * h.stiffness.to_f64()
+        scales.push(std.f64.sqrt(scale))
+        let area = 0.5f64 * (s.length * s.height + r.length * r.height)
+        out.hinges[hid].rigidity = (0.5f64 * (p + q) * l * l / area * scale).to_f32()
+        out.hinges[hid].width = (0.5f64 * (s.height + r.height)).to_f32()
+        flanks.push(pair)
+    }
+    let starts = Vec.filled<u64>(out.positions.len() + 1u64, 0u64)
+    for hid in 0u64..count {
+        let h: Hinge = out.hinges[hid]
+        let i0 = h.ids[0u64].to_u64()
+        let i1 = h.ids[1u64].to_u64()
+        starts[i0 + 1u64] = starts[i0 + 1u64] + 1u64
+        starts[i1 + 1u64] = starts[i1 + 1u64] + 1u64
+    }
+    for i in 0u64..out.positions.len() {
+        starts[i + 1u64] = starts[i + 1u64] + starts[i]
+    }
+    let next = starts.clone()
+    let around = Vec.filled<u32>(2u64 * count, 0u32)
+    for hid in 0u64..count {
+        let h: Hinge = out.hinges[hid]
+        let i0 = h.ids[0u64].to_u64()
+        let i1 = h.ids[1u64].to_u64()
+        let k0 = next[i0]
+        around[k0] = hid.to_u32()
+        next[i0] = next[i0] + 1u64
+        let k1 = next[i1]
+        around[k1] = hid.to_u32()
+        next[i1] = next[i1] + 1u64
+    }
+    let left = Vec.new<u32>()
+    let fan = Vec.new<(u32, [f64; 4])>()
+    let turned = Vec.new<(u32, [f64; 3])>()
+    for v in 0u64..out.positions.len() {
+        left.clear()
+        let a0 = starts[v]
+        let a1 = starts[v + 1u64]
+        for ai in a0..a1 {
+            left.push(around[ai])
+        }
+        while left.len() != 0u64 {
+            let first = left[0u64]
+            fan.clear()
+            let hfirst: Hinge = out.hinges[first.to_u64()]
+            fan.push((hfirst.triangles[0u64], [1.0f64, 0.0f64, 0.0f64, 1.0f64]))
+            turned.clear()
+            let grown = true
+            while grown {
+                grown = false
+                let new_left = Vec.new<u32>()
+                for li in 0u64..left.len() {
+                    let id = left[li]
+                    let s: asm_Flank = flanks[id.to_u64()][0u64]
+                    let r: asm_Flank = flanks[id.to_u64()][1u64]
+                    let hid_h: Hinge = out.hinges[id.to_u64()]
+                    let one = hid_h.triangles[0u64]
+                    let two = hid_h.triangles[1u64]
+                    let mat_s = asm_dm2_from_cols(s.along, s.across)
+                    let mat_r = asm_dm2_from_cols(r.along, r.across)
+                    let across = asm_dm2_mul(mat_s, asm_dm2_transpose(mat_r))
+                    let k1_none = asm_fan_known(fan.view_of(), one).is_none()
+                    let k2_none = asm_fan_known(fan.view_of(), two).is_none()
+                    if k1_none && k2_none {
+                        new_left.push(id)
+                    } else {
+                        let grain: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+                        let other_tri = 0u32
+                        let other_mat = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+                        if !k1_none {
+                            if asm_fan_known(fan.view_of(), one) is .Some(g) {
+                                grain = g
+                                other_tri = two
+                                other_mat = asm_dm2_mul(g, across)
+                            }
+                        } else {
+                            if asm_fan_known(fan.view_of(), two) is .Some(g2) {
+                                let gr = asm_dm2_mul(g2, asm_dm2_transpose(across))
+                                grain = gr
+                                other_tri = one
+                                other_mat = gr
+                            }
+                        }
+                        if asm_fan_known(fan.view_of(), other_tri).is_none() {
+                            fan.push((other_tri, other_mat))
+                        }
+                        grown = true
+                        let l = 0.5f64
+                            * (s.length + r.length)
+                            * scales[id.to_u64()]
+                        let across_pt = asm_dm2_mul_v2(grain, s.across)
+                        let sq = asm_square(across_pt)
+                        let half = ba_cloth_gpu.d3_scale(sq, 0.5f64)
+                        let val = ba_cloth_gpu.d3_scale(half, l)
+                        turned.push((id, val))
+                    }
+                }
+                left.clear()
+                for ni in 0u64..new_left.len() {
+                    left.push(new_left[ni])
+                }
+            }
+            let area = 0.0f64
+            let plate = [0.0f64; 9]
+            let hardening = 0.0f64
+            let damping = 0.0f64
+            for fi in 0u64..fan.len() {
+                let t = fan[fi].0
+                let gm = fan[fi].1
+                let grain = [gm[0u64], gm[1u64], gm[2u64], gm[3u64]]
+                let c3 = out.corners[t.to_u64()]
+                let a = asm_dvec2_from(c3[0u64])
+                let b = asm_dvec2_from(c3[1u64])
+                let cc = asm_dvec2_from(c3[2u64])
+                let share = std.f64.abs(asm_d2_perp_dot(
+                    ba_cloth_gpu.d2_sub(b, a),
+                    ba_cloth_gpu.d2_sub(cc, a),
+                )) / 6.0f64
+                area = area + share
+                let mat = out.materials[out.triangle_material[t.to_u64()].to_u64()]
+                hardening = hardening + share * mat.bend_hardening.to_f64()
+                damping = damping + share * mat.damping[1u64].to_f64()
+                let w_vec = ba_cloth_gpu.d3_scale(plates[t.to_u64()], share)
+                let x_axis = [grain[0u64], grain[1u64]]
+                let y_axis = [grain[2u64], grain[3u64]]
+                let bias_first = ba_cloth_gpu.d3_scale(
+                    [x_axis[0u64] * y_axis[0u64], x_axis[1u64] * y_axis[1u64], 0.0f64],
+                    asm_SQRT_2,
+                )
+                let bias_sum = x_axis[0u64] * y_axis[1u64]
+                    + x_axis[1u64] * y_axis[0u64]
+                let bias = ba_cloth_gpu.d3_add(
+                    bias_first,
+                    [0.0f64, 0.0f64, bias_sum],
+                )
+                let ks = [asm_square(x_axis), asm_square(y_axis), bias]
+                for j in 0u64..3u64 {
+                    let kv = ks[j]
+                    let col0 = ba_cloth_gpu.d3_scale(kv, kv[0u64])
+                    let col1 = ba_cloth_gpu.d3_scale(kv, kv[1u64])
+                    let col2 = ba_cloth_gpu.d3_scale(kv, kv[2u64])
+                    let m3 = asm_dm3_from_cols(col0, col1, col2)
+                    let term = asm_dm3_scale(m3, w_vec[j])
+                    plate = asm_dm3_add(plate, term)
+                }
+            }
+            let mean = 0.5f64 * (plate[0u64] + plate[4u64])
+            let scaled_plate = asm_dm3_scale(plate, 1.0f64 / (area * area))
+            let root_m = asm_root(scaled_plate)
+            let first_spoke = out.spokes.len()
+            for ti in 0u64..turned.len() {
+                let hinge_id = turned[ti].0
+                let kv = turned[ti].1
+                let moment_d = asm_dm3_mul_v3(root_m, kv)
+                out.spokes.push(Spoke {
+                    hinge: hinge_id,
+                    moment: [
+                        moment_d[0u64].to_f32(),
+                        moment_d[1u64].to_f32(),
+                        moment_d[2u64].to_f32(),
+                    ],
+                })
+            }
+            let hardening_f = 0.0f32
+            if mean > 0.0f64 {
+                hardening_f = (hardening / area / mean).to_f32()
+            }
+            out.nodes.push(Node {
+                vertex: v.to_u32(),
+                spokes: [first_spoke, out.spokes.len()],
+                hardening: hardening_f,
+                damping: (damping / area).to_f32(),
+            })
+        }
+    }
+}

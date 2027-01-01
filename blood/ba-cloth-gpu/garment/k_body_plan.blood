@@ -1,0 +1,110 @@
+namespace ba_cloth_gpu.garment
+
+// body_plan.wgsl: decides when to search again and how much there is to press.
+// Slots: watch RW_WORD(6), used RW_U32(1) atomic, groups RW_U32(2) atomic,
+// heads RW_U32(3) non-atomic; check also x RW_F32(0), origin RW_F32(1),
+// status RW_U32(0) atomic. PrParams: words 0..15 Substep, 16..27 Setup.
+// plan_heavy reads no uniform at all (param_words = 0).
+
+pub const PW_BODY_PLAN_CHECK: u32 = 28u32
+
+pub fn prog_body_plan_check() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(256u32)
+        let counts = core_counts()
+        let n = counts.x
+        let m = counts.y
+        let sub = counts.z
+        graphics.shaders.return_if(i.ge(n))
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let used = graphics.shaders.rw_buffer_u32(1u32)
+        let groups = graphics.shaders.rw_buffer_u32(2u32)
+        let flags = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_FLAGS))
+        graphics.shaders.return_if(u_ne(flags.bit_and(su(FAIL_CAPACITY)), su(0u32)))
+        let w = kbs_watch_load_rw_word(6u32, i)
+        let expected = s3_add(w.at, s3_scale(w.drift, sub.add(su(1u32)).sub(w.since).to_f32()))
+        // Whoever has used up half of it comes along when it is the turn of all, or the
+        // few that leave it one by one would cost a search in every substep.
+        let limit = s_select(sub.rem(kbs_setup_turn()).eq(su(0u32)), sf(0.5f32), sf(1.0f32))
+        let idx4 = i.mul(su(4u32))
+        let xv = rw_f_s3(0u32, idx4)
+        let origin = rw_f_s3(1u32, idx4)
+        // A vertex whose reach spiked from a single fast substep shrinks back once calm.
+        let step = s3_dist(s3_sub(xv, origin), w.drift)
+        let grain = kbs_setup_grain()
+        let reach = kbs_setup_reach()
+        let bloated = w.far.eq(su(2u32)).or(w.far.eq(su(0u32)).and(w.reach.gt(sf(4.0f32).mul(step.add(grain).add(reach)))))
+        let stay = bloated.not().and(s3_dist(xv, expected).le(limit.mul(w.reach)))
+        graphics.shaders.return_if(stay)
+        kbs_watch_set_reach_rw_word(6u32, i, w.reach.neg())
+        // They are few and far between, so they are put on a list.
+        let slot = graphics.shaders.RWBufferU32.atomic_add(used, su(2u32), su(1u32))
+        let hidx = n.add(m).add(slot)
+        rw_u_word_set(3u32, hidx, i)
+        // 2D-safe indirect extents: x capped at 65535, y = ceil(groups / 65535).
+        let g = slot.div(su(64u32)).add(su(1u32))
+        let gx = g.min(su(65535u32))
+        let gy = u_select(g.gt(su(65535u32)), g.add(su(65534u32)).div(su(65535u32)), su(1u32))
+        let _ = graphics.shaders.RWBufferU32.atomic_max(groups, su(3u32), gx)
+        let _ = graphics.shaders.RWBufferU32.atomic_max(groups, su(4u32), gy)
+        let tg = m.add(su(63u32)).div(su(64u32))
+        let tx = tg.min(su(65535u32))
+        let ty = u_select(tg.gt(su(65535u32)), tg.add(su(65534u32)).div(su(65535u32)), su(1u32))
+        groups.atomic_store(su(6u32), tx)
+        groups.atomic_store(su(7u32), ty)
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_BODY_PLAN_PLAN: u32 = 28u32
+
+pub fn prog_body_plan_plan() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let used = graphics.shaders.rw_buffer_u32(1u32)
+        let groups = graphics.shaders.rw_buffer_u32(2u32)
+        used.atomic_store(su(2u32), su(0u32))
+        used.atomic_store(su(3u32), su(0u32))
+        used.atomic_store(su(4u32), su(0u32))
+        let k = graphics.shaders.begin_for(su(0u32), su(15u32), 15u32)
+        let v = u_select(k.rem(su(3u32)).eq(su(0u32)), su(0u32), su(1u32))
+        groups.atomic_store(k, v)
+        graphics.shaders.end_for()
+        let raw_touches = graphics.shaders.RWBufferU32.atomic_load(used, su(1u32))
+        let _ = graphics.shaders.RWBufferU32.atomic_max(status, su(STATUS_BODY_TOUCH_COUNT), raw_touches)
+        let flags = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_FLAGS))
+        graphics.shaders.begin_if(u_ne(flags.bit_and(su(FAIL_CAPACITY)), su(0u32)))
+        used.atomic_store(su(5u32), su(1u32))
+        graphics.shaders.begin_else()
+        let g = raw_touches.min(kbs_setup_touches()).add(su(63u32)).div(su(64u32))
+        graphics.shaders.begin_if(g.le(su(65535u32)))
+        groups.atomic_store(su(9u32), g)
+        graphics.shaders.begin_else()
+        groups.atomic_store(su(9u32), su(65535u32))
+        let rows = g.add(su(65534u32)).div(su(65535u32))
+        groups.atomic_store(su(10u32), rows)
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_BODY_PLAN_PLAN_HEAVY: u32 = 0u32
+
+pub fn prog_body_plan_plan_heavy() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let used = graphics.shaders.rw_buffer_u32(1u32)
+        let groups = graphics.shaders.rw_buffer_u32(2u32)
+        let h = graphics.shaders.RWBufferU32.atomic_load(used, su(4u32))
+        graphics.shaders.begin_if(h.le(su(65535u32)))
+        groups.atomic_store(su(12u32), h)
+        groups.atomic_store(su(13u32), su(1u32))
+        graphics.shaders.begin_else()
+        groups.atomic_store(su(12u32), su(65535u32))
+        let rows = h.add(su(65534u32)).div(su(65535u32))
+        groups.atomic_store(su(13u32), rows)
+        graphics.shaders.end_if()
+        groups.atomic_store(su(14u32), su(1u32))
+        finish_precise(1u32, 1u32, 1u32)
+    }
+}

@@ -1,0 +1,1860 @@
+namespace ba_hair_gpu
+
+// Wave D golden-oracle parity tests for the pure-Blood hair/fur package.
+// Every scenario reproduces rust-oracle/src/main.rs inputs bit-for-bit and
+// compares runtime output against the frozen goldens in BAKU_ORACLE_DIR.
+
+priv const hot_BSG_SCHEMA: [u8; 32] = [
+    0x6eu8, 0x98u8, 0x87u8, 0xd3u8, 0xe7u8, 0xbfu8, 0x01u8, 0x51u8,
+    0x49u8, 0x40u8, 0xc5u8, 0x5du8, 0x1eu8, 0xd7u8, 0xb7u8, 0x53u8,
+    0xf9u8, 0xbbu8, 0x57u8, 0x12u8, 0xc0u8, 0xaeu8, 0x7du8, 0x9bu8,
+    0x94u8, 0xb9u8, 0xd3u8, 0x81u8, 0x0fu8, 0x93u8, 0x14u8, 0x1du8,
+]
+
+priv struct hot_Metrics {
+    priv max_abs: f64
+    priv sum_sq: f64
+    priv n: u64
+    priv nonfinite: bool
+}
+
+priv fn hot_metrics_new() -> hot_Metrics {
+    hot_Metrics { max_abs: 0.0f64, sum_sq: 0.0f64, n: 0u64, nonfinite: false }
+}
+
+priv fn hot_metrics_add_f32(mut m: hot_Metrics, a: f32, b: f32) {
+    if !std.f32.is_finite(a) || !std.f32.is_finite(b) {
+        m.nonfinite = true
+        m.max_abs = std.f64.INFINITY
+        m.n += 1u64
+        return
+    }
+    let d = std.f32.abs(a - b)
+    let d64 = d.to_f64()
+    if d64 > m.max_abs {
+        m.max_abs = d64
+    }
+    m.sum_sq += d64 * d64
+    m.n += 1u64
+}
+
+priv fn hot_metrics_add_f64(mut m: hot_Metrics, a: f64, b: f64) {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) {
+        m.nonfinite = true
+        m.max_abs = std.f64.INFINITY
+        m.n += 1u64
+        return
+    }
+    let d = std.f64.abs(a - b)
+    if d > m.max_abs {
+        m.max_abs = d
+    }
+    m.sum_sq += d * d
+    m.n += 1u64
+}
+
+priv fn hot_metrics_rms(m: hot_Metrics) -> f64 {
+    if m.nonfinite {
+        return std.f64.INFINITY
+    }
+    if m.n == 0u64 {
+        return 0.0f64
+    }
+    std.f64.sqrt(m.sum_sq / m.n.to_f64())
+}
+
+priv fn hot_add_f32_region(
+    mut m: hot_Metrics,
+    got: [u8],
+    exp: [u8],
+    from: u64,
+    to: u64,
+) {
+    let lim = std.num.min(got.len(), exp.len())
+    let end = std.num.min(to, lim)
+    let at = from
+    while at + 4u64 <= end {
+        let a = std.f32.from_bits(std.bytes.load_u32_le(got, at))
+        let b = std.f32.from_bits(std.bytes.load_u32_le(exp, at))
+        hot_metrics_add_f32(mut m, a, b)
+        at += 4u64
+    }
+}
+
+priv fn hot_add_f64_region(
+    mut m: hot_Metrics,
+    got: [u8],
+    exp: [u8],
+    from: u64,
+    to: u64,
+) {
+    let lim = std.num.min(got.len(), exp.len())
+    let end = std.num.min(to, lim)
+    let at = from
+    while at + 8u64 <= end {
+        let a = std.f64.from_bits(std.bytes.load_u64_le(got, at))
+        let b = std.f64.from_bits(std.bytes.load_u64_le(exp, at))
+        hot_metrics_add_f64(mut m, a, b)
+        at += 8u64
+    }
+}
+
+priv fn hot_byte_diff_count(got: [u8], exp: [u8]) -> u64 {
+    let n = std.num.min(got.len(), exp.len())
+    let count = 0u64
+    let i = 0u64
+    while i < n {
+        if got[i] != exp[i] {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    if got.len() > n {
+        count += got.len() - n
+    }
+    if exp.len() > n {
+        count += exp.len() - n
+    }
+    count
+}
+
+priv fn hot_first_diff(got: [u8], exp: [u8]) -> u64 {
+    let n = std.num.min(got.len(), exp.len())
+    let i = 0u64
+    while i < n {
+        if got[i] != exp[i] {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn hot_region_equal(got: [u8], exp: [u8], from: u64, to: u64) -> bool {
+    if from > to || to > got.len() || to > exp.len() {
+        return false
+    }
+    let i = from
+    while i < to {
+        if got[i] != exp[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hot_fail_size(name: str, got_len: u64, exp_len: u64, why: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ORACLE ${name}: max_abs=0.0 rms=0.0 exact=false")
+    std.sys.Stdio.eprintln("ORACLE FAIL ${name}: ${why} len_got=${got_len} len_exp=${exp_len}")
+    false
+}
+
+priv fn hot_finish_metrics(
+    name: str,
+    got: [u8],
+    exp: [u8],
+    m: hot_Metrics,
+    tol: f64,
+    meta_ok: bool,
+) -> bool needs { std.sys.Stdio } {
+    let rms = hot_metrics_rms(m)
+    let diffs = hot_byte_diff_count(got, exp)
+    let exact = got.len() == exp.len() && diffs == 0u64
+    let ok = got.len() == exp.len()
+        && !m.nonfinite
+        && m.max_abs <= tol
+        && rms <= tol
+        && meta_ok
+    std.sys.Stdio.eprintln("ORACLE ${name}: max_abs=${m.max_abs} rms=${rms} exact=${exact}")
+    if !ok {
+        let fd = hot_first_diff(got, exp)
+        let gb: u8 = if fd < got.len() { got[fd] } else { 0u8 }
+        let eb: u8 = if fd < exp.len() { exp[fd] } else { 0u8 }
+        std.sys.Stdio.eprintln("ORACLE FAIL ${name}: tol=${tol} meta_ok=${meta_ok} nonfinite=${m.nonfinite} len_got=${got.len()} len_exp=${exp.len()} diff_bytes=${diffs} first_diff=${fd} got_byte=${gb} exp_byte=${eb}")
+    }
+    ok
+}
+
+priv fn hot_finish_exact(
+    name: str,
+    got: [u8],
+    exp: [u8],
+    extra_ok: bool,
+) -> bool needs { std.sys.Stdio } {
+    let diffs = hot_byte_diff_count(got, exp)
+    let exact = got.len() == exp.len() && diffs == 0u64 && extra_ok
+    std.sys.Stdio.eprintln("ORACLE ${name}: max_abs=0.0 rms=0.0 exact=${exact}")
+    if !exact {
+        let fd = hot_first_diff(got, exp)
+        let gb: u8 = if fd < got.len() { got[fd] } else { 0u8 }
+        let eb: u8 = if fd < exp.len() { exp[fd] } else { 0u8 }
+        std.sys.Stdio.eprintln("ORACLE FAIL ${name}: extra_ok=${extra_ok} len_got=${got.len()} len_exp=${exp.len()} diff_bytes=${diffs} first_diff=${fd} got_byte=${gb} exp_byte=${eb}")
+    }
+    exact
+}
+
+priv fn hot_put_f32(mut out: std.bytes.Bytes, x: f32) {
+    out.push_u32_le(std.f32.to_bits(x))
+}
+
+priv fn hot_put_f64(mut out: std.bytes.Bytes, x: f64) {
+    out.push_u64_le(std.f64.to_bits(x))
+}
+
+priv fn hot_put_p2(mut out: std.bytes.Bytes, p: [f32; 2]) {
+    out.push_u32_le(std.f32.to_bits(p[0u64]))
+    out.push_u32_le(std.f32.to_bits(p[1u64]))
+}
+
+priv fn hot_put_p3(mut out: std.bytes.Bytes, p: [f32; 3]) {
+    out.push_u32_le(std.f32.to_bits(p[0u64]))
+    out.push_u32_le(std.f32.to_bits(p[1u64]))
+    out.push_u32_le(std.f32.to_bits(p[2u64]))
+}
+
+priv fn hot_put_p4(mut out: std.bytes.Bytes, p: [f32; 4]) {
+    out.push_u32_le(std.f32.to_bits(p[0u64]))
+    out.push_u32_le(std.f32.to_bits(p[1u64]))
+    out.push_u32_le(std.f32.to_bits(p[2u64]))
+    out.push_u32_le(std.f32.to_bits(p[3u64]))
+}
+
+priv fn hot_load(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let path = path_join(dir, name)
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail err_io("cannot read oracle golden ${name}")
+    }
+    bytes
+}
+
+priv fn hot_env_flag(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            if v == "1" || v == "true" {
+                return true
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+priv fn hot_oracle_dir() -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    match std.sys.Env.var("BAKU_ORACLE_DIR") {
+        .Some(d) => {
+            if d.len() > 0u64 {
+                return .Some(d)
+            }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("BAKU_REQUIRE_ORACLE") {
+        .Some(v) => {
+            if v == "1" || v == "true" {
+                std.sys.Stdio.eprintln("ORACLE required but BAKU_ORACLE_DIR is unset or empty")
+                assert false
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn hot_box_mesh(
+    center: [f32; 3],
+    half: [f32; 3],
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let c = center
+    let h = half
+    let p: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(8u64)
+    p.push([c[0u64] - h[0u64], c[1u64] - h[1u64], c[2u64] - h[2u64]])
+    p.push([c[0u64] + h[0u64], c[1u64] - h[1u64], c[2u64] - h[2u64]])
+    p.push([c[0u64] + h[0u64], c[1u64] + h[1u64], c[2u64] - h[2u64]])
+    p.push([c[0u64] - h[0u64], c[1u64] + h[1u64], c[2u64] - h[2u64]])
+    p.push([c[0u64] - h[0u64], c[1u64] - h[1u64], c[2u64] + h[2u64]])
+    p.push([c[0u64] + h[0u64], c[1u64] - h[1u64], c[2u64] + h[2u64]])
+    p.push([c[0u64] + h[0u64], c[1u64] + h[1u64], c[2u64] + h[2u64]])
+    p.push([c[0u64] - h[0u64], c[1u64] + h[1u64], c[2u64] + h[2u64]])
+    let f: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(12u64)
+    f.push([0u32, 2u32, 1u32])
+    f.push([0u32, 3u32, 2u32])
+    f.push([4u32, 5u32, 6u32])
+    f.push([4u32, 6u32, 7u32])
+    f.push([0u32, 1u32, 5u32])
+    f.push([0u32, 5u32, 4u32])
+    f.push([3u32, 6u32, 2u32])
+    f.push([3u32, 7u32, 6u32])
+    f.push([0u32, 4u32, 7u32])
+    f.push([0u32, 7u32, 3u32])
+    f.push([1u32, 2u32, 6u32])
+    f.push([1u32, 6u32, 5u32])
+    (p, f)
+}
+
+priv fn hot_slab_hash(
+    kind: u16,
+    format: u16,
+    stride: u32,
+    count: u64,
+    bytes: [u8],
+) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("BSG1/slab"))
+    h.update(hot_BSG_SCHEMA)
+    let k: [u8; 2] = [0u8; 2]
+    k[0] = (kind & 0xffu16).to_u8()
+    k[1] = (kind >> 8u16).to_u8()
+    h.update(k)
+    let f: [u8; 2] = [0u8; 2]
+    f[0] = (format & 0xffu16).to_u8()
+    f[1] = (format >> 8u16).to_u8()
+    h.update(f)
+    let s: [u8; 4] = [0u8; 4]
+    s[0] = (stride & 0xffu32).to_u8()
+    s[1] = ((stride >> 8u32) & 0xffu32).to_u8()
+    s[2] = ((stride >> 16u32) & 0xffu32).to_u8()
+    s[3] = ((stride >> 24u32) & 0xffu32).to_u8()
+    h.update(s)
+    let c: [u8; 8] = [0u8; 8]
+    let ci = 0u64
+    while ci < 8u64 {
+        c[ci] = ((count >> (ci * 8u64)) & 0xffu64).to_u8()
+        ci += 1u64
+    }
+    h.update(c)
+    let l: [u8; 8] = [0u8; 8]
+    let blen = bytes.len()
+    let li = 0u64
+    while li < 8u64 {
+        l[li] = ((blen >> (li * 8u64)) & 0xffu64).to_u8()
+        li += 1u64
+    }
+    h.update(l)
+    h.update(bytes)
+    h.finish()
+}
+
+priv fn hot_cmp_geom(got: [u8], exp: [u8]) -> bool needs { std.sys.Stdio } {
+    if got.len() != 1280u64 || exp.len() != 1280u64 {
+        return hot_fail_size("hair_geom", got.len(), exp.len(), "unexpected length")
+    }
+    let m = hot_metrics_new()
+    hot_add_f32_region(mut m, got, exp, 0u64, 1024u64)
+    hot_add_f32_region(mut m, got, exp, 1028u64, 1044u64)
+    hot_add_f32_region(mut m, got, exp, 1056u64, 1128u64)
+    hot_add_f32_region(mut m, got, exp, 1132u64, 1228u64)
+    hot_add_f32_region(mut m, got, exp, 1232u64, 1280u64)
+    let meta = true
+    if !hot_region_equal(got, exp, 1024u64, 1028u64) { meta = false }
+    if !hot_region_equal(got, exp, 1044u64, 1048u64) { meta = false }
+    if !hot_region_equal(got, exp, 1048u64, 1052u64) { meta = false }
+    if !hot_region_equal(got, exp, 1052u64, 1056u64) { meta = false }
+    if !hot_region_equal(got, exp, 1128u64, 1132u64) { meta = false }
+    if !hot_region_equal(got, exp, 1228u64, 1232u64) { meta = false }
+    hot_finish_metrics("hair_geom", got, exp, m, 0.00001f64, meta)
+}
+
+priv fn hot_cmp_settle(name: str, got: [u8], exp: [u8], tol: f64) -> bool needs { std.sys.Stdio } {
+    if exp.len() < 12u64 {
+        return hot_fail_size(name, got.len(), exp.len(), "short settle header")
+    }
+    let points = std.bytes.load_u32_le(exp, 4u64).to_u64()
+    let strands = std.bytes.load_u32_le(exp, 8u64).to_u64()
+    let header_len = 12u64 + (strands + 1u64) * 4u64
+    if points < strands || exp.len() < header_len {
+        return hot_fail_size(name, got.len(), exp.len(), "invalid settle topology")
+    }
+    let oriented = points - strands
+    let pos_start = header_len
+    let ori_start = pos_start + points * 12u64
+    let tail = ori_start + oriented * 16u64
+    if exp.len() < tail + 21u64 {
+        return hot_fail_size(name, got.len(), exp.len(), "truncated settle tail")
+    }
+    let elen = std.bytes.load_u32_le(exp, tail + 17u64).to_u64()
+    if exp.len() != tail + 21u64 + elen * 8u64 {
+        return hot_fail_size(name, got.len(), exp.len(), "settle energy length mismatch")
+    }
+    if got.len() != exp.len() {
+        return hot_fail_size(name, got.len(), exp.len(), "settle output length mismatch")
+    }
+    let m = hot_metrics_new()
+    hot_add_f32_region(mut m, got, exp, pos_start, ori_start)
+    hot_add_f32_region(mut m, got, exp, ori_start, tail)
+    hot_add_f32_region(mut m, got, exp, tail + 5u64, tail + 17u64)
+    hot_add_f64_region(mut m, got, exp, tail + 21u64, exp.len())
+    let meta = true
+    if !hot_region_equal(got, exp, 0u64, header_len) { meta = false }
+    if !hot_region_equal(got, exp, tail, tail + 4u64) { meta = false }
+    if !hot_region_equal(got, exp, tail + 4u64, tail + 5u64) { meta = false }
+    if !hot_region_equal(got, exp, tail + 17u64, tail + 21u64) { meta = false }
+    hot_finish_metrics(name, got, exp, m, tol, meta)
+}
+
+priv fn hot_cmp_rods(got: [u8], exp: [u8]) -> bool needs { std.sys.Stdio } {
+    if exp.len() < 8u64 {
+        return hot_fail_size("hair_rods", got.len(), exp.len(), "short rods header")
+    }
+    let frames = std.bytes.load_u32_le(exp, 0u64).to_u64()
+    let points = std.bytes.load_u32_le(exp, 4u64).to_u64()
+    if frames == 0u64 || points == 0u64 {
+        return hot_fail_size("hair_rods", got.len(), exp.len(), "empty rods header")
+    }
+    let pts_bytes = points * 16u64
+    let frame_bytes = pts_bytes + 36u64
+    if exp.len() != 8u64 + frames * frame_bytes {
+        return hot_fail_size("hair_rods", got.len(), exp.len(), "rods total size mismatch")
+    }
+    if got.len() != exp.len() {
+        return hot_fail_size("hair_rods", got.len(), exp.len(), "rods output length mismatch")
+    }
+    let m = hot_metrics_new()
+    let meta = true
+    if !hot_region_equal(got, exp, 0u64, 8u64) { meta = false }
+    let f = 1u64
+    while f <= frames {
+        let base = 8u64 + (f - 1u64) * frame_bytes
+        hot_add_f32_region(mut m, got, exp, base, base + pts_bytes + 16u64)
+        if !hot_region_equal(got, exp, base + pts_bytes + 16u64, base + frame_bytes) {
+            meta = false
+        }
+        f += 1u64
+    }
+    hot_finish_metrics("hair_rods", got, exp, m, 0.0001f64, meta)
+}
+
+pub fn hot_wind_contacts_ok(exp: u32, got: u32) -> bool {
+    if (exp == 0u32) != (got == 0u32) {
+        return false
+    }
+    let diff = if got >= exp { got - exp } else { exp - got }
+    let tol = std.num.max(4u32, exp / 4u32)
+    diff <= tol
+}
+
+priv fn hot_cmp_wind_turn(name: str, got: [u8], exp: [u8], tol: f64) -> bool needs { std.sys.Stdio } {
+    if exp.len() < 12u64 {
+        return hot_fail_size(name, got.len(), exp.len(), "short wind_turn header")
+    }
+    let frames = std.bytes.load_u32_le(exp, 0u64).to_u64()
+    let points = std.bytes.load_u32_le(exp, 4u64).to_u64()
+    let strands = std.bytes.load_u32_le(exp, 8u64).to_u64()
+    let header_len = 12u64 + (strands + 1u64) * 4u64
+    let frame_bytes = points * 12u64 + 20u64
+    if frames == 0u64 || exp.len() != header_len + frames * frame_bytes {
+        return hot_fail_size(name, got.len(), exp.len(), "wind_turn total size mismatch")
+    }
+    if got.len() != exp.len() {
+        return hot_fail_size(name, got.len(), exp.len(), "wind_turn output length mismatch")
+    }
+    let m = hot_metrics_new()
+    let meta = true
+    if !hot_region_equal(got, exp, 0u64, header_len) { meta = false }
+    let got_contacts: Vec<u32> = Vec.with_capacity(frames)
+    let exp_contacts: Vec<u32> = Vec.with_capacity(frames)
+    let f = 0u64
+    while f < frames {
+        let base = header_len + f * frame_bytes
+        hot_add_f32_region(mut m, got, exp, base, base + points * 12u64 + 16u64)
+        // The trailing u32 is diagnostics.contacts: a self-contact Jacobi hit
+        // count. It is event-count sensitive to 1-ULP float differences (the
+        // frozen CPU and GPU goldens themselves disagree on it), so require the
+        // same zero/nonzero state and a bounded relative spread.
+        let goff = base + points * 12u64 + 16u64
+        let gc = std.bytes.load_u32_le(got, goff)
+        let ec = std.bytes.load_u32_le(exp, goff)
+        got_contacts.push(gc)
+        exp_contacts.push(ec)
+        if !hot_wind_contacts_ok(ec, gc) {
+            meta = false
+            std.sys.Stdio.eprintln("ORACLE META ${name} frame ${f + 1u64}: contacts got=${gc} exp=${ec}")
+        }
+        f += 1u64
+    }
+    let got_text: str = ""
+    let exp_text: str = ""
+    let ci = 0u64
+    while ci < frames {
+        if ci > 0u64 {
+            got_text.push(",")
+            exp_text.push(",")
+        }
+        got_text.push("${got_contacts[ci]}")
+        exp_text.push("${exp_contacts[ci]}")
+        ci += 1u64
+    }
+    std.sys.Stdio.eprintln("ORACLE CONTACTS ${name} got=[${got_text}] exp=[${exp_text}]")
+    hot_finish_metrics(name, got, exp, m, tol, meta)
+}
+
+priv fn hot_cmp_interp(name: str, got: [u8], exp: [u8], tol: f64) -> bool needs { std.sys.Stdio } {
+    if exp.len() < 12u64 {
+        return hot_fail_size(name, got.len(), exp.len(), "short interp header")
+    }
+    let strands = std.bytes.load_u32_le(exp, 0u64).to_u64()
+    let points = std.bytes.load_u32_le(exp, 4u64).to_u64()
+    let olen = std.bytes.load_u32_le(exp, 8u64).to_u64()
+    let header_len = 12u64 + olen * 4u64
+    let p_pre = header_len
+    let p_radii = p_pre + points * 12u64
+    let p_uv = p_radii + points * 4u64
+    let p_layer = p_uv + strands * 8u64
+    let p_part = p_layer + strands * 4u64
+    let p_random = p_part + strands * 4u64
+    let p_rtris = p_random + strands * 4u64
+    let p_rbary = p_rtris + strands * 4u64
+    let p_lifted = p_rbary + strands * 8u64
+    let p_post = p_lifted + 4u64
+    let end = p_post + points * 12u64
+    if exp.len() != end {
+        return hot_fail_size(name, got.len(), exp.len(), "interp total size mismatch")
+    }
+    if got.len() != exp.len() {
+        return hot_fail_size(name, got.len(), exp.len(), "interp output length mismatch")
+    }
+    let m = hot_metrics_new()
+    hot_add_f32_region(mut m, got, exp, p_pre, p_radii)
+    hot_add_f32_region(mut m, got, exp, p_radii, p_uv)
+    hot_add_f32_region(mut m, got, exp, p_uv, p_layer)
+    hot_add_f32_region(mut m, got, exp, p_random, p_rtris)
+    hot_add_f32_region(mut m, got, exp, p_rbary, p_lifted)
+    hot_add_f32_region(mut m, got, exp, p_post, end)
+    let meta = true
+    if !hot_region_equal(got, exp, 0u64, header_len) { meta = false }
+    if !hot_region_equal(got, exp, p_layer, p_part) { meta = false }
+    if !hot_region_equal(got, exp, p_part, p_random) { meta = false }
+    if !hot_region_equal(got, exp, p_rtris, p_rbary) { meta = false }
+    if !hot_region_equal(got, exp, p_lifted, p_post) { meta = false }
+    hot_finish_metrics(name, got, exp, m, tol, meta)
+}
+
+// ---------------------------------------------------------------------------
+// Scenario inputs shared with the Rust oracle
+// ---------------------------------------------------------------------------
+
+priv fn hot_check_geom(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let exp = hot_load(dir, "hair_geom.bin")?
+    let out = std.bytes.Bytes.with_capacity(1280u64)
+
+    let spts: [[f32; 3]; 33] = [[0.0f32, 0.0f32, 0.0f32]; 33]
+    let sroll: [f32; 32] = [0.0f32; 32]
+    let i = 0u64
+    while i < 33u64 {
+        spts[i] = [0.0f32, 0.0f32, -0.01f32 * i.to_f32()]
+        i += 1u64
+    }
+    i = 0u64
+    while i < 32u64 {
+        sroll[i] = 0.05f32 * (i % 3u64).to_f32()
+        i += 1u64
+    }
+    let straight = Guide.new(spts, sroll)
+
+    let cpts: [[f32; 3]; 33] = [[0.0f32, 0.0f32, 0.0f32]; 33]
+    let croll: [f32; 32] = [0.0f32; 32]
+    i = 0u64
+    while i < 33u64 {
+        let f = i.to_f32()
+        let a = 0.2f32 * f
+        cpts[i] = [
+            0.05f32 + 0.02f32 * std.f32.sin(a),
+            0.01f32 * (1.0f32 - std.f32.cos(a)),
+            -0.008f32 * f,
+        ]
+        i += 1u64
+    }
+    i = 0u64
+    while i < 32u64 {
+        croll[i] = -0.04f32 + 0.02f32 * (i % 5u64).to_f32()
+        i += 1u64
+    }
+    let curved = Guide.new(cpts, croll)
+
+    let q1 = straight.intrinsic()?
+    let q2 = curved.intrinsic()?
+    i = 0u64
+    while i < 32u64 {
+        hot_put_p4(mut out, q1[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < 32u64 {
+        hot_put_p4(mut out, q2[i])
+        i += 1u64
+    }
+
+    out.push_u32_le(4u32)
+    hot_put_f32(mut out, swept_distance(
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.1f32, 0.0f32, 0.0f32],
+        [0.05f32, 0.02f32, 0.0f32],
+        [0.05f32, 0.02f32, 0.0f32],
+    ))
+    hot_put_f32(mut out, swept_distance(
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.1f32, 0.0f32, 0.0f32],
+        [0.05f32, 0.05f32, 0.0f32],
+        [0.05f32, -0.05f32, 0.0f32],
+    ))
+    hot_put_f32(mut out, swept_distance(
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.5f32, 0.2f32, 0.0f32],
+        [0.5f32, 0.2f32, 0.1f32],
+    ))
+    hot_put_f32(mut out, swept_distance(
+        [-0.2f32, 0.1f32, 0.3f32],
+        [0.4f32, -0.2f32, 0.1f32],
+        [0.1f32, 0.0f32, 0.2f32],
+        [0.3f32, 0.05f32, 0.15f32],
+    ))
+
+    out.push_u32_le(4u32)
+    let cc0 = swept_segment(
+        [[0.0f32, 0.0f32, 0.0f32], [0.1f32, 0.0f32, 0.0f32]],
+        [[0.0f32, 0.0f32, 0.0f32], [0.1f32, 0.0f32, 0.0f32]],
+        [0.0f32, 0.5f32, 0.0f32],
+        [0.0f32, 0.5f32, 0.0f32],
+        0.05f32,
+    )
+    out.push_byte(match cc0 { .Clear => 0u8, .Hit => 1u8, .Unresolved => 2u8 })
+    let cc1 = swept_segment(
+        [[0.0f32, 0.0f32, 0.0f32], [0.1f32, 0.0f32, 0.0f32]],
+        [[0.0f32, 0.0f32, 0.0f32], [0.1f32, 0.0f32, 0.0f32]],
+        [0.05f32, 0.02f32, 0.0f32],
+        [0.05f32, 0.02f32, 0.0f32],
+        0.05f32,
+    )
+    out.push_byte(match cc1 { .Clear => 0u8, .Hit => 1u8, .Unresolved => 2u8 })
+    let cc2 = swept_segment(
+        [[0.0f32, 0.0f32, 0.0f32], [0.1f32, 0.0f32, 0.0f32]],
+        [[0.05f32, 0.0f32, 0.0f32], [0.15f32, 0.0f32, 0.0f32]],
+        [0.05f32, 0.04f32, 0.0f32],
+        [0.05f32, 0.03f32, 0.0f32],
+        0.05f32,
+    )
+    out.push_byte(match cc2 { .Clear => 0u8, .Hit => 1u8, .Unresolved => 2u8 })
+    let cc3 = swept_segment(
+        [[0.0f32, 0.0f32, 0.0f32], [0.1f32, 0.0f32, 0.0f32]],
+        [[0.0f32, 0.0f32, 0.0f32], [0.1f32, 0.0f32, 0.0f32]],
+        [0.0f32, 0.5f32, 0.0f32],
+        [0.0f32, 0.5f32, 0.0f32],
+        0.0f32,
+    )
+    out.push_byte(match cc3 { .Clear => 0u8, .Hit => 1u8, .Unresolved => 2u8 })
+
+    out.push_u32_le(3u32)
+    let cpt0 = closest_point_triangle(
+        [0.2f32, 0.2f32, 0.5f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    )
+    hot_put_p3(mut out, cpt0.0)
+    hot_put_f32(mut out, cpt0.1)
+    hot_put_f32(mut out, cpt0.2)
+    hot_put_f32(mut out, cpt0.3)
+    let cpt1 = closest_point_triangle(
+        [-0.3f32, -0.2f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    )
+    hot_put_p3(mut out, cpt1.0)
+    hot_put_f32(mut out, cpt1.1)
+    hot_put_f32(mut out, cpt1.2)
+    hot_put_f32(mut out, cpt1.3)
+    let cpt2 = closest_point_triangle(
+        [0.7f32, 0.8f32, -0.2f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    )
+    hot_put_p3(mut out, cpt2.0)
+    hot_put_f32(mut out, cpt2.1)
+    hot_put_f32(mut out, cpt2.2)
+    hot_put_f32(mut out, cpt2.3)
+
+    out.push_u32_le(3u32)
+    let cps0 = closest_points_segments(
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.5f32, 1.0f32, 0.0f32],
+        [0.5f32, 2.0f32, 0.0f32],
+    )
+    hot_put_f32(mut out, cps0.0)
+    hot_put_f32(mut out, cps0.1)
+    hot_put_p3(mut out, cps0.2)
+    hot_put_p3(mut out, cps0.3)
+    let cps1 = closest_points_segments(
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.5f32, -0.5f32, 1.0f32],
+        [0.5f32, 0.5f32, 1.0f32],
+    )
+    hot_put_f32(mut out, cps1.0)
+    hot_put_f32(mut out, cps1.1)
+    hot_put_p3(mut out, cps1.2)
+    hot_put_p3(mut out, cps1.3)
+    let cps2 = closest_points_segments(
+        [-1.0f32, -1.0f32, 0.0f32],
+        [-0.5f32, -1.0f32, 0.0f32],
+        [0.5f32, 1.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+    )
+    hot_put_f32(mut out, cps2.0)
+    hot_put_f32(mut out, cps2.1)
+    hot_put_p3(mut out, cps2.2)
+    hot_put_p3(mut out, cps2.3)
+
+    out.push_u32_le(4u32)
+    let n0 = curl_noise_3d([0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    hot_put_p3(mut out, n0)
+    let n1 = curl_noise_3d([0.1f32, -0.2f32, 0.3f32], 0.5f32)
+    hot_put_p3(mut out, n1)
+    let n2 = curl_noise_3d([-0.4f32, 0.7f32, 0.1f32], 1.25f32)
+    hot_put_p3(mut out, n2)
+    let n3 = curl_noise_3d([1.0f32, 2.0f32, 3.0f32], 3.0f32)
+    hot_put_p3(mut out, n3)
+
+    let got = std.bytes.Bytes.into_vec(move out)
+    hot_cmp_geom(got, exp)
+}
+
+priv fn hot_check_pc2(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let exp_file = hot_load(dir, "hair_pc2.bin")?
+    let exp_key = hot_load(dir, "hair_pc2_key.bin")?
+    let pc = PointCache.new(2u64, 3u32)?
+    let f = 0u32
+    while f < 3u32 {
+        let values: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(66u64)
+        let k = 0u64
+        while k < 66u64 {
+            let fk = k.to_f32()
+            let ff = f.to_f32()
+            values.push([0.01f32 * fk + 0.001f32 * ff, 0.002f32 * fk, -0.005f32 * fk + 0.01f32 * ff])
+            k += 1u64
+        }
+        pc.write_frame(values)?
+        f += 1u32
+    }
+    let file = pc.finish()?
+
+    let decode_ok = try {
+        let (rp, rf, rvals) = read_pc2(file)?
+        rp == 66u32 && rf == 3u32 && rvals.len() == 198u64
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_pc2 decode: ${e.message()}")
+            false
+        }
+    }
+    let packet = std.bytes.of_str("BAKU-HAIR-PC2-INPUT:v1")
+    let key = CacheKey.inspect(packet, file)?
+    let kv = std.bytes.Bytes.with_capacity(72u64)
+    kv.push_bytes(key.request)
+    kv.push_bytes(key.data)
+    kv.push_u32_le(key.points)
+    kv.push_u32_le(key.frames)
+    let got_key = std.bytes.Bytes.into_vec(move kv)
+    let ok_file = hot_finish_exact("hair_pc2", file, exp_file, decode_ok)
+    let ok_key = hot_finish_exact("hair_pc2_key", got_key, exp_key, true)
+    ok_file && ok_key
+}
+
+priv fn hot_check_bahair(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let exp1 = hot_load(dir, "hair_bahair01.bin")?
+    let exp2 = hot_load(dir, "hair_bahair02.bin")?
+    let exp3 = hot_load(dir, "hair_bahair03.bin")?
+
+    let (mesh_p, mesh_f) = hot_box_mesh([0.0f32, 0.0f32, 0.0f32], [0.05f32, 0.05f32, 0.05f32])
+    let pos_bytes = std.bytes.Bytes.with_capacity(mesh_p.len() * 12u64)
+    let mi = 0u64
+    while mi < mesh_p.len() {
+        let p = mesh_p[mi]
+        hot_put_f32(mut pos_bytes, p[0u64])
+        hot_put_f32(mut pos_bytes, p[1u64])
+        hot_put_f32(mut pos_bytes, p[2u64])
+        mi += 1u64
+    }
+    let pos_vec = std.bytes.Bytes.into_vec(move pos_bytes)
+    let tri_bytes = std.bytes.Bytes.with_capacity(mesh_f.len() * 12u64)
+    mi = 0u64
+    while mi < mesh_f.len() {
+        let t = mesh_f[mi]
+        tri_bytes.push_u32_le(t[0u64])
+        tri_bytes.push_u32_le(t[1u64])
+        tri_bytes.push_u32_le(t[2u64])
+        mi += 1u64
+    }
+    let tri_vec = std.bytes.Bytes.into_vec(move tri_bytes)
+    let pos_hash = hot_slab_hash(13u16, 7u16, 12u32, mesh_p.len(), pos_vec)
+    let tri_hash = hot_slab_hash(13u16, 9u16, 12u32, mesh_f.len(), tri_vec)
+
+    let bpoints: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(7u64)
+    bpoints.push([0.0f32, 0.0f32, 0.0f32])
+    bpoints.push([0.0f32, 0.0f32, 0.05f32])
+    bpoints.push([0.01f32, 0.0f32, 0.0f32])
+    bpoints.push([0.02f32, 0.005f32, 0.0f32])
+    bpoints.push([0.04f32, 0.015f32, 0.0f32])
+    bpoints.push([-0.01f32, 0.0f32, 0.0f32])
+    bpoints.push([-0.02f32, -0.01f32, 0.0f32])
+    let bradii: Vec<f32> = Vec.with_capacity<f32>(7u64)
+    bradii.push(0.01f32)
+    bradii.push(0.008f32)
+    bradii.push(0.005f32)
+    bradii.push(0.01f32)
+    bradii.push(0.006f32)
+    bradii.push(0.01f32)
+    bradii.push(0.004f32)
+    let boffs: Vec<u32> = Vec.with_capacity<u32>(4u64)
+    boffs.push(0u32)
+    boffs.push(2u32)
+    boffs.push(4u32)
+    boffs.push(7u32)
+    let b1 = BaHair01 {
+        pos_hash: pos_hash
+        tri_hash: tri_hash
+        points: bpoints
+        radii: bradii
+        offsets: boffs
+    }
+    let got1 = BaHair01.encode(b1)?
+    let dec1 = BaHair01.decode(exp1)?
+    let re1 = BaHair01.encode(dec1)?
+    let rt1 = re1.len() == exp1.len() && hot_byte_diff_count(re1, exp1) == 0u64
+    let ok1 = hot_finish_exact("hair_bahair01", got1, exp1, rt1)
+
+    let b2 = BaHair02 { shape: 1u8, subdivisions: 2u8, objects: Vec.new<str>() }
+    let got2 = BaHair02.encode(b2)?
+    let dec2 = BaHair02.decode(exp2)?
+    let re2 = BaHair02.encode(dec2)?
+    let rt2 = re2.len() == exp2.len() && hot_byte_diff_count(re2, exp2) == 0u64
+    let ok2 = hot_finish_exact("hair_bahair02", got2, exp2, rt2)
+
+    let geo = [0u8; 16]
+    geo[0u64] = 4u8
+    geo[8u64] = 1u8
+    let attrs: Vec<BaHairAttr> = Vec.with_capacity<BaHairAttr>(2u64)
+    let uv_vals: Vec<f32> = Vec.with_capacity<f32>(6u64)
+    uv_vals.push(0.0f32)
+    uv_vals.push(0.0f32)
+    uv_vals.push(0.5f32)
+    uv_vals.push(0.0f32)
+    uv_vals.push(1.0f32)
+    uv_vals.push(0.0f32)
+    attrs.push(BaHairAttr {
+        name: "surface_uv_coordinate"
+        per_strand: true
+        width: 2u8
+        is_uv: true
+        values: uv_vals
+    })
+    let den_vals: Vec<f32> = Vec.with_capacity<f32>(3u64)
+    den_vals.push(0.5f32)
+    den_vals.push(0.75f32)
+    den_vals.push(1.0f32)
+    attrs.push(BaHairAttr {
+        name: "fur_density"
+        per_strand: true
+        width: 1u8
+        is_uv: false
+        values: den_vals
+    })
+    let b3 = BaHair03 {
+        geometry: geo
+        points: 7u32
+        strands: 3u32
+        attrs: attrs
+    }
+    let got3 = BaHair03.encode(b3)?
+    let dec3 = BaHair03.decode(exp3)?
+    let re3 = BaHair03.encode(dec3)?
+    let rt3 = re3.len() == exp3.len() && hot_byte_diff_count(re3, exp3) == 0u64
+    let ok3 = hot_finish_exact("hair_bahair03", got3, exp3, rt3)
+    ok1 && ok2 && ok3
+}
+
+priv fn hot_groom_settle() -> Groom fails { Error } {
+    let lens: [u64; 12] = [
+        6u64, 10u64, 14u64, 18u64, 12u64, 16u64,
+        8u64, 20u64, 6u64, 12u64, 14u64, 10u64,
+    ]
+    let strands: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(12u64)
+    let s = 0u64
+    while s < 12u64 {
+        let len = lens[s]
+        let k = s.to_f32()
+        let root = [
+            -0.045f32 + 0.03f32 * (s % 4u64).to_f32(),
+            -0.04f32 + 0.04f32 * (s / 4u64).to_f32(),
+            0.072f32,
+        ]
+        let ang = k * 0.55f32 - 1.3f32
+        let dx = 0.006f32 * std.f32.cos(ang)
+        let dy = 0.006f32 * std.f32.sin(ang)
+        let pts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(len)
+        let i = 0u64
+        while i < len {
+            let fi = i.to_f32()
+            pts.push([
+                root[0u64] + dx * fi,
+                root[1u64] + dy * fi,
+                root[2u64] + 0.0015f32 * fi - 0.0002f32 * fi * fi,
+            ])
+            i += 1u64
+        }
+        strands.push(pts)
+        s += 1u64
+    }
+    Groom.from_strands(strands, 0.0005f32, 0.0001f32)?
+}
+
+priv fn hot_groom_colliders() -> Colliders fails { Error } {
+    let (hp, hf) = hot_box_mesh([0.0f32, 0.0f32, 0.0f32], [0.06f32, 0.06f32, 0.06f32])
+    let head = MeshCollider.new(move hp, move hf, false)?
+    let spheres: Vec<SphereCollider> = Vec.new<SphereCollider>()
+    spheres.push(SphereCollider.stationary([0.12f32, 0.0f32, 0.03f32], 0.03f32))
+    let capsules: Vec<CapsuleCollider> = Vec.new<CapsuleCollider>()
+    capsules.push(CapsuleCollider.stationary(
+        [-0.14f32, 0.0f32, 0.05f32],
+        [-0.14f32, 0.0f32, 0.12f32],
+        0.025f32,
+    ))
+    Colliders { spheres: spheres, capsules: capsules, mesh: .Some(head) }
+}
+
+priv fn hot_settle_params(max_steps: u32) -> SettleParams {
+    SettleParams {
+        max_steps: max_steps
+        substeps: 2u32
+        iterations: 3u32
+        dt: 1.0f32 / 30.0f32
+        damping: 10.0f32
+        tolerance: 3.0e-5f32
+        velocity_reset: false
+    }
+}
+
+priv fn hot_write_settle_report(
+    point_count: u64,
+    strand_count: u64,
+    offsets: [u32],
+    report: SettleReport,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(1u32)
+    out.push_u32_le(point_count.to_u32())
+    out.push_u32_le(strand_count.to_u32())
+    let i = 0u64
+    while i < offsets.len() {
+        out.push_u32_le(offsets[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < report.points.len() {
+        hot_put_p3(mut out, report.points[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < report.orientations.len() {
+        hot_put_p4(mut out, report.orientations[i])
+        i += 1u64
+    }
+    out.push_u32_le(report.steps)
+    out.push_byte(if report.converged { 1u8 } else { 0u8 })
+    hot_put_f32(mut out, report.max_disp)
+    hot_put_f32(mut out, report.peak_strain)
+    hot_put_f32(mut out, report.max_penetration)
+    out.push_u32_le(report.energy_history.len().to_u32())
+    i = 0u64
+    while i < report.energy_history.len() {
+        hot_put_f64(mut out, report.energy_history[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hot_check_settle_cpu(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let exp = hot_load(dir, "hair_groom_settle_cpu.bin")?
+    let groom = hot_groom_settle()?
+    let point_count = groom.point_count()
+    let strand_count = groom.strand_count()
+    let offsets = groom.offsets.clone()
+    let settings = GroomSettings.default()
+    settings.substeps = 2u32
+    settings.iterations = 3u32
+    let params = hot_settle_params(40u32)
+    let colliders = hot_groom_colliders()?
+    let input = StepInput.new(move colliders)
+    let report = settle_cpu(groom, settings, input, params)?
+    let got = hot_write_settle_report(point_count, strand_count, offsets, report)
+    hot_cmp_settle("hair_groom_settle_cpu", got, exp, 0.00001f64)
+}
+
+priv fn hot_force_fields() -> Vec<ForceField> {
+    let fields: Vec<ForceField> = Vec.with_capacity<ForceField>(3u64)
+    fields.push(ForceField {
+        kind: ForceFieldKind.Directional
+        position: [0.0f32, 0.0f32, 0.0f32]
+        direction: [0.0f32, 0.0f32, 1.0f32]
+        strength: 1.5f32
+        radius: 0.5f32
+    })
+    fields.push(ForceField {
+        kind: ForceFieldKind.Vortex
+        position: [0.0f32, 0.0f32, 0.05f32]
+        direction: [0.0f32, 0.0f32, 1.0f32]
+        strength: 2.0f32
+        radius: 0.4f32
+    })
+    fields.push(ForceField {
+        kind: ForceFieldKind.Point
+        position: [0.05f32, 0.0f32, 0.10f32]
+        direction: [0.0f32, 0.0f32, 0.0f32]
+        strength: 1.0f32
+        radius: 0.3f32
+    })
+    fields
+}
+
+priv fn hot_wind_turn_groom() -> Groom fails { Error } {
+    let groom = hot_groom_settle()?
+    let n = groom.strand_count()
+    let clump_ids: Vec<u32> = Vec.with_capacity<u32>(n)
+    let part_ids: Vec<u32> = Vec.with_capacity<u32>(n)
+    let scales: Vec<f32> = Vec.with_capacity<f32>(n)
+    let pops: Vec<f32> = Vec.with_capacity<f32>(n)
+    let s = 0u64
+    while s < n {
+        clump_ids.push((s % 3u64).to_u32())
+        part_ids.push((s % 2u64).to_u32())
+        scales.push(0.8f32 + 0.1f32 * (s % 4u64).to_f32())
+        pops.push(1.0f32 + 0.2f32 * (s % 3u64).to_f32())
+        s += 1u64
+    }
+    groom.clump_ids = clump_ids
+    groom.part_ids = part_ids
+    groom.stiffness_scale = scales
+    groom.population = pops
+    groom
+}
+
+priv fn hot_wind_settings() -> GroomSettings {
+    let settings = GroomSettings.default()
+    settings.substeps = 3u32
+    settings.iterations = 4u32
+    settings.wind = [2.0f32, 0.3f32, 0.0f32]
+    settings.wind_turbulence = 0.5f32
+    settings.wind_frequency = 2.0f32
+    settings.wind_speed = 3.0f32
+    settings.interaction = InteractionParams {
+        cell_size: 0.015f32
+        grid_buckets: 0u32
+        repulsion: 1.0f32
+        target_density: 1.0f32
+        friction: 0.5f32
+        clump: 0.2f32
+        cohesion: 0.05f32
+        self_contact: true
+        contact_radius: 0.001f32
+    }
+    settings
+}
+
+priv fn hot_turn_rigid(f: u32) -> RigidFrame {
+    let angle = (f.to_f32() * 7.5f32) * (std.f32.PI / 180.0f32)
+    let half = angle * 0.5f32
+    RigidFrame {
+        origin: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, std.f32.sin(half), std.f32.cos(half)]
+    }
+}
+
+priv fn hot_check_wind_turn_cpu(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let exp = hot_load(dir, "hair_groom_wind_turn_cpu.bin")?
+    let groom = hot_wind_turn_groom()?
+    let point_count = groom.point_count()
+    let strand_count = groom.strand_count()
+    let offsets = groom.offsets.clone()
+    let settings = hot_wind_settings()
+    let cpu = CpuGroomSolver.new(groom, settings, RigidFrame.default(), .None)?
+    let fields = hot_force_fields()
+    let out = std.bytes.Bytes.with_capacity(10696u64)
+    out.push_u32_le(6u32)
+    out.push_u32_le(point_count.to_u32())
+    out.push_u32_le(strand_count.to_u32())
+    let i = 0u64
+    while i < offsets.len() {
+        out.push_u32_le(offsets[i])
+        i += 1u64
+    }
+    let f = 1u32
+    while f <= 6u32 {
+        let colliders = hot_groom_colliders()?
+        let input = StepInput.new(move colliders)
+        input.rigid = hot_turn_rigid(f)
+        input.force_fields = fields.clone()
+        input.wind = .Some([2.0f32, 0.3f32, 0.0f32])
+        let fr = cpu.step(input)?
+        let pi = 0u64
+        while pi < fr.points.len() {
+            hot_put_p3(mut out, fr.points[pi])
+            pi += 1u64
+        }
+        let d = fr.diagnostics
+        hot_put_f32(mut out, d.peak_strain)
+        hot_put_f32(mut out, d.max_penetration)
+        hot_put_f32(mut out, d.max_disp)
+        hot_put_f32(mut out, d.max_speed)
+        out.push_u32_le(d.contacts)
+        f += 1u32
+    }
+    let got = std.bytes.Bytes.into_vec(move out)
+    // Rust arm64 vs x86_64 CPU goldens differ by 1.29e-5 (rms 2.66e-7) from libm/SIMD rounding.
+    hot_cmp_wind_turn("hair_groom_wind_turn_cpu", got, exp, 0.000025f64)
+}
+
+priv fn hot_build_interp() -> (Groom, Vec<[f32; 3]>, SkinMesh, Vec<FurLayer>, SurfaceMaps) fails { Error } {
+    let (sp, sf) = hot_box_mesh([0.0f32, 0.0f32, 0.0f32], [0.06f32, 0.06f32, 0.06f32])
+    let skin = SkinMesh.new(move sp, move sf)?
+    let strands: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(6u64)
+    let s = 0u64
+    while s < 6u64 {
+        let ang = s.to_f32() * std.f32.TAU / 6.0f32
+        let rx = 0.03f32 * std.f32.cos(ang)
+        let ry = 0.03f32 * std.f32.sin(ang)
+        let pts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(5u64)
+        let i = 0u64
+        while i < 5u64 {
+            let fi = i.to_f32()
+            pts.push([
+                rx * (1.0f32 + 0.08f32 * fi),
+                ry * (1.0f32 + 0.08f32 * fi),
+                0.062f32 + 0.018f32 * fi,
+            ])
+            i += 1u64
+        }
+        strands.push(pts)
+        s += 1u64
+    }
+    let groom = Groom.from_strands(strands, 0.0005f32, 0.0001f32)?
+    let guide_points = groom.points.clone()
+    let l0 = FurLayer.undercoat(12u32)
+    l0.clump = 0.35f32
+    l0.clump_power = 1.4f32
+    l0.curl_amplitude = 0.0006f32
+    l0.curl_frequency = 2.5f32
+    l0.kink_amplitude = 0.001f32
+    l0.kink_frequency = 4.0f32
+    l0.frizz = 0.0008f32
+    l0.max_guides = 3u32
+    l0.seed = 0x51A70011u64
+    let l1 = FurLayer.guard(12u32)
+    l1.clump = 0.5f32
+    l1.clump_power = 1.6f32
+    l1.curl_amplitude = 0.0012f32
+    l1.curl_frequency = 1.8f32
+    l1.kink_amplitude = 0.0f32
+    l1.kink_frequency = 0.0f32
+    l1.frizz = 0.0006f32
+    l1.max_guides = 2u32
+    l1.seed = 0x51A70022u64
+    let layers: Vec<FurLayer> = Vec.with_capacity<FurLayer>(2u64)
+    layers.push(l0)
+    layers.push(l1)
+    let maps = SurfaceMaps.default()
+    (groom, guide_points, skin, layers, maps)
+}
+
+priv fn hot_write_curves(c: ChildCurves, lifted: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(c.strand_count().to_u32())
+    out.push_u32_le(c.point_count().to_u32())
+    out.push_u32_le(c.offsets.len().to_u32())
+    let i = 0u64
+    while i < c.offsets.len() {
+        out.push_u32_le(c.offsets[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < c.points.len() {
+        hot_put_p3(mut out, c.points[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < c.radii.len() {
+        hot_put_f32(mut out, c.radii[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < c.surface_uv.len() {
+        hot_put_p2(mut out, c.surface_uv[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < c.layer_ids.len() {
+        out.push_u32_le(c.layer_ids[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < c.part_ids.len() {
+        out.push_u32_le(c.part_ids[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < c.random.len() {
+        hot_put_f32(mut out, c.random[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < c.root_tris.len() {
+        out.push_u32_le(c.root_tris[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < c.root_bary.len() {
+        hot_put_p2(mut out, c.root_bary[i])
+        i += 1u64
+    }
+    out.push_u32_le(lifted)
+    i = 0u64
+    while i < c.points.len() {
+        hot_put_p3(mut out, c.points[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hot_check_interp_cpu(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let exp = hot_load(dir, "hair_interp_cpu.bin")?
+    let (groom, guide_points, skin, layers, maps) = hot_build_interp()?
+    let curves = interpolate_children_cpu(groom, guide_points, skin, maps, layers)?
+    let clamped = curves.clone()
+    let lifted = clamp_children_outside_skin(mut clamped, skin, 0.001f32, 0.02f32)?
+    let got = hot_write_curves(clamped, lifted.to_u32())
+    hot_cmp_interp("hair_interp_cpu", got, exp, 0.00001f64)
+}
+
+priv fn hot_run_cpu_oracle() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir_opt = hot_oracle_dir()
+    let dir = match dir_opt {
+        .Some(d) => d
+        .None => return
+    }
+    let all_ok = true
+    let ok_geom = try { hot_check_geom(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_geom: ${e.message()}")
+            false
+        }
+    }
+    if !ok_geom { all_ok = false }
+    let ok_pc2 = try { hot_check_pc2(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_pc2: ${e.message()}")
+            false
+        }
+    }
+    if !ok_pc2 { all_ok = false }
+    let ok_bahair = try { hot_check_bahair(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_bahair: ${e.message()}")
+            false
+        }
+    }
+    if !ok_bahair { all_ok = false }
+    let ok_settle = try { hot_check_settle_cpu(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_groom_settle_cpu: ${e.message()}")
+            false
+        }
+    }
+    if !ok_settle { all_ok = false }
+    let ok_wind = try { hot_check_wind_turn_cpu(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_groom_wind_turn_cpu: ${e.message()}")
+            false
+        }
+    }
+    if !ok_wind { all_ok = false }
+    let ok_interp = try { hot_check_interp_cpu(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_interp_cpu: ${e.message()}")
+            false
+        }
+    }
+    if !ok_interp { all_ok = false }
+    if !all_ok { assert false }
+}
+
+// ---------------------------------------------------------------------------
+// GPU oracle scenarios
+// ---------------------------------------------------------------------------
+
+priv fn hot_guide_set() -> Vec<Guide> {
+    let out: Vec<Guide> = Vec.with_capacity<Guide>(4u64)
+    let k = 0u64
+    while k < 4u64 {
+        let kf = k.to_f32()
+        let pts: [[f32; 3]; 33] = [[0.0f32, 0.0f32, 0.0f32]; 33]
+        let roll: [f32; 32] = [0.0f32; 32]
+        let i = 0u64
+        while i < 33u64 {
+            let f = i.to_f32()
+            pts[i] = [
+                (kf - 1.5f32) * 0.015f32 + 0.004f32 * std.f32.sin(0.3f32 * f + kf),
+                0.002f32 * std.f32.sin(0.2f32 * f + kf),
+                -0.008f32 * f,
+            ]
+            i += 1u64
+        }
+        i = 0u64
+        while i < 32u64 {
+            roll[i] = 0.04f32 * ((i + k) % 3u64).to_f32() - 0.03f32
+            i += 1u64
+        }
+        out.push(Guide.new(pts, roll))
+        k += 1u64
+    }
+    out
+}
+
+priv fn hot_check_rods_gpu(dir: str) -> bool needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let exp = hot_load(dir, "hair_rods.bin")?
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let guides = hot_guide_set()
+    let total = guides.len() * 33u64
+    let settings = Settings.default()
+    let pose0 = Pose.default()
+    let sph = Vec.new<[f32; 4]>()
+    sph.push([0.04f32, 0.0f32, -0.18f32, 0.02f32])
+    pose0.spheres = sph
+    pose0.wind = [1.0f32, 0.0f32, 0.0f32]
+    let solver = Solver.new(mut runner, mut cache, guides, pose0, settings)?
+    let out = std.bytes.Bytes.with_capacity(12896u64)
+    out.push_u32_le(6u32)
+    out.push_u32_le(total.to_u32())
+    let f = 1u32
+    while f <= 6u32 {
+        let pose = pose0.clone()
+        let sphf = Vec.new<[f32; 4]>()
+        let ff = f.to_f32()
+        sphf.push([0.04f32 - 0.002f32 * ff, 0.0005f32 * ff, -0.18f32 + 0.004f32 * ff, 0.02f32])
+        pose.spheres = sphf
+        pose.wind = [1.0f32 + 0.1f32 * ff, 0.0f32, 0.0f32]
+        let frame = solver.measure(mut runner, pose, .None)?
+        if frame.vertices.len() != total {
+            fail err_gpu("hair_rods: vertex count ${frame.vertices.len()} expected ${total}")
+        }
+        let vi = 0u64
+        while vi < frame.vertices.len() {
+            hot_put_p4(mut out, frame.vertices[vi])
+            vi += 1u64
+        }
+        let d = frame.diagnostics
+        hot_put_f32(mut out, d.peak_strain)
+        hot_put_f32(mut out, d.peak_residual)
+        hot_put_f32(mut out, d.penetration)
+        hot_put_f32(mut out, d.max_speed)
+        out.push_u32_le(d.contacts)
+        out.push_u32_le(d.iterations)
+        out.push_u32_le(d.substeps)
+        out.push_u64_le(d.projections)
+        f += 1u32
+    }
+    Solver.destroy(move solver, mut runner)
+    let got = std.bytes.Bytes.into_vec(move out)
+    hot_cmp_rods(got, exp)
+}
+
+priv fn hot_check_settle_gpu(dir: str) -> bool needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let exp = hot_load(dir, "hair_groom_settle_gpu.bin")?
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let groom = hot_groom_settle()?
+    let point_count = groom.point_count()
+    let strand_count = groom.strand_count()
+    let offsets = groom.offsets.clone()
+    let settings = GroomSettings.default()
+    settings.substeps = 2u32
+    settings.iterations = 3u32
+    let params = hot_settle_params(40u32)
+    let colliders = hot_groom_colliders()?
+    let input = StepInput.new(move colliders)
+    let report = settle_gpu(mut runner, mut cache, groom, settings, input, params)?
+    let got = hot_write_settle_report(point_count, strand_count, offsets, report)
+    hot_cmp_settle("hair_groom_settle_gpu", got, exp, 0.0001f64)
+}
+
+priv fn hot_check_long_gpu(dir: str) -> bool needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let exp = hot_load(dir, "hair_groom_long_gpu.bin")?
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let strands: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(2u64)
+    let pts70: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(70u64)
+    let i = 0u64
+    while i < 70u64 {
+        let fi = i.to_f32()
+        pts70.push([0.0025f32 * fi, 0.0004f32 * fi, 0.080f32 + 0.0001f32 * fi])
+        i += 1u64
+    }
+    strands.push(pts70)
+    let pts12: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(12u64)
+    i = 0u64
+    while i < 12u64 {
+        let fi = i.to_f32()
+        pts12.push([-0.02f32 - 0.004f32 * fi, 0.005f32 * fi, 0.075f32])
+        i += 1u64
+    }
+    strands.push(pts12)
+    let groom = Groom.from_strands(strands, 0.0005f32, 0.0001f32)?
+    let point_count = groom.point_count()
+    let strand_count = groom.strand_count()
+    let offsets = groom.offsets.clone()
+    let settings = GroomSettings.default()
+    settings.substeps = 2u32
+    settings.iterations = 3u32
+    let params = hot_settle_params(200u32)
+    let colliders = hot_groom_colliders()?
+    let input = StepInput.new(move colliders)
+    let report = settle_gpu(mut runner, mut cache, groom, settings, input, params)?
+    let got = hot_write_settle_report(point_count, strand_count, offsets, report)
+    hot_cmp_settle("hair_groom_long_gpu", got, exp, 0.0001f64)
+}
+
+priv fn hot_check_wind_turn_gpu(dir: str) -> bool needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let exp = hot_load(dir, "hair_groom_wind_turn_gpu.bin")?
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let groom = hot_wind_turn_groom()?
+    let point_count = groom.point_count()
+    let strand_count = groom.strand_count()
+    let offsets = groom.offsets.clone()
+    let settings = hot_wind_settings()
+    let gpu = GroomSolver.new(mut runner, mut cache, groom, settings, RigidFrame.default(), .None)?
+    let fields = hot_force_fields()
+    let out = std.bytes.Bytes.with_capacity(10696u64)
+    out.push_u32_le(6u32)
+    out.push_u32_le(point_count.to_u32())
+    out.push_u32_le(strand_count.to_u32())
+    let i = 0u64
+    while i < offsets.len() {
+        out.push_u32_le(offsets[i])
+        i += 1u64
+    }
+    let f = 1u32
+    while f <= 6u32 {
+        let colliders = hot_groom_colliders()?
+        let input = StepInput.new(move colliders)
+        input.rigid = hot_turn_rigid(f)
+        input.force_fields = fields.clone()
+        input.wind = .Some([2.0f32, 0.3f32, 0.0f32])
+        let fr = gpu.step(mut runner, input)?
+        let pi = 0u64
+        while pi < fr.points.len() {
+            hot_put_p3(mut out, fr.points[pi])
+            pi += 1u64
+        }
+        let d = fr.diagnostics
+        hot_put_f32(mut out, d.peak_strain)
+        hot_put_f32(mut out, d.max_penetration)
+        hot_put_f32(mut out, d.max_disp)
+        hot_put_f32(mut out, d.max_speed)
+        out.push_u32_le(d.contacts)
+        f += 1u32
+    }
+    GroomSolver.destroy(move gpu, mut runner)
+    let got = std.bytes.Bytes.into_vec(move out)
+    hot_cmp_wind_turn("hair_groom_wind_turn_gpu", got, exp, 0.0001f64)
+}
+
+priv fn hot_check_interp_gpu(dir: str) -> bool needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let exp = hot_load(dir, "hair_interp_gpu.bin")?
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let (groom, guide_points, skin, layers, maps) = hot_build_interp()?
+    let curves = interpolate_children_gpu(mut runner, mut cache, groom, guide_points, skin, maps, layers)?
+    let clamped = curves.clone()
+    let lifted = clamp_children_outside_skin(mut clamped, skin, 0.001f32, 0.02f32)?
+    let got = hot_write_curves(clamped, lifted.to_u32())
+    hot_cmp_interp("hair_interp_gpu", got, exp, 0.00001f64)
+}
+
+// ---------------------------------------------------------------------------
+// Suite entry points and OS wrappers
+// ---------------------------------------------------------------------------
+
+priv fn hot_cpu_suite() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    hot_run_cpu_oracle()
+}
+
+priv fn hot_rods_suite() needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir_opt = hot_oracle_dir()
+    let dir = match dir_opt {
+        .Some(d) => d
+        .None => return
+    }
+    let ok = try { hot_check_rods_gpu(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_rods: ${e.message()}")
+            false
+        }
+    }
+    if !ok { assert false }
+}
+
+priv fn hot_settle_gpu_suite() needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir_opt = hot_oracle_dir()
+    let dir = match dir_opt {
+        .Some(d) => d
+        .None => return
+    }
+    let ok = try { hot_check_settle_gpu(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_groom_settle_gpu: ${e.message()}")
+            false
+        }
+    }
+    if !ok { assert false }
+}
+
+priv fn hot_long_gpu_suite() needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir_opt = hot_oracle_dir()
+    let dir = match dir_opt {
+        .Some(d) => d
+        .None => return
+    }
+    let ok = try { hot_check_long_gpu(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_groom_long_gpu: ${e.message()}")
+            false
+        }
+    }
+    if !ok { assert false }
+}
+
+priv fn hot_wind_turn_gpu_suite() needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir_opt = hot_oracle_dir()
+    let dir = match dir_opt {
+        .Some(d) => d
+        .None => return
+    }
+    let ok = try { hot_check_wind_turn_gpu(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_groom_wind_turn_gpu: ${e.message()}")
+            false
+        }
+    }
+    if !ok { assert false }
+}
+
+priv fn hot_interp_gpu_suite() needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir_opt = hot_oracle_dir()
+    let dir = match dir_opt {
+        .Some(d) => d
+        .None => return
+    }
+    let ok = try { hot_check_interp_gpu(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("ORACLE ERR hair_interp_gpu: ${e.message()}")
+            false
+        }
+    }
+    if !ok { assert false }
+}
+
+test "hair oracle cpu parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        hot_cpu_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: hair oracle rods" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        hot_rods_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: hair oracle rods" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hot_rods_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: hair oracle rods" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hot_rods_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: hair oracle settle gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        hot_settle_gpu_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: hair oracle settle gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hot_settle_gpu_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: hair oracle settle gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hot_settle_gpu_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: hair oracle long gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        hot_long_gpu_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: hair oracle long gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hot_long_gpu_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: hair oracle long gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hot_long_gpu_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: hair oracle wind turn gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        hot_wind_turn_gpu_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: hair oracle wind turn gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hot_wind_turn_gpu_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: hair oracle wind turn gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hot_wind_turn_gpu_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: hair oracle interp gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        hot_interp_gpu_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: hair oracle interp gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hot_interp_gpu_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: hair oracle interp gpu" {
+    let require_gpu = provide { std.sys.SystemEnv } { hot_env_flag("BLOOD_REQUIRE_GPU") }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    let oracle_dir = provide { std.sys.SystemEnv, std.sys.SystemStdio } { hot_oracle_dir() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    if oracle_dir.is_none() { return }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            hot_interp_gpu_suite()
+        }
+    }
+}

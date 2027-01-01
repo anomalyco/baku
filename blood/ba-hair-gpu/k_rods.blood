@@ -1,0 +1,970 @@
+namespace ba_hair_gpu
+
+// Hair guide rods. One workgroup lane per material interval holds the guide
+// chain; the scatter kernel deposits interval mass, impulse and area into the
+// tetrahedral grid, and the solve kernel runs the implicit stretch, curvature
+// and moving contact system with exact cyclic reduction for the stretch block.
+//
+// RodsStep uniform (72 words): 0 old_q, 4 new_q, 8 anchor, 12 delta, 16 air,
+// 20 gravity, 24 load, 28 drag, 32 surface, 36 slip, 40 grid, 44 ramp,
+// 48 wall, 52 wall_v, 56 load_axis, 60 info (u32), 64 flags (u32),
+// 68 dispatch (u32). Buffer slots: element RO_F32(0), response RO_F32(1),
+// field RO_F32(2), spheres RO_F32(3); state RW_F32(0), result RW_F32(1),
+// grid RW_U32(0) only (two's-complement atomics on the five signed cells).
+
+priv struct kr_Stencil {
+    priv key: U4,
+    priv w: S4
+}
+
+priv struct kr_Touch {
+    priv gap: graphics.shaders.Scalar,
+    priv n: S3,
+    priv v: S3
+}
+
+priv fn kr_u4_at(v: U4, k: u32) -> graphics.shaders.Uint {
+    if k == 0u32 {
+        return v.x
+    }
+    if k == 1u32 {
+        return v.y
+    }
+    if k == 2u32 {
+        return v.z
+    }
+    return v.w
+}
+
+priv fn kr_s4_at(v: S4, k: u32) -> graphics.shaders.Scalar {
+    if k == 0u32 {
+        return v.x
+    }
+    if k == 1u32 {
+        return v.y
+    }
+    if k == 2u32 {
+        return v.z
+    }
+    return v.w
+}
+
+priv fn kr_v3_add(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return s3(a.x.add(b.x), a.y.add(b.y), a.z.add(b.z))
+}
+
+priv fn kr_v3_sub(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return s3(a.x.sub(b.x), a.y.sub(b.y), a.z.sub(b.z))
+}
+
+priv fn kr_v3_scale(a: S3, k: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return s3(a.x.mul(k), a.y.mul(k), a.z.mul(k))
+}
+
+priv fn kr_v3_div_s(a: S3, k: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return s3(a.x.div(k), a.y.div(k), a.z.div(k))
+}
+
+priv fn kr_v3_dot(a: S3, b: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    return a.x.mul(b.x).add(a.y.mul(b.y)).add(a.z.mul(b.z))
+}
+
+priv fn kr_v3_cross(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return s3(
+        a.y.mul(b.z).sub(a.z.mul(b.y)),
+        a.z.mul(b.x).sub(a.x.mul(b.z)),
+        a.x.mul(b.y).sub(a.y.mul(b.x)),
+    )
+}
+
+priv fn kr_v3_len(a: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    return kr_v3_dot(a, a).sqrt()
+}
+
+priv fn kr_v3_normalize(a: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let inv = s_rsqrt(kr_v3_dot(a, a))
+    return kr_v3_scale(a, inv)
+}
+
+priv fn kr_v3_floor(a: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return s3(a.x.floor(), a.y.floor(), a.z.floor())
+}
+
+priv fn kr_v3_fract(a: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return s3(a.x.fract(), a.y.fract(), a.z.fract())
+}
+
+priv fn kr_v3_mix(a: S3, b: S3, t: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return s3(a.x.mix(b.x, t), a.y.mix(b.y, t), a.z.mix(b.z, t))
+}
+
+priv fn kr_v3_select(c: graphics.shaders.Bool, t: S3, f: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return s3(s_select(c, t.x, f.x), s_select(c, t.y, f.y), s_select(c, t.z, f.z))
+}
+
+priv fn kr_v4_dot(a: S4, b: S4) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    return a.x.mul(b.x).add(a.y.mul(b.y)).add(a.z.mul(b.z)).add(a.w.mul(b.w))
+}
+
+priv fn kr_v4_scale(a: S4, k: graphics.shaders.Scalar) -> S4 needs { graphics.shaders.ComputeBuild } {
+    return s4(a.x.mul(k), a.y.mul(k), a.z.mul(k), a.w.mul(k))
+}
+
+priv fn kr_v4_unit(a: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    return kr_v4_scale(a, s_rsqrt(kr_v4_dot(a, a)))
+}
+
+priv fn kr_v4_xyz(a: S4) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return s3(a.x, a.y, a.z)
+}
+
+priv fn kr_v4_mix(a: S4, b: S4, t: graphics.shaders.Scalar) -> S4 needs { graphics.shaders.ComputeBuild } {
+    return s4(a.x.mix(b.x, t), a.y.mix(b.y, t), a.z.mix(b.z, t), a.w.mix(b.w, t))
+}
+
+priv fn kr_v4_select(c: graphics.shaders.Bool, t: S4, f: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    return s4(s_select(c, t.x, f.x), s_select(c, t.y, f.y), s_select(c, t.z, f.z), s_select(c, t.w, f.w))
+}
+
+priv fn kr_v4_max(a: S4, b: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    return s4(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z), a.w.max(b.w))
+}
+
+priv fn kr_loc3(x: S3) -> graphics.shaders.LocalArrayF32 needs { graphics.shaders.ComputeBuild } {
+    let a = graphics.shaders.local_array_f32(3u32)
+    a.store(su(0u32), x.x)
+    a.store(su(1u32), x.y)
+    a.store(su(2u32), x.z)
+    return a
+}
+
+priv fn kr_get3(a: graphics.shaders.LocalArrayF32) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return s3(a.load(su(0u32)), a.load(su(1u32)), a.load(su(2u32)))
+}
+
+priv fn kr_set3(a: graphics.shaders.LocalArrayF32, v: S3) needs { graphics.shaders.ComputeBuild } {
+    a.store(su(0u32), v.x)
+    a.store(su(1u32), v.y)
+    a.store(su(2u32), v.z)
+}
+
+priv fn kr_loc4(x: S4) -> graphics.shaders.LocalArrayF32 needs { graphics.shaders.ComputeBuild } {
+    let a = graphics.shaders.local_array_f32(4u32)
+    a.store(su(0u32), x.x)
+    a.store(su(1u32), x.y)
+    a.store(su(2u32), x.z)
+    a.store(su(3u32), x.w)
+    return a
+}
+
+priv fn kr_get4(a: graphics.shaders.LocalArrayF32) -> S4 needs { graphics.shaders.ComputeBuild } {
+    return s4(a.load(su(0u32)), a.load(su(1u32)), a.load(su(2u32)), a.load(su(3u32)))
+}
+
+priv fn kr_set4(a: graphics.shaders.LocalArrayF32, v: S4) needs { graphics.shaders.ComputeBuild } {
+    a.store(su(0u32), v.x)
+    a.store(su(1u32), v.y)
+    a.store(su(2u32), v.z)
+    a.store(su(3u32), v.w)
+}
+
+priv fn kr_sh_load4(sh: graphics.shaders.SharedF32, index: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let base = index.mul(su(4u32))
+    return s4(
+        sh.load(base),
+        sh.load(base.add(su(1u32))),
+        sh.load(base.add(su(2u32))),
+        sh.load(base.add(su(3u32))),
+    )
+}
+
+priv fn kr_sh_store4(sh: graphics.shaders.SharedF32, index: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    let base = index.mul(su(4u32))
+    sh.store(base, v.x)
+    sh.store(base.add(su(1u32)), v.y)
+    sh.store(base.add(su(2u32)), v.z)
+    sh.store(base.add(su(3u32)), v.w)
+}
+
+priv fn kr_ro_f(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    return graphics.shaders.load_at(slot, idx)
+}
+
+priv fn kr_rw_f_load(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    return graphics.shaders.rw_buffer_f32(slot).load(idx)
+}
+
+priv fn kr_rw_f_store(slot: u32, idx: graphics.shaders.Uint, v: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.rw_buffer_f32(slot).store(idx, v)
+}
+
+priv fn kr_grid_load(idx: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    return graphics.shaders.rw_buffer_u32(0u32).atomic_load(idx)
+}
+
+priv fn kr_grid_store(idx: graphics.shaders.Uint, v: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.rw_buffer_u32(0u32).atomic_store(idx, v)
+}
+
+priv fn kr_grid_add(idx: graphics.shaders.Uint, v: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    return graphics.shaders.rw_buffer_u32(0u32).atomic_add(idx, v)
+}
+
+priv fn kr_grid_max(idx: graphics.shaders.Uint, v: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    return graphics.shaders.rw_buffer_u32(0u32).atomic_max(idx, v)
+}
+
+priv fn kr_unit(x: S3, alt: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let d = kr_v3_dot(x, x)
+    let inv = s_rsqrt(d.max(sf(1.0e-30f32)))
+    return s3_select(d.gt(sf(1.0e-19f32)), kr_v3_scale(x, inv), alt)
+}
+
+priv fn kr_qmul(a: S4, b: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let av = kr_v4_xyz(a)
+    let bv = kr_v4_xyz(b)
+    let xyz = kr_v3_add(kr_v3_add(kr_v3_scale(bv, a.w), kr_v3_scale(av, b.w)), kr_v3_cross(av, bv))
+    let w = a.w.mul(b.w).sub(kr_v3_dot(av, bv))
+    return s4(xyz.x, xyz.y, xyz.z, w)
+}
+
+priv fn kr_rotate(q: S4, x: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let qv = kr_v4_xyz(q)
+    let inner = kr_v3_add(kr_v3_cross(qv, x), kr_v3_scale(x, q.w))
+    let turned = kr_v3_cross(qv, inner)
+    return kr_v3_add(x, kr_v3_scale(turned, sf(2.0f32)))
+}
+
+priv fn kr_swing(q: S4, d: S3) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let v = kr_rotate(q, s3(sf(0.0f32), sf(0.0f32), sf(1.0f32)))
+    let c = kr_v3_cross(v, d)
+    let sn = kr_v3_len(c)
+    let dotv = kr_v3_dot(v, d)
+    let out = kr_loc4(q)
+    graphics.shaders.begin_if(sn.lt(sf(1.0e-7f32)))
+        graphics.shaders.begin_if(dotv.ge(sf(0.0f32)))
+            kr_set4(out, q)
+        graphics.shaders.begin_else()
+            kr_set4(out, kr_qmul(q, s4(sf(1.0f32), sf(0.0f32), sf(0.0f32), sf(0.0f32))))
+        graphics.shaders.end_if()
+    graphics.shaders.begin_else()
+        let a = sf(0.5f32).mul(s_atan2(sn, dotv))
+        let sa = a.sin()
+        let ca = a.cos()
+        let inv_sn = sa.div(sn)
+        let turn = s4(c.x.mul(inv_sn), c.y.mul(inv_sn), c.z.mul(inv_sn), ca)
+        kr_set4(out, kr_v4_unit(kr_qmul(turn, q)))
+    graphics.shaders.end_if()
+    return kr_get4(out)
+}
+
+priv fn kr_stencil(mid: S3) -> kr_Stencil needs { graphics.shaders.ComputeBuild } {
+    let ramp_x = p_f(44u32)
+    let grid_x = p_f(40u32)
+    let moved = kr_v3_scale(p_s3(12u32), ramp_x)
+    let scaled = kr_v3_div_s(kr_v3_sub(mid, moved), grid_x)
+    let p = kr_v3_add(scaled, s3_splat(sf(15.5f32)))
+    let fl = kr_v3_floor(p)
+    let fr = kr_v3_fract(p)
+    let dx = fl.x.to_int()
+    let dy = fl.y.to_int()
+    let dz = fl.z.to_int()
+    let bad_d = dx.lt(si(0)).or(dy.lt(si(0))).or(dz.lt(si(0))).or(dx.gt(si(30))).or(dy.gt(si(30))).or(dz.gt(si(30)))
+    let k0 = graphics.shaders.local_u32(su(32768u32))
+    let k1 = graphics.shaders.local_u32(su(32768u32))
+    let k2 = graphics.shaders.local_u32(su(32768u32))
+    let k3 = graphics.shaders.local_u32(su(32768u32))
+    let w0 = graphics.shaders.local_f32(sf(0.0f32))
+    let w1 = graphics.shaders.local_f32(sf(0.0f32))
+    let w2 = graphics.shaders.local_f32(sf(0.0f32))
+    let w3 = graphics.shaders.local_f32(sf(0.0f32))
+    graphics.shaders.begin_if(bad_d.not())
+        let iv = dx.add(dy.mul(si(32i32))).add(dz.mul(si(1024i32))).to_uint()
+        let hi = fr.x.max(fr.y.max(fr.z))
+        let lo = fr.x.min(fr.y.min(fr.z))
+        let midf = fr.x.add(fr.y).add(fr.z).sub(hi).sub(lo)
+        let a = u_select(hi.eq(fr.x), su(1u32), u_select(hi.eq(fr.y), su(32u32), su(1024u32)))
+        let b = u_select(lo.eq(fr.z), su(1024u32), u_select(lo.eq(fr.y), su(32u32), su(1u32)))
+        k0.set(iv)
+        k1.set(iv.add(a))
+        k2.set(iv.add(su(1057u32)).sub(b))
+        k3.set(iv.add(su(1057u32)))
+        w0.set(sf(1.0f32).sub(hi))
+        w1.set(hi.sub(midf))
+        w2.set(midf.sub(lo))
+        w3.set(lo)
+    graphics.shaders.end_if()
+    return kr_Stencil {
+        key: u4(k0.get(), k1.get(), k2.get(), k3.get()),
+        w: s4(w0.get(), w1.get(), w2.get(), w3.get()),
+    }
+}
+
+priv fn kr_slip_delta(u: S3, beta: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let lu = kr_v3_len(u)
+    let root = sf(1.0f32).add(sf(4.0f32).mul(p_f(19u32)).mul(beta).mul(lu)).sqrt()
+    let factor = sf(1.0f32).sub(sf(2.0f32).div(sf(1.0f32).add(root)))
+    return kr_v3_scale(u, factor)
+}
+
+priv fn kr_resistance(t: S3, u: S3, chi: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let parallel = kr_v3_scale(t, kr_v3_dot(u, t))
+    let first = kr_slip_delta(parallel, p_f(29u32).mul(chi))
+    let second = kr_slip_delta(kr_v3_sub(u, parallel), p_f(28u32).mul(chi))
+    return kr_v3_add(first, second)
+}
+
+priv fn kr_field_sample(p: S3, offset: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let outx = graphics.shaders.local_f32(sf(-1000.0f32))
+    let outy = graphics.shaders.local_f32(sf(0.0f32))
+    let outz = graphics.shaders.local_f32(sf(0.0f32))
+    let outw = graphics.shaders.local_f32(sf(0.0f32))
+    let surf = p_s4(32u32)
+    let uvx = p.x.sub(surf.x).mul(surf.z)
+    let uvy = p.z.sub(surf.y).mul(surf.z)
+    let ix = uvx.floor().to_int()
+    let iy = uvy.floor().to_int()
+    let fx = p_u(64u32).to_int()
+    let fy = p_u(65u32).to_int()
+    let bad = ix.lt(si(0)).or(iy.lt(si(0))).or(ix.add(si(1)).ge(fx)).or(iy.add(si(1)).ge(fy))
+    let wx = uvx.fract()
+    let wy = uvy.fract()
+    graphics.shaders.begin_if(bad.not())
+        let j = offset.add(iy.to_uint().mul(p_u(64u32))).add(ix.to_uint())
+        let jw = j.mul(su(4u32))
+        let step4 = p_u(64u32).mul(su(4u32))
+        let a = kr_ro_f(2u32, jw)
+        let b = kr_ro_f(2u32, jw.add(su(4u32)))
+        let c = kr_ro_f(2u32, jw.add(step4))
+        let d = kr_ro_f(2u32, jw.add(step4).add(su(4u32)))
+        let mn = a.min(b).min(c.min(d))
+        graphics.shaders.begin_if(mn.ge(sf(-500.0f32)))
+            let y = a.mix(b, wx).mix(c.mix(d, wx), wy)
+            outx.set(y)
+            outy.set(b.sub(a).mix(d.sub(c), wy).mul(surf.z))
+            outz.set(c.sub(a).mix(d.sub(b), wx).mul(surf.z))
+            outw.set(j.sub(offset).to_f32())
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    return s4(outx.get(), outy.get(), outz.get(), outw.get())
+}
+
+priv fn kr_tangent(a: S3, n: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    return kr_v3_sub(a, kr_v3_scale(n, kr_v3_dot(n, a)))
+}
+
+priv fn kr_edge_dist(a: S3, b: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let d = kr_v3_sub(b, a)
+    let denom = sf(1.0e-20f32).max(kr_v3_dot(d, d))
+    let t = s_clamp(kr_v3_dot(a, d).neg().div(denom), sf(0.0f32), sf(1.0f32))
+    return kr_v3_len(kr_v3_add(a, kr_v3_scale(d, t)))
+}
+
+priv fn kr_closest(p: S3) -> kr_Touch needs { graphics.shaders.ComputeBuild } {
+    let gap = graphics.shaders.local_f32(sf(1.0e4f32))
+    let nx = graphics.shaders.local_f32(sf(0.0f32))
+    let ny = graphics.shaders.local_f32(sf(0.0f32))
+    let nz = graphics.shaders.local_f32(sf(0.0f32))
+    let vx = graphics.shaders.local_f32(sf(0.0f32))
+    let vy = graphics.shaders.local_f32(sf(0.0f32))
+    let vz = graphics.shaders.local_f32(sf(0.0f32))
+    graphics.shaders.begin_if(u_ne(p_u(66u32), su(0u32)))
+        let wall = p_s4(48u32)
+        let wall_s = s3(wall.x, wall.y, wall.z)
+        gap.set(kr_v3_dot(p, wall_s).sub(wall.w).sub(p_f(36u32)))
+        nx.set(wall.x)
+        ny.set(wall.y)
+        nz.set(wall.z)
+        let wall_v = p_s3(52u32)
+        vx.set(wall_v.x)
+        vy.set(wall_v.y)
+        vz.set(wall_v.z)
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(p_u(64u32).gt(su(0u32)))
+        let world = kr_v3_add(p, p_s3(8u32))
+        let fa = kr_field_sample(world, su(0u32))
+        let fb = kr_field_sample(world, p_u(64u32).mul(p_u(65u32)))
+        let hmix = kr_v4_mix(fa, fb, p_f(45u32))
+        let after_a = kr_v4_select(fa.x.lt(sf(-500.0f32)), fb, hmix)
+        let h = kr_v4_select(fb.x.lt(sf(-500.0f32)), fa, after_a)
+        graphics.shaders.begin_if(h.x.gt(sf(-500.0f32)))
+            let normal = kr_v3_normalize(s3(h.y.neg(), sf(1.0f32), h.z.neg()))
+            let ngap = world.y.sub(h.x).mul(normal.y).sub(p_f(36u32))
+            graphics.shaders.begin_if(ngap.lt(gap.get()))
+                gap.set(ngap)
+                nx.set(normal.x)
+                ny.set(normal.y)
+                nz.set(normal.z)
+                let fidx = fb.w.to_uint().add(p_u(64u32).mul(p_u(65u32)))
+                let fbase = fidx.mul(su(4u32)).add(su(1u32))
+                vx.set(kr_ro_f(2u32, fbase))
+                vy.set(kr_ro_f(2u32, fbase.add(su(1u32))))
+                vz.set(kr_ro_f(2u32, fbase.add(su(2u32))))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    let k = graphics.shaders.begin_for_hint(su(0u32), p_u(62u32), std.u32.MAX, .Loop)
+        let sbase = k.mul(su(8u32))
+        let sa = s4(
+            kr_ro_f(3u32, sbase),
+            kr_ro_f(3u32, sbase.add(su(1u32))),
+            kr_ro_f(3u32, sbase.add(su(2u32))),
+            kr_ro_f(3u32, sbase.add(su(3u32))),
+        )
+        let sb = s4(
+            kr_ro_f(3u32, sbase.add(su(4u32))),
+            kr_ro_f(3u32, sbase.add(su(5u32))),
+            kr_ro_f(3u32, sbase.add(su(6u32))),
+            kr_ro_f(3u32, sbase.add(su(7u32))),
+        )
+        let wv = kr_v4_mix(sa, sb, p_f(45u32))
+        let d = kr_v3_sub(p, kr_v4_xyz(wv))
+        let sgap = kr_v3_len(d).sub(wv.w).sub(p_f(36u32))
+        graphics.shaders.begin_if(sgap.lt(gap.get()))
+            gap.set(sgap)
+            let un = kr_unit(d, s3(sf(0.0f32), sf(1.0f32), sf(0.0f32)))
+            nx.set(un.x)
+            ny.set(un.y)
+            nz.set(un.z)
+            let sv = kr_v3_scale(kr_v3_sub(kr_v4_xyz(sb), kr_v4_xyz(sa)), p_f(46u32))
+            vx.set(sv.x)
+            vy.set(sv.y)
+            vz.set(sv.z)
+        graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    return kr_Touch {
+        gap: gap.get(),
+        n: s3(nx.get(), ny.get(), nz.get()),
+        v: s3(vx.get(), vy.get(), vz.get()),
+    }
+}
+
+priv fn kr_solve(i: graphics.shaders.Uint, coeff: S4, diag: graphics.shaders.SharedF32, n: u32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let rx = graphics.shaders.local_f32(coeff.x)
+    let ry = graphics.shaders.local_f32(coeff.y)
+    let rz = graphics.shaders.local_f32(coeff.z)
+    let rw = graphics.shaders.local_f32(coeff.w)
+    let n_u = su(n)
+    let last = su(n - 1u32)
+    let h = graphics.shaders.local_u32(su(1u32))
+    graphics.shaders.begin_uniform_while(|| { h.get().lt(n_u) }, std.u32.MAX)
+        let hv = h.get()
+        let row = s4(rx.get(), ry.get(), rz.get(), rw.get())
+        kr_sh_store4(diag, i, row)
+        graphics.shaders.workgroup_barrier()
+        let a = kr_sh_load4(diag, hv.max(i).sub(hv))
+        let b = kr_sh_load4(diag, i.add(hv).min(last))
+        let x = s_select(i.ge(hv), row.x.div(a.y), sf(0.0f32))
+        let z = s_select(i.add(hv).lt(n_u), row.z.div(b.y), sf(0.0f32))
+        let nx = x.neg().mul(a.x)
+        let ny = sf(1.0e-9f32).max(ry.get().sub(x.mul(a.z)).sub(z.mul(b.x)))
+        let nz = z.neg().mul(b.z)
+        let nw = rw.get().sub(x.mul(a.w)).sub(z.mul(b.w))
+        rx.set(nx)
+        ry.set(ny)
+        rz.set(nz)
+        rw.set(nw)
+        graphics.shaders.workgroup_barrier()
+        h.set(hv.mul(su(2u32)))
+    graphics.shaders.end_while()
+    return rw.get().div(ry.get())
+}
+
+priv fn kr_state_load3(j: graphics.shaders.Uint, off: u32) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let base = j.mul(su(12u32)).add(su(off))
+    return s3(
+        kr_rw_f_load(0u32, base),
+        kr_rw_f_load(0u32, base.add(su(1u32))),
+        kr_rw_f_load(0u32, base.add(su(2u32))),
+    )
+}
+
+priv fn kr_state_load4(j: graphics.shaders.Uint, off: u32) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let base = j.mul(su(12u32)).add(su(off))
+    return s4(
+        kr_rw_f_load(0u32, base),
+        kr_rw_f_load(0u32, base.add(su(1u32))),
+        kr_rw_f_load(0u32, base.add(su(2u32))),
+        kr_rw_f_load(0u32, base.add(su(3u32))),
+    )
+}
+
+priv fn kr_particle_store(j: graphics.shaders.Uint, p: S4, vel: S4, dir: S4) needs { graphics.shaders.ComputeBuild } {
+    let base = j.mul(su(12u32))
+    kr_rw_f_store(0u32, base, p.x)
+    kr_rw_f_store(0u32, base.add(su(1u32)), p.y)
+    kr_rw_f_store(0u32, base.add(su(2u32)), p.z)
+    kr_rw_f_store(0u32, base.add(su(3u32)), p.w)
+    kr_rw_f_store(0u32, base.add(su(4u32)), vel.x)
+    kr_rw_f_store(0u32, base.add(su(5u32)), vel.y)
+    kr_rw_f_store(0u32, base.add(su(6u32)), vel.z)
+    kr_rw_f_store(0u32, base.add(su(7u32)), vel.w)
+    kr_rw_f_store(0u32, base.add(su(8u32)), dir.x)
+    kr_rw_f_store(0u32, base.add(su(9u32)), dir.y)
+    kr_rw_f_store(0u32, base.add(su(10u32)), dir.z)
+    kr_rw_f_store(0u32, base.add(su(11u32)), dir.w)
+}
+
+priv fn kr_result_store(index: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    let base = index.mul(su(4u32))
+    kr_rw_f_store(1u32, base, v.x)
+    kr_rw_f_store(1u32, base.add(su(1u32)), v.y)
+    kr_rw_f_store(1u32, base.add(su(2u32)), v.z)
+    kr_rw_f_store(1u32, base.add(su(3u32)), v.w)
+}
+
+// ---------------------------------------------------------------------------
+// scatter: 128 threads
+// ---------------------------------------------------------------------------
+
+priv fn kr_prog_scatter(n: u32) -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let idx = gid_flat().mul(su(128u32)).add(graphics.shaders.local_index())
+        let info_x = p_u(60u32)
+        let n_u = su(n)
+        graphics.shaders.return_if(idx.ge(n_u.mul(info_x)))
+        let g = idx.div(n_u)
+        let j = idx.add(g)
+        let elem_base = idx.mul(su(16u32))
+        let physical_z = kr_ro_f(0u32, elem_base.add(su(14u32)))
+        let root_l_w = kr_ro_f(0u32, elem_base.add(su(3u32)))
+        let a_p = kr_state_load3(j, 0u32)
+        let a_v = kr_state_load3(j, 4u32)
+        let b_p = kr_state_load3(j.add(su(1u32)), 0u32)
+        let b_v = kr_state_load3(j.add(su(1u32)), 4u32)
+        let mid = kr_v3_scale(kr_v3_add(a_p, b_p), sf(0.5f32))
+        let st = kr_stencil(mid)
+        graphics.shaders.begin_if(st.key.x.ge(su(32768u32)))
+            kr_grid_store(su(7u32), su(1u32))
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let v = kr_v3_scale(kr_v3_add(a_v, b_v), sf(0.5f32))
+        let bad_v = v.x.abs().gt(sf(48.0f32)).or(v.y.abs().gt(sf(48.0f32))).or(v.z.abs().gt(sf(48.0f32)))
+        graphics.shaders.begin_if(bad_v)
+            kr_grid_store(su(7u32), su(1u32))
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let mass = physical_z.mul(root_l_w).mul(p_f(41u32))
+        let flow = kr_unit(kr_v3_sub(p_s3(16u32), v), s3(sf(1.0f32), sf(0.0f32), sf(0.0f32)))
+        let t = kr_unit(kr_v3_sub(b_p, a_p), s3(sf(0.0f32), sf(0.0f32), sf(-1.0f32)))
+        let area = mass.mul(kr_v3_len(kr_v3_cross(t, flow)))
+        for kk in 0u32..4u32 {
+            let l = kr_u4_at(st.key, kk)
+            let wt = kr_s4_at(st.w, kk)
+            let m = wt.mul(mass).round().to_int()
+            graphics.shaders.begin_if(m.gt(si(0)))
+                let mf = m.to_f32()
+                let ix = v.x.mul(mf).round().to_int()
+                let iy = v.y.mul(mf).round().to_int()
+                let iz = v.z.mul(mf).round().to_int()
+                let base = l.mul(su(8u32))
+                let _ = kr_grid_add(base, m.to_uint())
+                let _ = kr_grid_add(base.add(su(1u32)), ix.to_uint())
+                let _ = kr_grid_add(base.add(su(2u32)), iy.to_uint())
+                let _ = kr_grid_add(base.add(su(3u32)), iz.to_uint())
+                let area_i = wt.mul(area).round().to_int()
+                let _ = kr_grid_add(base.add(su(4u32)), area_i.to_uint())
+                let _ = kr_grid_max(base.add(su(5u32)), info_x.sub(g))
+                let _ = kr_grid_max(base.add(su(6u32)), g.add(su(1u32)))
+            graphics.shaders.end_if()
+        }
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_RODS_SCATTER: u32 = 72u32
+pub const PW_RODS_SCATTER_16: u32 = 72u32
+pub const PW_RODS_SCATTER_64: u32 = 72u32
+pub const PW_RODS_SCATTER_128: u32 = 72u32
+
+pub fn prog_rods_scatter() -> graphics.shaders.ComputeProgram {
+    kr_prog_scatter(32u32)
+}
+
+pub fn prog_rods_scatter_16() -> graphics.shaders.ComputeProgram {
+    kr_prog_scatter(16u32)
+}
+
+pub fn prog_rods_scatter_64() -> graphics.shaders.ComputeProgram {
+    kr_prog_scatter(64u32)
+}
+
+pub fn prog_rods_scatter_128() -> graphics.shaders.ComputeProgram {
+    kr_prog_scatter(128u32)
+}
+
+// ---------------------------------------------------------------------------
+// rods: N threads (one lane per material interval)
+// ---------------------------------------------------------------------------
+
+priv fn kr_prog_solve(n: u32) -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = graphics.shaders.local_index()
+        let gid = gid_flat()
+        let info_x = p_u(60u32)
+        graphics.shaders.uniform_return_if(gid.ge(info_x))
+        let old_q = p_s4(0u32)
+        let new_q = p_s4(4u32)
+        let delta = p_s3(12u32)
+        let air = p_s4(16u32)
+        let gravity = p_s4(20u32)
+        let load = p_s4(24u32)
+        let drag = p_s4(28u32)
+        let surface = p_s4(32u32)
+        let slip = p_s4(36u32)
+        let grid_p = p_s4(40u32)
+        let ramp = p_s4(44u32)
+        let info_w = p_u(63u32)
+        let flags_w = p_u(67u32)
+        let iters = p_u(61u32)
+        let sphere_count = p_u(62u32)
+        let n_u = su(n)
+        let last = su(n - 1u32)
+        let shared_words = n * 4u32
+        let sh_pos = graphics.shaders.shared_f32(shared_words)
+        let sh_vel = graphics.shaders.shared_f32(shared_words)
+        let sh_curv = graphics.shaders.shared_f32(shared_words)
+        let sh_diag = graphics.shaders.shared_f32(shared_words)
+        let sh_tan = graphics.shaders.shared_f32(shared_words)
+        let sh_norm = graphics.shaders.shared_f32(shared_words)
+        let index = gid.mul(n_u).add(i)
+        let j = index.add(gid).add(su(1u32))
+        let elem_base = index.mul(su(16u32))
+        let root_l_row = s4(
+            kr_ro_f(0u32, elem_base),
+            kr_ro_f(0u32, elem_base.add(su(1u32))),
+            kr_ro_f(0u32, elem_base.add(su(2u32))),
+            kr_ro_f(0u32, elem_base.add(su(3u32))),
+        )
+        let l = root_l_row.w
+        let h = air.w
+        let spin = kr_v4_unit(kr_v4_mix(old_q, new_q, ramp.y))
+        let pin = kr_v3_add(kr_rotate(spin, kr_v4_xyz(root_l_row)), kr_v3_scale(delta, ramp.y))
+        let x = kr_state_load3(j, 0u32)
+        let v = kr_state_load3(j, 4u32)
+        let initial_dir = kr_state_load4(j, 8u32)
+        let left_p = kr_state_load3(j.sub(su(1u32)), 0u32)
+        let left_v = kr_state_load3(j.sub(su(1u32)), 4u32)
+        let left_dir = kr_state_load4(j.sub(su(1u32)), 8u32)
+        let t = kr_unit(kr_v3_sub(x, left_p), s3(sf(0.0f32), sf(0.0f32), sf(-1.0f32)))
+        let vel = kr_v3_scale(kr_v3_add(v, left_v), sf(0.5f32))
+        let tau_loc = graphics.shaders.local_f32(sf(0.0f32))
+        let exch_buf = kr_loc3(s3(sf(0.0f32), sf(0.0f32), sf(0.0f32)))
+        graphics.shaders.begin_if(u_ne(flags_w, su(0u32)))
+            let point = kr_v3_scale(kr_v3_add(x, left_p), sf(0.5f32))
+            let st = kr_stencil(point)
+            graphics.shaders.begin_if(st.key.x.lt(su(32768u32)))
+                for kk in 0u32..4u32 {
+                    let key = kr_u4_at(st.key, kk)
+                    let weight = kr_s4_at(st.w, kk)
+                    let base = key.mul(su(8u32))
+                    let count_i = kr_grid_load(base).to_int()
+                    graphics.shaders.begin_if(count_i.gt(si(0)))
+                        let first = kr_grid_load(base.add(su(5u32)))
+                        let last = kr_grid_load(base.add(su(6u32)))
+                        let differ = u_ne(first, info_x.sub(gid)).or(u_ne(last, gid.add(su(1u32))))
+                        graphics.shaders.begin_if(differ)
+                            let mx = kr_grid_load(base.add(su(1u32))).to_int().to_f32()
+                            let my = kr_grid_load(base.add(su(2u32))).to_int().to_f32()
+                            let mz = kr_grid_load(base.add(su(3u32))).to_int().to_f32()
+                            let mean = kr_v3_div_s(s3(mx, my, mz), count_i.to_f32())
+                            let ex_term = kr_v3_scale(kr_v3_sub(mean, vel), weight.mul(grid_p.z))
+                            kr_set3(exch_buf, kr_v3_add(kr_get3(exch_buf), ex_term))
+                            let depth = kr_grid_load(base.add(su(4u32))).to_int().to_f32().mul(grid_p.w)
+                            tau_loc.set(tau_loc.get().add(weight.mul(depth)))
+                            let cell = kr_v3_sub(
+                                s3(
+                                    key.rem(su(32u32)).to_f32(),
+                                    key.div(su(32u32)).rem(su(32u32)).to_f32(),
+                                    key.div(su(1024u32)).to_f32(),
+                                ),
+                                s3_splat(sf(15.5f32)),
+                            )
+                            let radial = kr_v3_sub(kr_v3_sub(point, kr_v3_scale(delta, ramp.x)), kr_v3_scale(cell, grid_p.x))
+                            let push_scale = h.mul(weight).mul(load.w).mul(sf(0.0f32).max(depth.sub(surface.w)))
+                            kr_set3(exch_buf, kr_v3_add(kr_get3(exch_buf), kr_v3_scale(radial, push_scale)))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                }
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let tau = tau_loc.get()
+        let chi_true = sf(1.0f32).sub(tau.neg().exp()).div(sf(1.0e-6f32).max(tau))
+        let chi = drag.z.mul(s_select(tau.gt(sf(0.0001f32)), chi_true, sf(1.0f32)))
+        let air_now = kr_v3_add(kr_get3(exch_buf), kr_resistance(t, kr_v3_sub(kr_v4_xyz(air), vel), chi))
+        let elem_hinge = s3(
+            kr_ro_f(0u32, elem_base.add(su(4u32))),
+            kr_ro_f(0u32, elem_base.add(su(5u32))),
+            kr_ro_f(0u32, elem_base.add(su(6u32))),
+        )
+        let elem_kappa = s3(
+            kr_ro_f(0u32, elem_base.add(su(8u32))),
+            kr_ro_f(0u32, elem_base.add(su(9u32))),
+            kr_ro_f(0u32, elem_base.add(su(10u32))),
+        )
+        let curv_vec = kr_v3_select(
+            i.eq(su(0u32)),
+            kr_rotate(spin, elem_hinge),
+            kr_rotate(left_dir, elem_kappa),
+        )
+        kr_sh_store4(sh_vel, i, s4(air_now.x, air_now.y, air_now.z, l))
+        kr_sh_store4(sh_curv, i, s4(curv_vec.x, curv_vec.y, curv_vec.z, sf(0.0f32)))
+        graphics.shaders.workgroup_barrier()
+        let i1 = i.add(su(1u32))
+        let next_sh = kr_sh_load4(sh_vel, i1.min(last))
+        let next4 = kr_v4_select(i1.lt(n_u), next_sh, s4_splat(sf(0.0f32)))
+        let next_xyz = kr_v4_xyz(next4)
+        let lw_sum = l.add(next4.w)
+        let dv_num = kr_v3_add(kr_v3_scale(air_now, l), kr_v3_scale(next_xyz, next4.w))
+        let dv = kr_v3_div_s(dv_num, lw_sum)
+        let force = kr_v3_select(i1.eq(n_u), kr_v3_scale(kr_v4_xyz(load), kr_ro_f(0u32, elem_base.add(su(13u32)))), s3(sf(0.0f32), sf(0.0f32), sf(0.0f32)))
+        let free_inner = kr_v3_add(kr_v3_scale(kr_v3_add(v, dv), drag.w), kr_v3_scale(kr_v3_add(kr_v4_xyz(gravity), force), h))
+        let free = kr_v3_add(x, kr_v3_scale(free_inner, h))
+        let free_rel = kr_v3_sub(free, pin)
+        kr_sh_store4(sh_pos, i, s4(free_rel.x, free_rel.y, free_rel.z, sf(0.0f32)))
+        graphics.shaders.workgroup_barrier()
+        let q_buf = kr_loc3(s3(sf(0.0f32), sf(0.0f32), sf(0.0f32)))
+        let rk = graphics.shaders.begin_for_hint(su(0u32), n_u, n, .Loop)
+            let ab_idx = gid.mul(su(n * n)).add(rk.mul(n_u)).add(i)
+            let abx = kr_ro_f(1u32, ab_idx.mul(su(2u32)))
+            let aby = kr_ro_f(1u32, ab_idx.mul(su(2u32)).add(su(1u32)))
+            let pos_k = kr_v4_xyz(kr_sh_load4(sh_pos, rk))
+            let curv_k = kr_v4_xyz(kr_sh_load4(sh_curv, rk))
+            let term = kr_v3_add(kr_v3_scale(pos_k, abx), kr_v3_scale(curv_k, aby))
+            kr_set3(q_buf, kr_v3_add(kr_get3(q_buf), term))
+        graphics.shaders.end_for()
+        kr_set3(q_buf, kr_v3_add(kr_get3(q_buf), pin))
+        let w = kr_ro_f(0u32, elem_base.add(su(12u32)))
+        let alpha = kr_ro_f(0u32, elem_base.add(su(15u32)))
+        let lambda = graphics.shaders.local_f32(sf(0.0f32))
+        let touch_nx = graphics.shaders.local_f32(sf(0.0f32))
+        let touch_ny = graphics.shaders.local_f32(sf(0.0f32))
+        let touch_nz = graphics.shaders.local_f32(sf(0.0f32))
+        let touch_vx = graphics.shaders.local_f32(sf(0.0f32))
+        let touch_vy = graphics.shaders.local_f32(sf(0.0f32))
+        let touch_vz = graphics.shaders.local_f32(sf(0.0f32))
+        let normal_step = graphics.shaders.local_f32(sf(0.0f32))
+        let ui_a = i.max(su(1u32)).sub(su(1u32))
+        let ui_b = i.add(su(1u32)).min(last)
+        let traction = kr_loc3(s3(sf(0.0f32), sf(0.0f32), sf(0.0f32)))
+        graphics.shaders.workgroup_barrier()
+        let iteration = graphics.shaders.local_u32(su(0u32))
+        graphics.shaders.begin_uniform_while(|| { iteration.get().lt(iters) }, std.u32.MAX)
+            let probe = kr_closest(kr_get3(q_buf))
+            graphics.shaders.begin_if(probe.gap.lt(sf(0.0f32)))
+                let rel = kr_tangent(kr_v3_sub(kr_v3_sub(kr_get3(q_buf), x), kr_v3_scale(probe.v, h)), probe.n)
+                let mag = kr_v3_len(rel)
+                let neg_gap = probe.gap.neg()
+                let min_term = sf(1.0f32).min(neg_gap.mul(slip.z).div(mag.max(sf(1.0e-15f32))))
+                let slide = s_select(mag.le(neg_gap.mul(slip.y)), sf(1.0f32), min_term)
+                let correction = kr_v3_sub(kr_v3_scale(probe.n, neg_gap), kr_v3_scale(rel, slide))
+                kr_set3(q_buf, kr_v3_add(kr_get3(q_buf), correction))
+                kr_set3(traction, kr_v3_add(kr_get3(traction), correction))
+                normal_step.set(normal_step.get().sub(probe.gap))
+                touch_nx.set(probe.n.x)
+                touch_ny.set(probe.n.y)
+                touch_nz.set(probe.n.z)
+                touch_vx.set(probe.v.x)
+                touch_vy.set(probe.v.y)
+                touch_vz.set(probe.v.z)
+            graphics.shaders.end_if()
+            let nrm = kr_v3_select(
+                probe.gap.le(sf(1.0e-7f32)),
+                probe.n,
+                s3(sf(0.0f32), sf(0.0f32), sf(0.0f32)),
+            )
+            kr_sh_store4(sh_norm, i, s4(nrm.x, nrm.y, nrm.z, sf(0.0f32)))
+            let q_pos = kr_get3(q_buf)
+            kr_sh_store4(sh_pos, i, s4(q_pos.x, q_pos.y, q_pos.z, w))
+            graphics.shaders.workgroup_barrier()
+            let pos_a4 = kr_sh_load4(sh_pos, ui_a)
+            let prev = kr_v4_select(i.eq(su(0u32)), s4(pin.x, pin.y, pin.z, sf(0.0f32)), pos_a4)
+            let prev_xyz = kr_v4_xyz(prev)
+            let edge = kr_v3_sub(q_pos, prev_xyz)
+            let axis = kr_unit(edge, t)
+            kr_sh_store4(sh_tan, i, s4(axis.x, axis.y, axis.z, sf(0.0f32)))
+            graphics.shaders.workgroup_barrier()
+            let local_v = kr_v3_scale(kr_tangent(axis, nrm), w)
+            let normal_a = kr_v4_xyz(kr_sh_load4(sh_norm, ui_a))
+            let lower_v = kr_v3_scale(kr_tangent(axis, normal_a), prev.w)
+            let center = kr_v3_dot(axis, kr_v3_add(local_v, lower_v)).add(alpha)
+            let twist_a = kr_sh_load4(sh_tan, ui_a)
+            let twist_b = kr_sh_load4(sh_tan, ui_b)
+            let coeff = s4(
+                kr_v3_dot(lower_v, kr_v4_xyz(twist_a)).neg(),
+                sf(1.0e-6f32).max(center),
+                s_select(i1.lt(n_u), kr_v3_dot(local_v, kr_v4_xyz(twist_b)).neg(), sf(0.0f32)),
+                l.sub(kr_v3_len(edge)).sub(alpha.mul(lambda.get())),
+            )
+            let dl = kr_solve(i, coeff, sh_diag, n)
+            lambda.set(lambda.get().add(dl))
+            kr_sh_store4(sh_tan, i, s4(axis.x.mul(dl), axis.y.mul(dl), axis.z.mul(dl), sf(0.0f32)))
+            graphics.shaders.workgroup_barrier()
+            let twist_b2 = kr_sh_load4(sh_tan, ui_b)
+            let diff_twist = kr_v3_select(i1.lt(n_u), kr_v4_xyz(twist_b2), s3(sf(0.0f32), sf(0.0f32), sf(0.0f32)))
+            let difference = kr_v3_sub(kr_v3_scale(axis, dl), diff_twist)
+            kr_set3(q_buf, kr_v3_add(q_pos, kr_v3_scale(kr_tangent(difference, nrm), w)))
+            let wdiff = kr_v3_scale(difference, w)
+            let wdiff_n = kr_v3_dot(wdiff, nrm)
+            normal_step.set(normal_step.get().add(sf(0.0f32).max(wdiff_n.neg())))
+            kr_set3(traction, kr_v3_sub(kr_get3(traction), kr_v3_scale(nrm, wdiff_n)))
+            graphics.shaders.workgroup_barrier()
+            iteration.set(iteration.get().add(su(1u32)))
+        graphics.shaders.end_while()
+        let q_end = kr_get3(q_buf)
+        kr_sh_store4(sh_pos, i, s4(q_end.x, q_end.y, q_end.z, w))
+        graphics.shaders.workgroup_barrier()
+        let lead = kr_v3_select(i.eq(su(0u32)), pin, kr_v4_xyz(kr_sh_load4(sh_pos, ui_a)))
+        let final_touch = kr_closest(q_end)
+        let gap = final_touch.gap
+        let final_direction = kr_unit(kr_v3_sub(q_end, lead), t)
+        let q_lead_len = kr_v3_len(kr_v3_sub(q_end, lead))
+        let residual = q_lead_len.sub(l).add(alpha.mul(lambda.get())).abs().div(l)
+        let error = q_lead_len.div(l).sub(sf(1.0f32)).abs()
+        let new_v_buf = kr_loc3(kr_v3_div_s(kr_v3_sub(q_end, x), h))
+        graphics.shaders.begin_if(normal_step.get().gt(sf(0.0f32)))
+            let tu = kr_v3_sub(kr_get3(new_v_buf), s3(touch_vx.get(), touch_vy.get(), touch_vz.get()))
+            let touch_n = s3(touch_nx.get(), touch_ny.get(), touch_nz.get())
+            let un = kr_v3_dot(tu, touch_n)
+            kr_set3(new_v_buf, kr_v3_sub(kr_get3(new_v_buf), kr_v3_scale(touch_n, sf(0.0f32).min(un))))
+        graphics.shaders.end_if()
+        let breach_loc = graphics.shaders.local_f32(sf(0.0f32).max(gap.neg()))
+        let ramp_x = ramp.x
+        let ramp_y = ramp.y
+        let ks = graphics.shaders.begin_for_hint(su(0u32), sphere_count, std.u32.MAX, .Loop)
+            let sbase = ks.mul(su(8u32))
+            let sa = s4(
+                kr_ro_f(3u32, sbase),
+                kr_ro_f(3u32, sbase.add(su(1u32))),
+                kr_ro_f(3u32, sbase.add(su(2u32))),
+                kr_ro_f(3u32, sbase.add(su(3u32))),
+            )
+            let sb = s4(
+                kr_ro_f(3u32, sbase.add(su(4u32))),
+                kr_ro_f(3u32, sbase.add(su(5u32))),
+                kr_ro_f(3u32, sbase.add(su(6u32))),
+                kr_ro_f(3u32, sbase.add(su(7u32))),
+            )
+            let c0 = kr_v4_mix(sa, sb, ramp_x)
+            let c1 = kr_v4_mix(sa, sb, ramp_y)
+            let r = c1.w.add(slip.w)
+            let u_s = kr_v3_sub(left_p, kr_v4_xyz(c0))
+            let z_s = kr_v3_sub(x, kr_v4_xyz(c0))
+            let m_s = kr_v3_sub(lead, kr_v4_xyz(c1))
+            let y_s = kr_v3_sub(q_end, kr_v4_xyz(c1))
+            let mu = kr_v3_sub(m_s, u_s)
+            let yz = kr_v3_sub(y_s, z_s)
+            let move2 = kr_v3_dot(mu, mu).max(kr_v3_dot(yz, yz))
+            let prev_d = graphics.shaders.local_f32(kr_edge_dist(u_s, z_s))
+            let final_d = kr_edge_dist(m_s, y_s)
+            let mn_d = prev_d.get().min(final_d)
+            let limit_outer = r.mul(r).add(sf(0.25f32).mul(move2))
+            graphics.shaders.begin_if(mn_d.mul(mn_d).lt(limit_outer))
+                let h0 = graphics.shaders.begin_for_hint(su(1u32), su(17u32), 16u32, .Loop)
+                    let f = h0.to_f32().div(sf(16.0f32))
+                    let next_d = kr_edge_dist(kr_v3_mix(u_s, m_s, f), kr_v3_mix(z_s, y_s, f))
+                    let low = prev_d.get().min(next_d)
+                    graphics.shaders.begin_if(low.mul(low).lt(r.mul(r).add(move2.div(sf(1024.0f32)))))
+                        breach_loc.set(breach_loc.get().max(sf(0.001f32)))
+                    graphics.shaders.end_if()
+                    prev_d.set(next_d)
+                graphics.shaders.end_for()
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        graphics.shaders.begin_if(u_ne(flags_w, su(0u32)))
+            graphics.shaders.begin_if(u_ne(kr_grid_load(su(7u32)), su(0u32)))
+                breach_loc.set(sf(1.0f32))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let base = gid.mul(su(n + 3u32))
+        let new_v_end = kr_get3(new_v_buf)
+        kr_sh_store4(sh_norm, i, s4(error, residual, breach_loc.get(), kr_v3_len(new_v_end)))
+        let shift = kr_v3_select(ramp_y.ge(sf(1.0f32)), delta, s3(sf(0.0f32), sf(0.0f32), sf(0.0f32)))
+        let gravity_w = gravity.w
+        let bal_scale = gravity_w.div(w.mul(h).mul(h))
+        let bal_buf = kr_loc3(kr_v3_scale(kr_v3_sub(kr_v3_sub(q_end, free), kr_get3(traction)), bal_scale))
+        graphics.shaders.begin_if(i.eq(su(0u32)))
+            let u0 = kr_v3_div_s(kr_v3_sub(pin, left_p), h)
+            let accel = kr_v3_sub(kr_v3_div_s(kr_v3_sub(u0, left_v), h), kr_v4_xyz(gravity))
+            let ax_scale = p_f(56u32).mul(l)
+            kr_set3(bal_buf, kr_v3_add(kr_get3(bal_buf), kr_v3_scale(accel, ax_scale)))
+        graphics.shaders.end_if()
+        let bal = kr_get3(bal_buf)
+        let step_on = s_select(normal_step.get().gt(sf(0.0f32)), sf(1.0f32), sf(0.0f32))
+        kr_sh_store4(sh_vel, i, s4(bal.x, bal.y, bal.z, step_on))
+        graphics.shaders.workgroup_barrier()
+        let jump = graphics.shaders.local_u32(su(n / 2u32))
+        graphics.shaders.begin_uniform_while(|| { jump.get().gt(su(0u32)) }, std.u32.MAX)
+            graphics.shaders.begin_if(i.lt(jump.get()))
+                let vi = kr_sh_load4(sh_vel, i)
+                let vj = kr_sh_load4(sh_vel, i.add(jump.get()))
+                kr_sh_store4(sh_vel, i, s4(
+                    vi.x.add(vj.x), vi.y.add(vj.y), vi.z.add(vj.z), vi.w.add(vj.w),
+                ))
+                let ni = kr_sh_load4(sh_norm, i)
+                let nj = kr_sh_load4(sh_norm, i.add(jump.get()))
+                kr_sh_store4(sh_norm, i, kr_v4_max(ni, nj))
+            graphics.shaders.end_if()
+            graphics.shaders.workgroup_barrier()
+            jump.set(jump.get().shr(su(1u32)))
+        graphics.shaders.end_while()
+        graphics.shaders.storage_barrier()
+        let q_shift = kr_v3_sub(q_end, shift)
+        let dir_out = kr_swing(initial_dir, final_direction)
+        kr_particle_store(
+            j,
+            s4(q_shift.x, q_shift.y, q_shift.z, lambda.get()),
+            s4(new_v_end.x, new_v_end.y, new_v_end.z, normal_step.get()),
+            dir_out,
+        )
+        kr_result_store(base.add(i).add(su(1u32)), s4(q_shift.x, q_shift.y, q_shift.z, sf(0.0f32)))
+        graphics.shaders.begin_if(i.eq(su(0u32)))
+            let rv = kr_v3_div_s(kr_v3_sub(pin, left_p), h)
+            let pin_shift = kr_v3_sub(pin, shift)
+            kr_particle_store(
+                j.sub(su(1u32)),
+                s4(pin_shift.x, pin_shift.y, pin_shift.z, sf(0.0f32)),
+                s4(rv.x, rv.y, rv.z, sf(0.0f32)),
+                spin,
+            )
+            let existing_acc = kr_rw_f_load(1u32, base.mul(su(4u32)).add(su(3u32)))
+            let accumulated = s_select(info_w.eq(su(0u32)), sf(0.0f32), existing_acc)
+            let vel0 = kr_sh_load4(sh_vel, su(0u32))
+            kr_result_store(base, s4(pin_shift.x, pin_shift.y, pin_shift.z, accumulated.add(vel0.w)))
+            let norm_word = base.add(su(n + 1u32)).mul(su(4u32))
+            let existing_norm = s4(
+                kr_rw_f_load(1u32, norm_word),
+                kr_rw_f_load(1u32, norm_word.add(su(1u32))),
+                kr_rw_f_load(1u32, norm_word.add(su(2u32))),
+                kr_rw_f_load(1u32, norm_word.add(su(3u32))),
+            )
+            let norm0 = kr_sh_load4(sh_norm, su(0u32))
+            let chosen = kr_v4_select(info_w.eq(su(0u32)), s4_splat(sf(0.0f32)), existing_norm)
+            kr_result_store(base.add(su(n + 1u32)), kr_v4_max(norm0, chosen))
+            let vel0_xyz = kr_v4_xyz(vel0)
+            kr_result_store(base.add(su(n + 2u32)), s4(vel0_xyz.x, vel0_xyz.y, vel0_xyz.z, sf(0.0f32)))
+        graphics.shaders.end_if()
+        finish_precise(n, 1u32, 1u32)
+    }
+}
+
+pub const PW_RODS_SOLVE: u32 = 72u32
+pub const PW_RODS_SOLVE_16: u32 = 72u32
+pub const PW_RODS_SOLVE_64: u32 = 72u32
+pub const PW_RODS_SOLVE_128: u32 = 72u32
+
+pub fn prog_rods_solve() -> graphics.shaders.ComputeProgram {
+    kr_prog_solve(32u32)
+}
+
+pub fn prog_rods_solve_16() -> graphics.shaders.ComputeProgram {
+    kr_prog_solve(16u32)
+}
+
+pub fn prog_rods_solve_64() -> graphics.shaders.ComputeProgram {
+    kr_prog_solve(64u32)
+}
+
+pub fn prog_rods_solve_128() -> graphics.shaders.ComputeProgram {
+    kr_prog_solve(128u32)
+}

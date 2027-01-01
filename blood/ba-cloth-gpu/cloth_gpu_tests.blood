@@ -1,0 +1,2071 @@
+namespace ba_cloth_gpu
+
+// Wave D real-GPU tests for the legacy XPBD cloth solver, resident/skinned
+// colliders, V1 stream surface packing, tetrahedral softbody solver and
+// softbody layer solver parity. Every helper is prefixed cgt_ for namespace
+// isolation from sibling test files.
+
+priv fn cgt_require_gpu_value(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => s == "1" || std.text.eq_ignore_ascii_case(s, "true")
+        .None => false
+    }
+}
+
+priv fn cgt_check(ok: bool, msg: str) needs { std.sys.Stdio } {
+    if !ok {
+        std.sys.Stdio.eprintln(msg)
+        assert false
+    }
+}
+
+priv fn cgt_same_bits_point(a: [f32; 3], b: [f32; 3]) -> bool {
+    std.f32.to_bits(a[0u64]) == std.f32.to_bits(b[0u64])
+        && std.f32.to_bits(a[1u64]) == std.f32.to_bits(b[1u64])
+        && std.f32.to_bits(a[2u64]) == std.f32.to_bits(b[2u64])
+}
+
+priv fn cgt_sheet_with(pins: [f32; 4]) -> Topology fails { Error } {
+    let rest: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.02f32],
+        [0.1f32, 0.0f32, 0.02f32],
+        [0.0f32, 0.1f32, 0.02f32],
+        [0.1f32, 0.1f32, 0.02f32],
+    ]
+    let tris: [[u32; 3]; 2] = [[0u32, 1u32, 2u32], [2u32, 1u32, 3u32]]
+    let empty: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    let fabric = preset_at(0u64)
+    Topology.new(rest, tris, empty.view_of(), pins, fabric)?
+}
+
+priv fn cgt_floor_at(z: f32) -> [[f32; 3]; 3] {
+    [
+        [-1.0f32, -1.0f32, z],
+        [1.0f32, -1.0f32, z],
+        [0.0f32, 1.0f32, z],
+    ]
+}
+
+priv fn cgt_soft_material(name: str) -> ba_cloth_gpu.softbody.Material {
+    match ba_cloth_gpu.softbody.preset_named(name) {
+        .Some(m) => m
+        .None => {
+            assert false
+            ba_cloth_gpu.softbody.Material {
+                name: name.clone()
+                density: 1000.0f32
+                youngs_modulus: 18000.0f32
+                poisson_ratio: 0.49f32
+                damping: 3.0f32
+                friction: 0.45f32
+            }
+        }
+    }
+}
+
+priv fn cgt_tet_rest() -> [[f32; 3]; 4] {
+    [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.1f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.1f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.1f32],
+    ]
+}
+
+priv fn cgt_cage() -> ba_cloth_gpu.softbody.Cage {
+    let rest = cgt_tet_rest()
+    let nodes = Vec.new<[f32; 3]>()
+    for i in 0u64..4u64 {
+        nodes.push(rest[i])
+    }
+    let tets = Vec.new<[u32; 4]>()
+    tets.push([0u32, 1u32, 2u32, 3u32])
+    ba_cloth_gpu.softbody.Cage.explicit(move nodes, move tets)
+}
+
+priv fn cgt_ratio(p: [[f32; 3]]) -> f32 {
+    let a = p[0u64]
+    let b = p[1u64]
+    let c = p[2u64]
+    let d = p[3u64]
+    v3_dot(v3_cross(v3_sub(b, a), v3_sub(c, a)), v3_sub(d, a)) * 1000.0f32
+}
+
+priv fn cgt_center(p: [[f32; 3]]) -> [f32; 3] {
+    let sum = [0.0f32, 0.0f32, 0.0f32]
+    for v in p {
+        sum[0u64] = sum[0u64] + v[0u64]
+        sum[1u64] = sum[1u64] + v[1u64]
+        sum[2u64] = sum[2u64] + v[2u64]
+    }
+    let inv = 1.0f32 / p.len().to_f32()
+    [sum[0u64] * inv, sum[1u64] * inv, sum[2u64] * inv]
+}
+
+priv fn cgt_rotate_y(p: [f32; 3], s: f32, c: f32) -> [f32; 3] {
+    [
+        p[0u64] * c + p[2u64] * s,
+        p[1u64],
+        -p[0u64] * s + p[2u64] * c,
+    ]
+}
+
+priv fn cgt_decode_oct_raw(word: u32) -> [f32; 3] {
+    let lo = (word & 65535u32).to_f32()
+    let hi = (word >> 16u32).to_f32()
+    let px = (lo - 32768.0f32) / 32767.5f32
+    let py = (hi - 32768.0f32) / 32767.5f32
+    let x = px
+    let y = py
+    let z = 1.0f32 - std.f32.abs(x) - std.f32.abs(y)
+    if z < 0.0f32 {
+        let ox = x
+        let oy = y
+        let sx = if ox < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let sy = if oy < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        x = (1.0f32 - std.f32.abs(oy)) * sx
+        y = (1.0f32 - std.f32.abs(ox)) * sy
+    }
+    [x, y, z]
+}
+
+// ---------------------------------------------------------------------------
+// Preflight rejection before any device work.
+// ---------------------------------------------------------------------------
+
+priv fn cgt_preflight_checks(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let no_body: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let no_faces: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let no_edges: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    let tri_rest: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.1f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.1f32, 0.0f32],
+    ]
+    let tri_pins = [0.0f32; 3]
+    let bad_index: [[u32; 3]; 1] = [[0u32, 1u32, 5u32]]
+    let good_tri: [[u32; 3]; 1] = [[0u32, 1u32, 2u32]]
+    match try { Topology.new(tri_rest, bad_index, no_edges.view_of(), tri_pins, preset_at(0u64))? } {
+        .Ok(_) => cgt_check(false, "Topology.new accepted an out-of-range triangle index")
+        .Err(e) => cgt_check(
+            e.message == "triangle index out of range",
+            "Topology.new bad index error: ${e.message}",
+        )
+    }
+    let flat_rest: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.1f32, 0.0f32, 0.0f32],
+        [0.2f32, 0.0f32, 0.0f32],
+    ]
+    match try { Topology.new(flat_rest, good_tri, no_edges.view_of(), tri_pins, preset_at(0u64))? } {
+        .Ok(_) => cgt_check(false, "Topology.new accepted a degenerate triangle")
+        .Err(e) => cgt_check(
+            e.message == "degenerate cloth triangle",
+            "Topology.new degenerate triangle error: ${e.message}",
+        )
+    }
+
+    let pins = [1.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let zero_budget = Settings.default()
+    zero_budget.budget_mb = 0u32
+    let topo0 = cgt_sheet_with(pins)?
+    match try { Solver.new(mut runner, mut cache, topo0, zero_budget, no_body.view_of(), no_faces.view_of())? } {
+        .Ok(s) => {
+            Solver.destroy(move s, mut runner)
+            cgt_check(false, "Solver.new accepted budget_mb 0")
+        }
+        .Err(e) => cgt_check(
+            e.message == "XPBD VRAM budget exceeded",
+            "Solver.new budget 0 error: ${e.message}",
+        )
+    }
+    let bad_settings = Settings.default()
+    bad_settings.substeps = 4u32
+    bad_settings.budget_mb = 0u32
+    let topo1 = cgt_sheet_with(pins)?
+    match try { Solver.new(mut runner, mut cache, topo1, bad_settings, no_body.view_of(), no_faces.view_of())? } {
+        .Ok(s) => {
+            Solver.destroy(move s, mut runner)
+            cgt_check(false, "Solver.new accepted substeps 4")
+        }
+        .Err(e) => cgt_check(
+            e.message.len() > 0u64 && e.message != "XPBD VRAM budget exceeded",
+            "Solver.new bad settings error: ${e.message}",
+        )
+    }
+
+    match try { Collider.new(mut runner, mut cache, 3u64, .None, 0u64)? } {
+        .Ok(c) => {
+            Collider.destroy(move c, mut runner)
+            cgt_check(false, "Collider.new accepted budget 0")
+        }
+        .Err(e) => cgt_check(
+            e.message == "collider size or VRAM budget exceeded",
+            "Collider.new budget 0 error: ${e.message}",
+        )
+    }
+    match try { Collider.new(mut runner, mut cache, 0u64, .None, 1048576u64)? } {
+        .Ok(c) => {
+            Collider.destroy(move c, mut runner)
+            cgt_check(false, "Collider.new accepted zero vertices")
+        }
+        .Err(e) => cgt_check(
+            e.message == "collider size or VRAM budget exceeded",
+            "Collider.new zero count error: ${e.message}",
+        )
+    }
+
+    let rest4 = cgt_tet_rest()
+    let pins0 = [0.0f32; 4]
+    let soft_zero = Settings.default()
+    soft_zero.budget_mb = 0u32
+    match try {
+        ba_cloth_gpu.softbody.SoftSolver.new(
+            mut runner,
+            mut cache,
+            cgt_cage(),
+            rest4,
+            pins0,
+            cgt_soft_material("flesh"),
+            soft_zero,
+            no_body.view_of(),
+            no_faces.view_of(),
+        )?
+    } {
+        .Ok(s) => {
+            ba_cloth_gpu.softbody.SoftSolver.destroy(move s, mut runner, mut cache)
+            cgt_check(false, "SoftSolver.new accepted budget 0")
+        }
+        .Err(e) => cgt_check(
+            e.message == "XPBD VRAM budget exceeded",
+            "SoftSolver.new budget 0 error: ${e.message}",
+        )
+    }
+    let dup_nodes = Vec.new<[f32; 3]>()
+    for i in 0u64..4u64 {
+        dup_nodes.push(rest4[i])
+    }
+    dup_nodes[3u64] = dup_nodes[0u64]
+    let dup_tets = Vec.new<[u32; 4]>()
+    dup_tets.push([0u32, 1u32, 2u32, 3u32])
+    let dup_cage = ba_cloth_gpu.softbody.Cage.explicit(move dup_nodes, move dup_tets)
+    match try {
+        ba_cloth_gpu.softbody.SoftSolver.new(
+            mut runner,
+            mut cache,
+            dup_cage,
+            rest4,
+            pins0,
+            cgt_soft_material("flesh"),
+            Settings.default(),
+            no_body.view_of(),
+            no_faces.view_of(),
+        )?
+    } {
+        .Ok(s) => {
+            ba_cloth_gpu.softbody.SoftSolver.destroy(move s, mut runner, mut cache)
+            cgt_check(false, "SoftSolver.new accepted a degenerate cage")
+        }
+        .Err(e) => cgt_check(
+            e.message == "degenerate rest tetrahedron",
+            "SoftSolver.new degenerate cage error: ${e.message}",
+        )
+    }
+    let oob_nodes = Vec.new<[f32; 3]>()
+    for i in 0u64..4u64 {
+        oob_nodes.push(rest4[i])
+    }
+    let oob_tets = Vec.new<[u32; 4]>()
+    oob_tets.push([0u32, 1u32, 2u32, 4u32])
+    let oob_cage = ba_cloth_gpu.softbody.Cage.explicit(move oob_nodes, move oob_tets)
+    match try {
+        ba_cloth_gpu.softbody.SoftSolver.new(
+            mut runner,
+            mut cache,
+            oob_cage,
+            rest4,
+            pins0,
+            cgt_soft_material("flesh"),
+            Settings.default(),
+            no_body.view_of(),
+            no_faces.view_of(),
+        )?
+    } {
+        .Ok(s) => {
+            ba_cloth_gpu.softbody.SoftSolver.destroy(move s, mut runner, mut cache)
+            cgt_check(false, "SoftSolver.new accepted an out-of-bounds tet index")
+        }
+        .Err(e) => cgt_check(
+            e.message == "tetrahedron index out of bounds",
+            "SoftSolver.new tet index error: ${e.message}",
+        )
+    }
+    let bad_mat = cgt_soft_material("flesh")
+    // [0, 0.5) is the Rust Material::lame bound; 0.5 is the excluded pole.
+    bad_mat.poisson_ratio = 0.5f32
+    match try {
+        ba_cloth_gpu.softbody.SoftSolver.new(
+            mut runner,
+            mut cache,
+            cgt_cage(),
+            rest4,
+            pins0,
+            bad_mat,
+            Settings.default(),
+            no_body.view_of(),
+            no_faces.view_of(),
+        )?
+    } {
+        .Ok(s) => {
+            ba_cloth_gpu.softbody.SoftSolver.destroy(move s, mut runner, mut cache)
+            cgt_check(false, "SoftSolver.new accepted Poisson ratio 0.5")
+        }
+        .Err(e) => cgt_check(
+            e.message == "invalid soft-body material (Poisson ratio must be in [0, 0.5))",
+            "SoftSolver.new invalid material error: ${e.message}",
+        )
+    }
+}
+
+priv fn cgt_preflight_test() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let ok = try {
+        cgt_preflight_checks(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("reject_before_device failed: ${e.message}")
+            false
+        }
+    }
+    if !ok {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy XPBD solver: pins, contact, disconnected panels.
+// ---------------------------------------------------------------------------
+
+priv fn cgt_pins_log(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let rest: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.02f32],
+        [0.1f32, 0.0f32, 0.02f32],
+        [0.0f32, 0.1f32, 0.02f32],
+        [0.1f32, 0.1f32, 0.02f32],
+    ]
+    let tris: [[u32; 3]; 2] = [[0u32, 1u32, 2u32], [2u32, 1u32, 3u32]]
+    let empty: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    let pins = [1.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let topo = Topology.new(rest, tris, empty.view_of(), pins, preset_at(0u64))?
+    let body: [[f32; 3]; 3] = [
+        [-1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let faces: [[u32; 3]; 1] = [[0u32, 1u32, 2u32]]
+    let settings = Settings.default()
+    settings.iterations = 2u32
+    let solver = Solver.new(mut runner, mut cache, topo, settings, body, faces)?
+    let log = Vec.with_capacity<[f32; 3]>(128u64)
+    for k in 1u64..=32u64 {
+        let x = k.to_f32() * 0.001f32
+        for bi in 0u64..3u64 {
+            body[bi][2u64] = x * 0.25f32
+        }
+        let goals: [[f32; 3]; 4] = [
+            [x, 0.0f32, 0.02f32],
+            [x + 0.1f32, 0.0f32, 0.02f32],
+            [0.0f32, 0.1f32, 0.02f32],
+            [0.1f32, 0.1f32, 0.02f32],
+        ]
+        let p = Solver.advance(mut solver, mut runner, goals, body)?
+        cgt_check(
+            cgt_same_bits_point(p[0u64], goals[0u64]),
+            "pins_contact_and_replay frame ${k} pin 0 changed: got=(${p[0u64][0u64]},${p[0u64][1u64]},${p[0u64][2u64]})",
+        )
+        cgt_check(
+            cgt_same_bits_point(p[1u64], goals[1u64]),
+            "pins_contact_and_replay frame ${k} pin 1 changed: got=(${p[1u64][0u64]},${p[1u64][1u64]},${p[1u64][2u64]})",
+        )
+        for vi in 2u64..4u64 {
+            let v = p[vi]
+            let floor_z = body[0u64][2u64]
+            let ok = v[2u64] >= floor_z + 0.00299f32 && v[2u64] < 0.2f32
+            cgt_check(
+                ok,
+                "pins_contact_and_replay frame ${k} vertex ${vi} z=${v[2u64]} floor=${floor_z}",
+            )
+        }
+        for v in p {
+            log.push(v)
+        }
+    }
+    Solver.destroy(move solver, mut runner)
+    log
+}
+
+priv fn cgt_pins_contact_and_replay(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let a = cgt_pins_log(mut runner, mut cache)?
+    let b = cgt_pins_log(mut runner, mut cache)?
+    cgt_check(a.len() == b.len(), "replay length mismatch ${a.len()} vs ${b.len()}")
+    for i in 0u64..a.len() {
+        cgt_check(
+            cgt_same_bits_point(a[i], b[i]),
+            "replay diverged at point ${i}: a=(${a[i][0u64]},${a[i][1u64]},${a[i][2u64]}) b=(${b[i][0u64]},${b[i][1u64]},${b[i][2u64]})",
+        )
+    }
+}
+
+priv fn cgt_separate_disconnected_panels(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let p: [[f32; 3]; 6] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.1f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.1f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.001f32],
+        [0.1f32, 0.0f32, 0.001f32],
+        [0.0f32, 0.1f32, 0.001f32],
+    ]
+    let tris: [[u32; 3]; 2] = [[0u32, 1u32, 2u32], [3u32, 4u32, 5u32]]
+    let empty: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    let pins = [0.0f32; 6]
+    let topo = Topology.new(p, tris, empty.view_of(), pins, preset_at(1u64))?
+    let settings = Settings.default()
+    settings.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let no_body: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let no_faces: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let solver = Solver.new(mut runner, mut cache, topo, settings, no_body.view_of(), no_faces.view_of())?
+    let q = Solver.advance(mut solver, mut runner, p, no_body.view_of())?
+    let gap = q[3u64][2u64] - q[0u64][2u64]
+    cgt_check(
+        gap >= 0.00599f32,
+        "separate_disconnected_panels gap=${gap} q3z=${q[3u64][2u64]} q0z=${q[0u64][2u64]}",
+    )
+    Solver.destroy(move solver, mut runner)
+}
+
+priv fn cgt_interior_contact_without_close_vertex(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let p: [[f32; 3]; 6] = [
+        [-0.008f32, -0.006f32, 0.0f32],
+        [0.008f32, -0.006f32, 0.0f32],
+        [0.0f32, 0.01f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.001f32],
+        [0.003f32, 0.0f32, 0.001f32],
+        [0.0f32, 0.003f32, 0.001f32],
+    ]
+    let tris: [[u32; 3]; 2] = [[0u32, 1u32, 2u32], [3u32, 4u32, 5u32]]
+    let pins = [1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let empty: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    let topo = Topology.new(p, tris, empty.view_of(), pins, preset_at(0u64))?
+    let settings = Settings.default()
+    settings.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let no_body: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let no_faces: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let solver = Solver.new(mut runner, mut cache, topo, settings, no_body.view_of(), no_faces.view_of())?
+    let q = Solver.advance(mut solver, mut runner, p, no_body.view_of())?
+    cgt_check(
+        q[3u64][2u64] >= 0.00599f32,
+        "interior_contact_without_close_vertex q3z=${q[3u64][2u64]}",
+    )
+    Solver.destroy(move solver, mut runner)
+}
+
+// ---------------------------------------------------------------------------
+// Legacy XPBD solver: seam relaxation, contact repair, ridge and damping.
+// ---------------------------------------------------------------------------
+
+priv fn cgt_constrained_seam_yields_only_when_requested(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let goals: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.02f32],
+        [0.2f32, 0.0f32, 0.02f32],
+        [0.0f32, 0.1f32, 0.02f32],
+        [0.1f32, 0.1f32, 0.02f32],
+    ]
+    let floor = cgt_floor_at(0.0f32)
+    let faces: [[u32; 3]; 1] = [[0u32, 1u32, 2u32]]
+    let pins = [1.0f32, 1.0f32, 0.0f32, 0.0f32]
+
+    let topo0 = cgt_sheet_with(pins)?
+    let hard = Solver.new(mut runner, mut cache, topo0, Settings.default(), floor, faces)?
+    let p0 = Solver.advance(mut hard, mut runner, goals, floor)?
+    let edge0 = v3_dist(p0[0u64], p0[1u64])
+    cgt_check(
+        edge0 > 0.15f32,
+        "constrained_seam hard pin seam yielded unexpectedly: edge=${edge0}",
+    )
+    Solver.destroy(move hard, mut runner)
+
+    let topo1 = cgt_sheet_with(pins)?
+    let settings = Settings.default()
+    settings.relax_pins = true
+    let solver = Solver.new(mut runner, mut cache, topo1, settings, floor, faces)?
+    Solver.enqueue(mut solver, mut runner, goals, floor)?
+    Solver.enqueue(mut solver, mut runner, goals, floor)?
+    let samples = Solver.drain(mut solver, mut runner)?
+    cgt_check(samples.len() == 2u64, "constrained_seam expected 2 samples got ${samples.len()}")
+    cgt_check(solver.transfers == 1u64, "constrained_seam expected 1 transfer got ${solver.transfers}")
+    for si in 0u64..samples.len() {
+        let edge = v3_dist(samples[si][0u64], samples[si][1u64])
+        cgt_check(
+            edge <= 0.105f32,
+            "constrained_seam relaxed sample ${si} did not yield: edge=${edge}",
+        )
+    }
+    Solver.destroy(move solver, mut runner)
+}
+
+priv fn cgt_contact_repair_does_not_launch_a_free_sheet(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let p: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0001f32],
+        [0.1f32, 0.0f32, 0.0001f32],
+        [0.0f32, 0.1f32, 0.0001f32],
+    ]
+    let wall = cgt_floor_at(0.0f32)
+    let tris: [[u32; 3]; 1] = [[0u32, 1u32, 2u32]]
+    let pins = [0.0f32; 3]
+    let empty: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    for mode in 0u64..2u64 {
+        let relax = mode == 1u64
+        let topo = Topology.new(p, tris, empty.view_of(), pins, preset_at(0u64))?
+        let settings = Settings.default()
+        settings.relax_pins = relax
+        settings.gravity = [0.0f32, 0.0f32, 0.0f32]
+        let solver = Solver.new(mut runner, mut cache, topo, settings, wall, tris)?
+        for step in 0u64..3u64 {
+            let frame = Solver.advance(mut solver, mut runner, p, wall)?
+            for vi in 0u64..3u64 {
+                let z = frame[vi][2u64]
+                let dz = std.f32.abs(z - 0.003f32)
+                cgt_check(
+                    dz < 0.000002f32,
+                    "contact_repair relax=${relax} step=${step} vertex=${vi} z=${z} expected=0.003",
+                )
+            }
+        }
+        Solver.destroy(move solver, mut runner)
+    }
+}
+
+priv fn cgt_sliding_repair_preserves_tangent_without_normal_launch(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let rest: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0001f32],
+        [0.1f32, 0.0f32, 0.0001f32],
+        [0.0f32, 0.1f32, 0.0001f32],
+    ]
+    let wall = cgt_floor_at(0.0f32)
+    let tris: [[u32; 3]; 1] = [[0u32, 1u32, 2u32]]
+    let pins = [0.0f32; 3]
+    let empty: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    let fabric = preset_at(0u64)
+    fabric.friction = 0.0f32
+    let topo = Topology.new(rest, tris, empty.view_of(), pins, fabric)?
+    let settings = Settings.default()
+    settings.gravity = [4.0f32, 0.0f32, 0.0f32]
+    settings.relax_pins = true
+    let solver = Solver.new(mut runner, mut cache, topo, settings, wall, tris)?
+    let p = Solver.advance(mut solver, mut runner, rest, wall)?
+    for i in 0u64..3u64 {
+        let q = p[i]
+        let start = rest[i]
+        let normal_launch = std.f32.abs(q[2u64] - 0.003f32)
+        cgt_check(
+            normal_launch < 0.000002f32,
+            "sliding_repair vertex ${i} normal launch z=${q[2u64]} expected=0.003",
+        )
+        cgt_check(
+            q[0u64] - start[0u64] > 0.002f32,
+            "sliding_repair vertex ${i} lost tangent motion dx=${q[0u64] - start[0u64]}",
+        )
+    }
+    Solver.destroy(move solver, mut runner)
+}
+
+priv fn cgt_acute_ridge_repels_from_the_exterior_in_both_face_orders(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let body: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, -0.1f32],
+        [0.0f32, 0.0f32, 0.1f32],
+        [0.1f32, 0.0f32, 0.0f32],
+        [0.05f32, 0.04f32, 0.0f32],
+    ]
+    let faces: [[u32; 3]; 4] = [
+        [0u32, 2u32, 1u32],
+        [0u32, 1u32, 3u32],
+        [0u32, 3u32, 2u32],
+        [1u32, 2u32, 3u32],
+    ]
+    let rest: [[f32; 3]; 3] = [
+        [-0.001f32, 0.0002f32, 0.0f32],
+        [-0.001f32, 0.0002f32, 0.01f32],
+        [-0.001f32, 0.0003f32, 0.0f32],
+    ]
+    let tris: [[u32; 3]; 1] = [[0u32, 1u32, 2u32]]
+    let pins = [0.0f32; 3]
+    let empty: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    for order in 0u64..2u64 {
+        let topo = Topology.new(rest, tris, empty.view_of(), pins, preset_at(0u64))?
+        let settings = Settings.default()
+        settings.gravity = [0.0f32, 0.0f32, 0.0f32]
+        settings.relax_pins = true
+        let solver = Solver.new(mut runner, mut cache, topo, settings, body, faces)?
+        let p = Solver.advance(mut solver, mut runner, rest, body)?
+        for i in 0u64..3u64 {
+            cgt_check(
+                p[i][0u64] < -0.002f32,
+                "acute_ridge order=${order} vertex=${i} x=${p[i][0u64]} (wrong side)",
+            )
+        }
+        Solver.destroy(move solver, mut runner)
+        let tmp = faces[0u64]
+        faces[0u64] = faces[1u64]
+        faces[1u64] = tmp
+    }
+}
+
+priv fn cgt_damping_lag(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    follow: f32,
+) -> f32 needs { graphics.gpu.Gpu } fails { Error } {
+    let topo = cgt_sheet_with([1.0f32, 1.0f32, 0.0f32, 0.0f32])?
+    let settings = Settings.default()
+    settings.gravity = [0.0f32, 0.0f32, 0.0f32]
+    settings.damping = 20.0f32
+    settings.follow = follow
+    settings.speed_limit = 50.0f32
+    let no_body: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let no_faces: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let solver = Solver.new(mut runner, mut cache, topo, settings, no_body.view_of(), no_faces.view_of())?
+    let x = 0.0f32
+    let p: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    for k in 1u64..=48u64 {
+        let t = k.to_f32() / 24.0f32
+        let ramp = if t < 1.0f32 { t } else { 1.0f32 }
+        x = x + 1.3f32 / 24.0f32 * ramp
+        let goals: [[f32; 3]; 4] = [
+            [x, 0.0f32, 0.02f32],
+            [x + 0.1f32, 0.0f32, 0.02f32],
+            [x, 0.1f32, 0.02f32],
+            [x + 0.1f32, 0.1f32, 0.02f32],
+        ]
+        p = Solver.advance(mut solver, mut runner, goals, no_body.view_of())?
+    }
+    let lag = x - p[2u64][0u64]
+    Solver.destroy(move solver, mut runner)
+    lag
+}
+
+priv fn cgt_damping_still(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    follow: f32,
+) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu } fails { Error } {
+    let topo = cgt_sheet_with([1.0f32, 1.0f32, 0.0f32, 0.0f32])?
+    let settings = Settings.default()
+    settings.damping = 0.5f32
+    settings.follow = follow
+    let no_body: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let no_faces: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let solver = Solver.new(mut runner, mut cache, topo, settings, no_body.view_of(), no_faces.view_of())?
+    let goals: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.02f32],
+        [0.1f32, 0.0f32, 0.02f32],
+        [0.0f32, 0.1f32, 0.02f32],
+        [0.1f32, 0.1f32, 0.02f32],
+    ]
+    let p: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    for _ in 0u64..4u64 {
+        p = Solver.advance(mut solver, mut runner, goals, no_body.view_of())?
+    }
+    if follow > 0.0f32 {
+        Solver.launch(mut solver)
+    }
+    for _ in 0u64..4u64 {
+        p = Solver.advance(mut solver, mut runner, goals, no_body.view_of())?
+    }
+    Solver.destroy(move solver, mut runner)
+    p
+}
+
+priv fn cgt_damping_can_travel_with_the_targets(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let air = cgt_damping_lag(mut runner, mut cache, 0.0f32)?
+    let body_lag = cgt_damping_lag(mut runner, mut cache, 1.0f32)?
+    cgt_check(air > 0.0001f32, "damping air lag too small: air=${air}")
+    cgt_check(
+        std.f32.abs(body_lag) < 0.1f32 * air,
+        "damping follow lag did not shrink: air=${air} body=${body_lag}",
+    )
+    let s0 = cgt_damping_still(mut runner, mut cache, 0.0f32)?
+    let s1 = cgt_damping_still(mut runner, mut cache, 1.0f32)?
+    cgt_check(s0.len() == s1.len(), "damping still length mismatch ${s0.len()} vs ${s1.len()}")
+    for i in 0u64..s0.len() {
+        cgt_check(
+            cgt_same_bits_point(s0[i], s1[i]),
+            "damping still diverged at vertex ${i}: follow0=(${s0[i][0u64]},${s0[i][1u64]},${s0[i][2u64]}) follow1=(${s1[i][0u64]},${s1[i][1u64]},${s1[i][2u64]})",
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colliders, skinning, palettes and bind_evaluated.
+// ---------------------------------------------------------------------------
+
+priv fn cgt_bind_colliders_palette_parity(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let floor: [[f32; 3]; 3] = [
+        [-1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let body6: [[f32; 3]; 6] = [
+        [-1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [2.0f32, -1.0f32, 0.0f32],
+        [4.0f32, -1.0f32, 0.0f32],
+        [3.0f32, 1.0f32, 0.0f32],
+    ]
+    let faces: [[u32; 3]; 2] = [[0u32, 1u32, 2u32], [3u32, 4u32, 5u32]]
+    let targets: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.02f32],
+        [0.1f32, 0.0f32, 0.02f32],
+        [0.0f32, 0.1f32, 0.02f32],
+        [0.1f32, 0.1f32, 0.02f32],
+    ]
+    let empty_body: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let identity = m4_identity()
+
+    let topo_a = cgt_sheet_with([1.0f32, 1.0f32, 0.0f32, 0.0f32])?
+    let skinned = Solver.new(mut runner, mut cache, topo_a, Settings.default(), body6, faces)?
+    let binds = Vec.new<BindVertex>()
+    for i in 0u64..3u64 {
+        binds.push(BindVertex.new(
+            floor[i],
+            [0u32, 1u32, 0u32, 0u32],
+            [0.75f32, 0.25f32, 0.0f32, 0.0f32],
+        ))
+    }
+    let initial_palette = [identity, identity]
+    Solver.bind_colliders(mut skinned, mut runner, mut cache, binds.view_of(), initial_palette)?
+
+    let topo_b = cgt_sheet_with([1.0f32, 1.0f32, 0.0f32, 0.0f32])?
+    let raw = Solver.new(mut runner, mut cache, topo_b, Settings.default(), body6, faces)?
+    match try { Solver.enqueue_palette(mut raw, mut runner, targets, empty_body.view_of(), initial_palette)? } {
+        .Ok(_) => cgt_check(false, "enqueue_palette accepted a palette without bound colliders")
+        .Err(e) => cgt_check(
+            e.message == "unexpected collider palette",
+            "enqueue_palette unexpected palette error: ${e.message}",
+        )
+    }
+
+    let current: [[f32; 3]; 6] = [
+        body6[0u64], body6[1u64], body6[2u64],
+        body6[3u64], body6[4u64], body6[5u64],
+    ]
+    for i in 1u64..=8u64 {
+        let z = i.to_f32() * 0.001f32
+        for pi in 0u64..3u64 {
+            current[pi][2u64] = z
+        }
+        let joint = m4_from_cols(
+            [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 4.0f32 * z, 1.0f32],
+        )
+        let palette = [identity, joint]
+        let tail = [current[3u64], current[4u64], current[5u64]]
+        Solver.enqueue_palette(mut skinned, mut runner, targets, tail, palette)?
+        Solver.enqueue(mut raw, mut runner, targets, current)?
+    }
+    let a = Solver.drain(mut skinned, mut runner)?
+    let b = Solver.drain(mut raw, mut runner)?
+    cgt_check(a.len() == 8u64, "bind_colliders enqueue_palette expected 8 frames got ${a.len()}")
+    cgt_check(b.len() == 8u64, "evaluated raw expected 8 frames got ${b.len()}")
+    cgt_check(
+        a[7u64][3u64][2u64] >= 0.01099f32,
+        "bind_colliders palette contact lifted too little: z=${a[7u64][3u64][2u64]}",
+    )
+    for fi in 0u64..8u64 {
+        for vi in 0u64..4u64 {
+            for ci in 0u64..3u64 {
+                let diff = std.f32.abs(a[fi][vi][ci] - b[fi][vi][ci])
+                cgt_check(
+                    diff < 0.00001f32,
+                    "palette vs evaluated frame=${fi} vertex=${vi} axis=${ci} diff=${diff} palette=${a[fi][vi][ci]} raw=${b[fi][vi][ci]}",
+                )
+            }
+        }
+    }
+    Solver.destroy(move skinned, mut runner)
+    Solver.destroy(move raw, mut runner)
+
+    let topo_err = cgt_sheet_with([1.0f32, 1.0f32, 0.0f32, 0.0f32])?
+    let pending = Solver.new(mut runner, mut cache, topo_err, Settings.default(), current, faces)?
+    Solver.enqueue(mut pending, mut runner, targets, current)?
+    let empty_binds: Vec<BindVertex> = Vec.new<BindVertex>()
+    let empty_pal: Vec<[f32; 16]> = Vec.new<[f32; 16]>()
+    match try { Solver.bind_colliders(mut pending, mut runner, mut cache, empty_binds.view_of(), empty_pal.view_of())? } {
+        .Ok(_) => cgt_check(false, "bind_colliders accepted a solver with a pending frame")
+        .Err(e) => cgt_check(
+            e.message == "bind colliders before stepping",
+            "bind_colliders pending error: ${e.message}",
+        )
+    }
+    let _ = Solver.drain(mut pending, mut runner)?
+    Solver.destroy(move pending, mut runner)
+
+    let topo_inv = cgt_sheet_with([1.0f32, 1.0f32, 0.0f32, 0.0f32])?
+    let invalid_solver = Solver.new(mut runner, mut cache, topo_inv, Settings.default(), current, faces)?
+    let bad_binds = Vec.new<BindVertex>()
+    bad_binds.push(BindVertex {
+        rest: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        joints: [0u32, 0u32, 0u32, 0u32]
+        weights: [0.5f32, 0.5f32, 0.5f32, 0.0f32]
+    })
+    let single_pal = [identity]
+    match try { Solver.bind_colliders(mut invalid_solver, mut runner, mut cache, bad_binds.view_of(), single_pal)? } {
+        .Ok(_) => cgt_check(false, "bind_colliders accepted weights whose sum is not one")
+        .Err(e) => cgt_check(
+            e.message == "invalid cloth collider bindings",
+            "bind_colliders invalid weights error: ${e.message}",
+        )
+    }
+    Solver.destroy(move invalid_solver, mut runner)
+}
+
+priv fn cgt_collider_api_and_bind_evaluated(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let budget = 1048576u64
+    let identity = m4_identity()
+    let floor: [[f32; 3]; 3] = [
+        [-1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let c3 = Collider.new(mut runner, mut cache, 3u64, .None, budget)?
+    Collider.upload(mut c3, mut runner, mut cache, floor, identity, true)?
+    let pos = Collider.read_positions(c3, mut runner)?
+    cgt_check(pos.len() == 3u64, "Collider.read_positions count ${pos.len()}")
+    for i in 0u64..3u64 {
+        for ci in 0u64..3u64 {
+            let diff = std.f32.abs(pos[i][ci] - floor[i][ci])
+            cgt_check(
+                diff < 0.000001f32,
+                "Collider upload/read vertex=${i} axis=${ci} diff=${diff} got=${pos[i][ci]} want=${floor[i][ci]}",
+            )
+        }
+    }
+    Collider.check_bind_pose(c3, mut runner, mut cache, pos.view_of(), identity, budget)?
+    let bad_pos = pos.clone()
+    bad_pos[1u64][2u64] = bad_pos[1u64][2u64] + 0.000002f32
+    match try { Collider.check_bind_pose(c3, mut runner, mut cache, bad_pos.view_of(), identity, budget)? } {
+        .Ok(_) => cgt_check(false, "Collider.check_bind_pose accepted a 2e-6 mismatch")
+        .Err(e) => cgt_check(
+            e.message == "ambiguous SHRINKWRAP bind projection",
+            "Collider.check_bind_pose mismatch error: ${e.message}",
+        )
+    }
+    let zero_world = [0.0f32; 16]
+    match try { Collider.upload(mut c3, mut runner, mut cache, floor, zero_world, true)? } {
+        .Ok(_) => cgt_check(false, "Collider.upload accepted a singular transform")
+        .Err(e) => cgt_check(
+            e.message == "singular collider transform",
+            "Collider.upload singular error: ${e.message}",
+        )
+    }
+    Collider.hide(mut c3, mut runner, mut cache)?
+    let hidden = Collider.read_positions(c3, mut runner)?
+    for i in 0u64..3u64 {
+        cgt_check(
+            hidden[i][0u64] == 0.0f32
+                && hidden[i][1u64] == 0.0f32
+                && hidden[i][2u64] == 0.0f32,
+            "Collider.hide left an endpoint at vertex ${i}: (${hidden[i][0u64]},${hidden[i][1u64]},${hidden[i][2u64]})",
+        )
+    }
+    let moved_world = m4_from_cols(
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.002f32, 1.0f32],
+    )
+    Collider.upload(mut c3, mut runner, mut cache, floor, moved_world, true)?
+    let moved = Collider.read_positions(c3, mut runner)?
+    for i in 0u64..3u64 {
+        let expect = m4_mul_point(moved_world, floor[i])
+        for ci in 0u64..3u64 {
+            let diff = std.f32.abs(moved[i][ci] - expect[ci])
+            cgt_check(
+                diff < 0.000001f32,
+                "Collider re-upload vertex=${i} axis=${ci} diff=${diff} got=${moved[i][ci]} want=${expect[ci]}",
+            )
+        }
+    }
+    Collider.check_bind_pose(c3, mut runner, mut cache, moved.view_of(), moved_world, budget)?
+    Collider.destroy(move c3, mut runner)
+
+    let body6: [[f32; 3]; 6] = [
+        [-1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [2.0f32, -1.0f32, 0.0f32],
+        [4.0f32, -1.0f32, 0.0f32],
+        [3.0f32, 1.0f32, 0.0f32],
+    ]
+    let faces: [[u32; 3]; 2] = [[0u32, 1u32, 2u32], [3u32, 4u32, 5u32]]
+    let targets: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.02f32],
+        [0.1f32, 0.0f32, 0.02f32],
+        [0.0f32, 0.1f32, 0.02f32],
+        [0.1f32, 0.1f32, 0.02f32],
+    ]
+    let empty_body: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let c6 = Collider.new(mut runner, mut cache, 6u64, .None, budget)?
+    let colliders = Vec.new<Collider>()
+    colliders.push(c6.clone())
+
+    let topo_e = cgt_sheet_with([1.0f32, 1.0f32, 0.0f32, 0.0f32])?
+    let evaluated = Solver.new(mut runner, mut cache, topo_e, Settings.default(), body6, faces)?
+    Solver.bind_evaluated(mut evaluated, mut runner, mut cache, colliders.view_of())?
+
+    let topo_s = cgt_sheet_with([1.0f32, 1.0f32, 0.0f32, 0.0f32])?
+    let skinned = Solver.new(mut runner, mut cache, topo_s, Settings.default(), body6, faces)?
+    let binds = Vec.new<BindVertex>()
+    for i in 0u64..3u64 {
+        binds.push(BindVertex.new(
+            floor[i],
+            [0u32, 1u32, 0u32, 0u32],
+            [0.75f32, 0.25f32, 0.0f32, 0.0f32],
+        ))
+    }
+    let initial_palette = [identity, identity]
+    Solver.bind_colliders(mut skinned, mut runner, mut cache, binds.view_of(), initial_palette)?
+
+    let current: [[f32; 3]; 6] = [
+        body6[0u64], body6[1u64], body6[2u64],
+        body6[3u64], body6[4u64], body6[5u64],
+    ]
+    for i in 1u64..=8u64 {
+        let z = i.to_f32() * 0.001f32
+        for pi in 0u64..3u64 {
+            current[pi][2u64] = z
+        }
+        Collider.upload(mut c6, mut runner, mut cache, current, identity, true)?
+        Solver.enqueue(mut evaluated, mut runner, targets, empty_body.view_of())?
+        let joint = m4_from_cols(
+            [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 4.0f32 * z, 1.0f32],
+        )
+        let palette = [identity, joint]
+        let tail = [current[3u64], current[4u64], current[5u64]]
+        Solver.enqueue_palette(mut skinned, mut runner, targets, tail, palette)?
+    }
+    let a = Solver.drain(mut skinned, mut runner)?
+    let b = Solver.drain(mut evaluated, mut runner)?
+    cgt_check(a.len() == 8u64, "collider mixed palette frames ${a.len()}")
+    cgt_check(b.len() == 8u64, "collider bind_evaluated frames ${b.len()}")
+    cgt_check(
+        a[7u64][3u64][2u64] >= 0.01099f32,
+        "collider mixed palette contact z=${a[7u64][3u64][2u64]}",
+    )
+    cgt_check(
+        b[7u64][3u64][2u64] >= 0.01099f32,
+        "collider bind_evaluated contact z=${b[7u64][3u64][2u64]}",
+    )
+    for fi in 0u64..8u64 {
+        for vi in 0u64..4u64 {
+            for ci in 0u64..3u64 {
+                let diff = std.f32.abs(a[fi][vi][ci] - b[fi][vi][ci])
+                cgt_check(
+                    diff < 0.00001f32,
+                    "mixed palette vs bind_evaluated frame=${fi} vertex=${vi} axis=${ci} diff=${diff} skinned=${a[fi][vi][ci]} evaluated=${b[fi][vi][ci]}",
+                )
+            }
+        }
+    }
+    Solver.destroy(move skinned, mut runner)
+
+    Collider.hide(mut c6, mut runner, mut cache)?
+    for _ in 0u64..4u64 {
+        Solver.enqueue(mut evaluated, mut runner, targets, empty_body.view_of())?
+    }
+    let hidden_frames = Solver.drain(mut evaluated, mut runner)?
+    cgt_check(hidden_frames.len() == 4u64, "hidden collider frames ${hidden_frames.len()}")
+    let hz = hidden_frames[2u64][2u64][2u64]
+    cgt_check(hz < 0.0f32, "hidden collider still held the cloth: third frame z=${hz}")
+    Solver.destroy(move evaluated, mut runner)
+
+    let topo_bad = cgt_sheet_with([1.0f32, 1.0f32, 0.0f32, 0.0f32])?
+    let empty_solver = Solver.new(mut runner, mut cache, topo_bad, Settings.default(), body6, faces)?
+    let empty_colliders = Vec.new<Collider>()
+    match try { Solver.bind_evaluated(mut empty_solver, mut runner, mut cache, empty_colliders.view_of())? } {
+        .Ok(_) => cgt_check(false, "bind_evaluated accepted zero colliders")
+        .Err(e) => cgt_check(
+            e.message == "invalid cloth collider bindings",
+            "bind_evaluated empty error: ${e.message}",
+        )
+    }
+    Solver.destroy(move empty_solver, mut runner)
+
+    let topo_pending = cgt_sheet_with([1.0f32, 1.0f32, 0.0f32, 0.0f32])?
+    let pending = Solver.new(mut runner, mut cache, topo_pending, Settings.default(), body6, faces)?
+    Solver.enqueue(mut pending, mut runner, targets, current)?
+    match try { Solver.bind_evaluated(mut pending, mut runner, mut cache, colliders.view_of())? } {
+        .Ok(_) => cgt_check(false, "bind_evaluated accepted a solver with a pending frame")
+        .Err(e) => cgt_check(
+            e.message == "bind colliders before stepping",
+            "bind_evaluated pending error: ${e.message}",
+        )
+    }
+    let _ = Solver.drain(mut pending, mut runner)?
+    Solver.destroy(move pending, mut runner)
+    Collider.destroy(move c6, mut runner)
+}
+
+// ---------------------------------------------------------------------------
+// V1 stream surface packing and discard.
+// ---------------------------------------------------------------------------
+
+priv fn cgt_stream_surface_case(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let rest: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.02f32],
+        [0.1f32, 0.0f32, 0.02f32],
+        [0.0f32, 0.1f32, 0.02f32],
+        [0.1f32, 0.1f32, 0.02f32],
+    ]
+    let tris: [[u32; 3]; 2] = [[0u32, 1u32, 2u32], [2u32, 1u32, 3u32]]
+    let empty: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    let pins = [1.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let topo = Topology.new(rest, tris, empty.view_of(), pins, preset_at(0u64))?
+    let settings = Settings.default()
+    settings.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let no_body: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let no_faces: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let solver = Solver.new(mut runner, mut cache, topo, settings, no_body.view_of(), no_faces.view_of())?
+    Solver.enqueue(mut solver, mut runner, rest, no_body.view_of())?
+    let opt = Solver.render_surface(solver, mut runner, mut cache, tris)?
+    let .Some(surface) = opt else {
+        cgt_check(false, "render_surface returned None for a flat sheet")
+        return
+    }
+    cgt_check(surface.vertices == 4u64, "stream surface vertices ${surface.vertices}")
+    cgt_check(surface.triangles == 2u64, "stream surface triangles ${surface.triangles}")
+    cgt_check(surface.bytes == 88u64, "stream surface bytes ${surface.bytes}")
+    cgt_check(surface.words.len() == 22u64, "stream surface words ${surface.words.len()}")
+    let frames = Solver.drain(mut solver, mut runner)?
+    cgt_check(frames.len() == 1u64, "stream drain frames ${frames.len()}")
+    for vi in 0u64..4u64 {
+        for ci in 0u64..3u64 {
+            let w = surface.words[vi * 3u64 + ci]
+            let val = std.f32.from_bits(w)
+            let diff = std.f32.abs(val - frames[0u64][vi][ci])
+            cgt_check(
+                diff < 0.00001f32,
+                "stream position vertex=${vi} axis=${ci} word=${val} frame=${frames[0u64][vi][ci]} diff=${diff}",
+            )
+        }
+    }
+    for ti in 0u64..2u64 {
+        for ci in 0u64..3u64 {
+            let idx = 12u64 + ti * 3u64 + ci
+            cgt_check(
+                surface.words[idx] == tris[ti][ci],
+                "stream index tri=${ti} corner=${ci} got=${surface.words[idx]} want=${tris[ti][ci]}",
+            )
+        }
+    }
+    for vi in 0u64..4u64 {
+        let raw = cgt_decode_oct_raw(surface.words[18u64 + vi])
+        let len = std.f32.sqrt(raw[0u64] * raw[0u64] + raw[1u64] * raw[1u64] + raw[2u64] * raw[2u64])
+        let dot = raw[2u64] / len
+        cgt_check(
+            std.f32.abs(len - 1.0f32) < 0.01f32 && dot > 0.999f32,
+            "stream flat normal vertex=${vi} word=0x${surface.words[18u64 + vi]} raw=(${raw[0u64]},${raw[1u64]},${raw[2u64]}) len=${len} dot=${dot}",
+        )
+    }
+
+    let empty_tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    match try { Solver.render_surface(solver, mut runner, mut cache, empty_tris.view_of())? } {
+        .Ok(_) => cgt_check(false, "render_surface accepted an empty triangle list")
+        .Err(e) => cgt_check(
+            e.message == "expected one pending cloth frame",
+            "render_surface empty triangles error: ${e.message}",
+        )
+    }
+    Solver.enqueue(mut solver, mut runner, rest, no_body.view_of())?
+    Solver.enqueue(mut solver, mut runner, rest, no_body.view_of())?
+    match try { Solver.render_surface(solver, mut runner, mut cache, tris)? } {
+        .Ok(_) => cgt_check(false, "render_surface accepted two pending frames")
+        .Err(e) => cgt_check(
+            e.message == "expected one pending cloth frame",
+            "render_surface two frames error: ${e.message}",
+        )
+    }
+    let two = Solver.drain(mut solver, mut runner)?
+    cgt_check(two.len() == 2u64, "stream two-frame drain got ${two.len()}")
+    let zero = Solver.drain(mut solver, mut runner)?
+    cgt_check(zero.len() == 0u64, "stream empty drain got ${zero.len()}")
+
+    Solver.enqueue(mut solver, mut runner, rest, no_body.view_of())?
+    let opt2 = Solver.render_surface(solver, mut runner, mut cache, tris)?
+    match opt2 {
+        .Some(_) => {}
+        .None => cgt_check(false, "render_surface returned None before discard")
+    }
+    Solver.discard_rendered_frame(mut solver)?
+    match try { Solver.discard_rendered_frame(mut solver)? } {
+        .Ok(_) => cgt_check(false, "discard_rendered_frame accepted a second discard")
+        .Err(e) => cgt_check(
+            e.message == "expected one pending cloth frame",
+            "discard_rendered_frame second error: ${e.message}",
+        )
+    }
+    let zero2 = Solver.drain(mut solver, mut runner)?
+    cgt_check(zero2.len() == 0u64, "stream drain after discard got ${zero2.len()}")
+    match try { Solver.render_surface(solver, mut runner, mut cache, tris)? } {
+        .Ok(_) => cgt_check(false, "render_surface accepted zero pending frames")
+        .Err(e) => cgt_check(
+            e.message == "expected one pending cloth frame",
+            "render_surface zero frames error: ${e.message}",
+        )
+    }
+    Solver.destroy(move solver, mut runner)
+
+    let angle = 0.5f32
+    let cs = std.f32.cos(angle)
+    let sn = std.f32.sin(angle)
+    let tilted: [[f32; 3]; 4] = [
+        cgt_rotate_y(rest[0u64], sn, cs),
+        cgt_rotate_y(rest[1u64], sn, cs),
+        cgt_rotate_y(rest[2u64], sn, cs),
+        cgt_rotate_y(rest[3u64], sn, cs),
+    ]
+    let topo_t = Topology.new(tilted, tris, empty.view_of(), pins, preset_at(0u64))?
+    let solver_t = Solver.new(mut runner, mut cache, topo_t, settings, no_body.view_of(), no_faces.view_of())?
+    Solver.enqueue(mut solver_t, mut runner, tilted, no_body.view_of())?
+    let opt_t = Solver.render_surface(solver_t, mut runner, mut cache, tris)?
+    let .Some(surface_t) = opt_t else {
+        cgt_check(false, "render_surface returned None for a tilted sheet")
+        return
+    }
+    cgt_check(surface_t.words.len() == 22u64, "tilted stream words ${surface_t.words.len()}")
+    for vi in 0u64..4u64 {
+        let raw = cgt_decode_oct_raw(surface_t.words[18u64 + vi])
+        let len = std.f32.sqrt(raw[0u64] * raw[0u64] + raw[1u64] * raw[1u64] + raw[2u64] * raw[2u64])
+        let dot = (raw[0u64] * sn + raw[2u64] * cs) / len
+        let l1_ok = std.f32.abs(len * (sn + cs) - 1.0f32) < 0.01f32
+        cgt_check(
+            l1_ok && dot > 0.995f32,
+            "stream tilted normal vertex=${vi} raw=(${raw[0u64]},${raw[1u64]},${raw[2u64]}) len=${len} dot=${dot} want=(${sn},0,${cs})",
+        )
+    }
+    for vi in 0u64..4u64 {
+        for ci in 0u64..3u64 {
+            let val = std.f32.from_bits(surface_t.words[vi * 3u64 + ci])
+            let diff = std.f32.abs(val - tilted[vi][ci])
+            cgt_check(
+                diff < 0.0001f32,
+                "tilted stream position vertex=${vi} axis=${ci} word=${val} rest=${tilted[vi][ci]} diff=${diff}",
+            )
+        }
+    }
+    Solver.discard_rendered_frame(mut solver_t)?
+    let zero3 = Solver.drain(mut solver_t, mut runner)?
+    cgt_check(zero3.len() == 0u64, "tilted stream drain after discard got ${zero3.len()}")
+    Solver.destroy(move solver_t, mut runner)
+}
+
+// ---------------------------------------------------------------------------
+// Softbody GPU solver: inversion, moving plane, free recovery.
+// ---------------------------------------------------------------------------
+
+priv fn cgt_soft_inversion_and_collapse(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let rest = cgt_tet_rest()
+    let pins = [1.0f32, 1.0f32, 1.0f32, 0.0f32]
+    let settings = Settings.default()
+    settings.gravity = [0.0f32, 0.0f32, 0.0f32]
+    settings.iterations = 2u32
+    let no_body: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let no_faces: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    for kase in 0u64..3u64 {
+        let z = if kase == 0u64 {
+            -0.1f32
+        } else if kase == 1u64 {
+            0.0f32
+        } else {
+            0.1f32
+        }
+        let pose: [[f32; 3]; 4] = [
+            rest[0u64], rest[1u64], rest[2u64], rest[3u64],
+        ]
+        pose[3u64][2u64] = z
+        let material = cgt_soft_material("silicone_rubber")
+        let solver = ba_cloth_gpu.softbody.SoftSolver.from_pose(
+            mut runner,
+            mut cache,
+            cgt_cage(),
+            pose,
+            rest,
+            pins,
+            material,
+            settings,
+            no_body.view_of(),
+            no_faces.view_of(),
+        )?
+        for step in 0u64..10u64 {
+            let frame = ba_cloth_gpu.softbody.SoftSolver.advance(
+                mut solver,
+                mut runner,
+                mut cache,
+                rest,
+                no_body.view_of(),
+            )?
+            cgt_check(frame.len() == 4u64, "softbody inversion frame len ${frame.len()}")
+            for i in 0u64..3u64 {
+                cgt_check(
+                    cgt_same_bits_point(frame[i], rest[i]),
+                    "softbody hard pin moved case=${kase} step=${step} i=${i} got=(${frame[i][0u64]},${frame[i][1u64]},${frame[i][2u64]})",
+                )
+            }
+            let r = cgt_ratio(frame.view_of())
+            cgt_check(
+                r > 0.0f32,
+                "softbody inversion case=${kase} step=${step} ratio=${r}",
+            )
+            for i in 0u64..4u64 {
+                pose[i] = frame[i]
+            }
+        }
+        let final_r = cgt_ratio(pose)
+        cgt_check(
+            std.f32.abs(final_r - 1.0f32) < 0.03f32,
+            "softbody collapse recovery case=${kase} ratio=${final_r}",
+        )
+        ba_cloth_gpu.softbody.SoftSolver.destroy(move solver, mut runner, mut cache)
+    }
+}
+
+priv fn cgt_soft_moving_plane_run(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> Vec<Vec<[f32; 3]>> needs { graphics.gpu.Gpu } fails { Error } {
+    let rest = cgt_tet_rest()
+    let pins = [0.0f32; 4]
+    let material = cgt_soft_material("muscle")
+    let settings = Settings.default()
+    let faces: [[u32; 3]; 1] = [[0u32, 1u32, 2u32]]
+    let body0 = cgt_floor_at(-0.1f32)
+    let solver = ba_cloth_gpu.softbody.SoftSolver.new(
+        mut runner,
+        mut cache,
+        cgt_cage(),
+        rest,
+        pins,
+        material,
+        settings,
+        body0,
+        faces,
+    )?
+    for frame in 0u64..12u64 {
+        let z = 0.002f32 * frame.to_f32()
+        let body = cgt_floor_at(z)
+        ba_cloth_gpu.softbody.SoftSolver.enqueue(mut solver, mut runner, mut cache, rest, body)?
+    }
+    let frames = ba_cloth_gpu.softbody.SoftSolver.drain(mut solver, mut runner, mut cache)?
+    ba_cloth_gpu.softbody.SoftSolver.destroy(move solver, mut runner, mut cache)
+    frames
+}
+
+priv fn cgt_soft_moving_plane_replay(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let frames = cgt_soft_moving_plane_run(mut runner, mut cache)?
+    let replay = cgt_soft_moving_plane_run(mut runner, mut cache)?
+    cgt_check(frames.len() == 12u64, "moving_plane frames ${frames.len()}")
+    cgt_check(replay.len() == 12u64, "moving_plane replay frames ${replay.len()}")
+    for fi in 0u64..12u64 {
+        for vi in 0u64..4u64 {
+            cgt_check(
+                cgt_same_bits_point(frames[fi][vi], replay[fi][vi]),
+                "moving_plane replay diverged frame=${fi} vertex=${vi}: (${frames[fi][vi][0u64]},${frames[fi][vi][1u64]},${frames[fi][vi][2u64]}) vs (${replay[fi][vi][0u64]},${replay[fi][vi][1u64]},${replay[fi][vi][2u64]})",
+            )
+        }
+        let plane = 0.002f32 * fi.to_f32()
+        for vi in 0u64..4u64 {
+            let z = frames[fi][vi][2u64]
+            cgt_check(
+                z >= plane + 0.00299f32,
+                "moving_plane penetration frame=${fi} vertex=${vi} z=${z} plane=${plane}",
+            )
+        }
+    }
+}
+
+priv fn cgt_soft_free_recovery_preserves_center_of_mass(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> () needs { graphics.gpu.Gpu, std.sys.Stdio } fails { Error } {
+    let rest = cgt_tet_rest()
+    let pins = [0.0f32; 4]
+    let settings = Settings.default()
+    settings.gravity = [0.0f32, 0.0f32, 0.0f32]
+    settings.iterations = 2u32
+    let no_body: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let no_faces: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    for kase in 0u64..2u64 {
+        let pose: [[f32; 3]; 4] = [
+            rest[0u64], rest[1u64], rest[2u64], rest[3u64],
+        ]
+        if kase == 0u64 {
+            pose[3u64][2u64] = -pose[3u64][2u64]
+        } else {
+            for i in 0u64..4u64 {
+                pose[i] = [0.0f32, 0.0f32, 0.0f32]
+            }
+        }
+        let c0 = cgt_center(pose)
+        let material = cgt_soft_material("muscle")
+        let solver = ba_cloth_gpu.softbody.SoftSolver.from_pose(
+            mut runner,
+            mut cache,
+            cgt_cage(),
+            pose,
+            rest,
+            pins,
+            material,
+            settings,
+            no_body.view_of(),
+            no_faces.view_of(),
+        )?
+        for step in 0u64..6u64 {
+            let frame = ba_cloth_gpu.softbody.SoftSolver.advance(
+                mut solver,
+                mut runner,
+                mut cache,
+                rest,
+                no_body.view_of(),
+            )?
+            let cc = cgt_center(frame.view_of())
+            let dx = cc[0u64] - c0[0u64]
+            let dy = cc[1u64] - c0[1u64]
+            let dz = cc[2u64] - c0[2u64]
+            let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            cgt_check(
+                dist < 0.0001f32,
+                "free recovery COM drift case=${kase} step=${step} dist=${dist} center=(${cc[0u64]},${cc[1u64]},${cc[2u64]}) start=(${c0[0u64]},${c0[1u64]},${c0[2u64]})",
+            )
+            let r = cgt_ratio(frame.view_of())
+            cgt_check(
+                std.f32.abs(r - 1.0f32) < 0.03f32,
+                "free recovery ratio case=${kase} step=${step} ratio=${r}",
+            )
+        }
+        ba_cloth_gpu.softbody.SoftSolver.destroy(move solver, mut runner, mut cache)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Softbody layer GPU/CPU parity across diverse cells and workgroups.
+// ---------------------------------------------------------------------------
+
+priv fn cgt_layer_cells(count: u64) -> Vec<ba_cloth_gpu.softbody.layer.Layer> {
+    let cells = Vec.with_capacity<ba_cloth_gpu.softbody.layer.Layer>(count)
+    for i in 0u64..count {
+        let fi = i.to_f32()
+        let h = 0.02f32 + 0.005f32 * (i % 7u64).to_f32()
+        let mu = 650.0f32 + 55.0f32 * (i % 13u64).to_f32()
+        let rho = 900.0f32 + 17.0f32 * (i % 11u64).to_f32()
+        let zeta = 0.22f32 + 0.04f32 * (i % 6u64).to_f32()
+        let env0 = 0.25f32 * (i % 5u64).to_f32()
+        let env1 = 0.33f32 * ((i + 2u64) % 4u64).to_f32()
+        let env2 = 0.5f32 + 0.4f32 * (i % 4u64).to_f32()
+        let env3 = 0.7f32 * (i % 3u64).to_f32()
+        let ref_x = 0.8f32 * std.f32.sin(fi * 0.37f32)
+        let ref_y = 0.6f32 * std.f32.cos(fi * 0.23f32)
+        let ref_z = -9.81f32 - 0.5f32 * (i % 5u64).to_f32()
+        let supx = 0.0003f32 * std.f32.sin(fi * 0.19f32)
+        let supy = 0.0002f32 * std.f32.cos(fi * 0.29f32)
+        let barrier = if i % 3u64 == 0u64 {
+            std.f32.MAX
+        } else {
+            0.004f32 + 0.001f32 * (i % 5u64).to_f32()
+        }
+        cells.push(ba_cloth_gpu.softbody.layer.Layer {
+            material: [h, mu, rho, zeta]
+            envelope: [env0, env1, env2, env3]
+            reference: [ref_x, ref_y, ref_z, 0.0f32]
+            support: [supx, supy, 0.0f32, barrier]
+        })
+    }
+    cells
+}
+
+priv fn cgt_layer_loads(count: u64, stride: u64) -> Vec<[f32; 4]> {
+    let dt = 1.0f32 / 60.0f32
+    let loads = Vec.with_capacity<[f32; 4]>(count * stride)
+    for i in 0u64..count {
+        let fi = i.to_f32()
+        for k in 0u64..stride {
+            let t = k.to_f32() * dt
+            let ax = 12.0f32 * std.f32.sin(1.1f32 * t + 0.31f32 * fi)
+            let ay = 6.0f32 * std.f32.cos(0.9f32 * t + 0.17f32 * fi)
+            let az = -9.81f32 - 9.0f32 * std.f32.sin(1.7f32 * t + 0.23f32 * fi)
+            let dts = if k == 0u64 { 0.0f32 } else { dt }
+            loads.push([ax, ay, az, dts])
+        }
+    }
+    loads
+}
+
+priv fn cgt_layer_parity_case(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    count: u64,
+    stride: u64,
+    label: str,
+) needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let cells = cgt_layer_cells(count)
+    let loads = cgt_layer_loads(count, stride)
+    let cpu: Vec<ba_cloth_gpu.softbody.layer.Response> = try {
+        ba_cloth_gpu.softbody.layer.solve_checked_cpu(cells.view_of(), loads.view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("${label} CPU layer solve failed: ${e}")
+            assert false
+            Vec.new<ba_cloth_gpu.softbody.layer.Response>()
+        }
+    }
+    let gpu: Vec<ba_cloth_gpu.softbody.layer.Response> = try {
+        ba_cloth_gpu.softbody.layer.solve_checked_mode_with(
+            mut runner,
+            mut cache,
+            cells.view_of(),
+            loads.view_of(),
+            ba_cloth_gpu.softbody.layer.BA_SOFT_REQUIRE_GPU,
+        )?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("${label} require_gpu layer solve failed: ${e}")
+            assert false
+            Vec.new<ba_cloth_gpu.softbody.layer.Response>()
+        }
+    }
+    cgt_check(cpu.len() == count, "${label} CPU response count ${cpu.len()} != ${count}")
+    cgt_check(gpu.len() == count, "${label} GPU response count ${gpu.len()} != ${count}")
+    let max_motion = 0.0f32
+    let max_unload = 0.0f32
+    let max_velocity = 0.0f32
+    for i in 0u64..count {
+        let c = cpu[i]
+        let g = gpu[i]
+        for axis in 0u64..4u64 {
+            let finite = std.f32.is_finite(g.motion[axis])
+                && std.f32.is_finite(g.unload[axis])
+                && std.f32.is_finite(g.velocity[axis])
+            cgt_check(finite, "${label} cell ${i} axis ${axis} nonfinite GPU response")
+            let dm = std.f32.abs(g.motion[axis] - c.motion[axis])
+            let du = std.f32.abs(g.unload[axis] - c.unload[axis])
+            let dv = std.f32.abs(g.velocity[axis] - c.velocity[axis])
+            if dm > max_motion {
+                max_motion = dm
+            }
+            if du > max_unload {
+                max_unload = du
+            }
+            if dv > max_velocity {
+                max_velocity = dv
+            }
+            cgt_check(
+                dm < 0.00001f32,
+                "${label} cell ${i} motion axis ${axis} diff=${dm} gpu=${g.motion[axis]} cpu=${c.motion[axis]}",
+            )
+            cgt_check(
+                du < 0.00001f32,
+                "${label} cell ${i} unload axis ${axis} diff=${du} gpu=${g.unload[axis]} cpu=${c.unload[axis]}",
+            )
+            cgt_check(
+                dv < 0.00001f32,
+                "${label} cell ${i} velocity axis ${axis} diff=${dv} gpu=${g.velocity[axis]} cpu=${c.velocity[axis]}",
+            )
+        }
+        cgt_check(
+            g.velocity[3u64] > 0.0f32 && g.unload[3u64] > 0.0f32,
+            "${label} cell ${i} invalid stretch gpu velocity.w=${g.velocity[3u64]} unload.w=${g.unload[3u64]}",
+        )
+    }
+    std.sys.Stdio.eprintln("${label}: ${count} cells x ${stride} loads max diff motion=${max_motion} unload=${max_unload} velocity=${max_velocity}")
+}
+
+priv fn cgt_layer_error_paths(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let bad_cell = ba_cloth_gpu.softbody.layer.Layer {
+        material: [0.03f32, -1.0f32, 900.0f32, 0.3f32]
+        envelope: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        reference: [0.0f32, 0.0f32, -9.81f32, 0.0f32]
+        support: [0.0f32, 0.0f32, 0.0f32, std.f32.MAX]
+    }
+    let bad_load: [[f32; 4]; 1] = [[0.0f32, -9.81f32, 0.0f32, 0.0f32]]
+    match try {
+        ba_cloth_gpu.softbody.layer.solve_checked_mode_with(
+            mut runner,
+            mut cache,
+            [bad_cell],
+            bad_load,
+            ba_cloth_gpu.softbody.layer.BA_SOFT_REQUIRE_GPU,
+        )?
+    } {
+        .Ok(_) => cgt_check(false, "layer accepted negative shear modulus")
+        .Err(e) => {
+            let invalid = match e {
+                .InvalidInput(_) => true
+                .Runtime(_) => false
+            }
+            cgt_check(invalid, "layer negative modulus should be InvalidInput: ${e}")
+        }
+    }
+    let cells1 = cgt_layer_cells(1u64)
+    let good_cell = cells1[0u64]
+    let good_load: [[f32; 4]; 1] = [[0.0f32, -9.81f32, 0.0f32, 0.0f32]]
+    match try {
+        ba_cloth_gpu.softbody.layer.solve_checked_mode_with(
+            mut runner,
+            mut cache,
+            [good_cell],
+            good_load,
+            99u32,
+        )?
+    } {
+        .Ok(_) => cgt_check(false, "layer accepted unknown backend mode 99")
+        .Err(e) => {
+            let invalid = match e {
+                .InvalidInput(_) => true
+                .Runtime(_) => false
+            }
+            cgt_check(invalid, "layer mode 99 should be InvalidInput: ${e}")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared suite drivers: one Runner and KernelCache per GPU test.
+// ---------------------------------------------------------------------------
+
+priv fn cgt_legacy_core_suite() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let ok0 = try {
+        cgt_pins_contact_and_replay(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("pins_contact_and_replay failed: ${e.message}")
+            false
+        }
+    }
+    if !ok0 {
+        assert false
+    }
+    let ok1 = try {
+        cgt_separate_disconnected_panels(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("separate_disconnected_panels failed: ${e.message}")
+            false
+        }
+    }
+    if !ok1 {
+        assert false
+    }
+    let ok2 = try {
+        cgt_interior_contact_without_close_vertex(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("interior_contact_without_close_vertex failed: ${e.message}")
+            false
+        }
+    }
+    if !ok2 {
+        assert false
+    }
+    let ok3 = try {
+        cgt_preflight_checks(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("preflight checks failed: ${e.message}")
+            false
+        }
+    }
+    if !ok3 {
+        assert false
+    }
+}
+
+priv fn cgt_legacy_repair_suite() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let ok0 = try {
+        cgt_constrained_seam_yields_only_when_requested(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("constrained_seam_yields_only_when_requested failed: ${e.message}")
+            false
+        }
+    }
+    if !ok0 {
+        assert false
+    }
+    let ok1 = try {
+        cgt_contact_repair_does_not_launch_a_free_sheet(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("contact_repair_does_not_launch_a_free_sheet failed: ${e.message}")
+            false
+        }
+    }
+    if !ok1 {
+        assert false
+    }
+    let ok2 = try {
+        cgt_sliding_repair_preserves_tangent_without_normal_launch(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("sliding_repair_preserves_tangent_without_normal_launch failed: ${e.message}")
+            false
+        }
+    }
+    if !ok2 {
+        assert false
+    }
+    let ok3 = try {
+        cgt_acute_ridge_repels_from_the_exterior_in_both_face_orders(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("acute_ridge_repels_from_the_exterior_in_both_face_orders failed: ${e.message}")
+            false
+        }
+    }
+    if !ok3 {
+        assert false
+    }
+    let ok4 = try {
+        cgt_damping_can_travel_with_the_targets(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("damping_can_travel_with_the_targets failed: ${e.message}")
+            false
+        }
+    }
+    if !ok4 {
+        assert false
+    }
+}
+
+priv fn cgt_collider_stream_suite() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let ok0 = try {
+        cgt_bind_colliders_palette_parity(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bind_colliders enqueue_palette parity failed: ${e.message}")
+            false
+        }
+    }
+    if !ok0 {
+        assert false
+    }
+    let ok1 = try {
+        cgt_collider_api_and_bind_evaluated(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Collider bind_evaluated parity failed: ${e.message}")
+            false
+        }
+    }
+    if !ok1 {
+        assert false
+    }
+    let ok2 = try {
+        cgt_stream_surface_case(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("render_surface V1 discard failed: ${e.message}")
+            false
+        }
+    }
+    if !ok2 {
+        assert false
+    }
+}
+
+priv fn cgt_softbody_solver_suite() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    let ok0 = try {
+        cgt_soft_inversion_and_collapse(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("SoftSolver inversion_and_collapse failed: ${e.message}")
+            false
+        }
+    }
+    if !ok0 {
+        assert false
+    }
+    let ok1 = try {
+        cgt_soft_moving_plane_replay(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("SoftSolver moving_plane_replay failed: ${e.message}")
+            false
+        }
+    }
+    if !ok1 {
+        assert false
+    }
+    let ok2 = try {
+        cgt_soft_free_recovery_preserves_center_of_mass(mut runner, mut cache)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("SoftSolver free_recovery_preserves_center_of_mass failed: ${e.message}")
+            false
+        }
+    }
+    if !ok2 {
+        assert false
+    }
+}
+
+priv fn cgt_softbody_layer_suite() needs { graphics.gpu.Gpu, std.sys.Stdio } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    cgt_layer_parity_case(mut runner, mut cache, 40u64, 24u64, "layer 40 cells")
+    cgt_layer_parity_case(mut runner, mut cache, 80u64, 24u64, "layer 80 cells multi-workgroup")
+    cgt_layer_error_paths(mut runner, mut cache)
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+test "reject_before_device" {
+    provide { graphics.gpu.Gpu.Sim, std.sys.SystemStdio } {
+        cgt_preflight_test()
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: pins_contact_and_replay separate_disconnected_panels interior_contact_without_close_vertex" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        cgt_legacy_core_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: pins_contact_and_replay separate_disconnected_panels interior_contact_without_close_vertex" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_legacy_core_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: pins_contact_and_replay separate_disconnected_panels interior_contact_without_close_vertex" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_legacy_core_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: XPBD constrained_seam_yields_only_when_requested contact_repair_does_not_launch_a_free_sheet sliding_repair_preserves_tangent_without_normal_launch acute_ridge_repels_from_the_exterior_in_both_face_orders damping_can_travel_with_the_targets" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        cgt_legacy_repair_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: XPBD constrained_seam_yields_only_when_requested contact_repair_does_not_launch_a_free_sheet sliding_repair_preserves_tangent_without_normal_launch acute_ridge_repels_from_the_exterior_in_both_face_orders damping_can_travel_with_the_targets" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_legacy_repair_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: XPBD constrained_seam_yields_only_when_requested contact_repair_does_not_launch_a_free_sheet sliding_repair_preserves_tangent_without_normal_launch acute_ridge_repels_from_the_exterior_in_both_face_orders damping_can_travel_with_the_targets" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_legacy_repair_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: colliders bind_colliders enqueue_palette Collider upload hide read_positions check_bind_pose bind_evaluated render_surface V1 discard_rendered_frame" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        cgt_collider_stream_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: colliders bind_colliders enqueue_palette Collider upload hide read_positions check_bind_pose bind_evaluated render_surface V1 discard_rendered_frame" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_collider_stream_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: colliders bind_colliders enqueue_palette Collider upload hide read_positions check_bind_pose bind_evaluated render_surface V1 discard_rendered_frame" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_collider_stream_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: softbody SoftSolver inversion_and_collapse moving_plane_replay free_recovery_preserves_center_of_mass" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        cgt_softbody_solver_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: softbody SoftSolver inversion_and_collapse moving_plane_replay free_recovery_preserves_center_of_mass" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_softbody_solver_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: softbody SoftSolver inversion_and_collapse moving_plane_replay free_recovery_preserves_center_of_mass" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_softbody_solver_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: softbody layer solve_checked_mode_with BA_SOFT_REQUIRE_GPU parity over 32+ cells and >64 cells multi-workgroup" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        cgt_softbody_layer_suite()
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: softbody layer solve_checked_mode_with BA_SOFT_REQUIRE_GPU parity over 32+ cells and >64 cells multi-workgroup" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_softbody_layer_suite()
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: softbody layer solve_checked_mode_with BA_SOFT_REQUIRE_GPU parity over 32+ cells and >64 cells multi-workgroup" {
+    let require_gpu = provide { std.sys.SystemEnv } { cgt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU")) }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            cgt_softbody_layer_suite()
+        }
+    }
+}

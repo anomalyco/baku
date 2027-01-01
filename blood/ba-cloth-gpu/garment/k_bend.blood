@@ -1,0 +1,751 @@
+namespace ba_cloth_gpu.garment
+
+// Bending. The first pass measures every fold (measure) and adds up the moment
+// around every node (gather). Later passes compute each fold's angle change once
+// (reangle) and gather the updated node moments (follow). Each pass then
+// evaluates every fold's torque once into a compact f32 buffer (torque) and
+// accumulates the vertex forces in the present pose (push), so corners of a sharp
+// fold move along an arc.
+//
+// Nodes are ordered by spoke degree (> 4 first, then <= 4) so heavier tiles
+// launch first and spokes pack into a coalesced 4+4 ELLPACK layout with a CSR
+// overflow tail for degree > 8 (no cap). Vertices are grouped into 32-wide padded
+// buckets: closed 5..8-fans, closed 4-fans (storing 3 u32s per triangle and
+// sharing neighbor positions and spoke torques through bank-conflict-free
+// workgroup memory), and a general CSR bucket for open, pinch, or higher-degree
+// vertices. gather, follow, and push run 4 coalesced warps per 32 items
+// (128 threads/workgroup) for high occupancy and deterministic fixed-order
+// reduction with no unordered float atomics.
+
+priv const kbd_NONE: u32 = 0xffffffffu32
+priv const kbd_CALM: f32 = 25.0f32
+priv const kbd_TAU: f32 = 6.28318530718f32
+// Squared sine of a corner that is no corner. Below, rounding decides the area.
+priv const kbd_NO_CORNER: f32 = 1e-10f32
+// Floor well above f32 min normal so reciprocals and inverseSqrt stay finite.
+priv const kbd_TINY_SQ: f32 = 1e-30f32
+// Sentinel squeeze for a fold with a degenerate triangle.
+priv const kbd_DEGENERATE: f32 = 1e30f32
+// Largest f32 strictly representable as u32.
+priv const kbd_MAX_U32_F32: f32 = 4294967040.0f32
+
+@derive(Copy)
+priv struct kbd_Turned {
+    priv angle: graphics.shaders.Scalar
+    priv squeeze: graphics.shaders.Scalar
+}
+
+// Same sign as fold_angle: positive bends away from the front. A triangle
+// without area faces no side; its fold stays as it was. A fold that is pushed past
+// half a turn keeps counting, so it opens the way it closed.
+priv fn kbd_angle_only(a: S3, b: S3, c: S3, d: S3, last: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let e = s3_sub(b, a)
+    let p = s3_sub(c, a)
+    let q = s3_sub(d, a)
+    let l = s3_cross(e, p)
+    let r = s3_cross(q, e)
+    let ee = s3_dot(e, e)
+    let ll = s3_dot(l, l)
+    let rr = s3_dot(r, r)
+    let zero = sf(0.0f32)
+    let tiny = sf(kbd_TINY_SQ)
+    let corner = sf(kbd_NO_CORNER)
+    let known = last.lt(sf(1e8f32))
+    let fallback = s_select(known, last, zero)
+    let out = graphics.shaders.local_f32(fallback)
+    let ok = ee.gt(tiny)
+        .and(ll.gt(corner.mul(ee).mul(s3_dot(p, p)).max(tiny)))
+        .and(rr.gt(corner.mul(ee).mul(s3_dot(q, q)).max(tiny)))
+    graphics.shaders.begin_if(ok)
+    let sy = s3_dot(s3_mul(e, s3_splat(ee.rsqrt())), s3_cross(l, r))
+    let cx = s3_dot(l, r)
+    graphics.shaders.begin_if(s_ne(sy, zero).or(s_ne(cx, zero)))
+    let turned = s_atan2(sy, cx)
+    let tau = sf(kbd_TAU)
+    let wrapped = turned.add(tau.mul(s_round_even(last.sub(turned).div(tau))))
+    out.set(s_select(known, wrapped, turned))
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn kbd_angle(heights: S2, a: S3, b: S3, c: S3, d: S3, last: graphics.shaders.Scalar) -> kbd_Turned needs { graphics.shaders.ComputeBuild } {
+    let e = s3_sub(b, a)
+    let p = s3_sub(c, a)
+    let q = s3_sub(d, a)
+    let l = s3_cross(e, p)
+    let r = s3_cross(q, e)
+    let ee = s3_dot(e, e)
+    let ll = s3_dot(l, l)
+    let rr = s3_dot(r, r)
+    let zero = sf(0.0f32)
+    let tiny = sf(kbd_TINY_SQ)
+    let corner = sf(kbd_NO_CORNER)
+    let known = last.lt(sf(1e8f32))
+    let out_angle = graphics.shaders.local_f32(s_select(known, last, zero))
+    let out_squeeze = graphics.shaders.local_f32(sf(kbd_DEGENERATE))
+    let ok = ee.gt(tiny)
+        .and(ll.gt(corner.mul(ee).mul(s3_dot(p, p)).max(tiny)))
+        .and(rr.gt(corner.mul(ee).mul(s3_dot(q, q)).max(tiny)))
+    graphics.shaders.begin_if(ok)
+    let sy = s3_dot(s3_mul(e, s3_splat(ee.rsqrt())), s3_cross(l, r))
+    let cx = s3_dot(l, r)
+    graphics.shaders.begin_if(s_ne(sy, zero).or(s_ne(cx, zero)))
+    let turned = s_atan2(sy, cx)
+    let tau = sf(kbd_TAU)
+    let wrapped = turned.add(tau.mul(s_round_even(last.sub(turned).div(tau))))
+    let squeeze = ee.mul(heights.x.div(ll).max(heights.y.div(rr))).min(sf(kbd_DEGENERATE))
+    out_angle.set(s_select(known, wrapped, turned))
+    out_squeeze.set(squeeze)
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    kbd_Turned { angle: out_angle.get(), squeeze: out_squeeze.get() }
+}
+
+// ---------------------------------------------------------------------------
+// measure
+// ---------------------------------------------------------------------------
+
+pub const PW_BEND_MEASURE: u32 = 32u32
+
+pub fn prog_bend_measure() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let j = tid_flat(128u32)
+        graphics.shaders.return_if(j.ge(p_u(22u32)))
+        let ids = ro_u4(0u32, j.mul(su(4u32)))
+        let heights = ro_s2(0u32, j.mul(su(2u32)))
+        let stx = graphics.shaders.local_f32(rw_f(4u32, j.mul(su(2u32))))
+        let sty = graphics.shaders.local_f32(rw_f(4u32, j.mul(su(2u32)).add(su(1u32))))
+        // Threads slip where the torque asks for more than the crease angle. Going by
+        // the torque of the last substep and not by the angle of the single fold, a
+        // crease only ever takes energy out and never keeps a ripple that nothing
+        // presses.
+        graphics.shaders.begin_if(u_ne(p_u(19u32).bit_and(su(16u32)), su(0u32)))
+        let slip_base = j.mul(su(3u32))
+        let slip_most = ro_f(1u32, slip_base)
+        let slip_give = ro_f(1u32, slip_base.add(su(1u32)))
+        let slip_rate = ro_f(1u32, slip_base.add(su(2u32)))
+        graphics.shaders.begin_if(slip_rate.gt(sf(0.0f32)).and(j.lt(p_u(24u32))))
+        let eb = j.mul(su(8u32))
+        let m0 = ro_us3(1u32, eb)
+        let n0 = ro_u(1u32, eb.add(su(3u32)))
+        let m1 = ro_us3(1u32, eb.add(su(4u32)))
+        let n1 = ro_u(1u32, eb.add(su(7u32)))
+        let t = s3_dot(m0, ro_s3(2u32, n0.mul(su(4u32)))).add(s3_dot(m1, ro_s3(2u32, n1.mul(su(4u32)))))
+        let past = t.abs().sub(slip_most)
+        graphics.shaders.begin_if(past.gt(sf(0.0f32)))
+        let factor = sf(1.0f32).sub(slip_rate.mul(p_f(3u32)).neg().exp())
+        stx.set(stx.get().add(t.sign().mul(past).mul(slip_give).mul(factor)))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let before = kbd_angle_only(
+            rw_f_s3(1u32, ids.x.mul(su(4u32))),
+            rw_f_s3(1u32, ids.y.mul(su(4u32))),
+            rw_f_s3(1u32, ids.z.mul(su(4u32))),
+            rw_f_s3(1u32, ids.w.mul(su(4u32))),
+            sty.get(),
+        )
+        let after = kbd_angle(
+            heights,
+            rw_f_s3(0u32, ids.x.mul(su(4u32))),
+            rw_f_s3(0u32, ids.y.mul(su(4u32))),
+            rw_f_s3(0u32, ids.z.mul(su(4u32))),
+            rw_f_s3(0u32, ids.w.mul(su(4u32))),
+            before,
+        )
+        rw_f_set_s2(4u32, j.mul(su(2u32)), S2 { x: stx.get(), y: after.angle })
+        rw_f_set_s4(5u32, j.mul(su(4u32)), S4 { x: after.angle.sub(stx.get()), y: after.angle.sub(before), z: after.squeeze, w: sf(0.0f32) })
+        rw_f_set(6u32, j, after.angle)
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gather (4 coalesced warps per 32 nodes)
+// ---------------------------------------------------------------------------
+
+priv fn kbd_sh_s4(buf: graphics.shaders.SharedF32, base: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 {
+        x: buf.load(base),
+        y: buf.load(base.add(su(1u32))),
+        z: buf.load(base.add(su(2u32))),
+        w: buf.load(base.add(su(3u32))),
+    }
+}
+
+pub const PW_BEND_GATHER: u32 = 32u32
+
+pub fn prog_bend_gather() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let wg_urge = graphics.shaders.shared_u32(1u32)
+        let wg_bent = graphics.shaders.shared_f32(384u32)
+        let wg_change = graphics.shaders.shared_f32(384u32)
+        let status = graphics.shaders.rw_buffer_u32(0u32)
+        let wid = gid_flat()
+        let lid = graphics.shaders.local_index()
+        let lane = lid.bit_and(su(31u32))
+        let sub = lid.shr(su(5u32))
+        let j = wid.shl(su(5u32)).add(lane)
+        let flags = p_u(19u32)
+        let room = p_f(18u32)
+        let usual = p_f(21u32)
+        let nodes = p_u(23u32)
+        let n_hi = p_u(25u32)
+        let time_z = p_f(6u32)
+        // Workgroup memory is not zero-initialized by the pipeline.
+        graphics.shaders.begin_if(lid.eq(su(0u32)))
+        wg_urge.atomic_store(su(0u32), su(0u32))
+        graphics.shaders.end_if()
+        let bent_l = l3_new(s3_zero())
+        let change_l = l3_new(s3_zero())
+        let squeeze_l = graphics.shaders.local_f32(sf(1.0f32))
+        let sharp_l = graphics.shaders.local_f32(sf(0.0f32))
+        graphics.shaders.begin_if(j.lt(nodes))
+        let s0_w = sub.mul(nodes).add(j).mul(su(4u32))
+        let s0_m = ro_us3(1u32, s0_w)
+        let s0_fold = ro_u(1u32, s0_w.add(su(3u32)))
+        graphics.shaders.begin_if(j.lt(n_hi))
+        let s1_w = sub.mul(n_hi).add(j).mul(su(4u32))
+        let s1_m = ro_us3(2u32, s1_w)
+        let s1_fold = ro_u(2u32, s1_w.add(su(3u32)))
+        graphics.shaders.begin_if(u_ne(s0_fold, su(kbd_NONE)))
+        let t0 = ro_s4(0u32, s0_fold.mul(su(4u32)))
+        l3_set(bent_l, s3_add(l3_get(bent_l), s3_scale(s0_m, t0.x)))
+        l3_set(change_l, s3_add(l3_get(change_l), s3_scale(s0_m, t0.y)))
+        squeeze_l.set(squeeze_l.get().max(t0.z))
+        graphics.shaders.begin_if(t0.z.lt(sf(kbd_DEGENERATE)))
+        sharp_l.set(sharp_l.get().max(t0.x.abs()))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(u_ne(s1_fold, su(kbd_NONE)))
+        let t1 = ro_s4(0u32, s1_fold.mul(su(4u32)))
+        l3_set(bent_l, s3_add(l3_get(bent_l), s3_scale(s1_m, t1.x)))
+        l3_set(change_l, s3_add(l3_get(change_l), s3_scale(s1_m, t1.y)))
+        squeeze_l.set(squeeze_l.get().max(t1.z))
+        graphics.shaders.begin_if(t1.z.lt(sf(kbd_DEGENERATE)))
+        sharp_l.set(sharp_l.get().max(t1.x.abs()))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(u_ne(flags.bit_and(su(8u32)), su(0u32)))
+        let range = ro_u2(0u32, j.mul(su(8u32)))
+        let ry = range.y
+        let rk = graphics.shaders.local_u32(range.x.add(sub))
+        graphics.shaders.begin_while(|| { rk.get().lt(ry) }, std.u32.MAX)
+        let sw = rk.get().mul(su(4u32))
+        let sm = ro_us3(3u32, sw)
+        let sfold = ro_u(3u32, sw.add(su(3u32)))
+        let ts = ro_s4(0u32, sfold.mul(su(4u32)))
+        l3_set(bent_l, s3_add(l3_get(bent_l), s3_scale(sm, ts.x)))
+        l3_set(change_l, s3_add(l3_get(change_l), s3_scale(sm, ts.y)))
+        squeeze_l.set(squeeze_l.get().max(ts.z))
+        graphics.shaders.begin_if(ts.z.lt(sf(kbd_DEGENERATE)))
+        sharp_l.set(sharp_l.get().max(ts.x.abs()))
+        graphics.shaders.end_if()
+        rk.set(rk.get().add(su(4u32)))
+        graphics.shaders.end_while()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+        graphics.shaders.begin_if(u_ne(s0_fold, su(kbd_NONE)))
+        let te = ro_s4(0u32, s0_fold.mul(su(4u32)))
+        l3_set(bent_l, s3_scale(s0_m, te.x))
+        l3_set(change_l, s3_scale(s0_m, te.y))
+        squeeze_l.set(squeeze_l.get().max(te.z))
+        graphics.shaders.begin_if(te.z.lt(sf(kbd_DEGENERATE)))
+        sharp_l.set(te.x.abs())
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(sub.gt(su(0u32)))
+        let slot = sub.sub(su(1u32)).mul(su(32u32)).add(lane)
+        let wb = slot.mul(su(4u32))
+        let bv = l3_get(bent_l)
+        wg_bent.store(wb, bv.x)
+        wg_bent.store(wb.add(su(1u32)), bv.y)
+        wg_bent.store(wb.add(su(2u32)), bv.z)
+        wg_bent.store(wb.add(su(3u32)), squeeze_l.get())
+        let cv = l3_get(change_l)
+        wg_change.store(wb, cv.x)
+        wg_change.store(wb.add(su(1u32)), cv.y)
+        wg_change.store(wb.add(su(2u32)), cv.z)
+        wg_change.store(wb.add(su(3u32)), sharp_l.get())
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        let my_urge = graphics.shaders.local_u32(su(0u32))
+        graphics.shaders.begin_if(sub.eq(su(0u32)).and(j.lt(nodes)))
+        let nb = j.mul(su(8u32))
+        let vertex = ro_u(0u32, nb.add(su(2u32)))
+        let hardening = ro_uf(0u32, nb.add(su(3u32)))
+        let damping = ro_uf(0u32, nb.add(su(4u32)))
+        let fastest = ro_uf(0u32, nb.add(su(5u32)))
+        let owner = ro_u(0u32, nb.add(su(6u32)))
+        let area_share = ro_uf(0u32, nb.add(su(7u32)))
+        graphics.shaders.begin_if(u_ne(owner, su(0u32)))
+        let vi = vertex.mul(su(4u32))
+        rw_f_set_s4(4u32, vi, rw_f_s4(0u32, vi))
+        graphics.shaders.end_if()
+        let lb = lane.mul(su(4u32))
+        let b1 = kbd_sh_s4(wg_bent, lb)
+        let b2 = kbd_sh_s4(wg_bent, lane.add(su(32u32)).mul(su(4u32)))
+        let b3 = kbd_sh_s4(wg_bent, lane.add(su(64u32)).mul(su(4u32)))
+        let c1 = kbd_sh_s4(wg_change, lb)
+        let c2 = kbd_sh_s4(wg_change, lane.add(su(32u32)).mul(su(4u32)))
+        let c3 = kbd_sh_s4(wg_change, lane.add(su(64u32)).mul(su(4u32)))
+        let bent0 = s3_add(s3_add(l3_get(bent_l), s4_xyz(b1)), s3_add(s4_xyz(b2), s4_xyz(b3)))
+        let change0 = s3_add(s3_add(l3_get(change_l), s4_xyz(c1)), s3_add(s4_xyz(c2), s4_xyz(c3)))
+        let sq0 = squeeze_l.get().max(b1.w).max(b2.w.max(b3.w))
+        let shp0 = sharp_l.get().max(c1.w).max(c2.w.max(c3.w))
+        let harder = hardening.mul(s3_dot(bent0, bent0))
+        let rate = damping.mul(time_z)
+        // Triangles that lost their height, sharp folds that hardened and strong torques
+        // that turn with their triangles would act faster than the passes can follow.
+        // They get what is stable.
+        let growth = sf(1.0f32).add(sf(3.0f32).mul(harder)).add(rate)
+        let share_l = graphics.shaders.local_f32(sf(0.0f32))
+        graphics.shaders.begin_if(sq0.lt(sf(kbd_DEGENERATE)))
+        let demand = growth.add(shp0).mul(sq0).mul(fastest)
+        graphics.shaders.begin_if(demand.gt(sf(0.0f32)))
+        share_l.set(sf(1.0f32).min(room.div(demand.max(sf(kbd_TINY_SQ)))))
+        graphics.shaders.begin_else()
+        graphics.shaders.begin_if(demand.eq(sf(0.0f32)))
+        share_l.set(sf(1.0f32))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(shp0.gt(sf(0.0f32)).and(fastest.gt(sf(0.0f32))).and(usual.gt(sf(0.0f32))).and(area_share.gt(sf(0.0f32))))
+        // now.usual is the area-weighted 75th-percentile elastic rate
+        // (over CALM), so a single stiff panel or crease cannot inflate
+        // the global substep count; nodes stiffer than now.usual are
+        // already kept stable by share above.
+        let turn = shp0.min(sf(0.5f32).mul(sf(kbd_TAU)))
+        let ask = turn.mul(fastest.div(sf(kbd_CALM)).min(usual).sqrt()).ceil()
+        graphics.shaders.begin_if(ask.gt(sf(0.0f32)))
+        my_urge.set(ask.min(sf(kbd_MAX_U32_F32)).to_uint())
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let bent_g = s3_scale(bent0, sf(1.0f32).add(harder))
+        graphics.shaders.begin_if(u_ne(flags.bit_and(su(16u32)), su(0u32)))
+        rw_f_set_s4(5u32, j.mul(su(4u32)), s4_from3_w(s3_scale(bent_g, share_l.get()), sf(0.0f32)))
+        graphics.shaders.end_if()
+        let moment = s3_scale(s3_add(bent_g, s3_scale(change0, rate)), share_l.get())
+        rw_f_set_s4(6u32, j.mul(su(4u32)), s4_from3_w(moment, share_l.get().mul(growth)))
+        rw_f_set_s4(7u32, j.mul(su(4u32)), s4_from3_w(moment, sf(0.0f32)))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(my_urge.get().gt(su(0u32)))
+        let _ = wg_urge.atomic_max(su(0u32), my_urge.get())
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        graphics.shaders.begin_if(lid.eq(su(0u32)))
+        let best = wg_urge.atomic_load(su(0u32))
+        graphics.shaders.begin_if(best.gt(su(0u32)))
+        let _ = status.atomic_max(su(STATUS_BEND_URGE), best)
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reangle
+// ---------------------------------------------------------------------------
+
+pub const PW_BEND_REANGLE: u32 = 32u32
+
+pub fn prog_bend_reangle() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let j = tid_flat(128u32)
+        graphics.shaders.return_if(j.ge(p_u(22u32)))
+        let ids = ro_u4(0u32, j.mul(su(4u32)))
+        let base = ro_f(0u32, j)
+        let four = su(4u32)
+        let a = ro_s3(1u32, ids.x.mul(four))
+        let own = ro_s3(2u32, ids.x.mul(four))
+        let e = s3_add(s3_sub(ro_s3(1u32, ids.y.mul(four)), a), s3_sub(ro_s3(2u32, ids.y.mul(four)), own))
+        let p = s3_add(s3_sub(ro_s3(1u32, ids.z.mul(four)), a), s3_sub(ro_s3(2u32, ids.z.mul(four)), own))
+        let q = s3_add(s3_sub(ro_s3(1u32, ids.w.mul(four)), a), s3_sub(ro_s3(2u32, ids.w.mul(four)), own))
+        let l = s3_cross(e, p)
+        let r = s3_cross(q, e)
+        let ee = s3_dot(e, e)
+        let ll = s3_dot(l, l)
+        let rr = s3_dot(r, r)
+        let delta = graphics.shaders.local_f32(sf(0.0f32))
+        let zero = sf(0.0f32)
+        let tiny = sf(kbd_TINY_SQ)
+        let corner = sf(kbd_NO_CORNER)
+        let ok = ee.gt(tiny)
+            .and(ll.gt(corner.mul(ee).mul(s3_dot(p, p)).max(tiny)))
+            .and(rr.gt(corner.mul(ee).mul(s3_dot(q, q)).max(tiny)))
+        graphics.shaders.begin_if(ok)
+        let sy = s3_dot(s3_mul(e, s3_splat(ee.rsqrt())), s3_cross(l, r))
+        let cx = s3_dot(l, r)
+        graphics.shaders.begin_if(s_ne(sy, zero).or(s_ne(cx, zero)))
+        let turned = s_atan2(sy, cx).sub(base)
+        let tau = sf(kbd_TAU)
+        delta.set(turned.sub(tau.mul(s_round_even(turned.div(tau)))))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        rw_f_set(4u32, j, delta.get())
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// follow (4 coalesced warps per 32 nodes)
+// ---------------------------------------------------------------------------
+
+priv fn kbd_sh_s3(fx: graphics.shaders.SharedF32, fy: graphics.shaders.SharedF32, fz: graphics.shaders.SharedF32, idx: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: fx.load(idx), y: fy.load(idx), z: fz.load(idx) }
+}
+
+pub const PW_BEND_FOLLOW: u32 = 32u32
+
+pub fn prog_bend_follow() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let wg_fx = graphics.shaders.shared_f32(96u32)
+        let wg_fy = graphics.shaders.shared_f32(96u32)
+        let wg_fz = graphics.shaders.shared_f32(96u32)
+        let wid = gid_flat()
+        let lid = graphics.shaders.local_index()
+        let lane = lid.bit_and(su(31u32))
+        let sub = lid.shr(su(5u32))
+        let j = wid.shl(su(5u32)).add(lane)
+        let flags = p_u(19u32)
+        let nodes = p_u(23u32)
+        let n_hi = p_u(25u32)
+        let more_l = l3_new(s3_zero())
+        graphics.shaders.begin_if(j.lt(nodes))
+        let s0_w = sub.mul(nodes).add(j).mul(su(4u32))
+        let s0_m = ro_us3(1u32, s0_w)
+        let s0_fold = ro_u(1u32, s0_w.add(su(3u32)))
+        graphics.shaders.begin_if(j.lt(n_hi))
+        let s1_w = sub.mul(n_hi).add(j).mul(su(4u32))
+        let s1_m = ro_us3(2u32, s1_w)
+        let s1_fold = ro_u(2u32, s1_w.add(su(3u32)))
+        graphics.shaders.begin_if(u_ne(s0_fold, su(kbd_NONE)))
+        l3_set(more_l, s3_add(l3_get(more_l), s3_scale(s0_m, ro_f(1u32, s0_fold))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(u_ne(s1_fold, su(kbd_NONE)))
+        l3_set(more_l, s3_add(l3_get(more_l), s3_scale(s1_m, ro_f(1u32, s1_fold))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(u_ne(flags.bit_and(su(8u32)), su(0u32)))
+        let range = ro_u2(0u32, j.mul(su(8u32)))
+        let ry = range.y
+        let rk = graphics.shaders.local_u32(range.x.add(sub))
+        graphics.shaders.begin_while(|| { rk.get().lt(ry) }, std.u32.MAX)
+        let sw = rk.get().mul(su(4u32))
+        let sm = ro_us3(3u32, sw)
+        let sfold = ro_u(3u32, sw.add(su(3u32)))
+        l3_set(more_l, s3_add(l3_get(more_l), s3_scale(sm, ro_f(1u32, sfold))))
+        rk.set(rk.get().add(su(4u32)))
+        graphics.shaders.end_while()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+        graphics.shaders.begin_if(u_ne(s0_fold, su(kbd_NONE)))
+        l3_set(more_l, s3_scale(s0_m, ro_f(1u32, s0_fold)))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(sub.gt(su(0u32)))
+        let slot = sub.sub(su(1u32)).mul(su(32u32)).add(lane)
+        let mv = l3_get(more_l)
+        wg_fx.store(slot, mv.x)
+        wg_fy.store(slot, mv.y)
+        wg_fz.store(slot, mv.z)
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        graphics.shaders.begin_if(sub.eq(su(0u32)).and(j.lt(nodes)))
+        let m0 = l3_get(more_l)
+        let v1 = kbd_sh_s3(wg_fx, wg_fy, wg_fz, lane)
+        let v2 = kbd_sh_s3(wg_fx, wg_fy, wg_fz, lane.add(su(32u32)))
+        let v3 = kbd_sh_s3(wg_fx, wg_fy, wg_fz, lane.add(su(64u32)))
+        let sum = s3_add(s3_add(m0, v1), s3_add(v2, v3))
+        let start = ro_s4(0u32, j.mul(su(4u32)))
+        rw_f_set_s4(4u32, j.mul(su(4u32)), s4_from3_w(s3_add(s4_xyz(start), s3_scale(sum, start.w)), sf(0.0f32)))
+        graphics.shaders.end_if()
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// torque
+// ---------------------------------------------------------------------------
+
+pub const PW_BEND_TORQUE: u32 = 32u32
+
+pub fn prog_bend_torque() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let j = tid_flat(256u32)
+        graphics.shaders.return_if(j.ge(p_u(24u32)).or(j.ge(p_u(22u32))))
+        let eb = j.mul(su(8u32))
+        let m0 = ro_us3(0u32, eb)
+        let n0 = ro_u(0u32, eb.add(su(3u32)))
+        let m1 = ro_us3(0u32, eb.add(su(4u32)))
+        let n1 = ro_u(0u32, eb.add(su(7u32)))
+        let t = s3_dot(m0, ro_s3(0u32, n0.mul(su(4u32)))).add(s3_dot(m1, ro_s3(0u32, n1.mul(su(4u32)))))
+        rw_f_set(4u32, j, t)
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// push (4 coalesced warps per 32 vertices, closed-fan shared-memory reuse)
+// ---------------------------------------------------------------------------
+
+priv fn kbd_load_tq(fold: graphics.shaders.Uint, last_end: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_f32(sf(0.0f32))
+    graphics.shaders.begin_if(u_ne(fold, su(kbd_NONE)))
+    let t = ro_f(1u32, fold.bit_and(su(0x7fffffffu32)).min(last_end))
+    let neg = fold.shr(su(31u32)).eq(su(1u32))
+    out.set(s_select(neg, t.neg(), t))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn kbd_load_rel(id: graphics.shaders.Uint, p: S3, last: S3, begin: graphics.shaders.Bool) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let out = l3_new(s3_sub(ro_s3(0u32, id.mul(su(4u32))), p))
+    graphics.shaders.begin_if(begin.not())
+    l3_set(out, s3_add(l3_get(out), s3_sub(ro_s3(2u32, id.mul(su(4u32))), last)))
+    graphics.shaders.end_if()
+    l3_get(out)
+}
+
+priv fn kbd_tri_force(b: S3, d: S3, tx: graphics.shaders.Scalar, ty: graphics.shaders.Scalar, tz: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let n = s3_cross(b, d)
+    let nn = s3_dot(n, n)
+    let pp = s3_dot(b, b)
+    let qq = s3_dot(d, d)
+    let tiny = sf(kbd_TINY_SQ)
+    let ok = pp.gt(tiny)
+        .and(qq.gt(tiny))
+        .and(nn.gt(sf(kbd_NO_CORNER).mul(pp).mul(qq).max(tiny)))
+    let out = l3_new(s3_zero())
+    graphics.shaders.begin_if(ok)
+    let both = s3_dot(b, d)
+    let e = s3_sub(d, b)
+    let w = s3_dot(e, e).sqrt().mul(tz)
+        .sub(pp.sub(both).mul(pp.rsqrt()).mul(tx))
+        .sub(qq.sub(both).mul(qq.rsqrt()).mul(ty))
+    l3_set(out, s3_scale(n, w.div(nn)))
+    graphics.shaders.end_if()
+    l3_get(out)
+}
+
+pub const PW_BEND_PUSH: u32 = 32u32
+
+pub fn prog_bend_push() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let wg_vx = graphics.shaders.shared_f32(256u32)
+        let wg_vy = graphics.shaders.shared_f32(256u32)
+        let wg_vz = graphics.shaders.shared_f32(256u32)
+        let wg_vt = graphics.shaders.shared_f32(256u32)
+        let wg_fx = graphics.shaders.shared_f32(96u32)
+        let wg_fy = graphics.shaders.shared_f32(96u32)
+        let wg_fz = graphics.shaders.shared_f32(96u32)
+        let wid = gid_flat()
+        let lid = graphics.shaders.local_index()
+        let lane = lid.bit_and(su(31u32))
+        let sub = lid.shr(su(5u32))
+        let flags = p_u(19u32)
+        let carry = p_f(16u32)
+        let step = p_f(17u32)
+        let part = p_f(20u32)
+        let folds = p_u(22u32)
+        let ends = p_u(24u32)
+        let n8_pad = p_u(26u32)
+        let n4_pad = p_u(27u32)
+        let nc = p_u(28u32)
+        let wg8 = n8_pad.shr(su(5u32))
+        let wg4 = n4_pad.shr(su(5u32))
+        let is_begin = u_ne(flags.bit_and(su(1u32)), su(0u32))
+        let count = ends.min(folds)
+        let last_end = u_select(count.gt(su(0u32)), count.sub(su(1u32)), su(0u32))
+        let v_l = graphics.shaders.local_u32(su(kbd_NONE))
+        let p_l = l4_new(s4_zero())
+        let last_l = l3_new(s3_zero())
+        let force_l = l3_new(s3_zero())
+        // Uniform across the entire workgroup because n8_pad and n4_pad are multiples
+        // of 32. Heavier 5..8-fan tiles run first to avoid a tail wave.
+        graphics.shaders.begin_uniform_if(wid.lt(wg8))
+        let idx1 = wid.shl(su(5u32)).add(lane)
+        v_l.set(ro_u(0u32, idx1))
+        let r0_1 = l3_new(s3_zero())
+        let r1_1 = l3_new(s3_zero())
+        let t0_1 = graphics.shaders.local_f32(sf(0.0f32))
+        let t1_1 = graphics.shaders.local_f32(sf(0.0f32))
+        let tg0_1 = graphics.shaders.local_f32(sf(0.0f32))
+        let tg1_1 = graphics.shaders.local_f32(sf(0.0f32))
+        let deg_1 = graphics.shaders.local_u32(su(0u32))
+        let live_1 = graphics.shaders.local_bool(sb(false))
+        graphics.shaders.begin_if(u_ne(v_l.get(), su(kbd_NONE)))
+        l4_set(p_l, ro_s4(0u32, v_l.get().mul(su(4u32))))
+        let pc1 = l4_get(p_l)
+        graphics.shaders.begin_if(pc1.w.gt(sf(0.0f32)).and(count.gt(su(0u32))))
+        live_1.set(sb(true))
+        deg_1.set(ro_u(3u32, idx1))
+        graphics.shaders.begin_if(is_begin.not())
+        l3_set(last_l, ro_s3(2u32, v_l.get().mul(su(4u32))))
+        graphics.shaders.end_if()
+        let at0 = sub.mul(n8_pad).add(idx1)
+        let vf0 = ro_u2(1u32, at0.mul(su(2u32)))
+        let g0 = ro_u(2u32, at0)
+        let has1 = sub.add(su(4u32)).lt(deg_1.get())
+        let vf1_l = lu2_new(u2(su(kbd_NONE), su(kbd_NONE)))
+        let g1_l = graphics.shaders.local_u32(su(kbd_NONE))
+        graphics.shaders.begin_if(has1)
+        let at1 = sub.add(su(4u32)).mul(n8_pad).add(idx1)
+        lu2_set(vf1_l, ro_u2(1u32, at1.mul(su(2u32))))
+        g1_l.set(ro_u(2u32, at1))
+        graphics.shaders.end_if()
+        l3_set(r0_1, kbd_load_rel(vf0.x, s4_xyz(pc1), l3_get(last_l), is_begin))
+        t0_1.set(kbd_load_tq(vf0.y, last_end))
+        tg0_1.set(kbd_load_tq(g0, last_end))
+        graphics.shaders.begin_if(has1)
+        let vf1 = lu2_get(vf1_l)
+        l3_set(r1_1, kbd_load_rel(vf1.x, s4_xyz(pc1), l3_get(last_l), is_begin))
+        t1_1.set(kbd_load_tq(vf1.y, last_end))
+        tg1_1.set(kbd_load_tq(g1_l.get(), last_end))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let r0v1 = l3_get(r0_1)
+        wg_vx.store(lid, r0v1.x)
+        wg_vy.store(lid, r0v1.y)
+        wg_vz.store(lid, r0v1.z)
+        wg_vt.store(lid, t0_1.get())
+        let lid1 = lid.add(su(128u32))
+        let r1v1 = l3_get(r1_1)
+        wg_vx.store(lid1, r1v1.x)
+        wg_vy.store(lid1, r1v1.y)
+        wg_vz.store(lid1, r1v1.z)
+        wg_vt.store(lid1, t1_1.get())
+        graphics.shaders.workgroup_barrier()
+        graphics.shaders.begin_if(live_1.get())
+        let k0n = sub.add(su(1u32)).shl(su(5u32))
+        let d0i = k0n.add(lane)
+        let d0 = S3 { x: wg_vx.load(d0i), y: wg_vy.load(d0i), z: wg_vz.load(d0i) }
+        l3_set(force_l, kbd_tri_force(l3_get(r0_1), d0, t0_1.get(), wg_vt.load(d0i), tg0_1.get()))
+        let k1 = sub.add(su(4u32))
+        graphics.shaders.begin_if(k1.lt(deg_1.get()))
+        let k1p = k1.add(su(1u32))
+        let k1n = u_select(k1p.eq(deg_1.get()), su(0u32), k1p).shl(su(5u32))
+        let d1i = k1n.add(lane)
+        let d1 = S3 { x: wg_vx.load(d1i), y: wg_vy.load(d1i), z: wg_vz.load(d1i) }
+        l3_set(force_l, s3_add(l3_get(force_l), kbd_tri_force(l3_get(r1_1), d1, t1_1.get(), wg_vt.load(d1i), tg1_1.get())))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+        graphics.shaders.begin_uniform_if(wid.lt(wg8.add(wg4)))
+        let idx2 = wid.sub(wg8).shl(su(5u32)).add(lane)
+        v_l.set(ro_u(0u32, n8_pad.add(idx2)))
+        let r0_2 = l3_new(s3_zero())
+        let t0_2 = graphics.shaders.local_f32(sf(0.0f32))
+        let tg0_2 = graphics.shaders.local_f32(sf(0.0f32))
+        let live_2 = graphics.shaders.local_bool(sb(false))
+        graphics.shaders.begin_if(u_ne(v_l.get(), su(kbd_NONE)))
+        l4_set(p_l, ro_s4(0u32, v_l.get().mul(su(4u32))))
+        let pc2 = l4_get(p_l)
+        graphics.shaders.begin_if(pc2.w.gt(sf(0.0f32)).and(count.gt(su(0u32))))
+        live_2.set(sb(true))
+        graphics.shaders.begin_if(is_begin.not())
+        l3_set(last_l, ro_s3(2u32, v_l.get().mul(su(4u32))))
+        graphics.shaders.end_if()
+        let at2 = sub.mul(n4_pad).add(idx2)
+        let vf2 = ro_u2(4u32, at2.mul(su(2u32)))
+        let g2 = ro_u(5u32, at2)
+        l3_set(r0_2, kbd_load_rel(vf2.x, s4_xyz(pc2), l3_get(last_l), is_begin))
+        t0_2.set(kbd_load_tq(vf2.y, last_end))
+        tg0_2.set(kbd_load_tq(g2, last_end))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let r0v2 = l3_get(r0_2)
+        wg_vx.store(lid, r0v2.x)
+        wg_vy.store(lid, r0v2.y)
+        wg_vz.store(lid, r0v2.z)
+        wg_vt.store(lid, t0_2.get())
+        graphics.shaders.workgroup_barrier()
+        graphics.shaders.begin_if(live_2.get())
+        let nxti = sub.add(su(1u32)).bit_and(su(3u32)).shl(su(5u32)).add(lane)
+        let d2 = S3 { x: wg_vx.load(nxti), y: wg_vy.load(nxti), z: wg_vz.load(nxti) }
+        l3_set(force_l, kbd_tri_force(l3_get(r0_2), d2, t0_2.get(), wg_vt.load(nxti), tg0_2.get()))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+        let idx3 = wid.sub(wg8).sub(wg4).shl(su(5u32)).add(lane)
+        graphics.shaders.begin_if(idx3.lt(nc))
+        v_l.set(ro_u(0u32, n8_pad.add(n4_pad).add(idx3)))
+        l4_set(p_l, ro_s4(0u32, v_l.get().mul(su(4u32))))
+        let pc3 = l4_get(p_l)
+        graphics.shaders.begin_if(pc3.w.gt(sf(0.0f32)).and(count.gt(su(0u32))))
+        graphics.shaders.begin_if(is_begin.not())
+        l3_set(last_l, ro_s3(2u32, v_l.get().mul(su(4u32))))
+        graphics.shaders.end_if()
+        let start_k = ro_u(6u32, idx3)
+        let end_l = graphics.shaders.local_u32(ro_u(6u32, idx3.add(su(1u32))))
+        let k3 = graphics.shaders.local_u32(start_k.add(sub))
+        graphics.shaders.begin_while(|| { k3.get().lt(end_l.get()) }, std.u32.MAX)
+        let kb3 = k3.get()
+        let wb3 = kb3.mul(su(5u32))
+        let id0 = ro_u(7u32, wb3)
+        let id1 = ro_u(7u32, wb3.add(su(1u32)))
+        let fold0 = ro_u(7u32, wb3.add(su(2u32)))
+        let fold1 = ro_u(7u32, wb3.add(su(3u32)))
+        let fold2 = ro_u(7u32, wb3.add(su(4u32)))
+        let last3 = l3_get(last_l)
+        let pxyz3 = s4_xyz(l4_get(p_l))
+        let rel0 = kbd_load_rel(id0, pxyz3, last3, is_begin)
+        let rel1 = kbd_load_rel(id1, pxyz3, last3, is_begin)
+        let tq0 = kbd_load_tq(fold0, last_end)
+        let tq1 = kbd_load_tq(fold1, last_end)
+        let tq2 = kbd_load_tq(fold2, last_end)
+        l3_set(force_l, s3_add(l3_get(force_l), kbd_tri_force(rel0, rel1, tq0, tq1, tq2)))
+        k3.set(kb3.add(su(4u32)))
+        graphics.shaders.end_while()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(sub.gt(su(0u32)))
+        let slotf = sub.sub(su(1u32)).mul(su(32u32)).add(lane)
+        let fv = l3_get(force_l)
+        wg_fx.store(slotf, fv.x)
+        wg_fy.store(slotf, fv.y)
+        wg_fz.store(slotf, fv.z)
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        graphics.shaders.begin_if(sub.eq(su(0u32)).and(u_ne(v_l.get(), su(kbd_NONE))))
+        let next_l = l3_new(s3_zero())
+        graphics.shaders.begin_if(l4_get(p_l).w.gt(sf(0.0f32)).and(count.gt(su(0u32))))
+        let fs = l3_get(force_l)
+        let s1v = s3(wg_fx.load(lane), wg_fy.load(lane), wg_fz.load(lane))
+        let mid32 = lane.add(su(32u32))
+        let s2v = s3(wg_fx.load(mid32), wg_fy.load(mid32), wg_fz.load(mid32))
+        let mid64 = lane.add(su(64u32))
+        let s3v = s3(wg_fx.load(mid64), wg_fy.load(mid64), wg_fz.load(mid64))
+        let sum3 = s3_add(s3_add(fs, s1v), s3_add(s2v, s3v))
+        let pw = l4_get(p_l).w
+        l3_set(next_l, s3_scale(sum3, step.mul(pw)))
+        graphics.shaders.begin_if(is_begin.not())
+        // Before the first pass there was no way yet, only that of the last substep.
+        let before = s3_select(u_ne(flags.bit_and(su(4u32)), su(0u32)), s3_zero(), rw_f_s3(4u32, v_l.get().mul(su(4u32))))
+        let last_s = l3_get(last_l)
+        let carry_term = s3_add(last_s, s3_scale(s3_sub(last_s, before), carry))
+        l3_set(next_l, s3_add(l3_get(next_l), carry_term))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(u_ne(flags.bit_and(su(2u32)), su(0u32)))
+        graphics.shaders.begin_if(l4_get(p_l).w.gt(sf(0.0f32)))
+        let pv = l4_get(p_l)
+        let by = s3_scale(l3_get(next_l), part)
+        let (np, rp) = core_shift(pv, by)
+        let vi = v_l.get().mul(su(4u32))
+        rw_f_set_s4(0u32, vi, np)
+        let rep = rw_f_s4(3u32, vi)
+        rw_f_set_s4(3u32, vi, s4_add(rep, s4_from3_w(rp, sf(0.0f32))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+        rw_f_set_s4(4u32, v_l.get().mul(su(4u32)), s4_from3_w(l3_get(next_l), sf(0.0f32)))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}

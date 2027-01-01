@@ -1,0 +1,1561 @@
+namespace ba_cloth_gpu.garment
+
+// Shared graphics.shaders compute builder helpers. Everything here is priv so
+// kernel files in namespace ba_cloth_gpu.garment can use the bare names without
+// exporting them from the package.
+
+@derive(Copy)
+priv struct S2 {
+    priv x: graphics.shaders.Scalar
+    priv y: graphics.shaders.Scalar
+}
+
+@derive(Copy)
+priv struct S3 {
+    priv x: graphics.shaders.Scalar
+    priv y: graphics.shaders.Scalar
+    priv z: graphics.shaders.Scalar
+}
+
+@derive(Copy)
+priv struct S4 {
+    priv x: graphics.shaders.Scalar
+    priv y: graphics.shaders.Scalar
+    priv z: graphics.shaders.Scalar
+    priv w: graphics.shaders.Scalar
+}
+
+@derive(Copy)
+priv struct U2 {
+    priv x: graphics.shaders.Uint
+    priv y: graphics.shaders.Uint
+}
+
+@derive(Copy)
+priv struct U3 {
+    priv x: graphics.shaders.Uint
+    priv y: graphics.shaders.Uint
+    priv z: graphics.shaders.Uint
+}
+
+@derive(Copy)
+priv struct U4 {
+    priv x: graphics.shaders.Uint
+    priv y: graphics.shaders.Uint
+    priv z: graphics.shaders.Uint
+    priv w: graphics.shaders.Uint
+}
+
+@derive(Copy)
+priv struct I2 {
+    priv x: graphics.shaders.Int
+    priv y: graphics.shaders.Int
+}
+
+@derive(Copy)
+priv struct I3 {
+    priv x: graphics.shaders.Int
+    priv y: graphics.shaders.Int
+    priv z: graphics.shaders.Int
+}
+
+@derive(Copy)
+priv struct I4 {
+    priv x: graphics.shaders.Int
+    priv y: graphics.shaders.Int
+    priv z: graphics.shaders.Int
+    priv w: graphics.shaders.Int
+}
+
+priv struct M3 {
+    priv c0: S3
+    priv c1: S3
+    priv c2: S3
+}
+
+@derive(Copy)
+priv struct L2 {
+    priv x: graphics.shaders.LocalF32
+    priv y: graphics.shaders.LocalF32
+}
+
+@derive(Copy)
+priv struct L3 {
+    priv x: graphics.shaders.LocalF32
+    priv y: graphics.shaders.LocalF32
+    priv z: graphics.shaders.LocalF32
+}
+
+@derive(Copy)
+priv struct L4 {
+    priv x: graphics.shaders.LocalF32
+    priv y: graphics.shaders.LocalF32
+    priv z: graphics.shaders.LocalF32
+    priv w: graphics.shaders.LocalF32
+}
+
+@derive(Copy)
+priv struct LU2 {
+    priv x: graphics.shaders.LocalU32
+    priv y: graphics.shaders.LocalU32
+}
+
+@derive(Copy)
+priv struct LU3 {
+    priv x: graphics.shaders.LocalU32
+    priv y: graphics.shaders.LocalU32
+    priv z: graphics.shaders.LocalU32
+}
+
+@derive(Copy)
+priv struct LU4 {
+    priv x: graphics.shaders.LocalU32
+    priv y: graphics.shaders.LocalU32
+    priv z: graphics.shaders.LocalU32
+    priv w: graphics.shaders.LocalU32
+}
+
+@derive(Copy)
+priv struct LI3 {
+    priv x: graphics.shaders.LocalI32
+    priv y: graphics.shaders.LocalI32
+    priv z: graphics.shaders.LocalI32
+}
+
+// ---------------------------------------------------------------------------
+// Scalar constructors and predicates
+// ---------------------------------------------------------------------------
+
+priv fn sf(v: f32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.f(v)
+}
+
+priv fn su(v: u32) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.u(v)
+}
+
+priv fn si(v: i32) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.i(v)
+}
+
+priv fn sb(v: bool) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.b(v)
+}
+
+priv fn s_is_finite(x: graphics.shaders.Scalar) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    x.as_uint().bit_and(su(0x7f800000u32)).eq(su(0x7f800000u32)).not()
+}
+
+priv fn s_is_nan(x: graphics.shaders.Scalar) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    x.as_uint().bit_and(su(0x7fffffffu32)).gt(su(0x7f800000u32))
+}
+
+priv fn s_ne(a: graphics.shaders.Scalar, b: graphics.shaders.Scalar) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    a.eq(b).not()
+}
+
+priv fn u_ne(a: graphics.shaders.Uint, b: graphics.shaders.Uint) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    a.eq(b).not()
+}
+
+priv fn i_ne(a: graphics.shaders.Int, b: graphics.shaders.Int) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    a.eq(b).not()
+}
+
+priv fn b_select(c: graphics.shaders.Bool, t: graphics.shaders.Bool, f: graphics.shaders.Bool) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    c.and(t).or(c.not().and(f))
+}
+
+priv fn s_select(c: graphics.shaders.Bool, t: graphics.shaders.Scalar, f: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    c.select(t, f)
+}
+
+priv fn s_round_even(x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let big = x.abs().ge(sf(8388608.0f32))
+    let fl = x.floor()
+    let frac = x.sub(fl)
+    let half_fl = fl.mul(sf(0.5f32))
+    let is_even = half_fl.floor().mul(sf(2.0f32)).eq(fl)
+    let up = frac.gt(sf(0.5f32)).or(frac.eq(sf(0.5f32)).and(is_even.not()))
+    let r = s_select(up, fl.add(sf(1.0f32)), fl)
+    s_select(big, x, r)
+}
+
+priv fn u_select(c: graphics.shaders.Bool, t: graphics.shaders.Uint, f: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    c.select_uint(t, f)
+}
+
+priv fn i_select(c: graphics.shaders.Bool, t: graphics.shaders.Int, f: graphics.shaders.Int) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    c.select_int(t, f)
+}
+
+priv fn s_step(edge: graphics.shaders.Scalar, x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    x.ge(edge).select(sf(1.0f32), sf(0.0f32))
+}
+
+priv fn s_trunc(x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    x.ge(sf(0.0f32)).select(x.floor(), x.ceil())
+}
+
+priv fn s_clamp(x: graphics.shaders.Scalar, lo: graphics.shaders.Scalar, hi: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    x.clamp(lo, hi)
+}
+
+priv fn s_to_i32_safe(x: graphics.shaders.Scalar) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    let is_nan = s_is_nan(x)
+    let clamped = x.clamp(sf(-2147483520.0f32), sf(2147483520.0f32))
+    s_select(is_nan, sf(0.0f32), clamped).to_int()
+}
+
+priv fn s_to_u32_safe(x: graphics.shaders.Scalar) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let is_nan = s_is_nan(x)
+    let clamped = x.clamp(sf(0.0f32), sf(4294967040.0f32))
+    s_select(is_nan, sf(0.0f32), clamped).to_uint()
+}
+
+priv fn s_as_i32(x: graphics.shaders.Scalar) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    x.as_uint().to_int()
+}
+
+priv fn i_as_f32(x: graphics.shaders.Int) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    x.to_f32()
+}
+
+priv fn s_atan2(y: graphics.shaders.Scalar, x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    y.atan2(x)
+}
+
+priv fn s_rsqrt(x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    x.rsqrt()
+}
+
+priv fn s_fma(a: graphics.shaders.Scalar, b: graphics.shaders.Scalar, c: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    a.fma(b, c)
+}
+
+// ---------------------------------------------------------------------------
+// f32 2D vector helpers
+// ---------------------------------------------------------------------------
+
+priv fn s2(x: graphics.shaders.Scalar, y: graphics.shaders.Scalar) -> S2 {
+    S2 { x: x, y: y }
+}
+
+priv fn s2_splat(v: graphics.shaders.Scalar) -> S2 {
+    S2 { x: v, y: v }
+}
+
+priv fn s2_zero() -> S2 needs { graphics.shaders.ComputeBuild } {
+    s2_splat(sf(0.0f32))
+}
+
+priv fn s2_add(a: S2, b: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.add(b.x), y: a.y.add(b.y) }
+}
+
+priv fn s2_sub(a: S2, b: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.sub(b.x), y: a.y.sub(b.y) }
+}
+
+priv fn s2_mul(a: S2, b: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.mul(b.x), y: a.y.mul(b.y) }
+}
+
+priv fn s2_div(a: S2, b: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.div(b.x), y: a.y.div(b.y) }
+}
+
+priv fn s2_scale(a: S2, k: graphics.shaders.Scalar) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.mul(k), y: a.y.mul(k) }
+}
+
+priv fn s2_scale_f(a: S2, k: f32) -> S2 needs { graphics.shaders.ComputeBuild } {
+    s2_scale(a, sf(k))
+}
+
+priv fn s2_div_s(a: S2, k: graphics.shaders.Scalar) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.div(k), y: a.y.div(k) }
+}
+
+priv fn s2_neg(a: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.neg(), y: a.y.neg() }
+}
+
+priv fn s2_dot(a: S2, b: S2) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    a.x.mul(b.x).add(a.y.mul(b.y))
+}
+
+priv fn s2_len2(a: S2) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s2_dot(a, a)
+}
+
+priv fn s2_len(a: S2) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s2_len2(a).sqrt()
+}
+
+priv fn s2_dist(a: S2, b: S2) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s2_len(s2_sub(a, b))
+}
+
+priv fn s2_dist2(a: S2, b: S2) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s2_len2(s2_sub(a, b))
+}
+
+priv fn s2_norm_or(v: S2, fb: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    let l2 = s2_len2(v)
+    let inv = l2.max(sf(1e-18f32)).rsqrt()
+    let unit = s2_scale(v, inv)
+    s2_select(l2.gt(sf(1e-18f32)), unit, fb)
+}
+
+priv fn s2_norm(v: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    s2_norm_or(v, s2_zero())
+}
+
+priv fn s2_min(a: S2, b: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.min(b.x), y: a.y.min(b.y) }
+}
+
+priv fn s2_max(a: S2, b: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.max(b.x), y: a.y.max(b.y) }
+}
+
+priv fn s2_abs(a: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.abs(), y: a.y.abs() }
+}
+
+priv fn s2_mix(a: S2, b: S2, t: graphics.shaders.Scalar) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.mix(b.x, t), y: a.y.mix(b.y, t) }
+}
+
+priv fn s2_clamp(v: S2, lo: S2, hi: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: v.x.clamp(lo.x, hi.x), y: v.y.clamp(lo.y, hi.y) }
+}
+
+priv fn s2_select(c: graphics.shaders.Bool, t: S2, f: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: c.select(t.x, f.x), y: c.select(t.y, f.y) }
+}
+
+priv fn s2_eq(a: S2, b: S2) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    a.x.eq(b.x).and(a.y.eq(b.y))
+}
+
+priv fn s2_all_le(a: S2, b: S2) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    a.x.le(b.x).and(a.y.le(b.y))
+}
+
+priv fn s2_all_finite(v: S2) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    s_is_finite(v.x).and(s_is_finite(v.y))
+}
+
+priv fn s2_fma(a: S2, b: S2, c: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.fma(b.x, c.x), y: a.y.fma(b.y, c.y) }
+}
+
+priv fn s2_floor(a: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.floor(), y: a.y.floor() }
+}
+
+priv fn s2_fract(a: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: a.x.fract(), y: a.y.fract() }
+}
+
+priv fn s2_round(a: S2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: s_round_even(a.x), y: s_round_even(a.y) }
+}
+
+// ---------------------------------------------------------------------------
+// f32 3D vector helpers
+// ---------------------------------------------------------------------------
+
+priv fn s3(x: graphics.shaders.Scalar, y: graphics.shaders.Scalar, z: graphics.shaders.Scalar) -> S3 {
+    S3 { x: x, y: y, z: z }
+}
+
+priv fn s3_splat(v: graphics.shaders.Scalar) -> S3 {
+    S3 { x: v, y: v, z: v }
+}
+
+priv fn s3_zero() -> S3 needs { graphics.shaders.ComputeBuild } {
+    s3_splat(sf(0.0f32))
+}
+
+priv fn s3_add(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.add(b.x), y: a.y.add(b.y), z: a.z.add(b.z) }
+}
+
+priv fn s3_sub(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.sub(b.x), y: a.y.sub(b.y), z: a.z.sub(b.z) }
+}
+
+priv fn s3_mul(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.mul(b.x), y: a.y.mul(b.y), z: a.z.mul(b.z) }
+}
+
+priv fn s3_div(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.div(b.x), y: a.y.div(b.y), z: a.z.div(b.z) }
+}
+
+priv fn s3_scale(a: S3, k: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.mul(k), y: a.y.mul(k), z: a.z.mul(k) }
+}
+
+priv fn s3_scale_f(a: S3, k: f32) -> S3 needs { graphics.shaders.ComputeBuild } {
+    s3_scale(a, sf(k))
+}
+
+priv fn s3_div_s(a: S3, k: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.div(k), y: a.y.div(k), z: a.z.div(k) }
+}
+
+priv fn s3_neg(a: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.neg(), y: a.y.neg(), z: a.z.neg() }
+}
+
+priv fn s3_dot(a: S3, b: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    a.x.mul(b.x).add(a.y.mul(b.y)).add(a.z.mul(b.z))
+}
+
+priv fn s3_cross(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: a.y.mul(b.z).sub(a.z.mul(b.y)),
+        y: a.z.mul(b.x).sub(a.x.mul(b.z)),
+        z: a.x.mul(b.y).sub(a.y.mul(b.x)),
+    }
+}
+
+priv fn s3_len2(a: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s3_dot(a, a)
+}
+
+priv fn s3_len(a: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s3_len2(a).sqrt()
+}
+
+priv fn s3_dist(a: S3, b: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s3_len(s3_sub(a, b))
+}
+
+priv fn s3_dist2(a: S3, b: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s3_len2(s3_sub(a, b))
+}
+
+priv fn s3_norm_or(v: S3, fb: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let l2 = s3_len2(v)
+    let inv = l2.max(sf(1e-18f32)).rsqrt()
+    let unit = s3_scale(v, inv)
+    s3_select(l2.gt(sf(1e-18f32)), unit, fb)
+}
+
+priv fn s3_norm(v: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    s3_norm_or(v, s3_zero())
+}
+
+priv fn s3_min(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) }
+}
+
+priv fn s3_max(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) }
+}
+
+priv fn s3_abs(a: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.abs(), y: a.y.abs(), z: a.z.abs() }
+}
+
+priv fn s3_mix(a: S3, b: S3, t: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.mix(b.x, t), y: a.y.mix(b.y, t), z: a.z.mix(b.z, t) }
+}
+
+priv fn s3_clamp(v: S3, lo: S3, hi: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: v.x.clamp(lo.x, hi.x), y: v.y.clamp(lo.y, hi.y), z: v.z.clamp(lo.z, hi.z) }
+}
+
+priv fn s3_select(c: graphics.shaders.Bool, t: S3, f: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: c.select(t.x, f.x), y: c.select(t.y, f.y), z: c.select(t.z, f.z) }
+}
+
+priv fn s3_eq(a: S3, b: S3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    a.x.eq(b.x).and(a.y.eq(b.y)).and(a.z.eq(b.z))
+}
+
+priv fn s3_all_le(a: S3, b: S3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    a.x.le(b.x).and(a.y.le(b.y)).and(a.z.le(b.z))
+}
+
+priv fn s3_all_finite(v: S3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    s_is_finite(v.x).and(s_is_finite(v.y)).and(s_is_finite(v.z))
+}
+
+priv fn s3_fma(a: S3, b: S3, c: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.fma(b.x, c.x), y: a.y.fma(b.y, c.y), z: a.z.fma(b.z, c.z) }
+}
+
+priv fn s3_floor(a: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.floor(), y: a.y.floor(), z: a.z.floor() }
+}
+
+priv fn s3_fract(a: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.fract(), y: a.y.fract(), z: a.z.fract() }
+}
+
+priv fn s3_round(a: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: s_round_even(a.x), y: s_round_even(a.y), z: s_round_even(a.z) }
+}
+
+// ---------------------------------------------------------------------------
+// f32 4D vector helpers
+// ---------------------------------------------------------------------------
+
+priv fn s4(
+    x: graphics.shaders.Scalar,
+    y: graphics.shaders.Scalar,
+    z: graphics.shaders.Scalar,
+    w: graphics.shaders.Scalar,
+) -> S4 {
+    S4 { x: x, y: y, z: z, w: w }
+}
+
+priv fn s4_splat(v: graphics.shaders.Scalar) -> S4 {
+    S4 { x: v, y: v, z: v, w: v }
+}
+
+priv fn s4_zero() -> S4 needs { graphics.shaders.ComputeBuild } {
+    s4_splat(sf(0.0f32))
+}
+
+priv fn s4_xyz(v: S4) -> S3 {
+    S3 { x: v.x, y: v.y, z: v.z }
+}
+
+priv fn s4_from3_w(v: S3, w: graphics.shaders.Scalar) -> S4 {
+    S4 { x: v.x, y: v.y, z: v.z, w: w }
+}
+
+priv fn s4_add(a: S4, b: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.add(b.x), y: a.y.add(b.y), z: a.z.add(b.z), w: a.w.add(b.w) }
+}
+
+priv fn s4_sub(a: S4, b: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.sub(b.x), y: a.y.sub(b.y), z: a.z.sub(b.z), w: a.w.sub(b.w) }
+}
+
+priv fn s4_mul(a: S4, b: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.mul(b.x), y: a.y.mul(b.y), z: a.z.mul(b.z), w: a.w.mul(b.w) }
+}
+
+priv fn s4_div(a: S4, b: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.div(b.x), y: a.y.div(b.y), z: a.z.div(b.z), w: a.w.div(b.w) }
+}
+
+priv fn s4_scale(a: S4, k: graphics.shaders.Scalar) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.mul(k), y: a.y.mul(k), z: a.z.mul(k), w: a.w.mul(k) }
+}
+
+priv fn s4_scale_f(a: S4, k: f32) -> S4 needs { graphics.shaders.ComputeBuild } {
+    s4_scale(a, sf(k))
+}
+
+priv fn s4_div_s(a: S4, k: graphics.shaders.Scalar) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.div(k), y: a.y.div(k), z: a.z.div(k), w: a.w.div(k) }
+}
+
+priv fn s4_neg(a: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.neg(), y: a.y.neg(), z: a.z.neg(), w: a.w.neg() }
+}
+
+priv fn s4_dot(a: S4, b: S4) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    a.x.mul(b.x).add(a.y.mul(b.y)).add(a.z.mul(b.z)).add(a.w.mul(b.w))
+}
+
+priv fn s4_len2(a: S4) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s4_dot(a, a)
+}
+
+priv fn s4_len(a: S4) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s4_len2(a).sqrt()
+}
+
+priv fn s4_dist(a: S4, b: S4) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s4_len(s4_sub(a, b))
+}
+
+priv fn s4_dist2(a: S4, b: S4) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s4_len2(s4_sub(a, b))
+}
+
+priv fn s4_norm_or(v: S4, fb: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let l2 = s4_len2(v)
+    let inv = l2.max(sf(1e-18f32)).rsqrt()
+    let unit = s4_scale(v, inv)
+    s4_select(l2.gt(sf(1e-18f32)), unit, fb)
+}
+
+priv fn s4_norm(v: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    s4_norm_or(v, s4_zero())
+}
+
+priv fn s4_min(a: S4, b: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z), w: a.w.min(b.w) }
+}
+
+priv fn s4_max(a: S4, b: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z), w: a.w.max(b.w) }
+}
+
+priv fn s4_abs(a: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.abs(), y: a.y.abs(), z: a.z.abs(), w: a.w.abs() }
+}
+
+priv fn s4_mix(a: S4, b: S4, t: graphics.shaders.Scalar) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.mix(b.x, t), y: a.y.mix(b.y, t), z: a.z.mix(b.z, t), w: a.w.mix(b.w, t) }
+}
+
+priv fn s4_clamp(v: S4, lo: S4, hi: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: v.x.clamp(lo.x, hi.x), y: v.y.clamp(lo.y, hi.y), z: v.z.clamp(lo.z, hi.z), w: v.w.clamp(lo.w, hi.w) }
+}
+
+priv fn s4_select(c: graphics.shaders.Bool, t: S4, f: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: c.select(t.x, f.x), y: c.select(t.y, f.y), z: c.select(t.z, f.z), w: c.select(t.w, f.w) }
+}
+
+priv fn s4_eq(a: S4, b: S4) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    a.x.eq(b.x).and(a.y.eq(b.y)).and(a.z.eq(b.z)).and(a.w.eq(b.w))
+}
+
+priv fn s4_all_le(a: S4, b: S4) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    a.x.le(b.x).and(a.y.le(b.y)).and(a.z.le(b.z)).and(a.w.le(b.w))
+}
+
+priv fn s4_all_finite(v: S4) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    s_is_finite(v.x).and(s_is_finite(v.y)).and(s_is_finite(v.z)).and(s_is_finite(v.w))
+}
+
+priv fn s4_fma(a: S4, b: S4, c: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.fma(b.x, c.x), y: a.y.fma(b.y, c.y), z: a.z.fma(b.z, c.z), w: a.w.fma(b.w, c.w) }
+}
+
+priv fn s4_floor(a: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.floor(), y: a.y.floor(), z: a.z.floor(), w: a.w.floor() }
+}
+
+priv fn s4_fract(a: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: a.x.fract(), y: a.y.fract(), z: a.z.fract(), w: a.w.fract() }
+}
+
+priv fn s4_round(a: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: s_round_even(a.x), y: s_round_even(a.y), z: s_round_even(a.z), w: s_round_even(a.w) }
+}
+
+// ---------------------------------------------------------------------------
+// Unsigned and signed integer vector helpers
+// ---------------------------------------------------------------------------
+
+priv fn u2(x: graphics.shaders.Uint, y: graphics.shaders.Uint) -> U2 {
+    U2 { x: x, y: y }
+}
+
+priv fn u2_splat(v: graphics.shaders.Uint) -> U2 {
+    U2 { x: v, y: v }
+}
+
+priv fn u2_zero() -> U2 needs { graphics.shaders.ComputeBuild } {
+    u2_splat(su(0u32))
+}
+
+priv fn u2_add(a: U2, b: U2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: a.x.add(b.x), y: a.y.add(b.y) }
+}
+priv fn u2_sub(a: U2, b: U2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: a.x.sub(b.x), y: a.y.sub(b.y) }
+}
+priv fn u2_mul(a: U2, b: U2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: a.x.mul(b.x), y: a.y.mul(b.y) }
+}
+priv fn u2_div(a: U2, b: U2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: a.x.div(b.x), y: a.y.div(b.y) }
+}
+priv fn u2_rem(a: U2, b: U2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: a.x.rem(b.x), y: a.y.rem(b.y) }
+}
+priv fn u2_bit_and(a: U2, b: U2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: a.x.bit_and(b.x), y: a.y.bit_and(b.y) }
+}
+priv fn u2_bit_or(a: U2, b: U2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: a.x.bit_or(b.x), y: a.y.bit_or(b.y) }
+}
+priv fn u2_bit_xor(a: U2, b: U2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: a.x.bit_xor(b.x), y: a.y.bit_xor(b.y) }
+}
+priv fn u2_min(a: U2, b: U2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: a.x.min(b.x), y: a.y.min(b.y) }
+}
+priv fn u2_max(a: U2, b: U2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: a.x.max(b.x), y: a.y.max(b.y) }
+}
+priv fn u2_select(c: graphics.shaders.Bool, t: U2, f: U2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: c.select_uint(t.x, f.x), y: c.select_uint(t.y, f.y) }
+}
+
+priv fn u3(x: graphics.shaders.Uint, y: graphics.shaders.Uint, z: graphics.shaders.Uint) -> U3 {
+    U3 { x: x, y: y, z: z }
+}
+
+priv fn u3_splat(v: graphics.shaders.Uint) -> U3 {
+    U3 { x: v, y: v, z: v }
+}
+
+priv fn u3_zero() -> U3 needs { graphics.shaders.ComputeBuild } {
+    u3_splat(su(0u32))
+}
+
+priv fn u3_add(a: U3, b: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: a.x.add(b.x), y: a.y.add(b.y), z: a.z.add(b.z) }
+}
+priv fn u3_sub(a: U3, b: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: a.x.sub(b.x), y: a.y.sub(b.y), z: a.z.sub(b.z) }
+}
+priv fn u3_mul(a: U3, b: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: a.x.mul(b.x), y: a.y.mul(b.y), z: a.z.mul(b.z) }
+}
+priv fn u3_div(a: U3, b: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: a.x.div(b.x), y: a.y.div(b.y), z: a.z.div(b.z) }
+}
+priv fn u3_rem(a: U3, b: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: a.x.rem(b.x), y: a.y.rem(b.y), z: a.z.rem(b.z) }
+}
+priv fn u3_bit_and(a: U3, b: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: a.x.bit_and(b.x), y: a.y.bit_and(b.y), z: a.z.bit_and(b.z) }
+}
+priv fn u3_bit_or(a: U3, b: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: a.x.bit_or(b.x), y: a.y.bit_or(b.y), z: a.z.bit_or(b.z) }
+}
+priv fn u3_bit_xor(a: U3, b: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: a.x.bit_xor(b.x), y: a.y.bit_xor(b.y), z: a.z.bit_xor(b.z) }
+}
+priv fn u3_min(a: U3, b: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) }
+}
+priv fn u3_max(a: U3, b: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) }
+}
+priv fn u3_select(c: graphics.shaders.Bool, t: U3, f: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: c.select_uint(t.x, f.x), y: c.select_uint(t.y, f.y), z: c.select_uint(t.z, f.z) }
+}
+
+priv fn u4(
+    x: graphics.shaders.Uint,
+    y: graphics.shaders.Uint,
+    z: graphics.shaders.Uint,
+    w: graphics.shaders.Uint,
+) -> U4 {
+    U4 { x: x, y: y, z: z, w: w }
+}
+
+priv fn u4_splat(v: graphics.shaders.Uint) -> U4 {
+    U4 { x: v, y: v, z: v, w: v }
+}
+
+priv fn u4_zero() -> U4 needs { graphics.shaders.ComputeBuild } {
+    u4_splat(su(0u32))
+}
+
+priv fn u4_add(a: U4, b: U4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: a.x.add(b.x), y: a.y.add(b.y), z: a.z.add(b.z), w: a.w.add(b.w) }
+}
+priv fn u4_sub(a: U4, b: U4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: a.x.sub(b.x), y: a.y.sub(b.y), z: a.z.sub(b.z), w: a.w.sub(b.w) }
+}
+priv fn u4_mul(a: U4, b: U4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: a.x.mul(b.x), y: a.y.mul(b.y), z: a.z.mul(b.z), w: a.w.mul(b.w) }
+}
+priv fn u4_div(a: U4, b: U4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: a.x.div(b.x), y: a.y.div(b.y), z: a.z.div(b.z), w: a.w.div(b.w) }
+}
+priv fn u4_rem(a: U4, b: U4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: a.x.rem(b.x), y: a.y.rem(b.y), z: a.z.rem(b.z), w: a.w.rem(b.w) }
+}
+priv fn u4_bit_and(a: U4, b: U4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: a.x.bit_and(b.x), y: a.y.bit_and(b.y), z: a.z.bit_and(b.z), w: a.w.bit_and(b.w) }
+}
+priv fn u4_bit_or(a: U4, b: U4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: a.x.bit_or(b.x), y: a.y.bit_or(b.y), z: a.z.bit_or(b.z), w: a.w.bit_or(b.w) }
+}
+priv fn u4_bit_xor(a: U4, b: U4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: a.x.bit_xor(b.x), y: a.y.bit_xor(b.y), z: a.z.bit_xor(b.z), w: a.w.bit_xor(b.w) }
+}
+priv fn u4_min(a: U4, b: U4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z), w: a.w.min(b.w) }
+}
+priv fn u4_max(a: U4, b: U4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z), w: a.w.max(b.w) }
+}
+priv fn u4_select(c: graphics.shaders.Bool, t: U4, f: U4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: c.select_uint(t.x, f.x), y: c.select_uint(t.y, f.y), z: c.select_uint(t.z, f.z), w: c.select_uint(t.w, f.w) }
+}
+
+priv fn i2(x: graphics.shaders.Int, y: graphics.shaders.Int) -> I2 {
+    I2 { x: x, y: y }
+}
+
+priv fn i2_splat(v: graphics.shaders.Int) -> I2 {
+    I2 { x: v, y: v }
+}
+
+priv fn i2_add(a: I2, b: I2) -> I2 needs { graphics.shaders.ComputeBuild } {
+    I2 { x: a.x.add(b.x), y: a.y.add(b.y) }
+}
+priv fn i2_sub(a: I2, b: I2) -> I2 needs { graphics.shaders.ComputeBuild } {
+    I2 { x: a.x.sub(b.x), y: a.y.sub(b.y) }
+}
+priv fn i2_mul(a: I2, b: I2) -> I2 needs { graphics.shaders.ComputeBuild } {
+    I2 { x: a.x.mul(b.x), y: a.y.mul(b.y) }
+}
+priv fn i2_neg(a: I2) -> I2 needs { graphics.shaders.ComputeBuild } {
+    I2 { x: a.x.neg(), y: a.y.neg() }
+}
+priv fn i2_abs(a: I2) -> I2 needs { graphics.shaders.ComputeBuild } {
+    I2 { x: a.x.abs(), y: a.y.abs() }
+}
+priv fn i2_min(a: I2, b: I2) -> I2 needs { graphics.shaders.ComputeBuild } {
+    I2 { x: a.x.min(b.x), y: a.y.min(b.y) }
+}
+priv fn i2_max(a: I2, b: I2) -> I2 needs { graphics.shaders.ComputeBuild } {
+    I2 { x: a.x.max(b.x), y: a.y.max(b.y) }
+}
+priv fn i2_select(c: graphics.shaders.Bool, t: I2, f: I2) -> I2 needs { graphics.shaders.ComputeBuild } {
+    I2 { x: c.select_int(t.x, f.x), y: c.select_int(t.y, f.y) }
+}
+
+priv fn i3(x: graphics.shaders.Int, y: graphics.shaders.Int, z: graphics.shaders.Int) -> I3 {
+    I3 { x: x, y: y, z: z }
+}
+
+priv fn i3_splat(v: graphics.shaders.Int) -> I3 {
+    I3 { x: v, y: v, z: v }
+}
+
+priv fn i3_zero() -> I3 needs { graphics.shaders.ComputeBuild } {
+    i3_splat(si(0i32))
+}
+
+priv fn i3_add(a: I3, b: I3) -> I3 needs { graphics.shaders.ComputeBuild } {
+    I3 { x: a.x.add(b.x), y: a.y.add(b.y), z: a.z.add(b.z) }
+}
+priv fn i3_sub(a: I3, b: I3) -> I3 needs { graphics.shaders.ComputeBuild } {
+    I3 { x: a.x.sub(b.x), y: a.y.sub(b.y), z: a.z.sub(b.z) }
+}
+priv fn i3_mul(a: I3, b: I3) -> I3 needs { graphics.shaders.ComputeBuild } {
+    I3 { x: a.x.mul(b.x), y: a.y.mul(b.y), z: a.z.mul(b.z) }
+}
+priv fn i3_neg(a: I3) -> I3 needs { graphics.shaders.ComputeBuild } {
+    I3 { x: a.x.neg(), y: a.y.neg(), z: a.z.neg() }
+}
+priv fn i3_abs(a: I3) -> I3 needs { graphics.shaders.ComputeBuild } {
+    I3 { x: a.x.abs(), y: a.y.abs(), z: a.z.abs() }
+}
+priv fn i3_min(a: I3, b: I3) -> I3 needs { graphics.shaders.ComputeBuild } {
+    I3 { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) }
+}
+priv fn i3_max(a: I3, b: I3) -> I3 needs { graphics.shaders.ComputeBuild } {
+    I3 { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) }
+}
+priv fn i3_select(c: graphics.shaders.Bool, t: I3, f: I3) -> I3 needs { graphics.shaders.ComputeBuild } {
+    I3 { x: c.select_int(t.x, f.x), y: c.select_int(t.y, f.y), z: c.select_int(t.z, f.z) }
+}
+
+priv fn i4(
+    x: graphics.shaders.Int,
+    y: graphics.shaders.Int,
+    z: graphics.shaders.Int,
+    w: graphics.shaders.Int,
+) -> I4 {
+    I4 { x: x, y: y, z: z, w: w }
+}
+
+priv fn i4_splat(v: graphics.shaders.Int) -> I4 {
+    I4 { x: v, y: v, z: v, w: v }
+}
+
+priv fn i4_add(a: I4, b: I4) -> I4 needs { graphics.shaders.ComputeBuild } {
+    I4 { x: a.x.add(b.x), y: a.y.add(b.y), z: a.z.add(b.z), w: a.w.add(b.w) }
+}
+priv fn i4_sub(a: I4, b: I4) -> I4 needs { graphics.shaders.ComputeBuild } {
+    I4 { x: a.x.sub(b.x), y: a.y.sub(b.y), z: a.z.sub(b.z), w: a.w.sub(b.w) }
+}
+priv fn i4_mul(a: I4, b: I4) -> I4 needs { graphics.shaders.ComputeBuild } {
+    I4 { x: a.x.mul(b.x), y: a.y.mul(b.y), z: a.z.mul(b.z), w: a.w.mul(b.w) }
+}
+priv fn i4_neg(a: I4) -> I4 needs { graphics.shaders.ComputeBuild } {
+    I4 { x: a.x.neg(), y: a.y.neg(), z: a.z.neg(), w: a.w.neg() }
+}
+priv fn i4_abs(a: I4) -> I4 needs { graphics.shaders.ComputeBuild } {
+    I4 { x: a.x.abs(), y: a.y.abs(), z: a.z.abs(), w: a.w.abs() }
+}
+priv fn i4_min(a: I4, b: I4) -> I4 needs { graphics.shaders.ComputeBuild } {
+    I4 { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z), w: a.w.min(b.w) }
+}
+priv fn i4_max(a: I4, b: I4) -> I4 needs { graphics.shaders.ComputeBuild } {
+    I4 { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z), w: a.w.max(b.w) }
+}
+priv fn i4_select(c: graphics.shaders.Bool, t: I4, f: I4) -> I4 needs { graphics.shaders.ComputeBuild } {
+    I4 { x: c.select_int(t.x, f.x), y: c.select_int(t.y, f.y), z: c.select_int(t.z, f.z), w: c.select_int(t.w, f.w) }
+}
+
+// ---------------------------------------------------------------------------
+// 3x3 matrices, column-major
+// ---------------------------------------------------------------------------
+
+priv fn sm3_from_cols(c0: S3, c1: S3, c2: S3) -> M3 {
+    M3 { c0: c0, c1: c1, c2: c2 }
+}
+
+priv fn sm3_identity() -> M3 needs { graphics.shaders.ComputeBuild } {
+    M3 {
+        c0: s3(sf(1.0f32), sf(0.0f32), sf(0.0f32)),
+        c1: s3(sf(0.0f32), sf(1.0f32), sf(0.0f32)),
+        c2: s3(sf(0.0f32), sf(0.0f32), sf(1.0f32)),
+    }
+}
+
+priv fn sm3_mul_s3(m: M3, v: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    s3_add(s3_add(s3_scale(m.c0, v.x), s3_scale(m.c1, v.y)), s3_scale(m.c2, v.z))
+}
+
+priv fn sm3_mul(a: M3, b: M3) -> M3 needs { graphics.shaders.ComputeBuild } {
+    sm3_from_cols(sm3_mul_s3(a, b.c0), sm3_mul_s3(a, b.c1), sm3_mul_s3(a, b.c2))
+}
+
+priv fn sm3_transpose(m: M3) -> M3 needs { graphics.shaders.ComputeBuild } {
+    M3 {
+        c0: s3(m.c0.x, m.c1.x, m.c2.x),
+        c1: s3(m.c0.y, m.c1.y, m.c2.y),
+        c2: s3(m.c0.z, m.c1.z, m.c2.z),
+    }
+}
+
+priv fn sm3_det(m: M3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s3_dot(m.c2, s3_cross(m.c0, m.c1))
+}
+
+priv fn sm3_add(a: M3, b: M3) -> M3 needs { graphics.shaders.ComputeBuild } {
+    sm3_from_cols(s3_add(a.c0, b.c0), s3_add(a.c1, b.c1), s3_add(a.c2, b.c2))
+}
+
+priv fn sm3_sub(a: M3, b: M3) -> M3 needs { graphics.shaders.ComputeBuild } {
+    sm3_from_cols(s3_sub(a.c0, b.c0), s3_sub(a.c1, b.c1), s3_sub(a.c2, b.c2))
+}
+
+priv fn sm3_scale(m: M3, k: graphics.shaders.Scalar) -> M3 needs { graphics.shaders.ComputeBuild } {
+    sm3_from_cols(s3_scale(m.c0, k), s3_scale(m.c1, k), s3_scale(m.c2, k))
+}
+
+priv fn sm3_select(c: graphics.shaders.Bool, t: M3, f: M3) -> M3 needs { graphics.shaders.ComputeBuild } {
+    sm3_from_cols(s3_select(c, t.c0, f.c0), s3_select(c, t.c1, f.c1), s3_select(c, t.c2, f.c2))
+}
+
+// ---------------------------------------------------------------------------
+// Local wrappers
+// ---------------------------------------------------------------------------
+
+priv fn l2_new(v: S2) -> L2 needs { graphics.shaders.ComputeBuild } {
+    L2 { x: graphics.shaders.local_f32(v.x), y: graphics.shaders.local_f32(v.y) }
+}
+
+priv fn l2_get(l: L2) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: graphics.shaders.LocalF32.get(l.x), y: graphics.shaders.LocalF32.get(l.y) }
+}
+
+priv fn l2_set(l: L2, v: S2) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.LocalF32.set(l.x, v.x)
+    graphics.shaders.LocalF32.set(l.y, v.y)
+}
+
+priv fn l3_new(v: S3) -> L3 needs { graphics.shaders.ComputeBuild } {
+    L3 {
+        x: graphics.shaders.local_f32(v.x),
+        y: graphics.shaders.local_f32(v.y),
+        z: graphics.shaders.local_f32(v.z),
+    }
+}
+
+priv fn l3_get(l: L3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: graphics.shaders.LocalF32.get(l.x),
+        y: graphics.shaders.LocalF32.get(l.y),
+        z: graphics.shaders.LocalF32.get(l.z),
+    }
+}
+
+priv fn l3_set(l: L3, v: S3) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.LocalF32.set(l.x, v.x)
+    graphics.shaders.LocalF32.set(l.y, v.y)
+    graphics.shaders.LocalF32.set(l.z, v.z)
+}
+
+priv fn l4_new(v: S4) -> L4 needs { graphics.shaders.ComputeBuild } {
+    L4 {
+        x: graphics.shaders.local_f32(v.x),
+        y: graphics.shaders.local_f32(v.y),
+        z: graphics.shaders.local_f32(v.z),
+        w: graphics.shaders.local_f32(v.w),
+    }
+}
+
+priv fn l4_get(l: L4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 {
+        x: graphics.shaders.LocalF32.get(l.x),
+        y: graphics.shaders.LocalF32.get(l.y),
+        z: graphics.shaders.LocalF32.get(l.z),
+        w: graphics.shaders.LocalF32.get(l.w),
+    }
+}
+
+priv fn l4_set(l: L4, v: S4) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.LocalF32.set(l.x, v.x)
+    graphics.shaders.LocalF32.set(l.y, v.y)
+    graphics.shaders.LocalF32.set(l.z, v.z)
+    graphics.shaders.LocalF32.set(l.w, v.w)
+}
+
+priv fn lu2_new(v: U2) -> LU2 needs { graphics.shaders.ComputeBuild } {
+    LU2 { x: graphics.shaders.local_u32(v.x), y: graphics.shaders.local_u32(v.y) }
+}
+
+priv fn lu2_get(l: LU2) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: graphics.shaders.LocalU32.get(l.x), y: graphics.shaders.LocalU32.get(l.y) }
+}
+
+priv fn lu2_set(l: LU2, v: U2) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.LocalU32.set(l.x, v.x)
+    graphics.shaders.LocalU32.set(l.y, v.y)
+}
+
+priv fn lu3_new(v: U3) -> LU3 needs { graphics.shaders.ComputeBuild } {
+    LU3 {
+        x: graphics.shaders.local_u32(v.x),
+        y: graphics.shaders.local_u32(v.y),
+        z: graphics.shaders.local_u32(v.z),
+    }
+}
+
+priv fn lu3_get(l: LU3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 {
+        x: graphics.shaders.LocalU32.get(l.x),
+        y: graphics.shaders.LocalU32.get(l.y),
+        z: graphics.shaders.LocalU32.get(l.z),
+    }
+}
+
+priv fn lu3_set(l: LU3, v: U3) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.LocalU32.set(l.x, v.x)
+    graphics.shaders.LocalU32.set(l.y, v.y)
+    graphics.shaders.LocalU32.set(l.z, v.z)
+}
+
+priv fn lu4_new(v: U4) -> LU4 needs { graphics.shaders.ComputeBuild } {
+    LU4 {
+        x: graphics.shaders.local_u32(v.x),
+        y: graphics.shaders.local_u32(v.y),
+        z: graphics.shaders.local_u32(v.z),
+        w: graphics.shaders.local_u32(v.w),
+    }
+}
+
+priv fn lu4_get(l: LU4) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 {
+        x: graphics.shaders.LocalU32.get(l.x),
+        y: graphics.shaders.LocalU32.get(l.y),
+        z: graphics.shaders.LocalU32.get(l.z),
+        w: graphics.shaders.LocalU32.get(l.w),
+    }
+}
+
+priv fn lu4_set(l: LU4, v: U4) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.LocalU32.set(l.x, v.x)
+    graphics.shaders.LocalU32.set(l.y, v.y)
+    graphics.shaders.LocalU32.set(l.z, v.z)
+    graphics.shaders.LocalU32.set(l.w, v.w)
+}
+
+priv fn li3_new(v: I3) -> LI3 needs { graphics.shaders.ComputeBuild } {
+    LI3 {
+        x: graphics.shaders.local_i32(v.x),
+        y: graphics.shaders.local_i32(v.y),
+        z: graphics.shaders.local_i32(v.z),
+    }
+}
+
+priv fn li3_get(l: LI3) -> I3 needs { graphics.shaders.ComputeBuild } {
+    I3 {
+        x: graphics.shaders.LocalI32.get(l.x),
+        y: graphics.shaders.LocalI32.get(l.y),
+        z: graphics.shaders.LocalI32.get(l.z),
+    }
+}
+
+priv fn li3_set(l: LI3, v: I3) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.LocalI32.set(l.x, v.x)
+    graphics.shaders.LocalI32.set(l.y, v.y)
+    graphics.shaders.LocalI32.set(l.z, v.z)
+}
+
+// ---------------------------------------------------------------------------
+// Struct-buffer word access (BaU32: one uint field `v`, std430 stride 4)
+// ---------------------------------------------------------------------------
+
+priv fn ba_u32_layout() -> graphics.shaders.StructLayout {
+    graphics.shaders.StructLayout.build("BaU32", .Std430, [
+        graphics.shaders.FieldSpec { name: "v", ty: .U32 },
+    ])
+}
+
+priv fn ro_word(slot: u32) -> graphics.shaders.StructBuffer needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.struct_buffer(slot, ba_u32_layout())
+}
+
+priv fn rw_word(slot: u32) -> graphics.shaders.RWStructBuffer needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.rw_struct_buffer(slot, ba_u32_layout())
+}
+
+priv fn ro_w_u(b: graphics.shaders.StructBuffer, idx: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.StructBuffer.load_u32(b, idx, "v")
+}
+
+priv fn ro_w_f(b: graphics.shaders.StructBuffer, idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.StructBuffer.load_f32(b, idx, "v")
+}
+
+priv fn ro_w_i(b: graphics.shaders.StructBuffer, idx: graphics.shaders.Uint) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.StructBuffer.load_i32(b, idx, "v")
+}
+
+priv fn rw_w_u(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWStructBuffer.load_u32(b, idx, "v")
+}
+
+priv fn rw_w_f(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWStructBuffer.load_f32(b, idx, "v")
+}
+
+priv fn rw_w_i(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWStructBuffer.load_i32(b, idx, "v")
+}
+
+priv fn rw_w_set_u(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint, val: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWStructBuffer.store_u32(b, idx, "v", val)
+}
+
+priv fn rw_w_set_f(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint, val: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWStructBuffer.store_f32(b, idx, "v", val)
+}
+
+priv fn rw_w_set_i(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint, val: graphics.shaders.Int) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWStructBuffer.store_i32(b, idx, "v", val)
+}
+
+priv fn rw_w_set_s3(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint, v: S3) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWStructBuffer.store_vec3(b, idx, "v", graphics.shaders.vec(v.x, v.y, v.z))
+}
+
+priv fn rw_w_set_s4(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWStructBuffer.store_vec4(b, idx, "v", graphics.shaders.vec4(v.x, v.y, v.z, v.w))
+}
+
+priv fn rw_w_set_u3(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint, v: U3) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWStructBuffer.store_uvec3(b, idx, "v", graphics.shaders.uvec3(v.x, v.y, v.z))
+}
+
+priv fn rw_w_set_u4(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint, v: U4) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWStructBuffer.store_uvec4(b, idx, "v", graphics.shaders.uvec4(v.x, v.y, v.z, v.w))
+}
+
+priv fn ro_w_s3(b: graphics.shaders.StructBuffer, idx: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let v = graphics.shaders.StructBuffer.load_vec3(b, idx, "v")
+    S3 { x: v.x, y: v.y, z: v.z }
+}
+
+priv fn ro_w_s4(b: graphics.shaders.StructBuffer, idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let v = graphics.shaders.StructBuffer.load_vec4(b, idx, "v")
+    S4 { x: v.x, y: v.y, z: v.z, w: v.w }
+}
+
+priv fn ro_w_u3(b: graphics.shaders.StructBuffer, idx: graphics.shaders.Uint) -> U3 needs { graphics.shaders.ComputeBuild } {
+    let v = graphics.shaders.StructBuffer.load_uvec3(b, idx, "v")
+    U3 { x: v.x, y: v.y, z: v.z }
+}
+
+priv fn ro_w_u4(b: graphics.shaders.StructBuffer, idx: graphics.shaders.Uint) -> U4 needs { graphics.shaders.ComputeBuild } {
+    let v = graphics.shaders.StructBuffer.load_uvec4(b, idx, "v")
+    U4 { x: v.x, y: v.y, z: v.z, w: v.w }
+}
+
+priv fn rw_w_s3(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let v = graphics.shaders.RWStructBuffer.load_vec3(b, idx, "v")
+    S3 { x: v.x, y: v.y, z: v.z }
+}
+
+priv fn rw_w_s4(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let v = graphics.shaders.RWStructBuffer.load_vec4(b, idx, "v")
+    S4 { x: v.x, y: v.y, z: v.z, w: v.w }
+}
+
+priv fn rw_w_u3(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint) -> U3 needs { graphics.shaders.ComputeBuild } {
+    let v = graphics.shaders.RWStructBuffer.load_uvec3(b, idx, "v")
+    U3 { x: v.x, y: v.y, z: v.z }
+}
+
+priv fn rw_w_u4(b: graphics.shaders.RWStructBuffer, idx: graphics.shaders.Uint) -> U4 needs { graphics.shaders.ComputeBuild } {
+    let v = graphics.shaders.RWStructBuffer.load_uvec4(b, idx, "v")
+    U4 { x: v.x, y: v.y, z: v.z, w: v.w }
+}
+
+// ---------------------------------------------------------------------------
+// Packed buffer loads and stores
+// ---------------------------------------------------------------------------
+
+priv fn ro_f(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.load_at(slot, idx)
+}
+
+priv fn ro_s2(slot: u32, base: graphics.shaders.Uint) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: ro_f(slot, base), y: ro_f(slot, base.add(su(1u32))) }
+}
+
+priv fn ro_s3(slot: u32, base: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: ro_f(slot, base),
+        y: ro_f(slot, base.add(su(1u32))),
+        z: ro_f(slot, base.add(su(2u32))),
+    }
+}
+
+priv fn ro_s4(slot: u32, base: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 {
+        x: ro_f(slot, base),
+        y: ro_f(slot, base.add(su(1u32))),
+        z: ro_f(slot, base.add(su(2u32))),
+        w: ro_f(slot, base.add(su(3u32))),
+    }
+}
+
+priv fn ro_u(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.load_raw_u32(slot, idx)
+}
+
+priv fn ro_uf(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.load_raw_u32(slot, idx).as_f32()
+}
+
+priv fn ro_ui(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.load_raw_u32(slot, idx).to_int()
+}
+
+priv fn ro_u2(slot: u32, base: graphics.shaders.Uint) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: ro_u(slot, base), y: ro_u(slot, base.add(su(1u32))) }
+}
+
+priv fn ro_u3(slot: u32, base: graphics.shaders.Uint) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 {
+        x: ro_u(slot, base),
+        y: ro_u(slot, base.add(su(1u32))),
+        z: ro_u(slot, base.add(su(2u32))),
+    }
+}
+
+priv fn ro_u4(slot: u32, base: graphics.shaders.Uint) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 {
+        x: ro_u(slot, base),
+        y: ro_u(slot, base.add(su(1u32))),
+        z: ro_u(slot, base.add(su(2u32))),
+        w: ro_u(slot, base.add(su(3u32))),
+    }
+}
+
+priv fn ro_us2(slot: u32, base: graphics.shaders.Uint) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: ro_uf(slot, base), y: ro_uf(slot, base.add(su(1u32))) }
+}
+
+priv fn ro_us3(slot: u32, base: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: ro_uf(slot, base),
+        y: ro_uf(slot, base.add(su(1u32))),
+        z: ro_uf(slot, base.add(su(2u32))),
+    }
+}
+
+priv fn ro_us4(slot: u32, base: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 {
+        x: ro_uf(slot, base),
+        y: ro_uf(slot, base.add(su(1u32))),
+        z: ro_uf(slot, base.add(su(2u32))),
+        w: ro_uf(slot, base.add(su(3u32))),
+    }
+}
+
+priv fn rw_f(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWBufferF32.load(graphics.shaders.rw_buffer_f32(slot), idx)
+}
+
+priv fn rw_f_set(slot: u32, idx: graphics.shaders.Uint, v: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWBufferF32.store(graphics.shaders.rw_buffer_f32(slot), idx, v)
+}
+
+priv fn rw_f_s2(slot: u32, base: graphics.shaders.Uint) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: rw_f(slot, base), y: rw_f(slot, base.add(su(1u32))) }
+}
+
+priv fn rw_f_s3(slot: u32, base: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: rw_f(slot, base),
+        y: rw_f(slot, base.add(su(1u32))),
+        z: rw_f(slot, base.add(su(2u32))),
+    }
+}
+
+priv fn rw_f_s4(slot: u32, base: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 {
+        x: rw_f(slot, base),
+        y: rw_f(slot, base.add(su(1u32))),
+        z: rw_f(slot, base.add(su(2u32))),
+        w: rw_f(slot, base.add(su(3u32))),
+    }
+}
+
+priv fn rw_f_set_s2(slot: u32, base: graphics.shaders.Uint, v: S2) needs { graphics.shaders.ComputeBuild } {
+    rw_f_set(slot, base, v.x)
+    rw_f_set(slot, base.add(su(1u32)), v.y)
+}
+
+priv fn rw_f_set_s3(slot: u32, base: graphics.shaders.Uint, v: S3) needs { graphics.shaders.ComputeBuild } {
+    rw_f_set(slot, base, v.x)
+    rw_f_set(slot, base.add(su(1u32)), v.y)
+    rw_f_set(slot, base.add(su(2u32)), v.z)
+}
+
+priv fn rw_f_set_s4(slot: u32, base: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    rw_f_set(slot, base, v.x)
+    rw_f_set(slot, base.add(su(1u32)), v.y)
+    rw_f_set(slot, base.add(su(2u32)), v.z)
+    rw_f_set(slot, base.add(su(3u32)), v.w)
+}
+
+priv fn rw_u_word(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWBufferU32.load(graphics.shaders.rw_buffer_u32(slot), idx)
+}
+
+priv fn rw_u_word_set(slot: u32, idx: graphics.shaders.Uint, v: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWBufferU32.store(graphics.shaders.rw_buffer_u32(slot), idx, v)
+}
+
+priv fn rw_u_f(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    rw_u_word(slot, idx).as_f32()
+}
+
+priv fn rw_u_set_f(slot: u32, idx: graphics.shaders.Uint, v: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    rw_u_word_set(slot, idx, v.as_uint())
+}
+
+priv fn rw_u_i(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    rw_u_word(slot, idx).to_int()
+}
+
+priv fn rw_u_set_i(slot: u32, idx: graphics.shaders.Uint, v: graphics.shaders.Int) needs { graphics.shaders.ComputeBuild } {
+    rw_u_word_set(slot, idx, v.to_uint())
+}
+
+priv fn rw_u_s3(slot: u32, base: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: rw_u_f(slot, base),
+        y: rw_u_f(slot, base.add(su(1u32))),
+        z: rw_u_f(slot, base.add(su(2u32))),
+    }
+}
+
+priv fn rw_u_s4(slot: u32, base: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 {
+        x: rw_u_f(slot, base),
+        y: rw_u_f(slot, base.add(su(1u32))),
+        z: rw_u_f(slot, base.add(su(2u32))),
+        w: rw_u_f(slot, base.add(su(3u32))),
+    }
+}
+
+priv fn rw_u_u3(slot: u32, base: graphics.shaders.Uint) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 {
+        x: rw_u_word(slot, base),
+        y: rw_u_word(slot, base.add(su(1u32))),
+        z: rw_u_word(slot, base.add(su(2u32))),
+    }
+}
+
+priv fn rw_u_u4(slot: u32, base: graphics.shaders.Uint) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 {
+        x: rw_u_word(slot, base),
+        y: rw_u_word(slot, base.add(su(1u32))),
+        z: rw_u_word(slot, base.add(su(2u32))),
+        w: rw_u_word(slot, base.add(su(3u32))),
+    }
+}
+
+priv fn rw_u_set_s3(slot: u32, base: graphics.shaders.Uint, v: S3) needs { graphics.shaders.ComputeBuild } {
+    rw_u_set_f(slot, base, v.x)
+    rw_u_set_f(slot, base.add(su(1u32)), v.y)
+    rw_u_set_f(slot, base.add(su(2u32)), v.z)
+}
+
+priv fn rw_u_set_s4(slot: u32, base: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    rw_u_set_f(slot, base, v.x)
+    rw_u_set_f(slot, base.add(su(1u32)), v.y)
+    rw_u_set_f(slot, base.add(su(2u32)), v.z)
+    rw_u_set_f(slot, base.add(su(3u32)), v.w)
+}
+
+priv fn rw_u_set_u3(slot: u32, base: graphics.shaders.Uint, v: U3) needs { graphics.shaders.ComputeBuild } {
+    rw_u_word_set(slot, base, v.x)
+    rw_u_word_set(slot, base.add(su(1u32)), v.y)
+    rw_u_word_set(slot, base.add(su(2u32)), v.z)
+}
+
+priv fn rw_u_set_u4(slot: u32, base: graphics.shaders.Uint, v: U4) needs { graphics.shaders.ComputeBuild } {
+    rw_u_word_set(slot, base, v.x)
+    rw_u_word_set(slot, base.add(su(1u32)), v.y)
+    rw_u_word_set(slot, base.add(su(2u32)), v.z)
+    rw_u_word_set(slot, base.add(su(3u32)), v.w)
+}
+
+// ---------------------------------------------------------------------------
+// Parameter lanes (u_input) and global indices
+// ---------------------------------------------------------------------------
+
+priv fn p_u(k: u32) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.u_input(k)
+}
+
+priv fn p_f(k: u32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.u_input(k).as_f32()
+}
+
+priv fn p_i(k: u32) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.u_input(k).to_int()
+}
+
+priv fn p_s2(k: u32) -> S2 needs { graphics.shaders.ComputeBuild } {
+    S2 { x: p_f(k), y: p_f(k + 1u32) }
+}
+
+priv fn p_s3(k: u32) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: p_f(k), y: p_f(k + 1u32), z: p_f(k + 2u32) }
+}
+
+priv fn p_s4(k: u32) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: p_f(k), y: p_f(k + 1u32), z: p_f(k + 2u32), w: p_f(k + 3u32) }
+}
+
+priv fn p_u2(k: u32) -> U2 needs { graphics.shaders.ComputeBuild } {
+    U2 { x: p_u(k), y: p_u(k + 1u32) }
+}
+
+priv fn p_u3(k: u32) -> U3 needs { graphics.shaders.ComputeBuild } {
+    U3 { x: p_u(k), y: p_u(k + 1u32), z: p_u(k + 2u32) }
+}
+
+priv fn p_u4(k: u32) -> U4 needs { graphics.shaders.ComputeBuild } {
+    U4 { x: p_u(k), y: p_u(k + 1u32), z: p_u(k + 2u32), w: p_u(k + 3u32) }
+}
+
+priv fn gid_flat() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let gid = graphics.shaders.group_id()
+    gid.y.mul(su(65535u32)).add(gid.x)
+}
+
+priv fn tid_flat(wg: u32) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    gid_flat().mul(su(wg)).add(graphics.shaders.local_index())
+}
+
+// ---------------------------------------------------------------------------
+// Kernel program finish
+// ---------------------------------------------------------------------------
+
+priv fn finish_precise(tx: u32, ty: u32, tz: u32) -> graphics.shaders.ComputeProgram needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.finish_compute(tx, ty, tz).with_cse().with_precise_all()
+}
+// ---------------------------------------------------------------------------
+// Shared garment core constants and helpers, mirroring garment/core.wgsl
+// ---------------------------------------------------------------------------
+
+priv const FAIL_STATE: u32 = 1u32
+priv const FAIL_CAPACITY: u32 = 2u32
+
+priv const STATUS_FLAGS: u32 = 0u32
+priv const STATUS_BODY_LINKS: u32 = 4u32
+priv const STATUS_BODY_TOUCHES: u32 = 5u32
+priv const STATUS_BODY_TOUCH_COUNT: u32 = 6u32
+priv const STATUS_BEND_URGE: u32 = 8u32
+priv const STATUS_BEND_URGE_FRAC: u32 = 9u32
+priv const STATUS_NEED_PAIRS: u32 = 40u32
+priv const STATUS_NEED_CONTACTS: u32 = 41u32
+priv const STATUS_NEED_CUTS: u32 = 42u32
+priv const STATUS_STRAY: u32 = 43u32
+priv const STATUS_CROSSING: u32 = 44u32
+priv const STATUS_MORE: u32 = 45u32
+priv const STATUS_ALL_CUTS: u32 = 46u32
+priv const STATUS_ALL_TIES: u32 = 47u32
+priv const STATUS_ROUNDS: u32 = 48u32
+priv const STATUS_TOUCHING: u32 = 49u32
+priv const STATUS_LET_THROUGH: u32 = 50u32
+priv const STATUS_TANGLES: u32 = 51u32
+priv const STATUS_SEARCHES: u32 = 52u32
+priv const STATUS_MEAN: u32 = 53u32
+priv const STATUS_WIDEST: u32 = 57u32
+priv const STATUS_PUSHED: u32 = 58u32
+priv const STATUS_MOST_NEAR: u32 = 59u32
+priv const STATUS_CLOSE: u32 = 60u32
+priv const STATUS_NEED_MEETS: u32 = 61u32
+priv const STATUS_WILD: u32 = 62u32
+
+// Uniform Substep lanes: gravity.xyz | dt, time.xyzw, counts.xyzw, keep.xyzw.
+priv fn core_gravity() -> S3 needs { graphics.shaders.ComputeBuild } {
+    p_s3(0u32)
+}
+
+priv fn core_dt() -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    p_f(3u32)
+}
+
+priv fn core_time() -> S4 needs { graphics.shaders.ComputeBuild } {
+    p_s4(4u32)
+}
+
+priv fn core_counts() -> U4 needs { graphics.shaders.ComputeBuild } {
+    p_u4(8u32)
+}
+
+priv fn core_keep() -> S4 needs { graphics.shaders.ComputeBuild } {
+    p_s4(12u32)
+}
+
+priv fn core_shift_step(p: S4, d: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let pxyz = s4_xyz(p)
+    let far = s3_max(s3_abs(pxyz), s3_abs(s3_add(pxyz, d)))
+    let inv = sf(1.1920928955078125e-7f32)
+    let grid = S3 {
+        x: far.x.as_uint().bit_and(su(0x7f800000u32)).as_f32().mul(inv),
+        y: far.y.as_uint().bit_and(su(0x7f800000u32)).as_f32().mul(inv),
+        z: far.z.as_uint().bit_and(su(0x7f800000u32)).as_f32().mul(inv),
+    }
+    let denom = s3_max(grid, s3_splat(sf(1e-30f32)))
+    s3_mul(s3_round(s3_div(d, denom)), grid)
+}
+
+// Returns (new position including inverse mass, repair addition): the exact
+// mapping of core.wgsl shift() onto x[i] and repair[i].
+priv fn core_shift(p: S4, d: S3) -> (S4, S3) needs { graphics.shaders.ComputeBuild } {
+    let step = core_shift_step(p, d)
+    let next_p = s4_from3_w(s3_add(s4_xyz(p), step), p.w)
+    (next_p, s3_sub(step, d))
+}
+
+priv fn core_fail(status_buf: graphics.shaders.RWBufferU32, flag: u32) needs { graphics.shaders.ComputeBuild } {
+    let _ = graphics.shaders.RWBufferU32.atomic_or(status_buf, su(STATUS_FLAGS), su(flag))
+}

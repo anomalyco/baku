@@ -1,0 +1,467 @@
+namespace ba_cloth_gpu.garment
+
+// Air on cloth. With r the wind relative to a triangle, n its normal, A its area:
+//   pressure  1/2 rho A drag |r.n| (r.n) n
+//   friction  1/2 rho A skin_drag |r| (r - (r.n) n), both sides together
+//   lift      1/2 rho A lift (r.n)/|r| (n |r|^2 - r (r.n)), square to r
+// The lee modules and the cloth/body ray walk are inlined here so this file
+// depends only on k_common.blood.
+
+priv const kar_WAKE: f32 = 1.0f32
+priv const kar_BVH_INNER: u32 = 0xffffffffu32
+
+pub const PW_AIR_PRESS: u32 = 76u32
+pub const PW_AIR_PUSH: u32 = 76u32
+pub const PW_LEE_HIDE: u32 = 24u32
+
+priv fn kar_u3_to_s3(v: U3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    s3(v.x.to_f32(), v.y.to_f32(), v.z.to_f32())
+}
+
+priv fn kar_s3_to_i3(v: S3) -> I3 needs { graphics.shaders.ComputeBuild } {
+    i3(v.x.to_int(), v.y.to_int(), v.z.to_int())
+}
+
+priv fn kar_u3_to_i3(v: U3) -> I3 needs { graphics.shaders.ComputeBuild } {
+    i3(v.x.to_int(), v.y.to_int(), v.z.to_int())
+}
+
+priv fn kar_i3_to_u3(v: I3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    u3(v.x.to_uint(), v.y.to_uint(), v.z.to_uint())
+}
+
+priv fn kar_scramble(p: U3) -> U3 needs { graphics.shaders.ComputeBuild } {
+    let p1 = u3_add(u3_mul(p, u3_splat(su(1664525u32))), u3_splat(su(1013904223u32)))
+    let x1 = p1.x.add(p1.y.mul(p1.z))
+    let y1 = p1.y.add(p1.z.mul(x1))
+    let z1 = p1.z.add(x1.mul(y1))
+    let shift = su(16u32)
+    let x2 = x1.bit_xor(x1.shr(shift))
+    let y2 = y1.bit_xor(y1.shr(shift))
+    let z2 = z1.bit_xor(z1.shr(shift))
+    let x3 = x2.add(y2.mul(z2))
+    let y3 = y2.add(z2.mul(x3))
+    let z3 = z2.add(x3.mul(y3))
+    u3(x3, y3, z3)
+}
+
+priv fn kar_spread(h: U3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let scale = 2.0f32 / 4294967296.0f32
+    s3_sub(s3_scale_f(kar_u3_to_s3(h), scale), s3_splat(sf(1.0f32)))
+}
+
+// Smooth noise around 0 along the time axis, rms 1.
+priv fn kar_swell(cell: graphics.shaders.Int, f: graphics.shaders.Scalar, row: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let seed = p_u(23u32)
+    let low = kar_spread(kar_scramble(u3(cell.to_uint(), seed, row))).x
+    let high = kar_spread(kar_scramble(u3(cell.add(si(1i32)).to_uint(), seed, row))).x
+    let f2 = f.mul(f)
+    let f3 = f2.mul(f)
+    let inner = f.mul(f.mul(sf(6.0f32)).sub(sf(15.0f32))).add(sf(10.0f32))
+    let s = f3.mul(inner)
+    let low_f = low.mul(f)
+    let high_f = high.mul(f.sub(sf(1.0f32)))
+    low_f.mix(high_f, s).div(sf(0.140695f32))
+}
+
+// Fronts that travel with the mean wind: every point sees the same gusts, later.
+priv fn kar_gusts(p: S3, seconds: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let wind = p_s3(16u32)
+    let wind_w = p_f(19u32)
+    let delay = s3_dot(p, wind).div(wind_w.mul(wind_w))
+    let t = p_f(25u32).add(seconds.sub(delay).mul(p_f(27u32)))
+    let sum = graphics.shaders.local_f32(sf(0.0f32))
+    let k = graphics.shaders.begin_for(su(0u32), su(3u32), 3u32)
+        let finer = su(1u32).shl(k).to_f32()
+        let q = t.mul(finer).add(sf(0.37f32).mul(k.to_f32()))
+        let whole = q.floor()
+        let cell = p_i(26u32).shl(k.to_int()).add(whole.to_int())
+        sum.set(sum.get().add(kar_swell(cell, q.sub(whole), k).div(finer)))
+    graphics.shaders.end_for()
+    sum.get().div(sf(1.145643949508667f32))
+}
+
+// Curl of a random vector field, so the eddies neither pile up nor thin out the
+// air. rms 1 in each direction.
+priv fn kar_eddies(p: S3, cell: I3, turn: graphics.shaders.Scalar, row: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let base = s3_floor(p)
+    let f = s3_sub(p, base)
+    let f2 = s3_mul(f, f)
+    let f3 = s3_mul(f2, f)
+    let inner = s3_add(s3_mul(f, s3_sub(s3_scale_f(f, 6.0f32), s3_splat(sf(15.0f32)))), s3_splat(sf(10.0f32)))
+    let s = s3_mul(f3, inner)
+    let fm1 = s3_sub(f, s3_splat(sf(1.0f32)))
+    let ds = s3_mul(s3_mul(s3_mul(s3_scale_f(f, 30.0f32), f), fm1), fm1)
+    let base_i = kar_s3_to_i3(base)
+    let seed = p_u(23u32)
+    let sum = l3_new(s3_zero())
+    let k = graphics.shaders.begin_for(su(0u32), su(8u32), 8u32)
+        let o = u3(k.bit_and(su(1u32)), k.shr(su(1u32)).bit_and(su(1u32)), k.shr(su(2u32)))
+        let far_x = o.x.eq(su(1u32))
+        let far_y = o.y.eq(su(1u32))
+        let far_z = o.z.eq(su(1u32))
+        let d = s3_sub(f, kar_u3_to_s3(o))
+        let one_minus_s = s3_sub(s3_splat(sf(1.0f32)), s)
+        let w = s3(
+            far_x.select(s.x, one_minus_s.x),
+            far_y.select(s.y, one_minus_s.y),
+            far_z.select(s.z, one_minus_s.z),
+        )
+        let neg_ds = s3_neg(ds)
+        let dw = s3(
+            far_x.select(ds.x, neg_ds.x),
+            far_y.select(ds.y, neg_ds.y),
+            far_z.select(ds.z, neg_ds.z),
+        )
+        let weight = w.x.mul(w.y).mul(w.z)
+        let slope = s3(
+            dw.x.mul(w.y).mul(w.z),
+            w.x.mul(dw.y).mul(w.z),
+            w.x.mul(w.y).mul(dw.z),
+        )
+        let cell_sum = i3_add(i3_add(cell, base_i), kar_u3_to_i3(o))
+        let h_start = u3_add(kar_i3_to_u3(cell_sum), u3(seed, row, su(0u32)))
+        let h0 = kar_scramble(h_start)
+        let angle = turn.mul(su(1u32).add(h0.x.shr(su(30u32))).to_f32())
+        let now_x = angle.cos()
+        let now_y = angle.sin()
+        let lh = lu3_new(h0)
+        let rows = graphics.shaders.local_array_f32(9u32)
+        let c = graphics.shaders.begin_for(su(0u32), su(3u32), 3u32)
+            let h1 = kar_scramble(u3_add(lu3_get(lh), u3_splat(c)))
+            lu3_set(lh, h1)
+            let first = kar_spread(h1)
+            let h2 = kar_scramble(h1)
+            lu3_set(lh, h2)
+            let second = kar_spread(h2)
+            let row_v = s3_add(s3_scale(first, now_x), s3_scale(second, now_y))
+            let at = c.mul(su(3u32))
+            rows.store(at, row_v.x)
+            rows.store(at.add(su(1u32)), row_v.y)
+            rows.store(at.add(su(2u32)), row_v.z)
+        graphics.shaders.end_for()
+        let r0 = s3(rows.load(su(0u32)), rows.load(su(1u32)), rows.load(su(2u32)))
+        let r1 = s3(rows.load(su(3u32)), rows.load(su(4u32)), rows.load(su(5u32)))
+        let r2 = s3(rows.load(su(6u32)), rows.load(su(7u32)), rows.load(su(8u32)))
+        let value = s3(s3_dot(r0, d), s3_dot(r1, d), s3_dot(r2, d))
+        let curl = s3(r2.y.sub(r1.z), r0.z.sub(r2.x), r1.x.sub(r0.y))
+        let term = s3_add(s3_scale(curl, weight), s3_cross(slope, value))
+        l3_set(sum, s3_add(l3_get(sum), term))
+    graphics.shaders.end_for()
+    s3_div_s(l3_get(sum), sf(0.704412f32))
+}
+
+priv fn kar_wind_at(p: S3, seconds: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let mean = p_s3(16u32)
+    let out = l3_new(mean)
+    let wind_w = p_f(19u32)
+    graphics.shaders.begin_if(wind_w.eq(sf(0.0f32)).not())
+        let gust = p_f(24u32)
+        graphics.shaders.begin_if(gust.gt(sf(0.0f32)))
+            let g = kar_gusts(p, seconds)
+            l3_set(out, s3_scale(l3_get(out), sf(1.0f32).add(gust.mul(g))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(p_f(35u32).gt(sf(0.0f32)))
+            for ok in 0u32..4u32 {
+                let ob: u32 = 28u32 + ok * 12u32
+                let oc = i3(p_i(ob), p_i(ob + 1u32), p_i(ob + 2u32))
+                let oscale = p_f(ob + 3u32)
+                let opart = p_s3(ob + 4u32)
+                let ospeed = p_f(ob + 7u32)
+                let oturn = p_f(ob + 8u32)
+                let oturn_rate = p_f(ob + 9u32)
+                let q = s3_sub(s3_scale(s3_sub(p, s3_scale(mean, seconds)), oscale), opart)
+                let ed = kar_eddies(q, i3_neg(oc), oturn.add(oturn_rate.mul(seconds)), su(ok))
+                l3_set(out, s3_add(l3_get(out), s3_scale(ed, ospeed)))
+            }
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    l3_get(out)
+}
+
+priv fn kar_outer(a: S3, b: S3) -> M3 needs { graphics.shaders.ComputeBuild } {
+    sm3_from_cols(s3_scale(a, b.x), s3_scale(a, b.y), s3_scale(a, b.z))
+}
+
+priv fn kar_solve3(m: M3, r: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let bc = s3_cross(m.c1, m.c2)
+    let d = s3_dot(m.c0, bc)
+    let rx = s3_dot(r, bc)
+    let ry = s3_dot(m.c0, s3_cross(r, m.c2))
+    let rz = s3_dot(m.c0, s3_cross(m.c1, r))
+    s3_div_s(s3(rx, ry, rz), d)
+}
+
+pub fn prog_air_press() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(p_u(9u32)))
+        let sbase = id.mul(su(7u32))
+        let id0 = ro_u(0u32, sbase)
+        let id1 = ro_u(0u32, sbase.add(su(1u32)))
+        let id2 = ro_u(0u32, sbase.add(su(2u32)))
+        let drag = ro_uf(0u32, sbase.add(su(3u32)))
+        let skin_drag = ro_uf(0u32, sbase.add(su(4u32)))
+        let lift_coeff = ro_uf(0u32, sbase.add(su(5u32)))
+        let lee_idx = ro_u(0u32, sbase.add(su(6u32)))
+        let a = rw_f_s3(0u32, id0.mul(su(4u32)))
+        let b = rw_f_s3(0u32, id1.mul(su(4u32)))
+        let c = rw_f_s3(0u32, id2.mul(su(4u32)))
+        let across = s3_cross(s3_sub(b, a), s3_sub(c, a))
+        let doubled = s3_len(across)
+        let normal = l3_new(s3_zero())
+        graphics.shaders.begin_if(doubled.gt(sf(0.0f32)))
+            l3_set(normal, s3_div_s(across, doubled))
+        graphics.shaders.end_if()
+        let n = l3_get(normal)
+        let lee_base = lee_idx.mul(su(8u32))
+        let shelter0 = ro_s4(0u32, lee_base)
+        let shelter1 = ro_s4(0u32, lee_base.add(su(4u32)))
+        let time_y = p_f(5u32)
+        let lee = s4_mix(shelter0, shelter1, time_y)
+        let center = s3_div_s(s3_add(s3_add(a, b), c), sf(3.0f32))
+        let wind_here = kar_wind_at(center, time_y.mul(p_f(22u32)))
+        let lee_xyz = s3(lee.x, lee.y, lee.z)
+        let wind = s3_add(lee_xyz, s3_scale(wind_here, sf(1.0f32).sub(lee.w)))
+        let va = rw_f_s3(2u32, id0.mul(su(4u32)))
+        let vb = rw_f_s3(2u32, id1.mul(su(4u32)))
+        let vc = rw_f_s3(2u32, id2.mul(su(4u32)))
+        let own = s3_div_s(s3_add(s3_add(va, vb), vc), sf(3.0f32))
+        let r = s3_sub(wind, own)
+        let speed = s3_len(r)
+        let through = s3_dot(r, n)
+        let k = p_f(20u32).mul(doubled).div(sf(12.0f32))
+        let lift = graphics.shaders.local_f32(sf(0.0f32))
+        graphics.shaders.begin_if(speed.gt(sf(0.0f32)))
+            let lift0 = through.div(speed)
+            let fade = sf(1.0f32).sub(lift0.mul(lift0)).max(sf(0.0f32)).sqrt().smooth(0.0f32, 0.3f32)
+            lift.set(lift0.mul(fade))
+        graphics.shaders.end_if()
+        let lift_f = lift.get()
+        let pbase = id.mul(su(12u32))
+        rw_f_set_s4(4u32, pbase, s4(n.x, n.y, n.z, k.mul(drag).mul(through.abs())))
+        rw_f_set_s4(4u32, pbase.add(su(4u32)), s4(r.x, r.y, r.z, k.mul(skin_drag).mul(speed)))
+        rw_f_set_s4(4u32, pbase.add(su(8u32)), s4(wind.x, wind.y, wind.z, k.mul(lift_coeff).mul(lift_f)))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub fn prog_air_push() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let i4 = i.mul(su(4u32))
+        let p = rw_f_s4(0u32, i4)
+        graphics.shaders.return_if(p.w.eq(sf(0.0f32)))
+        let kc0 = l3_new(s3_zero())
+        let kc1 = l3_new(s3_zero())
+        let kc2 = l3_new(s3_zero())
+        let force = l3_new(s3_zero())
+        let e_start = ro_u(1u32, i)
+        let e_end = ro_u(1u32, i.add(su(1u32)))
+        let e = graphics.shaders.begin_for_hint(e_start, e_end, std.u32.MAX, .Loop)
+            let panel_idx = ro_u(2u32, e)
+            let pbase = panel_idx.mul(su(12u32))
+            let pn = rw_f_s4(4u32, pbase)
+            let pr = rw_f_s4(4u32, pbase.add(su(4u32)))
+            let pw = rw_f_s4(4u32, pbase.add(su(8u32)))
+            let n = s3(pn.x, pn.y, pn.z)
+            let r = s3(pr.x, pr.y, pr.z)
+            let skin = pr.w
+            let nn = kar_outer(n, n)
+            let skew = sm3_sub(kar_outer(n, r), kar_outer(r, n))
+            let own0 = sm3_add(sm3_scale(nn, pn.w.sub(skin)), sm3_scale(skew, pw.w))
+            let own = sm3_add(own0, sm3_scale(sm3_identity(), skin))
+            l3_set(kc0, s3_add(l3_get(kc0), own.c0))
+            l3_set(kc1, s3_add(l3_get(kc1), own.c1))
+            l3_set(kc2, s3_add(l3_get(kc2), own.c2))
+            l3_set(force, s3_add(l3_get(force), sm3_mul_s3(own, s3(pw.x, pw.y, pw.z))))
+        graphics.shaders.end_for()
+        let kk = sm3_from_cols(l3_get(kc0), l3_get(kc1), l3_get(kc2))
+        let dt = p_f(3u32)
+        let gravity = p_s3(0u32)
+        let fall = s3_scale(gravity, dt)
+        let one = sf(1.0f32).add(dt.mul(p_f(21u32)))
+        let dpw = dt.mul(p.w)
+        let system = sm3_add(sm3_scale(kk, dpw), sm3_scale(sm3_identity(), one))
+        let vi = rw_f_s3(2u32, i4)
+        let goal = s3_add(s3_add(vi, fall), s3_scale(l3_get(force), dpw))
+        let solved = kar_solve3(system, goal)
+        rw_f_set_s4(2u32, i4, s4_from3_w(s3_sub(solved, fall), sf(0.0f32)))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+priv fn kar_crosses(lo: S3, hi: S3, p: S3, inverse: S3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let result = graphics.shaders.local_bool(sb(false))
+    graphics.shaders.begin_if(lo.x.gt(hi.x))
+        result.set(sb(false))
+    graphics.shaders.begin_else()
+        let a = s3_mul(s3_sub(lo, p), inverse)
+        let b = s3_mul(s3_sub(hi, p), inverse)
+        let near = s3_min(a, b)
+        let far = s3_max(a, b)
+        let near_all = near.x.max(near.y).max(near.z.max(sf(0.0f32)))
+        let far_all = far.x.min(far.y).min(far.z.min(sf(kar_WAKE)))
+        result.set(near_all.le(far_all))
+    graphics.shaders.end_if()
+    result.get()
+}
+
+// Share of the wind that the triangle keeps from p.
+priv fn kar_blocks(p: S3, way: S3, a: S3, b: S3, c: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let e = s3_sub(b, a)
+    let f = s3_sub(c, a)
+    let area = s3_cross(e, f)
+    let facing = s3_dot(way, area)
+    let out = graphics.shaders.local_f32(sf(0.0f32))
+    graphics.shaders.begin_if(facing.eq(sf(0.0f32)).not())
+        let t = s3_dot(s3_sub(a, p), area).div(facing)
+        let q = s3_sub(s3_add(p, s3_scale(way, t)), a)
+        let den = s3_dot(area, area)
+        let sx = s3_dot(s3_cross(q, f), area).div(den)
+        let sy = s3_dot(s3_cross(e, q), area).div(den)
+        let invalid = t.le(sf(0.0f32))
+            .or(t.ge(sf(kar_WAKE)))
+            .or(sx.lt(sf(0.0f32)))
+            .or(sy.lt(sf(0.0f32)))
+            .or(sx.add(sy).gt(sf(1.0f32)))
+        graphics.shaders.begin_if(invalid.not())
+            let fade = sf(1.0f32).sub(t.div(sf(kar_WAKE)))
+            out.set(facing.abs().div(s3_len(area)).mul(fade).mul(fade))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn kar_bvh_next(n: graphics.shaders.Uint, enter: graphics.shaders.Bool) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let m = graphics.shaders.local_u32(n)
+    graphics.shaders.begin_while(|| {
+        u_ne(m.get(), su(0u32)).and(m.get().bit_and(su(3u32)).eq(su(0u32)))
+    }, std.u32.MAX)
+        m.set(m.get().shr(su(2u32)).sub(su(1u32)))
+    graphics.shaders.end_while()
+    let mv = m.get()
+    let normal = u_select(mv.eq(su(0u32)), su(0u32), mv.add(su(1u32)))
+    u_select(enter, n.mul(su(4u32)).add(su(1u32)), normal)
+}
+
+pub fn prog_lee_hide() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(p_u(20u32)))
+        let patch_idx = ro_u(4u32, id)
+        let sbase = patch_idx.mul(su(7u32))
+        let ids0 = ro_u(0u32, sbase)
+        let ids1 = ro_u(0u32, sbase.add(su(1u32)))
+        let ids2 = ro_u(0u32, sbase.add(su(2u32)))
+        let x0 = rw_f_s3(0u32, ids0.mul(su(4u32)))
+        let x1 = rw_f_s3(0u32, ids1.mul(su(4u32)))
+        let x2 = rw_f_s3(0u32, ids2.mul(su(4u32)))
+        let p = s3_div_s(s3_add(s3_add(x0, x1), x2), sf(3.0f32))
+        let wind = p_s3(16u32)
+        let wind_w = p_f(19u32)
+        let way = s3_div_s(s3_neg(wind), wind_w)
+        let tiny = sf(1e-20f32)
+        let one = sf(1.0f32)
+        let inv_x = one.div(s_select(way.x.abs().lt(tiny), tiny, way.x))
+        let inv_y = one.div(s_select(way.y.abs().lt(tiny), tiny, way.y))
+        let inv_z = one.div(s_select(way.z.abs().lt(tiny), tiny, way.z))
+        let inverse = s3(inv_x, inv_y, inv_z)
+        let open = graphics.shaders.local_f32(sf(1.0f32))
+        let total = graphics.shaders.local_f32(sf(0.0f32))
+        let speed = l3_new(s3_zero())
+        let n = graphics.shaders.local_u32(su(0u32))
+        graphics.shaders.begin_compute_loop(std.u32.MAX)
+            let nbase = n.get().mul(su(8u32))
+            let lo = s3(
+                ro_uf(1u32, nbase),
+                ro_uf(1u32, nbase.add(su(1u32))),
+                ro_uf(1u32, nbase.add(su(2u32))),
+            )
+            let prim = ro_u(1u32, nbase.add(su(3u32)))
+            let hi = s3(
+                ro_uf(1u32, nbase.add(su(4u32))),
+                ro_uf(1u32, nbase.add(su(5u32))),
+                ro_uf(1u32, nbase.add(su(6u32))),
+            )
+            let hit = kar_crosses(lo, hi, p, inverse)
+            let inner = prim.eq(su(kar_BVH_INNER))
+            graphics.shaders.begin_if(hit.and(inner.not()))
+                let obase = prim.mul(su(7u32))
+                let oth0 = ro_u(0u32, obase)
+                let oth1 = ro_u(0u32, obase.add(su(1u32)))
+                let oth2 = ro_u(0u32, obase.add(su(2u32)))
+                let joined = graphics.shaders.local_bool(sb(false))
+                let jk = graphics.shaders.begin_for(su(0u32), su(9u32), 9u32)
+                    let id_at = jk.lt(su(3u32)).select_uint(ids0, jk.lt(su(6u32)).select_uint(ids1, ids2))
+                    let rem3 = jk.rem(su(3u32))
+                    let oth_at = rem3.eq(su(0u32)).select_uint(oth0, rem3.eq(su(1u32)).select_uint(oth1, oth2))
+                    joined.set(joined.get().or(id_at.eq(oth_at)))
+                graphics.shaders.end_for()
+                graphics.shaders.begin_if(joined.get().not())
+                    let ax = rw_f_s3(0u32, oth0.mul(su(4u32)))
+                    let bx = rw_f_s3(0u32, oth1.mul(su(4u32)))
+                    let cx = rw_f_s3(0u32, oth2.mul(su(4u32)))
+                    let s = kar_blocks(p, way, ax, bx, cx)
+                    open.set(open.get().mul(sf(1.0f32).sub(s)))
+                    total.set(total.get().add(s))
+                    let av = rw_f_s3(2u32, oth0.mul(su(4u32)))
+                    let bv = rw_f_s3(2u32, oth1.mul(su(4u32)))
+                    let cv = rw_f_s3(2u32, oth2.mul(su(4u32)))
+                    let sum_v = s3_add(s3_add(av, bv), cv)
+                    let term = s3_div_s(s3_scale(sum_v, s), sf(3.0f32))
+                    l3_set(speed, s3_add(l3_get(speed), term))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            n.set(kar_bvh_next(n.get(), hit.and(inner)))
+            graphics.shaders.break_if(n.get().eq(su(0u32)))
+        graphics.shaders.end_compute_loop()
+        graphics.shaders.begin_compute_loop(std.u32.MAX)
+            let nbase = n.get().mul(su(8u32))
+            let lo = s3(
+                ro_uf(2u32, nbase),
+                ro_uf(2u32, nbase.add(su(1u32))),
+                ro_uf(2u32, nbase.add(su(2u32))),
+            )
+            let prim = ro_u(2u32, nbase.add(su(3u32)))
+            let hi = s3(
+                ro_uf(2u32, nbase.add(su(4u32))),
+                ro_uf(2u32, nbase.add(su(5u32))),
+                ro_uf(2u32, nbase.add(su(6u32))),
+            )
+            let hit = kar_crosses(lo, hi, p, inverse)
+            let inner = prim.eq(su(kar_BVH_INNER))
+            graphics.shaders.begin_if(hit.and(inner.not()))
+                let fbase = prim.mul(su(3u32))
+                let f0 = ro_u(3u32, fbase)
+                let f1 = ro_u(3u32, fbase.add(su(1u32)))
+                let f2 = ro_u(3u32, fbase.add(su(2u32)))
+                let ax = ro_s3(0u32, f0.mul(su(4u32)))
+                let bx = ro_s3(0u32, f1.mul(su(4u32)))
+                let cx = ro_s3(0u32, f2.mul(su(4u32)))
+                let s = kar_blocks(p, way, ax, bx, cx)
+                open.set(open.get().mul(sf(1.0f32).sub(s)))
+                total.set(total.get().add(s))
+                let av = ro_s3(1u32, f0.mul(su(4u32)))
+                let bv = ro_s3(1u32, f1.mul(su(4u32)))
+                let cv = ro_s3(1u32, f2.mul(su(4u32)))
+                let sum_v = s3_add(s3_add(av, bv), cv)
+                let term = s3_div_s(s3_scale(sum_v, s), sf(3.0f32))
+                l3_set(speed, s3_add(l3_get(speed), term))
+            graphics.shaders.end_if()
+            n.set(kar_bvh_next(n.get(), hit.and(inner)))
+            graphics.shaders.break_if(n.get().eq(su(0u32)))
+        graphics.shaders.end_compute_loop()
+        let kept = sf(1.0f32).sub(open.get())
+        graphics.shaders.begin_if(total.get().gt(sf(0.0f32)))
+            l3_set(speed, s3_scale(l3_get(speed), kept.div(total.get())))
+        graphics.shaders.end_if()
+        let shbase = id.mul(su(8u32))
+        let old1 = rw_f_s4(4u32, shbase.add(su(4u32)))
+        rw_f_set_s4(4u32, shbase, old1)
+        let sp = l3_get(speed)
+        rw_f_set_s4(4u32, shbase.add(su(4u32)), s4(sp.x, sp.y, sp.z, kept))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}

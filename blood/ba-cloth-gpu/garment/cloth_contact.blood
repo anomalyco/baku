@@ -1,0 +1,2521 @@
+namespace ba_cloth_gpu.garment
+
+// Cloth against cloth, within and between garments.
+//
+// A search every few substeps lists the pairs of features that could come near
+// before the next one. Every substep turns the pairs that touch into contacts
+// and solves them together, normal push and friction at once. Then guard.blood
+// makes sure that nothing has passed through anything.
+//
+// A dispatch costs its barrier even when it has nothing to do. So a frame only
+// records what the last ones needed, and runs again with more when that was
+// not enough.
+
+/// Solver steps per substep. They start from the pushes of the last substep.
+priv const cc_STEPS: u32 = 4u32
+/// Neighbours in the cloth touch at this share of their distance at rest, so
+/// that shear alone brings none of them into contact.
+priv const cc_NEAR: f32 = 0.75f32
+priv const cc_TOP: u32 = 2147483648u32
+/// Frames that have to go well with less before less is recorded.
+priv const cc_PATIENCE: u32 = 12u32
+
+/// Offsets in the sizes buffer of indirect dispatch arguments (16 bytes each).
+pub const CC_SIZE_PAIRS: u64 = 0u64
+pub const CC_SIZE_CONTACTS: u64 = 16u64
+pub const CC_SIZE_CUTS: u64 = 32u64
+pub const CC_SIZE_MOVED: u64 = 48u64
+pub const CC_SIZE_AGAIN: u64 = 64u64
+pub const CC_SIZE_FIRST: u64 = 80u64
+pub const CC_SIZE_NEAR: u64 = 96u64
+pub const CC_SIZE_MEETS: u64 = 112u64
+pub const CC_SIZE_APPLY: u64 = 128u64
+pub const CC_SIZE_SETTLE: u64 = 144u64
+pub const CC_SIZE_FENCE: u64 = 160u64
+pub const CC_SIZE_FIND: u64 = 176u64
+pub const CC_SIZE_TREE: u64 = 192u64
+pub const CC_SIZE_AIM: u64 = 256u64
+pub const CC_SIZE_KEEP: u64 = 272u64
+
+/// Tune uniform words 16..39 (24 words, 96 bytes) in PrParams.
+priv struct cc_Tune {
+    priv slack: f32
+    priv every: u32
+    priv recovery: f32
+    priv first: u32
+    /// 1 while cloth starts inside cloth, 2 when it may also get there.
+    priv tangled: u32
+    priv edges: u32
+    priv reach: f32
+    priv heaviest: f32
+    priv mean: [f32; 3]
+    priv grid: f32
+    priv mode: u32
+    priv leaves: u32
+    priv most: f32
+    priv shorter: u32
+    /// Capacities: pairs, contacts, cuts, meets.
+    priv room: [u32; 4]
+    /// Hash table slot counts of kept[0] and kept[1] (powers of two).
+    priv places: [u32; 2]
+    /// 1 when aim decays slack at the start of the frame.
+    priv decay: u32
+    priv pad: u32
+}
+
+/// Faces with their edges, corner bits and part ids (Sides in Rust).
+@derive(Copy)
+priv struct cc_Sides {
+    priv ids: [u32; 3]
+    priv corners: u32
+    priv edges: [u32; 3]
+    priv part: u32
+}
+
+/// Contacts by feature, kept over a search. places is a hash table into them.
+priv struct cc_Kept {
+    priv list: GpuBuf
+    priv places: GpuBuf
+    priv capacity: u32
+    priv slots: u32
+}
+
+/// Buffers that grow with the number of contacts.
+priv struct cc_Lists {
+    priv pairs: GpuBuf
+    priv pushes: GpuBuf
+    priv near: GpuBuf
+    priv contacts: GpuBuf
+    priv cuts: GpuBuf
+    /// Pairs, contacts, cuts, pairs of faces.
+    priv sizes: [u32; 4]
+}
+
+priv struct cc_Kernels {
+    priv aim: graphics.dispatch.Kernel
+    priv check_stray: graphics.dispatch.Kernel
+    priv check_late_stray: graphics.dispatch.Kernel
+    priv keep: graphics.dispatch.Kernel
+    priv find: graphics.dispatch.Kernel
+    priv compare: graphics.dispatch.Kernel
+    priv compare_late: graphics.dispatch.Kernel
+    priv touch: graphics.dispatch.Kernel
+    priv settle: graphics.dispatch.Kernel
+    priv solve: graphics.dispatch.Kernel
+    priv apply: graphics.dispatch.Kernel
+    priv apply_last: graphics.dispatch.Kernel
+    priv plan: graphics.dispatch.Kernel
+    priv plan_search: graphics.dispatch.Kernel
+    priv plan_stray: graphics.dispatch.Kernel
+    priv plan_late: graphics.dispatch.Kernel
+    priv plan_compare: graphics.dispatch.Kernel
+    priv tangle_release: graphics.dispatch.Kernel
+    priv tangle_cross_faces: graphics.dispatch.Kernel
+    priv tangle_plan_pull: graphics.dispatch.Kernel
+    priv tangle_pull: graphics.dispatch.Kernel
+    priv tangle_come_out: graphics.dispatch.Kernel
+}
+
+@derive(Copy)
+priv struct cc_Key {
+    priv layer: u32
+    priv garment: u64
+}
+
+@derive(Copy)
+priv struct cc_Near {
+    priv id: u32
+    priv away: f32
+}
+
+@derive(Copy)
+priv struct cc_Laid {
+    priv t: u32
+    priv flat: [[f32; 2]; 3]
+}
+
+pub struct ClothContact {
+    priv tune: cc_Tune
+    /// Way of cloth against itself that a search should cover, m.
+    priv path: f32
+    /// Mean velocity in the last two frames, and mean speed against it, m/s.
+    priv drift: [[f32; 3]; 2]
+    priv spread: f32
+    priv dt: f32
+    /// Most substeps between searches, and frames since many vertices strayed.
+    priv patience: u32
+    priv steady: u32
+    priv vertices: u64
+    /// Frames without pairs and without contacts.
+    priv alone: [u32; 2]
+    /// Look for crossings at the start of the frame.
+    priv look: bool
+    /// Faces, features, traits, rest neighbours, vertex state and counters.
+    priv fixed: Vec<GpuBuf>
+    /// Disabled part-collision pairs and per-triangle layers.
+    priv part_meta: GpuBuf
+    /// Start-of-frame checkpoints restored on retry.
+    priv slack_saved: GpuBuf
+    priv searched_saved: GpuBuf
+    /// True once slack_saved already reflects this frame's 0.8 decay.
+    priv saved_decayed: bool
+    /// Set in begin_frame; prepare records the checkpoint copies once.
+    priv save_copy: bool
+    priv counts: GpuBuf
+    priv sizes: GpuBuf
+    priv lists: cc_Lists
+    /// As of the start of the frame, and of the last search within it.
+    priv kept: [cc_Kept; 2]
+    priv tree: Bvh
+    priv kernels: cc_Kernels
+    priv guard: Guard
+    priv fence: Option<Fence>
+}
+
+priv fn cc_buf_copy(b: GpuBuf) -> GpuBuf {
+    GpuBuf {
+        name: b.name.clone()
+        bytes: b.bytes
+        gen: b.gen
+    }
+}
+
+/// Discards a persistent buffer's contents by moving to a fresh generation and
+/// size; the runner builds the new buffer zeroed on the next run.
+priv fn cc_fresh_buf(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut b: GpuBuf,
+    new_bytes: u64,
+) needs { graphics.gpu.Gpu } {
+    let _ = runner.remove(b.name)
+    b.bytes = cg_align_bytes(new_bytes)
+    b.gen = b.gen + 1u64
+}
+
+priv fn cc_next_pow2(n: u32) -> u32 {
+    if n <= 1u32 {
+        return 1u32
+    }
+    let m = n - 1u32
+    let shift = 32u32 - std.u32.leading_zeros(m)
+    if shift >= 32u32 {
+        return 0u32
+    }
+    1u32 << shift
+}
+
+priv fn cc_u32_pair_cmp(a: [u32; 2], b: [u32; 2]) -> std.Ordering {
+    if a[0u64] < b[0u64] {
+        return std.Ordering.Less
+    }
+    if a[0u64] > b[0u64] {
+        return std.Ordering.Greater
+    }
+    if a[1u64] < b[1u64] {
+        return std.Ordering.Less
+    }
+    if a[1u64] > b[1u64] {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn cc_key_cmp(a: cc_Key, b: cc_Key) -> std.Ordering {
+    if a.layer < b.layer {
+        return std.Ordering.Less
+    }
+    if a.layer > b.layer {
+        return std.Ordering.Greater
+    }
+    if a.garment < b.garment {
+        return std.Ordering.Less
+    }
+    if a.garment > b.garment {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn cc_near_cmp(a: cc_Near, b: cc_Near) -> std.Ordering {
+    if a.id < b.id {
+        return std.Ordering.Less
+    }
+    if a.id > b.id {
+        return std.Ordering.Greater
+    }
+    ba_cloth_gpu.f32_cmp(a.away, b.away)
+}
+
+/// Distance of the numbers just below the next power of two, for coordinates
+/// that may still grow by a metre.
+priv fn cc_spacing(widest: f32) -> f32 {
+    let l = std.f32.log2(widest + 1.0f32)
+    let fl = std.f32.floor(l)
+    let k = std.f32.to_i32_sat(fl) + 1i32 - 24i32
+    std.f32.exp2(k.to_f32())
+}
+
+/// Mean velocity at the start of the frame and mean speed against it, m/s.
+priv fn cc_speeds(status: [u32]) -> [f32; 4] {
+    let scale = std.f32.exp2(-22.0f32)
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for at in 0u64..4u64 {
+        let w = status[STATUS_MEAN.to_u64() + at]
+        out[at] = std.u32.cast_signed(w).to_f32() * scale
+    }
+    out
+}
+
+priv fn cc_tune_sync(mut s: ClothContact) {
+    s.tune.room = s.lists.sizes
+    s.tune.places = [s.kept[0u64].slots, s.kept[1u64].slots]
+}
+
+priv fn cc_tune_array(s: ClothContact) -> [u32; 24] {
+    [
+        std.f32.to_bits(s.tune.slack),
+        s.tune.every,
+        std.f32.to_bits(s.tune.recovery),
+        s.tune.first,
+        s.tune.tangled,
+        s.tune.edges,
+        std.f32.to_bits(s.tune.reach),
+        std.f32.to_bits(s.tune.heaviest),
+        std.f32.to_bits(s.tune.mean[0u64]),
+        std.f32.to_bits(s.tune.mean[1u64]),
+        std.f32.to_bits(s.tune.mean[2u64]),
+        std.f32.to_bits(s.tune.grid),
+        s.tune.mode,
+        s.tune.leaves,
+        std.f32.to_bits(s.tune.most),
+        s.tune.shorter,
+        s.tune.room[0u64],
+        s.tune.room[1u64],
+        s.tune.room[2u64],
+        s.tune.room[3u64],
+        s.tune.places[0u64],
+        s.tune.places[1u64],
+        s.tune.decay,
+        s.tune.pad,
+    ]
+}
+
+priv fn cc_room_array(s: ClothContact) -> [u32; 4] {
+    s.lists.sizes
+}
+
+priv fn cc_params_tune(tick: Tick, tune: [u32; 24]) -> Vec<u32> {
+    let extra = Vec.with_capacity<u32>(24u64)
+    for i in 0u64..24u64 {
+        extra.push(tune[i])
+    }
+    tick_params(tick, extra.view_of())
+}
+
+priv fn cc_params_room(tick: Tick, room: [u32; 4]) -> Vec<u32> {
+    let extra = Vec.with_capacity<u32>(4u64)
+    for i in 0u64..4u64 {
+        extra.push(room[i])
+    }
+    tick_params(tick, extra.view_of())
+}
+
+priv fn cc_params_tune_room(tick: Tick, tune: [u32; 24], room: [u32; 4]) -> Vec<u32> {
+    let extra = Vec.with_capacity<u32>(28u64)
+    for i in 0u64..24u64 {
+        extra.push(tune[i])
+    }
+    for i in 0u64..4u64 {
+        extra.push(room[i])
+    }
+    tick_params(tick, extra.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// CPU precomputation of faces, traits, features, neighbours and part_meta
+// ---------------------------------------------------------------------------
+
+priv fn cc_build_part_meta(config: Config, cloth: Assembly) -> Vec<u32> {
+    let disabled: Vec<[u32; 2]> = Vec.with_capacity<[u32; 2]>(config.disabled_collisions.len())
+    for i in 0u64..config.disabled_collisions.len() {
+        let pair = config.disabled_collisions[i]
+        let lo = std.num.min(pair[0u64], pair[1u64])
+        let hi = std.num.max(pair[0u64], pair[1u64])
+        disabled.push([lo, hi])
+    }
+    disabled.sort_by { a, b => cc_u32_pair_cmp(a, b) }
+    let uniq: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    for p in disabled {
+        let same = false
+        if uniq.len() > 0u64 {
+            let last = uniq[uniq.len() - 1u64]
+            if last[0u64] == p[0u64] && last[1u64] == p[1u64] {
+                same = true
+            }
+        }
+        if !same {
+            uniq.push(p)
+        }
+    }
+    let out = Vec.with_capacity<u32>(1u64 + 2u64 * uniq.len() + cloth.triangle_layer.len())
+    out.push(uniq.len().to_u32())
+    for p in uniq {
+        out.push(p[0u64])
+        out.push(p[1u64])
+    }
+    for i in 0u64..cloth.triangle_layer.len() {
+        out.push(cloth.triangle_layer[i])
+    }
+    out
+}
+
+/// Every triangle with its edges, and every edge once.
+priv fn cc_sides(triangles: [[u32; 3]], parts: [u32]) -> (Vec<cc_Sides>, Vec<[u32; 2]>) {
+    let edges: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    let listed: Set<u32> = Set.new<u32>()
+    let known: Map<(u32, u32), u32> = Map.new<(u32, u32), u32>()
+    let faces = Vec.with_capacity<cc_Sides>(triangles.len())
+    for ti in 0u64..triangles.len() {
+        let ids = triangles[ti]
+        let own: [u32; 3] = [0u32, 0u32, 0u32]
+        let corners = 0u32
+        for k in 0u64..3u64 {
+            let a = ids[k]
+            let b = ids[(k + 1u64) % 3u64]
+            let lo = std.num.min(a, b)
+            let hi = std.num.max(a, b)
+            let key = (lo, hi)
+            let known_edge = false
+            let e = 0u32
+            if known.get_view(key) is .Some(v) {
+                e = v | cc_TOP
+                known_edge = true
+            }
+            if !known_edge {
+                e = edges.len().to_u32()
+                known.insert(key, e)
+                edges.push([lo, hi])
+            }
+            own[k] = e
+            let fresh = listed.insert(ids[k])
+            if fresh {
+                corners = corners | (1u32 << k.to_u32())
+            }
+        }
+        let part = if ti < parts.len() { parts[ti] } else { 0u32 }
+        faces.push(cc_Sides {
+            ids: ids
+            corners: corners
+            edges: own
+            part: part
+        })
+    }
+    (faces, edges)
+}
+
+/// Half thickness and friction of every vertex, mean of the fabrics around it
+/// by area. The last word is alike for vertices that a seam or zero-length tie
+/// joins: they have to meet.
+priv fn cc_traits(config: Config, cloth: Assembly) -> Vec<[f32; 4]> {
+    let n = cloth.positions.len()
+    let tied: Vec<[u32; 2]> = Vec.new<[u32; 2]>()
+    let resolved = att_resolved_ties(config, cloth)
+    for r in resolved {
+        let ids = r.0
+        let t = r.1
+        let rest = r.2
+        if rest == 0.0f32 {
+            tied.push([ids[0u64], ids[1u64]])
+            if t > 0.0f32 && ids[2u64] != ids[1u64] {
+                tied.push([ids[0u64], ids[2u64]])
+            }
+        }
+    }
+    let pairs = Vec.with_capacity<[u32; 2]>(cloth.seams.len() + tied.len())
+    for i in 0u64..cloth.seams.len() {
+        pairs.push(cloth.seams[i].ids)
+    }
+    for p in tied {
+        pairs.push(p)
+    }
+    let (kin, _joined_count) = join(n, pairs.view_of())
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+    for _i in 0u64..n {
+        out.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    for t in 0u64..cloth.triangles.len() {
+        let face = cloth.triangles[t]
+        let c = cloth.corners[t]
+        let d1 = [c[1u64][0u64] - c[0u64][0u64], c[1u64][1u64] - c[0u64][1u64]]
+        let d2 = [c[2u64][0u64] - c[0u64][0u64], c[2u64][1u64] - c[0u64][1u64]]
+        let area = std.f32.abs(d1[0u64] * d2[1u64] - d1[1u64] * d2[0u64])
+        let mi = cloth.triangle_material[t].to_u64()
+        let thickness = cloth.materials[mi].thickness
+        let f0 = cloth.materials[mi].friction[0u64]
+        let f1 = cloth.materials[mi].friction[1u64]
+        for k in 0u64..3u64 {
+            let i = face[k].to_u64()
+            let cur = out[i]
+            cur[0u64] = cur[0u64] + area * 0.5f32 * thickness
+            cur[1u64] = cur[1u64] + area * f0
+            cur[2u64] = cur[2u64] + area * f1
+            cur[3u64] = cur[3u64] + area
+            out[i] = cur
+        }
+    }
+    for i in 0u64..n {
+        let t = out[i]
+        let area = t[3u64]
+        out[i] = [
+            t[0u64] / area,
+            t[1u64] / area,
+            t[2u64] / area,
+            std.f32.from_bits(kin[i]),
+        ]
+    }
+    out
+}
+
+/// Vertices: id, layer, a triangle there, place of the garment in the order of
+/// wear. Then edges: ends and triangles.
+priv fn cc_features(cloth: Assembly, faces: [cc_Sides], edges: [[u32; 2]]) -> Vec<[u32; 4]> {
+    let n = cloth.positions.len()
+    // Order by (layer, garment) so panel-level layers within one garment
+    // (such as a collar over its own shirt) order cleanly too.
+    let keys: Vec<cc_Key> = Vec.new<cc_Key>()
+    for gi in 0u64..cloth.ranges.len() {
+        let r = cloth.ranges[gi]
+        for i in r[0u64]..r[1u64] {
+            keys.push(cc_Key { layer: cloth.layers[i], garment: gi })
+        }
+    }
+    keys.sort_by { a, b => cc_key_cmp(a, b) }
+    let uniq: Vec<cc_Key> = Vec.new<cc_Key>()
+    for k in keys {
+        let same = false
+        if uniq.len() > 0u64 {
+            let last = uniq[uniq.len() - 1u64]
+            if last.layer == k.layer && last.garment == k.garment {
+                same = true
+            }
+        }
+        if !same {
+            uniq.push(k)
+        }
+    }
+    let out: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(n + edges.len())
+    for i in 0u64..n {
+        let iu = i.to_u32()
+        out.push([iu, iu, std.u32.MAX, std.u32.MAX])
+    }
+    for e in edges {
+        out.push([e[0u64], e[1u64], std.u32.MAX, std.u32.MAX])
+    }
+    for gi in 0u64..cloth.ranges.len() {
+        let r = cloth.ranges[gi]
+        for i in r[0u64]..r[1u64] {
+            let layer = cloth.layers[i]
+            let lo = 0u64
+            let hi = uniq.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                let k = uniq[mid]
+                let ord = cc_key_cmp(cc_Key { layer: layer, garment: gi }, k)
+                if ord is .Less {
+                    hi = mid
+                } else if ord is .Greater {
+                    lo = mid + 1u64
+                } else {
+                    lo = mid
+                    hi = mid
+                }
+            }
+            let place = lo.to_u32()
+            let row = out[i]
+            row[1u64] = layer
+            row[3u64] = place
+            out[i] = row
+        }
+    }
+    for t in 0u64..faces.len() {
+        let face = faces[t]
+        let tu = t.to_u32()
+        for k in 0u64..3u64 {
+            let i = face.ids[k].to_u64()
+            let row = out[i]
+            row[2u64] = tu
+            out[i] = row
+        }
+        for k in 0u64..3u64 {
+            let e = face.edges[k] & 0x7fffffffu32
+            let idx = n + e.to_u64()
+            let edge = out[idx]
+            let slot = if edge[2u64] == std.u32.MAX { 2u64 } else { 3u64 }
+            edge[slot] = tu
+            out[idx] = edge
+        }
+    }
+    out
+}
+
+priv fn cc_rotate(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [
+        a[0u64] * b[0u64] - a[1u64] * b[1u64],
+        a[1u64] * b[0u64] + a[0u64] * b[1u64],
+    ]
+}
+
+priv fn cc_side(p: [[f32; 2]; 2], q: [f32; 2]) -> f32 {
+    let e = ba_cloth_gpu.v2_sub(p[1u64], p[0u64])
+    let d = ba_cloth_gpu.v2_sub(q, p[0u64])
+    e[0u64] * d[1u64] - e[1u64] * d[0u64]
+}
+
+/// `flat` turned and moved so that the points `from` in it come to lie on `to`.
+priv fn cc_beside(flat: [[f32; 2]; 3], from: [[f32; 2]; 2], to: [[f32; 2]; 2]) -> [[f32; 2]; 3] {
+    let dfrom = ba_cloth_gpu.v2_sub(from[1u64], from[0u64])
+    let dto = ba_cloth_gpu.v2_sub(to[1u64], to[0u64])
+    let scaled = [dfrom[0u64], -dfrom[1u64]]
+    let turn = ba_cloth_gpu.v2_norm_or(cc_rotate(dto, scaled), [1.0f32, 0.0f32])
+    let a = ba_cloth_gpu.v2_scale(ba_cloth_gpu.v2_add(from[0u64], from[1u64]), 0.5f32)
+    let b = ba_cloth_gpu.v2_scale(ba_cloth_gpu.v2_add(to[0u64], to[1u64]), 0.5f32)
+    let out: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]]
+    for k in 0u64..3u64 {
+        let p = ba_cloth_gpu.v2_sub(flat[k], a)
+        out[k] = ba_cloth_gpu.v2_add(b, cc_rotate(turn, p))
+    }
+    out
+}
+
+priv fn cc_to_seg(p: [f32; 2], s: [[f32; 2]; 2]) -> f32 {
+    let e = ba_cloth_gpu.v2_sub(s[1u64], s[0u64])
+    let l = ba_cloth_gpu.v2_dot(e, e)
+    let t = if l > 0.0f32 {
+        std.f32.clamp(ba_cloth_gpu.v2_dot(ba_cloth_gpu.v2_sub(p, s[0u64]), e) / l, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let q = ba_cloth_gpu.v2_add(s[0u64], ba_cloth_gpu.v2_scale(e, t))
+    ba_cloth_gpu.v2_dist(p, q)
+}
+
+/// Distance of two segments in the plane.
+priv fn cc_between(a: [[f32; 2]; 2], b: [[f32; 2]; 2]) -> f32 {
+    if cc_side(a, b[0u64]) * cc_side(a, b[1u64]) < 0.0f32
+        && cc_side(b, a[0u64]) * cc_side(b, a[1u64]) < 0.0f32
+    {
+        return 0.0f32
+    }
+    let da0 = cc_to_seg(a[0u64], b)
+    let da1 = cc_to_seg(a[1u64], b)
+    let db0 = cc_to_seg(b[0u64], a)
+    let db1 = cc_to_seg(b[1u64], a)
+    std.f32.min(std.f32.min(da0, da1), std.f32.min(db0, db1))
+}
+
+priv fn cc_spot(face: cc_Sides, flat: [[f32; 2]; 3], v: u32) -> Option<[f32; 2]> {
+    for k in 0u64..3u64 {
+        if face.ids[k] == v {
+            return .Some(flat[k])
+        }
+    }
+    .None
+}
+
+priv fn cc_partition_edge(across: [[u32; 2]], e: u32) -> u64 {
+    let lo = 0u64
+    let hi = across.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if across[mid][0u64] < e {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// For every vertex the triangles, then for every edge the edges, that are
+/// closer at rest than `reach`, with the distance at which they touch instead.
+/// Distances are measured along the cloth, laid flat around the feature. The
+/// result starts with where each list begins, and where the last one ends.
+priv fn cc_neighbours(
+    cloth: Assembly,
+    faces: [cc_Sides],
+    edges: [[u32; 2]],
+    reach: f32,
+) -> Vec<u32> {
+    let n = cloth.positions.len()
+    // More than two triangles meet at an edge where several panels are sewn.
+    let across: Vec<[u32; 2]> = Vec.with_capacity<[u32; 2]>(faces.len() * 3u64)
+    for t in 0u64..faces.len() {
+        let face = faces[t]
+        for k in 0u64..3u64 {
+            across.push([face.edges[k] & 0x7fffffffu32, t.to_u32()])
+        }
+    }
+    across.sort_by { a, b => cc_u32_pair_cmp(a, b) }
+    let around = Vec.filled<u32>(n, std.u32.MAX)
+    for t in 0u64..faces.len() {
+        let face = faces[t]
+        let tu = t.to_u32()
+        for k in 0u64..3u64 {
+            let v = face.ids[k].to_u64()
+            around[v] = std.num.min(around[v], tu)
+        }
+    }
+    let first: Vec<u32> = Vec.new<u32>()
+    first.push(0u32)
+    let near: Vec<cc_Near> = Vec.new<cc_Near>()
+    let laid: Vec<cc_Laid> = Vec.new<cc_Laid>()
+    let vertex_count = n
+    let feature_count = vertex_count + edges.len()
+    for fi in 0u64..feature_count {
+        let is_vertex = fi < vertex_count
+        let own: [u32; 2] = [0u32, 0u32]
+        let seed = 0u32
+        if is_vertex {
+            let iu = fi.to_u32()
+            own = [iu, iu]
+            seed = around[fi]
+        } else {
+            let ei = fi - vertex_count
+            own = edges[ei]
+            let start = cc_partition_edge(across.view_of(), ei.to_u32())
+            seed = across[start][1u64]
+        }
+        let vertex = own[0u64] == own[1u64]
+        let seed_corners = cloth.corners[seed.to_u64()]
+        laid.clear()
+        laid.push(cc_Laid { t: seed, flat: seed_corners })
+        let seed_face = faces[seed.to_u64()]
+        let p0 = cc_spot(seed_face, seed_corners, own[0u64]) ?? [0.0f32, 0.0f32]
+        let p1 = cc_spot(seed_face, seed_corners, own[1u64]) ?? [0.0f32, 0.0f32]
+        let from: [[f32; 2]; 2] = [p0, p1]
+        let begin = near.len()
+        let at = 0u64
+        while at < laid.len() {
+            let cur = laid[at]
+            at = at + 1u64
+            let t = cur.t
+            let flat = cur.flat
+            let face = faces[t.to_u64()]
+            if vertex {
+                let has = face.ids[0u64] == own[0u64]
+                    || face.ids[1u64] == own[0u64]
+                    || face.ids[2u64] == own[0u64]
+                if !has {
+                    let away = std.f32.min(
+                        std.f32.min(
+                            cc_between(from, [flat[0u64], flat[1u64]]),
+                            cc_between(from, [flat[1u64], flat[2u64]]),
+                        ),
+                        cc_between(from, [flat[2u64], flat[0u64]]),
+                    )
+                    near.push(cc_Near { id: t, away: away })
+                }
+            }
+            for k in 0u64..3u64 {
+                let k1 = (k + 1u64) % 3u64
+                let side: [[f32; 2]; 2] = [flat[k], flat[k1]]
+                let away = cc_between(from, side)
+                let e = face.edges[k] & 0x7fffffffu32
+                if !vertex {
+                    let ex = edges[e.to_u64()]
+                    let shares = ex[0u64] == own[0u64]
+                        || ex[0u64] == own[1u64]
+                        || ex[1u64] == own[0u64]
+                        || ex[1u64] == own[1u64]
+                    if !shares {
+                        near.push(cc_Near { id: e, away: away })
+                    }
+                }
+                if away >= reach {
+                    continue
+                }
+                let j = cc_partition_edge(across.view_of(), e)
+                while j < across.len() && across[j][0u64] == e {
+                    let nt = across[j][1u64]
+                    j = j + 1u64
+                    let already = false
+                    for l in 0u64..laid.len() {
+                        if laid[l].t == nt {
+                            already = true
+                            break
+                        }
+                    }
+                    if already {
+                        continue
+                    }
+                    let next = faces[nt.to_u64()]
+                    let rest = cloth.corners[nt.to_u64()]
+                    let e0 = cc_spot(next, rest, face.ids[k]) ?? [0.0f32, 0.0f32]
+                    let e1 = cc_spot(next, rest, face.ids[k1]) ?? [0.0f32, 0.0f32]
+                    let ends: [[f32; 2]; 2] = [e0, e1]
+                    laid.push(cc_Laid { t: nt, flat: cc_beside(rest, ends, side) })
+                }
+            }
+        }
+        let own_near: Vec<cc_Near> = Vec.new<cc_Near>()
+        for i in begin..near.len() {
+            own_near.push(near[i])
+        }
+        near.truncate(begin)
+        own_near.sort_by { a, b => cc_near_cmp(a, b) }
+        let have_prev = false
+        let prev_id = 0u32
+        for nn in own_near {
+            if have_prev && nn.id == prev_id {
+                continue
+            }
+            have_prev = true
+            prev_id = nn.id
+            if nn.away < reach {
+                near.push(cc_Near { id: nn.id, away: cc_NEAR * nn.away })
+            }
+        }
+        first.push(near.len().to_u32())
+    }
+    let begin_out = first.len().to_u32()
+    let out: Vec<u32> = Vec.with_capacity<u32>(first.len() + 2u64 * near.len())
+    for k in first {
+        out.push(begin_out + 2u32 * k)
+    }
+    for nn in near {
+        out.push(nn.id)
+        out.push(std.f32.to_bits(nn.away))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Growable lists and kept hash tables
+// ---------------------------------------------------------------------------
+
+priv fn cc_list_bytes(count: u32, words: u64) -> u64 {
+    let c = if count == 0u32 { 1u64 } else { count.to_u64() }
+    c * words * 4u64
+}
+
+priv fn cc_lists_alloc(core: Core, label: str, count: u32, words: u64) -> GpuBuf {
+    gb_new(core.scope, label, cc_list_bytes(count, words), 0u64)
+}
+
+priv fn cc_near_len(pairs: u32, meets: u32) -> u32 {
+    std.num.max(pairs, meets.saturating_mul(2u32))
+}
+
+priv fn cc_lists_new(core: Core, sizes: [u32; 4]) -> cc_Lists {
+    let pairs = sizes[0u64]
+    let contacts = sizes[1u64]
+    let cuts = sizes[2u64]
+    let meets = sizes[3u64]
+    cc_Lists {
+        pairs: cc_lists_alloc(core, "cloth pairs", pairs, 8u64)
+        pushes: cc_lists_alloc(core, "cloth pushes", pairs, 4u64)
+        near: cc_lists_alloc(core, "cloth near pairs", cc_near_len(pairs, meets), 1u64)
+        contacts: cc_lists_alloc(core, "cloth contacts", contacts, 16u64)
+        cuts: cc_lists_alloc(core, "cloth cuts", cuts, 16u64)
+        sizes: sizes
+    }
+}
+
+/// Reallocates only the buffers whose capacity actually grew.
+priv fn cc_lists_grow(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut s: ClothContact,
+    next: [u32; 4],
+) needs { graphics.gpu.Gpu } {
+    let old_pairs = s.lists.sizes[0u64]
+    let old_contacts = s.lists.sizes[1u64]
+    let old_cuts = s.lists.sizes[2u64]
+    let old_meets = s.lists.sizes[3u64]
+    let pairs = next[0u64]
+    let contacts = next[1u64]
+    let cuts = next[2u64]
+    let meets = next[3u64]
+    if pairs > old_pairs {
+        cc_fresh_buf(mut runner, mut s.lists.pairs, cc_list_bytes(pairs, 8u64))
+        cc_fresh_buf(mut runner, mut s.lists.pushes, cc_list_bytes(pairs, 4u64))
+    }
+    let new_near = cc_near_len(pairs, meets)
+    if new_near > cc_near_len(old_pairs, old_meets) {
+        cc_fresh_buf(mut runner, mut s.lists.near, cc_list_bytes(new_near, 1u64))
+    }
+    if contacts > old_contacts {
+        cc_fresh_buf(mut runner, mut s.lists.contacts, cc_list_bytes(contacts, 16u64))
+    }
+    if cuts > old_cuts {
+        cc_fresh_buf(mut runner, mut s.lists.cuts, cc_list_bytes(cuts, 16u64))
+    }
+    s.lists.sizes = next
+}
+
+priv fn cc_kept_places(contacts: u32) -> u32 {
+    let twice = contacts.saturating_mul(2u32)
+    std.num.max(cc_next_pow2(twice), 64u32)
+}
+
+priv fn cc_kept_new(core: Core, index: u64, contacts: u32) -> cc_Kept {
+    let slots = cc_kept_places(contacts)
+    let list_label = if index == 0u64 { "cloth kept 0" } else { "cloth kept 1" }
+    let places_label = if index == 0u64 { "cloth places 0" } else { "cloth places 1" }
+    let list = gb_new(core.scope, list_label, cc_list_bytes(contacts, 8u64), 0u64)
+    let places = gb_new(core.scope, places_label, slots.to_u64() * 4u64, 0u64)
+    cc_Kept {
+        list: list
+        places: places
+        capacity: contacts
+        slots: slots
+    }
+}
+
+/// Replaces one kept table with a fresh empty one of `contacts` capacity.
+priv fn cc_kept_rebuild(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut s: ClothContact,
+    index: u64,
+    contacts: u32,
+) needs { graphics.gpu.Gpu } {
+    let slots = cc_kept_places(contacts)
+    let list_name = s.kept[index].list.name.clone()
+    let list_gen = s.kept[index].list.gen
+    let _ = runner.remove(list_name.clone())
+    s.kept[index].list = GpuBuf {
+        name: list_name
+        bytes: cg_align_bytes(cc_list_bytes(contacts, 8u64))
+        gen: list_gen + 1u64
+    }
+    let places_name = s.kept[index].places.name.clone()
+    let places_gen = s.kept[index].places.gen
+    let _ = runner.remove(places_name.clone())
+    s.kept[index].places = GpuBuf {
+        name: places_name
+        bytes: cg_align_bytes(slots.to_u64() * 4u64)
+        gen: places_gen + 1u64
+    }
+    s.kept[index].capacity = contacts
+    s.kept[index].slots = slots
+}
+
+// ---------------------------------------------------------------------------
+// Kernels (all ensured through the cache, never building IR on a hit)
+// ---------------------------------------------------------------------------
+
+priv fn cc_kernel_aim(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.aim"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_aim(),
+        ba_cloth_gpu.garment.PW_CC_AIM,
+        ba_cloth_gpu.MSL_CC_AIM,
+        ba_cloth_gpu.SPV_CC_AIM_B64,
+    )?
+}
+
+priv fn cc_kernel_check_stray(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.check_stray"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_check_stray(),
+        ba_cloth_gpu.garment.PW_CC_CHECK_STRAY,
+        ba_cloth_gpu.MSL_CC_CHECK_STRAY,
+        ba_cloth_gpu.SPV_CC_CHECK_STRAY_B64,
+    )?
+}
+
+priv fn cc_kernel_keep(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.keep"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_keep(),
+        ba_cloth_gpu.garment.PW_CC_KEEP,
+        ba_cloth_gpu.MSL_CC_KEEP,
+        ba_cloth_gpu.SPV_CC_KEEP_B64,
+    )?
+}
+
+priv fn cc_kernel_find(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.find"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_find(),
+        ba_cloth_gpu.garment.PW_CC_FIND,
+        ba_cloth_gpu.MSL_CC_FIND,
+        ba_cloth_gpu.SPV_CC_FIND_B64,
+    )?
+}
+
+priv fn cc_kernel_compare(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.compare"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_compare(),
+        ba_cloth_gpu.garment.PW_CC_COMPARE,
+        ba_cloth_gpu.MSL_CC_COMPARE,
+        ba_cloth_gpu.SPV_CC_COMPARE_B64,
+    )?
+}
+
+priv fn cc_kernel_compare_late(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.compare_late"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_compare_late(),
+        ba_cloth_gpu.garment.PW_CC_COMPARE_LATE,
+        ba_cloth_gpu.MSL_CC_COMPARE_LATE,
+        ba_cloth_gpu.SPV_CC_COMPARE_LATE_B64,
+    )?
+}
+
+priv fn cc_kernel_check_late_stray(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.check_late_stray"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_check_late_stray(),
+        ba_cloth_gpu.garment.PW_CC_CHECK_LATE_STRAY,
+        ba_cloth_gpu.MSL_CC_CHECK_LATE_STRAY,
+        ba_cloth_gpu.SPV_CC_CHECK_LATE_STRAY_B64,
+    )?
+}
+
+priv fn cc_kernel_touch(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.touch"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_touch(),
+        ba_cloth_gpu.garment.PW_CC_TOUCH,
+        ba_cloth_gpu.MSL_CC_TOUCH,
+        ba_cloth_gpu.SPV_CC_TOUCH_B64,
+    )?
+}
+
+priv fn cc_kernel_solve(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.solve"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_solve(),
+        ba_cloth_gpu.garment.PW_CC_SOLVE,
+        ba_cloth_gpu.MSL_CC_SOLVE,
+        ba_cloth_gpu.SPV_CC_SOLVE_B64,
+    )?
+}
+
+priv fn cc_kernel_settle(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.settle"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_settle(),
+        ba_cloth_gpu.garment.PW_CC_SETTLE,
+        ba_cloth_gpu.MSL_CC_SETTLE,
+        ba_cloth_gpu.SPV_CC_SETTLE_B64,
+    )?
+}
+
+priv fn cc_kernel_apply(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.apply"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_apply(),
+        ba_cloth_gpu.garment.PW_CC_APPLY,
+        ba_cloth_gpu.MSL_CC_APPLY,
+        ba_cloth_gpu.SPV_CC_APPLY_B64,
+    )?
+}
+
+priv fn cc_kernel_apply_last(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.cc.apply_last"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_cc_apply_last(),
+        ba_cloth_gpu.garment.PW_CC_APPLY_LAST,
+        ba_cloth_gpu.MSL_CC_APPLY_LAST,
+        ba_cloth_gpu.SPV_CC_APPLY_LAST_B64,
+    )?
+}
+
+priv fn cc_kernel_plan(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.plan.plan"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_ccplan_plan(),
+        ba_cloth_gpu.garment.PW_CCPLAN_PLAN,
+        ba_cloth_gpu.MSL_CCPLAN_PLAN,
+        ba_cloth_gpu.SPV_CCPLAN_PLAN_B64,
+    )?
+}
+
+priv fn cc_kernel_plan_search(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.plan.plan_search"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_ccplan_plan_search(),
+        ba_cloth_gpu.garment.PW_CCPLAN_PLAN_SEARCH,
+        ba_cloth_gpu.MSL_CCPLAN_PLAN_SEARCH,
+        ba_cloth_gpu.SPV_CCPLAN_PLAN_SEARCH_B64,
+    )?
+}
+
+priv fn cc_kernel_plan_stray(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.plan.plan_stray"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_ccplan_plan_stray(),
+        ba_cloth_gpu.garment.PW_CCPLAN_PLAN_STRAY,
+        ba_cloth_gpu.MSL_CCPLAN_PLAN_STRAY,
+        ba_cloth_gpu.SPV_CCPLAN_PLAN_STRAY_B64,
+    )?
+}
+
+priv fn cc_kernel_plan_late(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.plan.plan_late"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_ccplan_plan_late(),
+        ba_cloth_gpu.garment.PW_CCPLAN_PLAN_LATE,
+        ba_cloth_gpu.MSL_CCPLAN_PLAN_LATE,
+        ba_cloth_gpu.SPV_CCPLAN_PLAN_LATE_B64,
+    )?
+}
+
+priv fn cc_kernel_plan_compare(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.plan.plan_compare"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_ccplan_plan_compare(),
+        ba_cloth_gpu.garment.PW_CCPLAN_PLAN_COMPARE,
+        ba_cloth_gpu.MSL_CCPLAN_PLAN_COMPARE,
+        ba_cloth_gpu.SPV_CCPLAN_PLAN_COMPARE_B64,
+    )?
+}
+
+priv fn cc_kernel_tangle_release(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.tangle.release"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_tangle_release(),
+        ba_cloth_gpu.garment.PW_TANGLE_RELEASE,
+        ba_cloth_gpu.MSL_TANGLE_RELEASE,
+        ba_cloth_gpu.SPV_TANGLE_RELEASE_B64,
+    )?
+}
+
+priv fn cc_kernel_tangle_cross_faces(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.tangle.cross_faces"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_tangle_cross_faces(),
+        ba_cloth_gpu.garment.PW_TANGLE_CROSS_FACES,
+        ba_cloth_gpu.MSL_TANGLE_CROSS_FACES,
+        ba_cloth_gpu.SPV_TANGLE_CROSS_FACES_B64,
+    )?
+}
+
+priv fn cc_kernel_tangle_pull(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.tangle.pull"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_tangle_pull(),
+        ba_cloth_gpu.garment.PW_TANGLE_PULL,
+        ba_cloth_gpu.MSL_TANGLE_PULL,
+        ba_cloth_gpu.SPV_TANGLE_PULL_B64,
+    )?
+}
+
+priv fn cc_kernel_tangle_come_out(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.tangle.come_out"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_tangle_come_out(),
+        ba_cloth_gpu.garment.PW_TANGLE_COME_OUT,
+        ba_cloth_gpu.MSL_TANGLE_COME_OUT,
+        ba_cloth_gpu.SPV_TANGLE_COME_OUT_B64,
+    )?
+}
+
+priv fn cc_kernel_plan_pull(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.contact.plan.plan_pull"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_ccplan_plan_pull(),
+        ba_cloth_gpu.garment.PW_CCPLAN_PLAN_PULL,
+        ba_cloth_gpu.MSL_CCPLAN_PLAN_PULL,
+        ba_cloth_gpu.SPV_CCPLAN_PLAN_PULL_B64,
+    )?
+}
+
+priv fn cc_kernels_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+) -> cc_Kernels needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let aim = cc_kernel_aim(mut cache, mut runner)?
+    let check_stray = cc_kernel_check_stray(mut cache, mut runner)?
+    let check_late_stray = cc_kernel_check_late_stray(mut cache, mut runner)?
+    let keep = cc_kernel_keep(mut cache, mut runner)?
+    let find = cc_kernel_find(mut cache, mut runner)?
+    let compare = cc_kernel_compare(mut cache, mut runner)?
+    let compare_late = cc_kernel_compare_late(mut cache, mut runner)?
+    let touch = cc_kernel_touch(mut cache, mut runner)?
+    let settle = cc_kernel_settle(mut cache, mut runner)?
+    let solve = cc_kernel_solve(mut cache, mut runner)?
+    let apply = cc_kernel_apply(mut cache, mut runner)?
+    let apply_last = cc_kernel_apply_last(mut cache, mut runner)?
+    let plan = cc_kernel_plan(mut cache, mut runner)?
+    let plan_search = cc_kernel_plan_search(mut cache, mut runner)?
+    let plan_stray = cc_kernel_plan_stray(mut cache, mut runner)?
+    let plan_late = cc_kernel_plan_late(mut cache, mut runner)?
+    let plan_compare = cc_kernel_plan_compare(mut cache, mut runner)?
+    let tangle_release = cc_kernel_tangle_release(mut cache, mut runner)?
+    let tangle_cross_faces = cc_kernel_tangle_cross_faces(mut cache, mut runner)?
+    let tangle_plan_pull = cc_kernel_plan_pull(mut cache, mut runner)?
+    let tangle_pull = cc_kernel_tangle_pull(mut cache, mut runner)?
+    let tangle_come_out = cc_kernel_tangle_come_out(mut cache, mut runner)?
+    cc_Kernels {
+        aim: aim
+        check_stray: check_stray
+        check_late_stray: check_late_stray
+        keep: keep
+        find: find
+        compare: compare
+        compare_late: compare_late
+        touch: touch
+        settle: settle
+        solve: solve
+        apply: apply
+        apply_last: apply_last
+        plan: plan
+        plan_search: plan_search
+        plan_stray: plan_stray
+        plan_late: plan_late
+        plan_compare: plan_compare
+        tangle_release: tangle_release
+        tangle_cross_faces: tangle_cross_faces
+        tangle_plan_pull: tangle_plan_pull
+        tangle_pull: tangle_pull
+        tangle_come_out: tangle_come_out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slot bindings and dispatch helpers (never both overlaid slots at once)
+// ---------------------------------------------------------------------------
+
+/// Binds only the active buffer for each overlaid slot of the contact family:
+/// RW_F32(2) pushes/pushed (never core v), RW_WORD(3) pairs or core repair,
+/// RW_U32(0) kept or core status, RW_U32(3) places or zones.
+priv fn cc_slots_at(
+    mut list: graphics.dispatch.List,
+    core: Core,
+    cc: ClothContact,
+    kept: u64,
+    use_pushes: bool,
+    use_pushed: bool,
+    use_pairs: bool,
+    use_kept: bool,
+    use_places: bool,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = Vec.new<ba_cloth_gpu.SlotBind>()
+    let faces_id = gb_id(mut list, cc.fixed[0u64])
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, faces_id))
+    let features_id = gb_id(mut list, cc.fixed[1u64])
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, features_id))
+    let close_id = gb_id(mut list, cc.fixed[3u64])
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, close_id))
+    let nodes_id = gb_id(mut list, cc.tree.nodes)
+    slots.push(ba_cloth_gpu.sb_ro_u(3u32, nodes_id))
+    let part_id = gb_id(mut list, cc.part_meta)
+    slots.push(ba_cloth_gpu.sb_ro_u(4u32, part_id))
+    let traits_id = gb_id(mut list, cc.fixed[2u64])
+    slots.push(ba_cloth_gpu.sb_ro_u(5u32, traits_id))
+    let x_id = gb_id(mut list, core.position)
+    slots.push(ba_cloth_gpu.sb_rw_f(0u32, x_id))
+    let origin_id = gb_id(mut list, core.origin)
+    slots.push(ba_cloth_gpu.sb_rw_f(1u32, origin_id))
+    if use_pushes {
+        let pushes_id = gb_id(mut list, cc.lists.pushes)
+        slots.push(ba_cloth_gpu.sb_rw_f(2u32, pushes_id))
+    } else if use_pushed {
+        let pushed_id = gb_id(mut list, core.pushed)
+        slots.push(ba_cloth_gpu.sb_rw_f(2u32, pushed_id))
+    }
+    if use_pairs {
+        let pairs_id = gb_id(mut list, cc.lists.pairs)
+        slots.push(ba_cloth_gpu.sb_rw_w(3u32, pairs_id))
+    } else {
+        let repair_id = gb_id(mut list, core.repair)
+        slots.push(ba_cloth_gpu.sb_rw_f(3u32, repair_id))
+    }
+    let slack_id = gb_id(mut list, cc.fixed[4u64])
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, slack_id))
+    let moved_id = gb_id(mut list, cc.fixed[5u64])
+    slots.push(ba_cloth_gpu.sb_rw_f(5u32, moved_id))
+    let lifted_id = gb_id(mut list, cc.fixed[6u64])
+    slots.push(ba_cloth_gpu.sb_rw_f(6u32, lifted_id))
+    let searched_id = gb_id(mut list, cc.fixed[7u64])
+    slots.push(ba_cloth_gpu.sb_rw_f(7u32, searched_id))
+    if use_kept {
+        let kept_id = gb_id(mut list, cc.kept[kept].list)
+        slots.push(ba_cloth_gpu.sb_rw_u(0u32, kept_id))
+    } else {
+        let status_id = gb_id(mut list, core.status)
+        slots.push(ba_cloth_gpu.sb_rw_u(0u32, status_id))
+    }
+    let sums_id = gb_id(mut list, cc.fixed[8u64])
+    slots.push(ba_cloth_gpu.sb_rw_i(1u32, sums_id))
+    let counts_id = gb_id(mut list, cc.counts)
+    slots.push(ba_cloth_gpu.sb_rw_u(2u32, counts_id))
+    if use_places {
+        let places_id = gb_id(mut list, cc.kept[kept].places)
+        slots.push(ba_cloth_gpu.sb_rw_u(3u32, places_id))
+    } else {
+        let zones_id = gb_id(mut list, cc.fixed[9u64])
+        slots.push(ba_cloth_gpu.sb_rw_u(3u32, zones_id))
+    }
+    let contacts_id = gb_id(mut list, cc.lists.contacts)
+    slots.push(ba_cloth_gpu.sb_rw_u(4u32, contacts_id))
+    let cuts_id = gb_id(mut list, cc.lists.cuts)
+    slots.push(ba_cloth_gpu.sb_rw_u(5u32, cuts_id))
+    let near_id = gb_id(mut list, cc.lists.near)
+    slots.push(ba_cloth_gpu.sb_rw_u(6u32, near_id))
+    slots
+}
+
+/// Contact-family slots for the kept[0] table; encode uses the active index.
+priv fn cc_slots(
+    mut list: graphics.dispatch.List,
+    core: Core,
+    cc: ClothContact,
+    use_pushes: bool,
+    use_pushed: bool,
+    use_pairs: bool,
+    use_kept: bool,
+    use_places: bool,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    cc_slots_at(
+        mut list,
+        core,
+        cc,
+        0u64,
+        use_pushes,
+        use_pushed,
+        use_pairs,
+        use_kept,
+        use_places,
+    )
+}
+
+/// cloth_contact_plan slots: status, counts and sizes.
+priv fn cc_plan_slots(
+    mut list: graphics.dispatch.List,
+    core: Core,
+    cc: ClothContact,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = Vec.new<ba_cloth_gpu.SlotBind>()
+    let status_id = gb_id(mut list, core.status)
+    slots.push(ba_cloth_gpu.sb_rw_u(0u32, status_id))
+    let counts_id = gb_id(mut list, cc.counts)
+    slots.push(ba_cloth_gpu.sb_rw_u(2u32, counts_id))
+    let sizes_id = gb_id(mut list, cc.sizes)
+    slots.push(ba_cloth_gpu.sb_rw_u(3u32, sizes_id))
+    slots
+}
+
+priv fn cc_sized(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    cc: ClothContact,
+    core: Core,
+    kept: u64,
+    at: u64,
+    params: [u32],
+    use_pushes: bool,
+    use_pushed: bool,
+    use_pairs: bool,
+    use_kept: bool,
+    use_places: bool,
+) fails { ba_cloth_gpu.Error } {
+    let slots = cc_slots_at(
+        mut list,
+        core,
+        cc,
+        kept,
+        use_pushes,
+        use_pushed,
+        use_pairs,
+        use_kept,
+        use_places,
+    )
+    let sizes_id = gb_id(mut list, cc.sizes)
+    g_dispatch_indirect(mut list, sig, sizes_id, at, params, slots.view_of())?
+}
+
+priv fn cc_items(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    cc: ClothContact,
+    core: Core,
+    kept: u64,
+    count: u64,
+    wg: u32,
+    params: [u32],
+    use_pushes: bool,
+    use_pushed: bool,
+    use_pairs: bool,
+    use_kept: bool,
+    use_places: bool,
+) fails { ba_cloth_gpu.Error } {
+    let slots = cc_slots_at(
+        mut list,
+        core,
+        cc,
+        kept,
+        use_pushes,
+        use_pushed,
+        use_pairs,
+        use_kept,
+        use_places,
+    )
+    g_dispatch(mut list, sig, count, wg, params, slots.view_of())?
+}
+
+priv fn cc_vertices(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    cc: ClothContact,
+    core: Core,
+    kept: u64,
+    params: [u32],
+    use_pushes: bool,
+    use_pushed: bool,
+    use_pairs: bool,
+    use_kept: bool,
+    use_places: bool,
+) fails { ba_cloth_gpu.Error } {
+    let slots = cc_slots_at(
+        mut list,
+        core,
+        cc,
+        kept,
+        use_pushes,
+        use_pushed,
+        use_pairs,
+        use_kept,
+        use_places,
+    )
+    g_dispatch(mut list, sig, core.vertices, 256u32, params, slots.view_of())?
+}
+
+priv fn cc_plan_run(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    cc: ClothContact,
+    core: Core,
+    params: [u32],
+) fails { ba_cloth_gpu.Error } {
+    let slots = cc_plan_slots(mut list, core, cc)
+    g_dispatch_groups(mut list, sig, 1u64, params, slots.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Shared views of contact buffers for guard and late search
+// ---------------------------------------------------------------------------
+
+priv fn cc_share(s: ClothContact) -> grd_Share {
+    grd_Share {
+        faces: cc_buf_copy(s.fixed[0u64])
+        traits: cc_buf_copy(s.fixed[2u64])
+        close: cc_buf_copy(s.fixed[3u64])
+        nodes: cc_buf_copy(s.tree.nodes)
+        part_meta: cc_buf_copy(s.part_meta)
+        slack: cc_buf_copy(s.fixed[4u64])
+        moved: cc_buf_copy(s.fixed[5u64])
+        lifted: cc_buf_copy(s.fixed[6u64])
+        searched: cc_buf_copy(s.fixed[7u64])
+        sums: cc_buf_copy(s.fixed[8u64])
+        counts: cc_buf_copy(s.counts)
+        pairs: cc_buf_copy(s.lists.pairs)
+        pushes: cc_buf_copy(s.lists.pushes)
+        cuts: cc_buf_copy(s.lists.cuts)
+        zones: cc_buf_copy(s.fixed[9u64])
+        near: cc_buf_copy(s.lists.near)
+        sizes: cc_buf_copy(s.sizes)
+    }
+}
+
+priv fn cc_bvh_copy(b: Bvh) -> Bvh {
+    Bvh {
+        nodes: cc_buf_copy(b.nodes)
+        primitives: cc_buf_copy(b.primitives)
+        levels: b.levels.clone()
+        first_leaf: b.first_leaf
+        leaves: b.leaves
+        refit: b.refit.clone()
+        motion: bvh_motion_copy(b.motion)
+        keep: bvh_keep_copy(b.keep)
+        count: b.count
+    }
+}
+
+priv fn cc_late(s: ClothContact) -> grd_Late {
+    grd_Late {
+        check: s.kernels.check_late_stray.clone()
+        plan: s.kernels.plan_late.clone()
+        find: s.kernels.find.clone()
+        plan_compare: s.kernels.plan_compare.clone()
+        compare: s.kernels.compare_late.clone()
+        tree: cc_bvh_copy(s.tree)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+priv fn cc_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    config: Config,
+    cloth: Assembly,
+) -> ClothContact needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let n = core.vertices
+    let (faces, edges) = cc_sides(cloth.triangles.view_of(), cloth.triangle_part.view_of())
+    let traits_v = cc_traits(config, cloth)
+    let part_meta_words = cc_build_part_meta(config, cloth)
+    let reach = 0.0f32
+    for i in 0u64..traits_v.len() {
+        reach = std.f32.max(reach, traits_v[i][0u64])
+    }
+    let near_words = cc_neighbours(cloth, faces.view_of(), edges.view_of(), 1.6f32 * 2.0f32 * reach)
+    let lengths: Vec<f32> = Vec.with_capacity<f32>(cloth.corners.len() * 3u64)
+    for i in 0u64..cloth.corners.len() {
+        let c = cloth.corners[i]
+        for k in 0u64..3u64 {
+            lengths.push(ba_cloth_gpu.v2_dist(c[k], c[(k + 1u64) % 3u64]))
+        }
+    }
+    lengths.sort_by { a, b => ba_cloth_gpu.f32_cmp(a, b) }
+    let middle = lengths.len() / 2u64
+    let length = lengths[middle]
+
+    let faces_words = Vec.with_capacity<u32>(faces.len() * 8u64)
+    for i in 0u64..faces.len() {
+        let f = faces[i]
+        faces_words.push(f.ids[0u64])
+        faces_words.push(f.ids[1u64])
+        faces_words.push(f.ids[2u64])
+        faces_words.push(f.corners)
+        faces_words.push(f.edges[0u64])
+        faces_words.push(f.edges[1u64])
+        faces_words.push(f.edges[2u64])
+        faces_words.push(f.part)
+    }
+    let features_words = cc_features(cloth, faces.view_of(), edges.view_of())
+    let feature_words: Vec<u32> = Vec.with_capacity<u32>(features_words.len() * 4u64)
+    for i in 0u64..features_words.len() {
+        let row = features_words[i]
+        feature_words.push(row[0u64])
+        feature_words.push(row[1u64])
+        feature_words.push(row[2u64])
+        feature_words.push(row[3u64])
+    }
+    let trait_words = Vec.with_capacity<u32>(traits_v.len() * 4u64)
+    for i in 0u64..traits_v.len() {
+        let t = traits_v[i]
+        trait_words.push(std.f32.to_bits(t[0u64]))
+        trait_words.push(std.f32.to_bits(t[1u64]))
+        trait_words.push(std.f32.to_bits(t[2u64]))
+        trait_words.push(std.f32.to_bits(t[3u64]))
+    }
+
+    let fixed: Vec<GpuBuf> = Vec.new<GpuBuf>()
+    fixed.push(gb_upload(mut runner, core.scope, "cloth faces", faces_words.view_of()))
+    fixed.push(gb_upload(mut runner, core.scope, "cloth features", feature_words.view_of()))
+    fixed.push(gb_upload(mut runner, core.scope, "cloth traits", trait_words.view_of()))
+    fixed.push(gb_upload(mut runner, core.scope, "cloth neighbours", near_words.view_of()))
+    fixed.push(gb_new(core.scope, "cloth slack", n * 2u64 * 4u64, 0u64))
+    fixed.push(gb_new(core.scope, "cloth moved", n * 4u64 * 4u64, 0u64))
+    fixed.push(gb_new(core.scope, "cloth lifted", n * 4u64 * 4u64, 0u64))
+    fixed.push(gb_new(core.scope, "cloth searched", n * 8u64 * 4u64, 0u64))
+    fixed.push(gb_new(core.scope, "cloth sums", n * 8u64 * 4u64, 0u64))
+    fixed.push(gb_new(core.scope, "cloth zones", n * 36u64 * 4u64, 0u64))
+    let part_meta = gb_upload(mut runner, core.scope, "cloth part meta", part_meta_words.view_of())
+    let slack_saved = gb_new(core.scope, "cloth slack saved", n * 2u64 * 4u64, 0u64)
+    let searched_saved = gb_new(core.scope, "cloth searched saved", n * 8u64 * 4u64, 0u64)
+
+    let counts = gb_new(core.scope, "cloth contact counts", 32u64 * 4u64, 0u64)
+    let sizes = gb_new(core.scope, "cloth contact sizes", 80u64 * 4u64, 0u64)
+
+    let triangle_count = cloth.triangles.len().to_u32()
+    let list_sizes: [u32; 4] = [
+        triangle_count * 4u32,
+        triangle_count,
+        1024u32,
+        triangle_count * 8u32,
+    ]
+    let lists = cc_lists_new(core, list_sizes)
+    let kept0 = cc_kept_new(core, 0u64, triangle_count)
+    let kept1 = cc_kept_new(core, 1u64, triangle_count)
+
+    let searched_copy = cc_buf_copy(fixed[7u64])
+    let motion = BvhMotion.Own { buf: searched_copy }
+    let tree = bvh_new(
+        mut runner,
+        mut cache,
+        core,
+        "cloth boxes",
+        cloth.triangles.view_of(),
+        cloth.positions.view_of(),
+        motion,
+        1.0f32,
+        0.0f32,
+    )?
+    let leaves = bvh_leaves(tree)
+    let kernels = cc_kernels_new(mut runner, mut cache)?
+    let guard = grd_new(mut runner, mut cache, core)?
+
+    let heaviest = cloth.inverse_mass[0u64]
+    for i in 1u64..cloth.inverse_mass.len() {
+        if ba_cloth_gpu.f32_cmp(cloth.inverse_mass[i], heaviest) is .Less {
+            heaviest = cloth.inverse_mass[i]
+        }
+    }
+    let widest = 0.0f32
+    for i in 0u64..cloth.positions.len() {
+        let p = cloth.positions[i]
+        for k in 0u64..3u64 {
+            widest = std.f32.max(std.f32.abs(p[k]), widest)
+        }
+    }
+    let grid = cc_spacing(widest)
+    let tune = cc_Tune {
+        slack: reach
+        every: 8u32
+        recovery: 2.0f32 * reach / 0.004f32
+        first: 1u32
+        tangled: 0u32
+        edges: edges.len().to_u32()
+        reach: reach
+        heaviest: heaviest
+        mean: [0.0f32, 0.0f32, 0.0f32]
+        grid: grid
+        mode: 2u32
+        leaves: leaves
+        most: 0.5f32 * length
+        shorter: 0u32
+        room: lists.sizes
+        places: [kept0.slots, kept1.slots]
+        decay: 1u32
+        pad: 0u32
+    }
+    ClothContact {
+        tune: tune
+        path: length
+        drift: [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+        spread: 0.0f32
+        dt: 0.0f32
+        patience: 8u32
+        steady: cc_PATIENCE
+        vertices: n
+        alone: [0u32, 0u32]
+        look: true
+        fixed: fixed
+        part_meta: part_meta
+        slack_saved: slack_saved
+        searched_saved: searched_saved
+        saved_decayed: false
+        save_copy: false
+        counts: counts
+        sizes: sizes
+        lists: lists
+        kept: [kept0, kept1]
+        tree: tree
+        kernels: kernels
+        guard: guard
+        fence: .None
+    }
+}
+
+/// Speed and repair way buffers of every vertex, for body::Fence.
+priv fn cc_way(s: ClothContact) -> [GpuBuf; 2] {
+    [cc_buf_copy(s.fixed[5u64]), cc_buf_copy(s.fixed[6u64])]
+}
+
+/// Counter buffer read by body::Fence to check SETTLED.
+priv fn cc_counts_buffer(s: ClothContact) -> GpuBuf {
+    cc_buf_copy(s.counts)
+}
+
+/// Bodies that the cloth may not be pushed into.
+priv fn cc_keep_out(mut s: ClothContact, fence: Fence) {
+    s.fence = .Some(fence.clone())
+}
+
+priv fn cc_has_fence(s: ClothContact) -> bool {
+    match s.fence {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn cc_covered(s: ClothContact) -> u32 {
+    let denom = std.f32.max(s.spread * s.dt, 1e-9f32)
+    std.num.max(std.f32.to_u32_sat(s.path / denom), 1u32)
+}
+
+// ---------------------------------------------------------------------------
+// Stage hooks
+// ---------------------------------------------------------------------------
+
+priv fn cc_begin_frame(
+    mut s: ClothContact,
+    mut runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+    _frame: Frame,
+    dt: f32,
+    _seconds: f32,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    s.tune.first = 1u32
+    s.tune.decay = 1u32
+    s.saved_decayed = false
+    s.tune.shorter = 0u32
+    let now = s.drift[0u64]
+    let before = s.drift[1u64]
+    s.tune.mean = [
+        (2.0f32 * now[0u64] - before[0u64]) * dt,
+        (2.0f32 * now[1u64] - before[1u64]) * dt,
+        (2.0f32 * now[2u64] - before[2u64]) * dt,
+    ]
+    s.dt = dt
+    let cov = cc_covered(s)
+    s.tune.every = std.num.min(cov, s.patience)
+    if s.tune.tangled != 0u32 {
+        s.tune.every = 1u32
+    }
+    if s.tune.tangled != 0u32 || cc_has_fence(s) {
+        grd_ensure_cuts(mut s.guard)
+    }
+    let alone0 = s.alone[0u64]
+    let alone1 = s.alone[1u64]
+    if alone0 >= cc_PATIENCE {
+        s.tune.mode = 0u32
+    } else if alone1 >= cc_PATIENCE {
+        s.tune.mode = 1u32
+    } else {
+        s.tune.mode = 2u32
+    }
+    if s.kept[0u64].capacity < s.kept[1u64].capacity {
+        let cap = s.lists.sizes[1u64]
+        cc_kept_rebuild(mut runner, mut s, 0u64, cap)
+    }
+    s.save_copy = true
+    cc_tune_sync(mut s)
+}
+
+/// Records the start-of-frame checkpoint copies once per frame.
+priv fn cc_prepare(mut s: ClothContact, mut list: graphics.dispatch.List) {
+    if !s.save_copy {
+        return
+    }
+    s.save_copy = false
+    g_copy(mut list, s.fixed[4u64], 0u64, s.slack_saved, 0u64, s.slack_saved.bytes)
+    g_copy(mut list, s.fixed[7u64], 0u64, s.searched_saved, 0u64, s.searched_saved.bytes)
+}
+
+/// Applies the guard require/apply late search expansion to a list.
+priv fn cc_expand_late(
+    s: ClothContact,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+    kept: u64,
+    at: u64,
+) fails { ba_cloth_gpu.Error } {
+    let tune = cc_tune_array(s)
+    let room = cc_room_array(s)
+    let p_tune = cc_params_tune(tick, tune)
+    let p_only = tick_params_only(tick)
+    let p_room = cc_params_room(tick, room)
+    cc_sized(
+        mut list,
+        s.kernels.check_late_stray,
+        s,
+        core,
+        kept,
+        at,
+        p_tune.view_of(),
+        false,
+        false,
+        false,
+        false,
+        false,
+    )?
+    cc_plan_run(mut list, s.kernels.plan_late, s, core, p_only.view_of())?
+    let sizes_id = gb_id(mut list, s.sizes)
+    bvh_encode_indirect(s.tree, mut list, core, tick, sizes_id, CC_SIZE_TREE)?
+    cc_sized(
+        mut list,
+        s.kernels.find,
+        s,
+        core,
+        kept,
+        CC_SIZE_FIND,
+        p_tune.view_of(),
+        false,
+        false,
+        false,
+        false,
+        false,
+    )?
+    cc_plan_run(mut list, s.kernels.plan_compare, s, core, p_room.view_of())?
+    cc_sized(
+        mut list,
+        s.kernels.compare_late,
+        s,
+        core,
+        kept,
+        CC_SIZE_MEETS,
+        p_tune.view_of(),
+        true,
+        false,
+        true,
+        false,
+        false,
+    )?
+}
+
+priv fn cc_encode(
+    s: ClothContact,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+    fence: Option<Fence>,
+) fails { ba_cloth_gpu.Error } {
+    let start = if tick.index > 0u32 { 1u64 } else { 0u64 }
+    let search = (tick.index % s.tune.every) == 0u32
+    let vertices = core.vertices
+    let edges = s.tune.edges.to_u64()
+    let tune = cc_tune_array(s)
+    let room = cc_room_array(s)
+    let p_tune = cc_params_tune(tick, tune)
+    let p_only = tick_params_only(tick)
+    let p_room = cc_params_room(tick, room)
+    let p_tune_room = cc_params_tune_room(tick, tune, room)
+    if search {
+        let places = s.kept[start].slots.to_u64()
+        let aim_items = std.num.max(vertices, places)
+        cc_items(
+            mut list,
+            s.kernels.aim,
+            s,
+            core,
+            start,
+            aim_items,
+            64u32,
+            p_tune.view_of(),
+            false,
+            false,
+            false,
+            false,
+            true,
+        )?
+        cc_plan_run(mut list, s.kernels.plan_search, s, core, p_only.view_of())?
+        let sizes_id = gb_id(mut list, s.sizes)
+        bvh_encode_indirect(s.tree, mut list, core, tick, sizes_id, CC_SIZE_TREE)?
+    } else {
+        cc_vertices(
+            mut list,
+            s.kernels.check_stray,
+            s,
+            core,
+            start,
+            p_tune.view_of(),
+            false,
+            false,
+            false,
+            false,
+            false,
+        )?
+        cc_plan_run(mut list, s.kernels.plan_stray, s, core, p_tune.view_of())?
+        cc_sized(
+            mut list,
+            s.kernels.aim,
+            s,
+            core,
+            start,
+            CC_SIZE_AIM,
+            p_tune.view_of(),
+            false,
+            false,
+            false,
+            false,
+            true,
+        )?
+        let sizes_id = gb_id(mut list, s.sizes)
+        bvh_encode_indirect(s.tree, mut list, core, tick, sizes_id, CC_SIZE_TREE)?
+    }
+    if search {
+        if tick.index > 0u32 || s.tune.first == 1u32 {
+            cc_sized(
+                mut list,
+                s.kernels.keep,
+                s,
+                core,
+                start,
+                CC_SIZE_KEEP,
+                p_tune.view_of(),
+                true,
+                false,
+                true,
+                true,
+                true,
+            )?
+        }
+        if s.tune.tangled != 0u32 || (s.look && tick.index == 0u32) {
+            cc_items(
+                mut list,
+                s.kernels.tangle_release,
+                s,
+                core,
+                start,
+                vertices,
+                64u32,
+                p_only.view_of(),
+                false,
+                false,
+                false,
+                false,
+                false,
+            )?
+            cc_items(
+                mut list,
+                s.kernels.tangle_cross_faces,
+                s,
+                core,
+                start,
+                edges,
+                64u32,
+                p_tune.view_of(),
+                false,
+                false,
+                false,
+                false,
+                false,
+            )?
+            cc_plan_run(mut list, s.kernels.tangle_plan_pull, s, core, p_tune_room.view_of())?
+            if s.tune.tangled != 0u32 {
+                cc_sized(
+                    mut list,
+                    s.kernels.tangle_pull,
+                    s,
+                    core,
+                    start,
+                    CC_SIZE_CUTS,
+                    p_tune.view_of(),
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                )?
+                cc_items(
+                    mut list,
+                    s.kernels.tangle_come_out,
+                    s,
+                    core,
+                    start,
+                    vertices,
+                    64u32,
+                    p_tune.view_of(),
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                )?
+            }
+        }
+        cc_sized(
+            mut list,
+            s.kernels.find,
+            s,
+            core,
+            start,
+            CC_SIZE_FIND,
+            p_tune.view_of(),
+            false,
+            false,
+            false,
+            false,
+            false,
+        )?
+        cc_plan_run(mut list, s.kernels.plan_compare, s, core, p_room.view_of())?
+        cc_sized(
+            mut list,
+            s.kernels.compare,
+            s,
+            core,
+            start,
+            CC_SIZE_MEETS,
+            p_tune.view_of(),
+            true,
+            false,
+            true,
+            true,
+            true,
+        )?
+        if s.tune.mode > 0u32 {
+            cc_plan_run(mut list, s.kernels.plan, s, core, p_tune_room.view_of())?
+        }
+    } else {
+        cc_sized(
+            mut list,
+            s.kernels.keep,
+            s,
+            core,
+            start,
+            CC_SIZE_KEEP,
+            p_tune.view_of(),
+            true,
+            false,
+            true,
+            true,
+            true,
+        )?
+        cc_sized(
+            mut list,
+            s.kernels.find,
+            s,
+            core,
+            start,
+            CC_SIZE_FIND,
+            p_tune.view_of(),
+            false,
+            false,
+            false,
+            false,
+            false,
+        )?
+        cc_plan_run(mut list, s.kernels.plan_compare, s, core, p_room.view_of())?
+        cc_sized(
+            mut list,
+            s.kernels.compare,
+            s,
+            core,
+            start,
+            CC_SIZE_MEETS,
+            p_tune.view_of(),
+            true,
+            false,
+            true,
+            true,
+            true,
+        )?
+        if s.tune.mode > 0u32 {
+            cc_plan_run(mut list, s.kernels.plan, s, core, p_tune_room.view_of())?
+        }
+    }
+    if s.tune.mode > 0u32 {
+        cc_sized(
+            mut list,
+            s.kernels.touch,
+            s,
+            core,
+            start,
+            CC_SIZE_PAIRS,
+            p_tune.view_of(),
+            true,
+            false,
+            true,
+            false,
+            false,
+        )?
+    }
+    if s.tune.mode < 2u32 {
+        let share = cc_share(s)
+        grd_watch(s.guard, mut list, core, tick, tune, room, share)?
+        if fence is .Some(f) {
+            bdy_fence_release(f, mut list, core, tick)?
+        }
+        return
+    }
+    cc_plan_run(mut list, s.kernels.plan, s, core, p_tune_room.view_of())?
+    cc_sized(
+        mut list,
+        s.kernels.settle,
+        s,
+        core,
+        start,
+        CC_SIZE_SETTLE,
+        p_only.view_of(),
+        false,
+        true,
+        false,
+        false,
+        false,
+    )?
+    let step = 1u32
+    while step <= cc_STEPS {
+        cc_sized(
+            mut list,
+            s.kernels.solve,
+            s,
+            core,
+            start,
+            CC_SIZE_CONTACTS,
+            p_tune.view_of(),
+            true,
+            false,
+            false,
+            false,
+            false,
+        )?
+        if step < cc_STEPS {
+            cc_sized(
+                mut list,
+                s.kernels.apply,
+                s,
+                core,
+                start,
+                CC_SIZE_APPLY,
+                p_only.view_of(),
+                false,
+                false,
+                false,
+                false,
+                false,
+            )?
+        } else {
+            cc_sized(
+                mut list,
+                s.kernels.apply_last,
+                s,
+                core,
+                start,
+                CC_SIZE_SETTLE,
+                p_only.view_of(),
+                false,
+                true,
+                false,
+                false,
+                false,
+            )?
+        }
+        step = step + 1u32
+    }
+    let share = cc_share(s)
+    let gf_opt: Option<grd_Fence> = match fence {
+        .Some(f) => .Some(cc_grd_fence(f, s)),
+        .None => .None,
+    }
+    if fence is .Some(f) {
+        let sizes_id = gb_id(mut list, s.sizes)
+        bdy_fence_encode(
+            f,
+            mut list,
+            core,
+            tick,
+            s.fixed[5u64],
+            s.fixed[6u64],
+            s.counts,
+            sizes_id,
+            CC_SIZE_FENCE,
+        )?
+    }
+    cc_expand_late(s, mut list, core, tick, start, CC_SIZE_FENCE)?
+    let late = cc_late(s)
+    grd_encode(
+        s.guard,
+        mut list,
+        core,
+        tick,
+        tune,
+        room,
+        share,
+        s.kernels.plan.clone(),
+        gf_opt,
+        late,
+    )?
+    if fence is .Some(f) {
+        bdy_fence_release(f, mut list, core, tick)?
+    }
+}
+
+priv fn cc_grd_fence(f: Fence, s: ClothContact) -> grd_Fence {
+    grd_Fence {
+        fence: f.fence.clone()
+        heavy: f.fence_heavy.clone()
+        groups: cc_buf_copy(f.groups)
+        watch: cc_buf_copy(f.watch)
+        planes: cc_buf_copy(f.planes)
+        cover: cc_buf_copy(f.cover)
+        carry: cc_buf_copy(f.carry)
+        cc_counts: cc_buf_copy(s.counts)
+        used: cc_buf_copy(f.used)
+        heads: cc_buf_copy(f.heads)
+    }
+}
+
+priv fn cc_done(mut s: ClothContact, status: [u32]) {
+    let all_cuts = status[STATUS_ALL_CUTS.to_u64()] > 0u32
+    let rounds = status[STATUS_ROUNDS.to_u64()].to_u64()
+    grd_settle(mut s.guard, all_cuts, rounds)
+    let used0 = status[STATUS_NEED_PAIRS.to_u64()]
+    let used1 = status[STATUS_NEED_CONTACTS.to_u64()]
+    if used0 == 0u32 {
+        s.alone[0u64] = s.alone[0u64] + 1u32
+    } else {
+        s.alone[0u64] = 0u32
+    }
+    if used1 == 0u32 {
+        s.alone[1u64] = s.alone[1u64] + 1u32
+    } else {
+        s.alone[1u64] = 0u32
+    }
+    let sp = cc_speeds(status)
+    s.drift[1u64] = s.drift[0u64]
+    s.drift[0u64] = [sp[0u64], sp[1u64], sp[2u64]]
+    s.spread = sp[3u64]
+    let widest = status[STATUS_WIDEST.to_u64()].to_f32()
+    s.tune.grid = cc_spacing(widest)
+    let stray_many = status[STATUS_STRAY.to_u64()].to_u64() * 64u64 > s.vertices
+    let wild_many = status[STATUS_WILD.to_u64()].to_u64() * 64u64 > s.vertices
+    if stray_many || wild_many {
+        s.steady = 0u32
+        s.patience = std.num.max(s.tune.every / 2u32, 1u32)
+    } else {
+        s.steady = s.steady + 1u32
+        if s.steady >= cc_PATIENCE && status[STATUS_CLOSE.to_u64()].to_u64() * 256u64 < s.vertices {
+            let p = s.patience
+            let next = p.to_u64() + (p / 4u32).to_u64() + 1u64
+            s.patience = if next > std.u32.MAX.to_u64() {
+                std.u32.MAX
+            } else {
+                next.to_u32()
+            }
+        }
+    }
+    let tangled_now = s.tune.tangled == 2u32 || status[STATUS_TANGLES.to_u64()] > 0u32
+    s.tune.tangled = if tangled_now { 1u32 } else { 0u32 }
+    let has_f = cc_has_fence(s)
+    s.look = has_f
+}
+
+priv fn cc_restore(
+    s: ClothContact,
+    mut runner: graphics.dispatch.gpu.Runner,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let list = graphics.dispatch.List {}
+    g_copy(mut list, s.searched_saved, 0u64, s.fixed[7u64], 0u64, s.searched_saved.bytes)
+    g_copy(mut list, s.slack_saved, 0u64, s.fixed[4u64], 0u64, s.slack_saved.bytes)
+    g_fill(mut list, s.counts, 0u64, s.counts.bytes, 0u32)
+    g_fill(mut list, s.sizes, 0u64, s.sizes.bytes, 0u32)
+    ba_cloth_gpu.runner_run(mut runner, list)?
+}
+
+priv fn cc_list_bytes_checked(count: u32, words: u64) -> u64 fails { ba_cloth_gpu.Error } {
+    let c = if count == 0u32 { 1u64 } else { count.to_u64() }
+    let word_count = ba_cloth_gpu.checked_mul_u64(c, words)?
+    ba_cloth_gpu.checked_mul_u64(word_count, 4u64)?
+}
+
+priv fn cc_check_grow_buffer(core: Core, bytes: u64, label: str) -> () fails { ba_cloth_gpu.Error } {
+    ba_cloth_gpu.check_u32_words(bytes, label)?
+    let limit = ba_cloth_gpu.storage_limit(core.caps)
+    if bytes > limit {
+        fail ba_cloth_gpu.err("${label} of ${bytes} bytes exceeds adapter storage limit ${limit}")
+    }
+}
+
+priv fn cc_check_grow(core: Core, s: ClothContact, next: [u32; 4]) -> () fails { ba_cloth_gpu.Error } {
+    let old_pairs = s.lists.sizes[0u64]
+    let old_contacts = s.lists.sizes[1u64]
+    let old_cuts = s.lists.sizes[2u64]
+    let old_meets = s.lists.sizes[3u64]
+    let pairs = next[0u64]
+    let contacts = next[1u64]
+    let cuts = next[2u64]
+    let meets = next[3u64]
+    if pairs > old_pairs {
+        cc_check_grow_buffer(core, cc_list_bytes_checked(pairs, 8u64)?, "cloth pairs buffer")?
+        cc_check_grow_buffer(core, cc_list_bytes_checked(pairs, 4u64)?, "cloth pushes buffer")?
+    }
+    let new_near = cc_near_len(pairs, meets)
+    if new_near > cc_near_len(old_pairs, old_meets) {
+        cc_check_grow_buffer(core, cc_list_bytes_checked(new_near, 1u64)?, "cloth near pairs buffer")?
+    }
+    if contacts > old_contacts {
+        cc_check_grow_buffer(core, cc_list_bytes_checked(contacts, 16u64)?, "cloth contacts buffer")?
+    }
+    if contacts != old_contacts {
+        cc_check_grow_buffer(core, cc_list_bytes_checked(contacts, 8u64)?, "cloth kept buffer")?
+        let slots = cc_kept_places(contacts).to_u64()
+        if slots == 0u64 {
+            fail ba_cloth_gpu.err("cloth places table overflows u32 slots")
+        }
+        let places_bytes = ba_cloth_gpu.checked_mul_u64(slots, 4u64)?
+        cc_check_grow_buffer(core, places_bytes, "cloth places buffer")?
+    }
+    if cuts > old_cuts {
+        cc_check_grow_buffer(core, cc_list_bytes_checked(cuts, 16u64)?, "cloth cuts buffer")?
+    }
+    ()
+}
+
+priv fn cc_grow(
+    mut s: ClothContact,
+    mut runner: graphics.dispatch.gpu.Runner,
+    core: Core,
+    status: [u32],
+) -> bool needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let needed: [u32; 4] = [
+        status[STATUS_NEED_PAIRS.to_u64()],
+        status[STATUS_NEED_CONTACTS.to_u64()],
+        status[STATUS_NEED_CUTS.to_u64()],
+        status[STATUS_NEED_MEETS.to_u64()],
+    ]
+    let next: [u32; 4] = s.lists.sizes
+    for i in 0u64..4u64 {
+        if needed[i] > next[i] {
+            let doubled = next[i].saturating_mul(2u32)
+            next[i] = std.num.max(doubled, needed[i])
+        }
+    }
+    cc_check_grow(core, s, next)?
+    s.tune.first = 0u32
+    let whole = next[0u64] == s.lists.sizes[0u64]
+        && next[1u64] == s.lists.sizes[1u64]
+        && next[2u64] == s.lists.sizes[2u64]
+        && next[3u64] == s.lists.sizes[3u64]
+    let body_overflow = status[STATUS_BODY_LINKS.to_u64()] > 0u32
+        || status[STATUS_BODY_TOUCHES.to_u64()] > 0u32
+    let overflow = !whole || body_overflow
+    let grew = !whole
+    if !whole {
+        if next[1u64] != s.lists.sizes[1u64] {
+            cc_kept_rebuild(mut runner, mut s, 1u64, next[1u64])
+        }
+        cc_lists_grow(mut runner, mut s, next)
+    }
+    if !body_overflow && status[STATUS_MORE.to_u64()] > 0u32 {
+        s.tune.mode = 2u32
+        s.alone = [0u32, 0u32]
+        grew = true
+    }
+    if !body_overflow
+        && s.tune.tangled == 0u32
+        && status[STATUS_TANGLES.to_u64()] > 0u32
+    {
+        s.tune.tangled = 1u32
+        s.tune.every = 1u32
+        grd_ensure_cuts(mut s.guard)
+        grew = true
+    }
+    if !overflow && status[STATUS_CROSSING.to_u64()] > 0u32 {
+        if !grd_insist(mut s.guard) {
+            s.tune.tangled = 2u32
+            s.tune.every = 1u32
+        }
+        grew = true
+    }
+    if s.saved_decayed {
+        s.tune.decay = 0u32
+    } else {
+        s.tune.decay = 1u32
+    }
+    cc_restore(s, mut runner)?
+    cc_tune_sync(mut s)
+    grew
+}
+
+priv fn cc_rollback(
+    mut s: ClothContact,
+    mut runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    cc_restore(s, mut runner)?
+    s.tune.first = 1u32
+    s.tune.decay = 1u32
+    cc_tune_sync(mut s)
+}
+
+priv fn cc_state(_s: ClothContact) -> Vec<GpuBuf> {
+    Vec.new<GpuBuf>()
+}

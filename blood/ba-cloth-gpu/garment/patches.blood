@@ -1,0 +1,1047 @@
+namespace ba_cloth_gpu.garment
+
+// Cuts a mesh into patches small enough for the memory of one workgroup. All
+// patches of a layout are solved at the same time, each on its own copy of the
+// vertices it shares. What that leaves wrong gathers at the borders, so there
+// are two layouts, and no edge is a border in both.
+// Inside a patch the triangles are ordered in rounds that share no vertex.
+
+// Most triangles and vertices of a patch.
+@derive(Copy)
+priv struct PatRoom {
+    priv triangles: u64
+    priv vertices: u64
+}
+
+// Ranges are [start, end] pairs, matching the packed index ranges of the mesh.
+@derive(Copy)
+priv struct PatPatch {
+    // Global ids. Corners of Patches.corners index this range.
+    priv vertices: [u32; 2]
+    priv triangles: [u32; 2]
+    priv rounds: [u32; 2]
+}
+
+priv struct Patches {
+    priv patches: Vec<PatPatch>
+    priv vertices: Vec<u32>
+    // Global triangle ids and their corners within the patch.
+    priv triangles: Vec<u32>
+    priv corners: Vec<[u32; 3]>
+    // End of every round in triangles.
+    priv rounds: Vec<u32>
+}
+
+// The mesh, with what several steps look up in it.
+priv struct PatMesh {
+    priv faces: Vec<[u32; 3]>
+    // Middle of each triangle.
+    priv centers: Vec<[f32; 3]>
+    // Triangles over the edges of each triangle.
+    priv across: Vec<Vec<u32>>
+    // Triangles at each vertex.
+    priv fans: Vec<Vec<u32>>
+}
+
+// Joined numbers, the lowest standing for all.
+priv struct pat_Union {
+    priv parent: Vec<u32>
+}
+
+// Distances over the surface from a triangle, within one part of the mesh.
+priv struct pat_Reach {
+    priv distance: Vec<f32>
+    priv heap: std.BinaryHeap<u64>
+}
+
+// One edge with a triangle at it.
+priv struct pat_Edge {
+    priv edge: [u32; 2]
+    priv tri: u32
+}
+
+// Key for sorting triangles or groups by a float and then an id.
+priv struct pat_Order {
+    priv at: f32
+    priv tri: u32
+}
+
+// Per-round vertex bitsets while coloring.
+priv struct pat_Color {
+    priv used: Vec<u64>
+    priv blocks: u64
+    priv count: u32
+    priv vertices: u64
+}
+
+// A patch under construction.
+priv struct pat_Part {
+    priv items: Vec<u32>
+    priv ids: Vec<u32>
+    priv place: u32
+}
+
+// A seed vertex with its sort key.
+priv struct pat_Seed {
+    priv inv: u32
+    priv id: u32
+}
+
+priv fn pat_u32_cmp(a: u32, b: u32) -> std.Ordering {
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn pat_edge_cmp(a: pat_Edge, b: pat_Edge) -> std.Ordering {
+    let o0 = pat_u32_cmp(a.edge[0], b.edge[0])
+    if o0 is .Equal {
+        let o1 = pat_u32_cmp(a.edge[1], b.edge[1])
+        if o1 is .Equal {
+            pat_u32_cmp(a.tri, b.tri)
+        } else {
+            o1
+        }
+    } else {
+        o0
+    }
+}
+
+priv fn pat_order_cmp(a: pat_Order, b: pat_Order) -> std.Ordering {
+    let o = ba_cloth_gpu.f32_cmp(a.at, b.at)
+    if o is .Equal {
+        pat_u32_cmp(a.tri, b.tri)
+    } else {
+        o
+    }
+}
+
+priv fn pat_seed_cmp(a: pat_Seed, b: pat_Seed) -> std.Ordering {
+    let o = pat_u32_cmp(a.inv, b.inv)
+    if o is .Equal {
+        pat_u32_cmp(a.id, b.id)
+    } else {
+        o
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Union find
+// ---------------------------------------------------------------------------
+
+priv fn pat_union_new(n: u64) -> pat_Union {
+    let parent = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        parent.push(i.to_u32())
+        i = i + 1u64
+    }
+    pat_Union { parent: parent }
+}
+
+priv fn pat_Union.pat_root(mut u: pat_Union, i0: u32) -> u32 {
+    let i = i0
+    while u.parent[i.to_u64()] != i {
+        let p: u32 = u.parent[i.to_u64()]
+        let pv: u32 = u.parent[p.to_u64()]
+        u.parent[i.to_u64()] = pv
+        i = u.parent[i.to_u64()]
+    }
+    i
+}
+
+priv fn pat_Union.pat_join(mut u: pat_Union, a0: u32, b0: u32) {
+    let a = u.pat_root(a0)
+    let b = u.pat_root(b0)
+    let hi = if a > b { a } else { b }
+    let lo = if a < b { a } else { b }
+    u.parent[hi.to_u64()] = lo
+}
+
+// Members of each group, in order of its first.
+priv fn pat_Union.pat_groups(mut u: pat_Union) -> Vec<Vec<u32>> {
+    let len = u.parent.len()
+    let index = Vec.filled<u32>(len, std.u32.MAX)
+    let out = Vec.new<Vec<u32>>()
+    let i: u64 = 0u64
+    while i < len {
+        let r = u.pat_root(i.to_u32()).to_u64()
+        if index[r] == std.u32.MAX {
+            index[r] = out.len().to_u32()
+            out.push(Vec.new<u32>())
+        }
+        out[index[r].to_u64()].push(i.to_u32())
+        i = i + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Rounds of vertex-disjoint triangles
+// ---------------------------------------------------------------------------
+
+priv fn pat_color_new(vertices: u64) -> pat_Color {
+    pat_Color {
+        used: Vec.filled<u64>(vertices, 0u64)
+        blocks: 1u64
+        count: 0u32
+        vertices: vertices
+    }
+}
+
+// One bit per round. Only a fan of very many triangles needs a second word.
+priv fn pat_Color.pat_assign(mut st: pat_Color, face: [u32; 3]) -> u32 {
+    let block: u64 = 0u64
+    let result: u32 = 0u32
+    let searching = true
+    while searching {
+        if block == st.blocks {
+            let z: u64 = 0u64
+            while z < st.vertices {
+                st.used.push(0u64)
+                z = z + 1u64
+            }
+            st.blocks = st.blocks + 1u64
+        }
+        let base = block * st.vertices
+        let f0 = face[0].to_u64()
+        let f1 = face[1].to_u64()
+        let f2 = face[2].to_u64()
+        let mask = st.used[base + f0] | st.used[base + f1] | st.used[base + f2]
+        let bit = std.u64.trailing_zeros(std.u64.MAX - mask)
+        if bit < 64u64 {
+            let set = 1u64 << bit
+            st.used[base + f0] = st.used[base + f0] | set
+            st.used[base + f1] = st.used[base + f1] | set
+            st.used[base + f2] = st.used[base + f2] | set
+            let round = block.to_u32() * 64u32 + bit.to_u32()
+            if round + 1u32 > st.count {
+                st.count = round + 1u32
+            }
+            result = round
+            searching = false
+        } else {
+            block = block + 1u64
+        }
+    }
+    result
+}
+
+// Rounds of triangles that share no vertex, by triangle, and how many.
+// Uses deterministic DSATUR (highest saturation, then highest vertex-degree
+// sum, then lowest index) to keep the round count near the maximum fan size.
+priv fn pat_rounds(corners: [[u32; 3]], vertices: u64) -> (Vec<u32>, u32) {
+    let n = corners.len()
+    if n == 0u64 {
+        return (Vec.new<u32>(), 0u32)
+    }
+    let deg = Vec.filled<u32>(vertices, 0u32)
+    let fi: u64 = 0u64
+    while fi < n {
+        let f = corners[fi]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let v = f[k].to_u64()
+            deg[v] = deg[v] + 1u32
+            k = k + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let state = pat_color_new(vertices)
+    let of = Vec.filled<u32>(n, std.u32.MAX)
+    if n <= 1024u64 {
+        let weight = Vec.with_capacity<u32>(n)
+        fi = 0u64
+        while fi < n {
+            let f = corners[fi]
+            let w = deg[f[0].to_u64()] + deg[f[1].to_u64()] + deg[f[2].to_u64()]
+            weight.push(w)
+            fi = fi + 1u64
+        }
+        let done = Vec.filled<bool>(n, false)
+        let iter: u64 = 0u64
+        while iter < n {
+            let best: u64 = std.u64.MAX
+            let best_sat: u32 = 0u32
+            let best_weight: u32 = 0u32
+            let t: u64 = 0u64
+            while t < n {
+                if !done[t] {
+                    let f = corners[t]
+                    let f0 = f[0].to_u64()
+                    let f1 = f[1].to_u64()
+                    let f2 = f[2].to_u64()
+                    let sat: u32 = 0u32
+                    let b: u64 = 0u64
+                    while b < state.blocks {
+                        let base = b * vertices
+                        let mask = state.used[base + f0] | state.used[base + f1] | state.used[base + f2]
+                        sat = sat + std.u64.popcount(mask).to_u32()
+                        b = b + 1u64
+                    }
+                    let wt = weight[t]
+                    if best == std.u64.MAX || sat > best_sat || (sat == best_sat && wt > best_weight) {
+                        best = t
+                        best_sat = sat
+                        best_weight = wt
+                    }
+                }
+                t = t + 1u64
+            }
+            done[best] = true
+            of[best] = state.pat_assign(corners[best])
+            iter = iter + 1u64
+        }
+    } else {
+        // Natural-order greedy stays O(n) and preserves mesh-order locality
+        // (fewer colors than degree-sorted greedy on regular border strips).
+        fi = 0u64
+        while fi < n {
+            of[fi] = state.pat_assign(corners[fi])
+            fi = fi + 1u64
+        }
+    }
+    (of, state.count)
+}
+
+// Every edge with a triangle at it, sorted by edge.
+priv fn pat_edges(faces: [[u32; 3]]) -> Vec<pat_Edge> {
+    let out = Vec.with_capacity<pat_Edge>(3u64 * faces.len())
+    let t: u64 = 0u64
+    while t < faces.len() {
+        let f = faces[t]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let a = f[k]
+            let b = f[(k + 1u64) % 3u64]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            out.push(pat_Edge { edge: [lo, hi], tri: t.to_u32() })
+            k = k + 1u64
+        }
+        t = t + 1u64
+    }
+    out.sort_unstable_by { a, b => pat_edge_cmp(a, b) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Surface and geodesic splits
+// ---------------------------------------------------------------------------
+
+priv fn pat_reach_new(n: u64) -> pat_Reach {
+    pat_Reach {
+        distance: Vec.filled<f32>(n, -1.0f32)
+        heap: std.BinaryHeap.new<u64>()
+    }
+}
+
+priv fn pat_mesh_new(points: [[f32; 3]], faces: [[u32; 3]]) -> PatMesh {
+    let pcount = points.len()
+    let fans = Vec.with_capacity<Vec<u32>>(pcount)
+    let p: u64 = 0u64
+    while p < pcount {
+        fans.push(Vec.new<u32>())
+        p = p + 1u64
+    }
+    let t: u64 = 0u64
+    while t < faces.len() {
+        let f = faces[t]
+        fans[f[0].to_u64()].push(t.to_u32())
+        fans[f[1].to_u64()].push(t.to_u32())
+        fans[f[2].to_u64()].push(t.to_u32())
+        t = t + 1u64
+    }
+    let centers = Vec.with_capacity<[f32; 3]>(faces.len())
+    t = 0u64
+    while t < faces.len() {
+        let f = faces[t]
+        let a = points[f[0].to_u64()]
+        let b = points[f[1].to_u64()]
+        let c = points[f[2].to_u64()]
+        let sum = ba_cloth_gpu.v3_add(ba_cloth_gpu.v3_add(ba_cloth_gpu.v3_add([0.0f32, 0.0f32, 0.0f32], a), b), c)
+        centers.push(ba_cloth_gpu.v3_div_s(sum, 3.0f32))
+        t = t + 1u64
+    }
+    let across = Vec.with_capacity<Vec<u32>>(faces.len())
+    t = 0u64
+    while t < faces.len() {
+        across.push(Vec.new<u32>())
+        t = t + 1u64
+    }
+    let es = pat_edges(faces)
+    let i: u64 = 0u64
+    while i < es.len() {
+        let e = es[i]
+        let e0 = e.edge[0]
+        let e1 = e.edge[1]
+        let j = i + 1u64
+        while j < es.len() && es[j].edge[0] == e0 && es[j].edge[1] == e1 {
+            j = j + 1u64
+        }
+        let w = i
+        while w + 1u64 < j {
+            let ta = es[w].tri
+            let tb = es[w + 1u64].tri
+            across[ta.to_u64()].push(tb)
+            across[tb.to_u64()].push(ta)
+            w = w + 1u64
+        }
+        i = j
+    }
+    PatMesh { faces: faces.to_vec(), centers: centers, across: across, fans: fans }
+}
+
+// Vertices of these triangles in the order they appear.
+priv fn PatMesh.pat_vertices(mesh: PatMesh, items: [u32], mut seen: Vec<bool>) -> Vec<u32> {
+    let ids = Vec.new<u32>()
+    let idx: u64 = 0u64
+    while idx < items.len() {
+        let t = items[idx].to_u64()
+        let f = mesh.faces[t]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let i = f[k].to_u64()
+            if !seen[i] {
+                seen[i] = true
+                ids.push(f[k])
+            }
+            k = k + 1u64
+        }
+        idx = idx + 1u64
+    }
+    let j: u64 = 0u64
+    while j < ids.len() {
+        seen[ids[j].to_u64()] = false
+        j = j + 1u64
+    }
+    ids
+}
+
+// Distance of the triangles of part from the first of from, along the surface,
+// and the last one reached. What hangs together only elsewhere, or not at all,
+// follows in order.
+priv fn pat_Reach.pat_spread(mut reach: pat_Reach, mesh: PatMesh, part: [u32], from: u32) -> u32 {
+    let i: u64 = 0u64
+    while i < part.len() {
+        reach.distance[part[i].to_u64()] = std.f32.MAX
+        i = i + 1u64
+    }
+    let last: u32 = from
+    let start: u32 = from
+    let next: u64 = 0u64
+    let base: f32 = 0.0f32
+    let more = true
+    while more {
+        reach.distance[start.to_u64()] = base
+        let b0 = std.f32.to_bits(base)
+        let key0 = ((std.u32.MAX - b0).to_u64() << 32u64) | (std.u32.MAX - start).to_u64()
+        reach.heap.push(key0)
+        // Bits of positive floats sort like the floats.
+        while true {
+            let .Some(kv) = reach.heap.pop() else { break }
+            let hi = (kv >> 32u64).to_u32()
+            let lo = (kv & 4294967295u64).to_u32()
+            let d = std.f32.from_bits(std.u32.MAX - hi)
+            let t = std.u32.MAX - lo
+            if d <= reach.distance[t.to_u64()] {
+                last = t
+                base = d
+                let tc = mesh.centers[t.to_u64()]
+                let ac_len = mesh.across[t.to_u64()].len()
+                let k: u64 = 0u64
+                while k < ac_len {
+                    let o = mesh.across[t.to_u64()][k]
+                    let far = d + ba_cloth_gpu.v3_dist(tc, mesh.centers[o.to_u64()])
+                    // Triangles of other parts are marked as nearer than any.
+                    if far < reach.distance[o.to_u64()] {
+                        reach.distance[o.to_u64()] = far
+                        let fb = std.f32.to_bits(far)
+                        let keyo = ((std.u32.MAX - fb).to_u64() << 32u64) | (std.u32.MAX - o).to_u64()
+                        reach.heap.push(keyo)
+                    }
+                    k = k + 1u64
+                }
+            }
+        }
+        while next < part.len() && reach.distance[part[next].to_u64()] < std.f32.MAX {
+            next = next + 1u64
+        }
+        if next >= part.len() {
+            more = false
+        } else {
+            start = part[next]
+        }
+    }
+    last
+}
+
+// Share of the way from one end of part to the other, by triangle.
+priv fn pat_Reach.pat_along(mut reach: pat_Reach, mesh: PatMesh, part: [u32]) -> Vec<f32> {
+    let end = reach.pat_spread(mesh, part, part[0u64])
+    let other = reach.pat_spread(mesh, part, end)
+    let from = Vec.with_capacity<f32>(part.len())
+    let i: u64 = 0u64
+    while i < part.len() {
+        from.push(reach.distance[part[i].to_u64()])
+        i = i + 1u64
+    }
+    reach.pat_spread(mesh, part, other)
+    let out = Vec.with_capacity<f32>(part.len())
+    i = 0u64
+    while i < part.len() {
+        out.push(from[i] - reach.distance[part[i].to_u64()])
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < part.len() {
+        reach.distance[part[i].to_u64()] = -1.0f32
+        i = i + 1u64
+    }
+    out
+}
+
+// Sorts triangles from one end of part to the other.
+priv fn pat_Reach.pat_sort(mut reach: pat_Reach, mesh: PatMesh, mut part: Vec<u32>) {
+    let along = reach.pat_along(mesh, part.view_of())
+    let order = Vec.with_capacity<pat_Order>(part.len())
+    let i: u64 = 0u64
+    while i < part.len() {
+        order.push(pat_Order { at: along[i], tri: part[i] })
+        i = i + 1u64
+    }
+    order.sort_unstable_by { a, b => pat_order_cmp(a, b) }
+    i = 0u64
+    while i < part.len() {
+        part[i] = order[i].tri
+        i = i + 1u64
+    }
+}
+
+priv fn pat_patches_new() -> Patches {
+    Patches {
+        patches: Vec.new<PatPatch>()
+        vertices: Vec.new<u32>()
+        triangles: Vec.new<u32>()
+        corners: Vec.new<[u32; 3]>()
+        rounds: Vec.new<u32>()
+    }
+}
+
+// Patches that are compact and full.
+priv fn PatMesh.pat_build(mesh: PatMesh, room: PatRoom) -> Patches {
+    if room.triangles == 0u64 || room.vertices < 3u64 {
+        return pat_patches_new()
+    }
+    let parts = Vec.new<pat_Part>()
+    let seen = Vec.filled<bool>(mesh.fans.len(), false)
+    let reach = pat_reach_new(mesh.faces.len())
+    let islands = pat_union_new(mesh.faces.len())
+    let fi: u64 = 0u64
+    while fi < mesh.fans.len() {
+        let fan = mesh.fans[fi]
+        let k: u64 = 0u64
+        while k + 1u64 < fan.len() {
+            islands.pat_join(fan[k], fan[k + 1u64])
+            k = k + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let island_groups = islands.pat_groups()
+    for island in move island_groups {
+        let open = Vec.new<Vec<u32>>()
+        open.push(move island)
+        while open.len() > 0u64 {
+            let .Some(part) = open.try_pop() else { break }
+            let ids = mesh.pat_vertices(part.view_of(), mut seen)
+            if part.len() > room.triangles || ids.len() > room.vertices {
+                // Full patches cost less than many half empty ones.
+                let wanted = ba_cloth_gpu.div_ceil_u64(part.len(), room.triangles)
+                let w = wanted
+                if w < 2u64 {
+                    w = 2u64
+                }
+                let half = part.len() * (w / 2u64) / w
+                let middle = if half == 0u64 || half >= part.len() {
+                    part.len() / 2u64
+                } else {
+                    half
+                }
+                if middle == 0u64 || middle >= part.len() {
+                    parts.push(pat_Part { items: part, ids: ids, place: 0u32 })
+                    continue
+                }
+                reach.pat_sort(mesh, mut part)
+                let b = part.slice(middle, part.len())
+                part.truncate(middle)
+                open.push(b)
+                open.push(part)
+                continue
+            }
+            // Tiny loose parts share a patch.
+            let merged = false
+            if parts.len() > 0u64 {
+                let li = parts.len() - 1u64
+                if parts[li].items.len() + part.len() <= room.triangles && parts[li].ids.len() + ids.len() <= room.vertices {
+                    let free_of_ids = true
+                    let ai: u64 = 0u64
+                    while ai < ids.len() && free_of_ids {
+                        let di: u64 = 0u64
+                        while di < parts[li].ids.len() {
+                            if parts[li].ids[di] == ids[ai] {
+                                free_of_ids = false
+                                break
+                            }
+                            di = di + 1u64
+                        }
+                        ai = ai + 1u64
+                    }
+                    if free_of_ids {
+                        let pi: u64 = 0u64
+                        while pi < part.len() {
+                            parts[li].items.push(part[pi])
+                            pi = pi + 1u64
+                        }
+                        pi = 0u64
+                        while pi < ids.len() {
+                            parts[li].ids.push(ids[pi])
+                            pi = pi + 1u64
+                        }
+                        merged = true
+                    }
+                }
+            }
+            if !merged {
+                parts.push(pat_Part { items: part, ids: ids, place: 0u32 })
+            }
+        }
+    }
+    mesh.pat_pack(parts)
+}
+
+// A second layout: its patches grow around the spots where borders of the
+// first one meet, and the triangles on both sides of a border stay together.
+priv fn PatMesh.pat_between(mesh: PatMesh, first: Patches, room: PatRoom) -> Patches {
+    if room.triangles == 0u64 || room.vertices < 3u64 {
+        return pat_patches_new()
+    }
+    let n = mesh.fans.len()
+    let patch_of = Vec.filled<u32>(mesh.faces.len(), 0u32)
+    let place = Vec.filled<u32>(mesh.faces.len(), 0u32)
+    let patches_at = Vec.filled<u32>(n, 0u32)
+    let pi: u64 = 0u64
+    while pi < first.patches.len() {
+        let p = pi.to_u32()
+        let k0: u32 = first.patches[pi].triangles[0]
+        let k1: u32 = first.patches[pi].triangles[1]
+        let k: u32 = k0
+        while k < k1 {
+            let tri = first.triangles[k.to_u64()]
+            patch_of[tri.to_u64()] = p
+            place[tri.to_u64()] = k
+            k = k + 1u32
+        }
+        pi = pi + 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < first.vertices.len() {
+        let i = first.vertices[vi].to_u64()
+        patches_at[i] = patches_at[i] + 1u32
+        vi = vi + 1u64
+    }
+    let tied = pat_union_new(mesh.faces.len())
+    let es = pat_edges(mesh.faces.view_of())
+    let ei: u64 = 0u64
+    while ei < es.len() {
+        let e = es[ei]
+        let e0 = e.edge[0]
+        let e1 = e.edge[1]
+        let ej = ei + 1u64
+        while ej < es.len() && es[ej].edge[0] == e0 && es[ej].edge[1] == e1 {
+            ej = ej + 1u64
+        }
+        let w = ei
+        while w + 1u64 < ej {
+            let ta = es[w].tri
+            let tb = es[w + 1u64].tri
+            if patch_of[ta.to_u64()] != patch_of[tb.to_u64()] {
+                tied.pat_join(ta, tb)
+            }
+            w = w + 1u64
+        }
+        ei = ej
+    }
+    let groups = tied.pat_groups()
+    let group_of = Vec.filled<u32>(mesh.faces.len(), 0u32)
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        let gj: u64 = 0u64
+        while gj < groups[gi].len() {
+            let t = groups[gi][gj]
+            group_of[t.to_u64()] = gi.to_u32()
+            gj = gj + 1u64
+        }
+        gi = gi + 1u64
+    }
+
+    // Nearest seed of each group, breadth first. Seeds keep apart, so that two
+    // spots next to each other do not halve a patch.
+    let apart: u64 = 3u64
+    let seeds = Vec.with_capacity<pat_Seed>(n)
+    let si: u64 = 0u64
+    while si < n {
+        if patches_at[si] > 2u32 {
+            seeds.push(pat_Seed { inv: std.u32.MAX - patches_at[si], id: si.to_u32() })
+        }
+        si = si + 1u64
+    }
+    seeds.sort_by { a, b => pat_seed_cmp(a, b) }
+    let near = Vec.filled<bool>(n, false)
+    let owner = Vec.filled<u32>(groups.len(), std.u32.MAX)
+    let queue = std.VecDeque.new<u32>()
+    let count: u32 = 0u32
+    let oi: u64 = 0u64
+    while oi < seeds.len() {
+        let i = seeds[oi].id
+        if !near[i.to_u64()] {
+            let ring = Vec.new<u32>()
+            ring.push(i)
+            near[i.to_u64()] = true
+            let step: u64 = 0u64
+            while step < apart {
+                let next_ring = Vec.new<u32>()
+                let ri: u64 = 0u64
+                while ri < ring.len() {
+                    let j = ring[ri]
+                    let fan = mesh.fans[j.to_u64()]
+                    let fx: u64 = 0u64
+                    while fx < fan.len() {
+                        let t = fan[fx]
+                        let face = mesh.faces[t.to_u64()]
+                        let c: u64 = 0u64
+                        while c < 3u64 {
+                            let j2 = face[c].to_u64()
+                            if !near[j2] {
+                                near[j2] = true
+                                next_ring.push(face[c])
+                            }
+                            c = c + 1u64
+                        }
+                        fx = fx + 1u64
+                    }
+                    ri = ri + 1u64
+                }
+                ring = next_ring
+                step = step + 1u64
+            }
+            let fan = mesh.fans[i.to_u64()]
+            let fx: u64 = 0u64
+            while fx < fan.len() {
+                let t = fan[fx]
+                let g = group_of[t.to_u64()]
+                if owner[g.to_u64()] == std.u32.MAX {
+                    owner[g.to_u64()] = count
+                    queue.push_back(g)
+                }
+                fx = fx + 1u64
+            }
+            count = count + 1u32
+        }
+        oi = oi + 1u64
+    }
+    let start: u64 = 0u64
+    let scanning = true
+    while scanning {
+        while true {
+            let .Some(g) = queue.pop_front() else { break }
+            let gi2: u64 = 0u64
+            while gi2 < groups[g.to_u64()].len() {
+                let t = groups[g.to_u64()][gi2]
+                let face = mesh.faces[t.to_u64()]
+                let c: u64 = 0u64
+                while c < 3u64 {
+                    let vtx = face[c].to_u64()
+                    let fan = mesh.fans[vtx]
+                    let fx: u64 = 0u64
+                    while fx < fan.len() {
+                        let t2 = fan[fx]
+                        let next_g = group_of[t2.to_u64()]
+                        if owner[next_g.to_u64()] == std.u32.MAX {
+                            let own_val: u32 = owner[g.to_u64()]
+                            owner[next_g.to_u64()] = own_val
+                            queue.push_back(next_g)
+                        }
+                        fx = fx + 1u64
+                    }
+                    c = c + 1u64
+                }
+                gi2 = gi2 + 1u64
+            }
+        }
+        // Loose parts without such a spot stay whole as far as they fit.
+        let found: u64 = std.u64.MAX
+        let scan = start
+        while scan < groups.len() {
+            if owner[scan] == std.u32.MAX {
+                found = scan
+                break
+            }
+            scan = scan + 1u64
+        }
+        if found == std.u64.MAX {
+            scanning = false
+        } else {
+            start = found
+            owner[found] = count
+            count = count + 1u32
+            queue.push_back(found.to_u32())
+        }
+    }
+    let items = Vec.with_capacity<Vec<u32>>(count.to_u64())
+    let ci: u64 = 0u64
+    while ci < count.to_u64() {
+        items.push(Vec.new<u32>())
+        ci = ci + 1u64
+    }
+    let oi2: u64 = 0u64
+    while oi2 < owner.len() {
+        let o = owner[oi2].to_u64()
+        items[o].push(oi2.to_u32())
+        oi2 = oi2 + 1u64
+    }
+
+    let seen = Vec.filled<bool>(n, false)
+    let parts = Vec.new<pat_Part>()
+    let reach = pat_reach_new(mesh.faces.len())
+    let along_of = Vec.filled<f32>(groups.len(), 0.0f32)
+    for own in move items {
+        if own.len() == 0u64 {
+            continue
+        }
+        let open = Vec.new<Vec<u32>>()
+        open.push(move own)
+        while true {
+            let .Some(part) = open.try_pop() else { break }
+            let all = Vec.new<u32>()
+            let pgi: u64 = 0u64
+            while pgi < part.len() {
+                let gidx = part[pgi].to_u64()
+                let gi3: u64 = 0u64
+                while gi3 < groups[gidx].len() {
+                    all.push(groups[gidx][gi3])
+                    gi3 = gi3 + 1u64
+                }
+                pgi = pgi + 1u64
+            }
+            let ids = mesh.pat_vertices(all.view_of(), mut seen)
+            if all.len() <= room.triangles && ids.len() <= room.vertices {
+                parts.push(pat_Part { items: all, ids: ids, place: 0u32 })
+            } else if part.len() > 1u64 {
+                // A group goes where its first triangle goes.
+                let along = reach.pat_along(mesh, all.view_of())
+                let ai: u64 = 0u64
+                while ai < all.len() {
+                    let t = all[ai]
+                    let gidx = group_of[t.to_u64()]
+                    if groups[gidx.to_u64()][0u64] == t {
+                        along_of[gidx.to_u64()] = along[ai]
+                    }
+                    ai = ai + 1u64
+                }
+                let order = Vec.with_capacity<pat_Order>(part.len())
+                let pk: u64 = 0u64
+                while pk < part.len() {
+                    let g = part[pk]
+                    order.push(pat_Order { at: along_of[g.to_u64()], tri: g })
+                    pk = pk + 1u64
+                }
+                order.sort_unstable_by { a, b => pat_order_cmp(a, b) }
+                pk = 0u64
+                while pk < part.len() {
+                    part[pk] = order[pk].tri
+                    pk = pk + 1u64
+                }
+                let half = part.len() / 2u64
+                let bhalf = part.slice(half, part.len())
+                part.truncate(half)
+                open.push(bhalf)
+                open.push(part)
+            } else {
+                // Borders of the first layout so dense that what they tie together
+                // fills a patch. It is cut all the same.
+                while all.len() > 0u64 {
+                    let fit0 = all.len()
+                    let fit = if fit0 < room.triangles { fit0 } else { room.triangles }
+                    let fiter = fit
+                    while mesh.pat_vertices(all.view_of()[0u64..fiter], mut seen).len() > room.vertices {
+                        if fiter <= 1u64 {
+                            break
+                        }
+                        fiter = ba_cloth_gpu.div_ceil_u64(fiter, 2u64)
+                    }
+                    let rest = all.slice(fiter, all.len())
+                    all.truncate(fiter)
+                    let ids2 = mesh.pat_vertices(all.view_of(), mut seen)
+                    let piece = all
+                    all = rest
+                    parts.push(pat_Part { items: piece, ids: ids2, place: 0u32 })
+                }
+            }
+        }
+    }
+    // Neighbours in the first layout lie near each other in memory here too.
+    let pi2: u64 = 0u64
+    while pi2 < parts.len() {
+        let m: u32 = std.u32.MAX
+        let k: u64 = 0u64
+        while k < parts[pi2].items.len() {
+            let t = parts[pi2].items[k].to_u64()
+            let v = place[t]
+            if v < m {
+                m = v
+            }
+            k = k + 1u64
+        }
+        parts[pi2].place = m
+        pi2 = pi2 + 1u64
+    }
+    parts.sort_by { a, b => pat_u32_cmp(a.place, b.place) }
+    mesh.pat_pack(parts)
+}
+
+// Triangles touching a vertex shared by two or more patches of layout,
+// grouped into non-overlapping color ranges that share no vertex.
+priv fn PatMesh.pat_border_rounds(mesh: PatMesh, layout: Patches) -> (Vec<u32>, Vec<[u32; 2]>) {
+    let copies = Vec.filled<u32>(mesh.fans.len(), 0u32)
+    let vi: u64 = 0u64
+    while vi < layout.vertices.len() {
+        let i = layout.vertices[vi].to_u64()
+        copies[i] = copies[i] + 1u32
+        vi = vi + 1u64
+    }
+    let items = Vec.new<u32>()
+    let faces = Vec.new<[u32; 3]>()
+    let t: u64 = 0u64
+    while t < mesh.faces.len() {
+        let face = mesh.faces[t]
+        let border = copies[face[0].to_u64()] > 1u32 || copies[face[1].to_u64()] > 1u32 || copies[face[2].to_u64()] > 1u32
+        if border {
+            items.push(t.to_u32())
+            faces.push([face[0], face[1], face[2]])
+        }
+        t = t + 1u64
+    }
+    if items.len() == 0u64 {
+        return (Vec.new<u32>(), Vec.new<[u32; 2]>())
+    }
+    let (color_of, count) = pat_rounds(faces.view_of(), mesh.fans.len())
+    let buckets = Vec.with_capacity<Vec<u32>>(count.to_u64())
+    let c: u64 = 0u64
+    while c < count.to_u64() {
+        buckets.push(Vec.new<u32>())
+        c = c + 1u64
+    }
+    let k: u64 = 0u64
+    while k < items.len() {
+        let color = color_of[k].to_u64()
+        buckets[color].push(items[k])
+        k = k + 1u64
+    }
+    let out = Vec.with_capacity<u32>(items.len())
+    let ranges = Vec.with_capacity<[u32; 2]>(count.to_u64())
+    let bi: u64 = 0u64
+    while bi < buckets.len() {
+        if buckets[bi].len() > 0u64 {
+            let start = out.len().to_u32()
+            let bk: u64 = 0u64
+            while bk < buckets[bi].len() {
+                out.push(buckets[bi][bk])
+                bk = bk + 1u64
+            }
+            ranges.push([start, out.len().to_u32()])
+        }
+        bi = bi + 1u64
+    }
+    (out, ranges)
+}
+
+priv fn PatMesh.pat_pack(mesh: PatMesh, parts: Vec<pat_Part>) -> Patches {
+    let slot = Vec.filled<u32>(mesh.fans.len(), std.u32.MAX)
+    let out = pat_patches_new()
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        let ids_len = parts[pi].ids.len()
+        let items_len = parts[pi].items.len()
+        let k: u64 = 0u64
+        while k < ids_len {
+            let i = parts[pi].ids[k].to_u64()
+            slot[i] = k.to_u32()
+            k = k + 1u64
+        }
+        let corners = Vec.with_capacity<[u32; 3]>(items_len)
+        k = 0u64
+        while k < items_len {
+            let t = parts[pi].items[k].to_u64()
+            let f = mesh.faces[t]
+            corners.push([slot[f[0].to_u64()], slot[f[1].to_u64()], slot[f[2].to_u64()]])
+            k = k + 1u64
+        }
+        let (round_of, count) = pat_rounds(corners.view_of(), ids_len)
+        let v0 = out.vertices.len().to_u32()
+        let t0 = out.triangles.len().to_u32()
+        let r0 = out.rounds.len().to_u32()
+        let round: u32 = 0u32
+        while round < count {
+            k = 0u64
+            while k < items_len {
+                if round_of[k] == round {
+                    out.triangles.push(parts[pi].items[k])
+                    out.corners.push(corners[k])
+                }
+                k = k + 1u64
+            }
+            out.rounds.push(out.triangles.len().to_u32())
+            round = round + 1u32
+        }
+        k = 0u64
+        while k < ids_len {
+            out.vertices.push(parts[pi].ids[k])
+            k = k + 1u64
+        }
+        let v1 = out.vertices.len().to_u32()
+        let t1 = out.triangles.len().to_u32()
+        let r1 = out.rounds.len().to_u32()
+        out.patches.push(PatPatch { vertices: [v0, v1], triangles: [t0, t1], rounds: [r0, r1] })
+        pi = pi + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Cross-file entry points (namespace ba_cloth_gpu.garment)
+// ---------------------------------------------------------------------------
+
+priv fn patches_mesh_new(points: [[f32; 3]], faces: [[u32; 3]]) -> PatMesh {
+    pat_mesh_new(points, faces)
+}
+
+priv fn patches_mesh(points: [[f32; 3]], faces: [[u32; 3]]) -> PatMesh {
+    pat_mesh_new(points, faces)
+}
+
+priv fn patches_build(mesh: PatMesh, room: PatRoom) -> Patches {
+    mesh.pat_build(room)
+}
+
+priv fn patches_between(mesh: PatMesh, first: Patches, room: PatRoom) -> Patches {
+    mesh.pat_between(first, room)
+}
+
+priv fn patches_border_rounds(mesh: PatMesh, layout: Patches) -> (Vec<u32>, Vec<[u32; 2]>) {
+    mesh.pat_border_rounds(layout)
+}
+

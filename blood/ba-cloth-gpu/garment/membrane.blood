@@ -1,0 +1,762 @@
+namespace ba_cloth_gpu.garment
+
+// In-plane tension, compression and shear: the threads of the cloth.
+
+priv const mem_ROOM_TRIANGLES: u64 = 160u64
+priv const mem_ROOM_VERTICES: u64 = 112u64
+/// Solves per substep, taking turns between two layouts of patches.
+priv const mem_PASSES: u64 = 3u64
+
+/// Flat layout (Flat = 64 bytes, gradients at byte 16) and patch Triangle
+/// layout (48 bytes, gradients at byte 16), shared with seam gradient rewriting.
+priv const mem_FLAT_BYTES: u64 = 64u64
+priv const mem_FLAT_GRAD_OFFSET: u64 = 16u64
+priv const mem_TRI_BYTES: u64 = 48u64
+priv const mem_TRI_GRAD_OFFSET: u64 = 16u64
+priv const mem_NO_COPY: u32 = 0xffffffffu32
+
+/// One layout of patches on the GPU.
+priv struct mem_Layout {
+    priv patches: GpuBuf
+    priv count: u32
+    priv ids: GpuBuf
+    priv rounds: GpuBuf
+    priv triangles: GpuBuf
+    /// Copies of each vertex, and the way each of them took.
+    priv copy_starts: GpuBuf
+    priv copies: GpuBuf
+    priv ways: GpuBuf
+    priv settle_sums: GpuBuf
+    /// Triangles touching a shared vertex, grouped into vertex-disjoint colors.
+    priv border_items: GpuBuf
+    priv border_ranges: Vec<[u32; 2]>
+}
+
+priv struct mem_CopyMap {
+    priv starts: Vec<u32>
+    priv copies: Vec<u32>
+    priv counts: Vec<u32>
+}
+
+/// Inverse compliance of a fabric: warp, weft, coupling, shear (m/N), and
+/// its largest warp/weft strain and damping time.
+@derive(Copy)
+pub struct Fabric {
+    /// Inverse stiffness: warp, weft, coupling, shear, m/N.
+    pub compliance: [f32; 4]
+    /// Largest warp and weft strain, damping time.
+    pub limits: [f32; 4]
+}
+
+/// Every place that keeps the shape gradients of the triangles, for seams that
+/// ease one edge into another as they close.
+pub struct Slopes {
+    pub buffer: GpuBuf
+    /// Byte offset by triangle.
+    pub at: Vec<u64>
+}
+
+pub struct Membrane {
+    priv solve: graphics.dispatch.Kernel
+    priv merge: graphics.dispatch.Kernel
+    priv border: graphics.dispatch.Kernel
+    priv settle: graphics.dispatch.Kernel
+    priv settle_direct: graphics.dispatch.Kernel
+    priv layouts: Vec<mem_Layout>
+    priv fabrics: GpuBuf
+    priv loads: GpuBuf
+    priv pulls: GpuBuf
+    priv fan_starts: GpuBuf
+    priv fans: GpuBuf
+    priv flats: GpuBuf
+    priv cached_val: GpuBuf
+    priv cached_frame: GpuBuf
+    priv merged_ways: GpuBuf
+    priv vertices: u64
+    pub slopes: Vec<Slopes>
+}
+
+pub fn Fabric.from_material(m: Material) -> Fabric {
+    let warp = m.stretch[0u64]
+    let weft = m.stretch[1u64]
+    let free = 1.0f32 / (1.0f32 - m.poisson * m.poisson)
+    Fabric {
+        compliance: [
+            free / warp,
+            free / weft,
+            -free * m.poisson / std.f32.sqrt(warp * weft),
+            1.0f32 / m.shear,
+        ]
+        limits: [m.max_stretch[0u64], m.max_stretch[1u64], m.damping[0u64], 0.0f32]
+    }
+}
+
+pub fn Fabric.from(m: Material) -> Fabric {
+    Fabric.from_material(m)
+}
+
+priv fn mem_fabric(m: Material) -> Fabric {
+    Fabric.from_material(m)
+}
+
+priv fn mem_buf_copy(b: GpuBuf) -> GpuBuf {
+    GpuBuf {
+        name: b.name.clone()
+        bytes: b.bytes
+        gen: b.gen
+    }
+}
+
+priv fn mem_upright(c: [[f32; 2]; 3]) -> [[f32; 2]; 3] {
+    let dx1 = c[1u64][0u64] - c[0u64][0u64]
+    let dy1 = c[1u64][1u64] - c[0u64][1u64]
+    let dx2 = c[2u64][0u64] - c[0u64][0u64]
+    let dy2 = c[2u64][1u64] - c[0u64][1u64]
+    let mirrored = dx1 * dy2 - dy1 * dx2 < 0.0f32
+    if mirrored {
+        return [
+            [-c[0u64][0u64], c[0u64][1u64]],
+            [-c[1u64][0u64], c[1u64][1u64]],
+            [-c[2u64][0u64], c[2u64][1u64]],
+        ]
+    }
+    c
+}
+
+/// Rest corners with the same winding everywhere: a mirrored panel is seen from
+/// its other side.
+priv fn mem_corners(cloth: Assembly) -> Vec<[[f32; 2]; 3]> {
+    let out = Vec.with_capacity<[[f32; 2]; 3]>(cloth.corners.len())
+    for i in 0u64..cloth.corners.len() {
+        out.push(mem_upright(cloth.corners[i]))
+    }
+    out
+}
+
+/// Shape gradients of a triangle's second and third corners, 1/m.
+priv fn mem_gradients(c: [[f32; 2]; 3]) -> [f32; 4] {
+    let x0 = c[1u64][0u64] - c[0u64][0u64]
+    let x1 = c[1u64][1u64] - c[0u64][1u64]
+    let y0 = c[2u64][0u64] - c[0u64][0u64]
+    let y1 = c[2u64][1u64] - c[0u64][1u64]
+    let det = x0 * y1 - y0 * x1
+    [
+        y1 / det,
+        -y0 / det,
+        -x1 / det,
+        x0 / det,
+    ]
+}
+
+priv fn mem_place(stride: u64, offset: u64, k: u64) -> u64 {
+    k * stride + offset
+}
+
+priv fn mem_ensure_solve(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.membrane.solve"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_membrane_solve(),
+        ba_cloth_gpu.garment.PW_MEMBRANE_SOLVE,
+        ba_cloth_gpu.MSL_MEMBRANE_SOLVE,
+        ba_cloth_gpu.SPV_MEMBRANE_SOLVE_B64,
+    )?
+}
+
+priv fn mem_ensure_merge(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.membrane.merge"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_membrane_merge(),
+        ba_cloth_gpu.garment.PW_MEMBRANE_MERGE,
+        ba_cloth_gpu.MSL_MEMBRANE_MERGE,
+        ba_cloth_gpu.SPV_MEMBRANE_MERGE_B64,
+    )?
+}
+
+priv fn mem_ensure_border(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.membrane.border"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_membrane_border(),
+        ba_cloth_gpu.garment.PW_MEMBRANE_BORDER,
+        ba_cloth_gpu.MSL_MEMBRANE_BORDER,
+        ba_cloth_gpu.SPV_MEMBRANE_BORDER_B64,
+    )?
+}
+
+priv fn mem_ensure_settle(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.membrane.settle"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_membrane_settle(),
+        ba_cloth_gpu.garment.PW_MEMBRANE_SETTLE,
+        ba_cloth_gpu.MSL_MEMBRANE_SETTLE,
+        ba_cloth_gpu.SPV_MEMBRANE_SETTLE_B64,
+    )?
+}
+
+priv fn mem_ensure_settle_direct(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.membrane.settle_direct"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_membrane_settle_direct(),
+        ba_cloth_gpu.garment.PW_MEMBRANE_SETTLE_DIRECT,
+        ba_cloth_gpu.MSL_MEMBRANE_SETTLE_DIRECT,
+        ba_cloth_gpu.SPV_MEMBRANE_SETTLE_DIRECT_B64,
+    )?
+}
+
+priv fn mem_build_copies(core: Core, mesh: Patches) -> mem_CopyMap {
+    let starts = Vec.filled<u32>(core.vertices + 1u64, 0u32)
+    for k in 0u64..mesh.vertices.len() {
+        let i = mesh.vertices[k]
+        starts[i.to_u64() + 1u64] = starts[i.to_u64() + 1u64] + 1u32
+    }
+    let counts = Vec.with_capacity<u32>(core.vertices)
+    for i in 0u64..core.vertices {
+        counts.push(starts[i + 1u64])
+    }
+    for i in 0u64..core.vertices {
+        starts[i + 1u64] = starts[i + 1u64] + starts[i]
+    }
+    let copies = Vec.filled<u32>(mesh.vertices.len(), 0u32)
+    let next = starts.clone()
+    for k in 0u64..mesh.vertices.len() {
+        let i = mesh.vertices[k].to_u64()
+        copies[next[i].to_u64()] = k.to_u32()
+        next[i] = next[i] + 1u32
+    }
+    mem_CopyMap {
+        starts: starts
+        copies: copies
+        counts: counts
+    }
+}
+
+priv fn mem_build_layout(
+    mut runner: graphics.dispatch.gpu.Runner,
+    core: Core,
+    cloth: Assembly,
+    flat: [[[f32; 2]; 3]],
+    turns: [[f32; 3]],
+    surface: PatMesh,
+    mesh: Patches,
+    li: u64,
+    own_map: mem_CopyMap,
+    other_map: mem_CopyMap,
+) -> mem_Layout needs { graphics.gpu.Gpu } {
+    let patches_words = Vec.with_capacity<u32>(mesh.patches.len() * 5u64)
+    for pi in 0u64..mesh.patches.len() {
+        let p = mesh.patches[pi]
+        patches_words.push(p.vertices[0u64])
+        patches_words.push(p.vertices[1u64] - p.vertices[0u64])
+        patches_words.push(p.rounds[0u64])
+        patches_words.push(p.rounds[1u64] - p.rounds[0u64])
+        patches_words.push(p.triangles[0u64])
+    }
+    let tri_count = mesh.triangles.len()
+    let tri_words = Vec.with_capacity<u32>(tri_count * 12u64)
+    for k in 0u64..tri_count {
+        let t_id = mesh.triangles[k]
+        let t = t_id.to_u64()
+        let sliver = if t < cloth.thread_tri.len() { cloth.thread_tri[t] } else { false }
+        let mat = cloth.triangle_material[t]
+        let c = mesh.corners[k]
+        let mat8 = if mat < 255u32 { mat } else { 255u32 }
+        let packed = c[0u64] | (c[1u64] << 8u32) | (c[2u64] << 16u32) | (mat8 << 24u32)
+        tri_words.push(packed)
+        tri_words.push(mat)
+        tri_words.push(t_id)
+        tri_words.push(if sliver { 1u32 } else { 0u32 })
+        let grads = if sliver {
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        } else {
+            mem_gradients(flat[t])
+        }
+        for gi in 0u64..4u64 {
+            tri_words.push(std.f32.to_bits(grads[gi]))
+        }
+        let trn = if sliver {
+            [0.0f32, 0.0f32, 0.0f32]
+        } else {
+            turns[t]
+        }
+        for ti in 0u64..3u64 {
+            tri_words.push(std.f32.to_bits(trn[ti]))
+        }
+        tri_words.push(0u32)
+    }
+    let ids_words = Vec.with_capacity<u32>(mesh.vertices.len() * 4u64)
+    for k in 0u64..mesh.vertices.len() {
+        let id = mesh.vertices[k]
+        let s = other_map.starts[id.to_u64()].to_u64()
+        let e = other_map.starts[id.to_u64() + 1u64].to_u64()
+        let span = e - s
+        let prev_a = if span == 1u64 || span == 2u64 { other_map.copies[s] } else { mem_NO_COPY }
+        let prev_b = if span == 1u64 {
+            mem_NO_COPY
+        } else if span == 2u64 {
+            other_map.copies[s + 1u64]
+        } else {
+            mem_NO_COPY
+        }
+        let share = 1.0f32 / own_map.counts[id.to_u64()].to_f32()
+        ids_words.push(id)
+        ids_words.push(std.f32.to_bits(share))
+        ids_words.push(prev_a)
+        ids_words.push(prev_b)
+    }
+    let (border_tris, border_ranges) = patches_border_rounds(surface, mesh)
+    let border_words = Vec.with_capacity<u32>(border_tris.len() * 2u64)
+    for bi in 0u64..border_tris.len() {
+        let t = border_tris[bi]
+        border_words.push(t)
+        border_words.push(cloth.triangle_material[t.to_u64()])
+    }
+    let base = "membrane.layout${li}"
+    let patches = gb_upload(mut runner, core.scope, "${base}.patches", patches_words.view_of())
+    let ids = gb_upload(mut runner, core.scope, "${base}.ids", ids_words.view_of())
+    let rounds = gb_upload(mut runner, core.scope, "${base}.rounds", mesh.rounds.view_of())
+    let triangles = gb_upload(mut runner, core.scope, "${base}.triangles", tri_words.view_of())
+    let copy_starts = gb_upload(mut runner, core.scope, "${base}.copy_starts", own_map.starts.view_of())
+    let copies = gb_upload(mut runner, core.scope, "${base}.copies", own_map.copies.view_of())
+    let ways = gb_zero(mut runner, core.scope, "${base}.ways", mesh.vertices.len() * 16u64)
+    let settle_sums = gb_zero(mut runner, core.scope, "${base}.settle_sums", mesh.vertices.len() * 32u64)
+    let border_items = gb_upload(mut runner, core.scope, "${base}.border_items", border_words.view_of())
+    mem_Layout {
+        patches: patches
+        count: mesh.patches.len().to_u32()
+        ids: ids
+        rounds: rounds
+        triangles: triangles
+        copy_starts: copy_starts
+        copies: copies
+        ways: ways
+        settle_sums: settle_sums
+        border_items: border_items
+        border_ranges: border_ranges
+    }
+}
+
+/// Builds the membrane stage from the assembled cloth and the tension stage it
+/// shares flat triangles, loads and pulls with.
+priv fn mem_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    cloth: Assembly,
+    tension: Tension,
+) -> Membrane needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let solve = mem_ensure_solve(mut cache, mut runner)?
+    let merge = mem_ensure_merge(mut cache, mut runner)?
+    let border = mem_ensure_border(mut cache, mut runner)?
+    let settle = mem_ensure_settle(mut cache, mut runner)?
+    let settle_direct = mem_ensure_settle_direct(mut cache, mut runner)?
+    let flat = mem_corners(cloth)
+    let surface = patches_mesh_new(cloth.positions.view_of(), cloth.triangles.view_of())
+    let room = PatRoom {
+        triangles: mem_ROOM_TRIANGLES
+        vertices: mem_ROOM_VERTICES
+    }
+    let first = patches_build(surface, room)
+    let second = patches_between(surface, first, room)
+    let fabric_words = Vec.with_capacity<u32>(cloth.materials.len() * 8u64)
+    for mi in 0u64..cloth.materials.len() {
+        let fab = mem_fabric(cloth.materials[mi])
+        for j in 0u64..4u64 {
+            fabric_words.push(std.f32.to_bits(fab.compliance[j]))
+        }
+        for j in 0u64..4u64 {
+            fabric_words.push(std.f32.to_bits(fab.limits[j]))
+        }
+    }
+    let fabrics = gb_upload(mut runner, core.scope, "membrane.fabrics", fabric_words.view_of())
+    let loads = mem_buf_copy(tension.loads)
+    let pulls = mem_buf_copy(tension.pulls)
+    let fan_starts = mem_buf_copy(tension.fan_starts)
+    let fans = mem_buf_copy(tension.fans)
+    let flats_buf = mem_buf_copy(tension.flats)
+    let cached_val = gb_zero(mut runner, core.scope, "membrane.cached_val", core.triangles * 16u64)
+    let cached_frame = gb_zero(mut runner, core.scope, "membrane.cached_frame", core.triangles * 32u64)
+    let merged_ways = gb_zero(mut runner, core.scope, "membrane.merged_ways", core.vertices * 16u64)
+    let slopes = Vec.with_capacity<Slopes>(3u64)
+    let at_flats = Vec.with_capacity<u64>(core.triangles)
+    for t in 0u64..core.triangles {
+        at_flats.push(mem_place(mem_FLAT_BYTES, mem_FLAT_GRAD_OFFSET, t))
+    }
+    slopes.push(Slopes {
+        buffer: mem_buf_copy(flats_buf)
+        at: at_flats
+    })
+    let first_map = mem_build_copies(core, first)
+    let second_map = mem_build_copies(core, second)
+    let layouts = Vec.with_capacity<mem_Layout>(2u64)
+    let l0 = mem_build_layout(
+        mut runner,
+        core,
+        cloth,
+        flat.view_of(),
+        tension.turns.view_of(),
+        surface,
+        first,
+        0u64,
+        first_map,
+        second_map,
+    )
+    layouts.push(l0)
+    let l1 = mem_build_layout(
+        mut runner,
+        core,
+        cloth,
+        flat.view_of(),
+        tension.turns.view_of(),
+        surface,
+        second,
+        1u64,
+        second_map,
+        first_map,
+    )
+    layouts.push(l1)
+    // Both layout triangles buffers are slope targets for seam easing.
+    let at_first = Vec.filled<u64>(core.triangles, 0u64)
+    for k in 0u64..first.triangles.len() {
+        let t_id = first.triangles[k]
+        at_first[t_id.to_u64()] = mem_place(mem_TRI_BYTES, mem_TRI_GRAD_OFFSET, k)
+    }
+    slopes.push(Slopes {
+        buffer: mem_buf_copy(layouts[0u64].triangles)
+        at: at_first
+    })
+    let at_second = Vec.filled<u64>(core.triangles, 0u64)
+    for k in 0u64..second.triangles.len() {
+        let t_id = second.triangles[k]
+        at_second[t_id.to_u64()] = mem_place(mem_TRI_BYTES, mem_TRI_GRAD_OFFSET, k)
+    }
+    slopes.push(Slopes {
+        buffer: mem_buf_copy(layouts[1u64].triangles)
+        at: at_second
+    })
+    Membrane {
+        solve: solve
+        merge: merge
+        border: border
+        settle: settle
+        settle_direct: settle_direct
+        layouts: layouts
+        fabrics: fabrics
+        loads: loads
+        pulls: pulls
+        fan_starts: fan_starts
+        fans: fans
+        flats: flats_buf
+        cached_val: cached_val
+        cached_frame: cached_frame
+        merged_ways: merged_ways
+        vertices: core.vertices
+        slopes: slopes
+    }
+}
+
+/// Solve slots: core x/origin only (settle_out takes RW_F32(2) in place of
+/// core v, which is never bound by the membrane kernels).
+priv fn mem_solve_slots(
+    mut list: graphics.dispatch.List,
+    core: Core,
+    layouts: [mem_Layout],
+    own_idx: u64,
+    before_idx: u64,
+    fabrics: GpuBuf,
+    loads: GpuBuf,
+    pulls: GpuBuf,
+    cached_val: GpuBuf,
+    cached_frame: GpuBuf,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let x_id = gb_id(mut list, core.position)
+    slots.push(ba_cloth_gpu.sb_rw_f(0u32, x_id))
+    let origin_id = gb_id(mut list, core.origin)
+    slots.push(ba_cloth_gpu.sb_rw_f(1u32, origin_id))
+    let patches_id = gb_id(mut list, layouts[own_idx].patches)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, patches_id))
+    let ids_id = gb_id(mut list, layouts[own_idx].ids)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, ids_id))
+    let rounds_id = gb_id(mut list, layouts[own_idx].rounds)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, rounds_id))
+    let triangles_id = gb_id(mut list, layouts[own_idx].triangles)
+    slots.push(ba_cloth_gpu.sb_ro_u(3u32, triangles_id))
+    let fabrics_id = gb_id(mut list, fabrics)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, fabrics_id))
+    let loads_id = gb_id(mut list, loads)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, loads_id))
+    let before_starts_id = gb_id(mut list, layouts[before_idx].copy_starts)
+    slots.push(ba_cloth_gpu.sb_ro_u(4u32, before_starts_id))
+    let before_copies_id = gb_id(mut list, layouts[before_idx].copies)
+    slots.push(ba_cloth_gpu.sb_ro_u(5u32, before_copies_id))
+    let before_ways_id = gb_id(mut list, layouts[before_idx].ways)
+    slots.push(ba_cloth_gpu.sb_ro_f(2u32, before_ways_id))
+    let ways_out_id = gb_id(mut list, layouts[own_idx].ways)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, ways_out_id))
+    let totals_id = gb_id(mut list, pulls)
+    slots.push(ba_cloth_gpu.sb_rw_f(5u32, totals_id))
+    let cached_val_id = gb_id(mut list, cached_val)
+    slots.push(ba_cloth_gpu.sb_rw_f(6u32, cached_val_id))
+    let cached_frame_id = gb_id(mut list, cached_frame)
+    slots.push(ba_cloth_gpu.sb_rw_f(7u32, cached_frame_id))
+    let settle_out_id = gb_id(mut list, layouts[own_idx].settle_sums)
+    slots.push(ba_cloth_gpu.sb_rw_f(2u32, settle_out_id))
+    slots
+}
+
+priv fn mem_merge_slots(
+    mut list: graphics.dispatch.List,
+    layouts: [mem_Layout],
+    last_idx: u64,
+    merged_ways: GpuBuf,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let starts_id = gb_id(mut list, layouts[last_idx].copy_starts)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, starts_id))
+    let copies_id = gb_id(mut list, layouts[last_idx].copies)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, copies_id))
+    let ways_id = gb_id(mut list, layouts[last_idx].ways)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, ways_id))
+    let out_id = gb_id(mut list, merged_ways)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, out_id))
+    slots
+}
+
+priv fn mem_border_slots(
+    mut list: graphics.dispatch.List,
+    core: Core,
+    flats: GpuBuf,
+    layouts: [mem_Layout],
+    last_idx: u64,
+    fabrics: GpuBuf,
+    cached_val: GpuBuf,
+    merged_ways: GpuBuf,
+    pulls: GpuBuf,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let x_id = gb_id(mut list, core.position)
+    slots.push(ba_cloth_gpu.sb_rw_f(0u32, x_id))
+    let items_id = gb_id(mut list, layouts[last_idx].border_items)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, items_id))
+    let flats_id = gb_id(mut list, flats)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, flats_id))
+    let fabrics_id = gb_id(mut list, fabrics)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, fabrics_id))
+    let cached_id = gb_id(mut list, cached_val)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, cached_id))
+    let ways_id = gb_id(mut list, merged_ways)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, ways_id))
+    let totals_id = gb_id(mut list, pulls)
+    slots.push(ba_cloth_gpu.sb_rw_f(5u32, totals_id))
+    slots
+}
+
+priv fn mem_settle_slots(
+    mut list: graphics.dispatch.List,
+    core: Core,
+    fan_starts: GpuBuf,
+    fans: GpuBuf,
+    flats: GpuBuf,
+    pulls: GpuBuf,
+    cached_val: GpuBuf,
+    cached_frame: GpuBuf,
+    merged_ways: GpuBuf,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let x_id = gb_id(mut list, core.position)
+    slots.push(ba_cloth_gpu.sb_rw_f(0u32, x_id))
+    let repair_id = gb_id(mut list, core.repair)
+    slots.push(ba_cloth_gpu.sb_rw_f(3u32, repair_id))
+    let starts_id = gb_id(mut list, fan_starts)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, starts_id))
+    let fans_id = gb_id(mut list, fans)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, fans_id))
+    let flats_id = gb_id(mut list, flats)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, flats_id))
+    let pulls_id = gb_id(mut list, pulls)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, pulls_id))
+    let cached_val_id = gb_id(mut list, cached_val)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, cached_val_id))
+    let cached_frame_id = gb_id(mut list, cached_frame)
+    slots.push(ba_cloth_gpu.sb_ro_f(2u32, cached_frame_id))
+    let ways_id = gb_id(mut list, merged_ways)
+    slots.push(ba_cloth_gpu.sb_ro_f(3u32, ways_id))
+    let moved_id = gb_id(mut list, core.pulled)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, moved_id))
+    slots
+}
+
+priv fn mem_settle_direct_slots(
+    mut list: graphics.dispatch.List,
+    core: Core,
+    layouts: [mem_Layout],
+    last_idx: u64,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let x_id = gb_id(mut list, core.position)
+    slots.push(ba_cloth_gpu.sb_rw_f(0u32, x_id))
+    let repair_id = gb_id(mut list, core.repair)
+    slots.push(ba_cloth_gpu.sb_rw_f(3u32, repair_id))
+    let starts_id = gb_id(mut list, layouts[last_idx].copy_starts)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, starts_id))
+    let copies_id = gb_id(mut list, layouts[last_idx].copies)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, copies_id))
+    let ways_id = gb_id(mut list, layouts[last_idx].ways)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, ways_id))
+    let settle_id = gb_id(mut list, layouts[last_idx].settle_sums)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, settle_id))
+    let moved_id = gb_id(mut list, core.pulled)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, moved_id))
+    slots
+}
+
+/// Encodes the membrane passes for one substep. Layout order takes turns by
+/// substep parity; on the final substep shared-vertex border triangles are
+/// relaxed with full mass, otherwise the fused merge and settle path runs.
+priv fn mem_encode(
+    s: Membrane,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+) fails { ba_cloth_gpu.Error } {
+    let first = tick.index.to_u64() % 2u64
+    let last_k = mem_PASSES - 1u64
+    let last_idx = (last_k + first) % 2u64
+    let run_border = s.layouts[last_idx].border_ranges.len() > 0u64 && tick.index + 1u32 == tick.count
+    for k in 0u64..mem_PASSES {
+        let own_idx = (k + first) % 2u64
+        let before_idx = (k + first + 1u64) % 2u64
+        let use_direct = !run_border && k + 1u64 == mem_PASSES
+        let stage_x = if k == 0u64 { 0u32 } else { 1u32 }
+        let stage_y = if use_direct { 1u32 } else { 0u32 }
+        let extra: Vec<u32> = [stage_x, stage_y, s.layouts[own_idx].count, 0u32]
+        let params = tick_params(tick, extra.view_of())
+        let slots = mem_solve_slots(
+            mut list,
+            core,
+            s.layouts.view_of(),
+            own_idx,
+            before_idx,
+            s.fabrics,
+            s.loads,
+            s.pulls,
+            s.cached_val,
+            s.cached_frame,
+        )
+        g_dispatch_groups(
+            mut list,
+            s.solve,
+            s.layouts[own_idx].count.to_u64(),
+            params.view_of(),
+            slots.view_of(),
+        )?
+    }
+    if run_border {
+        let merge_params = tick_params_only(tick)
+        let merge_slots = mem_merge_slots(mut list, s.layouts.view_of(), last_idx, s.merged_ways)
+        g_dispatch(
+            mut list,
+            s.merge,
+            s.vertices,
+            64u32,
+            merge_params.view_of(),
+            merge_slots.view_of(),
+        )?
+        let border_count = s.layouts[last_idx].border_ranges.len()
+        for ci in 0u64..border_count {
+            let range = s.layouts[last_idx].border_ranges[ci]
+            let start = range[0u64]
+            let count = range[1u64] - range[0u64]
+            let extra: Vec<u32> = [start, count, 0u32, 0u32]
+            let params = tick_params(tick, extra.view_of())
+            let slots = mem_border_slots(
+                mut list,
+                core,
+                s.flats,
+                s.layouts.view_of(),
+                last_idx,
+                s.fabrics,
+                s.cached_val,
+                s.merged_ways,
+                s.pulls,
+            )
+            let groups = ba_cloth_gpu.div_ceil_u64(count.to_u64(), 64u64)
+            g_dispatch_groups(mut list, s.border, groups, params.view_of(), slots.view_of())?
+        }
+        let settle_params = tick_params_only(tick)
+        let settle_slots = mem_settle_slots(
+            mut list,
+            core,
+            s.fan_starts,
+            s.fans,
+            s.flats,
+            s.pulls,
+            s.cached_val,
+            s.cached_frame,
+            s.merged_ways,
+        )
+        g_dispatch(
+            mut list,
+            s.settle,
+            s.vertices,
+            64u32,
+            settle_params.view_of(),
+            settle_slots.view_of(),
+        )?
+    } else {
+        let params = tick_params_only(tick)
+        let slots = mem_settle_direct_slots(mut list, core, s.layouts.view_of(), last_idx)
+        g_dispatch(
+            mut list,
+            s.settle_direct,
+            s.vertices,
+            64u32,
+            params.view_of(),
+            slots.view_of(),
+        )?
+    }
+}

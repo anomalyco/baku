@@ -1,0 +1,1492 @@
+namespace ba_cloth_gpu.softbody
+
+// Soft-body host solver: cage preparation, graph colouring, core-depth pinning,
+// harmonic interior goal diffusion, rotating goal patches, fibre reinforcement
+// and the GPU/CPU backend switch. Mirrors softbody/mod.rs.
+
+/// One rest tetrahedron in 112-byte (28-word) GPU buffer layout:
+/// words 0..3 ids, 4..15 inverse rows, 16..19 lambda, 20..27 fibres.
+pub struct Tet {
+    pub ids: [u32; 4]
+    pub inverse: [[f32; 4]; 3]
+    pub lambda: [f32; 4]
+    pub fibres: [[f32; 4]; 2]
+}
+
+@derive(Copy)
+priv struct sbslv_Influence {
+    priv surface: u64
+    priv node: u64
+    priv weight: f32
+}
+
+@derive(Copy)
+priv struct sbslv_Patch {
+    priv node: u64
+    priv axes: [u64; 2]
+    priv offset: [f32; 3]
+}
+
+priv struct sbslv_ModelData {
+    priv inv: Vec<f32>
+    priv batches: Vec<ba_cloth_gpu.Batch>
+    priv air: [f32; 3]
+    priv embedded: u64
+    priv reinforced: bool
+}
+
+priv struct sbslv_CageResult {
+    priv model: sbslv_ModelData
+    priv rules: Vec<Tet>
+}
+
+priv struct sbslv_Prepared {
+    priv nodes: Vec<[f32; 3]>
+    priv rest: Vec<[f32; 3]>
+    priv patches: Vec<sbslv_Patch>
+    priv influences: Vec<sbslv_Influence>
+    priv has_surface_goal: Vec<bool>
+    priv interior: Vec<(u64, Vec<u64>)>
+    priv hard: Vec<u64>
+    priv weights: Vec<f32>
+    priv inv_mass: Vec<f32>
+    priv batches: Vec<ba_cloth_gpu.Batch>
+    priv air: [f32; 3]
+    priv embedded: u64
+    priv reinforced: bool
+    priv rules: Vec<Tet>
+    priv incident: Vec<[u32; 8]>
+    priv settings: ba_cloth_gpu.Settings
+    priv friction: f32
+}
+
+priv enum sbslv_Backend {
+    Gpu(ba_cloth_gpu.Solver)
+    Cpu(CpuSoft)
+}
+
+pub struct SoftSolver {
+    pub bytes: u64
+    priv adapter_label: str
+    priv backend: sbslv_Backend
+    priv nodes: Vec<[f32; 3]>
+    priv rest: Vec<[f32; 3]>
+    priv patches: Vec<sbslv_Patch>
+    priv influences: Vec<sbslv_Influence>
+    priv has_surface_goal: Vec<bool>
+    priv interior: Vec<(u64, Vec<u64>)>
+    priv hard: Vec<u64>
+    priv queued: Vec<Vec<[f32; 3]>>
+}
+
+priv fn sbslv_try_norm(v: [f32; 3]) -> Option<[f32; 3]> {
+    let n = ba_cloth_gpu.v3_len(v)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        .None
+    } else {
+        .Some(ba_cloth_gpu.v3_scale(v, 1.0f32 / n))
+    }
+}
+
+priv fn sbslv_basis(x: [f32; 3], y: [f32; 3]) -> Option<[f32; 9]> {
+    let a_opt = sbslv_try_norm(x)
+    if a_opt is .Some(a) {
+        let c_opt = sbslv_try_norm(ba_cloth_gpu.v3_cross(a, y))
+        if c_opt is .Some(c) {
+            return .Some(ba_cloth_gpu.m3_from_cols(
+                a,
+                ba_cloth_gpu.v3_cross(c, a),
+                c,
+            ))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn sbslv_patches(
+    nodes: [[f32; 3]],
+    rest: [[f32; 3]],
+    influences: [sbslv_Influence],
+) -> Vec<sbslv_Patch> {
+    let out: Vec<sbslv_Patch> = Vec.new<sbslv_Patch>()
+    if influences.len() == 0u64 {
+        return out
+    }
+    let n = nodes.len()
+    let centers: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    for bi in 0..influences.len() {
+        let b = influences[bi]
+        let cur = centers[b.node]
+        let add = ba_cloth_gpu.v3_scale(rest[b.surface], b.weight)
+        centers[b.node] = ba_cloth_gpu.v3_add(cur, add)
+    }
+    let axes: Vec<[u64; 2]> = Vec.filled<[u64; 2]>(n, [0u64, 0u64])
+    let lengths: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    for axis in 0..2u64 {
+        for i in 0..n {
+            lengths[i] = 0.0f32
+        }
+        for bi in 0..influences.len() {
+            let b = influences[bi]
+            let i = b.node
+            let v = ba_cloth_gpu.v3_sub(rest[b.surface], centers[i])
+            let length = if axis == 0u64 {
+                ba_cloth_gpu.v3_len2(v)
+            } else {
+                let ax0 = axes[i][0u64]
+                let w = ba_cloth_gpu.v3_sub(rest[ax0], centers[i])
+                ba_cloth_gpu.v3_len2(ba_cloth_gpu.v3_cross(v, w))
+            }
+            if length > lengths[i] {
+                lengths[i] = length
+                let cur_axes = axes[i]
+                if axis == 0u64 {
+                    axes[i] = [b.surface, cur_axes[1u64]]
+                } else {
+                    axes[i] = [cur_axes[0u64], b.surface]
+                }
+            }
+        }
+    }
+    for node in 0..n {
+        let offset = ba_cloth_gpu.v3_sub(nodes[node], centers[node])
+        if lengths[node] <= 1e-18f32 || ba_cloth_gpu.v3_len2(offset) < 1e-16f32 {
+            continue
+        }
+        let node_axes: [u64; 2] = [axes[node][0u64], axes[node][1u64]]
+        let x = ba_cloth_gpu.v3_sub(rest[node_axes[0u64]], centers[node])
+        let y = ba_cloth_gpu.v3_sub(rest[node_axes[1u64]], centers[node])
+        let frame_opt = sbslv_basis(x, y)
+        if frame_opt is .Some(frame) {
+            let rot = ba_cloth_gpu.m3_mul_v3(
+                ba_cloth_gpu.m3_transpose(frame),
+                offset,
+            )
+            out.push(sbslv_Patch {
+                node: node
+                axes: node_axes
+                offset: rot
+            })
+        }
+    }
+    out
+}
+
+priv fn sbslv_cage_prepare(
+    cage: Cage,
+    pins: [f32],
+    material: Material,
+    settings: ba_cloth_gpu.Settings,
+    layers: [Reinforcement],
+) -> sbslv_CageResult fails { ba_cloth_gpu.Error } {
+    if layers.len() != 0u64 && layers.len() != cage.tets.len() {
+        fail ba_cloth_gpu.err("one reinforcement per tetrahedron required")
+    }
+    let lame = Material.lame(material)?
+    let lambda = lame.0
+    let mu = lame.1
+    let bulk = lambda + mu
+    let n = cage.nodes.len()
+    let mass: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    let masks: Vec<[u64; 2]> = Vec.filled<[u64; 2]>(n, [0u64, 0u64])
+    let overflow: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let color_indices: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let all_tets: Vec<Tet> = Vec.with_capacity<Tet>(cage.tets.len())
+    let reinforced = false
+    let rate = settings.fps * settings.substeps.to_f32()
+    for index in 0..cage.tets.len() {
+        let ids = cage.tets[index]
+        for k in 0..4u64 {
+            if ids[k].to_u64() >= n {
+                fail ba_cloth_gpu.err("tetrahedron index out of bounds")
+            }
+        }
+        let a = cage.nodes[ids[0u64].to_u64()]
+        let b = cage.nodes[ids[1u64].to_u64()]
+        let c = cage.nodes[ids[2u64].to_u64()]
+        let d = cage.nodes[ids[3u64].to_u64()]
+        let dm = ba_cloth_gpu.m3_from_cols(
+            ba_cloth_gpu.v3_sub(b, a),
+            ba_cloth_gpu.v3_sub(c, a),
+            ba_cloth_gpu.v3_sub(d, a),
+        )
+        let volume = std.f32.abs(ba_cloth_gpu.m3_det(dm)) / 6.0f32
+        let inv = ba_cloth_gpu.m3_inv(dm)
+        let scale = 0.0f32
+        for k in 0..9u64 {
+            let v = std.f32.abs(dm[k])
+            if v > scale {
+                scale = v
+            }
+        }
+        let inv_finite = true
+        for k in 0..9u64 {
+            if !std.f32.is_finite(inv[k]) {
+                inv_finite = false
+            }
+        }
+        if !inv_finite
+            || !std.f32.is_finite(volume)
+            || volume <= 1e-8f32 * (scale * scale * scale)
+            || volume < 1e-18f32
+        {
+            fail ba_cloth_gpu.err("degenerate rest tetrahedron")
+        }
+        let used_lo = 0u64
+        let used_hi = 0u64
+        for k in 0..4u64 {
+            let m = masks[ids[k].to_u64()]
+            used_lo = used_lo | m[0u64]
+            used_hi = used_hi | m[1u64]
+        }
+        let color = 0u64
+        if used_lo != std.u64.MAX {
+            color = std.u64.trailing_zeros(~used_lo)
+        } else if used_hi != std.u64.MAX {
+            color = 64u64 + std.u64.trailing_zeros(~used_hi)
+        } else {
+            if overflow.len() == 0u64 {
+                for _ in 0..n {
+                    overflow.push(Vec.new<u64>())
+                }
+            }
+            let word = 0u64
+            let found = false
+            while !found {
+                let used = 0u64
+                for k in 0..4u64 {
+                    let idx = ids[k].to_u64()
+                    let ov = overflow[idx]
+                    if word < ov.len() {
+                        used = used | ov[word]
+                    }
+                }
+                if used != std.u64.MAX {
+                    color = 128u64 + word * 64u64 + std.u64.trailing_zeros(~used)
+                    found = true
+                } else {
+                    word = word + 1u64
+                }
+            }
+        }
+        if color < 128u64 {
+            if color < 64u64 {
+                let bit = 1u64 << color.to_u32()
+                for k in 0..4u64 {
+                    let idx = ids[k].to_u64()
+                    let m = masks[idx]
+                    masks[idx] = [m[0u64] | bit, m[1u64]]
+                    mass[idx] = mass[idx] + 0.25f32 * volume * material.density
+                }
+            } else {
+                let bit = 1u64 << (color - 64u64).to_u32()
+                for k in 0..4u64 {
+                    let idx = ids[k].to_u64()
+                    let m = masks[idx]
+                    masks[idx] = [m[0u64], m[1u64] | bit]
+                    mass[idx] = mass[idx] + 0.25f32 * volume * material.density
+                }
+            }
+        } else {
+            let word = (color - 128u64) / 64u64
+            let bit = 1u64 << ((color - 128u64) % 64u64).to_u32()
+            for k in 0..4u64 {
+                let idx = ids[k].to_u64()
+                while overflow[idx].len() <= word {
+                    overflow[idx].push(0u64)
+                }
+                let m = overflow[idx][word]
+                overflow[idx][word] = m | bit
+                mass[idx] = mass[idx] + 0.25f32 * volume * material.density
+            }
+        }
+        if color == color_indices.len() {
+            color_indices.push(Vec.new<u64>())
+        }
+        let alpha = rate * rate / volume
+        let fibres: [[f32; 4]; 2] = if layers.len() > 0u64 {
+            let lf = layers[index].fibres
+            [
+                [lf[0u64][0u64], lf[0u64][1u64], lf[0u64][2u64], lf[0u64][3u64]],
+                [lf[1u64][0u64], lf[1u64][1u64], lf[1u64][2u64], lf[1u64][3u64]],
+            ]
+        } else {
+            [
+                [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            ]
+        }
+        for k in 0..2u64 {
+            let fibre = fibres[k]
+            let axis = [fibre[0u64], fibre[1u64], fibre[2u64]]
+            if !std.f32.is_finite(axis[0u64])
+                || !std.f32.is_finite(axis[1u64])
+                || !std.f32.is_finite(axis[2u64])
+                || !std.f32.is_finite(fibre[3u64])
+                || fibre[3u64] < 0.0f32
+            {
+                fail ba_cloth_gpu.err("invalid fibre")
+            }
+            if fibre[3u64] > 0.0f32 {
+                let dir_opt = sbslv_try_norm(axis)
+                if dir_opt is .None {
+                    fail ba_cloth_gpu.err("zero fibre direction")
+                }
+                let dir = dir_opt ?? [0.0f32, 0.0f32, 0.0f32]
+                let dir_inv = ba_cloth_gpu.m3_mul_v3(inv, dir)
+                let w = alpha / fibre[3u64]
+                let nf = [dir_inv[0u64], dir_inv[1u64], dir_inv[2u64], w]
+                if !std.f32.is_finite(nf[0u64])
+                    || !std.f32.is_finite(nf[1u64])
+                    || !std.f32.is_finite(nf[2u64])
+                    || !std.f32.is_finite(nf[3u64])
+                    || nf[3u64] == 0.0f32
+                {
+                    fail ba_cloth_gpu.err("fibre compliance outside numeric range")
+                }
+                fibres[k] = nf
+                reinforced = true
+            }
+        }
+        let inverse: [[f32; 4]; 3] = [
+            [inv[0u64], inv[1u64], inv[2u64], alpha / bulk],
+            [inv[3u64], inv[4u64], inv[5u64], alpha / mu],
+            [inv[6u64], inv[7u64], inv[8u64], mu / bulk],
+        ]
+        let ids_own: [u32; 4] = [ids[0u64], ids[1u64], ids[2u64], ids[3u64]]
+        let tet_index = all_tets.len()
+        all_tets.push(Tet {
+            ids: ids_own
+            inverse: inverse
+            lambda: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            fibres: fibres
+        })
+        color_indices[color].push(tet_index)
+    }
+    for i in 0..n {
+        let m = mass[i]
+        if m <= 0.0f32 || !std.f32.is_finite(m) {
+            fail ba_cloth_gpu.err("orphan or invalid cage vertex")
+        }
+    }
+    let inv_mass: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let m = mass[i]
+        if pins[i] == 1.0f32 {
+            inv_mass.push(0.0f32)
+        } else {
+            inv_mass.push(1.0f32 / m)
+        }
+    }
+    let rules: Vec<Tet> = Vec.with_capacity<Tet>(cage.tets.len())
+    let batches: Vec<ba_cloth_gpu.Batch> =
+        Vec.with_capacity<ba_cloth_gpu.Batch>(color_indices.len())
+    for ci in 0..color_indices.len() {
+        let group = color_indices[ci]
+        let start = rules.len().to_u32()
+        let count = group.len().to_u32()
+        batches.push(ba_cloth_gpu.Batch {
+            start: start
+            count: count
+            bend: false
+        })
+        for gi in 0..group.len() {
+            let orig = group[gi]
+            let t_ids: [u32; 4] = [
+                all_tets[orig].ids[0u64],
+                all_tets[orig].ids[1u64],
+                all_tets[orig].ids[2u64],
+                all_tets[orig].ids[3u64],
+            ]
+            let t_inverse: [[f32; 4]; 3] = [
+                [
+                    all_tets[orig].inverse[0u64][0u64],
+                    all_tets[orig].inverse[0u64][1u64],
+                    all_tets[orig].inverse[0u64][2u64],
+                    all_tets[orig].inverse[0u64][3u64],
+                ],
+                [
+                    all_tets[orig].inverse[1u64][0u64],
+                    all_tets[orig].inverse[1u64][1u64],
+                    all_tets[orig].inverse[1u64][2u64],
+                    all_tets[orig].inverse[1u64][3u64],
+                ],
+                [
+                    all_tets[orig].inverse[2u64][0u64],
+                    all_tets[orig].inverse[2u64][1u64],
+                    all_tets[orig].inverse[2u64][2u64],
+                    all_tets[orig].inverse[2u64][3u64],
+                ],
+            ]
+            let t_lambda: [f32; 4] = [
+                all_tets[orig].lambda[0u64],
+                all_tets[orig].lambda[1u64],
+                all_tets[orig].lambda[2u64],
+                all_tets[orig].lambda[3u64],
+            ]
+            let t_fibres: [[f32; 4]; 2] = [
+                [
+                    all_tets[orig].fibres[0u64][0u64],
+                    all_tets[orig].fibres[0u64][1u64],
+                    all_tets[orig].fibres[0u64][2u64],
+                    all_tets[orig].fibres[0u64][3u64],
+                ],
+                [
+                    all_tets[orig].fibres[1u64][0u64],
+                    all_tets[orig].fibres[1u64][1u64],
+                    all_tets[orig].fibres[1u64][2u64],
+                    all_tets[orig].fibres[1u64][3u64],
+                ],
+            ]
+            rules.push(Tet {
+                ids: t_ids
+                inverse: t_inverse
+                lambda: t_lambda
+                fibres: t_fibres
+            })
+        }
+    }
+    let model = sbslv_ModelData {
+        inv: move inv_mass
+        batches: move batches
+        air: [0.0f32, 0.0f32, material.friction]
+        embedded: cage.embedding.len()
+        reinforced: reinforced
+    }
+    sbslv_CageResult {
+        model: move model
+        rules: move rules
+    }
+}
+
+priv fn sbslv_prepare(
+    cage: Cage,
+    initial: [[f32; 3]],
+    rest: [[f32; 3]],
+    pins: [f32],
+    material: Material,
+    settings: ba_cloth_gpu.Settings,
+    core_depth: f32,
+    layers: [Reinforcement],
+) -> sbslv_Prepared fails { ba_cloth_gpu.Error } {
+    let n = cage.nodes.len()
+    let rest_len = rest.len()
+    if n < 4u64
+        || n > std.u32.MAX.to_u64()
+        || rest_len == 0u64
+        || rest_len > std.u32.MAX.to_u64()
+        || cage.tets.len() == 0u64
+        || cage.tets.len() > std.u32.MAX.to_u64()
+        || pins.len() != rest_len
+        || !std.f32.is_finite(core_depth)
+        || core_depth < 0.0f32
+    {
+        fail ba_cloth_gpu.err("invalid soft-body mesh or goal weights")
+    }
+    for pi in 0..pins.len() {
+        let w = pins[pi]
+        if !(w >= 0.0f32 && w <= 1.0f32) {
+            fail ba_cloth_gpu.err("invalid soft-body mesh or goal weights")
+        }
+    }
+    ba_cloth_gpu.check_points(cage.nodes.view_of(), n)?
+    ba_cloth_gpu.check_points(initial, n)?
+    ba_cloth_gpu.check_points(rest, cage.embedding.len())?
+    let s = ba_cloth_gpu.Settings.duplicate(settings)
+    s.self_distance = 0.0f32
+    s.relax_pins = false
+    s.damping = material.damping
+    s.follow = 1.0f32
+    ba_cloth_gpu.Settings.validate(s, true)?
+    let weights: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    let pin_sum: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    let all_sum: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    let pin_influences: Vec<sbslv_Influence> = Vec.new<sbslv_Influence>()
+    let all_influences: Vec<sbslv_Influence> = Vec.new<sbslv_Influence>()
+    let hard: Vec<u64> = Vec.new<u64>()
+    let packed: Vec<[u32; 8]> = Vec.with_capacity<[u32; 8]>(rest_len)
+    for surface in 0..cage.embedding.len() {
+        let e = cage.embedding[surface]
+        let ids = e.ids
+        let ew = e.weights
+        let bad = false
+        for k in 0..4u64 {
+            if ids[k].to_u64() >= n {
+                bad = true
+            }
+            let w = ew[k]
+            if !(w >= 0.0f32 && w <= 1.0f32) {
+                bad = true
+            }
+        }
+        let sum = ((ew[0u64] + ew[1u64]) + ew[2u64]) + ew[3u64]
+        if bad || std.f32.abs(sum - 1.0f32) > 1e-5f32 {
+            fail ba_cloth_gpu.err("invalid barycentric embedding")
+        }
+        packed.push([
+            ids[0u64],
+            ids[1u64],
+            ids[2u64],
+            ids[3u64],
+            std.f32.to_bits(ew[0u64]),
+            std.f32.to_bits(ew[1u64]),
+            std.f32.to_bits(ew[2u64]),
+            std.f32.to_bits(ew[3u64]),
+        ])
+        let pin = pins[surface]
+        if pin == 1.0f32 {
+            hard.push(surface)
+        }
+        for k in 0..4u64 {
+            let id = ids[k]
+            let w = ew[k]
+            if w == 0.0f32 {
+                continue
+            }
+            let node = id.to_u64()
+            all_sum[node] = all_sum[node] + w
+            all_influences.push(sbslv_Influence {
+                surface: surface
+                node: node
+                weight: w
+            })
+            if pin > 0.0f32 {
+                weights[node] = std.f32.max(weights[node], pin * w)
+                pin_sum[node] = pin_sum[node] + w * pin
+                pin_influences.push(sbslv_Influence {
+                    surface: surface
+                    node: node
+                    weight: w * pin
+                })
+            }
+        }
+    }
+    let influences: Vec<sbslv_Influence> =
+        Vec.with_capacity<sbslv_Influence>(pin_influences.len() + all_influences.len())
+    let has_surface_goal: Vec<bool> = Vec.filled<bool>(n, false)
+    for bi in 0..pin_influences.len() {
+        let b = pin_influences[bi]
+        let nb = sbslv_Influence {
+            surface: b.surface
+            node: b.node
+            weight: b.weight / pin_sum[b.node]
+        }
+        has_surface_goal[nb.node] = true
+        influences.push(nb)
+    }
+    for bi in 0..all_influences.len() {
+        let b = all_influences[bi]
+        if pin_sum[b.node] == 0.0f32 {
+            let nb = sbslv_Influence {
+                surface: b.surface
+                node: b.node
+                weight: b.weight / all_sum[b.node]
+            }
+            has_surface_goal[nb.node] = true
+            influences.push(nb)
+        }
+    }
+    if core_depth > 0.0f32 {
+        let d2_thresh = core_depth * core_depth
+        for i in 0..n {
+            if weights[i] >= 1.0f32 {
+                continue
+            }
+            let p = cage.nodes[i]
+            let min_d2 = std.f32.INFINITY
+            for si in 0..rest_len {
+                let d2 = ba_cloth_gpu.v3_dist2(p, rest[si])
+                if d2 < min_d2 {
+                    min_d2 = d2
+                    if min_d2 <= d2_thresh {
+                        break
+                    }
+                }
+            }
+            if min_d2 > d2_thresh {
+                weights[i] = 1.0f32
+            }
+        }
+    }
+    let interior: Vec<(u64, Vec<u64>)> = Vec.new<(u64, Vec<u64>)>()
+    let any_missing = false
+    for i in 0..n {
+        if !has_surface_goal[i] {
+            any_missing = true
+            break
+        }
+    }
+    if any_missing {
+        let adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+        for _ in 0..n {
+            adj.push(Vec.new<u64>())
+        }
+        for ti in 0..cage.tets.len() {
+            let tet = cage.tets[ti]
+            let tet_bad = false
+            for k in 0..4u64 {
+                if tet[k].to_u64() >= n {
+                    tet_bad = true
+                }
+            }
+            if tet_bad {
+                continue
+            }
+            for a in 0..4u64 {
+                let b_start = a + 1u64
+                for b_idx in b_start..4u64 {
+                    let u = tet[a].to_u64()
+                    let v = tet[b_idx].to_u64()
+                    if !has_surface_goal[u] {
+                        adj[u].push(v)
+                    }
+                    if !has_surface_goal[v] {
+                        adj[v].push(u)
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            if !has_surface_goal[i] {
+                adj[i].sort()
+                adj[i].dedup()
+                let pair = (i, adj[i].clone())
+                interior.push(move pair)
+            }
+        }
+    }
+    let patches = sbslv_patches(cage.nodes.view_of(), rest, influences.view_of())
+    let cage_result = sbslv_cage_prepare(
+        cage,
+        weights.view_of(),
+        material,
+        s,
+        layers,
+    )?
+    let model = move cage_result.model
+    let rules = move cage_result.rules
+    let model_inv = move model.inv
+    let model_batches = move model.batches
+    let model_air: [f32; 3] = [model.air[0u64], model.air[1u64], model.air[2u64]]
+    let model_embedded = model.embedded
+    let model_reinforced = model.reinforced
+    sbslv_Prepared {
+        nodes: cage.nodes.clone()
+        rest: rest.to_vec()
+        patches: move patches
+        influences: move influences
+        has_surface_goal: move has_surface_goal
+        interior: move interior
+        hard: move hard
+        weights: move weights
+        inv_mass: move model_inv
+        batches: move model_batches
+        air: model_air
+        embedded: model_embedded
+        reinforced: model_reinforced
+        rules: move rules
+        incident: move packed
+        settings: move s
+        friction: material.friction
+    }
+}
+
+priv fn sbslv_compute_goals(
+    s: SoftSolver,
+    targets: [[f32; 3]],
+) -> Vec<[f32; 3]> {
+    let goals: Vec<[f32; 3]> = s.nodes.clone()
+    if s.influences.len() == 0u64 {
+        return goals
+    }
+    for bi in 0..s.influences.len() {
+        let b = s.influences[bi]
+        let displacement = ba_cloth_gpu.v3_sub(targets[b.surface], s.rest[b.surface])
+        let add = ba_cloth_gpu.v3_scale(displacement, b.weight)
+        let cur = goals[b.node]
+        goals[b.node] = ba_cloth_gpu.v3_add(cur, add)
+    }
+    if s.patches.len() > 0u64 {
+        let centers: Vec<[f32; 3]> =
+            Vec.filled<[f32; 3]>(goals.len(), [0.0f32, 0.0f32, 0.0f32])
+        for bi in 0..s.influences.len() {
+            let b = s.influences[bi]
+            let cur = centers[b.node]
+            let add = ba_cloth_gpu.v3_scale(targets[b.surface], b.weight)
+            centers[b.node] = ba_cloth_gpu.v3_add(cur, add)
+        }
+        for pi in 0..s.patches.len() {
+            let patch = s.patches[pi]
+            let center = centers[patch.node]
+            let x = ba_cloth_gpu.v3_sub(targets[patch.axes[0u64]], center)
+            let y = ba_cloth_gpu.v3_sub(targets[patch.axes[1u64]], center)
+            let frame_opt = sbslv_basis(x, y)
+            if frame_opt is .Some(frame) {
+                let rotated = ba_cloth_gpu.m3_mul_v3(frame, patch.offset)
+                goals[patch.node] = ba_cloth_gpu.v3_add(center, rotated)
+            }
+        }
+    }
+    if s.interior.len() > 0u64 {
+        let disp: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(goals.len())
+        for i in 0..goals.len() {
+            disp.push(ba_cloth_gpu.v3_sub(goals[i], s.nodes[i]))
+        }
+        let sum = [0.0f32, 0.0f32, 0.0f32]
+        let cnt = 0u64
+        for i in 0..s.has_surface_goal.len() {
+            if s.has_surface_goal[i] {
+                sum = ba_cloth_gpu.v3_add(sum, disp[i])
+                cnt = cnt + 1u64
+            }
+        }
+        let mean = if cnt > 0u64 {
+            ba_cloth_gpu.v3_div_s(sum, cnt.to_f32())
+        } else {
+            [0.0f32, 0.0f32, 0.0f32]
+        }
+        for ii in 0..s.interior.len() {
+            let i = s.interior[ii].0
+            disp[i] = mean
+        }
+        for _ in 0..24u64 {
+            for ii in 0..s.interior.len() {
+                let i = s.interior[ii].0
+                let nbs = s.interior[ii].1
+                if nbs.len() > 0u64 {
+                    let acc = [0.0f32, 0.0f32, 0.0f32]
+                    for j in 0..nbs.len() {
+                        let idx = nbs[j]
+                        acc = ba_cloth_gpu.v3_add(acc, disp[idx])
+                    }
+                    disp[i] = ba_cloth_gpu.v3_div_s(acc, nbs.len().to_f32())
+                }
+            }
+        }
+        for ii in 0..s.interior.len() {
+            let i = s.interior[ii].0
+            goals[i] = ba_cloth_gpu.v3_add(s.nodes[i], disp[i])
+        }
+    }
+    goals
+}
+
+priv fn sbslv_rules_bytes(rules: [Tet]) -> Vec<u8> {
+    let words: Vec<u32> = Vec.with_capacity<u32>(rules.len() * 28u64)
+    for i in 0..rules.len() {
+        let ids = rules[i].ids
+        for j in 0..4u64 {
+            words.push(ids[j])
+        }
+        let inverse = rules[i].inverse
+        for k in 0..3u64 {
+            for j in 0..4u64 {
+                words.push(std.f32.to_bits(inverse[k][j]))
+            }
+        }
+        let lambda = rules[i].lambda
+        for j in 0..4u64 {
+            words.push(std.f32.to_bits(lambda[j]))
+        }
+        let fibres = rules[i].fibres
+        for k in 0..2u64 {
+            for j in 0..4u64 {
+                words.push(std.f32.to_bits(fibres[k][j]))
+            }
+        }
+    }
+    ba_cloth_gpu.words_to_bytes(words.view_of())
+}
+
+priv fn sbslv_incident_bytes(incident: [[u32; 8]]) -> Vec<u8> {
+    let words: Vec<u32> = Vec.with_capacity<u32>(incident.len() * 8u64)
+    for i in 0..incident.len() {
+        let w = incident[i]
+        for j in 0..8u64 {
+            words.push(w[j])
+        }
+    }
+    ba_cloth_gpu.words_to_bytes(words.view_of())
+}
+
+priv fn sbslv_finish_cpu(
+    move p: sbslv_Prepared,
+    initial: [[f32; 3]],
+    move embedding: Vec<Embedding>,
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+) -> SoftSolver fails { ba_cloth_gpu.Error } {
+    let inv_mass_out = move p.inv_mass
+    let tets_out = move p.rules
+    let weights_out = move p.weights
+    let cpu = sbcpu_new(
+        initial,
+        move inv_mass_out,
+        weights_out.view_of(),
+        move tets_out,
+        p.reinforced,
+        move embedding,
+        p.friction,
+        p.settings,
+        body,
+        faces,
+    )?
+    let bytes = sbcpu_bytes(cpu)
+    SoftSolver {
+        bytes: bytes
+        adapter_label: "cpu"
+        backend: sbslv_Backend.Cpu(move cpu)
+        nodes: move p.nodes
+        rest: move p.rest
+        patches: move p.patches
+        influences: move p.influences
+        has_surface_goal: move p.has_surface_goal
+        interior: move p.interior
+        hard: move p.hard
+        queued: Vec.new<Vec<[f32; 3]>>()
+    }
+}
+
+priv fn sbslv_finish_gpu(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    move p: sbslv_Prepared,
+    initial: [[f32; 3]],
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+) -> SoftSolver needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let rules_bytes = sbslv_rules_bytes(p.rules.view_of())
+    let incident_bytes = sbslv_incident_bytes(p.incident.view_of())
+    let p_inv = move p.inv_mass
+    let p_batches = move p.batches
+    let p_air: [f32; 3] = [p.air[0u64], p.air[1u64], p.air[2u64]]
+    let p_embedded = p.embedded
+    let p_reinforced = p.reinforced
+    let model = ba_cloth_gpu.SolverModel {
+        inv: move p_inv
+        batches: move p_batches
+        air: p_air
+        embedded: p_embedded
+        reinforced: p_reinforced
+    }
+    let input = ba_cloth_gpu.SolverInput {
+        model: ba_cloth_gpu.SolverModel {
+            inv: model.inv.clone()
+            batches: model.batches.clone()
+            air: model.air
+            embedded: model.embedded
+            reinforced: model.reinforced
+        }
+        initial: initial.to_vec()
+        pins: p.weights.clone()
+        rules: move rules_bytes
+        incident: move incident_bytes
+    }
+    let gpu = ba_cloth_gpu.Solver.from_model(
+        mut runner,
+        mut cache,
+        model,
+        input,
+        p.settings,
+        body,
+        faces,
+    )?
+    let bytes = gpu.bytes
+    let adapter = ba_cloth_gpu.Solver.adapter(gpu)
+    SoftSolver {
+        bytes: bytes
+        adapter_label: move adapter
+        backend: sbslv_Backend.Gpu(move gpu)
+        nodes: move p.nodes
+        rest: move p.rest
+        patches: move p.patches
+        influences: move p.influences
+        has_surface_goal: move p.has_surface_goal
+        interior: move p.interior
+        hard: move p.hard
+        queued: Vec.new<Vec<[f32; 3]>>()
+    }
+}
+
+priv fn sbslv_build_cpu(
+    cage: Cage,
+    initial: [[f32; 3]],
+    rest: [[f32; 3]],
+    pins: [f32],
+    material: Material,
+    settings: ba_cloth_gpu.Settings,
+    core_depth: f32,
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+    layers: [Reinforcement],
+) -> SoftSolver fails { ba_cloth_gpu.Error } {
+    let p = sbslv_prepare(
+        cage,
+        initial,
+        rest,
+        pins,
+        material,
+        settings,
+        core_depth,
+        layers,
+    )?
+    let embedding = cage.embedding.clone()
+    sbslv_finish_cpu(move p, initial, move embedding, body, faces)?
+}
+
+priv fn sbslv_build_forced(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    cage: Cage,
+    initial: [[f32; 3]],
+    rest: [[f32; 3]],
+    pins: [f32],
+    material: Material,
+    settings: ba_cloth_gpu.Settings,
+    core_depth: f32,
+    force_cpu: bool,
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+    layers: [Reinforcement],
+) -> SoftSolver needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    if force_cpu || graphics.gpu.Gpu.capabilities().max_buffer_size == 0u64 {
+        return sbslv_build_cpu(
+            cage,
+            initial,
+            rest,
+            pins,
+            material,
+            settings,
+            core_depth,
+            body,
+            faces,
+            layers,
+        )?
+    }
+    let p = sbslv_prepare(
+        cage,
+        initial,
+        rest,
+        pins,
+        material,
+        settings,
+        core_depth,
+        layers,
+    )?
+    sbslv_finish_gpu(mut runner, mut cache, move p, initial, body, faces)?
+}
+
+priv fn sbslv_apply_hard(
+    mut s: SoftSolver,
+    mut frames: Vec<Vec<[f32; 3]>>,
+) {
+    let hard_len = s.hard.len()
+    let frame_count = frames.len()
+    let queue_count = s.queued.len()
+    let count = std.num.min(frame_count, queue_count)
+    for qi in 0..count {
+        for k in 0..hard_len {
+            let idx = s.hard[k]
+            let p: [f32; 3] = [
+                s.queued[qi][k][0u64],
+                s.queued[qi][k][1u64],
+                s.queued[qi][k][2u64],
+            ]
+            frames[qi][idx] = p
+        }
+    }
+    s.queued.clear()
+}
+
+pub fn SoftSolver.new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    cage: Cage,
+    rest: [[f32; 3]],
+    pins: [f32],
+    material: Material,
+    settings: ba_cloth_gpu.Settings,
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+) -> SoftSolver needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let initial = cage.nodes.clone()
+    let layers: Vec<Reinforcement> = Vec.new<Reinforcement>()
+    sbslv_build_forced(
+        mut runner,
+        mut cache,
+        cage,
+        initial.view_of(),
+        rest,
+        pins,
+        material,
+        settings,
+        0.0f32,
+        false,
+        body,
+        faces,
+        layers.view_of(),
+    )?
+}
+
+pub fn SoftSolver.with_core_depth(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    cage: Cage,
+    rest: [[f32; 3]],
+    pins: [f32],
+    material: Material,
+    settings: ba_cloth_gpu.Settings,
+    core_depth: f32,
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+) -> SoftSolver needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let initial = cage.nodes.clone()
+    let layers: Vec<Reinforcement> = Vec.new<Reinforcement>()
+    sbslv_build_forced(
+        mut runner,
+        mut cache,
+        cage,
+        initial.view_of(),
+        rest,
+        pins,
+        material,
+        settings,
+        core_depth,
+        false,
+        body,
+        faces,
+        layers.view_of(),
+    )?
+}
+
+pub fn SoftSolver.new_cpu(
+    cage: Cage,
+    rest: [[f32; 3]],
+    pins: [f32],
+    material: Material,
+    settings: ba_cloth_gpu.Settings,
+    core_depth: f32,
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+) -> SoftSolver fails { ba_cloth_gpu.Error } {
+    let initial = cage.nodes.clone()
+    let layers: Vec<Reinforcement> = Vec.new<Reinforcement>()
+    sbslv_build_cpu(
+        cage,
+        initial.view_of(),
+        rest,
+        pins,
+        material,
+        settings,
+        core_depth,
+        body,
+        faces,
+        layers.view_of(),
+    )?
+}
+
+pub fn SoftSolver.from_pose(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    cage: Cage,
+    initial: [[f32; 3]],
+    rest: [[f32; 3]],
+    pins: [f32],
+    material: Material,
+    settings: ba_cloth_gpu.Settings,
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+) -> SoftSolver needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let layers: Vec<Reinforcement> = Vec.new<Reinforcement>()
+    sbslv_build_forced(
+        mut runner,
+        mut cache,
+        cage,
+        initial,
+        rest,
+        pins,
+        material,
+        settings,
+        0.0f32,
+        false,
+        body,
+        faces,
+        layers.view_of(),
+    )?
+}
+
+pub fn SoftSolver.from_pose_cpu(
+    cage: Cage,
+    initial: [[f32; 3]],
+    rest: [[f32; 3]],
+    pins: [f32],
+    material: Material,
+    settings: ba_cloth_gpu.Settings,
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+) -> SoftSolver fails { ba_cloth_gpu.Error } {
+    let layers: Vec<Reinforcement> = Vec.new<Reinforcement>()
+    sbslv_build_cpu(
+        cage,
+        initial,
+        rest,
+        pins,
+        material,
+        settings,
+        0.0f32,
+        body,
+        faces,
+        layers.view_of(),
+    )?
+}
+
+pub fn SoftSolver.reinforced_cpu(
+    cage: Cage,
+    initial: [[f32; 3]],
+    rest: [[f32; 3]],
+    pins: [f32],
+    material: Material,
+    settings: ba_cloth_gpu.Settings,
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+    layers: [Reinforcement],
+) -> SoftSolver fails { ba_cloth_gpu.Error } {
+    sbslv_build_cpu(
+        cage,
+        initial,
+        rest,
+        pins,
+        material,
+        settings,
+        0.0f32,
+        body,
+        faces,
+        layers,
+    )?
+}
+
+pub fn SoftSolver.reinforced(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    cage: Cage,
+    initial: [[f32; 3]],
+    rest: [[f32; 3]],
+    pins: [f32],
+    material: Material,
+    settings: ba_cloth_gpu.Settings,
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+    layers: [Reinforcement],
+    force_cpu: bool,
+) -> SoftSolver needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    sbslv_build_forced(
+        mut runner,
+        mut cache,
+        cage,
+        initial,
+        rest,
+        pins,
+        material,
+        settings,
+        0.0f32,
+        force_cpu,
+        body,
+        faces,
+        layers,
+    )?
+}
+
+pub fn SoftSolver.adapter(s: SoftSolver) -> str {
+    s.adapter_label.clone()
+}
+
+pub fn SoftSolver.capacity(s: SoftSolver) -> u64 {
+    match s.backend {
+        .Gpu(gpu) => ba_cloth_gpu.Solver.capacity(gpu)
+        .Cpu(_) => std.u64.MAX
+    }
+}
+
+pub fn SoftSolver.launch(mut s: SoftSolver) {
+    let old = move s.backend
+    match move old {
+        .Gpu(gpu) => {
+            ba_cloth_gpu.Solver.launch(mut gpu)
+            s.backend = sbslv_Backend.Gpu(move gpu)
+        }
+        .Cpu(cpu) => {
+            sbcpu_launch(mut cpu)
+            s.backend = sbslv_Backend.Cpu(move cpu)
+        }
+    }
+}
+
+pub fn SoftSolver.bind_evaluated(
+    mut s: SoftSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    sources: [ba_cloth_gpu.Collider],
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let old = move s.backend
+    match move old {
+        .Gpu(gpu) => {
+            let res: Result<(), ba_cloth_gpu.Error> = try {
+                ba_cloth_gpu.Solver.bind_evaluated(
+                    mut gpu,
+                    mut runner,
+                    mut cache,
+                    sources,
+                )?
+            }
+            let new_bytes = gpu.bytes
+            s.backend = sbslv_Backend.Gpu(move gpu)
+            match move res {
+                .Ok(_) => {
+                    s.bytes = new_bytes
+                }
+                .Err(e) => fail e
+            }
+        }
+        .Cpu(cpu) => {
+            s.backend = sbslv_Backend.Cpu(move cpu)
+            fail ba_cloth_gpu.err("resident GPU colliders require a GPU adapter")
+        }
+    }
+}
+
+pub fn SoftSolver.bind_colliders(
+    mut s: SoftSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    vertices: [ba_cloth_gpu.BindVertex],
+    initial: [[f32; 16]],
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let old = move s.backend
+    match move old {
+        .Gpu(gpu) => {
+            let res: Result<(), ba_cloth_gpu.Error> = try {
+                ba_cloth_gpu.Solver.bind_colliders(
+                    mut gpu,
+                    mut runner,
+                    mut cache,
+                    vertices,
+                    initial,
+                )?
+            }
+            let new_bytes = gpu.bytes
+            s.backend = sbslv_Backend.Gpu(move gpu)
+            match move res {
+                .Ok(_) => {
+                    s.bytes = new_bytes
+                }
+                .Err(e) => fail e
+            }
+        }
+        .Cpu(cpu) => {
+            s.backend = sbslv_Backend.Cpu(move cpu)
+            fail ba_cloth_gpu.err("skinned GPU colliders require a GPU adapter")
+        }
+    }
+}
+
+pub fn SoftSolver.enqueue(
+    mut s: SoftSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    targets: [[f32; 3]],
+    body: [[f32; 3]],
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let empty: Vec<[f32; 16]> = Vec.new<[f32; 16]>()
+    s.enqueue_palette(
+        mut runner,
+        mut cache,
+        targets,
+        body,
+        empty.view_of(),
+    )?
+}
+
+pub fn SoftSolver.enqueue_palette(
+    mut s: SoftSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    targets: [[f32; 3]],
+    body: [[f32; 3]],
+    palette: [[f32; 16]],
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let _ = cache
+    ba_cloth_gpu.check_points(targets, s.rest.len())?
+    let goals = sbslv_compute_goals(s, targets)
+    let old = move s.backend
+    match move old {
+        .Gpu(gpu) => {
+            let res: Result<(), ba_cloth_gpu.Error> = try {
+                ba_cloth_gpu.Solver.enqueue_palette(
+                    mut gpu,
+                    mut runner,
+                    goals.view_of(),
+                    body,
+                    palette,
+                )?
+            }
+            s.backend = sbslv_Backend.Gpu(move gpu)
+            match move res {
+                .Ok(_) => {}
+                .Err(e) => fail e
+            }
+        }
+        .Cpu(cpu) => {
+            let res: Result<(), ba_cloth_gpu.Error> = if palette.len() > 0u64 {
+                Result<(), ba_cloth_gpu.Error>.Err(ba_cloth_gpu.err(
+                    "unexpected collider palette",
+                ))
+            } else {
+                try {
+                    sbcpu_enqueue(mut cpu, goals.view_of(), body)?
+                }
+            }
+            s.backend = sbslv_Backend.Cpu(move cpu)
+            match move res {
+                .Ok(_) => {}
+                .Err(e) => fail e
+            }
+        }
+    }
+    let frame: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(s.hard.len())
+    for hi in 0..s.hard.len() {
+        let idx = s.hard[hi]
+        let tp = targets[idx]
+        frame.push([tp[0u64], tp[1u64], tp[2u64]])
+    }
+    s.queued.push(move frame)
+}
+
+pub fn SoftSolver.drain(
+    mut s: SoftSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+) -> Vec<Vec<[f32; 3]>> needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let _ = cache
+    let old = move s.backend
+    let frames: Vec<Vec<[f32; 3]>> = match move old {
+        .Gpu(gpu) => {
+            let res: Result<Vec<Vec<[f32; 3]>>, ba_cloth_gpu.Error> = try {
+                ba_cloth_gpu.Solver.drain(mut gpu, mut runner)?
+            }
+            let remaining = ba_cloth_gpu.Solver.pending(gpu)
+            s.backend = sbslv_Backend.Gpu(move gpu)
+            match move res {
+                .Ok(f) => f
+                .Err(e) => {
+                    if remaining == 0u64 {
+                        s.queued.clear()
+                    }
+                    fail e
+                }
+            }
+        }
+        .Cpu(cpu) => {
+            let f = sbcpu_drain(mut cpu)
+            s.backend = sbslv_Backend.Cpu(move cpu)
+            f
+        }
+    }
+    sbslv_apply_hard(mut s, mut frames)
+    frames
+}
+
+pub fn SoftSolver.advance(
+    mut s: SoftSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    targets: [[f32; 3]],
+    body: [[f32; 3]],
+) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    if !s.queued.is_empty() {
+        fail ba_cloth_gpu.err("drain pending soft-body frames first")
+    }
+    s.enqueue(mut runner, mut cache, targets, body)?
+    let frames = s.drain(mut runner, mut cache)?
+    frames[0u64].clone()
+}
+
+pub fn SoftSolver.destroy(
+    move s: SoftSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+) needs { graphics.gpu.Gpu } {
+    let _ = cache
+    match move s.backend {
+        .Gpu(gpu) => ba_cloth_gpu.Solver.destroy(move gpu, mut runner)
+        .Cpu(_) => {}
+    }
+}
+
+pub fn SoftSolver.enqueue_cpu(
+    mut s: SoftSolver,
+    targets: [[f32; 3]],
+    body: [[f32; 3]],
+) fails { ba_cloth_gpu.Error } {
+    ba_cloth_gpu.check_points(targets, s.rest.len())?
+    let goals = sbslv_compute_goals(s, targets)
+    let old = move s.backend
+    match move old {
+        .Gpu(gpu) => {
+            s.backend = sbslv_Backend.Gpu(move gpu)
+            fail ba_cloth_gpu.err("CPU soft-body backend required")
+        }
+        .Cpu(cpu) => {
+            let res: Result<(), ba_cloth_gpu.Error> = try {
+                sbcpu_enqueue(mut cpu, goals.view_of(), body)?
+            }
+            s.backend = sbslv_Backend.Cpu(move cpu)
+            match move res {
+                .Ok(_) => {}
+                .Err(e) => fail e
+            }
+        }
+    }
+    let frame: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(s.hard.len())
+    for hi in 0..s.hard.len() {
+        let idx = s.hard[hi]
+        let tp = targets[idx]
+        frame.push([tp[0u64], tp[1u64], tp[2u64]])
+    }
+    s.queued.push(move frame)
+}
+
+pub fn SoftSolver.drain_cpu(
+    mut s: SoftSolver,
+) -> Vec<Vec<[f32; 3]>> {
+    let old = move s.backend
+    match move old {
+        .Gpu(gpu) => {
+            s.backend = sbslv_Backend.Gpu(move gpu)
+            let empty: Vec<Vec<[f32; 3]>> = Vec.new<Vec<[f32; 3]>>()
+            empty
+        }
+        .Cpu(cpu) => {
+            let frames = sbcpu_drain(mut cpu)
+            s.backend = sbslv_Backend.Cpu(move cpu)
+            sbslv_apply_hard(mut s, mut frames)
+            frames
+        }
+    }
+}
+
+pub fn SoftSolver.advance_cpu(
+    mut s: SoftSolver,
+    targets: [[f32; 3]],
+    body: [[f32; 3]],
+) -> Vec<[f32; 3]> fails { ba_cloth_gpu.Error } {
+    if !s.queued.is_empty() {
+        fail ba_cloth_gpu.err("drain pending soft-body frames first")
+    }
+    s.enqueue_cpu(targets, body)?
+    let frames = s.drain_cpu()
+    if frames.len() == 0u64 {
+        fail ba_cloth_gpu.err("CPU soft-body backend required")
+    }
+    frames[0u64].clone()
+}

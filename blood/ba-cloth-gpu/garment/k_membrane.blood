@@ -1,0 +1,872 @@
+namespace ba_cloth_gpu.garment
+
+// membrane.wgsl: in-plane tension, compression and shear of the cloth threads.
+// Ported 1:1 from crates/ba-cloth-gpu/src/garment/membrane.wgsl (+ membrane.rs
+// constants ROOM=160, ROOM_VERTICES=112, WIDTH=32, SWEEPS=2, MAX_SWEEPS=16,
+// HOT_FACTOR=1.5).
+//
+// Slot map (PrParams unified UBO):
+//   solve: RO_U32(0) patches, RO_U32(1) ids, RO_U32(2) rounds, RO_U32(3) triangles,
+//          RO_U32(4) copy_starts, RO_U32(5) copies; RO_F32(0) fabrics, RO_F32(1) loads,
+//          RO_F32(2) ways_before; RW_F32(0) x, RW_F32(1) origin, RW_F32(2) settle_out,
+//          RW_F32(4) ways_out, RW_F32(5) totals, RW_F32(6) cached_val,
+//          RW_F32(7) cached_frame; uniform 0..15 Substep, 16..19 Stage
+//          (x, y, patch count, 0).
+//   merge: RO_U32(0) merge_starts, RO_U32(1) merge_copies, RO_F32(0) merge_before,
+//          RW_F32(4) merge_out; uniform 0..15 Substep.
+//   border: RW_F32(0) x, RW_F32(4) merged_ways, RW_F32(5) border_totals;
+//          RO_U32(0) border_items, RO_U32(2) flats; RO_F32(0) border_fabrics,
+//          RO_F32(1) cached_val_in; uniform 0..15 Substep, 16..19 BorderRange.
+//   settle: RW_F32(0) x, RW_F32(3) repair, RW_F32(4) moved_by_pull;
+//          RO_U32(0) fan_starts, RO_U32(1) fans, RO_U32(2) flats;
+//          RO_F32(0) pulled, RO_F32(1) cached_val_in, RO_F32(2) cached_frame_in,
+//          RO_F32(3) ways_in; uniform 0..15 Substep.
+//   settle_direct: RW_F32(0) x, RW_F32(3) repair, RW_F32(4) sd_moved;
+//          RO_U32(0) merge_starts, RO_U32(1) merge_copies; RO_F32(0) merge_before,
+//          RO_F32(1) sd_settle; uniform 0..15 Substep.
+//
+// Pull layout in storage (array<Pull>): 32 bytes = 8 words, weft at words 0..2,
+// warp at words 4..6 (vec3f alignment 16, matches Rust [V; 2]).
+// Flat layout: 16 words, ids 0..2, area 3, gradients 4..7, turns 8..10,
+// material 11, give 12..15.
+// Triangle layout: 12 words, corners 0, material 1, id 2, pad 3, gradients 4..7,
+// turns 8..10, pad_turns 11.
+// Patch layout: 5 words (vertices, vertex_count, rounds, round_count, triangles).
+// Fabric layout: 8 words (compliance 0..3, limits 4..7). Copy layout: 4 words.
+
+priv const kmb_ROOM: u32 = 160u32
+priv const kmb_ROOM_VERTICES: u32 = 112u32
+priv const kmb_WIDTH: u32 = 32u32
+priv const kmb_SWEEPS: u32 = 2u32
+priv const kmb_MAX_SWEEPS: u32 = 16u32
+priv const kmb_HOT_FACTOR: f32 = 1.5f32
+priv const kmb_NO_COPY: u32 = 0xffffffffu32
+
+priv struct kmb_Vertex {
+    priv start: S4
+    priv way: S3
+}
+
+priv struct kmb_Relaxed {
+    priv more_weft: S3
+    priv more_warp: S3
+    priv over: graphics.shaders.Bool
+}
+
+// corners(packed): three 8-bit local vertex indices, bits 24..32 material.
+priv fn kmb_corners(packed: graphics.shaders.Uint) -> U3 needs { graphics.shaders.ComputeBuild } {
+    u3(
+        packed.shr(su(0u32)).bit_and(su(255u32)),
+        packed.shr(su(8u32)).bit_and(su(255u32)),
+        packed.shr(su(16u32)).bit_and(su(255u32)),
+    )
+}
+
+// Sum of the ways of every copy of vertex i in the previous patch layout.
+priv fn kmb_merged(i: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let start = ro_u(4u32, i)
+    let end = ro_u(4u32, i.add(su(1u32)))
+    let acc = l3_new(s3_zero())
+    let k = graphics.shaders.local_u32(start)
+    graphics.shaders.begin_while(|| { k.get().lt(end) }, std.u32.MAX)
+        let c = ro_u(5u32, k.get())
+        l3_set(acc, s3_add(l3_get(acc), ro_s3(2u32, c.mul(su(4u32)))))
+        k.set(k.get().add(su(1u32)))
+    graphics.shaders.end_while()
+    l3_get(acc)
+}
+
+priv fn kmb_pick3(v: S3, i: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s_select(
+        i.eq(su(0u32)),
+        v.x,
+        s_select(i.eq(su(1u32)), v.y, v.z),
+    )
+}
+
+// Shared Vertex storage: 8 words per vertex (start 0..3, way 4..6, pad 7).
+priv fn kmb_sh_vertex_load(buf: graphics.shaders.SharedF32, vi: graphics.shaders.Uint) -> kmb_Vertex needs { graphics.shaders.ComputeBuild } {
+    let b = vi.mul(su(8u32))
+    kmb_Vertex {
+        start: s4(buf.load(b), buf.load(b.add(su(1u32))), buf.load(b.add(su(2u32))), buf.load(b.add(su(3u32)))),
+        way: s3(buf.load(b.add(su(4u32))), buf.load(b.add(su(5u32))), buf.load(b.add(su(6u32)))),
+    }
+}
+
+priv fn kmb_sh_vertex_store(buf: graphics.shaders.SharedF32, vi: graphics.shaders.Uint, v: kmb_Vertex) needs { graphics.shaders.ComputeBuild } {
+    let b = vi.mul(su(8u32))
+    buf.store(b, v.start.x)
+    buf.store(b.add(su(1u32)), v.start.y)
+    buf.store(b.add(su(2u32)), v.start.z)
+    buf.store(b.add(su(3u32)), v.start.w)
+    buf.store(b.add(su(4u32)), v.way.x)
+    buf.store(b.add(su(5u32)), v.way.y)
+    buf.store(b.add(su(6u32)), v.way.z)
+}
+
+priv fn kmb_sh_way(buf: graphics.shaders.SharedF32, vi: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let b = vi.mul(su(8u32)).add(su(4u32))
+    s3(buf.load(b), buf.load(b.add(su(1u32))), buf.load(b.add(su(2u32))))
+}
+
+priv fn kmb_sh_set_way(buf: graphics.shaders.SharedF32, vi: graphics.shaders.Uint, way: S3) needs { graphics.shaders.ComputeBuild } {
+    let b = vi.mul(su(8u32)).add(su(4u32))
+    buf.store(b, way.x)
+    buf.store(b.add(su(1u32)), way.y)
+    buf.store(b.add(su(2u32)), way.z)
+}
+
+priv fn kmb_sh_add_start(buf: graphics.shaders.SharedF32, vi: graphics.shaders.Uint, d: S3) needs { graphics.shaders.ComputeBuild } {
+    let b = vi.mul(su(8u32))
+    buf.store(b, buf.load(b).add(d.x))
+    buf.store(b.add(su(1u32)), buf.load(b.add(su(1u32))).add(d.y))
+    buf.store(b.add(su(2u32)), buf.load(b.add(su(2u32))).add(d.z))
+}
+
+priv fn kmb_sh_add_way(buf: graphics.shaders.SharedF32, vi: graphics.shaders.Uint, d: S3) needs { graphics.shaders.ComputeBuild } {
+    let b = vi.mul(su(8u32)).add(su(4u32))
+    buf.store(b, buf.load(b).add(d.x))
+    buf.store(b.add(su(1u32)), buf.load(b.add(su(1u32))).add(d.y))
+    buf.store(b.add(su(2u32)), buf.load(b.add(su(2u32))).add(d.z))
+}
+
+// Strain rebuilt from the cached start-of-substep value, frame and slope.
+priv fn kmb_restore_strain(value: S3, warp: S3, weft: S3, slope: graphics.shaders.Scalar) -> KgmStrain needs { graphics.shaders.ComputeBuild } {
+    let sine = s3_dot(weft, warp).clamp(sf(-0.9999f32), sf(0.9999f32))
+    let by_weft = s3_scale(
+        s3_sub(warp, s3_scale(weft, sine)),
+        slope.div(value.y.add(sf(1.0f32)).max(sf(1e-6f32))),
+    )
+    let by_warp = s3_scale(
+        s3_sub(weft, s3_scale(warp, sine)),
+        slope.div(value.x.add(sf(1.0f32)).max(sf(1e-6f32))),
+    )
+    KgmStrain {
+        value: value,
+        warp: warp,
+        weft: weft,
+        by_weft: by_weft,
+        by_warp: by_warp,
+        slope: slope,
+    }
+}
+
+// Coupled two-sided active-set correction for warp and weft strain in [-lim, lim],
+// keeping the shear row satisfied via its Schur complement (k_shear = rate / s_zz).
+priv fn kmb_clamp_coupled(after: S2, lim: S2, yy: graphics.shaders.Scalar, xx: graphics.shaders.Scalar, wf: graphics.shaders.Scalar, ws: graphics.shaders.Scalar, fs: graphics.shaders.Scalar, k_shear: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let out = l3_new(s3_zero())
+    let goal = l2_new(s2_clamp(after, s2_neg(lim), lim))
+    let over = s2_sub(after, l2_get(goal))
+    graphics.shaders.begin_if(over.x.eq(sf(0.0f32)).and(over.y.eq(sf(0.0f32))).not())
+        let hyy = yy.sub(k_shear.mul(ws).mul(ws))
+        let hxx = xx.sub(k_shear.mul(fs).mul(fs))
+        let hwf = wf.sub(k_shear.mul(ws).mul(fs))
+        let top = hyy.max(hxx)
+        graphics.shaders.begin_if(top.gt(sf(1e-30f32)))
+            let lo = sf(1e-4f32).mul(top).max(sf(1e-30f32))
+            let can_y = hyy.gt(lo)
+            let can_x = hxx.gt(lo)
+            graphics.shaders.begin_if(can_y.or(can_x))
+                graphics.shaders.begin_if(can_y.not())
+                    let dy = s_select(s_ne(over.y, sf(0.0f32)), over.y.neg().div(hxx), sf(0.0f32))
+                    l3_set(out, s3(sf(0.0f32), dy, k_shear.neg().mul(fs).mul(dy)))
+                graphics.shaders.begin_else()
+                    graphics.shaders.begin_if(can_x.not())
+                        let dx = s_select(s_ne(over.x, sf(0.0f32)), over.x.neg().div(hyy), sf(0.0f32))
+                        l3_set(out, s3(dx, sf(0.0f32), k_shear.neg().mul(ws).mul(dx)))
+                    graphics.shaders.begin_else()
+                        let sy = hyy
+                        let sx = hxx
+                        let side_x = graphics.shaders.local_f32(s_select(over.x.gt(sf(0.0f32)), sf(1.0f32), sf(-1.0f32)))
+                        let side_y = graphics.shaders.local_f32(s_select(over.y.gt(sf(0.0f32)), sf(1.0f32), sf(-1.0f32)))
+                        let dp = l2_new(s2_zero())
+                        let finished = graphics.shaders.local_bool(sb(false))
+                        graphics.shaders.begin_if(over.y.eq(sf(0.0f32)))
+                            let dx = over.x.neg().div(sy)
+                            let ny = after.y.add(hwf.mul(dx))
+                            graphics.shaders.begin_if(ny.abs().le(lim.y))
+                                l2_set(dp, s2(dx, sf(0.0f32)))
+                                let dv = l2_get(dp)
+                                l3_set(out, s3(dv.x, dv.y, k_shear.neg().mul(ws.mul(dv.x).add(fs.mul(dv.y)))))
+                                finished.set(sb(true))
+                            graphics.shaders.begin_else()
+                                let g0 = l2_get(goal)
+                                l2_set(goal, s2(g0.x, ny.clamp(lim.y.neg(), lim.y)))
+                                side_y.set(s_select(ny.gt(sf(0.0f32)), sf(1.0f32), sf(-1.0f32)))
+                            graphics.shaders.end_if()
+                        graphics.shaders.begin_else()
+                            graphics.shaders.begin_if(over.x.eq(sf(0.0f32)))
+                                let dy = over.y.neg().div(sx)
+                                let nx = after.x.add(hwf.mul(dy))
+                                graphics.shaders.begin_if(nx.abs().le(lim.x))
+                                    l2_set(dp, s2(sf(0.0f32), dy))
+                                    let dv = l2_get(dp)
+                                    l3_set(out, s3(dv.x, dv.y, k_shear.neg().mul(ws.mul(dv.x).add(fs.mul(dv.y)))))
+                                    finished.set(sb(true))
+                                graphics.shaders.begin_else()
+                                    let g0 = l2_get(goal)
+                                    l2_set(goal, s2(nx.clamp(lim.x.neg(), lim.x), g0.y))
+                                    side_x.set(s_select(nx.gt(sf(0.0f32)), sf(1.0f32), sf(-1.0f32)))
+                                graphics.shaders.end_if()
+                            graphics.shaders.end_if()
+                        graphics.shaders.end_if()
+                        graphics.shaders.begin_if(finished.get().not())
+                            let iy = s_rsqrt(sy)
+                            let ix = s_rsqrt(sx)
+                            let c = hwf.mul(iy).mul(ix)
+                            let det = sf(1.0f32).sub(c.mul(c))
+                            let rhs = s2_sub(l2_get(goal), after)
+                            graphics.shaders.begin_if(det.gt(sf(1e-2f32)))
+                                let inv_det = sf(1.0f32).div(det)
+                                let ry = rhs.x.mul(iy)
+                                let rx = rhs.y.mul(ix)
+                                l2_set(dp, s2_scale(
+                                    s2(ry.sub(c.mul(rx)).mul(iy), rx.sub(c.mul(ry)).mul(ix)),
+                                    inv_det,
+                                ))
+                                graphics.shaders.begin_if(l2_get(dp).x.mul(side_x.get()).gt(sf(0.0f32)))
+                                    let dy = rhs.y.div(sx)
+                                    let nx = after.x.add(hwf.mul(dy))
+                                    graphics.shaders.begin_if(nx.abs().le(lim.x))
+                                        l2_set(dp, s2(sf(0.0f32), dy))
+                                    graphics.shaders.begin_else()
+                                        let ry2 = nx.clamp(lim.x.neg(), lim.x).sub(after.x).mul(iy)
+                                        l2_set(dp, s2_scale(
+                                            s2(ry2.sub(c.mul(rx)).mul(iy), rx.sub(c.mul(ry2)).mul(ix)),
+                                            inv_det,
+                                        ))
+                                    graphics.shaders.end_if()
+                                graphics.shaders.begin_else()
+                                    graphics.shaders.begin_if(l2_get(dp).y.mul(side_y.get()).gt(sf(0.0f32)))
+                                        let dx = rhs.x.div(sy)
+                                        let ny = after.y.add(hwf.mul(dx))
+                                        graphics.shaders.begin_if(ny.abs().le(lim.y))
+                                            l2_set(dp, s2(dx, sf(0.0f32)))
+                                        graphics.shaders.begin_else()
+                                            let rx2 = ny.clamp(lim.y.neg(), lim.y).sub(after.y).mul(ix)
+                                            l2_set(dp, s2_scale(
+                                                s2(ry.sub(c.mul(rx2)).mul(iy), rx2.sub(c.mul(ry)).mul(ix)),
+                                                inv_det,
+                                            ))
+                                        graphics.shaders.end_if()
+                                    graphics.shaders.end_if()
+                                graphics.shaders.end_if()
+                            graphics.shaders.begin_else()
+                                l2_set(dp, s2_scale(s2(rhs.x.div(sy), rhs.y.div(sx)), sf(0.5f32)))
+                            graphics.shaders.end_if()
+                            let d = l2_get(dp)
+                            l3_set(out, s3(d.x, d.y, k_shear.neg().mul(ws.mul(d.x).add(fs.mul(d.y)))))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    l3_get(out)
+}
+
+// One triangle relax step. comp/lims are the triangle material's Fabric fields.
+priv fn kmb_relax_tri(a: kmb_Vertex, b: kmb_Vertex, c: kmb_Vertex, g: S4, before: S3, comp: S4, lims: S4, held: KgmPull) -> kmb_Relaxed needs { graphics.shaders.ComputeBuild } {
+    let mass = s3(a.start.w, b.start.w, c.start.w)
+    let az = s4_xyz(a.start)
+    let bz = s4_xyz(b.start)
+    let cz = s4_xyz(c.start)
+    let bp = s3_add(s3_sub(bz, az), s3_sub(b.way, a.way))
+    let cp = s3_add(s3_sub(cz, az), s3_sub(c.way, a.way))
+    let s = kgm_strain(s3_zero(), bp, cp, g)
+    let gx = s3(g.x.neg().sub(g.z), g.x, g.z)
+    let gy = s3(g.y.neg().sub(g.w), g.y, g.w)
+    let xx = s3_dot(mass, s3_mul(gx, gx))
+    let yy = s3_dot(mass, s3_mul(gy, gy))
+    let xy = s3_dot(mass, s3_mul(gx, gy))
+    let bent = s2(s3_dot(s.by_warp, s.by_warp), s3_dot(s.by_weft, s.by_weft))
+    let ss = xx.mul(bent.y).add(yy.mul(bent.x)).add(sf(2.0f32).mul(xy).mul(s3_dot(s.by_weft, s.by_warp)))
+    let wf = xy.mul(s3_dot(s.warp, s.weft))
+    let ws = xy.mul(s3_dot(s.warp, s.by_weft))
+    let fs = xy.mul(s3_dot(s.weft, s.by_warp))
+    let inv_dt = p_f(6u32)
+    let give = s4_scale(comp, sf(2.0f32).mul(g.x.mul(g.w).sub(g.y.mul(g.z)).abs()).mul(inv_dt).mul(inv_dt))
+    let lag = lims.z.mul(inv_dt)
+    let rate = sf(1.0f32).add(lag)
+    let lim = s2(lims.x, lims.y)
+    let bent_sum = bent.x.add(bent.y)
+    let total = s3(
+        s3_dot(held.warp, s.warp),
+        s3_dot(held.weft, s.weft),
+        s_select(
+            bent_sum.gt(sf(1e-20f32)),
+            s3_dot(held.warp, s.by_warp).add(s3_dot(held.weft, s.by_weft)).div(bent_sum.max(sf(1e-20f32))),
+            sf(0.0f32),
+        ),
+    )
+    let elastic_xy = s2_clamp(
+        s2(give.x.mul(total.x).add(give.z.mul(total.y)), give.z.mul(total.x).add(give.y.mul(total.y))),
+        s2_neg(lim),
+        lim,
+    )
+    let left = s3_sub(
+        s3_sub(s3_scale(before, lag), s3_scale(s.value, rate)),
+        s3(elastic_xy.x, elastic_xy.y, give.w.mul(total.z)),
+    )
+    let s_zz = rate.mul(ss).add(give.w)
+    let c0 = s3(rate.mul(yy).add(give.x), rate.mul(wf).add(give.z), rate.mul(ws))
+    let c1 = s3(rate.mul(wf).add(give.z), rate.mul(xx).add(give.y), rate.mul(fs))
+    let c2 = s3(rate.mul(ws), rate.mul(fs), s_zz)
+    let system = sm3_from_cols(c0, c1, c2)
+    let sv = s2(s.value.x, s.value.y)
+    let absv = s2_abs(sv)
+    let lim_hot = s2_scale(lim, sf(kmb_HOT_FACTOR))
+    let was_over = absv.x.gt(lim_hot.x).or(absv.y.gt(lim_hot.y))
+    let scale = c0.x.max(c1.y.max(c2.z))
+    let inv_scale = sf(1.0f32).div(scale.max(sf(1e-30f32)))
+    let push_l = l3_new(kgm_solve3(sm3_scale(system, inv_scale), s3_scale(left, inv_scale)))
+    let psh0 = l3_get(push_l)
+    let after = s2_add(
+        sv,
+        s2(
+            yy.mul(psh0.x).add(wf.mul(psh0.y)).add(ws.mul(psh0.z)),
+            wf.mul(psh0.x).add(xx.mul(psh0.y)).add(fs.mul(psh0.z)),
+        ),
+    )
+    let abs_after = s2_abs(after)
+    graphics.shaders.begin_if(abs_after.x.gt(lim.x).or(abs_after.y.gt(lim.y)))
+        let k_shear = s_select(s_zz.gt(sf(1e-30f32)), rate.div(s_zz.max(sf(1e-30f32))), sf(0.0f32))
+        l3_set(push_l, s3_add(l3_get(push_l), kmb_clamp_coupled(after, lim, yy, xx, wf, ws, fs, k_shear)))
+    graphics.shaders.end_if()
+    let push = l3_get(push_l)
+    let next = s3_add(total, push)
+    let along = kgm_pull_of(push, s)
+    let aim = kgm_pull_of(next, s)
+    let shear_k = next.z.abs().mul(s.slope)
+    let lw = s.value.x.add(sf(1.0f32)).max(sf(1e-3f32))
+    let lu = s.value.y.add(sf(1.0f32)).max(sf(1e-3f32))
+    let inv_rw = s_select(
+        next.x.le(sf(0.0f32)),
+        sf(1.0f32).div(sf(1.0f32).add(next.x.neg().add(shear_k).mul(yy).div(lw))),
+        sf(0.0f32),
+    )
+    let inv_rf = s_select(
+        next.y.le(sf(0.0f32)),
+        sf(1.0f32).div(sf(1.0f32).add(next.y.neg().add(shear_k).mul(xx).div(lu))),
+        sf(0.0f32),
+    )
+    let more_warp_l = l3_new(s3_add(along.warp, s3_scale(s3_sub(s3_sub(aim.warp, held.warp), along.warp), inv_rw)))
+    let more_weft_l = l3_new(s3_add(along.weft, s3_scale(s3_sub(s3_sub(aim.weft, held.weft), along.weft), inv_rf)))
+    let du = s3_add(s3_scale(l3_get(more_weft_l), xx), s3_scale(l3_get(more_warp_l), xy))
+    let dw = s3_add(s3_scale(l3_get(more_weft_l), xy), s3_scale(l3_get(more_warp_l), yy))
+    let post = s2_add(sv, s2(s3_dot(s.warp, dw), s3_dot(s.weft, du)))
+    let abs_post = s2_abs(post)
+    graphics.shaders.begin_if(abs_post.x.gt(lim.x).or(abs_post.y.gt(lim.y)))
+        let k_shear = s_select(s_zz.gt(sf(1e-30f32)), rate.div(s_zz.max(sf(1e-30f32))), sf(0.0f32))
+        let fix = kgm_pull_of(kmb_clamp_coupled(post, lim, yy, xx, wf, ws, fs, k_shear), s)
+        l3_set(more_weft_l, s3_add(l3_get(more_weft_l), fix.weft))
+        l3_set(more_warp_l, s3_add(l3_get(more_warp_l), fix.warp))
+    graphics.shaders.end_if()
+    kmb_Relaxed {
+        more_weft: l3_get(more_weft_l),
+        more_warp: l3_get(more_warp_l),
+        over: was_over,
+    }
+}
+
+// relax(index, slot, check_hot) for the solve patch sweep.
+priv fn kmb_relax(index: graphics.shaders.Uint, slot: graphics.shaders.Uint, check_hot: graphics.shaders.Bool, sh_verts: graphics.shaders.SharedF32, sh_grad: graphics.shaders.SharedF32, sh_before: graphics.shaders.SharedF32, sh_corners: graphics.shaders.SharedU32, sh_pad: graphics.shaders.SharedU32, sh_pulls: graphics.shaders.SharedF32, sh_hot: graphics.shaders.SharedU32) needs { graphics.shaders.ComputeBuild } {
+    let pad = sh_pad.load(slot)
+    graphics.shaders.begin_if(pad.eq(su(0u32)))
+        let gb = slot.mul(su(4u32))
+        let g = s4(sh_grad.load(gb), sh_grad.load(gb.add(su(1u32))), sh_grad.load(gb.add(su(2u32))), sh_grad.load(gb.add(su(3u32))))
+        let corners = sh_corners.load(slot)
+        let at = kmb_corners(corners)
+        let a = kmb_sh_vertex_load(sh_verts, at.x)
+        let b = kmb_sh_vertex_load(sh_verts, at.y)
+        let c = kmb_sh_vertex_load(sh_verts, at.z)
+        let mass = s3(a.start.w, b.start.w, c.start.w)
+        let mass_zero = mass.x.eq(sf(0.0f32)).and(mass.y.eq(sf(0.0f32))).and(mass.z.eq(sf(0.0f32)))
+        graphics.shaders.begin_if(mass_zero.not())
+            let mat_l = graphics.shaders.local_u32(corners.shr(su(24u32)))
+            graphics.shaders.begin_if(mat_l.get().eq(su(255u32)))
+                mat_l.set(ro_u(3u32, index.mul(su(12u32)).add(su(1u32))))
+            graphics.shaders.end_if()
+            let pab = slot.mul(su(6u32))
+            let held = KgmPull {
+                weft: s3(sh_pulls.load(pab), sh_pulls.load(pab.add(su(1u32))), sh_pulls.load(pab.add(su(2u32)))),
+                warp: s3(sh_pulls.load(pab.add(su(3u32))), sh_pulls.load(pab.add(su(4u32))), sh_pulls.load(pab.add(su(5u32)))),
+            }
+            let bb = slot.mul(su(3u32))
+            let before = s3(sh_before.load(bb), sh_before.load(bb.add(su(1u32))), sh_before.load(bb.add(su(2u32))))
+            let fb = mat_l.get().mul(su(8u32))
+            let comp = ro_s4(0u32, fb)
+            let lims = ro_s4(0u32, fb.add(su(4u32)))
+            let r = kmb_relax_tri(a, b, c, g, before, comp, lims, held)
+            graphics.shaders.begin_if(check_hot.and(r.over))
+                sh_hot.atomic_store(su(0u32), su(1u32))
+            graphics.shaders.end_if()
+            let f = s3_add(held.weft, r.more_weft)
+            let w = s3_add(held.warp, r.more_warp)
+            sh_pulls.store(pab, f.x)
+            sh_pulls.store(pab.add(su(1u32)), f.y)
+            sh_pulls.store(pab.add(su(2u32)), f.z)
+            sh_pulls.store(pab.add(su(3u32)), w.x)
+            sh_pulls.store(pab.add(su(4u32)), w.y)
+            sh_pulls.store(pab.add(su(5u32)), w.z)
+            let gx = s3(g.x.neg().sub(g.z), g.x, g.z)
+            let gy = s3(g.y.neg().sub(g.w), g.y, g.w)
+            let wa = s3_add(a.way, s3_scale(s3_add(s3_scale(r.more_weft, gx.x), s3_scale(r.more_warp, gy.x)), mass.x))
+            let wb = s3_add(b.way, s3_scale(s3_add(s3_scale(r.more_weft, gx.y), s3_scale(r.more_warp, gy.y)), mass.y))
+            let wc = s3_add(c.way, s3_scale(s3_add(s3_scale(r.more_weft, gx.z), s3_scale(r.more_warp, gy.z)), mass.z))
+            kmb_sh_set_way(sh_verts, at.x, wa)
+            kmb_sh_set_way(sh_verts, at.y, wb)
+            kmb_sh_set_way(sh_verts, at.z, wc)
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+}
+
+// settle_vertex for the settle kernel: x RW_F32(0), repair RW_F32(3),
+// fan_starts RO_U32(0), fans RO_U32(1), flats RO_U32(2), pulled RO_F32(0),
+// cached_val_in RO_F32(1), cached_frame_in RO_F32(2), moved_by_pull RW_F32(4).
+priv fn kmb_settle_vertex(vi: graphics.shaders.Uint, at: S4, way: S3) needs { graphics.shaders.ComputeBuild } {
+    let w = at.w
+    let (np, rp) = core_shift(at, way)
+    let rb = vi.mul(su(4u32))
+    rw_f_set_s4(0u32, rb, np)
+    let rv0 = rw_f_s4(3u32, rb)
+    rw_f_set_s4(3u32, rb, s4(
+        rv0.x.add(rp.x),
+        rv0.y.add(rp.y),
+        rv0.z.add(rp.z),
+        rv0.w,
+    ))
+    let sum_l = l3_new(s3_zero())
+    let all_l = l3_new(s3_zero())
+    let fs0 = ro_u(0u32, vi)
+    let fe = ro_u(0u32, vi.add(su(1u32)))
+    let k = graphics.shaders.local_u32(fs0)
+    graphics.shaders.begin_while(|| { k.get().lt(fe) }, std.u32.MAX)
+        let fan = ro_u(1u32, k.get())
+        let corner = fan.bit_and(su(3u32))
+        let t = fan.shr(su(2u32))
+        let g = ro_us4(2u32, t.mul(su(16u32)).add(su(4u32)))
+        let ov = ro_s4(1u32, t.mul(su(4u32)))
+        let fi = t.mul(su(8u32))
+        let ow = ro_s4(2u32, fi)
+        let o_weft = ro_s4(2u32, fi.add(su(4u32)))
+        let st = kmb_restore_strain(s4_xyz(ov), s4_xyz(ow), s4_xyz(o_weft), ov.w)
+        let p = KgmPull {
+            weft: ro_s3(0u32, t.mul(su(8u32))),
+            warp: ro_s3(0u32, t.mul(su(8u32)).add(su(4u32))),
+        }
+        let push = kgm_push_of(p, st)
+        let gx = s3(g.x.neg().sub(g.z), g.x, g.z)
+        let gy = s3(g.y.neg().sub(g.w), g.y, g.w)
+        let gxc = kmb_pick3(gx, corner)
+        let gyc = kmb_pick3(gy, corner)
+        l3_set(all_l, s3_add(l3_get(all_l), s3_add(s3_scale(p.weft, gxc), s3_scale(p.warp, gyc))))
+        let sst = kgm_pull_of(push, st)
+        let fast = push.x.abs().mul(ow.w).add(push.y.abs().mul(o_weft.w))
+        let weft = s3_sub(sst.weft, p.weft)
+        let warp = s3_sub(sst.warp, p.warp)
+        let turn = sf(100.0f32).mul(s3_dot(weft, weft).add(s3_dot(warp, warp))).div(
+            s3_dot(p.weft, p.weft).add(s3_dot(p.warp, p.warp)).max(sf(1e-30f32)),
+        )
+        let scale = sf(1.0f32).div(sf(1.0f32).add(fast.mul(fast)).mul(sf(1.0f32).add(turn.mul(turn))))
+        let addsum = s3_scale(s3_add(s3_scale(weft, gxc), s3_scale(warp, gyc)), scale)
+        l3_set(sum_l, s3_add(l3_get(sum_l), addsum))
+        k.set(k.get().add(su(1u32)))
+    graphics.shaders.end_while()
+    let sumv = l3_get(sum_l)
+    let rv1 = rw_f_s4(3u32, rb)
+    rw_f_set_s4(3u32, rb, s4(
+        rv1.x.sub(w.mul(sumv.x)),
+        rv1.y.sub(w.mul(sumv.y)),
+        rv1.z.sub(w.mul(sumv.z)),
+        rv1.w,
+    ))
+    let allv = l3_get(all_l)
+    rw_f_set_s4(4u32, rb, s4(w.mul(allv.x), w.mul(allv.y), w.mul(allv.z), sf(0.0f32)))
+}
+
+pub const PW_MEMBRANE_SOLVE: u32 = 20u32
+pub fn prog_membrane_solve() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        // Shared memory: vertices 112*8 f32, local gradients 160*4 f32,
+        // local before 160*3 f32, local corners/pad 160 u32 each, pulls 160*6 f32,
+        // tri_id 160 u32, hot 1 u32 -> 13,828 bytes (under 32 KiB).
+        let sh_verts = graphics.shaders.shared_f32(kmb_ROOM_VERTICES * 8u32)
+        let sh_grad = graphics.shaders.shared_f32(kmb_ROOM * 4u32)
+        let sh_before = graphics.shaders.shared_f32(kmb_ROOM * 3u32)
+        let sh_corners = graphics.shaders.shared_u32(kmb_ROOM)
+        let sh_pad = graphics.shaders.shared_u32(kmb_ROOM)
+        let sh_pulls = graphics.shaders.shared_f32(kmb_ROOM * 6u32)
+        let sh_tri = graphics.shaders.shared_u32(kmb_ROOM)
+        let sh_hot = graphics.shaders.shared_u32(1u32)
+        let lane = graphics.shaders.local_index()
+        let group_x = gid_flat()
+        graphics.shaders.uniform_return_if(group_x.ge(p_u(18u32)))
+        let pbase = group_x.mul(su(5u32))
+        let pv = ro_u(0u32, pbase)
+        let pvc = ro_u(0u32, pbase.add(su(1u32)))
+        let pr = ro_u(0u32, pbase.add(su(2u32)))
+        let prc = ro_u(0u32, pbase.add(su(3u32)))
+        let pt = ro_u(0u32, pbase.add(su(4u32)))
+        let stage_x = p_u(16u32)
+        let stage_y = p_u(17u32)
+        let count = ro_u(2u32, pr.add(prc.sub(su(1u32)))).sub(pt)
+        // Load the patch's vertex copies.
+        let vk = graphics.shaders.local_u32(lane)
+        graphics.shaders.begin_while(|| { vk.get().lt(pvc) }, std.u32.MAX)
+            let cb = pv.add(vk.get())
+            let idb = cb.mul(su(4u32))
+            let vid = ro_u(1u32, idb)
+            let share = ro_uf(1u32, idb.add(su(1u32)))
+            let prev_a = ro_u(1u32, idb.add(su(2u32)))
+            let prev_b = ro_u(1u32, idb.add(su(3u32)))
+            let at = rw_f_s4(0u32, vid.mul(su(4u32)))
+            let way_l = l3_new(s3_zero())
+            graphics.shaders.begin_if(u_ne(stage_x, su(0u32)))
+                graphics.shaders.begin_if(u_ne(prev_a, su(kmb_NO_COPY)))
+                    l3_set(way_l, ro_s3(2u32, prev_a.mul(su(4u32))))
+                    graphics.shaders.begin_if(u_ne(prev_b, su(kmb_NO_COPY)))
+                        l3_set(way_l, s3_add(l3_get(way_l), ro_s3(2u32, prev_b.mul(su(4u32)))))
+                    graphics.shaders.end_if()
+                graphics.shaders.begin_else()
+                    l3_set(way_l, kmb_merged(vid))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            let start = s4(at.x, at.y, at.z, at.w.div(share))
+            kmb_sh_vertex_store(sh_verts, vk.get(), kmb_Vertex { start: start, way: l3_get(way_l) })
+            vk.set(vk.get().add(su(kmb_WIDTH)))
+        graphics.shaders.end_while()
+        // Load the patch's triangles.
+        let tk = graphics.shaders.local_u32(lane)
+        graphics.shaders.begin_while(|| { tk.get().lt(count) }, std.u32.MAX)
+            let tb = pt.add(tk.get()).mul(su(12u32))
+            let t_corners = ro_u(3u32, tb)
+            let t_id = ro_u(3u32, tb.add(su(2u32)))
+            let t_pad = ro_u(3u32, tb.add(su(3u32)))
+            let t_grad = ro_us4(3u32, tb.add(su(4u32)))
+            let t_turns = ro_us3(3u32, tb.add(su(8u32)))
+            let totb = t_id.mul(su(8u32))
+            let pull_weft_l = l3_new(rw_f_s3(5u32, totb))
+            let pull_warp_l = l3_new(rw_f_s3(5u32, totb.add(su(4u32))))
+            let before_l = l3_new(s3_zero())
+            graphics.shaders.begin_if(u_ne(t_pad, su(0u32)))
+                rw_f_set_s4(6u32, t_id.mul(su(4u32)), s4_zero())
+                let fz = t_id.mul(su(8u32))
+                rw_f_set_s4(7u32, fz, s4_zero())
+                rw_f_set_s4(7u32, fz.add(su(4u32)), s4_zero())
+                l3_set(before_l, s3_zero())
+                l3_set(pull_weft_l, s3_zero())
+                l3_set(pull_warp_l, s3_zero())
+            graphics.shaders.begin_else()
+                graphics.shaders.begin_if(stage_x.eq(su(0u32)))
+                    let at = kmb_corners(t_corners)
+                    let ia = ro_u(1u32, pv.add(at.x).mul(su(4u32)))
+                    let ib = ro_u(1u32, pv.add(at.y).mul(su(4u32)))
+                    let ic = ro_u(1u32, pv.add(at.z).mul(su(4u32)))
+                    let a = rw_f_s4(1u32, ia.mul(su(4u32)))
+                    let b = rw_f_s4(1u32, ib.mul(su(4u32)))
+                    let c = rw_f_s4(1u32, ic.mul(su(4u32)))
+                    let g = t_grad
+                    let s = kgm_strain(s3(a.x, a.y, a.z), s3(b.x, b.y, b.z), s3(c.x, c.y, c.z), g)
+                    let gx = s3(g.x.neg().sub(g.z), g.x, g.z)
+                    let gy = s3(g.y.neg().sub(g.w), g.y, g.w)
+                    let mass = s3(a.w, b.w, c.w)
+                    rw_f_set_s4(6u32, t_id.mul(su(4u32)), s4(s.value.x, s.value.y, s.value.z, s.slope))
+                    let fi = t_id.mul(su(8u32))
+                    rw_f_set_s4(7u32, fi, s4(s.warp.x, s.warp.y, s.warp.z, s3_dot(mass, s3_mul(gy, gy))))
+                    rw_f_set_s4(7u32, fi.add(su(4u32)), s4(s.weft.x, s.weft.y, s.weft.z, s3_dot(mass, s3_mul(gx, gx))))
+                    l3_set(before_l, s.value)
+                    let keepx = p_f(12u32)
+                    l3_set(pull_weft_l, s3_scale(l3_get(pull_weft_l), keepx))
+                    l3_set(pull_warp_l, s3_scale(l3_get(pull_warp_l), keepx))
+                    let la = ro_s3(1u32, ia.mul(su(4u32)))
+                    let lb = ro_s3(1u32, ib.mul(su(4u32)))
+                    let lc = ro_s3(1u32, ic.mul(su(4u32)))
+                    let load = s3_scale(
+                        s3_add(
+                            s3_add(
+                                kgm_turned(la, t_turns.x.neg(), sf(1.0f32)),
+                                kgm_turned(lb, t_turns.y.neg(), sf(1.0f32)),
+                            ),
+                            kgm_turned(lc, t_turns.z.neg(), sf(1.0f32)),
+                        ),
+                        sf(1.0f32).div(sf(3.0f32)),
+                    )
+                    let det_g = g.x.mul(g.w).sub(g.y.mul(g.z)).abs()
+                    let area = s_select(det_g.gt(sf(1e-30f32)), sf(0.5f32).div(det_g.max(sf(1e-30f32))), sf(0.0f32))
+                    let more = kgm_pull_of(s3_scale(load, area), s)
+                    l3_set(pull_weft_l, s3_add(l3_get(pull_weft_l), more.weft))
+                    l3_set(pull_warp_l, s3_add(l3_get(pull_warp_l), more.warp))
+                graphics.shaders.begin_else()
+                    l3_set(before_l, rw_f_s3(6u32, t_id.mul(su(4u32))))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            let gb = tk.get().mul(su(4u32))
+            sh_grad.store(gb, t_grad.x)
+            sh_grad.store(gb.add(su(1u32)), t_grad.y)
+            sh_grad.store(gb.add(su(2u32)), t_grad.z)
+            sh_grad.store(gb.add(su(3u32)), t_grad.w)
+            let bb = tk.get().mul(su(3u32))
+            let bv = l3_get(before_l)
+            sh_before.store(bb, bv.x)
+            sh_before.store(bb.add(su(1u32)), bv.y)
+            sh_before.store(bb.add(su(2u32)), bv.z)
+            sh_corners.store(tk.get(), t_corners)
+            sh_pad.store(tk.get(), t_pad)
+            let pbs = tk.get().mul(su(6u32))
+            let fv = l3_get(pull_weft_l)
+            let wv = l3_get(pull_warp_l)
+            sh_pulls.store(pbs, fv.x)
+            sh_pulls.store(pbs.add(su(1u32)), fv.y)
+            sh_pulls.store(pbs.add(su(2u32)), fv.z)
+            sh_pulls.store(pbs.add(su(3u32)), wv.x)
+            sh_pulls.store(pbs.add(su(4u32)), wv.y)
+            sh_pulls.store(pbs.add(su(5u32)), wv.z)
+            sh_tri.store(tk.get(), t_id)
+            tk.set(tk.get().add(su(kmb_WIDTH)))
+        graphics.shaders.end_while()
+        // Sweep the patch's vertex-disjoint triangle rounds.
+        let sweep = graphics.shaders.local_u32(su(0u32))
+        graphics.shaders.begin_uniform_while(|| { sweep.get().lt(su(kmb_MAX_SWEEPS)) }, std.u32.MAX)
+            let check_hot = sweep.get().add(su(1u32)).ge(su(kmb_SWEEPS)).and(sweep.get().add(su(1u32)).lt(su(kmb_MAX_SWEEPS)))
+            graphics.shaders.begin_if(check_hot.and(lane.eq(su(0u32))))
+                sh_hot.atomic_store(su(0u32), su(0u32))
+            graphics.shaders.end_if()
+            let start = graphics.shaders.local_u32(pt)
+            let round = graphics.shaders.local_u32(su(0u32))
+            graphics.shaders.begin_uniform_while(|| { round.get().lt(prc) }, std.u32.MAX)
+                let end = ro_u(2u32, pr.add(round.get()))
+                graphics.shaders.workgroup_barrier()
+                let t = graphics.shaders.local_u32(start.get().add(lane))
+                graphics.shaders.begin_while(|| { t.get().lt(end) }, std.u32.MAX)
+                    kmb_relax(t.get(), t.get().sub(pt), check_hot, sh_verts, sh_grad, sh_before, sh_corners, sh_pad, sh_pulls, sh_hot)
+                    t.set(t.get().add(su(kmb_WIDTH)))
+                graphics.shaders.end_while()
+                start.set(end)
+                round.set(round.get().add(su(1u32)))
+            graphics.shaders.end_while()
+            graphics.shaders.begin_uniform_if(check_hot)
+                graphics.shaders.workgroup_barrier()
+                let hot_now = sh_hot.atomic_load(su(0u32))
+                graphics.shaders.workgroup_barrier()
+                graphics.shaders.uniform_break_if(hot_now.eq(su(0u32)))
+            graphics.shaders.end_if()
+            sweep.set(sweep.get().add(su(1u32)))
+        graphics.shaders.end_while()
+        graphics.shaders.workgroup_barrier()
+        let wk = graphics.shaders.local_u32(lane)
+        graphics.shaders.begin_while(|| { wk.get().lt(pvc) }, std.u32.MAX)
+            let cb = pv.add(wk.get())
+            let share = ro_uf(1u32, cb.mul(su(4u32)).add(su(1u32)))
+            let way = s3_scale(kmb_sh_way(sh_verts, wk.get()), share)
+            rw_f_set_s4(4u32, cb.mul(su(4u32)), s4(way.x, way.y, way.z, sf(0.0f32)))
+            graphics.shaders.begin_if(u_ne(stage_y, su(0u32)))
+                kmb_sh_vertex_store(sh_verts, wk.get(), kmb_Vertex { start: s4_zero(), way: s3_zero() })
+            graphics.shaders.end_if()
+            wk.set(wk.get().add(su(kmb_WIDTH)))
+        graphics.shaders.end_while()
+        graphics.shaders.begin_uniform_if(stage_y.eq(su(0u32)))
+            let tk_o = graphics.shaders.local_u32(lane)
+            graphics.shaders.begin_while(|| { tk_o.get().lt(count) }, std.u32.MAX)
+                let pbs = tk_o.get().mul(su(6u32))
+                let tid = sh_tri.load(tk_o.get())
+                let tb = tid.mul(su(8u32))
+                rw_f_set_s3(5u32, tb, s3(sh_pulls.load(pbs), sh_pulls.load(pbs.add(su(1u32))), sh_pulls.load(pbs.add(su(2u32)))))
+                rw_f_set_s3(5u32, tb.add(su(4u32)), s3(sh_pulls.load(pbs.add(su(3u32))), sh_pulls.load(pbs.add(su(4u32))), sh_pulls.load(pbs.add(su(5u32)))))
+                tk_o.set(tk_o.get().add(su(kmb_WIDTH)))
+            graphics.shaders.end_while()
+        graphics.shaders.begin_else()
+            // Accumulate each triangle's settle contribution once per triangle
+            // in shared memory using the patch's vertex-disjoint rounds.
+            let sround = graphics.shaders.local_u32(su(0u32))
+            let sstart = graphics.shaders.local_u32(pt)
+            graphics.shaders.begin_uniform_while(|| { sround.get().lt(prc) }, std.u32.MAX)
+                let send = ro_u(2u32, pr.add(sround.get()))
+                graphics.shaders.workgroup_barrier()
+                let ti = graphics.shaders.local_u32(sstart.get().add(lane))
+                graphics.shaders.begin_while(|| { ti.get().lt(send) }, std.u32.MAX)
+                    let slot = ti.get().sub(pt)
+                    let tid = sh_tri.load(slot)
+                    let pbs = slot.mul(su(6u32))
+                    let pl = KgmPull {
+                        weft: s3(sh_pulls.load(pbs), sh_pulls.load(pbs.add(su(1u32))), sh_pulls.load(pbs.add(su(2u32)))),
+                        warp: s3(sh_pulls.load(pbs.add(su(3u32))), sh_pulls.load(pbs.add(su(4u32))), sh_pulls.load(pbs.add(su(5u32)))),
+                    }
+                    let totb = tid.mul(su(8u32))
+                    rw_f_set_s3(5u32, totb, pl.weft)
+                    rw_f_set_s3(5u32, totb.add(su(4u32)), pl.warp)
+                    let gb = slot.mul(su(4u32))
+                    let g2 = s4(sh_grad.load(gb), sh_grad.load(gb.add(su(1u32))), sh_grad.load(gb.add(su(2u32))), sh_grad.load(gb.add(su(3u32))))
+                    let slope = rw_f(6u32, tid.mul(su(4u32)).add(su(3u32)))
+                    let fi2 = tid.mul(su(8u32))
+                    let ow2 = rw_f_s4(7u32, fi2)
+                    let o_weft2 = rw_f_s4(7u32, fi2.add(su(4u32)))
+                    let bb = slot.mul(su(3u32))
+                    let before2 = s3(sh_before.load(bb), sh_before.load(bb.add(su(1u32))), sh_before.load(bb.add(su(2u32))))
+                    let st2 = kmb_restore_strain(before2, s4_xyz(ow2), s4_xyz(o_weft2), slope)
+                    let push2 = kgm_push_of(pl, st2)
+                    let sst2 = kgm_pull_of(push2, st2)
+                    let fast2 = push2.x.abs().mul(ow2.w).add(push2.y.abs().mul(o_weft2.w))
+                    let weft2 = s3_sub(sst2.weft, pl.weft)
+                    let warp2 = s3_sub(sst2.warp, pl.warp)
+                    let turn2 = sf(100.0f32).mul(s3_dot(weft2, weft2).add(s3_dot(warp2, warp2))).div(
+                        s3_dot(pl.weft, pl.weft).add(s3_dot(pl.warp, pl.warp)).max(sf(1e-30f32)),
+                    )
+                    let scale2 = sf(1.0f32).div(sf(1.0f32).add(fast2.mul(fast2)).mul(sf(1.0f32).add(turn2.mul(turn2))))
+                    let sw2 = s3_scale(weft2, scale2)
+                    let sr2 = s3_scale(warp2, scale2)
+                    let gx2 = s3(g2.x.neg().sub(g2.z), g2.x, g2.z)
+                    let gy2 = s3(g2.y.neg().sub(g2.w), g2.y, g2.w)
+                    let at2 = kmb_corners(sh_corners.load(slot))
+                    kmb_sh_add_start(sh_verts, at2.x, s3_add(s3_scale(pl.weft, gx2.x), s3_scale(pl.warp, gy2.x)))
+                    kmb_sh_add_start(sh_verts, at2.y, s3_add(s3_scale(pl.weft, gx2.y), s3_scale(pl.warp, gy2.y)))
+                    kmb_sh_add_start(sh_verts, at2.z, s3_add(s3_scale(pl.weft, gx2.z), s3_scale(pl.warp, gy2.z)))
+                    kmb_sh_add_way(sh_verts, at2.x, s3_add(s3_scale(sw2, gx2.x), s3_scale(sr2, gy2.x)))
+                    kmb_sh_add_way(sh_verts, at2.y, s3_add(s3_scale(sw2, gx2.y), s3_scale(sr2, gy2.y)))
+                    kmb_sh_add_way(sh_verts, at2.z, s3_add(s3_scale(sw2, gx2.z), s3_scale(sr2, gy2.z)))
+                    ti.set(ti.get().add(su(kmb_WIDTH)))
+                graphics.shaders.end_while()
+                sstart.set(send)
+                sround.set(sround.get().add(su(1u32)))
+            graphics.shaders.end_while()
+            graphics.shaders.workgroup_barrier()
+            let sk = graphics.shaders.local_u32(lane)
+            graphics.shaders.begin_while(|| { sk.get().lt(pvc) }, std.u32.MAX)
+                let vv = kmb_sh_vertex_load(sh_verts, sk.get())
+                let wb = pv.add(sk.get()).mul(su(8u32))
+                let vs = s4_xyz(vv.start)
+                rw_f_set_s4(2u32, wb, s4(vs.x, vs.y, vs.z, sf(0.0f32)))
+                rw_f_set_s4(2u32, wb.add(su(4u32)), s4(vv.way.x, vv.way.y, vv.way.z, sf(0.0f32)))
+                sk.set(sk.get().add(su(kmb_WIDTH)))
+            graphics.shaders.end_while()
+        graphics.shaders.end_if()
+        finish_precise(32u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_MEMBRANE_MERGE: u32 = 16u32
+pub fn prog_membrane_merge() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(p_u(8u32)))
+        let start = ro_u(0u32, id)
+        let end = ro_u(0u32, id.add(su(1u32)))
+        let sum_l = l3_new(s3_zero())
+        let k = graphics.shaders.local_u32(start)
+        graphics.shaders.begin_while(|| { k.get().lt(end) }, std.u32.MAX)
+            let c = ro_u(1u32, k.get())
+            l3_set(sum_l, s3_add(l3_get(sum_l), ro_s3(0u32, c.mul(su(4u32)))))
+            k.set(k.get().add(su(1u32)))
+        graphics.shaders.end_while()
+        let sv = l3_get(sum_l)
+        rw_f_set_s4(4u32, id.mul(su(4u32)), s4(sv.x, sv.y, sv.z, sf(0.0f32)))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_MEMBRANE_BORDER: u32 = 20u32
+pub fn prog_membrane_border() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        let range_start = p_u(16u32)
+        let range_count = p_u(17u32)
+        graphics.shaders.return_if(id.ge(range_count))
+        let ib = range_start.add(id).mul(su(2u32))
+        let t = ro_u(0u32, ib)
+        let mat = ro_u(0u32, ib.add(su(1u32)))
+        let flat = kgm_flat_load(2u32, t)
+        let i0 = flat.ids.x
+        let i1 = flat.ids.y
+        let i2 = flat.ids.z
+        let a = kmb_Vertex {
+            start: rw_f_s4(0u32, i0.mul(su(4u32))),
+            way: rw_f_s3(4u32, i0.mul(su(4u32))),
+        }
+        let b = kmb_Vertex {
+            start: rw_f_s4(0u32, i1.mul(su(4u32))),
+            way: rw_f_s3(4u32, i1.mul(su(4u32))),
+        }
+        let c = kmb_Vertex {
+            start: rw_f_s4(0u32, i2.mul(su(4u32))),
+            way: rw_f_s3(4u32, i2.mul(su(4u32))),
+        }
+        let mass = s3(a.start.w, b.start.w, c.start.w)
+        graphics.shaders.return_if(mass.x.eq(sf(0.0f32)).and(mass.y.eq(sf(0.0f32))).and(mass.z.eq(sf(0.0f32))))
+        let g = flat.gradients
+        let tb = t.mul(su(8u32))
+        let held = KgmPull {
+            weft: rw_f_s3(5u32, tb),
+            warp: rw_f_s3(5u32, tb.add(su(4u32))),
+        }
+        let before = ro_s3(1u32, t.mul(su(4u32)))
+        let fb = mat.mul(su(8u32))
+        let comp = ro_s4(0u32, fb)
+        let lims = ro_s4(0u32, fb.add(su(4u32)))
+        let r = kmb_relax_tri(a, b, c, g, before, comp, lims, held)
+        rw_f_set_s3(5u32, tb, s3_add(held.weft, r.more_weft))
+        rw_f_set_s3(5u32, tb.add(su(4u32)), s3_add(held.warp, r.more_warp))
+        let gx = s3(g.x.neg().sub(g.z), g.x, g.z)
+        let gy = s3(g.y.neg().sub(g.w), g.y, g.w)
+        let wa = s3_add(a.way, s3_scale(s3_add(s3_scale(r.more_weft, gx.x), s3_scale(r.more_warp, gy.x)), mass.x))
+        let wb = s3_add(b.way, s3_scale(s3_add(s3_scale(r.more_weft, gx.y), s3_scale(r.more_warp, gy.y)), mass.y))
+        let wc = s3_add(c.way, s3_scale(s3_add(s3_scale(r.more_weft, gx.z), s3_scale(r.more_warp, gy.z)), mass.z))
+        rw_f_set_s4(4u32, i0.mul(su(4u32)), s4(wa.x, wa.y, wa.z, sf(0.0f32)))
+        rw_f_set_s4(4u32, i1.mul(su(4u32)), s4(wb.x, wb.y, wb.z, sf(0.0f32)))
+        rw_f_set_s4(4u32, i2.mul(su(4u32)), s4(wc.x, wc.y, wc.z, sf(0.0f32)))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_MEMBRANE_SETTLE: u32 = 16u32
+pub fn prog_membrane_settle() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(p_u(8u32)))
+        let at = rw_f_s4(0u32, id.mul(su(4u32)))
+        graphics.shaders.return_if(at.w.eq(sf(0.0f32)))
+        let way = ro_s3(3u32, id.mul(su(4u32)))
+        kmb_settle_vertex(id, at, way)
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_MEMBRANE_SETTLE_DIRECT: u32 = 16u32
+pub fn prog_membrane_settle_direct() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.return_if(id.ge(p_u(8u32)))
+        let at = rw_f_s4(0u32, id.mul(su(4u32)))
+        let w = at.w
+        graphics.shaders.return_if(w.eq(sf(0.0f32)))
+        let way_l = l3_new(s3_zero())
+        let all_l = l3_new(s3_zero())
+        let sum_l = l3_new(s3_zero())
+        let start = ro_u(0u32, id)
+        let end = ro_u(0u32, id.add(su(1u32)))
+        let k = graphics.shaders.local_u32(start)
+        graphics.shaders.begin_while(|| { k.get().lt(end) }, std.u32.MAX)
+            let c = ro_u(1u32, k.get())
+            l3_set(way_l, s3_add(l3_get(way_l), ro_s3(0u32, c.mul(su(4u32)))))
+            let oi = c.mul(su(8u32))
+            l3_set(all_l, s3_add(l3_get(all_l), ro_s3(1u32, oi)))
+            l3_set(sum_l, s3_add(l3_get(sum_l), ro_s3(1u32, oi.add(su(4u32)))))
+            k.set(k.get().add(su(1u32)))
+        graphics.shaders.end_while()
+        let (np, rp) = core_shift(at, l3_get(way_l))
+        let rb = id.mul(su(4u32))
+        rw_f_set_s4(0u32, rb, np)
+        let rv0 = rw_f_s4(3u32, rb)
+        rw_f_set_s4(3u32, rb, s4(rv0.x.add(rp.x), rv0.y.add(rp.y), rv0.z.add(rp.z), rv0.w))
+        let sumv = l3_get(sum_l)
+        let rv1 = rw_f_s4(3u32, rb)
+        rw_f_set_s4(3u32, rb, s4(
+            rv1.x.sub(w.mul(sumv.x)),
+            rv1.y.sub(w.mul(sumv.y)),
+            rv1.z.sub(w.mul(sumv.z)),
+            rv1.w,
+        ))
+        let allv = l3_get(all_l)
+        rw_f_set_s4(4u32, rb, s4(w.mul(allv.x), w.mul(allv.y), w.mul(allv.z), sf(0.0f32)))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}

@@ -1,0 +1,1115 @@
+namespace ba_cloth_gpu.garment
+
+// Guard and tangle kernels ported 1:1 from garment/guard.wgsl and
+// garment/tangle.wgsl. Guard keeps the last word of a substep: no vertex
+// passes through a triangle and no edge through an edge on the straight way
+// from origin to the end of the substep. Tangle moves cloth that already
+// passes through cloth back out.
+//
+// Slots (core+pairs family, section 3.2 of slot_map):
+//   RO faces 0, features 1, close 2, nodes 3, part_meta 4, traits 5.
+//   RW F32 slack 4, moved 5, lifted 6, searched 7. pushed RW_F32(2) overlay.
+//   repair RW_F32(3) overlay. Pairs RW_WORD(3) overlay. sums RW_I32(1),
+//   counts RW_U32(2), zones RW_U32(3), cuts RW_U32(5), near RW_U32(6).
+//   status RW_U32(0) atomic.
+// Uniforms: Substep words 0..15, Tune words 16..39 (24 words). The entries
+// guard_cut, guard_cut_held and guard_tie read no uniform at all.
+
+priv const kgt_ZONE_WORD: f32 = 4294967296.0f32
+priv const kgt_ZONE_FIXED: f32 = 17179869184.0f32
+
+priv struct kgt_CutStep {
+    priv n: S3
+    priv amt: S4
+}
+
+// ---------------------------------------------------------------------------
+// Local lane and predicate helpers
+// ---------------------------------------------------------------------------
+
+priv fn kgt_u4_at(v: U4, k: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    u_select(k.eq(su(0u32)), v.x, u_select(k.eq(su(1u32)), v.y, u_select(k.eq(su(2u32)), v.z, v.w)))
+}
+
+priv fn kgt_s4_at(v: S4, k: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s_select(k.eq(su(0u32)), v.x, s_select(k.eq(su(1u32)), v.y, s_select(k.eq(su(2u32)), v.z, v.w)))
+}
+
+priv fn kgt_s4_all_zero(v: S4) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    v.x.eq(sf(0.0f32)).and(v.y.eq(sf(0.0f32))).and(v.z.eq(sf(0.0f32))).and(v.w.eq(sf(0.0f32)))
+}
+
+priv fn kgt_s4_any_zero(v: S4) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    v.x.eq(sf(0.0f32)).or(v.y.eq(sf(0.0f32))).or(v.z.eq(sf(0.0f32))).or(v.w.eq(sf(0.0f32)))
+}
+
+priv fn kgt_s4_gt0_mask(v: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 {
+        x: s_select(v.x.gt(sf(0.0f32)), sf(1.0f32), sf(0.0f32)),
+        y: s_select(v.y.gt(sf(0.0f32)), sf(1.0f32), sf(0.0f32)),
+        z: s_select(v.z.gt(sf(0.0f32)), sf(1.0f32), sf(0.0f32)),
+        w: s_select(v.w.gt(sf(0.0f32)), sf(1.0f32), sf(0.0f32)),
+    }
+}
+
+priv fn kgt_s3_all_zero(v: S3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    s3_eq(v, s3_zero())
+}
+
+priv fn kgt_b_xor(a: graphics.shaders.Bool, b: graphics.shaders.Bool) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    a.and(b.not()).or(a.not().and(b))
+}
+
+priv fn kgt_moved_w(i: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    rw_f(KP_SLOT_MOVED, i.mul(su(4u32)).add(su(3u32)))
+}
+
+priv fn kgt_zone_of(zones: graphics.shaders.RWBufferU32, i: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWBufferU32.atomic_load(zones, su(KP_OF_ZONE).mul(i).add(su(KP_ZONE)))
+}
+
+// ---------------------------------------------------------------------------
+// Guard helper: whether a run already lost learned state
+// ---------------------------------------------------------------------------
+
+priv fn kgt_given_up(counts: graphics.shaders.RWBufferU32, status: graphics.shaders.RWBufferU32) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let given = graphics.shaders.RWBufferU32.atomic_load(counts, su(KP_GIVEN_UP)).gt(su(0u32))
+    let crossing = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_CROSSING)).gt(su(0u32))
+    let links = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_BODY_LINKS)).gt(su(0u32))
+    let touches = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_BODY_TOUCHES)).gt(su(0u32))
+    let need_pairs = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_NEED_PAIRS)).gt(kp_tune_room_x())
+    let need_contacts = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_NEED_CONTACTS)).gt(kp_tune_room_y())
+    let need_cuts = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_NEED_CUTS)).gt(kp_tune_room_z())
+    let need_meets = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_NEED_MEETS)).gt(kp_tune_room_w())
+    given.or(crossing).or(links).or(touches).or(need_pairs).or(need_contacts).or(need_cuts).or(need_meets)
+}
+
+// ---------------------------------------------------------------------------
+// Guard helper: fixed-point 64-bit zone sums
+// ---------------------------------------------------------------------------
+
+priv fn kgt_add_total(zones: graphics.shaders.RWBufferU32, at: graphics.shaders.Uint, value: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    let mag = s_round_even(value.abs().mul(sf(kgt_ZONE_FIXED)))
+    graphics.shaders.begin_if(s_ne(mag, sf(0.0f32)))
+        let hi_f = mag.div(sf(kgt_ZONE_WORD)).floor()
+        let lo0 = mag.sub(hi_f.mul(sf(kgt_ZONE_WORD))).to_uint()
+        let hi0 = hi_f.to_uint()
+        let lo = graphics.shaders.local_u32(lo0)
+        let hi = graphics.shaders.local_u32(hi0)
+        graphics.shaders.begin_if(value.lt(sf(0.0f32)))
+            lo.set(lo.get().bit_not().add(su(1u32)))
+            hi.set(hi.get().bit_not().add(u_select(lo.get().eq(su(0u32)), su(1u32), su(0u32))))
+        graphics.shaders.end_if()
+        let before = graphics.shaders.RWBufferU32.atomic_add(zones, at, lo.get())
+        let after = before.add(lo.get())
+        let carry = u_select(after.lt(before), su(1u32), su(0u32))
+        let more = hi.get().add(carry)
+        graphics.shaders.begin_if(u_ne(more, su(0u32)))
+            let _ = graphics.shaders.RWBufferU32.atomic_add(zones, at.add(su(1u32)), more)
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+}
+
+priv fn kgt_total(zones: graphics.shaders.RWBufferU32, at: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let lo = graphics.shaders.RWBufferU32.atomic_load(zones, at)
+    let hi = graphics.shaders.RWBufferU32.atomic_load(zones, at.add(su(1u32)))
+    let sign = hi.bit_and(su(0x80000000u32))
+    let out = graphics.shaders.local_f32(sf(0.0f32))
+    graphics.shaders.begin_if(u_ne(sign, su(0u32)))
+        let nlo = lo.bit_not().add(su(1u32))
+        let nhi = hi.bit_not().add(u_select(nlo.eq(su(0u32)), su(1u32), su(0u32)))
+        out.set(s_fma(nhi.to_f32(), sf(kgt_ZONE_WORD), nlo.to_f32()).neg().div(sf(kgt_ZONE_FIXED)))
+    graphics.shaders.begin_else()
+        out.set(s_fma(hi.to_f32(), sf(kgt_ZONE_WORD), lo.to_f32()).div(sf(kgt_ZONE_FIXED)))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn kgt_add_total3(zones: graphics.shaders.RWBufferU32, at: graphics.shaders.Uint, value: S3) needs { graphics.shaders.ComputeBuild } {
+    kgt_add_total(zones, at, value.x)
+    kgt_add_total(zones, at.add(su(2u32)), value.y)
+    kgt_add_total(zones, at.add(su(4u32)), value.z)
+}
+
+priv fn kgt_total3(zones: graphics.shaders.RWBufferU32, at: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    s3(kgt_total(zones, at), kgt_total(zones, at.add(su(2u32))), kgt_total(zones, at.add(su(4u32))))
+}
+
+priv fn kgt_clear_held_shift(sums: graphics.shaders.RWBufferI32, i: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let at = i.mul(su(8u32))
+    let cur = graphics.shaders.RWBufferI32.atomic_load(sums, at.add(su(3u32)))
+    graphics.shaders.begin_if(i_ne(cur, si(0i32)))
+        sums.atomic_store(at.add(su(3u32)), si(0i32))
+        sums.atomic_store(at.add(su(4u32)), si(0i32))
+        sums.atomic_store(at.add(su(5u32)), si(0i32))
+        sums.atomic_store(at.add(su(6u32)), si(0i32))
+    graphics.shaders.end_if()
+}
+
+// ---------------------------------------------------------------------------
+// Guard helper: whether the search still covered this vertex
+// ---------------------------------------------------------------------------
+
+priv fn kgt_watch_path(i: graphics.shaders.Uint, p: S3) needs { graphics.shaders.ComputeBuild } {
+    let status = graphics.shaders.rw_buffer_u32(KP_SLOT_STATUS)
+    let counts = graphics.shaders.rw_buffer_u32(KP_SLOT_COUNTS)
+    graphics.shaders.begin_if(kgt_given_up(counts, status).not())
+        let away = kp_astray(i, p)
+        let room = rw_f(KP_SLOT_SEARCHED, i.mul(su(8u32)).add(su(3u32)))
+        graphics.shaders.begin_if(away.gt(sf(0.7f32).mul(room)))
+            let _ = graphics.shaders.RWBufferU32.atomic_add(status, su(STATUS_CLOSE), su(1u32))
+            let slack_x = rw_f(KP_SLOT_SLACK, i.mul(su(2u32)))
+            let was_wild = slack_x.lt(sf(0.0f32))
+            let known = slack_x.abs()
+            let slack_t = kp_tune_slack()
+            let want = known.add(sf(0.5f32).mul(slack_t)).max(sf(2.0f32).mul(away).sub(slack_t))
+            let wild = want.gt(kp_tune_most()).and(kp_tune_every().gt(su(1u32))).and(was_wild.or(away.gt(room)))
+            graphics.shaders.begin_if(wild.and(was_wild.not()))
+                let _ = graphics.shaders.RWBufferU32.atomic_add(status, su(STATUS_WILD), su(1u32))
+            graphics.shaders.end_if()
+            rw_f_set(KP_SLOT_SLACK, i.mul(su(2u32)), s_select(wild, want.neg(), want))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(away.gt(room))
+            let _ = graphics.shaders.RWBufferU32.atomic_add(status, su(STATUS_STRAY), su(1u32))
+            rw_f_set(KP_SLOT_SEARCHED, i.mul(su(8u32)).add(su(7u32)), sf(0.0f32))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+}
+
+// ---------------------------------------------------------------------------
+// Guard helper: solve a cut plane balancing momentum (guard.wgsl solve_cut)
+// ---------------------------------------------------------------------------
+
+priv fn kgt_solve_cut(c: kp_Cut, ids: U4, edge: graphics.shaders.Bool, w: S4) -> kgt_CutStep needs { graphics.shaders.ComputeBuild } {
+    let free = w.x.max(w.y.max(w.z.max(w.w)))
+    let min_mass = s4_splat(sf(1e-5f32).mul(free))
+    let mass = s4_div(s4_splat(sf(1.0f32)), s4_max(w, min_mass))
+    let side = s4_select(edge, s4(sf(1.0f32), sf(1.0f32), sf(-1.0f32), sf(-1.0f32)), s4(sf(1.0f32), sf(-1.0f32), sf(-1.0f32), sf(-1.0f32)))
+    let o = rw_f_s3(KP_SLOT_ORIGIN, ids.x.mul(su(4u32)))
+    let d = s3_add(rw_f_s3(KP_SLOT_MOVED, ids.x.mul(su(4u32))), rw_f_s3(KP_SLOT_LIFTED, ids.x.mul(su(4u32))))
+    let q = graphics.shaders.local_array_f32(12u32)
+    let kq = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+        let idk = kgt_u4_at(ids, kq)
+        let base = idk.mul(su(4u32))
+        let origin_k = rw_f_s3(KP_SLOT_ORIGIN, base)
+        let move_k = s3_add(rw_f_s3(KP_SLOT_MOVED, base), rw_f_s3(KP_SLOT_LIFTED, base))
+        let qk = s3_add(s3_sub(origin_k, o), s3_sub(move_k, d))
+        let qb = kq.mul(su(3u32))
+        q.store(qb, qk.x)
+        q.store(qb.add(su(1u32)), qk.y)
+        q.store(qb.add(su(2u32)), qk.z)
+    graphics.shaders.end_for()
+    let n = l3_new(c.n)
+    graphics.shaders.begin_if(kgt_s4_any_zero(w))
+        let pos_pin = graphics.shaders.local_u32(su(4u32))
+        let neg_pin = graphics.shaders.local_u32(su(4u32))
+        let pos_h = graphics.shaders.local_f32(sf(1e30f32))
+        let neg_h = graphics.shaders.local_f32(sf(-1e30f32))
+        let kp0 = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+            let wk = kgt_s4_at(w, kp0)
+            let sidek = kgt_s4_at(side, kp0)
+            let qb = kp0.mul(su(3u32))
+            let qk = s3(q.load(qb), q.load(qb.add(su(1u32))), q.load(qb.add(su(2u32))))
+            graphics.shaders.begin_if(wk.eq(sf(0.0f32)))
+                let hk = s3_dot(l3_get(n), qk)
+                graphics.shaders.begin_if(sidek.gt(sf(0.0f32)).and(hk.lt(pos_h.get())))
+                    pos_h.set(hk)
+                    pos_pin.set(kp0)
+                graphics.shaders.end_if()
+                graphics.shaders.begin_if(sidek.lt(sf(0.0f32)).and(hk.gt(neg_h.get())))
+                    neg_h.set(hk)
+                    neg_pin.set(kp0)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        graphics.shaders.begin_if(pos_pin.get().lt(su(4u32)).and(neg_pin.get().lt(su(4u32))).and(pos_h.get().sub(neg_h.get()).lt(c.gap)))
+            let pb = pos_pin.get().mul(su(3u32))
+            let nb = neg_pin.get().mul(su(3u32))
+            let dp = s3(
+                q.load(pb).sub(q.load(nb)),
+                q.load(pb.add(su(1u32))).sub(q.load(nb.add(su(1u32)))),
+                q.load(pb.add(su(2u32))).sub(q.load(nb.add(su(2u32)))),
+            )
+            let len2 = s3_dot(dp, dp)
+            graphics.shaders.begin_if(len2.gt(c.gap.mul(c.gap)))
+                let len = len2.sqrt()
+                let u_dp = s3_div_s(dp, len)
+                let nu = s3_dot(l3_get(n), u_dp)
+                let perp = s3_sub(l3_get(n), s3_scale(u_dp, nu))
+                let pl = s3_len(perp)
+                let s_val = c.gap.div(len)
+                let co = sf(1.0f32).sub(s_val.mul(s_val)).max(sf(0.0f32)).sqrt()
+                graphics.shaders.begin_if(pl.gt(sf(1e-12f32)))
+                    l3_set(n, s3_add(s3_scale(s3_div_s(perp, pl), co), s3_scale(u_dp, s_val)))
+                graphics.shaders.begin_else()
+                    l3_set(n, u_dp)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    let h = graphics.shaders.local_array_f32(4u32)
+    let lo = graphics.shaders.local_f32(sf(1e30f32))
+    let hi = graphics.shaders.local_f32(sf(-1e30f32))
+    let min_level = graphics.shaders.local_f32(sf(-1e30f32))
+    let max_level = graphics.shaders.local_f32(sf(1e30f32))
+    let kh = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+        let wk = kgt_s4_at(w, kh)
+        let sidek = kgt_s4_at(side, kh)
+        let qb = kh.mul(su(3u32))
+        let qk = s3(q.load(qb), q.load(qb.add(su(1u32))), q.load(qb.add(su(2u32))))
+        let hk = s3_dot(l3_get(n), qk)
+        h.store(kh, hk)
+        graphics.shaders.begin_if(sidek.gt(sf(0.0f32)))
+            lo.set(lo.get().min(hk))
+        graphics.shaders.begin_else()
+            hi.set(hi.get().max(hk))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(wk.eq(sf(0.0f32)))
+            graphics.shaders.begin_if(sidek.gt(sf(0.0f32)))
+                max_level.set(max_level.get().min(hk.sub(sf(0.5f32).mul(c.gap))))
+            graphics.shaders.begin_else()
+                min_level.set(min_level.get().max(hk.add(sf(0.5f32).mul(c.gap))))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    let level = graphics.shaders.local_f32(sf(0.5f32).mul(lo.get().add(hi.get())))
+    let amt = graphics.shaders.local_array_f32(4u32)
+    let ks = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+        let sidek = kgt_s4_at(side, ks)
+        let hk = h.load(ks)
+        let v = sidek.mul(level.get().sub(hk)).add(sf(0.5f32).mul(c.gap)).max(sf(0.0f32))
+        amt.store(ks, v)
+    graphics.shaders.end_for()
+    let _ = graphics.shaders.begin_for_hint(su(0u32), su(6u32), 6u32, .Loop)
+        let amt_vec = s4(amt.load(su(0u32)), amt.load(su(1u32)), amt.load(su(2u32)), amt.load(su(3u32)))
+        let stiff = s4_dot(mass, kgt_s4_gt0_mask(amt_vec))
+        graphics.shaders.break_if(stiff.eq(sf(0.0f32)))
+        let ms = s4_mul(mass, side)
+        let dec = s4_dot(ms, amt_vec).div(stiff)
+        level.set(level.get().sub(dec))
+        let ku = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+            let sidek = kgt_s4_at(side, ku)
+            let hk = h.load(ku)
+            let v = sidek.mul(level.get().sub(hk)).add(sf(0.5f32).mul(c.gap)).max(sf(0.0f32))
+            amt.store(ku, v)
+        graphics.shaders.end_for()
+    graphics.shaders.end_for()
+    graphics.shaders.begin_if(min_level.get().le(max_level.get()))
+        level.set(level.get().clamp(min_level.get(), max_level.get()))
+        let kc = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+            let sidek = kgt_s4_at(side, kc)
+            let hk = h.load(kc)
+            let v = sidek.mul(level.get().sub(hk)).add(sf(0.5f32).mul(c.gap)).max(sf(0.0f32))
+            amt.store(kc, v)
+        graphics.shaders.end_for()
+    graphics.shaders.end_if()
+    kgt_CutStep {
+        n: l3_get(n),
+        amt: s4(amt.load(su(0u32)), amt.load(su(1u32)), amt.load(su(2u32)), amt.load(su(3u32))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tangle helpers
+// ---------------------------------------------------------------------------
+
+priv fn kgt_way_so_far(i: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let base = i.mul(su(4u32))
+    s3_sub(s3_sub(rw_f_s3(KP_SLOT_X, base), rw_f_s3(KP_SLOT_ORIGIN, base)), rw_f_s3(KP_SLOT_REPAIR, base))
+}
+
+priv fn kgt_pierces(e: S3, a: S3, b: S3, c: S3) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let n = s3_cross(s3_sub(b, a), s3_sub(c, a))
+    let height = s3_dot(n, a)
+    let climb = s3_dot(n, e)
+    let hs = height.mul(climb.sign())
+    let valid = s_ne(climb, sf(0.0f32)).and(hs.lt(sf(0.0f32)).not()).and(hs.gt(climb.abs()).not())
+    let v = s3(
+        s3_dot(e, s3_cross(b, c)),
+        s3_dot(e, s3_cross(c, a)),
+        s3_dot(e, s3_cross(a, b)),
+    )
+    let size = s3_dot(a, a).max(s3_dot(b, b).max(s3_dot(c, c)))
+    let noise = s3_splat(sf(4e-7f32).mul(s3_len(e)).mul(size))
+    let neg_noise = s3_neg(noise)
+    let pos = v.x.gt(noise.x).and(v.y.gt(noise.y)).and(v.z.gt(noise.z))
+    let neg = v.x.lt(neg_noise.x).and(v.y.lt(neg_noise.y)).and(v.z.lt(neg_noise.z))
+    valid.and(pos.or(neg))
+}
+
+priv fn kgt_line_into(f: graphics.shaders.Uint, a: S3, b: S3, n: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let ids = ro_u3(KP_SLOT_FACES, f.mul(su(8u32)))
+    let ox = rw_f_s3(KP_SLOT_ORIGIN, ids.x.mul(su(4u32)))
+    let oy = rw_f_s3(KP_SLOT_ORIGIN, ids.y.mul(su(4u32)))
+    let oz = rw_f_s3(KP_SLOT_ORIGIN, ids.z.mul(su(4u32)))
+    let middle = s3_add(s3_add(s3_sub(ox, a), s3_sub(oy, a)), s3_sub(oz, a))
+    let e = kp_unit(s3_sub(b, a))
+    let line = kp_unit(s3_cross(kp_face_normal(f), n))
+    let projected = s3_sub(middle, s3_scale(e, s3_dot(middle, e)))
+    let cond = s3_dot(line, projected).gt(sf(0.0f32))
+    s3_select(cond, line, s3_neg(line))
+}
+
+priv fn kgt_way_out(edge: U4, face: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let a = rw_f_s3(KP_SLOT_ORIGIN, edge.x.mul(su(4u32)))
+    let b = rw_f_s3(KP_SLOT_ORIGIN, edge.y.mul(su(4u32)))
+    let n = kp_face_normal(face)
+    let own = graphics.shaders.local_u32(kp_face_layer(edge.z))
+    graphics.shaders.begin_if(u_ne(edge.w, su(KP_NO_FACE)))
+        own.set(own.get().max(kp_face_layer(edge.w)))
+    graphics.shaders.end_if()
+    let other = kp_face_layer(face)
+    let out = l3_new(n)
+    graphics.shaders.begin_if(own.get().gt(other))
+        l3_set(out, n)
+    graphics.shaders.begin_else()
+        graphics.shaders.begin_if(own.get().lt(other))
+            l3_set(out, s3_neg(n))
+        graphics.shaders.begin_else()
+            let line = l3_new(kgt_line_into(edge.z, a, b, n))
+            graphics.shaders.begin_if(u_ne(edge.w, su(KP_NO_FACE)))
+                l3_set(line, s3_add(l3_get(line), kgt_line_into(edge.w, a, b, n)))
+            graphics.shaders.end_if()
+            let e = kp_unit(s3_sub(b, a))
+            let slope = s3_dot(e, n)
+            let line_v = l3_get(line)
+            let t1 = s3_sub(s3_scale(line_v, slope), s3_scale(n, s3_dot(e, line_v)))
+            let scaled = s3_scale(t1, slope.sign())
+            let way = s3_div_s(scaled, slope.abs().max(sf(0.1f32)))
+            let denom = s3_dot(way, way).add(sf(0.04f32)).sqrt()
+            l3_set(out, s3_div_s(way, denom))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    l3_get(out)
+}
+
+// ---------------------------------------------------------------------------
+// Guard kernels (14)
+// ---------------------------------------------------------------------------
+
+/// Clamps late contact/fence/guard movement to the searched path and flags
+/// OVER_PUSHED if any vertex moved further than NEAR foresaw, so check widens
+/// to all PAIRS in-substep without re-running the frame.
+pub const PW_GUARD_KEEP_IN_PATH: u32 = 40u32
+
+pub fn prog_guard_keep_in_path() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let sums = graphics.shaders.rw_buffer_i32(KP_SLOT_SUMS)
+        let counts = graphics.shaders.rw_buffer_u32(KP_SLOT_COUNTS)
+        sums.atomic_store(i.mul(su(8u32)).add(su(7u32)), si(0i32))
+        let moved_w = rw_f(KP_SLOT_MOVED, i.mul(su(4u32)).add(su(3u32)))
+        let lifted_w = rw_f(KP_SLOT_LIFTED, i.mul(su(4u32)).add(su(3u32)))
+        graphics.shaders.return_if(moved_w.eq(sf(0.0f32)).or(lifted_w.eq(sf(0.0f32))))
+        let o = rw_f_s3(KP_SLOT_ORIGIN, i.mul(su(4u32)))
+        let anchor = rw_f_s3(KP_SLOT_X, i.mul(su(4u32)))
+        let shove = s3_dist(s3_add(o, kp_way_of(i)), anchor)
+        let slack_y = rw_f(KP_SLOT_SLACK, i.mul(su(2u32)).add(su(1u32)))
+        graphics.shaders.begin_if(shove.gt(kp_tune_reach().add(slack_y)))
+            counts.atomic_store(su(KP_OVER_PUSHED), su(1u32))
+        graphics.shaders.end_if()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+/// The last word of a substep for every searched pair.
+pub const PW_GUARD_CHECK: u32 = 40u32
+
+pub fn prog_guard_check() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let place = tid_flat(64u32)
+        let counts = graphics.shaders.rw_buffer_u32(KP_SLOT_COUNTS)
+        let status = graphics.shaders.rw_buffer_u32(KP_SLOT_STATUS)
+        let pairs = rw_word(KP_SLOT_PAIRS)
+        let zones = graphics.shaders.rw_buffer_u32(KP_SLOT_ZONES)
+        let cuts = graphics.shaders.rw_buffer_u32(KP_SLOT_CUTS)
+        let sums = graphics.shaders.rw_buffer_i32(KP_SLOT_SUMS)
+        let all_pairs = graphics.shaders.RWBufferU32.atomic_load(counts, su(KP_OVER_PUSHED)).gt(su(0u32))
+        let near_n = graphics.shaders.RWBufferU32.atomic_load(counts, su(KP_NEAR))
+        let pairs_n = graphics.shaders.RWBufferU32.atomic_load(counts, su(KP_PAIRS))
+        let limit_n = u_select(all_pairs, pairs_n, near_n)
+        graphics.shaders.return_if(place.ge(limit_n))
+        let i = graphics.shaders.local_u32(place)
+        graphics.shaders.begin_if(all_pairs.not())
+            i.set(rw_u_word(KP_SLOT_NEAR, place))
+        graphics.shaders.end_if()
+        let idx = i.get()
+        let pair = kp_load_pair(pairs, idx)
+        let edge = u_ne(pair.ids.x.bit_and(su(KP_EDGES)), su(0u32))
+        let ids = u4(pair.ids.x.bit_and(su(0x7fffffffu32)), pair.ids.y, pair.ids.z, pair.ids.w)
+        let lifted_0 = rw_f(KP_SLOT_LIFTED, ids.x.mul(su(4u32)).add(su(3u32)))
+        let lifted_1 = lifted_0.add(rw_f(KP_SLOT_LIFTED, ids.y.mul(su(4u32)).add(su(3u32))))
+        let lifted_2 = lifted_1.add(rw_f(KP_SLOT_LIFTED, ids.z.mul(su(4u32)).add(su(3u32))))
+        let lifted_sum = lifted_2.add(rw_f(KP_SLOT_LIFTED, ids.w.mul(su(4u32)).add(su(3u32))))
+        graphics.shaders.return_if(lifted_sum.eq(sf(0.0f32)))
+        graphics.shaders.return_if(kp_caught(ids, edge, zones, cuts))
+        let moved_0 = kgt_moved_w(ids.x)
+        let moved_1 = moved_0.add(kgt_moved_w(ids.y))
+        let moved_2 = moved_1.add(kgt_moved_w(ids.z))
+        let moved_sum = moved_2.add(kgt_moved_w(ids.w))
+        graphics.shaders.return_if(moved_sum.eq(sf(0.0f32)))
+        let o = rw_f_s3(KP_SLOT_ORIGIN, ids.x.mul(su(4u32)))
+        let p = kp_m4x3_new(
+            s3_zero(),
+            s3_sub(rw_f_s3(KP_SLOT_ORIGIN, ids.y.mul(su(4u32))), o),
+            s3_sub(rw_f_s3(KP_SLOT_ORIGIN, ids.z.mul(su(4u32))), o),
+            s3_sub(rw_f_s3(KP_SLOT_ORIGIN, ids.w.mul(su(4u32))), o),
+        )
+        let d = kp_way_of(ids.x)
+        let ways = kp_m4x3_new(
+            s3_zero(),
+            s3_sub(kp_way_of(ids.y), d),
+            s3_sub(kp_way_of(ids.z), d),
+            s3_sub(kp_way_of(ids.w), d),
+        )
+        let still = kgt_s3_all_zero(ways.c1).and(kgt_s3_all_zero(ways.c2)).and(kgt_s3_all_zero(ways.c3))
+        graphics.shaders.return_if(still)
+        let q = kp_m4x3_add(p, ways)
+        let least = sf(4.0f32).mul(kp_tune_grid())
+        let little_least = sf(KP_LITTLE).mul(least)
+        let slab_p = kp_slab(pair.axis, p, edge)
+        let slab_q = kp_slab(pair.axis, q, edge)
+        graphics.shaders.return_if(slab_p.gt(little_least).and(slab_q.gt(least)))
+        let first = kp_m4x3_mul_s4(p, kp_closest(p, edge))
+        let last = kp_m4x3_mul_s4(q, kp_closest(q, edge))
+        let plane = kp_part(p, q, edge, first, last, little_least)
+        graphics.shaders.begin_if(plane.after.gt(least))
+            let pbase = idx.mul(su(8u32))
+            rw_w_set_u(pairs, pbase.add(su(4u32)), plane.n.x.as_uint())
+            rw_w_set_u(pairs, pbase.add(su(5u32)), plane.n.y.as_uint())
+            rw_w_set_u(pairs, pbase.add(su(6u32)), plane.n.z.as_uint())
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let last_n = kp_unit(last)
+        graphics.shaders.return_if(kp_turns(p, q, edge, kp_unit(first), last_n, least))
+        graphics.shaders.return_if(plane.after.gt(sf(-1e29f32)).and(kp_turns(p, q, edge, plane.n, last_n, least)))
+        graphics.shaders.begin_if(plane.after.lt(sf(-1e29f32)))
+            let _ = graphics.shaders.RWBufferU32.atomic_add(status, su(STATUS_TOUCHING), su(1u32))
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let k = graphics.shaders.RWBufferU32.atomic_add(counts, su(KP_CUTS), su(1u32))
+        graphics.shaders.return_if(k.ge(kp_tune_room_z()))
+        let tied = graphics.shaders.RWBufferU32.atomic_load(counts, su(KP_TIED))
+        graphics.shaders.begin_if(tied.gt(su(0u32)))
+            let own = u4(
+                kgt_zone_of(zones, ids.x),
+                kgt_zone_of(zones, ids.y),
+                kgt_zone_of(zones, ids.z),
+                kgt_zone_of(zones, ids.w),
+            )
+            let same = own.x.eq(own.y).and(own.x.eq(own.z)).and(own.x.eq(own.w))
+            graphics.shaders.begin_if(same)
+                zones.atomic_store(su(KP_OF_ZONE).mul(own.x).add(su(KP_STIFF)), su(1u32))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let held_x = kgt_moved_w(ids.x).eq(sf(0.0f32))
+        let held_y = kgt_moved_w(ids.y).eq(sf(0.0f32))
+        let held_z = kgt_moved_w(ids.z).eq(sf(0.0f32))
+        let held_w = kgt_moved_w(ids.w).eq(sf(0.0f32))
+        let has_held = held_x.or(held_y).or(held_z).or(held_w)
+        let traits_x = kp_trait3(ids.x).x
+        let half_room = sf(0.5f32).mul(plane.before.min(traits_x.mul(sf(2.0f32))))
+        let held_room = s_select(has_held, sf(2.0f32), sf(1.5f32)).mul(least)
+        let room = half_room.max(held_room)
+        kp_store_cut(cuts, k, kp_cut_new(pair.ids, plane.n, room))
+        let ck = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+            let idk = kgt_u4_at(ids, ck)
+            let _ = graphics.shaders.RWBufferI32.atomic_add(sums, idk.mul(su(8u32)).add(su(7u32)), si(1i32))
+        graphics.shaders.end_for()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+/// Both sides give way across the plane, with the same momentum.
+pub const PW_GUARD_CUT: u32 = 0u32
+
+pub fn prog_guard_cut() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        let counts = graphics.shaders.rw_buffer_u32(KP_SLOT_COUNTS)
+        let cuts = graphics.shaders.rw_buffer_u32(KP_SLOT_CUTS)
+        let sums = graphics.shaders.rw_buffer_i32(KP_SLOT_SUMS)
+        graphics.shaders.return_if(i.ge(graphics.shaders.RWBufferU32.atomic_load(counts, su(KP_CUTS))))
+        let c = kp_load_cut(cuts, i)
+        let edge = u_ne(c.ids.x.bit_and(su(KP_EDGES)), su(0u32))
+        let ids = u4(c.ids.x.bit_and(su(0x7fffffffu32)), c.ids.y, c.ids.z, c.ids.w)
+        let w = s4(kgt_moved_w(ids.x), kgt_moved_w(ids.y), kgt_moved_w(ids.z), kgt_moved_w(ids.w))
+        graphics.shaders.return_if(kgt_s4_all_zero(w))
+        let most = graphics.shaders.local_i32(si(1i32))
+        let km0 = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+            let wk = kgt_s4_at(w, km0)
+            graphics.shaders.begin_if(wk.gt(sf(0.0f32)))
+                let idk = kgt_u4_at(ids, km0)
+                let cur = graphics.shaders.RWBufferI32.atomic_load(sums, idk.mul(su(8u32)).add(su(7u32)))
+                most.set(most.get().max(cur))
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        let side = s4_select(edge, s4(sf(1.0f32), sf(1.0f32), sf(-1.0f32), sf(-1.0f32)), s4(sf(1.0f32), sf(-1.0f32), sf(-1.0f32), sf(-1.0f32)))
+        let s = kgt_solve_cut(c, ids, edge, w)
+        let km1 = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+            let wk = kgt_s4_at(w, km1)
+            graphics.shaders.begin_if(wk.gt(sf(0.0f32)))
+                let idk = kgt_u4_at(ids, km1)
+                let sidek = kgt_s4_at(side, km1)
+                let amt_k = kgt_s4_at(s.amt, km1)
+                let factor = sidek.mul(amt_k).div(most.get().to_f32())
+                kp_add_motion(idk, s3_scale(s.n, factor))
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+/// A stiff zone cannot rotate to match held vertices that move differently (or
+/// are not snapped to tune.grid), so shift its free vertices clear of them.
+pub const PW_GUARD_CUT_HELD: u32 = 0u32
+
+pub fn prog_guard_cut_held() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        let counts = graphics.shaders.rw_buffer_u32(KP_SLOT_COUNTS)
+        let cuts = graphics.shaders.rw_buffer_u32(KP_SLOT_CUTS)
+        let sums = graphics.shaders.rw_buffer_i32(KP_SLOT_SUMS)
+        let zones = graphics.shaders.rw_buffer_u32(KP_SLOT_ZONES)
+        graphics.shaders.return_if(i.ge(graphics.shaders.RWBufferU32.atomic_load(counts, su(KP_CUTS))))
+        let c = kp_load_cut(cuts, i)
+        let edge = u_ne(c.ids.x.bit_and(su(KP_EDGES)), su(0u32))
+        let ids = u4(c.ids.x.bit_and(su(0x7fffffffu32)), c.ids.y, c.ids.z, c.ids.w)
+        let w = s4(kgt_moved_w(ids.x), kgt_moved_w(ids.y), kgt_moved_w(ids.z), kgt_moved_w(ids.w))
+        let any_zero = kgt_s4_any_zero(w)
+        let all_zero = kgt_s4_all_zero(w)
+        graphics.shaders.return_if(any_zero.not().or(all_zero))
+        let own = u4(
+            kgt_zone_of(zones, ids.x),
+            kgt_zone_of(zones, ids.y),
+            kgt_zone_of(zones, ids.z),
+            kgt_zone_of(zones, ids.w),
+        )
+        let same = own.x.eq(own.y).and(own.x.eq(own.z)).and(own.x.eq(own.w))
+        graphics.shaders.return_if(same.not())
+        let stiff = graphics.shaders.RWBufferU32.atomic_load(zones, su(KP_OF_ZONE).mul(own.x).add(su(KP_STIFF)))
+        graphics.shaders.return_if(stiff.eq(su(0u32)))
+        let side = s4_select(edge, s4(sf(1.0f32), sf(1.0f32), sf(-1.0f32), sf(-1.0f32)), s4(sf(1.0f32), sf(-1.0f32), sf(-1.0f32), sf(-1.0f32)))
+        let s = kgt_solve_cut(c, ids, edge, w)
+        let pos = graphics.shaders.local_f32(sf(0.0f32))
+        let neg = graphics.shaders.local_f32(sf(0.0f32))
+        let kr = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+            let wk = kgt_s4_at(w, kr)
+            graphics.shaders.begin_if(wk.gt(sf(0.0f32)))
+                let sidek = kgt_s4_at(side, kr)
+                let amt_k = kgt_s4_at(s.amt, kr)
+                graphics.shaders.begin_if(sidek.gt(sf(0.0f32)))
+                    pos.set(pos.get().max(amt_k))
+                graphics.shaders.begin_else()
+                    neg.set(neg.get().max(amt_k))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        let pos_pos = pos.get().gt(sf(0.0f32))
+        let neg_pos = neg.get().gt(sf(0.0f32))
+        let differs = kgt_b_xor(pos_pos, neg_pos)
+        graphics.shaders.begin_if(differs)
+            let mag = s_select(pos_pos, pos.get(), neg.get().neg())
+            let shift = s3_scale(s.n, mag)
+            let qv = s3_round(s3_div_s(shift, sf(KP_UNIT)))
+            let at = own.x.mul(su(8u32))
+            let _ = graphics.shaders.RWBufferI32.atomic_add(sums, at.add(su(3u32)), si(1i32))
+            let _ = graphics.shaders.RWBufferI32.atomic_add(sums, at.add(su(4u32)), qv.x.to_int())
+            let _ = graphics.shaders.RWBufferI32.atomic_add(sums, at.add(su(5u32)), qv.y.to_int())
+            let _ = graphics.shaders.RWBufferI32.atomic_add(sums, at.add(su(6u32)), qv.z.to_int())
+        graphics.shaders.begin_else()
+            let kt = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+                let wk = kgt_s4_at(w, kt)
+                let amt_k = kgt_s4_at(s.amt, kt)
+                graphics.shaders.begin_if(wk.gt(sf(0.0f32)).and(amt_k.gt(sf(0.0f32))))
+                    let idk = kgt_u4_at(ids, kt)
+                    let sidek = kgt_s4_at(side, kt)
+                    let _ = graphics.shaders.RWBufferI32.atomic_add(sums, idk.mul(su(8u32)).add(su(7u32)), si(1i32))
+                    kp_add_motion(idk, s3_scale(s.n, sidek.mul(amt_k)))
+                graphics.shaders.end_if()
+            graphics.shaders.end_for()
+        graphics.shaders.end_if()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_GUARD_YIELD_HELD: u32 = 40u32
+
+pub fn prog_guard_yield_held() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let moved_w = rw_f(KP_SLOT_MOVED, i.mul(su(4u32)).add(su(3u32)))
+        graphics.shaders.return_if(moved_w.eq(sf(0.0f32)))
+        let sums = graphics.shaders.rw_buffer_i32(KP_SLOT_SUMS)
+        let zones = graphics.shaders.rw_buffer_u32(KP_SLOT_ZONES)
+        let zat = kgt_zone_of(zones, i).mul(su(8u32))
+        let zn = graphics.shaders.RWBufferI32.atomic_load(sums, zat.add(su(3u32)))
+        graphics.shaders.begin_if(zn.gt(si(0i32)))
+            let zx = graphics.shaders.RWBufferI32.atomic_load(sums, zat.add(su(4u32))).to_f32()
+            let zy = graphics.shaders.RWBufferI32.atomic_load(sums, zat.add(su(5u32))).to_f32()
+            let zz = graphics.shaders.RWBufferI32.atomic_load(sums, zat.add(su(6u32))).to_f32()
+            let zshift = s3_div_s(s3_scale(s3(zx, zy, zz), sf(KP_UNIT)), zn.to_f32())
+            let grid = kp_tune_grid()
+            let zdelta = s3_scale(s3_round(s3_div_s(zshift, grid)), grid)
+            let old0 = rw_f_s4(KP_SLOT_MOVED, i.mul(su(4u32)))
+            rw_f_set_s4(KP_SLOT_MOVED, i.mul(su(4u32)), s4_add(old0, s4_from3_w(zdelta, sf(0.0f32))))
+            let lw0 = rw_f(KP_SLOT_LIFTED, i.mul(su(4u32)).add(su(3u32)))
+            rw_f_set(KP_SLOT_LIFTED, i.mul(su(4u32)).add(su(3u32)), lw0.max(sf(KP_SHARE)))
+        graphics.shaders.end_if()
+        let n = graphics.shaders.RWBufferI32.atomic_exchange(sums, i.mul(su(8u32)).add(su(7u32)), si(0i32))
+        graphics.shaders.begin_if(n.gt(si(0i32)))
+            let delta = s3_div_s(kp_take(i), n.to_f32())
+            let old1 = rw_f_s4(KP_SLOT_MOVED, i.mul(su(4u32)))
+            rw_f_set_s4(KP_SLOT_MOVED, i.mul(su(4u32)), s4_add(old1, s4_from3_w(delta, sf(0.0f32))))
+            let lw1 = rw_f(KP_SLOT_LIFTED, i.mul(su(4u32)).add(su(3u32)))
+            rw_f_set(KP_SLOT_LIFTED, i.mul(su(4u32)).add(su(3u32)), lw1.max(sf(KP_SHARE)))
+        graphics.shaders.end_if()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_GUARD_YIELD_WAY: u32 = 16u32
+
+pub fn prog_guard_yield_way() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        let counts = graphics.shaders.rw_buffer_u32(KP_SLOT_COUNTS)
+        graphics.shaders.begin_if(i.eq(su(0u32)))
+            counts.atomic_store(su(KP_CUTS), su(0u32))
+        graphics.shaders.end_if()
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let sums = graphics.shaders.rw_buffer_i32(KP_SLOT_SUMS)
+        let n = graphics.shaders.RWBufferI32.atomic_exchange(sums, i.mul(su(8u32)).add(su(7u32)), si(0i32))
+        graphics.shaders.return_if(n.eq(si(0i32)))
+        let old0 = rw_f_s4(KP_SLOT_MOVED, i.mul(su(4u32)))
+        rw_f_set_s4(KP_SLOT_MOVED, i.mul(su(4u32)), s4_add(old0, s4_from3_w(kp_take(i), sf(0.0f32))))
+        let lw0 = rw_f(KP_SLOT_LIFTED, i.mul(su(4u32)).add(su(3u32)))
+        rw_f_set(KP_SLOT_LIFTED, i.mul(su(4u32)).add(su(3u32)), lw0.max(sf(KP_SHARE)))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_GUARD_UNTIE: u32 = 16u32
+
+pub fn prog_guard_untie() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let zones = graphics.shaders.rw_buffer_u32(KP_SLOT_ZONES)
+        let base = su(KP_OF_ZONE).mul(i)
+        zones.atomic_store(base.add(su(KP_ZONE)), i)
+        zones.atomic_store(base.add(su(KP_TIE)), i)
+        zones.atomic_store(base.add(su(KP_STIFF)), su(0u32))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_GUARD_TIE: u32 = 0u32
+
+pub fn prog_guard_tie() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        let counts = graphics.shaders.rw_buffer_u32(KP_SLOT_COUNTS)
+        graphics.shaders.return_if(i.ge(graphics.shaders.RWBufferU32.atomic_load(counts, su(KP_CUTS))))
+        let cuts = graphics.shaders.rw_buffer_u32(KP_SLOT_CUTS)
+        let base = i.mul(su(8u32))
+        let id0 = kp_rw_u_load(cuts, base)
+        let id1 = kp_rw_u_load(cuts, base.add(su(1u32)))
+        let id2 = kp_rw_u_load(cuts, base.add(su(2u32)))
+        let id3 = kp_rw_u_load(cuts, base.add(su(3u32)))
+        let ids = u4(id0.bit_and(su(0x7fffffffu32)), id1, id2, id3)
+        let zones = graphics.shaders.rw_buffer_u32(KP_SLOT_ZONES)
+        let own = u4(
+            kgt_zone_of(zones, ids.x),
+            kgt_zone_of(zones, ids.y),
+            kgt_zone_of(zones, ids.z),
+            kgt_zone_of(zones, ids.w),
+        )
+        let least = own.x.min(own.y).min(own.z.min(own.w))
+        let kt = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+            let idk = kgt_u4_at(ids, kt)
+            let ownk = kgt_u4_at(own, kt)
+            let _ = graphics.shaders.RWBufferU32.atomic_min(zones, su(KP_OF_ZONE).mul(idk).add(su(KP_TIE)), least)
+            let _ = graphics.shaders.RWBufferU32.atomic_min(zones, su(KP_OF_ZONE).mul(ownk).add(su(KP_TIE)), least)
+        graphics.shaders.end_for()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_GUARD_SHORTEN: u32 = 16u32
+
+pub fn prog_guard_shorten() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let zones = graphics.shaders.rw_buffer_u32(KP_SLOT_ZONES)
+        let base = su(KP_OF_ZONE).mul(i)
+        let next = graphics.shaders.RWBufferU32.atomic_load(zones, base.add(su(KP_TIE)))
+        let val = graphics.shaders.RWBufferU32.atomic_load(zones, su(KP_OF_ZONE).mul(next).add(su(KP_TIE)))
+        zones.atomic_store(base.add(su(KP_ZONE)), val)
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_GUARD_GATHER: u32 = 40u32
+
+pub fn prog_guard_gather() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let sums = graphics.shaders.rw_buffer_i32(KP_SLOT_SUMS)
+        sums.atomic_store(i.mul(su(8u32)).add(su(7u32)), si(0i32))
+        kgt_clear_held_shift(sums, i)
+        let zones = graphics.shaders.rw_buffer_u32(KP_SLOT_ZONES)
+        let zone = kgt_zone_of(zones, i)
+        let m = rw_f_s4(KP_SLOT_MOVED, i.mul(su(4u32)))
+        let way = s3_add(s4_xyz(m), rw_f_s3(KP_SLOT_LIFTED, i.mul(su(4u32))))
+        let r = s3_sub(rw_f_s3(KP_SLOT_ORIGIN, i.mul(su(4u32))), rw_f_s3(KP_SLOT_ORIGIN, zone.mul(su(4u32))))
+        let mass = graphics.shaders.local_f32(sf(1000.0f32))
+        graphics.shaders.begin_if(m.w.gt(sf(0.0f32)))
+            mass.set(kp_tune_heaviest().div(m.w))
+        graphics.shaders.end_if()
+        let mass_v = mass.get()
+        let at = su(KP_OF_ZONE).mul(zone)
+        kgt_add_total(zones, at, mass_v)
+        kgt_add_total3(zones, at.add(su(2u32)), s3_scale(way, mass_v))
+        kgt_add_total3(zones, at.add(su(8u32)), s3_scale(r, mass_v))
+        kgt_add_total3(zones, at.add(su(14u32)), s3_scale(s3_cross(r, way), mass_v))
+        kgt_add_total3(zones, at.add(su(20u32)), s3_mul(s3_scale(r, mass_v), r))
+        let ryzx = s3(r.y, r.z, r.x)
+        kgt_add_total3(zones, at.add(su(26u32)), s3_mul(s3_scale(r, mass_v), ryzx))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+/// The rigid motion with the momentum and the spin of the zone.
+pub const PW_GUARD_CARRY: u32 = 40u32
+
+pub fn prog_guard_carry() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let moved_w = rw_f(KP_SLOT_MOVED, i.mul(su(4u32)).add(su(3u32)))
+        graphics.shaders.return_if(moved_w.eq(sf(0.0f32)))
+        let zones = graphics.shaders.rw_buffer_u32(KP_SLOT_ZONES)
+        let zone = kgt_zone_of(zones, i)
+        let at = su(KP_OF_ZONE).mul(zone)
+        let mass = kgt_total(zones, at)
+        graphics.shaders.return_if(mass.gt(sf(0.0f32)).not())
+        let alone = zone.eq(i).and(mass.sub(kp_tune_heaviest().div(moved_w)).abs().lt(sf(1e-6f32)))
+        graphics.shaders.return_if(alone)
+        let way = s3_div_s(kgt_total3(zones, at.add(su(2u32))), mass)
+        let center = s3_div_s(kgt_total3(zones, at.add(su(8u32))), mass)
+        let neg_mass = s3_splat(mass.neg())
+        let spin = s3_fma(neg_mass, s3_cross(center, way), kgt_total3(zones, at.add(su(14u32))))
+        let negmass_center = s3_mul(neg_mass, center)
+        let square = s3_max(s3_fma(negmass_center, center, kgt_total3(zones, at.add(su(20u32)))), s3_zero())
+        let center_yzx = s3(center.y, center.z, center.x)
+        let mixed = s3_fma(negmass_center, center_yzx, kgt_total3(zones, at.add(su(26u32))))
+        let whole = square.x.add(square.y).add(square.z)
+        let turn = l3_new(s3_zero())
+        let stiff = graphics.shaders.RWBufferU32.atomic_load(zones, at.add(su(KP_STIFF)))
+        graphics.shaders.begin_if(stiff.eq(su(0u32)))
+            graphics.shaders.begin_if(whole.gt(sf(1e-15f32)))
+                let sq = s3_div_s(square, whole)
+                let mx = s3_div_s(mixed, whole)
+                let sp = s3_div_s(spin, whole)
+                let lean = sf(1e-4f32)
+                let one = sf(1.0f32).add(lean)
+                let a = s3(one.sub(sq.x), mx.x.neg(), mx.z.neg())
+                let b = s3(mx.x.neg(), one.sub(sq.y), mx.y.neg())
+                let c = s3(mx.z.neg(), mx.y.neg(), one.sub(sq.z))
+                let bc = s3_cross(b, c)
+                let det = s3_dot(a, bc)
+                graphics.shaders.begin_if(det.gt(sf(1e-8f32)))
+                    let tv = s3(
+                        s3_dot(sp, bc),
+                        s3_dot(a, s3_cross(sp, c)),
+                        s3_dot(a, s3_cross(b, sp)),
+                    )
+                    l3_set(turn, s3_div_s(tv, det))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let turn_v = l3_get(turn)
+        let r = s3_sub(s3_sub(rw_f_s3(KP_SLOT_ORIGIN, i.mul(su(4u32))), rw_f_s3(KP_SLOT_ORIGIN, zone.mul(su(4u32)))), center)
+        let stepv = kp_tune_grid()
+        let angle = s3_len(turn_v)
+        let rot = l3_new(s3_cross(turn_v, r))
+        graphics.shaders.begin_if(angle.gt(sf(1e-3f32)))
+            let axis = s3_div_s(turn_v, angle)
+            let kxr = s3_cross(axis, r)
+            let half_s = sf(0.5f32).mul(angle).sin()
+            let scale2 = sf(2.0f32).mul(half_s).mul(half_s)
+            let cross2 = s3_scale(s3_cross(axis, kxr), scale2)
+            l3_set(rot, s3_fma(s3_splat(angle.sin()), kxr, cross2))
+        graphics.shaders.end_if()
+        let whole_way = s3_scale(s3_round(s3_div_s(s3_add(way, l3_get(rot)), stepv)), stepv)
+        let lifted_xyz = rw_f_s3(KP_SLOT_LIFTED, i.mul(su(4u32)))
+        rw_f_set_s4(KP_SLOT_MOVED, i.mul(su(4u32)), s4_from3_w(s3_sub(whole_way, lifted_xyz), moved_w))
+        let lifted_w = rw_f(KP_SLOT_LIFTED, i.mul(su(4u32)).add(su(3u32)))
+        rw_f_set(KP_SLOT_LIFTED, i.mul(su(4u32)).add(su(3u32)), lifted_w.max(sf(KP_SHARE)))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_GUARD_CLEAR_TOTALS: u32 = 16u32
+
+pub fn prog_guard_clear_totals() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let zones = graphics.shaders.rw_buffer_u32(KP_SLOT_ZONES)
+        let base = su(KP_OF_ZONE).mul(i)
+        let k = graphics.shaders.begin_for_hint(su(0u32), su(KP_ZONE), KP_ZONE, .Loop)
+            zones.atomic_store(base.add(k), su(0u32))
+        graphics.shaders.end_for()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+/// Ends a substep in which nothing was near. plan_watch ran strictly before.
+pub const PW_GUARD_WATCH: u32 = 40u32
+
+pub fn prog_guard_watch() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(256u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let p = rw_f_s3(KP_SLOT_X, i.mul(su(4u32)))
+        kgt_watch_path(i, p)
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+/// Ends the substep. The lift moves the cloth but not its speed. plan_finish
+/// ran strictly before to record crossings and reset per-substep counters.
+pub const PW_GUARD_FINISH: u32 = 40u32
+
+pub fn prog_guard_finish() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(256u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let status = graphics.shaders.rw_buffer_u32(KP_SLOT_STATUS)
+        let counts = graphics.shaders.rw_buffer_u32(KP_SLOT_COUNTS)
+        let sums = graphics.shaders.rw_buffer_i32(KP_SLOT_SUMS)
+        let p = l3_new(rw_f_s3(KP_SLOT_X, i.mul(su(4u32))))
+        let settled = graphics.shaders.RWBufferU32.atomic_load(counts, su(KP_SETTLED))
+        let lifted_w = rw_f(KP_SLOT_LIFTED, i.mul(su(4u32)).add(su(3u32)))
+        let moved_w = rw_f(KP_SLOT_MOVED, i.mul(su(4u32)).add(su(3u32)))
+        graphics.shaders.begin_if(u_ne(settled, su(0u32)).and(lifted_w.gt(sf(0.0f32))).and(moved_w.gt(sf(0.0f32))))
+            let way = kp_way_of(i)
+            let moved_xyz = rw_f_s3(KP_SLOT_MOVED, i.mul(su(4u32)))
+            let pushed = rw_f_s4(KP_SLOT_PUSHED, i.mul(su(4u32)))
+            let pushed_xyz = s4_xyz(pushed)
+            let dot_move = s3_dot(moved_xyz, kp_skew())
+            let skew_len = s3_len(pushed_xyz)
+            graphics.shaders.begin_if(dot_move.sub(pushed.w).abs().gt(sf(0.1f32).mul(skew_len)))
+                rw_f_set_s4(KP_SLOT_PUSHED, i.mul(su(4u32)), s4_scale_f(pushed, 0.7f32))
+            graphics.shaders.end_if()
+            let origin_xyz = rw_f_s3(KP_SLOT_ORIGIN, i.mul(su(4u32)))
+            let shove = s3_dist(s3_add(origin_xyz, way), l3_get(p))
+            let slack_y = rw_f(KP_SLOT_SLACK, i.mul(su(2u32)).add(su(1u32)))
+            let foreseen = kp_tune_reach().add(slack_y)
+            let bad = kgt_given_up(counts, status)
+            graphics.shaders.begin_if(shove.gt(sf(0.7f32).mul(foreseen)).and(bad.not()))
+                rw_f_set(KP_SLOT_SLACK, i.mul(su(2u32)).add(su(1u32)), sf(2.0f32).mul(shove))
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(shove.gt(foreseen).and(bad.not()))
+                let _ = graphics.shaders.RWBufferU32.atomic_add(status, su(STATUS_PUSHED), su(1u32))
+            graphics.shaders.end_if()
+            let next_p = s3_add(origin_xyz, way)
+            l3_set(p, next_p)
+            rw_f_set_s4(KP_SLOT_X, i.mul(su(4u32)), s4_from3_w(next_p, moved_w))
+            let repair_add = s4_from3_w(s3_sub(way, moved_xyz), sf(0.0f32))
+            rw_f_set_s4(KP_SLOT_REPAIR, i.mul(su(4u32)), repair_add)
+        graphics.shaders.end_if()
+        sums.atomic_store(i.mul(su(8u32)).add(su(7u32)), si(0i32))
+        kgt_clear_held_shift(sums, i)
+        kgt_watch_path(i, l3_get(p))
+        finish_precise(256u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tangle kernels (4)
+// ---------------------------------------------------------------------------
+
+/// Cloth that already passes through cloth: every edge that goes through a face
+/// is moved back out, until there is none.
+pub const PW_TANGLE_RELEASE: u32 = 16u32
+
+pub fn prog_tangle_release() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let zones = graphics.shaders.rw_buffer_u32(KP_SLOT_ZONES)
+        zones.atomic_store(su(KP_OF_ZONE).mul(i).add(su(KP_CAUGHT)), su(0u32))
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_TANGLE_CROSS_FACES: u32 = 40u32
+
+pub fn prog_tangle_cross_faces() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        graphics.shaders.return_if(i.ge(kp_tune_edges()))
+        let status = graphics.shaders.rw_buffer_u32(KP_SLOT_STATUS)
+        let flags = graphics.shaders.RWBufferU32.atomic_load(status, su(STATUS_FLAGS))
+        graphics.shaders.return_if(u_ne(flags.bit_and(su(FAIL_CAPACITY)), su(0u32)))
+        let counts = graphics.shaders.rw_buffer_u32(KP_SLOT_COUNTS)
+        let cuts = graphics.shaders.rw_buffer_u32(KP_SLOT_CUTS)
+        let counts_x = p_u(8u32)
+        let edge = ro_u4(KP_SLOT_FEATURES, counts_x.add(i).mul(su(4u32)))
+        let a = rw_f_s3(KP_SLOT_ORIGIN, edge.x.mul(su(4u32)))
+        let b = rw_f_s3(KP_SLOT_ORIGIN, edge.y.mul(su(4u32)))
+        let lo = s3_min(a, b)
+        let hi = s3_max(a, b)
+        let own_x = kp_kin(edge.x)
+        let own_y = kp_kin(edge.y)
+        let n = graphics.shaders.local_u32(su(0u32))
+        graphics.shaders.begin_compute_loop(std.u32.MAX)
+            let node = kgm_bvh_load_ro(KP_SLOT_NODES, n.get())
+            let hit = kgm_bvh_overlaps(node, lo, hi)
+            let inner = node.primitive.eq(su(KGM_BVH_INNER))
+            graphics.shaders.begin_if(hit.and(inner.not()))
+                let face_info = kp_load_face(node.primitive)
+                let fp = face_info.part
+                let ignored = graphics.shaders.local_bool(sb(false))
+                graphics.shaders.begin_if(kp_parts_ignored(kp_load_face(edge.z).part, fp))
+                    graphics.shaders.begin_if(u_ne(edge.w, su(KP_NO_FACE)))
+                        graphics.shaders.begin_if(kp_parts_ignored(kp_load_face(edge.w).part, fp))
+                            ignored.set(sb(true))
+                        graphics.shaders.end_if()
+                    graphics.shaders.begin_else()
+                        ignored.set(sb(true))
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+                graphics.shaders.begin_if(ignored.get().not())
+                    let f = face_info.ids
+                    let kx = kp_kin(f.x)
+                    let ky = kp_kin(f.y)
+                    let kz = kp_kin(f.z)
+                    let same_x = own_x.eq(kx).or(own_y.eq(kx))
+                    let same_y = own_x.eq(ky).or(own_y.eq(ky))
+                    let same_z = own_x.eq(kz).or(own_y.eq(kz))
+                    graphics.shaders.begin_if(same_x.or(same_y).or(same_z).not())
+                        let fa = rw_f_s3(KP_SLOT_ORIGIN, f.x.mul(su(4u32)))
+                        let fb = rw_f_s3(KP_SLOT_ORIGIN, f.y.mul(su(4u32)))
+                        let fc = rw_f_s3(KP_SLOT_ORIGIN, f.z.mul(su(4u32)))
+                        let eab = s3_sub(b, a)
+                        let pierce = kgt_pierces(eab, s3_sub(fa, a), s3_sub(fb, a), s3_sub(fc, a))
+                        graphics.shaders.begin_if(pierce)
+                            let k = graphics.shaders.RWBufferU32.atomic_add(counts, su(KP_CUTS), su(1u32))
+                            graphics.shaders.begin_if(k.lt(kp_tune_room_z()))
+                                let cut_ids = u4(edge.x, edge.y, node.primitive, su(0u32))
+                                let cnew = kp_cut_new(cut_ids, kgt_way_out(edge, node.primitive), sf(0.0f32))
+                                kp_store_cut(cuts, k, cnew)
+                            graphics.shaders.end_if()
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            n.set(kgm_bvh_next(n.get(), hit.and(inner)))
+            graphics.shaders.break_if(n.get().eq(su(0u32)))
+        graphics.shaders.end_compute_loop()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_TANGLE_PULL: u32 = 40u32
+
+pub fn prog_tangle_pull() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        let counts = graphics.shaders.rw_buffer_u32(KP_SLOT_COUNTS)
+        graphics.shaders.return_if(i.ge(graphics.shaders.RWBufferU32.atomic_load(counts, su(KP_CUTS))))
+        let cuts = graphics.shaders.rw_buffer_u32(KP_SLOT_CUTS)
+        let zones = graphics.shaders.rw_buffer_u32(KP_SLOT_ZONES)
+        let sums = graphics.shaders.rw_buffer_i32(KP_SLOT_SUMS)
+        let c = kp_load_cut(cuts, i)
+        let f = ro_u3(KP_SLOT_FACES, c.ids.z.mul(su(8u32)))
+        let ids = graphics.shaders.local_array_u32(5u32)
+        ids.store(su(0u32), c.ids.x)
+        ids.store(su(1u32), c.ids.y)
+        ids.store(su(2u32), f.x)
+        ids.store(su(3u32), f.y)
+        ids.store(su(4u32), f.z)
+        let free = graphics.shaders.local_array_f32(2u32)
+        let kf = graphics.shaders.begin_for_hint(su(0u32), su(5u32), 5u32, .Loop)
+            let idk = ids.load(kf)
+            let xw = rw_f(KP_SLOT_X, idk.mul(su(4u32)).add(su(3u32)))
+            let side_k = u_select(kf.gt(su(1u32)), su(1u32), su(0u32))
+            free.store(side_k, free.load(side_k).max(xw))
+        graphics.shaders.end_for()
+        let all_free = free.load(su(0u32)).add(free.load(su(1u32)))
+        graphics.shaders.return_if(all_free.eq(sf(0.0f32)))
+        let way0 = s3_scale(s3_add(kgt_way_so_far(c.ids.x), kgt_way_so_far(c.ids.y)), sf(-0.5f32))
+        let wfx = kgt_way_so_far(f.x)
+        let wfy = kgt_way_so_far(f.y)
+        let wfz = kgt_way_so_far(f.z)
+        let way_f = s3_div_s(s3_add(s3_add(wfx, wfy), wfz), sf(3.0f32))
+        let way = s3_add(way0, way_f)
+        let dt = p_f(3u32)
+        let miss = kp_tune_recovery().mul(dt).add(s3_dot(c.n, way))
+        let room_z = kp_tune_room_z()
+        let prev = graphics.shaders.local_array_u32(5u32)
+        let kr = graphics.shaders.begin_for_hint(su(0u32), su(5u32), 5u32, .Loop)
+            let idk = ids.load(kr)
+            let at = idk.mul(su(8u32))
+            graphics.shaders.begin_if(i.lt(room_z))
+                let caught_idx = su(KP_OF_ZONE).mul(idk).add(su(KP_CAUGHT))
+                let caught_val = su(5u32).mul(i).add(kr).add(su(1u32))
+                let old = graphics.shaders.RWBufferU32.atomic_exchange(zones, caught_idx, caught_val)
+                prev.store(kr, old)
+            graphics.shaders.end_if()
+            let xw = rw_f(KP_SLOT_X, idk.mul(su(4u32)).add(su(3u32)))
+            let skip = xw.eq(sf(0.0f32)).or(miss.le(sf(0.0f32)))
+            graphics.shaders.begin_if(skip.not())
+                let side_k = u_select(kr.gt(su(1u32)), su(1u32), su(0u32))
+                let _ = graphics.shaders.RWBufferI32.atomic_add(sums, at.add(su(7u32)), si(1i32))
+                let sfac = s_select(side_k.eq(su(1u32)), sf(-1.0f32), sf(1.0f32))
+                let free_side = free.load(side_k)
+                let amt = sfac.mul(miss).mul(free_side).div(all_free)
+                kp_add_motion(idk, s3_scale(c.n, amt))
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        graphics.shaders.begin_if(i.lt(room_z))
+            let p0 = prev.load(su(0u32))
+            let p1 = prev.load(su(1u32))
+            let p2 = prev.load(su(2u32))
+            let p3 = prev.load(su(3u32))
+            let p4 = prev.load(su(4u32))
+            let rec_ids = u4(c.ids.x, c.ids.y, c.ids.z, p0)
+            let rec_n = s3(p1.as_f32(), p2.as_f32(), p3.as_f32())
+            let rec_gap = p4.as_f32()
+            kp_store_cut(cuts, room_z.add(i), kp_cut_new(rec_ids, rec_n, rec_gap))
+        graphics.shaders.end_if()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+pub const PW_TANGLE_COME_OUT: u32 = 40u32
+
+pub fn prog_tangle_come_out() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(64u32)
+        let counts = graphics.shaders.rw_buffer_u32(KP_SLOT_COUNTS)
+        graphics.shaders.begin_if(i.eq(su(0u32)))
+            counts.atomic_store(su(KP_CUTS), su(0u32))
+        graphics.shaders.end_if()
+        graphics.shaders.return_if(i.ge(p_u(8u32)))
+        let sums = graphics.shaders.rw_buffer_i32(KP_SLOT_SUMS)
+        let n = graphics.shaders.RWBufferI32.atomic_exchange(sums, i.mul(su(8u32)).add(su(7u32)), si(0i32))
+        graphics.shaders.begin_if(n.gt(si(0i32)))
+            let p = rw_f_s4(KP_SLOT_X, i.mul(su(4u32)))
+            let pxyz = s4_xyz(p)
+            let stepd = s3_div_s(kp_take(i), n.to_f32())
+            let next_p = kp_clamp_to_searched(i, pxyz, s3_add(pxyz, stepd))
+            rw_f_set_s4(KP_SLOT_X, i.mul(su(4u32)), s4_from3_w(next_p, p.w))
+        graphics.shaders.end_if()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}

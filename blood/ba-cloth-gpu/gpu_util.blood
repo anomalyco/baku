@@ -1,0 +1,565 @@
+namespace ba_cloth_gpu
+
+// Shared host-side plumbing for graphics.shaders / graphics.dispatch:
+// Slang UBO wrapper, manifest with pr_params, kernel modules, kernel cache,
+// slot bindings, dispatch list helpers, and runner error/read/write wrappers.
+
+pub struct ShaderSource {
+    pub group: str
+    pub name: str
+    pub slang: str
+    pub hash: str
+}
+
+pub fn wrap_slang_ubo(prog: graphics.shaders.ComputeProgram, param_words: u32) -> str fails { Error } {
+    let uniform_args: Vec<str> = []
+    let k: u32 = 0u32
+    while k < param_words {
+        uniform_args.push("pr_params.p${k}")
+        k = k + 1u32
+    }
+    let cs = try {
+        prog.slang("cs_main", uniform_args)?
+    } catch {
+        _ => fail err("shader failed to declare its uniform parameter block")
+    }
+    if param_words == 0u32 {
+        return cs.source.clone()
+    }
+    let out = ""
+    out.push("struct PrParams {\n")
+    let j: u32 = 0u32
+    while j < param_words {
+        out.push("    uint p${j};\n")
+        j = j + 1u32
+    }
+    out.push("};\n")
+    out.push("[[vk::binding(0, 0)]] ConstantBuffer<PrParams> pr_params : register(b0, space0);\n")
+    out.push(cs.source)
+    out
+}
+
+pub fn make_manifest(prog: graphics.shaders.ComputeProgram, param_words: u32) -> graphics.shaders.BindingManifest fails { Error } {
+    let manifest = prog.manifest()
+    if param_words > 0u32 {
+        let bytes = checked_mul_u32(param_words, 4u32)?
+        try {
+            manifest.add_uniform("pr_params", 0u32, 0u32, 0u32, bytes, graphics.shaders.StageMask.compute())?
+        } catch {
+            _ => fail err("pr_params uniform declaration is invalid")
+        }
+    }
+    manifest
+}
+
+pub fn make_kernel_module(
+    backend: graphics.gpu.BackendKind,
+    msl: str,
+    spv_b64: str,
+) -> graphics.dispatch.gpu.KernelModule fails { Error } {
+    if backend is .Metal || backend is .Sim {
+        graphics.dispatch.gpu.KernelModule {
+            format: .Msl
+            entry: "cs_main"
+            bytes: std.bytes.of_str(msl)
+            params: .Some(graphics.dispatch.gpu.ParamsMode.None)
+        }
+    } else if backend is .Vulkan {
+        let encoded = std.bytes.of_str(spv_b64)
+        let decoded = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+            _ => fail err("kernel SPIR-V base64 is invalid")
+        }
+        graphics.dispatch.gpu.KernelModule {
+            format: .Spirv
+            entry: "main"
+            bytes: move decoded
+            params: .Some(graphics.dispatch.gpu.ParamsMode.None)
+        }
+    } else {
+        fail err("shader module backend ${backend} is not supported")
+    }
+}
+
+priv fn cpu_error_text(e: graphics.dispatch.cpu.Error) -> str {
+    let kind = match e.kind {
+        .UnknownKernel => "UnknownKernel"
+        .KernelWithoutStandIn { kernel } => "KernelWithoutStandIn ${kernel}"
+        .SignatureMismatch { kernel } => "SignatureMismatch ${kernel}"
+        .StandInChangedLayout => "StandInChangedLayout"
+        .UnsupportedKernel => "UnsupportedKernel"
+        .NotStored => "NotStored"
+        .InvalidRange => "InvalidRange"
+        .UnknownParams => "UnknownParams"
+        .MissingParams { needed, given } => "MissingParams needed=${needed} given=${given}"
+        .ParamsSizeMismatch { expected, given } => "ParamsSizeMismatch expected=${expected} given=${given}"
+        .TooManyGroups { x, y, z } => "TooManyGroups ${x}x${y}x${z}"
+        .InvalidSubgroupSize { size } => "InvalidSubgroupSize ${size}"
+        .Simulation { .. } => "Simulation"
+        _ => "CPU error"
+    }
+    match e.step {
+        .Some(at) => "${kind} at step ${at}"
+        .None => kind
+    }
+}
+
+pub fn gpu_err(ctx: str, e: graphics.dispatch.gpu.Error) -> Error {
+    err("${ctx}: ${std.text.show(e)}")
+}
+
+pub fn gpu_err_with_detail(ctx: str, e: graphics.dispatch.gpu.Error) -> Error needs { graphics.gpu.Gpu } {
+    let base = "${ctx}: ${std.text.show(e)}"
+    let is_gpu = match e.kind {
+        .Gpu { .. } => true
+        _ => false
+    }
+    if is_gpu {
+        let detail = graphics.gpu.Gpu.last_error_detail() ?? ""
+        if detail.len() > 0u64 {
+            return err("${base}: ${detail}")
+        }
+    }
+    err(base)
+}
+
+pub fn dispatch_err(ctx: str, e: graphics.dispatch.Error) -> Error {
+    err("${ctx}: ${std.text.show(e)}")
+}
+
+// ---------------------------------------------------------------------------
+// Kernel cache
+// ---------------------------------------------------------------------------
+
+/// One KernelCache is paired 1:1 with one Runner (matching the shared-session
+/// convention). GPU signatures, CPU signatures and resource scopes never
+/// leak across runners.
+pub struct KernelCache {
+    priv sigs: Map<str, graphics.dispatch.Kernel>
+    priv cpu_sigs: Map<str, graphics.dispatch.Kernel>
+    priv next_id: u64
+    priv prefix: str
+}
+
+pub fn KernelCache.new() -> KernelCache {
+    KernelCache {
+        sigs: Map.new<str, graphics.dispatch.Kernel>()
+        cpu_sigs: Map.new<str, graphics.dispatch.Kernel>()
+        next_id: 0u64
+        prefix: ""
+    }
+}
+
+pub fn KernelCache.with_prefix(prefix: str) -> KernelCache {
+    KernelCache {
+        sigs: Map.new<str, graphics.dispatch.Kernel>()
+        cpu_sigs: Map.new<str, graphics.dispatch.Kernel>()
+        next_id: 0u64
+        prefix: prefix.clone()
+    }
+}
+
+pub fn KernelCache.alloc_scope(mut c: KernelCache, prefix: str) -> str {
+    let id = c.next_id
+    c.next_id = c.next_id + 1u64
+    "${c.prefix}${prefix}.${id}/"
+}
+
+pub fn KernelCache.get(c: KernelCache, name: str) -> Option<graphics.dispatch.Kernel> {
+    if c.sigs.get_view(name) is .Some(sig) {
+        .Some(sig.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn KernelCache.ensure(
+    mut c: KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    build: fn() -> graphics.shaders.ComputeProgram,
+    param_words: u32,
+    msl: str,
+    spv_b64: str,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { Error } {
+    if c.get(name) is .Some(sig) {
+        return sig
+    }
+    let prog = build()
+    c.ensure_prog(mut runner, name, prog, param_words, msl, spv_b64)?
+}
+
+pub fn KernelCache.ensure_prog(
+    mut c: KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    prog: graphics.shaders.ComputeProgram,
+    param_words: u32,
+    msl: str,
+    spv_b64: str,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { Error } {
+    if c.get(name) is .Some(sig) {
+        return sig
+    }
+    let manifest = make_manifest(prog, param_words)?
+    let backend = graphics.gpu.Gpu.capabilities().backend
+    let module = make_kernel_module(backend, msl, spv_b64)?
+    let sig = try {
+        runner.set_compiled_kernel(name, manifest, module)?
+    } catch {
+        e => fail gpu_err_with_detail("register kernel ${name}", e)
+    }
+    c.sigs.insert(name.clone(), sig.clone())
+    sig
+}
+
+pub fn KernelCache.ensure_cpu(
+    mut c: KernelCache,
+    mut runner: graphics.dispatch.cpu.Runner,
+    name: str,
+    move prog: graphics.shaders.ComputeProgram,
+    param_words: u32,
+) -> graphics.dispatch.Kernel fails { Error } {
+    if c.cpu_sigs.get_view(name) is .Some(sig) {
+        return sig.to_owned()
+    }
+    let manifest = make_manifest(prog, param_words)?
+    let sig = try {
+        graphics.dispatch.manifest.kernel(name, manifest)?
+    } catch {
+        e => fail err("build manifest for ${name}: ${std.text.show(e)}")
+    }
+    try {
+        let _ = runner.set_kernel(name, move prog)?
+    } catch {
+        e => fail err("register CPU kernel ${name}: ${cpu_error_text(e)}")
+    }
+    c.cpu_sigs.insert(name.clone(), sig.clone())
+    sig
+}
+
+// ---------------------------------------------------------------------------
+// Slot bindings and dispatch helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SlotBind {
+    pub group: u32
+    pub binding: u32
+    pub res: graphics.dispatch.ResourceId
+    pub offset: u64 = 0u64
+    pub size: Option<u64> = .None
+    pub write_only: bool = false
+}
+
+priv fn sb_make(
+    group: u32,
+    binding: u32,
+    res: graphics.dispatch.ResourceId,
+    offset: u64,
+    size: Option<u64>,
+    write_only: bool,
+) -> SlotBind {
+    SlotBind { group: group, binding: binding, res: res, offset: offset, size: size, write_only: write_only }
+}
+
+pub fn sb_ro_f(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(0u32, 1u32 + s, res, 0u64, .None, false)
+}
+pub fn sb_ro_f_slice(s: u32, res: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(0u32, 1u32 + s, res, offset, .Some(size), false)
+}
+pub fn sb_ro_f_out(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(0u32, 1u32 + s, res, 0u64, .None, true)
+}
+
+pub fn sb_ro_w(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(0u32, 1u32 + s, res, 0u64, .None, false)
+}
+pub fn sb_ro_w_slice(s: u32, res: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(0u32, 1u32 + s, res, offset, .Some(size), false)
+}
+pub fn sb_ro_w_out(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(0u32, 1u32 + s, res, 0u64, .None, true)
+}
+
+pub fn sb_ro_u(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(0u32, 8u32 + s, res, 0u64, .None, false)
+}
+pub fn sb_ro_u_slice(s: u32, res: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(0u32, 8u32 + s, res, offset, .Some(size), false)
+}
+pub fn sb_ro_u_out(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(0u32, 8u32 + s, res, 0u64, .None, true)
+}
+
+pub fn sb_rw_f(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 16u32 + s, res, 0u64, .None, false)
+}
+pub fn sb_rw_f_slice(s: u32, res: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(3u32, 16u32 + s, res, offset, .Some(size), false)
+}
+pub fn sb_rw_f_out(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 16u32 + s, res, 0u64, .None, true)
+}
+
+pub fn sb_rw_w(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 16u32 + s, res, 0u64, .None, false)
+}
+pub fn sb_rw_w_slice(s: u32, res: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(3u32, 16u32 + s, res, offset, .Some(size), false)
+}
+pub fn sb_rw_w_out(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 16u32 + s, res, 0u64, .None, true)
+}
+
+pub fn sb_rw_u(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 24u32 + s, res, 0u64, .None, false)
+}
+pub fn sb_rw_u_slice(s: u32, res: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(3u32, 24u32 + s, res, offset, .Some(size), false)
+}
+pub fn sb_rw_u_out(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 24u32 + s, res, 0u64, .None, true)
+}
+
+pub fn sb_rw_i(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 24u32 + s, res, 0u64, .None, false)
+}
+pub fn sb_rw_i_slice(s: u32, res: graphics.dispatch.ResourceId, offset: u64, size: u64) -> SlotBind {
+    sb_make(3u32, 24u32 + s, res, offset, .Some(size), false)
+}
+pub fn sb_rw_i_out(s: u32, res: graphics.dispatch.ResourceId) -> SlotBind {
+    sb_make(3u32, 24u32 + s, res, 0u64, .None, true)
+}
+
+pub fn bind_for_sig(sig: graphics.dispatch.Kernel, slots: [SlotBind]) -> Vec<graphics.dispatch.Binding> fails { Error } {
+    let out: Vec<graphics.dispatch.Binding> = Vec.with_capacity(sig.bindings.len())
+    for b in sig.bindings {
+        match b.kind {
+            .Buffer { .. } => {
+                let found = false
+                let picked = SlotBind { group: 0u32, binding: 0u32, res: graphics.dispatch.ResourceId { raw: 0u32 } }
+                for s in slots {
+                    if s.group == b.group && s.binding == b.binding {
+                        picked = s
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    fail err("kernel ${sig.name}: missing binding for (group ${b.group}, binding ${b.binding})")
+                }
+                let prior = (b.access is .ReadWrite) && !picked.write_only
+                out.push(graphics.dispatch.Binding.buffer(
+                    b.group,
+                    b.binding,
+                    picked.res,
+                    b.access,
+                    picked.offset,
+                    picked.size,
+                    prior,
+                ))
+            }
+            _ => fail err("kernel ${sig.name}: non-buffer binding at (group ${b.group}, binding ${b.binding}) is not supported")
+        }
+    }
+    out
+}
+
+pub fn push_dispatch(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    extent: graphics.dispatch.Extent,
+    params: [u32],
+    slots: [SlotBind],
+) fails { Error } {
+    list.declare(sig.clone())
+    let bindings = bind_for_sig(sig, slots)?
+    let uniforms: Vec<graphics.dispatch.UniformBinding> = []
+    let dispatch_params: Option<graphics.dispatch.Params> = .None
+    if !sig.uniforms.is_empty() {
+        uniforms.push(graphics.dispatch.UniformBinding.inline(0u32, 0u32, params.to_vec()))
+    } else if params.len() > 0u64 {
+        dispatch_params = .Some(graphics.dispatch.Params.Inline { words: params.to_vec() })
+    }
+    list.compute(graphics.dispatch.Dispatch {
+        kernel: sig.name.clone()
+        extent: extent
+        bindings: move bindings
+        uniforms: move uniforms
+        params: move dispatch_params
+    })
+}
+
+pub fn push_dispatch_ubo_buf(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    extent: graphics.dispatch.Extent,
+    ubo_res: graphics.dispatch.ResourceId,
+    ubo_offset: u64,
+    ubo_size: u64,
+    slots: [SlotBind],
+) fails { Error } {
+    list.declare(sig.clone())
+    let bindings = bind_for_sig(sig, slots)?
+    let uniforms: Vec<graphics.dispatch.UniformBinding> = []
+    if !sig.uniforms.is_empty() {
+        uniforms.push(graphics.dispatch.UniformBinding.buffer(0u32, 0u32, ubo_res, ubo_offset, ubo_size))
+    }
+    list.compute(graphics.dispatch.Dispatch {
+        kernel: sig.name.clone()
+        extent: extent
+        bindings: move bindings
+        uniforms: move uniforms
+        params: .None
+    })
+}
+
+pub fn push_persistent(
+    mut list: graphics.dispatch.List,
+    name: str,
+    bytes: u64,
+    gen: u64,
+    host_seeded: bool,
+) -> graphics.dispatch.ResourceId {
+    list.push(graphics.dispatch.Resource {
+        name: name.clone()
+        kind: .Buffer { size: bytes }
+        lifetime: .Persistent
+        seed: if host_seeded { .Host } else { .Zero }
+        generation: .Some(gen)
+    })
+}
+
+pub fn push_persistent_zero(
+    mut list: graphics.dispatch.List,
+    name: str,
+    bytes: u64,
+    gen: u64,
+) -> graphics.dispatch.ResourceId {
+    push_persistent(mut list, name, bytes, gen, false)
+}
+
+pub fn push_input(mut list: graphics.dispatch.List, name: str, bytes: u64) -> graphics.dispatch.ResourceId {
+    list.push_resource(name, bytes, .Input)
+}
+
+pub fn push_output(mut list: graphics.dispatch.List, name: str, bytes: u64) -> graphics.dispatch.ResourceId {
+    list.push_resource(name, bytes, .Output)
+}
+
+pub fn push_scratch(mut list: graphics.dispatch.List, name: str, bytes: u64) -> graphics.dispatch.ResourceId {
+    list.push_resource(name, bytes, .Scratch)
+}
+
+pub fn backend_label(b: graphics.gpu.BackendKind) -> str {
+    match b {
+        .Sim => "sim"
+        .Metal => "metal"
+        .Vulkan => "vulkan"
+        .D3d12 => "d3d12"
+        .WebGpu => "webgpu"
+    }
+}
+
+pub fn storage_limit(caps: graphics.gpu.DeviceCapabilities) -> u64 {
+    let max_buf = caps.max_buffer_size
+    if caps.max_storage_buffer_binding_size > 0u64 {
+        if caps.max_storage_buffer_binding_size < max_buf {
+            caps.max_storage_buffer_binding_size
+        } else {
+            max_buf
+        }
+    } else {
+        max_buf
+    }
+}
+
+pub fn uniform_align(caps: graphics.gpu.DeviceCapabilities) -> u64 {
+    let a = caps.min_uniform_offset_align.to_u64()
+    if a < 256u64 {
+        256u64
+    } else {
+        a
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU runner wrappers
+// ---------------------------------------------------------------------------
+
+pub fn runner_write(
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    words: [u32],
+    gen: u64,
+) needs { graphics.gpu.Gpu } {
+    runner.write(name, words, .Some(gen))
+}
+
+pub fn runner_write_ungenerated(
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    words: [u32],
+) needs { graphics.gpu.Gpu } {
+    runner.write(name, words, .None)
+}
+
+pub fn runner_write_range(
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    offset: u64,
+    words: [u32],
+) needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        runner.write_range(name, offset, words)?
+    } catch {
+        e => fail gpu_err("write range ${name}", e)
+    }
+}
+
+pub fn runner_read(
+    runner: graphics.dispatch.gpu.Runner,
+    name: str,
+) -> Vec<u32> needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        runner.read(name)?
+    } catch {
+        e => fail gpu_err("read ${name}", e)
+    }
+}
+
+pub fn runner_read_range(
+    runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    offset: u64,
+    size: u64,
+) -> Vec<u32> needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        runner.read_range(name, offset, size)?
+    } catch {
+        e => fail gpu_err("read range ${name}", e)
+    }
+}
+
+pub fn runner_run(
+    mut runner: graphics.dispatch.gpu.Runner,
+    list: graphics.dispatch.List,
+) needs { graphics.gpu.Gpu } fails { Error } {
+    try {
+        runner.run(list)?
+    } catch {
+        graphics.dispatch.Error { kind, step } => fail dispatch_err("gpu run", graphics.dispatch.Error { kind: kind, step: step })
+        graphics.dispatch.gpu.Error { kind, step } => fail gpu_err_with_detail("gpu run", graphics.dispatch.gpu.Error { kind: kind, step: step })
+    }
+}
+
+pub fn ensure_nonzero_words(words: Vec<u32>) -> Vec<u32> {
+    if words.len() == 0u64 {
+        let out: Vec<u32> = []
+        out.push(0u32)
+        out
+    } else {
+        words.clone()
+    }
+}

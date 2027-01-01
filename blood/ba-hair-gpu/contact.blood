@@ -1,0 +1,383 @@
+namespace ba_hair_gpu
+
+// Exact closed segment/triangle feature distances. The rear-facing atlas is
+// the broad contact predictor for garments, not the continuous certificate.
+
+pub fn closest_edge(p: [f64; 3], edge: [[f64; 3]; 2]) -> [f64; 3] {
+    let a = edge[0]
+    let b = edge[1]
+    let d = d3_sub(b, a)
+    let len2 = std.f64.max(d3_len_sq(d), 1.0e-32f64)
+    let t = std.f64.clamp(d3_dot(d3_sub(p, a), d) / len2, 0.0f64, 1.0f64)
+    d3_add(a, d3_scale(d, t))
+}
+
+pub fn closest_triangle(p: [f64; 3], tri: [[f64; 3]; 3]) -> [f64; 3] {
+    let a = tri[0]
+    let b = tri[1]
+    let c = tri[2]
+    let ab = d3_sub(b, a)
+    let ac = d3_sub(c, a)
+    let n = d3_cross(ab, ac)
+    let n2 = d3_len_sq(n)
+    if n2 > 1.0e-30f64 {
+        let q = d3_sub(p, d3_scale(n, d3_dot(d3_sub(p, a), n) / n2))
+        if d3_dot(d3_cross(ab, d3_sub(q, a)), n) >= 0.0f64
+            && d3_dot(d3_cross(d3_sub(c, b), d3_sub(q, b)), n) >= 0.0f64
+            && d3_dot(d3_cross(d3_sub(a, c), d3_sub(q, c)), n) >= 0.0f64
+        {
+            return q
+        }
+    }
+    let x = closest_edge(p, [a, b])
+    let y = closest_edge(p, [b, c])
+    let z = closest_edge(p, [c, a])
+    let r = if d3_len_sq(d3_sub(x, p)) < d3_len_sq(d3_sub(y, p)) { x } else { y }
+    if d3_len_sq(d3_sub(r, p)) < d3_len_sq(d3_sub(z, p)) { r } else { z }
+}
+
+pub fn signed_distance(p: [f64; 3], t: [[f64; 3]; 3]) -> (f64, [f64; 3]) {
+    let q = closest_triangle(p, t)
+    let n = d3_normalize_or_zero(d3_cross(d3_sub(t[1], t[0]), d3_sub(t[2], t[0])))
+    let d = d3_sub(p, q)
+    let s = if d3_dot(n, d) < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    let len = d3_len(d)
+    let rcp = 1.0f64 / len
+    let dir = if std.f64.is_finite(rcp) && rcp > 0.0f64 {
+        d3_scale(d3_scale(d, rcp), s)
+    } else {
+        n
+    }
+    (s * len, dir)
+}
+
+pub fn edge_distance(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> f64 {
+    let u = d3_sub(a[1], a[0])
+    let v = d3_sub(b[1], b[0])
+    let w = d3_sub(a[0], b[0])
+    let aa = d3_len_sq(u)
+    let ab = d3_dot(u, v)
+    let bb = d3_len_sq(v)
+    let aw = d3_dot(u, w)
+    let bw = d3_dot(v, w)
+    let det = aa * bb - ab * ab
+    if det > 1.0e-16f64 * aa * bb {
+        let s = (ab * bw - bb * aw) / det
+        let t = (aa * bw - ab * aw) / det
+        if s >= 0.0f64 && s <= 1.0f64 && t >= 0.0f64 && t <= 1.0f64 {
+            return d3_len(d3_sub(d3_add(w, d3_scale(u, s)), d3_scale(v, t)))
+        }
+    }
+    let best = std.f64.INFINITY
+    let x0 = a[0]
+    let x1 = a[1]
+    let y0 = b[0]
+    let y1 = b[1]
+    best = std.f64.min(best, d3_len_sq(d3_sub(x0, closest_edge(x0, b))))
+    best = std.f64.min(best, d3_len_sq(d3_sub(x1, closest_edge(x1, b))))
+    best = std.f64.min(best, d3_len_sq(d3_sub(y0, closest_edge(y0, a))))
+    best = std.f64.min(best, d3_len_sq(d3_sub(y1, closest_edge(y1, a))))
+    std.f64.sqrt(best)
+}
+
+pub fn edge_triangle_distance(e: [[f64; 3]; 2], t: [[f64; 3]; 3]) -> f64 {
+    let a = t[0]
+    let b = t[1]
+    let c = t[2]
+    let n = d3_cross(d3_sub(b, a), d3_sub(c, a))
+    let u = d3_dot(d3_sub(e[0], a), n)
+    let v = d3_dot(d3_sub(e[1], a), n)
+    if u * v <= 0.0f64 && std.f64.abs(u - v) > 1.0e-30f64 {
+        let s = u / (u - v)
+        let p = cnt_lerp_d3(e[0], e[1], s)
+        if d3_dot(d3_cross(d3_sub(b, a), d3_sub(p, a)), n) >= 0.0f64
+            && d3_dot(d3_cross(d3_sub(c, b), d3_sub(p, b)), n) >= 0.0f64
+            && d3_dot(d3_cross(d3_sub(a, c), d3_sub(p, c)), n) >= 0.0f64
+        {
+            return 0.0f64
+        }
+    }
+    let d0 = d3_len(d3_sub(e[0], closest_triangle(e[0], t)))
+    let d1 = d3_len(d3_sub(e[1], closest_triangle(e[1], t)))
+    let d = std.f64.min(d0, d1)
+    d = std.f64.min(d, edge_distance(e, [a, b]))
+    d = std.f64.min(d, edge_distance(e, [a, c]))
+    d = std.f64.min(d, edge_distance(e, [b, c]))
+    d
+}
+
+priv fn cnt_lerp_d3(a: [f64; 3], b: [f64; 3], s: f64) -> [f64; 3] {
+    d3_add(d3_scale(a, 1.0f64 - s), d3_scale(b, s))
+}
+
+priv fn cnt_clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if lo <= hi {
+        if x < lo { lo } else if x > hi { hi } else { x }
+    } else {
+        x
+    }
+}
+
+priv fn cnt_all_finite_pt(p: [f64; 3]) -> bool {
+    std.f64.is_finite(p[0]) && std.f64.is_finite(p[1]) && std.f64.is_finite(p[2])
+}
+
+// All barycentric trajectories are convex combinations of the vertex
+// trajectories. The relative speed bound therefore covers all features,
+// even when the closest point changes face or leaves an endpoint.
+priv fn cnt_swept(
+    e: [[[f64; 3]; 2]; 2],
+    t: [[[f64; 3]; 3]; 2],
+    radius: f64,
+    is_triangle: bool,
+) -> Contact {
+    if !std.f64.is_finite(radius) || radius < 0.0f64 {
+        return Contact.Unresolved
+    }
+    for i in 0u64..2u64 {
+        for j in 0u64..2u64 {
+            if !cnt_all_finite_pt(e[i][j]) {
+                return Contact.Unresolved
+            }
+        }
+        for j in 0u64..3u64 {
+            if !cnt_all_finite_pt(t[i][j]) {
+                return Contact.Unresolved
+            }
+        }
+    }
+    let speed = 0.0f64
+    for i in 0u64..2u64 {
+        let travel = d3_sub(e[1][i], e[0][i])
+        for j in 0u64..3u64 {
+            let other = d3_sub(t[1][j], t[0][j])
+            speed = std.f64.max(speed, d3_len(d3_sub(travel, other)))
+        }
+    }
+    let pending: Vec<(f64, f64, u32)> = Vec.with_capacity(1u64)
+    pending.push((0.0f64, 1.0f64, 0u32))
+    while pending.len() > 0u64 {
+        let item = pending.pop() ?? return Contact.Unresolved
+        let a = item.0
+        let b = item.1
+        let depth = item.2
+        let f = (a + b) * 0.5f64
+        let e_mid: [[f64; 3]; 2] = [
+            cnt_lerp_d3(e[0][0], e[1][0], f),
+            cnt_lerp_d3(e[0][1], e[1][1], f),
+        ]
+        let t_mid: [[f64; 3]; 3] = [
+            cnt_lerp_d3(t[0][0], t[1][0], f),
+            cnt_lerp_d3(t[0][1], t[1][1], f),
+            cnt_lerp_d3(t[0][2], t[1][2], f),
+        ]
+        let d = if is_triangle {
+            edge_triangle_distance(e_mid, t_mid)
+        } else {
+            edge_distance(e_mid, [t_mid[0], t_mid[1]])
+        }
+        if d <= radius {
+            return Contact.Hit
+        }
+        if d > radius + speed * (b - a) * 0.5f64 {
+            continue
+        }
+        if depth >= 20u32 {
+            return Contact.Unresolved
+        }
+        pending.push((a, f, depth + 1u32))
+        pending.push((f, b, depth + 1u32))
+    }
+    Contact.Clear
+}
+
+pub fn swept_triangle(
+    edge: [[[f64; 3]; 2]; 2],
+    face: [[[f64; 3]; 3]; 2],
+    radius: f64,
+) -> Contact {
+    cnt_swept(edge, face, radius, true)
+}
+
+pub fn swept_capsule(
+    edge: [[[f64; 3]; 2]; 2],
+    axis: [[[f64; 3]; 2]; 2],
+    radius: f64,
+) -> Contact {
+    let t: [[[f64; 3]; 3]; 2] = [
+        [axis[0][0], axis[0][1], axis[0][1]],
+        [axis[1][0], axis[1][1], axis[1][1]],
+    ]
+    cnt_swept(edge, t, radius, false)
+}
+
+pub fn friction_response(
+    velocity: [f64; 3],
+    surface: [f64; 3],
+    normal: [f64; 3],
+    mu_s: f64,
+    mu_k: f64,
+) -> [f64; 3] {
+    let relative = d3_sub(velocity, surface)
+    let incoming = std.f64.max(-d3_dot(relative, normal), 0.0f64)
+    let tangent = d3_add(relative, d3_scale(normal, incoming))
+    let speed = d3_len(tangent)
+    if speed <= mu_s * incoming {
+        return surface
+    }
+    d3_add(surface, d3_scale(tangent, 1.0f64 - mu_k * incoming / speed))
+}
+
+/// Contact plane n.x >= height. Tangential velocity is specified separately.
+@derive(Copy, Show)
+pub struct Plane {
+    pub normal: [f32; 3]
+    pub height: f32
+    pub velocity: [f32; 3]
+}
+
+/// Sampled outer envelope of the evaluated torso in a Y-outward collision
+/// chart. Every active sample is a barycentric point on an actual triangle.
+/// A narrow neighbourhood stores vertical depth and the material velocity.
+pub struct Surface {
+    pub min_x: f32
+    pub min_z: f32
+    pub pitch: f32
+    pub width: u64
+    pub height: u64
+    pub field: Vec<[f32; 4]>
+}
+
+impl std.Show for Surface {
+    fn show(x: Self, mut s: str) {
+        s.push("Surface { min_x: ")
+        std.Show.show(x.min_x, mut s)
+        s.push(", min_z: ")
+        std.Show.show(x.min_z, mut s)
+        s.push(", pitch: ")
+        std.Show.show(x.pitch, mut s)
+        s.push(", width: ")
+        std.Show.show(x.width, mut s)
+        s.push(", height: ")
+        std.Show.show(x.height, mut s)
+        s.push(", field: [")
+        let i = 0u64
+        while i < x.field.len() {
+            if i > 0u64 { s.push(", ") }
+            let v = x.field[i]
+            s.push("[")
+            let j = 0u64
+            while j < 4u64 {
+                if j > 0u64 { s.push(", ") }
+                std.Show.show(v[j], mut s)
+                j = j + 1u64
+            }
+            s.push("]")
+            i = i + 1u64
+        }
+        s.push("] }")
+    }
+}
+
+pub fn Surface.new(
+    min_x: f32,
+    min_z: f32,
+    pitch: f32,
+    width: u64,
+    height: u64,
+) -> Surface fails { Error } {
+    if !std.f32.is_finite(min_x)
+        || !std.f32.is_finite(min_z)
+        || !std.f32.is_finite(pitch)
+        || pitch <= 0.0f32
+        || width < 2u64
+        || height < 2u64
+    {
+        fail err_invalid("invalid contact atlas")
+    }
+    let cells = checked_mul_u64(width, height) ?? fail err_invalid("contact atlas size overflow")
+    let field: Vec<[f32; 4]> = Vec.filled(cells, [-1000.0f32, 0.0f32, 0.0f32, 0.0f32])
+    Surface { min_x, min_z, pitch, width, height, field }
+}
+
+@overflow(wrap)
+pub fn Surface.stamp(mut surf: Surface, tri: [[f32; 3]; 3], vel: [[f32; 3]; 3]) {
+    let a = tri[0]
+    let b = v3_sub(tri[1], a)
+    let c = v3_sub(tri[2], a)
+    let det = b[0] * c[2] - c[0] * b[2]
+    if std.f32.abs(det) < 1.0e-14f32 {
+        return
+    }
+    let lo = v3_min(v3_min(a, tri[1]), tri[2])
+    let hi = v3_max(v3_max(a, tri[1]), tri[2])
+    let iz = std.f32.max(std.f32.ceil((lo[2] - surf.min_z) / surf.pitch), 0.0f32).to_u64()
+    let ix = std.f32.max(std.f32.ceil((lo[0] - surf.min_x) / surf.pitch), 0.0f32).to_u64()
+    let ez_raw = std.f32.floor((hi[2] - surf.min_z) / surf.pitch).to_i32() + 1i32
+    let ez = cnt_clamp_i32(ez_raw, 0i32, surf.height.to_i32()).to_u64()
+    let ex_raw = std.f32.floor((hi[0] - surf.min_x) / surf.pitch).to_i32() + 1i32
+    let ex = cnt_clamp_i32(ex_raw, 0i32, surf.width.to_i32()).to_u64()
+    for i in iz..ez {
+        let z = surf.min_z + i.to_f32() * surf.pitch - a[2]
+        for j in ix..ex {
+            let x = surf.min_x + j.to_f32() * surf.pitch - a[0]
+            let u = (x * c[2] - z * c[0]) / det
+            let v = (z * b[0] - x * b[2]) / det
+            if u < -1.0e-5f32 || v < -1.0e-5f32 || u + v > 1.00001f32 {
+                continue
+            }
+            let y = a[1] + u * b[1] + v * c[1]
+            let idx = i * surf.width + j
+            let old = surf.field[idx]
+            if y > old[0] {
+                let w = v3_add(
+                    v3_add(v3_scale(vel[0], 1.0f32 - u - v), v3_scale(vel[1], u)),
+                    v3_scale(vel[2], v),
+                )
+                surf.field[idx] = [y, w[0], w[1], w[2]]
+            }
+        }
+    }
+}
+
+pub fn Surface.sample(surf: Surface, p: [f32; 3]) -> Option<(f32, [f32; 3])> {
+    let x = (p[0] - surf.min_x) / surf.pitch
+    let z = (p[2] - surf.min_z) / surf.pitch
+    if x < 0.0f32 || z < 0.0f32 || x >= surf.width.to_f32() - 1.0f32 || z >= surf.height.to_f32() - 1.0f32 {
+        return .None
+    }
+    let k = z.to_u64() * surf.width + x.to_u64()
+    let a = surf.field[k][0]
+    let b = surf.field[k + 1u64][0]
+    let c = surf.field[k + surf.width][0]
+    let d = surf.field[k + surf.width + 1u64][0]
+    if std.f32.min(std.f32.min(std.f32.min(a, b), c), d) < -500.0f32 {
+        return .None
+    }
+    let u = std.f32.fract(x)
+    let v = std.f32.fract(z)
+    let dx = ((1.0f32 - v) * (b - a) + v * (d - c)) / surf.pitch
+    let dz = ((1.0f32 - u) * (c - a) + u * (d - b)) / surf.pitch
+    let h = (1.0f32 - v) * ((1.0f32 - u) * a + u * b) + v * ((1.0f32 - u) * c + u * d)
+    let n = v3_normalize([-dx, 1.0f32, -dz])
+    .Some(((p[1] - h) * n[1], n))
+}
+
+/// Number of straight chords needed to bound circular arc error. Takes
+/// unwrapped angular travel: endpoint quaternions cannot encode a turn.
+pub fn arc_subdivisions(angle: f64, lever: f64, budget: f64) -> u64 fails { Error } {
+    if !std.f64.is_finite(angle)
+        || !std.f64.is_finite(lever)
+        || !std.f64.is_finite(budget)
+        || budget <= 0.0f64
+        || lever <= 0.0f64
+    {
+        fail err_invalid("invalid arc or tolerance")
+    }
+    let step = 2.0f64 * std.f64.acos(1.0f64 - std.f64.min(budget, lever) / lever)
+    let n = std.f64.max(std.f64.ceil(std.f64.abs(angle) / step), 1.0f64)
+    if !std.f64.is_finite(n) || n > std.u32.MAX.to_f64() {
+        fail err_invalid("motion requires smaller pose intervals")
+    }
+    n.to_u64()
+}

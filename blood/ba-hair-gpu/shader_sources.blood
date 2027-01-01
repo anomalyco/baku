@@ -1,0 +1,28 @@
+namespace ba_hair_gpu
+
+/// Returns all 21 hair compute shader Slang sources and expected hashes.
+pub fn shader_sources() -> Vec<ShaderSource> fails { Error } {
+    let out = Vec.with_capacity<ShaderSource>(21u64)
+    out.push(ShaderSource { group: "main", name: "rods_scatter", slang: wrap_slang_ubo(prog_rods_scatter(), PW_RODS_SCATTER)?, hash: HASH_RODS_SCATTER.clone() })
+    out.push(ShaderSource { group: "main", name: "rods_solve", slang: wrap_slang_ubo(prog_rods_solve(), PW_RODS_SOLVE)?, hash: HASH_RODS_SOLVE.clone() })
+    out.push(ShaderSource { group: "main", name: "interp_eval", slang: wrap_slang_ubo(prog_interp_eval(), PW_INTERP_EVAL)?, hash: HASH_INTERP_EVAL.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_scatter", slang: wrap_slang_ubo(prog_groom_scatter(), PW_GROOM_SCATTER)?, hash: HASH_GROOM_SCATTER.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_solve", slang: wrap_slang_ubo(prog_groom_solve(), PW_GROOM_SOLVE)?, hash: HASH_GROOM_SOLVE.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_settle_fused", slang: wrap_slang_ubo(prog_groom_settle_fused(), PW_GROOM_SETTLE_FUSED)?, hash: HASH_GROOM_SETTLE_FUSED.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_seg_hash_build", slang: wrap_slang_ubo(prog_groom_seg_hash_build(), PW_GROOM_SEG_HASH_BUILD)?, hash: HASH_GROOM_SEG_HASH_BUILD.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_seg_contact_solve", slang: wrap_slang_ubo(prog_groom_seg_contact_solve(), PW_GROOM_SEG_CONTACT_SOLVE)?, hash: HASH_GROOM_SEG_CONTACT_SOLVE.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_seg_contact_apply", slang: wrap_slang_ubo(prog_groom_seg_contact_apply(), PW_GROOM_SEG_CONTACT_APPLY)?, hash: HASH_GROOM_SEG_CONTACT_APPLY.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_seg_contact_ftl", slang: wrap_slang_ubo(prog_groom_seg_contact_ftl(), PW_GROOM_SEG_CONTACT_FTL)?, hash: HASH_GROOM_SEG_CONTACT_FTL.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_seg_contact_align", slang: wrap_slang_ubo(prog_groom_seg_contact_align(), PW_GROOM_SEG_CONTACT_ALIGN)?, hash: HASH_GROOM_SEG_CONTACT_ALIGN.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_settle_check", slang: wrap_slang_ubo(prog_groom_settle_check(), PW_GROOM_SETTLE_CHECK)?, hash: HASH_GROOM_SETTLE_CHECK.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_zero_vel", slang: wrap_slang_ubo(prog_groom_zero_vel(), PW_GROOM_ZERO_VEL)?, hash: HASH_GROOM_ZERO_VEL.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_solve_wg", slang: wrap_slang_ubo(prog_groom_solve_wg(), PW_GROOM_SOLVE_WG)?, hash: HASH_GROOM_SOLVE_WG.clone() })
+    out.push(ShaderSource { group: "main", name: "groom_settle_wg", slang: wrap_slang_ubo(prog_groom_settle_wg(), PW_GROOM_SETTLE_WG)?, hash: HASH_GROOM_SETTLE_WG.clone() })
+    out.push(ShaderSource { group: "main", name: "rods_scatter_16", slang: wrap_slang_ubo(prog_rods_scatter_16(), PW_RODS_SCATTER_16)?, hash: HASH_RODS_SCATTER_16.clone() })
+    out.push(ShaderSource { group: "main", name: "rods_solve_16", slang: wrap_slang_ubo(prog_rods_solve_16(), PW_RODS_SOLVE_16)?, hash: HASH_RODS_SOLVE_16.clone() })
+    out.push(ShaderSource { group: "main", name: "rods_scatter_64", slang: wrap_slang_ubo(prog_rods_scatter_64(), PW_RODS_SCATTER_64)?, hash: HASH_RODS_SCATTER_64.clone() })
+    out.push(ShaderSource { group: "main", name: "rods_solve_64", slang: wrap_slang_ubo(prog_rods_solve_64(), PW_RODS_SOLVE_64)?, hash: HASH_RODS_SOLVE_64.clone() })
+    out.push(ShaderSource { group: "main", name: "rods_scatter_128", slang: wrap_slang_ubo(prog_rods_scatter_128(), PW_RODS_SCATTER_128)?, hash: HASH_RODS_SCATTER_128.clone() })
+    out.push(ShaderSource { group: "main", name: "rods_solve_128", slang: wrap_slang_ubo(prog_rods_solve_128(), PW_RODS_SOLVE_128)?, hash: HASH_RODS_SOLVE_128.clone() })
+    move out
+}

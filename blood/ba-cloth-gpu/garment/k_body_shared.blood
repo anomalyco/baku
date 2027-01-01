@@ -1,0 +1,837 @@
+namespace ba_cloth_gpu.garment
+
+// Shared helpers ported 1:1 from garment/body_data.wgsl, garment/body_planes.wgsl,
+// garment/body_fence.wgsl and the shared struct declarations of body.wgsl.
+// Everything is prefixed kbs_ and priv so every body kernel in this namespace can
+// use the same loaders and exact plane-selection math.
+//
+// Uniform Setup sits at PrParams words 16..27 (12 words, 48 bytes):
+//   16 shells u32, 17 links u32, 18 touches u32, 19 gap f32,
+//   20 travel f32, 21 recovery f32, 22 layers u32, 23 longest f32,
+//   24 reach f32, 25 leaves u32, 26 grain f32, 27 turn u32.
+// EdgeParams sits at PrParams words 16..19:
+//   16 count u32, 17 reach_max f32, 18 min_gap f32, 19 pad u32.
+//
+// GPU word layouts (all little-endian words of true u32 bits):
+//   Triangle { ids[4], across[4] } = 8 words.
+//   Shell { lo[3], gap, hi[3], friction, solid, first } = 12 words (pad 10..11).
+//   ClothTri { ids[4], rest[4] } = 8 words.
+//   Watch { at[3], reach, drift[3], since, head, clear, far, near } = 12 words.
+//   Ridge { a, b, left, right, shell, blunt, sharp_x, sharp_y } = 8 words.
+//   Link { w[3], tri, moved[3], entry, depth, side, next, pad, plane[4] } = 16 words.
+//   Touch { plane[4], next[3], side, ridge, since, pad[2] } = 12 words.
+
+pub const kbs_NONE: u32 = 0xffffffffu32
+// Vertices with more reachable planes than this are reduced in parallel by a
+// full 256-thread workgroup instead of one thread. Every plane is kept (no cap).
+pub const kbs_HEAVY_THRESHOLD: u32 = 64u32
+pub const kbs_CC_SETTLED: u32 = 10u32
+
+// ---------------------------------------------------------------------------
+// Shared structs (shader values, decoded from the word buffers)
+// ---------------------------------------------------------------------------
+
+priv struct kbs_Setup {
+    priv shells: graphics.shaders.Uint
+    priv links: graphics.shaders.Uint
+    priv touches: graphics.shaders.Uint
+    priv gap: graphics.shaders.Scalar
+    priv travel: graphics.shaders.Scalar
+    priv recovery: graphics.shaders.Scalar
+    priv layers: graphics.shaders.Uint
+    priv longest: graphics.shaders.Scalar
+    priv reach: graphics.shaders.Scalar
+    priv leaves: graphics.shaders.Uint
+    priv grain: graphics.shaders.Scalar
+    priv turn: graphics.shaders.Uint
+}
+
+priv struct kbs_Triangle {
+    priv ids: U4
+    priv across: U4
+}
+
+priv struct kbs_Shell {
+    priv lo: S3
+    priv gap: graphics.shaders.Scalar
+    priv hi: S3
+    priv friction: graphics.shaders.Scalar
+    priv solid: graphics.shaders.Uint
+    priv first: graphics.shaders.Uint
+}
+
+priv struct kbs_Ridge {
+    priv a: graphics.shaders.Uint
+    priv b: graphics.shaders.Uint
+    priv left: graphics.shaders.Uint
+    priv right: graphics.shaders.Uint
+    priv shell: graphics.shaders.Uint
+    priv blunt: graphics.shaders.Scalar
+    priv sharp_x: graphics.shaders.Scalar
+    priv sharp_y: graphics.shaders.Scalar
+}
+
+priv struct kbs_ClothTri {
+    priv ids: U4
+    priv rest: S4
+}
+
+priv struct kbs_Watch {
+    priv at: S3
+    priv reach: graphics.shaders.Scalar
+    priv drift: S3
+    priv since: graphics.shaders.Uint
+    priv head: graphics.shaders.Uint
+    priv clear: graphics.shaders.Scalar
+    priv far: graphics.shaders.Uint
+    priv near: graphics.shaders.Uint
+}
+
+priv struct kbs_Link {
+    priv w: S3
+    priv tri: graphics.shaders.Uint
+    priv moved: S3
+    priv entry: graphics.shaders.Uint
+    priv depth: graphics.shaders.Scalar
+    priv side: graphics.shaders.Scalar
+    priv next: graphics.shaders.Uint
+    priv plane: S4
+}
+
+priv struct kbs_Touch {
+    priv plane: S4
+    priv next: U3
+    priv side: graphics.shaders.Uint
+    priv ridge: graphics.shaders.Uint
+    priv since: graphics.shaders.Uint
+}
+
+// ---------------------------------------------------------------------------
+// Uniform readers: Setup words 16..27, EdgeParams words 16..19
+// ---------------------------------------------------------------------------
+
+priv fn kbs_setup() -> kbs_Setup needs { graphics.shaders.ComputeBuild } {
+    kbs_Setup {
+        shells: p_u(16u32),
+        links: p_u(17u32),
+        touches: p_u(18u32),
+        gap: p_f(19u32),
+        travel: p_f(20u32),
+        recovery: p_f(21u32),
+        layers: p_u(22u32),
+        longest: p_f(23u32),
+        reach: p_f(24u32),
+        leaves: p_u(25u32),
+        grain: p_f(26u32),
+        turn: p_u(27u32),
+    }
+}
+
+priv fn kbs_setup_shells() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    p_u(16u32)
+}
+
+priv fn kbs_setup_links() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    p_u(17u32)
+}
+
+priv fn kbs_setup_touches() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    p_u(18u32)
+}
+
+priv fn kbs_setup_gap() -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    p_f(19u32)
+}
+
+priv fn kbs_setup_travel() -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    p_f(20u32)
+}
+
+priv fn kbs_setup_recovery() -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    p_f(21u32)
+}
+
+priv fn kbs_setup_layers() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    p_u(22u32)
+}
+
+priv fn kbs_setup_longest() -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    p_f(23u32)
+}
+
+priv fn kbs_setup_reach() -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    p_f(24u32)
+}
+
+priv fn kbs_setup_leaves() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    p_u(25u32)
+}
+
+priv fn kbs_setup_grain() -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    p_f(26u32)
+}
+
+priv fn kbs_setup_turn() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    p_u(27u32)
+}
+
+priv fn kbs_edge_count() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    p_u(16u32)
+}
+
+priv fn kbs_edge_reach_max() -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    p_f(17u32)
+}
+
+priv fn kbs_edge_min_gap() -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    p_f(18u32)
+}
+
+// ---------------------------------------------------------------------------
+// Word-buffer struct loaders/storers (exact WGSL field offsets)
+// ---------------------------------------------------------------------------
+
+// Triangle: tris RO_U32(slot) true-bit word buffer.
+priv fn kbs_triangle_load_ro_u32(slot: u32, i: graphics.shaders.Uint) -> kbs_Triangle needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(8u32))
+    kbs_Triangle {
+        ids: ro_u4(slot, b),
+        across: ro_u4(slot, b.add(su(4u32))),
+    }
+}
+
+// Shell: shells RO_U32(slot) true-bit word buffer (floats stored as f32 bits).
+priv fn kbs_shell_load_ro_u32(slot: u32, i: graphics.shaders.Uint) -> kbs_Shell needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(12u32))
+    kbs_Shell {
+        lo: ro_us3(slot, b),
+        gap: ro_uf(slot, b.add(su(3u32))),
+        hi: ro_us3(slot, b.add(su(4u32))),
+        friction: ro_uf(slot, b.add(su(7u32))),
+        solid: ro_u(slot, b.add(su(8u32))),
+        first: ro_u(slot, b.add(su(9u32))),
+    }
+}
+
+// Ridge: ridges RO_U32(slot) true-bit word buffer (body.wgsl read side).
+priv fn kbs_ridge_load_ro_u32(slot: u32, i: graphics.shaders.Uint) -> kbs_Ridge needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(8u32))
+    kbs_Ridge {
+        a: ro_u(slot, b),
+        b: ro_u(slot, b.add(su(1u32))),
+        left: ro_u(slot, b.add(su(2u32))),
+        right: ro_u(slot, b.add(su(3u32))),
+        shell: ro_u(slot, b.add(su(4u32))),
+        blunt: ro_uf(slot, b.add(su(5u32))),
+        sharp_x: ro_uf(slot, b.add(su(6u32))),
+        sharp_y: ro_uf(slot, b.add(su(7u32))),
+    }
+}
+
+// Ridge: ridges RW_WORD(slot) BaU32 struct buffer (body_sharp write side).
+priv fn kbs_ridge_load_rw_word(slot: u32, i: graphics.shaders.Uint) -> kbs_Ridge needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(8u32))
+    let buf = rw_word(slot)
+    kbs_Ridge {
+        a: rw_w_u(buf, b),
+        b: rw_w_u(buf, b.add(su(1u32))),
+        left: rw_w_u(buf, b.add(su(2u32))),
+        right: rw_w_u(buf, b.add(su(3u32))),
+        shell: rw_w_u(buf, b.add(su(4u32))),
+        blunt: rw_w_u(buf, b.add(su(5u32))).as_f32(),
+        sharp_x: rw_w_u(buf, b.add(su(6u32))).as_f32(),
+        sharp_y: rw_w_u(buf, b.add(su(7u32))).as_f32(),
+    }
+}
+
+priv fn kbs_ridge_store_rw_word(slot: u32, i: graphics.shaders.Uint, r: kbs_Ridge) needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(8u32))
+    let buf = rw_word(slot)
+    rw_w_set_u(buf, b, r.a)
+    rw_w_set_u(buf, b.add(su(1u32)), r.b)
+    rw_w_set_u(buf, b.add(su(2u32)), r.left)
+    rw_w_set_u(buf, b.add(su(3u32)), r.right)
+    rw_w_set_u(buf, b.add(su(4u32)), r.shell)
+    rw_w_set_u(buf, b.add(su(5u32)), r.blunt.as_uint())
+    rw_w_set_u(buf, b.add(su(6u32)), r.sharp_x.as_uint())
+    rw_w_set_u(buf, b.add(su(7u32)), r.sharp_y.as_uint())
+}
+
+priv fn kbs_ridge_set_sharp_rw_word(slot: u32, i: graphics.shaders.Uint, sx: graphics.shaders.Scalar, sy: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(8u32))
+    let buf = rw_word(slot)
+    rw_w_set_u(buf, b.add(su(6u32)), sx.as_uint())
+    rw_w_set_u(buf, b.add(su(7u32)), sy.as_uint())
+}
+
+// ClothTri: cloth RO_WORD(slot) BaU32 struct buffer.
+priv fn kbs_clothtri_load_ro_word(slot: u32, i: graphics.shaders.Uint) -> kbs_ClothTri needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(8u32))
+    let buf = ro_word(slot)
+    kbs_ClothTri {
+        ids: U4 {
+            x: ro_w_u(buf, b),
+            y: ro_w_u(buf, b.add(su(1u32))),
+            z: ro_w_u(buf, b.add(su(2u32))),
+            w: ro_w_u(buf, b.add(su(3u32))),
+        },
+        rest: S4 {
+            x: ro_w_u(buf, b.add(su(4u32))).as_f32(),
+            y: ro_w_u(buf, b.add(su(5u32))).as_f32(),
+            z: ro_w_u(buf, b.add(su(6u32))).as_f32(),
+            w: ro_w_u(buf, b.add(su(7u32))).as_f32(),
+        },
+    }
+}
+
+// Watch: watch RO_U32(slot) true-bit word buffer (body_fence read side).
+priv fn kbs_watch_load_ro_u32(slot: u32, i: graphics.shaders.Uint) -> kbs_Watch needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(12u32))
+    kbs_Watch {
+        at: ro_us3(slot, b),
+        reach: ro_uf(slot, b.add(su(3u32))),
+        drift: ro_us3(slot, b.add(su(4u32))),
+        since: ro_u(slot, b.add(su(7u32))),
+        head: ro_u(slot, b.add(su(8u32))),
+        clear: ro_uf(slot, b.add(su(9u32))),
+        far: ro_u(slot, b.add(su(10u32))),
+        near: ro_u(slot, b.add(su(11u32))),
+    }
+}
+
+// Watch: watch RW_WORD(slot) BaU32 struct buffer (body_plan / body read-write).
+priv fn kbs_watch_load_rw_word(slot: u32, i: graphics.shaders.Uint) -> kbs_Watch needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(12u32))
+    let buf = rw_word(slot)
+    kbs_Watch {
+        at: S3 {
+            x: rw_w_u(buf, b).as_f32(),
+            y: rw_w_u(buf, b.add(su(1u32))).as_f32(),
+            z: rw_w_u(buf, b.add(su(2u32))).as_f32(),
+        },
+        reach: rw_w_u(buf, b.add(su(3u32))).as_f32(),
+        drift: S3 {
+            x: rw_w_u(buf, b.add(su(4u32))).as_f32(),
+            y: rw_w_u(buf, b.add(su(5u32))).as_f32(),
+            z: rw_w_u(buf, b.add(su(6u32))).as_f32(),
+        },
+        since: rw_w_u(buf, b.add(su(7u32))),
+        head: rw_w_u(buf, b.add(su(8u32))),
+        clear: rw_w_u(buf, b.add(su(9u32))).as_f32(),
+        far: rw_w_u(buf, b.add(su(10u32))),
+        near: rw_w_u(buf, b.add(su(11u32))),
+    }
+}
+
+priv fn kbs_watch_store_rw_word(slot: u32, i: graphics.shaders.Uint, w: kbs_Watch) needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(12u32))
+    let buf = rw_word(slot)
+    rw_w_set_u(buf, b, w.at.x.as_uint())
+    rw_w_set_u(buf, b.add(su(1u32)), w.at.y.as_uint())
+    rw_w_set_u(buf, b.add(su(2u32)), w.at.z.as_uint())
+    rw_w_set_u(buf, b.add(su(3u32)), w.reach.as_uint())
+    rw_w_set_u(buf, b.add(su(4u32)), w.drift.x.as_uint())
+    rw_w_set_u(buf, b.add(su(5u32)), w.drift.y.as_uint())
+    rw_w_set_u(buf, b.add(su(6u32)), w.drift.z.as_uint())
+    rw_w_set_u(buf, b.add(su(7u32)), w.since)
+    rw_w_set_u(buf, b.add(su(8u32)), w.head)
+    rw_w_set_u(buf, b.add(su(9u32)), w.clear.as_uint())
+    rw_w_set_u(buf, b.add(su(10u32)), w.far)
+    rw_w_set_u(buf, b.add(su(11u32)), w.near)
+}
+
+priv fn kbs_watch_set_reach_rw_word(slot: u32, i: graphics.shaders.Uint, reach: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(12u32))
+    let buf = rw_word(slot)
+    rw_w_set_u(buf, b.add(su(3u32)), reach.as_uint())
+}
+
+// Link: links/fresh RW_U32(slot) true-bit word buffer (body read-write).
+priv fn kbs_link_load_rw_u32(slot: u32, i: graphics.shaders.Uint) -> kbs_Link needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(16u32))
+    kbs_Link {
+        w: S3 {
+            x: rw_u_f(slot, b),
+            y: rw_u_f(slot, b.add(su(1u32))),
+            z: rw_u_f(slot, b.add(su(2u32))),
+        },
+        tri: rw_u_word(slot, b.add(su(3u32))),
+        moved: S3 {
+            x: rw_u_f(slot, b.add(su(4u32))),
+            y: rw_u_f(slot, b.add(su(5u32))),
+            z: rw_u_f(slot, b.add(su(6u32))),
+        },
+        entry: rw_u_word(slot, b.add(su(7u32))),
+        depth: rw_u_f(slot, b.add(su(8u32))),
+        side: rw_u_f(slot, b.add(su(9u32))),
+        next: rw_u_word(slot, b.add(su(10u32))),
+        plane: S4 {
+            x: rw_u_f(slot, b.add(su(12u32))),
+            y: rw_u_f(slot, b.add(su(13u32))),
+            z: rw_u_f(slot, b.add(su(14u32))),
+            w: rw_u_f(slot, b.add(su(15u32))),
+        },
+    }
+}
+
+priv fn kbs_link_store_rw_u32(slot: u32, i: graphics.shaders.Uint, l: kbs_Link) needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(16u32))
+    rw_u_set_f(slot, b, l.w.x)
+    rw_u_set_f(slot, b.add(su(1u32)), l.w.y)
+    rw_u_set_f(slot, b.add(su(2u32)), l.w.z)
+    rw_u_word_set(slot, b.add(su(3u32)), l.tri)
+    rw_u_set_f(slot, b.add(su(4u32)), l.moved.x)
+    rw_u_set_f(slot, b.add(su(5u32)), l.moved.y)
+    rw_u_set_f(slot, b.add(su(6u32)), l.moved.z)
+    rw_u_word_set(slot, b.add(su(7u32)), l.entry)
+    rw_u_set_f(slot, b.add(su(8u32)), l.depth)
+    rw_u_set_f(slot, b.add(su(9u32)), l.side)
+    rw_u_word_set(slot, b.add(su(10u32)), l.next)
+    rw_u_set_f(slot, b.add(su(12u32)), l.plane.x)
+    rw_u_set_f(slot, b.add(su(13u32)), l.plane.y)
+    rw_u_set_f(slot, b.add(su(14u32)), l.plane.z)
+    rw_u_set_f(slot, b.add(su(15u32)), l.plane.w)
+}
+
+// Touch: touches RW_WORD(slot) BaU32 struct buffer.
+priv fn kbs_touch_load_rw_word(slot: u32, i: graphics.shaders.Uint) -> kbs_Touch needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(12u32))
+    let buf = rw_word(slot)
+    kbs_Touch {
+        plane: S4 {
+            x: rw_w_u(buf, b).as_f32(),
+            y: rw_w_u(buf, b.add(su(1u32))).as_f32(),
+            z: rw_w_u(buf, b.add(su(2u32))).as_f32(),
+            w: rw_w_u(buf, b.add(su(3u32))).as_f32(),
+        },
+        next: U3 {
+            x: rw_w_u(buf, b.add(su(4u32))),
+            y: rw_w_u(buf, b.add(su(5u32))),
+            z: rw_w_u(buf, b.add(su(6u32))),
+        },
+        side: rw_w_u(buf, b.add(su(7u32))),
+        ridge: rw_w_u(buf, b.add(su(8u32))),
+        since: rw_w_u(buf, b.add(su(9u32))),
+    }
+}
+
+priv fn kbs_touch_store_rw_word(slot: u32, i: graphics.shaders.Uint, t: kbs_Touch) needs { graphics.shaders.ComputeBuild } {
+    let b = i.mul(su(12u32))
+    let buf = rw_word(slot)
+    rw_w_set_u(buf, b, t.plane.x.as_uint())
+    rw_w_set_u(buf, b.add(su(1u32)), t.plane.y.as_uint())
+    rw_w_set_u(buf, b.add(su(2u32)), t.plane.z.as_uint())
+    rw_w_set_u(buf, b.add(su(3u32)), t.plane.w.as_uint())
+    rw_w_set_u(buf, b.add(su(4u32)), t.next.x)
+    rw_w_set_u(buf, b.add(su(5u32)), t.next.y)
+    rw_w_set_u(buf, b.add(su(6u32)), t.next.z)
+    rw_w_set_u(buf, b.add(su(7u32)), t.side)
+    rw_w_set_u(buf, b.add(su(8u32)), t.ridge)
+    rw_w_set_u(buf, b.add(su(9u32)), t.since)
+}
+
+// ---------------------------------------------------------------------------
+// body_planes.wgsl: exact, order-independent worst-plane selection
+// ---------------------------------------------------------------------------
+
+// Total order over raw bits so ties (including w, signed zero and NaN) resolve
+// identically regardless of slice order or reduction width.
+priv fn kbs_before(a: S4, b: S4) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let ax = a.x.as_uint()
+    let ay = a.y.as_uint()
+    let az = a.z.as_uint()
+    let aw = a.w.as_uint()
+    let bx = b.x.as_uint()
+    let by = b.y.as_uint()
+    let bz = b.z.as_uint()
+    let bw = b.w.as_uint()
+    b_select(
+        ax.eq(bx).not(),
+        ax.lt(bx),
+        b_select(
+            ay.eq(by).not(),
+            ay.lt(by),
+            b_select(az.eq(bz).not(), az.lt(bz), aw.lt(bw)),
+        ),
+    )
+}
+
+priv fn kbs_worse(d: graphics.shaders.Scalar, c: S4, best_d: graphics.shaders.Scalar, best_c: S4) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    d.lt(best_d)
+        .or(d.eq(best_d).and(d.lt(sf(0.0f32))).and(kbs_before(c, best_c)))
+}
+
+priv fn kbs_worst_plane_slice_ro(plane_slot: u32, p: S3, base: graphics.shaders.Uint, count: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let worst = l4_new(s4_zero())
+    let least = graphics.shaders.local_f32(sf(0.0f32))
+    let end = base.add(count)
+    let k = graphics.shaders.begin_for_hint(base, end, std.u32.MAX, .Loop)
+    let c = ro_s4(plane_slot, k.mul(su(4u32)))
+    let cxyz = s3(c.x, c.y, c.z)
+    let d = s3_dot(p, cxyz).sub(c.w)
+    graphics.shaders.begin_if(kbs_worse(d, c, least.get(), l4_get(worst)))
+    least.set(d)
+    l4_set(worst, c)
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    l4_get(worst)
+}
+
+priv fn kbs_worst_plane_slice_rw(plane_slot: u32, p: S3, base: graphics.shaders.Uint, count: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let worst = l4_new(s4_zero())
+    let least = graphics.shaders.local_f32(sf(0.0f32))
+    let end = base.add(count)
+    let k = graphics.shaders.begin_for_hint(base, end, std.u32.MAX, .Loop)
+    let c = rw_f_s4(plane_slot, k.mul(su(4u32)))
+    let cxyz = s3(c.x, c.y, c.z)
+    let d = s3_dot(p, cxyz).sub(c.w)
+    graphics.shaders.begin_if(kbs_worse(d, c, least.get(), l4_get(worst)))
+    least.set(d)
+    l4_set(worst, c)
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    l4_get(worst)
+}
+
+// Body family default: planes is RW_F32(5).
+priv fn kbs_worst_plane_slice(p: S3, base: graphics.shaders.Uint, count: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kbs_worst_plane_slice_rw(5u32, p, base, count)
+}
+
+// body_fence default: planes is RO_F32(0).
+priv fn kbs_fence_worst_plane_slice(p: S3, base: graphics.shaders.Uint, count: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kbs_worst_plane_slice_ro(0u32, p, base, count)
+}
+
+// Cooperative 256-thread reduction over planes[base .. base + count].
+// Must be called from uniform control flow with identical (p, base, count).
+// wg_plane holds 4 floats per lane (1024 words), wg_dist 1 float per lane (256).
+// kbs_worst_plane_wg reads RO_F32(0) (body_fence fence_heavy / stop_heavy slot).
+// kbs_worst_plane_wg_rw reads RW_F32(plane_slot) (body.wgsl stop_heavy slot 5).
+priv fn kbs_worst_plane_wg(p: S3, base: graphics.shaders.Uint, count: graphics.shaders.Uint, lid: graphics.shaders.Uint, wg_plane: graphics.shaders.SharedF32, wg_dist: graphics.shaders.SharedF32) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let worst = l4_new(s4_zero())
+    let least = graphics.shaders.local_f32(sf(0.0f32))
+    let end = base.add(count)
+    let k = graphics.shaders.local_u32(base.add(lid))
+    graphics.shaders.begin_while(|| { k.get().lt(end) }, std.u32.MAX)
+    let c = ro_s4(0u32, k.get().mul(su(4u32)))
+    let cxyz = s3(c.x, c.y, c.z)
+    let d = s3_dot(p, cxyz).sub(c.w)
+    graphics.shaders.begin_if(kbs_worse(d, c, least.get(), l4_get(worst)))
+    least.set(d)
+    l4_set(worst, c)
+    graphics.shaders.end_if()
+    k.set(k.get().add(su(256u32)))
+    graphics.shaders.end_while()
+    let wv = l4_get(worst)
+    let pbase = lid.mul(su(4u32))
+    wg_plane.store(pbase, wv.x)
+    wg_plane.store(pbase.add(su(1u32)), wv.y)
+    wg_plane.store(pbase.add(su(2u32)), wv.z)
+    wg_plane.store(pbase.add(su(3u32)), wv.w)
+    wg_dist.store(lid, least.get())
+    graphics.shaders.workgroup_barrier()
+    let stride = graphics.shaders.local_u32(su(128u32))
+    graphics.shaders.begin_uniform_while(|| { stride.get().gt(su(0u32)) }, 8u32)
+    graphics.shaders.begin_if(lid.lt(stride.get()))
+    let other = lid.add(stride.get())
+    let od = wg_dist.load(other)
+    let ob = other.mul(su(4u32))
+    let oc = S4 {
+        x: wg_plane.load(ob),
+        y: wg_plane.load(ob.add(su(1u32))),
+        z: wg_plane.load(ob.add(su(2u32))),
+        w: wg_plane.load(ob.add(su(3u32))),
+    }
+    let md = wg_dist.load(lid)
+    let mb = lid.mul(su(4u32))
+    let mc = S4 {
+        x: wg_plane.load(mb),
+        y: wg_plane.load(mb.add(su(1u32))),
+        z: wg_plane.load(mb.add(su(2u32))),
+        w: wg_plane.load(mb.add(su(3u32))),
+    }
+    graphics.shaders.begin_if(kbs_worse(od, oc, md, mc))
+    wg_dist.store(lid, od)
+    wg_plane.store(mb, oc.x)
+    wg_plane.store(mb.add(su(1u32)), oc.y)
+    wg_plane.store(mb.add(su(2u32)), oc.z)
+    wg_plane.store(mb.add(su(3u32)), oc.w)
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.workgroup_barrier()
+    stride.set(stride.get().shr(su(1u32)))
+    graphics.shaders.end_while()
+    S4 {
+        x: wg_plane.load(su(0u32)),
+        y: wg_plane.load(su(1u32)),
+        z: wg_plane.load(su(2u32)),
+        w: wg_plane.load(su(3u32)),
+    }
+}
+
+priv fn kbs_worst_plane_wg_rw(plane_slot: u32, p: S3, base: graphics.shaders.Uint, count: graphics.shaders.Uint, lid: graphics.shaders.Uint, wg_plane: graphics.shaders.SharedF32, wg_dist: graphics.shaders.SharedF32) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let worst = l4_new(s4_zero())
+    let least = graphics.shaders.local_f32(sf(0.0f32))
+    let end = base.add(count)
+    let k = graphics.shaders.local_u32(base.add(lid))
+    graphics.shaders.begin_while(|| { k.get().lt(end) }, std.u32.MAX)
+    let c = rw_f_s4(plane_slot, k.get().mul(su(4u32)))
+    let cxyz = s3(c.x, c.y, c.z)
+    let d = s3_dot(p, cxyz).sub(c.w)
+    graphics.shaders.begin_if(kbs_worse(d, c, least.get(), l4_get(worst)))
+    least.set(d)
+    l4_set(worst, c)
+    graphics.shaders.end_if()
+    k.set(k.get().add(su(256u32)))
+    graphics.shaders.end_while()
+    let wv = l4_get(worst)
+    let pbase = lid.mul(su(4u32))
+    wg_plane.store(pbase, wv.x)
+    wg_plane.store(pbase.add(su(1u32)), wv.y)
+    wg_plane.store(pbase.add(su(2u32)), wv.z)
+    wg_plane.store(pbase.add(su(3u32)), wv.w)
+    wg_dist.store(lid, least.get())
+    graphics.shaders.workgroup_barrier()
+    let stride = graphics.shaders.local_u32(su(128u32))
+    graphics.shaders.begin_uniform_while(|| { stride.get().gt(su(0u32)) }, 8u32)
+    graphics.shaders.begin_if(lid.lt(stride.get()))
+    let other = lid.add(stride.get())
+    let od = wg_dist.load(other)
+    let ob = other.mul(su(4u32))
+    let oc = S4 {
+        x: wg_plane.load(ob),
+        y: wg_plane.load(ob.add(su(1u32))),
+        z: wg_plane.load(ob.add(su(2u32))),
+        w: wg_plane.load(ob.add(su(3u32))),
+    }
+    let md = wg_dist.load(lid)
+    let mb = lid.mul(su(4u32))
+    let mc = S4 {
+        x: wg_plane.load(mb),
+        y: wg_plane.load(mb.add(su(1u32))),
+        z: wg_plane.load(mb.add(su(2u32))),
+        w: wg_plane.load(mb.add(su(3u32))),
+    }
+    graphics.shaders.begin_if(kbs_worse(od, oc, md, mc))
+    wg_dist.store(lid, od)
+    wg_plane.store(mb, oc.x)
+    wg_plane.store(mb.add(su(1u32)), oc.y)
+    wg_plane.store(mb.add(su(2u32)), oc.z)
+    wg_plane.store(mb.add(su(3u32)), oc.w)
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.workgroup_barrier()
+    stride.set(stride.get().shr(su(1u32)))
+    graphics.shaders.end_while()
+    S4 {
+        x: wg_plane.load(su(0u32)),
+        y: wg_plane.load(su(1u32)),
+        z: wg_plane.load(su(2u32)),
+        w: wg_plane.load(su(3u32)),
+    }
+}
+
+// Share of the way from still to p that stays within the reach of the last
+// search. Pure with the decoded Watch; counts_z is u.counts.z.
+priv fn kbs_within_reach_w(w: kbs_Watch, counts_z: graphics.shaders.Uint, still: S3, p: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0f32)
+    let one = sf(1.0f32)
+    let res = graphics.shaders.local_f32(zero)
+    let done = graphics.shaders.local_bool(sb(false))
+    let delta = counts_z.add(su(1u32)).sub(w.since).to_f32()
+    graphics.shaders.begin_if(w.far.eq(su(2u32)))
+    let dd = s3_dot(w.drift, w.drift)
+    let proj = s3_dot(s3_sub(p, w.at), w.drift).div(dd)
+    let s = s_select(dd.gt(sf(1e-30f32)), s_clamp(proj, zero, one), zero)
+    let at = s3_add(w.at, s3_scale(w.drift, s))
+    graphics.shaders.begin_if(s3_dist(p, at).le(w.reach))
+    res.set(one)
+    done.set(sb(true))
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(done.get().not())
+    let a = s3_sub(s3_sub(still, w.at), s3_scale(w.drift, delta))
+    let b = s3_sub(p, still)
+    let bb = s3_dot(b, b)
+    graphics.shaders.begin_if(bb.gt(sf(1e-30f32)).not())
+    res.set(s_select(bb.ge(zero), one, zero))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(bb.gt(sf(1e-30f32)))
+    graphics.shaders.begin_if(s3_dist(a, s3_neg(b)).le(w.reach))
+    res.set(one)
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(s3_dist(a, s3_neg(b)).le(w.reach).not())
+    let ab = s3_dot(a, b)
+    let rad = ab.mul(ab).add(bb.mul(w.reach.mul(w.reach).sub(s3_dot(a, a)))).max(zero)
+    let root = rad.sqrt()
+    let t = root.sub(ab).div(bb)
+    graphics.shaders.begin_if(t.ge(zero))
+    res.set(t.min(one))
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    res.get()
+}
+
+// generic slot helpers for within_reach
+priv fn kbs_within_reach_ro_u32(watch_slot: u32, counts_z: graphics.shaders.Uint, i: graphics.shaders.Uint, still: S3, p: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let w = kbs_watch_load_ro_u32(watch_slot, i)
+    kbs_within_reach_w(w, counts_z, still, p)
+}
+
+priv fn kbs_within_reach_rw_word(watch_slot: u32, counts_z: graphics.shaders.Uint, i: graphics.shaders.Uint, still: S3, p: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let w = kbs_watch_load_rw_word(watch_slot, i)
+    kbs_within_reach_w(w, counts_z, still, p)
+}
+
+// Body family default: watch is RW_WORD(6).
+priv fn kbs_within_reach(i: graphics.shaders.Uint, still: S3, p: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let counts = core_counts()
+    kbs_within_reach_rw_word(6u32, counts.z, i, still, p)
+}
+
+// body_fence default: watch is RO_U32(0).
+priv fn kbs_fence_within_reach(i: graphics.shaders.Uint, still: S3, p: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let counts = core_counts()
+    kbs_within_reach_ro_u32(0u32, counts.z, i, still, p)
+}
+
+// Exact test: whether a unit-normal plane dot(x, n) >= offset can be crossed
+// by any point inside vertex i's within_reach ball (including still).
+priv fn kbs_plane_reachable_w(w: kbs_Watch, counts_z: graphics.shaders.Uint, still: S3, n: S3, offset: graphics.shaders.Scalar) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0f32)
+    let delta = counts_z.add(su(1u32)).sub(w.since).to_f32()
+    let center = s3_add(w.at, s3_scale(w.drift, delta))
+    let r = w.reach.max(zero).max(s3_dist(still, center))
+    let res = graphics.shaders.local_bool(sb(false))
+    graphics.shaders.begin_if(w.far.eq(su(2u32)))
+    let eps = sf(1e-5f32).mul(s3_len(center).add(s3_len(w.drift)).add(r).max(sf(1.0f32)))
+    let d0 = s3_dot(w.at, n).sub(offset)
+    let d1 = s3_dot(center, n).sub(offset)
+    let ds = s3_dot(still, n).sub(offset)
+    let m = d0.min(d1).sub(w.reach.max(zero)).min(ds)
+    res.set(m.le(eps))
+    graphics.shaders.begin_else()
+    let eps = sf(1e-5f32).mul(s3_len(center).add(r).max(sf(1.0f32)))
+    res.set(s3_dot(center, n).sub(offset).le(r.add(eps)))
+    graphics.shaders.end_if()
+    res.get()
+}
+
+// Body family default: watch RW_WORD(6), origin RW_F32(1), carry RW_F32(4).
+priv fn kbs_plane_reachable(i: graphics.shaders.Uint, n: S3, offset: graphics.shaders.Scalar) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let counts = core_counts()
+    let w = kbs_watch_load_rw_word(6u32, i)
+    let b = i.mul(su(4u32))
+    let still = s3_add(s4_xyz(rw_f_s4(1u32, b)), s4_xyz(rw_f_s4(4u32, b)))
+    kbs_plane_reachable_w(w, counts.z, still, n, offset)
+}
+
+// ---------------------------------------------------------------------------
+// body_fence.wgsl: reach clamp, plane clearing and fence application
+// ---------------------------------------------------------------------------
+
+// body_fence slots: watch RO_U32(0), planes RO_F32(0), cover RO_F32(1),
+// carry RO_F32(2), origin RW_F32(1), moved RW_F32(4), lifted RW_F32(5),
+// heads RW_U32(3) non-atomic.
+
+priv fn kbs_fence_clamp_reach(i: graphics.shaders.Uint, still: S3, p: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let share = kbs_fence_within_reach(i, still, p)
+    s3_select(share.lt(sf(1.0f32)), s3_mix(still, p, share), p)
+}
+
+// Brings p in front of all reachable planes that it has passed, staying inside
+// vertex i's within_reach ball so exact reach-culled planes stay unreachable.
+priv fn kbs_fence_clear_of(i: graphics.shaders.Uint, p: S3, base: graphics.shaders.Uint, count: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let idx4 = i.mul(su(4u32))
+    let carry = ro_s4(2u32, idx4)
+    let res = l3_new(s3_zero())
+    graphics.shaders.begin_if(carry.w.eq(sf(3.0f32)))
+    l3_set(res, s3_zero())
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(carry.w.eq(sf(3.0f32)).not())
+    let origin = s4_xyz(rw_f_s4(1u32, idx4))
+    let still = s3_add(origin, s4_xyz(carry))
+    graphics.shaders.begin_if(count.eq(su(0u32)))
+    let watch_head = ro_u(0u32, i.mul(su(12u32)).add(su(8u32)))
+    graphics.shaders.begin_if(watch_head.eq(su(kbs_NONE)))
+    l3_set(res, s3_zero())
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(watch_head.eq(su(kbs_NONE)).not())
+    l3_set(res, s3_sub(kbs_fence_clamp_reach(i, still, p), p))
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(count.eq(su(0u32)).not())
+    let q = l3_new(kbs_fence_clamp_reach(i, still, p))
+    let tiny = sf(2e-7f32).mul(sf(1.0f32).max(s3_len(p)))
+    let _ = graphics.shaders.begin_for(su(0u32), su(8u32), 8u32)
+    let qv = l3_get(q)
+    let c = kbs_fence_worst_plane_slice(qv, base, count)
+    let cn = s3(c.x, c.y, c.z)
+    let d = s3_dot(qv, cn).sub(c.w)
+    graphics.shaders.break_if(d.ge(tiny.neg()))
+    let bumped = s3_sub(qv, s3_scale(cn, d))
+    l3_set(q, kbs_fence_clamp_reach(i, still, bumped))
+    graphics.shaders.end_for()
+    l3_set(res, s3_sub(l3_get(q), p))
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    l3_get(res)
+}
+
+priv fn kbs_fence_apply_fence(i: graphics.shaders.Uint, by: S3) needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0f32)
+    let nonzero = by.x.eq(zero).not().or(by.y.eq(zero).not()).or(by.z.eq(zero).not())
+    let idx4 = i.mul(su(4u32))
+    graphics.shaders.begin_if(nonzero)
+    // Treat body-backed vertices as heavy so subsequent guard cuts move the
+    // opposing free cloth layer instead of pushing this vertex back into the body.
+    let mv = rw_f_s4(4u32, idx4)
+    let cover = ro_s4(1u32, idx4)
+    let nw = mv.w.min(cover.w.mul(sf(1e-3f32)))
+    rw_f_set_s4(4u32, idx4, s4_from3_w(s3_add(s4_xyz(mv), by), nw))
+    let lf = rw_f(5u32, idx4.add(su(3u32)))
+    rw_f_set(5u32, idx4.add(su(3u32)), lf.max(sf(1.52587890625e-05f32)))
+    graphics.shaders.end_if()
+}
+
+// ---------------------------------------------------------------------------
+// body_sharp.wgsl: per-ridge sharpness
+// ---------------------------------------------------------------------------
+
+priv fn kbs_edge_sharpness(body_slot: u32, r: kbs_Ridge) -> S2 needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0f32)
+    let ox = graphics.shaders.local_f32(zero)
+    let oy = graphics.shaders.local_f32(zero)
+    graphics.shaders.begin_if(r.right.eq(su(kbs_NONE)))
+    ox.set(sf(1e30f32))
+    oy.set(sf(1e30f32))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(r.right.eq(su(kbs_NONE)).not())
+    let a = ro_s3(body_slot, r.a.mul(su(4u32)))
+    let e = s3_sub(ro_s3(body_slot, r.b.mul(su(4u32))), a)
+    let l = s3_sub(ro_s3(body_slot, r.left.mul(su(4u32))), a)
+    let o = s3_sub(ro_s3(body_slot, r.right.mul(su(4u32))), a)
+    let n = s3_cross(e, l)
+    let m = s3_cross(o, e)
+    let convex = s3_dot(o, n).lt(zero).or(r.blunt.lt(zero))
+    graphics.shaders.begin_if(convex)
+    let theta = s_atan2(s3_len(s3_cross(n, m)), s3_dot(n, m))
+    graphics.shaders.begin_if(theta.gt(zero))
+    let w = r.blunt.abs().max(sf(1e-30f32))
+    let sx = theta
+    let sy = theta.div(w).min(sf(1e30f32))
+    let rm = kbs_edge_reach_max()
+    let g = kbs_edge_min_gap()
+    let sharp = sx.mul(rm).gt(sf(2.0f32).mul(g)).or(sy.mul(rm).mul(rm).gt(sf(4.0f32).mul(g)))
+    graphics.shaders.begin_if(sharp)
+    ox.set(sx)
+    oy.set(sy)
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    S2 { x: ox.get(), y: oy.get() }
+}

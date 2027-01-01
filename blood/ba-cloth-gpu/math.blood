@@ -1,0 +1,1177 @@
+namespace ba_cloth_gpu
+
+// Shared pure-CPU math, checked integer arithmetic, little-endian word packing,
+// dispatch extents, hashing, and path helpers for the cloth GPU package.
+//
+// Blood 0.0.28 has no general transparent type alias (`type Point = [f32; 3]`
+// is rejected: a refined `type` requires a `where` rule), so points are
+// written as `[f32; 3]` and faces as `[u32; 3]` directly.
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+pub fn err(msg: str) -> Error {
+    Error { message: msg.clone() }
+}
+
+pub fn Error.new(msg: str) -> Error {
+    Error { message: msg.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Checked integer arithmetic
+// ---------------------------------------------------------------------------
+
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { Error } {
+    if a > std.u64.MAX - b {
+        fail err("u64 addition overflow")
+    }
+    a + b
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { Error } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail err("u64 multiplication overflow")
+    }
+    a * b
+}
+
+pub fn checked_add_u32(a: u32, b: u32) -> u32 fails { Error } {
+    if a > std.u32.MAX - b {
+        fail err("u32 addition overflow")
+    }
+    a + b
+}
+
+pub fn checked_mul_u32(a: u32, b: u32) -> u32 fails { Error } {
+    if a == 0u32 || b == 0u32 {
+        return 0u32
+    }
+    if a > std.u32.MAX / b {
+        fail err("u32 multiplication overflow")
+    }
+    a * b
+}
+
+pub fn checked_next_pow2_u64(n: u64) -> u64 fails { Error } {
+    if n <= 1u64 {
+        return 1u64
+    }
+    if n > 9223372036854775808u64 {
+        fail err("next power of two overflows u64")
+    }
+    let p = 1u64
+    while p < n {
+        p = p * 2u64
+    }
+    p
+}
+
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    let q = a / b
+    if a % b != 0u64 {
+        q + 1u64
+    } else {
+        q
+    }
+}
+
+pub fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    let q = a / b
+    if a % b != 0u32 {
+        q + 1u32
+    } else {
+        q
+    }
+}
+
+pub fn align_up_u64(value: u64, align: u64) -> u64 {
+    if align <= 1u64 {
+        return value
+    }
+    let rem = value % align
+    if rem == 0u64 {
+        value
+    } else {
+        value + (align - rem)
+    }
+}
+
+pub fn to_u32_checked(x: u64) -> u32 fails { Error } {
+    if x > std.u32.MAX.to_u64() {
+        fail err("value ${x} exceeds u32 range")
+    }
+    x.to_u32()
+}
+
+pub fn check_u32_words(bytes: u64, label: str) fails { Error } {
+    if bytes / 4u64 > std.u32.MAX.to_u64() {
+        fail err("${label} byte count exceeds u32 word addressing")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch extents and hardware limits
+// ---------------------------------------------------------------------------
+
+pub const GRID_WIDTH: u32 = 65535u32
+
+pub fn extent_groups(groups: u64) -> graphics.dispatch.Extent fails { Error } {
+    if groups == 0u64 {
+        return graphics.dispatch.Extent.Groups { x: 0u32, y: 1u32, z: 1u32 }
+    }
+    if groups <= GRID_WIDTH.to_u64() {
+        return graphics.dispatch.Extent.Groups { x: groups.to_u32(), y: 1u32, z: 1u32 }
+    }
+    let y = div_ceil_u64(groups, GRID_WIDTH.to_u64())
+    if y > GRID_WIDTH.to_u64() {
+        fail err("dispatch groups ${groups} exceed the two-dimensional grid limit")
+    }
+    graphics.dispatch.Extent.Groups { x: GRID_WIDTH, y: y.to_u32(), z: 1u32 }
+}
+
+pub fn extent_1d(items: u64, wg: u32) -> graphics.dispatch.Extent fails { Error } {
+    if wg == 0u32 {
+        fail err("workgroup size must be nonzero")
+    }
+    let groups = div_ceil_u64(items, wg.to_u64())
+    if groups == 0u64 {
+        return graphics.dispatch.Extent.Groups { x: 0u32, y: 1u32, z: 1u32 }
+    }
+    let width = GRID_WIDTH.to_u64()
+    let gx = if groups < width { groups } else { width }
+    let gy = div_ceil_u64(groups, gx)
+    if gy > width {
+        fail err("dispatch requires ${groups} workgroups, exceeding the 2D grid limit")
+    }
+    let group_cells = checked_mul_u64(gx, gy)
+        ?? fail err("dispatch grid group count overflows")
+    let _ = group_cells
+    let last_group_y = checked_mul_u64(gy - 1u64, width)
+        ?? fail err("dispatch flat group id overflows u32")
+    let last_group = checked_add_u64(last_group_y, gx - 1u64)
+        ?? fail err("dispatch flat group id overflows u32")
+    let last_inv_base = checked_mul_u64(last_group, wg.to_u64())
+        ?? fail err("dispatch flat invocation id overflows u32")
+    let last_inv = checked_add_u64(last_inv_base, wg.to_u64() - 1u64)
+        ?? fail err("dispatch flat invocation id overflows u32")
+    if last_inv > std.u32.MAX.to_u64() {
+        fail err("dispatch flat invocation id overflows u32")
+    }
+    graphics.dispatch.Extent.Groups { x: gx.to_u32(), y: gy.to_u32(), z: 1u32 }
+}
+
+pub fn check_dispatch_dim(caps: graphics.gpu.DeviceCapabilities, items: u64, wg: u32) fails { Error } {
+    let ext = extent_1d(items, wg)?
+    let lim = caps.max_compute_workgroups_per_dim
+    if lim > 0u32 {
+        match ext {
+            .Groups { x, y, z } => {
+                if x > lim || y > lim || z > lim {
+                    fail err("dispatch extent ${x}x${y}x${z} exceeds device limit ${lim}")
+                }
+            }
+            .Indirect { .. } => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BLAKE3
+// ---------------------------------------------------------------------------
+
+pub fn blake3_hex(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+pub fn blake3_bytes(b: [u8]) -> [u8; 32] {
+    std.hash.blake3(b)
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian 32-bit word packing
+// ---------------------------------------------------------------------------
+
+pub fn push_f32(mut w: Vec<u32>, v: f32) {
+    w.push(std.f32.to_bits(v))
+}
+
+pub fn push_i32(mut w: Vec<u32>, v: i32) {
+    w.push(v.to_u32())
+}
+
+pub fn push_u32(mut w: Vec<u32>, v: u32) {
+    w.push(v)
+}
+
+pub fn push_f32x2(mut w: Vec<u32>, v: [f32; 2]) {
+    push_f32(mut w, v[0u64])
+    push_f32(mut w, v[1u64])
+}
+
+pub fn push_f32x3(mut w: Vec<u32>, v: [f32; 3]) {
+    push_f32(mut w, v[0u64])
+    push_f32(mut w, v[1u64])
+    push_f32(mut w, v[2u64])
+}
+
+pub fn push_f32x4(mut w: Vec<u32>, v: [f32; 4]) {
+    push_f32(mut w, v[0u64])
+    push_f32(mut w, v[1u64])
+    push_f32(mut w, v[2u64])
+    push_f32(mut w, v[3u64])
+}
+
+pub fn push_u32x2(mut w: Vec<u32>, v: [u32; 2]) {
+    push_u32(mut w, v[0u64])
+    push_u32(mut w, v[1u64])
+}
+
+pub fn push_u32x3(mut w: Vec<u32>, v: [u32; 3]) {
+    push_u32(mut w, v[0u64])
+    push_u32(mut w, v[1u64])
+    push_u32(mut w, v[2u64])
+}
+
+pub fn push_u32x4(mut w: Vec<u32>, v: [u32; 4]) {
+    push_u32(mut w, v[0u64])
+    push_u32(mut w, v[1u64])
+    push_u32(mut w, v[2u64])
+    push_u32(mut w, v[3u64])
+}
+
+pub fn push_point_w(mut w: Vec<u32>, p: [f32; 3], pw: f32) {
+    push_f32(mut w, p[0u64])
+    push_f32(mut w, p[1u64])
+    push_f32(mut w, p[2u64])
+    push_f32(mut w, pw)
+}
+
+pub fn read_f32(w: [u32], i: u64) -> f32 {
+    std.f32.from_bits(w[i])
+}
+
+pub fn read_i32(w: [u32], i: u64) -> i32 {
+    std.u32.cast_signed(w[i])
+}
+
+pub fn read_point(w: [u32], i: u64) -> [f32; 3] {
+    [read_f32(w, i), read_f32(w, i + 1u64), read_f32(w, i + 2u64)]
+}
+
+pub fn read_f32x4(w: [u32], i: u64) -> [f32; 4] {
+    [
+        read_f32(w, i),
+        read_f32(w, i + 1u64),
+        read_f32(w, i + 2u64),
+        read_f32(w, i + 3u64),
+    ]
+}
+
+pub fn words_to_bytes(w: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(w.len() * 4u64)
+    for i in 0..w.len() {
+        out.push_u32_le(w[i])
+    }
+    out.into_vec()
+}
+
+pub fn bytes_to_words(b: [u8]) -> Vec<u32> requires b.len() % 4u64 == 0u64 {
+    let out: Vec<u32> = Vec.with_capacity(b.len() / 4u64)
+    let i = 0u64
+    while i < b.len() {
+        out.push(std.bytes.load_u32_le(b, i))
+        i = i + 4u64
+    }
+    out
+}
+
+pub fn pad_words_4(mut w: Vec<u32>) {
+    while w.len() % 4u64 != 0u64 {
+        w.push(0u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// f32 2D vectors
+// ---------------------------------------------------------------------------
+
+pub fn v2_splat(s: f32) -> [f32; 2] {
+    [s, s]
+}
+
+pub fn v2_add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64]]
+}
+
+pub fn v2_sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64]]
+}
+
+pub fn v2_mul(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0u64] * b[0u64], a[1u64] * b[1u64]]
+}
+
+pub fn v2_scale(a: [f32; 2], s: f32) -> [f32; 2] {
+    [a[0u64] * s, a[1u64] * s]
+}
+
+pub fn v2_div_s(a: [f32; 2], s: f32) -> [f32; 2] {
+    [a[0u64] / s, a[1u64] / s]
+}
+
+pub fn v2_neg(a: [f32; 2]) -> [f32; 2] {
+    [-a[0u64], -a[1u64]]
+}
+
+pub fn v2_dot(a: [f32; 2], b: [f32; 2]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64]
+}
+
+pub fn v2_len2(a: [f32; 2]) -> f32 {
+    v2_dot(a, a)
+}
+
+pub fn v2_len(a: [f32; 2]) -> f32 {
+    std.f32.sqrt(v2_len2(a))
+}
+
+pub fn v2_dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+    v2_len(v2_sub(a, b))
+}
+
+pub fn v2_dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
+    v2_len2(v2_sub(a, b))
+}
+
+pub fn v2_norm(a: [f32; 2]) -> [f32; 2] {
+    let n = v2_len(a)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return [0.0f32, 0.0f32]
+    }
+    v2_scale(a, 1.0f32 / n)
+}
+
+pub fn v2_norm_or(a: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
+    let n = v2_len(a)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return fallback
+    }
+    v2_scale(a, 1.0f32 / n)
+}
+
+pub fn v2_min(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [std.f32.min(a[0u64], b[0u64]), std.f32.min(a[1u64], b[1u64])]
+}
+
+pub fn v2_max(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [std.f32.max(a[0u64], b[0u64]), std.f32.max(a[1u64], b[1u64])]
+}
+
+pub fn v2_abs(a: [f32; 2]) -> [f32; 2] {
+    [std.f32.abs(a[0u64]), std.f32.abs(a[1u64])]
+}
+
+pub fn v2_lerp(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    [a[0u64] + (b[0u64] - a[0u64]) * t, a[1u64] + (b[1u64] - a[1u64]) * t]
+}
+
+pub fn v2_clamp(v: [f32; 2], lo: [f32; 2], hi: [f32; 2]) -> [f32; 2] {
+    [
+        std.f32.clamp(v[0u64], lo[0u64], hi[0u64]),
+        std.f32.clamp(v[1u64], lo[1u64], hi[1u64]),
+    ]
+}
+
+pub fn v2_is_finite(a: [f32; 2]) -> bool {
+    std.f32.is_finite(a[0u64]) && std.f32.is_finite(a[1u64])
+}
+
+pub fn v2_max_elem(a: [f32; 2]) -> f32 {
+    std.f32.max(a[0u64], a[1u64])
+}
+
+pub fn v2_min_elem(a: [f32; 2]) -> f32 {
+    std.f32.min(a[0u64], a[1u64])
+}
+
+// ---------------------------------------------------------------------------
+// f32 3D vectors
+// ---------------------------------------------------------------------------
+
+pub fn v3_splat(s: f32) -> [f32; 3] {
+    [s, s, s]
+}
+
+pub fn v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+pub fn v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+pub fn v3_mul(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] * b[0u64], a[1u64] * b[1u64], a[2u64] * b[2u64]]
+}
+
+pub fn v3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0u64] * s, a[1u64] * s, a[2u64] * s]
+}
+
+pub fn v3_div_s(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0u64] / s, a[1u64] / s, a[2u64] / s]
+}
+
+pub fn v3_neg(a: [f32; 3]) -> [f32; 3] {
+    [-a[0u64], -a[1u64], -a[2u64]]
+}
+
+pub fn v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+pub fn v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+pub fn v3_len2(a: [f32; 3]) -> f32 {
+    v3_dot(a, a)
+}
+
+pub fn v3_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(v3_len2(a))
+}
+
+pub fn v3_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    v3_len(v3_sub(a, b))
+}
+
+pub fn v3_dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    v3_len2(v3_sub(a, b))
+}
+
+pub fn v3_norm(a: [f32; 3]) -> [f32; 3] {
+    let n = v3_len(a)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    v3_scale(a, 1.0f32 / n)
+}
+
+pub fn v3_norm_or(a: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let n = v3_len(a)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return fallback
+    }
+    v3_scale(a, 1.0f32 / n)
+}
+
+pub fn v3_min(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        std.f32.min(a[0u64], b[0u64]),
+        std.f32.min(a[1u64], b[1u64]),
+        std.f32.min(a[2u64], b[2u64]),
+    ]
+}
+
+pub fn v3_max(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        std.f32.max(a[0u64], b[0u64]),
+        std.f32.max(a[1u64], b[1u64]),
+        std.f32.max(a[2u64], b[2u64]),
+    ]
+}
+
+pub fn v3_abs(a: [f32; 3]) -> [f32; 3] {
+    [std.f32.abs(a[0u64]), std.f32.abs(a[1u64]), std.f32.abs(a[2u64])]
+}
+
+pub fn v3_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0u64] + (b[0u64] - a[0u64]) * t,
+        a[1u64] + (b[1u64] - a[1u64]) * t,
+        a[2u64] + (b[2u64] - a[2u64]) * t,
+    ]
+}
+
+pub fn v3_clamp(v: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> [f32; 3] {
+    [
+        std.f32.clamp(v[0u64], lo[0u64], hi[0u64]),
+        std.f32.clamp(v[1u64], lo[1u64], hi[1u64]),
+        std.f32.clamp(v[2u64], lo[2u64], hi[2u64]),
+    ]
+}
+
+pub fn v3_is_finite(a: [f32; 3]) -> bool {
+    std.f32.is_finite(a[0u64]) && std.f32.is_finite(a[1u64]) && std.f32.is_finite(a[2u64])
+}
+
+pub fn v3_max_elem(a: [f32; 3]) -> f32 {
+    std.f32.max(a[0u64], std.f32.max(a[1u64], a[2u64]))
+}
+
+pub fn v3_min_elem(a: [f32; 3]) -> f32 {
+    std.f32.min(a[0u64], std.f32.min(a[1u64], a[2u64]))
+}
+
+// ---------------------------------------------------------------------------
+// f32 4D vectors
+// ---------------------------------------------------------------------------
+
+pub fn v4_splat(s: f32) -> [f32; 4] {
+    [s, s, s, s]
+}
+
+pub fn v4_add(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64], a[3u64] + b[3u64]]
+}
+
+pub fn v4_sub(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64], a[3u64] - b[3u64]]
+}
+
+pub fn v4_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0u64] * b[0u64], a[1u64] * b[1u64], a[2u64] * b[2u64], a[3u64] * b[3u64]]
+}
+
+pub fn v4_scale(a: [f32; 4], s: f32) -> [f32; 4] {
+    [a[0u64] * s, a[1u64] * s, a[2u64] * s, a[3u64] * s]
+}
+
+pub fn v4_div_s(a: [f32; 4], s: f32) -> [f32; 4] {
+    [a[0u64] / s, a[1u64] / s, a[2u64] / s, a[3u64] / s]
+}
+
+pub fn v4_neg(a: [f32; 4]) -> [f32; 4] {
+    [-a[0u64], -a[1u64], -a[2u64], -a[3u64]]
+}
+
+pub fn v4_dot(a: [f32; 4], b: [f32; 4]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64] + a[3u64] * b[3u64]
+}
+
+pub fn v4_len2(a: [f32; 4]) -> f32 {
+    v4_dot(a, a)
+}
+
+pub fn v4_len(a: [f32; 4]) -> f32 {
+    std.f32.sqrt(v4_len2(a))
+}
+
+pub fn v4_dist(a: [f32; 4], b: [f32; 4]) -> f32 {
+    v4_len(v4_sub(a, b))
+}
+
+pub fn v4_dist2(a: [f32; 4], b: [f32; 4]) -> f32 {
+    v4_len2(v4_sub(a, b))
+}
+
+pub fn v4_norm(a: [f32; 4]) -> [f32; 4] {
+    let n = v4_len(a)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    v4_scale(a, 1.0f32 / n)
+}
+
+pub fn v4_norm_or(a: [f32; 4], fallback: [f32; 4]) -> [f32; 4] {
+    let n = v4_len(a)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return fallback
+    }
+    v4_scale(a, 1.0f32 / n)
+}
+
+pub fn v4_min(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        std.f32.min(a[0u64], b[0u64]),
+        std.f32.min(a[1u64], b[1u64]),
+        std.f32.min(a[2u64], b[2u64]),
+        std.f32.min(a[3u64], b[3u64]),
+    ]
+}
+
+pub fn v4_max(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        std.f32.max(a[0u64], b[0u64]),
+        std.f32.max(a[1u64], b[1u64]),
+        std.f32.max(a[2u64], b[2u64]),
+        std.f32.max(a[3u64], b[3u64]),
+    ]
+}
+
+pub fn v4_abs(a: [f32; 4]) -> [f32; 4] {
+    [std.f32.abs(a[0u64]), std.f32.abs(a[1u64]), std.f32.abs(a[2u64]), std.f32.abs(a[3u64])]
+}
+
+pub fn v4_lerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0u64] + (b[0u64] - a[0u64]) * t,
+        a[1u64] + (b[1u64] - a[1u64]) * t,
+        a[2u64] + (b[2u64] - a[2u64]) * t,
+        a[3u64] + (b[3u64] - a[3u64]) * t,
+    ]
+}
+
+pub fn v4_clamp(v: [f32; 4], lo: [f32; 4], hi: [f32; 4]) -> [f32; 4] {
+    [
+        std.f32.clamp(v[0u64], lo[0u64], hi[0u64]),
+        std.f32.clamp(v[1u64], lo[1u64], hi[1u64]),
+        std.f32.clamp(v[2u64], lo[2u64], hi[2u64]),
+        std.f32.clamp(v[3u64], lo[3u64], hi[3u64]),
+    ]
+}
+
+pub fn v4_is_finite(a: [f32; 4]) -> bool {
+    std.f32.is_finite(a[0u64]) && std.f32.is_finite(a[1u64])
+        && std.f32.is_finite(a[2u64]) && std.f32.is_finite(a[3u64])
+}
+
+pub fn v4_max_elem(a: [f32; 4]) -> f32 {
+    std.f32.max(std.f32.max(a[0u64], a[1u64]), std.f32.max(a[2u64], a[3u64]))
+}
+
+pub fn v4_min_elem(a: [f32; 4]) -> f32 {
+    std.f32.min(std.f32.min(a[0u64], a[1u64]), std.f32.min(a[2u64], a[3u64]))
+}
+
+// ---------------------------------------------------------------------------
+// f64 2D vectors
+// ---------------------------------------------------------------------------
+
+pub fn d2_splat(s: f64) -> [f64; 2] {
+    [s, s]
+}
+
+pub fn d2_add(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64]]
+}
+
+pub fn d2_sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64]]
+}
+
+pub fn d2_mul(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0u64] * b[0u64], a[1u64] * b[1u64]]
+}
+
+pub fn d2_scale(a: [f64; 2], s: f64) -> [f64; 2] {
+    [a[0u64] * s, a[1u64] * s]
+}
+
+pub fn d2_div_s(a: [f64; 2], s: f64) -> [f64; 2] {
+    [a[0u64] / s, a[1u64] / s]
+}
+
+pub fn d2_neg(a: [f64; 2]) -> [f64; 2] {
+    [-a[0u64], -a[1u64]]
+}
+
+pub fn d2_dot(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64]
+}
+
+pub fn d2_len2(a: [f64; 2]) -> f64 {
+    d2_dot(a, a)
+}
+
+pub fn d2_len(a: [f64; 2]) -> f64 {
+    std.f64.sqrt(d2_len2(a))
+}
+
+pub fn d2_dist(a: [f64; 2], b: [f64; 2]) -> f64 {
+    d2_len(d2_sub(a, b))
+}
+
+pub fn d2_dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    d2_len2(d2_sub(a, b))
+}
+
+pub fn d2_norm(a: [f64; 2]) -> [f64; 2] {
+    let n = d2_len(a)
+    if n <= 0.0f64 || !std.f64.is_finite(n) {
+        return [0.0f64, 0.0f64]
+    }
+    d2_scale(a, 1.0f64 / n)
+}
+
+pub fn d2_norm_or(a: [f64; 2], fallback: [f64; 2]) -> [f64; 2] {
+    let n = d2_len(a)
+    if n <= 0.0f64 || !std.f64.is_finite(n) {
+        return fallback
+    }
+    d2_scale(a, 1.0f64 / n)
+}
+
+pub fn d2_min(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [std.f64.min(a[0u64], b[0u64]), std.f64.min(a[1u64], b[1u64])]
+}
+
+pub fn d2_max(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [std.f64.max(a[0u64], b[0u64]), std.f64.max(a[1u64], b[1u64])]
+}
+
+pub fn d2_abs(a: [f64; 2]) -> [f64; 2] {
+    [std.f64.abs(a[0u64]), std.f64.abs(a[1u64])]
+}
+
+pub fn d2_lerp(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+    [a[0u64] + (b[0u64] - a[0u64]) * t, a[1u64] + (b[1u64] - a[1u64]) * t]
+}
+
+pub fn d2_clamp(v: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> [f64; 2] {
+    [
+        std.f64.clamp(v[0u64], lo[0u64], hi[0u64]),
+        std.f64.clamp(v[1u64], lo[1u64], hi[1u64]),
+    ]
+}
+
+pub fn d2_is_finite(a: [f64; 2]) -> bool {
+    std.f64.is_finite(a[0u64]) && std.f64.is_finite(a[1u64])
+}
+
+pub fn d2_max_elem(a: [f64; 2]) -> f64 {
+    std.f64.max(a[0u64], a[1u64])
+}
+
+pub fn d2_min_elem(a: [f64; 2]) -> f64 {
+    std.f64.min(a[0u64], a[1u64])
+}
+
+// ---------------------------------------------------------------------------
+// f64 3D vectors
+// ---------------------------------------------------------------------------
+
+pub fn d3_splat(s: f64) -> [f64; 3] {
+    [s, s, s]
+}
+
+pub fn d3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+pub fn d3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+pub fn d3_mul(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0u64] * b[0u64], a[1u64] * b[1u64], a[2u64] * b[2u64]]
+}
+
+pub fn d3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0u64] * s, a[1u64] * s, a[2u64] * s]
+}
+
+pub fn d3_div_s(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0u64] / s, a[1u64] / s, a[2u64] / s]
+}
+
+pub fn d3_neg(a: [f64; 3]) -> [f64; 3] {
+    [-a[0u64], -a[1u64], -a[2u64]]
+}
+
+pub fn d3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+pub fn d3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+pub fn d3_len2(a: [f64; 3]) -> f64 {
+    d3_dot(a, a)
+}
+
+pub fn d3_len(a: [f64; 3]) -> f64 {
+    std.f64.sqrt(d3_len2(a))
+}
+
+pub fn d3_dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    d3_len(d3_sub(a, b))
+}
+
+pub fn d3_dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    d3_len2(d3_sub(a, b))
+}
+
+pub fn d3_norm(a: [f64; 3]) -> [f64; 3] {
+    let n = d3_len(a)
+    if n <= 0.0f64 || !std.f64.is_finite(n) {
+        return [0.0f64, 0.0f64, 0.0f64]
+    }
+    d3_scale(a, 1.0f64 / n)
+}
+
+pub fn d3_norm_or(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let n = d3_len(a)
+    if n <= 0.0f64 || !std.f64.is_finite(n) {
+        return fallback
+    }
+    d3_scale(a, 1.0f64 / n)
+}
+
+pub fn d3_min(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        std.f64.min(a[0u64], b[0u64]),
+        std.f64.min(a[1u64], b[1u64]),
+        std.f64.min(a[2u64], b[2u64]),
+    ]
+}
+
+pub fn d3_max(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        std.f64.max(a[0u64], b[0u64]),
+        std.f64.max(a[1u64], b[1u64]),
+        std.f64.max(a[2u64], b[2u64]),
+    ]
+}
+
+pub fn d3_abs(a: [f64; 3]) -> [f64; 3] {
+    [std.f64.abs(a[0u64]), std.f64.abs(a[1u64]), std.f64.abs(a[2u64])]
+}
+
+pub fn d3_lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [
+        a[0u64] + (b[0u64] - a[0u64]) * t,
+        a[1u64] + (b[1u64] - a[1u64]) * t,
+        a[2u64] + (b[2u64] - a[2u64]) * t,
+    ]
+}
+
+pub fn d3_clamp(v: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> [f64; 3] {
+    [
+        std.f64.clamp(v[0u64], lo[0u64], hi[0u64]),
+        std.f64.clamp(v[1u64], lo[1u64], hi[1u64]),
+        std.f64.clamp(v[2u64], lo[2u64], hi[2u64]),
+    ]
+}
+
+pub fn d3_is_finite(a: [f64; 3]) -> bool {
+    std.f64.is_finite(a[0u64]) && std.f64.is_finite(a[1u64]) && std.f64.is_finite(a[2u64])
+}
+
+pub fn d3_max_elem(a: [f64; 3]) -> f64 {
+    std.f64.max(a[0u64], std.f64.max(a[1u64], a[2u64]))
+}
+
+pub fn d3_min_elem(a: [f64; 3]) -> f64 {
+    std.f64.min(a[0u64], std.f64.min(a[1u64], a[2u64]))
+}
+
+// ---------------------------------------------------------------------------
+// f32 3x3 matrices, column-major matching glam::Mat3
+// ---------------------------------------------------------------------------
+
+pub fn m3_mul_v3(m: [f32; 9], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0u64] * v[0u64] + m[3u64] * v[1u64] + m[6u64] * v[2u64],
+        m[1u64] * v[0u64] + m[4u64] * v[1u64] + m[7u64] * v[2u64],
+        m[2u64] * v[0u64] + m[5u64] * v[1u64] + m[8u64] * v[2u64],
+    ]
+}
+
+pub fn m3_inv(m: [f32; 9]) -> [f32; 9] {
+    let c0 = [m[0u64], m[1u64], m[2u64]]
+    let c1 = [m[3u64], m[4u64], m[5u64]]
+    let c2 = [m[6u64], m[7u64], m[8u64]]
+    let tmp0 = v3_cross(c1, c2)
+    let tmp1 = v3_cross(c2, c0)
+    let tmp2 = v3_cross(c0, c1)
+    let det = v3_dot(c2, tmp2)
+    let inv_det = 1.0f32 / det
+    let a = v3_scale(tmp0, inv_det)
+    let b = v3_scale(tmp1, inv_det)
+    let c = v3_scale(tmp2, inv_det)
+    [a[0u64], b[0u64], c[0u64], a[1u64], b[1u64], c[1u64], a[2u64], b[2u64], c[2u64]]
+}
+
+// The shader builder in k_common.blood already claims the bare m3_* names in
+// namespace ba_cloth_gpu (Blood has one symbol table per namespace and rejects
+// duplicate definitions even across priv/pub files). The remaining CPU matrix
+// helpers live in ba_cloth_gpu.cpu so both APIs can use their natural names.
+
+pub fn m3_identity() -> [f32; 9] {
+    [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+pub fn m3_from_cols(c0: [f32; 3], c1: [f32; 3], c2: [f32; 3]) -> [f32; 9] {
+    [c0[0u64], c0[1u64], c0[2u64], c1[0u64], c1[1u64], c1[2u64], c2[0u64], c2[1u64], c2[2u64]]
+}
+
+pub fn m3_mul(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+    let c0 = ba_cloth_gpu.m3_mul_v3(a, [b[0u64], b[1u64], b[2u64]])
+    let c1 = ba_cloth_gpu.m3_mul_v3(a, [b[3u64], b[4u64], b[5u64]])
+    let c2 = ba_cloth_gpu.m3_mul_v3(a, [b[6u64], b[7u64], b[8u64]])
+    m3_from_cols(c0, c1, c2)
+}
+
+pub fn m3_transpose(m: [f32; 9]) -> [f32; 9] {
+    [
+        m[0u64], m[3u64], m[6u64],
+        m[1u64], m[4u64], m[7u64],
+        m[2u64], m[5u64], m[8u64],
+    ]
+}
+
+pub fn m3_det(m: [f32; 9]) -> f32 {
+    let c0 = [m[0u64], m[1u64], m[2u64]]
+    let c1 = [m[3u64], m[4u64], m[5u64]]
+    let c2 = [m[6u64], m[7u64], m[8u64]]
+    ba_cloth_gpu.v3_dot(c2, ba_cloth_gpu.v3_cross(c0, c1))
+}
+
+
+// ---------------------------------------------------------------------------
+// f32 4x4 matrices, column-major matching glam::Mat4
+// ---------------------------------------------------------------------------
+
+pub fn m4_identity() -> [f32; 16] {
+    [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+}
+
+pub fn m4_from_cols(c0: [f32; 4], c1: [f32; 4], c2: [f32; 4], c3: [f32; 4]) -> [f32; 16] {
+    [
+        c0[0u64], c0[1u64], c0[2u64], c0[3u64],
+        c1[0u64], c1[1u64], c1[2u64], c1[3u64],
+        c2[0u64], c2[1u64], c2[2u64], c2[3u64],
+        c3[0u64], c3[1u64], c3[2u64], c3[3u64],
+    ]
+}
+
+pub fn m4_mul_vec4(m: [f32; 16], v: [f32; 4]) -> [f32; 4] {
+    [
+        m[0u64] * v[0u64] + m[4u64] * v[1u64] + m[8u64] * v[2u64] + m[12u64] * v[3u64],
+        m[1u64] * v[0u64] + m[5u64] * v[1u64] + m[9u64] * v[2u64] + m[13u64] * v[3u64],
+        m[2u64] * v[0u64] + m[6u64] * v[1u64] + m[10u64] * v[2u64] + m[14u64] * v[3u64],
+        m[3u64] * v[0u64] + m[7u64] * v[1u64] + m[11u64] * v[2u64] + m[15u64] * v[3u64],
+    ]
+}
+
+pub fn m4_mul_point(m: [f32; 16], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0u64] * p[0u64] + m[4u64] * p[1u64] + m[8u64] * p[2u64] + m[12u64],
+        m[1u64] * p[0u64] + m[5u64] * p[1u64] + m[9u64] * p[2u64] + m[13u64],
+        m[2u64] * p[0u64] + m[6u64] * p[1u64] + m[10u64] * p[2u64] + m[14u64],
+    ]
+}
+
+pub fn m4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let c0 = m4_mul_vec4(a, [b[0u64], b[1u64], b[2u64], b[3u64]])
+    let c1 = m4_mul_vec4(a, [b[4u64], b[5u64], b[6u64], b[7u64]])
+    let c2 = m4_mul_vec4(a, [b[8u64], b[9u64], b[10u64], b[11u64]])
+    let c3 = m4_mul_vec4(a, [b[12u64], b[13u64], b[14u64], b[15u64]])
+    m4_from_cols(c0, c1, c2, c3)
+}
+
+pub fn m4_transpose(m: [f32; 16]) -> [f32; 16] {
+    let out = [0.0f32; 16]
+    for r in 0..4u64 {
+        for c in 0..4u64 {
+            out[c * 4u64 + r] = m[r * 4u64 + c]
+        }
+    }
+    out
+}
+
+pub fn m4_det(m: [f32; 16]) -> f32 {
+    let m00 = m[0u64]
+    let m01 = m[1u64]
+    let m02 = m[2u64]
+    let m03 = m[3u64]
+    let m10 = m[4u64]
+    let m11 = m[5u64]
+    let m12 = m[6u64]
+    let m13 = m[7u64]
+    let m20 = m[8u64]
+    let m21 = m[9u64]
+    let m22 = m[10u64]
+    let m23 = m[11u64]
+    let m30 = m[12u64]
+    let m31 = m[13u64]
+    let m32 = m[14u64]
+    let m33 = m[15u64]
+    let a2323 = m22 * m33 - m23 * m32
+    let a1323 = m21 * m33 - m23 * m31
+    let a1223 = m21 * m32 - m22 * m31
+    let a0323 = m20 * m33 - m23 * m30
+    let a0223 = m20 * m32 - m22 * m30
+    let a0123 = m20 * m31 - m21 * m30
+    m00 * (m11 * a2323 - m12 * a1323 + m13 * a1223)
+        - m01 * (m10 * a2323 - m12 * a0323 + m13 * a0223)
+        + m02 * (m10 * a1323 - m11 * a0323 + m13 * a0123)
+        - m03 * (m10 * a1223 - m11 * a0223 + m12 * a0123)
+}
+
+pub fn m4_is_finite(m: [f32; 16]) -> bool {
+    for i in 0..16u64 {
+        if !std.f32.is_finite(m[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// f32 quaternions, xyzw matching glam::Quat
+// ---------------------------------------------------------------------------
+
+pub fn q_identity() -> [f32; 4] {
+    [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+pub fn q_len2(q: [f32; 4]) -> f32 {
+    q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+}
+
+pub fn q_is_finite(q: [f32; 4]) -> bool {
+    std.f32.is_finite(q[0u64]) && std.f32.is_finite(q[1u64])
+        && std.f32.is_finite(q[2u64]) && std.f32.is_finite(q[3u64])
+}
+
+pub fn q_conj(q: [f32; 4]) -> [f32; 4] {
+    [-q[0u64], -q[1u64], -q[2u64], q[3u64]]
+}
+
+pub fn q_norm(q: [f32; 4]) -> [f32; 4] {
+    let l2 = q_len2(q)
+    if l2 <= 0.0f32 || !std.f32.is_finite(l2) {
+        return q_identity()
+    }
+    let inv = 1.0f32 / std.f32.sqrt(l2)
+    [q[0u64] * inv, q[1u64] * inv, q[2u64] * inv, q[3u64] * inv]
+}
+
+pub fn q_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3u64] * b[0u64] + a[0u64] * b[3u64] + a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[3u64] * b[1u64] - a[0u64] * b[2u64] + a[1u64] * b[3u64] + a[2u64] * b[0u64],
+        a[3u64] * b[2u64] + a[0u64] * b[1u64] - a[1u64] * b[0u64] + a[2u64] * b[3u64],
+        a[3u64] * b[3u64] - a[0u64] * b[0u64] - a[1u64] * b[1u64] - a[2u64] * b[2u64],
+    ]
+}
+
+pub fn q_mul_v3(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let bx = q[0u64]
+    let by = q[1u64]
+    let bz = q[2u64]
+    let w = q[3u64]
+    let b2 = bx * bx + by * by + bz * bz
+    let ww_b2 = w * w - b2
+    let dot = v[0u64] * bx + v[1u64] * by + v[2u64] * bz
+    let two_dot = dot * 2.0f32
+    let cx = by * v[2u64] - v[1u64] * bz
+    let cy = bz * v[0u64] - v[2u64] * bx
+    let cz = bx * v[1u64] - v[0u64] * by
+    let two_w = w * 2.0f32
+    [
+        v[0u64] * ww_b2 + bx * two_dot + cx * two_w,
+        v[1u64] * ww_b2 + by * two_dot + cy * two_w,
+        v[2u64] * ww_b2 + bz * two_dot + cz * two_w,
+    ]
+}
+
+pub fn q_from_axis_angle(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let half = angle * 0.5f32
+    let s = std.f32.sin(half)
+    let c = std.f32.cos(half)
+    [axis[0u64] * s, axis[1u64] * s, axis[2u64] * s, c]
+}
+
+pub fn q_from_rot_z(angle: f32) -> [f32; 4] {
+    let half = angle * 0.5f32
+    let s = std.f32.sin(half)
+    let c = std.f32.cos(half)
+    [0.0f32, 0.0f32, s, c]
+}
+
+// ---------------------------------------------------------------------------
+// Total order comparisons and numeric min/max
+// ---------------------------------------------------------------------------
+
+pub fn f32_cmp(a: f32, b: f32) -> std.Ordering {
+    let ab = std.f32.to_bits(a)
+    let bb = std.f32.to_bits(b)
+    let at = if (ab & 2147483648u32) != 0u32 { ab ^ 2147483647u32 } else { ab }
+    let bt = if (bb & 2147483648u32) != 0u32 { bb ^ 2147483647u32 } else { bb }
+    let ai = std.u32.cast_signed(at)
+    let bi = std.u32.cast_signed(bt)
+    if ai < bi {
+        return std.Ordering.Less
+    }
+    if ai > bi {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+pub fn f64_cmp(a: f64, b: f64) -> std.Ordering {
+    let ab = std.f64.to_bits(a)
+    let bb = std.f64.to_bits(b)
+    let at = if (ab & 9223372036854775808u64) != 0u64 { ab ^ 9223372036854775807u64 } else { ab }
+    let bt = if (bb & 9223372036854775808u64) != 0u64 { bb ^ 9223372036854775807u64 } else { bb }
+    let ai = std.u64.cast_signed(at)
+    let bi = std.u64.cast_signed(bt)
+    if ai < bi {
+        return std.Ordering.Less
+    }
+    if ai > bi {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+// std.f32.min/max already follow Rust f32::min/max semantics on this
+// toolchain: NaN is ignored when the other operand is numeric, both-NaN
+// yields NaN, and signed zeros order -0 < +0 for min and +0 < -0 for max.
+pub fn f32_min_num(a: f32, b: f32) -> f32 {
+    std.f32.min(a, b)
+}
+
+pub fn f32_max_num(a: f32, b: f32) -> f32 {
+    std.f32.max(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// Budgets, paths, and frame names
+// ---------------------------------------------------------------------------
+
+pub fn budget_bytes(budget_mb: u32) -> u64 {
+    budget_mb.to_u64() << 20u64
+}
+
+pub fn path_join(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+pub fn format_u32_pad6(n: u32) -> str {
+    let digits = "${n}"
+    let out = ""
+    let pad = if digits.len() < 6u64 { 6u64 - digits.len() } else { 0u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        out.push("0")
+        i = i + 1u64
+    }
+    out.push(digits)
+    out
+}

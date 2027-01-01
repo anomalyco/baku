@@ -1,0 +1,1692 @@
+namespace ba_cloth_gpu.garment
+
+// Bending: folds return to their rest angle, creases stay.
+//
+// Over one substep the cloth relaxes along the gradient of its bending energy.
+// Threads bend far too stiffly for a single explicit or damped step: at 3 mm
+// edges a damped step leaves leather a hundred times too soft. A few passes of a
+// stabilized Runge-Kutta-Chebyshev scheme reach s^2 times as far as one and keep
+// the stiffness of every smooth bend exact.
+//
+// Moments are gathered around each vertex. Every fold then has one torque and moves
+// its four corners with it, so linear and angular momentum stay.
+
+priv const bnd_REMAINDER: f64 = 0.3f64
+priv const bnd_ROOM: f64 = 1.05f64
+priv const bnd_FAST: f64 = 0.001f64
+priv const bnd_URGE_TAIL: f64 = 0.25f64
+priv const bnd_CALM: f64 = 25.0f64
+priv const bnd_CREASE_SPAN: f32 = 0.01f32
+priv const bnd_PACE_SWEEPS: u64 = 4u64
+priv const bnd_TILE: u64 = 32u64
+priv const bnd_WG_FOLD: u32 = 128u32
+priv const bnd_WG_TORQUE: u32 = 256u32
+
+priv const bnd_FLAG_FIRST: u32 = 1u32
+priv const bnd_FLAG_LAST: u32 = 2u32
+priv const bnd_FLAG_SECOND: u32 = 4u32
+priv const bnd_FLAG_SPOKE_OVERFLOW: u32 = 8u32
+priv const bnd_FLAG_HAS_SLIP: u32 = 16u32
+
+priv const bnd_BORDER: u32 = 4294967295u32
+priv const bnd_NEGATIVE: u32 = 2147483648u32
+priv const bnd_SLIVER_SKIP: f32 = 0.05f32
+priv const bnd_SLIVER_FLOOR: f32 = 0.5f32
+priv const bnd_UNKNOWN: f32 = 1e9f32
+
+@derive(Copy)
+priv struct bnd_Slip {
+    priv most: f32
+    priv give: f32
+    priv rate: f32
+}
+
+@derive(Copy)
+priv struct bnd_Node {
+    priv spokes: [u32; 2]
+    priv vertex: u32
+    priv hardening: f32
+    priv damping: f32
+    priv fastest: f32
+    priv owner: u32
+    priv area_share: f32
+}
+
+@derive(Copy)
+priv struct bnd_End {
+    priv moment: [f32; 3]
+    priv node: u32
+}
+
+@derive(Copy)
+priv struct bnd_Spoke {
+    priv moment: [f32; 3]
+    priv fold: u32
+}
+
+@derive(Copy)
+priv struct bnd_Share {
+    priv ids: [u32; 2]
+    priv folds: [u32; 3]
+}
+
+@derive(Copy)
+priv struct bnd_Speed {
+    priv elastic: f64
+    priv damped: f64
+    priv area: f64
+}
+
+@derive(Copy)
+priv struct bnd_Weight {
+    priv vertex: u32
+    priv w: [f32; 3]
+}
+
+@derive(Copy)
+priv struct bnd_Moved {
+    priv node: u32
+    priv weight: [f32; 3]
+}
+
+@derive(Copy)
+priv struct bnd_Row {
+    priv k: u32
+    priv val: f32
+}
+
+@derive(Copy)
+priv struct bnd_QEntry {
+    priv r: f64
+    priv area: f64
+}
+
+@derive(Copy)
+priv struct bnd_AbsEntry {
+    priv k: u32
+    priv a: f32
+}
+
+priv struct bnd_Fan8 {
+    priv v: u32
+    priv d: u64
+    priv ring: Vec<bnd_Share>
+}
+
+priv struct bnd_Fan4 {
+    priv v: u32
+    priv ring: Vec<bnd_Share>
+}
+
+priv struct bnd_PackedFans {
+    priv vperm: Vec<u32>
+    priv fan8_vf: Vec<[u32; 2]>
+    priv fan8_g: Vec<u32>
+    priv fan8_deg: Vec<u32>
+    priv fan4_vf: Vec<[u32; 2]>
+    priv fan4_g: Vec<u32>
+    priv starts: Vec<u32>
+    priv shares: Vec<bnd_Share>
+    priv n8_pad: u64
+    priv n4_pad: u64
+    priv nc: u64
+}
+
+priv struct bnd_PackedNodes {
+    priv nodes: Vec<bnd_Node>
+    priv ends: Vec<bnd_End>
+    priv ell_lo: Vec<bnd_Spoke>
+    priv ell_hi: Vec<bnd_Spoke>
+    priv extra: Vec<bnd_Spoke>
+    priv nodes_hi: u64
+}
+
+priv struct bnd_Net {
+    priv fold_ids: Vec<[u32; 4]>
+    priv fold_heights: Vec<[f32; 2]>
+    priv slips: Vec<bnd_Slip>
+    priv ends: Vec<bnd_End>
+    priv nodes: Vec<bnd_Node>
+    priv spokes: Vec<bnd_Spoke>
+    priv weights: Vec<bnd_Weight>
+    priv first_weight: Vec<u64>
+    priv fans: bnd_PackedFans
+    priv speeds: Vec<bnd_Speed>
+    priv has_slip: bool
+}
+
+priv struct bnd_Buffers {
+    priv fold_ids: GpuBuf
+    priv fold_heights: GpuBuf
+    priv slips: GpuBuf
+    priv ends: GpuBuf
+    priv nodes: GpuBuf
+    priv ell_lo: GpuBuf
+    priv ell_hi: GpuBuf
+    priv spokes: GpuBuf
+    priv vperm: GpuBuf
+    priv fan8_vf: GpuBuf
+    priv fan8_g: GpuBuf
+    priv fan8_deg: GpuBuf
+    priv fan4_vf: GpuBuf
+    priv fan4_g: GpuBuf
+    priv starts: GpuBuf
+    priv shares: GpuBuf
+    priv stress: GpuBuf
+    priv turns: GpuBuf
+    priv base_angle: GpuBuf
+    priv first: GpuBuf
+    priv moments: GpuBuf
+    priv flight: GpuBuf
+    priv fold_val: GpuBuf
+    priv move0: GpuBuf
+    priv move1: GpuBuf
+}
+
+pub struct Bending {
+    priv measure: graphics.dispatch.Kernel
+    priv gather: graphics.dispatch.Kernel
+    priv reangle: graphics.dispatch.Kernel
+    priv follow: graphics.dispatch.Kernel
+    priv torque: graphics.dispatch.Kernel
+    priv push: graphics.dispatch.Kernel
+    priv bufs: bnd_Buffers
+    priv states: GpuBuf
+    priv triangles: Vec<[u32; 2]>
+    priv speeds: Vec<bnd_Speed>
+    priv usual: f64
+    priv urge: f32
+    priv dt: f32
+    priv count: u64
+    priv static_flags: u32
+    priv pass_words: Vec<[u32; 16]>
+    priv folds: u64
+    priv nodes: u64
+    priv nodes_hi: u64
+    priv ends: u64
+    priv n8_pad: u64
+    priv n4_pad: u64
+    priv nc: u64
+    priv push_groups: u64
+}
+
+priv fn bnd_at_least_one(x: u64) -> u64 {
+    if x == 0u64 {
+        1u64
+    } else {
+        x
+    }
+}
+
+priv fn bnd_next_multiple(x: u64, m: u64) -> u64 {
+    let rem = x % m
+    if rem == 0u64 {
+        x
+    } else {
+        x + (m - rem)
+    }
+}
+
+priv fn bnd_next_up_f32(x: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        return x
+    }
+    if x == std.f32.INFINITY {
+        return x
+    }
+    if x == 0.0f32 || x == -0.0f32 {
+        return std.f32.from_bits(1u32)
+    }
+    let bits = std.f32.to_bits(x)
+    if x > 0.0f32 {
+        std.f32.from_bits(bits + 1u32)
+    } else {
+        std.f32.from_bits(bits - 1u32)
+    }
+}
+
+priv fn bnd_acosh(x: f64) -> f64 {
+    std.f64.ln(x + std.f64.sqrt(x * x - 1.0f64))
+}
+
+priv fn bnd_chebyshev(count: u64) -> (Vec<[f64; 2]>, f64, f64) {
+    let part = 1.0f64 - 0.5f64 * bnd_REMAINDER
+    let edge = std.f64.cosh(bnd_acosh(part / (1.0f64 - part)) / count.to_f64())
+    let t: Vec<f64> = Vec.with_capacity<f64>(count + 1u64)
+    t.push(1.0f64)
+    t.push(edge)
+    let slope: Vec<f64> = Vec.with_capacity<f64>(count + 1u64)
+    slope.push(0.0f64)
+    slope.push(1.0f64)
+    for k in 2u64..=count {
+        slope.push(2.0f64 * t[k - 1u64] + 2.0f64 * edge * slope[k - 1u64] - slope[k - 2u64])
+        t.push(2.0f64 * edge * t[k - 1u64] - t[k - 2u64])
+    }
+    let scale = t[count] / slope[count] / part
+    let passes: Vec<[f64; 2]> = Vec.with_capacity<[f64; 2]>(count)
+    for k in 1u64..=count {
+        if k == 1u64 {
+            passes.push([0.0f64, scale / edge])
+        } else {
+            passes.push([t[k - 2u64] / t[k], 2.0f64 * scale * t[k - 1u64] / t[k]])
+        }
+    }
+    (passes, (edge + 1.0f64) / scale, part)
+}
+
+priv fn bnd_quantile_rate(s: bnd_Speed, need_mode: bool, dt: f64) -> f64 {
+    if need_mode {
+        bnd_ROOM * dt * (dt * s.elastic + s.damped)
+    } else {
+        s.elastic
+    }
+}
+
+priv fn bnd_quantile(speeds: [bnd_Speed], tail: f64, need_mode: bool, dt: f64) -> f64 {
+    let order: Vec<bnd_QEntry> = Vec.with_capacity<bnd_QEntry>(speeds.len())
+    for i in 0u64..speeds.len() {
+        let s: bnd_Speed = speeds[i]
+        let r = bnd_quantile_rate(s, need_mode, dt)
+        if std.f64.is_finite(r) && s.area > 0.0f64 {
+            order.push(bnd_QEntry { r: r, area: s.area })
+        }
+    }
+    let total = 0.0f64
+    for i in 0u64..order.len() {
+        total = total + order[i].area
+    }
+    order.sort_unstable_by { a, b => ba_cloth_gpu.f64_cmp(b.r, a.r) }
+    let left = tail * total
+    for i in 0u64..order.len() {
+        let item: bnd_QEntry = order[i]
+        left = left - item.area
+        if left < 0.0f64 {
+            return item.r
+        }
+    }
+    0.0f64
+}
+
+priv fn bnd_passes(speeds: [bnd_Speed], dt: f64) -> u64 {
+    let need = bnd_quantile(speeds, bnd_FAST, true, dt)
+    let count = 1u64
+    let ch = bnd_chebyshev(count)
+    let reach = ch.1
+    while reach < need {
+        count = count + 1u64
+        let next_ch = bnd_chebyshev(count)
+        reach = next_ch.1
+    }
+    count
+}
+
+priv fn bnd_closed_fan(fan: [bnd_Share], mut out: Vec<bnd_Share>) -> bool {
+    out.clear()
+    let d = fan.len()
+    if d < 4u64 || d > 8u64 {
+        return false
+    }
+    let used: Vec<bool> = Vec.filled<bool>(d, false)
+    out.push(fan[0])
+    used[0] = true
+    for k in 1u64..d {
+        let prev: bnd_Share = out[k - 1u64]
+        let next_opt: Option<u64> = .None
+        for j in 0u64..d {
+            if !used[j]
+                && fan[j].ids[0u64] == prev.ids[1u64]
+                && fan[j].folds[0u64] == prev.folds[1u64] {
+                next_opt = .Some(j)
+                break
+            }
+        }
+        if next_opt is .None {
+            return false
+        }
+        let j = match next_opt {
+            .Some(x) => x,
+            .None => 0u64,
+        }
+        used[j] = true
+        out.push(fan[j])
+    }
+    let last: bnd_Share = out[d - 1u64]
+    if last.ids[1u64] == out[0].ids[0u64] && last.folds[1u64] == out[0].folds[0u64] {
+        return true
+    }
+    false
+}
+
+priv fn bnd_pack_fans(n: u64, raw_starts: [u32], all_shares: [bnd_Share]) -> bnd_PackedFans {
+    let g8: Vec<bnd_Fan8> = Vec.new<bnd_Fan8>()
+    let g4: Vec<bnd_Fan4> = Vec.new<bnd_Fan4>()
+    let gc: Vec<u32> = Vec.new<u32>()
+    let ring: Vec<bnd_Share> = Vec.new<bnd_Share>()
+    for v in 0u64..n {
+        let start = raw_starts[v].to_u64()
+        let end = raw_starts[v + 1u64].to_u64()
+        let fan = all_shares[start..end]
+        let fan_len = end - start
+        let ok = bnd_closed_fan(fan, mut ring)
+        if ok {
+            if fan_len == 4u64 {
+                g4.push(bnd_Fan4 { v: v.to_u32(), ring: ring.clone() })
+            } else {
+                g8.push(bnd_Fan8 { v: v.to_u32(), d: fan_len, ring: ring.clone() })
+            }
+        } else {
+            gc.push(v.to_u32())
+        }
+    }
+    let n8_pad = bnd_next_multiple(g8.len(), bnd_TILE)
+    let n4_pad = bnd_next_multiple(g4.len(), bnd_TILE)
+    let nc = gc.len()
+    let vperm = Vec.filled<u32>(n8_pad + n4_pad + nc, bnd_BORDER)
+    let fan8_vf = Vec.filled<[u32; 2]>(8u64 * n8_pad, [bnd_BORDER, bnd_BORDER])
+    let fan8_g = Vec.filled<u32>(8u64 * n8_pad, bnd_BORDER)
+    let fan8_deg = Vec.filled<u32>(n8_pad, 0u32)
+    for idx in 0u64..g8.len() {
+        let v = g8[idx].v
+        let d = g8[idx].d
+        vperm[idx] = v
+        fan8_deg[idx] = d.to_u32()
+        for k in 0u64..d {
+            let s: bnd_Share = g8[idx].ring[k]
+            fan8_vf[k * n8_pad + idx] = [s.ids[0u64], s.folds[0u64]]
+            fan8_g[k * n8_pad + idx] = s.folds[2u64]
+        }
+    }
+    let fan4_vf = Vec.filled<[u32; 2]>(4u64 * n4_pad, [bnd_BORDER, bnd_BORDER])
+    let fan4_g = Vec.filled<u32>(4u64 * n4_pad, bnd_BORDER)
+    for idx in 0u64..g4.len() {
+        let v = g4[idx].v
+        vperm[n8_pad + idx] = v
+        for k in 0u64..4u64 {
+            let s: bnd_Share = g4[idx].ring[k]
+            fan4_vf[k * n4_pad + idx] = [s.ids[0u64], s.folds[0u64]]
+            fan4_g[k * n4_pad + idx] = s.folds[2u64]
+        }
+    }
+    let starts: Vec<u32> = Vec.with_capacity<u32>(nc + 1u64)
+    starts.push(0u32)
+    let shares: Vec<bnd_Share> = Vec.new<bnd_Share>()
+    for idx in 0u64..gc.len() {
+        let v = gc[idx]
+        vperm[n8_pad + n4_pad + idx] = v
+        let start = raw_starts[v.to_u64()].to_u64()
+        let end = raw_starts[v.to_u64() + 1u64].to_u64()
+        for si in start..end {
+            shares.push(all_shares[si])
+        }
+        starts.push(shares.len().to_u32())
+    }
+    bnd_PackedFans {
+        vperm: vperm
+        fan8_vf: fan8_vf
+        fan8_g: fan8_g
+        fan8_deg: fan8_deg
+        fan4_vf: fan4_vf
+        fan4_g: fan4_g
+        starts: starts
+        shares: shares
+        n8_pad: n8_pad
+        n4_pad: n4_pad
+        nc: nc
+    }
+}
+
+priv fn bnd_pace(mut net: bnd_Net, cloth: Assembly) {
+    let n = cloth.positions.len()
+    let starts = Vec.filled<u64>(n + 1u64, 0u64)
+    for wi in 0u64..net.weights.len() {
+        let i = net.weights[wi].vertex.to_u64()
+        starts[i + 1u64] += 1u64
+    }
+    for i in 0u64..n {
+        starts[i + 1u64] += starts[i]
+    }
+    let next = starts.clone()
+    let zero_moved = bnd_Moved { node: 0u32, weight: [0.0f32, 0.0f32, 0.0f32] }
+    let moved = Vec.filled<bnd_Moved>(net.weights.len(), zero_moved)
+    for node in 0u64..net.nodes.len() {
+        let f0 = net.first_weight[node]
+        let f1 = net.first_weight[node + 1u64]
+        for wi in f0..f1 {
+            let w: bnd_Weight = net.weights[wi]
+            let i = w.vertex.to_u64()
+            let at = next[i]
+            moved[at] = bnd_Moved { node: node.to_u32(), weight: w.w }
+            next[i] = at + 1u64
+        }
+    }
+    let slot = Vec.filled<u32>(n, std.u32.MAX)
+    let row: Vec<bnd_Row> = Vec.new<bnd_Row>()
+    let abs_starts: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
+    abs_starts.push(0u64)
+    let abs_entries: Vec<bnd_AbsEntry> = Vec.with_capacity<bnd_AbsEntry>(16u64 * n)
+    for i in 0u64..n {
+        let wi = cloth.inverse_mass[i]
+        if cloth.pins[i] >= 1.0f32 || !(wi > 0.0f32) {
+            abs_starts.push(abs_entries.len())
+            continue
+        }
+        row.clear()
+        let s0 = starts[i]
+        let s1 = starts[i + 1u64]
+        for mi in s0..s1 {
+            let mv: bnd_Moved = moved[mi]
+            let node = mv.node.to_u64()
+            let mine = mv.weight
+            let f0 = net.first_weight[node]
+            let f1 = net.first_weight[node + 1u64]
+            for wj in f0..f1 {
+                let wj_entry: bnd_Weight = net.weights[wj]
+                let k = wj_entry.vertex.to_u64()
+                let weight = wj_entry.w
+                let sk = slot[k]
+                if sk == std.u32.MAX {
+                    slot[k] = row.len().to_u32()
+                    row.push(bnd_Row { k: k.to_u32(), val: 0.0f32 })
+                }
+                let ri = slot[k].to_u64()
+                let cur: bnd_Row = row[ri]
+                row[ri] = bnd_Row { k: cur.k, val: cur.val + ba_cloth_gpu.v3_dot(mine, weight) }
+            }
+        }
+        for ri in 0u64..row.len() {
+            let k = row[ri].k.to_u64()
+            let val = row[ri].val
+            slot[k] = std.u32.MAX
+            if cloth.pins[k] < 1.0f32 && cloth.inverse_mass[k] > 0.0f32 && val != 0.0f32 {
+                abs_entries.push(bnd_AbsEntry { k: k.to_u32(), a: std.f32.abs(val) * wi })
+            }
+        }
+        abs_starts.push(abs_entries.len())
+    }
+    let d: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        let wi = cloth.inverse_mass[i]
+        if cloth.pins[i] < 1.0f32 && wi > 0.0f32 {
+            d.push(std.f64.sqrt(wi.to_f64()))
+        } else {
+            d.push(0.0f64)
+        }
+    }
+    let nd = Vec.filled<f64>(n, 0.0f64)
+    let rates = Vec.filled<f32>(n, 0.0f32)
+    for _sweep in 0u64..bnd_PACE_SWEEPS {
+        let top = 0.0f64
+        for i in 0u64..n {
+            let di = d[i]
+            if di == 0.0f64 {
+                nd[i] = 0.0f64
+                continue
+            }
+            let sum = 0.0f64
+            let a0 = abs_starts[i]
+            let a1 = abs_starts[i + 1u64]
+            for ai in a0..a1 {
+                let entry: bnd_AbsEntry = abs_entries[ai]
+                sum = sum + entry.a.to_f64() * d[entry.k.to_u64()]
+            }
+            nd[i] = sum
+            if sum > 0.0f64 {
+                rates[i] = bnd_next_up_f32((sum / di).to_f32())
+            } else {
+                rates[i] = 0.0f32
+            }
+            if sum > top {
+                top = sum
+            }
+        }
+        if !(top > 0.0f64 && std.f64.is_finite(top)) {
+            break
+        }
+        let inv = 1.0f64 / top
+        for i in 0u64..n {
+            if d[i] > 0.0f64 {
+                d[i] = std.f64.max(nd[i] * inv, 1e-30f64)
+            }
+        }
+    }
+    let lim = std.num.min(net.nodes.len(), net.speeds.len())
+    for id in 0u64..lim {
+        let fastest = 0.0f32
+        let f0 = net.first_weight[id]
+        let f1 = net.first_weight[id + 1u64]
+        for wi in f0..f1 {
+            let r = rates[net.weights[wi].vertex.to_u64()]
+            fastest = std.f32.max(fastest, r)
+        }
+        net.nodes[id].fastest = fastest
+        let damped = fastest * net.nodes[id].damping
+        net.speeds[id].elastic = fastest.to_f64()
+        net.speeds[id].damped = damped.to_f64()
+    }
+}
+
+priv fn bnd_net_new(cloth: Assembly) -> bnd_Net fails { ba_cloth_gpu.Error } {
+    let n = cloth.positions.len()
+    let lengths: Vec<f32> = Vec.with_capacity<f32>(3u64 * cloth.triangles.len())
+    let tri_area: Vec<f32> = Vec.with_capacity<f32>(cloth.triangles.len())
+    for ti in 0u64..cloth.corners.len() {
+        let corners = cloth.corners[ti]
+        let a = corners[0u64]
+        let b = corners[1u64]
+        let c = corners[2u64]
+        let ab = ba_cloth_gpu.v2_len(ba_cloth_gpu.v2_sub(b, a))
+        let bc = ba_cloth_gpu.v2_len(ba_cloth_gpu.v2_sub(c, b))
+        let ca = ba_cloth_gpu.v2_len(ba_cloth_gpu.v2_sub(a, c))
+        if std.f32.is_finite(ab) && ab > 0.0f32 {
+            lengths.push(ab)
+        }
+        if std.f32.is_finite(bc) && bc > 0.0f32 {
+            lengths.push(bc)
+        }
+        if std.f32.is_finite(ca) && ca > 0.0f32 {
+            lengths.push(ca)
+        }
+        let ba = ba_cloth_gpu.v2_sub(b, a)
+        let cb = ba_cloth_gpu.v2_sub(c, a)
+        let perp = ba[0u64] * cb[1u64] - ba[1u64] * cb[0u64]
+        tri_area.push(0.5f32 * std.f32.abs(perp))
+    }
+    lengths.sort_unstable_by { a, b => ba_cloth_gpu.f32_cmp(a, b) }
+    let median_raw = if lengths.len() > 0u64 {
+        lengths[lengths.len() / 2u64]
+    } else {
+        1.0f32
+    }
+    let median_edge = std.f32.max(median_raw, std.f32.MIN_POSITIVE)
+    let tiny = bnd_SLIVER_SKIP * median_edge
+    let tri_area_reg: Vec<f32> = Vec.with_capacity<f32>(cloth.corners.len())
+    for ti in 0u64..cloth.corners.len() {
+        let corners = cloth.corners[ti]
+        let a = corners[0u64]
+        let b = corners[1u64]
+        let c = corners[2u64]
+        let area = tri_area[ti]
+        let lab = ba_cloth_gpu.v2_len(ba_cloth_gpu.v2_sub(b, a))
+        let lbc = ba_cloth_gpu.v2_len(ba_cloth_gpu.v2_sub(c, b))
+        let lca = ba_cloth_gpu.v2_len(ba_cloth_gpu.v2_sub(a, c))
+        let longest = std.f32.max(std.f32.max(lab, lbc), lca)
+        if !(longest > 0.0f32) {
+            tri_area_reg.push(area)
+        } else {
+            let floor = bnd_SLIVER_FLOOR * std.f32.min(median_edge, longest)
+            let height = 2.0f32 * area / longest
+            if height >= floor {
+                tri_area_reg.push(area)
+            } else {
+                tri_area_reg.push(0.5f32 * longest * floor)
+            }
+        }
+    }
+    let edges = Vec.filled<u32>(3u64 * cloth.triangles.len(), bnd_BORDER)
+    let fold_ids: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(cloth.hinges.len())
+    let fold_heights: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(cloth.hinges.len())
+    let slips: Vec<bnd_Slip> = Vec.with_capacity<bnd_Slip>(cloth.hinges.len())
+    let has_slip = false
+    let slopes: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(cloth.hinges.len())
+    let areas: Vec<f32> = Vec.with_capacity<f32>(cloth.hinges.len())
+    let active: Vec<bool> = Vec.with_capacity<bool>(cloth.hinges.len())
+    let hinge_scale: Vec<f32> = Vec.with_capacity<f32>(cloth.hinges.len())
+    for hi in 0u64..cloth.hinges.len() {
+        let id = hi.to_u32()
+        let h: Hinge = cloth.hinges[hi]
+        let side_p: [f32; 2] = [0.0f32, 0.0f32]
+        let side_f: [f32; 2] = [0.0f32, 0.0f32]
+        let side_long: [f32; 2] = [0.0f32, 0.0f32]
+        for side in 0u64..2u64 {
+            let t = h.triangles[side].to_u64()
+            let face = cloth.triangles[t]
+            let ahead = 0u64
+            let found_ahead = false
+            for k in 0u64..3u64 {
+                let k1 = (k + 1u64) % 3u64
+                if face[k] == h.ids[0u64] && face[k1] == h.ids[1u64] {
+                    ahead = k
+                    found_ahead = true
+                    break
+                }
+            }
+            let kk = ahead
+            let found_back = found_ahead
+            if !found_ahead {
+                for k in 0u64..3u64 {
+                    let k1 = (k + 1u64) % 3u64
+                    if face[k1] == h.ids[0u64] && face[k] == h.ids[1u64] {
+                        kk = k
+                        found_back = true
+                        break
+                    }
+                }
+            }
+            if !found_back {
+                fail ba_cloth_gpu.err("bend hinge does not join its triangles")
+            }
+            let sign = if (found_ahead && side == 0u64) || (!found_ahead && side != 0u64) {
+                0u32
+            } else {
+                bnd_NEGATIVE
+            }
+            edges[3u64 * t + kk] = id + sign
+            let corners = cloth.corners[t]
+            let p0 = corners[kk]
+            let p1 = corners[(kk + 1u64) % 3u64]
+            let p2 = corners[(kk + 2u64) % 3u64]
+            let e = ba_cloth_gpu.v2_sub(p1, p0)
+            let c = ba_cloth_gpu.v2_sub(p2, p0)
+            let ee = ba_cloth_gpu.v2_dot(e, e)
+            if ee > 0.0f32 {
+                let long = std.f32.sqrt(ee)
+                let raw_foot = ba_cloth_gpu.v2_dot(e, c) / ee
+                let foot = if found_ahead { raw_foot } else { 1.0f32 - raw_foot }
+                let perp = e[0u64] * c[1u64] - e[1u64] * c[0u64]
+                side_p[side] = std.f32.abs(perp) / long
+                side_f[side] = foot
+                side_long[side] = long
+            }
+        }
+        let p = side_p[0u64]
+        let f = side_f[0u64]
+        let long_a = side_long[0u64]
+        let q = side_p[1u64]
+        let g = side_f[1u64]
+        let long_b = side_long[1u64]
+        let long = 0.5f32 * (long_a + long_b)
+        let t0 = h.triangles[0u64].to_u64()
+        let t1 = h.triangles[1u64].to_u64()
+        let sl0 = if t0 < cloth.thread_tri.len() { cloth.thread_tri[t0] } else { false }
+        let sl1 = if t1 < cloth.thread_tri.len() { cloth.thread_tri[t1] } else { false }
+        let keep = long > tiny && p > tiny && q > tiny && !sl0 && !sl1
+        active.push(keep)
+        let floor = bnd_SLIVER_FLOOR * std.f32.min(median_edge, long)
+        let p_eff = if keep { std.f32.max(p, floor) } else { 0.0f32 }
+        let q_eff = if keep { std.f32.max(q, floor) } else { 0.0f32 }
+        if keep {
+            hinge_scale.push(std.f32.min(p / p_eff, q / q_eff))
+        } else {
+            hinge_scale.push(0.0f32)
+        }
+        let ip = if keep { 1.0f32 / p } else { 0.0f32 }
+        let iq = if keep { 1.0f32 / q } else { 0.0f32 }
+        slopes.push([
+            (1.0f32 - f) * ip + (1.0f32 - g) * iq,
+            f * ip + g * iq,
+            -ip,
+            -iq,
+        ])
+        if keep {
+            areas.push(long * (p_eff + q_eff) / 6.0f32)
+        } else {
+            areas.push(0.0f32)
+        }
+        fold_ids.push(h.ids)
+        fold_heights.push([p * p, q * q])
+        let m0 = cloth.triangle_material[h.triangles[0u64].to_u64()].to_u64()
+        let m1 = cloth.triangle_material[h.triangles[1u64].to_u64()].to_u64()
+        let angle_avg = 0.5f32 * (cloth.materials[m0].crease_angle + cloth.materials[m1].crease_angle)
+        let limit = angle_avg * h.width / bnd_CREASE_SPAN
+        if keep && !h.pressed && h.rigidity > 0.0f32 && limit < std.f32.INFINITY {
+            let rate_avg = 0.5f32 * (cloth.materials[m0].crease_rate + cloth.materials[m1].crease_rate)
+            if rate_avg > 0.0f32 {
+                has_slip = true
+            }
+            slips.push(bnd_Slip {
+                most: limit * h.rigidity
+                give: 1.0f32 / h.rigidity
+                rate: rate_avg
+            })
+        } else {
+            slips.push(bnd_Slip { most: 0.0f32, give: 0.0f32, rate: 0.0f32 })
+        }
+    }
+    let raw_starts = Vec.filled<u32>(n + 1u64, 0u32)
+    for ti in 0u64..cloth.triangles.len() {
+        let face = cloth.triangles[ti]
+        for fi in 0u64..3u64 {
+            let v = face[fi].to_u64()
+            raw_starts[v + 1u64] += 1u32
+        }
+    }
+    for i in 0u64..n {
+        raw_starts[i + 1u64] += raw_starts[i]
+    }
+    let next = raw_starts.clone()
+    let around = Vec.filled<u32>(edges.len(), 0u32)
+    let flat_id = 0u32
+    for ti in 0u64..cloth.triangles.len() {
+        let face = cloth.triangles[ti]
+        for fi in 0u64..3u64 {
+            let v = face[fi].to_u64()
+            around[next[v].to_u64()] = flat_id
+            next[v] += 1u32
+            flat_id += 1u32
+        }
+    }
+    let all_shares: Vec<bnd_Share> = Vec.with_capacity<bnd_Share>(around.len())
+    for ai in 0u64..around.len() {
+        let side = around[ai].to_u64()
+        let t = side / 3u64
+        let k = side % 3u64
+        let face = cloth.triangles[t]
+        all_shares.push(bnd_Share {
+            ids: [face[(k + 1u64) % 3u64], face[(k + 2u64) % 3u64]]
+            folds: [
+                edges[3u64 * t + k],
+                edges[3u64 * t + (k + 2u64) % 3u64],
+                edges[3u64 * t + (k + 1u64) % 3u64],
+            ]
+        })
+    }
+    let fans = bnd_pack_fans(n, raw_starts.view_of(), all_shares.view_of())
+    let zero_end = bnd_End { moment: [0.0f32, 0.0f32, 0.0f32], node: 0u32 }
+    let ends = Vec.filled<bnd_End>(2u64 * cloth.hinges.len(), zero_end)
+    let net = bnd_Net {
+        fold_ids: fold_ids
+        fold_heights: fold_heights
+        slips: slips
+        ends: ends
+        nodes: Vec.with_capacity<bnd_Node>(n)
+        spokes: Vec.with_capacity<bnd_Spoke>(cloth.spokes.len())
+        weights: Vec.with_capacity<bnd_Weight>(8u64 * n)
+        first_weight: Vec.with_capacity<u64>(n + 1u64)
+        fans: fans
+        speeds: Vec.new<bnd_Speed>()
+        has_slip: has_slip
+    }
+    let rest_start = 0u64
+    for v in 0u64..n {
+        let own_begin = rest_start
+        let own_end = rest_start
+        while own_end < cloth.nodes.len() && cloth.nodes[own_end].vertex.to_u64() == v {
+            own_end = own_end + 1u64
+        }
+        rest_start = own_end
+        let own_len = own_end - own_begin
+        for idx in 0u64..own_len {
+            let node: Node = cloth.nodes[own_begin + idx]
+            let id = net.nodes.len().to_u32()
+            let first = net.spokes.len().to_u32()
+            let start = net.weights.len()
+            net.first_weight.push(start)
+            net.weights.push(bnd_Weight { vertex: v.to_u32(), w: [0.0f32, 0.0f32, 0.0f32] })
+            let tris: Vec<u64> = Vec.with_capacity<u64>(8u64)
+            let sp0 = node.spokes[0u64]
+            let sp1 = node.spokes[1u64]
+            for si in sp0..sp1 {
+                let sp: Spoke = cloth.spokes[si]
+                let fold = sp.hinge.to_u64()
+                if !active[fold] {
+                    continue
+                }
+                let htris = cloth.hinges[fold].triangles
+                for htri in 0u64..2u64 {
+                    let t = htris[htri].to_u64()
+                    let found = false
+                    for ci in 0u64..tris.len() {
+                        if tris[ci] == t {
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        tris.push(t)
+                    }
+                }
+            }
+            let a_orig = 0.0f32
+            let a_reg = 0.0f32
+            for ti in 0u64..tris.len() {
+                let t = tris[ti]
+                a_orig = a_orig + tri_area[t] / 3.0f32
+                a_reg = a_reg + tri_area_reg[t] / 3.0f32
+            }
+            let area_scale = if a_orig > 0.0f32 && a_reg > 0.0f32 {
+                std.f32.sqrt(a_orig / a_reg)
+            } else {
+                0.0f32
+            }
+            let area = 0.0f32
+            for si in sp0..sp1 {
+                let sp: Spoke = cloth.spokes[si]
+                let fold = sp.hinge.to_u64()
+                if !active[fold] {
+                    continue
+                }
+                let ids = cloth.hinges[fold].ids
+                let end = if ids[0u64].to_u64() != v { 1u64 } else { 0u64 }
+                let factor = area_scale * hinge_scale[fold]
+                let moment = ba_cloth_gpu.v3_scale(sp.moment, factor)
+                net.ends[2u64 * fold + end] = bnd_End { moment: moment, node: id }
+                net.spokes.push(bnd_Spoke { moment: moment, fold: sp.hinge })
+                let sl = slopes[fold]
+                for ci in 0u64..4u64 {
+                    let i = ids[ci]
+                    let weight = ba_cloth_gpu.v3_scale(moment, sl[ci])
+                    let found_idx = std.u64.MAX
+                    let wi = start
+                    while wi < net.weights.len() {
+                        if net.weights[wi].vertex == i {
+                            found_idx = wi
+                            break
+                        }
+                        wi = wi + 1u64
+                    }
+                    if found_idx != std.u64.MAX {
+                        let oldw = net.weights[found_idx].w
+                        net.weights[found_idx].w = ba_cloth_gpu.v3_add(oldw, weight)
+                    } else {
+                        net.weights.push(bnd_Weight { vertex: i, w: weight })
+                    }
+                }
+                area = area + areas[fold]
+            }
+            net.nodes.push(bnd_Node {
+                spokes: [first, net.spokes.len().to_u32()]
+                vertex: v.to_u32()
+                hardening: node.hardening
+                damping: node.damping
+                fastest: 0.0f32
+                owner: if idx == 0u64 { 1u32 } else { 0u32 }
+                area_share: 0.0f32
+            })
+            net.speeds.push(bnd_Speed { elastic: 0.0f64, damped: 0.0f64, area: area.to_f64() })
+        }
+        if own_len == 0u64 {
+            net.first_weight.push(net.weights.len())
+            net.nodes.push(bnd_Node {
+                spokes: [0u32, 0u32]
+                vertex: v.to_u32()
+                hardening: 0.0f32
+                damping: 0.0f32
+                fastest: 0.0f32
+                owner: 1u32
+                area_share: 0.0f32
+            })
+            net.speeds.push(bnd_Speed { elastic: 0.0f64, damped: 0.0f64, area: 0.0f64 })
+        }
+    }
+    net.first_weight.push(net.weights.len())
+    let total_area = 0.0f64
+    for si in 0u64..net.speeds.len() {
+        total_area = total_area + net.speeds[si].area
+    }
+    if total_area > 0.0f64 {
+        let lim = std.num.min(net.nodes.len(), net.speeds.len())
+        for i in 0u64..lim {
+            net.nodes[i].area_share = (net.speeds[i].area / total_area).to_f32()
+        }
+    }
+    bnd_pace(mut net, cloth)
+    net
+}
+
+priv fn bnd_pack_nodes(net: bnd_Net) -> bnd_PackedNodes {
+    let m = net.nodes.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(m)
+    for i in 0u64..m {
+        let node: bnd_Node = net.nodes[i]
+        if node.spokes[1u64] - node.spokes[0u64] > 4u32 {
+            order.push(i)
+        }
+    }
+    let nodes_hi = order.len()
+    for i in 0u64..m {
+        let node: bnd_Node = net.nodes[i]
+        if node.spokes[1u64] - node.spokes[0u64] <= 4u32 {
+            order.push(i)
+        }
+    }
+    let remap = Vec.filled<u32>(m, 0u32)
+    for new_id in 0u64..order.len() {
+        remap[order[new_id]] = new_id.to_u32()
+    }
+    let empty = bnd_Spoke { moment: [0.0f32, 0.0f32, 0.0f32], fold: bnd_BORDER }
+    let ell_lo = Vec.filled<bnd_Spoke>(4u64 * m, empty)
+    let ell_hi = Vec.filled<bnd_Spoke>(4u64 * nodes_hi, empty)
+    let extra: Vec<bnd_Spoke> = Vec.new<bnd_Spoke>()
+    let nodes: Vec<bnd_Node> = Vec.with_capacity<bnd_Node>(m)
+    for new_id in 0u64..order.len() {
+        let old_id = order[new_id]
+        let node: bnd_Node = net.nodes[old_id]
+        let lo = node.spokes[0u64].to_u64()
+        let hi = node.spokes[1u64].to_u64()
+        let own_len = hi - lo
+        let take_lo = if own_len < 4u64 { own_len } else { 4u64 }
+        for slot in 0u64..take_lo {
+            ell_lo[slot * m + new_id] = net.spokes[lo + slot]
+        }
+        if own_len > 4u64 {
+            let rest_hi = own_len - 4u64
+            let take_hi = if rest_hi < 4u64 { rest_hi } else { 4u64 }
+            for slot in 0u64..take_hi {
+                ell_hi[slot * nodes_hi + new_id] = net.spokes[lo + 4u64 + slot]
+            }
+        }
+        let first_extra = extra.len().to_u32()
+        if own_len > 8u64 {
+            for si in 8u64..own_len {
+                extra.push(net.spokes[lo + si])
+            }
+        }
+        let mut_node = node
+        mut_node.spokes = [first_extra, extra.len().to_u32()]
+        nodes.push(mut_node)
+    }
+    let ends: Vec<bnd_End> = Vec.with_capacity<bnd_End>(net.ends.len())
+    for ei in 0u64..net.ends.len() {
+        let e: bnd_End = net.ends[ei]
+        let nid = if e.node.to_u64() < remap.len() { remap[e.node.to_u64()] } else { 0u32 }
+        ends.push(bnd_End { moment: e.moment, node: nid })
+    }
+    bnd_PackedNodes {
+        nodes: nodes
+        ends: ends
+        ell_lo: ell_lo
+        ell_hi: ell_hi
+        extra: extra
+        nodes_hi: nodes_hi
+    }
+}
+
+priv fn bnd_pad_words(move out: Vec<u32>, min_words: u64) -> Vec<u32> {
+    while out.len() < min_words {
+        out.push(0u32)
+    }
+    out
+}
+
+priv fn bnd_u32x4_words(items: [[u32; 4]]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(items.len() * 4u64)
+    for i in 0u64..items.len() {
+        let v = items[i]
+        out.push(v[0u64])
+        out.push(v[1u64])
+        out.push(v[2u64])
+        out.push(v[3u64])
+    }
+    bnd_pad_words(move out, 4u64)
+}
+
+priv fn bnd_f32x2_words(items: [[f32; 2]]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(items.len() * 2u64)
+    for i in 0u64..items.len() {
+        let v = items[i]
+        out.push(std.f32.to_bits(v[0u64]))
+        out.push(std.f32.to_bits(v[1u64]))
+    }
+    bnd_pad_words(move out, 2u64)
+}
+
+priv fn bnd_pair_words(items: [[u32; 2]]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(items.len() * 2u64)
+    for i in 0u64..items.len() {
+        let v = items[i]
+        out.push(v[0u64])
+        out.push(v[1u64])
+    }
+    bnd_pad_words(move out, 2u64)
+}
+
+priv fn bnd_slip_words(items: [bnd_Slip]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(items.len() * 3u64)
+    for i in 0u64..items.len() {
+        let v = items[i]
+        out.push(std.f32.to_bits(v.most))
+        out.push(std.f32.to_bits(v.give))
+        out.push(std.f32.to_bits(v.rate))
+    }
+    bnd_pad_words(move out, 3u64)
+}
+
+priv fn bnd_end_words(items: [bnd_End]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(items.len() * 4u64)
+    for i in 0u64..items.len() {
+        let v = items[i]
+        out.push(std.f32.to_bits(v.moment[0u64]))
+        out.push(std.f32.to_bits(v.moment[1u64]))
+        out.push(std.f32.to_bits(v.moment[2u64]))
+        out.push(v.node)
+    }
+    bnd_pad_words(move out, 8u64)
+}
+
+priv fn bnd_node_words(items: [bnd_Node]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(items.len() * 8u64)
+    for i in 0u64..items.len() {
+        let v = items[i]
+        out.push(v.spokes[0u64])
+        out.push(v.spokes[1u64])
+        out.push(v.vertex)
+        out.push(std.f32.to_bits(v.hardening))
+        out.push(std.f32.to_bits(v.damping))
+        out.push(std.f32.to_bits(v.fastest))
+        out.push(v.owner)
+        out.push(std.f32.to_bits(v.area_share))
+    }
+    bnd_pad_words(move out, 8u64)
+}
+
+priv fn bnd_spoke_words(items: [bnd_Spoke]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(items.len() * 4u64)
+    for i in 0u64..items.len() {
+        let v = items[i]
+        out.push(std.f32.to_bits(v.moment[0u64]))
+        out.push(std.f32.to_bits(v.moment[1u64]))
+        out.push(std.f32.to_bits(v.moment[2u64]))
+        out.push(v.fold)
+    }
+    bnd_pad_words(move out, 4u64)
+}
+
+priv fn bnd_share_words(items: [bnd_Share]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(items.len() * 5u64)
+    for i in 0u64..items.len() {
+        let v = items[i]
+        out.push(v.ids[0u64])
+        out.push(v.ids[1u64])
+        out.push(v.folds[0u64])
+        out.push(v.folds[1u64])
+        out.push(v.folds[2u64])
+    }
+    bnd_pad_words(move out, 5u64)
+}
+
+priv fn bnd_state_words(cloth: Assembly) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(cloth.hinges.len() * 2u64)
+    for i in 0u64..cloth.hinges.len() {
+        let h: Hinge = cloth.hinges[i]
+        out.push(std.f32.to_bits(h.angle))
+        out.push(std.f32.to_bits(bnd_UNKNOWN))
+    }
+    bnd_pad_words(move out, 2u64)
+}
+
+priv fn bnd_ensure_measure(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.bend.measure"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    let sig = g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_bend_measure(),
+        ba_cloth_gpu.garment.PW_BEND_MEASURE,
+        ba_cloth_gpu.MSL_BEND_MEASURE,
+        ba_cloth_gpu.SPV_BEND_MEASURE_B64,
+    )?
+    sig
+}
+
+priv fn bnd_ensure_gather(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.bend.gather"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    let sig = g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_bend_gather(),
+        ba_cloth_gpu.garment.PW_BEND_GATHER,
+        ba_cloth_gpu.MSL_BEND_GATHER,
+        ba_cloth_gpu.SPV_BEND_GATHER_B64,
+    )?
+    sig
+}
+
+priv fn bnd_ensure_reangle(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.bend.reangle"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    let sig = g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_bend_reangle(),
+        ba_cloth_gpu.garment.PW_BEND_REANGLE,
+        ba_cloth_gpu.MSL_BEND_REANGLE,
+        ba_cloth_gpu.SPV_BEND_REANGLE_B64,
+    )?
+    sig
+}
+
+priv fn bnd_ensure_follow(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.bend.follow"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    let sig = g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_bend_follow(),
+        ba_cloth_gpu.garment.PW_BEND_FOLLOW,
+        ba_cloth_gpu.MSL_BEND_FOLLOW,
+        ba_cloth_gpu.SPV_BEND_FOLLOW_B64,
+    )?
+    sig
+}
+
+priv fn bnd_ensure_torque(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.bend.torque"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    let sig = g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_bend_torque(),
+        ba_cloth_gpu.garment.PW_BEND_TORQUE,
+        ba_cloth_gpu.MSL_BEND_TORQUE,
+        ba_cloth_gpu.SPV_BEND_TORQUE_B64,
+    )?
+    sig
+}
+
+priv fn bnd_ensure_push(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.bend.push"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    let sig = g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_bend_push(),
+        ba_cloth_gpu.garment.PW_BEND_PUSH,
+        ba_cloth_gpu.MSL_BEND_PUSH,
+        ba_cloth_gpu.SPV_BEND_PUSH_B64,
+    )?
+    sig
+}
+
+priv fn bnd_measure_slots(
+    s: Bending,
+    mut list: graphics.dispatch.List,
+    core: Core,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let fold_ids_id = gb_id(mut list, s.bufs.fold_ids)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, fold_ids_id))
+    let fold_heights_id = gb_id(mut list, s.bufs.fold_heights)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, fold_heights_id))
+    let slips_id = gb_id(mut list, s.bufs.slips)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, slips_id))
+    let ends_id = gb_id(mut list, s.bufs.ends)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, ends_id))
+    let stress_id = gb_id(mut list, s.bufs.stress)
+    slots.push(ba_cloth_gpu.sb_ro_f(2u32, stress_id))
+    let states_id = gb_id(mut list, s.states)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, states_id))
+    let turns_id = gb_id(mut list, s.bufs.turns)
+    slots.push(ba_cloth_gpu.sb_rw_f(5u32, turns_id))
+    let base_angle_id = gb_id(mut list, s.bufs.base_angle)
+    slots.push(ba_cloth_gpu.sb_rw_f(6u32, base_angle_id))
+    slots
+}
+
+priv fn bnd_gather_slots(
+    s: Bending,
+    mut list: graphics.dispatch.List,
+    core: Core,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let nodes_id = gb_id(mut list, s.bufs.nodes)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, nodes_id))
+    let ell_lo_id = gb_id(mut list, s.bufs.ell_lo)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, ell_lo_id))
+    let ell_hi_id = gb_id(mut list, s.bufs.ell_hi)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, ell_hi_id))
+    let spokes_id = gb_id(mut list, s.bufs.spokes)
+    slots.push(ba_cloth_gpu.sb_ro_u(3u32, spokes_id))
+    let turns_id = gb_id(mut list, s.bufs.turns)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, turns_id))
+    let flight_id = gb_id(mut list, s.bufs.flight)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, flight_id))
+    let stress_id = gb_id(mut list, s.bufs.stress)
+    slots.push(ba_cloth_gpu.sb_rw_f(5u32, stress_id))
+    let first_id = gb_id(mut list, s.bufs.first)
+    slots.push(ba_cloth_gpu.sb_rw_f(6u32, first_id))
+    let moments_id = gb_id(mut list, s.bufs.moments)
+    slots.push(ba_cloth_gpu.sb_rw_f(7u32, moments_id))
+    slots
+}
+
+priv fn bnd_reangle_slots(
+    s: Bending,
+    mut list: graphics.dispatch.List,
+    side: u64,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let fold_ids_id = gb_id(mut list, s.bufs.fold_ids)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, fold_ids_id))
+    let base_angle_id = gb_id(mut list, s.bufs.base_angle)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, base_angle_id))
+    let flight_id = gb_id(mut list, s.bufs.flight)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, flight_id))
+    if side == 0u64 {
+        let here_id = gb_id(mut list, s.bufs.move0)
+        slots.push(ba_cloth_gpu.sb_ro_f(2u32, here_id))
+    } else {
+        let here_id = gb_id(mut list, s.bufs.move1)
+        slots.push(ba_cloth_gpu.sb_ro_f(2u32, here_id))
+    }
+    let fold_val_id = gb_id(mut list, s.bufs.fold_val)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, fold_val_id))
+    slots
+}
+
+priv fn bnd_follow_slots(
+    s: Bending,
+    mut list: graphics.dispatch.List,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let nodes_id = gb_id(mut list, s.bufs.nodes)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, nodes_id))
+    let ell_lo_id = gb_id(mut list, s.bufs.ell_lo)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, ell_lo_id))
+    let ell_hi_id = gb_id(mut list, s.bufs.ell_hi)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, ell_hi_id))
+    let spokes_id = gb_id(mut list, s.bufs.spokes)
+    slots.push(ba_cloth_gpu.sb_ro_u(3u32, spokes_id))
+    let first_id = gb_id(mut list, s.bufs.first)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, first_id))
+    let fold_val_id = gb_id(mut list, s.bufs.fold_val)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, fold_val_id))
+    let moments_id = gb_id(mut list, s.bufs.moments)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, moments_id))
+    slots
+}
+
+priv fn bnd_torque_slots(
+    s: Bending,
+    mut list: graphics.dispatch.List,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let ends_id = gb_id(mut list, s.bufs.ends)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, ends_id))
+    let moments_id = gb_id(mut list, s.bufs.moments)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, moments_id))
+    let fold_val_id = gb_id(mut list, s.bufs.fold_val)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, fold_val_id))
+    slots
+}
+
+priv fn bnd_push_slots(
+    s: Bending,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    side: u64,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let flight_id = gb_id(mut list, s.bufs.flight)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, flight_id))
+    let fold_val_id = gb_id(mut list, s.bufs.fold_val)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, fold_val_id))
+    let vperm_id = gb_id(mut list, s.bufs.vperm)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, vperm_id))
+    let fan8_vf_id = gb_id(mut list, s.bufs.fan8_vf)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, fan8_vf_id))
+    let fan8_g_id = gb_id(mut list, s.bufs.fan8_g)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, fan8_g_id))
+    let fan8_deg_id = gb_id(mut list, s.bufs.fan8_deg)
+    slots.push(ba_cloth_gpu.sb_ro_u(3u32, fan8_deg_id))
+    let fan4_vf_id = gb_id(mut list, s.bufs.fan4_vf)
+    slots.push(ba_cloth_gpu.sb_ro_u(4u32, fan4_vf_id))
+    let fan4_g_id = gb_id(mut list, s.bufs.fan4_g)
+    slots.push(ba_cloth_gpu.sb_ro_u(5u32, fan4_g_id))
+    let starts_id = gb_id(mut list, s.bufs.starts)
+    slots.push(ba_cloth_gpu.sb_ro_u(6u32, starts_id))
+    let shares_id = gb_id(mut list, s.bufs.shares)
+    slots.push(ba_cloth_gpu.sb_ro_u(7u32, shares_id))
+    if side == 0u64 {
+        let here_id = gb_id(mut list, s.bufs.move0)
+        slots.push(ba_cloth_gpu.sb_ro_f(2u32, here_id))
+        let other_id = gb_id(mut list, s.bufs.move1)
+        slots.push(ba_cloth_gpu.sb_rw_f(4u32, other_id))
+    } else {
+        let here_id = gb_id(mut list, s.bufs.move1)
+        slots.push(ba_cloth_gpu.sb_ro_f(2u32, here_id))
+        let other_id = gb_id(mut list, s.bufs.move0)
+        slots.push(ba_cloth_gpu.sb_rw_f(4u32, other_id))
+    }
+    slots
+}
+
+priv fn bnd_pass_params(tick: Tick, pass: [u32; 16]) -> Vec<u32> {
+    let extra: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    for i in 0u64..16u64 {
+        extra.push(pass[i])
+    }
+    tick_params(tick, extra.view_of())
+}
+
+priv fn bnd_plan(mut s: Bending, dt: f32) {
+    let step = dt.to_f64()
+    s.count = bnd_passes(s.speeds.view_of(), step)
+    let (passes_list, reach, part) = bnd_chebyshev(s.count)
+    let out: Vec<[u32; 16]> = Vec.with_capacity<[u32; 16]>(s.count)
+    for k in 0u64..s.count {
+        let carry = passes_list[k][0u64]
+        let scale = passes_list[k][1u64]
+        let flags = s.static_flags
+        let f1 = if k == 0u64 { flags + bnd_FLAG_FIRST } else { flags }
+        let f2 = if k + 1u64 == s.count { f1 + bnd_FLAG_LAST } else { f1 }
+        let f3 = if k == 1u64 { f2 + bnd_FLAG_SECOND } else { f2 }
+        let pass: [u32; 16] = [
+            std.f32.to_bits(carry.to_f32()),
+            std.f32.to_bits((scale * step * step).to_f32()),
+            std.f32.to_bits((reach / (step * step)).to_f32()),
+            f3,
+            std.f32.to_bits(part.to_f32()),
+            std.f32.to_bits((s.usual / bnd_CALM).to_f32()),
+            s.folds.to_u32(),
+            s.nodes.to_u32(),
+            s.ends.to_u32(),
+            s.nodes_hi.to_u32(),
+            s.n8_pad.to_u32(),
+            s.n4_pad.to_u32(),
+            s.nc.to_u32(),
+            0u32,
+            0u32,
+            0u32,
+        ]
+        out.push(pass)
+    }
+    s.pass_words = out
+    s.dt = dt
+}
+
+priv fn bnd_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    cloth: Assembly,
+) -> Bending needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let net = bnd_net_new(cloth)?
+    let packed = bnd_pack_nodes(net)
+    let stiff = false
+    for i in 0u64..net.speeds.len() {
+        if net.speeds[i].elastic > 0.0f64 {
+            stiff = true
+            break
+        }
+    }
+    let static_flags = 0u32
+    if packed.extra.len() > 0u64 {
+        static_flags = static_flags + bnd_FLAG_SPOKE_OVERFLOW
+    }
+    if net.has_slip {
+        static_flags = static_flags + bnd_FLAG_HAS_SLIP
+    }
+    let measure = bnd_ensure_measure(mut cache, mut runner)?
+    let gather = bnd_ensure_gather(mut cache, mut runner)?
+    let reangle = bnd_ensure_reangle(mut cache, mut runner)?
+    let follow = bnd_ensure_follow(mut cache, mut runner)?
+    let torque = bnd_ensure_torque(mut cache, mut runner)?
+    let push = bnd_ensure_push(mut cache, mut runner)?
+    let states_words = bnd_state_words(cloth)
+    let states = gb_upload(mut runner, core.scope, "cloth fold angles", states_words.view_of())
+    let folds_total = net.fold_ids.len()
+    let nodes_count = packed.nodes.len()
+    let ends_count = packed.ends.len() / 2u64
+    let n8_pad = net.fans.n8_pad
+    let n4_pad = net.fans.n4_pad
+    let nc = net.fans.nc
+    let push_groups = n8_pad / bnd_TILE + n4_pad / bnd_TILE + ba_cloth_gpu.div_ceil_u64(nc, bnd_TILE)
+    let fold_ids_words = bnd_u32x4_words(net.fold_ids.view_of())
+    let fold_ids_buf = gb_upload(mut runner, core.scope, "cloth fold ids", fold_ids_words.view_of())
+    let fold_heights_words = bnd_f32x2_words(net.fold_heights.view_of())
+    let fold_heights_buf = gb_upload(mut runner, core.scope, "cloth fold heights", fold_heights_words.view_of())
+    let slips_words = bnd_slip_words(net.slips.view_of())
+    let slips_buf = gb_upload(mut runner, core.scope, "cloth creases", slips_words.view_of())
+    let ends_words = bnd_end_words(packed.ends.view_of())
+    let ends_buf = gb_upload(mut runner, core.scope, "cloth ends of folds", ends_words.view_of())
+    let nodes_words = bnd_node_words(packed.nodes.view_of())
+    let nodes_buf = gb_upload(mut runner, core.scope, "cloth nodes", nodes_words.view_of())
+    let ell_lo_words = bnd_spoke_words(packed.ell_lo.view_of())
+    let ell_lo_buf = gb_upload(mut runner, core.scope, "cloth ell spokes lo", ell_lo_words.view_of())
+    let ell_hi_words = bnd_spoke_words(packed.ell_hi.view_of())
+    let ell_hi_buf = gb_upload(mut runner, core.scope, "cloth ell spokes hi", ell_hi_words.view_of())
+    let spokes_words = bnd_spoke_words(packed.extra.view_of())
+    let spokes_buf = gb_upload(mut runner, core.scope, "cloth overflow spokes", spokes_words.view_of())
+    let vperm_buf = gb_upload(mut runner, core.scope, "cloth bend vperm", net.fans.vperm.view_of())
+    let fan8_vf_words = bnd_pair_words(net.fans.fan8_vf.view_of())
+    let fan8_vf_buf = gb_upload(mut runner, core.scope, "cloth bend fan8 vf", fan8_vf_words.view_of())
+    let fan8_g_buf = gb_upload(mut runner, core.scope, "cloth bend fan8 g", net.fans.fan8_g.view_of())
+    let fan8_deg_buf = gb_upload(mut runner, core.scope, "cloth bend fan8 deg", net.fans.fan8_deg.view_of())
+    let fan4_vf_words = bnd_pair_words(net.fans.fan4_vf.view_of())
+    let fan4_vf_buf = gb_upload(mut runner, core.scope, "cloth bend fan4 vf", fan4_vf_words.view_of())
+    let fan4_g_buf = gb_upload(mut runner, core.scope, "cloth bend fan4 g", net.fans.fan4_g.view_of())
+    let starts_buf = gb_upload(mut runner, core.scope, "cloth first shares", net.fans.starts.view_of())
+    let shares_words = bnd_share_words(net.fans.shares.view_of())
+    let shares_buf = gb_upload(mut runner, core.scope, "cloth overflow shares", shares_words.view_of())
+    let stress = gb_zero(mut runner, core.scope, "cloth bending stress", bnd_at_least_one(nodes_count) * 16u64)
+    let turns = gb_zero(mut runner, core.scope, "cloth fold turns", bnd_at_least_one(folds_total) * 16u64)
+    let base_angle = gb_zero(mut runner, core.scope, "cloth fold base angle", bnd_at_least_one(folds_total) * 4u64)
+    let first = gb_zero(mut runner, core.scope, "cloth first moments", bnd_at_least_one(nodes_count) * 16u64)
+    let moments = gb_zero(mut runner, core.scope, "cloth moments", bnd_at_least_one(nodes_count) * 16u64)
+    let flight = gb_zero(mut runner, core.scope, "cloth free flight", bnd_at_least_one(core.vertices) * 16u64)
+    let fold_val = gb_zero(mut runner, core.scope, "cloth fold scalar", bnd_at_least_one(folds_total) * 4u64)
+    let move0 = gb_zero(mut runner, core.scope, "cloth bending moves 0", bnd_at_least_one(core.vertices) * 16u64)
+    let move1 = gb_zero(mut runner, core.scope, "cloth bending moves 1", bnd_at_least_one(core.vertices) * 16u64)
+    let triangles: Vec<[u32; 2]> = Vec.with_capacity<[u32; 2]>(cloth.hinges.len())
+    for hi in 0u64..cloth.hinges.len() {
+        let h: Hinge = cloth.hinges[hi]
+        triangles.push(h.triangles)
+    }
+    let usual = bnd_quantile(net.speeds.view_of(), bnd_URGE_TAIL, false, 0.0f64)
+    let speeds = net.speeds
+    Bending {
+        measure: measure
+        gather: gather
+        reangle: reangle
+        follow: follow
+        torque: torque
+        push: push
+        bufs: bnd_Buffers {
+            fold_ids: fold_ids_buf
+            fold_heights: fold_heights_buf
+            slips: slips_buf
+            ends: ends_buf
+            nodes: nodes_buf
+            ell_lo: ell_lo_buf
+            ell_hi: ell_hi_buf
+            spokes: spokes_buf
+            vperm: vperm_buf
+            fan8_vf: fan8_vf_buf
+            fan8_g: fan8_g_buf
+            fan8_deg: fan8_deg_buf
+            fan4_vf: fan4_vf_buf
+            fan4_g: fan4_g_buf
+            starts: starts_buf
+            shares: shares_buf
+            stress: stress
+            turns: turns
+            base_angle: base_angle
+            first: first
+            moments: moments
+            flight: flight
+            fold_val: fold_val
+            move0: move0
+            move1: move1
+        }
+        states: states
+        triangles: triangles
+        speeds: speeds
+        usual: usual
+        urge: 0.0f32
+        dt: 0.0f32
+        count: 0u64
+        static_flags: static_flags
+        pass_words: Vec.new<[u32; 16]>()
+        folds: if stiff { folds_total } else { 0u64 }
+        nodes: nodes_count
+        nodes_hi: packed.nodes_hi
+        ends: if stiff { ends_count } else { 0u64 }
+        n8_pad: n8_pad
+        n4_pad: n4_pad
+        nc: nc
+        push_groups: push_groups
+    }
+}
+
+priv fn bnd_begin_frame(
+    mut s: Bending,
+    mut _runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+    _frame: Frame,
+    dt: f32,
+    _seconds: f32,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    if s.folds > 0u64 && s.dt != dt {
+        bnd_plan(mut s, dt)
+    }
+}
+
+priv fn bnd_encode(
+    s: Bending,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+) fails { ba_cloth_gpu.Error } {
+    if s.count == 0u64 {
+        return
+    }
+    let measure_slots = bnd_measure_slots(s, mut list, core)
+    let gather_slots = bnd_gather_slots(s, mut list, core)
+    let reangle0 = bnd_reangle_slots(s, mut list, 0u64)
+    let reangle1 = bnd_reangle_slots(s, mut list, 1u64)
+    let follow_slots = bnd_follow_slots(s, mut list)
+    let torque_slots = bnd_torque_slots(s, mut list)
+    let push0 = bnd_push_slots(s, mut list, core, 0u64)
+    let push1 = bnd_push_slots(s, mut list, core, 1u64)
+    for k in 0u64..s.count {
+        let side = k % 2u64
+        let pass = s.pass_words[k]
+        let params = bnd_pass_params(tick, pass)
+        if k == 0u64 {
+            g_dispatch(mut list, s.measure, s.folds, bnd_WG_FOLD, params.view_of(), measure_slots.view_of())?
+            g_dispatch(mut list, s.gather, s.nodes, bnd_TILE.to_u32(), params.view_of(), gather_slots.view_of())?
+        } else {
+            if side == 0u64 {
+                g_dispatch(mut list, s.reangle, s.folds, bnd_WG_FOLD, params.view_of(), reangle0.view_of())?
+            } else {
+                g_dispatch(mut list, s.reangle, s.folds, bnd_WG_FOLD, params.view_of(), reangle1.view_of())?
+            }
+            g_dispatch(mut list, s.follow, s.nodes, bnd_TILE.to_u32(), params.view_of(), follow_slots.view_of())?
+        }
+        g_dispatch(mut list, s.torque, s.ends, bnd_WG_TORQUE, params.view_of(), torque_slots.view_of())?
+        if side == 0u64 {
+            g_dispatch_groups(mut list, s.push, s.push_groups, params.view_of(), push0.view_of())?
+        } else {
+            g_dispatch_groups(mut list, s.push, s.push_groups, params.view_of(), push1.view_of())?
+        }
+    }
+}
+
+priv fn bnd_done(mut s: Bending, status: [u32]) {
+    let whole = status[STATUS_BEND_URGE.to_u64()].to_f64()
+    let frac = status[STATUS_BEND_URGE_FRAC].to_f64() / 4294967296.0f64
+    s.urge = (whole + frac).to_f32()
+}
+
+priv fn bnd_substeps(s: Bending, seconds: f32) -> u32 {
+    (s.urge * seconds).ceil().to_u32()
+}
+
+priv fn bnd_state(s: Bending) -> Vec<GpuBuf> {
+    let out: Vec<GpuBuf> = Vec.with_capacity<GpuBuf>(2u64)
+    out.push(GpuBuf { name: s.states.name.clone(), bytes: s.states.bytes, gen: s.states.gen })
+    out.push(GpuBuf { name: s.bufs.stress.name.clone(), bytes: s.bufs.stress.bytes, gen: s.bufs.stress.gen })
+    out
+}
+
+priv fn bnd_same_run(prev: u64, cur: u64) -> bool {
+    if prev == std.u64.MAX {
+        cur == std.u64.MAX
+    } else if cur == std.u64.MAX {
+        false
+    } else {
+        cur == prev + 1u64
+    }
+}
+
+priv fn bnd_resume(
+    mut s: Bending,
+    mut runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+    old_s: Bending,
+    _old_cloth: Assembly,
+    _new_cloth: Assembly,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let known: Map<u64, u64> = Map.new()
+    for i in 0u64..old_s.triangles.len() {
+        let pair = old_s.triangles[i]
+        let key = (pair[0u64].to_u64() << 32u64) + pair[1u64].to_u64()
+        known.insert(key, i)
+    }
+    s.urge = old_s.urge
+    let from: Vec<u64> = Vec.with_capacity<u64>(s.triangles.len())
+    for i in 0u64..s.triangles.len() {
+        let pair = s.triangles[i]
+        let key = (pair[0u64].to_u64() << 32u64) + pair[1u64].to_u64()
+        if known.get_view(key) is .Some(found) {
+            from.push(found)
+        } else {
+            from.push(std.u64.MAX)
+        }
+    }
+    let list = graphics.dispatch.List {}
+    let copied = false
+    let i = 0u64
+    let to = 0u64
+    while i < s.triangles.len() {
+        let j = i + 1u64
+        while j < s.triangles.len() {
+            let same = bnd_same_run(from[j - 1u64], from[j])
+            if !same {
+                break
+            }
+            j = j + 1u64
+        }
+        let run_len = j - i
+        if from[i] != std.u64.MAX {
+            let first = from[i]
+            let off_from = first * 8u64
+            let off_to = to * 8u64
+            let bytes = run_len * 8u64
+            g_copy(mut list, old_s.states, off_from, s.states, off_to, bytes)
+            copied = true
+        }
+        to = to + run_len
+        i = j
+    }
+    if copied {
+        ba_cloth_gpu.runner_run(mut runner, list)?
+    }
+}

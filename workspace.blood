@@ -10,6 +10,8 @@ Workspace {
         "blood/ba-remote-edit",
         "blood/ba-mcp",
         "blood/ba-farm",
+        "blood/ba-cloth-gpu",
+        "blood/ba-hair-gpu",
         "blood/ba",
         "blood/ba-daemon",
     ]

@@ -1,0 +1,370 @@
+namespace ba_cloth_gpu.garment
+
+// Generic body-triangle attachments (anisotropic N/m springs) and
+// cross-garment vertex/edge ties (colored XPBD distance constraints).
+// Mirrors garment/attach.wgsl and garment/seam.wgsl in pure Blood.
+
+// ---------------------------------------------------------------------------
+// Shared flattened word-buffer readers for attach and seam kernels
+// ---------------------------------------------------------------------------
+
+// Pair word 0: a, word 1: b0, word 2: b1, word 3: t, word 4: rest,
+// word 5: compliance, words 6..7: pad. Anchor is 12 words, verts 4 words.
+priv fn kas_body_at(start_slot: u32, end_slot: u32, i: graphics.shaders.Uint, t: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let base = i.mul(su(4u32))
+    let a = s4_xyz(ro_s4(start_slot, base))
+    let b = s4_xyz(ro_s4(end_slot, base))
+    s3_add(a, s3_scale(s3_sub(b, a), t))
+}
+
+priv fn kas_anchor_kn(slot_a: u32, k: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    ro_uf(slot_a, k.mul(su(12u32)).add(su(7u32)))
+}
+
+priv fn kas_anchor_kt(slot_a: u32, k: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    ro_uf(slot_a, k.mul(su(12u32)).add(su(8u32)))
+}
+
+priv fn kas_anchor_frame(anchor_slot: u32, start_slot: u32, end_slot: u32, k: graphics.shaders.Uint, t: graphics.shaders.Scalar) -> (S3, S3) needs { graphics.shaders.ComputeBuild } {
+    let base = k.mul(su(12u32))
+    let tx = ro_u(anchor_slot, base)
+    let ty = ro_u(anchor_slot, base.add(su(1u32)))
+    let tz = ro_u(anchor_slot, base.add(su(2u32)))
+    let offset = ro_uf(anchor_slot, base.add(su(3u32)))
+    let bx = ro_uf(anchor_slot, base.add(su(4u32)))
+    let by = ro_uf(anchor_slot, base.add(su(5u32)))
+    let bz = ro_uf(anchor_slot, base.add(su(6u32)))
+    let p0 = kas_body_at(start_slot, end_slot, tx, t)
+    let p1 = kas_body_at(start_slot, end_slot, ty, t)
+    let p2 = kas_body_at(start_slot, end_slot, tz, t)
+    let c = s3_cross(s3_sub(p1, p0), s3_sub(p2, p0))
+    let l = s3_len(c)
+    let n = s3_select(l.gt(sf(1e-20f32)), s3_div_s(c, l), s3(sf(0.0f32), sf(0.0f32), sf(1.0f32)))
+    let q = s3_add(s3_add(s3_add(s3_scale(p0, bx), s3_scale(p1, by)), s3_scale(p2, bz)), s3_scale(n, offset))
+    (q, n)
+}
+
+// core.wgsl shift(): writes x[idx] and adds (step - by) to repair[idx].
+priv fn kas_shift(x_slot: u32, repair_slot: u32, idx: graphics.shaders.Uint, p: S4, by: S3) needs { graphics.shaders.ComputeBuild } {
+    let res = core_shift(p, by)
+    let base = idx.mul(su(4u32))
+    rw_f_set_s4(x_slot, base, res.0)
+    let old = rw_f_s4(repair_slot, base)
+    let nxt = s4_from3_w(s3_add(s4_xyz(old), res.1), old.w.add(sf(0.0f32)))
+    rw_f_set_s4(repair_slot, base, nxt)
+}
+
+// ---------------------------------------------------------------------------
+// seam.wgsl helpers
+// ---------------------------------------------------------------------------
+
+// Share of the gap that is left, without a jolt at either end.
+priv fn kas_seam_open(s: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let t = sf(1.0f32).sub(s_clamp(s, sf(0.0f32), sf(1.0f32)))
+    t.mul(t).mul(t).mul(t.mul(t.mul(sf(6.0f32)).sub(sf(15.0f32))).add(sf(10.0f32)))
+}
+
+priv fn kas_seam_at(x_slot: u32, moves_slot: u32, i: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let xb = i.mul(su(4u32))
+    let mb = i.mul(su(8u32))
+    let p = s4_xyz(rw_f_s4(x_slot, xb))
+    let m0 = s4_xyz(rw_f_s4(moves_slot, mb))
+    let m1 = s4_xyz(rw_f_s4(moves_slot, mb.add(su(4u32))))
+    s3_add(s3_add(p, m0), m1)
+}
+
+priv fn kas_seam_limited(pull: S3, most: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let scale = sf(1.0f32).min(most.div(s3_len(pull).max(sf(1e-30f32))))
+    s3_scale(pull, scale)
+}
+
+priv fn kas_moves_zero(slot: u32, i: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let base = i.mul(su(8u32))
+    rw_f_set_s4(slot, base, s4_zero())
+    rw_f_set_s4(slot, base.add(su(4u32)), s4_zero())
+}
+
+priv fn kas_move_add(slot: u32, i: graphics.shaders.Uint, off: graphics.shaders.Uint, delta: S3) needs { graphics.shaders.ComputeBuild } {
+    let base = i.mul(su(8u32)).add(off)
+    let old = rw_f_s4(slot, base)
+    let nxt = s4_from3_w(s3_add(s4_xyz(old), delta), old.w.add(sf(0.0f32)))
+    rw_f_set_s4(slot, base, nxt)
+}
+
+priv fn kas_move_sub(slot: u32, i: graphics.shaders.Uint, off: graphics.shaders.Uint, delta: S3) needs { graphics.shaders.ComputeBuild } {
+    let base = i.mul(su(8u32)).add(off)
+    let old = rw_f_s4(slot, base)
+    let nxt = s4_from3_w(s3_sub(s4_xyz(old), delta), old.w.sub(sf(0.0f32)))
+    rw_f_set_s4(slot, base, nxt)
+}
+
+// Draw one seam pair into moves: slot 4 (per pair 8 floats: [0..3] with cloth
+// behind, [4..7] alone), pair words 7, x slot 0, origin slot 1, pairs slot 1.
+priv fn kas_seam_draw(frame: graphics.shaders.Scalar, x_slot: u32, origin_slot: u32, pairs_slot: u32, moves_slot: u32, k: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0f32)
+    let pb = k.mul(su(7u32))
+    let a = ro_u(pairs_slot, pb)
+    let b = ro_u(pairs_slot, pb.add(su(1u32)))
+    let ease0 = ro_uf(pairs_slot, pb.add(su(2u32)))
+    let ease1 = ro_uf(pairs_slot, pb.add(su(3u32)))
+    let pstart = ro_uf(pairs_slot, pb.add(su(4u32)))
+    let pframes = ro_uf(pairs_slot, pb.add(su(5u32)))
+    let pforce = ro_uf(pairs_slot, pb.add(su(6u32)))
+    let sx = frame.add(p_f(4u32)).sub(pstart).div(pframes)
+    let sy = frame.add(p_f(5u32)).sub(pstart).div(pframes)
+    graphics.shaders.begin_if(sy.le(zero).not())
+        let w = ease0.add(ease1)
+        let xa = rw_f_s4(x_slot, a.mul(su(4u32)))
+        let xb = rw_f_s4(x_slot, b.mul(su(4u32)))
+        let alone = xa.w.add(xb.w)
+        graphics.shaders.begin_if(s_ne(w, zero))
+            let pull = l3_new(s3_sub(kas_seam_at(x_slot, moves_slot, b), kas_seam_at(x_slot, moves_slot, a)))
+            let left = kas_seam_open(sy)
+            let dt = p_f(3u32)
+            let most = graphics.shaders.local_f32(sf(1e30f32))
+            let proceed = graphics.shaders.local_bool(sb(true))
+            graphics.shaders.begin_if(left.gt(zero))
+                let keep = left.div(kas_seam_open(sx))
+                let gap = s3_sub(s4_xyz(rw_f_s4(origin_slot, b.mul(su(4u32)))), s4_xyz(rw_f_s4(origin_slot, a.mul(su(4u32)))))
+                let far = s3_len(gap)
+                graphics.shaders.begin_if(s_ne(far, zero))
+                    let line = s3_div_s(gap, far)
+                    let pcur = l3_get(pull)
+                    let along = s3_dot(pcur, line)
+                    let across = s3_scale(s3_sub(pcur, s3_scale(line, along)), sf(1.0f32).sub(keep.mul(keep)))
+                    let along_kept = along.sub(keep.mul(far)).max(zero)
+                    l3_set(pull, s3_add(across, s3_scale(line, along_kept)))
+                    let rest = sf(1.0f32).sub(sy)
+                    most.set(dt.mul(dt).mul(alone).mul(pforce).div(rest.mul(rest)))
+                graphics.shaders.begin_else()
+                    proceed.set(sb(false))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(proceed.get())
+                let pv = l3_get(pull)
+                let together = kas_seam_limited(pv, dt.mul(dt).mul(w).mul(pforce))
+                kas_move_add(moves_slot, a, su(0u32), s3_scale(together, ease0.div(w)))
+                kas_move_sub(moves_slot, b, su(0u32), s3_scale(together, ease1.div(w)))
+                let last = kas_seam_limited(s3_sub(pv, together), most.get())
+                kas_move_add(moves_slot, a, su(4u32), s3_scale(last, xa.w.div(alone)))
+                kas_move_sub(moves_slot, b, su(4u32), s3_scale(last, xb.w.div(alone)))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+}
+
+// ---------------------------------------------------------------------------
+// attach_solve_attach
+// ---------------------------------------------------------------------------
+
+pub const PW_ATTACH_SOLVE_ATTACH: u32 = 20u32
+
+pub fn prog_attach_solve_attach() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let zero = sf(0.0f32)
+        let id = tid_flat(64u32)
+        graphics.shaders.begin_if(id.lt(p_u(17u32)))
+            let vbase = id.mul(su(4u32))
+            let vertex = ro_u(0u32, vbase)
+            let first = ro_u(0u32, vbase.add(su(1u32)))
+            let acount = ro_u(0u32, vbase.add(su(2u32)))
+            let p = rw_f_s4(0u32, vertex.mul(su(4u32)))
+            graphics.shaders.begin_if(s_ne(p.w, zero))
+                let dt = p_f(3u32)
+                let wdt2 = p.w.mul(dt).mul(dt)
+                let t = p_f(5u32)
+                let kend = first.add(acount)
+                graphics.shaders.begin_if(p_u(18u32).eq(su(0u32)))
+                    // Isotropic part via exact completion of the square before Tension/Membrane.
+                    let ksum = graphics.shaders.local_f32(zero)
+                    let rhs = l3_new(s3_zero())
+                    let k = graphics.shaders.begin_for_hint(first, kend, std.u32.MAX, .Loop)
+                        let k_iso = kas_anchor_kn(1u32, k).min(kas_anchor_kt(1u32, k))
+                        graphics.shaders.begin_if(k_iso.gt(zero))
+                            let fr = kas_anchor_frame(1u32, 0u32, 1u32, k, t)
+                            let q = fr.0
+                            ksum.set(ksum.get().add(k_iso))
+                            l3_set(rhs, s3_add(l3_get(rhs), s3_scale(s3_sub(q, s4_xyz(p)), k_iso)))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_for()
+                    graphics.shaders.begin_if(ksum.get().le(zero).not())
+                        let denom = sf(1.0f32).add(wdt2.mul(ksum.get()))
+                        let step = s3_div_s(s3_scale(l3_get(rhs), wdt2), denom)
+                        kas_shift(0u32, 3u32, vertex, s4_from3_w(s4_xyz(p), p.w.div(denom)), step)
+                    graphics.shaders.end_if()
+                graphics.shaders.begin_else()
+                    // Anisotropic remainder: exact 3x3 implicit solve for
+                    // (I + w dt^2 K) dx = w dt^2 K (q - x).
+                    let m0 = l3_new(s3(sf(1.0f32), sf(0.0f32), sf(0.0f32)))
+                    let m1 = l3_new(s3(sf(0.0f32), sf(1.0f32), sf(0.0f32)))
+                    let m2 = l3_new(s3(sf(0.0f32), sf(0.0f32), sf(1.0f32)))
+                    let rhs = l3_new(s3_zero())
+                    let live = graphics.shaders.local_bool(sb(false))
+                    let k = graphics.shaders.begin_for_hint(first, kend, std.u32.MAX, .Loop)
+                        let kn = kas_anchor_kn(1u32, k)
+                        let kt = kas_anchor_kt(1u32, k)
+                        let k_iso = kn.min(kt)
+                        let dk_n = kn.sub(k_iso)
+                        let dk_t = kt.sub(k_iso)
+                        graphics.shaders.begin_if(dk_n.le(zero).and(dk_t.le(zero)).not())
+                            live.set(sb(true))
+                            let fr = kas_anchor_frame(1u32, 0u32, 1u32, k, t)
+                            let q = fr.0
+                            let n = fr.1
+                            let d = s3_sub(q, s4_xyz(p))
+                            let dn = s3_dot(d, n)
+                            let diff = dk_n.sub(dk_t).mul(wdt2)
+                            let diag = dk_t.mul(wdt2)
+                            let c0 = s3_add(s3_scale(n, n.x.mul(diff)), s3(diag, zero, zero))
+                            let c1 = s3_add(s3_scale(n, n.y.mul(diff)), s3(zero, diag, zero))
+                            let c2 = s3_add(s3_scale(n, n.z.mul(diff)), s3(zero, zero, diag))
+                            l3_set(m0, s3_add(l3_get(m0), c0))
+                            l3_set(m1, s3_add(l3_get(m1), c1))
+                            l3_set(m2, s3_add(l3_get(m2), c2))
+                            let an = s3_scale(n, dk_n.mul(dn))
+                            let at = s3_scale(s3_sub(d, s3_scale(n, dn)), dk_t)
+                            l3_set(rhs, s3_add(l3_get(rhs), s3_scale(s3_add(an, at), wdt2)))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_for()
+                    graphics.shaders.begin_if(live.get())
+                        let m0v = l3_get(m0)
+                        let m1v = l3_get(m1)
+                        let m2v = l3_get(m2)
+                        let r0 = s3_cross(m1v, m2v)
+                        let r1 = s3_cross(m2v, m0v)
+                        let r2 = s3_cross(m0v, m1v)
+                        let det = s3_dot(m0v, r0)
+                        graphics.shaders.begin_if(det.gt(sf(1e-30f32)))
+                            let rv = l3_get(rhs)
+                            let prod = s3_add(s3_add(s3_scale(r0, rv.x), s3_scale(r1, rv.y)), s3_scale(r2, rv.z))
+                            kas_shift(0u32, 3u32, vertex, p, s3_div_s(prod, det))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// attach_solve_ties
+// ---------------------------------------------------------------------------
+
+pub const PW_ATTACH_SOLVE_TIES: u32 = 20u32
+
+pub fn prog_attach_solve_ties() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let zero = sf(0.0f32)
+        let id = tid_flat(64u32)
+        graphics.shaders.begin_if(id.lt(p_u(17u32)))
+            let first = p_u(16u32)
+            let tie_base = first.add(id).mul(su(8u32))
+            let a = ro_u(2u32, tie_base)
+            let b0 = ro_u(2u32, tie_base.add(su(1u32)))
+            let b1 = ro_u(2u32, tie_base.add(su(2u32)))
+            let t_in = ro_uf(2u32, tie_base.add(su(3u32)))
+            let rest = ro_uf(2u32, tie_base.add(su(4u32)))
+            let compliance = ro_uf(2u32, tie_base.add(su(5u32)))
+            let pa = rw_f_s4(0u32, a.mul(su(4u32)))
+            let pb0 = rw_f_s4(0u32, b0.mul(su(4u32)))
+            let pb1_raw = rw_f_s4(0u32, b1.mul(su(4u32)))
+            let same_b = b0.eq(b1).or(t_in.eq(zero))
+            let pb1 = s4_select(same_b, pb0, pb1_raw)
+            let t = s_select(same_b, zero, t_in)
+            let s = sf(1.0f32).sub(t)
+            let b = s3_add(s3_scale(s4_xyz(pb0), s), s3_scale(s4_xyz(pb1), t))
+            let d = s3_sub(b, s4_xyz(pa))
+            let dlen = s3_len(d)
+            graphics.shaders.begin_if(dlen.gt(sf(1e-12f32)))
+                let c = dlen.sub(rest)
+                graphics.shaders.begin_if(c.abs().le(sf(1e-12f32)).not())
+                    let w_b = s_select(same_b, pb0.w, pb0.w.mul(s).mul(s).add(pb1.w.mul(t).mul(t)))
+                    let w_sum = pa.w.add(w_b)
+                    graphics.shaders.begin_if(s_ne(w_sum, zero))
+                        let inv_dt = p_f(6u32)
+                        let alpha = compliance.mul(inv_dt).mul(inv_dt)
+                        let dl = c.div(w_sum.add(alpha))
+                        let n = s3_div_s(d, dlen)
+                        graphics.shaders.begin_if(pa.w.gt(zero))
+                            kas_shift(0u32, 3u32, a, pa, s3_scale(n, pa.w.mul(dl)))
+                        graphics.shaders.end_if()
+                        graphics.shaders.begin_if(same_b)
+                            graphics.shaders.begin_if(pb0.w.gt(zero))
+                                kas_shift(0u32, 3u32, b0, pb0, s3_scale(n, pb0.w.mul(dl).neg()))
+                            graphics.shaders.end_if()
+                        graphics.shaders.begin_else()
+                            graphics.shaders.begin_if(pb0.w.gt(zero))
+                                kas_shift(0u32, 3u32, b0, pb0, s3_scale(n, pb0.w.mul(s).mul(dl).neg()))
+                            graphics.shaders.end_if()
+                            graphics.shaders.begin_if(pb1.w.gt(zero))
+                                kas_shift(0u32, 3u32, b1, pb1, s3_scale(n, pb1.w.mul(t).mul(dl).neg()))
+                            graphics.shaders.end_if()
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// seam_close
+// ---------------------------------------------------------------------------
+
+pub const PW_SEAM_CLOSE: u32 = 20u32
+
+pub fn prog_seam_close() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.begin_if(id.lt(p_u(17u32)))
+            let rbase = id.mul(su(2u32))
+            let rstart = ro_u(0u32, rbase)
+            let rcount = ro_u(0u32, rbase.add(su(1u32)))
+            let kend = rstart.add(rcount)
+            let k = graphics.shaders.begin_for_hint(rstart, kend, std.u32.MAX, .Loop)
+                let pbase = k.mul(su(7u32))
+                let pa_id = ro_u(1u32, pbase)
+                let pb_id = ro_u(1u32, pbase.add(su(1u32)))
+                kas_moves_zero(4u32, pa_id)
+                kas_moves_zero(4u32, pb_id)
+            graphics.shaders.end_for()
+            let frame = p_f(16u32)
+            let _ = graphics.shaders.begin_for_hint(su(0u32), rcount, std.u32.MAX, .Loop)
+                let kk = graphics.shaders.begin_for_hint(rstart, kend, std.u32.MAX, .Loop)
+                    kas_seam_draw(frame, 0u32, 1u32, 1u32, 4u32, kk)
+                graphics.shaders.end_for()
+            graphics.shaders.end_for()
+        graphics.shaders.end_if()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// seam_carry
+// ---------------------------------------------------------------------------
+
+pub const PW_SEAM_CARRY: u32 = 20u32
+
+pub fn prog_seam_carry() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = tid_flat(64u32)
+        graphics.shaders.begin_if(id.lt(p_u(18u32)))
+            let fbase = id.mul(su(3u32))
+            let fid = ro_u(2u32, fbase)
+            let fedge = ro_u(2u32, fbase.add(su(1u32)))
+            let fshare = ro_uf(2u32, fbase.add(su(2u32)))
+            let mbase = fedge.mul(su(8u32))
+            let m0 = rw_f_s4(4u32, mbase)
+            let step = l3_new(s3_scale(s4_xyz(m0), fshare))
+            graphics.shaders.begin_if(fid.eq(fedge))
+                let m1 = rw_f_s4(4u32, mbase.add(su(4u32)))
+                l3_set(step, s3_add(l3_get(step), s4_xyz(m1)))
+            graphics.shaders.end_if()
+            let xf = rw_f_s4(0u32, fid.mul(su(4u32)))
+            kas_shift(0u32, 3u32, fid, xf, l3_get(step))
+        graphics.shaders.end_if()
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}
