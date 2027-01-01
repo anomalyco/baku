@@ -1070,10 +1070,8 @@ priv fn render_sequence_inner(mut ctx: ba_commands.state.CommandContext, params:
                             if cb.len() > 0u64 {
                                 let verified_ok: bool = match fmt {
                                     .Png => ba_commands.svc.core.FramesSvc.verify_frame(cache_path.clone(), dims.0, dims.1, fmt.to_frame_format()) is .Ok(_),
-                                    .OpenExr => ba_commands.render_plan.checked_exr(cb.view_of(), [dims.0, dims.1], false) is .Ok(_)
-                                        && ba_commands.codec.img.validate_exr(cb.view_of()) is .Ok(_),
-                                    .OpenExrMultilayer => ba_commands.render_plan.checked_exr(cb.view_of(), [dims.0, dims.1], true) is .Ok(_)
-                                        && ba_commands.codec.img.validate_exr(cb.view_of()) is .Ok(_),
+                                    .OpenExr => ba_farm.img_validate_exr(cb.view_of(), dims.0, dims.1, false).ok,
+                                    .OpenExrMultilayer => ba_farm.img_validate_exr(cb.view_of(), dims.0, dims.1, true).ok,
                                 }
                                 if verified_ok {
                                     mut_hit_ok = true
